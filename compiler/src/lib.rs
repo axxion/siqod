@@ -8,6 +8,7 @@ pub mod driver;
 pub mod elf;
 pub mod effects;
 pub mod exhaust;
+pub mod fmt;
 pub mod interp;
 #[cfg(all(test, target_arch = "x86_64", any(windows, target_os = "linux")))]
 pub(crate) mod jit;

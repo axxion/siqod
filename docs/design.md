@@ -37,6 +37,7 @@ Target: 70–85% of C at first release, 90–100% as the optimizer matures. **[m
 ### 2.1 Basics
 - Source files: `.sq`, UTF-8. Identifiers and operators are ASCII.
 - Braces delimit blocks; indentation is not significant. Generated patches routinely break indentation; braces survive.
+- One layout, produced by `siq fmt`: four-space indentation, line breaks as written, single blank lines, fixed spacing. Formatting never changes the token sequence.
 - No semicolons. A newline ends a statement.
 - Everything is an expression. The last expression of a block is its value.
 - Comments: `//` and `///` (documentation). No block comments.

@@ -17,6 +17,7 @@ USAGE:
                                       Compile to a native executable (default: host)
     siq run <file.sq> [-- args...]    Run `main` on the interpreter
     siq test [--json] <file.sq>...    Run the tests of each file
+    siq fmt [--check] <file.sq>...    Format files in place (--check: only report)
     siq sir <file.sq>                 Print the intermediate representation
     siq parse <file.sq>               Print the syntax tree
     siq explain <CODE>                Explain a diagnostic code (e.g. E0430)
@@ -34,6 +35,7 @@ fn main() -> ExitCode {
         "check" => check(rest),
         "build" => build(rest),
         "run" => run(rest),
+        "fmt" => fmt_cmd(rest),
         "test" => test(rest),
         "sir" => sir_cmd(rest),
         "parse" => parse_cmd(rest),
@@ -255,6 +257,40 @@ fn test(args: &[String]) -> ExitCode {
         }
         if failed > 0 { ExitCode::FAILURE } else { ExitCode::SUCCESS }
     })
+}
+
+fn fmt_cmd(args: &[String]) -> ExitCode {
+    let check = args.iter().any(|a| a == "--check");
+    let paths = files(args);
+    if paths.is_empty() {
+        eprintln!("error: no input files");
+        return ExitCode::from(2);
+    }
+    let mut status = ExitCode::SUCCESS;
+    for path in paths {
+        let file = match load(path) {
+            Ok(f) => f,
+            Err(c) => return c,
+        };
+        let Some(out) = siqod::fmt::format(&file.text) else {
+            eprintln!("error: `{path}` has syntax errors; run `siq check` first");
+            status = ExitCode::FAILURE;
+            continue;
+        };
+        if out == file.text {
+            continue;
+        }
+        if check {
+            println!("would reformat {path}");
+            status = ExitCode::FAILURE;
+        } else if let Err(e) = std::fs::write(path, &out) {
+            eprintln!("error: cannot write `{path}`: {e}");
+            return ExitCode::from(2);
+        } else {
+            println!("formatted {path}");
+        }
+    }
+    status
 }
 
 fn sir_cmd(args: &[String]) -> ExitCode {
