@@ -1,0 +1,352 @@
+# Siqod reference for code generation
+
+Everything needed to write correct Siqod. Every `siqod` block below compiles.
+When the compiler reports an error, its fix is usually exact: apply it.
+
+## Program
+
+```siqod
+use std.io
+use std.env
+
+/// Prints the arguments, numbered.
+pub fn main() !io !env {
+    var i = 1
+    for arg in env.args() {
+        io.print("{i}: {arg}")
+        i += 1
+    }
+}
+```
+
+- A file is a module. `pub fn main()` is the entry point. `siq run file.sq -- args`, `siq build file.sq`.
+- `use std.<module>` imports a library module; members are reached as `module.name`.
+- No semicolons: a newline ends a statement. Braces delimit blocks. Indent with four spaces.
+- Comments: `//` and `///` (documentation, before items). No block comments.
+- A line continues when it ends with an operator, `,`, `=`, `->` or `=>`, or when the next line starts with `.`.
+
+## Names
+
+Enforced by the compiler:
+
+| Kind | Style | Example |
+|---|---|---|
+| types, traits, variants | `PascalCase` | `Shape`, `Circle` |
+| functions, values, fields, modules | `snake_case` | `total_len` |
+| constants | `SCREAMING_CASE` | `MAX_SIZE` |
+
+No shadowing: a name has one meaning per function (`let x` twice is an error; pick a new name).
+Unused bindings warn; prefix them with `_` (`let _unused = f()`).
+
+## Values and types
+
+| Type | Notes |
+|---|---|
+| `Int` | 64-bit signed; the default integer and index type |
+| `I8 I16 I32 U8 U16 U32 U64` | fixed width |
+| `Float` (`F64`), `F32` | floating point |
+| `Bool`, `Char` | `true`, `'a'` |
+| `Str` | UTF-8 text, immutable |
+| `List[T]` | `[1, 2, 3]` |
+| `Map[K, V]`, `Set[T]` | ordered by key; `K` and `T` need `Ord` |
+| `Opt[T]` | `some(x)` or `none` |
+| `Res[T, E]` | `ok(x)` or `err(e)` |
+| `(A, B)` | tuples; `()` is unit |
+
+- No implicit conversions. Convert numbers with `x.to[Float]()`, `n.to[I32]()`: floats truncate toward zero; a value that does not fit panics.
+- Integer literals never become floats: write `2.0`, not `2`, where a `Float` is expected.
+- Arithmetic overflow, division by zero and out-of-bounds indexing panic.
+- Strings interpolate with braces: `"total: {a + b}"`. Write `\{` for a literal brace. Strings inside braces need no escaping: `"{xs.join(", ")}"`.
+- `let` binds once; `var` can be reassigned (`=`, `+=`, `-=`, `*=`, `/=`, `%=`).
+
+## Control flow
+
+```siqod
+fn classify(n: Int) -> Str {
+    if n < 0 {
+        "negative"
+    } else if n == 0 {
+        "zero"
+    } else {
+        "positive"
+    }
+}
+
+fn sum_to(n: Int) -> Int {
+    var total = 0
+    for i in 0..n + 1 {
+        total += i
+    }
+    total
+}
+
+fn first_negative(xs: List[Int]) -> Opt[Int] {
+    for x in xs {
+        if x < 0 {
+            return some(x)
+        }
+    }
+    none
+}
+```
+
+- Everything is an expression; the last expression of a block is its value.
+- `for x in list`, `for i in 0..n` (excludes `n`), `for i in 0..=n`, `while cond { }`, `loop { }`, `break`, `continue`, `return`.
+- Logic is `and`, `or`, `not`. Comparisons do not chain: `a < b and b < c`.
+- A struct literal in the head of `if`/`while`/`for`/`match` needs parentheses.
+
+## Functions and closures
+
+```siqod
+fn add(a: Int, b: Int) -> Int {
+    a + b
+}
+
+fn bump(mut counter: Int) {
+    counter += 1
+}
+
+fn twice(f: |Int| -> Int, x: Int) -> Int {
+    f(f(x))
+}
+
+fn demo() -> Int {
+    var c = 0
+    bump(mut c)
+    let inc = |x| x + 1
+    twice(inc, c) + add(1, 2)
+}
+```
+
+- Parameters are read-only by default. `mut p: T` lets the function change the caller's variable; the call says `f(mut x)` and `x` must be a `var`. `own p: T` takes ownership; the call says `f(own x)`.
+- Closures: `|x| x + 1`, `|a, b| { ... }`, `|| 0`. Their type is written `|Int| -> Int`.
+- Public functions spell out all parameter and return types and effects.
+
+## Structs, enums, matching
+
+```siqod
+@derive(Eq, Show)
+struct Point {
+    x: Float
+    y: Float
+}
+
+enum Shape {
+    Circle(Float)
+    Rect { w: Float, h: Float }
+    Empty
+}
+
+fn area(s: Shape) -> Float {
+    match s {
+        Circle(r) => 3.14159 * r * r
+        Rect { w, h } => w * h
+        Empty => 0.0
+    }
+}
+
+fn origin_distance(p: Point) -> Float {
+    p.x * p.x + p.y * p.y
+}
+
+fn shapes() -> Float {
+    let p = Point { x: 3.0, y: 4.0 }
+    let total = area(Shape.Circle(1.0)) + area(Shape.Rect { w: 2.0, h: 3.0 })
+    total + origin_distance(p)
+}
+```
+
+- Construct variants qualified: `Shape.Circle(1.0)`. Inside `match`, variants may be unqualified.
+- `match` must cover every case; the compiler names missing patterns. Guards: `x if x > 0 => ...`. `_` matches anything.
+- Update a field of a `var`: `p.x = 1.0`.
+- `@derive(Eq, Ord, Hash, Show, Clone, Default)` implements standard traits.
+
+## Traits and generics
+
+```siqod
+trait Describe {
+    fn describe(self) -> Str
+}
+
+struct Dog {
+    name: Str
+}
+
+impl Describe for Dog {
+    fn describe(self) -> Str {
+        "dog {self.name}"
+    }
+}
+
+impl Dog {
+    fn new(name: Str) -> Dog {
+        Dog { name: name }
+    }
+}
+
+fn largest[T: Ord](a: T, b: T) -> T {
+    if a > b { a } else { b }
+}
+
+fn describe_all[T: Describe](xs: List[T]) -> List[Str] {
+    xs.map(|x| x.describe())
+}
+```
+
+- Generics use square brackets. Bounds: `[T: Ord]`, `[T: Eq + Show]`.
+- Associated functions are called on the type: `Dog.new("rex")`, `Map.new()`.
+- Methods with `mut self` need a `var` receiver.
+- Standard traits: `Eq`, `Ord`, `Hash`, `Show`, `Clone`, `Default`, `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`.
+
+## Errors
+
+```siqod
+use std.fs
+
+enum LoadErr {
+    Io(fs.Err)
+    Empty
+}
+
+fn first_line(path: Str) -> Res[Str, LoadErr] !fs {
+    let text = fs.read_text(path)?
+    let lines = text.split("\n")
+    if lines.is_empty() or lines[0].is_empty() {
+        return err(LoadErr.Empty)
+    }
+    ok(lines[0])
+}
+```
+
+- Recoverable failure is `Res[T, E]` or `Opt[T]`; there are no exceptions.
+- `?` returns early with the error (in a function returning `Res`) or `none` (returning `Opt`). An `fs.Err` converts automatically into an enum with exactly one variant holding it, like `Io(fs.Err)`.
+- `x.unwrap()`, `x.expect("why")` panic on failure and need `!panic`; `x.unwrap_or(default)` does not.
+- An unused `Res` is an error: handle it, propagate it with `?`, or write `let _ = f()`.
+
+## Effects
+
+A function lists what it may do after its return type: `fn f() -> Int !io !panic`.
+
+| Effect | Needed for |
+|---|---|
+| `!io` | all of `!fs !net !env !proc !time !rand`; `io.print` |
+| `!fs` | `std.fs` |
+| `!env` | `std.env` |
+| `!panic` | `unwrap`, `expect`, `panic(...)`, `assert` |
+| `!unsafe` | `unsafe { }` blocks, raw pointers |
+| `!ffi` | calls to `extern` functions |
+
+- A function with no effects is pure. Public functions declare their effects; private ones may omit them and have them inferred.
+- A declared but unused effect warns: keep lists exact.
+- Effect variables (lowercase generics) let one function serve pure and effectful callers: `fn apply[e](f: || -> Int !e) -> Int !e`.
+
+## Contracts and tests
+
+```siqod
+fn isqrt(n: Int) -> Int
+    requires n >= 0
+    ensures |r| r * r <= n
+{
+    var r = 0
+    while (r + 1) * (r + 1) <= n {
+        r += 1
+    }
+    r
+}
+
+struct Span {
+    lo: Int
+    hi: Int
+    invariant lo <= hi
+}
+
+test "isqrt rounds down" {
+    assert isqrt(10) == 3
+    assert isqrt(0) == 0
+}
+
+prop "isqrt is the floor" (n: Int) {
+    if n >= 0 and n < 1000000 {
+        let r = isqrt(n)
+        assert r * r <= n and (r + 1) * (r + 1) > n
+    }
+}
+```
+
+- `requires` / `ensures` / `invariant` are checked at compile time for constant inputs and at run time otherwise. Contracts must be pure.
+- `test "name" { }` and `prop "name" (x: T) { }` run with `siq test file.sq`; a property gets 100 generated inputs and failures are shrunk.
+
+## Standard library
+
+`core` (always available):
+
+```
+List[T]:  with_capacity(n)  len()  is_empty()  push(x)  pop() -> Opt[T]  get(i) -> Opt[T]
+          contains(x)  insert(i, x)  remove(i) -> T  set(i, x)  reverse()  sort()  clear()
+          map(f)  filter(f)  any(f)  all(f)  sum()  join(sep) -> Str      xs[i]
+Str:      len()  is_empty()  contains(s)  upper()  lower()  trim()  split(sep) -> List[Str]
+          chars() -> List[Char]  parse_int() -> Opt[Int]  parse_float() -> Opt[Float]
+          starts_with(s)  ends_with(s)  replace(from, to)  repeat(n)  find(s) -> Opt[Int]
+Char:     is_digit()  is_alpha()  is_space()  code() -> Int  Char.from_code(n) -> Opt[Char]
+Map[K,V]: Map.new()  len()  get(k) -> Opt[V]  contains(k)  insert(k, v) -> Opt[V]
+          remove(k) -> Opt[V]  keys()  values()  entries() -> List[(K, V)]
+Set[T]:   Set.new()  len()  contains(x)  insert(x) -> Bool  remove(x) -> Bool  to_list()
+Opt[T]:   unwrap()  expect(why)  unwrap_or(x)  is_some()  is_none()  ok_or(e)
+Res[T,E]: unwrap()  expect(why)  unwrap_or(x)  is_ok()  is_err()  ok() -> Opt[T]
+numbers:  x.to[T]()
+```
+
+`split("")` splits on runs of whitespace. `sort` orders ascending. `Map` and `Set` iterate in key order.
+Mutating methods (`push`, `sort`, `insert`, ...) need a `var`.
+
+| Module | Members |
+|---|---|
+| `std.io` | `print(text: Str) !io` |
+| `std.env` | `args() -> List[Str]` (without the program name), `get(name) -> Opt[Str]` |
+| `std.fs` | `read_text`, `write_text`, `append_text`, `remove`, `create_dir`, `list_dir` (all return `Res[_, fs.Err]`), `exists(path) -> Bool`; `fs.Err` is `NotFound(path)`, `Denied(path)`, `Exists(path)`, `Other(path, message)` |
+| `std.math` | `PI`, `E`, `min`, `max`, `clamp`, `abs`, `abs_float`, `gcd`, `pow(base, exp)`, `sqrt` |
+
+## Low level
+
+```siqod
+@link("m")
+extern "c" {
+    fn cbrt(x: Float) -> Float
+}
+
+@layout(c)
+struct Pair {
+    a: I32
+    b: I32
+}
+
+fn foreign(x: Float) -> Float !ffi !unsafe {
+    unsafe {
+        let p: Ptr[Pair] = Ptr.alloc(1)
+        p.write(Pair { a: 1, b: 2 })
+        let sum = p.read().a + p.read().b
+        p.free()
+        cbrt(x) + sum.to[Float]()
+    }
+}
+```
+
+- `extern "c" { }` declares C functions (names keep their C spelling); `@link("name")` picks the library, the C runtime otherwise. Calls go inside `unsafe { }` in a function declaring `!ffi !unsafe`.
+- `Ptr[T]`: `Ptr.null()`, `Ptr.alloc(n)`, `p.read()`, `p.write(v)`, `p.offset(n)`, `p.free()`, `p.is_null()`, `p.addr()`; `"text".to_c()` and `Str.from_c(p)` convert strings. `T` is a number, `Bool`, `Char`, `Ptr` or a `@layout(c)` struct.
+
+## Common mistakes
+
+| Wrong | Right |
+|---|---|
+| `a && b`, `a \|\| b`, `!a` | `a and b`, `a or b`, `not a` |
+| `x;` | `x` (no semicolons) |
+| `let x = 1` then `let x = 2` | `var x = 1` then `x = 2`, or a new name |
+| `let f: Float = n` with `n: Int` | `let f = n.to[Float]()` |
+| `"a" + "b"` | `"{a}{b}"` |
+| `xs.push(1)` on a `let` | declare `var xs` |
+| `m[k]` on a `Map` | `m.get(k)` |
+| `fn main()` calling `io.print` | `pub fn main() !io` |
+| `x.unwrap()` without `!panic` | add `!panic`, or `x.unwrap_or(default)` |
+| `Circle(1.0)` outside a match | `Shape.Circle(1.0)` |
+| `f(x)` where the parameter is `mut` | `f(mut x)` |
+| `if p == Point { x: 0.0, y: 0.0 } { }` | `if p == (Point { x: 0.0, y: 0.0 }) { }` |

@@ -37,7 +37,7 @@ Work proceeds top to bottom. A task is done when it is implemented, covered by t
 - [x] 1.14d `@layout(c)` structs: C field layout, passing and reading them through `Ptr`
 - [x] 1.15a Generation benchmark harness: tasks, cases, reference solutions, scorer
 - [?] 1.15b Run the benchmark with language models. Which models (and API access) should be used, and should the task set grow from 20 to 100 first?
-- [ ] `spec/siqod.llms.md`
+- [x] `spec/siqod.llms.md`
 
 ## Log
 
@@ -71,3 +71,4 @@ Work proceeds top to bottom. A task is done when it is implemented, covered by t
 - **1.14c** `Ptr[T]` gains `alloc` (zeroed), `free`, `read`, `write`, `offset` for numbers, `Bool`, `Char` and pointers, laid out as in C; `Str.to_c` and `Str.from_c` copy strings across. The interpreter models raw memory as separate blocks, so out-of-bounds access, use after free and double free trap; native code uses the runtime allocator (leak checks include raw blocks). Built-in `Str` resolves associated functions. Tests compare interpreter and native runs and pass strings to `strlen`, `atoi` and `getenv`.
 - **1.14d** `@layout(c)` structs get C offsets (natural alignment, or none with `@packed`), size and alignment (`TyCtx::c_layout`); fields must be numbers, `Bool`, `Char` or `Ptr` and the struct not generic (E0307). `Ptr` of such a struct allocates, offsets, reads (into a new Siqod value) and writes field by field, in the interpreter and natively. Tests check offsets byte for byte on both, and read a `SYSTEMTIME` filled by `GetSystemTime`. Structs are passed to C by pointer; by-value passing and nested C structs come later.
 - **1.15a** `bench/gen`: 20 tasks stated in plain language with cases generated from reference implementations (`make_tasks.py`); programs read arguments and print one line, so Python, Rust, Go and Siqod are judged alike. `run.py` checks or compiles each solution, runs the cases and reports compile rate, pass rate and tokens per task. Siqod reference solutions pass every case (98 tokens per task) and are run by the test suite. The standard library gained what the tasks need: `Str.split`, `chars`, `parse_int`, `parse_float`, `starts_with`, `ends_with`, `replace`, `repeat`, `find`, `List.join`, `Char` classification and codes; numeric conversion `x.to[T]()` with explicit method generics.
+- **spec** `spec/siqod.llms.md`: the language in one page for models: program shape, names, types, control flow, functions and parameter modes, data types and matching, traits and generics, errors, effects, contracts and tests, the standard library, foreign code, and a table of common mistakes with their fixes. Every `siqod` block is checked by the test suite and must produce no diagnostics.

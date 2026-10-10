@@ -74,6 +74,7 @@ cargo build --release
 ## Documentation
 
 - [Language design](docs/design.md)
+- [Reference for code generation](spec/siqod.llms.md): the language in one page, every example checked by the test suite
 - [Roadmap](docs/roadmap.md)
 - [Examples](examples/)
 
