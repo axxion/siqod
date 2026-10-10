@@ -276,7 +276,7 @@ impl<'a> Resolver<'a> {
             if !ATTRS.contains(&a.name.name.as_str()) {
                 let mut d = Diag::error("E0207", a.name.span, format!("unknown attribute `@{}`", a.name.name));
                 if let Some(s) = suggest(&a.name.name, ATTRS.iter().copied()) {
-                    d = d.fix(a.name.span, s);
+                    d = d.guess(a.name.span, s);
                 }
                 self.diags.push(d);
             }
@@ -499,7 +499,7 @@ impl<'a> Resolver<'a> {
             let mut d = Diag::error("E0203", e.span, format!("unknown effect `!{}`", e.name))
                 .note(format!("known effects: {}", EFFECTS.join(", ")));
             if let Some(s) = suggest(&e.name, EFFECTS.iter().copied()) {
-                d = d.fix(e.span, s);
+                d = d.guess(e.span, s);
             }
             self.diags.push(d);
         }
@@ -526,7 +526,7 @@ impl<'a> Resolver<'a> {
                     .collect();
                 let mut d = Diag::error("E0202", span, format!("unknown type `{name}`"));
                 if let Some(s) = suggest(name, cands.iter().map(|s| s.as_str())) {
-                    d = d.fix(span, s.to_string());
+                    d = d.guess(span, s.to_string());
                 }
                 self.diags.push(d);
             }
@@ -651,7 +651,7 @@ impl<'a> Resolver<'a> {
         cands.extend(BUILTIN_VALUES.iter().chain(BUILTIN_TYPES).map(|s| s.to_string()));
         let mut d = Diag::error("E0200", span, format!("unknown name `{name}`"));
         if let Some(s) = suggest(name, cands.iter().map(|s| s.as_str())) {
-            d = d.fix(span, s.to_string());
+            d = d.guess(span, s.to_string());
         } else if name.contains(|c: char| c.is_ascii_lowercase()) && !name.contains('_') && name.len() > 2 {
             d = d.note("if this is a module, import it with `use`");
         }
@@ -927,7 +927,7 @@ impl<'a> Resolver<'a> {
                 let members: Vec<String> = self.items.keys().filter_map(|k| k.strip_prefix(&prefix)).map(|k| k.to_string()).collect();
                 let mut d = Diag::error("E0209", name.span, format!("module `std.{module}` has no item `{}`", name.name));
                 if let Some(s) = suggest(&name.name, members.iter().map(|s| s.as_str())) {
-                    d = d.fix(name.span, s.to_string());
+                    d = d.guess(name.span, s.to_string());
                 }
                 self.diags.push(d);
             }

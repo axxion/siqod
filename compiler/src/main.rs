@@ -18,6 +18,12 @@ USAGE:
     siq run <file.sq> [-- args...]    Run `main` on the interpreter
     siq test [--json] <file.sq>...    Run the tests of each file
     siq fmt [--check] <file.sq>...    Format files in place (--check: only report)
+    siq fix [--all] [--dry-run] <file.sq>...
+                                      Apply safe fixes (--all: also guesses)
+    siq ctx <file.sq> <symbol>        Signatures and docs needed to use a symbol
+    siq api <file.sq | std.module>    Public API without bodies
+    siq query type <file.sq:line:col> Type of the expression at a position
+    siq query callers <file.sq> <fn>  Uses of a function or `Type.method`
     siq sir <file.sq>                 Print the intermediate representation
     siq parse <file.sq>               Print the syntax tree
     siq explain <CODE>                Explain a diagnostic code (e.g. E0430)
@@ -36,6 +42,10 @@ fn main() -> ExitCode {
         "build" => build(rest),
         "run" => run(rest),
         "fmt" => fmt_cmd(rest),
+        "fix" => fix_cmd(rest),
+        "ctx" => ctx_cmd(rest),
+        "api" => api_cmd(rest),
+        "query" => query_cmd(rest),
         "test" => test(rest),
         "sir" => sir_cmd(rest),
         "parse" => parse_cmd(rest),
@@ -291,6 +301,146 @@ fn fmt_cmd(args: &[String]) -> ExitCode {
         }
     }
     status
+}
+
+fn fix_cmd(args: &[String]) -> ExitCode {
+    let all = args.iter().any(|a| a == "--all");
+    let dry = args.iter().any(|a| a == "--dry-run");
+    let paths = files(args);
+    if paths.is_empty() {
+        eprintln!("error: no input files");
+        return ExitCode::from(2);
+    }
+    let mut status = ExitCode::SUCCESS;
+    for path in paths {
+        let file = match load(path) {
+            Ok(f) => f,
+            Err(c) => return c,
+        };
+        let r = siqod::tools::fix(&file, all);
+        if dry {
+            print!("{}", r.text);
+        } else if r.applied > 0
+            && let Err(e) = std::fs::write(path, &r.text)
+        {
+            eprintln!("error: cannot write `{path}`: {e}");
+            return ExitCode::from(2);
+        }
+        let errors = r.remaining.iter().filter(|d| d.severity == siqod::diag::Severity::Error).count();
+        eprintln!("{path}: {} fix{} applied, {errors} error{} left", r.applied, if r.applied == 1 { "" } else { "es" }, if errors == 1 { "" } else { "s" });
+        if errors > 0 {
+            status = ExitCode::FAILURE;
+        }
+    }
+    status
+}
+
+/// Check a file for the query commands; reports syntax errors.
+fn project(path: &str) -> Result<(SourceFile, siqod::tools::Project), ExitCode> {
+    let file = load(path)?;
+    match siqod::tools::Project::load(&file) {
+        Ok(p) => Ok((file, p)),
+        Err(mut diags) => {
+            report(&mut diags, &file);
+            Err(ExitCode::FAILURE)
+        }
+    }
+}
+
+fn ctx_cmd(args: &[String]) -> ExitCode {
+    let [path, symbol] = args else {
+        eprintln!("usage: siq ctx <file.sq> <symbol>");
+        return ExitCode::from(2);
+    };
+    let (_, p) = match project(path) {
+        Ok(x) => x,
+        Err(c) => return c,
+    };
+    match siqod::tools::ctx(&p, symbol) {
+        Ok(text) => {
+            print!("{text}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn api_cmd(args: &[String]) -> ExitCode {
+    let [target] = args else {
+        eprintln!("usage: siq api <file.sq | std.module>");
+        return ExitCode::from(2);
+    };
+    if let Some(m) = target.strip_prefix("std.") {
+        if siqod::stdlib::source(m).is_none() {
+            let names: Vec<&str> = siqod::stdlib::MODULES.iter().map(|(n, _)| *n).collect();
+            eprintln!("error: no module `std.{m}`; modules: {}", names.join(", "));
+            return ExitCode::FAILURE;
+        }
+        let file = SourceFile::new("api.sq", format!("use std.{m}\n"));
+        let p = siqod::tools::Project::load(&file).unwrap_or_else(|_| unreachable!("library modules parse"));
+        print!("{}", siqod::tools::api(&p, Some(m)));
+        return ExitCode::SUCCESS;
+    }
+    match project(target) {
+        Ok((_, p)) => {
+            print!("{}", siqod::tools::api(&p, None));
+            ExitCode::SUCCESS
+        }
+        Err(c) => c,
+    }
+}
+
+fn query_cmd(args: &[String]) -> ExitCode {
+    match args {
+        [kind, at] if kind == "type" => {
+            let mut parts = at.rsplitn(3, ':');
+            let (Some(col), Some(line), Some(path)) = (parts.next(), parts.next(), parts.next()) else {
+                eprintln!("usage: siq query type <file.sq:line:col>");
+                return ExitCode::from(2);
+            };
+            let (Ok(line), Ok(col)) = (line.parse(), col.parse()) else {
+                eprintln!("error: line and column must be numbers");
+                return ExitCode::from(2);
+            };
+            let (file, p) = match project(path) {
+                Ok(x) => x,
+                Err(c) => return c,
+            };
+            let found = siqod::tools::offset(&file, line, col).and_then(|pos| siqod::tools::type_at(&p, pos));
+            match found {
+                Some((ty, span)) => {
+                    println!("{ty}\n  `{}`", file.slice(span).lines().next().unwrap_or(""));
+                    ExitCode::SUCCESS
+                }
+                None => {
+                    eprintln!("error: no expression at {line}:{col}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        [kind, path, name] if kind == "callers" => {
+            let (file, p) = match project(path) {
+                Ok(x) => x,
+                Err(c) => return c,
+            };
+            let uses = siqod::tools::callers(&p, name);
+            for s in &uses {
+                let (line, col) = file.line_col(s.lo);
+                println!("{}:{line}:{col}: {}", file.name, file.line_text(line).trim());
+            }
+            if uses.is_empty() {
+                eprintln!("no uses of `{name}`");
+            }
+            ExitCode::SUCCESS
+        }
+        _ => {
+            eprintln!("usage: siq query type <file.sq:line:col> | siq query callers <file.sq> <fn>");
+            ExitCode::from(2)
+        }
+    }
 }
 
 fn sir_cmd(args: &[String]) -> ExitCode {

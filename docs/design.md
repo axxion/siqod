@@ -411,16 +411,16 @@ Tools and agents talk to the compiler directly.
 | Command | Purpose |
 |---|---|
 | `siq check --json` | Every diagnostic with a stable code, exact span and a machine-applicable patch. |
-| `siq fix` | Apply the safe patches. |
+| `siq fix` | Apply the safe patches; `--all` also applies guesses (closest names, `todo()` placeholders). |
 | `siq explain E0430` | Explanation of a diagnostic code. |
 | `siq ctx <symbol>` | The minimum context needed to use a symbol: signatures, types, docs, no bodies. |
 | `siq query type <file:line:col>` | Type of an expression. |
-| `siq query callers <fn>` | Call sites and references. |
-| `siq api <package>` | Compressed public API of a package. |
+| `siq query callers <file> <fn>` | Call sites and references of a function or `Type.method`. |
+| `siq api <file \| std.module>` | Compressed public API: signatures and docs, no bodies, no private fields. |
 | `siq expand <item>` | Code after `comptime` and derives. |
 | `siq lsp` | Editor support. |
 
-Rule: every diagnostic carries at least one concrete fix unless none can exist. All fixes of one diagnostic form a single patch.
+Rule: every diagnostic carries at least one concrete fix unless none can exist. All fixes of one diagnostic form a single patch. A patch is `safe` unless it is a guess; JSON output says which.
 
 ```json
 {

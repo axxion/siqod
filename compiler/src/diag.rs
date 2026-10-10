@@ -25,11 +25,13 @@ pub struct Diag {
     pub span: Span,
     pub fixes: Vec<Fix>,
     pub notes: Vec<String>,
+    /// The fix is a likely guess (a spelling suggestion); `siq fix` applies it only with `--all`.
+    pub guess: bool,
 }
 
 impl Diag {
     pub fn error(code: &'static str, span: Span, msg: impl Into<String>) -> Diag {
-        Diag { code, severity: Severity::Error, msg: msg.into(), span, fixes: vec![], notes: vec![] }
+        Diag { code, severity: Severity::Error, msg: msg.into(), span, fixes: vec![], notes: vec![], guess: false }
     }
 
     pub fn warning(code: &'static str, span: Span, msg: impl Into<String>) -> Diag {
@@ -39,6 +41,18 @@ impl Diag {
     pub fn fix(mut self, span: Span, with: impl Into<String>) -> Diag {
         self.fixes.push(Fix { span, with: with.into() });
         self
+    }
+
+    /// A fix that is a likely guess, such as the closest known name.
+    pub fn guess(mut self, span: Span, with: impl Into<String>) -> Diag {
+        self.guess = true;
+        self.fix(span, with)
+    }
+
+    /// Whether `siq fix` applies the patch without `--all`: not a guess, and
+    /// no `todo()` placeholder that would turn a compile error into a panic.
+    pub fn safe_fix(&self) -> bool {
+        !self.fixes.is_empty() && !self.guess && !self.fixes.iter().any(|f| f.with.contains("todo()"))
     }
 
     pub fn note(mut self, note: impl Into<String>) -> Diag {
@@ -113,7 +127,7 @@ pub fn render_json(diags: &[Diag], file: &SourceFile) -> String {
                 json::str(&f.with)
             ));
         }
-        out.push_str("],\"notes\":[");
+        out.push_str(&format!("],\"safe\":{},\"notes\":[", d.safe_fix()));
         for (j, n) in d.notes.iter().enumerate() {
             if j > 0 {
                 out.push(',');

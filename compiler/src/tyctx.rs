@@ -656,7 +656,7 @@ impl<'a> Collector<'a> {
             let Some(tm) = tdef.method(&sig.name).cloned() else {
                 let mut d = Diag::error("E0421", f.name.span, format!("`{}` is not a method of trait `{tname}`", sig.name));
                 if let Some(s) = crate::resolve::suggest(&sig.name, tdef.methods.iter().map(|m| m.sig.name.as_str())) {
-                    d = d.fix(f.name.span, s.to_string());
+                    d = d.guess(f.name.span, s.to_string());
                 }
                 self.diags.push(d);
                 continue;

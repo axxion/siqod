@@ -2089,7 +2089,7 @@ mod tests {
         let mut d = vec![];
         let c = crate::driver::check(&f, &mut d).expect("parses");
         assert!(!crate::diag::has_errors(&d), "{}", crate::diag::render_human(&d, &f));
-        let crate::driver::Checked { module: m, res: r, mut cx, tr } = c;
+        let crate::driver::Checked { module: m, res: r, mut cx, tr, .. } = c;
         let p = lower(&m, &r, &mut cx, &tr, Options::default());
         let errs = p.verify();
         assert!(errs.is_empty(), "{}\n{}", errs.join("\n"), p.print(&cx));

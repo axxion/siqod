@@ -25,7 +25,7 @@ pub fn check(file: &SourceFile, diags: &mut Vec<Diag>) -> Option<Checked> {
     let (user, lib): (Vec<Diag>, Vec<Diag>) = all.into_iter().partition(|d| d.span.lo < user_len);
     debug_assert!(!diag::has_errors(&lib), "standard library: {}", diag::render_human(&lib, &combined));
     diags.extend(user);
-    Some(Checked { module, res, cx, tr })
+    Some(Checked { module, res, cx, tr, combined })
 }
 
 pub struct Checked {
@@ -33,6 +33,8 @@ pub struct Checked {
     pub res: crate::resolve::Resolution,
     pub cx: TyCtx,
     pub tr: crate::typeck::TypeckResult,
+    /// The user text followed by the linked library text; spans index it.
+    pub combined: SourceFile,
 }
 
 /// Check and lower to SIR. `None` if the file has errors.

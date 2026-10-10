@@ -27,6 +27,7 @@ pub mod source;
 pub mod stdlib;
 pub mod sys;
 pub mod token;
+pub mod tools;
 pub mod tyctx;
 pub mod typeck;
 pub mod types;

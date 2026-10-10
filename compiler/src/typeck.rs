@@ -1061,7 +1061,7 @@ impl<'a> Checker<'a> {
                         None => {
                             let mut d = Diag::error("E0403", n.span, format!("`{owner}` has no field `{}`", n.name));
                             if let Some(s) = suggest(&n.name, field_defs.iter().map(|f| f.name.as_str())) {
-                                d = d.fix(n.span, s.to_string());
+                                d = d.guess(n.span, s.to_string());
                             }
                             self.diags.push(d);
                             self.cx.common.error
@@ -1142,7 +1142,7 @@ impl<'a> Checker<'a> {
             };
             let mut d = Diag::error("E0409", path.last().unwrap().span, format!("enum `{}` has no variant `{vname}`", def.name));
             if let Some(s) = suggest(vname, vs.iter().map(|v| v.name.as_str())) {
-                d = d.fix(path.last().unwrap().span, s.to_string());
+                d = d.guess(path.last().unwrap().span, s.to_string());
             } else {
                 d = d.note(format!("variants: {}", vs.iter().map(|v| v.name.as_str()).collect::<Vec<_>>().join(", ")));
             }
@@ -1874,7 +1874,7 @@ impl<'a> Checker<'a> {
                 None => {
                     let mut d = Diag::error("E0403", f.name.span, format!("`{owner}` has no field `{}`", f.name.name));
                     if let Some(s) = suggest(&f.name.name, defs.iter().map(|d| d.name.as_str())) {
-                        d = d.fix(f.name.span, s.to_string());
+                        d = d.guess(f.name.span, s.to_string());
                     } else {
                         d = d.note(format!("fields: {}", defs.iter().map(|d| d.name.as_str()).collect::<Vec<_>>().join(", ")));
                     }
@@ -2196,7 +2196,7 @@ impl<'a> Checker<'a> {
     fn unknown_member(&mut self, name: &Ident, what: &str, cands: &[String], param: Option<TyId>) {
         let mut d = Diag::error("E0425", name.span, format!("{what} `{}`", name.name));
         if let Some(s) = suggest(&name.name, cands.iter().map(|s| s.as_str())) {
-            d = d.fix(name.span, s.to_string());
+            d = d.guess(name.span, s.to_string());
         } else if let Some(p) = param {
             let shown = self.show(p);
             d = d.note(format!("methods of a generic parameter come from its bounds, e.g. `[{shown}: Show]`"));
