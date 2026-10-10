@@ -220,3 +220,10 @@ fn random_floats_natively() {
     let want: String = values.iter().map(|x| format!("{x:?}\n")).collect();
     assert_eq!(out.replace("\r\n", "\n"), want);
 }
+
+/// Clocks and sleeping: monotonic time advances across a sleep, the wall
+/// clock is past 2023, durations convert.
+#[test]
+fn time_natively() {
+    assert_eq!(same("time", "use std.io\nuse std.time\npub fn main() !io !time {\n    let start = time.now()\n    time.sleep(time.Duration.from_millis(20))\n    let d = time.elapsed(start)\n    io.print(\"{d.millis() >= 20} {d.millis() < 2000} {time.unix_millis() > 1700000000000} {time.Duration.from_secs(2).plus(time.Duration.from_millis(500)).millis()}\")\n}\n"), "true true true 2500\n");
+}

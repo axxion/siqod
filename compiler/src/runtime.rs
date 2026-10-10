@@ -76,6 +76,10 @@ pub const WINDOWS_IMPORTS: &[&str] = &[
     "FindClose",
     "GetCommandLineW",
     "GetEnvironmentVariableW",
+    "QueryPerformanceCounter",
+    "QueryPerformanceFrequency",
+    "GetSystemTimePreciseAsFileTime",
+    "Sleep",
 ];
 const EXIT_PROCESS: u32 = 0;
 const GET_STD_HANDLE: u32 = 1;

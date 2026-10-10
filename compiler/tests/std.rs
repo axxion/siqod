@@ -311,3 +311,11 @@ fn floats_show_like_rust() {
     let want: String = values.iter().map(|x| format!("{x:?}\n")).collect();
     assert_eq!(out, want);
 }
+
+#[test]
+fn time_module() {
+    let out = interp("use std.io\nuse std.time as clock\npub fn main() !io !time {\n    let d = clock.Duration.from_secs(3).minus(clock.Duration.from_millis(250))\n    let start = clock.now()\n    io.print(\"{d.millis()} {d.secs()} {d.nanos()} {clock.elapsed(start).nanos() >= 0}\")\n}\n").unwrap();
+    assert_eq!(out, "2750 2 2750000000 true\n");
+    assert_eq!(codes("use std.time\npub fn f() -> Int {\n    time.unix_millis()\n}\n"), vec!["E0440"]);
+    assert!(codes("use std.time\npub fn f() -> Int {\n    time.Duration.from_secs(1).millis()\n}\n").is_empty());
+}

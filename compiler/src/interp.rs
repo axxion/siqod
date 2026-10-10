@@ -653,6 +653,15 @@ impl<'p> Interp<'p> {
             }
             "List.with_capacity" => Val::List(Rc::new(Vec::with_capacity(int(&a[0])?.clamp(0, 1 << 20) as usize))),
             n if n.ends_with(".to") => self.convert(&a[0], ret)?,
+            "time.sys_monotonic" => {
+                static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+                Val::Int(START.get_or_init(std::time::Instant::now).elapsed().as_nanos() as i128)
+            }
+            "time.sys_wall" => Val::Int(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as i128)),
+            "time.sys_sleep" => {
+                std::thread::sleep(std::time::Duration::from_nanos(int(&a[0])?.max(0) as u64));
+                Val::Unit
+            }
             "Float.bits" => match a[0] {
                 Val::Float(x) => Val::Int(x.to_bits() as i64 as i128),
                 _ => return trap("expected a float"),

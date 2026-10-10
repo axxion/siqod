@@ -233,6 +233,7 @@ A function lists what it may do after its return type: `fn f() -> Int !io !panic
 | `!io` | all of `!fs !net !env !proc !time !rand`; `io.print` |
 | `!fs` | `std.fs` |
 | `!env` | `std.env` |
+| `!time` | `std.time` clocks and `sleep` |
 | `!panic` | `unwrap`, `expect`, `panic(...)`, `assert` |
 | `!unsafe` | `unsafe { }` blocks, raw pointers |
 | `!ffi` | calls to `extern` functions |
@@ -305,6 +306,7 @@ Mutating methods (`push`, `sort`, `insert`, ...) need a `var`.
 | `std.io` | `print(text: Str) !io` |
 | `std.env` | `args() -> List[Str]` (without the program name), `get(name) -> Opt[Str]` |
 | `std.fs` | `read_text`, `write_text`, `append_text`, `remove`, `create_dir`, `list_dir` (all return `Res[_, fs.Err]`), `exists(path) -> Bool`; `fs.Err` is `NotFound(path)`, `Denied(path)`, `Exists(path)`, `Other(path, message)` |
+| `std.time` | `now() -> time.Instant`, `elapsed(start) -> time.Duration`, `unix_millis()`, `sleep(d)` (all `!time`); `time.Duration.from_secs(n)` / `from_millis` / `from_nanos`, `d.secs()`, `d.millis()`, `d.nanos()`, `plus`, `minus`; `later.since(earlier)` |
 | `std.math` | `PI`, `E`, `min`, `max`, `clamp`, `abs`, `abs_float`, `gcd`, `pow(base, exp)`, `sqrt` |
 
 ## Low level

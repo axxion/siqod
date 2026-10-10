@@ -34,6 +34,12 @@ pub struct Sys {
     pub args: Label,
     /// (rdi: name) -> (Bool, Str)
     pub env_get: Label,
+    /// () -> nanoseconds on a monotonic clock
+    pub monotonic: Label,
+    /// () -> nanoseconds since 1970-01-01 UTC
+    pub wall: Label,
+    /// (rdi: nanoseconds) -> ()
+    pub sleep: Label,
     /// (rdi: List, unique; rsi: element, owned) -> List
     append: Label,
     /// (rdi: first, rsi: second) -> tuple
@@ -60,6 +66,9 @@ impl Sys {
             create_dir: a.new_label(),
             list_dir: a.new_label(),
             args: a.new_label(),
+            monotonic: a.new_label(),
+            wall: a.new_label(),
+            sleep: a.new_label(),
             env_get: a.new_label(),
             append: a.new_label(),
             pair: a.new_label(),
@@ -292,6 +301,7 @@ fn free(a: &mut Asm, rt: Runtime, r: Reg) {
 
 pub fn emit_linux(a: &mut Asm, rt: Runtime, s: Sys, strings: &mut Strings) {
     emit_common(a, rt, s);
+    emit_linux_time(a, s);
     let empty = strings.get(a, "");
 
     start(a, s.to_os);
@@ -651,6 +661,45 @@ pub fn emit_linux(a: &mut Asm, rt: Runtime, s: Sys, strings: &mut Strings) {
     }
 }
 
+const SYS_NANOSLEEP: i64 = 35;
+const SYS_CLOCK_GETTIME: i64 = 228;
+
+/// Clocks through `clock_gettime` (a timespec on the stack) and `nanosleep`.
+fn emit_linux_time(a: &mut Asm, s: Sys) {
+    for (label, clock) in [(s.monotonic, 1), (s.wall, 0)] {
+        start(a, label);
+        a.alu_ri(Alu::Sub, Size::B64, Reg::RSP, 24);
+        a.mov_ri(Reg::RDI, clock);
+        a.mov_rr(Size::B64, Reg::RSI, Reg::RSP);
+        syscall(a, SYS_CLOCK_GETTIME);
+        a.load(Size::B64, Reg::RAX, Mem::base(Reg::RSP, 0));
+        a.imul_rri(Size::B64, Reg::RAX, Reg::RAX, 1_000_000_000);
+        a.alu_rm(Alu::Add, Size::B64, Reg::RAX, Mem::base(Reg::RSP, 8));
+        a.alu_ri(Alu::Add, Size::B64, Reg::RSP, 24);
+        a.ret();
+    }
+    start(a, s.sleep);
+    {
+        let skip = a.new_label();
+        a.alu_ri(Alu::Sub, Size::B64, Reg::RSP, 24);
+        a.test_rr(Size::B64, Reg::RDI, Reg::RDI);
+        a.jcc(Cond::Le, skip);
+        // timespec { seconds, nanoseconds } from rdi nanoseconds.
+        a.mov_rr(Size::B64, Reg::RAX, Reg::RDI);
+        a.mov_ri(Reg::RDX, 0);
+        a.mov_ri(Reg::RCX, 1_000_000_000);
+        a.unary(crate::x64::Unary::Div, Size::B64, Reg::RCX);
+        a.store(Size::B64, Mem::base(Reg::RSP, 0), Reg::RAX);
+        a.store(Size::B64, Mem::base(Reg::RSP, 8), Reg::RDX);
+        a.mov_rr(Size::B64, Reg::RDI, Reg::RSP);
+        a.mov_ri(Reg::RSI, 0);
+        syscall(a, SYS_NANOSLEEP);
+        a.bind(skip);
+        a.alu_ri(Alu::Add, Size::B64, Reg::RSP, 24);
+        a.ret();
+    }
+}
+
 // ------------------------------------------------------------ Windows
 
 const CP_UTF8: i64 = 65001;
@@ -671,6 +720,54 @@ const CHUNK: i32 = 1 << 30;
 fn win(a: &mut Asm, name: &str) {
     let i = crate::runtime::WINDOWS_IMPORTS.iter().position(|n| *n == name).unwrap_or_else(|| panic!("`{name}` is not imported"));
     a.call_m(Mem::Sym(i as u32));
+}
+
+/// Clocks: the performance counter scaled to nanoseconds, the precise system
+/// time (100 ns units since 1601) moved to the Unix epoch, and `Sleep` in
+/// whole milliseconds, rounded up.
+fn emit_windows_time(a: &mut Asm, s: Sys) {
+    start(a, s.monotonic);
+    a.alu_ri(Alu::Sub, Size::B64, Reg::RSP, 56);
+    a.lea(Reg::RCX, Mem::base(Reg::RSP, 32));
+    win(a, "QueryPerformanceCounter");
+    a.lea(Reg::RCX, Mem::base(Reg::RSP, 40));
+    win(a, "QueryPerformanceFrequency");
+    // counter * 10^9 / frequency, through a 128-bit product.
+    a.load(Size::B64, Reg::RAX, Mem::base(Reg::RSP, 32));
+    a.mov_ri(Reg::RCX, 1_000_000_000);
+    a.unary(crate::x64::Unary::Mul, Size::B64, Reg::RCX);
+    a.load(Size::B64, Reg::RCX, Mem::base(Reg::RSP, 40));
+    a.unary(crate::x64::Unary::Div, Size::B64, Reg::RCX);
+    a.alu_ri(Alu::Add, Size::B64, Reg::RSP, 56);
+    a.ret();
+
+    start(a, s.wall);
+    a.alu_ri(Alu::Sub, Size::B64, Reg::RSP, 40);
+    a.lea(Reg::RCX, Mem::base(Reg::RSP, 32));
+    win(a, "GetSystemTimePreciseAsFileTime");
+    a.load(Size::B64, Reg::RAX, Mem::base(Reg::RSP, 32));
+    a.mov_ri(Reg::RCX, 116_444_736_000_000_000);
+    a.alu_rr(Alu::Sub, Size::B64, Reg::RAX, Reg::RCX);
+    a.imul_rri(Size::B64, Reg::RAX, Reg::RAX, 100);
+    a.alu_ri(Alu::Add, Size::B64, Reg::RSP, 40);
+    a.ret();
+
+    start(a, s.sleep);
+    {
+        let skip = a.new_label();
+        a.alu_ri(Alu::Sub, Size::B64, Reg::RSP, 40);
+        a.test_rr(Size::B64, Reg::RDI, Reg::RDI);
+        a.jcc(Cond::Le, skip);
+        a.lea(Reg::RAX, Mem::base(Reg::RDI, 999_999));
+        a.mov_ri(Reg::RDX, 0);
+        a.mov_ri(Reg::RCX, 1_000_000);
+        a.unary(crate::x64::Unary::Div, Size::B64, Reg::RCX);
+        a.mov_rr(Size::B64, Reg::RCX, Reg::RAX);
+        win(a, "Sleep");
+        a.bind(skip);
+        a.alu_ri(Alu::Add, Size::B64, Reg::RSP, 40);
+        a.ret();
+    }
 }
 
 /// Stack argument `n` (5th = 0) of the next Windows call.
@@ -694,6 +791,7 @@ fn wide_path(a: &mut Asm, s: Sys, star: bool) {
 
 pub fn emit_windows(a: &mut Asm, rt: Runtime, s: Sys, strings: &mut Strings) {
     emit_common(a, rt, s);
+    emit_windows_time(a, s);
     let empty = strings.get(a, "");
     // Frame: shadow space and up to four stack arguments, then two scratch slots.
     const FRAME: i32 = 80;

@@ -103,8 +103,8 @@ impl<'a> Walker<'a> {
         }
     }
 
-    /// Temporary until the standard library has signatures: a call through an
-    /// imported `std` module named after an effect performs that effect.
+    /// Until every library module ships with signatures: a call through an
+    /// imported `std` module that has none, named after an effect, performs that effect.
     fn module_effect(&mut self, callee: &Expr, span: Span) {
         let mut root = callee;
         while let ExprKind::Field { base, .. } | ExprKind::Index { base, .. } = &root.kind {
@@ -113,6 +113,10 @@ impl<'a> Walker<'a> {
         if let Some(Def::Import(i)) = self.def(root)
             && let ItemKind::Use(u) = &self.module.items[i as usize].kind
         {
+            // Shipped library modules declare their effects in their signatures.
+            if u.path.len() == 2 && crate::stdlib::source(&u.path[1].name).is_some() {
+                return;
+            }
             for seg in &u.path {
                 match seg.name.as_str() {
                     "fs" | "net" | "env" | "proc" | "time" | "rand" | "io" => self.perform(&seg.name, span),

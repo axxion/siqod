@@ -1276,6 +1276,7 @@ fn builtin_supported(name: &str, args: &[Value], f: &Func, cx: &TyCtx, ret: TyId
             ty(0).is_some_and(numeric) && numeric(ret)
         }
         "math.sqrt" | "fs.sys_read" | "fs.sys_write" | "fs.exists" | "fs.sys_remove" | "fs.sys_create_dir" | "fs.sys_list_dir" | "env.args" | "env.sys_get" => true,
+        "time.sys_monotonic" | "time.sys_wall" | "time.sys_sleep" => true,
         "panic" => ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Str)),
         // Lists of scalars or strings.
         "eq" if ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Builtin(crate::types::Builtin::List, a) if cx.scalar_size(a[0]).is_some() || matches!(cx.get(a[0]), Ty::Str))) => true,
@@ -2180,9 +2181,12 @@ impl<'a> FnGen<'a> {
                 let rt = self.runtime();
                 self.call_rt(rt.trap, &args[..1], None);
             }
-            "fs.sys_read" | "fs.sys_write" | "fs.exists" | "fs.sys_remove" | "fs.sys_create_dir" | "fs.sys_list_dir" | "env.args" | "env.sys_get" => {
+            "fs.sys_read" | "fs.sys_write" | "fs.exists" | "fs.sys_remove" | "fs.sys_create_dir" | "fs.sys_list_dir" | "env.args" | "env.sys_get" | "time.sys_monotonic" | "time.sys_wall" | "time.sys_sleep" => {
                 let s = self.heap.sys;
                 let target = match name {
+                    "time.sys_monotonic" => s.monotonic,
+                    "time.sys_wall" => s.wall,
+                    "time.sys_sleep" => s.sleep,
                     "fs.sys_read" => s.read,
                     "fs.sys_write" => s.write,
                     "fs.exists" => s.exists,

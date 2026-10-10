@@ -1728,11 +1728,12 @@ impl<'a> Checker<'a> {
                 _ => return c.error,
             }
         }
-        // Type path: `Enum.Variant` constructor or `Type.assoc_fn`.
-        if let ExprKind::Ident(en) = &base.kind
-            && let Some(Def::Item(_)) = self.res.uses.get(&base.span.lo)
-            && let Some(&id) = self.cx.adt_by_name.get(en)
+        // Type path: `Enum.Variant` constructor or `Type.assoc_fn`, possibly
+        // qualified by a library module (`time.Duration.from_secs`).
+        if let Some(en) = self.type_path(base)
+            && let Some(&id) = self.cx.adt_by_name.get(&en)
         {
+            let en = &en;
             let def = self.cx.adt(id).clone();
             if let Some((_, v)) = def.variant(&name.name) {
                 let (t, map) = self.fresh_adt(id);
@@ -1845,12 +1846,33 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// The name of the type `e` denotes: `Shape`, or `time.Duration` for a
+    /// library type reached through its module (or an alias of it).
+    fn type_path(&self, e: &Expr) -> Option<String> {
+        match &e.kind {
+            ExprKind::Ident(n) if matches!(self.res.uses.get(&e.span.lo), Some(Def::Item(_))) => Some(n.clone()),
+            ExprKind::Field { base, name } if matches!(self.res.uses.get(&name.span.lo), Some(Def::Item(_))) => match &base.kind {
+                ExprKind::Ident(m) if matches!(self.res.uses.get(&base.span.lo), Some(Def::Import(_))) => {
+                    let module = crate::stdlib::module_of(self.module, m).unwrap_or(m);
+                    Some(format!("{module}.{}", name.name))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     fn struct_lit(&mut self, e: &Expr, ty: &Expr, fields: &[FieldInit]) -> TyId {
         let c = self.cx.common;
         // Determine the struct (or struct variant) being built.
+        // `time.Duration { .. }`: a library struct named through its module.
+        let qualified = if matches!(ty.kind, ExprKind::Field { .. }) { self.type_path(ty) } else { None };
+        let path_name = qualified.clone().unwrap_or_else(|| n_of(ty).to_string());
         let target: Option<(TyId, Vec<FieldDef>, String, HashMap<String, TyId>)> = match &ty.kind {
-            ExprKind::Ident(_) | ExprKind::Index { .. } if self.cx.adt_by_name.contains_key(n_of(ty)) => {
-                let name = n_of(ty).to_string();
+            ExprKind::Ident(_) | ExprKind::Index { .. } | ExprKind::Field { .. }
+                if (qualified.is_some() || !matches!(ty.kind, ExprKind::Field { .. })) && self.cx.adt_by_name.contains_key(&path_name) =>
+            {
+                let name = path_name.clone();
                 let id = self.cx.adt_by_name[&name];
                 match self.cx.adt(id).kind.clone() {
                     AdtKind::Struct(fs) => {
