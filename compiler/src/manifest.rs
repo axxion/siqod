@@ -358,6 +358,19 @@ impl Manifest {
     }
 }
 
+/// A dependency found on disk, with the effects its dependents grant it.
+#[derive(Clone, Debug)]
+pub struct Resolved {
+    pub package: Package,
+    pub caps: Vec<String>,
+}
+
+/// Whether `version` meets the requirement `req`: the requirement's parts are a prefix.
+pub fn version_satisfies(version: &str, req: &str) -> bool {
+    let v: Vec<&str> = version.split('.').collect();
+    req.split('.').enumerate().all(|(i, p)| v.get(i) == Some(&p))
+}
+
 /// A package on disk.
 #[derive(Clone, Debug)]
 pub struct Package {
@@ -405,6 +418,69 @@ impl Package {
         let mut out = vec![];
         walk(&self.root.join("src"), &mut out);
         out
+    }
+
+    /// Every package this one depends on, directly or not, with the effects it is
+    /// granted. A package's grants cannot exceed what its dependent holds, and a
+    /// package reached from several dependents holds the union of their grants.
+    pub fn resolve_deps(&self) -> Result<Vec<Resolved>, String> {
+        let mut out: Vec<Resolved> = vec![];
+        self.collect_deps(None, &mut vec![self.manifest.name.clone()], &mut out)?;
+        Ok(out)
+    }
+
+    /// `held` is what this package may do: `None` for the root, which may do anything.
+    fn collect_deps(&self, held: Option<&[String]>, stack: &mut Vec<String>, out: &mut Vec<Resolved>) -> Result<(), String> {
+        for dep in &self.manifest.deps {
+            let Some(path) = &dep.path else {
+                return Err(format!("dependency `{}` of `{}` has no `path`; fetching by version is not available yet", dep.name, self.manifest.name));
+            };
+            let dir = self.root.join(path);
+            let file = dir.join(MANIFEST);
+            let text = std::fs::read_to_string(&file).map_err(|_| format!("dependency `{}` of `{}`: no `{MANIFEST}` at `{}`", dep.name, self.manifest.name, dir.display()))?;
+            let manifest = Manifest::parse(&text).map_err(|e| format!("{}: {e}", file.display()))?;
+            if manifest.name != dep.name {
+                return Err(format!("dependency `{}` of `{}` is the package `{}` at `{}`; the name must match", dep.name, self.manifest.name, manifest.name, dir.display()));
+            }
+            if let Some(req) = &dep.version
+                && !version_satisfies(&manifest.version, req)
+            {
+                return Err(format!("dependency `{}` of `{}` requires version {req}, but `{}` is {}", dep.name, self.manifest.name, dir.display(), manifest.version));
+            }
+            if stack.contains(&dep.name) {
+                return Err(format!("packages depend on each other: {} -> {}", stack.join(" -> "), dep.name));
+            }
+            if let Some(held) = held
+                && let Some(extra) = dep.caps.iter().find(|c| *c != "panic" && !held.contains(c))
+            {
+                return Err(format!("`{}` grants `{}` the capability `{extra}`, which `{}` does not hold itself", self.manifest.name, dep.name, self.manifest.name));
+            }
+            let package = Package { root: dir.canonicalize().unwrap_or(dir), manifest };
+            let known = out.iter().position(|r| r.package.manifest.name == dep.name);
+            let grants = match known {
+                Some(i) => {
+                    if out[i].package.root != package.root {
+                        return Err(format!("two different packages are named `{}`: `{}` and `{}`", dep.name, out[i].package.root.display(), package.root.display()));
+                    }
+                    let mut caps = out[i].caps.clone();
+                    for c in &dep.caps {
+                        if !caps.contains(c) {
+                            caps.push(c.clone());
+                        }
+                    }
+                    out[i].caps = caps.clone();
+                    caps
+                }
+                None => {
+                    out.push(Resolved { package: package.clone(), caps: dep.caps.clone() });
+                    dep.caps.clone()
+                }
+            };
+            stack.push(dep.name.clone());
+            package.collect_deps(Some(&grants), stack, out)?;
+            stack.pop();
+        }
+        Ok(())
     }
 
     /// Where build products go.

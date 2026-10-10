@@ -340,7 +340,7 @@ allow = ["fs", "net", "async"]
 http = "1.2"
 postgres = { version = "0.9", caps = ["net"] }
 ```
-- **Capabilities.** A dependency using an effect it was not granted fails the build. Supply-chain attacks need a capability they do not get.
+- **Capabilities.** A dependency using an effect it was not granted fails the build (E0214). Supply-chain attacks need a capability they do not get. A dependency is `name = { path = "../name", caps = [..] }`; its modules are `use name.x` and `use name` (its `src/lib.sq`). A package cannot grant a dependency more than it holds itself.
 - Lock file with content hashes; builds are reproducible bit for bit.
 - Semantic versioning is enforced: a breaking change to the public API requires a major version.
 - Editions let the language evolve without breaking old code; `siq migrate` upgrades it.

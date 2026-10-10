@@ -14,6 +14,7 @@ use std::collections::HashSet;
 
 use crate::ast::*;
 use crate::diag::Diag;
+use crate::source::SourceFile;
 
 /// The top-level names a module defines, which get qualified.
 fn defined(items: &[Item]) -> HashSet<String> {
@@ -32,22 +33,34 @@ fn defined(items: &[Item]) -> HashSet<String> {
     names
 }
 
-/// Point `use pkg.x.y` at the module `<package>.x.y`, and report imports of
-/// modules that do not exist or that import each other in a cycle.
-pub fn wire_imports(module: &mut Module, package: &str, diags: &mut Vec<Diag>) {
+/// Point `use pkg.x.y` and `use dep.x.y` at the modules `<package>.x.y`, and
+/// report imports of modules that do not exist or that import each other in a cycle.
+pub fn wire_imports(module: &mut Module, file: &SourceFile, diags: &mut Vec<Diag>) {
+    let root = file.package.clone().unwrap_or_default();
     let known: HashSet<String> = module.items.iter().filter_map(|i| i.origin.clone()).collect();
     // (importer module, imported module, where) for each import of a package module.
     let mut edges: Vec<(String, String, crate::source::Span)> = vec![];
     for item in &mut module.items {
-        let ItemKind::Use(u) = &mut item.kind else { continue };
-        if u.path.first().is_none_or(|p| p.name != "pkg") {
+        if item.from_std() {
             continue;
         }
-        u.path[0].name = package.to_string();
+        // A module id starts with its package's name; the root's own items have no id.
+        let from = item.origin.as_deref().map_or(root.as_str(), |o| o.split('.').next().unwrap_or(o)).to_string();
+        let ItemKind::Use(u) = &mut item.kind else { continue };
+        let deps: &[String] = file.graph.iter().find(|p| p.name == from).map_or(&[], |p| &p.deps);
+        let names: Vec<String> = u.path.iter().map(|p| p.name.clone()).collect();
+        let Some((package, path)) = crate::program::target(&from, deps, &names) else { continue };
+        let first = u.path[0].clone();
+        if u.path.len() == 1 && u.alias.is_none() {
+            u.alias = Some(first.clone());
+        }
+        let mut new_path = vec![Ident { name: package.clone(), span: first.span }];
+        new_path.extend(path.iter().enumerate().map(|(i, n)| Ident { name: n.clone(), span: u.path.get(i + 1).map_or(first.span, |p| p.span) }));
+        u.path = new_path;
         let id = u.path.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(".");
         if !known.contains(&id) {
-            let file = id.strip_prefix(&format!("{package}.")).unwrap_or(&id).replace('.', "/");
-            diags.push(Diag::error("E0212", item.span, format!("the package has no module `{id}`")).note(format!("it would be the file `src/{file}.sq`")));
+            let at = crate::program::module_file(std::path::Path::new(""), &path);
+            diags.push(Diag::error("E0212", item.span, format!("the package has no module `{id}`")).note(format!("it would be the file `{}`", at.to_string_lossy().replace("\\", "/"))));
         } else if let Some(from) = &item.origin {
             edges.push((from.clone(), id, item.span));
         }

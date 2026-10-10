@@ -21,8 +21,9 @@ pub fn check(file: &SourceFile, diags: &mut Vec<Diag>) -> Option<Checked> {
     if diag::has_syntax_errors(diags) {
         return None;
     }
-    if let Some(package) = &file.package {
-        crate::qualify::wire_imports(&mut module, package, diags);
+    if file.package.is_some() {
+        crate::qualify::wire_imports(&mut module, file, diags);
+        crate::caps::check(&module, file, diags);
     }
     let user_len = file.text.len() as u32;
     let combined = crate::stdlib::link(file, &mut module);

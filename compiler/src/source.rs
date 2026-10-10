@@ -36,6 +36,16 @@ pub struct Part {
     pub module: Option<String>,
 }
 
+/// A package in a program: the names it can import and the effects it may perform.
+#[derive(Clone, Debug, Default)]
+pub struct PackageInfo {
+    pub name: String,
+    /// Names of its dependencies.
+    pub deps: Vec<String>,
+    /// Effects granted to it (the root package is unrestricted and is not listed).
+    pub caps: Vec<String>,
+}
+
 /// Source text. A package program joins its files into one text, each file a
 /// `Part`, so spans stay plain byte ranges and lines are counted per file.
 pub struct SourceFile {
@@ -46,6 +56,8 @@ pub struct SourceFile {
     parts: Vec<Part>,
     /// The package name, for programs made of several files.
     pub package: Option<String>,
+    /// The packages beside the root that the program draws on.
+    pub graph: Vec<PackageInfo>,
 }
 
 impl SourceFile {
@@ -59,11 +71,11 @@ impl SourceFile {
         }
         let name = name.into();
         let parts = vec![Part { name: name.clone(), lo: 0, hi: text.len() as u32, module: None }];
-        SourceFile { name, text, line_starts, parts, package: None }
+        SourceFile { name, text, line_starts, parts, package: None, graph: vec![] }
     }
 
     /// A program of several files: the root first, then modules as `(file name, module id, text)`.
-    pub fn program(package: &str, root_name: impl Into<String>, root: &str, modules: Vec<(String, String, String)>) -> SourceFile {
+    pub fn program(package: &str, graph: Vec<PackageInfo>, root_name: impl Into<String>, root: &str, modules: Vec<(String, String, String)>) -> SourceFile {
         let mut text = root.to_string();
         let root_name = root_name.into();
         let mut parts = vec![Part { name: root_name.clone(), lo: 0, hi: text.len() as u32, module: None }];
@@ -76,6 +88,7 @@ impl SourceFile {
         let mut file = SourceFile::new(root_name, text);
         file.parts = parts;
         file.package = Some(package.to_string());
+        file.graph = graph;
         file
     }
 

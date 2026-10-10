@@ -161,7 +161,13 @@ fn package_of(path: &str) -> Option<siqod::manifest::Package> {
 fn load(path: &str) -> Result<SourceFile, ExitCode> {
     let plain = load_plain(path)?;
     match package_of(path) {
-        Some(package) => Ok(siqod::program::load(&package, &plain.name, &plain.text)),
+        Some(package) => {
+            let deps = package.resolve_deps().map_err(|e| {
+                eprintln!("error: {e}");
+                ExitCode::from(2)
+            })?;
+            Ok(siqod::program::load(&package, &deps, &plain.name, &plain.text))
+        }
         None => Ok(plain),
     }
 }

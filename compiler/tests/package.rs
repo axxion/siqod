@@ -190,3 +190,104 @@ fn names_and_aliases_inside_modules_follow_the_rules() {
     assert!(err.contains("E0201"), "{err}");
     let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
 }
+
+/// An app with a dependency `greet` next door (`libs/greet`); `deps` is the app's `[deps]` line.
+fn with_dep(name: &str, deps: &str, app: &str, lib: &str, extra: &str) -> PathBuf {
+    let dir = scratch(name);
+    assert!(siq(&dir, &["new", "app"]).status.success());
+    let pkg = dir.join("app");
+    let mut manifest = std::fs::read_to_string(pkg.join("siq.toml")).unwrap();
+    manifest.push_str(&format!("\n[deps]\n{deps}\n"));
+    std::fs::write(pkg.join("siq.toml"), manifest).unwrap();
+    std::fs::write(pkg.join("src/main.sq"), app).unwrap();
+    let lib_dir = dir.join("libs/greet");
+    std::fs::create_dir_all(lib_dir.join("src")).unwrap();
+    std::fs::write(lib_dir.join("siq.toml"), "[package]\nname = \"greet\"\nversion = \"1.4.2\"\nedition = \"2027\"\n").unwrap();
+    std::fs::write(lib_dir.join("src/lib.sq"), lib).unwrap();
+    std::fs::write(lib_dir.join("src/extra.sq"), extra).unwrap();
+    pkg
+}
+
+const GREET_LIB: &str = "use pkg.extra\n\npub struct Greeting {\n    pub text: Str\n}\n\npub fn hello(name: Str) -> Greeting {\n    Greeting { text: \"Hello, {name}{extra.mark()}\" }\n}\n";
+const GREET_EXTRA: &str = "pub fn mark() -> Str {\n    \"!\"\n}\n";
+const GREET_APP: &str = "use std.io\nuse greet\nuse greet.extra as e\n\npub fn main() !io {\n    let g = greet.hello(\"Ada\")\n    io.print(\"{g.text} {e.mark()}\")\n}\n";
+
+#[test]
+fn a_path_dependency_provides_modules() {
+    let pkg = with_dep("dep-ok", "greet = { path = \"../libs/greet\", version = \"1.4\" }", GREET_APP, GREET_LIB, GREET_EXTRA);
+    let out = siq(&pkg, &["run"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), "Hello, Ada! !\n");
+    let out = siq(&pkg, &["build"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let exe = pkg.join("target").join(if cfg!(windows) { "app.exe" } else { "app" });
+    assert_eq!(text(&Command::new(&exe).output().unwrap().stdout), "Hello, Ada! !\n");
+    let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
+}
+
+#[test]
+fn a_dependency_gets_only_the_capabilities_it_is_granted() {
+    let lib = "use std.io\n\npub fn hello() !io {\n    io.print(\"hi\")\n}\n";
+    let app = "use std.io\nuse greet\n\npub fn main() !io {\n    greet.hello()\n}\n";
+    let pkg = with_dep("dep-caps", "greet = { path = \"../libs/greet\" }", app, lib, "");
+    let out = siq(&pkg, &["check"]);
+    assert!(!out.status.success());
+    let err = text(&out.stderr);
+    assert!(err.contains("E0214") && err.contains("package `greet` is not granted the capability `io`"), "{err}");
+    // The report points into the dependency's file.
+    assert!(err.contains("greet/src/lib.sq:3:"), "{err}");
+    // Granting it makes the same program build and run.
+    let manifest = std::fs::read_to_string(pkg.join("siq.toml")).unwrap().replace("{ path = \"../libs/greet\" }", "{ path = \"../libs/greet\", caps = [\"io\"] }");
+    std::fs::write(pkg.join("siq.toml"), manifest).unwrap();
+    let out = siq(&pkg, &["run"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), "hi\n");
+    let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
+}
+
+#[test]
+fn foreign_functions_need_the_ffi_capability() {
+    let lib = "extern \"c\" {\n    fn getpid() -> Int\n}\n\npub fn pid() -> Int !ffi !unsafe {\n    getpid()\n}\n";
+    let app = "use greet\n\npub fn main() {\n}\n";
+    let pkg = with_dep("dep-ffi", "greet = { path = \"../libs/greet\" }", app, lib, "");
+    let out = siq(&pkg, &["check"]);
+    let err = text(&out.stderr);
+    assert!(err.contains("`ffi`") && err.contains("`unsafe`"), "{err}");
+    let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
+}
+
+#[test]
+fn dependency_declarations_are_checked() {
+    // A dependency without a path, a name that is not the package's, a version it does
+    // not meet, and a missing directory are each reported before compiling.
+    for (deps, message) in [
+        ("greet = \"1.4\"", "has no `path`"),
+        ("other = { path = \"../libs/greet\" }", "the name must match"),
+        ("greet = { path = \"../libs/greet\", version = \"2\" }", "requires version 2"),
+        ("greet = { path = \"../libs/nowhere\" }", "no `siq.toml`"),
+    ] {
+        let pkg = with_dep("dep-bad", deps, GREET_APP, GREET_LIB, GREET_EXTRA);
+        let out = siq(&pkg, &["check"]);
+        assert_eq!(out.status.code(), Some(2), "{deps}");
+        assert!(text(&out.stderr).contains(message), "{deps}: {}", text(&out.stderr));
+        let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
+    }
+}
+
+#[test]
+fn a_dependency_cannot_grant_what_it_does_not_hold() {
+    let pkg = with_dep("dep-chain", "greet = { path = \"../libs/greet\", caps = [\"io\"] }", GREET_APP, GREET_LIB, GREET_EXTRA);
+    // greet depends on `deep`, asking for `net` that the app never gave greet.
+    let greet = pkg.parent().unwrap().join("libs/greet");
+    let mut manifest = std::fs::read_to_string(greet.join("siq.toml")).unwrap();
+    manifest.push_str("\n[deps]\ndeep = { path = \"../deep\", caps = [\"net\"] }\n");
+    std::fs::write(greet.join("siq.toml"), manifest).unwrap();
+    let deep = pkg.parent().unwrap().join("libs/deep");
+    std::fs::create_dir_all(deep.join("src")).unwrap();
+    std::fs::write(deep.join("siq.toml"), "[package]\nname = \"deep\"\nversion = \"0.1.0\"\nedition = \"2027\"\n").unwrap();
+    std::fs::write(deep.join("src/lib.sq"), "pub fn f() -> Int {\n    1\n}\n").unwrap();
+    let out = siq(&pkg, &["check"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(text(&out.stderr).contains("`greet` grants `deep` the capability `net`"), "{}", text(&out.stderr));
+    let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
+}

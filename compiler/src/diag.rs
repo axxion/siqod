@@ -175,6 +175,7 @@ pub const CODES: &[(&str, &str)] = &[
     ("E0211", "An item is private to its module. Mark it `pub` to use it from another module."),
     ("E0212", "A `use pkg.x.y` names no module of the package: the file `src/x/y.sq` does not exist."),
     ("E0213", "Modules import each other in a cycle. Move the shared items into a module both can import."),
+    ("E0214", "A dependency performs an effect it was not granted. Grant it in `[deps]` with `caps = [..]`, or choose another dependency."),
     ("E0210", "Naming convention violated. Types, traits, variants, type parameters: PascalCase. Functions, variables, fields, modules: snake_case. Constants: SCREAMING_CASE."),
     ("E0300", "Wrong number of generic arguments for a type (e.g. `List[Int, Int]`, or `Opt` without `[T]`)."),
     ("E0301", "A trait was used as a type. Use a generic parameter `[T: Trait]` (static dispatch) or `dyn Trait` (dynamic dispatch)."),
