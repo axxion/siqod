@@ -1,6 +1,7 @@
 //! Siqod compiler library.
 
 pub mod ast;
+pub mod consteval;
 pub mod diag;
 pub mod exhaust;
 pub mod json;

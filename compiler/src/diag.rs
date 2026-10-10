@@ -195,6 +195,12 @@ pub const CODES: &[(&str, &str)] = &[
     ("E0431", "A `let` or `for` pattern can fail to match. Destructure only irrefutable shapes (tuples, structs); use `match` for enums."),
     ("W0002", "Unreachable match arm: earlier arms already cover every value it matches."),
     ("W0003", "A `_` arm on an enum covers only a few variants; naming them makes the compiler flag variants added later."),
+    ("E0432", "`?` cannot be used here: the enclosing function does not return `Opt`/`Res`, or the error type cannot be converted. Errors convert automatically into an enum with exactly one variant holding that error type, or through `impl From[E1] for E2`."),
+    ("E0433", "`?` mixes `Opt` and `Res`. Convert explicitly: `x.ok_or(error)?` or `x.ok()?`."),
+    ("E0434", "`ensures |r|` names the result of a function that returns nothing."),
+    ("E0435", "A contract is violated by constant inputs known at compile time (a call with literal arguments, a struct literal, or a `requires` that is always false)."),
+    ("E0437", "A `Res` value is discarded. Propagate it with `?`, handle it with `match`, or discard it explicitly with `let _ = ...`."),
+    ("W0005", "A contract is always true and checks nothing."),
     ("W0001", "Unused binding. Remove it, or prefix it with `_` to mark it as intentionally unused."),
     ("E0112", "A closure with an explicit return type must have a block body: `|x: Int| -> Int { x + 1 }`."),
 ];

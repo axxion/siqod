@@ -15,6 +15,7 @@ use std::collections::HashMap;
 
 use crate::ast::*;
 use crate::diag::Diag;
+use crate::consteval::{self, Val};
 use crate::exhaust::{Ctor, Matcher, P, Wit};
 use crate::resolve::{Def, Resolution, suggest};
 use crate::source::Span;
@@ -28,7 +29,20 @@ enum VarKind {
     FloatLit,
 }
 
+/// How `?` converts the error of a `Res` into the enclosing function's error type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TryConv {
+    /// Same type, or `Opt` into `Opt`.
+    Identity,
+    /// Wrapped in the single variant of the target enum that holds exactly that error.
+    Variant(AdtId, u32),
+    /// Through `impl From[E1] for E2`.
+    From,
+}
+
 pub struct TypeckResult {
+    /// Error conversion performed by each `?`, keyed by the `?` expression span.
+    pub try_convs: HashMap<(u32, u32), TryConv>,
     /// Type of every expression, keyed by its span.
     pub expr_types: HashMap<(u32, u32), TyId>,
     /// Type of every local binding (indexed by resolver local id).
@@ -59,6 +73,10 @@ enum Pending {
     Match { ty: TyId, arms: Vec<(Pat, bool, Span)> },
     /// `let` / `for` patterns must match every value.
     Irrefutable { ty: TyId, pat: Pat, what: &'static str },
+    /// `?` on `inner` inside a function returning `ret`.
+    Try { inner: TyId, ret: TyId, span: Span },
+    /// An expression statement whose value is discarded.
+    Discarded { ty: TyId, span: Span, ret: TyId },
 }
 
 /// A resolved method or associated function.
@@ -80,6 +98,9 @@ pub struct Checker<'a> {
     /// Parameter modes of method callees, keyed by the callee span.
     method_modes: HashMap<(u32, u32), Vec<ParamMode>>,
     pending: Vec<Pending>,
+    try_convs: HashMap<(u32, u32), TryConv>,
+    fn_decls: HashMap<&'a str, &'a FnDecl>,
+    struct_decls: HashMap<&'a str, &'a StructDecl>,
 }
 
 pub fn check(module: &Module, res: &Resolution, cx: &mut TyCtx, diags: &mut Vec<Diag>) -> TypeckResult {
@@ -95,6 +116,23 @@ pub fn check(module: &Module, res: &Resolution, cx: &mut TyCtx, diags: &mut Vec<
         fcx: vec![],
         method_modes: HashMap::new(),
         pending: vec![],
+        try_convs: HashMap::new(),
+        fn_decls: module
+            .items
+            .iter()
+            .filter_map(|i| match &i.kind {
+                ItemKind::Fn(f) => Some((f.name.name.as_str(), f)),
+                _ => None,
+            })
+            .collect(),
+        struct_decls: module
+            .items
+            .iter()
+            .filter_map(|i| match &i.kind {
+                ItemKind::Struct(s) => Some((s.name.name.as_str(), s)),
+                _ => None,
+            })
+            .collect(),
     };
     c.check_module();
     c.finish()
@@ -358,6 +396,23 @@ impl<'a> Checker<'a> {
                         self.diags.push(d);
                     }
                 }
+                Pending::Try { inner, ret, span } => self.check_try(inner, ret, span),
+                Pending::Discarded { ty, span, ret } => {
+                    let ty = self.zonk(ty);
+                    if let Ty::Adt(id, _) = self.cx.get(ty)
+                        && *id == self.cx.res
+                    {
+                        let ret = self.zonk(ret);
+                        let returns_res = matches!(self.cx.get(ret), Ty::Adt(r, _) if *r == self.cx.res);
+                        let mut d = Diag::error("E0437", span, "this `Res` is discarded; an error here would go unnoticed");
+                        d = if returns_res {
+                            d.fix(Span::new(span.hi, span.hi), "?").note("propagate the error with `?`, or handle it with `match`")
+                        } else {
+                            d.fix(Span::new(span.lo, span.lo), "let _ = ").note("handle it with `match`, or discard it explicitly with `let _ = ...`")
+                        };
+                        self.diags.push(d);
+                    }
+                }
                 Pending::Irrefutable { ty, pat, what } => {
                     let ty = self.zonk(ty);
                     if matches!(self.cx.get(ty), Ty::Error) {
@@ -377,6 +432,108 @@ impl<'a> Checker<'a> {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    fn check_try(&mut self, inner: TyId, ret: TyId, span: Span) {
+        let inner = self.zonk(inner);
+        let ret = self.zonk(ret);
+        let (opt, res) = (self.cx.opt, self.cx.res);
+        let (Ty::Adt(i, iargs), rt) = (self.cx.get(inner).clone(), self.cx.get(ret).clone()) else { return };
+        if !matches!(rt, Ty::Adt(..)) || matches!(rt, Ty::Adt(r, _) if r != opt && r != res) {
+            if matches!(rt, Ty::Var(_) | Ty::Error) {
+                return;
+            }
+            let rs = self.cx.show(ret);
+            let want = if i == opt { "Opt[...]".to_string() } else { format!("Res[{rs}, {}]", self.cx.show(iargs[1])) };
+            self.diags.push(
+                Diag::error("E0432", span, format!("`?` returns early on failure, but the enclosing function returns `{rs}`"))
+                    .note(format!("change the return type to `{want}`, or handle the failure with `match`")),
+            );
+            return;
+        }
+        let Ty::Adt(r, rargs) = rt else { return };
+        let key = (span.lo, span.hi);
+        if i == opt && r == opt {
+            self.try_convs.insert(key, TryConv::Identity);
+            return;
+        }
+        if i != r {
+            let (from, to, how) = if i == opt { ("an `Opt`", "a `Res`", "`x.ok_or(error)?`") } else { ("a `Res`", "an `Opt`", "`x.ok()?`") };
+            self.diags.push(Diag::error("E0433", span, format!("`?` on {from} inside a function returning {to}")).note(format!("convert explicitly: {how}")));
+            return;
+        }
+        let (e1, e2) = (iargs[1], rargs[1]);
+        if matches!(self.cx.get(e1), Ty::Var(_) | Ty::Error) || matches!(self.cx.get(e2), Ty::Var(_) | Ty::Error) || e1 == e2 {
+            self.try_convs.insert(key, TryConv::Identity);
+            return;
+        }
+        // Automatic wrapping: the target error enum has exactly one variant holding exactly `e1`.
+        if let Ty::Adt(eid, eargs) = self.cx.get(e2).clone()
+            && let AdtKind::Enum(vs) = self.cx.adt(eid).kind.clone()
+        {
+            let map: HashMap<String, TyId> = self.cx.adt(eid).generics.iter().cloned().zip(eargs).collect();
+            let mut hits = vec![];
+            for (vi, v) in vs.iter().enumerate() {
+                if !v.named && v.fields.len() == 1 && self.cx.subst(v.fields[0].ty, &map) == e1 {
+                    hits.push(vi);
+                }
+            }
+            if hits.len() == 1 {
+                self.try_convs.insert(key, TryConv::Variant(eid, hits[0] as u32));
+                return;
+            }
+        }
+        // `impl From[E1] for E2`.
+        if let Some(head) = self.cx.head(e2)
+            && self.cx.impls.iter().any(|im| im.trait_.as_deref() == Some("From") && self.cx.head(im.target) == Some(head) && im.trait_args.first() == Some(&e1))
+        {
+            self.try_convs.insert(key, TryConv::From);
+            return;
+        }
+        let (a, b) = (self.cx.show(e1), self.cx.show(e2));
+        self.diags.push(
+            Diag::error("E0432", span, format!("`?` cannot convert error `{a}` into `{b}`"))
+                .note(format!("add a variant holding it to `{b}` (e.g. `Wrapped({a})`), or implement `From[{a}] for {b}`")),
+        );
+    }
+
+    /// Check a contract against literal inputs. `bind` maps names to known values.
+    fn static_contract(&mut self, cond: &Expr, bind: &HashMap<String, Val>, span: Span, what: &str) {
+        let env = |n: &str| bind.get(n).cloned().or_else(|| self.const_val(n));
+        if let Some(Val::Bool(false)) = consteval::eval(cond, &env) {
+            let mut names: Vec<&String> = bind.keys().filter(|k| mentions(cond, k)).collect();
+            names.sort();
+            let given = names.iter().map(|n| format!("{n} = {}", bind[*n])).collect::<Vec<_>>().join(", ");
+            let text = expr_text(cond);
+            let mut d = Diag::error("E0435", span, format!("{what} violates `{text}`"));
+            if !given.is_empty() {
+                d = d.note(format!("with {given}"));
+            }
+            self.diags.push(d);
+        }
+    }
+
+    /// Value of a module constant initialized with a literal expression.
+    fn const_val(&self, name: &str) -> Option<Val> {
+        self.module.items.iter().find_map(|i| match &i.kind {
+            ItemKind::Const(c) if c.name.name == name => consteval::eval(&c.value, &|_| None),
+            _ => None,
+        })
+    }
+
+    /// Contracts that are constant regardless of inputs.
+    fn constant_contracts(&mut self, f: &FnDecl) {
+        let params: Vec<&str> = f.params.iter().map(|p| p.name.name.as_str()).collect();
+        for r in &f.requires {
+            if params.iter().any(|p| mentions(r, p)) {
+                continue;
+            }
+            match consteval::eval(r, &|n| self.const_val(n)) {
+                Some(Val::Bool(false)) => self.diags.push(Diag::error("E0435", r.span, "this `requires` is always false; the function can never be called")),
+                Some(Val::Bool(true)) => self.diags.push(Diag::warning("W0005", r.span, "this contract is always true").fix(r.span, "true").note("remove it")),
+                _ => {}
             }
         }
     }
@@ -411,7 +568,7 @@ impl<'a> Checker<'a> {
             let t = self.locals[i].unwrap_or(self.cx.common.error);
             local_types.push(self.zonk(t));
         }
-        TypeckResult { expr_types: self.expr_types, local_types }
+        TypeckResult { expr_types: self.expr_types, local_types, try_convs: self.try_convs }
     }
 
     // ------------------------------------------------------------ helpers
@@ -642,9 +799,13 @@ impl<'a> Checker<'a> {
             let b = self.cx.common.bool;
             self.check_expr(r, Some(b));
         }
+        self.constant_contracts(f);
         for en in &f.ensures {
             if let Some(b) = &en.binding {
                 self.set_local(b, sig.ret);
+                if sig.ret == self.cx.common.unit {
+                    self.diags.push(Diag::error("E0434", b.span, format!("`ensures |{}|` names the result, but `{}` returns nothing", b.name, f.name.name)));
+                }
             }
             let b = self.cx.common.bool;
             self.check_expr(&en.cond, Some(b));
@@ -667,6 +828,8 @@ impl<'a> Checker<'a> {
                 }
                 StmtKind::Expr(e) => {
                     let t = self.check_expr(e, None);
+                    let ret = self.fcx.last().map(|f| f.ret).unwrap_or(self.cx.common.unit);
+                    self.pending.push(Pending::Discarded { ty: t, span: e.span, ret });
                     let t = self.shallow(t);
                     if matches!(self.cx.get(t), Ty::Never) {
                         diverges = true;
@@ -1075,9 +1238,23 @@ impl<'a> Checker<'a> {
             ExprKind::Try(inner) => {
                 let t = self.check_expr(inner, None);
                 let t = self.shallow(t);
+                let ret = self.fcx.last().map(|f| f.ret).unwrap_or(c.unit);
                 match self.cx.get(t).clone() {
-                    Ty::Adt(id, args) if id == self.cx.opt || id == self.cx.res => args[0],
-                    Ty::Var(_) | Ty::Error => self.fresh(),
+                    Ty::Adt(id, args) if id == self.cx.opt || id == self.cx.res => {
+                        // A closure whose return type is still open takes the shape `?` needs.
+                        let rs = self.shallow(ret);
+                        if matches!(self.cx.get(rs), Ty::Var(_)) {
+                            let v = self.fresh();
+                            let shape = if id == self.cx.opt { self.cx.opt_of(v) } else { self.cx.res_of(v, args[1]) };
+                            self.unify(rs, shape);
+                        }
+                        self.pending.push(Pending::Try { inner: t, ret, span: e.span });
+                        args[0]
+                    }
+                    Ty::Var(_) | Ty::Error => {
+                        self.pending.push(Pending::Try { inner: t, ret, span: e.span });
+                        self.fresh()
+                    }
                     _ => {
                         let s = self.show(t);
                         self.diags.push(Diag::error("E0414", e.span, format!("`?` needs an `Opt` or `Res` value, found `{s}`")));
@@ -1309,6 +1486,23 @@ impl<'a> Checker<'a> {
 
     fn call(&mut self, e: &Expr, callee: &Expr, args: &[Arg]) -> TyId {
         let c = self.cx.common;
+        if let ExprKind::Ident(n) = &callee.kind
+            && let Some(Def::Item(_)) = self.res.uses.get(&callee.span.lo)
+            && let Some(f) = self.fn_decls.get(n.as_str()).copied()
+            && !f.requires.is_empty()
+        {
+            let mut bind = HashMap::new();
+            for (p, a) in f.params.iter().zip(args) {
+                if let Some(v) = consteval::eval(&a.expr, &|n| self.const_val(n)) {
+                    bind.insert(p.name.name.clone(), v);
+                }
+            }
+            if !bind.is_empty() {
+                for r in &f.requires {
+                    self.static_contract(r, &bind, e.span, &format!("this call to `{n}`"));
+                }
+            }
+        }
         // Enum variant constructor through a path: `Shape.Circle(1.0)`.
         let ct = self.check_expr(callee, None);
         let ct = self.shallow(ct);
@@ -1661,6 +1855,19 @@ impl<'a> Checker<'a> {
                 Diag::error("E0402", e.span, format!("missing field{} {} in `{owner}`", if missing.len() == 1 { "" } else { "s" }, names.join(", ")))
                     .fix(close, format!("{sep}{} ", insert.join(", "))),
             );
+        }
+        if let Some(sd) = self.struct_decls.get(owner.as_str()).copied()
+            && !sd.invariants.is_empty()
+        {
+            let mut bind = HashMap::new();
+            for f in fields {
+                if let Some(v) = f.value.as_ref().and_then(|v| consteval::eval(v, &|n| self.const_val(n))) {
+                    bind.insert(f.name.name.clone(), v);
+                }
+            }
+            for inv in &sd.invariants {
+                self.static_contract(inv, &bind, e.span, &format!("this `{owner}` value"));
+            }
         }
         t
     }
@@ -2033,6 +2240,60 @@ impl<'a> Checker<'a> {
     }
 }
 
+/// Does `e` mention the name `n`?
+fn mentions(e: &Expr, n: &str) -> bool {
+    match &e.kind {
+        ExprKind::Ident(x) => x == n,
+        ExprKind::Unary { expr, .. } | ExprKind::Field { base: expr, .. } => mentions(expr, n),
+        ExprKind::Binary { lhs, rhs, .. } => mentions(lhs, n) || mentions(rhs, n),
+        ExprKind::Call { callee, args } => mentions(callee, n) || args.iter().any(|a| mentions(&a.expr, n)),
+        _ => false,
+    }
+}
+
+/// Source-like rendering of a contract expression for messages.
+fn expr_text(e: &Expr) -> String {
+    match &e.kind {
+        ExprKind::Ident(n) => n.clone(),
+        ExprKind::Int(v) => v.to_string(),
+        ExprKind::Float(v) => format!("{v:?}"),
+        ExprKind::Bool(b) => b.to_string(),
+        ExprKind::Unary { op, expr } => {
+            let o = match op {
+                UnOp::Neg => "-",
+                UnOp::Not => "not ",
+                UnOp::BitNot => "~",
+            };
+            format!("{o}{}", expr_text(expr))
+        }
+        ExprKind::Binary { op, lhs, rhs } => {
+            let o = match op {
+                BinOp::Or => "or",
+                BinOp::And => "and",
+                BinOp::Eq => "==",
+                BinOp::Ne => "!=",
+                BinOp::Lt => "<",
+                BinOp::Le => "<=",
+                BinOp::Gt => ">",
+                BinOp::Ge => ">=",
+                BinOp::BitOr => "|",
+                BinOp::BitXor => "^",
+                BinOp::BitAnd => "&",
+                BinOp::Shl => "<<",
+                BinOp::Shr => ">>",
+                BinOp::Add => "+",
+                BinOp::Sub => "-",
+                BinOp::Mul => "*",
+                BinOp::Div => "/",
+                BinOp::Rem => "%",
+            };
+            format!("{} {o} {}", expr_text(lhs), expr_text(rhs))
+        }
+        ExprKind::Field { base, name } => format!("{}.{}", expr_text(base), name.name),
+        _ => "...".into(),
+    }
+}
+
 /// `Box[Int]` -> `Box`.
 fn type_name(shown: &str) -> &str {
     shown.split('[').next().unwrap_or(shown)
@@ -2304,6 +2565,44 @@ mod tests {
     fn refutable_let() {
         assert_eq!(codes("fn f(o: Opt[Int]) -> Int {\n    let some(v) = o\n    v\n}\n"), vec!["E0431"]);
         ok("fn f(p: (Int, Int)) -> Int {\n    let (a, b) = p\n    a + b\n}\n");
+    }
+
+    #[test]
+    fn try_operator_rules() {
+        ok("enum AppErr { Io(Str), Bad }\nfn read() -> Res[Int, Str] {\n    ok(1)\n}\nfn f() -> Res[Int, AppErr] {\n    let v = read()?\n    ok(v)\n}\n");
+        assert_eq!(codes("fn read() -> Res[Int, Str] {\n    ok(1)\n}\nfn f() -> Int {\n    read()?\n}\n"), vec!["E0432"]);
+        assert_eq!(codes("fn get() -> Opt[Int] {\n    none\n}\nfn f() -> Res[Int, Str] {\n    ok(get()?)\n}\n"), vec!["E0433"]);
+        assert_eq!(codes("enum E { A }\nfn read() -> Res[Int, Str] {\n    ok(1)\n}\nfn f() -> Res[Int, E] {\n    ok(read()?)\n}\n"), vec!["E0432"]);
+        ok("struct E { msg: Str }\nimpl From[Str] for E {\n    fn from(value: Str) -> E {\n        E { msg: value }\n    }\n}\nfn read() -> Res[Int, Str] {\n    ok(1)\n}\nfn f() -> Res[Int, E] {\n    ok(read()?)\n}\n");
+    }
+
+    #[test]
+    fn try_conversion_recorded() {
+        let (d, tr, _) = run("enum AppErr { Io(Str) }\nfn read() -> Res[Int, Str] {\n    ok(1)\n}\nfn f() -> Res[Int, AppErr] {\n    ok(read()?)\n}\n");
+        assert!(d.is_empty(), "{d:?}");
+        assert!(tr.try_convs.values().any(|c| matches!(c, TryConv::Variant(_, 0))));
+    }
+
+    #[test]
+    fn discarded_res() {
+        let (d, _, _) = run("fn save() -> Res[(), Str] {\n    ok(())\n}\nfn f() -> Res[(), Str] {\n    save()\n    ok(())\n}\n");
+        assert_eq!(d[0].code, "E0437");
+        assert_eq!(d[0].fixes[0].with, "?");
+        let (d, _, _) = run("fn save() -> Res[(), Str] {\n    ok(())\n}\nfn f() {\n    save()\n    let _ = 1\n}\n");
+        assert_eq!(d[0].fixes[0].with, "let _ = ");
+    }
+
+    #[test]
+    fn static_contracts() {
+        let (d, _, _) = run("fn sqrt(x: Float) -> Float\n    requires x >= 0.0\n{\n    x\n}\nfn f() -> Float {\n    sqrt(-1.0)\n}\n");
+        assert_eq!(d[0].code, "E0435");
+        assert!(d[0].msg.contains("x >= 0.0") && d[0].notes[0].contains("x = -1.0"), "{:?}", d[0]);
+        ok("fn sqrt(x: Float) -> Float\n    requires x >= 0.0\n{\n    x\n}\nfn f(y: Float) -> Float {\n    sqrt(y) + sqrt(4.0)\n}\n");
+        assert_eq!(codes("struct R { lo: Int, hi: Int, invariant lo <= hi }\nfn f() -> R {\n    R { lo: 5, hi: 1 }\n}\n"), vec!["E0435"]);
+        assert_eq!(codes("const MAX = 10\nfn g(n: Int) -> Int\n    requires n < MAX\n{\n    n\n}\nfn f() -> Int {\n    g(12)\n}\n"), vec!["E0435"]);
+        assert_eq!(codes("fn f() -> Int\n    requires 1 > 2\n{\n    1\n}\n"), vec!["E0435"]);
+        assert_eq!(codes("fn f() -> Int\n    requires 2 > 1\n{\n    1\n}\n"), vec!["W0005"]);
+        assert_eq!(codes("fn f(x: Int)\n    ensures |r| x > 0\n{\n}\n"), vec!["E0434"]);
     }
 
     #[test]

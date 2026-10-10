@@ -241,7 +241,9 @@ Goals: memory safety, no garbage collector, no lifetime annotations, performance
 
 ## 5. Errors and contracts
 
-- Recoverable failure: `Res[T, E]` and `?`. `?` converts error types through `From`. It also works on `Opt`.
+- Recoverable failure: `Res[T, E]` and `?`. `?` works on `Res` inside functions returning `Res`, and on `Opt` inside functions returning `Opt`; mixing the two requires an explicit `x.ok_or(e)?` or `x.ok()?`.
+- Error conversion by `?` is automatic when the target error enum has exactly one variant holding the source error (`Io(fs.Err)` receives an `fs.Err`). Otherwise it goes through `impl From[E1] for E2`. No conversion boilerplate for the common case.
+- A discarded `Res` is a compile error. Propagate it, match on it, or write `let _ = ...` to discard it on purpose.
 - Programmer error (broken contract, out-of-bounds, overflow): `panic`, tracked by the `!panic` effect. A panic ends the current task and can be contained at a task boundary.
 - No exceptions, no `try`/`catch`.
 
@@ -253,7 +255,8 @@ fn sqrt(x: Float) -> Float
 
 struct Range { lo: Int, hi: Int, invariant lo <= hi }
 ```
-- Contracts are checked at run time in debug and test builds.
+- Contracts are checked at compile time whenever their inputs are constants: a call with literal arguments, a struct literal with literal fields, or a contract that does not depend on its inputs at all. `sqrt(-1.0)` is rejected by the compiler.
+- Otherwise contracts are checked at run time in debug and test builds.
 - Release builds keep `requires` checks by default (`--contracts=off` disables them); `ensures` and `invariant` are off.
 - **[open]** Static verification of contracts with an SMT solver.
 
