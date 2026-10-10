@@ -17,24 +17,60 @@ pub const MODULES: &[(&str, &str)] = &[
     ("time", include_str!("../std/time.sq")),
     ("json", include_str!("../std/json.sq")),
     ("task", include_str!("../std/task.sq")),
+    ("prelude", include_str!("../std/prelude.sq")),
 ];
 
 pub fn source(name: &str) -> Option<&'static str> {
     MODULES.iter().find(|(n, _)| *n == name).map(|(_, s)| *s)
 }
 
-/// Standard modules named by `use std.<name>` in `module`, plus `core`.
-fn wanted(module: &Module) -> Vec<&'static str> {
+/// Whether `word` occurs in `text` as a name followed by `follow` (`.` or `(`) and
+/// not as a member (`x.print(`) or part of a longer name.
+fn mentions(text: &str, word: &str, follow: char) -> bool {
+    let bytes = text.as_bytes();
+    let mut from = 0;
+    while let Some(i) = text[from..].find(word) {
+        let at = from + i;
+        let end = at + word.len();
+        let before = if at == 0 { b' ' } else { bytes[at - 1] };
+        let name_char = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'.';
+        if !name_char(before) && text[end..].starts_with(follow) {
+            return true;
+        }
+        from = end;
+    }
+    false
+}
+
+/// Standard modules named by `use std.<name>` in `module`, plus `core`, plus the
+/// ones a program reaches without importing: `io.` and `env.` members, and the
+/// prelude's `print(` and `args(` (unless the program defines such a function).
+fn wanted(module: &Module, text: &str) -> Vec<&'static str> {
     let mut out = vec!["core"];
+    let add = |name: &'static str, out: &mut Vec<&'static str>| {
+        if !out.contains(&name) {
+            out.push(name);
+        }
+    };
     for item in &module.items {
         if let ItemKind::Use(u) = &item.kind
             && u.path.len() >= 2
             && u.path[0].name == "std"
             && let Some((name, _)) = MODULES.iter().find(|(n, _)| *n == u.path[1].name)
-            && !out.contains(name)
         {
-            out.push(name);
+            add(name, &mut out);
         }
+    }
+    let defined = |n: &str| module.items.iter().any(|i| matches!(&i.kind, ItemKind::Fn(f) if f.name.name == n));
+    let prelude = (mentions(text, "print", '(') && !defined("print")) || (mentions(text, "args", '(') && !defined("args"));
+    if prelude {
+        add("prelude", &mut out);
+    }
+    if prelude || mentions(text, "io", '.') {
+        add("io", &mut out);
+    }
+    if prelude || mentions(text, "env", '.') {
+        add("env", &mut out);
     }
     out
 }
@@ -43,7 +79,23 @@ fn wanted(module: &Module) -> Vec<&'static str> {
 /// the user text followed by the library text, so spans never collide; every
 /// library span is at or beyond `file.text.len()`.
 pub fn link(file: &SourceFile, module: &mut Module) -> SourceFile {
-    let mods = wanted(module);
+    let mods = wanted(module, &file.text);
+    // `io.` and `env.` need no `use`: the program gets the import the file left out.
+    for name in ["io", "env"] {
+        let imported = module.items.iter().any(|i| matches!(&i.kind, ItemKind::Use(u) if u.path.len() == 2 && u.path[0].name == "std" && u.path[1].name == name));
+        if !imported && mentions(&file.text, name, '.') {
+            let at = Span::new(0, 0);
+            let ident = |n: &str| Ident { name: n.to_string(), span: at };
+            module.items.push(Item {
+                doc: None,
+                attrs: vec![],
+                vis: Vis::Private,
+                kind: ItemKind::Use(UseDecl { path: vec![ident("std"), ident(name)], alias: None }),
+                span: at,
+                origin: None,
+            });
+        }
+    }
     let mut text = file.text.clone();
     let mut ranges = vec![];
     for name in &mods {
@@ -58,7 +110,7 @@ pub fn link(file: &SourceFile, module: &mut Module) -> SourceFile {
         let m = crate::parser::parse_range(&combined, lo, hi, &mut diags);
         debug_assert!(diags.is_empty(), "std.{name}: {}", crate::diag::render_human(&diags, &combined));
         for mut item in m.items {
-            if name != "core" {
+            if name != "core" && name != "prelude" {
                 let qualify = |n: &mut String| *n = format!("{name}.{n}");
                 match &mut item.kind {
                     ItemKind::Fn(f) => qualify(&mut f.name.name),
@@ -72,7 +124,7 @@ pub fn link(file: &SourceFile, module: &mut Module) -> SourceFile {
             module.items.push(item);
         }
         // Library code names every module by its own name, whatever the user's aliases.
-        if name != "core" {
+        if name != "core" && name != "prelude" {
             let at = Span::new(lo as u32, lo as u32);
             let ident = |n: &str| Ident { name: n.to_string(), span: at };
             module.items.push(Item {

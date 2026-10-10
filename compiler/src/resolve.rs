@@ -606,7 +606,7 @@ impl<'a> Resolver<'a> {
                     Diag::error("E0205", id.span, format!("`{}` is already bound in this function; shadowing is not allowed", id.name))
                         .note("give the new value a distinct name (e.g. `text_trimmed`) so each name has exactly one meaning"),
                 );
-            } else if !self.in_std && self.items.contains_key(&id.name) {
+            } else if !self.in_std && self.items.get(&id.name).is_some_and(|d| !self.is_prelude(d)) {
                 self.diags.push(Diag::error("E0205", id.span, format!("local `{}` shadows a module-level item", id.name)));
             } else if BUILTIN_VALUES.contains(&id.name.as_str()) {
                 self.diags.push(Diag::error("E0201", id.span, format!("`{}` is a built-in name and cannot be redefined", id.name)));
@@ -617,6 +617,11 @@ impl<'a> Resolver<'a> {
         self.scopes.last_mut().unwrap().names.push((id.name.clone(), lid));
         self.res.uses.insert(id.span.lo, Def::Local(lid));
         lid
+    }
+
+    /// Whether `def` is an item of the prelude, whose names a local may take.
+    fn is_prelude(&self, def: &Def) -> bool {
+        matches!(def, Def::Item(i) if self.item_info[*i as usize].1.as_deref() == Some("prelude"))
     }
 
     fn bind(&mut self, id: &Ident, mutable: bool, quiet: bool) -> u32 {

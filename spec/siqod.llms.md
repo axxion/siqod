@@ -6,20 +6,18 @@ When the compiler reports an error, its fix is usually exact: apply it.
 ## Program
 
 ```siqod
-use std.io
-use std.env
-
 /// Prints the arguments, numbered.
-pub fn main() !io !env {
+fn main() {
     var i = 1
-    for arg in env.args() {
-        io.print("{i}: {arg}")
+    for arg in args() {
+        print("{i}: {arg}")
         i += 1
     }
 }
 ```
 
-- A file is a module. `pub fn main()` is the entry point. `siq run file.sq -- args`, `siq build file.sq`.
+- A file is a module. `fn main()` is the entry point; it needs no `pub` and no effect list (private functions have their effects inferred). `siq run file.sq -- args`, `siq build file.sq`.
+- `print(text)` and `args()` are always in scope; `io.` and `env.` members need no `use`. A local may take the name `args`. `s.int_or(0)` is `s.parse_int().unwrap_or(0)`; `s.float_or(0.0)` likewise.
 - `use std.<module>` imports a library module; members are reached as `module.name`. In a package, `use pkg.net.http` imports `src/net/http.sq`; only its `pub` items are visible.
 - No semicolons: a newline ends a statement. Braces delimit blocks. Indent with four spaces.
 - Comments: `//` and `///` (documentation, before items). No block comments.

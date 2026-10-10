@@ -51,7 +51,7 @@ mut own test prop requires ensures invariant assert
 comptime unsafe extern defer with dyn self Self
 and or not true false
 ```
-`some`, `none`, `ok`, `err` are prelude names, not keywords. `asm(...)` is a built-in function. All keywords are common English words that tokenize as a single token.
+`print` and `args` are prelude functions, `io.` and `env.` members need no `use`, and `main` is a private function with inferred effects. `some`, `none`, `ok`, `err` are prelude names, not keywords. `asm(...)` is a built-in function. All keywords are common English words that tokenize as a single token.
 
 ### 2.3 Line rules
 - Newlines inside `( )` and `[ ]` are ignored.

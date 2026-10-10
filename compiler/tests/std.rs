@@ -344,3 +344,17 @@ fn parse_float_rounds_correctly() {
 fn json_derive_round_trips() {
     assert_eq!(interp("use std.io\nuse std.json\n\n@derive(Eq, Show, Json)\nstruct User {\n    id: Int\n    name: Str\n    email: Opt[Str]\n    tags: List[Str]\n}\n\n@derive(Eq, Show, Json)\nenum Shape {\n    Dot\n    Circle(Float)\n    Rect { w: Int, h: Int }\n}\n\npub fn main() !io !panic {\n    let u = User { id: 7, name: \"Ada\", email: none, tags: [\"a\", \"b\"] }\n    let text = json.encode(u)\n    io.print(text)\n    let back: User = json.decode(text).unwrap()\n    io.print(\"{back == u}\")\n    let shapes = [Shape.Dot, Shape.Circle(1.5), Shape.Rect { w: 2, h: 3 }]\n    let st = json.encode(shapes)\n    io.print(st)\n    let again: List[Shape] = json.decode(st).unwrap()\n    io.print(\"{again == shapes}\")\n    let partial: User = json.decode(\"\\{\\\"id\\\": 1, \\\"name\\\": \\\"x\\\", \\\"tags\\\": []}\").unwrap()\n    io.print(\"{partial.email.is_none()}\")\n    match json.decode[User](\"\\{\\\"id\\\": 1.5, \\\"name\\\": \\\"x\\\", \\\"tags\\\": []}\") {\n        ok(_) => io.print(\"accepted\")\n        err(json.Err.Shape(at, want)) => io.print(\"{at}: {want}\")\n        err(_) => io.print(\"syntax\")\n    }\n    match json.decode[List[Int]](\"[1, \\\"two\\\"]\") {\n        ok(_) => io.print(\"accepted\")\n        err(json.Err.Shape(at, want)) => io.print(\"{at}: {want}\")\n        err(_) => io.print(\"syntax\")\n    }\n}\n").unwrap(), "{\"id\":7,\"name\":\"Ada\",\"email\":null,\"tags\":[\"a\",\"b\"]}\ntrue\n[\"Dot\",{\"Circle\":1.5},{\"Rect\":{\"w\":2,\"h\":3}}]\ntrue\ntrue\n$.id: an integer that fits in Int\n$[1]: a number\n");
 }
+
+#[test]
+fn prelude_names_need_no_import() {
+    let src = "fn main() {\n    let given = args()\n    print(\"{given.len()} {\"12\".int_or(0) + \"x\".int_or(5)} {\"2.5\".float_or(0.0)}\")\n    io.print(\"io\")\n    let all = env.args()\n    print(\"{all.len()}\")\n}\n";
+    let out = interp_args(src, vec!["a".into(), "b".into()]).unwrap();
+    assert_eq!(out, "2 17 2.5\nio\n2\n");
+}
+
+#[test]
+fn a_program_may_define_or_bind_prelude_names() {
+    // A function of the same name replaces the prelude's, and a local may take its name.
+    let src = "fn print(n: Int) {\n    io.print(\"n={n}\")\n}\n\nfn main() {\n    let args = 3\n    print(args)\n}\n";
+    assert_eq!(interp(src).unwrap(), "n=3\n");
+}

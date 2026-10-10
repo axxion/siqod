@@ -43,3 +43,7 @@ Rewriting the 100 references by script (tokens per task, from 132):
 | A+B+C+D | 26% | 98 |
 
 Library helpers (`sum`, `max`, `unique`, ...) are not in this table; they matter for the short tasks (up to 4x) and are measured when added.
+
+## Result of A, B and D
+
+Implemented (T.3). The 100 references went from 132 to 110 tokens per task (17% fewer; simulated 18%); the 25-task subset from 102 to 81 against Python's 47. What remains is mostly braces (C), library helpers and the remaining names.
