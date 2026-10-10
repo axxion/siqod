@@ -259,3 +259,17 @@ fn foreign_declarations_and_pointers() {
     assert_eq!(out, "true 0\n");
     assert!(!codes("pub fn f() {\n    let _p: Ptr[U8] = Ptr.nul()\n}\n").is_empty());
 }
+
+/// The interpreter checks raw memory: bounds, use after free, double free.
+#[test]
+fn raw_memory_errors_trap() {
+    let run = |body: &str| {
+        let src = format!("pub fn main() !unsafe {{\n    unsafe {{\n{body}    }}\n}}\n");
+        interp(Box::leak(src.into_boxed_str())).unwrap_err()
+    };
+    assert!(run("        let p: Ptr[I32] = Ptr.alloc(2)\n        let _x = p.offset(2).read()\n").starts_with("invalid memory access"));
+    assert!(run("        let p: Ptr[I32] = Ptr.alloc(1)\n        p.free()\n        let _x = p.read()\n").starts_with("use of freed memory"));
+    assert_eq!(run("        let p: Ptr[U8] = Ptr.alloc(1)\n        p.free()\n        p.free()\n"), "double free");
+    assert!(run("        let p: Ptr[U8] = Ptr.null()\n        let _x = p.read()\n").starts_with("invalid memory access"));
+    assert!(run("        let p: Ptr[List[Int]] = Ptr.alloc(1)\n        p.free()\n").contains("cannot be stored through a pointer"));
+}

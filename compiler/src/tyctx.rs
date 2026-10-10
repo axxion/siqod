@@ -180,6 +180,18 @@ pub struct Env {
 }
 
 impl TyCtx {
+    /// Size in bytes of a value stored through `Ptr[T]`: numbers, `Bool`,
+    /// `Char` and pointers, laid out as in C.
+    pub fn scalar_size(&self, t: TyId) -> Option<u32> {
+        Some(match self.get(t) {
+            Ty::Int(i) => i.bits() / 8,
+            Ty::Float(crate::types::FloatTy::F32) | Ty::Char => 4,
+            Ty::Float(_) | Ty::Builtin(crate::types::Builtin::Ptr, _) => 8,
+            Ty::Bool => 1,
+            _ => return None,
+        })
+    }
+
     pub fn new() -> TyCtx {
         let mut types = Types::default();
         let common = Common::new(&mut types);

@@ -252,7 +252,7 @@ fn check_supported(f: &Func, cx: &TyCtx, runtime: bool) -> Result<(), String> {
                 | Inst::Dup(_)
                 | Inst::Drop(_)
                     if runtime => {}
-                Inst::Builtin(n, args) if runtime && builtin_supported(n, args, f, cx) => {}
+                Inst::Builtin(n, args) if runtime && builtin_supported(n, args, f, cx, v.ty) => {}
                 Inst::CallExtern(..) if runtime => {}
                 other => return Err(format!("`{}` is not supported natively yet", inst_name(other))),
             }
@@ -1209,7 +1209,9 @@ fn inst_kind(i: &Inst, f: &Func, cx: &TyCtx) -> Kind {
         Inst::Variant(_, _, xs) if !xs.is_empty() => Kind::CallInside,
         Inst::Builtin(n, args) => match n.as_str() {
             "list" | "List.with_capacity" => Kind::CallInside,
-            "len" | "List.len" | "List.is_empty" | "Str.len" | "index" | "math.sqrt" | "Ptr.null" | "Ptr.from_addr" | "Ptr.addr" | "Ptr.is_null" => Kind::Pure,
+            "len" | "List.len" | "List.is_empty" | "Str.len" | "index" | "math.sqrt" | "Ptr.null" | "Ptr.from_addr" | "Ptr.addr" | "Ptr.is_null" | "Ptr.read" | "Ptr.write" | "Ptr.offset" => {
+                Kind::Pure
+            }
             "show" if args.first().is_some_and(|a| matches!(cx.get(f.ty(*a)), Ty::Bool)) => Kind::Pure,
             _ => Kind::CallArgs,
         },
@@ -1222,6 +1224,19 @@ enum RtArg {
     Imm(i64),
     /// A function address, or null.
     Fn(Option<Label>),
+}
+
+/// Size of the values a raw-memory operation reads or writes, if supported.
+fn pointee(cx: &TyCtx, f: &Func, args: &[Value], name: &str) -> Option<u32> {
+    let elem = |t: TyId| match cx.get(t) {
+        Ty::Builtin(crate::types::Builtin::Ptr, a) => Some(a[0]),
+        _ => None,
+    };
+    let t = match name {
+        "Ptr.write" => f.ty(*args.get(1)?),
+        _ => elem(f.ty(*args.first()?))?,
+    };
+    cx.scalar_size(t)
 }
 
 /// Relocation symbol of the first foreign function: Windows imports the
@@ -1238,7 +1253,7 @@ fn is_list(cx: &TyCtx, t: TyId) -> bool {
 }
 
 /// Library operations the native backend implements.
-fn builtin_supported(name: &str, args: &[Value], f: &Func, cx: &TyCtx) -> bool {
+fn builtin_supported(name: &str, args: &[Value], f: &Func, cx: &TyCtx, ret: TyId) -> bool {
     let ty = |i: usize| args.get(i).map(|a| f.ty(*a));
     match name {
         "io.print" | "list" | "concat" | "List.with_capacity" | "Ptr.null" | "Ptr.from_addr" | "Ptr.addr" | "Ptr.is_null" => true,
@@ -1246,6 +1261,9 @@ fn builtin_supported(name: &str, args: &[Value], f: &Func, cx: &TyCtx) -> bool {
         "Str.len" => ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Str)),
         "index" => ty(0).is_some_and(|t| is_list(cx, t)) && ty(1).is_some_and(|t| matches!(cx.get(t), Ty::Int(_))),
         "show" => ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Int(_) | Ty::Bool | Ty::Char)),
+        "Ptr.alloc" => matches!(cx.get(ret), Ty::Builtin(crate::types::Builtin::Ptr, a) if cx.scalar_size(a[0]).is_some()),
+        "Ptr.offset" | "Ptr.read" | "Ptr.write" => pointee(cx, f, args, name).is_some(),
+        "Ptr.free" | "Str.to_c" | "Str.from_c" => true,
         "math.sqrt" | "fs.sys_read" | "fs.sys_write" | "fs.exists" | "fs.sys_remove" | "fs.sys_create_dir" | "fs.sys_list_dir" | "env.args" | "env.sys_get" => true,
         "panic" => ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Str)),
         "eq" | "cmp" => ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Str)) && ty(1).is_some_and(|t| matches!(cx.get(t), Ty::Str)),
@@ -1596,6 +1614,14 @@ impl<'a> FnGen<'a> {
             }
         }
         self.a.call(target);
+    }
+
+    /// Size of the values a `Ptr[T]` type points to.
+    fn elem_size(&self, ptr: TyId) -> u32 {
+        match self.cx.get(ptr) {
+            Ty::Builtin(_, a) => self.cx.scalar_size(a[0]).expect("checked by builtin_supported"),
+            other => unreachable!("not a pointer: {other:?}"),
+        }
     }
 
     /// Element type of a list value.
@@ -2037,6 +2063,90 @@ impl<'a> FnGen<'a> {
                 self.a.mov_ri(Reg::RAX, 0);
                 self.store(v, Reg::RAX);
             }
+            "Ptr.alloc" => {
+                let size = self.elem_size(self.f.ty(v));
+                self.load(Reg::RDI, args[0]);
+                self.a.test_rr(Size::B64, Reg::RDI, Reg::RDI);
+                self.trap_if(Cond::S, "cannot allocate a negative number of values");
+                self.a.imul_rri(Size::B64, Reg::RDI, Reg::RDI, size as i32);
+                self.a.call(h.zalloc);
+                self.store(v, Reg::RAX);
+            }
+            "Ptr.free" => {
+                let rt = self.runtime();
+                let skip = self.a.new_label();
+                self.load(Reg::RDI, args[0]);
+                self.a.test_rr(Size::B64, Reg::RDI, Reg::RDI);
+                self.a.jcc(Cond::E, skip);
+                self.a.call(rt.free);
+                self.a.bind(skip);
+                self.a.mov_ri(Reg::RAX, 0);
+                self.store(v, Reg::RAX);
+            }
+            "Ptr.offset" => {
+                let size = self.elem_size(self.f.ty(args[0]));
+                self.load(Reg::RAX, args[1]);
+                self.a.imul_rri(Size::B64, Reg::RAX, Reg::RAX, size as i32);
+                self.load(Reg::RCX, args[0]);
+                self.a.alu_rr(Alu::Add, Size::B64, Reg::RAX, Reg::RCX);
+                self.store(v, Reg::RAX);
+            }
+            "Ptr.read" => {
+                let t = self.f.ty(v);
+                self.load(Reg::RCX, args[0]);
+                let at = Mem::base(Reg::RCX, 0);
+                match self.cx.get(t).clone() {
+                    Ty::Float(crate::types::FloatTy::F32) => {
+                        self.a.movss_load(Xmm(0), at);
+                        self.a.cvtss2sd(Xmm(0), Xmm(0));
+                        self.fstore(v, Xmm(0));
+                    }
+                    Ty::Float(_) => {
+                        self.a.movsd_load(Xmm(0), at);
+                        self.fstore(v, Xmm(0));
+                    }
+                    Ty::Int(it) if it.signed() => {
+                        self.a.load_signed(byte_size(it.bits() / 8), Reg::RAX, at);
+                        self.store(v, Reg::RAX);
+                    }
+                    _ => {
+                        let n = self.cx.scalar_size(t).unwrap();
+                        self.a.load(byte_size(n), Reg::RAX, at);
+                        self.store(v, Reg::RAX);
+                    }
+                }
+            }
+            "Ptr.write" => {
+                let t = self.f.ty(args[1]);
+                self.load(Reg::RCX, args[0]);
+                let at = Mem::base(Reg::RCX, 0);
+                match self.cx.get(t).clone() {
+                    Ty::Float(crate::types::FloatTy::F32) => {
+                        self.fload(FSCRATCH, args[1]);
+                        self.a.cvtsd2ss(FSCRATCH, FSCRATCH);
+                        self.a.movss_store(at, FSCRATCH);
+                    }
+                    Ty::Float(_) => {
+                        self.fload(FSCRATCH, args[1]);
+                        self.a.movsd_store(at, FSCRATCH);
+                    }
+                    _ => {
+                        let n = self.cx.scalar_size(t).unwrap();
+                        self.load(Reg::RAX, args[1]);
+                        self.a.store(byte_size(n), at, Reg::RAX);
+                    }
+                }
+                self.a.mov_ri(Reg::RAX, 0);
+                self.store(v, Reg::RAX);
+            }
+            "Str.to_c" => {
+                self.call_rt(h.to_c, &args[..1], None);
+                self.store(v, Reg::RAX);
+            }
+            "Str.from_c" => {
+                self.call_rt(h.from_c, &args[..1], None);
+                self.store(v, Reg::RAX);
+            }
             "Ptr.from_addr" | "Ptr.addr" => {
                 self.load(Reg::RAX, args[0]);
                 self.store(v, Reg::RAX);
@@ -2055,5 +2165,14 @@ impl<'a> FnGen<'a> {
             }
             other => unreachable!("rejected by check_supported: {other}"),
         }
+    }
+}
+
+fn byte_size(n: u32) -> Size {
+    match n {
+        1 => Size::B8,
+        2 => Size::B16,
+        4 => Size::B32,
+        _ => Size::B64,
     }
 }

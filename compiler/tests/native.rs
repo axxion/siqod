@@ -135,3 +135,20 @@ fn foreign_calls_on_linux() {
     assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(String::from_utf8_lossy(&out.stdout), "42 true true true true\n");
 }
+
+/// Raw memory: allocation, typed reads and writes, offsets, C strings; the
+/// same results as the interpreter, and nothing leaked.
+#[test]
+fn raw_memory() {
+    assert_eq!(same("raw_memory", "use std.io\n\npub fn main() !io !unsafe {\n    unsafe {\n        let p: Ptr[I32] = Ptr.alloc(4)\n        p.write(-7)\n        p.offset(3).write(40000)\n        let f: Ptr[Float] = Ptr.alloc(1)\n        f.write(2.5)\n        let c = \"héllo\".to_c()\n        let back = Str.from_c(c)\n        let b: Ptr[U8] = c.offset(1)\n        io.print(\"{p.offset(3).read()} {p.read()} {p.offset(1).read()} {f.read() == 2.5} {back} {b.read()} {c.offset(6).read()}\")\n        p.free()\n        f.free()\n        c.free()\n    }\n}\n"), "40000 -7 0 true h\u{e9}llo 195 0\n");
+}
+
+/// Strings cross into C and back.
+#[test]
+fn c_strings() {
+    let path = exe("c_strings", "use std.io\n\nextern \"c\" {\n    fn strlen(s: Ptr[U8]) -> U64\n    fn atoi(s: Ptr[U8]) -> I32\n    fn getenv(name: Ptr[U8]) -> Ptr[U8]\n}\n\npub fn main() !io !ffi !unsafe {\n    unsafe {\n        let text = \"héllo\".to_c()\n        let number = \"-1234\".to_c()\n        let name = \"PATH\".to_c()\n        let missing = \"SIQOD_UNSET_VARIABLE\".to_c()\n        let path = getenv(name)\n        io.print(\"{strlen(text)} {atoi(number)} {Str.from_c(path).len() > 0} {getenv(missing).is_null()}\")\n        text.free()\n        number.free()\n        name.free()\n        missing.free()\n    }\n}\n");
+    let out = Command::new(&path).output().unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), "6 -1234 true true\n");
+}

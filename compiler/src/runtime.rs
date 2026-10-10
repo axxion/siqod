@@ -558,6 +558,12 @@ pub struct Helpers {
     pub set: Label,
     /// (rdi: Str, rsi: Str) -> 0 less, 1 equal, 2 greater
     pub str_cmp: Label,
+    /// (rdi: size) -> zeroed block
+    pub zalloc: Label,
+    /// (rdi: Str) -> NUL-terminated copy
+    pub to_c: Label,
+    /// (rdi: NUL-terminated bytes) -> Str
+    pub from_c: Label,
 }
 
 impl Helpers {
@@ -573,6 +579,9 @@ impl Helpers {
             remove: a.new_label(),
             set: a.new_label(),
             str_cmp: a.new_label(),
+            zalloc: a.new_label(),
+            to_c: a.new_label(),
+            from_c: a.new_label(),
         }
     }
 }
@@ -613,6 +622,85 @@ pub fn emit_helpers(a: &mut Asm, rt: Runtime, h: Helpers, oob: Label) {
     emit_concat(a, rt, h.concat);
     emit_list_push(a, rt, h.list_push);
     emit_list_helpers(a, rt, h, oob);
+    emit_c_helpers(a, rt, h);
+}
+
+/// Raw memory and C strings.
+fn emit_c_helpers(a: &mut Asm, rt: Runtime, h: Helpers) {
+    // zalloc: allocate, then clear byte by byte.
+    a.align(16, 0xCC);
+    a.bind(h.zalloc);
+    a.push(Reg::RBX);
+    a.mov_rr(Size::B64, Reg::RBX, Reg::RDI);
+    a.call(rt.alloc);
+    let (top, done) = (a.new_label(), a.new_label());
+    a.mov_ri(Reg::RCX, 0);
+    a.bind(top);
+    a.alu_rr(Alu::Cmp, Size::B64, Reg::RCX, Reg::RBX);
+    a.jcc(Cond::Ae, done);
+    a.store_imm(Size::B8, Mem::indexed(Reg::RAX, Reg::RCX, 1, 0), 0);
+    a.alu_ri(Alu::Add, Size::B64, Reg::RCX, 1);
+    a.jmp(top);
+    a.bind(done);
+    a.pop(Reg::RBX);
+    a.ret();
+
+    // to_c: the string's bytes and a NUL.
+    a.align(16, 0xCC);
+    a.bind(h.to_c);
+    a.push(Reg::RBX);
+    a.mov_rr(Size::B64, Reg::RBX, Reg::RDI);
+    a.load(Size::B64, Reg::RDI, Mem::base(Reg::RBX, 8));
+    a.alu_ri(Alu::Add, Size::B64, Reg::RDI, 1);
+    a.call(rt.alloc);
+    a.load(Size::B64, Reg::RCX, Mem::base(Reg::RBX, 8));
+    a.store_imm(Size::B8, Mem::indexed(Reg::RAX, Reg::RCX, 1, 0), 0);
+    let (top, done) = (a.new_label(), a.new_label());
+    a.bind(top);
+    a.test_rr(Size::B64, Reg::RCX, Reg::RCX);
+    a.jcc(Cond::E, done);
+    a.load(Size::B8, Reg::RDX, Mem::indexed(Reg::RBX, Reg::RCX, 1, 15));
+    a.store(Size::B8, Mem::indexed(Reg::RAX, Reg::RCX, 1, -1), Reg::RDX);
+    a.alu_ri(Alu::Sub, Size::B64, Reg::RCX, 1);
+    a.jmp(top);
+    a.bind(done);
+    a.pop(Reg::RBX);
+    a.ret();
+
+    // from_c: measure, then copy into a new string.
+    a.align(16, 0xCC);
+    a.bind(h.from_c);
+    a.push(Reg::RBX);
+    a.push(Reg::R12);
+    a.alu_ri(Alu::Sub, Size::B64, Reg::RSP, 8);
+    a.mov_rr(Size::B64, Reg::RBX, Reg::RDI);
+    let (len_top, len_done) = (a.new_label(), a.new_label());
+    a.mov_ri(Reg::R12, 0);
+    a.bind(len_top);
+    a.load(Size::B8, Reg::RAX, Mem::indexed(Reg::RBX, Reg::R12, 1, 0));
+    a.test_rr(Size::B64, Reg::RAX, Reg::RAX);
+    a.jcc(Cond::E, len_done);
+    a.alu_ri(Alu::Add, Size::B64, Reg::R12, 1);
+    a.jmp(len_top);
+    a.bind(len_done);
+    a.lea(Reg::RDI, Mem::base(Reg::R12, 16));
+    a.call(rt.alloc);
+    a.store_imm(Size::B64, Mem::base(Reg::RAX, 0), 1);
+    a.store(Size::B64, Mem::base(Reg::RAX, 8), Reg::R12);
+    let (top, done) = (a.new_label(), a.new_label());
+    a.mov_ri(Reg::RCX, 0);
+    a.bind(top);
+    a.alu_rr(Alu::Cmp, Size::B64, Reg::RCX, Reg::R12);
+    a.jcc(Cond::Ae, done);
+    a.load(Size::B8, Reg::RDX, Mem::indexed(Reg::RBX, Reg::RCX, 1, 0));
+    a.store(Size::B8, Mem::indexed(Reg::RAX, Reg::RCX, 1, 16), Reg::RDX);
+    a.alu_ri(Alu::Add, Size::B64, Reg::RCX, 1);
+    a.jmp(top);
+    a.bind(done);
+    a.alu_ri(Alu::Add, Size::B64, Reg::RSP, 8);
+    a.pop(Reg::R12);
+    a.pop(Reg::RBX);
+    a.ret();
 }
 
 /// Digits into a stack buffer, then a fresh string.

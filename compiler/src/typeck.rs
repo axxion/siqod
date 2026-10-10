@@ -1731,13 +1731,18 @@ impl<'a> Checker<'a> {
             self.unknown_member(name, &format!("`{en}` has no variant or associated function"), &cands, None);
             return c.error;
         }
-        // Associated function of a built-in type: `Ptr.null()`.
+        // Associated function of a built-in type: `Ptr.null()`, `Str.from_c(p)`.
         if let ExprKind::Ident(bn) = &base.kind
             && matches!(self.res.uses.get(&base.span.lo), Some(Def::Builtin))
-            && let Some(&(_, b, arity)) = Builtin::ALL.iter().find(|(n, _, _)| n == bn)
+            && (bn == "Str" || Builtin::ALL.iter().any(|(n, _, _)| n == bn))
         {
-            let args = (0..arity).map(|_| self.fresh()).collect();
-            let t = self.cx.intern(Ty::Builtin(b, args));
+            let t = match Builtin::ALL.iter().find(|(n, _, _)| n == bn) {
+                Some(&(_, b, arity)) => {
+                    let args = (0..arity).map(|_| self.fresh()).collect();
+                    self.cx.intern(Ty::Builtin(b, args))
+                }
+                None => c.str,
+            };
             self.record(base, t);
             if let Some(ft) = self.assoc(e, t, name) {
                 return ft;

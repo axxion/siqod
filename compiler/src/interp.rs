@@ -55,6 +55,52 @@ pub struct Interp<'p> {
     pub rc: Option<Shadow>,
     /// What `env.args()` returns.
     pub args: Vec<String>,
+    /// Memory reached through `Ptr`.
+    mem: Memory,
+}
+
+/// Raw memory for `Ptr` in the interpreter: separate blocks with gaps
+/// between them, so out-of-bounds access, use after free and double free trap.
+#[derive(Default)]
+struct Memory {
+    /// (address, bytes, live), by increasing address.
+    blocks: Vec<(u64, Vec<u8>, bool)>,
+}
+
+impl Memory {
+    const BASE: u64 = 0x1_0000;
+
+    fn alloc(&mut self, size: usize) -> u64 {
+        let at = self.blocks.last().map_or(Self::BASE, |(a, b, _)| (a + b.len() as u64 + 16).next_multiple_of(16));
+        self.blocks.push((at, vec![0; size], true));
+        at
+    }
+
+    fn free(&mut self, at: u64) -> R<()> {
+        match self.blocks.binary_search_by_key(&at, |b| b.0) {
+            Ok(i) if self.blocks[i].2 => {
+                self.blocks[i].2 = false;
+                Ok(())
+            }
+            Ok(_) => trap("double free"),
+            Err(_) => trap(format!("free of {at:#x}, which `alloc` did not return")),
+        }
+    }
+
+    /// The live bytes `at..at + len`.
+    fn bytes(&mut self, at: u64, len: usize) -> R<&mut [u8]> {
+        let i = self.blocks.partition_point(|b| b.0 <= at);
+        if let Some((base, bytes, live)) = i.checked_sub(1).map(|i| &mut self.blocks[i])
+            && at + len as u64 <= *base + bytes.len() as u64
+        {
+            if !*live {
+                return trap(format!("use of freed memory at {at:#x}"));
+            }
+            let o = (at - *base) as usize;
+            return Ok(&mut bytes[o..o + len]);
+        }
+        trap(format!("invalid memory access at {at:#x}"))
+    }
 }
 
 /// Explicit reference counts tracked next to the interpreter's own `Rc`s.
@@ -168,7 +214,7 @@ const MAX_DEPTH: u32 = 10_000;
 
 impl<'p> Interp<'p> {
     pub fn new(prog: &'p Program, cx: &'p TyCtx) -> Self {
-        Interp { prog, cx, depth: 0, fuel: u64::MAX, out: RefCell::new(String::new()), echo: false, rc: None, args: vec![] }
+        Interp { prog, cx, depth: 0, fuel: u64::MAX, out: RefCell::new(String::new()), echo: false, rc: None, args: vec![], mem: Memory::default() }
     }
 
     pub fn call(&mut self, fid: FuncId, args: Vec<Val>) -> R<Val> {
@@ -229,6 +275,39 @@ impl<'p> Interp<'p> {
                 Term::Trap(m) => return trap(m.clone()),
                 Term::Unreachable => return trap("entered unreachable code"),
             }
+        }
+    }
+
+    /// Size of a value stored through a pointer.
+    fn scalar(&self, t: TyId) -> R<u32> {
+        match self.cx.scalar_size(t) {
+            Some(n) => Ok(n),
+            None => trap(format!("`{}` cannot be stored through a pointer; use a number, `Bool`, `Char` or `Ptr`", self.cx.show(t))),
+        }
+    }
+
+    /// Size of the values a `Ptr[T]` points to.
+    fn ptr_target(&self, ptr: TyId) -> R<u32> {
+        match self.cx.get(ptr) {
+            Ty::Builtin(Builtin::Ptr, args) => self.scalar(args[0]),
+            _ => trap("expected a pointer"),
+        }
+    }
+
+    fn decode(&self, b: &[u8], t: TyId) -> Val {
+        let mut w = [0u8; 8];
+        w[..b.len()].copy_from_slice(b);
+        let raw = u64::from_le_bytes(w);
+        match self.cx.get(t) {
+            Ty::Int(i) if i.signed() => {
+                let shift = 64 - i.bits();
+                Val::Int((((raw << shift) as i64) >> shift) as i128)
+            }
+            Ty::Float(FloatTy::F32) => Val::Float(f32::from_bits(raw as u32) as f64),
+            Ty::Float(_) => Val::Float(f64::from_bits(raw)),
+            Ty::Bool => Val::Bool(raw != 0),
+            Ty::Char => Val::Char(char::from_u32(raw as u32).unwrap_or(char::REPLACEMENT_CHARACTER)),
+            _ => Val::Int(raw as i128),
         }
     }
 
@@ -573,6 +652,57 @@ impl<'p> Interp<'p> {
             }
             "List.with_capacity" => Val::List(Rc::new(Vec::with_capacity(int(&a[0])?.clamp(0, 1 << 20) as usize))),
             "Ptr.null" => Val::Int(0),
+            "Ptr.alloc" => {
+                let size = self.ptr_target(ret)?;
+                let n = int(&a[0])?;
+                if n < 0 {
+                    return trap(format!("cannot allocate {n} values"));
+                }
+                Val::Int(self.mem.alloc(n as usize * size as usize) as i128)
+            }
+            "Ptr.free" => {
+                let at = int(&a[0])? as u64;
+                if at != 0 {
+                    self.mem.free(at)?;
+                }
+                Val::Unit
+            }
+            "Ptr.offset" => {
+                let size = self.ptr_target(tys[0])?;
+                Val::Int(int(&a[0])? + int(&a[1])? * size as i128)
+            }
+            "Ptr.read" => {
+                let size = self.scalar(ret)?;
+                let bytes = self.mem.bytes(int(&a[0])? as u64, size as usize)?.to_vec();
+                self.decode(&bytes, ret)
+            }
+            "Ptr.write" => {
+                let size = self.scalar(tys[1])?;
+                let bytes = encode(&a[1], size);
+                self.mem.bytes(int(&a[0])? as u64, size as usize)?.copy_from_slice(&bytes);
+                Val::Unit
+            }
+            "Str.to_c" => {
+                let s = text(&a[0])?.to_string();
+                let at = self.mem.alloc(s.len() + 1);
+                self.mem.bytes(at, s.len())?.copy_from_slice(s.as_bytes());
+                Val::Int(at as i128)
+            }
+            "Str.from_c" => {
+                let at = int(&a[0])? as u64;
+                let mut out = vec![];
+                loop {
+                    let b = self.mem.bytes(at + out.len() as u64, 1)?[0];
+                    if b == 0 {
+                        break;
+                    }
+                    out.push(b);
+                }
+                match String::from_utf8(out) {
+                    Ok(s) => Val::Str(Rc::from(s)),
+                    Err(_) => return trap("C string is not valid UTF-8"),
+                }
+            }
             "Ptr.from_addr" | "Ptr.addr" => a.swap_remove(0),
             "Ptr.is_null" => Val::Bool(int(&a[0])? == 0),
             "env.args" => Val::List(Rc::new(self.args.iter().map(|x| Val::Str(Rc::from(x.as_str()))).collect())),
@@ -766,6 +896,19 @@ pub fn subst_ro(cx: &TyCtx, t: TyId, map: &std::collections::HashMap<String, TyI
         Ty::Param(n) => map.get(n).copied().unwrap_or(t),
         _ => t,
     }
+}
+
+/// The `size` low bytes of a scalar, little-endian.
+fn encode(v: &Val, size: u32) -> Vec<u8> {
+    let raw: u64 = match v {
+        Val::Int(i) => *i as u64,
+        Val::Float(x) if size == 4 => (*x as f32).to_bits() as u64,
+        Val::Float(x) => x.to_bits(),
+        Val::Bool(b) => *b as u64,
+        Val::Char(c) => *c as u64,
+        _ => 0,
+    };
+    raw.to_le_bytes()[..size as usize].to_vec()
 }
 
 fn text(v: &Val) -> R<&str> {
