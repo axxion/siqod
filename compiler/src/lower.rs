@@ -82,16 +82,29 @@ pub fn lower(module: &Module, res: &Resolution, cx: &mut TyCtx, tr: &TypeckResul
         }
     }
     for item in &module.items {
-        if let ItemKind::Test(t) = &item.kind
-            && !t.is_prop
-        {
+        if let ItemKind::Test(t) = &item.kind {
+            // A property takes its generated inputs as parameters.
+            let (mut tys, mut bind, mut names) = (vec![], vec![], vec![]);
+            for (i, p) in t.params.iter().enumerate() {
+                if let Some(Def::Local(lid)) = l.res.uses.get(&p.name.span.lo).copied() {
+                    let ty = l.tr.local_types.get(lid as usize).copied().unwrap_or(l.cx.common.error);
+                    tys.push(ty);
+                    bind.push((Var::Local(lid), i));
+                    names.push(p.name.name.clone());
+                }
+            }
             let unit = l.cx.common.unit;
-            let id = l.reserve(format!("test \"{}\"", t.name));
-            let mut fl = FnLower::new(&mut l, Func::new(format!("test \"{}\"", t.name), vec![], unit, vec![]), HashMap::new(), unit);
-            fl.body(&t.body, &[], &[]);
+            let label = format!("{} \"{}\"", if t.is_prop { "prop" } else { "test" }, t.name);
+            let id = l.reserve(label.clone());
+            let mut fl = FnLower::new(&mut l, Func::new(label, tys, unit, vec![]), HashMap::new(), unit);
+            fl.body(&t.body, &bind, &[]);
             let f = fl.finish();
             l.prog.funcs[id.0 as usize] = f;
-            l.prog.tests.push((t.name.clone(), id));
+            if t.is_prop {
+                l.prog.props.push((t.name.clone(), id, names));
+            } else {
+                l.prog.tests.push((t.name.clone(), id));
+            }
         }
     }
     while let Some((id, key)) = l.queue.pop() {

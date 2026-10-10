@@ -433,6 +433,8 @@ pub struct Program {
     pub main: Option<FuncId>,
     /// Test name and the function running it.
     pub tests: Vec<(String, FuncId)>,
+    /// Property name, the function taking the generated inputs, and its parameter names.
+    pub props: Vec<(String, FuncId, Vec<String>)>,
 }
 
 impl Program {

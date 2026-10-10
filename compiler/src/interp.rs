@@ -630,7 +630,7 @@ impl<'p> Interp<'p> {
         s
     }
 
-    fn show_into(&self, s: &mut String, v: &Val, t: TyId, nested: bool) {
+    pub(crate) fn show_into(&self, s: &mut String, v: &Val, t: TyId, nested: bool) {
         match (v, self.cx.get(t)) {
             (Val::Int(i), _) => {
                 let _ = write!(s, "{i}");
@@ -757,7 +757,7 @@ impl<'p> Interp<'p> {
 }
 
 /// Substitution without interning (the interpreter only reads the type context).
-fn subst_ro(cx: &TyCtx, t: TyId, map: &std::collections::HashMap<String, TyId>) -> TyId {
+pub fn subst_ro(cx: &TyCtx, t: TyId, map: &std::collections::HashMap<String, TyId>) -> TyId {
     match cx.get(t) {
         Ty::Param(n) => map.get(n).copied().unwrap_or(t),
         _ => t,
@@ -999,6 +999,8 @@ pub struct TestOutcome {
     pub name: String,
     pub result: Result<(), Trap>,
     pub micros: u128,
+    /// Generated cases run, for property tests.
+    pub cases: Option<u32>,
 }
 
 /// Run every test of a program.
@@ -1008,7 +1010,12 @@ pub fn run_tests(prog: &Program, cx: &TyCtx) -> Vec<TestOutcome> {
         let mut it = Interp::new(prog, cx);
         let start = std::time::Instant::now();
         let r = it.call(*fid, vec![]).map(|_| ());
-        out.push(TestOutcome { name: name.clone(), result: r, micros: start.elapsed().as_micros() });
+        out.push(TestOutcome { name: name.clone(), result: r, micros: start.elapsed().as_micros(), cases: None });
+    }
+    for (name, fid, params) in &prog.props {
+        let start = std::time::Instant::now();
+        let p = crate::prop::run(prog, cx, name, *fid, params);
+        out.push(TestOutcome { name: name.clone(), result: p.result, micros: start.elapsed().as_micros(), cases: Some(p.cases) });
     }
     out
 }

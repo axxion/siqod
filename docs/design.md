@@ -363,7 +363,7 @@ fn to_json[T](v: T) -> Str {
 ## 10. Testing
 
 - `test "name" { }` sits next to the code it tests.
-- `prop "name" (xs: List[Int]) { ... }` for property-based tests with generated and shrunk inputs.
+- `prop "name" (xs: List[Int]) { ... }` for property-based tests: 100 inputs generated from the parameter types, seeded by the name so every run is the same; a failing input is shrunk and reported (`falsified by xs = [0, 0, 0]`).
 - Code blocks in `///` comments run as tests.
 - `siq test --coverage`, `siq bench`. **[open]** `fuzz` blocks.
 

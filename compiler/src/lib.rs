@@ -16,6 +16,7 @@ pub mod lexer;
 pub mod lower;
 pub mod ownership;
 pub mod parser;
+pub mod prop;
 pub mod pe;
 pub mod rc;
 pub mod resolve;

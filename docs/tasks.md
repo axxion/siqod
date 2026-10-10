@@ -28,7 +28,7 @@ Work proceeds top to bottom. A task is done when it is implemented, covered by t
 - [x] 1.10b `Map` and `Set`
 - [x] 1.10c-1 `fs` and `env`: modules, checking, interpreter, `siq run -- args`
 - [x] 1.10c-2 Native `fs` and `env` (Windows API, Linux system calls)
-- [ ] 1.11 `siq test` with `prop` blocks
+- [x] 1.11 `siq test` with `prop` blocks
 - [ ] 1.12 `siq fmt`
 - [ ] 1.13b `siq fix`, `siq ctx`, `siq api`, `siq query`
 - [ ] 1.14 C interop
@@ -59,3 +59,4 @@ Work proceeds top to bottom. A task is done when it is implemented, covered by t
 - **1.10b** `Map[K, V]` and `Set[T]` are plain Siqod in `core`: sorted keys with binary search, so lookups are O(log n), iteration is ordered and output is deterministic. Insertion is O(n) for now; a B-tree can replace it without an API change. New list intrinsics `insert`, `remove`, `set`; native helpers for them and for string ordering. In a call, `x.f(...)` prefers a method over a field of the same name.
 - **1.10c-1** `std.fs` (`read_text`, `write_text`, `append_text`, `exists`, `remove`, `create_dir`, `list_dir`; failures as `fs.Err` holding the path) and `std.env` (`args`, `get`), with `!fs` and `!env` in their signatures. Module-qualified types and patterns (`fs.Err`, `fs.Err.NotFound(p)`) resolve to the library items; unknown members are E0209. Inside a library module, its own items are written qualified, as users write them. `siq run file.sq -- args` passes arguments.
 - **1.10c-2** `sys.rs`: the system interface under `std.fs` and `std.env` (read, write, exists, remove, create_dir, list_dir, args, environment) as native routines, emitted only when used. Linux uses system calls; argv and envp come from the initial stack. Windows uses kernel32 only, with UTF-16 conversion and the Microsoft C runtime's command-line rules. Error variants and sorting are Siqod, shared by both targets and the interpreter. Library modules see each other by their own names regardless of user aliases. A test runs the same file and argument program natively and on the interpreter. File text is not yet validated as UTF-8.
+- **1.11** `prop` blocks lower to functions of their inputs. `prop.rs` generates values for numbers, `Bool`, `Char`, `Str`, tuples, lists, structs, enums (leaf variants at small sizes), `Map` and `Set` (sorted, distinct keys), with sizes growing over 100 cases from a seed derived from the name. Failing inputs shrink greedily (toward zero, empty, shorter, earlier field-less variants) and are reported as literals; `siq test` shows case counts, `--json` adds `cases`. Generated structs bypass invariants for now.

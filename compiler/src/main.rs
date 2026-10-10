@@ -232,15 +232,17 @@ fn test(args: &[String]) -> ExitCode {
                         Ok(()) => "null".to_string(),
                         Err(e) => json::str(&e.msg),
                     };
+                    let cases = t.cases.map_or(String::new(), |n| format!(",\"cases\":{n}"));
                     json_out.push(format!(
-                        "{{\"file\":{},\"test\":{},\"ok\":{ok},\"micros\":{},\"error\":{err}}}",
+                        "{{\"file\":{},\"test\":{},\"ok\":{ok},\"micros\":{}{cases},\"error\":{err}}}",
                         json::str(&file.name),
                         json::str(&t.name),
                         t.micros
                     ));
                 } else {
+                    let cases = t.cases.map_or(String::new(), |n| format!("{n} cases, "));
                     match &t.result {
-                        Ok(()) => println!("ok    {} \"{}\" ({} us)", file.name, t.name, t.micros),
+                        Ok(()) => println!("ok    {} \"{}\" ({cases}{} us)", file.name, t.name, t.micros),
                         Err(e) => println!("FAIL  {} \"{}\": {}", file.name, t.name, e.msg),
                     }
                 }
