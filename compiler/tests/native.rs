@@ -192,3 +192,31 @@ fn strings_natively() {
         assert_eq!(code == 0, ok, "{body}: {err}");
     }
 }
+
+/// Float text natively equals the interpreter's, including F32, NaN and infinities.
+#[test]
+fn floats_natively() {
+    assert_eq!(same("floats", "use std.io\npub fn main() !io {\n    let xs = [0.0, -0.0, 1.0, 0.1, 0.3, 1.5, 100.0, 123456789.0, 1e15, 1e16, 1.5e16, 1e17, 1e-4, 1e-5, 1.5e-5, 1e-7, 123.456, 5e-324, 1.7976931348623157e308, 2.5e-3, 0.1 + 0.2, 1e21, 12345678901234567.0]\n    for x in xs {\n        io.print(\"{x}\")\n    }\n    let nan = 0.0 / 0.0\n    io.print(\"{nan} {1.0 / 0.0} {-1.0 / 0.0}\")\n    let a: F32 = 0.1\n    let b: F32 = 16777216.0\n    let c: F32 = 1e-7\n    io.print(\"{a} {b} {c}\")\n}\n"), "0.0\n-0.0\n1.0\n0.1\n0.3\n1.5\n100.0\n123456789.0\n1000000000000000.0\n1e16\n1.5e16\n1e17\n0.0001\n1e-5\n1.5e-5\n1e-7\n123.456\n5e-324\n1.7976931348623157e308\n0.0025\n0.30000000000000004\n1e21\n1.2345678901234568e16\nNaN inf -inf\n0.1 16777216.0 1e-7\n");
+}
+
+/// Native float text matches Rust's `{:?}` for random bit patterns.
+#[test]
+fn random_floats_natively() {
+    let mut state = 0x2545_F491_4F6C_DD1Du64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let values: Vec<f64> = (0..1000).map(|_| f64::from_bits(next())).filter(|x| x.is_finite()).collect();
+    let mut src = String::from("use std.io\npub fn main() !io {\n");
+    for x in &values {
+        src.push_str(&format!("    io.print(\"{{{x:?}}}\")\n"));
+    }
+    src.push_str("}\n");
+    let (code, out, err) = run("random_floats", Box::leak(src.into_boxed_str()));
+    assert_eq!(code, 0, "{err}");
+    let want: String = values.iter().map(|x| format!("{x:?}\n")).collect();
+    assert_eq!(out.replace("\r\n", "\n"), want);
+}

@@ -288,3 +288,26 @@ fn benchmark_findings() {
     let out = interp("use std.io\nenum Op {\n    Add(Int)\n    Sub(Int)\n}\npub fn main() !io {\n    var total = 0\n    for op in [Op.Add(5), Op.Sub(2), Op.Add(10)] {\n        match op {\n            Add(n) => total += n\n            Sub(n) => total -= n\n        }\n    }\n    let s = \"x42\"\n    let f = s[1..s.len()].parse_int().unwrap_or(0).to[Float]()\n    io.print(\"{total} {f == 42.0}\")\n}\n").unwrap();
     assert_eq!(out, "13 true\n");
 }
+
+/// Float text is the shortest round-tripping form, as Rust's `{:?}` writes
+/// it, for random bit patterns across the whole range.
+#[test]
+fn floats_show_like_rust() {
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let mut values: Vec<f64> = (0..40).map(|_| f64::from_bits(next())).filter(|x| x.is_finite()).collect();
+    values.extend([0.1, 1e16, 9007199254740993.0, 1e-4, 9.999999999999999e-5, 5e-324, 2.2250738585072014e-308]);
+    let mut src = String::from("use std.io\npub fn main() !io {\n");
+    for x in &values {
+        src.push_str(&format!("    io.print(\"{{{x:?}}}\")\n"));
+    }
+    src.push_str("}\n");
+    let out = interp(Box::leak(src.into_boxed_str())).unwrap();
+    let want: String = values.iter().map(|x| format!("{x:?}\n")).collect();
+    assert_eq!(out, want);
+}

@@ -56,6 +56,7 @@ Unused bindings warn; prefix them with `_` (`let _unused = f()`).
 - No implicit conversions. Convert numbers with `x.to[Float]()`, `n.to[I32]()`: floats truncate toward zero; a value that does not fit panics.
 - Integer literals never become floats: write `2.0`, not `2`, where a `Float` is expected.
 - Arithmetic overflow, division by zero and out-of-bounds indexing panic.
+- Floats print in the shortest form that reads back exactly: `0.1`, `1.0`, `1e16`, `1.5e-5`.
 - Strings interpolate with braces: `"total: {a + b}"`. Write `\{` for a literal brace. Strings inside braces need no escaping: `"{xs.join(", ")}"`.
 - `let` binds once; `var` can be reassigned (`=`, `+=`, `-=`, `*=`, `/=`, `%=`).
 

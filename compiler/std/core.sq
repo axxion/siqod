@@ -780,3 +780,241 @@ impl F32 {
     @intrinsic
     pub fn to[T](self) -> T
 }
+
+// Floating-point text: the shortest digits that read back to the same value
+// (Burger and Dybvig's free-format algorithm on exact big integers), in
+// decimal notation from 1e-4 up to 1e16 and scientific notation outside.
+
+impl Float {
+    /// The IEEE 754 bit pattern.
+    @intrinsic
+    pub fn bits(self) -> Int
+}
+
+impl F32 {
+    /// The IEEE 754 bit pattern (32 bits).
+    @intrinsic
+    pub fn bits(self) -> Int
+}
+
+impl Show for Float {
+    fn show(self) -> Str {
+        let bits = self.bits()
+        float_text(bits < 0, (bits >> 52) & 2047, bits & 4503599627370495, 52, 1075)
+    }
+}
+
+impl Show for F32 {
+    fn show(self) -> Str {
+        let bits = self.bits()
+        float_text((bits >> 31) & 1 == 1, (bits >> 23) & 255, bits & 8388607, 23, 150)
+    }
+}
+
+/// Text of a float from its fields: `mbits` fraction bits, exponent `bias`.
+fn float_text(negative: Bool, exp_field: Int, fraction: Int, mbits: Int, bias: Int) -> Str {
+    let sign = if negative { "-" } else { "" }
+    let hidden = 1 << mbits
+    if exp_field == 2 * (bias - mbits) + 1 {
+        return if fraction != 0 { "NaN" } else { "{sign}inf" }
+    }
+    if exp_field == 0 and fraction == 0 {
+        return "{sign}0.0"
+    }
+    let min_e = 1 - bias
+    let (f, e) = if exp_field == 0 { (fraction, min_e) } else { (fraction + hidden, exp_field - bias) }
+    let (digits, k) = shortest_digits(f, e, hidden, min_e)
+    "{sign}{place_point(digits, k)}"
+}
+
+/// `digits` of the value 0.d1d2... x 10^k, written like Rust's `{:?}`.
+fn place_point(digits: List[Int], k: Int) -> Str {
+    let text = digits.join("")
+    let n = digits.len()
+    if k - 1 < -4 or k - 1 >= 16 {
+        let mantissa = if n == 1 { text } else { "{text[0..1]}.{text[1..n]}" }
+        return "{mantissa}e{k - 1}"
+    }
+    if k <= 0 {
+        return "0.{"0".repeat(-k)}{text}"
+    }
+    if k >= n {
+        return "{text}{"0".repeat(k - n)}.0"
+    }
+    "{text[0..k]}.{text[k..n]}"
+}
+
+/// The shortest decimal digits of f x 2^e that round to it, closest on ties, and
+/// the decimal exponent k with value = 0.d1d2... x 10^k.
+fn shortest_digits(f: Int, e: Int, hidden: Int, min_e: Int) -> (List[Int], Int) {
+    // Boundaries are included when f is even (round half to even reads them back).
+    let round = f % 2 == 0
+    let unequal = f == hidden and e > min_e
+    var r: List[Int] = []
+    var s: List[Int] = []
+    var high: List[Int] = []
+    var low: List[Int] = []
+    if e >= 0 {
+        let be = big_pow2(big_from(1), e)
+        if unequal {
+            r = big_pow2(big_from(f * 4), e)
+            s = big_from(4)
+            high = big_mul(be, 2)
+            low = be
+        } else {
+            r = big_pow2(big_from(f * 2), e)
+            s = big_from(2)
+            high = be
+            low = be
+        }
+    } else if unequal {
+        r = big_from(f * 4)
+        s = big_pow2(big_from(1), 2 - e)
+        high = big_from(2)
+        low = big_from(1)
+    } else {
+        r = big_from(f * 2)
+        s = big_pow2(big_from(1), 1 - e)
+        high = big_from(1)
+        low = big_from(1)
+    }
+    // An underestimate of the decimal exponent, then fixed up from below.
+    var bitlen = 0
+    var g = f
+    while g > 0 {
+        bitlen += 1
+        g = g >> 1
+    }
+    var k = ((e + bitlen - 1) * 78913 >> 18) - 1
+    if k >= 0 {
+        s = big_pow10(s, k)
+    } else {
+        r = big_pow10(r, -k)
+        high = big_pow10(high, -k)
+        low = big_pow10(low, -k)
+    }
+    while too_high(big_add(r, high), s, round) {
+        s = big_mul(s, 10)
+        k += 1
+    }
+    var digits: List[Int] = []
+    loop {
+        r = big_mul(r, 10)
+        high = big_mul(high, 10)
+        low = big_mul(low, 10)
+        var d = 0
+        while big_cmp(r, s) >= 0 {
+            r = big_sub(r, s)
+            d += 1
+        }
+        let at_low = if round { big_cmp(r, low) <= 0 } else { big_cmp(r, low) < 0 }
+        let at_high = too_high(big_add(r, high), s, round)
+        if not at_low and not at_high {
+            digits.push(d)
+        } else {
+            let up = if at_low and at_high { big_cmp(big_mul(r, 2), s) >= 0 } else { at_high }
+            digits.push(if up { d + 1 } else { d })
+            break
+        }
+    }
+    (digits, k)
+}
+
+fn too_high(sum: List[Int], s: List[Int], round: Bool) -> Bool {
+    if round { big_cmp(sum, s) >= 0 } else { big_cmp(sum, s) > 0 }
+}
+
+// Natural numbers as little-endian limbs of 32 bits, without leading zero limbs.
+
+fn big_from(n: Int) -> List[Int] {
+    if n < 4294967296 { [n] } else { [n % 4294967296, n / 4294967296] }
+}
+
+/// `a` times `k`, for 0 < k <= 2^30.
+fn big_mul(a: List[Int], k: Int) -> List[Int] {
+    var out: List[Int] = List.with_capacity(a.len() + 1)
+    var carry = 0
+    for x in a {
+        let p = x * k + carry
+        out.push(p % 4294967296)
+        carry = p / 4294967296
+    }
+    if carry > 0 {
+        out.push(carry)
+    }
+    out
+}
+
+fn big_pow2(a: List[Int], n: Int) -> List[Int] {
+    var out = a
+    var left = n
+    while left >= 30 {
+        out = big_mul(out, 1073741824)
+        left -= 30
+    }
+    big_mul(out, 1 << left)
+}
+
+fn big_pow10(a: List[Int], n: Int) -> List[Int] {
+    var out = a
+    var left = n
+    while left >= 9 {
+        out = big_mul(out, 1000000000)
+        left -= 9
+    }
+    while left > 0 {
+        out = big_mul(out, 10)
+        left -= 1
+    }
+    out
+}
+
+fn big_add(a: List[Int], b: List[Int]) -> List[Int] {
+    let n = if a.len() > b.len() { a.len() } else { b.len() }
+    var out: List[Int] = List.with_capacity(n + 1)
+    var carry = 0
+    for i in 0..n {
+        let x = if i < a.len() { a[i] } else { 0 }
+        let y = if i < b.len() { b[i] } else { 0 }
+        let t = x + y + carry
+        out.push(t % 4294967296)
+        carry = t / 4294967296
+    }
+    if carry > 0 {
+        out.push(carry)
+    }
+    out
+}
+
+/// `a - b`, for a >= b.
+fn big_sub(a: List[Int], b: List[Int]) -> List[Int] {
+    var out: List[Int] = List.with_capacity(a.len())
+    var borrow = 0
+    for i in 0..a.len() {
+        var t = a[i] - borrow - (if i < b.len() { b[i] } else { 0 })
+        borrow = 0
+        if t < 0 {
+            t += 4294967296
+            borrow = 1
+        }
+        out.push(t)
+    }
+    while out.len() > 1 and out[out.len() - 1] == 0 {
+        let _zero = out.pop()
+    }
+    out
+}
+
+fn big_cmp(a: List[Int], b: List[Int]) -> Int {
+    if a.len() != b.len() {
+        return if a.len() < b.len() { -1 } else { 1 }
+    }
+    var i = a.len() - 1
+    while i >= 0 {
+        if a[i] != b[i] {
+            return if a[i] < b[i] { -1 } else { 1 }
+        }
+        i -= 1
+    }
+    0
+}

@@ -653,6 +653,14 @@ impl<'p> Interp<'p> {
             }
             "List.with_capacity" => Val::List(Rc::new(Vec::with_capacity(int(&a[0])?.clamp(0, 1 << 20) as usize))),
             n if n.ends_with(".to") => self.convert(&a[0], ret)?,
+            "Float.bits" => match a[0] {
+                Val::Float(x) => Val::Int(x.to_bits() as i64 as i128),
+                _ => return trap("expected a float"),
+            },
+            "F32.bits" => match a[0] {
+                Val::Float(x) => Val::Int((x as f32).to_bits() as i128),
+                _ => return trap("expected a float"),
+            },
             "Ptr.null" => Val::Int(0),
             "Ptr.alloc" => {
                 let size = self.ptr_target(ret)?;

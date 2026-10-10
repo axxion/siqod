@@ -79,7 +79,8 @@ pub fn lower(module: &Module, res: &Resolution, cx: &mut TyCtx, tr: &TypeckResul
     }
     for (i, item) in module.items.iter().enumerate() {
         match &item.kind {
-            ItemKind::Fn(f) if f.body.is_some() && f.generics.iter().all(|g| g.name.name.starts_with(|c: char| c.is_ascii_lowercase())) => {
+            // Library functions are lowered only when used.
+            ItemKind::Fn(f) if f.body.is_some() && item.origin.is_none() && f.generics.iter().all(|g| g.name.name.starts_with(|c: char| c.is_ascii_lowercase())) => {
                 let id = l.request(FnRef::Item(i as u32), HashMap::new());
                 if f.name.name == "main" {
                     l.prog.main = Some(id);
