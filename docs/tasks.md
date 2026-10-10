@@ -36,7 +36,25 @@ Work proceeds top to bottom. A task is done when it is implemented, covered by t
 - [x] 1.14c C strings and raw memory: NUL-terminated strings, reads and writes through `Ptr`
 - [x] 1.14d `@layout(c)` structs: C field layout, passing and reading them through `Ptr`
 - [x] 1.15a Generation benchmark harness: tasks, cases, reference solutions, scorer
-- [?] 1.15b Run the benchmark with language models. Which models (and API access) should be used, and should the task set grow from 20 to 100 first?
+- [x] 1.15b Benchmark tasks 21-40
+- [ ] 1.15c Benchmark tasks 41-60
+- [ ] 1.15d Benchmark tasks 61-80
+- [ ] 1.15e Benchmark tasks 81-100
+- [?] 1.15f Run the benchmark with language models: which models and API access? (Decided after the task set reaches 100.)
+- [ ] 1.10d Native parity: string, character and list helpers, `show` for floats, `List.sort` and closures over lists in native code
+- [ ] 1.10e `std.time`: clocks and durations
+- [ ] 1.10f `std.json`: parsing and printing, `@derive(Json)`
+- [ ] 1.14e A real C library: SQLite through `extern "c"`
+
+## Phase 2
+
+- [ ] 2.1 Structured concurrency: tasks, `!async`, channels
+- [ ] 2.2 Language server (`siq lsp`)
+- [ ] 2.3 Package manager: manifests, capabilities, lock files
+- [ ] 2.4 `comptime` evaluation and `@derive` through it
+- [ ] 2.5 Incremental compilation
+- [ ] 2.6 Reference-count elision
+- [ ] 2.7 macOS ARM64 backend
 - [x] `spec/siqod.llms.md`
 
 ## Log
@@ -72,3 +90,4 @@ Work proceeds top to bottom. A task is done when it is implemented, covered by t
 - **1.14d** `@layout(c)` structs get C offsets (natural alignment, or none with `@packed`), size and alignment (`TyCtx::c_layout`); fields must be numbers, `Bool`, `Char` or `Ptr` and the struct not generic (E0307). `Ptr` of such a struct allocates, offsets, reads (into a new Siqod value) and writes field by field, in the interpreter and natively. Tests check offsets byte for byte on both, and read a `SYSTEMTIME` filled by `GetSystemTime`. Structs are passed to C by pointer; by-value passing and nested C structs come later.
 - **1.15a** `bench/gen`: 20 tasks stated in plain language with cases generated from reference implementations (`make_tasks.py`); programs read arguments and print one line, so Python, Rust, Go and Siqod are judged alike. `run.py` checks or compiles each solution, runs the cases and reports compile rate, pass rate and tokens per task. Siqod reference solutions pass every case (98 tokens per task) and are run by the test suite. The standard library gained what the tasks need: `Str.split`, `chars`, `parse_int`, `parse_float`, `starts_with`, `ends_with`, `replace`, `repeat`, `find`, `List.join`, `Char` classification and codes; numeric conversion `x.to[T]()` with explicit method generics.
 - **spec** `spec/siqod.llms.md`: the language in one page for models: program shape, names, types, control flow, functions and parameter modes, data types and matching, traits and generics, errors, effects, contracts and tests, the standard library, foreign code, and a table of common mistakes with their fixes. Every `siqod` block is checked by the test suite and must produce no diagnostics.
+- **1.15b** Tasks 21-40: primes, factorials, powers, digit sums, string reversal and casing, word statistics, averages, sorting, Collatz, Pascal's triangle, leap years, Hamming distance, acronyms. All 40 Siqod references pass (88 tokens per task).
