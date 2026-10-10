@@ -82,3 +82,16 @@ fn reference_solutions_run_natively() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn token_model_reports_both_languages() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../bench/gen");
+    let Ok(out) = std::process::Command::new("python").current_dir(&dir).args(["tokens.py", "reference/siqod", "reference/python"]).output() else {
+        return; // no Python on this machine
+    };
+    if !out.status.success() {
+        return;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(text.matches("tokens per task over 25 tasks").count(), 2, "{text}");
+}

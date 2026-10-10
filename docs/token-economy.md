@@ -1,0 +1,31 @@
+# Token economy
+
+Measured with `bench/gen/tokens.py` (a byte-pair model; see its header) on the 25 tasks that have both a Siqod and a Python reference (`bench/gen/reference`), 2026-10.
+
+| | tokens per task | punctuation | names | layout | keywords |
+|---|---|---|---|---|---|
+| Siqod | 102 | 44% | 30% | 12% | 9% |
+| Python | 47 | 47% | 27% | 7% | 9% |
+
+All 100 Siqod references average 132 tokens.
+
+## Where the extra tokens go
+
+1. **Fixed boilerplate, 21 tokens against 2.** `use std.io`, `use std.env`, `pub fn main() !io !env {` and the closing brace. Imports, `pub` and the effect list of the entry point say nothing the compiler cannot infer.
+2. **Reaching the environment.** `io.print`, `env.args()`, `.parse_int().unwrap_or(0)`: `io`, `env`, `std`, `args`, `parse_int`, `print` are six of the ten heaviest names (about 12% of all tokens).
+3. **Missing library helpers.** The largest ratios (3.4x to 4.8x) are tasks Python answers with one call: `sum`, `max`, `bin`, `dict.fromkeys`, `s[::-1]`. The Siqod versions write the loop. Tasks that really need an algorithm (Roman numerals, FizzBuzz) are only 1.3x to 1.4x.
+4. **Braces.** `{` and `}` are 15% of punctuation tokens and each closing brace sits on its own line.
+5. **Effect marks.** `!` is 5% of punctuation; each function pays for `!io !env !panic`.
+
+Keywords are 9% in both languages: renaming them would gain little, since each is already one token.
+
+## Candidate changes (to be measured and decided in T.2)
+
+- Entry point: `main` needs no `pub`; its effects are inferred and shown by `siq check --effects`.
+- `io`, `env` and a few more modules in scope without `use`; `print`, `args` as bare names.
+- Whole-collection helpers: `sum`, `min`, `max`, `product`, `unique`, `reversed`, `bin`/`hex`, `Str.rev`, `count`, `any`, `all`.
+- `parse_int` shortened or inferred from the expected type (`let n: Int = a.parse()`), `unwrap_or` shortened.
+- Block syntax without closing braces (layout-based), or a one-line form for short bodies.
+- Effects inferred for private functions already; extend to exported ones with a lockfile-style signature check.
+
+Each change is judged by tokens saved over the 100 references and by the risk it adds to first-try correctness.
