@@ -27,6 +27,7 @@ pub mod sir;
 pub mod source;
 pub mod stdlib;
 pub mod sys;
+pub mod tasks;
 pub mod token;
 pub mod tools;
 pub mod tyctx;

@@ -201,11 +201,16 @@ impl Sched {
         Ok(())
     }
 
-    /// The next value, or `None` once the channel is closed and empty.
-    pub fn recv(&self, me: usize, ch: usize) -> Result<Option<Val>, Trap> {
+    /// Waits for a value (true) or for the channel to be closed and empty (false).
+    pub fn recv_wait(&self, me: usize, ch: usize) -> Result<bool, Trap> {
         let st = self.lock();
-        let mut st = self.block_until(st, me, Wait::Recv(ch), |st| !st.chans[ch].queue.is_empty() || st.chans[ch].closed)?;
-        Ok(st.chans[ch].queue.pop_front().map(|v| v.0))
+        let st = self.block_until(st, me, Wait::Recv(ch), |st| !st.chans[ch].queue.is_empty() || st.chans[ch].closed)?;
+        Ok(!st.chans[ch].queue.is_empty())
+    }
+
+    /// The next value of a channel that has one.
+    pub fn take(&self, ch: usize) -> Result<Val, Trap> {
+        self.lock().chans[ch].queue.pop_front().map(|v| v.0).ok_or_else(|| trap("take from an empty channel"))
     }
 
     pub fn close(&self, ch: usize) {

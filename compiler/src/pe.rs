@@ -150,7 +150,8 @@ pub fn link(img: &Image) -> Result<Vec<u8>, String> {
 
     let text_raw = align(text_size, FILE_ALIGN);
     let idata_raw = align(idata_size, FILE_ALIGN);
-    let data_raw = align(data_size, FILE_ALIGN);
+    // Zero-initialized: the loader fills the section, the file holds no bytes for it.
+    let data_raw = 0;
     let reloc_raw = align(reloc_data.len() as u32, FILE_ALIGN);
     let text_ptr = headers_size;
     let idata_ptr = text_ptr + text_raw;
@@ -178,7 +179,7 @@ pub fn link(img: &Image) -> Result<Vec<u8>, String> {
     o.u8(1);
     o.u32(text_raw);
     o.u32(idata_raw + data_raw + reloc_raw);
-    o.u32(0);
+    o.u32(align(data_size, FILE_ALIGN)); // uninitialized data
     o.u32(text_rva + img.entry as u32);
     o.u32(text_rva);
     o.u64(IMAGE_BASE);
@@ -227,7 +228,7 @@ pub fn link(img: &Image) -> Result<Vec<u8>, String> {
     };
     section(&mut o, b".text", text_size, text_rva, text_raw, text_ptr, 0x6000_0020);
     section(&mut o, b".idata", idata_size, idata_rva, idata_raw, idata_ptr, 0xC000_0040);
-    section(&mut o, b".data", data_size, data_rva, data_raw, data_ptr, 0xC000_0040);
+    section(&mut o, b".data", data_size, data_rva, data_raw, 0, 0xC000_0080);
     section(&mut o, b".reloc", reloc_data.len() as u32, reloc_rva, reloc_raw, reloc_ptr, 0x4200_0040);
     o.pad_to(text_ptr as usize);
     o.0.extend_from_slice(&code);

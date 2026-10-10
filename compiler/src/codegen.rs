@@ -176,6 +176,9 @@ pub fn compile(prog: &Program, cx: &mut TyCtx, target: Target, opts: crate::runt
                 Target::Jit => {}
             }
         }
+        if heap.uses_tasks && target != Target::Jit {
+            crate::tasks::emit(&mut asm, target, rt, heap.tasks, &mut strings);
+        }
     }
     let entry = match (target, rt) {
         (Target::Windows, Some(rt)) => Some(crate::runtime::emit_windows(&mut asm, labels[&prog.main.unwrap()], rt, &mut strings, opts)),
@@ -184,7 +187,11 @@ pub fn compile(prog: &Program, cx: &mut TyCtx, target: Target, opts: crate::runt
     };
     strings.emit(&mut asm);
     asm.finish().map_err(|e| vec![e])?;
-    let data_size = if rt.is_some() { crate::runtime::data::SIZE } else { 0 };
+    let data_size = match rt {
+        Some(_) if heap.uses_tasks => crate::runtime::data::SIZE + crate::tasks::AREA,
+        Some(_) => crate::runtime::data::SIZE,
+        None => 0,
+    };
     Ok(Native { asm, funcs: labels, traps, entry, data_size, imports: heap.imports })
 }
 
@@ -1277,6 +1284,7 @@ fn builtin_supported(name: &str, args: &[Value], f: &Func, cx: &TyCtx, ret: TyId
         }
         "math.sqrt" | "fs.sys_read" | "fs.sys_write" | "fs.exists" | "fs.sys_remove" | "fs.sys_create_dir" | "fs.sys_list_dir" | "env.args" | "env.sys_get" => true,
         "time.sys_monotonic" | "time.sys_wall" | "time.sys_sleep" => true,
+        "task.sys_open_scope" | "task.sys_close_scope" | "task.sys_spawn" | "task.sys_join" | "task.sys_channel" | "task.sys_send" | "task.sys_recv_wait" | "task.sys_take" | "task.sys_close" | "task.sys_yield" => true,
         "panic" => ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Str)),
         // Lists of scalars or strings.
         "eq" if ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Builtin(crate::types::Builtin::List, a) if cx.scalar_size(a[0]).is_some() || matches!(cx.get(a[0]), Ty::Str))) => true,
@@ -1359,6 +1367,9 @@ fn classify(cx: &TyCtx, tys: &[TyId]) -> Option<Vec<Loc>> {
 pub struct HeapCtx {
     pub helpers: crate::runtime::Helpers,
     pub sys: crate::sys::Sys,
+    pub tasks: crate::tasks::Tasks,
+    /// Whether tasks are used; the scheduler and its data are added only then.
+    pub uses_tasks: bool,
     /// Whether any `sys` routine is called; they are emitted only then.
     pub uses_sys: bool,
     /// Foreign function -> library, from the program.
@@ -1379,6 +1390,8 @@ impl HeapCtx {
         HeapCtx {
             helpers: crate::runtime::Helpers::new(a),
             sys: crate::sys::Sys::new(a),
+            tasks: crate::tasks::Tasks::new(a),
+            uses_tasks: false,
             uses_sys: false,
             drops: HashMap::new(),
             pending_drops: vec![],
@@ -1732,6 +1745,54 @@ impl<'a> FnGen<'a> {
                 self.store(v, Reg::RAX);
             }
             _ => unreachable!("checked by builtin_supported"),
+        }
+    }
+
+    /// The scheduler's entry points (`tasks.rs`).
+    fn task_builtin(&mut self, v: Value, name: &str, args: &[Value]) {
+        let t = self.heap.tasks;
+        self.heap.uses_tasks = true;
+        match name {
+            "task.sys_spawn" => {
+                // The closure's drop, and the result's drop and class, travel with the task.
+                let ct = self.f.ty(args[1]);
+                let ret = match self.cx.get(ct).clone() {
+                    Ty::Fn { ret, .. } => ret,
+                    other => unreachable!("spawn of {other:?}"),
+                };
+                let closure_drop = self.heap.drop_label(self.a, ct);
+                let result_drop = if self.is_heap(ret) { Some(self.heap.drop_label(self.a, ret)) } else { None };
+                let float = matches!(self.cx.get(ret), Ty::Float(_)) as i64;
+                self.call_rt_then(t.spawn, &args[..2], &[RtArg::Fn(Some(closure_drop)), RtArg::Fn(result_drop), RtArg::Imm(float)]);
+            }
+            "task.sys_send" => {
+                let heap = self.is_heap(self.f.ty(args[1])) as i64;
+                self.load(SCRATCH, args[1]);
+                self.load(Reg::RDI, args[0]);
+                self.a.mov_rr(Size::B64, Reg::RSI, SCRATCH);
+                self.a.mov_ri(Reg::RDX, heap);
+                self.a.call(t.send);
+            }
+            _ => {
+                let (target, n) = match name {
+                    "task.sys_open_scope" => (t.open_scope, 0),
+                    "task.sys_close_scope" => (t.close_scope, 1),
+                    "task.sys_join" => (t.join, 1),
+                    "task.sys_channel" => (t.channel, 0),
+                    "task.sys_recv_wait" => (t.recv_wait, 1),
+                    "task.sys_take" => (t.take, 1),
+                    "task.sys_close" => (t.close, 1),
+                    _ => (t.yield_now, 0),
+                };
+                self.call_rt(target, &args[..n], None);
+            }
+        }
+        // Results come back as a word in rax; floats as their bits.
+        if matches!(self.cx.get(self.f.ty(v)), Ty::Float(_)) {
+            self.a.movq_xr(Xmm(0), Reg::RAX);
+            self.fstore(v, Xmm(0));
+        } else {
+            self.store(v, Reg::RAX);
         }
     }
 
@@ -2232,6 +2293,7 @@ impl<'a> FnGen<'a> {
                     self.store(v, Reg::RAX);
                 }
             }
+            n if n.starts_with("task.sys_") => self.task_builtin(v, n, args),
             "Float.from_bits" => {
                 self.load(Reg::RAX, args[0]);
                 self.a.movq_xr(Xmm(0), Reg::RAX);

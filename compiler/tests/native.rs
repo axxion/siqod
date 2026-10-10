@@ -298,3 +298,20 @@ fn sqlite_example() {
     assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), "true true\n2:Grace 3:Linus\nfalse\n");
 }
+
+/// Native tasks run in the interpreter's order, with the same output and no leaks.
+#[test]
+fn tasks_natively() {
+    assert_eq!(same("tasks_join", "use std.io\nuse std.task\n\nfn work(n: Int) -> Int {\n    n * n\n}\n\npub fn main() !io !async {\n    let total = task.scope(|s| {\n        let handles = [1, 2, 3].map(|n| s.spawn(|| work(n)))\n        handles.map(|h| h.join()).sum()\n    })\n    io.print(\"{total}\")\n}\n"), "14\n");
+    assert_eq!(same("tasks_channels", "use std.io\nuse std.task\n\npub fn main() !io !async {\n    // A producer and a consumer through a channel.\n    let ch: task.Channel[Int] = task.channel()\n    let sum = task.scope(|s| {\n        let consumer = s.spawn(|| {\n            var total = 0\n            loop {\n                match ch.recv() {\n                    some(n) => total += n\n                    none => break\n                }\n            }\n            total\n        })\n        for i in 1..=10 {\n            ch.send(i)\n        }\n        ch.close()\n        consumer.join()\n    })\n    io.print(\"sum {sum}\")\n    // Turns: tasks interleave at each yield, in a fixed order.\n    let log: task.Channel[Str] = task.channel()\n    task.scope(|s| {\n        for name in [\"a\", \"b\"] {\n            let _h = s.spawn(|| {\n                for i in 0..3 {\n                    log.send(\"{name}{i}\")\n                    task.yield_now()\n                }\n            })\n        }\n    })\n    log.close()\n    var order: List[Str] = []\n    loop {\n        match log.recv() {\n            some(x) => order.push(x)\n            none => break\n        }\n    }\n    io.print(order.join(\" \"))\n}\n"), "sum 55\na0 b0 a1 b1 a2 b2\n");
+    assert_eq!(same("tasks_chain", "use std.io\nuse std.task\n\npub fn main() !io !async {\n    // Float results, unjoined string results (released at the end of the scope),\n    // and many tasks passing values along a chain of channels.\n    let half = task.scope(|s| {\n        let _ignored = s.spawn(|| \"never joined {1}\")\n        let h = s.spawn(|| 1.0 / 4.0)\n        h.join()\n    })\n    io.print(\"{half}\")\n    let first: task.Channel[Int] = task.channel()\n    var link = first\n    let last = task.scope(|s| {\n        for _i in 0..50 {\n            let from = link\n            let to: task.Channel[Int] = task.channel()\n            let _h = s.spawn(|| {\n                match from.recv() {\n                    some(n) => to.send(n + 1)\n                    none => to.close()\n                }\n            })\n            link = to\n        }\n        first.send(0)\n        let end = link\n        end.recv().unwrap_or(-1)\n    })\n    io.print(\"{last}\")\n}\n"), "0.25\n50\n");
+}
+
+/// A deadlock or a failing task stops the program with a trap.
+#[test]
+fn task_failures_natively() {
+    let (code, _, err) = run("tasks_deadlock", "use std.task\npub fn main() !async {\n    let ch: task.Channel[Int] = task.channel()\n    let _x = ch.recv()\n}\n");
+    assert_eq!((code, err.trim()), (101, "error: deadlock: every task is waiting"));
+    let (code, _, err) = run("tasks_failure", "use std.io\nuse std.task\npub fn main() !io !async {\n    let r = task.scope(|s| {\n        let h = s.spawn(|| {\n            let xs: List[Int] = []\n            xs[3]\n        })\n        h.join()\n    })\n    io.print(\"{r}\")\n}\n");
+    assert_eq!(code, 101, "{err}");
+}

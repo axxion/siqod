@@ -885,7 +885,8 @@ impl<'p> Interp<'p> {
                 self.scheduler().send(int(&a[0])? as usize, a[1].clone())?;
                 Val::Unit
             }
-            "task.sys_recv" => opt(self.scheduler().recv(self.task, int(&a[0])? as usize)?),
+            "task.sys_recv_wait" => Val::Bool(self.scheduler().recv_wait(self.task, int(&a[0])? as usize)?),
+            "task.sys_take" => self.scheduler().take(int(&a[0])? as usize)?,
             "task.sys_close" => {
                 self.scheduler().close(int(&a[0])? as usize);
                 Val::Unit
