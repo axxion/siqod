@@ -419,7 +419,7 @@ Tools and agents talk to the compiler directly.
 | `siq query callers <file> <fn>` | Call sites and references of a function or `Type.method`. |
 | `siq api <file \| std.module>` | Compressed public API: signatures and docs, no bodies, no private fields. |
 | `siq expand <item>` | Code after `comptime` and derives. |
-| `siq lsp` | Editor support. |
+| `siq lsp` | Editor support over the Language Server Protocol: diagnostics with their fixes, hover, formatting. |
 
 Rule: every diagnostic carries at least one concrete fix unless none can exist. All fixes of one diagnostic form a single patch. A patch is `safe` unless it is a guess; JSON output says which.
 

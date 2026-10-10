@@ -24,6 +24,7 @@ USAGE:
     siq api <file.sq | std.module>    Public API without bodies
     siq query type <file.sq:line:col> Type of the expression at a position
     siq query callers <file.sq> <fn>  Uses of a function or `Type.method`
+    siq lsp                           Language server on standard input and output
     siq sir <file.sq>                 Print the intermediate representation
     siq parse <file.sq>               Print the syntax tree
     siq explain <CODE>                Explain a diagnostic code (e.g. E0430)
@@ -42,6 +43,7 @@ fn main() -> ExitCode {
         "build" => build(rest),
         "run" => run(rest),
         "fmt" => fmt_cmd(rest),
+        "lsp" => lsp_cmd(),
         "fix" => fix_cmd(rest),
         "ctx" => ctx_cmd(rest),
         "api" => api_cmd(rest),
@@ -441,6 +443,11 @@ fn query_cmd(args: &[String]) -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+fn lsp_cmd() -> ExitCode {
+    let code = driver::with_big_stack(|| siqod::lsp::serve(std::io::stdin().lock(), std::io::stdout().lock()));
+    ExitCode::from(code as u8)
 }
 
 fn sir_cmd(args: &[String]) -> ExitCode {
