@@ -1,0 +1,2315 @@
+//! Type checking and inference.
+//!
+//! Unification-based (Hindley–Milner style, no let-generalisation) with
+//! bidirectional propagation of the expected type, so closures and literals
+//! get their types from context:
+//!
+//! - integer literals are polymorphic over integer types and default to `Int`,
+//! - float literals over float types and default to `Float` (no int→float mixing),
+//! - `Never` (return/break/panic) unifies with everything.
+//!
+//! Method calls, trait bounds and generic receivers are completed in 1.4c;
+//! until then unknown methods yield an unconstrained type without an error.
+
+use std::collections::HashMap;
+
+use crate::ast::*;
+use crate::diag::Diag;
+use crate::exhaust::{Ctor, Matcher, P, Wit};
+use crate::resolve::{Def, Resolution, suggest};
+use crate::source::Span;
+use crate::tyctx::{self, Env, FnSig, Head, TyCtx};
+use crate::types::*;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VarKind {
+    General,
+    IntLit,
+    FloatLit,
+}
+
+pub struct TypeckResult {
+    /// Type of every expression, keyed by its span.
+    pub expr_types: HashMap<(u32, u32), TyId>,
+    /// Type of every local binding (indexed by resolver local id).
+    pub local_types: Vec<TyId>,
+}
+
+struct FnCtx {
+    ret: TyId,
+    /// Break type of each enclosing loop (`None` for `for`/`while`, which yield `()`).
+    loops: Vec<Option<TyId>>,
+    self_ty: Option<TyId>,
+    self_mutable: bool,
+    env: Env,
+    /// Trait bounds of the generic parameters in scope (`T` -> [Ord, Show]).
+    bounds: HashMap<String, Vec<String>>,
+    /// Deferred "type implements trait" checks, solved when the context is popped.
+    obligations: Vec<(TyId, String, Span)>,
+}
+
+impl FnCtx {
+    fn new(ret: TyId, self_ty: Option<TyId>, self_mutable: bool, env: Env, bounds: HashMap<String, Vec<String>>) -> FnCtx {
+        FnCtx { ret, loops: vec![], self_ty, self_mutable, env, bounds, obligations: vec![] }
+    }
+}
+
+/// Pattern checks that need fully inferred types; run in `finish`.
+enum Pending {
+    Match { ty: TyId, arms: Vec<(Pat, bool, Span)> },
+    /// `let` / `for` patterns must match every value.
+    Irrefutable { ty: TyId, pat: Pat, what: &'static str },
+}
+
+/// A resolved method or associated function.
+struct MethodHit {
+    sig: FnSig,
+    map: HashMap<String, TyId>,
+}
+
+pub struct Checker<'a> {
+    pub cx: &'a mut TyCtx,
+    module: &'a Module,
+    res: &'a Resolution,
+    diags: &'a mut Vec<Diag>,
+    vars: Vec<Option<TyId>>,
+    kinds: Vec<VarKind>,
+    locals: Vec<Option<TyId>>,
+    expr_types: HashMap<(u32, u32), TyId>,
+    fcx: Vec<FnCtx>,
+    /// Parameter modes of method callees, keyed by the callee span.
+    method_modes: HashMap<(u32, u32), Vec<ParamMode>>,
+    pending: Vec<Pending>,
+}
+
+pub fn check(module: &Module, res: &Resolution, cx: &mut TyCtx, diags: &mut Vec<Diag>) -> TypeckResult {
+    let mut c = Checker {
+        cx,
+        module,
+        res,
+        diags,
+        vars: vec![],
+        kinds: vec![],
+        locals: vec![None; res.locals.len()],
+        expr_types: HashMap::new(),
+        fcx: vec![],
+        method_modes: HashMap::new(),
+        pending: vec![],
+    };
+    c.check_module();
+    c.finish()
+}
+
+/// Turn an expression used as a type argument (`decode[User]`) into a type.
+fn expr_as_type(e: &Expr) -> Option<Type> {
+    let kind = match &e.kind {
+        ExprKind::Ident(n) => TypeKind::Path { path: vec![Ident { name: n.clone(), span: e.span }], args: vec![] },
+        ExprKind::Index { base, args } => {
+            let ExprKind::Ident(n) = &base.kind else { return None };
+            let mut targs = vec![];
+            for a in args {
+                match &a.kind {
+                    ExprKind::Int(_) => targs.push(TypeArg::Const(Box::new(a.clone()))),
+                    _ => targs.push(TypeArg::Type(expr_as_type(a)?)),
+                }
+            }
+            TypeKind::Path { path: vec![Ident { name: n.clone(), span: base.span }], args: targs }
+        }
+        ExprKind::Unit => TypeKind::Unit,
+        ExprKind::Tuple(es) => TypeKind::Tuple(es.iter().map(expr_as_type).collect::<Option<_>>()?),
+        ExprKind::SelfType => TypeKind::SelfType,
+        _ => return None,
+    };
+    Some(Type { kind, span: e.span })
+}
+
+impl<'a> Checker<'a> {
+    // ------------------------------------------------------------ inference variables
+
+    fn fresh(&mut self) -> TyId {
+        self.fresh_kind(VarKind::General)
+    }
+
+    fn fresh_kind(&mut self, k: VarKind) -> TyId {
+        let v = self.vars.len() as u32;
+        self.vars.push(None);
+        self.kinds.push(k);
+        self.cx.intern(Ty::Var(v))
+    }
+
+    /// Follow variable bindings (shallow).
+    fn shallow(&mut self, mut t: TyId) -> TyId {
+        while let Ty::Var(v) = *self.cx.get(t) {
+            match self.vars[v as usize] {
+                Some(b) => t = b,
+                None => break,
+            }
+        }
+        t
+    }
+
+    /// Fully substitute bound variables.
+    pub fn zonk(&mut self, t: TyId) -> TyId {
+        let t = self.shallow(t);
+        match self.cx.get(t).clone() {
+            Ty::Tuple(ts) => {
+                let ts = ts.into_iter().map(|t| self.zonk(t)).collect();
+                self.cx.intern(Ty::Tuple(ts))
+            }
+            Ty::Adt(a, args) => {
+                let args = args.into_iter().map(|t| self.zonk(t)).collect();
+                self.cx.intern(Ty::Adt(a, args))
+            }
+            Ty::Builtin(b, args) => {
+                let args = args.into_iter().map(|t| self.zonk(t)).collect();
+                self.cx.intern(Ty::Builtin(b, args))
+            }
+            Ty::Fn { params, ret, effects } => {
+                let params = params.into_iter().map(|t| self.zonk(t)).collect();
+                let ret = self.zonk(ret);
+                self.cx.intern(Ty::Fn { params, ret, effects })
+            }
+            _ => t,
+        }
+    }
+
+    fn show(&mut self, t: TyId) -> String {
+        let z = self.zonk(t);
+        let s = self.cx.show(z);
+        // Unresolved inference variables: `{integer}`, `{float}` or `_`.
+        let mut out = String::new();
+        let mut chars = s.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '?' && chars.peek().is_some_and(|c| c.is_ascii_digit()) {
+                let mut n = 0usize;
+                while let Some(d) = chars.peek().and_then(|c| c.to_digit(10)) {
+                    n = n * 10 + d as usize;
+                    chars.next();
+                }
+                out.push_str(match self.kinds.get(n) {
+                    Some(VarKind::IntLit) => "{integer}",
+                    Some(VarKind::FloatLit) => "{float}",
+                    _ => "_",
+                });
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    fn occurs(&mut self, v: u32, t: TyId) -> bool {
+        let t = self.shallow(t);
+        match self.cx.get(t).clone() {
+            Ty::Var(w) => w == v,
+            Ty::Tuple(ts) | Ty::Adt(_, ts) | Ty::Builtin(_, ts) => ts.into_iter().any(|t| self.occurs(v, t)),
+            Ty::Fn { params, ret, .. } => params.into_iter().any(|t| self.occurs(v, t)) || self.occurs(v, ret),
+            _ => false,
+        }
+    }
+
+    fn bind(&mut self, v: u32, t: TyId) -> bool {
+        let kind = self.kinds[v as usize];
+        match self.cx.get(t).clone() {
+            Ty::Var(w) => {
+                let wk = self.kinds[w as usize];
+                let merged = match (kind, wk) {
+                    (VarKind::General, k) | (k, VarKind::General) => k,
+                    (a, b) if a == b => a,
+                    _ => return false,
+                };
+                self.kinds[w as usize] = merged;
+                self.vars[v as usize] = Some(t);
+                true
+            }
+            ty => {
+                let ok = match kind {
+                    VarKind::General => true,
+                    VarKind::IntLit => matches!(ty, Ty::Int(_)),
+                    VarKind::FloatLit => matches!(ty, Ty::Float(_)),
+                };
+                if !ok || self.occurs(v, t) {
+                    return false;
+                }
+                self.vars[v as usize] = Some(t);
+                true
+            }
+        }
+    }
+
+    pub fn unify(&mut self, a: TyId, b: TyId) -> bool {
+        let a = self.shallow(a);
+        let b = self.shallow(b);
+        if a == b {
+            return true;
+        }
+        match (self.cx.get(a).clone(), self.cx.get(b).clone()) {
+            (Ty::Error, _) | (_, Ty::Error) | (Ty::Never, _) | (_, Ty::Never) => true,
+            (Ty::Var(v), _) => self.bind(v, b),
+            (_, Ty::Var(v)) => self.bind(v, a),
+            (Ty::Tuple(xs), Ty::Tuple(ys)) => xs.len() == ys.len() && xs.into_iter().zip(ys).all(|(x, y)| self.unify(x, y)),
+            (Ty::Adt(i, xs), Ty::Adt(j, ys)) => i == j && xs.into_iter().zip(ys).all(|(x, y)| self.unify(x, y)),
+            (Ty::Builtin(i, xs), Ty::Builtin(j, ys)) => i == j && xs.into_iter().zip(ys).all(|(x, y)| self.unify(x, y)),
+            (Ty::Fn { params: p1, ret: r1, .. }, Ty::Fn { params: p2, ret: r2, .. }) => {
+                p1.len() == p2.len() && p1.into_iter().zip(p2).all(|(x, y)| self.unify(x, y)) && self.unify(r1, r2)
+            }
+            _ => false,
+        }
+    }
+
+    /// Unify `found` (type of `e`) with `expected`, reporting a mismatch at `e`.
+    fn expect(&mut self, e: &Expr, expected: TyId, found: TyId) {
+        if self.unify(expected, found) {
+            return;
+        }
+        let (es, fs) = (self.show(expected), self.show(found));
+        let mut d = Diag::error("E0400", e.span, format!("mismatched types: expected `{es}`, found `{fs}`"));
+        let exp = self.shallow(expected);
+        if matches!(e.kind, ExprKind::Int(_)) && matches!(self.cx.get(exp), Ty::Float(_)) {
+            d = d.fix(Span::new(e.span.hi, e.span.hi), ".0").note("integer literals do not convert to floats implicitly");
+        } else if matches!(self.cx.get(exp), Ty::Float(_)) || matches!(self.cx.get(exp), Ty::Int(_)) {
+            let fsh = self.shallow(found);
+            if matches!(self.cx.get(fsh), Ty::Int(_) | Ty::Float(_)) {
+                d = d.note(format!("numeric types never convert implicitly; use `.to[{es}]()`"));
+            }
+        } else if es.starts_with("Opt[") && !fs.starts_with("Opt[") && fs != "_" {
+            d = d.fix(Span::new(e.span.lo, e.span.lo), "some(").fix(Span::new(e.span.hi, e.span.hi), ")").note("wrap the value: `some(...)`");
+        } else if es.starts_with("Res[") && !fs.starts_with("Res[") && fs != "_" {
+            d = d.fix(Span::new(e.span.lo, e.span.lo), "ok(").fix(Span::new(e.span.hi, e.span.hi), ")").note("wrap the value: `ok(...)` (or `err(...)` for a failure)");
+        }
+        self.diags.push(d);
+    }
+
+    fn mismatch(&mut self, span: Span, expected: TyId, found: TyId) {
+        if !self.unify(expected, found) {
+            let (es, fs) = (self.show(expected), self.show(found));
+            self.diags.push(Diag::error("E0400", span, format!("mismatched types: expected `{es}`, found `{fs}`")));
+        }
+    }
+
+    fn record(&mut self, e: &Expr, t: TyId) -> TyId {
+        self.expr_types.insert((e.span.lo, e.span.hi), t);
+        t
+    }
+
+    fn check_patterns(&mut self) {
+        for p in std::mem::take(&mut self.pending) {
+            match p {
+                Pending::Match { ty, arms } => {
+                    let ty = self.zonk(ty);
+                    if matches!(self.cx.get(ty), Ty::Error) {
+                        continue;
+                    }
+                    let mut m = Matcher { cx: &mut *self.cx, bad: false };
+                    let lowered: Vec<P> = arms.iter().map(|(p, _, _)| m.lower(p, ty)).collect();
+                    if m.bad {
+                        continue;
+                    }
+                    let mut rows: Vec<Vec<P>> = vec![];
+                    for (i, (pat, guarded, span)) in arms.iter().enumerate() {
+                        let lp = &lowered[i];
+                        if m.useful(&rows, std::slice::from_ref(lp), &[ty]).is_none() {
+                            self.diags.push(
+                                Diag::warning("W0002", *span, "unreachable arm: earlier arms already match every value it matches")
+                                    .fix(*span, "")
+                                    .note("remove it, or move it above the arm that covers it"),
+                            );
+                        } else if matches!(pat.kind, PatKind::Wild) && !guarded {
+                            // `_` on a user enum silently swallows variants added later; name the few it covers.
+                            if let Ty::Adt(id, _) = m.cx.get(ty).clone()
+                                && m.cx.adt(id).item.is_some()
+                                && let AdtKind::Enum(vs) = m.cx.adt(id).kind.clone()
+                            {
+                                let mut covered = vec![];
+                                for i in 0..vs.len() {
+                                    let c = Ctor::Variant(i);
+                                    let probe = P::Ctor(c.clone(), vec![P::Wild; vs[i].fields.len()]);
+                                    if m.useful(&rows, &[probe], &[ty]).is_some() {
+                                        let w = Wit::Ctor(c, vec![Wit::Wild; vs[i].fields.len()]);
+                                        covered.push(m.show(&w, ty));
+                                    }
+                                }
+                                if (1..=3).contains(&covered.len()) {
+                                    self.diags.push(
+                                        Diag::warning("W0003", *span, format!("`_` stands for {}; name them so new variants are not silently swallowed", covered.join(", ")))
+                                            .fix(pat.span, covered.join(" | ")),
+                                    );
+                                }
+                            }
+                        }
+                        if !guarded {
+                            rows.push(vec![lp.clone()]);
+                        }
+                    }
+                    let flat: Vec<P> = rows.into_iter().map(|mut r| r.remove(0)).collect();
+                    let missing = m.missing(&flat, ty, 6);
+                    if !missing.is_empty() {
+                        let shown = m.cx.show(ty);
+                        let close = arms.last().map(|(_, _, s)| s.hi).unwrap_or(0);
+                        let insert: String = missing.iter().map(|w| format!("\n{w} => todo()")).collect();
+                        let list = missing.iter().map(|w| format!("`{w}`")).collect::<Vec<_>>().join(", ");
+                        let mut d = Diag::error("E0430", self.match_span(&arms), format!("non-exhaustive match on `{shown}`: {list} not covered"));
+                        if close > 0 {
+                            d = d.fix(Span::new(close, close), insert);
+                        }
+                        if missing.iter().any(|w| w == "_") {
+                            d = d.note("this type has unlimited values; add a final `_ => ...` arm");
+                        }
+                        self.diags.push(d);
+                    }
+                }
+                Pending::Irrefutable { ty, pat, what } => {
+                    let ty = self.zonk(ty);
+                    if matches!(self.cx.get(ty), Ty::Error) {
+                        continue;
+                    }
+                    let mut m = Matcher { cx: &mut *self.cx, bad: false };
+                    let lp = m.lower(&pat, ty);
+                    if m.bad {
+                        continue;
+                    }
+                    let missing = m.missing(&[lp], ty, 3);
+                    if !missing.is_empty() {
+                        let list = missing.iter().map(|w| format!("`{w}`")).collect::<Vec<_>>().join(", ");
+                        self.diags.push(
+                            Diag::error("E0431", pat.span, format!("{what} pattern can fail: {list} not matched"))
+                                .note("use `match` to handle every case"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn match_span(&self, arms: &[(Pat, bool, Span)]) -> Span {
+        match (arms.first(), arms.last()) {
+            (Some(a), Some(b)) => a.2.to(b.2),
+            _ => Span::default(),
+        }
+    }
+
+    fn finish(mut self) -> TypeckResult {
+        // Default literal variables.
+        for v in 0..self.vars.len() {
+            if self.vars[v].is_none() {
+                match self.kinds[v] {
+                    VarKind::IntLit => self.vars[v] = Some(self.cx.common.int),
+                    VarKind::FloatLit => self.vars[v] = Some(self.cx.common.float),
+                    VarKind::General => {}
+                }
+            }
+        }
+        self.check_patterns();
+        let keys: Vec<_> = self.expr_types.keys().copied().collect();
+        for k in keys {
+            let t = self.expr_types[&k];
+            let z = self.zonk(t);
+            self.expr_types.insert(k, z);
+        }
+        let mut local_types = vec![];
+        for i in 0..self.locals.len() {
+            let t = self.locals[i].unwrap_or(self.cx.common.error);
+            local_types.push(self.zonk(t));
+        }
+        TypeckResult { expr_types: self.expr_types, local_types }
+    }
+
+    // ------------------------------------------------------------ helpers
+
+    fn lower(&mut self, t: &Type) -> TyId {
+        let env = self.fcx.last().map(|f| f.env.clone()).unwrap_or_default();
+        tyctx::lower_type(self.cx, self.module, self.diags, t, &env)
+    }
+
+    fn local_id(&self, span: Span) -> Option<u32> {
+        match self.res.uses.get(&span.lo) {
+            Some(Def::Local(id)) => Some(*id),
+            _ => None,
+        }
+    }
+
+    fn set_local(&mut self, id: &Ident, t: TyId) {
+        if let Some(l) = self.local_id(id.span) {
+            self.locals[l as usize] = Some(t);
+        }
+    }
+
+    /// Replace the generic parameters of a signature with fresh variables.
+    fn instantiate(&mut self, generics: &[String], tys: &[TyId]) -> (Vec<TyId>, HashMap<String, TyId>) {
+        let map: HashMap<String, TyId> = generics.iter().map(|g| (g.clone(), self.fresh())).collect();
+        let out = tys.iter().map(|&t| self.cx.subst(t, &map)).collect();
+        (out, map)
+    }
+
+    fn fn_type(&mut self, sig: &FnSig, span: Span) -> TyId {
+        let names: Vec<String> = sig.generics.iter().map(|g| g.name.clone()).collect();
+        let mut tys: Vec<TyId> = sig.params.iter().map(|p| p.ty).collect();
+        tys.push(sig.ret);
+        let (mut inst, map) = self.instantiate(&names, &tys);
+        for g in &sig.generics {
+            for b in &g.bounds {
+                self.oblige(map[&g.name], b, span);
+            }
+        }
+        let ret = inst.pop().unwrap();
+        self.cx.intern(Ty::Fn { params: inst, ret, effects: sig.effects.clone() })
+    }
+
+    fn fresh_adt(&mut self, id: AdtId) -> (TyId, HashMap<String, TyId>) {
+        let generics = self.cx.adt(id).generics.clone();
+        let map: HashMap<String, TyId> = generics.iter().map(|g| (g.clone(), self.fresh())).collect();
+        let args = generics.iter().map(|g| map[g]).collect();
+        (self.cx.intern(Ty::Adt(id, args)), map)
+    }
+
+    /// Substitution map from an ADT's generic names to the arguments of `t`.
+    fn adt_map(&self, id: AdtId, args: &[TyId]) -> HashMap<String, TyId> {
+        self.cx.adt(id).generics.iter().cloned().zip(args.iter().copied()).collect()
+    }
+
+    fn is_numeric(&mut self, t: TyId) -> bool {
+        let t = self.shallow(t);
+        match self.cx.get(t) {
+            Ty::Int(_) | Ty::Float(_) | Ty::Error | Ty::Never => true,
+            Ty::Var(_) => true,
+            _ => false,
+        }
+    }
+
+    fn is_integer(&mut self, t: TyId) -> bool {
+        let t = self.shallow(t);
+        match self.cx.get(t) {
+            Ty::Int(_) | Ty::Error | Ty::Never => true,
+            Ty::Var(v) => {
+                let k = self.kinds[*v as usize];
+                if k == VarKind::General {
+                    self.kinds[*v as usize] = VarKind::IntLit;
+                }
+                k != VarKind::FloatLit
+            }
+            _ => false,
+        }
+    }
+
+    // ------------------------------------------------------------ items
+
+    fn check_module(&mut self) {
+        let module = self.module;
+        // Constants first, so functions see their (possibly inferred) types.
+        for item in &module.items {
+            if let ItemKind::Const(c) = &item.kind {
+                self.check_const(c, None);
+            }
+        }
+        self.check_derives();
+        for (idx, item) in module.items.iter().enumerate() {
+            match &item.kind {
+                ItemKind::Fn(f) => {
+                    let sig = self.cx.fns[&f.name.name].clone();
+                    self.check_fn(f, &sig, Env::default(), None, HashMap::new());
+                }
+                ItemKind::Impl(i) => {
+                    let impl_bounds: HashMap<String, Vec<String>> = self
+                        .cx
+                        .impls
+                        .iter()
+                        .find(|d| d.item == idx as u32)
+                        .map(|d| d.generics.iter().map(|g| (g.name.clone(), g.bounds.clone())).collect())
+                        .unwrap_or_default();
+                    let env = tyctx::env_for(&i.generics);
+                    let self_ty = tyctx::lower_type(self.cx, module, self.diags, &i.target, &env);
+                    let env = Env { self_ty: Some(self_ty), ..env };
+                    for it in &i.items {
+                        match &it.kind {
+                            ItemKind::Fn(f) => {
+                                let sig = tyctx::lower_sig(self.cx, module, self.diags, f, &env, it.vis != Vis::Private);
+                                self.check_fn(f, &sig, env.clone(), Some(self_ty), impl_bounds.clone());
+                            }
+                            ItemKind::Const(c) => self.check_const(c, Some(&env)),
+                            _ => {}
+                        }
+                    }
+                }
+                ItemKind::Trait(t) => {
+                    let mut env = tyctx::env_for(&t.generics);
+                    let self_ty = self.cx.intern(Ty::Param("Self".into()));
+                    env.self_ty = Some(self_ty);
+                    for it in &t.items {
+                        if let ItemKind::Fn(f) = &it.kind
+                            && f.body.is_some()
+                        {
+                            let sig = tyctx::lower_sig(self.cx, module, self.diags, f, &env, true);
+                            let mut b = HashMap::new();
+                            b.insert("Self".to_string(), vec![t.name.name.clone()]);
+                            self.check_fn(f, &sig, env.clone(), Some(self_ty), b);
+                        }
+                    }
+                }
+                ItemKind::Struct(s) if !s.invariants.is_empty() => {
+                    let id = self.cx.adt_by_name[&s.name.name];
+                    let AdtKind::Struct(fields) = self.cx.adt(id).kind.clone() else { continue };
+                    let env = tyctx::env_for(&s.generics);
+                    self.fcx.push(FnCtx::new(self.cx.common.unit, None, false, env, HashMap::new()));
+                    // Invariant field names were bound as quiet locals in declaration order.
+                    for inv in &s.invariants {
+                        self.bind_field_locals(inv, &fields);
+                        let b = self.cx.common.bool;
+                        self.check_expr(inv, Some(b));
+                    }
+                    self.pop_fcx();
+                }
+                ItemKind::Test(t) => {
+                    self.fcx.push(FnCtx::new(self.cx.common.unit, None, false, Env::default(), HashMap::new()));
+                    for p in &t.params {
+                        let ty = match &p.ty {
+                            Some(t) => self.lower(t),
+                            None => self.cx.common.error,
+                        };
+                        self.set_local(&p.name, ty);
+                    }
+                    let u = self.cx.common.unit;
+                    self.check_block(&t.body, Some(u));
+                    self.pop_fcx();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Give the quiet field locals used by struct invariants their field types.
+    fn bind_field_locals(&mut self, e: &Expr, fields: &[FieldDef]) {
+        if let ExprKind::Ident(n) = &e.kind
+            && let Some(Def::Local(l)) = self.res.uses.get(&e.span.lo)
+            && let Some(f) = fields.iter().find(|f| &f.name == n)
+        {
+            self.locals[*l as usize] = Some(f.ty);
+        }
+        match &e.kind {
+            ExprKind::Binary { lhs, rhs, .. } => {
+                self.bind_field_locals(lhs, fields);
+                self.bind_field_locals(rhs, fields);
+            }
+            ExprKind::Unary { expr, .. } | ExprKind::Field { base: expr, .. } => self.bind_field_locals(expr, fields),
+            ExprKind::Call { callee, args } => {
+                self.bind_field_locals(callee, fields);
+                args.iter().for_each(|a| self.bind_field_locals(&a.expr, fields));
+            }
+            _ => {}
+        }
+    }
+
+    fn check_const(&mut self, c: &ConstDecl, env: Option<&Env>) {
+        let declared = match env {
+            Some(env) => c.ty.as_ref().map(|t| tyctx::lower_type(self.cx, self.module, self.diags, t, env)),
+            None => self.cx.consts.get(&c.name.name).copied().flatten(),
+        };
+        self.fcx.push(FnCtx::new(self.cx.common.unit, None, false, env.cloned().unwrap_or_default(), HashMap::new()));
+        let t = self.check_expr(&c.value, declared);
+        self.pop_fcx();
+        if env.is_none() && declared.is_none() {
+            // Inferred constant type: default literals now so functions see a concrete type.
+            let t = self.shallow(t);
+            let t = match self.cx.get(t) {
+                Ty::Var(v) if self.kinds[*v as usize] == VarKind::IntLit => self.cx.common.int,
+                Ty::Var(v) if self.kinds[*v as usize] == VarKind::FloatLit => self.cx.common.float,
+                _ => self.zonk(t),
+            };
+            self.cx.consts.insert(c.name.name.clone(), Some(t));
+        }
+    }
+
+    fn check_fn(&mut self, f: &FnDecl, sig: &FnSig, outer: Env, self_ty: Option<TyId>, outer_bounds: HashMap<String, Vec<String>>) {
+        let Some(body) = &f.body else { return };
+        let mut env = outer;
+        let own = tyctx::env_for(&f.generics);
+        env.generics.extend(own.generics);
+        env.effect_params.extend(own.effect_params);
+        let self_mutable = sig.self_mode == Some(ParamMode::Mut);
+        let mut bounds = outer_bounds;
+        for g in &sig.generics {
+            bounds.insert(g.name.clone(), g.bounds.clone());
+        }
+        self.fcx.push(FnCtx::new(sig.ret, self_ty, self_mutable, env, bounds));
+        let mut i = 0;
+        for p in &f.params {
+            if p.ty.is_none() {
+                continue;
+            }
+            self.set_local(&p.name, sig.params[i].ty);
+            i += 1;
+        }
+        for r in &f.requires {
+            let b = self.cx.common.bool;
+            self.check_expr(r, Some(b));
+        }
+        for en in &f.ensures {
+            if let Some(b) = &en.binding {
+                self.set_local(b, sig.ret);
+            }
+            let b = self.cx.common.bool;
+            self.check_expr(&en.cond, Some(b));
+        }
+        self.check_block(body, Some(sig.ret));
+        self.pop_fcx();
+    }
+
+    // ------------------------------------------------------------ statements
+
+    fn check_block(&mut self, b: &Block, expected: Option<TyId>) -> TyId {
+        let n = b.stmts.len();
+        let mut ty = self.cx.common.unit;
+        let mut diverges = false;
+        for (i, s) in b.stmts.iter().enumerate() {
+            let last = i + 1 == n;
+            match &s.kind {
+                StmtKind::Expr(e) if last => {
+                    ty = self.check_expr(e, expected);
+                }
+                StmtKind::Expr(e) => {
+                    let t = self.check_expr(e, None);
+                    let t = self.shallow(t);
+                    if matches!(self.cx.get(t), Ty::Never) {
+                        diverges = true;
+                    }
+                }
+                _ => self.check_stmt(s),
+            }
+        }
+        let has_tail = matches!(b.stmts.last().map(|s| &s.kind), Some(StmtKind::Expr(_)));
+        if diverges && !has_tail {
+            return self.cx.common.never;
+        }
+        if !has_tail
+            && let Some(exp) = expected
+            && !self.unify(exp, ty)
+        {
+            let es = self.show(exp);
+            let end = Span::new(b.span.hi.saturating_sub(1), b.span.hi.saturating_sub(1));
+            self.diags.push(
+                Diag::error("E0400", end, format!("this block must evaluate to `{es}`, but it ends without a value"))
+                    .note("the last line of a block is its value; end it with an expression of that type"),
+            );
+        }
+        ty
+    }
+
+    fn check_stmt(&mut self, s: &Stmt) {
+        match &s.kind {
+            StmtKind::Let { pat, ty, init } => {
+                let declared = ty.as_ref().map(|t| self.lower(t));
+                let t = self.check_expr(init, declared);
+                let t = declared.unwrap_or(t);
+                self.check_pat(pat, t);
+                if !matches!(pat.kind, PatKind::Bind(_) | PatKind::Wild) {
+                    self.pending.push(Pending::Irrefutable { ty: t, pat: pat.clone(), what: "`let`" });
+                }
+            }
+            StmtKind::Var { name, ty, init } => {
+                let declared = ty.as_ref().map(|t| self.lower(t));
+                let t = self.check_expr(init, declared);
+                self.set_local(name, declared.unwrap_or(t));
+            }
+            StmtKind::Assign { op, place, value } => {
+                self.check_assignable(place);
+                let pt = self.check_expr(place, None);
+                let vt = self.check_expr(value, Some(pt));
+                if *op != AssignOp::Set && !self.is_numeric(pt) {
+                    let s = self.show(pt);
+                    self.diags.push(Diag::error("E0401", place.span, format!("compound assignment needs a numeric type, found `{s}`")));
+                }
+                let _ = vt;
+            }
+            StmtKind::Defer(e) => {
+                self.check_expr(e, None);
+            }
+            StmtKind::Assert { cond, msg } => {
+                let b = self.cx.common.bool;
+                self.check_expr(cond, Some(b));
+                if let Some(m) = msg {
+                    let st = self.cx.common.str;
+                    self.check_expr(m, Some(st));
+                }
+            }
+            StmtKind::Expr(e) => {
+                self.check_expr(e, None);
+            }
+        }
+    }
+
+    fn check_assignable(&mut self, place: &Expr) {
+        let mut root = place;
+        loop {
+            match &root.kind {
+                ExprKind::Field { base, .. } | ExprKind::TupleField { base, .. } | ExprKind::Index { base, .. } => root = base,
+                _ => break,
+            }
+        }
+        match &root.kind {
+            ExprKind::Ident(n) => {
+                if let Some(Def::Local(l)) = self.res.uses.get(&root.span.lo)
+                    && !self.res.locals[*l as usize].mutable
+                {
+                    let decl = self.res.locals[*l as usize].span;
+                    self.diags.push(
+                        Diag::error("E0408", place.span, format!("cannot assign to `{n}`: it is immutable"))
+                            .note(format!("declare it with `var {n} = ...` (or take it as `mut {n}: T` if it is a parameter)"))
+                            .note(format!("declared at offset {}", decl.lo)),
+                    );
+                } else if !matches!(self.res.uses.get(&root.span.lo), Some(Def::Local(_)) | None) {
+                    self.diags.push(Diag::error("E0408", place.span, format!("cannot assign to `{n}`: only local variables can be assigned")));
+                }
+            }
+            ExprKind::SelfValue => {
+                if !self.fcx.last().is_some_and(|f| f.self_mutable) {
+                    self.diags.push(Diag::error("E0408", place.span, "cannot assign through `self`: the method takes `self` immutably; use `mut self`"));
+                }
+            }
+            ExprKind::Error => {}
+            _ => self.diags.push(Diag::error("E0408", place.span, "this expression cannot be assigned to")),
+        }
+    }
+
+    // ------------------------------------------------------------ patterns
+
+    fn check_pat(&mut self, p: &Pat, expected: TyId) {
+        match &p.kind {
+            PatKind::Wild | PatKind::Error => {}
+            PatKind::Bind(id) => self.set_local(id, expected),
+            PatKind::Lit(e) => {
+                self.check_expr(e, Some(expected));
+            }
+            PatKind::Range { lo, hi, .. } => {
+                self.check_expr(lo, Some(expected));
+                self.check_expr(hi, Some(expected));
+                let t = self.shallow(expected);
+                if !matches!(self.cx.get(t), Ty::Int(_) | Ty::Char | Ty::Var(_) | Ty::Error) {
+                    let s = self.show(expected);
+                    self.diags.push(Diag::error("E0412", p.span, format!("range patterns need an integer or `Char`, found `{s}`")));
+                }
+            }
+            PatKind::Tuple(ps) => {
+                let elems: Vec<TyId> = ps.iter().map(|_| self.fresh()).collect();
+                let tt = self.cx.intern(Ty::Tuple(elems.clone()));
+                self.mismatch(p.span, expected, tt);
+                for (sub, t) in ps.iter().zip(elems) {
+                    self.check_pat(sub, t);
+                }
+            }
+            PatKind::Path(path) => {
+                if let Some((adt_ty, vi, map)) = self.pat_variant(path, expected, p.span) {
+                    let _ = adt_ty;
+                    let (id, v) = vi;
+                    let def = self.cx.adt(id).clone();
+                    let AdtKind::Enum(vs) = &def.kind else { return };
+                    if !vs[v].fields.is_empty() {
+                        let name = &vs[v].name;
+                        let blanks = vec!["_"; vs[v].fields.len()].join(", ");
+                        let fix = if vs[v].named { format!("{name} {{ .. }}") } else { format!("{name}({blanks})") };
+                        self.diags.push(Diag::error("E0413", p.span, format!("variant `{name}` has fields; match them")).fix(path.last().unwrap().span, fix));
+                    }
+                    let _ = map;
+                }
+            }
+            PatKind::Variant { path, args } => {
+                let Some((_, (id, v), map)) = self.pat_variant(path, expected, p.span) else {
+                    for a in args {
+                        let e = self.cx.common.error;
+                        self.check_pat(a, e);
+                    }
+                    return;
+                };
+                let def = self.cx.adt(id).clone();
+                let AdtKind::Enum(vs) = &def.kind else { return };
+                let fields = &vs[v].fields;
+                if vs[v].named {
+                    self.diags.push(Diag::error("E0413", p.span, format!("variant `{}` has named fields; use `{} {{ field, .. }}`", vs[v].name, vs[v].name)));
+                } else if fields.len() != args.len() {
+                    self.diags.push(Diag::error(
+                        "E0413",
+                        p.span,
+                        format!("variant `{}` has {} field{}, but the pattern has {}", vs[v].name, fields.len(), if fields.len() == 1 { "" } else { "s" }, args.len()),
+                    ));
+                }
+                for (a, f) in args.iter().zip(fields.iter()) {
+                    let ft = self.cx.subst(f.ty, &map);
+                    self.check_pat(a, ft);
+                }
+                for a in args.iter().skip(fields.len()) {
+                    let e = self.cx.common.error;
+                    self.check_pat(a, e);
+                }
+            }
+            PatKind::Struct { path, fields, rest } => {
+                let last = path.last().unwrap();
+                // Plain struct pattern (`Point { x, y }`) or struct variant (`Rect { w, h }`).
+                let (field_defs, map, owner) = if path.len() == 1
+                    && let Some(&id) = self.cx.adt_by_name.get(&last.name)
+                    && matches!(self.cx.adt(id).kind, AdtKind::Struct(_))
+                {
+                    let (t, map) = self.fresh_adt(id);
+                    self.mismatch(p.span, expected, t);
+                    let AdtKind::Struct(fs) = self.cx.adt(id).kind.clone() else { unreachable!() };
+                    (fs, map, last.name.clone())
+                } else if let Some((_, (id, v), map)) = self.pat_variant(path, expected, p.span) {
+                    let AdtKind::Enum(vs) = self.cx.adt(id).kind.clone() else { return };
+                    (vs[v].fields.clone(), map, vs[v].name.clone())
+                } else {
+                    for (n, sub) in fields {
+                        let e = self.cx.common.error;
+                        match sub {
+                            Some(s) => self.check_pat(s, e),
+                            None => self.set_local(n, e),
+                        }
+                    }
+                    return;
+                };
+                for (n, sub) in fields {
+                    let ft = match field_defs.iter().find(|f| f.name == n.name) {
+                        Some(f) => self.cx.subst(f.ty, &map),
+                        None => {
+                            let mut d = Diag::error("E0403", n.span, format!("`{owner}` has no field `{}`", n.name));
+                            if let Some(s) = suggest(&n.name, field_defs.iter().map(|f| f.name.as_str())) {
+                                d = d.fix(n.span, s.to_string());
+                            }
+                            self.diags.push(d);
+                            self.cx.common.error
+                        }
+                    };
+                    match sub {
+                        Some(s) => self.check_pat(s, ft),
+                        None => self.set_local(n, ft),
+                    }
+                }
+                if !rest {
+                    let missing: Vec<&str> =
+                        field_defs.iter().filter(|f| !fields.iter().any(|(n, _)| n.name == f.name)).map(|f| f.name.as_str()).collect();
+                    if !missing.is_empty() {
+                        let close = Span::new(p.span.hi - 1, p.span.hi - 1);
+                        self.diags.push(
+                            Diag::error("E0402", p.span, format!("pattern does not mention field{} {}", if missing.len() == 1 { "" } else { "s" }, missing.iter().map(|m| format!("`{m}`")).collect::<Vec<_>>().join(", ")))
+                                .fix(close, ", .. "),
+                        );
+                    }
+                }
+            }
+            PatKind::Or(alts) => {
+                for a in alts {
+                    self.check_pat(a, expected);
+                }
+            }
+        }
+    }
+
+    /// Resolve a variant pattern path against the expected type.
+    /// Returns (enum type, (adt, variant index), generic substitution).
+    #[allow(clippy::type_complexity)]
+    fn pat_variant(&mut self, path: &[Ident], expected: TyId, span: Span) -> Option<(TyId, (AdtId, usize), HashMap<String, TyId>)> {
+        let vname = &path.last().unwrap().name;
+        let exp = self.shallow(expected);
+        // Candidate enum: explicit (`Shape.Circle`), from the expected type, or by unique variant name.
+        let adt = if path.len() >= 2 {
+            let ename = &path[path.len() - 2].name;
+            let ename = if ename == "Self" {
+                let st = self.fcx.last().and_then(|f| f.self_ty);
+                match st.map(|t| self.cx.get(t).clone()) {
+                    Some(Ty::Adt(id, _)) => Some(id),
+                    _ => None,
+                }
+            } else {
+                self.cx.adt_by_name.get(ename).copied()
+            };
+            if ename.is_none() {
+                self.diags.push(Diag::error("E0409", span, format!("`{}` is not an enum", path[path.len() - 2].name)));
+                return None;
+            }
+            ename
+        } else if let Ty::Adt(id, _) = self.cx.get(exp).clone() {
+            Some(id)
+        } else if matches!(vname.as_str(), "some" | "none") {
+            Some(self.cx.opt)
+        } else if matches!(vname.as_str(), "ok" | "err") {
+            Some(self.cx.res)
+        } else {
+            let owners: Vec<AdtId> = (0..self.cx.adts.len() as u32).map(AdtId).filter(|&id| self.cx.adt(id).variant(vname).is_some()).collect();
+            if owners.len() == 1 { Some(owners[0]) } else { None }
+        };
+        let Some(id) = adt else {
+            if !matches!(self.cx.get(exp), Ty::Error) {
+                self.diags.push(Diag::error("E0409", span, format!("cannot tell which enum variant `{vname}` belongs to; qualify it: `Enum.{vname}`")));
+            }
+            return None;
+        };
+        let def = self.cx.adt(id).clone();
+        let Some((vi, _)) = def.variant(vname) else {
+            let AdtKind::Enum(vs) = &def.kind else {
+                let s = self.show(expected);
+                self.diags.push(Diag::error("E0409", span, format!("`{vname}` is not a variant: `{s}` is a struct")));
+                return None;
+            };
+            let mut d = Diag::error("E0409", path.last().unwrap().span, format!("enum `{}` has no variant `{vname}`", def.name));
+            if let Some(s) = suggest(vname, vs.iter().map(|v| v.name.as_str())) {
+                d = d.fix(path.last().unwrap().span, s.to_string());
+            } else {
+                d = d.note(format!("variants: {}", vs.iter().map(|v| v.name.as_str()).collect::<Vec<_>>().join(", ")));
+            }
+            self.diags.push(d);
+            return None;
+        };
+        let (t, map) = self.fresh_adt(id);
+        self.mismatch(span, expected, t);
+        Some((t, (id, vi), map))
+    }
+
+    // ------------------------------------------------------------ expressions
+
+    pub fn check_expr(&mut self, e: &Expr, expected: Option<TyId>) -> TyId {
+        let t = self.infer(e, expected);
+        if let Some(exp) = expected {
+            // Control-flow expressions push the expected type into their branches,
+            // which report mismatches themselves; don't report twice.
+            let propagated = matches!(
+                e.kind,
+                ExprKind::Block(_) | ExprKind::Unsafe(_) | ExprKind::If { else_: Some(_), .. } | ExprKind::Match { .. } | ExprKind::Comptime(_) | ExprKind::With { .. }
+            );
+            if propagated {
+                self.unify(exp, t);
+            } else {
+                self.expect(e, exp, t);
+            }
+        }
+        self.record(e, t)
+    }
+
+    fn infer(&mut self, e: &Expr, expected: Option<TyId>) -> TyId {
+        let c = self.cx.common;
+        match &e.kind {
+            ExprKind::Int(_) => self.fresh_kind(VarKind::IntLit),
+            ExprKind::Float(_) => self.fresh_kind(VarKind::FloatLit),
+            ExprKind::Str(parts) => {
+                for p in parts {
+                    if let StrPart::Expr(x) = p {
+                        self.check_expr(x, None);
+                    }
+                }
+                c.str
+            }
+            ExprKind::Char(_) => c.char,
+            ExprKind::Bool(_) => c.bool,
+            ExprKind::Unit => c.unit,
+            ExprKind::Error => c.error,
+            ExprKind::Ident(name) => self.ident(name, e.span),
+            ExprKind::SelfValue => self.fcx.last().and_then(|f| f.self_ty).unwrap_or(c.error),
+            ExprKind::SelfType => self.fresh(),
+            ExprKind::Tuple(es) => {
+                let exp: Vec<Option<TyId>> = match expected.map(|t| self.shallow(t)).map(|t| self.cx.get(t).clone()) {
+                    Some(Ty::Tuple(ts)) if ts.len() == es.len() => ts.into_iter().map(Some).collect(),
+                    _ => vec![None; es.len()],
+                };
+                let ts = es.iter().zip(exp).map(|(e, x)| self.check_expr(e, x)).collect();
+                self.cx.intern(Ty::Tuple(ts))
+            }
+            ExprKind::List(es) => {
+                let elem = match expected.map(|t| self.shallow(t)).map(|t| self.cx.get(t).clone()) {
+                    Some(Ty::Builtin(Builtin::List, a)) => a[0],
+                    _ => self.fresh(),
+                };
+                for x in es {
+                    self.check_expr(x, Some(elem));
+                }
+                self.cx.intern(Ty::Builtin(Builtin::List, vec![elem]))
+            }
+            ExprKind::StructLit { ty, fields } => self.struct_lit(e, ty, fields),
+            ExprKind::Unary { op, expr } => {
+                let t = self.check_expr(expr, expected);
+                let ok = match op {
+                    UnOp::Neg => {
+                        let t2 = self.shallow(t);
+                        if let Ty::Int(i) = self.cx.get(t2)
+                            && !i.signed()
+                        {
+                            false
+                        } else {
+                            self.is_numeric(t)
+                        }
+                    }
+                    UnOp::BitNot => self.is_integer(t),
+                    UnOp::Not => {
+                        self.mismatch(expr.span, c.bool, t);
+                        true
+                    }
+                };
+                if !ok {
+                    let s = self.show(t);
+                    let what = if *op == UnOp::Neg { "negation needs a signed number" } else { "`~` needs an integer" };
+                    self.diags.push(Diag::error("E0401", e.span, format!("{what}, found `{s}`")));
+                }
+                t
+            }
+            ExprKind::Binary { op, lhs, rhs } => self.binary(e, *op, lhs, rhs, expected),
+            ExprKind::Range { lo, hi, .. } => {
+                let elem = self.fresh_kind(VarKind::IntLit);
+                if let Some(l) = lo {
+                    self.check_expr(l, Some(elem));
+                }
+                if let Some(h) = hi {
+                    self.check_expr(h, Some(elem));
+                }
+                self.cx.intern(Ty::Builtin(Builtin::Range, vec![elem]))
+            }
+            ExprKind::Call { callee, args } => self.call(e, callee, args),
+            ExprKind::Index { base, args } => self.index(e, base, args),
+            ExprKind::Field { base, name } => self.field(e, base, name),
+            ExprKind::TupleField { base, index } => {
+                let bt = self.check_expr(base, None);
+                let bt = self.shallow(bt);
+                match self.cx.get(bt).clone() {
+                    Ty::Tuple(ts) if (*index as usize) < ts.len() => ts[*index as usize],
+                    Ty::Var(_) | Ty::Error => self.fresh(),
+                    _ => {
+                        let s = self.show(bt);
+                        self.diags.push(Diag::error("E0406", e.span, format!("`{s}` has no field `{index}`")));
+                        c.error
+                    }
+                }
+            }
+            ExprKind::Try(inner) => {
+                let t = self.check_expr(inner, None);
+                let t = self.shallow(t);
+                match self.cx.get(t).clone() {
+                    Ty::Adt(id, args) if id == self.cx.opt || id == self.cx.res => args[0],
+                    Ty::Var(_) | Ty::Error => self.fresh(),
+                    _ => {
+                        let s = self.show(t);
+                        self.diags.push(Diag::error("E0414", e.span, format!("`?` needs an `Opt` or `Res` value, found `{s}`")));
+                        c.error
+                    }
+                }
+            }
+            ExprKind::If { cond, then, else_ } => {
+                self.check_expr(cond, Some(c.bool));
+                match else_ {
+                    Some(els) => {
+                        let tt = self.check_block(then, expected);
+                        let target = expected.unwrap_or(tt);
+                        let et = self.check_expr(els, Some(target));
+                        let tt2 = self.shallow(tt);
+                        if matches!(self.cx.get(tt2), Ty::Never) { et } else { tt }
+                    }
+                    None => {
+                        let tt = self.check_block(then, Some(c.unit));
+                        let _ = tt;
+                        c.unit
+                    }
+                }
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                let st = self.check_expr(scrutinee, None);
+                let result = expected.unwrap_or_else(|| self.fresh());
+                let mut all_never = !arms.is_empty();
+                for arm in arms {
+                    self.check_pat(&arm.pat, st);
+                    if let Some(g) = &arm.guard {
+                        self.check_expr(g, Some(c.bool));
+                    }
+                    let at = self.check_expr(&arm.body, Some(result));
+                    let at = self.shallow(at);
+                    if !matches!(self.cx.get(at), Ty::Never) {
+                        all_never = false;
+                    }
+                }
+                self.pending.push(Pending::Match { ty: st, arms: arms.iter().map(|a| (a.pat.clone(), a.guard.is_some(), a.span)).collect() });
+                if all_never { c.never } else { result }
+            }
+            ExprKind::For { pat, iter, body } => {
+                let it = self.check_expr(iter, None);
+                let elem = self.elem_type(iter, it);
+                self.check_pat(pat, elem);
+                self.pending.push(Pending::Irrefutable { ty: elem, pat: pat.clone(), what: "`for`" });
+                self.fcx.last_mut().unwrap().loops.push(None);
+                self.check_block(body, Some(c.unit));
+                self.fcx.last_mut().unwrap().loops.pop();
+                c.unit
+            }
+            ExprKind::While { cond, body } => {
+                self.check_expr(cond, Some(c.bool));
+                self.fcx.last_mut().unwrap().loops.push(None);
+                self.check_block(body, Some(c.unit));
+                self.fcx.last_mut().unwrap().loops.pop();
+                c.unit
+            }
+            ExprKind::Loop(body) => {
+                let bt = self.fresh();
+                self.fcx.last_mut().unwrap().loops.push(Some(bt));
+                self.check_block(body, Some(c.unit));
+                self.fcx.last_mut().unwrap().loops.pop();
+                if contains_break(body) { bt } else { c.never }
+            }
+            ExprKind::Block(b) | ExprKind::Unsafe(b) => self.check_block(b, expected),
+            ExprKind::Closure { params, ret, body } => self.closure(params, ret.as_ref(), body, expected),
+            ExprKind::Return(v) => {
+                let ret = self.fcx.last().map(|f| f.ret).unwrap_or(c.unit);
+                match v {
+                    Some(v) => {
+                        self.check_expr(v, Some(ret));
+                    }
+                    None => self.mismatch(e.span, ret, c.unit),
+                }
+                c.never
+            }
+            ExprKind::Break(v) => {
+                let target = self.fcx.last().and_then(|f| f.loops.last().copied());
+                match (target, v) {
+                    (Some(Some(bt)), Some(v)) => {
+                        self.check_expr(v, Some(bt));
+                    }
+                    (Some(Some(bt)), None) => self.mismatch(e.span, bt, c.unit),
+                    (Some(None), Some(v)) => {
+                        self.check_expr(v, None);
+                        self.diags.push(Diag::error("E0415", e.span, "`break` with a value is only allowed in `loop`; `for`/`while` evaluate to `()`"));
+                    }
+                    _ => {}
+                }
+                c.never
+            }
+            ExprKind::Continue => c.never,
+            ExprKind::Comptime(x) => self.check_expr(x, expected),
+            ExprKind::With { value, body, .. } => {
+                self.check_expr(value, None);
+                self.check_block(body, expected)
+            }
+        }
+    }
+
+    fn ident(&mut self, name: &str, span: Span) -> TyId {
+        let c = self.cx.common;
+        match self.res.uses.get(&span.lo).copied() {
+            Some(Def::Local(l)) => self.locals[l as usize].unwrap_or_else(|| {
+                // Used before its type is known (e.g. bound later in a closure); stay flexible.
+                c.error
+            }),
+            Some(Def::Item(i)) => match &self.module.items[i as usize].kind {
+                ItemKind::Fn(_) | ItemKind::Extern(_) => match self.cx.fns.get(name).cloned() {
+                    Some(sig) => self.fn_type(&sig, span),
+                    None => c.error,
+                },
+                ItemKind::Const(_) => self.cx.consts.get(name).copied().flatten().unwrap_or_else(|| self.fresh()),
+                _ => {
+                    self.diags.push(Diag::error("E0411", span, format!("`{name}` is a type, not a value")).note(format!("construct it with `{name} {{ ... }}` or call an associated function `{name}.new(...)`")));
+                    c.error
+                }
+            },
+            Some(Def::Builtin) => match name {
+                "none" => {
+                    let t = self.fresh();
+                    self.cx.opt_of(t)
+                }
+                "some" => {
+                    let t = self.fresh();
+                    let o = self.cx.opt_of(t);
+                    self.cx.intern(Ty::Fn { params: vec![t], ret: o, effects: vec![] })
+                }
+                "ok" | "err" => {
+                    let (t, er) = (self.fresh(), self.fresh());
+                    let r = self.cx.res_of(t, er);
+                    let p = if name == "ok" { t } else { er };
+                    self.cx.intern(Ty::Fn { params: vec![p], ret: r, effects: vec![] })
+                }
+                "panic" | "todo" | "unreachable" => {
+                    let params = if name == "panic" { vec![c.str] } else { vec![] };
+                    self.cx.intern(Ty::Fn { params, ret: c.never, effects: vec!["panic".into()] })
+                }
+                "asm" => self.cx.intern(Ty::Fn { params: vec![c.str], ret: c.unit, effects: vec!["unsafe".into()] }),
+                _ => self.fresh(),
+            },
+            // Modules, generic parameters as values, and std items are completed later.
+            Some(Def::Import(_)) | Some(Def::Generic) | None => self.fresh(),
+        }
+    }
+
+
+    fn binary(&mut self, e: &Expr, op: BinOp, lhs: &Expr, rhs: &Expr, expected: Option<TyId>) -> TyId {
+        let c = self.cx.common;
+        match op {
+            BinOp::And | BinOp::Or => {
+                self.check_expr(lhs, Some(c.bool));
+                self.check_expr(rhs, Some(c.bool));
+                c.bool
+            }
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                let lt = self.check_expr(lhs, None);
+                self.check_expr(rhs, Some(lt));
+                let tr = if matches!(op, BinOp::Eq | BinOp::Ne) { "Eq" } else { "Ord" };
+                self.oblige(lt, tr, e.span);
+                c.bool
+            }
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
+                let lt = self.check_expr(lhs, expected);
+                self.check_expr(rhs, Some(lt));
+                let tr = match op {
+                    BinOp::Add => "Add",
+                    BinOp::Sub => "Sub",
+                    BinOp::Mul => "Mul",
+                    BinOp::Div => "Div",
+                    _ => "Rem",
+                };
+                let st = self.shallow(lt);
+                match self.cx.get(st).clone() {
+                    Ty::Int(_) | Ty::Float(_) | Ty::Var(_) | Ty::Error | Ty::Never => {}
+                    Ty::Str if op == BinOp::Add => {
+                        let (a, b) = (self.src(lhs), self.src(rhs));
+                        self.diags.push(
+                            Diag::error("E0401", e.span, "strings are not added with `+`")
+                                .fix(e.span, format!("\"{{{a}}}{{{b}}}\""))
+                                .note("strings are combined with interpolation: \"{a}{b}\""),
+                        );
+                    }
+                    _ => match self.implements(lt, tr) {
+                        Some(true) => {}
+                        None => self.oblige(lt, tr, e.span),
+                        Some(false) => {
+                            let s = self.show(lt);
+                            let mut d = Diag::error("E0401", e.span, format!("`{}` needs numbers or a type implementing `{tr}`, found `{s}`", op_text(op)));
+                            if matches!(self.cx.get(st), Ty::Param(_)) {
+                                d = d.note(format!("add a bound: `[{s}: {tr}]`"));
+                            } else {
+                                d = d.note(format!("implement it: `impl {tr} for {s} {{ ... }}`"));
+                            }
+                            self.diags.push(d);
+                        }
+                    },
+                }
+                lt
+            }
+            BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => {
+                let lt = self.check_expr(lhs, expected);
+                if matches!(op, BinOp::Shl | BinOp::Shr) {
+                    let r = self.fresh_kind(VarKind::IntLit);
+                    self.check_expr(rhs, Some(r));
+                } else {
+                    self.check_expr(rhs, Some(lt));
+                }
+                if !self.is_integer(lt) {
+                    let s = self.show(lt);
+                    self.diags.push(Diag::error("E0401", e.span, format!("bit operations need integers, found `{s}`")));
+                }
+                lt
+            }
+        }
+    }
+
+    fn src(&self, e: &Expr) -> String {
+        // Spans index the file text; recover the snippet through the resolver-independent module is not
+        // possible here, so reconstruct simple identifiers only.
+        match &e.kind {
+            ExprKind::Ident(n) => n.clone(),
+            ExprKind::Field { base, name } => format!("{}.{}", self.src(base), name.name),
+            _ => "...".into(),
+        }
+    }
+
+    fn call(&mut self, e: &Expr, callee: &Expr, args: &[Arg]) -> TyId {
+        let c = self.cx.common;
+        // Enum variant constructor through a path: `Shape.Circle(1.0)`.
+        let ct = self.check_expr(callee, None);
+        let ct = self.shallow(ct);
+        match self.cx.get(ct).clone() {
+            Ty::Fn { params, ret, .. } => {
+                if params.len() != args.len() {
+                    let fname = self.src(callee);
+                    self.diags.push(Diag::error(
+                        "E0404",
+                        e.span,
+                        format!("`{fname}` takes {} argument{}, but {} were given", params.len(), if params.len() == 1 { "" } else { "s" }, args.len()),
+                    ));
+                }
+                let modes = self.param_modes(callee);
+                for (i, a) in args.iter().enumerate() {
+                    let pt = params.get(i).copied();
+                    self.check_expr(&a.expr, pt);
+                    if let Some(Some(m)) = modes.as_ref().map(|ms| ms.get(i).copied())
+                        && m != a.mode
+                    {
+                        let kw = |m: ParamMode| match m {
+                            ParamMode::Mut => "mut ",
+                            ParamMode::Own => "own ",
+                            ParamMode::Borrow => "",
+                        };
+                        let d = match (m, a.mode) {
+                            (ParamMode::Borrow, _) => Diag::error("E0405", a.expr.span, format!("parameter {} is passed by borrow; remove `{}`", i + 1, kw(a.mode).trim())),
+                            _ => Diag::error("E0405", a.expr.span, format!("parameter {} takes `{}`; the call must say so", i + 1, kw(m).trim()))
+                                .fix(Span::new(a.expr.span.lo, a.expr.span.lo), kw(m)),
+                        };
+                        self.diags.push(d);
+                    }
+                }
+                ret
+            }
+            Ty::Var(_) | Ty::Error => {
+                for a in args {
+                    self.check_expr(&a.expr, None);
+                }
+                self.fresh()
+            }
+            _ => {
+                let s = self.show(ct);
+                self.diags.push(Diag::error("E0416", callee.span, format!("`{s}` is not a function")));
+                for a in args {
+                    self.check_expr(&a.expr, None);
+                }
+                c.error
+            }
+        }
+    }
+
+    /// Parameter passing modes of a directly named function.
+    fn param_modes(&self, callee: &Expr) -> Option<Vec<ParamMode>> {
+        if let ExprKind::Ident(n) = &callee.kind
+            && let Some(Def::Item(_)) = self.res.uses.get(&callee.span.lo)
+        {
+            return self.cx.fns.get(n).map(|s| s.params.iter().map(|p| p.mode).collect());
+        }
+        if let ExprKind::Index { base, .. } = &callee.kind {
+            return self.param_modes(base);
+        }
+        self.method_modes.get(&(callee.span.lo, callee.span.hi)).cloned()
+    }
+
+    fn index(&mut self, e: &Expr, base: &Expr, args: &[Expr]) -> TyId {
+        let c = self.cx.common;
+        // Explicit generic instantiation of a named function: `parse[Int](s)`.
+        if let ExprKind::Ident(n) = &base.kind
+            && let Some(Def::Item(_)) = self.res.uses.get(&base.span.lo)
+            && let Some(sig) = self.cx.fns.get(n).cloned()
+            && !sig.generics.is_empty()
+        {
+            if args.len() != sig.generics.len() {
+                self.diags.push(Diag::error("E0300", e.span, format!("`{n}` takes {} generic argument(s), found {}", sig.generics.len(), args.len())));
+            }
+            let mut map = HashMap::new();
+            for (g, a) in sig.generics.iter().zip(args) {
+                let t = match expr_as_type(a) {
+                    Some(t) => self.lower(&t),
+                    None => {
+                        self.diags.push(Diag::error("E0108", a.span, "expected a type"));
+                        c.error
+                    }
+                };
+                map.insert(g.name.clone(), t);
+            }
+            for g in sig.generics.iter().skip(args.len()) {
+                let v = self.fresh();
+                map.insert(g.name.clone(), v);
+            }
+            let params = sig.params.iter().map(|p| self.cx.subst(p.ty, &map)).collect();
+            let ret = self.cx.subst(sig.ret, &map);
+            let t = self.cx.intern(Ty::Fn { params, ret, effects: sig.effects.clone() });
+            return self.record(base, t);
+        }
+        let bt = self.check_expr(base, None);
+        let bt = self.shallow(bt);
+        let (key, val) = match self.cx.get(bt).clone() {
+            Ty::Builtin(Builtin::List | Builtin::Array | Builtin::Slice | Builtin::Vec, a) => {
+                let k = self.fresh_kind(VarKind::IntLit);
+                (k, a[0])
+            }
+            Ty::Builtin(Builtin::Map, a) => (a[0], a[1]),
+            Ty::Str => {
+                let k = self.fresh_kind(VarKind::IntLit);
+                (k, c.char)
+            }
+            Ty::Bytes => {
+                let k = self.fresh_kind(VarKind::IntLit);
+                (k, self.cx.intern(Ty::Int(IntTy::U8)))
+            }
+            Ty::Var(_) | Ty::Error => {
+                // Unknown base (e.g. a std function): arguments may be types (`decode[User]`).
+                for a in args {
+                    match expr_as_type(a) {
+                        Some(t) if n_of(a).starts_with(|c: char| c.is_ascii_uppercase()) => {
+                            self.lower(&t);
+                        }
+                        _ => {
+                            self.check_expr(a, None);
+                        }
+                    }
+                }
+                return self.fresh();
+            }
+            Ty::Adt(..) | Ty::Param(_) if self.trait_args_of(bt, "Index").is_some() => {
+                let a = self.trait_args_of(bt, "Index").unwrap();
+                (a[0], a[1])
+            }
+            _ => {
+                let s = self.show(bt);
+                self.diags.push(Diag::error("E0417", e.span, format!("`{s}` cannot be indexed")).note("implement `Index[K, V]` to make a type indexable"));
+                return c.error;
+            }
+        };
+        if args.len() != 1 {
+            self.diags.push(Diag::error("E0417", e.span, "indexing takes exactly one index"));
+        }
+        if let Some(a) = args.first() {
+            // Slicing with a range: `xs[1..3]` yields the same collection type.
+            if let ExprKind::Range { .. } = a.kind {
+                self.check_expr(a, None);
+                return bt;
+            }
+            self.check_expr(a, Some(key));
+        }
+        // Map lookup may fail: `m[k]` returns `Opt[V]`.
+        if matches!(self.cx.get(bt), Ty::Builtin(Builtin::Map, _)) { self.cx.opt_of(val) } else { val }
+    }
+
+    fn field(&mut self, e: &Expr, base: &Expr, name: &Ident) -> TyId {
+        let c = self.cx.common;
+        // Type path: `Enum.Variant` constructor or `Type.assoc_fn`.
+        if let ExprKind::Ident(en) = &base.kind
+            && let Some(Def::Item(_)) = self.res.uses.get(&base.span.lo)
+            && let Some(&id) = self.cx.adt_by_name.get(en)
+        {
+            let def = self.cx.adt(id).clone();
+            if let Some((_, v)) = def.variant(&name.name) {
+                let (t, map) = self.fresh_adt(id);
+                if v.named {
+                    self.diags.push(Diag::error("E0418", e.span, format!("`{en}.{}` has named fields; construct it with `{en}.{} {{ ... }}`", name.name, name.name)));
+                    return t;
+                }
+                if v.fields.is_empty() {
+                    return t;
+                }
+                let params = v.fields.iter().map(|f| self.cx.subst(f.ty, &map)).collect();
+                return self.cx.intern(Ty::Fn { params, ret: t, effects: vec![] });
+            }
+            let (t, _) = self.fresh_adt(id);
+            if let Some(ft) = self.assoc(e, t, name) {
+                return ft;
+            }
+            let mut cands = self.callable_names(t);
+            if let AdtKind::Enum(vs) = &def.kind {
+                cands.extend(vs.iter().map(|v| v.name.clone()));
+            }
+            self.unknown_member(name, &format!("`{en}` has no variant or associated function"), &cands, None);
+            return c.error;
+        }
+        // Generic parameter or `Self`: `T.default()`, `Self.new(...)`.
+        let type_param = match &base.kind {
+            ExprKind::Ident(g) if matches!(self.res.uses.get(&base.span.lo), Some(Def::Generic)) => Some(self.cx.intern(Ty::Param(g.clone()))),
+            ExprKind::SelfType => self.fcx.last().and_then(|f| f.self_ty),
+            _ => None,
+        };
+        if let Some(t) = type_param {
+            if let Some(ft) = self.assoc(e, t, name) {
+                return ft;
+            }
+            let shown = self.show(t);
+            let cands = self.callable_names(t);
+            self.unknown_member(name, &format!("`{shown}` has no associated function"), &cands, Some(t));
+            return c.error;
+        }
+        let bt = self.check_expr(base, None);
+        let bt = self.shallow(bt);
+        // Struct field.
+        if let Ty::Adt(id, args) = self.cx.get(bt).clone()
+            && let AdtKind::Struct(fields) = self.cx.adt(id).kind.clone()
+            && let Some(f) = fields.iter().find(|f| f.name == name.name)
+        {
+            let map = self.adt_map(id, &args);
+            return self.cx.subst(f.ty, &map);
+        }
+        // Method.
+        if let Some(hit) = self.lookup_method(bt, &name.name) {
+            if hit.sig.self_mode.is_none() {
+                let shown = self.show(bt);
+                self.diags.push(
+                    Diag::error("E0425", name.span, format!("`{}` is an associated function of `{shown}`, not a method", name.name))
+                        .note(format!("call it on the type: `{}.{}(...)`", type_name(&shown), name.name)),
+                );
+                return c.error;
+            }
+            if hit.sig.self_mode == Some(ParamMode::Mut) {
+                self.check_mut_receiver(base, &name.name);
+            }
+            return self.method_type(e, &hit);
+        }
+        match self.cx.get(bt).clone() {
+            Ty::Adt(id, _) if self.cx.adt(id).item.is_some() => {
+                let shown = self.show(bt);
+                let mut cands = self.callable_names(bt);
+                if let AdtKind::Struct(fs) = &self.cx.adt(id).kind {
+                    cands.extend(fs.iter().map(|f| f.name.clone()));
+                }
+                self.unknown_member(name, &format!("`{shown}` has no field or method"), &cands, None);
+                c.error
+            }
+            Ty::Param(_) | Ty::Dyn(_) => {
+                let shown = self.show(bt);
+                let cands = self.callable_names(bt);
+                self.unknown_member(name, &format!("`{shown}` has no method"), &cands, Some(bt));
+                c.error
+            }
+            // Built-in and std types get their methods with the standard library (1.10).
+            _ => self.fresh(),
+        }
+    }
+
+    fn struct_lit(&mut self, e: &Expr, ty: &Expr, fields: &[FieldInit]) -> TyId {
+        let c = self.cx.common;
+        // Determine the struct (or struct variant) being built.
+        let target: Option<(TyId, Vec<FieldDef>, String, HashMap<String, TyId>)> = match &ty.kind {
+            ExprKind::Ident(_) | ExprKind::Index { .. } if self.cx.adt_by_name.contains_key(n_of(ty)) => {
+                let name = n_of(ty).to_string();
+                let id = self.cx.adt_by_name[&name];
+                match self.cx.adt(id).kind.clone() {
+                    AdtKind::Struct(fs) => {
+                        let (t, map) = self.fresh_adt(id);
+                        if let ExprKind::Index { args, .. } = &ty.kind {
+                            let gens = self.cx.adt(id).generics.clone();
+                            for (g, a) in gens.iter().zip(args) {
+                                if let Some(at) = expr_as_type(a) {
+                                    let lt = self.lower(&at);
+                                    let v = map[g];
+                                    self.unify(v, lt);
+                                }
+                            }
+                        }
+                        Some((t, fs, name, map))
+                    }
+                    AdtKind::Enum(_) => {
+                        self.diags.push(Diag::error("E0418", ty.span, format!("`{name}` is an enum; build a variant: `{name}.Variant {{ ... }}` or `{name}.Variant(...)`")));
+                        None
+                    }
+                }
+            }
+            ExprKind::Field { base, name } if matches!(&base.kind, ExprKind::Ident(en) if self.cx.adt_by_name.contains_key(en)) => {
+                let ExprKind::Ident(en) = &base.kind else { unreachable!() };
+                let id = self.cx.adt_by_name[en];
+                match self.cx.adt(id).variant(&name.name).map(|(_, v)| v.clone()) {
+                    Some(v) if v.named => {
+                        let (t, map) = self.fresh_adt(id);
+                        Some((t, v.fields, format!("{en}.{}", name.name), map))
+                    }
+                    Some(_) => {
+                        self.diags.push(Diag::error("E0418", ty.span, format!("`{en}.{}` is not a struct variant; call it: `{en}.{}(...)`", name.name, name.name)));
+                        None
+                    }
+                    None => {
+                        self.diags.push(Diag::error("E0409", name.span, format!("enum `{en}` has no variant `{}`", name.name)));
+                        None
+                    }
+                }
+            }
+            ExprKind::SelfType => {
+                let st = self.fcx.last().and_then(|f| f.self_ty);
+                match st.map(|t| (t, self.cx.get(t).clone())) {
+                    Some((t, Ty::Adt(id, args))) => match self.cx.adt(id).kind.clone() {
+                        AdtKind::Struct(fs) => {
+                            let map = self.adt_map(id, &args);
+                            Some((t, fs, "Self".into(), map))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let Some((t, defs, owner, map)) = target else {
+            for f in fields {
+                if let Some(v) = &f.value {
+                    self.check_expr(v, None);
+                }
+            }
+            return c.error;
+        };
+        let mut seen: Vec<&str> = vec![];
+        for f in fields {
+            if seen.contains(&f.name.name.as_str()) {
+                self.diags.push(Diag::error("E0403", f.name.span, format!("field `{}` given twice", f.name.name)).fix(f.name.span, ""));
+            }
+            seen.push(&f.name.name);
+            let ft = match defs.iter().find(|d| d.name == f.name.name) {
+                Some(d) => self.cx.subst(d.ty, &map),
+                None => {
+                    let mut d = Diag::error("E0403", f.name.span, format!("`{owner}` has no field `{}`", f.name.name));
+                    if let Some(s) = suggest(&f.name.name, defs.iter().map(|d| d.name.as_str())) {
+                        d = d.fix(f.name.span, s.to_string());
+                    } else {
+                        d = d.note(format!("fields: {}", defs.iter().map(|d| d.name.as_str()).collect::<Vec<_>>().join(", ")));
+                    }
+                    self.diags.push(d);
+                    c.error
+                }
+            };
+            match &f.value {
+                Some(v) => {
+                    self.check_expr(v, Some(ft));
+                }
+                None => {
+                    // Shorthand `{ x }` refers to a local named `x`.
+                    let vt = self.ident(&f.name.name, f.name.span);
+                    self.mismatch(f.name.span, ft, vt);
+                }
+            }
+        }
+        let missing: Vec<&FieldDef> = defs.iter().filter(|d| !fields.iter().any(|f| f.name.name == d.name)).collect();
+        if !missing.is_empty() {
+            let names: Vec<String> = missing.iter().map(|m| format!("`{}`", m.name)).collect();
+            let insert: Vec<String> = missing.iter().map(|m| format!("{}: todo()", m.name)).collect();
+            let close = Span::new(e.span.hi - 1, e.span.hi - 1);
+            let sep = if fields.is_empty() { " " } else { ", " };
+            self.diags.push(
+                Diag::error("E0402", e.span, format!("missing field{} {} in `{owner}`", if missing.len() == 1 { "" } else { "s" }, names.join(", ")))
+                    .fix(close, format!("{sep}{} ", insert.join(", "))),
+            );
+        }
+        t
+    }
+
+    fn elem_type(&mut self, iter: &Expr, it: TyId) -> TyId {
+        let t = self.shallow(it);
+        match self.cx.get(t).clone() {
+            Ty::Builtin(Builtin::List | Builtin::Set | Builtin::Array | Builtin::Slice | Builtin::Range | Builtin::Vec, a) => a[0],
+            Ty::Builtin(Builtin::Map, a) => self.cx.intern(Ty::Tuple(vec![a[0], a[1]])),
+            Ty::Str => self.cx.common.char,
+            Ty::Bytes => self.cx.intern(Ty::Int(IntTy::U8)),
+            Ty::Var(_) | Ty::Error => self.fresh(),
+            Ty::Adt(..) | Ty::Param(_) if self.trait_args_of(t, "Iter").is_some() => self.trait_args_of(t, "Iter").unwrap()[0],
+            _ => {
+                let s = self.show(t);
+                self.diags.push(Diag::error("E0419", iter.span, format!("`{s}` cannot be iterated with `for`")));
+                self.cx.common.error
+            }
+        }
+    }
+
+
+    // ------------------------------------------------------------ traits & methods
+
+    fn pop_fcx(&mut self) {
+        let obligations = std::mem::take(&mut self.fcx.last_mut().unwrap().obligations);
+        for (t, tr, span) in obligations {
+            if self.implements(t, &tr) == Some(false) {
+                let s = self.show(t);
+                let st = self.shallow(t);
+                let mut d = Diag::error("E0428", span, format!("`{s}` does not implement `{tr}`"));
+                match self.cx.get(st).clone() {
+                    Ty::Param(_) => d = d.note(format!("add a bound to the generic parameter: `[{s}: {tr}]`")),
+                    Ty::Adt(id, _) if self.cx.adt(id).item.is_some() => {
+                        if tyctx::DERIVABLE.contains(&tr.as_str()) {
+                            d = d.note(format!("derive it on the type: `@derive({tr})`"));
+                        } else {
+                            d = d.note(format!("implement it: `impl {tr} for {} {{ ... }}`", self.cx.adt(id).name));
+                        }
+                    }
+                    _ => {}
+                }
+                self.diags.push(d);
+            }
+        }
+        self.fcx.pop();
+    }
+
+    fn oblige(&mut self, t: TyId, tr: &str, span: Span) {
+        if let Some(f) = self.fcx.last_mut() {
+            f.obligations.push((t, tr.to_string(), span));
+        }
+    }
+
+    fn bounds_of(&self, param: &str) -> Vec<String> {
+        self.fcx.last().and_then(|f| f.bounds.get(param).cloned()).unwrap_or_default()
+    }
+
+    /// Does `t` implement trait `tr`? `None` while `t` is still an unresolved variable.
+    fn implements(&mut self, t: TyId, tr: &str) -> Option<bool> {
+        let t = self.shallow(t);
+        match self.cx.get(t).clone() {
+            Ty::Var(v) => match self.kinds[v as usize] {
+                VarKind::IntLit => self.implements(self.cx.common.int, tr),
+                VarKind::FloatLit => self.implements(self.cx.common.float, tr),
+                VarKind::General => None,
+            },
+            Ty::Error | Ty::Never | Ty::Const(_) => Some(true),
+            Ty::Param(p) => Some(self.bounds_of(&p).iter().any(|b| self.cx.trait_implies(b, tr))),
+            Ty::Dyn(d) => Some(self.cx.trait_implies(&d, tr)),
+            Ty::Adt(id, args) if self.cx.adt(id).item.is_some() => {
+                let derived = self.cx.derives.get(&id).is_some_and(|d| d.iter().any(|x| self.cx.trait_implies(x, tr)));
+                if derived {
+                    return self.all_impl(&args, tr);
+                }
+                let head = Some(Head::Adt(id));
+                Some(self.cx.impls.iter().any(|im| im.trait_.as_deref().is_some_and(|n| self.cx.trait_implies(n, tr)) && self.cx.head(im.target) == head))
+            }
+            ty => self.builtin_impl(&ty, tr),
+        }
+    }
+
+    fn all_impl(&mut self, args: &[TyId], tr: &str) -> Option<bool> {
+        let mut unknown = false;
+        for &a in args {
+            match self.implements(a, tr) {
+                Some(false) => return Some(false),
+                None => unknown = true,
+                Some(true) => {}
+            }
+        }
+        if unknown { None } else { Some(true) }
+    }
+
+    /// Trait implementations the language provides for built-in types.
+    fn builtin_impl(&mut self, ty: &Ty, tr: &str) -> Option<bool> {
+        const VALUE: &[&str] = &["Eq", "Ord", "Hash", "Show", "Clone", "Default", "Json", "Send"];
+        const ARITH: &[&str] = &["Add", "Sub", "Mul", "Div", "Rem"];
+        const COLL: &[&str] = &["Eq", "Hash", "Show", "Clone", "Default", "Json", "Send"];
+        let has = |list: &[&str]| list.contains(&tr);
+        match ty {
+            Ty::Int(i) => Some(has(VALUE) || has(ARITH) || (tr == "Neg" && i.signed())),
+            Ty::Float(_) => Some((has(VALUE) && tr != "Hash") || has(ARITH) || tr == "Neg"),
+            Ty::Bool | Ty::Char | Ty::Str | Ty::Unit => Some(has(VALUE)),
+            Ty::Bytes => Some(has(COLL) && tr != "Json"),
+            Ty::Tuple(ts) => {
+                if has(VALUE) {
+                    self.all_impl(ts, tr)
+                } else {
+                    Some(false)
+                }
+            }
+            Ty::Adt(id, args) => {
+                // Prelude enums: Opt, Res, Order.
+                let is_opt = *id == self.cx.opt;
+                if has(VALUE) && (tr != "Default" || is_opt) { self.all_impl(args, tr) } else { Some(false) }
+            }
+            Ty::Builtin(b, args) => match b {
+                Builtin::List | Builtin::Set | Builtin::Map | Builtin::Array | Builtin::Slice | Builtin::Vec => {
+                    let ord = tr == "Ord" && matches!(b, Builtin::List | Builtin::Array);
+                    if has(COLL) || ord { self.all_impl(args, tr) } else { Some(false) }
+                }
+                Builtin::Range => Some(matches!(tr, "Eq" | "Show" | "Clone" | "Send")),
+                Builtin::Ref | Builtin::Weak => Some(matches!(tr, "Clone" | "Eq")),
+                Builtin::Ptr => Some(matches!(tr, "Clone" | "Eq" | "Hash")),
+                Builtin::Shared | Builtin::Atomic => Some(matches!(tr, "Clone" | "Send")),
+                Builtin::Arena | Builtin::Pool => Some(false),
+            },
+            Ty::Fn { .. } => Some(matches!(tr, "Clone" | "Send")),
+            _ => Some(false),
+        }
+    }
+
+    /// All traits implemented by `t`, in a stable order.
+    fn traits_of(&mut self, t: TyId) -> Vec<String> {
+        let mut names: Vec<String> = self.cx.traits.keys().cloned().collect();
+        names.sort();
+        names.into_iter().filter(|n| self.implements(t, n) == Some(true)).collect()
+    }
+
+    /// Method `name` declared by trait `tr` (or its supertraits), with `Self = self_ty`.
+    fn trait_method(&mut self, tr: &str, name: &str, self_ty: TyId) -> Option<MethodHit> {
+        let def = self.cx.traits.get(tr)?.clone();
+        if let Some(m) = def.method(name) {
+            let mut map: HashMap<String, TyId> = def.generics.iter().map(|g| (g.clone(), self.fresh())).collect();
+            map.insert("Self".into(), self_ty);
+            return Some(MethodHit { sig: m.sig.clone(), map });
+        }
+        def.supertraits.iter().find_map(|s| self.trait_method(s, name, self_ty))
+    }
+
+    fn lookup_method(&mut self, t: TyId, name: &str) -> Option<MethodHit> {
+        let t = self.shallow(t);
+        match self.cx.get(t).clone() {
+            Ty::Var(_) | Ty::Error | Ty::Never => None,
+            Ty::Param(p) => {
+                for b in self.bounds_of(&p) {
+                    if let Some(h) = self.trait_method(&b, name, t) {
+                        return Some(h);
+                    }
+                }
+                None
+            }
+            Ty::Dyn(tr) => self.trait_method(&tr, name, t),
+            _ => {
+                let head = self.cx.head(t)?;
+                for i in 0..self.cx.impls.len() {
+                    if self.cx.head(self.cx.impls[i].target) != Some(head) {
+                        continue;
+                    }
+                    let Some(sig) = self.cx.impls[i].methods.iter().find(|m| m.name == name).cloned() else { continue };
+                    let im = self.cx.impls[i].clone();
+                    let mut map: HashMap<String, TyId> = im.generics.iter().map(|g| (g.name.clone(), self.fresh())).collect();
+                    let target = self.cx.subst(im.target, &map);
+                    if !self.unify(target, t) {
+                        continue;
+                    }
+                    map.insert("Self".into(), t);
+                    return Some(MethodHit { sig, map });
+                }
+                // Default methods of implemented traits, derived and built-in trait methods.
+                for tr in self.traits_of(t) {
+                    if let Some(h) = self.trait_method(&tr, name, t) {
+                        return Some(h);
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    /// Associated function `name` (no `self`) of type `t`, as a function type.
+    fn assoc(&mut self, e: &Expr, t: TyId, name: &Ident) -> Option<TyId> {
+        let hit = self.lookup_method(t, &name.name)?;
+        if hit.sig.self_mode.is_some() {
+            let shown = self.show(t);
+            self.diags.push(
+                Diag::error("E0425", name.span, format!("`{}` is a method of `{shown}`; call it on a value", name.name))
+                    .note(format!("`value.{}(...)` instead of `{}.{}(...)`", name.name, type_name(&shown), name.name)),
+            );
+            return Some(self.cx.common.error);
+        }
+        Some(self.method_type(e, &hit))
+    }
+
+    /// Instantiate a resolved method as a function type (without `self`).
+    fn method_type(&mut self, e: &Expr, hit: &MethodHit) -> TyId {
+        let mut map = hit.map.clone();
+        for g in &hit.sig.generics {
+            let v = self.fresh();
+            map.insert(g.name.clone(), v);
+        }
+        for g in &hit.sig.generics {
+            for b in &g.bounds {
+                self.oblige(map[&g.name], b, e.span);
+            }
+        }
+        let params = hit.sig.params.iter().map(|p| self.cx.subst(p.ty, &map)).collect();
+        let ret = self.cx.subst(hit.sig.ret, &map);
+        self.method_modes.insert((e.span.lo, e.span.hi), hit.sig.params.iter().map(|p| p.mode).collect());
+        self.cx.intern(Ty::Fn { params, ret, effects: hit.sig.effects.clone() })
+    }
+
+    /// Generic arguments of trait `tr` as implemented by `t` (`Iter[Int]` -> [Int]).
+    fn trait_args_of(&mut self, t: TyId, tr: &str) -> Option<Vec<TyId>> {
+        let t = self.shallow(t);
+        if let Ty::Param(p) = self.cx.get(t).clone() {
+            if self.bounds_of(&p).iter().any(|b| b == tr) {
+                let n = self.cx.traits.get(tr)?.generics.len();
+                return Some((0..n).map(|_| self.fresh()).collect());
+            }
+            return None;
+        }
+        let head = self.cx.head(t)?;
+        for i in 0..self.cx.impls.len() {
+            let im = self.cx.impls[i].clone();
+            if im.trait_.as_deref() != Some(tr) || self.cx.head(im.target) != Some(head) {
+                continue;
+            }
+            let map: HashMap<String, TyId> = im.generics.iter().map(|g| (g.name.clone(), self.fresh())).collect();
+            let target = self.cx.subst(im.target, &map);
+            if !self.unify(target, t) {
+                continue;
+            }
+            return Some(im.trait_args.iter().map(|&a| self.cx.subst(a, &map)).collect());
+        }
+        None
+    }
+
+    /// Methods and associated functions available on `t` (for suggestions).
+    fn callable_names(&mut self, t: TyId) -> Vec<String> {
+        let mut out = vec![];
+        if let Some(head) = self.cx.head(t) {
+            for im in &self.cx.impls {
+                if self.cx.head(im.target) == Some(head) {
+                    out.extend(im.methods.iter().map(|m| m.name.clone()));
+                }
+            }
+        }
+        let st = self.shallow(t);
+        let traits = match self.cx.get(st).clone() {
+            Ty::Param(p) => self.bounds_of(&p),
+            Ty::Dyn(d) => vec![d],
+            _ => self.traits_of(t),
+        };
+        for tr in traits {
+            if let Some(def) = self.cx.traits.get(&tr) {
+                out.extend(def.methods.iter().map(|m| m.sig.name.clone()));
+            }
+        }
+        out
+    }
+
+    fn unknown_member(&mut self, name: &Ident, what: &str, cands: &[String], param: Option<TyId>) {
+        let mut d = Diag::error("E0425", name.span, format!("{what} `{}`", name.name));
+        if let Some(s) = suggest(&name.name, cands.iter().map(|s| s.as_str())) {
+            d = d.fix(name.span, s.to_string());
+        } else if let Some(p) = param {
+            let shown = self.show(p);
+            d = d.note(format!("methods of a generic parameter come from its bounds, e.g. `[{shown}: Show]`"));
+        }
+        self.diags.push(d);
+    }
+
+    fn check_mut_receiver(&mut self, base: &Expr, method: &str) {
+        let mut root = base;
+        while let ExprKind::Field { base, .. } | ExprKind::TupleField { base, .. } | ExprKind::Index { base, .. } = &root.kind {
+            root = base;
+        }
+        match &root.kind {
+            ExprKind::Ident(n) => {
+                if let Some(Def::Local(l)) = self.res.uses.get(&root.span.lo)
+                    && !self.res.locals[*l as usize].mutable
+                {
+                    self.diags.push(
+                        Diag::error("E0426", base.span, format!("`{method}` changes `{n}`, but `{n}` is immutable"))
+                            .note(format!("declare it with `var {n} = ...` (or take it as `mut {n}: T`)")),
+                    );
+                }
+            }
+            ExprKind::SelfValue => {
+                if !self.fcx.last().is_some_and(|f| f.self_mutable) {
+                    self.diags.push(Diag::error("E0426", base.span, format!("`{method}` changes `self`; this method must take `mut self`")));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// `@derive(T)` requires every field to implement `T` (generic parameters are assumed to).
+    fn check_derives(&mut self) {
+        let mut derived: Vec<(AdtId, Vec<String>)> = self.cx.derives.iter().map(|(k, v)| (*k, v.clone())).collect();
+        derived.sort_by_key(|(k, _)| k.0);
+        for (id, traits) in derived {
+            let def = self.cx.adt(id).clone();
+            let Some(item) = def.item else { continue };
+            let span = match &self.module.items[item as usize].kind {
+                ItemKind::Struct(s) => s.name.span,
+                ItemKind::Enum(e) => e.name.span,
+                _ => continue,
+            };
+            let fields: Vec<FieldDef> = match &def.kind {
+                AdtKind::Struct(fs) => fs.clone(),
+                AdtKind::Enum(vs) => vs.iter().flat_map(|v| v.fields.clone()).collect(),
+            };
+            for tr in traits {
+                let bounds = def.generics.iter().map(|g| (g.clone(), vec![tr.clone()])).collect();
+                self.fcx.push(FnCtx::new(self.cx.common.unit, None, false, Env::default(), bounds));
+                for f in &fields {
+                    if self.implements(f.ty, &tr) == Some(false) {
+                        let ft = self.show(f.ty);
+                        let fname = if f.name.is_empty() { String::new() } else { format!(" `{}`", f.name) };
+                        self.diags.push(Diag::error("E0428", span, format!("cannot derive `{tr}` for `{}`: field{fname} of type `{ft}` does not implement `{tr}`", def.name)));
+                    }
+                }
+                self.fcx.pop();
+            }
+        }
+    }
+
+    fn closure(&mut self, params: &[ClosureParam], ret: Option<&Type>, body: &Expr, expected: Option<TyId>) -> TyId {
+        let (exp_params, exp_ret, effects) = match expected.map(|t| self.shallow(t)).map(|t| self.cx.get(t).clone()) {
+            Some(Ty::Fn { params: ps, ret, effects }) if ps.len() == params.len() => (ps.into_iter().map(Some).collect(), Some(ret), effects),
+            _ => (vec![None; params.len()], None, vec![]),
+        };
+        let mut ptys = vec![];
+        for (p, ep) in params.iter().zip(exp_params) {
+            let t = match (&p.ty, ep) {
+                (Some(ann), Some(ep)) => {
+                    let at = self.lower(ann);
+                    self.mismatch(p.name.span, ep, at);
+                    at
+                }
+                (Some(ann), None) => self.lower(ann),
+                (None, Some(ep)) => ep,
+                (None, None) => self.fresh(),
+            };
+            self.set_local(&p.name, t);
+            ptys.push(t);
+        }
+        let rt = match ret {
+            Some(r) => self.lower(r),
+            None => exp_ret.unwrap_or_else(|| self.fresh()),
+        };
+        let outer = self.fcx.last().map(|f| (f.self_ty, f.env.clone(), f.bounds.clone())).unwrap_or_default();
+        self.fcx.push(FnCtx::new(rt, outer.0, false, outer.1, outer.2));
+        self.check_expr(body, Some(rt));
+        self.pop_fcx();
+        self.cx.intern(Ty::Fn { params: ptys, ret: rt, effects })
+    }
+}
+
+/// `Box[Int]` -> `Box`.
+fn type_name(shown: &str) -> &str {
+    shown.split('[').next().unwrap_or(shown)
+}
+
+fn op_text(op: BinOp) -> &'static str {
+    match op {
+        BinOp::Add => "+",
+        BinOp::Sub => "-",
+        BinOp::Mul => "*",
+        BinOp::Div => "/",
+        BinOp::Rem => "%",
+        _ => "?",
+    }
+}
+
+fn n_of(e: &Expr) -> &str {
+    match &e.kind {
+        ExprKind::Ident(n) => n,
+        ExprKind::Index { base, .. } => n_of(base),
+        _ => "",
+    }
+}
+
+/// Does the loop body contain a `break` that targets this loop?
+fn contains_break(b: &Block) -> bool {
+    fn expr(e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Break(_) => true,
+            // Nested loops and closures own their breaks.
+            ExprKind::Loop(_) | ExprKind::While { .. } | ExprKind::For { .. } | ExprKind::Closure { .. } => false,
+            ExprKind::If { cond, then, else_ } => expr(cond) || block(then) || else_.as_ref().is_some_and(|e| expr(e)),
+            ExprKind::Match { scrutinee, arms } => expr(scrutinee) || arms.iter().any(|a| expr(&a.body)),
+            ExprKind::Block(b) | ExprKind::Unsafe(b) => block(b),
+            _ => false,
+        }
+    }
+    fn block(b: &Block) -> bool {
+        b.stmts.iter().any(|s| match &s.kind {
+            StmtKind::Expr(e) | StmtKind::Defer(e) => expr(e),
+            StmtKind::Let { init, .. } | StmtKind::Var { init, .. } => expr(init),
+            StmtKind::Assign { value, .. } => expr(value),
+            StmtKind::Assert { .. } => false,
+        })
+    }
+    block(b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::source::SourceFile;
+
+    fn run(src: &str) -> (Vec<Diag>, TypeckResult, TyCtx) {
+        let f = SourceFile::new("t.sq", src);
+        let mut d = vec![];
+        let m = crate::parser::parse(&f, &mut d);
+        let r = crate::resolve::resolve(&m, &mut d);
+        assert!(d.is_empty(), "{}", crate::diag::render_human(&d, &f));
+        let mut cx = crate::tyctx::collect(&m, &mut d);
+        let tr = check(&m, &r, &mut cx, &mut d);
+        (d, tr, cx)
+    }
+
+    fn codes(src: &str) -> Vec<&'static str> {
+        run(src).0.iter().map(|d| d.code).collect()
+    }
+
+    fn ok(src: &str) {
+        let f = SourceFile::new("t.sq", src);
+        let (d, _, _) = run(src);
+        assert!(d.is_empty(), "{}", crate::diag::render_human(&d, &f));
+    }
+
+    #[test]
+    fn literals_and_arithmetic() {
+        ok("fn f(x: Int) -> Int {\n    x * 2 + 1\n}\nfn g(x: Float) -> Float {\n    x * 2.0\n}\nfn h(x: U8) -> U8 {\n    x + 1\n}\n");
+    }
+
+    #[test]
+    fn int_literal_where_float_expected_has_fix() {
+        let (d, _, _) = run("fn f(x: Float) -> Float {\n    x * 2\n}\n");
+        assert_eq!(d[0].code, "E0400");
+        assert_eq!(d[0].fixes[0].with, ".0");
+    }
+
+    #[test]
+    fn mixing_numeric_types_is_error() {
+        assert_eq!(codes("fn f(a: Int, b: I32) -> Int {\n    a + b\n}\n"), vec!["E0400"]);
+    }
+
+    #[test]
+    fn return_type_mismatch() {
+        assert_eq!(codes("fn f() -> Int {\n    \"x\"\n}\n"), vec!["E0400"]);
+    }
+
+    #[test]
+    fn let_inference_and_locals() {
+        let (d, tr, cx) = run("fn f() -> Float {\n    let a = 1.5\n    let b = [1, 2, 3]\n    let c = (a, b)\n    c.0\n}\n");
+        assert!(d.is_empty(), "{d:?}");
+        let shown: Vec<String> = tr.local_types.iter().map(|&t| cx.show(t)).collect();
+        assert_eq!(shown, vec!["Float", "List[Int]", "(Float, List[Int])"]);
+    }
+
+    #[test]
+    fn if_else_branches_unify() {
+        assert_eq!(codes("fn f(b: Bool) -> Int {\n    if b { 1 } else { \"no\" }\n}\n"), vec!["E0400"]);
+        ok("fn f(b: Bool) -> Int {\n    if b {\n        return 0\n    }\n    1\n}\n");
+    }
+
+    #[test]
+    fn struct_literals() {
+        ok("struct P { x: Int, y: Int }\nfn f() -> P {\n    let x = 1\n    P { x, y: 2 }\n}\n");
+        let (d, _, _) = run("struct P { x: Int, y: Int }\nfn f() -> P {\n    P { x: 1, z: 2 }\n}\n");
+        let c: Vec<_> = d.iter().map(|d| d.code).collect();
+        assert_eq!(c, vec!["E0403", "E0402"]);
+        assert!(d[1].fixes[0].with.contains("y: todo()"));
+    }
+
+    #[test]
+    fn fields_and_generics() {
+        ok("struct Box[T] { v: T }\nfn get(b: Box[Int]) -> Int {\n    b.v\n}\nfn id[T](x: T) -> T {\n    x\n}\nfn use_id() -> Str {\n    id(\"a\")\n}\n");
+        assert_eq!(codes("fn id[T](x: T) -> T {\n    x\n}\nfn f() -> Int {\n    id(\"a\")\n}\n"), vec!["E0400"]);
+    }
+
+    #[test]
+    fn enums_and_match() {
+        ok("enum Shape { Circle(Float), Rect { w: Float, h: Float }, Empty }\nfn area(s: Shape) -> Float {\n    match s {\n        Circle(r) => r * r\n        Rect { w, h } => w * h\n        Empty => 0.0\n    }\n}\nfn mk() -> Shape {\n    Shape.Circle(1.0)\n}\nfn mk2() -> Shape {\n    Shape.Rect { w: 1.0, h: 2.0 }\n}\n");
+        assert_eq!(
+            codes("enum Shape { Circle(Float), Empty }\nfn f(s: Shape) -> Int {\n    match s {\n        Circel(_r) => 1\n        _ => 0\n    }\n}\n"),
+            vec!["E0409"]
+        );
+    }
+
+    #[test]
+    fn opt_and_res() {
+        ok("fn f(o: Opt[Int]) -> Int {\n    match o {\n        some(v) => v\n        none => 0\n    }\n}\nfn g(x: Int) -> Opt[Int] {\n    if x > 0 { some(x) } else { none }\n}\nfn h() -> Res[Int, Str] {\n    err(\"bad\")\n}\n");
+        assert_eq!(codes("fn g(x: Int) -> Opt[Int] {\n    x\n}\n"), vec!["E0400"]);
+    }
+
+    #[test]
+    fn closures_get_types_from_context() {
+        ok("fn apply(f: |Int| -> Int, x: Int) -> Int {\n    f(x)\n}\nfn g() -> Int {\n    apply(|v| v + 1, 2)\n}\n");
+        assert_eq!(codes("fn apply(f: |Int| -> Int, x: Int) -> Int {\n    f(x)\n}\nfn g() -> Int {\n    apply(|_v| \"s\", 2)\n}\n"), vec!["E0400"]);
+    }
+
+    #[test]
+    fn loops() {
+        ok("fn f(xs: List[Int]) -> Int {\n    var s = 0\n    for x in xs {\n        s += x\n    }\n    for i in 0..10 {\n        s += i\n    }\n    s\n}\nfn g() -> Int {\n    var i = 0\n    loop {\n        i += 1\n        if i > 10 {\n            break i\n        }\n    }\n}\n");
+    }
+
+    #[test]
+    fn immutable_assignment() {
+        let (d, _, _) = run("fn f() {\n    let x = 1\n    x = 2\n}\n");
+        assert_eq!(d[0].code, "E0408");
+    }
+
+    #[test]
+    fn call_arity_and_modes() {
+        assert_eq!(codes("fn f(a: Int) -> Int {\n    a\n}\nfn g() -> Int {\n    f(1, 2)\n}\n"), vec!["E0404"]);
+        let (d, _, _) = run("fn push(mut xs: List[Int]) {\n}\nfn g() {\n    var v = [1]\n    push(v)\n}\n");
+        assert_eq!(d[0].code, "E0405");
+        assert_eq!(d[0].fixes[0].with, "mut ");
+    }
+
+    #[test]
+    fn string_concat_suggests_interpolation() {
+        let (d, _, _) = run("fn f(a: Str, b: Str) -> Str {\n    a + b\n}\n");
+        assert_eq!(d[0].code, "E0401");
+        assert_eq!(d[0].fixes[0].with, "\"{a}{b}\"");
+    }
+
+    #[test]
+    fn explicit_generic_call() {
+        ok("fn zero[T: Default]() -> Opt[T] {\n    none\n}\nfn f() -> Opt[Int] {\n    zero[Int]()\n}\n");
+    }
+
+
+    #[test]
+    fn methods_and_assoc_fns() {
+        ok("struct P { x: Int, y: Int }\nimpl P {\n    fn new(x: Int) -> P {\n        P { x, y: 0 }\n    }\n    fn sum(self) -> Int {\n        self.x + self.y\n    }\n}\nfn f() -> Int {\n    let p = P.new(3)\n    p.sum()\n}\n");
+        assert_eq!(codes("struct P { x: Int }\nimpl P {\n    fn sum(self) -> Int {\n        self.x\n    }\n}\nfn f(p: P) -> Int {\n    p.summ()\n}\n"), vec!["E0425"]);
+    }
+
+    #[test]
+    fn trait_impl_conformance() {
+        let (d, _, _) = run("struct S { v: Int }\ntrait Area {\n    fn area(self) -> Float\n    fn twice(self) -> Float {\n        self.area() * 2.0\n    }\n}\nimpl Area for S {\n}\n");
+        assert_eq!(d[0].code, "E0420");
+        assert!(d[0].fixes[0].with.contains("fn area(self) -> Float"), "{}", d[0].fixes[0].with);
+        assert_eq!(codes("struct S { v: Int }\ntrait Area {\n    fn area(self) -> Float\n}\nimpl Area for S {\n    fn area(self) -> Int {\n        1\n    }\n}\n"), vec!["E0422"]);
+    }
+
+    #[test]
+    fn orphan_rule() {
+        assert_eq!(codes("impl Show for Int {\n    fn show(self) -> Str {\n        \"\"\n    }\n}\n"), vec!["E0423"]);
+    }
+
+    #[test]
+    fn generic_bounds() {
+        ok("fn max[T: Ord](a: T, b: T) -> T {\n    if a > b { a } else { b }\n}\nfn f() -> Int {\n    max(1, 2)\n}\n");
+        assert_eq!(codes("fn gt[T](a: T, b: T) -> Bool {\n    a > b\n}\n"), vec!["E0428"]);
+        assert_eq!(codes("struct P { x: Int }\nfn max[T: Ord](a: T, b: T) -> T {\n    a\n}\nfn f(a: P, b: P) -> P {\n    max(a, b)\n}\n"), vec!["E0428"]);
+        ok("@derive(Eq, Ord)\nstruct P { x: Int }\nfn max[T: Ord](a: T, b: T) -> T {\n    a\n}\nfn f(a: P, b: P) -> P {\n    max(a, b)\n}\n");
+    }
+
+    #[test]
+    fn methods_from_bounds() {
+        ok("fn render[T: Show](x: T) -> Str {\n    x.show()\n}\nfn f() -> Str {\n    render(5)\n}\n");
+        assert_eq!(codes("fn render[T](x: T) -> Str {\n    x.show()\n}\n"), vec!["E0425"]);
+        ok("fn zero[T: Default]() -> T {\n    T.default()\n}\n");
+    }
+
+    #[test]
+    fn mut_receiver() {
+        let src = "struct C { n: Int }\nimpl C {\n    fn inc(mut self) {\n        self.n += 1\n    }\n}\n";
+        assert_eq!(codes(&format!("{src}fn f() {{\n    let c = C {{ n: 0 }}\n    c.inc()\n}}\n")), vec!["E0426"]);
+        ok(&format!("{src}fn f() {{\n    var c = C {{ n: 0 }}\n    c.inc()\n}}\n"));
+    }
+
+    #[test]
+    fn operator_traits() {
+        ok("struct V { x: Float }\nimpl Add for V {\n    fn add(self, other: V) -> V {\n        V { x: self.x + other.x }\n    }\n}\nfn f(a: V, b: V) -> V {\n    a + b\n}\n");
+        assert_eq!(codes("struct V { x: Float }\nfn f(a: V, b: V) -> V {\n    a + b\n}\n"), vec!["E0401"]);
+    }
+
+    #[test]
+    fn user_iterators() {
+        ok("struct Count { n: Int }\nimpl Iter[Int] for Count {\n    fn next(mut self) -> Opt[Int] {\n        self.n += 1\n        some(self.n)\n    }\n}\nfn f(c: Count) -> Int {\n    var s = 0\n    for x in c {\n        s += x\n    }\n    s\n}\n");
+    }
+
+    #[test]
+    fn derive_checks_fields() {
+        assert_eq!(codes("@derive(Eq)\nstruct S { f: |Int| -> Int }\n"), vec!["E0428"]);
+        assert_eq!(codes("@derive(Send)\nstruct S { f: Int }\n"), vec!["E0427"]);
+    }
+
+    #[test]
+    fn exhaustiveness() {
+        let (d, _, _) = run("enum S { A, B(Int), C { x: Int } }\nfn f(s: S) -> Int {\n    match s {\n        A => 1\n    }\n}\n");
+        assert_eq!(d[0].code, "E0430");
+        assert!(d[0].msg.contains("`B(_)`") && d[0].msg.contains("`C { .. }`"), "{}", d[0].msg);
+        ok("fn f(o: Opt[Bool]) -> Int {\n    match o {\n        some(true) => 1\n        some(false) => 2\n        none => 3\n    }\n}\n");
+        let (d, _, _) = run("fn f(o: Opt[Bool]) -> Int {\n    match o {\n        some(true) => 1\n        none => 3\n    }\n}\n");
+        assert!(d[0].msg.contains("`some(false)`"), "{}", d[0].msg);
+        assert_eq!(codes("fn f(n: Int) -> Int {\n    match n {\n        0 => 1\n        1..=9 => 2\n    }\n}\n"), vec!["E0430"]);
+        ok("fn f(n: Int) -> Int {\n    match n {\n        0 => 1\n        x if x > 0 => 2\n        _ => 3\n    }\n}\n");
+        ok("fn f(p: (Bool, Bool)) -> Int {\n    match p {\n        (true, _) => 1\n        (false, true) => 2\n        (false, false) => 3\n    }\n}\n");
+    }
+
+    #[test]
+    fn guards_do_not_count() {
+        assert_eq!(codes("fn f(b: Bool) -> Int {\n    match b {\n        true => 1\n        false if b => 2\n    }\n}\n"), vec!["E0430"]);
+    }
+
+    #[test]
+    fn unreachable_arms() {
+        assert_eq!(codes("fn f(n: Int) -> Int {\n    match n {\n        _ => 1\n        0 => 2\n    }\n}\n"), vec!["W0002"]);
+        assert_eq!(codes("fn f(n: Int) -> Int {\n    match n {\n        1..=9 => 1\n        5 => 2\n        _ => 3\n    }\n}\n"), vec!["W0002"]);
+    }
+
+    #[test]
+    fn wildcard_names_few_variants() {
+        let (d, _, _) = run("enum S { A, B(Int), C }\nfn f(s: S) -> Int {\n    match s {\n        A => 1\n        _ => 2\n    }\n}\n");
+        assert_eq!(d[0].code, "W0003");
+        assert_eq!(d[0].fixes[0].with, "B(_) | C");
+    }
+
+    #[test]
+    fn refutable_let() {
+        assert_eq!(codes("fn f(o: Opt[Int]) -> Int {\n    let some(v) = o\n    v\n}\n"), vec!["E0431"]);
+        ok("fn f(p: (Int, Int)) -> Int {\n    let (a, b) = p\n    a + b\n}\n");
+    }
+
+    #[test]
+    fn const_inference() {
+        let (d, _, cx) = run("const N = 10\nconst PI = 3.14\nfn f() -> Int {\n    N\n}\n");
+        assert!(d.is_empty(), "{d:?}");
+        assert_eq!(cx.show(cx.consts["PI"].unwrap()), "Float");
+    }
+}
