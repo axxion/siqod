@@ -41,6 +41,8 @@ pub enum TryConv {
 }
 
 pub struct TypeckResult {
+    /// Resolved method or associated function, keyed by the callee (`x.m` / `T.m`) span.
+    pub method_targets: HashMap<(u32, u32), MethodTarget>,
     /// `self` mode of each resolved method, keyed by the callee (`recv.method`) span.
     pub self_modes: HashMap<(u32, u32), ParamMode>,
     /// Error conversion performed by each `?`, keyed by the `?` expression span.
@@ -85,6 +87,23 @@ enum Pending {
 struct MethodHit {
     sig: FnSig,
     map: HashMap<String, TyId>,
+    origin: MethodOrigin,
+}
+
+/// Where a resolved method is defined.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MethodOrigin {
+    /// Index into `TyCtx::impls`.
+    Impl(usize),
+    /// Declared by a trait: a default body, a derived or built-in implementation, or
+    /// (for generic receivers) whichever impl the concrete type provides.
+    Trait(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct MethodTarget {
+    pub origin: MethodOrigin,
+    pub name: String,
 }
 
 pub struct Checker<'a> {
@@ -102,6 +121,7 @@ pub struct Checker<'a> {
     pending: Vec<Pending>,
     try_convs: HashMap<(u32, u32), TryConv>,
     self_modes: HashMap<(u32, u32), ParamMode>,
+    method_targets: HashMap<(u32, u32), MethodTarget>,
     fn_decls: HashMap<&'a str, &'a FnDecl>,
     struct_decls: HashMap<&'a str, &'a StructDecl>,
 }
@@ -121,6 +141,7 @@ pub fn check(module: &Module, res: &Resolution, cx: &mut TyCtx, diags: &mut Vec<
         pending: vec![],
         try_convs: HashMap::new(),
         self_modes: HashMap::new(),
+        method_targets: HashMap::new(),
         fn_decls: module
             .items
             .iter()
@@ -572,7 +593,7 @@ impl<'a> Checker<'a> {
             let t = self.locals[i].unwrap_or(self.cx.common.error);
             local_types.push(self.zonk(t));
         }
-        TypeckResult { expr_types: self.expr_types, local_types, try_convs: self.try_convs, self_modes: self.self_modes }
+        TypeckResult { method_targets: self.method_targets, expr_types: self.expr_types, local_types, try_convs: self.try_convs, self_modes: self.self_modes }
     }
 
     // ------------------------------------------------------------ helpers
@@ -2019,7 +2040,7 @@ impl<'a> Checker<'a> {
         if let Some(m) = def.method(name) {
             let mut map: HashMap<String, TyId> = def.generics.iter().map(|g| (g.clone(), self.fresh())).collect();
             map.insert("Self".into(), self_ty);
-            return Some(MethodHit { sig: m.sig.clone(), map });
+            return Some(MethodHit { sig: m.sig.clone(), map, origin: MethodOrigin::Trait(tr.to_string()) });
         }
         def.supertraits.iter().find_map(|s| self.trait_method(s, name, self_ty))
     }
@@ -2051,7 +2072,7 @@ impl<'a> Checker<'a> {
                         continue;
                     }
                     map.insert("Self".into(), t);
-                    return Some(MethodHit { sig, map });
+                    return Some(MethodHit { sig, map, origin: MethodOrigin::Impl(i) });
                 }
                 // Default methods of implemented traits, derived and built-in trait methods.
                 for tr in self.traits_of(t) {
@@ -2096,6 +2117,7 @@ impl<'a> Checker<'a> {
         if let Some(m) = hit.sig.self_mode {
             self.self_modes.insert((e.span.lo, e.span.hi), m);
         }
+        self.method_targets.insert((e.span.lo, e.span.hi), MethodTarget { origin: hit.origin.clone(), name: hit.sig.name.clone() });
         let effects = concrete_effects(&hit.sig);
         self.cx.intern(Ty::Fn { params, ret, effects })
     }

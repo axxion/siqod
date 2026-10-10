@@ -10,6 +10,7 @@ const HELP: &str = "siq — Siqod toolchain
 USAGE:
     siq check [--json] <file.sq>...   Parse and check files; report diagnostics
     siq parse <file.sq>               Print the syntax tree
+    siq sir <file.sq>                 Print the intermediate representation
     siq explain <CODE>                Explain a diagnostic code (e.g. E0104)
     siq version                       Print version
 ";
@@ -24,6 +25,7 @@ fn main() -> ExitCode {
     match cmd.as_str() {
         "check" => check(rest),
         "parse" => parse_cmd(rest),
+        "sir" => sir_cmd(rest),
         "explain" => explain(rest),
         "version" | "--version" | "-V" => {
             println!("siq {}", env!("CARGO_PKG_VERSION"));
@@ -124,4 +126,38 @@ fn explain(args: &[String]) -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+fn sir_cmd(args: &[String]) -> ExitCode {
+    let Some(path) = args.first() else {
+        eprintln!("error: no input file");
+        return ExitCode::from(2);
+    };
+    let file = match load(path) {
+        Ok(f) => f,
+        Err(c) => return c,
+    };
+    let mut diags = vec![];
+    let module = parser::parse(&file, &mut diags);
+    if diag::has_syntax_errors(&diags) {
+        eprint!("{}", diag::render_human(&diags, &file));
+        return ExitCode::FAILURE;
+    }
+    let res = siqod::resolve::resolve(&module, &mut diags);
+    let mut cx = siqod::tyctx::collect(&module, &mut diags);
+    let tr = siqod::typeck::check(&module, &res, &mut cx, &mut diags);
+    if diag::has_errors(&diags) {
+        eprint!("{}", diag::render_human(&diags, &file));
+        return ExitCode::FAILURE;
+    }
+    let prog = siqod::lower::lower(&module, &res, &mut cx, &tr, siqod::lower::Options::default());
+    print!("{}", prog.print(&cx));
+    let errs = prog.verify();
+    if !errs.is_empty() {
+        eprintln!("SIR verification failed:
+{}", errs.join("
+"));
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
 }
