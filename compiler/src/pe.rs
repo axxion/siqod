@@ -1,11 +1,12 @@
 //! PE32+ (Windows x64) executable writer.
 //!
 //! Layout: headers, `.text` (code and read-only data), `.idata` (import
-//! directory, lookup and address tables), `.reloc` (an empty base-relocation
+//! directory, lookup and address tables), `.data` (zero-initialized runtime
+//! state), `.reloc` (an empty base-relocation
 //! block: the code is position independent, so the image supports ASLR without
 //! fixups). Timestamps are zero so identical input yields identical output.
 
-use crate::x64::{RelocKind, Reloc};
+use crate::x64::{DATA_SYM, RelocKind, Reloc};
 
 const IMAGE_BASE: u64 = 0x1_4000_0000;
 const SECTION_ALIGN: u32 = 0x1000;
@@ -42,11 +43,13 @@ pub struct Image<'a> {
     /// DLL name and the functions imported from it; relocation symbol `i`
     /// refers to the `i`-th function across all DLLs, in order.
     pub imports: &'a [(&'a str, Vec<&'a str>)],
+    /// Size of the zero-initialized writable data section.
+    pub data_size: u32,
 }
 
 /// Link into a PE32+ console executable.
 pub fn link(img: &Image) -> Result<Vec<u8>, String> {
-    let headers_size = align(0x40 + 4 + 20 + 240 + 3 * 40, FILE_ALIGN);
+    let headers_size = align(0x40 + 4 + 20 + 240 + 4 * 40, FILE_ALIGN);
     let text_rva = SECTION_ALIGN;
     let text_size = img.code.len() as u32;
     let idata_rva = align(text_rva + text_size.max(1), SECTION_ALIGN);
@@ -117,7 +120,9 @@ pub fn link(img: &Image) -> Result<Vec<u8>, String> {
         }
     }
 
-    let reloc_rva = align(idata_rva + idata_size, SECTION_ALIGN);
+    let data_rva = align(idata_rva + idata_size, SECTION_ALIGN);
+    let data_size = img.data_size.max(8);
+    let reloc_rva = align(data_rva + data_size, SECTION_ALIGN);
     // One empty block: valid, and it tells the loader the image is relocatable.
     let reloc_data: Vec<u8> = [text_rva.to_le_bytes(), 8u32.to_le_bytes()].concat();
     let image_size = align(reloc_rva + reloc_data.len() as u32, SECTION_ALIGN);
@@ -125,7 +130,14 @@ pub fn link(img: &Image) -> Result<Vec<u8>, String> {
     // Apply code relocations.
     let mut code = img.code.to_vec();
     for r in img.relocs {
-        let target = *sym_rva.get(r.sym as usize).ok_or_else(|| format!("unknown import symbol {}", r.sym))? as i64;
+        let target = if r.sym >= DATA_SYM {
+            if r.sym - DATA_SYM >= data_size {
+                return Err(format!("data offset {} is outside the data section", r.sym - DATA_SYM));
+            }
+            (data_rva + (r.sym - DATA_SYM)) as i64
+        } else {
+            *sym_rva.get(r.sym as usize).ok_or_else(|| format!("unknown import symbol {}", r.sym))? as i64
+        };
         match r.kind {
             RelocKind::Rel32 => {
                 let p = text_rva as i64 + r.offset as i64;
@@ -138,10 +150,12 @@ pub fn link(img: &Image) -> Result<Vec<u8>, String> {
 
     let text_raw = align(text_size, FILE_ALIGN);
     let idata_raw = align(idata_size, FILE_ALIGN);
+    let data_raw = align(data_size, FILE_ALIGN);
     let reloc_raw = align(reloc_data.len() as u32, FILE_ALIGN);
     let text_ptr = headers_size;
     let idata_ptr = text_ptr + text_raw;
-    let reloc_ptr = idata_ptr + idata_raw;
+    let data_ptr = idata_ptr + idata_raw;
+    let reloc_ptr = data_ptr + data_raw;
 
     let mut o = Out(Vec::with_capacity((reloc_ptr + reloc_raw) as usize));
     // DOS header: only `MZ` and the offset of the PE header matter.
@@ -152,7 +166,7 @@ pub fn link(img: &Image) -> Result<Vec<u8>, String> {
     // COFF header.
     o.0.extend_from_slice(b"PE\0\0");
     o.u16(0x8664); // AMD64
-    o.u16(3); // sections
+    o.u16(4); // sections
     o.u32(0); // timestamp (reproducible)
     o.u32(0);
     o.u32(0);
@@ -163,7 +177,7 @@ pub fn link(img: &Image) -> Result<Vec<u8>, String> {
     o.u8(0);
     o.u8(1);
     o.u32(text_raw);
-    o.u32(idata_raw + reloc_raw);
+    o.u32(idata_raw + data_raw + reloc_raw);
     o.u32(0);
     o.u32(text_rva + img.entry as u32);
     o.u32(text_rva);
@@ -213,11 +227,13 @@ pub fn link(img: &Image) -> Result<Vec<u8>, String> {
     };
     section(&mut o, b".text", text_size, text_rva, text_raw, text_ptr, 0x6000_0020);
     section(&mut o, b".idata", idata_size, idata_rva, idata_raw, idata_ptr, 0xC000_0040);
+    section(&mut o, b".data", data_size, data_rva, data_raw, data_ptr, 0xC000_0040);
     section(&mut o, b".reloc", reloc_data.len() as u32, reloc_rva, reloc_raw, reloc_ptr, 0x4200_0040);
     o.pad_to(text_ptr as usize);
     o.0.extend_from_slice(&code);
     o.pad_to(idata_ptr as usize);
     o.0.extend_from_slice(&idata.0);
+    o.pad_to(data_ptr as usize);
     o.pad_to(reloc_ptr as usize);
     o.0.extend_from_slice(&reloc_data);
     o.pad_to((reloc_ptr + reloc_raw) as usize);
@@ -225,9 +241,9 @@ pub fn link(img: &Image) -> Result<Vec<u8>, String> {
 }
 
 /// Compile a program into a Windows executable.
-pub fn build_exe(prog: &crate::sir::Program, cx: &crate::tyctx::TyCtx) -> Result<Vec<u8>, Vec<String>> {
-    let native = crate::codegen::compile(prog, cx, crate::codegen::Target::Windows)?;
+pub fn build_exe(prog: &crate::sir::Program, cx: &crate::tyctx::TyCtx, opts: crate::runtime::RuntimeOptions) -> Result<Vec<u8>, Vec<String>> {
+    let native = crate::codegen::compile(prog, cx, crate::codegen::Target::Windows, opts)?;
     let entry = native.asm.label_pos(native.entry.expect("windows target has an entry")).unwrap();
     let imports = [("kernel32.dll", crate::runtime::WINDOWS_IMPORTS.to_vec())];
-    link(&Image { code: &native.asm.code, relocs: &native.asm.relocs, entry, imports: &imports }).map_err(|e| vec![e])
+    link(&Image { code: &native.asm.code, relocs: &native.asm.relocs, entry, imports: &imports, data_size: native.data_size }).map_err(|e| vec![e])
 }

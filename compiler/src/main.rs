@@ -13,7 +13,7 @@ const HELP: &str = "siq — Siqod toolchain
 
 USAGE:
     siq check [--json] <file.sq>...   Check files and report diagnostics
-    siq build <file.sq> [-o out] [--target windows|linux]
+    siq build <file.sq> [-o out] [--target windows|linux] [--check-leaks]
                                       Compile to a native executable (default: host)
     siq run <file.sq>                 Run `main` on the interpreter
     siq test [--json] <file.sq>...    Run the tests of each file
@@ -140,7 +140,8 @@ fn build(args: &[String]) -> ExitCode {
     let built = driver::build(&file, &mut diags, Options::default());
     report(&mut diags, &file);
     let Some((prog, cx)) = built else { return ExitCode::FAILURE };
-    let image = if linux { siqod::elf::build_elf(&prog, &cx) } else { siqod::pe::build_exe(&prog, &cx) };
+    let opts = siqod::runtime::RuntimeOptions { check_leaks: args.iter().any(|a| a == "--check-leaks") };
+    let image = if linux { siqod::elf::build_elf(&prog, &cx, opts) } else { siqod::pe::build_exe(&prog, &cx, opts) };
     match image {
         Ok(bytes) => match write_executable(&out, &bytes) {
             Ok(()) => {

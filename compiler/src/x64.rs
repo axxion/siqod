@@ -60,7 +60,16 @@ pub enum Mem {
     Sym(u32),
 }
 
+/// Relocation symbols at or above this value address the writable data
+/// section (`symbol - DATA_SYM` is the byte offset); lower values are imports.
+pub const DATA_SYM: u32 = 1 << 31;
+
 impl Mem {
+    /// `[rip + data + offset]`: a location in the writable data section.
+    pub fn data(offset: u32) -> Mem {
+        Mem::Sym(DATA_SYM + offset)
+    }
+
     pub fn base(base: Reg, disp: i32) -> Mem {
         Mem::Base { base, index: None, disp }
     }

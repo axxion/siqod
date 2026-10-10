@@ -45,6 +45,8 @@ pub struct Native {
     pub traps: Vec<(usize, String)>,
     /// Process entry point (executable targets).
     pub entry: Option<Label>,
+    /// Size of the zero-initialized writable data section.
+    pub data_size: u32,
 }
 
 /// What the generated code runs on.
@@ -63,6 +65,10 @@ pub enum Target {
 pub struct Runtime {
     pub print: Label,
     pub trap: Label,
+    /// `trap` with an explicit exit code in rsi.
+    pub trap_code: Label,
+    pub alloc: Label,
+    pub free: Label,
 }
 
 /// Static string objects, laid out like heap strings: `[rc = -1 | len | bytes]`.
@@ -102,7 +108,7 @@ const FSCRATCH: Xmm = Xmm(15);
 
 /// Compile every function of the program that the native backend supports.
 /// Unsupported functions (and functions calling them) are listed in the error.
-pub fn compile(prog: &Program, cx: &TyCtx, target: Target) -> Result<Native, Vec<String>> {
+pub fn compile(prog: &Program, cx: &TyCtx, target: Target, opts: crate::runtime::RuntimeOptions) -> Result<Native, Vec<String>> {
     let mut asm = Asm::new();
     let mut labels = HashMap::new();
     for i in 0..prog.funcs.len() {
@@ -110,7 +116,9 @@ pub fn compile(prog: &Program, cx: &TyCtx, target: Target) -> Result<Native, Vec
     }
     let rt = match target {
         Target::Jit => None,
-        Target::Windows | Target::Linux => Some(Runtime { print: asm.new_label(), trap: asm.new_label() }),
+        Target::Windows | Target::Linux => {
+            Some(Runtime { print: asm.new_label(), trap: asm.new_label(), trap_code: asm.new_label(), alloc: asm.new_label(), free: asm.new_label() })
+        }
     };
     let mut strings = Strings::default();
     let mut errs = vec![];
@@ -136,13 +144,14 @@ pub fn compile(prog: &Program, cx: &TyCtx, target: Target) -> Result<Native, Vec
         return Err(errs);
     }
     let entry = match (target, rt) {
-        (Target::Windows, Some(rt)) => Some(crate::runtime::emit_windows(&mut asm, labels[&prog.main.unwrap()], rt, &mut strings)),
-        (Target::Linux, Some(rt)) => Some(crate::runtime::emit_linux(&mut asm, labels[&prog.main.unwrap()], rt, &mut strings)),
+        (Target::Windows, Some(rt)) => Some(crate::runtime::emit_windows(&mut asm, labels[&prog.main.unwrap()], rt, &mut strings, opts)),
+        (Target::Linux, Some(rt)) => Some(crate::runtime::emit_linux(&mut asm, labels[&prog.main.unwrap()], rt, &mut strings, opts)),
         _ => None,
     };
     strings.emit(&mut asm);
     asm.finish().map_err(|e| vec![e])?;
-    Ok(Native { asm, funcs: labels, traps, entry })
+    let data_size = if rt.is_some() { crate::runtime::data::SIZE } else { 0 };
+    Ok(Native { asm, funcs: labels, traps, entry, data_size })
 }
 
 /// Functions reachable from `root` through direct calls.
@@ -1022,7 +1031,7 @@ mod tests {
         let file = SourceFile::new("t.sq", src);
         let mut diags = vec![];
         let (prog, cx) = crate::driver::build(&file, &mut diags, crate::lower::Options::default()).unwrap_or_else(|| panic!("{}", crate::diag::render_human(&diags, &file)));
-        let native = compile(&prog, &cx, Target::Jit).unwrap_or_else(|e| panic!("{}", e.join("\n")));
+        let native = compile(&prog, &cx, Target::Jit, Default::default()).unwrap_or_else(|e| panic!("{}", e.join("\n")));
         let base = crate::jit::alloc(&native.asm.code);
         let mut offsets = HashMap::new();
         for (id, l) in &native.funcs {
@@ -1116,7 +1125,7 @@ mod tests {
         let file = SourceFile::new("t.sq", "fn s() -> List[Int] {\n    [1]\n}\n");
         let mut d = vec![];
         let (prog, cx) = crate::driver::build(&file, &mut d, crate::lower::Options::default()).unwrap();
-        let e = compile(&prog, &cx, Target::Jit).err().unwrap();
+        let e = compile(&prog, &cx, Target::Jit, Default::default()).err().unwrap();
         assert!(e[0].contains("memory model"), "{e:?}");
     }
 }
