@@ -234,6 +234,7 @@ A function lists what it may do after its return type: `fn f() -> Int !io !panic
 | `!fs` | `std.fs` |
 | `!env` | `std.env` |
 | `!time` | `std.time` clocks and `sleep` |
+| `!async` | starting and waiting for tasks (`std.task`) |
 | `!panic` | `unwrap`, `expect`, `panic(...)`, `assert` |
 | `!unsafe` | `unsafe { }` blocks, raw pointers |
 | `!ffi` | calls to `extern` functions |
@@ -308,6 +309,7 @@ Mutating methods (`push`, `sort`, `insert`, ...) need a `var`.
 | `std.fs` | `read_text`, `write_text`, `append_text`, `remove`, `create_dir`, `list_dir` (all return `Res[_, fs.Err]`), `exists(path) -> Bool`; `fs.Err` is `NotFound(path)`, `Denied(path)`, `Exists(path)`, `Other(path, message)` |
 | `std.time` | `now() -> time.Instant`, `elapsed(start) -> time.Duration`, `unix_millis()`, `sleep(d)` (all `!time`); `time.Duration.from_secs(n)` / `from_millis` / `from_nanos`, `d.secs()`, `d.millis()`, `d.nanos()`, `plus`, `minus`; `later.since(earlier)` |
 | `std.json` | `parse(text) -> Res[json.Value, json.Err]`, `print(v) -> Str`; `encode(x) -> Str`, `decode[T](text) -> Res[T, json.Err]` for types with `@derive(Json)`, numbers, `Bool`, `Str`, lists, `Opt`; `json.Value` is `Null`, `Boolean(b)`, `Number(x)`, `Text(s)`, `Items(xs)`, `Fields(members)` with `get(key)`, `at(i)`, `as_int()`, `as_float()`, `as_text()`, `as_bool()`; `json.Err` is `Syntax(offset, expected)` or `Shape(path, expected)` |
+| `std.task` | `task.scope(\|s\| ...)` runs a body and waits for its tasks; `s.spawn(\|\| ...) -> task.Handle[T]`, `h.join() -> T`; `task.channel() -> task.Channel[T]` with `send(x)`, `recv() -> Opt[T]` (`none` once closed and empty), `close()`; `task.yield_now()`. All waiting needs `!async`; a task's own effects are the caller's |
 | `std.math` | `PI`, `E`, `min`, `max`, `clamp`, `abs`, `abs_float`, `gcd`, `pow(base, exp)`, `sqrt` |
 
 ## Low level

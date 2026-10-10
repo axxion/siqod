@@ -49,7 +49,7 @@ pub struct Interp<'p> {
     /// Remaining instruction budget (guards `comptime` against runaway loops).
     pub fuel: u64,
     /// Output of `io.print`; written to stdout when `echo` is set.
-    pub out: RefCell<String>,
+    pub out: Rc<RefCell<String>>,
     pub echo: bool,
     /// Shadow reference counts, checking the `dup`/`drop` instructions (see `Shadow`).
     pub rc: Option<Shadow>,
@@ -57,6 +57,9 @@ pub struct Interp<'p> {
     pub args: Vec<String>,
     /// Memory reached through `Ptr`.
     mem: Memory,
+    /// Tasks (`std.task`), created on first use; `task` is the one running this interpreter.
+    sched: Option<std::sync::Arc<crate::sched::Sched>>,
+    task: usize,
 }
 
 /// Raw memory for `Ptr` in the interpreter: separate blocks with gaps
@@ -214,7 +217,7 @@ const MAX_DEPTH: u32 = 10_000;
 
 impl<'p> Interp<'p> {
     pub fn new(prog: &'p Program, cx: &'p TyCtx) -> Self {
-        Interp { prog, cx, depth: 0, fuel: u64::MAX, out: RefCell::new(String::new()), echo: false, rc: None, args: vec![], mem: Memory::default() }
+        Interp { prog, cx, depth: 0, fuel: u64::MAX, out: Rc::new(RefCell::new(String::new())), echo: false, rc: None, args: vec![], mem: Memory::default(), sched: None, task: 0 }
     }
 
     pub fn call(&mut self, fid: FuncId, args: Vec<Val>) -> R<Val> {
@@ -467,6 +470,10 @@ impl<'p> Interp<'p> {
             }
         }
         Ok(out)
+    }
+
+    fn scheduler(&mut self) -> std::sync::Arc<crate::sched::Sched> {
+        std::sync::Arc::clone(self.sched.get_or_insert_with(crate::sched::Sched::new))
     }
 
     /// `x.to[T]()`: integers must fit; floats truncate toward zero and must fit.
@@ -844,6 +851,49 @@ impl<'p> Interp<'p> {
             }
             "List.with_capacity" => Val::List(Rc::new(Vec::with_capacity(int(&a[0])?.clamp(0, 1 << 20) as usize))),
             n if n.ends_with(".to") => self.convert(&a[0], ret)?,
+            "task.sys_open_scope" => Val::Int(self.scheduler().open_scope() as i128),
+            "task.sys_close_scope" => {
+                let scope = int(&a[0])? as usize;
+                self.scheduler().close_scope(self.task, scope)?;
+                Val::Unit
+            }
+            "task.sys_spawn" => {
+                let sched = self.scheduler();
+                let scope = int(&a[0])? as usize;
+                // The program outlives every task: scopes wait for theirs.
+                let prog: &'static Program = unsafe { std::mem::transmute::<&Program, &'static Program>(self.prog) };
+                let cx: &'static TyCtx = unsafe { std::mem::transmute::<&TyCtx, &'static TyCtx>(self.cx) };
+                let (f, out, echo, args) = (a[1].clone(), Rc::clone(&self.out), self.echo, self.args.clone());
+                let child = std::sync::Arc::clone(&sched);
+                let body: Box<dyn FnOnce(usize) -> R<Val>> = Box::new(move |id| {
+                    let mut it = Interp::new(prog, cx);
+                    it.out = out;
+                    it.echo = echo;
+                    it.args = args;
+                    it.task = id;
+                    it.sched = Some(child);
+                    it.call_closure(&f, vec![])
+                });
+                Val::Int(sched.spawn(scope, crate::sched::Unsync(body)) as i128)
+            }
+            "task.sys_join" => {
+                let id = int(&a[0])? as usize;
+                self.scheduler().join(self.task, id)?
+            }
+            "task.sys_channel" => Val::Int(self.scheduler().channel() as i128),
+            "task.sys_send" => {
+                self.scheduler().send(int(&a[0])? as usize, a[1].clone())?;
+                Val::Unit
+            }
+            "task.sys_recv" => opt(self.scheduler().recv(self.task, int(&a[0])? as usize)?),
+            "task.sys_close" => {
+                self.scheduler().close(int(&a[0])? as usize);
+                Val::Unit
+            }
+            "task.sys_yield" => {
+                self.scheduler().yield_now(self.task)?;
+                Val::Unit
+            }
             "time.sys_monotonic" => {
                 static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
                 Val::Int(START.get_or_init(std::time::Instant::now).elapsed().as_nanos() as i128)

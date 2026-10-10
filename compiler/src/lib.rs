@@ -20,6 +20,7 @@ pub mod parser;
 pub mod prop;
 pub mod pe;
 pub mod rc;
+pub mod sched;
 pub mod resolve;
 pub mod runtime;
 pub mod sir;

@@ -315,6 +315,7 @@ A function's signature states everything it can do. Effects double as capabiliti
 - `!async` functions compile to stackless state machines, so they run in a kernel without a runtime. The scheduler is a library.
 - **No data races.** Only `Send` values cross task boundaries. Plain values are `Send`; `Ref[T]` is not; `Shared[T]` is.
 - Channels and `select` live in the library; `xs.par_map(f)` for data parallelism.
+- Tasks take turns: one runs until it waits (`join`, `recv`, `yield_now`, the end of a scope), then the next ready task runs, first come first served. Runs are deterministic, and a program in which every task waits stops with a deadlock error. A failing task fails whoever joins it, or else its scope.
 
 ---
 

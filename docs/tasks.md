@@ -52,7 +52,9 @@ Work proceeds top to bottom. A task is done when it is implemented, covered by t
 
 ## Phase 2
 
-- [ ] 2.1 Structured concurrency: tasks, `!async`, channels
+- [x] 2.1a Structured concurrency on the interpreter: `std.task` scopes, `spawn`, `join`, channels, deadlock detection, `Send` checks
+- [ ] 2.1b Structured concurrency natively: coroutine stacks and the same scheduler
+- [ ] 2.1c `select`, `par_map`, and `!async` functions as stackless state machines
 - [ ] 2.2 Language server (`siq lsp`)
 - [ ] 2.3 Package manager: manifests, capabilities, lock files
 - [ ] 2.4 `comptime` evaluation and `@derive` through it
@@ -106,3 +108,4 @@ Work proceeds top to bottom. A task is done when it is implemented, covered by t
 - **1.10f-2** `std.json` in Siqod: `json.Value` (members kept in order), a recursive-descent parser (escapes and surrogate pairs, strict numbers through `parse_float`, a nesting limit, errors with byte offsets) and a compact printer (integral numbers without a fraction, non-finite numbers as `null`). It runs natively with the interpreter's output. Calls through a module now check `mut` arguments, which caught a missing `mut` in the library itself.
 - **1.10f-3** `@derive(Json)`: `json.to_value` and `json.from_value` convert by type (structs as objects, field-less variants as names, others as single-member objects, `Opt` as `null`, missing optional fields as `none`) with `Shape(path, expected)` errors; `json.encode` and `json.decode[T]` sit on top. Library functions take explicit generic arguments (`json.decode[User](text)`). The conversion is interpreter-only until `comptime` derives (2.4). The `users.sq` example (also in the README and design) returned a bare value where a result was expected; it is fixed.
 - **1.14e** `examples/sqlite.sq` drives SQLite through `extern "c"`: opens an in-memory database, runs statements, prepares a query and reads integer and text columns, using `Ptr[Ptr[U8]]` out-parameters and C strings; it runs natively against Windows' `winsqlite3.dll` (and `libsqlite3.so.0` on Linux) with no leaks. Per-target library names are left for later. `let none = ...` and similar now report that built-in names cannot be rebound, instead of a type mismatch.
+- **2.1a** `std.task`: `scope`, `spawn` (`T: Send`), `join`, unbounded channels with `send`, `recv` and `close`, `yield_now`; waiting performs `!async` and task bodies charge their effects to the caller. On the interpreter (`sched.rs`) each task is a thread holding a baton, so one task runs at a time in FIFO turns: runs are deterministic, values with non-atomic counts are never shared concurrently, deadlocks are detected and reported to the main task, and a failing task's trap reaches its joiner or scope with its trace. Native tasks are 2.1b.
