@@ -564,6 +564,12 @@ pub struct Helpers {
     pub to_c: Label,
     /// (rdi: NUL-terminated bytes) -> Str
     pub from_c: Label,
+    /// (rdi: Str, rsi: byte lo, rdx: byte hi) -> Str; traps off character boundaries
+    pub byte_slice: Label,
+    /// (rdi: Str, rsi: char lo, rdx: char hi) -> Str; traps when out of bounds
+    pub str_slice: Label,
+    /// (rdi: List, rsi: lo, rdx: hi, rcx: heap flag) -> List; traps when out of bounds
+    pub list_slice: Label,
 }
 
 impl Helpers {
@@ -582,6 +588,9 @@ impl Helpers {
             zalloc: a.new_label(),
             to_c: a.new_label(),
             from_c: a.new_label(),
+            byte_slice: a.new_label(),
+            str_slice: a.new_label(),
+            list_slice: a.new_label(),
         }
     }
 }
@@ -623,6 +632,169 @@ pub fn emit_helpers(a: &mut Asm, rt: Runtime, h: Helpers, oob: Label) {
     emit_list_push(a, rt, h.list_push);
     emit_list_helpers(a, rt, h, oob);
     emit_c_helpers(a, rt, h);
+    emit_slices(a, rt, h, oob);
+}
+
+/// `rax = new string of rdx bytes copied from rsi`. Clobbers rcx, rdx, rdi, r8.
+fn new_str_from(a: &mut Asm, rt: Runtime) {
+    a.push(Reg::RSI);
+    a.push(Reg::RDX);
+    a.lea(Reg::RDI, Mem::base(Reg::RDX, 16));
+    a.alu_ri(Alu::Sub, Size::B64, Reg::RSP, 8);
+    a.call(rt.alloc);
+    a.alu_ri(Alu::Add, Size::B64, Reg::RSP, 8);
+    a.pop(Reg::RDX);
+    a.pop(Reg::RSI);
+    a.store_imm(Size::B64, Mem::base(Reg::RAX, 0), 1);
+    a.store(Size::B64, Mem::base(Reg::RAX, 8), Reg::RDX);
+    let (top, done) = (a.new_label(), a.new_label());
+    a.mov_ri(Reg::RCX, 0);
+    a.bind(top);
+    a.alu_rr(Alu::Cmp, Size::B64, Reg::RCX, Reg::RDX);
+    a.jcc(Cond::Ae, done);
+    a.load(Size::B8, Reg::R8, Mem::indexed(Reg::RSI, Reg::RCX, 1, 0));
+    a.store(Size::B8, Mem::indexed(Reg::RAX, Reg::RCX, 1, 16), Reg::R8);
+    a.alu_ri(Alu::Add, Size::B64, Reg::RCX, 1);
+    a.jmp(top);
+    a.bind(done);
+}
+
+/// Substrings and sublists. Entered with rsp 8 mod 16.
+fn emit_slices(a: &mut Asm, rt: Runtime, h: Helpers, oob: Label) {
+    let fail = |a: &mut Asm| {
+        a.lea(Reg::RDI, Mem::Label(oob));
+        a.call(rt.trap);
+    };
+    // Is the byte at [r] a UTF-8 continuation byte? Sets ZF clear (Ne) when it is.
+    let continuation = |a: &mut Asm, m: Mem| {
+        a.load(Size::B8, Reg::R8, m);
+        a.alu_ri(Alu::And, Size::B64, Reg::R8, 0xC0);
+        a.alu_ri(Alu::Cmp, Size::B64, Reg::R8, 0x80);
+    };
+
+    // byte_slice: 0 <= lo <= hi <= len, both on character boundaries.
+    a.align(16, 0xCC);
+    a.bind(h.byte_slice);
+    {
+        let (bad, lo_ok, hi_ok) = (a.new_label(), a.new_label(), a.new_label());
+        a.alu_rr(Alu::Cmp, Size::B64, Reg::RSI, Reg::RDX);
+        a.jcc(Cond::A, bad);
+        a.alu_rm(Alu::Cmp, Size::B64, Reg::RDX, Mem::base(Reg::RDI, 8));
+        a.jcc(Cond::A, bad);
+        a.alu_rm(Alu::Cmp, Size::B64, Reg::RSI, Mem::base(Reg::RDI, 8));
+        a.jcc(Cond::E, lo_ok);
+        continuation(a, Mem::indexed(Reg::RDI, Reg::RSI, 1, 16));
+        a.jcc(Cond::E, bad);
+        a.bind(lo_ok);
+        a.alu_rm(Alu::Cmp, Size::B64, Reg::RDX, Mem::base(Reg::RDI, 8));
+        a.jcc(Cond::E, hi_ok);
+        continuation(a, Mem::indexed(Reg::RDI, Reg::RDX, 1, 16));
+        a.jcc(Cond::E, bad);
+        a.bind(hi_ok);
+        a.alu_rr(Alu::Sub, Size::B64, Reg::RDX, Reg::RSI);
+        a.lea(Reg::RSI, Mem::indexed(Reg::RDI, Reg::RSI, 1, 16));
+        new_str_from(a, rt);
+        a.ret();
+        a.bind(bad);
+        fail(a);
+    }
+
+    // str_slice: walk code points to the byte offsets of lo and hi.
+    a.align(16, 0xCC);
+    a.bind(h.str_slice);
+    {
+        let (bad, find_hi, found_lo, walk, done, skip) = (a.new_label(), a.new_label(), a.new_label(), a.new_label(), a.new_label(), a.new_label());
+        a.test_rr(Size::B64, Reg::RSI, Reg::RSI);
+        a.jcc(Cond::S, bad);
+        a.alu_rr(Alu::Cmp, Size::B64, Reg::RSI, Reg::RDX);
+        a.jcc(Cond::G, bad);
+        // r9: byte cursor, r10: code points seen, r11: byte offset of lo.
+        a.mov_ri(Reg::R9, 0);
+        a.mov_ri(Reg::R10, 0);
+        a.mov_ri(Reg::R11, -1);
+        a.bind(walk);
+        a.alu_rr(Alu::Cmp, Size::B64, Reg::R10, Reg::RSI);
+        a.jcc(Cond::Ne, found_lo);
+        a.test_rr(Size::B64, Reg::R11, Reg::R11);
+        a.jcc(Cond::Ns, found_lo);
+        a.mov_rr(Size::B64, Reg::R11, Reg::R9);
+        a.bind(found_lo);
+        a.alu_rr(Alu::Cmp, Size::B64, Reg::R10, Reg::RDX);
+        a.jcc(Cond::E, find_hi);
+        a.alu_rm(Alu::Cmp, Size::B64, Reg::R9, Mem::base(Reg::RDI, 8));
+        a.jcc(Cond::Ae, bad);
+        // Advance one code point: one byte, then any continuation bytes.
+        a.alu_ri(Alu::Add, Size::B64, Reg::R9, 1);
+        a.bind(skip);
+        let next = a.new_label();
+        a.alu_rm(Alu::Cmp, Size::B64, Reg::R9, Mem::base(Reg::RDI, 8));
+        a.jcc(Cond::Ae, next);
+        continuation(a, Mem::indexed(Reg::RDI, Reg::R9, 1, 16));
+        a.jcc(Cond::Ne, next);
+        a.alu_ri(Alu::Add, Size::B64, Reg::R9, 1);
+        a.jmp(skip);
+        a.bind(next);
+        a.alu_ri(Alu::Add, Size::B64, Reg::R10, 1);
+        a.jmp(walk);
+        a.bind(find_hi);
+        a.mov_rr(Size::B64, Reg::RDX, Reg::R9);
+        a.alu_rr(Alu::Sub, Size::B64, Reg::RDX, Reg::R11);
+        a.lea(Reg::RSI, Mem::indexed(Reg::RDI, Reg::R11, 1, 16));
+        new_str_from(a, rt);
+        a.jmp(done);
+        a.bind(bad);
+        fail(a);
+        a.bind(done);
+        a.ret();
+    }
+
+    // list_slice: a new list holding new references to elements lo..hi.
+    a.align(16, 0xCC);
+    a.bind(h.list_slice);
+    {
+        let bad = a.new_label();
+        a.test_rr(Size::B64, Reg::RSI, Reg::RSI);
+        a.jcc(Cond::S, bad);
+        a.alu_rr(Alu::Cmp, Size::B64, Reg::RSI, Reg::RDX);
+        a.jcc(Cond::G, bad);
+        a.alu_rm(Alu::Cmp, Size::B64, Reg::RDX, Mem::base(Reg::RDI, 8));
+        a.jcc(Cond::A, bad);
+        a.push(Reg::RBX);
+        a.push(Reg::R12);
+        a.push(Reg::R13);
+        a.lea(Reg::RBX, Mem::indexed(Reg::RDI, Reg::RSI, 8, 24));
+        a.mov_rr(Size::B64, Reg::R12, Reg::RDX);
+        a.alu_rr(Alu::Sub, Size::B64, Reg::R12, Reg::RSI);
+        a.mov_rr(Size::B64, Reg::R13, Reg::RCX);
+        a.lea(Reg::RDI, Mem::indexed(Reg::R12, Reg::R12, 8, 24));
+        a.alu_rr(Alu::Sub, Size::B64, Reg::RDI, Reg::R12);
+        a.call(rt.alloc);
+        a.store_imm(Size::B64, Mem::base(Reg::RAX, 0), 1);
+        a.store(Size::B64, Mem::base(Reg::RAX, 8), Reg::R12);
+        a.store(Size::B64, Mem::base(Reg::RAX, 16), Reg::R12);
+        let (top, done, plain) = (a.new_label(), a.new_label(), a.new_label());
+        a.mov_ri(Reg::RCX, 0);
+        a.bind(top);
+        a.alu_rr(Alu::Cmp, Size::B64, Reg::RCX, Reg::R12);
+        a.jcc(Cond::Ae, done);
+        a.load(Size::B64, Reg::RDX, Mem::indexed(Reg::RBX, Reg::RCX, 8, 0));
+        a.store(Size::B64, Mem::indexed(Reg::RAX, Reg::RCX, 8, 24), Reg::RDX);
+        a.test_rr(Size::B64, Reg::R13, Reg::R13);
+        a.jcc(Cond::E, plain);
+        emit_dup(a, Reg::RDX);
+        a.bind(plain);
+        a.alu_ri(Alu::Add, Size::B64, Reg::RCX, 1);
+        let again = a.new_label();
+        a.bind(again);
+        a.jmp(top);
+        a.bind(done);
+        a.pop(Reg::R13);
+        a.pop(Reg::R12);
+        a.pop(Reg::RBX);
+        a.ret();
+        a.bind(bad);
+        fail(a);
+    }
 }
 
 /// Raw memory and C strings.

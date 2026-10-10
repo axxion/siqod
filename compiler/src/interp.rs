@@ -575,17 +575,19 @@ impl<'p> Interp<'p> {
                 }
                 (other, ..) => return trap(format!("cannot index-assign into {other:?}")),
             },
-            "slice" => match (&a[0], &a[1]) {
-                (Val::List(xs), Val::Range(lo, hi)) => {
-                    let (lo, hi) = (*lo as usize, (*hi as usize).min(xs.len()));
-                    if lo > hi {
-                        return trap(format!("slice start {lo} is past its end {hi}"));
-                    }
-                    Val::List(Rc::new(xs[lo..hi].to_vec()))
+            "slice" => {
+                let (lo, hi) = (int(&a[1])?, int(&a[2])?);
+                let n = len(&a[0])?;
+                if lo < 0 || lo > hi || hi > n {
+                    return trap(format!("slice {lo}..{hi} out of bounds for length {n}"));
                 }
-                (Val::Str(s), Val::Range(lo, hi)) => Val::Str(Rc::from(s.chars().skip(*lo as usize).take((*hi - *lo).max(0) as usize).collect::<String>())),
-                _ => return trap("unsupported slice"),
-            },
+                let (lo, hi) = (lo as usize, hi as usize);
+                match &a[0] {
+                    Val::List(xs) => Val::List(Rc::new(xs[lo..hi].to_vec())),
+                    Val::Str(s) => Val::Str(Rc::from(s.chars().skip(lo).take(hi - lo).collect::<String>())),
+                    _ => return trap("unsupported slice"),
+                }
+            }
             "List.push" => {
                 let v = a.pop().unwrap();
                 let Val::List(mut xs) = a.swap_remove(0) else { return trap("push on a non-list") };
@@ -634,7 +636,7 @@ impl<'p> Interp<'p> {
                 Ok(v) => opt(Some(v)),
                 Err(_) => opt(None),
             },
-            "List.is_empty" | "Str.is_empty" => Val::Bool(len(&a[0])? == 0),
+            "List.is_empty" => Val::Bool(len(&a[0])? == 0),
             "List.contains" => match &a[0] {
                 Val::List(xs) => Val::Bool(xs.iter().any(|x| cmp_vals(x, &a[1]) == std::cmp::Ordering::Equal)),
                 _ => return trap("contains on a non-list"),
@@ -761,61 +763,43 @@ impl<'p> Interp<'p> {
                 Val::Float(x) => Val::Float(x.sqrt()),
                 v => return trap(format!("sqrt of {v:?}")),
             },
-            "Str.contains" => match (&a[0], &a[1]) {
-                (Val::Str(s), Val::Str(p)) => Val::Bool(s.contains(p.as_ref())),
-                _ => return trap("contains on a non-string"),
-            },
-            "Str.upper" | "Str.lower" | "Str.trim" => {
-                let Val::Str(s) = &a[0] else { return trap("expected a string") };
-                Val::Str(Rc::from(match name {
-                    "Str.upper" => s.to_uppercase(),
-                    "Str.lower" => s.to_lowercase(),
-                    _ => s.trim().to_string(),
-                }))
-            }
-            "Str.split" => {
-                let (s, sep) = (text(&a[0])?, text(&a[1])?);
-                let parts: Vec<&str> = if sep.is_empty() { s.split_whitespace().collect() } else { s.split(sep).collect() };
-                Val::List(Rc::new(parts.into_iter().map(|p| Val::Str(Rc::from(p))).collect()))
-            }
-            "Str.chars" => Val::List(Rc::new(text(&a[0])?.chars().map(Val::Char).collect())),
-            "Str.parse_int" => opt(text(&a[0])?.parse::<i64>().ok().map(|n| Val::Int(n as i128))),
             "Str.parse_float" => {
                 let s = text(&a[0])?;
                 // Decimal notation only: no `inf`, `nan` or hexadecimal.
                 let ok = !s.is_empty() && s.chars().all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '.' | 'e' | 'E'));
                 opt(if ok { s.parse::<f64>().ok().map(Val::Float) } else { None })
             }
-            "Str.starts_with" => Val::Bool(text(&a[0])?.starts_with(text(&a[1])?)),
-            "Str.ends_with" => Val::Bool(text(&a[0])?.ends_with(text(&a[1])?)),
-            "Str.replace" => {
-                let from = text(&a[1])?;
-                if from.is_empty() {
-                    return trap("`replace` needs a non-empty pattern");
-                }
-                Val::Str(Rc::from(text(&a[0])?.replace(from, text(&a[2])?)))
-            }
-            "Str.repeat" => {
-                let n = int(&a[1])?;
-                if n < 0 {
-                    return trap(format!("cannot repeat {n} times"));
-                }
-                Val::Str(Rc::from(text(&a[0])?.repeat(n as usize)))
-            }
-            "Str.find" => {
-                let s = text(&a[0])?;
-                opt(s.find(text(&a[1])?).map(|b| Val::Int(s[..b].chars().count() as i128)))
-            }
-            "Char.is_digit" | "Char.is_alpha" | "Char.is_space" | "Char.code" => {
+            "Char.is_alpha" | "Char.code" => {
                 let Val::Char(c) = a[0] else { return trap("expected a character") };
-                match name {
-                    "Char.is_digit" => Val::Bool(c.is_ascii_digit()),
-                    "Char.is_alpha" => Val::Bool(c.is_alphabetic()),
-                    "Char.is_space" => Val::Bool(c.is_whitespace()),
-                    _ => Val::Int(c as i128),
+                if name == "Char.code" { Val::Int(c as i128) } else { Val::Bool(c.is_alphabetic()) }
+            }
+            "Str.byte_len" => Val::Int(text(&a[0])?.len() as i128),
+            "Str.byte_at" => {
+                let (s, i) = (text(&a[0])?, int(&a[1])?);
+                match usize::try_from(i).ok().and_then(|i| s.as_bytes().get(i)) {
+                    Some(b) => Val::Int(*b as i128),
+                    None => return Err(oob(i, s.len())),
                 }
             }
-            "Char.from_code" => opt(u32::try_from(int(&a[0])?).ok().and_then(char::from_u32).map(Val::Char)),
+            "Str.byte_slice" => {
+                let (s, lo, hi) = (text(&a[0])?, int(&a[1])?, int(&a[2])?);
+                match usize::try_from(lo).ok().zip(usize::try_from(hi).ok()).and_then(|(lo, hi)| s.get(lo..hi)) {
+                    Some(part) => Val::Str(Rc::from(part)),
+                    None => return trap(format!("byte range {lo}..{hi} is not within `{s}` at character boundaries")),
+                }
+            }
+            "Str.join_all" => {
+                let Val::List(xs) = &a[0] else { return trap("expected a list") };
+                let mut out = String::new();
+                for x in xs.iter() {
+                    out.push_str(text(x)?);
+                }
+                Val::Str(Rc::from(out))
+            }
+            "Char.from_code_unchecked" => match u32::try_from(int(&a[0])?).ok().and_then(char::from_u32) {
+                Some(c) => Val::Char(c),
+                None => return trap("invalid character code"),
+            },
             "List.join" => {
                 let Val::List(xs) = &a[0] else { return trap("join on a non-list") };
                 let elem = match self.cx.get(tys[0]) {

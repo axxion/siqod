@@ -954,10 +954,27 @@ impl<'l, 'a> FnLower<'l, 'a> {
                     return self.emit(Inst::Call(fid, vec![bv, iv]), t);
                 }
                 let bv = self.expr(base);
+                // `x[a..b]`: bounds directly, no range value; open ends are 0 and the length.
+                if let Some(ExprKind::Range { lo, hi, inclusive }) = args.first().map(|a| &a.kind) {
+                    let int = self.l.cx.common.int;
+                    let lo = match lo {
+                        Some(e) => self.expr(e),
+                        None => self.emit(Inst::Const(Const::Int(0)), int),
+                    };
+                    let hi = match hi {
+                        Some(e) if *inclusive => {
+                            let h = self.expr(e);
+                            let one = self.emit(Inst::Const(Const::Int(1)), int);
+                            self.emit(Inst::Bin(sir::BinOp::Add, h, one), int)
+                        }
+                        Some(e) => self.expr(e),
+                        None => self.emit(Inst::Builtin("len".into(), vec![bv]), int),
+                    };
+                    return self.emit(Inst::Builtin("slice".into(), vec![bv, lo, hi]), t);
+                }
                 let mut vs = vec![bv];
                 vs.extend(args.iter().map(|a| self.expr(a)));
-                let name = if matches!(args.first().map(|a| &a.kind), Some(ExprKind::Range { .. })) { "slice" } else { "index" };
-                self.emit(Inst::Builtin(name.into(), vs), t)
+                self.emit(Inst::Builtin("index".into(), vs), t)
             }
             ExprKind::Field { base, name } => self.field(base, name, t),
             ExprKind::TupleField { base, index } => {

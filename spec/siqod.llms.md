@@ -296,7 +296,7 @@ Res[T,E]: unwrap()  expect(why)  unwrap_or(x)  is_ok()  is_err()  ok() -> Opt[T]
 numbers:  x.to[T]()
 ```
 
-`split("")` splits on runs of whitespace. `sort` orders ascending. `Map` and `Set` iterate in key order.
+`split("")` splits on runs of whitespace; `trim`, `upper`, `lower` act on ASCII. Slices `s[a..b]`, `xs[a..b]` count characters and elements and panic when out of bounds. `sort` orders ascending. `Map` and `Set` iterate in key order.
 Mutating methods (`push`, `sort`, `insert`, ...) need a `var`.
 
 | Module | Members |

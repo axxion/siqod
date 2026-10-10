@@ -181,3 +181,14 @@ fn numeric_conversions() {
         assert_eq!(code == 0, ok, "{body}: {err}");
     }
 }
+
+/// String methods (Siqod over native primitives) and slices.
+#[test]
+fn strings_natively() {
+    assert_eq!(same("strings", "use std.io\npub fn main() !io {\n    let words = \"  the quick  brown fox \".split(\"\")\n    let csv = \"a,b,,c\".split(\",\")\n    io.print(\"{words.len()} {csv.len()} {csv[3]} {\"42\".parse_int().unwrap_or(0) + 1} {\"x1\".parse_int().is_none()} {\"-9223372036854775808\".parse_int().unwrap_or(0)}\")\n    io.print(\"{\"héllo\".chars().len()} {\"abc\".find(\"c\").unwrap_or(-1)} {\"héllo\"[1..3]} {\"aXbX\".replace(\"X\", \"--\")} {\"ab\".repeat(3)}\")\n    io.print(\"{\"prefix\".starts_with(\"pre\")} {\"prefix\".ends_with(\"fix\")} {'7'.is_digit()} {'A'.code()} {\"  pad \".trim()}| {\"MiXed\".upper()} {\"MiXed\".lower()} {Char.from_code(98).unwrap_or('?')}\")\n}\n"), "4 4 c 43 true -9223372036854775808\n5 2 \u{e9}l a--b-- ababab\ntrue true true 65 pad| MIXED mixed b\n");
+    for (body, ok) in [("\"abc\"[1..4]", false), ("\"abc\"[2..1]", false), ("[1, 2, 3][1..3].len()", true), ("[1, 2][0..3].len()", false)] {
+        let src = format!("pub fn main() {{\n    let _x = {body}\n}}\n");
+        let (code, _, err) = run("slice_bounds", Box::leak(src.into_boxed_str()));
+        assert_eq!(code == 0, ok, "{body}: {err}");
+    }
+}

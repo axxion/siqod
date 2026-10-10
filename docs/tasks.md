@@ -41,7 +41,9 @@ Work proceeds top to bottom. A task is done when it is implemented, covered by t
 - [x] 1.15d Benchmark tasks 61-80
 - [x] 1.15e Benchmark tasks 81-100
 - [?] 1.15f Run the benchmark with language models: which models and API access? (Decided after the task set reaches 100.)
-- [ ] 1.10d Native parity: string, character and list helpers, `show` for floats, `List.sort` and closures over lists in native code
+- [x] 1.10d-1 Native parity: slices, string methods (written in Siqod over a few native primitives)
+- [ ] 1.10d-2 Native parity: list methods (`map`, `filter`, `sort`, `join`, ...)
+- [ ] 1.10d-3 Native parity: `show` for floats; every benchmark reference runs natively with the interpreter's output
 - [ ] 1.10e `std.time`: clocks and durations
 - [ ] 1.10f `std.json`: parsing and printing, `@derive(Json)`
 - [ ] 1.14e A real C library: SQLite through `extern "c"`
@@ -94,3 +96,4 @@ Work proceeds top to bottom. A task is done when it is implemented, covered by t
 - **1.15c** Tasks 41-60: matrices in text, ISBN and Luhn checks, base conversion, frequency, running sums, pair counting, rotation, chunking, zipping, interleaving, prime counting, perfect and Armstrong numbers. All 60 references pass (93 tokens per task).
 - **1.15d** Tasks 61-80: an RPN evaluator, an account and an inventory, unit conversion, shapes, grades, coin change, clock and calendar arithmetic, tic-tac-toe, nesting depth, case conversion, number words, look-and-say, prime factors, LCM, triangles, a queue. Writing the references found two language gaps, now fixed: assignments as match arms (`Deposit(n) => balance += n`), and explicit method generics leaking into methods of the receiver chain. All 80 references pass (105 tokens per task).
 - **1.15e** Tasks 81-100: binary search, inversions, maximum subarray, common prefix, edit distance, longest increasing subsequence, knapsack, coin change, grid paths, islands, shortest paths, topological order, cycle detection, Catalan numbers, n-queens, permutations, subset sum, word break, matrix product, Sudoku validation. All 100 references pass (119 tokens per task). Built-in names (`ok`, `none`, ...) as variables are now listed among common mistakes; the reference test also keeps the spec under 16k characters.
+- **1.10d-1** Slices lower to `slice(x, lo, hi)` without range values and panic out of bounds (the interpreter used to clamp). String methods (`chars`, `split`, `parse_int`, `find`, `contains`, `starts_with`, `ends_with`, `replace`, `repeat`, `trim`, `upper`, `lower`) and `Char.is_digit`, `is_space`, `from_code` are now Siqod over native primitives `byte_len`, `byte_at`, `byte_slice`, `Str.join_all` and `Char.from_code_unchecked`, so the interpreter and native code run the same code; whitespace and case are ASCII. Native helpers slice strings by code point and lists with new references. Remaining native gaps in the benchmark references are list methods.
