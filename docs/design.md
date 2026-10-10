@@ -223,6 +223,7 @@ Goals: memory safety, no garbage collector, no lifetime annotations, performance
 
    The mode is repeated at the call site, so a single line shows what it changes.
 5. **Exclusivity.** A value lent as `mut` cannot be accessed through any other path for the duration of the call (`f(mut a, a)` is rejected). Because references are never stored, the check is local.
+6. **Moves.** Only locals and `own` parameters can be moved. A moved local cannot be used again on any path until it is reassigned; a move inside a loop is caught on the next iteration. Parameters taken by borrow or `mut` belong to the caller and must be copied (`own x.clone()`). `own` applied to a field or a temporary passes a copy. A closure never moves a variable it captures.
 
 **Explicit sharing** when a design needs it:
 

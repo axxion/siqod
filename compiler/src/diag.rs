@@ -205,6 +205,11 @@ pub const CODES: &[(&str, &str)] = &[
     ("E0441", "`asm` and foreign (`extern`) calls must be written inside an `unsafe { }` block."),
     ("E0442", "Contracts (`requires`, `ensures`, `invariant`) and constant initializers must be pure: they cannot perform effects."),
     ("W0006", "A declared effect is never performed. Remove it so the signature stays exact."),
+    ("E0450", "A local is used after `own` moved it. The fix passes a copy instead: `own x.clone()`."),
+    ("E0451", "A `mut` argument must be a mutable place: a `var`, a `mut` parameter, a field of one, or `self` in a `mut self` method."),
+    ("E0452", "Exclusivity: within one call, a place passed `mut` or `own` (or a `mut self` receiver) cannot overlap any other place argument."),
+    ("E0453", "A parameter taken by borrow or `mut` belongs to the caller and cannot be moved. Move a copy, or declare the parameter `own`."),
+    ("E0454", "A closure cannot move a variable it captures. Move a copy with `.clone()`."),
     ("W0001", "Unused binding. Remove it, or prefix it with `_` to mark it as intentionally unused."),
     ("E0112", "A closure with an explicit return type must have a block body: `|x: Int| -> Int { x + 1 }`."),
 ];

@@ -71,6 +71,7 @@ fn check(args: &[String]) -> ExitCode {
             let mut cx = siqod::tyctx::collect(&module, &mut diags);
             let tr = siqod::typeck::check(&module, &res, &mut cx, &mut diags);
             siqod::effects::check(&module, &res, &cx, &tr, &mut diags);
+            siqod::ownership::check(&module, &res, &cx, &tr, &mut diags);
         }
         diags.sort_by_key(|d| d.span.lo);
         failed |= diag::has_errors(&diags);

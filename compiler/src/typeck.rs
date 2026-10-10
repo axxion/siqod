@@ -41,6 +41,8 @@ pub enum TryConv {
 }
 
 pub struct TypeckResult {
+    /// `self` mode of each resolved method, keyed by the callee (`recv.method`) span.
+    pub self_modes: HashMap<(u32, u32), ParamMode>,
     /// Error conversion performed by each `?`, keyed by the `?` expression span.
     pub try_convs: HashMap<(u32, u32), TryConv>,
     /// Type of every expression, keyed by its span.
@@ -99,6 +101,7 @@ pub struct Checker<'a> {
     method_modes: HashMap<(u32, u32), Vec<ParamMode>>,
     pending: Vec<Pending>,
     try_convs: HashMap<(u32, u32), TryConv>,
+    self_modes: HashMap<(u32, u32), ParamMode>,
     fn_decls: HashMap<&'a str, &'a FnDecl>,
     struct_decls: HashMap<&'a str, &'a StructDecl>,
 }
@@ -117,6 +120,7 @@ pub fn check(module: &Module, res: &Resolution, cx: &mut TyCtx, diags: &mut Vec<
         method_modes: HashMap::new(),
         pending: vec![],
         try_convs: HashMap::new(),
+        self_modes: HashMap::new(),
         fn_decls: module
             .items
             .iter()
@@ -568,7 +572,7 @@ impl<'a> Checker<'a> {
             let t = self.locals[i].unwrap_or(self.cx.common.error);
             local_types.push(self.zonk(t));
         }
-        TypeckResult { expr_types: self.expr_types, local_types, try_convs: self.try_convs }
+        TypeckResult { expr_types: self.expr_types, local_types, try_convs: self.try_convs, self_modes: self.self_modes }
     }
 
     // ------------------------------------------------------------ helpers
@@ -2089,6 +2093,9 @@ impl<'a> Checker<'a> {
         let params = hit.sig.params.iter().map(|p| self.cx.subst(p.ty, &map)).collect();
         let ret = self.cx.subst(hit.sig.ret, &map);
         self.method_modes.insert((e.span.lo, e.span.hi), hit.sig.params.iter().map(|p| p.mode).collect());
+        if let Some(m) = hit.sig.self_mode {
+            self.self_modes.insert((e.span.lo, e.span.hi), m);
+        }
         let effects = concrete_effects(&hit.sig);
         self.cx.intern(Ty::Fn { params, ret, effects })
     }

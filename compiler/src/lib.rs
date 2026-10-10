@@ -7,6 +7,7 @@ pub mod effects;
 pub mod exhaust;
 pub mod json;
 pub mod lexer;
+pub mod ownership;
 pub mod parser;
 pub mod resolve;
 pub mod source;

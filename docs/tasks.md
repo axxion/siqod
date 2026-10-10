@@ -14,7 +14,7 @@ Work proceeds top to bottom. A task is done when it is implemented, covered by t
 - [x] 1.4d Exhaustiveness and reachability of patterns
 - [x] 1.5 `Opt` / `Res` / `?` conversions; `requires` / `ensures` / `invariant` checks
 - [x] 1.6 Effect checking, inference and polymorphism; contracts must be pure
-- [ ] 1.9a Ownership checks: `mut` / `own` arguments, exclusivity, use after move
+- [x] 1.9a Ownership checks: `mut` / `own` arguments, exclusivity, use after move
 - [ ] 1.7a SIR design (SSA) and lowering from the AST
 - [ ] 1.7b SIR interpreter (`comptime`, tests); `siq test` runs
 - [ ] 1.8a x86-64 instruction encoder
@@ -40,3 +40,4 @@ Work proceeds top to bottom. A task is done when it is implemented, covered by t
 - **1.4d** `exhaust.rs`: Maranget usefulness with witnesses. Non-exhaustive matches list the missing patterns and insert arms; unreachable arms; `_` covering few variants; refutable `let` / `for`.
 - **1.5** `?` rules (enclosing return type, no `Opt`/`Res` mixing), automatic error wrapping into a unique holding variant or through `From`, recorded per `?` for lowering. Discarded `Res` is an error with a `?` or `let _ =` fix. `consteval.rs` checks contracts against literal arguments, struct literals and constants at compile time.
 - **1.6** `effects.rs`: declared effects enforced at the first offending call with an insert-the-effect fix; private functions inferred to a fixpoint; effect parameters for higher-order functions; pure contracts and constants; `unsafe { }` required for `asm` and foreign calls; `with` handlers discharge effects; unused declared effects warn. Until the standard library has signatures, calls through `std.fs`, `std.net`, ... imply that effect.
+- **1.9a** `ownership.rs`: flow-sensitive use-after-move (branches merge, diverging branches excluded, loops checked for a second iteration), no moving borrowed parameters or closure captures, `mut` arguments must be mutable places, exclusivity of overlapping place arguments including `mut self` receivers. Fixes insert `.clone()`.
