@@ -773,6 +773,58 @@ impl<'p> Interp<'p> {
                     _ => s.trim().to_string(),
                 }))
             }
+            "Str.split" => {
+                let (s, sep) = (text(&a[0])?, text(&a[1])?);
+                let parts: Vec<&str> = if sep.is_empty() { s.split_whitespace().collect() } else { s.split(sep).collect() };
+                Val::List(Rc::new(parts.into_iter().map(|p| Val::Str(Rc::from(p))).collect()))
+            }
+            "Str.chars" => Val::List(Rc::new(text(&a[0])?.chars().map(Val::Char).collect())),
+            "Str.parse_int" => opt(text(&a[0])?.parse::<i64>().ok().map(|n| Val::Int(n as i128))),
+            "Str.parse_float" => {
+                let s = text(&a[0])?;
+                // Decimal notation only: no `inf`, `nan` or hexadecimal.
+                let ok = !s.is_empty() && s.chars().all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '.' | 'e' | 'E'));
+                opt(if ok { s.parse::<f64>().ok().map(Val::Float) } else { None })
+            }
+            "Str.starts_with" => Val::Bool(text(&a[0])?.starts_with(text(&a[1])?)),
+            "Str.ends_with" => Val::Bool(text(&a[0])?.ends_with(text(&a[1])?)),
+            "Str.replace" => {
+                let from = text(&a[1])?;
+                if from.is_empty() {
+                    return trap("`replace` needs a non-empty pattern");
+                }
+                Val::Str(Rc::from(text(&a[0])?.replace(from, text(&a[2])?)))
+            }
+            "Str.repeat" => {
+                let n = int(&a[1])?;
+                if n < 0 {
+                    return trap(format!("cannot repeat {n} times"));
+                }
+                Val::Str(Rc::from(text(&a[0])?.repeat(n as usize)))
+            }
+            "Str.find" => {
+                let s = text(&a[0])?;
+                opt(s.find(text(&a[1])?).map(|b| Val::Int(s[..b].chars().count() as i128)))
+            }
+            "Char.is_digit" | "Char.is_alpha" | "Char.is_space" | "Char.code" => {
+                let Val::Char(c) = a[0] else { return trap("expected a character") };
+                match name {
+                    "Char.is_digit" => Val::Bool(c.is_ascii_digit()),
+                    "Char.is_alpha" => Val::Bool(c.is_alphabetic()),
+                    "Char.is_space" => Val::Bool(c.is_whitespace()),
+                    _ => Val::Int(c as i128),
+                }
+            }
+            "Char.from_code" => opt(u32::try_from(int(&a[0])?).ok().and_then(char::from_u32).map(Val::Char)),
+            "List.join" => {
+                let Val::List(xs) = &a[0] else { return trap("join on a non-list") };
+                let elem = match self.cx.get(tys[0]) {
+                    Ty::Builtin(_, args) => args[0],
+                    _ => tys[0],
+                };
+                let parts: Vec<String> = xs.iter().map(|x| self.show(x, elem)).collect();
+                Val::Str(Rc::from(parts.join(text(&a[1])?)))
+            }
             _ => return trap(format!("`{name}` is not available yet")),
         })
     }

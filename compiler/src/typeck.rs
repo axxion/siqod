@@ -1760,13 +1760,14 @@ impl<'a> Checker<'a> {
         // Associated function of a built-in type: `Ptr.null()`, `Str.from_c(p)`.
         if let ExprKind::Ident(bn) = &base.kind
             && matches!(self.res.uses.get(&base.span.lo), Some(Def::Builtin))
-            && (bn == "Str" || Builtin::ALL.iter().any(|(n, _, _)| n == bn))
+            && (bn == "Str" || bn == "Char" || Builtin::ALL.iter().any(|(n, _, _)| n == bn))
         {
             let t = match Builtin::ALL.iter().find(|(n, _, _)| n == bn) {
                 Some(&(_, b, arity)) => {
                     let args = (0..arity).map(|_| self.fresh()).collect();
                     self.cx.intern(Ty::Builtin(b, args))
                 }
+                None if bn == "Char" => c.char,
                 None => c.str,
             };
             self.record(base, t);
