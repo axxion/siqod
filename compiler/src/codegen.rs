@@ -13,8 +13,23 @@
 //!
 //! Calling convention: System V AMD64 for Siqod-to-Siqod calls (integer
 //! arguments in rdi, rsi, rdx, rcx, r8, r9; floats in xmm0-7; result in
-//! rax/xmm0). Aggregates arrive with the memory model; functions using them are
-//! reported as unsupported for now.
+//! rax/xmm0).
+//!
+//! Heap values are pointers to reference-counted objects (layouts below).
+//! Each type gets a generated drop function; closures are called through a
+//! trampoline that loads their captures. A negative count marks an immortal
+//! (static) object, which `dup` and `drop` leave alone.
+//!
+//! | value          | layout                                        |
+//! |----------------|-----------------------------------------------|
+//! | struct, tuple  | `[rc][field 0][field 1]...`                   |
+//! | enum           | `[rc][tag][fields of the variant]...`         |
+//! | closure        | `[rc][trampoline][capture drop][captures]...` |
+//! | list           | `[rc][len][cap][elements]...`                 |
+//! | string         | `[rc][len][UTF-8 bytes]`                      |
+//!
+//! Enums without payloads are plain tags; payload-less variants of other
+//! enums are static objects.
 
 use std::collections::HashMap;
 
@@ -108,7 +123,7 @@ const FSCRATCH: Xmm = Xmm(15);
 
 /// Compile every function of the program that the native backend supports.
 /// Unsupported functions (and functions calling them) are listed in the error.
-pub fn compile(prog: &Program, cx: &TyCtx, target: Target, opts: crate::runtime::RuntimeOptions) -> Result<Native, Vec<String>> {
+pub fn compile(prog: &Program, cx: &mut TyCtx, target: Target, opts: crate::runtime::RuntimeOptions) -> Result<Native, Vec<String>> {
     let mut asm = Asm::new();
     let mut labels = HashMap::new();
     for i in 0..prog.funcs.len() {
@@ -121,6 +136,7 @@ pub fn compile(prog: &Program, cx: &TyCtx, target: Target, opts: crate::runtime:
         }
     };
     let mut strings = Strings::default();
+    let mut heap = HeapCtx::new(&mut asm);
     let mut errs = vec![];
     let mut traps = vec![];
     // Executables contain what `main` reaches; tests compile everything they can.
@@ -129,7 +145,8 @@ pub fn compile(prog: &Program, cx: &TyCtx, target: Target, opts: crate::runtime:
         (_, Some(m)) => reachable(prog, m),
         (_, None) => return Err(vec!["the program has no `fn main`".into()]),
     };
-    for i in needed {
+    let layouts = Layouts::build(prog, &needed, cx);
+    for &i in &needed {
         let f = &prog.funcs[i];
         if let Err(e) = check_supported(f, cx, rt.is_some()) {
             errs.push(format!("{}: {e}", f.name));
@@ -137,11 +154,15 @@ pub fn compile(prog: &Program, cx: &TyCtx, target: Target, opts: crate::runtime:
         }
         asm.align(16, 0xCC);
         asm.bind(labels[&FuncId(i as u32)]);
-        let mut g = FnGen::new(f, cx, &mut asm, &labels, &mut traps, rt, &mut strings);
+        let mut g = FnGen::new(f, cx, &mut asm, &labels, &mut traps, rt, &mut strings, &mut heap, &layouts);
         g.emit_function();
     }
     if !errs.is_empty() {
         return Err(errs);
+    }
+    if let Some(rt) = rt {
+        heap.emit(&mut asm, prog, cx, rt, &labels, &mut strings).map_err(|e| vec![e])?;
+        crate::runtime::emit_helpers(&mut asm, rt, heap.helpers);
     }
     let entry = match (target, rt) {
         (Target::Windows, Some(rt)) => Some(crate::runtime::emit_windows(&mut asm, labels[&prog.main.unwrap()], rt, &mut strings, opts)),
@@ -175,8 +196,9 @@ fn class_of(cx: &TyCtx, t: TyId) -> Option<Class> {
     Some(match cx.get(t) {
         Ty::Int(i) => Class::Int(*i),
         Ty::Bool | Ty::Unit | Ty::Never => Class::Int(IntTy::U8),
-        // Strings are pointers to `[rc | len | bytes]` objects.
-        Ty::Str => Class::Int(IntTy::U64),
+        // Heap values (and payload-less enums, which are tags) are 64-bit words.
+        Ty::Str | Ty::Adt(..) | Ty::Tuple(_) | Ty::Fn { .. } => Class::Int(IntTy::U64),
+        Ty::Builtin(crate::types::Builtin::List, _) => Class::Int(IntTy::U64),
         Ty::Char => Class::Int(IntTy::U32),
         Ty::Float(_) => Class::Float,
         _ => return None,
@@ -185,8 +207,8 @@ fn class_of(cx: &TyCtx, t: TyId) -> Option<Class> {
 
 fn check_supported(f: &Func, cx: &TyCtx, runtime: bool) -> Result<(), String> {
     let show = |t: TyId| cx.show(t);
-    if !f.mut_params.is_empty() {
-        return Err("`mut` parameters need the memory model".into());
+    if !f.mut_params.is_empty() && !runtime {
+        return Err("`mut` parameters need the runtime".into());
     }
     for t in f.params.iter().chain(std::iter::once(&f.ret)) {
         if class_of(cx, *t).is_none() {
@@ -204,9 +226,20 @@ fn check_supported(f: &Func, cx: &TyCtx, runtime: bool) -> Result<(), String> {
         if let ValueDef::Inst(i) = &v.def {
             match i {
                 Inst::Const(_) | Inst::Bin(..) | Inst::Un(..) | Inst::Call(..) => {}
-                Inst::Builtin(n, _) if n == "io.print" && runtime => {}
-                // Only strings are heap values here; non-literal strings arrive with the allocator.
-                Inst::Dup(_) | Inst::Drop(_) => {}
+                Inst::Struct(..)
+                | Inst::Tuple(_)
+                | Inst::TupleGet(..)
+                | Inst::Field(..)
+                | Inst::SetField(..)
+                | Inst::Variant(..)
+                | Inst::Tag(_)
+                | Inst::VariantField(..)
+                | Inst::Closure(..)
+                | Inst::CallIndirect(..)
+                | Inst::Dup(_)
+                | Inst::Drop(_)
+                    if runtime => {}
+                Inst::Builtin(n, args) if runtime && builtin_supported(n, args, f, cx) => {}
                 other => return Err(format!("`{}` is not supported natively yet", inst_name(other))),
             }
         }
@@ -249,7 +282,9 @@ fn intervals(f: &Func, cx: &TyCtx, order: &[BlockId]) -> (Vec<Interval>, Vec<u32
         for &v in &blk.insts {
             def_pos[v.0 as usize] = p;
             // Runtime and foreign calls clobber caller-saved registers too.
-            if let ValueDef::Inst(Inst::Call(..) | Inst::CallIndirect(..) | Inst::CallExtern(..) | Inst::Builtin(..)) = f.values[v.0 as usize].def {
+            if let ValueDef::Inst(i) = &f.values[v.0 as usize].def
+                && inst_kind(i, f, cx) != Kind::Pure
+            {
                 calls.push(p);
             }
             p += 2;
@@ -266,8 +301,10 @@ fn intervals(f: &Func, cx: &TyCtx, order: &[BlockId]) -> (Vec<Interval>, Vec<u32
         kill.extend(blk.params.iter().map(|v| v.0));
         for &v in &blk.insts {
             if let ValueDef::Inst(i) = &f.values[v.0 as usize].def {
+                // Operands read after an internal call must survive it.
+                let after = u32::from(inst_kind(i, f, cx) == Kind::CallInside);
                 for u in i.uses() {
-                    uses[u.0 as usize].push(def_pos[v.0 as usize]);
+                    uses[u.0 as usize].push(def_pos[v.0 as usize] + after);
                     if !kill.contains(&u.0) {
                         gen_.push(u.0);
                     }
@@ -431,6 +468,10 @@ struct FnGen<'a> {
     traps: &'a mut Vec<(usize, String)>,
     rt: Option<Runtime>,
     strings: &'a mut Strings,
+    heap: &'a mut HeapCtx,
+    layouts: &'a Layouts,
+    /// First of the frame slots that hold `concat` part pointers.
+    concat_base: u32,
     loc: Vec<Loc>,
     saved: Vec<Reg>,
     blocks: HashMap<BlockId, Label>,
@@ -440,17 +481,38 @@ struct FnGen<'a> {
 }
 
 impl<'a> FnGen<'a> {
-    fn new(f: &'a Func, cx: &'a TyCtx, a: &'a mut Asm, funcs: &'a HashMap<FuncId, Label>, traps: &'a mut Vec<(usize, String)>, rt: Option<Runtime>, strings: &'a mut Strings) -> Self {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        f: &'a Func,
+        cx: &'a TyCtx,
+        a: &'a mut Asm,
+        funcs: &'a HashMap<FuncId, Label>,
+        traps: &'a mut Vec<(usize, String)>,
+        rt: Option<Runtime>,
+        strings: &'a mut Strings,
+        heap: &'a mut HeapCtx,
+        layouts: &'a Layouts,
+    ) -> Self {
         let order = f.rpo();
         let (ivs, _) = intervals(f, cx, &order);
         let (loc, saved, slots) = allocate(&ivs, f.values.len());
+        // Frame slots for the part pointers of the widest `concat`.
+        let concat_parts = f
+            .values
+            .iter()
+            .filter_map(|v| match &v.def {
+                ValueDef::Inst(Inst::Builtin(n, args)) if n == "concat" => Some(args.len() as u32),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
         let mut blocks = HashMap::new();
         for &b in &order {
             blocks.insert(b, a.new_label());
         }
         let epilogue = a.new_label();
-        let mut g = FnGen { f, cx, a, funcs, traps, rt, strings, loc, saved, blocks, epilogue, order, frame: 0 };
-        g.prologue(slots);
+        let mut g = FnGen { f, cx, a, funcs, traps, rt, strings, heap, layouts, concat_base: slots, loc, saved, blocks, epilogue, order, frame: 0 };
+        g.prologue(slots + concat_parts);
         g
     }
 
@@ -812,31 +874,13 @@ impl<'a> FnGen<'a> {
                     Class::Int(_) => self.store(v, Reg::RAX),
                 }
             }
-            Inst::Dup(x) | Inst::Drop(x) => {
-                // Immortal objects (static literals) have a negative count and are skipped.
-                let dup = matches!(inst, Inst::Dup(_));
-                let skip = self.a.new_label();
-                self.load(Reg::RAX, x);
-                self.a.load(Size::B64, SCRATCH, Mem::base(Reg::RAX, 0));
-                self.a.test_rr(Size::B64, SCRATCH, SCRATCH);
-                self.a.jcc(Cond::S, skip);
-                self.a.alu_ri(if dup { Alu::Add } else { Alu::Sub }, Size::B64, SCRATCH, 1);
-                self.a.store(Size::B64, Mem::base(Reg::RAX, 0), SCRATCH);
-                if !dup {
-                    // Freeing needs the allocator (1.9b-2); no counted strings exist before it.
-                    self.a.jcc(Cond::Ne, skip);
-                    self.trap("internal error: free is not available yet");
-                }
-                self.a.bind(skip);
-            }
             Inst::Builtin(name, args) if name == "io.print" => {
                 let rt = self.rt.expect("checked by check_supported");
-                self.load(Reg::RDI, args[0]);
-                self.a.call(rt.print);
+                self.call_rt(rt.print, &args, None);
                 self.a.mov_ri(Reg::RAX, 0);
                 self.store(v, Reg::RAX);
             }
-            _ => unreachable!("rejected by check_supported"),
+            other => self.heap_inst(v, other),
         }
     }
 
@@ -1030,8 +1074,8 @@ mod tests {
     fn build(src: &str) -> Built {
         let file = SourceFile::new("t.sq", src);
         let mut diags = vec![];
-        let (prog, cx) = crate::driver::build(&file, &mut diags, crate::lower::Options::default()).unwrap_or_else(|| panic!("{}", crate::diag::render_human(&diags, &file)));
-        let native = compile(&prog, &cx, Target::Jit, Default::default()).unwrap_or_else(|e| panic!("{}", e.join("\n")));
+        let (prog, mut cx) = crate::driver::build(&file, &mut diags, crate::lower::Options::default()).unwrap_or_else(|| panic!("{}", crate::diag::render_human(&diags, &file)));
+        let native = compile(&prog, &mut cx, Target::Jit, Default::default()).unwrap_or_else(|e| panic!("{}", e.join("\n")));
         let base = crate::jit::alloc(&native.asm.code);
         let mut offsets = HashMap::new();
         for (id, l) in &native.funcs {
@@ -1124,8 +1168,630 @@ mod tests {
     fn unsupported_functions_are_reported() {
         let file = SourceFile::new("t.sq", "fn s() -> List[Int] {\n    [1]\n}\n");
         let mut d = vec![];
-        let (prog, cx) = crate::driver::build(&file, &mut d, crate::lower::Options::default()).unwrap();
-        let e = compile(&prog, &cx, Target::Jit, Default::default()).err().unwrap();
-        assert!(e[0].contains("memory model"), "{e:?}");
+        let (prog, mut cx) = crate::driver::build(&file, &mut d, crate::lower::Options::default()).unwrap();
+        let e = compile(&prog, &mut cx, Target::Jit, Default::default()).err().unwrap();
+        assert!(e[0].contains("not supported natively"), "{e:?}");
+    }
+}
+
+// ------------------------------------------------------------ heap values
+
+/// How an instruction interacts with calls, for register allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    /// No call.
+    Pure,
+    /// Reads its operands, then calls.
+    CallArgs,
+    /// Calls (e.g. to allocate), then reads its operands.
+    CallInside,
+}
+
+fn inst_kind(i: &Inst, f: &Func, cx: &TyCtx) -> Kind {
+    match i {
+        Inst::Call(..) | Inst::CallIndirect(..) | Inst::CallExtern(..) | Inst::Drop(_) => Kind::CallArgs,
+        Inst::Struct(..) | Inst::Tuple(_) | Inst::Closure(..) | Inst::SetField(..) => Kind::CallInside,
+        Inst::Variant(_, _, xs) if !xs.is_empty() => Kind::CallInside,
+        Inst::Builtin(n, args) => match n.as_str() {
+            "list" => Kind::CallInside,
+            "len" | "List.len" | "List.is_empty" | "Str.len" | "index" => Kind::Pure,
+            "show" if args.first().is_some_and(|a| matches!(cx.get(f.ty(*a)), Ty::Bool)) => Kind::Pure,
+            _ => Kind::CallArgs,
+        },
+        _ => Kind::Pure,
+    }
+}
+
+fn is_list(cx: &TyCtx, t: TyId) -> bool {
+    matches!(cx.get(t), Ty::Builtin(crate::types::Builtin::List, _))
+}
+
+/// Library operations the native backend implements.
+fn builtin_supported(name: &str, args: &[Value], f: &Func, cx: &TyCtx) -> bool {
+    let ty = |i: usize| args.get(i).map(|a| f.ty(*a));
+    match name {
+        "io.print" | "list" | "concat" => true,
+        "len" | "List.len" | "List.is_empty" | "List.push" => ty(0).is_some_and(|t| is_list(cx, t)),
+        "Str.len" => ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Str)),
+        "index" => ty(0).is_some_and(|t| is_list(cx, t)) && ty(1).is_some_and(|t| matches!(cx.get(t), Ty::Int(_))),
+        "show" => ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Int(_) | Ty::Bool | Ty::Char)),
+        "eq" => ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Str)) && ty(1).is_some_and(|t| matches!(cx.get(t), Ty::Str)),
+        _ => false,
+    }
+}
+
+/// Field types of a struct or tuple, with generic parameters substituted.
+fn field_types(cx: &mut TyCtx, t: TyId) -> Vec<TyId> {
+    match cx.get(t).clone() {
+        Ty::Tuple(ts) => ts,
+        Ty::Adt(id, args) => {
+            let def = cx.adt(id).clone();
+            let map: HashMap<String, TyId> = def.generics.iter().cloned().zip(args).collect();
+            match &def.kind {
+                crate::types::AdtKind::Struct(fs) => fs.iter().map(|f| cx.subst(f.ty, &map)).collect(),
+                crate::types::AdtKind::Enum(_) => vec![],
+            }
+        }
+        _ => vec![],
+    }
+}
+
+/// Field types of every variant of an enum, with generic parameters substituted.
+fn variant_types(cx: &mut TyCtx, t: TyId) -> Vec<Vec<TyId>> {
+    let Ty::Adt(id, args) = cx.get(t).clone() else { return vec![] };
+    let def = cx.adt(id).clone();
+    let map: HashMap<String, TyId> = def.generics.iter().cloned().zip(args).collect();
+    match &def.kind {
+        crate::types::AdtKind::Enum(vs) => vs.iter().map(|v| v.fields.iter().map(|f| cx.subst(f.ty, &map)).collect()).collect(),
+        crate::types::AdtKind::Struct(_) => vec![],
+    }
+}
+
+/// Field types of the structs and tuples used by the compiled functions.
+pub struct Layouts {
+    fields: HashMap<TyId, Vec<TyId>>,
+}
+
+impl Layouts {
+    fn build(prog: &Program, needed: &[usize], cx: &mut TyCtx) -> Layouts {
+        let mut fields = HashMap::new();
+        for &i in needed {
+            for v in &prog.funcs[i].values {
+                if !fields.contains_key(&v.ty) && matches!(cx.get(v.ty), Ty::Tuple(_) | Ty::Adt(..)) {
+                    let fs = field_types(cx, v.ty);
+                    fields.insert(v.ty, fs);
+                }
+            }
+        }
+        Layouts { fields }
+    }
+}
+
+/// Argument locations for a parameter list (None if it needs the stack).
+fn classify(cx: &TyCtx, tys: &[TyId]) -> Option<Vec<Loc>> {
+    let (mut ni, mut nf) = (0, 0);
+    let mut out = vec![];
+    for t in tys {
+        if class_of(cx, *t) == Some(Class::Float) {
+            if nf == 8 {
+                return None;
+            }
+            out.push(Loc::Xmm(Xmm(nf)));
+            nf += 1;
+        } else {
+            if ni == 6 {
+                return None;
+            }
+            out.push(Loc::Reg(INT_ARGS[ni as usize]));
+            ni += 1;
+        }
+    }
+    Some(out)
+}
+
+/// Generated code shared between functions: drop functions, closure
+/// trampolines and static payload-less variants.
+pub struct HeapCtx {
+    pub helpers: crate::runtime::Helpers,
+    drops: HashMap<TyId, Label>,
+    pending_drops: Vec<TyId>,
+    /// Closure function -> (trampoline, capture drop, number of captures).
+    thunks: HashMap<FuncId, (Label, Label, u32)>,
+    pending_thunks: Vec<FuncId>,
+    unit_variants: HashMap<u32, Label>,
+}
+
+impl HeapCtx {
+    fn new(a: &mut Asm) -> HeapCtx {
+        HeapCtx {
+            helpers: crate::runtime::Helpers::new(a),
+            drops: HashMap::new(),
+            pending_drops: vec![],
+            thunks: HashMap::new(),
+            pending_thunks: vec![],
+            unit_variants: HashMap::new(),
+        }
+    }
+
+    fn drop_label(&mut self, a: &mut Asm, t: TyId) -> Label {
+        if let Some(l) = self.drops.get(&t) {
+            return *l;
+        }
+        let l = a.new_label();
+        self.drops.insert(t, l);
+        self.pending_drops.push(t);
+        l
+    }
+
+    fn thunk(&mut self, a: &mut Asm, f: FuncId, captures: u32) -> (Label, Label) {
+        if let Some((t, d, _)) = self.thunks.get(&f) {
+            return (*t, *d);
+        }
+        let (t, d) = (a.new_label(), a.new_label());
+        self.thunks.insert(f, (t, d, captures));
+        self.pending_thunks.push(f);
+        (t, d)
+    }
+
+    fn unit_variant(&mut self, a: &mut Asm, tag: u32) -> Label {
+        *self.unit_variants.entry(tag).or_insert_with(|| a.new_label())
+    }
+
+    /// Emit everything requested while compiling the functions (and what that requires).
+    fn emit(&mut self, a: &mut Asm, prog: &Program, cx: &mut TyCtx, rt: Runtime, funcs: &HashMap<FuncId, Label>, _strings: &mut Strings) -> Result<(), String> {
+        loop {
+            if let Some(t) = self.pending_drops.pop() {
+                self.emit_drop(a, cx, rt, t);
+            } else if let Some(f) = self.pending_thunks.pop() {
+                self.emit_thunk(a, prog, cx, rt, funcs, f)?;
+            } else {
+                break;
+            }
+        }
+        let mut statics: Vec<(u32, Label)> = self.unit_variants.iter().map(|(t, l)| (*t, *l)).collect();
+        statics.sort_by_key(|(t, _)| *t);
+        for (tag, l) in statics {
+            a.align(8, 0);
+            a.bind(l);
+            a.data(&(-1i64).to_le_bytes());
+            a.data(&(tag as i64).to_le_bytes());
+        }
+        Ok(())
+    }
+
+    /// `drop_T(rdi)`: release one reference; at zero, release the children and free.
+    fn emit_drop(&mut self, a: &mut Asm, cx: &mut TyCtx, rt: Runtime, t: TyId) {
+        let label = self.drops[&t];
+        a.align(16, 0xCC);
+        a.bind(label);
+        let ret = a.new_label();
+        a.load(Size::B64, Reg::RAX, Mem::base(Reg::RDI, 0));
+        a.test_rr(Size::B64, Reg::RAX, Reg::RAX);
+        a.jcc(Cond::S, ret);
+        a.alu_ri(Alu::Sub, Size::B64, Reg::RAX, 1);
+        a.store(Size::B64, Mem::base(Reg::RDI, 0), Reg::RAX);
+        a.jcc(Cond::Ne, ret);
+        if let Ty::Fn { .. } = cx.get(t) {
+            // A closure knows how to release its own captures (and frees itself).
+            a.load(Size::B64, Reg::R11, Mem::base(Reg::RDI, 16));
+            a.jmp_r(Reg::R11);
+        } else {
+            a.push(Reg::RBX);
+            a.mov_rr(Size::B64, Reg::RBX, Reg::RDI);
+            let release = |me: &mut Self, a: &mut Asm, cx: &TyCtx, off: i32, ft: TyId| {
+                if crate::rc::is_heap(cx, ft) {
+                    let l = me.drop_label(a, ft);
+                    a.load(Size::B64, Reg::RDI, Mem::base(Reg::RBX, off));
+                    a.call(l);
+                }
+            };
+            match cx.get(t).clone() {
+                Ty::Builtin(crate::types::Builtin::List, args) => {
+                    let et = args[0];
+                    if crate::rc::is_heap(cx, et) {
+                        let l = self.drop_label(a, et);
+                        a.push(Reg::R12);
+                        a.alu_ri(Alu::Sub, Size::B64, Reg::RSP, 8);
+                        a.mov_ri(Reg::R12, 0);
+                        let (top, done) = (a.new_label(), a.new_label());
+                        a.bind(top);
+                        a.alu_rm(Alu::Cmp, Size::B64, Reg::R12, Mem::base(Reg::RBX, 8));
+                        a.jcc(Cond::Ae, done);
+                        a.load(Size::B64, Reg::RDI, Mem::indexed(Reg::RBX, Reg::R12, 8, 24));
+                        a.call(l);
+                        a.alu_ri(Alu::Add, Size::B64, Reg::R12, 1);
+                        a.jmp(top);
+                        a.bind(done);
+                        a.alu_ri(Alu::Add, Size::B64, Reg::RSP, 8);
+                        a.pop(Reg::R12);
+                    }
+                }
+                Ty::Adt(id, _) if matches!(cx.adt(id).kind, crate::types::AdtKind::Enum(_)) => {
+                    let variants = variant_types(cx, t);
+                    let freed = a.new_label();
+                    for (vi, fields) in variants.iter().enumerate() {
+                        if !fields.iter().any(|f| crate::rc::is_heap(cx, *f)) {
+                            continue;
+                        }
+                        let next = a.new_label();
+                        a.load(Size::B64, Reg::RAX, Mem::base(Reg::RBX, 8));
+                        a.alu_ri(Alu::Cmp, Size::B64, Reg::RAX, vi as i32);
+                        a.jcc(Cond::Ne, next);
+                        for (k, ft) in fields.iter().enumerate() {
+                            release(self, a, cx, 16 + 8 * k as i32, *ft);
+                        }
+                        a.jmp(freed);
+                        a.bind(next);
+                    }
+                    a.bind(freed);
+                }
+                Ty::Tuple(_) | Ty::Adt(..) => {
+                    for (k, ft) in field_types(cx, t).into_iter().enumerate() {
+                        release(self, a, cx, 8 + 8 * k as i32, ft);
+                    }
+                }
+                _ => {} // strings: no children
+            }
+            a.mov_rr(Size::B64, Reg::RDI, Reg::RBX);
+            a.call(rt.free);
+            a.pop(Reg::RBX);
+        }
+        a.bind(ret);
+        a.ret();
+    }
+
+    /// Trampoline (closure object in rdi, then the arguments) and capture drop for a closure function.
+    fn emit_thunk(&mut self, a: &mut Asm, prog: &Program, cx: &TyCtx, rt: Runtime, funcs: &HashMap<FuncId, Label>, fid: FuncId) -> Result<(), String> {
+        let (tramp, capdrop, n) = self.thunks[&fid];
+        let f = prog.func(fid);
+        let n = n as usize;
+        let targets = classify(cx, &f.params).ok_or_else(|| format!("{}: too many parameters for a closure", f.name))?;
+        let mut incoming_tys = vec![cx.common.int];
+        incoming_tys.extend(f.params[n..].iter().copied());
+        let incoming = classify(cx, &incoming_tys).ok_or_else(|| format!("{}: too many parameters for a closure", f.name))?;
+        a.align(16, 0xCC);
+        a.bind(tramp);
+        a.mov_rr(Size::B64, Reg::R10, Reg::RDI);
+        let moves: Vec<(Loc, Loc, bool)> = (n..f.params.len())
+            .map(|k| (targets[k], incoming[k - n + 1], class_of(cx, f.params[k]) == Some(Class::Float)))
+            .collect();
+        move_regs(a, moves);
+        for (k, target) in targets.iter().enumerate().take(n) {
+            let m = Mem::base(Reg::R10, 24 + 8 * k as i32);
+            match *target {
+                Loc::Reg(r) => a.load(Size::B64, r, m),
+                Loc::Xmm(x) => a.movsd_load(x, m),
+                Loc::Stack(_) => unreachable!(),
+            }
+        }
+        a.jmp(funcs[&fid]);
+        // Capture drop: entered with the closure's count already at zero.
+        a.align(16, 0xCC);
+        a.bind(capdrop);
+        a.push(Reg::RBX);
+        a.mov_rr(Size::B64, Reg::RBX, Reg::RDI);
+        for (k, ct) in f.params.iter().enumerate().take(n) {
+            if crate::rc::is_heap(cx, *ct) {
+                let l = self.drop_label(a, *ct);
+                a.load(Size::B64, Reg::RDI, Mem::base(Reg::RBX, 24 + 8 * k as i32));
+                a.call(l);
+            }
+        }
+        a.mov_rr(Size::B64, Reg::RDI, Reg::RBX);
+        a.call(rt.free);
+        a.pop(Reg::RBX);
+        a.ret();
+        Ok(())
+    }
+}
+
+/// Parallel move between registers only (trampolines), using r11/xmm15 for cycles.
+fn move_regs(a: &mut Asm, moves: Vec<(Loc, Loc, bool)>) {
+    let mut pending: Vec<(Loc, Loc, bool)> = moves.into_iter().filter(|(d, s, _)| d != s).collect();
+    let mov = |a: &mut Asm, d: Loc, s: Loc| match (d, s) {
+        (Loc::Reg(d), Loc::Reg(s)) => a.mov_rr(Size::B64, d, s),
+        (Loc::Xmm(d), Loc::Xmm(s)) => a.movsd_rr(d, s),
+        (Loc::Reg(d), Loc::Xmm(s)) => a.movq_rx(d, s),
+        (Loc::Xmm(d), Loc::Reg(s)) => a.movq_xr(d, s),
+        _ => unreachable!("trampolines move registers only"),
+    };
+    while !pending.is_empty() {
+        match pending.iter().position(|(d, _, _)| !pending.iter().any(|(_, s, _)| s == d)) {
+            Some(i) => {
+                let (d, s, _) = pending.remove(i);
+                mov(a, d, s);
+            }
+            None => {
+                let (d, _, fl) = pending[0];
+                let tmp = if fl { Loc::Xmm(FSCRATCH) } else { Loc::Reg(SCRATCH) };
+                mov(a, tmp, d);
+                for m in pending.iter_mut() {
+                    if m.1 == d {
+                        m.1 = tmp;
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl<'a> FnGen<'a> {
+    fn is_heap(&self, t: TyId) -> bool {
+        crate::rc::is_heap(self.cx, t)
+    }
+
+    fn runtime(&self) -> Runtime {
+        self.rt.expect("heap instructions need the runtime")
+    }
+
+    /// Move `args` into argument registers, optionally an immediate into the next
+    /// integer register, and call `target`.
+    fn call_rt(&mut self, target: Label, args: &[Value], imm: Option<i64>) {
+        let tys: Vec<TyId> = args.iter().map(|a| self.f.ty(*a)).collect();
+        let dests = classify(self.cx, &tys).expect("runtime calls take few arguments");
+        let moves = args.iter().zip(&dests).map(|(a, d)| (*d, self.loc[a.0 as usize], self.class(*a) == Class::Float)).collect();
+        self.parallel_move(moves);
+        if let Some(x) = imm {
+            let used = dests.iter().filter(|d| matches!(d, Loc::Reg(_))).count();
+            self.a.mov_ri(INT_ARGS[used], x);
+        }
+        self.a.call(target);
+    }
+
+    /// rax = a new object of `size` bytes with a count of 1.
+    fn alloc_obj(&mut self, size: i32) {
+        let rt = self.runtime();
+        self.a.mov_ri(Reg::RDI, size as i64);
+        self.a.call(rt.alloc);
+        self.a.store_imm(Size::B64, Mem::base(Reg::RAX, 0), 1);
+    }
+
+    /// `[rax + off] = x`. Clobbers rcx.
+    fn store_field(&mut self, off: i32, x: Value) {
+        self.load(Reg::RCX, x);
+        self.a.store(Size::B64, Mem::base(Reg::RAX, off), Reg::RCX);
+    }
+
+    /// `v = [obj + off]`, taking a new reference if it is a heap value.
+    fn load_field(&mut self, v: Value, obj: Value, off: i32) {
+        self.load(Reg::RCX, obj);
+        self.a.load(Size::B64, Reg::RAX, Mem::base(Reg::RCX, off));
+        if self.is_heap(self.f.ty(v)) {
+            crate::runtime::emit_dup(self.a, Reg::RAX);
+        }
+        self.store(v, Reg::RAX);
+    }
+
+    fn heap_inst(&mut self, v: Value, inst: Inst) {
+        let t = self.f.ty(v);
+        match inst {
+            Inst::Struct(_, xs) | Inst::Tuple(xs) => {
+                self.alloc_obj(8 + 8 * xs.len() as i32);
+                for (k, x) in xs.iter().enumerate() {
+                    self.store_field(8 + 8 * k as i32, *x);
+                }
+                self.store(v, Reg::RAX);
+            }
+            Inst::Variant(_, tag, xs) => {
+                if !self.is_heap(t) {
+                    self.a.mov_ri(Reg::RAX, tag as i64);
+                } else if xs.is_empty() {
+                    let l = self.heap.unit_variant(self.a, tag);
+                    self.a.lea(Reg::RAX, Mem::Label(l));
+                } else {
+                    self.alloc_obj(16 + 8 * xs.len() as i32);
+                    self.a.store_imm(Size::B64, Mem::base(Reg::RAX, 8), tag as i32);
+                    for (k, x) in xs.iter().enumerate() {
+                        self.store_field(16 + 8 * k as i32, *x);
+                    }
+                }
+                self.store(v, Reg::RAX);
+            }
+            Inst::Tag(x) => {
+                if self.is_heap(self.f.ty(x)) {
+                    self.load(Reg::RCX, x);
+                    self.a.load(Size::B64, Reg::RAX, Mem::base(Reg::RCX, 8));
+                } else {
+                    self.load(Reg::RAX, x);
+                }
+                self.store(v, Reg::RAX);
+            }
+            Inst::Field(x, i) | Inst::TupleGet(x, i) => self.load_field(v, x, 8 + 8 * i as i32),
+            Inst::VariantField(x, _, i) => self.load_field(v, x, 16 + 8 * i as i32),
+            Inst::SetField(x, i, y) => self.set_field(v, x, i, y),
+            Inst::Closure(fid, caps) => {
+                let (tramp, capdrop) = self.heap.thunk(self.a, fid, caps.len() as u32);
+                self.alloc_obj(24 + 8 * caps.len() as i32);
+                self.a.lea(Reg::RCX, Mem::Label(tramp));
+                self.a.store(Size::B64, Mem::base(Reg::RAX, 8), Reg::RCX);
+                self.a.lea(Reg::RCX, Mem::Label(capdrop));
+                self.a.store(Size::B64, Mem::base(Reg::RAX, 16), Reg::RCX);
+                for (k, c) in caps.iter().enumerate() {
+                    self.store_field(24 + 8 * k as i32, *c);
+                }
+                self.store(v, Reg::RAX);
+            }
+            Inst::CallIndirect(c, args) => {
+                let mut all = vec![c];
+                all.extend(args);
+                let tys: Vec<TyId> = all.iter().map(|a| self.f.ty(*a)).collect();
+                let dests = classify(self.cx, &tys).expect("checked by check_supported");
+                let moves = all.iter().zip(&dests).map(|(a, d)| (*d, self.loc[a.0 as usize], self.class(*a) == Class::Float)).collect();
+                self.parallel_move(moves);
+                self.a.load(Size::B64, SCRATCH, Mem::base(Reg::RDI, 8));
+                self.a.call_r(SCRATCH);
+                match self.class(v) {
+                    Class::Float => self.fstore(v, Xmm(0)),
+                    Class::Int(_) => self.store(v, Reg::RAX),
+                }
+            }
+            Inst::Dup(x) => {
+                if self.is_heap(self.f.ty(x)) {
+                    self.load(Reg::RAX, x);
+                    crate::runtime::emit_dup(self.a, Reg::RAX);
+                }
+            }
+            Inst::Drop(x) => {
+                let xt = self.f.ty(x);
+                if self.is_heap(xt) {
+                    let l = self.heap.drop_label(self.a, xt);
+                    self.call_rt(l, &[x], None);
+                }
+            }
+            Inst::Builtin(name, args) => self.builtin(v, &name, &args),
+            other => unreachable!("rejected by check_supported: {other:?}"),
+        }
+    }
+
+    /// Copy-on-write field update: in place when the object is unique, else on a copy.
+    fn set_field(&mut self, v: Value, x: Value, i: u32, y: Value) {
+        let fields = self.layouts.fields.get(&self.f.ty(x)).cloned().unwrap_or_default();
+        let off = 8 + 8 * i as i32;
+        let (copy, done) = (self.a.new_label(), self.a.new_label());
+        self.load(Reg::RCX, x);
+        self.a.load(Size::B64, Reg::RAX, Mem::base(Reg::RCX, 0));
+        self.a.alu_ri(Alu::Cmp, Size::B64, Reg::RAX, 1);
+        self.a.jcc(Cond::Ne, copy);
+        // Unique: release the old field, store the new one.
+        if let Some(ft) = fields.get(i as usize).copied()
+            && self.is_heap(ft)
+        {
+            let l = self.heap.drop_label(self.a, ft);
+            self.a.load(Size::B64, Reg::RDI, Mem::base(Reg::RCX, off));
+            self.a.call(l);
+        }
+        self.load(Reg::RAX, x);
+        self.store_field(off, y);
+        self.a.jmp(done);
+        // Shared: copy, with new references to the fields that are kept.
+        self.a.bind(copy);
+        self.alloc_obj(8 + 8 * fields.len() as i32);
+        for (k, ft) in fields.iter().enumerate() {
+            let o = 8 + 8 * k as i32;
+            if k == i as usize {
+                self.store_field(o, y);
+                continue;
+            }
+            self.load(Reg::RCX, x);
+            self.a.load(Size::B64, Reg::RDX, Mem::base(Reg::RCX, o));
+            self.a.store(Size::B64, Mem::base(Reg::RAX, o), Reg::RDX);
+            if self.is_heap(*ft) {
+                crate::runtime::emit_dup(self.a, Reg::RDX);
+            }
+        }
+        // The original keeps its other owners: one reference less (cannot reach zero).
+        self.load(Reg::RCX, x);
+        self.a.load(Size::B64, Reg::RDX, Mem::base(Reg::RCX, 0));
+        self.a.alu_ri(Alu::Sub, Size::B64, Reg::RDX, 1);
+        self.a.store(Size::B64, Mem::base(Reg::RCX, 0), Reg::RDX);
+        self.a.bind(done);
+        self.store(v, Reg::RAX);
+    }
+
+    fn builtin(&mut self, v: Value, name: &str, args: &[Value]) {
+        let h = self.heap.helpers;
+        match name {
+            "list" => {
+                let n = args.len() as i32;
+                self.alloc_obj(24 + 8 * n);
+                self.a.store_imm(Size::B64, Mem::base(Reg::RAX, 8), n);
+                self.a.store_imm(Size::B64, Mem::base(Reg::RAX, 16), n);
+                for (k, x) in args.iter().enumerate() {
+                    self.store_field(24 + 8 * k as i32, *x);
+                }
+                self.store(v, Reg::RAX);
+            }
+            "len" | "List.len" => {
+                self.load(Reg::RCX, args[0]);
+                self.a.load(Size::B64, Reg::RAX, Mem::base(Reg::RCX, 8));
+                self.store(v, Reg::RAX);
+            }
+            "List.is_empty" => {
+                self.load(Reg::RCX, args[0]);
+                self.a.load(Size::B64, Reg::RAX, Mem::base(Reg::RCX, 8));
+                self.a.test_rr(Size::B64, Reg::RAX, Reg::RAX);
+                self.a.setcc(Cond::E, Reg::RAX);
+                self.a.movzx_rr(Size::B8, Reg::RAX, Reg::RAX);
+                self.store(v, Reg::RAX);
+            }
+            "Str.len" => {
+                // Count code points: every byte that is not a UTF-8 continuation byte.
+                self.load(Reg::RCX, args[0]);
+                self.a.load(Size::B64, Reg::RDX, Mem::base(Reg::RCX, 8));
+                self.a.alu_ri(Alu::Add, Size::B64, Reg::RCX, 16);
+                self.a.mov_ri(Reg::RAX, 0);
+                let (top, done, skip) = (self.a.new_label(), self.a.new_label(), self.a.new_label());
+                self.a.bind(top);
+                self.a.test_rr(Size::B64, Reg::RDX, Reg::RDX);
+                self.a.jcc(Cond::E, done);
+                self.a.load(Size::B8, SCRATCH, Mem::base(Reg::RCX, 0));
+                self.a.alu_ri(Alu::And, Size::B64, SCRATCH, 0xC0);
+                self.a.alu_ri(Alu::Cmp, Size::B64, SCRATCH, 0x80);
+                self.a.jcc(Cond::E, skip);
+                self.a.alu_ri(Alu::Add, Size::B64, Reg::RAX, 1);
+                self.a.bind(skip);
+                self.a.alu_ri(Alu::Add, Size::B64, Reg::RCX, 1);
+                self.a.alu_ri(Alu::Sub, Size::B64, Reg::RDX, 1);
+                self.a.jmp(top);
+                self.a.bind(done);
+                self.store(v, Reg::RAX);
+            }
+            "index" => {
+                self.load(Reg::RCX, args[0]);
+                self.load(Reg::RAX, args[1]);
+                self.a.alu_rm(Alu::Cmp, Size::B64, Reg::RAX, Mem::base(Reg::RCX, 8));
+                self.trap_if(Cond::Ae, "index out of bounds");
+                self.a.load(Size::B64, Reg::RAX, Mem::indexed(Reg::RCX, Reg::RAX, 8, 24));
+                if self.is_heap(self.f.ty(v)) {
+                    crate::runtime::emit_dup(self.a, Reg::RAX);
+                }
+                self.store(v, Reg::RAX);
+            }
+            "List.push" => {
+                let elem_heap = match self.cx.get(self.f.ty(args[0])) {
+                    Ty::Builtin(_, a) => self.is_heap(a[0]),
+                    _ => false,
+                };
+                self.call_rt(h.list_push, &args[..2], Some(elem_heap as i64));
+                self.store(v, Reg::RAX);
+            }
+            "concat" => {
+                let n = args.len() as u32;
+                for (k, p) in args.iter().enumerate() {
+                    self.load(Reg::RCX, *p);
+                    let m = self.mem(self.concat_base + n - 1 - k as u32);
+                    self.a.store(Size::B64, m, Reg::RCX);
+                }
+                let first = self.mem(self.concat_base + n - 1);
+                self.a.lea(Reg::RDI, first);
+                self.a.mov_ri(Reg::RSI, n as i64);
+                self.a.call(h.concat);
+                self.store(v, Reg::RAX);
+            }
+            "show" => match self.cx.get(self.f.ty(args[0])).clone() {
+                Ty::Int(it) => {
+                    self.call_rt(h.show_int, &args[..1], Some(it.signed() as i64));
+                    self.store(v, Reg::RAX);
+                }
+                Ty::Char => {
+                    self.call_rt(h.show_char, &args[..1], None);
+                    self.store(v, Reg::RAX);
+                }
+                _ => {
+                    let (t, f) = (self.strings.get(self.a, "true"), self.strings.get(self.a, "false"));
+                    self.load(Reg::RAX, args[0]);
+                    self.a.lea(Reg::RCX, Mem::Label(t));
+                    self.a.lea(Reg::RDX, Mem::Label(f));
+                    self.a.test_rr(Size::B64, Reg::RAX, Reg::RAX);
+                    self.a.cmov(Cond::E, Size::B64, Reg::RCX, Reg::RDX);
+                    self.store(v, Reg::RCX);
+                }
+            },
+            "eq" => {
+                self.call_rt(h.str_eq, &args[..2], None);
+                self.store(v, Reg::RAX);
+            }
+            other => unreachable!("rejected by check_supported: {other}"),
+        }
     }
 }

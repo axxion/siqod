@@ -1767,9 +1767,25 @@ impl<'a> Checker<'a> {
                 self.unknown_member(name, &format!("`{shown}` has no method"), &cands, Some(bt));
                 c.error
             }
-            // Built-in and std types get their methods with the standard library (1.10).
-            _ => self.fresh(),
+            // Built-in types: a core set now, the rest with the standard library (1.10).
+            _ => self.core_method(bt, &name.name).unwrap_or_else(|| self.fresh()),
         }
+    }
+
+    /// Signatures of the core methods of built-in types, until the standard library declares them.
+    fn core_method(&mut self, recv: TyId, name: &str) -> Option<TyId> {
+        let c = self.cx.common;
+        let (params, ret) = match (self.cx.get(recv).clone(), name) {
+            (Ty::Builtin(Builtin::List, _), "len") | (Ty::Str, "len") => (vec![], c.int),
+            (Ty::Builtin(Builtin::List, _), "is_empty") | (Ty::Str, "is_empty") => (vec![], c.bool),
+            (Ty::Builtin(Builtin::List, a), "push") => (vec![a[0]], c.unit),
+            (Ty::Builtin(Builtin::List, a), "pop") => (vec![], self.cx.opt_of(a[0])),
+            (Ty::Builtin(Builtin::List, a), "get") => (vec![c.int], self.cx.opt_of(a[0])),
+            (Ty::Builtin(Builtin::List, a), "contains") => (vec![a[0]], c.bool),
+            (Ty::Str, "contains") => (vec![c.str], c.bool),
+            _ => return None,
+        };
+        Some(self.cx.intern(Ty::Fn { params, ret, effects: vec![] }))
     }
 
     fn struct_lit(&mut self, e: &Expr, ty: &Expr, fields: &[FieldInit]) -> TyId {

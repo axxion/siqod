@@ -23,7 +23,7 @@ Work proceeds top to bottom. A task is done when it is implemented, covered by t
 - [x] 1.8d ELF linker; Linux executables
 - [x] 1.9b-1 Reference counting in SIR (Perceus-style `dup`/`drop` from liveness), checked by a shadow-count mode of the interpreter
 - [x] 1.9b-2 Runtime allocator and writable data sections (PE, ELF)
-- [ ] 1.9b-3 Native aggregates: structs, tuples, enums, closures, strings, lists; copy-on-write; leak and use-after-free checks
+- [x] 1.9b-3 Native aggregates: structs, tuples, enums, closures, strings, lists; copy-on-write; leak and use-after-free checks
 - [ ] 1.10 Core library: str, list, map, set, io, fs, fmt, math
 - [ ] 1.11 `siq test` with `prop` blocks
 - [ ] 1.12 `siq fmt`
@@ -51,3 +51,4 @@ Work proceeds top to bottom. A task is done when it is implemented, covered by t
 - **1.8d** `elf.rs` writes static position-independent ELF executables (one R+X segment, non-executable stack); the Linux runtime uses `write` and `exit_group` system calls with no libc. Hello world is 663 bytes. `siq build --target linux` cross-compiles from any host. CI (`.github/workflows/ci.yml`) runs the test suite and native hello world on Ubuntu and Windows.
 - **1.9b-1** `rc.rs`: `dup`/`drop` insertion from instruction-level liveness after critical-edge splitting; parameter modes decide borrowing. The interpreter's shadow-count mode models copy-on-write and reports use after free, double free and leaks; `tests/rc.rs` runs structs, enums, options, results, closures, lists and early returns with zero leaks. Runtime calls now count as clobbering in register allocation.
 - **1.9b-2** Runtime allocator: process heap on Windows; on Linux size-class free lists (16 B to 2 KiB) over 1 MiB `mmap` chunks, large blocks mapped individually. Zero-initialized data sections (PE `.data`, ELF bss segment) hold allocator state and a live-block counter; `--check-leaks` exits with 102 when blocks are alive at exit. Tests run an allocator stress program as a native executable.
+- **1.9b-3** Native heap values: structs, tuples, enums (payload-less enums as tags, payload-less variants as static objects), closures (trampoline loads the captures; each closure carries its capture drop), lists, strings (concat, `show` for integers, booleans and chars, equality, length in code points). Generated drop function per type; copy-on-write updates in place when unique. Register allocation keeps operands read after an internal allocation in callee-saved registers. Tests run programs natively and on the interpreter with identical output and no leaks. Core list and string methods have signatures until the standard library lands.

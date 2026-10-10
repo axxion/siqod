@@ -65,7 +65,7 @@ pub fn link(code: &[u8], entry: usize, relocs: &[crate::x64::Reloc], data_size: 
 }
 
 /// Compile a program into a Linux executable.
-pub fn build_elf(prog: &crate::sir::Program, cx: &crate::tyctx::TyCtx, opts: crate::runtime::RuntimeOptions) -> Result<Vec<u8>, Vec<String>> {
+pub fn build_elf(prog: &crate::sir::Program, cx: &mut crate::tyctx::TyCtx, opts: crate::runtime::RuntimeOptions) -> Result<Vec<u8>, Vec<String>> {
     let native = crate::codegen::compile(prog, cx, crate::codegen::Target::Linux, opts)?;
     let entry = native.asm.label_pos(native.entry.expect("linux target has an entry")).unwrap();
     link(&native.asm.code, entry, &native.asm.relocs, native.data_size).map_err(|e| vec![e])
@@ -86,8 +86,8 @@ mod tests {
     fn headers_describe_the_image() {
         let file = crate::source::SourceFile::new("t.sq", "use std.io\npub fn main() !io {\n    io.print(\"hi\")\n}\n");
         let mut d = vec![];
-        let (prog, cx) = crate::driver::build(&file, &mut d, crate::lower::Options::default()).unwrap();
-        let b = build_elf(&prog, &cx, Default::default()).unwrap();
+        let (prog, mut cx) = crate::driver::build(&file, &mut d, crate::lower::Options::default()).unwrap();
+        let b = build_elf(&prog, &mut cx, Default::default()).unwrap();
         assert_eq!(&b[..4], b"\x7FELF");
         assert_eq!((b[4], b[5]), (2, 1)); // 64-bit, little endian
         assert_eq!(u16_at(&b, 16), 3); // ET_DYN

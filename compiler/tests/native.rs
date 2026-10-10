@@ -10,11 +10,11 @@ use siqod::source::SourceFile;
 fn exe(name: &str, src: &str) -> std::path::PathBuf {
     let file = SourceFile::new(format!("{name}.sq"), src);
     let mut diags = vec![];
-    let (prog, cx) = driver::build(&file, &mut diags, Options::default()).unwrap_or_else(|| panic!("{}", siqod::diag::render_human(&diags, &file)));
+    let (prog, mut cx) = driver::build(&file, &mut diags, Options::default()).unwrap_or_else(|| panic!("{}", siqod::diag::render_human(&diags, &file)));
     #[cfg(windows)]
-    let bytes = siqod::pe::build_exe(&prog, &cx, siqod::runtime::RuntimeOptions { check_leaks: true });
+    let bytes = siqod::pe::build_exe(&prog, &mut cx, siqod::runtime::RuntimeOptions { check_leaks: true });
     #[cfg(target_os = "linux")]
-    let bytes = siqod::elf::build_elf(&prog, &cx, siqod::runtime::RuntimeOptions { check_leaks: true });
+    let bytes = siqod::elf::build_elf(&prog, &mut cx, siqod::runtime::RuntimeOptions { check_leaks: true });
     let bytes = bytes.unwrap_or_else(|e| panic!("{}", e.join("\n")));
     let dir = std::env::temp_dir().join("siqod-native-tests");
     std::fs::create_dir_all(&dir).unwrap();
@@ -67,4 +67,47 @@ fn builds_are_reproducible() {
     let a = std::fs::read(exe("repro-a", src)).unwrap();
     let b = std::fs::read(exe("repro-b", src)).unwrap();
     assert_eq!(a, b);
+}
+
+/// Run `main` natively (with leak checking) and on the interpreter; the outputs must match.
+fn same(name: &str, src: &'static str) -> String {
+    let interp = driver::with_big_stack(move || {
+        let file = SourceFile::new("t.sq", src);
+        let mut diags = vec![];
+        let (prog, cx) = driver::build(&file, &mut diags, Options::default()).unwrap();
+        let mut it = siqod::interp::Interp::new(&prog, &cx);
+        it.call(prog.main.unwrap(), vec![]).unwrap();
+        let out = it.out.borrow().clone();
+        out
+    });
+    let (code, out, err) = run(name, src);
+    assert_eq!((code, err.as_str()), (0, ""), "native run failed");
+    assert_eq!(out.replace("\r\n", "\n"), interp);
+    interp
+}
+
+#[test]
+fn structs_enums_and_copy_on_write() {
+    let out = same(
+        "heap-structs",
+        "use std.io\nstruct P { x: Int, name: Str }\nenum Shape {\n    Circle(Int)\n    Named { name: Str, sides: Int }\n    Empty\n}\nfn describe(s: Shape) -> Str {\n    match s {\n        Circle(r) => \"circle {r}\"\n        Named { name, sides } => \"{name}/{sides}\"\n        Empty => \"empty\"\n    }\n}\nfn bump(mut p: P) {\n    p.x += 1\n}\npub fn main() !io {\n    let p = P { x: 1, name: \"a\" }\n    var q = p\n    q.x = 2\n    q.name = \"q\"\n    bump(mut q)\n    let shapes = [Shape.Circle(3), Shape.Named { name: \"tri\", sides: 3 }, Shape.Empty]\n    var i = 0\n    while i < shapes.len() {\n        io.print(describe(shapes[i]))\n        i += 1\n    }\n    io.print(\"{p.x} {p.name} {q.x} {q.name}\")\n}\n",
+    );
+    assert_eq!(out, "circle 3\ntri/3\nempty\n1 a 3 q\n");
+}
+
+#[test]
+fn options_results_and_question_mark() {
+    same(
+        "heap-results",
+        "use std.io\nenum AppErr {\n    Parse(Str)\n}\nfn parse(s: Str) -> Res[Int, Str] {\n    if s == \"1\" { ok(1) } else { err(\"bad {s}\") }\n}\nfn twice(s: Str) -> Res[Int, AppErr] {\n    let v = parse(s)?\n    ok(v * 2)\n}\nfn find(xs: List[Int], k: Int) -> Opt[Int] {\n    if k < xs.len() { some(xs[k]) } else { none }\n}\nfn show(r: Res[Int, AppErr]) -> Str {\n    match r {\n        ok(v) => \"ok {v}\"\n        err(Parse(m)) => \"err {m}\"\n    }\n}\npub fn main() !io {\n    io.print(\"{show(twice(\"1\"))} | {show(twice(\"x\"))}\")\n    let xs = [10, 20]\n    match find(xs, 1) {\n        some(v) => io.print(\"found {v}\")\n        none => io.print(\"none\")\n    }\n    match find(xs, 9) {\n        some(v) => io.print(\"found {v}\")\n        none => io.print(\"none\")\n    }\n}\n",
+    );
+}
+
+#[test]
+fn closures_lists_and_strings() {
+    let out = same(
+        "heap-closures",
+        "use std.io\nstruct Box { v: Str }\nfn apply(g: |Int| -> Str, n: Int) -> Str {\n    g(n)\n}\nfn total(xs: List[Int]) -> Int {\n    var s = 0\n    for x in xs {\n        s += x\n    }\n    s\n}\npub fn main() !io {\n    let b = Box { v: \"k\" }\n    let tag = \"t\"\n    let f = |n| \"{b.v}{tag}{n}\"\n    io.print(\"{apply(f, 1)} {apply(f, -2)}\")\n    var xs = [3, 1]\n    var names = [\"a\"]\n    var i = 0\n    while i < 100 {\n        xs.push(i)\n        names.push(\"n{i}\")\n        i += 1\n    }\n    let copy = xs\n    xs.push(1000)\n    io.print(\"{total(xs)} {total(copy)} {names.len()} {names[100]} {\"çağ\".len()} {'ğ'} {true}\")\n}\n",
+    );
+    assert_eq!(out, "kt1 kt-2\n5954 4954 101 n99 3 ğ true\n");
 }

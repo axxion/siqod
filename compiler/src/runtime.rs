@@ -504,3 +504,344 @@ mod tests {
         assert_eq!(err.trim(), "error: memory leaked: objects are still alive at exit");
     }
 }
+
+// ------------------------------------------------------------ shared helpers
+
+/// Labels of the target-independent helpers used by generated code.
+#[derive(Clone, Copy)]
+pub struct Helpers {
+    /// (rdi: value, rsi: 1 if signed) -> Str
+    pub show_int: Label,
+    /// (rdi: code point) -> Str
+    pub show_char: Label,
+    /// (rdi: Str, rsi: Str) -> 0 or 1
+    pub str_eq: Label,
+    /// (rdi: pointer to n Str pointers, rsi: n) -> Str
+    pub concat: Label,
+    /// (rdi: List, owned; rsi: element, borrowed; rdx: 1 if elements are heap values) -> (unit, List)
+    pub list_push: Label,
+}
+
+impl Helpers {
+    pub fn new(a: &mut Asm) -> Helpers {
+        Helpers { show_int: a.new_label(), show_char: a.new_label(), str_eq: a.new_label(), concat: a.new_label(), list_push: a.new_label() }
+    }
+}
+
+/// `if [r] >= 0 { [r] += 1 }`: negative counts mark immortal objects. Clobbers r11.
+pub fn emit_dup(a: &mut Asm, r: Reg) {
+    let skip = a.new_label();
+    a.load(Size::B64, Reg::R11, Mem::base(r, 0));
+    a.test_rr(Size::B64, Reg::R11, Reg::R11);
+    a.jcc(Cond::S, skip);
+    a.alu_ri(Alu::Add, Size::B64, Reg::R11, 1);
+    a.store(Size::B64, Mem::base(r, 0), Reg::R11);
+    a.bind(skip);
+}
+
+/// Copy `len` bytes from `src` to `dst`; all three registers are advanced. Clobbers rax.
+fn copy_bytes(a: &mut Asm, dst: Reg, src: Reg, len: Reg) {
+    let top = a.new_label();
+    let done = a.new_label();
+    a.bind(top);
+    a.test_rr(Size::B64, len, len);
+    a.jcc(Cond::E, done);
+    a.load(Size::B8, Reg::RAX, Mem::base(src, 0));
+    a.store(Size::B8, Mem::base(dst, 0), Reg::RAX);
+    a.alu_ri(Alu::Add, Size::B64, src, 1);
+    a.alu_ri(Alu::Add, Size::B64, dst, 1);
+    a.alu_ri(Alu::Sub, Size::B64, len, 1);
+    a.jmp(top);
+    a.bind(done);
+}
+
+/// Emit the helpers. Each is entered with rsp 8 mod 16 and keeps its calls aligned.
+pub fn emit_helpers(a: &mut Asm, rt: Runtime, h: Helpers) {
+    emit_show_int(a, rt, h.show_int);
+    emit_show_char(a, rt, h.show_char);
+    emit_str_eq(a, h.str_eq);
+    emit_concat(a, rt, h.concat);
+    emit_list_push(a, rt, h.list_push);
+}
+
+/// Digits into a stack buffer, then a fresh string.
+fn emit_show_int(a: &mut Asm, rt: Runtime, at: Label) {
+    a.align(16, 0xCC);
+    a.bind(at);
+    // Frame: [rsp] start of the digits, [rsp+8] length, [rsp+16..48] digits.
+    a.alu_ri(Alu::Sub, Size::B64, Reg::RSP, 56);
+    a.mov_rr(Size::B64, Reg::RAX, Reg::RDI);
+    a.mov_ri(Reg::R8, 0);
+    let pos = a.new_label();
+    a.test_rr(Size::B64, Reg::RSI, Reg::RSI);
+    a.jcc(Cond::E, pos);
+    a.test_rr(Size::B64, Reg::RAX, Reg::RAX);
+    a.jcc(Cond::Ns, pos);
+    a.mov_ri(Reg::R8, 1);
+    // i64::MIN negates to itself, which is the right magnitude when divided unsigned.
+    a.unary(crate::x64::Unary::Neg, Size::B64, Reg::RAX);
+    a.bind(pos);
+    a.lea(Reg::R9, Mem::base(Reg::RSP, 48));
+    a.mov_ri(Reg::RCX, 10);
+    let digit = a.new_label();
+    a.bind(digit);
+    a.mov_ri(Reg::RDX, 0);
+    a.unary(crate::x64::Unary::Div, Size::B64, Reg::RCX);
+    a.alu_ri(Alu::Add, Size::B64, Reg::RDX, b'0' as i32);
+    a.alu_ri(Alu::Sub, Size::B64, Reg::R9, 1);
+    a.store(Size::B8, Mem::base(Reg::R9, 0), Reg::RDX);
+    a.test_rr(Size::B64, Reg::RAX, Reg::RAX);
+    a.jcc(Cond::Ne, digit);
+    let positive = a.new_label();
+    a.test_rr(Size::B64, Reg::R8, Reg::R8);
+    a.jcc(Cond::E, positive);
+    a.alu_ri(Alu::Sub, Size::B64, Reg::R9, 1);
+    a.mov_ri(Reg::RDX, b'-' as i64);
+    a.store(Size::B8, Mem::base(Reg::R9, 0), Reg::RDX);
+    a.bind(positive);
+    a.lea(Reg::R10, Mem::base(Reg::RSP, 48));
+    a.alu_rr(Alu::Sub, Size::B64, Reg::R10, Reg::R9);
+    a.store(Size::B64, Mem::base(Reg::RSP, 0), Reg::R9);
+    a.store(Size::B64, Mem::base(Reg::RSP, 8), Reg::R10);
+    a.lea(Reg::RDI, Mem::base(Reg::R10, 16));
+    a.call(rt.alloc);
+    a.store_imm(Size::B64, Mem::base(Reg::RAX, 0), 1);
+    a.load(Size::B64, Reg::R10, Mem::base(Reg::RSP, 8));
+    a.store(Size::B64, Mem::base(Reg::RAX, 8), Reg::R10);
+    a.load(Size::B64, Reg::RSI, Mem::base(Reg::RSP, 0));
+    a.lea(Reg::RDI, Mem::base(Reg::RAX, 16));
+    a.mov_rr(Size::B64, Reg::RDX, Reg::RAX);
+    copy_bytes(a, Reg::RDI, Reg::RSI, Reg::R10);
+    a.mov_rr(Size::B64, Reg::RAX, Reg::RDX);
+    a.alu_ri(Alu::Add, Size::B64, Reg::RSP, 56);
+    a.ret();
+}
+
+/// UTF-8 encoding of one code point.
+fn emit_show_char(a: &mut Asm, rt: Runtime, at: Label) {
+    a.align(16, 0xCC);
+    a.bind(at);
+    a.alu_ri(Alu::Sub, Size::B64, Reg::RSP, 24);
+    a.store(Size::B64, Mem::base(Reg::RSP, 0), Reg::RDI);
+    a.mov_ri(Reg::RDI, 20);
+    a.call(rt.alloc);
+    a.store_imm(Size::B64, Mem::base(Reg::RAX, 0), 1);
+    a.load(Size::B64, Reg::RCX, Mem::base(Reg::RSP, 0));
+    let (two, three, four, done) = (a.new_label(), a.new_label(), a.new_label(), a.new_label());
+    a.alu_ri(Alu::Cmp, Size::B64, Reg::RCX, 0x80);
+    a.jcc(Cond::Ae, two);
+    a.store(Size::B8, Mem::base(Reg::RAX, 16), Reg::RCX);
+    a.store_imm(Size::B64, Mem::base(Reg::RAX, 8), 1);
+    a.jmp(done);
+    // Lead byte: (cp >> shift) | tag. Continuation byte: 0x80 | (cp >> shift) & 0x3F.
+    let lead = |a: &mut Asm, shift: u8, tag: i32| {
+        a.mov_rr(Size::B64, Reg::RDX, Reg::RCX);
+        a.shift_ri(Shift::Shr, Size::B64, Reg::RDX, shift);
+        a.alu_ri(Alu::Or, Size::B64, Reg::RDX, tag);
+        a.store(Size::B8, Mem::base(Reg::RAX, 16), Reg::RDX);
+    };
+    let cont = |a: &mut Asm, off: i32, shift: u8| {
+        a.mov_rr(Size::B64, Reg::RDX, Reg::RCX);
+        if shift > 0 {
+            a.shift_ri(Shift::Shr, Size::B64, Reg::RDX, shift);
+        }
+        a.alu_ri(Alu::And, Size::B64, Reg::RDX, 0x3F);
+        a.alu_ri(Alu::Or, Size::B64, Reg::RDX, 0x80);
+        a.store(Size::B8, Mem::base(Reg::RAX, off), Reg::RDX);
+    };
+    a.bind(two);
+    a.alu_ri(Alu::Cmp, Size::B64, Reg::RCX, 0x800);
+    a.jcc(Cond::Ae, three);
+    lead(a, 6, 0xC0);
+    cont(a, 17, 0);
+    a.store_imm(Size::B64, Mem::base(Reg::RAX, 8), 2);
+    a.jmp(done);
+    a.bind(three);
+    a.alu_ri(Alu::Cmp, Size::B64, Reg::RCX, 0x10000);
+    a.jcc(Cond::Ae, four);
+    lead(a, 12, 0xE0);
+    cont(a, 17, 6);
+    cont(a, 18, 0);
+    a.store_imm(Size::B64, Mem::base(Reg::RAX, 8), 3);
+    a.jmp(done);
+    a.bind(four);
+    lead(a, 18, 0xF0);
+    cont(a, 17, 12);
+    cont(a, 18, 6);
+    cont(a, 19, 0);
+    a.store_imm(Size::B64, Mem::base(Reg::RAX, 8), 4);
+    a.bind(done);
+    a.alu_ri(Alu::Add, Size::B64, Reg::RSP, 24);
+    a.ret();
+}
+
+/// Same length and same bytes.
+fn emit_str_eq(a: &mut Asm, at: Label) {
+    a.align(16, 0xCC);
+    a.bind(at);
+    let (no, yes, top) = (a.new_label(), a.new_label(), a.new_label());
+    a.load(Size::B64, Reg::RCX, Mem::base(Reg::RDI, 8));
+    a.load(Size::B64, Reg::RDX, Mem::base(Reg::RSI, 8));
+    a.alu_rr(Alu::Cmp, Size::B64, Reg::RCX, Reg::RDX);
+    a.jcc(Cond::Ne, no);
+    a.alu_ri(Alu::Add, Size::B64, Reg::RDI, 16);
+    a.alu_ri(Alu::Add, Size::B64, Reg::RSI, 16);
+    a.bind(top);
+    a.test_rr(Size::B64, Reg::RCX, Reg::RCX);
+    a.jcc(Cond::E, yes);
+    a.load(Size::B8, Reg::RAX, Mem::base(Reg::RDI, 0));
+    a.load(Size::B8, Reg::RDX, Mem::base(Reg::RSI, 0));
+    a.alu_rr(Alu::Cmp, Size::B64, Reg::RAX, Reg::RDX);
+    a.jcc(Cond::Ne, no);
+    a.alu_ri(Alu::Add, Size::B64, Reg::RDI, 1);
+    a.alu_ri(Alu::Add, Size::B64, Reg::RSI, 1);
+    a.alu_ri(Alu::Sub, Size::B64, Reg::RCX, 1);
+    a.jmp(top);
+    a.bind(yes);
+    a.mov_ri(Reg::RAX, 1);
+    a.ret();
+    a.bind(no);
+    a.mov_ri(Reg::RAX, 0);
+    a.ret();
+}
+
+/// Total length, one allocation, copy every part.
+fn emit_concat(a: &mut Asm, rt: Runtime, at: Label) {
+    a.align(16, 0xCC);
+    a.bind(at);
+    // Frame: [rsp] parts, [rsp+8] n, [rsp+16] total length.
+    a.alu_ri(Alu::Sub, Size::B64, Reg::RSP, 24);
+    a.store(Size::B64, Mem::base(Reg::RSP, 0), Reg::RDI);
+    a.store(Size::B64, Mem::base(Reg::RSP, 8), Reg::RSI);
+    a.mov_ri(Reg::RAX, 0);
+    a.mov_ri(Reg::RCX, 0);
+    let (sum, summed) = (a.new_label(), a.new_label());
+    a.bind(sum);
+    a.alu_rr(Alu::Cmp, Size::B64, Reg::RCX, Reg::RSI);
+    a.jcc(Cond::Ae, summed);
+    a.load(Size::B64, Reg::RDX, Mem::indexed(Reg::RDI, Reg::RCX, 8, 0));
+    a.alu_rm(Alu::Add, Size::B64, Reg::RAX, Mem::base(Reg::RDX, 8));
+    a.alu_ri(Alu::Add, Size::B64, Reg::RCX, 1);
+    a.jmp(sum);
+    a.bind(summed);
+    a.store(Size::B64, Mem::base(Reg::RSP, 16), Reg::RAX);
+    a.lea(Reg::RDI, Mem::base(Reg::RAX, 16));
+    a.call(rt.alloc);
+    a.store_imm(Size::B64, Mem::base(Reg::RAX, 0), 1);
+    a.load(Size::B64, Reg::RCX, Mem::base(Reg::RSP, 16));
+    a.store(Size::B64, Mem::base(Reg::RAX, 8), Reg::RCX);
+    a.mov_rr(Size::B64, Reg::R8, Reg::RAX);
+    a.lea(Reg::RDI, Mem::base(Reg::RAX, 16));
+    a.load(Size::B64, Reg::R9, Mem::base(Reg::RSP, 0));
+    a.load(Size::B64, Reg::R10, Mem::base(Reg::RSP, 8));
+    let (part, done) = (a.new_label(), a.new_label());
+    a.bind(part);
+    a.test_rr(Size::B64, Reg::R10, Reg::R10);
+    a.jcc(Cond::E, done);
+    a.load(Size::B64, Reg::RDX, Mem::base(Reg::R9, 0));
+    a.load(Size::B64, Reg::RCX, Mem::base(Reg::RDX, 8));
+    a.lea(Reg::RSI, Mem::base(Reg::RDX, 16));
+    copy_bytes(a, Reg::RDI, Reg::RSI, Reg::RCX);
+    a.alu_ri(Alu::Add, Size::B64, Reg::R9, 8);
+    a.alu_ri(Alu::Sub, Size::B64, Reg::R10, 1);
+    a.jmp(part);
+    a.bind(done);
+    a.mov_rr(Size::B64, Reg::RAX, Reg::R8);
+    a.alu_ri(Alu::Add, Size::B64, Reg::RSP, 24);
+    a.ret();
+}
+
+/// Append in place when the list is unique and has spare capacity; otherwise
+/// grow into a new list. Returns the tuple `(unit, list)`.
+fn emit_list_push(a: &mut Asm, rt: Runtime, at: Label) {
+    a.align(16, 0xCC);
+    a.bind(at);
+    // Frame: [rsp] list, [rsp+8] element, [rsp+16] heap flag, [rsp+24] result list, [rsp+32] capacity.
+    a.alu_ri(Alu::Sub, Size::B64, Reg::RSP, 56);
+    a.store(Size::B64, Mem::base(Reg::RSP, 0), Reg::RDI);
+    a.store(Size::B64, Mem::base(Reg::RSP, 8), Reg::RSI);
+    a.store(Size::B64, Mem::base(Reg::RSP, 16), Reg::RDX);
+    let (grow, append) = (a.new_label(), a.new_label());
+    a.load(Size::B64, Reg::RAX, Mem::base(Reg::RDI, 0));
+    a.alu_ri(Alu::Cmp, Size::B64, Reg::RAX, 1);
+    a.jcc(Cond::Ne, grow);
+    a.load(Size::B64, Reg::RCX, Mem::base(Reg::RDI, 8));
+    a.alu_rm(Alu::Cmp, Size::B64, Reg::RCX, Mem::base(Reg::RDI, 16));
+    a.jcc(Cond::Ae, grow);
+    a.store(Size::B64, Mem::base(Reg::RSP, 24), Reg::RDI);
+    a.jmp(append);
+    // New list with capacity max(4, 2 * len).
+    a.bind(grow);
+    a.load(Size::B64, Reg::RCX, Mem::base(Reg::RDI, 8));
+    a.alu_rr(Alu::Add, Size::B64, Reg::RCX, Reg::RCX);
+    a.mov_ri(Reg::RDX, 4);
+    a.alu_rr(Alu::Cmp, Size::B64, Reg::RCX, Reg::RDX);
+    a.cmov(Cond::B, Size::B64, Reg::RCX, Reg::RDX);
+    a.store(Size::B64, Mem::base(Reg::RSP, 32), Reg::RCX);
+    a.mov_rr(Size::B64, Reg::RDI, Reg::RCX);
+    a.shift_ri(Shift::Shl, Size::B64, Reg::RDI, 3);
+    a.alu_ri(Alu::Add, Size::B64, Reg::RDI, 24);
+    a.call(rt.alloc);
+    a.store(Size::B64, Mem::base(Reg::RSP, 24), Reg::RAX);
+    a.store_imm(Size::B64, Mem::base(Reg::RAX, 0), 1);
+    a.load(Size::B64, Reg::RCX, Mem::base(Reg::RSP, 32));
+    a.store(Size::B64, Mem::base(Reg::RAX, 16), Reg::RCX);
+    a.load(Size::B64, Reg::RSI, Mem::base(Reg::RSP, 0));
+    a.load(Size::B64, Reg::RCX, Mem::base(Reg::RSI, 8));
+    a.store(Size::B64, Mem::base(Reg::RAX, 8), Reg::RCX);
+    // Copy the elements; copies out of a shared list are new references.
+    let (copy, copied) = (a.new_label(), a.new_label());
+    a.mov_ri(Reg::RDX, 0);
+    a.bind(copy);
+    a.alu_rr(Alu::Cmp, Size::B64, Reg::RDX, Reg::RCX);
+    a.jcc(Cond::Ae, copied);
+    a.load(Size::B64, Reg::R8, Mem::indexed(Reg::RSI, Reg::RDX, 8, 24));
+    a.store(Size::B64, Mem::indexed(Reg::RAX, Reg::RDX, 8, 24), Reg::R8);
+    let next = a.new_label();
+    a.load(Size::B64, Reg::R9, Mem::base(Reg::RSP, 16));
+    a.test_rr(Size::B64, Reg::R9, Reg::R9);
+    a.jcc(Cond::E, next);
+    a.load(Size::B64, Reg::R9, Mem::base(Reg::RSI, 0));
+    a.alu_ri(Alu::Cmp, Size::B64, Reg::R9, 1);
+    a.jcc(Cond::E, next);
+    emit_dup(a, Reg::R8);
+    a.bind(next);
+    a.alu_ri(Alu::Add, Size::B64, Reg::RDX, 1);
+    a.jmp(copy);
+    a.bind(copied);
+    // Release the old list: freed when unique (its elements moved), otherwise one reference less.
+    let (shared, released) = (a.new_label(), a.new_label());
+    a.load(Size::B64, Reg::R9, Mem::base(Reg::RSI, 0));
+    a.alu_ri(Alu::Cmp, Size::B64, Reg::R9, 1);
+    a.jcc(Cond::Ne, shared);
+    a.mov_rr(Size::B64, Reg::RDI, Reg::RSI);
+    a.call(rt.free);
+    a.jmp(released);
+    a.bind(shared);
+    a.alu_ri(Alu::Sub, Size::B64, Reg::R9, 1);
+    a.store(Size::B64, Mem::base(Reg::RSI, 0), Reg::R9);
+    a.bind(released);
+    // Append. The element is borrowed: the list stores a new reference to it.
+    a.bind(append);
+    let scalar = a.new_label();
+    a.load(Size::B64, Reg::RDX, Mem::base(Reg::RSP, 8));
+    a.load(Size::B64, Reg::R9, Mem::base(Reg::RSP, 16));
+    a.test_rr(Size::B64, Reg::R9, Reg::R9);
+    a.jcc(Cond::E, scalar);
+    emit_dup(a, Reg::RDX);
+    a.bind(scalar);
+    a.load(Size::B64, Reg::RAX, Mem::base(Reg::RSP, 24));
+    a.load(Size::B64, Reg::RCX, Mem::base(Reg::RAX, 8));
+    a.store(Size::B64, Mem::indexed(Reg::RAX, Reg::RCX, 8, 24), Reg::RDX);
+    a.alu_ri(Alu::Add, Size::B64, Reg::RCX, 1);
+    a.store(Size::B64, Mem::base(Reg::RAX, 8), Reg::RCX);
+    // Result tuple (unit, list).
+    a.mov_ri(Reg::RDI, 24);
+    a.call(rt.alloc);
+    a.store_imm(Size::B64, Mem::base(Reg::RAX, 0), 1);
+    a.store_imm(Size::B64, Mem::base(Reg::RAX, 8), 0);
+    a.load(Size::B64, Reg::RCX, Mem::base(Reg::RSP, 24));
+    a.store(Size::B64, Mem::base(Reg::RAX, 16), Reg::RCX);
+    a.alu_ri(Alu::Add, Size::B64, Reg::RSP, 56);
+    a.ret();
+}

@@ -241,7 +241,7 @@ pub fn link(img: &Image) -> Result<Vec<u8>, String> {
 }
 
 /// Compile a program into a Windows executable.
-pub fn build_exe(prog: &crate::sir::Program, cx: &crate::tyctx::TyCtx, opts: crate::runtime::RuntimeOptions) -> Result<Vec<u8>, Vec<String>> {
+pub fn build_exe(prog: &crate::sir::Program, cx: &mut crate::tyctx::TyCtx, opts: crate::runtime::RuntimeOptions) -> Result<Vec<u8>, Vec<String>> {
     let native = crate::codegen::compile(prog, cx, crate::codegen::Target::Windows, opts)?;
     let entry = native.asm.label_pos(native.entry.expect("windows target has an entry")).unwrap();
     let imports = [("kernel32.dll", crate::runtime::WINDOWS_IMPORTS.to_vec())];

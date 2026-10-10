@@ -139,9 +139,9 @@ fn build(args: &[String]) -> ExitCode {
     let mut diags = vec![];
     let built = driver::build(&file, &mut diags, Options::default());
     report(&mut diags, &file);
-    let Some((prog, cx)) = built else { return ExitCode::FAILURE };
+    let Some((prog, mut cx)) = built else { return ExitCode::FAILURE };
     let opts = siqod::runtime::RuntimeOptions { check_leaks: args.iter().any(|a| a == "--check-leaks") };
-    let image = if linux { siqod::elf::build_elf(&prog, &cx, opts) } else { siqod::pe::build_exe(&prog, &cx, opts) };
+    let image = if linux { siqod::elf::build_elf(&prog, &mut cx, opts) } else { siqod::pe::build_exe(&prog, &mut cx, opts) };
     match image {
         Ok(bytes) => match write_executable(&out, &bytes) {
             Ok(()) => {

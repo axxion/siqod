@@ -40,7 +40,7 @@ A non-exhaustive `match`, as reported by `siq check --json`:
 
 ## Status
 
-Early development. The front end is complete, programs run on the SIR interpreter, and scalar programs compile to native Windows and Linux executables with no external tools. Aggregates and the memory model are next.
+Early development. The front end is complete, and programs compile to native Windows and Linux executables with no external tools: structs, enums, closures, lists and strings, managed by compiler-inserted reference counting with copy-on-write. The standard library is next.
 
 | Component | State |
 |---|---|
@@ -50,8 +50,9 @@ Early development. The front end is complete, programs run on the SIR interprete
 | Exhaustiveness, contracts, effects, ownership | done |
 | SIR (SSA) and lowering | done |
 | Interpreter, `siq run`, `siq test` | done |
-| Native x86-64 backend, PE and ELF linkers | done (scalar code) |
-| Memory model, core library | next |
+| Native x86-64 backend, PE and ELF linkers | done |
+| Reference counting, copy-on-write, allocator | done |
+| Standard library | next |
 | Core library, formatter | planned |
 
 See [docs/roadmap.md](docs/roadmap.md) and [docs/tasks.md](docs/tasks.md).
