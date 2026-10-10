@@ -17,6 +17,7 @@ pub mod lower;
 pub mod ownership;
 pub mod parser;
 pub mod pe;
+pub mod rc;
 pub mod resolve;
 pub mod runtime;
 pub mod sir;

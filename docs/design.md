@@ -234,6 +234,8 @@ Goals: memory safety, no garbage collector, no lifetime annotations, performance
 | `Shared[T]` | Cross-thread: atomic count plus lock, `s.lock(|mut v| ...)`. |
 | `Atomic[T]` | Lock-free atomics. |
 
+**Reference counting.** The compiler inserts every count operation; there is no tracing collector. From liveness, a value is `dup`ed only when it is consumed and still needed, and `drop`ped right after its last use. `x: T` parameters are borrowed and cost nothing; `own` and `mut` parameters, results, constructors and block arguments transfer ownership. Updating a uniquely owned value mutates it in place; a shared one is copied first (copy-on-write).
+
 **Object layout.** Heap-backed values are pointers to `[reference count | payload]`. A string is `[rc | len | UTF-8 bytes]`; string literals live in read-only data with `rc = -1`, which marks them immortal, so they are never counted or freed.
 
 **Low level.** `Arena` and `Pool` allocators. Inside `unsafe { }`: raw `Ptr[T]`, volatile access, `asm`, address arithmetic, permitted only in functions declaring `!unsafe`.

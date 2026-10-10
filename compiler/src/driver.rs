@@ -34,7 +34,8 @@ pub fn build(file: &SourceFile, diags: &mut Vec<Diag>, opts: Options) -> Option<
     if diag::has_errors(diags) {
         return None;
     }
-    let prog = lower::lower(&c.module, &c.res, &mut c.cx, &c.tr, opts);
+    let mut prog = lower::lower(&c.module, &c.res, &mut c.cx, &c.tr, opts);
+    crate::rc::insert(&mut prog, &c.cx);
     Some((prog, c.cx))
 }
 

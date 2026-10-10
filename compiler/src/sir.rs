@@ -90,6 +90,10 @@ pub enum Inst {
     /// Closure value: function plus captured values (passed as its first parameters).
     Closure(FuncId, Vec<Value>),
     Asm(String),
+    /// Take one more reference to a heap value.
+    Dup(Value),
+    /// Release one reference; the object is freed when the count reaches zero.
+    Drop(Value),
 }
 
 #[derive(Clone, Debug)]
@@ -129,7 +133,7 @@ impl Inst {
         match self {
             Inst::Const(_) | Inst::Asm(_) => vec![],
             Inst::Bin(_, a, b) | Inst::SetField(a, _, b) => vec![*a, *b],
-            Inst::Un(_, a) | Inst::TupleGet(a, _) | Inst::Field(a, _) | Inst::Tag(a) | Inst::VariantField(a, _, _) => vec![*a],
+            Inst::Dup(a) | Inst::Drop(a) | Inst::Un(_, a) | Inst::TupleGet(a, _) | Inst::Field(a, _) | Inst::Tag(a) | Inst::VariantField(a, _, _) => vec![*a],
             Inst::Call(_, xs) | Inst::CallExtern(_, xs) | Inst::Builtin(_, xs) | Inst::Tuple(xs) | Inst::Struct(_, xs) | Inst::Variant(_, _, xs) | Inst::Closure(_, xs) => xs.clone(),
             Inst::CallIndirect(f, xs) => std::iter::once(*f).chain(xs.iter().copied()).collect(),
         }
@@ -164,13 +168,16 @@ pub struct Func {
     pub ret: TyId,
     /// Indices of `mut` parameters, returned after the result.
     pub mut_params: Vec<usize>,
+    /// Per parameter: borrowed (the caller keeps ownership) or owned.
+    pub borrowed: Vec<bool>,
     pub blocks: Vec<Block>,
     pub values: Vec<ValueData>,
 }
 
 impl Func {
     pub fn new(name: String, params: Vec<TyId>, ret: TyId, mut_params: Vec<usize>) -> Func {
-        let mut f = Func { name, params: params.clone(), ret, mut_params, blocks: vec![], values: vec![] };
+        let borrowed = vec![false; params.len()];
+        let mut f = Func { name, params: params.clone(), ret, mut_params, borrowed, blocks: vec![], values: vec![] };
         let entry = f.new_block();
         for t in params {
             f.add_param(entry, t);
@@ -491,6 +498,8 @@ fn print_func(s: &mut String, p: &Program, f: &Func, cx: &TyCtx) {
                 Inst::VariantField(v, vi, fi) => format!("variant_field v{}.{vi}.{fi}", v.0),
                 Inst::Closure(fid, xs) => format!("closure {}({})", p.funcs.get(fid.0 as usize).map_or("?", |f| f.name.as_str()), vlist(xs)),
                 Inst::Asm(a) => format!("asm {a:?}"),
+                Inst::Dup(a) => format!("dup v{}", a.0),
+                Inst::Drop(a) => format!("drop v{}", a.0),
             };
             let _ = writeln!(s, "  v{}: {} = {rhs}", v.0, cx.show(f.ty(v)));
         }

@@ -50,7 +50,7 @@ struct InstKey {
 
 /// Library methods that change their receiver. Until the core library has
 /// signatures (1.10) these return `(result, new_receiver)`.
-const MUTATING_BUILTINS: &[&str] = &["push", "pop", "insert", "remove", "clear", "sort", "reverse", "extend", "truncate", "set", "append"];
+pub const MUTATING_BUILTINS: &[&str] = &["push", "pop", "insert", "remove", "clear", "sort", "reverse", "extend", "truncate", "set", "append"];
 
 pub struct Lowerer<'a> {
     module: &'a Module,
@@ -221,7 +221,14 @@ impl<'a> Lowerer<'a> {
         if !shown.is_empty() {
             name = format!("{name}[{}]", shown.join(", "));
         }
-        let func = Func::new(name, params, ret, muts);
+        let mut func = Func::new(name, params, ret, muts);
+        // `x: T` parameters are borrowed; `own` and `mut` parameters are owned.
+        let mut modes = vec![];
+        if let Some(m) = sig.self_mode {
+            modes.push(m);
+        }
+        modes.extend(sig.params.iter().map(|p| p.mode));
+        func.borrowed = modes.iter().map(|m| *m == ParamMode::Borrow).collect();
         let mut fl = FnLower::new(self, func, subst, ret);
         fl.self_ty = self_ty;
         let Some(body) = &decl.body else { return };
@@ -1538,7 +1545,9 @@ impl<'l, 'a> FnLower<'l, 'a> {
         let fid = self.l.reserve(name.clone());
         let mut all = cap_tys.clone();
         all.extend(ptys.iter().copied());
-        let func = Func::new(name, all, ret, vec![]);
+        let mut func = Func::new(name, all, ret, vec![]);
+        // Closures borrow their captures (owned by the closure object) and their arguments.
+        func.borrowed = vec![true; func.params.len()];
         let subst = self.subst.clone();
         let self_ty = self.self_ty;
         let mut fl = FnLower::new(self.l, func, subst, ret);

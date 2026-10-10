@@ -21,7 +21,9 @@ Work proceeds top to bottom. A task is done when it is implemented, covered by t
 - [x] 1.8b Instruction selection, linear-scan register allocation
 - [x] 1.8c PE/COFF linker; first native Windows executable
 - [x] 1.8d ELF linker; Linux executables
-- [ ] 1.9b Runtime memory: reference counting, copy-on-write, allocator
+- [x] 1.9b-1 Reference counting in SIR (Perceus-style `dup`/`drop` from liveness), checked by a shadow-count mode of the interpreter
+- [ ] 1.9b-2 Runtime allocator and writable data sections (PE, ELF)
+- [ ] 1.9b-3 Native aggregates: structs, tuples, enums, closures, strings, lists; copy-on-write; leak and use-after-free checks
 - [ ] 1.10 Core library: str, list, map, set, io, fs, fmt, math
 - [ ] 1.11 `siq test` with `prop` blocks
 - [ ] 1.12 `siq fmt`
@@ -47,3 +49,4 @@ Work proceeds top to bottom. A task is done when it is implemented, covered by t
 - **1.8b** `codegen.rs`: SIR to x86-64 for scalar code (all integer widths, `Bool`, `Char`, `Float`, calls, control flow). Block-level liveness, linear-scan allocation with callee-saved registers for values live across calls and spill slots under pressure, parallel moves for block and call arguments, width-exact overflow, division and shift traps. Differential tests run native code against the interpreter. Aggregates follow with the memory model (1.9b); float `%` uses `x - trunc(x/y)*y` until the runtime provides `fmod`.
 - **1.8c** `pe.rs` writes PE32+ console executables (imports, IAT, an empty relocation block for ASLR, zero timestamps for reproducibility); `runtime.rs` emits the entry point and the `print` and `trap` routines bridging System V to the Windows x64 convention. String literals are static `[rc = -1 | len | bytes]` objects. `siq build` produces a 2 KB hello world; traps print `error: <message>` and exit with 101. Tests run the executables.
 - **1.8d** `elf.rs` writes static position-independent ELF executables (one R+X segment, non-executable stack); the Linux runtime uses `write` and `exit_group` system calls with no libc. Hello world is 663 bytes. `siq build --target linux` cross-compiles from any host. CI (`.github/workflows/ci.yml`) runs the test suite and native hello world on Ubuntu and Windows.
+- **1.9b-1** `rc.rs`: `dup`/`drop` insertion from instruction-level liveness after critical-edge splitting; parameter modes decide borrowing. The interpreter's shadow-count mode models copy-on-write and reports use after free, double free and leaks; `tests/rc.rs` runs structs, enums, options, results, closures, lists and early returns with zero leaks. Runtime calls now count as clobbering in register allocation.

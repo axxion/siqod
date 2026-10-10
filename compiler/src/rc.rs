@@ -1,0 +1,275 @@
+//! Reference-count insertion (in the style of Perceus, Reinking et al. 2021).
+//!
+//! Every heap value has exactly one owner at each program point. An
+//! instruction either *consumes* an operand (takes over its reference) or
+//! *borrows* it. From precise liveness:
+//! - a consumed operand that is still needed afterwards is `dup`ed first,
+//! - an owned value is `drop`ped right after its last use,
+//! - values that die on a control-flow edge are dropped at the start of the
+//!   successor (critical edges are split first so that this is well defined).
+//!
+//! Ownership follows the language: `x: T` parameters are borrowed, `own` and
+//! `mut` parameters are owned, results, block parameters and field loads are
+//! owned. Constructors, `return`, block arguments and copy-on-write updates
+//! consume their operands; reads, comparisons and borrowed arguments borrow.
+
+use std::collections::{HashMap, HashSet};
+
+use crate::sir::{BlockId, Func, Inst, Program, Term, Value, ValueDef};
+use crate::tyctx::TyCtx;
+use crate::types::{AdtKind, Ty, TyId};
+
+/// Does a value of this type live on the heap (and so carry a reference count)?
+pub fn is_heap(cx: &TyCtx, t: TyId) -> bool {
+    match cx.get(t) {
+        Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Unit | Ty::Never | Ty::Error | Ty::Var(_) | Ty::Param(_) | Ty::Const(_) => false,
+        // Enums without payloads are plain tags.
+        Ty::Adt(id, _) => match &cx.adt(*id).kind {
+            AdtKind::Enum(vs) => vs.iter().any(|v| !v.fields.is_empty()),
+            AdtKind::Struct(_) => true,
+        },
+        _ => true,
+    }
+}
+
+/// Library operations that take over their first argument (they return the updated value).
+fn builtin_consumes(name: &str, i: usize) -> bool {
+    i == 0 && (name == "index_set" || name.rsplit('.').next().is_some_and(|m| crate::lower::MUTATING_BUILTINS.contains(&m)) && name.contains('.'))
+}
+
+pub fn insert(prog: &mut Program, cx: &TyCtx) {
+    let borrowed: Vec<Vec<bool>> = prog.funcs.iter().map(|f| f.borrowed.clone()).collect();
+    for f in &mut prog.funcs {
+        split_edges(f);
+        insert_func(f, cx, &borrowed);
+    }
+}
+
+/// Split critical edges and move branch arguments onto trampoline blocks, so
+/// that every edge into a block with several predecessors comes from a block
+/// with a single successor, and `Branch`/`Switch` carry no arguments.
+pub fn split_edges(f: &mut Func) {
+    let preds = f.preds();
+    let n = f.blocks.len();
+    for b in 0..n {
+        let Some(term) = f.blocks[b].term.clone() else { continue };
+        let tramp = |f: &mut Func, target: BlockId, args: Vec<Value>| -> BlockId {
+            if args.is_empty() && preds[target.0 as usize].len() <= 1 {
+                return target;
+            }
+            let nb = f.new_block();
+            f.blocks[nb.0 as usize].term = Some(Term::Jump(target, args));
+            nb
+        };
+        let new = match term {
+            Term::Branch(c, t, ta, e, ea) => {
+                let t2 = tramp(f, t, ta);
+                let e2 = tramp(f, e, ea);
+                Term::Branch(c, t2, vec![], e2, vec![])
+            }
+            Term::Switch(v, cases, d) => {
+                let cases = cases.into_iter().map(|(k, t)| (k, tramp(f, t, vec![]))).collect();
+                let d2 = tramp(f, d, vec![]);
+                Term::Switch(v, cases, d2)
+            }
+            other => other,
+        };
+        f.blocks[b].term = Some(new);
+    }
+}
+
+/// Operands of an instruction, split into consumed and borrowed.
+fn operand_modes(inst: &Inst, borrowed: &[Vec<bool>]) -> (Vec<Value>, Vec<Value>) {
+    let (mut c, mut b) = (vec![], vec![]);
+    match inst {
+        Inst::Struct(_, xs) | Inst::Tuple(xs) | Inst::Variant(_, _, xs) | Inst::Closure(_, xs) => c.extend(xs),
+        Inst::SetField(v, _, x) => c.extend([*v, *x]),
+        Inst::Call(fid, args) => {
+            let modes = &borrowed[fid.0 as usize];
+            for (i, a) in args.iter().enumerate() {
+                if modes.get(i).copied().unwrap_or(true) { b.push(*a) } else { c.push(*a) }
+            }
+        }
+        Inst::Builtin(name, args) => {
+            for (i, a) in args.iter().enumerate() {
+                if name == "list" || builtin_consumes(name, i) { c.push(*a) } else { b.push(*a) }
+            }
+        }
+        Inst::Dup(_) | Inst::Drop(_) => {}
+        other => b.extend(other.uses()),
+    }
+    (c, b)
+}
+
+fn insert_func(f: &mut Func, cx: &TyCtx, borrowed: &[Vec<bool>]) {
+    let heap: Vec<bool> = f.values.iter().map(|v| is_heap(cx, v.ty)).collect();
+    // Borrowed parameters are never owned here: consuming them needs a `dup`, and they are never dropped.
+    let entry_params = f.blocks[0].params.clone();
+    let not_owned: HashSet<Value> = entry_params.iter().zip(&f.borrowed).filter(|(_, b)| **b).map(|(v, _)| *v).collect();
+    let is_rc = |v: &Value| heap[v.0 as usize];
+
+    // Block-level liveness of heap values.
+    let order = f.rpo();
+    let nb = f.blocks.len();
+    let mut gen_kill: Vec<(HashSet<Value>, HashSet<Value>)> = vec![Default::default(); nb];
+    for &b in &order {
+        let blk = &f.blocks[b.0 as usize];
+        let (g, k) = &mut gen_kill[b.0 as usize];
+        k.extend(blk.params.iter().copied());
+        for &v in &blk.insts {
+            if let ValueDef::Inst(i) = &f.values[v.0 as usize].def {
+                for u in i.uses() {
+                    if is_rc(&u) && !k.contains(&u) {
+                        g.insert(u);
+                    }
+                }
+            }
+            k.insert(v);
+        }
+        for u in term_uses(blk.term.as_ref().unwrap()) {
+            if is_rc(&u) && !k.contains(&u) {
+                g.insert(u);
+            }
+        }
+    }
+    let mut live_in: Vec<HashSet<Value>> = vec![HashSet::new(); nb];
+    let mut live_out: Vec<HashSet<Value>> = vec![HashSet::new(); nb];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in order.iter().rev() {
+            let bi = b.0 as usize;
+            let mut out = HashSet::new();
+            for s in f.blocks[bi].term.as_ref().unwrap().successors() {
+                out.extend(live_in[s.0 as usize].iter().copied());
+            }
+            let (g, k) = &gen_kill[bi];
+            let mut inn: HashSet<Value> = out.difference(k).copied().collect();
+            inn.extend(g.iter().copied());
+            if inn != live_in[bi] || out != live_out[bi] {
+                live_in[bi] = inn;
+                live_out[bi] = out;
+                changed = true;
+            }
+        }
+    }
+    let preds = f.preds();
+    let unit = f.values.iter().find(|v| matches!(cx.get(v.ty), Ty::Unit)).map(|v| v.ty).unwrap_or(cx.common.unit);
+
+    for &b in &order {
+        let bi = b.0 as usize;
+        let mut live: HashSet<Value> = live_out[bi].clone();
+        // Rebuilt instruction list, collected in reverse.
+        let mut rev: Vec<Inst> = vec![];
+        let mut rev_vals: Vec<Option<Value>> = vec![];
+        let push = |rev: &mut Vec<Inst>, rv: &mut Vec<Option<Value>>, i: Inst| {
+            rev.push(i);
+            rv.push(None);
+        };
+        // Terminator: `return` and jump arguments are consumed.
+        let consumed: Vec<Value> = match f.blocks[bi].term.as_ref().unwrap() {
+            Term::Return(v) => vec![*v],
+            Term::Jump(_, args) => args.clone(),
+            _ => vec![],
+        };
+        let mut seen: HashMap<Value, usize> = HashMap::new();
+        for v in consumed.iter().filter(|v| is_rc(v)) {
+            *seen.entry(*v).or_default() += 1;
+        }
+        let mut seen_sorted: Vec<(Value, usize)> = seen.iter().map(|(v, k)| (*v, *k)).collect();
+        seen_sorted.sort();
+        for (v, k) in &seen_sorted {
+            let dups = if not_owned.contains(v) { *k } else { k - 1 + usize::from(live.contains(v)) };
+            for _ in 0..dups {
+                push(&mut rev, &mut rev_vals, Inst::Dup(*v));
+            }
+        }
+        let _ = &seen;
+        live.extend(seen.keys().copied());
+        // Instructions, backwards.
+        let insts = f.blocks[bi].insts.clone();
+        for &r in insts.iter().rev() {
+            let ValueDef::Inst(inst) = f.values[r.0 as usize].def.clone() else { continue };
+            let mut after: Vec<Inst> = vec![];
+            if is_rc(&r) && !live.contains(&r) {
+                after.push(Inst::Drop(r));
+            }
+            live.remove(&r);
+            let (cons, bor) = operand_modes(&inst, borrowed);
+            let mut mult: HashMap<Value, usize> = HashMap::new();
+            for v in cons.iter().filter(|v| is_rc(v)) {
+                *mult.entry(*v).or_default() += 1;
+            }
+            let mut bor: Vec<Value> = bor.into_iter().filter(|v| is_rc(v)).collect();
+            bor.sort();
+            bor.dedup();
+            let mut mult_sorted: Vec<(Value, usize)> = mult.iter().map(|(v, k)| (*v, *k)).collect();
+            mult_sorted.sort();
+            let mut before: Vec<Inst> = vec![];
+            for (v, k) in &mult_sorted {
+                let still_needed = live.contains(v) || bor.contains(v);
+                let dups = if not_owned.contains(v) { *k } else { k - 1 + usize::from(still_needed) };
+                for _ in 0..dups {
+                    before.push(Inst::Dup(*v));
+                }
+            }
+            for v in &bor {
+                if !live.contains(v) && !mult.contains_key(v) && !not_owned.contains(v) {
+                    after.push(Inst::Drop(*v));
+                }
+            }
+            live.extend(mult_sorted.iter().map(|(v, _)| *v));
+            live.extend(bor.iter().copied());
+            for i in after.into_iter().rev() {
+                push(&mut rev, &mut rev_vals, i);
+            }
+            rev.push(inst);
+            rev_vals.push(Some(r));
+            for i in before.into_iter().rev() {
+                push(&mut rev, &mut rev_vals, i);
+            }
+        }
+        // Block start: unused parameters, and values that die on the incoming edge.
+        let mut start: Vec<Inst> = vec![];
+        for p in f.blocks[bi].params.clone() {
+            if is_rc(&p) && !live.contains(&p) && !not_owned.contains(&p) {
+                start.push(Inst::Drop(p));
+            }
+        }
+        if preds[bi].len() == 1 {
+            let p = preds[bi][0].0 as usize;
+            let mut dying: Vec<Value> = live_out[p].iter().filter(|v| !live_in[bi].contains(v) && !not_owned.contains(v)).copied().collect();
+            dying.sort();
+            start.extend(dying.into_iter().map(Inst::Drop));
+        }
+        // Materialize: new values for inserted instructions.
+        let mut new_insts: Vec<Value> = vec![];
+        for i in start {
+            new_insts.push(f_push(f, i, unit));
+        }
+        for (inst, existing) in rev.into_iter().zip(rev_vals).rev() {
+            match existing {
+                Some(v) => new_insts.push(v),
+                None => new_insts.push(f_push(f, inst, unit)),
+            }
+        }
+        f.blocks[bi].insts = new_insts;
+    }
+}
+
+/// Create a value for an inserted instruction without placing it in a block.
+fn f_push(f: &mut Func, inst: Inst, ty: TyId) -> Value {
+    let v = Value(f.values.len() as u32);
+    f.values.push(crate::sir::ValueData { ty, def: ValueDef::Inst(inst) });
+    v
+}
+
+fn term_uses(t: &Term) -> Vec<Value> {
+    match t {
+        Term::Jump(_, a) => a.clone(),
+        Term::Branch(c, _, a, _, b) => std::iter::once(*c).chain(a.iter().copied()).chain(b.iter().copied()).collect(),
+        Term::Switch(v, _, _) => vec![*v],
+        Term::Return(v) => vec![*v],
+        _ => vec![],
+    }
+}

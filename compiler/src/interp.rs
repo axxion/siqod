@@ -51,13 +51,122 @@ pub struct Interp<'p> {
     /// Output of `io.print`; written to stdout when `echo` is set.
     pub out: RefCell<String>,
     pub echo: bool,
+    /// Shadow reference counts, checking the `dup`/`drop` instructions (see `Shadow`).
+    pub rc: Option<Shadow>,
+}
+
+/// Explicit reference counts tracked next to the interpreter's own `Rc`s.
+///
+/// Every heap object created by the program gets a count of 1; `dup` and
+/// `drop` adjust it; a count of zero frees the object and releases its
+/// children. Using a freed object, freeing twice, and objects still alive at
+/// the end are reported. Objects are kept alive in `keep` so their addresses
+/// (the identities) are never reused during a run.
+#[derive(Default)]
+pub struct Shadow {
+    counts: std::collections::HashMap<usize, (i64, bool)>,
+    immortal: std::collections::HashSet<usize>,
+    keep: Vec<Val>,
+    pub errors: Vec<String>,
+}
+
+/// Identity of a tracked heap object. Payload-less variants and literals are not tracked.
+fn ident(v: &Val) -> Option<usize> {
+    match v {
+        Val::Agg(xs) => Some(Rc::as_ptr(xs) as *const u8 as usize),
+        Val::Variant(_, xs) if !xs.is_empty() => Some(Rc::as_ptr(xs) as *const u8 as usize),
+        Val::List(xs) => Some(Rc::as_ptr(xs) as *const u8 as usize),
+        Val::Closure(_, xs) => Some(Rc::as_ptr(xs) as *const u8 as usize),
+        Val::Str(s) => Some(Rc::as_ptr(s) as *const u8 as usize),
+        _ => None,
+    }
+}
+
+fn children(v: &Val) -> Vec<Val> {
+    match v {
+        Val::Agg(xs) | Val::Variant(_, xs) | Val::List(xs) | Val::Closure(_, xs) => xs.as_ref().clone(),
+        _ => vec![],
+    }
+}
+
+impl Shadow {
+    fn alive(&self, v: &Val) -> Option<bool> {
+        let id = ident(v)?;
+        if self.immortal.contains(&id) {
+            return None;
+        }
+        self.counts.get(&id).map(|c| c.1)
+    }
+
+    /// A new object owning +1 on each child (`dup_children`) or taking over the children's references.
+    fn adopt(&mut self, v: &Val, dup_children: bool) {
+        let Some(id) = ident(v) else { return };
+        if self.immortal.contains(&id) {
+            return;
+        }
+        match self.counts.get_mut(&id) {
+            Some((c, true)) => *c += 1,
+            Some((_, false)) => self.errors.push(format!("use after free: {v:?}")),
+            None => {
+                self.counts.insert(id, (1, true));
+                self.keep.push(v.clone());
+                for c in children(v) {
+                    match self.alive(&c) {
+                        Some(true) if dup_children => self.dup(&c),
+                        Some(true) => {}
+                        Some(false) => self.errors.push(format!("use after free: {c:?}")),
+                        None => self.adopt(&c, true),
+                    }
+                }
+            }
+        }
+    }
+
+    fn dup(&mut self, v: &Val) {
+        let Some(id) = ident(v) else { return };
+        match self.counts.get_mut(&id) {
+            Some((c, true)) => *c += 1,
+            Some((_, false)) => self.errors.push(format!("dup after free: {v:?}")),
+            None => {}
+        }
+    }
+
+    pub fn release(&mut self, v: &Val) {
+        let Some(id) = ident(v) else { return };
+        match self.counts.get_mut(&id) {
+            Some((c, true)) => {
+                *c -= 1;
+                if *c == 0 {
+                    self.counts.get_mut(&id).unwrap().1 = false;
+                    for ch in children(v) {
+                        self.release(&ch);
+                    }
+                }
+            }
+            Some((_, false)) => self.errors.push(format!("double free: {v:?}")),
+            None => {}
+        }
+    }
+
+    /// The object was handed over unchanged to a replacement (copy-on-write in place).
+    fn retire(&mut self, v: &Val) {
+        if let Some(id) = ident(v)
+            && let Some(e) = self.counts.get_mut(&id)
+        {
+            e.1 = false;
+        }
+    }
+
+    pub fn live(&self) -> usize {
+        self.counts.values().filter(|(c, alive)| *alive && *c > 0).count()
+    }
 }
 
 const MAX_DEPTH: u32 = 10_000;
 
 impl<'p> Interp<'p> {
     pub fn new(prog: &'p Program, cx: &'p TyCtx) -> Self {
-        Interp { prog, cx, depth: 0, fuel: u64::MAX, out: RefCell::new(String::new()), echo: false }
+        Interp { prog, cx, depth: 0, fuel: u64::MAX, out: RefCell::new(String::new()), echo: false, rc: None }
     }
 
     pub fn call(&mut self, fid: FuncId, args: Vec<Val>) -> R<Val> {
@@ -89,7 +198,13 @@ impl<'p> Interp<'p> {
                 }
                 self.fuel -= 1;
                 let ValueDef::Inst(inst) = &f.values[v.0 as usize].def else { continue };
+                if self.rc.is_some() {
+                    self.rc_before(f, inst, &vals);
+                }
                 let r = self.inst(f, inst, v, &vals)?;
+                if self.rc.is_some() {
+                    self.rc_after(f, inst, v, &r, &vals);
+                }
                 vals[v.0 as usize] = r;
             }
             let get = |x: &Value| vals[x.0 as usize].clone();
@@ -166,6 +281,10 @@ impl<'p> Interp<'p> {
             },
             Inst::SetField(v, i, x) => match get(v) {
                 Val::Agg(mut xs) => {
+                    if self.rc.is_some() {
+                        // Fresh identity, so the shadow can model copy-on-write explicitly.
+                        xs = Rc::new(xs.as_ref().clone());
+                    }
                     Rc::make_mut(&mut xs)[*i as usize] = get(x);
                     Val::Agg(xs)
                 }
@@ -181,7 +300,87 @@ impl<'p> Interp<'p> {
                 other => return trap(format!("variant field of {other:?}")),
             },
             Inst::Closure(fid, caps) => Val::Closure(*fid, Rc::new(caps.iter().map(get).collect())),
+            // Memory is managed by `Rc` here; explicit counts are checked by `rc_check` mode.
+            Inst::Dup(_) | Inst::Drop(_) => Val::Unit,
         })
+    }
+
+    fn heap(&self, f: &Func, v: Value) -> bool {
+        crate::rc::is_heap(self.cx, f.ty(v))
+    }
+
+    fn rc_before(&mut self, f: &Func, inst: &Inst, vals: &[Val]) {
+        let operands: Vec<Value> = inst.uses();
+        let sh = self.rc.as_mut().unwrap();
+        for o in operands {
+            let v = &vals[o.0 as usize];
+            if sh.alive(v) == Some(false) {
+                sh.errors.push(format!("{}: use after free of v{}", f.name, o.0));
+            }
+        }
+    }
+
+    fn rc_after(&mut self, f: &Func, inst: &Inst, me: Value, r: &Val, vals: &[Val]) {
+        let heap_result = self.heap(f, me);
+        let get = |x: &Value| vals[x.0 as usize].clone();
+        let sh = self.rc.as_mut().unwrap();
+        match inst {
+            Inst::Dup(x) => sh.dup(&get(x)),
+            Inst::Drop(x) => sh.release(&get(x)),
+            Inst::Const(Const::Str(_)) => {
+                if let Some(id) = ident(r) {
+                    sh.immortal.insert(id);
+                    sh.keep.push(r.clone());
+                }
+            }
+            // Constructors take over their operands' references.
+            Inst::Struct(..) | Inst::Tuple(..) | Inst::Variant(..) | Inst::Closure(..) => sh.adopt(r, false),
+            Inst::Builtin(n, _) if n == "list" => sh.adopt(r, false),
+            Inst::SetField(v, i, _) => {
+                let old = get(v);
+                let Val::Agg(old_xs) = &old else { return };
+                let id = ident(&old).unwrap();
+                let count = sh.counts.get(&id).map(|c| c.0).unwrap_or(1);
+                if count == 1 {
+                    // Unique: updated in place. The replaced child is released.
+                    sh.retire(&old);
+                    sh.counts.insert(ident(r).unwrap(), (1, true));
+                    sh.keep.push(r.clone());
+                    sh.release(&old_xs[*i as usize]);
+                } else {
+                    // Shared: copied. The copy holds +1 on every child but the new one.
+                    sh.release(&old);
+                    sh.counts.insert(ident(r).unwrap(), (1, true));
+                    sh.keep.push(r.clone());
+                    for (k, c) in children(r).iter().enumerate() {
+                        if k != *i as usize {
+                            sh.dup(c);
+                        }
+                    }
+                }
+            }
+            // Loads return owned references.
+            Inst::Field(..) | Inst::TupleGet(..) | Inst::VariantField(..) => {
+                if heap_result {
+                    sh.adopt(r, true);
+                }
+            }
+            Inst::Call(..) | Inst::CallIndirect(..) => {
+                if heap_result && sh.alive(r).is_none() {
+                    sh.adopt(r, true);
+                }
+            }
+            Inst::Builtin(n, args) => {
+                if heap_result {
+                    sh.adopt(r, true);
+                }
+                // Library operations that take over their receiver release it.
+                if n == "index_set" || (n.contains('.') && n.rsplit('.').next().is_some_and(|m| crate::lower::MUTATING_BUILTINS.contains(&m))) {
+                    sh.release(&get(&args[0]));
+                }
+            }
+            _ => {}
+        }
     }
 
     pub fn call_closure(&mut self, c: &Val, args: Vec<Val>) -> R<Val> {
@@ -710,6 +909,22 @@ fn hash(v: &Val) -> u64 {
     let mut h = 0xcbf29ce484222325u64;
     go(v, &mut h);
     h
+}
+
+/// Run `fid` with shadow reference counting. Returns the result, the errors
+/// found, and the number of objects still alive after the caller drops the result.
+pub fn run_checked(prog: &Program, cx: &TyCtx, fid: FuncId, args: Vec<Val>) -> (R<Val>, Vec<String>, usize) {
+    let mut it = Interp::new(prog, cx);
+    it.rc = Some(Shadow::default());
+    let r = it.call(fid, args);
+    let mut sh = it.rc.take().unwrap();
+    if let Ok(v) = &r
+        && crate::rc::is_heap(cx, prog.func(fid).ret)
+    {
+        sh.release(v);
+    }
+    let live = sh.live();
+    (r, sh.errors, live)
 }
 
 /// Result of running one test.

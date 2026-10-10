@@ -196,6 +196,8 @@ fn check_supported(f: &Func, cx: &TyCtx, runtime: bool) -> Result<(), String> {
             match i {
                 Inst::Const(_) | Inst::Bin(..) | Inst::Un(..) | Inst::Call(..) => {}
                 Inst::Builtin(n, _) if n == "io.print" && runtime => {}
+                // Only strings are heap values here; non-literal strings arrive with the allocator.
+                Inst::Dup(_) | Inst::Drop(_) => {}
                 other => return Err(format!("`{}` is not supported natively yet", inst_name(other))),
             }
         }
@@ -237,7 +239,8 @@ fn intervals(f: &Func, cx: &TyCtx, order: &[BlockId]) -> (Vec<Interval>, Vec<u32
         p += 2;
         for &v in &blk.insts {
             def_pos[v.0 as usize] = p;
-            if let ValueDef::Inst(Inst::Call(..)) = f.values[v.0 as usize].def {
+            // Runtime and foreign calls clobber caller-saved registers too.
+            if let ValueDef::Inst(Inst::Call(..) | Inst::CallIndirect(..) | Inst::CallExtern(..) | Inst::Builtin(..)) = f.values[v.0 as usize].def {
                 calls.push(p);
             }
             p += 2;
@@ -799,6 +802,23 @@ impl<'a> FnGen<'a> {
                     Class::Float => self.fstore(v, Xmm(0)),
                     Class::Int(_) => self.store(v, Reg::RAX),
                 }
+            }
+            Inst::Dup(x) | Inst::Drop(x) => {
+                // Immortal objects (static literals) have a negative count and are skipped.
+                let dup = matches!(inst, Inst::Dup(_));
+                let skip = self.a.new_label();
+                self.load(Reg::RAX, x);
+                self.a.load(Size::B64, SCRATCH, Mem::base(Reg::RAX, 0));
+                self.a.test_rr(Size::B64, SCRATCH, SCRATCH);
+                self.a.jcc(Cond::S, skip);
+                self.a.alu_ri(if dup { Alu::Add } else { Alu::Sub }, Size::B64, SCRATCH, 1);
+                self.a.store(Size::B64, Mem::base(Reg::RAX, 0), SCRATCH);
+                if !dup {
+                    // Freeing needs the allocator (1.9b-2); no counted strings exist before it.
+                    self.a.jcc(Cond::Ne, skip);
+                    self.trap("internal error: free is not available yet");
+                }
+                self.a.bind(skip);
             }
             Inst::Builtin(name, args) if name == "io.print" => {
                 let rt = self.rt.expect("checked by check_supported");
