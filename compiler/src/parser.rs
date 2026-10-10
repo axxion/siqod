@@ -8,7 +8,12 @@ use crate::source::{SourceFile, Span};
 use crate::token::{StrPiece, Tok, Token};
 
 pub fn parse(file: &SourceFile, diags: &mut Vec<Diag>) -> Module {
-    let lexed = lexer::lex(&file.text, diags);
+    parse_range(file, 0, file.text.len(), diags)
+}
+
+/// Parse `file.text[lo..hi]` as a module; spans stay relative to the whole text.
+pub fn parse_range(file: &SourceFile, lo: usize, hi: usize, diags: &mut Vec<Diag>) -> Module {
+    let lexed = lexer::lex_range(&file.text, lo, hi, diags);
     let mut p = Parser { file, toks: lexed.tokens, pos: 0, diags, no_struct: false };
     p.module()
 }
@@ -278,7 +283,8 @@ impl<'a> Parser<'a> {
         let vis = self.vis();
         let kind = match self.peek() {
             Tok::Use => self.use_decl()?,
-            Tok::Fn => ItemKind::Fn(self.fn_decl(false)?),
+            // `@intrinsic` functions are implemented by the compiler and have no body.
+            Tok::Fn => ItemKind::Fn(self.fn_decl(attrs.iter().any(|a| a.name.name == "intrinsic"))?),
             Tok::Struct => self.struct_decl()?,
             Tok::Enum => self.enum_decl()?,
             Tok::Trait => self.trait_decl()?,
@@ -294,7 +300,7 @@ impl<'a> Parser<'a> {
                 return Err(());
             }
         };
-        Ok(Item { doc, attrs, vis, kind, span: lo.to(self.prev_span()) })
+        Ok(Item { doc, attrs, vis, kind, span: lo.to(self.prev_span()), origin: None })
     }
 
     fn path_idents(&mut self) -> PResult<Vec<Ident>> {
@@ -534,7 +540,7 @@ impl<'a> Parser<'a> {
                 let attrs = self.attrs()?;
                 let vis = self.vis();
                 let kind = match self.peek() {
-                    Tok::Fn => ItemKind::Fn(self.fn_decl(body_optional)?),
+                    Tok::Fn => ItemKind::Fn(self.fn_decl(body_optional || attrs.iter().any(|a| a.name.name == "intrinsic"))?),
                     Tok::Const => self.const_decl()?,
                     t => {
                         let sp = self.span();
@@ -543,7 +549,7 @@ impl<'a> Parser<'a> {
                         return Err(());
                     }
                 };
-                Ok(Item { doc, attrs, vis, kind, span: lo.to(self.prev_span()) })
+                Ok(Item { doc, attrs, vis, kind, span: lo.to(self.prev_span()), origin: None })
             })();
             match r {
                 Ok(it) => {

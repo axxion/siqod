@@ -267,6 +267,17 @@ impl<'a> Walker<'a> {
                 _ => {}
             }
         }
+        // Function of an imported standard-library module.
+        if let ExprKind::Field { base, name } = &callee.kind
+            && let ExprKind::Ident(_) = &base.kind
+            && matches!(self.def(base), Some(Def::Import(_)))
+            && let Some(Def::Item(i)) = self.res.uses.get(&name.span.lo).copied()
+            && let ItemKind::Fn(f) = &self.module.items[i as usize].kind
+        {
+            let n = f.name.name.clone();
+            self.fn_item(&n, e.span);
+            return;
+        }
         // Methods and function values: the effects of the callee's type.
         if let Some(&t) = self.tr.expr_types.get(&(callee.span.lo, callee.span.hi))
             && let Ty::Fn { effects, .. } = self.cx.get(t)
@@ -364,6 +375,15 @@ pub fn check(module: &Module, res: &Resolution, cx: &TyCtx, tr: &TypeckResult, d
         for (e, span) in &performed {
             if !declared.contains(e) && !missing.iter().any(|(m, _)| m == e) {
                 missing.push((e.clone(), *span));
+            }
+        }
+        // A whole `!io` group missing at one place is one problem, not six.
+        let mut spans: Vec<crate::source::Span> = missing.iter().map(|(_, s)| *s).collect();
+        spans.dedup();
+        for sp in spans {
+            if IO.iter().all(|e| missing.iter().any(|(m, s)| m == e && *s == sp)) {
+                missing.retain(|(m, s)| !(*s == sp && IO.contains(&m.as_str())));
+                missing.push(("io".to_string(), sp));
             }
         }
         for (e, span) in &missing {

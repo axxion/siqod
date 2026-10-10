@@ -69,7 +69,7 @@ pub fn lower(module: &Module, res: &Resolution, cx: &mut TyCtx, tr: &TypeckResul
     let mut l = Lowerer { module, res, cx, tr, opts, prog: Program::default(), instances: HashMap::new(), queue: vec![], consts: HashMap::new(), closures: 0 };
     for (i, item) in module.items.iter().enumerate() {
         match &item.kind {
-            ItemKind::Fn(f) if f.generics.iter().all(|g| g.name.name.starts_with(|c: char| c.is_ascii_lowercase())) => {
+            ItemKind::Fn(f) if f.body.is_some() && f.generics.iter().all(|g| g.name.name.starts_with(|c: char| c.is_ascii_lowercase())) => {
                 let id = l.request(FnRef::Item(i as u32), HashMap::new());
                 if f.name.name == "main" {
                     l.prog.main = Some(id);
@@ -252,6 +252,12 @@ impl<'a> Lowerer<'a> {
         fl.body(body, &bind, &requires);
         let f = fl.finish();
         self.prog.funcs[id.0 as usize] = f;
+    }
+
+    /// Is method `name` of `impl` number `i` implemented by the compiler?
+    fn impl_intrinsic(&self, i: usize, name: &str) -> bool {
+        let ItemKind::Impl(im) = &self.module.items[self.cx.impls[i].item as usize].kind else { return false };
+        im.items.iter().any(|it| matches!(&it.kind, ItemKind::Fn(f) if f.name.name == name) && it.has_attr("intrinsic"))
     }
 
     /// Impl providing `method` (declared by `tr` or one of its supertraits) for `self_ty`.
@@ -1640,6 +1646,23 @@ impl<'l, 'a> FnLower<'l, 'a> {
             }
         }
         if let ExprKind::Field { base, name } = &callee.kind {
+            // Function of an imported standard-library module.
+            if let ExprKind::Ident(_) = &base.kind
+                && matches!(self.l.res.uses.get(&base.span.lo), Some(Def::Import(_)))
+                && let Some(Def::Item(i)) = self.l.res.uses.get(&name.span.lo).copied()
+            {
+                let item = &self.l.module.items[i as usize];
+                if let ItemKind::Fn(d) = &item.kind {
+                    if item.has_attr("intrinsic") {
+                        let (vals, _) = self.args(args);
+                        return self.emit(Inst::Builtin(d.name.name.clone(), vals), t);
+                    }
+                    let ft = self.ty_of(callee);
+                    let fid = self.item_instance(i, callee, ft);
+                    let (vals, wb) = self.args(args);
+                    return self.finish_call(|v| Inst::Call(fid, v), vals, wb, t);
+                }
+            }
             // Method or associated function resolved by the type checker.
             if let Some(target) = self.l.tr.method_targets.get(&(callee.span.lo, callee.span.hi)).cloned() {
                 return self.method_call(callee, base, target.origin, &target.name, args, t);
@@ -1745,6 +1768,30 @@ impl<'l, 'a> FnLower<'l, 'a> {
                 }
             }
         };
+        // Methods the compiler implements (library intrinsics).
+        if let MethodOrigin::Impl(i) = &origin
+            && self.l.impl_intrinsic(*i, name)
+        {
+            let target = self.l.cx.impls[*i].target;
+            let bname = format!("{}.{name}", type_name(&self.l.cx.show(target)));
+            let mut vals = vec![];
+            if self_mode.is_some() {
+                vals.push(self.expr(base));
+            }
+            let (avals, _) = self.args(args);
+            vals.extend(avals);
+            if self_mode == Some(ParamMode::Mut) {
+                // Returns `(result, updated receiver)`; the receiver is written back.
+                let bt = self.ty_of(base);
+                let tt = self.l.cx.intern(Ty::Tuple(vec![t, bt]));
+                let r = self.emit(Inst::Builtin(bname, vals), tt);
+                let out = self.emit(Inst::TupleGet(r, 0), t);
+                let nr = self.emit(Inst::TupleGet(r, 1), bt);
+                self.assign(base, nr);
+                return out;
+            }
+            return self.emit(Inst::Builtin(bname, vals), t);
+        }
         let fid = match origin {
             MethodOrigin::Impl(i) => {
                 let im = self.l.cx.impls[i].clone();
@@ -1805,6 +1852,15 @@ impl<'l, 'a> FnLower<'l, 'a> {
     }
 
     fn field(&mut self, base: &'a Expr, name: &'a Ident, t: TyId) -> Value {
+        // Constant of an imported standard-library module.
+        if let ExprKind::Ident(_) = &base.kind
+            && matches!(self.l.res.uses.get(&base.span.lo), Some(Def::Import(_)))
+            && let Some(Def::Item(i)) = self.l.res.uses.get(&name.span.lo).copied()
+            && let ItemKind::Const(c) = &self.l.module.items[i as usize].kind
+            && let Some(fid) = self.l.const_fn(&c.name.name)
+        {
+            return self.emit(Inst::Call(fid, vec![]), t);
+        }
         // `Enum.Unit` variant.
         if let ExprKind::Ident(_) = &base.kind
             && let Some(Def::Item(_)) = self.l.res.uses.get(&base.span.lo)
@@ -2011,11 +2067,9 @@ mod tests {
     fn lower_src(src: &str) -> (Program, TyCtx) {
         let f = SourceFile::new("t.sq", src);
         let mut d = vec![];
-        let m = crate::parser::parse(&f, &mut d);
-        let r = crate::resolve::resolve(&m, &mut d);
-        let mut cx = crate::tyctx::collect(&m, &mut d);
-        let tr = crate::typeck::check(&m, &r, &mut cx, &mut d);
+        let c = crate::driver::check(&f, &mut d).expect("parses");
         assert!(!crate::diag::has_errors(&d), "{}", crate::diag::render_human(&d, &f));
+        let crate::driver::Checked { module: m, res: r, mut cx, tr } = c;
         let p = lower(&m, &r, &mut cx, &tr, Options::default());
         let errs = p.verify();
         assert!(errs.is_empty(), "{}\n{}", errs.join("\n"), p.print(&cx));

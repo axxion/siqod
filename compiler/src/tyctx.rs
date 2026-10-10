@@ -587,7 +587,9 @@ impl<'a> Collector<'a> {
                 }
                 continue;
             };
-            let local_type = matches!(head, Head::Adt(id) if self.cx.adt(id).item.is_some());
+            // The standard library extends the built-in types.
+            let from_std = self.module.items[im.item as usize].origin.is_some();
+            let local_type = from_std || matches!(head, Head::Adt(id) if self.cx.adt(id).item.is_some());
             let fns: Vec<&ast::FnDecl> = ast_impl
                 .items
                 .iter()

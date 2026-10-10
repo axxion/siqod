@@ -22,6 +22,7 @@ pub mod resolve;
 pub mod runtime;
 pub mod sir;
 pub mod source;
+pub mod stdlib;
 pub mod token;
 pub mod tyctx;
 pub mod typeck;

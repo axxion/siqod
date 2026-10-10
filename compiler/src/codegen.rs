@@ -1194,7 +1194,7 @@ fn inst_kind(i: &Inst, f: &Func, cx: &TyCtx) -> Kind {
         Inst::Variant(_, _, xs) if !xs.is_empty() => Kind::CallInside,
         Inst::Builtin(n, args) => match n.as_str() {
             "list" => Kind::CallInside,
-            "len" | "List.len" | "List.is_empty" | "Str.len" | "index" => Kind::Pure,
+            "len" | "List.len" | "List.is_empty" | "Str.len" | "index" | "math.sqrt" => Kind::Pure,
             "show" if args.first().is_some_and(|a| matches!(cx.get(f.ty(*a)), Ty::Bool)) => Kind::Pure,
             _ => Kind::CallArgs,
         },
@@ -1215,6 +1215,8 @@ fn builtin_supported(name: &str, args: &[Value], f: &Func, cx: &TyCtx) -> bool {
         "Str.len" => ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Str)),
         "index" => ty(0).is_some_and(|t| is_list(cx, t)) && ty(1).is_some_and(|t| matches!(cx.get(t), Ty::Int(_))),
         "show" => ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Int(_) | Ty::Bool | Ty::Char)),
+        "math.sqrt" => true,
+        "panic" => ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Str)),
         "eq" => ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Str)) && ty(1).is_some_and(|t| matches!(cx.get(t), Ty::Str)),
         _ => false,
     }
@@ -1790,6 +1792,15 @@ impl<'a> FnGen<'a> {
             "eq" => {
                 self.call_rt(h.str_eq, &args[..2], None);
                 self.store(v, Reg::RAX);
+            }
+            "panic" => {
+                let rt = self.runtime();
+                self.call_rt(rt.trap, &args[..1], None);
+            }
+            "math.sqrt" => {
+                self.fload(Xmm(0), args[0]);
+                self.a.sse_sd(crate::x64::Sse::Sqrt, Xmm(0), Xmm(0));
+                self.fstore(v, Xmm(0));
             }
             other => unreachable!("rejected by check_supported: {other}"),
         }

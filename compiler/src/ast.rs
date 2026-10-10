@@ -34,6 +34,14 @@ pub struct Item {
     pub vis: Vis,
     pub kind: ItemKind,
     pub span: Span,
+    /// Standard-library module the item comes from (`None` for user code).
+    pub origin: Option<String>,
+}
+
+impl Item {
+    pub fn has_attr(&self, name: &str) -> bool {
+        self.attrs.iter().any(|a| a.name.name == name)
+    }
 }
 
 #[derive(Debug)]

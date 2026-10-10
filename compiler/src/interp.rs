@@ -421,7 +421,7 @@ impl<'p> Interp<'p> {
                     Val::Str(s) => s.to_string(),
                     v => format!("{v:?}"),
                 };
-                return trap(format!("panic: {msg}"));
+                return trap(msg);
             }
             "io.print" => {
                 let s = match &a[0] {
@@ -522,21 +522,9 @@ impl<'p> Interp<'p> {
                 }
                 acc
             }
-            "Opt.unwrap" | "Res.unwrap" | "Opt.expect" | "Res.expect" => match &a[0] {
-                Val::Variant(0, xs) => xs[0].clone(),
-                _ => {
-                    let why = match a.get(1) {
-                        Some(Val::Str(s)) => s.to_string(),
-                        _ => "called unwrap on an empty value".into(),
-                    };
-                    return trap(why);
-                }
-            },
-            "Opt.is_some" | "Res.is_ok" => Val::Bool(matches!(a[0], Val::Variant(0, _))),
-            "Opt.is_none" | "Res.is_err" => Val::Bool(matches!(a[0], Val::Variant(1, _))),
-            "Opt.or" | "Res.or" => match &a[0] {
-                Val::Variant(0, xs) => xs[0].clone(),
-                _ => a[1].clone(),
+            "math.sqrt" => match &a[0] {
+                Val::Float(x) => Val::Float(x.sqrt()),
+                v => return trap(format!("sqrt of {v:?}")),
             },
             "Str.contains" => match (&a[0], &a[1]) {
                 (Val::Str(s), Val::Str(p)) => Val::Bool(s.contains(p.as_ref())),

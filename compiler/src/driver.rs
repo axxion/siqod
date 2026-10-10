@@ -9,15 +9,22 @@ use crate::tyctx::TyCtx;
 /// Run every check. Diagnostics are appended to `diags`; returns the checked
 /// state needed for code generation when there are no errors.
 pub fn check(file: &SourceFile, diags: &mut Vec<Diag>) -> Option<Checked> {
-    let module = crate::parser::parse(file, diags);
+    let mut module = crate::parser::parse(file, diags);
     if diag::has_syntax_errors(diags) {
         return None;
     }
-    let res = crate::resolve::resolve(&module, diags);
-    let mut cx = crate::tyctx::collect(&module, diags);
-    let tr = crate::typeck::check(&module, &res, &mut cx, diags);
-    crate::effects::check(&module, &res, &cx, &tr, diags);
-    crate::ownership::check(&module, &res, &cx, &tr, diags);
+    let user_len = file.text.len() as u32;
+    let combined = crate::stdlib::link(file, &mut module);
+    let mut all = vec![];
+    let res = crate::resolve::resolve(&module, &mut all);
+    let mut cx = crate::tyctx::collect(&module, &mut all);
+    let tr = crate::typeck::check(&module, &res, &mut cx, &mut all);
+    crate::effects::check(&module, &res, &cx, &tr, &mut all);
+    crate::ownership::check(&module, &res, &cx, &tr, &mut all);
+    // The library is checked like user code; its findings would be compiler bugs.
+    let (user, lib): (Vec<Diag>, Vec<Diag>) = all.into_iter().partition(|d| d.span.lo < user_len);
+    debug_assert!(!diag::has_errors(&lib), "standard library: {}", diag::render_human(&lib, &combined));
+    diags.extend(user);
     Some(Checked { module, res, cx, tr })
 }
 

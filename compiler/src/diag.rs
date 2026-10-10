@@ -156,6 +156,7 @@ pub const CODES: &[(&str, &str)] = &[
     ("E0206", "`break` or `continue` outside of a loop (closures are a loop boundary)."),
     ("E0207", "Unknown attribute. Known: @derive @layout @packed @align @inline @cold @no_mangle @section @interrupt @export @test_only."),
     ("E0208", "Every alternative of an or-pattern `a | b` must bind exactly the same names."),
+    ("E0209", "The imported standard-library module has no item of that name."),
     ("E0210", "Naming convention violated. Types, traits, variants, type parameters: PascalCase. Functions, variables, fields, modules: snake_case. Constants: SCREAMING_CASE."),
     ("E0300", "Wrong number of generic arguments for a type (e.g. `List[Int, Int]`, or `Opt` without `[T]`)."),
     ("E0301", "A trait was used as a type. Use a generic parameter `[T: Trait]` (static dispatch) or `dyn Trait` (dynamic dispatch)."),

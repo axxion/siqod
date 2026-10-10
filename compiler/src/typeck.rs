@@ -1682,6 +1682,21 @@ impl<'a> Checker<'a> {
 
     fn field(&mut self, e: &Expr, base: &Expr, name: &Ident) -> TyId {
         let c = self.cx.common;
+        // Member of an imported standard-library module: `io.print`, `math.PI`.
+        if let ExprKind::Ident(_) = &base.kind
+            && matches!(self.res.uses.get(&base.span.lo), Some(Def::Import(_)))
+            && let Some(Def::Item(i)) = self.res.uses.get(&name.span.lo).copied()
+        {
+            self.record(base, c.unit);
+            match &self.module.items[i as usize].kind {
+                ItemKind::Fn(f) => {
+                    let sig = self.cx.fns[&f.name.name].clone();
+                    return self.fn_type(&sig, e.span);
+                }
+                ItemKind::Const(k) => return self.cx.consts.get(&k.name.name).copied().flatten().unwrap_or(c.error),
+                _ => return c.error,
+            }
+        }
         // Type path: `Enum.Variant` constructor or `Type.assoc_fn`.
         if let ExprKind::Ident(en) = &base.kind
             && let Some(Def::Item(_)) = self.res.uses.get(&base.span.lo)
@@ -1767,25 +1782,9 @@ impl<'a> Checker<'a> {
                 self.unknown_member(name, &format!("`{shown}` has no method"), &cands, Some(bt));
                 c.error
             }
-            // Built-in types: a core set now, the rest with the standard library (1.10).
-            _ => self.core_method(bt, &name.name).unwrap_or_else(|| self.fresh()),
+            // Built-in types get their methods from the standard library; unknown ones stay open.
+            _ => self.fresh(),
         }
-    }
-
-    /// Signatures of the core methods of built-in types, until the standard library declares them.
-    fn core_method(&mut self, recv: TyId, name: &str) -> Option<TyId> {
-        let c = self.cx.common;
-        let (params, ret) = match (self.cx.get(recv).clone(), name) {
-            (Ty::Builtin(Builtin::List, _), "len") | (Ty::Str, "len") => (vec![], c.int),
-            (Ty::Builtin(Builtin::List, _), "is_empty") | (Ty::Str, "is_empty") => (vec![], c.bool),
-            (Ty::Builtin(Builtin::List, a), "push") => (vec![a[0]], c.unit),
-            (Ty::Builtin(Builtin::List, a), "pop") => (vec![], self.cx.opt_of(a[0])),
-            (Ty::Builtin(Builtin::List, a), "get") => (vec![c.int], self.cx.opt_of(a[0])),
-            (Ty::Builtin(Builtin::List, a), "contains") => (vec![a[0]], c.bool),
-            (Ty::Str, "contains") => (vec![c.str], c.bool),
-            _ => return None,
-        };
-        Some(self.cx.intern(Ty::Fn { params, ret, effects: vec![] }))
     }
 
     fn struct_lit(&mut self, e: &Expr, ty: &Expr, fields: &[FieldInit]) -> TyId {

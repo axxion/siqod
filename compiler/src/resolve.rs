@@ -57,7 +57,7 @@ pub const EFFECTS: &[&str] = &["fs", "net", "env", "proc", "time", "rand", "io",
 
 /// Attributes understood by the compiler.
 pub const ATTRS: &[&str] =
-    &["derive", "layout", "packed", "align", "inline", "cold", "no_mangle", "section", "interrupt", "export", "test_only"];
+    &["derive", "layout", "packed", "align", "inline", "cold", "no_mangle", "section", "interrupt", "export", "test_only", "intrinsic"];
 
 // ------------------------------------------------------------------ naming
 
@@ -171,6 +171,10 @@ struct Resolver<'a> {
     in_self_method: bool,
     in_impl: bool,
     loop_depth: u32,
+    /// Standard-library module of each `use std.<module>` import, by item index.
+    std_imports: HashMap<u32, String>,
+    /// Resolving library code: its names are qualified and its style is trusted.
+    in_std: bool,
 }
 
 pub fn resolve(module: &Module, diags: &mut Vec<Diag>) -> Resolution {
@@ -183,6 +187,8 @@ pub fn resolve(module: &Module, diags: &mut Vec<Diag>) -> Resolution {
         in_self_method: false,
         in_impl: false,
         loop_depth: 0,
+        std_imports: HashMap::new(),
+        in_std: false,
     };
     r.collect(module);
     for item in &module.items {
@@ -197,7 +203,7 @@ impl<'a> Resolver<'a> {
     }
 
     fn check_case(&mut self, id: &Ident, kind: &str, ok: fn(&str) -> bool, fix: fn(&str) -> String) {
-        if id.name == "_" || ok(&id.name) {
+        if self.in_std || id.name == "_" || ok(&id.name) {
             return;
         }
         let want = fix(&id.name);
@@ -236,6 +242,9 @@ impl<'a> Resolver<'a> {
                     let name = u.alias.as_ref().unwrap_or(u.path.last().unwrap());
                     self.check_case(name, "module alias", is_snake, to_snake);
                     self.define_item(name, Def::Import(i));
+                    if u.path.len() == 2 && u.path[0].name == "std" && crate::stdlib::source(&u.path[1].name).is_some() {
+                        self.std_imports.insert(i, u.path[1].name.clone());
+                    }
                 }
                 ItemKind::Fn(f) => self.define_item(&f.name, Def::Item(i)),
                 ItemKind::Struct(s) => self.define_item(&s.name, Def::Item(i)),
@@ -276,6 +285,7 @@ impl<'a> Resolver<'a> {
     }
 
     fn item(&mut self, item: &Item) {
+        self.in_std = item.origin.is_some();
         self.attrs(&item.attrs);
         match &item.kind {
             ItemKind::Use(_) => {}
@@ -564,7 +574,7 @@ impl<'a> Resolver<'a> {
                     Diag::error("E0205", id.span, format!("`{}` is already bound in this function; shadowing is not allowed", id.name))
                         .note("give the new value a distinct name (e.g. `text_trimmed`) so each name has exactly one meaning"),
                 );
-            } else if self.items.contains_key(&id.name) {
+            } else if !self.in_std && self.items.contains_key(&id.name) {
                 self.diags.push(Diag::error("E0205", id.span, format!("local `{}` shadows a module-level item", id.name)));
             }
         }
@@ -792,7 +802,11 @@ impl<'a> Resolver<'a> {
                 self.expr(base);
                 args.iter().for_each(|a| self.expr(a));
             }
-            ExprKind::Field { base, .. } | ExprKind::TupleField { base, .. } => self.expr(base),
+            ExprKind::Field { base, name } => {
+                self.expr(base);
+                self.module_member(base, name);
+            }
+            ExprKind::TupleField { base, .. } => self.expr(base),
             ExprKind::Try(e) | ExprKind::Comptime(e) => self.expr(e),
             ExprKind::If { cond, then, else_ } => {
                 self.expr(cond);
@@ -875,6 +889,30 @@ impl<'a> Resolver<'a> {
                 self.value_name(&name.name, name.span);
                 self.expr(value);
                 self.block(body);
+            }
+        }
+    }
+}
+
+impl<'a> Resolver<'a> {
+    /// `module.item` for an imported standard-library module.
+    fn module_member(&mut self, base: &Expr, name: &Ident) {
+        let ExprKind::Ident(_) = &base.kind else { return };
+        let Some(Def::Import(i)) = self.res.uses.get(&base.span.lo).copied() else { return };
+        let Some(module) = self.std_imports.get(&i).cloned() else { return };
+        let qualified = format!("{module}.{}", name.name);
+        match self.items.get(&qualified) {
+            Some(d) => {
+                self.res.uses.insert(name.span.lo, *d);
+            }
+            None => {
+                let prefix = format!("{module}.");
+                let members: Vec<String> = self.items.keys().filter_map(|k| k.strip_prefix(&prefix)).map(|k| k.to_string()).collect();
+                let mut d = Diag::error("E0209", name.span, format!("module `std.{module}` has no item `{}`", name.name));
+                if let Some(s) = suggest(&name.name, members.iter().map(|s| s.as_str())) {
+                    d = d.fix(name.span, s.to_string());
+                }
+                self.diags.push(d);
             }
         }
     }
