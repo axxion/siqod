@@ -69,7 +69,8 @@ fn check(args: &[String]) -> ExitCode {
         if !siqod::diag::has_syntax_errors(&diags) {
             let res = siqod::resolve::resolve(&module, &mut diags);
             let mut cx = siqod::tyctx::collect(&module, &mut diags);
-            siqod::typeck::check(&module, &res, &mut cx, &mut diags);
+            let tr = siqod::typeck::check(&module, &res, &mut cx, &mut diags);
+            siqod::effects::check(&module, &res, &cx, &tr, &mut diags);
         }
         diags.sort_by_key(|d| d.span.lo);
         failed |= diag::has_errors(&diags);

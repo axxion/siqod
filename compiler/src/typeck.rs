@@ -609,7 +609,8 @@ impl<'a> Checker<'a> {
             }
         }
         let ret = inst.pop().unwrap();
-        self.cx.intern(Ty::Fn { params: inst, ret, effects: sig.effects.clone() })
+        let effects = concrete_effects(sig);
+        self.cx.intern(Ty::Fn { params: inst, ret, effects })
     }
 
     fn fresh_adt(&mut self, id: AdtId) -> (TyId, HashMap<String, TyId>) {
@@ -1596,7 +1597,7 @@ impl<'a> Checker<'a> {
             }
             let params = sig.params.iter().map(|p| self.cx.subst(p.ty, &map)).collect();
             let ret = self.cx.subst(sig.ret, &map);
-            let t = self.cx.intern(Ty::Fn { params, ret, effects: sig.effects.clone() });
+            let t = self.cx.intern(Ty::Fn { params, ret, effects: concrete_effects(&sig) });
             return self.record(base, t);
         }
         let bt = self.check_expr(base, None);
@@ -2088,7 +2089,8 @@ impl<'a> Checker<'a> {
         let params = hit.sig.params.iter().map(|p| self.cx.subst(p.ty, &map)).collect();
         let ret = self.cx.subst(hit.sig.ret, &map);
         self.method_modes.insert((e.span.lo, e.span.hi), hit.sig.params.iter().map(|p| p.mode).collect());
-        self.cx.intern(Ty::Fn { params, ret, effects: hit.sig.effects.clone() })
+        let effects = concrete_effects(&hit.sig);
+        self.cx.intern(Ty::Fn { params, ret, effects })
     }
 
     /// Generic arguments of trait `tr` as implemented by `t` (`Iter[Int]` -> [Int]).
@@ -2238,6 +2240,12 @@ impl<'a> Checker<'a> {
         self.pop_fcx();
         self.cx.intern(Ty::Fn { params: ptys, ret: rt, effects })
     }
+}
+
+/// Effects of a function signature without its own effect parameters. Those are
+/// instantiated by the arguments, whose effects are accounted for where they are written.
+fn concrete_effects(sig: &FnSig) -> Effects {
+    sig.effects.iter().filter(|e| !sig.effect_params.contains(e)).cloned().collect()
 }
 
 /// Does `e` mention the name `n`?

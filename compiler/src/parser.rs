@@ -391,6 +391,7 @@ impl<'a> Parser<'a> {
         let params = self.params()?;
         let ret = if self.eat(&Tok::Arrow) { Some(self.ty()?) } else { None };
         let effects = self.effects()?;
+        let sig_end = self.prev_span().hi;
         let mut requires = vec![];
         let mut ensures = vec![];
         loop {
@@ -426,7 +427,7 @@ impl<'a> Parser<'a> {
             }
             None
         };
-        Ok(FnDecl { name, generics, params, ret, effects, requires, ensures, body })
+        Ok(FnDecl { name, generics, params, ret, effects, requires, ensures, body, sig_end })
     }
 
     fn field(&mut self) -> PResult<Field> {

@@ -94,6 +94,8 @@ pub struct FnDecl {
     pub requires: Vec<Expr>,
     pub ensures: Vec<Ensures>,
     pub body: Option<Block>,
+    /// End of the signature (after return type and effects): where a missing effect is inserted.
+    pub sig_end: u32,
 }
 
 #[derive(Debug)]

@@ -3,6 +3,7 @@
 pub mod ast;
 pub mod consteval;
 pub mod diag;
+pub mod effects;
 pub mod exhaust;
 pub mod json;
 pub mod lexer;

@@ -201,6 +201,10 @@ pub const CODES: &[(&str, &str)] = &[
     ("E0435", "A contract is violated by constant inputs known at compile time (a call with literal arguments, a struct literal, or a `requires` that is always false)."),
     ("E0437", "A `Res` value is discarded. Propagate it with `?`, handle it with `match`, or discard it explicitly with `let _ = ...`."),
     ("W0005", "A contract is always true and checks nothing."),
+    ("E0440", "A function performs an effect its signature does not declare. Public functions declare all effects; private functions without an effect list have them inferred."),
+    ("E0441", "`asm` and foreign (`extern`) calls must be written inside an `unsafe { }` block."),
+    ("E0442", "Contracts (`requires`, `ensures`, `invariant`) and constant initializers must be pure: they cannot perform effects."),
+    ("W0006", "A declared effect is never performed. Remove it so the signature stays exact."),
     ("W0001", "Unused binding. Remove it, or prefix it with `_` to mark it as intentionally unused."),
     ("E0112", "A closure with an explicit return type must have a block body: `|x: Int| -> Int { x + 1 }`."),
 ];

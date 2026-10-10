@@ -284,7 +284,13 @@ A function's signature states everything it can do. Effects double as capabiliti
 - A function without effects is pure.
 - Public functions declare their effects; private ones may have them inferred.
 - Effect polymorphism: `fn map[T, U, e](xs: List[T], f: |T| -> U !e) -> List[U] !e`. One `map` serves pure, I/O and async callers.
-- Effects can be replaced in tests: `with fs = MemFs.new() { ... }`. No mocking framework needed.
+- The effects of a closure are charged to the function that writes it; calling a function-typed parameter performs the effects of its type.
+- A failing `assert` panics, so `assert` performs `!panic`.
+- Private functions without an effect list have their effects inferred, transitively and through recursion. Writing a list turns inference off and makes the list binding.
+- A declared effect that is never performed is a warning: signatures stay exact.
+- Contracts and constant initializers must be pure.
+- `asm` and foreign calls must appear inside `unsafe { }`, and `unsafe { }` performs `!unsafe`.
+- Effects can be replaced in tests: `with fs = MemFs.new() { ... }` discharges `!fs` inside the block. No mocking framework needed.
 
 ---
 

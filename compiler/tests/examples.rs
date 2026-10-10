@@ -18,7 +18,8 @@ fn examples_parse() {
         if !siqod::diag::has_syntax_errors(&diags) {
             let res = siqod::resolve::resolve(&module, &mut diags);
             let mut cx = siqod::tyctx::collect(&module, &mut diags);
-            siqod::typeck::check(&module, &res, &mut cx, &mut diags);
+            let tr = siqod::typeck::check(&module, &res, &mut cx, &mut diags);
+            siqod::effects::check(&module, &res, &cx, &tr, &mut diags);
         }
         if path.file_stem().unwrap() == "errors" {
             assert!(diag::has_errors(&diags));
