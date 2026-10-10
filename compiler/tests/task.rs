@@ -50,3 +50,17 @@ fn effects_flow_through_tasks() {
     assert_eq!(codes("use std.io\nuse std.task\npub fn f() !async {\n    task.scope(|s| {\n        let _h = s.spawn(|| io.print(\"x\"))\n    })\n}\n"), vec!["E0440"]);
     assert!(codes("use std.io\nuse std.task\npub fn f() !io !async {\n    task.scope(|s| {\n        let _h = s.spawn(|| io.print(\"x\"))\n    })\n}\n").is_empty());
 }
+
+/// `select` takes from the first ready channel and ends when all are closed
+/// and empty; `par_map` keeps the order of its input.
+#[test]
+fn select_and_par_map() {
+    assert_eq!(run("use std.io\nuse std.task\n\npub fn main() !io !async {\n    // Two producers; the consumer reads whichever has a value, first channel first.\n    let evens: task.Channel[Int] = task.channel()\n    let odds: task.Channel[Int] = task.channel()\n    let log = task.scope(|s| {\n        let _e = s.spawn(|| {\n            for i in 0..3 {\n                evens.send(i * 2)\n                task.yield_now()\n            }\n            evens.close()\n        })\n        let _o = s.spawn(|| {\n            for i in 0..3 {\n                odds.send(i * 2 + 1)\n                task.yield_now()\n            }\n            odds.close()\n        })\n        var seen: List[Str] = []\n        loop {\n            match task.select([evens, odds]) {\n                some((from, n)) => seen.push(\"{from}:{n}\")\n                none => break\n            }\n        }\n        seen.join(\" \")\n    })\n    io.print(log)\n    let squares = task.par_map([1, 2, 3, 4, 5], |n| n * n)\n    io.print(\"{squares.join(\",\")}\")\n    let words = task.par_map([\"a\", \"bb\", \"ccc\"], |w| w.len())\n    io.print(\"{words.sum()}\")\n}\n").unwrap(), "0:0 1:1 0:2 1:3 0:4 1:5\n1,4,9,16,25\n6\n");
+}
+
+/// Waiting in `select` with nothing able to send is a deadlock.
+#[test]
+fn select_deadlock() {
+    let src = "use std.task\npub fn main() !async {\n    let a: task.Channel[Int] = task.channel()\n    let b: task.Channel[Int] = task.channel()\n    let _x = task.select([a, b])\n}\n";
+    assert_eq!(run(src).unwrap_err(), "deadlock: every task is waiting");
+}

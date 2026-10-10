@@ -54,6 +54,7 @@ const CLOSED: i32 = 32;
 const WAIT_JOIN: i32 = 1;
 const WAIT_RECV: i32 = 2;
 const WAIT_SCOPE: i32 = 3;
+const WAIT_ACTIVITY: i32 = 4;
 
 /// Entry points used by generated code (System V convention).
 #[derive(Clone, Copy)]
@@ -78,6 +79,10 @@ pub struct Tasks {
     pub close: Label,
     /// () -> ()
     pub yield_now: Label,
+    /// (rdi: channel) -> 1 with a value, 2 open and empty, 0 closed and empty
+    pub ready: Label,
+    /// () -> () once some channel sees a send or a close
+    pub wait_activity: Label,
     init: Label,
     q_push: Label,
     q_pop: Label,
@@ -101,6 +106,8 @@ impl Tasks {
             take: l(),
             close: l(),
             yield_now: l(),
+            ready: l(),
+            wait_activity: l(),
             init: l(),
             q_push: l(),
             q_pop: l(),
@@ -584,6 +591,9 @@ pub fn emit(a: &mut Asm, target: Target, rt: Runtime, t: Tasks, strings: &mut St
         a.mov_ri(Reg::RDI, WAIT_RECV as i64);
         a.mov_rr(Size::B64, Reg::RSI, Reg::R12);
         a.call(t.wake);
+        a.mov_ri(Reg::RDI, WAIT_ACTIVITY as i64);
+        a.mov_ri(Reg::RSI, 0);
+        a.call(t.wake);
         a.pop(Reg::R13);
         a.pop(Reg::R12);
         a.pop(Reg::RBX);
@@ -643,6 +653,41 @@ pub fn emit(a: &mut Asm, target: Target, rt: Runtime, t: Tasks, strings: &mut St
         a.store_imm(Size::B64, Mem::base(Reg::RCX, CLOSED), 1);
         a.mov_ri(Reg::RDI, WAIT_RECV as i64);
         a.call(t.wake);
+        a.mov_ri(Reg::RDI, WAIT_ACTIVITY as i64);
+        a.mov_ri(Reg::RSI, 0);
+        a.call(t.wake);
+        a.alu_ri(Alu::Add, Size::B64, Reg::RSP, 8);
+        a.ret();
+    }
+
+    start(a, t.ready);
+    {
+        let (empty, closed_empty) = (a.new_label(), a.new_label());
+        chan(a, Reg::RCX, Reg::RDI);
+        a.load(Size::B64, Reg::RAX, Mem::base(Reg::RCX, Q_LEN));
+        a.test_rr(Size::B64, Reg::RAX, Reg::RAX);
+        a.jcc(Cond::E, empty);
+        a.mov_ri(Reg::RAX, 1);
+        a.ret();
+        a.bind(empty);
+        a.load(Size::B64, Reg::RAX, Mem::base(Reg::RCX, CLOSED));
+        a.test_rr(Size::B64, Reg::RAX, Reg::RAX);
+        a.jcc(Cond::Ne, closed_empty);
+        a.mov_ri(Reg::RAX, 2);
+        a.ret();
+        a.bind(closed_empty);
+        a.mov_ri(Reg::RAX, 0);
+        a.ret();
+    }
+
+    start(a, t.wait_activity);
+    {
+        a.alu_ri(Alu::Sub, Size::B64, Reg::RSP, 8);
+        a.load(Size::B64, Reg::RDI, area(CURRENT));
+        tcb(a, Reg::RCX, Reg::RDI);
+        a.store_imm(Size::B64, Mem::base(Reg::RCX, WAIT_KIND), WAIT_ACTIVITY);
+        a.store_imm(Size::B64, Mem::base(Reg::RCX, WAIT_ARG), 0);
+        a.call(t.block);
         a.alu_ri(Alu::Add, Size::B64, Reg::RSP, 8);
         a.ret();
     }

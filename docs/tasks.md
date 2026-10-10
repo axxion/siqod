@@ -54,13 +54,17 @@ Work proceeds top to bottom. A task is done when it is implemented, covered by t
 
 - [x] 2.1a Structured concurrency on the interpreter: `std.task` scopes, `spawn`, `join`, channels, deadlock detection, `Send` checks
 - [x] 2.1b Structured concurrency natively: coroutine stacks and the same scheduler
-- [ ] 2.1c `select`, `par_map`, and `!async` functions as stackless state machines
+- [x] 2.1c `select` and `par_map`, interpreter and native
 - [ ] 2.2 Language server (`siq lsp`)
 - [ ] 2.3 Package manager: manifests, capabilities, lock files
 - [ ] 2.4 `comptime` evaluation and `@derive` through it
 - [ ] 2.5 Incremental compilation
 - [ ] 2.6 Reference-count elision
 - [ ] 2.7 macOS ARM64 backend
+
+## Phase 4 (deferred items from earlier phases)
+
+- [ ] 4.1 `!async` functions as stackless state machines, so tasks run on the freestanding target without a runtime
 - [x] `spec/siqod.llms.md`
 
 ## Log
@@ -110,3 +114,4 @@ Work proceeds top to bottom. A task is done when it is implemented, covered by t
 - **1.14e** `examples/sqlite.sq` drives SQLite through `extern "c"`: opens an in-memory database, runs statements, prepares a query and reads integer and text columns, using `Ptr[Ptr[U8]]` out-parameters and C strings; it runs natively against Windows' `winsqlite3.dll` (and `libsqlite3.so.0` on Linux) with no leaks. Per-target library names are left for later. `let none = ...` and similar now report that built-in names cannot be rebound, instead of a type mismatch.
 - **2.1a** `std.task`: `scope`, `spawn` (`T: Send`), `join`, unbounded channels with `send`, `recv` and `close`, `yield_now`; waiting performs `!async` and task bodies charge their effects to the caller. On the interpreter (`sched.rs`) each task is a thread holding a baton, so one task runs at a time in FIFO turns: runs are deterministic, values with non-atomic counts are never shared concurrently, deadlocks are detected and reported to the main task, and a failing task's trap reaches its joiner or scope with its trace. Native tasks are 2.1b.
 - **2.1b** `tasks.rs`: the scheduler natively, with the interpreter's FIFO turns. Tasks are fibers on Windows (`CreateFiber`, `SwitchToFiber`) and 1 MiB `mmap` stacks on Linux with a switch that saves the callee-saved registers; control blocks, the ready queue and channel queues live in a zero-filled area added only to programs that use tasks, and queues release their buffers when they empty. Closures and results keep correct counts: a task holds its closure, results nobody joined are dropped when the scope ends. `recv` is `recv_wait` plus `take` in the library, on both back ends. Deadlocks trap; a failing task stops the program. The PE `.data` section is now uninitialized data, so it takes no file space. Tests compare native and interpreter runs (51 tasks in a channel chain, floats, strings) with leak checks; Linux coroutines are covered by CI.
+- **2.1c** `task.select(channels)` and `task.par_map(xs, f)`. Waiting gains an *activity* kind woken by any send or close, so `select` is a library loop (scan in list order, take from the first ready channel, wait for activity, rescan) and keeps deadlock detection; the channels of one `select` carry one type. `par_map` is `scope` plus `spawn` and `join`, keeping input order. Both run on the interpreter and natively with identical output and no leaks. Stackless `!async` state machines move to Phase 4 (4.1), where the freestanding target needs them.

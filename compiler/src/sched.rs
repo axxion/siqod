@@ -25,6 +25,8 @@ enum Wait {
     Join(usize),
     Recv(usize),
     Scope(usize),
+    /// Any send or close on any channel.
+    Activity,
 }
 
 struct Task {
@@ -198,6 +200,7 @@ impl Sched {
         }
         st.chans[ch].queue.push_back(Unsync(v));
         Sched::wake(&mut st, Wait::Recv(ch));
+        Sched::wake(&mut st, Wait::Activity);
         Ok(())
     }
 
@@ -217,6 +220,26 @@ impl Sched {
         let mut st = self.lock();
         st.chans[ch].closed = true;
         Sched::wake(&mut st, Wait::Recv(ch));
+        Sched::wake(&mut st, Wait::Activity);
+    }
+
+    /// 1 when the channel has a value, 2 when open and empty, 0 when closed and empty.
+    pub fn ready(&self, ch: usize) -> i64 {
+        let st = self.lock();
+        if !st.chans[ch].queue.is_empty() {
+            1
+        } else if st.chans[ch].closed {
+            0
+        } else {
+            2
+        }
+    }
+
+    /// Waits until a channel sees a send or a close.
+    pub fn wait_activity(&self, me: usize) -> Result<(), Trap> {
+        let mut st = self.lock();
+        st.tasks[me].waiting = Some(Wait::Activity);
+        self.switch(st, me).map(|_| ())
     }
 
     pub fn yield_now(&self, me: usize) -> Result<(), Trap> {

@@ -1284,7 +1284,7 @@ fn builtin_supported(name: &str, args: &[Value], f: &Func, cx: &TyCtx, ret: TyId
         }
         "math.sqrt" | "fs.sys_read" | "fs.sys_write" | "fs.exists" | "fs.sys_remove" | "fs.sys_create_dir" | "fs.sys_list_dir" | "env.args" | "env.sys_get" => true,
         "time.sys_monotonic" | "time.sys_wall" | "time.sys_sleep" => true,
-        "task.sys_open_scope" | "task.sys_close_scope" | "task.sys_spawn" | "task.sys_join" | "task.sys_channel" | "task.sys_send" | "task.sys_recv_wait" | "task.sys_take" | "task.sys_close" | "task.sys_yield" => true,
+        "task.sys_open_scope" | "task.sys_close_scope" | "task.sys_spawn" | "task.sys_join" | "task.sys_channel" | "task.sys_send" | "task.sys_recv_wait" | "task.sys_take" | "task.sys_close" | "task.sys_yield" | "task.sys_ready" | "task.sys_wait_activity" => true,
         "panic" => ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Str)),
         // Lists of scalars or strings.
         "eq" if ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Builtin(crate::types::Builtin::List, a) if cx.scalar_size(a[0]).is_some() || matches!(cx.get(a[0]), Ty::Str))) => true,
@@ -1782,6 +1782,8 @@ impl<'a> FnGen<'a> {
                     "task.sys_recv_wait" => (t.recv_wait, 1),
                     "task.sys_take" => (t.take, 1),
                     "task.sys_close" => (t.close, 1),
+                    "task.sys_ready" => (t.ready, 1),
+                    "task.sys_wait_activity" => (t.wait_activity, 0),
                     _ => (t.yield_now, 0),
                 };
                 self.call_rt(target, &args[..n], None);

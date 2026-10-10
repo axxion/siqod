@@ -886,6 +886,11 @@ impl<'p> Interp<'p> {
                 Val::Unit
             }
             "task.sys_recv_wait" => Val::Bool(self.scheduler().recv_wait(self.task, int(&a[0])? as usize)?),
+            "task.sys_ready" => Val::Int(self.scheduler().ready(int(&a[0])? as usize) as i128),
+            "task.sys_wait_activity" => {
+                self.scheduler().wait_activity(self.task)?;
+                Val::Unit
+            }
             "task.sys_take" => self.scheduler().take(int(&a[0])? as usize)?,
             "task.sys_close" => {
                 self.scheduler().close(int(&a[0])? as usize);
