@@ -707,6 +707,266 @@ def _(a):
     return " ".join(q) if q else "empty"
 
 
+@task("binary-search", "The first argument is a target, the rest are integers in ascending order without "
+      "repeats. Print the position (from 0) of the target among them, or `-1`.",
+      [["7", "1", "3", "5", "7", "9"], ["4", "1", "3", "5"], ["1", "1"], ["9"]])
+def _(a):
+    t, xs = int(a[0]), [int(x) for x in a[1:]]
+    return str(xs.index(t)) if t in xs else "-1"
+
+
+@task("inversions", "Print the number of pairs of positions i < j where the i-th integer argument is "
+      "greater than the j-th.",
+      [["1", "2", "3"], ["3", "2", "1"], ["2", "4", "1", "3", "5"], []])
+def _(a):
+    xs = [int(x) for x in a]
+    return str(sum(xs[i] > xs[j] for i in range(len(xs)) for j in range(i + 1, len(xs))))
+
+
+@task("max-subarray", "Print the largest sum of a non-empty run of consecutive integer arguments. There is "
+      "at least one argument.",
+      [["-2", "1", "-3", "4", "-1", "2", "1", "-5", "4"], ["-3", "-1", "-2"], ["5"], ["1", "2", "3"]])
+def _(a):
+    xs = [int(x) for x in a]
+    best = cur = xs[0]
+    for x in xs[1:]:
+        cur = max(x, cur + x)
+        best = max(best, cur)
+    return str(best)
+
+
+@task("common-prefix", "Print the longest common prefix of the arguments (at least one); it may be empty.",
+      [["flower", "flow", "flight"], ["dog", "car"], ["same"], ["inter", "internet", "interval"]])
+def _(a):
+    return os.path.commonprefix(a)
+
+
+@task("edit-distance", "Print the edit distance between the two arguments: the fewest single-character "
+      "insertions, deletions and substitutions turning the first into the second.",
+      [["kitten", "sitting"], ["abc", "abc"], ["abc", "yabd"], ["flaw", "lawn"], ["a", "b"]])
+def _(a):
+    s, t = a[0], a[1]
+    d = list(range(len(t) + 1))
+    for i in range(1, len(s) + 1):
+        prev, d[0] = d[0], i
+        for j in range(1, len(t) + 1):
+            prev, d[j] = d[j], min(d[j] + 1, d[j - 1] + 1, prev + (s[i - 1] != t[j - 1]))
+    return str(d[len(t)])
+
+
+@task("longest-increasing", "Print the length of the longest strictly increasing subsequence of the "
+      "integer arguments (not necessarily consecutive).",
+      [["10", "9", "2", "5", "3", "7", "101", "18"], ["5", "4", "3"], [], ["1", "2", "2", "3"]])
+def _(a):
+    xs = [int(x) for x in a]
+    best = [1] * len(xs)
+    for i in range(len(xs)):
+        for j in range(i):
+            if xs[j] < xs[i]:
+                best[i] = max(best[i], best[j] + 1)
+    return str(max(best, default=0))
+
+
+@task("knapsack", "The first argument is a capacity, the rest are items `weight:value`. Print the largest "
+      "total value of items whose total weight fits the capacity, each item used at most once.",
+      [["10", "5:10", "4:40", "6:30", "3:50"], ["0", "1:5"], ["7", "3:4", "4:5", "2:3"]])
+def _(a):
+    cap = int(a[0])
+    best = [0] * (cap + 1)
+    for it in a[1:]:
+        w, v = (int(x) for x in it.split(":"))
+        for c in range(cap, w - 1, -1):
+            best[c] = max(best[c], best[c - w] + v)
+    return str(best[cap])
+
+
+@task("coin-ways", "The first argument is an amount, the rest are coin values. Print in how many ways the "
+      "amount can be paid with any number of each coin (order does not matter).",
+      [["5", "1", "2", "5"], ["3", "2"], ["10", "10"], ["0", "1"], ["100", "1", "5", "10", "25", "50"]])
+def _(a):
+    amount = int(a[0])
+    ways = [1] + [0] * amount
+    for c in (int(x) for x in a[1:]):
+        for v in range(c, amount + 1):
+            ways[v] += ways[v - c]
+    return str(ways[amount])
+
+
+@task("grid-paths", "Print the number of paths from the top-left to the bottom-right cell of a grid with "
+      "the given rows and columns (two arguments), moving only right or down.",
+      [["1", "1"], ["2", "2"], ["3", "7"], ["10", "10"]])
+def _(a):
+    m, n = int(a[0]), int(a[1])
+    return str(math.comb(m + n - 2, m - 1))
+
+
+@task("islands", "The argument is a grid of `0` and `1`, rows separated by `;`. Print the number of "
+      "islands: groups of `1` cells connected up, down, left or right.",
+      [["110;010;001"], ["000"], ["111;101;111"], ["1010;0101"]])
+def _(a):
+    g = [list(r) for r in a[0].split(";")]
+    h, w, count = len(g), len(g[0]), 0
+    for i in range(h):
+        for j in range(w):
+            if g[i][j] == "1":
+                count += 1
+                stack = [(i, j)]
+                while stack:
+                    y, x = stack.pop()
+                    if 0 <= y < h and 0 <= x < w and g[y][x] == "1":
+                        g[y][x] = "0"
+                        stack += [(y + 1, x), (y - 1, x), (y, x + 1), (y, x - 1)]
+    return str(count)
+
+
+@task("shortest-path", "The first two arguments are a start and an end node; each further argument `a-b` "
+      "is an undirected edge. Print the fewest edges on a path from start to end, or `-1`.",
+      [["a", "d", "a-b", "b-c", "c-d", "a-c"], ["a", "a"], ["x", "y", "x-z"], ["p", "q", "q-p"]])
+def _(a):
+    start, end, adj = a[0], a[1], {}
+    for e in a[2:]:
+        u, v = e.split("-")
+        adj.setdefault(u, []).append(v)
+        adj.setdefault(v, []).append(u)
+    dist, frontier = {start: 0}, [start]
+    while frontier:
+        nxt = []
+        for u in frontier:
+            for v in adj.get(u, []):
+                if v not in dist:
+                    dist[v] = dist[u] + 1
+                    nxt.append(v)
+        frontier = nxt
+    return str(dist.get(end, -1))
+
+
+@task("topological-order", "Each argument `a>b` says node `a` comes before node `b`. Print all nodes in "
+      "an order respecting these, choosing the smallest name (byte order) whenever several are "
+      "possible, separated by spaces. There are no cycles.",
+      [["a>b", "b>c"], ["c>a", "b>a"], ["x>y", "w>y", "w>x", "z>w"]])
+def _(a):
+    nodes, indeg, out = set(), Counter(), {}
+    for e in a:
+        u, v = e.split(">")
+        nodes |= {u, v}
+        indeg[v] += 1
+        out.setdefault(u, []).append(v)
+    order, ready = [], sorted(n for n in nodes if indeg[n] == 0)
+    while ready:
+        n = ready.pop(0)
+        order.append(n)
+        for v in out.get(n, []):
+            indeg[v] -= 1
+            if indeg[v] == 0:
+                ready.append(v)
+                ready.sort()
+    return " ".join(order)
+
+
+@task("has-cycle", "Each argument `a>b` is a directed edge. Print `true` if the graph has a cycle, else "
+      "`false`.",
+      [["a>b", "b>c"], ["a>b", "b>a"], ["a>a"], ["a>b", "b>c", "c>d", "d>b"], []])
+def _(a):
+    out = {}
+    for e in a:
+        u, v = e.split(">")
+        out.setdefault(u, []).append(v)
+    state = {}
+
+    def visit(n):
+        state[n] = 1
+        for m in out.get(n, []):
+            if state.get(m) == 1 or (m not in state and visit(m)):
+                return True
+        state[n] = 2
+        return False
+    return str(any(n not in state and visit(n) for n in list(out))).lower()
+
+
+@task("catalan", "Print the number of balanced strings of n pairs of parentheses for the argument n "
+      "(0 to 30).",
+      [["0"], ["1"], ["3"], ["10"], ["30"]])
+def _(a):
+    n = int(a[0])
+    return str(math.comb(2 * n, n) // (n + 1))
+
+
+@task("n-queens", "Print the number of ways to place n queens on an n by n chess board so that no two "
+      "attack each other, for the argument n (1 to 8).",
+      [["1"], ["2"], ["4"], ["6"], ["8"]])
+def _(a):
+    n = int(a[0])
+
+    def place(row, cols, d1, d2):
+        if row == n:
+            return 1
+        total = 0
+        for c in range(n):
+            if c not in cols and row + c not in d1 and row - c not in d2:
+                total += place(row + 1, cols | {c}, d1 | {row + c}, d2 | {row - c})
+        return total
+    return str(place(0, set(), set(), set()))
+
+
+@task("permutations", "The argument has distinct characters. Print all orderings of its characters, "
+      "sorted (byte order), separated by spaces.",
+      [["ab"], ["abc"], ["x"], ["dcba"]])
+def _(a):
+    import itertools
+    return " ".join(sorted("".join(p) for p in itertools.permutations(a[0])))
+
+
+@task("subset-sum", "The first argument is a target, the rest are positive integers. Print `true` if some "
+      "of them (each at most once) add up to the target, else `false`.",
+      [["9", "3", "34", "4", "12", "5", "2"], ["30", "3", "34", "4", "12", "5", "2"], ["0"], ["7", "7"]])
+def _(a):
+    t = int(a[0])
+    reach = {0}
+    for x in (int(v) for v in a[1:]):
+        reach |= {r + x for r in reach}
+    return str(t in reach).lower()
+
+
+@task("word-break", "The first argument is a word, the rest a dictionary. Print `true` if the word can be "
+      "split into dictionary words (each usable many times), else `false`.",
+      [["leetcode", "leet", "code"], ["applepenapple", "apple", "pen"], ["catsandog", "cats", "dog", "sand", "and", "cat"], ["a"]])
+def _(a):
+    w, words = a[0], set(a[1:])
+    ok = [True] + [False] * len(w)
+    for i in range(1, len(w) + 1):
+        ok[i] = any(ok[j] and w[j:i] in words for j in range(i))
+    return str(ok[len(w)]).lower()
+
+
+@task("matrix-multiply", "The two arguments are integer matrices: rows separated by `;`, entries by `,`. "
+      "The column count of the first equals the row count of the second. Print their product in "
+      "the same format.",
+      [["1,2;3,4", "5,6;7,8"], ["1,2,3", "4;5;6"], ["2", "3"]])
+def _(a):
+    A = [[int(x) for x in r.split(",")] for r in a[0].split(";")]
+    B = [[int(x) for x in r.split(",")] for r in a[1].split(";")]
+    return ";".join(",".join(str(sum(A[i][k] * B[k][j] for k in range(len(B)))) for j in range(len(B[0]))) for i in range(len(A)))
+
+
+@task("sudoku-valid", "The argument is a 9 by 9 Sudoku grid as 81 characters, row by row, each a digit "
+      "`1`-`9` or `.` for empty. Print `true` if no digit repeats in any row, column or 3 by 3 box, "
+      "else `false`.",
+      [["53..7....6..195....98....6.8...6...34..8.3..17...2...6.6....28....419..5....8..79"],
+       ["55..7....6..195....98....6.8...6...34..8.3..17...2...6.6....28....419..5....8..79"],
+       ["................................................................................."],
+       ["5...............................................................................5"],
+       ["5........5......................................................................."]])
+def _(a):
+    g = a[0]
+    groups = [[r * 9 + c for c in range(9)] for r in range(9)] + [[r * 9 + c for r in range(9)] for c in range(9)]
+    groups += [[(br + r) * 9 + bc + c for r in range(3) for c in range(3)] for br in (0, 3, 6) for bc in (0, 3, 6)]
+    for grp in groups:
+        ds = [g[i] for i in grp if g[i] != "."]
+        if len(ds) != len(set(ds)):
+            return "false"
+    return "true"
+
+
 HEADER = ("Write a complete program. It receives its input as command-line arguments "
           "(after the program name) and prints exactly one line to standard output.\n\n")
 

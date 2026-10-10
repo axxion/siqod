@@ -39,7 +39,7 @@ Work proceeds top to bottom. A task is done when it is implemented, covered by t
 - [x] 1.15b Benchmark tasks 21-40
 - [x] 1.15c Benchmark tasks 41-60
 - [x] 1.15d Benchmark tasks 61-80
-- [ ] 1.15e Benchmark tasks 81-100
+- [x] 1.15e Benchmark tasks 81-100
 - [?] 1.15f Run the benchmark with language models: which models and API access? (Decided after the task set reaches 100.)
 - [ ] 1.10d Native parity: string, character and list helpers, `show` for floats, `List.sort` and closures over lists in native code
 - [ ] 1.10e `std.time`: clocks and durations
@@ -93,3 +93,4 @@ Work proceeds top to bottom. A task is done when it is implemented, covered by t
 - **1.15b** Tasks 21-40: primes, factorials, powers, digit sums, string reversal and casing, word statistics, averages, sorting, Collatz, Pascal's triangle, leap years, Hamming distance, acronyms. All 40 Siqod references pass (88 tokens per task).
 - **1.15c** Tasks 41-60: matrices in text, ISBN and Luhn checks, base conversion, frequency, running sums, pair counting, rotation, chunking, zipping, interleaving, prime counting, perfect and Armstrong numbers. All 60 references pass (93 tokens per task).
 - **1.15d** Tasks 61-80: an RPN evaluator, an account and an inventory, unit conversion, shapes, grades, coin change, clock and calendar arithmetic, tic-tac-toe, nesting depth, case conversion, number words, look-and-say, prime factors, LCM, triangles, a queue. Writing the references found two language gaps, now fixed: assignments as match arms (`Deposit(n) => balance += n`), and explicit method generics leaking into methods of the receiver chain. All 80 references pass (105 tokens per task).
+- **1.15e** Tasks 81-100: binary search, inversions, maximum subarray, common prefix, edit distance, longest increasing subsequence, knapsack, coin change, grid paths, islands, shortest paths, topological order, cycle detection, Catalan numbers, n-queens, permutations, subset sum, word break, matrix product, Sudoku validation. All 100 references pass (119 tokens per task). Built-in names (`ok`, `none`, ...) as variables are now listed among common mistakes; the reference test also keeps the spec under 16k characters.

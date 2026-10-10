@@ -348,5 +348,6 @@ fn foreign(x: Float) -> Float !ffi !unsafe {
 | `fn main()` calling `io.print` | `pub fn main() !io` |
 | `x.unwrap()` without `!panic` | add `!panic`, or `x.unwrap_or(default)` |
 | `Circle(1.0)` outside a match | `Shape.Circle(1.0)` |
+| `var ok = true` | another name: `some`, `none`, `ok`, `err`, `panic`, `todo` are built in |
 | `f(x)` where the parameter is `mut` | `f(mut x)` |
 | `if p == Point { x: 0.0, y: 0.0 } { }` | `if p == (Point { x: 0.0, y: 0.0 }) { }` |
