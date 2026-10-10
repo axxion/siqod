@@ -4,9 +4,9 @@
 //! `use std.<name>`. Their items are merged into the program under qualified
 //! names (`io.print`), so the rest of the compiler sees one module.
 
-use crate::ast::{ItemKind, Module};
+use crate::ast::{Ident, Item, ItemKind, Module, UseDecl, Vis};
 use crate::diag::Diag;
-use crate::source::SourceFile;
+use crate::source::{SourceFile, Span};
 
 pub const MODULES: &[(&str, &str)] = &[
     ("core", include_str!("../std/core.sq")),
@@ -68,6 +68,30 @@ pub fn link(file: &SourceFile, module: &mut Module) -> SourceFile {
             item.origin = Some(name.to_string());
             module.items.push(item);
         }
+        // Library code names every module by its own name, whatever the user's aliases.
+        if name != "core" {
+            let at = Span::new(lo as u32, lo as u32);
+            let ident = |n: &str| Ident { name: n.to_string(), span: at };
+            module.items.push(Item {
+                doc: None,
+                attrs: vec![],
+                vis: Vis::Private,
+                kind: ItemKind::Use(UseDecl { path: vec![ident("std"), ident(name)], alias: None }),
+                span: at,
+                origin: Some(name.to_string()),
+            });
+        }
     }
     combined
+}
+
+/// The library module that `name` stands for in a `module.Item` path of
+/// user code (`fs`, or an alias from `use std.fs as files`).
+pub fn module_of<'m>(module: &'m Module, name: &str) -> Option<&'m str> {
+    module.items.iter().find_map(|item| match &item.kind {
+        ItemKind::Use(u) if item.origin.is_none() && u.path.len() == 2 && u.path[0].name == "std" && u.alias.as_ref().unwrap_or(&u.path[1]).name == name => {
+            source(&u.path[1].name).map(|_| u.path[1].name.as_str())
+        }
+        _ => None,
+    })
 }

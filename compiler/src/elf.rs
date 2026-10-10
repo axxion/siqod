@@ -97,8 +97,10 @@ mod tests {
         assert_eq!(u16_at(&b, 56), 3); // program headers
         // PT_LOAD maps the whole file.
         assert_eq!(u64_at(&b, 64 + 32), b.len() as u64);
-        // The entry point aligns the stack, then calls main: `and rsp, -16` = 48 83 E4 F0.
-        assert_eq!(&b[entry..entry + 4], &[0x48, 0x83, 0xE4, 0xF0]);
+        // The entry point saves the initial stack (`mov [rip + d], rsp` = 48 89 25 d32),
+        // then aligns it: `and rsp, -16` = 48 83 E4 F0.
+        assert_eq!(&b[entry..entry + 3], &[0x48, 0x89, 0x25]);
+        assert_eq!(&b[entry + 7..entry + 11], &[0x48, 0x83, 0xE4, 0xF0]);
         // The string literal is present as a static object.
         assert!(b.windows(2).any(|w| w == b"hi"));
     }

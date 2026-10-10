@@ -164,6 +164,13 @@ pub fn compile(prog: &Program, cx: &mut TyCtx, target: Target, opts: crate::runt
         heap.emit(&mut asm, prog, cx, rt, &labels, &mut strings).map_err(|e| vec![e])?;
         let oob = strings.get(&mut asm, "index out of bounds");
         crate::runtime::emit_helpers(&mut asm, rt, heap.helpers, oob);
+        if heap.uses_sys {
+            match target {
+                Target::Windows => crate::sys::emit_windows(&mut asm, rt, heap.sys, &mut strings),
+                Target::Linux => crate::sys::emit_linux(&mut asm, rt, heap.sys, &mut strings),
+                Target::Jit => {}
+            }
+        }
     }
     let entry = match (target, rt) {
         (Target::Windows, Some(rt)) => Some(crate::runtime::emit_windows(&mut asm, labels[&prog.main.unwrap()], rt, &mut strings, opts)),
@@ -1223,7 +1230,7 @@ fn builtin_supported(name: &str, args: &[Value], f: &Func, cx: &TyCtx) -> bool {
         "Str.len" => ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Str)),
         "index" => ty(0).is_some_and(|t| is_list(cx, t)) && ty(1).is_some_and(|t| matches!(cx.get(t), Ty::Int(_))),
         "show" => ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Int(_) | Ty::Bool | Ty::Char)),
-        "math.sqrt" => true,
+        "math.sqrt" | "fs.sys_read" | "fs.sys_write" | "fs.exists" | "fs.sys_remove" | "fs.sys_create_dir" | "fs.sys_list_dir" | "env.args" | "env.sys_get" => true,
         "panic" => ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Str)),
         "eq" | "cmp" => ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Str)) && ty(1).is_some_and(|t| matches!(cx.get(t), Ty::Str)),
         _ => false,
@@ -1303,6 +1310,9 @@ fn classify(cx: &TyCtx, tys: &[TyId]) -> Option<Vec<Loc>> {
 /// trampolines and static payload-less variants.
 pub struct HeapCtx {
     pub helpers: crate::runtime::Helpers,
+    pub sys: crate::sys::Sys,
+    /// Whether any `sys` routine is called; they are emitted only then.
+    pub uses_sys: bool,
     drops: HashMap<TyId, Label>,
     pending_drops: Vec<TyId>,
     /// Closure function -> (trampoline, capture drop, number of captures).
@@ -1315,6 +1325,8 @@ impl HeapCtx {
     fn new(a: &mut Asm) -> HeapCtx {
         HeapCtx {
             helpers: crate::runtime::Helpers::new(a),
+            sys: crate::sys::Sys::new(a),
+            uses_sys: false,
             drops: HashMap::new(),
             pending_drops: vec![],
             thunks: HashMap::new(),
@@ -1848,6 +1860,22 @@ impl<'a> FnGen<'a> {
             "panic" => {
                 let rt = self.runtime();
                 self.call_rt(rt.trap, &args[..1], None);
+            }
+            "fs.sys_read" | "fs.sys_write" | "fs.exists" | "fs.sys_remove" | "fs.sys_create_dir" | "fs.sys_list_dir" | "env.args" | "env.sys_get" => {
+                let s = self.heap.sys;
+                let target = match name {
+                    "fs.sys_read" => s.read,
+                    "fs.sys_write" => s.write,
+                    "fs.exists" => s.exists,
+                    "fs.sys_remove" => s.remove,
+                    "fs.sys_create_dir" => s.create_dir,
+                    "fs.sys_list_dir" => s.list_dir,
+                    "env.args" => s.args,
+                    _ => s.env_get,
+                };
+                self.heap.uses_sys = true;
+                self.call_rt(target, args, None);
+                self.store(v, Reg::RAX);
             }
             "math.sqrt" => {
                 self.fload(Xmm(0), args[0]);

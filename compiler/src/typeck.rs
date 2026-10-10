@@ -1101,7 +1101,8 @@ impl<'a> Checker<'a> {
         // Candidate enum: explicit (`Shape.Circle`), from the expected type, or by unique variant name.
         let adt = if path.len() >= 2 {
             // The enum may be qualified by its module: `fs.Err.NotFound`.
-            let ename = path[..path.len() - 1].iter().map(|i| i.name.as_str()).collect::<Vec<_>>().join(".");
+            let first = if path.len() > 2 { crate::stdlib::module_of(self.module, &path[0].name).unwrap_or(&path[0].name) } else { &path[0].name };
+            let ename = std::iter::once(first).chain(path[1..path.len() - 1].iter().map(|i| i.name.as_str())).collect::<Vec<_>>().join(".");
             let ename = if ename == "Self" {
                 let st = self.fcx.last().and_then(|f| f.self_ty);
                 match st.map(|t| self.cx.get(t).clone()) {

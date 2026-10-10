@@ -546,34 +546,36 @@ impl<'p> Interp<'p> {
                 }
                 acc
             }
-            "fs.read_text" => fs_result(std::fs::read_to_string(text(&a[0])?), |t| Val::Str(Rc::from(t)), &a[0]),
-            "fs.write_text" => fs_result(std::fs::write(text(&a[0])?, text(&a[1])?), |_| Val::Unit, &a[0]),
-            "fs.append_text" => {
+            "fs.sys_read" => {
+                let (status, t) = sys_status(std::fs::read_to_string(text(&a[0])?));
+                Val::Agg(Rc::new(vec![status, Val::Str(Rc::from(t.unwrap_or_default()))]))
+            }
+            "fs.sys_write" => {
                 use std::io::Write;
-                let body = text(&a[1])?;
-                let r = std::fs::OpenOptions::new().append(true).create(true).open(text(&a[0])?).and_then(|mut f| f.write_all(body.as_bytes()));
-                fs_result(r, |_| Val::Unit, &a[0])
+                let (path, body) = (text(&a[0])?, text(&a[1])?);
+                let r = if matches!(a[2], Val::Bool(true)) {
+                    std::fs::OpenOptions::new().append(true).create(true).open(path).and_then(|mut f| f.write_all(body.as_bytes()))
+                } else {
+                    std::fs::write(path, body)
+                };
+                sys_status(r).0
             }
             "fs.exists" => Val::Bool(std::path::Path::new(text(&a[0])?).exists()),
-            "fs.remove" => {
+            "fs.sys_remove" => {
                 let p = std::path::Path::new(text(&a[0])?);
-                let r = if p.is_dir() { std::fs::remove_dir(p) } else { std::fs::remove_file(p) };
-                fs_result(r, |_| Val::Unit, &a[0])
+                sys_status(if p.is_dir() { std::fs::remove_dir(p) } else { std::fs::remove_file(p) }).0
             }
-            "fs.create_dir" => fs_result(std::fs::create_dir_all(text(&a[0])?), |_| Val::Unit, &a[0]),
-            "fs.list_dir" => {
-                let r = std::fs::read_dir(text(&a[0])?).and_then(|d| d.map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned())).collect::<std::io::Result<Vec<_>>>());
-                fs_result(
-                    r,
-                    |mut names| {
-                        names.sort();
-                        Val::List(Rc::new(names.into_iter().map(|n| Val::Str(Rc::from(n))).collect()))
-                    },
-                    &a[0],
-                )
+            "fs.sys_create_dir" => sys_status(std::fs::create_dir_all(text(&a[0])?)).0,
+            "fs.sys_list_dir" => {
+                let r = std::fs::read_dir(text(&a[0])?).and_then(|d| d.map(|e| e.map(|e| Val::Str(Rc::from(e.file_name().to_string_lossy().as_ref())))).collect::<std::io::Result<Vec<_>>>());
+                let (status, names) = sys_status(r);
+                Val::Agg(Rc::new(vec![status, Val::List(Rc::new(names.unwrap_or_default()))]))
             }
             "env.args" => Val::List(Rc::new(self.args.iter().map(|x| Val::Str(Rc::from(x.as_str()))).collect())),
-            "env.get" => opt(std::env::var(text(&a[0])?).ok().map(|v| Val::Str(Rc::from(v)))),
+            "env.sys_get" => {
+                let v = std::env::var(text(&a[0])?).ok();
+                Val::Agg(Rc::new(vec![Val::Bool(v.is_some()), Val::Str(Rc::from(v.unwrap_or_default()))]))
+            }
             "math.sqrt" => match &a[0] {
                 Val::Float(x) => Val::Float(x.sqrt()),
                 v => return trap(format!("sqrt of {v:?}")),
@@ -769,19 +771,19 @@ fn text(v: &Val) -> R<&str> {
     }
 }
 
-/// `ok(f(x))`, or `err(fs.Err)` with the variant chosen by the error kind.
-fn fs_result<T>(r: std::io::Result<T>, f: impl FnOnce(T) -> Val, path: &Val) -> Val {
+/// The status code of the `fs` system interface (see `std/fs.sq`) and the value.
+fn sys_status<T>(r: std::io::Result<T>) -> (Val, Option<T>) {
     use std::io::ErrorKind;
     match r {
-        Ok(x) => Val::Variant(0, Rc::new(vec![f(x)])),
+        Ok(x) => (Val::Int(0), Some(x)),
         Err(e) => {
-            let e = match e.kind() {
-                ErrorKind::NotFound => Val::Variant(0, Rc::new(vec![path.clone()])),
-                ErrorKind::PermissionDenied => Val::Variant(1, Rc::new(vec![path.clone()])),
-                ErrorKind::AlreadyExists => Val::Variant(2, Rc::new(vec![path.clone()])),
-                _ => Val::Variant(3, Rc::new(vec![path.clone(), Val::Str(Rc::from(e.to_string()))])),
+            let code = match e.kind() {
+                ErrorKind::NotFound => 1,
+                ErrorKind::PermissionDenied => 2,
+                ErrorKind::AlreadyExists => 3,
+                _ => 1000 + e.raw_os_error().unwrap_or(0) as i128,
             };
-            Val::Variant(1, Rc::new(vec![e]))
+            (Val::Int(code), None)
         }
     }
 }

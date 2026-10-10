@@ -173,6 +173,8 @@ struct Resolver<'a> {
     loop_depth: u32,
     /// Standard-library module of each `use std.<module>` import, by item index.
     std_imports: HashMap<u32, String>,
+    /// Library modules as library code names them (`fs`), independent of user aliases.
+    std_scope: HashMap<String, Def>,
     /// Resolving library code: its names are qualified and its style is trusted.
     in_std: bool,
 }
@@ -188,6 +190,7 @@ pub fn resolve(module: &Module, diags: &mut Vec<Diag>) -> Resolution {
         in_impl: false,
         loop_depth: 0,
         std_imports: HashMap::new(),
+        std_scope: HashMap::new(),
         in_std: false,
     };
     r.collect(module);
@@ -238,6 +241,10 @@ impl<'a> Resolver<'a> {
         for (i, item) in module.items.iter().enumerate() {
             let i = i as u32;
             match &item.kind {
+                ItemKind::Use(u) if item.origin.is_some() => {
+                    self.std_scope.insert(u.path[1].name.clone(), Def::Import(i));
+                    self.std_imports.insert(i, u.path[1].name.clone());
+                }
                 ItemKind::Use(u) => {
                     let name = u.alias.as_ref().unwrap_or(u.path.last().unwrap());
                     self.check_case(name, "module alias", is_snake, to_snake);
@@ -619,6 +626,12 @@ impl<'a> Resolver<'a> {
         if let Some(id) = self.lookup_local(name) {
             self.res.locals[id as usize].used = true;
             self.res.uses.insert(span.lo, Def::Local(id));
+            return;
+        }
+        if self.in_std
+            && let Some(d) = self.std_scope.get(name)
+        {
+            self.res.uses.insert(span.lo, *d);
             return;
         }
         if let Some(d) = self.items.get(name) {

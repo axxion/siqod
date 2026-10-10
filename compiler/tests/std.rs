@@ -81,11 +81,19 @@ fn file_effects_are_checked() {
     assert_eq!(codes("use std.fs\npub fn f() -> Bool {\n    fs.exists(\"x\")\n}\n"), vec!["E0440"]);
     assert_eq!(codes("use std.env\npub fn f() -> Int !env {\n    env.args().len()\n}\n"), Vec::<&str>::new());
     assert_eq!(codes("use std.fs\npub fn f(e: fs.Error) {\n}\n"), vec!["E0209"]);
+    // Aliases work for functions, types and patterns; the library keeps its own names.
+    let aliased = "use std.fs as files\npub fn f() -> Bool !fs {\n    let r: Res[Str, files.Err] = files.read_text(\"x\")\n    match r {\n        err(files.Err.NotFound(_)) => true\n        _ => false\n    }\n}\n";
+    assert_eq!(codes(aliased), Vec::<&str>::new());
 }
 
 /// Build `src` with leak checks, run it, return the process output.
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 fn native(src: &str) -> std::process::Output {
+    native_args(src, &[])
+}
+
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+fn native_args(src: &str, args: &[&str]) -> std::process::Output {
     let file = SourceFile::new("t.sq", src);
     let mut diags = vec![];
     let (prog, mut cx) = driver::build(&file, &mut diags, Options::default()).unwrap();
@@ -103,7 +111,7 @@ fn native(src: &str) -> std::process::Output {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
-    let out = std::process::Command::new(&path).output().unwrap();
+    let out = std::process::Command::new(&path).args(args).output().unwrap();
     let _ = std::fs::remove_file(&path);
     out
 }
@@ -177,4 +185,63 @@ pub fn main() !io !panic {
 ");
     assert_eq!(out.status.code(), Some(101));
     assert_eq!(String::from_utf8_lossy(&out.stderr).trim(), "error: index out of bounds");
+}
+
+/// File and environment operations give the same results natively and on the interpreter.
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[test]
+fn files_and_environment_natively() {
+    let dir = std::env::temp_dir().join(format!("siqod-native-fs-{}", std::process::id())).display().to_string().replace('\\', "/");
+    let src = format!(
+        r#"use std.io
+use std.fs
+use std.env
+pub fn main() !io !fs !env !panic {{
+    let d = "{dir}"
+    fs.create_dir("{{d}}/sub/deep").unwrap()
+    fs.create_dir("{{d}}/sub").unwrap()
+    fs.write_text("{{d}}/b.txt", "héllo").unwrap()
+    fs.append_text("{{d}}/b.txt", " wörld").unwrap()
+    fs.write_text("{{d}}/a.txt", "").unwrap()
+    io.print(fs.read_text("{{d}}/b.txt").unwrap())
+    io.print("{{fs.read_text("{{d}}/a.txt").unwrap().len()}} {{fs.exists("{{d}}/b.txt")}} {{fs.exists("{{d}}/zzz")}}")
+    let names = fs.list_dir(d).unwrap()
+    io.print("{{names.len()}} {{names[0]}} {{names[1]}} {{names[2]}}")
+    match fs.read_text("{{d}}/zzz") {{
+        ok(_) => io.print("found")
+        err(fs.Err.NotFound(p)) => io.print("missing {{p == "{{d}}/zzz"}}")
+        err(_) => io.print("other")
+    }}
+    match fs.list_dir("{{d}}/zzz") {{
+        ok(_) => io.print("listed")
+        err(fs.Err.NotFound(_)) => io.print("no dir")
+        err(_) => io.print("other")
+    }}
+    match fs.remove("{{d}}/sub") {{
+        ok(_) => io.print("removed")
+        err(_) => io.print("not empty")
+    }}
+    fs.remove("{{d}}/sub/deep").unwrap()
+    fs.remove("{{d}}/sub").unwrap()
+    fs.remove("{{d}}/a.txt").unwrap()
+    fs.remove("{{d}}/b.txt").unwrap()
+    fs.remove(d).unwrap()
+    io.print("{{fs.exists(d)}}")
+    for a in env.args() {{
+        io.print("[{{a}}]")
+    }}
+    io.print("{{env.get("PATH").is_some()}} {{env.get("SIQOD_UNSET_VARIABLE").is_none()}}")
+}}
+"#
+    );
+    let src: &'static str = Box::leak(src.into_boxed_str());
+    let args = ["x", "y z", "", "q\"uote", "back\\slash\\", "tab\there"];
+    let expected = interp_args(src, args.iter().map(|a| a.to_string()).collect()).unwrap();
+    assert_eq!(
+        expected,
+        "héllo wörld\n0 true false\n3 a.txt b.txt sub\nmissing true\nno dir\nnot empty\nfalse\n[x]\n[y z]\n[]\n[q\"uote]\n[back\\slash\\]\n[tab\there]\ntrue true\n"
+    );
+    let out = native_args(src, &args);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(stdout(&out), expected);
 }

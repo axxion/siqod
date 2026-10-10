@@ -860,7 +860,8 @@ impl<'a> Collector<'a> {
                 // `module.Type`: standard-library items carry their qualified name.
                 let joined;
                 let name = if path.len() > 1 {
-                    joined = path.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(".");
+                    let first = crate::stdlib::module_of(self.module, &path[0].name).unwrap_or(&path[0].name);
+                    joined = std::iter::once(first).chain(path[1..].iter().map(|p| p.name.as_str())).collect::<Vec<_>>().join(".");
                     if !self.cx.adt_by_name.contains_key(&joined) && !self.cx.aliases.contains_key(&joined) {
                         // Another module: resolved once multi-module builds exist.
                         return self.cx.common.error;

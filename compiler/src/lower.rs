@@ -1667,8 +1667,7 @@ impl<'l, 'a> FnLower<'l, 'a> {
                 return self.method_call(callee, base, target.origin, &target.name, args, t);
             }
             // Enum variant constructor.
-            if let ExprKind::Ident(_) = &base.kind
-                && let Some(Def::Item(_)) = self.l.res.uses.get(&base.span.lo)
+            if self.names_item(base)
                 && let Some((id, vi, _)) = self.variant_of(t, &name.name)
             {
                 let (vals, _) = self.args(args);
@@ -1850,6 +1849,16 @@ impl<'l, 'a> FnLower<'l, 'a> {
         }
     }
 
+    /// Whether `e` names an item: `Shape`, or `fs.Err` from a library module.
+    fn names_item(&self, e: &Expr) -> bool {
+        let at = match &e.kind {
+            ExprKind::Ident(_) => e.span.lo,
+            ExprKind::Field { base, name } if matches!(base.kind, ExprKind::Ident(_)) && matches!(self.l.res.uses.get(&base.span.lo), Some(Def::Import(_))) => name.span.lo,
+            _ => return false,
+        };
+        matches!(self.l.res.uses.get(&at), Some(Def::Item(_)))
+    }
+
     fn field(&mut self, base: &'a Expr, name: &'a Ident, t: TyId) -> Value {
         // Constant of an imported standard-library module.
         if let ExprKind::Ident(_) = &base.kind
@@ -1861,8 +1870,7 @@ impl<'l, 'a> FnLower<'l, 'a> {
             return self.emit(Inst::Call(fid, vec![]), t);
         }
         // `Enum.Unit` variant.
-        if let ExprKind::Ident(_) = &base.kind
-            && let Some(Def::Item(_)) = self.l.res.uses.get(&base.span.lo)
+        if self.names_item(base)
             && let Some((id, vi, fields)) = self.variant_of(t, &name.name)
             && fields.is_empty()
         {

@@ -31,7 +31,9 @@ pub mod data {
     /// Linux: bump pointer and end of the current chunk.
     pub const CHUNK_PTR: u32 = FREE_LISTS + 8 * CLASSES;
     pub const CHUNK_END: u32 = CHUNK_PTR + 8;
-    pub const SIZE: u32 = CHUNK_END + 8;
+    /// Linux: the initial stack pointer (argc, argv, envp).
+    pub const START: u32 = CHUNK_END + 8;
+    pub const SIZE: u32 = START + 8;
 }
 
 /// Options that change the emitted runtime.
@@ -50,7 +52,31 @@ fn bump_live(a: &mut Asm, delta: i32) {
 // ------------------------------------------------------------ Windows
 
 /// Imported functions, all from kernel32.dll. Index = relocation symbol.
-pub const WINDOWS_IMPORTS: &[&str] = &["ExitProcess", "GetStdHandle", "WriteFile", "GetProcessHeap", "HeapAlloc", "HeapFree"];
+pub const WINDOWS_IMPORTS: &[&str] = &[
+    "ExitProcess",
+    "GetStdHandle",
+    "WriteFile",
+    "GetProcessHeap",
+    "HeapAlloc",
+    "HeapFree",
+    // Used by `sys`.
+    "GetLastError",
+    "MultiByteToWideChar",
+    "WideCharToMultiByte",
+    "CreateFileW",
+    "ReadFile",
+    "GetFileSizeEx",
+    "CloseHandle",
+    "GetFileAttributesW",
+    "DeleteFileW",
+    "RemoveDirectoryW",
+    "CreateDirectoryW",
+    "FindFirstFileW",
+    "FindNextFileW",
+    "FindClose",
+    "GetCommandLineW",
+    "GetEnvironmentVariableW",
+];
 const EXIT_PROCESS: u32 = 0;
 const GET_STD_HANDLE: u32 = 1;
 const WRITE_FILE: u32 = 2;
@@ -228,10 +254,12 @@ pub fn emit_linux(a: &mut Asm, main: Label, rt: Runtime, strings: &mut Strings, 
     let leaked = strings.get(a, "memory leaked: objects are still alive at exit");
     let oom = strings.get(a, "out of memory");
 
-    // Entry: the kernel starts us with rsp 16-byte aligned (not via a call).
+    // Entry: the kernel starts us with rsp 16-byte aligned (not via a call),
+    // pointing at argc, argv and envp.
     a.align(16, 0xCC);
     let entry = a.new_label();
     a.bind(entry);
+    a.store(Size::B64, Mem::data(data::START), Reg::RSP);
     a.alu_ri(Alu::And, Size::B64, Reg::RSP, -16);
     a.call(main);
     if opts.check_leaks {
