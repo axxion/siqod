@@ -400,7 +400,7 @@ extern "c" {
     fn sqlite3_open(path: Ptr[U8], db: Ptr[Ptr[Sqlite3]]) -> I32
 }
 ```
-Extern functions are implicitly `!ffi !unsafe`. `siq bind header.h` generates bindings; `@export(c)` makes Siqod callable from C, Rust, Python, Swift and Kotlin.
+Extern functions are implicitly `!ffi !unsafe` and keep the symbol's spelling. `@link("name")` on the block names the library (`name.dll`, `libname.so`); without it the symbols come from the C runtime. Calls use the platform C convention; `Ptr[T]` is a plain address. `siq bind header.h` generates bindings; `@export(c)` makes Siqod callable from C, Rust, Python, Swift and Kotlin.
 
 ---
 

@@ -111,3 +111,25 @@ fn closures_lists_and_strings() {
     );
     assert_eq!(out, "kt1 kt-2\n5954 4954 101 n99 3 ğ true\n");
 }
+
+/// Foreign calls through the Windows x64 convention: register and stack
+/// arguments, floats by position, narrow results, DLL imports from `@link`.
+#[cfg(windows)]
+#[test]
+fn foreign_calls() {
+    let path = exe("ffi", "use std.io\n\n@link(\"kernel32\")\nextern \"c\" {\n    fn MulDiv(a: I32, b: I32, c: I32) -> I32\n    fn GetCurrentProcessId() -> U32\n    fn CreateFileA(name: Ptr[U8], access: U32, share: U32, security: Ptr[U8], disposition: U32, flags: U32, template: Ptr[U8]) -> Ptr[U8]\n}\n\nextern \"c\" {\n    fn labs(x: I32) -> I32\n    fn pow(x: Float, y: Float) -> Float\n    fn ldexp(x: Float, e: I32) -> Float\n}\n\npub fn main() !io !ffi !unsafe {\n    unsafe {\n        let m = MulDiv(7, 6, 4)\n        let n = labs(-42)\n        let p = pow(2.0, 10.0)\n        let l = ldexp(1.5, 3)\n        let nil: Ptr[U8] = Ptr.null()\n        let h = CreateFileA(nil, 0, 0, nil, 3, 0, nil)\n        io.print(\"{m} {n} {p == 1024.0} {l == 12.0} {GetCurrentProcessId() > 0} {h.addr() == 18446744073709551615} {nil.is_null()}\")\n    }\n}\n");
+    let out = Command::new(&path).output().unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), "11 42 true true true true true\n");
+}
+
+/// Linux executables are static for now; foreign calls are rejected with a reason.
+#[test]
+fn foreign_calls_need_dynamic_linking_on_linux() {
+    let file = SourceFile::new("t.sq", "extern \"c\" {\n    fn labs(x: I32) -> I32\n}\npub fn main() !ffi !unsafe {\n    unsafe {\n        let _n = labs(-1)\n    }\n}\n");
+    let mut diags = vec![];
+    let (prog, mut cx) = driver::build(&file, &mut diags, Options::default()).unwrap();
+    let err = siqod::elf::build_elf(&prog, &mut cx, Default::default()).unwrap_err();
+    assert!(err[0].contains("foreign call `labs`"), "{err:?}");
+}

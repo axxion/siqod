@@ -435,6 +435,8 @@ pub struct Program {
     pub tests: Vec<(String, FuncId)>,
     /// Property name, the function taking the generated inputs, and its parameter names.
     pub props: Vec<(String, FuncId, Vec<String>)>,
+    /// Foreign function name -> the library providing it (`c` for the C runtime).
+    pub externs: std::collections::HashMap<String, String>,
 }
 
 impl Program {

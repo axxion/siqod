@@ -67,6 +67,16 @@ pub struct Lowerer<'a> {
 
 pub fn lower(module: &Module, res: &Resolution, cx: &mut TyCtx, tr: &TypeckResult, opts: Options) -> Program {
     let mut l = Lowerer { module, res, cx, tr, opts, prog: Program::default(), instances: HashMap::new(), queue: vec![], consts: HashMap::new(), closures: 0 };
+    for item in &module.items {
+        if let ItemKind::Extern(e) = &item.kind {
+            let lib = link_name(item).unwrap_or("c");
+            for f in &e.items {
+                if let ItemKind::Fn(d) = &f.kind {
+                    l.prog.externs.insert(d.name.name.clone(), lib.to_string());
+                }
+            }
+        }
+    }
     for (i, item) in module.items.iter().enumerate() {
         match &item.kind {
             ItemKind::Fn(f) if f.body.is_some() && f.generics.iter().all(|g| g.name.name.starts_with(|c: char| c.is_ascii_lowercase())) => {
@@ -114,6 +124,18 @@ pub fn lower(module: &Module, res: &Resolution, cx: &mut TyCtx, tr: &TypeckResul
         f.remove_unreachable();
     }
     l.prog
+}
+
+/// The library named by `@link("name")`.
+fn link_name(item: &Item) -> Option<&str> {
+    let a = item.attrs.iter().find(|a| a.name.name == "link")?;
+    match &a.args.first()?.kind {
+        ExprKind::Str(parts) => match parts.as_slice() {
+            [ast::StrPart::Lit(s)] => Some(s),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// Bind generic names in `pat` by structural comparison with `conc`.

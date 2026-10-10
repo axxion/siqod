@@ -1731,6 +1731,25 @@ impl<'a> Checker<'a> {
             self.unknown_member(name, &format!("`{en}` has no variant or associated function"), &cands, None);
             return c.error;
         }
+        // Associated function of a built-in type: `Ptr.null()`.
+        if let ExprKind::Ident(bn) = &base.kind
+            && matches!(self.res.uses.get(&base.span.lo), Some(Def::Builtin))
+            && let Some(&(_, b, arity)) = Builtin::ALL.iter().find(|(n, _, _)| n == bn)
+        {
+            let args = (0..arity).map(|_| self.fresh()).collect();
+            let t = self.cx.intern(Ty::Builtin(b, args));
+            self.record(base, t);
+            if let Some(ft) = self.assoc(e, t, name) {
+                return ft;
+            }
+            let cands = self.callable_names(t);
+            if cands.is_empty() {
+                // No library impl yet: the type stays open, as for its methods.
+                return self.fresh();
+            }
+            self.unknown_member(name, &format!("`{bn}` has no associated function"), &cands, None);
+            return c.error;
+        }
         // Generic parameter or `Self`: `T.default()`, `Self.new(...)`.
         let type_param = match &base.kind {
             ExprKind::Ident(g) if matches!(self.res.uses.get(&base.span.lo), Some(Def::Generic)) => Some(self.cx.intern(Ty::Param(g.clone()))),

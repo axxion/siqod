@@ -245,3 +245,17 @@ pub fn main() !io !fs !env !panic {{
     assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(stdout(&out), expected);
 }
+
+#[test]
+fn foreign_declarations_and_pointers() {
+    // Foreign functions keep the symbol's spelling; calls need `unsafe` and declare `!ffi !unsafe`.
+    let ok = "@link(\"kernel32\")\nextern \"c\" {\n    fn GetTickCount64() -> U64\n}\npub fn ticks() -> U64 !ffi !unsafe {\n    unsafe {\n        GetTickCount64()\n    }\n}\n";
+    assert_eq!(codes(ok), Vec::<&str>::new());
+    assert_eq!(codes("extern \"c\" {\n    fn labs(x: I32) -> I32\n}\npub fn f() -> I32 !ffi !unsafe {\n    labs(-1)\n}\n"), vec!["E0441"]);
+    // Built-in names cannot be rebound.
+    assert!(codes("pub fn f() -> Int {\n    let todo = 1\n    todo\n}\n").contains(&"E0201"));
+    // Pointers: associated functions of a built-in type.
+    let out = interp("use std.io\npub fn main() !io {\n    let p: Ptr[U8] = Ptr.null()\n    io.print(\"{p.is_null()} {p.addr()}\")\n}\n").unwrap();
+    assert_eq!(out, "true 0\n");
+    assert!(!codes("pub fn f() {\n    let _p: Ptr[U8] = Ptr.nul()\n}\n").is_empty());
+}

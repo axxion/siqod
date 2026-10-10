@@ -23,6 +23,8 @@ use crate::types::{AdtKind, Ty, TyId};
 pub fn is_heap(cx: &TyCtx, t: TyId) -> bool {
     match cx.get(t) {
         Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Unit | Ty::Never | Ty::Error | Ty::Var(_) | Ty::Param(_) | Ty::Const(_) => false,
+        // Raw pointers are addresses, not owned objects.
+        Ty::Builtin(crate::types::Builtin::Ptr, _) => false,
         // Enums without payloads are plain tags.
         Ty::Adt(id, _) => match &cx.adt(*id).kind {
             AdtKind::Enum(vs) => vs.iter().any(|v| !v.fields.is_empty()),

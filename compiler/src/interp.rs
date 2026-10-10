@@ -571,6 +571,10 @@ impl<'p> Interp<'p> {
                 let (status, names) = sys_status(r);
                 Val::Agg(Rc::new(vec![status, Val::List(Rc::new(names.unwrap_or_default()))]))
             }
+            "List.with_capacity" => Val::List(Rc::new(Vec::with_capacity(int(&a[0])?.clamp(0, 1 << 20) as usize))),
+            "Ptr.null" => Val::Int(0),
+            "Ptr.from_addr" | "Ptr.addr" => a.swap_remove(0),
+            "Ptr.is_null" => Val::Bool(int(&a[0])? == 0),
             "env.args" => Val::List(Rc::new(self.args.iter().map(|x| Val::Str(Rc::from(x.as_str()))).collect())),
             "env.sys_get" => {
                 let v = std::env::var(text(&a[0])?).ok();

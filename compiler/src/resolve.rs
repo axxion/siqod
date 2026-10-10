@@ -57,7 +57,7 @@ pub const EFFECTS: &[&str] = &["fs", "net", "env", "proc", "time", "rand", "io",
 
 /// Attributes understood by the compiler.
 pub const ATTRS: &[&str] =
-    &["derive", "layout", "packed", "align", "inline", "cold", "no_mangle", "section", "interrupt", "export", "test_only", "intrinsic"];
+    &["derive", "layout", "packed", "align", "inline", "cold", "no_mangle", "section", "interrupt", "export", "test_only", "intrinsic", "link"];
 
 // ------------------------------------------------------------------ naming
 
@@ -440,7 +440,10 @@ impl<'a> Resolver<'a> {
     }
 
     fn fn_decl(&mut self, f: &FnDecl, is_extern: bool) {
-        self.check_case(&f.name, "function", is_snake, to_snake);
+        // Foreign functions keep the spelling of the symbol they bind to.
+        if !is_extern {
+            self.check_case(&f.name, "function", is_snake, to_snake);
+        }
         self.push_generics(&f.generics);
         self.scopes.push(Scope { names: vec![] });
         let has_self = f.params.iter().any(|p| p.name.name == "self");
@@ -587,6 +590,8 @@ impl<'a> Resolver<'a> {
                 );
             } else if !self.in_std && self.items.contains_key(&id.name) {
                 self.diags.push(Diag::error("E0205", id.span, format!("local `{}` shadows a module-level item", id.name)));
+            } else if BUILTIN_VALUES.contains(&id.name.as_str()) {
+                self.diags.push(Diag::error("E0201", id.span, format!("`{}` is a built-in name and cannot be redefined", id.name)));
             }
         }
         let lid = self.res.locals.len() as u32;

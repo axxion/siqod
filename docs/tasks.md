@@ -31,7 +31,9 @@ Work proceeds top to bottom. A task is done when it is implemented, covered by t
 - [x] 1.11 `siq test` with `prop` blocks
 - [x] 1.12 `siq fmt`
 - [x] 1.13b `siq fix`, `siq ctx`, `siq api`, `siq query`
-- [ ] 1.14 C interop
+- [x] 1.14a C interop on Windows: `extern "c"` calls, `@link`, `Ptr` basics
+- [ ] 1.14b C interop on Linux: dynamic executables (interpreter, `DT_NEEDED`, GOT)
+- [ ] 1.14c C strings and memory: NUL-terminated strings, reads and writes through `Ptr`, `@layout(c)` structs
 - [ ] 1.15 Generation benchmark
 - [ ] `spec/siqod.llms.md`
 
@@ -62,3 +64,4 @@ Work proceeds top to bottom. A task is done when it is implemented, covered by t
 - **1.11** `prop` blocks lower to functions of their inputs. `prop.rs` generates values for numbers, `Bool`, `Char`, `Str`, tuples, lists, structs, enums (leaf variants at small sizes), `Map` and `Set` (sorted, distinct keys), with sizes growing over 100 cases from a seed derived from the name. Failing inputs shrink greedily (toward zero, empty, shorter, earlier field-less variants) and are reported as literals; `siq test` shows case counts, `--json` adds `cases`. Generated structs bypass invariants for now.
 - **1.12** `fmt.rs`: a token-level formatter. Line breaks stay as written (they end statements); blank lines collapse to one and disappear next to braces; spacing follows per-token-pair rules with roles for unary `-`/`*` and closure bars; indentation is one level per line with open brackets, plus one for continuation lines (method chains, contract clauses, trailing operators). Comments and literals pass through. Files with syntax errors are not touched. `siq fmt [--check]`. Tests check a canonical layout, token preservation, idempotence, and that the library and examples are already formatted. No line wrapping yet.
 - **1.13b** `tools.rs`. `siq fix` re-checks and applies non-overlapping patches in rounds, then formats; spelling suggestions and `todo()` placeholders are guesses, applied only with `--all` (`"safe"` in JSON). `siq ctx` prints a symbol's signature, contracts and docs plus the definitions of the types it mentions, or a type's public methods; `Type.method` and library symbols work. `siq api` lists public items of a file or `std.<module>` without bodies or private fields. `siq query type` gives the innermost expression or binding type at a position; `siq query callers` finds uses of functions and methods, including inside interpolations.
+- **1.14a** Foreign calls on Windows: `@link("lib")` picks the DLL (default: the C runtime, `msvcrt.dll`); imports are grouped per DLL after the runtime's kernel32 functions and relocations remapped. Calls follow the Windows x64 convention (positional register slots for integers and floats, stack arguments above the shadow space, aligned stack); narrow C results are extended. `Ptr[T]` is a scalar address with `null`, `from_addr` (`!unsafe`), `is_null`, `addr`; built-in types resolve associated functions from the library (`Ptr.null()`, new `List.with_capacity`). Foreign names keep their spelling; built-in value names cannot be rebound. Tested against kernel32 and msvcrt, including a seven-argument call.

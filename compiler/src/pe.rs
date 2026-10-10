@@ -244,6 +244,57 @@ pub fn link(img: &Image) -> Result<Vec<u8>, String> {
 pub fn build_exe(prog: &crate::sir::Program, cx: &mut crate::tyctx::TyCtx, opts: crate::runtime::RuntimeOptions) -> Result<Vec<u8>, Vec<String>> {
     let native = crate::codegen::compile(prog, cx, crate::codegen::Target::Windows, opts)?;
     let entry = native.asm.label_pos(native.entry.expect("windows target has an entry")).unwrap();
-    let imports = [("kernel32.dll", crate::runtime::WINDOWS_IMPORTS.to_vec())];
-    link(&Image { code: &native.asm.code, relocs: &native.asm.relocs, entry, imports: &imports, data_size: native.data_size }).map_err(|e| vec![e])
+    let (imports, remap) = group_imports(&native.imports);
+    let base = crate::runtime::WINDOWS_IMPORTS.len() as u32;
+    let mut relocs = native.asm.relocs.clone();
+    for r in &mut relocs {
+        if r.sym >= base && r.sym < crate::x64::DATA_SYM {
+            r.sym = remap[(r.sym - base) as usize];
+        }
+    }
+    let imports: Vec<(&str, Vec<&str>)> = imports.iter().map(|(d, fs)| (d.as_str(), fs.iter().map(String::as_str).collect())).collect();
+    link(&Image { code: &native.asm.code, relocs: &relocs, entry, imports: &imports, data_size: native.data_size }).map_err(|e| vec![e])
+}
+
+/// The DLL providing a library: `c` is the C runtime.
+fn dll(lib: &str) -> String {
+    let lib = lib.to_ascii_lowercase();
+    match lib.as_str() {
+        "c" => "msvcrt.dll".into(),
+        l if l.ends_with(".dll") => lib,
+        _ => format!("{lib}.dll"),
+    }
+}
+
+/// Import table: kernel32 (the runtime's functions first), then the other
+/// DLLs in order of first use. Returns the table and, for each foreign
+/// function, its symbol index in it.
+fn group_imports(foreign: &[(String, String)]) -> (Vec<(String, Vec<String>)>, Vec<u32>) {
+    let mut table: Vec<(String, Vec<String>)> = vec![("kernel32.dll".into(), crate::runtime::WINDOWS_IMPORTS.iter().map(|s| s.to_string()).collect())];
+    for (lib, name) in foreign {
+        let d = dll(lib);
+        match table.iter_mut().find(|(n, _)| *n == d) {
+            Some((_, fs)) => {
+                if !fs.contains(name) {
+                    fs.push(name.clone());
+                }
+            }
+            None => table.push((d, vec![name.clone()])),
+        }
+    }
+    let remap = foreign
+        .iter()
+        .map(|(lib, name)| {
+            let d = dll(lib);
+            let mut index = 0;
+            for (n, fs) in &table {
+                if *n == d {
+                    return index + fs.iter().position(|f| f == name).unwrap() as u32;
+                }
+                index += fs.len() as u32;
+            }
+            unreachable!()
+        })
+        .collect();
+    (table, remap)
 }

@@ -62,6 +62,9 @@ pub struct Native {
     pub entry: Option<Label>,
     /// Size of the zero-initialized writable data section.
     pub data_size: u32,
+    /// Foreign functions called, as (library, name); relocation symbol
+    /// `runtime::WINDOWS_IMPORTS.len() + i` refers to entry `i`.
+    pub imports: Vec<(String, String)>,
 }
 
 /// What the generated code runs on.
@@ -137,6 +140,7 @@ pub fn compile(prog: &Program, cx: &mut TyCtx, target: Target, opts: crate::runt
     };
     let mut strings = Strings::default();
     let mut heap = HeapCtx::new(&mut asm);
+    heap.libs = prog.externs.clone();
     let mut errs = vec![];
     let mut traps = vec![];
     // Executables contain what `main` reaches; tests compile everything they can.
@@ -148,7 +152,7 @@ pub fn compile(prog: &Program, cx: &mut TyCtx, target: Target, opts: crate::runt
     let layouts = Layouts::build(prog, &needed, cx);
     for &i in &needed {
         let f = &prog.funcs[i];
-        if let Err(e) = check_supported(f, cx, rt.is_some()) {
+        if let Err(e) = check_supported(f, cx, rt.is_some(), target) {
             errs.push(format!("{}: {e}", f.name));
             continue;
         }
@@ -180,7 +184,7 @@ pub fn compile(prog: &Program, cx: &mut TyCtx, target: Target, opts: crate::runt
     strings.emit(&mut asm);
     asm.finish().map_err(|e| vec![e])?;
     let data_size = if rt.is_some() { crate::runtime::data::SIZE } else { 0 };
-    Ok(Native { asm, funcs: labels, traps, entry, data_size })
+    Ok(Native { asm, funcs: labels, traps, entry, data_size, imports: heap.imports })
 }
 
 /// Functions reachable from `root` through direct calls.
@@ -206,14 +210,14 @@ fn class_of(cx: &TyCtx, t: TyId) -> Option<Class> {
         Ty::Bool | Ty::Unit | Ty::Never => Class::Int(IntTy::U8),
         // Heap values (and payload-less enums, which are tags) are 64-bit words.
         Ty::Str | Ty::Adt(..) | Ty::Tuple(_) | Ty::Fn { .. } => Class::Int(IntTy::U64),
-        Ty::Builtin(crate::types::Builtin::List, _) => Class::Int(IntTy::U64),
+        Ty::Builtin(crate::types::Builtin::List | crate::types::Builtin::Ptr, _) => Class::Int(IntTy::U64),
         Ty::Char => Class::Int(IntTy::U32),
         Ty::Float(_) => Class::Float,
         _ => return None,
     })
 }
 
-fn check_supported(f: &Func, cx: &TyCtx, runtime: bool) -> Result<(), String> {
+fn check_supported(f: &Func, cx: &TyCtx, runtime: bool, target: Target) -> Result<(), String> {
     let show = |t: TyId| cx.show(t);
     if !f.mut_params.is_empty() && !runtime {
         return Err("`mut` parameters need the runtime".into());
@@ -248,6 +252,10 @@ fn check_supported(f: &Func, cx: &TyCtx, runtime: bool) -> Result<(), String> {
                 | Inst::Drop(_)
                     if runtime => {}
                 Inst::Builtin(n, args) if runtime && builtin_supported(n, args, f, cx) => {}
+                Inst::CallExtern(n, _) if target == Target::Linux => {
+                    return Err(format!("foreign call `{n}`: Linux executables are static; dynamic linking comes later"));
+                }
+                Inst::CallExtern(..) if target == Target::Windows => {}
                 other => return Err(format!("`{}` is not supported natively yet", inst_name(other))),
             }
         }
@@ -882,6 +890,7 @@ impl<'a> FnGen<'a> {
                     Class::Int(_) => self.store(v, Reg::RAX),
                 }
             }
+            Inst::CallExtern(name, args) => self.call_win64(v, &name, &args),
             Inst::Builtin(name, args) if name == "io.print" => {
                 let rt = self.rt.expect("checked by check_supported");
                 self.call_rt(rt.print, &args, None);
@@ -1201,8 +1210,8 @@ fn inst_kind(i: &Inst, f: &Func, cx: &TyCtx) -> Kind {
         Inst::Struct(..) | Inst::Tuple(_) | Inst::Closure(..) | Inst::SetField(..) => Kind::CallInside,
         Inst::Variant(_, _, xs) if !xs.is_empty() => Kind::CallInside,
         Inst::Builtin(n, args) => match n.as_str() {
-            "list" => Kind::CallInside,
-            "len" | "List.len" | "List.is_empty" | "Str.len" | "index" | "math.sqrt" => Kind::Pure,
+            "list" | "List.with_capacity" => Kind::CallInside,
+            "len" | "List.len" | "List.is_empty" | "Str.len" | "index" | "math.sqrt" | "Ptr.null" | "Ptr.from_addr" | "Ptr.addr" | "Ptr.is_null" => Kind::Pure,
             "show" if args.first().is_some_and(|a| matches!(cx.get(f.ty(*a)), Ty::Bool)) => Kind::Pure,
             _ => Kind::CallArgs,
         },
@@ -1225,7 +1234,7 @@ fn is_list(cx: &TyCtx, t: TyId) -> bool {
 fn builtin_supported(name: &str, args: &[Value], f: &Func, cx: &TyCtx) -> bool {
     let ty = |i: usize| args.get(i).map(|a| f.ty(*a));
     match name {
-        "io.print" | "list" | "concat" => true,
+        "io.print" | "list" | "concat" | "List.with_capacity" | "Ptr.null" | "Ptr.from_addr" | "Ptr.addr" | "Ptr.is_null" => true,
         "len" | "List.len" | "List.is_empty" | "List.push" | "List.insert" | "List.remove" | "List.set" => ty(0).is_some_and(|t| is_list(cx, t)),
         "Str.len" => ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Str)),
         "index" => ty(0).is_some_and(|t| is_list(cx, t)) && ty(1).is_some_and(|t| matches!(cx.get(t), Ty::Int(_))),
@@ -1313,6 +1322,10 @@ pub struct HeapCtx {
     pub sys: crate::sys::Sys,
     /// Whether any `sys` routine is called; they are emitted only then.
     pub uses_sys: bool,
+    /// Foreign function -> library, from the program.
+    libs: HashMap<String, String>,
+    /// Foreign functions called so far, as (library, name).
+    imports: Vec<(String, String)>,
     drops: HashMap<TyId, Label>,
     pending_drops: Vec<TyId>,
     /// Closure function -> (trampoline, capture drop, number of captures).
@@ -1332,6 +1345,8 @@ impl HeapCtx {
             thunks: HashMap::new(),
             pending_thunks: vec![],
             unit_variants: HashMap::new(),
+            libs: HashMap::new(),
+            imports: vec![],
         }
     }
 
@@ -1610,6 +1625,69 @@ impl<'a> FnGen<'a> {
         self.store(v, Reg::RAX);
     }
 
+    /// A call to a foreign function with the Windows x64 convention: the first
+    /// four arguments in rcx/rdx/r8/r9 or xmm0-3 by position, the rest on the
+    /// stack above 32 bytes of shadow space, rsp 16-byte aligned. The callee
+    /// preserves every register System V code expects preserved.
+    fn call_win64(&mut self, v: Value, name: &str, args: &[Value]) {
+        const REGS: [Reg; 4] = [Reg::RCX, Reg::RDX, Reg::R8, Reg::R9];
+        let lib = self.heap.libs.get(name).cloned().unwrap_or_else(|| "c".into());
+        let sym = match self.heap.imports.iter().position(|(_, n)| n == name) {
+            Some(i) => i,
+            None => {
+                self.heap.imports.push((lib, name.to_string()));
+                self.heap.imports.len() - 1
+            }
+        };
+        let stack = args.len().saturating_sub(4) as i32;
+        let frame = (32 + 8 * stack + 15) & !15;
+        self.a.alu_ri(Alu::Sub, Size::B64, Reg::RSP, frame);
+        for (i, a) in args.iter().enumerate().skip(4) {
+            let at = Mem::base(Reg::RSP, 32 + 8 * (i as i32 - 4));
+            if self.class(*a) == Class::Float {
+                self.fload(FSCRATCH, *a);
+                self.a.movsd_store(at, FSCRATCH);
+            } else {
+                self.load(SCRATCH, *a);
+                self.a.store(Size::B64, at, SCRATCH);
+            }
+        }
+        let moves = args
+            .iter()
+            .take(4)
+            .enumerate()
+            .map(|(i, a)| {
+                let fl = self.class(*a) == Class::Float;
+                (if fl { Loc::Xmm(Xmm(i as u8)) } else { Loc::Reg(REGS[i]) }, self.loc[a.0 as usize], fl)
+            })
+            .collect();
+        self.parallel_move(moves);
+        self.a.call_m(Mem::Sym((crate::runtime::WINDOWS_IMPORTS.len() + sym) as u32));
+        self.a.alu_ri(Alu::Add, Size::B64, Reg::RSP, frame);
+        // C leaves the bits above a narrow result undefined.
+        match self.cx.get(self.f.ty(v)).clone() {
+            Ty::Float(_) => self.fstore(v, Xmm(0)),
+            Ty::Int(it) if it.bits() < 64 => {
+                let size = match it.bits() {
+                    8 => Size::B8,
+                    16 => Size::B16,
+                    _ => Size::B32,
+                };
+                if it.signed() {
+                    self.a.movsx_rr(size, Reg::RAX, Reg::RAX);
+                } else {
+                    self.a.movzx_rr(size, Reg::RAX, Reg::RAX);
+                }
+                self.store(v, Reg::RAX);
+            }
+            Ty::Bool => {
+                self.a.movzx_rr(Size::B8, Reg::RAX, Reg::RAX);
+                self.store(v, Reg::RAX);
+            }
+            _ => self.store(v, Reg::RAX),
+        }
+    }
+
     fn heap_inst(&mut self, v: Value, inst: Inst) {
         let t = self.f.ty(v);
         match inst {
@@ -1749,6 +1827,25 @@ impl<'a> FnGen<'a> {
                 }
                 self.store(v, Reg::RAX);
             }
+            "List.with_capacity" => {
+                // Capacity max(n, 0); the operand is still readable after the allocation.
+                let clamp = |g: &mut Self, r: Reg| {
+                    g.load(r, args[0]);
+                    g.a.mov_ri(SCRATCH, 0);
+                    g.a.test_rr(Size::B64, r, r);
+                    g.a.cmov(Cond::S, Size::B64, r, SCRATCH);
+                };
+                clamp(self, Reg::RDI);
+                self.a.shift_ri(Shift::Shl, Size::B64, Reg::RDI, 3);
+                self.a.alu_ri(Alu::Add, Size::B64, Reg::RDI, 24);
+                let rt = self.runtime();
+                self.a.call(rt.alloc);
+                self.a.store_imm(Size::B64, Mem::base(Reg::RAX, 0), 1);
+                self.a.store_imm(Size::B64, Mem::base(Reg::RAX, 8), 0);
+                clamp(self, Reg::RCX);
+                self.a.store(Size::B64, Mem::base(Reg::RAX, 16), Reg::RCX);
+                self.store(v, Reg::RAX);
+            }
             "len" | "List.len" => {
                 self.load(Reg::RCX, args[0]);
                 self.a.load(Size::B64, Reg::RAX, Mem::base(Reg::RCX, 8));
@@ -1875,6 +1972,21 @@ impl<'a> FnGen<'a> {
                 };
                 self.heap.uses_sys = true;
                 self.call_rt(target, args, None);
+                self.store(v, Reg::RAX);
+            }
+            "Ptr.null" => {
+                self.a.mov_ri(Reg::RAX, 0);
+                self.store(v, Reg::RAX);
+            }
+            "Ptr.from_addr" | "Ptr.addr" => {
+                self.load(Reg::RAX, args[0]);
+                self.store(v, Reg::RAX);
+            }
+            "Ptr.is_null" => {
+                self.load(Reg::RAX, args[0]);
+                self.a.test_rr(Size::B64, Reg::RAX, Reg::RAX);
+                self.a.setcc(Cond::E, Reg::RAX);
+                self.a.movzx_rr(Size::B8, Reg::RAX, Reg::RAX);
                 self.store(v, Reg::RAX);
             }
             "math.sqrt" => {
