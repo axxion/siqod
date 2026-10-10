@@ -10,7 +10,7 @@ pub fn load_user(id: Int) -> Res[User, LoadErr] !fs
     requires id > 0
 {
     let text = fs.read_text("users/{id}.json")?
-    json.decode[User](text)?
+    ok(json.decode[User](text)?)
 }
 ```
 

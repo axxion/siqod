@@ -278,3 +278,9 @@ fn parse_float_natively() {
     assert_eq!(code, 0, "{err}");
     assert_eq!(out.replace("\r\n", "\n"), parse_float_expected(&cases));
 }
+
+/// JSON parsing (escapes, surrogate pairs, error positions) and printing, natively.
+#[test]
+fn json_natively() {
+    assert_eq!(same("json", "use std.io\nuse std.json\n\npub fn main() !io !panic {\n    let text = \" \\{\\\"name\\\": \\\"Ada\\\\u00e9\\\\ud83d\\\\ude00\\\", \\\"age\\\": 36, \\\"tags\\\": [true, null, -1.5e3, 0.1], \\\"nested\\\": \\{\\\"x\\\": [], \\\"q\\\": \\\"a\\\\\\\"b\\\\\\\\c\\\\n\\\"}} \"\n    match json.parse(text) {\n        ok(v) => {\n            io.print(json.print(v))\n            io.print(\"{v.get(\"age\").unwrap().as_int().unwrap()} {v.get(\"name\").unwrap().as_text().unwrap()} {v.get(\"tags\").unwrap().at(2).unwrap().as_float().unwrap()}\")\n        }\n        err(_) => io.print(\"error\")\n    }\n    for bad in [\"\", \"[1,]\", \"\\{\\\"a\\\" 1}\", \"01\", \"\\\"\\\\x\\\"\", \"[1] x\", \"tru\", \"\\\"a\", \"[\\\"\\\\ud800\\\"]\"] {\n        match json.parse(bad) {\n            ok(_) => io.print(\"accepted {bad}\")\n            err(json.Err.Syntax(at, why)) => io.print(\"{at}: {why}\")\n            err(_) => io.print(\"other\")\n        }\n    }\n}\n"), "{\"name\":\"Adaé😀\",\"age\":36,\"tags\":[true,null,-1500,0.1],\"nested\":{\"x\":[],\"q\":\"a\\\"b\\\\c\\n\"}}\n36 Adaé😀 -1500.0\n0: expected a value\n3: expected a value\n5: expected `:`\n1: expected end of input\n2: expected an escape such as `\\n` or `\\u0041`\n4: expected end of input\n0: expected a value\n2: expected `\"`\n8: expected a low surrogate `\\uDC00`-`\\uDFFF`\n");
+}

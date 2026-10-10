@@ -1697,6 +1697,23 @@ impl<'l, 'a> FnLower<'l, 'a> {
                 _ => {}
             }
         }
+        // A library function with explicit generic arguments: `json.decode[User](text)`.
+        if let ExprKind::Index { base: field, .. } = &callee.kind
+            && let ExprKind::Field { base: m, name } = &field.kind
+            && matches!(m.kind, ExprKind::Ident(_))
+            && matches!(self.l.res.uses.get(&m.span.lo), Some(Def::Import(_)))
+            && let Some(Def::Item(i)) = self.l.res.uses.get(&name.span.lo).copied()
+            && let ItemKind::Fn(d) = &self.l.module.items[i as usize].kind
+        {
+            if self.l.module.items[i as usize].has_attr("intrinsic") {
+                let (vals, _) = self.args(args);
+                return self.emit(Inst::Builtin(d.name.name.clone(), vals), t);
+            }
+            let ft = self.ty_of(callee);
+            let fid = self.item_instance(i, callee, ft);
+            let (vals, wb) = self.args(args);
+            return self.finish_call(|v| Inst::Call(fid, v), vals, wb, t);
+        }
         // A method with explicit generic arguments: `x.to[F64]()`.
         if let ExprKind::Index { base: field, .. } = &callee.kind
             && let ExprKind::Field { base, .. } = &field.kind

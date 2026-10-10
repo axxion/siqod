@@ -63,8 +63,8 @@ pub trait Iter[T] {
 }
 pub trait Send {
 }
+/// Values with a JSON form; see `std.json`.
 pub trait Json {
-    fn to_json(self) -> Str
 }
 "#;
 

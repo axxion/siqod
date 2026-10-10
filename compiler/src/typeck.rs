@@ -1600,14 +1600,38 @@ impl<'a> Checker<'a> {
         if let ExprKind::Index { base, .. } = &callee.kind {
             return self.param_modes(base);
         }
+        // A library function reached through its module: `json.write(v, mut out)`.
+        if let ExprKind::Field { base, name } = &callee.kind
+            && matches!(base.kind, ExprKind::Ident(_))
+            && matches!(self.res.uses.get(&base.span.lo), Some(Def::Import(_)))
+            && let Some(Def::Item(i)) = self.res.uses.get(&name.span.lo)
+            && let ItemKind::Fn(f) = &self.module.items[*i as usize].kind
+        {
+            return self.cx.fns.get(&f.name.name).map(|s| s.params.iter().map(|p| p.mode).collect());
+        }
         self.method_modes.get(&(callee.span.lo, callee.span.hi)).cloned()
     }
 
     fn index(&mut self, e: &Expr, base: &Expr, args: &[Expr]) -> TyId {
         let c = self.cx.common;
-        // Explicit generic instantiation of a named function: `parse[Int](s)`.
-        if let ExprKind::Ident(n) = &base.kind
-            && let Some(Def::Item(_)) = self.res.uses.get(&base.span.lo)
+        // Explicit generic instantiation of a named function: `parse[Int](s)`,
+        // or of a library function: `json.decode[User](text)`.
+        let fn_name = match &base.kind {
+            ExprKind::Ident(n) if matches!(self.res.uses.get(&base.span.lo), Some(Def::Item(_))) => Some(n.clone()),
+            ExprKind::Field { base: m, name }
+                if matches!(m.kind, ExprKind::Ident(_)) && matches!(self.res.uses.get(&m.span.lo), Some(Def::Import(_))) =>
+            {
+                match self.res.uses.get(&name.span.lo) {
+                    Some(Def::Item(i)) => match &self.module.items[*i as usize].kind {
+                        ItemKind::Fn(f) => Some(f.name.name.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some(n) = &fn_name
             && let Some(sig) = self.cx.fns.get(n).cloned()
             && !sig.generics.is_empty()
         {

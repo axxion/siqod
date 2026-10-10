@@ -15,6 +15,7 @@ pub const MODULES: &[(&str, &str)] = &[
     ("fs", include_str!("../std/fs.sq")),
     ("env", include_str!("../std/env.sq")),
     ("time", include_str!("../std/time.sq")),
+    ("json", include_str!("../std/json.sq")),
 ];
 
 pub fn source(name: &str) -> Option<&'static str> {
