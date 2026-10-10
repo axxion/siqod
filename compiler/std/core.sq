@@ -170,8 +170,72 @@ impl Str {
     @intrinsic
     pub fn len(self) -> Int
 
-    @intrinsic
-    pub fn parse_float(self) -> Opt[Float]
+    /// A decimal number such as `-1.5`, `.5` or `2e3`, correctly rounded, or `none`.
+    pub fn parse_float(self) -> Opt[Float] {
+        let n = self.byte_len()
+        var i = 0
+        var negative = false
+        if n > 0 and (self.byte_at(0) == 45 or self.byte_at(0) == 43) {
+            negative = self.byte_at(0) == 45
+            i = 1
+        }
+        // Mantissa digits as one integer, and the power of ten scaling it.
+        var mantissa = big_from(0)
+        var digits = 0
+        var significant = 0
+        var scale = 0
+        var seen_point = false
+        while i < n and (is_digit_byte(self.byte_at(i)) or (self.byte_at(i) == 46 and not seen_point)) {
+            let b = self.byte_at(i)
+            if b == 46 {
+                seen_point = true
+            } else {
+                digits += 1
+                if significant > 0 or b != 48 {
+                    significant += 1
+                    mantissa = big_add(big_mul(mantissa, 10), big_from(b - 48))
+                }
+                if seen_point {
+                    scale -= 1
+                }
+            }
+            i += 1
+        }
+        if digits == 0 {
+            return none
+        }
+        if i < n and (self.byte_at(i) == 101 or self.byte_at(i) == 69) {
+            i += 1
+            var exp_negative = false
+            if i < n and (self.byte_at(i) == 45 or self.byte_at(i) == 43) {
+                exp_negative = self.byte_at(i) == 45
+                i += 1
+            }
+            if i == n {
+                return none
+            }
+            var exp = 0
+            while i < n and is_digit_byte(self.byte_at(i)) {
+                if exp < 100000 {
+                    exp = exp * 10 + self.byte_at(i) - 48
+                }
+                i += 1
+            }
+            scale += if exp_negative { -exp } else { exp }
+        }
+        if i != n {
+            return none
+        }
+        let sign = if negative { -9223372036854775807 - 1 } else { 0 }
+        // Zero, and magnitudes far beyond the range of Float.
+        if significant == 0 or significant + scale < -330 {
+            return some(Float.from_bits(sign))
+        }
+        if significant + scale > 310 {
+            return some(Float.from_bits(sign | 9218868437227405312))
+        }
+        some(Float.from_bits(sign | nearest_float_bits(mantissa, scale)))
+    }
 
     /// Length in bytes of the UTF-8 encoding.
     @intrinsic
@@ -426,6 +490,10 @@ impl Char {
     /// The character with scalar value `code`, which must be valid.
     @intrinsic
     pub fn from_code_unchecked(code: Int) -> Char
+}
+
+fn is_digit_byte(b: Int) -> Bool {
+    b >= 48 and b <= 57
 }
 
 fn is_ascii_space(b: Int) -> Bool {
@@ -791,6 +859,12 @@ impl Float {
     pub fn bits(self) -> Int
 }
 
+impl Float {
+    /// The float with IEEE 754 bit pattern `bits`.
+    @intrinsic
+    pub fn from_bits(bits: Int) -> Float
+}
+
 impl F32 {
     /// The IEEE 754 bit pattern (32 bits).
     @intrinsic
@@ -1017,4 +1091,95 @@ fn big_cmp(a: List[Int], b: List[Int]) -> Int {
         i -= 1
     }
     0
+}
+
+/// The bits of the Float nearest to m x 10^scale (m > 0, in range), rounding
+/// half to even: the exact ratio n / d is reduced to a 53-bit quotient.
+fn nearest_float_bits(m: List[Int], scale: Int) -> Int {
+    var n = if scale >= 0 { big_pow10(m, scale) } else { m }
+    var d = if scale < 0 { big_pow10(big_from(1), -scale) } else { big_from(1) }
+    // Binary exponent k with 2^52 <= n / (d x 2^k) < 2^53.
+    var k = big_bitlen(n) - big_bitlen(d) - 53
+    if k >= 0 {
+        d = big_pow2(d, k)
+    } else {
+        n = big_pow2(n, -k)
+    }
+    while big_cmp(n, big_pow2(d, 52)) < 0 {
+        n = big_mul(n, 2)
+        k -= 1
+    }
+    while big_cmp(n, big_pow2(d, 53)) >= 0 {
+        d = big_mul(d, 2)
+        k += 1
+    }
+    // Below the normal range the quotient keeps fewer bits: rescale to 2^-1074.
+    if k < -1074 {
+        d = big_pow2(d, -1074 - k)
+        k = -1074
+    }
+    var q = rounded_quotient(n, d)
+    if q == 9007199254740992 {
+        q = 4503599627370496
+        k += 1
+    }
+    if k + 1075 >= 2047 {
+        return 9218868437227405312
+    }
+    if q < 4503599627370496 {
+        return q
+    }
+    ((k + 1075) << 52) | (q - 4503599627370496)
+}
+
+/// n / d rounded half to even, for a quotient below 2^54.
+fn rounded_quotient(n: List[Int], d: List[Int]) -> Int {
+    var rest = n
+    var step = big_pow2(d, 53)
+    var q = 0
+    var bit = 53
+    while bit >= 0 {
+        if big_cmp(rest, step) >= 0 {
+            rest = big_sub(rest, step)
+            q += 1 << bit
+        }
+        step = big_half(step)
+        bit -= 1
+    }
+    let twice = big_mul(rest, 2)
+    let order = big_cmp(twice, d)
+    if order > 0 or (order == 0 and q % 2 == 1) { q + 1 } else { q }
+}
+
+fn big_bitlen(a: List[Int]) -> Int {
+    var top = a[a.len() - 1]
+    var bits = (a.len() - 1) * 32
+    while top > 0 {
+        bits += 1
+        top = top >> 1
+    }
+    bits
+}
+
+/// `a / 2`, rounded down.
+fn big_half(a: List[Int]) -> List[Int] {
+    var out: List[Int] = List.with_capacity(a.len())
+    var i = a.len() - 1
+    var carry = 0
+    var high: List[Int] = []
+    while i >= 0 {
+        let x = a[i] + carry * 4294967296
+        high.push(x / 2)
+        carry = x % 2
+        i -= 1
+    }
+    var j = high.len() - 1
+    while j >= 0 {
+        out.push(high[j])
+        j -= 1
+    }
+    while out.len() > 1 and out[out.len() - 1] == 0 {
+        let _zero = out.pop()
+    }
+    out
 }

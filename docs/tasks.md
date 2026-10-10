@@ -45,7 +45,9 @@ Work proceeds top to bottom. A task is done when it is implemented, covered by t
 - [x] 1.10d-2 Native parity: list methods (`map`, `filter`, `sort`, `join`, ...)
 - [x] 1.10d-3 Native parity: `show` for floats; every benchmark reference runs natively with the interpreter's output
 - [x] 1.10e `std.time`: clocks and durations
-- [ ] 1.10f `std.json`: parsing and printing, `@derive(Json)`
+- [x] 1.10f-1 `Str.parse_float` in Siqod: correctly rounded, natively
+- [ ] 1.10f-2 `std.json`: values, parsing, printing
+- [ ] 1.10f-3 `@derive(Json)`, `json.encode` and `json.decode[T]`
 - [ ] 1.14e A real C library: SQLite through `extern "c"`
 
 ## Phase 2
@@ -100,3 +102,4 @@ Work proceeds top to bottom. A task is done when it is implemented, covered by t
 - **1.10d-2** List methods `pop`, `get`, `reverse`, `clear`, `map`, `filter`, `any`, `all` and `join` are Siqod; `contains` (`T: Eq`) and a stable merge `sort` (`T: Ord`) live in bounded impls. Native `sum` (overflow-checked for integers) and element-wise list equality for scalars and strings. All 100 benchmark references now build natively and pass every case with leak checks; the test suite runs them, and `run.py siqod-native` scores native builds.
 - **1.10d-3** `Show` for `Float` and `F32` is Siqod in `core`: Burger and Dybvig's free-format algorithm over 32-bit-limb big integers gives the shortest digits that read back exactly, closest on ties, written like Rust's `{:?}` (decimal from 1e-4 to 1e16, scientific outside, `NaN`, `inf`, `-0.0`); the only native pieces are the `bits` intrinsics. Random bit patterns match Rust on the interpreter and natively. Library functions are now lowered only when used, which keeps them out of programs that do not need them.
 - **1.10e** `std.time`: `Duration` and `Instant` (Siqod structs over nanoseconds), `now`, `elapsed`, `unix_millis`, `sleep`, all `!time`. System interface: monotonic and wall clocks and sleep; natively `QueryPerformanceCounter` (scaled through a 128-bit product), `GetSystemTimePreciseAsFileTime` and `Sleep` on Windows, `clock_gettime` and `nanosleep` on Linux. Library types are reachable through their module in paths, associated functions and struct literals (`time.Duration.from_secs`, `time.Duration { .. }`), aliases included. The effect heuristic for unshipped modules no longer applies to shipped ones.
+- **1.10f-1** `Str.parse_float` is Siqod: the decimal value becomes an exact ratio of big integers, reduced by long division to a 53-bit quotient rounded half to even, with subnormals rescaled to 2^-1074 and overflow to infinity; syntax is decimal only (`.5`, `5.`, exponents; no `inf` or `nan`). `Float.from_bits` joins `bits`; built-in numeric types resolve associated functions (`Float.from_bits`). 1500 random inputs, from long mantissas to the edges of the range, parse bit for bit as Rust does, natively.

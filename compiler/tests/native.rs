@@ -227,3 +227,54 @@ fn random_floats_natively() {
 fn time_natively() {
     assert_eq!(same("time", "use std.io\nuse std.time\npub fn main() !io !time {\n    let start = time.now()\n    time.sleep(time.Duration.from_millis(20))\n    let d = time.elapsed(start)\n    io.print(\"{d.millis() >= 20} {d.millis() < 2000} {time.unix_millis() > 1700000000000} {time.Duration.from_secs(2).plus(time.Duration.from_millis(500)).millis()}\")\n}\n"), "true true true 2500\n");
 }
+
+/// Random decimal strings: long mantissas, points anywhere, exponents across
+/// the whole range. Each parses to the value Rust's `parse::<f64>` gives.
+fn parse_float_cases(count: usize, seed: u64) -> Vec<String> {
+    let mut state = seed;
+    let mut next = |n: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % n
+    };
+    let mut out = vec!["0.1".to_string(), "9007199254740993".into(), "2.4703282292062328e-324".into(), "2.4703282292062327e-324".into(), "1.7976931348623158e308".into(), "1e-400".into(), "1e400".into()];
+    for _ in 0..count {
+        let len = 1 + next(25) as usize;
+        let mut s: String = (0..len).map(|_| char::from(b'0' + next(10) as u8)).collect();
+        if next(2) == 0 {
+            let at = next(len as u64 + 1) as usize;
+            s.insert(at, '.');
+        }
+        if next(3) > 0 {
+            s.push_str(&format!("e{}", next(700) as i64 - 350));
+        }
+        if next(4) == 0 {
+            s.insert(0, '-');
+        }
+        out.push(s);
+    }
+    out
+}
+
+fn parse_float_program(cases: &[String]) -> String {
+    let mut src = String::from("use std.io\npub fn main() !io {\n");
+    for c in cases {
+        src.push_str(&format!("    io.print(\"{{\"{c}\".parse_float().unwrap_or(0.0).bits()}}\")\n"));
+    }
+    src.push_str("}\n");
+    src
+}
+
+fn parse_float_expected(cases: &[String]) -> String {
+    cases.iter().map(|c| format!("{}\n", c.parse::<f64>().unwrap().to_bits() as i64)).collect()
+}
+
+/// `Str.parse_float` is correctly rounded, natively.
+#[test]
+fn parse_float_natively() {
+    let cases = parse_float_cases(1500, 0x51ED_2701_A3C4_9B11);
+    let (code, out, err) = run("parse_float", Box::leak(parse_float_program(&cases).into_boxed_str()));
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out.replace("\r\n", "\n"), parse_float_expected(&cases));
+}

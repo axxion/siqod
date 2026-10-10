@@ -319,3 +319,21 @@ fn time_module() {
     assert_eq!(codes("use std.time\npub fn f() -> Int {\n    time.unix_millis()\n}\n"), vec!["E0440"]);
     assert!(codes("use std.time\npub fn f() -> Int {\n    time.Duration.from_secs(1).millis()\n}\n").is_empty());
 }
+
+/// `Str.parse_float` on the interpreter: correctly rounded, strict syntax.
+#[test]
+fn parse_float_rounds_correctly() {
+    let mut src = String::from("use std.io\npub fn main() !io {\n");
+    let cases = ["0.1", "9007199254740993", "2.4703282292062328e-324", "1.7976931348623158e308", "123.456e-7", ".5", "5.", "-0", "1e400"];
+    for c in cases {
+        src.push_str(&format!("    io.print(\"{{\"{c}\".parse_float().unwrap_or(0.0).bits()}}\")\n"));
+    }
+    for bad in ["", "-", "e5", "1e", "1.2.3", "inf", "NaN", "0x10", "1 "] {
+        src.push_str(&format!("    io.print(\"{{\"{bad}\".parse_float().is_none()}}\")\n"));
+    }
+    src.push_str("}\n");
+    let out = interp(Box::leak(src.into_boxed_str())).unwrap();
+    let mut want: String = cases.iter().map(|c| format!("{}\n", c.parse::<f64>().unwrap().to_bits() as i64)).collect();
+    want.push_str(&"true\n".repeat(9));
+    assert_eq!(out, want);
+}

@@ -1761,16 +1761,8 @@ impl<'a> Checker<'a> {
         // Associated function of a built-in type: `Ptr.null()`, `Str.from_c(p)`.
         if let ExprKind::Ident(bn) = &base.kind
             && matches!(self.res.uses.get(&base.span.lo), Some(Def::Builtin))
-            && (bn == "Str" || bn == "Char" || Builtin::ALL.iter().any(|(n, _, _)| n == bn))
+            && let Some(t) = self.builtin_type(bn)
         {
-            let t = match Builtin::ALL.iter().find(|(n, _, _)| n == bn) {
-                Some(&(_, b, arity)) => {
-                    let args = (0..arity).map(|_| self.fresh()).collect();
-                    self.cx.intern(Ty::Builtin(b, args))
-                }
-                None if bn == "Char" => c.char,
-                None => c.str,
-            };
             self.record(base, t);
             if let Some(ft) = self.assoc(e, t, name) {
                 return ft;
@@ -1844,6 +1836,31 @@ impl<'a> Checker<'a> {
             // Built-in types get their methods from the standard library; unknown ones stay open.
             _ => self.fresh(),
         }
+    }
+
+    /// The type a built-in type name denotes, with fresh arguments: `Float`, `Ptr`.
+    fn builtin_type(&mut self, name: &str) -> Option<TyId> {
+        let c = self.cx.common;
+        if let Some(&(_, b, arity)) = Builtin::ALL.iter().find(|(n, _, _)| *n == name) {
+            let args = (0..arity).map(|_| self.fresh()).collect();
+            return Some(self.cx.intern(Ty::Builtin(b, args)));
+        }
+        Some(match name {
+            "Str" => c.str,
+            "Char" => c.char,
+            "Bool" => c.bool,
+            "Int" | "I64" => c.int,
+            "Float" | "F64" => c.float,
+            "I8" => self.cx.intern(Ty::Int(IntTy::I8)),
+            "I16" => self.cx.intern(Ty::Int(IntTy::I16)),
+            "I32" => self.cx.intern(Ty::Int(IntTy::I32)),
+            "U8" => self.cx.intern(Ty::Int(IntTy::U8)),
+            "U16" => self.cx.intern(Ty::Int(IntTy::U16)),
+            "U32" => self.cx.intern(Ty::Int(IntTy::U32)),
+            "U64" => self.cx.intern(Ty::Int(IntTy::U64)),
+            "F32" => self.cx.intern(Ty::Float(FloatTy::F32)),
+            _ => return None,
+        })
     }
 
     /// The name of the type `e` denotes: `Shape`, or `time.Duration` for a

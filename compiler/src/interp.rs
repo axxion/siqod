@@ -662,6 +662,7 @@ impl<'p> Interp<'p> {
                 std::thread::sleep(std::time::Duration::from_nanos(int(&a[0])?.max(0) as u64));
                 Val::Unit
             }
+            "Float.from_bits" => Val::Float(f64::from_bits(int(&a[0])? as i64 as u64)),
             "Float.bits" => match a[0] {
                 Val::Float(x) => Val::Int(x.to_bits() as i64 as i128),
                 _ => return trap("expected a float"),
@@ -733,12 +734,6 @@ impl<'p> Interp<'p> {
                 Val::Float(x) => Val::Float(x.sqrt()),
                 v => return trap(format!("sqrt of {v:?}")),
             },
-            "Str.parse_float" => {
-                let s = text(&a[0])?;
-                // Decimal notation only: no `inf`, `nan` or hexadecimal.
-                let ok = !s.is_empty() && s.chars().all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '.' | 'e' | 'E'));
-                opt(if ok { s.parse::<f64>().ok().map(Val::Float) } else { None })
-            }
             "Char.is_alpha" | "Char.code" => {
                 let Val::Char(c) = a[0] else { return trap("expected a character") };
                 if name == "Char.code" { Val::Int(c as i128) } else { Val::Bool(c.is_alphabetic()) }
