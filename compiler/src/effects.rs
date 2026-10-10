@@ -449,8 +449,8 @@ mod tests {
         d.iter().map(|d| d.code).collect()
     }
 
-    /// `a` really touches the file system and may panic.
-    const A: &str = "use std.fs\npub fn a() !fs !panic {\n    fs.touch()\n    todo()\n}\n";
+    /// `a` really uses the network and may panic.
+    const A: &str = "use std.net\npub fn a() !net !panic {\n    net.connect()\n    todo()\n}\n";
 
     #[test]
     fn declared_effects() {
@@ -461,7 +461,7 @@ mod tests {
 
     #[test]
     fn private_effects_are_inferred_transitively() {
-        assert!(codes(&format!("{A}fn b() {{\n    a()\n}}\nfn c() {{\n    b()\n}}\npub fn d() !fs !panic {{\n    c()\n}}\n")).is_empty());
+        assert!(codes(&format!("{A}fn b() {{\n    a()\n}}\nfn c() {{\n    b()\n}}\npub fn d() !net !panic {{\n    c()\n}}\n")).is_empty());
         assert_eq!(codes(&format!("{A}fn b() {{\n    a()\n}}\nfn c() {{\n    b()\n}}\npub fn d() !panic {{\n    c()\n}}\n")), vec!["E0440"]);
         // Mutual recursion converges.
         assert_eq!(codes(&format!("{A}fn b(n: Int) {{\n    if n > 0 {{\n        c(n - 1)\n    }}\n}}\nfn c(n: Int) {{\n    a()\n    b(n)\n}}\npub fn d() {{\n    b(3)\n}}\n")), vec!["E0440", "E0440"]);
@@ -488,7 +488,7 @@ mod tests {
 
     #[test]
     fn handlers_and_unused() {
-        assert!(codes(&format!("{A}pub fn f() !panic {{\n    with fs = 1 {{\n        a()\n    }}\n}}\n")).is_empty());
+        assert!(codes(&format!("{A}pub fn f() !panic {{\n    with net = 1 {{\n        a()\n    }}\n}}\n")).is_empty());
         assert_eq!(codes("pub fn f() !net {\n}\n"), vec!["W0006"]);
     }
 }

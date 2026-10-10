@@ -53,6 +53,8 @@ pub struct Interp<'p> {
     pub echo: bool,
     /// Shadow reference counts, checking the `dup`/`drop` instructions (see `Shadow`).
     pub rc: Option<Shadow>,
+    /// What `env.args()` returns.
+    pub args: Vec<String>,
 }
 
 /// Explicit reference counts tracked next to the interpreter's own `Rc`s.
@@ -166,7 +168,7 @@ const MAX_DEPTH: u32 = 10_000;
 
 impl<'p> Interp<'p> {
     pub fn new(prog: &'p Program, cx: &'p TyCtx) -> Self {
-        Interp { prog, cx, depth: 0, fuel: u64::MAX, out: RefCell::new(String::new()), echo: false, rc: None }
+        Interp { prog, cx, depth: 0, fuel: u64::MAX, out: RefCell::new(String::new()), echo: false, rc: None, args: vec![] }
     }
 
     pub fn call(&mut self, fid: FuncId, args: Vec<Val>) -> R<Val> {
@@ -544,6 +546,34 @@ impl<'p> Interp<'p> {
                 }
                 acc
             }
+            "fs.read_text" => fs_result(std::fs::read_to_string(text(&a[0])?), |t| Val::Str(Rc::from(t)), &a[0]),
+            "fs.write_text" => fs_result(std::fs::write(text(&a[0])?, text(&a[1])?), |_| Val::Unit, &a[0]),
+            "fs.append_text" => {
+                use std::io::Write;
+                let body = text(&a[1])?;
+                let r = std::fs::OpenOptions::new().append(true).create(true).open(text(&a[0])?).and_then(|mut f| f.write_all(body.as_bytes()));
+                fs_result(r, |_| Val::Unit, &a[0])
+            }
+            "fs.exists" => Val::Bool(std::path::Path::new(text(&a[0])?).exists()),
+            "fs.remove" => {
+                let p = std::path::Path::new(text(&a[0])?);
+                let r = if p.is_dir() { std::fs::remove_dir(p) } else { std::fs::remove_file(p) };
+                fs_result(r, |_| Val::Unit, &a[0])
+            }
+            "fs.create_dir" => fs_result(std::fs::create_dir_all(text(&a[0])?), |_| Val::Unit, &a[0]),
+            "fs.list_dir" => {
+                let r = std::fs::read_dir(text(&a[0])?).and_then(|d| d.map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned())).collect::<std::io::Result<Vec<_>>>());
+                fs_result(
+                    r,
+                    |mut names| {
+                        names.sort();
+                        Val::List(Rc::new(names.into_iter().map(|n| Val::Str(Rc::from(n))).collect()))
+                    },
+                    &a[0],
+                )
+            }
+            "env.args" => Val::List(Rc::new(self.args.iter().map(|x| Val::Str(Rc::from(x.as_str()))).collect())),
+            "env.get" => opt(std::env::var(text(&a[0])?).ok().map(|v| Val::Str(Rc::from(v)))),
             "math.sqrt" => match &a[0] {
                 Val::Float(x) => Val::Float(x.sqrt()),
                 v => return trap(format!("sqrt of {v:?}")),
@@ -729,6 +759,30 @@ fn subst_ro(cx: &TyCtx, t: TyId, map: &std::collections::HashMap<String, TyId>) 
     match cx.get(t) {
         Ty::Param(n) => map.get(n).copied().unwrap_or(t),
         _ => t,
+    }
+}
+
+fn text(v: &Val) -> R<&str> {
+    match v {
+        Val::Str(s) => Ok(s),
+        other => trap(format!("expected a string, found {other:?}")),
+    }
+}
+
+/// `ok(f(x))`, or `err(fs.Err)` with the variant chosen by the error kind.
+fn fs_result<T>(r: std::io::Result<T>, f: impl FnOnce(T) -> Val, path: &Val) -> Val {
+    use std::io::ErrorKind;
+    match r {
+        Ok(x) => Val::Variant(0, Rc::new(vec![f(x)])),
+        Err(e) => {
+            let e = match e.kind() {
+                ErrorKind::NotFound => Val::Variant(0, Rc::new(vec![path.clone()])),
+                ErrorKind::PermissionDenied => Val::Variant(1, Rc::new(vec![path.clone()])),
+                ErrorKind::AlreadyExists => Val::Variant(2, Rc::new(vec![path.clone()])),
+                _ => Val::Variant(3, Rc::new(vec![path.clone(), Val::Str(Rc::from(e.to_string()))])),
+            };
+            Val::Variant(1, Rc::new(vec![e]))
+        }
     }
 }
 

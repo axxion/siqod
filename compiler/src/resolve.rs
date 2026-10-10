@@ -534,6 +534,10 @@ impl<'a> Resolver<'a> {
                 } else {
                     // `module.Type`: the module must be imported.
                     self.value_name(&path[0].name, path[0].span);
+                    if path.len() == 2 {
+                        let base = Expr { kind: ExprKind::Ident(path[0].name.clone()), span: path[0].span };
+                        self.module_member(&base, &path[1]);
+                    }
                 }
                 for a in args {
                     match a {

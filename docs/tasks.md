@@ -26,7 +26,8 @@ Work proceeds top to bottom. A task is done when it is implemented, covered by t
 - [x] 1.9b-3 Native aggregates: structs, tuples, enums, closures, strings, lists; copy-on-write; leak and use-after-free checks
 - [x] 1.10a Standard library as Siqod source: `use std.x` modules, `@intrinsic` declarations, `io`, `math`, methods of `List`, `Str`, `Opt`, `Res`
 - [x] 1.10b `Map` and `Set`
-- [ ] 1.10c `fs` and `env`
+- [x] 1.10c-1 `fs` and `env`: modules, checking, interpreter, `siq run -- args`
+- [ ] 1.10c-2 Native `fs` and `env` (Windows API, Linux system calls)
 - [ ] 1.11 `siq test` with `prop` blocks
 - [ ] 1.12 `siq fmt`
 - [ ] 1.13b `siq fix`, `siq ctx`, `siq api`, `siq query`
@@ -56,3 +57,4 @@ Work proceeds top to bottom. A task is done when it is implemented, covered by t
 - **1.9b-3** Native heap values: structs, tuples, enums (payload-less enums as tags, payload-less variants as static objects), closures (trampoline loads the captures; each closure carries its capture drop), lists, strings (concat, `show` for integers, booleans and chars, equality, length in code points). Generated drop function per type; copy-on-write updates in place when unique. Register allocation keeps operands read after an internal allocation in callee-saved registers. Tests run programs natively and on the interpreter with identical output and no leaks. Core list and string methods have signatures until the standard library lands.
 - **1.10a** `std/core.sq`, `std/io.sq`, `std/math.sq` compiled into `siq` (`stdlib.rs`) and merged under qualified names when imported; library spans follow the user text so they never collide, and library diagnostics are filtered (errors there are compiler bugs). `@intrinsic` functions and methods lower to runtime operations; `Opt`/`Res` methods and `math` are plain Siqod. Module members resolve with spelling suggestions (E0209); a missing `!io` group is reported once. Native `panic`, `math.sqrt`.
 - **1.10b** `Map[K, V]` and `Set[T]` are plain Siqod in `core`: sorted keys with binary search, so lookups are O(log n), iteration is ordered and output is deterministic. Insertion is O(n) for now; a B-tree can replace it without an API change. New list intrinsics `insert`, `remove`, `set`; native helpers for them and for string ordering. In a call, `x.f(...)` prefers a method over a field of the same name.
+- **1.10c-1** `std.fs` (`read_text`, `write_text`, `append_text`, `exists`, `remove`, `create_dir`, `list_dir`; failures as `fs.Err` holding the path) and `std.env` (`args`, `get`), with `!fs` and `!env` in their signatures. Module-qualified types and patterns (`fs.Err`, `fs.Err.NotFound(p)`) resolve to the library items; unknown members are E0209. Inside a library module, its own items are written qualified, as users write them. `siq run file.sq -- args` passes arguments.

@@ -15,7 +15,7 @@ USAGE:
     siq check [--json] <file.sq>...   Check files and report diagnostics
     siq build <file.sq> [-o out] [--target windows|linux] [--check-leaks]
                                       Compile to a native executable (default: host)
-    siq run <file.sq>                 Run `main` on the interpreter
+    siq run <file.sq> [-- args...]    Run `main` on the interpreter
     siq test [--json] <file.sq>...    Run the tests of each file
     siq sir <file.sq>                 Print the intermediate representation
     siq parse <file.sq>               Print the syntax tree
@@ -163,6 +163,11 @@ fn build(args: &[String]) -> ExitCode {
 }
 
 fn run(args: &[String]) -> ExitCode {
+    // Arguments after `--` belong to the program.
+    let (args, program_args) = match args.iter().position(|a| a == "--") {
+        Some(i) => (&args[..i], args[i + 1..].to_vec()),
+        None => (args, vec![]),
+    };
     let Some(path) = files(args).first().map(|s| s.to_string()) else {
         eprintln!("error: no input file");
         return ExitCode::from(2);
@@ -182,6 +187,7 @@ fn run(args: &[String]) -> ExitCode {
         };
         let mut it = Interp::new(&prog, &cx);
         it.echo = true;
+        it.args = program_args;
         match it.call(main, vec![]) {
             Ok(_) => ExitCode::SUCCESS,
             Err(t) => {

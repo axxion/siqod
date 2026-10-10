@@ -857,11 +857,18 @@ impl<'a> Collector<'a> {
                 None => self.cx.common.error,
             },
             TypeKind::Path { path, args } => {
-                if path.len() > 1 {
-                    // `module.Type` from another module: resolved once multi-module builds exist.
-                    return self.cx.common.error;
-                }
-                let name = path[0].name.as_str();
+                // `module.Type`: standard-library items carry their qualified name.
+                let joined;
+                let name = if path.len() > 1 {
+                    joined = path.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(".");
+                    if !self.cx.adt_by_name.contains_key(&joined) && !self.cx.aliases.contains_key(&joined) {
+                        // Another module: resolved once multi-module builds exist.
+                        return self.cx.common.error;
+                    }
+                    joined.as_str()
+                } else {
+                    path[0].name.as_str()
+                };
                 let span = t.span;
                 let prim = match name {
                     "Int" | "I64" => Some(Ty::Int(IntTy::I64)),

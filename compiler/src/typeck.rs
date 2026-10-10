@@ -1100,7 +1100,8 @@ impl<'a> Checker<'a> {
         let exp = self.shallow(expected);
         // Candidate enum: explicit (`Shape.Circle`), from the expected type, or by unique variant name.
         let adt = if path.len() >= 2 {
-            let ename = &path[path.len() - 2].name;
+            // The enum may be qualified by its module: `fs.Err.NotFound`.
+            let ename = path[..path.len() - 1].iter().map(|i| i.name.as_str()).collect::<Vec<_>>().join(".");
             let ename = if ename == "Self" {
                 let st = self.fcx.last().and_then(|f| f.self_ty);
                 match st.map(|t| self.cx.get(t).clone()) {
@@ -1108,7 +1109,7 @@ impl<'a> Checker<'a> {
                     _ => None,
                 }
             } else {
-                self.cx.adt_by_name.get(ename).copied()
+                self.cx.adt_by_name.get(&ename).copied()
             };
             if ename.is_none() {
                 self.diags.push(Diag::error("E0409", span, format!("`{}` is not an enum", path[path.len() - 2].name)));

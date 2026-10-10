@@ -7,6 +7,10 @@ use siqod::lower::Options;
 use siqod::source::SourceFile;
 
 fn interp(src: &'static str) -> Result<String, String> {
+    interp_args(src, vec![])
+}
+
+fn interp_args(src: &'static str, args: Vec<String>) -> Result<String, String> {
     driver::with_big_stack(move || {
         let file = SourceFile::new("t.sq", src);
         let mut diags = vec![];
@@ -15,6 +19,7 @@ fn interp(src: &'static str) -> Result<String, String> {
         };
         let mut it = Interp::new(&prog, &cx);
         it.rc = Some(Default::default());
+        it.args = args;
         let r = it.call(prog.main.unwrap(), vec![]);
         let out = it.out.borrow().clone();
         let sh = it.rc.take().unwrap();
@@ -59,6 +64,23 @@ fn unknown_members_and_effects() {
     assert_eq!(codes("use std.io\npub fn main() {\n    io.print(\"x\")\n}\n"), vec!["E0440"]);
     // Library code is checked but never reported against the user's file.
     assert!(codes("pub fn main() {\n}\n").is_empty());
+}
+
+#[test]
+fn files_and_environment() {
+    let dir = std::env::temp_dir().join(format!("siqod-fs-{}", std::process::id())).display().to_string().replace('\\', "/");
+    let src = format!(
+        "use std.io\nuse std.fs\nuse std.env\npub fn main() !io !fs !env !panic {{\n    let d = \"{dir}\"\n    fs.create_dir(\"{{d}}/sub\").unwrap()\n    fs.write_text(\"{{d}}/a.txt\", \"one\").unwrap()\n    fs.append_text(\"{{d}}/a.txt\", \" two\").unwrap()\n    io.print(fs.read_text(\"{{d}}/a.txt\").unwrap())\n    io.print(\"{{fs.exists(\"{{d}}/a.txt\")}} {{fs.list_dir(d).unwrap().len()}}\")\n    for name in fs.list_dir(d).unwrap() {{\n        io.print(name)\n    }}\n    fs.remove(\"{{d}}/a.txt\").unwrap()\n    match fs.read_text(\"{{d}}/a.txt\") {{\n        ok(_) => io.print(\"still there\")\n        err(fs.Err.NotFound(p)) => io.print(\"gone {{p == \"{{d}}/a.txt\"}}\")\n        err(_) => io.print(\"other error\")\n    }}\n    fs.remove(\"{{d}}/sub\").unwrap()\n    fs.remove(d).unwrap()\n    io.print(\"{{fs.exists(d)}} {{env.args()}} {{env.get(\"PATH\").is_some()}} {{env.get(\"SIQOD_UNSET_VARIABLE\").is_none()}}\")\n}}\n"
+    );
+    let out = interp_args(Box::leak(src.into_boxed_str()), vec!["x".into(), "y z".into()]).unwrap();
+    assert_eq!(out, "one two\ntrue 2\na.txt\nsub\ngone true\nfalse [\"x\", \"y z\"] true true\n");
+}
+
+#[test]
+fn file_effects_are_checked() {
+    assert_eq!(codes("use std.fs\npub fn f() -> Bool {\n    fs.exists(\"x\")\n}\n"), vec!["E0440"]);
+    assert_eq!(codes("use std.env\npub fn f() -> Int !env {\n    env.args().len()\n}\n"), Vec::<&str>::new());
+    assert_eq!(codes("use std.fs\npub fn f(e: fs.Error) {\n}\n"), vec!["E0209"]);
 }
 
 /// Build `src` with leak checks, run it, return the process output.

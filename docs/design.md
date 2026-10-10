@@ -371,7 +371,7 @@ fn to_json[T](v: T) -> Str {
 
 ## 11. Platforms and low-level access
 
-The standard library is Siqod source shipped inside `siq`. `core` (methods of `List`, `Str`, `Opt`, `Res`; `Map`, `Set`) is always present; other modules join through `use std.<module>`. Operations that need the machine are declared `@intrinsic` and implemented by the compiler; everything else (`Opt.unwrap`, `math.gcd`, ...) is ordinary Siqod, checked and compiled like user code.
+The standard library is Siqod source shipped inside `siq`. `core` (methods of `List`, `Str`, `Opt`, `Res`; `Map`, `Set`) is always present; other modules join through `use std.<module>`. Operations that need the machine are declared `@intrinsic` and implemented by the compiler; everything else (`Opt.unwrap`, `math.gcd`, ...) is ordinary Siqod, checked and compiled like user code. Library items are named by their module everywhere, including inside it: `fs.Err`, `fs.Err.NotFound(path)`.
 
 | Library layer | Contents | Requires |
 |---|---|---|
