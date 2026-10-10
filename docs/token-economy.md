@@ -29,3 +29,17 @@ Keywords are 9% in both languages: renaming them would gain little, since each i
 - Effects inferred for private functions already; extend to exported ones with a lockfile-style signature check.
 
 Each change is judged by tokens saved over the 100 references and by the risk it adds to first-try correctness.
+
+## Simulated savings
+
+Rewriting the 100 references by script (tokens per task, from 132):
+
+| change | fewer tokens | per task |
+|---|---|---|
+| A. no `use std.io/env`, `fn main` without `pub` and effects | 12% | 115 |
+| B. A, and `print(..)`, `args()` as bare names | 15% | 111 |
+| C. layout blocks: no braces | 8% | 122 |
+| D. `a.parse_int().unwrap_or(0)` as a short form | 3% | 128 |
+| A+B+C+D | 26% | 98 |
+
+Library helpers (`sum`, `max`, `unique`, ...) are not in this table; they matter for the short tasks (up to 4x) and are measured when added.
