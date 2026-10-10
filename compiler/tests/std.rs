@@ -374,3 +374,19 @@ fn list_str_and_int_helpers_natively() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(stdout(&out), HELPERS_OUT);
 }
+
+const RANGES: &str = "fn main() {\n    print(\"{(1..=5).sum()} {(1..4).map(|x| x * x).join(\",\")} {(1..=10).filter(|x| x % 3 == 0).join(\",\")}\")\n    print(\"{(1..=5).fold(1, |a, b| a * b)} {(2..7).all(|d| 7 % d != 0)} {(1..9).count(|x| x % 2 == 0)} {(5..2).len()} {(3..=3).len()}\")\n    let n = 4\n    print(\"{(0..n).reversed().join(\" \")} {math.pow(2, 10)}\")\n}\n";
+const RANGES_OUT: &str = "15 1,4,9 3,6,9\n120 true 4 0 1\n3 2 1 0 1024\n";
+
+#[test]
+fn ranges_are_lists_of_their_values() {
+    assert_eq!(interp(RANGES).unwrap(), RANGES_OUT);
+}
+
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[test]
+fn ranges_are_lists_natively() {
+    let out = native(RANGES);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(stdout(&out), RANGES_OUT);
+}

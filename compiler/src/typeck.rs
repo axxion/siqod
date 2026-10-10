@@ -1251,7 +1251,9 @@ impl<'a> Checker<'a> {
                 if let Some(h) = hi {
                     self.check_expr(h, Some(elem));
                 }
-                self.cx.intern(Ty::Builtin(Builtin::Range, vec![elem]))
+                // A range with both ends is a list of its values; open ranges only slice.
+                let kind = if lo.is_some() && hi.is_some() { Builtin::List } else { Builtin::Range };
+                self.cx.intern(Ty::Builtin(kind, vec![elem]))
             }
             ExprKind::Call { callee, args } => self.call(e, callee, args),
             ExprKind::Index { base, args } => self.index(e, base, args),

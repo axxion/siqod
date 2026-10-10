@@ -929,6 +929,13 @@ impl<'l, 'a> FnLower<'l, 'a> {
                 self.emit(Inst::Un(op, v), t)
             }
             ExprKind::Binary { op, lhs, rhs } => self.binary(*op, lhs, rhs, t),
+            ExprKind::Range { lo: Some(lo), hi: Some(hi), inclusive } if matches!(self.l.cx.get(t), Ty::Builtin(crate::types::Builtin::List, a) if a[0] == self.l.cx.common.int) => {
+                let name = if *inclusive { "range_inclusive_to_list" } else { "range_to_list" };
+                let item = self.l.module.items.iter().position(|i| matches!(&i.kind, ItemKind::Fn(f) if f.name.name == name)).expect("core range helpers") as u32;
+                let fid = self.l.request(FnRef::Item(item), HashMap::new());
+                let args = vec![self.expr(lo), self.expr(hi)];
+                self.emit(Inst::Call(fid, args), t)
+            }
             ExprKind::Range { lo, hi, inclusive } => {
                 let mut args = vec![];
                 for x in [lo, hi].into_iter().flatten() {

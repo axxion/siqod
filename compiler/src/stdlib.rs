@@ -72,6 +72,9 @@ fn wanted(module: &Module, text: &str) -> Vec<&'static str> {
     if prelude || mentions(text, "env", '.') {
         add("env", &mut out);
     }
+    if mentions(text, "math", '.') {
+        add("math", &mut out);
+    }
     out
 }
 
@@ -81,7 +84,7 @@ fn wanted(module: &Module, text: &str) -> Vec<&'static str> {
 pub fn link(file: &SourceFile, module: &mut Module) -> SourceFile {
     let mods = wanted(module, &file.text);
     // `io.` and `env.` need no `use`: the program gets the import the file left out.
-    for name in ["io", "env"] {
+    for name in ["io", "env", "math"] {
         let imported = module.items.iter().any(|i| matches!(&i.kind, ItemKind::Use(u) if u.path.len() == 2 && u.path[0].name == "std" && u.path[1].name == name));
         if !imported && mentions(&file.text, name, '.') {
             let at = Span::new(0, 0);
