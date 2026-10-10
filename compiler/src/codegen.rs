@@ -1,0 +1,998 @@
+//! Native code generation: SIR -> x86-64.
+//!
+//! - Values are classified as integer-like (all integer widths, `Bool`, `Char`,
+//!   `()`) or float. Integers are kept canonical in 64-bit registers: signed
+//!   types sign-extended, unsigned types zero-extended.
+//! - Register allocation is linear scan (Poletto & Sarkar) over SSA values with
+//!   one conservative live interval each, from block-level liveness. Values live
+//!   across a call get callee-saved registers or a stack slot.
+//! - Block arguments and call arguments are placed with a parallel-move
+//!   sequencer that breaks cycles through a scratch register.
+//! - Arithmetic traps exactly where the interpreter does: overflow per width,
+//!   division by zero, out-of-range shifts.
+//!
+//! Calling convention: System V AMD64 for Siqod-to-Siqod calls (integer
+//! arguments in rdi, rsi, rdx, rcx, r8, r9; floats in xmm0-7; result in
+//! rax/xmm0). Aggregates arrive with the memory model; functions using them are
+//! reported as unsupported for now.
+
+use std::collections::HashMap;
+
+use crate::sir::{BinOp, BlockId, Const, Func, FuncId, Inst, Program, Term, UnOp, Value, ValueDef};
+use crate::tyctx::TyCtx;
+use crate::types::{IntTy, Ty, TyId};
+use crate::x64::{Alu, Asm, Cond, Label, Mem, Reg, Shift, Size, Sse, Unary, Xmm};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Class {
+    Int(IntTy),
+    Float,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Loc {
+    Reg(Reg),
+    Xmm(Xmm),
+    /// Spill slot index (8 bytes each, below the saved registers).
+    Stack(u32),
+}
+
+/// Compiled program: one code section with a label per function.
+pub struct Native {
+    pub asm: Asm,
+    pub funcs: HashMap<FuncId, Label>,
+    /// Messages of `ud2` trap sites, by code offset (consumed by the runtime).
+    pub traps: Vec<(usize, String)>,
+}
+
+const INT_ARGS: [Reg; 6] = [Reg::RDI, Reg::RSI, Reg::RDX, Reg::RCX, Reg::R8, Reg::R9];
+/// Allocatable integer registers. rax, rcx, rdx and r11 are scratch; rsp/rbp hold the frame.
+const CALLER_SAVED: [Reg; 4] = [Reg::RSI, Reg::RDI, Reg::R8, Reg::R9];
+const CALLEE_SAVED: [Reg; 5] = [Reg::RBX, Reg::R12, Reg::R13, Reg::R14, Reg::R15];
+const FLOAT_POOL: [u8; 11] = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+const SCRATCH: Reg = Reg::R11;
+const FSCRATCH: Xmm = Xmm(15);
+
+/// Compile every function of the program that the native backend supports.
+/// Unsupported functions (and functions calling them) are listed in the error.
+pub fn compile(prog: &Program, cx: &TyCtx) -> Result<Native, Vec<String>> {
+    let mut asm = Asm::new();
+    let mut labels = HashMap::new();
+    for i in 0..prog.funcs.len() {
+        labels.insert(FuncId(i as u32), asm.new_label());
+    }
+    let mut errs = vec![];
+    let mut traps = vec![];
+    for (i, f) in prog.funcs.iter().enumerate() {
+        if let Err(e) = check_supported(f, cx) {
+            errs.push(format!("{}: {e}", f.name));
+            continue;
+        }
+        asm.align(16, 0xCC);
+        asm.bind(labels[&FuncId(i as u32)]);
+        let mut g = FnGen::new(f, cx, &mut asm, &labels, &mut traps);
+        g.emit_function();
+    }
+    if !errs.is_empty() {
+        return Err(errs);
+    }
+    asm.finish().map_err(|e| vec![e])?;
+    Ok(Native { asm, funcs: labels, traps })
+}
+
+fn class_of(cx: &TyCtx, t: TyId) -> Option<Class> {
+    Some(match cx.get(t) {
+        Ty::Int(i) => Class::Int(*i),
+        Ty::Bool | Ty::Unit | Ty::Never => Class::Int(IntTy::U8),
+        Ty::Char => Class::Int(IntTy::U32),
+        Ty::Float(_) => Class::Float,
+        _ => return None,
+    })
+}
+
+fn check_supported(f: &Func, cx: &TyCtx) -> Result<(), String> {
+    let show = |t: TyId| cx.show(t);
+    if !f.mut_params.is_empty() {
+        return Err("`mut` parameters need the memory model".into());
+    }
+    for t in f.params.iter().chain(std::iter::once(&f.ret)) {
+        if class_of(cx, *t).is_none() {
+            return Err(format!("type `{}` needs the memory model", show(*t)));
+        }
+    }
+    let (ni, nf) = f.params.iter().fold((0, 0), |(i, fl), t| if class_of(cx, *t) == Some(Class::Float) { (i, fl + 1) } else { (i + 1, fl) });
+    if ni > 6 || nf > 8 {
+        return Err("more than 6 integer or 8 float parameters".into());
+    }
+    for v in &f.values {
+        if class_of(cx, v.ty).is_none() {
+            return Err(format!("type `{}` needs the memory model", show(v.ty)));
+        }
+        if let ValueDef::Inst(i) = &v.def {
+            match i {
+                Inst::Const(Const::Str(_)) => return Err("strings need the memory model".into()),
+                Inst::Const(_) | Inst::Bin(..) | Inst::Un(..) | Inst::Call(..) => {}
+                other => return Err(format!("`{}` is not supported natively yet", inst_name(other))),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn inst_name(i: &Inst) -> String {
+    match i {
+        Inst::Builtin(n, _) => format!("builtin {n}"),
+        Inst::CallExtern(n, _) => format!("extern {n}"),
+        other => format!("{other:?}").split(['(', ' ']).next().unwrap_or("?").to_lowercase(),
+    }
+}
+
+// ------------------------------------------------------------ liveness and intervals
+
+struct Interval {
+    value: Value,
+    start: u32,
+    end: u32,
+    float: bool,
+    crosses_call: bool,
+}
+
+fn intervals(f: &Func, cx: &TyCtx, order: &[BlockId]) -> (Vec<Interval>, Vec<u32>) {
+    let nv = f.values.len();
+    let mut pos_start = vec![0u32; f.blocks.len()];
+    let mut pos_end = vec![0u32; f.blocks.len()];
+    let mut def_pos = vec![u32::MAX; nv];
+    let mut calls = vec![];
+    let mut p = 0u32;
+    for &b in order {
+        let blk = f.block(b);
+        pos_start[b.0 as usize] = p;
+        for &v in &blk.params {
+            def_pos[v.0 as usize] = p;
+        }
+        p += 2;
+        for &v in &blk.insts {
+            def_pos[v.0 as usize] = p;
+            if let ValueDef::Inst(Inst::Call(..)) = f.values[v.0 as usize].def {
+                calls.push(p);
+            }
+            p += 2;
+        }
+        pos_end[b.0 as usize] = p;
+        p += 2;
+    }
+    // Uses with positions.
+    let mut uses: Vec<Vec<u32>> = vec![vec![]; nv];
+    let mut gen_kill: Vec<(Vec<u32>, Vec<u32>)> = vec![(vec![], vec![]); f.blocks.len()];
+    for &b in order {
+        let blk = f.block(b);
+        let (gen_, kill) = &mut gen_kill[b.0 as usize];
+        kill.extend(blk.params.iter().map(|v| v.0));
+        for &v in &blk.insts {
+            if let ValueDef::Inst(i) = &f.values[v.0 as usize].def {
+                for u in i.uses() {
+                    uses[u.0 as usize].push(def_pos[v.0 as usize]);
+                    if !kill.contains(&u.0) {
+                        gen_.push(u.0);
+                    }
+                }
+            }
+            kill.push(v.0);
+        }
+        let term_uses: Vec<Value> = match blk.term.as_ref().unwrap() {
+            Term::Jump(_, a) => a.clone(),
+            Term::Branch(c, _, a, _, b2) => std::iter::once(*c).chain(a.iter().copied()).chain(b2.iter().copied()).collect(),
+            Term::Switch(v, _, _) => vec![*v],
+            Term::Return(v) => vec![*v],
+            _ => vec![],
+        };
+        for u in term_uses {
+            uses[u.0 as usize].push(pos_end[b.0 as usize]);
+            if !kill.contains(&u.0) {
+                gen_.push(u.0);
+            }
+        }
+    }
+    // live_in = gen ∪ (live_out − kill), live_out = ∪ live_in(succ).
+    let mut live_in: Vec<Vec<bool>> = vec![vec![false; nv]; f.blocks.len()];
+    let mut live_out: Vec<Vec<bool>> = vec![vec![false; nv]; f.blocks.len()];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in order.iter().rev() {
+            let bi = b.0 as usize;
+            let mut out = vec![false; nv];
+            for s in f.block(b).term.as_ref().unwrap().successors() {
+                for (k, l) in live_in[s.0 as usize].iter().enumerate() {
+                    out[k] |= *l;
+                }
+            }
+            let (gen_, kill) = &gen_kill[bi];
+            let mut inn = out.clone();
+            for k in kill {
+                inn[*k as usize] = false;
+            }
+            for g in gen_ {
+                inn[*g as usize] = true;
+            }
+            if inn != live_in[bi] || out != live_out[bi] {
+                live_in[bi] = inn;
+                live_out[bi] = out;
+                changed = true;
+            }
+        }
+    }
+    let mut out = vec![];
+    for v in 0..nv {
+        if def_pos[v] == u32::MAX {
+            continue;
+        }
+        let mut start = def_pos[v];
+        let mut end = uses[v].iter().copied().max().unwrap_or(start);
+        for &b in order {
+            let bi = b.0 as usize;
+            if live_in[bi][v] {
+                start = start.min(pos_start[bi]);
+            }
+            if live_out[bi][v] {
+                end = end.max(pos_end[bi]);
+            }
+        }
+        let float = class_of(cx, f.values[v].ty) == Some(Class::Float);
+        let crosses_call = calls.iter().any(|&c| start < c && c < end);
+        out.push(Interval { value: Value(v as u32), start, end, float, crosses_call });
+    }
+    out.sort_by_key(|i| (i.start, i.value.0));
+    (out, calls)
+}
+
+/// Linear scan. Returns the location of every value and the callee-saved registers used.
+fn allocate(ivs: &[Interval], nv: usize) -> (Vec<Loc>, Vec<Reg>, u32) {
+    let mut loc = vec![Loc::Stack(0); nv];
+    let mut slots = 0u32;
+    let mut active: Vec<(u32, Value, Loc, bool)> = vec![]; // (end, value, loc, crosses_call)
+    let mut free_int: Vec<Reg> = CALLER_SAVED.iter().chain(CALLEE_SAVED.iter()).copied().collect();
+    let mut free_f: Vec<u8> = FLOAT_POOL.to_vec();
+    let mut used_callee = vec![];
+    for iv in ivs {
+        // Expire intervals that ended.
+        active.retain(|&(end, _, l, _)| {
+            if end < iv.start {
+                match l {
+                    Loc::Reg(r) => free_int.push(r),
+                    Loc::Xmm(x) => free_f.push(x.0),
+                    Loc::Stack(_) => {}
+                }
+                false
+            } else {
+                true
+            }
+        });
+        let got = if iv.float {
+            // All xmm registers are caller-saved: floats live across calls go to the stack.
+            if iv.crosses_call { None } else { free_f.pop().map(|x| Loc::Xmm(Xmm(x))) }
+        } else {
+            let pick = if iv.crosses_call {
+                free_int.iter().position(|r| CALLEE_SAVED.contains(r))
+            } else {
+                free_int.iter().position(|r| CALLER_SAVED.contains(r)).or_else(|| (!free_int.is_empty()).then_some(0))
+            };
+            pick.map(|i| Loc::Reg(free_int.remove(i)))
+        };
+        let l = match got {
+            Some(l) => l,
+            None => {
+                // Spill whichever compatible active interval ends last, if it outlives this one.
+                let victim = active
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (end, _, l, _))| {
+                        // The freed register must suit the current interval.
+                        *end > iv.end
+                            && match l {
+                                Loc::Reg(r) => !iv.float && (!iv.crosses_call || CALLEE_SAVED.contains(r)),
+                                Loc::Xmm(_) => iv.float && !iv.crosses_call,
+                                Loc::Stack(_) => false,
+                            }
+                    })
+                    .max_by_key(|(_, (end, ..))| *end)
+                    .map(|(i, _)| i);
+                match victim {
+                    Some(i) => {
+                        let (_, v, l, _) = active[i];
+                        loc[v.0 as usize] = Loc::Stack(slots);
+                        slots += 1;
+                        active[i].2 = Loc::Stack(slots - 1);
+                        l
+                    }
+                    None => {
+                        slots += 1;
+                        Loc::Stack(slots - 1)
+                    }
+                }
+            }
+        };
+        if let Loc::Reg(r) = l
+            && CALLEE_SAVED.contains(&r)
+            && !used_callee.contains(&r)
+        {
+            used_callee.push(r);
+        }
+        loc[iv.value.0 as usize] = l;
+        active.push((iv.end, iv.value, l, iv.crosses_call));
+    }
+    used_callee.sort_by_key(|r| r.0);
+    (loc, used_callee, slots)
+}
+
+// ------------------------------------------------------------ emission
+
+struct FnGen<'a> {
+    f: &'a Func,
+    cx: &'a TyCtx,
+    a: &'a mut Asm,
+    funcs: &'a HashMap<FuncId, Label>,
+    traps: &'a mut Vec<(usize, String)>,
+    loc: Vec<Loc>,
+    saved: Vec<Reg>,
+    blocks: HashMap<BlockId, Label>,
+    epilogue: Label,
+    order: Vec<BlockId>,
+    frame: i32,
+}
+
+impl<'a> FnGen<'a> {
+    fn new(f: &'a Func, cx: &'a TyCtx, a: &'a mut Asm, funcs: &'a HashMap<FuncId, Label>, traps: &'a mut Vec<(usize, String)>) -> Self {
+        let order = f.rpo();
+        let (ivs, _) = intervals(f, cx, &order);
+        let (loc, saved, slots) = allocate(&ivs, f.values.len());
+        let mut blocks = HashMap::new();
+        for &b in &order {
+            blocks.insert(b, a.new_label());
+        }
+        let epilogue = a.new_label();
+        let mut g = FnGen { f, cx, a, funcs, traps, loc, saved, blocks, epilogue, order, frame: 0 };
+        g.prologue(slots);
+        g
+    }
+
+    fn class(&self, v: Value) -> Class {
+        class_of(self.cx, self.f.ty(v)).unwrap_or(Class::Int(IntTy::I64))
+    }
+
+    fn mem(&self, slot: u32) -> Mem {
+        Mem::base(Reg::RBP, -8 * (self.saved.len() as i32 + 1 + slot as i32))
+    }
+
+    fn prologue(&mut self, slots: u32) {
+        self.a.push(Reg::RBP);
+        self.a.mov_rr(Size::B64, Reg::RBP, Reg::RSP);
+        for r in self.saved.clone() {
+            self.a.push(r);
+        }
+        let mut frame = slots as i32 * 8;
+        if (self.saved.len() as i32 * 8 + frame) % 16 != 0 {
+            frame += 8;
+        }
+        if frame > 0 {
+            self.a.alu_ri(Alu::Sub, Size::B64, Reg::RSP, frame);
+        }
+        self.frame = frame;
+    }
+
+    fn emit_function(&mut self) {
+        // Incoming arguments -> entry block parameters.
+        let params = self.f.block(self.f.entry()).params.clone();
+        let mut moves = vec![];
+        let (mut ni, mut nf) = (0, 0);
+        for p in params {
+            let src = match self.class(p) {
+                Class::Float => {
+                    nf += 1;
+                    Loc::Xmm(Xmm(nf - 1))
+                }
+                Class::Int(_) => {
+                    ni += 1;
+                    Loc::Reg(INT_ARGS[ni - 1])
+                }
+            };
+            moves.push((self.loc[p.0 as usize], src, self.class(p) == Class::Float));
+        }
+        self.parallel_move(moves);
+        let order = self.order.clone();
+        for (i, &b) in order.iter().enumerate() {
+            let next = order.get(i + 1).copied();
+            self.a.bind(self.blocks[&b]);
+            self.block(b, next);
+        }
+        self.a.bind(self.epilogue);
+        if self.frame > 0 {
+            self.a.alu_ri(Alu::Add, Size::B64, Reg::RSP, self.frame);
+        }
+        for r in self.saved.clone().into_iter().rev() {
+            self.a.pop(r);
+        }
+        self.a.pop(Reg::RBP);
+        self.a.ret();
+    }
+
+    // -------------------------------------------------------- moves
+
+    fn load(&mut self, r: Reg, v: Value) {
+        match self.loc[v.0 as usize] {
+            Loc::Reg(s) if s == r => {}
+            Loc::Reg(s) => self.a.mov_rr(Size::B64, r, s),
+            Loc::Stack(i) => {
+                let m = self.mem(i);
+                self.a.load(Size::B64, r, m);
+            }
+            Loc::Xmm(x) => self.a.movq_rx(r, x),
+        }
+    }
+
+    fn store(&mut self, v: Value, r: Reg) {
+        match self.loc[v.0 as usize] {
+            Loc::Reg(d) if d == r => {}
+            Loc::Reg(d) => self.a.mov_rr(Size::B64, d, r),
+            Loc::Stack(i) => {
+                let m = self.mem(i);
+                self.a.store(Size::B64, m, r);
+            }
+            Loc::Xmm(x) => self.a.movq_xr(x, r),
+        }
+    }
+
+    fn fload(&mut self, x: Xmm, v: Value) {
+        match self.loc[v.0 as usize] {
+            Loc::Xmm(s) if s == x => {}
+            Loc::Xmm(s) => self.a.movsd_rr(x, s),
+            Loc::Stack(i) => {
+                let m = self.mem(i);
+                self.a.movsd_load(x, m);
+            }
+            Loc::Reg(r) => self.a.movq_xr(x, r),
+        }
+    }
+
+    fn fstore(&mut self, v: Value, x: Xmm) {
+        match self.loc[v.0 as usize] {
+            Loc::Xmm(d) if d == x => {}
+            Loc::Xmm(d) => self.a.movsd_rr(d, x),
+            Loc::Stack(i) => {
+                let m = self.mem(i);
+                self.a.movsd_store(m, x);
+            }
+            Loc::Reg(r) => self.a.movq_rx(r, x),
+        }
+    }
+
+    fn mov_loc(&mut self, dst: Loc, src: Loc, float: bool) {
+        match (dst, src, float) {
+            (Loc::Reg(d), Loc::Reg(s), _) => self.a.mov_rr(Size::B64, d, s),
+            (Loc::Reg(d), Loc::Stack(i), _) => {
+                let m = self.mem(i);
+                self.a.load(Size::B64, d, m);
+            }
+            (Loc::Stack(i), Loc::Reg(s), _) => {
+                let m = self.mem(i);
+                self.a.store(Size::B64, m, s);
+            }
+            (Loc::Stack(i), Loc::Stack(j), false) => {
+                let (mi, mj) = (self.mem(i), self.mem(j));
+                self.a.load(Size::B64, Reg::RAX, mj);
+                self.a.store(Size::B64, mi, Reg::RAX);
+            }
+            (Loc::Stack(i), Loc::Stack(j), true) => {
+                let (mi, mj) = (self.mem(i), self.mem(j));
+                self.a.movsd_load(Xmm(14), mj);
+                self.a.movsd_store(mi, Xmm(14));
+            }
+            (Loc::Xmm(d), Loc::Xmm(s), _) => self.a.movsd_rr(d, s),
+            (Loc::Xmm(d), Loc::Stack(i), _) => {
+                let m = self.mem(i);
+                self.a.movsd_load(d, m);
+            }
+            (Loc::Stack(i), Loc::Xmm(s), _) => {
+                let m = self.mem(i);
+                self.a.movsd_store(m, s);
+            }
+            (Loc::Xmm(d), Loc::Reg(s), _) => self.a.movq_xr(d, s),
+            (Loc::Reg(d), Loc::Xmm(s), _) => self.a.movq_rx(d, s),
+        }
+    }
+
+    /// Perform simultaneous moves `dst <- src`, breaking cycles through a scratch register.
+    fn parallel_move(&mut self, moves: Vec<(Loc, Loc, bool)>) {
+        let mut pending: Vec<(Loc, Loc, bool)> = moves.into_iter().filter(|(d, s, _)| d != s).collect();
+        while !pending.is_empty() {
+            let ready = pending.iter().position(|(d, _, _)| !pending.iter().any(|(_, s, _)| s == d));
+            match ready {
+                Some(i) => {
+                    let (d, s, fl) = pending.remove(i);
+                    self.mov_loc(d, s, fl);
+                }
+                None => {
+                    // A cycle: save one destination in scratch and redirect its readers.
+                    let (d, _, fl) = pending[0];
+                    let tmp = if fl { Loc::Xmm(FSCRATCH) } else { Loc::Reg(SCRATCH) };
+                    self.mov_loc(tmp, d, fl);
+                    for m in pending.iter_mut() {
+                        if m.1 == d {
+                            m.1 = tmp;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn edge(&mut self, target: BlockId, args: &[Value]) {
+        let params = self.f.block(target).params.clone();
+        let moves = params.iter().zip(args).map(|(p, a)| (self.loc[p.0 as usize], self.loc[a.0 as usize], self.class(*p) == Class::Float)).collect();
+        self.parallel_move(moves);
+    }
+
+    // -------------------------------------------------------- traps
+
+    fn trap(&mut self, msg: &str) {
+        self.traps.push((self.a.pos(), msg.to_string()));
+        self.a.ud2();
+    }
+
+    /// Jump to an out-of-line trap when `c` holds.
+    fn trap_if(&mut self, c: Cond, msg: &str) {
+        let skip = self.a.new_label();
+        let inv = invert(c);
+        self.a.jcc(inv, skip);
+        self.trap(msg);
+        self.a.bind(skip);
+    }
+
+    /// Trap unless the 64-bit value in rax is a canonical `t`.
+    fn check_range(&mut self, t: IntTy) {
+        if t.bits() == 64 {
+            return;
+        }
+        let size = match t.bits() {
+            8 => Size::B8,
+            16 => Size::B16,
+            _ => Size::B32,
+        };
+        if t.signed() {
+            self.a.movsx_rr(size, SCRATCH, Reg::RAX);
+        } else {
+            self.a.movzx_rr(size, SCRATCH, Reg::RAX);
+        }
+        self.a.alu_rr(Alu::Cmp, Size::B64, SCRATCH, Reg::RAX);
+        self.trap_if(Cond::Ne, "integer overflow");
+    }
+
+    // -------------------------------------------------------- instructions
+
+    fn block(&mut self, b: BlockId, next: Option<BlockId>) {
+        for &v in &self.f.block(b).insts.clone() {
+            let ValueDef::Inst(inst) = &self.f.values[v.0 as usize].def else { continue };
+            self.inst(v, inst.clone());
+        }
+        match self.f.block(b).term.clone().unwrap() {
+            Term::Jump(t, args) => {
+                self.edge(t, &args);
+                if Some(t) != next {
+                    self.a.jmp(self.blocks[&t]);
+                }
+            }
+            Term::Branch(c, t, ta, e, ea) => {
+                self.load(Reg::RAX, c);
+                self.a.test_rr(Size::B8, Reg::RAX, Reg::RAX);
+                let else_l = self.a.new_label();
+                self.a.jcc(Cond::E, else_l);
+                self.edge(t, &ta);
+                self.a.jmp(self.blocks[&t]);
+                self.a.bind(else_l);
+                self.edge(e, &ea);
+                if Some(e) != next {
+                    self.a.jmp(self.blocks[&e]);
+                }
+            }
+            Term::Switch(v, cases, d) => {
+                self.load(Reg::RAX, v);
+                for (k, target) in cases {
+                    self.a.alu_ri(Alu::Cmp, Size::B64, Reg::RAX, k as i32);
+                    self.a.jcc(Cond::E, self.blocks[&target]);
+                }
+                if Some(d) != next {
+                    self.a.jmp(self.blocks[&d]);
+                }
+            }
+            Term::Return(v) => {
+                match self.class(v) {
+                    Class::Float => self.fload(Xmm(0), v),
+                    Class::Int(_) => self.load(Reg::RAX, v),
+                }
+                self.a.jmp(self.epilogue);
+            }
+            Term::Trap(m) => self.trap(&m),
+            Term::Unreachable => self.trap("entered unreachable code"),
+        }
+    }
+
+    fn inst(&mut self, v: Value, inst: Inst) {
+        match inst {
+            Inst::Const(c) => match c {
+                Const::Int(i) => {
+                    self.a.mov_ri(Reg::RAX, i as i64);
+                    self.store(v, Reg::RAX);
+                }
+                Const::Bool(b) => {
+                    self.a.mov_ri(Reg::RAX, b as i64);
+                    self.store(v, Reg::RAX);
+                }
+                Const::Char(ch) => {
+                    self.a.mov_ri(Reg::RAX, ch as i64);
+                    self.store(v, Reg::RAX);
+                }
+                Const::Unit => {
+                    self.a.mov_ri(Reg::RAX, 0);
+                    self.store(v, Reg::RAX);
+                }
+                Const::Float(x) => {
+                    self.a.mov_ri(Reg::RAX, x.to_bits() as i64);
+                    self.a.movq_xr(Xmm(0), Reg::RAX);
+                    self.fstore(v, Xmm(0));
+                }
+                Const::Str(_) => unreachable!("rejected by check_supported"),
+            },
+            Inst::Bin(op, x, y) => match self.class(x) {
+                Class::Float => self.fbin(v, op, x, y),
+                Class::Int(t) => self.ibin(v, op, x, y, t),
+            },
+            Inst::Un(op, x) => match (op, self.class(x)) {
+                (UnOp::Neg, Class::Float) => {
+                    self.fload(Xmm(0), x);
+                    self.a.mov_ri(Reg::RAX, i64::MIN);
+                    self.a.movq_xr(Xmm(1), Reg::RAX);
+                    self.a.xorpd(Xmm(0), Xmm(1));
+                    self.fstore(v, Xmm(0));
+                }
+                (UnOp::Neg, Class::Int(t)) => {
+                    self.load(Reg::RAX, x);
+                    self.a.unary(Unary::Neg, Size::B64, Reg::RAX);
+                    if t.bits() == 64 {
+                        self.trap_if(Cond::O, "integer overflow");
+                    } else {
+                        self.check_range(t);
+                    }
+                    self.store(v, Reg::RAX);
+                }
+                (UnOp::Not, _) => {
+                    self.load(Reg::RAX, x);
+                    self.a.alu_ri(Alu::Xor, Size::B64, Reg::RAX, 1);
+                    self.store(v, Reg::RAX);
+                }
+                (UnOp::BitNot, Class::Int(t)) => {
+                    self.load(Reg::RAX, x);
+                    self.a.unary(Unary::Not, Size::B64, Reg::RAX);
+                    if !t.signed() && t.bits() < 64 {
+                        self.a.mov_ri(SCRATCH, (1i64 << t.bits()) - 1);
+                        self.a.alu_rr(Alu::And, Size::B64, Reg::RAX, SCRATCH);
+                    }
+                    self.store(v, Reg::RAX);
+                }
+                (UnOp::BitNot, Class::Float) => unreachable!(),
+            },
+            Inst::Call(fid, args) => {
+                let mut moves = vec![];
+                let (mut ni, mut nf) = (0, 0);
+                for a in &args {
+                    let dst = match self.class(*a) {
+                        Class::Float => {
+                            nf += 1;
+                            Loc::Xmm(Xmm(nf - 1))
+                        }
+                        Class::Int(_) => {
+                            ni += 1;
+                            Loc::Reg(INT_ARGS[ni - 1])
+                        }
+                    };
+                    moves.push((dst, self.loc[a.0 as usize], self.class(*a) == Class::Float));
+                }
+                self.parallel_move(moves);
+                self.a.call(self.funcs[&fid]);
+                match self.class(v) {
+                    Class::Float => self.fstore(v, Xmm(0)),
+                    Class::Int(_) => self.store(v, Reg::RAX),
+                }
+            }
+            _ => unreachable!("rejected by check_supported"),
+        }
+    }
+
+    fn ibin(&mut self, v: Value, op: BinOp, x: Value, y: Value, t: IntTy) {
+        self.load(Reg::RAX, x);
+        self.load(Reg::RCX, y);
+        let signed = t.signed();
+        let wide = t.bits() == 64;
+        match op {
+            BinOp::Add | BinOp::Sub => {
+                let alu = if op == BinOp::Add { Alu::Add } else { Alu::Sub };
+                self.a.alu_rr(alu, Size::B64, Reg::RAX, Reg::RCX);
+                match (wide, signed) {
+                    (true, true) => self.trap_if(Cond::O, "integer overflow"),
+                    (true, false) => self.trap_if(Cond::B, "integer overflow"),
+                    _ => self.check_range(t),
+                }
+            }
+            BinOp::Mul => {
+                if wide && !signed {
+                    self.a.unary(Unary::Mul, Size::B64, Reg::RCX);
+                    self.trap_if(Cond::O, "integer overflow");
+                } else {
+                    self.a.imul_rr(Size::B64, Reg::RAX, Reg::RCX);
+                    if wide {
+                        self.trap_if(Cond::O, "integer overflow");
+                    } else {
+                        self.check_range(t);
+                    }
+                }
+            }
+            BinOp::Div | BinOp::Rem => {
+                self.a.test_rr(Size::B64, Reg::RCX, Reg::RCX);
+                self.trap_if(Cond::E, "division by zero");
+                if signed {
+                    if wide {
+                        // i64::MIN / -1 overflows (and faults in hardware).
+                        let ok = self.a.new_label();
+                        self.a.alu_ri(Alu::Cmp, Size::B64, Reg::RCX, -1);
+                        self.a.jcc(Cond::Ne, ok);
+                        self.a.mov_ri(SCRATCH, i64::MIN);
+                        self.a.alu_rr(Alu::Cmp, Size::B64, Reg::RAX, SCRATCH);
+                        self.trap_if(Cond::E, "integer overflow");
+                        self.a.bind(ok);
+                    }
+                    self.a.cqo();
+                    self.a.unary(Unary::Idiv, Size::B64, Reg::RCX);
+                } else {
+                    self.a.alu_rr(Alu::Xor, Size::B32, Reg::RDX, Reg::RDX);
+                    self.a.unary(Unary::Div, Size::B64, Reg::RCX);
+                }
+                if op == BinOp::Rem {
+                    self.a.mov_rr(Size::B64, Reg::RAX, Reg::RDX);
+                }
+                if !wide && op == BinOp::Div {
+                    self.check_range(t);
+                }
+            }
+            BinOp::And => self.a.alu_rr(Alu::And, Size::B64, Reg::RAX, Reg::RCX),
+            BinOp::Or => self.a.alu_rr(Alu::Or, Size::B64, Reg::RAX, Reg::RCX),
+            BinOp::Xor => self.a.alu_rr(Alu::Xor, Size::B64, Reg::RAX, Reg::RCX),
+            BinOp::Shl | BinOp::Shr => {
+                self.a.alu_ri(Alu::Cmp, Size::B64, Reg::RCX, t.bits() as i32);
+                self.trap_if(Cond::Ae, "shift amount out of range");
+                let sh = match op {
+                    BinOp::Shl => Shift::Shl,
+                    _ if signed => Shift::Sar,
+                    _ => Shift::Shr,
+                };
+                self.a.shift_cl(sh, Size::B64, Reg::RAX);
+                if op == BinOp::Shl && !wide {
+                    // Wrap to the type's width, as the interpreter does.
+                    let size = match t.bits() {
+                        8 => Size::B8,
+                        16 => Size::B16,
+                        _ => Size::B32,
+                    };
+                    if signed {
+                        self.a.movsx_rr(size, Reg::RAX, Reg::RAX);
+                    } else {
+                        self.a.movzx_rr(size, Reg::RAX, Reg::RAX);
+                    }
+                }
+            }
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                self.a.alu_rr(Alu::Cmp, Size::B64, Reg::RAX, Reg::RCX);
+                let c = match (op, signed) {
+                    (BinOp::Eq, _) => Cond::E,
+                    (BinOp::Ne, _) => Cond::Ne,
+                    (BinOp::Lt, true) => Cond::L,
+                    (BinOp::Le, true) => Cond::Le,
+                    (BinOp::Gt, true) => Cond::G,
+                    (BinOp::Ge, true) => Cond::Ge,
+                    (BinOp::Lt, false) => Cond::B,
+                    (BinOp::Le, false) => Cond::Be,
+                    (BinOp::Gt, false) => Cond::A,
+                    _ => Cond::Ae,
+                };
+                self.a.setcc(c, Reg::RAX);
+                self.a.movzx_rr(Size::B8, Reg::RAX, Reg::RAX);
+            }
+        }
+        self.store(v, Reg::RAX);
+    }
+
+    fn fbin(&mut self, v: Value, op: BinOp, x: Value, y: Value) {
+        self.fload(Xmm(0), x);
+        self.fload(Xmm(1), y);
+        let arith = match op {
+            BinOp::Add => Some(Sse::Add),
+            BinOp::Sub => Some(Sse::Sub),
+            BinOp::Mul => Some(Sse::Mul),
+            BinOp::Div => Some(Sse::Div),
+            _ => None,
+        };
+        if let Some(s) = arith {
+            self.a.sse_sd(s, Xmm(0), Xmm(1));
+            self.fstore(v, Xmm(0));
+            return;
+        }
+        if op == BinOp::Rem {
+            // x - trunc(x / y) * y
+            self.a.movsd_rr(Xmm(2), Xmm(0));
+            self.a.sse_sd(Sse::Div, Xmm(2), Xmm(1));
+            self.a.cvttsd2si(Reg::RAX, Xmm(2));
+            self.a.cvtsi2sd(Xmm(2), Reg::RAX);
+            self.a.sse_sd(Sse::Mul, Xmm(2), Xmm(1));
+            self.a.sse_sd(Sse::Sub, Xmm(0), Xmm(2));
+            self.fstore(v, Xmm(0));
+            return;
+        }
+        // Comparisons; unordered (NaN) compares false except `!=`.
+        match op {
+            BinOp::Eq | BinOp::Ne => {
+                self.a.ucomisd(Xmm(0), Xmm(1));
+                let (c, p) = if op == BinOp::Eq { (Cond::E, Cond::Np) } else { (Cond::Ne, Cond::P) };
+                self.a.setcc(c, Reg::RAX);
+                self.a.setcc(p, Reg::RCX);
+                let alu = if op == BinOp::Eq { Alu::And } else { Alu::Or };
+                self.a.alu_rr(alu, Size::B8, Reg::RAX, Reg::RCX);
+            }
+            BinOp::Lt | BinOp::Le => {
+                self.a.ucomisd(Xmm(1), Xmm(0));
+                self.a.setcc(if op == BinOp::Lt { Cond::A } else { Cond::Ae }, Reg::RAX);
+            }
+            _ => {
+                self.a.ucomisd(Xmm(0), Xmm(1));
+                self.a.setcc(if op == BinOp::Gt { Cond::A } else { Cond::Ae }, Reg::RAX);
+            }
+        }
+        self.a.movzx_rr(Size::B8, Reg::RAX, Reg::RAX);
+        self.store(v, Reg::RAX);
+    }
+}
+
+fn invert(c: Cond) -> Cond {
+    use Cond::*;
+    match c {
+        O => No,
+        No => O,
+        B => Ae,
+        Ae => B,
+        E => Ne,
+        Ne => E,
+        Be => A,
+        A => Be,
+        S => Ns,
+        Ns => S,
+        P => Np,
+        Np => P,
+        L => Ge,
+        Ge => L,
+        Le => G,
+        G => Le,
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64", any(windows, target_os = "linux")))]
+mod tests {
+    use super::*;
+    use crate::interp::{Interp, Val};
+    use crate::source::SourceFile;
+
+    struct Built {
+        prog: Program,
+        cx: TyCtx,
+        base: *const u8,
+        offsets: HashMap<String, usize>,
+    }
+
+    fn build(src: &str) -> Built {
+        let file = SourceFile::new("t.sq", src);
+        let mut diags = vec![];
+        let (prog, cx) = crate::driver::build(&file, &mut diags, crate::lower::Options::default()).unwrap_or_else(|| panic!("{}", crate::diag::render_human(&diags, &file)));
+        let native = compile(&prog, &cx).unwrap_or_else(|e| panic!("{}", e.join("\n")));
+        let base = crate::jit::alloc(&native.asm.code);
+        let mut offsets = HashMap::new();
+        for (id, l) in &native.funcs {
+            offsets.insert(prog.func(*id).name.clone(), native.asm.label_pos(*l).unwrap());
+        }
+        Built { prog, cx, base, offsets }
+    }
+
+    impl Built {
+        fn addr(&self, name: &str) -> *const u8 {
+            unsafe { self.base.add(self.offsets[name]) }
+        }
+
+        fn interp(&self, name: &str, args: Vec<Val>) -> Val {
+            let id = self.prog.funcs.iter().position(|f| f.name == name).unwrap();
+            let mut it = Interp::new(&self.prog, &self.cx);
+            it.call(FuncId(id as u32), args).unwrap()
+        }
+
+        fn int2(&self, name: &str, a: i64, b: i64) -> i64 {
+            let f: extern "sysv64" fn(i64, i64) -> i64 = unsafe { std::mem::transmute(self.addr(name)) };
+            let native = f(a, b);
+            let Val::Int(want) = self.interp(name, vec![Val::Int(a as i128), Val::Int(b as i128)]) else { panic!() };
+            assert_eq!(native as i128, want, "{name}({a}, {b}): native vs interpreter");
+            native
+        }
+    }
+
+    #[test]
+    fn recursion_and_loops() {
+        let b = build("fn fib(n: Int, _u: Int) -> Int {\n    if n < 2 { n } else { fib(n - 1, 0) + fib(n - 2, 0) }\n}\nfn sum(n: Int, step: Int) -> Int {\n    var s = 0\n    var i = 0\n    while i < n {\n        s += i * step\n        i += 1\n    }\n    s\n}\nfn gcd(a: Int, b: Int) -> Int {\n    if b == 0 { a } else { gcd(b, a % b) }\n}\nfn collatz(n: Int, _u: Int) -> Int {\n    var x = n\n    var steps = 0\n    while x != 1 {\n        x = if x % 2 == 0 { x / 2 } else { 3 * x + 1 }\n        steps += 1\n    }\n    steps\n}\n");
+        assert_eq!(b.int2("fib", 20, 0), 6765);
+        for (n, s) in [(0, 1), (10, 3), (1000, -7)] {
+            b.int2("sum", n, s);
+        }
+        assert_eq!(b.int2("gcd", 1071, 462), 21);
+        assert_eq!(b.int2("collatz", 27, 0), 111);
+    }
+
+    #[test]
+    fn control_flow_and_comparisons() {
+        let b = build("fn classify(n: Int, m: Int) -> Int {\n    match n {\n        0 => 100\n        1..=9 => 200 + m\n        x if x < 0 => -x\n        _ => n * m\n    }\n}\nfn logic(a: Int, b: Int) -> Int {\n    let p = a > 0 and b > 0\n    let q = a == b or not p\n    if p and q { 1 } else if p { 2 } else if q { 3 } else { 4 }\n}\nfn loop_break(n: Int, _u: Int) -> Int {\n    var i = 0\n    loop {\n        i += 1\n        if i * i >= n {\n            break i\n        }\n    }\n}\nfn ranges(n: Int, _u: Int) -> Int {\n    var s = 0\n    for i in 0..=n {\n        if i % 3 == 0 {\n            continue\n        }\n        s += i\n    }\n    s\n}\n");
+        for n in [-5, 0, 1, 7, 9, 10, 42] {
+            b.int2("classify", n, 3);
+            b.int2("loop_break", n.abs() + 1, 0);
+            b.int2("ranges", n.abs(), 0);
+        }
+        for (x, y) in [(1, 1), (1, 2), (-1, -1), (0, 5), (-3, 4)] {
+            b.int2("logic", x, y);
+        }
+    }
+
+    #[test]
+    fn widths_shifts_and_bits() {
+        let b = build("fn narrow(a: Int, b: Int) -> Int {\n    let x: U8 = 200\n    let y: I16 = -300\n    let z: U32 = 4000000000\n    if a > b { 1 } else { 0 }\n}\nfn bits(a: Int, b: Int) -> Int {\n    ((a & b) | (a ^ 255)) + (a << 3) + (b >> 1) + ~a\n}\nfn divs(a: Int, b: Int) -> Int {\n    a / b * 1000 + a % b\n}\n");
+        b.int2("narrow", 3, 1);
+        for (x, y) in [(5, 3), (-9, 4), (1 << 20, 77), (0, 1)] {
+            b.int2("bits", x, y);
+        }
+        for (x, y) in [(7, 2), (-7, 2), (7, -2), (-7, -2), (1000000007, 13)] {
+            b.int2("divs", x, y);
+        }
+    }
+
+    #[test]
+    fn register_pressure_spills() {
+        // More simultaneously live values than registers, across calls.
+        let b = build("fn id(x: Int, _u: Int) -> Int {\n    x\n}\nfn many(a: Int, b: Int) -> Int {\n    let c1 = a + 1\n    let c2 = a + 2\n    let c3 = a + 3\n    let c4 = a + 4\n    let c5 = a + 5\n    let c6 = a + 6\n    let c7 = a + 7\n    let c8 = a + 8\n    let c9 = a + 9\n    let c10 = a + 10\n    let c11 = b + 11\n    let c12 = b + 12\n    let c13 = id(b, 0)\n    let c14 = id(a, 0) * 2\n    c1 + c2 * 2 + c3 * 3 + c4 * 4 + c5 * 5 + c6 * 6 + c7 * 7 + c8 * 8 + c9 * 9 + c10 * 10 + c11 * 11 + c12 * 12 + c13 * 13 + c14 * 14\n}\nfn six(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int) -> Int {\n    a - b + c * d - e * f\n}\nfn calls(a: Int, b: Int) -> Int {\n    six(b, a, b, a, b, a) + six(a, b, 1, 2, 3, 4)\n}\n");
+        for (x, y) in [(1, 2), (-50, 17), (1000, -1000)] {
+            b.int2("many", x, y);
+            b.int2("calls", x, y);
+        }
+    }
+
+    #[test]
+    fn floats() {
+        let b = build("fn poly(x: Float, y: Float) -> Float {\n    let a = x * x - 2.0 * x * y + y / 4.0\n    if a > 10.0 { a - 10.0 } else { -a }\n}\nfn cmp(x: Float, y: Float) -> Float {\n    var s = 0.0\n    if x < y { s += 1.0 }\n    if x <= y { s += 2.0 }\n    if x > y { s += 4.0 }\n    if x >= y { s += 8.0 }\n    if x == y { s += 16.0 }\n    if x != y { s += 32.0 }\n    s\n}\n");
+        let poly: extern "sysv64" fn(f64, f64) -> f64 = unsafe { std::mem::transmute(b.addr("poly")) };
+        let cmp: extern "sysv64" fn(f64, f64) -> f64 = unsafe { std::mem::transmute(b.addr("cmp")) };
+        for (x, y) in [(1.5, 2.0), (10.0, -3.25), (0.0, 0.0), (f64::NAN, 1.0)] {
+            for (name, f) in [("poly", poly), ("cmp", cmp)] {
+                let native = f(x, y);
+                let Val::Float(want) = b.interp(name, vec![Val::Float(x), Val::Float(y)]) else { panic!() };
+                assert!(native == want || native.is_nan() && want.is_nan(), "{name}({x}, {y}): {native} vs {want}");
+            }
+        }
+    }
+
+    #[test]
+    fn unsupported_functions_are_reported() {
+        let file = SourceFile::new("t.sq", "fn s() -> Str {\n    \"x\"\n}\n");
+        let mut d = vec![];
+        let (prog, cx) = crate::driver::build(&file, &mut d, crate::lower::Options::default()).unwrap();
+        let e = compile(&prog, &cx).err().unwrap();
+        assert!(e[0].contains("memory model"), "{e:?}");
+    }
+}

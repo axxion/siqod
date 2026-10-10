@@ -18,7 +18,7 @@ Work proceeds top to bottom. A task is done when it is implemented, covered by t
 - [x] 1.7a SIR design (SSA) and lowering from the AST
 - [x] 1.7b SIR interpreter (`comptime`, tests); `siq test` runs
 - [x] 1.8a x86-64 instruction encoder
-- [ ] 1.8b Instruction selection, linear-scan register allocation
+- [x] 1.8b Instruction selection, linear-scan register allocation
 - [ ] 1.8c PE/COFF linker; first native Windows executable
 - [ ] 1.8d ELF linker; Linux executables
 - [ ] 1.9b Runtime memory: reference counting, copy-on-write, allocator
@@ -44,3 +44,4 @@ Work proceeds top to bottom. A task is done when it is implemented, covered by t
 - **1.7a** `sir.rs`: SSA with block parameters, printer, verifier with dominance checks. `lower.rs`: Braun et al. SSA construction, monomorphization on demand, closure lifting, copy-in/copy-out `mut` parameters, pattern decision chains, `?` with error conversion, contracts and `assert` as traps, `defer`, `break` values. Library calls stay `builtin` instructions until the core library exists (1.10). `siq sir` prints the IR.
 - **1.7b** `interp.rs`: SIR interpreter with copy-on-write values, width-checked integer arithmetic, traps with call traces, recursion and fuel limits, structural `Eq`/`Ord`/`Show`/`Hash`/`Default`, and an interim set of list, string and option operations. `driver.rs` holds the shared pipeline; `siq run` and `siq test` execute programs. End-to-end tests in `tests/run.rs`.
 - **1.8a** `x64.rs`: encoder for integer, memory, control-flow and scalar SSE2 instructions with REX/ModRM/SIB, shortest displacements, RIP-relative operands, labels and linker relocations. Tested byte-for-byte and by executing generated functions on the host CPU.
+- **1.8b** `codegen.rs`: SIR to x86-64 for scalar code (all integer widths, `Bool`, `Char`, `Float`, calls, control flow). Block-level liveness, linear-scan allocation with callee-saved registers for values live across calls and spill slots under pressure, parallel moves for block and call arguments, width-exact overflow, division and shift traps. Differential tests run native code against the interpreter. Aggregates follow with the memory model (1.9b); float `%` uses `x - trunc(x/y)*y` until the runtime provides `fmod`.

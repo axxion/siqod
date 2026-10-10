@@ -759,38 +759,13 @@ mod tests {
 
     // ------------------------------------------------------------ execution
 
-    /// Executable memory for running generated code in tests.
-    #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
-    mod exec {
-        #[cfg(windows)]
-        unsafe extern "system" {
-            fn VirtualAlloc(addr: *mut u8, size: usize, kind: u32, protect: u32) -> *mut u8;
-        }
-        #[cfg(target_os = "linux")]
-        unsafe extern "C" {
-            fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
-        }
-
-        pub fn alloc(code: &[u8]) -> *const u8 {
-            unsafe {
-                #[cfg(windows)]
-                let p = VirtualAlloc(std::ptr::null_mut(), code.len().max(1), 0x3000, 0x40);
-                #[cfg(target_os = "linux")]
-                let p = mmap(std::ptr::null_mut(), code.len().max(1), 7, 0x22, -1, 0);
-                assert!(!p.is_null() && p as isize != -1, "executable memory");
-                std::ptr::copy_nonoverlapping(code.as_ptr(), p, code.len());
-                p
-            }
-        }
-    }
-
     /// Assemble a System V function `fn(i64, i64) -> i64` (args in rdi, rsi) and call it.
     #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
     fn run2(f: impl FnOnce(&mut Asm), x: i64, y: i64) -> i64 {
         let mut a = Asm::new();
         f(&mut a);
         a.finish().unwrap();
-        let p = exec::alloc(&a.code);
+        let p = crate::jit::alloc(&a.code);
         let func: extern "sysv64" fn(i64, i64) -> i64 = unsafe { std::mem::transmute(p) };
         func(x, y)
     }

@@ -1,12 +1,15 @@
 //! Siqod compiler library.
 
 pub mod ast;
+pub mod codegen;
 pub mod consteval;
 pub mod diag;
 pub mod driver;
 pub mod effects;
 pub mod exhaust;
 pub mod interp;
+#[cfg(all(test, target_arch = "x86_64", any(windows, target_os = "linux")))]
+pub(crate) mod jit;
 pub mod json;
 pub mod lexer;
 pub mod lower;
