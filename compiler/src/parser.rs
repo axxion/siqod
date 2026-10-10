@@ -793,16 +793,7 @@ impl<'a> Parser<'a> {
             }
             _ => {
                 let e = self.expr();
-                let op = match self.peek() {
-                    Tok::Eq => Some(AssignOp::Set),
-                    Tok::PlusEq => Some(AssignOp::Add),
-                    Tok::MinusEq => Some(AssignOp::Sub),
-                    Tok::StarEq => Some(AssignOp::Mul),
-                    Tok::SlashEq => Some(AssignOp::Div),
-                    Tok::PercentEq => Some(AssignOp::Rem),
-                    _ => None,
-                };
-                match op {
+                match assign_op(self.peek()) {
                     Some(op) => {
                         self.bump();
                         StmtKind::Assign { op, place: e, value: self.expr() }
@@ -1202,7 +1193,16 @@ impl<'a> Parser<'a> {
             let pat = p.pat()?;
             let guard = if p.eat(&Tok::If) { Some(p.expr()) } else { None };
             p.expect(&Tok::FatArrow)?;
-            let body = p.expr();
+            let blo = p.span();
+            let mut body = p.expr();
+            // An assignment arm, `Deposit(n) => balance += n`, is a block holding it.
+            if let Some(op) = assign_op(p.peek()) {
+                p.bump();
+                let value = p.expr();
+                let span = blo.to(p.prev_span());
+                let stmt = Stmt { kind: StmtKind::Assign { op, place: body, value }, span };
+                body = Expr { kind: ExprKind::Block(Block { stmts: vec![stmt], span }), span };
+            }
             arms.push(Arm { pat, guard, body, span: alo.to(p.prev_span()) });
             Ok(())
         });
@@ -1394,4 +1394,16 @@ mod tests {
         let e = errs("fn a() -> Int {\n    let = 1\n}\nfn b() -> Int {\n    let x 2\n}\n");
         assert_eq!(e.len(), 2, "{e:?}");
     }
+}
+
+fn assign_op(t: &Tok) -> Option<AssignOp> {
+    Some(match t {
+        Tok::Eq => AssignOp::Set,
+        Tok::PlusEq => AssignOp::Add,
+        Tok::MinusEq => AssignOp::Sub,
+        Tok::StarEq => AssignOp::Mul,
+        Tok::SlashEq => AssignOp::Div,
+        Tok::PercentEq => AssignOp::Rem,
+        _ => return None,
+    })
 }

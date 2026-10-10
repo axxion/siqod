@@ -280,3 +280,11 @@ fn c_layout_needs_c_fields() {
     assert_eq!(codes("@layout(c)\nstruct S[T] {\n    n: I32\n}\n"), vec!["E0307"]);
     assert!(codes("@layout(c)\nstruct S {\n    p: Ptr[U8]\n    n: I32\n    ok: Bool\n}\n").is_empty());
 }
+
+/// Found by the generation benchmark: assignments as match arms, and explicit
+/// generic arguments on a method whose receiver calls other methods.
+#[test]
+fn benchmark_findings() {
+    let out = interp("use std.io\nenum Op {\n    Add(Int)\n    Sub(Int)\n}\npub fn main() !io {\n    var total = 0\n    for op in [Op.Add(5), Op.Sub(2), Op.Add(10)] {\n        match op {\n            Add(n) => total += n\n            Sub(n) => total -= n\n        }\n    }\n    let s = \"x42\"\n    let f = s[1..s.len()].parse_int().unwrap_or(0).to[Float]()\n    io.print(\"{total} {f == 42.0}\")\n}\n").unwrap();
+    assert_eq!(out, "13 true\n");
+}

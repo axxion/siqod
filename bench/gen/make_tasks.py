@@ -495,6 +495,218 @@ def _(a):
     return " ".join(str(len(w)) for w in a)
 
 
+@task("rpn", "Evaluate the arguments as a Reverse Polish Notation expression over integers with the "
+      "operators `+`, `-`, `*` and `/` (division rounds toward zero) and print the result.",
+      [["3", "4", "+"], ["3", "4", "+", "2", "*"], ["10", "3", "/"], ["5", "1", "2", "+", "4", "*", "+", "3", "-"], ["-7", "2", "/"]])
+def _(a):
+    st = []
+    for t in a:
+        if t in "+-*/" and len(t) == 1:
+            y, x = st.pop(), st.pop()
+            st.append(x + y if t == "+" else x - y if t == "-" else x * y if t == "*" else int(x / y))
+        else:
+            st.append(int(t))
+    return str(st[-1])
+
+
+@task("bank-account", "An account starts at 0. Each argument is `d<amount>` (deposit) or `w<amount>` "
+      "(withdraw); a withdrawal larger than the balance is skipped. Print the final balance.",
+      [["d100", "w30", "w100"], ["w5"], ["d10", "d20", "w30", "d1"]])
+def _(a):
+    bal = 0
+    for op in a:
+        n = int(op[1:])
+        if op[0] == "d":
+            bal += n
+        elif n <= bal:
+            bal -= n
+    return str(bal)
+
+
+@task("inventory", "Each argument is `item:count`. Add up the counts per item and print `item:total` "
+      "pairs sorted by item (byte order), separated by spaces.",
+      [["apple:3", "pear:2", "apple:1"], ["x:0"], ["b:1", "a:2", "b:3", "c:0"]])
+def _(a):
+    c = Counter()
+    for x in a:
+        k, n = x.split(":")
+        c[k] += int(n)
+    return " ".join(f"{k}:{c[k]}" for k in sorted(c))
+
+
+@task("temperature", "The argument is `c<degrees>` (Celsius) or `f<degrees>` (Fahrenheit), an integer. "
+      "Print the temperature in the other scale, as an integer rounded toward zero.",
+      [["c100"], ["f32"], ["c-40"], ["f100"], ["c37"]])
+def _(a):
+    n = int(a[0][1:])
+    v = n * 9 / 5 + 32 if a[0][0] == "c" else (n - 32) * 5 / 9
+    return str(int(v))
+
+
+@task("shape-areas", "Each argument is `square:<side>` or `rect:<width>:<height>` with integers. Print "
+      "the total area.",
+      [["rect:2:3", "square:4"], ["square:1"], ["rect:10:10", "rect:1:2", "square:0"]])
+def _(a):
+    total = 0
+    for s in a:
+        p = s.split(":")
+        total += int(p[1]) ** 2 if p[0] == "square" else int(p[1]) * int(p[2])
+    return str(total)
+
+
+@task("grade", "Print the letter grade for the score argument (0 to 100): `A` from 90, `B` from 80, "
+      "`C` from 70, `D` from 60, otherwise `F`.",
+      [["95"], ["80"], ["79"], ["60"], ["12"]])
+def _(a):
+    s = int(a[0])
+    return "A" if s >= 90 else "B" if s >= 80 else "C" if s >= 70 else "D" if s >= 60 else "F"
+
+
+@task("coin-change", "Give change for the argument (cents) with the fewest coins of 25, 10, 5 and 1. "
+      "Print the number of each coin, from largest to smallest, separated by spaces.",
+      [["93"], ["0"], ["30"], ["99"]])
+def _(a):
+    n, out = int(a[0]), []
+    for c in (25, 10, 5, 1):
+        out.append(str(n // c))
+        n %= c
+    return " ".join(out)
+
+
+@task("clock", "Print the non-negative number of seconds given as the argument as `HH:MM:SS`, with "
+      "hours not limited to 24.",
+      [["0"], ["59"], ["3661"], ["90000"]])
+def _(a):
+    s = int(a[0])
+    return f"{s // 3600:02}:{s % 3600 // 60:02}:{s % 60:02}"
+
+
+@task("next-day", "The argument is a date `YYYY-MM-DD` in the Gregorian calendar. Print the following "
+      "day in the same format.",
+      [["2024-02-28"], ["2023-02-28"], ["2023-12-31"], ["2024-04-30"], ["2000-02-29"]])
+def _(a):
+    import datetime
+    d = datetime.date.fromisoformat(a[0]) + datetime.timedelta(days=1)
+    return d.isoformat()
+
+
+@task("day-of-year", "The argument is a date `YYYY-MM-DD` in the Gregorian calendar. Print its day "
+      "number within the year (January 1 is 1).",
+      [["2024-01-01"], ["2024-03-01"], ["2023-03-01"], ["2023-12-31"]])
+def _(a):
+    import datetime
+    return str(datetime.date.fromisoformat(a[0]).timetuple().tm_yday)
+
+
+@task("tic-tac-toe", "The argument is a board of 9 characters, row by row, each `X`, `O` or `.`. Print "
+      "`X` or `O` if that player has three in a row (horizontally, vertically or diagonally), "
+      "otherwise `none`. At most one player has a line.",
+      [["XXXOO...."], ["O..O..O.."], ["X...X...X"], ["XOXOXOOXO"], ["..O.O.O.."]])
+def _(a):
+    b = a[0]
+    for i, j, k in [(0, 1, 2), (3, 4, 5), (6, 7, 8), (0, 3, 6), (1, 4, 7), (2, 5, 8), (0, 4, 8), (2, 4, 6)]:
+        if b[i] != "." and b[i] == b[j] == b[k]:
+            return b[i]
+    return "none"
+
+
+@task("nesting-depth", "The argument consists of `(` and `)` and is balanced. Print the maximum nesting "
+      "depth.",
+      [["()"], ["(()(()))"], ["()()"], ["((((()))))"]])
+def _(a):
+    d = best = 0
+    for c in a[0]:
+        d += 1 if c == "(" else -1
+        best = max(best, d)
+    return str(best)
+
+
+@task("snake-case", "The argument is in camelCase (ASCII letters). Print it in snake_case: an underscore "
+      "before each upper-case letter, and all letters in lower case.",
+      [["helloWorld"], ["simple"], ["parseHttpRequest"]])
+def _(a):
+    return "".join("_" + c.lower() if c.isupper() else c for c in a[0])
+
+
+@task("camel-case", "The argument is in snake_case. Print it in camelCase: drop each underscore and "
+      "make the letter after it upper case.",
+      [["hello_world"], ["simple"], ["parse_http_request"]])
+def _(a):
+    parts = a[0].split("_")
+    return parts[0] + "".join(p[:1].upper() + p[1:] for p in parts[1:])
+
+
+@task("number-words", "Print the argument (0 to 99) in English words, lower case, with a hyphen "
+      "between tens and units (`42` is `forty-two`).",
+      [["0"], ["7"], ["13"], ["40"], ["42"], ["99"]])
+def _(a):
+    small = "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen".split()
+    tens = "_ _ twenty thirty forty fifty sixty seventy eighty ninety".split()
+    n = int(a[0])
+    if n < 20:
+        return small[n]
+    return tens[n // 10] + ("-" + small[n % 10] if n % 10 else "")
+
+
+@task("look-and-say", "The first term of the look-and-say sequence is `1`; each next term reads the "
+      "previous aloud (`1`, `11`, `21`, `1211`, ...). Print term n for the argument n (at least 1).",
+      [["1"], ["2"], ["5"], ["8"]])
+def _(a):
+    s = "1"
+    for _ in range(int(a[0]) - 1):
+        s = "".join(f"{len(m.group(0))}{m.group(1)}" for m in re.finditer(r"(.)\1*", s))
+    return s
+
+
+@task("prime-factors", "Print the prime factors of the argument n (at least 2) in increasing order, with "
+      "repetition, separated by spaces.",
+      [["2"], ["12"], ["97"], ["360"], ["1001"]])
+def _(a):
+    n, d, out = int(a[0]), 2, []
+    while d * d <= n:
+        while n % d == 0:
+            out.append(str(d))
+            n //= d
+        d += 1
+    if n > 1:
+        out.append(str(n))
+    return " ".join(out)
+
+
+@task("lcm", "Print the least common multiple of the positive integer arguments (at least one).",
+      [["4", "6"], ["7"], ["2", "3", "4", "5"], ["12", "18", "30"]])
+def _(a):
+    r = 1
+    for x in a:
+        r = r * int(x) // math.gcd(r, int(x))
+    return str(r)
+
+
+@task("triangle", "The three arguments are side lengths. Print `invalid` if they cannot form a triangle "
+      "with positive area, else `equilateral`, `isosceles` or `scalene`.",
+      [["3", "3", "3"], ["3", "3", "5"], ["3", "4", "5"], ["1", "2", "3"], ["0", "1", "1"]])
+def _(a):
+    x, y, z = sorted(int(v) for v in a)
+    if x <= 0 or x + y <= z:
+        return "invalid"
+    return "equilateral" if x == z else "isosceles" if x == y or y == z else "scalene"
+
+
+@task("queue", "Process the arguments in order: `in:<word>` appends a word to a queue, `out` removes the "
+      "word at its front (nothing if empty). Print the remaining words from front to back, or "
+      "`empty`.",
+      [["in:a", "in:b", "out", "in:c"], ["out"], ["in:x", "out", "out"], ["in:p", "in:q"]])
+def _(a):
+    q = []
+    for op in a:
+        if op == "out":
+            if q:
+                q.pop(0)
+        else:
+            q.append(op[3:])
+    return " ".join(q) if q else "empty"
+
+
 HEADER = ("Write a complete program. It receives its input as command-line arguments "
           "(after the program name) and prints exactly one line to standard output.\n\n")
 

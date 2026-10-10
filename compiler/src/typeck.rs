@@ -118,8 +118,8 @@ pub struct Checker<'a> {
     fcx: Vec<FnCtx>,
     /// Parameter modes of method callees, keyed by the callee span.
     method_modes: HashMap<(u32, u32), Vec<ParamMode>>,
-    /// Explicit generic arguments for the method being resolved: `x.to[F64]()`.
-    method_generics: Option<Vec<TyId>>,
+    /// Explicit generic arguments of a method, keyed by the span of its `recv.name`: `x.to[F64]()`.
+    method_generics: Option<((u32, u32), Vec<TyId>)>,
     pending: Vec<Pending>,
     try_convs: HashMap<(u32, u32), TryConv>,
     self_modes: HashMap<(u32, u32), ParamMode>,
@@ -1651,7 +1651,7 @@ impl<'a> Checker<'a> {
                 })
                 .collect();
             let _ = (recv, name);
-            self.method_generics = Some(tys);
+            self.method_generics = Some(((base.span.lo, base.span.hi), tys));
             self.callee = Some((base.span.lo, base.span.hi));
             let t = self.check_expr(base, None);
             self.method_generics = None;
@@ -2183,7 +2183,14 @@ impl<'a> Checker<'a> {
     /// Instantiate a resolved method as a function type (without `self`).
     fn method_type(&mut self, e: &Expr, hit: &MethodHit) -> TyId {
         let mut map = hit.map.clone();
-        let explicit = self.method_generics.take().unwrap_or_default();
+        // Only the method the arguments were written on takes them, not one in its receiver.
+        let explicit = match self.method_generics.take() {
+            Some((at, tys)) if at == (e.span.lo, e.span.hi) => tys,
+            other => {
+                self.method_generics = other;
+                vec![]
+            }
+        };
         if explicit.len() > hit.sig.generics.len() {
             self.diags.push(Diag::error("E0300", e.span, format!("`{}` takes {} generic argument(s), found {}", hit.sig.name, hit.sig.generics.len(), explicit.len())));
         }
