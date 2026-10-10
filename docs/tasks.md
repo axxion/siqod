@@ -64,6 +64,10 @@ Work proceeds top to bottom. A task is done when it is implemented, covered by t
 - [x] T.2 Token economy, design: from T.1, a short list of surface changes (inference defaults, shorter library names, shorthand forms, whatever the numbers justify), each with measured savings and the correctness risk; decide with the user which to adopt
 - [x] T.3 Token economy, implement the adopted changes together with an automatic `siq migrate` rewrite, and re-measure
 - [x] T.4 `--brief` diagnostics: one line per finding with code, location and fix, for the repair loop
+- [ ] E.1 Below Python: library helpers so common work is one call: list `sum`, `product`, `min`, `max`, `unique`, `reversed`, `count`, `any`, `all`, `first`, `last`, `sorted`; `Str.rev`; integer `bin`, `hex`; whatever the 100 tasks show to be missing
+- [ ] E.2 Rewrite the 100 references in the shortest idiomatic style the library allows, keeping every case passing; re-measure
+- [ ] E.3 Expression-bodied functions (`fn sq(x: Int) -> Int = x * x`) and other one-line forms the measurements justify
+- [ ] E.4 Layout blocks: braces optional where the indentation says the same, with `siq fmt` normalizing; measured against the references
 - [ ] 2.3d Lock file with content hashes, reproducible builds, semantic-version check of the public API
 - [ ] 2.4 `comptime` evaluation and `@derive` through it
 - [ ] 2.5 Incremental compilation
