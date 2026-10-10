@@ -358,3 +358,19 @@ fn a_program_may_define_or_bind_prelude_names() {
     let src = "fn print(n: Int) {\n    io.print(\"n={n}\")\n}\n\nfn main() {\n    let args = 3\n    print(args)\n}\n";
     assert_eq!(interp(src).unwrap(), "n=3\n");
 }
+
+const HELPERS: &str = "fn main() {\n    let xs = [3, 1, 2, 3, 1]\n    print(\"{xs.sum()} {xs.min().unwrap()} {xs.max().unwrap()} {xs.unique().join(\",\")} {xs.reversed().join(\",\")}\")\n    print(\"{xs.sorted().join(\",\")} {xs.count(|x| x == 3)} {xs.fold(0, |a, x| a * 2 + x)} {xs.first().unwrap()} {xs.last().unwrap()}\")\n    print(\"{\"h\u{e9}llo\".rev()} {10.bin()} {255.hex()} {(0 - 5).bin()} {0.bin()} {xs.index_of(2).unwrap()} {xs.enumerate().len()} {xs.zip(xs).len()}\")\n    let nothing: Opt[Int] = [].min()\n    print(\"{nothing.is_none()} {xs.len()}\")\n}\n";
+const HELPERS_OUT: &str = "10 1 3 3,1,2 1,3,2,1,3\n1,1,2,3,3 2 71 3 1\noll\u{e9}h 1010 ff -101 0 2 5 5\ntrue 5\n";
+
+#[test]
+fn list_str_and_int_helpers() {
+    assert_eq!(interp(HELPERS).unwrap(), HELPERS_OUT);
+}
+
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[test]
+fn list_str_and_int_helpers_natively() {
+    let out = native(HELPERS);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(stdout(&out), HELPERS_OUT);
+}

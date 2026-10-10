@@ -284,9 +284,11 @@ prop "isqrt is the floor" (n: Int) {
 ```
 List[T]:  with_capacity(n)  len()  is_empty()  push(x)  pop() -> Opt[T]  get(i) -> Opt[T]
           contains(x)  insert(i, x)  remove(i) -> T  set(i, x)  reverse()  sort()  clear()
-          map(f)  filter(f)  any(f)  all(f)  sum()  join(sep) -> Str      xs[i]
+          map(f)  filter(f)  any(f)  all(f)  count(f)  fold(init, f)  sum()  join(sep) -> Str  xs[i]
+          first() last() -> Opt[T]  reversed()  enumerate() -> List[(Int, T)]  zip(ys)  index_of(x)
+          (ordered T) min() max() -> Opt[T]  sorted()  unique()
 Str:      len()  is_empty()  contains(s)  upper()  lower()  trim()  split(sep) -> List[Str]
-          chars() -> List[Char]  parse_int() -> Opt[Int]  parse_float() -> Opt[Float]
+          chars() -> List[Char]  rev()  parse_int() -> Opt[Int]  int_or(d)  parse_float()  float_or(d)
           starts_with(s)  ends_with(s)  replace(from, to)  repeat(n)  find(s) -> Opt[Int]
 Char:     is_digit()  is_alpha()  is_space()  code() -> Int  Char.from_code(n) -> Opt[Char]
 Map[K,V]: Map.new()  len()  get(k) -> Opt[V]  contains(k)  insert(k, v) -> Opt[V]
@@ -294,7 +296,7 @@ Map[K,V]: Map.new()  len()  get(k) -> Opt[V]  contains(k)  insert(k, v) -> Opt[V
 Set[T]:   Set.new()  len()  contains(x)  insert(x) -> Bool  remove(x) -> Bool  to_list()
 Opt[T]:   unwrap()  expect(why)  unwrap_or(x)  is_some()  is_none()  ok_or(e)
 Res[T,E]: unwrap()  expect(why)  unwrap_or(x)  is_ok()  is_err()  ok() -> Opt[T]
-numbers:  x.to[T]()
+numbers:  x.to[T]()   Int: bin()  hex()  digits(base) -> Str
 ```
 
 `split("")` splits on runs of whitespace; `trim`, `upper`, `lower` act on ASCII. Slices `s[a..b]`, `xs[a..b]` count characters and elements and panic when out of bounds. `sort` orders ascending. `Map` and `Set` iterate in key order.
