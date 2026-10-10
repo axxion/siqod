@@ -13,7 +13,8 @@ const HELP: &str = "siq — Siqod toolchain
 
 USAGE:
     siq new <name>                    Create a package in a new directory
-    siq check [--json] [file.sq...]   Check files and report diagnostics
+    siq check [--json|--brief] [file.sq...]
+                                      Check files and report diagnostics (--brief: one line each)
     siq build [file.sq] [-o out] [--target windows|linux] [--check-leaks]
                                       Compile to a native executable (default: host)
     siq run [file.sq] [-- args...]    Run `main` on the interpreter
@@ -42,6 +43,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     };
     let rest = &args[1..];
+    BRIEF.store(rest.iter().take_while(|a| *a != "--").any(|a| a == "--brief"), std::sync::atomic::Ordering::Relaxed);
     match cmd.as_str() {
         "check" => check(rest),
         "build" => build(rest),
@@ -186,10 +188,17 @@ fn files(args: &[String]) -> Vec<&String> {
     args.iter().filter(|a| !a.starts_with("--")).collect()
 }
 
+/// Set by `--brief`: diagnostics as one line each.
+static BRIEF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn report(diags: &mut [Diag], file: &SourceFile) {
     diags.sort_by_key(|d| d.span.lo);
     if !diags.is_empty() {
-        eprint!("{}", diag::render_human(diags, file));
+        if BRIEF.load(std::sync::atomic::Ordering::Relaxed) {
+            eprint!("{}", diag::render_brief(diags, file));
+        } else {
+            eprint!("{}", diag::render_human(diags, file));
+        }
     }
 }
 

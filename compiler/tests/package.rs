@@ -291,3 +291,21 @@ fn a_dependency_cannot_grant_what_it_does_not_hold() {
     assert!(text(&out.stderr).contains("`greet` grants `deep` the capability `net`"), "{}", text(&out.stderr));
     let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
 }
+
+#[test]
+fn brief_diagnostics_are_one_line_each() {
+    let dir = scratch("brief");
+    let file = dir.join("a.sq");
+    std::fs::write(&file, "use std.io\n\npub fn main() !io {\n    let x: Strin = \"a\"\n    io.print(x)\n    io.prnt(\"b\")\n}\n").unwrap();
+    let out = siq(&dir, &["check", "--brief", "a.sq"]);
+    assert!(!out.status.success());
+    let lines: Vec<String> = text(&out.stderr).lines().map(str::to_string).collect();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines[0].ends_with("a.sq:4:12 E0202 unknown type `Strin`"), "{}", lines[0]);
+    // A guessed fix is marked with `?`; the edit reads `old=>new`.
+    assert!(lines[1].ends_with("a.sq:6:8 E0209 module `std.io` has no item `prnt` | fix? prnt=>print"), "{}", lines[1]);
+    // Without findings, nothing changes.
+    std::fs::write(&file, "pub fn main() {\n}\n").unwrap();
+    assert!(siq(&dir, &["check", "--brief", "a.sq"]).status.success());
+    let _ = std::fs::remove_dir_all(&dir);
+}

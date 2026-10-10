@@ -98,6 +98,33 @@ pub fn render_human(diags: &[Diag], file: &SourceFile) -> String {
     out
 }
 
+/// One line per finding: `file:line:col code message`, then ` | fix ` with each edit of
+/// the patch (`+text` inserts, `old=>new` replaces; `@line:col` when it is elsewhere,
+/// `?` before a guess). Notes are left out.
+pub fn render_brief(diags: &[Diag], file: &SourceFile) -> String {
+    let mut out = String::new();
+    for d in diags {
+        let (name, line, col) = file.locate(d.span.lo);
+        let warn = if d.severity == Severity::Warning { " (warning)" } else { "" };
+        out.push_str(&format!("{name}:{line}:{col} {}{warn} {}", d.code, d.msg.replace('\n', " ")));
+        if !d.fixes.is_empty() {
+            out.push_str(if d.guess { " | fix? " } else { " | fix " });
+            let edits: Vec<String> = d
+                .fixes
+                .iter()
+                .map(|f| {
+                    let (_, fl, fc) = file.locate(f.span.lo);
+                    let at = if (fl, fc) == (line, col) { String::new() } else { format!("@{fl}:{fc} ") };
+                    if f.span.is_empty() { format!("{at}+{}", f.with) } else { format!("{at}{}=>{}", file.slice(f.span), f.with) }
+                })
+                .collect();
+            out.push_str(&edits.join(" ; "));
+        }
+        out.push('\n');
+    }
+    out
+}
+
 pub fn render_json(diags: &[Diag], file: &SourceFile) -> String {
     let errors = diags.iter().filter(|d| d.severity == Severity::Error).count();
     let mut out = format!("{{\"file\":{},\"errors\":{errors},\"warnings\":{},\"diagnostics\":[", json::str(&file.name), diags.len() - errors);
