@@ -118,6 +118,8 @@ pub struct Checker<'a> {
     fcx: Vec<FnCtx>,
     /// Parameter modes of method callees, keyed by the callee span.
     method_modes: HashMap<(u32, u32), Vec<ParamMode>>,
+    /// Explicit generic arguments for the method being resolved: `x.to[F64]()`.
+    method_generics: Option<Vec<TyId>>,
     pending: Vec<Pending>,
     try_convs: HashMap<(u32, u32), TryConv>,
     self_modes: HashMap<(u32, u32), ParamMode>,
@@ -145,6 +147,7 @@ pub fn check(module: &Module, res: &Resolution, cx: &mut TyCtx, diags: &mut Vec<
         self_modes: HashMap::new(),
         method_targets: HashMap::new(),
         callee: None,
+        method_generics: None,
         fn_decls: module
             .items
             .iter()
@@ -1631,6 +1634,29 @@ impl<'a> Checker<'a> {
             let t = self.cx.intern(Ty::Fn { params, ret, effects: concrete_effects(&sig) });
             return self.record(base, t);
         }
+        // Explicit generic arguments of a method: `x.to[F64]()`. Naming rules
+        // tell types (`UpperCamel`) from index values (`snake_case`, literals).
+        if let ExprKind::Field { base: recv, name } = &base.kind
+            && !args.is_empty()
+            && args.iter().all(|a| expr_as_type(a).is_some() && n_of(a).starts_with(|c: char| c.is_ascii_uppercase()))
+        {
+            let tys: Vec<TyId> = args
+                .iter()
+                .map(|a| match expr_as_type(a) {
+                    Some(t) => self.lower(&t),
+                    None => {
+                        self.diags.push(Diag::error("E0108", a.span, "expected a type"));
+                        c.error
+                    }
+                })
+                .collect();
+            let _ = (recv, name);
+            self.method_generics = Some(tys);
+            self.callee = Some((base.span.lo, base.span.hi));
+            let t = self.check_expr(base, None);
+            self.method_generics = None;
+            return self.record(e, t);
+        }
         let bt = self.check_expr(base, None);
         let bt = self.shallow(bt);
         let (key, val) = match self.cx.get(bt).clone() {
@@ -2093,6 +2119,15 @@ impl<'a> Checker<'a> {
     fn lookup_method(&mut self, t: TyId, name: &str) -> Option<MethodHit> {
         let t = self.shallow(t);
         match self.cx.get(t).clone() {
+            // An unsuffixed literal finds the methods of the default numeric types.
+            Ty::Var(v) if self.kinds[v as usize] == VarKind::IntLit => {
+                let int = self.cx.common.int;
+                self.lookup_method(int, name)
+            }
+            Ty::Var(v) if self.kinds[v as usize] == VarKind::FloatLit => {
+                let float = self.cx.common.float;
+                self.lookup_method(float, name)
+            }
             Ty::Var(_) | Ty::Error | Ty::Never => None,
             Ty::Param(p) => {
                 for b in self.bounds_of(&p) {
@@ -2147,8 +2182,12 @@ impl<'a> Checker<'a> {
     /// Instantiate a resolved method as a function type (without `self`).
     fn method_type(&mut self, e: &Expr, hit: &MethodHit) -> TyId {
         let mut map = hit.map.clone();
-        for g in &hit.sig.generics {
-            let v = self.fresh();
+        let explicit = self.method_generics.take().unwrap_or_default();
+        if explicit.len() > hit.sig.generics.len() {
+            self.diags.push(Diag::error("E0300", e.span, format!("`{}` takes {} generic argument(s), found {}", hit.sig.name, hit.sig.generics.len(), explicit.len())));
+        }
+        for (i, g) in hit.sig.generics.iter().enumerate() {
+            let v = explicit.get(i).copied().unwrap_or_else(|| self.fresh());
             map.insert(g.name.clone(), v);
         }
         for g in &hit.sig.generics {

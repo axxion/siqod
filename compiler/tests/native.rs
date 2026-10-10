@@ -170,3 +170,14 @@ fn c_structs_from_windows() {
     assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), "true true true true\n");
 }
+
+/// Numeric conversions `x.to[T]()`: truncation, ranges, `U64` above 2^63.
+#[test]
+fn numeric_conversions() {
+    assert_eq!(same("conversions", "use std.io\n\npub fn main() !io {\n    let n = 7\n    let f: Float = n.to[Float]()\n    let back: I32 = (f * 2.5).to[I32]()\n    let neg: Int = (-3.9).to[Int]()\n    let small: U8 = 200.to[U8]()\n    let wide: I64 = small.to[I64]()\n    let big: U64 = 18446744073709551615\n    let huge: Float = big.to[Float]()\n    let again: U64 = (huge * 0.5).to[U64]()\n    let unsigned: U32 = (-0.5).to[U32]()\n    io.print(\"{f == 7.0} {back} {neg} {small} {wide} {huge == 18446744073709551616.0} {again} {unsigned}\")\n}\n"), "true 17 -3 200 200 true 9223372036854775808 0\n");
+    for (body, ok) in [("300.to[U8]()", false), ("(-1).to[U32]()", false), ("1e30.to[I64]()", false), ("(0.0 / 0.0).to[Int]()", false), ("255.to[U8]()", true)] {
+        let src = format!("pub fn main() {{\n    let _x = {body}\n}}\n");
+        let (code, _, err) = run("conversion_trap", Box::leak(src.into_boxed_str()));
+        assert_eq!(code == 0, ok, "{body}: {err}");
+    }
+}

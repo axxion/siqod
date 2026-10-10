@@ -278,6 +278,33 @@ impl<'p> Interp<'p> {
         }
     }
 
+    /// `x.to[T]()`: integers must fit; floats truncate toward zero and must fit.
+    fn convert(&self, v: &Val, to: TyId) -> R<Val> {
+        let shown = || self.cx.show(to);
+        Ok(match (v, self.cx.get(to)) {
+            (Val::Int(i), Ty::Float(FloatTy::F32)) => Val::Float(*i as f32 as f64),
+            (Val::Int(i), Ty::Float(_)) => Val::Float(*i as f64),
+            (Val::Float(x), Ty::Float(FloatTy::F32)) => Val::Float(*x as f32 as f64),
+            (Val::Float(x), Ty::Float(_)) => Val::Float(*x),
+            (Val::Int(i), Ty::Int(it)) => {
+                let (lo, hi) = int_bounds(*it);
+                if *i < lo || *i > hi {
+                    return trap(format!("{i} does not fit in {}", shown()));
+                }
+                Val::Int(*i)
+            }
+            (Val::Float(x), Ty::Int(it)) => {
+                let (lo, hi) = int_bounds(*it);
+                let t = x.trunc();
+                if !t.is_finite() || t < lo as f64 || t > hi as f64 {
+                    return trap(format!("{x} does not fit in {}", shown()));
+                }
+                Val::Int(t as i128)
+            }
+            _ => return trap(format!("cannot convert to {}", shown())),
+        })
+    }
+
     /// Size of a value stored through a pointer.
     fn scalar(&self, t: TyId) -> R<u32> {
         match self.cx.mem_size(t) {
@@ -670,6 +697,7 @@ impl<'p> Interp<'p> {
                 Val::Agg(Rc::new(vec![status, Val::List(Rc::new(names.unwrap_or_default()))]))
             }
             "List.with_capacity" => Val::List(Rc::new(Vec::with_capacity(int(&a[0])?.clamp(0, 1 << 20) as usize))),
+            n if n.ends_with(".to") => self.convert(&a[0], ret)?,
             "Ptr.null" => Val::Int(0),
             "Ptr.alloc" => {
                 let size = self.ptr_target(ret)?;
@@ -915,6 +943,10 @@ pub fn subst_ro(cx: &TyCtx, t: TyId, map: &std::collections::HashMap<String, TyI
         Ty::Param(n) => map.get(n).copied().unwrap_or(t),
         _ => t,
     }
+}
+
+fn int_bounds(it: IntTy) -> (i128, i128) {
+    if it.signed() { (-(1i128 << (it.bits() - 1)), (1i128 << (it.bits() - 1)) - 1) } else { (0, (1i128 << it.bits()) - 1) }
 }
 
 /// The `size` low bytes of a scalar, little-endian.

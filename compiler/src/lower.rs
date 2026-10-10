@@ -1679,6 +1679,13 @@ impl<'l, 'a> FnLower<'l, 'a> {
                 _ => {}
             }
         }
+        // A method with explicit generic arguments: `x.to[F64]()`.
+        if let ExprKind::Index { base: field, .. } = &callee.kind
+            && let ExprKind::Field { base, .. } = &field.kind
+            && let Some(target) = self.l.tr.method_targets.get(&(field.span.lo, field.span.hi)).cloned()
+        {
+            return self.method_call(field, base, target.origin, &target.name, args, t);
+        }
         if let ExprKind::Field { base, name } = &callee.kind {
             // Function of an imported standard-library module.
             if let ExprKind::Ident(_) = &base.kind

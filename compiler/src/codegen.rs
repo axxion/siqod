@@ -1209,6 +1209,7 @@ fn inst_kind(i: &Inst, f: &Func, cx: &TyCtx) -> Kind {
         Inst::Variant(_, _, xs) if !xs.is_empty() => Kind::CallInside,
         Inst::Builtin(n, args) => match n.as_str() {
             "list" | "List.with_capacity" => Kind::CallInside,
+            n if n.ends_with(".to") => Kind::Pure,
             // Reading a C struct allocates the Siqod value.
             "Ptr.read" if matches!(cx.get(f.ty(args[0])), Ty::Builtin(_, a) if cx.c_layout(a[0]).is_some()) => Kind::CallInside,
             "len" | "List.len" | "List.is_empty" | "Str.len" | "index" | "math.sqrt" | "Ptr.null" | "Ptr.from_addr" | "Ptr.addr" | "Ptr.is_null" | "Ptr.read" | "Ptr.write" | "Ptr.offset" => {
@@ -1266,6 +1267,10 @@ fn builtin_supported(name: &str, args: &[Value], f: &Func, cx: &TyCtx, ret: TyId
         "Ptr.alloc" => matches!(cx.get(ret), Ty::Builtin(crate::types::Builtin::Ptr, a) if cx.mem_size(a[0]).is_some()),
         "Ptr.offset" | "Ptr.read" | "Ptr.write" => pointee(cx, f, args, name).is_some(),
         "Ptr.free" | "Str.to_c" | "Str.from_c" => true,
+        n if n.ends_with(".to") => {
+            let numeric = |t: TyId| matches!(cx.get(t), Ty::Int(_) | Ty::Float(_));
+            ty(0).is_some_and(numeric) && numeric(ret)
+        }
         "math.sqrt" | "fs.sys_read" | "fs.sys_write" | "fs.exists" | "fs.sys_remove" | "fs.sys_create_dir" | "fs.sys_list_dir" | "env.args" | "env.sys_get" => true,
         "panic" => ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Str)),
         "eq" | "cmp" => ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Str)) && ty(1).is_some_and(|t| matches!(cx.get(t), Ty::Str)),
@@ -1616,6 +1621,111 @@ impl<'a> FnGen<'a> {
             }
         }
         self.a.call(target);
+    }
+
+    /// `x.to[T]()` between numeric types, trapping when the value does not fit.
+    fn convert(&mut self, v: Value, x: Value) {
+        let (from, to) = (self.cx.get(self.f.ty(x)).clone(), self.cx.get(self.f.ty(v)).clone());
+        const MSG: &str = "value does not fit in the target type";
+        match (from, to) {
+            (Ty::Int(src), Ty::Int(dst)) => {
+                self.load(Reg::RAX, x);
+                let (lo, hi) = int_range(dst);
+                if src.signed() {
+                    if !dst.signed() {
+                        self.a.test_rr(Size::B64, Reg::RAX, Reg::RAX);
+                        self.trap_if(Cond::S, MSG);
+                    } else if dst.bits() < src.bits() {
+                        self.a.mov_ri(SCRATCH, lo as i64);
+                        self.a.alu_rr(Alu::Cmp, Size::B64, Reg::RAX, SCRATCH);
+                        self.trap_if(Cond::L, MSG);
+                    }
+                    if hi < i64::MAX as i128 && (dst.bits() < src.bits() || !dst.signed() && dst.bits() < 64) {
+                        self.a.mov_ri(SCRATCH, hi as i64);
+                        self.a.alu_rr(Alu::Cmp, Size::B64, Reg::RAX, SCRATCH);
+                        self.trap_if(Cond::G, MSG);
+                    }
+                } else if hi < (1i128 << src.bits()) - 1 {
+                    // Unsigned source: only the upper bound can fail.
+                    self.a.mov_ri(SCRATCH, hi as i64);
+                    self.a.alu_rr(Alu::Cmp, Size::B64, Reg::RAX, SCRATCH);
+                    self.trap_if(Cond::A, MSG);
+                }
+                self.store(v, Reg::RAX);
+            }
+            (Ty::Int(src), Ty::Float(dst)) => {
+                self.load(Reg::RAX, x);
+                if src == IntTy::U64 {
+                    // Above 2^63: halve (keeping the low bit for rounding), convert, double.
+                    let (small, done) = (self.a.new_label(), self.a.new_label());
+                    self.a.test_rr(Size::B64, Reg::RAX, Reg::RAX);
+                    self.a.jcc(Cond::Ns, small);
+                    self.a.mov_rr(Size::B64, Reg::RCX, Reg::RAX);
+                    self.a.shift_ri(Shift::Shr, Size::B64, Reg::RCX, 1);
+                    self.a.alu_ri(Alu::And, Size::B64, Reg::RAX, 1);
+                    self.a.alu_rr(Alu::Or, Size::B64, Reg::RCX, Reg::RAX);
+                    self.a.cvtsi2sd(Xmm(0), Reg::RCX);
+                    self.a.sse_sd(Sse::Add, Xmm(0), Xmm(0));
+                    self.a.jmp(done);
+                    self.a.bind(small);
+                    self.a.cvtsi2sd(Xmm(0), Reg::RAX);
+                    self.a.bind(done);
+                } else {
+                    self.a.cvtsi2sd(Xmm(0), Reg::RAX);
+                }
+                if dst == crate::types::FloatTy::F32 {
+                    self.a.cvtsd2ss(Xmm(0), Xmm(0));
+                    self.a.cvtss2sd(Xmm(0), Xmm(0));
+                }
+                self.fstore(v, Xmm(0));
+            }
+            (Ty::Float(_), Ty::Float(dst)) => {
+                self.fload(Xmm(0), x);
+                if dst == crate::types::FloatTy::F32 {
+                    self.a.cvtsd2ss(Xmm(0), Xmm(0));
+                    self.a.cvtss2sd(Xmm(0), Xmm(0));
+                }
+                self.fstore(v, Xmm(0));
+            }
+            (Ty::Float(_), Ty::Int(dst)) => {
+                self.fload(Xmm(0), x);
+                let (lo, hi) = int_range(dst);
+                // Fits after truncation: lo - 1 < x < hi + 1 (NaN fails the first test).
+                let bound = |g: &mut Self, f: f64| {
+                    g.a.mov_ri(SCRATCH, f.to_bits() as i64);
+                    g.a.movq_xr(FSCRATCH, SCRATCH);
+                    g.a.ucomisd(Xmm(0), FSCRATCH);
+                };
+                if dst.bits() == 64 && dst.signed() {
+                    bound(self, lo as f64);
+                    self.trap_if(Cond::B, MSG);
+                    self.trap_if(Cond::P, MSG);
+                } else {
+                    bound(self, lo as f64 - 1.0);
+                    self.trap_if(Cond::Be, MSG);
+                }
+                bound(self, hi as f64 + 1.0);
+                self.trap_if(Cond::Ae, MSG);
+                if dst == IntTy::U64 {
+                    // At or above 2^63: convert x - 2^63, then set the top bit.
+                    let (small, done) = (self.a.new_label(), self.a.new_label());
+                    bound(self, 9_223_372_036_854_775_808.0);
+                    self.a.jcc(Cond::B, small);
+                    self.a.sse_sd(Sse::Sub, Xmm(0), FSCRATCH);
+                    self.a.cvttsd2si(Reg::RAX, Xmm(0));
+                    self.a.mov_ri(SCRATCH, i64::MIN);
+                    self.a.alu_rr(Alu::Or, Size::B64, Reg::RAX, SCRATCH);
+                    self.a.jmp(done);
+                    self.a.bind(small);
+                    self.a.cvttsd2si(Reg::RAX, Xmm(0));
+                    self.a.bind(done);
+                } else {
+                    self.a.cvttsd2si(Reg::RAX, Xmm(0));
+                }
+                self.store(v, Reg::RAX);
+            }
+            _ => unreachable!("checked by builtin_supported"),
+        }
     }
 
     /// Load a scalar of type `t` from `at`: integers into `r` (extended),
@@ -2079,6 +2189,7 @@ impl<'a> FnGen<'a> {
                 self.a.mov_ri(Reg::RAX, 0);
                 self.store(v, Reg::RAX);
             }
+            n if n.ends_with(".to") => self.convert(v, args[0]),
             "Ptr.alloc" => {
                 let size = self.elem_size(self.f.ty(v));
                 self.load(Reg::RDI, args[0]);
@@ -2233,4 +2344,9 @@ fn byte_size(n: u32) -> Size {
         4 => Size::B32,
         _ => Size::B64,
     }
+}
+
+/// Smallest and largest value of an integer type.
+fn int_range(it: IntTy) -> (i128, i128) {
+    if it.signed() { (-(1i128 << (it.bits() - 1)), (1i128 << (it.bits() - 1)) - 1) } else { (0, (1i128 << it.bits()) - 1) }
 }
