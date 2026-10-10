@@ -63,7 +63,7 @@ pub struct Native {
     /// Size of the zero-initialized writable data section.
     pub data_size: u32,
     /// Foreign functions called, as (library, name); relocation symbol
-    /// `runtime::WINDOWS_IMPORTS.len() + i` refers to entry `i`.
+    /// `import_base(target) + i` refers to entry `i`.
     pub imports: Vec<(String, String)>,
 }
 
@@ -141,6 +141,7 @@ pub fn compile(prog: &Program, cx: &mut TyCtx, target: Target, opts: crate::runt
     let mut strings = Strings::default();
     let mut heap = HeapCtx::new(&mut asm);
     heap.libs = prog.externs.clone();
+    heap.target = target;
     let mut errs = vec![];
     let mut traps = vec![];
     // Executables contain what `main` reaches; tests compile everything they can.
@@ -152,7 +153,7 @@ pub fn compile(prog: &Program, cx: &mut TyCtx, target: Target, opts: crate::runt
     let layouts = Layouts::build(prog, &needed, cx);
     for &i in &needed {
         let f = &prog.funcs[i];
-        if let Err(e) = check_supported(f, cx, rt.is_some(), target) {
+        if let Err(e) = check_supported(f, cx, rt.is_some()) {
             errs.push(format!("{}: {e}", f.name));
             continue;
         }
@@ -217,7 +218,7 @@ fn class_of(cx: &TyCtx, t: TyId) -> Option<Class> {
     })
 }
 
-fn check_supported(f: &Func, cx: &TyCtx, runtime: bool, target: Target) -> Result<(), String> {
+fn check_supported(f: &Func, cx: &TyCtx, runtime: bool) -> Result<(), String> {
     let show = |t: TyId| cx.show(t);
     if !f.mut_params.is_empty() && !runtime {
         return Err("`mut` parameters need the runtime".into());
@@ -252,10 +253,7 @@ fn check_supported(f: &Func, cx: &TyCtx, runtime: bool, target: Target) -> Resul
                 | Inst::Drop(_)
                     if runtime => {}
                 Inst::Builtin(n, args) if runtime && builtin_supported(n, args, f, cx) => {}
-                Inst::CallExtern(n, _) if target == Target::Linux => {
-                    return Err(format!("foreign call `{n}`: Linux executables are static; dynamic linking comes later"));
-                }
-                Inst::CallExtern(..) if target == Target::Windows => {}
+                Inst::CallExtern(..) if runtime => {}
                 other => return Err(format!("`{}` is not supported natively yet", inst_name(other))),
             }
         }
@@ -890,7 +888,7 @@ impl<'a> FnGen<'a> {
                     Class::Int(_) => self.store(v, Reg::RAX),
                 }
             }
-            Inst::CallExtern(name, args) => self.call_win64(v, &name, &args),
+            Inst::CallExtern(name, args) => self.call_foreign(v, &name, &args),
             Inst::Builtin(name, args) if name == "io.print" => {
                 let rt = self.rt.expect("checked by check_supported");
                 self.call_rt(rt.print, &args, None);
@@ -1226,6 +1224,15 @@ enum RtArg {
     Fn(Option<Label>),
 }
 
+/// Relocation symbol of the first foreign function: Windows imports the
+/// runtime's own kernel32 functions first.
+pub fn import_base(target: Target) -> u32 {
+    match target {
+        Target::Windows => crate::runtime::WINDOWS_IMPORTS.len() as u32,
+        _ => 0,
+    }
+}
+
 fn is_list(cx: &TyCtx, t: TyId) -> bool {
     matches!(cx.get(t), Ty::Builtin(crate::types::Builtin::List, _))
 }
@@ -1324,6 +1331,7 @@ pub struct HeapCtx {
     pub uses_sys: bool,
     /// Foreign function -> library, from the program.
     libs: HashMap<String, String>,
+    target: Target,
     /// Foreign functions called so far, as (library, name).
     imports: Vec<(String, String)>,
     drops: HashMap<TyId, Label>,
@@ -1346,6 +1354,7 @@ impl HeapCtx {
             pending_thunks: vec![],
             unit_variants: HashMap::new(),
             libs: HashMap::new(),
+            target: Target::Jit,
             imports: vec![],
         }
     }
@@ -1625,33 +1634,32 @@ impl<'a> FnGen<'a> {
         self.store(v, Reg::RAX);
     }
 
-    /// A call to a foreign function with the Windows x64 convention: the first
-    /// four arguments in rcx/rdx/r8/r9 or xmm0-3 by position, the rest on the
-    /// stack above 32 bytes of shadow space, rsp 16-byte aligned. The callee
-    /// preserves every register System V code expects preserved.
-    fn call_win64(&mut self, v: Value, name: &str, args: &[Value]) {
-        const REGS: [Reg; 4] = [Reg::RCX, Reg::RDX, Reg::R8, Reg::R9];
+    /// A call to a foreign function through its import slot, with the C
+    /// convention of the target. The callee preserves every register that
+    /// System V code expects preserved.
+    fn call_foreign(&mut self, v: Value, name: &str, args: &[Value]) {
         let lib = self.heap.libs.get(name).cloned().unwrap_or_else(|| "c".into());
-        let sym = match self.heap.imports.iter().position(|(_, n)| n == name) {
+        let index = match self.heap.imports.iter().position(|(_, n)| n == name) {
             Some(i) => i,
             None => {
                 self.heap.imports.push((lib, name.to_string()));
                 self.heap.imports.len() - 1
             }
         };
-        let stack = args.len().saturating_sub(4) as i32;
-        let frame = (32 + 8 * stack + 15) & !15;
-        self.a.alu_ri(Alu::Sub, Size::B64, Reg::RSP, frame);
-        for (i, a) in args.iter().enumerate().skip(4) {
-            let at = Mem::base(Reg::RSP, 32 + 8 * (i as i32 - 4));
-            if self.class(*a) == Class::Float {
-                self.fload(FSCRATCH, *a);
-                self.a.movsd_store(at, FSCRATCH);
-            } else {
-                self.load(SCRATCH, *a);
-                self.a.store(Size::B64, at, SCRATCH);
-            }
+        let slot = Mem::Sym(import_base(self.heap.target) + index as u32);
+        match self.heap.target {
+            Target::Windows => self.call_win64(slot, args),
+            _ => self.call_sysv(slot, args),
         }
+        self.foreign_result(v);
+    }
+
+    /// Windows x64: the first four arguments in rcx/rdx/r8/r9 or xmm0-3 by
+    /// position, the rest on the stack above 32 bytes of shadow space.
+    fn call_win64(&mut self, slot: Mem, args: &[Value]) {
+        const REGS: [Reg; 4] = [Reg::RCX, Reg::RDX, Reg::R8, Reg::R9];
+        let stack: Vec<Value> = args.iter().skip(4).copied().collect();
+        let frame = self.push_stack_args(32, &stack);
         let moves = args
             .iter()
             .take(4)
@@ -1662,8 +1670,59 @@ impl<'a> FnGen<'a> {
             })
             .collect();
         self.parallel_move(moves);
-        self.a.call_m(Mem::Sym((crate::runtime::WINDOWS_IMPORTS.len() + sym) as u32));
+        self.a.call_m(slot);
         self.a.alu_ri(Alu::Add, Size::B64, Reg::RSP, frame);
+    }
+
+    /// System V: six integer and eight float registers, then the stack; `al`
+    /// holds the number of vector registers used, for variadic callees.
+    fn call_sysv(&mut self, slot: Mem, args: &[Value]) {
+        let (mut ni, mut nf) = (0, 0);
+        let (mut moves, mut stack) = (vec![], vec![]);
+        for a in args {
+            let fl = self.class(*a) == Class::Float;
+            let dst = if fl && nf < 8 {
+                nf += 1;
+                Loc::Xmm(Xmm(nf as u8 - 1))
+            } else if !fl && ni < 6 {
+                ni += 1;
+                Loc::Reg(INT_ARGS[ni - 1])
+            } else {
+                stack.push(*a);
+                continue;
+            };
+            moves.push((dst, self.loc[a.0 as usize], fl));
+        }
+        let frame = self.push_stack_args(0, &stack);
+        self.parallel_move(moves);
+        self.a.mov_ri(Reg::RAX, nf as i64);
+        self.a.call_m(slot);
+        if frame > 0 {
+            self.a.alu_ri(Alu::Add, Size::B64, Reg::RSP, frame);
+        }
+    }
+
+    /// Reserve an aligned area of `reserved` bytes plus `stack` arguments and
+    /// store the arguments above the reserved part. Returns the area's size.
+    fn push_stack_args(&mut self, reserved: i32, stack: &[Value]) -> i32 {
+        let frame = (reserved + 8 * stack.len() as i32 + 15) & !15;
+        if frame > 0 {
+            self.a.alu_ri(Alu::Sub, Size::B64, Reg::RSP, frame);
+        }
+        for (i, a) in stack.iter().enumerate() {
+            let at = Mem::base(Reg::RSP, reserved + 8 * i as i32);
+            if self.class(*a) == Class::Float {
+                self.fload(FSCRATCH, *a);
+                self.a.movsd_store(at, FSCRATCH);
+            } else {
+                self.load(SCRATCH, *a);
+                self.a.store(Size::B64, at, SCRATCH);
+            }
+        }
+        frame
+    }
+
+    fn foreign_result(&mut self, v: Value) {
         // C leaves the bits above a narrow result undefined.
         match self.cx.get(self.f.ty(v)).clone() {
             Ty::Float(_) => self.fstore(v, Xmm(0)),

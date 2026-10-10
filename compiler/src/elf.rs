@@ -1,10 +1,11 @@
 //! ELF64 (Linux x86-64) executable writer.
 //!
-//! A static, position-independent executable (`ET_DYN` without an
-//! interpreter): a read+execute `PT_LOAD` segment covering headers, code and
+//! Programs without foreign calls become static, position-independent
+//! executables (`ET_DYN` without an interpreter): a read+execute `PT_LOAD` segment covering headers, code and
 //! read-only data, a read+write zero-filled segment for runtime state, and
 //! `PT_GNU_STACK` for a non-executable stack. The kernel loads it at a random
 //! base; all addressing is RIP-relative and resolved here at link time.
+//! Programs calling C are linked dynamically (`link_dynamic`).
 
 const HEADER: usize = 64;
 const PHDR: usize = 56;
@@ -64,11 +65,191 @@ pub fn link(code: &[u8], entry: usize, relocs: &[crate::x64::Reloc], data_size: 
     Ok(o)
 }
 
-/// Compile a program into a Linux executable.
+/// Compile a program into a Linux executable: static unless it calls foreign functions.
 pub fn build_elf(prog: &crate::sir::Program, cx: &mut crate::tyctx::TyCtx, opts: crate::runtime::RuntimeOptions) -> Result<Vec<u8>, Vec<String>> {
     let native = crate::codegen::compile(prog, cx, crate::codegen::Target::Linux, opts)?;
     let entry = native.asm.label_pos(native.entry.expect("linux target has an entry")).unwrap();
-    link(&native.asm.code, entry, &native.asm.relocs, native.data_size).map_err(|e| vec![e])
+    if native.imports.is_empty() {
+        link(&native.asm.code, entry, &native.asm.relocs, native.data_size).map_err(|e| vec![e])
+    } else {
+        link_dynamic(&native.asm.code, entry, &native.asm.relocs, native.data_size, &native.imports).map_err(|e| vec![e])
+    }
+}
+
+/// The dynamic loader of x86-64 Linux.
+pub const INTERPRETER: &str = "/lib64/ld-linux-x86-64.so.2";
+
+/// Shared objects providing a library: `c` is the C runtime, including its math part.
+fn shared_objects(lib: &str) -> Vec<String> {
+    match lib {
+        "c" => vec!["libc.so.6".into(), "libm.so.6".into()],
+        "m" => vec!["libm.so.6".into()],
+        l if l.contains(".so") => vec![l.to_string()],
+        l => vec![format!("lib{l}.so")],
+    }
+}
+
+fn put16(o: &mut Vec<u8>, v: u16) {
+    o.extend_from_slice(&v.to_le_bytes());
+}
+
+fn put32(o: &mut Vec<u8>, v: u32) {
+    o.extend_from_slice(&v.to_le_bytes());
+}
+
+fn put64(o: &mut Vec<u8>, v: u64) {
+    o.extend_from_slice(&v.to_le_bytes());
+}
+
+/// Link into a dynamically linked, position-independent executable.
+///
+/// One read+execute segment holds the headers, the interpreter path, the
+/// symbol, string, hash and relocation tables, and the code. One read+write
+/// segment holds the dynamic section, the global offset table (one slot per
+/// foreign function, filled by the loader before the entry point runs, as
+/// `DF_BIND_NOW` asks) and the zero-filled runtime state. Code reaches a
+/// foreign function with `call [rip + slot]`.
+pub fn link_dynamic(code: &[u8], entry: usize, relocs: &[crate::x64::Reloc], data_size: u32, imports: &[(String, String)]) -> Result<Vec<u8>, String> {
+    const PHNUM: usize = 6;
+    let n = imports.len();
+    // String table: needed objects, then symbol names.
+    let mut dynstr = vec![0u8];
+    let mut add_str = |s: &str| {
+        let at = dynstr.len() as u32;
+        dynstr.extend_from_slice(s.as_bytes());
+        dynstr.push(0);
+        at
+    };
+    let mut needed: Vec<String> = vec![];
+    for (lib, _) in imports {
+        for so in shared_objects(lib) {
+            if !needed.contains(&so) {
+                needed.push(so);
+            }
+        }
+    }
+    let needed_at: Vec<u32> = needed.iter().map(|s| add_str(s)).collect();
+    let names_at: Vec<u32> = imports.iter().map(|(_, f)| add_str(f)).collect();
+
+    // Read+execute segment layout (file offsets equal addresses).
+    let interp_off = HEADER + PHNUM * PHDR;
+    let dynsym_off = (interp_off + INTERPRETER.len() + 1).next_multiple_of(8);
+    let dynstr_off = dynsym_off + 24 * (n + 1);
+    let hash_off = (dynstr_off + dynstr.len()).next_multiple_of(8);
+    let rela_off = (hash_off + 4 * (3 + n + 1)).next_multiple_of(8);
+    let code_off = (rela_off + 24 * n).next_multiple_of(16);
+    let rx_end = code_off + code.len();
+    // Read+write segment: starts on a page, in the file and in memory.
+    let rw_off = rx_end.next_multiple_of(0x1000);
+    let dynamic_size = 16 * (needed.len() + 13);
+    let got = rw_off + dynamic_size;
+    let data = (got + 8 * n).next_multiple_of(16);
+    let rw_filesz = got + 8 * n - rw_off;
+    let rw_memsz = data + data_size.max(8) as usize - rw_off;
+
+    let mut code = code.to_vec();
+    for r in relocs {
+        let target = if r.sym >= crate::x64::DATA_SYM && r.sym - crate::x64::DATA_SYM < data_size.max(8) {
+            data + (r.sym - crate::x64::DATA_SYM) as usize
+        } else if (r.sym as usize) < n {
+            got + 8 * r.sym as usize
+        } else {
+            return Err(format!("unsupported relocation to symbol {}", r.sym));
+        };
+        if r.kind != crate::x64::RelocKind::Rel32 {
+            return Err("only RIP-relative relocations are supported".into());
+        }
+        let p = (code_off + r.offset) as i64;
+        let v = i32::try_from(target as i64 + r.addend - p).map_err(|_| "relocation out of range")?;
+        code[r.offset..r.offset + 4].copy_from_slice(&v.to_le_bytes());
+    }
+
+    let mut o: Vec<u8> = Vec::with_capacity(rw_off + rw_filesz);
+    o.extend_from_slice(&[0x7F, b'E', b'L', b'F', 2, 1, 1, 0]);
+    o.resize(16, 0);
+    put16(&mut o, 3); // ET_DYN
+    put16(&mut o, 62); // EM_X86_64
+    put32(&mut o, 1);
+    put64(&mut o, (code_off + entry) as u64);
+    put64(&mut o, HEADER as u64);
+    put64(&mut o, 0);
+    put32(&mut o, 0);
+    put16(&mut o, HEADER as u16);
+    put16(&mut o, PHDR as u16);
+    put16(&mut o, PHNUM as u16);
+    put16(&mut o, 64);
+    put16(&mut o, 0);
+    put16(&mut o, 0);
+    let phdr = |o: &mut Vec<u8>, kind: u32, flags: u32, off: usize, filesz: usize, memsz: usize, align: u64| {
+        put32(o, kind);
+        put32(o, flags);
+        for _ in 0..3 {
+            put64(o, off as u64); // offset, vaddr, paddr
+        }
+        put64(o, filesz as u64);
+        put64(o, memsz as u64);
+        put64(o, align);
+    };
+    let interp_len = INTERPRETER.len() + 1;
+    phdr(&mut o, 6, 4, HEADER, PHNUM * PHDR, PHNUM * PHDR, 8); // PT_PHDR
+    phdr(&mut o, 3, 4, interp_off, interp_len, interp_len, 1); // PT_INTERP
+    phdr(&mut o, 1, 5, 0, rx_end, rx_end, 0x1000); // PT_LOAD r-x
+    phdr(&mut o, 1, 6, rw_off, rw_filesz, rw_memsz, 0x1000); // PT_LOAD rw-
+    phdr(&mut o, 2, 6, rw_off, dynamic_size, dynamic_size, 8); // PT_DYNAMIC
+    phdr(&mut o, 0x6474_E551, 6, 0, 0, 0, 16); // PT_GNU_STACK
+    o.extend_from_slice(INTERPRETER.as_bytes());
+    o.push(0);
+    // Symbols: the null symbol, then one undefined global function per import.
+    o.resize(dynsym_off + 24, 0);
+    for at in &names_at {
+        put32(&mut o, *at);
+        o.push(0x12); // STB_GLOBAL, STT_FUNC
+        o.push(0);
+        put16(&mut o, 0); // SHN_UNDEF
+        put64(&mut o, 0);
+        put64(&mut o, 0);
+    }
+    o.extend_from_slice(&dynstr);
+    // Hash table with one bucket: nothing is looked up in the executable.
+    o.resize(hash_off, 0);
+    put32(&mut o, 1);
+    put32(&mut o, n as u32 + 1);
+    for _ in 0..n + 2 {
+        put32(&mut o, 0);
+    }
+    // One R_X86_64_GLOB_DAT per slot.
+    o.resize(rela_off, 0);
+    for i in 0..n {
+        put64(&mut o, (got + 8 * i) as u64);
+        put64(&mut o, ((i as u64 + 1) << 32) | 6);
+        put64(&mut o, 0);
+    }
+    o.resize(code_off, 0);
+    o.extend_from_slice(&code);
+    // Dynamic section, then the zeroed GOT.
+    o.resize(rw_off, 0);
+    let mut dt = |tag: u64, val: u64| {
+        put64(&mut o, tag);
+        put64(&mut o, val);
+    };
+    for at in &needed_at {
+        dt(1, *at as u64); // DT_NEEDED
+    }
+    dt(4, hash_off as u64); // DT_HASH
+    dt(5, dynstr_off as u64); // DT_STRTAB
+    dt(6, dynsym_off as u64); // DT_SYMTAB
+    dt(10, dynstr.len() as u64); // DT_STRSZ
+    dt(11, 24); // DT_SYMENT
+    dt(7, rela_off as u64); // DT_RELA
+    dt(8, 24 * n as u64); // DT_RELASZ
+    dt(9, 24); // DT_RELAENT
+    dt(30, 8); // DT_FLAGS: DF_BIND_NOW
+    dt(0x6fff_fffb, 0x0800_0001); // DT_FLAGS_1: DF_1_NOW | DF_1_PIE
+    dt(21, 0); // DT_DEBUG
+    dt(0, 0); // DT_NULL
+    debug_assert_eq!(o.len(), rw_off + dynamic_size - 16);
+    o.resize(rw_off + rw_filesz, 0);
+    Ok(o)
 }
 
 #[cfg(test)]
@@ -103,5 +284,43 @@ mod tests {
         assert_eq!(&b[entry + 7..entry + 11], &[0x48, 0x83, 0xE4, 0xF0]);
         // The string literal is present as a static object.
         assert!(b.windows(2).any(|w| w == b"hi"));
+    }
+
+    /// The dynamic executable as the loader reads it: program headers, the
+    /// interpreter, needed objects, symbols, and one relocation per GOT slot.
+    #[test]
+    fn dynamic_executables_describe_their_imports() {
+        let src = "@link(\"m\")\nextern \"c\" {\n    fn cbrt(x: Float) -> Float\n}\nextern \"c\" {\n    fn labs(x: I64) -> I64\n}\npub fn main() !ffi !unsafe {\n    unsafe {\n        let _a = labs(-1)\n        let _b = cbrt(8.0)\n    }\n}\n";
+        let file = crate::source::SourceFile::new("t.sq", src);
+        let mut d = vec![];
+        let (prog, mut cx) = crate::driver::build(&file, &mut d, crate::lower::Options::default()).unwrap();
+        let b = build_elf(&prog, &mut cx, Default::default()).unwrap();
+        let u32_at = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+        let phnum = u16_at(&b, 56) as usize;
+        let ph = |kind: u32| (0..phnum).map(|i| 64 + 56 * i).find(|&o| u32_at(o) == kind).map(|o| (u64_at(&b, o + 8) as usize, u64_at(&b, o + 32) as usize));
+        // PT_PHDR comes first and covers the headers.
+        assert_eq!(u32_at(64), 6);
+        let (interp, len) = ph(3).unwrap();
+        assert_eq!(&b[interp..interp + len], b"/lib64/ld-linux-x86-64.so.2\0");
+        let (dynamic, size) = ph(2).unwrap();
+        let entries: Vec<(u64, u64)> = (0..size / 16).map(|i| (u64_at(&b, dynamic + 16 * i), u64_at(&b, dynamic + 16 * i + 8))).collect();
+        let get = |tag: u64| entries.iter().find(|e| e.0 == tag).map(|e| e.1 as usize).unwrap();
+        let cstr = |o: usize| std::str::from_utf8(&b[o..o + b[o..].iter().position(|&c| c == 0).unwrap()]).unwrap().to_string();
+        let strtab = get(5);
+        let needed: Vec<String> = entries.iter().filter(|e| e.0 == 1).map(|e| cstr(strtab + e.1 as usize)).collect();
+        assert_eq!(needed, ["libc.so.6", "libm.so.6"]);
+        // Each relocation is a GLOB_DAT naming an undefined function symbol.
+        let (rela, relasz, symtab) = (get(7), get(8), get(6));
+        let mut names = vec![];
+        for i in 0..relasz / 24 {
+            let info = u64_at(&b, rela + 24 * i + 8);
+            assert_eq!(info & 0xFFFF_FFFF, 6);
+            let sym = symtab + 24 * (info >> 32) as usize;
+            assert_eq!(b[sym + 4], 0x12);
+            names.push(cstr(strtab + u32_at(sym) as usize));
+        }
+        names.sort();
+        assert_eq!(names, ["cbrt", "labs"]);
+        assert_eq!(get(30), 8, "DF_BIND_NOW");
     }
 }
