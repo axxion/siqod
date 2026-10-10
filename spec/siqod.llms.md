@@ -20,7 +20,7 @@ pub fn main() !io !env {
 ```
 
 - A file is a module. `pub fn main()` is the entry point. `siq run file.sq -- args`, `siq build file.sq`.
-- `use std.<module>` imports a library module; members are reached as `module.name`.
+- `use std.<module>` imports a library module; members are reached as `module.name`. In a package, `use pkg.net.http` imports `src/net/http.sq`; only its `pub` items are visible.
 - No semicolons: a newline ends a statement. Braces delimit blocks. Indent with four spaces.
 - Comments: `//` and `///` (documentation, before items). No block comments.
 - A line continues when it ends with an operator, `,`, `=`, `->` or `=>`, or when the next line starts with `.`.

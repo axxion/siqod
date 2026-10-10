@@ -702,7 +702,7 @@ impl Project {
 
     /// Whether `name` is a module imported by the user file (possibly under an alias).
     pub fn is_module(&self, name: &str) -> Option<String> {
-        crate::stdlib::module_of(self.module(), name).map(str::to_string)
+        crate::stdlib::module_of(self.module(), name)
     }
 }
 

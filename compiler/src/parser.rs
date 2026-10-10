@@ -8,7 +8,7 @@ use crate::source::{SourceFile, Span};
 use crate::token::{StrPiece, Tok, Token};
 
 pub fn parse(file: &SourceFile, diags: &mut Vec<Diag>) -> Module {
-    parse_range(file, 0, file.text.len(), diags)
+    parse_range(file, 0, file.root_len(), diags)
 }
 
 /// Parse `file.text[lo..hi]` as a module; spans stay relative to the whole text.

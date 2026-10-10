@@ -664,7 +664,7 @@ impl<'a> Collector<'a> {
                 continue;
             };
             // The standard library extends the built-in types.
-            let from_std = self.module.items[im.item as usize].origin.is_some();
+            let from_std = self.module.items[im.item as usize].from_std();
             let local_type = from_std || matches!(head, Head::Adt(id) if self.cx.adt(id).item.is_some());
             let fns: Vec<&ast::FnDecl> = ast_impl
                 .items
@@ -936,8 +936,8 @@ impl<'a> Collector<'a> {
                 // `module.Type`: standard-library items carry their qualified name.
                 let joined;
                 let name = if path.len() > 1 {
-                    let first = crate::stdlib::module_of(self.module, &path[0].name).unwrap_or(&path[0].name);
-                    joined = std::iter::once(first).chain(path[1..].iter().map(|p| p.name.as_str())).collect::<Vec<_>>().join(".");
+                    let first = crate::stdlib::module_of(self.module, &path[0].name).unwrap_or_else(|| path[0].name.clone());
+                    joined = std::iter::once(first.as_str()).chain(path[1..].iter().map(|p| p.name.as_str())).collect::<Vec<_>>().join(".");
                     if !self.cx.adt_by_name.contains_key(&joined) && !self.cx.aliases.contains_key(&joined) {
                         // Another module: resolved once multi-module builds exist.
                         return self.cx.common.error;

@@ -10,8 +10,19 @@ use crate::tyctx::TyCtx;
 /// state needed for code generation when there are no errors.
 pub fn check(file: &SourceFile, diags: &mut Vec<Diag>) -> Option<Checked> {
     let mut module = crate::parser::parse(file, diags);
+    // The other files of a package program: each module's items get their qualified names.
+    for part in file.parts().iter().skip(1) {
+        let mut m = crate::parser::parse_range(file, part.lo as usize, part.hi as usize, diags);
+        if let Some(id) = &part.module {
+            crate::qualify::qualify(&mut m.items, id, diags);
+        }
+        module.items.extend(m.items);
+    }
     if diag::has_syntax_errors(diags) {
         return None;
+    }
+    if let Some(package) = &file.package {
+        crate::qualify::wire_imports(&mut module, package, diags);
     }
     let user_len = file.text.len() as u32;
     let combined = crate::stdlib::link(file, &mut module);

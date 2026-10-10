@@ -148,7 +148,25 @@ fn new_cmd(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// The package a source file belongs to: the one whose `src` directory holds it.
+fn package_of(path: &str) -> Option<siqod::manifest::Package> {
+    let abs = std::fs::canonicalize(path).ok()?;
+    let package = siqod::manifest::Package::find(abs.parent()?).ok()??;
+    let src = std::fs::canonicalize(package.root.join("src")).ok()?;
+    abs.starts_with(src).then_some(package)
+}
+
+/// A file as a program: its package modules come with it. Formatting and fixing
+/// work on one file at a time and use `load_plain`.
 fn load(path: &str) -> Result<SourceFile, ExitCode> {
+    let plain = load_plain(path)?;
+    match package_of(path) {
+        Some(package) => Ok(siqod::program::load(&package, &plain.name, &plain.text)),
+        None => Ok(plain),
+    }
+}
+
+fn load_plain(path: &str) -> Result<SourceFile, ExitCode> {
     match std::fs::read_to_string(path) {
         Ok(text) => Ok(SourceFile::new(path.replace('\\', "/"), text)),
         Err(e) => {
@@ -378,7 +396,7 @@ fn fmt_cmd(args: &[String]) -> ExitCode {
     };
     let mut status = ExitCode::SUCCESS;
     for path in &paths {
-        let file = match load(&path) {
+        let file = match load_plain(path) {
             Ok(f) => f,
             Err(c) => return c,
         };
@@ -412,7 +430,7 @@ fn fix_cmd(args: &[String]) -> ExitCode {
     };
     let mut status = ExitCode::SUCCESS;
     for path in &paths {
-        let file = match load(&path) {
+        let file = match load_plain(path) {
             Ok(f) => f,
             Err(c) => return c,
         };

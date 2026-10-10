@@ -322,6 +322,7 @@ A function's signature states everything it can do. Effects double as capabiliti
 ## 8. Modules and packages
 
 - One file is one module; a directory is a namespace. `use std.fs`, `use pkg.net.http as h`.
+- A module's items are named `<package>.<path>.<name>` after loading; `use pkg.x.y` imports `src/x/y.sq`, reached through its alias (`y.f()`, `y.Shape.Rect { .. }`). Only `pub` items are reachable (E0211).
 - No import cycles. No glob imports: the origin of every name is visible.
 - Visibility: module-private by default, `pub`, and `pub(pkg)`.
 

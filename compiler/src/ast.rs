@@ -39,6 +39,11 @@ pub struct Item {
 }
 
 impl Item {
+    /// Whether the item belongs to the standard library (its module id has no dot).
+    pub fn from_std(&self) -> bool {
+        self.origin.as_deref().is_some_and(|o| !o.contains('.'))
+    }
+
     pub fn has_attr(&self, name: &str) -> bool {
         self.attrs.iter().any(|a| a.name.name == name)
     }

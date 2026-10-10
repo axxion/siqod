@@ -74,17 +74,17 @@ pub fn has_errors(diags: &[Diag]) -> bool {
 pub fn render_human(diags: &[Diag], file: &SourceFile) -> String {
     let mut out = String::new();
     for d in diags {
-        let (line, col) = file.line_col(d.span.lo);
+        let (name, line, col) = file.locate(d.span.lo);
         let sev = match d.severity {
             Severity::Error => "error",
             Severity::Warning => "warning",
         };
-        out.push_str(&format!("{sev}[{}]: {}\n  --> {}:{line}:{col}\n", d.code, d.msg, file.name));
-        let text = file.line_text(line);
+        out.push_str(&format!("{sev}[{}]: {}\n  --> {name}:{line}:{col}\n", d.code, d.msg));
+        let text = file.line_text_at(d.span.lo);
         let width = file.slice(d.span).chars().take_while(|&c| c != '\n').count().max(1);
         out.push_str(&format!("   | {text}\n   | {}{}\n", " ".repeat(col as usize - 1), "^".repeat(width)));
         for f in &d.fixes {
-            let (fl, fc) = file.line_col(f.span.lo);
+            let (fl, fc) = { let (_, l, c) = file.locate(f.span.lo); (l, c) };
             if f.span.is_empty() {
                 out.push_str(&format!("   = fix: insert `{}` at {fl}:{fc}\n", f.with));
             } else {
@@ -105,13 +105,14 @@ pub fn render_json(diags: &[Diag], file: &SourceFile) -> String {
         if i > 0 {
             out.push(',');
         }
-        let (line, col) = file.line_col(d.span.lo);
-        let (eline, ecol) = file.line_col(d.span.hi);
+        let (name, line, col) = file.locate(d.span.lo);
+        let (_, eline, ecol) = file.locate(d.span.hi.max(d.span.lo));
         let sev = if d.severity == Severity::Error { "error" } else { "warning" };
         out.push_str(&format!(
-            "{{\"code\":\"{}\",\"severity\":\"{sev}\",\"msg\":{},\"at\":{{\"line\":{line},\"col\":{col},\"end_line\":{eline},\"end_col\":{ecol},\"offset\":{},\"len\":{}}},\"fix\":[",
+            "{{\"code\":\"{}\",\"severity\":\"{sev}\",\"msg\":{},\"at\":{{\"file\":{},\"line\":{line},\"col\":{col},\"end_line\":{eline},\"end_col\":{ecol},\"offset\":{},\"len\":{}}},\"fix\":[",
             d.code,
             json::str(&d.msg),
+            json::str(name),
             d.span.lo,
             d.span.len()
         ));
@@ -119,7 +120,7 @@ pub fn render_json(diags: &[Diag], file: &SourceFile) -> String {
             if j > 0 {
                 out.push(',');
             }
-            let (fl, fc) = file.line_col(f.span.lo);
+            let (fl, fc) = { let (_, l, c) = file.locate(f.span.lo); (l, c) };
             out.push_str(&format!(
                 "{{\"line\":{fl},\"col\":{fc},\"offset\":{},\"len\":{},\"with\":{}}}",
                 f.span.lo,
@@ -170,7 +171,10 @@ pub const CODES: &[(&str, &str)] = &[
     ("E0206", "`break` or `continue` outside of a loop (closures are a loop boundary)."),
     ("E0207", "Unknown attribute. Known: @derive @layout @packed @align @inline @cold @no_mangle @section @interrupt @export @test_only."),
     ("E0208", "Every alternative of an or-pattern `a | b` must bind exactly the same names."),
-    ("E0209", "The imported standard-library module has no item of that name."),
+    ("E0209", "The imported module has no item of that name."),
+    ("E0211", "An item is private to its module. Mark it `pub` to use it from another module."),
+    ("E0212", "A `use pkg.x.y` names no module of the package: the file `src/x/y.sq` does not exist."),
+    ("E0213", "Modules import each other in a cycle. Move the shared items into a module both can import."),
     ("E0210", "Naming convention violated. Types, traits, variants, type parameters: PascalCase. Functions, variables, fields, modules: snake_case. Constants: SCREAMING_CASE."),
     ("E0300", "Wrong number of generic arguments for a type (e.g. `List[Int, Int]`, or `Opt` without `[T]`)."),
     ("E0301", "A trait was used as a type. Use a generic parameter `[T: Trait]` (static dispatch) or `dyn Trait` (dynamic dispatch)."),

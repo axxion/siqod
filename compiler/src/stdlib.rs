@@ -88,13 +88,21 @@ pub fn link(file: &SourceFile, module: &mut Module) -> SourceFile {
     combined
 }
 
-/// The library module that `name` stands for in a `module.Item` path of
-/// user code (`fs`, or an alias from `use std.fs as files`).
-pub fn module_of<'m>(module: &'m Module, name: &str) -> Option<&'m str> {
+/// The module an import names: a library module (`use std.fs`) or a module of
+/// the package (`use pkg.net.http`, written with the package name by then).
+pub fn use_module(module: &Module, u: &crate::ast::UseDecl) -> Option<String> {
+    if u.path.len() == 2 && u.path[0].name == "std" {
+        return source(&u.path[1].name).map(|_| u.path[1].name.clone());
+    }
+    let id = u.path.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(".");
+    module.items.iter().any(|i| i.origin.as_deref() == Some(id.as_str())).then_some(id)
+}
+
+/// The module that `name` stands for in a `name.item` path: a module imported
+/// anywhere in the program, under its own name or an alias.
+pub fn module_of(module: &Module, name: &str) -> Option<String> {
     module.items.iter().find_map(|item| match &item.kind {
-        ItemKind::Use(u) if item.origin.is_none() && u.path.len() == 2 && u.path[0].name == "std" && u.alias.as_ref().unwrap_or(&u.path[1]).name == name => {
-            source(&u.path[1].name).map(|_| u.path[1].name.as_str())
-        }
+        ItemKind::Use(u) if u.alias.as_ref().or(u.path.last()).is_some_and(|a| a.name == name) => use_module(module, u),
         _ => None,
     })
 }

@@ -114,7 +114,7 @@ impl<'a> Walker<'a> {
             && let ItemKind::Use(u) = &self.module.items[i as usize].kind
         {
             // Shipped library modules declare their effects in their signatures.
-            if u.path.len() == 2 && crate::stdlib::source(&u.path[1].name).is_some() {
+            if u.path.first().is_none_or(|p| p.name != "std") || u.path.len() == 2 && crate::stdlib::source(&u.path[1].name).is_some() {
                 return;
             }
             for seg in &u.path {

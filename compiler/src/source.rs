@@ -26,10 +26,26 @@ impl Span {
     }
 }
 
+/// One file within a `SourceFile`: its name, byte range, and module id.
+#[derive(Clone, Debug)]
+pub struct Part {
+    pub name: String,
+    pub lo: u32,
+    pub hi: u32,
+    /// For a package module, its id (`pkg.net.http`); `None` for the root.
+    pub module: Option<String>,
+}
+
+/// Source text. A package program joins its files into one text, each file a
+/// `Part`, so spans stay plain byte ranges and lines are counted per file.
 pub struct SourceFile {
     pub name: String,
+    /// All the text: the root file, then any package modules.
     pub text: String,
     line_starts: Vec<u32>,
+    parts: Vec<Part>,
+    /// The package name, for programs made of several files.
+    pub package: Option<String>,
 }
 
 impl SourceFile {
@@ -41,7 +57,54 @@ impl SourceFile {
                 line_starts.push(i as u32 + 1);
             }
         }
-        SourceFile { name: name.into(), text, line_starts }
+        let name = name.into();
+        let parts = vec![Part { name: name.clone(), lo: 0, hi: text.len() as u32, module: None }];
+        SourceFile { name, text, line_starts, parts, package: None }
+    }
+
+    /// A program of several files: the root first, then modules as `(file name, module id, text)`.
+    pub fn program(package: &str, root_name: impl Into<String>, root: &str, modules: Vec<(String, String, String)>) -> SourceFile {
+        let mut text = root.to_string();
+        let root_name = root_name.into();
+        let mut parts = vec![Part { name: root_name.clone(), lo: 0, hi: text.len() as u32, module: None }];
+        for (name, module, body) in modules {
+            text.push('\n');
+            let lo = text.len() as u32;
+            text.push_str(&body);
+            parts.push(Part { name, lo, hi: text.len() as u32, module: Some(module) });
+        }
+        let mut file = SourceFile::new(root_name, text);
+        file.parts = parts;
+        file.package = Some(package.to_string());
+        file
+    }
+
+    /// The files this text is made of.
+    pub fn parts(&self) -> &[Part] {
+        &self.parts
+    }
+
+    /// Length of the root file's text.
+    pub fn root_len(&self) -> usize {
+        self.parts[0].hi as usize
+    }
+
+    /// The part holding byte `pos` (the last one for positions beyond the text).
+    pub fn part_at(&self, pos: u32) -> &Part {
+        self.parts.iter().rev().find(|p| p.lo <= pos).unwrap_or(&self.parts[0])
+    }
+
+    /// File name and 1-based line and column of `pos`, counted within its file.
+    pub fn locate(&self, pos: u32) -> (&str, u32, u32) {
+        let part = self.part_at(pos);
+        let (line, col) = self.line_col(pos);
+        let (first, _) = self.line_col(part.lo);
+        (&part.name, line - first + 1, col)
+    }
+
+    /// Text of the line holding `pos`, without its line break.
+    pub fn line_text_at(&self, pos: u32) -> &str {
+        self.line_text(self.line_col(pos).0)
     }
 
     /// 1-based (line, column). Column counts Unicode scalar values.

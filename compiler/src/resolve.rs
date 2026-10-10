@@ -177,6 +177,12 @@ struct Resolver<'a> {
     std_scope: HashMap<String, Def>,
     /// Resolving library code: its names are qualified and its style is trusted.
     in_std: bool,
+    /// Module ids present in the program.
+    known_modules: std::collections::HashSet<String>,
+    /// Visibility and module of each item, by index.
+    item_info: Vec<(Vis, Option<String>)>,
+    /// The module of the item being resolved.
+    current_origin: Option<String>,
 }
 
 pub fn resolve(module: &Module, diags: &mut Vec<Diag>) -> Resolution {
@@ -192,6 +198,9 @@ pub fn resolve(module: &Module, diags: &mut Vec<Diag>) -> Resolution {
         std_imports: HashMap::new(),
         std_scope: HashMap::new(),
         in_std: false,
+        known_modules: module.items.iter().filter_map(|i| i.origin.clone()).collect(),
+        item_info: module.items.iter().map(|i| (i.vis, i.origin.clone())).collect(),
+        current_origin: None,
     };
     r.collect(module);
     for item in &module.items {
@@ -206,20 +215,23 @@ impl<'a> Resolver<'a> {
     }
 
     fn check_case(&mut self, id: &Ident, kind: &str, ok: fn(&str) -> bool, fix: fn(&str) -> String) {
-        if self.in_std || id.name == "_" || ok(&id.name) {
+        // A package module's names are qualified (`pkg.net.get`); the style is that of the last part.
+        let plain = id.name.rsplit('.').next().unwrap_or(&id.name);
+        if self.in_std || id.name == "_" || ok(plain) {
             return;
         }
-        let want = fix(&id.name);
+        let want = fix(plain);
         let style = match kind {
             "type" | "trait" | "variant" | "type parameter" => "PascalCase",
             "constant" => "SCREAMING_CASE",
             _ => "snake_case",
         };
-        self.diags.push(
-            Diag::error("E0210", id.span, format!("{kind} `{}` must be {style}: `{want}`", id.name))
-                .fix(id.span, want)
-                .note("naming is enforced so a name's kind is visible without looking it up"),
-        );
+        let mut d = Diag::error("E0210", id.span, format!("{kind} `{plain}` must be {style}: `{want}`"))
+            .note("naming is enforced so a name's kind is visible without looking it up");
+        if !id.name.contains('.') {
+            d = d.fix(id.span, want);
+        }
+        self.diags.push(d);
     }
 
     // -------------------------------------------------------- module level
@@ -241,16 +253,21 @@ impl<'a> Resolver<'a> {
         for (i, item) in module.items.iter().enumerate() {
             let i = i as u32;
             match &item.kind {
-                ItemKind::Use(u) if item.origin.is_some() => {
+                ItemKind::Use(u) if item.from_std() => {
                     self.std_scope.insert(u.path[1].name.clone(), Def::Import(i));
                     self.std_imports.insert(i, u.path[1].name.clone());
                 }
                 ItemKind::Use(u) => {
                     let name = u.alias.as_ref().unwrap_or(u.path.last().unwrap());
                     self.check_case(name, "module alias", is_snake, to_snake);
-                    self.define_item(name, Def::Import(i));
-                    if u.path.len() == 2 && u.path[0].name == "std" && crate::stdlib::source(&u.path[1].name).is_some() {
-                        self.std_imports.insert(i, u.path[1].name.clone());
+                    let id = crate::stdlib::use_module(module, u);
+                    // Several files may import one module under one alias; that is a single import.
+                    let same = matches!(self.items.get(&name.name), Some(Def::Import(j)) if id.is_some() && self.std_imports.get(j) == id.as_ref());
+                    if !same {
+                        self.define_item(name, Def::Import(i));
+                    }
+                    if let Some(id) = id {
+                        self.std_imports.insert(i, id);
                     }
                 }
                 ItemKind::Fn(f) => self.define_item(&f.name, Def::Item(i)),
@@ -292,7 +309,8 @@ impl<'a> Resolver<'a> {
     }
 
     fn item(&mut self, item: &Item) {
-        self.in_std = item.origin.is_some();
+        self.in_std = item.from_std();
+        self.current_origin = item.origin.clone();
         self.attrs(&item.attrs);
         match &item.kind {
             ItemKind::Use(_) => {}
@@ -935,12 +953,23 @@ impl<'a> Resolver<'a> {
         let qualified = format!("{module}.{}", name.name);
         match self.items.get(&qualified) {
             Some(d) => {
+                // Items are private to their module unless marked `pub`.
+                if let Def::Item(i) = d
+                    && let (Vis::Private, origin) = &self.item_info[*i as usize]
+                    && *origin != self.current_origin
+                {
+                    self.diags.push(
+                        Diag::error("E0211", name.span, format!("`{}` is private to its module", name.name))
+                            .note(format!("mark it `pub` in {module} to use it from other modules")),
+                    );
+                }
                 self.res.uses.insert(name.span.lo, *d);
             }
             None => {
                 let prefix = format!("{module}.");
                 let members: Vec<String> = self.items.keys().filter_map(|k| k.strip_prefix(&prefix)).map(|k| k.to_string()).collect();
-                let mut d = Diag::error("E0209", name.span, format!("module `std.{module}` has no item `{}`", name.name));
+                let shown = if self.known_modules.contains(&module) && !module.contains('.') { format!("std.{module}") } else { module.clone() };
+                let mut d = Diag::error("E0209", name.span, format!("module `{shown}` has no item `{}`", name.name));
                 if let Some(s) = suggest(&name.name, members.iter().map(|s| s.as_str())) {
                     d = d.guess(name.span, s.to_string());
                 }

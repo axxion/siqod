@@ -1104,8 +1104,8 @@ impl<'a> Checker<'a> {
         // Candidate enum: explicit (`Shape.Circle`), from the expected type, or by unique variant name.
         let adt = if path.len() >= 2 {
             // The enum may be qualified by its module: `fs.Err.NotFound`.
-            let first = if path.len() > 2 { crate::stdlib::module_of(self.module, &path[0].name).unwrap_or(&path[0].name) } else { &path[0].name };
-            let ename = std::iter::once(first).chain(path[1..path.len() - 1].iter().map(|i| i.name.as_str())).collect::<Vec<_>>().join(".");
+            let first = if path.len() > 2 { crate::stdlib::module_of(self.module, &path[0].name).unwrap_or_else(|| path[0].name.clone()) } else { path[0].name.clone() };
+            let ename = std::iter::once(first.as_str()).chain(path[1..path.len() - 1].iter().map(|i| i.name.as_str())).collect::<Vec<_>>().join(".");
             let ename = if ename == "Self" {
                 let st = self.fcx.last().and_then(|f| f.self_ty);
                 match st.map(|t| self.cx.get(t).clone()) {
@@ -1894,7 +1894,7 @@ impl<'a> Checker<'a> {
             ExprKind::Ident(n) if matches!(self.res.uses.get(&e.span.lo), Some(Def::Item(_))) => Some(n.clone()),
             ExprKind::Field { base, name } if matches!(self.res.uses.get(&name.span.lo), Some(Def::Item(_))) => match &base.kind {
                 ExprKind::Ident(m) if matches!(self.res.uses.get(&base.span.lo), Some(Def::Import(_))) => {
-                    let module = crate::stdlib::module_of(self.module, m).unwrap_or(m);
+                    let module = crate::stdlib::module_of(self.module, m).unwrap_or_else(|| m.clone());
                     Some(format!("{module}.{}", name.name))
                 }
                 _ => None,
@@ -1903,8 +1903,22 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// The enum `e` names, plainly or through its module: `Shape`, `g.Shape`.
+    fn enum_path(&self, e: &Expr) -> Option<String> {
+        if let Some(n) = self.type_path(e)
+            && self.cx.adt_by_name.contains_key(&n)
+        {
+            return Some(n);
+        }
+        match &e.kind {
+            ExprKind::Ident(en) if self.cx.adt_by_name.contains_key(en) => Some(en.clone()),
+            _ => None,
+        }
+    }
+
     fn struct_lit(&mut self, e: &Expr, ty: &Expr, fields: &[FieldInit]) -> TyId {
         let c = self.cx.common;
+        let before = self.diags.len();
         // Determine the struct (or struct variant) being built.
         // `time.Duration { .. }`: a library struct named through its module.
         let qualified = if matches!(ty.kind, ExprKind::Field { .. }) { self.type_path(ty) } else { None };
@@ -1936,8 +1950,8 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
-            ExprKind::Field { base, name } if matches!(&base.kind, ExprKind::Ident(en) if self.cx.adt_by_name.contains_key(en)) => {
-                let ExprKind::Ident(en) = &base.kind else { unreachable!() };
+            ExprKind::Field { base, name } if self.enum_path(base).is_some() => {
+                let en = &self.enum_path(base).unwrap();
                 let id = self.cx.adt_by_name[en];
                 match self.cx.adt(id).variant(&name.name).map(|(_, v)| v.clone()) {
                     Some(v) if v.named => {
@@ -1970,6 +1984,9 @@ impl<'a> Checker<'a> {
             _ => None,
         };
         let Some((t, defs, owner, map)) = target else {
+            if self.diags.len() == before {
+                self.diags.push(Diag::error("E0418", ty.span, "this is not a struct or a struct variant, so it cannot be built with fields"));
+            }
             for f in fields {
                 if let Some(v) = &f.value {
                     self.check_expr(v, None);

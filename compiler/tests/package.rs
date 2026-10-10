@@ -92,3 +92,101 @@ fn fmt_and_fix_cover_every_source_file() {
     assert!(siq(&pkg, &["fmt", "--check"]).status.success());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Write `files` (path -> text) into a new package `name` and return its directory.
+fn package(name: &str, files: &[(&str, &str)]) -> PathBuf {
+    let dir = scratch(name);
+    assert!(siq(&dir, &["new", "app"]).status.success());
+    let pkg = dir.join("app");
+    for (path, body) in files {
+        let at = pkg.join(path);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::fs::write(at, body).unwrap();
+    }
+    pkg
+}
+
+const SHAPES: &str = "use std.io\n\n/// A shape.\npub enum Shape {\n    Circle(Float)\n    Rect { w: Float, h: Float }\n}\n\npub const SIDES: Int = 4\n\npub struct Counter {\n    pub count: Int\n}\n\nimpl Counter {\n    pub fn new() -> Counter {\n        Counter { count: 0 }\n    }\n\n    pub fn bump(mut self) {\n        self.count += step()\n    }\n}\n\npub trait Area {\n    fn area(self) -> Float\n}\n\nimpl Area for Shape {\n    fn area(self) -> Float {\n        match self {\n            Circle(r) => 3.0 * r * r\n            Rect { w, h } => w * h\n        }\n    }\n}\n\nfn step() -> Int {\n    2\n}\n\npub fn double(n: Int) -> Int {\n    n * 2\n}\n\npub fn show(s: Shape) !io {\n    io.print(\"area {s.area()}\")\n}\n\ntest \"double\" {\n    assert double(4) == 8\n}\n";
+
+const APP: &str = "use std.io\nuse pkg.geometry.shapes as g\nuse pkg.util\n\npub fn main() !io {\n    var c = g.Counter.new()\n    c.bump()\n    c.bump()\n    let s = g.Shape.Rect { w: 2.0, h: 3.5 }\n    g.show(s)\n    g.show(g.Shape.Circle(1.0))\n    let n = match s {\n        g.Shape.Circle(_) => 0\n        g.Shape.Rect { w, h } => util.twice(w.to[Int]() + h.to[Int]())\n    }\n    io.print(\"{c.count} {g.SIDES} {g.double(21)} {n}\")\n}\n";
+
+const UTIL: &str = "use std.io\nuse pkg.geometry.shapes as g\n\npub fn twice(n: Int) -> Int {\n    g.double(n)\n}\n\ntest \"twice\" {\n    assert twice(3) == 6\n}\n";
+
+#[test]
+fn modules_share_types_functions_and_traits() {
+    let pkg = package("modules", &[("src/main.sq", APP), ("src/geometry/shapes.sq", SHAPES), ("src/util.sq", UTIL)]);
+    let out = siq(&pkg, &["run"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), "area 7.0\narea 3.0\n4 4 42 10\n");
+    // The same program, natively.
+    let out = siq(&pkg, &["build"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let exe = pkg.join("target").join(if cfg!(windows) { "app.exe" } else { "app" });
+    let out = Command::new(&exe).output().unwrap();
+    assert_eq!(text(&out.stdout), "area 7.0\narea 3.0\n4 4 42 10\n");
+    // Tests of every module run.
+    let out = siq(&pkg, &["test"]);
+    let shown = text(&out.stdout);
+    assert!(shown.contains("\"double\"") && shown.contains("\"twice\"") && shown.contains("2 passed, 0 failed"), "{shown}");
+    let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
+}
+
+#[test]
+fn module_mistakes_are_reported_in_the_right_file() {
+    let bad_util = "pub fn twice(n: Int) -> Int {\n    n + \"x\"\n}\n\nfn hidden() -> Int {\n    1\n}\n";
+    let app = "use pkg.util\nuse pkg.nothing\n\npub fn main() {\n    let _a = util.twice(1)\n    let _b = util.hidden()\n}\n";
+    let pkg = package("mistakes", &[("src/main.sq", app), ("src/util.sq", bad_util)]);
+    let out = siq(&pkg, &["check", "--json"]);
+    let json = text(&out.stdout);
+    assert!(!out.status.success());
+    let reported: Vec<(String, String, String)> = {
+        let v = siqod::json::parse(&json).unwrap();
+        v.as_array().unwrap()[0]
+            .get("diagnostics")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| {
+                let at = d.get("at").unwrap();
+                (
+                    d.get("code").and_then(siqod::json::Value::as_str).unwrap().to_string(),
+                    at.get("file").and_then(siqod::json::Value::as_str).unwrap().to_string(),
+                    at.get("line").unwrap().to_json(),
+                )
+            })
+            .collect()
+    };
+    let has = |code: &str, file: &str, line: &str| reported.iter().any(|(c, f, l)| c == code && f.ends_with(file) && l == line);
+    assert!(has("E0400", "src/util.sq", "2"), "{reported:?}");
+    assert!(has("E0212", "src/main.sq", "2"), "{reported:?}");
+    assert!(has("E0211", "src/main.sq", "6"), "{reported:?}");
+    // The human report names the file and line of each.
+    let out = siq(&pkg, &["check"]);
+    assert!(text(&out.stderr).contains("src/util.sq:2:"), "{}", text(&out.stderr));
+    let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
+}
+
+#[test]
+fn import_cycles_are_rejected() {
+    let pkg = package("cycle", &[("src/main.sq", "use pkg.a\n\npub fn main() {\n    a.f()\n}\n"), ("src/a.sq", "use pkg.b\n\npub fn f() {\n    b.g()\n}\n"), ("src/b.sq", "use pkg.a\n\npub fn g() {\n    a.f()\n}\n")]);
+    let out = siq(&pkg, &["check"]);
+    assert!(!out.status.success());
+    assert!(text(&out.stderr).contains("modules import each other: app.a -> app.b -> app.a"), "{}", text(&out.stderr));
+    let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
+}
+
+#[test]
+fn names_and_aliases_inside_modules_follow_the_rules() {
+    // Naming is enforced in modules, a local may not take an item's name, and
+    // one alias cannot mean two modules.
+    let m = "pub fn BadName() -> Int {\n    1\n}\n\npub fn count() -> Int {\n    2\n}\n\npub fn f() -> Int {\n    let count = 3\n    count\n}\n";
+    let app = "use std.io\nuse std.fs as x\nuse pkg.m as x\n\npub fn main() !io {\n    io.print(\"hi\")\n}\n";
+    let pkg = package("rules", &[("src/main.sq", app), ("src/m.sq", m)]);
+    let out = siq(&pkg, &["check"]);
+    let err = text(&out.stderr);
+    assert!(err.contains("E0210") && err.contains("`bad_name`") || err.contains("must be snake_case"), "{err}");
+    assert!(err.contains("E0205"), "{err}");
+    assert!(err.contains("E0201"), "{err}");
+    let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
+}
