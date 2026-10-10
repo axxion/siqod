@@ -449,7 +449,10 @@ impl<'l, 'a> FnLower<'l, 'a> {
     // ------------------------------------------------------------ types
 
     fn ty(&mut self, t: TyId) -> TyId {
-        self.l.cx.subst(t, &self.subst)
+        let t = self.l.cx.subst(t, &self.subst);
+        // Inference variables left open come from library calls without signatures
+        // (until the core library exists); their results are unit-like.
+        if matches!(self.l.cx.get(t), Ty::Var(_)) { self.l.cx.common.unit } else { t }
     }
 
     fn ty_of(&mut self, e: &Expr) -> TyId {

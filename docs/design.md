@@ -234,6 +234,8 @@ Goals: memory safety, no garbage collector, no lifetime annotations, performance
 | `Shared[T]` | Cross-thread: atomic count plus lock, `s.lock(|mut v| ...)`. |
 | `Atomic[T]` | Lock-free atomics. |
 
+**Object layout.** Heap-backed values are pointers to `[reference count | payload]`. A string is `[rc | len | UTF-8 bytes]`; string literals live in read-only data with `rc = -1`, which marks them immortal, so they are never counted or freed.
+
 **Low level.** `Arena` and `Pool` allocators. Inside `unsafe { }`: raw `Ptr[T]`, volatile access, `asm`, address arithmetic, permitted only in functions declaring `!unsafe`.
 
 **[measure]** Phase 1 benchmarks compare this model against Rust and C.

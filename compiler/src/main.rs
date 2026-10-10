@@ -13,7 +13,8 @@ const HELP: &str = "siq — Siqod toolchain
 
 USAGE:
     siq check [--json] <file.sq>...   Check files and report diagnostics
-    siq run <file.sq>                 Run `main` (interpreted until the native backend lands)
+    siq build <file.sq> [-o out.exe]  Compile to a native executable
+    siq run <file.sq>                 Run `main` on the interpreter
     siq test [--json] <file.sq>...    Run the tests of each file
     siq sir <file.sq>                 Print the intermediate representation
     siq parse <file.sq>               Print the syntax tree
@@ -30,6 +31,7 @@ fn main() -> ExitCode {
     let rest = &args[1..];
     match cmd.as_str() {
         "check" => check(rest),
+        "build" => build(rest),
         "run" => run(rest),
         "test" => test(rest),
         "sir" => sir_cmd(rest),
@@ -101,6 +103,49 @@ fn check(args: &[String]) -> ExitCode {
         eprintln!("ok");
     }
     if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS }
+}
+
+fn build(args: &[String]) -> ExitCode {
+    let Some(path) = files(args).first().map(|s| s.to_string()) else {
+        eprintln!("error: no input file");
+        return ExitCode::from(2);
+    };
+    let out = match args.iter().position(|a| a == "-o") {
+        Some(i) => match args.get(i + 1) {
+            Some(o) => o.clone(),
+            None => {
+                eprintln!("error: `-o` needs a file name");
+                return ExitCode::from(2);
+            }
+        },
+        None => std::path::Path::new(&path).with_extension("exe").to_string_lossy().into_owned(),
+    };
+    let file = match load(&path) {
+        Ok(f) => f,
+        Err(c) => return c,
+    };
+    let mut diags = vec![];
+    let built = driver::build(&file, &mut diags, Options::default());
+    report(&mut diags, &file);
+    let Some((prog, cx)) = built else { return ExitCode::FAILURE };
+    match siqod::pe::build_exe(&prog, &cx) {
+        Ok(bytes) => match std::fs::write(&out, &bytes) {
+            Ok(()) => {
+                eprintln!("wrote {out} ({} bytes)", bytes.len());
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("error: cannot write `{out}`: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Err(errs) => {
+            for e in errs {
+                eprintln!("error: {e}");
+            }
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn run(args: &[String]) -> ExitCode {

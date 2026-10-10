@@ -40,7 +40,7 @@ A non-exhaustive `match`, as reported by `siq check --json`:
 
 ## Status
 
-Early development. The front end is complete and programs run on the SIR interpreter; the native backend is next.
+Early development. The front end is complete, programs run on the SIR interpreter, and scalar programs compile to native Windows executables with no external tools. Aggregates and the memory model are next.
 
 | Component | State |
 |---|---|
@@ -50,7 +50,8 @@ Early development. The front end is complete and programs run on the SIR interpr
 | Exhaustiveness, contracts, effects, ownership | done |
 | SIR (SSA) and lowering | done |
 | Interpreter, `siq run`, `siq test` | done |
-| Native x86-64 backend, PE/ELF linker | next |
+| Native x86-64 backend, PE linker | done (scalar code) |
+| ELF linker, memory model | next |
 | Core library, formatter | planned |
 
 See [docs/roadmap.md](docs/roadmap.md) and [docs/tasks.md](docs/tasks.md).
@@ -62,6 +63,7 @@ Requires a recent stable Rust toolchain. The compiler has no dependencies.
 ```
 cd compiler
 cargo build --release
+./target/release/siq build ../examples/hello.sq   # hello.exe, about 2 KB
 ./target/release/siq run ../examples/hello.sq
 ./target/release/siq test ../examples/shapes.sq
 ./target/release/siq check --json ../examples/errors.sq

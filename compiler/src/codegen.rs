@@ -41,8 +41,53 @@ pub enum Loc {
 pub struct Native {
     pub asm: Asm,
     pub funcs: HashMap<FuncId, Label>,
-    /// Messages of `ud2` trap sites, by code offset (consumed by the runtime).
+    /// Trap sites by code offset, with their messages.
     pub traps: Vec<(usize, String)>,
+    /// Process entry point (executable targets).
+    pub entry: Option<Label>,
+}
+
+/// What the generated code runs on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// In-process execution (tests): no runtime, traps are `ud2`.
+    Jit,
+    /// Windows x64 executable with the runtime from `runtime.rs`.
+    Windows,
+}
+
+/// Runtime entry points the generated code calls.
+#[derive(Clone, Copy)]
+pub struct Runtime {
+    pub print: Label,
+    pub trap: Label,
+}
+
+/// Static string objects, laid out like heap strings: `[rc = -1 | len | bytes]`.
+#[derive(Default)]
+pub struct Strings {
+    pub list: Vec<(Label, String)>,
+}
+
+impl Strings {
+    pub fn get(&mut self, a: &mut Asm, s: &str) -> Label {
+        if let Some((l, _)) = self.list.iter().find(|(_, x)| x == s) {
+            return *l;
+        }
+        let l = a.new_label();
+        self.list.push((l, s.to_string()));
+        l
+    }
+
+    pub fn emit(&self, a: &mut Asm) {
+        for (l, s) in &self.list {
+            a.align(8, 0);
+            a.bind(*l);
+            a.data(&(-1i64).to_le_bytes());
+            a.data(&(s.len() as i64).to_le_bytes());
+            a.data(s.as_bytes());
+        }
+    }
 }
 
 const INT_ARGS: [Reg; 6] = [Reg::RDI, Reg::RSI, Reg::RDX, Reg::RCX, Reg::R8, Reg::R9];
@@ -55,42 +100,78 @@ const FSCRATCH: Xmm = Xmm(15);
 
 /// Compile every function of the program that the native backend supports.
 /// Unsupported functions (and functions calling them) are listed in the error.
-pub fn compile(prog: &Program, cx: &TyCtx) -> Result<Native, Vec<String>> {
+pub fn compile(prog: &Program, cx: &TyCtx, target: Target) -> Result<Native, Vec<String>> {
     let mut asm = Asm::new();
     let mut labels = HashMap::new();
     for i in 0..prog.funcs.len() {
         labels.insert(FuncId(i as u32), asm.new_label());
     }
+    let rt = match target {
+        Target::Jit => None,
+        Target::Windows => Some(Runtime { print: asm.new_label(), trap: asm.new_label() }),
+    };
+    let mut strings = Strings::default();
     let mut errs = vec![];
     let mut traps = vec![];
-    for (i, f) in prog.funcs.iter().enumerate() {
-        if let Err(e) = check_supported(f, cx) {
+    // Executables contain what `main` reaches; tests compile everything they can.
+    let needed = match (target, prog.main) {
+        (Target::Jit, _) => (0..prog.funcs.len()).collect::<Vec<_>>(),
+        (_, Some(m)) => reachable(prog, m),
+        (_, None) => return Err(vec!["the program has no `fn main`".into()]),
+    };
+    for i in needed {
+        let f = &prog.funcs[i];
+        if let Err(e) = check_supported(f, cx, rt.is_some()) {
             errs.push(format!("{}: {e}", f.name));
             continue;
         }
         asm.align(16, 0xCC);
         asm.bind(labels[&FuncId(i as u32)]);
-        let mut g = FnGen::new(f, cx, &mut asm, &labels, &mut traps);
+        let mut g = FnGen::new(f, cx, &mut asm, &labels, &mut traps, rt, &mut strings);
         g.emit_function();
     }
     if !errs.is_empty() {
         return Err(errs);
     }
+    let entry = match (target, rt) {
+        (Target::Windows, Some(rt)) => Some(crate::runtime::emit_windows(&mut asm, labels[&prog.main.unwrap()], rt, &mut strings)),
+        _ => None,
+    };
+    strings.emit(&mut asm);
     asm.finish().map_err(|e| vec![e])?;
-    Ok(Native { asm, funcs: labels, traps })
+    Ok(Native { asm, funcs: labels, traps, entry })
+}
+
+/// Functions reachable from `root` through direct calls.
+fn reachable(prog: &Program, root: FuncId) -> Vec<usize> {
+    let mut seen = vec![false; prog.funcs.len()];
+    let mut stack = vec![root.0 as usize];
+    while let Some(i) = stack.pop() {
+        if std::mem::replace(&mut seen[i], true) {
+            continue;
+        }
+        for v in &prog.funcs[i].values {
+            if let ValueDef::Inst(Inst::Call(f, _) | Inst::Closure(f, _)) = &v.def {
+                stack.push(f.0 as usize);
+            }
+        }
+    }
+    (0..prog.funcs.len()).filter(|&i| seen[i]).collect()
 }
 
 fn class_of(cx: &TyCtx, t: TyId) -> Option<Class> {
     Some(match cx.get(t) {
         Ty::Int(i) => Class::Int(*i),
         Ty::Bool | Ty::Unit | Ty::Never => Class::Int(IntTy::U8),
+        // Strings are pointers to `[rc | len | bytes]` objects.
+        Ty::Str => Class::Int(IntTy::U64),
         Ty::Char => Class::Int(IntTy::U32),
         Ty::Float(_) => Class::Float,
         _ => return None,
     })
 }
 
-fn check_supported(f: &Func, cx: &TyCtx) -> Result<(), String> {
+fn check_supported(f: &Func, cx: &TyCtx, runtime: bool) -> Result<(), String> {
     let show = |t: TyId| cx.show(t);
     if !f.mut_params.is_empty() {
         return Err("`mut` parameters need the memory model".into());
@@ -110,8 +191,8 @@ fn check_supported(f: &Func, cx: &TyCtx) -> Result<(), String> {
         }
         if let ValueDef::Inst(i) = &v.def {
             match i {
-                Inst::Const(Const::Str(_)) => return Err("strings need the memory model".into()),
                 Inst::Const(_) | Inst::Bin(..) | Inst::Un(..) | Inst::Call(..) => {}
+                Inst::Builtin(n, _) if n == "io.print" && runtime => {}
                 other => return Err(format!("`{}` is not supported natively yet", inst_name(other))),
             }
         }
@@ -333,6 +414,8 @@ struct FnGen<'a> {
     a: &'a mut Asm,
     funcs: &'a HashMap<FuncId, Label>,
     traps: &'a mut Vec<(usize, String)>,
+    rt: Option<Runtime>,
+    strings: &'a mut Strings,
     loc: Vec<Loc>,
     saved: Vec<Reg>,
     blocks: HashMap<BlockId, Label>,
@@ -342,7 +425,7 @@ struct FnGen<'a> {
 }
 
 impl<'a> FnGen<'a> {
-    fn new(f: &'a Func, cx: &'a TyCtx, a: &'a mut Asm, funcs: &'a HashMap<FuncId, Label>, traps: &'a mut Vec<(usize, String)>) -> Self {
+    fn new(f: &'a Func, cx: &'a TyCtx, a: &'a mut Asm, funcs: &'a HashMap<FuncId, Label>, traps: &'a mut Vec<(usize, String)>, rt: Option<Runtime>, strings: &'a mut Strings) -> Self {
         let order = f.rpo();
         let (ivs, _) = intervals(f, cx, &order);
         let (loc, saved, slots) = allocate(&ivs, f.values.len());
@@ -351,7 +434,7 @@ impl<'a> FnGen<'a> {
             blocks.insert(b, a.new_label());
         }
         let epilogue = a.new_label();
-        let mut g = FnGen { f, cx, a, funcs, traps, loc, saved, blocks, epilogue, order, frame: 0 };
+        let mut g = FnGen { f, cx, a, funcs, traps, rt, strings, loc, saved, blocks, epilogue, order, frame: 0 };
         g.prologue(slots);
         g
     }
@@ -536,7 +619,14 @@ impl<'a> FnGen<'a> {
 
     fn trap(&mut self, msg: &str) {
         self.traps.push((self.a.pos(), msg.to_string()));
-        self.a.ud2();
+        match self.rt {
+            Some(rt) => {
+                let l = self.strings.get(self.a, msg);
+                self.a.lea(Reg::RDI, Mem::Label(l));
+                self.a.call(rt.trap);
+            }
+            None => self.a.ud2(),
+        }
     }
 
     /// Jump to an out-of-line trap when `c` holds.
@@ -640,7 +730,11 @@ impl<'a> FnGen<'a> {
                     self.a.movq_xr(Xmm(0), Reg::RAX);
                     self.fstore(v, Xmm(0));
                 }
-                Const::Str(_) => unreachable!("rejected by check_supported"),
+                Const::Str(text) => {
+                    let l = self.strings.get(self.a, &text);
+                    self.a.lea(Reg::RAX, Mem::Label(l));
+                    self.store(v, Reg::RAX);
+                }
             },
             Inst::Bin(op, x, y) => match self.class(x) {
                 Class::Float => self.fbin(v, op, x, y),
@@ -702,6 +796,13 @@ impl<'a> FnGen<'a> {
                     Class::Float => self.fstore(v, Xmm(0)),
                     Class::Int(_) => self.store(v, Reg::RAX),
                 }
+            }
+            Inst::Builtin(name, args) if name == "io.print" => {
+                let rt = self.rt.expect("checked by check_supported");
+                self.load(Reg::RDI, args[0]);
+                self.a.call(rt.print);
+                self.a.mov_ri(Reg::RAX, 0);
+                self.store(v, Reg::RAX);
             }
             _ => unreachable!("rejected by check_supported"),
         }
@@ -898,7 +999,7 @@ mod tests {
         let file = SourceFile::new("t.sq", src);
         let mut diags = vec![];
         let (prog, cx) = crate::driver::build(&file, &mut diags, crate::lower::Options::default()).unwrap_or_else(|| panic!("{}", crate::diag::render_human(&diags, &file)));
-        let native = compile(&prog, &cx).unwrap_or_else(|e| panic!("{}", e.join("\n")));
+        let native = compile(&prog, &cx, Target::Jit).unwrap_or_else(|e| panic!("{}", e.join("\n")));
         let base = crate::jit::alloc(&native.asm.code);
         let mut offsets = HashMap::new();
         for (id, l) in &native.funcs {
@@ -989,10 +1090,10 @@ mod tests {
 
     #[test]
     fn unsupported_functions_are_reported() {
-        let file = SourceFile::new("t.sq", "fn s() -> Str {\n    \"x\"\n}\n");
+        let file = SourceFile::new("t.sq", "fn s() -> List[Int] {\n    [1]\n}\n");
         let mut d = vec![];
         let (prog, cx) = crate::driver::build(&file, &mut d, crate::lower::Options::default()).unwrap();
-        let e = compile(&prog, &cx).err().unwrap();
+        let e = compile(&prog, &cx, Target::Jit).err().unwrap();
         assert!(e[0].contains("memory model"), "{e:?}");
     }
 }
