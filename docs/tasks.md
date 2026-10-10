@@ -60,6 +60,10 @@ Work proceeds top to bottom. A task is done when it is implemented, covered by t
 - [x] 2.3a Packages: `siq.toml` manifest, `siq new`, commands that work from a package directory
 - [x] 2.3b Modules: several files in a package, `use pkg.x.y`, `pub` enforced across modules
 - [x] 2.3c Dependencies by path, and capabilities enforced on them
+- [ ] T.1 Token economy, measure: `bench/gen/tokens.py` costs the 100 references with a BPE-like model (identifier pieces, operator runs, line starts), splits the cost by construct (keywords, names, types, punctuation, literals, layout) and lists the heaviest constructs and library names; hand-written Python and Go solutions of 25 tasks give the baseline
+- [ ] T.2 Token economy, design: from T.1, a short list of surface changes (inference defaults, shorter library names, shorthand forms, whatever the numbers justify), each with measured savings and the correctness risk; decide with the user which to adopt
+- [ ] T.3 Token economy, implement the adopted changes together with an automatic `siq migrate` rewrite, and re-measure
+- [ ] T.4 `--brief` diagnostics: one line per finding with code, location and fix, for the repair loop
 - [ ] 2.3d Lock file with content hashes, reproducible builds, semantic-version check of the public API
 - [ ] 2.4 `comptime` evaluation and `@derive` through it
 - [ ] 2.5 Incremental compilation
