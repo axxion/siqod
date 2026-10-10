@@ -570,6 +570,8 @@ pub struct Helpers {
     pub str_slice: Label,
     /// (rdi: List, rsi: lo, rdx: hi, rcx: heap flag) -> List; traps when out of bounds
     pub list_slice: Label,
+    /// (rdi: List, rsi: List, rdx: 1 if the elements are strings) -> 0 or 1
+    pub list_eq: Label,
 }
 
 impl Helpers {
@@ -591,6 +593,7 @@ impl Helpers {
             byte_slice: a.new_label(),
             str_slice: a.new_label(),
             list_slice: a.new_label(),
+            list_eq: a.new_label(),
         }
     }
 }
@@ -633,6 +636,56 @@ pub fn emit_helpers(a: &mut Asm, rt: Runtime, h: Helpers, oob: Label) {
     emit_list_helpers(a, rt, h, oob);
     emit_c_helpers(a, rt, h);
     emit_slices(a, rt, h, oob);
+    emit_list_eq(a, h);
+}
+
+/// Element-wise equality: words compared directly, or strings with `str_eq`.
+fn emit_list_eq(a: &mut Asm, h: Helpers) {
+    a.align(16, 0xCC);
+    a.bind(h.list_eq);
+    let (differ, same, top, word, next) = (a.new_label(), a.new_label(), a.new_label(), a.new_label(), a.new_label());
+    a.push(Reg::RBX);
+    a.push(Reg::R12);
+    a.push(Reg::R13);
+    a.push(Reg::R14);
+    a.alu_ri(Alu::Sub, Size::B64, Reg::RSP, 8);
+    a.mov_rr(Size::B64, Reg::RBX, Reg::RDI);
+    a.mov_rr(Size::B64, Reg::R12, Reg::RSI);
+    a.mov_rr(Size::B64, Reg::R14, Reg::RDX);
+    a.load(Size::B64, Reg::RAX, Mem::base(Reg::RBX, 8));
+    a.alu_rm(Alu::Cmp, Size::B64, Reg::RAX, Mem::base(Reg::R12, 8));
+    a.jcc(Cond::Ne, differ);
+    a.mov_ri(Reg::R13, 0);
+    a.bind(top);
+    a.alu_rm(Alu::Cmp, Size::B64, Reg::R13, Mem::base(Reg::RBX, 8));
+    a.jcc(Cond::Ae, same);
+    a.load(Size::B64, Reg::RDI, Mem::indexed(Reg::RBX, Reg::R13, 8, 24));
+    a.load(Size::B64, Reg::RSI, Mem::indexed(Reg::R12, Reg::R13, 8, 24));
+    a.test_rr(Size::B64, Reg::R14, Reg::R14);
+    a.jcc(Cond::E, word);
+    a.call(h.str_eq);
+    a.test_rr(Size::B64, Reg::RAX, Reg::RAX);
+    a.jcc(Cond::E, differ);
+    a.jmp(next);
+    a.bind(word);
+    a.alu_rr(Alu::Cmp, Size::B64, Reg::RDI, Reg::RSI);
+    a.jcc(Cond::Ne, differ);
+    a.bind(next);
+    a.alu_ri(Alu::Add, Size::B64, Reg::R13, 1);
+    a.jmp(top);
+    a.bind(same);
+    a.mov_ri(Reg::RAX, 1);
+    let out = a.new_label();
+    a.jmp(out);
+    a.bind(differ);
+    a.mov_ri(Reg::RAX, 0);
+    a.bind(out);
+    a.alu_ri(Alu::Add, Size::B64, Reg::RSP, 8);
+    a.pop(Reg::R14);
+    a.pop(Reg::R13);
+    a.pop(Reg::R12);
+    a.pop(Reg::RBX);
+    a.ret();
 }
 
 /// `rax = new string of rdx bytes copied from rsi`. Clobbers rcx, rdx, rdi, r8.

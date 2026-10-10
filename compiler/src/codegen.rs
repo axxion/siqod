@@ -1210,7 +1210,7 @@ fn inst_kind(i: &Inst, f: &Func, cx: &TyCtx) -> Kind {
         Inst::Builtin(n, args) => match n.as_str() {
             "list" | "List.with_capacity" => Kind::CallInside,
             n if n.ends_with(".to") => Kind::Pure,
-            "Str.byte_len" | "Str.byte_at" | "Char.code" | "Char.from_code_unchecked" => Kind::Pure,
+            "Str.byte_len" | "Str.byte_at" | "Char.code" | "Char.from_code_unchecked" | "List.sum" => Kind::Pure,
             // Reading a C struct allocates the Siqod value.
             "Ptr.read" if matches!(cx.get(f.ty(args[0])), Ty::Builtin(_, a) if cx.c_layout(a[0]).is_some()) => Kind::CallInside,
             "len" | "List.len" | "List.is_empty" | "Str.len" | "index" | "math.sqrt" | "Ptr.null" | "Ptr.from_addr" | "Ptr.addr" | "Ptr.is_null" | "Ptr.read" | "Ptr.write" | "Ptr.offset" => {
@@ -1267,6 +1267,7 @@ fn builtin_supported(name: &str, args: &[Value], f: &Func, cx: &TyCtx, ret: TyId
         "show" => ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Int(_) | Ty::Bool | Ty::Char)),
         "Ptr.alloc" => matches!(cx.get(ret), Ty::Builtin(crate::types::Builtin::Ptr, a) if cx.mem_size(a[0]).is_some()),
         "Ptr.offset" | "Ptr.read" | "Ptr.write" => pointee(cx, f, args, name).is_some(),
+        "List.sum" => ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Builtin(crate::types::Builtin::List, a) if matches!(cx.get(a[0]), Ty::Int(IntTy::I64) | Ty::Float(crate::types::FloatTy::F64)))),
         "Ptr.free" | "Str.to_c" | "Str.from_c" | "Str.byte_len" | "Str.byte_at" | "Str.byte_slice" | "Str.join_all" | "Char.code" | "Char.from_code_unchecked" => true,
         "slice" => ty(0).is_some_and(|t| is_list(cx, t) || matches!(cx.get(t), Ty::Str)),
         n if n.ends_with(".to") => {
@@ -1275,6 +1276,8 @@ fn builtin_supported(name: &str, args: &[Value], f: &Func, cx: &TyCtx, ret: TyId
         }
         "math.sqrt" | "fs.sys_read" | "fs.sys_write" | "fs.exists" | "fs.sys_remove" | "fs.sys_create_dir" | "fs.sys_list_dir" | "env.args" | "env.sys_get" => true,
         "panic" => ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Str)),
+        // Lists of scalars or strings.
+        "eq" if ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Builtin(crate::types::Builtin::List, a) if cx.scalar_size(a[0]).is_some() || matches!(cx.get(a[0]), Ty::Str))) => true,
         "eq" | "cmp" => ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Str)) && ty(1).is_some_and(|t| matches!(cx.get(t), Ty::Str)),
         _ => false,
     }
@@ -2159,6 +2162,11 @@ impl<'a> FnGen<'a> {
                     self.store(v, Reg::RCX);
                 }
             },
+            "eq" if is_list(self.cx, self.f.ty(args[0])) => {
+                let strings = matches!(self.cx.get(self.elem_ty(args[0])), Ty::Str);
+                self.call_rt(h.list_eq, &args[..2], Some(strings as i64));
+                self.store(v, Reg::RAX);
+            }
             "eq" => {
                 self.call_rt(h.str_eq, &args[..2], None);
                 self.store(v, Reg::RAX);
@@ -2192,6 +2200,33 @@ impl<'a> FnGen<'a> {
                 self.store(v, Reg::RAX);
             }
             n if n.ends_with(".to") => self.convert(v, args[0]),
+            "List.sum" => {
+                // rcx: list, rdx: index; integers trap on overflow, as everywhere.
+                let float = matches!(self.cx.get(self.f.ty(v)), Ty::Float(_));
+                let (top, done) = (self.a.new_label(), self.a.new_label());
+                self.load(Reg::RCX, args[0]);
+                self.a.mov_ri(Reg::RDX, 0);
+                self.a.mov_ri(Reg::RAX, 0);
+                self.a.movq_xr(Xmm(0), Reg::RAX);
+                self.a.bind(top);
+                self.a.alu_rm(Alu::Cmp, Size::B64, Reg::RDX, Mem::base(Reg::RCX, 8));
+                self.a.jcc(Cond::Ae, done);
+                if float {
+                    self.a.movsd_load(FSCRATCH, Mem::indexed(Reg::RCX, Reg::RDX, 8, 24));
+                    self.a.sse_sd(Sse::Add, Xmm(0), FSCRATCH);
+                } else {
+                    self.a.alu_rm(Alu::Add, Size::B64, Reg::RAX, Mem::indexed(Reg::RCX, Reg::RDX, 8, 24));
+                    self.trap_if(Cond::O, "integer overflow");
+                }
+                self.a.alu_ri(Alu::Add, Size::B64, Reg::RDX, 1);
+                self.a.jmp(top);
+                self.a.bind(done);
+                if float {
+                    self.fstore(v, Xmm(0));
+                } else {
+                    self.store(v, Reg::RAX);
+                }
+            }
             "Str.byte_len" => {
                 self.load(Reg::RCX, args[0]);
                 self.a.load(Size::B64, Reg::RAX, Mem::base(Reg::RCX, 8));

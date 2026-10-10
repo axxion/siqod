@@ -41,3 +41,44 @@ fn reference_solutions_pass_every_case() {
         }
     }
 }
+
+/// The same references compiled to native executables (with leak checks)
+/// give the same output on every case.
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[test]
+fn reference_solutions_run_natively() {
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../bench/gen");
+    let dir = std::env::temp_dir().join(format!("siqod-bench-native-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut tasks: Vec<_> = std::fs::read_dir(format!("{root}/tasks")).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    tasks.sort();
+    for task in tasks {
+        let src = std::fs::read_to_string(format!("{root}/reference/siqod/{task}.sq")).unwrap();
+        let file = SourceFile::new(format!("{task}.sq"), src);
+        let mut diags = vec![];
+        let (prog, mut cx) = driver::build(&file, &mut diags, Options::default()).unwrap();
+        let opts = siqod::runtime::RuntimeOptions { check_leaks: true };
+        #[cfg(windows)]
+        let bytes = siqod::pe::build_exe(&prog, &mut cx, opts);
+        #[cfg(target_os = "linux")]
+        let bytes = siqod::elf::build_elf(&prog, &mut cx, opts);
+        let bytes = bytes.unwrap_or_else(|e| panic!("{task}: {}", e.join("\n")));
+        let exe = dir.join(format!("{task}.exe"));
+        std::fs::write(&exe, bytes).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let cases = std::fs::read_to_string(format!("{root}/tasks/{task}/cases.txt")).unwrap();
+        for line in cases.lines() {
+            let (args, want) = line.split_once("=>").unwrap();
+            let args: Vec<&str> = args.split_whitespace().collect();
+            let out = std::process::Command::new(&exe).args(&args).output().unwrap();
+            assert_eq!(out.status.code(), Some(0), "{task} {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            let got = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+            assert_eq!(got.trim_end(), want.trim(), "{task} {args:?}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

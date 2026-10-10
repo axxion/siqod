@@ -2,7 +2,7 @@
 
     python run.py <language> <solutions-dir> [--siq path/to/siq] [--json out.json]
 
-<language> is siqod, python, rust or go. The directory holds one file per
+<language> is siqod (interpreter), siqod-native, python, rust or go. The directory holds one file per
 task, named after the task (`001-sum.sq`, `001-sum.py`, `001-sum.rs`,
 `001-sum.go`). For each task the solution is compiled (checked, for Siqod)
 once, then run on every case with the case's arguments; the output must
@@ -24,7 +24,7 @@ import sys
 import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-EXT = {"siqod": ".sq", "python": ".py", "rust": ".rs", "go": ".go"}
+EXT = {"siqod": ".sq", "siqod-native": ".sq", "python": ".py", "rust": ".rs", "go": ".go"}
 TIMEOUT = 10
 
 
@@ -48,6 +48,10 @@ def build(lang, path, work, siq):
     if lang == "siqod":
         r = subprocess.run([siq, "check", path], capture_output=True, text=True)
         return [siq, "run", path, "--"], (r.stderr or r.stdout) if r.returncode else None
+    if lang == "siqod-native":
+        exe = os.path.join(work, "prog" + (".exe" if os.name == "nt" else ""))
+        r = subprocess.run([siq, "build", path, "-o", exe, "--check-leaks"], capture_output=True, text=True)
+        return [exe], (r.stderr or r.stdout) if r.returncode else None
     if lang == "python":
         r = subprocess.run([sys.executable, "-m", "py_compile", path], capture_output=True, text=True)
         return [sys.executable, path], r.stderr if r.returncode else None

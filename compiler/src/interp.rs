@@ -594,11 +594,6 @@ impl<'p> Interp<'p> {
                 Rc::make_mut(&mut xs).push(v);
                 unit_pair(Val::Unit, Val::List(xs))
             }
-            "List.pop" => {
-                let Val::List(mut xs) = a.swap_remove(0) else { return trap("pop on a non-list") };
-                let r = Rc::make_mut(&mut xs).pop();
-                unit_pair(opt(r), Val::List(xs))
-            }
             "List.insert" | "List.set" | "List.remove" => {
                 let Val::List(mut xs) = a.remove(0) else { return trap("expected a list") };
                 let i = int(&a[0])?;
@@ -621,49 +616,7 @@ impl<'p> Interp<'p> {
                 };
                 unit_pair(out, Val::List(xs))
             }
-            "List.reverse" => {
-                let Val::List(mut xs) = a.swap_remove(0) else { return trap("reverse on a non-list") };
-                Rc::make_mut(&mut xs).reverse();
-                unit_pair(Val::Unit, Val::List(xs))
-            }
-            "List.sort" => {
-                let Val::List(mut xs) = a.swap_remove(0) else { return trap("sort on a non-list") };
-                Rc::make_mut(&mut xs).sort_by(cmp_vals);
-                unit_pair(Val::Unit, Val::List(xs))
-            }
-            "List.clear" => unit_pair(Val::Unit, Val::List(Rc::new(vec![]))),
-            "List.get" => match index(&a[0], &a[1]) {
-                Ok(v) => opt(Some(v)),
-                Err(_) => opt(None),
-            },
             "List.is_empty" => Val::Bool(len(&a[0])? == 0),
-            "List.contains" => match &a[0] {
-                Val::List(xs) => Val::Bool(xs.iter().any(|x| cmp_vals(x, &a[1]) == std::cmp::Ordering::Equal)),
-                _ => return trap("contains on a non-list"),
-            },
-            "List.map" | "List.filter" | "List.any" | "List.all" => {
-                let Val::List(xs) = &a[0] else { return trap("expected a list") };
-                let f = a[1].clone();
-                let mut out = vec![];
-                let mut flag = name == "List.all";
-                for x in xs.iter() {
-                    let r = self.call_closure(&f, vec![x.clone()])?;
-                    match name {
-                        "List.map" => out.push(r),
-                        "List.filter" => {
-                            if matches!(r, Val::Bool(true)) {
-                                out.push(x.clone());
-                            }
-                        }
-                        "List.any" => flag |= matches!(r, Val::Bool(true)),
-                        _ => flag &= matches!(r, Val::Bool(true)),
-                    }
-                }
-                match name {
-                    "List.map" | "List.filter" => Val::List(Rc::new(out)),
-                    _ => Val::Bool(flag),
-                }
-            }
             "List.sum" => {
                 let Val::List(xs) = &a[0] else { return trap("sum on a non-list") };
                 let it = self.int_ty(ret);
@@ -800,15 +753,6 @@ impl<'p> Interp<'p> {
                 Some(c) => Val::Char(c),
                 None => return trap("invalid character code"),
             },
-            "List.join" => {
-                let Val::List(xs) = &a[0] else { return trap("join on a non-list") };
-                let elem = match self.cx.get(tys[0]) {
-                    Ty::Builtin(_, args) => args[0],
-                    _ => tys[0],
-                };
-                let parts: Vec<String> = xs.iter().map(|x| self.show(x, elem)).collect();
-                Val::Str(Rc::from(parts.join(text(&a[1])?)))
-            }
             _ => return trap(format!("`{name}` is not available yet")),
         })
     }
