@@ -1209,6 +1209,8 @@ fn inst_kind(i: &Inst, f: &Func, cx: &TyCtx) -> Kind {
         Inst::Variant(_, _, xs) if !xs.is_empty() => Kind::CallInside,
         Inst::Builtin(n, args) => match n.as_str() {
             "list" | "List.with_capacity" => Kind::CallInside,
+            // Reading a C struct allocates the Siqod value.
+            "Ptr.read" if matches!(cx.get(f.ty(args[0])), Ty::Builtin(_, a) if cx.c_layout(a[0]).is_some()) => Kind::CallInside,
             "len" | "List.len" | "List.is_empty" | "Str.len" | "index" | "math.sqrt" | "Ptr.null" | "Ptr.from_addr" | "Ptr.addr" | "Ptr.is_null" | "Ptr.read" | "Ptr.write" | "Ptr.offset" => {
                 Kind::Pure
             }
@@ -1236,7 +1238,7 @@ fn pointee(cx: &TyCtx, f: &Func, args: &[Value], name: &str) -> Option<u32> {
         "Ptr.write" => f.ty(*args.get(1)?),
         _ => elem(f.ty(*args.first()?))?,
     };
-    cx.scalar_size(t)
+    cx.mem_size(t)
 }
 
 /// Relocation symbol of the first foreign function: Windows imports the
@@ -1261,7 +1263,7 @@ fn builtin_supported(name: &str, args: &[Value], f: &Func, cx: &TyCtx, ret: TyId
         "Str.len" => ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Str)),
         "index" => ty(0).is_some_and(|t| is_list(cx, t)) && ty(1).is_some_and(|t| matches!(cx.get(t), Ty::Int(_))),
         "show" => ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Int(_) | Ty::Bool | Ty::Char)),
-        "Ptr.alloc" => matches!(cx.get(ret), Ty::Builtin(crate::types::Builtin::Ptr, a) if cx.scalar_size(a[0]).is_some()),
+        "Ptr.alloc" => matches!(cx.get(ret), Ty::Builtin(crate::types::Builtin::Ptr, a) if cx.mem_size(a[0]).is_some()),
         "Ptr.offset" | "Ptr.read" | "Ptr.write" => pointee(cx, f, args, name).is_some(),
         "Ptr.free" | "Str.to_c" | "Str.from_c" => true,
         "math.sqrt" | "fs.sys_read" | "fs.sys_write" | "fs.exists" | "fs.sys_remove" | "fs.sys_create_dir" | "fs.sys_list_dir" | "env.args" | "env.sys_get" => true,
@@ -1616,10 +1618,24 @@ impl<'a> FnGen<'a> {
         self.a.call(target);
     }
 
+    /// Load a scalar of type `t` from `at`: integers into `r` (extended),
+    /// floats into `x` as `F64`.
+    fn load_scalar(&mut self, t: TyId, at: Mem, r: Reg, x: Xmm) {
+        match self.cx.get(t).clone() {
+            Ty::Float(crate::types::FloatTy::F32) => {
+                self.a.movss_load(x, at);
+                self.a.cvtss2sd(x, x);
+            }
+            Ty::Float(_) => self.a.movsd_load(x, at),
+            Ty::Int(it) if it.signed() => self.a.load_signed(byte_size(it.bits() / 8), r, at),
+            _ => self.a.load(byte_size(self.cx.scalar_size(t).unwrap()), r, at),
+        }
+    }
+
     /// Size of the values a `Ptr[T]` type points to.
     fn elem_size(&self, ptr: TyId) -> u32 {
         match self.cx.get(ptr) {
-            Ty::Builtin(_, a) => self.cx.scalar_size(a[0]).expect("checked by builtin_supported"),
+            Ty::Builtin(_, a) => self.cx.mem_size(a[0]).expect("checked by builtin_supported"),
             other => unreachable!("not a pointer: {other:?}"),
         }
     }
@@ -2089,6 +2105,48 @@ impl<'a> FnGen<'a> {
                 self.a.imul_rri(Size::B64, Reg::RAX, Reg::RAX, size as i32);
                 self.load(Reg::RCX, args[0]);
                 self.a.alu_rr(Alu::Add, Size::B64, Reg::RAX, Reg::RCX);
+                self.store(v, Reg::RAX);
+            }
+            "Ptr.read" if self.cx.c_layout(self.f.ty(v)).is_some() => {
+                // Fields go from their C offsets into the object's 8-byte slots.
+                let layout = self.cx.c_layout(self.f.ty(v)).unwrap();
+                self.alloc_obj(8 + 8 * layout.fields.len() as i32);
+                self.load(Reg::RCX, args[0]);
+                for (k, &(off, ft)) in layout.fields.iter().enumerate() {
+                    self.load_scalar(ft, Mem::base(Reg::RCX, off as i32), Reg::RDX, FSCRATCH);
+                    let slot = Mem::base(Reg::RAX, 8 + 8 * k as i32);
+                    if matches!(self.cx.get(ft), Ty::Float(_)) {
+                        self.a.movsd_store(slot, FSCRATCH);
+                    } else {
+                        self.a.store(Size::B64, slot, Reg::RDX);
+                    }
+                }
+                self.store(v, Reg::RAX);
+            }
+            "Ptr.write" if self.cx.c_layout(self.f.ty(args[1])).is_some() => {
+                let layout = self.cx.c_layout(self.f.ty(args[1])).unwrap();
+                self.load(Reg::RAX, args[1]);
+                self.load(Reg::RCX, args[0]);
+                for (k, &(off, ft)) in layout.fields.iter().enumerate() {
+                    let slot = Mem::base(Reg::RAX, 8 + 8 * k as i32);
+                    let at = Mem::base(Reg::RCX, off as i32);
+                    match self.cx.get(ft).clone() {
+                        Ty::Float(crate::types::FloatTy::F32) => {
+                            self.a.movsd_load(FSCRATCH, slot);
+                            self.a.cvtsd2ss(FSCRATCH, FSCRATCH);
+                            self.a.movss_store(at, FSCRATCH);
+                        }
+                        Ty::Float(_) => {
+                            self.a.movsd_load(FSCRATCH, slot);
+                            self.a.movsd_store(at, FSCRATCH);
+                        }
+                        _ => {
+                            self.a.load(Size::B64, Reg::RDX, slot);
+                            self.a.store(byte_size(self.cx.scalar_size(ft).unwrap()), at, Reg::RDX);
+                        }
+                    }
+                }
+                self.a.mov_ri(Reg::RAX, 0);
                 self.store(v, Reg::RAX);
             }
             "Ptr.read" => {

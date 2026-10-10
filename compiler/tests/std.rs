@@ -273,3 +273,10 @@ fn raw_memory_errors_trap() {
     assert!(run("        let p: Ptr[U8] = Ptr.null()\n        let _x = p.read()\n").starts_with("invalid memory access"));
     assert!(run("        let p: Ptr[List[Int]] = Ptr.alloc(1)\n        p.free()\n").contains("cannot be stored through a pointer"));
 }
+
+#[test]
+fn c_layout_needs_c_fields() {
+    assert_eq!(codes("@layout(c)\nstruct S {\n    name: Str\n    n: I32\n}\n"), vec!["E0307"]);
+    assert_eq!(codes("@layout(c)\nstruct S[T] {\n    n: I32\n}\n"), vec!["E0307"]);
+    assert!(codes("@layout(c)\nstruct S {\n    p: Ptr[U8]\n    n: I32\n    ok: Bool\n}\n").is_empty());
+}

@@ -178,6 +178,7 @@ pub const CODES: &[(&str, &str)] = &[
     ("E0303", "Const generic argument problem: `Array[T, N]` and `Vec[T, N]` take an integer literal as their second argument."),
     ("E0304", "Trait bound problem: bounds (`[T: A + B]`, supertraits, `dyn X`) must name traits; effect parameters take no bounds."),
     ("E0305", "Unsupported extern ABI. Only `extern \"c\" { ... }` is supported."),
+    ("E0307", "A `@layout(c)` struct must have a C representation: no generic parameters, and fields that are numbers, `Bool`, `Char` or `Ptr`."),
     ("E0306", "A type alias refers to itself. Aliases are pure renames; use a struct or enum for recursive types."),
     ("E0400", "Mismatched types. Siqod never converts implicitly: numbers keep their exact type (`x.to[F64]()` converts), `Opt`/`Res` values are built with some/none/ok/err."),
     ("E0401", "Operator applied to the wrong type: arithmetic needs numbers, bit operations need integers, `-` needs a signed number. Strings are joined by interpolation: \"{a}{b}\"."),

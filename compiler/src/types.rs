@@ -163,6 +163,8 @@ pub struct AdtDef {
     /// Module item index, or `None` for prelude types.
     pub item: Option<u32>,
     pub public: bool,
+    /// `@layout(c)`: fields laid out as in C; `Some(true)` when also `@packed`.
+    pub c_layout: Option<bool>,
 }
 
 impl AdtDef {

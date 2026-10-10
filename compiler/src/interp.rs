@@ -280,9 +280,9 @@ impl<'p> Interp<'p> {
 
     /// Size of a value stored through a pointer.
     fn scalar(&self, t: TyId) -> R<u32> {
-        match self.cx.scalar_size(t) {
+        match self.cx.mem_size(t) {
             Some(n) => Ok(n),
-            None => trap(format!("`{}` cannot be stored through a pointer; use a number, `Bool`, `Char` or `Ptr`", self.cx.show(t))),
+            None => trap(format!("`{}` cannot be stored through a pointer; use a number, `Bool`, `Char`, `Ptr` or a `@layout(c)` struct", self.cx.show(t))),
         }
     }
 
@@ -295,6 +295,10 @@ impl<'p> Interp<'p> {
     }
 
     fn decode(&self, b: &[u8], t: TyId) -> Val {
+        if let Some(l) = self.cx.c_layout(t) {
+            let fields = l.fields.iter().map(|&(at, ft)| self.decode(&b[at as usize..(at + self.cx.scalar_size(ft).unwrap()) as usize], ft)).collect();
+            return Val::Agg(Rc::new(fields));
+        }
         let mut w = [0u8; 8];
         w[..b.len()].copy_from_slice(b);
         let raw = u64::from_le_bytes(w);
@@ -308,6 +312,21 @@ impl<'p> Interp<'p> {
             Ty::Bool => Val::Bool(raw != 0),
             Ty::Char => Val::Char(char::from_u32(raw as u32).unwrap_or(char::REPLACEMENT_CHARACTER)),
             _ => Val::Int(raw as i128),
+        }
+    }
+
+    /// The bytes of a value in raw memory.
+    fn encode(&self, v: &Val, t: TyId) -> Vec<u8> {
+        match (self.cx.c_layout(t), v) {
+            (Some(l), Val::Agg(fs)) => {
+                let mut out = vec![0; l.size as usize];
+                for (&(at, ft), f) in l.fields.iter().zip(fs.iter()) {
+                    let b = self.encode(f, ft);
+                    out[at as usize..at as usize + b.len()].copy_from_slice(&b);
+                }
+                out
+            }
+            _ => encode(v, self.cx.scalar_size(t).unwrap_or(8)),
         }
     }
 
@@ -678,7 +697,7 @@ impl<'p> Interp<'p> {
             }
             "Ptr.write" => {
                 let size = self.scalar(tys[1])?;
-                let bytes = encode(&a[1], size);
+                let bytes = self.encode(&a[1], tys[1]);
                 self.mem.bytes(int(&a[0])? as u64, size as usize)?.copy_from_slice(&bytes);
                 Val::Unit
             }

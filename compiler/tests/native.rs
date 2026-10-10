@@ -152,3 +152,21 @@ fn c_strings() {
     assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), "6 -1234 true true\n");
 }
+
+/// `@layout(c)` structs: C offsets and padding, `@packed`, F32 fields; the
+/// interpreter and native code agree byte for byte.
+#[test]
+fn c_layout_structs() {
+    assert_eq!(same("c_layout", "use std.io\n\n@layout(c)\nstruct Mixed {\n    a: U8\n    b: I32\n    c: U16\n    d: Float\n    e: F32\n}\n\n@layout(c)\n@packed\nstruct Packed {\n    a: U8\n    b: I32\n    c: U16\n}\n\npub fn main() !io !unsafe {\n    unsafe {\n        let m: Ptr[Mixed] = Ptr.alloc(2)\n        m.offset(1).write(Mixed { a: 200, b: -5, c: 65535, d: 1.5, e: 0.25 })\n        let bytes: Ptr[U8] = Ptr.from_addr(m.offset(1).addr())\n        let ints: Ptr[I32] = Ptr.from_addr(m.offset(1).addr() + 4)\n        let back = m.offset(1).read()\n        io.print(\"{m.offset(1).addr() - m.addr()} {bytes.read()} {ints.read()} {back.a} {back.b} {back.c} {back.d == 1.5} {back.e == 0.25}\")\n        let p: Ptr[Packed] = Ptr.alloc(2)\n        p.offset(1).write(Packed { a: 1, b: 2, c: 3 })\n        let raw: Ptr[U8] = Ptr.from_addr(p.addr())\n        io.print(\"{p.offset(1).addr() - p.addr()} {raw.offset(7).read()} {raw.offset(8).read()} {raw.offset(11).read()} {p.offset(1).read().c}\")\n        m.free()\n        p.free()\n    }\n}\n"), "32 200 -5 200 -5 65535 true true\n7 1 2 0 3\n");
+}
+
+/// A Windows API function fills a C struct.
+#[cfg(windows)]
+#[test]
+fn c_structs_from_windows() {
+    let path = exe("systime", "use std.io\n\n@layout(c)\nstruct SystemTime {\n    year: U16\n    month: U16\n    weekday: U16\n    day: U16\n    hour: U16\n    minute: U16\n    second: U16\n    millis: U16\n}\n\n@link(\"kernel32\")\nextern \"c\" {\n    fn GetSystemTime(out: Ptr[SystemTime])\n}\n\npub fn main() !io !ffi !unsafe {\n    unsafe {\n        let p: Ptr[SystemTime] = Ptr.alloc(1)\n        GetSystemTime(p)\n        let t = p.read()\n        io.print(\"{t.year >= 2024} {t.month >= 1 and t.month <= 12} {t.day >= 1 and t.day <= 31} {t.weekday <= 6}\")\n        p.free()\n    }\n}\n");
+    let out = Command::new(&path).output().unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), "true true true true\n");
+}

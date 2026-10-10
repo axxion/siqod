@@ -179,7 +179,49 @@ pub struct Env {
     pub self_ty: Option<TyId>,
 }
 
+/// Field offsets, size and alignment of a `@layout(c)` struct.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CLayout {
+    pub fields: Vec<(u32, TyId)>,
+    pub size: u32,
+    pub align: u32,
+}
+
+/// `Some(packed)` for an item marked `@layout(c)`.
+fn c_layout_attr(item: &ast::Item) -> Option<bool> {
+    let a = item.attrs.iter().find(|a| a.name.name == "layout")?;
+    match &a.args.first()?.kind {
+        ast::ExprKind::Ident(n) if n == "c" => Some(item.has_attr("packed")),
+        _ => None,
+    }
+}
+
 impl TyCtx {
+    /// The C layout of a `@layout(c)` struct: each field at the next multiple
+    /// of its alignment (1 when packed), the size rounded up to the largest.
+    pub fn c_layout(&self, t: TyId) -> Option<CLayout> {
+        let Ty::Adt(id, _) = self.get(t) else { return None };
+        let def = self.adt(*id);
+        let packed = def.c_layout?;
+        let AdtKind::Struct(fs) = &def.kind else { return None };
+        let (mut at, mut align) = (0u32, 1u32);
+        let mut fields = vec![];
+        for f in fs {
+            let size = self.scalar_size(f.ty)?;
+            let a = if packed { 1 } else { size };
+            at = at.next_multiple_of(a);
+            fields.push((at, f.ty));
+            at += size;
+            align = align.max(a);
+        }
+        Some(CLayout { fields, size: at.next_multiple_of(align), align })
+    }
+
+    /// Size of a value in raw memory: a scalar or a `@layout(c)` struct.
+    pub fn mem_size(&self, t: TyId) -> Option<u32> {
+        self.scalar_size(t).or_else(|| self.c_layout(t).map(|l| l.size))
+    }
+
     /// Size in bytes of a value stored through `Ptr[T]`: numbers, `Bool`,
     /// `Char` and pointers, laid out as in C.
     pub fn scalar_size(&self, t: TyId) -> Option<u32> {
@@ -207,6 +249,7 @@ impl TyCtx {
             ]),
             item: None,
             public: true,
+            c_layout: None,
         };
         let res = AdtDef {
             name: "Res".into(),
@@ -217,6 +260,7 @@ impl TyCtx {
             ]),
             item: None,
             public: true,
+            c_layout: None,
         };
         let mut adt_by_name = HashMap::new();
         adt_by_name.insert("Opt".to_string(), AdtId(0));
@@ -426,8 +470,22 @@ impl<'a> Collector<'a> {
             kind,
             item: Some(item as u32),
             public,
+            c_layout: None,
         });
         self.cx.adt_by_name.insert(name.to_string(), id);
+    }
+
+    /// Fields of a `@layout(c)` struct must have a C representation.
+    fn check_c_fields(&mut self, s: &ast::StructDecl, fields: &[FieldDef]) {
+        if !s.generics.is_empty() {
+            self.err("E0307", s.name.span, format!("`@layout(c)` struct `{}` cannot be generic", s.name.name));
+        }
+        for (f, d) in s.fields.iter().zip(fields) {
+            if self.cx.scalar_size(d.ty).is_none() {
+                let shown = self.cx.show(d.ty);
+                self.err("E0307", f.ty.span, format!("field `{}` of `@layout(c)` struct `{}` has type `{shown}`; C layout needs numbers, `Bool`, `Char` or `Ptr`", f.name.name, s.name.name));
+            }
+        }
     }
 
     /// Pass 2: lower every signature and layout.
@@ -443,7 +501,13 @@ impl<'a> Collector<'a> {
                     let env = self.env_for(&s.generics);
                     let fields = self.fields(&s.fields, &env);
                     let id = self.cx.adt_by_name[&s.name.name];
-                    self.cx.adts[id.0 as usize].kind = AdtKind::Struct(fields);
+                    let c = c_layout_attr(item);
+                    if c.is_some() {
+                        self.check_c_fields(s, &fields);
+                    }
+                    let def = &mut self.cx.adts[id.0 as usize];
+                    def.kind = AdtKind::Struct(fields);
+                    def.c_layout = c;
                 }
                 ItemKind::Enum(e) => {
                     let env = self.env_for(&e.generics);
