@@ -140,3 +140,116 @@ fn syntax_errors_and_non_ascii_positions() {
     c.notify("exit", "null");
     assert!(!c.child.wait().unwrap().success());
 }
+
+const PROJECT: &str = "use std.fs\nuse std.math\n\n/// A point.\nstruct Point {\n    x: Int\n    y: Int\n}\n\nenum Shape {\n    Dot\n    Circle(Float)\n}\n\nimpl Point {\n    fn norm(self) -> Int {\n        self.x + self.y\n    }\n}\n\nfn total(xs: List[Int]) -> Int {\n    xs.sum()\n}\n\npub fn main() !fs {\n    let p = Point { x: 1, y: 2 }\n    let n = p.norm()\n    let ys = [n, 3]\n    let _t = total(ys)\n    let _s = Shape.Dot\n    let _e = fs.exists(\"x\")\n    let _m = math.max(1, 2)\n}\n";
+
+fn locate(c: &mut Client, method: &str, uri: &str, line: u32, character: u32) -> Value {
+    c.request(method, &format!("{{\"textDocument\":{{\"uri\":{}}},\"position\":{{\"line\":{line},\"character\":{character}}}}}", json::str(uri)))
+}
+
+fn labels(reply: &Value) -> Vec<String> {
+    reply.get("result").unwrap().as_array().unwrap().iter().map(|i| i.get("label").and_then(Value::as_str).unwrap().to_string()).collect()
+}
+
+fn finish(mut c: Client) {
+    c.request("shutdown", "null");
+    c.notify("exit", "null");
+    assert!(c.child.wait().unwrap().success());
+}
+
+fn change(c: &mut Client, uri: &str, text: &str) {
+    c.notify("textDocument/didChange", &format!("{{\"textDocument\":{{\"uri\":{},\"version\":2}},\"contentChanges\":[{{\"text\":{}}}]}}", json::str(uri), json::str(text)));
+    c.read();
+}
+
+#[test]
+fn definitions_and_symbols() {
+    let mut c = Client::start();
+    c.request("initialize", "{}");
+    let uri = "file:///p.sq";
+    assert!(diagnostics(&c.open(uri, PROJECT)).is_empty());
+    let line_of = |needle: &str| PROJECT.lines().position(|l| l.contains(needle)).unwrap() as i64;
+    let start = |r: &Value| {
+        let s = r.get("result").unwrap().get("range").unwrap().get("start").unwrap();
+        (s.get("line").and_then(Value::as_i64).unwrap(), s.get("character").and_then(Value::as_i64).unwrap())
+    };
+    // A function, a local, a method and a type, each from a use.
+    let call = line_of("let _t = total(ys)") as u32;
+    assert_eq!(start(&locate(&mut c, "textDocument/definition", uri, call, 15)), (line_of("fn total"), 3));
+    assert_eq!(start(&locate(&mut c, "textDocument/definition", uri, call, 21)), (line_of("let ys"), 8));
+    let norm = line_of("let n = p.norm()") as u32;
+    assert_eq!(start(&locate(&mut c, "textDocument/definition", uri, norm, 16)), (line_of("fn norm"), 7));
+    let lit = line_of("let p = Point") as u32;
+    assert_eq!(start(&locate(&mut c, "textDocument/definition", uri, lit, 14)), (line_of("struct Point"), 7));
+    // A library name has no definition in the file.
+    let exists = line_of("fs.exists") as u32;
+    assert_eq!(locate(&mut c, "textDocument/definition", uri, exists, 20).get("result"), Some(&Value::Null));
+
+    let symbols = c.request("textDocument/documentSymbol", &format!("{{\"textDocument\":{{\"uri\":{}}}}}", json::str(uri)));
+    let list = symbols.get("result").unwrap().as_array().unwrap();
+    let top: Vec<(String, i64)> = list.iter().map(|s| (s.get("name").and_then(Value::as_str).unwrap().to_string(), s.get("kind").and_then(Value::as_i64).unwrap())).collect();
+    assert_eq!(top, [("Point".into(), 23), ("Shape".into(), 10), ("impl Point".into(), 5), ("total".into(), 12), ("main".into(), 12)]);
+    let children = |i: usize| -> Vec<String> { list[i].get("children").unwrap().as_array().unwrap().iter().map(|s| s.get("name").and_then(Value::as_str).unwrap().to_string()).collect() };
+    assert_eq!(children(0), ["x", "y"]);
+    assert_eq!(children(1), ["Dot", "Circle"]);
+    assert_eq!(children(2), ["norm"]);
+    finish(c);
+}
+
+#[test]
+fn code_actions_offer_the_fixes() {
+    let mut c = Client::start();
+    c.request("initialize", "{}");
+    let uri = "file:///f.sq";
+    let n = c.open(uri, "fn total(xs: List[Int]) -> Int {\n    xs.sum()\n}\npub fn main() {\n    let _t = totl([1])\n    let unused = 1\n}\n");
+    assert_eq!(diagnostics(&n).len(), 2);
+    let ask = |c: &mut Client, l1: u32, c1: u32, l2: u32, c2: u32| {
+        c.request("textDocument/codeAction", &format!("{{\"textDocument\":{{\"uri\":{}}},\"range\":{{\"start\":{{\"line\":{l1},\"character\":{c1}}},\"end\":{{\"line\":{l2},\"character\":{c2}}}}},\"context\":{{\"diagnostics\":[]}}}}", json::str(uri)))
+    };
+    // The cursor on the misspelled name gets the spelling fix, not the other one.
+    let r = ask(&mut c, 4, 15, 4, 15);
+    let actions = r.get("result").unwrap().as_array().unwrap();
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0].get("kind").and_then(Value::as_str), Some("quickfix"));
+    assert_eq!(actions[0].get("title").and_then(Value::as_str), Some("E0200: change to `total`"));
+    let edits = actions[0].get("edit").unwrap().get("changes").unwrap().get(uri).unwrap().as_array().unwrap();
+    assert_eq!(edits[0].get("newText").and_then(Value::as_str), Some("total"));
+    // A range over the whole file offers both; only the unused-binding fix is preferred.
+    let r = ask(&mut c, 0, 0, 7, 0);
+    let actions = r.get("result").unwrap().as_array().unwrap();
+    assert_eq!(actions.len(), 2);
+    assert_eq!(actions.iter().filter(|a| a.get("isPreferred") == Some(&Value::Bool(true))).count(), 1);
+    finish(c);
+}
+
+#[test]
+fn completion_of_names_and_members() {
+    let mut c = Client::start();
+    c.request("initialize", "{}");
+    let uri = "file:///c.sq";
+    c.open(uri, PROJECT);
+    let line_of = |text: &str, needle: &str| text.lines().position(|l| l.contains(needle)).unwrap() as u32;
+    // Each step edits a fresh copy of the project, as a person types one thing at a time.
+    let try_at = |c: &mut Client, from: &str, to: &str, col: u32| -> Vec<String> {
+        let text = PROJECT.replace(from, to);
+        change(c, uri, &text);
+        let at = line_of(&text, to);
+        labels(&locate(c, "textDocument/completion", uri, at, col))
+    };
+    // `fs.re` -> the module's members, filtered by the prefix typed so far.
+    assert_eq!(try_at(&mut c, "let _e = fs.exists(\"x\")", "let _e = fs.re", 18), ["read_text", "remove"]);
+    // `Shape.` -> variants.
+    assert_eq!(try_at(&mut c, "let _s = Shape.Dot", "let _s = Shape.", 19), ["Dot", "Circle"]);
+    // A value of a user struct -> fields and methods.
+    let mut got = try_at(&mut c, "let n = p.norm()", "let n = p.", 14);
+    got.sort();
+    assert_eq!(got, ["norm", "x", "y"]);
+    // A list -> list methods, by prefix.
+    assert_eq!(try_at(&mut c, "let _t = total(ys)", "let _t = ys.pu", 18), ["push"]);
+    // Plain names: items and the locals of the function, by prefix.
+    c.open("file:///n.sq", "use std.fs\nfn alpha() -> Int {\n    1\n}\npub fn main() {\n    let apple = alpha()\n    let _b = a\n}\n");
+    let mut got = labels(&locate(&mut c, "textDocument/completion", "file:///n.sq", 6, 14));
+    got.sort();
+    assert_eq!(got, ["alpha", "apple"]);
+    finish(c);
+}

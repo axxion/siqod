@@ -445,3 +445,286 @@ pub fn callers(p: &Project, name: &str) -> Vec<Span> {
     out.dedup();
     out
 }
+
+// ------------------------------------------------------------ editor queries
+
+/// The name of an item and where it is written.
+fn name_span(item: &Item) -> Option<Span> {
+    Some(match &item.kind {
+        ItemKind::Fn(f) => f.name.span,
+        ItemKind::Struct(s) => s.name.span,
+        ItemKind::Enum(e) => e.name.span,
+        ItemKind::Trait(t) => t.name.span,
+        ItemKind::Const(c) => c.name.span,
+        ItemKind::TypeAlias(t) => t.name.span,
+        _ => return None,
+    })
+}
+
+/// An entry of a document's outline.
+pub struct Symbol {
+    pub name: String,
+    /// LSP `SymbolKind`.
+    pub kind: u8,
+    pub range: Span,
+    pub selection: Span,
+    pub children: Vec<Symbol>,
+}
+
+/// A name offered by completion.
+pub struct Completion {
+    pub label: String,
+    /// LSP `CompletionItemKind`.
+    pub kind: u8,
+    pub detail: String,
+}
+
+/// The identifier containing byte `at`, or ending there.
+pub fn word_at(text: &str, at: usize) -> Option<(usize, usize)> {
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let at = at.min(text.len());
+    let mut lo = at;
+    while let Some(c) = text[..lo].chars().next_back().filter(|&c| is_word(c)) {
+        lo -= c.len_utf8();
+    }
+    let mut hi = at;
+    while let Some(c) = text[hi..].chars().next().filter(|&c| is_word(c)) {
+        hi += c.len_utf8();
+    }
+    (hi > lo).then_some((lo, hi))
+}
+
+impl Project {
+    fn user_item(&self, item: &Item) -> bool {
+        item.origin.is_none() && item.span.lo < self.user_len
+    }
+
+    /// Where the name at byte `at` of the user file is defined, if in the file.
+    pub fn definition(&self, text: &str, at: usize) -> Option<Span> {
+        let (lo, hi) = word_at(text, at)?;
+        let module = self.module();
+        let span = match self.c.res.uses.get(&(lo as u32)) {
+            Some(Def::Item(i)) => {
+                let item = &module.items[*i as usize];
+                match &item.kind {
+                    // A foreign declaration: the function inside the block.
+                    ItemKind::Extern(e) => e
+                        .items
+                        .iter()
+                        .find_map(|f| match &f.kind {
+                            ItemKind::Fn(d) if d.name.name == text[lo..hi] => Some(d.name.span),
+                            _ => None,
+                        })
+                        .unwrap_or(item.span),
+                    _ => name_span(item).unwrap_or(item.span),
+                }
+            }
+            Some(Def::Local(l)) => self.c.res.locals[*l as usize].span,
+            Some(Def::Import(i)) => module.items[*i as usize].span,
+            _ => self.method_definition(&text[lo..hi], hi as u32)?,
+        };
+        (span.hi <= self.user_len).then_some(span)
+    }
+
+    /// The method named `name` called at a call ending at `end`.
+    fn method_definition(&self, name: &str, end: u32) -> Option<Span> {
+        let (_, target) = self.c.tr.method_targets.iter().find(|((_, hi), t)| *hi == end && t.name == name)?;
+        let module = self.module();
+        match &target.origin {
+            crate::typeck::MethodOrigin::Impl(i) => {
+                let ItemKind::Impl(im) = &module.items[self.c.cx.impls[*i].item as usize].kind else { return None };
+                im.items.iter().find_map(|m| match &m.kind {
+                    ItemKind::Fn(f) if f.name.name == name => Some(f.name.span),
+                    _ => None,
+                })
+            }
+            crate::typeck::MethodOrigin::Trait(tr) => {
+                let item = module.items.iter().find(|i| matches!(&i.kind, ItemKind::Trait(t) if t.name.name == *tr))?;
+                let ItemKind::Trait(t) = &item.kind else { return None };
+                t.items.iter().find_map(|m| match &m.kind {
+                    ItemKind::Fn(f) if f.name.name == name => Some(f.name.span),
+                    _ => None,
+                })
+            }
+        }
+    }
+
+    /// The outline of the user file: items, with fields, variants and methods inside.
+    pub fn symbols(&self) -> Vec<Symbol> {
+        let mut out = vec![];
+        for item in self.module().items.iter().filter(|i| self.user_item(i)) {
+            let leaf = |name: &str, kind: u8, range: Span, selection: Span| Symbol { name: name.into(), kind, range, selection, children: vec![] };
+            let sym = match &item.kind {
+                ItemKind::Fn(f) => leaf(&f.name.name, 12, item.span, f.name.span),
+                ItemKind::Const(c) => leaf(&c.name.name, 14, item.span, c.name.span),
+                ItemKind::TypeAlias(t) => leaf(&t.name.name, 5, item.span, t.name.span),
+                ItemKind::Struct(s) => {
+                    let mut sym = leaf(&s.name.name, 23, item.span, s.name.span);
+                    sym.children = s.fields.iter().map(|f| leaf(&f.name.name, 8, f.name.span.to(f.ty.span), f.name.span)).collect();
+                    sym
+                }
+                ItemKind::Enum(e) => {
+                    let mut sym = leaf(&e.name.name, 10, item.span, e.name.span);
+                    sym.children = e.variants.iter().map(|v| leaf(&v.name.name, 22, v.name.span, v.name.span)).collect();
+                    sym
+                }
+                ItemKind::Trait(t) => {
+                    let mut sym = leaf(&t.name.name, 11, item.span, t.name.span);
+                    sym.children = methods(&t.items);
+                    sym
+                }
+                ItemKind::Impl(im) => {
+                    let target = type_head(&im.target).unwrap_or("?");
+                    let name = match im.trait_.as_ref().and_then(type_head) {
+                        Some(tr) => format!("impl {tr} for {target}"),
+                        None => format!("impl {target}"),
+                    };
+                    let mut sym = leaf(&name, 5, item.span, im.target.span);
+                    sym.children = methods(&im.items);
+                    sym
+                }
+                ItemKind::Test(t) => leaf(&format!("{} \"{}\"", if t.is_prop { "prop" } else { "test" }, t.name), 12, item.span, item.span),
+                ItemKind::Extern(e) => {
+                    let mut sym = leaf("extern", 3, item.span, item.span);
+                    sym.children = methods(&e.items);
+                    sym
+                }
+                ItemKind::Use(_) => continue,
+            };
+            out.push(sym);
+        }
+        out
+    }
+
+    /// Methods and associated functions of the type named `head`, with their signatures.
+    pub fn methods_of(&self, head: &str) -> Vec<Completion> {
+        let mut out: Vec<Completion> = vec![];
+        for item in &self.module().items {
+            let ItemKind::Impl(im) = &item.kind else { continue };
+            if type_head(&im.target) != Some(head) {
+                continue;
+            }
+            for m in &im.items {
+                let ItemKind::Fn(f) = &m.kind else { continue };
+                if m.vis == Vis::Private && im.trait_.is_none() && item.origin.is_some() {
+                    continue;
+                }
+                if out.iter().any(|c| c.label == f.name.name) {
+                    continue;
+                }
+                let is_method = f.params.first().is_some_and(|p| p.name.name == "self");
+                out.push(Completion { label: f.name.name.clone(), kind: if is_method { 2 } else { 3 }, detail: signature(self.src(), m) });
+            }
+        }
+        out
+    }
+
+    /// Fields of the struct named `name`.
+    pub fn fields_of(&self, name: &str) -> Vec<Completion> {
+        let Some(id) = self.c.cx.adt_by_name.get(name) else { return vec![] };
+        match &self.c.cx.adt(*id).kind {
+            crate::types::AdtKind::Struct(fs) => fs.iter().map(|f| Completion { label: f.name.clone(), kind: 5, detail: self.c.cx.show(f.ty) }).collect(),
+            _ => vec![],
+        }
+    }
+
+    /// Variants and associated functions of the user or library type `name`.
+    pub fn type_members(&self, name: &str) -> Vec<Completion> {
+        let mut out: Vec<Completion> = self.methods_of(name).into_iter().filter(|c| c.kind == 3).collect();
+        if let Some(id) = self.c.cx.adt_by_name.get(name)
+            && let crate::types::AdtKind::Enum(vs) = &self.c.cx.adt(*id).kind
+        {
+            out.extend(vs.iter().map(|v| Completion { label: v.name.clone(), kind: 20, detail: String::new() }));
+        }
+        out
+    }
+
+    /// Public members of a library module: `fs.read_text`, `math.PI`.
+    pub fn module_members(&self, module: &str) -> Vec<Completion> {
+        let prefix = format!("{module}.");
+        self.module()
+            .items
+            .iter()
+            .filter(|i| i.origin.as_deref() == Some(module) && i.vis != Vis::Private)
+            .filter_map(|item| {
+                let (name, kind) = match &item.kind {
+                    ItemKind::Fn(f) => (&f.name.name, 3),
+                    ItemKind::Const(c) => (&c.name.name, 21),
+                    ItemKind::Struct(s) => (&s.name.name, 7),
+                    ItemKind::Enum(e) => (&e.name.name, 13),
+                    _ => return None,
+                };
+                Some(Completion { label: name.strip_prefix(&prefix)?.to_string(), kind, detail: signature(self.src(), item) })
+            })
+            .collect()
+    }
+
+    /// Names usable at byte `at`: the file's items, imports, prelude names, and
+    /// the locals of the function around `at`.
+    pub fn names_in_scope(&self, at: u32) -> Vec<Completion> {
+        let mut out = vec![];
+        for item in &self.module().items {
+            if let ItemKind::Use(u) = &item.kind
+                && self.user_item(item)
+                && let Some(alias) = u.alias.as_ref().or(u.path.last())
+            {
+                out.push(Completion { label: alias.name.clone(), kind: 9, detail: u.path.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(".") });
+            }
+            if !self.user_item(item) {
+                continue;
+            }
+            let (name, kind) = match &item.kind {
+                ItemKind::Fn(f) => (&f.name.name, 3),
+                ItemKind::Struct(s) => (&s.name.name, 7),
+                ItemKind::Enum(e) => (&e.name.name, 13),
+                ItemKind::Trait(t) => (&t.name.name, 8),
+                ItemKind::Const(c) => (&c.name.name, 21),
+                ItemKind::TypeAlias(t) => (&t.name.name, 7),
+                _ => continue,
+            };
+            out.push(Completion { label: name.clone(), kind, detail: signature(self.src(), item) });
+        }
+        for name in ["some", "none", "ok", "err", "panic", "todo"] {
+            out.push(Completion { label: name.into(), kind: 3, detail: "prelude".into() });
+        }
+        // Locals of the function containing `at`.
+        let around = self.module().items.iter().find(|i| self.user_item(i) && i.span.lo <= at && at <= i.span.hi);
+        if let Some(item) = around {
+            for (i, l) in self.c.res.locals.iter().enumerate() {
+                if l.span.lo >= item.span.lo && l.span.hi <= at && !l.name.starts_with('_') {
+                    let detail = self.c.tr.local_types.get(i).map(|&t| self.c.cx.show(t)).unwrap_or_default();
+                    out.push(Completion { label: l.name.clone(), kind: 6, detail });
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether `name` is a module imported by the user file (possibly under an alias).
+    pub fn is_module(&self, name: &str) -> Option<String> {
+        crate::stdlib::module_of(self.module(), name).map(str::to_string)
+    }
+}
+
+/// Methods and functions among `items`, as outline entries.
+fn methods(items: &[Item]) -> Vec<Symbol> {
+    items
+        .iter()
+        .filter_map(|m| match &m.kind {
+            ItemKind::Fn(f) => Some(Symbol { name: f.name.name.clone(), kind: 6, range: m.span, selection: f.name.span, children: vec![] }),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The first line of an item's header: `pub fn name(params) -> Ret !effects`.
+fn signature(src: &str, item: &Item) -> String {
+    let end = match &item.kind {
+        ItemKind::Fn(f) => f.body.as_ref().map_or(item.span.hi, |b| b.span.lo),
+        ItemKind::Struct(s) => s.name.span.hi,
+        ItemKind::Enum(e) => e.name.span.hi,
+        _ => item.span.hi,
+    };
+    let text = &src[item.span.lo as usize..(end as usize).max(item.span.lo as usize)];
+    text.lines().next().unwrap_or("").trim().trim_end_matches('{').trim().to_string()
+}
