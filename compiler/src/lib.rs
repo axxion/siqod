@@ -15,6 +15,7 @@ pub(crate) mod jit;
 pub mod json;
 pub mod lexer;
 pub mod lower;
+pub mod manifest;
 pub mod lsp;
 pub mod ownership;
 pub mod parser;

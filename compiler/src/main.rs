@@ -12,11 +12,15 @@ use std::process::ExitCode;
 const HELP: &str = "siq — Siqod toolchain
 
 USAGE:
-    siq check [--json] <file.sq>...   Check files and report diagnostics
-    siq build <file.sq> [-o out] [--target windows|linux] [--check-leaks]
+    siq new <name>                    Create a package in a new directory
+    siq check [--json] [file.sq...]   Check files and report diagnostics
+    siq build [file.sq] [-o out] [--target windows|linux] [--check-leaks]
                                       Compile to a native executable (default: host)
-    siq run <file.sq> [-- args...]    Run `main` on the interpreter
-    siq test [--json] <file.sq>...    Run the tests of each file
+    siq run [file.sq] [-- args...]    Run `main` on the interpreter
+    siq test [--json] [file.sq...]    Run the tests of each file
+
+Without a file, commands work on the package around the current directory
+(the directory with `siq.toml`; its program starts at `src/main.sq`).
     siq fmt [--check] <file.sq>...    Format files in place (--check: only report)
     siq fix [--all] [--dry-run] <file.sq>...
                                       Apply safe fixes (--all: also guesses)
@@ -44,6 +48,7 @@ fn main() -> ExitCode {
         "run" => run(rest),
         "fmt" => fmt_cmd(rest),
         "lsp" => lsp_cmd(),
+        "new" => new_cmd(rest),
         "fix" => fix_cmd(rest),
         "ctx" => ctx_cmd(rest),
         "api" => api_cmd(rest),
@@ -65,6 +70,82 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+/// The package around the current directory, if there is one.
+fn current_package() -> Result<Option<siqod::manifest::Package>, ExitCode> {
+    let dir = std::env::current_dir().map_err(|e| {
+        eprintln!("error: cannot read the current directory: {e}");
+        ExitCode::from(2)
+    })?;
+    siqod::manifest::Package::find(&dir).map_err(|e| {
+        eprintln!("error: {e}");
+        ExitCode::from(2)
+    })
+}
+
+/// The files a command works on: those named, or else the package's program.
+fn inputs(args: &[String]) -> Result<Vec<String>, ExitCode> {
+    let named: Vec<String> = files(args).into_iter().cloned().collect();
+    if !named.is_empty() {
+        return Ok(named);
+    }
+    match current_package()? {
+        Some(p) => Ok(vec![p.main_file().to_string_lossy().into_owned()]),
+        None => {
+            eprintln!("error: no input files, and no `siq.toml` in this directory or above");
+            Err(ExitCode::from(2))
+        }
+    }
+}
+
+/// Like `inputs`, but a package means every source file under `src`.
+fn sources(args: &[String]) -> Result<Vec<String>, ExitCode> {
+    let named: Vec<String> = files(args).into_iter().cloned().collect();
+    if !named.is_empty() {
+        return Ok(named);
+    }
+    match current_package()? {
+        Some(p) => Ok(p.sources().into_iter().map(|f| f.to_string_lossy().into_owned()).collect()),
+        None => {
+            eprintln!("error: no input files, and no `siq.toml` in this directory or above");
+            Err(ExitCode::from(2))
+        }
+    }
+}
+
+fn new_cmd(args: &[String]) -> ExitCode {
+    let [name] = args else {
+        eprintln!("usage: siq new <name>");
+        return ExitCode::from(2);
+    };
+    let dir = std::path::Path::new(name);
+    let leaf = dir.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
+    if dir.exists() {
+        eprintln!("error: `{name}` already exists");
+        return ExitCode::FAILURE;
+    }
+    // The manifest is written last, so a name it rejects creates nothing.
+    let files = siqod::manifest::template(&leaf);
+    if let Err(e) = siqod::manifest::Manifest::parse(&files[0].1) {
+        eprintln!("error: {e}");
+        return ExitCode::FAILURE;
+    }
+    for (path, text) in &files {
+        let at = dir.join(path);
+        if let Some(parent) = at.parent()
+            && let Err(e) = std::fs::create_dir_all(parent)
+        {
+            eprintln!("error: cannot create `{}`: {e}", parent.display());
+            return ExitCode::FAILURE;
+        }
+        if let Err(e) = std::fs::write(&at, text) {
+            eprintln!("error: cannot write `{}`: {e}", at.display());
+            return ExitCode::FAILURE;
+        }
+    }
+    println!("created package `{leaf}` in {name}");
+    ExitCode::SUCCESS
 }
 
 fn load(path: &str) -> Result<SourceFile, ExitCode> {
@@ -90,15 +171,14 @@ fn report(diags: &mut [Diag], file: &SourceFile) {
 
 fn check(args: &[String]) -> ExitCode {
     let as_json = args.iter().any(|a| a == "--json");
-    let paths = files(args);
-    if paths.is_empty() {
-        eprintln!("error: no input files");
-        return ExitCode::from(2);
-    }
+    let paths = match inputs(args) {
+        Ok(p) => p,
+        Err(c) => return c,
+    };
     let mut failed = false;
     let mut outputs = vec![];
     for path in paths {
-        let file = match load(path) {
+        let file = match load(&path) {
             Ok(f) => f,
             Err(c) => return c,
         };
@@ -132,9 +212,21 @@ fn build(args: &[String]) -> ExitCode {
         None => !cfg!(windows),
     };
     let positional: Vec<&String> = args.iter().enumerate().filter(|(i, a)| !a.starts_with('-') && (*i == 0 || !matches!(args[i - 1].as_str(), "-o" | "--target"))).map(|(_, a)| a).collect();
-    let Some(path) = positional.first().map(|s| s.to_string()) else {
-        eprintln!("error: no input file");
-        return ExitCode::from(2);
+    let package = if positional.is_empty() {
+        match current_package() {
+            Ok(p) => p,
+            Err(c) => return c,
+        }
+    } else {
+        None
+    };
+    let path = match (positional.first(), &package) {
+        (Some(p), _) => p.to_string(),
+        (None, Some(pkg)) => pkg.main_file().to_string_lossy().into_owned(),
+        (None, None) => {
+            eprintln!("error: no input file, and no `siq.toml` in this directory or above");
+            return ExitCode::from(2);
+        }
     };
     let out = match args.iter().position(|a| a == "-o") {
         Some(i) => match args.get(i + 1) {
@@ -144,7 +236,15 @@ fn build(args: &[String]) -> ExitCode {
                 return ExitCode::from(2);
             }
         },
-        None => std::path::Path::new(&path).with_extension(if linux { "" } else { "exe" }).to_string_lossy().into_owned(),
+        // A package builds into its `target` directory, named after the package.
+        None => match &package {
+            Some(pkg) => {
+                let _ = std::fs::create_dir_all(pkg.target_dir());
+                let ext = if linux { "" } else { ".exe" };
+                pkg.target_dir().join(format!("{}{ext}", pkg.manifest.name)).to_string_lossy().into_owned()
+            }
+            None => std::path::Path::new(&path).with_extension(if linux { "" } else { "exe" }).to_string_lossy().into_owned(),
+        },
     };
     let file = match load(&path) {
         Ok(f) => f,
@@ -182,9 +282,9 @@ fn run(args: &[String]) -> ExitCode {
         Some(i) => (&args[..i], args[i + 1..].to_vec()),
         None => (args, vec![]),
     };
-    let Some(path) = files(args).first().map(|s| s.to_string()) else {
-        eprintln!("error: no input file");
-        return ExitCode::from(2);
+    let path = match inputs(args) {
+        Ok(p) => p[0].clone(),
+        Err(c) => return c,
     };
     let file = match load(&path) {
         Ok(f) => f,
@@ -214,11 +314,10 @@ fn run(args: &[String]) -> ExitCode {
 
 fn test(args: &[String]) -> ExitCode {
     let as_json = args.iter().any(|a| a == "--json");
-    let paths: Vec<String> = files(args).into_iter().cloned().collect();
-    if paths.is_empty() {
-        eprintln!("error: no input files");
-        return ExitCode::from(2);
-    }
+    let paths = match inputs(args) {
+        Ok(p) => p,
+        Err(c) => return c,
+    };
     driver::with_big_stack(move || {
         let (mut passed, mut failed) = (0, 0);
         let mut json_out = vec![];
@@ -273,14 +372,13 @@ fn test(args: &[String]) -> ExitCode {
 
 fn fmt_cmd(args: &[String]) -> ExitCode {
     let check = args.iter().any(|a| a == "--check");
-    let paths = files(args);
-    if paths.is_empty() {
-        eprintln!("error: no input files");
-        return ExitCode::from(2);
-    }
+    let paths = match sources(args) {
+        Ok(p) => p,
+        Err(c) => return c,
+    };
     let mut status = ExitCode::SUCCESS;
-    for path in paths {
-        let file = match load(path) {
+    for path in &paths {
+        let file = match load(&path) {
             Ok(f) => f,
             Err(c) => return c,
         };
@@ -308,14 +406,13 @@ fn fmt_cmd(args: &[String]) -> ExitCode {
 fn fix_cmd(args: &[String]) -> ExitCode {
     let all = args.iter().any(|a| a == "--all");
     let dry = args.iter().any(|a| a == "--dry-run");
-    let paths = files(args);
-    if paths.is_empty() {
-        eprintln!("error: no input files");
-        return ExitCode::from(2);
-    }
+    let paths = match sources(args) {
+        Ok(p) => p,
+        Err(c) => return c,
+    };
     let mut status = ExitCode::SUCCESS;
-    for path in paths {
-        let file = match load(path) {
+    for path in &paths {
+        let file = match load(&path) {
             Ok(f) => f,
             Err(c) => return c,
         };
@@ -455,7 +552,7 @@ fn sir_cmd(args: &[String]) -> ExitCode {
         eprintln!("error: no input file");
         return ExitCode::from(2);
     };
-    let file = match load(path) {
+    let file = match load(&path) {
         Ok(f) => f,
         Err(c) => return c,
     };
@@ -477,7 +574,7 @@ fn parse_cmd(args: &[String]) -> ExitCode {
         eprintln!("error: no input file");
         return ExitCode::from(2);
     };
-    let file = match load(path) {
+    let file = match load(&path) {
         Ok(f) => f,
         Err(c) => return c,
     };
