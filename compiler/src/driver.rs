@@ -1,0 +1,44 @@
+//! The compilation pipeline shared by the `siq` commands.
+
+use crate::diag::{self, Diag};
+use crate::lower::{self, Options};
+use crate::sir::Program;
+use crate::source::SourceFile;
+use crate::tyctx::TyCtx;
+
+/// Run every check. Diagnostics are appended to `diags`; returns the checked
+/// state needed for code generation when there are no errors.
+pub fn check(file: &SourceFile, diags: &mut Vec<Diag>) -> Option<Checked> {
+    let module = crate::parser::parse(file, diags);
+    if diag::has_syntax_errors(diags) {
+        return None;
+    }
+    let res = crate::resolve::resolve(&module, diags);
+    let mut cx = crate::tyctx::collect(&module, diags);
+    let tr = crate::typeck::check(&module, &res, &mut cx, diags);
+    crate::effects::check(&module, &res, &cx, &tr, diags);
+    crate::ownership::check(&module, &res, &cx, &tr, diags);
+    Some(Checked { module, res, cx, tr })
+}
+
+pub struct Checked {
+    pub module: crate::ast::Module,
+    pub res: crate::resolve::Resolution,
+    pub cx: TyCtx,
+    pub tr: crate::typeck::TypeckResult,
+}
+
+/// Check and lower to SIR. `None` if the file has errors.
+pub fn build(file: &SourceFile, diags: &mut Vec<Diag>, opts: Options) -> Option<(Program, TyCtx)> {
+    let mut c = check(file, diags)?;
+    if diag::has_errors(diags) {
+        return None;
+    }
+    let prog = lower::lower(&c.module, &c.res, &mut c.cx, &c.tr, opts);
+    Some((prog, c.cx))
+}
+
+/// Run `f` on a thread with a large stack (deeply recursive programs).
+pub fn with_big_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    std::thread::Builder::new().stack_size(512 << 20).spawn(f).expect("spawn interpreter thread").join().expect("interpreter thread panicked")
+}

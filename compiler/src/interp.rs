@@ -1,0 +1,733 @@
+//! SIR interpreter. Runs `comptime` code and tests, and serves as the
+//! reference semantics the native backend is checked against.
+//!
+//! Values are reference counted and copied on write (`Rc::make_mut`), which
+//! is exactly the value semantics of the language. Integer arithmetic is
+//! checked against the width of its static type.
+
+use std::cell::RefCell;
+use std::fmt::Write;
+use std::rc::Rc;
+
+use crate::sir::{BinOp, Const, Func, FuncId, Inst, Program, Term, UnOp, Value, ValueDef};
+use crate::tyctx::TyCtx;
+use crate::types::{AdtKind, Builtin, FloatTy, IntTy, Ty, TyId};
+
+#[derive(Clone, Debug)]
+pub enum Val {
+    Int(i128),
+    Float(f64),
+    Bool(bool),
+    Char(char),
+    Str(Rc<str>),
+    Unit,
+    /// Tuples and structs.
+    Agg(Rc<Vec<Val>>),
+    Variant(u32, Rc<Vec<Val>>),
+    Closure(FuncId, Rc<Vec<Val>>),
+    List(Rc<Vec<Val>>),
+    Range(i128, i128),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Trap {
+    pub msg: String,
+    /// Function names from the innermost frame outwards.
+    pub trace: Vec<String>,
+}
+
+type R<T> = Result<T, Trap>;
+
+fn trap<T>(msg: impl Into<String>) -> R<T> {
+    Err(Trap { msg: msg.into(), trace: vec![] })
+}
+
+pub struct Interp<'p> {
+    prog: &'p Program,
+    cx: &'p TyCtx,
+    depth: u32,
+    /// Remaining instruction budget (guards `comptime` against runaway loops).
+    pub fuel: u64,
+    /// Output of `io.print`; written to stdout when `echo` is set.
+    pub out: RefCell<String>,
+    pub echo: bool,
+}
+
+const MAX_DEPTH: u32 = 10_000;
+
+impl<'p> Interp<'p> {
+    pub fn new(prog: &'p Program, cx: &'p TyCtx) -> Self {
+        Interp { prog, cx, depth: 0, fuel: u64::MAX, out: RefCell::new(String::new()), echo: false }
+    }
+
+    pub fn call(&mut self, fid: FuncId, args: Vec<Val>) -> R<Val> {
+        if self.depth >= MAX_DEPTH {
+            return trap("stack overflow: recursion too deep");
+        }
+        self.depth += 1;
+        let f = self.prog.func(fid);
+        let r = self.run(f, args);
+        self.depth -= 1;
+        r.map_err(|mut t| {
+            t.trace.push(f.name.clone());
+            t
+        })
+    }
+
+    fn run(&mut self, f: &'p Func, args: Vec<Val>) -> R<Val> {
+        let mut vals: Vec<Val> = vec![Val::Unit; f.values.len()];
+        let mut block = f.entry();
+        let mut incoming = args;
+        loop {
+            let b = f.block(block);
+            for (p, v) in b.params.iter().zip(incoming.drain(..)) {
+                vals[p.0 as usize] = v;
+            }
+            for &v in &b.insts {
+                if self.fuel == 0 {
+                    return trap("evaluation budget exhausted");
+                }
+                self.fuel -= 1;
+                let ValueDef::Inst(inst) = &f.values[v.0 as usize].def else { continue };
+                let r = self.inst(f, inst, v, &vals)?;
+                vals[v.0 as usize] = r;
+            }
+            let get = |x: &Value| vals[x.0 as usize].clone();
+            match b.term.as_ref().expect("verified SIR") {
+                Term::Jump(t, a) => {
+                    incoming = a.iter().map(get).collect();
+                    block = *t;
+                }
+                Term::Branch(c, t, ta, e, ea) => {
+                    let Val::Bool(c) = get(c) else { return trap("branch on a non-boolean") };
+                    let (nb, args) = if c { (t, ta) } else { (e, ea) };
+                    incoming = args.iter().map(get).collect();
+                    block = *nb;
+                }
+                Term::Switch(v, cases, d) => {
+                    let Val::Int(k) = get(v) else { return trap("switch on a non-integer") };
+                    block = cases.iter().find(|(c, _)| *c as i128 == k).map(|(_, b)| *b).unwrap_or(*d);
+                }
+                Term::Return(v) => return Ok(get(v)),
+                Term::Trap(m) => return trap(m.clone()),
+                Term::Unreachable => return trap("entered unreachable code"),
+            }
+        }
+    }
+
+    fn int_ty(&self, t: TyId) -> Option<IntTy> {
+        match self.cx.get(t) {
+            Ty::Int(i) => Some(*i),
+            _ => None,
+        }
+    }
+
+    fn inst(&mut self, f: &'p Func, inst: &Inst, me: Value, vals: &[Val]) -> R<Val> {
+        let get = |x: &Value| vals[x.0 as usize].clone();
+        let ty = f.ty(me);
+        Ok(match inst {
+            Inst::Const(c) => match c {
+                Const::Int(i) => Val::Int(*i),
+                Const::Float(x) => Val::Float(*x),
+                Const::Bool(b) => Val::Bool(*b),
+                Const::Char(c) => Val::Char(*c),
+                Const::Str(s) => Val::Str(Rc::from(s.as_str())),
+                Const::Unit => Val::Unit,
+            },
+            Inst::Bin(op, a, b) => {
+                let it = self.int_ty(f.ty(*a));
+                bin(*op, get(a), get(b), it)?
+            }
+            Inst::Un(op, a) => match (op, get(a)) {
+                (UnOp::Neg, Val::Int(x)) => fit(-x, self.int_ty(ty))?,
+                (UnOp::Neg, Val::Float(x)) => Val::Float(-x),
+                (UnOp::Not, Val::Bool(b)) => Val::Bool(!b),
+                (UnOp::BitNot, Val::Int(x)) => match self.int_ty(ty) {
+                    Some(i) if !i.signed() => Val::Int(!x & ((1i128 << i.bits()) - 1)),
+                    _ => Val::Int(!x),
+                },
+                (op, v) => return trap(format!("cannot apply {op:?} to {v:?}")),
+            },
+            Inst::Call(fid, args) => self.call(*fid, args.iter().map(get).collect())?,
+            Inst::CallIndirect(c, args) => {
+                let c = get(c);
+                self.call_closure(&c, args.iter().map(get).collect())?
+            }
+            Inst::CallExtern(n, _) => return trap(format!("foreign function `{n}` cannot run in the interpreter")),
+            Inst::Asm(_) => return trap("`asm` cannot run in the interpreter"),
+            Inst::Builtin(name, args) => {
+                let arg_tys: Vec<TyId> = args.iter().map(|a| f.ty(*a)).collect();
+                self.builtin(name, args.iter().map(get).collect(), &arg_tys, ty)?
+            }
+            Inst::Tuple(xs) | Inst::Struct(_, xs) => Val::Agg(Rc::new(xs.iter().map(get).collect())),
+            Inst::TupleGet(v, i) | Inst::Field(v, i) => match get(v) {
+                Val::Agg(xs) => xs[*i as usize].clone(),
+                other => return trap(format!("field access on {other:?}")),
+            },
+            Inst::SetField(v, i, x) => match get(v) {
+                Val::Agg(mut xs) => {
+                    Rc::make_mut(&mut xs)[*i as usize] = get(x);
+                    Val::Agg(xs)
+                }
+                other => return trap(format!("field update on {other:?}")),
+            },
+            Inst::Variant(_, i, xs) => Val::Variant(*i, Rc::new(xs.iter().map(get).collect())),
+            Inst::Tag(v) => match get(v) {
+                Val::Variant(t, _) => Val::Int(t as i128),
+                other => return trap(format!("tag of {other:?}")),
+            },
+            Inst::VariantField(v, _, i) => match get(v) {
+                Val::Variant(_, xs) => xs[*i as usize].clone(),
+                other => return trap(format!("variant field of {other:?}")),
+            },
+            Inst::Closure(fid, caps) => Val::Closure(*fid, Rc::new(caps.iter().map(get).collect())),
+        })
+    }
+
+    pub fn call_closure(&mut self, c: &Val, args: Vec<Val>) -> R<Val> {
+        let Val::Closure(fid, caps) = c else { return trap("call of a non-function value") };
+        let mut all: Vec<Val> = caps.as_ref().clone();
+        all.extend(args);
+        self.call(*fid, all)
+    }
+
+    // ------------------------------------------------------------ library
+
+    fn builtin(&mut self, name: &str, mut a: Vec<Val>, tys: &[TyId], ret: TyId) -> R<Val> {
+        let unit_pair = |x: Val, recv: Val| Val::Agg(Rc::new(vec![x, recv]));
+        Ok(match name {
+            "list" => Val::List(Rc::new(a)),
+            "concat" => {
+                let mut s = String::new();
+                for v in &a {
+                    if let Val::Str(x) = v {
+                        s.push_str(x);
+                    }
+                }
+                Val::Str(Rc::from(s))
+            }
+            "show" | "Show.show" => Val::Str(Rc::from(self.show(&a[0], tys[0]))),
+            "eq" | "Eq.eq" => Val::Bool(cmp_vals(&a[0], &a[1]) == std::cmp::Ordering::Equal),
+            "cmp" => Val::Int(match cmp_vals(&a[0], &a[1]) {
+                std::cmp::Ordering::Less => 0,
+                std::cmp::Ordering::Equal => 1,
+                std::cmp::Ordering::Greater => 2,
+            }),
+            "Ord.cmp" => Val::Variant((cmp_vals(&a[0], &a[1]) as i8 + 1) as u32, Rc::new(vec![])),
+            "Clone.clone" => a.swap_remove(0),
+            "Default.default" => self.default_of(ret)?,
+            "Hash.hash" => Val::Int(hash(&a[0]) as i128),
+            "panic" => {
+                let msg = match &a[0] {
+                    Val::Str(s) => s.to_string(),
+                    v => format!("{v:?}"),
+                };
+                return trap(format!("panic: {msg}"));
+            }
+            "io.print" => {
+                let s = match &a[0] {
+                    Val::Str(s) => s.to_string(),
+                    v => self.show(v, tys[0]),
+                };
+                if self.echo {
+                    println!("{s}");
+                }
+                let mut out = self.out.borrow_mut();
+                out.push_str(&s);
+                out.push('\n');
+                Val::Unit
+            }
+            "range" => Val::Range(int(&a[0])?, int(&a[1])?),
+            "range_inclusive" => Val::Range(int(&a[0])?, int(&a[1])? + 1),
+            "len" | "List.len" | "Str.len" | "Range.len" => Val::Int(len(&a[0])?),
+            "index" => index(&a[0], &a[1])?,
+            "index_set" => match (a.swap_remove(0), int(&a[0])?, a.pop().unwrap()) {
+                (Val::List(mut xs), i, v) => {
+                    let n = xs.len();
+                    *Rc::make_mut(&mut xs).get_mut(i as usize).ok_or_else(|| oob(i, n))? = v;
+                    Val::List(xs)
+                }
+                (other, ..) => return trap(format!("cannot index-assign into {other:?}")),
+            },
+            "slice" => match (&a[0], &a[1]) {
+                (Val::List(xs), Val::Range(lo, hi)) => {
+                    let (lo, hi) = (*lo as usize, (*hi as usize).min(xs.len()));
+                    if lo > hi {
+                        return trap(format!("slice start {lo} is past its end {hi}"));
+                    }
+                    Val::List(Rc::new(xs[lo..hi].to_vec()))
+                }
+                (Val::Str(s), Val::Range(lo, hi)) => Val::Str(Rc::from(s.chars().skip(*lo as usize).take((*hi - *lo).max(0) as usize).collect::<String>())),
+                _ => return trap("unsupported slice"),
+            },
+            "List.push" => {
+                let v = a.pop().unwrap();
+                let Val::List(mut xs) = a.swap_remove(0) else { return trap("push on a non-list") };
+                Rc::make_mut(&mut xs).push(v);
+                unit_pair(Val::Unit, Val::List(xs))
+            }
+            "List.pop" => {
+                let Val::List(mut xs) = a.swap_remove(0) else { return trap("pop on a non-list") };
+                let r = Rc::make_mut(&mut xs).pop();
+                unit_pair(opt(r), Val::List(xs))
+            }
+            "List.reverse" => {
+                let Val::List(mut xs) = a.swap_remove(0) else { return trap("reverse on a non-list") };
+                Rc::make_mut(&mut xs).reverse();
+                unit_pair(Val::Unit, Val::List(xs))
+            }
+            "List.sort" => {
+                let Val::List(mut xs) = a.swap_remove(0) else { return trap("sort on a non-list") };
+                Rc::make_mut(&mut xs).sort_by(cmp_vals);
+                unit_pair(Val::Unit, Val::List(xs))
+            }
+            "List.clear" => unit_pair(Val::Unit, Val::List(Rc::new(vec![]))),
+            "List.get" => match index(&a[0], &a[1]) {
+                Ok(v) => opt(Some(v)),
+                Err(_) => opt(None),
+            },
+            "List.is_empty" | "Str.is_empty" => Val::Bool(len(&a[0])? == 0),
+            "List.contains" => match &a[0] {
+                Val::List(xs) => Val::Bool(xs.iter().any(|x| cmp_vals(x, &a[1]) == std::cmp::Ordering::Equal)),
+                _ => return trap("contains on a non-list"),
+            },
+            "List.map" | "List.filter" | "List.any" | "List.all" => {
+                let Val::List(xs) = &a[0] else { return trap("expected a list") };
+                let f = a[1].clone();
+                let mut out = vec![];
+                let mut flag = name == "List.all";
+                for x in xs.iter() {
+                    let r = self.call_closure(&f, vec![x.clone()])?;
+                    match name {
+                        "List.map" => out.push(r),
+                        "List.filter" => {
+                            if matches!(r, Val::Bool(true)) {
+                                out.push(x.clone());
+                            }
+                        }
+                        "List.any" => flag |= matches!(r, Val::Bool(true)),
+                        _ => flag &= matches!(r, Val::Bool(true)),
+                    }
+                }
+                match name {
+                    "List.map" | "List.filter" => Val::List(Rc::new(out)),
+                    _ => Val::Bool(flag),
+                }
+            }
+            "List.sum" => {
+                let Val::List(xs) = &a[0] else { return trap("sum on a non-list") };
+                let it = self.int_ty(ret);
+                let mut acc = if matches!(self.cx.get(ret), Ty::Float(_)) { Val::Float(0.0) } else { Val::Int(0) };
+                for x in xs.iter() {
+                    acc = bin(BinOp::Add, acc, x.clone(), it)?;
+                }
+                acc
+            }
+            "Opt.unwrap" | "Res.unwrap" | "Opt.expect" | "Res.expect" => match &a[0] {
+                Val::Variant(0, xs) => xs[0].clone(),
+                _ => {
+                    let why = match a.get(1) {
+                        Some(Val::Str(s)) => s.to_string(),
+                        _ => "called unwrap on an empty value".into(),
+                    };
+                    return trap(why);
+                }
+            },
+            "Opt.is_some" | "Res.is_ok" => Val::Bool(matches!(a[0], Val::Variant(0, _))),
+            "Opt.is_none" | "Res.is_err" => Val::Bool(matches!(a[0], Val::Variant(1, _))),
+            "Opt.or" | "Res.or" => match &a[0] {
+                Val::Variant(0, xs) => xs[0].clone(),
+                _ => a[1].clone(),
+            },
+            "Str.contains" => match (&a[0], &a[1]) {
+                (Val::Str(s), Val::Str(p)) => Val::Bool(s.contains(p.as_ref())),
+                _ => return trap("contains on a non-string"),
+            },
+            "Str.upper" | "Str.lower" | "Str.trim" => {
+                let Val::Str(s) = &a[0] else { return trap("expected a string") };
+                Val::Str(Rc::from(match name {
+                    "Str.upper" => s.to_uppercase(),
+                    "Str.lower" => s.to_lowercase(),
+                    _ => s.trim().to_string(),
+                }))
+            }
+            _ => return trap(format!("`{name}` is not available yet")),
+        })
+    }
+
+    fn default_of(&self, t: TyId) -> R<Val> {
+        Ok(match self.cx.get(t) {
+            Ty::Int(_) => Val::Int(0),
+            Ty::Float(_) => Val::Float(0.0),
+            Ty::Bool => Val::Bool(false),
+            Ty::Char => Val::Char('\0'),
+            Ty::Str => Val::Str(Rc::from("")),
+            Ty::Unit => Val::Unit,
+            Ty::Tuple(ts) => Val::Agg(Rc::new(ts.iter().map(|t| self.default_of(*t)).collect::<R<_>>()?)),
+            Ty::Builtin(Builtin::List, _) => Val::List(Rc::new(vec![])),
+            Ty::Adt(id, _) if *id == self.cx.opt => opt(None),
+            Ty::Adt(id, args) => match &self.cx.adt(*id).kind {
+                AdtKind::Struct(fs) => {
+                    let map: std::collections::HashMap<String, TyId> = self.cx.adt(*id).generics.iter().cloned().zip(args.iter().copied()).collect();
+                    let mut cx_fields = vec![];
+                    for f in fs {
+                        let ft = subst_ro(self.cx, f.ty, &map);
+                        cx_fields.push(self.default_of(ft)?);
+                    }
+                    Val::Agg(Rc::new(cx_fields))
+                }
+                AdtKind::Enum(_) => return trap("enums have no default value"),
+            },
+            _ => return trap("this type has no default value"),
+        })
+    }
+
+    /// Render a value as `Show` does for derived and built-in types.
+    pub fn show(&self, v: &Val, t: TyId) -> String {
+        let mut s = String::new();
+        self.show_into(&mut s, v, t, false);
+        s
+    }
+
+    fn show_into(&self, s: &mut String, v: &Val, t: TyId, nested: bool) {
+        match (v, self.cx.get(t)) {
+            (Val::Int(i), _) => {
+                let _ = write!(s, "{i}");
+            }
+            (Val::Float(x), Ty::Float(FloatTy::F32)) => {
+                let _ = write!(s, "{:?}", *x as f32);
+            }
+            (Val::Float(x), _) => {
+                let _ = write!(s, "{x:?}");
+            }
+            (Val::Bool(b), _) => {
+                let _ = write!(s, "{b}");
+            }
+            (Val::Char(c), _) => {
+                if nested {
+                    let _ = write!(s, "{c:?}");
+                } else {
+                    s.push(*c);
+                }
+            }
+            (Val::Str(x), _) => {
+                if nested {
+                    let _ = write!(s, "{:?}", x.as_ref());
+                } else {
+                    s.push_str(x);
+                }
+            }
+            (Val::Unit, _) => s.push_str("()"),
+            (Val::List(xs), Ty::Builtin(_, args)) => {
+                let et = args.first().copied().unwrap_or(t);
+                s.push('[');
+                for (i, x) in xs.iter().enumerate() {
+                    if i > 0 {
+                        s.push_str(", ");
+                    }
+                    self.show_into(s, x, et, true);
+                }
+                s.push(']');
+            }
+            (Val::Agg(xs), Ty::Tuple(ts)) => {
+                s.push('(');
+                for (i, (x, t)) in xs.iter().zip(ts.iter()).enumerate() {
+                    if i > 0 {
+                        s.push_str(", ");
+                    }
+                    self.show_into(s, x, *t, true);
+                }
+                s.push(')');
+            }
+            (Val::Agg(xs), Ty::Adt(id, args)) => {
+                let def = self.cx.adt(*id);
+                let map: std::collections::HashMap<String, TyId> = def.generics.iter().cloned().zip(args.iter().copied()).collect();
+                let AdtKind::Struct(fs) = &def.kind else { return };
+                let _ = write!(s, "{} {{ ", def.name);
+                for (i, (x, f)) in xs.iter().zip(fs).enumerate() {
+                    if i > 0 {
+                        s.push_str(", ");
+                    }
+                    let _ = write!(s, "{}: ", f.name);
+                    self.show_into(s, x, subst_ro(self.cx, f.ty, &map), true);
+                }
+                s.push_str(" }");
+            }
+            (Val::Variant(tag, xs), Ty::Adt(id, args)) => {
+                let def = self.cx.adt(*id);
+                let map: std::collections::HashMap<String, TyId> = def.generics.iter().cloned().zip(args.iter().copied()).collect();
+                let AdtKind::Enum(vs) = &def.kind else { return };
+                let var = &vs[*tag as usize];
+                s.push_str(&var.name);
+                if var.fields.is_empty() {
+                    return;
+                }
+                if var.named {
+                    s.push_str(" { ");
+                    for (i, (x, f)) in xs.iter().zip(&var.fields).enumerate() {
+                        if i > 0 {
+                            s.push_str(", ");
+                        }
+                        let _ = write!(s, "{}: ", f.name);
+                        self.show_into(s, x, subst_ro(self.cx, f.ty, &map), true);
+                    }
+                    s.push_str(" }");
+                } else {
+                    s.push('(');
+                    for (i, (x, f)) in xs.iter().zip(&var.fields).enumerate() {
+                        if i > 0 {
+                            s.push_str(", ");
+                        }
+                        self.show_into(s, x, subst_ro(self.cx, f.ty, &map), true);
+                    }
+                    s.push(')');
+                }
+            }
+            (Val::Range(a, b), _) => {
+                let _ = write!(s, "{a}..{b}");
+            }
+            (Val::Closure(..), _) => s.push_str("<function>"),
+            // Static type unknown (library results before the core library exists): use the runtime shape.
+            (Val::List(xs), _) => {
+                s.push('[');
+                for (i, x) in xs.iter().enumerate() {
+                    if i > 0 {
+                        s.push_str(", ");
+                    }
+                    self.show_into(s, x, t, true);
+                }
+                s.push(']');
+            }
+            (Val::Agg(xs), _) => {
+                s.push('(');
+                for (i, x) in xs.iter().enumerate() {
+                    if i > 0 {
+                        s.push_str(", ");
+                    }
+                    self.show_into(s, x, t, true);
+                }
+                s.push(')');
+            }
+            (v, _) => {
+                let _ = write!(s, "{v:?}");
+            }
+        }
+    }
+}
+
+/// Substitution without interning (the interpreter only reads the type context).
+fn subst_ro(cx: &TyCtx, t: TyId, map: &std::collections::HashMap<String, TyId>) -> TyId {
+    match cx.get(t) {
+        Ty::Param(n) => map.get(n).copied().unwrap_or(t),
+        _ => t,
+    }
+}
+
+fn opt(v: Option<Val>) -> Val {
+    match v {
+        Some(x) => Val::Variant(0, Rc::new(vec![x])),
+        None => Val::Variant(1, Rc::new(vec![])),
+    }
+}
+
+fn int(v: &Val) -> R<i128> {
+    match v {
+        Val::Int(i) => Ok(*i),
+        other => trap(format!("expected an integer, found {other:?}")),
+    }
+}
+
+fn len(v: &Val) -> R<i128> {
+    Ok(match v {
+        Val::List(xs) => xs.len() as i128,
+        Val::Str(s) => s.chars().count() as i128,
+        Val::Range(a, b) => (b - a).max(0),
+        other => return trap(format!("length of {other:?}")),
+    })
+}
+
+fn oob(i: i128, n: usize) -> Trap {
+    Trap { msg: format!("index {i} out of bounds for length {n}"), trace: vec![] }
+}
+
+fn index(c: &Val, i: &Val) -> R<Val> {
+    let i = int(i)?;
+    match c {
+        Val::List(xs) => {
+            if i < 0 || i as usize >= xs.len() {
+                return Err(oob(i, xs.len()));
+            }
+            Ok(xs[i as usize].clone())
+        }
+        Val::Str(s) => s.chars().nth(i.max(0) as usize).map(Val::Char).ok_or_else(|| oob(i, s.chars().count())),
+        Val::Range(a, b) => {
+            if i < 0 || a + i >= *b {
+                return Err(oob(i, (b - a).max(0) as usize));
+            }
+            Ok(Val::Int(a + i))
+        }
+        other => trap(format!("cannot index {other:?}")),
+    }
+}
+
+/// Keep an integer result inside its type's range, trapping on overflow.
+fn fit(x: i128, t: Option<IntTy>) -> R<Val> {
+    let t = t.unwrap_or(IntTy::I64);
+    let bits = t.bits();
+    let (lo, hi) = if t.signed() { (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1) } else { (0, (1i128 << bits) - 1) };
+    if x < lo || x > hi {
+        return trap(format!("integer overflow: {x} does not fit in {}", t.name()));
+    }
+    Ok(Val::Int(x))
+}
+
+fn bin(op: BinOp, a: Val, b: Val, it: Option<IntTy>) -> R<Val> {
+    use BinOp::*;
+    Ok(match (a, b) {
+        (Val::Int(x), Val::Int(y)) => match op {
+            Add => fit(x + y, it)?,
+            Sub => fit(x - y, it)?,
+            Mul => fit(x.checked_mul(y).ok_or_else(|| Trap { msg: "integer overflow".into(), trace: vec![] })?, it)?,
+            Div | Rem => {
+                if y == 0 {
+                    return trap("division by zero");
+                }
+                let r = if op == Div { x / y } else { x % y };
+                fit(r, it)?
+            }
+            And => Val::Int(x & y),
+            Or => Val::Int(x | y),
+            Xor => Val::Int(x ^ y),
+            Shl | Shr => {
+                let bits = it.unwrap_or(IntTy::I64).bits() as i128;
+                if !(0..bits).contains(&y) {
+                    return trap(format!("shift by {y} is out of range for a {bits}-bit integer"));
+                }
+                if op == Shl {
+                    let mask = if bits == 128 { -1 } else { (1i128 << bits) - 1 };
+                    let r = (x << y) & mask;
+                    // Re-interpret as signed when needed.
+                    let r = if it.unwrap_or(IntTy::I64).signed() && r >> (bits - 1) & 1 == 1 { r - (1i128 << bits) } else { r };
+                    Val::Int(r)
+                } else {
+                    Val::Int(x >> y)
+                }
+            }
+            Eq => Val::Bool(x == y),
+            Ne => Val::Bool(x != y),
+            Lt => Val::Bool(x < y),
+            Le => Val::Bool(x <= y),
+            Gt => Val::Bool(x > y),
+            Ge => Val::Bool(x >= y),
+        },
+        (Val::Float(x), Val::Float(y)) => match op {
+            Add => Val::Float(x + y),
+            Sub => Val::Float(x - y),
+            Mul => Val::Float(x * y),
+            Div => Val::Float(x / y),
+            Rem => Val::Float(x % y),
+            Eq => Val::Bool(x == y),
+            Ne => Val::Bool(x != y),
+            Lt => Val::Bool(x < y),
+            Le => Val::Bool(x <= y),
+            Gt => Val::Bool(x > y),
+            Ge => Val::Bool(x >= y),
+            _ => return trap("bit operation on floats"),
+        },
+        (a, b) => match op {
+            Eq => Val::Bool(cmp_vals(&a, &b) == std::cmp::Ordering::Equal),
+            Ne => Val::Bool(cmp_vals(&a, &b) != std::cmp::Ordering::Equal),
+            Lt => Val::Bool(cmp_vals(&a, &b) == std::cmp::Ordering::Less),
+            Le => Val::Bool(cmp_vals(&a, &b) != std::cmp::Ordering::Greater),
+            Gt => Val::Bool(cmp_vals(&a, &b) == std::cmp::Ordering::Greater),
+            Ge => Val::Bool(cmp_vals(&a, &b) != std::cmp::Ordering::Less),
+            _ => return trap(format!("cannot apply {op:?} to {a:?} and {b:?}")),
+        },
+    })
+}
+
+/// Structural ordering used by derived `Eq`/`Ord` and the built-in collections.
+pub fn cmp_vals(a: &Val, b: &Val) -> std::cmp::Ordering {
+    use std::cmp::Ordering::*;
+    match (a, b) {
+        (Val::Int(x), Val::Int(y)) => x.cmp(y),
+        (Val::Float(x), Val::Float(y)) => x.partial_cmp(y).unwrap_or(Equal),
+        (Val::Bool(x), Val::Bool(y)) => x.cmp(y),
+        (Val::Char(x), Val::Char(y)) => x.cmp(y),
+        (Val::Str(x), Val::Str(y)) => x.cmp(y),
+        (Val::Unit, Val::Unit) => Equal,
+        (Val::Agg(x), Val::Agg(y)) | (Val::List(x), Val::List(y)) => {
+            for (p, q) in x.iter().zip(y.iter()) {
+                let o = cmp_vals(p, q);
+                if o != Equal {
+                    return o;
+                }
+            }
+            x.len().cmp(&y.len())
+        }
+        (Val::Variant(t, x), Val::Variant(u, y)) => t.cmp(u).then_with(|| {
+            for (p, q) in x.iter().zip(y.iter()) {
+                let o = cmp_vals(p, q);
+                if o != Equal {
+                    return o;
+                }
+            }
+            Equal
+        }),
+        (Val::Range(a, b), Val::Range(c, d)) => (a, b).cmp(&(c, d)),
+        _ => Equal,
+    }
+}
+
+fn hash(v: &Val) -> u64 {
+    // FNV-1a over a structural encoding.
+    fn go(v: &Val, h: &mut u64) {
+        let mut eat = |bytes: &[u8]| {
+            for b in bytes {
+                *h ^= *b as u64;
+                *h = h.wrapping_mul(0x100000001b3);
+            }
+        };
+        match v {
+            Val::Int(i) => eat(&i.to_le_bytes()),
+            Val::Float(x) => eat(&x.to_bits().to_le_bytes()),
+            Val::Bool(b) => eat(&[*b as u8]),
+            Val::Char(c) => eat(&(*c as u32).to_le_bytes()),
+            Val::Str(s) => eat(s.as_bytes()),
+            Val::Unit => eat(&[0]),
+            Val::Agg(xs) | Val::List(xs) => xs.iter().for_each(|x| go(x, h)),
+            Val::Variant(t, xs) => {
+                eat(&t.to_le_bytes());
+                xs.iter().for_each(|x| go(x, h));
+            }
+            Val::Range(a, b) => {
+                eat(&a.to_le_bytes());
+                eat(&b.to_le_bytes());
+            }
+            Val::Closure(f, _) => eat(&f.0.to_le_bytes()),
+        }
+    }
+    let mut h = 0xcbf29ce484222325u64;
+    go(v, &mut h);
+    h
+}
+
+/// Result of running one test.
+#[derive(Debug)]
+pub struct TestOutcome {
+    pub name: String,
+    pub result: Result<(), Trap>,
+    pub micros: u128,
+}
+
+/// Run every test of a program.
+pub fn run_tests(prog: &Program, cx: &TyCtx) -> Vec<TestOutcome> {
+    let mut out = vec![];
+    for (name, fid) in &prog.tests {
+        let mut it = Interp::new(prog, cx);
+        let start = std::time::Instant::now();
+        let r = it.call(*fid, vec![]).map(|_| ());
+        out.push(TestOutcome { name: name.clone(), result: r, micros: start.elapsed().as_micros() });
+    }
+    out
+}

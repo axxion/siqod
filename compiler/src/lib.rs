@@ -3,8 +3,10 @@
 pub mod ast;
 pub mod consteval;
 pub mod diag;
+pub mod driver;
 pub mod effects;
 pub mod exhaust;
+pub mod interp;
 pub mod json;
 pub mod lexer;
 pub mod lower;

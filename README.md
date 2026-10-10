@@ -40,17 +40,18 @@ A non-exhaustive `match`, as reported by `siq check --json`:
 
 ## Status
 
-Early development. The front end is complete; code generation is next.
+Early development. The front end is complete and programs run on the SIR interpreter; the native backend is next.
 
 | Component | State |
 |---|---|
 | Lexer, error-recovering parser | done |
 | Name resolution, naming rules | done |
 | Type inference, generics, traits, methods | done |
-| Exhaustiveness and reachability | done |
-| Contracts, effects, ownership checks | in progress |
-| SIR, native x86-64 backend, PE/ELF linker | planned |
-| Core library, formatter, test runner | planned |
+| Exhaustiveness, contracts, effects, ownership | done |
+| SIR (SSA) and lowering | done |
+| Interpreter, `siq run`, `siq test` | done |
+| Native x86-64 backend, PE/ELF linker | next |
+| Core library, formatter | planned |
 
 See [docs/roadmap.md](docs/roadmap.md) and [docs/tasks.md](docs/tasks.md).
 
@@ -61,8 +62,9 @@ Requires a recent stable Rust toolchain. The compiler has no dependencies.
 ```
 cd compiler
 cargo build --release
-./target/release/siq check ../examples/shapes.sq
-./target/release/siq explain E0430
+./target/release/siq run ../examples/hello.sq
+./target/release/siq test ../examples/shapes.sq
+./target/release/siq check --json ../examples/errors.sq
 ```
 
 ## Documentation
