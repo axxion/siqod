@@ -284,3 +284,17 @@ fn parse_float_natively() {
 fn json_natively() {
     assert_eq!(same("json", "use std.io\nuse std.json\n\npub fn main() !io !panic {\n    let text = \" \\{\\\"name\\\": \\\"Ada\\\\u00e9\\\\ud83d\\\\ude00\\\", \\\"age\\\": 36, \\\"tags\\\": [true, null, -1.5e3, 0.1], \\\"nested\\\": \\{\\\"x\\\": [], \\\"q\\\": \\\"a\\\\\\\"b\\\\\\\\c\\\\n\\\"}} \"\n    match json.parse(text) {\n        ok(v) => {\n            io.print(json.print(v))\n            io.print(\"{v.get(\"age\").unwrap().as_int().unwrap()} {v.get(\"name\").unwrap().as_text().unwrap()} {v.get(\"tags\").unwrap().at(2).unwrap().as_float().unwrap()}\")\n        }\n        err(_) => io.print(\"error\")\n    }\n    for bad in [\"\", \"[1,]\", \"\\{\\\"a\\\" 1}\", \"01\", \"\\\"\\\\x\\\"\", \"[1] x\", \"tru\", \"\\\"a\", \"[\\\"\\\\ud800\\\"]\"] {\n        match json.parse(bad) {\n            ok(_) => io.print(\"accepted {bad}\")\n            err(json.Err.Syntax(at, why)) => io.print(\"{at}: {why}\")\n            err(_) => io.print(\"other\")\n        }\n    }\n}\n"), "{\"name\":\"Adaé😀\",\"age\":36,\"tags\":[true,null,-1500,0.1],\"nested\":{\"x\":[],\"q\":\"a\\\"b\\\\c\\n\"}}\n36 Adaé😀 -1500.0\n0: expected a value\n3: expected a value\n5: expected `:`\n1: expected end of input\n2: expected an escape such as `\\n` or `\\u0041`\n4: expected end of input\n0: expected a value\n2: expected `\"`\n8: expected a low surrogate `\\uDC00`-`\\uDFFF`\n");
 }
+
+/// A real C library: the SQLite example opens an in-memory database, creates
+/// and fills a table, reads rows back and reports a failing statement.
+#[test]
+fn sqlite_example() {
+    let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../examples/sqlite.sq")).unwrap();
+    #[cfg(target_os = "linux")]
+    let src = src.replace("@link(\"winsqlite3\")", "@link(\"libsqlite3.so.0\")");
+    let path = exe("sqlite", Box::leak(src.into_boxed_str()));
+    let out = Command::new(&path).output().unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), "true true\n2:Grace 3:Linus\nfalse\n");
+}

@@ -48,7 +48,7 @@ Work proceeds top to bottom. A task is done when it is implemented, covered by t
 - [x] 1.10f-1 `Str.parse_float` in Siqod: correctly rounded, natively
 - [x] 1.10f-2 `std.json`: values, parsing, printing
 - [x] 1.10f-3 `@derive(Json)`, `json.encode` and `json.decode[T]`
-- [ ] 1.14e A real C library: SQLite through `extern "c"`
+- [x] 1.14e A real C library: SQLite through `extern "c"`
 
 ## Phase 2
 
@@ -105,3 +105,4 @@ Work proceeds top to bottom. A task is done when it is implemented, covered by t
 - **1.10f-1** `Str.parse_float` is Siqod: the decimal value becomes an exact ratio of big integers, reduced by long division to a 53-bit quotient rounded half to even, with subnormals rescaled to 2^-1074 and overflow to infinity; syntax is decimal only (`.5`, `5.`, exponents; no `inf` or `nan`). `Float.from_bits` joins `bits`; built-in numeric types resolve associated functions (`Float.from_bits`). 1500 random inputs, from long mantissas to the edges of the range, parse bit for bit as Rust does, natively.
 - **1.10f-2** `std.json` in Siqod: `json.Value` (members kept in order), a recursive-descent parser (escapes and surrogate pairs, strict numbers through `parse_float`, a nesting limit, errors with byte offsets) and a compact printer (integral numbers without a fraction, non-finite numbers as `null`). It runs natively with the interpreter's output. Calls through a module now check `mut` arguments, which caught a missing `mut` in the library itself.
 - **1.10f-3** `@derive(Json)`: `json.to_value` and `json.from_value` convert by type (structs as objects, field-less variants as names, others as single-member objects, `Opt` as `null`, missing optional fields as `none`) with `Shape(path, expected)` errors; `json.encode` and `json.decode[T]` sit on top. Library functions take explicit generic arguments (`json.decode[User](text)`). The conversion is interpreter-only until `comptime` derives (2.4). The `users.sq` example (also in the README and design) returned a bare value where a result was expected; it is fixed.
+- **1.14e** `examples/sqlite.sq` drives SQLite through `extern "c"`: opens an in-memory database, runs statements, prepares a query and reads integer and text columns, using `Ptr[Ptr[U8]]` out-parameters and C strings; it runs natively against Windows' `winsqlite3.dll` (and `libsqlite3.so.0` on Linux) with no leaks. Per-target library names are left for later. `let none = ...` and similar now report that built-in names cannot be rebound, instead of a type mismatch.

@@ -748,6 +748,16 @@ impl<'a> Resolver<'a> {
                     self.ty(t);
                 }
                 self.expr(init);
+                // `let none = ...` reads as the pattern `none`, not a new name.
+                if let PatKind::Path(path) = &pat.kind
+                    && path.len() == 1
+                    && BUILTIN_VALUES.contains(&path[0].name.as_str())
+                {
+                    self.diags.push(
+                        Diag::error("E0201", path[0].span, format!("`{}` is a built-in name and cannot be redefined", path[0].name))
+                            .note("choose another name for the binding"),
+                    );
+                }
                 self.pat(pat);
             }
             StmtKind::Var { name, ty, init } => {
