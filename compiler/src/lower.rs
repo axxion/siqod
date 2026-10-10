@@ -1339,7 +1339,6 @@ impl<'l, 'a> FnLower<'l, 'a> {
         let bool_t = self.l.cx.common.bool;
         let it = self.ty_of(iter);
         let elem_t = match self.l.cx.get(it).clone() {
-            Ty::Builtin(Builtin::Map, a) => self.l.cx.intern(Ty::Tuple(vec![a[0], a[1]])),
             Ty::Builtin(_, a) if !a.is_empty() => a[0],
             Ty::Str => self.l.cx.common.char,
             Ty::Bytes => self.l.cx.intern(Ty::Int(IntTy::U8)),

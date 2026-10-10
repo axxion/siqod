@@ -470,6 +470,28 @@ impl<'p> Interp<'p> {
                 let r = Rc::make_mut(&mut xs).pop();
                 unit_pair(opt(r), Val::List(xs))
             }
+            "List.insert" | "List.set" | "List.remove" => {
+                let Val::List(mut xs) = a.remove(0) else { return trap("expected a list") };
+                let i = int(&a[0])?;
+                let n = xs.len();
+                let v = Rc::make_mut(&mut xs);
+                let out = match name {
+                    "List.insert" => {
+                        if i < 0 || i as usize > n {
+                            return Err(oob(i, n));
+                        }
+                        v.insert(i as usize, a[1].clone());
+                        Val::Unit
+                    }
+                    _ if i < 0 || i as usize >= n => return Err(oob(i, n)),
+                    "List.set" => {
+                        v[i as usize] = a[1].clone();
+                        Val::Unit
+                    }
+                    _ => v.remove(i as usize),
+                };
+                unit_pair(out, Val::List(xs))
+            }
             "List.reverse" => {
                 let Val::List(mut xs) = a.swap_remove(0) else { return trap("reverse on a non-list") };
                 Rc::make_mut(&mut xs).reverse();

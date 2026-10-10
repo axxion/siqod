@@ -131,7 +131,7 @@ test "greet without email" {
 | `F32 F64`, `Float` = `F64` | Floating point. |
 | `Bool`, `Char` | `Char` is a Unicode scalar value. |
 | `Str`, `Bytes` | Immutable UTF-8 text; raw bytes. |
-| `List[T] Map[K, V] Set[T]` | Collections. |
+| `List[T] Map[K, V] Set[T]` | Collections. `Map` and `Set` keep keys ordered (`K: Ord`); read with `m.get(k)`, iterate with `m.entries()`. |
 | `Array[T, N]` | Fixed size, stored inline. |
 | `Slice[T]` | A view into a sequence; parameters only. |
 | `Opt[T]` | `some(x)` or `none`. Replaces null. |
@@ -371,7 +371,7 @@ fn to_json[T](v: T) -> Str {
 
 ## 11. Platforms and low-level access
 
-The standard library is Siqod source shipped inside `siq`. `core` (methods of `List`, `Str`, `Opt`, `Res`) is always present; other modules join through `use std.<module>`. Operations that need the machine are declared `@intrinsic` and implemented by the compiler; everything else (`Opt.unwrap`, `math.gcd`, ...) is ordinary Siqod, checked and compiled like user code.
+The standard library is Siqod source shipped inside `siq`. `core` (methods of `List`, `Str`, `Opt`, `Res`; `Map`, `Set`) is always present; other modules join through `use std.<module>`. Operations that need the machine are declared `@intrinsic` and implemented by the compiler; everything else (`Opt.unwrap`, `math.gcd`, ...) is ordinary Siqod, checked and compiled like user code.
 
 | Library layer | Contents | Requires |
 |---|---|---|

@@ -56,8 +56,6 @@ pub enum FloatTy {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Builtin {
     List,
-    Map,
-    Set,
     Array,
     Slice,
     Ref,
@@ -74,8 +72,6 @@ pub enum Builtin {
 impl Builtin {
     pub const ALL: &[(&str, Builtin, usize)] = &[
         ("List", Builtin::List, 1),
-        ("Map", Builtin::Map, 2),
-        ("Set", Builtin::Set, 1),
         ("Array", Builtin::Array, 2),
         ("Slice", Builtin::Slice, 1),
         ("Ref", Builtin::Ref, 1),

@@ -1,4 +1,5 @@
-//! The standard library: checked like user code, run on the interpreter and natively.
+//! The standard library: checked like user code, run on the interpreter (with
+//! shadow reference counts) and natively.
 
 use siqod::driver;
 use siqod::interp::Interp;
@@ -13,8 +14,14 @@ fn interp(src: &'static str) -> Result<String, String> {
             panic!("{}", siqod::diag::render_human(&diags, &file));
         };
         let mut it = Interp::new(&prog, &cx);
+        it.rc = Some(Default::default());
         let r = it.call(prog.main.unwrap(), vec![]);
         let out = it.out.borrow().clone();
+        let sh = it.rc.take().unwrap();
+        assert!(sh.errors.is_empty(), "{:#?}", sh.errors);
+        if r.is_ok() {
+            assert_eq!(sh.live(), 0, "leaked objects");
+        }
         r.map(|_| out).map_err(|t| t.msg)
     })
 }
@@ -54,10 +61,9 @@ fn unknown_members_and_effects() {
     assert!(codes("pub fn main() {\n}\n").is_empty());
 }
 
+/// Build `src` with leak checks, run it, return the process output.
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
-#[test]
-fn library_runs_natively() {
-    let src = "use std.io\nuse std.math\nfn half(n: Int) -> Opt[Int] {\n    if n % 2 == 0 { some(n / 2) } else { none }\n}\npub fn main() !io !panic {\n    io.print(\"{math.gcd(-1071, 462)} {math.pow(3, 13)} {math.max(4, 2)} {half(10).unwrap()} {half(3).unwrap_or(-1)}\")\n    io.print(\"{math.sqrt(16.0) == 4.0}\")\n    let _boom = half(1).expect(\"odd input\")\n}\n";
+fn native(src: &str) -> std::process::Output {
     let file = SourceFile::new("t.sq", src);
     let mut diags = vec![];
     let (prog, mut cx) = driver::build(&file, &mut diags, Options::default()).unwrap();
@@ -66,7 +72,9 @@ fn library_runs_natively() {
     let bytes = siqod::pe::build_exe(&prog, &mut cx, opts).unwrap();
     #[cfg(target_os = "linux")]
     let bytes = siqod::elf::build_elf(&prog, &mut cx, opts).unwrap();
-    let path = std::env::temp_dir().join(format!("siqod-std-{}.exe", std::process::id()));
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("siqod-std-{}-{n}.exe", std::process::id()));
     std::fs::write(&path, bytes).unwrap();
     #[cfg(unix)]
     {
@@ -75,7 +83,76 @@ fn library_runs_natively() {
     }
     let out = std::process::Command::new(&path).output().unwrap();
     let _ = std::fs::remove_file(&path);
-    assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), "21 1594323 4 5 -1\ntrue\n");
+    out
+}
+
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+fn stdout(out: &std::process::Output) -> String {
+    String::from_utf8_lossy(&out.stdout).replace("
+", "
+")
+}
+
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[test]
+fn library_runs_natively() {
+    let out = native("use std.io
+use std.math
+fn half(n: Int) -> Opt[Int] {
+    if n % 2 == 0 { some(n / 2) } else { none }
+}
+pub fn main() !io !panic {
+    io.print(\"{math.gcd(-1071, 462)} {math.pow(3, 13)} {math.max(4, 2)} {half(10).unwrap()} {half(3).unwrap_or(-1)}\")
+    io.print(\"{math.sqrt(16.0) == 4.0}\")
+    let _boom = half(1).expect(\"odd input\")
+}
+");
+    assert_eq!(stdout(&out), "21 1594323 4 5 -1
+true
+");
     assert_eq!(out.status.code(), Some(101));
     assert_eq!(String::from_utf8_lossy(&out.stderr).trim(), "error: odd input");
+}
+
+const MAPS: &str = "use std.io\npub fn main() !io !panic {\n    var m: Map[Str, Int] = Map.new()\n    let a = m.insert(\"pear\", 3)\n    let _b = m.insert(\"apple\", 1)\n    let c = m.insert(\"pear\", 5)\n    io.print(\"{a.is_none()} {c.unwrap()} {m.len()} {m.get(\"pear\").unwrap()} {m.contains(\"fig\")}\")\n    for (k, v) in m.entries() {\n        io.print(\"{k}={v}\")\n    }\n    let r = m.remove(\"apple\")\n    io.print(\"{r.unwrap()} {m.len()} {m.remove(\"apple\").is_none()}\")\n    var s: Set[Int] = Set.new()\n    let x = s.insert(4)\n    let y = s.insert(2)\n    let z = s.insert(4)\n    io.print(\"{x} {y} {z} {s.len()} {s.contains(2)} {s.remove(9)} {s.remove(2)} {s.to_list()[0]}\")\n}\n";
+const MAPS_OUT: &str = "true 3 2 5 false\napple=1\npear=5\n1 1 true\ntrue true false 2 true false true 4\n";
+
+#[test]
+fn maps_and_sets() {
+    assert_eq!(interp(MAPS).unwrap(), MAPS_OUT);
+}
+
+/// Map and Set with Str and Int keys, natively and without leaks.
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[test]
+fn maps_and_sets_natively() {
+    let out = native(MAPS);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(stdout(&out), MAPS_OUT);
+    // Heap values: replaced and removed elements are released.
+    const NAMES: &str = "use std.io
+pub fn main() !io !panic {
+    var m: Map[Int, Str] = Map.new()
+    let _a = m.insert(2, \"two\")
+    let _b = m.insert(1, \"one\")
+    let old = m.insert(2, \"zwei\")
+    let shared = m.values()
+    let gone = m.remove(1)
+    io.print(\"{old.unwrap()} {gone.unwrap()} {m.get(2).unwrap()} {shared[0]} {shared[1]} {m.len()}\")
+}
+";
+    assert_eq!(interp(NAMES).unwrap(), "two one zwei one zwei 1
+");
+    let out = native(NAMES);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(stdout(&out), "two one zwei one zwei 1
+");
+    let out = native("use std.io
+pub fn main() !io !panic {
+    var xs = [1, 2]
+    xs.insert(5, 9)
+}
+");
+    assert_eq!(out.status.code(), Some(101));
+    assert_eq!(String::from_utf8_lossy(&out.stderr).trim(), "error: index out of bounds");
 }

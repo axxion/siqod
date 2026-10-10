@@ -162,7 +162,8 @@ pub fn compile(prog: &Program, cx: &mut TyCtx, target: Target, opts: crate::runt
     }
     if let Some(rt) = rt {
         heap.emit(&mut asm, prog, cx, rt, &labels, &mut strings).map_err(|e| vec![e])?;
-        crate::runtime::emit_helpers(&mut asm, rt, heap.helpers);
+        let oob = strings.get(&mut asm, "index out of bounds");
+        crate::runtime::emit_helpers(&mut asm, rt, heap.helpers, oob);
     }
     let entry = match (target, rt) {
         (Target::Windows, Some(rt)) => Some(crate::runtime::emit_windows(&mut asm, labels[&prog.main.unwrap()], rt, &mut strings, opts)),
@@ -1202,6 +1203,13 @@ fn inst_kind(i: &Inst, f: &Func, cx: &TyCtx) -> Kind {
     }
 }
 
+/// Trailing runtime-call arguments that are not SIR values.
+enum RtArg {
+    Imm(i64),
+    /// A function address, or null.
+    Fn(Option<Label>),
+}
+
 fn is_list(cx: &TyCtx, t: TyId) -> bool {
     matches!(cx.get(t), Ty::Builtin(crate::types::Builtin::List, _))
 }
@@ -1211,13 +1219,13 @@ fn builtin_supported(name: &str, args: &[Value], f: &Func, cx: &TyCtx) -> bool {
     let ty = |i: usize| args.get(i).map(|a| f.ty(*a));
     match name {
         "io.print" | "list" | "concat" => true,
-        "len" | "List.len" | "List.is_empty" | "List.push" => ty(0).is_some_and(|t| is_list(cx, t)),
+        "len" | "List.len" | "List.is_empty" | "List.push" | "List.insert" | "List.remove" | "List.set" => ty(0).is_some_and(|t| is_list(cx, t)),
         "Str.len" => ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Str)),
         "index" => ty(0).is_some_and(|t| is_list(cx, t)) && ty(1).is_some_and(|t| matches!(cx.get(t), Ty::Int(_))),
         "show" => ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Int(_) | Ty::Bool | Ty::Char)),
         "math.sqrt" => true,
         "panic" => ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Str)),
-        "eq" => ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Str)) && ty(1).is_some_and(|t| matches!(cx.get(t), Ty::Str)),
+        "eq" | "cmp" => ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Str)) && ty(1).is_some_and(|t| matches!(cx.get(t), Ty::Str)),
         _ => false,
     }
 }
@@ -1529,15 +1537,41 @@ impl<'a> FnGen<'a> {
     /// Move `args` into argument registers, optionally an immediate into the next
     /// integer register, and call `target`.
     fn call_rt(&mut self, target: Label, args: &[Value], imm: Option<i64>) {
+        let extra: &[RtArg] = match imm {
+            Some(x) => &[RtArg::Imm(x)],
+            None => &[],
+        };
+        self.call_rt_then(target, args, extra);
+    }
+
+    /// Call a runtime helper with `args`, then `extra` in the following integer registers.
+    fn call_rt_then(&mut self, target: Label, args: &[Value], extra: &[RtArg]) {
         let tys: Vec<TyId> = args.iter().map(|a| self.f.ty(*a)).collect();
         let dests = classify(self.cx, &tys).expect("runtime calls take few arguments");
         let moves = args.iter().zip(&dests).map(|(a, d)| (*d, self.loc[a.0 as usize], self.class(*a) == Class::Float)).collect();
         self.parallel_move(moves);
-        if let Some(x) = imm {
-            let used = dests.iter().filter(|d| matches!(d, Loc::Reg(_))).count();
-            self.a.mov_ri(INT_ARGS[used], x);
+        let used = dests.iter().filter(|d| matches!(d, Loc::Reg(_))).count();
+        for (k, x) in extra.iter().enumerate() {
+            let r = INT_ARGS[used + k];
+            match *x {
+                RtArg::Imm(n) => self.a.mov_ri(r, n),
+                RtArg::Fn(Some(l)) => self.a.lea(r, Mem::Label(l)),
+                RtArg::Fn(None) => self.a.mov_ri(r, 0),
+            }
         }
         self.a.call(target);
+    }
+
+    /// Element type of a list value.
+    fn elem_ty(&self, list: Value) -> TyId {
+        match self.cx.get(self.f.ty(list)) {
+            Ty::Builtin(_, a) => a[0],
+            other => unreachable!("not a list: {other:?}"),
+        }
+    }
+
+    fn elem_heap(&self, list: Value) -> bool {
+        self.is_heap(self.elem_ty(list))
     }
 
     /// rax = a new object of `size` bytes with a count of 1.
@@ -1750,11 +1784,25 @@ impl<'a> FnGen<'a> {
                 self.store(v, Reg::RAX);
             }
             "List.push" => {
-                let elem_heap = match self.cx.get(self.f.ty(args[0])) {
-                    Ty::Builtin(_, a) => self.is_heap(a[0]),
-                    _ => false,
-                };
-                self.call_rt(h.list_push, &args[..2], Some(elem_heap as i64));
+                let heap = self.elem_heap(args[0]);
+                self.call_rt(h.list_push, &args[..2], Some(heap as i64));
+                self.store(v, Reg::RAX);
+            }
+            "List.insert" => {
+                let heap = self.elem_heap(args[0]);
+                self.call_rt(h.insert, &args[..3], Some(heap as i64));
+                self.store(v, Reg::RAX);
+            }
+            "List.remove" => {
+                let heap = self.elem_heap(args[0]);
+                self.call_rt(h.remove, &args[..2], Some(heap as i64));
+                self.store(v, Reg::RAX);
+            }
+            "List.set" => {
+                // The element drop function follows the heap flag.
+                let elem = self.elem_ty(args[0]);
+                let drop = if self.is_heap(elem) { Some(self.heap.drop_label(self.a, elem)) } else { None };
+                self.call_rt_then(h.set, &args[..3], &[RtArg::Imm(drop.is_some() as i64), RtArg::Fn(drop)]);
                 self.store(v, Reg::RAX);
             }
             "concat" => {
@@ -1791,6 +1839,10 @@ impl<'a> FnGen<'a> {
             },
             "eq" => {
                 self.call_rt(h.str_eq, &args[..2], None);
+                self.store(v, Reg::RAX);
+            }
+            "cmp" => {
+                self.call_rt(h.str_cmp, &args[..2], None);
                 self.store(v, Reg::RAX);
             }
             "panic" => {

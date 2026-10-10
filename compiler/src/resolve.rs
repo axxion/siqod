@@ -45,7 +45,7 @@ pub struct Resolution {
 
 pub const BUILTIN_TYPES: &[&str] = &[
     "Int", "I8", "I16", "I32", "I64", "U8", "U16", "U32", "U64", "F32", "F64", "Float", "Bool", "Char", "Str", "Bytes", "List",
-    "Map", "Set", "Array", "Slice", "Opt", "Res", "Ref", "Weak", "Shared", "Atomic", "Ptr", "Never", "Vec", "Arena", "Pool", "Range",
+    "Array", "Slice", "Opt", "Res", "Ref", "Weak", "Shared", "Atomic", "Ptr", "Never", "Vec", "Arena", "Pool", "Range",
     // Standard traits.
     "Eq", "Ord", "Hash", "Show", "Clone", "Default", "Add", "Sub", "Mul", "Div", "Rem", "Neg", "Index", "From", "Iter", "Send",
     "Json", "Order",

@@ -122,6 +122,8 @@ pub struct Checker<'a> {
     try_convs: HashMap<(u32, u32), TryConv>,
     self_modes: HashMap<(u32, u32), ParamMode>,
     method_targets: HashMap<(u32, u32), MethodTarget>,
+    /// Span of the callee being checked: `x.f(...)` prefers a method `f` over a field `f`.
+    callee: Option<(u32, u32)>,
     fn_decls: HashMap<&'a str, &'a FnDecl>,
     struct_decls: HashMap<&'a str, &'a StructDecl>,
 }
@@ -142,6 +144,7 @@ pub fn check(module: &Module, res: &Resolution, cx: &mut TyCtx, diags: &mut Vec<
         try_convs: HashMap::new(),
         self_modes: HashMap::new(),
         method_targets: HashMap::new(),
+        callee: None,
         fn_decls: module
             .items
             .iter()
@@ -1530,6 +1533,7 @@ impl<'a> Checker<'a> {
             }
         }
         // Enum variant constructor through a path: `Shape.Circle(1.0)`.
+        self.callee = Some((callee.span.lo, callee.span.hi));
         let ct = self.check_expr(callee, None);
         let ct = self.shallow(ct);
         match self.cx.get(ct).clone() {
@@ -1632,7 +1636,6 @@ impl<'a> Checker<'a> {
                 let k = self.fresh_kind(VarKind::IntLit);
                 (k, a[0])
             }
-            Ty::Builtin(Builtin::Map, a) => (a[0], a[1]),
             Ty::Str => {
                 let k = self.fresh_kind(VarKind::IntLit);
                 (k, c.char)
@@ -1677,7 +1680,7 @@ impl<'a> Checker<'a> {
             self.check_expr(a, Some(key));
         }
         // Map lookup may fail: `m[k]` returns `Opt[V]`.
-        if matches!(self.cx.get(bt), Ty::Builtin(Builtin::Map, _)) { self.cx.opt_of(val) } else { val }
+        val
     }
 
     fn field(&mut self, e: &Expr, base: &Expr, name: &Ident) -> TyId {
@@ -1741,12 +1744,14 @@ impl<'a> Checker<'a> {
             self.unknown_member(name, &format!("`{shown}` has no associated function"), &cands, Some(t));
             return c.error;
         }
+        let called = self.callee == Some((e.span.lo, e.span.hi));
         let bt = self.check_expr(base, None);
         let bt = self.shallow(bt);
-        // Struct field.
+        // Struct field, unless this is a call and a method of that name exists.
         if let Ty::Adt(id, args) = self.cx.get(bt).clone()
             && let AdtKind::Struct(fields) = self.cx.adt(id).kind.clone()
             && let Some(f) = fields.iter().find(|f| f.name == name.name)
+            && !(called && self.lookup_method(bt, &name.name).is_some())
         {
             let map = self.adt_map(id, &args);
             return self.cx.subst(f.ty, &map);
@@ -1916,8 +1921,7 @@ impl<'a> Checker<'a> {
     fn elem_type(&mut self, iter: &Expr, it: TyId) -> TyId {
         let t = self.shallow(it);
         match self.cx.get(t).clone() {
-            Ty::Builtin(Builtin::List | Builtin::Set | Builtin::Array | Builtin::Slice | Builtin::Range | Builtin::Vec, a) => a[0],
-            Ty::Builtin(Builtin::Map, a) => self.cx.intern(Ty::Tuple(vec![a[0], a[1]])),
+            Ty::Builtin(Builtin::List | Builtin::Array | Builtin::Slice | Builtin::Range | Builtin::Vec, a) => a[0],
             Ty::Str => self.cx.common.char,
             Ty::Bytes => self.cx.intern(Ty::Int(IntTy::U8)),
             Ty::Var(_) | Ty::Error => self.fresh(),
@@ -2027,7 +2031,7 @@ impl<'a> Checker<'a> {
                 if has(VALUE) && (tr != "Default" || is_opt) { self.all_impl(args, tr) } else { Some(false) }
             }
             Ty::Builtin(b, args) => match b {
-                Builtin::List | Builtin::Set | Builtin::Map | Builtin::Array | Builtin::Slice | Builtin::Vec => {
+                Builtin::List | Builtin::Array | Builtin::Slice | Builtin::Vec => {
                     let ord = tr == "Ord" && matches!(b, Builtin::List | Builtin::Array);
                     if has(COLL) || ord { self.all_impl(args, tr) } else { Some(false) }
                 }

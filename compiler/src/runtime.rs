@@ -520,11 +520,32 @@ pub struct Helpers {
     pub concat: Label,
     /// (rdi: List, owned; rsi: element, borrowed; rdx: 1 if elements are heap values) -> (unit, List)
     pub list_push: Label,
+    /// (rdi: List, owned; rsi: heap flag; rdx: extra capacity) -> a unique List with room for `rdx` more
+    pub unique: Label,
+    /// (rdi: List, owned; rsi: index; rdx: element, borrowed; rcx: heap flag) -> (unit, List)
+    pub insert: Label,
+    /// (rdi: List, owned; rsi: index; rdx: heap flag) -> (element, List)
+    pub remove: Label,
+    /// (rdi: List, owned; rsi: index; rdx: element, borrowed; rcx: heap flag; r8: element drop) -> (unit, List)
+    pub set: Label,
+    /// (rdi: Str, rsi: Str) -> 0 less, 1 equal, 2 greater
+    pub str_cmp: Label,
 }
 
 impl Helpers {
     pub fn new(a: &mut Asm) -> Helpers {
-        Helpers { show_int: a.new_label(), show_char: a.new_label(), str_eq: a.new_label(), concat: a.new_label(), list_push: a.new_label() }
+        Helpers {
+            show_int: a.new_label(),
+            show_char: a.new_label(),
+            str_eq: a.new_label(),
+            concat: a.new_label(),
+            list_push: a.new_label(),
+            unique: a.new_label(),
+            insert: a.new_label(),
+            remove: a.new_label(),
+            set: a.new_label(),
+            str_cmp: a.new_label(),
+        }
     }
 }
 
@@ -556,12 +577,14 @@ fn copy_bytes(a: &mut Asm, dst: Reg, src: Reg, len: Reg) {
 }
 
 /// Emit the helpers. Each is entered with rsp 8 mod 16 and keeps its calls aligned.
-pub fn emit_helpers(a: &mut Asm, rt: Runtime, h: Helpers) {
+/// `oob` is the out-of-bounds message.
+pub fn emit_helpers(a: &mut Asm, rt: Runtime, h: Helpers, oob: Label) {
     emit_show_int(a, rt, h.show_int);
     emit_show_char(a, rt, h.show_char);
     emit_str_eq(a, h.str_eq);
     emit_concat(a, rt, h.concat);
     emit_list_push(a, rt, h.list_push);
+    emit_list_helpers(a, rt, h, oob);
 }
 
 /// Digits into a stack buffer, then a fresh string.
@@ -844,4 +867,251 @@ fn emit_list_push(a: &mut Asm, rt: Runtime, at: Label) {
     a.store(Size::B64, Mem::base(Reg::RAX, 16), Reg::RCX);
     a.alu_ri(Alu::Add, Size::B64, Reg::RSP, 56);
     a.ret();
+}
+
+/// Trap unless `index < len` (`<=` when `inclusive`).
+fn bounds(a: &mut Asm, rt: Runtime, oob: Label, list: Reg, index: Reg, inclusive: bool) {
+    a.alu_rm(Alu::Cmp, Size::B64, index, Mem::base(list, 8));
+    let ok = a.new_label();
+    a.jcc(if inclusive { Cond::Be } else { Cond::B }, ok);
+    a.lea(Reg::RDI, Mem::Label(oob));
+    a.call(rt.trap);
+    a.bind(ok);
+}
+
+/// rax = the tuple `(first, list)`, both read from the frame.
+fn result_pair(a: &mut Asm, rt: Runtime, first: Mem, list: Mem) {
+    a.mov_ri(Reg::RDI, 24);
+    a.call(rt.alloc);
+    a.store_imm(Size::B64, Mem::base(Reg::RAX, 0), 1);
+    a.load(Size::B64, Reg::RCX, first);
+    a.store(Size::B64, Mem::base(Reg::RAX, 8), Reg::RCX);
+    a.load(Size::B64, Reg::RCX, list);
+    a.store(Size::B64, Mem::base(Reg::RAX, 16), Reg::RCX);
+}
+
+/// Insert, remove and set on lists, and string ordering.
+fn emit_list_helpers(a: &mut Asm, rt: Runtime, h: Helpers, oob: Label) {
+    // unique: copy-on-write with spare capacity.
+    a.align(16, 0xCC);
+    a.bind(h.unique);
+    {
+        // Frame: [rsp] list, [rsp+8] heap flag, [rsp+16] new list.
+        a.alu_ri(Alu::Sub, Size::B64, Reg::RSP, 24);
+        a.store(Size::B64, Mem::base(Reg::RSP, 0), Reg::RDI);
+        a.store(Size::B64, Mem::base(Reg::RSP, 8), Reg::RSI);
+        let (copy, done) = (a.new_label(), a.new_label());
+        a.load(Size::B64, Reg::RAX, Mem::base(Reg::RDI, 0));
+        a.alu_ri(Alu::Cmp, Size::B64, Reg::RAX, 1);
+        a.jcc(Cond::Ne, copy);
+        a.load(Size::B64, Reg::RCX, Mem::base(Reg::RDI, 8));
+        a.alu_rr(Alu::Add, Size::B64, Reg::RCX, Reg::RDX);
+        a.alu_rm(Alu::Cmp, Size::B64, Reg::RCX, Mem::base(Reg::RDI, 16));
+        a.jcc(Cond::A, copy);
+        a.mov_rr(Size::B64, Reg::RAX, Reg::RDI);
+        a.jmp(done);
+        a.bind(copy);
+        // Capacity max(4, 2 * (len + extra)).
+        a.load(Size::B64, Reg::RCX, Mem::base(Reg::RDI, 8));
+        a.alu_rr(Alu::Add, Size::B64, Reg::RCX, Reg::RDX);
+        a.alu_rr(Alu::Add, Size::B64, Reg::RCX, Reg::RCX);
+        a.mov_ri(Reg::RDX, 4);
+        a.alu_rr(Alu::Cmp, Size::B64, Reg::RCX, Reg::RDX);
+        a.cmov(Cond::B, Size::B64, Reg::RCX, Reg::RDX);
+        a.store(Size::B64, Mem::base(Reg::RSP, 16), Reg::RCX);
+        a.mov_rr(Size::B64, Reg::RDI, Reg::RCX);
+        a.shift_ri(Shift::Shl, Size::B64, Reg::RDI, 3);
+        a.alu_ri(Alu::Add, Size::B64, Reg::RDI, 24);
+        a.call(rt.alloc);
+        a.store_imm(Size::B64, Mem::base(Reg::RAX, 0), 1);
+        a.load(Size::B64, Reg::RCX, Mem::base(Reg::RSP, 16));
+        a.store(Size::B64, Mem::base(Reg::RAX, 16), Reg::RCX);
+        a.load(Size::B64, Reg::RSI, Mem::base(Reg::RSP, 0));
+        a.load(Size::B64, Reg::RCX, Mem::base(Reg::RSI, 8));
+        a.store(Size::B64, Mem::base(Reg::RAX, 8), Reg::RCX);
+        let (top, end, next) = (a.new_label(), a.new_label(), a.new_label());
+        a.mov_ri(Reg::RDX, 0);
+        a.bind(top);
+        a.alu_rr(Alu::Cmp, Size::B64, Reg::RDX, Reg::RCX);
+        a.jcc(Cond::Ae, end);
+        a.load(Size::B64, Reg::R8, Mem::indexed(Reg::RSI, Reg::RDX, 8, 24));
+        a.store(Size::B64, Mem::indexed(Reg::RAX, Reg::RDX, 8, 24), Reg::R8);
+        a.load(Size::B64, Reg::R9, Mem::base(Reg::RSP, 8));
+        a.test_rr(Size::B64, Reg::R9, Reg::R9);
+        a.jcc(Cond::E, next);
+        a.load(Size::B64, Reg::R9, Mem::base(Reg::RSI, 0));
+        a.alu_ri(Alu::Cmp, Size::B64, Reg::R9, 1);
+        a.jcc(Cond::E, next);
+        emit_dup(a, Reg::R8);
+        a.bind(next);
+        a.alu_ri(Alu::Add, Size::B64, Reg::RDX, 1);
+        a.jmp(top);
+        a.bind(end);
+        a.store(Size::B64, Mem::base(Reg::RSP, 16), Reg::RAX);
+        let (shared, released) = (a.new_label(), a.new_label());
+        a.load(Size::B64, Reg::R9, Mem::base(Reg::RSI, 0));
+        a.alu_ri(Alu::Cmp, Size::B64, Reg::R9, 1);
+        a.jcc(Cond::Ne, shared);
+        a.mov_rr(Size::B64, Reg::RDI, Reg::RSI);
+        a.call(rt.free);
+        a.jmp(released);
+        a.bind(shared);
+        a.alu_ri(Alu::Sub, Size::B64, Reg::R9, 1);
+        a.store(Size::B64, Mem::base(Reg::RSI, 0), Reg::R9);
+        a.bind(released);
+        a.load(Size::B64, Reg::RAX, Mem::base(Reg::RSP, 16));
+        a.bind(done);
+        a.alu_ri(Alu::Add, Size::B64, Reg::RSP, 24);
+        a.ret();
+    }
+
+    // insert: shift the tail up by one, store a new reference to the item.
+    a.align(16, 0xCC);
+    a.bind(h.insert);
+    {
+        // Frame: [rsp] list, [rsp+8] index, [rsp+16] item, [rsp+24] heap flag, [rsp+32] zero.
+        a.alu_ri(Alu::Sub, Size::B64, Reg::RSP, 56);
+        a.store(Size::B64, Mem::base(Reg::RSP, 8), Reg::RSI);
+        a.store(Size::B64, Mem::base(Reg::RSP, 16), Reg::RDX);
+        a.store(Size::B64, Mem::base(Reg::RSP, 24), Reg::RCX);
+        a.store_imm(Size::B64, Mem::base(Reg::RSP, 32), 0);
+        bounds(a, rt, oob, Reg::RDI, Reg::RSI, true);
+        a.load(Size::B64, Reg::RSI, Mem::base(Reg::RSP, 24));
+        a.mov_ri(Reg::RDX, 1);
+        a.call(h.unique);
+        a.store(Size::B64, Mem::base(Reg::RSP, 0), Reg::RAX);
+        // for i in (index..len).rev(): e[i + 1] = e[i]
+        a.load(Size::B64, Reg::RCX, Mem::base(Reg::RAX, 8));
+        a.load(Size::B64, Reg::RDX, Mem::base(Reg::RSP, 8));
+        let (top, end) = (a.new_label(), a.new_label());
+        a.bind(top);
+        a.alu_rr(Alu::Cmp, Size::B64, Reg::RCX, Reg::RDX);
+        a.jcc(Cond::Be, end);
+        a.load(Size::B64, Reg::R8, Mem::indexed(Reg::RAX, Reg::RCX, 8, 16));
+        a.store(Size::B64, Mem::indexed(Reg::RAX, Reg::RCX, 8, 24), Reg::R8);
+        a.alu_ri(Alu::Sub, Size::B64, Reg::RCX, 1);
+        a.jmp(top);
+        a.bind(end);
+        let scalar = a.new_label();
+        a.load(Size::B64, Reg::R8, Mem::base(Reg::RSP, 16));
+        a.store(Size::B64, Mem::indexed(Reg::RAX, Reg::RDX, 8, 24), Reg::R8);
+        a.load(Size::B64, Reg::R9, Mem::base(Reg::RSP, 24));
+        a.test_rr(Size::B64, Reg::R9, Reg::R9);
+        a.jcc(Cond::E, scalar);
+        emit_dup(a, Reg::R8);
+        a.bind(scalar);
+        a.load(Size::B64, Reg::RCX, Mem::base(Reg::RAX, 8));
+        a.alu_ri(Alu::Add, Size::B64, Reg::RCX, 1);
+        a.store(Size::B64, Mem::base(Reg::RAX, 8), Reg::RCX);
+        result_pair(a, rt, Mem::base(Reg::RSP, 32), Mem::base(Reg::RSP, 0));
+        a.alu_ri(Alu::Add, Size::B64, Reg::RSP, 56);
+        a.ret();
+    }
+
+    // remove: move the element out, shift the tail down by one.
+    a.align(16, 0xCC);
+    a.bind(h.remove);
+    {
+        // Frame: [rsp] list, [rsp+8] index, [rsp+16] removed element.
+        a.alu_ri(Alu::Sub, Size::B64, Reg::RSP, 24);
+        a.store(Size::B64, Mem::base(Reg::RSP, 8), Reg::RSI);
+        bounds(a, rt, oob, Reg::RDI, Reg::RSI, false);
+        a.mov_rr(Size::B64, Reg::RSI, Reg::RDX);
+        a.mov_ri(Reg::RDX, 0);
+        a.call(h.unique);
+        a.store(Size::B64, Mem::base(Reg::RSP, 0), Reg::RAX);
+        a.load(Size::B64, Reg::RDX, Mem::base(Reg::RSP, 8));
+        a.load(Size::B64, Reg::R8, Mem::indexed(Reg::RAX, Reg::RDX, 8, 24));
+        a.store(Size::B64, Mem::base(Reg::RSP, 16), Reg::R8);
+        a.load(Size::B64, Reg::RCX, Mem::base(Reg::RAX, 8));
+        a.alu_ri(Alu::Sub, Size::B64, Reg::RCX, 1);
+        a.store(Size::B64, Mem::base(Reg::RAX, 8), Reg::RCX);
+        let (top, end) = (a.new_label(), a.new_label());
+        a.bind(top);
+        a.alu_rr(Alu::Cmp, Size::B64, Reg::RDX, Reg::RCX);
+        a.jcc(Cond::Ae, end);
+        a.load(Size::B64, Reg::R8, Mem::indexed(Reg::RAX, Reg::RDX, 8, 32));
+        a.store(Size::B64, Mem::indexed(Reg::RAX, Reg::RDX, 8, 24), Reg::R8);
+        a.alu_ri(Alu::Add, Size::B64, Reg::RDX, 1);
+        a.jmp(top);
+        a.bind(end);
+        result_pair(a, rt, Mem::base(Reg::RSP, 16), Mem::base(Reg::RSP, 0));
+        a.alu_ri(Alu::Add, Size::B64, Reg::RSP, 24);
+        a.ret();
+    }
+
+    // set: replace one element, releasing the old one.
+    a.align(16, 0xCC);
+    a.bind(h.set);
+    {
+        // Frame: [rsp] list, [rsp+8] index, [rsp+16] item, [rsp+24] heap flag, [rsp+32] drop fn, [rsp+40] zero.
+        a.alu_ri(Alu::Sub, Size::B64, Reg::RSP, 56);
+        a.store(Size::B64, Mem::base(Reg::RSP, 8), Reg::RSI);
+        a.store(Size::B64, Mem::base(Reg::RSP, 16), Reg::RDX);
+        a.store(Size::B64, Mem::base(Reg::RSP, 24), Reg::RCX);
+        a.store(Size::B64, Mem::base(Reg::RSP, 32), Reg::R8);
+        a.store_imm(Size::B64, Mem::base(Reg::RSP, 40), 0);
+        bounds(a, rt, oob, Reg::RDI, Reg::RSI, false);
+        a.load(Size::B64, Reg::RSI, Mem::base(Reg::RSP, 24));
+        a.mov_ri(Reg::RDX, 0);
+        a.call(h.unique);
+        a.store(Size::B64, Mem::base(Reg::RSP, 0), Reg::RAX);
+        a.load(Size::B64, Reg::RDX, Mem::base(Reg::RSP, 8));
+        a.load(Size::B64, Reg::RDI, Mem::indexed(Reg::RAX, Reg::RDX, 8, 24));
+        let scalar = a.new_label();
+        a.load(Size::B64, Reg::R8, Mem::base(Reg::RSP, 16));
+        a.store(Size::B64, Mem::indexed(Reg::RAX, Reg::RDX, 8, 24), Reg::R8);
+        a.load(Size::B64, Reg::R9, Mem::base(Reg::RSP, 24));
+        a.test_rr(Size::B64, Reg::R9, Reg::R9);
+        a.jcc(Cond::E, scalar);
+        emit_dup(a, Reg::R8);
+        a.load(Size::B64, Reg::R11, Mem::base(Reg::RSP, 32));
+        a.call_r(Reg::R11);
+        a.bind(scalar);
+        result_pair(a, rt, Mem::base(Reg::RSP, 40), Mem::base(Reg::RSP, 0));
+        a.alu_ri(Alu::Add, Size::B64, Reg::RSP, 56);
+        a.ret();
+    }
+
+    // str_cmp: bytewise, then by length.
+    a.align(16, 0xCC);
+    a.bind(h.str_cmp);
+    {
+        let (less, greater, equal, top, shorter) = (a.new_label(), a.new_label(), a.new_label(), a.new_label(), a.new_label());
+        a.load(Size::B64, Reg::RCX, Mem::base(Reg::RDI, 8));
+        a.load(Size::B64, Reg::RDX, Mem::base(Reg::RSI, 8));
+        a.mov_rr(Size::B64, Reg::R8, Reg::RCX);
+        a.alu_rr(Alu::Cmp, Size::B64, Reg::RCX, Reg::RDX);
+        a.jcc(Cond::Be, shorter);
+        a.mov_rr(Size::B64, Reg::R8, Reg::RDX);
+        a.bind(shorter);
+        a.alu_ri(Alu::Add, Size::B64, Reg::RDI, 16);
+        a.alu_ri(Alu::Add, Size::B64, Reg::RSI, 16);
+        a.bind(top);
+        let tail = a.new_label();
+        a.test_rr(Size::B64, Reg::R8, Reg::R8);
+        a.jcc(Cond::E, tail);
+        a.load(Size::B8, Reg::RAX, Mem::base(Reg::RDI, 0));
+        a.load(Size::B8, Reg::R9, Mem::base(Reg::RSI, 0));
+        a.alu_rr(Alu::Cmp, Size::B64, Reg::RAX, Reg::R9);
+        a.jcc(Cond::B, less);
+        a.jcc(Cond::A, greater);
+        a.alu_ri(Alu::Add, Size::B64, Reg::RDI, 1);
+        a.alu_ri(Alu::Add, Size::B64, Reg::RSI, 1);
+        a.alu_ri(Alu::Sub, Size::B64, Reg::R8, 1);
+        a.jmp(top);
+        a.bind(tail);
+        a.alu_rr(Alu::Cmp, Size::B64, Reg::RCX, Reg::RDX);
+        a.jcc(Cond::B, less);
+        a.jcc(Cond::A, greater);
+        a.bind(equal);
+        a.mov_ri(Reg::RAX, 1);
+        a.ret();
+        a.bind(less);
+        a.mov_ri(Reg::RAX, 0);
+        a.ret();
+        a.bind(greater);
+        a.mov_ri(Reg::RAX, 2);
+        a.ret();
+    }
 }
