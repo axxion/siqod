@@ -13,7 +13,8 @@ const HELP: &str = "siq — Siqod toolchain
 
 USAGE:
     siq check [--json] <file.sq>...   Check files and report diagnostics
-    siq build <file.sq> [-o out.exe]  Compile to a native executable
+    siq build <file.sq> [-o out] [--target windows|linux]
+                                      Compile to a native executable (default: host)
     siq run <file.sq>                 Run `main` on the interpreter
     siq test [--json] <file.sq>...    Run the tests of each file
     siq sir <file.sq>                 Print the intermediate representation
@@ -106,7 +107,18 @@ fn check(args: &[String]) -> ExitCode {
 }
 
 fn build(args: &[String]) -> ExitCode {
-    let Some(path) = files(args).first().map(|s| s.to_string()) else {
+    let value_of = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
+    let linux = match value_of("--target").as_deref() {
+        Some("linux") => true,
+        Some("windows") => false,
+        Some(t) => {
+            eprintln!("error: unknown target `{t}`; expected `windows` or `linux`");
+            return ExitCode::from(2);
+        }
+        None => !cfg!(windows),
+    };
+    let positional: Vec<&String> = args.iter().enumerate().filter(|(i, a)| !a.starts_with('-') && (*i == 0 || !matches!(args[i - 1].as_str(), "-o" | "--target"))).map(|(_, a)| a).collect();
+    let Some(path) = positional.first().map(|s| s.to_string()) else {
         eprintln!("error: no input file");
         return ExitCode::from(2);
     };
@@ -118,7 +130,7 @@ fn build(args: &[String]) -> ExitCode {
                 return ExitCode::from(2);
             }
         },
-        None => std::path::Path::new(&path).with_extension("exe").to_string_lossy().into_owned(),
+        None => std::path::Path::new(&path).with_extension(if linux { "" } else { "exe" }).to_string_lossy().into_owned(),
     };
     let file = match load(&path) {
         Ok(f) => f,
@@ -128,8 +140,9 @@ fn build(args: &[String]) -> ExitCode {
     let built = driver::build(&file, &mut diags, Options::default());
     report(&mut diags, &file);
     let Some((prog, cx)) = built else { return ExitCode::FAILURE };
-    match siqod::pe::build_exe(&prog, &cx) {
-        Ok(bytes) => match std::fs::write(&out, &bytes) {
+    let image = if linux { siqod::elf::build_elf(&prog, &cx) } else { siqod::pe::build_exe(&prog, &cx) };
+    match image {
+        Ok(bytes) => match write_executable(&out, &bytes) {
             Ok(()) => {
                 eprintln!("wrote {out} ({} bytes)", bytes.len());
                 ExitCode::SUCCESS
@@ -290,4 +303,14 @@ fn explain(args: &[String]) -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+fn write_executable(path: &str, bytes: &[u8]) -> std::io::Result<()> {
+    std::fs::write(path, bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(())
 }

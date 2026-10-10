@@ -5,6 +5,7 @@ pub mod codegen;
 pub mod consteval;
 pub mod diag;
 pub mod driver;
+pub mod elf;
 pub mod effects;
 pub mod exhaust;
 pub mod interp;

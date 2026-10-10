@@ -1,5 +1,5 @@
 //! Native executables: build with `siq`'s own backend and linker, run them.
-#![cfg(all(windows, target_arch = "x86_64"))]
+#![cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 
 use std::process::Command;
 
@@ -11,11 +11,20 @@ fn exe(name: &str, src: &str) -> std::path::PathBuf {
     let file = SourceFile::new(format!("{name}.sq"), src);
     let mut diags = vec![];
     let (prog, cx) = driver::build(&file, &mut diags, Options::default()).unwrap_or_else(|| panic!("{}", siqod::diag::render_human(&diags, &file)));
-    let bytes = siqod::pe::build_exe(&prog, &cx).unwrap_or_else(|e| panic!("{}", e.join("\n")));
+    #[cfg(windows)]
+    let bytes = siqod::pe::build_exe(&prog, &cx);
+    #[cfg(target_os = "linux")]
+    let bytes = siqod::elf::build_elf(&prog, &cx);
+    let bytes = bytes.unwrap_or_else(|e| panic!("{}", e.join("\n")));
     let dir = std::env::temp_dir().join("siqod-native-tests");
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join(format!("{name}-{}.exe", std::process::id()));
     std::fs::write(&path, bytes).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     path
 }
 

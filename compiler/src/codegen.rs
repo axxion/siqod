@@ -54,6 +54,8 @@ pub enum Target {
     Jit,
     /// Windows x64 executable with the runtime from `runtime.rs`.
     Windows,
+    /// Static Linux x86-64 executable using system calls directly.
+    Linux,
 }
 
 /// Runtime entry points the generated code calls.
@@ -108,7 +110,7 @@ pub fn compile(prog: &Program, cx: &TyCtx, target: Target) -> Result<Native, Vec
     }
     let rt = match target {
         Target::Jit => None,
-        Target::Windows => Some(Runtime { print: asm.new_label(), trap: asm.new_label() }),
+        Target::Windows | Target::Linux => Some(Runtime { print: asm.new_label(), trap: asm.new_label() }),
     };
     let mut strings = Strings::default();
     let mut errs = vec![];
@@ -135,6 +137,7 @@ pub fn compile(prog: &Program, cx: &TyCtx, target: Target) -> Result<Native, Vec
     }
     let entry = match (target, rt) {
         (Target::Windows, Some(rt)) => Some(crate::runtime::emit_windows(&mut asm, labels[&prog.main.unwrap()], rt, &mut strings)),
+        (Target::Linux, Some(rt)) => Some(crate::runtime::emit_linux(&mut asm, labels[&prog.main.unwrap()], rt, &mut strings)),
         _ => None,
     };
     strings.emit(&mut asm);
