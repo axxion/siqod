@@ -1,0 +1,76 @@
+# Siqod
+
+A systems language designed to be written by machines.
+
+Code generators fail in predictable ways: hidden control flow, implicit conversions, ambiguous syntax, errors that explain nothing. Siqod removes those failure modes at the language level and turns the compiler into a precise collaborator. It compiles straight to native code with its own backend and linker, so the same language reaches kernels, servers, browsers, phones and games.
+
+```siqod
+/// Reads a user from disk.
+pub fn load_user(id: Int) -> Res[User, LoadErr] !fs
+    requires id > 0
+{
+    let text = fs.read_text("users/{id}.json")?
+    json.decode[User](text)?
+}
+```
+
+The signature says everything a caller needs: the result can fail with `LoadErr`, the function touches the file system and nothing else, and `id` must be positive.
+
+## Principles
+
+- **The signature is the contract.** Types, errors and effects (`!fs`, `!net`, `!async`, ...) are visible without reading the body.
+- **One way to write things.** No null, no exceptions, no macros, no overloading, no implicit conversions, no shadowing. Naming conventions are enforced.
+- **Memory safety without lifetimes or a GC.** Mutable value semantics with compiler-optimized reference counting.
+- **Diagnostics are patches.** Every error has a stable code, an exact span and, where possible, a fix that can be applied mechanically.
+- **No external toolchain.** `siq` is a single binary: compiler, native code generator, linker, formatter, test runner.
+- **Capabilities.** Packages declare the effects they may use; a dependency that reaches for more fails the build.
+
+A non-exhaustive `match`, as reported by `siq check --json`:
+
+```json
+{
+  "code": "E0430",
+  "severity": "error",
+  "msg": "non-exhaustive match on `Shape`: `Rect { .. }` not covered",
+  "at": { "line": 8, "col": 9, "end_line": 8, "end_col": 34, "offset": 117, "len": 25 },
+  "fix": [{ "line": 8, "col": 34, "offset": 142, "len": 0, "with": "\nRect { .. } => todo()" }],
+  "explain": "siq explain E0430"
+}
+```
+
+## Status
+
+Early development. The front end is complete; code generation is next.
+
+| Component | State |
+|---|---|
+| Lexer, error-recovering parser | done |
+| Name resolution, naming rules | done |
+| Type inference, generics, traits, methods | done |
+| Exhaustiveness and reachability | done |
+| Contracts, effects, ownership checks | in progress |
+| SIR, native x86-64 backend, PE/ELF linker | planned |
+| Core library, formatter, test runner | planned |
+
+See [docs/roadmap.md](docs/roadmap.md) and [docs/tasks.md](docs/tasks.md).
+
+## Building
+
+Requires a recent stable Rust toolchain. The compiler has no dependencies.
+
+```
+cd compiler
+cargo build --release
+./target/release/siq check ../examples/shapes.sq
+./target/release/siq explain E0430
+```
+
+## Documentation
+
+- [Language design](docs/design.md)
+- [Roadmap](docs/roadmap.md)
+- [Examples](examples/)
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE) or [MIT license](LICENSE-MIT), at your option.

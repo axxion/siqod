@@ -1,0 +1,488 @@
+# Siqod Language Design
+
+Version 0.3. This document is the specification the compiler is built against. Every rule states its reason.
+
+Siqod is written primarily by machines. The design optimizes, in order, for: correctness of generated code, local reasoning (a function is understood from its signature), predictable performance, and token economy. Human readability matters, but it is not the tiebreaker.
+
+Markers: **[open]** not yet decided, **[measure]** to be validated by benchmarks.
+
+---
+
+## 1. Compilation model
+
+**One binary, no external tools.** `siq` contains the parser, checker, optimizer, a native code generator and a linker. No C compiler, no LLVM, no system linker.
+
+**No runtime layer.** Output is plain machine code: no interpreter, no VM, no garbage collector. The `freestanding` target needs no operating system at all.
+
+**Backend.** SIR (Siqod IR, SSA form) → machine IR → instruction selection → register allocation → encoding.
+- Targets: x86-64 first, then ARM64, RISC-V, WASM (emitted directly as binary).
+- Linker writes PE/COFF, ELF and Mach-O. Cross-compilation works out of the box: `siq build --target linux-x64` on Windows.
+- Two optimization levels from the same backend: `dev` (fast compile) and `release`.
+- Inline `asm` for code that must talk to the CPU directly.
+- A SIR interpreter exists only to run `comptime` code.
+
+**Performance strategy.** The language gives the optimizer facts C cannot:
+- No shared mutable memory, so two accesses never alias.
+- Purity is visible in the signature, so pure calls can be moved, merged, cached and parallelized.
+- Exact types, monomorphization and ownership information remove most reference-count operations and bounds checks.
+
+Target: 70–85% of C at first release, 90–100% as the optimizer matures. **[measure]**
+
+**Bootstrap.** The compiler is written in Rust, then rewritten in Siqod once the language can carry it.
+
+---
+
+## 2. Syntax
+
+### 2.1 Basics
+- Source files: `.sq`, UTF-8. Identifiers and operators are ASCII.
+- Braces delimit blocks; indentation is not significant. Generated patches routinely break indentation; braces survive.
+- No semicolons. A newline ends a statement.
+- Everything is an expression. The last expression of a block is its value.
+- Comments: `//` and `///` (documentation). No block comments.
+- Naming is enforced by the compiler: types `PascalCase`, values, functions and modules `snake_case`, constants `SCREAMING_CASE`. A name's kind is visible without looking it up.
+
+### 2.2 Keywords (43)
+```
+fn let var const type struct enum trait impl pub use as
+if else match for in while loop break continue return
+mut own test prop requires ensures invariant assert
+comptime unsafe extern defer with dyn self Self
+and or not true false
+```
+`some`, `none`, `ok`, `err` are prelude names, not keywords. `asm(...)` is a built-in function. All keywords are common English words that tokenize as a single token.
+
+### 2.3 Line rules
+- Newlines inside `( )` and `[ ]` are ignored.
+- A line ending in an operator, `,`, `=`, `->` or `=>` continues on the next line, as does a line followed by one starting with `.` (method chains).
+- Fields, variants, match arms and struct literal fields are separated by a comma or a newline.
+- A struct literal in the head of `if`, `while`, `for` or `match` must be parenthesized: `if p == (Point { x: 0, y: 0 }) { }`.
+- `else` may start a new line.
+
+### 2.4 Operators
+```
++ - * / %          arithmetic (overflow panics, see 3.2)
+== != < <= > >=    comparison (cannot be chained)
+and or not         logic
+& | ^ << >> ~      bits
+.. ..=             ranges
+?                  error propagation
+=> ->              match arm, return type
+|x| expr           closure
+```
+Operators dispatch to standard traits (`Add`, `Eq`, `Ord`, `Index`, ...). New operators cannot be defined.
+
+Writing `&&`, `||`, `!`, `;` or `a < b < c` is an error that carries the correct spelling as a machine-applicable fix.
+
+### 2.5 Further rules
+- No numeric suffixes: `let x: U8 = 10`, not `10u8`.
+- No shadowing. Within a function a name has exactly one meaning.
+- Unused local bindings warn; prefix with `_` to silence.
+
+### 2.6 Example
+```siqod
+use std.fs
+use std.json
+
+/// A user record.
+@derive(Eq, Show, Json)
+pub struct User {
+    id: Int
+    name: Str
+    email: Opt[Str]
+    invariant id > 0
+}
+
+pub enum LoadErr {
+    NotFound(Int)
+    Io(fs.Err)
+    Parse(json.Err)
+}
+
+/// Reads a user from disk.
+pub fn load_user(id: Int) -> Res[User, LoadErr] !fs
+    requires id > 0
+{
+    let text = fs.read_text("users/{id}.json")?
+    json.decode[User](text)?
+}
+
+pub fn greet(u: User) -> Str {
+    match u.email {
+        some(e) => "Hello {u.name} <{e}>"
+        none => "Hello {u.name}"
+    }
+}
+
+test "greet without email" {
+    assert greet(User { id: 1, name: "Ada", email: none }) == "Hello Ada"
+}
+```
+
+---
+
+## 3. Types
+
+### 3.1 Primitive and core types
+| Type | Meaning |
+|---|---|
+| `Int` | 64-bit signed. The default integer, including indices. |
+| `I8 I16 I32 I64 U8 U16 U32 U64` | Fixed width, for FFI, binary formats and hardware. |
+| `F32 F64`, `Float` = `F64` | Floating point. |
+| `Bool`, `Char` | `Char` is a Unicode scalar value. |
+| `Str`, `Bytes` | Immutable UTF-8 text; raw bytes. |
+| `List[T] Map[K, V] Set[T]` | Collections. |
+| `Array[T, N]` | Fixed size, stored inline. |
+| `Slice[T]` | A view into a sequence; parameters only. |
+| `Opt[T]` | `some(x)` or `none`. Replaces null. |
+| `Res[T, E]` | `ok(x)` or `err(e)`. Replaces exceptions. |
+| `()`, `Never` | Unit; the type of expressions that do not return. |
+
+There are no implicit conversions. `x.to[F64]()` converts explicitly. Integer literals adapt to any integer type and float literals to any float type, but an integer literal never becomes a float: `x * 2` with `x: Float` is an error whose fix is `2.0`.
+
+### 3.2 Numeric safety
+- Integer overflow panics in every build mode. Other behavior is opt-in: `wrap_add`, `sat_add`, `checked_add`.
+- Division by zero and out-of-bounds indexing panic. Checks the compiler can prove redundant are removed.
+
+### 3.3 Structs and enums
+```siqod
+struct Point { x: Float, y: Float }
+enum Shape {
+    Circle(Float)
+    Rect { w: Float, h: Float }
+}
+```
+- Fields are module-private unless marked `pub`.
+- No inheritance. Shared behavior comes from traits.
+- Enums may be recursive (`enum Tree { Leaf, Node(Tree, Tree) }`); the compiler boxes them. A struct may not contain itself by value; put the field behind `Opt`, `List` or `Ref`.
+- Construction: `Point { x: 1.0, y: 2.0 }`, `Shape.Circle(1.0)`, `Shape.Rect { w: 1.0, h: 2.0 }`.
+
+### 3.4 Pattern matching
+- `match` must be exhaustive. Missing cases are reported as concrete patterns (`some(false)`, `Rect { .. }`) and the fix inserts the missing arms.
+- Guarded arms (`x if x > 0 =>`) never count toward coverage.
+- Unreachable arms warn.
+- A `_` arm that stands for only a few enum variants warns and suggests naming them, so variants added later are not silently swallowed.
+- `let` and `for` patterns must be irrefutable.
+- Inside a match, variants may be written unqualified (`Circle(r)`); the scrutinee's type determines the enum.
+
+### 3.5 Generics
+- Square brackets: `List[Int]`, `fn max[T: Ord](a: T, b: T) -> T`. Angle brackets would be ambiguous with comparisons.
+- Monomorphized: generic code costs nothing at run time.
+- Explicit instantiation when inference has nothing to go on: `parse[Int](s)`.
+- Lowercase generic parameters are effect variables (see 6).
+
+### 3.6 Traits
+```siqod
+trait Area {
+    fn area(self) -> Float
+    fn is_big(self) -> Bool {
+        self.area() > 100.0
+    }
+}
+
+impl Area for Shape {
+    fn area(self) -> Float {
+        match self {
+            Circle(r) => 3.14159 * r * r
+            Rect { w, h } => w * h
+        }
+    }
+}
+```
+- Static dispatch by default; `dyn Area` for dynamic dispatch.
+- Orphan rule: `impl T for X` lives in the module of `T` or of `X`, so two packages can never conflict.
+- The standard traits are ordinary Siqod source in the prelude: `Eq`, `Ord` (`cmp -> Order`), `Hash`, `Show`, `Clone`, `Default`, `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `Index[K, V]`, `From[T]`, `Iter[T]`, `Send`, `Json`.
+- Derivable: `Eq, Ord, Hash, Show, Clone, Default, Json`. Deriving requires every field to implement the trait.
+- A missing trait method is reported with a stub carrying the exact signature.
+- A method taking `mut self` needs a mutable receiver (`var` or a `mut` parameter).
+- Associated functions are called on the type: `Point.new(1, 2)`, `T.default()`.
+- Types implementing `Iter[T]` work in `for`; types implementing `Index[K, V]` support `x[k]`.
+
+### 3.7 Inference
+- Full local inference inside function bodies; expected types flow into closures and literals.
+- **Public functions carry complete signatures**: parameters, return type, errors, effects. Code calling a function never needs to read its body.
+
+---
+
+## 4. Memory model
+
+Goals: memory safety, no garbage collector, no lifetime annotations, performance close to C.
+
+**Mutable value semantics** (in the line of Swift value types, Hylo, and Perceus reference counting):
+
+1. **Everything is a value.** `let b = a` is logically a copy. Mutating `b` never affects `a`. With no shared mutable state there is no aliasing.
+2. **Copies are cheap.** Heap-backed types (`Str`, `List`, `Map`, ...) are reference counted with copy-on-write. The compiler moves on last use, mutates in place when the value is uniquely owned, and cancels redundant increment/decrement pairs. Most code performs no reference-count operations at all.
+3. **References cannot be stored.** References exist only while passing parameters. With nothing to outlive, lifetimes do not exist.
+4. **Parameter modes:**
+
+   | Declaration | Meaning | Call site |
+   |---|---|---|
+   | `x: T` | read-only borrow | `f(x)` |
+   | `mut x: T` | in-place mutation, exclusive | `f(mut x)` |
+   | `own x: T` | takes ownership | `f(own x)`, `x` is dead afterwards |
+
+   The mode is repeated at the call site, so a single line shows what it changes.
+5. **Exclusivity.** A value lent as `mut` cannot be accessed through any other path for the duration of the call (`f(mut a, a)` is rejected). Because references are never stored, the check is local.
+
+**Explicit sharing** when a design needs it:
+
+| Type | Use |
+|---|---|
+| `Ref[T]` | Shared mutable object (graphs, UI state). Single-threaded, reference counted. |
+| `Weak[T]` | Non-owning reference, to break cycles. |
+| `Shared[T]` | Cross-thread: atomic count plus lock, `s.lock(|mut v| ...)`. |
+| `Atomic[T]` | Lock-free atomics. |
+
+**Low level.** `Arena` and `Pool` allocators. Inside `unsafe { }`: raw `Ptr[T]`, volatile access, `asm`, address arithmetic, permitted only in functions declaring `!unsafe`.
+
+**[measure]** Phase 1 benchmarks compare this model against Rust and C.
+
+---
+
+## 5. Errors and contracts
+
+- Recoverable failure: `Res[T, E]` and `?`. `?` converts error types through `From`. It also works on `Opt`.
+- Programmer error (broken contract, out-of-bounds, overflow): `panic`, tracked by the `!panic` effect. A panic ends the current task and can be contained at a task boundary.
+- No exceptions, no `try`/`catch`.
+
+```siqod
+fn sqrt(x: Float) -> Float
+    requires x >= 0.0
+    ensures |r| r >= 0.0
+{ ... }
+
+struct Range { lo: Int, hi: Int, invariant lo <= hi }
+```
+- Contracts are checked at run time in debug and test builds.
+- Release builds keep `requires` checks by default (`--contracts=off` disables them); `ensures` and `invariant` are off.
+- **[open]** Static verification of contracts with an SMT solver.
+
+---
+
+## 6. Effects
+
+A function's signature states everything it can do. Effects double as capabilities: a package that does not declare `!net` cannot reach the network.
+
+| Effect | Meaning |
+|---|---|
+| `!fs` | file system |
+| `!net` | network |
+| `!env` | environment, arguments |
+| `!proc` | processes |
+| `!time` | clocks |
+| `!rand` | randomness |
+| `!io` | shorthand for all of the above |
+| `!alloc` | heap allocation (enforced on `freestanding`) |
+| `!async` | may suspend |
+| `!panic` | may panic (arithmetic panics excluded) |
+| `!unsafe` | raw memory, `asm` |
+| `!ffi` | foreign calls |
+
+- A function without effects is pure.
+- Public functions declare their effects; private ones may have them inferred.
+- Effect polymorphism: `fn map[T, U, e](xs: List[T], f: |T| -> U !e) -> List[U] !e`. One `map` serves pure, I/O and async callers.
+- Effects can be replaced in tests: `with fs = MemFs.new() { ... }`. No mocking framework needed.
+
+---
+
+## 7. Concurrency
+
+- **Structured.** Every task starts inside a scope; the scope does not end before its tasks do. No leaked tasks.
+  ```siqod
+  fn fetch_all(urls: List[Str]) -> List[Res[Bytes, http.Err]] !net !async {
+      task.scope(|s| {
+          let handles = urls.map(|u| s.spawn(|| http.get(u)))
+          handles.map(|h| h.join())
+      })
+  }
+  ```
+- **No `await`.** Calling an `!async` function suspends implicitly; the effect in the signature carries the information.
+- `!async` functions compile to stackless state machines, so they run in a kernel without a runtime. The scheduler is a library.
+- **No data races.** Only `Send` values cross task boundaries. Plain values are `Send`; `Ref[T]` is not; `Shared[T]` is.
+- Channels and `select` live in the library; `xs.par_map(f)` for data parallelism.
+
+---
+
+## 8. Modules and packages
+
+- One file is one module; a directory is a namespace. `use std.fs`, `use pkg.net.http as h`.
+- No import cycles. No glob imports: the origin of every name is visible.
+- Visibility: module-private by default, `pub`, and `pub(pkg)`.
+
+`siq.toml`:
+```toml
+[package]
+name = "webshop"
+version = "0.1.0"
+edition = "2027"
+
+[caps]
+allow = ["fs", "net", "async"]
+
+[deps]
+http = "1.2"
+postgres = { version = "0.9", caps = ["net"] }
+```
+- **Capabilities.** A dependency using an effect it was not granted fails the build. Supply-chain attacks need a capability they do not get.
+- Lock file with content hashes; builds are reproducible bit for bit.
+- Semantic versioning is enforced: a breaking change to the public API requires a major version.
+- Editions let the language evolve without breaking old code; `siq migrate` upgrades it.
+
+---
+
+## 9. Metaprogramming
+
+No macros. Ordinary Siqod code runs at compile time:
+```siqod
+const FIB_20 = comptime fib(20)
+
+fn to_json[T](v: T) -> Str {
+    comptime for f in type_info[T].fields { ... }
+}
+```
+- `comptime` code must be pure, so builds stay reproducible.
+- `@derive`, serialization, embedded files (`comptime embed("logo.png")`) are built on it.
+- `siq expand` shows the generated code. Nothing is hidden.
+
+---
+
+## 10. Testing
+
+- `test "name" { }` sits next to the code it tests.
+- `prop "name" (xs: List[Int]) { ... }` for property-based tests with generated and shrunk inputs.
+- Code blocks in `///` comments run as tests.
+- `siq test --coverage`, `siq bench`. **[open]** `fuzz` blocks.
+
+---
+
+## 11. Platforms and low-level access
+
+| Library layer | Contents | Requires |
+|---|---|---|
+| `core` | types, `Opt`, `Res`, traits, math, `Slice`, `Array` | nothing |
+| `alloc` | `Str`, `List`, `Map`, `Ref` | an allocator |
+| `std` | `fs`, `net`, `task`, `time`, `proc`, `env` | an operating system |
+| `web`, `gfx`, `ui` | platform libraries | the target |
+
+Targets: `native` (Windows, Linux, macOS, iOS, Android), `wasm` (browser, WASI), `freestanding` (kernels, microcontrollers; `core` plus optional `alloc`).
+
+```siqod
+@layout(c)
+struct GdtEntry { limit: U16, base_lo: U16, ... }
+
+@interrupt
+fn timer_handler() !unsafe {
+    unsafe { asm("cli") }
+}
+```
+Attributes: `@layout(c)`, `@packed`, `@align(N)`, `@inline`, `@cold`, `@no_mangle`, `@section`, `@interrupt`, `@export`. SIMD types: `Vec[F32, 4]`.
+
+**C interop.**
+```siqod
+extern "c" {
+    fn sqlite3_open(path: Ptr[U8], db: Ptr[Ptr[Sqlite3]]) -> I32
+}
+```
+Extern functions are implicitly `!ffi !unsafe`. `siq bind header.h` generates bindings; `@export(c)` makes Siqod callable from C, Rust, Python, Swift and Kotlin.
+
+---
+
+## 12. The compiler as a service
+
+Tools and agents talk to the compiler directly.
+
+| Command | Purpose |
+|---|---|
+| `siq check --json` | Every diagnostic with a stable code, exact span and a machine-applicable patch. |
+| `siq fix` | Apply the safe patches. |
+| `siq explain E0430` | Explanation of a diagnostic code. |
+| `siq ctx <symbol>` | The minimum context needed to use a symbol: signatures, types, docs, no bodies. |
+| `siq query type <file:line:col>` | Type of an expression. |
+| `siq query callers <fn>` | Call sites and references. |
+| `siq api <package>` | Compressed public API of a package. |
+| `siq expand <item>` | Code after `comptime` and derives. |
+| `siq lsp` | Editor support. |
+
+Rule: every diagnostic carries at least one concrete fix unless none can exist. All fixes of one diagnostic form a single patch.
+
+```json
+{
+  "code": "E0400",
+  "severity": "error",
+  "msg": "mismatched types: expected `Float`, found `{integer}`",
+  "at": { "line": 4, "col": 23, "end_line": 4, "end_col": 24, "offset": 79, "len": 1 },
+  "fix": [{ "line": 4, "col": 24, "offset": 80, "len": 0, "with": ".0" }],
+  "notes": ["integer literals do not convert to floats implicitly"],
+  "explain": "siq explain E0400"
+}
+```
+
+Diagnostics do not cascade: when a file has syntax errors, semantic passes are skipped; patterns that failed to type-check produce no coverage warnings.
+
+---
+
+## 13. Compiler architecture
+
+```
+.sq ─► lexer ─► parser ─► AST ─► name resolution ─► type, effect and ownership checks
+                                                              │
+                                                              ▼
+                                               SIR (SSA, explicit move/retain/release)
+                                                              │
+                         optimizations: RC elision, in-place update, inlining,
+                                        bounds-check elimination, purity
+                                                              │
+                       ┌──────────────────────────────────────┼──────────────┐
+                 interpreter                     native backend                WASM
+                 (comptime)         instruction selection, register allocation
+                                         x86-64 · ARM64 · RISC-V
+                                                              │
+                                              linker: PE · ELF · Mach-O
+```
+- Query-based incremental compilation; parallel per module and function.
+- An error-recovering parser reports every syntax error in one pass.
+- One binary: compiler, linker, package manager, formatter, test runner, language server.
+
+---
+
+## 14. Performance targets [measure]
+
+| Metric | Target |
+|---|---|
+| Run time (release) | 90–100% of C and Rust |
+| Memory | within 10% of Rust |
+| Incremental dev build | 100k lines in under one second |
+| Startup | equal to C (no runtime) |
+| Hello world binary | under 100 KB |
+
+---
+
+## 15. Deliberately left out
+
+| Feature | Reason |
+|---|---|
+| `null` | Replaced by `Opt`. |
+| Exceptions | Invisible control flow. |
+| Inheritance | Fragile base classes; traits suffice. |
+| Macros | Expansion cannot be predicted from the call site; `comptime` instead. |
+| Implicit conversions | Silent data loss. |
+| Overloading | Ambiguous call targets; generics and traits instead. |
+| Default arguments | An `Options` struct instead. |
+| Global mutable state | Only through `Shared[T]` or `unsafe`. |
+| Glob imports | Name origins become invisible. |
+| Significant indentation | Fragile under generated patches. |
+
+---
+
+## 16. Settled decisions
+
+| Topic | Decision |
+|---|---|
+| Keywords | English |
+| File extension | `.sq` |
+| License | MIT or Apache-2.0 |
+| Default arguments | None; use an `Options` struct |
+| Contracts in release | `requires` on; `ensures` and `invariant` off |
+| First platforms | Windows x64, Linux x64 |
+| Backend | Own code generator and linker; no LLVM, no C |
+| Primary author of Siqod code | Machines; zero ambiguity, token economy and correctness come first |

@@ -1,0 +1,40 @@
+# Tasks
+
+Work proceeds top to bottom. A task is done when it is implemented, covered by tests, and `cargo test` passes. Tasks too large for one step are split here; tasks blocked on a decision are marked `[?]` with the question.
+
+## Phase 1
+
+- [x] 1.1 Language design v0.3
+- [x] 1.2 Lexer and error-recovering parser
+- [x] 1.13a JSON diagnostics, fixes, `siq explain`
+- [x] 1.3 Name resolution: scopes, `use`, unknown names with suggestions, naming rules
+- [x] 1.4a Type representation, declarations, signatures
+- [x] 1.4b Inference for expressions, statements, closures
+- [x] 1.4c Generics, traits, impls, method resolution
+- [x] 1.4d Exhaustiveness and reachability of patterns
+- [ ] 1.5 `Opt` / `Res` / `?` conversions; `requires` / `ensures` / `invariant` checks
+- [ ] 1.6 Effect checking, inference and polymorphism
+- [ ] 1.9a Ownership checks: `mut` / `own` arguments, exclusivity, use after move
+- [ ] 1.7a SIR design (SSA) and lowering from the AST
+- [ ] 1.7b SIR interpreter (`comptime`, tests); `siq test` runs
+- [ ] 1.8a x86-64 instruction encoder
+- [ ] 1.8b Instruction selection, linear-scan register allocation
+- [ ] 1.8c PE/COFF linker; first native Windows executable
+- [ ] 1.8d ELF linker; Linux executables
+- [ ] 1.9b Runtime memory: reference counting, copy-on-write, allocator
+- [ ] 1.10 Core library: str, list, map, set, io, fs, fmt, math
+- [ ] 1.11 `siq test` with `prop` blocks
+- [ ] 1.12 `siq fmt`
+- [ ] 1.13b `siq fix`, `siq ctx`, `siq api`, `siq query`
+- [ ] 1.14 C interop
+- [ ] 1.15 Generation benchmark
+- [ ] `spec/siqod.llms.md`
+
+## Log
+
+- **1.2** Lexer with newline-sensitive statement ends, string interpolation, error recovery; recursive-descent parser covering the full syntax. Common mistakes (`&&`, `;`, chained comparisons) carry fixes.
+- **1.3** `resolve.rs`. Unknown names, types and effects with spelling suggestions (OSA distance), duplicates, no shadowing, naming rules with automatic case conversion, placement of `self` / `Self` / `break`, unused bindings.
+- **1.4a** `types.rs`: hash-consed types. `tyctx.rs`: two-pass collection of layouts and signatures, aliases with cycle detection, arity checks, infinite-size structs. Recursive enums are boxed implicitly.
+- **1.4b** `typeck.rs`: unification with bidirectional propagation of expected types. Literal polymorphism without implicit int-to-float conversion, struct literals with missing-field fixes, `some(...)` / `ok(...)` wrapping fixes, generic instantiation, call-site parameter modes, immutable assignment. Semantic passes are skipped after syntax errors.
+- **1.4c** Prelude written in Siqod (`Order`, standard traits). Impl collection, orphan rule, duplicate impls, missing trait methods with signature stubs, signature conformance, derive validation. Method lookup across inherent impls, trait impls, defaults, derived and built-in traits, generic bounds and `dyn`. Associated functions, mutable receivers, deferred trait obligations for bounds and operators, user-defined `Iter` and `Index`.
+- **1.4d** `exhaust.rs`: Maranget usefulness with witnesses. Non-exhaustive matches list the missing patterns and insert arms; unreachable arms; `_` covering few variants; refutable `let` / `for`.
