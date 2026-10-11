@@ -8,6 +8,8 @@ on every source file of the repository, and on broken copies of them, the two mu
 | `src/lexer.sq` | Done. Prints what `siq lex` prints for the Rust lexer. |
 | `src/tree.sq`, `src/parser.sq` | Done for valid programs: the same syntax tree as `compiler/src/parser.rs`, printed like `siq parse`. Error recovery and diagnostics are not reproduced. |
 | `src/fmt.sq` | Done: same output as `compiler/src/fmt.rs`, including which texts it refuses. |
-| resolver, type checker, SIR lowering, code generation | Later, in that order. |
+| `src/resolver.sq`, `src/stdlink.sq` | Done: name resolution, same output as `siq resolve`. |
+| `src/types.sq`, `src/tyctx.sq` | Done: type collection, same output as `siq types`. |
+| type inference, effects, ownership, SIR lowering, code generation | Later, in that order. |
 
 Run it from this directory: `siq run -- lex FILE` or `siq run -- parse FILE`. `compiler/tests/selfhost.rs` compares both parts with the Rust ones on every source file of the repository and on broken copies.
