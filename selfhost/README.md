@@ -14,9 +14,9 @@ on every source file of the repository, and on broken copies of them, the two mu
 | `src/effects.sq`, `src/ownership.sq` | Done: same findings as `siq effects` and `siq ownership`. |
 | `src/sir.sq`, `src/lower.sq`, `src/rc.sq` | Done: same SIR as `siq sir --lowered --rc`. |
 | `src/x64.sq` | Done: the machine-code assembler, tested against the byte sequences of the Rust one. |
-| `src/codegen.sq` | Done for plain functions (no runtime): the same machine code as `siq code`, byte for byte; with the runtime, structs, tuples, enums and closures. |
+| `src/codegen.sq` | Done for Linux: the same machine code as `siq code`, byte for byte, with and without the runtime (heap values, closures, library operations, foreign calls). |
 | `src/runtime.sq` | Done for Linux: the allocator, entry point and shared helpers, byte for byte as `runtime.rs`. |
-| heap values in `src/codegen.sq` | Done: the same Linux image as `siq code --rt` for programs without library builtins. |
-| builtins, Windows runtime, executable writers | Later. |
+| `src/sys.sq`, `src/tasks.sq` | Done for Linux: files, environment, clocks, tasks and channels, byte for byte as `sys.rs` and `tasks.rs`. |
+| Windows runtime, executable writers | Later. |
 
 Run it from this directory: `siq run -- lex FILE` or `siq run -- parse FILE`. `compiler/tests/selfhost.rs` compares both parts with the Rust ones on every source file of the repository and on broken copies.

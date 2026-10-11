@@ -4,14 +4,16 @@
 // parameters, builtins, closures) is reported as unsupported, never guessed. With the runtime
 // (`rt`) the heap objects are built here: structs, tuples, enum variants and closures with their
 // reference counts, the drop functions and closure thunks, and the runtime itself comes from
-// `runtime.sq`. Library builtins and foreign calls (strings, lists, tasks, system calls) are not
-// ported yet: a program using them is reported with an `S` line instead of code.
+// `runtime.sq`. Library builtins (printing, strings, lists, conversions, raw memory), system calls
+// (`sys.sq`), tasks (`tasks.sq`) and foreign calls are compiled here too, for Linux.
 use pkg.sir
 use pkg.tyctx
 use pkg.types
 use pkg.lower
 use pkg.rc
 use pkg.runtime
+use pkg.sys
+use pkg.tasks
 use pkg.x64
 use std.fs
 const RAX=0
@@ -20,9 +22,15 @@ const RDX=2
 const RBX=3
 const RSP=4
 const RBP=5
+const RSI=6
 const RDI=7
+const R8=8
+const R9=9
 const R10=10
 const R11=11
+const B8=x64.Size.B8
+const B16=x64.Size.B16
+const B32=x64.Size.B32
 const B64=x64.Size.B64
 const FSCRATCH=15
 const SCRATCH=11
@@ -175,6 +183,30 @@ TBuiltin(b,a)=>b==types.BuiltinTy.List and(a[0]==types.Ty.TInt(types.IntTy.I64)o
 _=>false
 }
 }
+// Size of the values a raw-memory operation reads or writes, if supported.
+fn pointee(cx:tyctx.Cx,f:sir.Func,args:List[Int],name:Str)->Opt[Int]{
+var t=types.Ty.TError
+if name=="Ptr.write"{
+if args.len()<2{
+return none
+}
+t=f.ty(args[1])
+}else{
+if args.len()<1{
+return none
+}
+match f.ty(args[0]){
+TBuiltin(b,a)=>{
+if b!=types.BuiltinTy.Ptr{
+return none
+}
+t=a[0]
+}
+_=>return none
+}
+}
+cx.mem_size(t)
+}
 fn builtin_supported(cx:tyctx.Cx,f:sir.Func,name:Str,args:List[Int],ret:types.Ty)->Bool{
 let t0=if args.len()>0{f.ty(args[0])}else{types.Ty.TError}
 let t1=if args.len()>1{f.ty(args[1])}else{types.Ty.TError}
@@ -199,10 +231,15 @@ match name{
 "Str.len"=>return str0
 "index"=>return list0 and is_int_ty(t1)
 "show"=>return is_show_ty(t0)
-"Ptr.alloc"=>return true
-"Ptr.offset"=>return true
-"Ptr.read"=>return true
-"Ptr.write"=>return true
+"Ptr.alloc"=>{
+match ret{
+TBuiltin(b,a)=>return b==types.BuiltinTy.Ptr and cx.mem_size(a[0])!=none
+_=>return false
+}
+}
+"Ptr.offset"=>return pointee(cx,f,args,name)!=none
+"Ptr.read"=>return pointee(cx,f,args,name)!=none
+"Ptr.write"=>return pointee(cx,f,args,name)!=none
 "Float.bits"=>return true
 "F32.bits"=>return true
 "Float.from_bits"=>return true
@@ -348,8 +385,42 @@ DParam(_,_)=>{}
 }
 none
 }
+// How a library operation uses the machine: 0 inline, 1 it calls with its operands in place, 2 it
+// calls (to allocate) and reads its operands afterwards.
+fn builtin_kind(cx:tyctx.Cx,f:sir.Func,name:Str,args:List[Int])->Int{
+if name=="list"or name=="List.with_capacity"{
+return 2
+}
+if name.ends_with(".to"){
+return 0
+}
+for n in["Str.byte_len","Str.byte_at","Char.code","Char.from_code_unchecked","List.sum","Float.bits","F32.bits","Float.from_bits"]{
+if name==n{
+return 0
+}
+}
+if name=="Ptr.read"{
+match f.ty(args[0]){
+TBuiltin(_,a)=>{
+if cx.c_layout(a[0]).is_some(){
+return 2
+}
+}
+_=>{}
+}
+}
+for n in["len","List.len","List.is_empty","Str.len","index","math.sqrt","Ptr.null","Ptr.from_addr","Ptr.addr","Ptr.is_null","Ptr.read","Ptr.write","Ptr.offset"]{
+if name==n{
+return 0
+}
+}
+if name=="show"and args.len()>0 and f.ty(args[0])==types.Ty.TBool{
+return 0
+}
+1
+}
 // Does the instruction call (so that values living across it need callee-saved registers)?
-fn inst_is_call(i:sir.Inst)->Bool{
+fn inst_is_call(cx:tyctx.Cx,f:sir.Func,i:sir.Inst)->Bool{
 match i{
 ICall(_,_)=>true
 ICallIndirect(_,_)=>true
@@ -361,11 +432,12 @@ IClosure(_,_)=>true
 ISetField(_,_,_)=>true
 IPutField(_,_,_)=>true
 IVariant(_,_,xs)=>not xs.is_empty()
+IBuiltin(n,args)=>builtin_kind(cx,f,n,args)!=0
 _=>false
 }
 }
 // Does the instruction call (to allocate) and read its operands afterwards?
-fn inst_call_inside(i:sir.Inst)->Bool{
+fn inst_call_inside(cx:tyctx.Cx,f:sir.Func,i:sir.Inst)->Bool{
 match i{
 IStruct(_,_)=>true
 ITuple(_)=>true
@@ -373,24 +445,9 @@ IClosure(_,_)=>true
 ISetField(_,_,_)=>true
 IPutField(_,_,_)=>true
 IVariant(_,_,xs)=>not xs.is_empty()
+IBuiltin(n,args)=>builtin_kind(cx,f,n,args)==2
 _=>false
 }
-}
-// Does the function use library operations or foreign calls that are not ported yet?
-fn deferred_use(cx:tyctx.Cx,f:sir.Func)->Opt[Str]{
-for v in f.values{
-match v.def{
-DInst(i)=>{
-match i{
-IBuiltin(n,_)=>return some("builtin {n}")
-ICallExtern(n,_)=>return some("extern {n}")
-_=>{}
-}
-}
-DParam(_,_)=>{}
-}
-}
-none
 }
 // ------------------------------------------------------------ liveness and intervals
 struct Interval{
@@ -425,7 +482,7 @@ for v in f.blocks[b].insts{
 def_pos.set(v,p)
 match f.values[v].def{
 DInst(i)=>{
-if inst_is_call(i){
+if inst_is_call(cx,f,i){
 calls.push(p)
 }
 }
@@ -456,7 +513,7 @@ for v in f.blocks[b].insts{
 match f.values[v].def{
 DInst(i)=>{
 // Operands read after an internal call must survive it.
-let after=if inst_call_inside(i){1}else{0}
+let after=if inst_call_inside(cx,f,i){1}else{0}
 for u in sir.inst_uses(i){
 uses[u].push(def_pos[v]+after)
 if not kill.contains(u){
@@ -704,6 +761,15 @@ pending_drops:List[types.Ty]
 thunks:List[(Int,Int,Int,Int)]
 pending_thunks:List[Int]
 unit_variants:List[(Int,Int)]
+// System-call routines and the task scheduler, emitted when the program uses them.
+sy:sys.Sys
+tk:tasks.Tasks
+uses_sys:Bool
+uses_tasks:Bool
+// Foreign functions called (relocation symbol = index).
+imports:List[Str]
+// First of the frame slots that hold `concat` part pointers.
+concat_base:Int
 }
 fn size_of_bits(bits:Int)->x64.Size{
 if bits==8{
@@ -741,7 +807,25 @@ let l=self.a.new_label()
 self.blocks.insert(b,l)
 }
 self.epilogue=self.a.new_label()
-self.prologue(al.slots)
+// Frame slots for the part pointers of the widest `concat`.
+var concat_parts=0
+for val in f.values{
+match val.def{
+DInst(inst)=>{
+match inst{
+IBuiltin(n,bargs)=>{
+if n=="concat"and bargs.len()>concat_parts{
+concat_parts=bargs.len()
+}
+}
+_=>{}
+}
+}
+DParam(_,_)=>{}
+}
+}
+self.concat_base=al.slots
+self.prologue(al.slots+concat_parts)
 }
 fn prologue(mut self,slots:Int){
 self.a.push(RBP)
@@ -1717,6 +1801,8 @@ self.fstore(v,0)
 self.store(v,RAX)
 }
 }
+IBuiltin(n,args)=>self.builtin(v,n,args)
+ICallExtern(n,args)=>self.call_foreign(v,n,args)
 IDup(x)=>{
 if self.is_heap(self.f.ty(x)){
 self.load(RAX,x)
@@ -1797,6 +1883,846 @@ self.a.alu_ri(x64.ALU_SUB,B64,RDX,1)
 self.a.store(B64,x64.mem_base(RCX,0),RDX)
 self.a.bind(done)
 self.store(v,RAX)
+}
+}
+// Trailing runtime-call arguments that are not SIR values.
+enum RtArg{
+RtImm(Int)
+// A function address, or null.
+RtFn(Opt[Int])
+}
+fn byte_size(n:Int)->x64.Size{
+if n==1{
+x64.Size.B8
+}else if n==2{
+x64.Size.B16
+}else if n==4{
+x64.Size.B32
+}else{
+x64.Size.B64
+}
+}
+// Smallest and largest value of an integer type that fit an `Int` (the 64-bit unsigned maximum is clamped).
+fn int_lo(t:types.IntTy)->Int{
+if not int_signed(t){
+return 0
+}
+let bits=types.int_bits(t)
+if bits>=64{
+return MIN_INT
+}
+-(1<<(bits-1))
+}
+fn int_hi_bits(t:types.IntTy)->Int{
+let bits=types.int_bits(t)
+if int_signed(t){
+bits-1
+}else{
+bits
+}
+}
+fn int_hi(t:types.IntTy)->Int{
+let hb=int_hi_bits(t)
+if hb>=63{
+return 9223372036854775807
+}
+(1<<hb)-1
+}
+// The bounds of an integer type as floats (`lo as f64`, `hi as f64`).
+fn float_lo(t:types.IntTy)->Float{
+if not int_signed(t){
+return 0.0
+}
+if types.int_bits(t)>=64{
+return-9223372036854775808.0
+}
+int_lo(t).to[F64]()
+}
+fn float_hi(t:types.IntTy)->Float{
+if types.int_bits(t)>=64{
+if int_signed(t){
+return 9223372036854775808.0
+}
+return 18446744073709551616.0
+}
+int_hi(t).to[F64]()
+}
+impl Gen{
+// Call a runtime helper with `args`, then `extra` in the following integer registers.
+fn call_rt_then(mut self,target:Int,args:List[Int],extra:List[RtArg]){
+var tys:List[types.Ty]=[]
+for a in args{
+tys.push(self.f.ty(a))
+}
+let dests=classify_locs(tys).unwrap_or([])
+var moves:List[(Loc,Loc,Bool)]=[]
+for i in 0..args.len(){
+moves.push((dests[i],self.loc[args[i]],self.is_float(args[i])))
+}
+self.parallel_move(moves)
+var used=0
+for d in dests{
+match d{
+LocReg(_)=>{
+used+=1
+}
+_=>{}
+}
+}
+for k in 0..extra.len(){
+let r=int_args()[used+k]
+match extra[k]{
+RtImm(n)=>self.a.mov_ri(r,n)
+RtFn(l)=>{
+match l{
+some(x)=>self.a.lea(r,x64.Mem.MLabel(x))
+none=>self.a.mov_ri(r,0)
+}
+}
+}
+}
+self.a.call(target)
+}
+fn call_rt_imm(mut self,target:Int,args:List[Int],imm:Int){
+self.call_rt_then(target,args,[RtArg.RtImm(imm)])
+}
+fn elem_ty(self,list:Int)->types.Ty{
+match self.f.ty(list){
+TBuiltin(_,a)=>a[0]
+_=>types.Ty.TError
+}
+}
+fn elem_heap(self,list:Int)->Bool{
+self.is_heap(self.elem_ty(list))
+}
+// Size of the values a `Ptr[T]` type points to.
+fn elem_size(self,ptr:types.Ty)->Int{
+match ptr{
+TBuiltin(_,a)=>self.cx.mem_size(a[0]).unwrap_or(8)
+_=>8
+}
+}
+// Load a scalar of type `t` from `at`: integers into `r` (extended), floats into `x` as `F64`.
+fn load_scalar(mut self,t:types.Ty,at:x64.Mem,r:Int,x:Int){
+match t{
+TFloat(fl)=>{
+if fl==types.FloatTy.F32{
+self.a.movss_load(x,at)
+self.a.cvtss2sd(x,x)
+}else{
+self.a.movsd_load(x,at)
+}
+}
+TInt(it)=>{
+if int_signed(it){
+self.a.load_signed(byte_size(types.int_bits(it)/8),r,at)
+}else{
+self.a.load(byte_size(types.int_bits(it)/8),r,at)
+}
+}
+_=>self.a.load(byte_size(self.cx.scalar_size(t).unwrap_or(8)),r,at)
+}
+}
+// `n` slots below the frame hold the part pointers of a `concat`.
+fn clamp_capacity(mut self,r:Int,x:Int){
+self.load(r,x)
+self.a.mov_ri(SCRATCH,0)
+self.a.test_rr(B64,r,r)
+self.a.cmov(x64.CC_S,B64,r,SCRATCH)
+}
+fn float_flag(self,t:types.Ty)->Int{
+match t{
+TFloat(_)=>1
+_=>0
+}
+}
+// A library operation of the native backend.
+fn builtin(mut self,v:Int,name:Str,args:List[Int]){
+let h=self.h
+match name{
+"io.print"=>{
+let pr=self.rt.print
+self.call_rt(pr,args)
+self.a.mov_ri(RAX,0)
+self.store(v,RAX)
+}
+"list"=>{
+let n=args.len()
+self.alloc_obj(24+8*n)
+self.a.store_imm(B64,x64.mem_base(RAX,8),n)
+self.a.store_imm(B64,x64.mem_base(RAX,16),n)
+for k in 0..n{
+self.store_field(24+8*k,args[k])
+}
+self.store(v,RAX)
+}
+"List.with_capacity"=>{
+// Capacity max(n, 0); the operand is still readable after the allocation.
+self.clamp_capacity(RDI,args[0])
+self.a.shift_ri(x64.SH_SHL,B64,RDI,3)
+self.a.alu_ri(x64.ALU_ADD,B64,RDI,24)
+self.a.call(self.rt.alloc)
+self.a.store_imm(B64,x64.mem_base(RAX,0),1)
+self.a.store_imm(B64,x64.mem_base(RAX,8),0)
+self.clamp_capacity(RCX,args[0])
+self.a.store(B64,x64.mem_base(RAX,16),RCX)
+self.store(v,RAX)
+}
+"len"|"List.len"=>{
+self.load(RCX,args[0])
+self.a.load(B64,RAX,x64.mem_base(RCX,8))
+self.store(v,RAX)
+}
+"List.is_empty"=>{
+self.load(RCX,args[0])
+self.a.load(B64,RAX,x64.mem_base(RCX,8))
+self.a.test_rr(B64,RAX,RAX)
+self.a.setcc(x64.CC_E,RAX)
+self.a.movzx_rr(B8,RAX,RAX)
+self.store(v,RAX)
+}
+"Str.len"=>{
+// Count code points: every byte that is not a UTF-8 continuation byte.
+self.load(RCX,args[0])
+self.a.load(B64,RDX,x64.mem_base(RCX,8))
+self.a.alu_ri(x64.ALU_ADD,B64,RCX,16)
+self.a.mov_ri(RAX,0)
+let top=self.a.new_label()
+let done=self.a.new_label()
+let skip=self.a.new_label()
+self.a.bind(top)
+self.a.test_rr(B64,RDX,RDX)
+self.a.jcc(x64.CC_E,done)
+self.a.load(B8,SCRATCH,x64.mem_base(RCX,0))
+self.a.alu_ri(x64.ALU_AND,B64,SCRATCH,0xC0)
+self.a.alu_ri(x64.ALU_CMP,B64,SCRATCH,0x80)
+self.a.jcc(x64.CC_E,skip)
+self.a.alu_ri(x64.ALU_ADD,B64,RAX,1)
+self.a.bind(skip)
+self.a.alu_ri(x64.ALU_ADD,B64,RCX,1)
+self.a.alu_ri(x64.ALU_SUB,B64,RDX,1)
+self.a.jmp(top)
+self.a.bind(done)
+self.store(v,RAX)
+}
+"index"=>{
+self.load(RCX,args[0])
+self.load(RAX,args[1])
+self.a.alu_rm(x64.ALU_CMP,B64,RAX,x64.mem_base(RCX,8))
+self.trap_if(x64.CC_AE,"index out of bounds")
+self.a.load(B64,RAX,x64.mem_indexed(RCX,RAX,8,24))
+if self.is_heap(self.f.ty(v)){
+runtime.emit_dup(mut self.a,RAX)
+}
+self.store(v,RAX)
+}
+"List.push"=>{
+let heap=if self.elem_heap(args[0]){1}else{0}
+self.call_rt_imm(h.list_push,slice(args,0,2),heap)
+self.store(v,RAX)
+}
+"List.insert"=>{
+let heap=if self.elem_heap(args[0]){1}else{0}
+self.call_rt_imm(h.insert,slice(args,0,3),heap)
+self.store(v,RAX)
+}
+"List.remove"=>{
+let heap=if self.elem_heap(args[0]){1}else{0}
+self.call_rt_imm(h.remove,slice(args,0,2),heap)
+self.store(v,RAX)
+}
+"List.set"=>{
+// The element drop function follows the heap flag.
+let elem=self.elem_ty(args[0])
+var drop:Opt[Int]=none
+if self.is_heap(elem){
+drop=some(self.drop_label(elem))
+}
+self.call_rt_then(h.set,slice(args,0,3),[RtArg.RtImm(if drop.is_some(){1}else{0}),RtArg.RtFn(drop)])
+self.store(v,RAX)
+}
+"concat"=>{
+let n=args.len()
+for k in 0..n{
+self.load(RCX,args[k])
+let m=self.mem(self.concat_base+n-1-k)
+self.a.store(B64,m,RCX)
+}
+let first=self.mem(self.concat_base+n-1)
+self.a.lea(RDI,first)
+self.a.mov_ri(RSI,n)
+self.a.call(h.concat)
+self.store(v,RAX)
+}
+"show"=>{
+match self.f.ty(args[0]){
+TInt(it)=>{
+self.call_rt_imm(h.show_int,slice(args,0,1),if int_signed(it){1}else{0})
+self.store(v,RAX)
+}
+TChar=>{
+self.call_rt(h.show_char,slice(args,0,1))
+self.store(v,RAX)
+}
+_=>{
+let t=self.string_label("true")
+let f=self.string_label("false")
+self.load(RAX,args[0])
+self.a.lea(RCX,x64.Mem.MLabel(t))
+self.a.lea(RDX,x64.Mem.MLabel(f))
+self.a.test_rr(B64,RAX,RAX)
+self.a.cmov(x64.CC_E,B64,RCX,RDX)
+self.store(v,RCX)
+}
+}
+}
+"eq"=>{
+if is_list_ty(self.f.ty(args[0])){
+let strings=if self.elem_ty(args[0])==types.Ty.TStr{1}else{0}
+self.call_rt_imm(h.list_eq,slice(args,0,2),strings)
+}else{
+self.call_rt(h.str_eq,slice(args,0,2))
+}
+self.store(v,RAX)
+}
+"cmp"=>{
+self.call_rt(h.str_cmp,slice(args,0,2))
+self.store(v,RAX)
+}
+"panic"=>{
+let tr=self.rt.trap
+self.call_rt(tr,slice(args,0,1))
+}
+"fs.sys_read"|"fs.sys_write"|"fs.exists"|"fs.sys_remove"|"fs.sys_create_dir"|"fs.sys_list_dir"|"env.args"|"env.sys_get"|"time.sys_monotonic"|"time.sys_wall"|"time.sys_sleep"=>{
+let s=self.sy
+var target=s.env_get
+if name=="time.sys_monotonic"{
+target=s.monotonic
+}else if name=="time.sys_wall"{
+target=s.wall
+}else if name=="time.sys_sleep"{
+target=s.sleep
+}else if name=="fs.sys_read"{
+target=s.read
+}else if name=="fs.sys_write"{
+target=s.write
+}else if name=="fs.exists"{
+target=s.exists
+}else if name=="fs.sys_remove"{
+target=s.remove
+}else if name=="fs.sys_create_dir"{
+target=s.create_dir
+}else if name=="fs.sys_list_dir"{
+target=s.list_dir
+}else if name=="env.args"{
+target=s.args
+}
+self.uses_sys=true
+self.call_rt(target,args)
+self.store(v,RAX)
+}
+"Ptr.null"=>{
+self.a.mov_ri(RAX,0)
+self.store(v,RAX)
+}
+"List.sum"=>{
+// rcx: list, rdx: index; integers trap on overflow, as everywhere.
+let float=is_float_ty(self.f.ty(v))
+let top=self.a.new_label()
+let done=self.a.new_label()
+self.load(RCX,args[0])
+self.a.mov_ri(RDX,0)
+self.a.mov_ri(RAX,0)
+self.a.movq_xr(0,RAX)
+self.a.bind(top)
+self.a.alu_rm(x64.ALU_CMP,B64,RDX,x64.mem_base(RCX,8))
+self.a.jcc(x64.CC_AE,done)
+if float{
+self.a.movsd_load(FSCRATCH,x64.mem_indexed(RCX,RDX,8,24))
+self.a.sse_sd(x64.SSE_ADD,0,FSCRATCH)
+}else{
+self.a.alu_rm(x64.ALU_ADD,B64,RAX,x64.mem_indexed(RCX,RDX,8,24))
+self.trap_if(x64.CC_O,"integer overflow")
+}
+self.a.alu_ri(x64.ALU_ADD,B64,RDX,1)
+self.a.jmp(top)
+self.a.bind(done)
+if float{
+self.fstore(v,0)
+}else{
+self.store(v,RAX)
+}
+}
+"Float.from_bits"=>{
+self.load(RAX,args[0])
+self.a.movq_xr(0,RAX)
+self.fstore(v,0)
+}
+"Float.bits"=>{
+self.fload(0,args[0])
+self.a.movq_rx(RAX,0)
+self.store(v,RAX)
+}
+"F32.bits"=>{
+// F32 values are held as F64; narrow, then keep the low 32 bits.
+self.fload(0,args[0])
+self.a.cvtsd2ss(0,0)
+self.a.movq_rx(RAX,0)
+self.a.mov_rr(B32,RAX,RAX)
+self.store(v,RAX)
+}
+"Str.byte_len"=>{
+self.load(RCX,args[0])
+self.a.load(B64,RAX,x64.mem_base(RCX,8))
+self.store(v,RAX)
+}
+"Str.byte_at"=>{
+self.load(RCX,args[0])
+self.load(RAX,args[1])
+self.a.alu_rm(x64.ALU_CMP,B64,RAX,x64.mem_base(RCX,8))
+self.trap_if(x64.CC_AE,"index out of bounds")
+self.a.load(B8,RAX,x64.mem_indexed(RCX,RAX,1,16))
+self.store(v,RAX)
+}
+"Char.code"|"Char.from_code_unchecked"=>{
+self.load(RAX,args[0])
+self.store(v,RAX)
+}
+"Str.byte_slice"=>{
+self.call_rt(h.byte_slice,slice(args,0,3))
+self.store(v,RAX)
+}
+"Str.join_all"=>{
+// The list's elements are the pointer array `concat` takes.
+self.load(RCX,args[0])
+self.a.load(B64,RSI,x64.mem_base(RCX,8))
+self.a.lea(RDI,x64.mem_base(RCX,24))
+self.a.call(h.concat)
+self.store(v,RAX)
+}
+"slice"=>{
+if self.f.ty(args[0])==types.Ty.TStr{
+self.call_rt(h.str_slice,slice(args,0,3))
+}else{
+let heap=if self.elem_heap(args[0]){1}else{0}
+self.call_rt_imm(h.list_slice,slice(args,0,3),heap)
+}
+self.store(v,RAX)
+}
+"Ptr.alloc"=>{
+let size=self.elem_size(self.f.ty(v))
+self.load(RDI,args[0])
+self.a.test_rr(B64,RDI,RDI)
+self.trap_if(x64.CC_S,"cannot allocate a negative number of values")
+self.a.imul_rri(B64,RDI,RDI,size)
+self.a.call(h.zalloc)
+self.store(v,RAX)
+}
+"Ptr.free"=>{
+let skip=self.a.new_label()
+self.load(RDI,args[0])
+self.a.test_rr(B64,RDI,RDI)
+self.a.jcc(x64.CC_E,skip)
+self.a.call(self.rt.free)
+self.a.bind(skip)
+self.a.mov_ri(RAX,0)
+self.store(v,RAX)
+}
+"Ptr.offset"=>{
+let size=self.elem_size(self.f.ty(args[0]))
+self.load(RAX,args[1])
+self.a.imul_rri(B64,RAX,RAX,size)
+self.load(RCX,args[0])
+self.a.alu_rr(x64.ALU_ADD,B64,RAX,RCX)
+self.store(v,RAX)
+}
+"Ptr.read"=>self.ptr_read(v,args)
+"Ptr.write"=>self.ptr_write(v,args)
+"Str.to_c"=>{
+self.call_rt(h.to_c,slice(args,0,1))
+self.store(v,RAX)
+}
+"Str.from_c"=>{
+self.call_rt(h.from_c,slice(args,0,1))
+self.store(v,RAX)
+}
+"Ptr.from_addr"|"Ptr.addr"=>{
+self.load(RAX,args[0])
+self.store(v,RAX)
+}
+"Ptr.is_null"=>{
+self.load(RAX,args[0])
+self.a.test_rr(B64,RAX,RAX)
+self.a.setcc(x64.CC_E,RAX)
+self.a.movzx_rr(B8,RAX,RAX)
+self.store(v,RAX)
+}
+"math.sqrt"=>{
+self.fload(0,args[0])
+self.a.sse_sd(x64.SSE_SQRT,0,0)
+self.fstore(v,0)
+}
+_=>{
+if name.ends_with(".to"){
+self.convert(v,args[0])
+}else if name.starts_with("task.sys_"){
+self.task_builtin(v,name,args)
+}
+}
+}
+}
+fn ptr_read(mut self,v:Int,args:List[Int]){
+let t=self.f.ty(v)
+match self.cx.c_layout(t){
+some(layout)=>{
+// Fields go from their C offsets into the object's 8-byte slots.
+self.alloc_obj(8+8*layout.fields.len())
+self.load(RCX,args[0])
+for k in 0..layout.fields.len(){
+let off=layout.fields[k].0
+let ft=layout.fields[k].1
+self.load_scalar(ft,x64.mem_base(RCX,off),RDX,FSCRATCH)
+let slot=x64.mem_base(RAX,8+8*k)
+if is_float_ty(ft){
+self.a.movsd_store(slot,FSCRATCH)
+}else{
+self.a.store(B64,slot,RDX)
+}
+}
+self.store(v,RAX)
+return
+}
+none=>{}
+}
+self.load(RCX,args[0])
+let at=x64.mem_base(RCX,0)
+match t{
+TFloat(fl)=>{
+if fl==types.FloatTy.F32{
+self.a.movss_load(0,at)
+self.a.cvtss2sd(0,0)
+}else{
+self.a.movsd_load(0,at)
+}
+self.fstore(v,0)
+}
+TInt(it)=>{
+if int_signed(it){
+self.a.load_signed(byte_size(types.int_bits(it)/8),RAX,at)
+}else{
+self.a.load(byte_size(types.int_bits(it)/8),RAX,at)
+}
+self.store(v,RAX)
+}
+_=>{
+let n=self.cx.scalar_size(t).unwrap_or(8)
+self.a.load(byte_size(n),RAX,at)
+self.store(v,RAX)
+}
+}
+}
+fn ptr_write(mut self,v:Int,args:List[Int]){
+let t=self.f.ty(args[1])
+match self.cx.c_layout(t){
+some(layout)=>{
+self.load(RAX,args[1])
+self.load(RCX,args[0])
+for k in 0..layout.fields.len(){
+let off=layout.fields[k].0
+let ft=layout.fields[k].1
+let slot=x64.mem_base(RAX,8+8*k)
+let at=x64.mem_base(RCX,off)
+match ft{
+TFloat(fl)=>{
+self.a.movsd_load(FSCRATCH,slot)
+if fl==types.FloatTy.F32{
+self.a.cvtsd2ss(FSCRATCH,FSCRATCH)
+self.a.movss_store(at,FSCRATCH)
+}else{
+self.a.movsd_store(at,FSCRATCH)
+}
+}
+_=>{
+self.a.load(B64,RDX,slot)
+self.a.store(byte_size(self.cx.scalar_size(ft).unwrap_or(8)),at,RDX)
+}
+}
+}
+self.a.mov_ri(RAX,0)
+self.store(v,RAX)
+return
+}
+none=>{}
+}
+self.load(RCX,args[0])
+let at=x64.mem_base(RCX,0)
+match t{
+TFloat(fl)=>{
+self.fload(FSCRATCH,args[1])
+if fl==types.FloatTy.F32{
+self.a.cvtsd2ss(FSCRATCH,FSCRATCH)
+self.a.movss_store(at,FSCRATCH)
+}else{
+self.a.movsd_store(at,FSCRATCH)
+}
+}
+_=>{
+let n=self.cx.scalar_size(t).unwrap_or(8)
+self.load(RAX,args[1])
+self.a.store(byte_size(n),at,RAX)
+}
+}
+self.a.mov_ri(RAX,0)
+self.store(v,RAX)
+}
+// `x.to[T]()` between numeric types, trapping when the value does not fit.
+fn convert(mut self,v:Int,x:Int){
+match self.f.ty(x){
+TInt(src)=>{
+match self.f.ty(v){
+TInt(dst)=>self.convert_int(v,x,src,dst)
+TFloat(dst)=>self.convert_int_float(v,x,src,dst)
+_=>{}
+}
+}
+TFloat(_)=>{
+match self.f.ty(v){
+TFloat(dst)=>{
+self.fload(0,x)
+if dst==types.FloatTy.F32{
+self.a.cvtsd2ss(0,0)
+self.a.cvtss2sd(0,0)
+}
+self.fstore(v,0)
+}
+TInt(dst)=>self.convert_float_int(v,x,dst)
+_=>{}
+}
+}
+_=>{}
+}
+}
+fn convert_int(mut self,v:Int,x:Int,src:types.IntTy,dst:types.IntTy){
+let msg="value does not fit in the target type"
+self.load(RAX,x)
+let sb=types.int_bits(src)
+let db=types.int_bits(dst)
+if int_signed(src){
+if not int_signed(dst){
+self.a.test_rr(B64,RAX,RAX)
+self.trap_if(x64.CC_S,msg)
+}else if db<sb{
+self.a.mov_ri(SCRATCH,int_lo(dst))
+self.a.alu_rr(x64.ALU_CMP,B64,RAX,SCRATCH)
+self.trap_if(x64.CC_L,msg)
+}
+if db<64 and(db<sb or not int_signed(dst)){
+self.a.mov_ri(SCRATCH,int_hi(dst))
+self.a.alu_rr(x64.ALU_CMP,B64,RAX,SCRATCH)
+self.trap_if(x64.CC_G,msg)
+}
+}else if int_hi_bits(dst)<sb{
+// Unsigned source: only the upper bound can fail.
+self.a.mov_ri(SCRATCH,int_hi(dst))
+self.a.alu_rr(x64.ALU_CMP,B64,RAX,SCRATCH)
+self.trap_if(x64.CC_A,msg)
+}
+self.store(v,RAX)
+}
+fn convert_int_float(mut self,v:Int,x:Int,src:types.IntTy,dst:types.FloatTy){
+self.load(RAX,x)
+if src==types.IntTy.U64{
+// Above 2^63: halve (keeping the low bit for rounding), convert, double.
+let small=self.a.new_label()
+let done=self.a.new_label()
+self.a.test_rr(B64,RAX,RAX)
+self.a.jcc(x64.CC_NS,small)
+self.a.mov_rr(B64,RCX,RAX)
+self.a.shift_ri(x64.SH_SHR,B64,RCX,1)
+self.a.alu_ri(x64.ALU_AND,B64,RAX,1)
+self.a.alu_rr(x64.ALU_OR,B64,RCX,RAX)
+self.a.cvtsi2sd(0,RCX)
+self.a.sse_sd(x64.SSE_ADD,0,0)
+self.a.jmp(done)
+self.a.bind(small)
+self.a.cvtsi2sd(0,RAX)
+self.a.bind(done)
+}else{
+self.a.cvtsi2sd(0,RAX)
+}
+if dst==types.FloatTy.F32{
+self.a.cvtsd2ss(0,0)
+self.a.cvtss2sd(0,0)
+}
+self.fstore(v,0)
+}
+// Compare xmm0 with the constant `f` (left in the scratch register).
+fn bound(mut self,f:Float){
+self.a.mov_ri(SCRATCH,f.bits())
+self.a.movq_xr(FSCRATCH,SCRATCH)
+self.a.ucomisd(0,FSCRATCH)
+}
+fn convert_float_int(mut self,v:Int,x:Int,dst:types.IntTy){
+let msg="value does not fit in the target type"
+self.fload(0,x)
+// Fits after truncation: lo - 1 < x < hi + 1 (NaN fails the first test).
+if types.int_bits(dst)==64 and int_signed(dst){
+self.bound(float_lo(dst))
+self.trap_if(x64.CC_B,msg)
+self.trap_if(x64.CC_P,msg)
+}else{
+self.bound(float_lo(dst)-1.0)
+self.trap_if(x64.CC_BE,msg)
+}
+self.bound(float_hi(dst)+1.0)
+self.trap_if(x64.CC_AE,msg)
+if dst==types.IntTy.U64{
+// At or above 2^63: convert x - 2^63, then set the top bit.
+let small=self.a.new_label()
+let done=self.a.new_label()
+self.bound(9223372036854775808.0)
+self.a.jcc(x64.CC_B,small)
+self.a.sse_sd(x64.SSE_SUB,0,FSCRATCH)
+self.a.cvttsd2si(RAX,0)
+self.a.mov_ri(SCRATCH,MIN_INT)
+self.a.alu_rr(x64.ALU_OR,B64,RAX,SCRATCH)
+self.a.jmp(done)
+self.a.bind(small)
+self.a.cvttsd2si(RAX,0)
+self.a.bind(done)
+}else{
+self.a.cvttsd2si(RAX,0)
+}
+self.store(v,RAX)
+}
+// The scheduler's entry points (`tasks.sq`).
+fn task_builtin(mut self,v:Int,name:Str,args:List[Int]){
+let t=self.tk
+self.uses_tasks=true
+if name=="task.sys_spawn"{
+// The closure's drop, and the result's drop and class, travel with the task.
+let ct=self.f.ty(args[1])
+var ret=types.Ty.TError
+match ct{
+TFn(_,r,_)=>{
+ret=r
+}
+_=>{}
+}
+let closure_drop=self.drop_label(ct)
+var result_drop:Opt[Int]=none
+if self.is_heap(ret){
+result_drop=some(self.drop_label(ret))
+}
+self.call_rt_then(t.spawn,slice(args,0,2),[RtArg.RtFn(some(closure_drop)),RtArg.RtFn(result_drop),RtArg.RtImm(self.float_flag(ret))])
+}else if name=="task.sys_send"{
+let heap=if self.is_heap(self.f.ty(args[1])){1}else{0}
+self.load(SCRATCH,args[1])
+self.load(RDI,args[0])
+self.a.mov_rr(B64,RSI,SCRATCH)
+self.a.mov_ri(RDX,heap)
+self.a.call(t.send)
+}else{
+var target=t.yield_now
+var n=0
+if name=="task.sys_open_scope"{
+target=t.open_scope
+}else if name=="task.sys_close_scope"{
+target=t.close_scope
+n=1
+}else if name=="task.sys_join"{
+target=t.join
+n=1
+}else if name=="task.sys_channel"{
+target=t.channel
+}else if name=="task.sys_recv_wait"{
+target=t.recv_wait
+n=1
+}else if name=="task.sys_take"{
+target=t.take
+n=1
+}else if name=="task.sys_close"{
+target=t.close
+n=1
+}else if name=="task.sys_ready"{
+target=t.ready
+n=1
+}else if name=="task.sys_wait_activity"{
+target=t.wait_activity
+}
+self.call_rt(target,slice(args,0,n))
+}
+// Results come back as a word in rax; floats as their bits.
+if is_float_ty(self.f.ty(v)){
+self.a.movq_xr(0,RAX)
+self.fstore(v,0)
+}else{
+self.store(v,RAX)
+}
+}
+// A call to a foreign function through its import slot, with the C convention of the target.
+fn call_foreign(mut self,v:Int,name:Str,args:List[Int]){
+var index=-1
+for k in 0..self.imports.len(){
+if self.imports[k]==name{
+index=k
+}
+}
+if index<0{
+self.imports.push(name)
+index=self.imports.len()-1
+}
+self.call_sysv(x64.Mem.MSym(index),args)
+self.foreign_result(v)
+}
+// System V: six integer and eight float registers, then the stack; `al` holds the number of
+// vector registers used, for variadic callees.
+fn call_sysv(mut self,slot:x64.Mem,args:List[Int]){
+var ni=0
+var nf=0
+var moves:List[(Loc,Loc,Bool)]=[]
+var stack:List[Int]=[]
+for a in args{
+let fl=self.is_float(a)
+if fl and nf<8{
+nf+=1
+moves.push((Loc.LocXmm(nf-1),self.loc[a],true))
+}else if not fl and ni<6{
+ni+=1
+moves.push((Loc.LocReg(int_args()[ni-1]),self.loc[a],false))
+}else{
+stack.push(a)
+}
+}
+let frame=self.push_stack_args(0,stack)
+self.parallel_move(moves)
+self.a.mov_ri(RAX,nf)
+self.a.call_m(slot)
+if frame>0{
+self.a.alu_ri(x64.ALU_ADD,B64,RSP,frame)
+}
+}
+fn foreign_result(mut self,v:Int){
+// C leaves the bits above a narrow result undefined.
+match self.f.ty(v){
+TFloat(_)=>self.fstore(v,0)
+TInt(it)=>{
+let bits=types.int_bits(it)
+if bits<64{
+if int_signed(it){
+self.a.movsx_rr(size_of_bits(bits),RAX,RAX)
+}else{
+self.a.movzx_rr(size_of_bits(bits),RAX,RAX)
+}
+}
+self.store(v,RAX)
+}
+TBool=>{
+self.a.movzx_rr(B8,RAX,RAX)
+self.store(v,RAX)
+}
+_=>self.store(v,RAX)
+}
 }
 }
 fn slice(bs:List[Int],lo:Int,hi:Int)->List[Int]{
@@ -1898,14 +2824,15 @@ errs
 fn new_gen(cx:tyctx.Cx,funcs:List[sir.Func],rt:Bool)->Gen{
 var a=x64.new_asm()
 let hl=runtime.new_helpers(mut a)
-var g=Gen{cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],blocks:Map.new(),epilogue:0,order:[],frame:0,use_rt:rt,rt:runtime.Runtime{print:0,trap:0,trap_code:0,alloc:0,free:0},h:hl,funcs:funcs,drops:[],pending_drops:[],thunks:[],pending_thunks:[],unit_variants:[]}
+let sy=sys.new_sys(mut a)
+let tk=tasks.new_tasks(mut a)
+var g=Gen{cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],blocks:Map.new(),epilogue:0,order:[],frame:0,use_rt:rt,rt:runtime.Runtime{print:0,trap:0,trap_code:0,alloc:0,free:0},h:hl,funcs:funcs,drops:[],pending_drops:[],thunks:[],pending_thunks:[],unit_variants:[],sy:sy,tk:tk,uses_sys:false,uses_tasks:false,imports:[],concat_base:0}
 return g
 }
 // The program compiled with the runtime for Linux, in the format of `siq code --rt`: `F name` and the
 // hex of each function `main` reaches, `H` and the hex of everything after them (drop functions,
 // thunks, static variants, runtime helpers, entry point and static strings), `R` per relocation,
-// `T` per trap site, `D` the data size and `E` the entry offset; or `U` per rejection. A program
-// that uses library operations or foreign calls prints `S` and the first of them: not ported yet.
+// `T` per trap site, `D` the data size and `E` the entry offset; or `U` per rejection.
 fn dump_rt(cx:tyctx.Cx,funcs:List[sir.Func],main:Opt[Int])->Res[Str,Str]{
 let m=match main{
 some(x)=>x
@@ -1915,12 +2842,6 @@ let needed=reachable(funcs,m)
 let errs=check_all(cx,funcs,needed,true)
 if not errs.is_empty(){
 return ok(errs.join("\n"))
-}
-for k in needed{
-match deferred_use(cx,funcs[k]){
-some(what)=>return ok("S {funcs[k].name}: {what}")
-none=>{}
-}
 }
 var g=new_gen(cx,funcs,true)
 for _k in 0..funcs.len(){
@@ -1943,6 +2864,12 @@ none=>{}
 }
 let oob=runtime.str_label(mut g.a,mut g.st,"index out of bounds")
 runtime.emit_helpers(mut g.a,g.rt,g.h,oob)
+if g.uses_sys{
+sys.emit_linux(mut g.a,g.rt,g.sy,mut g.st)
+}
+if g.uses_tasks{
+tasks.emit(mut g.a,g.rt,g.tk,mut g.st)
+}
 let entry=runtime.emit_linux(mut g.a,g.labels[m],g.rt,mut g.st,runtime.RuntimeOptions{check_leaks:false})
 runtime.emit_strings(mut g.a,g.st)
 match g.a.finish(){
@@ -1963,7 +2890,7 @@ lines.push("R {r.offset} {r.sym} {r.addend} {if r.kind==x64.REL32{"Rel32"}else{"
 for t in g.traps{
 lines.push("T {t.0} {t.1}")
 }
-lines.push("D {runtime.DATA_SIZE}")
+lines.push("D {if g.uses_tasks{runtime.DATA_SIZE+tasks.AREA}else{runtime.DATA_SIZE}}")
 lines.push("E {g.a.label_pos(entry)}")
 ok(lines.join("\n"))
 }

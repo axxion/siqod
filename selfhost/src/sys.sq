@@ -1,0 +1,666 @@
+// Operating-system interface of `std.fs`, `std.env` and `std.time` for Linux, as
+// `compiler/src/sys.rs`: one routine per intrinsic, emitted into the program's assembler. A status
+// is 0 on success, 1 not found, 2 denied, 3 already exists, or 1000 plus the system error code.
+// The Windows variants belong to the Windows runtime and are not here.
+use pkg.runtime
+use pkg.x64
+const RAX=0
+const RCX=1
+const RDX=2
+const RBX=3
+const RSP=4
+const RSI=6
+const RDI=7
+const R8=8
+const R12=12
+const R13=13
+const R14=14
+const R15=15
+const R9=9
+const R10=10
+const R11=11
+const B8=x64.Size.B8
+const B16=x64.Size.B16
+const B32=x64.Size.B32
+const B64=x64.Size.B64
+// Entry points, one per intrinsic, plus shared internals.
+pub struct Sys{
+pub read:Int
+pub write:Int
+pub exists:Int
+pub remove:Int
+pub create_dir:Int
+pub list_dir:Int
+pub args:Int
+pub env_get:Int
+pub monotonic:Int
+pub wall:Int
+pub sleep:Int
+append:Int
+pair:Int
+from_bytes:Int
+empty_list:Int
+to_os:Int
+status:Int
+}
+pub fn new_sys(mut a:x64.Asm)->Sys{
+Sys{read:a.new_label(),write:a.new_label(),exists:a.new_label(),remove:a.new_label(),create_dir:a.new_label(),list_dir:a.new_label(),args:a.new_label(),monotonic:a.new_label(),wall:a.new_label(),sleep:a.new_label(),env_get:a.new_label(),append:a.new_label(),pair:a.new_label(),from_bytes:a.new_label(),empty_list:a.new_label(),to_os:a.new_label(),status:a.new_label()}
+}
+fn saved()->List[Int]{
+[RBX,R12,R13,R14,R15]
+}
+// Save the callee-saved registers and reserve `frame` bytes (a multiple of 16);
+// calls made afterwards are 16-byte aligned.
+fn enter(mut a:x64.Asm,frame:Int){
+for r in saved(){
+a.push(r)
+}
+if frame>0{
+a.alu_ri(x64.ALU_SUB,B64,RSP,frame)
+}
+}
+fn leave(mut a:x64.Asm,frame:Int){
+if frame>0{
+a.alu_ri(x64.ALU_ADD,B64,RSP,frame)
+}
+for r in saved().reversed(){
+a.pop(r)
+}
+a.ret()
+}
+fn start(mut a:x64.Asm,l:Int){
+a.align(16,0xCC)
+a.bind(l)
+}
+// rax = the result of `pair(first, second)`; `first` may be an immediate.
+fn pair_ri(mut a:x64.Asm,s:Sys,first:Int,second:Int){
+a.mov_rr(B64,RSI,second)
+a.mov_ri(RDI,first)
+a.call(s.pair)
+}
+fn pair_rr(mut a:x64.Asm,s:Sys,first:Int,second:Int){
+a.mov_rr(B64,RSI,second)
+a.mov_rr(B64,RDI,first)
+a.call(s.pair)
+}
+// `rsi = strlen(rdi)`. Clobbers rax.
+fn strlen(mut a:x64.Asm){
+let top=a.new_label()
+let done=a.new_label()
+a.mov_ri(RSI,0)
+a.bind(top)
+a.load(B8,RAX,x64.mem_indexed(RDI,RSI,1,0))
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_E,done)
+a.alu_ri(x64.ALU_ADD,B64,RSI,1)
+a.jmp(top)
+a.bind(done)
+}
+// Jump to `skip` if the NUL-terminated name at `name` (units of `unit` bytes) is `.` or `..`.
+fn skip_dots(mut a:x64.Asm,name:Int,unit:Int,skip:Int){
+let size=if unit==1{B8}else{B16}
+let keep=a.new_label()
+a.load(size,RAX,x64.mem_base(name,0))
+a.alu_ri(x64.ALU_CMP,B64,RAX,46)
+a.jcc(x64.CC_NE,keep)
+a.load(size,RAX,x64.mem_base(name,unit))
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_E,skip)
+a.alu_ri(x64.ALU_CMP,B64,RAX,46)
+a.jcc(x64.CC_NE,keep)
+a.load(size,RAX,x64.mem_base(name,2*unit))
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_E,skip)
+a.bind(keep)
+}
+// Routines shared by both targets.
+fn emit_common(mut a:x64.Asm,rt:runtime.Runtime,s:Sys){
+// append: in place while there is room, otherwise into a list twice the size.
+start(mut a,s.append)
+if true{
+a.push(RBX)
+a.push(R12)
+a.push(R13)
+a.mov_rr(B64,RBX,RDI)
+a.mov_rr(B64,R12,RSI)
+let room=a.new_label()
+a.load(B64,RAX,x64.mem_base(RBX,8))
+a.alu_rm(x64.ALU_CMP,B64,RAX,x64.mem_base(RBX,16))
+a.jcc(x64.CC_B,room)
+a.load(B64,R13,x64.mem_base(RBX,16))
+a.alu_rr(x64.ALU_ADD,B64,R13,R13)
+a.mov_ri(RAX,4)
+a.alu_rr(x64.ALU_CMP,B64,R13,RAX)
+a.cmov(x64.CC_B,B64,R13,RAX)
+a.mov_rr(B64,RDI,R13)
+a.shift_ri(x64.SH_SHL,B64,RDI,3)
+a.alu_ri(x64.ALU_ADD,B64,RDI,24)
+a.call(rt.alloc)
+a.store_imm(B64,x64.mem_base(RAX,0),1)
+a.store(B64,x64.mem_base(RAX,16),R13)
+a.load(B64,RCX,x64.mem_base(RBX,8))
+a.store(B64,x64.mem_base(RAX,8),RCX)
+let top=a.new_label()
+let copied=a.new_label()
+a.bind(top)
+a.test_rr(B64,RCX,RCX)
+a.jcc(x64.CC_E,copied)
+a.load(B64,RDX,x64.mem_indexed(RBX,RCX,8,16))
+a.store(B64,x64.mem_indexed(RAX,RCX,8,16),RDX)
+a.alu_ri(x64.ALU_SUB,B64,RCX,1)
+a.jmp(top)
+a.bind(copied)
+a.mov_rr(B64,R13,RAX)
+a.mov_rr(B64,RDI,RBX)
+a.call(rt.free)
+a.mov_rr(B64,RBX,R13)
+a.bind(room)
+a.load(B64,RAX,x64.mem_base(RBX,8))
+a.store(B64,x64.mem_indexed(RBX,RAX,8,24),R12)
+a.alu_ri(x64.ALU_ADD,B64,RAX,1)
+a.store(B64,x64.mem_base(RBX,8),RAX)
+a.mov_rr(B64,RAX,RBX)
+a.pop(R13)
+a.pop(R12)
+a.pop(RBX)
+a.ret()
+}
+start(mut a,s.pair)
+if true{
+a.push(RBX)
+a.push(R12)
+a.alu_ri(x64.ALU_SUB,B64,RSP,8)
+a.mov_rr(B64,RBX,RDI)
+a.mov_rr(B64,R12,RSI)
+a.mov_ri(RDI,24)
+a.call(rt.alloc)
+a.store_imm(B64,x64.mem_base(RAX,0),1)
+a.store(B64,x64.mem_base(RAX,8),RBX)
+a.store(B64,x64.mem_base(RAX,16),R12)
+a.alu_ri(x64.ALU_ADD,B64,RSP,8)
+a.pop(R12)
+a.pop(RBX)
+a.ret()
+}
+start(mut a,s.from_bytes)
+if true{
+a.push(RBX)
+a.push(R12)
+a.alu_ri(x64.ALU_SUB,B64,RSP,8)
+a.mov_rr(B64,RBX,RDI)
+a.mov_rr(B64,R12,RSI)
+a.lea(RDI,x64.mem_base(RSI,16))
+a.call(rt.alloc)
+a.store_imm(B64,x64.mem_base(RAX,0),1)
+a.store(B64,x64.mem_base(RAX,8),R12)
+let top=a.new_label()
+let done=a.new_label()
+a.mov_ri(RCX,0)
+a.bind(top)
+a.alu_rr(x64.ALU_CMP,B64,RCX,R12)
+a.jcc(x64.CC_AE,done)
+a.load(B8,RDX,x64.mem_indexed(RBX,RCX,1,0))
+a.store(B8,x64.mem_indexed(RAX,RCX,1,16),RDX)
+a.alu_ri(x64.ALU_ADD,B64,RCX,1)
+a.jmp(top)
+a.bind(done)
+a.alu_ri(x64.ALU_ADD,B64,RSP,8)
+a.pop(R12)
+a.pop(RBX)
+a.ret()
+}
+start(mut a,s.empty_list)
+if true{
+a.alu_ri(x64.ALU_SUB,B64,RSP,8)
+a.mov_ri(RDI,24)
+a.call(rt.alloc)
+a.store_imm(B64,x64.mem_base(RAX,0),1)
+a.store_imm(B64,x64.mem_base(RAX,8),0)
+a.store_imm(B64,x64.mem_base(RAX,16),0)
+a.alu_ri(x64.ALU_ADD,B64,RSP,8)
+a.ret()
+}
+}
+// ------------------------------------------------------------ Linux
+const SYS_READ=0
+const SYS_WRITE=1
+const SYS_OPEN=2
+const SYS_CLOSE=3
+const SYS_FSTAT=5
+const SYS_ACCESS=21
+const SYS_MKDIR=83
+const SYS_RMDIR=84
+const SYS_UNLINK=87
+const SYS_GETDENTS64=217
+const O_WRONLY=1
+const O_CREAT=0x40
+const O_TRUNC=0x200
+const O_APPEND=0x400
+const O_DIRECTORY=0x10000
+const O_CLOEXEC=0x80000
+const EISDIR=21
+const EEXIST=17
+fn syscall(mut a:x64.Asm,n:Int){
+a.mov_ri(RAX,n)
+a.syscall()
+}
+// `syscall(n, rdi = r)`, keeping rax.
+fn syscall1(mut a:x64.Asm,n:Int,r:Int){
+a.mov_rr(B64,RDI,r)
+syscall(mut a,n)
+}
+fn free(mut a:x64.Asm,rt:runtime.Runtime,r:Int){
+a.mov_rr(B64,RDI,r)
+a.call(rt.free)
+}
+pub fn emit_linux(mut a:x64.Asm,rt:runtime.Runtime,s:Sys,mut strings:runtime.Strings){
+emit_common(mut a,rt,s)
+emit_linux_time(mut a,s)
+let empty=runtime.str_label(mut a,mut strings,"")
+start(mut a,s.to_os)
+if true{
+a.push(RBX)
+a.mov_rr(B64,RBX,RDI)
+a.load(B64,RDI,x64.mem_base(RDI,8))
+a.alu_ri(x64.ALU_ADD,B64,RDI,1)
+a.call(rt.alloc)
+a.load(B64,RCX,x64.mem_base(RBX,8))
+a.store_imm(B8,x64.mem_indexed(RAX,RCX,1,0),0)
+let top=a.new_label()
+let done=a.new_label()
+a.bind(top)
+a.test_rr(B64,RCX,RCX)
+a.jcc(x64.CC_E,done)
+a.load(B8,RDX,x64.mem_indexed(RBX,RCX,1,15))
+a.store(B8,x64.mem_indexed(RAX,RCX,1,-1),RDX)
+a.alu_ri(x64.ALU_SUB,B64,RCX,1)
+a.jmp(top)
+a.bind(done)
+a.pop(RBX)
+a.ret()
+}
+start(mut a,s.status)
+if true{
+let done=a.new_label()
+a.mov_rr(B64,RAX,RDI)
+a.unary(x64.UN_NEG,B64,RAX)
+for p in[(2,1),(13,2),(1,2),(EEXIST,3)]{
+let next=a.new_label()
+a.alu_ri(x64.ALU_CMP,B64,RAX,p.0)
+a.jcc(x64.CC_NE,next)
+a.mov_ri(RAX,p.1)
+a.jmp(done)
+a.bind(next)
+}
+a.alu_ri(x64.ALU_ADD,B64,RAX,1000)
+a.bind(done)
+a.ret()
+}
+// read: open, size from fstat, read until the end.
+start(mut a,s.read)
+if true{
+let frame=144
+enter(mut a,frame)
+let open_failed=a.new_label()
+let fd_failed=a.new_label()
+let read_failed=a.new_label()
+let done=a.new_label()
+let top=a.new_label()
+a.call(s.to_os)
+a.mov_rr(B64,RBX,RAX)
+a.mov_rr(B64,RDI,RBX)
+a.mov_ri(RSI,O_CLOEXEC)
+a.mov_ri(RDX,0)
+syscall(mut a,SYS_OPEN)
+a.mov_rr(B64,R12,RAX)
+free(mut a,rt,RBX)
+a.test_rr(B64,R12,R12)
+a.jcc(x64.CC_S,open_failed)
+a.mov_rr(B64,RDI,R12)
+a.mov_rr(B64,RSI,RSP)
+syscall(mut a,SYS_FSTAT)
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_S,fd_failed)
+a.load(B64,R13,x64.mem_base(RSP,48))
+a.lea(RDI,x64.mem_base(R13,16))
+a.call(rt.alloc)
+a.mov_rr(B64,R14,RAX)
+a.store_imm(B64,x64.mem_base(R14,0),1)
+a.mov_ri(R15,0)
+a.bind(top)
+a.alu_rr(x64.ALU_CMP,B64,R15,R13)
+a.jcc(x64.CC_AE,done)
+a.mov_rr(B64,RDI,R12)
+a.lea(RSI,x64.mem_indexed(R14,R15,1,16))
+a.mov_rr(B64,RDX,R13)
+a.alu_rr(x64.ALU_SUB,B64,RDX,R15)
+syscall(mut a,SYS_READ)
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_S,read_failed)
+a.jcc(x64.CC_E,done)
+a.alu_rr(x64.ALU_ADD,B64,R15,RAX)
+a.jmp(top)
+a.bind(done)
+a.store(B64,x64.mem_base(R14,8),R15)
+syscall1(mut a,SYS_CLOSE,R12)
+pair_ri(mut a,s,0,R14)
+leave(mut a,frame)
+a.bind(read_failed)
+a.mov_rr(B64,R13,RAX)
+free(mut a,rt,R14)
+a.mov_rr(B64,RAX,R13)
+a.bind(fd_failed)
+a.mov_rr(B64,R13,RAX)
+syscall1(mut a,SYS_CLOSE,R12)
+a.mov_rr(B64,R12,R13)
+a.bind(open_failed)
+a.mov_rr(B64,RDI,R12)
+a.call(s.status)
+a.lea(RSI,x64.Mem.MLabel(empty))
+a.mov_rr(B64,RDI,RAX)
+a.call(s.pair)
+leave(mut a,frame)
+}
+start(mut a,s.write)
+if true{
+enter(mut a,0)
+let failed=a.new_label()
+let write_failed=a.new_label()
+let done=a.new_label()
+let top=a.new_label()
+a.mov_rr(B64,R13,RSI)
+a.mov_rr(B64,R14,RDX)
+a.call(s.to_os)
+a.mov_rr(B64,RBX,RAX)
+a.mov_rr(B64,RDI,RBX)
+let base=O_WRONLY|O_CREAT|O_CLOEXEC
+a.mov_ri(RSI,base|O_TRUNC)
+a.mov_ri(RAX,base|O_APPEND)
+a.test_rr(B64,R14,R14)
+a.cmov(x64.CC_NE,B64,RSI,RAX)
+a.mov_ri(RDX,420)
+syscall(mut a,SYS_OPEN)
+a.mov_rr(B64,R12,RAX)
+free(mut a,rt,RBX)
+a.mov_rr(B64,RAX,R12)
+a.test_rr(B64,R12,R12)
+a.jcc(x64.CC_S,failed)
+a.mov_ri(R15,0)
+a.bind(top)
+a.alu_rm(x64.ALU_CMP,B64,R15,x64.mem_base(R13,8))
+a.jcc(x64.CC_AE,done)
+a.mov_rr(B64,RDI,R12)
+a.lea(RSI,x64.mem_indexed(R13,R15,1,16))
+a.load(B64,RDX,x64.mem_base(R13,8))
+a.alu_rr(x64.ALU_SUB,B64,RDX,R15)
+syscall(mut a,SYS_WRITE)
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_S,write_failed)
+a.alu_rr(x64.ALU_ADD,B64,R15,RAX)
+a.jmp(top)
+a.bind(done)
+syscall1(mut a,SYS_CLOSE,R12)
+a.mov_ri(RAX,0)
+leave(mut a,0)
+a.bind(write_failed)
+a.mov_rr(B64,RBX,RAX)
+syscall1(mut a,SYS_CLOSE,R12)
+a.mov_rr(B64,RAX,RBX)
+a.bind(failed)
+a.mov_rr(B64,RDI,RAX)
+a.call(s.status)
+leave(mut a,0)
+}
+start(mut a,s.exists)
+if true{
+enter(mut a,0)
+a.call(s.to_os)
+a.mov_rr(B64,RBX,RAX)
+a.mov_rr(B64,RDI,RBX)
+a.mov_ri(RSI,0)
+syscall(mut a,SYS_ACCESS)
+a.mov_rr(B64,R12,RAX)
+free(mut a,rt,RBX)
+a.test_rr(B64,R12,R12)
+a.setcc(x64.CC_E,RAX)
+a.movzx_rr(B8,RAX,RAX)
+leave(mut a,0)
+}
+// remove: a file, or an empty directory when unlink says it is one.
+start(mut a,s.remove)
+if true{
+enter(mut a,0)
+let file=a.new_label()
+let done=a.new_label()
+a.call(s.to_os)
+a.mov_rr(B64,RBX,RAX)
+syscall1(mut a,SYS_UNLINK,RBX)
+a.alu_ri(x64.ALU_CMP,B64,RAX,-21)
+a.jcc(x64.CC_NE,file)
+syscall1(mut a,SYS_RMDIR,RBX)
+a.bind(file)
+a.mov_rr(B64,R12,RAX)
+free(mut a,rt,RBX)
+a.mov_ri(RAX,0)
+a.test_rr(B64,R12,R12)
+a.jcc(x64.CC_NS,done)
+a.mov_rr(B64,RDI,R12)
+a.call(s.status)
+a.bind(done)
+leave(mut a,0)
+}
+// create_dir: every prefix ending at `/`, then the whole path; existing directories are fine.
+start(mut a,s.create_dir)
+if true{
+enter(mut a,0)
+let top=a.new_label()
+let next=a.new_label()
+let last=a.new_label()
+let fine=a.new_label()
+let done=a.new_label()
+a.call(s.to_os)
+a.mov_rr(B64,RBX,RAX)
+a.mov_ri(R12,1)
+a.bind(top)
+a.load(B8,RAX,x64.mem_indexed(RBX,R12,1,0))
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_E,last)
+a.alu_ri(x64.ALU_CMP,B64,RAX,47)
+a.jcc(x64.CC_NE,next)
+a.store_imm(B8,x64.mem_indexed(RBX,R12,1,0),0)
+a.mov_rr(B64,RDI,RBX)
+a.mov_ri(RSI,511)
+syscall(mut a,SYS_MKDIR)
+a.store_imm(B8,x64.mem_indexed(RBX,R12,1,0),47)
+a.bind(next)
+a.alu_ri(x64.ALU_ADD,B64,R12,1)
+a.jmp(top)
+a.bind(last)
+a.mov_rr(B64,RDI,RBX)
+a.mov_ri(RSI,511)
+syscall(mut a,SYS_MKDIR)
+a.mov_rr(B64,R12,RAX)
+free(mut a,rt,RBX)
+a.alu_ri(x64.ALU_CMP,B64,R12,-17)
+a.jcc(x64.CC_E,fine)
+a.test_rr(B64,R12,R12)
+a.jcc(x64.CC_NS,fine)
+a.mov_rr(B64,RDI,R12)
+a.call(s.status)
+a.jmp(done)
+a.bind(fine)
+a.mov_ri(RAX,0)
+a.bind(done)
+leave(mut a,0)
+}
+// list_dir: getdents64 into a stack buffer.
+start(mut a,s.list_dir)
+if true{
+let frame=4096
+enter(mut a,frame)
+let failed=a.new_label()
+let batch=a.new_label()
+let entry=a.new_label()
+let skip=a.new_label()
+let end=a.new_label()
+a.call(s.to_os)
+a.mov_rr(B64,RBX,RAX)
+a.mov_rr(B64,RDI,RBX)
+a.mov_ri(RSI,O_DIRECTORY|O_CLOEXEC)
+a.mov_ri(RDX,0)
+syscall(mut a,SYS_OPEN)
+a.mov_rr(B64,R12,RAX)
+free(mut a,rt,RBX)
+a.test_rr(B64,R12,R12)
+a.jcc(x64.CC_S,failed)
+a.call(s.empty_list)
+a.mov_rr(B64,R13,RAX)
+a.bind(batch)
+a.mov_rr(B64,RDI,R12)
+a.mov_rr(B64,RSI,RSP)
+a.mov_ri(RDX,frame)
+syscall(mut a,SYS_GETDENTS64)
+a.mov_rr(B64,R14,RAX)
+a.test_rr(B64,R14,R14)
+a.jcc(x64.CC_LE,end)
+a.mov_ri(R15,0)
+a.bind(entry)
+a.alu_rr(x64.ALU_CMP,B64,R15,R14)
+a.jcc(x64.CC_AE,batch)
+a.lea(RBX,x64.mem_indexed(RSP,R15,1,0))
+a.lea(RDI,x64.mem_base(RBX,19))
+skip_dots(mut a,RDI,1,skip)
+strlen(mut a)
+a.call(s.from_bytes)
+a.mov_rr(B64,RDI,R13)
+a.mov_rr(B64,RSI,RAX)
+a.call(s.append)
+a.mov_rr(B64,R13,RAX)
+a.bind(skip)
+a.load(B16,RAX,x64.mem_base(RBX,16))
+a.alu_rr(x64.ALU_ADD,B64,R15,RAX)
+a.jmp(entry)
+a.bind(end)
+syscall1(mut a,SYS_CLOSE,R12)
+pair_ri(mut a,s,0,R13)
+leave(mut a,frame)
+a.bind(failed)
+a.mov_rr(B64,RDI,R12)
+a.call(s.status)
+a.mov_rr(B64,RBX,RAX)
+a.call(s.empty_list)
+pair_rr(mut a,s,RBX,RAX)
+leave(mut a,frame)
+}
+// args: argv[1..argc] from the initial stack saved by the entry point.
+start(mut a,s.args)
+if true{
+enter(mut a,0)
+let top=a.new_label()
+let done=a.new_label()
+a.load(B64,RBX,x64.mem_data(runtime.D_START))
+a.call(s.empty_list)
+a.mov_rr(B64,R13,RAX)
+a.mov_ri(R12,1)
+a.bind(top)
+a.alu_rm(x64.ALU_CMP,B64,R12,x64.mem_base(RBX,0))
+a.jcc(x64.CC_AE,done)
+a.load(B64,RDI,x64.mem_indexed(RBX,R12,8,8))
+strlen(mut a)
+a.call(s.from_bytes)
+a.mov_rr(B64,RDI,R13)
+a.mov_rr(B64,RSI,RAX)
+a.call(s.append)
+a.mov_rr(B64,R13,RAX)
+a.alu_ri(x64.ALU_ADD,B64,R12,1)
+a.jmp(top)
+a.bind(done)
+a.mov_rr(B64,RAX,R13)
+leave(mut a,0)
+}
+// env_get: scan envp, which follows argv's terminating null.
+start(mut a,s.env_get)
+if true{
+enter(mut a,0)
+let top=a.new_label()
+let next=a.new_label()
+let cmp=a.new_label()
+let matched=a.new_label()
+let missing=a.new_label()
+a.mov_rr(B64,RBX,RDI)
+a.load(B64,R13,x64.mem_data(runtime.D_START))
+a.load(B64,RAX,x64.mem_base(R13,0))
+a.lea(R13,x64.mem_indexed(R13,RAX,8,16))
+a.load(B64,R15,x64.mem_base(RBX,8))
+a.bind(top)
+a.load(B64,R14,x64.mem_base(R13,0))
+a.test_rr(B64,R14,R14)
+a.jcc(x64.CC_E,missing)
+a.mov_ri(RCX,0)
+a.bind(cmp)
+a.alu_rr(x64.ALU_CMP,B64,RCX,R15)
+a.jcc(x64.CC_AE,matched)
+a.load(B8,RAX,x64.mem_indexed(R14,RCX,1,0))
+a.load(B8,RDX,x64.mem_indexed(RBX,RCX,1,16))
+a.alu_rr(x64.ALU_CMP,B64,RAX,RDX)
+a.jcc(x64.CC_NE,next)
+a.alu_ri(x64.ALU_ADD,B64,RCX,1)
+a.jmp(cmp)
+a.bind(matched)
+a.load(B8,RAX,x64.mem_indexed(R14,RCX,1,0))
+a.alu_ri(x64.ALU_CMP,B64,RAX,61)
+let found=a.new_label()
+a.jcc(x64.CC_E,found)
+a.bind(next)
+a.alu_ri(x64.ALU_ADD,B64,R13,8)
+a.jmp(top)
+a.bind(found)
+a.lea(RDI,x64.mem_indexed(R14,RCX,1,1))
+strlen(mut a)
+a.call(s.from_bytes)
+pair_ri(mut a,s,1,RAX)
+leave(mut a,0)
+a.bind(missing)
+a.lea(RAX,x64.Mem.MLabel(empty))
+pair_ri(mut a,s,0,RAX)
+leave(mut a,0)
+}
+}
+const SYS_NANOSLEEP=35
+const SYS_CLOCK_GETTIME=228
+// Clocks through `clock_gettime` (a timespec on the stack) and `nanosleep`.
+fn emit_linux_time(mut a:x64.Asm,s:Sys){
+for p in[(s.monotonic,1),(s.wall,0)]{
+start(mut a,p.0)
+a.alu_ri(x64.ALU_SUB,B64,RSP,24)
+a.mov_ri(RDI,p.1)
+a.mov_rr(B64,RSI,RSP)
+syscall(mut a,SYS_CLOCK_GETTIME)
+a.load(B64,RAX,x64.mem_base(RSP,0))
+a.imul_rri(B64,RAX,RAX,1000000000)
+a.alu_rm(x64.ALU_ADD,B64,RAX,x64.mem_base(RSP,8))
+a.alu_ri(x64.ALU_ADD,B64,RSP,24)
+a.ret()
+}
+start(mut a,s.sleep)
+if true{
+let skip=a.new_label()
+a.alu_ri(x64.ALU_SUB,B64,RSP,24)
+a.test_rr(B64,RDI,RDI)
+a.jcc(x64.CC_LE,skip)
+// timespec { seconds, nanoseconds } from rdi nanoseconds.
+a.mov_rr(B64,RAX,RDI)
+a.mov_ri(RDX,0)
+a.mov_ri(RCX,1000000000)
+a.unary(x64.UN_DIV,B64,RCX)
+a.store(B64,x64.mem_base(RSP,0),RAX)
+a.store(B64,x64.mem_base(RSP,8),RDX)
+a.mov_rr(B64,RDI,RSP)
+a.mov_ri(RSI,0)
+syscall(mut a,SYS_NANOSLEEP)
+a.bind(skip)
+a.alu_ri(x64.ALU_ADD,B64,RSP,24)
+a.ret()
+}
+}
+// ------------------------------------------------------------ Windows
