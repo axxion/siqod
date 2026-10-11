@@ -1,0 +1,3163 @@
+// Lowering from the type-checked tree to SIR, written in Siqod: `compiler/src/lower.rs`.
+// Variables become SSA values through Braun et al.'s on-the-fly construction; generic functions
+// and methods are instantiated on demand per type substitution; closures are lifted to functions
+// taking their captures first; `mut` parameters are copied in and out; contracts become traps.
+use pkg.ast
+use pkg.lexer
+use pkg.parser
+use pkg.resolver
+use pkg.sir
+use pkg.stdlink
+use pkg.tyctx
+use pkg.typeck
+use pkg.types
+pub enum FnRef{
+// Top-level function, by program item index.
+FItem(Int)
+// Method of an impl.
+FImpl(Int,Str)
+// Default method body of a trait.
+FTraitDefault(Str,Str)
+}
+pub struct InstKey{
+pub f:FnRef
+pub subst:List[(Str,types.Ty)]
+}
+// Library methods that change their receiver: they return `(result, new_receiver)`.
+fn mutating_builtins()->List[Str]{
+["push","pop","insert","remove","clear","sort","reverse","extend","truncate","set","append"]
+}
+pub struct LoopCtx{
+pub brk:Int
+pub cont:Int
+// `loop` passes its `break` value as a parameter of `brk`.
+pub has_value:Bool
+pub defer_depth:Int
+}
+// A variable of the function being lowered: a local (`l + 2`), `self` (1) or a temporary.
+fn var_local(l:Int)->Int{
+l+2
+}
+fn var_temp(k:Int)->Int{
+1000000000+k
+}
+fn dkey(v:Int,b:Int)->Int{
+v*4294967296+b
+}
+// The state of the function being lowered.
+pub struct Fs{
+pub f:sir.Func
+pub cur:Int
+pub subst:Map[Str,types.Ty]
+pub ret_ty:types.Ty
+pub self_ty:Opt[types.Ty]
+pub fn_name:Str
+pub defs:Map[Int,Int]
+pub var_ty:Map[Int,types.Ty]
+pub sealed:Map[Int,Bool]
+pub incomplete:Map[Int,List[(Int,Int)]]
+pub preds:List[List[Int]]
+pub loops:List[LoopCtx]
+pub defers:List[List[ast.Expr]]
+pub mut_vars:List[Int]
+pub ens:List[ast.Ensures]
+pub temps:Int
+}
+pub struct Lw{
+pub ck:typeck.Ck
+pub contracts:Bool
+pub funcs:List[sir.Func]
+pub main:Opt[Int]
+pub instances:Map[Str,Int]
+// The key of each reserved instance, to find it again.
+pub inst_keys:Map[Int,InstKey]
+pub queue:List[(Int,InstKey)]
+pub consts:Map[Str,Int]
+pub closures:Int
+// Structural equality functions by type.
+pub eq_fns:Map[Str,Int]
+pub comptimes:List[(Int,Int,Int)]
+pub fs:Fs
+// Set when something the port does not handle yet was met.
+pub unsupported:Bool
+}
+pub fn ty_key(t:types.Ty)->Str{
+match t{
+TInt(i)=>"i{types.int_name(i)}"
+TFloat(f)=>{
+match f{
+F32=>"f32"
+F64=>"f64"
+}
+}
+TBool=>"b"
+TChar=>"c"
+TStr=>"s"
+TBytes=>"y"
+TUnit=>"u"
+TNever=>"n"
+TTuple(ts)=>"({ts.map(|x| ty_key(x)).join(",")})"
+TAdt(a,args)=>"a{a}[{args.map(|x| ty_key(x)).join(",")}]"
+TBuiltin(b,args)=>"{types.builtin_name(b)}[{args.map(|x| ty_key(x)).join(",")}]"
+TConst(n)=>"k{n}"
+TFn(ps,r,ef)=>"|{ps.map(|x| ty_key(x)).join(",")}|{ty_key(r)}!{ef.join("!")}"
+TParam(n)=>"p{n}"
+TDyn(n)=>"d{n}"
+TVar(v)=>"?{v}"
+TError=>"e"
+}
+}
+fn type_name(shown:Str)->Str{
+let parts=shown.split("[")
+if parts.is_empty(){shown}else{parts[0]}
+}
+fn fn_ref_key(f:FnRef)->Str{
+match f{
+FItem(i)=>"I{i}"
+FImpl(i,n)=>"M{i}.{n}"
+FTraitDefault(t,n)=>"T{t}.{n}"
+}
+}
+fn inst_key_text(k:InstKey)->Str{
+"{fn_ref_key(k.f)}|{k.subst.map(|p| "{p.0}={ty_key(p.1)}").join(";")}"
+}
+fn sort_subst(m:Map[Str,types.Ty])->List[(Str,types.Ty)]{
+var names=m.keys().sorted()
+var out:List[(Str,types.Ty)]=[]
+for n in names{
+out.push((n,m.get(n).unwrap_or(types.Ty.TError)))
+}
+out
+}
+// Bind generic names in `pat` by structural comparison with `conc`; the first binding wins.
+fn match_ty(pat:types.Ty,conc:types.Ty,map:Map[Str,types.Ty])->Map[Str,types.Ty]{
+var out=map
+match pat{
+TParam(n)=>{
+if not out.contains(n){
+let _p=out.insert(n,conc)
+}
+}
+TTuple(a)=>{
+match conc{
+TTuple(b)=>out=match_all(a,b,out)
+_=>{}
+}
+}
+TAdt(_,a)=>{
+match conc{
+TAdt(_,b)=>out=match_all(a,b,out)
+_=>{}
+}
+}
+TBuiltin(_,a)=>{
+match conc{
+TBuiltin(_,b)=>out=match_all(a,b,out)
+_=>{}
+}
+}
+TFn(a,r1,_)=>{
+match conc{
+TFn(b,r2,_)=>{
+out=match_all(a,b,out)
+out=match_ty(r1,r2,out)
+}
+_=>{}
+}
+}
+_=>{}
+}
+out
+}
+fn match_all(a:List[types.Ty],b:List[types.Ty],map:Map[Str,types.Ty])->Map[Str,types.Ty]{
+var out=map
+let n=if a.len()<b.len(){a.len()}else{b.len()}
+for i in 0..n{
+out=match_ty(a[i],b[i],out)
+}
+out
+}
+fn new_fs(f:sir.Func,subst:Map[Str,types.Ty],ret_ty:types.Ty)->Fs{
+var sealed:Map[Int,Bool]=Map.new()
+let _p=sealed.insert(0,true)
+Fs{f:f,cur:0,subst:subst,ret_ty:ret_ty,self_ty:none,fn_name:"",defs:Map.new(),var_ty:Map.new(),sealed:sealed,incomplete:Map.new(),preds:[[]],loops:[],defers:[],mut_vars:[],ens:[],temps:0}
+}
+pub fn new_lw(ck:typeck.Ck)->Lw{
+let unit=types.Ty.TUnit
+Lw{ck:ck,contracts:true,funcs:[],main:none,instances:Map.new(),inst_keys:Map.new(),queue:[],consts:Map.new(),closures:0,eq_fns:Map.new(),comptimes:[],fs:new_fs(sir.new_func("",[],unit,[]),Map.new(),unit),unsupported:false}
+}
+// Expressions nested in `e`, pre-order.
+fn walk_block(b:ast.Block,acc:List[ast.Expr])->List[ast.Expr]{
+var out=acc
+for s in b.stmts{
+match s.kind{
+Let{init,..}=>out=walk(init,out)
+Var{init,..}=>out=walk(init,out)
+Assign{place,value,..}=>{
+out=walk(place,out)
+out=walk(value,out)
+}
+Defer(x)=>out=walk(x,out)
+ExprStmt(x)=>out=walk(x,out)
+Assert{cond,msg}=>{
+out=walk(cond,out)
+match msg{
+some(m)=>out=walk(m,out)
+none=>{}
+}
+}
+}
+}
+out
+}
+fn walk(e:ast.Expr,acc:List[ast.Expr])->List[ast.Expr]{
+var out=acc
+out.push(e)
+match e.kind{
+StrLit(parts)=>{
+for p in parts{
+match p{
+PartExpr(x)=>out=walk(x,out)
+PartText(_)=>{}
+}
+}
+}
+TupleLit(es)=>{
+for x in es{
+out=walk(x,out)
+}
+}
+ListLit(es)=>{
+for x in es{
+out=walk(x,out)
+}
+}
+StructLit{ty,fields}=>{
+out=walk(ty,out)
+for f in fields{
+match f.value{
+some(x)=>out=walk(x,out)
+none=>{}
+}
+}
+}
+Unary{expr,..}=>out=walk(expr,out)
+Try(x)=>out=walk(x,out)
+Comptime(x)=>out=walk(x,out)
+Field{base,..}=>out=walk(base,out)
+TupleField{base,..}=>out=walk(base,out)
+Binary{lhs,rhs,..}=>{
+out=walk(lhs,out)
+out=walk(rhs,out)
+}
+Range{lo,hi,..}=>{
+match lo{
+some(x)=>out=walk(x,out)
+none=>{}
+}
+match hi{
+some(x)=>out=walk(x,out)
+none=>{}
+}
+}
+Call{callee,args}=>{
+out=walk(callee,out)
+for a in args{
+out=walk(a.expr,out)
+}
+}
+Index{base,args}=>{
+out=walk(base,out)
+for a in args{
+out=walk(a,out)
+}
+}
+If{cond,then,else_}=>{
+out=walk(cond,out)
+out=walk_block(then,out)
+match else_{
+some(x)=>out=walk(x,out)
+none=>{}
+}
+}
+Match{scrutinee,arms}=>{
+out=walk(scrutinee,out)
+for a in arms{
+match a.guard{
+some(g)=>out=walk(g,out)
+none=>{}
+}
+out=walk(a.body,out)
+}
+}
+For{iter,body,..}=>{
+out=walk(iter,out)
+out=walk_block(body,out)
+}
+While{cond,body}=>{
+out=walk(cond,out)
+out=walk_block(body,out)
+}
+Loop(b)=>out=walk_block(b,out)
+BlockExpr(b)=>out=walk_block(b,out)
+Unsafe(b)=>out=walk_block(b,out)
+With{value,body,..}=>{
+out=walk(value,out)
+out=walk_block(body,out)
+}
+Closure{body,..}=>out=walk(body,out)
+Return(v)=>{
+match v{
+some(x)=>out=walk(x,out)
+none=>{}
+}
+}
+Break(v)=>{
+match v{
+some(x)=>out=walk(x,out)
+none=>{}
+}
+}
+_=>{}
+}
+out
+}
+fn mentions_self(e:ast.Expr)->Bool{
+for x in walk(e,[]){
+match x.kind{
+SelfValue=>return true
+_=>{}
+}
+}
+false
+}
+impl Lw{
+fn local_of(self,lo:Int)->Opt[Int]{
+match self.ck.uses.get(lo){
+some(Local(l))=>some(l)
+_=>none
+}
+}
+fn collect_locals(self,e:ast.Expr)->List[Int]{
+var out:List[Int]=[]
+for x in walk(e,[]){
+match x.kind{
+Ident(_)=>{
+match self.local_of(x.span.lo){
+some(l)=>out.push(l)
+none=>{}
+}
+}
+StructLit{fields,..}=>{
+for f in fields{
+if f.value.is_none(){
+match self.local_of(f.name.span.lo){
+some(l)=>out.push(l)
+none=>{}
+}
+}
+}
+}
+_=>{}
+}
+}
+out
+}
+fn declared_pat(self,p:ast.Pat,out:List[Int])->List[Int]{
+var acc=out
+match p.kind{
+Bind(id)=>{
+match self.local_of(id.span.lo){
+some(l)=>acc.push(l)
+none=>{}
+}
+}
+Tuple(ps)=>{
+for x in ps{
+acc=self.declared_pat(x,acc)
+}
+}
+Variant{args,..}=>{
+for x in args{
+acc=self.declared_pat(x,acc)
+}
+}
+Or(ps)=>{
+for x in ps{
+acc=self.declared_pat(x,acc)
+}
+}
+Struct{fields,..}=>{
+for f in fields{
+match f.1{
+some(x)=>acc=self.declared_pat(x,acc)
+none=>{
+match self.local_of(f.0.span.lo){
+some(l)=>acc.push(l)
+none=>{}
+}
+}
+}
+}
+}
+_=>{}
+}
+acc
+}
+// Locals bound anywhere inside `e` (let, var, patterns, closure parameters).
+fn collect_declared(self,e:ast.Expr)->List[Int]{
+var pats:List[ast.Pat]=[]
+var names:List[ast.Span]=[]
+for x in walk(e,[]){
+var blocks:List[ast.Block]=[]
+match x.kind{
+BlockExpr(b)=>blocks.push(b)
+Loop(b)=>blocks.push(b)
+Unsafe(b)=>blocks.push(b)
+While{body,..}=>blocks.push(body)
+With{body,..}=>blocks.push(body)
+If{then,..}=>blocks.push(then)
+For{pat,body,..}=>{
+pats.push(pat)
+blocks.push(body)
+}
+Match{arms,..}=>{
+for a in arms{
+pats.push(a.pat)
+}
+}
+Closure{params,..}=>{
+for p in params{
+names.push(p.name.span)
+}
+}
+_=>{}
+}
+for b in blocks{
+for s in b.stmts{
+match s.kind{
+Let{pat,..}=>pats.push(pat)
+Var{name,..}=>names.push(name.span)
+_=>{}
+}
+}
+}
+}
+var out:List[Int]=[]
+for p in pats{
+out=self.declared_pat(p,out)
+}
+for sp in names{
+match self.local_of(sp.lo){
+some(l)=>out.push(l)
+none=>{}
+}
+}
+out
+}
+// ------------------------------------------------------------ blocks and SSA
+fn new_block(mut self)->Int{
+self.fs.preds.push([])
+self.fs.f.new_block()
+}
+fn emit(mut self,inst:sir.Inst,ty:types.Ty)->Int{
+let b=self.fs.cur
+self.fs.f.push(b,inst,ty)
+}
+fn unit(mut self)->Int{
+self.emit(sir.Inst.IConst(sir.Const.KUnit),types.Ty.TUnit)
+}
+fn vty(self,v:Int)->types.Ty{
+self.fs.f.values[v].ty
+}
+// End the current block. Code after a terminator lands in a fresh block without
+// predecessors, which is removed at the end.
+fn term(mut self,t:sir.Term){
+let cur=self.fs.cur
+for s in sir.term_successors(t){
+self.fs.preds[s].push(cur)
+}
+self.fs.f.blocks[cur].term=some(t)
+let dead=self.new_block()
+self.fs.sealed.insert(dead,true)
+self.fs.cur=dead
+}
+fn jump(mut self,b:Int,args:List[Int]){
+self.term(sir.Term.TJump(b,args))
+}
+fn switch_to(mut self,b:Int){
+self.fs.cur=b
+}
+fn seal(mut self,b:Int){
+match self.fs.incomplete.remove(b){
+some(list)=>{
+for pair in list{
+self.add_operands(pair.0,b)
+}
+}
+none=>{}
+}
+let _p=self.fs.sealed.insert(b,true)
+}
+fn write(mut self,v:Int,val:Int){
+let ty=self.vty(val)
+if not self.fs.var_ty.contains(v){
+let _p=self.fs.var_ty.insert(v,ty)
+}
+let _q=self.fs.defs.insert(dkey(v,self.fs.cur),val)
+}
+fn read(mut self,v:Int)->Int{
+let b=self.fs.cur
+self.read_in(v,b)
+}
+fn read_in(mut self,v:Int,b:Int)->Int{
+match self.fs.defs.get(dkey(v,b)){
+some(x)=>return x
+none=>{}
+}
+let ty=self.fs.var_ty.get(v).unwrap_or(types.Ty.TError)
+var val=0
+if not self.fs.sealed.contains(b){
+let p=self.fs.f.add_param(b,ty)
+var list=self.fs.incomplete.get(b).unwrap_or([])
+list.push((v,p))
+let _i=self.fs.incomplete.insert(b,list)
+val=p
+}else if self.fs.preds[b].len()==1{
+let p=self.fs.preds[b][0]
+val=self.read_in(v,p)
+}else if self.fs.preds[b].is_empty(){
+// Unreachable code: any value will do.
+val=self.fs.f.values.len()
+self.fs.f.values.push(sir.ValueData{ty:ty,def:sir.ValueDef.DInst(sir.Inst.IConst(sir.Const.KUnit))})
+self.fs.f.blocks[b].insts.insert(0,val)
+}else{
+let p=self.fs.f.add_param(b,ty)
+let _d=self.fs.defs.insert(dkey(v,b),p)
+self.add_operands(v,b)
+val=p
+}
+let _e=self.fs.defs.insert(dkey(v,b),val)
+val
+}
+fn add_operands(mut self,v:Int,b:Int){
+let preds=self.fs.preds[b]
+for pred in preds{
+let val=self.read_in(v,pred)
+match self.fs.f.blocks[pred].term{
+some(t)=>{
+match t{
+TJump(target,args)=>{
+if target==b{
+var a2=args
+a2.push(val)
+self.fs.f.blocks[pred].term=some(sir.Term.TJump(target,a2))
+}
+}
+TBranch(c,x,a,y,c2)=>{
+if x==b{
+var a2=a
+a2.push(val)
+self.fs.f.blocks[pred].term=some(sir.Term.TBranch(c,x,a2,y,c2))
+}else if y==b{
+var c3=c2
+c3.push(val)
+self.fs.f.blocks[pred].term=some(sir.Term.TBranch(c,x,a,y,c3))
+}
+}
+_=>{}
+}
+}
+none=>{}
+}
+}
+}
+// ------------------------------------------------------------ types
+fn ty(self,t:types.Ty)->types.Ty{
+let r=typeck.subst_map(t,self.fs.subst)
+match r{
+TVar(_)=>types.Ty.TUnit
+_=>r
+}
+}
+fn ty_of(self,e:ast.Expr)->types.Ty{
+match self.ck.expr_types.get(typeck.key(e.span.lo,e.span.hi)){
+some(t)=>self.ty(t)
+none=>types.Ty.TUnit
+}
+}
+fn is_unit(self,t:types.Ty)->Bool{
+match t{
+TUnit=>true
+TNever=>true
+_=>false
+}
+}
+fn local_ty(self,l:Int)->types.Ty{
+if l<self.ck.local_types.len(){self.ty(self.ck.local_types[l])}else{self.ty(types.Ty.TError)}
+}
+fn reserve(mut self,name:Str)->Int{
+self.funcs.push(sir.new_func(name,[],types.Ty.TUnit,[]))
+self.funcs.len()-1
+}
+fn request(mut self,f:FnRef,subst:Map[Str,types.Ty])->Int{
+let key=InstKey{f:f,subst:sort_subst(subst)}
+let text=inst_key_text(key)
+match self.instances.get(text){
+some(id)=>return id
+none=>{}
+}
+let id=self.reserve("")
+let _p=self.instances.insert(text,id)
+let _q=self.inst_keys.insert(id,key)
+self.queue.push((id,key))
+id
+}
+}
+impl Lw{
+// ------------------------------------------------------------ function bodies
+fn body(mut self,b:ast.Block,bind:List[(Int,Int)],reqs:List[ast.Expr]){
+let entry_params=self.fs.f.blocks[0].params
+for p in bind{
+self.write(p.0,entry_params[p.1])
+}
+if self.contracts{
+for i in 0..reqs.len(){
+let c=self.expr(reqs[i])
+let msg="requires #{i + 1} of `{self.fs.fn_name}` failed"
+self.check(c,msg)
+}
+}
+let v=self.block(b)
+self.ret(v)
+}
+// Trap with `msg` unless `cond` holds.
+fn check(mut self,cond:Int,msg:Str){
+let ok_b=self.new_block()
+let fail=self.new_block()
+self.term(sir.Term.TBranch(cond,ok_b,[],fail,[]))
+self.seal(ok_b)
+self.seal(fail)
+self.switch_to(fail)
+self.term(sir.Term.TTrap(msg))
+self.switch_to(ok_b)
+}
+fn run_defers(mut self,down_to:Int){
+var scopes:List[List[ast.Expr]]=[]
+for i in down_to..self.fs.defers.len(){
+scopes.push(self.fs.defers[i])
+}
+var k=scopes.len()
+while k>0{
+k-=1
+let scope=scopes[k]
+var j=scope.len()
+while j>0{
+j-=1
+let _v=self.expr(scope[j])
+}
+}
+}
+fn ret(mut self,v:Int){
+self.run_defers(0)
+if self.contracts and not self.fs.ens.is_empty(){
+let ens=self.fs.ens
+for i in 0..ens.len(){
+let en=ens[i]
+match en.binding{
+some(b)=>{
+match self.local_of(b.span.lo){
+some(l)=>self.write(var_local(l),v)
+none=>{}
+}
+}
+none=>{}
+}
+let c=self.expr(en.cond)
+let msg="ensures #{i + 1} of `{self.fs.fn_name}` failed"
+self.check(c,msg)
+}
+}
+var out=v
+if not self.fs.mut_vars.is_empty(){
+var vals:List[Int]=[v]
+var tys:List[types.Ty]=[self.fs.ret_ty]
+for mv in self.fs.mut_vars{
+let x=self.read(mv)
+tys.push(self.vty(x))
+vals.push(x)
+}
+out=self.emit(sir.Inst.ITuple(vals),types.Ty.TTuple(tys))
+}
+self.term(sir.Term.TReturn(out))
+}
+// ------------------------------------------------------------ statements
+fn block(mut self,b:ast.Block)->Int{
+self.fs.defers.push([])
+var last:Opt[Int]=none
+let n=b.stmts.len()
+for i in 0..n{
+let s=b.stmts[i]
+let v=self.stmt(s)
+if i+1==n{
+match s.kind{
+ExprStmt(_)=>last=v
+_=>{}
+}
+}
+}
+let v=match last{
+some(x)=>x
+none=>self.unit()
+}
+let depth=self.fs.defers.len()-1
+self.run_defers(depth)
+let _p=self.fs.defers.pop()
+v
+}
+fn arith_op(self,op:ast.AssignOp)->ast.BinOp{
+match op{
+Add=>ast.BinOp.Add
+Sub=>ast.BinOp.Sub
+Mul=>ast.BinOp.Mul
+Div=>ast.BinOp.Div
+_=>ast.BinOp.Rem
+}
+}
+fn stmt(mut self,s:ast.Stmt)->Opt[Int]{
+match s.kind{
+Let{pat,init,..}=>{
+let v=self.expr(init)
+let t=self.vty(v)
+self.bind_irrefutable(pat,v,t)
+none
+}
+Var{name,init,..}=>{
+let v=self.expr(init)
+match self.local_of(name.span.lo){
+some(l)=>self.write(var_local(l),v)
+none=>{}
+}
+none
+}
+Assign{op,place,value}=>{
+let rhs=self.expr(value)
+var new=rhs
+match op{
+Set=>{}
+_=>{
+let cur=self.expr(place)
+let t=self.vty(cur)
+new=self.arith(self.arith_op(op),cur,rhs,t)
+}
+}
+self.assign(place,new)
+none
+}
+Defer(e)=>{
+let d=self.fs.defers.len()-1
+self.fs.defers[d].push(e)
+none
+}
+Assert{cond,msg}=>{
+let c=self.expr(cond)
+var text="assertion failed"
+match msg{
+some(m)=>{
+match m.kind{
+StrLit(parts)=>{
+var all_lit=true
+var acc=""
+for p in parts{
+match p{
+PartText(t)=>acc="{acc}{t}"
+PartExpr(_)=>all_lit=false
+}
+}
+if all_lit{
+text=acc
+}
+}
+_=>{}
+}
+var is_str=false
+match m.kind{
+StrLit(_)=>is_str=true
+_=>{}
+}
+if not is_str{
+let _v=self.expr(m)
+}
+}
+none=>{}
+}
+self.check(c,text)
+none
+}
+ExprStmt(e)=>some(self.expr(e))
+}
+}
+fn field_index(self,adt_ty:types.Ty,name:Str)->Int{
+match adt_ty{
+TAdt(id,_)=>{
+match self.ck.cx.adts[id].kind{
+StructKind(sfs)=>{
+for i in 0..sfs.len(){
+if sfs[i].name==name{
+return i
+}
+}
+0
+}
+EnumKind(_)=>0
+}
+}
+_=>0
+}
+}
+// Store `v` into a place expression (`x`, `self`, `a.b`, `t.0`, `xs[i]`).
+fn assign(mut self,place:ast.Expr,v:Int){
+match place.kind{
+Ident(_)=>{
+match self.local_of(place.span.lo){
+some(l)=>self.write(var_local(l),v)
+none=>{}
+}
+}
+SelfValue=>self.write(1,v)
+Field{base,name}=>{
+let bv=self.expr(base)
+let bt=self.vty(bv)
+let idx=self.field_index(bt,name.name)
+let nv=self.emit(sir.Inst.ISetField(bv,idx,v),bt)
+self.assign(base,nv)
+}
+TupleField{base,index:idx}=>{
+let bv=self.expr(base)
+let bt=self.vty(bv)
+match bt{
+TTuple(ts)=>{
+var vals:List[Int]=[]
+for i in 0..ts.len(){
+if i==idx{
+vals.push(v)
+}else{
+vals.push(self.emit(sir.Inst.ITupleGet(bv,i),ts[i]))
+}
+}
+let nv=self.emit(sir.Inst.ITuple(vals),bt)
+self.assign(base,nv)
+}
+_=>{}
+}
+}
+Index{base,args}=>{
+let bv=self.expr(base)
+let bt=self.vty(bv)
+let iv=self.expr(args[0])
+// Lists have a native store (a mutating library call); other collections go through the generic one.
+var is_list=false
+match bt{
+TBuiltin(b,_)=>{
+match b{
+List=>is_list=true
+_=>{}
+}
+}
+_=>{}
+}
+var nv=0
+if is_list{
+let tt=types.Ty.TTuple([types.Ty.TUnit,bt])
+let r=self.emit(sir.Inst.IBuiltin("List.set",[bv,iv,v]),tt)
+nv=self.emit(sir.Inst.ITupleGet(r,1),bt)
+}else{
+nv=self.emit(sir.Inst.IBuiltin("index_set",[bv,iv,v]),bt)
+}
+self.assign(base,nv)
+}
+_=>{}
+}
+}
+// ------------------------------------------------------------ patterns
+fn bind_irrefutable(mut self,pat:ast.Pat,v:Int,t:types.Ty){
+match pat.kind{
+Bind(id)=>{
+match self.local_of(id.span.lo){
+some(l)=>self.write(var_local(l),v)
+none=>{}
+}
+return
+}
+_=>{}
+}
+let fail=self.new_block()
+let binds=self.test_pat(pat,v,t,fail)
+self.seal(fail)
+let here=self.fs.cur
+self.switch_to(fail)
+self.term(sir.Term.TUnreachable)
+self.switch_to(here)
+for b in binds{
+self.write(var_local(b.0),b.1)
+}
+}
+fn cmp_const(mut self,v:Int,c:sir.Const,t:types.Ty)->Int{
+let k=self.emit(sir.Inst.IConst(c),t)
+self.emit(sir.Inst.IBin(sir.SBin.Eq,v,k),types.Ty.TBool)
+}
+// Continue in the current block when `v` matches `pat`; jump to `fail` otherwise.
+// Returns the bindings (local, value).
+fn test_pat(mut self,pat:ast.Pat,v:Int,t:types.Ty,fail:Int)->List[(Int,Int)]{
+var binds:List[(Int,Int)]=[]
+match pat.kind{
+Wild=>{}
+Error=>{}
+Bind(id)=>{
+match self.local_of(id.span.lo){
+some(l)=>binds.push((l,v))
+none=>{}
+}
+}
+Lit(e)=>{
+let lit=self.expr(e)
+let c=self.eq(lit,v,t)
+self.branch_or_fail(c,fail)
+}
+Range{lo,hi,inclusive}=>{
+let b=types.Ty.TBool
+let lv=self.expr(lo)
+let c1=self.emit(sir.Inst.IBin(sir.SBin.Ge,v,lv),b)
+self.branch_or_fail(c1,fail)
+let hv=self.expr(hi)
+let op=if inclusive{sir.SBin.Le}else{sir.SBin.Lt}
+let c2=self.emit(sir.Inst.IBin(op,v,hv),b)
+self.branch_or_fail(c2,fail)
+}
+Tuple(ps)=>{
+match t{
+TTuple(ts)=>{
+let n=if ps.len()<ts.len(){ps.len()}else{ts.len()}
+for i in 0..n{
+let x=self.emit(sir.Inst.ITupleGet(v,i),ts[i])
+for b in self.test_pat(ps[i],x,ts[i],fail){
+binds.push(b)
+}
+}
+}
+_=>{}
+}
+}
+Path(path)=>{
+match self.variant_of(t,path[path.len()-1].name){
+some(vo)=>self.test_tag(v,vo.1,fail)
+none=>{}
+}
+}
+Variant{path,args}=>{
+match self.variant_of(t,path[path.len()-1].name){
+some(vo)=>{
+self.test_tag(v,vo.1,fail)
+let n=if args.len()<vo.2.len(){args.len()}else{vo.2.len()}
+for i in 0..n{
+let x=self.emit(sir.Inst.IVariantField(v,vo.1,i),vo.2[i])
+for b in self.test_pat(args[i],x,vo.2[i],fail){
+binds.push(b)
+}
+}
+}
+none=>{}
+}
+}
+Struct{path,fields,..}=>{
+for b in self.test_struct_pat(path[path.len()-1].name,fields,v,t,fail){
+binds.push(b)
+}
+}
+Or(alts)=>{
+// Each alternative jumps to `ok` passing its bindings in a fixed order.
+let ok_b=self.new_block()
+var order:List[Int]=[]
+var first=true
+for alt in alts{
+let next=self.new_block()
+let bs=self.test_pat(alt,v,t,next)
+if first{
+order=bs.map(|x|x.0)
+for x in bs{
+let ty=self.vty(x.1)
+let _p=self.fs.f.add_param(ok_b,ty)
+}
+first=false
+}
+var args:List[Int]=[]
+for l in order{
+for x in bs{
+if x.0==l{
+args.push(x.1)
+break
+}
+}
+}
+self.jump(ok_b,args)
+self.seal(next)
+self.switch_to(next)
+}
+self.jump(fail,[])
+self.seal(ok_b)
+self.switch_to(ok_b)
+let params=self.fs.f.blocks[ok_b].params
+for i in 0..order.len(){
+if i<params.len(){
+binds.push((order[i],params[i]))
+}
+}
+}
+}
+binds
+}
+fn test_struct_pat(mut self,name:Str,fields:List[(ast.Ident,Opt[ast.Pat])],v:Int,t:types.Ty,fail:Int)->List[(Int,Int)]{
+var binds:List[(Int,Int)]=[]
+var names:List[Str]=[]
+var ftys:List[types.Ty]=[]
+var vi:Opt[Int]=none
+match t{
+TAdt(id,args)=>{
+let def=self.ck.cx.adts[id]
+let map=self.adt_map(def,args)
+match def.kind{
+StructKind(sfs)=>{
+names=sfs.map(|f|f.name)
+ftys=sfs.map(|f|typeck.subst_map(f.ty,map))
+}
+EnumKind(vs)=>{
+var found=-1
+for i in 0..vs.len(){
+if vs[i].name==name and found<0{
+found=i
+}
+}
+if found<0{
+return binds
+}
+names=vs[found].fields.map(|f|f.name)
+ftys=vs[found].fields.map(|f|typeck.subst_map(f.ty,map))
+vi=some(found)
+}
+}
+}
+_=>return binds
+}
+match vi{
+some(i)=>self.test_tag(v,i,fail)
+none=>{}
+}
+for f in fields{
+var idx=-1
+for i in 0..names.len(){
+if names[i]==f.0.name and idx<0{
+idx=i
+}
+}
+if idx<0{
+continue
+}
+let ft=ftys[idx]
+var x=0
+match vi{
+some(i)=>x=self.emit(sir.Inst.IVariantField(v,i,idx),ft)
+none=>x=self.emit(sir.Inst.IField(v,idx),ft)
+}
+match f.1{
+some(p)=>{
+for b in self.test_pat(p,x,ft,fail){
+binds.push(b)
+}
+}
+none=>{
+match self.local_of(f.0.span.lo){
+some(l)=>binds.push((l,x))
+none=>{}
+}
+}
+}
+}
+binds
+}
+fn adt_map(self,def:types.AdtDef,args:List[types.Ty])->Map[Str,types.Ty]{
+var map:Map[Str,types.Ty]=Map.new()
+for i in 0..def.generics.len(){
+if i<args.len(){
+let _p=map.insert(def.generics[i],args[i])
+}
+}
+map
+}
+fn branch_or_fail(mut self,cond:Int,fail:Int){
+let ok_b=self.new_block()
+self.term(sir.Term.TBranch(cond,ok_b,[],fail,[]))
+self.seal(ok_b)
+self.switch_to(ok_b)
+}
+fn test_tag(mut self,v:Int,vi:Int,fail:Int){
+let int=types.Ty.TInt(types.IntTy.I64)
+let tag=self.emit(sir.Inst.ITag(v),int)
+let c=self.cmp_const(tag,sir.Const.KInt(vi),int)
+self.branch_or_fail(c,fail)
+}
+// Variant `name` of the enum type `t`: (adt, index, field types).
+fn variant_of(self,t:types.Ty,name:Str)->Opt[(Int,Int,List[types.Ty])]{
+match t{
+TAdt(id,args)=>{
+let def=self.ck.cx.adts[id]
+match def.kind{
+EnumKind(vs)=>{
+for i in 0..vs.len(){
+if vs[i].name==name{
+let map=self.adt_map(def,args)
+return some((id,i,vs[i].fields.map(|f|typeck.subst_map(f.ty,map))))
+}
+}
+none
+}
+StructKind(_)=>none
+}
+}
+_=>none
+}
+}
+}
+// The value of a decimal literal; one beyond 64 bits is not represented yet.
+fn lit_value(text:Str)->Int{
+if text.byte_len()<19 or(text.byte_len()==19 and text<="9223372036854775807"){
+text.int_or(0)
+}else{
+0
+}
+}
+fn has_attr(item:ast.Item,name:Str)->Bool{
+item.attrs.any(|a|a.name.name==name)
+}
+impl Lw{
+// ------------------------------------------------------------ expressions
+fn int_const(mut self,v:Int,t:types.Ty)->Int{
+self.emit(sir.Inst.IConst(sir.Const.KInt(v)),t)
+}
+fn exprs(mut self,es:List[ast.Expr])->List[Int]{
+var vs:List[Int]=[]
+for x in es{
+vs.push(self.expr(x))
+}
+vs
+}
+fn expr(mut self,e:ast.Expr)->Int{
+let t=self.ty_of(e)
+match e.kind{
+IntLit(text)=>self.int_const(lit_value(text),t)
+FloatLit(v)=>self.emit(sir.Inst.IConst(sir.Const.KFloat(v)),t)
+BoolLit(b)=>self.emit(sir.Inst.IConst(sir.Const.KBool(b)),t)
+CharLit(c)=>self.emit(sir.Inst.IConst(sir.Const.KChar(c)),t)
+Unit=>self.unit()
+Error=>self.unit()
+StrLit(parts)=>self.string(parts,t)
+Ident(n)=>self.ident(e,n,t)
+SelfValue=>self.read(1)
+SelfType=>self.unit()
+TupleLit(es)=>{
+let vs=self.exprs(es)
+self.emit(sir.Inst.ITuple(vs),t)
+}
+ListLit(es)=>{
+let vs=self.exprs(es)
+self.emit(sir.Inst.IBuiltin("list",vs),t)
+}
+StructLit{ty,fields}=>self.struct_lit(e,ty,fields,t)
+Unary{op,expr}=>{
+let v=self.expr(expr)
+let sop=match op{
+Neg=>sir.SUn.Neg
+Not=>sir.SUn.Not
+BitNot=>sir.SUn.BitNot
+}
+self.emit(sir.Inst.IUn(sop,v),t)
+}
+Binary{op,lhs,rhs}=>self.binary(op,lhs,rhs,t)
+Range{lo,hi,inclusive}=>self.range(lo,hi,inclusive,t)
+Call{callee,args}=>self.call(e,callee,args,t)
+Index{base,args}=>self.index(base,args,t)
+Field{base,name}=>self.field(base,name,t)
+TupleField{base,index:idx}=>{
+let v=self.expr(base)
+self.emit(sir.Inst.ITupleGet(v,idx),t)
+}
+Try(inner)=>self.try_(e,inner,t)
+If{cond,then,else_}=>self.if_(cond,then,else_,t)
+Match{scrutinee,arms}=>self.match_(scrutinee,arms,t)
+For{pat,iter,body}=>{
+self.for_(pat,iter,body)
+self.unit()
+}
+While{cond,body}=>{
+let header=self.new_block()
+let bodyb=self.new_block()
+let exit=self.new_block()
+self.jump(header,[])
+self.switch_to(header)
+let c=self.expr(cond)
+self.term(sir.Term.TBranch(c,bodyb,[],exit,[]))
+self.seal(bodyb)
+self.switch_to(bodyb)
+self.loop_body(body,exit,header,false)
+self.jump(header,[])
+self.seal(header)
+self.seal(exit)
+self.switch_to(exit)
+self.unit()
+}
+Loop(body)=>{
+let header=self.new_block()
+let exit=self.new_block()
+let has_value=not self.is_unit(t)
+if has_value{
+let _p=self.fs.f.add_param(exit,t)
+}
+self.jump(header,[])
+self.switch_to(header)
+self.loop_body(body,exit,header,has_value)
+self.jump(header,[])
+self.seal(header)
+self.seal(exit)
+self.switch_to(exit)
+if has_value{self.fs.f.blocks[exit].params[0]}else{self.unit()}
+}
+BlockExpr(b)=>self.block(b)
+Unsafe(b)=>self.block(b)
+With{value,body,..}=>{
+let _v=self.expr(value)
+self.block(body)
+}
+Comptime(x)=>self.comptime_expr(x,e.span,t)
+Closure{params,body,..}=>self.closure(params,body,t)
+Return(v)=>{
+var val=0
+match v{
+some(x)=>val=self.expr(x)
+none=>val=self.unit()
+}
+self.ret(val)
+self.unit()
+}
+Break(v)=>{
+var val:Opt[Int]=none
+match v{
+some(x)=>val=some(self.expr(x))
+none=>{}
+}
+if not self.fs.loops.is_empty(){
+let lp=self.fs.loops[self.fs.loops.len()-1]
+self.run_defers(lp.defer_depth)
+var args:List[Int]=[]
+if lp.has_value{
+match val{
+some(x)=>args=[x]
+none=>args=[self.unit()]
+}
+}
+self.jump(lp.brk,args)
+}
+self.unit()
+}
+Continue=>{
+if not self.fs.loops.is_empty(){
+let lp=self.fs.loops[self.fs.loops.len()-1]
+self.run_defers(lp.defer_depth)
+self.jump(lp.cont,[])
+}
+self.unit()
+}
+}
+}
+fn range(mut self,lo:Opt[ast.Expr],hi:Opt[ast.Expr],inclusive:Bool,t:types.Ty)->Int{
+let int=types.Ty.TInt(types.IntTy.I64)
+if lo.is_some()and hi.is_some(){
+var list_of_int=false
+match t{
+TBuiltin(b,a)=>{
+match b{
+List=>list_of_int=a[0]==int
+_=>{}
+}
+}
+_=>{}
+}
+if list_of_int{
+let name=if inclusive{"range_inclusive_to_list"}else{"range_to_list"}
+var item=-1
+for i in 0..self.ck.cx.items.len(){
+if item<0{
+match self.ck.cx.items[i].kind{
+Fn(f)=>{
+if f.name.name==name{
+item=i
+}
+}
+_=>{}
+}
+}
+}
+let fid=self.request(FnRef.FItem(item),Map.new())
+let a=self.expr(lo.unwrap_or(ast.expr(ast.ExprKind.Unit,0,0)))
+let b=self.expr(hi.unwrap_or(ast.expr(ast.ExprKind.Unit,0,0)))
+return self.emit(sir.Inst.ICall(fid,[a,b]),t)
+}
+}
+var args:List[Int]=[]
+match lo{
+some(x)=>args.push(self.expr(x))
+none=>{}
+}
+match hi{
+some(x)=>args.push(self.expr(x))
+none=>{}
+}
+var name="range_to_inclusive"
+if lo.is_some()and hi.is_some(){
+name=if inclusive{"range_inclusive"}else{"range"}
+}else if lo.is_some(){
+name="range_from"
+}else if hi.is_some()and not inclusive{
+name="range_to"
+}
+self.emit(sir.Inst.IBuiltin(name,args),t)
+}
+fn index(mut self,base:ast.Expr,args:List[ast.Expr],t:types.Ty)->Int{
+let bt=self.ty_of(base)
+match bt{
+TAdt(_,_)=>{
+match self.find_impl(bt,"Index","index"){
+some(fi)=>{
+let fid=self.request(FnRef.FImpl(fi.0,"index"),fi.1)
+let bv=self.expr(base)
+let iv=self.expr(args[0])
+return self.emit(sir.Inst.ICall(fid,[bv,iv]),t)
+}
+none=>{}
+}
+}
+_=>{}
+}
+let bv=self.expr(base)
+// `x[a..b]`: bounds directly, no range value; open ends are 0 and the length.
+if not args.is_empty(){
+match args[0].kind{
+Range{lo,hi,inclusive}=>{
+let int=types.Ty.TInt(types.IntTy.I64)
+var lov=0
+match lo{
+some(x)=>lov=self.expr(x)
+none=>lov=self.int_const(0,int)
+}
+var hiv=0
+match hi{
+some(x)=>{
+if inclusive{
+let h=self.expr(x)
+let one=self.int_const(1,int)
+hiv=self.emit(sir.Inst.IBin(sir.SBin.Add,h,one),int)
+}else{
+hiv=self.expr(x)
+}
+}
+none=>hiv=self.emit(sir.Inst.IBuiltin("len",[bv]),int)
+}
+return self.emit(sir.Inst.IBuiltin("slice",[bv,lov,hiv]),t)
+}
+_=>{}
+}
+}
+var vs:List[Int]=[bv]
+for a in args{
+vs.push(self.expr(a))
+}
+self.emit(sir.Inst.IBuiltin("index",vs),t)
+}
+fn loop_body(mut self,body:ast.Block,brk:Int,cont:Int,has_value:Bool){
+self.fs.loops.push(LoopCtx{brk:brk,cont:cont,has_value:has_value,defer_depth:self.fs.defers.len()})
+let _v=self.block(body)
+let _p=self.fs.loops.pop()
+}
+fn string(mut self,parts:List[ast.StrPart],t:types.Ty)->Int{
+if parts.len()==1{
+match parts[0]{
+PartText(s)=>return self.emit(sir.Inst.IConst(sir.Const.KStr(s)),t)
+PartExpr(_)=>{}
+}
+}
+var vals:List[Int]=[]
+for p in parts{
+match p{
+PartText(s)=>vals.push(self.emit(sir.Inst.IConst(sir.Const.KStr(s)),t))
+PartExpr(x)=>{
+let v=self.expr(x)
+let vt=self.vty(v)
+if vt==types.Ty.TStr{
+vals.push(v)
+}else{
+vals.push(self.show(v,vt,t))
+}
+}
+}
+}
+self.emit(sir.Inst.IBuiltin("concat",vals),t)
+}
+// `v.show()`: a user impl if there is one, otherwise the built-in rendering.
+fn show(mut self,v:Int,vt:types.Ty,str_ty:types.Ty)->Int{
+match self.find_impl(vt,"Show","show"){
+some(fi)=>{
+let fid=self.request(FnRef.FImpl(fi.0,"show"),fi.1)
+return self.emit(sir.Inst.ICall(fid,[v]),str_ty)
+}
+none=>{}
+}
+self.emit(sir.Inst.IBuiltin("show",[v]),str_ty)
+}
+fn ident(mut self,e:ast.Expr,n:Str,t:types.Ty)->Int{
+match self.ck.uses.get(e.span.lo){
+some(Local(l))=>{
+let lt=self.local_ty(l)
+if not self.fs.var_ty.contains(var_local(l)){
+let _p=self.fs.var_ty.insert(var_local(l),lt)
+}
+self.read(var_local(l))
+}
+some(Item(i))=>{
+match self.ck.cx.items[i].kind{
+Const(_)=>{
+match self.const_fn(n){
+some(fid)=>self.emit(sir.Inst.ICall(fid,[]),t)
+none=>self.unit()
+}
+}
+Fn(_)=>{
+let fid=self.item_instance(i,t)
+self.emit(sir.Inst.IClosure(fid,[]),t)
+}
+_=>self.emit(sir.Inst.IBuiltin("value:{n}",[]),t)
+}
+}
+some(Builtin)=>{
+if n=="none"{
+self.emit(sir.Inst.IVariant(0,1,[]),t)
+}else{
+self.emit(sir.Inst.IBuiltin("value:{n}",[]),t)
+}
+}
+_=>self.emit(sir.Inst.IBuiltin("value:{n}",[]),t)
+}
+}
+// Instance of a top-level function, with type arguments deduced from its use-site type.
+fn item_instance(mut self,item:Int,fn_ty:types.Ty)->Int{
+var name=""
+match self.ck.cx.items[item].kind{
+Fn(d)=>name=d.name.name
+_=>{}
+}
+let sig=self.ck.cx.fns.get(name).unwrap_or(self.ck.cx.fns.get(name).unwrap_or(tyctx.FnSig{name:name,generics:[],effect_params:[],self_mode:none,params:[],ret:types.Ty.TError,effects:[],public:false,is_extern:false,lo:0,hi:0}))
+var map:Map[Str,types.Ty]=Map.new()
+if not sig.generics.is_empty(){
+match fn_ty{
+TFn(params,ret,_)=>{
+let n=if sig.params.len()<params.len(){sig.params.len()}else{params.len()}
+for i in 0..n{
+map=match_ty(sig.params[i].ty,params[i],map)
+}
+map=match_ty(sig.ret,ret,map)
+}
+_=>{}
+}
+}
+var kept:Map[Str,types.Ty]=Map.new()
+for en in map.entries(){
+if sig.generics.any(|g|g.name==en.0){
+let _p=kept.insert(en.0,en.1)
+}
+}
+self.request(FnRef.FItem(item),kept)
+}
+fn struct_lit(mut self,e:ast.Expr,ty:ast.Expr,fields:List[ast.FieldInit],t:types.Ty)->Int{
+let id=match t{
+TAdt(i,_)=>i
+_=>return self.unit()
+}
+let def=self.ck.cx.adts[id]
+var given:Map[Str,Int]=Map.new()
+for f in fields{
+var v=0
+match f.value{
+some(x)=>v=self.expr(x)
+none=>{
+match self.local_of(f.name.span.lo){
+some(l)=>v=self.read(var_local(l))
+none=>v=self.unit()
+}
+}
+}
+let _p=given.insert(f.name.name,v)
+}
+match def.kind{
+StructKind(sfs)=>{
+var vals:List[Int]=[]
+var complete=true
+for f in sfs{
+match given.get(f.name){
+some(x)=>vals.push(x)
+none=>complete=false
+}
+}
+if not complete{
+vals=[]
+}
+let v=self.emit(sir.Inst.IStruct(id,vals),t)
+self.invariants(def.name,sfs,v)
+v
+}
+EnumKind(vs)=>{
+var vname=""
+match ty.kind{
+Field{name,..}=>vname=name.name
+_=>{}
+}
+var vi=-1
+for i in 0..vs.len(){
+if vs[i].name==vname and vi<0{
+vi=i
+}
+}
+if vi<0{
+return self.unit()
+}
+var vals:List[Int]=[]
+for f in vs[vi].fields{
+match given.get(f.name){
+some(x)=>vals.push(x)
+none=>{}
+}
+}
+self.emit(sir.Inst.IVariant(id,vi,vals),t)
+}
+}
+}
+// Check the invariants of a freshly built struct value.
+fn invariants(mut self,name:Str,fields:List[types.FieldDef],v:Int){
+if not self.contracts{
+return
+}
+var found:Opt[ast.StructDecl]=none
+for item in self.ck.cx.items{
+match item.kind{
+Struct(s)=>{
+if s.name.name==name and found.is_none(){
+found=some(s)
+}
+}
+_=>{}
+}
+}
+let sd=match found{
+some(x)=>x
+none=>return
+}
+for k in 0..sd.invariants.len(){
+let inv=sd.invariants[k]
+// Field names inside an invariant are locals bound by the resolver.
+for l in self.collect_locals(inv){
+let lname=self.ck.rlocals[l].name
+var idx=-1
+for i in 0..fields.len(){
+if fields[i].name==lname and idx<0{
+idx=i
+}
+}
+if idx>=0{
+let ft=self.vty(v)
+var fty=fields[idx].ty
+match ft{
+TAdt(id,args)=>fty=typeck.subst_map(fields[idx].ty,self.adt_map(self.ck.cx.adts[id],args))
+_=>{}
+}
+let x=self.emit(sir.Inst.IField(v,idx),fty)
+self.write(var_local(l),x)
+}
+}
+let c=self.expr(inv)
+self.check(c,"invariant #{k + 1} of `{name}` failed")
+}
+}
+fn find_impl(self,self_ty:types.Ty,tr:Str,method:Str)->Opt[(Int,Map[Str,types.Ty])]{
+let head=match self.ck.cx.head(self_ty){
+some(h)=>h
+none=>return none
+}
+for i in 0..self.ck.cx.impls.len(){
+let im=self.ck.cx.impls[i]
+let t=match im.trait_{
+some(x)=>x
+none=>continue
+}
+if self.ck.cx.head(im.target)!=some(head)or not(self.ck.trait_implies(t,tr)or self.ck.trait_implies(tr,t)){
+continue
+}
+if im.methods.any(|m|m.name==method){
+return some((i,match_ty(im.target,self_ty,Map.new())))
+}
+}
+none
+}
+// Trait (and its supertraits) declaring `method` with a default body, if `self_ty` implements it by impl.
+fn default_body(self,self_ty:types.Ty,tr:Str,method:Str)->Opt[Str]{
+let def=match self.ck.cx.traits.get(tr){
+some(d)=>d
+none=>return none
+}
+var has_default=false
+for m in def.methods{
+if m.sig.name==method and m.has_default{
+has_default=true
+}
+}
+if has_default and def.item.is_some(){
+let head=self.ck.cx.head(self_ty)
+for im in self.ck.cx.impls{
+if im.trait_==some(tr)and self.ck.cx.head(im.target)==head{
+return some(tr)
+}
+}
+}
+for s in def.supertraits{
+match self.default_body(self_ty,s,method){
+some(x)=>return some(x)
+none=>{}
+}
+}
+none
+}
+fn eq(mut self,a:Int,b:Int,t:types.Ty)->Int{
+let bool_t=types.Ty.TBool
+match t{
+TInt(_)=>return self.emit(sir.Inst.IBin(sir.SBin.Eq,a,b),bool_t)
+TFloat(_)=>return self.emit(sir.Inst.IBin(sir.SBin.Eq,a,b),bool_t)
+TBool=>return self.emit(sir.Inst.IBin(sir.SBin.Eq,a,b),bool_t)
+TChar=>return self.emit(sir.Inst.IBin(sir.SBin.Eq,a,b),bool_t)
+TUnit=>return self.emit(sir.Inst.IBin(sir.SBin.Eq,a,b),bool_t)
+_=>{}
+}
+match self.find_impl(t,"Eq","eq"){
+some(fi)=>{
+let fid=self.request(FnRef.FImpl(fi.0,"eq"),fi.1)
+return self.emit(sir.Inst.ICall(fid,[a,b]),bool_t)
+}
+none=>{}
+}
+// Tuples, structs and enums compare field by field.
+var structural=false
+match t{
+TTuple(_)=>structural=true
+TAdt(_,_)=>structural=true
+_=>{}
+}
+if structural{
+let fid=self.eq_function(t)
+return self.emit(sir.Inst.ICall(fid,[a,b]),bool_t)
+}
+self.emit(sir.Inst.IBuiltin("eq",[a,b]),bool_t)
+}
+fn arith(mut self,op:ast.BinOp,a:Int,b:Int,t:types.Ty)->Int{
+let sop=match op{
+Add=>sir.SBin.Add
+Sub=>sir.SBin.Sub
+Mul=>sir.SBin.Mul
+Div=>sir.SBin.Div
+Rem=>sir.SBin.Rem
+BitAnd=>sir.SBin.And
+BitOr=>sir.SBin.Or
+BitXor=>sir.SBin.Xor
+Shl=>sir.SBin.Shl
+_=>sir.SBin.Shr
+}
+match t{
+TAdt(_,_)=>{
+var tr="Rem"
+var m="rem"
+match op{
+Add=>{
+tr="Add"
+m="add"
+}
+Sub=>{
+tr="Sub"
+m="sub"
+}
+Mul=>{
+tr="Mul"
+m="mul"
+}
+Div=>{
+tr="Div"
+m="div"
+}
+_=>{}
+}
+match self.find_impl(t,tr,m){
+some(fi)=>{
+let fid=self.request(FnRef.FImpl(fi.0,m),fi.1)
+return self.emit(sir.Inst.ICall(fid,[a,b]),t)
+}
+none=>{}
+}
+}
+_=>{}
+}
+self.emit(sir.Inst.IBin(sop,a,b),t)
+}
+fn binary(mut self,op:ast.BinOp,lhs:ast.Expr,rhs:ast.Expr,t:types.Ty)->Int{
+let bool_t=types.Ty.TBool
+match op{
+And=>return self.short_circuit(true,lhs,rhs)
+Or=>return self.short_circuit(false,lhs,rhs)
+Eq=>return self.compare(op,lhs,rhs)
+Ne=>return self.compare(op,lhs,rhs)
+Lt=>return self.compare(op,lhs,rhs)
+Le=>return self.compare(op,lhs,rhs)
+Gt=>return self.compare(op,lhs,rhs)
+Ge=>return self.compare(op,lhs,rhs)
+_=>{}
+}
+let a=self.expr(lhs)
+let b=self.expr(rhs)
+self.arith(op,a,b,t)
+}
+fn short_circuit(mut self,is_and:Bool,lhs:ast.Expr,rhs:ast.Expr)->Int{
+let bool_t=types.Ty.TBool
+let a=self.expr(lhs)
+let rb=self.new_block()
+let join=self.new_block()
+let p=self.fs.f.add_param(join,bool_t)
+if is_and{
+self.term(sir.Term.TBranch(a,rb,[],join,[a]))
+}else{
+self.term(sir.Term.TBranch(a,join,[a],rb,[]))
+}
+self.seal(rb)
+self.switch_to(rb)
+let b=self.expr(rhs)
+self.jump(join,[b])
+self.seal(join)
+self.switch_to(join)
+p
+}
+fn compare(mut self,op:ast.BinOp,lhs:ast.Expr,rhs:ast.Expr)->Int{
+let bool_t=types.Ty.TBool
+let a=self.expr(lhs)
+let b=self.expr(rhs)
+let at=self.vty(a)
+var prim=false
+match at{
+TInt(_)=>prim=true
+TFloat(_)=>prim=true
+TBool=>prim=true
+TChar=>prim=true
+_=>{}
+}
+if prim{
+let sop=match op{
+Eq=>sir.SBin.Eq
+Ne=>sir.SBin.Ne
+Lt=>sir.SBin.Lt
+Le=>sir.SBin.Le
+Gt=>sir.SBin.Gt
+_=>sir.SBin.Ge
+}
+return self.emit(sir.Inst.IBin(sop,a,b),bool_t)
+}
+var is_eq=false
+match op{
+Eq=>is_eq=true
+Ne=>is_eq=true
+_=>{}
+}
+if is_eq{
+let r=self.eq(a,b,at)
+var is_ne=false
+match op{
+Ne=>is_ne=true
+_=>{}
+}
+return if is_ne{self.emit(sir.Inst.IUn(sir.SUn.Not,r),bool_t)}else{r}
+}
+// Ordering through `Ord.cmp`, which returns `Order` (Less = 0, Equal = 1, Greater = 2).
+let int=types.Ty.TInt(types.IntTy.I64)
+var order=0
+match self.find_impl(at,"Ord","cmp"){
+some(fi)=>{
+let fid=self.request(FnRef.FImpl(fi.0,"cmp"),fi.1)
+var ot=int
+match self.ck.cx.adt_by_name.get("Order"){
+some(id)=>ot=types.Ty.TAdt(id,[])
+none=>{}
+}
+let o=self.emit(sir.Inst.ICall(fid,[a,b]),ot)
+order=self.emit(sir.Inst.ITag(o),int)
+}
+none=>order=self.emit(sir.Inst.IBuiltin("cmp",[a,b]),int)
+}
+var k=0
+var sop=sir.SBin.Ne
+match op{
+Lt=>{
+k=0
+sop=sir.SBin.Eq
+}
+Le=>{
+k=2
+sop=sir.SBin.Ne
+}
+Gt=>{
+k=2
+sop=sir.SBin.Eq
+}
+_=>{
+k=0
+sop=sir.SBin.Ne
+}
+}
+let kv=self.int_const(k,int)
+self.emit(sir.Inst.IBin(sop,order,kv),bool_t)
+}
+fn if_(mut self,cond:ast.Expr,then:ast.Block,els:Opt[ast.Expr],t:types.Ty)->Int{
+let c=self.expr(cond)
+let tb=self.new_block()
+let eb=self.new_block()
+let join=self.new_block()
+let has_value=not self.is_unit(t)
+var p:Opt[Int]=none
+if has_value{
+p=some(self.fs.f.add_param(join,t))
+}
+self.term(sir.Term.TBranch(c,tb,[],eb,[]))
+self.seal(tb)
+self.seal(eb)
+self.switch_to(tb)
+let tv=self.block(then)
+self.jump(join,if has_value{[tv]}else{[]})
+self.switch_to(eb)
+var ev=0
+match els{
+some(x)=>ev=self.expr(x)
+none=>ev=self.unit()
+}
+self.jump(join,if has_value{[ev]}else{[]})
+self.seal(join)
+self.switch_to(join)
+match p{
+some(x)=>x
+none=>self.unit()
+}
+}
+fn match_(mut self,scrutinee:ast.Expr,arms:List[ast.Arm],t:types.Ty)->Int{
+let sv=self.expr(scrutinee)
+let st=self.vty(sv)
+let join=self.new_block()
+let has_value=not self.is_unit(t)
+var p:Opt[Int]=none
+if has_value{
+p=some(self.fs.f.add_param(join,t))
+}
+for arm in arms{
+let next=self.new_block()
+let binds=self.test_pat(arm.pat,sv,st,next)
+for b in binds{
+self.write(var_local(b.0),b.1)
+}
+match arm.guard{
+some(g)=>{
+let gv=self.expr(g)
+self.branch_or_fail(gv,next)
+}
+none=>{}
+}
+let v=self.expr(arm.body)
+self.jump(join,if has_value{[v]}else{[]})
+self.seal(next)
+self.switch_to(next)
+}
+// Exhaustiveness was checked; falling through is impossible.
+self.term(sir.Term.TUnreachable)
+self.seal(join)
+self.switch_to(join)
+match p{
+some(x)=>x
+none=>self.unit()
+}
+}
+fn temp(mut self)->Int{
+self.fs.temps+=1
+var_temp(self.fs.temps)
+}
+}
+impl Lw{
+fn for_(mut self,pat:ast.Pat,iter:ast.Expr,body:ast.Block){
+let int=types.Ty.TInt(types.IntTy.I64)
+let bool_t=types.Ty.TBool
+let it=self.ty_of(iter)
+var elem_t=types.Ty.TError
+match it{
+TBuiltin(_,a)=>{
+if not a.is_empty(){
+elem_t=a[0]
+}
+}
+TStr=>elem_t=types.Ty.TChar
+TBytes=>elem_t=types.Ty.TInt(types.IntTy.U8)
+_=>{}
+}
+// User iterators: `while let some(x) = it.next()`.
+match it{
+TAdt(_,_)=>{
+match self.find_impl(it,"Iter","next"){
+some(fi)=>{
+self.user_iter(fi.0,fi.1,pat,iter,body)
+return
+}
+none=>{}
+}
+}
+_=>{}
+}
+// Counting loop: ranges directly, other collections by index.
+let counter=self.temp()
+var start=0
+var end=0
+var inclusive=false
+var coll:Opt[Int]=none
+var is_range=false
+match iter.kind{
+Range{lo,hi,inclusive:inc}=>{
+if lo.is_some()and hi.is_some(){
+is_range=true
+start=self.expr(lo.unwrap_or(iter))
+end=self.expr(hi.unwrap_or(iter))
+inclusive=inc
+}
+}
+_=>{}
+}
+if not is_range{
+let c=self.expr(iter)
+start=self.int_const(0,int)
+end=self.emit(sir.Inst.IBuiltin("len",[c]),int)
+coll=some(c)
+}
+let ct=self.vty(start)
+self.write(counter,start)
+let header=self.new_block()
+let bodyb=self.new_block()
+let latch=self.new_block()
+let exit=self.new_block()
+self.jump(header,[])
+self.switch_to(header)
+let i=self.read(counter)
+let op=if inclusive{sir.SBin.Le}else{sir.SBin.Lt}
+let c=self.emit(sir.Inst.IBin(op,i,end),bool_t)
+self.term(sir.Term.TBranch(c,bodyb,[],exit,[]))
+self.seal(bodyb)
+self.switch_to(bodyb)
+var x=i
+match coll{
+some(cv)=>x=self.emit(sir.Inst.IBuiltin("index",[cv,i]),elem_t)
+none=>{}
+}
+let xt=self.vty(x)
+self.bind_irrefutable(pat,x,xt)
+if inclusive{
+// `a..=MAX` must stop without overflowing the counter.
+let done=self.new_block()
+let cont=self.new_block()
+self.loop_body(body,exit,latch,false)
+self.jump(latch,[])
+self.seal(latch)
+self.switch_to(latch)
+let i2=self.read(counter)
+let at_end=self.emit(sir.Inst.IBin(sir.SBin.Eq,i2,end),bool_t)
+self.term(sir.Term.TBranch(at_end,done,[],cont,[]))
+self.seal(done)
+self.seal(cont)
+self.switch_to(done)
+self.jump(exit,[])
+self.switch_to(cont)
+let one=self.int_const(1,ct)
+let next=self.emit(sir.Inst.IBin(sir.SBin.Add,i2,one),ct)
+self.write(counter,next)
+self.jump(header,[])
+}else{
+self.loop_body(body,exit,latch,false)
+self.jump(latch,[])
+self.seal(latch)
+self.switch_to(latch)
+let i2=self.read(counter)
+let one=self.int_const(1,ct)
+let next=self.emit(sir.Inst.IBin(sir.SBin.Add,i2,one),ct)
+self.write(counter,next)
+self.jump(header,[])
+}
+self.seal(header)
+self.seal(exit)
+self.switch_to(exit)
+}
+fn user_iter(mut self,impl_i:Int,map:Map[Str,types.Ty],pat:ast.Pat,iter:ast.Expr,body:ast.Block){
+let int=types.Ty.TInt(types.IntTy.I64)
+let fid=self.request(FnRef.FImpl(impl_i,"next"),map)
+let state=self.temp()
+let iv=self.expr(iter)
+self.write(state,iv)
+let header=self.new_block()
+let exit=self.new_block()
+self.jump(header,[])
+self.switch_to(header)
+let cur=self.read(state)
+let ret_t=self.ty_of(iter)
+let opt_elem=self.find_iter_elem(fid)
+let pair_t=types.Ty.TTuple([opt_elem,ret_t])
+let r=self.emit(sir.Inst.ICall(fid,[cur]),pair_t)
+let o=self.emit(sir.Inst.ITupleGet(r,0),opt_elem)
+let ns=self.emit(sir.Inst.ITupleGet(r,1),ret_t)
+self.write(state,ns)
+let tag=self.emit(sir.Inst.ITag(o),int)
+let is_some=self.cmp_const(tag,sir.Const.KInt(0),int)
+let bodyb=self.new_block()
+self.term(sir.Term.TBranch(is_some,bodyb,[],exit,[]))
+self.seal(bodyb)
+self.switch_to(bodyb)
+var et=types.Ty.TError
+match opt_elem{
+TAdt(_,a)=>{
+if not a.is_empty(){
+et=a[0]
+}
+}
+_=>{}
+}
+let x=self.emit(sir.Inst.IVariantField(o,0,0),et)
+self.bind_irrefutable(pat,x,et)
+self.loop_body(body,exit,header,false)
+self.jump(header,[])
+self.seal(header)
+self.seal(exit)
+self.switch_to(exit)
+}
+// Return type `Opt[T]` of an `Iter.next` instance.
+fn find_iter_elem(self,fid:Int)->types.Ty{
+match self.inst_keys.get(fid){
+some(key)=>{
+match key.f{
+FImpl(i,_)=>{
+var map:Map[Str,types.Ty]=Map.new()
+for p in key.subst{
+let _q=map.insert(p.0,p.1)
+}
+for m in self.ck.cx.impls[i].methods{
+if m.name=="next"{
+return typeck.subst_map(m.ret,map)
+}
+}
+}
+_=>{}
+}
+}
+none=>{}
+}
+types.Ty.TError
+}
+fn try_(mut self,e:ast.Expr,inner:ast.Expr,t:types.Ty)->Int{
+let int=types.Ty.TInt(types.IntTy.I64)
+let v=self.expr(inner)
+let vt=self.vty(v)
+var id=0
+var args:List[types.Ty]=[]
+match vt{
+TAdt(a,b)=>{
+id=a
+args=b
+}
+_=>return v
+}
+let tag=self.emit(sir.Inst.ITag(v),int)
+let is_ok=self.cmp_const(tag,sir.Const.KInt(0),int)
+let ok_b=self.new_block()
+let fail=self.new_block()
+self.term(sir.Term.TBranch(is_ok,ok_b,[],fail,[]))
+self.seal(ok_b)
+self.seal(fail)
+self.switch_to(fail)
+let ret_t=self.fs.ret_ty
+var out=0
+if id==0{
+out=self.emit(sir.Inst.IVariant(0,1,[]),ret_t)
+}else{
+let e1=if args.len()>1{args[1]}else{int}
+let eres=self.emit(sir.Inst.IVariantField(v,1,0),e1)
+var e2=e1
+match ret_t{
+TAdt(_,a)=>{
+if a.len()==2{
+e2=a[1]
+}
+}
+_=>{}
+}
+var conv=eres
+match self.ck.try_convs.get(typeck.key(e.span.lo,e.span.hi)){
+some(tc)=>{
+if tc.0==1{
+conv=self.emit(sir.Inst.IVariant(tc.1,tc.2,[eres]),e2)
+}else if tc.0==2{
+var found=-1
+for i in 0..self.ck.cx.impls.len(){
+let im=self.ck.cx.impls[i]
+if found<0 and im.trait_==some("From")and self.ck.cx.head(im.target)==self.ck.cx.head(e2)and im.trait_args.first()==some(e1){
+found=i
+}
+}
+if found>=0{
+let map=match_ty(self.ck.cx.impls[found].target,e2,Map.new())
+let fid=self.request(FnRef.FImpl(found,"from"),map)
+conv=self.emit(sir.Inst.ICall(fid,[eres]),e2)
+}
+}
+}
+none=>{}
+}
+out=self.emit(sir.Inst.IVariant(1,1,[conv]),ret_t)
+}
+self.ret(out)
+self.switch_to(ok_b)
+self.emit(sir.Inst.IVariantField(v,0,0),t)
+}
+// `comptime e`: a function of no arguments computing `e`, called here; the driver
+// evaluates it before code generation and puts its value in place of the call.
+fn comptime_expr(mut self,body:ast.Expr,span:ast.Span,t:types.Ty)->Int{
+self.closures+=1
+let name="{self.fs.f.name}.comptime{self.closures}"
+let fid=self.reserve(name)
+let saved=self.fs
+let subst=saved.subst
+let self_ty=saved.self_ty
+self.fs=new_fs(sir.new_func(name,[],t,[]),subst,t)
+self.fs.self_ty=self_ty
+self.fs.fn_name="comptime"
+let v=self.expr(body)
+self.ret(v)
+let f=self.fs.f
+self.fs=saved
+self.funcs.set(fid,f)
+self.comptimes.push((fid,span.lo,span.hi))
+self.emit(sir.Inst.ICall(fid,[]),t)
+}
+fn closure(mut self,params:List[ast.ClosureParam],body:ast.Expr,t:types.Ty)->Int{
+// Captures: locals used in the body but declared outside it.
+var declared:List[Int]=[]
+for p in params{
+match self.local_of(p.name.span.lo){
+some(l)=>declared.push(l)
+none=>{}
+}
+}
+for l in self.collect_declared(body){
+declared.push(l)
+}
+let used=self.collect_locals(body)
+var captures:List[Int]=[]
+for l in used{
+if not declared.contains(l){
+captures.push(l)
+}
+}
+captures=captures.sorted().unique()
+let uses_self=mentions_self(body)
+var ptys:List[types.Ty]=[]
+var ret=types.Ty.TError
+match t{
+TFn(p,r,_)=>{
+ptys=p
+ret=r
+}
+_=>return self.unit()
+}
+var cap_vals:List[Int]=[]
+var cap_tys:List[types.Ty]=[]
+for l in captures{
+let lt=self.local_ty(l)
+if not self.fs.var_ty.contains(var_local(l)){
+let _p=self.fs.var_ty.insert(var_local(l),lt)
+}
+let v=self.read(var_local(l))
+cap_tys.push(self.vty(v))
+cap_vals.push(v)
+}
+if uses_self{
+let v=self.read(1)
+cap_tys.push(self.vty(v))
+cap_vals.push(v)
+}
+self.closures+=1
+let name="{self.fs.f.name}.closure{self.closures}"
+let fid=self.reserve(name)
+var all=cap_tys
+for p in ptys{
+all.push(p)
+}
+var func=sir.new_func(name,all,ret,[])
+// Closures borrow their captures (owned by the closure object) and their arguments.
+func.borrowed=all.map(|_x|true)
+let saved=self.fs
+self.fs=new_fs(func,saved.subst,ret)
+self.fs.self_ty=saved.self_ty
+self.fs.fn_name="closure"
+let entry=self.fs.f.blocks[0].params
+var k=0
+for l in captures{
+self.write(var_local(l),entry[k])
+k+=1
+}
+if uses_self{
+self.write(1,entry[k])
+k+=1
+}
+for p in params{
+match self.local_of(p.name.span.lo){
+some(l)=>self.write(var_local(l),entry[k])
+none=>{}
+}
+k+=1
+}
+let v=self.expr(body)
+self.ret(v)
+let f=self.fs.f
+self.fs=saved
+self.funcs.set(fid,f)
+self.emit(sir.Inst.IClosure(fid,cap_vals),t)
+}
+// ------------------------------------------------------------ calls
+// Argument values and the places that `mut` arguments are written back to.
+fn args(mut self,args:List[ast.Arg])->(List[Int],List[ast.Expr]){
+var vals:List[Int]=[]
+var wb:List[ast.Expr]=[]
+for a in args{
+vals.push(self.expr(a.expr))
+if a.mode==ast.ParamMode.Mut{
+wb.push(a.expr)
+}
+}
+(vals,wb)
+}
+// Emit a call returning `ret`; with write-backs the callee returns `(ret, muts...)`.
+fn finish_call(mut self,fid:Int,vals:List[Int],wb:List[ast.Expr],ret:types.Ty)->Int{
+if wb.is_empty(){
+return self.emit(sir.Inst.ICall(fid,vals),ret)
+}
+var tys:List[types.Ty]=[ret]
+for p in wb{
+tys.push(self.ty_of(p))
+}
+let r=self.emit(sir.Inst.ICall(fid,vals),types.Ty.TTuple(tys))
+let out=self.emit(sir.Inst.ITupleGet(r,0),ret)
+for k in 0..wb.len(){
+let nv=self.emit(sir.Inst.ITupleGet(r,k+1),tys[k+1])
+self.assign(wb[k],nv)
+}
+out
+}
+fn call(mut self,e:ast.Expr,callee:ast.Expr,args:List[ast.Arg],t:types.Ty)->Int{
+// Direct calls to named functions (possibly with explicit type arguments).
+var named_name=""
+var named_expr=callee
+var has_named=false
+match callee.kind{
+Ident(n)=>{
+named_name=n
+has_named=true
+}
+Index{base,..}=>{
+match base.kind{
+Ident(n)=>{
+named_name=n
+named_expr=base
+has_named=true
+}
+_=>{}
+}
+}
+_=>{}
+}
+if has_named{
+match self.ck.uses.get(named_expr.span.lo){
+some(Item(i))=>{
+match self.ck.cx.items[i].kind{
+Fn(_)=>{
+let ft=self.ty_of(callee)
+let fid=self.item_instance(i,ft)
+let ab=self.args(args)
+return self.finish_call(fid,ab.0,ab.1,t)
+}
+Extern(_)=>{
+let ab=self.args(args)
+return self.emit(sir.Inst.ICallExtern(named_name,ab.0),t)
+}
+_=>{}
+}
+}
+some(Builtin)=>return self.builtin_call(named_name,args,t)
+_=>{}
+}
+}
+// A library function with explicit generic arguments: `json.decode[User](text)`.
+match callee.kind{
+Index{base:field,..}=>{
+match field.kind{
+Field{base:m,name}=>{
+var is_module=false
+match m.kind{
+Ident(_)=>{
+match self.ck.uses.get(m.span.lo){
+some(Import(_))=>is_module=true
+_=>{}
+}
+}
+_=>{}
+}
+if is_module{
+match self.ck.uses.get(name.span.lo){
+some(Item(i))=>{
+match self.ck.cx.items[i].kind{
+Fn(d)=>{
+if has_attr(self.ck.cx.items[i],"intrinsic"){
+let ab=self.args(args)
+return self.emit(sir.Inst.IBuiltin(d.name.name,ab.0),t)
+}
+let ft=self.ty_of(callee)
+let fid=self.item_instance(i,ft)
+let ab=self.args(args)
+return self.finish_call(fid,ab.0,ab.1,t)
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+// A method with explicit generic arguments: `x.to[F64]()`.
+match callee.kind{
+Index{base:field,..}=>{
+match field.kind{
+Field{base,..}=>{
+match self.ck.method_targets.get(typeck.key(field.span.lo,field.span.hi)){
+some(target)=>return self.method_call(field,base,target,args,t)
+none=>{}
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+match callee.kind{
+Field{base,name}=>return self.field_call(callee,base,name,args,t)
+_=>{}
+}
+let f=self.expr(callee)
+let ab=self.args(args)
+self.emit(sir.Inst.ICallIndirect(f,ab.0),t)
+}
+fn field_call(mut self,callee:ast.Expr,base:ast.Expr,name:ast.Ident,args:List[ast.Arg],t:types.Ty)->Int{
+// Function of an imported standard-library module.
+var base_is_import=false
+match base.kind{
+Ident(_)=>{
+match self.ck.uses.get(base.span.lo){
+some(Import(_))=>base_is_import=true
+_=>{}
+}
+}
+_=>{}
+}
+if base_is_import{
+match self.ck.uses.get(name.span.lo){
+some(Item(i))=>{
+let item=self.ck.cx.items[i]
+match item.kind{
+Fn(d)=>{
+if has_attr(item,"intrinsic"){
+let ab=self.args(args)
+return self.emit(sir.Inst.IBuiltin(d.name.name,ab.0),t)
+}
+let ft=self.ty_of(callee)
+let fid=self.item_instance(i,ft)
+let ab=self.args(args)
+return self.finish_call(fid,ab.0,ab.1,t)
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
+// Method or associated function resolved by the type checker.
+match self.ck.method_targets.get(typeck.key(callee.span.lo,callee.span.hi)){
+some(target)=>return self.method_call(callee,base,target,args,t)
+none=>{}
+}
+// Enum variant constructor.
+if self.names_item(base){
+match self.variant_of(t,name.name){
+some(vo)=>{
+let ab=self.args(args)
+return self.emit(sir.Inst.IVariant(vo.0,vo.1,ab.0),t)
+}
+none=>{}
+}
+}
+// Library call (module function or method of a built-in type).
+let bt=self.ty_of(base)
+if base_is_import{
+var m=""
+match base.kind{
+Ident(x)=>m=x
+_=>{}
+}
+let ab=self.args(args)
+return self.emit(sir.Inst.IBuiltin("{m}.{name.name}",ab.0),t)
+}
+let recv=self.expr(base)
+let ab=self.args(args)
+var vals:List[Int]=[recv]
+for v in ab.0{
+vals.push(v)
+}
+let head=type_name(self.ck.cx.show(bt))
+let bname="{head}.{name.name}"
+var is_fn=false
+match bt{
+TFn(_,_,_)=>is_fn=true
+_=>{}
+}
+if mutating_builtins().contains(name.name)and not is_fn{
+let r=self.emit(sir.Inst.IBuiltin(bname,vals),types.Ty.TTuple([t,bt]))
+let out=self.emit(sir.Inst.ITupleGet(r,0),t)
+let nr=self.emit(sir.Inst.ITupleGet(r,1),bt)
+self.assign(base,nr)
+return out
+}
+if is_fn{
+// A struct field holding a function.
+var rest:List[Int]=[]
+for i in 1..vals.len(){
+rest.push(vals[i])
+}
+return self.emit(sir.Inst.ICallIndirect(vals[0],rest),t)
+}
+self.emit(sir.Inst.IBuiltin(bname,vals),t)
+}
+fn builtin_call(mut self,n:Str,args:List[ast.Arg],t:types.Ty)->Int{
+let ab=self.args(args)
+let vals=ab.0
+if n=="some"or n=="ok"{
+return self.emit(sir.Inst.IVariant(if n=="some"{0}else{1},0,vals),t)
+}
+if n=="err"{
+return self.emit(sir.Inst.IVariant(1,1,vals),t)
+}
+if n=="panic"{
+let _b=self.emit(sir.Inst.IBuiltin("panic",vals),t)
+self.term(sir.Term.TTrap("panic"))
+return self.unit()
+}
+if n=="todo"{
+self.term(sir.Term.TTrap("not yet implemented"))
+return self.unit()
+}
+if n=="unreachable"{
+self.term(sir.Term.TTrap("entered unreachable code"))
+return self.unit()
+}
+if n=="asm"{
+var text=""
+if not args.is_empty(){
+match args[0].expr.kind{
+StrLit(parts)=>{
+for p in parts{
+match p{
+PartText(s)=>text="{text}{s}"
+PartExpr(_)=>{}
+}
+}
+}
+_=>{}
+}
+}
+return self.emit(sir.Inst.IAsm(text),t)
+}
+self.emit(sir.Inst.IBuiltin(n,vals),t)
+}
+// Is method `name` of impl number `i` implemented by the compiler?
+fn impl_intrinsic(self,i:Int,name:Str)->Bool{
+match self.ck.cx.items[self.ck.cx.impls[i].item].kind{
+Impl(im)=>{
+for it in im.items{
+match it.kind{
+Fn(f)=>{
+if f.name.name==name and has_attr(it,"intrinsic"){
+return true
+}
+}
+_=>{}
+}
+}
+false
+}
+_=>false
+}
+}
+fn method_call(mut self,callee:ast.Expr,base:ast.Expr,target_info:typeck.MTarget,args:List[ast.Arg],t:types.Ty)->Int{
+let origin=target_info.origin
+let name=target_info.name
+let self_mode=self.ck.self_modes.get(typeck.key(callee.span.lo,callee.span.hi))
+let fn_ty=self.ty_of(callee)
+// Self type: the receiver, or the type named in `Type.f` / `T.f`.
+var self_ty=t
+if self_mode.is_some(){
+self_ty=self.ty_of(base)
+}else{
+match base.kind{
+Ident(g)=>{
+match self.ck.uses.get(base.span.lo){
+some(Generic)=>self_ty=self.ty(types.Ty.TParam(g))
+_=>{}
+}
+}
+SelfType=>self_ty=self.fs.self_ty.unwrap_or(t)
+_=>{}
+}
+}
+// Methods the compiler implements (library intrinsics).
+match origin{
+OImpl(i)=>{
+if self.impl_intrinsic(i,name){
+let target=self.ck.cx.impls[i].target
+let bname="{type_name(self.ck.cx.show(target))}.{name}"
+var vals:List[Int]=[]
+if self_mode.is_some(){
+vals.push(self.expr(base))
+}
+let ab=self.args(args)
+for v in ab.0{
+vals.push(v)
+}
+if self_mode==some(ast.ParamMode.Mut){
+// Returns `(result, updated receiver)`; the receiver is written back.
+let bt=self.ty_of(base)
+let r=self.emit(sir.Inst.IBuiltin(bname,vals),types.Ty.TTuple([t,bt]))
+let out=self.emit(sir.Inst.ITupleGet(r,0),t)
+let nr=self.emit(sir.Inst.ITupleGet(r,1),bt)
+self.assign(base,nr)
+return out
+}
+return self.emit(sir.Inst.IBuiltin(bname,vals),t)
+}
+}
+_=>{}
+}
+var fid:Opt[Int]=none
+match origin{
+OImpl(i)=>{
+let im=self.ck.cx.impls[i]
+var sig:Opt[tyctx.FnSig]=none
+for m in im.methods{
+if m.name==name and sig.is_none(){
+sig=some(m)
+}
+}
+var map:Map[Str,types.Ty]=Map.new()
+var base_is_ident=false
+match base.kind{
+Ident(_)=>base_is_ident=true
+_=>{}
+}
+if self_mode.is_some()or not base_is_ident{
+map=match_ty(im.target,self_ty,map)
+}
+match sig{
+some(s)=>{
+match fn_ty{
+TFn(params,ret,_)=>{
+let n=if s.params.len()<params.len(){s.params.len()}else{params.len()}
+for k in 0..n{
+map=match_ty(s.params[k].ty,params[k],map)
+}
+map=match_ty(s.ret,ret,map)
+}
+_=>{}
+}
+}
+none=>{}
+}
+let _r=map.remove("Self")
+fid=some(self.request(FnRef.FImpl(i,name),map))
+}
+OTrait(tr)=>{
+match self.find_impl(self_ty,tr,name){
+some(fi)=>fid=some(self.request(FnRef.FImpl(fi.0,name),fi.1))
+none=>{
+match self.default_body(self_ty,tr,name){
+some(owner)=>{
+var map:Map[Str,types.Ty]=Map.new()
+let _p=map.insert("Self",self_ty)
+fid=some(self.request(FnRef.FTraitDefault(owner,name),map))
+}
+none=>{}
+}
+}
+}
+}
+}
+var vals:List[Int]=[]
+var wb:List[ast.Expr]=[]
+if self_mode.is_some(){
+vals.push(self.expr(base))
+if self_mode==some(ast.ParamMode.Mut){
+wb.push(base)
+}
+}
+let ab=self.args(args)
+for v in ab.0{
+vals.push(v)
+}
+for w in ab.1{
+wb.push(w)
+}
+match fid{
+some(f)=>self.finish_call(f,vals,wb,t)
+none=>{
+// Derived or built-in trait method (`x.show()` on `Int`, derived `eq`, ...).
+var tname=""
+match self.ck.method_targets.get(typeck.key(callee.span.lo,callee.span.hi)){
+some(mt)=>{
+match mt.origin{
+OTrait(tr)=>tname=tr
+_=>{}
+}
+}
+none=>{}
+}
+self.emit(sir.Inst.IBuiltin("{tname}.{name}",vals),t)
+}
+}
+}
+// Whether `e` names an item: `Shape`, or `fs.Err` from a library module.
+fn names_item(self,e:ast.Expr)->Bool{
+var at=-1
+match e.kind{
+Ident(_)=>at=e.span.lo
+Field{base,name}=>{
+match base.kind{
+Ident(_)=>{
+match self.ck.uses.get(base.span.lo){
+some(Import(_))=>at=name.span.lo
+_=>return false
+}
+}
+_=>return false
+}
+}
+_=>return false
+}
+match self.ck.uses.get(at){
+some(Item(_))=>true
+_=>false
+}
+}
+fn field(mut self,base:ast.Expr,name:ast.Ident,t:types.Ty)->Int{
+var base_is_import=false
+var base_name=""
+match base.kind{
+Ident(m)=>{
+base_name=m
+match self.ck.uses.get(base.span.lo){
+some(Import(_))=>base_is_import=true
+_=>{}
+}
+}
+_=>{}
+}
+// Constant of an imported standard-library module.
+if base_is_import{
+match self.ck.uses.get(name.span.lo){
+some(Item(i))=>{
+match self.ck.cx.items[i].kind{
+Const(c)=>{
+match self.const_fn(c.name.name){
+some(fid)=>return self.emit(sir.Inst.ICall(fid,[]),t)
+none=>{}
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
+// `Enum.Unit` variant.
+if self.names_item(base){
+match self.variant_of(t,name.name){
+some(vo)=>{
+if vo.2.is_empty(){
+return self.emit(sir.Inst.IVariant(vo.0,vo.1,[]),t)
+}
+}
+none=>{}
+}
+}
+if base_is_import{
+return self.emit(sir.Inst.IBuiltin("value:{base_name}.{name.name}",[]),t)
+}
+let bv=self.expr(base)
+let bt=self.vty(bv)
+match bt{
+TAdt(id,_)=>{
+match self.ck.cx.adts[id].kind{
+StructKind(sfs)=>{
+for i in 0..sfs.len(){
+if sfs[i].name==name.name{
+return self.emit(sir.Inst.IField(bv,i),t)
+}
+}
+}
+EnumKind(_)=>{}
+}
+}
+_=>{}
+}
+self.emit(sir.Inst.IBuiltin("field:{name.name}",[bv]),t)
+}
+}
+fn starts_lower(s:Str)->Bool{
+s.byte_len()>0 and s.byte_at(0)>=97 and s.byte_at(0)<=122
+}
+impl Lw{
+// The function comparing two values of the tuple, struct or enum type `t` for equality,
+// field by field (equal tags first, for an enum). Recursive types reach themselves through
+// the reserved id.
+fn eq_function(mut self,t:types.Ty)->Int{
+let k=ty_key(t)
+match self.eq_fns.get(k){
+some(f)=>return f
+none=>{}
+}
+let bool_t=types.Ty.TBool
+let int=types.Ty.TInt(types.IntTy.I64)
+let name="eq[{self.ck.cx.show(t)}]"
+let fid=self.reserve(name)
+let _p=self.eq_fns.insert(k,fid)
+var func=sir.new_func(name,[t,t],bool_t,[])
+func.borrowed=[true,true]
+let saved=self.fs
+self.fs=new_fs(func,Map.new(),bool_t)
+self.fs.fn_name="eq"
+let params=self.fs.f.blocks[0].params
+let a=params[0]
+let b=params[1]
+let fail=self.new_block()
+match t{
+TTuple(ts)=>{
+for i in 0..ts.len(){
+let x=self.emit(sir.Inst.ITupleGet(a,i),ts[i])
+let y=self.emit(sir.Inst.ITupleGet(b,i),ts[i])
+let c=self.eq(x,y,ts[i])
+self.branch_or_fail(c,fail)
+}
+}
+TAdt(id,args)=>{
+let def=self.ck.cx.adts[id]
+let map=self.adt_map(def,args)
+match def.kind{
+StructKind(sfs)=>{
+for i in 0..sfs.len(){
+let ft=typeck.subst_map(sfs[i].ty,map)
+let x=self.emit(sir.Inst.IField(a,i),ft)
+let y=self.emit(sir.Inst.IField(b,i),ft)
+let c=self.eq(x,y,ft)
+self.branch_or_fail(c,fail)
+}
+}
+EnumKind(vs)=>{
+let ta=self.emit(sir.Inst.ITag(a),int)
+let tb=self.emit(sir.Inst.ITag(b),int)
+let same=self.emit(sir.Inst.IBin(sir.SBin.Eq,ta,tb),bool_t)
+self.branch_or_fail(same,fail)
+let done=self.new_block()
+for vi in 0..vs.len(){
+let v=vs[vi]
+if v.fields.is_empty(){
+continue
+}
+let here=self.new_block()
+let next=self.new_block()
+let is_v=self.cmp_const(ta,sir.Const.KInt(vi),int)
+self.term(sir.Term.TBranch(is_v,here,[],next,[]))
+self.seal(here)
+self.switch_to(here)
+for kf in 0..v.fields.len(){
+let ft=typeck.subst_map(v.fields[kf].ty,map)
+let x=self.emit(sir.Inst.IVariantField(a,vi,kf),ft)
+let y=self.emit(sir.Inst.IVariantField(b,vi,kf),ft)
+let c=self.eq(x,y,ft)
+self.branch_or_fail(c,fail)
+}
+self.jump(done,[])
+self.seal(next)
+self.switch_to(next)
+}
+self.jump(done,[])
+self.seal(done)
+self.switch_to(done)
+}
+}
+}
+_=>{}
+}
+let yes=self.emit(sir.Inst.IConst(sir.Const.KBool(true)),bool_t)
+self.ret(yes)
+self.seal(fail)
+self.switch_to(fail)
+let no=self.emit(sir.Inst.IConst(sir.Const.KBool(false)),bool_t)
+self.ret(no)
+let f=self.fs.f
+self.fs=saved
+self.funcs.set(fid,f)
+fid
+}
+fn const_fn(mut self,name:Str)->Opt[Int]{
+match self.consts.get(name){
+some(id)=>return some(id)
+none=>{}
+}
+var found:Opt[ast.ConstDecl]=none
+for item in self.ck.cx.items{
+match item.kind{
+Const(c)=>{
+if c.name.name==name and found.is_none(){
+found=some(c)
+}
+}
+_=>{}
+}
+}
+let c=match found{
+some(x)=>x
+none=>return none
+}
+var ty=types.Ty.TError
+match self.ck.cx.consts.get(name){
+some(o)=>ty=o.unwrap_or(types.Ty.TError)
+none=>{}
+}
+let id=self.reserve("const {name}")
+let _p=self.consts.insert(name,id)
+let saved=self.fs
+self.fs=new_fs(sir.new_func("const {name}",[],ty,[]),Map.new(),ty)
+let v=self.expr(c.value)
+self.ret(v)
+let f=self.fs.f
+self.fs=saved
+self.funcs.set(id,f)
+some(id)
+}
+// The declaration, signature and self type of a function reference.
+fn decl(self,f:FnRef)->Opt[(ast.FnDecl,tyctx.FnSig,Opt[types.Ty])]{
+match f{
+FItem(i)=>{
+match self.ck.cx.items[i].kind{
+Fn(d)=>{
+match self.ck.cx.fns.get(d.name.name){
+some(sig)=>some((d,sig,none))
+none=>none
+}
+}
+_=>none
+}
+}
+FImpl(i,name)=>{
+let im=self.ck.cx.impls[i]
+match self.ck.cx.items[im.item].kind{
+Impl(ai)=>{
+var d:Opt[ast.FnDecl]=none
+for it in ai.items{
+match it.kind{
+Fn(x)=>{
+if x.name.name==name and d.is_none(){
+d=some(x)
+}
+}
+_=>{}
+}
+}
+var sig:Opt[tyctx.FnSig]=none
+for m in im.methods{
+if m.name==name and sig.is_none(){
+sig=some(m)
+}
+}
+match d{
+some(dd)=>{
+match sig{
+some(s)=>some((dd,s,some(im.target)))
+none=>none
+}
+}
+none=>none
+}
+}
+_=>none
+}
+}
+FTraitDefault(tr,name)=>{
+let def=match self.ck.cx.traits.get(tr){
+some(x)=>x
+none=>return none
+}
+let item=match def.item{
+some(x)=>x
+none=>return none
+}
+match self.ck.cx.items[item].kind{
+Trait(t)=>{
+var d:Opt[ast.FnDecl]=none
+for it in t.items{
+match it.kind{
+Fn(x)=>{
+if x.name.name==name and d.is_none(){
+d=some(x)
+}
+}
+_=>{}
+}
+}
+var sig:Opt[tyctx.FnSig]=none
+for m in def.methods{
+if m.sig.name==name and sig.is_none(){
+sig=some(m.sig)
+}
+}
+match d{
+some(dd)=>{
+match sig{
+some(s)=>some((dd,s,none))
+none=>none
+}
+}
+none=>none
+}
+}
+_=>none
+}
+}
+}
+}
+fn lower_instance(mut self,id:Int,key:InstKey){
+var subst:Map[Str,types.Ty]=Map.new()
+for p in key.subst{
+let _q=subst.insert(p.0,p.1)
+}
+let d=match self.decl(key.f){
+some(x)=>x
+none=>return
+}
+let decl=d.0
+let sig=d.1
+var self_ty:Opt[types.Ty]=none
+match d.2{
+some(tg)=>self_ty=some(typeck.subst_map(tg,subst))
+none=>self_ty=subst.get("Self")
+}
+let err_t=types.Ty.TError
+var params:List[types.Ty]=[]
+var muts:List[Int]=[]
+if sig.self_mode.is_some(){
+params.push(self_ty.unwrap_or(err_t))
+if sig.self_mode==some(ast.ParamMode.Mut){
+muts.push(0)
+}
+}
+for p in sig.params{
+if p.mode==ast.ParamMode.Mut{
+muts.push(params.len())
+}
+params.push(typeck.subst_map(p.ty,subst))
+}
+let ret=typeck.subst_map(sig.ret,subst)
+var name=""
+var is_default=false
+match key.f{
+FItem(_)=>name=decl.name.name
+FImpl(_,_)=>name="{type_name(self.ck.cx.show(self_ty.unwrap_or(ret)))}.{decl.name.name}"
+FTraitDefault(tr,m)=>{
+name="{tr}.{m}"
+is_default=true
+}
+}
+var shown:List[Str]=[]
+for p in key.subst{
+if p.0!="Self"or is_default{
+shown.push(self.ck.cx.show(p.1))
+}
+}
+if not shown.is_empty(){
+name="{name}[{shown.join(", ")}]"
+}
+var func=sir.new_func(name,params,ret,muts)
+// `x: T` parameters are borrowed; `own` and `mut` parameters are owned.
+var modes:List[ast.ParamMode]=[]
+match sig.self_mode{
+some(m)=>modes.push(m)
+none=>{}
+}
+for p in sig.params{
+modes.push(p.mode)
+}
+func.borrowed=modes.map(|m|m==ast.ParamMode.Borrow)
+let body=match decl.body{
+some(b)=>b
+none=>return
+}
+let saved=self.fs
+self.fs=new_fs(func,subst,ret)
+self.fs.self_ty=self_ty
+var bind:List[(Int,Int)]=[]
+var idx=0
+if sig.self_mode.is_some(){
+bind.push((1,0))
+idx=1
+}
+for p in decl.params{
+match p.ty{
+some(_)=>{
+match self.ck.uses.get(p.name.span.lo){
+some(Local(l))=>bind.push((var_local(l),idx))
+_=>{}
+}
+idx+=1
+}
+none=>{}
+}
+}
+var mut_vars:List[Int]=[]
+for mp in self.fs.f.mut_params{
+for b in bind{
+if b.1==mp{
+mut_vars.push(b.0)
+break
+}
+}
+}
+self.fs.mut_vars=mut_vars
+self.fs.fn_name=decl.name.name
+self.fs.ens=decl.ens
+self.body(body,bind,decl.reqs)
+let f=self.fs.f
+self.fs=saved
+self.funcs.set(id,f)
+}
+/// Lower the program: every user function, constant and test, and what they request.
+pub fn lower_program(mut self){
+let n=self.ck.cx.items.len()
+for i in 0..n{
+let item=self.ck.cx.items[i]
+match item.kind{
+Fn(f)=>{
+if f.body.is_some()and item.origin.is_none()and f.generics.all(|g|starts_lower(g.name.name)){
+let id=self.request(FnRef.FItem(i),Map.new())
+if f.name.name=="main"{
+self.main=some(id)
+}
+}
+}
+Const(c)=>{
+let _f=self.const_fn(c.name.name)
+}
+_=>{}
+}
+}
+for i in 0..n{
+match self.ck.cx.items[i].kind{
+Test(t)=>self.lower_test(t)
+_=>{}
+}
+}
+while not self.queue.is_empty(){
+match self.queue.pop(){
+some(q)=>self.lower_instance(q.0,q.1)
+none=>{}
+}
+}
+for i in 0..self.funcs.len(){
+self.funcs[i].remove_unreachable()
+}
+}
+fn lower_test(mut self,t:ast.TestDecl){
+// A property takes its generated inputs as parameters.
+var tys:List[types.Ty]=[]
+var bind:List[(Int,Int)]=[]
+for i in 0..t.params.len(){
+let p=t.params[i]
+match self.ck.uses.get(p.name.span.lo){
+some(Local(lid))=>{
+let ty=if lid<self.ck.local_types.len(){self.ck.local_types[lid]}else{types.Ty.TError}
+tys.push(ty)
+bind.push((var_local(lid),i))
+}
+_=>{}
+}
+}
+let unit=types.Ty.TUnit
+let label="{if t.is_prop { "prop" } else { "test" }} \"{t.name}\""
+let id=self.reserve(label)
+let saved=self.fs
+self.fs=new_fs(sir.new_func(label,tys,unit,[]),Map.new(),unit)
+self.body(t.body,bind,[])
+let f=self.fs.f
+self.fs=saved
+self.funcs.set(id,f)
+}
+}
+/// The program as lowering leaves it, for a file, in the format of `siq sir --lowered`.
+pub fn dump(src:Str,stddir:Str)->Res[Str,Str]!fs{
+if not lexer.lex_range(src,0,src.byte_len()).diags.is_empty(){
+return err("syntax errors")
+}
+let user=parser.parse_module(src)?
+let items=stdlink.link(user.items,src,stddir)?
+let prelude_text=tyctx.read_prelude(stddir)?
+let prelude=parser.parse_module(prelude_text)?
+let r=resolver.resolve_items(items,items.len(),src)
+let cx=tyctx.collect(prelude.items,items)
+var ck=typeck.new_ck(cx,r)
+ck.run(items.len())
+ck.finish()
+var lw=new_lw(ck)
+lw.lower_program()
+ok(sir.print_program(lw.ck.cx,lw.funcs))
+}

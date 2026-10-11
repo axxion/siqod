@@ -650,7 +650,8 @@ fn sir_cmd(args: &[String]) -> ExitCode {
         Err(c) => return c,
     };
     let mut diags = vec![];
-    let built = driver::build(&file, &mut diags, Options::default());
+    // `--lowered`: the program before `comptime` evaluation and reference counting.
+    let built = if args.iter().any(|a| a == "--lowered") { driver::lowered(&file, &mut diags, Options::default()) } else { driver::build(&file, &mut diags, Options::default()) };
     report(&mut diags, &file);
     let Some((prog, cx)) = built else { return ExitCode::FAILURE };
     print!("{}", prog.print(&cx));

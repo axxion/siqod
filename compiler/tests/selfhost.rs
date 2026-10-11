@@ -524,3 +524,54 @@ fn ownership_checking_in_siqod_matches_the_checker_in_rust() {
     assert!(compared > 100, "{compared} files compared");
     let _ = std::fs::remove_dir_all(&scratch);
 }
+
+#[test]
+fn lowering_in_siqod_matches_the_lowering_in_rust() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let exe = build();
+    let mut files = vec![];
+    sources(&root.join("examples"), &mut files);
+    sources(&root.join("bench"), &mut files);
+    let scratch = std::env::temp_dir().join(format!("siqod-lwcmp-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let input = scratch.join("input.sq");
+    let mut rng = Rng(0x10E4_71E5_7A3B_5C9D);
+    // The programs of the Rust unit tests for lowering.
+    let mut cases: Vec<String> = vec![
+        "fn sum(n: Int) -> Int {\n    var s = 0\n    var i = 0\n    while i < n {\n        s += i\n        i += 1\n    }\n    s\n}\n".into(),
+        "enum S { A, B(Int), C { x: Int } }\nfn f(s: S, c: Bool) -> Int {\n    let k = if c { 1 } else { 2 }\n    match s {\n        A => k\n        B(v) if v > 0 => v\n        B(_) => 0\n        C { x } => x\n    }\n}\n".into(),
+        "fn id[T](x: T) -> T {\n    x\n}\nfn f() -> Str {\n    let a = id(1)\n    id(\"s\")\n}\n".into(),
+        "fn bump(mut x: Int) {\n    x += 1\n}\nfn f() -> Int {\n    var a = 1\n    bump(mut a)\n    a\n}\n".into(),
+        "struct P { x: Int }\nimpl P {\n    fn new(x: Int) -> P {\n        P { x }\n    }\n    fn get(self) -> Int {\n        self.x\n    }\n    fn inc(mut self) {\n        self.x += 1\n    }\n}\ntrait Twice {\n    fn one(self) -> Int\n    fn two(self) -> Int {\n        self.one() * 2\n    }\n}\nimpl Twice for P {\n    fn one(self) -> Int {\n        self.x\n    }\n}\nfn apply(g: |Int| -> Int, v: Int) -> Int {\n    g(v)\n}\nfn f() -> Int {\n    var p = P.new(1)\n    p.inc()\n    let k = 10\n    apply(|v| v + k, p.get() + p.two())\n}\n".into(),
+        "enum E { Io(Str) }\nfn read() -> Res[Int, Str] {\n    ok(1)\n}\nfn f(n: Int) -> Res[Int, E]\n    requires n > 0\n    ensures |r| true\n{\n    let v = read()?\n    ok(v + n)\n}\n".into(),
+        "fn note() {\n}\nfn f(xs: List[Int]) -> Int {\n    var s = 0\n    defer note()\n    for x in xs {\n        if x < 0 {\n            continue\n        }\n        s += x\n    }\n    for i in 0..=3 {\n        s += i\n    }\n    s\n}\n".into(),
+        "fn f() -> Int {\n    var i = 0\n    loop {\n        i += 1\n        if i > 5 {\n            break i * 2\n        }\n    }\n}\n".into(),
+        "struct P {\n    x: Int\n    invariant x > 0\n}\nfn f() -> P {\n    P { x: 3 }\n}\n".into(),
+        "@derive(Eq)\nstruct Q {\n    a: Int\n    b: Str\n}\nfn f(x: Q, y: Q) -> Bool {\n    x == y\n}\n".into(),
+        "fn f(a: (Int, Str), b: (Int, Str)) -> Bool {\n    a == b\n}\n".into(),
+        "const K = 3 * 4\nfn f() -> Int {\n    K + comptime 5\n}\n".into(),
+    ];
+    for (n, path) in files.iter().enumerate() {
+        let text = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+        cases.push(text.clone());
+        if n % 4 == 0 {
+            cases.extend((0..2).map(|_| mutate(&text, &mut rng)));
+        }
+    }
+    let (mut compared, mut skipped) = (0, 0);
+    for (k, case) in cases.iter().enumerate() {
+        let Some(want) = siqod::driver::lowered_text(case) else {
+            skipped += 1;
+            continue;
+        };
+        std::fs::write(&input, case).unwrap();
+        let std_dir = root.join("compiler/std");
+        let out = std::process::Command::new(&exe).arg("sir").arg(&input).arg(&std_dir).output().unwrap();
+        assert!(out.status.success(), "case {k}: the Siqod lowering crashed\n{}\n{case}", String::from_utf8_lossy(&out.stderr));
+        let got = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+        assert!(got.trim_end() == want.trim_end(), "case {k}: the lowered programs differ\n{case}\n--- rust\n{want}\n--- siqod\n{got}");
+        compared += 1;
+    }
+    assert!(compared > 100, "{compared} programs compared ({skipped} skipped)");
+    let _ = std::fs::remove_dir_all(&scratch);
+}

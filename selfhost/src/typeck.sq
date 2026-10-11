@@ -39,9 +39,21 @@ pub guarded:Bool
 pub span:ast.Span
 }
 // A resolved method or associated function.
+// Where a resolved method is defined.
+pub enum MethodOrigin{
+// Index into the impls.
+OImpl(Int)
+// Declared by a trait: a default body, a derived or built-in implementation.
+OTrait(Str)
+}
+pub struct MTarget{
+pub origin:MethodOrigin
+pub name:Str
+}
 pub struct Hit{
 pub sig:tyctx.FnSig
 pub map:Map[Str,types.Ty]
+pub origin:MethodOrigin
 }
 pub struct Ck{
 pub cx:tyctx.Cx
@@ -58,6 +70,11 @@ pub fcx:List[FnCtx]
 pub method_modes:Map[Int,List[ast.ParamMode]]
 // `self` mode of each resolved method, keyed by the callee (`recv.method`) span.
 pub self_modes:Map[Int,ast.ParamMode]
+pub method_targets:Map[Int,MTarget]
+// How each `?` converts the error: (0 identity | 1 wrap in variant (adt, index) | 2 through `From`, adt, variant).
+pub try_convs:Map[Int,(Int,Int,Int)]
+// Type of every local binding (indexed by resolver local id), after `finish`.
+pub local_types:List[types.Ty]
 pub method_generics:Opt[(Int,List[types.Ty])]
 pub pending:List[Pending]
 pub callee:Opt[Int]
@@ -96,7 +113,7 @@ U32=>false
 U64=>false
 }
 }
-fn subst_map(t:types.Ty,m:Map[Str,types.Ty])->types.Ty{
+pub fn subst_map(t:types.Ty,m:Map[Str,types.Ty])->types.Ty{
 if m.is_empty(){
 return t
 }
@@ -225,7 +242,7 @@ var locals:List[Opt[types.Ty]]=[]
 for _l in r.locals{
 locals.push(none)
 }
-Ck{cx:cx,uses:r.uses,rlocals:r.locals,vars:[],kinds:[],locals:locals,expr_types:Map.new(),recorded:[],fcx:[],method_modes:Map.new(),self_modes:Map.new(),method_generics:none,pending:[],callee:none,fn_decls:fn_decls,struct_decls:struct_decls,const_decls:const_decls,bail:false,checked:[]}
+Ck{cx:cx,uses:r.uses,rlocals:r.locals,vars:[],kinds:[],locals:locals,expr_types:Map.new(),recorded:[],fcx:[],method_modes:Map.new(),self_modes:Map.new(),method_targets:Map.new(),try_convs:Map.new(),local_types:[],method_generics:none,pending:[],callee:none,fn_decls:fn_decls,struct_decls:struct_decls,const_decls:const_decls,bail:false,checked:[]}
 }
 impl Ck{
 // ------------------------------------------------------------ inference variables
@@ -2184,7 +2201,7 @@ return[]
 }
 self.fcx[self.cur()].bounds.get(param).unwrap_or([])
 }
-fn trait_implies(self,have:Str,want:Str)->Bool{
+pub fn trait_implies(self,have:Str,want:Str)->Bool{
 if have==want{
 return true
 }
@@ -2333,7 +2350,7 @@ let v=self.fresh()
 let _p=map.insert(g,v)
 }
 let _q=map.insert("Self",self_ty)
-return some(Hit{sig:m.sig,map:map})
+return some(Hit{sig:m.sig,map:map,origin:MethodOrigin.OTrait(tr)})
 }
 }
 for s in def.supertraits{
@@ -2401,7 +2418,7 @@ if not self.unify(target,t){
 continue
 }
 let _q=map.insert("Self",t)
-return some(Hit{sig:sig,map:map})
+return some(Hit{sig:sig,map:map,origin:MethodOrigin.OImpl(i)})
 }
 // Default methods of implemented traits, derived and built-in trait methods.
 for tr in self.traits_of(t){
@@ -2464,6 +2481,7 @@ let _s=self.self_modes.insert(key(e.span.lo,e.span.hi),sm)
 }
 none=>{}
 }
+let _t=self.method_targets.insert(key(e.span.lo,e.span.hi),MTarget{origin:hit.origin,name:hit.sig.name})
 types.Ty.TFn(params,ret,concrete_effects(hit.sig))
 }
 // Generic arguments of trait `tr` as implemented by `t` (`Iter[Int]` -> [Int]).
@@ -2696,6 +2714,7 @@ self.err("E0432",span.lo,span.hi)
 return
 }
 if i==0 and r==0{
+let _c=self.try_convs.insert(key(span.lo,span.hi),(0,0,0))
 return
 }
 if i!=r{
@@ -2715,6 +2734,7 @@ TError=>true
 _=>false
 }
 if open1 or open2 or e1==e2{
+let _c=self.try_convs.insert(key(span.lo,span.hi),(0,0,0))
 return
 }
 // Automatic wrapping: the target error enum has exactly one variant holding exactly `e1`.
@@ -2724,12 +2744,16 @@ match self.cx.adts[eid].kind{
 EnumKind(vs)=>{
 let map=self.adt_map(eid,eargs)
 var hits=0
-for v in vs{
+var hit_vi=0
+for vi in 0..vs.len(){
+let v=vs[vi]
 if not v.named and v.fields.len()==1 and subst_map(v.fields[0].ty,map)==e1{
 hits+=1
+hit_vi=vi
 }
 }
 if hits==1{
+let _c=self.try_convs.insert(key(span.lo,span.hi),(1,eid,hit_vi))
 return
 }
 }
@@ -2743,6 +2767,7 @@ match self.cx.head(e2){
 some(head)=>{
 for im in self.cx.impls{
 if im.trait_==some("From")and self.cx.head(im.target)==some(head)and im.trait_args.first()==some(e1){
+let _c=self.try_convs.insert(key(span.lo,span.hi),(2,0,0))
 return
 }
 }
@@ -2955,6 +2980,10 @@ self.check_patterns()
 for en in self.expr_types.entries(){
 let z=self.zonk(en.1)
 let _p=self.expr_types.insert(en.0,z)
+}
+self.local_types=[]
+for l in self.locals{
+self.local_types.push(self.zonk(l.unwrap_or(types.Ty.TError)))
 }
 }
 // ------------------------------------------------------------ items

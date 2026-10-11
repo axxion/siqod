@@ -64,6 +64,24 @@ pub fn build(file: &SourceFile, diags: &mut Vec<Diag>, opts: Options) -> Option<
     Some((prog, c.cx))
 }
 
+/// The program as lowering leaves it: before `comptime` evaluation and reference counting.
+pub fn lowered(file: &SourceFile, diags: &mut Vec<Diag>, opts: Options) -> Option<(Program, TyCtx)> {
+    let mut c = check(file, diags)?;
+    if diag::has_errors(diags) {
+        return None;
+    }
+    let prog = lower::lower(&c.module, &c.res, &mut c.cx, &c.tr, opts);
+    Some((prog, c.cx))
+}
+
+/// The lowered program of a single file as text (`siq sir --lowered`), `None` when the file does not check.
+pub fn lowered_text(text: &str) -> Option<String> {
+    let file = SourceFile::new("t.sq", text);
+    let mut diags = vec![];
+    let (prog, cx) = lowered(&file, &mut diags, Options::default())?;
+    Some(prog.print(&cx))
+}
+
 /// Run `f` on a thread with a large stack (deeply recursive programs).
 pub fn with_big_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     std::thread::Builder::new().stack_size(512 << 20).spawn(f).expect("spawn interpreter thread").join().expect("interpreter thread panicked")

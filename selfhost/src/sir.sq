@@ -1,0 +1,389 @@
+// SIR, the intermediate representation, as `compiler/src/sir.rs` defines it: SSA with block
+// parameters instead of phi nodes, every function monomorphic. Values, blocks and functions are
+// numbers; types are the structural values of `types`.
+use pkg.tyctx
+use pkg.types
+pub enum Const{
+KInt(Int)
+KFloat(Float)
+KBool(Bool)
+KChar(Int)
+KStr(Str)
+KUnit
+}
+@derive(Eq)
+pub enum SBin{
+Add
+Sub
+Mul
+Div
+Rem
+And
+Or
+Xor
+Shl
+Shr
+Eq
+Ne
+Lt
+Le
+Gt
+Ge
+}
+@derive(Eq)
+pub enum SUn{
+Neg
+Not
+BitNot
+}
+pub enum Inst{
+IConst(Const)
+IBin(SBin,Int,Int)
+IUn(SUn,Int)
+ICall(Int,List[Int])
+// Call a closure value.
+ICallIndirect(Int,List[Int])
+// Foreign function (`extern "c"`).
+ICallExtern(Str,List[Int])
+// Operation provided by the runtime or the core library.
+IBuiltin(Str,List[Int])
+ITuple(List[Int])
+ITupleGet(Int,Int)
+IStruct(Int,List[Int])
+IField(Int,Int)
+// Copy of the struct with one field replaced.
+ISetField(Int,Int,Int)
+ITakeField(Int,Int)
+IPutField(Int,Int,Int)
+IVariant(Int,Int,List[Int])
+// Variant index of an enum value.
+ITag(Int)
+// Field `field` of variant `variant` (the value must hold that variant).
+IVariantField(Int,Int,Int)
+// Closure value: function plus captured values (passed as its first parameters).
+IClosure(Int,List[Int])
+IAsm(Str)
+// Take one more reference to a heap value.
+IDup(Int)
+// Release one reference; the object is freed when the count reaches zero.
+IDrop(Int)
+}
+pub enum Term{
+TJump(Int,List[Int])
+TBranch(Int,Int,List[Int],Int,List[Int])
+// Jump on an integer (enum tag). Targets take no parameters.
+TSwitch(Int,List[(Int,Int)],Int)
+TReturn(Int)
+TTrap(Str)
+TUnreachable
+}
+pub enum ValueDef{
+DInst(Inst)
+// Parameter `index` of a block.
+DParam(Int,Int)
+}
+pub struct ValueData{
+pub ty:types.Ty
+pub def:ValueDef
+}
+pub struct Blk{
+pub params:List[Int]
+pub insts:List[Int]
+pub term:Opt[Term]
+}
+pub struct Func{
+pub name:Str
+pub params:List[types.Ty]
+// Declared result type (without the copied-out `mut` parameters).
+pub ret:types.Ty
+// Indices of `mut` parameters, returned after the result.
+pub mut_params:List[Int]
+// Per parameter: borrowed (the caller keeps ownership) or owned.
+pub borrowed:List[Bool]
+pub blocks:List[Blk]
+pub values:List[ValueData]
+}
+pub fn term_successors(t:Term)->List[Int]{
+match t{
+TJump(b,_)=>[b]
+TBranch(_,a,_,b,_)=>[a,b]
+TSwitch(_,cases,d)=>{
+var out:List[Int]=[]
+for c in cases{
+out.push(c.1)
+}
+out.push(d)
+out
+}
+_=>[]
+}
+}
+pub fn new_func(name:Str,params:List[types.Ty],ret:types.Ty,mut_params:List[Int])->Func{
+var borrowed:List[Bool]=[]
+for _p in params{
+borrowed.push(false)
+}
+var f=Func{name:name,params:params,ret:ret,mut_params:mut_params,borrowed:borrowed,blocks:[],values:[]}
+let entry=f.new_block()
+for t in params{
+let _v=f.add_param(entry,t)
+}
+f
+}
+impl Func{
+pub fn new_block(mut self)->Int{
+self.blocks.push(Blk{params:[],insts:[],term:none})
+self.blocks.len()-1
+}
+pub fn add_param(mut self,b:Int,ty:types.Ty)->Int{
+let idx=self.blocks[b].params.len()
+let v=self.values.len()
+self.values.push(ValueData{ty:ty,def:ValueDef.DParam(b,idx)})
+self.blocks[b].params.push(v)
+v
+}
+pub fn push(mut self,b:Int,inst:Inst,ty:types.Ty)->Int{
+let v=self.values.len()
+self.values.push(ValueData{ty:ty,def:ValueDef.DInst(inst)})
+self.blocks[b].insts.push(v)
+v
+}
+pub fn ty(self,v:Int)->types.Ty{
+self.values[v].ty
+}
+// Blocks in reverse postorder from the entry.
+pub fn rpo(self)->List[Int]{
+var seen:List[Bool]=[]
+for _b in self.blocks{
+seen.push(false)
+}
+var post:List[Int]=[]
+var stack:List[(Int,Int)]=[(0,0)]
+seen.set(0,true)
+while not stack.is_empty(){
+let top=stack.pop().unwrap_or((0,0))
+let b=top.0
+let i=top.1
+var succ:List[Int]=[]
+match self.blocks[b].term{
+some(t)=>succ=term_successors(t)
+none=>{}
+}
+if i<succ.len(){
+stack.push((b,i+1))
+let s=succ[i]
+if not seen[s]{
+seen.set(s,true)
+stack.push((s,0))
+}
+}else{
+post.push(b)
+}
+}
+post.reverse()
+post
+}
+// Delete blocks unreachable from the entry and renumber the rest.
+pub fn remove_unreachable(mut self){
+let order=self.rpo()
+if order.len()==self.blocks.len(){
+return
+}
+let keep=order.sorted()
+var map:Map[Int,Int]=Map.new()
+for i in 0..keep.len(){
+let _p=map.insert(keep[i],i)
+}
+let old=self.blocks
+self.blocks=[]
+for b in keep{
+let blk=old[b]
+var term=blk.term
+match blk.term{
+some(t)=>{
+match t{
+TJump(x,a)=>term=some(Term.TJump(map.get(x).unwrap_or(0),a))
+TBranch(c,x,a,y,b2)=>term=some(Term.TBranch(c,map.get(x).unwrap_or(0),a,map.get(y).unwrap_or(0),b2))
+TSwitch(v,cases,d)=>term=some(Term.TSwitch(v,cases.map(|k|(k.0,map.get(k.1).unwrap_or(0))),map.get(d).unwrap_or(0)))
+_=>{}
+}
+}
+none=>{}
+}
+self.blocks.push(Blk{params:blk.params,insts:blk.insts,term:term})
+}
+for i in 0..self.values.len(){
+match self.values[i].def{
+DParam(b,idx)=>{
+match map.get(b){
+some(nb)=>self.values.set(i,ValueData{ty:self.values[i].ty,def:ValueDef.DParam(nb,idx)})
+none=>{}
+}
+}
+_=>{}
+}
+}
+}
+}
+// ------------------------------------------------------------------ printing
+fn vlist(vs:List[Int])->Str{
+vs.map(|v|"v{v}").join(", ")
+}
+// A string as Rust's `Debug` prints it.
+pub fn debug_str(s:Str)->Str{
+var out="\""
+for c in s.chars(){
+if c=='"'{
+out="{out}\\\""
+}else if c=='\\'{
+out="{out}\\\\"
+}else if c=='\n'{
+out="{out}\\n"
+}else if c=='\r'{
+out="{out}\\r"
+}else if c=='\t'{
+out="{out}\\t"
+}else if c.code()==0{
+out="{out}\\0"
+}else if c.code()<32 or c.code()==127{
+out="{out}\\u\{{c.code().hex()}}"
+}else{
+out="{out}{c}"
+}
+}
+"{out}\""
+}
+fn debug_char(c:Int)->Str{
+if c==39{
+return"'\\''"
+}
+if c==92{
+return"'\\\\'"
+}
+if c==10{
+return"'\\n'"
+}
+if c==13{
+return"'\\r'"
+}
+if c==9{
+return"'\\t'"
+}
+if c==0{
+return"'\\0'"
+}
+if c<32 or c==127{
+return"'\\u\{{c.hex()}}'"
+}
+"'{Char.from_code_unchecked(c)}'"
+}
+// A float as Rust's `Debug` prints it.
+pub fn debug_float(x:Float)->Str{
+let s="{x}"
+if s.contains(".")or s.contains("e")or s.contains("inf")or s.contains("NaN"){
+s
+}else{
+"{s}.0"
+}
+}
+fn bin_name(op:SBin)->Str{
+match op{
+Add=>"add"
+Sub=>"sub"
+Mul=>"mul"
+Div=>"div"
+Rem=>"rem"
+And=>"and"
+Or=>"or"
+Xor=>"xor"
+Shl=>"shl"
+Shr=>"shr"
+Eq=>"eq"
+Ne=>"ne"
+Lt=>"lt"
+Le=>"le"
+Gt=>"gt"
+Ge=>"ge"
+}
+}
+fn un_name(op:SUn)->Str{
+match op{
+Neg=>"neg"
+Not=>"not"
+BitNot=>"bitnot"
+}
+}
+fn fname(names:List[Str],id:Int)->Str{
+if id<names.len(){names[id]}else{"?"}
+}
+fn inst_text(cx:tyctx.Cx,names:List[Str],inst:Inst)->Str{
+match inst{
+IConst(c)=>{
+match c{
+KInt(i)=>"const {i}"
+KFloat(x)=>"const {debug_float(x)}"
+KBool(b)=>"const {b}"
+KChar(c1)=>"const {debug_char(c1)}"
+KStr(t)=>"const {debug_str(t)}"
+KUnit=>"const ()"
+}
+}
+IBin(op,a,b)=>"{bin_name(op)} v{a}, v{b}"
+IUn(op,a)=>"{un_name(op)} v{a}"
+ICall(fid,args)=>"call {fname(names, fid)}({vlist(args)})"
+ICallIndirect(c,args)=>"call_indirect v{c}({vlist(args)})"
+ICallExtern(n,args)=>"call_extern {n}({vlist(args)})"
+IBuiltin(n,args)=>"builtin {n}({vlist(args)})"
+ITuple(xs)=>"tuple({vlist(xs)})"
+ITupleGet(t,i)=>"tuple_get v{t}.{i}"
+IStruct(a,xs)=>"struct {cx.adts[a].name}({vlist(xs)})"
+IField(v,i)=>"field v{v}.{i}"
+ISetField(v,i,x)=>"set_field v{v}.{i} = v{x}"
+ITakeField(v,i)=>"take_field v{v}.{i}"
+IPutField(v,i,x)=>"put_field v{v}.{i} = v{x}"
+IVariant(a,i,xs)=>"variant {cx.adts[a].name}.{i}({vlist(xs)})"
+ITag(v)=>"tag v{v}"
+IVariantField(v,vi,fi)=>"variant_field v{v}.{vi}.{fi}"
+IClosure(fid,xs)=>"closure {fname(names, fid)}({vlist(xs)})"
+IAsm(a)=>"asm {debug_str(a)}"
+IDup(a)=>"dup v{a}"
+IDrop(a)=>"drop v{a}"
+}
+}
+fn term_text(t:Opt[Term])->Str{
+match t{
+none=>"<no terminator>"
+some(x)=>{
+match x{
+TJump(b,a)=>"jump b{b}({vlist(a)})"
+TBranch(c,b1,a,b2,a2)=>"branch v{c}, b{b1}({vlist(a)}), b{b2}({vlist(a2)})"
+TSwitch(v,cases,d)=>"switch v{v} [{cases.map(|k| "{k.0} => b{k.1}").join(", ")}], default b{d}"
+TReturn(v)=>"return v{v}"
+TTrap(m)=>"trap {debug_str(m)}"
+TUnreachable=>"unreachable"
+}
+}
+}
+}
+pub fn print_func(cx:tyctx.Cx,names:List[Str],f:Func)->Str{
+var lines:List[Str]=["fn {f.name} -> {cx.show(f.ret)} \{"]
+for bi in 0..f.blocks.len(){
+let b=f.blocks[bi]
+let params=b.params.map(|v|"v{v}: {cx.show(f.values[v].ty)}")
+lines.push("b{bi}({params.join(", ")}):")
+for v in b.insts{
+match f.values[v].def{
+DInst(inst)=>lines.push("  v{v}: {cx.show(f.values[v].ty)} = {inst_text(cx, names, inst)}")
+DParam(_,_)=>{}
+}
+}
+lines.push("  {term_text(b.term)}")
+}
+lines.push("}")
+lines.join("\n")
+}
+/// All functions, printed one after another with a blank line between them.
+pub fn print_program(cx:tyctx.Cx,funcs:List[Func])->Str{
+let names=funcs.map(|f|f.name)
+funcs.map(|f|print_func(cx,names,f)).join("\n\n")
+}
