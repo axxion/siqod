@@ -34,3 +34,17 @@ The interpreter still copies on field updates (it is for checking, not for speed
 | 50 M index | 0.125 | 0.038 | 0.058 | 4.668 | 3.3x |
 
 The first column is the BEFORE state of the performance work (P.1 onwards).
+
+### P.1: `push` and `set` without the result tuple
+
+Interleaved before/after runs of the same executables (best of 9, includes about 10 ms start; the machine was loaded by other processes, so only the ratios mean something):
+
+| workload | before | after | speedup |
+|---|---|---|---|
+| 20 M `push` | 0.599 | 0.309 | 1.9x |
+| 20 M `set` | 0.452 | 0.237 | 1.9x |
+| sort 3 M integers | 2.057 | 1.130 | 1.8x |
+| counts over 3 M words | 1.305 | 1.233 | 1.06x |
+| index, loop, `fib(40)` | unchanged | | |
+
+The gain is about half of what the analysis predicted (3-4x for push/set, 2.5x for sort): the tuple is gone, but each call still goes through a runtime helper with its own frame, stores and checks, and the sort still copies back through `set` on every pass.
