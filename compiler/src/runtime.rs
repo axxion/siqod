@@ -84,6 +84,9 @@ pub const WINDOWS_IMPORTS: &[&str] = &[
     "ConvertThreadToFiber",
     "CreateFiber",
     "SwitchToFiber",
+    // Used for the crash handler.
+    "AddVectoredExceptionHandler",
+    "SetThreadStackGuarantee",
 ];
 const EXIT_PROCESS: u32 = 0;
 const GET_STD_HANDLE: u32 = 1;
@@ -121,12 +124,27 @@ pub fn emit_windows(a: &mut Asm, main: Label, rt: Runtime, strings: &mut Strings
     let prefix = strings.get(a, "error: ");
     let leaked = strings.get(a, "memory leaked: objects are still alive at exit");
     let oom = strings.get(a, "out of memory");
+    let overflow = strings.get(a, "stack overflow: recursion too deep");
+    let fault = strings.get(a, "invalid memory access");
+    let filter = a.new_label();
 
     // Entry: called like a function, so rsp is 8 mod 16.
     a.align(16, 0xCC);
     let entry = a.new_label();
     a.bind(entry);
     a.alu_ri(Alu::Sub, Size::B64, Reg::RSP, 40);
+    // A crash (a stack that ran out, a wild pointer) ends in an error message and exit code
+    // 101, like any other trap, instead of the operating system's crash report.
+    let set_filter = WINDOWS_IMPORTS.iter().position(|n| *n == "AddVectoredExceptionHandler").unwrap() as u32;
+    // Keep room on the stack for the handler to run after an overflow.
+    let guarantee = WINDOWS_IMPORTS.iter().position(|n| *n == "SetThreadStackGuarantee").unwrap() as u32;
+    a.store_imm(Size::B32, Mem::base(Reg::RSP, 32), 64 << 10);
+    a.lea(Reg::RCX, Mem::base(Reg::RSP, 32));
+    a.call_m(Mem::Sym(guarantee));
+    // A vectored handler runs before the stack is unwound, which the generated code has no tables for.
+    a.mov_ri(Reg::RCX, 1);
+    a.lea(Reg::RDX, Mem::Label(filter));
+    a.call_m(Mem::Sym(set_filter));
     a.call(main);
     if opts.check_leaks {
         let ok = a.new_label();
@@ -141,6 +159,31 @@ pub fn emit_windows(a: &mut Asm, main: Label, rt: Runtime, strings: &mut Strings
     a.mov_ri(Reg::RCX, 0);
     a.call_m(Mem::Sym(EXIT_PROCESS));
     a.int3();
+
+    // The exception handler: rcx = EXCEPTION_POINTERS. Reports through `trap`, which exits.
+    a.align(16, 0xCC);
+    a.bind(filter);
+    let (access, other) = (a.new_label(), a.new_label());
+    a.load(Size::B64, Reg::RAX, Mem::base(Reg::RCX, 0));
+    a.load(Size::B32, Reg::RAX, Mem::base(Reg::RAX, 0));
+    a.alu_ri(Alu::Cmp, Size::B32, Reg::RAX, 0xC000_00FDu32 as i32); // EXCEPTION_STACK_OVERFLOW
+    a.jcc(Cond::Ne, access);
+    a.lea(Reg::RDI, Mem::Label(overflow));
+    a.call(rt.trap);
+    a.bind(access);
+    // Access violation, in-page error, illegal or privileged instruction: fatal. Anything
+    // else (a foreign library's own exceptions, breakpoints) is not ours to stop.
+    for code in [0xC000_0005u32, 0xC000_0006, 0xC000_001D, 0xC000_0096] {
+        let next = a.new_label();
+        a.alu_ri(Alu::Cmp, Size::B32, Reg::RAX, code as i32);
+        a.jcc(Cond::Ne, next);
+        a.lea(Reg::RDI, Mem::Label(fault));
+        a.call(rt.trap);
+        a.bind(next);
+    }
+    a.bind(other);
+    a.mov_ri(Reg::RAX, 0); // EXCEPTION_CONTINUE_SEARCH
+    a.ret();
 
     // print(rdi: Str): the text and a newline on stdout.
     a.align(16, 0xCC);

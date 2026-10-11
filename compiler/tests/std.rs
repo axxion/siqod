@@ -511,3 +511,19 @@ fn field_updates_are_in_place_when_unique_and_copied_when_shared() {
 ");
     assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
 }
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn crashes_end_with_an_error_message_and_exit_code_101() {
+    // Runaway recursion and a wild pointer are traps like any other.
+    let out = native("fn f(n:Int)->Int{\nf(n+1)+1\n}\nprint(f(0))\n");
+    assert_eq!(out.status.code(), Some(101));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("stack overflow"), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = native("let p:Ptr[Int]=Ptr.null()\nprint(unsafe{p.read()})\n");
+    assert_eq!(out.status.code(), Some(101));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("invalid memory access"));
+    // Ordinary traps still say what happened.
+    let out = native("let xs=[1,2,3]\nprint(xs[args().len()+5])\n");
+    assert_eq!(out.status.code(), Some(101));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("index out of bounds"));
+}

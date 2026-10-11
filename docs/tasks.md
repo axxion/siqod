@@ -78,6 +78,9 @@ Work proceeds top to bottom. A task is done when it is implemented, covered by t
 - [x] S.1 Robustness: mutate the references (drop, swap, duplicate tokens and lines) and check that the compiler never panics and `fmt` keeps the token sequence
 - [x] S.2 Performance suite `bench/perf`: loops, allocation, strings, maps and sorting, native against Python, tracked in the repository
 
+- [x] A.1 Safety audit of the native runtime: bounds, overflow, division, unwrap and allocation failures trap cleanly; stack overflow and wild pointers end with a message and exit code 101 (Windows)
+- [ ] A.2 The same crash handler on Linux (`sigaltstack` and `rt_sigaction` for SIGSEGV and SIGBUS), verified on a Linux machine, and a cap on total heap size
+
 ## Phase 4 (deferred items from earlier phases)
 
 - [ ] 4.1 `!async` functions as stackless state machines, so tasks run on the freestanding target without a runtime
@@ -151,4 +154,5 @@ Work proceeds top to bottom. A task is done when it is implemented, covered by t
 - **2.5** Measured instead of built: checking a 12 000-line program takes 0.17 s and building one 0.3 s, a typical task including the library 18 ms. Incremental compilation waits until packages are far larger.
 - **S.1** `tests/robust.rs`: every reference is mutated at the token level (drop, double, swap, replace, drop a line; one to three times) and put through check, lowering and `fmt`; none may panic and `fmt` keeps the tokens. 30 000 mutants passed once; the suite runs 2 500 of them.
 - **S.2** `bench/perf`: six workloads, native Siqod against Python, with `run.py`; results in `docs/performance.md`. It found two quadratic costs, now fixed: updating a field in place (`self.items.push(x)`, `Map.insert`) copied the field every time because the load made it look shared, and is now `take_field`/`put_field` (the reference moves when the struct is unique); word counts went from 8.3 s to 0.19 s. Value semantics are tested: a copy of a struct is not changed by updates to the original.
+- **A.1** Probed the native runtime with adversarial programs. Index and slice bounds, integer overflow (including `MIN / -1`), division by zero, `unwrap` on `none`, and allocation failure all stop with `error: ...` and exit code 101. Unbounded recursion and a null pointer read crashed with the operating system's report. Now a vectored exception handler (it runs before unwinding, which generated code has no tables for) turns a stack overflow, access violation, in-page error and illegal instruction into `error: stack overflow: recursion too deep` / `error: invalid memory access` and exit code 101, after reserving 64 KiB of stack for itself; other exceptions (a foreign library's own) pass through. Linux is not done (A.2). Memory is not capped: a program that doubles a string forever uses all of it.
 
