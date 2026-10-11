@@ -53,6 +53,24 @@ The gain is about half of what the analysis predicted (3-4x for push/set, 2.5x f
 
 Interleaved before/after runs (best of 9, loaded machine, on top of P.1): sort of 3 M integers 1.029 s to 0.614 s (1.68x), counts over 3 M words 1.332 s to 0.708 s (1.88x). Since P.0 the sort is about 2.9x faster (2.06 s to 0.61 s under similar load) and counts about 2x; the analysis expected 2.5x for the sort from P.1 alone. Still 7x behind Rust `-O` on the sort (per-element bounds and overflow checks, no inlining) and 1.1x on counts, where hashing and allocation of the words dominate.
 
+### P.6: inlining and scalar replacement
+
+Interleaved runs of the same sources compiled with the P.5 passes only (A) and with all passes (B); median of 11, minimum in brackets, the start of an empty program (8 ms) subtracted; the machine was shared with other builds, so differences of a few percent are noise (identical hot loops, only the code around them moved, differ by up to that much):
+
+| workload | A | B | speedup |
+|---|---|---|---|
+| 200 M iterations of `p = step(p)`, a struct per iteration (`scaled/alloc.sq`) | 1.529 s (1.522) | 0.564 s (0.562) | 2.71x |
+| 10 M `m.get(k).unwrap_or(0)` over 5 000 keys (`scaled/mapget.sq`) | 0.573 s (0.568) | 0.548 s (0.543) | 1.05x |
+| fib(40) | 0.409 s (0.407) | 0.409 s (0.406) | 1.00x |
+| 160 M iterations of `(i*j)%7` | 0.142 s (0.141) | 0.141 s (0.140) | 1.01x |
+| sort 3 M | 0.368 s (0.362) | 0.361 s (0.356) | 1.02x |
+| counts 3 M words | 0.476 s | 0.488 s | 0.98x |
+| push, set, index | | | +-5% (noise) |
+
+`alloc` is the one that moves: the loop-carried struct becomes two integer parameters, the allocation, the field loads and the reference counting vanish (the loop is now 0.57 s against Rust `-O` 0.52 s for the same 200 M iterations). `mapget` gains little because the binary search in `Map.find` (a loop, not inlined) is the cost; `counts` builds the map in the library `counts`, which the pass leaves alone. fib is recursive and `loops` has no calls, so there is nothing to do.
+
+Compiler: compiling the 31 000 lines of `selfhost/` takes 1.0 s with the Rust compiler (0.8 s with the P.5 passes, 0.7 s without), the binary grows from 3.4 MB to 4.1 MB, and the Siqod compiler built this way compiles itself in 5.6 s (6.1 s with the P.5 build), 6.7 s with all passes switched on in the run itself. Two traps on the way, both from reference counting: inlining a call that sits between `x = field s.i` and `set_field s.i = y` (the in-place update pattern) made the Siqod compiler 60 times slower, and unlimited growth of big straight-line functions (`emit_windows` 2 400 to 5 900 instructions) made it 15 times slower to compile; `update_hulls` and the size limits in `opt.rs` are the cure.
+
 ### P.5: SIR optimizer (constant folding, trivial block parameters, branches, CFG, dead code)
 
 Interleaved runs of the same sources compiled with `--no-opt` (A) and with the optimizer (B); median of 7, the start of an empty program (10 ms) subtracted, quiet machine, 2026-10:

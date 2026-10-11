@@ -177,6 +177,8 @@ pub struct Func {
     pub mut_params: Vec<usize>,
     /// Per parameter: borrowed (the caller keeps ownership) or owned.
     pub borrowed: Vec<bool>,
+    /// Marked `@inline`: the optimizer inlines it at every call site that is not recursive.
+    pub inline: bool,
     pub blocks: Vec<Block>,
     pub values: Vec<ValueData>,
 }
@@ -263,7 +265,7 @@ impl Func {
 
     pub fn new(name: String, params: Vec<TyId>, ret: TyId, mut_params: Vec<usize>) -> Func {
         let borrowed = vec![false; params.len()];
-        let mut f = Func { name, params: params.clone(), ret, mut_params, borrowed, blocks: vec![], values: vec![] };
+        let mut f = Func { name, params: params.clone(), ret, mut_params, borrowed, inline: false, blocks: vec![], values: vec![] };
         let entry = f.new_block();
         for t in params {
             f.add_param(entry, t);

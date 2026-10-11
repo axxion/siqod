@@ -344,6 +344,15 @@ fn sorting_maps_and_sets() {
     assert_eq!(out, "3 2 1 -1 3\na,b,c\ntrue false 3 true b,c,d\n3 3 true\n1,3,5,9 true true false false true 1,5,6,9\n0 1,2 3\n");
 }
 
+/// `starts_with` and `ends_with` compare bytes: a prefix may end inside a multi-byte character of the text
+/// (`"//é".starts_with("///")`), which slicing the text at that byte count rejected.
+#[test]
+fn prefixes_and_suffixes_may_end_inside_a_character() {
+    let out = same("starts-with-utf8", include_str!("lib/starts_with_utf8.sq"));
+    assert_eq!(out, "false true true true false false true true true false
+");
+}
+
 #[test]
 fn arithmetic_with_constants_and_fused_branches() {
     let out = same("arith-edges", include_str!("lib/arith_edges.sq"));

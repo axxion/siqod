@@ -322,6 +322,24 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// Is the function marked `@inline`?
+    fn is_inline(&self, f: &FnRef) -> bool {
+        let module = self.module;
+        match f {
+            FnRef::Item(i) => module.items[*i as usize].has_attr("inline"),
+            FnRef::Impl(i, name) => {
+                let im = &self.cx.impls[*i as usize];
+                let ItemKind::Impl(ai) = &module.items[im.item as usize].kind else { return false };
+                ai.items.iter().any(|it| matches!(&it.kind, ItemKind::Fn(d) if &d.name.name == name) && it.has_attr("inline"))
+            }
+            FnRef::TraitDefault(tr, name) => {
+                let Some(item) = self.cx.traits.get(tr).and_then(|d| d.item) else { return false };
+                let ItemKind::Trait(t) = &module.items[item as usize].kind else { return false };
+                t.items.iter().any(|it| matches!(&it.kind, ItemKind::Fn(d) if &d.name.name == name) && it.has_attr("inline"))
+            }
+        }
+    }
+
     fn lower_instance(&mut self, id: FuncId, key: InstKey) {
         let subst: HashMap<String, TyId> = key.subst.iter().cloned().collect();
         let Some((decl, sig, target)) = self.decl(&key.f) else { return };
@@ -358,6 +376,7 @@ impl<'a> Lowerer<'a> {
         }
         modes.extend(sig.params.iter().map(|p| p.mode));
         func.borrowed = modes.iter().map(|m| *m == ParamMode::Borrow).collect();
+        func.inline = self.is_inline(&key.f);
         let mut fl = FnLower::new(self, func, subst, ret);
         fl.self_ty = self_ty;
         let Some(body) = &decl.body else { return };

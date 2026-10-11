@@ -19,7 +19,7 @@ USAGE:
                                       Check files and report diagnostics (--brief: one line each)
     siq build [file.sq] [-o out] [--target windows|linux] [--check-leaks]
                                       Compile to a native executable (default: host)
-    (build, run, test, sir, code) [--no-opt | --opt=fold,params,branch,cfg,dce]
+    (build, run, test, sir, code) [--no-opt | --opt=fold,params,branch,cfg,dce,sroa,inline]
                                       Turn the SIR optimizer off, or run only some passes
     siq run [file.sq] [-- args...]    Run `main` on the interpreter
     siq test [--json] [file.sq...]    Run the tests of each file
@@ -91,11 +91,20 @@ fn main() -> ExitCode {
 /// The compiler options of a command: `--no-opt` turns the optimizer off, `--opt=PASSES` runs only the
 /// named passes (`fold,params,branch,cfg,dce`).
 fn options(args: &[String]) -> Result<Options, ExitCode> {
+    options_with(args, siqod::opt::ALL)
+}
+
+/// `options` for the interpreter commands: without inlining, so a trap still names the functions it passed through.
+fn interpreter_options(args: &[String]) -> Result<Options, ExitCode> {
+    options_with(args, siqod::opt::ALL & !siqod::opt::INLINE)
+}
+
+fn options_with(args: &[String], default: u32) -> Result<Options, ExitCode> {
     let args = match args.iter().position(|a| a == "--") {
         Some(i) => &args[..i],
         None => args,
     };
-    let mut o = Options::default();
+    let mut o = Options { opt: default, ..Options::default() };
     for a in args {
         if a == "--no-opt" {
             o.opt = 0;
@@ -413,7 +422,7 @@ fn run(args: &[String]) -> ExitCode {
         Ok(f) => f,
         Err(c) => return c,
     };
-    let opts = match options(&args_all) {
+    let opts = match interpreter_options(&args_all) {
         Ok(o) => o,
         Err(c) => return c,
     };
@@ -445,7 +454,7 @@ fn test(args: &[String]) -> ExitCode {
         Ok(p) => p,
         Err(c) => return c,
     };
-    let opts = match options(args) {
+    let opts = match interpreter_options(args) {
         Ok(o) => o,
         Err(c) => return c,
     };

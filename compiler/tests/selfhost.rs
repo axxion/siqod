@@ -1556,7 +1556,7 @@ fn the_optimizer_in_siqod_matches_the_optimizer_in_rust() {
     }
     let mut rng = Rng(0x0975_1C0D_E5EE_D011);
     let mut cases: Vec<(String, Option<(&str, u32)>)> = vec![];
-    let singles = [("fold", siqod::opt::FOLD), ("params", siqod::opt::PARAMS), ("branch", siqod::opt::BRANCH), ("cfg", siqod::opt::CFG), ("dce", siqod::opt::DCE)];
+    let singles = [("fold", siqod::opt::FOLD), ("params", siqod::opt::PARAMS), ("branch", siqod::opt::BRANCH), ("cfg", siqod::opt::CFG), ("dce", siqod::opt::DCE), ("sroa", siqod::opt::SROA), ("inline", siqod::opt::INLINE)];
     for (n, path) in files.iter().enumerate() {
         let text = std::fs::read_to_string(path).unwrap().replace("
 ", "

@@ -11,7 +11,11 @@
 //! - `BRANCH`: `branch` and `switch` on constants, on equal targets, on `not`,
 //! - `CFG`: unreachable blocks, jump threading (also through a `branch` on a block parameter that
 //!   an edge sets to a constant: the `and`/`or` pattern), merging a block with its only predecessor,
-//! - `DCE`: removal of unused pure instructions and of unused block parameters.
+//! - `DCE`: removal of unused pure instructions and of unused block parameters,
+//! - `SROA`: a struct or tuple that travels through a block parameter and is only taken apart is
+//!   passed as its fields (the allocation of every new value disappears),
+//! - `INLINE`: small, single-use and `@inline` functions are copied into their callers (callees
+//!   first, so each is optimized before it is copied).
 //!
 //! `selfhost/src/opt.sq` is the same algorithm, step by step: the two must produce the same SIR.
 
@@ -24,7 +28,9 @@ pub const PARAMS: u32 = 2;
 pub const BRANCH: u32 = 4;
 pub const CFG: u32 = 8;
 pub const DCE: u32 = 16;
-pub const ALL: u32 = 31;
+pub const INLINE: u32 = 32;
+pub const SROA: u32 = 64;
+pub const ALL: u32 = 127;
 
 /// Rounds of the pass pipeline at most.
 const ROUNDS: usize = 16;
@@ -41,9 +47,11 @@ pub fn parse_passes(list: &str) -> Result<u32, String> {
             "branch" => BRANCH,
             "cfg" => CFG,
             "dce" => DCE,
+            "sroa" => SROA,
+            "inline" => INLINE,
             "all" => ALL,
             "none" | "" => 0,
-            other => return Err(format!("unknown optimization pass `{other}`; expected fold, params, branch, cfg, dce, all or none")),
+            other => return Err(format!("unknown optimization pass `{other}`; expected fold, params, branch, cfg, dce, sroa, inline, all or none")),
         };
     }
     Ok(mask)
@@ -53,8 +61,22 @@ pub fn run(prog: &mut Program, cx: &TyCtx, passes: u32) {
     if passes == 0 {
         return;
     }
-    for f in &mut prog.funcs {
-        optimize(f, cx, passes);
+    if passes & INLINE == 0 {
+        for f in &mut prog.funcs {
+            optimize(f, cx, passes);
+        }
+        return;
+    }
+    // Callees before callers: a function is optimized before it is copied anywhere.
+    let mut info = CallInfo::new(prog);
+    for fi in info.order.clone() {
+        let ret = prog.funcs[fi].ret;
+        let mut f = std::mem::replace(&mut prog.funcs[fi], Func::new(String::new(), vec![], ret, vec![]));
+        inline_into(&mut f, fi, &prog.funcs, &info);
+        check(&f, "inline");
+        optimize(&mut f, cx, passes);
+        info.record(fi, &f);
+        prog.funcs[fi] = f;
     }
 }
 
@@ -79,6 +101,12 @@ pub fn optimize(f: &mut Func, cx: &TyCtx, passes: u32) {
         if passes & CFG != 0 {
             changed |= cfg(f);
             check(f, "cfg");
+        }
+        if passes & SROA != 0 {
+            changed |= sroa(f);
+            check(f, "sroa");
+            changed |= vsplit(f, cx);
+            check(f, "vsplit");
         }
         if passes & DCE != 0 {
             changed |= dce(f, cx);
@@ -301,6 +329,8 @@ enum Fold {
     No,
     Const(Const),
     Copy(Value),
+    /// The instruction is replaced by another one.
+    Inst(Inst),
 }
 
 fn simplify(f: &Func, cx: &TyCtx, rep: &[u32], inst: &Inst) -> Fold {
@@ -435,6 +465,14 @@ fn simplify(f: &Func, cx: &TyCtx, rep: &[u32], inst: &Inst) -> Fold {
             }
         }
         // Parts of a value built right here.
+        Inst::SetField(a, i, y) => match &f.values[find(rep, a.0) as usize].def {
+            ValueDef::Inst(Inst::Struct(adt, xs)) => {
+                let mut ys: Vec<Value> = xs.iter().map(|x| Value(find(rep, x.0))).collect();
+                ys[*i as usize] = Value(find(rep, y.0));
+                Fold::Inst(Inst::Struct(*adt, ys))
+            }
+            _ => Fold::No,
+        },
         Inst::Tag(a) => match &f.values[find(rep, a.0) as usize].def {
             ValueDef::Inst(Inst::Variant(_, i, _)) => Fold::Const(Const::Int(*i as i128)),
             _ => Fold::No,
@@ -474,6 +512,10 @@ fn fold(f: &mut Func, cx: &TyCtx) -> bool {
                 Fold::Copy(x) => {
                     rep[v.0 as usize] = find(&rep, x.0);
                     copies = true;
+                    changed = true;
+                }
+                Fold::Inst(i) => {
+                    f.values[v.0 as usize].def = ValueDef::Inst(i);
                     changed = true;
                 }
             }
@@ -949,4 +991,704 @@ fn compact(f: &mut Func) {
             blk.term = Some(remap_term(t, &r));
         }
     }
+}
+
+// ---------------------------------------------------------------------------------- sroa
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Struct(crate::types::AdtId),
+    Tuple,
+}
+
+/// Where a field of an aggregate that reaches a block parameter comes from: a value, or the same
+/// field of the parameter itself (a loop that did not change it).
+#[derive(Clone, Copy)]
+enum Src {
+    V(Value),
+    Q(usize),
+}
+
+/// The kind and size of the aggregate `a` if it is built by a constructor, or by `set_field`s on one
+/// or on `p` itself; `Ok(None)` for `p`; `Err` for anything else.
+fn kind_of(f: &Func, a: Value, p: Value, depth: u32) -> Result<Option<(Kind, usize)>, ()> {
+    if a == p {
+        return Ok(None);
+    }
+    if depth > 8 {
+        return Err(());
+    }
+    match &f.values[a.0 as usize].def {
+        ValueDef::Inst(Inst::Struct(adt, xs)) => Ok(Some((Kind::Struct(*adt), xs.len()))),
+        ValueDef::Inst(Inst::Tuple(xs)) => Ok(Some((Kind::Tuple, xs.len()))),
+        ValueDef::Inst(Inst::SetField(s, _, _)) => kind_of(f, *s, p, depth + 1),
+        _ => Err(()),
+    }
+}
+
+/// The `n` fields of `a` (see `kind_of`).
+fn srcs_of(f: &Func, a: Value, p: Value, n: usize, depth: u32) -> Option<Vec<Src>> {
+    if a == p {
+        return Some((0..n).map(Src::Q).collect());
+    }
+    if depth > 8 {
+        return None;
+    }
+    match &f.values[a.0 as usize].def {
+        ValueDef::Inst(Inst::Struct(_, xs)) | ValueDef::Inst(Inst::Tuple(xs)) => Some(xs.iter().map(|x| Src::V(*x)).collect()),
+        ValueDef::Inst(Inst::SetField(s, i, y)) => {
+            let mut r = srcs_of(f, *s, p, n, depth + 1)?;
+            if *i as usize >= n {
+                return None;
+            }
+            r[*i as usize] = Src::V(*y);
+            Some(r)
+        }
+        _ => None,
+    }
+}
+
+struct Split {
+    b: usize,
+    i: usize,
+    p: Value,
+    kind: Kind,
+    tys: Vec<crate::types::TyId>,
+}
+
+/// A block parameter that holds a struct or tuple built right before every jump to the block, and
+/// that is read field by field, becomes one parameter per field. The value itself is rebuilt from
+/// the new parameters at the start of the block; when nothing uses it whole, that is removed again.
+fn sroa(f: &mut Func) -> bool {
+    let nb = f.blocks.len();
+    let mut proj = vec![0u32; f.values.len()];
+    for blk in &f.blocks {
+        for &v in &blk.insts {
+            if let ValueDef::Inst(Inst::Field(a, _) | Inst::TupleGet(a, _)) = &f.values[v.0 as usize].def {
+                proj[a.0 as usize] += 1;
+            }
+        }
+    }
+    let mut incoming: Vec<Vec<Vec<Value>>> = f.blocks.iter().map(|b| vec![vec![]; b.params.len()]).collect();
+    for blk in &f.blocks {
+        if let Some(t) = &blk.term {
+            for (target, args) in edges(t) {
+                for (i, a) in args.iter().enumerate() {
+                    incoming[target.0 as usize][i].push(*a);
+                }
+            }
+        }
+    }
+    let mut plan: Vec<Split> = vec![];
+    for b in 1..nb {
+        for i in 0..f.blocks[b].params.len() {
+            let p = f.blocks[b].params[i];
+            if proj[p.0 as usize] == 0 {
+                continue;
+            }
+            let args = &incoming[b][i];
+            let mut kind: Option<(Kind, usize)> = None;
+            let mut good = true;
+            for &a in args {
+                match kind_of(f, a, p, 0) {
+                    Ok(None) => {}
+                    Ok(Some(k)) => match kind {
+                        None => kind = Some(k),
+                        Some(k0) if k0 == k => {}
+                        _ => good = false,
+                    },
+                    Err(()) => good = false,
+                }
+                if !good {
+                    break;
+                }
+            }
+            let Some((kd, n)) = kind else { continue };
+            if !good || n == 0 || n > 8 {
+                continue;
+            }
+            let mut tys: Vec<Option<crate::types::TyId>> = vec![None; n];
+            for &a in args {
+                let Some(srcs) = srcs_of(f, a, p, n, 0) else {
+                    good = false;
+                    break;
+                };
+                for k in 0..n {
+                    if let Src::V(x) = srcs[k] {
+                        let t = f.ty(x);
+                        match tys[k] {
+                            None => tys[k] = Some(t),
+                            Some(t0) if t0 == t => {}
+                            _ => good = false,
+                        }
+                    }
+                }
+            }
+            if !good || tys.iter().any(|t| t.is_none()) {
+                continue;
+            }
+            plan.push(Split { b, i, p, kind: kd, tys: tys.into_iter().map(|t| t.unwrap()).collect() });
+        }
+    }
+    if plan.is_empty() {
+        return false;
+    }
+    // The new parameters, after the old ones.
+    let mut qs_of: Vec<Vec<Value>> = vec![];
+    let mut by_block: Vec<Vec<usize>> = vec![vec![]; nb];
+    for (pi, sp) in plan.iter().enumerate() {
+        let mut qs = vec![];
+        for &t in &sp.tys {
+            let idx = f.blocks[sp.b].params.len() as u32;
+            let q = Value(f.values.len() as u32);
+            f.values.push(ValueData { ty: t, def: ValueDef::Param(BlockId(sp.b as u32), idx) });
+            f.blocks[sp.b].params.push(q);
+            qs.push(q);
+        }
+        qs_of.push(qs);
+        by_block[sp.b].push(pi);
+    }
+    // The fields travel on every edge too.
+    for b in 0..nb {
+        let Some(t) = f.blocks[b].term.clone() else { continue };
+        let mut es = edges(&t);
+        let mut touched = false;
+        for e in es.iter_mut() {
+            for &pi in &by_block[e.0.0 as usize] {
+                let sp = &plan[pi];
+                let a = e.1[sp.i];
+                let srcs = srcs_of(f, a, sp.p, sp.tys.len(), 0).expect("checked");
+                for s in srcs {
+                    e.1.push(match s {
+                        Src::V(x) => x,
+                        Src::Q(j) => qs_of[pi][j],
+                    });
+                }
+                touched = true;
+            }
+        }
+        if touched {
+            f.blocks[b].term = Some(with_edges(&t, &es));
+        }
+    }
+    // The old parameters become the rebuilt values.
+    let mut strip: Vec<Vec<usize>> = vec![vec![]; nb];
+    let mut at = vec![0usize; nb];
+    for (pi, sp) in plan.iter().enumerate() {
+        let qs = qs_of[pi].clone();
+        f.values[sp.p.0 as usize].def = ValueDef::Inst(match sp.kind {
+            Kind::Struct(adt) => Inst::Struct(adt, qs),
+            Kind::Tuple => Inst::Tuple(qs),
+        });
+        f.blocks[sp.b].insts.insert(at[sp.b], sp.p);
+        at[sp.b] += 1;
+        strip[sp.b].push(sp.i);
+    }
+    strip_params(f, &strip);
+    true
+}
+
+// ---------------------------------------------------------------------------------- inline
+
+/// Calls between the functions of a program.
+struct CallInfo {
+    /// Callees before callers.
+    order: Vec<usize>,
+    /// In a cycle of calls (or calling itself).
+    recursive: Vec<bool>,
+    /// Call sites, closures and entry points that refer to the function (closures and entry points count twice).
+    sites: Vec<u32>,
+    /// Size, whether it cannot be copied (no terminator, `asm`) and whether it has a loop: known once the function
+    /// is done, which is before anything inlines it.
+    sizes: Vec<usize>,
+    blocked: Vec<bool>,
+    loops: Vec<bool>,
+}
+
+struct Tarjan<'a> {
+    succ: &'a [Vec<usize>],
+    index: Vec<usize>,
+    low: Vec<usize>,
+    on: Vec<bool>,
+    stack: Vec<usize>,
+    next: usize,
+    order: Vec<usize>,
+    recursive: Vec<bool>,
+}
+
+impl Tarjan<'_> {
+    fn strong(&mut self, v: usize) {
+        self.index[v] = self.next;
+        self.low[v] = self.next;
+        self.next += 1;
+        self.stack.push(v);
+        self.on[v] = true;
+        for k in 0..self.succ[v].len() {
+            let w = self.succ[v][k];
+            if self.index[w] == usize::MAX {
+                self.strong(w);
+                self.low[v] = self.low[v].min(self.low[w]);
+            } else if self.on[w] {
+                self.low[v] = self.low[v].min(self.index[w]);
+            }
+        }
+        if self.low[v] == self.index[v] {
+            let mut comp = vec![];
+            loop {
+                let w = self.stack.pop().unwrap();
+                self.on[w] = false;
+                comp.push(w);
+                if w == v {
+                    break;
+                }
+            }
+            let rec = comp.len() > 1 || self.succ[v].contains(&v);
+            for w in comp {
+                self.recursive[w] = rec;
+                self.order.push(w);
+            }
+        }
+    }
+}
+
+impl CallInfo {
+    fn new(prog: &Program) -> CallInfo {
+        let n = prog.funcs.len();
+        let mut succ: Vec<Vec<usize>> = vec![vec![]; n];
+        let mut sites = vec![0u32; n];
+        for (i, f) in prog.funcs.iter().enumerate() {
+            for blk in &f.blocks {
+                for &v in &blk.insts {
+                    match &f.values[v.0 as usize].def {
+                        ValueDef::Inst(Inst::Call(g, _)) => {
+                            succ[i].push(g.0 as usize);
+                            sites[g.0 as usize] += 1;
+                        }
+                        ValueDef::Inst(Inst::Closure(g, _)) => sites[g.0 as usize] += 2,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let roots = prog.main.iter().copied().chain(prog.tests.iter().map(|t| t.1)).chain(prog.props.iter().map(|t| t.1)).chain(prog.comptime.iter().map(|t| t.0));
+        for r in roots {
+            sites[r.0 as usize] += 2;
+        }
+        let mut t = Tarjan { succ: &succ, index: vec![usize::MAX; n], low: vec![0; n], on: vec![false; n], stack: vec![], next: 0, order: vec![], recursive: vec![false; n] };
+        for v in 0..n {
+            if t.index[v] == usize::MAX {
+                t.strong(v);
+            }
+        }
+        CallInfo { order: t.order, recursive: t.recursive, sites, sizes: vec![0; n], blocked: vec![false; n], loops: vec![false; n] }
+    }
+
+    /// Note what inlining needs to know about function `fi`, which is finished.
+    fn record(&mut self, fi: usize, f: &Func) {
+        self.sizes[fi] = size(f);
+        let asm = f.blocks.iter().any(|b| b.insts.iter().any(|v| matches!(f.values[v.0 as usize].def, ValueDef::Inst(Inst::Asm(_)))));
+        self.blocked[fi] = asm || f.blocks.iter().any(|b| b.term.is_none());
+        self.loops[fi] = has_loop(f);
+    }
+}
+
+/// Instructions and blocks (one per terminator).
+fn size(f: &Func) -> usize {
+    f.blocks.iter().map(|b| b.insts.len() + 1).sum()
+}
+
+/// A callee at most this big is inlined at every call site...
+const SMALL: usize = 12;
+/// ...and this big when the call is in a loop.
+const SMALL_LOOP: usize = 40;
+/// Nothing is inlined into a function bigger than this (unless it is `@inline`): such functions are
+/// straight-line code that is run once, and the compiler spends more time on them than on any other.
+const BIG: usize = 1500;
+/// A callee called from one place only is inlined if it is at most this big.
+const SINGLE: usize = 150;
+/// An `@inline` callee is inlined if it is at most this big.
+const FORCED: usize = 2000;
+
+fn eligible(callee: &Func, gi: usize, info: &CallInfo, in_loop: bool) -> bool {
+    if info.recursive[gi] || info.blocked[gi] {
+        return false;
+    }
+    let s = info.sizes[gi];
+    if callee.inline {
+        return s <= FORCED;
+    }
+    // A loop in the middle of the caller costs registers; the call it saves is cheap beside it.
+    if info.loops[gi] {
+        return false;
+    }
+    s <= (if in_loop { SMALL_LOOP } else { SMALL }) || (info.sites[gi] == 1 && s <= SINGLE)
+}
+
+/// The stretches of a block between a `x = field s.i` and a later `set_field s.i = y` (positions strictly
+/// inside count): `s.items.push(g(v))`, `s.asm.emit(b)`. Reference counting turns such a pair into
+/// `take_field`/`put_field`, so that the field is updated in place instead of copied, when everything
+/// in between is straight-line code that only reads `s`; a call there that is replaced by a copy of the
+/// callee's body, with its branches or its own updates, would break that and every update would copy.
+fn update_hulls(f: &Func, b: usize) -> Vec<(usize, usize)> {
+    let insts = &f.blocks[b].insts;
+    let mut first: std::collections::HashMap<(u32, u32), usize> = std::collections::HashMap::new();
+    let mut hull: std::collections::HashMap<(u32, u32), (usize, usize)> = std::collections::HashMap::new();
+    for (pos, v) in insts.iter().enumerate() {
+        match &f.values[v.0 as usize].def {
+            ValueDef::Inst(Inst::Field(s, i)) => {
+                first.entry((s.0, *i)).or_insert(pos);
+            }
+            ValueDef::Inst(Inst::SetField(s, i, _)) => {
+                if let Some(&lo) = first.get(&(s.0, *i)) {
+                    hull.insert((s.0, *i), (lo, pos));
+                }
+            }
+            _ => {}
+        }
+    }
+    hull.into_values().collect()
+}
+
+/// Does the control flow have a cycle: an edge to a block that does not come after its source in reverse postorder?
+fn has_loop(f: &Func) -> bool {
+    let order = f.rpo();
+    let mut pos = vec![usize::MAX; f.blocks.len()];
+    for (i, b) in order.iter().enumerate() {
+        pos[b.0 as usize] = i;
+    }
+    for b in &order {
+        if let Some(t) = &f.blocks[b.0 as usize].term {
+            for s in t.successors() {
+                if pos[s.0 as usize] <= pos[b.0 as usize] {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// The blocks inside a loop: those from the target to the source of an edge that goes back in reverse postorder.
+fn loop_blocks(f: &Func) -> Vec<bool> {
+    let order = f.rpo();
+    let mut pos = vec![usize::MAX; f.blocks.len()];
+    for (i, b) in order.iter().enumerate() {
+        pos[b.0 as usize] = i;
+    }
+    let mut inside = vec![false; f.blocks.len()];
+    for (i, b) in order.iter().enumerate() {
+        if let Some(t) = &f.blocks[b.0 as usize].term {
+            for s in t.successors() {
+                let head = pos[s.0 as usize];
+                if head <= i {
+                    for j in head..=i {
+                        inside[order[j].0 as usize] = true;
+                    }
+                }
+            }
+        }
+    }
+    inside
+}
+
+/// Inline the calls of `f` (function number `me`) to callees that are eligible, while `f` stays within
+/// one and a half times its size (and 40 more).
+fn inline_into(f: &mut Func, me: usize, funcs: &[Func], info: &CallInfo) {
+    let orig = size(f);
+    let cap = orig + orig / 2 + 40;
+    let mut cur = orig;
+    let n0 = f.blocks.len();
+    let in_loop = loop_blocks(f);
+    for b in 0..n0 {
+        let hulls = update_hulls(f, b);
+        let mut k = f.blocks[b].insts.len();
+        while k > 0 {
+            k -= 1;
+            let v = f.blocks[b].insts[k];
+            let ValueDef::Inst(Inst::Call(g, args)) = f.values[v.0 as usize].def.clone() else { continue };
+            let gi = g.0 as usize;
+            if gi == me {
+                continue;
+            }
+            let callee = &funcs[gi];
+            if callee.blocks.is_empty() || args.len() != callee.blocks[0].params.len() {
+                continue;
+            }
+            let s = info.sizes[gi];
+            if !eligible(callee, gi, info, in_loop[b]) || (orig > BIG && !callee.inline) || cur + s + 2 > cap || hulls.iter().any(|h| h.0 < k && k < h.1) {
+                continue;
+            }
+            inline_call(f, b, k, &args, callee);
+            cur += s + 2;
+        }
+    }
+}
+
+/// Replace the call at position `k` of block `b` by a copy of `callee`: the block is split there, the
+/// copy's `return`s jump to the second half, whose first parameter is the call's result.
+fn inline_call(f: &mut Func, b: usize, k: usize, args: &[Value], callee: &Func) {
+    let v = f.blocks[b].insts[k];
+    let tail = f.new_block();
+    let rest = f.blocks[b].insts.split_off(k + 1);
+    f.blocks[b].insts.truncate(k);
+    let term = f.blocks[b].term.take();
+    let ti = tail.0 as usize;
+    f.blocks[ti].insts = rest;
+    f.blocks[ti].term = term;
+    f.blocks[ti].params = vec![v];
+    f.values[v.0 as usize].def = ValueDef::Param(tail, 0);
+    let base = f.blocks.len() as u32;
+    for _ in 0..callee.blocks.len() {
+        f.new_block();
+    }
+    let mut map = vec![u32::MAX; callee.values.len()];
+    for (i, p) in callee.blocks[0].params.iter().enumerate() {
+        map[p.0 as usize] = args[i].0;
+    }
+    // New values first (an operand may be defined in a block that comes later), then their operands.
+    for (cb, blk) in callee.blocks.iter().enumerate() {
+        let nb = base as usize + cb;
+        if cb != 0 {
+            for (i, p) in blk.params.iter().enumerate() {
+                let nv = Value(f.values.len() as u32);
+                f.values.push(ValueData { ty: callee.values[p.0 as usize].ty, def: ValueDef::Param(BlockId(nb as u32), i as u32) });
+                f.blocks[nb].params.push(nv);
+                map[p.0 as usize] = nv.0;
+            }
+        }
+        for &iv in &blk.insts {
+            let nv = Value(f.values.len() as u32);
+            f.values.push(ValueData { ty: callee.values[iv.0 as usize].ty, def: callee.values[iv.0 as usize].def.clone() });
+            f.blocks[nb].insts.push(nv);
+            map[iv.0 as usize] = nv.0;
+        }
+    }
+    let r = |x: Value| Value(map[x.0 as usize]);
+    let blk_of = |t: BlockId| BlockId(base + t.0);
+    for (cb, blk) in callee.blocks.iter().enumerate() {
+        let nb = base as usize + cb;
+        for i in 0..blk.insts.len() {
+            let nv = f.blocks[nb].insts[i];
+            if let ValueDef::Inst(inst) = f.values[nv.0 as usize].def.clone() {
+                f.values[nv.0 as usize].def = ValueDef::Inst(remap_inst(&inst, &r));
+            }
+        }
+        let new = match blk.term.as_ref().unwrap() {
+            Term::Return(x) => Term::Jump(tail, vec![r(*x)]),
+            Term::Jump(t, a) => Term::Jump(blk_of(*t), a.iter().map(|x| r(*x)).collect()),
+            Term::Branch(c, x, a, y, bb) => Term::Branch(r(*c), blk_of(*x), a.iter().map(|x| r(*x)).collect(), blk_of(*y), bb.iter().map(|x| r(*x)).collect()),
+            Term::Switch(s, cs, d) => Term::Switch(r(*s), cs.iter().map(|(k, t)| (*k, blk_of(*t))).collect(), blk_of(*d)),
+            other => other.clone(),
+        };
+        f.blocks[nb].term = Some(new);
+    }
+    f.blocks[b].term = Some(Term::Jump(BlockId(base), vec![]));
+}
+
+// ---------------------------------------------------------------------------------- vsplit
+
+/// A constant of type `t` to pass where a variant has no such field, if the type has a cheap one.
+fn default_const(cx: &TyCtx, t: crate::types::TyId) -> Option<Const> {
+    match cx.get(t) {
+        Ty::Int(_) => Some(Const::Int(0)),
+        Ty::Float(_) => Some(Const::Float(0.0)),
+        Ty::Bool => Some(Const::Bool(false)),
+        Ty::Char => Some(Const::Char('\0')),
+        Ty::Unit => Some(Const::Unit),
+        Ty::Str => Some(Const::Str(String::new())),
+        _ => None,
+    }
+}
+
+struct VSplit {
+    b: usize,
+    i: usize,
+    p: Value,
+    /// The type of the tag, when it is read.
+    tag: Option<crate::types::TyId>,
+    /// The (variant, field) pairs that are read, with their types.
+    fields: Vec<(u32, u32, crate::types::TyId)>,
+    tag_uses: Vec<Value>,
+    field_uses: Vec<(Value, u32, u32)>,
+}
+
+/// A block parameter that holds an enum value built right before every jump to the block, and that is
+/// only asked for its variant and the fields of variants (`match`), becomes a parameter for the variant
+/// index and one for each field that is read. A variant without such a field passes a constant.
+fn vsplit(f: &mut Func, cx: &TyCtx) -> bool {
+    let nv = f.values.len();
+    let nb = f.blocks.len();
+    let mut esc = vec![false; nv];
+    let mut tag_uses: Vec<Vec<Value>> = vec![vec![]; nv];
+    let mut field_uses: Vec<Vec<(Value, u32, u32)>> = vec![vec![]; nv];
+    for blk in &f.blocks {
+        for &v in &blk.insts {
+            match &f.values[v.0 as usize].def {
+                ValueDef::Inst(Inst::Tag(a)) => tag_uses[a.0 as usize].push(v),
+                ValueDef::Inst(Inst::VariantField(a, vi, fi)) => field_uses[a.0 as usize].push((v, *vi, *fi)),
+                ValueDef::Inst(other) => {
+                    for u in other.uses() {
+                        esc[u.0 as usize] = true;
+                    }
+                }
+                ValueDef::Param(..) => {}
+            }
+        }
+        if let Some(t) = &blk.term {
+            match t {
+                Term::Branch(c, ..) => esc[c.0 as usize] = true,
+                Term::Switch(s, ..) => esc[s.0 as usize] = true,
+                Term::Return(r) => esc[r.0 as usize] = true,
+                _ => {}
+            }
+            for (target, args) in edges(t) {
+                for (j, a) in args.iter().enumerate() {
+                    if f.blocks[target.0 as usize].params.get(j) != Some(a) {
+                        esc[a.0 as usize] = true;
+                    }
+                }
+            }
+        }
+    }
+    let mut incoming: Vec<Vec<Vec<Value>>> = f.blocks.iter().map(|b| vec![vec![]; b.params.len()]).collect();
+    for blk in &f.blocks {
+        if let Some(t) = &blk.term {
+            for (target, args) in edges(t) {
+                for (i, a) in args.iter().enumerate() {
+                    incoming[target.0 as usize][i].push(*a);
+                }
+            }
+        }
+    }
+    let mut plan: Vec<VSplit> = vec![];
+    for b in 1..nb {
+        for i in 0..f.blocks[b].params.len() {
+            let p = f.blocks[b].params[i];
+            let pu = p.0 as usize;
+            if esc[pu] || (tag_uses[pu].is_empty() && field_uses[pu].is_empty()) {
+                continue;
+            }
+            let mut adt = None;
+            let mut good = true;
+            let mut built: Vec<(u32, Vec<Value>)> = vec![];
+            for &a in &incoming[b][i] {
+                if a == p {
+                    continue;
+                }
+                match &f.values[a.0 as usize].def {
+                    ValueDef::Inst(Inst::Variant(d, vj, xs)) if adt.is_none() || adt == Some(*d) => {
+                        adt = Some(*d);
+                        built.push((*vj, xs.clone()));
+                    }
+                    _ => good = false,
+                }
+            }
+            if !good || built.is_empty() {
+                continue;
+            }
+            let mut fields: Vec<(u32, u32, crate::types::TyId)> = vec![];
+            for &(v, vi, fi) in &field_uses[pu] {
+                if !fields.iter().any(|(a, b2, _)| *a == vi && *b2 == fi) {
+                    fields.push((vi, fi, f.ty(v)));
+                }
+            }
+            let tag = tag_uses[pu].first().map(|v| f.ty(*v));
+            if fields.len() + usize::from(tag.is_some()) > 6 {
+                continue;
+            }
+            // Every variant that does not have a field that is read needs a constant for it.
+            for (vj, xs) in &built {
+                for &(vi, fi, t) in &fields {
+                    if vi == *vj {
+                        if xs.get(fi as usize).map(|x| f.ty(*x)) != Some(t) {
+                            good = false;
+                        }
+                    } else if default_const(cx, t).is_none() {
+                        good = false;
+                    }
+                }
+            }
+            if !good {
+                continue;
+            }
+            plan.push(VSplit { b, i, p, tag, fields, tag_uses: tag_uses[pu].clone(), field_uses: field_uses[pu].clone() });
+        }
+    }
+    if plan.is_empty() {
+        return false;
+    }
+    // The new parameters, after the old ones: the tag, then the fields.
+    let mut qs_of: Vec<Vec<Value>> = vec![];
+    let mut by_block: Vec<Vec<usize>> = vec![vec![]; nb];
+    for (pi, sp) in plan.iter().enumerate() {
+        let tys: Vec<crate::types::TyId> = sp.tag.iter().copied().chain(sp.fields.iter().map(|x| x.2)).collect();
+        let mut qs = vec![];
+        for t in tys {
+            let idx = f.blocks[sp.b].params.len() as u32;
+            let q = Value(f.values.len() as u32);
+            f.values.push(ValueData { ty: t, def: ValueDef::Param(BlockId(sp.b as u32), idx) });
+            f.blocks[sp.b].params.push(q);
+            qs.push(q);
+        }
+        qs_of.push(qs);
+        by_block[sp.b].push(pi);
+    }
+    // They travel on every edge: constants for the tag and for the fields of other variants.
+    for b in 0..nb {
+        let Some(t) = f.blocks[b].term.clone() else { continue };
+        let mut es = edges(&t);
+        let mut touched = false;
+        for e in es.iter_mut() {
+            for &pi in &by_block[e.0.0 as usize] {
+                let sp = &plan[pi];
+                let a = e.1[sp.i];
+                let qs = &qs_of[pi];
+                let mut extra: Vec<Value> = vec![];
+                let (vj, xs) = if a == sp.p {
+                    (None, vec![])
+                } else {
+                    let ValueDef::Inst(Inst::Variant(_, vj, xs)) = f.values[a.0 as usize].def.clone() else { unreachable!() };
+                    (Some(vj), xs)
+                };
+                let mut k = 0;
+                if let Some(t) = sp.tag {
+                    extra.push(match vj {
+                        None => qs[0],
+                        Some(vj) => f.push(BlockId(b as u32), Inst::Const(Const::Int(vj as i128)), t),
+                    });
+                    k = 1;
+                }
+                for (n, &(vi, fi, t)) in sp.fields.iter().enumerate() {
+                    extra.push(match vj {
+                        None => qs[k + n],
+                        Some(vj) if vj == vi => xs[fi as usize],
+                        Some(_) => f.push(BlockId(b as u32), Inst::Const(default_const(cx, t).expect("checked")), t),
+                    });
+                }
+                e.1.extend(extra);
+                touched = true;
+            }
+        }
+        if touched {
+            f.blocks[b].term = Some(with_edges(&t, &es));
+        }
+    }
+    // The uses of the old parameters read the new ones; the old ones go.
+    let mut rep = identity(f);
+    let mut strip: Vec<Vec<usize>> = vec![vec![]; nb];
+    for (pi, sp) in plan.iter().enumerate() {
+        let qs = &qs_of[pi];
+        let k = usize::from(sp.tag.is_some());
+        for &v in &sp.tag_uses {
+            rep[v.0 as usize] = qs[0].0;
+        }
+        for &(v, vi, fi) in &sp.field_uses {
+            let n = sp.fields.iter().position(|(a, b2, _)| *a == vi && *b2 == fi).unwrap();
+            rep[v.0 as usize] = qs[k + n].0;
+        }
+        strip[sp.b].push(sp.i);
+    }
+    apply(f, &rep);
+    strip_params(f, &strip);
+    true
 }

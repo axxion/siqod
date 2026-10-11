@@ -50,7 +50,7 @@ fn interpret(text: &str, passes: u32) -> Option<(String, Option<String>)> {
     })
 }
 
-const SINGLE: [(&str, u32); 5] = [("fold", opt::FOLD), ("params", opt::PARAMS), ("branch", opt::BRANCH), ("cfg", opt::CFG), ("dce", opt::DCE)];
+const SINGLE: [(&str, u32); 7] = [("fold", opt::FOLD), ("params", opt::PARAMS), ("branch", opt::BRANCH), ("cfg", opt::CFG), ("dce", opt::DCE), ("sroa", opt::SROA), ("inline", opt::INLINE)];
 
 #[test]
 fn the_interpreter_sees_no_difference() {
@@ -274,8 +274,70 @@ fn the_optimizer_converges_and_the_result_verifies() {
         opt::run(&mut prog, &cx, opt::ALL);
         let first = prog.print(&cx);
         assert!(prog.verify().is_empty(), "{}: {:?}", path.display(), prog.verify());
-        opt::run(&mut prog, &cx, opt::ALL);
+        // (A second run with inlining may inline more: callees have become smaller.)
+        opt::run(&mut prog, &cx, opt::ALL & !opt::INLINE);
         assert_eq!(first, prog.print(&cx), "{}: a second run changes the program", path.display());
         let _ = once;
     }
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Inlining and scalar replacement.
+
+#[test]
+fn small_callees_are_inlined_but_recursive_ones_are_not() {
+    let src = "fn inc(x: Int) -> Int {\n    x + 1\n}\nfn fact(n: Int) -> Int {\n    if n <= 1 { 1 } else { n * fact(n - 1) }\n}\npub fn main() -> Int {\n    inc(inc(fact(3)))\n}\n";
+    let plain = func(&sir(src, opt::ALL & !opt::INLINE), "main");
+    assert!(plain.contains("call inc") && plain.contains("call fact"), "{plain}");
+    let text = func(&sir(src, opt::ALL), "main");
+    assert!(!text.contains("call inc") && text.contains("call fact"), "{text}");
+}
+
+#[test]
+fn the_inline_attribute_inlines_bigger_functions() {
+    let body = "    if v < lo {\n        lo\n    } else if v > hi {\n        hi\n    } else if v == 50 {\n        v + 1\n    } else {\n        v + 2\n    }\n}\n";
+    let main = "pub fn main() -> Int {\n    clamp(-5, 0, 100) + clamp(500, 0, 100)\n}\n";
+    let plain = format!("fn clamp(v: Int, lo: Int, hi: Int) -> Int {{\n{body}{main}");
+    let marked = format!("@inline\nfn clamp(v: Int, lo: Int, hi: Int) -> Int {{\n{body}{main}");
+    assert!(func(&sir(&plain, opt::ALL), "main").contains("call clamp"));
+    let text = func(&sir(&marked, opt::ALL), "main");
+    assert!(!text.contains("call clamp"), "{text}");
+}
+
+#[test]
+fn a_trap_in_an_inlined_callee_is_the_same_trap() {
+    let src = "fn half(x: Int) -> Int {\n    10 / x\n}\nfn twice(x: Int) -> Int {\n    half(x) + half(x + 1)\n}\npub fn main() -> Int {\n    var k = 0\n    k -= 1\n    twice(k)\n}\n";
+    for passes in [0, opt::ALL & !opt::INLINE, opt::ALL] {
+        let (_, trap) = interpret(src, passes).expect("runs");
+        assert_eq!(trap.as_deref(), Some("division by zero"), "passes {passes}");
+    }
+}
+
+#[test]
+fn a_struct_that_goes_around_a_loop_is_not_allocated() {
+    let src = "struct P {\n    x: Int\n    y: Int\n}\nfn step(p: P) -> P {\n    P { x: p.x + p.y, y: p.y + 1 }\n}\npub fn main() -> Int {\n    var p = P { x: 0, y: 1 }\n    for _i in 0..1000 {\n        p = step(p)\n    }\n    p.x\n}\n";
+    let without = func(&sir(src, opt::ALL & !opt::SROA), "main");
+    assert!(without.contains("struct P"), "{without}");
+    let text = func(&sir(src, opt::ALL), "main");
+    assert!(!text.contains("struct P") && !text.contains("field"), "{text}");
+    assert_eq!(interpret(src, opt::ALL), interpret(src, 0));
+}
+
+#[test]
+fn an_option_that_is_built_and_matched_is_not_allocated() {
+    let src = "fn find(xs: List[Int], k: Int) -> Opt[Int] {\n    if k >= 0 and k < xs.len() { some(xs[k]) } else { none }\n}\npub fn main() -> Int {\n    let xs = [4, 5, 6]\n    match find(xs, 1) {\n        some(v) => v\n        none => 0\n    }\n}\n";
+    let without = func(&sir(src, opt::ALL & !opt::SROA), "main");
+    assert!(without.contains("variant Opt"), "{without}");
+    let text = func(&sir(src, opt::ALL), "main");
+    assert!(!text.contains("variant"), "{text}");
+    assert_eq!(interpret(src, opt::ALL), interpret(src, 0));
+}
+
+#[test]
+fn a_call_inside_an_in_place_update_is_not_inlined() {
+    // `s.items.push(pick(x))` must keep updating `items` in place: a copy of the callee's branches in the
+    // middle would make the field look shared and copy the list on every call.
+    let src = "struct S {\n    items: List[Int]\n}\nfn pick(x: Int) -> Int {\n    if x > 2 { x } else { 0 - x }\n}\nfn add(mut s: S, x: Int) {\n    s.items.push(pick(x))\n}\npub fn main() -> Int {\n    var s = S { items: [] }\n    add(mut s, 5)\n    s.items.len()\n}\n";
+    let text = func(&sir(src, opt::ALL), "add");
+    assert!(text.contains("call pick") && text.contains("take_field") && text.contains("put_field"), "{text}");
 }

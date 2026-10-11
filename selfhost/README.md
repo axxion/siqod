@@ -13,7 +13,7 @@ on every source file of the repository, and on broken copies of them, the two mu
 | `src/typeck.sq`, `src/exhaust.sq`, `src/consteval.sq` | Done: type inference with exhaustiveness and contracts, same output as `siq typeck`. |
 | `src/effects.sq`, `src/ownership.sq` | Done: same findings as `siq effects` and `siq ownership`. |
 | `src/sir.sq`, `src/lower.sq`, `src/rc.sq` | Done: same SIR as `siq sir --lowered --rc`. |
-| `src/opt.sq` | Done: the SIR optimizer (constant folding, trivial block parameters, branch and CFG simplification, dead code), the same program as `compiler/src/opt.rs` leaves, between `comptime` and reference counting; `build --no-opt`, `--opt=LIST`, dump commands `opt`/`noopt`/`opt=LIST`. |
+| `src/opt.sq` | Done: the SIR optimizer (constant folding, trivial block parameters, branch and CFG simplification, dead code, inlining, scalar replacement of structs, tuples and enums), the same program as `compiler/src/opt.rs` leaves, between `comptime` and reference counting; `build --no-opt`, `--opt=LIST`, dump commands `opt`/`noopt`/`opt=LIST`. |
 | `src/x64.sq` | Done: the machine-code assembler, tested against the byte sequences of the Rust one. |
 | `src/codegen.sq` | Done for Linux: the same machine code as `siq code`, byte for byte, with and without the runtime (heap values, closures, library operations, foreign calls). |
 | `src/runtime.sq` | Done for Linux: the allocator, entry point and shared helpers, byte for byte as `runtime.rs`. |

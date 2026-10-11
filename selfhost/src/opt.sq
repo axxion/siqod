@@ -18,7 +18,9 @@ pub const PARAMS=2
 pub const BRANCH=4
 pub const CFG=8
 pub const DCE=16
-pub const ALL=31
+pub const INLINE=32
+pub const SROA=64
+pub const ALL=127
 const ROUNDS=16
 // Constants are folded only when they are this small, so the arithmetic cannot overflow 64 bits.
 const LIM=2147483648
@@ -37,11 +39,15 @@ mask=mask|BRANCH
 mask=mask|CFG
 }else if name=="dce"{
 mask=mask|DCE
+}else if name=="sroa"{
+mask=mask|SROA
+}else if name=="inline"{
+mask=mask|INLINE
 }else if name=="all"{
 mask=mask|ALL
 }else if name=="none"or name==""{
 }else{
-return err("unknown optimization pass `{name}`; expected fold, params, branch, cfg, dce, all or none")
+return err("unknown optimization pass `{name}`; expected fold, params, branch, cfg, dce, sroa, inline, all or none")
 }
 }
 ok(mask)
@@ -63,17 +69,31 @@ passes=parse_passes(a.byte_slice(6,a.byte_len()))?
 }
 ok(passes)
 }
-pub fn run(funcs:List[sir.Func],cx:tyctx.Cx,passes:Int)->List[sir.Func]{
+/// `roots` are the functions the program starts from (`main`, `comptime` expressions).
+pub fn run(funcs:List[sir.Func],cx:tyctx.Cx,passes:Int,roots:List[Int])->List[sir.Func]{
 if passes==0{
 return funcs
 }
+if passes&INLINE==0{
 var out:List[sir.Func]=[]
 for f0 in funcs{
 var f=f0
 optimize(mut f,cx,passes)
 out.push(f)
 }
-out
+return out
+}
+// Callees before callers: a function is optimized before it is copied anywhere.
+var info=call_info(funcs,roots)
+var cur=funcs
+for fi in info.order{
+var f=cur[fi]
+inline_into(mut f,fi,cur,info)
+optimize(mut f,cx,passes)
+record(mut info,fi,f)
+cur.set(fi,f)
+}
+cur
 }
 pub fn optimize(mut f:sir.Func,cx:tyctx.Cx,passes:Int){
 if passes==0{
@@ -100,6 +120,14 @@ changed=true
 }
 if passes&CFG!=0{
 if cfg(mut f){
+changed=true
+}
+}
+if passes&SROA!=0{
+if sroa(mut f){
+changed=true
+}
+if vsplit(mut f){
 changed=true
 }
 }
@@ -398,6 +426,8 @@ enum Fold{
 FNo
 FConst(sir.Const)
 FCopy(Int)
+// The instruction is replaced by another one.
+FInst(sir.Inst)
 }
 fn simplify(f:sir.Func,rep:List[Int],inst:sir.Inst)->Fold{
 match inst{
@@ -592,6 +622,19 @@ none=>Fold.FNo
 }
 }
 // Parts of a value built right here.
+ISetField(a0,i,y0)=>{
+match inst_of(f,find(rep,a0)){
+some(IStruct(adt,xs))=>{
+var ys:List[Int]=[]
+for x in xs{
+ys.push(find(rep,x))
+}
+ys.set(i,find(rep,y0))
+Fold.FInst(sir.Inst.IStruct(adt,ys))
+}
+_=>Fold.FNo
+}
+}
 ITag(a0)=>{
 match inst_of(f,find(rep,a0)){
 some(IVariant(_,i,_))=>Fold.FConst(sir.Const.KInt(i))
@@ -644,6 +687,10 @@ changed=true
 FCopy(x)=>{
 rep.set(v,find(rep,x))
 copies=true
+changed=true
+}
+FInst(i)=>{
+f.values[v].def=sir.ValueDef.DInst(i)
 changed=true
 }
 }
@@ -1359,4 +1406,946 @@ some(t)=>f.blocks[b].term=some(remap_term(t,map))
 none=>{}
 }
 }
+}
+// ---------------------------------------------------------------------------------- sroa
+@derive(Eq)
+enum Kind{
+KStruct(Int)
+KTuple
+}
+// Where a field of an aggregate that reaches a block parameter comes from: a value, or the same
+// field of the parameter itself (a loop that did not change it).
+enum Src{
+SV(Int)
+SQ(Int)
+}
+enum KindOf{
+KoSelf
+KoKind(Kind,Int)
+KoNo
+}
+// The kind and size of the aggregate `a` if it is built by a constructor, or by `set_field`s on one
+// or on `p` itself.
+fn kind_of(f:sir.Func,a:Int,p:Int,depth:Int)->KindOf{
+if a==p{
+return KindOf.KoSelf
+}
+if depth>8{
+return KindOf.KoNo
+}
+match inst_of(f,a){
+some(IStruct(adt,xs))=>KindOf.KoKind(Kind.KStruct(adt),xs.len())
+some(ITuple(xs))=>KindOf.KoKind(Kind.KTuple,xs.len())
+some(ISetField(s,_,_))=>kind_of(f,s,p,depth+1)
+_=>KindOf.KoNo
+}
+}
+// The `n` fields of `a` (see `kind_of`).
+fn srcs_of(f:sir.Func,a:Int,p:Int,n:Int,depth:Int)->Opt[List[Src]]{
+if a==p{
+var r:List[Src]=[]
+for k in 0..n{
+r.push(Src.SQ(k))
+}
+return some(r)
+}
+if depth>8{
+return none
+}
+match inst_of(f,a){
+some(IStruct(_,xs))=>{
+var r:List[Src]=[]
+for x in xs{
+r.push(Src.SV(x))
+}
+some(r)
+}
+some(ITuple(xs))=>{
+var r:List[Src]=[]
+for x in xs{
+r.push(Src.SV(x))
+}
+some(r)
+}
+some(ISetField(s,i,y))=>{
+match srcs_of(f,s,p,n,depth+1){
+some(r0)=>{
+if i>=n{
+return none
+}
+var r=r0
+r.set(i,Src.SV(y))
+some(r)
+}
+none=>none
+}
+}
+_=>none
+}
+}
+struct Split{
+b:Int
+i:Int
+p:Int
+kind:Kind
+tys:List[types.Ty]
+}
+// A block parameter that holds a struct or tuple built right before every jump to the block, and
+// that is read field by field, becomes one parameter per field. The value itself is rebuilt from
+// the new parameters at the start of the block; when nothing uses it whole, that is removed again.
+fn sroa(mut f:sir.Func)->Bool{
+let nb=f.blocks.len()
+var proj:List[Int]=[]
+for _v in 0..f.values.len(){
+proj.push(0)
+}
+for b in 0..nb{
+for v in f.blocks[b].insts{
+match inst_of(f,v){
+some(IField(a,_))=>proj.set(a,proj[a]+1)
+some(ITupleGet(a,_))=>proj.set(a,proj[a]+1)
+_=>{}
+}
+}
+}
+var incoming:List[List[List[Int]]]=[]
+for b in 0..nb{
+var per:List[List[Int]]=[]
+for _p in f.blocks[b].params{
+per.push([])
+}
+incoming.push(per)
+}
+for b in 0..nb{
+match f.blocks[b].term{
+some(t)=>{
+for e in edges(t){
+for i in 0..e.1.len(){
+incoming[e.0][i].push(e.1[i])
+}
+}
+}
+none=>{}
+}
+}
+var plan:List[Split]=[]
+for b in 1..nb{
+for i in 0..f.blocks[b].params.len(){
+let p=f.blocks[b].params[i]
+if proj[p]==0{
+continue
+}
+let args=incoming[b][i]
+var found:Opt[(Kind,Int)]=none
+var good=true
+for a in args{
+match kind_of(f,a,p,0){
+KoSelf=>{}
+KoKind(k,n)=>{
+match found{
+none=>found=some((k,n))
+some(k0)=>{
+if k0.0!=k or k0.1!=n{
+good=false
+}
+}
+}
+}
+KoNo=>good=false
+}
+if not good{
+break
+}
+}
+let kn=match found{
+some(x)=>x
+none=>continue
+}
+let n=kn.1
+if not good or n==0 or n>8{
+continue
+}
+var tys:List[Opt[types.Ty]]=[]
+for _k in 0..n{
+tys.push(none)
+}
+for a in args{
+match srcs_of(f,a,p,n,0){
+some(srcs)=>{
+for k in 0..n{
+match srcs[k]{
+SV(x)=>{
+let t=f.values[x].ty
+match tys[k]{
+none=>tys.set(k,some(t))
+some(t0)=>{
+if t0!=t{
+good=false
+}
+}
+}
+}
+SQ(_)=>{}
+}
+}
+}
+none=>{
+good=false
+break
+}
+}
+}
+if not good{
+continue
+}
+var known:List[types.Ty]=[]
+for t in tys{
+match t{
+some(x)=>known.push(x)
+none=>good=false
+}
+}
+if not good{
+continue
+}
+plan.push(Split{b:b,i:i,p:p,kind:kn.0,tys:known})
+}
+}
+if plan.is_empty(){
+return false
+}
+// The new parameters, after the old ones.
+var qs_of:List[List[Int]]=[]
+var by_block:List[List[Int]]=[]
+for _b in 0..nb{
+by_block.push([])
+}
+for pi in 0..plan.len(){
+let sp=plan[pi]
+var qs:List[Int]=[]
+for t in sp.tys{
+let idx=f.blocks[sp.b].params.len()
+let q=f.values.len()
+f.values.push(sir.ValueData{ty:t,def:sir.ValueDef.DParam(sp.b,idx)})
+f.blocks[sp.b].params.push(q)
+qs.push(q)
+}
+qs_of.push(qs)
+by_block[sp.b].push(pi)
+}
+// The fields travel on every edge too.
+for b in 0..nb{
+match f.blocks[b].term{
+none=>{}
+some(t)=>{
+var es=edges(t)
+var touched=false
+for k in 0..es.len(){
+var args=es[k].1
+for pi in by_block[es[k].0]{
+let sp=plan[pi]
+let a=es[k].1[sp.i]
+match srcs_of(f,a,sp.p,sp.tys.len(),0){
+some(srcs)=>{
+for s in srcs{
+match s{
+SV(x)=>args.push(x)
+SQ(j)=>args.push(qs_of[pi][j])
+}
+}
+}
+none=>{}
+}
+touched=true
+}
+es.set(k,(es[k].0,args))
+}
+if touched{
+f.blocks[b].term=some(with_edges(t,es))
+}
+}
+}
+}
+// The old parameters become the rebuilt values.
+var strip:List[List[Int]]=[]
+var at:List[Int]=[]
+for _b in 0..nb{
+strip.push([])
+at.push(0)
+}
+for pi in 0..plan.len(){
+let sp=plan[pi]
+let qs=qs_of[pi]
+match sp.kind{
+KStruct(adt)=>f.values[sp.p].def=sir.ValueDef.DInst(sir.Inst.IStruct(adt,qs))
+KTuple=>f.values[sp.p].def=sir.ValueDef.DInst(sir.Inst.ITuple(qs))
+}
+f.blocks[sp.b].insts.insert(at[sp.b],sp.p)
+at.set(sp.b,at[sp.b]+1)
+strip[sp.b].push(sp.i)
+}
+strip_params(mut f,strip)
+true
+}
+// ---------------------------------------------------------------------------------- vsplit
+// A constant of type `t` to pass where a variant has no such field, if the type has a cheap one.
+fn default_const(t:types.Ty)->Opt[sir.Const]{
+match t{
+TInt(_)=>some(sir.Const.KInt(0))
+TFloat(_)=>some(sir.Const.KFloat(0.0))
+TBool=>some(sir.Const.KBool(false))
+TChar=>some(sir.Const.KChar(0))
+TUnit=>some(sir.Const.KUnit)
+TStr=>some(sir.Const.KStr(""))
+_=>none
+}
+}
+struct VSplit{
+b:Int
+i:Int
+p:Int
+// The type of the tag, when it is read.
+tag:Opt[types.Ty]
+// The (variant, field) pairs that are read, with their types.
+fields:List[(Int,Int,types.Ty)]
+tag_uses:List[Int]
+field_uses:List[(Int,Int,Int)]
+}
+// A block parameter that holds an enum value built right before every jump to the block, and that is
+// only asked for its variant and the fields of variants (`match`), becomes a parameter for the variant
+// index and one for each field that is read. A variant without such a field passes a constant.
+fn vsplit(mut f:sir.Func)->Bool{
+let nv=f.values.len()
+let nb=f.blocks.len()
+var esc:List[Bool]=[]
+var tag_uses:List[List[Int]]=[]
+var field_uses:List[List[(Int,Int,Int)]]=[]
+for _v in 0..nv{
+esc.push(false)
+tag_uses.push([])
+field_uses.push([])
+}
+for b in 0..nb{
+for v in f.blocks[b].insts{
+match f.values[v].def{
+DInst(inst)=>{
+match inst{
+ITag(a)=>tag_uses[a].push(v)
+IVariantField(a,vi,fi)=>field_uses[a].push((v,vi,fi))
+other=>{
+for u in sir.inst_uses(other){
+esc.set(u,true)
+}
+}
+}
+}
+DParam(_,_)=>{}
+}
+}
+match f.blocks[b].term{
+some(t)=>{
+match t{
+TBranch(c,_,_,_,_)=>esc.set(c,true)
+TSwitch(s,_,_)=>esc.set(s,true)
+TReturn(r)=>esc.set(r,true)
+_=>{}
+}
+for e in edges(t){
+for j in 0..e.1.len(){
+let a=e.1[j]
+let tp=f.blocks[e.0].params
+if not(j<tp.len()and tp[j]==a){
+esc.set(a,true)
+}
+}
+}
+}
+none=>{}
+}
+}
+var incoming:List[List[List[Int]]]=[]
+for b in 0..nb{
+var per:List[List[Int]]=[]
+for _p in f.blocks[b].params{
+per.push([])
+}
+incoming.push(per)
+}
+for b in 0..nb{
+match f.blocks[b].term{
+some(t)=>{
+for e in edges(t){
+for i in 0..e.1.len(){
+incoming[e.0][i].push(e.1[i])
+}
+}
+}
+none=>{}
+}
+}
+var plan:List[VSplit]=[]
+for b in 1..nb{
+for i in 0..f.blocks[b].params.len(){
+let p=f.blocks[b].params[i]
+if esc[p]or(tag_uses[p].is_empty()and field_uses[p].is_empty()){
+continue
+}
+var adt:Opt[Int]=none
+var good=true
+var built:List[(Int,List[Int])]=[]
+for a in incoming[b][i]{
+if a==p{
+continue
+}
+match inst_of(f,a){
+some(IVariant(d,vj,xs))=>{
+if adt.is_none()or adt==some(d){
+adt=some(d)
+built.push((vj,xs))
+}else{
+good=false
+}
+}
+_=>good=false
+}
+}
+if not good or built.is_empty(){
+continue
+}
+var fields:List[(Int,Int,types.Ty)]=[]
+for fu in field_uses[p]{
+var seen=false
+for x in fields{
+if x.0==fu.1 and x.1==fu.2{
+seen=true
+}
+}
+if not seen{
+fields.push((fu.1,fu.2,f.values[fu.0].ty))
+}
+}
+var tag:Opt[types.Ty]=none
+if not tag_uses[p].is_empty(){
+tag=some(f.values[tag_uses[p][0]].ty)
+}
+if fields.len()+(if tag.is_some(){1}else{0})>6{
+continue
+}
+// Every variant that does not have a field that is read needs a constant for it.
+for bt in built{
+for x in fields{
+if x.0==bt.0{
+if bt.1.len()<=x.1 or f.values[bt.1[x.1]].ty!=x.2{
+good=false
+}
+}else if default_const(x.2).is_none(){
+good=false
+}
+}
+}
+if not good{
+continue
+}
+plan.push(VSplit{b:b,i:i,p:p,tag:tag,fields:fields,tag_uses:tag_uses[p],field_uses:field_uses[p]})
+}
+}
+if plan.is_empty(){
+return false
+}
+// The new parameters, after the old ones: the tag, then the fields.
+var qs_of:List[List[Int]]=[]
+var by_block:List[List[Int]]=[]
+for _b in 0..nb{
+by_block.push([])
+}
+for pi in 0..plan.len(){
+let sp=plan[pi]
+var tys:List[types.Ty]=[]
+match sp.tag{
+some(t)=>tys.push(t)
+none=>{}
+}
+for x in sp.fields{
+tys.push(x.2)
+}
+var qs:List[Int]=[]
+for t in tys{
+let idx=f.blocks[sp.b].params.len()
+let q=f.values.len()
+f.values.push(sir.ValueData{ty:t,def:sir.ValueDef.DParam(sp.b,idx)})
+f.blocks[sp.b].params.push(q)
+qs.push(q)
+}
+qs_of.push(qs)
+by_block[sp.b].push(pi)
+}
+// They travel on every edge: constants for the tag and for the fields of other variants.
+for b in 0..nb{
+match f.blocks[b].term{
+none=>{}
+some(t)=>{
+var es=edges(t)
+var touched=false
+for k in 0..es.len(){
+var args=es[k].1
+for pi in by_block[es[k].0]{
+let sp=plan[pi]
+let a=es[k].1[sp.i]
+let qs=qs_of[pi]
+var vj=-1
+var xs:List[Int]=[]
+if a!=sp.p{
+match inst_of(f,a){
+some(IVariant(_,vj0,xs0))=>{
+vj=vj0
+xs=xs0
+}
+_=>{}
+}
+}
+var kk=0
+match sp.tag{
+some(tt)=>{
+if a==sp.p{
+args.push(qs[0])
+}else{
+args.push(f.push(b,sir.Inst.IConst(sir.Const.KInt(vj)),tt))
+}
+kk=1
+}
+none=>{}
+}
+for n in 0..sp.fields.len(){
+let x=sp.fields[n]
+if a==sp.p{
+args.push(qs[kk+n])
+}else if vj==x.0{
+args.push(xs[x.1])
+}else{
+match default_const(x.2){
+some(c)=>args.push(f.push(b,sir.Inst.IConst(c),x.2))
+none=>{}
+}
+}
+}
+touched=true
+}
+es.set(k,(es[k].0,args))
+}
+if touched{
+f.blocks[b].term=some(with_edges(t,es))
+}
+}
+}
+}
+// The uses of the old parameters read the new ones; the old ones go.
+var rep=identity(f.values.len())
+var strip:List[List[Int]]=[]
+for _b in 0..nb{
+strip.push([])
+}
+for pi in 0..plan.len(){
+let sp=plan[pi]
+let qs=qs_of[pi]
+let kk=if sp.tag.is_some(){1}else{0}
+for v in sp.tag_uses{
+rep.set(v,qs[0])
+}
+for fu in sp.field_uses{
+var n=0
+for m in 0..sp.fields.len(){
+if sp.fields[m].0==fu.1 and sp.fields[m].1==fu.2{
+n=m
+break
+}
+}
+rep.set(fu.0,qs[kk+n])
+}
+strip[sp.b].push(sp.i)
+}
+apply(mut f,rep)
+strip_params(mut f,strip)
+true
+}
+// ---------------------------------------------------------------------------------- inline
+// Calls between the functions of a program.
+struct CallInfo{
+// Callees before callers.
+order:List[Int]
+// In a cycle of calls (or calling itself).
+recursive:List[Bool]
+// Call sites, closures and entry points that refer to the function (closures and entry points count twice).
+sites:List[Int]
+// Size, whether it cannot be copied (no terminator, `asm`) and whether it has a loop: known once the function
+// is done, which is before anything inlines it.
+sizes:List[Int]
+blocked:List[Bool]
+loops:List[Bool]
+}
+struct Tarjan{
+succ:List[List[Int]]
+index:List[Int]
+low:List[Int]
+on:List[Bool]
+stack:List[Int]
+next:Int
+order:List[Int]
+recursive:List[Bool]
+}
+impl Tarjan{
+fn strong(mut self,v:Int){
+self.index.set(v,self.next)
+self.low.set(v,self.next)
+self.next+=1
+self.stack.push(v)
+self.on.set(v,true)
+let nsucc=self.succ[v].len()
+for k in 0..nsucc{
+let w=self.succ[v][k]
+if self.index[w]==-1{
+self.strong(w)
+if self.low[w]<self.low[v]{
+self.low.set(v,self.low[w])
+}
+}else if self.on[w]{
+if self.index[w]<self.low[v]{
+self.low.set(v,self.index[w])
+}
+}
+}
+if self.low[v]==self.index[v]{
+var comp:List[Int]=[]
+loop{
+let w=self.stack.pop().unwrap_or(0)
+self.on.set(w,false)
+comp.push(w)
+if w==v{
+break
+}
+}
+let rec=comp.len()>1 or self.succ[v].contains(v)
+for w in comp{
+self.recursive.set(w,rec)
+self.order.push(w)
+}
+}
+}
+}
+fn call_info(funcs:List[sir.Func],roots:List[Int])->CallInfo{
+let n=funcs.len()
+var succ:List[List[Int]]=[]
+var sites:List[Int]=[]
+for _i in 0..n{
+succ.push([])
+sites.push(0)
+}
+for i in 0..n{
+let f=funcs[i]
+for blk in f.blocks{
+for v in blk.insts{
+match inst_of(f,v){
+some(ICall(g,_))=>{
+succ[i].push(g)
+sites.set(g,sites[g]+1)
+}
+some(IClosure(g,_))=>sites.set(g,sites[g]+2)
+_=>{}
+}
+}
+}
+}
+for r in roots{
+sites.set(r,sites[r]+2)
+}
+var index:List[Int]=[]
+var low:List[Int]=[]
+var on:List[Bool]=[]
+var recursive:List[Bool]=[]
+for _i in 0..n{
+index.push(-1)
+low.push(0)
+on.push(false)
+recursive.push(false)
+}
+var t=Tarjan{succ:succ,index:index,low:low,on:on,stack:[],next:0,order:[],recursive:recursive}
+for v in 0..n{
+if t.index[v]==-1{
+t.strong(v)
+}
+}
+var sizes:List[Int]=[]
+var blocked:List[Bool]=[]
+var loops:List[Bool]=[]
+for _i in 0..n{
+sizes.push(0)
+blocked.push(false)
+loops.push(false)
+}
+CallInfo{order:t.order,recursive:t.recursive,sites:sites,sizes:sizes,blocked:blocked,loops:loops}
+}
+// Note what inlining needs to know about function `fi`, which is finished.
+fn record(mut info:CallInfo,fi:Int,f:sir.Func){
+info.sizes.set(fi,func_size(f))
+var blocked=false
+for blk in f.blocks{
+if blk.term.is_none(){
+blocked=true
+}
+for v in blk.insts{
+match inst_of(f,v){
+some(IAsm(_))=>blocked=true
+_=>{}
+}
+}
+}
+info.blocked.set(fi,blocked)
+info.loops.set(fi,has_loop(f))
+}
+// Instructions and blocks (one per terminator).
+fn func_size(f:sir.Func)->Int{
+var total=0
+for blk in f.blocks{
+total+=blk.insts.len()+1
+}
+total
+}
+// A callee at most this big is inlined at every call site...
+const SMALL=12
+// ...and this big when the call is in a loop.
+const SMALL_LOOP=40
+// Nothing is inlined into a function bigger than this (unless it is `@inline`): such functions are
+// straight-line code that is run once, and the compiler spends more time on them than on any other.
+const BIG=1500
+// A callee called from one place only is inlined if it is at most this big.
+const SINGLE=150
+// An `@inline` callee is inlined if it is at most this big.
+const FORCED=2000
+fn in_hull(hulls:List[(Int,Int)],k:Int)->Bool{
+for h in hulls{
+if h.0<k and k<h.1{
+return true
+}
+}
+false
+}
+// The stretches of a block between a `x = field s.i` and a later `set_field s.i = y` (positions strictly
+// inside count): `s.items.push(g(v))`, `s.asm.emit(b)`. Reference counting turns such a pair into
+// `take_field`/`put_field`, so that the field is updated in place instead of copied, when everything
+// in between is straight-line code that only reads `s`; a call there that is replaced by a copy of the
+// callee's body, with its branches or its own updates, would break that and every update would copy.
+fn update_hulls(f:sir.Func,b:Int)->List[(Int,Int)]{
+let insts=f.blocks[b].insts
+var first:Map[Int,Int]=Map.new()
+var hull:Map[Int,(Int,Int)]=Map.new()
+for pos in 0..insts.len(){
+match inst_of(f,insts[pos]){
+some(IField(s,i))=>{
+let key=s*65536+i
+if not first.contains(key){
+let _p=first.insert(key,pos)
+}
+}
+some(ISetField(s,i,_))=>{
+let key=s*65536+i
+match first.get(key){
+some(lo)=>{
+let _p=hull.insert(key,(lo,pos))
+}
+none=>{}
+}
+}
+_=>{}
+}
+}
+hull.values()
+}
+// Does the control flow have a cycle: an edge to a block that does not come after its source in reverse postorder?
+fn has_loop(f:sir.Func)->Bool{
+let order=f.rpo()
+var pos:List[Int]=[]
+for _b in 0..f.blocks.len(){
+pos.push(-1)
+}
+for i in 0..order.len(){
+pos.set(order[i],i)
+}
+for b in order{
+match f.blocks[b].term{
+some(t)=>{
+for s in sir.term_successors(t){
+if pos[s]<=pos[b]{
+return true
+}
+}
+}
+none=>{}
+}
+}
+false
+}
+fn eligible(callee:sir.Func,gi:Int,info:CallInfo,in_loop:Bool)->Bool{
+if info.recursive[gi]or info.blocked[gi]{
+return false
+}
+let s=info.sizes[gi]
+if callee.inline{
+return s<=FORCED
+}
+// A loop in the middle of the caller costs registers; the call it saves is cheap beside it.
+if info.loops[gi]{
+return false
+}
+s<=(if in_loop{SMALL_LOOP}else{SMALL})or(info.sites[gi]==1 and s<=SINGLE)
+}
+// The blocks inside a loop: those from the target to the source of an edge that goes back in reverse postorder.
+fn loop_blocks(f:sir.Func)->List[Bool]{
+let order=f.rpo()
+var pos:List[Int]=[]
+var inside:List[Bool]=[]
+for _b in 0..f.blocks.len(){
+pos.push(-1)
+inside.push(false)
+}
+for i in 0..order.len(){
+pos.set(order[i],i)
+}
+for i in 0..order.len(){
+match f.blocks[order[i]].term{
+some(t)=>{
+for s in sir.term_successors(t){
+let head=pos[s]
+if head<=i{
+for j in head..i+1{
+inside.set(order[j],true)
+}
+}
+}
+}
+none=>{}
+}
+}
+inside
+}
+// Inline the calls of `f` (function number `me`) to callees that are eligible, while `f` stays within
+// one and a half times its size (and 40 more).
+fn inline_into(mut f:sir.Func,me:Int,funcs:List[sir.Func],info:CallInfo){
+let orig=func_size(f)
+let cap=orig+orig/2+40
+var cur=orig
+let n0=f.blocks.len()
+let in_loop=loop_blocks(f)
+for b in 0..n0{
+let hulls=update_hulls(f,b)
+var k=f.blocks[b].insts.len()
+while k>0{
+k-=1
+let v=f.blocks[b].insts[k]
+match inst_of(f,v){
+some(ICall(gi,args))=>{
+if gi==me{
+continue
+}
+let callee=funcs[gi]
+if callee.blocks.is_empty()or args.len()!=callee.blocks[0].params.len(){
+continue
+}
+let s=info.sizes[gi]
+if not eligible(callee,gi,info,in_loop[b])or(orig>BIG and not callee.inline)or cur+s+2>cap or in_hull(hulls,k){
+continue
+}
+inline_call(mut f,b,k,args,callee)
+cur+=s+2
+}
+_=>{}
+}
+}
+}
+}
+// Replace the call at position `k` of block `b` by a copy of `callee`: the block is split there, the
+// copy's `return`s jump to the second half, whose first parameter is the call's result.
+fn inline_call(mut f:sir.Func,b:Int,k:Int,args:List[Int],callee:sir.Func){
+let v=f.blocks[b].insts[k]
+let tail=f.new_block()
+var rest:List[Int]=[]
+var head:List[Int]=[]
+let old=f.blocks[b].insts
+for i in 0..old.len(){
+if i<k{
+head.push(old[i])
+}else if i>k{
+rest.push(old[i])
+}
+}
+f.blocks[b].insts=head
+let term=f.blocks[b].term
+f.blocks[b].term=none
+f.blocks[tail].insts=rest
+f.blocks[tail].term=term
+f.blocks[tail].params=[v]
+f.values[v].def=sir.ValueDef.DParam(tail,0)
+let base=f.blocks.len()
+for _c in 0..callee.blocks.len(){
+let _nb=f.new_block()
+}
+var map:List[Int]=[]
+for _v in 0..callee.values.len(){
+map.push(-1)
+}
+let entry_params=callee.blocks[0].params
+for i in 0..entry_params.len(){
+map.set(entry_params[i],args[i])
+}
+// New values first (an operand may be defined in a block that comes later), then their operands.
+for cb in 0..callee.blocks.len(){
+let blk=callee.blocks[cb]
+let nb=base+cb
+if cb!=0{
+for i in 0..blk.params.len(){
+let p=blk.params[i]
+let nv=f.values.len()
+f.values.push(sir.ValueData{ty:callee.values[p].ty,def:sir.ValueDef.DParam(nb,i)})
+f.blocks[nb].params.push(nv)
+map.set(p,nv)
+}
+}
+for iv in blk.insts{
+let nv=f.values.len()
+f.values.push(sir.ValueData{ty:callee.values[iv].ty,def:callee.values[iv].def})
+f.blocks[nb].insts.push(nv)
+map.set(iv,nv)
+}
+}
+for cb in 0..callee.blocks.len(){
+let blk=callee.blocks[cb]
+let nb=base+cb
+for i in 0..blk.insts.len(){
+let nv=f.blocks[nb].insts[i]
+match f.values[nv].def{
+DInst(inst)=>f.values[nv].def=sir.ValueDef.DInst(remap_inst(inst,map))
+DParam(_,_)=>{}
+}
+}
+match blk.term{
+some(t)=>{
+var new=t
+match t{
+TReturn(x)=>new=sir.Term.TJump(tail,[map[x]])
+TJump(tb,a)=>new=sir.Term.TJump(base+tb,remap_list(a,map))
+TBranch(c,x,a,y,bb)=>new=sir.Term.TBranch(map[c],base+x,remap_list(a,map),base+y,remap_list(bb,map))
+TSwitch(s,cs,d)=>{
+var out:List[(Int,Int)]=[]
+for c in cs{
+out.push((c.0,base+c.1))
+}
+new=sir.Term.TSwitch(map[s],out,base+d)
+}
+_=>{}
+}
+f.blocks[nb].term=some(new)
+}
+none=>{}
+}
+}
+let noargs:List[Int]=[]
+f.blocks[b].term=some(sir.Term.TJump(base,noargs))
 }
