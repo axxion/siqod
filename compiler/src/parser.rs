@@ -905,7 +905,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Precedence climbing. Levels: or 1, and 2, not 3, comparison 4 (non-associative),
-    /// | 5, ^ 6, & 7, shifts 8, + - 9, * / % 10.
+    /// | 5, ^ 6, & 7, shifts 8, + - 9, * / % 10; `**` is handled with the prefix operators (binds tighter, right-associative).
     fn binary(&mut self, min: u8) -> Expr {
         let lo = self.span();
         let mut lhs = if min <= 3 && self.at(&Tok::Not) {
@@ -946,7 +946,17 @@ impl<'a> Parser<'a> {
                 self.diags.push(Diag::error("E0106", sp, "use `not` instead of `!`").fix(sp, "not "));
                 UnOp::Not
             }
-            _ => return self.postfix(),
+            _ => {
+                // `**` binds tighter than a prefix operator on its left and is right-associative:
+                // `-2 ** 2` is `-(2 ** 2)`, `2 ** -1` is allowed, `a ** b ** c` is `a ** (b ** c)`.
+                let base = self.postfix();
+                if self.at(&Tok::StarStar) {
+                    self.bump();
+                    let exp = self.unary();
+                    return Expr { span: base.span.to(exp.span), kind: ExprKind::Binary { op: BinOp::Pow, lhs: Box::new(base), rhs: Box::new(exp) } };
+                }
+                return base;
+            }
         };
         self.bump();
         let e = self.unary();
@@ -1395,6 +1405,35 @@ mod tests {
         let mut d = vec![];
         parse(&f, &mut d);
         d.iter().map(|d| d.code).collect()
+    }
+
+    /// The tail expression of `fn f() { <src> }` printed with explicit parentheses.
+    fn shape(src: &str) -> String {
+        fn show(e: &Expr) -> String {
+            match &e.kind {
+                ExprKind::Int(n) => n.to_string(),
+                ExprKind::Ident(n) => n.clone(),
+                ExprKind::Unary { expr, .. } => format!("(-{})", show(expr)),
+                ExprKind::Binary { op, lhs, rhs } => format!("({} {op:?} {})", show(lhs), show(rhs)),
+                _ => "?".into(),
+            }
+        }
+        let m = ok(&format!("fn f() {{
+    {src}
+}}
+"));
+        let ItemKind::Fn(f) = &m.items[0].kind else { panic!() };
+        let StmtKind::Expr(e) = &f.body.as_ref().unwrap().stmts[0].kind else { panic!() };
+        show(e)
+    }
+
+    #[test]
+    fn power_binds_tighter_than_unary_minus_and_nests_to_the_right() {
+        assert_eq!(shape("-2 ** 2"), "(-(2 Pow 2))");
+        assert_eq!(shape("2 ** -1"), "(2 Pow (-1))");
+        assert_eq!(shape("a ** b ** c"), "(a Pow (b Pow c))");
+        assert_eq!(shape("a * b ** 2 + 1"), "((a Mul (b Pow 2)) Add 1)");
+        assert_eq!(shape("a ** 2 ** -b * 3"), "((a Pow (2 Pow (-b))) Mul 3)");
     }
 
     #[test]

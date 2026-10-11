@@ -90,6 +90,7 @@ pub enum Tok {
     Plus,
     Minus,
     Star,
+    StarStar,
     Slash,
     Percent,
     Eq,
@@ -243,6 +244,7 @@ impl Tok {
             Tok::Plus => "+",
             Tok::Minus => "-",
             Tok::Star => "*",
+            Tok::StarStar => "**",
             Tok::Slash => "/",
             Tok::Percent => "%",
             Tok::Eq => "=",
@@ -268,6 +270,7 @@ impl Tok {
             Tok::Plus
                 | Tok::Minus
                 | Tok::Star
+                | Tok::StarStar
                 | Tok::Slash
                 | Tok::Percent
                 | Tok::Amp

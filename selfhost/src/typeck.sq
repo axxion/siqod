@@ -704,12 +704,26 @@ Assign{op,place,value}=>{
 self.check_assignable(place)
 let pt=self.check_expr(place,none)
 self.check_index_store(place)
-let _vt=self.check_expr(value,some(pt))
 let plain=match op{
 Set=>true
 _=>false
 }
-if not plain and not self.is_numeric(pt){
+let seq=not plain and self.is_seq(pt)
+let is_mul=match op{
+Mul=>true
+_=>false
+}
+let is_add=match op{
+Add=>true
+_=>false
+}
+// `s += t`, `xs += ys` join; `s *= n`, `xs *= n` repeat.
+var hint=pt
+if seq and is_mul{
+hint=types.Ty.TInt(types.IntTy.I64)
+}
+let _vt=self.check_expr(value,some(hint))
+if not plain and not(seq and(is_add or is_mul))and not self.is_numeric(pt){
 let sh=self.show(pt)
 self.err("E0401",place.span.lo,place.span.hi,"compound assignment needs a numeric type, found `{sh}`")
 }
@@ -1487,6 +1501,7 @@ Sub=>return self.arith(e,"Sub",op,lhs,rhs,expected)
 Mul=>return self.arith(e,"Mul",op,lhs,rhs,expected)
 Div=>return self.arith(e,"Div",op,lhs,rhs,expected)
 Rem=>return self.arith(e,"Rem",op,lhs,rhs,expected)
+Pow=>return self.pow(e,lhs,rhs,expected)
 BitAnd=>{}
 BitOr=>{}
 BitXor=>{}
@@ -1522,9 +1537,104 @@ let _t=self.check_expr(rhs,some(lt))
 self.oblige(lt,tr,e.span)
 types.Ty.TBool
 }
-fn arith(mut self,e:ast.Expr,tr:Str,op:ast.BinOp,lhs:ast.Expr,rhs:ast.Expr,expected:Opt[types.Ty])->types.Ty{
+fn is_seq(self,t:types.Ty)->Bool{
+match self.shallow(t){
+TStr=>true
+TBuiltin(b,_)=>b==types.BuiltinTy.List
+_=>false
+}
+}
+fn pow(mut self,e:ast.Expr,lhs:ast.Expr,rhs:ast.Expr,expected:Opt[types.Ty])->types.Ty{
 let lt=self.check_expr(lhs,expected)
+let st=self.shallow(lt)
+var good=false
+match st{
+TVar(v)=>{
+let target=if self.kinds[v]==2{types.Ty.TFloat(types.FloatTy.F64)}else{types.Ty.TInt(types.IntTy.I64)}
+let _u=self.unify(lt,target)
+good=true
+}
+TInt(k)=>good=k==types.IntTy.I64
+TFloat(k)=>good=k==types.FloatTy.F64
+TError=>good=true
+TNever=>good=true
+_=>{}
+}
+if not good{
+let sh=self.show(lt)
+var d=diag.error("E0401",e.span.lo,e.span.hi,"`**` needs an `Int` or `Float` base, found `{sh}`")
+d.note("convert first: `x.to[Int]()`; other number types have no power operator")
+self.cx.findings.push(d)
+}
+let _t=self.check_expr(rhs,some(types.Ty.TInt(types.IntTy.I64)))
+lt
+}
+fn arith(mut self,e:ast.Expr,tr:Str,op:ast.BinOp,lhs:ast.Expr,rhs:ast.Expr,expected:Opt[types.Ty])->types.Ty{
+let mul=tr=="Mul"
+// `n * [x]` and `n * "ab"`: the expected type of the whole is not the type of the left operand.
+var seq_expected=false
+match expected{
+some(x)=>{
+let sx=self.shallow(x)
+seq_expected=self.is_seq(sx)
+match sx{
+TVar(v)=>{
+if self.kinds[v]==0{
+seq_expected=true
+}
+}
+_=>{}
+}
+}
+none=>{}
+}
+var lt=types.Ty.TError
+if mul and seq_expected{
+lt=self.check_expr(lhs,none)
+}else{
+lt=self.check_expr(lhs,expected)
+}
+let slt=self.shallow(lt)
+if self.is_seq(slt)and(tr=="Add"or mul){
+if mul{
+let _t=self.check_expr(rhs,some(types.Ty.TInt(types.IntTy.I64)))
+}else{
+match slt{
+TStr=>{
+let rt=self.check_expr(rhs,none)
+if not self.unify(types.Ty.TStr,rt){
+let s=self.show(rt)
+var d=diag.error("E0401",e.span.lo,e.span.hi,"`+` joins two strings, found `Str` and `{s}`")
+d.note("put other values into the text with interpolation: \"text\{value\}\"")
+self.cx.findings.push(d)
+}
+}
+_=>{
 let _t=self.check_expr(rhs,some(lt))
+}
+}
+}
+return lt
+}
+var numeric_mul=false
+if mul{
+match slt{
+TInt(_)=>numeric_mul=true
+TVar(_)=>numeric_mul=true
+_=>{}
+}
+}
+if numeric_mul{
+let rt=self.check_expr(rhs,none)
+let srt=self.shallow(rt)
+if self.is_seq(srt){
+self.expect(lhs,types.Ty.TInt(types.IntTy.I64),lt)
+return rt
+}
+self.expect(rhs,lt,rt)
+}else{
+let _t=self.check_expr(rhs,some(lt))
+}
 let st=self.shallow(lt)
 match st{
 TInt(_)=>{}
@@ -1532,18 +1642,6 @@ TFloat(_)=>{}
 TVar(_)=>{}
 TError=>{}
 TNever=>{}
-TStr=>{
-if tr=="Add"{
-let a=src_text(lhs)
-let b=src_text(rhs)
-var d=diag.error("E0401",e.span.lo,e.span.hi,"strings are not added with `+`")
-d.fix(e.span.lo,e.span.hi,"\"\{{a}\}\{{b}\}\"")
-d.note("strings are combined with interpolation: \"\{a\}\{b\}\"")
-self.cx.findings.push(d)
-}else{
-self.arith_impl(e,tr,lt,op_text(op))
-}
-}
 _=>self.arith_impl(e,tr,lt,op_text(op))
 }
 lt
@@ -3642,6 +3740,7 @@ Sub=>"-"
 Mul=>"*"
 Div=>"/"
 Rem=>"%"
+Pow=>"**"
 _=>"?"
 }
 }
@@ -3687,6 +3786,7 @@ Sub=>"-"
 Mul=>"*"
 Div=>"/"
 Rem=>"%"
+Pow=>"**"
 }
 "{expr_text(lhs)} {o} {expr_text(rhs)}"
 }

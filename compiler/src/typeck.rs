@@ -656,6 +656,12 @@ impl<'a> Checker<'a> {
         self.cx.adt(id).generics.iter().cloned().zip(args.iter().copied()).collect()
     }
 
+    /// `Str` or a list: the types `+` joins and `*` repeats.
+    fn is_seq(&mut self, t: TyId) -> bool {
+        let t = self.shallow(t);
+        matches!(self.cx.get(t), Ty::Str | Ty::Builtin(Builtin::List, _))
+    }
+
     fn is_numeric(&mut self, t: TyId) -> bool {
         let t = self.shallow(t);
         match self.cx.get(t) {
@@ -917,8 +923,11 @@ impl<'a> Checker<'a> {
                 self.check_assignable(place);
                 let pt = self.check_expr(place, None);
                 self.check_index_store(place);
-                let vt = self.check_expr(value, Some(pt));
-                if *op != AssignOp::Set && !self.is_numeric(pt) {
+                let seq = *op != AssignOp::Set && self.is_seq(pt);
+                // `s += t`, `xs += ys` join; `s *= n`, `xs *= n` repeat.
+                let vt = self.check_expr(value, Some(if seq && *op == AssignOp::Mul { self.cx.common.int } else { pt }));
+                if seq && matches!(op, AssignOp::Add | AssignOp::Mul) {
+                } else if *op != AssignOp::Set && !self.is_numeric(pt) {
                     let s = self.show(pt);
                     self.diags.push(Diag::error("E0401", place.span, format!("compound assignment needs a numeric type, found `{s}`")));
                 }
@@ -1486,9 +1495,64 @@ impl<'a> Checker<'a> {
                 self.oblige(lt, tr, e.span);
                 c.bool
             }
-            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
+            BinOp::Pow => {
                 let lt = self.check_expr(lhs, expected);
-                self.check_expr(rhs, Some(lt));
+                let st = self.shallow(lt);
+                match self.cx.get(st).clone() {
+                    Ty::Var(v) => {
+                        let target = if self.kinds[v as usize] == VarKind::FloatLit { c.float } else { c.int };
+                        self.unify(lt, target);
+                    }
+                    Ty::Int(IntTy::I64) | Ty::Float(FloatTy::F64) | Ty::Error | Ty::Never => {}
+                    _ => {
+                        let s = self.show(lt);
+                        self.diags.push(
+                            Diag::error("E0401", e.span, format!("`**` needs an `Int` or `Float` base, found `{s}`"))
+                                .note("convert first: `x.to[Int]()`; other number types have no power operator"),
+                        );
+                    }
+                }
+                self.check_expr(rhs, Some(c.int));
+                lt
+            }
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
+                // `n * [x]` and `n * "ab"`: the expected type of the whole is not the type of the left operand.
+                let seq_expected = expected.is_some_and(|x| {
+                    let x = self.shallow(x);
+                    self.is_seq(x) || matches!(self.cx.get(x), Ty::Var(v) if self.kinds[*v as usize] == VarKind::General)
+                });
+                let lt = self.check_expr(lhs, if op == BinOp::Mul && seq_expected { None } else { expected });
+                let slt = self.shallow(lt);
+                if self.is_seq(slt) && matches!(op, BinOp::Add | BinOp::Mul) {
+                    if op == BinOp::Mul {
+                        // `[x] * n`, `"ab" * n`
+                        self.check_expr(rhs, Some(c.int));
+                    } else if matches!(self.cx.get(slt), Ty::Str) {
+                        let rt = self.check_expr(rhs, None);
+                        if !self.unify(c.str, rt) {
+                            let s = self.show(rt);
+                            self.diags.push(
+                                Diag::error("E0401", e.span, format!("`+` joins two strings, found `Str` and `{s}`"))
+                                    .note("put other values into the text with interpolation: \"text{value}\""),
+                            );
+                        }
+                    } else {
+                        self.check_expr(rhs, Some(lt));
+                    }
+                    return lt;
+                }
+                if op == BinOp::Mul && matches!(self.cx.get(slt), Ty::Int(_) | Ty::Var(_)) {
+                    let rt = self.check_expr(rhs, None);
+                    let srt = self.shallow(rt);
+                    if self.is_seq(srt) {
+                        // `n * [x]`, `n * "ab"`
+                        self.expect(lhs, c.int, lt);
+                        return rt;
+                    }
+                    self.expect(rhs, lt, rt);
+                } else {
+                    self.check_expr(rhs, Some(lt));
+                }
                 let tr = match op {
                     BinOp::Add => "Add",
                     BinOp::Sub => "Sub",
@@ -1499,14 +1563,6 @@ impl<'a> Checker<'a> {
                 let st = self.shallow(lt);
                 match self.cx.get(st).clone() {
                     Ty::Int(_) | Ty::Float(_) | Ty::Var(_) | Ty::Error | Ty::Never => {}
-                    Ty::Str if op == BinOp::Add => {
-                        let (a, b) = (self.src(lhs), self.src(rhs));
-                        self.diags.push(
-                            Diag::error("E0401", e.span, "strings are not added with `+`")
-                                .fix(e.span, format!("\"{{{a}}}{{{b}}}\""))
-                                .note("strings are combined with interpolation: \"{a}{b}\""),
-                        );
-                    }
                     _ => match self.implements(lt, tr) {
                         Some(true) => {}
                         None => self.oblige(lt, tr, e.span),
@@ -2548,6 +2604,7 @@ fn expr_text(e: &Expr) -> String {
                 BinOp::Mul => "*",
                 BinOp::Div => "/",
                 BinOp::Rem => "%",
+                BinOp::Pow => "**",
             };
             format!("{} {o} {}", expr_text(lhs), expr_text(rhs))
         }
@@ -2568,6 +2625,7 @@ fn op_text(op: BinOp) -> &'static str {
         BinOp::Mul => "*",
         BinOp::Div => "/",
         BinOp::Rem => "%",
+        BinOp::Pow => "**",
         _ => "?",
     }
 }
@@ -2766,10 +2824,11 @@ mod tests {
     }
 
     #[test]
-    fn string_concat_suggests_interpolation() {
-        let (d, _, _) = run("fn f(a: Str, b: Str) -> Str {\n    a + b\n}\n");
+    fn strings_join_and_other_values_need_interpolation() {
+        ok("fn f(a: Str, b: Str) -> Str {\n    a + b\n}\n");
+        let (d, _, _) = run("fn f(a: Str, b: Int) -> Str {\n    a + b\n}\n");
         assert_eq!(d[0].code, "E0401");
-        assert_eq!(d[0].fixes[0].with, "\"{a}{b}\"");
+        assert!(d[0].notes.iter().any(|n| n.contains("interpolation")), "{:?}", d[0].notes);
     }
 
     #[test]

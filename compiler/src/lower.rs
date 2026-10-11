@@ -404,6 +404,22 @@ impl<'a> Lowerer<'a> {
         None
     }
 
+    /// Inherent impl (`impl Int { ... }`) providing `method` for `self_ty`.
+    fn find_inherent(&mut self, self_ty: TyId, method: &str) -> Option<(usize, HashMap<String, TyId>)> {
+        let head = self.cx.head(self_ty)?;
+        for (i, im) in self.cx.impls.iter().enumerate() {
+            if im.trait_.is_some() || self.cx.head(im.target) != Some(head) {
+                continue;
+            }
+            if im.methods.iter().any(|m| m.name == method) {
+                let mut map = HashMap::new();
+                match_ty(self.cx, im.target, self_ty, &mut map);
+                return Some((i, map));
+            }
+        }
+        None
+    }
+
     /// Trait (and its supertraits) declaring `method` with a default body, if `self_ty` implements it by impl.
     fn default_body(&self, self_ty: TyId, tr: &str, method: &str) -> Option<String> {
         let def = self.cx.traits.get(tr)?;
@@ -1331,7 +1347,34 @@ impl<'l, 'a> FnLower<'l, 'a> {
         }
     }
 
+    /// Call the library method `method` of the inherent impl for `self_ty` (`Str.repeat`, `List.plus`, ...).
+    fn call_inherent(&mut self, self_ty: TyId, method: &str, args: Vec<Value>, t: TyId) -> Value {
+        let (i, map) = self.l.find_inherent(self_ty, method).unwrap_or_else(|| panic!("std method {method} missing"));
+        let fid = self.l.request(FnRef::Impl(i as u32, method.into()), map);
+        self.emit(Inst::Call(fid, args), t)
+    }
+
     fn arith(&mut self, op: ast::BinOp, a: Value, b: Value, t: TyId) -> Value {
+        // Python-style operators on library types: `Str + Str`, `List + List`, `Str * Int`, `Int * List`, `a ** n`.
+        let (at, bt) = (self.f.ty(a), self.f.ty(b));
+        let kind = |l: &Self, t: TyId| match l.l.cx.get(t) {
+            Ty::Str => 1,
+            Ty::Builtin(Builtin::List, _) => 2,
+            Ty::Int(IntTy::I64) => 3,
+            Ty::Float(FloatTy::F64) => 4,
+            _ => 0,
+        };
+        match (op, kind(self, at), kind(self, bt)) {
+            (ast::BinOp::Add, 1, 1) => return self.emit(Inst::Builtin("concat".into(), vec![a, b]), t),
+            (ast::BinOp::Add, 2, 2) => return self.call_inherent(at, "plus", vec![a, b], t),
+            (ast::BinOp::Mul, 1, 3) => return self.call_inherent(at, "repeat", vec![a, b], t),
+            (ast::BinOp::Mul, 3, 1) => return self.call_inherent(bt, "repeat", vec![b, a], t),
+            (ast::BinOp::Mul, 2, 3) => return self.call_inherent(at, "times", vec![a, b], t),
+            (ast::BinOp::Mul, 3, 2) => return self.call_inherent(bt, "times", vec![b, a], t),
+            (ast::BinOp::Pow, 3, _) => return self.call_inherent(at, "pow", vec![a, b], t),
+            (ast::BinOp::Pow, 4, _) => return self.call_inherent(at, "powi", vec![a, b], t),
+            _ => {}
+        }
         let sop = match op {
             ast::BinOp::Add => sir::BinOp::Add,
             ast::BinOp::Sub => sir::BinOp::Sub,

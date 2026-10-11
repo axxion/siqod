@@ -54,6 +54,7 @@ Unused bindings warn; prefix them with `_` (`let _unused = f()`).
 - No implicit conversions. Convert numbers with `x.to[Float]()`, `n.to[I32]()`: floats truncate toward zero; a value that does not fit panics.
 - Integer literals never become floats: write `2.0`, not `2`, where a `Float` is expected.
 - Arithmetic overflow, division by zero and out-of-bounds indexing panic.
+- As in Python: `a + b` joins two `Str` or two lists (also `s += t`), `s * n` and `n * xs` repeat a `Str` or list (`[0] * n`), `a ** n` is the power (`Int ** Int`, `Float ** Int`; right-associative, binds tighter than a unary minus: `-2 ** 2` is `-4`; a negative `Int` exponent and overflow panic).
 - Floats print in the shortest form that reads back exactly: `0.1`, `1.0`, `1e16`, `1.5e-5`.
 - Strings interpolate with braces: `"total: {a + b}"`. Write `\{` for a literal brace. Strings inside braces need no escaping: `"{xs.join(", ")}"`.
 - `let` binds once; `var` can be reassigned (`=`, `+=`, `-=`, `*=`, `/=`, `%=`).
@@ -335,7 +336,8 @@ cbrt(x)+sum.to[Float]()
 | `x;` | `x` (no semicolons) |
 | `let x = 1` then `let x = 2` | `var x = 1` then `x = 2`, or a new name |
 | `let f: Float = n` with `n: Int` | `let f = n.to[Float]()` |
-| `"a" + "b"` | `"{a}{b}"` |
+| `"n=" + n` with `n: Int` | `"n={n}"` (`+` joins only two `Str`) |
+| `a ** 0.5`, `2.0 ** x` with `x: Float` | `**` takes an `Int` exponent; there is no float power |
 | `xs.push(1)` on a `let` | declare `var xs` |
 | `m[k]` on a `Map` | `m.get(k)` |
 | `x.to_string()`, `s.parse::<Int>()`, `n.digits(2)` | `"{x}"`, `s.int()`, `n.radix(2)` (`digits()` lists the decimal digits) |

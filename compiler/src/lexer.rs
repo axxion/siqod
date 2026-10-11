@@ -443,6 +443,7 @@ impl<'a> Lexer<'a> {
             (b'+', b'=') => (Tok::PlusEq, 2),
             (b'-', b'=') => (Tok::MinusEq, 2),
             (b'*', b'=') => (Tok::StarEq, 2),
+            (b'*', b'*') => (Tok::StarStar, 2),
             (b'/', b'=') => (Tok::SlashEq, 2),
             (b'%', b'=') => (Tok::PercentEq, 2),
             (b'&', b'&') => {

@@ -63,6 +63,7 @@ and or not true false
 ### 2.4 Operators
 ```
 + - * / %          arithmetic (overflow panics, see 3.2)
+**                 power: `Int ** Int` (exponent not negative) and `Float ** Int`
 == != < <= > >=    comparison (cannot be chained)
 and or not         logic
 & | ^ << >> ~      bits
@@ -72,6 +73,8 @@ and or not         logic
 |x| expr           closure
 ```
 Operators dispatch to standard traits (`Add`, `Eq`, `Ord`, `Index`, ...). New operators cannot be defined.
+
+Library types use the operators of Python where they read the same: `Str + Str` and `List[T] + List[T]` join (also `+=`), `Str * n`, `n * Str`, `List[T] * n` and `n * List[T]` repeat (also `*=`), and `a ** n` is the power. They are not trait impls but fixed rules of the checker, lowered to the library functions `Str.repeat`, `List.plus`, `List.times`, `Int.pow` and `Float.powi` (strings join by the `concat` operation interpolation uses), so no backend knows them. `**` binds tighter than a prefix operator on its left and associates to the right: `-2 ** 2` is `-4`, `2 ** 3 ** 2` is `512`, `2 ** -1` parses (and traps: the exponent of an `Int` power must not be negative). `Int ** Int` overflow traps like multiplication. There is no `Float ** Float` (the runtime has no `pow`), no `**=`, and `Str + Int` is an error that points to interpolation (`"n={n}"`).
 
 Writing `&&`, `||`, `!`, `;` or `a < b < c` is an error that carries the correct spelling as a machine-applicable fix.
 

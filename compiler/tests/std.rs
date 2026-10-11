@@ -649,3 +649,58 @@ fn main() {
 }
 ").is_empty());
 }
+
+const OPERATORS: &str = r##"fn main() {
+    var s = "ab"
+    s += "cd"
+    print(s + "!" + "?")
+    print("{2 ** 10} {-2 ** 2} {2 ** 3 ** 2} {2 ** 0} {(-2) ** 3}")
+    print("{2.0 ** -2} {1.5 ** 3} {10 - 2 ** 2 * 3}")
+    let xs = [1, 2] + [3]
+    var ys = [0] * 3
+    ys += [7]
+    let zs = 2 * [1, 2]
+    print("{xs.sum()} {ys.len()} {ys.sum()} {zs.join(",")} {(xs * 0).len()}")
+    var q = "q"
+    q *= 3
+    print("{"ab" * 3} {3 * "x"} {q} {("z" * 0).len()}")
+    var grid = [[0] * 3] * 2
+    grid[0][1] = 5
+    print("{grid[0].sum()} {grid[1].sum()} {grid.len()}")
+    let n = 5
+    let words = ["a"] + ["b", "c"]
+    print("{n ** 2 + n * [1].len()} {words.join("")} {n * 2 + 1}")
+}
+"##;
+const OPERATORS_OUT: &str = "abcd!?\n1024 -4 512 1 -8\n0.25 3.375 -2\n6 4 7 1,2,1,2 0\nababab xxx qqq 0\n5 0 2\n30 abc 11\n";
+
+#[test]
+fn python_operators_on_strings_lists_and_powers() {
+    assert_eq!(interp(OPERATORS).unwrap(), OPERATORS_OUT);
+}
+
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[test]
+fn python_operators_natively() {
+    let out = native(OPERATORS);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(stdout(&out), OPERATORS_OUT);
+}
+
+#[test]
+fn power_traps_and_misuse_of_the_new_operators() {
+    let run = |body: &str| interp(Box::leak(format!("fn main() {{\n    let n = 63\n    let m = -1\n    print({body})\n}}\n").into_boxed_str()));
+    assert!(run("2 ** n").unwrap_err().contains("overflow"));
+    assert!(run("2 ** m").unwrap_err().contains("requires"));
+    assert_eq!(run("0 ** 0").unwrap(), "1\n");
+    assert_eq!(run("(-2) ** 63").unwrap(), "-9223372036854775808\n");
+    // Misuse is reported with a teaching message.
+    assert_eq!(codes("fn f(a: Str, b: Int) -> Str {\n    a + b\n}\n"), vec!["E0401"]);
+    assert_eq!(codes("fn f(a: Str) -> Str {\n    a - a\n}\n"), vec!["E0401"]);
+    assert_eq!(codes("fn f(a: Float, b: Float) -> Float {\n    a ** b\n}\n"), vec!["E0400"]);
+    assert_eq!(codes("fn f(a: I32) -> I32 {\n    a ** 2\n}\n"), vec!["E0401"]);
+    assert_eq!(codes("fn f(a: List[Int], b: List[Str]) -> List[Int] {\n    a + b\n}\n"), vec!["E0400"]);
+    assert_eq!(codes("fn f(a: List[Int], b: List[Int]) -> List[Int] {\n    a * b\n}\n"), vec!["E0400"]);
+    assert_eq!(codes("fn f(a: Str) -> Str {\n    a * 1.5\n}\n"), vec!["E0400"]);
+    assert!(codes("fn f(a: Str, n: Int) -> Str {\n    var t = a + \"x\"\n    t += a\n    t *= n\n    t + a * n\n}\n").is_empty());
+}
