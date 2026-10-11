@@ -469,6 +469,139 @@ start:Int
 stop:Int
 is_float:Bool
 crosses_call:Bool
+hints:List[Hint]
+}
+// A register the allocator prefers for a value, tried in order: the register of an operand that dies at
+// the instruction defining the value, an argument register of the calling convention, or the register
+// of a value (a block parameter and its incoming argument) when it is free.
+enum Hint{
+HReuse(Int)
+HReg(Int)
+HLike(Int)
+}
+fn int_class(t:types.Ty)->Bool{
+match class_of(t){
+some(ClsInt(_))=>true
+_=>false
+}
+}
+// 2: the result may take the register of either operand, 1: of the first one, 0: of neither.
+fn reuse_kind(op:sir.SBin)->Int{
+match op{
+Add=>2
+And=>2
+Or=>2
+Xor=>2
+Sub=>1
+Mul=>1
+_=>0
+}
+}
+// Register preferences per value: operands that die in two-address instructions, argument registers of
+// the calling convention, and block parameters with the arguments that flow into them.
+fn hints(f:sir.Func,order:List[Int])->List[List[Hint]]{
+let nv=f.values.len()
+var reuse:List[List[Hint]]=[]
+var abi:List[List[Hint]]=[]
+var like:List[List[Hint]]=[]
+for _v in 0..nv{
+reuse.push([])
+abi.push([])
+like.push([])
+}
+let params=f.blocks[0].params
+var ptys:List[types.Ty]=[]
+for p in params{
+ptys.push(f.ty(p))
+}
+let pslots=plan(ptys)
+for i in 0..params.len(){
+match pslots[i]{
+some(LocReg(r))=>{
+if int_class(f.ty(params[i])){
+abi[params[i]].push(Hint.HReg(r))
+}
+}
+_=>{}
+}
+}
+for b in order{
+for v in f.blocks[b].insts{
+match f.values[v].def{
+DInst(i)=>{
+match i{
+IBin(op,x,y)=>{
+let k=reuse_kind(op)
+if k>0 and int_class(f.ty(x)){
+reuse[v].push(Hint.HReuse(x))
+if k==2{
+reuse[v].push(Hint.HReuse(y))
+}
+}
+}
+IUn(_,x)=>{
+if int_class(f.ty(x)){
+reuse[v].push(Hint.HReuse(x))
+}
+}
+ICall(_,args)=>{
+var tys:List[types.Ty]=[]
+for a in args{
+tys.push(f.ty(a))
+}
+let slots=plan(tys)
+for k in 0..args.len(){
+match slots[k]{
+some(LocReg(r))=>{
+if int_class(f.ty(args[k])){
+abi[args[k]].push(Hint.HReg(r))
+}
+}
+_=>{}
+}
+}
+}
+_=>{}
+}
+}
+DParam(_,_)=>{}
+}
+}
+var edges:List[(Int,List[Int])]=[]
+match f.blocks[b].term.unwrap_or(sir.Term.TUnreachable){
+TJump(t,a)=>edges.push((t,a))
+TBranch(_,t,ta,e,ea)=>{
+edges.push((t,ta))
+edges.push((e,ea))
+}
+_=>{}
+}
+for ed in edges{
+let ps=f.blocks[ed.0].params
+var n=ps.len()
+if ed.1.len()<n{
+n=ed.1.len()
+}
+for k in 0..n{
+if int_class(f.ty(ps[k])){
+like[ps[k]].push(Hint.HLike(ed.1[k]))
+like[ed.1[k]].push(Hint.HLike(ps[k]))
+}
+}
+}
+}
+var out:List[List[Hint]]=[]
+for v in 0..nv{
+var h=reuse[v]
+for x in abi[v]{
+h.push(x)
+}
+for x in like[v]{
+h.push(x)
+}
+out.push(h)
+}
+out
 }
 fn intervals(cx:tyctx.Cx,f:sir.Func,order:List[Int],elided:List[Bool])->List[Interval]{
 let nv=f.values.len()
@@ -588,6 +721,7 @@ changed=true
 }
 }
 }
+let hs=hints(f,order)
 var keys:List[Int]=[]
 var made:Map[Int,Interval]=Map.new()
 for v in 0..nv{
@@ -619,12 +753,12 @@ if start<c and c<stop{
 crosses=true
 }
 }
-made.insert(v,Interval{value:v,start:start,stop:stop,is_float:is_float_ty(f.values[v].ty),crosses_call:crosses})
+made.insert(v,Interval{value:v,start:start,stop:stop,is_float:is_float_ty(f.values[v].ty),crosses_call:crosses,hints:hs[v]})
 keys.push(start*4294967296+v)
 }
 var out:List[Interval]=[]
 for k in keys.sorted(){
-out.push(made.get(k%4294967296).unwrap_or(Interval{value:0,start:0,stop:0,is_float:false,crosses_call:false}))
+out.push(made.get(k%4294967296).unwrap_or(Interval{value:0,start:0,stop:0,is_float:false,crosses_call:false,hints:[]}))
 }
 out
 }
@@ -746,6 +880,19 @@ _=>{}
 }
 Facts{has_imm:has_imm,imm:imm,elided:elided}
 }
+// Can a value that lives across calls (or not) be in this register?
+fn fits(crosses_call:Bool,r:Int)->Bool{
+not crosses_call or callee_saved().contains(r)
+}
+fn free_index(free:List[Int],r:Int)->Int{
+var k=-1
+for j in 0..free.len(){
+if k<0 and free[j]==r{
+k=j
+}
+}
+k
+}
 struct Alloc{
 loc:List[Loc]
 saved:List[Int]
@@ -784,7 +931,55 @@ kept.push(a)
 }
 active=kept
 var got:Opt[Loc]=none
-if iv.is_float{
+if not iv.is_float{
+for h in iv.hints{
+if got==none{
+match h{
+HReuse(u)=>{
+var k=-1
+for j in 0..active.len(){
+if k<0 and active[j].1==u and active[j].0==iv.start{
+k=j
+}
+}
+if k>=0{
+match active[k].2{
+LocReg(r)=>{
+if fits(iv.crosses_call,r){
+// The operand dies here: its register is the result's.
+let _gone=active.remove(k)
+got=some(Loc.LocReg(r))
+}
+}
+_=>{}
+}
+}
+}
+HReg(r)=>{
+let k=free_index(free_int,r)
+if k>=0 and fits(iv.crosses_call,r){
+let _gone=free_int.remove(k)
+got=some(Loc.LocReg(r))
+}
+}
+HLike(u)=>{
+match loc[u]{
+LocReg(r)=>{
+let k=free_index(free_int,r)
+if k>=0 and fits(iv.crosses_call,r){
+let _gone=free_int.remove(k)
+got=some(Loc.LocReg(r))
+}
+}
+_=>{}
+}
+}
+}
+}
+}
+}
+if got!=none{
+}else if iv.is_float{
 if not iv.crosses_call{
 match free_f.pop(){
 some(x)=>got=some(Loc.LocXmm(x))
@@ -879,6 +1074,11 @@ saved:List[Int]
 blocks:Map[Int,Int]
 order:List[Int]
 frame:Int
+// Blocks that only return one of their parameters (block -> index of that parameter): no code of their
+// own, every jump to them loads the result and returns.
+rets:Map[Int,Int]
+// No frame pointer: nothing lives in the frame (no spills, no `concat` parts, no stack arguments).
+frameless:Bool
 // Integer constants (see `analyze`), values that need no code, and the out-of-line paths emitted
 // after the function.
 has_imm:List[Bool]
@@ -977,7 +1177,30 @@ self.order=f.rpo()
 let facts=analyze(f,self.order)
 self.has_imm=facts.has_imm
 self.imm=facts.imm
-self.elided=facts.elided
+var elided=facts.elided
+var rets:Map[Int,Int]=Map.new()
+for b in self.order{
+let blk=f.blocks[b]
+if b!=0 and blk.insts.is_empty(){
+match blk.term.unwrap_or(sir.Term.TUnreachable){
+TReturn(v)=>{
+var k=-1
+for j in 0..blk.params.len(){
+if k<0 and blk.params[j]==v{
+k=j
+}
+}
+if k>=0{
+rets.insert(b,k)
+elided.set(v,true)
+}
+}
+_=>{}
+}
+}
+}
+self.rets=rets
+self.elided=elided
 let ivs=intervals(self.cx,f,self.order,self.elided)
 let al=allocate(ivs,f.values.len())
 self.loc=al.loc
@@ -1005,16 +1228,51 @@ DParam(_,_)=>{}
 }
 }
 self.concat_base=al.slots
-self.prologue(al.slots+concat_parts)
+var entry_tys:List[types.Ty]=[]
+for p in f.blocks[0].params{
+entry_tys.push(f.ty(p))
 }
-fn prologue(mut self,slots:Int){
+var stack_params=false
+for sl in plan(entry_tys){
+if sl==none{
+stack_params=true
+}
+}
+self.frameless=al.slots+concat_parts==0 and not stack_params
+// A function of plain arithmetic never calls anything, so it needs no aligned stack.
+var simple=true
+for b in self.order{
+for v in f.blocks[b].insts{
+match f.values[v].def{
+DInst(i)=>{
+match i{
+IConst(_)=>{}
+IBin(_,_,_)=>{}
+IUn(_,_)=>{}
+_=>simple=false
+}
+}
+DParam(_,_)=>simple=false
+}
+}
+}
+self.prologue(al.slots+concat_parts,simple)
+}
+fn prologue(mut self,slots:Int,simple:Bool){
+if not self.frameless{
 self.a.push(RBP)
 self.a.mov_rr(x64.Size.B64,RBP,RSP)
+}
 for r in self.saved{
 self.a.push(r)
 }
 var frame=slots*8
-if(self.saved.len()*8+frame)%16!=0{
+// The return address and the saved registers (and the frame pointer) must leave rsp 16-aligned.
+var pushed=self.saved.len()
+if not self.frameless{
+pushed+=1
+}
+if not simple and(pushed*8+frame)%16!=8{
 frame+=8
 }
 if frame>0{
@@ -1051,10 +1309,33 @@ self.a.load(x64.Size.B64,SCRATCH,at)
 self.store(p,SCRATCH)
 }
 }
-let order=self.order
+var order:List[Int]=[]
+for b in self.order{
+if not self.rets.contains(b){
+order.push(b)
+}
+}
+// Targets of back edges start on a 16-byte boundary.
+var headers:List[Int]=[]
+for i in 0..order.len(){
+for s in sir.term_successors(self.f.blocks[order[i]].term.unwrap_or(sir.Term.TUnreachable)){
+var j=-1
+for k in 0..order.len(){
+if j<0 and order[k]==s{
+j=k
+}
+}
+if j>=0 and j<=i and not headers.contains(s){
+headers.push(s)
+}
+}
+}
 for i in 0..order.len(){
 let b=order[i]
 let next=if i+1<order.len(){order[i+1]}else{-1}
+if headers.contains(b){
+self.a.align(16,144)
+}
 self.a.bind(self.blocks.get(b).unwrap_or(0))
 self.block(b,next)
 }
@@ -1082,7 +1363,9 @@ self.a.alu_ri(x64.ALU_ADD,x64.Size.B64,RSP,self.frame)
 for r in self.saved.reversed(){
 self.a.pop(r)
 }
+if not self.frameless{
 self.a.pop(RBP)
+}
 self.a.ret()
 }
 // -------------------------------------------------------- moves
@@ -1271,12 +1554,7 @@ DParam(_,_)=>{}
 }
 }
 match self.f.blocks[b].term.unwrap_or(sir.Term.TUnreachable){
-TJump(t,args)=>{
-self.edge(t,args)
-if t!=next{
-self.a.jmp(self.blocks.get(t).unwrap_or(0))
-}
-}
+TJump(t,args)=>self.go(t,args,next)
 TBranch(c,t,ta,e,ea)=>{
 var cond=x64.CC_NE
 if self.elided[c]{
@@ -1323,8 +1601,29 @@ TTrap(m)=>self.trap(m)
 TUnreachable=>self.trap("entered unreachable code")
 }
 }
+// Take the edge to `t`: the moves, then a jump unless `t` follows. A block that only returns a
+// parameter is not emitted: its edges load the result and return.
+fn go(mut self,t:Int,args:List[Int],next:Int){
+if self.rets.contains(t){
+let v=args[self.rets.get(t).unwrap_or(0)]
+if self.is_float(v){
+self.fload(0,v)
+}else{
+self.into(RAX,v)
+}
+self.epilogue()
+return
+}
+self.edge(t,args)
+if t!=next{
+self.a.jmp(self.blocks.get(t).unwrap_or(0))
+}
+}
 // True when the moves of an edge emit no code.
 fn edge_empty(self,target:Int,args:List[Int])->Bool{
+if self.rets.contains(target){
+return false
+}
 let params=self.f.blocks[target].params
 var n=params.len()
 if args.len()<n{
@@ -1354,26 +1653,16 @@ self.a.jmp(el)
 }
 }else if te{
 self.a.jcc(c,tl)
-self.edge(e,ea)
-if e!=next{
-self.a.jmp(el)
-}
+self.go(e,ea,next)
 }else if ee{
 self.a.jcc(c^1,el)
-self.edge(t,ta)
-if t!=next{
-self.a.jmp(tl)
-}
+self.go(t,ta,next)
 }else{
 let else_l=self.a.new_label()
 self.a.jcc(c^1,else_l)
-self.edge(t,ta)
-self.a.jmp(tl)
+self.go(t,ta,-1)
 self.a.bind(else_l)
-self.edge(e,ea)
-if e!=next{
-self.a.jmp(el)
-}
+self.go(e,ea,next)
 }
 }
 // The register that receives the result of `v`: its own, or rax when it lives in memory.
@@ -1622,6 +1911,12 @@ y=a
 let signed=int_signed(t)
 let wide=types.int_bits(t)==64
 let w=self.dest(v)
+// The result may take the register of the operand that dies here: keep that one in place.
+if commutes and not self.has_imm[y]and self.loc[y]==Loc.LocReg(w)and self.loc[x]!=Loc.LocReg(w){
+let tmp=x
+x=y
+y=tmp
+}
 self.into(w,x)
 let yo=self.operand(y,RCX)
 self.alu(alu,w,yo)
@@ -1677,11 +1972,16 @@ self.store(v,w)
 fn divide(mut self,v:Int,is_div:Bool,x:Int,y:Int,t:types.IntTy){
 let signed=int_signed(t)
 let wide=types.int_bits(t)==64
-// A constant divisor from 2 to i32::MAX: multiply by a magic number (values of the types whose
-// 64-bit form is never above 2^63 - 1: signed ones and narrow unsigned ones).
-if self.has_imm[y]and self.imm[y]>=2 and self.imm[y]<=2147483647 and(signed or not wide){
-self.divide_const(v,not is_div,x,self.imm[y])
+// A constant divisor from 2 to i32::MAX (and, for signed types, from -i32::MAX to -2): multiply by a
+// magic number (values of the types whose 64-bit form is never above 2^63 - 1: signed ones and narrow
+// unsigned ones), or shift when it is a power of two.
+if self.has_imm[y]and self.imm[y]>MIN_INT{
+let d=self.imm[y]
+let mag=if d<0{-d}else{d}
+if mag>=2 and mag<=2147483647 and(d>0 or signed)and(signed or not wide or(d&(d-1))==0){
+self.divide_const(v,not is_div,x,d,signed)
 return
+}
 }
 self.into(RAX,x)
 self.into(RCX,y)
@@ -1749,7 +2049,47 @@ self.store(v,w)
 }
 // `x / d` or `x % d` for a constant `d >= 2`, without `idiv`: the high half of `x * magic`,
 // shifted, plus one for a negative quotient (Hacker's Delight, section 10-4).
-fn divide_const(mut self,v:Int,rem:Bool,x:Int,d:Int){
+fn divide_const(mut self,v:Int,rem:Bool,x:Int,d0:Int,signed:Bool){
+// A negative divisor: the remainder is that of its absolute value, the quotient its negation (which
+// cannot overflow: the dividend's magnitude is halved at least).
+let negate=d0<0 and not rem
+let d=if d0<0{-d0}else{d0}
+if(d&(d-1))==0{
+var k=0
+while(1<<k)<d{
+k+=1
+}
+self.into(RCX,x)
+if not signed{
+// Unsigned: a shift or a mask.
+if rem{
+self.a.alu_ri(x64.ALU_AND,x64.Size.B64,RCX,d-1)
+}else{
+self.a.shift_ri(x64.SH_SHR,x64.Size.B64,RCX,k)
+}
+self.store(v,RCX)
+return
+}
+// Signed: bias a negative dividend by d - 1 so that the shift rounds toward zero.
+self.a.mov_rr(x64.Size.B64,RAX,RCX)
+self.a.shift_ri(x64.SH_SAR,x64.Size.B64,RAX,63)
+self.a.shift_ri(x64.SH_SHR,x64.Size.B64,RAX,64-k)
+if rem{
+self.a.mov_rr(x64.Size.B64,RDX,RCX)
+self.a.alu_rr(x64.ALU_ADD,x64.Size.B64,RDX,RAX)
+self.a.alu_ri(x64.ALU_AND,x64.Size.B64,RDX,d-1)
+self.a.alu_rr(x64.ALU_SUB,x64.Size.B64,RDX,RAX)
+self.store(v,RDX)
+}else{
+self.a.alu_rr(x64.ALU_ADD,x64.Size.B64,RAX,RCX)
+self.a.shift_ri(x64.SH_SAR,x64.Size.B64,RAX,k)
+if negate{
+self.a.unary(x64.UN_NEG,x64.Size.B64,RAX)
+}
+self.store(v,RAX)
+}
+return
+}
 let ms=magic(d)
 self.into(RCX,x)
 self.a.mov_ri(RAX,ms.0)
@@ -1768,6 +2108,9 @@ self.a.imul_rri(x64.Size.B64,RAX,RDX,d)
 self.a.alu_rr(x64.ALU_SUB,x64.Size.B64,RCX,RAX)
 self.store(v,RCX)
 }else{
+if negate{
+self.a.unary(x64.UN_NEG,x64.Size.B64,RDX)
+}
 self.store(v,RDX)
 }
 }
@@ -3361,7 +3704,7 @@ var a=x64.new_asm()
 let hl=runtime.new_helpers(mut a)
 let sy=sys.new_sys(mut a)
 let tk=tasks.new_tasks(mut a)
-var g=Gen{cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],blocks:Map.new(),order:[],frame:0,has_imm:[],imm:[],elided:[],cold:[],use_rt:rt,rt:runtime.Runtime{print:0,trap:0,trap_code:0,alloc:0,free:0},h:hl,funcs:funcs,drops:[],pending_drops:[],thunks:[],pending_thunks:[],unit_variants:[],sy:sy,tk:tk,uses_sys:false,uses_tasks:false,imports:[],libs:libs,target:target,concat_base:0}
+var g=Gen{cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,has_imm:[],imm:[],elided:[],cold:[],use_rt:rt,rt:runtime.Runtime{print:0,trap:0,trap_code:0,alloc:0,free:0},h:hl,funcs:funcs,drops:[],pending_drops:[],thunks:[],pending_thunks:[],unit_variants:[],sy:sy,tk:tk,uses_sys:false,uses_tasks:false,imports:[],libs:libs,target:target,concat_base:0}
 return g
 }
 pub const TARGET_LINUX=0

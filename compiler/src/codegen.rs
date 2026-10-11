@@ -304,6 +304,84 @@ struct Interval {
     end: u32,
     float: bool,
     crosses_call: bool,
+    hints: Vec<Hint>,
+}
+
+/// A register the allocator prefers for a value, tried in order.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hint {
+    /// The register of this operand, when the operand dies at the instruction that defines the value.
+    Reuse(Value),
+    /// This register (an argument register of the calling convention).
+    Reg(Reg),
+    /// The register of this value (a block parameter and its incoming argument), when it is free.
+    Like(Value),
+}
+
+/// Register preferences per value: operands that die in two-address instructions, argument registers of
+/// the calling convention, and block parameters with the arguments that flow into them.
+fn hints(f: &Func, cx: &TyCtx, order: &[BlockId]) -> Vec<Vec<Hint>> {
+    let nv = f.values.len();
+    let int = |v: Value| matches!(class_of(cx, f.ty(v)), Some(Class::Int(_)));
+    let mut reuse: Vec<Vec<Hint>> = vec![vec![]; nv];
+    let mut abi: Vec<Vec<Hint>> = vec![vec![]; nv];
+    let mut like: Vec<Vec<Hint>> = vec![vec![]; nv];
+    let params = &f.block(f.entry()).params;
+    let tys: Vec<TyId> = params.iter().map(|p| f.ty(*p)).collect();
+    for (p, slot) in params.iter().zip(plan(cx, &tys)) {
+        if let Some(Loc::Reg(r)) = slot
+            && int(*p)
+        {
+            abi[p.0 as usize].push(Hint::Reg(r));
+        }
+    }
+    for &b in order {
+        let blk = f.block(b);
+        for &v in &blk.insts {
+            let ValueDef::Inst(i) = &f.values[v.0 as usize].def else { continue };
+            match i {
+                Inst::Bin(op, x, y) if matches!(op, BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor | BinOp::Mul) && int(*x) => {
+                    reuse[v.0 as usize].push(Hint::Reuse(*x));
+                    if matches!(op, BinOp::Add | BinOp::And | BinOp::Or | BinOp::Xor) {
+                        reuse[v.0 as usize].push(Hint::Reuse(*y));
+                    }
+                }
+                Inst::Un(_, x) if int(*x) => reuse[v.0 as usize].push(Hint::Reuse(*x)),
+                Inst::Call(_, args) => {
+                    let tys: Vec<TyId> = args.iter().map(|a| f.ty(*a)).collect();
+                    for (a, slot) in args.iter().zip(plan(cx, &tys)) {
+                        if let Some(Loc::Reg(r)) = slot
+                            && int(*a)
+                        {
+                            abi[a.0 as usize].push(Hint::Reg(r));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let edges: Vec<(BlockId, &Vec<Value>)> = match blk.term.as_ref().unwrap() {
+            Term::Jump(t, a) => vec![(*t, a)],
+            Term::Branch(_, t, ta, e, ea) => vec![(*t, ta), (*e, ea)],
+            _ => vec![],
+        };
+        for (t, args) in edges {
+            for (p, a) in f.block(t).params.iter().zip(args) {
+                if int(*p) {
+                    like[p.0 as usize].push(Hint::Like(*a));
+                    like[a.0 as usize].push(Hint::Like(*p));
+                }
+            }
+        }
+    }
+    (0..nv)
+        .map(|v| {
+            let mut h = std::mem::take(&mut reuse[v]);
+            h.append(&mut abi[v]);
+            h.append(&mut like[v]);
+            h
+        })
+        .collect()
 }
 
 fn intervals(f: &Func, cx: &TyCtx, order: &[BlockId], elided: &[bool]) -> (Vec<Interval>, Vec<u32>) {
@@ -396,6 +474,7 @@ fn intervals(f: &Func, cx: &TyCtx, order: &[BlockId], elided: &[bool]) -> (Vec<I
             }
         }
     }
+    let mut hint = hints(f, cx, order);
     let mut out = vec![];
     for v in 0..nv {
         if def_pos[v] == u32::MAX || elided[v] {
@@ -414,7 +493,7 @@ fn intervals(f: &Func, cx: &TyCtx, order: &[BlockId], elided: &[bool]) -> (Vec<I
         }
         let float = class_of(cx, f.values[v].ty) == Some(Class::Float);
         let crosses_call = calls.iter().any(|&c| start < c && c < end);
-        out.push(Interval { value: Value(v as u32), start, end, float, crosses_call });
+        out.push(Interval { value: Value(v as u32), start, end, float, crosses_call, hints: std::mem::take(&mut hint[v]) });
     }
     out.sort_by_key(|i| (i.start, i.value.0));
     (out, calls)
@@ -501,7 +580,48 @@ fn allocate(ivs: &[Interval], nv: usize) -> (Vec<Loc>, Vec<Reg>, u32) {
                 true
             }
         });
-        let got = if iv.float {
+        let fits = |r: Reg| !iv.crosses_call || CALLEE_SAVED.contains(&r);
+        let mut hinted = None;
+        for h in &iv.hints {
+            if iv.float {
+                break;
+            }
+            match *h {
+                Hint::Reuse(u) => {
+                    if let Some(k) = active.iter().position(|a| a.1 == u && a.0 == iv.start)
+                        && let Loc::Reg(r) = active[k].2
+                        && fits(r)
+                    {
+                        // The operand dies here: its register is the result's.
+                        active.remove(k);
+                        hinted = Some(Loc::Reg(r));
+                        break;
+                    }
+                }
+                Hint::Reg(r) => {
+                    if fits(r)
+                        && let Some(k) = free_int.iter().position(|x| *x == r)
+                    {
+                        free_int.remove(k);
+                        hinted = Some(Loc::Reg(r));
+                        break;
+                    }
+                }
+                Hint::Like(u) => {
+                    if let Loc::Reg(r) = loc[u.0 as usize]
+                        && fits(r)
+                        && let Some(k) = free_int.iter().position(|x| *x == r)
+                    {
+                        free_int.remove(k);
+                        hinted = Some(Loc::Reg(r));
+                        break;
+                    }
+                }
+            }
+        }
+        let got = if hinted.is_some() {
+            hinted
+        } else if iv.float {
             // All xmm registers are caller-saved: floats live across calls go to the stack.
             if iv.crosses_call { None } else { free_f.pop().map(|x| Loc::Xmm(Xmm(x))) }
         } else {
@@ -580,6 +700,11 @@ struct FnGen<'a> {
     /// The integer constant a value holds, and values that need no code (see `analyze`).
     imm: Vec<Option<i64>>,
     elided: Vec<bool>,
+    /// Blocks that only return one of their parameters, with that parameter's index: no code of their
+    /// own, every jump to them loads the result and returns.
+    rets: HashMap<BlockId, usize>,
+    /// No frame pointer: nothing lives in the frame (no spills, no `concat` parts, no stack arguments).
+    frameless: bool,
     /// Out-of-line paths emitted after the function.
     cold: Vec<(Label, Cold)>,
 }
@@ -613,7 +738,19 @@ impl<'a> FnGen<'a> {
         layouts: &'a Layouts,
     ) -> Self {
         let order = f.rpo();
-        let (imm, elided) = analyze(f, cx, &order);
+        let (imm, mut elided) = analyze(f, cx, &order);
+        let mut rets = HashMap::new();
+        for &b in &order {
+            let blk = f.block(b);
+            if b != f.entry()
+                && blk.insts.is_empty()
+                && let Some(Term::Return(v)) = &blk.term
+                && let Some(k) = blk.params.iter().position(|p| p == v)
+            {
+                rets.insert(b, k);
+                elided[v.0 as usize] = true;
+            }
+        }
         let (ivs, _) = intervals(f, cx, &order, &elided);
         let (loc, saved, slots) = allocate(&ivs, f.values.len());
         // Frame slots for the part pointers of the widest `concat`.
@@ -630,8 +767,15 @@ impl<'a> FnGen<'a> {
         for &b in &order {
             blocks.insert(b, a.new_label());
         }
-        let mut g = FnGen { f, cx, a, funcs, traps, rt, strings, heap, layouts, concat_base: slots, loc, saved, blocks, order, frame: 0, imm, elided, cold: vec![] };
-        g.prologue(slots + concat_parts);
+        let entry_tys: Vec<TyId> = f.block(f.entry()).params.iter().map(|p| f.ty(*p)).collect();
+        let stack_params = plan(cx, &entry_tys).iter().any(|s| s.is_none());
+        let frameless = slots + concat_parts == 0 && !stack_params;
+        // A function of plain arithmetic never calls anything, so it needs no aligned stack.
+        let simple = order.iter().all(|&b| {
+            f.block(b).insts.iter().all(|&v| matches!(&f.values[v.0 as usize].def, ValueDef::Inst(Inst::Const(_) | Inst::Bin(..) | Inst::Un(..))))
+        });
+        let mut g = FnGen { f, cx, a, funcs, traps, rt, strings, heap, layouts, concat_base: slots, loc, saved, blocks, order, frame: 0, imm, elided, rets, frameless, cold: vec![] };
+        g.prologue(slots + concat_parts, simple);
         g
     }
 
@@ -643,14 +787,18 @@ impl<'a> FnGen<'a> {
         Mem::base(Reg::RBP, -8 * (self.saved.len() as i32 + 1 + slot as i32))
     }
 
-    fn prologue(&mut self, slots: u32) {
-        self.a.push(Reg::RBP);
-        self.a.mov_rr(Size::B64, Reg::RBP, Reg::RSP);
+    fn prologue(&mut self, slots: u32, simple: bool) {
+        if !self.frameless {
+            self.a.push(Reg::RBP);
+            self.a.mov_rr(Size::B64, Reg::RBP, Reg::RSP);
+        }
         for r in self.saved.clone() {
             self.a.push(r);
         }
         let mut frame = slots as i32 * 8;
-        if (self.saved.len() as i32 * 8 + frame) % 16 != 0 {
+        // The return address and the saved registers (and the frame pointer) must leave rsp 16-aligned.
+        let pushed = self.saved.len() as i32 + i32::from(!self.frameless);
+        if !simple && (pushed * 8 + frame) % 16 != 8 {
             frame += 8;
         }
         if frame > 0 {
@@ -684,9 +832,24 @@ impl<'a> FnGen<'a> {
                 self.store(p, SCRATCH);
             }
         }
-        let order = self.order.clone();
+        let order: Vec<BlockId> = self.order.iter().copied().filter(|b| !self.rets.contains_key(b)).collect();
+        // Targets of back edges start on a 16-byte boundary.
+        let mut headers = vec![];
+        for (i, &b) in order.iter().enumerate() {
+            for s in self.f.block(b).term.as_ref().unwrap().successors() {
+                if let Some(j) = order.iter().position(|&x| x == s)
+                    && j <= i
+                    && !headers.contains(&s)
+                {
+                    headers.push(s);
+                }
+            }
+        }
         for (i, &b) in order.iter().enumerate() {
             let next = order.get(i + 1).copied();
+            if headers.contains(&b) {
+                self.a.align(16, 0x90);
+            }
             self.a.bind(self.blocks[&b]);
             self.block(b, next);
         }
@@ -713,7 +876,9 @@ impl<'a> FnGen<'a> {
         for r in self.saved.clone().into_iter().rev() {
             self.a.pop(r);
         }
-        self.a.pop(Reg::RBP);
+        if !self.frameless {
+            self.a.pop(Reg::RBP);
+        }
         self.a.ret();
     }
 
@@ -891,12 +1056,7 @@ impl<'a> FnGen<'a> {
             self.inst(v, inst.clone());
         }
         match self.f.block(b).term.clone().unwrap() {
-            Term::Jump(t, args) => {
-                self.edge(t, &args);
-                if Some(t) != next {
-                    self.a.jmp(self.blocks[&t]);
-                }
-            }
+            Term::Jump(t, args) => self.go(t, &args, next),
             Term::Branch(c, t, ta, e, ea) => {
                 let cond = if self.elided[c.0 as usize] {
                     // A comparison used only here: compare and branch on the flags.
@@ -932,8 +1092,29 @@ impl<'a> FnGen<'a> {
         }
     }
 
+    /// Take the edge to `t`: the moves, then a jump unless `t` follows. A block that only returns a
+    /// parameter is not emitted: its edges load the result and return.
+    fn go(&mut self, t: BlockId, args: &[Value], next: Option<BlockId>) {
+        if let Some(&k) = self.rets.get(&t) {
+            let v = args[k];
+            match self.class(v) {
+                Class::Float => self.fload(Xmm(0), v),
+                Class::Int(_) => self.into(Reg::RAX, v),
+            }
+            self.epilogue();
+            return;
+        }
+        self.edge(t, args);
+        if Some(t) != next {
+            self.a.jmp(self.blocks[&t]);
+        }
+    }
+
     /// True when the moves of an edge emit no code.
     fn edge_empty(&self, target: BlockId, args: &[Value]) -> bool {
+        if self.rets.contains_key(&target) {
+            return false;
+        }
         let params = &self.f.block(target).params;
         params.iter().zip(args).all(|(p, a)| self.loc[p.0 as usize] == self.loc[a.0 as usize])
     }
@@ -953,26 +1134,16 @@ impl<'a> FnGen<'a> {
             }
         } else if te {
             self.a.jcc(c, tl);
-            self.edge(e, ea);
-            if Some(e) != next {
-                self.a.jmp(el);
-            }
+            self.go(e, ea, next);
         } else if ee {
             self.a.jcc(invert(c), el);
-            self.edge(t, ta);
-            if Some(t) != next {
-                self.a.jmp(tl);
-            }
+            self.go(t, ta, next);
         } else {
             let else_l = self.a.new_label();
             self.a.jcc(invert(c), else_l);
-            self.edge(t, ta);
-            self.a.jmp(tl);
+            self.go(t, ta, None);
             self.a.bind(else_l);
-            self.edge(e, ea);
-            if Some(e) != next {
-                self.a.jmp(el);
-            }
+            self.go(e, ea, next);
         }
     }
 
@@ -1165,6 +1336,12 @@ impl<'a> FnGen<'a> {
                     _ => Alu::Xor,
                 };
                 let w = self.dest(v);
+                // The result may take the register of the operand that dies here: keep that one in place.
+                let (x, y) = if op != BinOp::Sub && self.imm[y.0 as usize].is_none() && self.loc[y.0 as usize] == Loc::Reg(w) && self.loc[x.0 as usize] != Loc::Reg(w) {
+                    (y, x)
+                } else {
+                    (x, y)
+                };
                 self.into(w, x);
                 let yo = self.operand(y, Reg::RCX);
                 self.alu(alu, w, yo);
@@ -1207,12 +1384,11 @@ impl<'a> FnGen<'a> {
                 }
             }
             BinOp::Div | BinOp::Rem => {
-                // A constant divisor from 2 to i32::MAX: multiply by a magic number (values of the
-                // types whose 64-bit form is never above 2^63 - 1: signed ones and narrow unsigned ones).
-                if let Some(d) = self.imm[y.0 as usize].filter(|&d| (2..=i32::MAX as i64).contains(&d))
-                    && (signed || !wide)
-                {
-                    self.divide_const(v, op == BinOp::Rem, x, d);
+                // A constant divisor from 2 to i32::MAX (and, for signed types, from -i32::MAX to -2):
+                // multiply by a magic number (values of the types whose 64-bit form is never above
+                // 2^63 - 1: signed ones and narrow unsigned ones), or shift when it is a power of two.
+                if let Some(d) = self.imm[y.0 as usize].filter(|&d| (2..=i32::MAX as u64).contains(&d.unsigned_abs()) && (d > 0 || signed) && (signed || !wide || d & (d - 1) == 0)) {
+                    self.divide_const(v, op == BinOp::Rem, x, d, signed);
                     return;
                 }
                 self.into(Reg::RAX, x);
@@ -1294,7 +1470,44 @@ impl<'a> FnGen<'a> {
 
     /// `x / d` or `x % d` for a constant `d >= 2`, without `idiv`: the high half of `x * magic`,
     /// shifted, plus one for a negative quotient (Hacker's Delight, section 10-4).
-    fn divide_const(&mut self, v: Value, rem: bool, x: Value, d: i64) {
+    fn divide_const(&mut self, v: Value, rem: bool, x: Value, d: i64, signed: bool) {
+        // A negative divisor: the remainder is that of its absolute value, the quotient its negation
+        // (which cannot overflow: the dividend's magnitude is halved at least).
+        let negate = d < 0 && !rem;
+        let d = d.abs();
+        if d & (d - 1) == 0 {
+            let k = d.trailing_zeros() as u8;
+            self.into(Reg::RCX, x);
+            if !signed {
+                // Unsigned: a shift or a mask.
+                if rem {
+                    self.a.alu_ri(Alu::And, Size::B64, Reg::RCX, (d - 1) as i32);
+                } else {
+                    self.a.shift_ri(Shift::Shr, Size::B64, Reg::RCX, k);
+                }
+                self.store(v, Reg::RCX);
+                return;
+            }
+            // Signed: bias a negative dividend by d - 1 so that the shift rounds toward zero.
+            self.a.mov_rr(Size::B64, Reg::RAX, Reg::RCX);
+            self.a.shift_ri(Shift::Sar, Size::B64, Reg::RAX, 63);
+            self.a.shift_ri(Shift::Shr, Size::B64, Reg::RAX, 64 - k);
+            if rem {
+                self.a.mov_rr(Size::B64, Reg::RDX, Reg::RCX);
+                self.a.alu_rr(Alu::Add, Size::B64, Reg::RDX, Reg::RAX);
+                self.a.alu_ri(Alu::And, Size::B64, Reg::RDX, (d - 1) as i32);
+                self.a.alu_rr(Alu::Sub, Size::B64, Reg::RDX, Reg::RAX);
+                self.store(v, Reg::RDX);
+            } else {
+                self.a.alu_rr(Alu::Add, Size::B64, Reg::RAX, Reg::RCX);
+                self.a.shift_ri(Shift::Sar, Size::B64, Reg::RAX, k);
+                if negate {
+                    self.a.unary(Unary::Neg, Size::B64, Reg::RAX);
+                }
+                self.store(v, Reg::RAX);
+            }
+            return;
+        }
         let (m, s) = magic(d as u64);
         self.into(Reg::RCX, x);
         self.a.mov_ri(Reg::RAX, m);
@@ -1313,6 +1526,9 @@ impl<'a> FnGen<'a> {
             self.a.alu_rr(Alu::Sub, Size::B64, Reg::RCX, Reg::RAX);
             self.store(v, Reg::RCX);
         } else {
+            if negate {
+                self.a.unary(Unary::Neg, Size::B64, Reg::RDX);
+            }
             self.store(v, Reg::RDX);
         }
     }

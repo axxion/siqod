@@ -427,6 +427,13 @@ fn division_by_constants_agrees_with_division_by_variables() {
 }
 
 #[test]
+fn power_of_two_and_negative_divisors_agree_with_the_interpreter() {
+    let out = same("div-pow2-neg", include_str!("lib/div_pow2_neg.sq"));
+    assert_eq!(out.lines().count(), 132);
+    assert!(out.contains("int -7: -3 -1 -1 -3 0 -7 0 -7"), "{out}");
+}
+
+#[test]
 fn float_lists_push_set_insert_and_map_values() {
     let out = same("float-lists", include_str!("lib/float_lists.sq"));
     assert_eq!(out, "4.0 9.5 0.25 4 16.25 0.25 9.5 3.5\n");
