@@ -1114,15 +1114,16 @@ fn rust_executable(text: &str, linux: bool) -> Option<Result<Vec<u8>, Vec<String
     Some(if linux { siqod::elf::build_elf(&prog, &mut cx, opts) } else { siqod::pe::build_exe(&prog, &mut cx, opts) })
 }
 
-/// The Siqod compiler's `build FILE STDDIR OUT [target]`: the bytes it wrote, or its error lines.
+/// The Siqod compiler's `build FILE --std DIR -o OUT --target T`: the bytes it wrote, or its error lines.
 fn siqod_executable(exe: &Path, scratch: &Path, text: &str, std_dir: &Path, target: &str) -> Result<Vec<u8>, Vec<String>> {
     let input = scratch.join("input.sq");
     let output = scratch.join("output.bin");
     let _ = std::fs::remove_file(&output);
     std::fs::write(&input, text).unwrap();
-    let out = std::process::Command::new(exe).arg("build").arg(&input).arg(std_dir).arg(&output).arg(target).output().unwrap();
-    assert!(out.status.success(), "the Siqod compiler crashed\n{}", String::from_utf8_lossy(&out.stderr));
+    let out = std::process::Command::new(exe).arg("build").arg(&input).arg("--std").arg(std_dir).arg("-o").arg(&output).arg("--target").arg(target).output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout).replace('\r', "");
+    // A rejected program ends with status 1 and `error:` lines; anything else is a crash.
+    assert!(stdout.starts_with("wrote ") || stdout.lines().all(|l| l.starts_with("error: ")) && !stdout.is_empty(), "the Siqod compiler crashed\n{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
     if stdout.starts_with("wrote ") {
         Ok(std::fs::read(&output).unwrap())
     } else {
@@ -1226,6 +1227,120 @@ fn windows_executables_built_by_the_siqod_compiler_run() {
         let run = std::process::Command::new(&path).output().unwrap();
         let got = String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n");
         assert!(run.status.success() && got.trim_end() == *want, "case {k}: {got:?} {:?}", String::from_utf8_lossy(&run.stderr));
+    }
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+/// Build the `selfhost` package with `compiler` (the Siqod compiler at `exe`) for `target` into `out`.
+fn compile_selfhost(exe: &Path, target: &str, out: &Path) {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../selfhost");
+    let std_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("std");
+    let run = std::process::Command::new(exe).arg("build").arg(&dir).arg("--std").arg(&std_dir).arg("-o").arg(out).arg("--target").arg(target).output().unwrap();
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(run.status.success() && stdout.starts_with("wrote "), "the Siqod compiler failed on the selfhost package for {target}:\n{stdout}\n{}", String::from_utf8_lossy(&run.stderr));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(out, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+/// The bootstrap. The Siqod compiler built by the Rust one (stage 1) compiles the `selfhost` package into stage 2;
+/// stage 2 compiles it again into stage 3. The Rust compiler's executables are the reference: stage 2 and stage 3
+/// must be the same bytes, for Windows and for Linux (the Linux ones are only compared, never run, on a Windows host).
+/// Takes about half a minute: the Siqod compiler compiles its own 30 000 lines in a few seconds per pass.
+#[test]
+fn the_siqod_compiler_compiles_itself_and_the_result_compiles_itself_to_the_same_bytes() {
+    let stage1 = build();
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../selfhost");
+    let scratch = std::env::temp_dir().join(format!("siqod-bootstrap-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let host = if cfg!(windows) { "windows" } else { "linux" };
+    let ext = |t: &str| if t == "windows" { ".exe" } else { "" };
+    let mut stage2_host = None;
+    for target in ["windows", "linux"] {
+        // The Rust compiler's executable of the package.
+        let reference = scratch.join(format!("rust{}", ext(target)));
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_siq")).current_dir(&dir).arg("build").arg("--target").arg(target).arg("-o").arg(&reference).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let want = std::fs::read(&reference).unwrap();
+        // Stage 2: compiled by stage 1.
+        let stage2 = scratch.join(format!("stage2-{target}{}", ext(target)));
+        compile_selfhost(&stage1, target, &stage2);
+        let got = std::fs::read(&stage2).unwrap();
+        assert!(want == got, "stage 2 for {target} differs from the Rust compiler's executable (lengths {} and {})", want.len(), got.len());
+        if target == host {
+            stage2_host = Some(stage2);
+        }
+    }
+    // Stage 3: compiled by stage 2, which is itself a product of the Siqod compiler.
+    let stage2 = stage2_host.unwrap();
+    for target in ["windows", "linux"] {
+        let stage3 = scratch.join(format!("stage3-{target}{}", ext(target)));
+        compile_selfhost(&stage2, target, &stage3);
+        let want = std::fs::read(scratch.join(format!("rust{}", ext(target)))).unwrap();
+        let got = std::fs::read(&stage3).unwrap();
+        assert!(want == got, "stage 3 for {target} differs from the Rust compiler's executable (lengths {} and {})", want.len(), got.len());
+    }
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+/// Packages: the program of a package (modules found from `use pkg.x`, a dependency by path, import aliases, qualified
+/// names) lowers to the same SIR in Siqod as in Rust, and so does the `selfhost` package itself.
+#[test]
+fn packages_in_siqod_lower_like_the_packages_in_rust() {
+    let exe = build();
+    let std_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("std");
+    let scratch = std::env::temp_dir().join(format!("siqod-pkgcmp-{}", std::process::id()));
+    let (app, lib) = (scratch.join("app"), scratch.join("libs/greet"));
+    for d in [app.join("src/util"), lib.join("src")] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let write = |path: PathBuf, text: &str| std::fs::write(path, text).unwrap();
+    write(app.join("siq.toml"), "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[caps]\nallow = [\"io\"]\n\n[deps]\ngreet = { path = \"../libs/greet\", caps = [\"io\"] }\n");
+    write(
+        app.join("src/main.sq"),
+        "use pkg.geo\nuse pkg.util.text as t\nuse greet\nuse greet.extra\nfn main() {\n    let p = geo.Point { x: 3, y: 4 }\n    print(t.show_point(p))\n    print(geo.norm2(p))\n    print(greet.hello(\"ada\"))\n    print(extra.shout(\"hey\"))\n    match geo.quadrant(p) {\n        geo.Quadrant.First => print(\"first\")\n        _ => print(\"other\")\n    }\n}\n",
+    );
+    write(
+        app.join("src/geo.sq"),
+        "pub struct Point {\n    pub x: Int\n    pub y: Int\n}\npub enum Quadrant {\n    First\n    Second\n}\npub fn norm2(p: Point) -> Int {\n    p.x * p.x + p.y * p.y\n}\npub fn quadrant(p: Point) -> Quadrant {\n    if p.x > 0 and p.y > 0 { Quadrant.First } else { Quadrant.Second }\n}\n",
+    );
+    write(app.join("src/util/text.sq"), "use pkg.geo\npub fn show_point(p: geo.Point) -> Str {\n    \"({p.x}, {p.y})\"\n}\n");
+    write(lib.join("siq.toml"), "[package]\nname = \"greet\"\nversion = \"1.4.2\"\nedition = \"2027\"\n");
+    write(lib.join("src/lib.sq"), "pub fn hello(name: Str) -> Str {\n    \"hello, {name}\"\n}\n");
+    write(lib.join("src/extra.sq"), "pub fn shout(s: Str) -> Str {\n    \"{s}!\"\n}\n");
+    let selfhost = Path::new(env!("CARGO_MANIFEST_DIR")).join("../selfhost");
+    for (dir, expect_fns) in [(&app, 5), (&selfhost, 1000)] {
+        let want = std::process::Command::new(env!("CARGO_BIN_EXE_siq")).current_dir(dir).args(["sir", "src/main.sq", "--lowered", "--rc"]).output().unwrap();
+        assert!(want.status.success(), "{}", String::from_utf8_lossy(&want.stderr));
+        let got = std::process::Command::new(&exe).current_dir(dir).arg("psir").arg("src/main.sq").arg(&std_dir).arg("rc").output().unwrap();
+        let (want, got) = (String::from_utf8_lossy(&want.stdout).replace("\r\n", "\n"), String::from_utf8_lossy(&got.stdout).replace("\r\n", "\n"));
+        assert!(want.matches("\nfn ").count() + 1 >= expect_fns, "{} functions", want.matches("\nfn ").count());
+        if want.trim_end() != got.trim_end() {
+            let (w, g): (Vec<&str>, Vec<&str>) = (want.lines().collect(), got.lines().collect());
+            let at = w.iter().zip(&g).position(|(a, b)| a != b).unwrap_or(w.len().min(g.len()));
+            panic!("{}: the lowered programs differ at line {at}\n--- rust\n{:?}\n--- siqod\n{:?}", dir.display(), w.get(at), g.get(at));
+        }
+    }
+    // And the executables: a package program is the same bytes, for both targets.
+    for target in ["windows", "linux"] {
+        let reference = scratch.join(format!("rust-{target}"));
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_siq")).current_dir(&app).arg("build").arg("--target").arg(target).arg("-o").arg(&reference).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let ours = scratch.join(format!("siqod-{target}"));
+        let out = std::process::Command::new(&exe).arg("build").arg(&app).arg("--std").arg(&std_dir).arg("--target").arg(target).arg("-o").arg(&ours).output().unwrap();
+        assert!(String::from_utf8_lossy(&out.stdout).starts_with("wrote "), "{}", String::from_utf8_lossy(&out.stdout));
+        assert!(std::fs::read(&reference).unwrap() == std::fs::read(&ours).unwrap(), "the {target} executables of the package differ");
+    }
+    // `selfhost build` finds the package from a file inside it and names the output after it.
+    let out = std::process::Command::new(&exe).current_dir(&app).arg("build").arg("--std").arg(&std_dir).arg("--target").arg(if cfg!(windows) { "windows" } else { "linux" }).output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).starts_with("wrote "), "{}", String::from_utf8_lossy(&out.stdout));
+    assert!(app.join("target").join(if cfg!(windows) { "demo.exe" } else { "demo" }).exists());
+    #[cfg(windows)]
+    {
+        let run = std::process::Command::new(app.join("target/demo.exe")).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n"), "(3, 4)\n25\nhello, ada\nhey!\nfirst\n");
     }
     let _ = std::fs::remove_dir_all(&scratch);
 }

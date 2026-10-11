@@ -1,0 +1,343 @@
+// Loading a package program, as `compiler/src/program.rs`, `manifest.rs` and `qualify::wire_imports`: the
+// file it starts from and the modules it imports, joined into one list of items.
+//
+// Imports are followed from the starting file: `use pkg.net.http` is the file `src/net/http.sq` of the
+// same package, and `use http.client` the file `src/client.sq` of the dependency `http` (`use http` alone is
+// its `src/lib.sq`). A missing file is left for the compiler to report where it is imported. Dependencies
+// are found by `path`; fetching by version is not available, as in the Rust compiler.
+use std.fs
+use pkg.ast
+use pkg.lexer
+use pkg.parser
+use pkg.qualify
+/// A package of the program: its directory, name and the names it can import.
+pub struct Pkg{
+pub name:Str
+pub dir:Str
+pub deps:List[Str]
+}
+/// What the manifest of a package says: its name and its path dependencies as (name, path).
+pub struct Manifest{
+pub name:Str
+pub deps:List[(Str,Str)]
+}
+/// The program: its items (the root file's, then each module's, qualified), the text they were parsed
+/// from (spans are offsets into it) and the package name.
+pub struct Program{
+pub items:List[ast.Item]
+pub text:Str
+pub package:Str
+}
+fn strip_comment(line:Str)->Str{
+var in_string=false
+for k in 0..line.byte_len(){
+let b=line.byte_at(k)
+if b==34{
+in_string=not in_string
+}else if b==35 and not in_string{
+return line.byte_slice(0,k)
+}
+}
+line
+}
+// The text of the first `"..."` in `s`.
+fn quoted(s:Str)->Opt[Str]{
+match s.find("\""){
+some(a)=>{
+let rest=s.byte_slice(a+1,s.byte_len())
+match rest.find("\""){
+some(b)=>some(rest.byte_slice(0,b))
+none=>none
+}
+}
+none=>none
+}
+}
+/// The name and path dependencies of a `siq.toml`.
+pub fn parse_manifest(text:Str)->Res[Manifest,Str]{
+var section=""
+var name=""
+var deps:List[(Str,Str)]=[]
+for raw in text.split("\n"){
+let line=strip_comment(raw).trim()
+if line.is_empty(){
+continue
+}
+if line.starts_with("["){
+section=line.byte_slice(1,line.byte_len()-1).trim()
+continue
+}
+match line.find("="){
+some(eq)=>{
+let key=line.byte_slice(0,eq).trim()
+let value=line.byte_slice(eq+1,line.byte_len()).trim()
+if section=="package"and key=="name"{
+match quoted(value){
+some(n)=>name=n
+none=>return err("[package] name must be a string")
+}
+}else if section=="deps"{
+var path=""
+if value.starts_with("\{"){
+match value.find("path"){
+some(at)=>{
+match quoted(value.byte_slice(at,value.byte_len())){
+some(p)=>path=p
+none=>{}
+}
+}
+none=>{}
+}
+}
+if path.is_empty(){
+return err("dependency `{key}` has no `path`; fetching by version is not available yet")
+}
+deps.push((key,path))
+}
+}
+none=>return err("expected `key = value` in siq.toml: {line}")
+}
+}
+if name.is_empty(){
+return err("siq.toml is missing [package] name")
+}
+ok(Manifest{name:name,deps:deps})
+}
+/// Every `use` path of a file.
+fn imports(text:Str)->List[List[Str]]{
+var out:List[List[Str]]=[]
+match parser.parse_module(text){
+ok(m)=>{
+for item in m.items{
+match item.kind{
+Use(u)=>out.push(u.path.map(|p|p.name))
+_=>{}
+}
+}
+}
+err(_)=>{}
+}
+out
+}
+/// The file a module path names inside a package.
+pub fn module_file(root:Str,path:List[Str])->Str{
+"{root}/src/{path.join("/")}.sq"
+}
+fn tail(path:List[Str])->List[Str]{
+var out:List[Str]=[]
+for k in 1..path.len(){
+out.push(path[k])
+}
+out
+}
+/// The module id an import path of package `from` names: (package, path inside it).
+pub fn target(owner:Str,deps:List[Str],path:List[Str])->Opt[(Str,List[Str])]{
+if path.is_empty(){
+return none
+}
+let first=path[0]
+if first=="pkg"{
+if path.len()>1{
+return some((owner,tail(path)))
+}
+return none
+}
+if deps.contains(first){
+if path.len()>1{
+return some((first,tail(path)))
+}
+return some((first,["lib"]))
+}
+none
+}
+fn collect_deps(dir:Str,m:Manifest,mut infos:List[Pkg])->Res[(),Str]!fs{
+for dep in m.deps{
+let ddir="{dir}/{dep.1}"
+let text=match fs.read_text("{ddir}/siq.toml"){
+ok(t)=>t
+err(_)=>return err("dependency `{dep.0}` of `{m.name}`: no `siq.toml` at `{ddir}`")
+}
+let dm=parse_manifest(text)?
+if dm.name!=dep.0{
+return err("dependency `{dep.0}` of `{m.name}` is the package `{dm.name}` at `{ddir}`; the name must match")
+}
+var known=false
+for p in infos{
+if p.name==dm.name{
+known=true
+}
+}
+if not known{
+infos.push(Pkg{name:dm.name,dir:ddir,deps:dm.deps.map(|d|d.0)})
+collect_deps(ddir,dm,mut infos)?
+}
+}
+ok(())
+}
+/// Load the program that starts at `main_path`, a file of the package in `root`.
+pub fn load(root:Str,main_path:Str)->Res[Program,Str]!fs{
+let manifest_text=match fs.read_text("{root}/siq.toml"){
+ok(t)=>t
+err(_)=>return err("no `siq.toml` at `{root}`")
+}
+let manifest=parse_manifest(manifest_text)?
+var infos:List[Pkg]=[Pkg{name:manifest.name,dir:root,deps:manifest.deps.map(|d|d.0)}]
+collect_deps(root,manifest,mut infos)?
+let root_text=match fs.read_text(main_path){
+ok(t)=>t
+err(_)=>return err("cannot read `{main_path}`")
+}
+// The modules the root imports, then theirs, in order of first import.
+var modules:List[(Str,Str)]=[]
+var seen:Set[Str]=Set.new()
+var queue:List[(Str,List[Str])]=[]
+for p in imports(root_text){
+match target(manifest.name,manifest.deps.map(|d|d.0),p){
+some(t)=>queue.push(t)
+none=>{}
+}
+}
+var head=0
+while head<queue.len(){
+let item=queue[head]
+head+=1
+let id="{item.0}.{item.1.join(".")}"
+if seen.contains(id){
+continue
+}
+let _new=seen.insert(id)
+var dir=""
+var deps:List[Str]=[]
+for p in infos{
+if p.name==item.0{
+dir=p.dir
+deps=p.deps
+}
+}
+let body=match fs.read_text(module_file(dir,item.1)){
+ok(t)=>t
+err(_)=>continue
+}
+for p in imports(body){
+match target(item.0,deps,p){
+some(t)=>queue.push(t)
+none=>{}
+}
+}
+modules.push((id,body))
+}
+// The files joined into one text, so spans are plain offsets.
+var text=root_text
+let root_len=root_text.byte_len()
+var parts:List[(Str,Int,Int)]=[]
+for m in modules{
+text="{text}\n"
+let lo=text.byte_len()
+text="{text}{m.1}"
+parts.push((m.0,lo,text.byte_len()))
+}
+if not lexer.lex_range(text,0,root_len).diags.is_empty(){
+return err("syntax errors in `{main_path}`")
+}
+var items=parser.parse_range(text,0,root_len)?.items
+for part in parts{
+if not lexer.lex_range(text,part.1,part.2).diags.is_empty(){
+return err("syntax errors in module `{part.0}`")
+}
+let parsed=parser.parse_range(text,part.1,part.2)?
+for q in qualify.qualify_module(parsed.items,part.0)?{
+items.push(q)
+}
+}
+let wired=wire_imports(items,manifest.name,infos)?
+ok(Program{items:wired,text:text,package:manifest.name})
+}
+/// Point `use pkg.x.y` and `use dep.x.y` at the modules `<package>.x.y`, and report imports of modules that
+/// do not exist.
+fn wire_imports(items:List[ast.Item],root:Str,infos:List[Pkg])->Res[List[ast.Item],Str]{
+var known:Set[Str]=Set.new()
+for item in items{
+match item.origin{
+some(o)=>{
+let _new=known.insert(o)
+}
+none=>{}
+}
+}
+var out:List[ast.Item]=[]
+for item in items{
+var next=item
+let in_std=match item.origin{
+some(o)=>not o.contains(".")
+none=>false
+}
+if not in_std{
+match item.kind{
+Use(u)=>{
+let owner=match item.origin{
+some(o)=>o.split(".")[0]
+none=>root
+}
+var deps:List[Str]=[]
+for p in infos{
+if p.name==owner{
+deps=p.deps
+}
+}
+match target(owner,deps,u.path.map(|p|p.name)){
+some(t)=>{
+let first=u.path[0]
+var alias=u.alias
+if u.path.len()==1 and u.alias.is_none(){
+alias=some(first)
+}
+var path=[ast.Ident{name:t.0,span:first.span}]
+for k in 0..t.1.len(){
+let at=if k+1<u.path.len(){u.path[k+1].span}else{first.span}
+path.push(ast.Ident{name:t.1[k],span:at})
+}
+let id=path.map(|p|p.name).join(".")
+if not known.contains(id){
+return err("E0212 the package has no module `{id}`; it would be the file `{module_file("",t.1)}`")
+}
+next=ast.Item{doc:item.doc,attrs:item.attrs,vis:item.vis,kind:ast.ItemKind.Use(ast.UseDecl{path:path,alias:alias}),span:item.span,origin:item.origin}
+}
+none=>{}
+}
+}
+_=>{}
+}
+}
+out.push(next)
+}
+ok(out)
+}
+/// The root of the package that `path` (a file under its `src` directory) belongs to, if any: the nearest
+/// directory above it that holds a `siq.toml`.
+pub fn root_of(path:Str)->Opt[Str]!fs{
+let p=path.replace("\\","/")
+var at=-1
+var found:Opt[Str]=none
+let marker="/src/"
+let spec="/{p}"
+var pos=0
+var cuts:List[Int]=[]
+while pos+marker.byte_len()<=spec.byte_len(){
+if spec.byte_slice(pos,pos+marker.byte_len())==marker{
+cuts.push(pos)
+}
+pos+=1
+}
+for k in 0..cuts.len(){
+let i=cuts[cuts.len()-1-k]
+if found.is_none(){
+// `spec` has one extra leading `/`: the root is what precedes the marker, minus that.
+let prefix=if i==0{"."}else{spec.byte_slice(1,i)}
+if fs.exists("{prefix}/siq.toml"){
+found=some(prefix)
+at=i
+}
+}
+}
+found
+}

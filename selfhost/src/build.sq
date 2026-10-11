@@ -1,7 +1,9 @@
 // Building an executable: the pipeline from source text to the bytes of a Linux or Windows program, and
 // writing them to disk (through the C library, since the standard library only writes text).
 use std.fs
-use pkg.lower
+use std.env
+use pkg.front
+use pkg.package
 use pkg.codegen
 use pkg.elf
 use pkg.pe
@@ -11,6 +13,7 @@ extern"c"{
 fn fopen(path:Ptr[U8],mode:Ptr[U8])->Ptr[U8]
 fn fwrite(buf:Ptr[U8],size:U64,count:U64,file:Ptr[U8])->U64
 fn fclose(file:Ptr[U8])->I32
+fn exit(code:I32)
 }
 /// Write `bytes` (values 0 to 255) to the file `path`.
 pub fn write_bytes(path:Str,bytes:List[Int])->Bool!unsafe!ffi{
@@ -36,9 +39,10 @@ buf.free()
 good
 }
 }
-/// The executable for the program in `src`: for Linux (`windows` false) or Windows.
-pub fn executable(src:Str,stddir:Str,windows:Bool,check_leaks:Bool)->Res[List[Int],List[Str]]!fs{
-let p=match lower.program_libs(src,stddir,true){
+/// The executable for the program that starts at `path` (a file, possibly of a package): for Linux
+/// (`windows` false) or Windows.
+pub fn executable(path:Str,stddir:Str,windows:Bool,check_leaks:Bool)->Res[List[Int],List[Str]]!fs{
+let p=match front.program_at(path,stddir,true){
 ok(p)=>p
 err(e)=>return err([e])
 }
@@ -75,5 +79,115 @@ elf.link_dynamic(n.a.code,n.entry,n.a.relocs,n.data_size,n.imports)
 match linked{
 ok(bytes)=>ok(bytes)
 err(e)=>err([e])
+}
+}
+/// Print `error: message` and end the process with a failure status.
+fn fail(message:Str)!unsafe!ffi!io{
+print("error: {message}")
+unsafe{
+exit(1)
+}
+}
+// The library directory: the given one, or the first that holds `core.sq` near the working directory.
+fn std_dir(given:Str)->Str!fs{
+if not given.is_empty(){
+return given
+}
+for c in["compiler/std","../compiler/std","../../compiler/std","std"]{
+if fs.exists("{c}/core.sq"){
+return c
+}
+}
+"compiler/std"
+}
+/// `selfhost build [PATH] [-o OUT] [--target windows|linux] [--std DIR] [--check-leaks]`: compile the file
+/// or package at PATH (a directory with a `siq.toml`, or a file of a package; the working directory when
+/// absent). The output defaults to `target/NAME` of a package, or the file with its extension replaced.
+pub fn cli(args:List[Str])!fs!env!io!unsafe!ffi{
+var path="."
+var out=""
+var windows=match env.get("OS"){
+some(os)=>os=="Windows_NT"
+none=>false
+}
+var std_given=""
+var leaks=false
+var k=1
+while k<args.len(){
+let a=args[k]
+if a=="-o"or a=="--target"or a=="--std"{
+if k+1>=args.len(){
+fail("`{a}` needs a value")
+}
+let v=args[k+1]
+if a=="-o"{
+out=v
+}else if a=="--std"{
+std_given=v
+}else if v=="windows"{
+windows=true
+}else if v=="linux"{
+windows=false
+}else{
+fail("unknown target `{v}`; expected `windows` or `linux`")
+}
+k+=2
+}else if a=="--check-leaks"{
+leaks=true
+k+=1
+}else{
+path=a.replace("\\","/")
+k+=1
+}
+}
+// A directory with a manifest is a package that starts at `src/main.sq`.
+var main_path=path
+var name=""
+var root=""
+if fs.exists("{path}/siq.toml"){
+main_path="{path}/src/main.sq"
+root=path
+}else{
+match package.root_of(path){
+some(r)=>root=r
+none=>{}
+}
+}
+if not root.is_empty(){
+match fs.read_text("{root}/siq.toml"){
+ok(text)=>{
+match package.parse_manifest(text){
+ok(m)=>name=m.name
+err(e)=>fail(e)
+}
+}
+err(_)=>fail("cannot read `{root}/siq.toml`")
+}
+}
+if out.is_empty(){
+if not name.is_empty(){
+let _made=fs.create_dir("{root}/target")
+out="{root}/target/{name}{if windows{".exe"}else{""}}"
+}else{
+let stem=if path.ends_with(".sq"){path.byte_slice(0,path.byte_len()-3)}else{path}
+out="{stem}{if windows{".exe"}else{""}}"
+}
+}
+match executable(main_path,std_dir(std_given),windows,leaks){
+ok(bytes)=>{
+if write_bytes(out,bytes){
+print("wrote {out} ({bytes.len()} bytes)")
+}else{
+fail("cannot write `{out}`")
+}
+}
+err(errs)=>{
+for e in errs{
+print("error: {e}")
+}
+unsafe{
+exit(1)
+}
+}
 }
 }

@@ -43,17 +43,17 @@ pub fn insert(prog: &mut Program, cx: &TyCtx) {
     let borrowed: Vec<Vec<bool>> = prog.funcs.iter().map(|f| f.borrowed.clone()).collect();
     for f in &mut prog.funcs {
         split_edges(f);
-        take_fields(f);
+        take_fields(f, cx, &borrowed);
         insert_func(f, cx, &borrowed);
     }
 }
 
 /// Find `x = field s.i` ... `set_field s.i = y` pairs around a consuming update of `x`
-/// (`s.items.push(v)`), and turn them into `take_field`/`put_field`, which update a unique
+/// (`s.items.push(v)`, or a call that takes it as a `mut` or `own` argument: `s.asm.emit(b)`), and turn them into `take_field`/`put_field`, which update a unique
 /// struct's field in place instead of copying a field that looks shared only because the
 /// struct still points at it. Both instructions must see the same count for `s`, so the
 /// struct has to be owned here, not used between them, and dead after the second.
-fn take_fields(f: &mut Func) {
+fn take_fields(f: &mut Func, cx: &TyCtx, borrowed: &[Vec<bool>]) {
     let nb = f.blocks.len();
     // Where each value is defined, and every use of it as (block, position; usize::MAX for the terminator).
     let mut def_block: HashMap<Value, usize> = HashMap::new();
@@ -89,15 +89,46 @@ fn take_fields(f: &mut Func) {
             // The nearest earlier `field s.i` in this block.
             let Some(q) = (0..p).rev().find(|&q| matches!(&f.values[insts[q].0 as usize].def, ValueDef::Inst(Inst::Field(s2, j)) if *s2 == s && *j == i)) else { continue };
             let take = insts[q];
-            // Between the two, nothing else touches the struct.
+            // Between the two, nothing else touches the struct, except observers: reads of its other
+            // fields and calls that only borrow it and return plain data (the arguments of
+            // `s.asm.emit(s.frame, s.mem(i))`). Those cannot keep a reference to the struct.
             let all = uses.get(&s).cloned().unwrap_or_default();
-            if all.iter().any(|&(ub, uk)| ub == b && uk > q && uk < p) {
+            let s_adt = match cx.get(f.values[s.0 as usize].ty) {
+                Ty::Adt(id, _) => Some(*id),
+                _ => None,
+            };
+            let observer = |uk: usize| {
+                if uk == usize::MAX {
+                    return false;
+                }
+                let v = insts[uk];
+                match &f.values[v.0 as usize].def {
+                    ValueDef::Inst(Inst::Field(s2, j)) => *s2 == s && *j != i,
+                    ValueDef::Inst(Inst::Call(fid, args)) => {
+                        let modes = &borrowed[fid.0 as usize];
+                        (0..args.len()).all(|j| modes.get(j).copied().unwrap_or(true)) && plain_data(cx, f.values[v.0 as usize].ty, s_adt, &mut vec![])
+                    }
+                    _ => false,
+                }
+            };
+            if all.iter().any(|&(ub, uk)| ub == b && uk > q && uk < p && !observer(uk)) {
                 continue;
             }
             // The taken field is used once: consumed by an update between the two.
             let taken = uses.get(&take).cloned().unwrap_or_default();
             let [(tb, tk)] = taken[..] else { continue };
-            let consumed = tb == b && tk > q && tk < p && matches!(&f.values[insts[tk].0 as usize].def, ValueDef::Inst(Inst::Builtin(n, args)) if args.first() == Some(&take) && builtin_consumes(n, 0));
+            let consumed = tb == b
+                && tk > q
+                && tk < p
+                && match &f.values[insts[tk].0 as usize].def {
+                    ValueDef::Inst(Inst::Builtin(n, args)) => args.first() == Some(&take) && builtin_consumes(n, 0),
+                    // A user function that takes the field over (a `mut` or `own` parameter), exactly once.
+                    ValueDef::Inst(Inst::Call(fid, args)) => {
+                        let modes = &borrowed[fid.0 as usize];
+                        args.iter().filter(|a| **a == take).count() == 1 && args.iter().enumerate().any(|(j, a)| *a == take && !modes.get(j).copied().unwrap_or(true))
+                    }
+                    _ => false,
+                };
             if !consumed {
                 continue;
             }
@@ -133,6 +164,32 @@ fn take_fields(f: &mut Func) {
         let ValueDef::Inst(Inst::SetField(_, _, y)) = f.values[put.0 as usize].def.clone() else { continue };
         f.values[take.0 as usize].def = ValueDef::Inst(Inst::TakeField(s, i));
         f.values[put.0 as usize].def = ValueDef::Inst(Inst::PutField(s, i, y));
+    }
+}
+
+/// Whether a value of type `t` can hold neither a closure nor (a part of) a struct of the ADT `avoid`:
+/// so a function returning it cannot have kept a reference to that struct.
+fn plain_data(cx: &TyCtx, t: TyId, avoid: Option<crate::types::AdtId>, seen: &mut Vec<crate::types::AdtId>) -> bool {
+    match cx.get(t) {
+        Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Str | Ty::Bytes | Ty::Unit | Ty::Never | Ty::Const(_) | Ty::Param(_) => true,
+        Ty::Tuple(ts) | Ty::Builtin(_, ts) => ts.iter().all(|x| plain_data(cx, *x, avoid, seen)),
+        Ty::Adt(id, ts) => {
+            if Some(*id) == avoid {
+                return false;
+            }
+            if !ts.iter().all(|x| plain_data(cx, *x, avoid, seen)) {
+                return false;
+            }
+            if seen.contains(id) {
+                return true;
+            }
+            seen.push(*id);
+            match &cx.adt(*id).kind {
+                AdtKind::Struct(fields) => fields.iter().all(|fd| plain_data(cx, fd.ty, avoid, seen)),
+                AdtKind::Enum(vs) => vs.iter().all(|v| v.fields.iter().all(|fd| plain_data(cx, fd.ty, avoid, seen))),
+            }
+        }
+        Ty::Fn { .. } | Ty::Dyn(_) | Ty::Var(_) | Ty::Error => false,
     }
 }
 

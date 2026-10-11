@@ -84,3 +84,18 @@ fn checker_detects_a_leak() {
     assert_eq!(live, 1);
     let _ = Val::Unit;
 }
+
+/// `s.buf.emit(..)` with arguments that read `s`: the field is taken and put back (no copy of the buffer), with
+/// the same result as copying, and a struct that is shared must still be copied.
+#[test]
+fn fields_updated_by_user_functions_are_taken_not_copied() {
+    let src = "use std.io\nstruct Buf { bytes: List[Int] }\nimpl Buf {\n    fn put(mut self, b: Int) {\n        self.bytes.push(b)\n    }\n}\nstruct Gen { buf: Buf, base: Int, name: Str }\nimpl Gen {\n    fn offset(self, k: Int) -> Int {\n        self.base + k\n    }\n    fn step(mut self, k: Int) {\n        self.buf.put(self.offset(k))\n        self.buf.put(self.base)\n    }\n}\npub fn main() !io {\n    var g = Gen { buf: Buf { bytes: [] }, base: 10, name: \"g\" }\n    g.step(1)\n    let before = g\n    g.step(2)\n    io.print(\"{g.buf.bytes.len()} {before.buf.bytes.len()} {g.buf.bytes[2]} {before.name}\")\n}\n";
+    let file = SourceFile::new("t.sq", src);
+    let mut diags = vec![];
+    let (prog, cx) = driver::build(&file, &mut diags, Options::default()).expect("builds");
+    let text = prog.print(&cx);
+    let step = text.split("fn Gen.step").nth(1).unwrap().split("\nfn ").next().unwrap();
+    assert!(step.matches("take_field").count() == 2 && step.matches("put_field").count() == 2, "{step}");
+    let out = check(Box::leak(src.to_string().into_boxed_str()));
+    assert_eq!(out, "4 2 12 g\n");
+}

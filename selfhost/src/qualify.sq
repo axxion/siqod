@@ -1,0 +1,486 @@
+// Package modules: giving the items of a module their qualified names, as `compiler/src/qualify.rs`.
+//
+// A module `pkg.net.http` is merged into the program like a library module: its top-level items are
+// renamed `pkg.net.http.get`, and other modules reach them as `h.get` through an import. Inside the module,
+// items are written plainly; this pass rewrites those references to the qualified names, so the rest of
+// the compiler sees one flat namespace. A binding that takes the name of an item is an error.
+use pkg.ast
+use pkg.resolver
+struct Q{
+id:Str
+names:Set[Str]
+// Generic parameters in scope: they may share a name with an item.
+generics:List[Str]
+errors:List[Str]
+}
+fn item_name(item:ast.Item)->Opt[ast.Ident]{
+match item.kind{
+Fn(f)=>some(f.name)
+Struct(s)=>some(s.name)
+Enum(e)=>some(e.name)
+Trait(t)=>some(t.name)
+Const(c)=>some(c.name)
+TypeAlias(t)=>some(t.name)
+_=>none
+}
+}
+/// Qualify the items of module `id` (parsed from one file); the errors are the first problem found.
+pub fn qualify_module(items:List[ast.Item],id:Str)->Res[List[ast.Item],Str]{
+var names:Set[Str]=Set.new()
+for item in items{
+match item_name(item){
+some(n)=>{
+let _new=names.insert(n.name)
+}
+none=>{}
+}
+}
+var errors:List[Str]=[]
+// A module cannot take a built-in name: qualified, it would hide `some` or `none` in its own patterns.
+for item in items{
+match item_name(item){
+some(n)=>{
+if resolver.builtin_values().contains(n.name)or resolver.builtin_types().contains(n.name){
+errors.push("E0201 `{n.name}` is a built-in name and cannot be redefined")
+}
+}
+none=>{}
+}
+}
+// An import alias belongs to the file that writes it: it is qualified like an item.
+var prepared:List[ast.Item]=[]
+for item in items{
+var kind=item.kind
+match item.kind{
+Use(u)=>{
+if u.path.len()>0{
+let last=u.path[u.path.len()-1]
+let alias=match u.alias{
+some(a)=>a
+none=>last
+}
+let _new=names.insert(alias.name)
+kind=ast.ItemKind.Use(ast.UseDecl{path:u.path,alias:some(ast.Ident{name:"{id}.{alias.name}",span:alias.span})})
+}
+}
+_=>{}
+}
+prepared.push(ast.Item{doc:item.doc,attrs:item.attrs,vis:item.vis,kind:kind,span:item.span,origin:item.origin})
+}
+var q=Q{id:id,names:names,generics:[],errors:errors}
+var out:List[ast.Item]=[]
+for item in prepared{
+out.push(q.item(item,true))
+}
+if not q.errors.is_empty(){
+return err(q.errors[0])
+}
+ok(out)
+}
+impl Q{
+fn qualified(self,name:Str)->Opt[Str]{
+if self.names.contains(name)and not self.generics.contains(name){
+some("{self.id}.{name}")
+}else{
+none
+}
+}
+fn rename(self,i:ast.Ident)->ast.Ident{
+ast.Ident{name:"{self.id}.{i.name}",span:i.span}
+}
+// A name introduced by a binding must not be that of an item.
+fn binding(mut self,i:ast.Ident){
+if self.names.contains(i.name){
+self.errors.push("E0205 local `{i.name}` shadows a module-level item")
+}
+}
+fn first_name(self,path:List[ast.Ident])->List[ast.Ident]{
+var out=path
+match self.qualified(path[0].name){
+some(q)=>out.set(0,ast.Ident{name:q,span:path[0].span})
+none=>{}
+}
+out
+}
+fn bounds(mut self,gs:List[ast.GenericParam])->List[ast.GenericParam]{
+var out:List[ast.GenericParam]=[]
+for g in gs{
+out.push(ast.GenericParam{name:g.name,bounds:self.tys(g.bounds)})
+}
+out
+}
+fn push_generics(mut self,gs:List[ast.GenericParam])->Int{
+let before=self.generics.len()
+for g in gs{
+self.generics.push(g.name.name)
+}
+before
+}
+fn pop_generics(mut self,before:Int){
+while self.generics.len()>before{
+let _last=self.generics.pop()
+}
+}
+fn item(mut self,item:ast.Item,rename_self:Bool)->ast.Item{
+var kind=item.kind
+match item.kind{
+Use(u)=>kind=ast.ItemKind.Use(u)
+Fn(f)=>{
+var d=f
+if rename_self{
+d=ast.FnDecl{name:self.rename(f.name),generics:f.generics,params:f.params,ret:f.ret,effects:f.effects,reqs:f.reqs,ens:f.ens,body:f.body,sig_end:f.sig_end}
+}
+kind=ast.ItemKind.Fn(self.fn_decl(d))
+}
+Struct(s)=>{
+let before=self.push_generics(s.generics)
+var fields:List[ast.Field]=[]
+for f in s.fields{
+fields.push(ast.Field{doc:f.doc,vis:f.vis,name:f.name,ty:self.ty(f.ty)})
+}
+let invariants=self.exprs(s.invariants)
+self.pop_generics(before)
+let name=if rename_self{self.rename(s.name)}else{s.name}
+kind=ast.ItemKind.Struct(ast.StructDecl{name:name,generics:self.bounds(s.generics),fields:fields,invariants:invariants})
+}
+Enum(e)=>{
+let before=self.push_generics(e.generics)
+var variants:List[ast.Variant]=[]
+for v in e.variants{
+let vk=match v.kind{
+Unit=>ast.VariantKind.Unit
+Tuple(ts)=>ast.VariantKind.Tuple(self.tys(ts))
+Struct(fs)=>{
+var fields:List[ast.Field]=[]
+for f in fs{
+fields.push(ast.Field{doc:f.doc,vis:f.vis,name:f.name,ty:self.ty(f.ty)})
+}
+ast.VariantKind.Struct(fields)
+}
+}
+variants.push(ast.Variant{doc:v.doc,name:v.name,kind:vk})
+}
+self.pop_generics(before)
+let name=if rename_self{self.rename(e.name)}else{e.name}
+kind=ast.ItemKind.Enum(ast.EnumDecl{name:name,generics:self.bounds(e.generics),variants:variants})
+}
+Trait(t)=>{
+let before=self.push_generics(t.generics)
+let supers=self.tys(t.supertraits)
+var inner:List[ast.Item]=[]
+for it in t.items{
+inner.push(self.item(it,false))
+}
+self.pop_generics(before)
+let name=if rename_self{self.rename(t.name)}else{t.name}
+kind=ast.ItemKind.Trait(ast.TraitDecl{name:name,generics:self.bounds(t.generics),supertraits:supers,items:inner})
+}
+Impl(im)=>{
+let before=self.push_generics(im.generics)
+let trait_=match im.trait_{
+some(t)=>some(self.ty(t))
+none=>none
+}
+let target=self.ty(im.target)
+var inner:List[ast.Item]=[]
+for it in im.items{
+inner.push(self.item(it,false))
+}
+self.pop_generics(before)
+kind=ast.ItemKind.Impl(ast.ImplDecl{generics:self.bounds(im.generics),trait_:trait_,target:target,items:inner})
+}
+Const(c)=>{
+let name=if rename_self{self.rename(c.name)}else{c.name}
+let ty=self.opt_ty(c.ty)
+kind=ast.ItemKind.Const(ast.ConstDecl{name:name,ty:ty,value:self.expr(c.value)})
+}
+TypeAlias(t)=>{
+let before=self.push_generics(t.generics)
+let aliased=self.ty(t.ty)
+self.pop_generics(before)
+let name=if rename_self{self.rename(t.name)}else{t.name}
+kind=ast.ItemKind.TypeAlias(ast.TypeAlias{name:name,generics:t.generics,ty:aliased})
+}
+Test(t)=>{
+var params:List[ast.Param]=[]
+for p in t.params{
+self.binding(p.name)
+params.push(ast.Param{mode:p.mode,name:p.name,ty:self.opt_ty(p.ty),span:p.span})
+}
+kind=ast.ItemKind.Test(ast.TestDecl{name:t.name,params:params,is_prop:t.is_prop,body:self.block(t.body)})
+}
+// Foreign names keep their C spelling; only the types mentioned are qualified.
+Extern(e)=>{
+var inner:List[ast.Item]=[]
+for it in e.items{
+inner.push(self.item(it,false))
+}
+kind=ast.ItemKind.Extern(ast.ExternBlock{abi:e.abi,items:inner})
+}
+}
+ast.Item{doc:item.doc,attrs:item.attrs,vis:item.vis,kind:kind,span:item.span,origin:some(self.id)}
+}
+fn fn_decl(mut self,f:ast.FnDecl)->ast.FnDecl{
+let before=self.push_generics(f.generics)
+var params:List[ast.Param]=[]
+for p in f.params{
+if p.name.name!="self"{
+self.binding(p.name)
+}
+params.push(ast.Param{mode:p.mode,name:p.name,ty:self.opt_ty(p.ty),span:p.span})
+}
+let ret=self.opt_ty(f.ret)
+let reqs=self.exprs(f.reqs)
+var ens:List[ast.Ensures]=[]
+for e in f.ens{
+match e.binding{
+some(b)=>self.binding(b)
+none=>{}
+}
+ens.push(ast.Ensures{binding:e.binding,cond:self.expr(e.cond)})
+}
+let body=match f.body{
+some(b)=>some(self.block(b))
+none=>none
+}
+self.pop_generics(before)
+ast.FnDecl{name:f.name,generics:self.bounds(f.generics),params:params,ret:ret,effects:f.effects,reqs:reqs,ens:ens,body:body,sig_end:f.sig_end}
+}
+fn opt_ty(mut self,t:Opt[ast.Type])->Opt[ast.Type]{
+match t{
+some(x)=>some(self.ty(x))
+none=>none
+}
+}
+fn opt_expr(mut self,x:Opt[ast.Expr])->Opt[ast.Expr]{
+match x{
+some(v)=>some(self.expr(v))
+none=>none
+}
+}
+fn tys(mut self,ts:List[ast.Type])->List[ast.Type]{
+var out:List[ast.Type]=[]
+for t in ts{
+out.push(self.ty(t))
+}
+out
+}
+fn exprs(mut self,xs:List[ast.Expr])->List[ast.Expr]{
+var out:List[ast.Expr]=[]
+for x in xs{
+out.push(self.expr(x))
+}
+out
+}
+fn pats(mut self,ps:List[ast.Pat])->List[ast.Pat]{
+var out:List[ast.Pat]=[]
+for p in ps{
+out.push(self.pat(p))
+}
+out
+}
+fn ty(mut self,t:ast.Type)->ast.Type{
+let kind=match t.kind{
+Path{path,args}=>{
+// A lone name is an item of this module; `alias.Name` starts with an import alias.
+let np=self.first_name(path)
+var out:List[ast.TypeArg]=[]
+for a in args{
+match a{
+TypeArgType(x)=>out.push(ast.TypeArg.TypeArgType(self.ty(x)))
+TypeArgConst(e)=>out.push(ast.TypeArg.TypeArgConst(self.expr(e)))
+}
+}
+ast.TypeKind.Path{path:np,args:out}
+}
+Tuple(ts)=>ast.TypeKind.Tuple(self.tys(ts))
+Fn{params,ret,effects}=>ast.TypeKind.Fn{params:self.tys(params),ret:self.ty(ret),effects:effects}
+Dyn(x)=>ast.TypeKind.Dyn(self.ty(x))
+SelfType=>ast.TypeKind.SelfType
+Unit=>ast.TypeKind.Unit
+Error=>ast.TypeKind.Error
+}
+ast.Type{kind:kind,span:t.span}
+}
+// `Shape.Circle` names an item first; a lone name only when it is no variant.
+fn pat_path(self,path:List[ast.Ident],variant_call:Bool)->List[ast.Ident]{
+if path.len()>1 or not variant_call{
+self.first_name(path)
+}else{
+path
+}
+}
+fn pat(mut self,p:ast.Pat)->ast.Pat{
+let kind=match p.kind{
+Wild=>ast.PatKind.Wild
+Error=>ast.PatKind.Error
+Bind(i)=>{
+self.binding(i)
+ast.PatKind.Bind(i)
+}
+Lit(e)=>ast.PatKind.Lit(self.expr(e))
+Range{lo,hi,inclusive}=>ast.PatKind.Range{lo:self.expr(lo),hi:self.expr(hi),inclusive:inclusive}
+Tuple(ps)=>ast.PatKind.Tuple(self.pats(ps))
+Or(ps)=>ast.PatKind.Or(self.pats(ps))
+// A lone name is a variant of the matched type, or a constant of this module.
+Path(path)=>ast.PatKind.Path(self.pat_path(path,false))
+Variant{path,args}=>{
+let np=self.pat_path(path,true)
+ast.PatKind.Variant{path:np,args:self.pats(args)}
+}
+Struct{path,fields,rest}=>{
+let np=self.pat_path(path,false)
+var out:List[(ast.Ident,Opt[ast.Pat])]=[]
+for f in fields{
+match f.1{
+some(sub)=>out.push((f.0,some(self.pat(sub))))
+none=>{
+self.binding(f.0)
+out.push((f.0,none))
+}
+}
+}
+ast.PatKind.Struct{path:np,fields:out,rest:rest}
+}
+}
+ast.Pat{kind:kind,span:p.span}
+}
+fn block(mut self,b:ast.Block)->ast.Block{
+var stmts:List[ast.Stmt]=[]
+for s in b.stmts{
+let kind=match s.kind{
+Let{pat,ty,init}=>{
+let ni=self.expr(init)
+let nt=self.opt_ty(ty)
+ast.StmtKind.Let{pat:self.pat(pat),ty:nt,init:ni}
+}
+Var{name,ty,init}=>{
+let ni=self.expr(init)
+let nt=self.opt_ty(ty)
+self.binding(name)
+ast.StmtKind.Var{name:name,ty:nt,init:ni}
+}
+Assign{op,place,value}=>{
+let np=self.expr(place)
+ast.StmtKind.Assign{op:op,place:np,value:self.expr(value)}
+}
+Defer(e)=>ast.StmtKind.Defer(self.expr(e))
+ExprStmt(e)=>ast.StmtKind.ExprStmt(self.expr(e))
+Assert{cond,msg}=>{
+let nc=self.expr(cond)
+ast.StmtKind.Assert{cond:nc,msg:self.opt_expr(msg)}
+}
+}
+stmts.push(ast.Stmt{kind:kind,span:s.span})
+}
+ast.Block{stmts:stmts,span:b.span}
+}
+fn expr(mut self,e:ast.Expr)->ast.Expr{
+let kind=match e.kind{
+IntLit(t)=>ast.ExprKind.IntLit(t)
+FloatLit(x)=>ast.ExprKind.FloatLit(x)
+CharLit(c)=>ast.ExprKind.CharLit(c)
+BoolLit(v)=>ast.ExprKind.BoolLit(v)
+Unit=>ast.ExprKind.Unit
+SelfValue=>ast.ExprKind.SelfValue
+SelfType=>ast.ExprKind.SelfType
+Continue=>ast.ExprKind.Continue
+Error=>ast.ExprKind.Error
+Ident(n)=>{
+match self.qualified(n){
+some(q)=>ast.ExprKind.Ident(q)
+none=>ast.ExprKind.Ident(n)
+}
+}
+StrLit(parts)=>{
+var out:List[ast.StrPart]=[]
+for p in parts{
+match p{
+PartText(t)=>out.push(ast.StrPart.PartText(t))
+PartExpr(x)=>out.push(ast.StrPart.PartExpr(self.expr(x)))
+}
+}
+ast.ExprKind.StrLit(out)
+}
+TupleLit(xs)=>ast.ExprKind.TupleLit(self.exprs(xs))
+ListLit(xs)=>ast.ExprKind.ListLit(self.exprs(xs))
+StructLit{ty,fields}=>{
+let nt=self.expr(ty)
+var out:List[ast.FieldInit]=[]
+for f in fields{
+out.push(ast.FieldInit{name:f.name,value:self.opt_expr(f.value)})
+}
+ast.ExprKind.StructLit{ty:nt,fields:out}
+}
+Unary{op,expr}=>ast.ExprKind.Unary{op:op,expr:self.expr(expr)}
+Binary{op,lhs,rhs}=>{
+let nl=self.expr(lhs)
+ast.ExprKind.Binary{op:op,lhs:nl,rhs:self.expr(rhs)}
+}
+Range{lo,hi,inclusive}=>{
+let nl=self.opt_expr(lo)
+ast.ExprKind.Range{lo:nl,hi:self.opt_expr(hi),inclusive:inclusive}
+}
+Call{callee,args}=>{
+let nc=self.expr(callee)
+var out:List[ast.Arg]=[]
+for a in args{
+out.push(ast.Arg{mode:a.mode,expr:self.expr(a.expr)})
+}
+ast.ExprKind.Call{callee:nc,args:out}
+}
+Index{base,args}=>{
+let nb=self.expr(base)
+ast.ExprKind.Index{base:nb,args:self.exprs(args)}
+}
+Field{base,name}=>ast.ExprKind.Field{base:self.expr(base),name:name}
+TupleField{base,index}=>ast.ExprKind.TupleField{base:self.expr(base),index:index}
+Try(x)=>ast.ExprKind.Try(self.expr(x))
+Comptime(x)=>ast.ExprKind.Comptime(self.expr(x))
+If{cond,then,else_}=>{
+let nc=self.expr(cond)
+let nt=self.block(then)
+ast.ExprKind.If{cond:nc,then:nt,else_:self.opt_expr(else_)}
+}
+Match{scrutinee,arms}=>{
+let ns=self.expr(scrutinee)
+var out:List[ast.Arm]=[]
+for arm in arms{
+let np=self.pat(arm.pat)
+let ng=self.opt_expr(arm.guard)
+out.push(ast.Arm{pat:np,guard:ng,body:self.expr(arm.body),span:arm.span})
+}
+ast.ExprKind.Match{scrutinee:ns,arms:out}
+}
+For{pat,iter,body}=>{
+let ni=self.expr(iter)
+let np=self.pat(pat)
+ast.ExprKind.For{pat:np,iter:ni,body:self.block(body)}
+}
+While{cond,body}=>{
+let nc=self.expr(cond)
+ast.ExprKind.While{cond:nc,body:self.block(body)}
+}
+Loop(b)=>ast.ExprKind.Loop(self.block(b))
+BlockExpr(b)=>ast.ExprKind.BlockExpr(self.block(b))
+Unsafe(b)=>ast.ExprKind.Unsafe(self.block(b))
+Closure{params,ret,body}=>{
+var out:List[ast.ClosureParam]=[]
+for p in params{
+self.binding(p.name)
+out.push(ast.ClosureParam{name:p.name,ty:self.opt_ty(p.ty)})
+}
+let nr=self.opt_ty(ret)
+ast.ExprKind.Closure{params:out,ret:nr,body:self.expr(body)}
+}
+Return(x)=>ast.ExprKind.Return(self.opt_expr(x))
+Break(x)=>ast.ExprKind.Break(self.opt_expr(x))
+With{name,value,body}=>{
+self.binding(name)
+let nv=self.expr(value)
+ast.ExprKind.With{name:name,value:nv,body:self.block(body)}
+}
+}
+ast.Expr{kind:kind,span:e.span}
+}
+}

@@ -74,17 +74,69 @@ var out:List[sir.Func]=[]
 for f0 in funcs{
 var f=f0
 split_edges(mut f)
-take_fields(mut f)
+take_fields(mut f,cx,borrowed)
 insert_func(mut f,cx,borrowed)
 out.push(f)
 }
 out
 }
 // Find `x = field s.i` ... `set_field s.i = y` pairs around a consuming update of `x`
-// (`s.items.push(v)`), and turn them into `take_field`/`put_field`, which update a unique
+// (`s.items.push(v)`, or a call that takes it as a `mut` or `own` argument: `s.asm.emit(b)`), and turn them into `take_field`/`put_field`, which update a unique
 // struct's field in place instead of copying a field that looks shared only because the
 // struct still points at it.
-fn take_fields(mut f:sir.Func){
+// Whether a value of type `t` can hold neither a closure nor (a part of) a struct of the ADT `avoid`:
+// so a function returning it cannot have kept a reference to that struct.
+fn plain_data(cx:tyctx.Cx,t:types.Ty,avoid:Opt[Int],mut seen:List[Int])->Bool{
+match t{
+TTuple(ts)=>return all_plain(cx,ts,avoid,mut seen)
+TBuiltin(_,ts)=>return all_plain(cx,ts,avoid,mut seen)
+TAdt(id,ts)=>{
+if avoid==some(id){
+return false
+}
+if not all_plain(cx,ts,avoid,mut seen){
+return false
+}
+if seen.contains(id){
+return true
+}
+seen.push(id)
+match cx.adts[id].kind{
+StructKind(fs)=>{
+for fd in fs{
+if not plain_data(cx,fd.ty,avoid,mut seen){
+return false
+}
+}
+}
+EnumKind(vs)=>{
+for v in vs{
+for fd in v.fields{
+if not plain_data(cx,fd.ty,avoid,mut seen){
+return false
+}
+}
+}
+}
+}
+return true
+}
+TFn(_,_,_)=>return false
+TDyn(_)=>return false
+TVar(_)=>return false
+TError=>return false
+_=>return true
+}
+}
+fn all_plain(cx:tyctx.Cx,ts:List[types.Ty],avoid:Opt[Int],mut seen:List[Int])->Bool{
+for x in ts{
+if not plain_data(cx,x,avoid,mut seen){
+return false
+}
+}
+true
+}
+fn take_fields(mut f:sir.Func,cx:tyctx.Cx,borrowed:List[List[Bool]]){
 let nb=f.blocks.len()
 let max=1000000000
 // Where each value is defined, and every use of it as (block, position; `max` for the terminator).
@@ -162,9 +214,45 @@ if q<0{
 continue
 }
 let take=insts[q]
-// Between the two, nothing else touches the struct.
+// Between the two, nothing else touches the struct, except observers: reads of its other
+// fields and calls that only borrow it and return plain data (the arguments of
+// `s.asm.emit(s.frame, s.mem(i))`). Those cannot keep a reference to the struct.
 let all=uses.get(s).unwrap_or([])
-if all.any(|u|u.0==b and u.1>q and u.1<p){
+var s_adt:Opt[Int]=none
+match f.values[s].ty{
+TAdt(id,_)=>s_adt=some(id)
+_=>{}
+}
+var busy=false
+for u in all{
+if u.0==b and u.1>q and u.1<p{
+var observer=false
+let v=insts[u.1]
+match inst_of(f,v){
+some(IField(s2,j))=>{
+observer=s2==s and j!=i
+}
+some(ICall(fid,args))=>{
+let modes=borrowed[fid]
+var all_borrowed=true
+for j in 0..args.len(){
+if j<modes.len()and not modes[j]{
+all_borrowed=false
+}
+}
+if all_borrowed{
+var seen:List[Int]=[]
+observer=plain_data(cx,f.values[v].ty,s_adt,mut seen)
+}
+}
+_=>{}
+}
+if not observer{
+busy=true
+}
+}
+}
+if busy{
 continue
 }
 // The taken field is used once: consumed by an update between the two.
@@ -179,6 +267,21 @@ if tb==b and tk>q and tk<p{
 match inst_of(f,insts[tk]){
 some(IBuiltin(n,args))=>{
 consumed=args.first()==some(take)and builtin_consumes(n,0)
+}
+// A user function that takes the field over (a `mut` or `own` parameter), exactly once.
+some(ICall(fid,args))=>{
+let modes=borrowed[fid]
+var times=0
+var owned=false
+for j in 0..args.len(){
+if args[j]==take{
+times+=1
+if j<modes.len()and not modes[j]{
+owned=true
+}
+}
+}
+consumed=times==1 and owned
 }
 _=>{}
 }
