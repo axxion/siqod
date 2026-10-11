@@ -1,4 +1,4 @@
-"""Token cost of solutions, by construct, under a BPE-like model.
+"""Token cost of solutions: a real tokenizer when `tiktoken` is installed, else a model.
 
     python tokens.py <solutions-dir> [<baseline-dir>] [--top N]
 
@@ -114,6 +114,14 @@ def cost(src, ext):
     return total, cats, idents, puncts
 
 
+try:
+    import tiktoken
+
+    _ENC = tiktoken.get_encoding("cl100k_base")
+except Exception:  # not installed, or no vocabulary available offline
+    _ENC = None
+
+
 def load(folder):
     out = {}
     for f in sorted(os.listdir(folder)):
@@ -131,6 +139,8 @@ def summarize(label, sols, names):
     for n in names:
         ext, src = sols[n]
         t, c, i, p = cost(src, ext)
+        if _ENC is not None:
+            t = len(_ENC.encode(src))
         total += t
         cats.update(c)
         idents.update(i)

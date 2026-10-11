@@ -7,10 +7,10 @@ When the compiler reports an error, its fix is usually exact: apply it.
 
 ```siqod
 /// Prints the arguments, numbered.
-var i = 1
-for arg in args() {
-    print("{i}: {arg}")
-    i += 1
+var i=1
+for arg in args(){
+print("{i}: {arg}")
+i+=1
 }
 ```
 
@@ -19,7 +19,7 @@ Statements at the top of a file are the body of `main` (a file cannot also defin
 - A file is a module. `main` is the entry point; it needs no `pub` and no effect list (private functions have their effects inferred). `siq run file.sq -- args`, `siq build file.sq`.
 - `print(value)` (any `Show` value) and `args()` are always in scope; `io.` and `env.` members need no `use`. A local may take the name `args`. `s.int_or(0)` is `s.parse_int().unwrap_or(0)`; `s.float_or(0.0)` likewise.
 - `use std.<module>` imports a library module; members are reached as `module.name`. In a package, `use pkg.net.http` imports `src/net/http.sq`; only its `pub` items are visible.
-- No semicolons: a newline ends a statement. Braces delimit blocks. Indent with four spaces.
+- No semicolons: a newline ends a statement. Braces delimit blocks. Write code in the compact layout shown in every block (it costs the fewest tokens, and `siq fmt` produces it): no indentation, no blank lines, a space only where two tokens would otherwise merge (`a+b==c`, `f(x,y)`, `if x{`, `}else{`, but `let x`).
 - Comments: `//` and `///` (documentation, before items). No block comments.
 - A line continues when it ends with an operator, `,`, `=`, `->` or `=>`, or when the next line starts with `.`.
 
@@ -61,31 +61,29 @@ Unused bindings warn; prefix them with `_` (`let _unused = f()`).
 ## Control flow
 
 ```siqod
-fn classify(n: Int) -> Str {
-    if n < 0 {
-        "negative"
-    } else if n == 0 {
-        "zero"
-    } else {
-        "positive"
-    }
+fn classify(n:Int)->Str{
+if n<0{
+"negative"
+}else if n==0{
+"zero"
+}else{
+"positive"
 }
-
-fn sum_to(n: Int) -> Int {
-    var total = 0
-    for i in 0..n + 1 {
-        total += i
-    }
-    total
 }
-
-fn first_negative(xs: List[Int]) -> Opt[Int] {
-    for x in xs {
-        if x < 0 {
-            return some(x)
-        }
-    }
-    none
+fn sum_to(n:Int)->Int{
+var total=0
+for i in 0..n+1{
+total+=i
+}
+total
+}
+fn first_negative(xs:List[Int])->Opt[Int]{
+for x in xs{
+if x<0{
+return some(x)
+}
+}
+none
 }
 ```
 
@@ -97,23 +95,20 @@ fn first_negative(xs: List[Int]) -> Opt[Int] {
 ## Functions and closures
 
 ```siqod
-fn add(a: Int, b: Int) -> Int {
-    a + b
+fn add(a:Int,b:Int)->Int{
+a+b
 }
-
-fn bump(mut counter: Int) {
-    counter += 1
+fn bump(mut counter:Int){
+counter+=1
 }
-
-fn twice(f: |Int| -> Int, x: Int) -> Int {
-    f(f(x))
+fn twice(f:|Int|->Int,x:Int)->Int{
+f(f(x))
 }
-
-fn demo() -> Int {
-    var c = 0
-    bump(mut c)
-    let inc = |x| x + 1
-    twice(inc, c) + add(1, 2)
+fn demo()->Int{
+var c=0
+bump(mut c)
+let inc=|x|x+1
+twice(inc,c)+add(1,2)
 }
 ```
 
@@ -124,34 +119,30 @@ fn demo() -> Int {
 ## Structs, enums, matching
 
 ```siqod
-@derive(Eq, Show)
-struct Point {
-    x: Float
-    y: Float
+@derive(Eq,Show)
+struct Point{
+x:Float
+y:Float
 }
-
-enum Shape {
-    Circle(Float)
-    Rect { w: Float, h: Float }
-    Empty
+enum Shape{
+Circle(Float)
+Rect{w:Float,h:Float}
+Empty
 }
-
-fn area(s: Shape) -> Float {
-    match s {
-        Circle(r) => 3.14159 * r * r
-        Rect { w, h } => w * h
-        Empty => 0.0
-    }
+fn area(s:Shape)->Float{
+match s{
+Circle(r)=>3.14159*r*r
+Rect{w,h}=>w*h
+Empty=>0.0
 }
-
-fn origin_distance(p: Point) -> Float {
-    p.x * p.x + p.y * p.y
 }
-
-fn shapes() -> Float {
-    let p = Point { x: 3.0, y: 4.0 }
-    let total = area(Shape.Circle(1.0)) + area(Shape.Rect { w: 2.0, h: 3.0 })
-    total + origin_distance(p)
+fn origin_distance(p:Point)->Float{
+p.x*p.x+p.y*p.y
+}
+fn shapes()->Float{
+let p=Point{x:3.0,y:4.0}
+let total=area(Shape.Circle(1.0))+area(Shape.Rect{w:2.0,h:3.0})
+total+origin_distance(p)
 }
 ```
 
@@ -163,32 +154,27 @@ fn shapes() -> Float {
 ## Traits and generics
 
 ```siqod
-trait Describe {
-    fn describe(self) -> Str
+trait Describe{
+fn describe(self)->Str
 }
-
-struct Dog {
-    name: Str
+struct Dog{
+name:Str
 }
-
-impl Describe for Dog {
-    fn describe(self) -> Str {
-        "dog {self.name}"
-    }
+impl Describe for Dog{
+fn describe(self)->Str{
+"dog {self.name}"
 }
-
-impl Dog {
-    fn new(name: Str) -> Dog {
-        Dog { name: name }
-    }
 }
-
-fn largest[T: Ord](a: T, b: T) -> T {
-    if a > b { a } else { b }
+impl Dog{
+fn new(name:Str)->Dog{
+Dog{name:name}
 }
-
-fn describe_all[T: Describe](xs: List[T]) -> List[Str] {
-    xs.map(|x| x.describe())
+}
+fn largest[T:Ord](a:T,b:T)->T{
+if a>b{a}else{b}
+}
+fn describe_all[T:Describe](xs:List[T])->List[Str]{
+xs.map(|x|x.describe())
 }
 ```
 
@@ -201,19 +187,17 @@ fn describe_all[T: Describe](xs: List[T]) -> List[Str] {
 
 ```siqod
 use std.fs
-
-enum LoadErr {
-    Io(fs.Err)
-    Empty
+enum LoadErr{
+Io(fs.Err)
+Empty
 }
-
-fn first_line(path: Str) -> Res[Str, LoadErr] !fs {
-    let text = fs.read_text(path)?
-    let lines = text.split("\n")
-    if lines.is_empty() or lines[0].is_empty() {
-        return err(LoadErr.Empty)
-    }
-    ok(lines[0])
+fn first_line(path:Str)->Res[Str,LoadErr]!fs{
+let text=fs.read_text(path)?
+let lines=text.split("\n")
+if lines.is_empty()or lines[0].is_empty(){
+return err(LoadErr.Empty)
+}
+ok(lines[0])
 }
 ```
 
@@ -244,33 +228,30 @@ A function lists what it may do after its return type: `fn f() -> Int !io !panic
 ## Contracts and tests
 
 ```siqod
-fn isqrt(n: Int) -> Int
-    requires n >= 0
-    ensures |r| r * r <= n
+fn isqrt(n:Int)->Int
+requires n>=0
+ensures|r|r*r<=n
 {
-    var r = 0
-    while (r + 1) * (r + 1) <= n {
-        r += 1
-    }
-    r
+var r=0
+while(r+1)*(r+1)<=n{
+r+=1
 }
-
-struct Span {
-    lo: Int
-    hi: Int
-    invariant lo <= hi
+r
 }
-
-test "isqrt rounds down" {
-    assert isqrt(10) == 3
-    assert isqrt(0) == 0
+struct Span{
+lo:Int
+hi:Int
+invariant lo<=hi
 }
-
-prop "isqrt is the floor" (n: Int) {
-    if n >= 0 and n < 1000000 {
-        let r = isqrt(n)
-        assert r * r <= n and (r + 1) * (r + 1) > n
-    }
+test"isqrt rounds down"{
+assert isqrt(10)==3
+assert isqrt(0)==0
+}
+prop"isqrt is the floor"(n:Int){
+if n>=0 and n<1000000{
+let r=isqrt(n)
+assert r*r<=n and(r+1)*(r+1)>n
+}
 }
 ```
 
@@ -317,24 +298,22 @@ Mutating methods (`push`, `sort`, `insert`, ...) need a `var`.
 
 ```siqod
 @link("m")
-extern "c" {
-    fn cbrt(x: Float) -> Float
+extern"c"{
+fn cbrt(x:Float)->Float
 }
-
 @layout(c)
-struct Pair {
-    a: I32
-    b: I32
+struct Pair{
+a:I32
+b:I32
 }
-
-fn foreign(x: Float) -> Float !ffi !unsafe {
-    unsafe {
-        let p: Ptr[Pair] = Ptr.alloc(1)
-        p.write(Pair { a: 1, b: 2 })
-        let sum = p.read().a + p.read().b
-        p.free()
-        cbrt(x) + sum.to[Float]()
-    }
+fn foreign(x:Float)->Float!ffi!unsafe{
+unsafe{
+let p:Ptr[Pair]=Ptr.alloc(1)
+p.write(Pair{a:1,b:2})
+let sum=p.read().a+p.read().b
+p.free()
+cbrt(x)+sum.to[Float]()
+}
 }
 ```
 

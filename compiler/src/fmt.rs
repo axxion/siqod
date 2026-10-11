@@ -1,18 +1,15 @@
 //! `siq fmt`: the canonical layout of Siqod source.
 //!
 //! The formatter works on tokens, so comments and literals pass through
-//! unchanged and the token sequence is preserved exactly. Line breaks are
-//! kept as written (newlines end statements), runs of blank lines collapse
-//! to one, and blank lines next to braces are removed. Within a line,
-//! spacing follows fixed rules per token pair. Indentation is four spaces
-//! per line that opened a bracket still open at the start of the line, so
-//! `f(x, |y| {` indents its body once.
+//! unchanged and the token sequence is preserved exactly. Line breaks are kept
+//! as written (newlines end statements) and blank lines go. The layout is the
+//! one that costs the fewest tokens, since machines write and read the code:
+//! no indentation, and a space only where two tokens would otherwise lex
+//! differently (`a+b==c`, `f(x,y)`, `if x{`, `}else{`, but `let x`).
 
 use crate::diag::Diag;
 use crate::lexer;
 use crate::token::Tok;
-
-const INDENT: &str = "    ";
 
 enum Piece<'a> {
     Token(&'a Tok),
@@ -60,71 +57,44 @@ enum Role {
 #[derive(Default)]
 struct Printer<'a> {
     out: String,
-    /// Open brackets, each with the output line it was opened on.
-    open: Vec<usize>,
-    line: usize,
     /// Inside closure parameters `|...|`.
     in_params: bool,
-    /// Previous token on the current line, with its role.
+    /// Previous token on the current line, with its role and text.
     prev: Option<(&'a Tok, Role)>,
+    prev_text: String,
 }
 
 impl<'a> Printer<'a> {
     fn run(mut self, src: &str, items: &'a [Item<'a>]) -> String {
         let mut last_hi: Option<usize> = None;
-        let mut last_was_open_brace = false;
-        // Last token of the previous line.
-        let mut prev_line_end: Option<&Tok> = None;
-        for (n, item) in items.iter().enumerate() {
+        for item in items {
             let text = src[item.lo..item.hi].trim_end();
             let breaks = last_hi.map_or(0, |hi| src[hi..item.lo].matches('\n').count());
             let starts_line = last_hi.is_none() || breaks > 0;
             if starts_line {
                 if last_hi.is_some() {
-                    let before_close = matches!(item.piece, Piece::Token(Tok::RBrace));
-                    self.newline(breaks > 1 && !last_was_open_brace && !before_close);
+                    self.out.push('\n');
                 }
-                prev_line_end = self.prev.map(|(t, _)| t).or(prev_line_end);
                 self.prev = None;
             }
             match &item.piece {
                 Piece::Comment => {
                     if !starts_line {
                         self.out.push(' ');
-                    } else {
-                        self.indent(0, false);
                     }
                     self.out.push_str(text);
-                    last_was_open_brace = false;
                 }
                 Piece::Token(t) => {
-                    if is_closer(t) {
-                        self.open.pop();
-                    }
                     let role = self.role(t);
-                    if starts_line {
-                        // Brackets closed by the run of closers starting the line do not indent it.
-                        let mut closing = 0;
-                        for (k, i) in items[n..].iter().enumerate() {
-                            let joined = k == 0 || !src[items[n + k - 1].hi..i.lo].contains('\n');
-                            if !joined || !matches!(&i.piece, Piece::Token(t) if is_closer(t)) {
-                                break;
-                            }
-                            closing += 1;
-                        }
-                        let closing = if is_closer(t) { closing - 1 } else { 0 };
-                        self.indent(closing, continues(t, prev_line_end));
-                    } else if let Some((p, prole)) = self.prev
-                        && space(p, prole, t, role)
+                    if !starts_line
+                        && let Some((_, prole)) = self.prev
+                        && space(prole, role, &self.prev_text, text)
                     {
                         self.out.push(' ');
                     }
                     self.out.push_str(text);
-                    if matches!(t, Tok::LParen | Tok::LBracket | Tok::LBrace) {
-                        self.open.push(self.line);
-                    }
                     self.prev = Some((t, role));
-                    last_was_open_brace = **t == Tok::LBrace;
+                    self.prev_text = text.to_string();
                 }
             }
             last_hi = Some(item.hi);
@@ -148,67 +118,30 @@ impl<'a> Printer<'a> {
             _ => Role::Plain,
         }
     }
-
-    /// One level per distinct line with brackets still open (ignoring the
-    /// `closing` innermost ones), plus one for a continuation line.
-    fn indent(&mut self, closing: usize, continuation: bool) {
-        let mut lines = self.open[..self.open.len() - closing.min(self.open.len())].to_vec();
-        lines.dedup();
-        for _ in 0..lines.len() + continuation as usize {
-            self.out.push_str(INDENT);
-        }
-    }
-
-    fn newline(&mut self, blank: bool) {
-        while self.out.ends_with(' ') {
-            self.out.pop();
-        }
-        self.out.push('\n');
-        if blank {
-            self.out.push('\n');
-        }
-        self.line += 1;
-    }
 }
 
-/// Whether a space separates `a` and `b` on one line.
-fn space(a: &Tok, ra: Role, b: &Tok, rb: Role) -> bool {
-    use Tok::*;
-    match (a, b) {
-        (LBrace, RBrace) => return false,
-        (LBrace, _) | (_, RBrace) => return true,
-        (_, LBrace) => return !matches!(a, LParen | LBracket),
-        _ => {}
-    }
+/// Whether a space separates two tokens on one line.
+fn space(ra: Role, rb: Role, at: &str, bt: &str) -> bool {
+    // `|x|` hugs its parameters, and a prefix operator its operand.
     if ra == Role::Prefix || ra == Role::OpenBar || rb == Role::CloseBar {
         return false;
     }
-    if matches!(a, LParen | LBracket | Dot | DotDot | DotDotEq | At | Bang | Tilde) {
-        return false;
-    }
-    if matches!(b, RParen | RBracket | Comma | Dot | DotDot | DotDotEq | Question | Colon) {
-        return false;
-    }
-    // Calls, generics and indexing attach: `f(x)`, `List[Int]`, `xs[0]`, `"ab"[0]`.
-    match b {
-        LParen => !matches!(a, Ident(_) | RParen | RBracket | SelfValue | SelfType),
-        LBracket => !matches!(a, Ident(_) | RParen | RBracket | SelfValue | SelfType | Str(_) | Impl),
-        _ => true,
-    }
+    !glues(at, bt)
 }
 
-/// A line continuing the previous statement is indented once more: method
-/// chains, contract clauses, and lines after a trailing binary operator.
-fn continues(first: &Tok, prev_line_end: Option<&Tok>) -> bool {
-    use Tok::*;
-    matches!(first, Dot | Requires | Ensures)
-        || prev_line_end.is_some_and(|t| {
-            matches!(t, Plus | Minus | Star | Slash | Percent | And | Or | EqEq | NotEq | Lt | Le | Gt | Ge | Eq | PlusEq | MinusEq | StarEq | SlashEq | PercentEq | Arrow | FatArrow | Amp | Pipe | Caret | Shl | Shr)
-        })
-}
-
-fn is_closer(t: &Tok) -> bool {
-    matches!(t, Tok::RParen | Tok::RBracket | Tok::RBrace)
+/// Whether `a` directly followed by `b` still reads as those two tokens
+/// (`a/b` does, `a/` followed by `/b` would start a comment).
+fn glues(a: &str, b: &str) -> bool {
+    // Brackets are single-character tokens that never merge with a neighbour.
+    let bracket = |t: &str| matches!(t, "(" | ")" | "[" | "]" | "{" | "}");
+    if bracket(a) || bracket(b) {
+        return true;
+    }
+    let joined = format!("{a}{b}");
+    let mut diags: Vec<Diag> = vec![];
+    let lexed = lexer::lex(&joined, &mut diags);
+    let toks: Vec<_> = lexed.tokens.iter().filter(|t| !matches!(t.tok, Tok::Newline | Tok::Eof)).collect();
+    lexed.comments.is_empty() && toks.len() == 2 && &joined[toks[0].span.lo as usize..toks[0].span.hi as usize] == a
 }
 
 /// Tokens after which `-`, `*` or `|` is a binary operator.
@@ -230,17 +163,20 @@ mod tests {
     #[test]
     fn messy_code_gets_the_canonical_layout() {
         let messy = "use std.io\n\n\n\nstruct  P{x:Int,y :Int}\nfn add(a:Int,b:Int)->Int!io{\n\n  let s=a+b   // sum\n      io.print( \"{s}\" )\n  if s> -1 and not false {return s*2}\n\n\n  s\n\n}\nfn chain(xs:List[Int])->List[Int]{\nxs\n.filter(|x|x%2==0)\n.map(|x|-x)\n}\nfn g()->Int\nrequires 1>0\n{\nlet f=||1\nlet v=[1,2][0..1]\nf()+v.len()\n}\n";
-        let want = "use std.io\n\nstruct P { x: Int, y: Int }\nfn add(a: Int, b: Int) -> Int !io {\n    let s = a + b // sum\n    io.print(\"{s}\")\n    if s > -1 and not false { return s * 2 }\n\n    s\n}\nfn chain(xs: List[Int]) -> List[Int] {\n    xs\n        .filter(|x| x % 2 == 0)\n        .map(|x| -x)\n}\nfn g() -> Int\n    requires 1 > 0\n{\n    let f = || 1\n    let v = [1, 2][0..1]\n    f() + v.len()\n}\n";
         let got = format(messy).unwrap();
-        assert_eq!(got, want);
         assert_eq!(tokens(&got), tokens(messy));
+        // No indentation, no blank lines, no space the lexer does not need.
+        assert!(!got.contains("\n\n") && !got.lines().any(|l| l.starts_with(' ')), "{got}");
+        assert!(got.contains("struct P{x:Int,y:Int}") && got.contains("let s=a+b // sum") && got.contains(".map(|x|-x)"), "{got}");
+        assert_eq!(format(&got).unwrap(), got);
     }
 
     #[test]
-    fn nested_brackets_indent_once_per_line() {
-        let src = "fn f() {\nlet xs = run(1, |x| {\nx +\n1\n})\nmatch xs {\nsome(v) => {\nv\n}\nnone => 0\n}\n}\n";
-        let want = "fn f() {\n    let xs = run(1, |x| {\n        x +\n            1\n    })\n    match xs {\n        some(v) => {\n            v\n        }\n        none => 0\n    }\n}\n";
-        assert_eq!(format(src).unwrap(), want);
+    fn spaces_stay_where_tokens_would_merge() {
+        let src = "fn f(a: Int) -> Int {\nlet b = a - -1\nlet c = a / 2 // half\nif b < 0 and a > 1 { return 0 }\nb | c\n}\n";
+        let got = format(src).unwrap();
+        assert_eq!(tokens(&got), tokens(src));
+        assert!(got.contains("a--1") && got.contains("a/2 // half") && got.contains("b<0 and a>1{"), "{got}");
     }
 
     #[test]

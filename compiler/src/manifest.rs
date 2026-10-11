@@ -493,7 +493,7 @@ impl Package {
 pub fn template(name: &str) -> Vec<(&'static str, String)> {
     vec![
         ("siq.toml", format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[caps]\nallow = [\"io\"]\n")),
-        ("src/main.sq", "fn main() {\n    print(\"Hello, world!\")\n}\n".to_string()),
+        ("src/main.sq", "fn main(){\nprint(\"Hello, world!\")\n}\n".to_string()),
         (".gitignore", "/target\n".to_string()),
     ]
 }

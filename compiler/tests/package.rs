@@ -88,7 +88,7 @@ fn fmt_and_fix_cover_every_source_file() {
     assert!(!out.status.success());
     assert!(text(&out.stdout).contains("http.sq"));
     assert!(siq(&pkg, &["fmt"]).status.success());
-    assert_eq!(std::fs::read_to_string(pkg.join("src/net/http.sq")).unwrap().replace("\r\n", "\n"), "fn f() -> Int {\n    1\n}\n");
+    assert_eq!(std::fs::read_to_string(pkg.join("src/net/http.sq")).unwrap().replace("\r\n", "\n"), "fn f()->Int{\n1\n}\n");
     assert!(siq(&pkg, &["fmt", "--check"]).status.success());
     let _ = std::fs::remove_dir_all(&dir);
 }

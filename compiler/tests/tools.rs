@@ -15,13 +15,13 @@ const BROKEN: &str = "enum Shape {\n    Circle(Float)\n    Square(Float)\n}\nfn 
 fn fix_applies_safe_patches_and_guesses_only_on_request() {
     let file = SourceFile::new("t.sq", BROKEN);
     let safe = tools::fix(&file, false);
-    assert!(safe.text.contains("let _unused = 3"));
+    assert!(safe.text.contains("let _unused=3"));
     assert!(safe.text.contains("twcie(2)"), "spelling guesses wait for --all");
     assert!(!safe.text.contains("todo()"), "placeholders wait for --all");
     assert_eq!(safe.applied, 1);
     let all = tools::fix(&file, true);
     assert!(all.text.contains("twice(2)"));
-    assert!(all.text.contains("        Square(_) => todo()\n"), "{}", all.text);
+    assert!(all.text.contains("Square(_)=>todo()\n"), "{}", all.text);
     assert!(!siqod::diag::has_errors(&all.remaining));
     // Nothing is left to do.
     let again = tools::fix(&SourceFile::new("t.sq", all.text.clone()), true);
@@ -50,7 +50,7 @@ fn ctx_gives_signatures_docs_and_mentioned_types() {
     assert!(ty.contains("    /// The origin.\n    pub fn origin() -> P\n") && ty.contains("pub fn sum(self) -> Int"));
     assert!(!ty.contains("secret"), "private methods are not part of the type's interface");
     assert_eq!(tools::ctx(&p, "P.sum").unwrap(), "impl P {\n    pub fn sum(self) -> Int\n}\n");
-    assert!(tools::ctx(&p, "List.push").unwrap().contains("pub fn push(mut self, item: T)"));
+    assert!(tools::ctx(&p, "List.push").unwrap().contains("pub fn push(mut self,item:T)"));
     assert_eq!(tools::ctx(&p, "dsit").unwrap_err(), "no item named `dsit`; did you mean `dist`?");
 }
 
@@ -62,11 +62,11 @@ fn api_lists_public_items_without_bodies() {
     assert!(!out.contains("helper") && !out.contains("secret") && !out.contains("self.y"));
     let (_, p) = project("use std.fs\n");
     let fs = tools::api(&p, Some("fs"));
-    assert!(fs.contains("pub fn read_text(path: Str) -> Res[Str, fs.Err] !fs\n"));
+    assert!(fs.contains("pub fn read_text(path:Str)->Res[Str,fs.Err]!fs\n"));
     assert!(!fs.contains("sys_read") && !fs.contains("@intrinsic") && !fs.contains("status == 0"));
     // Library structs hide private fields.
     let (_, p) = project("pub fn main() {\n}\n");
-    assert!(tools::api(&p, Some("core")).contains("pub struct Map[K, V]\n"));
+    assert!(tools::api(&p, Some("core")).contains("pub struct Map[K,V]\n"));
 }
 
 #[test]

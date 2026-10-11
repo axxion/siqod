@@ -108,8 +108,8 @@ fn diagnostics_hover_formatting_and_shutdown() {
     c.open("file:///m.sq", messy);
     let edits = c.request("textDocument/formatting", "{\"textDocument\":{\"uri\":\"file:///m.sq\"},\"options\":{}}");
     let edit = &edits.get("result").unwrap().as_array().unwrap()[0];
-    assert_eq!(edit.get("newText").and_then(Value::as_str), Some("fn f() -> Int {\n    1\n}\n"));
-    c.open("file:///ok.sq", "fn f() -> Int {\n    1\n}\n");
+    assert_eq!(edit.get("newText").and_then(Value::as_str), Some("fn f()->Int{\n1\n}\n"));
+    c.open("file:///ok.sq", "fn f()->Int{\n1\n}\n");
     let none = c.request("textDocument/formatting", "{\"textDocument\":{\"uri\":\"file:///ok.sq\"},\"options\":{}}");
     assert!(none.get("result").unwrap().as_array().unwrap().is_empty());
 

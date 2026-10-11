@@ -62,3 +62,14 @@ After the library helpers (E.1), the shorter references (E.2), `print` of any va
 | 25-task subset, Python | 46.8 |
 
 What is left is mostly punctuation (56%): calls, closures, string quotes. Layout blocks (E.4) would remove most braces and are still open.
+
+## A real tokenizer
+
+`tokens.py` uses `tiktoken` (`cl100k_base`) when it is installed; the model is the fallback. The real vocabulary changed three conclusions:
+
+- **Exotic symbols cost more, not less.** `λ` and `→` are one token, but `∀`, `≠`, `≤` are two and `⊕` three. Plain ASCII punctuation pairs (`){`, `})`, `")`, `=>`, `->`, `()`) are one token each. Keywords are already one token, so renaming them gains nothing.
+- **Whitespace is the waste.** A line break with four spaces of indentation is two tokens, a bare line break one. Spaces around operators are separate tokens. Removing indentation saves 6%, tight operators 5.6%, no space after commas 1.3%, closing braces on their own lines only 3.5%.
+- **So the layout is canonical and compact.** `siq fmt` writes no indentation, no blank lines, and a space only where two tokens would otherwise lex differently (`a+b==c`, `f(x,y)`, `if x{`, `}else{`, `let x`). The library, examples, references and the spec are in that layout. The 100 references went from 73 to 61 tokens on the real tokenizer; the 25-task subset is 31.5 against Python's 36.3.
+
+The compact layout costs readability that nobody needs and keeps every token of meaning. Whether models write it as reliably as the usual layout is a question for the generation benchmark with real models (1.15f).
+
