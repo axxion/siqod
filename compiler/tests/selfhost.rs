@@ -1042,6 +1042,7 @@ fn code_generation_of_library_operations_in_siqod_matches_the_code_generation_in
     let exe = build();
     let mut files = vec![];
     sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/lib"), &mut files);
+    sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/comptime"), &mut files);
     sources(&root.join("examples"), &mut files);
     sources(&root.join("bench/perf"), &mut files);
     sources(&root.join("bench/gen/reference"), &mut files);
@@ -1123,7 +1124,7 @@ fn siqod_executable(exe: &Path, scratch: &Path, text: &str, std_dir: &Path, targ
     let out = std::process::Command::new(exe).arg("build").arg(&input).arg("--std").arg(std_dir).arg("-o").arg(&output).arg("--target").arg(target).output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout).replace('\r', "");
     // A rejected program ends with status 1 and `error:` lines; anything else is a crash.
-    assert!(stdout.starts_with("wrote ") || stdout.lines().all(|l| l.starts_with("error: ")) && !stdout.is_empty(), "the Siqod compiler crashed\n{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+    assert!(stdout.starts_with("wrote ") || stdout.lines().all(|l| l.starts_with("error: ") || l.starts_with("error[")) && !stdout.is_empty(), "the Siqod compiler crashed\n{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
     if stdout.starts_with("wrote ") {
         Ok(std::fs::read(&output).unwrap())
     } else {
@@ -1137,6 +1138,7 @@ fn executable_programs() -> Vec<PathBuf> {
     let mut files = vec![];
     sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/heap"), &mut files);
     sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/lib"), &mut files);
+    sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/comptime"), &mut files);
     sources(&root.join("examples"), &mut files);
     sources(&root.join("bench/perf"), &mut files);
     sources(&root.join("bench/gen/reference"), &mut files);
@@ -1144,7 +1146,7 @@ fn executable_programs() -> Vec<PathBuf> {
 }
 
 /// Compare the executables of every program for `target` byte for byte; returns (identical, rejected by both,
-/// skipped for `comptime`).
+/// skipped for `comptime`: none any more).
 fn compare_executables(target: &str) -> (usize, usize, usize) {
     let exe = build();
     let std_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("std");
@@ -1179,8 +1181,8 @@ fn compare_executables(target: &str) -> (usize, usize, usize) {
 #[test]
 fn linux_executables_written_in_siqod_are_byte_identical_to_the_ones_written_in_rust() {
     let (same, rejected, comptime) = compare_executables("linux");
-    assert!(same >= 140, "{same} executables compared");
-    assert!(comptime <= 1, "{comptime} programs skipped for comptime");
+    assert!(same >= 160, "{same} executables compared");
+    assert_eq!(comptime, 0, "programs skipped for comptime");
     assert!(rejected >= 2, "{rejected} rejected programs compared");
 }
 
@@ -1188,8 +1190,8 @@ fn linux_executables_written_in_siqod_are_byte_identical_to_the_ones_written_in_
 #[test]
 fn windows_executables_written_in_siqod_are_byte_identical_to_the_ones_written_in_rust() {
     let (same, rejected, comptime) = compare_executables("windows");
-    assert!(same >= 140, "{same} executables compared");
-    assert!(comptime <= 1, "{comptime} programs skipped for comptime");
+    assert!(same >= 160, "{same} executables compared");
+    assert_eq!(comptime, 0, "programs skipped for comptime");
     assert!(rejected >= 2, "{rejected} rejected programs compared");
 }
 
@@ -1341,6 +1343,122 @@ fn packages_in_siqod_lower_like_the_packages_in_rust() {
     {
         let run = std::process::Command::new(app.join("target/demo.exe")).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n"), "(3, 4)\n25\nhello, ada\nhey!\nfirst\n");
+    }
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+/// The programs that use `comptime` (`tests/comptime`, and the concurrency example).
+fn comptime_programs() -> Vec<PathBuf> {
+    let mut files = vec![];
+    sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/comptime"), &mut files);
+    files.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/concurrency.sq"));
+    files
+}
+
+/// Programs whose `comptime` evaluation fails (`tests/comptime_err`).
+fn comptime_failures() -> Vec<PathBuf> {
+    let mut files = vec![];
+    sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/comptime_err"), &mut files);
+    files
+}
+
+/// `comptime` evaluation in Siqod (an SIR interpreter) leaves the same program as the Rust one: the SIR after
+/// evaluation and reference counting is the same text, and differs from the program before evaluation.
+#[test]
+fn comptime_evaluation_in_siqod_matches_the_interpreter_in_rust() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let exe = build();
+    let scratch = std::env::temp_dir().join(format!("siqod-ctcmp-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let input = scratch.join("input.sq");
+    let files = comptime_programs();
+    assert!(files.len() >= 20, "{} comptime programs", files.len());
+    for path in &files {
+        let case = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        let want = match siqod::driver::built_text(&case) {
+            Some(Ok(text)) => text,
+            other => panic!("{name}: the Rust compiler does not build it: {other:?}"),
+        };
+        let before = siqod::driver::lowered_text(&case, true).unwrap();
+        assert!(want != before, "{name}: nothing was evaluated");
+        std::fs::write(&input, &case).unwrap();
+        let out = std::process::Command::new(&exe).arg("sir").arg(&input).arg(root.join("compiler/std")).arg("rc").arg("comptime").output().unwrap();
+        assert!(out.status.success(), "{name}: the Siqod compiler crashed\n{}", String::from_utf8_lossy(&out.stderr));
+        let got = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+        if want.trim_end() != got.trim_end() {
+            let (w, g): (Vec<&str>, Vec<&str>) = (want.lines().collect(), got.lines().collect());
+            let at = w.iter().zip(&g).position(|(a, b)| a != b).unwrap_or(w.len().min(g.len()));
+            panic!("{name}: the programs differ at line {at}\n--- rust\n{}\n--- siqod\n{}", w.get(at).unwrap_or(&""), g.get(at).unwrap_or(&""));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+/// A `comptime` that fails (a trap, an overflow, running out of steps, a value that is not a scalar) is
+/// reported with the same message by both compilers, and the Siqod `build` fails with them.
+#[test]
+fn comptime_failures_in_siqod_are_reported_like_the_ones_in_rust() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let exe = build();
+    let scratch = std::env::temp_dir().join(format!("siqod-ctfail-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let input = scratch.join("input.sq");
+    let files = comptime_failures();
+    assert!(files.len() >= 5, "{} failing programs", files.len());
+    let mut messages = 0;
+    for path in &files {
+        let case = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        let want = match siqod::driver::built_text(&case) {
+            Some(Err(heads)) => heads,
+            other => panic!("{name}: the Rust compiler does not reject it: {other:?}"),
+        };
+        std::fs::write(&input, &case).unwrap();
+        let out = std::process::Command::new(&exe).arg("sir").arg(&input).arg(root.join("compiler/std")).arg("rc").arg("comptime").output().unwrap();
+        let got: Vec<String> = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n").lines().map(str::to_string).collect();
+        assert_eq!(want, got, "{name}: the errors differ");
+        // `build` prints the same lines and ends with a failure status.
+        let out = std::process::Command::new(&exe).arg("build").arg(&input).arg("--std").arg(root.join("compiler/std")).arg("-o").arg(scratch.join("out.bin")).output().unwrap();
+        let built: Vec<String> = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n").lines().map(str::to_string).collect();
+        assert!(!out.status.success(), "{name}: the build succeeded");
+        assert_eq!(want, built, "{name}: the build errors differ");
+        messages += want.len();
+    }
+    assert!(messages >= 30, "{messages} messages compared");
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+/// Machine code (without and with the runtime) of the programs that use `comptime`: the constants are in place
+/// before code generation, so the bytes are the same.
+#[test]
+fn code_generation_after_comptime_in_siqod_matches_rust() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let exe = build();
+    let scratch = std::env::temp_dir().join(format!("siqod-ctcode-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let input = scratch.join("input.sq");
+    for path in &comptime_programs() {
+        let case = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        std::fs::write(&input, &case).unwrap();
+        for rt in [false, true] {
+            let want = if rt { siqod::driver::code_text_rt(&case) } else { siqod::driver::code_text(&case) }.unwrap();
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.arg("code").arg(&input).arg(root.join("compiler/std"));
+            if rt {
+                cmd.arg("rt");
+            }
+            let out = cmd.output().unwrap();
+            assert!(out.status.success(), "{name}: the Siqod code generator crashed\n{}", String::from_utf8_lossy(&out.stderr));
+            let got = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+            if want.trim_end() != got.trim_end() {
+                let (w, g): (Vec<&str>, Vec<&str>) = (want.lines().collect(), got.lines().collect());
+                let at = w.iter().zip(&g).position(|(a, b)| a != b).unwrap_or(w.len().min(g.len()));
+                let show = |l: Option<&&str>| l.map(|l| l.chars().take(300).collect::<String>()).unwrap_or_default();
+                panic!("{name} (runtime {rt}): the code differs at line {at}\n--- rust\n{}\n--- siqod\n{}", show(w.get(at)), show(g.get(at)));
+            }
+        }
     }
     let _ = std::fs::remove_dir_all(&scratch);
 }

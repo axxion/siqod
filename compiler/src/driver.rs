@@ -86,14 +86,28 @@ pub fn lowered_text(text: &str, rc: bool) -> Option<String> {
     Some(prog.print(&cx))
 }
 
+/// The program as `siq build` hands it to the code generator (`comptime` evaluated, reference counts
+/// inserted) as text (`siq sir`). `None` when the file does not check; `Some(Err(heads))` with the
+/// `error[CODE]: message` line of each error when `comptime` evaluation fails.
+pub fn built_text(text: &str) -> Option<Result<String, Vec<String>>> {
+    let file = SourceFile::new("t.sq", text);
+    let mut diags = vec![];
+    let (mut prog, cx) = lowered(&file, &mut diags, Options::default())?;
+    crate::comptime::evaluate(&mut prog, &cx, Options::default().comptime_fuel, &mut diags);
+    if diag::has_errors(&diags) {
+        return Some(Err(diags.iter().filter(|d| d.severity == diag::Severity::Error).map(|d| format!("error[{}]: {}", d.code, d.msg)).collect()));
+    }
+    crate::rc::insert(&mut prog, &cx);
+    Some(Ok(prog.print(&cx)))
+}
+
 /// The machine code of a single file without the runtime (`siq code`), `None` when the file does not
 /// check: `F name` and the hex of the function's bytes per function, then `T offset message` per trap
 /// site. Functions the native backend cannot compile are listed as `U message` instead.
 pub fn code_text(text: &str) -> Option<String> {
     let file = SourceFile::new("t.sq", text);
     let mut diags = vec![];
-    let (mut prog, mut cx) = lowered(&file, &mut diags, Options::default())?;
-    crate::rc::insert(&mut prog, &cx);
+    let (prog, mut cx) = build(&file, &mut diags, Options::default())?;
     let mut out = String::new();
     match crate::codegen::compile(&prog, &mut cx, crate::codegen::Target::Jit, Default::default()) {
         Err(errs) => {
@@ -126,8 +140,7 @@ pub fn code_text(text: &str) -> Option<String> {
 pub fn code_text_rt(text: &str) -> Option<String> {
     let file = SourceFile::new("t.sq", text);
     let mut diags = vec![];
-    let (mut prog, mut cx) = lowered(&file, &mut diags, Options::default())?;
-    crate::rc::insert(&mut prog, &cx);
+    let (prog, mut cx) = build(&file, &mut diags, Options::default())?;
     let mut out = String::new();
     let opts = crate::runtime::RuntimeOptions::default();
     match crate::codegen::compile(&prog, &mut cx, crate::codegen::Target::Linux, opts) {

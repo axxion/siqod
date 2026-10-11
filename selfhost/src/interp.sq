@@ -1,0 +1,2424 @@
+// The SIR interpreter, as `compiler/src/interp.rs` runs it for `comptime`: values are copied on
+// write, integer arithmetic is checked against the width of its static type, and library
+// operations are the pure ones (effects trap). Integers are held in 64 bits: a value of a
+// `U64` type above the largest `Int` is `RBig`, its two's complement pattern (see `wide`).
+use std.math
+use pkg.sir
+use pkg.tyctx
+use pkg.types
+use pkg.wide
+pub enum Rv{
+RInt(Int)
+RBig(Int)
+RFloat(Float)
+RBool(Bool)
+RChar(Int)
+RStr(Str)
+RUnit
+// Tuples and structs.
+RAgg(List[Rv])
+RVariant(Int,List[Rv])
+RClosure(Int,List[Rv])
+RList(List[Rv])
+RRange(Int,Int)
+}
+pub const MAX_DEPTH=10000
+fn mk_unsigned(p:Int)->Rv{
+if p>=0{
+Rv.RInt(p)
+}else{
+Rv.RBig(p)
+}
+}
+fn unit_pair(x:Rv,recv:Rv)->Rv{
+Rv.RAgg([x,recv])
+}
+fn opt_none()->Rv{
+Rv.RVariant(1,[])
+}
+fn opt_some(x:Rv)->Rv{
+Rv.RVariant(0,[x])
+}
+fn is_int(v:Rv)->Bool{
+match v{
+RInt(_)=>true
+RBig(_)=>true
+_=>false
+}
+}
+fn int_pattern(v:Rv)->Int{
+match v{
+RInt(x)=>x
+RBig(p)=>p
+_=>0
+}
+}
+fn num_text(v:Rv)->Str{
+match v{
+RInt(x)=>"{x}"
+RBig(p)=>wide.unsigned_text(p)
+_=>"?"
+}
+}
+fn mag_of_rv(v:Rv)->wide.Mag{
+match v{
+RInt(x)=>wide.mag_of_int(x)
+RBig(p)=>wide.mag_of_pattern(p)
+_=>wide.mag_of_int(0)
+}
+}
+fn mag_rv(m:wide.Mag)->Rv{
+if m.neg{
+if m.lo==wide.MIN_INT{
+Rv.RInt(wide.MIN_INT)
+}else{
+Rv.RInt(-m.lo)
+}
+}else{
+mk_unsigned(m.lo)
+}
+}
+fn int_ty_of(t:types.Ty)->Opt[types.IntTy]{
+match t{
+TInt(i)=>some(i)
+_=>none
+}
+}
+fn is_signed(it:types.IntTy)->Bool{
+match it{
+I8=>true
+I16=>true
+I32=>true
+I64=>true
+_=>false
+}
+}
+// Rust prints values with `{:?}`; error messages of ill-typed programs use it.
+fn dbg_list(xs:List[Rv])->Str{
+"[{xs.map(|x| dbg(x)).join(", ")}]"
+}
+fn dbg(v:Rv)->Str{
+match v{
+RInt(x)=>"Int({x})"
+RBig(p)=>"Int({wide.unsigned_text(p)})"
+RFloat(x)=>"Float({x})"
+RBool(b)=>"Bool({b})"
+RChar(c)=>"Char({sir.debug_char(c)})"
+RStr(s)=>"Str({sir.debug_str(s)})"
+RUnit=>"Unit"
+RAgg(xs)=>"Agg({dbg_list(xs)})"
+RVariant(t,xs)=>"Variant({t}, {dbg_list(xs)})"
+RClosure(f,xs)=>"Closure(FuncId({f}), {dbg_list(xs)})"
+RList(xs)=>"List({dbg_list(xs)})"
+RRange(a,b)=>"Range({a}, {b})"
+}
+}
+fn op_dbg(op:sir.SBin)->Str{
+match op{
+Add=>"Add"
+Sub=>"Sub"
+Mul=>"Mul"
+Div=>"Div"
+Rem=>"Rem"
+And=>"And"
+Or=>"Or"
+Xor=>"Xor"
+Shl=>"Shl"
+Shr=>"Shr"
+Eq=>"Eq"
+Ne=>"Ne"
+Lt=>"Lt"
+Le=>"Le"
+Gt=>"Gt"
+Ge=>"Ge"
+}
+}
+// ------------------------------------------------------------------ integers
+fn overflow(text:Str,it:types.IntTy)->Res[Rv,Str]{
+err("integer overflow: {text} does not fit in {types.int_name(it)}")
+}
+/// A result computed exactly in an `Int`, checked against the range of `it`.
+fn fit_small(x:Int,it:types.IntTy)->Res[Rv,Str]{
+let bits=types.int_bits(it)
+if is_signed(it){
+if bits==64{
+return ok(Rv.RInt(x))
+}
+let lim=1<<(bits-1)
+if x<-lim or x>=lim{
+return overflow("{x}",it)
+}
+ok(Rv.RInt(x))
+}else{
+if x<0{
+return overflow("{x}",it)
+}
+if bits<64 and x>=(1<<bits){
+return overflow("{x}",it)
+}
+ok(Rv.RInt(x))
+}
+}
+fn fit_mag(m:wide.Mag,it:types.IntTy)->Res[Rv,Str]{
+if wide.mag_fits(m,it){
+ok(mag_rv(m))
+}else{
+overflow(wide.mag_text(m),it)
+}
+}
+fn half(x:Int)->Bool{
+x>-4611686018427387904 and x<4611686018427387904
+}
+fn small(x:Int)->Bool{
+x>-2147483648 and x<2147483648
+}
+fn int_add(a:Rv,b:Rv,it:types.IntTy)->Res[Rv,Str]{
+match a{
+RInt(x)=>{
+match b{
+RInt(y)=>{
+if half(x)and half(y){
+return fit_small(x+y,it)
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+fit_mag(wide.mag_add(mag_of_rv(a),mag_of_rv(b)),it)
+}
+fn int_sub(a:Rv,b:Rv,it:types.IntTy)->Res[Rv,Str]{
+match a{
+RInt(x)=>{
+match b{
+RInt(y)=>{
+if half(x)and half(y){
+return fit_small(x-y,it)
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+fit_mag(wide.mag_sub(mag_of_rv(a),mag_of_rv(b)),it)
+}
+fn int_mul(a:Rv,b:Rv,it:types.IntTy)->Res[Rv,Str]{
+match a{
+RInt(x)=>{
+match b{
+RInt(y)=>{
+if small(x)and small(y){
+return fit_small(x*y,it)
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+fit_mag(wide.mag_mul(mag_of_rv(a),mag_of_rv(b)),it)
+}
+fn int_divrem(a:Rv,b:Rv,it:types.IntTy,div:Bool)->Res[Rv,Str]{
+match a{
+RInt(x)=>{
+match b{
+RInt(y)=>{
+if y==0{
+return err("division by zero")
+}
+if y==-1{
+if div{
+return fit_mag(wide.mag_neg(wide.mag_of_int(x)),it)
+}
+return ok(Rv.RInt(0))
+}
+return fit_small(if div{x/y}else{x%y},it)
+}
+_=>{}
+}
+}
+_=>{}
+}
+let y=int_pattern(b)
+if y==0{
+return err("division by zero")
+}
+let qr=wide.udivrem(int_pattern(a),y)
+ok(mk_unsigned(if div{qr.0}else{qr.1}))
+}
+fn int_result(p:Int,it:types.IntTy)->Rv{
+if it==types.IntTy.U64{
+mk_unsigned(p)
+}else{
+Rv.RInt(p)
+}
+}
+fn shift_amount(b:Rv,bits:Int)->Res[Int,Str]{
+match b{
+RInt(y)=>{
+if y>=0 and y<bits{
+return ok(y)
+}
+}
+_=>{}
+}
+err("shift by {num_text(b)} is out of range for a {bits}-bit integer")
+}
+fn int_shl(a:Rv,b:Rv,it:types.IntTy)->Res[Rv,Str]{
+let bits=types.int_bits(it)
+let y=shift_amount(b,bits)?
+var r=int_pattern(a)<<y
+if bits<64{
+r=r&((1<<bits)-1)
+}
+if is_signed(it){
+if bits<64 and((r>>(bits-1))&1)==1{
+return ok(Rv.RInt(r-(1<<bits)))
+}
+return ok(Rv.RInt(r))
+}
+ok(int_result(r,it))
+}
+fn int_shr(a:Rv,b:Rv,it:types.IntTy)->Res[Rv,Str]{
+let bits=types.int_bits(it)
+let y=shift_amount(b,bits)?
+match a{
+RBig(p)=>{
+if y==0{
+return ok(a)
+}
+return ok(Rv.RInt((p>>y)&((1<<(64-y))-1)))
+}
+_=>{}
+}
+ok(Rv.RInt(int_pattern(a)>>y))
+}
+fn num_cmp(a:Rv,b:Rv)->Int{
+match a{
+RInt(x)=>{
+match b{
+RInt(y)=>{
+if x<y{
+-1
+}else if x>y{
+1
+}else{
+0
+}
+}
+RBig(_)=>-1
+_=>0
+}
+}
+RBig(p)=>{
+match b{
+RInt(_)=>1
+RBig(q)=>wide.ucmp(p,q)
+_=>0
+}
+}
+_=>0
+}
+}
+fn int_op(op:sir.SBin,a:Rv,b:Rv,it:types.IntTy)->Res[Rv,Str]{
+match op{
+Add=>int_add(a,b,it)
+Sub=>int_sub(a,b,it)
+Mul=>int_mul(a,b,it)
+Div=>int_divrem(a,b,it,true)
+Rem=>int_divrem(a,b,it,false)
+And=>ok(int_result(int_pattern(a)&int_pattern(b),it))
+Or=>ok(int_result(int_pattern(a)|int_pattern(b),it))
+Xor=>ok(int_result(int_pattern(a)^int_pattern(b),it))
+Shl=>int_shl(a,b,it)
+Shr=>int_shr(a,b,it)
+Eq=>ok(Rv.RBool(num_cmp(a,b)==0))
+Ne=>ok(Rv.RBool(num_cmp(a,b)!=0))
+Lt=>ok(Rv.RBool(num_cmp(a,b)<0))
+Le=>ok(Rv.RBool(num_cmp(a,b)<=0))
+Gt=>ok(Rv.RBool(num_cmp(a,b)>0))
+Ge=>ok(Rv.RBool(num_cmp(a,b)>=0))
+}
+}
+fn float_op(op:sir.SBin,x:Float,y:Float)->Res[Rv,Str]{
+match op{
+Add=>ok(Rv.RFloat(x+y))
+Sub=>ok(Rv.RFloat(x-y))
+Mul=>ok(Rv.RFloat(x*y))
+Div=>ok(Rv.RFloat(x/y))
+Rem=>ok(Rv.RFloat(x%y))
+Eq=>ok(Rv.RBool(x==y))
+Ne=>ok(Rv.RBool(x!=y))
+Lt=>ok(Rv.RBool(x<y))
+Le=>ok(Rv.RBool(x<=y))
+Gt=>ok(Rv.RBool(x>y))
+Ge=>ok(Rv.RBool(x>=y))
+_=>err("bit operation on floats")
+}
+}
+pub fn bin_op(op:sir.SBin,a:Rv,b:Rv,it:Opt[types.IntTy])->Res[Rv,Str]{
+if is_int(a)and is_int(b){
+return int_op(op,a,b,it.unwrap_or(types.IntTy.I64))
+}
+match a{
+RFloat(x)=>{
+match b{
+RFloat(y)=>return float_op(op,x,y)
+_=>{}
+}
+}
+_=>{}
+}
+match op{
+Eq=>ok(Rv.RBool(cmp_vals(a,b)==0))
+Ne=>ok(Rv.RBool(cmp_vals(a,b)!=0))
+Lt=>ok(Rv.RBool(cmp_vals(a,b)<0))
+Le=>ok(Rv.RBool(cmp_vals(a,b)<=0))
+Gt=>ok(Rv.RBool(cmp_vals(a,b)>0))
+Ge=>ok(Rv.RBool(cmp_vals(a,b)>=0))
+_=>err("cannot apply {op_dbg(op)} to {dbg(a)} and {dbg(b)}")
+}
+}
+pub fn un_op(op:sir.SUn,a:Rv,ty:types.Ty)->Res[Rv,Str]{
+let it=int_ty_of(ty)
+match op{
+Neg=>{
+match a{
+RInt(x)=>{
+if x!=wide.MIN_INT{
+return fit_small(-x,it.unwrap_or(types.IntTy.I64))
+}
+return fit_mag(wide.mag_neg(wide.mag_of_int(x)),it.unwrap_or(types.IntTy.I64))
+}
+RBig(p)=>return fit_mag(wide.mag_neg(wide.mag_of_pattern(p)),it.unwrap_or(types.IntTy.I64))
+RFloat(x)=>return ok(Rv.RFloat(-x))
+_=>{}
+}
+}
+Not=>{
+match a{
+RBool(b)=>return ok(Rv.RBool(not b))
+_=>{}
+}
+}
+BitNot=>{
+if is_int(a){
+let p=int_pattern(a)
+match it{
+some(i)=>{
+if not is_signed(i){
+let bits=types.int_bits(i)
+if bits==64{
+return ok(mk_unsigned(~p))
+}
+return ok(Rv.RInt((~p)&((1<<bits)-1)))
+}
+}
+none=>{}
+}
+return ok(Rv.RInt(~p))
+}
+}
+}
+let name=match op{
+Neg=>"Neg"
+Not=>"Not"
+BitNot=>"BitNot"
+}
+err("cannot apply {name} to {dbg(a)}")
+}
+// ------------------------------------------------------------------ comparison and hashing
+fn cmp3(x:Int,y:Int)->Int{
+if x<y{
+-1
+}else if x>y{
+1
+}else{
+0
+}
+}
+fn cmp_seq(x:List[Rv],y:List[Rv])->Int{
+let n=if x.len()<y.len(){x.len()}else{y.len()}
+for i in 0..n{
+let o=cmp_vals(x[i],y[i])
+if o!=0{
+return o
+}
+}
+0
+}
+/// Structural ordering used by derived `Eq`/`Ord` and the built-in collections.
+pub fn cmp_vals(a:Rv,b:Rv)->Int{
+match a{
+RInt(_)=>{
+if is_int(b){
+num_cmp(a,b)
+}else{
+0
+}
+}
+RBig(_)=>{
+if is_int(b){
+num_cmp(a,b)
+}else{
+0
+}
+}
+RFloat(x)=>{
+match b{
+RFloat(y)=>{
+if x<y{
+-1
+}else if x>y{
+1
+}else{
+0
+}
+}
+_=>0
+}
+}
+RBool(x)=>{
+match b{
+RBool(y)=>{
+if x==y{
+0
+}else if y{
+-1
+}else{
+1
+}
+}
+_=>0
+}
+}
+RChar(x)=>{
+match b{
+RChar(y)=>cmp3(x,y)
+_=>0
+}
+}
+RStr(x)=>{
+match b{
+RStr(y)=>{
+if x<y{
+-1
+}else if x>y{
+1
+}else{
+0
+}
+}
+_=>0
+}
+}
+RAgg(x)=>{
+match b{
+RAgg(y)=>{
+let o=cmp_seq(x,y)
+if o!=0{
+o
+}else{
+cmp3(x.len(),y.len())
+}
+}
+_=>0
+}
+}
+RList(x)=>{
+match b{
+RList(y)=>{
+let o=cmp_seq(x,y)
+if o!=0{
+o
+}else{
+cmp3(x.len(),y.len())
+}
+}
+_=>0
+}
+}
+RVariant(t,x)=>{
+match b{
+RVariant(u,y)=>{
+if t!=u{
+cmp3(t,u)
+}else{
+cmp_seq(x,y)
+}
+}
+_=>0
+}
+}
+RRange(p,q)=>{
+match b{
+RRange(r,s)=>{
+if p!=r{
+cmp3(p,r)
+}else{
+cmp3(q,s)
+}
+}
+_=>0
+}
+}
+_=>0
+}
+}
+// FNV-1a over a structural encoding.
+const FNV_OFFSET=-3750763034362895579
+const FNV_PRIME=1099511628211
+fn eat_byte(h:Int,b:Int)->Int{
+wide.mul128(h^(b&255),FNV_PRIME).1
+}
+fn eat_le(h:Int,v:Int,n:Int)->Int{
+var out=h
+for k in 0..n{
+out=eat_byte(out,(v>>(8*k))&255)
+}
+out
+}
+fn hash_go(v:Rv,h:Int)->Int{
+var out=h
+match v{
+RInt(x)=>{
+out=eat_le(out,x,8)
+out=eat_le(out,if x<0{-1}else{0},8)
+}
+RBig(p)=>{
+out=eat_le(out,p,8)
+out=eat_le(out,0,8)
+}
+RFloat(x)=>out=eat_le(out,x.bits(),8)
+RBool(b)=>out=eat_byte(out,if b{1}else{0})
+RChar(c)=>out=eat_le(out,c,4)
+RStr(s)=>{
+for i in 0..s.byte_len(){
+out=eat_byte(out,s.byte_at(i))
+}
+}
+RUnit=>out=eat_byte(out,0)
+RAgg(xs)=>{
+for x in xs{
+out=hash_go(x,out)
+}
+}
+RList(xs)=>{
+for x in xs{
+out=hash_go(x,out)
+}
+}
+RVariant(t,xs)=>{
+out=eat_le(out,t,4)
+for x in xs{
+out=hash_go(x,out)
+}
+}
+RRange(a,b)=>{
+out=eat_le(out,a,8)
+out=eat_le(out,if a<0{-1}else{0},8)
+out=eat_le(out,b,8)
+out=eat_le(out,if b<0{-1}else{0},8)
+}
+RClosure(f,_)=>out=eat_le(out,f,4)
+}
+out
+}
+fn hash_val(v:Rv)->Int{
+hash_go(v,FNV_OFFSET)
+}
+// ------------------------------------------------------------------ floats
+/// A float as Rust's `{}` prints it: never in scientific notation.
+fn float_display(x:Float)->Str{
+let s="{x}"
+let at=match s.find("e"){
+some(i)=>i
+none=>return s
+}
+if s.contains("inf")or s.contains("NaN"){
+return s
+}
+var mant=s.byte_slice(0,at)
+let exp=s.byte_slice(at+1,s.byte_len()).parse_int().unwrap_or(0)
+var sign=""
+if mant.starts_with("-"){
+sign="-"
+mant=mant.byte_slice(1,mant.byte_len())
+}
+var int_part=mant
+var frac_part=""
+match mant.find("."){
+some(i)=>{
+int_part=mant.byte_slice(0,i)
+frac_part=mant.byte_slice(i+1,mant.byte_len())
+}
+none=>{}
+}
+let digits="{int_part}{frac_part}"
+let point=int_part.byte_len()+exp
+if point<=0{
+return"{sign}0.{"0".repeat(-point)}{digits}"
+}
+if point>=digits.byte_len(){
+return"{sign}{digits}{"0".repeat(point - digits.byte_len())}"
+}
+"{sign}{digits.byte_slice(0, point)}.{digits.byte_slice(point, digits.byte_len())}"
+}
+fn pow2f(k:Int)->Float{
+Float.from_bits((k+1023)<<52)
+}
+/// The float with the 32-bit IEEE pattern `bits`.
+fn f32_from_bits(bits:Int)->Float{
+let negative=((bits>>31)&1)==1
+let e=(bits>>23)&255
+let frac=bits&8388607
+var out=0.0
+if e==255{
+let sign=if negative{1<<63}else{0}
+let pattern=sign|(2047<<52)|(frac<<29)
+return Float.from_bits(pattern)
+}else if e==0{
+out=frac.to[Float]()*pow2f(-149)
+}else{
+out=(8388608+frac).to[Float]()*pow2f(e-150)
+}
+if negative{
+-out
+}else{
+out
+}
+}
+/// The unsigned pattern `p` as a float.
+fn big_to_float(p:Int)->Float{
+let hi=(p>>32)&4294967295
+let lo=p&4294967295
+hi.to[Float]()*4294967296.0+lo.to[Float]()
+}
+fn rv_to_float(v:Rv)->Float{
+match v{
+RInt(x)=>x.to[Float]()
+RBig(p)=>big_to_float(p)
+_=>0.0
+}
+}
+fn int_hi_float(it:types.IntTy)->Float{
+let bits=types.int_bits(it)
+if is_signed(it){
+if bits==64{
+9223372036854775808.0
+}else{
+((1<<(bits-1))-1).to[Float]()
+}
+}else if bits==64{
+18446744073709551616.0
+}else{
+((1<<bits)-1).to[Float]()
+}
+}
+fn int_lo_float(it:types.IntTy)->Float{
+let bits=types.int_bits(it)
+if is_signed(it){
+if bits==64{
+-9223372036854775808.0
+}else{
+(-(1<<(bits-1))).to[Float]()
+}
+}else{
+0.0
+}
+}
+/// The integer value of an integral float within `int_bounds` (the bound itself may be one past the type).
+fn integral_to_rv(t:Float)->Opt[Rv]{
+if t<9223372036854775808.0{
+return some(Rv.RInt(t.to[Int]()))
+}
+if t<18446744073709551616.0{
+return some(Rv.RBig((t-9223372036854775808.0).to[Int]()+wide.MIN_INT))
+}
+none
+}
+/// Is `x` finite with no fractional part?
+fn is_integral(x:Float)->Bool{
+if x-x!=0.0{
+return false
+}
+if x>=4503599627370496.0 or x<=-4503599627370496.0{
+return true
+}
+x==x.to[Int]().to[Float]()
+}
+/// `x` truncated toward zero (finite).
+fn trunc_float(x:Float)->Float{
+if x>=4503599627370496.0 or x<=-4503599627370496.0{
+return x
+}
+let t=x.to[Int]().to[Float]()
+if t==0.0 and x<0.0{
+return-0.0
+}
+t
+}
+// ------------------------------------------------------------------ memory for `Ptr`
+struct MemBlock{
+addr:Int
+bytes:List[Int]
+live:Bool
+}
+const MEM_BASE=65536
+fn utf8_bytes(s:Str)->List[Int]{
+var out:List[Int]=List.with_capacity(s.byte_len())
+for i in 0..s.byte_len(){
+out.push(s.byte_at(i))
+}
+out
+}
+/// The text of UTF-8 `bytes`, or `none` when they are not valid.
+fn utf8_text(bytes:List[Int])->Opt[Str]{
+var chars:List[Str]=[]
+var i=0
+let n=bytes.len()
+while i<n{
+let b=bytes[i]
+var len=1
+var code=b
+var min=0
+if b<128{
+len=1
+}else if b>=192 and b<224{
+len=2
+code=b&31
+min=128
+}else if b>=224 and b<240{
+len=3
+code=b&15
+min=2048
+}else if b>=240 and b<248{
+len=4
+code=b&7
+min=65536
+}else{
+return none
+}
+if i+len>n{
+return none
+}
+for k in 1..len{
+let c=bytes[i+k]
+if(c&192)!=128{
+return none
+}
+code=(code<<6)|(c&63)
+}
+if code<min or code>1114111 or(code>=55296 and code<=57343){
+return none
+}
+chars.push("{Char.from_code_unchecked(code)}")
+i+=len
+}
+some(Str.join_all(chars))
+}
+// ------------------------------------------------------------------ the interpreter
+pub struct Interp{
+pub funcs:List[sir.Func]
+pub cx:tyctx.Cx
+pub depth:Int
+/// Remaining instruction budget (guards `comptime` against runaway loops).
+pub fuel:Int
+mem:List[MemBlock]
+kills:Map[Int,Kills]
+}
+pub fn new_interp(funcs:List[sir.Func],cx:tyctx.Cx)->Interp{
+Interp{funcs:funcs,cx:cx,depth:0,fuel:MAX_INT_FUEL,mem:[],kills:Map.new()}
+}
+const MAX_INT_FUEL=9223372036854775807
+fn pure_blocked(head:Str)->Bool{
+head=="io"or head=="env"or head=="fs"or head=="time"or head=="task"or head=="net"or head=="proc"or head=="rand"
+}
+fn oob(i:Int,n:Int)->Str{
+"index {i} out of bounds for length {n}"
+}
+fn int_arg(v:Rv)->Res[Int,Str]{
+match v{
+RInt(x)=>ok(x)
+RBig(_)=>ok(wide.MAX_INT)
+_=>err("expected an integer, found {dbg(v)}")
+}
+}
+fn text_arg(v:Rv)->Res[Str,Str]{
+match v{
+RStr(s)=>ok(s)
+_=>err("expected a string, found {dbg(v)}")
+}
+}
+fn rv_len(v:Rv)->Res[Int,Str]{
+match v{
+RList(xs)=>ok(xs.len())
+RStr(s)=>ok(s.len())
+RRange(a,b)=>ok(if b-a>0{b-a}else{0})
+_=>err("length of {dbg(v)}")
+}
+}
+fn rv_index(c:Rv,iv:Rv)->Res[Rv,Str]{
+let i=int_arg(iv)?
+match c{
+RList(xs)=>{
+if i<0 or i>=xs.len(){
+return err(oob(i,xs.len()))
+}
+ok(xs[i])
+}
+RStr(s)=>{
+let cs=s.chars()
+let k=if i>0{i}else{0}
+if k>=cs.len(){
+return err(oob(i,cs.len()))
+}
+ok(Rv.RChar(cs[k].code()))
+}
+RRange(a,b)=>{
+if i<0 or a+i>=b{
+return err(oob(i,if b-a>0{b-a}else{0}))
+}
+ok(Rv.RInt(a+i))
+}
+_=>err("cannot index {dbg(c)}")
+}
+}
+fn adt_map(def:types.AdtDef,args:List[types.Ty])->Map[Str,types.Ty]{
+var m:Map[Str,types.Ty]=Map.new()
+for i in 0..def.generics.len(){
+if i<args.len(){
+let _p=m.insert(def.generics[i],args[i])
+}
+}
+m
+}
+/// Substitution without interning: only a bare generic parameter is replaced.
+fn subst_ro(t:types.Ty,m:Map[Str,types.Ty])->types.Ty{
+match t{
+TParam(n)=>m.get(n).unwrap_or(t)
+_=>t
+}
+}
+fn is_opt(id:Int)->Bool{
+id==0
+}
+// ------------------------------------------------------------------ dead arguments
+// An argument that nothing reads afterwards is handed over to the call instead of copied, so a list
+// updated by a library call is not shared and is changed in place (as `Func::dead_args` in Rust).
+pub struct Kills{
+insts:List[Int]
+terms:List[Int]
+}
+const WORD=60
+fn zeros(n:Int)->List[Int]{
+var out:List[Int]=List.with_capacity(n)
+for _i in 0..n{
+out.push(0)
+}
+out
+}
+fn bit_set(mut s:List[Int],v:Int){
+s.set(v/WORD,s[v/WORD]|(1<<(v%WORD)))
+}
+fn bit_clear(mut s:List[Int],v:Int){
+s.set(v/WORD,s[v/WORD]&~(1<<(v%WORD)))
+}
+fn bit_has(s:List[Int],v:Int)->Bool{
+((s[v/WORD]>>(v%WORD))&1)==1
+}
+fn count_of(xs:List[Int],x:Int)->Int{
+var n=0
+for y in xs{
+if y==x{
+n+=1
+}
+}
+n
+}
+/// The values live at the end of block `b`, given what is live at the start of every block.
+fn live_out(f:sir.Func,b:Int,live_in:List[List[Int]],words:Int)->List[Int]{
+var live=zeros(words)
+match f.blocks[b].term{
+some(t)=>{
+for s in sir.term_successors(t){
+let other=live_in[s]
+for w in 0..words{
+live.set(w,live[w]|other[w])
+}
+}
+}
+none=>{}
+}
+live
+}
+fn dead_args(f:sir.Func)->Kills{
+let n=f.values.len()
+let words=n/WORD+1
+let nb=f.blocks.len()
+var live_in:List[List[Int]]=[]
+for _b in 0..nb{
+live_in.push(zeros(words))
+}
+var changed=true
+while changed{
+changed=false
+var b=nb-1
+while b>=0{
+var live=live_out(f,b,live_in,words)
+let blk=f.blocks[b]
+match blk.term{
+some(t)=>{
+for u in sir.term_uses(t){
+bit_set(mut live,u)
+}
+}
+none=>{}
+}
+var k=blk.insts.len()-1
+while k>=0{
+let v=blk.insts[k]
+bit_clear(mut live,v)
+match f.values[v].def{
+DInst(inst)=>{
+for u in sir.inst_uses(inst){
+bit_set(mut live,u)
+}
+}
+DParam(_,_)=>{}
+}
+k-=1
+}
+for p in blk.params{
+bit_clear(mut live,p)
+}
+if live!=live_in[b]{
+live_in.set(b,live)
+changed=true
+}
+b-=1
+}
+}
+var insts=zeros(n)
+var terms=zeros(nb)
+for bi in 0..nb{
+var live=live_out(f,bi,live_in,words)
+let blk=f.blocks[bi]
+match blk.term{
+some(t)=>{
+let uses=sir.term_uses(t)
+for k in 0..uses.len(){
+if k<32 and not bit_has(live,uses[k])and count_of(uses,uses[k])==1{
+terms.set(bi,terms[bi]|(1<<k))
+}
+}
+for u in uses{
+bit_set(mut live,u)
+}
+}
+none=>{}
+}
+var k=blk.insts.len()-1
+while k>=0{
+let v=blk.insts[k]
+match f.values[v].def{
+DInst(inst)=>{
+var relevant=false
+match inst{
+ICall(_,_)=>relevant=true
+IBuiltin(_,_)=>relevant=true
+ITupleGet(_,_)=>relevant=true
+IField(_,_)=>relevant=true
+_=>{}
+}
+if relevant{
+let args=sir.inst_uses(inst)
+for j in 0..args.len(){
+if j<32 and not bit_has(live,args[j])and count_of(args,args[j])==1{
+insts.set(v,insts[v]|(1<<j))
+}
+}
+}
+bit_clear(mut live,v)
+for u in sir.inst_uses(inst){
+bit_set(mut live,u)
+}
+}
+DParam(_,_)=>bit_clear(mut live,v)
+}
+k-=1
+}
+}
+Kills{insts:insts,terms:terms}
+}
+/// The values `xs` read from `vals`; those in `mask` are moved out instead of copied.
+fn gather(mut vals:List[Rv],xs:List[Int],mask:Int,offset:Int)->List[Rv]{
+var out:List[Rv]=List.with_capacity(xs.len())
+for k in 0..xs.len(){
+let x=xs[k]
+if offset+k<32 and((mask>>(offset+k))&1)==1{
+out.push(vals[x])
+vals.set(x,Rv.RUnit)
+}else{
+out.push(vals[x])
+}
+}
+out
+}
+fn take_one(mut vals:List[Rv],x:Int,kill:Bool)->Rv{
+let v=vals[x]
+if kill{
+vals.set(x,Rv.RUnit)
+}
+v
+}
+impl Interp{
+pub fn call(mut self,fid:Int,own args:List[Rv])->Res[Rv,Str]{
+if self.depth>=MAX_DEPTH{
+return err("stack overflow: recursion too deep")
+}
+self.depth+=1
+let r=self.run(fid,own args)
+self.depth-=1
+r
+}
+fn kills_of(mut self,fid:Int)->Kills{
+match self.kills.get(fid){
+some(k)=>return k
+none=>{}
+}
+let k=dead_args(self.funcs[fid])
+let _old=self.kills.insert(fid,k)
+k
+}
+fn run(mut self,fid:Int,own args:List[Rv])->Res[Rv,Str]{
+let f=self.funcs[fid]
+let kl=self.kills_of(fid)
+var vals:List[Rv]=List.with_capacity(f.values.len())
+for _i in 0..f.values.len(){
+vals.push(Rv.RUnit)
+}
+var block=0
+var incoming=args
+loop{
+let b=f.blocks[block]
+for k in 0..b.params.len(){
+if k<incoming.len(){
+vals.set(b.params[k],incoming[k])
+incoming.set(k,Rv.RUnit)
+}
+}
+for v in b.insts{
+if self.fuel==0{
+return err("evaluation budget exhausted")
+}
+self.fuel-=1
+match f.values[v].def{
+DInst(inst)=>{
+let mask=kl.insts[v]
+let r=match inst{
+ICall(callee,xs)=>{
+var av=gather(mut vals,xs,mask,0)
+self.call(callee,own av)?
+}
+ICallIndirect(c,xs)=>{
+var av=gather(mut vals,xs,0,0)
+self.call_closure(vals[c],own av)?
+}
+IBuiltin(name,xs)=>{
+var av=gather(mut vals,xs,mask,0)
+var tys:List[types.Ty]=List.with_capacity(xs.len())
+for x in xs{
+tys.push(f.values[x].ty)
+}
+self.builtin(name,own av,tys,f.values[v].ty)?
+}
+ITupleGet(x,i)=>{
+let agg=take_one(mut vals,x,(mask&1)==1)
+field_of(agg,i)?
+}
+IField(x,i)=>{
+let agg=take_one(mut vals,x,(mask&1)==1)
+field_of(agg,i)?
+}
+_=>self.simple(f,inst,v,vals)?
+}
+vals.set(v,r)
+}
+DParam(_,_)=>{}
+}
+}
+let term=match b.term{
+some(t)=>t
+none=>return err("block without a terminator")
+}
+let tmask=kl.terms[block]
+match term{
+TJump(t,a)=>{
+incoming=gather(mut vals,a,tmask,0)
+block=t
+}
+TBranch(c,t,ta,e,ea)=>{
+match vals[c]{
+RBool(cond)=>{
+if cond{
+incoming=gather(mut vals,ta,tmask,1)
+block=t
+}else{
+incoming=gather(mut vals,ea,tmask,1+ta.len())
+block=e
+}
+}
+_=>return err("branch on a non-boolean")
+}
+}
+TSwitch(v,cases,d)=>{
+match vals[v]{
+RInt(k)=>{
+block=d
+for c in cases{
+if c.0==k{
+block=c.1
+break
+}
+}
+}
+_=>return err("switch on a non-integer")
+}
+}
+TReturn(v)=>return ok(vals[v])
+TTrap(m)=>return err(m)
+TUnreachable=>return err("entered unreachable code")
+}
+}
+}
+pub fn call_closure(mut self,c:Rv,own args:List[Rv])->Res[Rv,Str]{
+match c{
+RClosure(fid,caps)=>{
+var all=caps
+for a in args{
+all.push(a)
+}
+self.call(fid,own all)
+}
+_=>err("call of a non-function value")
+}
+}
+fn simple(mut self,f:sir.Func,inst:sir.Inst,me:Int,vals:List[Rv])->Res[Rv,Str]{
+let ty=f.values[me].ty
+match inst{
+IConst(c)=>{
+match c{
+KInt(i)=>{
+if i<0 and ty==types.Ty.TInt(types.IntTy.U64){
+ok(Rv.RBig(i))
+}else{
+ok(Rv.RInt(i))
+}
+}
+KFloat(x)=>ok(Rv.RFloat(x))
+KBool(b)=>ok(Rv.RBool(b))
+KChar(c1)=>ok(Rv.RChar(c1))
+KStr(s)=>ok(Rv.RStr(s))
+KUnit=>ok(Rv.RUnit)
+}
+}
+IBin(op,a,b)=>bin_op(op,vals[a],vals[b],int_ty_of(f.values[a].ty))
+IUn(op,a)=>un_op(op,vals[a],ty)
+ICallExtern(n,_)=>err("foreign function `{n}` cannot run in the interpreter")
+IAsm(_)=>err("`asm` cannot run in the interpreter")
+ITuple(xs)=>ok(Rv.RAgg(xs.map(|x|vals[x])))
+IStruct(_,xs)=>ok(Rv.RAgg(xs.map(|x|vals[x])))
+ITakeField(v,i)=>field_of(vals[v],i)
+ISetField(v,i,x)=>set_field(vals[v],i,vals[x])
+IPutField(v,i,x)=>set_field(vals[v],i,vals[x])
+IVariant(_,i,xs)=>ok(Rv.RVariant(i,xs.map(|x|vals[x])))
+ITag(v)=>{
+match vals[v]{
+RVariant(t,_)=>ok(Rv.RInt(t))
+other=>err("tag of {dbg(other)}")
+}
+}
+IVariantField(v,_,i)=>{
+match vals[v]{
+RVariant(_,xs)=>ok(xs[i])
+other=>err("variant field of {dbg(other)}")
+}
+}
+IClosure(fid,caps)=>ok(Rv.RClosure(fid,caps.map(|x|vals[x])))
+IDup(_)=>ok(Rv.RUnit)
+IDrop(_)=>ok(Rv.RUnit)
+ITupleGet(v,i)=>field_of(vals[v],i)
+IField(v,i)=>field_of(vals[v],i)
+ICall(_,_)=>err("call in the wrong place")
+ICallIndirect(_,_)=>err("call in the wrong place")
+IBuiltin(_,_)=>err("builtin in the wrong place")
+}
+}
+}
+fn field_of(agg:Rv,i:Int)->Res[Rv,Str]{
+match agg{
+RAgg(xs)=>ok(xs[i])
+other=>err("field access on {dbg(other)}")
+}
+}
+fn set_field(agg:Rv,i:Int,x:Rv)->Res[Rv,Str]{
+match agg{
+RAgg(xs)=>{
+var ys=xs
+ys.set(i,x)
+ok(Rv.RAgg(ys))
+}
+other=>err("field update on {dbg(other)}")
+}
+}
+impl Interp{
+// ------------------------------------------------------------ rendering and defaults
+/// Render a value as `Show` does for derived and built-in types.
+pub fn show_str(self,v:Rv,t:types.Ty)->Str{
+self.show_val(v,t,false)
+}
+fn show_all(self,xs:List[Rv],t:types.Ty)->Str{
+var parts:List[Str]=[]
+for x in xs{
+parts.push(self.show_val(x,t,true))
+}
+parts.join(", ")
+}
+fn show_val(self,v:Rv,t:types.Ty,nested:Bool)->Str{
+match v{
+RInt(_)=>num_text(v)
+RBig(_)=>num_text(v)
+RFloat(x)=>{
+match t{
+TFloat(fl)=>{
+match fl{
+F32=>"{x.to[F32]()}"
+F64=>"{x}"
+}
+}
+_=>"{x}"
+}
+}
+RBool(b)=>"{b}"
+RChar(c)=>{
+if nested{
+sir.debug_char(c)
+}else{
+"{Char.from_code_unchecked(c)}"
+}
+}
+RStr(x)=>{
+if nested{
+sir.debug_str(x)
+}else{
+x
+}
+}
+RUnit=>"()"
+RList(xs)=>{
+var et=t
+match t{
+TBuiltin(_,args)=>{
+if not args.is_empty(){
+et=args[0]
+}
+}
+_=>{}
+}
+"[{self.show_all(xs, et)}]"
+}
+RAgg(xs)=>{
+match t{
+TTuple(ts)=>{
+var parts:List[Str]=[]
+for i in 0..xs.len(){
+if i<ts.len(){
+parts.push(self.show_val(xs[i],ts[i],true))
+}
+}
+"({parts.join(", ")})"
+}
+TAdt(id,args)=>{
+let def=self.cx.adts[id]
+let m=adt_map(def,args)
+match def.kind{
+StructKind(fs)=>{
+var parts:List[Str]=[]
+for i in 0..xs.len(){
+if i<fs.len(){
+parts.push("{fs[i].name}: {self.show_val(xs[i], subst_ro(fs[i].ty, m), true)}")
+}
+}
+"{def.name} \{ {parts.join(", ")} \}"
+}
+EnumKind(_)=>""
+}
+}
+_=>"({self.show_all(xs, t)})"
+}
+}
+RVariant(tag,xs)=>{
+match t{
+TAdt(id,args)=>{
+let def=self.cx.adts[id]
+let m=adt_map(def,args)
+match def.kind{
+EnumKind(vs)=>{
+let var_def=vs[tag]
+if var_def.fields.is_empty(){
+return var_def.name
+}
+var parts:List[Str]=[]
+for i in 0..xs.len(){
+if i<var_def.fields.len(){
+let fd=var_def.fields[i]
+let shown=self.show_val(xs[i],subst_ro(fd.ty,m),true)
+if var_def.named{
+parts.push("{fd.name}: {shown}")
+}else{
+parts.push(shown)
+}
+}
+}
+if var_def.named{
+"{var_def.name} \{ {parts.join(", ")} \}"
+}else{
+"{var_def.name}({parts.join(", ")})"
+}
+}
+StructKind(_)=>""
+}
+}
+_=>dbg(v)
+}
+}
+RRange(a,b)=>"{a}..{b}"
+RClosure(_,_)=>"<function>"
+}
+}
+fn default_of(self,t:types.Ty)->Res[Rv,Str]{
+match t{
+TInt(_)=>ok(Rv.RInt(0))
+TFloat(_)=>ok(Rv.RFloat(0.0))
+TBool=>ok(Rv.RBool(false))
+TChar=>ok(Rv.RChar(0))
+TStr=>ok(Rv.RStr(""))
+TUnit=>ok(Rv.RUnit)
+TTuple(ts)=>{
+var out:List[Rv]=[]
+for x in ts{
+out.push(self.default_of(x)?)
+}
+ok(Rv.RAgg(out))
+}
+TBuiltin(b,_)=>{
+match b{
+List=>ok(Rv.RList([]))
+_=>err("this type has no default value")
+}
+}
+TAdt(id,args)=>{
+if is_opt(id){
+return ok(opt_none())
+}
+let def=self.cx.adts[id]
+match def.kind{
+StructKind(fs)=>{
+let m=adt_map(def,args)
+var out:List[Rv]=[]
+for fd in fs{
+out.push(self.default_of(subst_ro(fd.ty,m))?)
+}
+ok(Rv.RAgg(out))
+}
+EnumKind(_)=>err("enums have no default value")
+}
+}
+_=>err("this type has no default value")
+}
+}
+/// `x.to[T]()`: integers must fit; floats truncate toward zero and must fit.
+fn convert(self,v:Rv,to:types.Ty)->Res[Rv,Str]{
+let shown=self.cx.show(to)
+match to{
+TFloat(fl)=>{
+var x=0.0
+match v{
+RInt(i)=>{
+match fl{
+F32=>return ok(Rv.RFloat(i.to[F32]().to[Float]()))
+F64=>x=i.to[Float]()
+}
+}
+RBig(p)=>x=big_to_float(p)
+RFloat(y)=>x=y
+_=>return err("cannot convert to {shown}")
+}
+match fl{
+F32=>ok(Rv.RFloat(x.to[F32]().to[Float]()))
+F64=>ok(Rv.RFloat(x))
+}
+}
+TInt(it)=>{
+match v{
+RInt(_)=>{
+if wide.mag_fits(mag_of_rv(v),it){
+ok(v)
+}else{
+err("{num_text(v)} does not fit in {shown}")
+}
+}
+RBig(_)=>{
+if wide.mag_fits(mag_of_rv(v),it){
+ok(v)
+}else{
+err("{num_text(v)} does not fit in {shown}")
+}
+}
+RFloat(x)=>{
+if x-x!=0.0{
+return err("{float_display(x)} does not fit in {shown}")
+}
+let t=trunc_float(x)
+if t<int_lo_float(it)or t>int_hi_float(it){
+return err("{float_display(x)} does not fit in {shown}")
+}
+match integral_to_rv(t){
+some(r)=>ok(r)
+none=>err("{float_display(x)} does not fit in {shown}")
+}
+}
+_=>err("cannot convert to {shown}")
+}
+}
+_=>err("cannot convert to {shown}")
+}
+}
+// ------------------------------------------------------------ raw memory
+/// Size of a value stored through a pointer.
+fn scalar(self,t:types.Ty)->Res[Int,Str]{
+match self.cx.mem_size(t){
+some(n)=>ok(n)
+none=>err("`{self.cx.show(t)}` cannot be stored through a pointer; use a number, `Bool`, `Char`, `Ptr` or a `@layout(c)` struct")
+}
+}
+/// Size of the values a `Ptr[T]` points to.
+fn ptr_target(self,ptr:types.Ty)->Res[Int,Str]{
+match ptr{
+TBuiltin(b,args)=>{
+match b{
+Ptr=>return self.scalar(args[0])
+_=>{}
+}
+}
+_=>{}
+}
+err("expected a pointer")
+}
+fn mem_alloc(mut self,size:Int)->Int{
+var at=MEM_BASE
+if not self.mem.is_empty(){
+let last=self.mem[self.mem.len()-1]
+at=(last.addr+last.bytes.len()+16+15)/16*16
+}
+var blank:List[Int]=List.with_capacity(size)
+for _i in 0..size{
+blank.push(0)
+}
+self.mem.push(MemBlock{addr:at,bytes:blank,live:true})
+at
+}
+/// The index of the last block starting at or before `at`, or -1.
+fn mem_find(self,at:Int)->Int{
+var lo=0
+var hi=self.mem.len()
+while lo<hi{
+let mid=(lo+hi)/2
+if self.mem[mid].addr<=at{
+lo=mid+1
+}else{
+hi=mid
+}
+}
+lo-1
+}
+fn mem_free(mut self,at:Int)->Res[(),Str]{
+let i=self.mem_find(at)
+if i>=0 and self.mem[i].addr==at{
+if not self.mem[i].live{
+return err("double free")
+}
+var blk=self.mem[i]
+blk.live=false
+self.mem.set(i,blk)
+return ok(())
+}
+err("free of 0x{at.hex()}, which `alloc` did not return")
+}
+/// The block and offset of the live bytes `at..at + len`.
+fn mem_locate(self,at:Int,len:Int)->Res[(Int,Int),Str]{
+let i=self.mem_find(at)
+if i>=0{
+let blk=self.mem[i]
+if at+len<=blk.addr+blk.bytes.len(){
+if not blk.live{
+return err("use of freed memory at 0x{at.hex()}")
+}
+return ok((i,at-blk.addr))
+}
+}
+err("invalid memory access at 0x{at.hex()}")
+}
+fn mem_read(self,at:Int,len:Int)->Res[List[Int],Str]{
+let loc=self.mem_locate(at,len)?
+let blk=self.mem[loc.0]
+var out:List[Int]=[]
+for k in 0..len{
+out.push(blk.bytes[loc.1+k])
+}
+ok(out)
+}
+fn mem_write(mut self,at:Int,bytes:List[Int])->Res[(),Str]{
+let loc=self.mem_locate(at,bytes.len())?
+var blk=self.mem[loc.0]
+self.mem.set(loc.0,MemBlock{addr:0,bytes:[],live:false})
+for k in 0..bytes.len(){
+blk.bytes.set(loc.1+k,bytes[k])
+}
+self.mem.set(loc.0,blk)
+ok(())
+}
+fn decode(self,bytes:List[Int],t:types.Ty)->Rv{
+match self.cx.c_layout(t){
+some(l)=>{
+var fields:List[Rv]=[]
+for fl in l.fields{
+let size=self.cx.scalar_size(fl.1).unwrap_or(8)
+var part:List[Int]=[]
+for k in 0..size{
+part.push(bytes[fl.0+k])
+}
+fields.push(self.decode(part,fl.1))
+}
+return Rv.RAgg(fields)
+}
+none=>{}
+}
+var raw=0
+for k in 0..bytes.len(){
+if k<8{
+raw=raw|(bytes[k]<<(8*k))
+}
+}
+match t{
+TInt(i)=>{
+if is_signed(i){
+let shift=64-types.int_bits(i)
+Rv.RInt((raw<<shift)>>shift)
+}else{
+mk_unsigned(raw)
+}
+}
+TFloat(fl)=>{
+match fl{
+F32=>Rv.RFloat(f32_from_bits(raw&4294967295))
+F64=>Rv.RFloat(Float.from_bits(raw))
+}
+}
+TBool=>Rv.RBool(raw!=0)
+TChar=>{
+let code=raw&4294967295
+if code>1114111 or(code>=55296 and code<=57343){
+Rv.RChar(65533)
+}else{
+Rv.RChar(code)
+}
+}
+_=>mk_unsigned(raw)
+}
+}
+fn encode(self,v:Rv,t:types.Ty)->List[Int]{
+match self.cx.c_layout(t){
+some(l)=>{
+match v{
+RAgg(fs)=>{
+var out:List[Int]=[]
+for _i in 0..l.size{
+out.push(0)
+}
+for k in 0..l.fields.len(){
+if k<fs.len(){
+let part=self.encode(fs[k],l.fields[k].1)
+for j in 0..part.len(){
+out.set(l.fields[k].0+j,part[j])
+}
+}
+}
+return out
+}
+_=>{}
+}
+}
+none=>{}
+}
+let size=self.cx.scalar_size(t).unwrap_or(8)
+let raw=match v{
+RInt(i)=>i
+RBig(p)=>p
+RFloat(x)=>{
+if size==4{
+x.to[F32]().bits()
+}else{
+x.bits()
+}
+}
+RBool(b)=>{
+if b{
+1
+}else{
+0
+}
+}
+RChar(c)=>c
+_=>0
+}
+var out:List[Int]=[]
+for k in 0..size{
+out.push((raw>>(8*k))&255)
+}
+out
+}
+}
+fn canonical(name:Str)->Str{
+match name{
+"Show.show"=>"show"
+"Eq.eq"=>"eq"
+"List.len"=>"len"
+"Str.len"=>"len"
+"Range.len"=>"len"
+"Ptr.from_addr"=>"Ptr.addr"
+_=>name
+}
+}
+fn json_node(tag:Int,fields:List[Rv])->Rv{
+Rv.RVariant(tag,fields)
+}
+fn json_text(s:Str)->Rv{
+json_node(3,[Rv.RStr(s)])
+}
+fn json_fields(members:List[(Str,Rv)])->Rv{
+var out:List[Rv]=[]
+for m in members{
+out.push(Rv.RAgg([Rv.RStr(m.0),m.1]))
+}
+json_node(5,[Rv.RList(out)])
+}
+fn want(path:Str,what:Str)->Res[Rv,(Str,Str)]{
+err((path,what))
+}
+/// The members of a JSON object value.
+fn json_members(v:Rv)->Opt[List[(Str,Rv)]]{
+match v{
+RVariant(tag,xs)=>{
+if tag!=5{
+return none
+}
+match xs[0]{
+RList(ms)=>{
+var out:List[(Str,Rv)]=[]
+for m in ms{
+match m{
+RAgg(kv)=>{
+match kv[0]{
+RStr(k)=>out.push((k,kv[1]))
+_=>{}
+}
+}
+_=>{}
+}
+}
+some(out)
+}
+_=>none
+}
+}
+_=>none
+}
+}
+impl Interp{
+// ------------------------------------------------------------ JSON
+/// The `json.Value` form of `v` (see `std/json.sq`): variants Null, Boolean,
+/// Number, Text, Items, Fields, in that order.
+fn json_to(self,v:Rv,t:types.Ty)->Res[Rv,Str]{
+match v{
+RInt(_)=>return ok(json_node(2,[Rv.RFloat(rv_to_float(v))]))
+RBig(_)=>return ok(json_node(2,[Rv.RFloat(rv_to_float(v))]))
+RFloat(x)=>return ok(json_node(2,[Rv.RFloat(x)]))
+RBool(b)=>return ok(json_node(1,[Rv.RBool(b)]))
+RStr(s)=>return ok(json_text(s))
+RChar(c)=>return ok(json_text("{Char.from_code_unchecked(c)}"))
+RUnit=>return ok(json_node(0,[]))
+_=>{}
+}
+match v{
+RList(xs)=>{
+match t{
+TBuiltin(_,args)=>{
+var out:List[Rv]=[]
+for x in xs{
+out.push(self.json_to(x,args[0])?)
+}
+return ok(json_node(4,[Rv.RList(out)]))
+}
+_=>{}
+}
+}
+RAgg(xs)=>{
+match t{
+TTuple(ts)=>{
+var out:List[Rv]=[]
+for i in 0..xs.len(){
+if i<ts.len(){
+out.push(self.json_to(xs[i],ts[i])?)
+}
+}
+return ok(json_node(4,[Rv.RList(out)]))
+}
+_=>{}
+}
+}
+_=>{}
+}
+match t{
+TAdt(id,args)=>{
+if is_opt(id){
+match v{
+RVariant(tag,xs)=>{
+if tag==0{
+return self.json_to(xs[0],args[0])
+}
+}
+_=>{}
+}
+return ok(json_node(0,[]))
+}
+let def=self.cx.adts[id]
+let m=adt_map(def,args)
+match v{
+RAgg(xs)=>{
+match def.kind{
+StructKind(fs)=>{
+var members:List[(Str,Rv)]=[]
+for i in 0..xs.len(){
+if i<fs.len(){
+members.push((fs[i].name,self.json_to(xs[i],subst_ro(fs[i].ty,m))?))
+}
+}
+return ok(json_fields(members))
+}
+EnumKind(_)=>return err("expected a struct")
+}
+}
+RVariant(tag,xs)=>{
+match def.kind{
+EnumKind(vs)=>{
+let var_def=vs[tag]
+if var_def.fields.is_empty(){
+return ok(json_text(var_def.name))
+}
+var parts:List[Rv]=[]
+for i in 0..xs.len(){
+if i<var_def.fields.len(){
+parts.push(self.json_to(xs[i],subst_ro(var_def.fields[i].ty,m))?)
+}
+}
+var payload=json_node(4,[Rv.RList(parts)])
+if var_def.named{
+var named:List[(Str,Rv)]=[]
+for i in 0..parts.len(){
+named.push((var_def.fields[i].name,parts[i]))
+}
+payload=json_fields(named)
+}else if parts.len()==1{
+payload=parts[0]
+}
+return ok(json_fields([(var_def.name,payload)]))
+}
+StructKind(_)=>return err("expected an enum")
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+err("`{self.cx.show(t)}` has no JSON form")
+}
+/// The value of type `t` whose JSON form is `v`; on failure, the path and what was expected.
+fn json_from(self,v:Rv,t:types.Ty,path:Str)->Res[Rv,(Str,Str)]{
+var tag=0
+var xs:List[Rv]=[]
+match v{
+RVariant(tg,items)=>{
+tag=tg
+xs=items
+}
+_=>return err((path,"a JSON value"))
+}
+match t{
+TInt(it)=>{
+if tag==2{
+match xs[0]{
+RFloat(x)=>{
+if not is_integral(x)or x<int_lo_float(it)or x>int_hi_float(it){
+return want(path,"an integer that fits in {self.cx.show(t)}")
+}
+match integral_to_rv(x){
+some(r)=>return ok(r)
+none=>return want(path,"an integer that fits in {self.cx.show(t)}")
+}
+}
+_=>return want(path,"a number")
+}
+}
+return want(path,"a number")
+}
+TFloat(_)=>{
+if tag==2{
+return ok(xs[0])
+}
+return want(path,"a number")
+}
+TBool=>{
+if tag==1{
+return ok(xs[0])
+}
+return want(path,"`true` or `false`")
+}
+TStr=>{
+if tag==3{
+return ok(xs[0])
+}
+return want(path,"a string")
+}
+TChar=>{
+if tag==3{
+match xs[0]{
+RStr(s)=>{
+if s.len()==1{
+return ok(Rv.RChar(s.chars()[0].code()))
+}
+}
+_=>{}
+}
+}
+return want(path,"a one-character string")
+}
+TUnit=>{
+if tag==0{
+return ok(Rv.RUnit)
+}
+return want(path,"`null`")
+}
+TBuiltin(_,args)=>{
+if tag==4{
+match xs[0]{
+RList(items)=>{
+var out:List[Rv]=[]
+for i in 0..items.len(){
+out.push(self.json_from(items[i],args[0],"{path}[{i}]")?)
+}
+return ok(Rv.RList(out))
+}
+_=>return want(path,"an array")
+}
+}
+return want(path,"an array")
+}
+TTuple(ts)=>{
+if tag==4{
+match xs[0]{
+RList(items)=>{
+if items.len()!=ts.len(){
+return want(path,"an array of {ts.len()} elements")
+}
+var out:List[Rv]=[]
+for i in 0..items.len(){
+out.push(self.json_from(items[i],ts[i],"{path}[{i}]")?)
+}
+return ok(Rv.RAgg(out))
+}
+_=>return want(path,"an array")
+}
+}
+return want(path,"an array")
+}
+TAdt(id,args)=>{
+if is_opt(id){
+if tag==0{
+return ok(opt_none())
+}
+return ok(opt_some(self.json_from(v,args[0],path)?))
+}
+let def=self.cx.adts[id]
+let m=adt_map(def,args)
+match def.kind{
+StructKind(fs)=>{
+let ms=match json_members(v){
+some(x)=>x
+none=>return want(path,"an object for `{def.name}`")
+}
+var out:List[Rv]=[]
+for fd in fs{
+let ft=subst_ro(fd.ty,m)
+let at="{path}.{fd.name}"
+var found=false
+for kv in ms{
+if not found and kv.0==fd.name{
+found=true
+out.push(self.json_from(kv.1,ft,at)?)
+}
+}
+if not found{
+match ft{
+TAdt(o,_)=>{
+if is_opt(o){
+out.push(opt_none())
+}else{
+return err((at,"a value (the field is missing)"))
+}
+}
+_=>return err((at,"a value (the field is missing)"))
+}
+}
+}
+return ok(Rv.RAgg(out))
+}
+EnumKind(vs)=>{
+let names=vs.map(|x|x.name).join(", ")
+let expected="a variant of `{def.name}`: {names}"
+if tag==3{
+match xs[0]{
+RStr(name)=>{
+for i in 0..vs.len(){
+if vs[i].name==name and vs[i].fields.is_empty(){
+return ok(Rv.RVariant(i,[]))
+}
+}
+return want(path,expected)
+}
+_=>return want(path,expected)
+}
+}
+let ms=match json_members(v){
+some(x)=>x
+none=>return want(path,expected)
+}
+if ms.len()!=1{
+return want(path,expected)
+}
+let name=ms[0].0
+let payload=ms[0].1
+var which=-1
+for i in 0..vs.len(){
+if which<0 and vs[i].name==name and not vs[i].fields.is_empty(){
+which=i
+}
+}
+if which<0{
+return want(path,expected)
+}
+let var_def=vs[which]
+let at="{path}.{name}"
+let tys=var_def.fields.map(|x|subst_ro(x.ty,m))
+var values:List[Rv]=[]
+if var_def.named{
+match payload{
+RVariant(5,_)=>values=self.json_struct_fields(payload,var_def.fields,tys,at)?
+_=>return err((at,"an object"))
+}
+}else if tys.len()==1{
+values=[self.json_from(payload,tys[0],at)?]
+}else{
+match payload{
+RVariant(4,items)=>{
+match items[0]{
+RList(elems)=>{
+if elems.len()!=tys.len(){
+return err((at,"an array of {tys.len()} elements"))
+}
+for k in 0..elems.len(){
+values.push(self.json_from(elems[k],tys[k],"{at}[{k}]")?)
+}
+}
+_=>return err((at,"an array"))
+}
+}
+_=>return err((at,"an array of {tys.len()} elements"))
+}
+}
+return ok(Rv.RVariant(which,values))
+}
+}
+}
+_=>{}
+}
+want(path,"a value of type `{self.cx.show(t)}`")
+}
+/// The fields of a struct-like variant, read from an object.
+fn json_struct_fields(self,obj:Rv,fields:List[types.FieldDef],tys:List[types.Ty],path:Str)->Res[List[Rv],(Str,Str)]{
+var ms:List[Rv]=[]
+match obj{
+RVariant(_,xs)=>{
+match xs[0]{
+RList(items)=>ms=items
+_=>return err((path,"an object"))
+}
+}
+_=>return err((path,"an object"))
+}
+var out:List[Rv]=[]
+for i in 0..fields.len(){
+let at="{path}.{fields[i].name}"
+var found=false
+for m in ms{
+match m{
+RAgg(kv)=>{
+match kv[0]{
+RStr(k)=>{
+if not found and k==fields[i].name{
+found=true
+out.push(self.json_from(kv[1],tys[i],at)?)
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
+if not found{
+match tys[i]{
+TAdt(o,_)=>{
+if is_opt(o){
+out.push(opt_none())
+}else{
+return err((at,"a value (the field is missing)"))
+}
+}
+_=>return err((at,"a value (the field is missing)"))
+}
+}
+}
+ok(out)
+}
+// ------------------------------------------------------------ library
+fn builtin(mut self,raw_name:Str,own given:List[Rv],tys:List[types.Ty],ret:types.Ty)->Res[Rv,Str]{
+if pure_blocked(raw_name.split(".")[0]){
+return err("`comptime` code must be pure, but it called `{raw_name}`")
+}
+var a=given
+let name=canonical(raw_name)
+match name{
+"list"=>ok(Rv.RList(a))
+"concat"=>{
+var parts:List[Str]=[]
+for v in a{
+match v{
+RStr(x)=>parts.push(x)
+_=>{}
+}
+}
+ok(Rv.RStr(Str.join_all(parts)))
+}
+"show"=>ok(Rv.RStr(self.show_str(a[0],tys[0])))
+"eq"=>ok(Rv.RBool(cmp_vals(a[0],a[1])==0))
+"cmp"=>ok(Rv.RInt(cmp_vals(a[0],a[1])+1))
+"Ord.cmp"=>ok(Rv.RVariant(cmp_vals(a[0],a[1])+1,[]))
+"Clone.clone"=>ok(a[0])
+"Default.default"=>self.default_of(ret)
+"Hash.hash"=>ok(mk_unsigned(hash_val(a[0])))
+"panic"=>{
+match a[0]{
+RStr(s)=>err(s)
+other=>err(dbg(other))
+}
+}
+"range"=>ok(Rv.RRange(int_arg(a[0])?,int_arg(a[1])?))
+"range_inclusive"=>{
+let hi=int_arg(a[1])?
+ok(Rv.RRange(int_arg(a[0])?,if hi==wide.MAX_INT{hi}else{hi+1}))
+}
+"len"=>ok(Rv.RInt(rv_len(a[0])?))
+"index"=>rv_index(a[0],a[1])
+"index_set"=>{
+match a[0]{
+RList(xs)=>{
+let i=int_arg(a[1])?
+if i<0 or i>=xs.len(){
+return err(oob(i,xs.len()))
+}
+var ys=xs
+ys.set(i,a[2])
+ok(Rv.RList(ys))
+}
+other=>err("cannot index-assign into {dbg(other)}")
+}
+}
+"slice"=>{
+let lo=int_arg(a[1])?
+let hi=int_arg(a[2])?
+let n=rv_len(a[0])?
+if lo<0 or lo>hi or hi>n{
+return err("slice {lo}..{hi} out of bounds for length {n}")
+}
+match a[0]{
+RList(xs)=>{
+var out:List[Rv]=List.with_capacity(hi-lo)
+for i in lo..hi{
+out.push(xs[i])
+}
+ok(Rv.RList(out))
+}
+RStr(s)=>ok(Rv.RStr(s[lo..hi]))
+_=>err("unsupported slice")
+}
+}
+"List.push"=>{
+let recv=a[0]
+a.set(0,Rv.RUnit)
+match recv{
+RList(xs)=>{
+var ys=xs
+ys.push(a[1])
+ok(unit_pair(Rv.RUnit,Rv.RList(ys)))
+}
+_=>err("push on a non-list")
+}
+}
+"List.insert"=>self.list_edit(name,own a)
+"List.set"=>self.list_edit(name,own a)
+"List.remove"=>self.list_edit(name,own a)
+"List.is_empty"=>ok(Rv.RBool(rv_len(a[0])?==0))
+"List.sum"=>{
+match a[0]{
+RList(xs)=>{
+let it=int_ty_of(ret)
+var acc=Rv.RInt(0)
+match ret{
+TFloat(_)=>acc=Rv.RFloat(0.0)
+_=>{}
+}
+for x in xs{
+acc=bin_op(sir.SBin.Add,acc,x,it)?
+}
+ok(acc)
+}
+_=>err("sum on a non-list")
+}
+}
+"List.with_capacity"=>{
+let _n=int_arg(a[0])?
+ok(Rv.RList([]))
+}
+"json.to_value"=>self.json_to(a[0],tys[0])
+"json.from_value"=>{
+var target=ret
+match ret{
+TAdt(_,args)=>target=args[0]
+_=>return err("expected a result type")
+}
+match self.json_from(a[0],target,"$"){
+ok(v)=>ok(Rv.RVariant(0,[v]))
+err(e)=>{
+let shape=Rv.RVariant(1,[Rv.RStr(e.0),Rv.RStr(e.1)])
+ok(Rv.RVariant(1,[shape]))
+}
+}
+}
+"Float.from_bits"=>ok(Rv.RFloat(Float.from_bits(int_pattern(a[0]))))
+"Float.bits"=>{
+match a[0]{
+RFloat(x)=>ok(Rv.RInt(x.bits()))
+_=>err("expected a float")
+}
+}
+"F32.bits"=>{
+match a[0]{
+RFloat(x)=>ok(Rv.RInt(x.to[F32]().bits()))
+_=>err("expected a float")
+}
+}
+"Ptr.null"=>ok(Rv.RInt(0))
+"Ptr.alloc"=>{
+let size=self.ptr_target(ret)?
+let n=int_arg(a[0])?
+if n<0{
+return err("cannot allocate {n} values")
+}
+ok(mk_unsigned(self.mem_alloc(n*size)))
+}
+"Ptr.free"=>{
+let at=int_pattern(a[0])
+if at!=0{
+self.mem_free(at)?
+}
+ok(Rv.RUnit)
+}
+"Ptr.offset"=>{
+let size=self.ptr_target(tys[0])?
+ok(mk_unsigned(int_pattern(a[0])+int_pattern(a[1])*size))
+}
+"Ptr.read"=>{
+let size=self.scalar(ret)?
+let bytes=self.mem_read(int_pattern(a[0]),size)?
+ok(self.decode(bytes,ret))
+}
+"Ptr.write"=>{
+let size=self.scalar(tys[1])?
+let bytes=self.encode(a[1],tys[1])
+if bytes.len()!=size{
+return err("invalid store size")
+}
+self.mem_write(int_pattern(a[0]),bytes)?
+ok(Rv.RUnit)
+}
+"Str.to_c"=>{
+let s=text_arg(a[0])?
+let bytes=utf8_bytes(s)
+let at=self.mem_alloc(bytes.len()+1)
+if not bytes.is_empty(){
+self.mem_write(at,bytes)?
+}
+ok(mk_unsigned(at))
+}
+"Str.from_c"=>{
+let at=int_pattern(a[0])
+var out:List[Int]=[]
+loop{
+let b=self.mem_read(at+out.len(),1)?[0]
+if b==0{
+break
+}
+out.push(b)
+}
+match utf8_text(out){
+some(s)=>ok(Rv.RStr(s))
+none=>err("C string is not valid UTF-8")
+}
+}
+"Ptr.addr"=>ok(a[0])
+"Ptr.is_null"=>ok(Rv.RBool(int_pattern(a[0])==0))
+"math.sqrt"=>{
+match a[0]{
+RFloat(x)=>ok(Rv.RFloat(math.sqrt(x)))
+other=>err("sqrt of {dbg(other)}")
+}
+}
+"Char.is_alpha"=>{
+match a[0]{
+RChar(c)=>ok(Rv.RBool(is_alphabetic(c)))
+_=>err("expected a character")
+}
+}
+"Char.code"=>{
+match a[0]{
+RChar(c)=>ok(Rv.RInt(c))
+_=>err("expected a character")
+}
+}
+"Str.byte_len"=>ok(Rv.RInt(text_arg(a[0])?.byte_len()))
+"Str.byte_at"=>{
+let s=text_arg(a[0])?
+let i=int_arg(a[1])?
+if i<0 or i>=s.byte_len(){
+return err(oob(i,s.byte_len()))
+}
+ok(Rv.RInt(s.byte_at(i)))
+}
+"Str.byte_slice"=>{
+let s=text_arg(a[0])?
+let lo=int_arg(a[1])?
+let hi=int_arg(a[2])?
+let n=s.byte_len()
+if lo>=0 and lo<=hi and hi<=n and on_boundary(s,lo)and on_boundary(s,hi){
+return ok(Rv.RStr(s.byte_slice(lo,hi)))
+}
+err("byte range {lo}..{hi} is not within `{s}` at character boundaries")
+}
+"Str.join_all"=>{
+match a[0]{
+RList(xs)=>{
+var parts:List[Str]=[]
+for x in xs{
+parts.push(text_arg(x)?)
+}
+ok(Rv.RStr(Str.join_all(parts)))
+}
+_=>err("expected a list")
+}
+}
+"Char.from_code_unchecked"=>{
+let c=int_arg(a[0])?
+if c<0 or c>1114111 or(c>=55296 and c<=57343){
+return err("invalid character code")
+}
+ok(Rv.RChar(c))
+}
+_=>{
+if name.ends_with(".to"){
+return self.convert(a[0],ret)
+}
+err("`{name}` is not available yet")
+}
+}
+}
+/// `List.insert`, `List.set` and `List.remove`: the result and the updated list.
+fn list_edit(self,name:Str,own args:List[Rv])->Res[Rv,Str]{
+var a=args
+var ys:List[Rv]=[]
+let recv=a[0]
+a.set(0,Rv.RUnit)
+match recv{
+RList(xs)=>ys=xs
+_=>return err("expected a list")
+}
+let i=int_arg(a[1])?
+let n=ys.len()
+var out=Rv.RUnit
+if name=="List.insert"{
+if i<0 or i>n{
+return err(oob(i,n))
+}
+ys.insert(i,a[2])
+}else if i<0 or i>=n{
+return err(oob(i,n))
+}else if name=="List.set"{
+ys.set(i,a[2])
+}else{
+out=ys.remove(i)
+}
+ok(unit_pair(out,Rv.RList(ys)))
+}
+}
+/// Is byte position `p` of `s` the start of a character (or the end)?
+fn on_boundary(s:Str,p:Int)->Bool{
+p==0 or p==s.byte_len()or(s.byte_at(p)&192)!=128
+}
+/// Is `c` a letter? ASCII exactly; elsewhere the main alphabetic blocks of the Basic Multilingual Plane
+/// (the native backend has no `Char.is_alpha` yet, so there is no table to copy).
+fn is_alphabetic(c:Int)->Bool{
+if c<128{
+return(c>=65 and c<=90)or(c>=97 and c<=122)
+}
+let ranges:List[(Int,Int)]=[(170,170),(181,181),(186,186),(192,214),(216,246),(248,705),(710,721),(736,740),(880,884),(886,887),(890,893),(895,895),(902,902),(904,906),(908,908),(910,929),(931,1013),(1015,1153),(1162,1327),(1329,1366),(1369,1369),(1376,1416),(1488,1514),(1519,1522),(1568,1610),(1646,1647),(1649,1747),(2307,2361),(2392,2401),(3585,3630),(4256,4293),(4304,4346),(4348,4680),(5024,5109),(5121,5740),(7424,7615),(7680,8124),(8305,8305),(8319,8319),(8336,8348),(8450,8450),(8455,8455),(8458,8467),(8469,8469),(8473,8477),(8484,8484),(8486,8486),(8488,8488),(8490,8493),(8495,8505),(8508,8511),(8517,8521),(8544,8584),(11264,11492),(11520,11557),(12293,12294),(12337,12341),(12353,12438),(12449,12538),(12549,12591),(12593,12686),(13312,19903),(19968,40959),(44032,55203),(63744,64109),(64256,64262),(65313,65338),(65345,65370),(65382,65470),(131072,173791)]
+for r in ranges{
+if c>=r.0 and c<=r.1{
+return true
+}
+}
+false
+}
