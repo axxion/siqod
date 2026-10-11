@@ -48,3 +48,7 @@ Interleaved before/after runs of the same executables (best of 9, includes about
 | index, loop, `fib(40)` | unchanged | | |
 
 The gain is about half of what the analysis predicted (3-4x for push/set, 2.5x for sort): the tuple is gone, but each call still goes through a runtime helper with its own frame, stores and checks, and the sort still copies back through `set` on every pass.
+
+### P.3: standard-library rewrites
+
+Interleaved before/after runs (best of 9, loaded machine, on top of P.1): sort of 3 M integers 1.029 s to 0.614 s (1.68x), counts over 3 M words 1.332 s to 0.708 s (1.88x). Since P.0 the sort is about 2.9x faster (2.06 s to 0.61 s under similar load) and counts about 2x; the analysis expected 2.5x for the sort from P.1 alone. Still 7x behind Rust `-O` on the sort (per-element bounds and overflow checks, no inlining) and 1.1x on counts, where hashing and allocation of the words dominate.
