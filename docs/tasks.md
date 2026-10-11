@@ -82,7 +82,9 @@ Work proceeds top to bottom. A task is done when it is implemented, covered by t
 - [ ] A.2 On Linux, verified on a Linux machine: the crash handler (`sigaltstack` and `rt_sigaction` for SIGSEGV and SIGBUS) and the heap cap
 
 - [x] SH.1 Self-hosting: the lexer in Siqod (`selfhost/lexer.sq`), identical to the Rust lexer
-- [ ] SH.2 The parser in Siqod: the same syntax tree as `parser.rs`, printed in a plain line format by `siq parse-dump`, compared on every repository file and on mutants
+- [ ] SH.2a Make `selfhost` a package (`lexer` module, `main` with `lex FILE` / `parse FILE`); a generic syntax tree value (`Node(name, fields)`, lists, options, strings, numbers) with a printer that reproduces Rust's `{:#?}` layout
+- [ ] SH.2b The parser in Siqod for valid programs: items, types, patterns, statements and expressions, building the tree field by field as `ast.rs` defines it; `siq parse FILE` (Rust `Debug` output) is the reference
+- [ ] SH.2c Compare on every repository file (identical output), then on broken copies (at least no crash; error codes and recovery come later)
 - [ ] SH.3 The formatter in Siqod
 - [ ] SH.4 Name resolution in Siqod
 
