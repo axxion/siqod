@@ -1,0 +1,281 @@
+//! The SIR optimizer (`opt.rs`): it must not change what programs do, and each pass must do its job.
+
+use std::path::{Path, PathBuf};
+
+use siqod::driver;
+use siqod::interp::Interp;
+use siqod::lower::Options;
+use siqod::opt;
+use siqod::source::SourceFile;
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf()
+}
+
+fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
+    entries.sort();
+    for p in entries {
+        if p.is_dir() {
+            sources(&p, out);
+        } else if p.extension().is_some_and(|e| e == "sq") {
+            out.push(p);
+        }
+    }
+}
+
+/// Programs with a `main` that finish quickly: the examples and the test programs of the repository.
+fn programs() -> Vec<PathBuf> {
+    let mut files = vec![];
+    for dir in ["../examples", "tests/opt", "tests/opt_traps", "tests/heap", "tests/lib", "tests/comptime"] {
+        sources(&root().join(dir), &mut files);
+    }
+    files.retain(|p| !p.ends_with("errors.sq") && !p.ends_with("concurrency.sq"));
+    files
+}
+
+/// What the interpreter does with the program: its output, and the trap message if it ends with one.
+fn interpret(text: &str, passes: u32) -> Option<(String, Option<String>)> {
+    let text = text.to_string();
+    driver::with_big_stack(move || {
+        let file = SourceFile::new("t.sq", text);
+        let mut diags = vec![];
+        let (prog, cx) = driver::build(&file, &mut diags, Options { opt: passes, ..Options::default() })?;
+        assert!(prog.verify().is_empty(), "{:?}", prog.verify());
+        let main = prog.main?;
+        let mut it = Interp::new(&prog, &cx);
+        let r = it.call(main, vec![]);
+        let out = it.out.borrow().clone();
+        Some((out, r.err().map(|t| t.msg)))
+    })
+}
+
+const SINGLE: [(&str, u32); 5] = [("fold", opt::FOLD), ("params", opt::PARAMS), ("branch", opt::BRANCH), ("cfg", opt::CFG), ("dce", opt::DCE)];
+
+#[test]
+fn the_interpreter_sees_no_difference() {
+    let mut compared = 0;
+    for path in programs() {
+        let text = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
+        let Some(want) = interpret(&text, 0) else { continue };
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        assert_eq!(interpret(&text, opt::ALL).as_ref(), Some(&want), "{name}: all passes");
+        for (pass, mask) in SINGLE {
+            assert_eq!(interpret(&text, mask).as_ref(), Some(&want), "{name}: only {pass}");
+        }
+        compared += 1;
+    }
+    assert!(compared >= 100, "{compared} programs compared");
+}
+
+fn siq(args: &[&str]) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_siq")).args(args).output().unwrap()
+}
+
+/// Native executables built with and without the optimizer behave the same (with leak checking).
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[test]
+fn native_executables_see_no_difference() {
+    let dir = std::env::temp_dir().join(format!("siqod-opt-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut compared = 0;
+    for path in programs() {
+        let src = path.to_str().unwrap();
+        let (a, b) = (dir.join(if cfg!(windows) { "a.exe" } else { "a" }), dir.join(if cfg!(windows) { "b.exe" } else { "b" }));
+        let linux = if cfg!(windows) { "windows" } else { "linux" };
+        let plain = siq(&["build", src, "-o", a.to_str().unwrap(), "--target", linux, "--no-opt", "--check-leaks"]);
+        let fast = siq(&["build", src, "-o", b.to_str().unwrap(), "--target", linux, "--check-leaks"]);
+        assert_eq!(plain.status.success(), fast.status.success(), "{src}: only one of the builds succeeds");
+        if !plain.status.success() {
+            continue;
+        }
+        let run = |exe: &Path| std::process::Command::new(exe).output().unwrap();
+        let (x, y) = (run(&a), run(&b));
+        assert_eq!(x.status.code(), y.status.code(), "{src}: exit status");
+        assert_eq!(x.stdout, y.stdout, "{src}: output");
+        assert_eq!(x.stderr, y.stderr, "{src}: error output");
+        compared += 1;
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(compared >= 60, "{compared} executables compared");
+}
+
+#[test]
+fn the_command_line_switches_the_passes() {
+    let src = root().join("tests/opt/fold_arith.sq");
+    let src = src.to_str().unwrap();
+    let text = |args: &[&str]| String::from_utf8_lossy(&siq(&[&["sir", src], args].concat()).stdout).to_string();
+    let plain = text(&["--no-opt"]);
+    let all = text(&[]);
+    assert!(plain != all && all.len() < plain.len());
+    assert_eq!(text(&["--opt=all"]), all);
+    assert_eq!(text(&["--opt=none"]), plain);
+    assert!(text(&["--opt=fold"]) != all);
+    let bad = siq(&["sir", src, "--opt=bogus"]);
+    assert!(!bad.status.success() && String::from_utf8_lossy(&bad.stderr).contains("unknown optimization pass"));
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Each pass on its own.
+
+fn sir(src: &str, passes: u32) -> String {
+    driver::built_text_opt(src, passes).expect("checks").expect("builds")
+}
+
+/// The text of function `name` (without the others).
+fn func(text: &str, name: &str) -> String {
+    let head = format!("fn {name} -> ");
+    text.split("\n\n").find(|f| f.starts_with(&head)).unwrap_or_else(|| panic!("no function {name} in\n{text}")).to_string()
+}
+
+fn count(text: &str, what: &str) -> usize {
+    text.matches(what).count()
+}
+
+#[test]
+fn folding_computes_constants_and_removes_identities() {
+    let src = "fn f(x: Int) -> Int {\n    x * 1 + 0 + (2 + 3) * 4 - (x - x)\n}\npub fn main() -> Int {\n    f(1)\n}\n";
+    let plain = func(&sir(src, 0), "f");
+    assert!(count(&plain, " mul ") == 2 && count(&plain, " sub ") == 2);
+    let folded = func(&sir(src, opt::FOLD), "f");
+    assert!(folded.contains("const 20"), "{folded}");
+    assert_eq!(count(&folded, " mul "), 0, "{folded}");
+    assert_eq!(count(&folded, " sub "), 0, "{folded}");
+    assert_eq!(count(&folded, " add "), 1, "{folded}");
+    // A comparison and a narrow type.
+    let src = "fn f() -> Bool {\n    let a: U8 = 200\n    let b: U8 = 55\n    a + b == 255 and 7 / 2 == 3 and -7 / 2 == -3 and -7 % 3 == -1\n}\npub fn main() -> Bool {\n    f()\n}\n";
+    let folded = func(&sir(src, opt::ALL), "f");
+    assert!(folded.contains("const true") && count(&folded, "branch") == 0, "{folded}");
+}
+
+#[test]
+fn folding_never_removes_a_trap() {
+    // 100 + 100 overflows an I8, 5 / 0 divides by zero, 1 << 70 shifts too far: all stay.
+    for (src, op) in [
+        ("fn f() -> I8 {\n    let a: I8 = 100\n    a + 100\n}\npub fn main() -> I8 {\n    f()\n}\n", " add "),
+        ("fn f() -> Int {\n    let z = 0\n    5 / z\n}\npub fn main() -> Int {\n    f()\n}\n", " div "),
+        ("fn f() -> Int {\n    let s = 70\n    1 << s\n}\npub fn main() -> Int {\n    f()\n}\n", " shl "),
+        ("fn f() -> I8 {\n    let a: I8 = -128\n    -a\n}\npub fn main() -> I8 {\n    f()\n}\n", " neg "),
+    ] {
+        let text = func(&sir(src, opt::ALL), "f");
+        assert!(text.contains(op), "{op}: {text}");
+    }
+    // An unused addition that can overflow is kept; an unused comparison is not.
+    let src = "fn f(a: Int, b: Int) -> Int {\n    let _x = a + b\n    let _y = a < b\n    a\n}\npub fn main() -> Int {\n    f(1, 2)\n}\n";
+    let text = func(&sir(src, opt::ALL), "f");
+    assert!(text.contains(" add ") && !text.contains(" lt "), "{text}");
+}
+
+#[test]
+fn trivial_block_parameters_are_replaced() {
+    // `step` and `n` never change in the loop: they are block parameters that get themselves back.
+    let src = "fn f(n: Int, step: Int) -> Int {\n    var i = 0\n    var t = 0\n    while i < n {\n        t += step\n        i += 1\n    }\n    t\n}\npub fn main() -> Int {\n    f(3, 2)\n}\n";
+    let header = |text: &str| text.lines().find(|l| l.starts_with("b1(")).unwrap().to_string();
+    let plain = func(&sir(src, 0), "f");
+    let fewer = func(&sir(src, opt::PARAMS | opt::DCE), "f");
+    assert!(header(&plain).matches("v").count() > header(&fewer).matches("v").count(), "{plain}\n{fewer}");
+    assert_eq!(header(&fewer).matches(": Int").count(), 2, "{fewer}");
+}
+
+#[test]
+fn dead_loop_carried_parameters_are_removed() {
+    let src = "fn f(n: Int) -> Int {\n    var i = 0\n    var dead = 0\n    while i < n {\n        dead = dead + 1\n        i += 1\n    }\n    i\n}\npub fn main() -> Int {\n    f(3)\n}\n";
+    let plain = func(&sir(src, 0), "f");
+    let text = func(&sir(src, opt::DCE), "f");
+    // `dead + 1` can overflow, so it stays; the parameter feeding only itself cannot be dropped either.
+    assert!(count(&text, " add ") == count(&plain, " add "), "{text}");
+    let src = "fn f(n: Int) -> Int {\n    var i = 0\n    var dead = false\n    while i < n {\n        dead = not dead\n        i += 1\n    }\n    i\n}\npub fn main() -> Int {\n    f(3)\n}\n";
+    let plain = func(&sir(src, 0), "f");
+    let text = func(&sir(src, opt::DCE), "f");
+    assert!(plain.contains("not v") && !text.contains("not v"), "{plain}\n{text}");
+}
+
+#[test]
+fn unused_pure_instructions_are_removed_but_calls_are_not() {
+    let src = "struct P { a: Int, b: Int }\nfn g() -> Int {\n    1\n}\nfn f(x: Int) -> Int {\n    let _p = P { a: x, b: x }\n    let _t = (x, x)\n    let _v = g()\n    x\n}\npub fn main() -> Int {\n    f(1)\n}\n";
+    let plain = func(&sir(src, 0), "f");
+    let text = func(&sir(src, opt::DCE), "f");
+    assert!(plain.contains("struct P") && plain.contains("tuple("), "{plain}");
+    assert!(!text.contains("struct P") && !text.contains("tuple(") && text.contains("call g"), "{text}");
+}
+
+#[test]
+fn constant_branches_become_jumps_and_unreachable_blocks_go() {
+    let src = "fn f(x: Int) -> Int {\n    if 3 > 4 {\n        x + 1\n    } else {\n        x + 2\n    }\n}\npub fn main() -> Int {\n    f(1)\n}\n";
+    let plain = func(&sir(src, 0), "f");
+    assert!(plain.contains("branch"), "{plain}");
+    let text = func(&sir(src, opt::ALL), "f");
+    assert!(!text.contains("branch") && count(&text, " add ") == 1 && !text.contains("const 1\n"), "{text}");
+    // Only the branch pass: the branch is a jump, the dead block is still there.
+    let text = func(&sir(src, opt::FOLD | opt::BRANCH), "f");
+    assert!(!text.contains("branch") && count(&text, " add ") == 2, "{text}");
+    // A switch on a constant tag.
+    let src = "enum E {\n    A\n    B\n    C\n}\nfn f() -> Int {\n    match E.B {\n        A => 1\n        B => 2\n        C => 3\n    }\n}\npub fn main() -> Int {\n    f()\n}\n";
+    let all = func(&sir(src, opt::ALL), "f");
+    assert!(!all.contains("switch") && !all.contains("branch"), "{all}");
+}
+
+#[test]
+fn blocks_are_merged_and_empty_blocks_threaded() {
+    // With the branch folded to a jump, the blocks in a row are one block.
+    let src = "fn f(x: Int) -> Int {
+    if 3 > 4 {
+        x + 1
+    } else {
+        x + 2
+    }
+}
+pub fn main() -> Int {
+    f(1)
+}
+";
+    let blocks = |text: &str| text.matches("
+b").count() + usize::from(text.starts_with('b'));
+    let jumps = func(&sir(src, opt::FOLD | opt::BRANCH), "f");
+    assert!(blocks(&jumps) >= 3, "{jumps}");
+    let merged = func(&sir(src, opt::FOLD | opt::BRANCH | opt::CFG), "f");
+    assert_eq!(blocks(&merged), 1, "{merged}");
+    // Without the merge, a jump from a block to its only successor stays.
+    let src = "fn f(a: Int) -> Int {
+    var r = 0
+    if a > 0 {
+        r = 1
+    }
+    r
+}
+pub fn main() -> Int {
+    f(1)
+}
+";
+    let text = func(&sir(src, opt::ALL), "f");
+    assert!(!text.contains("unreachable"), "{text}");
+}
+
+#[test]
+fn and_or_patterns_through_block_parameters_are_threaded() {
+    let src = "fn f(a: Bool, b: Bool) -> Int {\n    if a and b {\n        1\n    } else {\n        2\n    }\n}\npub fn main() -> Int {\n    f(true, false)\n}\n";
+    let plain = func(&sir(src, 0), "f");
+    let text = func(&sir(src, opt::ALL), "f");
+    // The block that merged the two truth values (a block parameter of type Bool) is gone.
+    assert!(plain.contains("(v") && plain.matches(": Bool)").count() >= 2, "{plain}");
+    assert_eq!(text.matches(": Bool)").count(), 1, "{text}");
+}
+
+#[test]
+fn the_optimizer_converges_and_the_result_verifies() {
+    for path in programs() {
+        let text = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
+        let Some(Ok(once)) = driver::built_text_opt(&text, opt::ALL) else { continue };
+        // Optimizing a second time (with the passes in the same order) changes nothing but numbering.
+        let file = SourceFile::new("t.sq", text.as_str());
+        let mut diags = vec![];
+        let (mut prog, cx) = driver::lowered(&file, &mut diags, Options::default()).unwrap();
+        siqod::comptime::evaluate(&mut prog, &cx, 100_000_000, &mut diags);
+        opt::run(&mut prog, &cx, opt::ALL);
+        let first = prog.print(&cx);
+        assert!(prog.verify().is_empty(), "{}: {:?}", path.display(), prog.verify());
+        opt::run(&mut prog, &cx, opt::ALL);
+        assert_eq!(first, prog.print(&cx), "{}: a second run changes the program", path.display());
+        let _ = once;
+    }
+}

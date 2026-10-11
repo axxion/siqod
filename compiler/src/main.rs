@@ -19,6 +19,8 @@ USAGE:
                                       Check files and report diagnostics (--brief: one line each)
     siq build [file.sq] [-o out] [--target windows|linux] [--check-leaks]
                                       Compile to a native executable (default: host)
+    (build, run, test, sir, code) [--no-opt | --opt=fold,params,branch,cfg,dce]
+                                      Turn the SIR optimizer off, or run only some passes
     siq run [file.sq] [-- args...]    Run `main` on the interpreter
     siq test [--json] [file.sq...]    Run the tests of each file
 
@@ -84,6 +86,27 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+/// The compiler options of a command: `--no-opt` turns the optimizer off, `--opt=PASSES` runs only the
+/// named passes (`fold,params,branch,cfg,dce`).
+fn options(args: &[String]) -> Result<Options, ExitCode> {
+    let args = match args.iter().position(|a| a == "--") {
+        Some(i) => &args[..i],
+        None => args,
+    };
+    let mut o = Options::default();
+    for a in args {
+        if a == "--no-opt" {
+            o.opt = 0;
+        } else if let Some(list) = a.strip_prefix("--opt=") {
+            o.opt = siqod::opt::parse_passes(list).map_err(|e| {
+                eprintln!("error: {e}");
+                ExitCode::from(2)
+            })?;
+        }
+    }
+    Ok(o)
 }
 
 /// The package around the current directory, if there is one.
@@ -345,8 +368,12 @@ fn build(args: &[String]) -> ExitCode {
         Ok(f) => f,
         Err(c) => return c,
     };
+    let opts = match options(args) {
+        Ok(o) => o,
+        Err(c) => return c,
+    };
     let mut diags = vec![];
-    let built = driver::build(&file, &mut diags, Options::default());
+    let built = driver::build(&file, &mut diags, opts);
     report(&mut diags, &file);
     let Some((prog, mut cx)) = built else { return ExitCode::FAILURE };
     let opts = siqod::runtime::RuntimeOptions { check_leaks: args.iter().any(|a| a == "--check-leaks") };
@@ -372,6 +399,7 @@ fn build(args: &[String]) -> ExitCode {
 }
 
 fn run(args: &[String]) -> ExitCode {
+    let args_all = args.to_vec();
     // Arguments after `--` belong to the program.
     let (args, program_args) = match args.iter().position(|a| a == "--") {
         Some(i) => (&args[..i], args[i + 1..].to_vec()),
@@ -385,9 +413,13 @@ fn run(args: &[String]) -> ExitCode {
         Ok(f) => f,
         Err(c) => return c,
     };
+    let opts = match options(&args_all) {
+        Ok(o) => o,
+        Err(c) => return c,
+    };
     driver::with_big_stack(move || {
         let mut diags = vec![];
-        let built = driver::build(&file, &mut diags, Options::default());
+        let built = driver::build(&file, &mut diags, opts);
         report(&mut diags, &file);
         let Some((prog, cx)) = built else { return ExitCode::FAILURE };
         let Some(main) = prog.main else {
@@ -413,6 +445,10 @@ fn test(args: &[String]) -> ExitCode {
         Ok(p) => p,
         Err(c) => return c,
     };
+    let opts = match options(args) {
+        Ok(o) => o,
+        Err(c) => return c,
+    };
     driver::with_big_stack(move || {
         let (mut passed, mut failed) = (0, 0);
         let mut json_out = vec![];
@@ -422,7 +458,7 @@ fn test(args: &[String]) -> ExitCode {
                 Err(c) => return c,
             };
             let mut diags = vec![];
-            let built = driver::build(&file, &mut diags, Options::default());
+            let built = driver::build(&file, &mut diags, opts);
             report(&mut diags, &file);
             let Some((prog, cx)) = built else {
                 failed += 1;
@@ -651,6 +687,10 @@ fn sir_cmd(args: &[String]) -> ExitCode {
         Ok(f) => f,
         Err(c) => return c,
     };
+    let opts = match options(args) {
+        Ok(o) => o,
+        Err(c) => return c,
+    };
     let mut diags = vec![];
     // `--lowered`: the program before `comptime` evaluation and reference counting.
     // `--lowered --rc` adds reference counting, still without `comptime` evaluation.
@@ -662,7 +702,7 @@ fn sir_cmd(args: &[String]) -> ExitCode {
             (p, cx)
         })
     } else {
-        driver::build(&file, &mut diags, Options::default())
+        driver::build(&file, &mut diags, opts)
     };
     report(&mut diags, &file);
     let Some((prog, cx)) = built else { return ExitCode::FAILURE };
@@ -687,7 +727,11 @@ fn code_cmd(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let dump = if args.iter().any(|a| a == "--rt") { siqod::driver::code_text_rt(&text) } else { siqod::driver::code_text(&text) };
+    let opts = match options(args) {
+        Ok(o) => o,
+        Err(c) => return c,
+    };
+    let dump = if args.iter().any(|a| a == "--rt") { siqod::driver::code_text_rt_opt(&text, opts.opt) } else { siqod::driver::code_text_opt(&text, opts.opt) };
     match dump {
         Some(out) => {
             print!("{out}");

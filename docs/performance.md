@@ -53,6 +53,22 @@ The gain is about half of what the analysis predicted (3-4x for push/set, 2.5x f
 
 Interleaved before/after runs (best of 9, loaded machine, on top of P.1): sort of 3 M integers 1.029 s to 0.614 s (1.68x), counts over 3 M words 1.332 s to 0.708 s (1.88x). Since P.0 the sort is about 2.9x faster (2.06 s to 0.61 s under similar load) and counts about 2x; the analysis expected 2.5x for the sort from P.1 alone. Still 7x behind Rust `-O` on the sort (per-element bounds and overflow checks, no inlining) and 1.1x on counts, where hashing and allocation of the words dominate.
 
+### P.5: SIR optimizer (constant folding, trivial block parameters, branches, CFG, dead code)
+
+Interleaved runs of the same sources compiled with `--no-opt` (A) and with the optimizer (B); median of 7, the start of an empty program (10 ms) subtracted, quiet machine, 2026-10:
+
+| workload | A | B | speedup |
+|---|---|---|---|
+| fib(40) | 0.407 s | 0.407 s | 1.00x |
+| 160 M iterations of `(i*j)%7` | 0.175 s | 0.140 s | 1.25x |
+| sort 3 M | 0.438 s | 0.372 s | 1.18x |
+| counts 3 M words | 0.492 s | 0.473 s | 1.04x |
+| push 20 M | 0.093 s | 0.096 s | 0.97x |
+| set 20 M | 0.026 s | 0.022 s | 1.20x |
+| index 50 M | 0.044 s | 0.044 s | 0.99x |
+
+The prediction (10-20%) held only for loops and sort. The lowering already produces tidy code for the hot loops, and what the passes remove (a jump to the next block, a constant, an empty block) the backend was already handling (immediates, fall-through branches), so the gain is where a loop-carried value never changed (`n`, `step`: fewer block parameters, fewer moves). The compiler's own binary shrinks from 3.87 MB to 3.32 MB (-14%); the optimizer costs about 0.1 s of the 0.7 s the Rust compiler needs for the 31 000 lines of `selfhost/`, and compiling the Siqod compiler with itself still takes about 5.6 s.
+
 ### P.2, P.4 and division by constants: backend peepholes
 
 Interleaved runs of the same sources built by the compiler before P.2 (A) and after P.2, P.4 and the constant division (B); median of 7 runs, the start of an empty program subtracted, quiet machine:

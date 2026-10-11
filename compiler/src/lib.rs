@@ -20,6 +20,7 @@ pub mod lock;
 pub mod lower;
 pub mod manifest;
 pub mod lsp;
+pub mod opt;
 pub mod ownership;
 pub mod parser;
 pub mod program;

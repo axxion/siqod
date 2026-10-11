@@ -1541,6 +1541,111 @@ fn code_generation_after_comptime_in_siqod_matches_rust() {
     let _ = std::fs::remove_dir_all(&scratch);
 }
 
+/// The optimizer in Siqod (`opt.sq`) leaves the same program as the one in Rust (`opt.rs`): every program of
+/// the repository, mutated copies of them, and each pass on its own.
+#[test]
+fn the_optimizer_in_siqod_matches_the_optimizer_in_rust() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let exe = build();
+    let scratch = std::env::temp_dir().join(format!("siqod-optcmp-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let input = scratch.join("input.sq");
+    let mut files = vec![];
+    for dir in ["examples", "bench", "compiler/tests/opt", "compiler/tests/opt_traps", "compiler/tests/comptime", "compiler/tests/heap", "compiler/tests/lib"] {
+        sources(&root.join(dir), &mut files);
+    }
+    let mut rng = Rng(0x0975_1C0D_E5EE_D011);
+    let mut cases: Vec<(String, Option<(&str, u32)>)> = vec![];
+    let singles = [("fold", siqod::opt::FOLD), ("params", siqod::opt::PARAMS), ("branch", siqod::opt::BRANCH), ("cfg", siqod::opt::CFG), ("dce", siqod::opt::DCE)];
+    for (n, path) in files.iter().enumerate() {
+        let text = std::fs::read_to_string(path).unwrap().replace("
+", "
+");
+        cases.push((text.clone(), None));
+        if n % 5 == 0 {
+            cases.extend((0..2).map(|_| (mutate(&text, &mut rng), None)));
+        }
+        if path.starts_with(root.join("compiler/tests/opt")) {
+            cases.extend(singles.iter().map(|s| (text.clone(), Some(*s))));
+        }
+    }
+    let mut compared = 0;
+    for (k, (case, single)) in cases.iter().enumerate() {
+        let passes = single.map_or(siqod::opt::ALL, |s| s.1);
+        let want = match siqod::driver::built_text_opt(case, passes) {
+            Some(Ok(text)) => text,
+            _ => continue,
+        };
+        std::fs::write(&input, case).unwrap();
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.arg("sir").arg(&input).arg(root.join("compiler/std")).arg("rc").arg("comptime");
+        match single {
+            Some((name, _)) => cmd.arg(format!("opt={name}")),
+            None => cmd.arg("opt"),
+        };
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "case {k}: the Siqod optimizer crashed
+{}
+{case}", String::from_utf8_lossy(&out.stderr));
+        let got = String::from_utf8_lossy(&out.stdout).replace("
+", "
+");
+        if want.trim_end() != got.trim_end() {
+            let (w, g): (Vec<&str>, Vec<&str>) = (want.lines().collect(), got.lines().collect());
+            let at = w.iter().zip(&g).position(|(a, b)| a != b).unwrap_or(w.len().min(g.len()));
+            panic!("case {k} ({single:?}): the optimized programs differ at line {at}
+{case}
+--- rust
+{}
+--- siqod
+{}", w.get(at).unwrap_or(&""), g.get(at).unwrap_or(&""));
+        }
+        compared += 1;
+    }
+    assert!(compared > 150, "{compared} programs compared");
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+/// Machine code without the optimizer (`--no-opt` / `noopt`) is the same in both compilers, and differs from the
+/// optimized code for programs the optimizer can improve.
+#[test]
+fn code_generation_without_the_optimizer_matches_rust() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let exe = build();
+    let scratch = std::env::temp_dir().join(format!("siqod-noopt-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let input = scratch.join("input.sq");
+    let mut cases = plain_programs();
+    cases.push("fn f(a: Int) -> Int {
+    let x = 2 + 3
+    if x > 4 and a > 0 { a * 1 + 0 } else { x }
+}
+".to_string());
+    let mut differs = 0;
+    for (k, case) in cases.iter().enumerate() {
+        let Some(want) = siqod::driver::code_text_opt(case, 0) else { continue };
+        std::fs::write(&input, case).unwrap();
+        let out = std::process::Command::new(&exe).arg("code").arg(&input).arg(root.join("compiler/std")).arg("noopt").output().unwrap();
+        assert!(out.status.success(), "case {k}: the Siqod code generator crashed
+{}
+{case}", String::from_utf8_lossy(&out.stderr));
+        let got = String::from_utf8_lossy(&out.stdout).replace("
+", "
+");
+        assert!(got.trim_end() == want.trim_end(), "case {k}: the code differs
+{case}
+--- rust
+{want}
+--- siqod
+{got}");
+        if siqod::driver::code_text_opt(case, siqod::opt::ALL).as_deref() != Some(want.as_str()) {
+            differs += 1;
+        }
+    }
+    assert!(differs >= 3, "{differs} programs compile differently with the optimizer");
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
 // ---------------------------------------------------------------------------------------------------
 // Diagnostics: `selfhost check` prints what `siq check` prints.
 

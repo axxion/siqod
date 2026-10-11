@@ -1,0 +1,1362 @@
+// The SIR optimizer, as `compiler/src/opt.rs` does it, step by step: the two must produce the same
+// SIR. It runs on the lowered program after `comptime` evaluation and before reference counting.
+//
+// Every pass keeps what a program can observe: results, traps (overflow, division, shifts,
+// bounds, `unwrap`, contracts) with their messages and order, and effects. Instructions that can
+// trap are never removed, and only folded when the result is known not to trap.
+//
+// - FOLD: constant folding and algebraic identities
+// - PARAMS: block parameters that receive the same value on every edge
+// - BRANCH: `branch` and `switch` on constants, equal targets, `not`
+// - CFG: unreachable blocks, jump threading, merging a block into its only predecessor
+// - DCE: unused pure instructions and block parameters
+use pkg.sir
+use pkg.tyctx
+use pkg.types
+pub const FOLD=1
+pub const PARAMS=2
+pub const BRANCH=4
+pub const CFG=8
+pub const DCE=16
+pub const ALL=31
+const ROUNDS=16
+// Constants are folded only when they are this small, so the arithmetic cannot overflow 64 bits.
+const LIM=2147483648
+/// The passes named in a comma-separated list (`fold,params,dce`); `all` and `none` are accepted.
+pub fn parse_passes(list:Str)->Res[Int,Str]{
+var mask=0
+for name0 in list.split(","){
+let name=name0.trim()
+if name=="fold"{
+mask=mask|FOLD
+}else if name=="params"{
+mask=mask|PARAMS
+}else if name=="branch"{
+mask=mask|BRANCH
+}else if name=="cfg"{
+mask=mask|CFG
+}else if name=="dce"{
+mask=mask|DCE
+}else if name=="all"{
+mask=mask|ALL
+}else if name=="none"or name==""{
+}else{
+return err("unknown optimization pass `{name}`; expected fold, params, branch, cfg, dce, all or none")
+}
+}
+ok(mask)
+}
+/// The passes a command line asks for: `noopt` or `--no-opt` turns them off, `opt` or `--opt` runs all of
+/// them, `opt=LIST` or `--opt=LIST` the named ones; without any of these, `default`.
+pub fn from_args(args:List[Str],default:Int)->Res[Int,Str]{
+var passes=default
+for a in args{
+if a=="noopt"or a=="--no-opt"{
+passes=0
+}else if a=="opt"or a=="--opt"{
+passes=ALL
+}else if a.starts_with("opt="){
+passes=parse_passes(a.byte_slice(4,a.byte_len()))?
+}else if a.starts_with("--opt="){
+passes=parse_passes(a.byte_slice(6,a.byte_len()))?
+}
+}
+ok(passes)
+}
+pub fn run(funcs:List[sir.Func],cx:tyctx.Cx,passes:Int)->List[sir.Func]{
+if passes==0{
+return funcs
+}
+var out:List[sir.Func]=[]
+for f0 in funcs{
+var f=f0
+optimize(mut f,cx,passes)
+out.push(f)
+}
+out
+}
+pub fn optimize(mut f:sir.Func,cx:tyctx.Cx,passes:Int){
+if passes==0{
+return
+}
+var round=0
+while round<ROUNDS{
+round+=1
+var changed=false
+if passes&FOLD!=0{
+if fold(mut f){
+changed=true
+}
+}
+if passes&PARAMS!=0{
+if params(mut f){
+changed=true
+}
+}
+if passes&BRANCH!=0{
+if branches(mut f){
+changed=true
+}
+}
+if passes&CFG!=0{
+if cfg(mut f){
+changed=true
+}
+}
+if passes&DCE!=0{
+if dce(mut f){
+changed=true
+}
+}
+if not changed{
+break
+}
+}
+compact(mut f)
+}
+// ---------------------------------------------------------------------------------- helpers
+fn find(rep:List[Int],v0:Int)->Int{
+var v=v0
+while rep[v]!=v{
+v=rep[v]
+}
+v
+}
+fn identity(n:Int)->List[Int]{
+var r:List[Int]=[]
+for i in 0..n{
+r.push(i)
+}
+r
+}
+fn flatten(rep:List[Int])->List[Int]{
+var m:List[Int]=[]
+for v in 0..rep.len(){
+m.push(find(rep,v))
+}
+m
+}
+fn remap_list(xs:List[Int],m:List[Int])->List[Int]{
+var out:List[Int]=[]
+for x in xs{
+out.push(m[x])
+}
+out
+}
+fn remap_inst(inst:sir.Inst,m:List[Int])->sir.Inst{
+match inst{
+IConst(c)=>sir.Inst.IConst(c)
+IAsm(s)=>sir.Inst.IAsm(s)
+IBin(op,a,b)=>sir.Inst.IBin(op,m[a],m[b])
+IUn(op,a)=>sir.Inst.IUn(op,m[a])
+ICall(f,xs)=>sir.Inst.ICall(f,remap_list(xs,m))
+ICallIndirect(c,xs)=>sir.Inst.ICallIndirect(m[c],remap_list(xs,m))
+ICallExtern(n,xs)=>sir.Inst.ICallExtern(n,remap_list(xs,m))
+IBuiltin(n,xs)=>sir.Inst.IBuiltin(n,remap_list(xs,m))
+ITuple(xs)=>sir.Inst.ITuple(remap_list(xs,m))
+ITupleGet(a,i)=>sir.Inst.ITupleGet(m[a],i)
+IStruct(a,xs)=>sir.Inst.IStruct(a,remap_list(xs,m))
+IField(a,i)=>sir.Inst.IField(m[a],i)
+ISetField(a,i,b)=>sir.Inst.ISetField(m[a],i,m[b])
+ITakeField(a,i)=>sir.Inst.ITakeField(m[a],i)
+IPutField(a,i,b)=>sir.Inst.IPutField(m[a],i,m[b])
+IVariant(a,i,xs)=>sir.Inst.IVariant(a,i,remap_list(xs,m))
+ITag(a)=>sir.Inst.ITag(m[a])
+IVariantField(a,i,j)=>sir.Inst.IVariantField(m[a],i,j)
+IClosure(f,xs)=>sir.Inst.IClosure(f,remap_list(xs,m))
+IDup(a)=>sir.Inst.IDup(m[a])
+IDrop(a)=>sir.Inst.IDrop(m[a])
+}
+}
+fn remap_term(t:sir.Term,m:List[Int])->sir.Term{
+match t{
+TJump(b,a)=>sir.Term.TJump(b,remap_list(a,m))
+TBranch(c,x,a,y,b)=>sir.Term.TBranch(m[c],x,remap_list(a,m),y,remap_list(b,m))
+TSwitch(v,cs,d)=>sir.Term.TSwitch(m[v],cs,d)
+TReturn(v)=>sir.Term.TReturn(m[v])
+other=>other
+}
+}
+// The edges of a terminator in order: target and arguments (a `switch` edge has none).
+fn edges(t:sir.Term)->List[(Int,List[Int])]{
+let noargs:List[Int]=[]
+match t{
+TJump(b,a)=>[(b,a)]
+TBranch(_,x,a,y,b)=>[(x,a),(y,b)]
+TSwitch(_,cs,d)=>{
+var out:List[(Int,List[Int])]=[]
+for c in cs{
+out.push((c.1,noargs))
+}
+out.push((d,noargs))
+out
+}
+_=>[]
+}
+}
+// The terminator with the edges of `edges(t)` replaced.
+fn with_edges(t:sir.Term,es:List[(Int,List[Int])])->sir.Term{
+match t{
+TJump(_,_)=>sir.Term.TJump(es[0].0,es[0].1)
+TBranch(c,_,_,_,_)=>sir.Term.TBranch(c,es[0].0,es[0].1,es[1].0,es[1].1)
+TSwitch(v,cs,_)=>{
+var out:List[(Int,Int)]=[]
+for i in 0..cs.len(){
+out.push((cs[i].0,es[i].0))
+}
+sir.Term.TSwitch(v,out,es[cs.len()].0)
+}
+other=>other
+}
+}
+// Replace every value by its representative: uses, then drop the replaced instructions and the
+// replaced block parameters (with the arguments for them on every edge).
+fn apply(mut f:sir.Func,rep:List[Int]){
+let m=flatten(rep)
+let nb=f.blocks.len()
+var strip:List[List[Int]]=[]
+for _b in 0..nb{
+strip.push([])
+}
+for b in 0..nb{
+var kept:List[Int]=[]
+for v in f.blocks[b].insts{
+if rep[v]!=v{
+continue
+}
+match f.values[v].def{
+DInst(i)=>f.values[v].def=sir.ValueDef.DInst(remap_inst(i,m))
+DParam(_,_)=>{}
+}
+kept.push(v)
+}
+f.blocks[b].insts=kept
+match f.blocks[b].term{
+some(t)=>f.blocks[b].term=some(remap_term(t,m))
+none=>{}
+}
+let ps=f.blocks[b].params
+for i in 0..ps.len(){
+if rep[ps[i]]!=ps[i]{
+strip[b].push(i)
+}
+}
+}
+strip_params(mut f,strip)
+}
+// Remove the parameters at the given indices of each block, and the arguments for them on every edge.
+fn strip_params(mut f:sir.Func,strip:List[List[Int]]){
+var any=false
+for s in strip{
+if not s.is_empty(){
+any=true
+}
+}
+if not any{
+return
+}
+let nb=f.blocks.len()
+for b in 0..nb{
+match f.blocks[b].term{
+some(t)=>{
+var es=edges(t)
+var touched=false
+for k in 0..es.len(){
+let s=strip[es[k].0]
+if not s.is_empty(){
+var kept:List[Int]=[]
+let args=es[k].1
+for i in 0..args.len(){
+if not s.contains(i){
+kept.push(args[i])
+}
+}
+es.set(k,(es[k].0,kept))
+touched=true
+}
+}
+if touched{
+f.blocks[b].term=some(with_edges(t,es))
+}
+}
+none=>{}
+}
+}
+for b in 0..nb{
+if strip[b].is_empty(){
+continue
+}
+var ps:List[Int]=[]
+let old=f.blocks[b].params
+for i in 0..old.len(){
+if not strip[b].contains(i){
+ps.push(old[i])
+}
+}
+for i in 0..ps.len(){
+f.values[ps[i]].def=sir.ValueDef.DParam(b,i)
+}
+f.blocks[b].params=ps
+}
+}
+fn const_of(f:sir.Func,v:Int)->Opt[sir.Const]{
+match f.values[v].def{
+DInst(i)=>{
+match i{
+IConst(c)=>some(c)
+_=>none
+}
+}
+DParam(_,_)=>none
+}
+}
+fn int_ty(f:sir.Func,v:Int)->Opt[types.IntTy]{
+match f.values[v].ty{
+TInt(t)=>some(t)
+_=>none
+}
+}
+fn is_signed(t:types.IntTy)->Bool{
+match t{
+I8=>true
+I16=>true
+I32=>true
+I64=>true
+_=>false
+}
+}
+// Range of an integer type, with 64-bit types cut to what folding handles.
+fn int_range(t:types.IntTy)->(Int,Int){
+let bits=types.int_bits(t)
+if is_signed(t){
+if bits==64{
+(-9223372036854775807-1,9223372036854775807)
+}else{
+(-(1<<(bits-1)),(1<<(bits-1))-1)
+}
+}else if bits==64{
+(0,9223372036854775807)
+}else{
+(0,(1<<bits)-1)
+}
+}
+// A small integer constant (of a type that holds it).
+fn kint(f:sir.Func,v:Int)->Opt[Int]{
+match const_of(f,v){
+some(c)=>{
+match c{
+KInt(i)=>{
+if i<=-LIM or i>=LIM{
+return none
+}
+match int_ty(f,v){
+some(t)=>{
+let r=int_range(t)
+if i<r.0 or i>r.1{
+return none
+}
+}
+none=>{}
+}
+some(i)
+}
+_=>none
+}
+}
+none=>none
+}
+}
+fn is_cmp(op:sir.SBin)->Bool{
+op==sir.SBin.Eq or op==sir.SBin.Ne or op==sir.SBin.Lt or op==sir.SBin.Le or op==sir.SBin.Gt or op==sir.SBin.Ge
+}
+// `c` is -1, 0 or 1 for less, equal, greater.
+fn compare(op:sir.SBin,c:Int)->Bool{
+if op==sir.SBin.Eq{
+c==0
+}else if op==sir.SBin.Ne{
+c!=0
+}else if op==sir.SBin.Lt{
+c<0
+}else if op==sir.SBin.Le{
+c<=0
+}else if op==sir.SBin.Gt{
+c>0
+}else{
+c>=0
+}
+}
+fn cmp3(x:Int,y:Int)->Int{
+if x<y{
+-1
+}else if x>y{
+1
+}else{
+0
+}
+}
+enum Fold{
+FNo
+FConst(sir.Const)
+FCopy(Int)
+}
+fn simplify(f:sir.Func,rep:List[Int],inst:sir.Inst)->Fold{
+match inst{
+IBin(op0,a0,b0)=>{
+let a=find(rep,a0)
+let b=find(rep,b0)
+let op=op0
+let kx=kint(f,a)
+let ky=kint(f,b)
+// Both constants.
+match kx{
+some(x)=>{
+match ky{
+some(y)=>{
+if is_cmp(op){
+return Fold.FConst(sir.Const.KBool(compare(op,cmp3(x,y))))
+}
+match int_ty(f,a){
+some(t)=>{
+let r=int_range(t)
+var res:Opt[Int]=none
+if op==sir.SBin.Add{
+res=some(x+y)
+}else if op==sir.SBin.Sub{
+res=some(x-y)
+}else if op==sir.SBin.Mul{
+res=some(x*y)
+}else if op==sir.SBin.Div{
+if y!=0{
+res=some(x/y)
+}
+}else if op==sir.SBin.Rem{
+if y!=0{
+res=some(x%y)
+}
+}else if op==sir.SBin.And{
+res=some(x&y)
+}else if op==sir.SBin.Or{
+res=some(x|y)
+}else if op==sir.SBin.Xor{
+res=some(x^y)
+}else if op==sir.SBin.Shl{
+if x>=0 and y>=0 and y<types.int_bits(t)and y<=31{
+res=some(x<<y)
+}
+}else if op==sir.SBin.Shr{
+if x>=0 and y>=0 and y<types.int_bits(t){
+res=some(x>>y)
+}
+}
+match res{
+some(v)=>{
+if v>=r.0 and v<=r.1{
+return Fold.FConst(sir.Const.KInt(v))
+}
+}
+none=>{}
+}
+}
+none=>{}
+}
+return Fold.FNo
+}
+none=>{}
+}
+}
+none=>{}
+}
+match const_of(f,a){
+some(KBool(x))=>{
+match const_of(f,b){
+some(KBool(y))=>{
+if op==sir.SBin.Eq{
+return Fold.FConst(sir.Const.KBool(x==y))
+}
+if op==sir.SBin.Ne{
+return Fold.FConst(sir.Const.KBool(x!=y))
+}
+return Fold.FNo
+}
+_=>{}
+}
+}
+some(KChar(x))=>{
+match const_of(f,b){
+some(KChar(y))=>{
+if is_cmp(op){
+return Fold.FConst(sir.Const.KBool(compare(op,cmp3(x,y))))
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+// Identities on integers.
+match int_ty(f,a){
+some(_)=>{}
+none=>{
+// Booleans and characters compared with themselves.
+if a==b and is_cmp(op){
+match f.values[a].ty{
+TBool=>return Fold.FConst(sir.Const.KBool(op==sir.SBin.Eq or op==sir.SBin.Le or op==sir.SBin.Ge))
+TChar=>return Fold.FConst(sir.Const.KBool(op==sir.SBin.Eq or op==sir.SBin.Le or op==sir.SBin.Ge))
+_=>{}
+}
+}
+return Fold.FNo
+}
+}
+if a==b{
+if op==sir.SBin.Sub or op==sir.SBin.Xor{
+return Fold.FConst(sir.Const.KInt(0))
+}
+if op==sir.SBin.Eq or op==sir.SBin.Le or op==sir.SBin.Ge{
+return Fold.FConst(sir.Const.KBool(true))
+}
+if op==sir.SBin.Ne or op==sir.SBin.Lt or op==sir.SBin.Gt{
+return Fold.FConst(sir.Const.KBool(false))
+}
+if op==sir.SBin.And or op==sir.SBin.Or{
+return Fold.FCopy(a)
+}
+}
+if op==sir.SBin.Add or op==sir.SBin.Or or op==sir.SBin.Xor{
+if ky==some(0){
+return Fold.FCopy(a)
+}
+if kx==some(0){
+return Fold.FCopy(b)
+}
+}else if op==sir.SBin.Sub or op==sir.SBin.Shl or op==sir.SBin.Shr{
+if ky==some(0){
+return Fold.FCopy(a)
+}
+}else if op==sir.SBin.Mul{
+if ky==some(1){
+return Fold.FCopy(a)
+}
+if kx==some(1){
+return Fold.FCopy(b)
+}
+if kx==some(0)or ky==some(0){
+return Fold.FConst(sir.Const.KInt(0))
+}
+}else if op==sir.SBin.Div{
+if ky==some(1){
+return Fold.FCopy(a)
+}
+}else if op==sir.SBin.Rem{
+if ky==some(1){
+return Fold.FConst(sir.Const.KInt(0))
+}
+}else if op==sir.SBin.And{
+if kx==some(0)or ky==some(0){
+return Fold.FConst(sir.Const.KInt(0))
+}
+}
+Fold.FNo
+}
+IUn(op,a0)=>{
+let a=find(rep,a0)
+if op==sir.SUn.Not{
+match const_of(f,a){
+some(KBool(b))=>return Fold.FConst(sir.Const.KBool(not b))
+_=>return Fold.FNo
+}
+}
+match kint(f,a){
+some(x)=>{
+match int_ty(f,a){
+some(t)=>{
+if op==sir.SUn.Neg{
+let r=int_range(t)
+if-x>=r.0 and-x<=r.1{
+return Fold.FConst(sir.Const.KInt(-x))
+}
+return Fold.FNo
+}
+if is_signed(t){
+return Fold.FConst(sir.Const.KInt(-x-1))
+}
+if types.int_bits(t)<64{
+return Fold.FConst(sir.Const.KInt((1<<types.int_bits(t))-1-x))
+}
+Fold.FNo
+}
+none=>Fold.FNo
+}
+}
+none=>Fold.FNo
+}
+}
+// Parts of a value built right here.
+ITag(a0)=>{
+match inst_of(f,find(rep,a0)){
+some(IVariant(_,i,_))=>Fold.FConst(sir.Const.KInt(i))
+_=>Fold.FNo
+}
+}
+ITupleGet(a0,i)=>{
+match inst_of(f,find(rep,a0)){
+some(ITuple(xs))=>Fold.FCopy(find(rep,xs[i]))
+_=>Fold.FNo
+}
+}
+IField(a0,i)=>{
+match inst_of(f,find(rep,a0)){
+some(IStruct(_,xs))=>Fold.FCopy(find(rep,xs[i]))
+_=>Fold.FNo
+}
+}
+IVariantField(a0,vi,fi)=>{
+match inst_of(f,find(rep,a0)){
+some(IVariant(_,vj,xs))=>{
+if vi==vj{
+Fold.FCopy(find(rep,xs[fi]))
+}else{
+Fold.FNo
+}
+}
+_=>Fold.FNo
+}
+}
+_=>Fold.FNo
+}
+}
+// ---------------------------------------------------------------------------------- fold
+fn fold(mut f:sir.Func)->Bool{
+var rep=identity(f.values.len())
+var changed=false
+var copies=false
+for b in 0..f.blocks.len(){
+let insts=f.blocks[b].insts
+for v in insts{
+match f.values[v].def{
+DInst(inst)=>{
+match simplify(f,rep,inst){
+FNo=>{}
+FConst(c)=>{
+f.values[v].def=sir.ValueDef.DInst(sir.Inst.IConst(c))
+changed=true
+}
+FCopy(x)=>{
+rep.set(v,find(rep,x))
+copies=true
+changed=true
+}
+}
+}
+DParam(_,_)=>{}
+}
+}
+}
+if copies{
+apply(mut f,rep)
+}
+changed
+}
+// ---------------------------------------------------------------------------------- params
+// Block parameters that get the same value (other than themselves) on every edge are that value.
+fn params(mut f:sir.Func)->Bool{
+let order=f.rpo()
+let nb=f.blocks.len()
+var reach:List[Bool]=[]
+for _b in 0..nb{
+reach.push(false)
+}
+for b in order{
+reach.set(b,true)
+}
+// Arguments per block parameter, from the reachable edges.
+var incoming:List[List[List[Int]]]=[]
+for b in 0..nb{
+var per:List[List[Int]]=[]
+for _p in f.blocks[b].params{
+per.push([])
+}
+incoming.push(per)
+}
+for b in 0..nb{
+if not reach[b]{
+continue
+}
+match f.blocks[b].term{
+some(t)=>{
+for e in edges(t){
+for i in 0..e.1.len(){
+incoming[e.0][i].push(e.1[i])
+}
+}
+}
+none=>{}
+}
+}
+var rep=identity(f.values.len())
+var changed=false
+for b in 1..nb{
+if not reach[b]{
+continue
+}
+let ps=f.blocks[b].params
+for i in 0..ps.len(){
+let p=ps[i]
+var same:Opt[Int]=none
+var trivial=true
+for a0 in incoming[b][i]{
+let a=find(rep,a0)
+if a==p{
+continue
+}
+match same{
+none=>same=some(a)
+some(s)=>{
+if s!=a{
+trivial=false
+break
+}
+}
+}
+}
+if trivial{
+match same{
+some(s)=>{
+rep.set(p,s)
+changed=true
+}
+none=>{}
+}
+}
+}
+}
+if changed{
+apply(mut f,rep)
+}
+changed
+}
+// ---------------------------------------------------------------------------------- branches
+fn inst_of(f:sir.Func,v:Int)->Opt[sir.Inst]{
+match f.values[v].def{
+DInst(i)=>some(i)
+DParam(_,_)=>none
+}
+}
+fn branches(mut f:sir.Func)->Bool{
+var changed=false
+for b in 0..f.blocks.len(){
+match f.blocks[b].term{
+none=>{}
+some(t)=>{
+var new:Opt[sir.Term]=none
+match t{
+TBranch(c,t1,a1,t2,a2)=>{
+var decided=false
+match const_of(f,c){
+some(KBool(k))=>{
+decided=true
+new=some(if k{sir.Term.TJump(t1,a1)}else{sir.Term.TJump(t2,a2)})
+}
+_=>{}
+}
+if not decided{
+if t1==t2 and a1==a2{
+new=some(sir.Term.TJump(t1,a1))
+}else{
+match inst_of(f,c){
+some(IUn(op,x))=>{
+if op==sir.SUn.Not{
+new=some(sir.Term.TBranch(x,t2,a2,t1,a1))
+}
+}
+_=>{}
+}
+}
+}
+}
+TSwitch(v,cases,d)=>{
+var known:Opt[Int]=none
+match const_of(f,v){
+some(KInt(i))=>{
+if i>-LIM and i<LIM{
+known=some(i)
+}
+}
+_=>{}
+}
+match known{
+some(i)=>{
+var target=d
+for c in cases{
+if c.0==i{
+target=c.1
+break
+}
+}
+let noargs:List[Int]=[]
+new=some(sir.Term.TJump(target,noargs))
+}
+none=>{
+var kept:List[(Int,Int)]=[]
+for c in cases{
+if c.1!=d{
+kept.push(c)
+}
+}
+if kept.is_empty(){
+let noargs:List[Int]=[]
+new=some(sir.Term.TJump(d,noargs))
+}else if kept.len()!=cases.len(){
+new=some(sir.Term.TSwitch(v,kept,d))
+}
+}
+}
+}
+_=>{}
+}
+match new{
+some(n)=>{
+f.blocks[b].term=some(n)
+changed=true
+}
+none=>{}
+}
+}
+}
+}
+if facts(mut f){
+changed=true
+}
+changed
+}
+fn sub_list(xs:List[Int],c:Int,k:Int)->List[Int]{
+var out:List[Int]=[]
+for x in xs{
+out.push(if x==c{k}else{x})
+}
+out
+}
+fn subst_term(t:sir.Term,c:Int,k:Int)->sir.Term{
+match t{
+TJump(b,a)=>sir.Term.TJump(b,sub_list(a,c,k))
+TBranch(cc,x,a,y,b)=>sir.Term.TBranch(if cc==c{k}else{cc},x,sub_list(a,c,k),y,sub_list(b,c,k))
+TSwitch(v,cs,d)=>sir.Term.TSwitch(if v==c{k}else{v},cs,d)
+TReturn(v)=>sir.Term.TReturn(if v==c{k}else{v})
+other=>other
+}
+}
+// A block entered only from the true (false) edge of a `branch` on `c` knows `c` is true (false):
+// its terminator uses a constant instead, which lets jumps be threaded and tests removed.
+fn facts(mut f:sir.Func)->Bool{
+let nb=f.blocks.len()
+var count:List[Int]=[]
+for _b in 0..nb{
+count.push(0)
+}
+for b in 0..nb{
+match f.blocks[b].term{
+some(t)=>{
+for e in edges(t){
+count.set(e.0,count[e.0]+1)
+}
+}
+none=>{}
+}
+}
+var changed=false
+for b in 0..nb{
+match f.blocks[b].term{
+some(TBranch(c,t1,a1,t2,a2))=>{
+match const_of(f,c){
+some(_)=>continue
+none=>{}
+}
+// The arguments of each edge.
+var n1=a1
+var n2=a2
+if a1.contains(c){
+let k=f.push(b,sir.Inst.IConst(sir.Const.KBool(true)),f.values[c].ty)
+n1=sub_list(a1,c,k)
+changed=true
+}
+if a2.contains(c){
+let k=f.push(b,sir.Inst.IConst(sir.Const.KBool(false)),f.values[c].ty)
+n2=sub_list(a2,c,k)
+changed=true
+}
+if n1!=a1 or n2!=a2{
+f.blocks[b].term=some(sir.Term.TBranch(c,t1,n1,t2,n2))
+}
+for side in 0..2{
+let ti=if side==0{t1}else{t2}
+let truth=side==0
+if ti==0 or ti==b or count[ti]!=1{
+continue
+}
+match f.blocks[ti].term{
+some(term)=>{
+if not sir.term_uses(term).contains(c){
+continue
+}
+let k=f.push(ti,sir.Inst.IConst(sir.Const.KBool(truth)),f.values[c].ty)
+f.blocks[ti].term=some(subst_term(term,c,k))
+changed=true
+}
+none=>{}
+}
+}
+}
+_=>{}
+}
+}
+changed
+}
+// ---------------------------------------------------------------------------------- cfg
+fn prune(mut f:sir.Func)->Bool{
+let before=f.blocks.len()
+f.remove_unreachable()
+f.blocks.len()!=before
+}
+fn cfg(mut f:sir.Func)->Bool{
+var changed=prune(mut f)
+if thread(mut f){
+changed=true
+}
+if merge(mut f){
+changed=true
+}
+if prune(mut f){
+changed=true
+}
+changed
+}
+// Are the parameters of block `b` used by nothing but its terminator?
+fn params_local(f:sir.Func,b:Int)->Bool{
+let ps=f.blocks[b].params
+if ps.is_empty(){
+return true
+}
+for bi in 0..f.blocks.len(){
+for v in f.blocks[bi].insts{
+match f.values[v].def{
+DInst(i)=>{
+for u in sir.inst_uses(i){
+if ps.contains(u){
+return false
+}
+}
+}
+DParam(_,_)=>{}
+}
+}
+if bi!=b{
+match f.blocks[bi].term{
+some(t)=>{
+for u in sir.term_uses(t){
+if ps.contains(u){
+return false
+}
+}
+}
+none=>{}
+}
+}
+}
+true
+}
+// Where an edge into block `t` with arguments `args` can go directly: through an empty block that
+// jumps on, or that branches on a parameter this edge sets to a constant.
+fn forward(f:sir.Func,t:Int,args:List[Int],from:Int,plain:Bool,mut local:List[Int])->Opt[(Int,List[Int])]{
+if t==0 or t==from or not f.blocks[t].insts.is_empty(){
+return none
+}
+let ps=f.blocks[t].params
+var tc=0
+var targs:List[Int]=[]
+match f.blocks[t].term{
+none=>return none
+some(term)=>{
+match term{
+TJump(c,cargs)=>{
+if c==t{
+return none
+}
+tc=c
+targs=cargs
+}
+TBranch(cond,t1,a1,t2,a2)=>{
+var k=-1
+for i in 0..ps.len(){
+if ps[i]==cond{
+k=i
+break
+}
+}
+if k<0 or k>=args.len(){
+return none
+}
+var bv=false
+match const_of(f,args[k]){
+some(KBool(x))=>bv=x
+_=>return none
+}
+let pick=if bv{t1}else{t2}
+if pick==t{
+return none
+}
+tc=pick
+targs=if bv{a1}else{a2}
+}
+_=>return none
+}
+}
+}
+if local[t]==0{
+local.set(t,if params_local(f,t){1}else{2})
+}
+if local[t]!=1{
+return none
+}
+var out:List[Int]=[]
+for a in targs{
+var pos=-1
+for i in 0..ps.len(){
+if ps[i]==a{
+pos=i
+break
+}
+}
+out.push(if pos>=0{args[pos]}else{a})
+}
+if plain and not out.is_empty(){
+return none
+}
+some((tc,out))
+}
+fn thread(mut f:sir.Func)->Bool{
+let n=f.blocks.len()
+var changed=false
+var local:List[Int]=[]
+for _b in 0..n{
+local.push(0)
+}
+for p in 0..n{
+match f.blocks[p].term{
+none=>{}
+some(term)=>{
+var plain=false
+match term{
+TSwitch(_,_,_)=>plain=true
+_=>{}
+}
+var es=edges(term)
+var touched=false
+for k in 0..es.len(){
+match forward(f,es[k].0,es[k].1,p,plain,mut local){
+some(next)=>{
+es.set(k,next)
+touched=true
+// New uses of values: what was local to a block may not be any more.
+for i in 0..n{
+local.set(i,0)
+}
+}
+none=>{}
+}
+}
+if touched{
+f.blocks[p].term=some(with_edges(term,es))
+changed=true
+}
+}
+}
+}
+changed
+}
+// Merge a block into its only predecessor when that one jumps to it.
+fn merge(mut f:sir.Func)->Bool{
+let n=f.blocks.len()
+// Number of edges into each block, and the block of the last one.
+var count:List[Int]=[]
+var pred:List[Int]=[]
+for _b in 0..n{
+count.push(0)
+pred.push(0)
+}
+for b in 0..n{
+match f.blocks[b].term{
+some(t)=>{
+for e in edges(t){
+count.set(e.0,count[e.0]+1)
+pred.set(e.0,b)
+}
+}
+none=>{}
+}
+}
+var rep=identity(f.values.len())
+var changed=false
+for b in 1..n{
+if count[b]!=1{
+continue
+}
+let p=pred[b]
+if p==b{
+continue
+}
+match f.blocks[p].term{
+some(TJump(target,args))=>{
+if target==b{
+let ps=f.blocks[b].params
+for i in 0..ps.len(){
+rep.set(ps[i],find(rep,args[i]))
+}
+f.blocks[b].params=[]
+let moved=f.blocks[b].insts
+for v in moved{
+f.blocks[p].insts.push(v)
+}
+f.blocks[b].insts=[]
+let term=f.blocks[b].term
+f.blocks[b].term=some(sir.Term.TUnreachable)
+match term{
+some(t)=>{
+for e in edges(t){
+if pred[e.0]==b{
+pred.set(e.0,p)
+}
+}
+}
+none=>{}
+}
+f.blocks[p].term=term
+changed=true
+}
+}
+_=>{}
+}
+}
+if changed{
+apply(mut f,rep)
+}
+changed
+}
+// ---------------------------------------------------------------------------------- dce
+fn pure_builtins()->List[Str]{
+["list","len","concat","eq","cmp","show"]
+}
+fn is_float(t:types.Ty)->Bool{
+match t{
+TFloat(_)=>true
+_=>false
+}
+}
+// Can the instruction be dropped when its result is unused: no effect, and it cannot trap?
+fn is_pure(f:sir.Func,inst:sir.Inst)->Bool{
+match inst{
+IConst(_)=>true
+ITuple(_)=>true
+ITupleGet(_,_)=>true
+IStruct(_,_)=>true
+IField(_,_)=>true
+ISetField(_,_,_)=>true
+IVariant(_,_,_)=>true
+ITag(_)=>true
+IVariantField(_,_,_)=>true
+IClosure(_,_)=>true
+IUn(op,a)=>{
+if op==sir.SUn.Neg{
+is_float(f.values[a].ty)
+}else{
+true
+}
+}
+IBin(op,a,b)=>{
+if op==sir.SBin.Add or op==sir.SBin.Sub or op==sir.SBin.Mul{
+return is_float(f.values[a].ty)
+}
+if op==sir.SBin.Div or op==sir.SBin.Rem{
+match f.values[a].ty{
+TFloat(_)=>return true
+TInt(_)=>{
+match const_of(f,b){
+some(KInt(i))=>return i>0 and i<LIM
+_=>return false
+}
+}
+_=>return false
+}
+}
+if op==sir.SBin.Shl or op==sir.SBin.Shr{
+match f.values[a].ty{
+TInt(t)=>{
+match const_of(f,b){
+some(KInt(i))=>return i>=0 and i<types.int_bits(t)
+_=>return false
+}
+}
+_=>return false
+}
+}
+true
+}
+IBuiltin(name,_)=>pure_builtins().contains(name)
+_=>false
+}
+}
+fn mark(v:Int,mut live:List[Bool],mut work:List[Int]){
+if not live[v]{
+live.set(v,true)
+work.push(v)
+}
+}
+// Remove unused pure instructions and unused block parameters (also those that only feed
+// each other around a loop).
+fn dce(mut f:sir.Func)->Bool{
+let nv=f.values.len()
+let nb=f.blocks.len()
+var live:List[Bool]=[]
+for _v in 0..nv{
+live.push(false)
+}
+var work:List[Int]=[]
+// Arguments received by each block parameter.
+var incoming:List[List[List[Int]]]=[]
+for b in 0..nb{
+var per:List[List[Int]]=[]
+for _p in f.blocks[b].params{
+per.push([])
+}
+incoming.push(per)
+}
+for b in 0..nb{
+match f.blocks[b].term{
+some(t)=>{
+for e in edges(t){
+for i in 0..e.1.len(){
+incoming[e.0][i].push(e.1[i])
+}
+}
+}
+none=>{}
+}
+}
+for p in f.blocks[0].params{
+mark(p,mut live,mut work)
+}
+for b in 0..nb{
+for v in f.blocks[b].insts{
+match f.values[v].def{
+DInst(i)=>{
+if not is_pure(f,i){
+mark(v,mut live,mut work)
+}
+}
+DParam(_,_)=>{}
+}
+}
+match f.blocks[b].term{
+some(TBranch(c,_,_,_,_))=>mark(c,mut live,mut work)
+some(TSwitch(v,_,_))=>mark(v,mut live,mut work)
+some(TReturn(v))=>mark(v,mut live,mut work)
+_=>{}
+}
+}
+while not work.is_empty(){
+let v=work.pop().unwrap_or(0)
+match f.values[v].def{
+DInst(i)=>{
+for u in sir.inst_uses(i){
+mark(u,mut live,mut work)
+}
+}
+DParam(b,i)=>{
+for a in incoming[b][i]{
+mark(a,mut live,mut work)
+}
+}
+}
+}
+var changed=false
+var strip:List[List[Int]]=[]
+for _b in 0..nb{
+strip.push([])
+}
+for b in 0..nb{
+let insts=f.blocks[b].insts
+var kept:List[Int]=[]
+for v in insts{
+if live[v]{
+kept.push(v)
+}
+}
+if kept.len()!=insts.len(){
+changed=true
+f.blocks[b].insts=kept
+}
+let ps=f.blocks[b].params
+for i in 0..ps.len(){
+if not live[ps[i]]{
+strip[b].push(i)
+changed=true
+}
+}
+}
+strip_params(mut f,strip)
+changed
+}
+// ---------------------------------------------------------------------------------- compact
+// Drop the values no block refers to, keeping the order of the others.
+fn compact(mut f:sir.Func){
+let nv=f.values.len()
+var used:List[Bool]=[]
+for _v in 0..nv{
+used.push(false)
+}
+for blk in f.blocks{
+for p in blk.params{
+used.set(p,true)
+}
+for v in blk.insts{
+used.set(v,true)
+}
+}
+var all=true
+for u in used{
+if not u{
+all=false
+}
+}
+if all{
+return
+}
+var map:List[Int]=[]
+var next=0
+for v in 0..nv{
+if used[v]{
+map.push(next)
+next+=1
+}else{
+map.push(0)
+}
+}
+var values:List[sir.ValueData]=[]
+for v in 0..nv{
+if used[v]{
+let vd=f.values[v]
+match vd.def{
+DInst(i)=>values.push(sir.ValueData{ty:vd.ty,def:sir.ValueDef.DInst(remap_inst(i,map))})
+DParam(_,_)=>values.push(vd)
+}
+}
+}
+f.values=values
+for b in 0..f.blocks.len(){
+f.blocks[b].params=remap_list(f.blocks[b].params,map)
+f.blocks[b].insts=remap_list(f.blocks[b].insts,map)
+match f.blocks[b].term{
+some(t)=>f.blocks[b].term=some(remap_term(t,map))
+none=>{}
+}
+}
+}

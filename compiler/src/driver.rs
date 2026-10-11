@@ -60,6 +60,7 @@ pub fn build(file: &SourceFile, diags: &mut Vec<Diag>, opts: Options) -> Option<
     if diag::has_errors(diags) {
         return None;
     }
+    crate::opt::run(&mut prog, &c.cx, opts.opt);
     crate::rc::insert(&mut prog, &c.cx);
     Some((prog, c.cx))
 }
@@ -90,6 +91,11 @@ pub fn lowered_text(text: &str, rc: bool) -> Option<String> {
 /// inserted) as text (`siq sir`). `None` when the file does not check; `Some(Err(heads))` with the
 /// `error[CODE]: message` line of each error when `comptime` evaluation fails.
 pub fn built_text(text: &str) -> Option<Result<String, Vec<String>>> {
+    built_text_opt(text, 0)
+}
+
+/// `built_text` with the optimizer passes `passes` (`crate::opt`) run after `comptime` evaluation.
+pub fn built_text_opt(text: &str, passes: u32) -> Option<Result<String, Vec<String>>> {
     let file = SourceFile::new("t.sq", text);
     let mut diags = vec![];
     let (mut prog, cx) = lowered(&file, &mut diags, Options::default())?;
@@ -97,6 +103,7 @@ pub fn built_text(text: &str) -> Option<Result<String, Vec<String>>> {
     if diag::has_errors(&diags) {
         return Some(Err(diags.iter().filter(|d| d.severity == diag::Severity::Error).map(|d| format!("error[{}]: {}", d.code, d.msg)).collect()));
     }
+    crate::opt::run(&mut prog, &cx, passes);
     crate::rc::insert(&mut prog, &cx);
     Some(Ok(prog.print(&cx)))
 }
@@ -105,9 +112,14 @@ pub fn built_text(text: &str) -> Option<Result<String, Vec<String>>> {
 /// check: `F name` and the hex of the function's bytes per function, then `T offset message` per trap
 /// site. Functions the native backend cannot compile are listed as `U message` instead.
 pub fn code_text(text: &str) -> Option<String> {
+    code_text_opt(text, crate::opt::ALL)
+}
+
+/// `code_text` with the optimizer passes `passes`.
+pub fn code_text_opt(text: &str, passes: u32) -> Option<String> {
     let file = SourceFile::new("t.sq", text);
     let mut diags = vec![];
-    let (prog, mut cx) = build(&file, &mut diags, Options::default())?;
+    let (prog, mut cx) = build(&file, &mut diags, Options { opt: passes, ..Options::default() })?;
     let mut out = String::new();
     match crate::codegen::compile(&prog, &mut cx, crate::codegen::Target::Jit, Default::default()) {
         Err(errs) => {
@@ -138,9 +150,14 @@ pub fn code_text(text: &str) -> Option<String> {
 /// closure thunks, static variants, runtime helpers, the entry point and the static strings), `R` per
 /// relocation, `T` per trap site, `D` the data size and `E` the entry offset; or `U` per rejection.
 pub fn code_text_rt(text: &str) -> Option<String> {
+    code_text_rt_opt(text, crate::opt::ALL)
+}
+
+/// `code_text_rt` with the optimizer passes `passes`.
+pub fn code_text_rt_opt(text: &str, passes: u32) -> Option<String> {
     let file = SourceFile::new("t.sq", text);
     let mut diags = vec![];
-    let (prog, mut cx) = build(&file, &mut diags, Options::default())?;
+    let (prog, mut cx) = build(&file, &mut diags, Options { opt: passes, ..Options::default() })?;
     let mut out = String::new();
     let opts = crate::runtime::RuntimeOptions::default();
     match crate::codegen::compile(&prog, &mut cx, crate::codegen::Target::Linux, opts) {

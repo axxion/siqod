@@ -26,11 +26,13 @@ pub struct Options {
     pub contracts: bool,
     /// Steps one `comptime` expression may take.
     pub comptime_fuel: u64,
+    /// Optimizer passes to run after `comptime` evaluation (`crate::opt`); 0 turns the optimizer off.
+    pub opt: u32,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { contracts: true, comptime_fuel: 100_000_000 }
+        Options { contracts: true, comptime_fuel: 100_000_000, opt: crate::opt::ALL }
     }
 }
 

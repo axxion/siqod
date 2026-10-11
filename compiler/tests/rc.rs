@@ -71,7 +71,8 @@ fn checker_detects_a_leak() {
     let src = "struct S { v: Str }\npub fn main() {\n    let _s = S { v: \"x\" }\n}\n";
     let file = SourceFile::new("t.sq", src);
     let mut diags = vec![];
-    let (mut prog, cx) = driver::build(&file, &mut diags, Options::default()).unwrap();
+    // Without the optimizer: it would remove the unused value, and with it the leak.
+    let (mut prog, cx) = driver::build(&file, &mut diags, Options { opt: 0, ..Options::default() }).unwrap();
     for f in &mut prog.funcs {
         for b in &mut f.blocks {
             let values = &f.values;
