@@ -515,6 +515,42 @@ impl<'a> Lexer<'a> {
     }
 }
 
+/// The lexer's output as text, one record per line (see `siq lex`).
+pub fn dump(src: &str) -> String {
+    let escape = |s: &str| s.replace('\\', "\\\\").replace('\n', "\\n").replace('\r', "\\r").replace('\t', "\\t");
+    let mut diags = vec![];
+    let lexed = lex(src, &mut diags);
+    let mut out = String::new();
+    for t in &lexed.tokens {
+        let dbg = format!("{:?}", t.tok);
+        let kind = dbg.split('(').next().unwrap_or("");
+        let payload = match &t.tok {
+            Tok::Ident(s) => s.clone(),
+            Tok::Doc(s) => escape(s),
+            Tok::Int(v) => v.to_string(),
+            Tok::Float(_) => src[t.span.lo as usize..t.span.hi as usize].to_string(),
+            Tok::Char(c) => (*c as u32).to_string(),
+            Tok::Str(pieces) => pieces
+                .iter()
+                .map(|p| match p {
+                    StrPiece::Lit(s) => format!("L\"{}\"", escape(s)),
+                    StrPiece::Expr(sp) => format!("E{}-{}", sp.lo, sp.hi),
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
+            _ => String::new(),
+        };
+        out.push_str(&format!("T {kind} {} {} {payload}\n", t.span.lo, t.span.hi));
+    }
+    for c in &lexed.comments {
+        out.push_str(&format!("C {} {}\n", c.span.lo, c.span.hi));
+    }
+    for d in &diags {
+        out.push_str(&format!("D {} {} {}\n", d.code, d.span.lo, d.span.hi));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

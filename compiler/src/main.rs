@@ -62,6 +62,7 @@ fn main() -> ExitCode {
         "test" => test(rest),
         "sir" => sir_cmd(rest),
         "parse" => parse_cmd(rest),
+        "lex" => lex_cmd(rest),
         "explain" => explain(rest),
         "version" | "--version" | "-V" => {
             println!("siq {}", env!("CARGO_PKG_VERSION"));
@@ -653,6 +654,24 @@ fn sir_cmd(args: &[String]) -> ExitCode {
         eprintln!("SIR verification failed:\n{}", errs.join("\n"));
         return ExitCode::FAILURE;
     }
+    ExitCode::SUCCESS
+}
+
+/// The tokens of a file in a plain line format, which the Siqod lexer in `selfhost/` must
+/// reproduce exactly: `T kind lo hi payload`, then `C lo hi` per comment, then `D code lo hi`.
+fn lex_cmd(args: &[String]) -> ExitCode {
+    let Some(path) = args.first() else {
+        eprintln!("error: no input file");
+        return ExitCode::from(2);
+    };
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("error: cannot read `{path}`: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    print!("{}", siqod::lexer::dump(&text));
     ExitCode::SUCCESS
 }
 

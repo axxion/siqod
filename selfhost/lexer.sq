@@ -1,0 +1,775 @@
+// The Siqod lexer, written in Siqod. It must produce exactly what `siq lex` prints for the
+// Rust lexer (`compiler/src/lexer.rs`): `T kind lo hi payload`, then `C lo hi` for each
+// comment, then `D code lo hi` for each diagnostic. `siq run selfhost/lexer.sq -- FILE`.
+use std.fs
+struct Token{
+kind:Str
+lo:Int
+hi:Int
+text:Str
+}
+struct Lexer{
+src:Str
+pos:Int
+end:Int
+toks:List[Token]
+comments:List[(Int,Int)]
+diags:List[(Str,Int,Int)]
+// Open brackets: (0 paren, 1 bracket, 2 brace) and where each was opened.
+stack:List[(Int,Int)]
+}
+fn is_digit(b:Int)->Bool{
+b>=48 and b<=57
+}
+fn is_alpha(b:Int)->Bool{
+(b>=97 and b<=122)or(b>=65 and b<=90)
+}
+fn is_alnum(b:Int)->Bool{
+is_alpha(b)or is_digit(b)
+}
+fn is_hex(b:Int)->Bool{
+is_digit(b)or(b>=97 and b<=102)or(b>=65 and b<=70)
+}
+fn digit_value(b:Int)->Int{
+if is_digit(b){
+b-48
+}else if b>=97{
+b-87
+}else{
+b-55
+}
+}
+fn keyword(s:Str)->Str{
+match s{
+"fn"=>"Fn"
+"let"=>"Let"
+"var"=>"Var"
+"const"=>"Const"
+"type"=>"Type"
+"struct"=>"Struct"
+"enum"=>"Enum"
+"trait"=>"Trait"
+"impl"=>"Impl"
+"pub"=>"Pub"
+"use"=>"Use"
+"as"=>"As"
+"if"=>"If"
+"else"=>"Else"
+"match"=>"Match"
+"for"=>"For"
+"in"=>"In"
+"while"=>"While"
+"loop"=>"Loop"
+"break"=>"Break"
+"continue"=>"Continue"
+"return"=>"Return"
+"mut"=>"Mut"
+"own"=>"Own"
+"test"=>"Test"
+"prop"=>"Prop"
+"requires"=>"Requires"
+"ensures"=>"Ensures"
+"invariant"=>"Invariant"
+"comptime"=>"Comptime"
+"unsafe"=>"Unsafe"
+"extern"=>"Extern"
+"defer"=>"Defer"
+"self"=>"SelfValue"
+"Self"=>"SelfType"
+"assert"=>"Assert"
+"with"=>"With"
+"dyn"=>"Dyn"
+"and"=>"And"
+"or"=>"Or"
+"not"=>"Not"
+"true"=>"True"
+"false"=>"False"
+_=>""
+}
+}
+// A line ending with one of these tokens continues on the next line.
+fn continues_line(kind:Str)->Bool{
+match kind{
+"Plus"=>true
+"Minus"=>true
+"Star"=>true
+"Slash"=>true
+"Percent"=>true
+"Amp"=>true
+"Pipe"=>true
+"Caret"=>true
+"Shl"=>true
+"Shr"=>true
+"EqEq"=>true
+"NotEq"=>true
+"Lt"=>true
+"Le"=>true
+"Gt"=>true
+"Ge"=>true
+"And"=>true
+"Or"=>true
+"Not"=>true
+"Comma"=>true
+"Dot"=>true
+"DotDot"=>true
+"DotDotEq"=>true
+"Eq"=>true
+"PlusEq"=>true
+"MinusEq"=>true
+"StarEq"=>true
+"SlashEq"=>true
+"PercentEq"=>true
+"Arrow"=>true
+"FatArrow"=>true
+"Colon"=>true
+_=>false
+}
+}
+// Tokens after which `||` is a binary operator.
+fn ends_value(kind:Str)->Bool{
+match kind{
+"Ident"=>true
+"Int"=>true
+"Float"=>true
+"Str"=>true
+"Char"=>true
+"True"=>true
+"False"=>true
+"RParen"=>true
+"RBracket"=>true
+"RBrace"=>true
+"Question"=>true
+"SelfValue"=>true
+_=>false
+}
+}
+fn escape_text(s:Str)->Str{
+s.replace("\\","\\\\").replace("\n","\\n").replace("\r","\\r").replace("\t","\\t")
+}
+fn trim_end(s:Str)->Str{
+var n=s.byte_len()
+while n>0 and(s.byte_at(n-1)==32 or s.byte_at(n-1)==9 or s.byte_at(n-1)==13 or s.byte_at(n-1)==10){
+n-=1
+}
+s.byte_slice(0,n)
+}
+fn code_text(cp:Int)->Str{
+match Char.from_code(cp){
+some(ch)=>"{ch}"
+none=>""
+}
+}
+// The length in bytes of the UTF-8 sequence that starts with byte `b`.
+fn utf8_len(b:Int)->Int{
+if b<128{
+1
+}else if b<224{
+2
+}else if b<240{
+3
+}else{
+4
+}
+}
+impl Lexer{
+fn peek(self)->Int{
+if self.pos<self.end{self.src.byte_at(self.pos)}else{0}
+}
+fn peek_at(self,n:Int)->Int{
+if self.pos+n<self.end{self.src.byte_at(self.pos+n)}else{0}
+}
+fn push(mut self,kind:Str,lo:Int,text:Str){
+self.toks.push(Token{kind:kind,lo:lo,hi:self.pos,text:text})
+}
+fn err(mut self,code:Str,lo:Int,hi:Int){
+self.diags.push((code,lo,hi))
+}
+fn err_here(mut self,code:Str,lo:Int){
+self.diags.push((code,lo,self.pos))
+}
+fn in_group(self)->Bool{
+match self.stack.last(){
+some(top)=>top.0!=2
+none=>false
+}
+}
+fn last_kind(self)->Str{
+match self.toks.last(){
+some(t)=>t.kind
+none=>""
+}
+}
+fn run(mut self){
+while self.pos<self.end{
+let c=self.peek()
+let lo=self.pos
+if c==32 or c==9 or c==13{
+self.pos+=1
+}else if c==10{
+self.pos+=1
+self.newline(lo)
+}else if c==47 and self.peek_at(1)==47{
+self.comment()
+}else if is_alpha(c)or c==95{
+self.ident()
+}else if is_digit(c){
+self.number()
+}else if c==34{
+self.string()
+}else if c==39{
+self.char_lit()
+}else if c>=128{
+self.pos+=utf8_len(c)
+self.err_here("E0001",lo)
+}else{
+self.punct()
+}
+}
+for open in self.stack{
+self.err("E0005",open.1,open.1+1)
+}
+self.stack=[]
+let last=self.last_kind()
+if self.toks.len()>0 and last!="Newline"{
+self.toks.push(Token{kind:"Newline",lo:self.end,hi:self.end,text:""})
+}
+self.toks.push(Token{kind:"Eof",lo:self.end,hi:self.end,text:""})
+}
+fn newline(mut self,lo:Int){
+if self.in_group(){
+return
+}
+if self.toks.is_empty(){
+return
+}
+let last=self.last_kind()
+if last=="Newline"or continues_line(last)or last=="LBrace"{
+return
+}
+// A following line that starts with `.` (but not `..`) continues the chain.
+var i=self.pos
+while i<self.end and(self.src.byte_at(i)==32 or self.src.byte_at(i)==9 or self.src.byte_at(i)==13 or self.src.byte_at(i)==10){
+i+=1
+}
+if i<self.end and self.src.byte_at(i)==46 and(i+1>=self.end or self.src.byte_at(i+1)!=46){
+return
+}
+self.toks.push(Token{kind:"Newline",lo:lo,hi:lo+1,text:""})
+}
+fn comment(mut self){
+let lo=self.pos
+while self.pos<self.end and self.src.byte_at(self.pos)!=10{
+self.pos+=1
+}
+let text=self.src.byte_slice(lo,self.pos)
+if text.starts_with("///")and not text.starts_with("////"){
+var body=text.byte_slice(3,text.byte_len())
+if body.starts_with(" "){
+body=body.byte_slice(1,body.byte_len())
+}
+self.push("Doc",lo,escape_text(trim_end(body)))
+}else{
+self.comments.push((lo,self.pos))
+}
+}
+fn ident(mut self){
+let lo=self.pos
+while is_alnum(self.peek())or self.peek()==95{
+self.pos+=1
+}
+let s=self.src.byte_slice(lo,self.pos)
+let k=keyword(s)
+if k==""{
+self.push("Ident",lo,s)
+}else{
+self.push(k,lo,"")
+}
+}
+fn digits(mut self){
+while is_digit(self.peek())or(self.peek()==95 and is_digit(self.peek_at(1))){
+self.pos+=1
+}
+}
+// The decimal text of the digits `text` in `radix`, or "" when a digit does not fit
+// the radix or the value does not fit 128 bits.
+fn radix_value(self,text:Str,radix:Int)->Str{
+var dec:List[Int]=[0]
+for b in 0..text.byte_len(){
+let ch=text.byte_at(b)
+if ch==95{
+continue
+}
+if not is_alnum(ch)or digit_value(ch)>=radix{
+return""
+}
+var carry=digit_value(ch)
+for i in 0..dec.len(){
+let v=dec[i]*radix+carry
+dec.set(i,v%10)
+carry=v/10
+}
+while carry>0{
+dec.push(carry%10)
+carry=carry/10
+}
+}
+while dec.len()>1 and dec[dec.len()-1]==0{
+let _top=dec.pop()
+}
+if dec.len()>39{
+return""
+}
+let out=dec.reversed().join("")
+if dec.len()==39 and out>"340282366920938463463374607431768211455"{
+return""
+}
+out
+}
+fn number(mut self){
+let lo=self.pos
+var radix=10
+if self.peek()==48{
+let n=self.peek_at(1)
+if n==120{
+radix=16
+}else if n==98{
+radix=2
+}else if n==111{
+radix=8
+}
+}
+if radix!=10{
+self.pos+=2
+let start=self.pos
+while is_alnum(self.peek())or self.peek()==95{
+self.pos+=1
+}
+let digits=self.src.byte_slice(start,self.pos)
+let value=self.radix_value(digits,radix)
+// An empty digit string is an error too.
+if value==""or digits.replace("_","")==""{
+self.err_here("E0004",lo)
+self.push("Int",lo,"0")
+}else{
+self.push("Int",lo,value)
+}
+return
+}
+var is_float=false
+self.digits()
+if self.peek()==46 and is_digit(self.peek_at(1)){
+is_float=true
+self.pos+=1
+self.digits()
+}
+let e=self.peek()
+let n1=self.peek_at(1)
+if(e==101 or e==69)and(is_digit(n1)or((n1==43 or n1==45)and is_digit(self.peek_at(2)))){
+is_float=true
+self.pos+=2
+self.digits()
+}
+if is_alpha(self.peek())or self.peek()==95{
+let s=self.pos
+while is_alnum(self.peek())or self.peek()==95{
+self.pos+=1
+}
+self.err_here("E0004",s)
+}
+if is_float{
+self.push("Float",lo,self.src.byte_slice(lo,self.pos))
+}else{
+// The characters of the lexeme that can belong to a number, as the Rust lexer keeps them.
+var text=""
+for k in lo..self.pos{
+let b=self.src.byte_at(k)
+if is_digit(b)or b==46 or b==101 or b==69 or b==43 or b==45{
+text="{text}{self.src.byte_slice(k, k + 1)}"
+}
+}
+let value=self.radix_value(text,10)
+if value==""{
+self.err_here("E0004",lo)
+self.push("Int",lo,"0")
+}else{
+self.push("Int",lo,value)
+}
+}
+}
+// Parses an escape after `\`; the code point, or `none` after reporting an error.
+fn escape(mut self)->Opt[Int]{
+let lo=self.pos-1
+let c=self.peek()
+self.pos+=1
+if c==110{
+return some(10)
+}
+if c==114{
+return some(13)
+}
+if c==116{
+return some(9)
+}
+if c==48{
+return some(0)
+}
+if c==92 or c==34 or c==39 or c==123 or c==125{
+return some(c)
+}
+if c==117 and self.peek()==123{
+let start=self.pos+1
+var i=start
+while i<self.end and is_hex(self.src.byte_at(i)){
+i+=1
+}
+if i<self.end and self.src.byte_at(i)==125 and i>start{
+self.pos=i+1
+var v=0
+if i-start<=8{
+for k in start..i{
+v=v*16+digit_value(self.src.byte_at(k))
+}
+}else{
+v=1114112
+}
+if v>1114111 or(v>=55296 and v<=57343){
+self.err_here("E0003",lo)
+return none
+}
+return some(v)
+}
+self.err_here("E0003",lo)
+return none
+}
+if c>=128{
+self.pos=lo+1+utf8_len(c)
+}
+self.err_here("E0003",lo)
+none
+}
+// The code point of the UTF-8 sequence at `at`.
+fn code_at(self,at:Int)->Int{
+let b=self.src.byte_at(at)
+let n=utf8_len(b)
+if n==1{
+return b
+}
+var cp=if n==2{b-192}else if n==3{b-224}else{b-240}
+for k in 1..n{
+cp=cp*64+(self.src.byte_at(at+k)-128)
+}
+cp
+}
+fn string(mut self){
+let lo=self.pos
+self.pos+=1
+var pieces:List[Str]=[]
+var cur=""
+while true{
+if self.pos>=self.end or self.peek()==10{
+self.err_here("E0002",lo)
+break
+}
+let c=self.peek()
+if c==34{
+self.pos+=1
+break
+}else if c==92{
+self.pos+=1
+match self.escape(){
+some(cp)=>cur="{cur}{code_text(cp)}"
+none=>cur=cur
+}
+}else if c==123{
+let open=self.pos
+self.pos+=1
+let start=self.pos
+var depth=1
+var in_str=false
+while self.pos<self.end and self.peek()!=10{
+let d=self.peek()
+if in_str{
+if d==92{
+self.pos+=1
+}else if d==34{
+in_str=false
+}
+}else if d==34{
+in_str=true
+}else if d==123{
+depth+=1
+}else if d==125{
+depth-=1
+if depth==0{
+break
+}
+}
+self.pos+=1
+}
+if depth!=0{
+self.err_here("E0006",open)
+continue
+}
+let stop=self.pos
+self.pos+=1
+if self.src.byte_slice(start,stop).trim()==""{
+self.err_here("E0006",open)
+continue
+}
+if cur!=""{
+pieces.push("L\"{escape_text(cur)}\"")
+cur=""
+}
+pieces.push("E{start}-{stop}")
+}else{
+let n=utf8_len(c)
+cur="{cur}{self.src.byte_slice(self.pos, self.pos + n)}"
+self.pos+=n
+}
+}
+if cur!=""or pieces.is_empty(){
+pieces.push("L\"{escape_text(cur)}\"")
+}
+self.push("Str",lo,pieces.join(" "))
+}
+fn char_lit(mut self){
+let lo=self.pos
+self.pos+=1
+var value=-1
+var count=0
+while self.pos<self.end and self.peek()!=39 and self.peek()!=10{
+var ch=-1
+if self.peek()==92{
+self.pos+=1
+match self.escape(){
+some(cp)=>ch=cp
+none=>ch=-1
+}
+}else{
+ch=self.code_at(self.pos)
+self.pos+=utf8_len(self.peek())
+}
+count+=1
+if value<0{
+value=ch
+}
+}
+if self.peek()!=39{
+self.err_here("E0002",lo)
+}else{
+self.pos+=1
+if count!=1{
+self.err_here("E0007",lo)
+}
+}
+self.push("Char",lo,"{if value < 0 { 0 } else { value }}")
+}
+fn open(mut self,kind:Int,name:Str,lo:Int){
+self.pos+=1
+self.push(name,lo,"")
+self.stack.push((kind,lo))
+}
+fn close(mut self,kind:Int,name:Str,lo:Int){
+self.pos+=1
+if self.stack.is_empty(){
+self.err_here("E0005",lo)
+return
+}
+let top=self.stack[self.stack.len()-1]
+if top.0==kind{
+let _closed=self.stack.pop()
+}else{
+// Mismatch: pop to the matching opener if there is one, else ignore the closer.
+var found=-1
+var j=self.stack.len()-1
+while j>=0{
+if self.stack[j].0==kind{
+found=j
+break
+}
+j-=1
+}
+if found<0{
+self.err_here("E0005",lo)
+return
+}
+let sp=self.stack[found+1].1
+while self.stack.len()>found{
+let _dropped=self.stack.pop()
+}
+self.err("E0005",sp,sp+1)
+}
+// Drop a dangling newline right before a closer.
+if self.last_kind()=="Newline"{
+let _newline=self.toks.pop()
+}
+self.push(name,lo,"")
+}
+fn punct(mut self){
+let lo=self.pos
+let c=self.peek()
+let n=self.peek_at(1)
+if c==40{
+self.open(0,"LParen",lo)
+return
+}
+if c==91{
+self.open(1,"LBracket",lo)
+return
+}
+if c==123{
+self.open(2,"LBrace",lo)
+return
+}
+if c==41{
+self.close(0,"RParen",lo)
+return
+}
+if c==93{
+self.close(1,"RBracket",lo)
+return
+}
+if c==125{
+self.close(2,"RBrace",lo)
+return
+}
+if c==38 and n==38{
+self.pos+=2
+self.err("E0106",lo,lo+2)
+self.push("And",lo,"")
+return
+}
+if c==124 and n==124{
+let last=self.last_kind()
+if ends_value(last){
+self.pos+=2
+self.err("E0106",lo,lo+2)
+self.push("Or",lo,"")
+}else{
+// `||` as an empty closure parameter list: two pipes.
+self.pos+=1
+self.push("Pipe",lo,"")
+let lo2=self.pos
+self.pos+=1
+self.push("Pipe",lo2,"")
+}
+return
+}
+if c==59{
+self.pos+=1
+self.err("E0103",lo,lo+1)
+return
+}
+var kind=""
+var len=1
+if c==46 and n==46 and self.peek_at(2)==61{
+kind="DotDotEq"
+len=3
+}else if c==46 and n==46{
+kind="DotDot"
+len=2
+}else if c==46{
+kind="Dot"
+}else if c==44{
+kind="Comma"
+}else if c==58{
+kind="Colon"
+}else if c==45 and n==62{
+kind="Arrow"
+len=2
+}else if c==61 and n==62{
+kind="FatArrow"
+len=2
+}else if c==61 and n==61{
+kind="EqEq"
+len=2
+}else if c==33 and n==61{
+kind="NotEq"
+len=2
+}else if c==60 and n==60{
+kind="Shl"
+len=2
+}else if c==62 and n==62{
+kind="Shr"
+len=2
+}else if c==60 and n==61{
+kind="Le"
+len=2
+}else if c==62 and n==61{
+kind="Ge"
+len=2
+}else if c==43 and n==61{
+kind="PlusEq"
+len=2
+}else if c==45 and n==61{
+kind="MinusEq"
+len=2
+}else if c==42 and n==61{
+kind="StarEq"
+len=2
+}else if c==47 and n==61{
+kind="SlashEq"
+len=2
+}else if c==37 and n==61{
+kind="PercentEq"
+len=2
+}else if c==63{
+kind="Question"
+}else if c==33{
+kind="Bang"
+}else if c==64{
+kind="At"
+}else if c==124{
+kind="Pipe"
+}else if c==38{
+kind="Amp"
+}else if c==94{
+kind="Caret"
+}else if c==126{
+kind="Tilde"
+}else if c==43{
+kind="Plus"
+}else if c==45{
+kind="Minus"
+}else if c==42{
+kind="Star"
+}else if c==47{
+kind="Slash"
+}else if c==37{
+kind="Percent"
+}else if c==61{
+kind="Eq"
+}else if c==60{
+kind="Lt"
+}else if c==62{
+kind="Gt"
+}
+if kind==""{
+self.pos+=1
+self.err_here("E0001",lo)
+return
+}
+self.pos+=len
+self.push(kind,lo,"")
+}
+}
+// The lexer's records as text.
+fn dump(src:Str)->Str{
+var lx=Lexer{src:src,pos:0,end:src.byte_len(),toks:[],comments:[],diags:[],stack:[]}
+lx.run()
+var lines:List[Str]=[]
+for t in lx.toks{
+lines.push("T {t.kind} {t.lo} {t.hi} {t.text}")
+}
+for c in lx.comments{
+lines.push("C {c.0} {c.1}")
+}
+for d in lx.diags{
+lines.push("D {d.0} {d.1} {d.2}")
+}
+"{lines.join("\n")}\n"
+}
+match fs.read_text(args()[0]){
+ok(text)=>io.print(dump(text))
+err(_)=>io.print("cannot read the file")
+}

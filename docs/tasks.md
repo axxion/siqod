@@ -81,6 +81,11 @@ Work proceeds top to bottom. A task is done when it is implemented, covered by t
 - [x] A.1 Safety audit of the native runtime: bounds, overflow, division, unwrap and allocation failures trap cleanly; stack overflow and wild pointers end with a message and exit code 101 (Windows)
 - [ ] A.2 On Linux, verified on a Linux machine: the crash handler (`sigaltstack` and `rt_sigaction` for SIGSEGV and SIGBUS) and the heap cap
 
+- [x] SH.1 Self-hosting: the lexer in Siqod (`selfhost/lexer.sq`), identical to the Rust lexer
+- [ ] SH.2 The parser in Siqod: the same syntax tree as `parser.rs`, printed in a plain line format by `siq parse-dump`, compared on every repository file and on mutants
+- [ ] SH.3 The formatter in Siqod
+- [ ] SH.4 Name resolution in Siqod
+
 ## Phase 4 (deferred items from earlier phases)
 
 - [ ] 4.1 `!async` functions as stackless state machines, so tasks run on the freestanding target without a runtime
@@ -156,4 +161,5 @@ Work proceeds top to bottom. A task is done when it is implemented, covered by t
 - **S.2** `bench/perf`: six workloads, native Siqod against Python, with `run.py`; results in `docs/performance.md`. It found two quadratic costs, now fixed: updating a field in place (`self.items.push(x)`, `Map.insert`) copied the field every time because the load made it look shared, and is now `take_field`/`put_field` (the reference moves when the struct is unique); word counts went from 8.3 s to 0.19 s. Value semantics are tested: a copy of a struct is not changed by updates to the original.
 - **A.1** Probed the native runtime with adversarial programs. Index and slice bounds, integer overflow (including `MIN / -1`), division by zero, `unwrap` on `none`, and allocation failure all stop with `error: ...` and exit code 101. Unbounded recursion and a null pointer read crashed with the operating system's report. Now a vectored exception handler (it runs before unwinding, which generated code has no tables for) turns a stack overflow, access violation, in-page error and illegal instruction into `error: stack overflow: recursion too deep` / `error: invalid memory access` and exit code 101, after reserving 64 KiB of stack for itself; other exceptions (a foreign library's own) pass through. Linux is not done (A.2). Memory is not capped: a program that doubles a string forever uses all of it.
 - **A.1b** Windows programs may take at most 4 GiB from the system (`HEAP_LIMIT`, counting chunks and large blocks, freed large blocks give theirs back); past it, `error: out of memory` and exit code 101, instead of exhausting the machine.
+- **SH.1** `siq lex FILE` prints the Rust lexer's records (`T kind lo hi payload`, `C lo hi`, `D code lo hi`). `selfhost/lexer.sq` reproduces them: about 600 lines of Siqod over bytes, with the same newline, bracket and literal rules and the same error codes and spans. `tests/selfhost.rs` builds it natively and compares both lexers on every `.sq` file of the repository and on random broken copies (inserted junk, deleted and repeated text); 1 000 further mutants were compared outside the suite. The first run found one difference, the text a malformed number keeps, now mirrored.
 
