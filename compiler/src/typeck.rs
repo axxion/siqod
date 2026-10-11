@@ -888,6 +888,15 @@ impl<'a> Checker<'a> {
         ty
     }
 
+    /// A loop body or an `if` without `else`: its last expression is a statement like the others, whatever its type.
+    fn check_loop_body(&mut self, b: &Block) {
+        let t = self.check_block(b, None);
+        if let Some(Stmt { kind: StmtKind::Expr(e), .. }) = b.stmts.last() {
+            let ret = self.fcx.last().map(|f| f.ret).unwrap_or(self.cx.common.unit);
+            self.pending.push(Pending::Discarded { ty: t, span: e.span, ret });
+        }
+    }
+
     fn check_stmt(&mut self, s: &Stmt) {
         match &s.kind {
             StmtKind::Let { pat, ty, init } => {
@@ -1309,8 +1318,7 @@ impl<'a> Checker<'a> {
                         if matches!(self.cx.get(tt2), Ty::Never) { et } else { tt }
                     }
                     None => {
-                        let tt = self.check_block(then, Some(c.unit));
-                        let _ = tt;
+                        self.check_loop_body(then);
                         c.unit
                     }
                 }
@@ -1339,21 +1347,21 @@ impl<'a> Checker<'a> {
                 self.check_pat(pat, elem);
                 self.pending.push(Pending::Irrefutable { ty: elem, pat: pat.clone(), what: "`for`" });
                 self.fcx.last_mut().unwrap().loops.push(None);
-                self.check_block(body, Some(c.unit));
+                self.check_loop_body(body);
                 self.fcx.last_mut().unwrap().loops.pop();
                 c.unit
             }
             ExprKind::While { cond, body } => {
                 self.check_expr(cond, Some(c.bool));
                 self.fcx.last_mut().unwrap().loops.push(None);
-                self.check_block(body, Some(c.unit));
+                self.check_loop_body(body);
                 self.fcx.last_mut().unwrap().loops.pop();
                 c.unit
             }
             ExprKind::Loop(body) => {
                 let bt = self.fresh();
                 self.fcx.last_mut().unwrap().loops.push(Some(bt));
-                self.check_block(body, Some(c.unit));
+                self.check_loop_body(body);
                 self.fcx.last_mut().unwrap().loops.pop();
                 if contains_break(body) { bt } else { c.never }
             }

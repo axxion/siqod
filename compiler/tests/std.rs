@@ -410,3 +410,10 @@ fn building_a_long_list_takes_linear_time() {
     assert_eq!(out, "200000 5000050000\n");
     assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
 }
+
+#[test]
+fn a_loop_body_may_end_in_any_value() {
+    // `insert` returns the replaced value; as the last line of a loop it is dropped.
+    let src = "fn main() {\n    var m: Map[Str, Str] = Map.new()\n    for a in args() {\n        m.insert(a, \"v{a}\")\n    }\n    var n = 0\n    while n < 3 {\n        m.insert(\"k\", \"x{n}\")\n        n += 1\n    }\n    print(\"{m.len()} {m.get(\"k\").unwrap_or(\"-\")}\")\n}\n";
+    assert_eq!(interp_args(src, vec!["a".into(), "a".into(), "b".into()]).unwrap(), "3 x2\n");
+}

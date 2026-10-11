@@ -65,7 +65,7 @@ Work proceeds top to bottom. A task is done when it is implemented, covered by t
 - [x] T.3 Token economy, implement the adopted changes together with an automatic `siq migrate` rewrite, and re-measure
 - [x] T.4 `--brief` diagnostics: one line per finding with code, location and fix, for the repair loop
 - [x] E.1 Below Python: library helpers so common work is one call: list `sum`, `product`, `min`, `max`, `unique`, `reversed`, `count`, `any`, `all`, `first`, `last`, `sorted`; `Str.rev`; integer `bin`, `hex`; whatever the 100 tasks show to be missing
-- [ ] E.2 Rewrite the 100 references in the shortest idiomatic style the library allows, keeping every case passing; re-measure
+- [x] E.2 Rewrite the 100 references in the shortest idiomatic style the library allows, keeping every case passing; re-measure
 - [ ] E.3 Expression-bodied functions (`fn sq(x: Int) -> Int = x * x`) and other one-line forms the measurements justify
 - [ ] E.4 Layout blocks: braces optional where the indentation says the same, with `siq fmt` normalizing; measured against the references
 - [ ] 2.3d Lock file with content hashes, reproducible builds, semantic-version check of the public API
@@ -137,3 +137,4 @@ Work proceeds top to bottom. A task is done when it is implemented, covered by t
 - **T.2** Decided with the user: adopt A (no `use` for `io`/`env`, `main` without `pub` and effects), B (`print`, `args` as bare names) and D (`int_or`, `float_or`); layout blocks (C) are left for a later experiment.
 - **T.3** `std/prelude.sq` (`print`, `args`), linked when a file calls them; `io.` and `env.` get an implicit import; a local may take a prelude name. `Str.int_or`, `Str.float_or`. The 100 references and `siq new` use the new forms: 132 to 110 tokens per task (25-task subset: 102 to 81, Python 47). No `siq migrate` rewrite was needed, old code still compiles.
 - **E.1** Library helpers in `core`: `List.first`, `last`, `reversed`, `fold`, `count`, `enumerate`, `zip`, `index_of`, and for ordered elements `min`, `max` (as `Opt`), `sorted`, `unique`; `Str.rev`; `Int.digits(base)`, `bin`, `hex`. Tested on the interpreter and natively.
+- **E.2** The references use the shortest forms the library allows. Along the way: ranges with both ends are lists of their values (`(1..=n).filter(..).sum()`, native too); `List.counts`, `chunks`; an implicit `math.`; a loop body or `if` without `else` may end in any value, which is dropped; and the interpreter hands arguments that nothing reads afterwards over to calls, so building a list is linear (it copied the list on every push). 100 references: 132 to 97 tokens per task; the 25-task subset 55 against Python's 47. Known gap: `==` on `Opt` values is not supported natively.
