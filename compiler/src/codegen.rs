@@ -306,7 +306,7 @@ struct Interval {
     crosses_call: bool,
 }
 
-fn intervals(f: &Func, cx: &TyCtx, order: &[BlockId]) -> (Vec<Interval>, Vec<u32>) {
+fn intervals(f: &Func, cx: &TyCtx, order: &[BlockId], elided: &[bool]) -> (Vec<Interval>, Vec<u32>) {
     let nv = f.values.len();
     let mut pos_start = vec![0u32; f.blocks.len()];
     let mut pos_end = vec![0u32; f.blocks.len()];
@@ -398,7 +398,7 @@ fn intervals(f: &Func, cx: &TyCtx, order: &[BlockId]) -> (Vec<Interval>, Vec<u32
     }
     let mut out = vec![];
     for v in 0..nv {
-        if def_pos[v] == u32::MAX {
+        if def_pos[v] == u32::MAX || elided[v] {
             continue;
         }
         let mut start = def_pos[v];
@@ -418,6 +418,65 @@ fn intervals(f: &Func, cx: &TyCtx, order: &[BlockId]) -> (Vec<Interval>, Vec<u32
     }
     out.sort_by_key(|i| (i.start, i.value.0));
     (out, calls)
+}
+
+/// Per value: the integer constant it holds, and whether it needs no register and no code at all:
+/// constants used only as operands of binary operations (they become immediates) and comparisons
+/// whose only use is the branch ending their block (they become `cmp; jcc`).
+fn analyze(f: &Func, cx: &TyCtx, order: &[BlockId]) -> (Vec<Option<i64>>, Vec<bool>) {
+    let nv = f.values.len();
+    let mut imm: Vec<Option<i64>> = vec![None; nv];
+    for v in 0..nv {
+        if let ValueDef::Inst(Inst::Const(c)) = &f.values[v].def {
+            imm[v] = match c {
+                Const::Int(i) => Some(*i as i64),
+                Const::Char(ch) => Some(*ch as i64),
+                Const::Bool(b) => Some(*b as i64),
+                _ => None,
+            };
+        }
+    }
+    let mut uses = vec![0u32; nv];
+    let mut hard = vec![0u32; nv];
+    for &b in order {
+        let blk = f.block(b);
+        for &v in &blk.insts {
+            if let ValueDef::Inst(i) = &f.values[v.0 as usize].def {
+                let operand = matches!(i, Inst::Bin(..));
+                for u in i.uses() {
+                    uses[u.0 as usize] += 1;
+                    if !operand {
+                        hard[u.0 as usize] += 1;
+                    }
+                }
+            }
+        }
+        for u in blk.term.as_ref().unwrap().uses() {
+            uses[u.0 as usize] += 1;
+            hard[u.0 as usize] += 1;
+        }
+    }
+    let mut elided = vec![false; nv];
+    for v in 0..nv {
+        elided[v] = imm[v].is_some() && hard[v] == 0;
+    }
+    for &b in order {
+        let blk = f.block(b);
+        if let Some(Term::Branch(c, ..)) = &blk.term
+            && blk.insts.last() == Some(c)
+            && uses[c.0 as usize] == 1
+            && let ValueDef::Inst(Inst::Bin(op, x, _)) = &f.values[c.0 as usize].def
+            && is_compare(*op)
+            && matches!(class_of(cx, f.ty(*x)).unwrap_or(Class::Int(IntTy::I64)), Class::Int(_))
+        {
+            elided[c.0 as usize] = true;
+        }
+    }
+    (imm, elided)
+}
+
+fn is_compare(op: BinOp) -> bool {
+    matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
 }
 
 /// Linear scan. Returns the location of every value and the callee-saved registers used.
@@ -516,9 +575,20 @@ struct FnGen<'a> {
     loc: Vec<Loc>,
     saved: Vec<Reg>,
     blocks: HashMap<BlockId, Label>,
-    epilogue: Label,
     order: Vec<BlockId>,
     frame: i32,
+    /// The integer constant a value holds, and values that need no code (see `analyze`).
+    imm: Vec<Option<i64>>,
+    elided: Vec<bool>,
+    /// Trap stubs emitted after the function: (label, message), one per message.
+    cold: Vec<(Label, String)>,
+}
+
+/// A source operand of a two-address instruction.
+enum Opd {
+    R(Reg),
+    I(i32),
+    M(Mem),
 }
 
 impl<'a> FnGen<'a> {
@@ -535,7 +605,8 @@ impl<'a> FnGen<'a> {
         layouts: &'a Layouts,
     ) -> Self {
         let order = f.rpo();
-        let (ivs, _) = intervals(f, cx, &order);
+        let (imm, elided) = analyze(f, cx, &order);
+        let (ivs, _) = intervals(f, cx, &order, &elided);
         let (loc, saved, slots) = allocate(&ivs, f.values.len());
         // Frame slots for the part pointers of the widest `concat`.
         let concat_parts = f
@@ -551,8 +622,7 @@ impl<'a> FnGen<'a> {
         for &b in &order {
             blocks.insert(b, a.new_label());
         }
-        let epilogue = a.new_label();
-        let mut g = FnGen { f, cx, a, funcs, traps, rt, strings, heap, layouts, concat_base: slots, loc, saved, blocks, epilogue, order, frame: 0 };
+        let mut g = FnGen { f, cx, a, funcs, traps, rt, strings, heap, layouts, concat_base: slots, loc, saved, blocks, order, frame: 0, imm, elided, cold: vec![] };
         g.prologue(slots + concat_parts);
         g
     }
@@ -612,7 +682,14 @@ impl<'a> FnGen<'a> {
             self.a.bind(self.blocks[&b]);
             self.block(b, next);
         }
-        self.a.bind(self.epilogue);
+        // Out-of-line failure paths.
+        for (l, msg) in std::mem::take(&mut self.cold) {
+            self.a.bind(l);
+            self.trap(&msg);
+        }
+    }
+
+    fn epilogue(&mut self) {
         if self.frame > 0 {
             self.a.alu_ri(Alu::Add, Size::B64, Reg::RSP, self.frame);
         }
@@ -753,17 +830,22 @@ impl<'a> FnGen<'a> {
         }
     }
 
-    /// Jump to an out-of-line trap when `c` holds.
+    /// Jump to an out-of-line trap (after the function's code) when `c` holds.
     fn trap_if(&mut self, c: Cond, msg: &str) {
-        let skip = self.a.new_label();
-        let inv = invert(c);
-        self.a.jcc(inv, skip);
-        self.trap(msg);
-        self.a.bind(skip);
+        let known = self.cold.iter().find(|(_, m)| m == msg).map(|(l, _)| *l);
+        let l = match known {
+            Some(l) => l,
+            None => {
+                let l = self.a.new_label();
+                self.cold.push((l, msg.to_string()));
+                l
+            }
+        };
+        self.a.jcc(c, l);
     }
 
-    /// Trap unless the 64-bit value in rax is a canonical `t`.
-    fn check_range(&mut self, t: IntTy) {
+    /// Trap unless the 64-bit value in `r` is a canonical `t`.
+    fn check_range(&mut self, r: Reg, t: IntTy) {
         if t.bits() == 64 {
             return;
         }
@@ -773,11 +855,11 @@ impl<'a> FnGen<'a> {
             _ => Size::B32,
         };
         if t.signed() {
-            self.a.movsx_rr(size, SCRATCH, Reg::RAX);
+            self.a.movsx_rr(size, SCRATCH, r);
         } else {
-            self.a.movzx_rr(size, SCRATCH, Reg::RAX);
+            self.a.movzx_rr(size, SCRATCH, r);
         }
-        self.a.alu_rr(Alu::Cmp, Size::B64, SCRATCH, Reg::RAX);
+        self.a.alu_rr(Alu::Cmp, Size::B64, SCRATCH, r);
         self.trap_if(Cond::Ne, "integer overflow");
     }
 
@@ -786,6 +868,9 @@ impl<'a> FnGen<'a> {
     fn block(&mut self, b: BlockId, next: Option<BlockId>) {
         for &v in &self.f.block(b).insts.clone() {
             let ValueDef::Inst(inst) = &self.f.values[v.0 as usize].def else { continue };
+            if self.elided[v.0 as usize] {
+                continue;
+            }
             self.inst(v, inst.clone());
         }
         match self.f.block(b).term.clone().unwrap() {
@@ -796,22 +881,22 @@ impl<'a> FnGen<'a> {
                 }
             }
             Term::Branch(c, t, ta, e, ea) => {
-                self.load(Reg::RAX, c);
-                self.a.test_rr(Size::B8, Reg::RAX, Reg::RAX);
-                let else_l = self.a.new_label();
-                self.a.jcc(Cond::E, else_l);
-                self.edge(t, &ta);
-                self.a.jmp(self.blocks[&t]);
-                self.a.bind(else_l);
-                self.edge(e, &ea);
-                if Some(e) != next {
-                    self.a.jmp(self.blocks[&e]);
-                }
+                let cond = if self.elided[c.0 as usize] {
+                    // A comparison used only here: compare and branch on the flags.
+                    let ValueDef::Inst(Inst::Bin(op, x, y)) = self.f.values[c.0 as usize].def.clone() else { unreachable!() };
+                    let Class::Int(it) = self.class(x) else { unreachable!() };
+                    self.compare(op, x, y, it.signed())
+                } else {
+                    let r = self.src(c, Reg::RAX);
+                    self.a.test_rr(Size::B8, r, r);
+                    Cond::Ne
+                };
+                self.branch(cond, t, &ta, e, &ea, next);
             }
             Term::Switch(v, cases, d) => {
-                self.load(Reg::RAX, v);
+                let r = self.src(v, Reg::RAX);
                 for (k, target) in cases {
-                    self.a.alu_ri(Alu::Cmp, Size::B64, Reg::RAX, k as i32);
+                    self.a.alu_ri(Alu::Cmp, Size::B64, r, k as i32);
                     self.a.jcc(Cond::E, self.blocks[&target]);
                 }
                 if Some(d) != next {
@@ -823,31 +908,144 @@ impl<'a> FnGen<'a> {
                     Class::Float => self.fload(Xmm(0), v),
                     Class::Int(_) => self.load(Reg::RAX, v),
                 }
-                self.a.jmp(self.epilogue);
+                self.epilogue();
             }
             Term::Trap(m) => self.trap(&m),
             Term::Unreachable => self.trap("entered unreachable code"),
         }
     }
 
+    /// True when the moves of an edge emit no code.
+    fn edge_empty(&self, target: BlockId, args: &[Value]) -> bool {
+        let params = &self.f.block(target).params;
+        params.iter().zip(args).all(|(p, a)| self.loc[p.0 as usize] == self.loc[a.0 as usize])
+    }
+
+    /// Branch to `t` when `c` holds, else to `e`, falling through to `next` where possible.
+    fn branch(&mut self, c: Cond, t: BlockId, ta: &[Value], e: BlockId, ea: &[Value], next: Option<BlockId>) {
+        let (te, ee) = (self.edge_empty(t, ta), self.edge_empty(e, ea));
+        let (tl, el) = (self.blocks[&t], self.blocks[&e]);
+        if te && ee {
+            if Some(t) == next {
+                self.a.jcc(invert(c), el);
+            } else {
+                self.a.jcc(c, tl);
+                if Some(e) != next {
+                    self.a.jmp(el);
+                }
+            }
+        } else if te {
+            self.a.jcc(c, tl);
+            self.edge(e, ea);
+            if Some(e) != next {
+                self.a.jmp(el);
+            }
+        } else if ee {
+            self.a.jcc(invert(c), el);
+            self.edge(t, ta);
+            if Some(t) != next {
+                self.a.jmp(tl);
+            }
+        } else {
+            let else_l = self.a.new_label();
+            self.a.jcc(invert(c), else_l);
+            self.edge(t, ta);
+            self.a.jmp(tl);
+            self.a.bind(else_l);
+            self.edge(e, ea);
+            if Some(e) != next {
+                self.a.jmp(el);
+            }
+        }
+    }
+
+    /// The register that receives the result of `v`: its own, or rax when it lives in memory.
+    fn dest(&self, v: Value) -> Reg {
+        match self.loc[v.0 as usize] {
+            Loc::Reg(r) => r,
+            _ => Reg::RAX,
+        }
+    }
+
+    /// Put the integer value `x` into `r`.
+    fn into(&mut self, r: Reg, x: Value) {
+        match self.imm[x.0 as usize] {
+            Some(c) => self.a.mov_ri(r, c),
+            None => self.load(r, x),
+        }
+    }
+
+    /// A register that holds `x`: its own, or `scratch` after loading it there.
+    fn src(&mut self, x: Value, scratch: Reg) -> Reg {
+        if self.imm[x.0 as usize].is_none()
+            && let Loc::Reg(r) = self.loc[x.0 as usize]
+        {
+            return r;
+        }
+        self.into(scratch, x);
+        scratch
+    }
+
+    /// `y` as the second operand of an instruction: a register, an immediate or a frame slot.
+    fn operand(&mut self, y: Value, scratch: Reg) -> Opd {
+        if let Some(c) = self.imm[y.0 as usize] {
+            return match i32::try_from(c) {
+                Ok(c32) => Opd::I(c32),
+                Err(_) => {
+                    self.a.mov_ri(scratch, c);
+                    Opd::R(scratch)
+                }
+            };
+        }
+        match self.loc[y.0 as usize] {
+            Loc::Reg(r) => Opd::R(r),
+            Loc::Stack(i) => Opd::M(self.mem(i)),
+            Loc::Xmm(_) => {
+                self.load(scratch, y);
+                Opd::R(scratch)
+            }
+        }
+    }
+
+    fn alu(&mut self, op: Alu, d: Reg, y: Opd) {
+        match y {
+            Opd::R(r) => self.a.alu_rr(op, Size::B64, d, r),
+            Opd::I(c) => self.a.alu_ri(op, Size::B64, d, c),
+            Opd::M(m) => self.a.alu_rm(op, Size::B64, d, m),
+        }
+    }
+
+    /// Compare `x` with `y` and return the condition under which `op` holds.
+    fn compare(&mut self, op: BinOp, x: Value, y: Value, signed: bool) -> Cond {
+        let xr = self.src(x, Reg::RAX);
+        let yo = self.operand(y, Reg::RCX);
+        self.alu(Alu::Cmp, xr, yo);
+        match (op, signed) {
+            (BinOp::Eq, _) => Cond::E,
+            (BinOp::Ne, _) => Cond::Ne,
+            (BinOp::Lt, true) => Cond::L,
+            (BinOp::Le, true) => Cond::Le,
+            (BinOp::Gt, true) => Cond::G,
+            (BinOp::Ge, true) => Cond::Ge,
+            (BinOp::Lt, false) => Cond::B,
+            (BinOp::Le, false) => Cond::Be,
+            (BinOp::Gt, false) => Cond::A,
+            _ => Cond::Ae,
+        }
+    }
+
     fn inst(&mut self, v: Value, inst: Inst) {
         match inst {
             Inst::Const(c) => match c {
-                Const::Int(i) => {
-                    self.a.mov_ri(Reg::RAX, i as i64);
-                    self.store(v, Reg::RAX);
-                }
-                Const::Bool(b) => {
-                    self.a.mov_ri(Reg::RAX, b as i64);
-                    self.store(v, Reg::RAX);
-                }
-                Const::Char(ch) => {
-                    self.a.mov_ri(Reg::RAX, ch as i64);
-                    self.store(v, Reg::RAX);
+                Const::Int(_) | Const::Bool(_) | Const::Char(_) => {
+                    let w = self.dest(v);
+                    self.into(w, v);
+                    self.store(v, w);
                 }
                 Const::Unit => {
-                    self.a.mov_ri(Reg::RAX, 0);
-                    self.store(v, Reg::RAX);
+                    let w = self.dest(v);
+                    self.a.mov_ri(w, 0);
+                    self.store(v, w);
                 }
                 Const::Float(x) => {
                     self.a.mov_ri(Reg::RAX, x.to_bits() as i64);
@@ -873,28 +1071,31 @@ impl<'a> FnGen<'a> {
                     self.fstore(v, Xmm(0));
                 }
                 (UnOp::Neg, Class::Int(t)) => {
-                    self.load(Reg::RAX, x);
-                    self.a.unary(Unary::Neg, Size::B64, Reg::RAX);
+                    let w = self.dest(v);
+                    self.into(w, x);
+                    self.a.unary(Unary::Neg, Size::B64, w);
                     if t.bits() == 64 {
                         self.trap_if(Cond::O, "integer overflow");
                     } else {
-                        self.check_range(t);
+                        self.check_range(w, t);
                     }
-                    self.store(v, Reg::RAX);
+                    self.store(v, w);
                 }
                 (UnOp::Not, _) => {
-                    self.load(Reg::RAX, x);
-                    self.a.alu_ri(Alu::Xor, Size::B64, Reg::RAX, 1);
-                    self.store(v, Reg::RAX);
+                    let w = self.dest(v);
+                    self.into(w, x);
+                    self.a.alu_ri(Alu::Xor, Size::B64, w, 1);
+                    self.store(v, w);
                 }
                 (UnOp::BitNot, Class::Int(t)) => {
-                    self.load(Reg::RAX, x);
-                    self.a.unary(Unary::Not, Size::B64, Reg::RAX);
+                    let w = self.dest(v);
+                    self.into(w, x);
+                    self.a.unary(Unary::Not, Size::B64, w);
                     if !t.signed() && t.bits() < 64 {
                         self.a.mov_ri(SCRATCH, (1i64 << t.bits()) - 1);
-                        self.a.alu_rr(Alu::And, Size::B64, Reg::RAX, SCRATCH);
+                        self.a.alu_rr(Alu::And, Size::B64, w, SCRATCH);
                     }
-                    self.store(v, Reg::RAX);
+                    self.store(v, w);
                 }
                 (UnOp::BitNot, Class::Float) => unreachable!(),
             },
@@ -933,38 +1134,72 @@ impl<'a> FnGen<'a> {
     }
 
     fn ibin(&mut self, v: Value, op: BinOp, x: Value, y: Value, t: IntTy) {
-        self.load(Reg::RAX, x);
-        self.load(Reg::RCX, y);
         let signed = t.signed();
         let wide = t.bits() == 64;
         match op {
-            BinOp::Add | BinOp::Sub => {
-                let alu = if op == BinOp::Add { Alu::Add } else { Alu::Sub };
-                self.a.alu_rr(alu, Size::B64, Reg::RAX, Reg::RCX);
-                match (wide, signed) {
-                    (true, true) => self.trap_if(Cond::O, "integer overflow"),
-                    (true, false) => self.trap_if(Cond::B, "integer overflow"),
-                    _ => self.check_range(t),
+            BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor => {
+                // Constants go to the right of a commutative operation.
+                let (x, y) = if op != BinOp::Sub && self.imm[x.0 as usize].is_some() && self.imm[y.0 as usize].is_none() { (y, x) } else { (x, y) };
+                let alu = match op {
+                    BinOp::Add => Alu::Add,
+                    BinOp::Sub => Alu::Sub,
+                    BinOp::And => Alu::And,
+                    BinOp::Or => Alu::Or,
+                    _ => Alu::Xor,
+                };
+                let w = self.dest(v);
+                self.into(w, x);
+                let yo = self.operand(y, Reg::RCX);
+                self.alu(alu, w, yo);
+                if op == BinOp::Add || op == BinOp::Sub {
+                    match (wide, signed) {
+                        (true, true) => self.trap_if(Cond::O, "integer overflow"),
+                        (true, false) => self.trap_if(Cond::B, "integer overflow"),
+                        _ => self.check_range(w, t),
+                    }
                 }
+                self.store(v, w);
             }
             BinOp::Mul => {
                 if wide && !signed {
+                    self.into(Reg::RAX, x);
+                    self.into(Reg::RCX, y);
                     self.a.unary(Unary::Mul, Size::B64, Reg::RCX);
                     self.trap_if(Cond::O, "integer overflow");
+                    self.store(v, Reg::RAX);
                 } else {
-                    self.a.imul_rr(Size::B64, Reg::RAX, Reg::RCX);
+                    let (x, y) = if self.imm[x.0 as usize].is_some() && self.imm[y.0 as usize].is_none() { (y, x) } else { (x, y) };
+                    let w = self.dest(v);
+                    match self.imm[y.0 as usize].and_then(|c| i32::try_from(c).ok()) {
+                        Some(c) => {
+                            let xr = self.src(x, w);
+                            self.a.imul_rri(Size::B64, w, xr, c);
+                        }
+                        None => {
+                            self.into(w, x);
+                            let yr = self.src(y, Reg::RCX);
+                            self.a.imul_rr(Size::B64, w, yr);
+                        }
+                    }
                     if wide {
                         self.trap_if(Cond::O, "integer overflow");
                     } else {
-                        self.check_range(t);
+                        self.check_range(w, t);
                     }
+                    self.store(v, w);
                 }
             }
             BinOp::Div | BinOp::Rem => {
-                self.a.test_rr(Size::B64, Reg::RCX, Reg::RCX);
-                self.trap_if(Cond::E, "division by zero");
+                self.into(Reg::RAX, x);
+                self.into(Reg::RCX, y);
+                // A constant divisor needs no zero (or -1) test.
+                let known = self.imm[y.0 as usize].filter(|&c| c != 0);
+                if known.is_none() {
+                    self.a.test_rr(Size::B64, Reg::RCX, Reg::RCX);
+                    self.trap_if(Cond::E, "division by zero");
+                }
                 if signed {
-                    if wide {
+                    if wide && known.is_none_or(|c| c == -1) {
                         // i64::MIN / -1 overflows (and faults in hardware).
                         let ok = self.a.new_label();
                         self.a.alu_ri(Alu::Cmp, Size::B64, Reg::RCX, -1);
@@ -984,21 +1219,29 @@ impl<'a> FnGen<'a> {
                     self.a.mov_rr(Size::B64, Reg::RAX, Reg::RDX);
                 }
                 if !wide && op == BinOp::Div {
-                    self.check_range(t);
+                    self.check_range(Reg::RAX, t);
                 }
+                self.store(v, Reg::RAX);
             }
-            BinOp::And => self.a.alu_rr(Alu::And, Size::B64, Reg::RAX, Reg::RCX),
-            BinOp::Or => self.a.alu_rr(Alu::Or, Size::B64, Reg::RAX, Reg::RCX),
-            BinOp::Xor => self.a.alu_rr(Alu::Xor, Size::B64, Reg::RAX, Reg::RCX),
             BinOp::Shl | BinOp::Shr => {
-                self.a.alu_ri(Alu::Cmp, Size::B64, Reg::RCX, t.bits() as i32);
-                self.trap_if(Cond::Ae, "shift amount out of range");
                 let sh = match op {
                     BinOp::Shl => Shift::Shl,
                     _ if signed => Shift::Sar,
                     _ => Shift::Shr,
                 };
-                self.a.shift_cl(sh, Size::B64, Reg::RAX);
+                // A constant amount in range needs no test and no rcx.
+                let by = self.imm[y.0 as usize].filter(|&c| 0 <= c && c < t.bits() as i64);
+                let w = if by.is_some() { self.dest(v) } else { Reg::RAX };
+                self.into(w, x);
+                match by {
+                    Some(c) => self.a.shift_ri(sh, Size::B64, w, c as u8),
+                    None => {
+                        self.into(Reg::RCX, y);
+                        self.a.alu_ri(Alu::Cmp, Size::B64, Reg::RCX, t.bits() as i32);
+                        self.trap_if(Cond::Ae, "shift amount out of range");
+                        self.a.shift_cl(sh, Size::B64, w);
+                    }
+                }
                 if op == BinOp::Shl && !wide {
                     // Wrap to the type's width, as the interpreter does.
                     let size = match t.bits() {
@@ -1007,31 +1250,21 @@ impl<'a> FnGen<'a> {
                         _ => Size::B32,
                     };
                     if signed {
-                        self.a.movsx_rr(size, Reg::RAX, Reg::RAX);
+                        self.a.movsx_rr(size, w, w);
                     } else {
-                        self.a.movzx_rr(size, Reg::RAX, Reg::RAX);
+                        self.a.movzx_rr(size, w, w);
                     }
                 }
+                self.store(v, w);
             }
             BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                self.a.alu_rr(Alu::Cmp, Size::B64, Reg::RAX, Reg::RCX);
-                let c = match (op, signed) {
-                    (BinOp::Eq, _) => Cond::E,
-                    (BinOp::Ne, _) => Cond::Ne,
-                    (BinOp::Lt, true) => Cond::L,
-                    (BinOp::Le, true) => Cond::Le,
-                    (BinOp::Gt, true) => Cond::G,
-                    (BinOp::Ge, true) => Cond::Ge,
-                    (BinOp::Lt, false) => Cond::B,
-                    (BinOp::Le, false) => Cond::Be,
-                    (BinOp::Gt, false) => Cond::A,
-                    _ => Cond::Ae,
-                };
-                self.a.setcc(c, Reg::RAX);
-                self.a.movzx_rr(Size::B8, Reg::RAX, Reg::RAX);
+                let c = self.compare(op, x, y, signed);
+                let w = self.dest(v);
+                self.a.setcc(c, w);
+                self.a.movzx_rr(Size::B8, w, w);
+                self.store(v, w);
             }
         }
-        self.store(v, Reg::RAX);
     }
 
     fn fbin(&mut self, v: Value, op: BinOp, x: Value, y: Value) {

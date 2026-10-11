@@ -343,3 +343,41 @@ fn sorting_maps_and_sets() {
     let out = same("sort-map-set", include_str!("lib/sort_map_set.sq"));
     assert_eq!(out, "3 2 1 -1 3\na,b,c\ntrue false 3 true b,c,d\n3 3 true\n1,3,5,9 true true false false true 1,5,6,9\n0 1,2 3\n");
 }
+
+#[test]
+fn arithmetic_with_constants_and_fused_branches() {
+    let out = same("arith-edges", include_str!("lib/arith_edges.sq"));
+    assert_eq!(out, "-1 0 1 2
+24 -4 2
+62 -18
+2 2 2
+-16 16 0 0
+54 -340 4611686018427387913
+694 1212
+123466 1844674407370955167
+1 -188
+-3 131
+");
+}
+
+#[test]
+fn arithmetic_traps_keep_their_messages() {
+    let cases: [(&str, &str, &str); 12] = [
+        ("add64", "fn f(a: Int) -> Int {\n    a + 1\n}\npub fn main() {\n    let _x = f(9223372036854775807)\n}\n", "integer overflow"),
+        ("addu64", "fn f(a: U64) -> U64 {\n    a + 1\n}\npub fn main() {\n    let _x = f(18446744073709551615)\n}\n", "integer overflow"),
+        ("sub8", "fn f(a: I8) -> I8 {\n    a - 100\n}\npub fn main() {\n    let _x = f(-100)\n}\n", "integer overflow"),
+        ("mulconst", "fn f(a: Int) -> Int {\n    3 * a\n}\npub fn main() {\n    let _x = f(4611686018427387904)\n}\n", "integer overflow"),
+        ("mul32", "fn f(a: I32, b: I32) -> I32 {\n    a * b\n}\npub fn main() {\n    let _x = f(65536, 65536)\n}\n", "integer overflow"),
+        ("neg", "fn f(a: Int) -> Int {\n    -a\n}\npub fn main() {\n    let _x = f(-9223372036854775807 - 1)\n}\n", "integer overflow"),
+        ("divzero", "fn f(a: Int, b: Int) -> Int {\n    a / b\n}\npub fn main() {\n    let _x = f(1, 0)\n}\n", "division by zero"),
+        ("remzero", "fn f(a: Int) -> Int {\n    a % 0\n}\npub fn main() {\n    let _x = f(1)\n}\n", "division by zero"),
+        ("divmin", "fn f(a: Int, b: Int) -> Int {\n    a / b\n}\npub fn main() {\n    let _x = f(-9223372036854775807 - 1, -1)\n}\n", "integer overflow"),
+        ("shift", "fn f(a: Int, b: Int) -> Int {\n    a << b\n}\npub fn main() {\n    let _x = f(1, 64)\n}\n", "shift amount out of range"),
+        ("shiftconst", "fn f(a: Int) -> Int {\n    a >> 70\n}\npub fn main() {\n    let _x = f(1)\n}\n", "shift amount out of range"),
+        ("index", "fn f(xs: List[Int], i: Int) -> Int {\n    xs[i]\n}\npub fn main() {\n    let _x = f([1, 2], 2)\n}\n", "index out of bounds"),
+    ];
+    for (name, src, msg) in cases {
+        let (code, out, err) = run(name, src);
+        assert_eq!((code, out.as_str(), err.trim()), (101, "", format!("error: {msg}").as_str()), "{name}");
+    }
+}

@@ -47,6 +47,12 @@ LocXmm(Int)
 // Spill slot index (8 bytes each, below the saved registers).
 LocStack(Int)
 }
+// A source operand of a two-address instruction.
+enum Opd{
+OpR(Int)
+OpI(Int)
+OpM(x64.Mem)
+}
 fn int_args()->List[Int]{
 [7,6,2,1,8,9]
 }
@@ -457,7 +463,7 @@ stop:Int
 is_float:Bool
 crosses_call:Bool
 }
-fn intervals(cx:tyctx.Cx,f:sir.Func,order:List[Int])->List[Interval]{
+fn intervals(cx:tyctx.Cx,f:sir.Func,order:List[Int],elided:List[Bool])->List[Interval]{
 let nv=f.values.len()
 let nb=f.blocks.len()
 var pos_start:List[Int]=[]
@@ -578,7 +584,7 @@ changed=true
 var keys:List[Int]=[]
 var made:Map[Int,Interval]=Map.new()
 for v in 0..nv{
-if def_pos[v]<0{
+if def_pos[v]<0 or elided[v]{
 continue
 }
 var start=def_pos[v]
@@ -614,6 +620,124 @@ for k in keys.sorted(){
 out.push(made.get(k%4294967296).unwrap_or(Interval{value:0,start:0,stop:0,is_float:false,crosses_call:false}))
 }
 out
+}
+// Per value: the integer constant it holds, and whether it needs no register and no code at all:
+// constants used only as operands of binary operations (they become immediates) and comparisons
+// whose only use is the branch ending their block (they become `cmp; jcc`).
+struct Facts{
+has_imm:List[Bool]
+imm:List[Int]
+elided:List[Bool]
+}
+fn is_compare(op:sir.SBin)->Bool{
+match op{
+Eq=>true
+Ne=>true
+Lt=>true
+Le=>true
+Gt=>true
+Ge=>true
+_=>false
+}
+}
+fn analyze(f:sir.Func,order:List[Int])->Facts{
+let nv=f.values.len()
+var has_imm:List[Bool]=[]
+var imm:List[Int]=[]
+for v in 0..nv{
+var h=false
+var n=0
+match f.values[v].def{
+DInst(i)=>{
+match i{
+IConst(c)=>{
+match c{
+KInt(k)=>{
+h=true
+n=k
+}
+KChar(k)=>{
+h=true
+n=k
+}
+KBool(k)=>{
+h=true
+n=if k{1}else{0}
+}
+KFloat(_)=>{}
+KStr(_)=>{}
+KUnit=>{}
+}
+}
+_=>{}
+}
+}
+DParam(_,_)=>{}
+}
+has_imm.push(h)
+imm.push(n)
+}
+var uses:List[Int]=[]
+var hard:List[Int]=[]
+for _v in 0..nv{
+uses.push(0)
+hard.push(0)
+}
+for b in order{
+for v in f.blocks[b].insts{
+match f.values[v].def{
+DInst(i)=>{
+var operand=false
+match i{
+IBin(_,_,_)=>operand=true
+_=>{}
+}
+for u in sir.inst_uses(i){
+uses.set(u,uses[u]+1)
+if not operand{
+hard.set(u,hard[u]+1)
+}
+}
+}
+DParam(_,_)=>{}
+}
+}
+for u in sir.term_uses(f.blocks[b].term.unwrap_or(sir.Term.TUnreachable)){
+uses.set(u,uses[u]+1)
+hard.set(u,hard[u]+1)
+}
+}
+var elided:List[Bool]=[]
+for v in 0..nv{
+elided.push(has_imm[v]and hard[v]==0)
+}
+for b in order{
+let blk=f.blocks[b]
+match blk.term.unwrap_or(sir.Term.TUnreachable){
+TBranch(c,_,_,_,_)=>{
+if not blk.insts.is_empty()and blk.insts[blk.insts.len()-1]==c and uses[c]==1{
+match f.values[c].def{
+DInst(i)=>{
+match i{
+IBin(op,x,_)=>{
+if is_compare(op){
+match class_of(f.ty(x)).unwrap_or(Class.ClsInt(types.IntTy.I64)){
+ClsInt(_)=>elided.set(c,true)
+ClsFloat=>{}
+}
+}
+}
+_=>{}
+}
+}
+DParam(_,_)=>{}
+}
+}
+}
+_=>{}
+}
+}
+Facts{has_imm:has_imm,imm:imm,elided:elided}
 }
 struct Alloc{
 loc:List[Loc]
@@ -746,9 +870,14 @@ f:sir.Func
 loc:List[Loc]
 saved:List[Int]
 blocks:Map[Int,Int]
-epilogue:Int
 order:List[Int]
 frame:Int
+// Integer constants (see `analyze`), values that need no code, and the trap stubs emitted after the
+// function: (label, message), one per message.
+has_imm:List[Bool]
+imm:List[Int]
+elided:List[Bool]
+cold:List[(Int,Str)]
 // With the runtime: its entry points and helpers, and the code shared between functions.
 use_rt:Bool
 rt:runtime.Runtime
@@ -801,7 +930,11 @@ runtime.str_label(mut self.a,mut self.st,s)
 fn begin(mut self,f:sir.Func){
 self.f=f
 self.order=f.rpo()
-let ivs=intervals(self.cx,f,self.order)
+let facts=analyze(f,self.order)
+self.has_imm=facts.has_imm
+self.imm=facts.imm
+self.elided=facts.elided
+let ivs=intervals(self.cx,f,self.order,self.elided)
 let al=allocate(ivs,f.values.len())
 self.loc=al.loc
 self.saved=al.saved
@@ -810,7 +943,6 @@ for b in self.order{
 let l=self.a.new_label()
 self.blocks.insert(b,l)
 }
-self.epilogue=self.a.new_label()
 // Frame slots for the part pointers of the widest `concat`.
 var concat_parts=0
 for val in f.values{
@@ -882,7 +1014,15 @@ let next=if i+1<order.len(){order[i+1]}else{-1}
 self.a.bind(self.blocks.get(b).unwrap_or(0))
 self.block(b,next)
 }
-self.a.bind(self.epilogue)
+// Out-of-line failure paths.
+let cold=self.cold
+self.cold=[]
+for k in cold{
+self.a.bind(k.0)
+self.trap(k.1)
+}
+}
+fn epilogue(mut self){
 if self.frame>0{
 self.a.alu_ri(x64.ALU_ADD,x64.Size.B64,RSP,self.frame)
 }
@@ -1032,31 +1172,41 @@ self.a.call(self.rt.trap)
 self.a.ud2()
 }
 }
-// Jump to an out-of-line trap when `c` holds.
+// Jump to an out-of-line trap (after the function's code) when `c` holds.
 fn trap_if(mut self,c:Int,msg:Str){
-let skip=self.a.new_label()
-self.a.jcc(c^1,skip)
-self.trap(msg)
-self.a.bind(skip)
+var l=-1
+for k in self.cold{
+if k.1==msg{
+l=k.0
 }
-// Trap unless the 64-bit value in rax is a canonical `t`.
-fn check_range(mut self,t:types.IntTy){
+}
+if l<0{
+l=self.a.new_label()
+self.cold.push((l,msg))
+}
+self.a.jcc(c,l)
+}
+// Trap unless the 64-bit value in `r` is a canonical `t`.
+fn check_range(mut self,r:Int,t:types.IntTy){
 let bits=types.int_bits(t)
 if bits==64{
 return
 }
 let size=size_of_bits(bits)
 if int_signed(t){
-self.a.movsx_rr(size,SCRATCH,RAX)
+self.a.movsx_rr(size,SCRATCH,r)
 }else{
-self.a.movzx_rr(size,SCRATCH,RAX)
+self.a.movzx_rr(size,SCRATCH,r)
 }
-self.a.alu_rr(x64.ALU_CMP,x64.Size.B64,SCRATCH,RAX)
+self.a.alu_rr(x64.ALU_CMP,x64.Size.B64,SCRATCH,r)
 self.trap_if(x64.CC_NE,"integer overflow")
 }
 // -------------------------------------------------------- instructions
 fn block(mut self,b:Int,next:Int){
 for v in self.f.blocks[b].insts{
+if self.elided[v]{
+continue
+}
 match self.f.values[v].def{
 DInst(i)=>self.inst(v,i)
 DParam(_,_)=>{}
@@ -1070,22 +1220,33 @@ self.a.jmp(self.blocks.get(t).unwrap_or(0))
 }
 }
 TBranch(c,t,ta,e,ea)=>{
-self.load(RAX,c)
-self.a.test_rr(x64.Size.B8,RAX,RAX)
-let else_l=self.a.new_label()
-self.a.jcc(x64.CC_E,else_l)
-self.edge(t,ta)
-self.a.jmp(self.blocks.get(t).unwrap_or(0))
-self.a.bind(else_l)
-self.edge(e,ea)
-if e!=next{
-self.a.jmp(self.blocks.get(e).unwrap_or(0))
+var cond=x64.CC_NE
+if self.elided[c]{
+// A comparison used only here: compare and branch on the flags.
+match self.f.values[c].def{
+DInst(i)=>{
+match i{
+IBin(op,x,y)=>{
+match self.class(x){
+ClsInt(it)=>cond=self.compare(op,x,y,int_signed(it))
+ClsFloat=>{}
 }
+}
+_=>{}
+}
+}
+DParam(_,_)=>{}
+}
+}else{
+let r=self.src(c,RAX)
+self.a.test_rr(x64.Size.B8,r,r)
+}
+self.branch(cond,t,ta,e,ea,next)
 }
 TSwitch(v,cases,d)=>{
-self.load(RAX,v)
+let r=self.src(v,RAX)
 for c in cases{
-self.a.alu_ri(x64.ALU_CMP,x64.Size.B64,RAX,c.0)
+self.a.alu_ri(x64.ALU_CMP,x64.Size.B64,r,c.0)
 self.a.jcc(x64.CC_E,self.blocks.get(c.1).unwrap_or(0))
 }
 if d!=next{
@@ -1098,31 +1259,160 @@ self.fload(0,v)
 }else{
 self.load(RAX,v)
 }
-self.a.jmp(self.epilogue)
+self.epilogue()
 }
 TTrap(m)=>self.trap(m)
 TUnreachable=>self.trap("entered unreachable code")
 }
 }
+// True when the moves of an edge emit no code.
+fn edge_empty(self,target:Int,args:List[Int])->Bool{
+let params=self.f.blocks[target].params
+var n=params.len()
+if args.len()<n{
+n=args.len()
+}
+for i in 0..n{
+if self.loc[params[i]]!=self.loc[args[i]]{
+return false
+}
+}
+true
+}
+// Branch to `t` when `c` holds, else to `e`, falling through to `next` where possible.
+fn branch(mut self,c:Int,t:Int,ta:List[Int],e:Int,ea:List[Int],next:Int){
+let te=self.edge_empty(t,ta)
+let ee=self.edge_empty(e,ea)
+let tl=self.blocks.get(t).unwrap_or(0)
+let el=self.blocks.get(e).unwrap_or(0)
+if te and ee{
+if t==next{
+self.a.jcc(c^1,el)
+}else{
+self.a.jcc(c,tl)
+if e!=next{
+self.a.jmp(el)
+}
+}
+}else if te{
+self.a.jcc(c,tl)
+self.edge(e,ea)
+if e!=next{
+self.a.jmp(el)
+}
+}else if ee{
+self.a.jcc(c^1,el)
+self.edge(t,ta)
+if t!=next{
+self.a.jmp(tl)
+}
+}else{
+let else_l=self.a.new_label()
+self.a.jcc(c^1,else_l)
+self.edge(t,ta)
+self.a.jmp(tl)
+self.a.bind(else_l)
+self.edge(e,ea)
+if e!=next{
+self.a.jmp(el)
+}
+}
+}
+// The register that receives the result of `v`: its own, or rax when it lives in memory.
+fn dest(self,v:Int)->Int{
+match self.loc[v]{
+LocReg(r)=>r
+LocXmm(_)=>RAX
+LocStack(_)=>RAX
+}
+}
+// Put the integer value `x` into `r`.
+fn into(mut self,r:Int,x:Int){
+if self.has_imm[x]{
+self.a.mov_ri(r,self.imm[x])
+}else{
+self.load(r,x)
+}
+}
+// A register that holds `x`: its own, or `scratch` after loading it there.
+fn src(mut self,x:Int,scratch:Int)->Int{
+if not self.has_imm[x]{
+match self.loc[x]{
+LocReg(r)=>{
+return r
+}
+LocXmm(_)=>{}
+LocStack(_)=>{}
+}
+}
+self.into(scratch,x)
+scratch
+}
+// `y` as the second operand of an instruction: a register, an immediate or a frame slot.
+fn operand(mut self,y:Int,scratch:Int)->Opd{
+if self.has_imm[y]{
+let c=self.imm[y]
+if c>=-2147483648 and c<=2147483647{
+return Opd.OpI(c)
+}
+self.a.mov_ri(scratch,c)
+return Opd.OpR(scratch)
+}
+match self.loc[y]{
+LocReg(r)=>Opd.OpR(r)
+LocStack(i)=>Opd.OpM(self.mem(i))
+LocXmm(_)=>{
+self.load(scratch,y)
+Opd.OpR(scratch)
+}
+}
+}
+fn alu(mut self,op:Int,d:Int,y:Opd){
+match y{
+OpR(r)=>self.a.alu_rr(op,x64.Size.B64,d,r)
+OpI(c)=>self.a.alu_ri(op,x64.Size.B64,d,c)
+OpM(m)=>self.a.alu_rm(op,x64.Size.B64,d,m)
+}
+}
+// Compare `x` with `y` and return the condition under which `op` holds.
+fn compare(mut self,op:sir.SBin,x:Int,y:Int,signed:Bool)->Int{
+let xr=self.src(x,RAX)
+let yo=self.operand(y,RCX)
+self.alu(x64.ALU_CMP,xr,yo)
+var c=x64.CC_AE
+match op{
+Eq=>c=x64.CC_E
+Ne=>c=x64.CC_NE
+Lt=>c=if signed{x64.CC_L}else{x64.CC_B}
+Le=>c=if signed{x64.CC_LE}else{x64.CC_BE}
+Gt=>c=if signed{x64.CC_G}else{x64.CC_A}
+_=>c=if signed{x64.CC_GE}else{x64.CC_AE}
+}
+c
+}
 fn inst(mut self,v:Int,i:sir.Inst){
 match i{
 IConst(c)=>{
 match c{
-KInt(n)=>{
-self.a.mov_ri(RAX,n)
-self.store(v,RAX)
+KInt(_)=>{
+let w=self.dest(v)
+self.into(w,v)
+self.store(v,w)
 }
-KBool(bv)=>{
-self.a.mov_ri(RAX,if bv{1}else{0})
-self.store(v,RAX)
+KBool(_)=>{
+let w=self.dest(v)
+self.into(w,v)
+self.store(v,w)
 }
-KChar(ch)=>{
-self.a.mov_ri(RAX,ch)
-self.store(v,RAX)
+KChar(_)=>{
+let w=self.dest(v)
+self.into(w,v)
+self.store(v,w)
 }
 KUnit=>{
-self.a.mov_ri(RAX,0)
-self.store(v,RAX)
+let w=self.dest(v)
+self.a.mov_ri(w,0)
+self.store(v,w)
 }
 KFloat(x)=>{
 self.a.mov_ri(RAX,x.bits())
@@ -1159,33 +1449,36 @@ self.a.xorpd(0,1)
 self.fstore(v,0)
 }
 ClsInt(t)=>{
-self.load(RAX,x)
-self.a.unary(x64.UN_NEG,x64.Size.B64,RAX)
+let w=self.dest(v)
+self.into(w,x)
+self.a.unary(x64.UN_NEG,x64.Size.B64,w)
 if types.int_bits(t)==64{
 self.trap_if(x64.CC_O,"integer overflow")
 }else{
-self.check_range(t)
+self.check_range(w,t)
 }
-self.store(v,RAX)
+self.store(v,w)
 }
 }
 }
 Not=>{
-self.load(RAX,x)
-self.a.alu_ri(x64.ALU_XOR,x64.Size.B64,RAX,1)
-self.store(v,RAX)
+let w=self.dest(v)
+self.into(w,x)
+self.a.alu_ri(x64.ALU_XOR,x64.Size.B64,w,1)
+self.store(v,w)
 }
 BitNot=>{
 match self.class(x){
 ClsInt(t)=>{
-self.load(RAX,x)
-self.a.unary(x64.UN_NOT,x64.Size.B64,RAX)
+let w=self.dest(v)
+self.into(w,x)
+self.a.unary(x64.UN_NOT,x64.Size.B64,w)
 let bits=types.int_bits(t)
 if not int_signed(t)and bits<64{
 self.a.mov_ri(SCRATCH,(1<<bits)-1)
-self.a.alu_rr(x64.ALU_AND,x64.Size.B64,RAX,SCRATCH)
+self.a.alu_rr(x64.ALU_AND,x64.Size.B64,w,SCRATCH)
 }
-self.store(v,RAX)
+self.store(v,w)
 }
 ClsFloat=>{}
 }
@@ -1239,58 +1532,47 @@ self.a.store(x64.Size.B64,at,SCRATCH)
 frame
 }
 fn ibin(mut self,v:Int,op:sir.SBin,x:Int,y:Int,t:types.IntTy){
-self.load(RAX,x)
-self.load(RCX,y)
 let signed=int_signed(t)
-let bits=types.int_bits(t)
-let wide=bits==64
 match op{
-Add=>{
-self.a.alu_rr(x64.ALU_ADD,x64.Size.B64,RAX,RCX)
-self.add_check(wide,signed,t)
-}
-Sub=>{
-self.a.alu_rr(x64.ALU_SUB,x64.Size.B64,RAX,RCX)
-self.add_check(wide,signed,t)
-}
-Mul=>{
-if wide and not signed{
-self.a.unary(x64.UN_MUL,x64.Size.B64,RCX)
-self.trap_if(x64.CC_O,"integer overflow")
-}else{
-self.a.imul_rr(x64.Size.B64,RAX,RCX)
-if wide{
-self.trap_if(x64.CC_O,"integer overflow")
-}else{
-self.check_range(t)
-}
-}
-}
-Div=>self.divide(true,signed,wide,t)
-Rem=>self.divide(false,signed,wide,t)
-And=>self.a.alu_rr(x64.ALU_AND,x64.Size.B64,RAX,RCX)
-Or=>self.a.alu_rr(x64.ALU_OR,x64.Size.B64,RAX,RCX)
-Xor=>self.a.alu_rr(x64.ALU_XOR,x64.Size.B64,RAX,RCX)
-Shl=>self.shift(true,signed,wide,t)
-Shr=>self.shift(false,signed,wide,t)
+Add=>self.arith(v,x64.ALU_ADD,true,true,x,y,t)
+Sub=>self.arith(v,x64.ALU_SUB,true,false,x,y,t)
+And=>self.arith(v,x64.ALU_AND,false,true,x,y,t)
+Or=>self.arith(v,x64.ALU_OR,false,true,x,y,t)
+Xor=>self.arith(v,x64.ALU_XOR,false,true,x,y,t)
+Mul=>self.multiply(v,x,y,t)
+Div=>self.divide(v,true,x,y,t)
+Rem=>self.divide(v,false,x,y,t)
+Shl=>self.shift(v,true,x,y,t)
+Shr=>self.shift(v,false,x,y,t)
 _=>{
-self.a.alu_rr(x64.ALU_CMP,x64.Size.B64,RAX,RCX)
-var c=x64.CC_AE
-match op{
-Eq=>c=x64.CC_E
-Ne=>c=x64.CC_NE
-Lt=>c=if signed{x64.CC_L}else{x64.CC_B}
-Le=>c=if signed{x64.CC_LE}else{x64.CC_BE}
-Gt=>c=if signed{x64.CC_G}else{x64.CC_A}
-_=>c=if signed{x64.CC_GE}else{x64.CC_AE}
-}
-self.a.setcc(c,RAX)
-self.a.movzx_rr(x64.Size.B8,RAX,RAX)
+let c=self.compare(op,x,y,signed)
+let w=self.dest(v)
+self.a.setcc(c,w)
+self.a.movzx_rr(x64.Size.B8,w,w)
+self.store(v,w)
 }
 }
-self.store(v,RAX)
 }
-fn add_check(mut self,wide:Bool,signed:Bool,t:types.IntTy){
+// add, sub, and, or, xor; constants go to the right of a commutative operation.
+fn arith(mut self,v:Int,alu:Int,checked:Bool,commutes:Bool,a:Int,b:Int,t:types.IntTy){
+var x=a
+var y=b
+if commutes and self.has_imm[x]and not self.has_imm[y]{
+x=b
+y=a
+}
+let signed=int_signed(t)
+let wide=types.int_bits(t)==64
+let w=self.dest(v)
+self.into(w,x)
+let yo=self.operand(y,RCX)
+self.alu(alu,w,yo)
+if checked{
+self.add_check(w,wide,signed,t)
+}
+self.store(v,w)
+}
+fn add_check(mut self,w:Int,wide:Bool,signed:Bool,t:types.IntTy){
 if wide{
 if signed{
 self.trap_if(x64.CC_O,"integer overflow")
@@ -1298,14 +1580,55 @@ self.trap_if(x64.CC_O,"integer overflow")
 self.trap_if(x64.CC_B,"integer overflow")
 }
 }else{
-self.check_range(t)
+self.check_range(w,t)
 }
 }
-fn divide(mut self,is_div:Bool,signed:Bool,wide:Bool,t:types.IntTy){
+fn multiply(mut self,v:Int,a:Int,b:Int,t:types.IntTy){
+let signed=int_signed(t)
+let wide=types.int_bits(t)==64
+if wide and not signed{
+self.into(RAX,a)
+self.into(RCX,b)
+self.a.unary(x64.UN_MUL,x64.Size.B64,RCX)
+self.trap_if(x64.CC_O,"integer overflow")
+self.store(v,RAX)
+}else{
+var x=a
+var y=b
+if self.has_imm[x]and not self.has_imm[y]{
+x=b
+y=a
+}
+let w=self.dest(v)
+if self.has_imm[y]and self.imm[y]>=-2147483648 and self.imm[y]<=2147483647{
+let xr=self.src(x,w)
+self.a.imul_rri(x64.Size.B64,w,xr,self.imm[y])
+}else{
+self.into(w,x)
+let yr=self.src(y,RCX)
+self.a.imul_rr(x64.Size.B64,w,yr)
+}
+if wide{
+self.trap_if(x64.CC_O,"integer overflow")
+}else{
+self.check_range(w,t)
+}
+self.store(v,w)
+}
+}
+fn divide(mut self,v:Int,is_div:Bool,x:Int,y:Int,t:types.IntTy){
+let signed=int_signed(t)
+let wide=types.int_bits(t)==64
+self.into(RAX,x)
+self.into(RCX,y)
+// A constant divisor needs no zero (or -1) test.
+let known=self.has_imm[y]and self.imm[y]!=0
+if not known{
 self.a.test_rr(x64.Size.B64,RCX,RCX)
 self.trap_if(x64.CC_E,"division by zero")
+}
 if signed{
-if wide{
+if wide and(not known or self.imm[y]==-1){
 // i64::MIN / -1 overflows (and faults in hardware).
 let good=self.a.new_label()
 self.a.alu_ri(x64.ALU_CMP,x64.Size.B64,RCX,-1)
@@ -1325,24 +1648,40 @@ if not is_div{
 self.a.mov_rr(x64.Size.B64,RAX,RDX)
 }
 if not wide and is_div{
-self.check_range(t)
+self.check_range(RAX,t)
 }
+self.store(v,RAX)
 }
-fn shift(mut self,left:Bool,signed:Bool,wide:Bool,t:types.IntTy){
+fn shift(mut self,v:Int,left:Bool,x:Int,y:Int,t:types.IntTy){
+let signed=int_signed(t)
 let bits=types.int_bits(t)
+let wide=bits==64
+let sh=if left{x64.SH_SHL}else if signed{x64.SH_SAR}else{x64.SH_SHR}
+// A constant amount in range needs no test and no rcx.
+let by=self.has_imm[y]and self.imm[y]>=0 and self.imm[y]<bits
+var w=RAX
+if by{
+w=self.dest(v)
+}
+self.into(w,x)
+if by{
+self.a.shift_ri(sh,x64.Size.B64,w,self.imm[y])
+}else{
+self.into(RCX,y)
 self.a.alu_ri(x64.ALU_CMP,x64.Size.B64,RCX,bits)
 self.trap_if(x64.CC_AE,"shift amount out of range")
-let sh=if left{x64.SH_SHL}else if signed{x64.SH_SAR}else{x64.SH_SHR}
-self.a.shift_cl(sh,x64.Size.B64,RAX)
+self.a.shift_cl(sh,x64.Size.B64,w)
+}
 if left and not wide{
 // Wrap to the type's width, as the interpreter does.
 let size=size_of_bits(bits)
 if signed{
-self.a.movsx_rr(size,RAX,RAX)
+self.a.movsx_rr(size,w,w)
 }else{
-self.a.movzx_rr(size,RAX,RAX)
+self.a.movzx_rr(size,w,w)
 }
 }
+self.store(v,w)
 }
 fn fbin(mut self,v:Int,op:sir.SBin,x:Int,y:Int){
 self.fload(0,x)
@@ -2866,7 +3205,7 @@ var a=x64.new_asm()
 let hl=runtime.new_helpers(mut a)
 let sy=sys.new_sys(mut a)
 let tk=tasks.new_tasks(mut a)
-var g=Gen{cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],blocks:Map.new(),epilogue:0,order:[],frame:0,use_rt:rt,rt:runtime.Runtime{print:0,trap:0,trap_code:0,alloc:0,free:0},h:hl,funcs:funcs,drops:[],pending_drops:[],thunks:[],pending_thunks:[],unit_variants:[],sy:sy,tk:tk,uses_sys:false,uses_tasks:false,imports:[],libs:libs,target:target,concat_base:0}
+var g=Gen{cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],blocks:Map.new(),order:[],frame:0,has_imm:[],imm:[],elided:[],cold:[],use_rt:rt,rt:runtime.Runtime{print:0,trap:0,trap_code:0,alloc:0,free:0},h:hl,funcs:funcs,drops:[],pending_drops:[],thunks:[],pending_thunks:[],unit_variants:[],sy:sy,tk:tk,uses_sys:false,uses_tasks:false,imports:[],libs:libs,target:target,concat_base:0}
 return g
 }
 pub const TARGET_LINUX=0
