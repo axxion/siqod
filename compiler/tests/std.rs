@@ -397,6 +397,16 @@ fn building_a_long_list_takes_linear_time() {
     // range of 100 000 values, finish at once (copying each time took minutes).
     let src = "fn main() {\n    var out: List[Int] = []\n    var i = 0\n    while i < 200000 {\n        out.push(i)\n        i += 1\n    }\n    print(\"{out.len()} {(1..=100000).sum()}\")\n}\n";
     let start = std::time::Instant::now();
-    assert_eq!(interp(src).unwrap(), "200000 5000050000\n");
+    // Without shadow counts, which keep every list alive and so force copies.
+    let out = driver::with_big_stack(move || {
+        let file = SourceFile::new("t.sq", src);
+        let mut diags = vec![];
+        let (prog, cx) = driver::build(&file, &mut diags, Options::default()).unwrap();
+        let mut it = Interp::new(&prog, &cx);
+        it.call(prog.main.unwrap(), vec![]).unwrap();
+        let out = it.out.borrow().clone();
+        out
+    });
+    assert_eq!(out, "200000 5000050000\n");
     assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
 }
