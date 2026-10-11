@@ -390,3 +390,13 @@ fn ranges_are_lists_natively() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(stdout(&out), RANGES_OUT);
 }
+
+#[test]
+fn building_a_long_list_takes_linear_time() {
+    // Appending hands the list over instead of copying it: 200 000 pushes, and a
+    // range of 100 000 values, finish at once (copying each time took minutes).
+    let src = "fn main() {\n    var out: List[Int] = []\n    var i = 0\n    while i < 200000 {\n        out.push(i)\n        i += 1\n    }\n    print(\"{out.len()} {(1..=100000).sum()}\")\n}\n";
+    let start = std::time::Instant::now();
+    assert_eq!(interp(src).unwrap(), "200000 5000050000\n");
+    assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
+}

@@ -7,6 +7,7 @@
 
 use std::cell::RefCell;
 use std::fmt::Write;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::sir::{BinOp, Const, Func, FuncId, Inst, Program, Term, UnOp, Value, ValueDef};
@@ -60,6 +61,10 @@ pub struct Interp<'p> {
     /// Tasks (`std.task`), created on first use; `task` is the one running this interpreter.
     sched: Option<std::sync::Arc<crate::sched::Sched>>,
     task: usize,
+    /// Per function (by address): mutating builtins whose receiver dies there.
+    kills: HashMap<usize, Rc<(Vec<u32>, Vec<u32>)>>,
+    /// The receiver taken out of its slot for the builtin about to run.
+    taken: Vec<(usize, Val)>,
 }
 
 /// Raw memory for `Ptr` in the interpreter: separate blocks with gaps
@@ -217,7 +222,7 @@ const MAX_DEPTH: u32 = 10_000;
 
 impl<'p> Interp<'p> {
     pub fn new(prog: &'p Program, cx: &'p TyCtx) -> Self {
-        Interp { prog, cx, depth: 0, fuel: u64::MAX, out: Rc::new(RefCell::new(String::new())), echo: false, rc: None, args: vec![], mem: Memory::default(), sched: None, task: 0 }
+        Interp { prog, cx, depth: 0, fuel: u64::MAX, out: Rc::new(RefCell::new(String::new())), echo: false, rc: None, args: vec![], mem: Memory::default(), sched: None, task: 0, kills: HashMap::new(), taken: vec![] }
     }
 
     pub fn call(&mut self, fid: FuncId, args: Vec<Val>) -> R<Val> {
@@ -236,6 +241,13 @@ impl<'p> Interp<'p> {
 
     fn run(&mut self, f: &'p Func, args: Vec<Val>) -> R<Val> {
         let mut vals: Vec<Val> = vec![Val::Unit; f.values.len()];
+        // Without shadow counts, a list updated in place must not be shared: an argument
+        // that nothing reads afterwards is handed over to the call instead of copied.
+        let kills = if self.rc.is_none() {
+            self.kills.entry(f as *const Func as usize).or_insert_with(|| Rc::new(f.dead_args())).clone()
+        } else {
+            Rc::new((vec![], vec![]))
+        };
         let mut block = f.entry();
         let mut incoming = args;
         loop {
@@ -252,23 +264,37 @@ impl<'p> Interp<'p> {
                 if self.rc.is_some() {
                     self.rc_before(f, inst, &vals);
                 }
+                if let Some(&mask) = kills.0.get(v.0 as usize)
+                    && mask != 0
+                    && matches!(inst, Inst::Builtin(..) | Inst::Call(..) | Inst::TupleGet(..) | Inst::Field(..))
+                {
+                    for (k, x) in inst.uses().iter().enumerate().take(32) {
+                        if mask >> k & 1 == 1 {
+                            self.taken.push((k, std::mem::replace(&mut vals[x.0 as usize], Val::Unit)));
+                        }
+                    }
+                }
                 let r = self.inst(f, inst, v, &vals)?;
                 if self.rc.is_some() {
                     self.rc_after(f, inst, v, &r, &vals);
                 }
                 vals[v.0 as usize] = r;
             }
+            let tmask = kills.1.get(block.0 as usize).copied().unwrap_or(0);
+            // Arguments of the jump that nothing reads afterwards move instead of being copied.
+            let pass = |args: &[Value], offset: usize, vals: &mut Vec<Val>| -> Vec<Val> {
+                args.iter().enumerate().map(|(k, x)| if offset + k < 32 && tmask >> (offset + k) & 1 == 1 { std::mem::replace(&mut vals[x.0 as usize], Val::Unit) } else { vals[x.0 as usize].clone() }).collect()
+            };
             let get = |x: &Value| vals[x.0 as usize].clone();
             match b.term.as_ref().expect("verified SIR") {
                 Term::Jump(t, a) => {
-                    incoming = a.iter().map(get).collect();
+                    incoming = pass(a, 0, &mut vals);
                     block = *t;
                 }
                 Term::Branch(c, t, ta, e, ea) => {
                     let Val::Bool(c) = get(c) else { return trap("branch on a non-boolean") };
-                    let (nb, args) = if c { (t, ta) } else { (e, ea) };
-                    incoming = args.iter().map(get).collect();
-                    block = *nb;
+                    incoming = if c { pass(ta, 1, &mut vals) } else { pass(ea, 1 + ta.len(), &mut vals) };
+                    block = if c { *t } else { *e };
                 }
                 Term::Switch(v, cases, d) => {
                     let Val::Int(k) = get(v) else { return trap("switch on a non-integer") };
@@ -588,7 +614,13 @@ impl<'p> Interp<'p> {
                 },
                 (op, v) => return trap(format!("cannot apply {op:?} to {v:?}")),
             },
-            Inst::Call(fid, args) => self.call(*fid, args.iter().map(get).collect())?,
+            Inst::Call(fid, args) => {
+                let mut av: Vec<Val> = args.iter().map(get).collect();
+                for (k, t) in self.taken.drain(..) {
+                    av[k] = t;
+                }
+                self.call(*fid, av)?
+            }
             Inst::CallIndirect(c, args) => {
                 let c = get(c);
                 self.call_closure(&c, args.iter().map(get).collect())?
@@ -597,13 +629,27 @@ impl<'p> Interp<'p> {
             Inst::Asm(_) => return trap("`asm` cannot run in the interpreter"),
             Inst::Builtin(name, args) => {
                 let arg_tys: Vec<TyId> = args.iter().map(|a| f.ty(*a)).collect();
-                self.builtin(name, args.iter().map(get).collect(), &arg_tys, ty)?
+                let mut av: Vec<Val> = args.iter().map(get).collect();
+                for (k, t) in self.taken.drain(..) {
+                    av[k] = t;
+                }
+                self.builtin(name, av, &arg_tys, ty)?
             }
             Inst::Tuple(xs) | Inst::Struct(_, xs) => Val::Agg(Rc::new(xs.iter().map(get).collect())),
-            Inst::TupleGet(v, i) | Inst::Field(v, i) => match get(v) {
-                Val::Agg(xs) => xs[*i as usize].clone(),
-                other => return trap(format!("field access on {other:?}")),
-            },
+            Inst::TupleGet(v, i) | Inst::Field(v, i) => {
+                // A dying aggregate gives its field away when nobody else holds it.
+                let agg = match self.taken.pop() {
+                    Some((_, t)) => t,
+                    None => get(v),
+                };
+                match agg {
+                    Val::Agg(xs) => match Rc::try_unwrap(xs) {
+                        Ok(mut fields) => fields.swap_remove(*i as usize),
+                        Err(xs) => xs[*i as usize].clone(),
+                    },
+                    other => return trap(format!("field access on {other:?}")),
+                }
+            }
             Inst::SetField(v, i, x) => match get(v) {
                 Val::Agg(mut xs) => {
                     if self.rc.is_some() {

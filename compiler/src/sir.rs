@@ -117,7 +117,7 @@ impl Term {
         }
     }
 
-    fn uses(&self) -> Vec<Value> {
+    pub fn uses(&self) -> Vec<Value> {
         match self {
             Term::Jump(_, a) => a.clone(),
             Term::Branch(c, _, a, _, b) => std::iter::once(*c).chain(a.iter().copied()).chain(b.iter().copied()).collect(),
@@ -175,6 +175,85 @@ pub struct Func {
 }
 
 impl Func {
+    /// For each value that is a call or builtin: a bit per argument (the first 32) that
+    /// nothing reads afterwards, so it can be handed over instead of copied. A `drop`
+    /// reads nothing: it only matters to the reference-count checks.
+    pub fn dead_args(&self) -> (Vec<u32>, Vec<u32>) {
+        let n = self.values.len();
+        let words = n.div_ceil(64);
+        let nb = self.blocks.len();
+        let set = |s: &mut [u64], v: Value| s[v.0 as usize / 64] |= 1 << (v.0 % 64);
+        let clear = |s: &mut [u64], v: Value| s[v.0 as usize / 64] &= !(1 << (v.0 % 64));
+        let has = |s: &[u64], v: Value| s[v.0 as usize / 64] >> (v.0 % 64) & 1 == 1;
+        let mut live_in = vec![vec![0u64; words]; nb];
+        // Liveness at the start of each block, to a fixed point.
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for b in (0..nb).rev() {
+                let block = &self.blocks[b];
+                let mut live = vec![0u64; words];
+                if let Some(t) = &block.term {
+                    for s in t.successors() {
+                        for (w, x) in live.iter_mut().zip(&live_in[s.0 as usize]) {
+                            *w |= x;
+                        }
+                    }
+                    t.uses().into_iter().for_each(|u| set(&mut live, u));
+                }
+                for &v in block.insts.iter().rev() {
+                    clear(&mut live, v);
+                    if let ValueDef::Inst(i) = &self.values[v.0 as usize].def {
+                        if !matches!(i, Inst::Drop(_)) {
+                        i.uses().into_iter().for_each(|u| set(&mut live, u));
+                    }
+                    }
+                }
+                block.params.iter().for_each(|&p| clear(&mut live, p));
+                if live != live_in[b] {
+                    live_in[b] = live;
+                    changed = true;
+                }
+            }
+        }
+        let mut kills = vec![0u32; n];
+        let mut term_kills = vec![0u32; nb];
+        for (bi, block) in self.blocks.iter().enumerate() {
+            let mut live = vec![0u64; words];
+            if let Some(t) = &block.term {
+                for s in t.successors() {
+                    for (w, x) in live.iter_mut().zip(&live_in[s.0 as usize]) {
+                        *w |= x;
+                    }
+                }
+                let uses = t.uses();
+                for (k, &u) in uses.iter().enumerate().take(32) {
+                    if !has(&live, u) && uses.iter().filter(|&&x| x == u).count() == 1 {
+                        term_kills[bi] |= 1 << k;
+                    }
+                }
+                uses.into_iter().for_each(|u| set(&mut live, u));
+            }
+            for &v in block.insts.iter().rev() {
+                if let ValueDef::Inst(i @ (Inst::Builtin(..) | Inst::Call(..) | Inst::TupleGet(..) | Inst::Field(..))) = &self.values[v.0 as usize].def {
+                    let args = i.uses();
+                    for (k, &a) in args.iter().enumerate().take(32) {
+                        if !has(&live, a) && args.iter().filter(|&&x| x == a).count() == 1 {
+                            kills[v.0 as usize] |= 1 << k;
+                        }
+                    }
+                }
+                clear(&mut live, v);
+                if let ValueDef::Inst(i) = &self.values[v.0 as usize].def {
+                    if !matches!(i, Inst::Drop(_)) {
+                        i.uses().into_iter().for_each(|u| set(&mut live, u));
+                    }
+                }
+            }
+        }
+        (kills, term_kills)
+    }
+
     pub fn new(name: String, params: Vec<TyId>, ret: TyId, mut_params: Vec<usize>) -> Func {
         let borrowed = vec![false; params.len()];
         let mut f = Func { name, params: params.clone(), ret, mut_params, borrowed, blocks: vec![], values: vec![] };
