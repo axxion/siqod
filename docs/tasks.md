@@ -91,7 +91,10 @@ Work proceeds top to bottom. A task is done when it is implemented, covered by t
 - [x] SH.5b Type inference in Siqod (`typeck`) for items without `match`, contracts and invariants, compared through `siq typeck FILE`
 - [x] SH.5c Exhaustiveness (`match`, refutable patterns), contracts and invariants (`consteval`), derive checks, so every item is compared
 - [x] SH.6 Effects, ownership and exhaustiveness in Siqod (exhaustiveness came with SH.5c)
-- [ ] SH.7 Lowering to SIR and the reference-count pass in Siqod, compared through `siq sir`
+- [ ] SH.7a Rust: `siq sir --lowered FILE` prints the program after `lower::lower` (before comptime and reference counting); Siqod: `sir.sq` (the IR types, a function builder, the printer) and the SSA construction of `lower.rs` (blocks, variables, sealing)
+- [ ] SH.7b Lowering of items and statements in Siqod: instances and the request queue, parameters, `let`/`var`/assignments, `if`, loops, `return`, contracts, defers; compared per function by name
+- [ ] SH.7c Lowering of expressions in Siqod: literals, operators, calls, methods and trait dispatch, struct and enum values, patterns and `match`, closures, `?`, strings, structural equality
+- [ ] SH.7d The reference-count pass (`rc.rs`) in Siqod, compared through `siq sir`
 - [ ] SH.8 The code generator, the encoder and the PE/ELF writers in Siqod; a compiler that compiles itself
 
 - [x] L.1 Import aliases scoped to the file that writes them (today an alias is visible package-wide and clashes with locals of other files)
