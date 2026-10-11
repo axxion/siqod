@@ -96,7 +96,11 @@ Work proceeds top to bottom. A task is done when it is implemented, covered by t
 - [x] SH.7c Lowering of expressions in Siqod: literals, operators, calls, methods and trait dispatch, struct and enum values, patterns and `match`, closures, `?`, strings, structural equality
 - [x] N.1 Native direct calls with more than six integer or eight float arguments: the rest go on the stack (functions used as closure values and calls of closure values still take registers only, and say so)
 - [x] SH.7d The reference-count pass (`rc.rs`) in Siqod, compared through `siq sir`
-- [ ] SH.8 The code generator, the encoder and the PE/ELF writers in Siqod; a compiler that compiles itself
+- [ ] SH.8a The x86-64 assembler in Siqod (`x64.rs`: labels, fixups, every instruction form the backend uses), compared byte for byte on a battery of instructions
+- [ ] SH.8b The code generator for plain functions in Siqod (`codegen.rs` without the runtime: arithmetic, calls, control flow, register allocation), compared per function through a code dump
+- [ ] SH.8c Runtime, heap and drop code in Siqod (`runtime.rs`, the heap parts of `codegen.rs`)
+- [ ] SH.8d Strings, lists, library builtins, tasks and system calls in Siqod (`codegen.rs`, `sys.rs`, `tasks.rs`)
+- [ ] SH.8e The PE and ELF writers in Siqod; the executable of any program is byte-identical to the Rust compiler's; the Siqod compiler compiles itself and the result compiles itself again to the same bytes
 
 - [x] L.1 Import aliases scoped to the file that writes them (today an alias is visible package-wide and clashes with locals of other files)
 - [x] L.2 A module may define functions named like prelude patterns (`some`, `none`) without shadowing the patterns in its own match arms
