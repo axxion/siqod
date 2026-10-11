@@ -475,3 +475,14 @@ fn comptime_mistakes_are_reported() {
     assert_eq!(build_codes("fn spin() -> Int {\n    loop {\n    }\n}\nprint(comptime spin())\n", 10_000), vec!["E0444"]);
     assert_eq!(build_codes("fn boom() -> Int {\n    panic(\"no\")\n}\nprint(comptime boom())\n", 1000), vec!["E0444"]);
 }
+
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[test]
+fn the_allocator_serves_small_and_large_blocks() {
+    // Small blocks from the size classes, large lists from their own mappings (growing by
+    // doubling frees the old ones), everything released at exit (leak check is on).
+    let src = "var xs: List[Int] = []\nfor i in 0..300000 {\n    xs.push(i)\n}\nvar words: List[Str] = []\nfor i in 0..20000 {\n    words.push(\"w{i % 97}\")\n}\nprint(\"{xs.sum()} {words.counts().len()} {xs.len()}\")\n";
+    let out = native(src);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(stdout(&out), "44999850000 97 300000\n");
+}

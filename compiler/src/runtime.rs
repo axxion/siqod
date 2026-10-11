@@ -56,8 +56,8 @@ pub const WINDOWS_IMPORTS: &[&str] = &[
     "ExitProcess",
     "GetStdHandle",
     "WriteFile",
-    "GetProcessHeap",
-    "HeapAlloc",
+    "VirtualAlloc",
+    "VirtualFree",
     "HeapFree",
     // Used by `sys`.
     "GetLastError",
@@ -88,9 +88,8 @@ pub const WINDOWS_IMPORTS: &[&str] = &[
 const EXIT_PROCESS: u32 = 0;
 const GET_STD_HANDLE: u32 = 1;
 const WRITE_FILE: u32 = 2;
-const GET_PROCESS_HEAP: u32 = 3;
-const HEAP_ALLOC: u32 = 4;
-const HEAP_FREE: u32 = 5;
+const VIRTUAL_ALLOC: u32 = 3;
+const VIRTUAL_FREE: u32 = 4;
 
 const STDOUT: i64 = -11;
 const STDERR: i64 = -12;
@@ -172,20 +171,90 @@ pub fn emit_windows(a: &mut Asm, main: Label, rt: Runtime, strings: &mut Strings
     a.call_m(Mem::Sym(EXIT_PROCESS));
     a.int3();
 
-    // alloc(rdi: size) -> rax: 16-byte aligned block, or trap.
+    // alloc(rdi: size) -> rax: a 16-byte aligned block, or trap. Small blocks come from
+    // size-class free lists carved out of `CHUNK`-byte allocations, as on Linux; each
+    // block has a 16-byte header (size class, or `LARGE` and the allocation size).
     a.align(16, 0xCC);
     a.bind(rt.alloc);
-    a.alu_ri(Alu::Sub, Size::B64, Reg::RSP, 40);
-    a.call_m(Mem::Sym(GET_PROCESS_HEAP));
-    a.mov_rr(Size::B64, Reg::RCX, Reg::RAX);
-    a.mov_ri(Reg::RDX, 0);
-    a.mov_rr(Size::B64, Reg::R8, Reg::RDI);
-    a.call_m(Mem::Sym(HEAP_ALLOC));
     let fail = a.new_label();
+    let large = a.new_label();
+    let found = a.new_label();
+    let class_loop = a.new_label();
+    let bump = a.new_label();
+    let have = a.new_label();
+    a.lea(Reg::RAX, Mem::base(Reg::RDI, 16)); // block size with header
+    a.mov_ri(Reg::RCX, 0);
+    a.mov_ri(Reg::RDX, 16);
+    a.bind(class_loop);
+    a.alu_rr(Alu::Cmp, Size::B64, Reg::RDX, Reg::RAX);
+    a.jcc(Cond::Ae, found);
+    a.shift_ri(Shift::Shl, Size::B64, Reg::RDX, 1);
+    a.alu_ri(Alu::Add, Size::B64, Reg::RCX, 1);
+    a.alu_ri(Alu::Cmp, Size::B64, Reg::RCX, data::CLASSES as i32);
+    a.jcc(Cond::B, class_loop);
+    a.jmp(large);
+    // Small block of class rcx and size rdx: pop the free list, or bump-allocate.
+    a.bind(found);
+    a.lea(Reg::R8, Mem::data(data::FREE_LISTS));
+    a.load(Size::B64, Reg::RAX, Mem::indexed(Reg::R8, Reg::RCX, 8, 0));
+    a.test_rr(Size::B64, Reg::RAX, Reg::RAX);
+    a.jcc(Cond::E, bump);
+    a.load(Size::B64, Reg::R9, Mem::base(Reg::RAX, 8));
+    a.store(Size::B64, Mem::indexed(Reg::R8, Reg::RCX, 8, 0), Reg::R9);
+    a.jmp(have);
+    a.bind(bump);
+    let refill = a.new_label();
+    a.load(Size::B64, Reg::RAX, Mem::data(data::CHUNK_PTR));
+    a.lea(Reg::R10, Mem::indexed(Reg::RAX, Reg::RDX, 1, 0));
+    a.load(Size::B64, Reg::R9, Mem::data(data::CHUNK_END));
+    a.test_rr(Size::B64, Reg::RAX, Reg::RAX);
+    a.jcc(Cond::E, refill);
+    a.alu_rr(Alu::Cmp, Size::B64, Reg::R10, Reg::R9);
+    a.jcc(Cond::A, refill);
+    a.store(Size::B64, Mem::data(data::CHUNK_PTR), Reg::R10);
+    a.jmp(have);
+    a.bind(refill);
+    // The rest of the old chunk is abandoned; small blocks never span chunks.
+    a.alu_ri(Alu::Sub, Size::B64, Reg::RSP, 56);
+    a.store(Size::B64, Mem::base(Reg::RSP, 32), Reg::RCX);
+    a.store(Size::B64, Mem::base(Reg::RSP, 40), Reg::RDX);
+    a.mov_ri(Reg::RCX, 0);
+    a.mov_ri(Reg::RDX, CHUNK);
+    a.mov_ri(Reg::R8, 0x3000); // MEM_COMMIT | MEM_RESERVE
+    a.mov_ri(Reg::R9, 4); // PAGE_READWRITE
+    a.call_m(Mem::Sym(VIRTUAL_ALLOC));
+    a.load(Size::B64, Reg::RCX, Mem::base(Reg::RSP, 32));
+    a.load(Size::B64, Reg::RDX, Mem::base(Reg::RSP, 40));
+    a.alu_ri(Alu::Add, Size::B64, Reg::RSP, 56);
     a.test_rr(Size::B64, Reg::RAX, Reg::RAX);
     a.jcc(Cond::E, fail);
+    a.store(Size::B64, Mem::data(data::CHUNK_PTR), Reg::RAX);
+    a.mov_ri(Reg::R9, CHUNK);
+    a.alu_rr(Alu::Add, Size::B64, Reg::R9, Reg::RAX);
+    a.store(Size::B64, Mem::data(data::CHUNK_END), Reg::R9);
+    a.jmp(bump);
+    a.bind(have);
+    a.store(Size::B64, Mem::base(Reg::RAX, 0), Reg::RCX);
     bump_live(a, 1);
-    a.alu_ri(Alu::Add, Size::B64, Reg::RSP, 40);
+    a.lea(Reg::RAX, Mem::base(Reg::RAX, 16));
+    a.ret();
+    // Large block: its own allocation, the size kept in the header.
+    a.bind(large);
+    a.alu_ri(Alu::Sub, Size::B64, Reg::RSP, 56);
+    a.store(Size::B64, Mem::base(Reg::RSP, 32), Reg::RAX);
+    a.mov_ri(Reg::RCX, 0);
+    a.mov_rr(Size::B64, Reg::RDX, Reg::RAX);
+    a.mov_ri(Reg::R8, 0x3000);
+    a.mov_ri(Reg::R9, 4);
+    a.call_m(Mem::Sym(VIRTUAL_ALLOC));
+    a.load(Size::B64, Reg::RDX, Mem::base(Reg::RSP, 32));
+    a.alu_ri(Alu::Add, Size::B64, Reg::RSP, 56);
+    a.test_rr(Size::B64, Reg::RAX, Reg::RAX);
+    a.jcc(Cond::E, fail);
+    a.store_imm(Size::B64, Mem::base(Reg::RAX, 0), LARGE as i32);
+    a.store(Size::B64, Mem::base(Reg::RAX, 8), Reg::RDX);
+    bump_live(a, 1);
+    a.lea(Reg::RAX, Mem::base(Reg::RAX, 16));
     a.ret();
     a.bind(fail);
     a.lea(Reg::RDI, Mem::Label(oom));
@@ -194,14 +263,25 @@ pub fn emit_windows(a: &mut Asm, main: Label, rt: Runtime, strings: &mut Strings
     // free(rdi: block)
     a.align(16, 0xCC);
     a.bind(rt.free);
+    let free_large = a.new_label();
+    a.lea(Reg::RAX, Mem::base(Reg::RDI, -16));
+    a.load(Size::B64, Reg::RCX, Mem::base(Reg::RAX, 0));
+    a.alu_ri(Alu::Cmp, Size::B64, Reg::RCX, LARGE as i32);
+    a.jcc(Cond::E, free_large);
+    a.lea(Reg::R8, Mem::data(data::FREE_LISTS));
+    a.load(Size::B64, Reg::R9, Mem::indexed(Reg::R8, Reg::RCX, 8, 0));
+    a.store(Size::B64, Mem::base(Reg::RAX, 8), Reg::R9);
+    a.store(Size::B64, Mem::indexed(Reg::R8, Reg::RCX, 8, 0), Reg::RAX);
+    bump_live(a, -1);
+    a.ret();
+    a.bind(free_large);
     a.alu_ri(Alu::Sub, Size::B64, Reg::RSP, 40);
-    a.call_m(Mem::Sym(GET_PROCESS_HEAP));
     a.mov_rr(Size::B64, Reg::RCX, Reg::RAX);
     a.mov_ri(Reg::RDX, 0);
-    a.mov_rr(Size::B64, Reg::R8, Reg::RDI);
-    a.call_m(Mem::Sym(HEAP_FREE));
-    bump_live(a, -1);
+    a.mov_ri(Reg::R8, 0x8000); // MEM_RELEASE
+    a.call_m(Mem::Sym(VIRTUAL_FREE));
     a.alu_ri(Alu::Add, Size::B64, Reg::RSP, 40);
+    bump_live(a, -1);
     a.ret();
     entry
 }
