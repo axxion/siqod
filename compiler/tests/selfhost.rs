@@ -109,3 +109,55 @@ fn the_lexer_in_siqod_matches_the_lexer_in_rust() {
     assert!(checked > 50);
     let _ = std::fs::remove_dir_all(&scratch);
 }
+
+/// The syntax tree the Rust parser builds, as `siq parse` prints it, or `None` on syntax errors.
+fn rust_tree(text: &str) -> Option<String> {
+    let file = siqod::source::SourceFile::new("t.sq", text);
+    let mut diags = vec![];
+    let module = siqod::parser::parse(&file, &mut diags);
+    if siqod::diag::has_errors(&diags) {
+        return None;
+    }
+    Some(format!("{module:#?}"))
+}
+
+#[test]
+fn the_parser_in_siqod_builds_the_same_tree_as_the_parser_in_rust() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let exe = build();
+    let mut files = vec![];
+    sources(&root.join("compiler/std"), &mut files);
+    sources(&root.join("examples"), &mut files);
+    sources(&root.join("bench"), &mut files);
+    sources(&root.join("selfhost"), &mut files);
+    let scratch = std::env::temp_dir().join(format!("siqod-parsecmp-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let mut rng = Rng(0x1234_5678_9ABC_DEF1);
+    let (mut same, mut broken) = (0, 0);
+    for (n, path) in files.iter().enumerate() {
+        let text = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+        let mut cases = vec![text.clone()];
+        // Broken copies: when the Rust parser still accepts one, the trees must agree; when it
+        // rejects it, the Siqod parser must finish without crashing.
+        if n % 3 == 0 {
+            cases.extend((0..3).map(|_| mutate(&text, &mut rng)));
+        }
+        for (k, case) in cases.iter().enumerate() {
+            let input = scratch.join("input.sq");
+            std::fs::write(&input, case).unwrap();
+            let out = std::process::Command::new(&exe).arg("parse").arg(&input).output().unwrap();
+            assert!(out.status.success(), "{} case {k}: the Siqod parser crashed", path.display());
+            let got = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+            match rust_tree(case) {
+                Some(want) => {
+                    assert!(got.trim_end() == want.trim_end(), "{} case {k}: the trees differ", path.display());
+                    same += 1;
+                }
+                None => broken += 1,
+            }
+        }
+    }
+    assert!(same > 100, "{same} trees compared");
+    assert!(broken > 5, "{broken} rejected inputs");
+    let _ = std::fs::remove_dir_all(&scratch);
+}

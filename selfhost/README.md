@@ -5,9 +5,9 @@ on every source file of the repository, and on broken copies of them, the two mu
 
 | Part | Status |
 |---|---|
-| `lexer.sq` | Done. Prints what `siq lex` prints for the Rust lexer; `compiler/tests/selfhost.rs` compares them. |
-| parser | Next: the same syntax tree as `compiler/src/parser.rs`. |
+| `src/lexer.sq` | Done. Prints what `siq lex` prints for the Rust lexer. |
+| `src/tree.sq`, `src/parser.sq` | Done for valid programs: the same syntax tree as `compiler/src/parser.rs`, printed like `siq parse`. Error recovery and diagnostics are not reproduced. |
 | formatter | After the parser. |
 | resolver, type checker, SIR lowering, code generation | Later, in that order. |
 
-Run it: `siq run selfhost/lexer.sq -- FILE`.
+Run it from this directory: `siq run -- lex FILE` or `siq run -- parse FILE`. `compiler/tests/selfhost.rs` compares both parts with the Rust ones on every source file of the repository and on broken copies.
