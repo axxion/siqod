@@ -381,3 +381,22 @@ fn arithmetic_traps_keep_their_messages() {
         assert_eq!((code, out.as_str(), err.trim()), (101, "", format!("error: {msg}").as_str()), "{name}");
     }
 }
+
+#[test]
+fn inline_list_and_reference_count_paths() {
+    let out = same("list-inline-paths", include_str!("lib/list_inline_paths.sq"));
+    assert_eq!(out, "10 11 12 0 100 200 81 7
+1 1 3 9 3
+8 static changed w1 static
+5 6 1 3 42 9
+36 14
+");
+}
+
+#[test]
+fn inline_set_out_of_range_traps() {
+    let (code, _, err) = run("set-oob", "fn f(xs: List[Int], i: Int) -> List[Int] {\n    var ys = xs\n    ys.set(i, 1)\n    ys\n}\npub fn main() {\n    let _x = f([1, 2, 3], 3)\n}\n");
+    assert_eq!((code, err.trim()), (101, "error: index out of bounds"));
+    let (code, _, err) = run("set-neg", "fn f(xs: List[Int], i: Int) -> List[Int] {\n    var ys = xs\n    ys.set(i, 1)\n    ys\n}\npub fn main() {\n    let _x = f([1, 2, 3], -1)\n}\n");
+    assert_eq!((code, err.trim()), (101, "error: index out of bounds"));
+}

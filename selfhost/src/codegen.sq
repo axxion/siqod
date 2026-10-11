@@ -47,6 +47,13 @@ LocXmm(Int)
 // Spill slot index (8 bytes each, below the saved registers).
 LocStack(Int)
 }
+// A path that runs rarely and so sits after the function's code: a trap with a message (one per
+// message), or a call of a target with arguments and extra arguments, the result (or -1) stored
+// to a value, and a jump back.
+enum Cold{
+CoTrap(Str)
+CoCall(Int,List[Int],List[RtArg],Int,Int)
+}
 // A source operand of a two-address instruction.
 enum Opd{
 OpR(Int)
@@ -872,12 +879,12 @@ saved:List[Int]
 blocks:Map[Int,Int]
 order:List[Int]
 frame:Int
-// Integer constants (see `analyze`), values that need no code, and the trap stubs emitted after the
-// function: (label, message), one per message.
+// Integer constants (see `analyze`), values that need no code, and the out-of-line paths emitted
+// after the function.
 has_imm:List[Bool]
 imm:List[Int]
 elided:List[Bool]
-cold:List[(Int,Str)]
+cold:List[(Int,Cold)]
 // With the runtime: its entry points and helpers, and the code shared between functions.
 use_rt:Bool
 rt:runtime.Runtime
@@ -1019,7 +1026,16 @@ let cold=self.cold
 self.cold=[]
 for k in cold{
 self.a.bind(k.0)
-self.trap(k.1)
+match k.1{
+CoTrap(msg)=>self.trap(msg)
+CoCall(target,args,extra,result,back)=>{
+self.call_rt_then(target,args,extra)
+if result>=0{
+self.store(result,RAX)
+}
+self.a.jmp(back)
+}
+}
 }
 }
 fn epilogue(mut self){
@@ -1176,13 +1192,18 @@ self.a.ud2()
 fn trap_if(mut self,c:Int,msg:Str){
 var l=-1
 for k in self.cold{
-if k.1==msg{
+match k.1{
+CoTrap(m)=>{
+if m==msg{
 l=k.0
+}
+}
+CoCall(_,_,_,_,_)=>{}
 }
 }
 if l<0{
 l=self.a.new_label()
-self.cold.push((l,msg))
+self.cold.push((l,Cold.CoTrap(msg)))
 }
 self.a.jcc(c,l)
 }
@@ -2148,15 +2169,24 @@ IBuiltin(n,args)=>self.builtin(v,n,args)
 ICallExtern(n,args)=>self.call_foreign(v,n,args)
 IDup(x)=>{
 if self.is_heap(self.f.ty(x)){
-self.load(RAX,x)
-runtime.emit_dup(mut self.a,RAX)
+let r=self.src(x,RAX)
+self.dup_inline(r)
 }
 }
 IDrop(x)=>{
 let xt=self.f.ty(x)
 if self.is_heap(xt){
+// One reference less when others remain; the last one (or an immortal object) goes through
+// the drop function.
 let l=self.drop_label(xt)
-self.call_rt(l,[x])
+let r=self.src(x,RAX)
+let slow=self.a.new_label()
+let back=self.a.new_label()
+self.cold.push((slow,Cold.CoCall(l,[x],[],-1,back)))
+self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(r,0),1)
+self.a.jcc(x64.CC_LE,slow)
+self.a.alu_mi(x64.ALU_SUB,B64,x64.mem_base(r,0),1)
+self.a.bind(back)
 }
 }
 _=>{}
@@ -2379,6 +2409,14 @@ TFloat(_)=>1
 _=>0
 }
 }
+// One more reference to the object `r` points to (immortal objects keep their negative count).
+fn dup_inline(mut self,r:Int){
+let skip=self.a.new_label()
+self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(r,0),0)
+self.a.jcc(x64.CC_L,skip)
+self.a.alu_mi(x64.ALU_ADD,B64,x64.mem_base(r,0),1)
+self.a.bind(skip)
+}
 // A library operation of the native backend.
 fn builtin(mut self,v:Int,name:Str,args:List[Int]){
 let h=self.h
@@ -2412,9 +2450,10 @@ self.a.store(B64,x64.mem_base(RAX,16),RCX)
 self.store(v,RAX)
 }
 "len"|"List.len"=>{
-self.load(RCX,args[0])
-self.a.load(B64,RAX,x64.mem_base(RCX,8))
-self.store(v,RAX)
+let lr=self.src(args[0],RCX)
+let w=self.dest(v)
+self.a.load(B64,w,x64.mem_base(lr,8))
+self.store(v,w)
 }
 "List.is_empty"=>{
 self.load(RCX,args[0])
@@ -2449,20 +2488,42 @@ self.a.bind(done)
 self.store(v,RAX)
 }
 "index"=>{
-self.load(RCX,args[0])
-self.load(RAX,args[1])
-self.a.alu_rm(x64.ALU_CMP,B64,RAX,x64.mem_base(RCX,8))
+let lr=self.src(args[0],RCX)
+let ir=self.src(args[1],RAX)
+self.a.alu_rm(x64.ALU_CMP,B64,ir,x64.mem_base(lr,8))
 self.trap_if(x64.CC_AE,"index out of bounds")
-self.a.load(B64,RAX,x64.mem_indexed(RCX,RAX,8,24))
+let w=self.dest(v)
+self.a.load(B64,w,x64.mem_indexed(lr,ir,8,24))
 if self.is_heap(self.f.ty(v)){
-runtime.emit_dup(mut self.a,RAX)
+self.dup_inline(w)
 }
-self.store(v,RAX)
+self.store(v,w)
 }
 "List.push"=>{
 let heap=if self.elem_heap(args[0]){1}else{0}
+if self.is_float(args[1]){
 self.call_rt_imm(h.list_push,slice(args,0,2),heap)
 self.store(v,RAX)
+}else{
+// In place when the list is unique and has room; the helper grows or copies.
+let lr=self.src(args[0],RAX)
+let er=self.src(args[1],RDX)
+let slow=self.a.new_label()
+let back=self.a.new_label()
+self.cold.push((slow,Cold.CoCall(h.list_push,[args[0],args[1]],[RtArg.RtImm(heap)],v,back)))
+self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(lr,0),1)
+self.a.jcc(x64.CC_NE,slow)
+self.a.load(B64,RCX,x64.mem_base(lr,8))
+self.a.alu_rm(x64.ALU_CMP,B64,RCX,x64.mem_base(lr,16))
+self.a.jcc(x64.CC_AE,slow)
+if heap==1{
+self.dup_inline(er)
+}
+self.a.store(B64,x64.mem_indexed(lr,RCX,8,24),er)
+self.a.alu_mi(x64.ALU_ADD,B64,x64.mem_base(lr,8),1)
+self.store(v,lr)
+self.a.bind(back)
+}
 }
 "List.insert"=>{
 let heap=if self.elem_heap(args[0]){1}else{0}
@@ -2481,8 +2542,25 @@ var drop:Opt[Int]=none
 if self.is_heap(elem){
 drop=some(self.drop_label(elem))
 }
+if not drop.is_some()and not self.is_float(args[2]){
+// A scalar element of a unique list, in range: store it in place.
+let lr=self.src(args[0],RAX)
+let ir=self.src(args[1],RCX)
+let er=self.src(args[2],RDX)
+let slow=self.a.new_label()
+let back=self.a.new_label()
+self.cold.push((slow,Cold.CoCall(h.set,slice(args,0,3),[RtArg.RtImm(0),RtArg.RtFn(none)],v,back)))
+self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(lr,0),1)
+self.a.jcc(x64.CC_NE,slow)
+self.a.alu_rm(x64.ALU_CMP,B64,ir,x64.mem_base(lr,8))
+self.a.jcc(x64.CC_AE,slow)
+self.a.store(B64,x64.mem_indexed(lr,ir,8,24),er)
+self.store(v,lr)
+self.a.bind(back)
+}else{
 self.call_rt_then(h.set,slice(args,0,3),[RtArg.RtImm(if drop.is_some(){1}else{0}),RtArg.RtFn(drop)])
 self.store(v,RAX)
+}
 }
 "concat"=>{
 let n=args.len()

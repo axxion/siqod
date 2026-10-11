@@ -580,8 +580,16 @@ struct FnGen<'a> {
     /// The integer constant a value holds, and values that need no code (see `analyze`).
     imm: Vec<Option<i64>>,
     elided: Vec<bool>,
-    /// Trap stubs emitted after the function: (label, message), one per message.
-    cold: Vec<(Label, String)>,
+    /// Out-of-line paths emitted after the function.
+    cold: Vec<(Label, Cold)>,
+}
+
+/// A path that runs rarely and so sits after the function's code.
+enum Cold {
+    /// A trap with a message (one per message).
+    Trap(String),
+    /// Call `target` with `args` and `extra`, store the result, and go back.
+    Call { target: Label, args: Vec<Value>, extra: Vec<RtArg>, result: Option<Value>, back: Label },
 }
 
 /// A source operand of a two-address instruction.
@@ -683,9 +691,18 @@ impl<'a> FnGen<'a> {
             self.block(b, next);
         }
         // Out-of-line failure paths.
-        for (l, msg) in std::mem::take(&mut self.cold) {
+        for (l, c) in std::mem::take(&mut self.cold) {
             self.a.bind(l);
-            self.trap(&msg);
+            match c {
+                Cold::Trap(msg) => self.trap(&msg),
+                Cold::Call { target, args, extra, result, back } => {
+                    self.call_rt_then(target, &args, &extra);
+                    if let Some(v) = result {
+                        self.store(v, Reg::RAX);
+                    }
+                    self.a.jmp(back);
+                }
+            }
         }
     }
 
@@ -832,12 +849,12 @@ impl<'a> FnGen<'a> {
 
     /// Jump to an out-of-line trap (after the function's code) when `c` holds.
     fn trap_if(&mut self, c: Cond, msg: &str) {
-        let known = self.cold.iter().find(|(_, m)| m == msg).map(|(l, _)| *l);
+        let known = self.cold.iter().find(|(_, k)| matches!(k, Cold::Trap(m) if m == msg)).map(|(l, _)| *l);
         let l = match known {
             Some(l) => l,
             None => {
                 let l = self.a.new_label();
-                self.cold.push((l, msg.to_string()));
+                self.cold.push((l, Cold::Trap(msg.to_string())));
                 l
             }
         };
@@ -1490,6 +1507,7 @@ fn inst_kind(i: &Inst, f: &Func, cx: &TyCtx) -> Kind {
 }
 
 /// Trailing runtime-call arguments that are not SIR values.
+#[derive(Clone, Copy)]
 enum RtArg {
     Imm(i64),
     /// A function address, or null.
@@ -2312,15 +2330,23 @@ impl<'a> FnGen<'a> {
             }
             Inst::Dup(x) => {
                 if self.is_heap(self.f.ty(x)) {
-                    self.load(Reg::RAX, x);
-                    crate::runtime::emit_dup(self.a, Reg::RAX);
+                    let r = self.src(x, Reg::RAX);
+                    self.dup_inline(r);
                 }
             }
             Inst::Drop(x) => {
                 let xt = self.f.ty(x);
                 if self.is_heap(xt) {
+                    // One reference less when others remain; the last one (or an immortal object) goes
+                    // through the drop function.
                     let l = self.heap.drop_label(self.a, xt);
-                    self.call_rt(l, &[x], None);
+                    let r = self.src(x, Reg::RAX);
+                    let (slow, back) = (self.a.new_label(), self.a.new_label());
+                    self.cold.push((slow, Cold::Call { target: l, args: vec![x], extra: vec![], result: None, back }));
+                    self.a.alu_mi(Alu::Cmp, Size::B64, Mem::base(r, 0), 1);
+                    self.a.jcc(Cond::Le, slow);
+                    self.a.alu_mi(Alu::Sub, Size::B64, Mem::base(r, 0), 1);
+                    self.a.bind(back);
                 }
             }
             Inst::Builtin(name, args) => self.builtin(v, &name, &args),
@@ -2390,6 +2416,15 @@ impl<'a> FnGen<'a> {
         self.store(v, Reg::RAX);
     }
 
+    /// One more reference to the object `r` points to (immortal objects keep their negative count).
+    fn dup_inline(&mut self, r: Reg) {
+        let skip = self.a.new_label();
+        self.a.alu_mi(Alu::Cmp, Size::B64, Mem::base(r, 0), 0);
+        self.a.jcc(Cond::L, skip);
+        self.a.alu_mi(Alu::Add, Size::B64, Mem::base(r, 0), 1);
+        self.a.bind(skip);
+    }
+
     fn builtin(&mut self, v: Value, name: &str, args: &[Value]) {
         let h = self.heap.helpers;
         match name {
@@ -2423,9 +2458,10 @@ impl<'a> FnGen<'a> {
                 self.store(v, Reg::RAX);
             }
             "len" | "List.len" => {
-                self.load(Reg::RCX, args[0]);
-                self.a.load(Size::B64, Reg::RAX, Mem::base(Reg::RCX, 8));
-                self.store(v, Reg::RAX);
+                let lr = self.src(args[0], Reg::RCX);
+                let w = self.dest(v);
+                self.a.load(Size::B64, w, Mem::base(lr, 8));
+                self.store(v, w);
             }
             "List.is_empty" => {
                 self.load(Reg::RCX, args[0]);
@@ -2458,15 +2494,36 @@ impl<'a> FnGen<'a> {
                 self.store(v, Reg::RAX);
             }
             "index" => {
-                self.load(Reg::RCX, args[0]);
-                self.load(Reg::RAX, args[1]);
-                self.a.alu_rm(Alu::Cmp, Size::B64, Reg::RAX, Mem::base(Reg::RCX, 8));
+                let lr = self.src(args[0], Reg::RCX);
+                let ir = self.src(args[1], Reg::RAX);
+                self.a.alu_rm(Alu::Cmp, Size::B64, ir, Mem::base(lr, 8));
                 self.trap_if(Cond::Ae, "index out of bounds");
-                self.a.load(Size::B64, Reg::RAX, Mem::indexed(Reg::RCX, Reg::RAX, 8, 24));
+                let w = self.dest(v);
+                self.a.load(Size::B64, w, Mem::indexed(lr, ir, 8, 24));
                 if self.is_heap(self.f.ty(v)) {
-                    crate::runtime::emit_dup(self.a, Reg::RAX);
+                    self.dup_inline(w);
                 }
-                self.store(v, Reg::RAX);
+                self.store(v, w);
+            }
+            "List.push" if self.class(args[1]) != Class::Float => {
+                // In place when the list is unique and has room; the helper grows or copies.
+                let heap = self.elem_heap(args[0]);
+                let lr = self.src(args[0], Reg::RAX);
+                let er = self.src(args[1], Reg::RDX);
+                let (slow, back) = (self.a.new_label(), self.a.new_label());
+                self.cold.push((slow, Cold::Call { target: h.list_push, args: vec![args[0], args[1]], extra: vec![RtArg::Imm(heap as i64)], result: Some(v), back }));
+                self.a.alu_mi(Alu::Cmp, Size::B64, Mem::base(lr, 0), 1);
+                self.a.jcc(Cond::Ne, slow);
+                self.a.load(Size::B64, Reg::RCX, Mem::base(lr, 8));
+                self.a.alu_rm(Alu::Cmp, Size::B64, Reg::RCX, Mem::base(lr, 16));
+                self.a.jcc(Cond::Ae, slow);
+                if heap {
+                    self.dup_inline(er);
+                }
+                self.a.store(Size::B64, Mem::indexed(lr, Reg::RCX, 8, 24), er);
+                self.a.alu_mi(Alu::Add, Size::B64, Mem::base(lr, 8), 1);
+                self.store(v, lr);
+                self.a.bind(back);
             }
             "List.push" => {
                 let heap = self.elem_heap(args[0]);
@@ -2487,8 +2544,24 @@ impl<'a> FnGen<'a> {
                 // The element drop function follows the heap flag.
                 let elem = self.elem_ty(args[0]);
                 let drop = if self.is_heap(elem) { Some(self.heap.drop_label(self.a, elem)) } else { None };
-                self.call_rt_then(h.set, &args[..3], &[RtArg::Imm(drop.is_some() as i64), RtArg::Fn(drop)]);
-                self.store(v, Reg::RAX);
+                if drop.is_none() && self.class(args[2]) != Class::Float {
+                    // A scalar element of a unique list, in range: store it in place.
+                    let lr = self.src(args[0], Reg::RAX);
+                    let ir = self.src(args[1], Reg::RCX);
+                    let er = self.src(args[2], Reg::RDX);
+                    let (slow, back) = (self.a.new_label(), self.a.new_label());
+                    self.cold.push((slow, Cold::Call { target: h.set, args: args[..3].to_vec(), extra: vec![RtArg::Imm(0), RtArg::Fn(None)], result: Some(v), back }));
+                    self.a.alu_mi(Alu::Cmp, Size::B64, Mem::base(lr, 0), 1);
+                    self.a.jcc(Cond::Ne, slow);
+                    self.a.alu_rm(Alu::Cmp, Size::B64, ir, Mem::base(lr, 8));
+                    self.a.jcc(Cond::Ae, slow);
+                    self.a.store(Size::B64, Mem::indexed(lr, ir, 8, 24), er);
+                    self.store(v, lr);
+                    self.a.bind(back);
+                } else {
+                    self.call_rt_then(h.set, &args[..3], &[RtArg::Imm(drop.is_some() as i64), RtArg::Fn(drop)]);
+                    self.store(v, Reg::RAX);
+                }
             }
             "concat" => {
                 let n = args.len() as u32;

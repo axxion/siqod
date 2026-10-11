@@ -404,6 +404,17 @@ impl Asm {
         }
     }
 
+    /// `[m] op= v`.
+    pub fn alu_mi(&mut self, op: Alu, size: Size, m: Mem, v: i32) {
+        if let Ok(v8) = i8::try_from(v) {
+            self.emit(None, size == Size::B16, size == Size::B64, &[0x83], op as u8, RmOperand::Mem(m), false, 1);
+            self.byte(v8 as u8);
+        } else {
+            self.emit(None, size == Size::B16, size == Size::B64, &[0x81], op as u8, RmOperand::Mem(m), false, 4);
+            self.imm32(v);
+        }
+    }
+
     /// `dst op= [m]`.
     pub fn alu_rm(&mut self, op: Alu, size: Size, dst: Reg, m: Mem) {
         let opc = (op as u8) * 8 + 3;
@@ -685,6 +696,9 @@ mod tests {
         check(|a| a.alu_ri(Alu::Sub, Size::B64, Reg::RSP, 8), "48 83 EC 08");
         check(|a| a.alu_ri(Alu::Sub, Size::B64, Reg::RSP, 0x100), "48 81 EC 00 01 00 00");
         check(|a| a.alu_rm(Alu::Add, Size::B64, Reg::RAX, Mem::base(Reg::RBP, -16)), "48 03 45 F0");
+        check(|a| a.alu_mi(Alu::Cmp, Size::B64, Mem::base(Reg::RBX, 0), 1), "48 83 3B 01");
+        check(|a| a.alu_mi(Alu::Sub, Size::B64, Mem::base(Reg::RAX, 8), 1), "48 83 68 08 01");
+        check(|a| a.alu_mi(Alu::Add, Size::B64, Mem::base(Reg::R12, 16), 1000), "49 81 44 24 10 E8 03 00 00");
         check(|a| a.test_rr(Size::B64, Reg::RAX, Reg::RAX), "48 85 C0");
         check(|a| a.imul_rr(Size::B64, Reg::RAX, Reg::RCX), "48 0F AF C1");
         check(|a| a.imul_rri(Size::B64, Reg::RAX, Reg::RCX, 10), "48 6B C1 0A");
