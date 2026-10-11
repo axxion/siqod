@@ -220,16 +220,7 @@ impl<'a> Checker<'a> {
                 }
                 StmtKind::Assign { op, place, value } => {
                     self.expr(value);
-                    match (&place.kind, op) {
-                        // Plain assignment re-initializes a moved local.
-                        (ExprKind::Ident(_), AssignOp::Set) => {
-                            if let Some(l) = self.local(place.span) {
-                                self.moved.remove(&l);
-                                self.reported.remove(&l);
-                            }
-                        }
-                        _ => self.expr(place),
-                    }
+                    self.assign_target(place, *op);
                 }
                 StmtKind::Defer(e) | StmtKind::Expr(e) => self.expr(e),
                 StmtKind::Assert { cond, msg } => {
@@ -239,6 +230,20 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
+        }
+    }
+
+    /// The target of an assignment: plain assignment re-initializes a moved local, also inside `(a, b) = ...`.
+    fn assign_target(&mut self, place: &Expr, op: AssignOp) {
+        match (&place.kind, op) {
+            (ExprKind::Ident(_), AssignOp::Set) => {
+                if let Some(l) = self.local(place.span) {
+                    self.moved.remove(&l);
+                    self.reported.remove(&l);
+                }
+            }
+            (ExprKind::Tuple(es), AssignOp::Set) => es.iter().for_each(|e| self.assign_target(e, op)),
+            _ => self.expr(place),
         }
     }
 

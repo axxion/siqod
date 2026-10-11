@@ -58,6 +58,7 @@ Unused bindings warn; prefix them with `_` (`let _unused = f()`).
 - Floats print in the shortest form that reads back exactly: `0.1`, `1.0`, `1e16`, `1.5e-5`.
 - Strings interpolate with braces: `"total: {a + b}"`. Write `\{` for a literal brace. Strings inside braces need no escaping: `"{xs.join(", ")}"`.
 - `let` binds once; `var` can be reassigned (`=`, `+=`, `-=`, `*=`, `/=`, `%=`).
+- Several variables change at once with a tuple assignment: `(a, b) = (b, a + b)`. The right side is computed first; the targets can be `var`s, fields or elements (`(xs[i], xs[j]) = (xs[j], xs[i])`).
 - `var xs = []`, `Map.new()` and `Set.new()` take their types from later use: no annotation needed.
 
 ## Control flow
@@ -116,6 +117,7 @@ twice(inc,c)+add(1,2)
 
 - Parameters are read-only by default. `mut p: T` lets the function change the caller's variable; the call says `f(mut x)` and `x` must be a `var`. `own p: T` takes ownership; the call says `f(own x)`.
 - Closures: `|x| x + 1`, `|a, b| { ... }`, `|| 0`. Their type is written `|Int| -> Int`.
+- A closure parameter may destructure a tuple: `pairs.map(|(i, x)| i * x)`, `fold(0, |acc, (a, b)| acc + a * b)`. `for (i, x) in xs.enumerate()` does the same in loops.
 - Public functions spell out all parameter and return types and effects.
 
 ## Structs, enums, matching
@@ -334,6 +336,7 @@ cbrt(x)+sum.to[Float]()
 |---|---|
 | `a && b`, `a \|\| b`, `!a` | `a and b`, `a or b`, `not a` |
 | `x;` | `x` (no semicolons) |
+| `a, b = b, a`, `for i, x in xs` | `(a, b) = (b, a)`, `for (i, x) in xs.enumerate()` |
 | `let x = 1` then `let x = 2` | `var x = 1` then `x = 2`, or a new name |
 | `let f: Float = n` with `n: Int` | `let f = n.to[Float]()` |
 | `"n=" + n` with `n: Int` | `"n={n}"` (`+` joins only two `Str`) |

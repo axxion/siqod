@@ -1264,9 +1264,19 @@ impl<'a> Parser<'a> {
         let lo = self.bump().span;
         let r = (|| -> PResult<ExprKind> {
             let mut params = vec![];
+            // `|(a, b), c| body` is `|_p1, c| { let (a, b) = _p1; body }`: the parameter is named after the offset of its pattern.
+            let mut destructured: Vec<(Pat, Ident)> = vec![];
             while !self.at(&Tok::Pipe) {
-                let name = self.ident()?;
+                let (name, pat) = if self.at(&Tok::LParen) {
+                    let pat = self.pat_single()?;
+                    (Ident { name: format!("_p{}", pat.span.lo), span: pat.span }, Some(pat))
+                } else {
+                    (self.ident()?, None)
+                };
                 let ty = if self.eat(&Tok::Colon) { Some(self.ty()?) } else { None };
+                if let Some(pat) = pat {
+                    destructured.push((pat, name.clone()));
+                }
                 params.push(ClosureParam { name, ty });
                 if !self.eat(&Tok::Comma) {
                     break;
@@ -1284,8 +1294,20 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
-            let body = Box::new(self.expr());
-            Ok(ExprKind::Closure { params, ret, body })
+            let mut body = self.expr();
+            if let Some((first, _)) = destructured.first() {
+                let sp = Span::new(first.span.lo, body.span.hi);
+                let mut stmts: Vec<Stmt> = destructured
+                    .into_iter()
+                    .map(|(pat, name)| Stmt {
+                        span: pat.span,
+                        kind: StmtKind::Let { init: Expr { kind: ExprKind::Ident(name.name), span: name.span }, pat, ty: None },
+                    })
+                    .collect();
+                stmts.push(Stmt { span: body.span, kind: StmtKind::Expr(body) });
+                body = Expr { kind: ExprKind::Block(Block { stmts, span: sp }), span: sp };
+            }
+            Ok(ExprKind::Closure { params, ret, body: Box::new(body) })
         })();
         match r {
             Ok(k) => self.mk(k, lo),

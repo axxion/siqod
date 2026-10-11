@@ -704,3 +704,72 @@ fn power_traps_and_misuse_of_the_new_operators() {
     assert_eq!(codes("fn f(a: Str) -> Str {\n    a * 1.5\n}\n"), vec!["E0400"]);
     assert!(codes("fn f(a: Str, n: Int) -> Str {\n    var t = a + \"x\"\n    t += a\n    t *= n\n    t + a * n\n}\n").is_empty());
 }
+
+const DESTRUCTURING: &str = r##"struct P {
+    x: Int
+    y: Int
+}
+
+fn main() {
+    var a = 0
+    var b = 1
+    for _i in 0..10 {
+        (a, b) = (b, a + b)
+    }
+    print("{a} {b}")
+    var xs = [1, 2, 3]
+    (xs[0], xs[2]) = (xs[2], xs[0])
+    print(xs.join(","))
+    var p = P { x: 1, y: 2 }
+    (p.x, p.y) = (p.y, p.x)
+    print("{p.x} {p.y}")
+    var s = "a"
+    var t = "b"
+    (s, t) = (t, s)
+    print(s + t)
+    var c = 0
+    var d = 0
+    var e = 0
+    (c, (d, e)) = (1, (2, 3))
+    print("{c}{d}{e}")
+    let pairs = [(1, "a"), (2, "bb")]
+    let total = pairs.map(|(n, w2)| n + w2.len()).sum()
+    print(total)
+    let both = [(1, 2), (3, 4)].fold(0, |acc, (u, v)| acc + u * v)
+    print(both)
+    let nested = [((1, 2), 3)].map(|((a1, b1), c1)| a1 + b1 + c1)
+    print(nested.sum())
+    for (i, w) in ["x", "y"].enumerate() {
+        print("{i}{w}")
+    }
+    let by_len = ["bb", "a", "ccc"].enumerate().max_by(|(_, w3)| w3.len())
+    print(by_len.unwrap().0)
+}
+"##;
+const DESTRUCTURING_OUT: &str = "55 89\n3,2,1\n2 1\nba\n123\n6\n14\n6\n0x\n1y\n2\n";
+
+#[test]
+fn closure_parameters_and_assignments_destructure() {
+    assert_eq!(interp(DESTRUCTURING).unwrap(), DESTRUCTURING_OUT);
+}
+
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[test]
+fn destructuring_natively() {
+    let out = native(DESTRUCTURING);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(stdout(&out), DESTRUCTURING_OUT);
+}
+
+#[test]
+fn destructuring_mistakes_are_reported() {
+    // Targets must be places, assignable, and the shapes must agree.
+    assert_eq!(codes("fn f() {\n    var a = 0\n    (a, 1) = (1, 2)\n}\n"), vec!["E0408"]);
+    assert_eq!(codes("fn f() {\n    let a = 0\n    var b = 0\n    (a, b) = (1, 2)\n}\n"), vec!["E0408"]);
+    assert_eq!(codes("fn f() {\n    var a = 0\n    var b = 0\n    (a, b) = (1, 2, 3)\n}\n"), vec!["E0400"]);
+    assert_eq!(codes("fn f() {\n    var a = 0\n    var b = 0\n    (a, b) = 5\n}\n"), vec!["E0400"]);
+    assert_eq!(codes("fn f() {\n    var a = 0\n    var b = 0\n    (a, b) += (1, 2)\n}\n"), vec!["E0401"]);
+    assert_eq!(codes("fn f(xs: List[(Int, Int)]) -> Int {\n    xs.map(|(a, b)| a + b).sum()\n}\n"), Vec::<&str>::new());
+    assert_eq!(codes("fn f(xs: List[(Int, Int)]) -> Int {\n    xs.map(|(a, b, c)| a + b).sum()\n}\n"), vec!["W0001", "E0400"]);
+    assert_eq!(codes("fn f(xs: List[Opt[Int]]) -> Int {\n    xs.map(|(a, b)| a).len()\n}\n"), vec!["W0001", "E0400"]);
+}

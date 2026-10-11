@@ -952,6 +952,10 @@ impl<'a> Checker<'a> {
 
     /// Only lists can be changed by index; other indexable types (`Index[K, V]`, strings) have no store.
     fn check_index_store(&mut self, place: &Expr) {
+        if let ExprKind::Tuple(es) = &place.kind {
+            es.iter().for_each(|e| self.check_index_store(e));
+            return;
+        }
         let mut cur = place;
         loop {
             match &cur.kind {
@@ -973,6 +977,11 @@ impl<'a> Checker<'a> {
     }
 
     fn check_assignable(&mut self, place: &Expr) {
+        // `(a, b) = ...`: every element is a place.
+        if let ExprKind::Tuple(es) = &place.kind {
+            es.iter().for_each(|e| self.check_assignable(e));
+            return;
+        }
         let mut root = place;
         loop {
             match &root.kind {

@@ -791,6 +791,15 @@ impl<'l, 'a> FnLower<'l, 'a> {
     /// Store `v` into a place expression (`x`, `self`, `a.b`, `t.0`, `xs[i]`).
     fn assign(&mut self, place: &'a Expr, v: Value) {
         match &place.kind {
+            ExprKind::Tuple(es) => {
+                // `(a, b) = value`: the value is complete before the first target changes.
+                let vt = self.f.ty(v);
+                let Ty::Tuple(ts) = self.l.cx.get(vt).clone() else { return };
+                for (i, (e, t)) in es.iter().zip(ts).enumerate() {
+                    let part = self.emit(Inst::TupleGet(v, i as u32), t);
+                    self.assign(e, part);
+                }
+            }
             ExprKind::Ident(_) => {
                 if let Some(l) = self.local(place.span) {
                     self.write(Var::Local(l), v);
