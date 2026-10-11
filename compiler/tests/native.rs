@@ -321,3 +321,10 @@ fn task_failures_natively() {
 fn select_natively() {
     assert_eq!(same("tasks_select", "use std.io\nuse std.task\n\npub fn main() !io !async {\n    // Two producers; the consumer reads whichever has a value, first channel first.\n    let evens: task.Channel[Int] = task.channel()\n    let odds: task.Channel[Int] = task.channel()\n    let log = task.scope(|s| {\n        let _e = s.spawn(|| {\n            for i in 0..3 {\n                evens.send(i * 2)\n                task.yield_now()\n            }\n            evens.close()\n        })\n        let _o = s.spawn(|| {\n            for i in 0..3 {\n                odds.send(i * 2 + 1)\n                task.yield_now()\n            }\n            odds.close()\n        })\n        var seen: List[Str] = []\n        loop {\n            match task.select([evens, odds]) {\n                some((from, n)) => seen.push(\"{from}:{n}\")\n                none => break\n            }\n        }\n        seen.join(\" \")\n    })\n    io.print(log)\n    let squares = task.par_map([1, 2, 3, 4, 5], |n| n * n)\n    io.print(\"{squares.join(\",\")}\")\n    let words = task.par_map([\"a\", \"bb\", \"ccc\"], |w| w.len())\n    io.print(\"{words.sum()}\")\n}\n"), "0:0 1:1 0:2 1:3 0:4 1:5\n1,4,9,16,25\n6\n");
 }
+
+#[test]
+fn calls_with_more_than_six_arguments_pass_the_rest_on_the_stack() {
+    let src = "fn mix(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, x: Float, y: Float) -> Int {\n    a + b * 2 + c * 3 + d * 4 + e * 5 + f * 6 + g * 7 + h * 8 + x.to[Int]() + y.to[Int]()\n}\nfn deep(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, n: Int) -> Int {\n    if n == 0 {\n        mix(a, b, c, d, e, f, g, h, 1.5, 2.5)\n    } else {\n        deep(h, g, f, e, d, c, b, a, n - 1)\n    }\n}\npub fn main() !io {\n    io.print(\"{mix(1, 2, 3, 4, 5, 6, 7, 8, 9.0, 10.0)}\")\n    io.print(\"{deep(1, 2, 3, 4, 5, 6, 7, 8, 5)}\")\n}\n";
+    let (code, out, err) = run("stackargs", &format!("use std.io\n{src}"));
+    assert_eq!((code, out.replace("\r\n", "\n").as_str(), err.as_str()), (0, "223\n123\n", ""));
+}

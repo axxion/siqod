@@ -151,9 +151,17 @@ pub fn compile(prog: &Program, cx: &mut TyCtx, target: Target, opts: crate::runt
         (_, None) => return Err(vec!["the program has no `fn main`".into()]),
     };
     let layouts = Layouts::build(prog, &needed, cx);
+    let mut closure_targets = std::collections::HashSet::new();
+    for f in &prog.funcs {
+        for v in &f.values {
+            if let ValueDef::Inst(Inst::Closure(t, _)) = &v.def {
+                closure_targets.insert(t.0 as usize);
+            }
+        }
+    }
     for &i in &needed {
         let f = &prog.funcs[i];
-        if let Err(e) = check_supported(f, cx, rt.is_some()) {
+        if let Err(e) = check_supported(f, cx, rt.is_some(), closure_targets.contains(&i)) {
             errs.push(format!("{}: {e}", f.name));
             continue;
         }
@@ -225,7 +233,7 @@ fn class_of(cx: &TyCtx, t: TyId) -> Option<Class> {
     })
 }
 
-fn check_supported(f: &Func, cx: &TyCtx, runtime: bool) -> Result<(), String> {
+fn check_supported(f: &Func, cx: &TyCtx, runtime: bool, closure_target: bool) -> Result<(), String> {
     let show = |t: TyId| cx.show(t);
     if !f.mut_params.is_empty() && !runtime {
         return Err("`mut` parameters need the runtime".into());
@@ -236,12 +244,19 @@ fn check_supported(f: &Func, cx: &TyCtx, runtime: bool) -> Result<(), String> {
         }
     }
     let (ni, nf) = f.params.iter().fold((0, 0), |(i, fl), t| if class_of(cx, *t) == Some(Class::Float) { (i, fl + 1) } else { (i + 1, fl) });
-    if ni > 6 || nf > 8 {
-        return Err("more than 6 integer or 8 float parameters".into());
+    // Direct calls pass the rest on the stack; closure trampolines only know registers.
+    if closure_target && (ni > 6 || nf > 8) {
+        return Err("a function used as a closure value takes at most 6 integer or 8 float parameters".into());
     }
     for v in &f.values {
         if class_of(cx, v.ty).is_none() {
             return Err(format!("type `{}` needs the memory model", show(v.ty)));
+        }
+        if let ValueDef::Inst(Inst::CallIndirect(c, args)) = &v.def {
+            let tys: Vec<TyId> = std::iter::once(c).chain(args.iter()).map(|a| f.ty(*a)).collect();
+            if classify(cx, &tys).is_none() {
+                return Err("a call of a closure value takes at most 5 integer or 8 float arguments".into());
+            }
         }
         if let ValueDef::Inst(i) = &v.def {
             match i {
@@ -566,22 +581,28 @@ impl<'a> FnGen<'a> {
     fn emit_function(&mut self) {
         // Incoming arguments -> entry block parameters.
         let params = self.f.block(self.f.entry()).params.clone();
+        let tys: Vec<TyId> = params.iter().map(|p| self.f.ty(*p)).collect();
+        let slots = plan(self.cx, &tys);
         let mut moves = vec![];
-        let (mut ni, mut nf) = (0, 0);
-        for p in params {
-            let src = match self.class(p) {
-                Class::Float => {
-                    nf += 1;
-                    Loc::Xmm(Xmm(nf - 1))
-                }
-                Class::Int(_) => {
-                    ni += 1;
-                    Loc::Reg(INT_ARGS[ni - 1])
-                }
-            };
-            moves.push((self.loc[p.0 as usize], src, self.class(p) == Class::Float));
+        let mut from_stack = vec![];
+        for (p, slot) in params.iter().zip(&slots) {
+            match slot {
+                Some(src) => moves.push((self.loc[p.0 as usize], *src, self.class(*p) == Class::Float)),
+                None => from_stack.push(*p),
+            }
         }
         self.parallel_move(moves);
+        // Arguments passed on the stack sit above the saved frame pointer and the return address.
+        for (k, p) in from_stack.into_iter().enumerate() {
+            let at = Mem::base(Reg::RBP, 16 + 8 * k as i32);
+            if self.class(p) == Class::Float {
+                self.a.movsd_load(FSCRATCH, at);
+                self.fstore(p, FSCRATCH);
+            } else {
+                self.a.load(Size::B64, SCRATCH, at);
+                self.store(p, SCRATCH);
+            }
+        }
         let order = self.order.clone();
         for (i, &b) in order.iter().enumerate() {
             let next = order.get(i + 1).copied();
@@ -875,23 +896,23 @@ impl<'a> FnGen<'a> {
                 (UnOp::BitNot, Class::Float) => unreachable!(),
             },
             Inst::Call(fid, args) => {
+                let tys: Vec<TyId> = args.iter().map(|a| self.f.ty(*a)).collect();
+                let slots = plan(self.cx, &tys);
                 let mut moves = vec![];
-                let (mut ni, mut nf) = (0, 0);
-                for a in &args {
-                    let dst = match self.class(*a) {
-                        Class::Float => {
-                            nf += 1;
-                            Loc::Xmm(Xmm(nf - 1))
-                        }
-                        Class::Int(_) => {
-                            ni += 1;
-                            Loc::Reg(INT_ARGS[ni - 1])
-                        }
-                    };
-                    moves.push((dst, self.loc[a.0 as usize], self.class(*a) == Class::Float));
+                let mut stack = vec![];
+                for (a, slot) in args.iter().zip(&slots) {
+                    match slot {
+                        Some(dst) => moves.push((*dst, self.loc[a.0 as usize], self.class(*a) == Class::Float)),
+                        None => stack.push(*a),
+                    }
                 }
+                // Stack arguments first: loading them may use scratch registers.
+                let frame = self.push_stack_args(0, &stack);
                 self.parallel_move(moves);
                 self.a.call(self.funcs[&fid]);
+                if frame > 0 {
+                    self.a.alu_ri(Alu::Add, Size::B64, Reg::RSP, frame);
+                }
                 match self.class(v) {
                     Class::Float => self.fstore(v, Xmm(0)),
                     Class::Int(_) => self.store(v, Reg::RAX),
@@ -1340,6 +1361,23 @@ impl Layouts {
         }
         Layouts { fields }
     }
+}
+
+/// Where each argument of a direct call goes: a register, or `None` for the stack
+/// (integers after the sixth, floats after the eighth, in order, at `[rsp + 8k]` at the call).
+fn plan(cx: &TyCtx, tys: &[TyId]) -> Vec<Option<Loc>> {
+    let (mut ni, mut nf) = (0, 0);
+    let mut out = vec![];
+    for t in tys {
+        if class_of(cx, *t) == Some(Class::Float) {
+            out.push(if nf < 8 { Some(Loc::Xmm(Xmm(nf))) } else { None });
+            nf += 1;
+        } else {
+            out.push(if ni < 6 { Some(Loc::Reg(INT_ARGS[ni as usize])) } else { None });
+            ni += 1;
+        }
+    }
+    out
 }
 
 /// Argument locations for a parameter list (None if it needs the stack).
