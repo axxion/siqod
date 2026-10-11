@@ -1182,3 +1182,50 @@ fn linux_executables_written_in_siqod_are_byte_identical_to_the_ones_written_in_
     assert!(comptime <= 1, "{comptime} programs skipped for comptime");
     assert!(rejected >= 2, "{rejected} rejected programs compared");
 }
+
+/// The same for Windows executables (PE images with the Windows runtime, fibers and kernel32 system calls).
+#[test]
+fn windows_executables_written_in_siqod_are_byte_identical_to_the_ones_written_in_rust() {
+    let (same, rejected, comptime) = compare_executables("windows");
+    assert!(same >= 140, "{same} executables compared");
+    assert!(comptime <= 1, "{comptime} programs skipped for comptime");
+    assert!(rejected >= 2, "{rejected} rejected programs compared");
+}
+
+/// Executables built by the Siqod compiler run and print what the programs mean.
+#[cfg(windows)]
+#[test]
+fn windows_executables_built_by_the_siqod_compiler_run() {
+    let exe = build();
+    let std_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("std");
+    let scratch = std::env::temp_dir().join(format!("siqod-exerun-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let cases: [(&str, &str); 4] = [
+        ("use std.io\npub fn main() !io {\n    io.print(\"hello, world\")\n}\n", "hello, world"),
+        (
+            "use std.io\nfn fib(n: Int) -> Int {\n    if n < 2 { n } else { fib(n - 1) + fib(n - 2) }\n}\npub fn main() !io {\n    var s = 0\n    for i in 1..=100 {\n        s += i\n    }\n    io.print(\"{s} {fib(24)}\")\n}\n",
+            "5050 46368",
+        ),
+        (
+            "use std.io\nstruct P {\n    name: Str\n    age: Int\n}\npub fn main() !io {\n    var people: List[P] = []\n    for n in [\"ada\", \"alan\", \"grace\"] {\n        people.push(P { name: n.upper(), age: n.len() * 10 })\n    }\n    let names = people.map(|p| \"{p.name}:{p.age}\")\n    io.print(names.join(\",\"))\n    var counts: Map[Str, Int] = Map.new()\n    for w in \"a b a c b a\".split(\" \") {\n        counts.insert(w, counts.get(w).unwrap_or(0) + 1)\n    }\n    io.print(\"{counts.get(\"a\").unwrap_or(0)} {counts.len()}\")\n}\n",
+            "ADA:30,ALAN:40,GRACE:50\n3 3",
+        ),
+        (
+            "use std.io\nuse std.task\nfn work(n: Int) -> Int {\n    n * n\n}\npub fn main() !io !async {\n    let total = task.scope(|s| {\n        let handles = [1, 2, 3].map(|n| s.spawn(|| work(n)))\n        handles.map(|h| h.join()).sum()\n    })\n    io.print(\"{total}\")\n}\n",
+            "14",
+        ),
+    ];
+    for (k, (src, want)) in cases.iter().enumerate() {
+        let out = siqod_executable(&exe, &scratch, src, &std_dir, "windows");
+        let bytes = match out {
+            Ok(b) => b,
+            Err(e) => panic!("case {k}: {e:?}"),
+        };
+        let path = scratch.join(format!("case{k}.exe"));
+        std::fs::write(&path, bytes).unwrap();
+        let run = std::process::Command::new(&path).output().unwrap();
+        let got = String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n");
+        assert!(run.status.success() && got.trim_end() == *want, "case {k}: {got:?} {:?}", String::from_utf8_lossy(&run.stderr));
+    }
+    let _ = std::fs::remove_dir_all(&scratch);
+}

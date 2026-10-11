@@ -1,7 +1,7 @@
 // Native tasks (`std.task`) on Linux, as `compiler/src/tasks.rs`: coroutines with their own
 // `mmap`ed stacks, scheduled first come first served. State lives in a zero-initialized area after
-// the runtime data; a switch saves the callee-saved registers and the stack pointer. The Windows
-// fibers belong to the Windows runtime and are not here.
+// the runtime data; a switch saves the callee-saved registers and the stack pointer. On Windows
+// coroutines are fibers.
 use pkg.runtime
 use pkg.x64
 const RAX=0
@@ -110,7 +110,12 @@ a.imul_rri(B64,RAX,id,CHAN)
 a.lea(dst,area(CHANS))
 a.alu_rr(x64.ALU_ADD,B64,dst,RAX)
 }
-pub fn emit(mut a:x64.Asm,rt:runtime.Runtime,t:Tasks,mut strings:runtime.Strings){
+fn win(mut a:x64.Asm,name:Str){
+a.call_m(x64.Mem.MSym(runtime.import_index(name)))
+}
+// `windows`: coroutines are fibers (`CreateFiber`, `SwitchToFiber`, which keep the thread's stack bounds
+// right); otherwise `mmap`ed stacks where a switch saves the callee-saved registers and the stack pointer.
+pub fn emit(mut a:x64.Asm,rt:runtime.Runtime,t:Tasks,mut strings:runtime.Strings,windows:Bool){
 let deadlock=runtime.str_label(mut a,mut strings,"deadlock: every task is waiting")
 let too_many=runtime.str_label(mut a,mut strings,"too many tasks or channels")
 let closed=runtime.str_label(mut a,mut strings,"send on a closed channel")
@@ -122,6 +127,13 @@ a.load(B64,RAX,area(NTASKS))
 a.test_rr(B64,RAX,RAX)
 a.jcc(x64.CC_NE,done)
 a.store_imm(B64,area(NTASKS),1)
+if windows{
+a.alu_ri(x64.ALU_SUB,B64,RSP,40)
+a.mov_ri(RCX,0)
+win(mut a,"ConvertThreadToFiber")
+a.store(B64,area(TCBS+CTX),RAX)
+a.alu_ri(x64.ALU_ADD,B64,RSP,40)
+}
 a.bind(done)
 a.ret()
 }
@@ -275,6 +287,15 @@ a.ret()
 }
 // switch(rdi: task): make it current and run it; returns when this task runs again.
 start(mut a,t.switch)
+if windows{
+a.alu_ri(x64.ALU_SUB,B64,RSP,40)
+a.store(B64,area(CURRENT),RDI)
+tcb(mut a,RCX,RDI)
+a.load(B64,RCX,x64.mem_base(RCX,CTX))
+win(mut a,"SwitchToFiber")
+a.alu_ri(x64.ALU_ADD,B64,RSP,40)
+a.ret()
+}else{
 for r in saved(){
 a.push(r)
 }
@@ -289,6 +310,7 @@ for r in saved().reversed(){
 a.pop(r)
 }
 a.ret()
+}
 // entry: the first code of every task; it never returns.
 start(mut a,t.entry)
 if true{
@@ -427,6 +449,15 @@ a.store(B64,x64.mem_base(RBX,RESULT_DROP),R15)
 a.store(B64,x64.mem_base(RBX,FLOAT),R8)
 // The task holds its own reference to the closure.
 runtime.emit_dup(mut a,R13)
+if windows{
+a.alu_ri(x64.ALU_SUB,B64,RSP,32)
+a.mov_ri(RCX,STACK)
+a.lea(RDX,x64.Mem.MLabel(t.entry))
+a.mov_ri(R8,0)
+win(mut a,"CreateFiber")
+a.alu_ri(x64.ALU_ADD,B64,RSP,32)
+a.store(B64,x64.mem_base(RBX,CTX),RAX)
+}else{
 // mmap(0, STACK, READ|WRITE, PRIVATE|ANONYMOUS, -1, 0)
 a.mov_ri(RDI,0)
 a.mov_ri(RSI,STACK)
@@ -443,6 +474,7 @@ a.lea(RCX,x64.Mem.MLabel(t.entry))
 a.store(B64,x64.mem_base(RAX,-16),RCX)
 a.alu_ri(x64.ALU_SUB,B64,RAX,64)
 a.store(B64,x64.mem_base(RBX,CTX),RAX)
+}
 a.load(B64,RSI,x64.mem_base(RSP,8))
 a.lea(RDI,area(READY))
 a.call(t.q_push)

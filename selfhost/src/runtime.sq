@@ -1185,3 +1185,267 @@ bump_live(mut a,-1)
 a.ret()
 entry
 }
+// ------------------------------------------------------------ Windows
+// Imported functions, all from kernel32.dll. Index = relocation symbol.
+pub fn windows_imports()->List[Str]{
+["ExitProcess","GetStdHandle","WriteFile","VirtualAlloc","VirtualFree","HeapFree","GetLastError","MultiByteToWideChar","WideCharToMultiByte","CreateFileW","ReadFile","GetFileSizeEx","CloseHandle","GetFileAttributesW","DeleteFileW","RemoveDirectoryW","CreateDirectoryW","FindFirstFileW","FindNextFileW","FindClose","GetCommandLineW","GetEnvironmentVariableW","QueryPerformanceCounter","QueryPerformanceFrequency","GetSystemTimePreciseAsFileTime","Sleep","ConvertThreadToFiber","CreateFiber","SwitchToFiber","AddVectoredExceptionHandler","SetThreadStackGuarantee"]
+}
+// The relocation symbol of an imported kernel32 function.
+pub fn import_index(name:Str)->Int{
+let names=windows_imports()
+var at=-1
+for k in 0..names.len(){
+if names[k]==name{
+at=k
+}
+}
+at
+}
+const EXIT_PROCESS=0
+const GET_STD_HANDLE=1
+const WRITE_FILE=2
+const VIRTUAL_ALLOC=3
+const VIRTUAL_FREE=4
+// Most memory a program may take from the system; past it, allocation traps.
+pub const HEAP_LIMIT=4294967296
+const STDOUT=-11
+const STDERR=-12
+// Stack frame of the output routines: 32 bytes of shadow space, the 5th argument of `WriteFile` at +32,
+// its `written` counter at +40, the handle at +48.
+const FRAME=56
+// `WriteFile(handle at [rsp+48], str.bytes, str.len, &written, null)` for the string object whose
+// address is in `ptr`.
+fn write_str(mut a:x64.Asm,ptr:Int){
+a.load(B64,RCX,x64.mem_base(RSP,48))
+a.lea(RDX,x64.mem_base(ptr,16))
+a.load(B64,R8,x64.mem_base(ptr,8))
+a.lea(R9,x64.mem_base(RSP,40))
+a.store_imm(B64,x64.mem_base(RSP,32),0)
+a.call_m(x64.Mem.MSym(WRITE_FILE))
+}
+fn std_handle(mut a:x64.Asm,which:Int){
+a.mov_ri(RCX,which)
+a.call_m(x64.Mem.MSym(GET_STD_HANDLE))
+a.store(B64,x64.mem_base(RSP,48),RAX)
+}
+// Emit the Windows entry point and runtime routines; returns the entry label.
+pub fn emit_windows(mut a:x64.Asm,main:Int,rt:Runtime,mut strings:Strings,opts:RuntimeOptions)->Int{
+let newline=str_label(mut a,mut strings,"\n")
+let prefix=str_label(mut a,mut strings,"error: ")
+let leaked=str_label(mut a,mut strings,"memory leaked: objects are still alive at exit")
+let oom=str_label(mut a,mut strings,"out of memory")
+let overflow=str_label(mut a,mut strings,"stack overflow: recursion too deep")
+let fault=str_label(mut a,mut strings,"invalid memory access")
+let filter=a.new_label()
+// Entry: called like a function, so rsp is 8 mod 16.
+a.align(16,0xCC)
+let entry=a.new_label()
+a.bind(entry)
+a.alu_ri(x64.ALU_SUB,B64,RSP,40)
+// A crash (a stack that ran out, a wild pointer) ends in an error message and exit code
+// 101, like any other trap, instead of the operating system crash report.
+let set_filter=import_index("AddVectoredExceptionHandler")
+// Keep room on the stack for the handler to run after an overflow.
+let guarantee=import_index("SetThreadStackGuarantee")
+a.store_imm(B32,x64.mem_base(RSP,32),64<<10)
+a.lea(RCX,x64.mem_base(RSP,32))
+a.call_m(x64.Mem.MSym(guarantee))
+// A vectored handler runs before the stack is unwound, which the generated code has no tables for.
+a.mov_ri(RCX,1)
+a.lea(RDX,x64.Mem.MLabel(filter))
+a.call_m(x64.Mem.MSym(set_filter))
+a.call(main)
+if opts.check_leaks{
+let okl=a.new_label()
+a.load(B64,RAX,x64.mem_data(D_LIVE))
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_E,okl)
+a.lea(RDI,x64.Mem.MLabel(leaked))
+a.mov_ri(RSI,LEAK_EXIT)
+a.call(rt.trap_code)
+a.bind(okl)
+}
+a.mov_ri(RCX,0)
+a.call_m(x64.Mem.MSym(EXIT_PROCESS))
+a.int3()
+// The exception handler: rcx = EXCEPTION_POINTERS. Reports through `trap`, which exits.
+a.align(16,0xCC)
+a.bind(filter)
+let access=a.new_label()
+let other=a.new_label()
+a.load(B64,RAX,x64.mem_base(RCX,0))
+a.load(B32,RAX,x64.mem_base(RAX,0))
+a.alu_ri(x64.ALU_CMP,B32,RAX,0xC00000FD-4294967296)
+a.jcc(x64.CC_NE,access)
+a.lea(RDI,x64.Mem.MLabel(overflow))
+a.call(rt.trap)
+a.bind(access)
+// Access violation, in-page error, illegal or privileged instruction: fatal. Anything
+// else (a foreign library's own exceptions, breakpoints) is not ours to stop.
+for code in[0xC0000005,0xC0000006,0xC000001D,0xC0000096]{
+let next=a.new_label()
+a.alu_ri(x64.ALU_CMP,B32,RAX,code-4294967296)
+a.jcc(x64.CC_NE,next)
+a.lea(RDI,x64.Mem.MLabel(fault))
+a.call(rt.trap)
+a.bind(next)
+}
+a.bind(other)
+a.mov_ri(RAX,0)
+a.ret()
+// print(rdi: Str): the text and a newline on stdout.
+a.align(16,0xCC)
+a.bind(rt.print)
+a.alu_ri(x64.ALU_SUB,B64,RSP,FRAME)
+std_handle(mut a,STDOUT)
+write_str(mut a,RDI)
+a.lea(RAX,x64.Mem.MLabel(newline))
+write_str(mut a,RAX)
+a.alu_ri(x64.ALU_ADD,B64,RSP,FRAME)
+a.ret()
+// trap(rdi: Str): "error: <message>" on stderr, exit with TRAP_EXIT.
+a.align(16,0xCC)
+a.bind(rt.trap)
+a.mov_ri(RSI,TRAP_EXIT)
+// trap_code(rdi: Str, rsi: exit code)
+a.bind(rt.trap_code)
+a.alu_ri(x64.ALU_AND,B64,RSP,-16)
+a.alu_ri(x64.ALU_SUB,B64,RSP,64)
+std_handle(mut a,STDERR)
+a.lea(RAX,x64.Mem.MLabel(prefix))
+write_str(mut a,RAX)
+write_str(mut a,RDI)
+a.lea(RAX,x64.Mem.MLabel(newline))
+write_str(mut a,RAX)
+a.mov_rr(B64,RCX,RSI)
+a.call_m(x64.Mem.MSym(EXIT_PROCESS))
+a.int3()
+// alloc(rdi: size) -> rax: a 16-byte aligned block, or trap. Small blocks come from
+// size-class free lists carved out of `CHUNK`-byte allocations, as on Linux; each
+// block has a 16-byte header (size class, or `LARGE` and the allocation size).
+a.align(16,0xCC)
+a.bind(rt.alloc)
+let fail=a.new_label()
+let large=a.new_label()
+let found=a.new_label()
+let class_loop=a.new_label()
+let bump=a.new_label()
+let have=a.new_label()
+a.lea(RAX,x64.mem_base(RDI,16))
+a.mov_ri(RCX,0)
+a.mov_ri(RDX,16)
+a.bind(class_loop)
+a.alu_rr(x64.ALU_CMP,B64,RDX,RAX)
+a.jcc(x64.CC_AE,found)
+a.shift_ri(x64.SH_SHL,B64,RDX,1)
+a.alu_ri(x64.ALU_ADD,B64,RCX,1)
+a.alu_ri(x64.ALU_CMP,B64,RCX,D_CLASSES)
+a.jcc(x64.CC_B,class_loop)
+a.jmp(large)
+// Small block of class rcx and size rdx: pop the free list, or bump-allocate.
+a.bind(found)
+a.lea(R8,x64.mem_data(D_FREE_LISTS))
+a.load(B64,RAX,x64.mem_indexed(R8,RCX,8,0))
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_E,bump)
+a.load(B64,R9,x64.mem_base(RAX,8))
+a.store(B64,x64.mem_indexed(R8,RCX,8,0),R9)
+a.jmp(have)
+a.bind(bump)
+let refill=a.new_label()
+a.load(B64,RAX,x64.mem_data(D_CHUNK_PTR))
+a.lea(R10,x64.mem_indexed(RAX,RDX,1,0))
+a.load(B64,R9,x64.mem_data(D_CHUNK_END))
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_E,refill)
+a.alu_rr(x64.ALU_CMP,B64,R10,R9)
+a.jcc(x64.CC_A,refill)
+a.store(B64,x64.mem_data(D_CHUNK_PTR),R10)
+a.jmp(have)
+a.bind(refill)
+// The rest of the old chunk is abandoned; small blocks never span chunks.
+a.load(B64,R8,x64.mem_data(D_HEAP_BYTES))
+a.alu_ri(x64.ALU_ADD,B64,R8,CHUNK)
+a.mov_ri(R9,HEAP_LIMIT)
+a.alu_rr(x64.ALU_CMP,B64,R8,R9)
+a.jcc(x64.CC_A,fail)
+a.store(B64,x64.mem_data(D_HEAP_BYTES),R8)
+a.alu_ri(x64.ALU_SUB,B64,RSP,56)
+a.store(B64,x64.mem_base(RSP,32),RCX)
+a.store(B64,x64.mem_base(RSP,40),RDX)
+a.mov_ri(RCX,0)
+a.mov_ri(RDX,CHUNK)
+a.mov_ri(R8,0x3000)
+a.mov_ri(R9,4)
+a.call_m(x64.Mem.MSym(VIRTUAL_ALLOC))
+a.load(B64,RCX,x64.mem_base(RSP,32))
+a.load(B64,RDX,x64.mem_base(RSP,40))
+a.alu_ri(x64.ALU_ADD,B64,RSP,56)
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_E,fail)
+a.store(B64,x64.mem_data(D_CHUNK_PTR),RAX)
+a.mov_ri(R9,CHUNK)
+a.alu_rr(x64.ALU_ADD,B64,R9,RAX)
+a.store(B64,x64.mem_data(D_CHUNK_END),R9)
+a.jmp(bump)
+a.bind(have)
+a.store(B64,x64.mem_base(RAX,0),RCX)
+bump_live(mut a,1)
+a.lea(RAX,x64.mem_base(RAX,16))
+a.ret()
+// Large block: its own allocation, the size kept in the header.
+a.bind(large)
+a.load(B64,R8,x64.mem_data(D_HEAP_BYTES))
+a.alu_rr(x64.ALU_ADD,B64,R8,RAX)
+a.mov_ri(R9,HEAP_LIMIT)
+a.alu_rr(x64.ALU_CMP,B64,R8,R9)
+a.jcc(x64.CC_A,fail)
+a.store(B64,x64.mem_data(D_HEAP_BYTES),R8)
+a.alu_ri(x64.ALU_SUB,B64,RSP,56)
+a.store(B64,x64.mem_base(RSP,32),RAX)
+a.mov_ri(RCX,0)
+a.mov_rr(B64,RDX,RAX)
+a.mov_ri(R8,0x3000)
+a.mov_ri(R9,4)
+a.call_m(x64.Mem.MSym(VIRTUAL_ALLOC))
+a.load(B64,RDX,x64.mem_base(RSP,32))
+a.alu_ri(x64.ALU_ADD,B64,RSP,56)
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_E,fail)
+a.store_imm(B64,x64.mem_base(RAX,0),LARGE)
+a.store(B64,x64.mem_base(RAX,8),RDX)
+bump_live(mut a,1)
+a.lea(RAX,x64.mem_base(RAX,16))
+a.ret()
+a.bind(fail)
+a.lea(RDI,x64.Mem.MLabel(oom))
+a.call(rt.trap)
+// free(rdi: block)
+a.align(16,0xCC)
+a.bind(rt.free)
+let free_large=a.new_label()
+a.lea(RAX,x64.mem_base(RDI,-16))
+a.load(B64,RCX,x64.mem_base(RAX,0))
+a.alu_ri(x64.ALU_CMP,B64,RCX,LARGE)
+a.jcc(x64.CC_E,free_large)
+a.lea(R8,x64.mem_data(D_FREE_LISTS))
+a.load(B64,R9,x64.mem_indexed(R8,RCX,8,0))
+a.store(B64,x64.mem_base(RAX,8),R9)
+a.store(B64,x64.mem_indexed(R8,RCX,8,0),RAX)
+bump_live(mut a,-1)
+a.ret()
+a.bind(free_large)
+a.load(B64,R9,x64.mem_base(RAX,8))
+a.load(B64,R8,x64.mem_data(D_HEAP_BYTES))
+a.alu_rr(x64.ALU_SUB,B64,R8,R9)
+a.store(B64,x64.mem_data(D_HEAP_BYTES),R8)
+a.alu_ri(x64.ALU_SUB,B64,RSP,40)
+a.mov_rr(B64,RCX,RAX)
+a.mov_ri(RDX,0)
+a.mov_ri(R8,0x8000)
+a.call_m(x64.Mem.MSym(VIRTUAL_FREE))
+a.alu_ri(x64.ALU_ADD,B64,RSP,40)
+bump_live(mut a,-1)
+a.ret()
+entry
+}
