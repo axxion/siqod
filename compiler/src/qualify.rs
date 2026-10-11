@@ -91,7 +91,22 @@ pub fn wire_imports(module: &mut Module, file: &SourceFile, diags: &mut Vec<Diag
 
 /// Qualify the items of module `id` (parsed from one file) in place.
 pub fn qualify(items: &mut [Item], id: &str, diags: &mut Vec<Diag>) {
-    let mut q = Qualifier { id, names: defined(items), generics: vec![], diags };
+    let mut names = defined(items);
+    // An import alias belongs to the file that writes it: it is qualified like an item, so
+    // another module may use the same name for a local or for another module.
+    for item in items.iter_mut() {
+        if let ItemKind::Use(u) = &mut item.kind
+            && let Some(last) = u.path.last()
+        {
+            let (alias, span) = match &u.alias {
+                Some(a) => (a.name.clone(), a.span),
+                None => (last.name.clone(), last.span),
+            };
+            names.insert(alias.clone());
+            u.alias = Some(Ident { name: format!("{id}.{alias}"), span });
+        }
+    }
+    let mut q = Qualifier { id, names, generics: vec![], diags };
     for item in items.iter_mut() {
         item.origin = Some(id.to_string());
         q.item(item, true);
@@ -281,9 +296,8 @@ impl Qualifier<'_> {
     fn ty(&mut self, t: &mut Type) {
         match &mut t.kind {
             TypeKind::Path { path, args } => {
-                if path.len() == 1
-                    && let Some(q) = self.qualified(&path[0].name)
-                {
+                // A lone name is an item of this module; `alias.Name` starts with an import alias.
+                if let Some(q) = self.qualified(&path[0].name) {
                     path[0].name = q;
                 }
                 for a in args {

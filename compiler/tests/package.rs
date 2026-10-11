@@ -375,3 +375,19 @@ fn semver_compares_the_public_api_with_the_release() {
     assert!(siq(&pkg, &["semver"]).status.success());
     let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
 }
+
+#[test]
+fn import_aliases_belong_to_the_file_that_writes_them() {
+    // `m` is `std.math` in one module and `std.time` in another, and a third uses the name
+    // `math` for a local while the first imports `std.math` under that name.
+    let a = "use std.math as m\n\npub fn big(n: Int) -> Int {\n    m.max(n, 10)\n}\n";
+    let b = "use std.time as m\n\npub fn stamp() -> Bool !time {\n    m.unix_millis() > 0\n}\n";
+    let c = "use std.math\n\npub fn small(n: Int) -> Int {\n    math.min(n, 3)\n}\n";
+    let d = "pub fn local(n: Int) -> Int {\n    let math = n + 1\n    math\n}\n";
+    let app = "use pkg.a\nuse pkg.b\nuse pkg.c\nuse pkg.d\nuse std.math as m\n\nprint(\"{a.big(2)} {b.stamp()} {c.small(9)} {d.local(4)} {m.max(1, 2)}\")\n";
+    let pkg = package("aliases", &[("src/main.sq", app), ("src/a.sq", a), ("src/b.sq", b), ("src/c.sq", c), ("src/d.sq", d)]);
+    let out = siq(&pkg, &["run"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), "10 true 3 5 2\n");
+    let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
+}
