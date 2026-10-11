@@ -815,7 +815,7 @@ impl<'p> Interp<'p> {
             "range" => Val::Range(int(&a[0])?, int(&a[1])?),
             "range_inclusive" => Val::Range(int(&a[0])?, int(&a[1])? + 1),
             "len" | "List.len" | "Str.len" | "Range.len" => Val::Int(len(&a[0])?),
-            "index" => index(&a[0], &a[1])?,
+            "index" | "index_unchecked" => index(&a[0], &a[1])?,
             "index_set" => match (a.remove(0), int(&a[0])?, a.pop().unwrap()) {
                 (Val::List(mut xs), i, v) => {
                     let n = xs.len();

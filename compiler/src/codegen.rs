@@ -1812,7 +1812,7 @@ fn inst_kind(i: &Inst, f: &Func, cx: &TyCtx) -> Kind {
             "Str.byte_len" | "Str.byte_at" | "Char.code" | "Char.from_code_unchecked" | "List.sum" | "Float.bits" | "F32.bits" | "Float.from_bits" => Kind::Pure,
             // Reading a C struct allocates the Siqod value.
             "Ptr.read" if matches!(cx.get(f.ty(args[0])), Ty::Builtin(_, a) if cx.c_layout(a[0]).is_some()) => Kind::CallInside,
-            "len" | "List.len" | "List.is_empty" | "Str.len" | "index" | "math.sqrt" | "Ptr.null" | "Ptr.from_addr" | "Ptr.addr" | "Ptr.is_null" | "Ptr.read" | "Ptr.write" | "Ptr.offset" => {
+            "len" | "List.len" | "List.is_empty" | "Str.len" | "index" | "index_unchecked" | "math.sqrt" | "Ptr.null" | "Ptr.from_addr" | "Ptr.addr" | "Ptr.is_null" | "Ptr.read" | "Ptr.write" | "Ptr.offset" => {
                 Kind::Pure
             }
             "show" if args.first().is_some_and(|a| matches!(cx.get(f.ty(*a)), Ty::Bool)) => Kind::Pure,
@@ -1863,7 +1863,7 @@ fn builtin_supported(name: &str, args: &[Value], f: &Func, cx: &TyCtx, ret: TyId
         "io.print" | "list" | "concat" | "List.with_capacity" | "Ptr.null" | "Ptr.from_addr" | "Ptr.addr" | "Ptr.is_null" => true,
         "len" | "List.len" | "List.is_empty" | "List.push" | "List.insert" | "List.remove" | "List.set" => ty(0).is_some_and(|t| is_list(cx, t)),
         "Str.len" => ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Str)),
-        "index" => ty(0).is_some_and(|t| is_list(cx, t)) && ty(1).is_some_and(|t| matches!(cx.get(t), Ty::Int(_))),
+        "index" | "index_unchecked" => ty(0).is_some_and(|t| is_list(cx, t)) && ty(1).is_some_and(|t| matches!(cx.get(t), Ty::Int(_))),
         "show" => ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Int(_) | Ty::Bool | Ty::Char)),
         "Ptr.alloc" => matches!(cx.get(ret), Ty::Builtin(crate::types::Builtin::Ptr, a) if cx.mem_size(a[0]).is_some()),
         "Ptr.offset" | "Ptr.read" | "Ptr.write" => pointee(cx, f, args, name).is_some(),
@@ -2814,11 +2814,14 @@ impl<'a> FnGen<'a> {
                 self.a.bind(done);
                 self.store(v, Reg::RAX);
             }
-            "index" => {
+            "index" | "index_unchecked" => {
                 let lr = self.src(args[0], Reg::RCX);
                 let ir = self.src(args[1], Reg::RAX);
-                self.a.alu_rm(Alu::Cmp, Size::B64, ir, Mem::base(lr, 8));
-                self.trap_if(Cond::Ae, "index out of bounds");
+                // `index_unchecked`: the optimizer has shown the index to be in bounds.
+                if name != "index_unchecked" {
+                    self.a.alu_rm(Alu::Cmp, Size::B64, ir, Mem::base(lr, 8));
+                    self.trap_if(Cond::Ae, "index out of bounds");
+                }
                 let w = self.dest(v);
                 self.a.load(Size::B64, w, Mem::indexed(lr, ir, 8, 24));
                 if self.is_heap(self.f.ty(v)) {

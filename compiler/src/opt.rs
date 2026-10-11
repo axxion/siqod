@@ -15,7 +15,9 @@
 //! - `SROA`: a struct or tuple that travels through a block parameter and is only taken apart is
 //!   passed as its fields (the allocation of every new value disappears),
 //! - `INLINE`: small, single-use and `@inline` functions are copied into their callers (callees
-//!   first, so each is optimized before it is copied).
+//!   first, so each is optimized before it is copied),
+//! - `LOOP`: instructions of a loop that cannot trap and do not change in it move in front of it, and
+//!   `xs[i]` in `for i in 0..xs.len()` loses its bounds check.
 //!
 //! `selfhost/src/opt.sq` is the same algorithm, step by step: the two must produce the same SIR.
 
@@ -30,7 +32,8 @@ pub const CFG: u32 = 8;
 pub const DCE: u32 = 16;
 pub const INLINE: u32 = 32;
 pub const SROA: u32 = 64;
-pub const ALL: u32 = 127;
+pub const LOOP: u32 = 128;
+pub const ALL: u32 = 255;
 
 /// Rounds of the pass pipeline at most.
 const ROUNDS: usize = 16;
@@ -49,9 +52,10 @@ pub fn parse_passes(list: &str) -> Result<u32, String> {
             "dce" => DCE,
             "sroa" => SROA,
             "inline" => INLINE,
+            "loop" => LOOP,
             "all" => ALL,
             "none" | "" => 0,
-            other => return Err(format!("unknown optimization pass `{other}`; expected fold, params, branch, cfg, dce, sroa, inline, all or none")),
+            other => return Err(format!("unknown optimization pass `{other}`; expected fold, params, branch, cfg, dce, sroa, inline, loop, all or none")),
         };
     }
     Ok(mask)
@@ -107,6 +111,10 @@ pub fn optimize(f: &mut Func, cx: &TyCtx, passes: u32) {
             check(f, "sroa");
             changed |= vsplit(f, cx);
             check(f, "vsplit");
+        }
+        if passes & LOOP != 0 {
+            changed |= loops(f, cx);
+            check(f, "loops");
         }
         if passes & DCE != 0 {
             changed |= dce(f, cx);
@@ -1691,4 +1699,251 @@ fn vsplit(f: &mut Func, cx: &TyCtx) -> bool {
     apply(f, &rep);
     strip_params(f, &strip);
     true
+}
+
+// ---------------------------------------------------------------------------------- loops
+
+/// Blocks reachable from the entry without entering `skip`.
+fn reach_without(f: &Func, skip: usize) -> Vec<bool> {
+    let mut seen = vec![false; f.blocks.len()];
+    if skip == 0 {
+        return seen;
+    }
+    seen[0] = true;
+    let mut stack = vec![0usize];
+    while let Some(b) = stack.pop() {
+        if let Some(t) = &f.blocks[b].term {
+            for s in t.successors() {
+                let s = s.0 as usize;
+                if s != skip && !seen[s] {
+                    seen[s] = true;
+                    stack.push(s);
+                }
+            }
+        }
+    }
+    seen
+}
+
+/// A natural loop: its header, the blocks of its body (the header included) and the block that
+/// enters the header from outside, which ends in a jump to it.
+struct Loop {
+    head: usize,
+    body: Vec<bool>,
+    pre: usize,
+}
+
+/// The loops of `f` that have a single outside entry, inner loops before the loops around them.
+fn find_loops(f: &Func) -> Vec<Loop> {
+    let nb = f.blocks.len();
+    let order = f.rpo();
+    let mut pos = vec![usize::MAX; nb];
+    for (i, b) in order.iter().enumerate() {
+        pos[b.0 as usize] = i;
+    }
+    let mut preds: Vec<Vec<usize>> = vec![vec![]; nb];
+    for b in &order {
+        if let Some(t) = &f.blocks[b.0 as usize].term {
+            for s in t.successors() {
+                preds[s.0 as usize].push(b.0 as usize);
+            }
+        }
+    }
+    let mut out = vec![];
+    for hb in order.iter().rev() {
+        let h = hb.0 as usize;
+        if h == 0 || !preds[h].iter().any(|&p| pos[p] >= pos[h]) {
+            continue;
+        }
+        let r = reach_without(f, h);
+        let latches: Vec<usize> = preds[h].iter().copied().filter(|&p| !r[p]).collect();
+        if latches.is_empty() {
+            continue;
+        }
+        let mut body = vec![false; nb];
+        body[h] = true;
+        let mut stack = vec![];
+        for &l in &latches {
+            if !body[l] {
+                body[l] = true;
+                stack.push(l);
+            }
+        }
+        while let Some(b) = stack.pop() {
+            for &p in &preds[b] {
+                if !body[p] {
+                    body[p] = true;
+                    stack.push(p);
+                }
+            }
+        }
+        // A loop that can be entered elsewhere than at its header is left alone.
+        if (0..nb).any(|b| body[b] && b != h && r[b]) {
+            continue;
+        }
+        let outside: Vec<usize> = preds[h].iter().copied().filter(|&p| !body[p]).collect();
+        if outside.len() != 1 || !matches!(&f.blocks[outside[0]].term, Some(Term::Jump(t, _)) if t.0 as usize == h) {
+            continue;
+        }
+        out.push(Loop { head: h, body, pre: outside[0] });
+    }
+    out
+}
+
+/// Instructions that can move out of a loop: no effect, no trap, no allocation.
+fn hoistable(f: &Func, cx: &TyCtx, inst: &Inst) -> bool {
+    match inst {
+        Inst::Bin(..) | Inst::Un(..) => is_pure(f, cx, inst),
+        Inst::Tag(_) | Inst::Field(..) | Inst::TupleGet(..) => true,
+        Inst::Builtin(name, _) => matches!(name.as_str(), "len" | "List.len" | "Str.len"),
+        _ => false,
+    }
+}
+
+/// Move the instructions of the loop whose operands do not change in it to the block before it.
+/// A constant operand is copied there (the constant stays for its other users).
+fn hoist(f: &mut Func, cx: &TyCtx, lp: &Loop, pos: &[usize]) -> bool {
+    let nb = f.blocks.len();
+    let mut def_in = vec![usize::MAX; f.values.len()];
+    for (b, blk) in f.blocks.iter().enumerate() {
+        for p in &blk.params {
+            def_in[p.0 as usize] = b;
+        }
+        for v in &blk.insts {
+            def_in[v.0 as usize] = b;
+        }
+    }
+    let mut blocks: Vec<usize> = (0..nb).filter(|&b| lp.body[b]).collect();
+    blocks.sort_by_key(|&b| pos[b]);
+    let mut changed = false;
+    for b in blocks {
+        for v in f.blocks[b].insts.clone() {
+            let ValueDef::Inst(inst) = f.values[v.0 as usize].def.clone() else { continue };
+            if !hoistable(f, cx, &inst) {
+                continue;
+            }
+            let inside = |u: Value, f: &Func, def_in: &[usize]| def_in[u.0 as usize] != usize::MAX && lp.body[def_in[u.0 as usize]] && const_of(f, u).is_none();
+            if inst.uses().iter().any(|&u| inside(u, f, &def_in)) {
+                continue;
+            }
+            let mut copies: Vec<(Value, Value)> = vec![];
+            for u in inst.uses() {
+                if def_in[u.0 as usize] != usize::MAX && lp.body[def_in[u.0 as usize]] && !copies.iter().any(|c| c.0 == u) {
+                    let c = const_of(f, u).cloned().unwrap();
+                    let ty = f.ty(u);
+                    let k = f.push(BlockId(lp.pre as u32), Inst::Const(c), ty);
+                    def_in.push(lp.pre);
+                    copies.push((u, k));
+                }
+            }
+            if !copies.is_empty() {
+                let moved = remap_inst(&inst, &|u| copies.iter().find(|c| c.0 == u).map_or(u, |c| c.1));
+                f.values[v.0 as usize].def = ValueDef::Inst(moved);
+            }
+            f.blocks[b].insts.retain(|&x| x != v);
+            f.blocks[lp.pre].insts.push(v);
+            def_in[v.0 as usize] = lp.pre;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// `for i in 0..xs.len() { ... xs[i] ... }`: a counter that starts at a constant from zero up, only grows
+/// by positive constants, and is below `len(xs)` where the body runs, indexes `xs` within bounds.
+fn unchecked_indexing(f: &mut Func, cx: &TyCtx, lp: &Loop) -> bool {
+    let nb = f.blocks.len();
+    let h = lp.head;
+    let Some(Term::Branch(c, t, _, _, _)) = f.blocks[h].term.clone() else { return false };
+    let t = t.0 as usize;
+    if !lp.body[t] {
+        return false;
+    }
+    let ValueDef::Inst(Inst::Bin(op, x, y)) = f.values[c.0 as usize].def.clone() else { return false };
+    let (i, n) = match op {
+        BinOp::Lt => (x, y),
+        BinOp::Gt => (y, x),
+        _ => return false,
+    };
+    let ValueDef::Param(pb, k) = f.values[i.0 as usize].def else { return false };
+    if pb.0 as usize != h || int_ty(f, cx, i).is_none() {
+        return false;
+    }
+    let k = k as usize;
+    // The length is that of a list.
+    let ValueDef::Inst(Inst::Builtin(len, ys)) = f.values[n.0 as usize].def.clone() else { return false };
+    if (len != "List.len" && len != "len") || ys.len() != 1 {
+        return false;
+    }
+    // The body is entered from the test only.
+    let mut entries = 0;
+    for b in 0..nb {
+        if let Some(term) = &f.blocks[b].term {
+            entries += term.successors().iter().filter(|s| s.0 as usize == t).count();
+        }
+    }
+    if entries != 1 {
+        return false;
+    }
+    // The counter starts at a constant from zero up and grows by a positive constant on every back edge.
+    let Some(Term::Jump(_, start)) = f.blocks[lp.pre].term.clone() else { return false };
+    if !kint(f, cx, start[k]).is_some_and(|c0| c0 >= 0) {
+        return false;
+    }
+    for b in 0..nb {
+        if !lp.body[b] {
+            continue;
+        }
+        let Some(term) = f.blocks[b].term.clone() else { continue };
+        for (target, args) in edges(&term) {
+            if target.0 as usize != h {
+                continue;
+            }
+            let ValueDef::Inst(Inst::Bin(BinOp::Add, a, b2)) = f.values[args[k].0 as usize].def.clone() else { return false };
+            let step = if a == i { b2 } else if b2 == i { a } else { return false };
+            if !kint(f, cx, step).is_some_and(|s| s >= 1) {
+                return false;
+            }
+        }
+    }
+    // Blocks where `i < n` holds: those that only the true edge of the test leads to.
+    let r = reach_without(f, t);
+    let mut changed = false;
+    for b in 0..nb {
+        if !lp.body[b] || (b != t && r[b]) {
+            continue;
+        }
+        for v in f.blocks[b].insts.clone() {
+            if let ValueDef::Inst(Inst::Builtin(name, args)) = &f.values[v.0 as usize].def
+                && name == "index"
+                && args[1] == i
+                && args[0] == ys[0]
+            {
+                let args = args.clone();
+                f.values[v.0 as usize].def = ValueDef::Inst(Inst::Builtin("index_unchecked".into(), args));
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+fn loops(f: &mut Func, cx: &TyCtx) -> bool {
+    let ls = find_loops(f);
+    if ls.is_empty() {
+        return false;
+    }
+    let order = f.rpo();
+    let mut pos = vec![usize::MAX; f.blocks.len()];
+    for (i, b) in order.iter().enumerate() {
+        pos[b.0 as usize] = i;
+    }
+    let mut changed = false;
+    for lp in &ls {
+        changed |= hoist(f, cx, lp, &pos);
+    }
+    for lp in &ls {
+        changed |= unchecked_indexing(f, cx, lp);
+    }
+    changed
 }

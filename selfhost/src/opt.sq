@@ -10,6 +10,8 @@
 // - BRANCH: `branch` and `switch` on constants, equal targets, `not`
 // - CFG: unreachable blocks, jump threading, merging a block into its only predecessor
 // - DCE: unused pure instructions and block parameters
+// - LOOP: instructions of a loop that cannot trap and do not change in it move in front of it, and
+//   `xs[i]` in `for i in 0..xs.len()` loses its bounds check
 use pkg.sir
 use pkg.tyctx
 use pkg.types
@@ -20,7 +22,8 @@ pub const CFG=8
 pub const DCE=16
 pub const INLINE=32
 pub const SROA=64
-pub const ALL=127
+pub const LOOP=128
+pub const ALL=255
 const ROUNDS=16
 // Constants are folded only when they are this small, so the arithmetic cannot overflow 64 bits.
 const LIM=2147483648
@@ -43,11 +46,13 @@ mask=mask|DCE
 mask=mask|SROA
 }else if name=="inline"{
 mask=mask|INLINE
+}else if name=="loop"{
+mask=mask|LOOP
 }else if name=="all"{
 mask=mask|ALL
 }else if name=="none"or name==""{
 }else{
-return err("unknown optimization pass `{name}`; expected fold, params, branch, cfg, dce, sroa, inline, all or none")
+return err("unknown optimization pass `{name}`; expected fold, params, branch, cfg, dce, sroa, inline, loop, all or none")
 }
 }
 ok(mask)
@@ -128,6 +133,11 @@ if sroa(mut f){
 changed=true
 }
 if vsplit(mut f){
+changed=true
+}
+}
+if passes&LOOP!=0{
+if loop_pass(mut f){
 changed=true
 }
 }
@@ -2348,4 +2358,418 @@ none=>{}
 }
 let noargs:List[Int]=[]
 f.blocks[b].term=some(sir.Term.TJump(base,noargs))
+}
+// ---------------------------------------------------------------------------------- loops
+// Blocks reachable from the entry without entering `skip`.
+fn reach_without(f:sir.Func,skip:Int)->List[Bool]{
+var seen:List[Bool]=[]
+for _b in 0..f.blocks.len(){
+seen.push(false)
+}
+if skip==0{
+return seen
+}
+seen.set(0,true)
+var stack:List[Int]=[0]
+while not stack.is_empty(){
+let b=stack.pop().unwrap_or(0)
+match f.blocks[b].term{
+some(t)=>{
+for s in sir.term_successors(t){
+if s!=skip and not seen[s]{
+seen.set(s,true)
+stack.push(s)
+}
+}
+}
+none=>{}
+}
+}
+seen
+}
+// A natural loop: its header, the blocks of its body (the header included) and the block that enters the
+// header from outside, which ends in a jump to it.
+struct Loop{
+head:Int
+body:List[Bool]
+pre:Int
+}
+// The loops of `f` that have a single outside entry, inner loops before the loops around them.
+fn find_loops(f:sir.Func)->List[Loop]{
+let nb=f.blocks.len()
+let order=f.rpo()
+var pos:List[Int]=[]
+for _b in 0..nb{
+pos.push(-1)
+}
+for i in 0..order.len(){
+pos.set(order[i],i)
+}
+var preds:List[List[Int]]=[]
+for _b in 0..nb{
+preds.push([])
+}
+for b in order{
+match f.blocks[b].term{
+some(t)=>{
+for s in sir.term_successors(t){
+preds[s].push(b)
+}
+}
+none=>{}
+}
+}
+var out:List[Loop]=[]
+for oi in 0..order.len(){
+let h=order[order.len()-1-oi]
+if h==0{
+continue
+}
+var back=false
+for p in preds[h]{
+if pos[p]>=pos[h]{
+back=true
+}
+}
+if not back{
+continue
+}
+let r=reach_without(f,h)
+var latches:List[Int]=[]
+for p in preds[h]{
+if not r[p]{
+latches.push(p)
+}
+}
+if latches.is_empty(){
+continue
+}
+var body:List[Bool]=[]
+for _b in 0..nb{
+body.push(false)
+}
+body.set(h,true)
+var stack:List[Int]=[]
+for l in latches{
+if not body[l]{
+body.set(l,true)
+stack.push(l)
+}
+}
+while not stack.is_empty(){
+let b=stack.pop().unwrap_or(0)
+for p in preds[b]{
+if not body[p]{
+body.set(p,true)
+stack.push(p)
+}
+}
+}
+// A loop that can be entered elsewhere than at its header is left alone.
+var entered=false
+for b in 0..nb{
+if body[b]and b!=h and r[b]{
+entered=true
+}
+}
+if entered{
+continue
+}
+var outside:List[Int]=[]
+for p in preds[h]{
+if not body[p]{
+outside.push(p)
+}
+}
+if outside.len()!=1{
+continue
+}
+match f.blocks[outside[0]].term{
+some(TJump(t,_))=>{
+if t==h{
+out.push(Loop{head:h,body:body,pre:outside[0]})
+}
+}
+_=>{}
+}
+}
+out
+}
+fn is_const(f:sir.Func,v:Int)->Bool{
+match const_of(f,v){
+some(_)=>true
+none=>false
+}
+}
+// Instructions that can move out of a loop: no effect, no trap, no allocation.
+fn hoistable(f:sir.Func,inst:sir.Inst)->Bool{
+match inst{
+IBin(_,_,_)=>is_pure(f,inst)
+IUn(_,_)=>is_pure(f,inst)
+ITag(_)=>true
+IField(_,_)=>true
+ITupleGet(_,_)=>true
+IBuiltin(name,_)=>name=="len"or name=="List.len"or name=="Str.len"
+_=>false
+}
+}
+// Move the instructions of the loop whose operands do not change in it to the block before it. A
+// constant operand is copied there (the constant stays for its other users).
+fn hoist(mut f:sir.Func,lp:Loop,pos:List[Int])->Bool{
+let nb=f.blocks.len()
+var def_in:List[Int]=[]
+for _v in 0..f.values.len(){
+def_in.push(-1)
+}
+for b in 0..nb{
+for p in f.blocks[b].params{
+def_in.set(p,b)
+}
+for v in f.blocks[b].insts{
+def_in.set(v,b)
+}
+}
+var keys:List[Int]=[]
+for b in 0..nb{
+if lp.body[b]{
+keys.push(pos[b]*4294967296+b)
+}
+}
+var changed=false
+for key in keys.sorted(){
+let b=key%4294967296
+for v in f.blocks[b].insts{
+match f.values[v].def{
+DInst(inst)=>{
+if not hoistable(f,inst){
+continue
+}
+var movable=true
+for u in sir.inst_uses(inst){
+if def_in[u]>=0 and lp.body[def_in[u]]and not is_const(f,u){
+movable=false
+}
+}
+if not movable{
+continue
+}
+var copies:List[(Int,Int)]=[]
+for u in sir.inst_uses(inst){
+if def_in[u]>=0 and lp.body[def_in[u]]{
+var seen=false
+for c in copies{
+if c.0==u{
+seen=true
+}
+}
+if not seen{
+match const_of(f,u){
+some(cv)=>{
+let k=f.push(lp.pre,sir.Inst.IConst(cv),f.values[u].ty)
+def_in.push(lp.pre)
+copies.push((u,k))
+}
+none=>{}
+}
+}
+}
+}
+if not copies.is_empty(){
+var m=identity(f.values.len())
+for c in copies{
+m.set(c.0,c.1)
+}
+f.values[v].def=sir.ValueDef.DInst(remap_inst(inst,m))
+}
+var kept:List[Int]=[]
+for x in f.blocks[b].insts{
+if x!=v{
+kept.push(x)
+}
+}
+f.blocks[b].insts=kept
+f.blocks[lp.pre].insts.push(v)
+def_in.set(v,lp.pre)
+changed=true
+}
+DParam(_,_)=>{}
+}
+}
+}
+changed
+}
+// `for i in 0..xs.len() { ... xs[i] ... }`: a counter that starts at a constant from zero up, only grows by
+// positive constants, and is below `len(xs)` where the body runs, indexes `xs` within bounds.
+fn unchecked_indexing(mut f:sir.Func,lp:Loop)->Bool{
+let nb=f.blocks.len()
+let h=lp.head
+var c=0
+var t=0
+match f.blocks[h].term{
+some(TBranch(c0,t0,_,_,_))=>{
+c=c0
+t=t0
+}
+_=>return false
+}
+if not lp.body[t]{
+return false
+}
+var i=0
+var n=0
+match f.values[c].def{
+DInst(IBin(op,x,y))=>{
+if op==sir.SBin.Lt{
+i=x
+n=y
+}else if op==sir.SBin.Gt{
+i=y
+n=x
+}else{
+return false
+}
+}
+_=>return false
+}
+var k=0
+match f.values[i].def{
+DParam(pb,k0)=>{
+if pb!=h{
+return false
+}
+k=k0
+}
+_=>return false
+}
+match int_ty(f,i){
+some(_)=>{}
+none=>return false
+}
+// The length is that of a list.
+var list=-1
+match f.values[n].def{
+DInst(IBuiltin(len,ys))=>{
+if(len!="List.len"and len!="len")or ys.len()!=1{
+return false
+}
+list=ys[0]
+}
+_=>return false
+}
+// The body is entered from the test only.
+var entries=0
+for b in 0..nb{
+match f.blocks[b].term{
+some(term)=>{
+for s in sir.term_successors(term){
+if s==t{
+entries+=1
+}
+}
+}
+none=>{}
+}
+}
+if entries!=1{
+return false
+}
+// The counter starts at a constant from zero up and grows by a positive constant on every back edge.
+var start:List[Int]=[]
+match f.blocks[lp.pre].term{
+some(TJump(_,args))=>start=args
+_=>return false
+}
+match kint(f,start[k]){
+some(c0)=>{
+if c0<0{
+return false
+}
+}
+none=>return false
+}
+for b in 0..nb{
+if not lp.body[b]{
+continue
+}
+match f.blocks[b].term{
+some(term)=>{
+for e in edges(term){
+if e.0!=h{
+continue
+}
+match f.values[e.1[k]].def{
+DInst(IBin(op,a,b2))=>{
+if op!=sir.SBin.Add{
+return false
+}
+var step=-1
+if a==i{
+step=b2
+}else if b2==i{
+step=a
+}else{
+return false
+}
+match kint(f,step){
+some(s)=>{
+if s<1{
+return false
+}
+}
+none=>return false
+}
+}
+_=>return false
+}
+}
+}
+none=>{}
+}
+}
+// Blocks where `i < n` holds: those that only the true edge of the test leads to.
+let r=reach_without(f,t)
+var changed=false
+for b in 0..nb{
+if not lp.body[b]or(b!=t and r[b]){
+continue
+}
+for v in f.blocks[b].insts{
+match f.values[v].def{
+DInst(IBuiltin(name,args))=>{
+if name=="index"and args[1]==i and args[0]==list{
+f.values[v].def=sir.ValueDef.DInst(sir.Inst.IBuiltin("index_unchecked",args))
+changed=true
+}
+}
+_=>{}
+}
+}
+}
+changed
+}
+fn loop_pass(mut f:sir.Func)->Bool{
+let ls=find_loops(f)
+if ls.is_empty(){
+return false
+}
+let order=f.rpo()
+var pos:List[Int]=[]
+for _b in 0..f.blocks.len(){
+pos.push(-1)
+}
+for i in 0..order.len(){
+pos.set(order[i],i)
+}
+var changed=false
+for lp in ls{
+if hoist(mut f,lp,pos){
+changed=true
+}
+}
+for lp in ls{
+if unchecked_indexing(mut f,lp){
+changed=true
+}
+}
+changed
 }

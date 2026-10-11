@@ -50,7 +50,7 @@ fn interpret(text: &str, passes: u32) -> Option<(String, Option<String>)> {
     })
 }
 
-const SINGLE: [(&str, u32); 7] = [("fold", opt::FOLD), ("params", opt::PARAMS), ("branch", opt::BRANCH), ("cfg", opt::CFG), ("dce", opt::DCE), ("sroa", opt::SROA), ("inline", opt::INLINE)];
+const SINGLE: [(&str, u32); 8] = [("fold", opt::FOLD), ("params", opt::PARAMS), ("branch", opt::BRANCH), ("cfg", opt::CFG), ("dce", opt::DCE), ("sroa", opt::SROA), ("inline", opt::INLINE), ("loop", opt::LOOP)];
 
 #[test]
 fn the_interpreter_sees_no_difference() {
@@ -340,4 +340,97 @@ fn a_call_inside_an_in_place_update_is_not_inlined() {
     let src = "struct S {\n    items: List[Int]\n}\nfn pick(x: Int) -> Int {\n    if x > 2 { x } else { 0 - x }\n}\nfn add(mut s: S, x: Int) {\n    s.items.push(pick(x))\n}\npub fn main() -> Int {\n    var s = S { items: [] }\n    add(mut s, 5)\n    s.items.len()\n}\n";
     let text = func(&sir(src, opt::ALL), "add");
     assert!(text.contains("call pick") && text.contains("take_field") && text.contains("put_field"), "{text}");
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Loops.
+
+/// The lines of the block of `text` that starts with `head` (`b2(`), up to the next block.
+fn block_text(text: &str, head: &str) -> String {
+    let mut out = vec![];
+    let mut inside = false;
+    for l in text.lines() {
+        if l.starts_with(head) {
+            inside = true;
+        } else if inside && (l.starts_with('b') || l == "}") {
+            break;
+        }
+        if inside {
+            out.push(l);
+        }
+    }
+    out.join("\n")
+}
+
+#[test]
+fn work_that_does_not_change_in_a_loop_moves_in_front_of_it() {
+    let src = "fn f(xs: List[Int], a: Int, b: Int) -> Int {\n    var t = 0\n    for i in 0..xs.len() {\n        t += xs[i] + (a & b) + (a ^ 5) % 7\n    }\n    t\n}\npub fn main() -> Int {\n    f([1, 2, 3], 12, 10)\n}\n";
+    let without = func(&sir(src, opt::ALL & !opt::LOOP), "f");
+    let body = block_text(&without, "b2(");
+    assert!(body.contains(" and ") && body.contains(" xor ") && body.contains(" rem "), "{without}");
+    let with = func(&sir(src, opt::ALL), "f");
+    let (entry, body) = (block_text(&with, "b0("), block_text(&with, "b2("));
+    assert!(entry.contains(" and ") && entry.contains(" xor ") && entry.contains(" rem "), "{with}");
+    assert!(!body.contains(" and ") && !body.contains(" xor ") && !body.contains(" rem "), "{with}");
+    // The constants it needs are copied; the others stay for the loop.
+    assert_eq!(interpret(src, opt::ALL), interpret(src, 0));
+    // Field and length loads of values that stay the same.
+    let src = "struct C {\n    scale: Int\n    names: List[Str]\n}\nfn f(c: C, n: Int) -> Int {\n    var t = 0\n    for i in 0..n {\n        t += c.names.len() + c.scale * i\n    }\n    t\n}\npub fn main() -> Int {\n    f(C { scale: 2, names: [\"a\"] }, 4)\n}\n";
+    let with = func(&sir(src, opt::ALL), "f");
+    let (entry, body) = (block_text(&with, "b0("), block_text(&with, "b2("));
+    assert!(entry.contains("List.len") && entry.contains("field v0.0"), "{with}");
+    assert!(!body.contains("List.len") && !body.contains("field") && body.contains(" mul "), "{with}");
+    assert_eq!(interpret(src, opt::ALL), interpret(src, 0));
+}
+
+#[test]
+fn work_that_can_trap_stays_in_the_loop() {
+    // `a / b` and `a * b` do not change, but a loop that runs zero times must not trap.
+    let src = "fn f(n: Int, a: Int, b: Int) -> Int {\n    var t = 0\n    for _i in 0..n {\n        t += a / b + a * b\n    }\n    t\n}\npub fn main() -> Int {\n    f(0, 1, 0)\n}\n";
+    let with = func(&sir(src, opt::ALL), "f");
+    let body = block_text(&with, "b2(");
+    assert!(body.contains(" div ") && body.contains(" mul "), "{with}");
+    assert_eq!(interpret(src, opt::ALL), interpret(src, 0));
+    assert_eq!(interpret(src, opt::ALL).unwrap().1, None);
+    // With iterations, the division traps as before.
+    let src = src.replace("f(0, 1, 0)", "f(2, 1, 0)");
+    assert_eq!(interpret(&src, opt::ALL).unwrap().1.as_deref(), Some("division by zero"));
+}
+
+#[test]
+fn bounds_checks_go_where_the_index_is_proven() {
+    let make = |loop_: &str| format!("fn f(xs: List[Int], ys: List[Int], n: Int) -> Int {{\n    var t = 0\n{loop_}    t\n}}\npub fn main() -> Int {{\n    f([1, 2, 3], [4], 3)\n}}\n");
+    let text = |loop_: &str| func(&sir(&make(loop_), opt::ALL), "f");
+    // A counter below the length of the list it indexes.
+    let t = text("    for i in 0..xs.len() {\n        t += xs[i]\n    }\n");
+    assert!(t.contains("index_unchecked") && !t.contains("builtin index("), "{t}");
+    let t = text("    var i = 1\n    while i < xs.len() {\n        t += xs[i]\n        i += 2\n    }\n");
+    assert!(t.contains("index_unchecked") && !t.contains("builtin index("), "{t}");
+    let t = text("    for x in xs {\n        t += x\n    }\n");
+    assert!(t.contains("index_unchecked"), "{t}");
+    // Not proven: another bound, another list, a bound one past the length, a counter that starts below
+    // zero, a list that is replaced in the loop.
+    for l in [
+        "    for i in 0..n {\n        t += xs[i]\n    }\n",
+        "    for i in 0..xs.len() {\n        t += ys[i]\n    }\n",
+        "    for i in 0..xs.len() + 1 {\n        t += xs[i]\n    }\n",
+        "    for i in -1..xs.len() {\n        t += xs[i + 1]\n    }\n",
+        "    var zs = xs\n    for i in 0..xs.len() {\n        t += zs[i]\n        zs = ys\n    }\n",
+    ] {
+        let t = text(l);
+        assert!(!t.contains("index_unchecked"), "{l}\n{t}");
+    }
+    // The index in the loop at hand only: after the loop the check stays.
+    let t = text("    for i in 0..xs.len() {\n        t += xs[i]\n    }\n    t += xs[n]\n");
+    assert!(t.contains("index_unchecked") && t.contains("builtin index("), "{t}");
+}
+
+#[test]
+fn an_unproven_index_still_traps_in_a_loop() {
+    let src = "fn f(xs: List[Int]) -> Int {\n    var t = 0\n    for i in 0..xs.len() + 1 {\n        t += xs[i]\n    }\n    t\n}\npub fn main() -> Int {\n    f([1, 2, 3])\n}\n";
+    for passes in [0, opt::ALL] {
+        let trap = interpret(src, passes).unwrap().1.unwrap();
+        assert!(trap.contains("out of bounds"), "passes {passes}: {trap}");
+    }
+    assert_eq!(interpret(src, 0), interpret(src, opt::ALL));
 }
