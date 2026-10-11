@@ -115,3 +115,27 @@ Interleaved runs of the same program (`scaled/sort.sq`: 3 M pseudo-random intege
 | Rust -O `sort_unstable` | 0.068 s (0.065) | 0.058 s |
 
 4.0x faster, level with Rust's stable sort and 1.5x behind its unstable one. The 3 passes over 24 MB (11-bit digits, 2048 counters that fit the L1 cache) are about 30 ms; the rest is building the list and the copy that `sorted` makes.
+
+### P.12 and P.7: register hints, frameless functions, loop pass
+
+Interleaved runs of the same sources compiled by the compiler before these two (A, commit 91ab266, the build before this work) and after (B); median of 21 (41 for `fib`), minimum in brackets, the start of an empty program (10-20 ms) subtracted; the machine was shared with builds, so differences of a few percent are noise:
+
+| workload | A | B | speedup |
+|---|---|---|---|
+| `fib(40)` (`scaled/fib.sq`) | 0.424 s (0.409) | 0.385 s (0.372) | 1.10x |
+| 160 M iterations of `(i*j)%7` | 0.151 s (0.136) | 0.146 s (0.137) | 1.03x |
+| 100 000 sums of a 1 000-element list with `for i in 0..xs.len()` (`scaled/scan.sq`, new) | 0.065 s (0.062) | 0.041 s (0.040) | 1.6x |
+| 10 M `m.get(k).unwrap_or(0)` | 0.569 s (0.556) | 0.463 s (0.452) | 1.23x |
+| 200 M `p = step(p)`, 20 M `push`, 20 M `set`, 50 M index, counts over 3 M words | | | +-5% (noise) |
+
+Against Rust `-O` (`scaled.py`, median of 9): `fib(40)` 0.389 s against 0.209 s (1.9x; it was 1.9x too at the start of this work, 0.41 against 0.22), the 160 M loop 0.132 against 0.101 (1.3x), 50 M index 0.035 against 0.031, `alloc` 0.566 against 0.521, `mapget` 0.462 against 0.311. `scan` is 0.04 s against about 0.003 s: Rust vectorises the sum, which Siqod does not (P.12b).
+
+What moved and what did not:
+
+- **`fib` is down by only 10% although the recursive path shrank from 31 to 24 instructions and the leaf path from 15 to 12.** The cost is the call, the return and the pushes and pops of two callee-saved registers on every call, including the leaf calls that need none of it; the work in between is small. Getting the rest means shrink-wrapping and not saving registers on the leaf path (P.12b), not fewer moves.
+- **The loop benchmark is unchanged although its inner loop lost four moves.** Its time is the multiplication, the magic-number division and the dependency chain through the sum; and, to the point, the first version was 30% slower for another reason: the loop's branches had moved to different places relative to 32-byte lines (probably the decoder or branch-predictor effects of a branch near a 32-byte boundary; not investigated further). Padding the loop header to 16 bytes made it level again; 32 bytes gave the same. Code position alone can change a tight loop by that much, so differences below 5% between builds of this compiler mean nothing.
+- **Loop rotation (P.2b) was tried** (the loop test moved behind the body, a jump into it from the entry): 0.146 s to 0.143 s on the loop benchmark, nothing elsewhere. Not adopted.
+- **Overflow checks of counters**: the machine code of `add rsi, 1; jo trap` is one never-taken branch. With the check removed for every `x + 1` (not kept in the compiler, only to measure) the loop, `scan` and `index` benchmarks ran the same to the millisecond. P.7b stays open for the other reasons it was on the list (it would make other analyses possible), not for speed.
+- **`scan` and `mapget` gain from the loop pass.** `for i in 0..xs.len() { t += xs[i] }` is the add and the load: the bounds check is gone and the list header is not touched. `Map.find` is a binary search in a loop; its loads of the field and the length move out of the loop.
+
+Compiler: the Rust compiler still builds the 31 000 lines of `selfhost/` in 1.2 s; the Siqod compiler built by it compiles them in about 7 s on a loaded machine (6-7 s before), so the new pass costs nothing noticeable.
