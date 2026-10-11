@@ -52,3 +52,19 @@ The gain is about half of what the analysis predicted (3-4x for push/set, 2.5x f
 ### P.3: standard-library rewrites
 
 Interleaved before/after runs (best of 9, loaded machine, on top of P.1): sort of 3 M integers 1.029 s to 0.614 s (1.68x), counts over 3 M words 1.332 s to 0.708 s (1.88x). Since P.0 the sort is about 2.9x faster (2.06 s to 0.61 s under similar load) and counts about 2x; the analysis expected 2.5x for the sort from P.1 alone. Still 7x behind Rust `-O` on the sort (per-element bounds and overflow checks, no inlining) and 1.1x on counts, where hashing and allocation of the words dominate.
+
+### P.2, P.4 and division by constants: backend peepholes
+
+Interleaved runs of the same sources built by the compiler before P.2 (A) and after P.2, P.4 and the constant division (B); median of 7 runs, the start of an empty program subtracted, quiet machine:
+
+| workload | before | after | speedup |
+|---|---|---|---|
+| fib(40) | 0.697 s | 0.411 s | 1.70x |
+| 160 M iterations of `(i*j)%7` | 0.315 s | 0.175 s | 1.80x |
+| sort 3 M | 0.597 s | 0.440 s | 1.35x |
+| push 20 M | 0.126 s | 0.095 s | 1.33x |
+| set 20 M | 0.096 s | 0.026 s | 3.65x |
+| index 50 M | 0.098 s | 0.044 s | 2.24x |
+| counts 3 M words | 1.188 s | 1.019 s | 1.17x |
+
+Step by step (each against the one before): P.2 alone gave fib 1.86x, loops 1.46x, sort 1.17x, set and index about 1.27x, push and counts 1.0-1.1x (fib and the loops were predicted at 1.5-1.8x and about 2x: fib met it, the loop did not because `idiv` stayed). P.4 added set 2.5x, push 1.41x, sort 1.21x, counts 1.18x; division of signed (and narrow unsigned) values by a constant from 2 to 2^31-1 by multiplication added loops 1.33x and index 1.69x. Not done: loop rotation (the back edge costs the same number of taken branches), reusing an operand's register for the result and block-parameter coalescing (the allocator still gives every result a fresh register, so loops keep a `mov` per carried value; P.12), inline `insert`/`remove`, inline `set` for lists of heap values. fib is still about 1.9x and the loop about 1.2x behind Rust `-O` (measured in the same run: fib 0.215 s, loops 0.153 s).
