@@ -139,3 +139,21 @@ What moved and what did not:
 - **`scan` and `mapget` gain from the loop pass.** `for i in 0..xs.len() { t += xs[i] }` is the add and the load: the bounds check is gone and the list header is not touched. `Map.find` is a binary search in a loop; its loads of the field and the length move out of the loop.
 
 Compiler: the Rust compiler still builds the 31 000 lines of `selfhost/` in 1.2 s; the Siqod compiler built by it compiles them in about 7 s on a loaded machine (6-7 s before), so the new pass costs nothing noticeable.
+
+### P.8: hash tables for `Map` and `Set`
+
+Interleaved runs of the same programs compiled by the compiler before (A: sorted arrays, 8 size classes in the allocator) and after (B); median of 9, the start of an empty program (10 ms) included; Rust `-O` with `std::collections::HashMap` (SipHash) for reference (the older `counts.rs`/`mapget.rs` use `BTreeMap`, kept):
+
+| workload | A | B | Rust HashMap |
+|---|---|---|---|
+| counts over 3 M words (5 003 distinct, `scaled/counts.sq`) | 0.538 s | 0.270 s | 0.447 s (`counts_hash.rs`) |
+| 10 M `Map.get` over 5 000 keys (`scaled/mapget.sq`) | 0.479 s | 0.124 s | 0.087 s (`mapget_hash.rs`) |
+| 1 M random inserts, 1 M lookups (`scaled/mapbuild.sq`) | minutes (quadratic) | 0.221 s | 0.161 s |
+| 1 M ascending inserts, 1 M lookups | 0.126 s | 0.208 s | |
+| 300 000 maps of 5 text keys | 0.091 s | 0.095 s | |
+| 30 000 maps of 60 random keys | 0.131 s | 0.158 s | |
+| 50 000 text keys, 1 M lookups | 0.305 s | 0.058 s | |
+| 300 keys, 10 M lookups | 0.181 s | 0.074 s | |
+| the Siqod compiler compiles itself (`selfhost/`) | 7.97 s | 4.96 s | |
+
+The first two beat or approach Rust: counts is 1.65x faster than `HashMap` (the words are short and SipHash is slow on them), `Map.get` is 1.4x slower (the loop is 10 M lookups on 5 000 integer keys that fit the cache: the cost is the bounds and overflow checks of the probe, the reference counts of the three lists it touches and the hash, about 9 ns against 7). Building a big map by ascending keys is the case that lost: the sorted array appended in O(1) and the table pays a hash, a probe and the rehash at every doubling (about 100 ns per insert at a million entries, most of it cache misses); a map stays a sorted array while it has fewer than 256 entries, which keeps the many small maps of the compiler as fast as before (60 random keys: 1.2x). Two things found with a sampling profiler (a Python script that suspends the process, reads `rip` and maps it to the labels of the compiler): in a medium-map benchmark 67% of the time was `rt.free` and `rt.alloc`, the allocator mapping and unmapping every block over 2 KiB, which hurts any program with lists over 256 elements; the size classes now go up to 64 KiB. The compiler benefits most from that (8.0 s to 5.0 s for the self-compile, of which the maps are a small part). And the inliner's growth budget was used up by straight-line calls before it reached the call in the hot loop of a small `main`, so the lookup was a call with a heap-allocated `Opt` per iteration; calls in loops go first now.

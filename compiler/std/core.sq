@@ -245,14 +245,9 @@ some(best)
 pub fn counts(self)->Map[T,Int]{
 var m:Map[T,Int]=Map.new()
 for x in self{
-let i=m.find(x)
-if i>=0{
+let i=m.slot(x,0)
 let next=m.values[i]+1
 m.values.set(i,next)
-}else{
-m.keys.insert(0-1-i,x)
-m.values.insert(0-1-i,1)
-}
 }
 m
 }
@@ -982,14 +977,21 @@ err(_)=>none
 }
 }
 }
-/// Keys mapped to values, iterated in ascending key order.
+/// Keys mapped to values, iterated in ascending key order. A map of fewer than 256 entries keeps `keys`
+/// sorted (binary search; insertion in place) and has no `table`. A bigger one keeps the entries in
+/// insertion order in `keys` and `values` and indexes them by open addressing with linear probing:
+/// `table` holds two numbers per slot (the position of an entry plus one, 0 when the slot is empty, and
+/// the hash of its key), the number of slots is a power of two, and at most half of them are in use; the
+/// sorted order is made when it is asked for. Keys that are not numbers, characters, booleans or text
+/// are always in the table (the native code cannot compare them).
 pub struct Map[K,V]{
 keys:List[K]
 values:List[V]
+table:List[Int]
 }
 impl[K:Ord,V]Map[K,V]{
 pub fn new()->Map[K,V]{
-Map{keys:[],values:[]}
+Map{keys:[],values:[],table:[]}
 }
 pub fn len(self)->Int{
 self.keys.len()
@@ -997,19 +999,75 @@ self.keys.len()
 pub fn is_empty(self)->Bool{
 self.keys.is_empty()
 }
-/// The position of `key` when present; otherwise `-1 - p` for the position `p` where it belongs.
+/// The position of `key` among the entries, or a negative number: in a table-less map `-1 - p` for the position `p` where it belongs.
 fn find(self,key:K)->Int{
+let table=self.table
+if table.is_empty(){
+if Int.flat_key(key){
+let keys=self.keys
 var lo=0
-var hi=self.keys.len()
+var hi=keys.len()
 while lo<hi{
 let mid=(lo+hi)/2
-if self.keys[mid]<key{
+if keys[mid]<key{
 lo=mid+1
 }else{
 hi=mid
 }
 }
-if lo<self.keys.len()and self.keys[lo]==key{lo}else{0-1-lo}
+return if lo<keys.len()and keys[lo]==key{lo}else{0-1-lo}
+}
+var i=0
+while i<self.keys.len(){
+if self.keys[i]==key{
+return i
+}
+i+=1
+}
+return 0-1
+}
+let h=Int.hash_of(key)
+table[Int.probe_in(table,self.keys,key,h)]-1
+}
+/// Builds the table with `slots` slots (a power of two) from the old table, or from the keys when there is none.
+fn reindex(mut self,slots:Int){
+var table:List[Int]=List.with_capacity(2*slots)
+var i=0
+while i<2*slots{
+table.push(0)
+i+=1
+}
+let mask=2*slots-2
+let old=self.table
+if old.is_empty(){
+i=0
+while i<self.keys.len(){
+let h=Int.hash_of(self.keys[i])
+var p=h&mask
+while table[p]!=0{
+p=(p+2)&mask
+}
+table.set(p,i+1)
+table.set(p+1,h)
+i+=1
+}
+}else{
+i=0
+while i<old.len(){
+let e=old[i]
+if e!=0{
+let h=old[i+1]
+var p=h&mask
+while table[p]!=0{
+p=(p+2)&mask
+}
+table.set(p,e)
+table.set(p+1,h)
+}
+i+=2
+}
+}
+self.table=table
 }
 pub fn get(self,key:K)->Opt[V]{
 let i=self.find(key)
@@ -1025,46 +1083,177 @@ self.find(key)>=0
 }
 /// Sets `key` to `value`; returns the previous value.
 pub fn insert(mut self,key:K,value:V)->Opt[V]{
+if self.table.is_empty()and not Int.flat_key(key){
+self.reindex(Int.table_size(self.keys.len()+1))
+}
+if self.table.is_empty(){
 let i=self.find(key)
 if i>=0{
 let old=self.values[i]
 self.values.set(i,value)
 return some(old)
 }
+let n=self.keys.len()
+if 0-1-i==n and n<256{
+self.keys.push(key)
+self.values.push(value)
+return none
+}
+if n<256{
 self.keys.insert(0-1-i,key)
 self.values.insert(0-1-i,value)
+return none
+}
+self.reindex(Int.table_size(n+1))
+}
+let h=Int.hash_of(key)
+var p=Int.probe_in(self.table,self.keys,key,h)
+let e=self.table[p]
+if e!=0{
+let old=self.values[e-1]
+self.values.set(e-1,value)
+return some(old)
+}
+if 4*(self.keys.len()+1)>self.table.len(){
+self.reindex(self.table.len())
+p=Int.probe_in(self.table,self.keys,key,h)
+}
+self.table.set(p,self.keys.len()+1)
+self.table.set(p+1,h)
+self.keys.push(key)
+self.values.push(value)
 none
 }
 /// Replaces the value of `key` by `change(value)`, starting from `default` when it is absent (one lookup).
 pub fn update(mut self,key:K,default:V,change:|V|->V){
+if self.table.is_empty()and not Int.flat_key(key){
+self.reindex(Int.table_size(self.keys.len()+1))
+}
+if self.table.is_empty(){
 let i=self.find(key)
 if i>=0{
 let next=change(self.values[i])
 self.values.set(i,next)
-}else{
-self.keys.insert(0-1-i,key)
-self.values.insert(0-1-i,change(default))
+return
 }
+let first=change(default)
+let n=self.keys.len()
+if 0-1-i==n and n<256{
+self.keys.push(key)
+self.values.push(first)
+return
+}
+if n<256{
+self.keys.insert(0-1-i,key)
+self.values.insert(0-1-i,first)
+return
+}
+self.reindex(Int.table_size(n+1))
+let h=Int.hash_of(key)
+let p=Int.probe_in(self.table,self.keys,key,h)
+self.table.set(p,self.keys.len()+1)
+self.table.set(p+1,h)
+self.keys.push(key)
+self.values.push(first)
+return
+}
+let h=Int.hash_of(key)
+var p=Int.probe_in(self.table,self.keys,key,h)
+let e=self.table[p]
+if e!=0{
+let next=change(self.values[e-1])
+self.values.set(e-1,next)
+return
+}
+let first=change(default)
+if 4*(self.keys.len()+1)>self.table.len(){
+self.reindex(self.table.len())
+p=Int.probe_in(self.table,self.keys,key,h)
+}
+self.table.set(p,self.keys.len()+1)
+self.table.set(p+1,h)
+self.keys.push(key)
+self.values.push(first)
 }
 /// `m[k] = value`.
 pub fn put(mut self,key:K,value:V){
+if self.table.is_empty()and not Int.flat_key(key){
+self.reindex(Int.table_size(self.keys.len()+1))
+}
+if self.table.is_empty(){
 let i=self.find(key)
 if i>=0{
 self.values.set(i,value)
-}else{
+return
+}
+let n=self.keys.len()
+if 0-1-i==n and n<256{
+self.keys.push(key)
+self.values.push(value)
+return
+}
+if n<256{
 self.keys.insert(0-1-i,key)
 self.values.insert(0-1-i,value)
+return
 }
+self.reindex(Int.table_size(n+1))
+}
+let h=Int.hash_of(key)
+var p=Int.probe_in(self.table,self.keys,key,h)
+let e=self.table[p]
+if e!=0{
+self.values.set(e-1,value)
+return
+}
+if 4*(self.keys.len()+1)>self.table.len(){
+self.reindex(self.table.len())
+p=Int.probe_in(self.table,self.keys,key,h)
+}
+self.table.set(p,self.keys.len()+1)
+self.table.set(p+1,h)
+self.keys.push(key)
+self.values.push(value)
 }
 /// The position of `key`, inserting it with `start` when absent: the one lookup of `m[k] += d`.
 pub fn slot(mut self,key:K,start:V)->Int{
+if self.table.is_empty()and not Int.flat_key(key){
+self.reindex(Int.table_size(self.keys.len()+1))
+}
+if self.table.is_empty(){
 let i=self.find(key)
 if i>=0{
 return i
 }
+let n=self.keys.len()
+if 0-1-i==n and n<256{
+self.keys.push(key)
+self.values.push(start)
+return n
+}
+if n<256{
 self.keys.insert(0-1-i,key)
 self.values.insert(0-1-i,start)
-0-1-i
+return 0-1-i
+}
+self.reindex(Int.table_size(n+1))
+}
+let h=Int.hash_of(key)
+var p=Int.probe_in(self.table,self.keys,key,h)
+let e=self.table[p]
+if e!=0{
+return e-1
+}
+if 4*(self.keys.len()+1)>self.table.len(){
+self.reindex(self.table.len())
+p=Int.probe_in(self.table,self.keys,key,h)
+}
+let i=self.keys.len()
+self.table.set(p,i+1)
+self.table.set(p+1,h)
+self.keys.push(key)
+self.values.push(start)
+i
 }
 pub fn slot_get(self,i:Int)->V{
 self.values[i]
@@ -1074,28 +1263,84 @@ self.values.set(i,value)
 }
 /// Removes `key`; returns its value.
 pub fn remove(mut self,key:K)->Opt[V]{
+if self.table.is_empty()and not Int.flat_key(key)and not self.keys.is_empty(){
+self.reindex(Int.table_size(self.keys.len()))
+}
+if self.table.is_empty(){
 let i=self.find(key)
 if i<0{
 return none
 }
+if self.keys.len()<256{
 let _k=self.keys.remove(i)
-some(self.values.remove(i))
+return some(self.values.remove(i))
+}
+self.reindex(Int.table_size(self.keys.len()))
+}
+let h=Int.hash_of(key)
+let p=Int.probe_in(self.table,self.keys,key,h)
+let e=self.table[p]
+if e==0{
+return none
+}
+let i=e-1
+let removed=self.values[i]
+let last=self.keys.len()-1
+let mask=self.table.len()-2
+if i!=last{
+// The last entry takes the place of the removed one.
+var q=Int.hash_of(self.keys[last])&mask
+while self.table[q]!=last+1{
+q=(q+2)&mask
+}
+self.table.set(q,i+1)
+let moved_key=self.keys[last]
+let moved_value=self.values[last]
+self.keys.set(i,moved_key)
+self.values.set(i,moved_value)
+}
+self.table.shift_back(p,mask)
+let _k=self.keys.remove(last)
+let _v=self.values.remove(last)
+some(removed)
+}
+/// The positions of the entries in ascending key order.
+fn order(self)->List[Int]{
+let idx=range_to_list(0,self.keys.len())
+idx.sort_by(|i|self.keys[i])
 }
 /// Keys in ascending order.
 pub fn keys(self)->List[K]{
-self.keys
+var out=self.keys
+if not self.table.is_empty(){
+out.sort()
+}
+out
 }
 /// Values in ascending key order.
 pub fn values(self)->List[V]{
-self.values
+if self.table.is_empty(){
+return self.values
+}
+var out:List[V]=List.with_capacity(self.keys.len())
+for i in self.order(){
+out.push(self.values[i])
+}
+out
 }
 /// (key, value) pairs in ascending key order.
 pub fn entries(self)->List[(K,V)]{
-var out=[]
+var out:List[(K,V)]=List.with_capacity(self.keys.len())
+if self.table.is_empty(){
 var i=0
 while i<self.keys.len(){
 out.push((self.keys[i],self.values[i]))
 i+=1
+}
+return out
+}
+for i in self.order(){
+out.push((self.keys[i],self.values[i]))
 }
 out
 }
@@ -1110,13 +1355,15 @@ panic("key not found in map")
 self.values[i]
 }
 }
-/// Distinct values, iterated in ascending order.
+/// Distinct values, iterated in ascending order. Stored like the keys of a `Map`: sorted while there are
+/// fewer than 256, then in insertion order with a hash table.
 pub struct Set[T]{
 items:List[T]
+table:List[Int]
 }
 impl[T:Ord]Set[T]{
 pub fn new()->Set[T]{
-Set{items:[]}
+Set{items:[],table:[]}
 }
 pub fn len(self)->Int{
 self.items.len()
@@ -1124,44 +1371,259 @@ self.items.len()
 pub fn is_empty(self)->Bool{
 self.items.is_empty()
 }
-/// The position of `item` when present; otherwise `-1 - p` for the position `p` where it belongs.
+/// The position of `item` among the items, or a negative number: in a table-less set `-1 - p` for the position `p` where it belongs.
 fn find(self,item:T)->Int{
+let table=self.table
+if table.is_empty(){
+if Int.flat_key(item){
+let items=self.items
 var lo=0
-var hi=self.items.len()
+var hi=items.len()
 while lo<hi{
 let mid=(lo+hi)/2
-if self.items[mid]<item{
+if items[mid]<item{
 lo=mid+1
 }else{
 hi=mid
 }
 }
-if lo<self.items.len()and self.items[lo]==item{lo}else{0-1-lo}
+return if lo<items.len()and items[lo]==item{lo}else{0-1-lo}
+}
+var i=0
+while i<self.items.len(){
+if self.items[i]==item{
+return i
+}
+i+=1
+}
+return 0-1
+}
+let h=Int.hash_of(item)
+table[Int.probe_in(table,self.items,item,h)]-1
+}
+/// Builds the table with `slots` slots (a power of two) from the old table, or from the items when there is none.
+fn reindex(mut self,slots:Int){
+var table:List[Int]=List.with_capacity(2*slots)
+var i=0
+while i<2*slots{
+table.push(0)
+i+=1
+}
+let mask=2*slots-2
+let old=self.table
+if old.is_empty(){
+i=0
+while i<self.items.len(){
+let h=Int.hash_of(self.items[i])
+var p=h&mask
+while table[p]!=0{
+p=(p+2)&mask
+}
+table.set(p,i+1)
+table.set(p+1,h)
+i+=1
+}
+}else{
+i=0
+while i<old.len(){
+let e=old[i]
+if e!=0{
+let h=old[i+1]
+var p=h&mask
+while table[p]!=0{
+p=(p+2)&mask
+}
+table.set(p,e)
+table.set(p+1,h)
+}
+i+=2
+}
+}
+self.table=table
 }
 pub fn contains(self,item:T)->Bool{
 self.find(item)>=0
 }
 /// Adds `item`; returns false if it was already present.
 pub fn insert(mut self,item:T)->Bool{
+if self.table.is_empty()and not Int.flat_key(item){
+self.reindex(Int.table_size(self.items.len()+1))
+}
+if self.table.is_empty(){
 let i=self.find(item)
 if i>=0{
 return false
 }
+let n=self.items.len()
+if 0-1-i==n and n<256{
+self.items.push(item)
+return true
+}
+if n<256{
 self.items.insert(0-1-i,item)
+return true
+}
+self.reindex(Int.table_size(n+1))
+}
+let h=Int.hash_of(item)
+var p=Int.probe_in(self.table,self.items,item,h)
+if self.table[p]!=0{
+return false
+}
+if 4*(self.items.len()+1)>self.table.len(){
+self.reindex(self.table.len())
+p=Int.probe_in(self.table,self.items,item,h)
+}
+let i=self.items.len()
+self.items.push(item)
+self.table.set(p,i+1)
+self.table.set(p+1,h)
 true
 }
 /// Removes `item`; returns false if it was absent.
 pub fn remove(mut self,item:T)->Bool{
+if self.table.is_empty()and not Int.flat_key(item)and not self.items.is_empty(){
+self.reindex(Int.table_size(self.items.len()))
+}
+if self.table.is_empty(){
 let i=self.find(item)
 if i<0{
 return false
 }
+if self.items.len()<256{
 let _x=self.items.remove(i)
+return true
+}
+self.reindex(Int.table_size(self.items.len()))
+}
+let h=Int.hash_of(item)
+let p=Int.probe_in(self.table,self.items,item,h)
+let e=self.table[p]
+if e==0{
+return false
+}
+let i=e-1
+let last=self.items.len()-1
+let mask=self.table.len()-2
+if i!=last{
+var q=Int.hash_of(self.items[last])&mask
+while self.table[q]!=last+1{
+q=(q+2)&mask
+}
+self.table.set(q,i+1)
+let moved_item=self.items[last]
+self.items.set(i,moved_item)
+}
+self.table.shift_back(p,mask)
+let _x=self.items.remove(last)
 true
 }
 /// The elements in ascending order.
 pub fn to_list(self)->List[T]{
-self.items
+var out=self.items
+if not self.table.is_empty(){
+out.sort()
+}
+out
+}
+}
+impl List[Int]{
+/// Empties slot `hole` of a table of hash slots after the entry in it was removed, by moving later
+/// entries of the cluster back into the hole when that keeps them reachable from their home slot.
+fn shift_back(mut self,hole:Int,mask:Int){
+var h=hole
+var j=(h+2)&mask
+while self[j]!=0{
+let home=self[j+1]&mask
+if((j-home)&mask)>=((j-h)&mask){
+let moved=self[j]
+let moved_hash=self[j+1]
+self.set(h,moved)
+self.set(h+1,moved_hash)
+h=j
+}
+j=(j+2)&mask
+}
+self.set(h,0)
+}
+}
+impl Int{
+/// The slot of the hash table `table` (see `Map`) that holds `key`, or the empty slot where it belongs;
+/// `keys` are the entries the table points into.
+@inline
+fn probe_in[K:Ord](table:List[Int],keys:List[K],key:K,h:Int)->Int{
+let mask=table.len()-2
+var p=h&mask
+var e=table[p]
+while e!=0 and not(table[p+1]==h and keys[e-1]==key){
+p=(p+2)&mask
+e=table[p]
+}
+p
+}
+/// The number of table slots for `n` entries: a power of two, at least 8 and twice `n`.
+fn table_size(n:Int)->Int{
+var size=8
+while size<2*n{
+size*=2
+}
+size
+}
+/// A hash of any value (the compiler generates it for the type): values that are `==` hash alike.
+@intrinsic
+pub fn hash_of[T](x:T)->Int
+/// Whether values of the type of `x` are numbers, characters, booleans or text: the types whose order
+/// the native code compares directly. `Map` and `Set` keep other keys in a hash table from the start.
+@intrinsic
+pub fn flat_key[T](x:T)->Bool
+/// Mixes the 64 bits of `x` (multiplications by odd constants on 31-bit pieces, so nothing overflows).
+@inline
+fn hash_int(x:Int)->Int{
+let h=(x&2147483647)*1540483477+(x>>31)*461845907
+h^(h>>31)
+}
+/// The hash of a sequence: `h` so far, then `x`.
+fn hash_mix(h:Int,x:Int)->Int{
+Int.hash_int(((h&281474976710655)*31)^x)
+}
+fn hash_bool(b:Bool)->Int{
+if b{Int.hash_int(1)}else{Int.hash_int(0)}
+}
+/// Equal floats hash alike: -0.0 is 0.0.
+fn hash_f64(bits:Int)->Int{
+if bits==0 or bits==0-9223372036854775807-1{
+Int.hash_int(0)
+}else{
+Int.hash_int(bits)
+}
+}
+fn hash_f32(bits:Int)->Int{
+if bits==0 or bits==2147483648{
+Int.hash_int(0)
+}else{
+Int.hash_int(bits)
+}
+}
+/// The bytes of the text, multiplied in by 33 on 48 bits, then mixed.
+fn hash_str(s:Str)->Int{
+var h=5381
+let n=s.byte_len()
+var i=0
+while i<n{
+h=(h*33+s.byte_at(i))&281474976710655
+i+=1
+}
+Int.hash_int(h)
+}
+}
+impl[T]List[T]{
+/// The hash of the elements in order, and of their number.
+fn hash_items(self)->Int{
+var h=self.len()
+for x in self{
+h=Int.hash_mix(h,Int.hash_of(x))
+}
+h
 }
 }
 /// A raw machine address. Creating one from a number is unsafe; reading or

@@ -95,16 +95,18 @@ impl Gen<'_> {
                 let def = cx.adt(*id);
                 let map: HashMap<String, TyId> = def.generics.iter().cloned().zip(args.iter().copied()).collect();
                 match &def.kind {
-                    // Sorted, distinct keys: the representation `Map` and `Set` rely on.
+                    // Distinct keys with no table: a map the library searches linearly
+                    // and indexes when it is first changed.
                     AdtKind::Struct(_) if def.item.is_some() && matches!(def.name.as_str(), "Map" | "Set") => {
                         let mut keys = self.list(args[0], size)?;
                         keys.sort_by(cmp_vals);
                         keys.dedup_by(|a, b| cmp_vals(a, b).is_eq());
+                        let none = || Val::List(Rc::new(vec![]));
                         if def.name == "Set" {
-                            Val::Agg(Rc::new(vec![Val::List(Rc::new(keys))]))
+                            Val::Agg(Rc::new(vec![Val::List(Rc::new(keys)), none()]))
                         } else {
                             let values = keys.iter().map(|_| self.value(args[1], size)).collect::<Result<_, _>>()?;
-                            Val::Agg(Rc::new(vec![Val::List(Rc::new(keys)), Val::List(Rc::new(values))]))
+                            Val::Agg(Rc::new(vec![Val::List(Rc::new(keys)), Val::List(Rc::new(values)), none()]))
                         }
                     }
                     AdtKind::Struct(fs) => Val::Agg(Rc::new(fs.iter().map(|f| self.value(subst_ro(cx, f.ty, &map), size)).collect::<Result<_, _>>()?)),

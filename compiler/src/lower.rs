@@ -69,10 +69,12 @@ pub struct Lowerer<'a> {
     closures: u32,
     /// Structural equality functions by type (see `eq_function`).
     eq_fns: HashMap<TyId, FuncId>,
+    /// Structural hash functions by type (see `hash_function`).
+    hash_fns: HashMap<TyId, FuncId>,
 }
 
 pub fn lower(module: &Module, res: &Resolution, cx: &mut TyCtx, tr: &TypeckResult, opts: Options) -> Program {
-    let mut l = Lowerer { module, res, cx, tr, opts, prog: Program::default(), instances: HashMap::new(), queue: vec![], consts: HashMap::new(), closures: 0, eq_fns: HashMap::new() };
+    let mut l = Lowerer { module, res, cx, tr, opts, prog: Program::default(), instances: HashMap::new(), queue: vec![], consts: HashMap::new(), closures: 0, eq_fns: HashMap::new(), hash_fns: HashMap::new() };
     for item in &module.items {
         if let ItemKind::Extern(e) = &item.kind {
             let lib = link_name(item).unwrap_or("c");
@@ -249,6 +251,81 @@ impl<'a> Lowerer<'a> {
         fl.switch_to(fail);
         let no = fl.emit(Inst::Const(Const::Bool(false)), bool_t);
         fl.ret(no);
+        let f = fl.finish();
+        self.prog.funcs[fid.0 as usize] = f;
+        fid
+    }
+
+    /// The function hashing a value of the tuple, struct or enum type `t` (an `Int`): the fields are
+    /// mixed in order, after the variant index for an enum. Recursive types reach themselves
+    /// through the reserved id.
+    fn hash_function(&mut self, t: TyId) -> FuncId {
+        if let Some(f) = self.hash_fns.get(&t) {
+            return *f;
+        }
+        let int = self.cx.common.int;
+        let name = format!("hash[{}]", self.cx.show(t));
+        let fid = self.reserve(name.clone());
+        self.hash_fns.insert(t, fid);
+        let mut func = Func::new(name, vec![t], int, vec![]);
+        func.borrowed = vec![true];
+        let mut fl = FnLower::new(self, func, HashMap::new(), int);
+        fl.fn_name = "hash".into();
+        let a = fl.f.blocks[0].params[0];
+        let zero = fl.emit(Inst::Const(Const::Int(0)), int);
+        let mut h = zero;
+        match fl.l.cx.get(t).clone() {
+            Ty::Tuple(ts) => {
+                for (i, ft) in ts.into_iter().enumerate() {
+                    let x = fl.emit(Inst::TupleGet(a, i as u32), ft);
+                    let hx = fl.hash_value(x, ft);
+                    h = fl.call_inherent(int, "hash_mix", vec![h, hx], int);
+                }
+                fl.ret(h);
+            }
+            Ty::Adt(id, args) => {
+                let def = fl.l.cx.adt(id).clone();
+                let map: HashMap<String, TyId> = def.generics.iter().cloned().zip(args).collect();
+                match &def.kind {
+                    AdtKind::Struct(fs) => {
+                        for (i, f) in fs.iter().enumerate() {
+                            let ft = fl.l.cx.subst(f.ty, &map);
+                            let x = fl.emit(Inst::Field(a, i as u32), ft);
+                            let hx = fl.hash_value(x, ft);
+                            h = fl.call_inherent(int, "hash_mix", vec![h, hx], int);
+                        }
+                        fl.ret(h);
+                    }
+                    AdtKind::Enum(vs) => {
+                        let ta = fl.emit(Inst::Tag(a), int);
+                        let base = fl.call_inherent(int, "hash_mix", vec![zero, ta], int);
+                        for (vi, v) in vs.iter().enumerate() {
+                            if v.fields.is_empty() {
+                                continue;
+                            }
+                            let here = fl.new_block();
+                            let next = fl.new_block();
+                            let is_v = fl.cmp_const(ta, Const::Int(vi as i128), int);
+                            fl.term(Term::Branch(is_v, here, vec![], next, vec![]));
+                            fl.seal(here);
+                            fl.switch_to(here);
+                            let mut hv = base;
+                            for (k, f) in v.fields.iter().enumerate() {
+                                let ft = fl.l.cx.subst(f.ty, &map);
+                                let x = fl.emit(Inst::VariantField(a, vi as u32, k as u32), ft);
+                                let hx = fl.hash_value(x, ft);
+                                hv = fl.call_inherent(int, "hash_mix", vec![hv, hx], int);
+                            }
+                            fl.ret(hv);
+                            fl.seal(next);
+                            fl.switch_to(next);
+                        }
+                        fl.ret(base);
+                    }
+                }
+            }
+            _ => fl.ret(h),
+        }
         let f = fl.finish();
         self.prog.funcs[fid.0 as usize] = f;
         fid
@@ -1417,6 +1494,54 @@ impl<'l, 'a> FnLower<'l, 'a> {
         }
     }
 
+    /// A hash of `v` (of type `t`) as an `Int`; values that are `==` hash alike. Numbers, characters,
+    /// text, lists, tuples, structs and enums hash by content. A type with an `Eq` impl of its own, and
+    /// types that cannot be compared (closures, pointers), hash to 0: a `Map` stays correct but slow.
+    fn hash_value(&mut self, v: Value, t: TyId) -> Value {
+        let int = self.l.cx.common.int;
+        match self.l.cx.get(t).clone() {
+            Ty::Int(IntTy::I64) => self.call_inherent(int, "hash_int", vec![v], int),
+            Ty::Int(IntTy::U64) => {
+                let sh = self.emit(Inst::Const(Const::Int(32)), t);
+                let mask = self.emit(Inst::Const(Const::Int(0xFFFF_FFFF)), t);
+                let hi = self.emit(Inst::Bin(sir::BinOp::Shr, v, sh), t);
+                let lo = self.emit(Inst::Bin(sir::BinOp::And, v, mask), t);
+                let hi = self.emit(Inst::Builtin("U64.to".into(), vec![hi]), int);
+                let lo = self.emit(Inst::Builtin("U64.to".into(), vec![lo]), int);
+                let a = self.call_inherent(int, "hash_int", vec![lo], int);
+                self.call_inherent(int, "hash_mix", vec![a, hi], int)
+            }
+            Ty::Int(it) => {
+                let x = self.emit(Inst::Builtin(format!("{}.to", it.name()), vec![v]), int);
+                self.call_inherent(int, "hash_int", vec![x], int)
+            }
+            Ty::Char => {
+                let x = self.emit(Inst::Builtin("Char.code".into(), vec![v]), int);
+                self.call_inherent(int, "hash_int", vec![x], int)
+            }
+            Ty::Bool => self.call_inherent(int, "hash_bool", vec![v], int),
+            Ty::Float(ft) => {
+                let (bits, f) = if ft == FloatTy::F32 { ("F32.bits", "hash_f32") } else { ("Float.bits", "hash_f64") };
+                let x = self.emit(Inst::Builtin(bits.into(), vec![v]), int);
+                self.call_inherent(int, f, vec![x], int)
+            }
+            Ty::Str => self.call_inherent(int, "hash_str", vec![v], int),
+            Ty::Builtin(Builtin::List, _) => self.call_inherent(t, "hash_items", vec![v], int),
+            Ty::Tuple(_) => {
+                let fid = self.l.hash_function(t);
+                self.emit(Inst::Call(fid, vec![v]), int)
+            }
+            Ty::Adt(..) => {
+                if self.l.find_impl(t, "Eq", "eq").is_some() {
+                    return self.emit(Inst::Const(Const::Int(0)), int);
+                }
+                let fid = self.l.hash_function(t);
+                self.emit(Inst::Call(fid, vec![v]), int)
+            }
+            _ => self.emit(Inst::Const(Const::Int(0)), int),
+        }
+    }
+
     /// Call the library method `method` of the inherent impl for `self_ty` (`Str.repeat`, `List.plus`, ...).
     fn call_inherent(&mut self, self_ty: TyId, method: &str, args: Vec<Value>, t: TyId) -> Value {
         let (i, map) = self.l.find_inherent(self_ty, method).unwrap_or_else(|| panic!("std method {method} missing"));
@@ -1583,7 +1708,36 @@ impl<'l, 'a> FnLower<'l, 'a> {
         }
     }
 
+    /// `Int.flat_key(x)` is known when the program is lowered: whether the type of `x` is a number, boolean,
+    /// character or text, whose order the native code compares.
+    fn flat_key_cond(&mut self, cond: &'a Expr) -> Option<bool> {
+        if let ExprKind::Call { callee, args } = &cond.kind
+            && args.len() == 1
+            && let ExprKind::Field { base, name } = &callee.kind
+            && name.name == "flat_key"
+            && matches!(&base.kind, ExprKind::Ident(i) if i == "Int")
+        {
+            let at = self.ty_of(&args[0].expr);
+            return Some(matches!(self.l.cx.get(at), Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Str | Ty::Unit));
+        }
+        None
+    }
+
     fn if_(&mut self, cond: &'a Expr, then: &'a Block, els: Option<&'a Expr>, t: TyId) -> Value {
+        // Only the branch that runs is lowered when the condition is known: the other one may use
+        // operations the native code does not have for the type (the order of tuples, say).
+        if let Some(flat) = self.flat_key_cond(cond) {
+            let has_value = !self.is_unit(t);
+            let v = if flat {
+                self.block(then)
+            } else {
+                match els {
+                    Some(x) => self.expr(x),
+                    None => self.unit(),
+                }
+            };
+            return if has_value { v } else { self.unit() };
+        }
         let c = self.expr(cond);
         let tb = self.new_block();
         let eb = self.new_block();
@@ -2134,6 +2288,16 @@ impl<'l, 'a> FnLower<'l, 'a> {
             }
             let (avals, _) = self.args(args);
             vals.extend(avals);
+            if bname == "Int.hash_of" {
+                let at = self.ty_of(&args[0].expr);
+                return self.hash_value(vals[0], at);
+            }
+            if bname == "Int.flat_key" {
+                let at = self.ty_of(&args[0].expr);
+                let flat = matches!(self.l.cx.get(at), Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Str | Ty::Unit);
+                let bool_t = self.l.cx.common.bool;
+                return self.emit(Inst::Const(Const::Bool(flat)), bool_t);
+            }
             if self_mode == Some(ParamMode::Mut) {
                 // Returns `(result, updated receiver)`; the receiver is written back.
                 let bt = self.ty_of(base);
@@ -2178,7 +2342,6 @@ impl<'l, 'a> FnLower<'l, 'a> {
                     Some((j, m)) => Some(self.l.request(FnRef::Impl(j as u32, "sort_ints".into()), m)),
                     None => Some(self.l.request(FnRef::Impl(i as u32, name.to_string()), map)),
                 }
-
             }
             MethodOrigin::Trait(tr) => {
                 if let Some((i, map)) = self.l.find_impl(self_ty, &tr, name) {

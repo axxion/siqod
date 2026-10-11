@@ -82,6 +82,7 @@ pub consts:Map[Str,Int]
 pub closures:Int
 // Structural equality functions by type.
 pub eq_fns:Map[Str,Int]
+pub hash_fns:Map[Str,Int]
 pub comptimes:List[(Int,Int,Int)]
 pub fs:Fs
 // Set when something the port does not handle yet was met.
@@ -190,7 +191,7 @@ Fs{f:f,cur:0,subst:subst,ret_ty:ret_ty,self_ty:none,fn_name:"",defs:Map.new(),va
 }
 pub fn new_lw(ck:typeck.Ck)->Lw{
 let unit=types.Ty.TUnit
-Lw{ck:ck,contracts:true,funcs:[],main:none,instances:Map.new(),inst_keys:Map.new(),queue:[],consts:Map.new(),closures:0,eq_fns:Map.new(),comptimes:[],fs:new_fs(sir.new_func("",[],unit,[]),Map.new(),unit),unsupported:false}
+Lw{ck:ck,contracts:true,funcs:[],main:none,instances:Map.new(),inst_keys:Map.new(),queue:[],consts:Map.new(),closures:0,eq_fns:Map.new(),hash_fns:Map.new(),comptimes:[],fs:new_fs(sir.new_func("",[],unit,[]),Map.new(),unit),unsupported:false}
 }
 // Expressions nested in `e`, pre-order.
 fn walk_block(b:ast.Block,acc:List[ast.Expr])->List[ast.Expr]{
@@ -2033,7 +2034,63 @@ sop=sir.SBin.Ne
 let kv=self.int_const(k,int)
 self.emit(sir.Inst.IBin(sop,order,kv),bool_t)
 }
+// `Int.flat_key(x)` is known when the program is lowered: whether the type of `x` is a number, boolean,
+// character or text, whose order the native code compares.
+fn flat_key_cond(mut self,cond:ast.Expr)->Opt[Bool]{
+match cond.kind{
+Call{callee,args}=>{
+if args.len()==1{
+match callee.kind{
+Field{base,name}=>{
+if name.name=="flat_key"{
+match base.kind{
+Ident(i)=>{
+if i=="Int"{
+let at=self.ty_of(args[0].expr)
+var flat=false
+match at{
+TInt(_)=>flat=true
+TFloat(_)=>flat=true
+TBool=>flat=true
+TChar=>flat=true
+TStr=>flat=true
+TUnit=>flat=true
+_=>{}
+}
+return some(flat)
+}
+}
+_=>{}
+}
+}
+}
+_=>{}
+}
+}
+}
+_=>{}
+}
+none
+}
 fn if_(mut self,cond:ast.Expr,then:ast.Block,els:Opt[ast.Expr],t:types.Ty)->Int{
+// Only the branch that runs is lowered when the condition is known: the other one may use
+// operations the native code does not have for the type (the order of tuples, say).
+match self.flat_key_cond(cond){
+some(flat)=>{
+let has_value=not self.is_unit(t)
+var v=0
+if flat{
+v=self.block(then)
+}else{
+match els{
+some(x)=>v=self.expr(x)
+none=>v=self.unit()
+}
+}
+return if has_value{v}else{self.unit()}
+}
+none=>{}
+}
 let c=self.expr(cond)
 let tb=self.new_block()
 let eb=self.new_block()
@@ -2767,6 +2824,24 @@ let ab=self.args(args)
 for v in ab.0{
 vals.push(v)
 }
+if bname=="Int.hash_of"{
+let at=self.ty_of(args[0].expr)
+return self.hash_value(vals[0],at)
+}
+if bname=="Int.flat_key"{
+let at=self.ty_of(args[0].expr)
+var flat=false
+match at{
+TInt(_)=>flat=true
+TFloat(_)=>flat=true
+TBool=>flat=true
+TChar=>flat=true
+TStr=>flat=true
+TUnit=>flat=true
+_=>{}
+}
+return self.emit(sir.Inst.IConst(sir.Const.KBool(flat)),types.Ty.TBool)
+}
 if self_mode==some(ast.ParamMode.Mut){
 // Returns `(result, updated receiver)`; the receiver is written back.
 let bt=self.ty_of(base)
@@ -3069,6 +3144,143 @@ let f=self.fs.f
 self.fs=saved
 self.funcs.set(fid,f)
 fid
+}
+// The function hashing a value of the tuple, struct or enum type `t` (an `Int`): the fields are
+// mixed in order, after the variant index for an enum. Recursive types reach themselves through
+// the reserved id.
+fn hash_function(mut self,t:types.Ty)->Int{
+let k=ty_key(t)
+match self.hash_fns.get(k){
+some(f)=>return f
+none=>{}
+}
+let int=types.Ty.TInt(types.IntTy.I64)
+let name="hash[{self.ck.cx.show(t)}]"
+let fid=self.reserve(name)
+let _p=self.hash_fns.insert(k,fid)
+var func=sir.new_func(name,[t],int,[])
+func.borrowed=[true]
+let saved=self.fs
+self.fs=new_fs(func,Map.new(),int)
+self.fs.fn_name="hash"
+let a=self.fs.f.blocks[0].params[0]
+let zero=self.emit(sir.Inst.IConst(sir.Const.KInt(0)),int)
+var h=zero
+match t{
+TTuple(ts)=>{
+for i in 0..ts.len(){
+let x=self.emit(sir.Inst.ITupleGet(a,i),ts[i])
+let hx=self.hash_value(x,ts[i])
+h=self.call_inherent(int,"hash_mix",[h,hx],int)
+}
+self.ret(h)
+}
+TAdt(id,args)=>{
+let def=self.ck.cx.adts[id]
+let map=self.adt_map(def,args)
+match def.kind{
+StructKind(sfs)=>{
+for i in 0..sfs.len(){
+let ft=typeck.subst_map(sfs[i].ty,map)
+let x=self.emit(sir.Inst.IField(a,i),ft)
+let hx=self.hash_value(x,ft)
+h=self.call_inherent(int,"hash_mix",[h,hx],int)
+}
+self.ret(h)
+}
+EnumKind(vs)=>{
+let ta=self.emit(sir.Inst.ITag(a),int)
+let base=self.call_inherent(int,"hash_mix",[zero,ta],int)
+for vi in 0..vs.len(){
+let v=vs[vi]
+if v.fields.is_empty(){
+continue
+}
+let here=self.new_block()
+let next=self.new_block()
+let is_v=self.cmp_const(ta,sir.Const.KInt(vi),int)
+self.term(sir.Term.TBranch(is_v,here,[],next,[]))
+self.seal(here)
+self.switch_to(here)
+var hv=base
+for kf in 0..v.fields.len(){
+let ft=typeck.subst_map(v.fields[kf].ty,map)
+let x=self.emit(sir.Inst.IVariantField(a,vi,kf),ft)
+let hx=self.hash_value(x,ft)
+hv=self.call_inherent(int,"hash_mix",[hv,hx],int)
+}
+self.ret(hv)
+self.seal(next)
+self.switch_to(next)
+}
+self.ret(base)
+}
+}
+}
+_=>self.ret(h)
+}
+let f=self.fs.f
+self.fs=saved
+self.funcs.set(fid,f)
+fid
+}
+// A hash of `v` (of type `t`) as an `Int`; values that are `==` hash alike. Numbers, characters,
+// text, lists, tuples, structs and enums hash by content. A type with an `Eq` impl of its own, and
+// types that cannot be compared (closures, pointers), hash to 0: a `Map` stays correct but slow.
+fn hash_value(mut self,v:Int,t:types.Ty)->Int{
+let int=types.Ty.TInt(types.IntTy.I64)
+match t{
+TInt(it)=>{
+if it==types.IntTy.I64{
+return self.call_inherent(int,"hash_int",[v],int)
+}
+if it==types.IntTy.U64{
+let sh=self.emit(sir.Inst.IConst(sir.Const.KInt(32)),t)
+let mask=self.emit(sir.Inst.IConst(sir.Const.KInt(4294967295)),t)
+let hi=self.emit(sir.Inst.IBin(sir.SBin.Shr,v,sh),t)
+let lo=self.emit(sir.Inst.IBin(sir.SBin.And,v,mask),t)
+let hi2=self.emit(sir.Inst.IBuiltin("U64.to",[hi]),int)
+let lo2=self.emit(sir.Inst.IBuiltin("U64.to",[lo]),int)
+let a=self.call_inherent(int,"hash_int",[lo2],int)
+return self.call_inherent(int,"hash_mix",[a,hi2],int)
+}
+let x=self.emit(sir.Inst.IBuiltin("{types.int_name(it)}.to",[v]),int)
+return self.call_inherent(int,"hash_int",[x],int)
+}
+TChar=>{
+let x=self.emit(sir.Inst.IBuiltin("Char.code",[v]),int)
+return self.call_inherent(int,"hash_int",[x],int)
+}
+TBool=>return self.call_inherent(int,"hash_bool",[v],int)
+TFloat(ft)=>{
+if ft==types.FloatTy.F32{
+let x=self.emit(sir.Inst.IBuiltin("F32.bits",[v]),int)
+return self.call_inherent(int,"hash_f32",[x],int)
+}
+let x=self.emit(sir.Inst.IBuiltin("Float.bits",[v]),int)
+return self.call_inherent(int,"hash_f64",[x],int)
+}
+TStr=>return self.call_inherent(int,"hash_str",[v],int)
+TBuiltin(b,_)=>{
+if b==types.BuiltinTy.List{
+return self.call_inherent(t,"hash_items",[v],int)
+}
+}
+TTuple(_)=>{
+let fid=self.hash_function(t)
+return self.emit(sir.Inst.ICall(fid,[v]),int)
+}
+TAdt(_,_)=>{
+match self.find_impl(t,"Eq","eq"){
+some(_)=>return self.emit(sir.Inst.IConst(sir.Const.KInt(0)),int)
+none=>{}
+}
+let fid=self.hash_function(t)
+return self.emit(sir.Inst.ICall(fid,[v]),int)
+}
+_=>{}
+}
+self.emit(sir.Inst.IConst(sir.Const.KInt(0)),int)
 }
 fn const_fn(mut self,name:Str)->Opt[Int]{
 match self.consts.get(name){

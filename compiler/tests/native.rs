@@ -344,6 +344,18 @@ fn sorting_maps_and_sets() {
     assert_eq!(out, "3 2 1 -1 3\na,b,c\ntrue false 3 true b,c,d\n3 3 true\n1,3,5,9 true true false false true 1,5,6,9\n0 1,2 3\n");
 }
 
+/// `Map` and `Set` are open-addressing hash tables that iterate in key order: random inserts, removes
+/// and updates against a list model (colliding strides included), keys of every kind, native against
+/// the interpreter with the leak checker.
+#[test]
+fn hash_maps_and_sets() {
+    let out = same("hash-maps", include_str!("lib/hash_maps.sq"));
+    assert_eq!(
+        out,
+        "0 0 0 0 0\n337 2000 6 w0 true\n77 1509 true\n20 true false true 19\n5 2 2 1 true\n12 true false\n40 true true true\n12 5 3 12\n200 2 1\n300 100 true 897 1 true 6\n301 7 34 100 102 301 100 102\n300 299 200 1 300 250 299 true false 299\n100 true 399 121 11 121\n3 3 2 1\n334 v999 true 3 v6 v9\n0 true 0\n"
+    );
+}
+
 /// `List[Int].sort` is a radix sort for long lists: negative numbers, constant digits, extreme values.
 #[test]
 fn radix_sort_of_integers() {

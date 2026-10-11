@@ -25,9 +25,9 @@ pub const LEAK_EXIT: i64 = 102;
 pub mod data {
     /// Number of live heap blocks.
     pub const LIVE: u32 = 0;
-    /// Linux: free-list heads for the size classes 16, 32, ..., 2048 bytes.
+    /// Linux: free-list heads for the size classes 16, 32, ..., 65536 bytes.
     pub const FREE_LISTS: u32 = 8;
-    pub const CLASSES: u32 = 8;
+    pub const CLASSES: u32 = 13;
     /// Linux: bump pointer and end of the current chunk.
     pub const CHUNK_PTR: u32 = FREE_LISTS + 8 * CLASSES;
     pub const CHUNK_END: u32 = CHUNK_PTR + 8;

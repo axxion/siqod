@@ -1407,27 +1407,33 @@ fn inline_into(f: &mut Func, me: usize, funcs: &[Func], info: &CallInfo) {
     let mut cur = orig;
     let n0 = f.blocks.len();
     let in_loop = loop_blocks(f);
-    for b in 0..n0 {
-        let hulls = update_hulls(f, b);
-        let mut k = f.blocks[b].insts.len();
-        while k > 0 {
-            k -= 1;
-            let v = f.blocks[b].insts[k];
-            let ValueDef::Inst(Inst::Call(g, args)) = f.values[v.0 as usize].def.clone() else { continue };
-            let gi = g.0 as usize;
-            if gi == me {
+    // Calls in loops first: they are the ones worth the room.
+    for round in 0..2 {
+        for b in 0..n0 {
+            if in_loop[b] != (round == 0) {
                 continue;
             }
-            let callee = &funcs[gi];
-            if callee.blocks.is_empty() || args.len() != callee.blocks[0].params.len() {
-                continue;
+            let hulls = update_hulls(f, b);
+            let mut k = f.blocks[b].insts.len();
+            while k > 0 {
+                k -= 1;
+                let v = f.blocks[b].insts[k];
+                let ValueDef::Inst(Inst::Call(g, args)) = f.values[v.0 as usize].def.clone() else { continue };
+                let gi = g.0 as usize;
+                if gi == me {
+                    continue;
+                }
+                let callee = &funcs[gi];
+                if callee.blocks.is_empty() || args.len() != callee.blocks[0].params.len() {
+                    continue;
+                }
+                let s = info.sizes[gi];
+                if !eligible(callee, gi, info, in_loop[b]) || (orig > BIG && !callee.inline) || cur + s + 2 > cap || hulls.iter().any(|h| h.0 < k && k < h.1) {
+                    continue;
+                }
+                inline_call(f, b, k, &args, callee);
+                cur += s + 2;
             }
-            let s = info.sizes[gi];
-            if !eligible(callee, gi, info, in_loop[b]) || (orig > BIG && !callee.inline) || cur + s + 2 > cap || hulls.iter().any(|h| h.0 < k && k < h.1) {
-                continue;
-            }
-            inline_call(f, b, k, &args, callee);
-            cur += s + 2;
         }
     }
 }
