@@ -33,6 +33,7 @@ Without a file, commands work on the package around the current directory
     siq query callers <file.sq> <fn>  Uses of a function or `Type.method`
     siq lsp                           Language server on standard input and output
     siq sir <file.sq>                 Print the intermediate representation
+    siq code <file.sq>                Print the machine code of plain functions
     siq parse <file.sq>               Print the syntax tree
     siq explain <CODE>                Explain a diagnostic code (e.g. E0430)
     siq version                       Print the version
@@ -61,6 +62,7 @@ fn main() -> ExitCode {
         "query" => query_cmd(rest),
         "test" => test(rest),
         "sir" => sir_cmd(rest),
+        "code" => code_cmd(rest),
         "parse" => parse_cmd(rest),
         "lex" => lex_cmd(rest),
         "resolve" => resolve_cmd(rest),
@@ -671,6 +673,30 @@ fn sir_cmd(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+fn code_cmd(args: &[String]) -> ExitCode {
+    let Some(path) = args.first() else {
+        eprintln!("error: no input file");
+        return ExitCode::from(2);
+    };
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("error: cannot read `{path}`: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    match siqod::driver::code_text(&text) {
+        Some(out) => {
+            print!("{out}");
+            ExitCode::SUCCESS
+        }
+        None => {
+            eprintln!("error: the file does not check");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// The tokens of a file in a plain line format, which the Siqod lexer in `selfhost/` must

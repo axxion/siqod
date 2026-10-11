@@ -593,6 +593,408 @@ fn lowering_in_siqod_matches_the_lowering_in_rust() {
     let _ = std::fs::remove_dir_all(&scratch);
 }
 
+/// Plain programs (arithmetic, calls, control flow, no runtime): the machine code of every function.
+fn plain_programs() -> Vec<String> {
+    let mut v: Vec<String> = vec![];
+    v.push(r#"fn fib(n: Int) -> Int {
+    if n < 2 { n } else { fib(n - 1) + fib(n - 2) }
+}
+fn gcd(a: Int, b: Int) -> Int {
+    if b == 0 { a } else { gcd(b, a % b) }
+}
+fn collatz(n: Int) -> Int {
+    var x = n
+    var steps = 0
+    while x != 1 {
+        x = if x % 2 == 0 { x / 2 } else { 3 * x + 1 }
+        steps += 1
+    }
+    steps
+}
+"#.to_string());
+    v.push(r#"fn many(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, i: Int) -> Int {
+    a - b + c * d - e * f + g * h - i
+}
+fn calls(a: Int, b: Int) -> Int {
+    many(a, b, 1, 2, 3, 4, 5, 6, 7) + many(b, a, b, a, b, a, b, a, b)
+}
+fn fmany(a: Float, b: Float, c: Float, d: Float, e: Float, f: Float, g: Float, h: Float, i: Float, j: Float) -> Float {
+    a + b * c - d / e + f * g - h + i * j
+}
+fn fcall(x: Float) -> Float {
+    fmany(x, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, x) + fmany(1.5, x, 2.5, x, 3.5, x, 4.5, x, 5.5, x)
+}
+"#.to_string());
+    v.push(r#"fn narrow(a: U8, b: U8) -> U8 {
+    a + b * 2 - 1
+}
+fn narrow32(a: I32, b: I32) -> I32 {
+    (a * b) / (b - 1) + a % 7
+}
+fn wide(a: U64, b: U64) -> U64 {
+    a * b + a - b
+}
+fn small(a: I8, b: I16) -> I16 {
+    b * 3 + 1
+}
+fn sh(a: U8, b: U8) -> U8 {
+    (a << b) | (a >> 1)
+}
+fn sh2(a: I32, b: I32) -> I32 {
+    (a << b) + (a >> b) + ~a
+}
+fn neg(a: I16) -> I16 {
+    -a
+}
+fn bu(a: U32) -> U32 {
+    ~a
+}
+"#.to_string());
+    v.push(r#"fn poly(x: Float, y: Float) -> Float {
+    let a = x * x - 2.0 * x * y + y / 4.0
+    if a > 10.0 { a - 10.0 } else { -a }
+}
+fn cmp(x: Float, y: Float) -> Float {
+    var s = 0.0
+    if x < y { s += 1.0 }
+    if x <= y { s += 2.0 }
+    if x > y { s += 4.0 }
+    if x >= y { s += 8.0 }
+    if x == y { s += 16.0 }
+    if x != y { s += 32.0 }
+    s
+}
+fn rem(x: Float, y: Float) -> Float {
+    x % y
+}
+"#.to_string());
+    v.push(r#"fn find(n: Int) -> Int {
+    var i = 0
+    loop {
+        i += 1
+        if i * i >= n {
+            break i
+        }
+    }
+}
+fn early(n: Int, m: Int) -> Int {
+    if n < 0 { return -1 }
+    if m == 0 { return n }
+    for i in 0..n {
+        if i * m > 100 { return i }
+    }
+    n + m
+}
+fn ranges(n: Int) -> Int {
+    var s = 0
+    for i in 0..=n {
+        if i % 3 == 0 {
+            continue
+        }
+        s += i
+    }
+    s
+}
+"#.to_string());
+    v.push(r#"fn classify(n: Int, m: Int) -> Int {
+    match n {
+        0 => 100
+        1..=9 => 200 + m
+        x if x < 0 => -x
+        _ => n * m
+    }
+}
+fn logic(a: Int, b: Int) -> Int {
+    let p = a > 0 and b > 0
+    let q = a == b or not p
+    if p and q { 1 } else if p { 2 } else if q { 3 } else { 4 }
+}
+fn bits(a: Int, b: Int) -> Int {
+    ((a & b) | (a ^ 255)) + (a << 3) + (b >> 1) + ~a
+}
+fn divs(a: Int, b: Int) -> Int {
+    a / b * 1000 + a % b
+}
+"#.to_string());
+    v.push(r#"fn id(x: Int) -> Int {
+    x
+}
+fn pressure(a: Int, b: Int) -> Int {
+    let c1 = a + 1
+    let c2 = a + 2
+    let c3 = a + 3
+    let c4 = a + 4
+    let c5 = a + 5
+    let c6 = a + 6
+    let c7 = a + 7
+    let c8 = a + 8
+    let c9 = a + 9
+    let c10 = a + 10
+    let c11 = b + 11
+    let c12 = b + 12
+    let c13 = id(b)
+    let c14 = id(a) * 2
+    c1 + c2 * 2 + c3 * 3 + c4 * 4 + c5 * 5 + c6 * 6 + c7 * 7 + c8 * 8 + c9 * 9 + c10 * 10 + c11 * 11 + c12 * 12 + c13 * 13 + c14 * 14
+}
+fn fpressure(a: Float, b: Float) -> Float {
+    let c1 = a + 1.0
+    let c2 = a + 2.0
+    let c3 = a + 3.0
+    let c4 = a + 4.0
+    let c5 = a + 5.0
+    let c6 = a + 6.0
+    let c7 = a + 7.0
+    let c8 = a + 8.0
+    let c9 = a + 9.0
+    let c10 = a + 10.0
+    let c11 = b + 11.0
+    let c12 = b + 12.0
+    let c13 = b + 13.0
+    let c14 = b + 14.0
+    c1 * c2 + c3 * c4 + c5 * c6 + c7 * c8 + c9 * c10 + c11 * c12 + c13 * c14
+}
+fn fcross(a: Float, b: Float) -> Float {
+    let x = a * b
+    let y = id(3) 
+    x + 1.0
+}
+"#.to_string());
+    v.push(r#"fn swap(a: Int, b: Int, n: Int) -> Int {
+    var x = a
+    var y = b
+    var i = 0
+    while i < n {
+        let t = x
+        x = y
+        y = t + y
+        i += 1
+    }
+    x * 1000 + y
+}
+fn tri(a: Int, b: Int, c: Int) -> Int {
+    var x = a
+    var y = b
+    var z = c
+    var i = 0
+    while i < 10 {
+        let t = x
+        x = y
+        y = z
+        z = t
+        i += 1
+    }
+    x * 100 + y * 10 + z
+}
+fn flt(a: Float, b: Float) -> Float {
+    var x = a
+    var y = b
+    var i = 0
+    while i < 10 {
+        let t = x
+        x = y
+        y = t
+        i += 1
+    }
+    x - y
+}
+"#.to_string());
+    v.push(r#"fn s() -> Str {
+    "hello"
+}
+fn t(c: Bool) -> Str {
+    if c { "yes" } else { "héllo" }
+}
+fn ch(c: Char) -> Char {
+    if c == 'a' { 'b' } else { c }
+}
+fn u() {
+}
+fn cond(a: Bool, b: Bool) -> Bool {
+    a != b
+}
+"#.to_string());
+    v.push(r#"fn f(xs: List[Int]) -> Int {
+    xs.len()
+}
+"#.to_string());
+    v.push(r#"enum E { A, B, C }
+fn tag(e: E) -> Int {
+    match e {
+        A => 1
+        B => 2
+        C => 3
+    }
+}
+fn mk(n: Int) -> E {
+    if n > 1 { E.A } else { E.B }
+}
+"#.to_string());
+    v.push(r#"fn even(n: Int) -> Bool {
+    if n == 0 { true } else { odd(n - 1) }
+}
+fn odd(n: Int) -> Bool {
+    if n == 0 { false } else { even(n - 1) }
+}
+fn id[T](x: T) -> T {
+    x
+}
+fn use_id(a: Int, b: Float, c: Bool) -> Int {
+    let y = id(b)
+    let z = id(c)
+    if z { id(a) } else { id(a) + 1 }
+}
+fn pos(n: Int) -> Int
+    requires n > 0
+    ensures |r| r >= n
+{
+    n * 2
+}
+fn nested(n: Int) -> Int {
+    var total = 0
+    var i = 0
+    while i < n {
+        var j = 0
+        while j < i {
+            if (i + j) % 5 == 0 { j += 2 } else {
+ total += i * j
+ j += 1
+ }
+        }
+        i += 1
+    }
+    total
+}
+const K = 3 * 4
+fn usek(a: Int) -> Int {
+    a + K
+}
+fn mixed(a: Int, x: Float, b: Bool) -> Float {
+    let t = id(a)
+    if b { x * 2.0 } else { x + 1.0 }
+}
+fn big(a: Int) -> Int {
+    a + 9223372036854775807 - 4611686018427387904 + 100000 - 5
+}
+"#.to_string());
+    v.push(r#"fn f32s(a: F32, b: F32) -> F32 {
+    a * b + a
+}
+fn u16s(a: U16, b: U16) -> U16 {
+    (a / (b + 1)) % 100 + (a ^ b)
+}
+fn i64s(a: Int, b: Int) -> Int {
+    let c = a / b
+    let d = a % b
+    c * d - (-a)
+}
+fn u64d(a: U64, b: U64) -> U64 {
+    a / b + a % b + (a >> 3) + (a << 2)
+}
+fn cmpu(a: U32, b: U32) -> Bool {
+    a < b and a <= b or a > b and a >= b
+}
+"#.to_string());
+    v.push(r#"fn isqrt(n: Int) -> Int {
+    var lo = 0
+    var hi = n + 1
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if mid * mid <= n { lo = mid } else { hi = mid }
+    }
+    lo
+}
+fn pow(b: Int, e: Int) -> Int {
+    var r = 1
+    var x = b
+    var k = e
+    while k > 0 {
+        if k % 2 == 1 { r *= x }
+        x *= x
+        k /= 2
+    }
+    r
+}
+fn ack(m: Int, n: Int) -> Int {
+    if m == 0 { n + 1 } else if n == 0 { ack(m - 1, 1) } else { ack(m - 1, ack(m, n - 1)) }
+}
+fn digits(n: Int) -> Int {
+    var c = 0
+    var x = n
+    loop {
+        c += 1
+        x /= 10
+        if x == 0 { break }
+    }
+    c
+}
+"#.to_string());
+    v.push(r#"fn area(w: Float, h: Float) -> Float {
+    w * h
+}
+fn norm(x: Float, y: Float, z: Float) -> Float {
+    let a = area(x, x)
+    let b = area(y, y)
+    let c = area(z, z)
+    a + b + c
+}
+fn lerp(a: Float, b: Float, t: Float) -> Float {
+    a + (b - a) * t
+}
+fn sum_to(n: Int) -> Float {
+    var s = 0.0
+    var i = 0
+    while i < n {
+        s = s + lerp(0.5, 2.5, 0.25) * area(1.5, 2.0)
+        i += 1
+    }
+    s
+}
+fn mixed(a: Int, b: Float, c: U8, d: Float) -> Float {
+    if c > 3 and a > 0 { b + d } else { b - d * 2.0 }
+}
+"#.to_string());
+    v
+}
+
+#[test]
+fn code_generation_in_siqod_matches_the_code_generation_in_rust() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let exe = build();
+    let mut files = vec![];
+    sources(&root.join("examples"), &mut files);
+    sources(&root.join("bench"), &mut files);
+    let scratch = std::env::temp_dir().join(format!("siqod-cgcmp-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let input = scratch.join("input.sq");
+    let mut cases = plain_programs();
+    // Scripts end in `print`, which needs the runtime: keep their functions or wrap the statements.
+    let fib = std::fs::read_to_string(root.join("bench/perf/fib.sq")).unwrap().replace("\r\n", "\n");
+    cases.push(fib.split("print(").next().unwrap().to_string());
+    let loops = std::fs::read_to_string(root.join("bench/perf/loops.sq")).unwrap().replace("\r\n", "\n");
+    cases.push(format!("fn run() -> Int {{\n{}\n}}\n", loops.replace("print(t)", "t")));
+    // Programs the backend rejects must be rejected with the same reasons.
+    for path in &files {
+        cases.push(std::fs::read_to_string(path).unwrap().replace("\r\n", "\n"));
+    }
+    let (mut compiled, mut rejected) = (0, 0);
+    for (k, case) in cases.iter().enumerate() {
+        let Some(want) = siqod::driver::code_text(case) else { continue };
+        std::fs::write(&input, case).unwrap();
+        let out = std::process::Command::new(&exe).arg("code").arg(&input).arg(root.join("compiler/std")).output().unwrap();
+        assert!(out.status.success(), "case {k}: the Siqod code generator crashed\n{}\n{case}", String::from_utf8_lossy(&out.stderr));
+        let got = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+        assert!(got.trim_end() == want.trim_end(), "case {k}: the code differs\n{case}\n--- rust\n{want}\n--- siqod\n{got}");
+        if want.starts_with("U ") {
+            rejected += 1;
+        } else {
+            compiled += 1;
+        }
+    }
+    assert!(compiled >= 14, "{compiled} programs compiled and compared");
+    assert!(rejected >= 5, "{rejected} rejected programs compared");
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
 #[test]
 fn the_tests_of_the_siqod_compiler_pass() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../selfhost");

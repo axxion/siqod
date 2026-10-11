@@ -86,6 +86,39 @@ pub fn lowered_text(text: &str, rc: bool) -> Option<String> {
     Some(prog.print(&cx))
 }
 
+/// The machine code of a single file without the runtime (`siq code`), `None` when the file does not
+/// check: `F name` and the hex of the function's bytes per function, then `T offset message` per trap
+/// site. Functions the native backend cannot compile are listed as `U message` instead.
+pub fn code_text(text: &str) -> Option<String> {
+    let file = SourceFile::new("t.sq", text);
+    let mut diags = vec![];
+    let (mut prog, mut cx) = lowered(&file, &mut diags, Options::default())?;
+    crate::rc::insert(&mut prog, &cx);
+    let mut out = String::new();
+    match crate::codegen::compile(&prog, &mut cx, crate::codegen::Target::Jit, Default::default()) {
+        Err(errs) => {
+            for e in errs {
+                out.push_str(&format!("U {e}\n"));
+            }
+        }
+        Ok(n) => {
+            let starts: Vec<usize> = (0..prog.funcs.len()).map(|i| n.asm.label_pos(n.funcs[&crate::sir::FuncId(i as u32)]).unwrap()).collect();
+            for (i, f) in prog.funcs.iter().enumerate() {
+                let end = starts.get(i + 1).copied().unwrap_or(n.asm.code.len());
+                out.push_str(&format!("F {}\n", f.name));
+                for b in &n.asm.code[starts[i]..end] {
+                    out.push_str(&format!("{b:02x}"));
+                }
+                out.push('\n');
+            }
+            for (at, msg) in &n.traps {
+                out.push_str(&format!("T {at} {msg}\n"));
+            }
+        }
+    }
+    Some(out)
+}
+
 /// Run `f` on a thread with a large stack (deeply recursive programs).
 pub fn with_big_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     std::thread::Builder::new().stack_size(512 << 20).spawn(f).expect("spawn interpreter thread").join().expect("interpreter thread panicked")

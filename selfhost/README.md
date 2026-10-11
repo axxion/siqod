@@ -14,6 +14,7 @@ on every source file of the repository, and on broken copies of them, the two mu
 | `src/effects.sq`, `src/ownership.sq` | Done: same findings as `siq effects` and `siq ownership`. |
 | `src/sir.sq`, `src/lower.sq`, `src/rc.sq` | Done: same SIR as `siq sir --lowered --rc`. |
 | `src/x64.sq` | Done: the machine-code assembler, tested against the byte sequences of the Rust one. |
-| code generation, runtime, executable writers | Later. |
+| `src/codegen.sq` | Done for plain functions (no runtime): the same machine code as `siq code`, byte for byte. |
+| heap values, runtime, executable writers | Later. |
 
 Run it from this directory: `siq run -- lex FILE` or `siq run -- parse FILE`. `compiler/tests/selfhost.rs` compares both parts with the Rust ones on every source file of the repository and on broken copies.
