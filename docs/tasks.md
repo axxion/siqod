@@ -67,7 +67,7 @@ Work proceeds top to bottom. A task is done when it is implemented, covered by t
 - [x] E.1 Below Python: library helpers so common work is one call: list `sum`, `product`, `min`, `max`, `unique`, `reversed`, `count`, `any`, `all`, `first`, `last`, `sorted`; `Str.rev`; integer `bin`, `hex`; whatever the 100 tasks show to be missing
 - [x] E.2 Rewrite the 100 references in the shortest idiomatic style the library allows, keeping every case passing; re-measure
 - [x] E.3 One-line forms the measurements justify: statements at the top of a file are `main`, and `print` takes any value
-- [ ] E.4 Layout blocks: braces optional where the indentation says the same, with `siq fmt` normalizing; measured against the references
+- [x] E.4 Layout blocks: braces optional where the indentation says the same, with `siq fmt` normalizing; measured against the references
 - [ ] 2.3d Lock file with content hashes, reproducible builds, semantic-version check of the public API
 - [ ] 2.4 `comptime` evaluation and `@derive` through it
 - [ ] 2.5 Incremental compilation
@@ -140,4 +140,5 @@ Work proceeds top to bottom. A task is done when it is implemented, covered by t
 - **E.2** The references use the shortest forms the library allows. Along the way: ranges with both ends are lists of their values (`(1..=n).filter(..).sum()`, native too); `List.counts`, `chunks`; an implicit `math.`; a loop body or `if` without `else` may end in any value, which is dropped; and the interpreter hands arguments that nothing reads afterwards over to calls, so building a list is linear (it copied the list on every push). 100 references: 132 to 97 tokens per task; the 25-task subset 55 against Python's 47. Known gap: `==` on `Opt` values is not supported natively.
 - **E.3** `print[T: Show](value)`, so `print(total)` replaces `print("{total}")`; statements at the top of a file (`let`, `var`, `for`, `while`, `loop`, `if`, `match`, calls) are the body of a synthesized `main` (E0102 if `fn main` also exists), interpreted, native and formatted like any other. The 100 references are scripts now: 132 to 88 tokens per task; on the 25-task subset 45.5 against Python's 46.8. Expression-bodied functions were not worth a new syntax (few helper functions in the tasks).
 - **T.5** `siq fmt` writes the layout that costs the fewest tokens on a real tokenizer: no indentation, no blank lines, a space only where two tokens would lex differently. Everything in the repository was reformatted. 100 references: 73 to 61 real tokens per task; 25-task subset 31.5 against Python's 36.3. `bench/gen/tokens.py` counts with `tiktoken` when available.
+- **E.4** Measured and dropped: with the compact layout, layout blocks need indentation again, and one space per level costs more than the closing-brace lines it removes (60.6 to 60.9 tokens per task, a tab 61.5).
 
