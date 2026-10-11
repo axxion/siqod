@@ -344,6 +344,13 @@ fn sorting_maps_and_sets() {
     assert_eq!(out, "3 2 1 -1 3\na,b,c\ntrue false 3 true b,c,d\n3 3 true\n1,3,5,9 true true false false true 1,5,6,9\n0 1,2 3\n");
 }
 
+/// `List[Int].sort` is a radix sort for long lists: negative numbers, constant digits, extreme values.
+#[test]
+fn radix_sort_of_integers() {
+    let out = same("radix-sort", include_str!("lib/radix_sort.sq"));
+    assert_eq!(out, format!("{}-998940085 1145095880\n1106777 2144558143\ntrue 0\ntrue true\n", "true\n".repeat(10)));
+}
+
 /// `starts_with` and `ends_with` compare bytes: a prefix may end inside a multi-byte character of the text
 /// (`"//é".starts_with("///")`), which slicing the text at that byte count rejected.
 #[test]

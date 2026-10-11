@@ -1408,6 +1408,15 @@ impl<'l, 'a> FnLower<'l, 'a> {
         }
     }
 
+    /// The inherent method `method` for `self_ty` when that is a `List[Int]`.
+    fn int_list_special(&mut self, self_ty: TyId, method: &str) -> Option<(usize, HashMap<String, TyId>)> {
+        let int = self.l.cx.common.int;
+        match self.l.cx.get(self_ty).clone() {
+            Ty::Builtin(Builtin::List, a) if a.len() == 1 && a[0] == int => self.l.find_inherent(self_ty, method),
+            _ => None,
+        }
+    }
+
     /// Call the library method `method` of the inherent impl for `self_ty` (`Str.repeat`, `List.plus`, ...).
     fn call_inherent(&mut self, self_ty: TyId, method: &str, args: Vec<Value>, t: TyId) -> Value {
         let (i, map) = self.l.find_inherent(self_ty, method).unwrap_or_else(|| panic!("std method {method} missing"));
@@ -2163,7 +2172,13 @@ impl<'l, 'a> FnLower<'l, 'a> {
                     map.insert("Self".into(), target);
                 }
                 map.remove("Self");
-                Some(self.l.request(FnRef::Impl(i as u32, name.to_string()), map))
+                // `List[Int].sort` runs the radix sort of the library instead of the generic merge sort.
+                let special = if name == "sort" && self.l.module.items[im.item as usize].from_std() { self.int_list_special(self_ty, "sort_ints") } else { None };
+                match special {
+                    Some((j, m)) => Some(self.l.request(FnRef::Impl(j as u32, "sort_ints".into()), m)),
+                    None => Some(self.l.request(FnRef::Impl(i as u32, name.to_string()), map)),
+                }
+
             }
             MethodOrigin::Trait(tr) => {
                 if let Some((i, map)) = self.l.find_impl(self_ty, &tr, name) {

@@ -102,3 +102,16 @@ Interleaved runs of the same sources built by the compiler before P.2 (A) and af
 | counts 3 M words | 1.188 s | 1.019 s | 1.17x |
 
 Step by step (each against the one before): P.2 alone gave fib 1.86x, loops 1.46x, sort 1.17x, set and index about 1.27x, push and counts 1.0-1.1x (fib and the loops were predicted at 1.5-1.8x and about 2x: fib met it, the loop did not because `idiv` stayed). P.4 added set 2.5x, push 1.41x, sort 1.21x, counts 1.18x; division of signed (and narrow unsigned) values by a constant from 2 to 2^31-1 by multiplication added loops 1.33x and index 1.69x. Not done: loop rotation (the back edge costs the same number of taken branches), reusing an operand's register for the result and block-parameter coalescing (the allocator still gives every result a fresh register, so loops keep a `mov` per carried value; P.12), inline `insert`/`remove`, inline `set` for lists of heap values. fib is still about 1.9x and the loop about 1.2x behind Rust `-O` (measured in the same run: fib 0.215 s, loops 0.153 s).
+
+### P.9: radix sort for `List[Int]`
+
+Interleaved runs of the same program (`scaled/sort.sq`: 3 M pseudo-random integers below 2^31 built with `push`, sorted, two reads) compiled by the compiler before (A) and after (B); median of 9, minimum in brackets, the start of an empty program (10 ms) subtracted; Rust `-O` builds of `scaled/sort.rs` (`sort`, stable) and the same with `sort_unstable` for reference:
+
+| | total | without start |
+|---|---|---|
+| Siqod A (merge sort) | 0.369 s (0.366) | 0.359 s |
+| Siqod B (radix sort) | 0.099 s (0.095) | 0.089 s |
+| Rust -O `sort` | 0.099 s (0.096) | 0.089 s |
+| Rust -O `sort_unstable` | 0.068 s (0.065) | 0.058 s |
+
+4.0x faster, level with Rust's stable sort and 1.5x behind its unstable one. The 3 passes over 24 MB (11-bit digits, 2048 counters that fit the L1 cache) are about 30 ms; the rest is building the list and the copy that `sorted` makes.
