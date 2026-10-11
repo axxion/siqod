@@ -995,6 +995,49 @@ fn code_generation_in_siqod_matches_the_code_generation_in_rust() {
     let _ = std::fs::remove_dir_all(&scratch);
 }
 
+/// Programs that build and drop heap values (`tests/heap`), compiled with the runtime: the code of every
+/// function, the drop functions, closure thunks, runtime helpers and static data must be the same bytes.
+/// Programs using library operations (strings, lists, printing) are reported as not ported yet and skipped.
+#[test]
+fn code_generation_with_the_runtime_in_siqod_matches_the_code_generation_in_rust() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let exe = build();
+    let mut files = vec![];
+    sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/heap"), &mut files);
+    let scratch = std::env::temp_dir().join(format!("siqod-rtcmp-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let (mut compiled, mut rejected, mut skipped) = (0, 0, 0);
+    for path in &files {
+        let case = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        let Some(want) = siqod::driver::code_text_rt(&case) else { panic!("{name} does not check") };
+        let input = scratch.join("input.sq");
+        std::fs::write(&input, &case).unwrap();
+        let out = std::process::Command::new(&exe).arg("code").arg(&input).arg(root.join("compiler/std")).arg("rt").output().unwrap();
+        assert!(out.status.success(), "{name}: the Siqod code generator crashed\n{}\n{case}", String::from_utf8_lossy(&out.stderr));
+        let got = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+        if got.starts_with("S ") {
+            skipped += 1;
+            continue;
+        }
+        if want.trim_end() != got.trim_end() {
+            let (w, g): (Vec<&str>, Vec<&str>) = (want.lines().collect(), got.lines().collect());
+            let at = w.iter().zip(&g).position(|(a, b)| a != b).unwrap_or(w.len().min(g.len()));
+            let show = |l: Option<&&str>| l.map(|l| l.chars().take(300).collect::<String>()).unwrap_or_default();
+            panic!("{name}: the code differs at line {at}\n{case}\n--- rust\n{}\n--- siqod\n{}", show(w.get(at)), show(g.get(at)));
+        }
+        if want.starts_with("U ") {
+            rejected += 1;
+        } else {
+            compiled += 1;
+        }
+    }
+    assert!(compiled >= 28, "{compiled} programs compiled and compared");
+    assert!(rejected >= 2, "{rejected} rejected programs compared");
+    assert!(skipped >= 1, "{skipped} programs skipped");
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
 #[test]
 fn the_tests_of_the_siqod_compiler_pass() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../selfhost");

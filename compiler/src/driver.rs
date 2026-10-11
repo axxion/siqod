@@ -119,6 +119,53 @@ pub fn code_text(text: &str) -> Option<String> {
     Some(out)
 }
 
+/// The program compiled with the runtime for Linux (`siq code FILE --rt`): `F name` and the hex of each
+/// compiled function (those `main` reaches), `H` and the hex of everything after them (drop functions,
+/// closure thunks, static variants, runtime helpers, the entry point and the static strings), `R` per
+/// relocation, `T` per trap site, `D` the data size and `E` the entry offset; or `U` per rejection.
+pub fn code_text_rt(text: &str) -> Option<String> {
+    let file = SourceFile::new("t.sq", text);
+    let mut diags = vec![];
+    let (mut prog, mut cx) = lowered(&file, &mut diags, Options::default())?;
+    crate::rc::insert(&mut prog, &cx);
+    let mut out = String::new();
+    let opts = crate::runtime::RuntimeOptions::default();
+    match crate::codegen::compile(&prog, &mut cx, crate::codegen::Target::Linux, opts) {
+        Err(errs) => {
+            for e in errs {
+                out.push_str(&format!("U {e}
+"));
+            }
+        }
+        Ok(n) => {
+            let hex = |bs: &[u8]| bs.iter().map(|b| format!("{b:02x}")).collect::<String>();
+            let mut starts: Vec<(usize, usize)> = (0..prog.funcs.len()).filter_map(|i| n.asm.label_pos(n.funcs[&crate::sir::FuncId(i as u32)]).map(|p| (p, i))).collect();
+            starts.sort();
+            for (k, (p, i)) in starts.iter().enumerate() {
+                let end = starts.get(k + 1).map(|s| s.0).unwrap_or(n.funcs_end);
+                out.push_str(&format!("F {}
+{}
+", prog.funcs[*i].name, hex(&n.asm.code[*p..end])));
+            }
+            out.push_str(&format!("H
+{}
+", hex(&n.asm.code[n.funcs_end..])));
+            for r in &n.asm.relocs {
+                out.push_str(&format!("R {} {} {} {:?}
+", r.offset, r.sym, r.addend, r.kind));
+            }
+            for (at, msg) in &n.traps {
+                out.push_str(&format!("T {at} {msg}
+"));
+            }
+            out.push_str(&format!("D {}
+E {}
+", n.data_size, n.asm.label_pos(n.entry.unwrap()).unwrap()));
+        }
+    }
+    Some(out)
+}
+
 /// Run `f` on a thread with a large stack (deeply recursive programs).
 pub fn with_big_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     std::thread::Builder::new().stack_size(512 << 20).spawn(f).expect("spawn interpreter thread").join().expect("interpreter thread panicked")

@@ -65,6 +65,8 @@ pub struct Native {
     /// Foreign functions called, as (library, name); relocation symbol
     /// `import_base(target) + i` refers to entry `i`.
     pub imports: Vec<(String, String)>,
+    /// Code offset after the last compiled function; the shared generated code follows.
+    pub funcs_end: usize,
 }
 
 /// What the generated code runs on.
@@ -173,6 +175,7 @@ pub fn compile(prog: &Program, cx: &mut TyCtx, target: Target, opts: crate::runt
     if !errs.is_empty() {
         return Err(errs);
     }
+    let funcs_end = asm.pos();
     if let Some(rt) = rt {
         heap.emit(&mut asm, prog, cx, rt, &labels, &mut strings).map_err(|e| vec![e])?;
         let oob = strings.get(&mut asm, "index out of bounds");
@@ -200,7 +203,7 @@ pub fn compile(prog: &Program, cx: &mut TyCtx, target: Target, opts: crate::runt
         Some(_) => crate::runtime::data::SIZE,
         None => 0,
     };
-    Ok(Native { asm, funcs: labels, traps, entry, data_size, imports: heap.imports })
+    Ok(Native { asm, funcs: labels, traps, entry, data_size, imports: heap.imports, funcs_end })
 }
 
 /// Functions reachable from `root` through direct calls.

@@ -687,7 +687,8 @@ fn code_cmd(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match siqod::driver::code_text(&text) {
+    let dump = if args.iter().any(|a| a == "--rt") { siqod::driver::code_text_rt(&text) } else { siqod::driver::code_text(&text) };
+    match dump {
         Some(out) => {
             print!("{out}");
             ExitCode::SUCCESS
