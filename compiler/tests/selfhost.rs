@@ -286,3 +286,70 @@ fn type_collection_in_siqod_matches_the_collector_in_rust() {
     assert!(same > 100, "{same} collections compared ({rejected} rejected)");
     let _ = std::fs::remove_dir_all(&scratch);
 }
+
+/// The `E` and `X` lines of a typeck dump that lie inside one of the `S` spans in `spans`, sorted.
+fn within(text: &str, spans: &[(u32, u32)]) -> Vec<String> {
+    let mut out: Vec<String> = text
+        .lines()
+        .filter(|l| {
+            let p: Vec<&str> = l.split(' ').collect();
+            let (lo, hi) = match p[0] {
+                "E" => (p[1].parse::<u32>().unwrap(), p[2].parse::<u32>().unwrap()),
+                "X" => (p[2].parse::<u32>().unwrap(), p[3].parse::<u32>().unwrap()),
+                _ => return false,
+            };
+            spans.iter().any(|s| s.0 <= lo && hi <= s.1)
+        })
+        .map(String::from)
+        .collect();
+    out.sort();
+    out
+}
+
+#[test]
+fn type_inference_in_siqod_matches_the_checker_in_rust() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let exe = build();
+    let std_dir = root.join("compiler/std");
+    let mut files = vec![];
+    sources(&root.join("examples"), &mut files);
+    sources(&root.join("bench"), &mut files);
+    let scratch = std::env::temp_dir().join(format!("siqod-tkcmp-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let mut rng = Rng(0x7C4E_0000_8765_4321);
+    let (mut items, mut lines, mut rejected) = (0, 0, 0);
+    for (n, path) in files.iter().enumerate() {
+        let text = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+        let mut cases = vec![text.clone()];
+        // Broken copies often still parse, and then check with errors: the findings must agree.
+        if n % 2 == 0 {
+            cases.extend((0..3).map(|_| mutate(&text, &mut rng)));
+        }
+        for (k, case) in cases.iter().enumerate() {
+            let input = scratch.join("input.sq");
+            std::fs::write(&input, case).unwrap();
+            let out = std::process::Command::new(&exe).arg("typeck").arg(&input).arg(&std_dir).output().unwrap();
+            assert!(out.status.success(), "{} case {k}: the Siqod checker crashed\n{}\n{case}", path.display(), String::from_utf8_lossy(&out.stderr));
+            let got = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+            let Some(want) = siqod::typeck::dump(case) else {
+                rejected += 1;
+                continue;
+            };
+            // Only items the Siqod checker handles completely are compared.
+            let spans: Vec<(u32, u32)> = got
+                .lines()
+                .filter_map(|l| l.strip_prefix("S "))
+                .map(|l| {
+                    let (a, b) = l.split_once(' ').unwrap();
+                    (a.parse().unwrap(), b.parse().unwrap())
+                })
+                .collect();
+            let (w, g) = (within(&want, &spans), within(&got, &spans));
+            assert!(w == g, "{} case {k}: the inferences differ\n--- rust\n{}\n--- siqod\n{}", path.display(), w.join("\n"), g.join("\n"));
+            items += spans.len();
+            lines += w.len();
+        }
+    }
+    assert!(items > 100, "{items} items compared ({lines} lines, {rejected} rejected)");
+    let _ = std::fs::remove_dir_all(&scratch);
+}

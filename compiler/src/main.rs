@@ -65,6 +65,7 @@ fn main() -> ExitCode {
         "lex" => lex_cmd(rest),
         "resolve" => resolve_cmd(rest),
         "types" => types_cmd(rest),
+        "typeck" => typeck_cmd(rest),
         "explain" => explain(rest),
         "version" | "--version" | "-V" => {
             println!("siq {}", env!("CARGO_PKG_VERSION"));
@@ -718,6 +719,31 @@ fn types_cmd(args: &[String]) -> ExitCode {
         }
     };
     match siqod::tyctx::dump(&text) {
+        Some(out) => {
+            print!("{out}");
+            ExitCode::SUCCESS
+        }
+        None => {
+            eprintln!("error: syntax errors");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// The type of every expression of a single file (see `typeck::dump`).
+fn typeck_cmd(args: &[String]) -> ExitCode {
+    let Some(path) = args.first() else {
+        eprintln!("error: no input file");
+        return ExitCode::from(2);
+    };
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("error: cannot read `{path}`: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    match siqod::typeck::dump(&text) {
         Some(out) => {
             print!("{out}");
             ExitCode::SUCCESS

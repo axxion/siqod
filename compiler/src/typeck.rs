@@ -2561,6 +2561,50 @@ fn contains_break(b: &Block) -> bool {
     block(b)
 }
 
+/// Resolve, collect and check the single file `text` with the library it uses, and describe the
+/// result for the file itself: `E lo hi type` per expression (sorted by span, unresolved
+/// variables shown as `_`) and `X code lo hi` per finding. `None` when it has syntax errors.
+pub fn dump(text: &str) -> Option<String> {
+    let file = crate::source::SourceFile::new("t.sq", text);
+    let mut diags = vec![];
+    let mut module = crate::parser::parse(&file, &mut diags);
+    if crate::diag::has_errors(&diags) {
+        return None;
+    }
+    crate::stdlib::link(&file, &mut module);
+    let mut found = vec![];
+    let res = crate::resolve::resolve(&module, &mut found);
+    let mut found = vec![];
+    let mut cx = crate::tyctx::collect(&module, &mut found);
+    let tr = check(&module, &res, &mut cx, &mut found);
+    let user = text.len() as u32;
+    let mut keys: Vec<_> = tr.expr_types.keys().copied().filter(|k| k.1 <= user).collect();
+    keys.sort();
+    let mut out = String::new();
+    for k in keys {
+        let shown = cx.show(tr.expr_types[&k]);
+        let mut s = String::new();
+        let mut chars = shown.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '?' && chars.peek().is_some_and(|c| c.is_ascii_digit()) {
+                while chars.peek().is_some_and(|c| c.is_ascii_digit()) {
+                    chars.next();
+                }
+                s.push('_');
+            } else {
+                s.push(c);
+            }
+        }
+        out.push_str(&format!("E {} {} {s}
+", k.0, k.1));
+    }
+    for d in found.iter().filter(|d| d.span.lo < user) {
+        out.push_str(&format!("X {} {} {}
+", d.code, d.span.lo, d.span.hi));
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

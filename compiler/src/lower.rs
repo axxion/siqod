@@ -803,7 +803,15 @@ impl<'l, 'a> FnLower<'l, 'a> {
                 let bv = self.expr(base);
                 let bt = self.f.ty(bv);
                 let iv = self.expr(&args[0]);
-                let nv = self.emit(Inst::Builtin("index_set".into(), vec![bv, iv, v]), bt);
+                // Lists have a native store (a mutating library call); other collections go through the generic one.
+                let nv = if matches!(self.l.cx.get(bt), Ty::Builtin(crate::types::Builtin::List, _)) {
+                    let unit = self.l.cx.common.unit;
+                    let tt = self.l.cx.intern(Ty::Tuple(vec![unit, bt]));
+                    let r = self.emit(Inst::Builtin("List.set".into(), vec![bv, iv, v]), tt);
+                    self.emit(Inst::TupleGet(r, 1), bt)
+                } else {
+                    self.emit(Inst::Builtin("index_set".into(), vec![bv, iv, v]), bt)
+                };
                 self.assign(base, nv);
             }
             _ => {}
