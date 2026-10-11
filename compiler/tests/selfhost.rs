@@ -6,10 +6,6 @@
 
 use std::path::{Path, PathBuf};
 
-use siqod::driver;
-use siqod::lower::Options;
-use siqod::source::SourceFile;
-
 fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
     let mut entries: Vec<PathBuf> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
     entries.sort();
@@ -24,26 +20,12 @@ fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Build the Siqod lexer into an executable and return its path.
-fn build(name: &str, entry: &str) -> PathBuf {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-    let src = std::fs::read_to_string(root.join(entry)).unwrap();
-    let file = SourceFile::new(entry, src);
-    let mut diags = vec![];
-    let (prog, mut cx) = driver::build(&file, &mut diags, Options::default()).unwrap_or_else(|| panic!("{}", siqod::diag::render_human(&diags, &file)));
-    let opts = siqod::runtime::RuntimeOptions { check_leaks: false };
-    #[cfg(windows)]
-    let bytes = siqod::pe::build_exe(&prog, &mut cx, opts).unwrap();
-    #[cfg(target_os = "linux")]
-    let bytes = siqod::elf::build_elf(&prog, &mut cx, opts).unwrap();
-    let exe = std::env::temp_dir().join(format!("siqod-{name}-{}.exe", std::process::id()));
-    std::fs::write(&exe, bytes).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    exe
+/// Build the `selfhost` package into an executable and return its path.
+fn build() -> PathBuf {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../selfhost");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_siq")).current_dir(&dir).arg("build").output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    dir.join("target").join(if cfg!(windows) { "selfhost.exe" } else { "selfhost" })
 }
 
 struct Rng(u64);
@@ -89,15 +71,15 @@ fn mutate(src: &str, rng: &mut Rng) -> String {
     s
 }
 
-fn run(exe: &Path, input: &Path) -> String {
-    let out = std::process::Command::new(exe).arg(input).output().unwrap();
+fn run(exe: &Path, command: &str, input: &Path) -> String {
+    let out = std::process::Command::new(exe).arg(command).arg(input).output().unwrap();
     String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n").trim_end().to_string()
 }
 
 #[test]
 fn the_lexer_in_siqod_matches_the_lexer_in_rust() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-    let exe = build("lexer", "selfhost/lexer.sq");
+    let exe = build();
     let mut files = vec![];
     sources(&root.join("compiler/std"), &mut files);
     sources(&root.join("examples"), &mut files);
@@ -112,19 +94,18 @@ fn the_lexer_in_siqod_matches_the_lexer_in_rust() {
         let text = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
         let plain = scratch.join("plain.sq");
         std::fs::write(&plain, &text).unwrap();
-        assert_eq!(run(&exe, &plain), siqod::lexer::dump(&text).trim_end(), "{}", path.display());
+        assert_eq!(run(&exe, "lex", &plain), siqod::lexer::dump(&text).trim_end(), "{}", path.display());
         // Every fifth file is also checked in a few broken forms.
         if n % 5 == 0 {
             for round in 0..4 {
                 let broken = mutate(&text, &mut rng);
                 let file = scratch.join("broken.sq");
                 std::fs::write(&file, &broken).unwrap();
-                assert_eq!(run(&exe, &file), siqod::lexer::dump(&broken).trim_end(), "{} (mutant {round}):\n{broken}", path.display());
+                assert_eq!(run(&exe, "lex", &file), siqod::lexer::dump(&broken).trim_end(), "{} (mutant {round}):\n{broken}", path.display());
                 checked += 1;
             }
         }
     }
     assert!(checked > 50);
     let _ = std::fs::remove_dir_all(&scratch);
-    let _ = std::fs::remove_file(&exe);
 }
