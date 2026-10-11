@@ -417,3 +417,19 @@ fn a_loop_body_may_end_in_any_value() {
     let src = "fn main() {\n    var m: Map[Str, Str] = Map.new()\n    for a in args() {\n        m.insert(a, \"v{a}\")\n    }\n    var n = 0\n    while n < 3 {\n        m.insert(\"k\", \"x{n}\")\n        n += 1\n    }\n    print(\"{m.len()} {m.get(\"k\").unwrap_or(\"-\")}\")\n}\n";
     assert_eq!(interp_args(src, vec!["a".into(), "a".into(), "b".into()]).unwrap(), "3 x2\n");
 }
+
+#[test]
+fn statements_at_the_top_of_a_file_are_main() {
+    let src = "fn double(n: Int) -> Int {\n    n * 2\n}\n\nvar total = 0\nfor a in args() {\n    total += double(a.int_or(0))\n}\nprint(total)\n";
+    assert_eq!(interp_args(src, vec!["1".into(), "2".into(), "3".into()]).unwrap(), "12\n");
+    #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+    assert_eq!(stdout(&native_args(src, &["4", "5"])), "18\n");
+}
+
+#[test]
+fn a_script_and_fn_main_cannot_be_mixed() {
+    let file = SourceFile::new("t.sq", "print(1)\n\nfn main() {\n}\n");
+    let mut diags = vec![];
+    siqod::driver::check(&file, &mut diags);
+    assert!(diags.iter().any(|d| d.code == "E0102"), "{}", siqod::diag::render_human(&diags, &file));
+}

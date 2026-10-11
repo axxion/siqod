@@ -203,6 +203,7 @@ impl<'a> Parser<'a> {
 
     fn module(&mut self) -> Module {
         let mut items = vec![];
+        let mut script: Vec<Stmt> = vec![];
         loop {
             self.skip_nl();
             if self.at(&Tok::Eof) {
@@ -212,6 +213,22 @@ impl<'a> Parser<'a> {
                 let sp = self.span();
                 self.error("E0005", sp, "unmatched `}`");
                 self.bump();
+                continue;
+            }
+            // A statement at the top of a file belongs to `main`, as in a script.
+            if self.starts_script_statement() {
+                while matches!(self.peek(), Tok::Doc(_) | Tok::Newline) {
+                    self.bump();
+                }
+                match self.stmt() {
+                    Ok(s) => {
+                        script.push(s);
+                        if self.end_line().is_err() {
+                            self.recover_line();
+                        }
+                    }
+                    Err(()) => self.recover_line(),
+                }
                 continue;
             }
             match self.item() {
@@ -224,7 +241,28 @@ impl<'a> Parser<'a> {
                 Err(()) => self.recover_line(),
             }
         }
+        if let (Some(first), Some(last)) = (script.first(), script.last()) {
+            let (lo, hi) = (first.span, last.span);
+            if items.iter().any(|i| matches!(&i.kind, ItemKind::Fn(f) if f.name.name == "main")) {
+                self.error("E0102", lo, "statements at the top of a file are the body of `main`, but the file also defines `fn main`");
+            } else {
+                let at = Span::new(lo.lo, lo.lo);
+                let body = Block { stmts: script, span: lo.to(hi) };
+                let main = FnDecl { name: Ident { name: "main".into(), span: at }, generics: vec![], params: vec![], ret: None, effects: vec![], requires: vec![], ensures: vec![], body: Some(body), sig_end: lo.lo };
+                items.push(Item { doc: None, attrs: vec![], vis: Vis::Private, kind: ItemKind::Fn(main), span: lo.to(hi), origin: None });
+            }
+        }
         Module { items }
+    }
+
+    /// Whether the next token begins a statement that is not an item: what a script
+    /// is made of.
+    fn starts_script_statement(&self) -> bool {
+        let mut i = 0;
+        while matches!(self.peek_at(i), Tok::Doc(_) | Tok::Newline) {
+            i += 1;
+        }
+        matches!(self.peek_at(i), Tok::Let | Tok::Var | Tok::For | Tok::While | Tok::Loop | Tok::If | Tok::Match | Tok::Defer | Tok::Assert | Tok::Ident(_))
     }
 
     fn doc(&mut self) -> Option<String> {

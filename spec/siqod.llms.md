@@ -7,17 +7,17 @@ When the compiler reports an error, its fix is usually exact: apply it.
 
 ```siqod
 /// Prints the arguments, numbered.
-fn main() {
-    var i = 1
-    for arg in args() {
-        print("{i}: {arg}")
-        i += 1
-    }
+var i = 1
+for arg in args() {
+    print("{i}: {arg}")
+    i += 1
 }
 ```
 
-- A file is a module. `fn main()` is the entry point; it needs no `pub` and no effect list (private functions have their effects inferred). `siq run file.sq -- args`, `siq build file.sq`.
-- `print(text)` and `args()` are always in scope; `io.` and `env.` members need no `use`. A local may take the name `args`. `s.int_or(0)` is `s.parse_int().unwrap_or(0)`; `s.float_or(0.0)` likewise.
+Statements at the top of a file are the body of `main` (a file cannot also define `fn main`); items may come before or after them. Write `fn main()` only when the program needs it. A script's effects are inferred.
+
+- A file is a module. `main` is the entry point; it needs no `pub` and no effect list (private functions have their effects inferred). `siq run file.sq -- args`, `siq build file.sq`.
+- `print(value)` (any `Show` value) and `args()` are always in scope; `io.` and `env.` members need no `use`. A local may take the name `args`. `s.int_or(0)` is `s.parse_int().unwrap_or(0)`; `s.float_or(0.0)` likewise.
 - `use std.<module>` imports a library module; members are reached as `module.name`. In a package, `use pkg.net.http` imports `src/net/http.sq`; only its `pub` items are visible.
 - No semicolons: a newline ends a statement. Braces delimit blocks. Indent with four spaces.
 - Comments: `//` and `///` (documentation, before items). No block comments.
@@ -301,6 +301,7 @@ numbers:  x.to[T]()   Int: bin()  hex()  digits(base) -> Str
 
 `split("")` splits on runs of whitespace; `trim`, `upper`, `lower` act on ASCII. Slices `s[a..b]`, `xs[a..b]` count characters and elements and panic when out of bounds. `sort` orders ascending. `Map` and `Set` iterate in key order.
 Mutating methods (`push`, `sort`, `insert`, ...) need a `var`.
+`a..b` and `a..=b` are also lists of the values: `(1..=n).filter(..).sum()`. The last line of a loop body or of an `if` without `else` may have any type; it is dropped.
 
 | Module | Members |
 |---|---|

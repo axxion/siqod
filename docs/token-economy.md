@@ -47,3 +47,18 @@ Library helpers (`sum`, `max`, `unique`, ...) are not in this table; they matter
 ## Result of A, B and D
 
 Implemented (T.3). The 100 references went from 132 to 110 tokens per task (17% fewer; simulated 18%); the 25-task subset from 102 to 81 against Python's 47. What remains is mostly braces (C), library helpers and the remaining names.
+
+## Below Python
+
+After the library helpers (E.1), the shorter references (E.2), `print` of any value and top-level statements (E.3):
+
+| | tokens per task |
+|---|---|
+| 100 references, at the start | 132 |
+| after A, B, D | 110 |
+| after helpers and rewrites | 95 |
+| scripts and generic `print` | 88 |
+| 25-task subset, Siqod | 45.5 |
+| 25-task subset, Python | 46.8 |
+
+What is left is mostly punctuation (56%): calls, closures, string quotes. Layout blocks (E.4) would remove most braces and are still open.
