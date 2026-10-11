@@ -55,11 +55,11 @@ Unused bindings warn; prefix them with `_` (`let _unused = f()`).
 - Integer literals never become floats: write `2.0`, not `2`, where a `Float` is expected.
 - Arithmetic overflow, division by zero and out-of-bounds indexing panic.
 - As in Python: `a + b` joins two `Str` or two lists (also `s += t`), `s * n` and `n * xs` repeat a `Str` or list (`[0] * n`), `a ** n` is the power (`Int ** Int`, `Float ** Int`; right-associative, binds tighter than a unary minus: `-2 ** 2` is `-4`; a negative `Int` exponent and overflow panic).
-- Floats print in the shortest form that reads back exactly: `0.1`, `1.0`, `1e16`, `1.5e-5`.
+- Floats print in the shortest exact form: `0.1`, `1.0`, `1e16`, `1.5e-5`.
 - Strings interpolate with braces: `"total: {a + b}"`. Write `\{` for a literal brace. Strings inside braces need no escaping: `"{xs.join(", ")}"`.
 - `let` binds once; `var` can be reassigned (`=`, `+=`, `-=`, `*=`, `/=`, `%=`).
 - Several variables change at once with a tuple assignment: `(a, b) = (b, a + b)`. The right side is computed first; the targets can be `var`s, fields or elements (`(xs[i], xs[j]) = (xs[j], xs[i])`).
-- `var xs = []`, `Map.new()` and `Set.new()` take their types from later use: no annotation needed.
+- `var xs = []`, `Map.new()` and `Set.new()` take their types from later use.
 
 ## Control flow
 
@@ -283,7 +283,7 @@ Str:      len()  is_empty()  contains(s)  upper()  lower()  trim()  split(sep) -
           chars() -> List[Char]  rev()  int()  parse_int() -> Opt[Int]  int_or(d)  parse_float()  float_or(d)
           starts_with(s)  ends_with(s)  replace(from, to)  repeat(n)  find(s) -> Opt[Int]
 Char:     is_digit()  is_alpha()  is_space()  is_upper()  is_lower()  upper()  lower()  digit() -> Int  code() -> Int  Char.from_code(n) -> Opt[Char]
-Map[K,V]: Map.new()  len()  get(k) -> Opt[V]  contains(k)  insert(k, v) -> Opt[V]
+Map[K,V]: Map.new()  len()  m[k] (panics if absent)  m[k] = v  m[k] += d (starts at 0, "" or [])  get(k) -> Opt[V]  contains(k)  insert(k, v) -> Opt[V]
           remove(k) -> Opt[V]  keys()  values()  entries() -> List[(K, V)]
 Set[T]:   Set.new()  len()  contains(x)  insert(x) -> Bool  remove(x) -> Bool  to_list()
 Opt[T]:   unwrap()  expect(why)  unwrap_or(x)  is_some()  is_none()  ok_or(e)
@@ -343,7 +343,6 @@ cbrt(x)+sum.to[Float]()
 | `"n=" + n` with `n: Int` | `"n={n}"` (`+` joins only two `Str`) |
 | `a ** 0.5`, `2.0 ** x` with `x: Float` | `**` takes an `Int` exponent; there is no float power |
 | `xs.push(1)` on a `let` | declare `var xs` |
-| `m[k]` on a `Map` | `m.get(k)` |
 | `x.to_string()`, `s.parse::<Int>()`, `n.digits(2)` | `"{x}"`, `s.int()`, `n.radix(2)` (`digits()` lists the decimal digits) |
 | `args()[0]` when it may be missing | `arg(0)` is `""` then |
 | `fn main()` calling `io.print` | `pub fn main() !io` |

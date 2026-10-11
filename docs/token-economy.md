@@ -111,3 +111,12 @@ The worst tasks (tokens before to after): most frequent word 68 to 20, run-lengt
 | T.5 `_` closures | 51.5 | 25.0 |
 
 The references are algorithmic and short, so each construct touches few of them; the measured effect of T.2 to T.5 together is 2%, against 13% for the library tranche. Their value is in first-try correctness: each one removes a Python habit that failed to compile (`"a" + b`, `x ** 2`, `[0] * n`, `a, b = b, a`-style swaps, `|(i, x)|`, `map(_ * 2)`), which T.6 measures with real models.
+
+## Map indexing (T.4)
+
+`m[k]`, `m[k] = v`, `m[k] += d` (a missing key starts from `Default`, one lookup), see `docs/design.md`. Measured with `tiktoken` on the 100 references: 51.5 before, 51.1 after tokens per task; the 25-task subset stays at 25.0 (Python 36.3), since none of its tasks index a map. Rewritten: inventory (`totals.insert(parts[0],totals.get(parts[0]).unwrap_or(0)+n)` 19 tokens, `totals[parts[0]]+=n` 9), shortest path (`dist[v]=d+1`, `dist[u]`) and topological order (`indegree[t]+=1`, `indegree[t]-=1` with `if indegree[t]==0{`). As with T.2 to T.5 the value is first-try correctness: `m[k]` and `m[k] += 1` are what models write out of habit, and before this change each was a compile error and a repair round.
+
+| step | 100 references | 25-task subset (Python 36.3) |
+|---|---|---|
+| after T.5 `_` closures | 51.5 | 25.0 |
+| T.4 map indexing | 51.1 | 25.0 |

@@ -834,3 +834,70 @@ fn underscore_closures_are_typed_like_written_ones() {
     assert_eq!(codes("fn f(xs: List[Int]) -> List[Int] {\n    xs.map(_ + \"a\")\n}\n"), vec!["E0400"]);
     assert_eq!(codes("fn f(xs: List[Str]) -> List[Int] {\n    xs.map(_.len())\n}\n"), Vec::<&str>::new());
 }
+
+const MAP_INDEX: &str = "fn main() {
+    var m: Map[Str, Int] = Map.new()
+    m[\"a\"] = 1
+    m[\"b\"] += 5
+    m[\"b\"] += 5
+    m[\"a\"] = m[\"a\"] * 10 + m[\"b\"]
+    var w: Map[Int, Str] = Map.new()
+    w[2] += \"ab\"
+    w[2] += \"cd\"
+    w[1] = \"z\"
+    var g: Map[Int, List[Int]] = Map.new()
+    g[1] += [2]
+    g[1] += [3]
+    g[2] = [9]
+    g[2][0] = 7
+    let snap = g
+    g[1] += [4]
+    var f: Map[Str, Int] = Map.new()
+    f[\"p\"] -= 3
+    print(\"{m[\"a\"]} {m[\"b\"]} {m.len()} {w[1]}{w[2]} {g[1].len()} {g[2][0]} {snap[1].len()} {f[\"p\"]}\")
+}
+";
+
+/// `m[k]`, `m[k] = v` and `m[k] += d` agree between the interpreter and native code, without leaks.
+#[test]
+fn map_indexing() {
+    // Float values (the native `List[Float]` push is not reliable yet, so interpreter only).
+    assert_eq!(interp("fn main() {
+    var f: Map[Str, Float] = Map.new()
+    f[\"p\"] -= 1.5
+    f[\"p\"] *= 2.0
+    print(f[\"p\"])
+}
+").unwrap(), "-3.0
+");
+    assert_eq!(interp(MAP_INDEX).unwrap(), "20 10 2 zabcd 3 7 2 -3\n");
+    #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+    {
+        let out = native(MAP_INDEX);
+        assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(stdout(&out), "20 10 2 zabcd 3 7 2 -3\n");
+    }
+}
+
+#[test]
+fn a_missing_map_key_traps() {
+    let src = "fn main() {\n    var m: Map[Str, Int] = Map.new()\n    m[\"a\"] = 1\n    print(m[\"b\"])\n}\n";
+    let err = interp(src).unwrap_err();
+    assert!(err.contains("key not found in map"), "{err}");
+    #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+    {
+        let out = native(src);
+        assert_eq!(out.status.code(), Some(101));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("key not found in map"), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+}
+
+#[test]
+fn map_index_misuse() {
+    // A value type that is not a number, `Str` or list cannot be updated in place.
+    assert_eq!(codes("struct P { x: Int }\nfn f(m: Map[Int, P]) {\n    var n = m\n    n[1] += P { x: 1 }\n}\n"), vec!["E0401"]);
+    assert_eq!(codes("fn f() {\n    var m: Map[Int, Int] = Map.new()\n    m[\"a\"] = 1\n}\n"), vec!["E0400"]);
+    assert_eq!(codes("fn f() {\n    var m: Map[Int, Int] = Map.new()\n    m[1] = \"a\"\n}\n"), vec!["E0400"]);
+    assert_eq!(codes("fn f(m: Map[Int, Int]) {\n    m[1] = 2\n}\n"), vec!["E0408"]);
+    assert_eq!(codes("fn f() {\n    var m: Map[Int, Opt[Int]] = Map.new()\n    m[1] += some(1)\n}\n"), vec!["E0401"]);
+}

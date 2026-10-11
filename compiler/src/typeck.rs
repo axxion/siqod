@@ -926,12 +926,28 @@ impl<'a> Checker<'a> {
                 let seq = *op != AssignOp::Set && self.is_seq(pt);
                 // `s += t`, `xs += ys` join; `s *= n`, `xs *= n` repeat.
                 let vt = self.check_expr(value, Some(if seq && *op == AssignOp::Mul { self.cx.common.int } else { pt }));
+                let mut bad_type = false;
                 if seq && matches!(op, AssignOp::Add | AssignOp::Mul) {
                 } else if *op != AssignOp::Set && !self.is_numeric(pt) {
                     let s = self.show(pt);
                     self.diags.push(Diag::error("E0401", place.span, format!("compound assignment needs a numeric type, found `{s}`")));
+                    bad_type = true;
                 }
                 let _ = vt;
+                // `m[k] += d` starts a missing key from the value type's `Default`.
+                if *op != AssignOp::Set && !bad_type && self.is_map_index(place) {
+                    match self.implements(pt, "Default") {
+                        Some(false) => {
+                            let s = self.show(pt);
+                            self.diags.push(
+                                Diag::error("E0428", place.span, format!("`{s}` does not implement `Default`: `m[k] += d` starts a missing key from its default value"))
+                                    .note("insert the key first: `m.insert(k, v)`, or use `m.update(k, start, |v| ...)`"),
+                            );
+                        }
+                        None => self.oblige(pt, "Default", place.span),
+                        Some(true) => {}
+                    }
+                }
             }
             StmtKind::Defer(e) => {
                 self.check_expr(e, None);
@@ -950,7 +966,22 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// Only lists can be changed by index; other indexable types (`Index[K, V]`, strings) have no store.
+    fn is_map(&mut self, t: TyId) -> bool {
+        let t = self.shallow(t);
+        matches!(self.cx.get(t), Ty::Adt(id, _) if self.cx.adt(*id).name == "Map" && self.cx.adt(*id).item.is_some())
+    }
+
+    /// Is `place` an index into a `Map` (`m[k]`)?
+    fn is_map_index(&mut self, place: &Expr) -> bool {
+        if let ExprKind::Index { base, .. } = &place.kind
+            && let Some(&t) = self.expr_types.get(&(base.span.lo, base.span.hi))
+        {
+            return self.is_map(t);
+        }
+        false
+    }
+
+    /// Lists and maps can be changed by index; other indexable types (`Index[K, V]`, strings) have no store.
     fn check_index_store(&mut self, place: &Expr) {
         if let ExprKind::Tuple(es) = &place.kind {
             es.iter().for_each(|e| self.check_index_store(e));
@@ -962,9 +993,9 @@ impl<'a> Checker<'a> {
                 ExprKind::Index { base, .. } => {
                     if let Some(&t) = self.expr_types.get(&(base.span.lo, base.span.hi)) {
                         let t = self.shallow(t);
-                        if matches!(self.cx.get(t), Ty::Adt(..) | Ty::Param(_) | Ty::Str | Ty::Bytes) {
+                        if matches!(self.cx.get(t), Ty::Adt(..) | Ty::Param(_) | Ty::Str | Ty::Bytes) && !self.is_map(t) {
                             let s = self.show(t);
-                            self.diags.push(Diag::error("E0408", place.span, format!("cannot assign through an index of `{s}`: only lists can be changed by index")));
+                            self.diags.push(Diag::error("E0408", place.span, format!("cannot assign through an index of `{s}`: only lists and maps can be changed by index")));
                             return;
                         }
                     }

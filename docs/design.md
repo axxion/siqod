@@ -206,6 +206,7 @@ impl Area for Shape {
 - A method taking `mut self` needs a mutable receiver (`var` or a `mut` parameter).
 - Associated functions are called on the type: `Point.new(1, 2)`, `T.default()`.
 - Types implementing `Iter[T]` work in `for`; types implementing `Index[K, V]` support `x[k]`.
+- `Map[K, V]` implements `Index[K, V]` in the library: `m[k]` reads (a missing key panics with `key not found in map`; `m.get(k)` returns an `Opt`), `m[k] = v` inserts or replaces, and `m[k] += d` (any compound assignment) starts a missing key from the `Default` of `V` (`0`, `0.0`, `""`, `[]`, `none`) with one lookup. They lower to the library methods `Map.index`, `Map.put` and `Map.slot` / `slot_get` / `slot_set`; a value type without `Default` is E0428. Other types can be changed by index only if they are lists or maps (E0408).
 
 ### 3.7 Inference
 - Full local inference inside function bodies; expected types flow into closures and literals.

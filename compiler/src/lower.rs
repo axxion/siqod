@@ -742,6 +742,32 @@ impl<'l, 'a> FnLower<'l, 'a> {
             }
             StmtKind::Assign { op, place, value } => {
                 let rhs = self.expr(value);
+                if *op != AssignOp::Set
+                    && let ExprKind::Index { base, args } = &place.kind
+                    && let Some(vt) = self.map_value_ty(base)
+                {
+                    // `m[k] op= d`: one lookup, a missing key starts from the default value.
+                    let bop = match op {
+                        AssignOp::Add => ast::BinOp::Add,
+                        AssignOp::Sub => ast::BinOp::Sub,
+                        AssignOp::Mul => ast::BinOp::Mul,
+                        AssignOp::Div => ast::BinOp::Div,
+                        _ => ast::BinOp::Rem,
+                    };
+                    let int = self.l.cx.common.int;
+                    let unit = self.l.cx.common.unit;
+                    let bv = self.expr(base);
+                    let bt = self.f.ty(bv);
+                    let kv = self.expr(&args[0]);
+                    let start = self.default_value(vt);
+                    let slot = self.call_inherent_mut(base, bt, "slot", vec![bv, kv, start], int);
+                    let bv = self.expr(base);
+                    let cur = self.call_inherent(bt, "slot_get", vec![bv, slot], vt);
+                    let new = self.arith(bop, cur, rhs, vt);
+                    let bv = self.expr(base);
+                    self.call_inherent_mut(base, bt, "slot_set", vec![bv, slot, new], unit);
+                    return None;
+                }
                 let new = match op {
                     AssignOp::Set => rhs,
                     _ => {
@@ -828,6 +854,11 @@ impl<'l, 'a> FnLower<'l, 'a> {
                 let bv = self.expr(base);
                 let bt = self.f.ty(bv);
                 let iv = self.expr(&args[0]);
+                if self.map_value_ty(base).is_some() {
+                    let unit = self.l.cx.common.unit;
+                    self.call_inherent_mut(base, bt, "put", vec![bv, iv, v], unit);
+                    return;
+                }
                 // Lists have a native store (a mutating library call); other collections go through the generic one.
                 let nv = if matches!(self.l.cx.get(bt), Ty::Builtin(crate::types::Builtin::List, _)) {
                     self.emit(Inst::Builtin("List.set".into(), vec![bv, iv, v]), bt)
@@ -1361,6 +1392,44 @@ impl<'l, 'a> FnLower<'l, 'a> {
         let (i, map) = self.l.find_inherent(self_ty, method).unwrap_or_else(|| panic!("std method {method} missing"));
         let fid = self.l.request(FnRef::Impl(i as u32, method.into()), map);
         self.emit(Inst::Call(fid, args), t)
+    }
+
+    /// Like `call_inherent` for a `mut self` method: the updated receiver is written back to `place`.
+    fn call_inherent_mut(&mut self, place: &'a Expr, self_ty: TyId, method: &str, args: Vec<Value>, ret: TyId) -> Value {
+        let tt = self.l.cx.intern(Ty::Tuple(vec![ret, self_ty]));
+        let r = self.call_inherent(self_ty, method, args, tt);
+        let out = self.emit(Inst::TupleGet(r, 0), ret);
+        let nv = self.emit(Inst::TupleGet(r, 1), self_ty);
+        self.assign(place, nv);
+        out
+    }
+
+    /// The value type when `base` is a `Map`.
+    fn map_value_ty(&mut self, base: &Expr) -> Option<TyId> {
+        let bt = self.ty_of(base);
+        match self.l.cx.get(bt).clone() {
+            Ty::Adt(id, args) if self.l.cx.adt(id).name == "Map" && self.l.cx.adt(id).item.is_some() && args.len() == 2 => Some(args[1]),
+            _ => None,
+        }
+    }
+
+    /// The `Default` value of a type, for `m[k] += d` on a missing key.
+    fn default_value(&mut self, t: TyId) -> Value {
+        match self.l.cx.get(t).clone() {
+            Ty::Int(_) => self.emit(Inst::Const(Const::Int(0)), t),
+            Ty::Float(_) => self.emit(Inst::Const(Const::Float(0.0)), t),
+            Ty::Bool => self.emit(Inst::Const(Const::Bool(false)), t),
+            Ty::Char => self.emit(Inst::Const(Const::Char('\u{0}')), t),
+            Ty::Str => self.emit(Inst::Const(Const::Str(String::new())), t),
+            Ty::Unit => self.emit(Inst::Const(Const::Unit), t),
+            Ty::Tuple(ts) => {
+                let vs = ts.iter().map(|x| self.default_value(*x)).collect();
+                self.emit(Inst::Tuple(vs), t)
+            }
+            Ty::Builtin(Builtin::List, _) => self.emit(Inst::Builtin("list".into(), vec![]), t),
+            Ty::Adt(id, _) if id == self.l.cx.opt => self.emit(Inst::Variant(id, 1, vec![]), t),
+            _ => self.emit(Inst::Builtin("Default.default".into(), vec![]), t),
+        }
     }
 
     fn arith(&mut self, op: ast::BinOp, a: Value, b: Value, t: TyId) -> Value {

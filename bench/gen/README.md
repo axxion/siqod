@@ -34,13 +34,17 @@ edits.
 python run.py siqod solutions/<model>/siqod --json results.json
 ```
 
-`run.py` checks or compiles each solution, runs every case and reports:
+`run.py` compiles each solution (for Siqod: runs it with `siq run`, so a
+program the compiler accepts but that does not start does not count), runs every
+case and reports:
 
 | Metric | Meaning |
 |---|---|
-| compile rate | Solutions accepted by the compiler (`siq check`, `rustc`, `go build`, `py_compile`) |
+| compile rate | Solutions accepted by the compiler (`siq run`, `rustc`, `go build`, `py_compile`) |
 | pass rate | Solutions passing every case |
-| tokens per task | Solution size, counting identifiers, numbers and punctuation marks |
+| first try / repairs | With repair files `<id>.r1.sq` .. `<id>.r3.sq` beside the first answer: first-try compile and pass counts, tasks rescued by repairs, repairs used |
+| tokens per task | Solution size in tiktoken `cl100k_base` tokens (a crude model when `tiktoken` is not installed); also the total over all attempts |
+| failed codes | Compiler codes of the attempts that did not compile |
 
 Siqod solutions run on the interpreter (`siq run`), which checks the same
-semantics as native code.
+semantics as native code. `eval.md` is the protocol for running real models.

@@ -747,6 +747,35 @@ none
 }
 Assign{op,place,value}=>{
 let rhs=self.expr(value)
+var plain=false
+match op{
+Set=>plain=true
+_=>{}
+}
+if not plain{
+match place.kind{
+Index{base,args}=>{
+match self.map_value_ty(base){
+some(vt)=>{
+// `m[k] op= d`: one lookup, a missing key starts from the default value.
+let bv=self.expr(base)
+let bt=self.vty(bv)
+let kv=self.expr(args[0])
+let start=self.default_value(vt)
+let slot=self.call_inherent_mut(base,bt,"slot",[bv,kv,start],types.Ty.TInt(types.IntTy.I64))
+let bv2=self.expr(base)
+let cur=self.call_inherent(bt,"slot_get",[bv2,slot],vt)
+let new=self.arith(self.arith_op(op),cur,rhs,vt)
+let bv3=self.expr(base)
+let _u=self.call_inherent_mut(base,bt,"slot_set",[bv3,slot,new],types.Ty.TUnit)
+return none
+}
+none=>{}
+}
+}
+_=>{}
+}
+}
 var new=rhs
 match op{
 Set=>{}
@@ -873,6 +902,13 @@ Index{base,args}=>{
 let bv=self.expr(base)
 let bt=self.vty(bv)
 let iv=self.expr(args[0])
+match self.map_value_ty(base){
+some(_)=>{
+let _u=self.call_inherent_mut(base,bt,"put",[bv,iv,v],types.Ty.TUnit)
+return
+}
+none=>{}
+}
 // Lists have a native store (a mutating library call); other collections go through the generic one.
 var is_list=false
 match bt{
@@ -1717,6 +1753,62 @@ none=>(0,Map.new())
 }
 let fid=self.request(FnRef.FImpl(fi.0,method),fi.1)
 self.emit(sir.Inst.ICall(fid,args),t)
+}
+// Like `call_inherent` for a `mut self` method: the updated receiver is written back to `place`.
+fn call_inherent_mut(mut self,place:ast.Expr,self_ty:types.Ty,method:Str,args:List[Int],ret:types.Ty)->Int{
+let tt=types.Ty.TTuple([ret,self_ty])
+let r=self.call_inherent(self_ty,method,args,tt)
+let out=self.emit(sir.Inst.ITupleGet(r,0),ret)
+let nv=self.emit(sir.Inst.ITupleGet(r,1),self_ty)
+self.assign(place,nv)
+out
+}
+// The value type when `base` is a `Map`.
+fn map_value_ty(self,base:ast.Expr)->Opt[types.Ty]{
+let bt=self.ty_of(base)
+match bt{
+TAdt(id,args)=>{
+let def=self.ck.cx.adts[id]
+if def.name=="Map"and def.item.is_some()and args.len()==2{
+return some(args[1])
+}
+none
+}
+_=>none
+}
+}
+// The `Default` value of a type, for `m[k] += d` on a missing key.
+fn default_value(mut self,t:types.Ty)->Int{
+match t{
+TInt(_)=>self.emit(sir.Inst.IConst(sir.Const.KInt(0)),t)
+TFloat(_)=>self.emit(sir.Inst.IConst(sir.Const.KFloat(0.0)),t)
+TBool=>self.emit(sir.Inst.IConst(sir.Const.KBool(false)),t)
+TChar=>self.emit(sir.Inst.IConst(sir.Const.KChar(0)),t)
+TStr=>self.emit(sir.Inst.IConst(sir.Const.KStr("")),t)
+TUnit=>self.emit(sir.Inst.IConst(sir.Const.KUnit),t)
+TTuple(ts)=>{
+var vs:List[Int]=[]
+for x in ts{
+vs.push(self.default_value(x))
+}
+self.emit(sir.Inst.ITuple(vs),t)
+}
+TBuiltin(b,_)=>{
+if b==types.BuiltinTy.List{
+self.emit(sir.Inst.IBuiltin("list",[]),t)
+}else{
+self.emit(sir.Inst.IBuiltin("Default.default",[]),t)
+}
+}
+TAdt(id,_)=>{
+if id==0{
+self.emit(sir.Inst.IVariant(0,1,[]),t)
+}else{
+self.emit(sir.Inst.IBuiltin("Default.default",[]),t)
+}
+}
+_=>self.emit(sir.Inst.IBuiltin("Default.default",[]),t)
+}
 }
 // 1 Str, 2 List, 3 Int, 4 Float, 0 anything else.
 fn operand_kind(self,t:types.Ty)->Int{
