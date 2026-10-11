@@ -1,0 +1,674 @@
+// The x86-64 instruction encoder, as `compiler/src/x64.rs`: REX prefixes, ModRM/SIB addressing
+// with the shortest displacement, RIP-relative operands, labels with rel32 fixups and
+// relocations against external symbols for the linker. Registers and condition codes are their
+// numbers; the operand width is a `Size`.
+@derive(Eq)
+pub enum Size{
+B8
+B16
+B32
+B64
+}
+pub const RAX=0
+pub const RCX=1
+pub const RDX=2
+pub const RBX=3
+pub const RSP=4
+pub const RBP=5
+pub const RSI=6
+pub const RDI=7
+pub const R8=8
+pub const R9=9
+pub const R10=10
+pub const R11=11
+pub const R12=12
+pub const R13=13
+pub const R14=14
+pub const R15=15
+// Condition codes.
+pub const CC_O=0
+pub const CC_NO=1
+pub const CC_B=2
+pub const CC_AE=3
+pub const CC_E=4
+pub const CC_NE=5
+pub const CC_BE=6
+pub const CC_A=7
+pub const CC_S=8
+pub const CC_NS=9
+pub const CC_P=10
+pub const CC_NP=11
+pub const CC_L=12
+pub const CC_GE=13
+pub const CC_LE=14
+pub const CC_G=15
+// Integer ALU operations.
+pub const ALU_ADD=0
+pub const ALU_OR=1
+pub const ALU_ADC=2
+pub const ALU_SBB=3
+pub const ALU_AND=4
+pub const ALU_SUB=5
+pub const ALU_XOR=6
+pub const ALU_CMP=7
+// Group-3 unary operations (`F7 /n`).
+pub const UN_NOT=2
+pub const UN_NEG=3
+pub const UN_MUL=4
+pub const UN_IMUL=5
+pub const UN_DIV=6
+pub const UN_IDIV=7
+pub const SH_SHL=4
+pub const SH_SHR=5
+pub const SH_SAR=7
+// Scalar SSE arithmetic.
+pub const SSE_ADD=88
+pub const SSE_MUL=89
+pub const SSE_SUB=92
+pub const SSE_DIV=94
+pub const SSE_SQRT=81
+pub const SSE_MIN=93
+pub const SSE_MAX=95
+// Relocation symbols at or above this value address the writable data section
+// (`symbol - DATA_SYM` is the byte offset); lower values are imports.
+pub const DATA_SYM=2147483648
+// A memory operand.
+pub enum Mem{
+// `[base + index * scale + disp]`, scale in {1, 2, 4, 8}.
+MBase(Int,Opt[(Int,Int)],Int)
+// `[rip + label]`.
+MLabel(Int)
+// `[rip + symbol]`, resolved by the linker.
+MSym(Int)
+}
+pub fn mem_data(offset:Int)->Mem{
+Mem.MSym(DATA_SYM+offset)
+}
+pub fn mem_base(base:Int,disp:Int)->Mem{
+Mem.MBase(base,none,disp)
+}
+pub fn mem_indexed(base:Int,index:Int,scale:Int,disp:Int)->Mem{
+Mem.MBase(base,some((index,scale)),disp)
+}
+// Relocation kinds: 32-bit PC-relative (`S + A - P`) and 64-bit absolute (`S + A`).
+pub const REL32=0
+pub const ABS64=1
+@derive(Eq)
+pub struct Reloc{
+pub offset:Int
+pub sym:Int
+pub addend:Int
+pub kind:Int
+}
+enum Rm{
+RReg(Int)
+RMem(Mem)
+}
+pub struct Asm{
+pub code:List[Int]
+// Position of each label, or -1 while unbound.
+labels:List[Int]
+// (position of rel32, label, bytes after the rel32 that belong to the instruction).
+fixups:List[(Int,Int,Int)]
+pub relocs:List[Reloc]
+}
+pub fn new_asm()->Asm{
+Asm{code:[],labels:[],fixups:[],relocs:[]}
+}
+fn low(r:Int)->Int{
+r&7
+}
+fn high(r:Int)->Int{
+r>>3
+}
+fn fits8(v:Int)->Bool{
+v>=-128 and v<=127
+}
+fn fits32(v:Int)->Bool{
+v>=-2147483648 and v<=2147483647
+}
+impl Asm{
+pub fn pos(self)->Int{
+self.code.len()
+}
+pub fn new_label(mut self)->Int{
+self.labels.push(-1)
+self.labels.len()-1
+}
+pub fn bind(mut self,l:Int){
+self.labels.set(l,self.code.len())
+}
+// The position of a bound label, or -1.
+pub fn label_pos(self,l:Int)->Int{
+self.labels[l]
+}
+// Resolve label references; fails if a referenced label was never bound.
+pub fn finish(mut self)->Res[(),Str]{
+for fx in self.fixups{
+let target=self.labels[fx.1]
+if target<0{
+return err("label {fx.1} is never bound")
+}
+let rel=target-(fx.0+4+fx.2)
+if not fits32(rel){
+return err("jump out of rel32 range")
+}
+self.patch32(fx.0,rel)
+}
+self.fixups=[]
+ok(())
+}
+fn patch32(mut self,at:Int,v:Int){
+let u=v&4294967295
+self.code.set(at,u&255)
+self.code.set(at+1,(u>>8)&255)
+self.code.set(at+2,(u>>16)&255)
+self.code.set(at+3,(u>>24)&255)
+}
+fn byte(mut self,b:Int){
+self.code.push(b&255)
+}
+fn bytes(mut self,bs:List[Int]){
+for b in bs{
+self.code.push(b)
+}
+}
+fn imm32(mut self,v:Int){
+let u=v&4294967295
+self.byte(u)
+self.byte(u>>8)
+self.byte(u>>16)
+self.byte(u>>24)
+}
+fn imm64(mut self,v:Int){
+for k in 0..8{
+self.byte(v>>(8*k))
+}
+}
+// Emit one instruction. `prefix`: mandatory prefix (66/F2/F3) placed before REX, or -1.
+// `reg`: ModRM.reg (register or `/digit`). `force_rex`: byte operations on SPL/BPL/SIL/DIL
+// need a REX prefix. `imm_len`: immediate bytes that follow.
+fn emit(mut self,prefix:Int,size16:Bool,w:Bool,op:List[Int],reg:Int,rm:Rm,force_rex:Bool,imm_len:Int){
+if size16{
+self.byte(102)
+}
+if prefix>=0{
+self.byte(prefix)
+}
+var x=0
+var b=0
+match rm{
+RReg(r)=>b=r>>3
+RMem(m)=>{
+match m{
+MBase(base,index,_)=>{
+match index{
+some(ix)=>x=high(ix.0)
+none=>{}
+}
+b=high(base)
+}
+_=>{}
+}
+}
+}
+let rex=64|((if w{1}else{0})<<3)|((reg>>3)<<2)|(x<<1)|b
+if rex!=64 or force_rex{
+self.byte(rex)
+}
+self.bytes(op)
+let rg=reg&7
+match rm{
+RReg(r)=>self.byte(192|(rg<<3)|(r&7))
+RMem(m)=>{
+match m{
+MLabel(l)=>{
+self.byte((rg<<3)|5)
+self.fixups.push((self.code.len(),l,imm_len))
+self.imm32(0)
+}
+MSym(s)=>{
+self.byte((rg<<3)|5)
+self.relocs.push(Reloc{offset:self.code.len(),sym:s,addend:-4-imm_len,kind:REL32})
+self.imm32(0)
+}
+MBase(base,index,disp)=>{
+// rbp/r13 cannot be encoded with mod=00 (that means RIP/disp32): use disp8 = 0.
+var md=2
+if disp==0 and low(base)!=5{
+md=0
+}else if fits8(disp){
+md=1
+}
+var plain=false
+match index{
+none=>plain=low(base)!=4
+some(_)=>{}
+}
+if plain{
+self.byte((md<<6)|(rg<<3)|low(base))
+}else{
+// SIB form, required for rsp/r12 bases and for indexes.
+self.byte((md<<6)|(rg<<3)|4)
+var idx=4
+var scale=0
+match index{
+some(ix)=>{
+idx=low(ix.0)
+if ix.1==1{
+scale=0
+}else if ix.1==2{
+scale=1
+}else if ix.1==4{
+scale=2
+}else if ix.1==8{
+scale=3
+}
+}
+none=>{}
+}
+self.byte((scale<<6)|(idx<<3)|low(base))
+}
+if md==1{
+self.byte(disp)
+}else if md==2{
+self.imm32(disp)
+}
+}
+}
+}
+}
+}
+// ------------------------------------------------------------ moves
+pub fn mov_rr(mut self,size:Size,dst:Int,src:Int){
+let op=if size==Size.B8{136}else{137}
+let rex8=size==Size.B8 and(src>=4 or dst>=4)
+self.emit(-1,size==Size.B16,size==Size.B64,[op],src,Rm.RReg(dst),rex8,0)
+}
+// Load a 64-bit constant with the shortest encoding.
+pub fn mov_ri(mut self,dst:Int,v:Int){
+if v>=0 and v<=4294967295{
+// `mov r32, imm32` zero-extends.
+if high(dst)!=0{
+self.byte(65)
+}
+self.byte(184+low(dst))
+self.imm32(v)
+}else if fits32(v){
+self.emit(-1,false,true,[199],0,Rm.RReg(dst),false,4)
+self.imm32(v)
+}else{
+self.byte(72|high(dst))
+self.byte(184+low(dst))
+self.imm64(v)
+}
+}
+// Load, zero-extending narrow values to 64 bits.
+pub fn load(mut self,size:Size,dst:Int,m:Mem){
+match size{
+B8=>self.emit(-1,false,false,[15,182],dst,Rm.RMem(m),false,0)
+B16=>self.emit(-1,false,false,[15,183],dst,Rm.RMem(m),false,0)
+B32=>self.emit(-1,false,false,[139],dst,Rm.RMem(m),false,0)
+B64=>self.emit(-1,false,true,[139],dst,Rm.RMem(m),false,0)
+}
+}
+// Load, sign-extending narrow values to 64 bits.
+pub fn load_signed(mut self,size:Size,dst:Int,m:Mem){
+match size{
+B8=>self.emit(-1,false,true,[15,190],dst,Rm.RMem(m),false,0)
+B16=>self.emit(-1,false,true,[15,191],dst,Rm.RMem(m),false,0)
+B32=>self.emit(-1,false,true,[99],dst,Rm.RMem(m),false,0)
+B64=>self.emit(-1,false,true,[139],dst,Rm.RMem(m),false,0)
+}
+}
+pub fn store(mut self,size:Size,m:Mem,src:Int){
+let op=if size==Size.B8{136}else{137}
+self.emit(-1,size==Size.B16,size==Size.B64,[op],src,Rm.RMem(m),size==Size.B8 and src>=4,0)
+}
+// Store an immediate (sign-extended to 64 bits for `B64`).
+pub fn store_imm(mut self,size:Size,m:Mem,v:Int){
+match size{
+B8=>{
+self.emit(-1,false,false,[198],0,Rm.RMem(m),false,1)
+self.byte(v)
+}
+B16=>{
+self.emit(-1,true,false,[199],0,Rm.RMem(m),false,2)
+self.byte(v)
+self.byte(v>>8)
+}
+B32=>{
+self.emit(-1,false,false,[199],0,Rm.RMem(m),false,4)
+self.imm32(v)
+}
+B64=>{
+self.emit(-1,false,true,[199],0,Rm.RMem(m),false,4)
+self.imm32(v)
+}
+}
+}
+// Sign-extend the low `size` bits of `src` into `dst` (64-bit).
+pub fn movsx_rr(mut self,size:Size,dst:Int,src:Int){
+match size{
+B8=>self.emit(-1,false,true,[15,190],dst,Rm.RReg(src),false,0)
+B16=>self.emit(-1,false,true,[15,191],dst,Rm.RReg(src),false,0)
+B32=>self.emit(-1,false,true,[99],dst,Rm.RReg(src),false,0)
+B64=>self.mov_rr(Size.B64,dst,src)
+}
+}
+// Zero-extend the low `size` bits of `src` into `dst`.
+pub fn movzx_rr(mut self,size:Size,dst:Int,src:Int){
+match size{
+B8=>self.emit(-1,false,false,[15,182],dst,Rm.RReg(src),src>=4,0)
+B16=>self.emit(-1,false,false,[15,183],dst,Rm.RReg(src),false,0)
+B32=>self.mov_rr(Size.B32,dst,src)
+B64=>self.mov_rr(Size.B64,dst,src)
+}
+}
+pub fn lea(mut self,dst:Int,m:Mem){
+self.emit(-1,false,true,[141],dst,Rm.RMem(m),false,0)
+}
+// ------------------------------------------------------------ integer arithmetic
+pub fn alu_rr(mut self,op:Int,size:Size,dst:Int,src:Int){
+let base=op*8
+let opc=if size==Size.B8{base}else{base+1}
+let rex8=size==Size.B8 and(src>=4 or dst>=4)
+self.emit(-1,size==Size.B16,size==Size.B64,[opc],src,Rm.RReg(dst),rex8,0)
+}
+pub fn alu_ri(mut self,op:Int,size:Size,dst:Int,v:Int){
+if fits8(v){
+self.emit(-1,size==Size.B16,size==Size.B64,[131],op,Rm.RReg(dst),false,1)
+self.byte(v)
+}else{
+self.emit(-1,size==Size.B16,size==Size.B64,[129],op,Rm.RReg(dst),false,4)
+self.imm32(v)
+}
+}
+// `dst op= [m]`.
+pub fn alu_rm(mut self,op:Int,size:Size,dst:Int,m:Mem){
+self.emit(-1,size==Size.B16,size==Size.B64,[op*8+3],dst,Rm.RMem(m),false,0)
+}
+pub fn test_rr(mut self,size:Size,a:Int,b:Int){
+self.emit(-1,size==Size.B16,size==Size.B64,[133],b,Rm.RReg(a),false,0)
+}
+pub fn imul_rr(mut self,size:Size,dst:Int,src:Int){
+self.emit(-1,size==Size.B16,size==Size.B64,[15,175],dst,Rm.RReg(src),false,0)
+}
+pub fn imul_rri(mut self,size:Size,dst:Int,src:Int,v:Int){
+if fits8(v){
+self.emit(-1,size==Size.B16,size==Size.B64,[107],dst,Rm.RReg(src),false,1)
+self.byte(v)
+}else{
+self.emit(-1,size==Size.B16,size==Size.B64,[105],dst,Rm.RReg(src),false,4)
+self.imm32(v)
+}
+}
+pub fn unary(mut self,op:Int,size:Size,r:Int){
+self.emit(-1,size==Size.B16,size==Size.B64,[247],op,Rm.RReg(r),false,0)
+}
+// Sign-extend rax into rdx:rax (before `idiv`).
+pub fn cqo(mut self){
+self.bytes([72,153])
+}
+// Sign-extend eax into edx:eax.
+pub fn cdq(mut self){
+self.byte(153)
+}
+pub fn shift_cl(mut self,op:Int,size:Size,r:Int){
+self.emit(-1,size==Size.B16,size==Size.B64,[211],op,Rm.RReg(r),false,0)
+}
+pub fn shift_ri(mut self,op:Int,size:Size,r:Int,n:Int){
+self.emit(-1,size==Size.B16,size==Size.B64,[193],op,Rm.RReg(r),false,1)
+self.byte(n)
+}
+// `r8 = cond ? 1 : 0` (low byte only).
+pub fn setcc(mut self,c:Int,r:Int){
+self.emit(-1,false,false,[15,144+c],0,Rm.RReg(r),r>=4,0)
+}
+pub fn cmov(mut self,c:Int,size:Size,dst:Int,src:Int){
+self.emit(-1,size==Size.B16,size==Size.B64,[15,64+c],dst,Rm.RReg(src),false,0)
+}
+// ------------------------------------------------------------ control flow
+pub fn jmp(mut self,l:Int){
+self.byte(233)
+self.fixups.push((self.code.len(),l,0))
+self.imm32(0)
+}
+pub fn jcc(mut self,c:Int,l:Int){
+self.bytes([15,128+c])
+self.fixups.push((self.code.len(),l,0))
+self.imm32(0)
+}
+pub fn call(mut self,l:Int){
+self.byte(232)
+self.fixups.push((self.code.len(),l,0))
+self.imm32(0)
+}
+pub fn call_sym(mut self,sym:Int){
+self.byte(232)
+self.relocs.push(Reloc{offset:self.code.len(),sym:sym,addend:-4,kind:REL32})
+self.imm32(0)
+}
+pub fn call_r(mut self,r:Int){
+self.emit(-1,false,false,[255],2,Rm.RReg(r),false,0)
+}
+// `call [m]` (e.g. through an import address table).
+pub fn call_m(mut self,m:Mem){
+self.emit(-1,false,false,[255],2,Rm.RMem(m),false,0)
+}
+pub fn jmp_r(mut self,r:Int){
+self.emit(-1,false,false,[255],4,Rm.RReg(r),false,0)
+}
+pub fn ret(mut self){
+self.byte(195)
+}
+pub fn push(mut self,r:Int){
+if high(r)!=0{
+self.byte(65)
+}
+self.byte(80+low(r))
+}
+pub fn pop(mut self,r:Int){
+if high(r)!=0{
+self.byte(65)
+}
+self.byte(88+low(r))
+}
+pub fn ud2(mut self){
+self.bytes([15,11])
+}
+pub fn int3(mut self){
+self.byte(204)
+}
+pub fn nop(mut self){
+self.byte(144)
+}
+pub fn syscall(mut self){
+self.bytes([15,5])
+}
+// ------------------------------------------------------------ SSE2
+pub fn movsd_rr(mut self,dst:Int,src:Int){
+self.emit(242,false,false,[15,16],dst,Rm.RReg(src),false,0)
+}
+pub fn movsd_load(mut self,dst:Int,m:Mem){
+self.emit(242,false,false,[15,16],dst,Rm.RMem(m),false,0)
+}
+pub fn movsd_store(mut self,m:Mem,src:Int){
+self.emit(242,false,false,[15,17],src,Rm.RMem(m),false,0)
+}
+pub fn movss_load(mut self,dst:Int,m:Mem){
+self.emit(243,false,false,[15,16],dst,Rm.RMem(m),false,0)
+}
+pub fn movss_store(mut self,m:Mem,src:Int){
+self.emit(243,false,false,[15,17],src,Rm.RMem(m),false,0)
+}
+// Scalar double arithmetic: `dst = dst op src`.
+pub fn sse_sd(mut self,op:Int,dst:Int,src:Int){
+self.emit(242,false,false,[15,op],dst,Rm.RReg(src),false,0)
+}
+// Scalar single arithmetic.
+pub fn sse_ss(mut self,op:Int,dst:Int,src:Int){
+self.emit(243,false,false,[15,op],dst,Rm.RReg(src),false,0)
+}
+// Compare doubles, setting ZF/PF/CF (unordered sets all three).
+pub fn ucomisd(mut self,a:Int,b:Int){
+self.emit(102,false,false,[15,46],a,Rm.RReg(b),false,0)
+}
+pub fn ucomiss(mut self,a:Int,b:Int){
+self.emit(-1,false,false,[15,46],a,Rm.RReg(b),false,0)
+}
+pub fn cvtsi2sd(mut self,dst:Int,src:Int){
+self.emit(242,false,true,[15,42],dst,Rm.RReg(src),false,0)
+}
+// Truncating double-to-integer conversion.
+pub fn cvttsd2si(mut self,dst:Int,src:Int){
+self.emit(242,false,true,[15,44],dst,Rm.RReg(src),false,0)
+}
+pub fn cvtss2sd(mut self,dst:Int,src:Int){
+self.emit(243,false,false,[15,90],dst,Rm.RReg(src),false,0)
+}
+pub fn cvtsd2ss(mut self,dst:Int,src:Int){
+self.emit(242,false,false,[15,90],dst,Rm.RReg(src),false,0)
+}
+// Bit-copy a general register into an XMM register.
+pub fn movq_xr(mut self,dst:Int,src:Int){
+self.emit(102,false,true,[15,110],dst,Rm.RReg(src),false,0)
+}
+// Bit-copy an XMM register into a general register.
+pub fn movq_rx(mut self,dst:Int,src:Int){
+self.emit(102,false,true,[15,126],src,Rm.RReg(dst),false,0)
+}
+pub fn xorpd(mut self,dst:Int,src:Int){
+self.emit(102,false,false,[15,87],dst,Rm.RReg(src),false,0)
+}
+// ------------------------------------------------------------ data
+pub fn align(mut self,n:Int,fill:Int){
+while self.code.len()%n!=0{
+self.byte(fill)
+}
+}
+pub fn data(mut self,bs:List[Int]){
+self.bytes(bs)
+}
+// 64-bit absolute address of a symbol (data relocation).
+pub fn data_abs64(mut self,sym:Int,addend:Int){
+self.relocs.push(Reloc{offset:self.code.len(),sym:sym,addend:addend,kind:ABS64})
+self.bytes([0,0,0,0,0,0,0,0])
+}
+}
+// ------------------------------------------------------------------ tests
+fn hex(bs:List[Int])->Str{
+bs.map(|b|(b+256).hex().byte_slice(1,3).upper()).join(" ")
+}
+test"moves"{
+var a=new_asm()
+a.mov_rr(Size.B64,RAX,RBX)
+assert hex(a.code)=="48 89 D8"
+var b=new_asm()
+b.mov_rr(Size.B64,R8,R9)
+assert hex(b.code)=="4D 89 C8"
+var c=new_asm()
+c.mov_rr(Size.B8,RSI,RAX)
+assert hex(c.code)=="40 88 C6"
+var d=new_asm()
+d.mov_ri(R9,1)
+assert hex(d.code)=="41 B9 01 00 00 00"
+var e=new_asm()
+e.mov_ri(RAX,-1)
+assert hex(e.code)=="48 C7 C0 FF FF FF FF"
+var f=new_asm()
+f.mov_ri(RAX,4294967296)
+assert hex(f.code)=="48 B8 00 00 00 00 01 00 00 00"
+var g=new_asm()
+g.mov_ri(R10,-4294967296)
+assert hex(g.code)=="49 BA 00 00 00 00 FF FF FF FF"
+}
+test"addressing"{
+var a=new_asm()
+a.load(Size.B64,RAX,mem_base(RBP,-8))
+a.store(Size.B64,mem_base(RSP,8),RAX)
+a.load(Size.B64,RAX,mem_base(R12,0))
+a.load(Size.B64,RAX,mem_base(R13,0))
+a.load(Size.B64,RAX,mem_base(RBX,4096))
+a.load(Size.B64,RCX,mem_indexed(RAX,RBX,8,16))
+a.load(Size.B64,RAX,mem_indexed(R8,R9,4,0))
+a.lea(RAX,mem_base(RSP,16))
+a.load_signed(Size.B8,RAX,mem_base(RAX,0))
+a.store(Size.B16,mem_base(RAX,0),RCX)
+a.store_imm(Size.B64,mem_base(RSP,0),7)
+assert hex(a.code)=="48 8B 45 F8 48 89 44 24 08 49 8B 04 24 49 8B 45 00 48 8B 83 00 10 00 00 48 8B 4C D8 10 4B 8B 04 88 48 8D 44 24 10 48 0F BE 00 66 89 08 48 C7 04 24 07 00 00 00"
+}
+test"arithmetic"{
+var a=new_asm()
+a.alu_rr(ALU_ADD,Size.B64,RAX,RCX)
+a.alu_ri(ALU_SUB,Size.B64,RSP,8)
+a.alu_ri(ALU_SUB,Size.B64,RSP,256)
+a.alu_rm(ALU_ADD,Size.B64,RAX,mem_base(RBP,-16))
+a.test_rr(Size.B64,RAX,RAX)
+a.imul_rr(Size.B64,RAX,RCX)
+a.imul_rri(Size.B64,RAX,RCX,10)
+a.unary(UN_NEG,Size.B64,RAX)
+a.unary(UN_IDIV,Size.B64,RCX)
+a.cqo()
+a.shift_cl(SH_SAR,Size.B64,RAX)
+a.shift_ri(SH_SHL,Size.B64,RAX,3)
+a.setcc(CC_L,RSI)
+a.movzx_rr(Size.B8,RAX,RAX)
+a.cmov(CC_E,Size.B64,RAX,RCX)
+assert hex(a.code)=="48 01 C8 48 83 EC 08 48 81 EC 00 01 00 00 48 03 45 F0 48 85 C0 48 0F AF C1 48 6B C1 0A 48 F7 D8 48 F7 F9 48 99 48 D3 F8 48 C1 E0 03 40 0F 9C C6 0F B6 C0 48 0F 44 C1"
+}
+test"control flow and relocations"{
+var a=new_asm()
+a.ret()
+a.push(RBP)
+a.push(R12)
+a.pop(R15)
+a.call_r(RAX)
+a.call_m(mem_base(RAX,0))
+a.syscall()
+a.ud2()
+assert hex(a.code)=="C3 55 41 54 41 5F FF D0 FF 10 0F 05 0F 0B"
+var b=new_asm()
+let l=b.new_label()
+b.bind(l)
+b.jmp(l)
+assert b.finish().is_ok()
+assert hex(b.code)=="E9 FB FF FF FF"
+var c=new_asm()
+let m=c.new_label()
+c.jcc(CC_NE,m)
+c.bind(m)
+assert c.finish().is_ok()
+assert hex(c.code)=="0F 85 00 00 00 00"
+var d=new_asm()
+let data=d.new_label()
+d.load(Size.B64,RAX,Mem.MLabel(data))
+d.ret()
+d.bind(data)
+d.data([42,0,0,0,0,0,0,0])
+assert d.finish().is_ok()
+assert hex(d.code)=="48 8B 05 01 00 00 00 C3 2A 00 00 00 00 00 00 00"
+var e=new_asm()
+e.call_sym(3)
+e.store_imm(Size.B32,Mem.MSym(5),1)
+assert e.relocs[0]==Reloc{offset:1,sym:3,addend:-4,kind:REL32}
+assert e.relocs[1].addend==-8
+var f=new_asm()
+let n=f.new_label()
+f.jmp(n)
+assert f.finish().is_err()
+}
+test"sse"{
+var a=new_asm()
+a.movsd_rr(0,1)
+a.sse_sd(SSE_ADD,0,1)
+a.sse_sd(SSE_DIV,8,9)
+a.ucomisd(0,1)
+a.cvtsi2sd(0,RAX)
+a.cvttsd2si(RAX,0)
+a.movq_xr(0,RAX)
+a.movq_rx(RAX,0)
+a.movsd_load(0,mem_base(RAX,0))
+a.movsd_store(mem_base(RAX,0),0)
+assert hex(a.code)=="F2 0F 10 C1 F2 0F 58 C1 F2 45 0F 5E C1 66 0F 2E C1 F2 48 0F 2A C0 F2 48 0F 2C C0 66 48 0F 6E C0 66 48 0F 7E C0 F2 0F 10 00 F2 0F 11 00"
+}

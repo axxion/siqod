@@ -592,3 +592,13 @@ fn lowering_in_siqod_matches_the_lowering_in_rust() {
     assert!(compared > 100, "{compared} programs compared ({skipped} skipped)");
     let _ = std::fs::remove_dir_all(&scratch);
 }
+
+#[test]
+fn the_tests_of_the_siqod_compiler_pass() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../selfhost");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_siq")).current_dir(&dir).arg("test").output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && text.contains(" 0 failed"), "{text}\n{}", String::from_utf8_lossy(&out.stderr));
+    let passed: usize = text.lines().find_map(|l| l.strip_suffix(" failed")).and_then(|l| l.split(' ').next()).and_then(|n| n.parse().ok()).unwrap_or(0);
+    assert!(passed >= 5, "only {passed} tests ran:\n{text}");
+}
