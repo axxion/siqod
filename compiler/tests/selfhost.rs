@@ -75,6 +75,76 @@ fn mutate(src: &str, rng: &mut Rng) -> String {
     s
 }
 
+/// Change a program so that it still parses but is often wrong: a line deleted, repeated or swapped with the next,
+/// a word replaced by another word of the file, a literal or a type replaced by another.
+fn semantic_mutate(src: &str, rng: &mut Rng) -> String {
+    let mut lines: Vec<String> = src.lines().map(String::from).collect();
+    if lines.is_empty() {
+        return src.to_string();
+    }
+    let words: Vec<&str> = src.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|w| w.len() > 1 && !w.starts_with(|c: char| c.is_ascii_digit())).collect();
+    for _ in 0..1 + rng.below(2) {
+        let i = rng.below(lines.len());
+        match rng.below(8) {
+            0 => {
+                lines.remove(i);
+            }
+            1 => {
+                let l = lines[i].clone();
+                lines.insert(i, l);
+            }
+            2 if i + 1 < lines.len() => lines.swap(i, i + 1),
+            3 | 4 if !words.is_empty() => {
+                // Replace one word of the line by another word of the file.
+                let line = lines[i].clone();
+                let spots: Vec<(usize, usize)> = {
+                    let mut v = vec![];
+                    let mut start = None;
+                    for (k, c) in line.char_indices().chain(std::iter::once((line.len(), ' '))) {
+                        let w = c.is_ascii_alphanumeric() || c == '_';
+                        match (start, w) {
+                            (None, true) => start = Some(k),
+                            (Some(a), false) => {
+                                v.push((a, k));
+                                start = None;
+                            }
+                            _ => {}
+                        }
+                    }
+                    v
+                };
+                if !spots.is_empty() {
+                    let (a, b) = spots[rng.below(spots.len())];
+                    lines[i] = format!("{}{}{}", &line[..a], words[rng.below(words.len())], &line[b..]);
+                }
+            }
+            5 => {
+                let swaps = [("Int", "Str"), ("Str", "Int"), ("Bool", "Int"), ("Float", "Int"), ("List[", "Opt["), (" 1", " \"one\""), (" 0", " 1.5"), ("true", "1"), ("some(", "ok("), ("&&", "and"), ("mut ", ""), ("own ", ""), ("self", "this"), (".len()", ".size()")];
+                let (from, to) = swaps[rng.below(swaps.len())];
+                if let Some(at) = lines[i].find(from) {
+                    lines[i].replace_range(at..at + from.len(), to);
+                }
+            }
+            6 => {
+                if let Some(at) = lines[i].find(['(', ',']) {
+                    lines[i].insert_str(at + 1, "1, ");
+                }
+            }
+            _ => {
+                if let Some(at) = lines[i].find(['=', ':']) {
+                    lines[i].truncate(at);
+                }
+            }
+        }
+        if lines.is_empty() {
+            break;
+        }
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
 fn run(exe: &Path, command: &str, input: &Path) -> String {
     let out = std::process::Command::new(exe).arg(command).arg(input).output().unwrap();
     String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n").trim_end().to_string()
@@ -1123,12 +1193,14 @@ fn siqod_executable(exe: &Path, scratch: &Path, text: &str, std_dir: &Path, targ
     std::fs::write(&input, text).unwrap();
     let out = std::process::Command::new(exe).arg("build").arg(&input).arg("--std").arg(std_dir).arg("-o").arg(&output).arg("--target").arg(target).output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout).replace('\r', "");
-    // A rejected program ends with status 1 and `error:` lines; anything else is a crash.
-    assert!(stdout.starts_with("wrote ") || stdout.lines().all(|l| l.starts_with("error: ") || l.starts_with("error[")) && !stdout.is_empty(), "the Siqod compiler crashed\n{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
-    if stdout.starts_with("wrote ") {
+    // A built program may print warnings first; a rejected one ends with status 1 and diagnostics.
+    let built = stdout.lines().any(|l| l.starts_with("wrote "));
+    let known = |l: &str| l.starts_with("error") || l.starts_with("warning[") || l.starts_with("  --> ") || l.starts_with("   |") || l.starts_with("   = ") || l.starts_with("wrote ");
+    assert!(built || stdout.lines().all(known) && !stdout.is_empty(), "the Siqod compiler crashed\n{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+    if built {
         Ok(std::fs::read(&output).unwrap())
     } else {
-        Err(stdout.lines().map(|l| l.strip_prefix("error: ").unwrap_or(l).to_string()).collect())
+        Err(stdout.lines().filter(|l| l.starts_with("error")).map(|l| l.strip_prefix("error: ").unwrap_or(l).to_string()).collect())
     }
 }
 
@@ -1239,7 +1311,7 @@ fn compile_selfhost(exe: &Path, target: &str, out: &Path) {
     let std_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("std");
     let run = std::process::Command::new(exe).arg("build").arg(&dir).arg("--std").arg(&std_dir).arg("-o").arg(out).arg("--target").arg(target).output().unwrap();
     let stdout = String::from_utf8_lossy(&run.stdout);
-    assert!(run.status.success() && stdout.starts_with("wrote "), "the Siqod compiler failed on the selfhost package for {target}:\n{stdout}\n{}", String::from_utf8_lossy(&run.stderr));
+    assert!(run.status.success() && stdout.lines().any(|l| l.starts_with("wrote ")), "the Siqod compiler failed on the selfhost package for {target}:\n{stdout}\n{}", String::from_utf8_lossy(&run.stderr));
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1332,12 +1404,12 @@ fn packages_in_siqod_lower_like_the_packages_in_rust() {
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         let ours = scratch.join(format!("siqod-{target}"));
         let out = std::process::Command::new(&exe).arg("build").arg(&app).arg("--std").arg(&std_dir).arg("--target").arg(target).arg("-o").arg(&ours).output().unwrap();
-        assert!(String::from_utf8_lossy(&out.stdout).starts_with("wrote "), "{}", String::from_utf8_lossy(&out.stdout));
+        assert!(String::from_utf8_lossy(&out.stdout).lines().any(|l| l.starts_with("wrote ")), "{}", String::from_utf8_lossy(&out.stdout));
         assert!(std::fs::read(&reference).unwrap() == std::fs::read(&ours).unwrap(), "the {target} executables of the package differ");
     }
     // `selfhost build` finds the package from a file inside it and names the output after it.
     let out = std::process::Command::new(&exe).current_dir(&app).arg("build").arg("--std").arg(&std_dir).arg("--target").arg(if cfg!(windows) { "windows" } else { "linux" }).output().unwrap();
-    assert!(String::from_utf8_lossy(&out.stdout).starts_with("wrote "), "{}", String::from_utf8_lossy(&out.stdout));
+    assert!(String::from_utf8_lossy(&out.stdout).lines().any(|l| l.starts_with("wrote ")), "{}", String::from_utf8_lossy(&out.stdout));
     assert!(app.join("target").join(if cfg!(windows) { "demo.exe" } else { "demo" }).exists());
     #[cfg(windows)]
     {
@@ -1418,11 +1490,17 @@ fn comptime_failures_in_siqod_are_reported_like_the_ones_in_rust() {
         let out = std::process::Command::new(&exe).arg("sir").arg(&input).arg(root.join("compiler/std")).arg("rc").arg("comptime").output().unwrap();
         let got: Vec<String> = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n").lines().map(str::to_string).collect();
         assert_eq!(want, got, "{name}: the errors differ");
-        // `build` prints the same lines and ends with a failure status.
+        // `build` prints the diagnostics as `siq build` does and ends with a failure status.
         let out = std::process::Command::new(&exe).arg("build").arg(&input).arg("--std").arg(root.join("compiler/std")).arg("-o").arg(scratch.join("out.bin")).output().unwrap();
-        let built: Vec<String> = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n").lines().map(str::to_string).collect();
+        let built = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
         assert!(!out.status.success(), "{name}: the build succeeded");
-        assert_eq!(want, built, "{name}: the build errors differ");
+        let shown = input.display().to_string().replace('\\', "/");
+        let file = siqod::source::SourceFile::new(shown, case.as_str());
+        let mut diags = vec![];
+        let _ = siqod::driver::build(&file, &mut diags, siqod::lower::Options::default());
+        diags.sort_by_key(|d| d.span.lo);
+        let full = siqod::diag::render_human(&diags, &file);
+        assert!(built.trim_end() == full.trim_end(), "{name}: the build errors differ\n{}", first_difference(&full, &built));
         messages += want.len();
     }
     assert!(messages >= 30, "{messages} messages compared");
@@ -1460,5 +1538,315 @@ fn code_generation_after_comptime_in_siqod_matches_rust() {
             }
         }
     }
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Diagnostics: `selfhost check` prints what `siq check` prints.
+
+/// What `siq check` prints for `text` (diagnostics on stderr, then `ok` when there are no errors), as
+/// human text, as JSON and as one line per finding, and whether there were errors.
+fn rust_report(name: &str, text: &str) -> (String, String, String, bool) {
+    let file = siqod::source::SourceFile::new(name, text);
+    let mut diags = vec![];
+    siqod::driver::check(&file, &mut diags);
+    diags.sort_by_key(|d| d.span.lo);
+    let failed = siqod::diag::has_errors(&diags);
+    let mut human = siqod::diag::render_human(&diags, &file);
+    let mut brief = siqod::diag::render_brief(&diags, &file);
+    if !failed {
+        human.push_str("ok\n");
+        brief.push_str("ok\n");
+    }
+    let json = format!("[{}]", siqod::diag::render_json(&diags, &file));
+    (human, json, brief, failed)
+}
+
+/// The output of `selfhost check` in `dir` for the file `name`, with `flag` when not empty.
+fn siqod_report(exe: &Path, dir: &Path, name: &str, flag: &str) -> (String, bool) {
+    let std_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("std");
+    let mut cmd = std::process::Command::new(exe);
+    cmd.current_dir(dir).arg("check").arg(name).arg("--std").arg(&std_dir);
+    if !flag.is_empty() {
+        cmd.arg(flag);
+    }
+    let out = cmd.output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+    (text, out.status.success())
+}
+
+/// A readable first difference between two texts.
+fn first_difference(want: &str, got: &str) -> String {
+    let (w, g): (Vec<&str>, Vec<&str>) = (want.lines().collect(), got.lines().collect());
+    let at = w.iter().zip(&g).position(|(a, b)| a != b).unwrap_or(w.len().min(g.len()));
+    let show = |l: Option<&&str>| l.map(|l| l.chars().take(300).collect::<String>()).unwrap_or_else(|| "<end>".into());
+    let lo = at.saturating_sub(3);
+    format!("first difference at line {at}\n--- rust\n{}\n--- siqod\n{}\n(rust line: {}, siqod line: {})", w[lo..(at + 4).min(w.len())].join("\n"), g[lo..(at + 4).min(g.len())].join("\n"), show(w.get(at)), show(g.get(at)))
+}
+
+/// Compare the reports for `text`; `formats` also compares the JSON and the one-line forms.
+/// Returns the number of diagnostics (error lines of the human form) both agree on.
+fn same_report(exe: &Path, dir: &Path, label: &str, text: &str, formats: bool) -> usize {
+    std::fs::write(dir.join("case.sq"), text).unwrap();
+    // A program that makes the Rust checker's own consistency check fail (a user item named like a library one) is skipped.
+    let Ok((human, json, brief, failed)) = std::panic::catch_unwind(|| rust_report("case.sq", text)) else { return 0 };
+    let (got, success) = siqod_report(exe, dir, "case.sq", "");
+    assert!(human.trim_end() == got.trim_end(), "{label}: the reports differ\n{}\n--- program\n{text}", first_difference(&human, &got));
+    assert_eq!(!failed, success, "{label}: the exit status differs");
+    if formats {
+        let (got, _) = siqod_report(exe, dir, "case.sq", "--json");
+        assert!(json.trim_end() == got.trim_end(), "{label}: the JSON differs\n{}\n--- program\n{text}", first_difference(&json, &got));
+        let (got, _) = siqod_report(exe, dir, "case.sq", "--brief");
+        assert!(brief.trim_end() == got.trim_end(), "{label}: the one-line form differs\n{}\n--- program\n{text}", first_difference(&brief, &got));
+    }
+    human.lines().filter(|l| l.starts_with("error[") || l.starts_with("warning[")).count()
+}
+
+/// The broken programs of `tests/diag`, written by hand: at least one for every code the checker reports.
+fn broken_programs() -> Vec<(String, String)> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/diag");
+    let mut files = vec![];
+    sources(&dir, &mut files);
+    files.into_iter().map(|p| (p.file_name().unwrap().to_string_lossy().to_string(), std::fs::read_to_string(&p).unwrap().replace("\r\n", "\n"))).collect()
+}
+
+#[test]
+fn diagnostics_in_siqod_match_rust_on_hand_written_broken_programs() {
+    let exe = build();
+    let scratch = std::env::temp_dir().join(format!("siqod-diag-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let cases = broken_programs();
+    assert!(cases.len() >= 60, "{} programs", cases.len());
+    let (mut with_diags, mut total) = (0, 0);
+    for (name, text) in &cases {
+        let n = same_report(&exe, &scratch, name, text, true);
+        if n > 0 {
+            with_diags += 1;
+        }
+        total += n;
+    }
+    assert!(with_diags >= 60, "{with_diags} programs with diagnostics");
+    assert!(total >= 100, "{total} diagnostics compared");
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
+fn diagnostics_in_siqod_match_rust_on_mutated_programs() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let exe = build();
+    let mut files = vec![];
+    sources(&root.join("examples"), &mut files);
+    sources(&root.join("bench"), &mut files);
+    sources(&root.join("compiler/tests/comptime"), &mut files);
+    let scratch = std::env::temp_dir().join(format!("siqod-diagmut-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let mut rng = Rng(0xD1A6_0057_1357_9BDF);
+    let (mut with_diags, mut valid, mut semantic) = (0, 0, 0);
+    for (n, path) in files.iter().enumerate() {
+        let text = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+        // The file itself, and a few broken copies of it.
+        if n % 4 == 0 {
+            same_report(&exe, &scratch, &path.display().to_string(), &text, false);
+            valid += 1;
+        }
+        for round in 0..2 {
+            let broken = mutate(&text, &mut rng);
+            let label = format!("{} (mutant {round})", path.display());
+            if same_report(&exe, &scratch, &label, &broken, false) > 0 {
+                with_diags += 1;
+            }
+        }
+        // Edits that keep the program parseable but often make it wrong.
+        for round in 0..3 {
+            let broken = semantic_mutate(&text, &mut rng);
+            let label = format!("{} (edit {round})", path.display());
+            if same_report(&exe, &scratch, &label, &broken, false) > 0 {
+                with_diags += 1;
+                semantic += 1;
+            }
+        }
+    }
+    // The compiler's own sources, edited.
+    let mut own = vec![];
+    sources(&root.join("selfhost/src"), &mut own);
+    for path in own.iter().step_by(7) {
+        let text = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+        let broken = semantic_mutate(&text, &mut rng);
+        same_report(&exe, &scratch, &format!("{} (edit)", path.display()), &broken, false);
+    }
+    assert!(valid >= 5);
+    assert!(with_diags >= 60, "{with_diags} mutants with diagnostics");
+    assert!(semantic >= 40, "{semantic} edited programs with diagnostics");
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
+#[ignore]
+fn probe_syntax_diagnostics() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let exe = build();
+    let mut files = vec![];
+    sources(&root.join("examples"), &mut files);
+    sources(&root.join("bench"), &mut files);
+    sources(&root.join("selfhost"), &mut files);
+    sources(&root.join("compiler/std"), &mut files);
+    let scratch = std::env::temp_dir().join(format!("siqod-diagprobe-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let mut rng = Rng(0xABCD_0057_1357_9BDF);
+    let rounds: usize = std::env::var("ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    let mut compared = 0;
+    for (n, path) in files.iter().enumerate() {
+        if n % 3 != 0 {
+            continue;
+        }
+        let text = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+        for round in 0..rounds {
+            let broken = mutate(&text, &mut rng);
+            let file = siqod::source::SourceFile::new("case.sq", &broken);
+            let mut diags = vec![];
+            let _ = siqod::parser::parse(&file, &mut diags);
+            if !siqod::diag::has_syntax_errors(&diags) {
+                continue;
+            }
+            same_report(&exe, &scratch, &format!("{} (mutant {round})", path.display()), &broken, false);
+            compared += 1;
+        }
+    }
+    eprintln!("{compared} syntax cases compared");
+}
+
+#[test]
+#[ignore]
+fn probe_semantic_diagnostics() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let exe = build();
+    let mut files = vec![];
+    sources(&root.join("examples"), &mut files);
+    sources(&root.join("bench"), &mut files);
+    sources(&root.join("compiler/tests/comptime"), &mut files);
+    sources(&root.join("compiler/tests/lib"), &mut files);
+    sources(&root.join("compiler/tests/heap"), &mut files);
+    let scratch = std::env::temp_dir().join(format!("siqod-diagsem-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let seed: u64 = std::env::var("SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ seed.wrapping_mul(0x2545_F491_4F6C_DD1D));
+    let rounds: usize = std::env::var("ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    let (mut compared, mut with_diags) = (0, 0);
+    for path in &files {
+        let text = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+        for round in 0..rounds {
+            let broken = semantic_mutate(&text, &mut rng);
+            let file = siqod::source::SourceFile::new("case.sq", &broken);
+            let mut diags = vec![];
+            let _ = siqod::parser::parse(&file, &mut diags);
+            if siqod::diag::has_syntax_errors(&diags) {
+                continue;
+            }
+            if same_report(&exe, &scratch, &format!("{} (mutant {round})", path.display()), &broken, false) > 0 {
+                with_diags += 1;
+            }
+            compared += 1;
+        }
+    }
+    eprintln!("{compared} semantic cases compared, {with_diags} with diagnostics");
+}
+
+/// `siq build` and `selfhost build` on broken programs: the diagnostics are printed the same way, the status is a
+/// failure and nothing is written; a program with warnings only is built after printing them.
+#[test]
+fn build_in_siqod_refuses_programs_with_errors_like_rust_and_prints_warnings() {
+    let exe = build();
+    let std_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("std");
+    let scratch = std::env::temp_dir().join(format!("siqod-diagbuild-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let (mut refused, mut warned) = (0, 0);
+    for (name, text) in broken_programs() {
+        let file = siqod::source::SourceFile::new("case.sq", &text);
+        let mut diags = vec![];
+        let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| siqod::driver::build(&file, &mut diags, siqod::lower::Options::default()).is_some()));
+        let Ok(built) = built else { continue };
+        // Programs that only the build path rejects (a missing `fn main`, the code generator's own limits) are not compared.
+        if built && !diags.is_empty() {
+            // Warnings only: compared when the program also has a `main` to build (tested below on a few).
+            continue;
+        }
+        diags.sort_by_key(|d| d.span.lo);
+        let want = siqod::diag::render_human(&diags, &file);
+        std::fs::write(scratch.join("case.sq"), &text).unwrap();
+        let out_file = scratch.join("case.bin");
+        let _ = std::fs::remove_file(&out_file);
+        let out = std::process::Command::new(&exe).current_dir(&scratch).arg("build").arg("case.sq").arg("--std").arg(&std_dir).arg("-o").arg(&out_file).output().unwrap();
+        let got = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+        if built {
+            continue;
+        }
+        assert!(!out.status.success(), "{name}: the build succeeded");
+        assert!(!out_file.exists(), "{name}: an executable was written");
+        assert!(want.trim_end() == got.trim_end(), "{name}: the diagnostics differ\n{}", first_difference(&want, &got));
+        refused += 1;
+    }
+    assert!(refused >= 60, "{refused} programs refused");
+    // Warnings are printed and the program is built.
+    let text = "fn main() {\n    let unused = 1\n    print(\"hi\")\n}\n";
+    std::fs::write(scratch.join("warn.sq"), text).unwrap();
+    let out_file = scratch.join("warn.bin");
+    let out = std::process::Command::new(&exe).current_dir(&scratch).arg("build").arg("warn.sq").arg("--std").arg(&std_dir).arg("-o").arg(&out_file).output().unwrap();
+    let got = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+    assert!(out.status.success() && out_file.exists(), "{got}");
+    let (human, _, _, failed) = rust_report("warn.sq", text);
+    assert!(!failed);
+    let warnings = human.trim_end().strip_suffix("ok").unwrap().to_string();
+    assert!(got.starts_with(&warnings), "warnings differ\n{}", first_difference(&warnings, &got));
+    assert!(got.lines().last().unwrap().starts_with("wrote "), "{got}");
+    warned += 1;
+    assert_eq!(warned, 1);
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+/// A package whose modules have errors: `selfhost check` reports them with the file of each module.
+#[test]
+fn package_diagnostics_in_siqod_match_rust() {
+    let exe = build();
+    let std_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("std");
+    let scratch = std::env::temp_dir().join(format!("siqod-diagpkg-{}", std::process::id()));
+    let manifest = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2027\"\n";
+    let cases: Vec<(&str, Vec<(&str, &str)>)> = vec![
+        (
+            "syntax",
+            vec![("src/main.sq", "use pkg.geo\nfn main() {\n    print(geo.norm(1))\n}\n"), ("src/geo.sq", "pub fn norm( {\n}\n"), ("src/other.sq", "fn x() {\n")],
+        ),
+        (
+            "semantic",
+            vec![
+                ("src/main.sq", "use pkg.net.http\nuse pkg.missing.module\nfn main() {\n    let unused = 1\n    print(http.get(\"a\"))\n}\n"),
+                ("src/net/http.sq", "pub fn some() -> Int {\n    1\n}\npub fn get(s: Str) -> Str {\n    let get = 5\n    s\n}\n"),
+            ],
+        ),
+        (
+            "types",
+            vec![
+                ("src/main.sq", "use pkg.util\nfn main() {\n    let x: Int = util.name()\n    print(x)\n}\n"),
+                ("src/util.sq", "pub fn name() -> Str {\n    \"n\"\n}\nfn dead(a: Int) -> Int {\n    a + \"x\"\n}\n"),
+            ],
+        ),
+    ];
+    let mut compared = 0;
+    for (label, files) in &cases {
+        let dir = scratch.join(label);
+        std::fs::create_dir_all(dir.join("src/net")).unwrap();
+        std::fs::write(dir.join("siq.toml"), manifest).unwrap();
+        for (path, text) in files {
+            std::fs::write(dir.join(path), text).unwrap();
+        }
+        let want = std::process::Command::new(env!("CARGO_BIN_EXE_siq")).current_dir(&dir).arg("check").output().unwrap();
+        let prefix = format!("{}/", dir.display().to_string().replace('\\', "/"));
+        let want = String::from_utf8_lossy(&want.stderr).replace("\r\n", "\n").replace('\\', "/").replace(&prefix, "");
+        let got = std::process::Command::new(&exe).current_dir(&dir).arg("check").arg("--std").arg(&std_dir).output().unwrap();
+        let got = String::from_utf8_lossy(&got.stdout).replace("\r\n", "\n");
+        assert!(want.trim_end() == got.trim_end(), "{label}: the package reports differ\n{}", first_difference(&want, &got));
+        assert!(want.contains("error["), "{label}: no error");
+        compared += 1;
+    }
+    assert_eq!(compared, 3);
     let _ = std::fs::remove_dir_all(&scratch);
 }

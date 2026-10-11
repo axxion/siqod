@@ -1,6 +1,7 @@
 // The Siqod lexer, written in Siqod. It must produce exactly what `siq lex` prints for the
 // Rust lexer (`compiler/src/lexer.rs`): `T kind lo hi payload`, then `C lo hi` for each
 // comment, then `D code lo hi` for each diagnostic. `siq run selfhost/lexer.sq -- FILE`.
+use pkg.diag
 /// A piece of a string literal: text, or the span of an interpolated expression.
 pub struct Piece{
 pub lit:Bool
@@ -19,7 +20,7 @@ pub pieces:List[Piece]
 pub struct Lexed{
 pub toks:List[Token]
 pub comments:List[(Int,Int)]
-pub diags:List[(Str,Int,Int)]
+pub diags:List[diag.Diag]
 }
 pub struct Lexer{
 src:Str
@@ -27,7 +28,7 @@ pos:Int
 end:Int
 toks:List[Token]
 comments:List[(Int,Int)]
-diags:List[(Str,Int,Int)]
+diags:List[diag.Diag]
 // Open brackets: (0 paren, 1 bracket, 2 brace) and where each was opened.
 stack:List[(Int,Int)]
 }
@@ -172,6 +173,17 @@ some(ch)=>"{ch}"
 none=>""
 }
 }
+// The source text of a bracket token.
+fn name_text(kind:Str)->Str{
+match kind{
+"LParen"=>"("
+"RParen"=>")"
+"LBracket"=>"["
+"RBracket"=>"]"
+"LBrace"=>"\{"
+_=>"\}"
+}
+}
 // The length in bytes of the UTF-8 sequence that starts with byte `b`.
 fn utf8_len(b:Int)->Int{
 if b<128{
@@ -194,11 +206,11 @@ if self.pos+n<self.end{self.src.byte_at(self.pos+n)}else{0}
 fn push(mut self,kind:Str,lo:Int,text:Str){
 self.toks.push(Token{kind:kind,lo:lo,hi:self.pos,text:text,pieces:[]})
 }
-fn err(mut self,code:Str,lo:Int,hi:Int){
-self.diags.push((code,lo,hi))
+fn err(mut self,code:Str,lo:Int,hi:Int,msg:Str){
+self.diags.push(diag.error(code,lo,hi,msg))
 }
-fn err_here(mut self,code:Str,lo:Int){
-self.diags.push((code,lo,self.pos))
+fn err_here(mut self,code:Str,lo:Int,msg:Str){
+self.diags.push(diag.error(code,lo,self.pos,msg))
 }
 fn in_group(self)->Bool{
 match self.stack.last(){
@@ -233,13 +245,16 @@ self.string()
 self.char_lit()
 }else if c>=128{
 self.pos+=utf8_len(c)
-self.err_here("E0001",lo)
+self.err_here("E0001",lo,"unexpected character `{self.src.byte_slice(lo, self.pos)}`; identifiers and operators are ASCII")
 }else{
 self.punct()
 }
 }
 for open in self.stack{
-self.err("E0005",open.1,open.1+1)
+let close=if open.0==0{")"}else if open.0==1{"]"}else{"\}"}
+var d=diag.error("E0005",open.1,open.1+1,"unclosed delimiter; expected `{close}`")
+d.fix(self.end,self.end,close)
+self.diags.push(d)
 }
 self.stack=[]
 let last=self.last_kind()
@@ -361,7 +376,7 @@ let digits=self.src.byte_slice(start,self.pos)
 let value=self.radix_value(digits,radix)
 // An empty digit string is an error too.
 if value==""or digits.replace("_","")==""{
-self.err_here("E0004",lo)
+self.err_here("E0004",lo,"invalid base-{radix} literal")
 self.push("Int",lo,"0")
 }else{
 self.push("Int",lo,value)
@@ -387,7 +402,7 @@ let s=self.pos
 while is_alnum(self.peek())or self.peek()==95{
 self.pos+=1
 }
-self.err_here("E0004",s)
+self.err_here("E0004",s,"number literals have no suffix; use a typed binding instead, e.g. `let x: U8 = 10`")
 }
 if is_float{
 self.push("Float",lo,self.src.byte_slice(lo,self.pos))
@@ -402,7 +417,7 @@ text="{text}{self.src.byte_slice(k, k + 1)}"
 }
 let value=self.radix_value(text,10)
 if value==""{
-self.err_here("E0004",lo)
+self.err_here("E0004",lo,"integer literal too large")
 self.push("Int",lo,"0")
 }else{
 self.push("Int",lo,value)
@@ -446,18 +461,18 @@ v=v*16+digit_value(self.src.byte_at(k))
 v=1114112
 }
 if v>1114111 or(v>=55296 and v<=57343){
-self.err_here("E0003",lo)
+self.err_here("E0003",lo,"invalid unicode scalar value")
 return none
 }
 return some(v)
 }
-self.err_here("E0003",lo)
+self.err_here("E0003",lo,"expected `\\u\{HEX\}`")
 return none
 }
 if c>=128{
 self.pos=lo+1+utf8_len(c)
 }
-self.err_here("E0003",lo)
+self.err_here("E0003",lo,"invalid escape sequence")
 none
 }
 // The code point of the UTF-8 sequence at `at`.
@@ -480,7 +495,9 @@ var pieces:List[Piece]=[]
 var cur=""
 while true{
 if self.pos>=self.end or self.peek()==10{
-self.err_here("E0002",lo)
+var d=diag.error("E0002",lo,self.pos,"unterminated string literal")
+d.fix(self.pos,self.pos,"\"")
+self.diags.push(d)
 break
 }
 let c=self.peek()
@@ -520,13 +537,13 @@ break
 self.pos+=1
 }
 if depth!=0{
-self.err_here("E0006",open)
+self.err_here("E0006",open,"unterminated `\{` interpolation; use `\\\{` for a literal brace")
 continue
 }
 let stop=self.pos
 self.pos+=1
 if self.src.byte_slice(start,stop).trim()==""{
-self.err_here("E0006",open)
+self.err_here("E0006",open,"empty interpolation `\{\}`; use `\\\{\\\}` for literal braces")
 continue
 }
 if cur!=""{
@@ -568,11 +585,11 @@ value=ch
 }
 }
 if self.peek()!=39{
-self.err_here("E0002",lo)
+self.err_here("E0002",lo,"unterminated char literal")
 }else{
 self.pos+=1
 if count!=1{
-self.err_here("E0007",lo)
+self.err_here("E0007",lo,"a char literal must contain exactly one character; use \"...\" for strings")
 }
 }
 self.push("Char",lo,"{if value < 0 { 0 } else { value }}")
@@ -585,7 +602,7 @@ self.stack.push((kind,lo))
 fn close(mut self,kind:Int,name:Str,lo:Int){
 self.pos+=1
 if self.stack.is_empty(){
-self.err_here("E0005",lo)
+self.err_here("E0005",lo,"unmatched `{name_text(name)}`")
 return
 }
 let top=self.stack[self.stack.len()-1]
@@ -603,14 +620,14 @@ break
 j-=1
 }
 if found<0{
-self.err_here("E0005",lo)
+self.err_here("E0005",lo,"unmatched `{name_text(name)}`")
 return
 }
 let sp=self.stack[found+1].1
 while self.stack.len()>found{
 let _dropped=self.stack.pop()
 }
-self.err("E0005",sp,sp+1)
+self.err("E0005",sp,sp+1,"unclosed delimiter")
 }
 // Drop a dangling newline right before a closer.
 if self.last_kind()=="Newline"{
@@ -648,7 +665,9 @@ return
 }
 if c==38 and n==38{
 self.pos+=2
-self.err("E0106",lo,lo+2)
+var d=diag.error("E0106",lo,lo+2,"use `and` instead of `&&`")
+d.fix(lo,lo+2,"and")
+self.diags.push(d)
 self.push("And",lo,"")
 return
 }
@@ -656,7 +675,9 @@ if c==124 and n==124{
 let last=self.last_kind()
 if ends_value(last){
 self.pos+=2
-self.err("E0106",lo,lo+2)
+var d=diag.error("E0106",lo,lo+2,"use `or` instead of `||`")
+d.fix(lo,lo+2,"or")
+self.diags.push(d)
 self.push("Or",lo,"")
 }else{
 // `||` as an empty closure parameter list: two pipes.
@@ -670,7 +691,9 @@ return
 }
 if c==59{
 self.pos+=1
-self.err("E0103",lo,lo+1)
+var d=diag.error("E0103",lo,lo+1,"semicolons are not used in Siqod")
+d.fix(lo,lo+1,"")
+self.diags.push(d)
 return
 }
 var kind=""
@@ -759,7 +782,7 @@ kind="Gt"
 }
 if kind==""{
 self.pos+=1
-self.err_here("E0001",lo)
+self.err_here("E0001",lo,"unexpected character `{self.src.byte_slice(lo, self.pos)}`")
 return
 }
 self.pos+=len
@@ -801,7 +824,109 @@ for c in lexed.comments{
 lines.push("C {c.0} {c.1}")
 }
 for d in lexed.diags{
-lines.push("D {d.0} {d.1} {d.2}")
+lines.push("D {d.code} {d.lo} {d.hi}")
 }
 lines.join("\n")
+}
+/// The source text of a keyword or punctuation token, empty for the others.
+pub fn kind_text(kind:Str)->Str{
+match kind{
+"Fn"=>"fn"
+"Let"=>"let"
+"Var"=>"var"
+"Const"=>"const"
+"Type"=>"type"
+"Struct"=>"struct"
+"Enum"=>"enum"
+"Trait"=>"trait"
+"Impl"=>"impl"
+"Pub"=>"pub"
+"Use"=>"use"
+"As"=>"as"
+"If"=>"if"
+"Else"=>"else"
+"Match"=>"match"
+"For"=>"for"
+"In"=>"in"
+"While"=>"while"
+"Loop"=>"loop"
+"Break"=>"break"
+"Continue"=>"continue"
+"Return"=>"return"
+"Mut"=>"mut"
+"Own"=>"own"
+"Test"=>"test"
+"Prop"=>"prop"
+"Requires"=>"requires"
+"Ensures"=>"ensures"
+"Invariant"=>"invariant"
+"Comptime"=>"comptime"
+"Unsafe"=>"unsafe"
+"Extern"=>"extern"
+"Defer"=>"defer"
+"SelfValue"=>"self"
+"SelfType"=>"Self"
+"Assert"=>"assert"
+"With"=>"with"
+"Dyn"=>"dyn"
+"And"=>"and"
+"Or"=>"or"
+"Not"=>"not"
+"True"=>"true"
+"False"=>"false"
+"LParen"=>"("
+"RParen"=>")"
+"LBracket"=>"["
+"RBracket"=>"]"
+"LBrace"=>"\{"
+"RBrace"=>"\}"
+"Comma"=>","
+"Dot"=>"."
+"DotDot"=>".."
+"DotDotEq"=>"..="
+"Colon"=>":"
+"Arrow"=>"->"
+"FatArrow"=>"=>"
+"Question"=>"?"
+"Bang"=>"!"
+"At"=>"@"
+"Pipe"=>"|"
+"Amp"=>"&"
+"Caret"=>"^"
+"Tilde"=>"~"
+"Shl"=>"<<"
+"Shr"=>">>"
+"Plus"=>"+"
+"Minus"=>"-"
+"Star"=>"*"
+"Slash"=>"/"
+"Percent"=>"%"
+"Eq"=>"="
+"EqEq"=>"=="
+"NotEq"=>"!="
+"Lt"=>"<"
+"Le"=>"<="
+"Gt"=>">"
+"Ge"=>">="
+"PlusEq"=>"+="
+"MinusEq"=>"-="
+"StarEq"=>"*="
+"SlashEq"=>"/="
+"PercentEq"=>"%="
+_=>""
+}
+}
+/// A token as diagnostics name it.
+pub fn describe(t:Token)->Str{
+match t.kind{
+"Ident"=>"identifier `{t.text}`"
+"Int"=>"number"
+"Float"=>"number"
+"Str"=>"string"
+"Char"=>"char"
+"Doc"=>"doc comment"
+"Newline"=>"end of line"
+"Eof"=>"end of file"
+_=>"`{kind_text(t.kind)}`"
+}
 }

@@ -7,6 +7,7 @@
 // are found by `path`; fetching by version is not available, as in the Rust compiler.
 use std.fs
 use pkg.ast
+use pkg.diag
 use pkg.lexer
 use pkg.parser
 use pkg.qualify
@@ -27,6 +28,10 @@ pub struct Program{
 pub items:List[ast.Item]
 pub text:Str
 pub package:Str
+// The files the text is made of, as diagnostics name them.
+pub parts:List[diag.Part]
+// What the parser found in them.
+pub diags:List[diag.Diag]
 }
 fn strip_comment(line:Str)->Str{
 var in_string=false
@@ -174,6 +179,18 @@ collect_deps(ddir,dm,mut infos)?
 }
 ok(())
 }
+// A module file as diagnostics show it: relative to its package root, a dependency's with its directory name.
+fn shown_name(dir:Str,root:Str,file:Str)->Str{
+var rel=file
+if file.starts_with("{dir}/"){
+rel=file.byte_slice(dir.byte_len()+1,file.byte_len())
+}
+if dir==root{
+return rel
+}
+let cut=dir.replace("\\","/").split("/")
+"{cut[cut.len()-1]}/{rel}"
+}
 /// Load the program that starts at `main_path`, a file of the package in `root`.
 pub fn load(root:Str,main_path:Str)->Res[Program,Str]!fs{
 let manifest_text=match fs.read_text("{root}/siq.toml"){
@@ -188,7 +205,7 @@ ok(t)=>t
 err(_)=>return err("cannot read `{main_path}`")
 }
 // The modules the root imports, then theirs, in order of first import.
-var modules:List[(Str,Str)]=[]
+var modules:List[(Str,Str,Str)]=[]
 var seen:Set[Str]=Set.new()
 var queue:List[(Str,List[Str])]=[]
 for p in imports(root_text){
@@ -224,37 +241,47 @@ some(t)=>queue.push(t)
 none=>{}
 }
 }
-modules.push((id,body))
+modules.push((id,body,shown_name(dir,root,module_file(dir,item.1))))
 }
 // The files joined into one text, so spans are plain offsets.
 var text=root_text
 let root_len=root_text.byte_len()
 var parts:List[(Str,Int,Int)]=[]
+var shown:List[diag.Part]=[diag.Part{name:main_path,lo:0,hi:root_len}]
 for m in modules{
 text="{text}\n"
 let lo=text.byte_len()
 text="{text}{m.1}"
 parts.push((m.0,lo,text.byte_len()))
+shown.push(diag.Part{name:m.2,lo:lo,hi:text.byte_len()})
 }
-if not lexer.lex_range(text,0,root_len).diags.is_empty(){
-return err("syntax errors in `{main_path}`")
-}
-var items=parser.parse_range(text,0,root_len)?.items
+let first=parser.parse_with(text,0,root_len,[])
+var found=first.1
+var items=first.0.items
 for part in parts{
-if not lexer.lex_range(text,part.1,part.2).diags.is_empty(){
-return err("syntax errors in module `{part.0}`")
+let parsed=parser.parse_with(text,part.1,part.2,found)
+found=parsed.1
+let q=qualify.qualify_module(parsed.0.items,part.0)
+for d in q.1{
+found.push(d)
 }
-let parsed=parser.parse_range(text,part.1,part.2)?
-for q in qualify.qualify_module(parsed.items,part.0)?{
-items.push(q)
+for it in q.0{
+items.push(it)
 }
 }
-let wired=wire_imports(items,manifest.name,infos)?
-ok(Program{items:wired,text:text,package:manifest.name})
+if diag.has_syntax_errors(found){
+return ok(Program{items:[],text:text,package:manifest.name,parts:shown,diags:found})
+}
+let wired=wire_imports(items,manifest.name,infos)
+for d in wired.1{
+found.push(d)
+}
+ok(Program{items:wired.0,text:text,package:manifest.name,parts:shown,diags:found})
 }
 /// Point `use pkg.x.y` and `use dep.x.y` at the modules `<package>.x.y`, and report imports of modules that
 /// do not exist.
-fn wire_imports(items:List[ast.Item],root:Str,infos:List[Pkg])->Res[List[ast.Item],Str]{
+fn wire_imports(items:List[ast.Item],root:Str,infos:List[Pkg])->(List[ast.Item],List[diag.Diag]){
+var problems:List[diag.Diag]=[]
 var known:Set[Str]=Set.new()
 for item in items{
 match item.origin{
@@ -298,7 +325,9 @@ path.push(ast.Ident{name:t.1[k],span:at})
 }
 let id=path.map(|p|p.name).join(".")
 if not known.contains(id){
-return err("E0212 the package has no module `{id}`; it would be the file `{module_file("",t.1)}`")
+var d=diag.error("E0212",item.span.lo,item.span.hi,"the package has no module `{id}`")
+d.note("it would be the file `{module_file("",t.1).byte_slice(1,module_file("",t.1).byte_len())}`")
+problems.push(d)
 }
 next=ast.Item{doc:item.doc,attrs:item.attrs,vis:item.vis,kind:ast.ItemKind.Use(ast.UseDecl{path:path,alias:alias}),span:item.span,origin:item.origin}
 }
@@ -310,7 +339,7 @@ _=>{}
 }
 out.push(next)
 }
-ok(out)
+(out,problems)
 }
 /// The root of the package that `path` (a file under its `src` directory) belongs to, if any: the nearest
 /// directory above it that holds a `siq.toml`.

@@ -2,7 +2,9 @@
 // writing them to disk (through the C library, since the standard library only writes text).
 use std.fs
 use std.env
+use pkg.diag
 use pkg.front
+use pkg.proc
 use pkg.package
 use pkg.codegen
 use pkg.elf
@@ -13,7 +15,6 @@ extern"c"{
 fn fopen(path:Ptr[U8],mode:Ptr[U8])->Ptr[U8]
 fn fwrite(buf:Ptr[U8],size:U64,count:U64,file:Ptr[U8])->U64
 fn fclose(file:Ptr[U8])->I32
-fn exit(code:I32)
 }
 /// Write `bytes` (values 0 to 255) to the file `path`.
 pub fn write_bytes(path:Str,bytes:List[Int])->Bool!unsafe!ffi{
@@ -41,11 +42,18 @@ good
 }
 /// The executable for the program that starts at `path` (a file, possibly of a package): for Linux
 /// (`windows` false) or Windows.
-pub fn executable(path:Str,stddir:Str,windows:Bool,check_leaks:Bool)->Res[List[Int],List[Str]]!fs{
-let p=match front.program_at(path,stddir,true,true){
-ok(p)=>p
-err(e)=>return err([e])
+pub fn executable(path:Str,stddir:Str,windows:Bool,check_leaks:Bool)->Res[(List[Int],Str),List[Str]]!fs{
+let checked=match front.program_diag_at(path,stddir,true,true){
+ok(r)=>r
+err(f)=>{
+if f.message!=""{
+return err([f.message])
 }
+return err([diag.render_human(f.diags,f.source)])
+}
+}
+let p=checked.0
+let warnings=if checked.1.is_empty(){""}else{diag.render_human(checked.1,checked.2)}
 let m=match p.2{
 some(x)=>x
 none=>return err(["the program has no `fn main`"])
@@ -64,7 +72,7 @@ relocs.push(r)
 }
 }
 return match pe.link(n.a.code,relocs,n.entry,g.0,n.data_size){
-ok(bytes)=>ok(bytes)
+ok(bytes)=>ok((bytes,warnings))
 err(e)=>err([e])
 }
 }
@@ -74,13 +82,13 @@ elf.link(n.a.code,n.entry,n.a.relocs,n.data_size)
 elf.link_dynamic(n.a.code,n.entry,n.a.relocs,n.data_size,n.imports)
 }
 match linked{
-ok(bytes)=>ok(bytes)
+ok(bytes)=>ok((bytes,warnings))
 err(e)=>err([e])
 }
 }
 /// A message as printed: diagnostics that carry their own `error[CODE]:` head are shown as they are.
 pub fn error_text(message:Str)->Str{
-if message.starts_with("error["){
+if message.starts_with("error[")or message.starts_with("warning["){
 message
 }else{
 "error: {message}"
@@ -89,12 +97,10 @@ message
 /// Print `error: message` and end the process with a failure status.
 fn fail(message:Str)!unsafe!ffi!io{
 print("error: {message}")
-unsafe{
-exit(1)
-}
+proc.quit(1)
 }
 // The library directory: the given one, or the first that holds `core.sq` near the working directory.
-fn std_dir(given:Str)->Str!fs{
+pub fn std_dir(given:Str)->Str!fs{
 if not given.is_empty(){
 return given
 }
@@ -150,7 +156,7 @@ var main_path=path
 var name=""
 var root=""
 if fs.exists("{path}/siq.toml"){
-main_path="{path}/src/main.sq"
+main_path=front.main_file(path)
 root=path
 }else{
 match package.root_of(path){
@@ -179,7 +185,11 @@ out="{stem}{if windows{".exe"}else{""}}"
 }
 }
 match executable(main_path,std_dir(std_given),windows,leaks){
-ok(bytes)=>{
+ok(built)=>{
+let bytes=built.0
+if built.1!=""{
+print(built.1.trim())
+}
 if write_bytes(out,bytes){
 print("wrote {out} ({bytes.len()} bytes)")
 }else{
@@ -190,9 +200,7 @@ err(errs)=>{
 for e in errs{
 print(error_text(e))
 }
-unsafe{
-exit(1)
-}
+proc.quit(1)
 }
 }
 }

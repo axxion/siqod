@@ -1,7 +1,8 @@
 // The parser, written in Siqod: tokens from `lexer` to the typed syntax tree of `ast`, which
-// `astdump` prints as `siq parse` prints the Rust parser's tree. Valid programs only for now:
-// the first error ends the parse with a message.
+// `astdump` prints as `siq parse` prints the Rust parser's tree. A broken file still yields a tree: every
+// syntax error is reported once, with the recovery of `compiler/src/parser.rs`.
 use pkg.ast
+use pkg.diag
 use pkg.astdump
 use pkg.lexer
 use pkg.tree
@@ -9,7 +10,7 @@ pub struct Parser{
 toks:List[lexer.Token]
 pos:Int
 no_struct:Bool
-has_main:Bool
+diags:List[diag.Diag]
 src:Str
 }
 fn is_upper(s:Str)->Bool{
@@ -78,19 +79,6 @@ kept="{kept}{lexeme.byte_slice(k, k + 1)}"
 }
 kept.float_or(0.0)
 }
-pub fn sub_expr(src:Str,lo:Int,hi:Int)->Res[ast.Expr,Str]{
-let lexed=lexer.lex_range(src,lo,hi)
-if not lexed.diags.is_empty(){
-return err("lexical error in string interpolation at {lo}")
-}
-var p=Parser{toks:lexed.toks,pos:0,no_struct:false,has_main:false,src:src}
-let e=p.expr()?
-p.skip_nl()
-if not p.at("Eof"){
-return err("unexpected {p.kind()} in string interpolation at {p.lo()}")
-}
-ok(e)
-}
 impl Parser{
 // ------------------------------------------------------------ helpers
 fn kind(self)->Str{
@@ -102,6 +90,9 @@ if i<self.toks.len(){self.toks[i].kind}else{self.toks[self.toks.len()-1].kind}
 }
 fn lo(self)->Int{
 self.toks[self.pos].lo
+}
+fn hi(self)->Int{
+self.toks[self.pos].hi
 }
 fn at(self,k:Str)->Bool{
 self.toks[self.pos].kind==k
@@ -124,11 +115,32 @@ true
 false
 }
 }
+fn describe(self)->Str{
+lexer.describe(self.toks[self.pos])
+}
+// One error per token position: a second one at the same place is a cascade.
+fn error(mut self,code:Str,lo:Int,hi:Int,msg:Str){
+if not self.diags.is_empty(){
+let last=self.diags[self.diags.len()-1]
+if last.lo==lo and last.hi==hi and last.code.starts_with("E01"){
+return
+}
+}
+self.diags.push(diag.error(code,lo,hi,msg))
+}
+// An error at the current token.
+fn error_here(mut self,code:Str,msg:Str){
+let lo=self.lo()
+let hi=self.hi()
+self.error(code,lo,hi,msg)
+}
 fn expect(mut self,k:Str)->Res[(Int,Int),Str]{
 if self.at(k){
 ok(self.bump())
 }else{
-err("expected {k} at {self.lo()}, found {self.kind()}")
+let found=self.describe()
+self.error_here("E0100","expected `{lexer.kind_text(k)}`, found {found}")
+err("")
 }
 }
 fn skip_nl(mut self){
@@ -146,13 +158,30 @@ self.toks[i].kind==k
 fn mk(self,kind:ast.ExprKind,lo:Int)->ast.Expr{
 ast.expr(kind,lo,self.prev_hi())
 }
+fn err_expr(self)->ast.Expr{
+ast.expr(ast.ExprKind.Error,self.lo(),self.hi())
+}
 fn ident(mut self)->Res[ast.Ident,Str]{
 if self.at("Ident"){
 let tk=self.toks[self.pos]
 let _span=self.bump()
 return ok(ast.ident(tk.text,tk.lo,tk.hi))
 }
-err("expected an identifier at {self.lo()}, found {self.kind()}")
+let text=lexer.kind_text(self.kind())
+var word=text!=""
+for k in 0..text.byte_len(){
+let b=text.byte_at(k)
+if not((b>=97 and b<=122)or(b>=65 and b<=90)){
+word=false
+}
+}
+if word{
+self.error_here("E0100","expected identifier, found keyword `{text}`")
+}else{
+let found=self.describe()
+self.error_here("E0100","expected identifier, found {found}")
+}
+err("")
 }
 // Statement and item terminator: a newline, or a following `}` or the end of the file.
 fn end_line(mut self)->Res[Bool,Str]{
@@ -163,21 +192,85 @@ return ok(true)
 if self.at("RBrace")or self.at("Eof"){
 return ok(true)
 }
-err("expected the end of the line at {self.lo()}, found {self.kind()}")
+let found=self.describe()
+self.error_here("E0102","expected end of line, found {found}")
+err("")
+}
+// Skip to the end of the current line at the current brace depth.
+fn recover_line(mut self){
+var depth=0
+while true{
+let k=self.kind()
+if k=="Eof"{
+return
+}
+if k=="LBrace"{
+depth+=1
+}else if k=="RBrace"{
+if depth==0{
+return
+}
+depth-=1
+if depth==0 and self.kind_at(1)=="Newline"{
+let _a=self.bump()
+let _b=self.bump()
+return
+}
+}else if k=="Newline"and depth==0{
+let _a=self.bump()
+return
+}
+let _t=self.bump()
+}
+}
+// After a failed list element: skip to the next separator.
+fn list_skip(mut self){
+while not(self.at("Comma")or self.at("Newline")or self.at("RBrace")or self.at("Eof")){
+if self.at("LBrace"){
+self.recover_line()
+}else{
+let _t=self.bump()
+}
+}
 }
 // Between the elements of a `{ }` list: a comma, a newline, or the closing brace.
-fn list_sep(mut self)->Res[Bool,Str]{
+fn list_sep(mut self)->Bool{
 if self.eat("Comma")or self.at("Newline")or self.at("RBrace"){
-return ok(true)
+return true
 }
-err("expected `,`, the end of the line or `\}` at {self.lo()}, found {self.kind()}")
+let found=self.describe()
+self.error_here("E0100","expected `,`, end of line or `\}`, found {found}")
+false
 }
-fn expr_s(mut self,allowed:Bool)->Res[ast.Expr,Str]{
+fn expr_s(mut self,allowed:Bool)->ast.Expr{
 let saved=self.no_struct
 self.no_struct=not allowed
 let r=self.expr()
 self.no_struct=saved
 r
+}
+// A standalone expression from the text `lo..hi` (string interpolation).
+fn sub_expr(mut self,lo:Int,hi:Int)->ast.Expr{
+let lexed=lexer.lex_range(self.src,lo,hi)
+for d in lexed.diags{
+self.diags.push(d)
+}
+let saved_toks=self.toks
+let saved_pos=self.pos
+let saved_struct=self.no_struct
+self.toks=lexed.toks
+self.pos=0
+self.no_struct=false
+let e=self.expr()
+self.skip_nl()
+if not self.at("Eof"){
+let found=self.describe()
+self.error_here("E0100","unexpected {found} in string interpolation")
+}
+self.toks=saved_toks
+self.pos=saved_pos
+self.no_struct=saved_struct
+e
 }
 // ------------------------------------------------------------ items
 fn starts_script_statement(self)->Bool{
@@ -188,7 +281,7 @@ i+=1
 let k=self.kind_at(i)
 k=="Let"or k=="Var"or k=="For"or k=="While"or k=="Loop"or k=="If"or k=="Match"or k=="Defer"or k=="Assert"or k=="Ident"
 }
-pub fn module(mut self)->Res[ast.Module,Str]{
+pub fn module(mut self)->ast.Module{
 var items:List[ast.Item]=[]
 var script:List[ast.Stmt]=[]
 while true{
@@ -197,26 +290,53 @@ if self.at("Eof"){
 break
 }
 if self.at("RBrace"){
-return err("unmatched `\}` at {self.lo()}")
+self.error_here("E0005","unmatched `\}`")
+let _t=self.bump()
+continue
 }
 // A statement at the top of a file belongs to `main`, as in a script.
 if self.starts_script_statement(){
 while self.at("Doc")or self.at("Newline"){
 let _span=self.bump()
 }
-script.push(self.stmt()?)
-self.end_line()?
+match self.stmt(){
+ok(s)=>{
+script.push(s)
+if self.end_line().is_err(){
+self.recover_line()
+}
+}
+err(_)=>self.recover_line()
+}
 continue
 }
-items.push(self.item()?)
-self.end_line()?
+match self.item(){
+ok(it)=>{
+items.push(it)
+if self.end_line().is_err(){
+self.recover_line()
+}
+}
+err(_)=>self.recover_line()
+}
 }
 if not script.is_empty(){
-if self.has_main{
-return err("statements at the top of a file are the body of `main`, but the file also defines `fn main`")
-}
 let lo=script[0].span.lo
 let hi=script[script.len()-1].span.hi
+var has_main=false
+for it in items{
+match it.kind{
+Fn(f)=>{
+if f.name.name=="main"{
+has_main=true
+}
+}
+_=>{}
+}
+}
+if has_main{
+self.error("E0102",lo,script[0].span.hi,"statements at the top of a file are the body of `main`, but the file also defines `fn main`")
+}else{
 let main_fn=ast.FnDecl{
 name:ast.ident("main",lo,lo),
 generics:[],
@@ -230,7 +350,8 @@ sig_end:lo,
 }
 items.push(ast.Item{doc:none,attrs:[],vis:ast.Vis.Private,kind:ast.ItemKind.Fn(main_fn),span:ast.span(lo,hi),origin:none})
 }
-ok(ast.Module{items:items})
+}
+ast.Module{items:items}
 }
 fn doc(mut self)->Opt[Str]{
 var lines:List[Str]=[]
@@ -249,7 +370,7 @@ let name=self.ident()?
 var args:List[ast.Expr]=[]
 if self.eat("LParen"){
 while not self.at("RParen"){
-args.push(self.expr()?)
+args.push(self.expr())
 if not self.eat("Comma"){
 break
 }
@@ -284,9 +405,6 @@ var kind=ast.ItemKind.Use(ast.UseDecl{path:[],alias:none})
 if k=="Use"{
 kind=self.use_decl()?
 }else if k=="Fn"{
-if self.kind_at(1)=="Ident"and self.toks[self.pos+1].text=="main"{
-self.has_main=true
-}
 kind=ast.ItemKind.Fn(self.fn_decl(intrinsic)?)
 }else if k=="Struct"{
 kind=self.struct_decl()?
@@ -305,7 +423,9 @@ kind=self.test_decl()?
 }else if k=="Extern"{
 kind=self.extern_block()?
 }else{
-return err("expected an item at {self.lo()}, found {self.kind()}")
+let found=self.describe()
+self.error_here("E0101","expected an item (fn, struct, enum, trait, impl, use, const, type, test), found {found}")
+return err("")
 }
 ok(ast.Item{doc:doc,attrs:attrs,vis:vis,kind:kind,span:ast.span(lo,self.prev_hi()),origin:none})
 }
@@ -410,7 +530,7 @@ while true{
 if self.at_after_nl("Requires"){
 self.skip_nl()
 let _kw2=self.bump()
-reqs.push(self.expr_s(false)?)
+reqs.push(self.expr_s(false))
 }else if self.at_after_nl("Ensures"){
 self.skip_nl()
 let _kw3=self.bump()
@@ -420,7 +540,7 @@ let _bar=self.bump()
 binding=some(self.ident()?)
 self.expect("Pipe")?
 }
-let cond=self.expr_s(false)?
+let cond=self.expr_s(false)
 ens.push(ast.Ensures{binding:binding,cond:cond})
 }else{
 break
@@ -431,7 +551,8 @@ if self.at_after_nl("LBrace"){
 self.skip_nl()
 body=some(self.block()?)
 }else if not body_optional{
-return err("function `{name.name}` needs a body at {self.lo()}")
+self.error_here("E0105","function `{name.name}` needs a body `\{ ... \}`")
+return err("")
 }
 ok(ast.FnDecl{name:name,generics:generics,params:params,ret:ret,effects:effects,reqs:reqs,ens:ens,body:body,sig_end:sig_end})
 }
@@ -442,6 +563,33 @@ let name=self.ident()?
 self.expect("Colon")?
 let ty=self.ty()?
 ok(ast.Field{doc:doc,vis:vis,name:name,ty:ty})
+}
+// The elements of a `{ }` list of fields, up to and including the closing brace.
+fn field_list(mut self)->Res[List[ast.Field],Str]{
+var fields:List[ast.Field]=[]
+self.expect("LBrace")?
+while true{
+self.skip_nl()
+if self.at("RBrace")or self.at("Eof"){
+break
+}
+match self.field(){
+ok(f)=>fields.push(f)
+err(_)=>self.list_skip()
+}
+if not self.list_sep(){
+return err("")
+}
+}
+self.expect("RBrace")?
+ok(fields)
+}
+// A field or an invariant of a struct.
+fn struct_member(mut self)->Res[(Opt[ast.Field],Opt[ast.Expr]),Str]{
+if self.eat("Invariant"){
+return ok((none,some(self.expr())))
+}
+ok((some(self.field()?),none))
 }
 fn struct_decl(mut self)->Res[ast.ItemKind,Str]{
 let _kw=self.bump()
@@ -455,27 +603,27 @@ self.skip_nl()
 if self.at("RBrace")or self.at("Eof"){
 break
 }
-if self.eat("Invariant"){
-invariants.push(self.expr()?)
-}else{
-fields.push(self.field()?)
+match self.struct_member(){
+ok(m)=>{
+match m.0{
+some(f)=>fields.push(f)
+none=>{}
 }
-self.list_sep()?
+match m.1{
+some(e)=>invariants.push(e)
+none=>{}
+}
+}
+err(_)=>self.list_skip()
+}
+if not self.list_sep(){
+return err("")
+}
 }
 self.expect("RBrace")?
 ok(ast.ItemKind.Struct(ast.StructDecl{name:name,generics:generics,fields:fields,invariants:invariants}))
 }
-fn enum_decl(mut self)->Res[ast.ItemKind,Str]{
-let _kw=self.bump()
-let name=self.ident()?
-let generics=self.generics()?
-var variants:List[ast.Variant]=[]
-self.expect("LBrace")?
-while true{
-self.skip_nl()
-if self.at("RBrace")or self.at("Eof"){
-break
-}
+fn variant(mut self)->Res[ast.Variant,Str]{
 let doc=self.doc()
 let vname=self.ident()?
 var kind=ast.VariantKind.Unit
@@ -490,24 +638,48 @@ break
 self.expect("RParen")?
 kind=ast.VariantKind.Tuple(tys)
 }else if self.at("LBrace"){
-var flds:List[ast.Field]=[]
+kind=ast.VariantKind.Struct(self.field_list()?)
+}
+ok(ast.Variant{doc:doc,name:vname,kind:kind})
+}
+fn enum_decl(mut self)->Res[ast.ItemKind,Str]{
+let _kw=self.bump()
+let name=self.ident()?
+let generics=self.generics()?
+var variants:List[ast.Variant]=[]
 self.expect("LBrace")?
 while true{
 self.skip_nl()
 if self.at("RBrace")or self.at("Eof"){
 break
 }
-flds.push(self.field()?)
-self.list_sep()?
+match self.variant(){
+ok(v)=>variants.push(v)
+err(_)=>self.list_skip()
 }
-self.expect("RBrace")?
-kind=ast.VariantKind.Struct(flds)
+if not self.list_sep(){
+return err("")
 }
-variants.push(ast.Variant{doc:doc,name:vname,kind:kind})
-self.list_sep()?
 }
 self.expect("RBrace")?
 ok(ast.ItemKind.Enum(ast.EnumDecl{name:name,generics:generics,variants:variants}))
+}
+// A function or constant inside `trait { }`, `impl { }` or `extern { }`.
+fn member(mut self,body_optional:Bool,doc:Opt[Str],lo:Int)->Res[ast.Item,Str]{
+let attrs=self.attrs()?
+let vis=self.vis()
+let intrinsic=attrs.any(|a|a.name.name=="intrinsic")
+var kind=ast.ItemKind.Use(ast.UseDecl{path:[],alias:none})
+if self.at("Fn"){
+kind=ast.ItemKind.Fn(self.fn_decl(body_optional or intrinsic)?)
+}else if self.at("Const"){
+kind=self.const_decl()?
+}else{
+let found=self.describe()
+self.error_here("E0101","expected `fn` or `const`, found {found}")
+return err("")
+}
+ok(ast.Item{doc:doc,attrs:attrs,vis:vis,kind:kind,span:ast.span(lo,self.prev_hi()),origin:none})
 }
 // Items inside `trait { }`, `impl { }` and `extern { }`: functions and constants.
 fn member_items(mut self,body_optional:Bool)->Res[List[ast.Item],Str]{
@@ -520,19 +692,15 @@ break
 }
 let doc=self.doc()
 let lo=self.lo()
-let attrs=self.attrs()?
-let vis=self.vis()
-let intrinsic=attrs.any(|a|a.name.name=="intrinsic")
-var kind=ast.ItemKind.Use(ast.UseDecl{path:[],alias:none})
-if self.at("Fn"){
-kind=ast.ItemKind.Fn(self.fn_decl(body_optional or intrinsic)?)
-}else if self.at("Const"){
-kind=self.const_decl()?
-}else{
-return err("expected `fn` or `const` at {self.lo()}, found {self.kind()}")
+match self.member(body_optional,doc,lo){
+ok(it)=>{
+items.push(it)
+if self.end_line().is_err(){
+self.recover_line()
 }
-items.push(ast.Item{doc:doc,attrs:attrs,vis:vis,kind:kind,span:ast.span(lo,self.prev_hi()),origin:none})
-self.end_line()?
+}
+err(_)=>self.recover_line()
+}
 }
 self.expect("RBrace")?
 ok(items)
@@ -572,7 +740,7 @@ if self.eat("Colon"){
 ty=some(self.ty()?)
 }
 self.expect("Eq")?
-let value=self.expr()?
+let value=self.expr()
 ok(ast.ItemKind.Const(ast.ConstDecl{name:name,ty:ty,value:value}))
 }
 fn type_alias(mut self)->Res[ast.ItemKind,Str]{
@@ -590,13 +758,16 @@ let _span=self.bump()
 var s=""
 for p in tk.pieces{
 if not p.lit{
-return err("expected a plain string literal without interpolation at {tk.lo}")
+self.error("E0107",tk.lo,tk.hi,"expected a plain string literal without `\{...\}` interpolation")
+return err("")
 }
 s="{s}{p.text}"
 }
 return ok(s)
 }
-err("expected a string literal at {self.lo()}, found {self.kind()}")
+let found=self.describe()
+self.error_here("E0100","expected a string literal, found {found}")
+err("")
 }
 fn test_decl(mut self)->Res[ast.ItemKind,Str]{
 let is_prop=self.at("Prop")
@@ -648,7 +819,8 @@ break
 }
 self.expect("Pipe")?
 if not self.at("Arrow"){
-return err("a function type needs a return type at {self.lo()}")
+self.error_here("E0111","function type needs a return type: `|A| -> R` (use `-> ()` for none)")
+return err("")
 }
 let _arrow=self.bump()
 let ret=self.ty()?
@@ -660,16 +832,20 @@ kind=ast.TypeKind.Dyn(self.ty()?)
 }else if k=="SelfType"{
 let _kw=self.bump()
 kind=ast.TypeKind.SelfType
+}else if k=="Fn"{
+self.error_here("E0111","function types are written `|A, B| -> R`, not `fn(A, B) -> R`")
+return err("")
 }else if k=="Ident"{
 let path=self.path_idents()?
 var args:List[ast.TypeArg]=[]
 if self.at("Lt"){
-return err("generic arguments use square brackets at {self.lo()}")
+self.error_here("E0110","generic arguments use square brackets: `List[Int]`")
+return err("")
 }
 if self.eat("LBracket"){
 while not self.at("RBracket"){
 if self.at("Int")or self.at("Comptime"){
-args.push(ast.TypeArg.TypeArgConst(self.expr()?))
+args.push(ast.TypeArg.TypeArgConst(self.expr()))
 }else{
 args.push(ast.TypeArg.TypeArgType(self.ty()?))
 }
@@ -681,7 +857,9 @@ self.expect("RBracket")?
 }
 kind=ast.TypeKind.Path{path:path,args:args}
 }else{
-return err("expected a type at {self.lo()}, found {k}")
+let found=self.describe()
+self.error_here("E0108","expected a type, found {found}")
+return err("")
 }
 ok(ast.ty(kind,lo,self.prev_hi()))
 }
@@ -696,11 +874,22 @@ self.skip_nl()
 if self.at("RBrace")or self.at("Eof"){
 break
 }
-stmts.push(self.stmt()?)
-self.end_line()?
+match self.stmt(){
+ok(s)=>{
+stmts.push(s)
+if self.end_line().is_err(){
+self.recover_line()
+}
+}
+err(_)=>self.recover_line()
+}
 }
 self.no_struct=saved
-let hi=self.expect("RBrace")?.1
+var hi=self.prev_hi()
+match self.expect("RBrace"){
+ok(sp)=>hi=sp.1
+err(_)=>{}
+}
 ok(ast.block(stmts,lo,hi))
 }
 fn stmt(mut self)->Res[ast.Stmt,Str]{
@@ -715,7 +904,7 @@ if self.eat("Colon"){
 ty=some(self.ty()?)
 }
 self.expect("Eq")?
-let init=self.expr()?
+let init=self.expr()
 kind=ast.StmtKind.Let{pat:pat,ty:ty,init:init}
 }else if k=="Var"{
 let _kw=self.bump()
@@ -725,27 +914,28 @@ if self.eat("Colon"){
 ty=some(self.ty()?)
 }
 self.expect("Eq")?
-let init=self.expr()?
+let init=self.expr()
 kind=ast.StmtKind.Var{name:name,ty:ty,init:init}
 }else if k=="Defer"{
 let _kw=self.bump()
-kind=ast.StmtKind.Defer(self.expr()?)
+kind=ast.StmtKind.Defer(self.expr())
 }else if k=="Assert"{
 let _kw=self.bump()
-let cond=self.expr()?
+let cond=self.expr()
 var msg:Opt[ast.Expr]=none
 if self.eat("Comma"){
-msg=some(self.expr()?)
+msg=some(self.expr())
 }
 kind=ast.StmtKind.Assert{cond:cond,msg:msg}
 }else if k=="Fn"or k=="Struct"or k=="Enum"or k=="Impl"or k=="Trait"or k=="Use"{
-return err("items must be declared at module level, at {self.lo()}")
+self.error_here("E0100","items must be declared at module level; use a closure `|x| ...` for local functions")
+return err("")
 }else{
-let e=self.expr()?
+let e=self.expr()
 match assign_op(self.kind()){
 some(op)=>{
 let _eq=self.bump()
-let value=self.expr()?
+let value=self.expr()
 kind=ast.StmtKind.Assign{op:op,place:e,value:value}
 }
 none=>kind=ast.StmtKind.ExprStmt(e)
@@ -754,7 +944,7 @@ none=>kind=ast.StmtKind.ExprStmt(e)
 ok(ast.stmt(kind,lo,self.prev_hi()))
 }
 // ------------------------------------------------------------ expressions
-pub fn expr(mut self)->Res[ast.Expr,Str]{
+pub fn expr(mut self)->ast.Expr{
 self.range()
 }
 fn starts_expr(self)->Bool{
@@ -764,37 +954,37 @@ return false
 }
 not(self.no_struct and k=="LBrace")
 }
-fn range(mut self)->Res[ast.Expr,Str]{
+fn range(mut self)->ast.Expr{
 let lo=self.lo()
 if self.at("DotDot")or self.at("DotDotEq"){
 let inclusive=self.at("DotDotEq")
 let _op=self.bump()
-let hi=self.binary(1)?
-return ok(self.mk(ast.ExprKind.Range{lo:none,hi:some(hi),inclusive:inclusive},lo))
+let hi=self.binary(1)
+return self.mk(ast.ExprKind.Range{lo:none,hi:some(hi),inclusive:inclusive},lo)
 }
-let lhs=self.binary(1)?
+let lhs=self.binary(1)
 if self.at("DotDot")or self.at("DotDotEq"){
 let inclusive=self.at("DotDotEq")
 let _op=self.bump()
 var hi:Opt[ast.Expr]=none
 if self.starts_expr(){
-hi=some(self.binary(1)?)
+hi=some(self.binary(1))
 }
-return ok(self.mk(ast.ExprKind.Range{lo:some(lhs),hi:hi,inclusive:inclusive},lo))
+return self.mk(ast.ExprKind.Range{lo:some(lhs),hi:hi,inclusive:inclusive},lo)
 }
-ok(lhs)
+lhs
 }
 // Precedence climbing. Levels: or 1, and 2, not 3, comparison 4 (non-associative),
 // | 5, ^ 6, & 7, shifts 8, + - 9, * / % 10.
-fn binary(mut self,min:Int)->Res[ast.Expr,Str]{
+fn binary(mut self,min:Int)->ast.Expr{
 let lo=self.lo()
 var lhs=ast.expr(ast.ExprKind.Unit,lo,lo)
 if min<=3 and self.at("Not"){
 let _kw=self.bump()
-let e=self.binary(4)?
+let e=self.binary(4)
 lhs=self.mk(ast.ExprKind.Unary{op:ast.UnOp.Not,expr:e},lo)
 }else{
-lhs=self.unary()?
+lhs=self.unary()
 }
 while true{
 match binop(self.kind()){
@@ -804,14 +994,20 @@ let prec=found.1
 if prec<min{
 break
 }
-let _tok=self.bump()
-let rhs=self.binary(prec+1)?
+let op_span=self.bump()
+let rhs=self.binary(prec+1)
 lhs=ast.expr(ast.ExprKind.Binary{op:op,lhs:lhs,rhs:rhs},lhs.span.lo,rhs.span.hi)
 if prec==4{
 match binop(self.kind()){
 some(next)=>{
 if next.1==4{
-return err("comparison operators cannot be chained, at {self.lo()}")
+let sp_lo=self.lo()
+let sp_hi=self.hi()
+let from=if op_span.0<sp_lo{op_span.0}else{sp_lo}
+var d=diag.error("E0104",from,sp_hi,"comparison operators cannot be chained; combine with `and`")
+d.note("`a < b < c` must be written `a < b and b < c`")
+d.fix(sp_lo,sp_lo,"and {self.src.byte_slice(rhs.span.lo, rhs.span.hi)} ")
+self.diags.push(d)
 }
 }
 none=>{}
@@ -821,9 +1017,9 @@ none=>{}
 none=>break
 }
 }
-ok(lhs)
+lhs
 }
-fn unary(mut self)->Res[ast.Expr,Str]{
+fn unary(mut self)->ast.Expr{
 let lo=self.lo()
 var op=ast.UnOp.Neg
 if self.at("Minus"){
@@ -831,17 +1027,18 @@ op=ast.UnOp.Neg
 }else if self.at("Tilde"){
 op=ast.UnOp.BitNot
 }else if self.at("Bang"){
-return err("use `not` instead of `!` at {self.lo()}")
+self.diags.push(diag.fixed("E0106",lo,self.hi(),"use `not` instead of `!`",lo,self.hi(),"not "))
+op=ast.UnOp.Not
 }else{
 return self.postfix()
 }
 let _tok=self.bump()
-let e=self.unary()?
-ok(self.mk(ast.ExprKind.Unary{op:op,expr:e},lo))
+let e=self.unary()
+self.mk(ast.ExprKind.Unary{op:op,expr:e},lo)
 }
-fn postfix(mut self)->Res[ast.Expr,Str]{
+fn postfix(mut self)->ast.Expr{
 let lo=self.lo()
-var e=self.primary()?
+var e=self.primary()
 while true{
 let k=self.kind()
 if k=="LParen"{
@@ -850,20 +1047,20 @@ let saved=self.no_struct
 self.no_struct=false
 let args=self.call_args()
 self.no_struct=saved
-e=self.mk(ast.ExprKind.Call{callee:e,args:args?},lo)
+e=self.mk(ast.ExprKind.Call{callee:e,args:args},lo)
 }else if k=="LBracket"{
 let _open=self.bump()
 var args:List[ast.Expr]=[]
 let saved=self.no_struct
 self.no_struct=false
 while not self.at("RBracket")and not self.at("Eof"){
-args.push(self.expr()?)
+args.push(self.expr())
 if not self.eat("Comma"){
 break
 }
 }
 self.no_struct=saved
-self.expect("RBracket")?
+let _closed=self.expect("RBracket")
 e=self.mk(ast.ExprKind.Index{base:e,args:args},lo)
 }else if k=="Dot"{
 let _dot=self.bump()
@@ -872,13 +1069,28 @@ let index=self.toks[self.pos].text.int_or(0)
 let _int=self.bump()
 e=self.mk(ast.ExprKind.TupleField{base:e,index:index},lo)
 }else{
-let name=self.ident()?
-e=self.mk(ast.ExprKind.Field{base:e,name:name},lo)
+match self.ident(){
+ok(name)=>e=self.mk(ast.ExprKind.Field{base:e,name:name},lo)
+err(_)=>return e
+}
 }
 }else if k=="Question"{
 let _q=self.bump()
 e=self.mk(ast.ExprKind.Try(e),lo)
 }else if k=="LBrace"and not self.no_struct and is_type_path(e){
+var fields:List[ast.FieldInit]=[]
+match self.struct_lit_fields(){
+ok(fs)=>fields=fs
+err(_)=>{}
+}
+e=self.mk(ast.ExprKind.StructLit{ty:e,fields:fields},lo)
+}else{
+return e
+}
+}
+e
+}
+fn struct_lit_fields(mut self)->Res[List[ast.FieldInit],Str]{
 var fields:List[ast.FieldInit]=[]
 self.expect("LBrace")?
 while true{
@@ -886,54 +1098,57 @@ self.skip_nl()
 if self.at("RBrace")or self.at("Eof"){
 break
 }
+match self.field_init(){
+ok(f)=>fields.push(f)
+err(_)=>self.list_skip()
+}
+if not self.list_sep(){
+return err("")
+}
+}
+self.expect("RBrace")?
+ok(fields)
+}
+fn field_init(mut self)->Res[ast.FieldInit,Str]{
 let name=self.ident()?
 var value:Opt[ast.Expr]=none
 if self.eat("Colon"){
-value=some(self.expr()?)
+value=some(self.expr())
 }
-fields.push(ast.FieldInit{name:name,value:value})
-self.list_sep()?
+ok(ast.FieldInit{name:name,value:value})
 }
-self.expect("RBrace")?
-e=self.mk(ast.ExprKind.StructLit{ty:e,fields:fields},lo)
-}else{
-return ok(e)
-}
-}
-ok(e)
-}
-fn call_args(mut self)->Res[List[ast.Arg],Str]{
+fn call_args(mut self)->List[ast.Arg]{
 var args:List[ast.Arg]=[]
 while not self.at("RParen")and not self.at("Eof"){
 let mode=self.param_mode()
-let e=self.expr()?
+let e=self.expr()
 args.push(ast.Arg{mode:mode,expr:e})
 if not self.eat("Comma"){
 break
 }
 }
-self.expect("RParen")?
-ok(args)
+let _closed=self.expect("RParen")
+args
 }
-fn primary(mut self)->Res[ast.Expr,Str]{
+fn primary(mut self)->ast.Expr{
 let lo=self.lo()
 let tk=self.toks[self.pos]
 let k=tk.kind
 if k=="Int"{
 let _tok=self.bump()
-return ok(self.mk(ast.ExprKind.IntLit(tk.text),lo))
+return self.mk(ast.ExprKind.IntLit(tk.text),lo)
 }
 if k=="Float"{
 let _tok=self.bump()
-return ok(self.mk(ast.ExprKind.FloatLit(float_value(tk.text)),lo))
+return self.mk(ast.ExprKind.FloatLit(float_value(tk.text)),lo)
 }
 if k=="Char"{
 let _tok=self.bump()
-return ok(self.mk(ast.ExprKind.CharLit(tk.text.int_or(0)),lo))
+return self.mk(ast.ExprKind.CharLit(tk.text.int_or(0)),lo)
 }
 if k=="True"or k=="False"{
 let _tok=self.bump()
-return ok(self.mk(ast.ExprKind.BoolLit(k=="True"),lo))
+return self.mk(ast.ExprKind.BoolLit(k=="True"),lo)
 }
 if k=="Str"{
 let _tok=self.bump()
@@ -942,42 +1157,42 @@ for p in tk.pieces{
 if p.lit{
 parts.push(ast.StrPart.PartText(p.text))
 }else{
-parts.push(ast.StrPart.PartExpr(sub_expr(self.src,p.lo,p.hi)?))
+parts.push(ast.StrPart.PartExpr(self.sub_expr(p.lo,p.hi)))
 }
 }
-return ok(self.mk(ast.ExprKind.StrLit(parts),lo))
+return self.mk(ast.ExprKind.StrLit(parts),lo)
 }
 if k=="Ident"{
 let _tok=self.bump()
-return ok(self.mk(ast.ExprKind.Ident(tk.text),lo))
+return self.mk(ast.ExprKind.Ident(tk.text),lo)
 }
 if k=="SelfValue"{
 let _tok=self.bump()
-return ok(self.mk(ast.ExprKind.SelfValue,lo))
+return self.mk(ast.ExprKind.SelfValue,lo)
 }
 if k=="SelfType"{
 let _tok=self.bump()
-return ok(self.mk(ast.ExprKind.SelfType,lo))
+return self.mk(ast.ExprKind.SelfType,lo)
 }
 if k=="LParen"{
 let _open=self.bump()
 if self.eat("RParen"){
-return ok(self.mk(ast.ExprKind.Unit,lo))
+return self.mk(ast.ExprKind.Unit,lo)
 }
-let first=self.expr_s(true)?
+let first=self.expr_s(true)
 if self.at("Comma"){
 var items=[first]
 while self.eat("Comma"){
 if self.at("RParen"){
 break
 }
-items.push(self.expr_s(true)?)
+items.push(self.expr_s(true))
 }
-self.expect("RParen")?
-return ok(self.mk(ast.ExprKind.TupleLit(items),lo))
+let _closed=self.expect("RParen")
+return self.mk(ast.ExprKind.TupleLit(items),lo)
 }
-self.expect("RParen")?
-return ok(ast.expr(first.kind,lo,self.prev_hi()))
+let _closed=self.expect("RParen")
+return ast.expr(first.kind,lo,self.prev_hi())
 }
 if k=="LBracket"{
 let _open=self.bump()
@@ -985,18 +1200,20 @@ var items:List[ast.Expr]=[]
 let saved=self.no_struct
 self.no_struct=false
 while not self.at("RBracket")and not self.at("Eof"){
-items.push(self.expr()?)
+items.push(self.expr())
 if not self.eat("Comma"){
 break
 }
 }
 self.no_struct=saved
-self.expect("RBracket")?
-return ok(self.mk(ast.ExprKind.ListLit(items),lo))
+let _closed=self.expect("RBracket")
+return self.mk(ast.ExprKind.ListLit(items),lo)
 }
 if k=="LBrace"{
-let b=self.block()?
-return ok(self.mk(ast.ExprKind.BlockExpr(b),lo))
+return match self.block(){
+ok(b)=>self.mk(ast.ExprKind.BlockExpr(b),lo)
+err(_)=>self.err_expr()
+}
 }
 if k=="If"{
 return self.if_expr()
@@ -1006,82 +1223,128 @@ return self.match_expr()
 }
 if k=="For"{
 let _kw=self.bump()
-let pat=self.pat()?
-self.expect("In")?
-let iter=self.expr_s(false)?
-let body=self.block()?
-return ok(self.mk(ast.ExprKind.For{pat:pat,iter:iter,body:body},lo))
+return match self.for_rest(){
+ok(parts)=>self.mk(ast.ExprKind.For{pat:parts.0,iter:parts.1,body:parts.2},lo)
+err(_)=>self.err_expr()
+}
 }
 if k=="While"{
 let _kw=self.bump()
-let cond=self.expr_s(false)?
-let body=self.block()?
-return ok(self.mk(ast.ExprKind.While{cond:cond,body:body},lo))
+let cond=self.expr_s(false)
+return match self.block(){
+ok(body)=>self.mk(ast.ExprKind.While{cond:cond,body:body},lo)
+err(_)=>self.err_expr()
+}
 }
 if k=="Loop"{
 let _kw=self.bump()
-let b=self.block()?
-return ok(self.mk(ast.ExprKind.Loop(b),lo))
+return match self.block(){
+ok(b)=>self.mk(ast.ExprKind.Loop(b),lo)
+err(_)=>self.err_expr()
+}
 }
 if k=="Return"or k=="Break"{
 let _kw=self.bump()
 var val:Opt[ast.Expr]=none
 if self.starts_expr(){
-val=some(self.expr()?)
+val=some(self.expr())
 }
 if k=="Return"{
-return ok(self.mk(ast.ExprKind.Return(val),lo))
+return self.mk(ast.ExprKind.Return(val),lo)
 }
-return ok(self.mk(ast.ExprKind.Break(val),lo))
+return self.mk(ast.ExprKind.Break(val),lo)
 }
 if k=="Continue"{
 let _kw=self.bump()
-return ok(self.mk(ast.ExprKind.Continue,lo))
+return self.mk(ast.ExprKind.Continue,lo)
 }
 if k=="Pipe"{
 return self.closure()
 }
 if k=="Comptime"{
 let _kw=self.bump()
-let e=self.expr()?
-return ok(self.mk(ast.ExprKind.Comptime(e),lo))
+let e=self.expr()
+return self.mk(ast.ExprKind.Comptime(e),lo)
 }
 if k=="Unsafe"{
 let _kw=self.bump()
-let b=self.block()?
-return ok(self.mk(ast.ExprKind.Unsafe(b),lo))
+return match self.block(){
+ok(b)=>self.mk(ast.ExprKind.Unsafe(b),lo)
+err(_)=>self.err_expr()
+}
 }
 if k=="With"{
 let _kw=self.bump()
+return match self.with_rest(){
+ok(parts)=>self.mk(ast.ExprKind.With{name:parts.0,value:parts.1,body:parts.2},lo)
+err(_)=>self.err_expr()
+}
+}
+let found=self.describe()
+self.error_here("E0100","expected an expression, found {found}")
+self.err_expr()
+}
+fn for_rest(mut self)->Res[(ast.Pat,ast.Expr,ast.Block),Str]{
+let pat=self.pat()?
+self.expect("In")?
+let iter=self.expr_s(false)
+let body=self.block()?
+ok((pat,iter,body))
+}
+fn with_rest(mut self)->Res[(ast.Ident,ast.Expr,ast.Block),Str]{
 let name=self.ident()?
 self.expect("Eq")?
-let value=self.expr_s(false)?
+let value=self.expr_s(false)
 let body=self.block()?
-return ok(self.mk(ast.ExprKind.With{name:name,value:value,body:body},lo))
+ok((name,value,body))
 }
-err("expected an expression at {self.lo()}, found {k}")
-}
-fn if_expr(mut self)->Res[ast.Expr,Str]{
+fn if_expr(mut self)->ast.Expr{
 let lo=self.bump().0
-let cond=self.expr_s(false)?
-let then=self.block()?
+let cond=self.expr_s(false)
+let then=match self.block(){
+ok(b)=>b
+err(_)=>return self.err_expr()
+}
 var else_:Opt[ast.Expr]=none
 if self.at_after_nl("Else"){
 self.skip_nl()
 let _kw=self.bump()
 if self.at("If"){
-else_=some(self.if_expr()?)
+else_=some(self.if_expr())
 }else{
 let elo=self.lo()
-let b=self.block()?
-else_=some(self.mk(ast.ExprKind.BlockExpr(b),elo))
+match self.block(){
+ok(b)=>else_=some(self.mk(ast.ExprKind.BlockExpr(b),elo))
+err(_)=>{}
 }
 }
-ok(self.mk(ast.ExprKind.If{cond:cond,then:then,else_:else_},lo))
 }
-fn match_expr(mut self)->Res[ast.Expr,Str]{
-let lo=self.bump().0
-let scrutinee=self.expr_s(false)?
+self.mk(ast.ExprKind.If{cond:cond,then:then,else_:else_},lo)
+}
+fn match_arm(mut self)->Res[ast.Arm,Str]{
+let alo=self.lo()
+let pat=self.pat()?
+var guard:Opt[ast.Expr]=none
+if self.eat("If"){
+guard=some(self.expr())
+}
+self.expect("FatArrow")?
+let blo=self.lo()
+var body=self.expr()
+// An assignment arm, `Deposit(n) => balance += n`, is a block holding it.
+match assign_op(self.kind()){
+some(op)=>{
+let _eq=self.bump()
+let value=self.expr()
+let hi=self.prev_hi()
+let stmt=ast.stmt(ast.StmtKind.Assign{op:op,place:body,value:value},blo,hi)
+body=ast.expr(ast.ExprKind.BlockExpr(ast.block([stmt],blo,hi)),blo,hi)
+}
+none=>{}
+}
+ok(ast.Arm{pat:pat,guard:guard,body:body,span:ast.span(alo,self.prev_hi())})
+}
+fn match_arms(mut self)->Res[List[ast.Arm],Str]{
 var arms:List[ast.Arm]=[]
 self.expect("LBrace")?
 while true{
@@ -1089,34 +1352,28 @@ self.skip_nl()
 if self.at("RBrace")or self.at("Eof"){
 break
 }
-let alo=self.lo()
-let pat=self.pat()?
-var guard:Opt[ast.Expr]=none
-if self.eat("If"){
-guard=some(self.expr()?)
+match self.match_arm(){
+ok(a)=>arms.push(a)
+err(_)=>self.list_skip()
 }
-self.expect("FatArrow")?
-let blo=self.lo()
-var body=self.expr()?
-// An assignment arm, `Deposit(n) => balance += n`, is a block holding it.
-match assign_op(self.kind()){
-some(op)=>{
-let _eq=self.bump()
-let value=self.expr()?
-let hi=self.prev_hi()
-let stmt=ast.stmt(ast.StmtKind.Assign{op:op,place:body,value:value},blo,hi)
-body=ast.expr(ast.ExprKind.BlockExpr(ast.block([stmt],blo,hi)),blo,hi)
+if not self.list_sep(){
+return err("")
 }
-none=>{}
-}
-arms.push(ast.Arm{pat:pat,guard:guard,body:body,span:ast.span(alo,self.prev_hi())})
-self.list_sep()?
 }
 self.expect("RBrace")?
-ok(self.mk(ast.ExprKind.Match{scrutinee:scrutinee,arms:arms},lo))
+ok(arms)
 }
-fn closure(mut self)->Res[ast.Expr,Str]{
+fn match_expr(mut self)->ast.Expr{
 let lo=self.bump().0
+let scrutinee=self.expr_s(false)
+var arms:List[ast.Arm]=[]
+match self.match_arms(){
+ok(a)=>arms=a
+err(_)=>self.recover_line()
+}
+self.mk(ast.ExprKind.Match{scrutinee:scrutinee,arms:arms},lo)
+}
+fn closure_rest(mut self)->Res[(List[ast.ClosureParam],Opt[ast.Type],ast.Expr),Str]{
 var params:List[ast.ClosureParam]=[]
 while not self.at("Pipe"){
 let name=self.ident()?
@@ -1134,12 +1391,20 @@ var ret:Opt[ast.Type]=none
 if self.eat("Arrow"){
 let ty=self.ty()?
 if not self.at("LBrace"){
-return err("a closure with a return type needs a block body at {self.lo()}")
+self.error_here("E0112","closure with a return type needs a block body `\{ ... \}`")
+return err("")
 }
 ret=some(ty)
 }
-let body=self.expr()?
-ok(self.mk(ast.ExprKind.Closure{params:params,ret:ret,body:body},lo))
+let body=self.expr()
+ok((params,ret,body))
+}
+fn closure(mut self)->ast.Expr{
+let lo=self.bump().0
+match self.closure_rest(){
+ok(parts)=>self.mk(ast.ExprKind.Closure{params:parts.0,ret:parts.1,body:parts.2},lo)
+err(_)=>self.err_expr()
+}
 }
 // ------------------------------------------------------------ patterns
 fn pat(mut self)->Res[ast.Pat,Str]{
@@ -1154,6 +1419,46 @@ alts.push(self.pat_single()?)
 }
 ok(ast.pat(ast.PatKind.Or(alts),lo,self.prev_hi()))
 }
+// A field of a struct pattern, or `..`.
+fn pat_field(mut self)->Res[(Opt[(ast.Ident,Opt[ast.Pat])],Bool),Str]{
+if self.eat("DotDot"){
+return ok((none,true))
+}
+let name=self.ident()?
+var sub:Opt[ast.Pat]=none
+if self.eat("Colon"){
+sub=some(self.pat()?)
+}
+ok((some((name,sub)),false))
+}
+fn pat_fields(mut self)->Res[(List[(ast.Ident,Opt[ast.Pat])],Bool),Str]{
+var fields:List[(ast.Ident,Opt[ast.Pat])]=[]
+var rest=false
+self.expect("LBrace")?
+while true{
+self.skip_nl()
+if self.at("RBrace")or self.at("Eof"){
+break
+}
+match self.pat_field(){
+ok(f)=>{
+match f.0{
+some(x)=>fields.push(x)
+none=>{}
+}
+if f.1{
+rest=true
+}
+}
+err(_)=>self.list_skip()
+}
+if not self.list_sep(){
+return err("")
+}
+}
+self.expect("RBrace")?
+ok((fields,rest))
+}
 fn pat_single(mut self)->Res[ast.Pat,Str]{
 let lo=self.lo()
 let tk=self.toks[self.pos]
@@ -1162,11 +1467,11 @@ var kind=ast.PatKind.Wild
 if k=="Ident"and tk.text=="_"{
 let _tok=self.bump()
 }else if k=="Int"or k=="Float"or k=="Str"or k=="Char"or k=="True"or k=="False"or k=="Minus"{
-let e=self.unary()?
+let e=self.unary()
 if self.at("DotDot")or self.at("DotDotEq"){
 let inclusive=self.at("DotDotEq")
 let _op=self.bump()
-let hi=self.unary()?
+let hi=self.unary()
 kind=ast.PatKind.Range{lo:e,hi:hi,inclusive:inclusive}
 }else{
 kind=ast.PatKind.Lit(e)
@@ -1205,50 +1510,47 @@ break
 self.expect("RParen")?
 kind=ast.PatKind.Variant{path:path,args:args}
 }else if self.at("LBrace")and is_upper(last){
-var fields:List[(ast.Ident,Opt[ast.Pat])]=[]
-var rest=false
-self.expect("LBrace")?
-while true{
-self.skip_nl()
-if self.at("RBrace")or self.at("Eof"){
-break
-}
-if self.eat("DotDot"){
-rest=true
-}else{
-let name=self.ident()?
-var sub:Opt[ast.Pat]=none
-if self.eat("Colon"){
-sub=some(self.pat()?)
-}
-fields.push((name,sub))
-}
-self.list_sep()?
-}
-self.expect("RBrace")?
-kind=ast.PatKind.Struct{path:path,fields:fields,rest:rest}
+let parts=self.pat_fields()?
+kind=ast.PatKind.Struct{path:path,fields:parts.0,rest:parts.1}
 }else if path.len()==1 and not is_upper(path[0].name)and path[0].name!="none"{
 kind=ast.PatKind.Bind(path[0])
 }else{
 kind=ast.PatKind.Path(path)
 }
 }else{
-return err("expected a pattern at {self.lo()}, found {k}")
+let found=self.describe()
+self.error_here("E0109","expected a pattern, found {found}")
+return err("")
 }
 ok(ast.pat(kind,lo,self.prev_hi()))
 }
 }
+/// Lex and parse the part `lo..hi` of a text that holds several files; spans are offsets into the text.
+/// The diagnostics found so far are `prior`; the result is the tree and all diagnostics.
+pub fn parse_with(src:Str,lo:Int,hi:Int,prior:List[diag.Diag])->(ast.Module,List[diag.Diag]){
+let lexed=lexer.lex_range(src,lo,hi)
+var diags=prior
+for d in lexed.diags{
+diags.push(d)
+}
+var p=Parser{toks:lexed.toks,pos:0,no_struct:false,src:src,diags:diags}
+let m=p.module()
+(m,p.diags)
+}
+fn parsed(src:Str,lo:Int,hi:Int)->Res[ast.Module,Str]{
+let r=parse_with(src,lo,hi,[])
+if diag.has_errors(r.1){
+return err("syntax errors")
+}
+ok(r.0)
+}
 /// Parse a whole file into its syntax tree.
 pub fn parse_module(src:Str)->Res[ast.Module,Str]{
-let lexed=lexer.lex_range(src,0,src.byte_len())
-var p=Parser{toks:lexed.toks,pos:0,no_struct:false,has_main:false,src:src}
-p.module()
+parsed(src,0,src.byte_len())
 }
 /// Parse the part `lo..hi` of a text that holds several files; spans are offsets into the text.
 pub fn parse_range(src:Str,lo:Int,hi:Int)->Res[ast.Module,Str]{
-let lexed=lexer.lex_range(src,lo,hi)
-var p=Parser{toks:lexed.toks,pos:0,no_struct:false,has_main:false,src:src}
-p.module()
+parsed(src,lo,hi)
 }
 /// Parse a whole file: the `Debug` text of its module.
 pub fn parse(src:Str)->Res[Str,Str]{

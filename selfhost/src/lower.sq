@@ -4,6 +4,9 @@
 // taking their captures first; `mut` parameters are copied in and out; contracts become traps.
 use pkg.ast
 use pkg.ctfe
+use pkg.diag
+use pkg.effects
+use pkg.ownership
 use pkg.lexer
 use pkg.parser
 use pkg.rc
@@ -3202,14 +3205,50 @@ ok((p.0,p.1,p.2))
 }
 /// `program_main` and the library of each foreign function.
 pub fn program_libs(src:Str,stddir:Str,with_rc:Bool,with_comptime:Bool)->Res[(List[sir.Func],tyctx.Cx,Opt[Int],Map[Str,Str],Bool),Str]!fs{
-if not lexer.lex_range(src,0,src.byte_len()).diags.is_empty(){
-return err("syntax errors")
+match program_diag(src,stddir,with_rc,with_comptime){
+ok(p)=>ok(p.0)
+err(ds)=>err(heads(ds))
 }
-let user=parser.parse_module(src)?
-program_items(user.items,src,stddir,with_rc,with_comptime)
+}
+/// The first line of each error, as the Rust compiler prints it (`error[CODE]: message`).
+pub fn heads(ds:List[diag.Diag])->Str{
+var lines:List[Str]=[]
+for d in ds{
+if not d.warning{
+lines.push("error[{d.code}]: {d.msg}")
+}
+}
+lines.join("\n")
+}
+/// A program lowered and ready for code generation: functions, type context, index of `main`, library of each
+/// foreign function and whether it uses `comptime`; with the warnings found on the way.
+pub type Lowered=(List[sir.Func],tyctx.Cx,Opt[Int],Map[Str,Str],Bool)
+/// `program_items` for the single file `src`: syntax errors and the findings of the checks are reported as
+/// diagnostics, together with the warnings.
+pub fn program_diag(src:Str,stddir:Str,with_rc:Bool,with_comptime:Bool)->Res[(Lowered,List[diag.Diag]),List[diag.Diag]]!fs{
+let parsed=parser.parse_with(src,0,src.byte_len(),[])
+if diag.has_syntax_errors(parsed.1){
+return err(diag.sorted(parsed.1))
+}
+program_items_diag(parsed.0.items,src,stddir,with_rc,with_comptime,parsed.1)
 }
 /// The program made of `user` items (a file's, or a package's modules joined), parsed from `src`.
-pub fn program_items(user:List[ast.Item],src:Str,stddir:Str,with_rc:Bool,with_comptime:Bool)->Res[(List[sir.Func],tyctx.Cx,Opt[Int],Map[Str,Str],Bool),Str]!fs{
+pub fn program_items(user:List[ast.Item],src:Str,stddir:Str,with_rc:Bool,with_comptime:Bool)->Res[Lowered,Str]!fs{
+match program_items_diag(user,src,stddir,with_rc,with_comptime,[]){
+ok(p)=>ok(p.0)
+err(ds)=>err(heads(ds))
+}
+}
+/// A program after the checks: the type checker's state, all items (the library after the file's own) and
+/// the findings for the file itself, in the order the passes found them.
+pub struct Checked{
+pub ck:typeck.Ck
+pub items:List[ast.Item]
+pub found:List[diag.Diag]
+}
+/// Run the checks on the program made of `user` items. `prior` are the diagnostics found while parsing. The
+/// error case is a failure to read the library.
+pub fn check_items(user:List[ast.Item],src:Str,stddir:Str,prior:List[diag.Diag])->Res[Checked,Str]!fs{
 let items=stdlink.link(user,src,stddir)?
 let prelude_text=tyctx.read_prelude(stddir)?
 let prelude=parser.parse_module(prelude_text)?
@@ -3218,19 +3257,56 @@ let cx=tyctx.collect(prelude.items,items)
 var ck=typeck.new_ck(cx,r)
 ck.run(items.len())
 ck.finish()
-var lw=new_lw(ck)
+// The findings of the passes, for the file itself (the library is trusted).
+var all:List[diag.Diag]=prior
+for f in r.findings{
+all.push(f)
+}
+for f in ck.cx.findings{
+all.push(f)
+}
+for f in effects.check(ck,user.len()){
+all.push(f)
+}
+for f in ownership.check(ck,user.len()){
+all.push(f)
+}
+var mine:List[diag.Diag]=[]
+for f in all{
+if f.lo<src.byte_len(){
+mine.push(f)
+}
+}
+ok(Checked{ck:ck,items:items,found:mine})
+}
+/// Check the program made of `user` items and lower it. `prior` are the diagnostics found while parsing.
+pub fn program_items_diag(user:List[ast.Item],src:Str,stddir:Str,with_rc:Bool,with_comptime:Bool,prior:List[diag.Diag])->Res[(Lowered,List[diag.Diag]),List[diag.Diag]]!fs{
+let c=match check_items(user,src,stddir,prior){
+ok(x)=>x
+err(msg)=>return err([diag.error("E0209",0,0,msg)])
+}
+var mine=c.found
+if diag.has_errors(mine){
+return err(diag.sorted(mine))
+}
+var lw=new_lw(c.ck)
 lw.lower_program()
 var funcs=lw.funcs
 if with_comptime{
 match ctfe.evaluate(funcs,lw.ck.cx,lw.comptimes){
 ok(done)=>funcs=done
-err(errors)=>return err(errors.join("\n"))
+err(more)=>{
+for d in more{
+mine.push(d)
+}
+return err(diag.sorted(mine))
+}
 }
 }
 if with_rc{
 funcs=rc.insert(funcs,lw.ck.cx)
 }
-ok((funcs,lw.ck.cx,lw.main,extern_libs(items),not lw.comptimes.is_empty()))
+ok(((funcs,lw.ck.cx,lw.main,extern_libs(c.items),not lw.comptimes.is_empty()),diag.sorted(mine)))
 }
 /// The program as lowering leaves it, for a file, in the format of `siq sir --lowered`.
 pub fn dump(src:Str,stddir:Str,with_rc:Bool,with_comptime:Bool)->Res[Str,Str]!fs{

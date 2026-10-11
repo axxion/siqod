@@ -183,14 +183,14 @@ fn edit_distance(a: &str, b: &str) -> usize {
     d[n][m]
 }
 
-/// Closest candidate within a length-relative edit distance.
+/// Closest candidate within a length-relative edit distance; the alphabetically first of equally close ones.
 pub fn suggest<'a>(name: &str, candidates: impl Iterator<Item = &'a str>) -> Option<&'a str> {
     let limit = (name.len() / 3).max(1);
     candidates
         .filter(|c| *c != name)
         .map(|c| (edit_distance(name, c), c))
         .filter(|(d, _)| *d <= limit)
-        .min_by_key(|(d, _)| *d)
+        .min_by_key(|(d, c)| (*d, *c))
         .map(|(_, c)| c)
 }
 

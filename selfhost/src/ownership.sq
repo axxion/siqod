@@ -3,6 +3,7 @@
 // local with `own`, which moves it.
 use std.fs
 use pkg.ast
+use pkg.diag
 use pkg.lexer
 use pkg.parser
 use pkg.resolver
@@ -32,7 +33,7 @@ self_mutable:Bool
 reported:List[Int]
 // Parameters taken by borrow or `mut`: they belong to the caller and cannot be moved.
 borrowed:List[Int]
-found:List[(Str,Int,Int)]
+found:List[diag.Diag]
 }
 fn extend(base:Map[Int,ast.Span],more:Map[Int,ast.Span])->Map[Int,ast.Span]{
 var out=base
@@ -76,8 +77,8 @@ return false
 true
 }
 impl Checker{
-fn err(mut self,code:Str,span:ast.Span){
-self.found.push((code,span.lo,span.hi))
+fn err(mut self,code:Str,span:ast.Span,msg:Str){
+self.found.push(diag.error(code,span.lo,span.hi,msg))
 }
 fn local(self,lo:Int)->Opt[Int]{
 match self.uses.get(lo){
@@ -160,12 +161,17 @@ _=>none
 fn use_local(mut self,l:Int,span:ast.Span){
 if self.moved.contains(l)and not self.reported.contains(l){
 self.reported.push(l)
-self.err("E0450",span)
+let at=self.moved.get(l).unwrap_or(span)
+var d=diag.error("E0450",span.lo,span.hi,"`{self.rlocals[l].name}` is used after it was moved")
+d.fix(at.hi,at.hi,".clone()")
+d.note("`own` hands the value over; pass a copy with `own x.clone()` to keep using it")
+self.found.push(d)
 }
 }
 fn mov(mut self,arg:ast.Expr){
+var n=""
 match arg.kind{
-Ident(_)=>{}
+Ident(x)=>n=x
 _=>return
 }
 let l=match self.local(arg.span.lo){
@@ -173,11 +179,13 @@ some(x)=>x
 none=>return
 }
 if not self.closure_outer.is_empty()and self.closure_outer[self.closure_outer.len()-1].contains(l){
-self.err("E0454",arg.span)
+self.found.push(diag.fixed("E0454",arg.span.lo,arg.span.hi,"`{n}` is captured by this closure and cannot be moved out of it",arg.span.hi,arg.span.hi,".clone()"))
 return
 }
 if self.borrowed.contains(l){
-self.err("E0453",arg.span)
+var d=diag.fixed("E0453",arg.span.lo,arg.span.hi,"`{n}` is borrowed from the caller and cannot be moved",arg.span.hi,arg.span.hi,".clone()")
+d.note("move a copy, or take the parameter as `own {n}: T`")
+self.found.push(d)
 return
 }
 let _p=self.moved.insert(l,arg.span)
@@ -456,10 +464,18 @@ if a.mode==ast.ParamMode.Mut{
 match self.place(a.expr){
 some(p)=>{
 if not self.mutable(p){
-self.err("E0451",a.expr.span)
+var root=p.name
+match p.name.find("."){
+some(dot)=>root=p.name.byte_slice(0,dot)
+none=>{}
+}
+let note=if root=="self"{"take `mut self` in this method"}else{"declare it with `var {root} = ...`"}
+var d=diag.error("E0451",a.expr.span.lo,a.expr.span.hi,"`{p.name}` is passed as `mut` but is immutable")
+d.note(note)
+self.found.push(d)
 }
 }
-none=>self.err("E0451",a.expr.span)
+none=>self.err("E0451",a.expr.span,"a `mut` argument must be a variable or one of its fields; a temporary would be discarded")
 }
 }
 }
@@ -490,7 +506,12 @@ let bm=places[j].1
 let exclusive=am!=ast.ParamMode.Borrow or bm!=ast.ParamMode.Borrow
 if exclusive and overlaps(a,b){
 let other=if am!=ast.ParamMode.Borrow{b}else{a}
-self.err("E0452",other.span)
+let strong=if am!=ast.ParamMode.Borrow{a}else{b}
+let mode=if am!=ast.ParamMode.Borrow{am}else{bm}
+let kw=if mode==ast.ParamMode.Mut{"mut"}else{"own"}
+var d=diag.error("E0452",other.span.lo,other.span.hi,"`{other.name}` is also passed as `{kw} {strong.name}` in the same call")
+d.note("a value lent as `mut` or moved with `own` cannot be accessed any other way during the call; pass a copy with `.clone()`")
+self.found.push(d)
 done=true
 }
 }
@@ -539,7 +560,7 @@ self.block(b)
 }
 }
 /// The findings of ownership checking over the first `nuser` items of the program.
-pub fn check(ck:typeck.Ck,nuser:Int)->List[(Str,Int,Int)]{
+pub fn check(ck:typeck.Ck,nuser:Int)->List[diag.Diag]{
 var c=Checker{uses:ck.uses,rlocals:ck.rlocals,etypes:ck.expr_types,self_modes:ck.self_modes,moved:Map.new(),closure_outer:[],declared:[],self_mutable:false,reported:[],borrowed:[],found:[]}
 for i in 0..nuser{
 match ck.cx.items[i].kind{
@@ -587,8 +608,8 @@ ck.finish()
 let limit=src.byte_len()
 var out:List[Str]=[]
 for f in check(ck,user.items.len()){
-if f.1<limit{
-out.push("X {f.0} {f.1} {f.2}")
+if f.lo<limit{
+out.push("X {f.code} {f.lo} {f.hi}")
 }
 }
 out.push("")

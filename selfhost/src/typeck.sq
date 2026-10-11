@@ -1,9 +1,9 @@
 // Type inference, written in Siqod: `compiler/src/typeck.rs` over the typed tree. Unification
 // without let-generalisation, expected types pushed into expressions, literal variables that
-// default to `Int` and `Float`. Functions that use a construct not ported yet are dropped
-// whole (`bail`): the dump names the functions it checked, and only those are compared.
+// default to `Int` and `Float`. Every finding carries the message, notes and fixes of the Rust checker.
 use std.fs
 use pkg.ast
+use pkg.diag
 use pkg.consteval
 use pkg.exhaust
 use pkg.lexer
@@ -31,7 +31,7 @@ PDiscarded(types.Ty,ast.Span,types.Ty)
 // A `match`: the scrutinee type and its arms.
 PMatch(types.Ty,List[MArm])
 // A `let` or `for` pattern, which must match every value.
-PIrrefutable(types.Ty,ast.Pat)
+PIrrefutable(types.Ty,ast.Pat,Str)
 }
 pub struct MArm{
 pub pat:ast.Pat
@@ -283,7 +283,34 @@ _=>t
 }
 }
 fn show(self,t:types.Ty)->Str{
-self.cx.show(self.zonk(t))
+let s=self.cx.show(self.zonk(t))
+if not s.contains("?"){
+return s
+}
+// Unresolved inference variables: `\{integer\}`, `\{float\}` or `_`.
+var out:List[Str]=[]
+let n=s.byte_len()
+var from=0
+var i=0
+while i<n{
+if s.byte_at(i)==63 and i+1<n and s.byte_at(i+1)>=48 and s.byte_at(i+1)<=57{
+out.push(s.byte_slice(from,i))
+var num=0
+var j=i+1
+while j<n and s.byte_at(j)>=48 and s.byte_at(j)<=57{
+num=num*10+s.byte_at(j)-48
+j+=1
+}
+let kind=if num<self.kinds.len(){self.kinds[num]}else{0}
+out.push(if kind==1{"\{integer\}"}else if kind==2{"\{float\}"}else{"_"})
+i=j
+from=j
+}else{
+i+=1
+}
+}
+out.push(s.byte_slice(from,n))
+Str.join_all(out)
 }
 fn occurs_any(self,v:Int,ts:List[types.Ty])->Bool{
 for t in ts{
@@ -406,18 +433,70 @@ _=>false
 _=>false
 }
 }
-fn err(mut self,code:Str,lo:Int,hi:Int){
-self.cx.err(code,lo,hi)
+fn err(mut self,code:Str,lo:Int,hi:Int,msg:Str){
+if code.starts_with("W"){
+self.cx.findings.push(diag.warning(code,lo,hi,msg))
+}else{
+self.cx.err(code,lo,hi,msg)
+}
+}
+// An error at `span` with a spelling suggestion (or nothing) as a guessed fix.
+fn err_suggest(mut self,code:Str,span:ast.Span,msg:Str,name:Str,cands:List[Str]){
+var d=diag.error(code,span.lo,span.hi,msg)
+match resolver.suggest(name,cands){
+some(sg)=>d.guess_fix(span.lo,span.hi,sg)
+none=>{}
+}
+self.cx.findings.push(d)
 }
 // Unify `found` (type of `e`) with `expected`, reporting a mismatch at `e`.
 fn expect(mut self,e:ast.Expr,expected:types.Ty,found:types.Ty){
 if not self.unify(expected,found){
-self.err("E0400",e.span.lo,e.span.hi)
+let es=self.show(expected)
+let fsh=self.show(found)
+var d=diag.error("E0400",e.span.lo,e.span.hi,"mismatched types: expected `{es}`, found `{fsh}`")
+let exp=self.shallow(expected)
+let exp_float=match exp{
+TFloat(_)=>true
+_=>false
+}
+let exp_int=match exp{
+TInt(_)=>true
+_=>false
+}
+let lit_int=match e.kind{
+IntLit(_)=>true
+_=>false
+}
+if lit_int and exp_float{
+d.fix(e.span.hi,e.span.hi,".0")
+d.note("integer literals do not convert to floats implicitly")
+}else if exp_float or exp_int{
+let numeric=match self.shallow(found){
+TInt(_)=>true
+TFloat(_)=>true
+_=>false
+}
+if numeric{
+d.note("numeric types never convert implicitly; use `.to[{es}]()`")
+}
+}else if es.starts_with("Opt[")and not fsh.starts_with("Opt[")and fsh!="_"{
+d.fix(e.span.lo,e.span.lo,"some(")
+d.fix(e.span.hi,e.span.hi,")")
+d.note("wrap the value: `some(...)`")
+}else if es.starts_with("Res[")and not fsh.starts_with("Res[")and fsh!="_"{
+d.fix(e.span.lo,e.span.lo,"ok(")
+d.fix(e.span.hi,e.span.hi,")")
+d.note("wrap the value: `ok(...)` (or `err(...)` for a failure)")
+}
+self.cx.findings.push(d)
 }
 }
 fn mismatch(mut self,span:ast.Span,expected:types.Ty,found:types.Ty){
 if not self.unify(expected,found){
-self.err("E0400",span.lo,span.hi)
+let es=self.show(expected)
+let fsh=self.show(found)
+self.err("E0400",span.lo,span.hi,"mismatched types: expected `{es}`, found `{fsh}`")
 }
 }
 fn record(mut self,e:ast.Expr,t:types.Ty)->types.Ty{
@@ -568,7 +647,10 @@ match expected{
 some(exp)=>{
 if not self.unify(exp,ty){
 let end=if b.span.hi>0{b.span.hi-1}else{0}
-self.err("E0400",end,end)
+let es=self.show(exp)
+var d=diag.error("E0400",end,end,"this block must evaluate to `{es}`, but it ends without a value")
+d.note("the last line of a block is its value; end it with an expression of that type")
+self.cx.findings.push(d)
 }
 }
 none=>{}
@@ -606,7 +688,7 @@ Wild=>true
 _=>false
 }
 if not simple{
-self.pending.push(Pending.PIrrefutable(t,pat))
+self.pending.push(Pending.PIrrefutable(t,pat,"`let`"))
 }
 }
 Var{name,ty,init}=>{
@@ -627,7 +709,8 @@ Set=>true
 _=>false
 }
 if not plain and not self.is_numeric(pt){
-self.err("E0401",place.span.lo,place.span.hi)
+let sh=self.show(pt)
+self.err("E0401",place.span.lo,place.span.hi,"compound assignment needs a numeric type, found `{sh}`")
 }
 }
 Defer(e)=>{
@@ -658,24 +741,27 @@ _=>break
 }
 }
 match root.kind{
-Ident(_)=>{
+Ident(n)=>{
 match self.uses.get(root.span.lo){
 some(Local(l))=>{
 if not self.rlocals[l].mutable{
-self.err("E0408",place.span.lo,place.span.hi)
+var d=diag.error("E0408",place.span.lo,place.span.hi,"cannot assign to `{n}`: it is immutable")
+d.note("declare it with `var {n} = ...` (or take it as `mut {n}: T` if it is a parameter)")
+d.note("declared at offset {self.rlocals[l].lo}")
+self.cx.findings.push(d)
 }
 }
-some(_)=>self.err("E0408",place.span.lo,place.span.hi)
+some(_)=>self.err("E0408",place.span.lo,place.span.hi,"cannot assign to `{n}`: only local variables can be assigned")
 none=>{}
 }
 }
 SelfValue=>{
 if self.fcx.is_empty()or not self.fcx[self.cur()].self_mutable{
-self.err("E0408",place.span.lo,place.span.hi)
+self.err("E0408",place.span.lo,place.span.hi,"cannot assign through `self`: the method takes `self` immutably; use `mut self`")
 }
 }
 Error=>{}
-_=>self.err("E0408",place.span.lo,place.span.hi)
+_=>self.err("E0408",place.span.lo,place.span.hi,"this expression cannot be assigned to")
 }
 }
 }
@@ -733,7 +819,8 @@ TError=>true
 _=>false
 }
 if not good{
-self.err("E0412",p.span.lo,p.span.hi)
+let sh=self.show(expected)
+self.err("E0412",p.span.lo,p.span.hi,"range patterns need an integer or `Char`, found `{sh}`")
 }
 }
 Tuple(ps)=>{
@@ -752,7 +839,14 @@ some(pv)=>{
 match self.cx.adts[pv.id].kind{
 EnumKind(vs)=>{
 if not vs[pv.v].fields.is_empty(){
-self.err("E0413",p.span.lo,p.span.hi)
+let vn=vs[pv.v].name
+var blanks:List[Str]=[]
+for _f in vs[pv.v].fields{
+blanks.push("_")
+}
+let fixed=if vs[pv.v].named{"{vn} \{ .. \}"}else{"{vn}({blanks.join(", ")})"}
+let last=path[path.len()-1].span
+self.cx.findings.push(diag.fixed("E0413",p.span.lo,p.span.hi,"variant `{vn}` has fields; match them",last.lo,last.hi,fixed))
 }
 }
 StructKind(_)=>{}
@@ -773,9 +867,9 @@ match self.cx.adts[pv.id].kind{
 EnumKind(vs)=>{
 let fields=vs[pv.v].fields
 if vs[pv.v].named{
-self.err("E0413",p.span.lo,p.span.hi)
+self.err("E0413",p.span.lo,p.span.hi,"variant `{vs[pv.v].name}` has named fields; use `{vs[pv.v].name} \{ field, .. \}`")
 }else if fields.len()!=args.len(){
-self.err("E0413",p.span.lo,p.span.hi)
+self.err("E0413",p.span.lo,p.span.hi,"variant `{vs[pv.v].name}` has {fields.len()} field{if fields.len()==1{""}else{"s"}}, but the pattern has {args.len()}")
 }
 for i in 0..args.len(){
 if i<fields.len(){
@@ -803,6 +897,7 @@ let last=path[path.len()-1]
 var defs:List[types.FieldDef]=[]
 var map:Map[Str,types.Ty]=Map.new()
 var found=false
+var owner=last.name
 // Plain struct pattern (`Point { x, y }`) or struct variant (`Rect { w, h }`).
 if path.len()==1 and self.cx.adt_by_name.contains(last.name){
 let id=self.cx.adt_by_name.get(last.name).unwrap_or(0)
@@ -824,6 +919,7 @@ match self.cx.adts[pv.id].kind{
 EnumKind(vs)=>{
 defs=vs[pv.v].fields
 map=pv.map
+owner=vs[pv.v].name
 }
 StructKind(_)=>return
 }
@@ -844,7 +940,7 @@ let n=f.0
 var ft=types.Ty.TError
 match field_named(defs,n.name){
 some(d)=>ft=subst_map(d.ty,map)
-none=>self.err("E0403",n.span.lo,n.span.hi)
+none=>self.err_suggest("E0403",n.span,"`{owner}` has no field `{n.name}`",n.name,defs.map(|x|x.name))
 }
 match f.1{
 some(s)=>self.check_pat(s,ft)
@@ -852,14 +948,15 @@ none=>self.set_local(n,ft)
 }
 }
 if not rest{
-var missing=false
+var missing:List[Str]=[]
 for d in defs{
 if not fields.any(|f|f.0.name==d.name){
-missing=true
+missing.push("`{d.name}`")
 }
 }
-if missing{
-self.err("E0402",p.span.lo,p.span.hi)
+if not missing.is_empty(){
+let close=p.span.hi-1
+self.cx.findings.push(diag.fixed("E0402",p.span.lo,p.span.hi,"pattern does not mention field{if missing.len()==1{""}else{"s"}} {missing.join(", ")}",close,close,", .. "))
 }
 }
 }
@@ -888,7 +985,7 @@ _=>{}
 adt=self.cx.adt_by_name.get(ename)
 }
 if adt.is_none(){
-self.err("E0409",span.lo,span.hi)
+self.err("E0409",span.lo,span.hi,"`{path[path.len()-2].name}` is not an enum")
 return none
 }
 }else{
@@ -917,7 +1014,7 @@ let id=match adt{
 some(x)=>x
 none=>{
 if exp!=types.Ty.TError{
-self.err("E0409",span.lo,span.hi)
+self.err("E0409",span.lo,span.hi,"cannot tell which enum variant `{vname}` belongs to; qualify it: `Enum.{vname}`")
 }
 return none
 }
@@ -927,11 +1024,19 @@ let vi=match variant_of(def,vname){
 some(x)=>x
 none=>{
 match def.kind{
-EnumKind(_)=>{
+EnumKind(vs)=>{
 let sp=path[path.len()-1].span
-self.err("E0409",sp.lo,sp.hi)
+var d=diag.error("E0409",sp.lo,sp.hi,"enum `{def.name}` has no variant `{vname}`")
+match resolver.suggest(vname,vs.map(|v|v.name)){
+some(sg)=>d.guess_fix(sp.lo,sp.hi,sg)
+none=>d.note("variants: {vs.map(|v|v.name).join(", ")}")
 }
-StructKind(_)=>self.err("E0409",span.lo,span.hi)
+self.cx.findings.push(d)
+}
+StructKind(_)=>{
+let sh=self.show(expected)
+self.err("E0409",span.lo,span.hi,"`{vname}` is not a variant: `{sh}` is a struct")
+}
 }
 return none
 }
@@ -1058,7 +1163,12 @@ BitNot=>good=self.is_integer(t)
 Not=>self.mismatch(expr.span,types.Ty.TBool,t)
 }
 if not good{
-self.err("E0401",e.span.lo,e.span.hi)
+let sh=self.show(t)
+let what=match op{
+Neg=>"negation needs a signed number"
+_=>"`~` needs an integer"
+}
+self.err("E0401",e.span.lo,e.span.hi,"{what}, found `{sh}`")
 }
 t
 }
@@ -1092,14 +1202,16 @@ TTuple(ts)=>{
 if index<ts.len(){
 ts[index]
 }else{
-self.err("E0406",e.span.lo,e.span.hi)
+let sh=self.show(bt)
+self.err("E0406",e.span.lo,e.span.hi,"`{sh}` has no field `{index}`")
 types.Ty.TError
 }
 }
 TVar(_)=>self.fresh()
 TError=>self.fresh()
 _=>{
-self.err("E0406",e.span.lo,e.span.hi)
+let sh=self.show(bt)
+self.err("E0406",e.span.lo,e.span.hi,"`{sh}` has no field `{index}`")
 types.Ty.TError
 }
 }
@@ -1124,7 +1236,8 @@ _=>{}
 self.pending.push(Pending.PTry(t,ret,e.span))
 args[0]
 }else{
-self.err("E0414",e.span.lo,e.span.hi)
+let sh=self.show(t)
+self.err("E0414",e.span.lo,e.span.hi,"`?` needs an `Opt` or `Res` value, found `{sh}`")
 types.Ty.TError
 }
 }
@@ -1137,7 +1250,8 @@ self.pending.push(Pending.PTry(t,ret,e.span))
 self.fresh()
 }
 _=>{
-self.err("E0414",e.span.lo,e.span.hi)
+let sh=self.show(t)
+self.err("E0414",e.span.lo,e.span.hi,"`?` needs an `Opt` or `Res` value, found `{sh}`")
 types.Ty.TError
 }
 }
@@ -1188,7 +1302,7 @@ For{pat,iter,body}=>{
 let it=self.check_expr(iter,none)
 let elem=self.elem_type(iter,it)
 self.check_pat(pat,elem)
-self.pending.push(Pending.PIrrefutable(elem,pat))
+self.pending.push(Pending.PIrrefutable(elem,pat,"`for`"))
 let c=self.cur()
 self.fcx[c].loops.push(none)
 self.check_loop_body(body)
@@ -1244,7 +1358,7 @@ none=>{
 match v{
 some(x)=>{
 let _t=self.check_expr(x,none)
-self.err("E0415",e.span.lo,e.span.hi)
+self.err("E0415",e.span.lo,e.span.hi,"`break` with a value is only allowed in `loop`; `for`/`while` evaluate to `()`")
 }
 none=>{}
 }
@@ -1282,7 +1396,9 @@ none=>self.fresh()
 }
 }
 _=>{
-self.err("E0411",span.lo,span.hi)
+var d=diag.error("E0411",span.lo,span.hi,"`{name}` is a type, not a value")
+d.note("construct it with `{name} \{ ... \}` or call an associated function `{name}.new(...)`")
+self.cx.findings.push(d)
 types.Ty.TError
 }
 }
@@ -1332,11 +1448,11 @@ Lt=>return self.compare(e,lhs,rhs,"Ord")
 Le=>return self.compare(e,lhs,rhs,"Ord")
 Gt=>return self.compare(e,lhs,rhs,"Ord")
 Ge=>return self.compare(e,lhs,rhs,"Ord")
-Add=>return self.arith(e,"Add",lhs,rhs,expected)
-Sub=>return self.arith(e,"Sub",lhs,rhs,expected)
-Mul=>return self.arith(e,"Mul",lhs,rhs,expected)
-Div=>return self.arith(e,"Div",lhs,rhs,expected)
-Rem=>return self.arith(e,"Rem",lhs,rhs,expected)
+Add=>return self.arith(e,"Add",op,lhs,rhs,expected)
+Sub=>return self.arith(e,"Sub",op,lhs,rhs,expected)
+Mul=>return self.arith(e,"Mul",op,lhs,rhs,expected)
+Div=>return self.arith(e,"Div",op,lhs,rhs,expected)
+Rem=>return self.arith(e,"Rem",op,lhs,rhs,expected)
 BitAnd=>{}
 BitOr=>{}
 BitXor=>{}
@@ -1356,7 +1472,8 @@ let _t=self.check_expr(rhs,some(r))
 let _t=self.check_expr(rhs,some(lt))
 }
 if not self.is_integer(lt){
-self.err("E0401",e.span.lo,e.span.hi)
+let sh=self.show(lt)
+self.err("E0401",e.span.lo,e.span.hi,"bit operations need integers, found `{sh}`")
 }
 lt
 }
@@ -1371,7 +1488,7 @@ let _t=self.check_expr(rhs,some(lt))
 self.oblige(lt,tr,e.span)
 types.Ty.TBool
 }
-fn arith(mut self,e:ast.Expr,tr:Str,lhs:ast.Expr,rhs:ast.Expr,expected:Opt[types.Ty])->types.Ty{
+fn arith(mut self,e:ast.Expr,tr:Str,op:ast.BinOp,lhs:ast.Expr,rhs:ast.Expr,expected:Opt[types.Ty])->types.Ty{
 let lt=self.check_expr(lhs,expected)
 let _t=self.check_expr(rhs,some(lt))
 let st=self.shallow(lt)
@@ -1383,20 +1500,36 @@ TError=>{}
 TNever=>{}
 TStr=>{
 if tr=="Add"{
-self.err("E0401",e.span.lo,e.span.hi)
+let a=src_text(lhs)
+let b=src_text(rhs)
+var d=diag.error("E0401",e.span.lo,e.span.hi,"strings are not added with `+`")
+d.fix(e.span.lo,e.span.hi,"\"\{{a}\}\{{b}\}\"")
+d.note("strings are combined with interpolation: \"\{a\}\{b\}\"")
+self.cx.findings.push(d)
 }else{
-self.arith_impl(e,tr,lt)
+self.arith_impl(e,tr,lt,op_text(op))
 }
 }
-_=>self.arith_impl(e,tr,lt)
+_=>self.arith_impl(e,tr,lt,op_text(op))
 }
 lt
 }
-fn arith_impl(mut self,e:ast.Expr,tr:Str,lt:types.Ty){
+fn arith_impl(mut self,e:ast.Expr,tr:Str,lt:types.Ty,op:Str){
 match self.implements(lt,tr){
 some(good)=>{
 if not good{
-self.err("E0401",e.span.lo,e.span.hi)
+let sh=self.show(lt)
+var d=diag.error("E0401",e.span.lo,e.span.hi,"`{op}` needs numbers or a type implementing `{tr}`, found `{sh}`")
+let is_param=match self.shallow(lt){
+TParam(_)=>true
+_=>false
+}
+if is_param{
+d.note("add a bound: `[{sh}: {tr}]`")
+}else{
+d.note("implement it: `impl {tr} for {sh} \{ ... \}`")
+}
+self.cx.findings.push(d)
 }
 }
 none=>self.oblige(lt,tr,e.span)
@@ -1422,7 +1555,7 @@ none=>{}
 }
 if not bind.is_empty(){
 for r in f.reqs{
-self.static_contract(r,bind,e.span)
+self.static_contract(r,bind,e.span,"this call to `{n}`")
 }
 }
 }
@@ -1442,7 +1575,8 @@ let ct=self.shallow(ct0)
 match ct{
 TFn(params,ret,_)=>{
 if params.len()!=args.len(){
-self.err("E0404",e.span.lo,e.span.hi)
+let fname=src_text(callee)
+self.err("E0404",e.span.lo,e.span.hi,"`{fname}` takes {params.len()} argument{if params.len()==1{""}else{"s"}}, but {args.len()} were given")
 }
 let modes=self.param_modes(callee)
 for i in 0..args.len(){
@@ -1455,7 +1589,12 @@ let _t=self.check_expr(a.expr,pt)
 match modes{
 some(ms)=>{
 if i<ms.len()and ms[i]!=a.mode{
-self.err("E0405",a.expr.span.lo,a.expr.span.hi)
+let at=a.expr.span
+if ms[i]==ast.ParamMode.Borrow{
+self.err("E0405",at.lo,at.hi,"parameter {i + 1} is passed by borrow; remove `{kw_text(a.mode).trim()}`")
+}else{
+self.cx.findings.push(diag.fixed("E0405",at.lo,at.hi,"parameter {i + 1} takes `{kw_text(ms[i]).trim()}`; the call must say so",at.lo,at.lo,kw_text(ms[i])))
+}
 }
 }
 none=>{}
@@ -1466,7 +1605,8 @@ ret
 TVar(_)=>self.args_open(args)
 TError=>self.args_open(args)
 _=>{
-self.err("E0416",callee.span.lo,callee.span.hi)
+let sh=self.show(ct)
+self.err("E0416",callee.span.lo,callee.span.hi,"`{sh}` is not a function")
 for a in args{
 let _t=self.check_expr(a.expr,none)
 }
@@ -1537,7 +1677,7 @@ for a in args{
 match expr_as_type(a){
 some(t)=>tys.push(self.lower(t))
 none=>{
-self.err("E0108",a.span.lo,a.span.hi)
+self.err("E0108",a.span.lo,a.span.hi,"expected a type")
 tys.push(types.Ty.TError)
 }
 }
@@ -1584,7 +1724,7 @@ match self.cx.fns.get(n){
 some(sig)=>{
 if not sig.generics.is_empty(){
 if args.len()!=sig.generics.len(){
-self.err("E0300",e.span.lo,e.span.hi)
+self.err("E0300",e.span.lo,e.span.hi,"`{n}` takes {sig.generics.len()} generic argument(s), found {args.len()}")
 }
 var map:Map[Str,types.Ty]=Map.new()
 let n_args=if args.len()<sig.generics.len(){args.len()}else{sig.generics.len()}
@@ -1651,12 +1791,15 @@ _=>{}
 let pair=match kv{
 some(p)=>p
 none=>{
-self.err("E0417",e.span.lo,e.span.hi)
+let sh=self.show(bt)
+var d=diag.error("E0417",e.span.lo,e.span.hi,"`{sh}` cannot be indexed")
+d.note("implement `Index[K, V]` to make a type indexable")
+self.cx.findings.push(d)
 return types.Ty.TError
 }
 }
 if args.len()!=1{
-self.err("E0417",e.span.lo,e.span.hi)
+self.err("E0417",e.span.lo,e.span.hi,"indexing takes exactly one index")
 }
 if not args.is_empty(){
 // Slicing with a range: `xs[1..3]` yields the same collection type.
@@ -1756,7 +1899,7 @@ if cands.is_empty(){
 // No library impl yet: the type stays open, as for its methods.
 return self.fresh()
 }
-self.err("E0425",name.span.lo,name.span.hi)
+self.unknown_member(name,"`{bn}` has no associated function",cands,none)
 return types.Ty.TError
 }
 none=>{}
@@ -1785,7 +1928,9 @@ match self.assoc(e,t,name){
 some(ft)=>return ft
 none=>{}
 }
-self.err("E0425",name.span.lo,name.span.hi)
+let shown=self.show(t)
+let cands=self.callable_names(t)
+self.unknown_member(name,"`{shown}` has no associated function",cands,some(t))
 return types.Ty.TError
 }
 none=>{}
@@ -1817,12 +1962,15 @@ match self.lookup_method(bt,name.name){
 some(hit)=>{
 match hit.sig.self_mode{
 none=>{
-self.err("E0425",name.span.lo,name.span.hi)
+let shown=self.show(bt)
+var d=diag.error("E0425",name.span.lo,name.span.hi,"`{name.name}` is an associated function of `{shown}`, not a method")
+d.note("call it on the type: `{type_name(shown)}.{name.name}(...)`")
+self.cx.findings.push(d)
 return types.Ty.TError
 }
 some(m)=>{
 if m==ast.ParamMode.Mut{
-self.check_mut_receiver(base)
+self.check_mut_receiver(base,name.name)
 }
 }
 }
@@ -1833,16 +1981,30 @@ none=>{}
 match bt{
 TAdt(id,_)=>{
 if self.cx.adts[id].item.is_some(){
-self.err("E0425",name.span.lo,name.span.hi)
+let shown=self.show(bt)
+var cands=self.callable_names(bt)
+match self.cx.adts[id].kind{
+StructKind(sfs)=>{
+for f in sfs{
+cands.push(f.name)
+}
+}
+EnumKind(_)=>{}
+}
+self.unknown_member(name,"`{shown}` has no field or method",cands,none)
 return types.Ty.TError
 }
 }
 TParam(_)=>{
-self.err("E0425",name.span.lo,name.span.hi)
+let shown=self.show(bt)
+let cands=self.callable_names(bt)
+self.unknown_member(name,"`{shown}` has no method",cands,some(bt))
 return types.Ty.TError
 }
 TDyn(_)=>{
-self.err("E0425",name.span.lo,name.span.hi)
+let shown=self.show(bt)
+let cands=self.callable_names(bt)
+self.unknown_member(name,"`{shown}` has no method",cands,some(bt))
 return types.Ty.TError
 }
 _=>{}
@@ -1860,7 +2022,7 @@ match def.kind{
 EnumKind(vs)=>{
 let v=vs[vi]
 if v.named{
-self.err("E0418",e.span.lo,e.span.hi)
+self.err("E0418",e.span.lo,e.span.hi,"`{en}.{name.name}` has named fields; construct it with `{en}.{name.name} \{ ... \}`")
 return fa.0
 }
 if v.fields.is_empty(){
@@ -1879,8 +2041,33 @@ match self.assoc(e,fa.0,name){
 some(ft)=>return ft
 none=>{}
 }
-self.err("E0425",name.span.lo,name.span.hi)
+var cands=self.callable_names(fa.0)
+match def.kind{
+EnumKind(vs)=>{
+for v in vs{
+cands.push(v.name)
+}
+}
+StructKind(_)=>{}
+}
+self.unknown_member(name,"`{en}` has no variant or associated function",cands,none)
 types.Ty.TError
+}
+fn unknown_member(mut self,name:ast.Ident,what:Str,cands:List[Str],param:Opt[types.Ty]){
+var d=diag.error("E0425",name.span.lo,name.span.hi,"{what} `{name.name}`")
+match resolver.suggest(name.name,cands){
+some(sg)=>d.guess_fix(name.span.lo,name.span.hi,sg)
+none=>{
+match param{
+some(pt)=>{
+let shown=self.show(pt)
+d.note("methods of a generic parameter come from its bounds, e.g. `[{shown}: Show]`")
+}
+none=>{}
+}
+}
+}
+self.cx.findings.push(d)
 }
 // The type a built-in type name denotes, with fresh arguments: `Float`, `Ptr`.
 fn builtin_type(mut self,name:Str)->Opt[types.Ty]{
@@ -2011,7 +2198,7 @@ _=>{}
 return some(Target{t:fa.0,defs:sfs,owner:path_name,map:fa.1})
 }
 EnumKind(_)=>{
-self.err("E0418",ty.span.lo,ty.span.hi)
+self.err("E0418",ty.span.lo,ty.span.hi,"`{path_name}` is an enum; build a variant: `{path_name}.Variant \{ ... \}` or `{path_name}.Variant(...)`")
 return none
 }
 }
@@ -2030,14 +2217,14 @@ if v.named{
 let fa=self.fresh_adt(id)
 return some(Target{t:fa.0,defs:v.fields,owner:"{en}.{name.name}",map:fa.1})
 }
-self.err("E0418",ty.span.lo,ty.span.hi)
+self.err("E0418",ty.span.lo,ty.span.hi,"`{en}.{name.name}` is not a struct variant; call it: `{en}.{name.name}(...)`")
 return none
 }
 StructKind(_)=>return none
 }
 }
 none=>{
-self.err("E0409",name.span.lo,name.span.hi)
+self.err("E0409",name.span.lo,name.span.hi,"enum `{en}` has no variant `{name.name}`")
 return none
 }
 }
@@ -2073,7 +2260,7 @@ let target=match self.struct_target(ty){
 some(t)=>t
 none=>{
 if self.cx.findings.len()==before{
-self.err("E0418",ty.span.lo,ty.span.hi)
+self.err("E0418",ty.span.lo,ty.span.hi,"this is not a struct or a struct variant, so it cannot be built with fields")
 }
 for f in fields{
 match f.value{
@@ -2089,13 +2276,21 @@ return types.Ty.TError
 var seen:List[Str]=[]
 for f in fields{
 if seen.contains(f.name.name){
-self.err("E0403",f.name.span.lo,f.name.span.hi)
+self.cx.findings.push(diag.fixed("E0403",f.name.span.lo,f.name.span.hi,"field `{f.name.name}` given twice",f.name.span.lo,f.name.span.hi,""))
 }
 seen.push(f.name.name)
 var ft=types.Ty.TError
 match field_named(target.defs,f.name.name){
 some(d)=>ft=subst_map(d.ty,target.map)
-none=>self.err("E0403",f.name.span.lo,f.name.span.hi)
+none=>{
+var dg=diag.error("E0403",f.name.span.lo,f.name.span.hi,"`{target.owner}` has no field `{f.name.name}`")
+let names=target.defs.map(|x|x.name)
+match resolver.suggest(f.name.name,names){
+some(sg)=>dg.guess_fix(f.name.span.lo,f.name.span.hi,sg)
+none=>dg.note("fields: {names.join(", ")}")
+}
+self.cx.findings.push(dg)
+}
 }
 match f.value{
 some(v)=>{
@@ -2108,14 +2303,18 @@ self.mismatch(f.name.span,ft,vt)
 }
 }
 }
-var missing=false
+var missing:List[types.FieldDef]=[]
 for d in target.defs{
 if not fields.any(|f|f.name.name==d.name){
-missing=true
+missing.push(d)
 }
 }
-if missing{
-self.err("E0402",e.span.lo,e.span.hi)
+if not missing.is_empty(){
+let names=missing.map(|m|"`{m.name}`")
+let insert=missing.map(|m|"{m.name}: todo()")
+let close=e.span.hi-1
+let sep=if fields.is_empty(){" "}else{", "}
+self.cx.findings.push(diag.fixed("E0402",e.span.lo,e.span.hi,"missing field{if missing.len()==1{""}else{"s"}} {names.join(", ")} in `{target.owner}`",close,close,"{sep}{insert.join(", ")} "))
 }
 match self.struct_decls.get(target.owner){
 some(sd)=>{
@@ -2135,7 +2334,7 @@ none=>{}
 }
 }
 for inv in sd.invariants{
-self.static_contract(inv,bind,e.span)
+self.static_contract(inv,bind,e.span,"this `{target.owner}` value")
 }
 }
 }
@@ -2174,7 +2373,8 @@ some(a)=>return a[0]
 none=>{}
 }
 }
-self.err("E0419",iter.span.lo,iter.span.hi)
+let sh=self.show(t)
+self.err("E0419",iter.span.lo,iter.span.hi,"`{sh}` cannot be iterated with `for`")
 types.Ty.TError
 }
 // ------------------------------------------------------------ traits & methods
@@ -2184,7 +2384,22 @@ let obligations=self.fcx[c].obligations
 self.fcx[c].obligations=[]
 for o in obligations{
 if self.implements(o.0,o.1)==some(false){
-self.err("E0428",o.2.lo,o.2.hi)
+let sh=self.show(o.0)
+var d=diag.error("E0428",o.2.lo,o.2.hi,"`{sh}` does not implement `{o.1}`")
+match self.shallow(o.0){
+TParam(_)=>d.note("add a bound to the generic parameter: `[{sh}: {o.1}]`")
+TAdt(id,_)=>{
+if self.cx.adts[id].item.is_some(){
+if tyctx.derivable().contains(o.1){
+d.note("derive it on the type: `@derive({o.1})`")
+}else{
+d.note("implement it: `impl {o.1} for {self.cx.adts[id].name} \{ ... \}`")
+}
+}
+}
+_=>{}
+}
+self.cx.findings.push(d)
 }
 }
 let _p=self.fcx.pop()
@@ -2436,7 +2651,10 @@ some(h)=>h
 none=>return none
 }
 if hit.sig.self_mode.is_some(){
-self.err("E0425",name.span.lo,name.span.hi)
+let shown=self.show(t)
+var d=diag.error("E0425",name.span.lo,name.span.hi,"`{name.name}` is a method of `{shown}`; call it on a value")
+d.note("`value.{name.name}(...)` instead of `{type_name(shown)}.{name.name}(...)`")
+self.cx.findings.push(d)
 return some(types.Ty.TError)
 }
 some(self.method_type(e,hit))
@@ -2456,7 +2674,7 @@ self.method_generics=none
 none=>{}
 }
 if explicit.len()>hit.sig.generics.len(){
-self.err("E0300",e.span.lo,e.span.hi)
+self.err("E0300",e.span.lo,e.span.hi,"`{hit.sig.name}` takes {hit.sig.generics.len()} generic argument(s), found {explicit.len()}")
 }
 for i in 0..hit.sig.generics.len(){
 var v=types.Ty.TError
@@ -2560,7 +2778,7 @@ none=>{}
 }
 out
 }
-fn check_mut_receiver(mut self,base:ast.Expr){
+fn check_mut_receiver(mut self,base:ast.Expr,method:Str){
 var root=base
 loop{
 match root.kind{
@@ -2571,11 +2789,13 @@ _=>break
 }
 }
 match root.kind{
-Ident(_)=>{
+Ident(n)=>{
 match self.uses.get(root.span.lo){
 some(Local(l))=>{
 if not self.rlocals[l].mutable{
-self.err("E0426",base.span.lo,base.span.hi)
+var d=diag.error("E0426",base.span.lo,base.span.hi,"`{method}` changes `{n}`, but `{n}` is immutable")
+d.note("declare it with `var {n} = ...` (or take it as `mut {n}: T`)")
+self.cx.findings.push(d)
 }
 }
 _=>{}
@@ -2583,7 +2803,7 @@ _=>{}
 }
 SelfValue=>{
 if self.fcx.is_empty()or not self.fcx[self.cur()].self_mutable{
-self.err("E0426",base.span.lo,base.span.hi)
+self.err("E0426",base.span.lo,base.span.hi,"`{method}` changes `self`; this method must take `mut self`")
 }
 }
 _=>{}
@@ -2710,7 +2930,11 @@ TVar(_)=>return
 TError=>return
 _=>{}
 }
-self.err("E0432",span.lo,span.hi)
+let rs=self.cx.show(ret)
+let want=if i==0{"Opt[...]"}else{"Res[{rs}, {self.cx.show(iargs[1])}]"}
+var d=diag.error("E0432",span.lo,span.hi,"`?` returns early on failure, but the enclosing function returns `{rs}`")
+d.note("change the return type to `{want}`, or handle the failure with `match`")
+self.cx.findings.push(d)
 return
 }
 if i==0 and r==0{
@@ -2718,7 +2942,12 @@ let _c=self.try_convs.insert(key(span.lo,span.hi),(0,0,0))
 return
 }
 if i!=r{
-self.err("E0433",span.lo,span.hi)
+let from=if i==0{"an `Opt`"}else{"a `Res`"}
+let to=if i==0{"a `Res`"}else{"an `Opt`"}
+let how=if i==0{"`x.ok_or(error)?`"}else{"`x.ok()?`"}
+var d=diag.error("E0433",span.lo,span.hi,"`?` on {from} inside a function returning {to}")
+d.note("convert explicitly: {how}")
+self.cx.findings.push(d)
 return
 }
 let e1=iargs[1]
@@ -2774,7 +3003,11 @@ return
 }
 none=>{}
 }
-self.err("E0432",span.lo,span.hi)
+let a=self.cx.show(e1)
+let b=self.cx.show(e2)
+var d=diag.error("E0432",span.lo,span.hi,"`?` cannot convert error `{a}` into `{b}`")
+d.note("add a variant holding it to `{b}` (e.g. `Wrapped({a})`), or implement `From[{a}] for {b}`")
+self.cx.findings.push(d)
 }
 fn check_match(mut self,ty0:types.Ty,arms:List[MArm]){
 let ty=self.zonk(ty0)
@@ -2794,7 +3027,10 @@ for i in 0..arms.len(){
 let a=arms[i]
 let lp=lowered[i]
 if not m.useful(rows,[lp],[ty]){
-self.err("W0002",a.span.lo,a.span.hi)
+var w=diag.warning("W0002",a.span.lo,a.span.hi,"unreachable arm: earlier arms already match every value it matches")
+w.fix(a.span.lo,a.span.hi,"")
+w.note("remove it, or move it above the arm that covers it")
+self.cx.findings.push(w)
 }else{
 let wild=match a.pat.kind{
 Wild=>not a.guarded
@@ -2807,15 +3043,17 @@ if self.cx.adts[id].item.is_some(){
 match self.cx.adts[id].kind{
 EnumKind(vs)=>{
 // `_` on a user enum silently swallows variants added later; name the few it covers.
-var covered=0
+var covered:List[Str]=[]
 for vi in 0..vs.len(){
 let probe=exhaust.P.PCtor(exhaust.Ctor.CVariant(vi),exhaust.wilds(vs[vi].fields.len()))
 if m.useful(rows,[probe],[ty]){
-covered+=1
+covered.push(m.show_variant(vi,vs[vi].fields.len(),ty))
 }
 }
-if covered>=1 and covered<=3{
-self.err("W0003",a.span.lo,a.span.hi)
+if covered.len()>=1 and covered.len()<=3{
+var w=diag.warning("W0003",a.span.lo,a.span.hi,"`_` stands for {covered.join(", ")}; name them so new variants are not silently swallowed")
+w.fix(a.pat.span.lo,a.pat.span.hi,covered.join(" | "))
+self.cx.findings.push(w)
 }
 }
 StructKind(_)=>{}
@@ -2835,15 +3073,31 @@ for r in rows{
 flat.push(r[0])
 }
 if m.missing(flat,ty){
+let list=m.missing_list(flat,ty,6)
 var lo=0
 var hi=0
+var close=0
 if not arms.is_empty(){
 let first=arms[0].span
 let last=arms[arms.len()-1].span
 lo=if first.lo<last.lo{first.lo}else{last.lo}
 hi=if first.hi>last.hi{first.hi}else{last.hi}
+close=last.hi
 }
-self.err("E0430",lo,hi)
+let shown=self.cx.show(ty)
+var insert=""
+for w in list{
+insert="{insert}\n{w} => todo()"
+}
+let names=list.map(|w|"`{w}`")
+var d=diag.error("E0430",lo,hi,"non-exhaustive match on `{shown}`: {names.join(", ")} not covered")
+if close>0{
+d.fix(close,close,insert)
+}
+if list.contains("_"){
+d.note("this type has unlimited values; add a final `_ => ...` arm")
+}
+self.cx.findings.push(d)
 }
 }
 // Value of a module constant initialized with a literal expression.
@@ -2854,13 +3108,30 @@ none=>none
 }
 }
 // Check a contract against literal inputs. `bind` maps names to known values.
-fn static_contract(mut self,cond:ast.Expr,bind:Map[Str,consteval.Val],span:ast.Span){
+fn static_contract(mut self,cond:ast.Expr,bind:Map[Str,consteval.Val],span:ast.Span,what:Str){
 let r=consteval.eval(cond,|n|match bind.get(n){
 some(v)=>some(v)
 none=>self.const_val(n)
 })
 match r{
-some(VBool(false))=>self.err("E0435",span.lo,span.hi)
+some(VBool(false))=>{
+var names:List[Str]=[]
+for k in bind.keys(){
+if mentions(cond,k){
+names.push(k)
+}
+}
+names.sort()
+var given:List[Str]=[]
+for n in names{
+given.push("{n} = {val_text(bind.get(n).unwrap_or(consteval.Val.VBool(false)))}")
+}
+var d=diag.error("E0435",span.lo,span.hi,"{what} violates `{expr_text(cond)}`")
+if not given.is_empty(){
+d.note("with {given.join(", ")}")
+}
+self.cx.findings.push(d)
+}
 _=>{}
 }
 }
@@ -2871,8 +3142,13 @@ if f.params.any(|p|mentions(r,p.name.name)){
 continue
 }
 match consteval.eval(r,|n|self.const_val(n)){
-some(VBool(false))=>self.err("E0435",r.span.lo,r.span.hi)
-some(VBool(true))=>self.err("W0005",r.span.lo,r.span.hi)
+some(VBool(false))=>self.err("E0435",r.span.lo,r.span.hi,"this `requires` is always false; the function can never be called")
+some(VBool(true))=>{
+var w=diag.warning("W0005",r.span.lo,r.span.hi,"this contract is always true")
+w.fix(r.span.lo,r.span.hi,"true")
+w.note("remove it")
+self.cx.findings.push(w)
+}
 _=>{}
 }
 }
@@ -2928,7 +3204,9 @@ let _p=bounds.insert(g,[tr])
 self.push_fcx(types.Ty.TUnit,none,false,self.no_env(),bounds)
 for f in fields{
 if self.implements(f.ty,tr)==some(false){
-self.err("E0428",span.lo,span.hi)
+let ft=self.show(f.ty)
+let fname=if f.name==""{""}else{" `{f.name}`"}
+self.err("E0428",span.lo,span.hi,"cannot derive `{tr}` for `{def.name}`: field{fname} of type `{ft}` does not implement `{tr}`")
 }
 }
 let _p=self.fcx.pop()
@@ -2940,25 +3218,40 @@ self.pending=[]
 for p in pending{
 match p{
 PTry(inner,ret,span)=>self.check_try(inner,ret,span)
-PDiscarded(ty0,span,_ret0)=>{
+PDiscarded(ty0,span,ret0)=>{
 let ty=self.zonk(ty0)
 match ty{
 TAdt(id,_)=>{
 if id==1{
-self.err("E0437",span.lo,span.hi)
+let returns_res=match self.zonk(ret0){
+TAdt(r,_)=>r==1
+_=>false
+}
+var d=diag.error("E0437",span.lo,span.hi,"this `Res` is discarded; an error here would go unnoticed")
+if returns_res{
+d.fix(span.hi,span.hi,"?")
+d.note("propagate the error with `?`, or handle it with `match`")
+}else{
+d.fix(span.lo,span.lo,"let _ = ")
+d.note("handle it with `match`, or discard it explicitly with `let _ = ...`")
+}
+self.cx.findings.push(d)
 }
 }
 _=>{}
 }
 }
 PMatch(ty0,arms)=>self.check_match(ty0,arms)
-PIrrefutable(ty0,pat)=>{
+PIrrefutable(ty0,pat,what)=>{
 let ty=self.zonk(ty0)
 if ty!=types.Ty.TError{
 var m=exhaust.Matcher{adts:self.cx.adts,bad:false}
 let lp=m.lower(pat,ty)
 if not m.bad and m.missing([lp],ty){
-self.err("E0431",pat.span.lo,pat.span.hi)
+let list=m.missing_list([lp],ty,3).map(|w|"`{w}`")
+var d=diag.error("E0431",pat.span.lo,pat.span.hi,"{what} pattern can fail: {list.join(", ")} not matched")
+d.note("use `match` to handle every case")
+self.cx.findings.push(d)
 }
 }
 }
@@ -3099,7 +3392,7 @@ match en.binding{
 some(b)=>{
 self.set_local(b,sig.ret)
 if sig.ret==types.Ty.TUnit{
-self.err("E0434",b.span.lo,b.span.hi)
+self.err("E0434",b.span.lo,b.span.hi,"`ensures |{b.name}|` names the result, but `{f.name.name}` returns nothing")
 }
 }
 none=>{}
@@ -3268,6 +3561,120 @@ out.push("X {f.code} {f.lo} {f.hi}")
 }
 out.push("")
 ok(out.join("\n"))
+}
+// `Box[Int]` -> `Box`.
+fn type_name(shown:Str)->Str{
+match shown.find("["){
+some(i)=>shown.byte_slice(0,i)
+none=>shown
+}
+}
+// The source-like text of simple expressions, for suggestions.
+fn src_text(e:ast.Expr)->Str{
+match e.kind{
+Ident(n)=>n
+Field{base,name}=>"{src_text(base)}.{name.name}"
+_=>"..."
+}
+}
+fn op_text(op:ast.BinOp)->Str{
+match op{
+Add=>"+"
+Sub=>"-"
+Mul=>"*"
+Div=>"/"
+Rem=>"%"
+_=>"?"
+}
+}
+fn kw_text(m:ast.ParamMode)->Str{
+match m{
+Mut=>"mut "
+Own=>"own "
+Borrow=>""
+}
+}
+// Source-like rendering of a contract expression for messages.
+fn expr_text(e:ast.Expr)->Str{
+match e.kind{
+Ident(n)=>n
+IntLit(t)=>t
+FloatLit(f)=>"{f}"
+BoolLit(b)=>"{b}"
+Unary{op,expr}=>{
+let o=match op{
+Neg=>"-"
+Not=>"not "
+BitNot=>"~"
+}
+"{o}{expr_text(expr)}"
+}
+Binary{op,lhs,rhs}=>{
+let o=match op{
+Or=>"or"
+And=>"and"
+Eq=>"=="
+Ne=>"!="
+Lt=>"<"
+Le=>"<="
+Gt=>">"
+Ge=>">="
+BitOr=>"|"
+BitXor=>"^"
+BitAnd=>"&"
+Shl=>"<<"
+Shr=>">>"
+Add=>"+"
+Sub=>"-"
+Mul=>"*"
+Div=>"/"
+Rem=>"%"
+}
+"{expr_text(lhs)} {o} {expr_text(rhs)}"
+}
+Field{base,name}=>"{expr_text(base)}.{name.name}"
+_=>"..."
+}
+}
+// A constant as it is printed in messages.
+fn val_text(v:consteval.Val)->Str{
+match v{
+VInt(i)=>"{i}"
+VFloat(f)=>"{f}"
+VBool(b)=>"{b}"
+VStr(t)=>debug_text(t,34)
+VChar(c)=>debug_text(char_text(c),39)
+}
+}
+// Rust's `Debug` form of a string or char: quoted, with escapes.
+fn debug_text(t:Str,quote:Int)->Str{
+var out:List[Str]=[]
+out.push(if quote==34{"\""}else{"'"})
+for k in 0..t.byte_len(){
+let b=t.byte_at(k)
+if b==quote or b==92{
+out.push("\\")
+out.push(t.byte_slice(k,k+1))
+}else if b==10{
+out.push("\\n")
+}else if b==13{
+out.push("\\r")
+}else if b==9{
+out.push("\\t")
+}else if b==0{
+out.push("\\0")
+}else{
+out.push(t.byte_slice(k,k+1))
+}
+}
+out.push(if quote==34{"\""}else{"'"})
+Str.join_all(out)
+}
+fn char_text(c:Int)->Str{
+match Char.from_code(c){
+some(ch)=>"{ch}"
+none=>""
+}
 }
 fn mentions(e:ast.Expr,n:Str)->Bool{
 match e.kind{

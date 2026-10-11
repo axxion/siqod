@@ -1,18 +1,15 @@
 // The type collector, written in Siqod: `compiler/src/tyctx.rs` over the typed tree. It gathers
 // every declaration of a module into semantic form (struct and enum layouts, signatures, traits,
-// impls, aliases, constants) and lowers syntactic types to `Ty`. Messages are not reproduced,
-// only the code and the span of each finding.
+// impls, aliases, constants) and lowers syntactic types to `Ty`, reporting what the Rust collector
+// reports, with its messages, notes and fixes.
 use std.fs
 use pkg.ast
+use pkg.diag
 use pkg.lexer
 use pkg.parser
+use pkg.resolver
 use pkg.stdlink
 use pkg.types
-pub struct Finding{
-pub code:Str
-pub lo:Int
-pub hi:Int
-}
 pub struct ParamSig{
 pub name:Str
 pub mode:ast.ParamMode
@@ -82,11 +79,11 @@ pub impls:List[ImplDef]
 // Traits implemented through `@derive(...)`, by adt index.
 pub derives:Map[Int,List[Str]]
 aliases:Map[Str,AliasDef]
-pub findings:List[Finding]
+pub findings:List[diag.Diag]
 // The items of the module being collected (the prelude first, then the program).
 pub items:List[ast.Item]
 }
-fn derivable()->List[Str]{
+pub fn derivable()->List[Str]{
 ["Eq","Ord","Hash","Show","Clone","Default","Json"]
 }
 fn is_lower_start(s:Str)->Bool{
@@ -253,8 +250,33 @@ TFn(_,_,_)=>some("fn")
 _=>none
 }
 }
-pub fn err(mut self,code:Str,lo:Int,hi:Int){
-self.findings.push(Finding{code:code,lo:lo,hi:hi})
+pub fn err(mut self,code:Str,lo:Int,hi:Int,msg:Str){
+self.findings.push(diag.error(code,lo,hi,msg))
+}
+// A method signature as Siqod source (diagnostics and stub fixes), with `names` replaced by `tys`.
+pub fn sig_text(self,sig:FnSig,names:List[Str],tys:List[types.Ty])->Str{
+let mode=|m:ast.ParamMode|match m{
+Borrow=>""
+Mut=>"mut "
+Own=>"own "
+}
+var parts:List[Str]=[]
+match sig.self_mode{
+some(m)=>parts.push("{mode(m)}self")
+none=>{}
+}
+for p in sig.params{
+parts.push("{mode(p.mode)}{p.name}: {self.show(types.subst(p.ty,names,tys))}")
+}
+let ret=types.subst(sig.ret,names,tys)
+var out="fn {sig.name}({parts.join(", ")})"
+if ret!=types.Ty.TUnit{
+out="{out} -> {self.show(ret)}"
+}
+for e in sig.effects{
+out="{out} !{e}"
+}
+out
 }
 // The module a name stands for in an import: a library module, if it is one.
 pub fn module_of(self,name:Str)->Opt[Str]{
@@ -313,12 +335,13 @@ let _prev=self.adt_by_name.insert(name,id)
 // C layout fields must be numbers, `Bool`, `Char` or `Ptr`.
 fn check_c_fields(mut self,s:ast.StructDecl,fields:List[types.FieldDef]){
 if not s.generics.is_empty(){
-self.err("E0307",s.name.span.lo,s.name.span.hi)
+self.err("E0307",s.name.span.lo,s.name.span.hi,"`@layout(c)` struct `{s.name.name}` cannot be generic")
 }
 for k in 0..s.fields.len(){
 if k<fields.len()and self.scalar_size(fields[k].ty).is_none(){
 let sp=s.fields[k].ty.span
-self.err("E0307",sp.lo,sp.hi)
+let shown=self.show(fields[k].ty)
+self.err("E0307",sp.lo,sp.hi,"field `{s.fields[k].name.name}` of `@layout(c)` struct `{s.name.name}` has type `{shown}`; C layout needs numbers, `Bool`, `Char` or `Ptr`")
 }
 }
 }
@@ -412,7 +435,7 @@ let _prev=self.fns.insert(f.name.name,sig)
 }
 Extern(ext)=>{
 if ext.abi!="c"{
-self.err("E0305",item.span.lo,item.span.hi)
+self.err("E0305",item.span.lo,item.span.hi,"unsupported ABI \"{ext.abi}\"; only \"c\" is supported")
 }
 for it in ext.items{
 match it.kind{
@@ -460,17 +483,19 @@ var trait_name=""
 match arg.kind{
 Ident(t)=>trait_name=t
 _=>{
-self.err("E0427",arg.span.lo,arg.span.hi)
+self.err("E0427",arg.span.lo,arg.span.hi,"`@derive` takes trait names")
 continue
 }
 }
 if not derivable().contains(trait_name){
-self.err("E0427",arg.span.lo,arg.span.hi)
+var d=diag.error("E0427",arg.span.lo,arg.span.hi,"`{trait_name}` cannot be derived")
+d.note("derivable traits: {derivable().join(", ")}; implement others with `impl {trait_name} for {name} \{ ... \}`")
+self.findings.push(d)
 continue
 }
 var list=self.derives.get(id).unwrap_or([])
 if list.contains(trait_name){
-self.err("E0424",arg.span.lo,arg.span.hi)
+self.err("E0424",arg.span.lo,arg.span.hi,"`{trait_name}` is derived twice")
 }else{
 list.push(trait_name)
 let _prev=self.derives.insert(id,list)
@@ -540,7 +565,7 @@ var generics:List[GenericSig]=[]
 for g in f.generics{
 if is_lower_start(g.name.name){
 if not g.bounds.is_empty(){
-self.err("E0304",g.name.span.lo,g.name.span.hi)
+self.err("E0304",g.name.span.lo,g.name.span.hi,"effect parameters cannot have trait bounds")
 }
 continue
 }
@@ -589,14 +614,14 @@ let n=path[0].name
 if self.traits.contains(n){
 return some(n)
 }
-self.err("E0304",t.span.lo,t.span.hi)
+self.err("E0304",t.span.lo,t.span.hi,"`{n}` is not a trait; bounds must be traits")
 return none
 }
 // A trait from another module: checked once modules exist.
 none
 }
 _=>{
-self.err("E0304",t.span.lo,t.span.hi)
+self.err("E0304",t.span.lo,t.span.hi,"bounds must be trait names")
 none
 }
 }
@@ -611,7 +636,7 @@ some(t)=>return some(t)
 none=>{}
 }
 if def.lowering{
-self.err("E0306",span.lo,span.hi)
+self.err("E0306",span.lo,span.hi,"type alias `{name}` refers to itself; use a struct or enum for recursive types")
 return some(types.Ty.TError)
 }
 let _a=self.aliases.insert(name,AliasDef{generics:def.generics,item:def.item,ty:none,lowering:true})
@@ -623,14 +648,17 @@ _=>{}
 let _b=self.aliases.insert(name,AliasDef{generics:def.generics,item:def.item,ty:some(ty),lowering:false})
 some(ty)
 }
-fn lower_args(mut self,args:List[ast.TypeArg],env:Env,const_at:Opt[Int])->List[types.Ty]{
+fn arity_err(mut self,span:ast.Span,name:Str,want:Int,got:Int){
+self.err("E0300",span.lo,span.hi,"`{name}` takes {want} generic argument{if want==1{""}else{"s"}}, found {got}")
+}
+fn lower_args(mut self,args:List[ast.TypeArg],env:Env,const_at:Opt[Int],name:Str)->List[types.Ty]{
 var out:List[types.Ty]=[]
 for i in 0..args.len(){
 let want_const=const_at==some(i)
 match args[i]{
 TypeArgType(t)=>{
 if want_const{
-self.err("E0303",t.span.lo,t.span.hi)
+self.err("E0303",t.span.lo,t.span.hi,"argument {i + 1} of `{name}` must be an integer constant, e.g. `{name}[U8, 16]`")
 out.push(types.Ty.TError)
 }else{
 out.push(self.lower(t,env))
@@ -643,17 +671,17 @@ IntLit(text)=>{
 if text.byte_len()<=19{
 out.push(types.Ty.TConst(text.int_or(0)))
 }else{
-self.err("E0303",e.span.lo,e.span.hi)
+self.err("E0303",e.span.lo,e.span.hi,"const generic arguments must be integer literals")
 out.push(types.Ty.TError)
 }
 }
 _=>{
-self.err("E0303",e.span.lo,e.span.hi)
+self.err("E0303",e.span.lo,e.span.hi,"const generic arguments must be integer literals")
 out.push(types.Ty.TError)
 }
 }
 }else{
-self.err("E0303",e.span.lo,e.span.hi)
+self.err("E0303",e.span.lo,e.span.hi,"argument {i + 1} of `{name}` must be a type")
 out.push(types.Ty.TError)
 }
 }
@@ -738,7 +766,7 @@ _=>{}
 match prim{
 some(p)=>{
 if not args.is_empty(){
-self.err("E0300",span.lo,span.hi)
+self.arity_err(span,name,0,args.len())
 }
 return p
 }
@@ -746,37 +774,37 @@ none=>{}
 }
 if env.generics.contains(name){
 if not args.is_empty(){
-self.err("E0300",span.lo,span.hi)
+self.err("E0300",span.lo,span.hi,"generic parameter `{name}` cannot take arguments")
 }
 return types.Ty.TParam(name)
 }
 match types.builtin_by_name(name){
 some(b)=>{
 if args.len()!=types.builtin_arity(b){
-self.err("E0300",span.lo,span.hi)
+self.arity_err(span,name,types.builtin_arity(b),args.len())
 return types.Ty.TError
 }
-return types.Ty.TBuiltin(b,self.lower_args(args,env,types.builtin_const_arg(b)))
+return types.Ty.TBuiltin(b,self.lower_args(args,env,types.builtin_const_arg(b),name))
 }
 none=>{}
 }
 match self.adt_by_name.get(name){
 some(id)=>{
 if args.len()!=self.adts[id].generics.len(){
-self.err("E0300",span.lo,span.hi)
+self.arity_err(span,name,self.adts[id].generics.len(),args.len())
 return types.Ty.TError
 }
-return types.Ty.TAdt(id,self.lower_args(args,env,none))
+return types.Ty.TAdt(id,self.lower_args(args,env,none,name))
 }
 none=>{}
 }
 match self.aliases.get(name){
 some(def)=>{
 if args.len()!=def.generics.len(){
-self.err("E0300",span.lo,span.hi)
+self.arity_err(span,name,def.generics.len(),args.len())
 return types.Ty.TError
 }
-let lowered=self.lower_args(args,env,none)
+let lowered=self.lower_args(args,env,none,name)
 let target=match self.alias_ty(name,span){
 some(x)=>x
 none=>types.Ty.TError
@@ -786,7 +814,10 @@ return types.subst(target,def.generics,lowered)
 none=>{}
 }
 if self.traits.contains(name){
-self.err("E0301",span.lo,span.hi)
+var d=diag.error("E0301",span.lo,span.hi,"trait `{name}` used as a type")
+d.fix(span.lo,span.hi,"dyn {name}")
+d.note("use a generic `[T: {name}]` for static dispatch, or `dyn {name}` for dynamic dispatch")
+self.findings.push(d)
 return types.Ty.TError
 }
 // Unknown names were already reported by the resolver.
@@ -826,10 +857,12 @@ match self.adts[start].kind{
 StructKind(_)=>{}
 _=>continue
 }
-var stack:List[Int]=[start]
+var stack:List[(Int,List[Int])]=[(start,[start])]
 var seen:List[Int]=[]
 while not stack.is_empty(){
-let cur=stack.pop().unwrap_or(0)
+let top=stack.pop().unwrap_or((0,[]))
+let cur=top.0
+let path=top.1
 var fields:List[types.FieldDef]=[]
 match self.adts[cur].kind{
 StructKind(sf)=>fields=sf
@@ -847,14 +880,23 @@ match self.items[item].kind{
 Struct(sd)=>sp=sd.name.span
 _=>{}
 }
-self.err("E0302",sp.lo,sp.hi)
+var names:List[Str]=[]
+for q in path{
+names.push(self.adts[q].name)
+}
+names.push(self.adts[start].name)
+var d=diag.error("E0302",sp.lo,sp.hi,"struct `{names[0]}` contains itself and would have infinite size: {names.join(" -> ")}")
+d.note("put the recursive field behind `Opt[...]`, `List[...]` or `Ref[...]`")
+self.findings.push(d)
 }
 none=>{}
 }
 }
 }else if not seen.contains(s){
 seen.push(s)
-stack.push(s)
+var longer=path
+longer.push(s)
+stack.push((s,longer))
 }
 }
 }
@@ -876,7 +918,7 @@ let head=match self.head(im.target){
 some(h)=>h
 none=>{
 if im.target!=types.Ty.TError{
-self.err("E0423",target_span.lo,target_span.hi)
+self.err("E0423",target_span.lo,target_span.hi,"impls must target a concrete type, not a generic parameter")
 }
 continue
 }
@@ -905,24 +947,26 @@ _=>{}
 match im.trait_{
 none=>{
 if not local_type{
-self.err("E0423",target_span.lo,target_span.hi)
+var d=diag.error("E0423",target_span.lo,target_span.hi,"cannot add methods to `{self.show(im.target)}`: it is not defined in this module")
+d.note("define a trait and implement it, or wrap the type in a struct")
+self.findings.push(d)
 continue
 }
 var names=seen_inherent.get(head).unwrap_or([])
-var dups:List[ast.Span]=[]
+var dups:List[(ast.Span,Str)]=[]
 for k in 0..im.methods.len(){
 if k>=fns.len(){
 break
 }
 if names.contains(im.methods[k].name){
-dups.push(fns[k].name.span)
+dups.push((fns[k].name.span,im.methods[k].name))
 }else{
 names.push(im.methods[k].name)
 }
 }
 let _prev=seen_inherent.insert(head,names)
-for sp in dups{
-self.err("E0201",sp.lo,sp.hi)
+for dup in dups{
+self.err("E0201",dup.0.lo,dup.0.hi,"method `{dup.1}` is already defined for this type")
 }
 }
 some(tname)=>{
@@ -932,7 +976,9 @@ some(td)=>local_trait=td.item.is_some()
 none=>{}
 }
 if not local_type and not local_trait{
-self.err("E0423",target_span.lo,target_span.hi)
+var d=diag.error("E0423",target_span.lo,target_span.hi,"cannot implement `{tname}` for `{self.show(im.target)}`: neither is defined in this module")
+d.note("orphan rule: an impl lives with its trait or its type, so two packages can never conflict")
+self.findings.push(d)
 continue
 }
 var derived=false
@@ -941,7 +987,7 @@ TAdt(id,_)=>derived=self.derives.get(id).unwrap_or([]).contains(tname)
 _=>{}
 }
 if derived or seen_trait.contains((tname,head)){
-self.err("E0424",target_span.lo,target_span.hi)
+self.err("E0424",target_span.lo,target_span.hi,"`{tname}` is implemented more than once for `{self.show(im.target)}`")
 continue
 }
 seen_trait.push((tname,head))
@@ -957,7 +1003,7 @@ none=>return
 }
 if im.trait_args.len()!=tdef.generics.len(){
 match ast_impl.trait_{
-some(t)=>self.err("E0300",t.span.lo,t.span.hi)
+some(t)=>self.err("E0300",t.span.lo,t.span.hi,"trait `{tname}` takes {tdef.generics.len()} generic argument(s)")
 none=>{}
 }
 return
@@ -980,7 +1026,12 @@ found=some(m)
 }
 match found{
 none=>{
-self.err("E0421",f.name.span.lo,f.name.span.hi)
+var d=diag.error("E0421",f.name.span.lo,f.name.span.hi,"`{sig.name}` is not a method of trait `{tname}`")
+match resolver.suggest(sig.name,tdef.methods.map(|m|m.sig.name)){
+some(sg)=>d.guess_fix(f.name.span.lo,f.name.span.hi,sg)
+none=>{}
+}
+self.findings.push(d)
 continue
 }
 some(tm)=>{
@@ -998,19 +1049,28 @@ types_ok=false
 }
 }
 if not modes_ok or not types_ok or tm.sig.generics.len()!=sig.generics.len(){
-self.err("E0422",f.name.span.lo,f.name.span.hi)
+let want=self.sig_text(tm.sig,names,tys)
+self.err("E0422",f.name.span.lo,f.name.span.hi,"method `{sig.name}` does not match trait `{tname}`; expected `{want}`")
 }
 }
 }
 }
-var missing=0
+var missing:List[TraitMethod]=[]
 for m in tdef.methods{
 if not m.has_default and not im.methods.any(|s|s.name==m.sig.name){
-missing+=1
+missing.push(m)
 }
 }
-if missing>0{
-self.err("E0420",ast_impl.target.span.lo,ast_impl.target.span.hi)
+if not missing.is_empty(){
+let shown=missing.map(|m|"`{m.sig.name}`")
+var stubs=""
+for m in missing{
+stubs="{stubs}    {self.sig_text(m.sig, names, tys)} \{\n        todo()\n    \}\n"
+}
+let close=self.items[im.item].span.hi-1
+var d=diag.error("E0420",ast_impl.target.span.lo,ast_impl.target.span.hi,"missing method{if missing.len()==1{""}else{"s"}} {shown.join(", ")} of trait `{tname}`")
+d.fix(close,close,stubs)
+self.findings.push(d)
 }
 }
 }

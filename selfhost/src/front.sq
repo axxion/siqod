@@ -1,25 +1,94 @@
 // The front end for a path: a single file, or a file of a package together with the modules it imports.
 use std.fs
 use pkg.ast
+use pkg.diag
 use pkg.lower
 use pkg.package
+use pkg.parser
 use pkg.sir
 use pkg.tyctx
-/// The lowered program (with reference counting when asked) of the program that starts at `path`:
-/// functions, type context, index of `main`, library of each foreign function, whether it uses `comptime`.
-pub fn program_at(path:Str,stddir:Str,with_rc:Bool,with_comptime:Bool)->Res[(List[sir.Func],tyctx.Cx,Opt[Int],Map[Str,Str],Bool),Str]!fs{
+/// Why a program could not be lowered: a message (an unreadable file, a broken manifest) or diagnostics
+/// against the text they refer to.
+pub struct Failure{
+pub message:Str
+pub diags:List[diag.Diag]
+pub source:diag.Source
+}
+fn failed(message:Str)->Failure{
+Failure{message:message,diags:[],source:diag.source("","")}
+}
+/// The file a program starts at: `path` itself, or `src/main.sq` of the package in the directory `path`.
+pub fn main_file(path:Str)->Str!fs{
+if fs.exists("{path}/siq.toml"){
+return if path=="."{"src/main.sq"}else{"{path}/src/main.sq"}
+}
+path
+}
+/// The diagnostics of the program that starts at `path` (the checks only: no lowering, no `comptime`), with the
+/// text they refer to.
+pub fn check_at(path:Str,stddir:Str)->Res[(List[diag.Diag],diag.Source),Str]!fs{
 match package.root_of(path){
 some(root)=>{
 let p=package.load(root,path)?
-lower.program_items(p.items,p.text,stddir,with_rc,with_comptime)
+let source=diag.source_parts(p.text,p.parts)
+if diag.has_syntax_errors(p.diags){
+return ok((diag.sorted(p.diags),source))
+}
+let c=lower.check_items(p.items,p.text,stddir,p.diags)?
+ok((diag.sorted(c.found),source))
 }
 none=>{
 let text=match fs.read_text(path){
 ok(t)=>t
 err(_)=>return err("cannot read `{path}`")
 }
-lower.program_libs(text,stddir,with_rc,with_comptime)
+let parsed=parser.parse_with(text,0,text.byte_len(),[])
+let source=diag.source(path,text)
+if diag.has_syntax_errors(parsed.1){
+return ok((diag.sorted(parsed.1),source))
 }
+let c=lower.check_items(parsed.0.items,text,stddir,parsed.1)?
+ok((diag.sorted(c.found),source))
+}
+}
+}
+/// The lowered program (with reference counting when asked) of the program that starts at `path`, with its
+/// warnings and the text they refer to; or the errors.
+pub fn program_diag_at(path:Str,stddir:Str,with_rc:Bool,with_comptime:Bool)->Res[(lower.Lowered,List[diag.Diag],diag.Source),Failure]!fs{
+match package.root_of(path){
+some(root)=>{
+let p=match package.load(root,path){
+ok(x)=>x
+err(e)=>return err(failed(e))
+}
+let source=diag.source_parts(p.text,p.parts)
+if diag.has_syntax_errors(p.diags){
+return err(Failure{message:"",diags:diag.sorted(p.diags),source:source})
+}
+match lower.program_items_diag(p.items,p.text,stddir,with_rc,with_comptime,p.diags){
+ok(r)=>ok((r.0,r.1,source))
+err(ds)=>err(Failure{message:"",diags:ds,source:source})
+}
+}
+none=>{
+let text=match fs.read_text(path){
+ok(t)=>t
+err(_)=>return err(failed("cannot read `{path}`"))
+}
+let source=diag.source(path,text)
+match lower.program_diag(text,stddir,with_rc,with_comptime){
+ok(r)=>ok((r.0,r.1,source))
+err(ds)=>err(Failure{message:"",diags:ds,source:source})
+}
+}
+}
+}
+/// The lowered program (with reference counting when asked) of the program that starts at `path`:
+/// functions, type context, index of `main`, library of each foreign function, whether it uses `comptime`.
+pub fn program_at(path:Str,stddir:Str,with_rc:Bool,with_comptime:Bool)->Res[lower.Lowered,Str]!fs{
+match program_diag_at(path,stddir,with_rc,with_comptime){
+ok(r)=>ok(r.0)
+err(f)=>err(if f.message!=""{f.message}else{lower.heads(f.diags)})
 }
 }
 /// The lowered program of `path` in the format of `siq sir --lowered`.

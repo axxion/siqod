@@ -6,7 +6,7 @@ on every source file of the repository, and on broken copies of them, the two mu
 | Part | Status |
 |---|---|
 | `src/lexer.sq` | Done. Prints what `siq lex` prints for the Rust lexer. |
-| `src/tree.sq`, `src/parser.sq` | Done for valid programs: the same syntax tree as `compiler/src/parser.rs`, printed like `siq parse`. Error recovery and diagnostics are not reproduced. |
+| `src/tree.sq`, `src/parser.sq` | Done: the same syntax tree as `compiler/src/parser.rs`, printed like `siq parse`, and the same syntax errors with the same recovery (lexer and parser diagnostics, messages and fixes included). |
 | `src/fmt.sq` | Done: same output as `compiler/src/fmt.rs`, including which texts it refuses. |
 | `src/resolver.sq`, `src/stdlink.sq` | Done: name resolution, same output as `siq resolve`. |
 | `src/types.sq`, `src/tyctx.sq` | Done: type collection, same output as `siq types`. |
@@ -21,11 +21,14 @@ on every source file of the repository, and on broken copies of them, the two mu
 | `src/elf.sq`, `src/pe.sq`, `src/bytes.sq` | Done: the ELF (static and dynamic) and PE writers; the executable of a program is byte for byte the Rust compiler's. |
 | `src/qualify.sq`, `src/package.sq`, `src/front.sq` | Done: packages (`siq.toml`, `use pkg.x` modules, dependencies by `path`, qualified names), same lowered program as Rust. |
 | `src/interp.sq`, `src/wide.sq`, `src/ctfe.sq` | Done: `comptime`. An SIR interpreter (same traps, fuel and recursion limit as `interp.rs`, 128-bit exact integer checks, the pure library operations) and the pass that puts the values in place of the calls, as `comptime.rs`; it runs between lowering and reference counting. |
+| `src/diag.sq`, `src/check.sq` | Done: diagnostics as `diag.rs` and `source.rs` have them (code, severity, message, span, fixes, notes) and the three renderers (human, `--json`, `--brief`); `selfhost check`. Every pass reports with the messages, notes, fixes and spelling suggestions of its Rust counterpart: lexer, parser, resolver, type collection, type checking (exhaustiveness witnesses, contracts, `?` rules, traits and methods), effects, ownership, `comptime`, package modules (`E0201`, `E0205`, `E0212`). |
 | `src/build.sq` | Done: `selfhost build`, a usable compiler. |
 
 ## Using it as a compiler
 
-`selfhost build [PATH] [-o OUT] [--target windows|linux] [--std DIR] [--check-leaks]` compiles the file or package at PATH (a directory with a `siq.toml`, or a file under a package's `src`; the working directory when absent). The output defaults to `target/NAME` for a package, or the file name with `.exe`/no extension. `--std` is the directory of the standard library sources (`compiler/std`; found automatically from the repository root or `selfhost/`). The target defaults to the host. It assumes a valid program (no diagnostics yet); `comptime` expressions are evaluated like the Rust compiler does, and a failing one is reported as `error[E0444]: ...` with status 1. Files written for Linux have no execute bit when the compiler runs on Windows.
+`selfhost build [PATH] [-o OUT] [--target windows|linux] [--std DIR] [--check-leaks]` compiles the file or package at PATH (a directory with a `siq.toml`, or a file under a package's `src`; the working directory when absent). The output defaults to `target/NAME` for a package, or the file name with `.exe`/no extension. `--std` is the directory of the standard library sources (`compiler/std`; found automatically from the repository root or `selfhost/`). The target defaults to the host. A program with errors is refused like `siq build` refuses it: the diagnostics are printed (sorted by position, as `siq check` prints them, but on standard output) and the status is 1, nothing is written. Warnings are printed and the program is built. `comptime` expressions are evaluated like the Rust compiler does, and a failing one is reported as `error[E0444]: ...` with its source line. Files written for Linux have no execute bit when the compiler runs on Windows.
+
+`selfhost check [PATH...] [--json|--brief] [--std DIR]` prints what `siq check` prints (`ok` when there is nothing to report; status 1 on errors) for each file or package, with the file name and line of each package module. `compiler/tests/selfhost.rs` compares the output byte for byte on about 95 broken programs in `compiler/tests/diag` (every code the checker reports for a single file or package, human, JSON and one-line forms) and on mutated copies of the examples and benchmarks. Not yet: the capability checks of dependencies (`E0214`), import cycles (`E0213`) and `siq.lock` (SH.9c).
 
 ## Bootstrap
 

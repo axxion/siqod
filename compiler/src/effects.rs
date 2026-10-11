@@ -361,6 +361,8 @@ pub fn check(module: &Module, res: &Resolution, cx: &TyCtx, tr: &TypeckResult, d
                 }
             }
             let entry = effects.entry(f.decl.name.name.clone()).or_default();
+            // Two functions with one name (an error reported elsewhere) must not undo each other forever.
+            set.extend(entry.iter().cloned());
             if *entry != set {
                 *entry = set;
                 changed = true;

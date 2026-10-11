@@ -3,6 +3,7 @@
 // have theirs inferred to a fixpoint and exposed to their callers.
 use std.fs
 use pkg.ast
+use pkg.diag
 use pkg.lexer
 use pkg.parser
 use pkg.resolver
@@ -45,14 +46,14 @@ body:Body
 unsafe_depth:Int
 // Effects discharged by enclosing `with` handlers.
 handled:List[Str]
-found:List[(Str,Int,Int)]
+found:List[diag.Diag]
 }
 fn new_walker(ck:typeck.Ck,inferred:Map[Str,Bool])->Walker{
 Walker{uses:ck.uses,cx:ck.cx,etypes:ck.expr_types,inferred:inferred,body:Body{sites:[],calls:[]},unsafe_depth:0,handled:[],found:[]}
 }
 impl Walker{
-fn err(mut self,code:Str,span:ast.Span){
-self.found.push((code,span.lo,span.hi))
+fn err(mut self,code:Str,span:ast.Span,msg:Str){
+self.found.push(diag.error(code,span.lo,span.hi,msg))
 }
 fn perform(mut self,effect:Str,span:ast.Span){
 for e in expand([effect]){
@@ -92,9 +93,12 @@ _=>false
 _=>false
 }
 }
-fn require_unsafe_block(mut self,span:ast.Span){
+fn require_unsafe_block(mut self,span:ast.Span,what:Str){
 if self.unsafe_depth==0{
-self.err("E0441",span)
+var d=diag.error("E0441",span.lo,span.hi,"{what} must be inside an `unsafe \{ \}` block")
+d.fix(span.lo,span.lo,"unsafe \{ ")
+d.fix(span.hi,span.hi," \}")
+self.found.push(d)
 }
 }
 // A call through an imported `std` module that has no shipped signatures, named after an
@@ -236,7 +240,9 @@ none=>{}
 }
 for s in fresh{
 if s.0!="panic"{
-self.err("E0443",s.1)
+var d=diag.error("E0443",s.1.lo,s.1.hi,"`comptime` code must be pure, but it performs `!{s.0}`")
+d.note("move the effect out of the `comptime` expression")
+self.found.push(d)
 break
 }
 }
@@ -326,7 +332,7 @@ let id=pair.1
 match self.def(id){
 some(Item(_))=>{
 if self.is_extern(id){
-self.require_unsafe_block(e.span)
+self.require_unsafe_block(e.span,"the foreign call `{name}`")
 self.perform("ffi",e.span)
 self.perform("unsafe",e.span)
 }else{
@@ -338,7 +344,7 @@ some(Builtin)=>{
 if name=="panic"or name=="todo"or name=="unreachable"{
 self.perform("panic",e.span)
 }else if name=="asm"{
-self.require_unsafe_block(e.span)
+self.require_unsafe_block(e.span,"`asm`")
 self.perform("unsafe",e.span)
 }
 return
@@ -395,17 +401,20 @@ public:Bool
 is_member:Bool
 body:Body
 }
-fn walk_expr(ck:typeck.Ck,inferred:Map[Str,Bool],e:ast.Expr,found:List[(Str,Int,Int)])->(Body,List[(Str,Int,Int)]){
+fn walk_expr(ck:typeck.Ck,inferred:Map[Str,Bool],e:ast.Expr,found:List[diag.Diag])->(Body,List[diag.Diag]){
 var w=new_walker(ck,inferred)
 w.found=found
 w.expr(e)
 (w.body,w.found)
 }
-fn walk_block(ck:typeck.Ck,inferred:Map[Str,Bool],b:ast.Block,found:List[(Str,Int,Int)])->(Body,List[(Str,Int,Int)]){
+fn walk_block(ck:typeck.Ck,inferred:Map[Str,Bool],b:ast.Block,found:List[diag.Diag])->(Body,List[diag.Diag]){
 var w=new_walker(ck,inferred)
 w.found=found
 w.block(b)
 (w.body,w.found)
+}
+fn show_eff(e:Str)->Str{
+if e.starts_with("the effects"){e}else{"`!{e}`"}
 }
 fn show_first(b:Body)->Opt[(Str,ast.Span)]{
 if not b.sites.is_empty(){
@@ -417,8 +426,8 @@ return some(("the effects of `{b.calls[0].0}`",b.calls[0].1))
 none
 }
 /// The findings of effect checking over the first `nuser` items of the program.
-pub fn check(ck:typeck.Ck,nuser:Int)->List[(Str,Int,Int)]{
-var found:List[(Str,Int,Int)]=[]
+pub fn check(ck:typeck.Ck,nuser:Int)->List[diag.Diag]{
+var found:List[diag.Diag]=[]
 // Private top-level functions without declared effects are inferred.
 var inferred:Map[Str,Bool]=Map.new()
 for i in 0..nuser{
@@ -472,7 +481,7 @@ for c in conds{
 let r=walk_expr(ck,inferred,c,found)
 found=r.1
 match show_first(r.0){
-some(s)=>found.push(("E0442",s.1.lo,s.1.hi))
+some(s)=>found.push(diag.error("E0442",s.1.lo,s.1.hi,"contracts must be pure, but this performs {show_eff(s.0)}"))
 none=>{}
 }
 }
@@ -494,6 +503,10 @@ for c in f.body.calls{
 for x in effects.get(c.0).unwrap_or([]){
 set.push(x)
 }
+}
+// Two functions with one name (an error reported elsewhere) must not undo each other forever.
+for x in effects.get(f.decl.name.name).unwrap_or([]){
+set.push(x)
 }
 let sorted_set=set.sorted().unique()
 if effects.get(f.decl.name.name).unwrap_or([])!=sorted_set or not effects.contains(f.decl.name.name){
@@ -543,7 +556,8 @@ missing.push(("io",sp))
 }
 }
 for m in missing{
-found.push(("E0440",m.1.lo,m.1.hi))
+let what=if f.public{"declare"}else{"declare (or remove the effect list to have it inferred)"}
+found.push(diag.fixed("E0440",m.1.lo,m.1.hi,"`{f.decl.name.name}` performs `!{m.0}` here, but its signature does not {what} it",f.decl.sig_end,f.decl.sig_end," !{m.0}"))
 }
 if f.is_member{
 // Trait signatures may declare more than one implementation uses.
@@ -553,7 +567,10 @@ for d in f.decl.effects{
 let covered=expand([d.name])
 let used=d.name=="alloc"or performed.any(|p|covered.contains(p.0))
 if not used{
-found.push(("W0006",d.span.lo,d.span.hi))
+var w=diag.warning("W0006",d.span.lo,d.span.hi,"`{f.decl.name.name}` declares `!{d.name}` but never performs it")
+w.fix(if d.span.lo>0{d.span.lo-1}else{0},d.span.hi,"")
+w.note("precise effect lists let callers and the optimizer rely on them")
+found.push(w)
 }
 }
 }
@@ -575,7 +592,7 @@ first=some((es[0],call.1))
 }
 }
 match first{
-some(s)=>found.push(("E0442",s.1.lo,s.1.hi))
+some(s)=>found.push(diag.error("E0442",s.1.lo,s.1.hi,"constant `{c.name.name}` must be pure, but this performs {show_eff(s.0)}"))
 none=>{}
 }
 }
@@ -611,8 +628,8 @@ ck.finish()
 let limit=src.byte_len()
 var out:List[Str]=[]
 for f in check(ck,user.items.len()){
-if f.1<limit{
-out.push("X {f.0} {f.1} {f.2}")
+if f.lo<limit{
+out.push("X {f.code} {f.lo} {f.hi}")
 }
 }
 out.push("")

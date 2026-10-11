@@ -1,7 +1,7 @@
 // Pattern exhaustiveness and reachability, as `compiler/src/exhaust.rs` (Maranget, "Warnings for
 // pattern matching"): a pattern vector is useful with respect to a matrix of earlier rows if some
-// value matches it and none of the rows. Only the yes/no answer is kept: the checker reports a
-// finding, not the missing pattern.
+// value matches it and none of the rows. `useful` answers yes or no; `useful_w` also builds a witness,
+// the missing pattern the diagnostics show and insert as a ready-made arm.
 use pkg.ast
 use pkg.types
 @derive(Eq)
@@ -493,4 +493,229 @@ for r in rows{
 out=heads_go(r[0],out)
 }
 out
+}
+// ------------------------------------------------------------ witnesses
+// A concrete value no row matches, as a pattern shape.
+pub enum Wit{
+WWild
+WCtor(Ctor,List[Wit])
+}
+fn wit_wilds(n:Int)->List[Wit]{
+var out:List[Wit]=[]
+for _i in 0..n{
+out.push(Wit.WWild)
+}
+out
+}
+// `c(w[..arity])` followed by the rest of `w`.
+fn rebuild(c:Ctor,arity:Int,w:List[Wit])->List[Wit]{
+var head:List[Wit]=[]
+var rest:List[Wit]=[]
+for i in 0..w.len(){
+if i<arity{
+head.push(w[i])
+}else{
+rest.push(w[i])
+}
+}
+var out:List[Wit]=[Wit.WCtor(c,head)]
+for x in rest{
+out.push(x)
+}
+out
+}
+fn wit_to_pat(w:Wit)->P{
+match w{
+WWild=>P.PWild
+WCtor(c,args)=>P.PCtor(c,args.map(|a|wit_to_pat(a)))
+}
+}
+fn wit_cons(h:Wit,rest:List[Wit])->List[Wit]{
+var out:List[Wit]=[h]
+for x in rest{
+out.push(x)
+}
+out
+}
+impl Matcher{
+// `some(witness)` if `v` matches a value that no row of `rows` matches.
+pub fn useful_w(mut self,rows:List[List[P]],v:List[P],tys:List[types.Ty])->Opt[List[Wit]]{
+if v.is_empty(){
+return if rows.is_empty(){some([])}else{none}
+}
+match v[0]{
+POr(alts)=>{
+for a in alts{
+match self.useful_w(rows,cons(a,v),tys){
+some(w)=>return some(w)
+none=>{}
+}
+}
+none
+}
+PCtor(c,args)=>{
+let sub=self.arg_tys(tys[0],c)
+let arity=args.len()
+let m=specialize_rows(rows,c,arity)
+var ntys:List[types.Ty]=[]
+if sub.len()==arity{
+ntys=sub
+}else{
+for _i in 0..arity{
+ntys.push(types.Ty.TError)
+}
+}
+for t in tail_tys(tys){
+ntys.push(t)
+}
+match self.useful_w(m,append(args,tail(v)),ntys){
+some(w)=>some(rebuild(c,arity,w))
+none=>none
+}
+}
+PWild=>{
+let hs=heads(rows)
+let all=self.all_ctors(tys[0])
+var first_missing:Opt[Ctor]=none
+var complete=false
+match all{
+some(cs)=>{
+complete=true
+for c in cs{
+if not hs.any(|h|covers(h,c)){
+complete=false
+if first_missing.is_none(){
+first_missing=some(c)
+}
+}
+}
+if complete{
+for c in cs{
+let sub=self.arg_tys(tys[0],c)
+let arity=sub.len()
+let m=specialize_rows(rows,c,arity)
+var ntys=sub
+for t in tail_tys(tys){
+ntys.push(t)
+}
+match self.useful_w(m,append(wilds(arity),tail(v)),ntys){
+some(w)=>return some(rebuild(c,arity,w))
+none=>{}
+}
+}
+return none
+}
+}
+none=>{}
+}
+var w=match self.useful_w(default_rows(rows),tail(v),tail_tys(tys)){
+some(x)=>x
+none=>return none
+}
+var head=Wit.WWild
+match first_missing{
+some(c)=>{
+let n=self.arg_tys(tys[0],c).len()
+head=Wit.WCtor(c,wit_wilds(n))
+}
+none=>{}
+}
+w=wit_cons(head,w)
+some(w)
+}
+}
+}
+// Up to `limit` missing patterns, rendered as Siqod source.
+pub fn missing_list(mut self,rows:List[P],ty:types.Ty,limit:Int)->List[Str]{
+var m:List[List[P]]=[]
+for p in rows{
+m.push([p])
+}
+var out:List[Str]=[]
+while out.len()<limit{
+let w=match self.useful_w(m,[P.PWild],[ty]){
+some(x)=>x
+none=>break
+}
+out.push(self.show(w[0],ty))
+var is_wild=false
+match w[0]{
+WWild=>is_wild=true
+_=>{}
+}
+if is_wild{
+break
+}
+m.push([wit_to_pat(w[0])])
+}
+out
+}
+pub fn show_variant(self,vi:Int,n:Int,ty:types.Ty)->Str{
+self.show(Wit.WCtor(Ctor.CVariant(vi),wit_wilds(n)),ty)
+}
+pub fn show(self,w:Wit,ty:types.Ty)->Str{
+match w{
+WWild=>"_"
+WCtor(c,args)=>{
+let tys=self.arg_tys(ty,c)
+var parts:List[Str]=[]
+for i in 0..args.len(){
+parts.push(self.show(args[i],if i<tys.len(){tys[i]}else{types.Ty.TError}))
+}
+match ty{
+TAdt(id,_)=>{
+let def=self.adts[id]
+match c{
+CVariant(i)=>{
+match def.kind{
+EnumKind(vs)=>{
+let v=vs[i]
+if v.fields.is_empty(){
+v.name
+}else if v.named{
+var fs:List[Str]=[]
+let n=if v.fields.len()<parts.len(){v.fields.len()}else{parts.len()}
+for k in 0..n{
+if parts[k]!="_"{
+fs.push("{v.fields[k].name}: {parts[k]}")
+}
+}
+if fs.is_empty(){"{v.name} \{ .. \}"}else{"{v.name} \{ {fs.join(", ")}, .. \}"}
+}else{
+"{v.name}({parts.join(", ")})"
+}
+}
+StructKind(_)=>"_"
+}
+}
+CSingle=>{
+match def.kind{
+StructKind(fs)=>{
+var named:List[Str]=[]
+let n=if fs.len()<parts.len(){fs.len()}else{parts.len()}
+for k in 0..n{
+if parts[k]!="_"{
+named.push("{fs[k].name}: {parts[k]}")
+}
+}
+if named.is_empty(){"{def.name} \{ .. \}"}else{"{def.name} \{ {named.join(", ")}, .. \}"}
+}
+EnumKind(_)=>"_"
+}
+}
+_=>"_"
+}
+}
+TUnit=>"()"
+_=>{
+match c{
+CSingle=>"({parts.join(", ")})"
+CBool(b)=>"{b}"
+_=>"_"
+}
+}
+}
+}
+}
+}
 }

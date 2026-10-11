@@ -1,0 +1,352 @@
+// Diagnostics, as `compiler/src/diag.rs` and `source.rs` define them: a code, a severity, a message,
+// a span and the fixes and notes that go with it, rendered for people (`render_human`), for scripts
+// (`render_json`) and as one line each (`render_brief`).
+/// A replacement of the text between `lo` and `hi` (an insertion when they are equal).
+pub struct Fix{
+pub lo:Int
+pub hi:Int
+pub text:Str
+}
+/// One finding. All `fixes` of a diagnostic form a single patch.
+pub struct Diag{
+pub code:Str
+pub warning:Bool
+pub msg:Str
+pub lo:Int
+pub hi:Int
+pub fixes:List[Fix]
+pub notes:List[Str]
+// The fix is a likely guess (a spelling suggestion).
+pub guess:Bool
+}
+pub fn error(code:Str,lo:Int,hi:Int,msg:Str)->Diag{
+Diag{code:code,warning:false,msg:msg,lo:lo,hi:hi,fixes:[],notes:[],guess:false}
+}
+pub fn warning(code:Str,lo:Int,hi:Int,msg:Str)->Diag{
+Diag{code:code,warning:true,msg:msg,lo:lo,hi:hi,fixes:[],notes:[],guess:false}
+}
+impl Diag{
+pub fn fix(mut self,lo:Int,hi:Int,text:Str){
+self.fixes.push(Fix{lo:lo,hi:hi,text:text})
+}
+/// A fix that is a likely guess, such as the closest known name.
+pub fn guess_fix(mut self,lo:Int,hi:Int,text:Str){
+self.guess=true
+self.fixes.push(Fix{lo:lo,hi:hi,text:text})
+}
+pub fn note(mut self,text:Str){
+self.notes.push(text)
+}
+/// Whether the patch applies without `--all`: not a guess, and no `todo()` placeholder.
+pub fn safe_fix(self)->Bool{
+if self.fixes.is_empty()or self.guess{
+return false
+}
+for f in self.fixes{
+if f.text.contains("todo()"){
+return false
+}
+}
+true
+}
+}
+/// A diagnostic with one fix.
+pub fn fixed(code:Str,lo:Int,hi:Int,msg:Str,fix_lo:Int,fix_hi:Int,text:Str)->Diag{
+var d=error(code,lo,hi,msg)
+d.fix(fix_lo,fix_hi,text)
+d
+}
+pub fn has_errors(diags:List[Diag])->Bool{
+for d in diags{
+if not d.warning{
+return true
+}
+}
+false
+}
+/// Lexer and parser errors (E00xx, E01xx): the semantic passes are skipped when present.
+pub fn has_syntax_errors(diags:List[Diag])->Bool{
+for d in diags{
+if not d.warning and(d.code.starts_with("E00")or d.code.starts_with("E01")){
+return true
+}
+}
+false
+}
+/// The diagnostics ordered by position (equal positions keep their order).
+pub fn sorted(diags:List[Diag])->List[Diag]{
+if diags.len()<2{
+return diags
+}
+let mid=diags.len()/2
+var left:List[Diag]=[]
+var right:List[Diag]=[]
+for i in 0..diags.len(){
+if i<mid{
+left.push(diags[i])
+}else{
+right.push(diags[i])
+}
+}
+let a=sorted(left)
+let b=sorted(right)
+var out:List[Diag]=[]
+var i=0
+var j=0
+while i<a.len()and j<b.len(){
+if b[j].lo<a[i].lo{
+out.push(b[j])
+j+=1
+}else{
+out.push(a[i])
+i+=1
+}
+}
+while i<a.len(){
+out.push(a[i])
+i+=1
+}
+while j<b.len(){
+out.push(b[j])
+j+=1
+}
+out
+}
+// ------------------------------------------------------------------ source files
+/// One file of a program: its name and where it lies in the joined text.
+pub struct Part{
+pub name:Str
+pub lo:Int
+pub hi:Int
+}
+/// Source text with the files it is made of; line numbers are counted within each file.
+pub struct Source{
+pub name:Str
+pub text:Str
+pub parts:List[Part]
+starts:List[Int]
+}
+pub fn source(name:Str,text:Str)->Source{
+Source{name:name,text:text,parts:[Part{name:name,lo:0,hi:text.byte_len()}],starts:[]}
+}
+pub fn source_parts(text:Str,parts:List[Part])->Source{
+Source{name:parts[0].name,text:text,parts:parts,starts:[]}
+}
+fn char_count(s:Str)->Int{
+var n=0
+for k in 0..s.byte_len(){
+let b=s.byte_at(k)
+if b<128 or b>=192{
+n+=1
+}
+}
+n
+}
+impl Source{
+fn prepare(mut self){
+if self.starts.is_empty(){
+var starts=[0]
+for k in 0..self.text.byte_len(){
+if self.text.byte_at(k)==10{
+starts.push(k+1)
+}
+}
+self.starts=starts
+}
+}
+/// The index of the part holding byte `pos` (the last one for positions beyond the text).
+fn part_at(self,pos:Int)->Int{
+var k=self.parts.len()-1
+while k>0{
+if self.parts[k].lo<=pos{
+return k
+}
+k-=1
+}
+0
+}
+/// The 0-based line of `pos`.
+fn line_of(mut self,pos:Int)->Int{
+self.prepare()
+var lo=0
+var hi=self.starts.len()-1
+while lo<hi{
+let mid=(lo+hi+1)/2
+if self.starts[mid]<=pos{
+lo=mid
+}else{
+hi=mid-1
+}
+}
+lo
+}
+/// 1-based (line, column) in the joined text; the column counts code points.
+fn line_col(mut self,pos:Int)->(Int,Int){
+let line=self.line_of(pos)
+let start=self.starts[line]
+let end=if pos<self.text.byte_len(){pos}else{self.text.byte_len()}
+(line+1,char_count(self.text.byte_slice(start,end))+1)
+}
+/// The file name and the 1-based line and column of `pos`, counted within its file.
+pub fn locate(mut self,pos:Int)->(Str,Int,Int){
+let k=self.part_at(pos)
+let lc=self.line_col(pos)
+let first=self.line_col(self.parts[k].lo).0
+(self.parts[k].name,lc.0-first+1,lc.1)
+}
+/// The line holding `pos`, without its line break.
+pub fn line_text_at(mut self,pos:Int)->Str{
+let line=self.line_of(pos)
+let start=self.starts[line]
+var end=if line+1<self.starts.len(){self.starts[line+1]}else{self.text.byte_len()}
+while end>start and(self.text.byte_at(end-1)==10 or self.text.byte_at(end-1)==13){
+end-=1
+}
+self.text.byte_slice(start,end)
+}
+pub fn slice(self,lo:Int,hi:Int)->Str{
+let n=self.text.byte_len()
+let a=if lo<n{lo}else{n}
+let b=if hi<n{hi}else{n}
+self.text.byte_slice(a,if b<a{a}else{b})
+}
+}
+// ------------------------------------------------------------------ rendering
+/// The diagnostics as `siq check` prints them.
+pub fn render_human(diags:List[Diag],src:Source)->Str{
+var s=src
+var out:List[Str]=[]
+for d in diags{
+let at=s.locate(d.lo)
+let sev=if d.warning{"warning"}else{"error"}
+out.push("{sev}[{d.code}]: {d.msg}\n  --> {at.0}:{at.1}:{at.2}\n")
+let text=s.line_text_at(d.lo)
+let cut=s.slice(d.lo,d.hi)
+var width=0
+for ch in cut.chars(){
+if ch=='\n'{
+break
+}
+width+=1
+}
+if width<1{
+width=1
+}
+out.push("   | {text}\n   | {" ".repeat(at.2-1)}{"^".repeat(width)}\n")
+for f in d.fixes{
+let fl=s.locate(f.lo)
+if f.hi==f.lo{
+out.push("   = fix: insert `{f.text}` at {fl.1}:{fl.2}\n")
+}else{
+out.push("   = fix: replace `{s.slice(f.lo, f.hi)}` at {fl.1}:{fl.2} with `{f.text}`\n")
+}
+}
+for n in d.notes{
+out.push("   = note: {n}\n")
+}
+}
+Str.join_all(out)
+}
+/// One line per finding: `file:line:col code message`, then the fix.
+pub fn render_brief(diags:List[Diag],src:Source)->Str{
+var s=src
+var out:List[Str]=[]
+for d in diags{
+let at=s.locate(d.lo)
+let warn=if d.warning{" (warning)"}else{""}
+var line="{at.0}:{at.1}:{at.2} {d.code}{warn} {d.msg.replace("\n", " ")}"
+if not d.fixes.is_empty(){
+line="{line}{if d.guess{" | fix? "}else{" | fix "}}"
+var edits:List[Str]=[]
+for f in d.fixes{
+let fl=s.locate(f.lo)
+let place=if fl.1==at.1 and fl.2==at.2{""}else{"@{fl.1}:{fl.2} "}
+if f.hi==f.lo{
+edits.push("{place}+{f.text}")
+}else{
+edits.push("{place}{s.slice(f.lo, f.hi)}=>{f.text}")
+}
+}
+line="{line}{edits.join(" ; ")}"
+}
+out.push("{line}\n")
+}
+Str.join_all(out)
+}
+fn hex4(n:Int)->Str{
+let h=n.hex()
+"{"0".repeat(4-h.len())}{h}"
+}
+/// `s` as a JSON string.
+pub fn json_str(s:Str)->Str{
+var out:List[Str]=["\""]
+var from=0
+for k in 0..s.byte_len(){
+let b=s.byte_at(k)
+var rep=""
+if b==34{
+rep="\\\""
+}else if b==92{
+rep="\\\\"
+}else if b==10{
+rep="\\n"
+}else if b==13{
+rep="\\r"
+}else if b==9{
+rep="\\t"
+}else if b<32{
+rep="\\u{hex4(b)}"
+}
+if rep!=""{
+out.push(s.byte_slice(from,k))
+out.push(rep)
+from=k+1
+}
+}
+out.push(s.byte_slice(from,s.byte_len()))
+out.push("\"")
+Str.join_all(out)
+}
+/// The diagnostics of one file as a JSON object.
+pub fn render_json(diags:List[Diag],src:Source)->Str{
+var s=src
+var errors=0
+for d in diags{
+if not d.warning{
+errors+=1
+}
+}
+var out:List[Str]=["\{\"file\":{json_str(src.name)},\"errors\":{errors},\"warnings\":{diags.len()-errors},\"diagnostics\":["]
+var first=true
+for d in diags{
+if not first{
+out.push(",")
+}
+first=false
+let at=s.locate(d.lo)
+let end=s.locate(if d.hi>d.lo{d.hi}else{d.lo})
+let sev=if d.warning{"warning"}else{"error"}
+out.push("\{\"code\":\"{d.code}\",\"severity\":\"{sev}\",\"msg\":{json_str(d.msg)},\"at\":\{\"file\":{json_str(at.0)},\"line\":{at.1},\"col\":{at.2},\"end_line\":{end.1},\"end_col\":{end.2},\"offset\":{d.lo},\"len\":{d.hi-d.lo}},\"fix\":[")
+var firstfix=true
+for f in d.fixes{
+if not firstfix{
+out.push(",")
+}
+firstfix=false
+let fl=s.locate(f.lo)
+out.push("\{\"line\":{fl.1},\"col\":{fl.2},\"offset\":{f.lo},\"len\":{f.hi-f.lo},\"with\":{json_str(f.text)}}")
+}
+out.push("],\"safe\":{d.safe_fix()},\"notes\":[")
+var firstnote=true
+for n in d.notes{
+if not firstnote{
+out.push(",")
+}
+firstnote=false
+out.push(json_str(n))
+}
+out.push("],\"explain\":\"siq explain {d.code}\"}")
+}
+out.push("]}")
+Str.join_all(out)
+}
