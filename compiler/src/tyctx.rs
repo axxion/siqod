@@ -13,60 +13,7 @@ use crate::types::*;
 pub const DERIVABLE: &[&str] = &["Eq", "Ord", "Hash", "Show", "Clone", "Default", "Json"];
 
 /// The prelude is ordinary Siqod source, compiled before every module.
-pub const PRELUDE: &str = r#"
-pub enum Order { Less, Equal, Greater }
-
-pub trait Eq {
-    fn eq(self, other: Self) -> Bool
-}
-pub trait Ord: Eq {
-    fn cmp(self, other: Self) -> Order
-}
-pub trait Hash {
-    fn hash(self) -> U64
-}
-pub trait Show {
-    fn show(self) -> Str
-}
-pub trait Clone {
-    fn clone(self) -> Self
-}
-pub trait Default {
-    fn default() -> Self
-}
-pub trait Add {
-    fn add(self, other: Self) -> Self
-}
-pub trait Sub {
-    fn sub(self, other: Self) -> Self
-}
-pub trait Mul {
-    fn mul(self, other: Self) -> Self
-}
-pub trait Div {
-    fn div(self, other: Self) -> Self
-}
-pub trait Rem {
-    fn rem(self, other: Self) -> Self
-}
-pub trait Neg {
-    fn neg(self) -> Self
-}
-pub trait Index[K, V] {
-    fn index(self, key: K) -> V
-}
-pub trait From[T] {
-    fn from(value: T) -> Self
-}
-pub trait Iter[T] {
-    fn next(mut self) -> Opt[T]
-}
-pub trait Send {
-}
-/// Values with a JSON form; see `std.json`.
-pub trait Json {
-}
-"#;
+pub const PRELUDE: &str = include_str!("../std/prelude_traits.sq");
 
 #[derive(Clone, Debug)]
 pub struct ParamSig {
@@ -1070,6 +1017,127 @@ impl<'a> Collector<'a> {
             _ => {}
         }
     }
+}
+
+/// One line describing a signature, in the format `selfhost` reproduces.
+pub fn sig_line(cx: &TyCtx, sig: &FnSig) -> String {
+    let mode = |m: ParamMode| match m {
+        ParamMode::Mut => "mut ",
+        ParamMode::Own => "own ",
+        ParamMode::Borrow => "",
+    };
+    let generics: Vec<String> = sig.generics.iter().map(|g| if g.bounds.is_empty() { g.name.clone() } else { format!("{}:{}", g.name, g.bounds.join("+")) }).collect();
+    let mut params: Vec<String> = vec![];
+    if let Some(m) = sig.self_mode {
+        params.push(format!("{}self", mode(m)));
+    }
+    for p in &sig.params {
+        params.push(format!("{}{}:{}", mode(p.mode), p.name, cx.show(p.ty)));
+    }
+    format!(
+        "{}[{}][{}]({}) -> {} !{} {} {}",
+        sig.name,
+        generics.join(","),
+        sig.effect_params.join(","),
+        params.join(", "),
+        cx.show(sig.ret),
+        sig.effects.join("!"),
+        if sig.public { "pub" } else { "priv" },
+        if sig.is_extern { "extern" } else { "native" }
+    )
+}
+
+/// Resolve and collect the single file `text` with the library it uses, and describe what the
+/// file declares: adts, functions, traits, impls, constants, derives and the findings of
+/// collection. `None` when it has syntax errors.
+pub fn dump(text: &str) -> Option<String> {
+    let file = crate::source::SourceFile::new("t.sq", text);
+    let mut diags = vec![];
+    let mut module = crate::parser::parse(&file, &mut diags);
+    if crate::diag::has_errors(&diags) {
+        return None;
+    }
+    let user_items = module.items.len();
+    crate::stdlib::link(&file, &mut module);
+    let mut found = vec![];
+    let _res = crate::resolve::resolve(&module, &mut found);
+    let mut found = vec![];
+    let cx = collect(&module, &mut found);
+    let user = text.len() as u32;
+    let mut out = String::new();
+    for (i, item) in module.items.iter().enumerate().take(user_items) {
+        match &item.kind {
+            ItemKind::Struct(_) | ItemKind::Enum(_) => {
+                let name = match &item.kind {
+                    ItemKind::Struct(s) => &s.name.name,
+                    ItemKind::Enum(e) => &e.name.name,
+                    _ => unreachable!(),
+                };
+                let id = cx.adt_by_name[name];
+                let def = cx.adt(id);
+                let kind = if matches!(def.kind, AdtKind::Struct(_)) { "struct" } else { "enum" };
+                out.push_str(&format!("A {} {kind} [{}] {} {:?}\n", def.name, def.generics.join(","), if def.public { "pub" } else { "priv" }, def.c_layout));
+                match &def.kind {
+                    AdtKind::Struct(fs) => {
+                        for f in fs {
+                            out.push_str(&format!("  f {} {} {}\n", f.name, cx.show(f.ty), if f.public { "pub" } else { "priv" }));
+                        }
+                    }
+                    AdtKind::Enum(vs) => {
+                        for v in vs {
+                            out.push_str(&format!("  v {} {}\n", v.name, if v.named { "named" } else { "tuple" }));
+                            for f in &v.fields {
+                                out.push_str(&format!("    f {} {}\n", f.name, cx.show(f.ty)));
+                            }
+                        }
+                    }
+                }
+                if let Some(d) = cx.derives.get(&id) {
+                    out.push_str(&format!("  derive {}\n", d.join(",")));
+                }
+            }
+            ItemKind::Fn(f) => {
+                if let Some(sig) = cx.fns.get(&f.name.name) {
+                    out.push_str(&format!("F {}\n", sig_line(&cx, sig)));
+                }
+            }
+            ItemKind::Extern(e) => {
+                for it in &e.items {
+                    if let ItemKind::Fn(f) = &it.kind
+                        && let Some(sig) = cx.fns.get(&f.name.name)
+                    {
+                        out.push_str(&format!("F {}\n", sig_line(&cx, sig)));
+                    }
+                }
+            }
+            ItemKind::Trait(t) => {
+                let def = &cx.traits[&t.name.name];
+                out.push_str(&format!("T {} [{}] : {}\n", def.name, def.generics.join(","), def.supertraits.join("+")));
+                for m in &def.methods {
+                    out.push_str(&format!("  m {} {}\n", sig_line(&cx, &m.sig), if m.has_default { "default" } else { "required" }));
+                }
+            }
+            ItemKind::Impl(_) => {
+                if let Some(im) = cx.impls.iter().find(|im| im.item as usize == i) {
+                    let args: Vec<String> = im.trait_args.iter().map(|a| cx.show(*a)).collect();
+                    let gs: Vec<String> = im.generics.iter().map(|g| if g.bounds.is_empty() { g.name.clone() } else { format!("{}:{}", g.name, g.bounds.join("+")) }).collect();
+                    out.push_str(&format!("I {}[{}] for {} [{}]\n", im.trait_.clone().unwrap_or("-".into()), args.join(","), cx.show(im.target), gs.join(",")));
+                    for m in &im.methods {
+                        out.push_str(&format!("  m {}\n", sig_line(&cx, m)));
+                    }
+                }
+            }
+            ItemKind::Const(c) => {
+                let ty = cx.consts.get(&c.name.name).copied().flatten();
+                out.push_str(&format!("C {} {}\n", c.name.name, ty.map_or("-".to_string(), |t| cx.show(t))));
+            }
+            ItemKind::Use(_) | ItemKind::TypeAlias(_) | ItemKind::Test(_) => {}
+        }
+    }
+    for d in found.iter().filter(|d| d.span.lo < user) {
+        out.push_str(&format!("X {} {} {}\n", d.code, d.span.lo, d.span.hi));
+    }
+    Some(out)
 }
 
 #[cfg(test)]

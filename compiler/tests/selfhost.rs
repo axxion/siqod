@@ -20,12 +20,16 @@ fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Build the `selfhost` package into an executable and return its path.
+/// Build the `selfhost` package into an executable (once per test run) and return its path.
 fn build() -> PathBuf {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../selfhost");
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_siq")).current_dir(&dir).arg("build").output().unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    dir.join("target").join(if cfg!(windows) { "selfhost.exe" } else { "selfhost" })
+    static EXE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    EXE.get_or_init(|| {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../selfhost");
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_siq")).current_dir(&dir).arg("build").output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        dir.join("target").join(if cfg!(windows) { "selfhost.exe" } else { "selfhost" })
+    })
+    .clone()
 }
 
 struct Rng(u64);
@@ -240,5 +244,45 @@ fn name_resolution_in_siqod_matches_the_resolver_in_rust() {
         }
     }
     assert!(same > 100, "{same} resolutions compared ({rejected} rejected)");
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
+fn type_collection_in_siqod_matches_the_collector_in_rust() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let exe = build();
+    let std_dir = root.join("compiler/std");
+    let mut files = vec![];
+    sources(&root.join("examples"), &mut files);
+    sources(&root.join("bench"), &mut files);
+    let scratch = std::env::temp_dir().join(format!("siqod-tycmp-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let mut rng = Rng(0x7E57_0000_4321_8765);
+    let (mut same, mut rejected) = (0, 0);
+    for (n, path) in files.iter().enumerate() {
+        let text = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+        let mut cases = vec![text.clone()];
+        // Broken copies often still parse, and then collect with errors: the findings must agree.
+        if n % 2 == 0 {
+            cases.extend((0..3).map(|_| mutate(&text, &mut rng)));
+        }
+        for (k, case) in cases.iter().enumerate() {
+            let input = scratch.join("input.sq");
+            std::fs::write(&input, case).unwrap();
+            let out = std::process::Command::new(&exe).arg("types").arg(&input).arg(&std_dir).output().unwrap();
+            assert!(out.status.success(), "{} case {k}: the Siqod collector crashed
+{}
+{case}", path.display(), String::from_utf8_lossy(&out.stderr));
+            let got = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+            match siqod::tyctx::dump(case) {
+                Some(want) => {
+                    assert!(got.trim_end() == want.trim_end(), "{} case {k}: the collections differ\n--- rust\n{want}\n--- siqod\n{got}", path.display());
+                    same += 1;
+                }
+                None => rejected += 1,
+            }
+        }
+    }
+    assert!(same > 100, "{same} collections compared ({rejected} rejected)");
     let _ = std::fs::remove_dir_all(&scratch);
 }

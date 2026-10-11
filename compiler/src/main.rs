@@ -64,6 +64,7 @@ fn main() -> ExitCode {
         "parse" => parse_cmd(rest),
         "lex" => lex_cmd(rest),
         "resolve" => resolve_cmd(rest),
+        "types" => types_cmd(rest),
         "explain" => explain(rest),
         "version" | "--version" | "-V" => {
             println!("siq {}", env!("CARGO_PKG_VERSION"));
@@ -692,6 +693,31 @@ fn resolve_cmd(args: &[String]) -> ExitCode {
         }
     };
     match siqod::resolve::dump(&text) {
+        Some(out) => {
+            print!("{out}");
+            ExitCode::SUCCESS
+        }
+        None => {
+            eprintln!("error: syntax errors");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// What a single file declares, as the type collector sees it (see `tyctx::dump`).
+fn types_cmd(args: &[String]) -> ExitCode {
+    let Some(path) = args.first() else {
+        eprintln!("error: no input file");
+        return ExitCode::from(2);
+    };
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("error: cannot read `{path}`: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    match siqod::tyctx::dump(&text) {
         Some(out) => {
             print!("{out}");
             ExitCode::SUCCESS

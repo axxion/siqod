@@ -1,0 +1,1114 @@
+// The type collector, written in Siqod: `compiler/src/tyctx.rs` over the typed tree. It gathers
+// every declaration of a module into semantic form (struct and enum layouts, signatures, traits,
+// impls, aliases, constants) and lowers syntactic types to `Ty`. Messages are not reproduced,
+// only the code and the span of each finding.
+use std.fs
+use pkg.ast
+use pkg.lexer
+use pkg.parser
+use pkg.stdlink
+use pkg.types
+pub struct Finding{
+pub code:Str
+pub lo:Int
+pub hi:Int
+}
+pub struct ParamSig{
+pub name:Str
+pub mode:ast.ParamMode
+pub ty:types.Ty
+}
+pub struct GenericSig{
+pub name:Str
+// Trait names the parameter must implement.
+pub bounds:List[Str]
+}
+pub struct FnSig{
+pub name:Str
+pub generics:List[GenericSig]
+pub effect_params:List[Str]
+// The `self` parameter's mode, for methods.
+pub self_mode:Opt[ast.ParamMode]
+pub params:List[ParamSig]
+pub ret:types.Ty
+pub effects:List[Str]
+pub public:Bool
+pub is_extern:Bool
+pub lo:Int
+pub hi:Int
+}
+pub struct TraitMethod{
+pub sig:FnSig
+pub has_default:Bool
+}
+pub struct TraitDef{
+pub name:Str
+pub generics:List[Str]
+pub supertraits:List[Str]
+// Module item index; `none` for prelude traits.
+pub item:Opt[Int]
+pub methods:List[TraitMethod]
+}
+pub struct ImplDef{
+pub generics:List[GenericSig]
+pub trait_:Opt[Str]
+pub trait_args:List[types.Ty]
+// The implementing type; it may mention the impl's generic parameters.
+pub target:types.Ty
+pub methods:List[FnSig]
+pub item:Int
+pub lo:Int
+pub hi:Int
+}
+struct AliasDef{
+generics:List[Str]
+item:Int
+ty:Opt[types.Ty]
+lowering:Bool
+}
+// Lowering environment: generics in scope and the meaning of `Self`.
+pub struct Env{
+pub generics:List[Str]
+pub effect_params:List[Str]
+pub self_ty:Opt[types.Ty]
+}
+pub struct Cx{
+pub adts:List[types.AdtDef]
+pub adt_by_name:Map[Str,Int]
+pub fns:Map[Str,FnSig]
+pub consts:Map[Str,Opt[types.Ty]]
+pub traits:Map[Str,TraitDef]
+pub impls:List[ImplDef]
+// Traits implemented through `@derive(...)`, by adt index.
+pub derives:Map[Int,List[Str]]
+aliases:Map[Str,AliasDef]
+pub findings:List[Finding]
+// The items of the module being collected (the prelude first, then the program).
+items:List[ast.Item]
+}
+fn derivable()->List[Str]{
+["Eq","Ord","Hash","Show","Clone","Default","Json"]
+}
+fn is_lower_start(s:Str)->Bool{
+s.byte_len()>0 and s.byte_at(0)>=97 and s.byte_at(0)<=122
+}
+fn norm_effects(effects:List[ast.Ident])->List[Str]{
+effects.map(|e|e.name).sorted().unique()
+}
+pub fn env_for(gs:List[ast.GenericParam])->Env{
+var env=Env{generics:[],effect_params:[],self_ty:none}
+for g in gs{
+if is_lower_start(g.name.name){
+env.effect_params.push(g.name.name)
+}else{
+env.generics.push(g.name.name)
+}
+}
+env
+}
+// `some(packed)` for an item marked `@layout(c)`.
+fn c_layout_attr(item:ast.Item)->Opt[Bool]{
+for a in item.attrs{
+if a.name.name=="layout"and not a.args.is_empty(){
+match a.args[0].kind{
+Ident(n)=>{
+if n=="c"{
+return some(item.attrs.any(|x|x.name.name=="packed"))
+}
+}
+_=>{}
+}
+}
+}
+none
+}
+pub fn new_cx()->Cx{
+let t=types.Ty.TParam("T")
+let e=types.Ty.TParam("E")
+let field=|ty:types.Ty|types.FieldDef{name:"",ty:ty,public:true}
+let opt=types.AdtDef{
+name:"Opt",
+generics:["T"],
+kind:types.AdtKind.EnumKind([
+types.VariantDef{name:"some",fields:[field(t)],named:false},
+types.VariantDef{name:"none",fields:[],named:false},
+]),
+item:none,
+public:true,
+c_layout:none,
+}
+let res=types.AdtDef{
+name:"Res",
+generics:["T","E"],
+kind:types.AdtKind.EnumKind([
+types.VariantDef{name:"ok",fields:[field(t)],named:false},
+types.VariantDef{name:"err",fields:[field(e)],named:false},
+]),
+item:none,
+public:true,
+c_layout:none,
+}
+var by_name:Map[Str,Int]=Map.new()
+by_name.insert("Opt",0)
+by_name.insert("Res",1)
+Cx{adts:[opt,res],adt_by_name:by_name,fns:Map.new(),consts:Map.new(),traits:Map.new(),impls:[],derives:Map.new(),aliases:Map.new(),findings:[],items:[]}
+}
+// ------------------------------------------------------------------ queries
+impl Cx{
+pub fn show(self,t:types.Ty)->Str{
+types.show(self.adts,t)
+}
+pub fn scalar_size(self,t:types.Ty)->Opt[Int]{
+match t{
+TInt(i)=>some(types.int_bits(i)/8)
+TFloat(f)=>{
+match f{
+F32=>some(4)
+F64=>some(8)
+}
+}
+TChar=>some(4)
+TBuiltin(b,_)=>{
+match b{
+Ptr=>some(8)
+_=>none
+}
+}
+TBool=>some(1)
+_=>none
+}
+}
+// The outermost type constructor, as text.
+pub fn head(self,t:types.Ty)->Opt[Str]{
+match t{
+TAdt(id,_)=>some("adt{id}")
+TBuiltin(b,_)=>some("builtin{types.builtin_name(b)}")
+TInt(i)=>some("int{types.int_name(i)}")
+TFloat(f)=>{
+match f{
+F32=>some("f32")
+F64=>some("f64")
+}
+}
+TBool=>some("bool")
+TChar=>some("char")
+TStr=>some("str")
+TBytes=>some("bytes")
+TUnit=>some("unit")
+TTuple(_)=>some("tuple")
+TFn(_,_,_)=>some("fn")
+_=>none
+}
+}
+fn err(mut self,code:Str,lo:Int,hi:Int){
+self.findings.push(Finding{code:code,lo:lo,hi:hi})
+}
+// The module a name stands for in an import: a library module, if it is one.
+fn module_of(self,name:Str)->Opt[Str]{
+for item in self.items{
+match item.kind{
+Use(u)=>{
+let als=match u.alias{
+some(a)=>a.name
+none=>u.path[u.path.len()-1].name
+}
+if als==name and u.path.len()==2 and u.path[0].name=="std"{
+return some(u.path[1].name)
+}
+}
+_=>{}
+}
+}
+none
+}
+// ---------------------------------------------------------- pass 1
+// Register names so that declarations can refer to each other in any order.
+fn declare(mut self){
+for i in 0..self.items.len(){
+let item=self.items[i]
+let public=item.vis!=ast.Vis.Private
+match item.kind{
+Struct(s)=>self.declare_adt(s.name.name,s.generics,types.AdtKind.StructKind([]),i,public)
+Enum(e)=>self.declare_adt(e.name.name,e.generics,types.AdtKind.EnumKind([]),i,public)
+Trait(t)=>{
+let def=TraitDef{name:t.name.name,generics:t.generics.map(|g|g.name.name),supertraits:[],item:some(i),methods:[]}
+let _prev=self.traits.insert(t.name.name,def)
+}
+TypeAlias(a)=>{
+let def=AliasDef{generics:a.generics.map(|g|g.name.name),item:i,ty:none,lowering:false}
+let _prev=self.aliases.insert(a.name.name,def)
+}
+_=>{}
+}
+}
+}
+fn declare_adt(mut self,name:Str,generics:List[ast.GenericParam],kind:types.AdtKind,item:Int,public:Bool){
+let id=self.adts.len()
+self.adts.push(types.AdtDef{name:name,generics:generics.map(|g|g.name.name),kind:kind,item:some(item),public:public,c_layout:none})
+let _prev=self.adt_by_name.insert(name,id)
+}
+// ---------------------------------------------------------- pass 2
+// C layout fields must be numbers, `Bool`, `Char` or `Ptr`.
+fn check_c_fields(mut self,s:ast.StructDecl,fields:List[types.FieldDef]){
+if not s.generics.is_empty(){
+self.err("E0307",s.name.span.lo,s.name.span.hi)
+}
+for k in 0..s.fields.len(){
+if k<fields.len()and self.scalar_size(fields[k].ty).is_none(){
+let sp=s.fields[k].ty.span
+self.err("E0307",sp.lo,sp.hi)
+}
+}
+}
+fn lower_fields(mut self,flds:List[ast.Field],env:Env)->List[types.FieldDef]{
+var out:List[types.FieldDef]=[]
+for f in flds{
+out.push(types.FieldDef{name:f.name.name,ty:self.lower(f.ty,env),public:f.vis!=ast.Vis.Private})
+}
+out
+}
+// Lower every signature and layout.
+fn define(mut self){
+for idx in 0..self.items.len(){
+let item=self.items[idx]
+let public=item.vis!=ast.Vis.Private
+match item.kind{
+Struct(_)=>self.derive_attrs(item)
+Enum(_)=>self.derive_attrs(item)
+_=>{}
+}
+match item.kind{
+Struct(s)=>{
+let env=env_for(s.generics)
+let fields=self.lower_fields(s.fields,env)
+let id=self.adt_by_name.get(s.name.name).unwrap_or(0)
+let c=c_layout_attr(item)
+if c.is_some(){
+self.check_c_fields(s,fields)
+}
+let old=self.adts[id]
+self.adts.set(id,types.AdtDef{name:old.name,generics:old.generics,kind:types.AdtKind.StructKind(fields),item:old.item,public:old.public,c_layout:c})
+}
+Enum(e)=>{
+let env=env_for(e.generics)
+var variants:List[types.VariantDef]=[]
+for v in e.variants{
+var fields:List[types.FieldDef]=[]
+var named=false
+match v.kind{
+Unit=>{}
+Tuple(tys)=>{
+for t in tys{
+fields.push(types.FieldDef{name:"",ty:self.lower(t,env),public:true})
+}
+}
+Struct(sf)=>{
+fields=self.lower_fields(sf,env)
+named=true
+}
+}
+variants.push(types.VariantDef{name:v.name.name,fields:fields,named:named})
+}
+let id=self.adt_by_name.get(e.name.name).unwrap_or(0)
+let old=self.adts[id]
+self.adts.set(id,types.AdtDef{name:old.name,generics:old.generics,kind:types.AdtKind.EnumKind(variants),item:old.item,public:old.public,c_layout:old.c_layout})
+}
+Trait(t)=>{
+var supers:List[Str]=[]
+for s in t.supertraits{
+match self.trait_ref(s){
+some(n)=>supers.push(n)
+none=>{}
+}
+}
+var env=env_for(t.generics)
+env.self_ty=some(types.Ty.TParam("Self"))
+var methods:List[TraitMethod]=[]
+for it in t.items{
+match it.kind{
+Fn(f)=>{
+let sig=self.fn_sig(f,env,true,false)
+methods.push(TraitMethod{sig:sig,has_default:f.body.is_some()})
+}
+_=>{}
+}
+}
+match self.traits.get(t.name.name){
+some(def)=>{
+let _prev=self.traits.insert(t.name.name,TraitDef{name:def.name,generics:def.generics,supertraits:supers,item:def.item,methods:methods})
+}
+none=>{}
+}
+}
+Impl(im)=>self.impl_decl(im,idx,item.span)
+TypeAlias(a)=>{
+let _t=self.alias_ty(a.name.name,a.name.span)
+}
+Fn(f)=>{
+let sig=self.fn_sig(f,Env{generics:[],effect_params:[],self_ty:none},public,false)
+let _prev=self.fns.insert(f.name.name,sig)
+}
+Extern(ext)=>{
+if ext.abi!="c"{
+self.err("E0305",item.span.lo,item.span.hi)
+}
+for it in ext.items{
+match it.kind{
+Fn(f)=>{
+let sig=self.fn_sig(f,Env{generics:[],effect_params:[],self_ty:none},it.vis!=ast.Vis.Private,true)
+var effects=sig.effects
+for e in["ffi","unsafe"]{
+if not effects.contains(e){
+effects.push(e)
+}
+}
+let _prev=self.fns.insert(f.name.name,FnSig{name:sig.name,generics:sig.generics,effect_params:sig.effect_params,self_mode:sig.self_mode,params:sig.params,ret:sig.ret,effects:effects.sorted(),public:sig.public,is_extern:sig.is_extern,lo:sig.lo,hi:sig.hi})
+}
+_=>{}
+}
+}
+}
+Const(c)=>{
+var ty:Opt[types.Ty]=none
+match c.ty{
+some(t)=>ty=some(self.lower(t,Env{generics:[],effect_params:[],self_ty:none}))
+none=>{}
+}
+let _prev=self.consts.insert(c.name.name,ty)
+}
+Use(_)=>{}
+Test(_)=>{}
+}
+}
+}
+fn derive_attrs(mut self,item:ast.Item){
+var name=""
+match item.kind{
+Struct(s)=>name=s.name.name
+Enum(e)=>name=e.name.name
+_=>return
+}
+let id=self.adt_by_name.get(name).unwrap_or(0)
+for a in item.attrs{
+if a.name.name!="derive"{
+continue
+}
+for arg in a.args{
+var trait_name=""
+match arg.kind{
+Ident(t)=>trait_name=t
+_=>{
+self.err("E0427",arg.span.lo,arg.span.hi)
+continue
+}
+}
+if not derivable().contains(trait_name){
+self.err("E0427",arg.span.lo,arg.span.hi)
+continue
+}
+var list=self.derives.get(id).unwrap_or([])
+if list.contains(trait_name){
+self.err("E0424",arg.span.lo,arg.span.hi)
+}else{
+list.push(trait_name)
+let _prev=self.derives.insert(id,list)
+}
+}
+}
+}
+fn impl_decl(mut self,im:ast.ImplDecl,item:Int,span:ast.Span){
+var env=env_for(im.generics)
+let target=self.lower(im.target,env)
+env.self_ty=some(target)
+var generics:List[GenericSig]=[]
+for g in im.generics{
+if is_lower_start(g.name.name){
+continue
+}
+var bounds:List[Str]=[]
+for b in g.bounds{
+match self.trait_ref(b){
+some(n)=>bounds.push(n)
+none=>{}
+}
+}
+generics.push(GenericSig{name:g.name.name,bounds:bounds})
+}
+var trait_:Opt[Str]=none
+var trait_args:List[types.Ty]=[]
+match im.trait_{
+some(t)=>{
+trait_=self.trait_ref(t)
+match t.kind{
+Path{args,..}=>{
+for a in args{
+match a{
+TypeArgType(x)=>trait_args.push(self.lower(x,env))
+TypeArgConst(_)=>trait_args.push(types.Ty.TError)
+}
+}
+}
+_=>{}
+}
+}
+none=>{}
+}
+if im.trait_.is_some()and trait_.is_none(){
+return
+}
+var methods:List[FnSig]=[]
+for it in im.items{
+match it.kind{
+Fn(f)=>methods.push(self.fn_sig(f,env,it.vis!=ast.Vis.Private or trait_.is_some(),false))
+_=>{}
+}
+}
+self.impls.push(ImplDef{generics:generics,trait_:trait_,trait_args:trait_args,target:target,methods:methods,item:item,lo:span.lo,hi:span.hi})
+}
+pub fn fn_sig(mut self,f:ast.FnDecl,outer:Env,public:Bool,is_extern:Bool)->FnSig{
+var env=outer
+let mine=env_for(f.generics)
+for g in mine.generics{
+env.generics.push(g)
+}
+for e in mine.effect_params{
+env.effect_params.push(e)
+}
+var generics:List[GenericSig]=[]
+for g in f.generics{
+if is_lower_start(g.name.name){
+if not g.bounds.is_empty(){
+self.err("E0304",g.name.span.lo,g.name.span.hi)
+}
+continue
+}
+var bounds:List[Str]=[]
+for b in g.bounds{
+match self.trait_ref(b){
+some(n)=>bounds.push(n)
+none=>{}
+}
+}
+generics.push(GenericSig{name:g.name.name,bounds:bounds})
+}
+var params:List[ParamSig]=[]
+var self_mode:Opt[ast.ParamMode]=none
+for p in f.params{
+match p.ty{
+none=>self_mode=some(p.mode)
+some(t)=>params.push(ParamSig{name:p.name.name,mode:p.mode,ty:self.lower(t,env)})
+}
+}
+var ret=types.Ty.TUnit
+match f.ret{
+some(t)=>ret=self.lower(t,env)
+none=>{}
+}
+FnSig{
+name:f.name.name,
+generics:generics,
+effect_params:mine.effect_params,
+self_mode:self_mode,
+params:params,
+ret:ret,
+effects:norm_effects(f.effects),
+public:public,
+is_extern:is_extern,
+lo:f.name.span.lo,
+hi:f.name.span.hi,
+}
+}
+// A type used as a trait bound or supertrait: the trait's name.
+fn trait_ref(mut self,t:ast.Type)->Opt[Str]{
+match t.kind{
+Path{path,..}=>{
+if path.len()==1{
+let n=path[0].name
+if self.traits.contains(n){
+return some(n)
+}
+self.err("E0304",t.span.lo,t.span.hi)
+return none
+}
+// A trait from another module: checked once modules exist.
+none
+}
+_=>{
+self.err("E0304",t.span.lo,t.span.hi)
+none
+}
+}
+}
+fn alias_ty(mut self,name:Str,span:ast.Span)->Opt[types.Ty]{
+let def=match self.aliases.get(name){
+some(d)=>d
+none=>return none
+}
+match def.ty{
+some(t)=>return some(t)
+none=>{}
+}
+if def.lowering{
+self.err("E0306",span.lo,span.hi)
+return some(types.Ty.TError)
+}
+let _a=self.aliases.insert(name,AliasDef{generics:def.generics,item:def.item,ty:none,lowering:true})
+var ty=types.Ty.TError
+match self.items[def.item].kind{
+TypeAlias(a)=>ty=self.lower(a.ty,Env{generics:def.generics,effect_params:[],self_ty:none})
+_=>{}
+}
+let _b=self.aliases.insert(name,AliasDef{generics:def.generics,item:def.item,ty:some(ty),lowering:false})
+some(ty)
+}
+fn lower_args(mut self,args:List[ast.TypeArg],env:Env,const_at:Opt[Int])->List[types.Ty]{
+var out:List[types.Ty]=[]
+for i in 0..args.len(){
+let want_const=const_at==some(i)
+match args[i]{
+TypeArgType(t)=>{
+if want_const{
+self.err("E0303",t.span.lo,t.span.hi)
+out.push(types.Ty.TError)
+}else{
+out.push(self.lower(t,env))
+}
+}
+TypeArgConst(e)=>{
+if want_const{
+match e.kind{
+IntLit(text)=>{
+if text.byte_len()<=19{
+out.push(types.Ty.TConst(text.int_or(0)))
+}else{
+self.err("E0303",e.span.lo,e.span.hi)
+out.push(types.Ty.TError)
+}
+}
+_=>{
+self.err("E0303",e.span.lo,e.span.hi)
+out.push(types.Ty.TError)
+}
+}
+}else{
+self.err("E0303",e.span.lo,e.span.hi)
+out.push(types.Ty.TError)
+}
+}
+}
+}
+out
+}
+pub fn lower(mut self,t:ast.Type,env:Env)->types.Ty{
+match t.kind{
+Unit=>types.Ty.TUnit
+Error=>types.Ty.TError
+Tuple(ts)=>{
+var out:List[types.Ty]=[]
+for x in ts{
+out.push(self.lower(x,env))
+}
+types.Ty.TTuple(out)
+}
+Fn{params,ret,effects}=>{
+var ps:List[types.Ty]=[]
+for p in params{
+ps.push(self.lower(p,env))
+}
+types.Ty.TFn(ps,self.lower(ret,env),norm_effects(effects))
+}
+SelfType=>{
+match env.self_ty{
+some(s)=>s
+none=>types.Ty.TParam("Self")
+}
+}
+Dyn(inner)=>{
+match self.trait_ref(inner){
+some(n)=>types.Ty.TDyn(n)
+none=>types.Ty.TError
+}
+}
+Path{path,args}=>self.lower_path(t,path,args,env)
+}
+}
+fn lower_path(mut self,t:ast.Type,path:List[ast.Ident],args:List[ast.TypeArg],env:Env)->types.Ty{
+// `module.Type`: standard-library items carry their qualified name.
+var name=path[0].name
+if path.len()>1{
+var first=path[0].name
+match self.module_of(path[0].name){
+some(m)=>first=m
+none=>{}
+}
+var joined=first
+for k in 1..path.len(){
+joined="{joined}.{path[k].name}"
+}
+if not self.adt_by_name.contains(joined)and not self.aliases.contains(joined){
+// Another module: resolved once multi-module builds exist.
+return types.Ty.TError
+}
+name=joined
+}
+let span=t.span
+var prim:Opt[types.Ty]=none
+match name{
+"Int"=>prim=some(types.Ty.TInt(types.IntTy.I64))
+"I64"=>prim=some(types.Ty.TInt(types.IntTy.I64))
+"I8"=>prim=some(types.Ty.TInt(types.IntTy.I8))
+"I16"=>prim=some(types.Ty.TInt(types.IntTy.I16))
+"I32"=>prim=some(types.Ty.TInt(types.IntTy.I32))
+"U8"=>prim=some(types.Ty.TInt(types.IntTy.U8))
+"U16"=>prim=some(types.Ty.TInt(types.IntTy.U16))
+"U32"=>prim=some(types.Ty.TInt(types.IntTy.U32))
+"U64"=>prim=some(types.Ty.TInt(types.IntTy.U64))
+"Float"=>prim=some(types.Ty.TFloat(types.FloatTy.F64))
+"F64"=>prim=some(types.Ty.TFloat(types.FloatTy.F64))
+"F32"=>prim=some(types.Ty.TFloat(types.FloatTy.F32))
+"Bool"=>prim=some(types.Ty.TBool)
+"Char"=>prim=some(types.Ty.TChar)
+"Str"=>prim=some(types.Ty.TStr)
+"Bytes"=>prim=some(types.Ty.TBytes)
+"Never"=>prim=some(types.Ty.TNever)
+_=>{}
+}
+match prim{
+some(p)=>{
+if not args.is_empty(){
+self.err("E0300",span.lo,span.hi)
+}
+return p
+}
+none=>{}
+}
+if env.generics.contains(name){
+if not args.is_empty(){
+self.err("E0300",span.lo,span.hi)
+}
+return types.Ty.TParam(name)
+}
+match types.builtin_by_name(name){
+some(b)=>{
+if args.len()!=types.builtin_arity(b){
+self.err("E0300",span.lo,span.hi)
+return types.Ty.TError
+}
+return types.Ty.TBuiltin(b,self.lower_args(args,env,types.builtin_const_arg(b)))
+}
+none=>{}
+}
+match self.adt_by_name.get(name){
+some(id)=>{
+if args.len()!=self.adts[id].generics.len(){
+self.err("E0300",span.lo,span.hi)
+return types.Ty.TError
+}
+return types.Ty.TAdt(id,self.lower_args(args,env,none))
+}
+none=>{}
+}
+match self.aliases.get(name){
+some(def)=>{
+if args.len()!=def.generics.len(){
+self.err("E0300",span.lo,span.hi)
+return types.Ty.TError
+}
+let lowered=self.lower_args(args,env,none)
+let target=match self.alias_ty(name,span){
+some(x)=>x
+none=>types.Ty.TError
+}
+return types.subst(target,def.generics,lowered)
+}
+none=>{}
+}
+if self.traits.contains(name){
+self.err("E0301",span.lo,span.hi)
+return types.Ty.TError
+}
+// Unknown names were already reported by the resolver.
+types.Ty.TError
+}
+// ---------------------------------------------------------- checks
+// Structs stored inline (by value, without indirection) in `t`.
+fn inline_structs(self,t:types.Ty,out:List[Int])->List[Int]{
+var found=out
+match t{
+TAdt(id,_)=>{
+match self.adts[id].kind{
+StructKind(_)=>found.push(id)
+_=>{}
+}
+}
+TTuple(ts)=>{
+for x in ts{
+found=self.inline_structs(x,found)
+}
+}
+TBuiltin(b,args)=>{
+match b{
+Array=>found=self.inline_structs(args[0],found)
+_=>{}
+}
+}
+_=>{}
+}
+found
+}
+// A struct that contains itself by value has infinite size.
+fn check_recursive_structs(mut self){
+var reported:List[Int]=[]
+for start in 0..self.adts.len(){
+match self.adts[start].kind{
+StructKind(_)=>{}
+_=>continue
+}
+var stack:List[Int]=[start]
+var seen:List[Int]=[]
+while not stack.is_empty(){
+let cur=stack.pop().unwrap_or(0)
+var fields:List[types.FieldDef]=[]
+match self.adts[cur].kind{
+StructKind(sf)=>fields=sf
+_=>continue
+}
+for f in fields{
+for s in self.inline_structs(f.ty,[]){
+if s==start{
+if not reported.contains(start){
+reported.push(start)
+match self.adts[start].item{
+some(item)=>{
+var sp=self.items[item].span
+match self.items[item].kind{
+Struct(sd)=>sp=sd.name.span
+_=>{}
+}
+self.err("E0302",sp.lo,sp.hi)
+}
+none=>{}
+}
+}
+}else if not seen.contains(s){
+seen.push(s)
+stack.push(s)
+}
+}
+}
+}
+}
+}
+// Coherence (orphan rule, duplicates) and trait conformance of every impl.
+fn check_impls(mut self){
+var seen_trait:List[(Str,Str)]=[]
+var seen_inherent:Map[Str,List[Str]]=Map.new()
+for im in self.impls{
+var ast_impl=ast.ImplDecl{generics:[],trait_:none,target:ast.ty(ast.TypeKind.Unit,0,0),items:[]}
+match self.items[im.item].kind{
+Impl(x)=>ast_impl=x
+_=>continue
+}
+let target_span=ast_impl.target.span
+let head=match self.head(im.target){
+some(h)=>h
+none=>{
+if im.target!=types.Ty.TError{
+self.err("E0423",target_span.lo,target_span.hi)
+}
+continue
+}
+}
+// The standard library extends the built-in types.
+let from_std=match self.items[im.item].origin{
+some(o)=>not o.contains(".")
+none=>false
+}
+var local_type=from_std
+match im.target{
+TAdt(id,_)=>{
+if self.adts[id].item.is_some(){
+local_type=true
+}
+}
+_=>{}
+}
+var fns:List[ast.FnDecl]=[]
+for it in ast_impl.items{
+match it.kind{
+Fn(f)=>fns.push(f)
+_=>{}
+}
+}
+match im.trait_{
+none=>{
+if not local_type{
+self.err("E0423",target_span.lo,target_span.hi)
+continue
+}
+var names=seen_inherent.get(head).unwrap_or([])
+var dups:List[ast.Span]=[]
+for k in 0..im.methods.len(){
+if k>=fns.len(){
+break
+}
+if names.contains(im.methods[k].name){
+dups.push(fns[k].name.span)
+}else{
+names.push(im.methods[k].name)
+}
+}
+let _prev=seen_inherent.insert(head,names)
+for sp in dups{
+self.err("E0201",sp.lo,sp.hi)
+}
+}
+some(tname)=>{
+var local_trait=false
+match self.traits.get(tname){
+some(td)=>local_trait=td.item.is_some()
+none=>{}
+}
+if not local_type and not local_trait{
+self.err("E0423",target_span.lo,target_span.hi)
+continue
+}
+var derived=false
+match im.target{
+TAdt(id,_)=>derived=self.derives.get(id).unwrap_or([]).contains(tname)
+_=>{}
+}
+if derived or seen_trait.contains((tname,head)){
+self.err("E0424",target_span.lo,target_span.hi)
+continue
+}
+seen_trait.push((tname,head))
+self.check_conformance(im,ast_impl,fns,tname)
+}
+}
+}
+}
+fn check_conformance(mut self,im:ImplDef,ast_impl:ast.ImplDecl,fns:List[ast.FnDecl],tname:Str){
+let tdef=match self.traits.get(tname){
+some(d)=>d
+none=>return
+}
+if im.trait_args.len()!=tdef.generics.len(){
+match ast_impl.trait_{
+some(t)=>self.err("E0300",t.span.lo,t.span.hi)
+none=>{}
+}
+return
+}
+var names=tdef.generics
+var tys=im.trait_args
+names.push("Self")
+tys.push(im.target)
+for k in 0..im.methods.len(){
+if k>=fns.len(){
+break
+}
+let sig=im.methods[k]
+let f=fns[k]
+var found:Opt[TraitMethod]=none
+for m in tdef.methods{
+if m.sig.name==sig.name{
+found=some(m)
+}
+}
+match found{
+none=>{
+self.err("E0421",f.name.span.lo,f.name.span.hi)
+continue
+}
+some(tm)=>{
+let want_ret=types.subst(tm.sig.ret,names,tys)
+var modes_ok=tm.sig.self_mode==sig.self_mode
+var types_ok=tm.sig.params.len()==sig.params.len()and want_ret==sig.ret
+for j in 0..tm.sig.params.len(){
+if j<sig.params.len(){
+if tm.sig.params[j].mode!=sig.params[j].mode{
+modes_ok=false
+}
+if types.subst(tm.sig.params[j].ty,names,tys)!=sig.params[j].ty{
+types_ok=false
+}
+}
+}
+if not modes_ok or not types_ok or tm.sig.generics.len()!=sig.generics.len(){
+self.err("E0422",f.name.span.lo,f.name.span.hi)
+}
+}
+}
+}
+var missing=0
+for m in tdef.methods{
+if not m.has_default and not im.methods.any(|s|s.name==m.sig.name){
+missing+=1
+}
+}
+if missing>0{
+self.err("E0420",ast_impl.target.span.lo,ast_impl.target.span.hi)
+}
+}
+}
+/// Collect a module: the prelude traits first, then the program (library items included).
+pub fn collect(prelude:List[ast.Item],program:List[ast.Item])->Cx{
+var cx=new_cx()
+cx.items=prelude
+cx.declare()
+cx.define()
+// The prelude is part of the compiler, so it must be error-free.
+cx.findings=[]
+var traits:Map[Str,TraitDef]=Map.new()
+for e in cx.traits.entries(){
+let t=e.1
+let _prev=traits.insert(e.0,TraitDef{name:t.name,generics:t.generics,supertraits:t.supertraits,item:none,methods:t.methods})
+}
+cx.traits=traits
+for i in 0..cx.adts.len(){
+let a=cx.adts[i]
+cx.adts.set(i,types.AdtDef{name:a.name,generics:a.generics,kind:a.kind,item:none,public:a.public,c_layout:a.c_layout})
+}
+cx.items=program
+cx.declare()
+cx.define()
+cx.check_recursive_structs()
+cx.check_impls()
+cx
+}
+fn sig_line(cx:Cx,sig:FnSig)->Str{
+let mode=|m:ast.ParamMode|match m{
+Borrow=>""
+Mut=>"mut "
+Own=>"own "
+}
+let gs=sig.generics.map(|g|if g.bounds.is_empty(){g.name}else{"{g.name}:{g.bounds.join("+")}"})
+var params:List[Str]=[]
+match sig.self_mode{
+some(m)=>params.push("{mode(m)}self")
+none=>{}
+}
+for p in sig.params{
+params.push("{mode(p.mode)}{p.name}:{cx.show(p.ty)}")
+}
+let vis=if sig.public{"pub"}else{"priv"}
+let ext=if sig.is_extern{"extern"}else{"native"}
+"{sig.name}[{gs.join(",")}][{sig.effect_params.join(",")}]({params.join(", ")}) -> {cx.show(sig.ret)} !{sig.effects.join("!")} {vis} {ext}"
+}
+fn read_prelude(stddir:Str)->Res[Str,Str]!fs{
+match fs.read_text("{stddir}/prelude_traits.sq"){
+ok(t)=>ok(t)
+err(_)=>err("cannot read the prelude")
+}
+}
+/// What a file declares, in the line format of `siq types`.
+pub fn dump(src:Str,stddir:Str)->Res[Str,Str]!fs{
+if not lexer.lex_range(src,0,src.byte_len()).diags.is_empty(){
+return err("syntax errors")
+}
+let user=parser.parse_module(src)?
+let items=stdlink.link(user.items,src,stddir)?
+let prelude_text=read_prelude(stddir)?
+let prelude=parser.parse_module(prelude_text)?
+let cx=collect(prelude.items,items)
+var out:List[Str]=[]
+for i in 0..user.items.len(){
+let item=items[i]
+match item.kind{
+Struct(s)=>out.push(adt_text(cx,s.name.name))
+Enum(e)=>out.push(adt_text(cx,e.name.name))
+Fn(f)=>{
+match cx.fns.get(f.name.name){
+some(sig)=>out.push("F {sig_line(cx, sig)}")
+none=>{}
+}
+}
+Extern(e)=>{
+for it in e.items{
+match it.kind{
+Fn(f)=>{
+match cx.fns.get(f.name.name){
+some(sig)=>out.push("F {sig_line(cx, sig)}")
+none=>{}
+}
+}
+_=>{}
+}
+}
+}
+Trait(t)=>{
+match cx.traits.get(t.name.name){
+some(def)=>{
+out.push("T {def.name} [{def.generics.join(",")}] : {def.supertraits.join("+")}")
+for m in def.methods{
+out.push("  m {sig_line(cx, m.sig)} {if m.has_default { "default" } else { "required" }}")
+}
+}
+none=>{}
+}
+}
+Impl(_)=>{
+for im in cx.impls{
+if im.item==i+0{
+let args=im.trait_args.map(|a|cx.show(a))
+let gs=im.generics.map(|g|if g.bounds.is_empty(){g.name}else{"{g.name}:{g.bounds.join("+")}"})
+out.push("I {im.trait_.unwrap_or("-")}[{args.join(",")}] for {cx.show(im.target)} [{gs.join(",")}]")
+for m in im.methods{
+out.push("  m {sig_line(cx, m)}")
+}
+}
+}
+}
+Const(c)=>{
+let ty=cx.consts.get(c.name.name).unwrap_or(none)
+out.push("C {c.name.name} {match ty { some(t) => cx.show(t), none => "-" }}")
+}
+Use(_)=>{}
+TypeAlias(_)=>{}
+Test(_)=>{}
+}
+}
+let limit=src.byte_len()
+for f in cx.findings{
+if f.lo<limit{
+out.push("X {f.code} {f.lo} {f.hi}")
+}
+}
+out.push("")
+ok(out.join("\n"))
+}
+fn adt_text(cx:Cx,name:Str)->Str{
+let id=cx.adt_by_name.get(name).unwrap_or(0)
+let def=cx.adts[id]
+var lines:List[Str]=[]
+let kind=match def.kind{
+StructKind(_)=>"struct"
+EnumKind(_)=>"enum"
+}
+let layout=match def.c_layout{
+some(p)=>"Some({p})"
+none=>"None"
+}
+lines.push("A {def.name} {kind} [{def.generics.join(",")}] {if def.public { "pub" } else { "priv" }} {layout}")
+match def.kind{
+StructKind(sf)=>{
+for f in sf{
+lines.push("  f {f.name} {cx.show(f.ty)} {if f.public { "pub" } else { "priv" }}")
+}
+}
+EnumKind(vs)=>{
+for v in vs{
+lines.push("  v {v.name} {if v.named { "named" } else { "tuple" }}")
+for f in v.fields{
+lines.push("    f {f.name} {cx.show(f.ty)}")
+}
+}
+}
+}
+match cx.derives.get(id){
+some(d)=>lines.push("  derive {d.join(",")}")
+none=>{}
+}
+lines.join("\n")
+}
