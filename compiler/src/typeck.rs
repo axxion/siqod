@@ -1890,8 +1890,28 @@ impl<'a> Checker<'a> {
                 self.unknown_member(name, &format!("`{shown}` has no method"), &cands, Some(bt));
                 c.error
             }
-            // Built-in types get their methods from the standard library; unknown ones stay open.
+            // Built-in types get their methods from the standard library. For the ones
+            // whose methods are all declared there, an unknown name is an error; the
+            // others (pointers, arenas, ...) stay open.
+            _ if self.closed_builtin(bt) => {
+                let shown = self.show(bt);
+                let cands = self.callable_names(bt);
+                self.unknown_member(name, &format!("`{shown}` has no method"), &cands, None);
+                c.error
+            }
             _ => self.fresh(),
+        }
+    }
+
+    /// Whether every method of `t` is declared in the standard library, so that a
+    /// name no impl or trait provides cannot exist.
+    fn closed_builtin(&self, t: TyId) -> bool {
+        match self.cx.get(t) {
+            Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Str | Ty::Unit | Ty::Tuple(_) => true,
+            Ty::Var(v) => matches!(self.kinds[*v as usize], VarKind::IntLit | VarKind::FloatLit),
+            Ty::Builtin(Builtin::List, _) => true,
+            Ty::Adt(id, _) => *id == self.cx.opt || *id == self.cx.res,
+            _ => false,
         }
     }
 

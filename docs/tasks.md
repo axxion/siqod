@@ -228,13 +228,14 @@ Root causes measured on scaled workloads (fib(40) 3.6x, 160M-iteration loop 4x, 
 
 Tokens go to brackets and commas (31%), identifiers (16%), numbers (9.5%, mostly the 55 uses of `args()[0].int_or(0)`), keywords (8.7%). The worst tasks lose to missing library helpers and Python-natural operators, not to the grammar. Rejected: dropping `let`/`var`, `print x` without parentheses, implicit string iteration, layout blocks, `|>`, a second dense surface syntax.
 
-- [ ] T.0 Two correctness holes found by the analysis: `xs[i] = v` on lists was interpreted wrongly (value read as index; fixed with P.1), and `siq check` accepts unknown methods (`"a".nonsense()`, `(-3).abs()`, `"x".to_string()`, `[1].windows(2)`) that fail only on run, so the benchmark's compile rate is overstated; report E0425 for methods that no impl or intrinsic provides (Rust and Siqod checkers)
+- [x] T.0 Two correctness holes found by the analysis: `xs[i] = v` on lists was interpreted wrongly (value read as index; fixed with P.1), and `siq check` accepts unknown methods (`"a".nonsense()`, `(-3).abs()`, `"x".to_string()`, `[1].windows(2)`) that fail only on run, so the benchmark's compile rate is overstated; report E0425 for methods that no impl or intrinsic provides (Rust and Siqod checkers)
 - [ ] T.1 Library tranche (shared `compiler/std/*.sq`, no mirroring): `arg(i)`, `Str.int()`, `args().ints()`, prelude `min`, `max`, `abs`, `gcd`, `pow` (and `x.abs()`, `a.min(b)`), `prod`, `windows(n)`, `runs()`, `max_by`/`min_by`/`sort_by`, `flat_map`, `take`/`drop`, `Char.is_upper`/`is_lower`, `digits() -> List[Int]` (the old Str form renamed), `join()` without separator; rewrite the 100 references with them and record the token delta; spec line that `var x = []` is inferred
 - [ ] T.2 Python-natural operators in both compilers: `Str + Str` and `+=`, `**`, `List + List`, `[0] * n`
 - [ ] T.3 Destructuring: `|(i, d)|` in closures, `for i, x in`, `(a, b) = (b, a + b)`
 - [ ] T.4 Map indexing: `m[k]` read (traps when missing), `m[k] = v`, `m[k] += d` starting from `Default`
 - [ ] T.5 `_` closure shorthand: `xs.map(_ * 2)`
 - [ ] T.6 Evaluate first-try correctness and tokens with real models (task 1.15f protocol): one subagent per task with only `spec/siqod.llms.md` and the task text, first try and up to three repairs fed with `siq check --json`, scored on compile (by `run`, not `check`), pass and total tokens (tiktoken); before and after T.1
+- **T.0** `siq check` reports `E0425` (with a spelling suggestion) for a method that no impl, intrinsic or trait provides on `Int`, `Float`, `Bool`, `Char`, `Str`, tuples, `List`, `Opt` and `Res` (literals included); pointers, arenas and the other built-in generics stay open. Every method the interpreter and the native backend implement was already declared in `std`. Mirrored in `selfhost/src/typeck.sq`; 5 new programs in `compiler/tests/diag`.
 
 ## Roadmap after self-hosting (Rust still builds the first compiler; the Siqod compiler compiles itself)
 

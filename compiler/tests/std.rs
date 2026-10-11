@@ -557,3 +557,16 @@ fn equality_is_structural_natively() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(stdout(&out), STRUCTURAL_EQ_OUT);
 }
+
+#[test]
+fn unknown_methods_of_library_types_are_errors() {
+    for body in ["\"a\".nonsense()", "\"x\".to_string()", "(-3).sqr()", "[1].zigzag(2)", "some(1).unwrap_of(0)", "2.5.floorr()", "true.flip()", "'a'.shout()"] {
+        let src = format!("fn main() {{\n    print({body})\n}}\n");
+        assert_eq!(codes(&src), vec!["E0425"], "{body}");
+    }
+    // A near miss gets a spelling suggestion.
+    let file = SourceFile::new("t.sq", "fn main() {\n    print(\"a\".uper())\n}\n");
+    let mut diags = vec![];
+    driver::check(&file, &mut diags);
+    assert_eq!(diags[0].fixes[0].with, "upper");
+}
