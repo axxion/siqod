@@ -773,3 +773,64 @@ fn destructuring_mistakes_are_reported() {
     assert_eq!(codes("fn f(xs: List[(Int, Int)]) -> Int {\n    xs.map(|(a, b, c)| a + b).sum()\n}\n"), vec!["W0001", "E0400"]);
     assert_eq!(codes("fn f(xs: List[Opt[Int]]) -> Int {\n    xs.map(|(a, b)| a).len()\n}\n"), vec!["W0001", "E0400"]);
 }
+
+const HOLES: &str = r##"fn add(a: Int, b: Int) -> Int {
+    a + b
+}
+
+fn main() {
+    let xs = [3, 1, 4, 1, 5]
+    print(xs.map(_ * 2).join(","))
+    print(xs.filter(_ > 3).join(","))
+    print(xs.fold(0, _ + _))
+    print(["bb", "a", "ccc"].sort_by(_.len()).join(" "))
+    print(xs.map(add(_, 10)).join(","))
+    let inc = add(_, 1)
+    print(inc(41))
+    print(xs.map((_, 1)).len())
+    print(xs.map(_ * 2 + 1).sum())
+    print(["x", "yy"].map("{_}!").join(""))
+    print(xs.any(_ == 4))
+    print(xs.map(|x| xs.map(_ + x).sum()).join(","))
+    print([[1, 2], [3]].map(_.len()).join(","))
+    let pairs = xs.zip(xs).map(|(a, b)| a * b).sum()
+    let ignored = [1, 2].map(|_| 0).sum()
+    var count = 0
+    for _ in 0..3 {
+        count += 1
+    }
+    let _ = pairs
+    print("{pairs} {ignored} {count}")
+}
+"##;
+const HOLES_OUT: &str = "6,2,8,2,10\n4,5\n14\na bb ccc\n13,11,14,11,15\n42\n5\n33\nx!yy!\ntrue\n29,19,34,19,39\n2,1\n52 0 3\n";
+
+#[test]
+fn underscore_in_a_call_argument_is_a_closure() {
+    assert_eq!(interp(HOLES).unwrap(), HOLES_OUT);
+}
+
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[test]
+fn underscore_closures_natively() {
+    let out = native(HOLES);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(stdout(&out), HOLES_OUT);
+}
+
+#[test]
+fn underscore_outside_a_call_argument_is_an_error() {
+    assert_eq!(codes("fn f() -> Int {\n    let x = _ + 1\n    x\n}\n"), vec!["E0113"]);
+    assert_eq!(codes("fn f(xs: List[Int]) -> Int {\n    xs.map(|x| _ + x).len()\n}\n"), vec!["E0113"]);
+    assert_eq!(codes("fn f() -> List[Int] {\n    [_, 1]\n}\n"), vec!["E0113"]);
+    // The wildcard of patterns and closure parameters is unchanged.
+    assert!(codes("fn f(xs: List[Int]) -> Int {\n    let _ = 1\n    match xs.len() {\n        0 => 1\n        _ => 2\n    }\n}\n").is_empty());
+}
+
+#[test]
+fn underscore_closures_are_typed_like_written_ones() {
+    // The parameter takes its type from the context, and a wrong use is an ordinary type error.
+    assert_eq!(codes("fn f(xs: List[Int]) -> List[Int] {\n    xs.map(_ + 1)\n}\n"), Vec::<&str>::new());
+    assert_eq!(codes("fn f(xs: List[Int]) -> List[Int] {\n    xs.map(_ + \"a\")\n}\n"), vec!["E0400"]);
+    assert_eq!(codes("fn f(xs: List[Str]) -> List[Int] {\n    xs.map(_.len())\n}\n"), Vec::<&str>::new());
+}

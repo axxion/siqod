@@ -117,6 +117,7 @@ twice(inc,c)+add(1,2)
 
 - Parameters are read-only by default. `mut p: T` lets the function change the caller's variable; the call says `f(mut x)` and `x` must be a `var`. `own p: T` takes ownership; the call says `f(own x)`.
 - Closures: `|x| x + 1`, `|a, b| { ... }`, `|| 0`. Their type is written `|Int| -> Int`.
+- `_` inside a call argument makes the argument a closure: `xs.map(_ * 2)`, `xs.filter(_ > 3)`, `xs.sort_by(_.len())`, `xs.fold(0, _ + _)` (each `_` is the next parameter; one `_` per use). `xs.map(add(_, 1))` is `xs.map(|x| add(x, 1))`. `_` anywhere else, or inside a written closure `|x| ...`, is an error (E0113); in patterns `_` still ignores a value.
 - A closure parameter may destructure a tuple: `pairs.map(|(i, x)| i * x)`, `fold(0, |acc, (a, b)| acc + a * b)`. `for (i, x) in xs.enumerate()` does the same in loops.
 - Public functions spell out all parameter and return types and effects.
 

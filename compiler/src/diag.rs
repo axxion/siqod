@@ -264,6 +264,7 @@ pub const CODES: &[(&str, &str)] = &[
     ("E0454", "A closure cannot move a variable it captures. Move a copy with `.clone()`."),
     ("W0001", "Unused binding. Remove it, or prefix it with `_` to mark it as intentionally unused."),
     ("E0112", "A closure with an explicit return type must have a block body: `|x: Int| -> Int { x + 1 }`."),
+    ("E0113", "`_` as a value stands for a closure parameter and is only allowed inside a call argument: `xs.map(_ * 2)`, `xs.fold(0, _ + _)` (one parameter per `_`, in order). Elsewhere, and inside an explicit closure, name the value or write the closure: `|x| x * 2`."),
 ];
 
 pub fn explain(code: &str) -> Option<&'static str> {

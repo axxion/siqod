@@ -14,20 +14,22 @@ pub fn parse(file: &SourceFile, diags: &mut Vec<Diag>) -> Module {
 /// Parse `file.text[lo..hi]` as a module; spans stay relative to the whole text.
 pub fn parse_range(file: &SourceFile, lo: usize, hi: usize, diags: &mut Vec<Diag>) -> Module {
     let lexed = lexer::lex_range(&file.text, lo, hi, diags);
-    let mut p = Parser { file, toks: lexed.tokens, pos: 0, diags, no_struct: false };
+    let mut p = Parser { file, toks: lexed.tokens, pos: 0, diags, no_struct: false, holes: vec![] };
     p.module()
 }
 
 /// Parse a standalone expression from `file.text[span]` (string interpolation).
-fn parse_sub_expr(file: &SourceFile, span: Span, diags: &mut Vec<Diag>) -> Expr {
+/// A `_` inside belongs to the enclosing call argument (`xs.map("{_}!")`): `holes` is the caller's stack.
+fn parse_sub_expr(file: &SourceFile, span: Span, diags: &mut Vec<Diag>, holes: &mut Vec<Option<Vec<Ident>>>) -> Expr {
     let lexed = lexer::lex_range(&file.text, span.lo as usize, span.hi as usize, diags);
-    let mut p = Parser { file, toks: lexed.tokens, pos: 0, diags, no_struct: false };
+    let mut p = Parser { file, toks: lexed.tokens, pos: 0, diags, no_struct: false, holes: std::mem::take(holes) };
     let e = p.expr();
     p.skip_nl();
     if !p.at(&Tok::Eof) {
         let sp = p.span();
         p.error("E0100", sp, format!("unexpected {} in string interpolation", p.peek().describe()));
     }
+    *holes = p.holes;
     e
 }
 
@@ -38,6 +40,8 @@ struct Parser<'a> {
     diags: &'a mut Vec<Diag>,
     /// Disallow `Name { ... }` struct literals (in `if`/`while`/`match`/`for` heads).
     no_struct: bool,
+    /// Open call arguments (`Some`: the `_` placeholders found so far) and closure bodies (`None`: `_` is not allowed).
+    holes: Vec<Option<Vec<Ident>>>,
 }
 
 type PResult<T> = Result<T, ()>;
@@ -981,14 +985,28 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// A primary expression with its calls, fields and indexes. A bare `_` argument (`add(_, 2)`) belongs to the
+    /// enclosing call argument if there is one (`xs.map(add(_, 2))`); otherwise the whole chain becomes the closure.
     fn postfix(&mut self) -> Expr {
+        let mut bare = vec![];
+        let e = self.postfix_chain(&mut bare);
+        if bare.is_empty() {
+            return e;
+        }
+        let at = e.span.lo;
+        let params = bare.into_iter().map(|name| ClosureParam { name, ty: None }).collect();
+        Expr { kind: ExprKind::Closure { params, ret: None, body: Box::new(e) }, span: Span::new(at, at) }
+    }
+
+    fn postfix_chain(&mut self, bare: &mut Vec<Ident>) -> Expr {
         let lo = self.span();
         let mut e = self.primary();
         loop {
             match self.peek() {
                 Tok::LParen => {
                     self.bump();
-                    let args = self.with_struct(true, |p| p.call_args());
+                    let (args, mut found) = self.with_struct(true, |p| p.call_args());
+                    bare.append(&mut found);
                     e = self.mk(ExprKind::Call { callee: Box::new(e), args }, lo);
                 }
                 Tok::LBracket => {
@@ -1037,17 +1055,37 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn call_args(&mut self) -> Vec<Arg> {
+    fn call_args(&mut self) -> (Vec<Arg>, Vec<Ident>) {
         let mut args = vec![];
+        let mut bare = vec![];
         while !self.at(&Tok::RParen) && !self.at(&Tok::Eof) {
             let mode = self.param_mode();
-            args.push(Arg { mode, expr: self.expr() });
+            // `_` in an argument: `xs.map(_ * 2)` is `xs.map(|_u5| _u5 * 2)`, one parameter per `_`, in order.
+            self.holes.push(Some(vec![]));
+            let expr = self.expr();
+            let names = self.holes.pop().flatten().unwrap_or_default();
+            let expr = if names.is_empty() {
+                expr
+            } else if names.len() == 1 && matches!(&expr.kind, ExprKind::Ident(n) if *n == names[0].name) {
+                // A bare `_` (`add(_, 2)`) stands for a parameter of the expression around this call.
+                bare.push(names[0].clone());
+                expr
+            } else {
+                let at = expr.span.lo;
+                let params = names.into_iter().map(|name| ClosureParam { name, ty: None }).collect();
+                Expr { kind: ExprKind::Closure { params, ret: None, body: Box::new(expr) }, span: Span::new(at, at) }
+            };
+            args.push(Arg { mode, expr });
             if !self.eat(&Tok::Comma) {
                 break;
             }
         }
         let _ = self.expect(&Tok::RParen);
-        args
+        // Inside another call's argument those parameters belong to that argument.
+        if let Some(Some(frame)) = self.holes.last_mut() {
+            frame.append(&mut bare);
+        }
+        (args, bare)
     }
 
     fn primary(&mut self) -> Expr {
@@ -1076,10 +1114,23 @@ impl<'a> Parser<'a> {
                     .into_iter()
                     .map(|p| match p {
                         StrPiece::Lit(s) => StrPart::Lit(s),
-                        StrPiece::Expr(sp) => StrPart::Expr(parse_sub_expr(self.file, sp, self.diags)),
+                        StrPiece::Expr(sp) => StrPart::Expr(parse_sub_expr(self.file, sp, self.diags, &mut self.holes)),
                     })
                     .collect();
                 self.mk(ExprKind::Str(parts), lo)
+            }
+            Tok::Ident(name) if name == "_" => {
+                self.bump();
+                if let Some(Some(names)) = self.holes.last_mut() {
+                    let id = Ident { name: format!("_u{}", lo.lo), span: lo };
+                    names.push(id.clone());
+                    return Expr { kind: ExprKind::Ident(id.name), span: lo };
+                }
+                self.diags.push(
+                    Diag::error("E0113", lo, "`_` can only stand for a closure parameter inside a call argument")
+                        .note("write `xs.map(_ * 2)` or name the parameter: `xs.map(|x| x * 2)`; in a pattern `_` ignores a value"),
+                );
+                Expr { kind: ExprKind::Error, span: lo }
             }
             Tok::Ident(name) => {
                 self.bump();
@@ -1294,7 +1345,9 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
+            self.holes.push(None);
             let mut body = self.expr();
+            self.holes.pop();
             if let Some((first, _)) = destructured.first() {
                 let sp = Span::new(first.span.lo, body.span.hi);
                 let mut stmts: Vec<Stmt> = destructured

@@ -76,6 +76,11 @@ Operators dispatch to standard traits (`Add`, `Eq`, `Ord`, `Index`, ...). New op
 
 Library types use the operators of Python where they read the same: `Str + Str` and `List[T] + List[T]` join (also `+=`), `Str * n`, `n * Str`, `List[T] * n` and `n * List[T]` repeat (also `*=`), and `a ** n` is the power. They are not trait impls but fixed rules of the checker, lowered to the library functions `Str.repeat`, `List.plus`, `List.times`, `Int.pow` and `Float.powi` (strings join by the `concat` operation interpolation uses), so no backend knows them. `**` binds tighter than a prefix operator on its left and associates to the right: `-2 ** 2` is `-4`, `2 ** 3 ** 2` is `512`, `2 ** -1` parses (and traps: the exponent of an `Int` power must not be negative). `Int ** Int` overflow traps like multiplication. There is no `Float ** Float` (the runtime has no `pow`), no `**=`, and `Str + Int` is an error that points to interpolation (`"n={n}"`).
 
+Closures have two shorthands, both expanded by the parser (the formatter works on tokens, so the written form is kept; tools that read the syntax tree see the expansion):
+
+- **Destructuring parameters**: `|(a, b), c| body` is `|_p1, c| { let (a, b) = _p1; body }`, the hidden name taken from the offset of the pattern. A tuple of places is also an assignment target, `(a, b) = (b, a + b)`: the right side is computed completely, then each element is stored (`(xs[i], xs[j]) = (xs[j], xs[i])` swaps).
+- **`_` in a call argument**: an argument that contains `_` (as an expression, not a pattern) is the body of a closure whose parameters are its `_`s, in order of appearance, one parameter per `_` (hidden names `_u<offset>`): `xs.map(_ * 2)`, `xs.fold(0, _ + _)`, `xs.sort_by(_.len())`. The closure belongs to the innermost call whose argument contains the `_` with something around it (`xs.map("{_}!")`, `xs.map(f(_ + 1))` gives `f` the closure); an argument that is just `_` belongs to the expression around the call, so `xs.map(add(_, 1))` is `xs.map(|x| add(x, 1))` and a statement `let inc = add(_, 1)` makes `inc` a function (Scala's rule). A `_` inside an explicit closure body, in a list literal or anywhere outside call arguments is E0113.
+
 Writing `&&`, `||`, `!`, `;` or `a < b < c` is an error that carries the correct spelling as a machine-applicable fix.
 
 ### 2.5 Further rules

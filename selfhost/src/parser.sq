@@ -12,6 +12,11 @@ pos:Int
 no_struct:Bool
 diags:List[diag.Diag]
 src:Str
+// Open call arguments (live: the `_` placeholders found so far) and closure bodies (not live: `_` is not allowed).
+holes:List[List[ast.Ident]]
+hole_live:List[Bool]
+// Bare `_` arguments of the calls of the primary expression being parsed (see `postfix`).
+bare:List[ast.Ident]
 }
 fn is_upper(s:Str)->Bool{
 s.byte_len()>0 and s.byte_at(0)>=65 and s.byte_at(0)<=90
@@ -1043,7 +1048,25 @@ let _tok=self.bump()
 let e=self.unary()
 self.mk(ast.ExprKind.Unary{op:op,expr:e},lo)
 }
+// A primary expression with its calls, fields and indexes. A bare `_` argument (`add(_, 2)`) belongs to the
+// enclosing call argument if there is one (`xs.map(add(_, 2))`); otherwise the whole chain becomes the closure.
 fn postfix(mut self)->ast.Expr{
+let saved=self.bare
+self.bare=[]
+let e=self.postfix_chain()
+let bare=self.bare
+self.bare=saved
+if bare.is_empty(){
+return e
+}
+let at=e.span.lo
+var params:List[ast.ClosureParam]=[]
+for n in bare{
+params.push(ast.ClosureParam{name:n,ty:none})
+}
+ast.expr(ast.ExprKind.Closure{params:params,ret:none,body:e},at,at)
+}
+fn postfix_chain(mut self)->ast.Expr{
 let lo=self.lo()
 var e=self.primary()
 while true{
@@ -1126,15 +1149,52 @@ ok(ast.FieldInit{name:name,value:value})
 }
 fn call_args(mut self)->List[ast.Arg]{
 var args:List[ast.Arg]=[]
+var bare:List[ast.Ident]=[]
 while not self.at("RParen")and not self.at("Eof"){
 let mode=self.param_mode()
-let e=self.expr()
+// `_` in an argument: `xs.map(_ * 2)` is `xs.map(|_u5| _u5 * 2)`, one parameter per `_`, in order.
+self.holes.push([])
+self.hole_live.push(true)
+var e=self.expr()
+let names=self.holes.pop().unwrap_or([])
+let _live=self.hole_live.pop()
+var is_bare=false
+if names.len()==1{
+match e.kind{
+Ident(n)=>is_bare=n==names[0].name
+_=>{}
+}
+}
+if is_bare{
+// A bare `_` (`add(_, 2)`) stands for a parameter of the expression around this call.
+bare.push(names[0])
+}else if not names.is_empty(){
+let at=e.span.lo
+var params:List[ast.ClosureParam]=[]
+for n in names{
+params.push(ast.ClosureParam{name:n,ty:none})
+}
+e=ast.expr(ast.ExprKind.Closure{params:params,ret:none,body:e},at,at)
+}
 args.push(ast.Arg{mode:mode,expr:e})
 if not self.eat("Comma"){
 break
 }
 }
 let _closed=self.expect("RParen")
+// Inside another call's argument those parameters belong to that argument.
+let top=self.holes.len()-1
+if top>=0 and self.hole_live[top]{
+var frame=self.holes[top]
+for b in bare{
+frame.push(b)
+}
+self.holes.set(top,frame)
+}else{
+for b in bare{
+self.bare.push(b)
+}
+}
 args
 }
 fn primary(mut self)->ast.Expr{
@@ -1168,6 +1228,21 @@ parts.push(ast.StrPart.PartExpr(self.sub_expr(p.lo,p.hi)))
 }
 }
 return self.mk(ast.ExprKind.StrLit(parts),lo)
+}
+if k=="Ident"and tk.text=="_"{
+let _tok=self.bump()
+let top=self.holes.len()-1
+if top>=0 and self.hole_live[top]{
+let id=ast.ident("_u{lo}",lo,self.prev_hi())
+var names=self.holes[top]
+names.push(id)
+self.holes.set(top,names)
+return ast.expr(ast.ExprKind.Ident(id.name),lo,self.prev_hi())
+}
+var d=diag.error("E0113",lo,self.prev_hi(),"`_` can only stand for a closure parameter inside a call argument")
+d.note("write `xs.map(_ * 2)` or name the parameter: `xs.map(|x| x * 2)`; in a pattern `_` ignores a value")
+self.diags.push(d)
+return ast.expr(ast.ExprKind.Error,lo,self.prev_hi())
 }
 if k=="Ident"{
 let _tok=self.bump()
@@ -1414,7 +1489,11 @@ return err("")
 }
 ret=some(ty)
 }
+self.holes.push([])
+self.hole_live.push(false)
 var body=self.expr()
+let _gone=self.holes.pop()
+let _dead=self.hole_live.pop()
 if not dpats.is_empty(){
 let lo=dpats[0].span.lo
 var stmts:List[ast.Stmt]=[]
@@ -1561,7 +1640,7 @@ var diags=prior
 for d in lexed.diags{
 diags.push(d)
 }
-var p=Parser{toks:lexed.toks,pos:0,no_struct:false,src:src,diags:diags}
+var p=Parser{toks:lexed.toks,pos:0,no_struct:false,src:src,diags:diags,holes:[],hole_live:[],bare:[]}
 let m=p.module()
 (m,p.diags)
 }

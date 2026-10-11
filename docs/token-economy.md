@@ -96,3 +96,18 @@ The worst tasks (tokens before to after): most frequent word 68 to 20, run-lengt
 ## Destructuring (T.3)
 
 `|(i, x)| ...` and `|acc, (a, b)| ...` in closures (nested tuples too), and `(a, b) = (b, a + b)` as a statement; `for (i, x) in ...` already existed and stays the only loop form (`for i, x in` is an error with the corrected spelling in the Common mistakes table). A closure pattern parameter is a hidden parameter `_p<offset>` followed by `let (a, b) = _p<offset>` at the top of the body, done by the parser in both compilers (the formatter works on tokens, so source round-trips unchanged). Tuple assignment is a real AST form: any tuple of places is a target (`(xs[i], xs[j]) = (xs[j], xs[i])`), the right side is evaluated first, then each element is stored. 100 references: 52.1 to 51.9 tokens per task (25-task subset 25.4 to 25.1). Rewritten: fibonacci (38 to 33 tokens), word frequency, run length, look-and-say, luhn, hamming, zip lists, most frequent (`e.0`/`p.1` became names). Only rewrites that cost fewer real tokens were kept.
+
+## `_` closures (T.5)
+
+`xs.map(_ * 2)`, `xs.filter(_ > 3)`, `xs.sort_by(_.len())`, `xs.fold(0, _ + _)`, `xs.map(add(_, 1))`: a call argument containing `_` is a closure over its `_`s (Scala's rule, see `docs/design.md`). It is a parser expansion with hidden parameter names `_u<offset>`; E0113 explains misuse (`_` outside a call argument or inside a written closure). A rewrite script applied it to every reference closure whose parameters are used once, in order, and kept it where the real-token count fell and `siq check` still accepted the file: 100 references 51.9 to 51.5 tokens per task, 25-task subset 25.1 to 25.0 (Python 36.3). Savings per closure are 2 to 4 tokens (`|w|w.len()` is 6, `_.len()` is 4).
+
+## Summary of T.2 to T.5
+
+| step | 100 references | 25-task subset (Python 36.3) |
+|---|---|---|
+| after T.1 (library) | 52.5 | 25.5 |
+| T.2 Python operators | 52.1 | 25.4 |
+| T.3 destructuring | 51.9 | 25.1 |
+| T.5 `_` closures | 51.5 | 25.0 |
+
+The references are algorithmic and short, so each construct touches few of them; the measured effect of T.2 to T.5 together is 2%, against 13% for the library tranche. Their value is in first-try correctness: each one removes a Python habit that failed to compile (`"a" + b`, `x ** 2`, `[0] * n`, `a, b = b, a`-style swaps, `|(i, x)|`, `map(_ * 2)`), which T.6 measures with real models.
