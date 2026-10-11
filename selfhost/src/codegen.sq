@@ -911,6 +911,43 @@ target:Int
 // First of the frame slots that hold `concat` part pointers.
 concat_base:Int
 }
+// Multiplier and shift for signed 64-bit division by the constant `d >= 2`.
+fn magic(d:Int)->(Int,Int){
+let ud:U64=d.to[U64]()
+let two63:U64=9223372036854775808
+let anc:U64=two63-1-two63%ud
+var p=63
+var q1:U64=two63/anc
+var r1:U64=two63-q1*anc
+var q2:U64=two63/ud
+var r2:U64=two63-q2*ud
+var more=true
+while more{
+p+=1
+q1=q1*2
+r1=r1*2
+if r1>=anc{
+q1+=1
+r1-=anc
+}
+q2=q2*2
+r2=r2*2
+if r2>=ud{
+q2+=1
+r2-=ud
+}
+let delta=ud-r2
+more=q1<delta or(q1==delta and r1==0)
+}
+let m=q2+1
+var ms=0
+if m>=two63{
+ms=(m-two63).to[Int]()+MIN_INT
+}else{
+ms=m.to[Int]()
+}
+(ms,p-64)
+}
 fn size_of_bits(bits:Int)->x64.Size{
 if bits==8{
 x64.Size.B8
@@ -1640,6 +1677,12 @@ self.store(v,w)
 fn divide(mut self,v:Int,is_div:Bool,x:Int,y:Int,t:types.IntTy){
 let signed=int_signed(t)
 let wide=types.int_bits(t)==64
+// A constant divisor from 2 to i32::MAX: multiply by a magic number (values of the types whose
+// 64-bit form is never above 2^63 - 1: signed ones and narrow unsigned ones).
+if self.has_imm[y]and self.imm[y]>=2 and self.imm[y]<=2147483647 and(signed or not wide){
+self.divide_const(v,not is_div,x,self.imm[y])
+return
+}
 self.into(RAX,x)
 self.into(RCX,y)
 // A constant divisor needs no zero (or -1) test.
@@ -1703,6 +1746,30 @@ self.a.movzx_rr(size,w,w)
 }
 }
 self.store(v,w)
+}
+// `x / d` or `x % d` for a constant `d >= 2`, without `idiv`: the high half of `x * magic`,
+// shifted, plus one for a negative quotient (Hacker's Delight, section 10-4).
+fn divide_const(mut self,v:Int,rem:Bool,x:Int,d:Int){
+let ms=magic(d)
+self.into(RCX,x)
+self.a.mov_ri(RAX,ms.0)
+self.a.unary(x64.UN_IMUL,x64.Size.B64,RCX)
+if ms.0<0{
+self.a.alu_rr(x64.ALU_ADD,x64.Size.B64,RDX,RCX)
+}
+if ms.1>0{
+self.a.shift_ri(x64.SH_SAR,x64.Size.B64,RDX,ms.1)
+}
+self.a.mov_rr(x64.Size.B64,RAX,RDX)
+self.a.shift_ri(x64.SH_SHR,x64.Size.B64,RAX,63)
+self.a.alu_rr(x64.ALU_ADD,x64.Size.B64,RDX,RAX)
+if rem{
+self.a.imul_rri(x64.Size.B64,RAX,RDX,d)
+self.a.alu_rr(x64.ALU_SUB,x64.Size.B64,RCX,RAX)
+self.store(v,RCX)
+}else{
+self.store(v,RDX)
+}
 }
 fn fbin(mut self,v:Int,op:sir.SBin,x:Int,y:Int){
 self.fload(0,x)
@@ -2323,14 +2390,25 @@ int_hi(t).to[F64]()
 impl Gen{
 // Call a runtime helper with `args`, then `extra` in the following integer registers.
 fn call_rt_then(mut self,target:Int,args:List[Int],extra:List[RtArg]){
+self.call_rt_gen(target,args,extra,false)
+}
+// With `bits`, floats travel as their bits in integer registers (list helpers store 8-byte elements).
+fn call_rt_gen(mut self,target:Int,args:List[Int],extra:List[RtArg],bits:Bool){
 var tys:List[types.Ty]=[]
 for a in args{
 tys.push(self.f.ty(a))
 }
-let dests=classify_locs(tys).unwrap_or([])
+var dests:List[Loc]=[]
+if bits{
+for i in 0..args.len(){
+dests.push(Loc.LocReg(int_args()[i]))
+}
+}else{
+dests=classify_locs(tys).unwrap_or([])
+}
 var moves:List[(Loc,Loc,Bool)]=[]
 for i in 0..args.len(){
-moves.push((dests[i],self.loc[args[i]],self.is_float(args[i])))
+moves.push((dests[i],self.loc[args[i]],not bits and self.is_float(args[i])))
 }
 self.parallel_move(moves)
 var used=0
@@ -2502,7 +2580,7 @@ self.store(v,w)
 "List.push"=>{
 let heap=if self.elem_heap(args[0]){1}else{0}
 if self.is_float(args[1]){
-self.call_rt_imm(h.list_push,slice(args,0,2),heap)
+self.call_rt_gen(h.list_push,slice(args,0,2),[RtArg.RtImm(heap)],true)
 self.store(v,RAX)
 }else{
 // In place when the list is unique and has room; the helper grows or copies.
@@ -2527,7 +2605,7 @@ self.a.bind(back)
 }
 "List.insert"=>{
 let heap=if self.elem_heap(args[0]){1}else{0}
-self.call_rt_imm(h.insert,slice(args,0,3),heap)
+self.call_rt_gen(h.insert,slice(args,0,3),[RtArg.RtImm(heap)],true)
 self.store(v,RAX)
 }
 "List.remove"=>{
@@ -2558,7 +2636,7 @@ self.a.store(B64,x64.mem_indexed(lr,ir,8,24),er)
 self.store(v,lr)
 self.a.bind(back)
 }else{
-self.call_rt_then(h.set,slice(args,0,3),[RtArg.RtImm(if drop.is_some(){1}else{0}),RtArg.RtFn(drop)])
+self.call_rt_gen(h.set,slice(args,0,3),[RtArg.RtImm(if drop.is_some(){1}else{0}),RtArg.RtFn(drop)],true)
 self.store(v,RAX)
 }
 }

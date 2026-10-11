@@ -400,3 +400,18 @@ fn inline_set_out_of_range_traps() {
     let (code, _, err) = run("set-neg", "fn f(xs: List[Int], i: Int) -> List[Int] {\n    var ys = xs\n    ys.set(i, 1)\n    ys\n}\npub fn main() {\n    let _x = f([1, 2, 3], -1)\n}\n");
     assert_eq!((code, err.trim()), (101, "error: index out of bounds"));
 }
+
+#[test]
+fn division_by_constants_agrees_with_division_by_variables() {
+    let out = same("div-consts", include_str!("lib/div_consts.sq"));
+    assert!(out.starts_with("0 "), "{out}");
+    assert_eq!(out, "0 -248403
+3979845 20843 -302494842
+");
+}
+
+#[test]
+fn float_lists_push_set_insert_and_map_values() {
+    let out = same("float-lists", include_str!("lib/float_lists.sq"));
+    assert_eq!(out, "4.0 9.5 0.25 4 16.25 0.25 9.5 3.5\n");
+}

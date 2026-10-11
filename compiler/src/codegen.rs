@@ -1207,6 +1207,14 @@ impl<'a> FnGen<'a> {
                 }
             }
             BinOp::Div | BinOp::Rem => {
+                // A constant divisor from 2 to i32::MAX: multiply by a magic number (values of the
+                // types whose 64-bit form is never above 2^63 - 1: signed ones and narrow unsigned ones).
+                if let Some(d) = self.imm[y.0 as usize].filter(|&d| (2..=i32::MAX as i64).contains(&d))
+                    && (signed || !wide)
+                {
+                    self.divide_const(v, op == BinOp::Rem, x, d);
+                    return;
+                }
                 self.into(Reg::RAX, x);
                 self.into(Reg::RCX, y);
                 // A constant divisor needs no zero (or -1) test.
@@ -1284,6 +1292,31 @@ impl<'a> FnGen<'a> {
         }
     }
 
+    /// `x / d` or `x % d` for a constant `d >= 2`, without `idiv`: the high half of `x * magic`,
+    /// shifted, plus one for a negative quotient (Hacker's Delight, section 10-4).
+    fn divide_const(&mut self, v: Value, rem: bool, x: Value, d: i64) {
+        let (m, s) = magic(d as u64);
+        self.into(Reg::RCX, x);
+        self.a.mov_ri(Reg::RAX, m);
+        self.a.unary(Unary::Imul, Size::B64, Reg::RCX);
+        if m < 0 {
+            self.a.alu_rr(Alu::Add, Size::B64, Reg::RDX, Reg::RCX);
+        }
+        if s > 0 {
+            self.a.shift_ri(Shift::Sar, Size::B64, Reg::RDX, s as u8);
+        }
+        self.a.mov_rr(Size::B64, Reg::RAX, Reg::RDX);
+        self.a.shift_ri(Shift::Shr, Size::B64, Reg::RAX, 63);
+        self.a.alu_rr(Alu::Add, Size::B64, Reg::RDX, Reg::RAX);
+        if rem {
+            self.a.imul_rri(Size::B64, Reg::RAX, Reg::RDX, d as i32);
+            self.a.alu_rr(Alu::Sub, Size::B64, Reg::RCX, Reg::RAX);
+            self.store(v, Reg::RCX);
+        } else {
+            self.store(v, Reg::RDX);
+        }
+    }
+
     fn fbin(&mut self, v: Value, op: BinOp, x: Value, y: Value) {
         self.fload(Xmm(0), x);
         self.fload(Xmm(1), y);
@@ -1332,6 +1365,37 @@ impl<'a> FnGen<'a> {
         self.a.movzx_rr(Size::B8, Reg::RAX, Reg::RAX);
         self.store(v, Reg::RAX);
     }
+}
+
+/// Multiplier and shift for signed 64-bit division by the constant `d >= 2`.
+fn magic(d: u64) -> (i64, u32) {
+    let two63: u64 = 1 << 63;
+    let anc = two63 - 1 - two63 % d;
+    let mut p = 63;
+    let mut q1 = two63 / anc;
+    let mut r1 = two63 - q1 * anc;
+    let mut q2 = two63 / d;
+    let mut r2 = two63 - q2 * d;
+    loop {
+        p += 1;
+        q1 *= 2;
+        r1 *= 2;
+        if r1 >= anc {
+            q1 += 1;
+            r1 -= anc;
+        }
+        q2 *= 2;
+        r2 *= 2;
+        if r2 >= d {
+            q2 += 1;
+            r2 -= d;
+        }
+        let delta = d - r2;
+        if !(q1 < delta || q1 == delta && r1 == 0) {
+            break;
+        }
+    }
+    (q2.wrapping_add(1) as i64, p - 64)
 }
 
 fn invert(c: Cond) -> Cond {
@@ -1399,6 +1463,42 @@ mod tests {
             let Val::Int(want) = self.interp(name, vec![Val::Int(a as i128), Val::Int(b as i128)]) else { panic!() };
             assert_eq!(native as i128, want, "{name}({a}, {b}): native vs interpreter");
             native
+        }
+    }
+
+    /// The multiply-and-shift sequence of `divide_const`, in Rust.
+    fn divide_by_magic(n: i64, d: i64) -> (i64, i64) {
+        let (m, s) = magic(d as u64);
+        let mut q = ((m as i128 * n as i128) >> 64) as i64;
+        if m < 0 {
+            q = q.wrapping_add(n);
+        }
+        q >>= s;
+        q += ((q as u64) >> 63) as i64;
+        (q, n.wrapping_sub(q.wrapping_mul(d)))
+    }
+
+    #[test]
+    fn division_by_constants_matches_idiv() {
+        let mut ds: Vec<i64> = (2..3000).collect();
+        for k in 2..31 {
+            ds.extend([(1i64 << k) - 1, 1 << k, (1 << k) + 1]);
+        }
+        ds.extend([1_000_000_007, 2_147_483_647, 2_147_483_646, 999_999_999, 65_537]);
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut ns = vec![0i64, 1, -1, 2, -2, 6, -6, 7, -7, i64::MAX, i64::MIN, i64::MAX - 1, i64::MIN + 1, 1 << 62, -(1 << 62), 4_294_967_295, -4_294_967_296];
+        for _ in 0..2000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            ns.push(x as i64);
+            ns.push((x >> 20) as i64 - (1 << 40));
+            ns.push((x % 100_000) as i64 - 50_000);
+        }
+        for &d in &ds {
+            for &n in &ns {
+                assert_eq!(divide_by_magic(n, d), (n / d, n % d), "{n} / {d}");
+            }
         }
     }
 
@@ -1921,9 +2021,14 @@ impl<'a> FnGen<'a> {
 
     /// Call a runtime helper with `args`, then `extra` in the following integer registers.
     fn call_rt_then(&mut self, target: Label, args: &[Value], extra: &[RtArg]) {
+        self.call_rt_gen(target, args, extra, false);
+    }
+
+    /// With `bits`, floats travel as their bits in integer registers (list helpers store 8-byte elements).
+    fn call_rt_gen(&mut self, target: Label, args: &[Value], extra: &[RtArg], bits: bool) {
         let tys: Vec<TyId> = args.iter().map(|a| self.f.ty(*a)).collect();
-        let dests = classify(self.cx, &tys).expect("runtime calls take few arguments");
-        let moves = args.iter().zip(&dests).map(|(a, d)| (*d, self.loc[a.0 as usize], self.class(*a) == Class::Float)).collect();
+        let dests = if bits { Some((0..tys.len()).map(|i| Loc::Reg(INT_ARGS[i])).collect()) } else { classify(self.cx, &tys) }.expect("runtime calls take few arguments");
+        let moves = args.iter().zip(&dests).map(|(a, d)| (*d, self.loc[a.0 as usize], !bits && self.class(*a) == Class::Float)).collect();
         self.parallel_move(moves);
         let used = dests.iter().filter(|d| matches!(d, Loc::Reg(_))).count();
         for (k, x) in extra.iter().enumerate() {
@@ -2527,12 +2632,12 @@ impl<'a> FnGen<'a> {
             }
             "List.push" => {
                 let heap = self.elem_heap(args[0]);
-                self.call_rt(h.list_push, &args[..2], Some(heap as i64));
+                self.call_rt_gen(h.list_push, &args[..2], &[RtArg::Imm(heap as i64)], true);
                 self.store(v, Reg::RAX);
             }
             "List.insert" => {
                 let heap = self.elem_heap(args[0]);
-                self.call_rt(h.insert, &args[..3], Some(heap as i64));
+                self.call_rt_gen(h.insert, &args[..3], &[RtArg::Imm(heap as i64)], true);
                 self.store(v, Reg::RAX);
             }
             "List.remove" => {
@@ -2559,7 +2664,7 @@ impl<'a> FnGen<'a> {
                     self.store(v, lr);
                     self.a.bind(back);
                 } else {
-                    self.call_rt_then(h.set, &args[..3], &[RtArg::Imm(drop.is_some() as i64), RtArg::Fn(drop)]);
+                    self.call_rt_gen(h.set, &args[..3], &[RtArg::Imm(drop.is_some() as i64), RtArg::Fn(drop)], true);
                     self.store(v, Reg::RAX);
                 }
             }
