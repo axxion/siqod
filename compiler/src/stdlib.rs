@@ -25,7 +25,7 @@ pub fn source(name: &str) -> Option<&'static str> {
 }
 
 /// Whether `word` occurs in `text` as a name followed by `follow` (`.` or `(`) and
-/// not as a member (`x.print(`) or part of a longer name.
+/// not as a member (`x.print(`) or part of a longer name (a range end, `0..min(`, is a name).
 fn mentions(text: &str, word: &str, follow: char) -> bool {
     let bytes = text.as_bytes();
     let mut from = 0;
@@ -34,7 +34,9 @@ fn mentions(text: &str, word: &str, follow: char) -> bool {
         let end = at + word.len();
         let before = if at == 0 { b' ' } else { bytes[at - 1] };
         let name_char = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'.';
-        if !name_char(before) && text[end..].starts_with(follow) {
+        // `a..min(b, c)`: after a range operator the name stands alone.
+        let range_end = before == b'.' && at >= 2 && bytes[at - 2] == b'.';
+        if (!name_char(before) || range_end) && text[end..].starts_with(follow) {
             return true;
         }
         from = end;
@@ -42,9 +44,25 @@ fn mentions(text: &str, word: &str, follow: char) -> bool {
     false
 }
 
+/// The functions of the prelude a program calls by name (`print(`, `min(`) and does not define itself.
+fn prelude_names(module: &Module, text: &str) -> Vec<&'static str> {
+    // Functions the program declares itself, including `extern` ones (`pow` of the C library).
+    let defined = |n: &str| {
+        module.items.iter().any(|i| match &i.kind {
+            ItemKind::Fn(f) => f.name.name == n,
+            ItemKind::Extern(b) => b.items.iter().any(|e| matches!(&e.kind, ItemKind::Fn(f) if f.name.name == n)),
+            _ => false,
+        })
+    };
+    PRELUDE.iter().copied().filter(|n| mentions(text, n, '(') && !defined(n)).collect()
+}
+
+/// The functions `std/prelude.sq` defines.
+const PRELUDE: &[&str] = &["print", "args", "arg", "min", "max", "abs", "gcd", "pow"];
+
 /// Standard modules named by `use std.<name>` in `module`, plus `core`, plus the
 /// ones a program reaches without importing: `io.` and `env.` members, and the
-/// prelude's `print(` and `args(` (unless the program defines such a function).
+/// prelude's functions (`print(`, `args(`, `min(`, ... unless the program defines one of that name).
 fn wanted(module: &Module, text: &str) -> Vec<&'static str> {
     let mut out = vec!["core"];
     let add = |name: &'static str, out: &mut Vec<&'static str>| {
@@ -61,15 +79,14 @@ fn wanted(module: &Module, text: &str) -> Vec<&'static str> {
             add(name, &mut out);
         }
     }
-    let defined = |n: &str| module.items.iter().any(|i| matches!(&i.kind, ItemKind::Fn(f) if f.name.name == n));
-    let prelude = (mentions(text, "print", '(') && !defined("print")) || (mentions(text, "args", '(') && !defined("args"));
-    if prelude {
+    let used = prelude_names(module, text);
+    if !used.is_empty() {
         add("prelude", &mut out);
     }
-    if prelude || mentions(text, "io", '.') {
+    if used.contains(&"print") || mentions(text, "io", '.') {
         add("io", &mut out);
     }
-    if prelude || mentions(text, "env", '.') {
+    if used.contains(&"args") || used.contains(&"arg") || mentions(text, "env", '.') {
         add("env", &mut out);
     }
     if mentions(text, "math", '.') {
@@ -83,6 +100,7 @@ fn wanted(module: &Module, text: &str) -> Vec<&'static str> {
 /// library span is at or beyond `file.text.len()`.
 pub fn link(file: &SourceFile, module: &mut Module) -> SourceFile {
     let mods = wanted(module, &file.text);
+    let used = prelude_names(module, &file.text);
     // `io.` and `env.` need no `use`: the program gets the import the file left out.
     for name in ["io", "env", "math"] {
         let imported = module.items.iter().any(|i| matches!(&i.kind, ItemKind::Use(u) if u.path.len() == 2 && u.path[0].name == "std" && u.path[1].name == name));
@@ -113,6 +131,10 @@ pub fn link(file: &SourceFile, module: &mut Module) -> SourceFile {
         let m = crate::parser::parse_range(&combined, lo, hi, &mut diags);
         debug_assert!(diags.is_empty(), "std.{name}: {}", crate::diag::render_human(&diags, &combined));
         for mut item in m.items {
+            // Only the prelude functions the program calls join it.
+            if name == "prelude" && matches!(&item.kind, ItemKind::Fn(f) if !used.contains(&f.name.name.as_str())) {
+                continue;
+            }
             if name != "core" && name != "prelude" {
                 let qualify = |n: &mut String| *n = format!("{name}.{n}");
                 match &mut item.kind {

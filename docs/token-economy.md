@@ -73,3 +73,18 @@ What is left is mostly punctuation (56%): calls, closures, string quotes. Layout
 
 The compact layout costs readability that nobody needs and keeps every token of meaning. Whether models write it as reliably as the usual layout is a question for the generation benchmark with real models (1.15f).
 
+## Library tranche (T.1)
+
+Measured with `tiktoken` (`cl100k_base`), 100 references: 60.6 tokens per task before, 52.5 after (13% fewer); the 25-task subset 31.5 before, 25.5 after, against Python's 36.3.
+
+| Added | Replaces | Tokens |
+|---|---|---|
+| `arg(i).int()` | `args()[i].int_or(0)` | 9 to 6 |
+| `args().ints()`, `s.split(",").ints()` | `.map(\|a\|a.int_or(0))` | 12 to 3 |
+| `min`, `max`, `abs`, `gcd`, `pow` in the prelude (no `use std.math`) | `use std.math` and `math.max(` | 7 per program |
+| `n.digits().sum()` | `n.digits(10).chars().map(\|c\|c.code()-48).sum()` | 22 to 8 |
+| `c.digit()`, `c.is_upper()`, `c.lower()` | `c.code()-48`, `c>='A'and c<='Z'`, `"{c}".lower()` | about 6 each |
+| `max_by(f)`, `runs()`, `prod()`, `drop(n)`, `flat_map(f)`, `windows(n)` | hand-written loops | 30 to 100 per task |
+| `var xs = []`, `Map.new()` without annotations | `var xs: List[Str] = []` | 6 each |
+
+The worst tasks (tokens before to after): most frequent word 68 to 20, run-length 64 to 25, look-and-say 102 to 44, digital root 40 to 25, factorial 25 to 13, power 21 to 14, digit sum 18 to 11, Luhn 62 to 52, snake case 49 to 31, max subarray 64 to 43, Pascal 75 to 55, edit distance 135 to 108, knapsack 117 to 87, Roman numerals 95 to 93, FizzBuzz 58 to 55 (nothing in the library helps these two). `digits(base) -> Str` is now `radix(base)`. The library names were chosen to be one or two tokens (`.int`, `.prod`, `.take`, `.drop`, `.concat`); `ints`, `runs` and `max_by` cost three. What is left is algorithmic code (graphs, grids, dates), where the shortcuts of T.2 to T.5 (operators, destructuring, map indexing, `_` closures) apply.

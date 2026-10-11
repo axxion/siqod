@@ -570,3 +570,82 @@ fn unknown_methods_of_library_types_are_errors() {
     driver::check(&file, &mut diags);
     assert_eq!(diags[0].fixes[0].with, "upper");
 }
+
+const TRANCHE: &str = r#"fn main() {
+    print("{arg(0).int() + arg(1).int()} [{arg(7)}] {args().ints().sum()} {args().ints().join(",")} {"x".int()}")
+    print("{min(3, 2)} {max("a", "b")} {min(2.5, 1.5)} {abs(-4)} {gcd(-12, 18)} {pow(2, 10)}")
+    print("{(-3).abs()} {3.min(4)} {3.max(4)} {2.pow(5)} {12.gcd(-18)} {0.abs()}")
+    let xs = [1, 2, 3, 4]
+    print("{xs.windows(2).map(|w| w.sum()).join(",")} {xs.windows(4).len()} {xs.windows(5).len()} {xs.windows(0).len()}")
+    let nothing: List[Int] = []
+    let rs = "aabccc".chars().runs()
+    print("{rs.len()} {rs.map(|r| "{r.0}{r.1}").concat()} {nothing.runs().len()}")
+    print("{(1..=5).prod()} {[].prod()} {xs.take(2).join(",")} {xs.take(9).len()} {xs.take(-1).len()} {xs.drop(3).join(",")} {xs.drop(9).len()} {xs.drop(-2).len()}")
+    print("{xs.flat_map(|x| [x, x * 10]).join(",")} {[1, 2].flat_map(|_x| "ab".chars()).len()}")
+    let words = ["bb", "a", "ccc", "dd", "e"]
+    print("{words.max_by(|w| w.len()).unwrap()} {words.min_by(|w| w.len()).unwrap()} {words.sort_by(|w| w.len()).join(",")} {words.sort_by(|w| 0 - w.len()).join(",")}")
+    let none_by: Opt[Int] = [].max_by(|x| x)
+    print("{none_by.is_none()} {words.sort_by(|w| w).join("")} {nothing.sort_by(|x| x).len()}")
+    print("{'A'.is_upper()} {'a'.is_upper()} {'a'.is_lower()} {'1'.is_lower()} {'q'.upper()}{'Q'.lower()}{'-'.upper()} {'7'.digit()} {'x'.digit()}")
+    print("{4096.digits().join(",")} {(-905).digits().join(",")} {0.digits().len()} {255.radix(16)} {10.bin()} {255.hex()} {(-5).radix(2)}")
+    print("{["a", "b", "c"].concat()} {["1", "2", "x"].ints().join(",")} {[].concat().len()}")
+}
+"#;
+const TRANCHE_OUT: &str = "19 [] 19 12,7 0
+2 b 1.5 4 6 1024
+3 3 4 32 6 0
+3,5,7 1 0 0
+3 a2b1c3 0
+120 1 1,2 4 0 4 0 4
+1,10,2,20,3,30,4,40 4
+ccc a a,e,bb,dd,ccc ccc,bb,dd,a,e
+true abbcccdde 0
+true false true false Qq- 7 -1
+4,0,9,6 9,0,5 1 ff 1010 ff -101
+abc 1,2,0 0
+";
+
+#[test]
+fn library_tranche_for_short_programs() {
+    let out = interp_args(TRANCHE, vec!["12".into(), "7".into()]).unwrap();
+    assert_eq!(out, TRANCHE_OUT);
+}
+
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[test]
+fn library_tranche_for_short_programs_natively() {
+    let out = native_args(TRANCHE, &["12", "7"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(stdout(&out), TRANCHE_OUT);
+}
+
+#[test]
+fn prelude_functions_join_only_when_called() {
+    // A program's own `min` replaces the prelude's; a method named `max` does not.
+    let src = "fn min(a: Int, b: Int) -> Int {
+    a * 100 + b
+}
+
+struct P {
+    v: Int
+}
+
+impl P {
+    fn max(self, o: Int) -> Int {
+        self.v + o
+    }
+}
+
+fn main() {
+    print(\"{min(1, 2)} {max(1, 2)} {P { v: 5 }.max(1)}\")
+}
+";
+    assert_eq!(interp(src).unwrap(), "102 2 6
+");
+    // Neither the prelude nor `std.io` is linked for a program that calls nothing from them.
+    assert!(codes("fn main() {
+    let min = 3
+    let _x = min
+}
+").is_empty());
+}
