@@ -24,11 +24,13 @@ use crate::types::*;
 pub struct Options {
     /// Emit run-time checks for `requires`, `ensures` and `invariant`.
     pub contracts: bool,
+    /// Steps one `comptime` expression may take.
+    pub comptime_fuel: u64,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { contracts: true }
+        Options { contracts: true, comptime_fuel: 100_000_000 }
     }
 }
 
@@ -1034,7 +1036,7 @@ impl<'l, 'a> FnLower<'l, 'a> {
                 self.expr(value);
                 self.block(body)
             }
-            ExprKind::Comptime(x) => self.expr(x),
+            ExprKind::Comptime(x) => self.comptime(x, e.span, t),
             ExprKind::Closure { params, body, .. } => self.closure(e, params, body, t),
             ExprKind::Return(v) => {
                 let val = match v {
@@ -1573,6 +1575,26 @@ impl<'l, 'a> FnLower<'l, 'a> {
         self.ret(out);
         self.switch_to(ok);
         self.emit(Inst::VariantField(v, 0, 0), t)
+    }
+
+    /// `comptime e`: a function of no arguments computing `e`, called here; the driver
+    /// evaluates it before code generation and puts its value in place of the call.
+    fn comptime(&mut self, body: &'a Expr, span: crate::source::Span, t: TyId) -> Value {
+        self.l.closures += 1;
+        let name = format!("{}.comptime{}", self.f.name, self.l.closures);
+        let fid = self.l.reserve(name.clone());
+        let func = Func::new(name, vec![], t, vec![]);
+        let subst = self.subst.clone();
+        let self_ty = self.self_ty;
+        let mut fl = FnLower::new(self.l, func, subst, t);
+        fl.self_ty = self_ty;
+        fl.fn_name = "comptime".into();
+        let v = fl.expr(body);
+        fl.ret(v);
+        let f = fl.finish();
+        self.l.prog.funcs[fid.0 as usize] = f;
+        self.l.prog.comptime.push((fid, span));
+        self.emit(Inst::Call(fid, vec![]), t)
     }
 
     fn closure(&mut self, e: &'a Expr, params: &'a [ClosureParam], body: &'a Expr, t: TyId) -> Value {

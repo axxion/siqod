@@ -3,6 +3,7 @@
 pub mod ast;
 pub mod caps;
 pub mod codegen;
+pub mod comptime;
 pub mod consteval;
 pub mod diag;
 pub mod driver;

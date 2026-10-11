@@ -357,7 +357,7 @@ fn to_json[T](v: T) -> Str {
     comptime for f in type_info[T].fields { ... }
 }
 ```
-- `comptime` code must be pure, so builds stay reproducible.
+- `comptime` code must be pure (no effects but `panic`), cannot read the locals around it, and yields a number, boolean, character or text; it runs on the interpreter with a step budget before code generation.
 - `@derive`, serialization, embedded files (`comptime embed("logo.png")`) are built on it.
 - `siq expand` shows the generated code. Nothing is hidden.
 

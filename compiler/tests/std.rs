@@ -433,3 +433,45 @@ fn a_script_and_fn_main_cannot_be_mixed() {
     siqod::driver::check(&file, &mut diags);
     assert!(diags.iter().any(|d| d.code == "E0102"), "{}", siqod::diag::render_human(&diags, &file));
 }
+
+const COMPTIME: &str = "fn fib(n: Int) -> Int {\n    if n < 2 { n } else { fib(n - 1) + fib(n - 2) }\n}\nconst FIB_20 = comptime fib(20)\nprint(FIB_20)\nprint(comptime \"ab\".repeat(3))\nprint(comptime 2.5 * 4.0)\nprint(comptime fib(10) > 50)\n";
+
+#[test]
+fn comptime_values_are_computed_by_the_compiler() {
+    assert_eq!(interp(COMPTIME).unwrap(), "6765\nababab\n10.0\ntrue\n");
+    // The program holds the constants: `fib` is never called from `main`.
+    let file = SourceFile::new("t.sq", COMPTIME);
+    let mut diags = vec![];
+    let (prog, _) = driver::build(&file, &mut diags, Options::default()).unwrap();
+    let main = prog.func(prog.main.unwrap());
+    let calls = main.values.iter().filter(|v| matches!(&v.def, siqod::sir::ValueDef::Inst(siqod::sir::Inst::Call(f, _)) if prog.func(*f).name == "fib")).count();
+    assert_eq!(calls, 0);
+}
+
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[test]
+fn comptime_values_run_natively() {
+    assert_eq!(stdout(&native(COMPTIME)), "6765\nababab\n10.0\ntrue\n");
+}
+
+fn build_codes(src: &str, fuel: u64) -> Vec<&'static str> {
+    let file = SourceFile::new("t.sq", src);
+    let mut diags = vec![];
+    let opts = Options { comptime_fuel: fuel, ..Options::default() };
+    let _ = driver::build(&file, &mut diags, opts);
+    diags.iter().map(|d| d.code).collect()
+}
+
+#[test]
+fn comptime_mistakes_are_reported() {
+    // Locals of the surrounding function are not available.
+    assert_eq!(build_codes("fn main() {\n    let n = 3\n    print(comptime n + 1)\n}\n", 1000), vec!["E0442"]);
+    // Effects are not allowed, directly or through a call.
+    assert_eq!(build_codes("fn main() {\n    print(comptime io.print(\"x\"))\n}\n", 1000), vec!["E0443"]);
+    assert_eq!(build_codes("fn say() !io {\n    print(\"x\")\n}\nfn main() {\n    print(comptime say())\n}\n", 1000), vec!["E0443"]);
+    // Only scalar values can be put into the program.
+    assert_eq!(build_codes("print(comptime [1, 2])\n", 1000), vec!["E0444"]);
+    // A budget stops runaway code, and a panic is an error at compile time.
+    assert_eq!(build_codes("fn spin() -> Int {\n    loop {\n    }\n}\nprint(comptime spin())\n", 10_000), vec!["E0444"]);
+    assert_eq!(build_codes("fn boom() -> Int {\n    panic(\"no\")\n}\nprint(comptime boom())\n", 1000), vec!["E0444"]);
+}

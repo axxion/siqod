@@ -516,6 +516,8 @@ pub struct Program {
     pub props: Vec<(String, FuncId, Vec<String>)>,
     /// Foreign function name -> the library providing it (`c` for the C runtime).
     pub externs: std::collections::HashMap<String, String>,
+    /// `comptime` expressions: the function computing each, and where it is written.
+    pub comptime: Vec<(FuncId, crate::source::Span)>,
 }
 
 impl Program {

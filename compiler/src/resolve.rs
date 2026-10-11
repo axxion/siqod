@@ -164,6 +164,8 @@ struct Scope {
 
 struct Resolver<'a> {
     diags: &'a mut Vec<Diag>,
+    /// Start of each enclosing `comptime` expression.
+    comptime_start: Vec<u32>,
     res: Resolution,
     items: HashMap<String, Def>,
     scopes: Vec<Scope>,
@@ -188,6 +190,7 @@ struct Resolver<'a> {
 pub fn resolve(module: &Module, diags: &mut Vec<Diag>) -> Resolution {
     let mut r = Resolver {
         diags,
+        comptime_start: vec![],
         res: Resolution::default(),
         items: HashMap::new(),
         scopes: vec![],
@@ -652,6 +655,12 @@ impl<'a> Resolver<'a> {
 
     fn value_name(&mut self, name: &str, span: Span) {
         if let Some(id) = self.lookup_local(name) {
+            // `comptime` runs before the program does: it cannot see the function's locals.
+            if let Some(&start) = self.comptime_start.last()
+                && self.res.locals[id as usize].span.lo < start
+            {
+                self.diags.push(Diag::error("E0442", span, format!("`comptime` code cannot use the local `{name}`; it runs before the program")).note("compute it from constants and functions only"));
+            }
             self.res.locals[id as usize].used = true;
             self.res.uses.insert(span.lo, Def::Local(id));
             return;
@@ -862,7 +871,12 @@ impl<'a> Resolver<'a> {
                 self.module_member(base, name);
             }
             ExprKind::TupleField { base, .. } => self.expr(base),
-            ExprKind::Try(e) | ExprKind::Comptime(e) => self.expr(e),
+            ExprKind::Try(inner) => self.expr(inner),
+            ExprKind::Comptime(inner) => {
+                self.comptime_start.push(e.span.lo);
+                self.expr(inner);
+                self.comptime_start.pop();
+            }
             ExprKind::If { cond, then, else_ } => {
                 self.expr(cond);
                 self.block(then);

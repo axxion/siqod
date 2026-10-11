@@ -183,6 +183,10 @@ xs.map(|x|x.describe())
 - Methods with `mut self` need a `var` receiver.
 - Standard traits: `Eq`, `Ord`, `Hash`, `Show`, `Clone`, `Default`, `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`.
 
+## Compile-time values
+
+`comptime e` computes `e` while compiling and puts the value (a number, boolean, character or text) into the program: `const FIB_20=comptime fib(20)`. It must be pure and cannot use the locals around it.
+
 ## Errors
 
 ```siqod

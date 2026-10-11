@@ -56,6 +56,10 @@ pub fn build(file: &SourceFile, diags: &mut Vec<Diag>, opts: Options) -> Option<
         return None;
     }
     let mut prog = lower::lower(&c.module, &c.res, &mut c.cx, &c.tr, opts);
+    crate::comptime::evaluate(&mut prog, &c.cx, opts.comptime_fuel, diags);
+    if diag::has_errors(diags) {
+        return None;
+    }
     crate::rc::insert(&mut prog, &c.cx);
     Some((prog, c.cx))
 }

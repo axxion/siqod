@@ -69,7 +69,8 @@ Work proceeds top to bottom. A task is done when it is implemented, covered by t
 - [x] E.3 One-line forms the measurements justify: statements at the top of a file are `main`, and `print` takes any value
 - [x] E.4 Layout blocks: braces optional where the indentation says the same, with `siq fmt` normalizing; measured against the references
 - [x] 2.3d Lock file with content hashes, reproducible builds, semantic-version check of the public API
-- [ ] 2.4 `comptime` evaluation and `@derive` through it
+- [x] 2.4a `comptime` evaluation of scalar values
+- [ ] 2.4b `type_info[T]` reflection and `comptime for`, with `@derive` rebuilt on them
 - [ ] 2.5 Incremental compilation
 - [ ] 2.6 Reference-count elision
 - [ ] 2.7 macOS ARM64 backend
@@ -142,4 +143,5 @@ Work proceeds top to bottom. A task is done when it is implemented, covered by t
 - **T.5** `siq fmt` writes the layout that costs the fewest tokens on a real tokenizer: no indentation, no blank lines, a space only where two tokens would lex differently. Everything in the repository was reformatted. 100 references: 73 to 61 real tokens per task; 25-task subset 31.5 against Python's 36.3. `bench/gen/tokens.py` counts with `tiktoken` when available.
 - **E.4** Measured and dropped: with the compact layout, layout blocks need indentation again, and one space per level costs more than the closing-brace lines it removes (60.6 to 60.9 tokens per task, a tab 61.5).
 - **2.3d** `lock.rs`: SHA-256 (own, checked against the standard vectors) over a package's manifest and sources. `siq.lock` pins each dependency (`dep <name> <version> <sha256>`); a build writes it when missing and refuses a dependency whose content differs (`siq lock` accepts the change). `siq lock --release` records the package's public API at its version, and `siq semver` compares the current API with it: a removed or changed item needs a major bump (a minor one before 1.0), a new item a minor one (a patch one before 1.0). Two builds of the same sources are byte-identical (tested). Registry fetching is not part of this.
+- **2.4a** `comptime e` is lowered to a function of no arguments and a call; `comptime.rs` runs those on the interpreter before code generation (step budget in `Options::comptime_fuel`, effects trap) and puts the value in place of the call, so compiled programs hold constants. Values must be numbers, booleans, characters or text (E0444, which also reports a panic or an exhausted budget); locals of the surrounding function are out of reach (E0442); effects are rejected (E0443).
 

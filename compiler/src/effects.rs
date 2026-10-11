@@ -188,7 +188,15 @@ impl<'a> Walker<'a> {
             }),
             ExprKind::Tuple(es) | ExprKind::List(es) => es.iter().for_each(|x| self.expr(x)),
             ExprKind::StructLit { fields, .. } => fields.iter().filter_map(|f| f.value.as_ref()).for_each(|v| self.expr(v)),
-            ExprKind::Unary { expr, .. } | ExprKind::Try(expr) | ExprKind::Comptime(expr) => self.expr(expr),
+            ExprKind::Comptime(inner) => {
+                // Compile-time code must be pure, so builds stay reproducible.
+                let before = self.body.sites.len();
+                self.expr(inner);
+                if let Some((effect, span)) = self.body.sites.split_off(before).into_iter().find(|(e, _)| e != "panic") {
+                    self.diags.push(Diag::error("E0443", span, format!("`comptime` code must be pure, but it performs `!{effect}`")).note("move the effect out of the `comptime` expression"));
+                }
+            }
+            ExprKind::Unary { expr, .. } | ExprKind::Try(expr) => self.expr(expr),
             ExprKind::Field { base, .. } | ExprKind::TupleField { base, .. } => self.expr(base),
             ExprKind::Binary { lhs, rhs, .. } => {
                 self.expr(lhs);

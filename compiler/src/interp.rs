@@ -56,6 +56,8 @@ pub struct Interp<'p> {
     pub rc: Option<Shadow>,
     /// What `env.args()` returns.
     pub args: Vec<String>,
+    /// Set while running `comptime` code: effects trap.
+    pub pure: bool,
     /// Memory reached through `Ptr`.
     mem: Memory,
     /// Tasks (`std.task`), created on first use; `task` is the one running this interpreter.
@@ -222,7 +224,7 @@ const MAX_DEPTH: u32 = 10_000;
 
 impl<'p> Interp<'p> {
     pub fn new(prog: &'p Program, cx: &'p TyCtx) -> Self {
-        Interp { prog, cx, depth: 0, fuel: u64::MAX, out: Rc::new(RefCell::new(String::new())), echo: false, rc: None, args: vec![], mem: Memory::default(), sched: None, task: 0, kills: HashMap::new(), taken: vec![] }
+        Interp { prog, cx, depth: 0, fuel: u64::MAX, out: Rc::new(RefCell::new(String::new())), echo: false, rc: None, args: vec![], pure: false, mem: Memory::default(), sched: None, task: 0, kills: HashMap::new(), taken: vec![] }
     }
 
     pub fn call(&mut self, fid: FuncId, args: Vec<Val>) -> R<Val> {
@@ -764,6 +766,9 @@ impl<'p> Interp<'p> {
     // ------------------------------------------------------------ library
 
     fn builtin(&mut self, name: &str, mut a: Vec<Val>, tys: &[TyId], ret: TyId) -> R<Val> {
+        if self.pure && matches!(name.split('.').next(), Some("io" | "env" | "fs" | "time" | "task" | "net" | "proc" | "rand")) {
+            return trap(format!("`comptime` code must be pure, but it called `{name}`"));
+        }
         let unit_pair = |x: Val, recv: Val| Val::Agg(Rc::new(vec![x, recv]));
         Ok(match name {
             "list" => Val::List(Rc::new(a)),
