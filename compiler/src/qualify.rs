@@ -92,6 +92,21 @@ pub fn wire_imports(module: &mut Module, file: &SourceFile, diags: &mut Vec<Diag
 /// Qualify the items of module `id` (parsed from one file) in place.
 pub fn qualify(items: &mut [Item], id: &str, diags: &mut Vec<Diag>) {
     let mut names = defined(items);
+    // A module cannot take a built-in name: qualified, it would hide `some` or `none` in its own patterns.
+    for item in items.iter() {
+        let name = match &item.kind {
+            ItemKind::Fn(f) => &f.name,
+            ItemKind::Struct(s) => &s.name,
+            ItemKind::Enum(e) => &e.name,
+            ItemKind::Trait(t) => &t.name,
+            ItemKind::Const(c) => &c.name,
+            ItemKind::TypeAlias(t) => &t.name,
+            _ => continue,
+        };
+        if crate::resolve::BUILTIN_VALUES.contains(&name.name.as_str()) || crate::resolve::BUILTIN_TYPES.contains(&name.name.as_str()) {
+            diags.push(Diag::error("E0201", name.span, format!("`{}` is a built-in name and cannot be redefined", name.name)));
+        }
+    }
     // An import alias belongs to the file that writes it: it is qualified like an item, so
     // another module may use the same name for a local or for another module.
     for item in items.iter_mut() {

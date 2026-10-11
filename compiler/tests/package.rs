@@ -391,3 +391,14 @@ fn import_aliases_belong_to_the_file_that_writes_them() {
     assert_eq!(text(&out.stdout), "10 true 3 5 2\n");
     let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
 }
+
+#[test]
+fn a_module_cannot_define_a_built_in_name() {
+    let m = "pub fn none() -> Int {\n    0\n}\n";
+    let app = "use pkg.m\n\nprint(m.none())\n";
+    let pkg = package("builtin", &[("src/main.sq", app), ("src/m.sq", m)]);
+    let out = siq(&pkg, &["check"]);
+    assert!(!out.status.success());
+    assert!(text(&out.stderr).contains("E0201") && text(&out.stderr).contains("`none` is a built-in name") && text(&out.stderr).contains("src/m.sq:1:"), "{}", text(&out.stderr));
+    let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
+}

@@ -161,3 +161,46 @@ fn the_parser_in_siqod_builds_the_same_tree_as_the_parser_in_rust() {
     assert!(broken > 5, "{broken} rejected inputs");
     let _ = std::fs::remove_dir_all(&scratch);
 }
+
+#[test]
+fn the_formatter_in_siqod_formats_like_the_formatter_in_rust() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let exe = build();
+    let mut files = vec![];
+    sources(&root.join("compiler/std"), &mut files);
+    sources(&root.join("examples"), &mut files);
+    sources(&root.join("bench"), &mut files);
+    sources(&root.join("selfhost"), &mut files);
+    let scratch = std::env::temp_dir().join(format!("siqod-fmtcmp-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let mut rng = Rng(0x0F0F_1234_5678_9ABC);
+    let (mut same, mut rejected) = (0, 0);
+    for (n, path) in files.iter().enumerate() {
+        let text = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+        let mut cases = vec![text.clone()];
+        // Sloppy copies: the extra spaces and blank lines a model might write, and broken ones.
+        cases.push(text.replace('\n', "\n\n").replace(" {", "   {").replace(",", " ,"));
+        if n % 3 == 0 {
+            cases.extend((0..2).map(|_| mutate(&text, &mut rng)));
+        }
+        for (k, case) in cases.iter().enumerate() {
+            let input = scratch.join("input.sq");
+            std::fs::write(&input, case).unwrap();
+            let out = std::process::Command::new(&exe).arg("fmt").arg(&input).output().unwrap();
+            assert!(out.status.success(), "{} case {k}: the Siqod formatter crashed", path.display());
+            let got = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+            match siqod::fmt::format(case) {
+                Some(want) => {
+                    assert!(got.trim_end() == want.trim_end(), "{} case {k}: the formatted text differs", path.display());
+                    same += 1;
+                }
+                None => {
+                    assert_eq!(got.trim(), "!", "{} case {k}: Rust rejects this text, the Siqod formatter did not", path.display());
+                    rejected += 1;
+                }
+            }
+        }
+    }
+    assert!(same > 100 && rejected > 3, "{same} formatted, {rejected} rejected");
+    let _ = std::fs::remove_dir_all(&scratch);
+}
