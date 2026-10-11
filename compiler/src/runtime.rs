@@ -1267,7 +1267,7 @@ fn emit_concat(a: &mut Asm, rt: Runtime, at: Label) {
 }
 
 /// Append in place when the list is unique and has spare capacity; otherwise
-/// grow into a new list. Returns the tuple `(unit, list)`.
+/// grow into a new list. Returns the list.
 fn emit_list_push(a: &mut Asm, rt: Runtime, at: Label) {
     a.align(16, 0xCC);
     a.bind(at);
@@ -1350,13 +1350,7 @@ fn emit_list_push(a: &mut Asm, rt: Runtime, at: Label) {
     a.store(Size::B64, Mem::indexed(Reg::RAX, Reg::RCX, 8, 24), Reg::RDX);
     a.alu_ri(Alu::Add, Size::B64, Reg::RCX, 1);
     a.store(Size::B64, Mem::base(Reg::RAX, 8), Reg::RCX);
-    // Result tuple (unit, list).
-    a.mov_ri(Reg::RDI, 24);
-    a.call(rt.alloc);
-    a.store_imm(Size::B64, Mem::base(Reg::RAX, 0), 1);
-    a.store_imm(Size::B64, Mem::base(Reg::RAX, 8), 0);
-    a.load(Size::B64, Reg::RCX, Mem::base(Reg::RSP, 24));
-    a.store(Size::B64, Mem::base(Reg::RAX, 16), Reg::RCX);
+    a.load(Size::B64, Reg::RAX, Mem::base(Reg::RSP, 24));
     a.alu_ri(Alu::Add, Size::B64, Reg::RSP, 56);
     a.ret();
 }
@@ -1536,13 +1530,12 @@ fn emit_list_helpers(a: &mut Asm, rt: Runtime, h: Helpers, oob: Label) {
     a.align(16, 0xCC);
     a.bind(h.set);
     {
-        // Frame: [rsp] list, [rsp+8] index, [rsp+16] item, [rsp+24] heap flag, [rsp+32] drop fn, [rsp+40] zero.
+        // Frame: [rsp] list, [rsp+8] index, [rsp+16] item, [rsp+24] heap flag, [rsp+32] drop fn.
         a.alu_ri(Alu::Sub, Size::B64, Reg::RSP, 56);
         a.store(Size::B64, Mem::base(Reg::RSP, 8), Reg::RSI);
         a.store(Size::B64, Mem::base(Reg::RSP, 16), Reg::RDX);
         a.store(Size::B64, Mem::base(Reg::RSP, 24), Reg::RCX);
         a.store(Size::B64, Mem::base(Reg::RSP, 32), Reg::R8);
-        a.store_imm(Size::B64, Mem::base(Reg::RSP, 40), 0);
         bounds(a, rt, oob, Reg::RDI, Reg::RSI, false);
         a.load(Size::B64, Reg::RSI, Mem::base(Reg::RSP, 24));
         a.mov_ri(Reg::RDX, 0);
@@ -1560,7 +1553,7 @@ fn emit_list_helpers(a: &mut Asm, rt: Runtime, h: Helpers, oob: Label) {
         a.load(Size::B64, Reg::R11, Mem::base(Reg::RSP, 32));
         a.call_r(Reg::R11);
         a.bind(scalar);
-        result_pair(a, rt, Mem::base(Reg::RSP, 40), Mem::base(Reg::RSP, 0));
+        a.load(Size::B64, Reg::RAX, Mem::base(Reg::RSP, 0));
         a.alu_ri(Alu::Add, Size::B64, Reg::RSP, 56);
         a.ret();
     }

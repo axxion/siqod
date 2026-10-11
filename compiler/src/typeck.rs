@@ -916,6 +916,7 @@ impl<'a> Checker<'a> {
             StmtKind::Assign { op, place, value } => {
                 self.check_assignable(place);
                 let pt = self.check_expr(place, None);
+                self.check_index_store(place);
                 let vt = self.check_expr(value, Some(pt));
                 if *op != AssignOp::Set && !self.is_numeric(pt) {
                     let s = self.show(pt);
@@ -936,6 +937,28 @@ impl<'a> Checker<'a> {
             }
             StmtKind::Expr(e) => {
                 self.check_expr(e, None);
+            }
+        }
+    }
+
+    /// Only lists can be changed by index; other indexable types (`Index[K, V]`, strings) have no store.
+    fn check_index_store(&mut self, place: &Expr) {
+        let mut cur = place;
+        loop {
+            match &cur.kind {
+                ExprKind::Index { base, .. } => {
+                    if let Some(&t) = self.expr_types.get(&(base.span.lo, base.span.hi)) {
+                        let t = self.shallow(t);
+                        if matches!(self.cx.get(t), Ty::Adt(..) | Ty::Param(_) | Ty::Str | Ty::Bytes) {
+                            let s = self.show(t);
+                            self.diags.push(Diag::error("E0408", place.span, format!("cannot assign through an index of `{s}`: only lists can be changed by index")));
+                            return;
+                        }
+                    }
+                    cur = base;
+                }
+                ExprKind::Field { base, .. } | ExprKind::TupleField { base, .. } => cur = base,
+                _ => return,
             }
         }
     }

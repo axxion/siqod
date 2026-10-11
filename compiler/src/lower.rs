@@ -805,10 +805,7 @@ impl<'l, 'a> FnLower<'l, 'a> {
                 let iv = self.expr(&args[0]);
                 // Lists have a native store (a mutating library call); other collections go through the generic one.
                 let nv = if matches!(self.l.cx.get(bt), Ty::Builtin(crate::types::Builtin::List, _)) {
-                    let unit = self.l.cx.common.unit;
-                    let tt = self.l.cx.intern(Ty::Tuple(vec![unit, bt]));
-                    let r = self.emit(Inst::Builtin("List.set".into(), vec![bv, iv, v]), tt);
-                    self.emit(Inst::TupleGet(r, 1), bt)
+                    self.emit(Inst::Builtin("List.set".into(), vec![bv, iv, v]), bt)
                 } else {
                     self.emit(Inst::Builtin("index_set".into(), vec![bv, iv, v]), bt)
                 };
@@ -1989,6 +1986,12 @@ impl<'l, 'a> FnLower<'l, 'a> {
             if self_mode == Some(ParamMode::Mut) {
                 // Returns `(result, updated receiver)`; the receiver is written back.
                 let bt = self.ty_of(base);
+                if bname == "List.push" || bname == "List.set" {
+                    // These return the updated list itself.
+                    let r = self.emit(Inst::Builtin(bname, vals), bt);
+                    self.assign(base, r);
+                    return self.unit();
+                }
                 let tt = self.l.cx.intern(Ty::Tuple(vec![t, bt]));
                 let r = self.emit(Inst::Builtin(bname, vals), tt);
                 let out = self.emit(Inst::TupleGet(r, 0), t);

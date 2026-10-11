@@ -816,7 +816,7 @@ impl<'p> Interp<'p> {
             "range_inclusive" => Val::Range(int(&a[0])?, int(&a[1])? + 1),
             "len" | "List.len" | "Str.len" | "Range.len" => Val::Int(len(&a[0])?),
             "index" => index(&a[0], &a[1])?,
-            "index_set" => match (a.swap_remove(0), int(&a[0])?, a.pop().unwrap()) {
+            "index_set" => match (a.remove(0), int(&a[0])?, a.pop().unwrap()) {
                 (Val::List(mut xs), i, v) => {
                     let n = xs.len();
                     *Rc::make_mut(&mut xs).get_mut(i as usize).ok_or_else(|| oob(i, n))? = v;
@@ -841,9 +841,19 @@ impl<'p> Interp<'p> {
                 let v = a.pop().unwrap();
                 let Val::List(mut xs) = a.swap_remove(0) else { return trap("push on a non-list") };
                 Rc::make_mut(&mut xs).push(v);
-                unit_pair(Val::Unit, Val::List(xs))
+                Val::List(xs)
             }
-            "List.insert" | "List.set" | "List.remove" => {
+            "List.set" => {
+                let Val::List(mut xs) = a.remove(0) else { return trap("expected a list") };
+                let i = int(&a[0])?;
+                let n = xs.len();
+                if i < 0 || i as usize >= n {
+                    return Err(oob(i, n));
+                }
+                Rc::make_mut(&mut xs)[i as usize] = a.pop().unwrap();
+                Val::List(xs)
+            }
+            "List.insert" | "List.remove" => {
                 let Val::List(mut xs) = a.remove(0) else { return trap("expected a list") };
                 let i = int(&a[0])?;
                 let n = xs.len();
@@ -857,10 +867,6 @@ impl<'p> Interp<'p> {
                         Val::Unit
                     }
                     _ if i < 0 || i as usize >= n => return Err(oob(i, n)),
-                    "List.set" => {
-                        v[i as usize] = a[1].clone();
-                        Val::Unit
-                    }
                     _ => v.remove(i as usize),
                 };
                 unit_pair(out, Val::List(xs))

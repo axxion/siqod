@@ -223,3 +223,23 @@ Root causes measured on scaled workloads (fib(40) 3.6x, 160M-iteration loop 4x, 
 - [ ] P.11 Pure-function specialization: compile-time evaluation of literal calls, bounded memoization of pure self-recursive functions
 - [ ] P.12 Register allocator and calling convention: coalescing, leaf functions without frame, scalar pair returns, SIMD list sum/min/max/eq
 - **P.0** `bench/perf/scaled.py` runs `bench/perf/scaled/*.sq` (7 workloads of 0.5-3 s) against Rust `-O`, Node and Python (where tractable) with medians of several runs and the start of an empty program subtracted; the before numbers are in `docs/performance.md`.
+
+## Token economy (from the token analysis: 60.6 tokens per task today, 1.55x hand-golfed Python; target about 45-51 and parity with golfed Python)
+
+Tokens go to brackets and commas (31%), identifiers (16%), numbers (9.5%, mostly the 55 uses of `args()[0].int_or(0)`), keywords (8.7%). The worst tasks lose to missing library helpers and Python-natural operators, not to the grammar. Rejected: dropping `let`/`var`, `print x` without parentheses, implicit string iteration, layout blocks, `|>`, a second dense surface syntax.
+
+- [ ] T.0 Two correctness holes found by the analysis: `xs[i] = v` on lists was interpreted wrongly (value read as index; fixed with P.1), and `siq check` accepts unknown methods (`"a".nonsense()`, `(-3).abs()`, `"x".to_string()`, `[1].windows(2)`) that fail only on run, so the benchmark's compile rate is overstated; report E0425 for methods that no impl or intrinsic provides (Rust and Siqod checkers)
+- [ ] T.1 Library tranche (shared `compiler/std/*.sq`, no mirroring): `arg(i)`, `Str.int()`, `args().ints()`, prelude `min`, `max`, `abs`, `gcd`, `pow` (and `x.abs()`, `a.min(b)`), `prod`, `windows(n)`, `runs()`, `max_by`/`min_by`/`sort_by`, `flat_map`, `take`/`drop`, `Char.is_upper`/`is_lower`, `digits() -> List[Int]` (the old Str form renamed), `join()` without separator; rewrite the 100 references with them and record the token delta; spec line that `var x = []` is inferred
+- [ ] T.2 Python-natural operators in both compilers: `Str + Str` and `+=`, `**`, `List + List`, `[0] * n`
+- [ ] T.3 Destructuring: `|(i, d)|` in closures, `for i, x in`, `(a, b) = (b, a + b)`
+- [ ] T.4 Map indexing: `m[k]` read (traps when missing), `m[k] = v`, `m[k] += d` starting from `Default`
+- [ ] T.5 `_` closure shorthand: `xs.map(_ * 2)`
+- [ ] T.6 Evaluate first-try correctness and tokens with real models (task 1.15f protocol): one subagent per task with only `spec/siqod.llms.md` and the task text, first try and up to three repairs fed with `siq check --json`, scored on compile (by `run`, not `check`), pass and total tokens (tiktoken); before and after T.1
+
+## Roadmap after self-hosting (Rust still builds the first compiler; the Siqod compiler compiles itself)
+
+- [ ] R.1 Command parity in the Siqod compiler, so the Rust CLI is no longer needed: `run`, `test` (test and prop runners on the SIR interpreter), `new`, `fix`, `ctx`, `api`, `query`, `explain`, `lock`, `semver`, `lsp`, plus SH.9c (dependency capabilities, `siq.lock`, versions, import cycles)
+- [ ] R.2 Rust retired: the Siqod compiler is the compiler of record, a pinned bootstrap binary is committed or published (reproducible: stage 2 = stage 3), Rust sources move to `bootstrap/` as the fallback seed and are no longer extended
+- [ ] R.3 Language completion list: `type_info`/`comptime for` (2.4b, needs a decision), `!async` state machines (4.1), freestanding target, SIMD types and working inline `asm`, debug info (DWARF/PDB), ARM64 and macOS (2.7), WASM backend
+- [ ] R.4 Port the most used libraries to Siqod, starting with what programs need most (JSON done; HTTP client/server, TLS-free sockets, regex, CSV, date/time, URL, base64, hashing, compression, logging, CLI parsing, SQLite binding, templating), recording every language gap met on the way
+- [ ] R.5 Package registry and tooling: manifest, versions, lock files, signing, `siq doc`, `siq bench`, `siq profile`, editor plugins

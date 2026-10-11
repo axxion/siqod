@@ -328,3 +328,12 @@ fn calls_with_more_than_six_arguments_pass_the_rest_on_the_stack() {
     let (code, out, err) = run("stackargs", &format!("use std.io\n{src}"));
     assert_eq!((code, out.replace("\r\n", "\n").as_str(), err.as_str()), (0, "223\n123\n", ""));
 }
+
+#[test]
+fn index_assignment_on_lists() {
+    let out = same(
+        "index-store",
+        "use std.io\nstruct Grid {\n    cells: List[Int]\n    names: List[Str]\n}\nfn fill(mut xs: List[Int]) {\n    xs[0] = 5\n    xs[2] += 1\n}\npub fn main() !io {\n    var xs = [1, 2, 3]\n    let before = xs\n    xs[2] = 0\n    io.print(\"{xs[0]} {xs[1]} {xs[2]}\")\n    xs[0] = 5\n    xs[1] += 10\n    io.print(\"{xs[0]} {xs[1]} {xs[2]} {before[0]} {before[2]}\")\n    fill(mut xs)\n    io.print(\"{xs[0]} {xs[2]}\")\n    var g = Grid { cells: [1, 2, 3], names: [\"a\", \"b\"] }\n    let snapshot = g\n    g.cells[1] = 9\n    g.cells[0] += 4\n    g.names[1] = \"zz\"\n    io.print(\"{g.cells[0]} {g.cells[1]} {g.names[1]} {snapshot.cells[1]} {snapshot.names[1]}\")\n    var rows = [[1, 2], [3, 4]]\n    rows[1][0] = 7\n    rows[0] = [8, 8, 8]\n    io.print(\"{rows[1][0]} {rows[0].len()} {rows[1][1]}\")\n    var words = [\"x\", \"y\"]\n    let w2 = words\n    words[0] = \"q\"\n    io.print(\"{words[0]} {w2[0]}\")\n}\n",
+    );
+    assert_eq!(out, "1 2 0\n5 12 0 1 3\n5 1\n5 9 zz 2 b\n7 3 4\nq x\n");
+}
