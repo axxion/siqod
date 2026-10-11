@@ -337,3 +337,9 @@ fn index_assignment_on_lists() {
     );
     assert_eq!(out, "1 2 0\n5 12 0 1 3\n5 1\n5 9 zz 2 b\n7 3 4\nq x\n");
 }
+
+#[test]
+fn sorting_maps_and_sets() {
+    let out = same("sort-map-set", include_str!("lib/sort_map_set.sq"));
+    assert_eq!(out, "3 2 1 -1 3\na,b,c\ntrue false 3 true b,c,d\n3 3 true\n1,3,5,9 true true false false true 1,5,6,9\n0 1,2 3\n");
+}
