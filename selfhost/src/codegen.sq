@@ -766,8 +766,12 @@ sy:sys.Sys
 tk:tasks.Tasks
 uses_sys:Bool
 uses_tasks:Bool
-// Foreign functions called (relocation symbol = index).
+// Foreign functions called (relocation symbol = index after the target's own imports) and the library
+// each belongs to.
 imports:List[Str]
+libs:Map[Str,Str]
+// The platform: `TARGET_LINUX` or `TARGET_WINDOWS`.
+target:Int
 // First of the frame slots that hold `concat` part pointers.
 concat_base:Int
 }
@@ -2758,7 +2762,7 @@ let errs=check_all(cx,funcs,range(funcs.len()),false)
 if not errs.is_empty(){
 return ok(errs.join("\n"))
 }
-var g=new_gen(cx,funcs,false)
+var g=new_gen(cx,funcs,false,Map.new(),TARGET_LINUX)
 for _k in 0..funcs.len(){
 let l=g.a.new_label()
 g.labels.push(l)
@@ -2796,6 +2800,14 @@ out
 }
 // The rejections of the functions `needed`, one `U name: reason` line each.
 fn check_all(cx:tyctx.Cx,funcs:List[sir.Func],needed:List[Int],rt:Bool)->List[Str]{
+var out:List[Str]=[]
+for e in check_errors(cx,funcs,needed,rt){
+out.push("U {e}")
+}
+out
+}
+// The rejections of the functions `needed`, one `name: reason` string each.
+fn check_errors(cx:tyctx.Cx,funcs:List[sir.Func],needed:List[Int],rt:Bool)->List[Str]{
 var closure_targets:Set[Int]=Set.new()
 for f in funcs{
 for v in f.values{
@@ -2815,35 +2827,44 @@ DParam(_,_)=>{}
 var errs:List[Str]=[]
 for k in needed{
 match check_supported(cx,funcs[k],closure_targets.contains(k),rt){
-some(e)=>errs.push("U {funcs[k].name}: {e}")
+some(e)=>errs.push("{funcs[k].name}: {e}")
 none=>{}
 }
 }
 errs
 }
-fn new_gen(cx:tyctx.Cx,funcs:List[sir.Func],rt:Bool)->Gen{
+fn new_gen(cx:tyctx.Cx,funcs:List[sir.Func],rt:Bool,libs:Map[Str,Str],target:Int)->Gen{
 var a=x64.new_asm()
 let hl=runtime.new_helpers(mut a)
 let sy=sys.new_sys(mut a)
 let tk=tasks.new_tasks(mut a)
-var g=Gen{cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],blocks:Map.new(),epilogue:0,order:[],frame:0,use_rt:rt,rt:runtime.Runtime{print:0,trap:0,trap_code:0,alloc:0,free:0},h:hl,funcs:funcs,drops:[],pending_drops:[],thunks:[],pending_thunks:[],unit_variants:[],sy:sy,tk:tk,uses_sys:false,uses_tasks:false,imports:[],concat_base:0}
+var g=Gen{cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],blocks:Map.new(),epilogue:0,order:[],frame:0,use_rt:rt,rt:runtime.Runtime{print:0,trap:0,trap_code:0,alloc:0,free:0},h:hl,funcs:funcs,drops:[],pending_drops:[],thunks:[],pending_thunks:[],unit_variants:[],sy:sy,tk:tk,uses_sys:false,uses_tasks:false,imports:[],libs:libs,target:target,concat_base:0}
 return g
 }
-// The program compiled with the runtime for Linux, in the format of `siq code --rt`: `F name` and the
-// hex of each function `main` reaches, `H` and the hex of everything after them (drop functions,
-// thunks, static variants, runtime helpers, entry point and static strings), `R` per relocation,
-// `T` per trap site, `D` the data size and `E` the entry offset; or `U` per rejection.
-fn dump_rt(cx:tyctx.Cx,funcs:List[sir.Func],main:Opt[Int])->Res[Str,Str]{
-let m=match main{
-some(x)=>x
-none=>return ok("U the program has no `fn main`")
+pub const TARGET_LINUX=0
+pub const TARGET_WINDOWS=1
+// A program compiled with the runtime: the code and relocations in `a`, where every function `main`
+// reaches starts (`starts`, for the functions `needed`), the entry point, the size of the writable data and
+// the foreign functions as (library, name).
+pub struct Native{
+pub a:x64.Asm
+pub traps:List[(Int,Str)]
+pub needed:List[Int]
+pub starts:List[Int]
+pub funcs_end:Int
+pub entry:Int
+pub data_size:Int
+pub imports:List[(Str,Str)]
 }
+// Compile what `main` reaches together with the runtime of `target`; the rejections are
+// `name: reason` strings.
+pub fn compile_native(cx:tyctx.Cx,funcs:List[sir.Func],m:Int,libs:Map[Str,Str],target:Int,check_leaks:Bool)->Res[Native,List[Str]]{
 let needed=reachable(funcs,m)
-let errs=check_all(cx,funcs,needed,true)
+let errs=check_errors(cx,funcs,needed,true)
 if not errs.is_empty(){
-return ok(errs.join("\n"))
+return err(errs)
 }
-var g=new_gen(cx,funcs,true)
+var g=new_gen(cx,funcs,true,libs,target)
 for _k in 0..funcs.len(){
 let l=g.a.new_label()
 g.labels.push(l)
@@ -2859,7 +2880,7 @@ g.emit_function()
 }
 let funcs_end=g.a.pos()
 match g.heap_emit(){
-some(e)=>return ok("U {e}")
+some(e)=>return err([e])
 none=>{}
 }
 let oob=runtime.str_label(mut g.a,mut g.st,"index out of bounds")
@@ -2870,27 +2891,53 @@ sys.emit_linux(mut g.a,g.rt,g.sy,mut g.st)
 if g.uses_tasks{
 tasks.emit(mut g.a,g.rt,g.tk,mut g.st)
 }
-let entry=runtime.emit_linux(mut g.a,g.labels[m],g.rt,mut g.st,runtime.RuntimeOptions{check_leaks:false})
+let entry=runtime.emit_linux(mut g.a,g.labels[m],g.rt,mut g.st,runtime.RuntimeOptions{check_leaks:check_leaks})
 runtime.emit_strings(mut g.a,g.st)
 match g.a.finish(){
 ok(_)=>{}
-err(e)=>return ok("U {e}")
+err(e)=>return err([e])
+}
+var imports:List[(Str,Str)]=[]
+for name in g.imports{
+imports.push((g.libs.get(name).unwrap_or("c"),name))
+}
+let data_size=if g.uses_tasks{runtime.DATA_SIZE+tasks.AREA}else{runtime.DATA_SIZE}
+ok(Native{a:g.a,traps:g.traps,needed:needed,starts:starts,funcs_end:funcs_end,entry:g.a.label_pos(entry),data_size:data_size,imports:imports})
+}
+// The program compiled with the runtime for Linux, in the format of `siq code --rt`: `F name` and the
+// hex of each function `main` reaches, `H` and the hex of everything after them (drop functions,
+// thunks, static variants, runtime helpers, entry point and static strings), `R` per relocation,
+// `T` per trap site, `D` the data size and `E` the entry offset; or `U` per rejection.
+fn dump_rt(cx:tyctx.Cx,funcs:List[sir.Func],main:Opt[Int])->Res[Str,Str]{
+let m=match main{
+some(x)=>x
+none=>return ok("U the program has no `fn main`")
+}
+let n=match compile_native(cx,funcs,m,Map.new(),TARGET_LINUX,false){
+ok(n)=>n
+err(errs)=>{
+var lines:List[Str]=[]
+for e in errs{
+lines.push("U {e}")
+}
+return ok(lines.join("\n"))
+}
 }
 var lines:List[Str]=[]
-for i in 0..needed.len(){
-let stop=if i+1<needed.len(){starts[i+1]}else{funcs_end}
-lines.push("F {funcs[needed[i]].name}")
-lines.push(hex(slice(g.a.code,starts[i],stop)))
+for i in 0..n.needed.len(){
+let stop=if i+1<n.needed.len(){n.starts[i+1]}else{n.funcs_end}
+lines.push("F {funcs[n.needed[i]].name}")
+lines.push(hex(slice(n.a.code,n.starts[i],stop)))
 }
 lines.push("H")
-lines.push(hex(slice(g.a.code,funcs_end,g.a.code.len())))
-for r in g.a.relocs{
+lines.push(hex(slice(n.a.code,n.funcs_end,n.a.code.len())))
+for r in n.a.relocs{
 lines.push("R {r.offset} {r.sym} {r.addend} {if r.kind==x64.REL32{"Rel32"}else{"Abs64"}}")
 }
-for t in g.traps{
+for t in n.traps{
 lines.push("T {t.0} {t.1}")
 }
-lines.push("D {if g.uses_tasks{runtime.DATA_SIZE+tasks.AREA}else{runtime.DATA_SIZE}}")
-lines.push("E {g.a.label_pos(entry)}")
+lines.push("D {n.data_size}")
+lines.push("E {n.entry}")
 ok(lines.join("\n"))
 }

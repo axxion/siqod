@@ -1,0 +1,241 @@
+// The ELF64 (Linux x86-64) executable writer, as `compiler/src/elf.rs`: a static position-independent
+// executable for programs without foreign calls, a dynamically linked one for the others.
+use pkg.x64
+use pkg.bytes
+const HEADER=64
+const PHDR=56
+// The dynamic loader of x86-64 Linux.
+const INTERPRETER="/lib64/ld-linux-x86-64.so.2"
+fn data_room(data_size:Int)->Int{
+if data_size>8{
+data_size
+}else{
+8
+}
+}
+// Program header with offset 0: `kind flags vaddr filesz memsz align`.
+fn phdr(mut o:List[Int],kind:Int,flags:Int,vaddr:Int,filesz:Int,memsz:Int,align:Int){
+bytes.put32(mut o,kind)
+bytes.put32(mut o,flags)
+bytes.put64(mut o,0)
+bytes.put64(mut o,vaddr)
+bytes.put64(mut o,vaddr)
+bytes.put64(mut o,filesz)
+bytes.put64(mut o,memsz)
+bytes.put64(mut o,align)
+}
+// A program header with the same offset, address and physical address.
+fn dphdr(mut o:List[Int],kind:Int,flags:Int,off:Int,filesz:Int,memsz:Int,align:Int){
+bytes.put32(mut o,kind)
+bytes.put32(mut o,flags)
+for _k in 0..3{
+bytes.put64(mut o,off)
+}
+bytes.put64(mut o,filesz)
+bytes.put64(mut o,memsz)
+bytes.put64(mut o,align)
+}
+fn elf_ident(mut o:List[Int]){
+for b in[127,69,76,70,2,1,1,0]{
+o.push(b)
+}
+bytes.resize(mut o,16)
+}
+// Link code into an ELF executable. `entry` is an offset into `code`; relocations may only refer to
+// the data section.
+pub fn link(code:List[Int],entry:Int,relocs:List[x64.Reloc],data_size:Int)->Res[List[Int],Str]{
+let code_off=bytes.next_multiple(HEADER+3*PHDR,16)
+let total=code_off+code.len()
+let data_vaddr=bytes.next_multiple(total,4096)
+var image=code
+for r in relocs{
+let good=r.sym>=x64.DATA_SYM and r.sym-x64.DATA_SYM<data_room(data_size)and r.kind==x64.REL32
+if not good{
+return err("unsupported relocation to symbol {r.sym}")
+}
+let target=data_vaddr+(r.sym-x64.DATA_SYM)
+let p=code_off+r.offset
+let v=target+r.addend-p
+if not bytes.fits_i32(v){
+return err("relocation out of range")
+}
+bytes.patch32(mut image,r.offset,v)
+}
+var o:List[Int]=[]
+elf_ident(mut o)
+bytes.put16(mut o,3)
+bytes.put16(mut o,62)
+bytes.put32(mut o,1)
+bytes.put64(mut o,code_off+entry)
+bytes.put64(mut o,HEADER)
+bytes.put64(mut o,0)
+bytes.put32(mut o,0)
+bytes.put16(mut o,HEADER)
+bytes.put16(mut o,PHDR)
+bytes.put16(mut o,3)
+bytes.put16(mut o,64)
+bytes.put16(mut o,0)
+bytes.put16(mut o,0)
+// PT_LOAD, read + execute, the whole file.
+phdr(mut o,1,5,0,total,total,4096)
+// Writable runtime state: nothing in the file, zero-filled by the kernel.
+phdr(mut o,1,6,data_vaddr,0,data_room(data_size),4096)
+// PT_GNU_STACK, read + write: the stack is not executable.
+phdr(mut o,1685382481,6,0,0,0,16)
+bytes.resize(mut o,code_off)
+bytes.put_all(mut o,image)
+ok(o)
+}
+// Shared objects providing a library: `c` is the C runtime, including its math part.
+fn shared_objects(lib:Str)->List[Str]{
+if lib=="c"{
+["libc.so.6","libm.so.6"]
+}else if lib=="m"{
+["libm.so.6"]
+}else if lib.contains(".so"){
+[lib]
+}else{
+["lib{lib}.so"]
+}
+}
+fn add_str(mut table:List[Int],s:Str)->Int{
+let at=table.len()
+bytes.put_str(mut table,s)
+table.push(0)
+at
+}
+fn undefined_function(mut o:List[Int],name_at:Int){
+bytes.put32(mut o,name_at)
+o.push(18)
+o.push(0)
+bytes.put16(mut o,0)
+bytes.put64(mut o,0)
+bytes.put64(mut o,0)
+}
+fn dt(mut o:List[Int],tag:Int,val:Int){
+bytes.put64(mut o,tag)
+bytes.put64(mut o,val)
+}
+// Link into a dynamically linked, position-independent executable: one read+execute segment holds the
+// headers, the interpreter path, the symbol, string, hash and relocation tables and the code; one
+// read+write segment holds the dynamic section, the global offset table (one slot per foreign function)
+// and the zero-filled runtime state. `imports` are (library, function) pairs.
+pub fn link_dynamic(code:List[Int],entry:Int,relocs:List[x64.Reloc],data_size:Int,imports:List[(Str,Str)])->Res[List[Int],Str]{
+let phnum=6
+let n=imports.len()
+var dynstr:List[Int]=[0]
+var needed:List[Str]=[]
+for imp in imports{
+for so in shared_objects(imp.0){
+if not needed.contains(so){
+needed.push(so)
+}
+}
+}
+var needed_at:List[Int]=[]
+for s in needed{
+needed_at.push(add_str(mut dynstr,s))
+}
+var names_at:List[Int]=[]
+for imp in imports{
+names_at.push(add_str(mut dynstr,imp.1))
+}
+let interp_off=HEADER+phnum*PHDR
+let dynsym_off=bytes.next_multiple(interp_off+INTERPRETER.byte_len()+1,8)
+let dynstr_off=dynsym_off+24*(n+1)
+let hash_off=bytes.next_multiple(dynstr_off+dynstr.len(),8)
+let rela_off=bytes.next_multiple(hash_off+4*(3+n+1),8)
+let code_off=bytes.next_multiple(rela_off+24*n,16)
+let rx_end=code_off+code.len()
+let rw_off=bytes.next_multiple(rx_end,4096)
+let dynamic_size=16*(needed.len()+13)
+let got=rw_off+dynamic_size
+let data=bytes.next_multiple(got+8*n,16)
+let rw_filesz=got+8*n-rw_off
+let rw_memsz=data+data_room(data_size)-rw_off
+var image=code
+for r in relocs{
+var target=0
+if r.sym>=x64.DATA_SYM and r.sym-x64.DATA_SYM<data_room(data_size){
+target=data+(r.sym-x64.DATA_SYM)
+}else if r.sym<n{
+target=got+8*r.sym
+}else{
+return err("unsupported relocation to symbol {r.sym}")
+}
+if r.kind!=x64.REL32{
+return err("only RIP-relative relocations are supported")
+}
+let p=code_off+r.offset
+let v=target+r.addend-p
+if not bytes.fits_i32(v){
+return err("relocation out of range")
+}
+bytes.patch32(mut image,r.offset,v)
+}
+var o:List[Int]=[]
+elf_ident(mut o)
+bytes.put16(mut o,3)
+bytes.put16(mut o,62)
+bytes.put32(mut o,1)
+bytes.put64(mut o,code_off+entry)
+bytes.put64(mut o,HEADER)
+bytes.put64(mut o,0)
+bytes.put32(mut o,0)
+bytes.put16(mut o,HEADER)
+bytes.put16(mut o,PHDR)
+bytes.put16(mut o,phnum)
+bytes.put16(mut o,64)
+bytes.put16(mut o,0)
+bytes.put16(mut o,0)
+let interp_len=INTERPRETER.byte_len()+1
+dphdr(mut o,6,4,HEADER,phnum*PHDR,phnum*PHDR,8)
+dphdr(mut o,3,4,interp_off,interp_len,interp_len,1)
+dphdr(mut o,1,5,0,rx_end,rx_end,4096)
+dphdr(mut o,1,6,rw_off,rw_filesz,rw_memsz,4096)
+dphdr(mut o,2,6,rw_off,dynamic_size,dynamic_size,8)
+dphdr(mut o,1685382481,6,0,0,0,16)
+bytes.put_str(mut o,INTERPRETER)
+o.push(0)
+// Symbols: the null symbol, then one undefined global function per import.
+bytes.resize(mut o,dynsym_off+24)
+for at in names_at{
+undefined_function(mut o,at)
+}
+bytes.put_all(mut o,dynstr)
+// Hash table with one bucket: nothing is looked up in the executable.
+bytes.resize(mut o,hash_off)
+bytes.put32(mut o,1)
+bytes.put32(mut o,n+1)
+for _k in 0..n+2{
+bytes.put32(mut o,0)
+}
+// One R_X86_64_GLOB_DAT per slot.
+bytes.resize(mut o,rela_off)
+for i in 0..n{
+bytes.put64(mut o,got+8*i)
+bytes.put64(mut o,((i+1)<<32)|6)
+bytes.put64(mut o,0)
+}
+bytes.resize(mut o,code_off)
+bytes.put_all(mut o,image)
+// Dynamic section, then the zeroed GOT.
+bytes.resize(mut o,rw_off)
+for at in needed_at{
+dt(mut o,1,at)
+}
+dt(mut o,4,hash_off)
+dt(mut o,5,dynstr_off)
+dt(mut o,6,dynsym_off)
+dt(mut o,10,dynstr.len())
+dt(mut o,11,24)
+dt(mut o,7,rela_off)
+dt(mut o,8,24*n)
+dt(mut o,9,24)
+dt(mut o,30,8)
+dt(mut o,1879048187,134217729)
+dt(mut o,21,0)
+dt(mut o,0,0)
+bytes.resize(mut o,rw_off+rw_filesz)
+ok(o)
+}

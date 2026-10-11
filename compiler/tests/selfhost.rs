@@ -1103,3 +1103,82 @@ fn the_tests_of_the_siqod_compiler_pass() {
     let passed: usize = text.lines().find_map(|l| l.strip_suffix(" failed")).and_then(|l| l.split(' ').next()).and_then(|n| n.parse().ok()).unwrap_or(0);
     assert!(passed >= 5, "only {passed} tests ran:\n{text}");
 }
+
+/// The result of `siq build` for a single-file program as the Rust compiler computes it: the bytes of the
+/// executable, or the error lines. `None` when the program does not check.
+fn rust_executable(text: &str, linux: bool) -> Option<Result<Vec<u8>, Vec<String>>> {
+    let file = siqod::source::SourceFile::new("t.sq", text);
+    let mut diags = vec![];
+    let (prog, mut cx) = siqod::driver::build(&file, &mut diags, Default::default())?;
+    let opts = siqod::runtime::RuntimeOptions::default();
+    Some(if linux { siqod::elf::build_elf(&prog, &mut cx, opts) } else { siqod::pe::build_exe(&prog, &mut cx, opts) })
+}
+
+/// The Siqod compiler's `build FILE STDDIR OUT [target]`: the bytes it wrote, or its error lines.
+fn siqod_executable(exe: &Path, scratch: &Path, text: &str, std_dir: &Path, target: &str) -> Result<Vec<u8>, Vec<String>> {
+    let input = scratch.join("input.sq");
+    let output = scratch.join("output.bin");
+    let _ = std::fs::remove_file(&output);
+    std::fs::write(&input, text).unwrap();
+    let out = std::process::Command::new(exe).arg("build").arg(&input).arg(std_dir).arg(&output).arg(target).output().unwrap();
+    assert!(out.status.success(), "the Siqod compiler crashed\n{}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout).replace('\r', "");
+    if stdout.starts_with("wrote ") {
+        Ok(std::fs::read(&output).unwrap())
+    } else {
+        Err(stdout.lines().map(|l| l.strip_prefix("error: ").unwrap_or(l).to_string()).collect())
+    }
+}
+
+/// The programs both backends are compared on: hand-written ones, the examples and the benchmarks.
+fn executable_programs() -> Vec<PathBuf> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut files = vec![];
+    sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/heap"), &mut files);
+    sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/lib"), &mut files);
+    sources(&root.join("examples"), &mut files);
+    sources(&root.join("bench/perf"), &mut files);
+    sources(&root.join("bench/gen/reference"), &mut files);
+    files
+}
+
+/// Compare the executables of every program for `target` byte for byte; returns (identical, rejected by both,
+/// skipped for `comptime`).
+fn compare_executables(target: &str) -> (usize, usize, usize) {
+    let exe = build();
+    let std_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("std");
+    let scratch = std::env::temp_dir().join(format!("siqod-exe-{target}-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let (mut same, mut rejected, mut comptime) = (0, 0, 0);
+    for path in executable_programs() {
+        let case = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        let Some(want) = rust_executable(&case, target == "linux") else { continue };
+        let got = siqod_executable(&exe, &scratch, &case, &std_dir, target);
+        match (want, got) {
+            (Ok(w), Ok(g)) => {
+                let at = w.iter().zip(&g).position(|(a, b)| a != b);
+                assert!(w == g, "{name}: the executables differ (lengths {} and {}, first difference at {at:?})", w.len(), g.len());
+                same += 1;
+            }
+            (Err(w), Err(g)) => {
+                assert_eq!(w, g, "{name}: the errors differ");
+                rejected += 1;
+            }
+            (Ok(_), Err(g)) if g.iter().any(|l| l.contains("`comptime`")) => comptime += 1,
+            (w, g) => panic!("{name}: rust {:?}, siqod {:?}", w.map(|b| b.len()), g.map(|b| b.len())),
+        }
+    }
+    let _ = std::fs::remove_dir_all(&scratch);
+    (same, rejected, comptime)
+}
+
+/// Linux executables (static and dynamically linked ones) written by the Siqod compiler are the same bytes
+/// as the ones the Rust compiler writes; they cannot be run on every host, so the bytes are compared.
+#[test]
+fn linux_executables_written_in_siqod_are_byte_identical_to_the_ones_written_in_rust() {
+    let (same, rejected, comptime) = compare_executables("linux");
+    assert!(same >= 140, "{same} executables compared");
+    assert!(comptime <= 1, "{comptime} programs skipped for comptime");
+    assert!(rejected >= 2, "{rejected} rejected programs compared");
+}
