@@ -399,3 +399,128 @@ fn inference_findings_in_siqod_match_rust_on_known_mistakes() {
     assert!(compared >= cases.len(), "only {compared} items compared");
     let _ = std::fs::remove_dir_all(&scratch);
 }
+
+/// Run `command` of the Siqod executable and of the Rust compiler on `case` and demand equal findings.
+fn same_findings(exe: &Path, command: &str, rust: impl Fn(&str) -> Option<String>, case: &str, input: &Path, label: &str) -> bool {
+    let std_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("std");
+    std::fs::write(input, case).unwrap();
+    let out = std::process::Command::new(exe).arg(command).arg(input).arg(&std_dir).output().unwrap();
+    assert!(out.status.success(), "{label}: the Siqod {command} crashed\n{}\n{case}", String::from_utf8_lossy(&out.stderr));
+    let Some(want) = rust(case) else { return false };
+    let norm = |s: &str| {
+        let mut v: Vec<String> = s.replace("\r\n", "\n").lines().filter(|l| !l.is_empty()).map(String::from).collect();
+        v.sort();
+        v
+    };
+    let got = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(norm(&want) == norm(&got), "{label}: the findings differ\n--- rust\n{want}\n--- siqod\n{got}\n{case}");
+    true
+}
+
+#[test]
+fn effect_checking_in_siqod_matches_the_checker_in_rust() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let exe = build();
+    let mut files = vec![];
+    sources(&root.join("examples"), &mut files);
+    sources(&root.join("bench"), &mut files);
+    let scratch = std::env::temp_dir().join(format!("siqod-efcmp-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let input = scratch.join("input.sq");
+    let mut rng = Rng(0xEFFE_C700_1357_9BDF);
+    let mut compared = 0;
+    // Mistakes the Rust unit tests also cover.
+    let a = "use std.net\npub fn a() !net !panic {\n    net.connect()\n    todo()\n}\n";
+    let snippets = [
+        "pub fn a() !panic {\n    todo()\n}\npub fn b() {\n    a()\n}\n".to_string(),
+        format!("{a}pub fn b() !io !panic {{\n    a()\n}}\n"),
+        format!("{a}pub fn b() {{\n    a()\n}}\n"),
+        format!("{a}fn b() {{\n    a()\n}}\nfn c() {{\n    b()\n}}\npub fn d() !panic {{\n    c()\n}}\n"),
+        format!("{a}fn b(n: Int) {{\n    if n > 0 {{\n        c(n - 1)\n    }}\n}}\nfn c(n: Int) {{\n    a()\n    b(n)\n}}\npub fn d() {{\n    b(3)\n}}\n"),
+        "fn apply[e](f: || -> () !e) !e {\n    f()\n}\npub fn g() !panic {\n    apply(|| todo())\n}\n".to_string(),
+        "pub fn call(f: || -> () !net) {\n    f()\n}\n".to_string(),
+        "pub fn f() {\n    asm(\"nop\")\n}\n".to_string(),
+        "extern \"c\" {\n    fn puts(s: Ptr[U8]) -> I32\n}\npub fn f(p: Ptr[U8]) -> I32 !unsafe !ffi {\n    puts(p)\n}\n".to_string(),
+        "pub fn bad() -> Bool !panic {\n    todo()\n}\npub fn f(x: Int) -> Int\n    requires bad()\n{\n    x\n}\n".to_string(),
+        "fn bad() -> Int {\n    todo()\n}\nconst C = bad()\n".to_string(),
+        format!("{a}pub fn f() !panic {{\n    with net = 1 {{\n        a()\n    }}\n}}\n"),
+        "pub fn f() !net {\n}\n".to_string(),
+    ];
+    for (k, s) in snippets.iter().enumerate() {
+        assert!(same_findings(&exe, "effects", |c| siqod::effects::dump(c), s, &input, &format!("snippet {k}")));
+        compared += 1;
+    }
+    for (n, path) in files.iter().enumerate() {
+        let text = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+        let mut cases = vec![text.clone()];
+        if n % 2 == 0 {
+            cases.extend((0..3).map(|_| mutate(&text, &mut rng)));
+        }
+        for (k, case) in cases.iter().enumerate() {
+            if same_findings(&exe, "effects", |c| siqod::effects::dump(c), case, &input, &format!("{} case {k}", path.display())) {
+                compared += 1;
+            }
+        }
+    }
+    assert!(compared > 100, "{compared} files compared");
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
+fn ownership_checking_in_siqod_matches_the_checker_in_rust() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let exe = build();
+    let mut files = vec![];
+    sources(&root.join("examples"), &mut files);
+    sources(&root.join("bench"), &mut files);
+    let scratch = std::env::temp_dir().join(format!("siqod-owcmp-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let input = scratch.join("input.sq");
+    let mut rng = Rng(0x0A17_E125_2468_ACE0);
+    let mut compared = 0;
+    let sinks = "fn sink(own s: Str) {\n}\nfn look(s: Str) {\n}\nfn edit(mut s: Str) {\n}\n";
+    let pair = "fn both(mut a: Str, b: Str) {\n}\nstruct P { x: Str, y: Str }\n";
+    let mut snippets: Vec<String> = [
+        "fn f(own s: Str) {\n    sink(own s)\n    look(s)\n}\n",
+        "fn f(own s: Str) {\n    look(s)\n    sink(own s)\n}\n",
+        "fn f() {\n    var s = \"a\"\n    sink(own s)\n    s = \"b\"\n    look(s)\n}\n",
+        "fn f(own s: Str, c: Bool) {\n    if c {\n        sink(own s)\n    }\n    look(s)\n}\n",
+        "fn f(own s: Str, c: Bool) {\n    if c {\n        sink(own s)\n        return\n    }\n    look(s)\n}\n",
+        "fn f(own s: Str) {\n    for _i in 0..3 {\n        sink(own s)\n    }\n}\n",
+        "fn f() {\n    for _i in 0..3 {\n        let s = \"x\"\n        sink(own s)\n    }\n}\n",
+        "fn f(own s: Str) {\n    let g = || sink(own s)\n    g()\n}\n",
+        "fn f(t: Str) {\n    sink(own t)\n}\n",
+        "fn f(t: Str) {\n    edit(mut t)\n}\n",
+        "fn f() {\n    var s = \"a\"\n    edit(mut s)\n}\n",
+        "fn f(own s: Str, n: Int) {\n    match n {\n        0 => sink(own s)\n        _ => look(s)\n    }\n    look(s)\n}\n",
+    ]
+    .iter()
+    .map(|b| format!("{sinks}{b}"))
+    .collect();
+    for b in [
+        "fn f() {\n    var s = \"a\"\n    both(mut s, s)\n}\n",
+        "fn f() {\n    var p = P { x: \"a\", y: \"b\" }\n    both(mut p.x, p.x)\n}\n",
+        "fn f() {\n    var p = P { x: \"a\", y: \"b\" }\n    both(mut p.x, p.y)\n}\n",
+    ] {
+        snippets.push(format!("{pair}{b}"));
+    }
+    snippets.push("struct B { v: Int }\nimpl B {\n    fn done(own self) -> Int {\n        self.v\n    }\n}\nfn f(own b: B) -> Int {\n    let x = b.done()\n    b.v + x\n}\n".to_string());
+    for (k, s) in snippets.iter().enumerate() {
+        assert!(same_findings(&exe, "ownership", |c| siqod::ownership::dump(c), s, &input, &format!("snippet {k}")));
+        compared += 1;
+    }
+    for (n, path) in files.iter().enumerate() {
+        let text = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+        let mut cases = vec![text.clone()];
+        if n % 2 == 0 {
+            cases.extend((0..3).map(|_| mutate(&text, &mut rng)));
+        }
+        for (k, case) in cases.iter().enumerate() {
+            if same_findings(&exe, "ownership", |c| siqod::ownership::dump(c), case, &input, &format!("{} case {k}", path.display())) {
+                compared += 1;
+            }
+        }
+    }
+    assert!(compared > 100, "{compared} files compared");
+    let _ = std::fs::remove_dir_all(&scratch);
+}

@@ -1,0 +1,620 @@
+// Effect checking, written in Siqod: `compiler/src/effects.rs` over the typed tree. A function
+// may only perform the effects its signature declares; private functions without a declaration
+// have theirs inferred to a fixpoint and exposed to their callers.
+use std.fs
+use pkg.ast
+use pkg.lexer
+use pkg.parser
+use pkg.resolver
+use pkg.stdlink
+use pkg.tyctx
+use pkg.typeck
+use pkg.types
+// Effects covered by the `!io` shorthand.
+fn io_group()->List[Str]{
+["fs","net","env","proc","time","rand"]
+}
+// Expand `io` and drop `alloc` (only enforced on `freestanding` targets); sorted, no repeats.
+fn expand(es:List[Str])->List[Str]{
+var out:List[Str]=[]
+for e in es{
+if e=="io"{
+for x in io_group(){
+out.push(x)
+}
+}else if e!="alloc"{
+out.push(e)
+}
+}
+out.sorted().unique()
+}
+// Effects performed by one function body.
+struct Body{
+// Effect and the first place it happens.
+sites:List[(Str,ast.Span)]
+// Calls to private functions whose effects are inferred.
+calls:List[(Str,ast.Span)]
+}
+struct Walker{
+uses:Map[Int,resolver.Def]
+cx:tyctx.Cx
+etypes:Map[Int,types.Ty]
+// Private functions without declared effects.
+inferred:Map[Str,Bool]
+body:Body
+unsafe_depth:Int
+// Effects discharged by enclosing `with` handlers.
+handled:List[Str]
+found:List[(Str,Int,Int)]
+}
+fn new_walker(ck:typeck.Ck,inferred:Map[Str,Bool])->Walker{
+Walker{uses:ck.uses,cx:ck.cx,etypes:ck.expr_types,inferred:inferred,body:Body{sites:[],calls:[]},unsafe_depth:0,handled:[],found:[]}
+}
+impl Walker{
+fn err(mut self,code:Str,span:ast.Span){
+self.found.push((code,span.lo,span.hi))
+}
+fn perform(mut self,effect:Str,span:ast.Span){
+for e in expand([effect]){
+if not self.handled.contains(e){
+self.body.sites.push((e,span))
+}
+}
+}
+fn def(self,e:ast.Expr)->Opt[resolver.Def]{
+self.uses.get(e.span.lo)
+}
+// The effects of a function item (declared, or charged later if inferred).
+fn fn_item(mut self,name:Str,span:ast.Span){
+if self.inferred.contains(name){
+self.body.calls.push((name,span))
+}else{
+match self.cx.fns.get(name){
+some(sig)=>{
+for e in sig.effects{
+if not sig.effect_params.contains(e){
+self.perform(e,span)
+}
+}
+}
+none=>{}
+}
+}
+}
+fn is_extern(self,e:ast.Expr)->Bool{
+match self.def(e){
+some(Item(i))=>{
+match self.cx.items[i].kind{
+Extern(_)=>true
+_=>false
+}
+}
+_=>false
+}
+}
+fn require_unsafe_block(mut self,span:ast.Span){
+if self.unsafe_depth==0{
+self.err("E0441",span)
+}
+}
+// A call through an imported `std` module that has no shipped signatures, named after an
+// effect, performs that effect.
+fn module_effect(mut self,callee:ast.Expr,span:ast.Span){
+var root=callee
+loop{
+match root.kind{
+Field{base,..}=>root=base
+Index{base,..}=>root=base
+_=>break
+}
+}
+match self.def(root){
+some(Import(i))=>{
+match self.cx.items[i].kind{
+Use(u)=>{
+// Shipped library modules declare their effects in their signatures.
+if u.path.is_empty()or u.path[0].name!="std"or(u.path.len()==2 and stdlink.modules_known().contains(u.path[1].name)){
+return
+}
+for seg in u.path{
+if["fs","net","env","proc","time","rand","io"].contains(seg.name){
+self.perform(seg.name,span)
+}else if seg.name=="task"{
+self.perform("async",span)
+}
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
+fn block(mut self,b:ast.Block){
+for s in b.stmts{
+match s.kind{
+Let{init,..}=>self.expr(init)
+Var{init,..}=>self.expr(init)
+Assign{place,value,..}=>{
+self.expr(place)
+self.expr(value)
+}
+Defer(e)=>self.expr(e)
+ExprStmt(e)=>self.expr(e)
+Assert{cond,msg}=>{
+self.expr(cond)
+match msg{
+some(m)=>self.expr(m)
+none=>{}
+}
+self.perform("panic",s.span)
+}
+}
+}
+}
+fn exprs(mut self,es:List[ast.Expr]){
+for x in es{
+self.expr(x)
+}
+}
+fn expr(mut self,e:ast.Expr){
+match e.kind{
+Call{callee,args}=>{
+self.call(e,callee)
+// The callee itself is not a value reference; only walk its sub-expressions.
+match callee.kind{
+Ident(_)=>{}
+Index{base,args:iargs}=>{
+match base.kind{
+Ident(_)=>self.exprs(iargs)
+_=>self.expr(callee)
+}
+}
+_=>self.expr(callee)
+}
+for a in args{
+self.expr(a.expr)
+}
+}
+Ident(n)=>{
+// A function used as a value: charge its effects where it is taken.
+match self.def(e){
+some(Item(i))=>{
+match self.cx.items[i].kind{
+Fn(_)=>self.fn_item(n,e.span)
+_=>{}
+}
+}
+_=>{}
+}
+}
+Unsafe(b)=>{
+self.perform("unsafe",e.span)
+self.unsafe_depth+=1
+self.block(b)
+self.unsafe_depth-=1
+}
+With{name,value,body}=>{
+self.expr(value)
+let before=self.handled.len()
+for h in expand([name.name]){
+self.handled.push(h)
+}
+self.block(body)
+while self.handled.len()>before{
+let _p=self.handled.pop()
+}
+}
+StrLit(parts)=>{
+for p in parts{
+match p{
+PartExpr(x)=>self.expr(x)
+PartText(_)=>{}
+}
+}
+}
+TupleLit(es)=>self.exprs(es)
+ListLit(es)=>self.exprs(es)
+StructLit{fields,..}=>{
+for f in fields{
+match f.value{
+some(v)=>self.expr(v)
+none=>{}
+}
+}
+}
+Comptime(inner)=>{
+// Compile-time code must be pure, so builds stay reproducible.
+let before=self.body.sites.len()
+self.expr(inner)
+var fresh:List[(Str,ast.Span)]=[]
+while self.body.sites.len()>before{
+match self.body.sites.pop(){
+some(s)=>fresh.insert(0,s)
+none=>{}
+}
+}
+for s in fresh{
+if s.0!="panic"{
+self.err("E0443",s.1)
+break
+}
+}
+}
+Unary{expr,..}=>self.expr(expr)
+Try(x)=>self.expr(x)
+Field{base,..}=>self.expr(base)
+TupleField{base,..}=>self.expr(base)
+Binary{lhs,rhs,..}=>{
+self.expr(lhs)
+self.expr(rhs)
+}
+Range{lo,hi,..}=>{
+match lo{
+some(x)=>self.expr(x)
+none=>{}
+}
+match hi{
+some(x)=>self.expr(x)
+none=>{}
+}
+}
+Index{base,args}=>{
+self.expr(base)
+self.exprs(args)
+}
+If{cond,then,else_}=>{
+self.expr(cond)
+self.block(then)
+match else_{
+some(x)=>self.expr(x)
+none=>{}
+}
+}
+Match{scrutinee,arms}=>{
+self.expr(scrutinee)
+for a in arms{
+match a.guard{
+some(g)=>self.expr(g)
+none=>{}
+}
+self.expr(a.body)
+}
+}
+For{iter,body,..}=>{
+self.expr(iter)
+self.block(body)
+}
+While{cond,body}=>{
+self.expr(cond)
+self.block(body)
+}
+Loop(b)=>self.block(b)
+BlockExpr(b)=>self.block(b)
+Closure{body,..}=>self.expr(body)
+Return(v)=>{
+match v{
+some(x)=>self.expr(x)
+none=>{}
+}
+}
+Break(v)=>{
+match v{
+some(x)=>self.expr(x)
+none=>{}
+}
+}
+_=>{}
+}
+}
+fn call(mut self,e:ast.Expr,callee:ast.Expr){
+var named:Opt[(Str,ast.Expr)]=none
+match callee.kind{
+Ident(n)=>named=some((n,callee))
+Index{base,..}=>{
+match base.kind{
+Ident(n)=>named=some((n,base))
+_=>{}
+}
+}
+_=>{}
+}
+match named{
+some(pair)=>{
+let name=pair.0
+let id=pair.1
+match self.def(id){
+some(Item(_))=>{
+if self.is_extern(id){
+self.require_unsafe_block(e.span)
+self.perform("ffi",e.span)
+self.perform("unsafe",e.span)
+}else{
+self.fn_item(name,e.span)
+}
+return
+}
+some(Builtin)=>{
+if name=="panic"or name=="todo"or name=="unreachable"{
+self.perform("panic",e.span)
+}else if name=="asm"{
+self.require_unsafe_block(e.span)
+self.perform("unsafe",e.span)
+}
+return
+}
+_=>{}
+}
+}
+none=>{}
+}
+// Function of an imported standard-library module.
+match callee.kind{
+Field{base,name}=>{
+match base.kind{
+Ident(_)=>{
+match self.def(base){
+some(Import(_))=>{
+match self.uses.get(name.span.lo){
+some(Item(i))=>{
+match self.cx.items[i].kind{
+Fn(f)=>{
+self.fn_item(f.name.name,e.span)
+return
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+// Methods and function values: the effects of the callee's type.
+match self.etypes.get(typeck.key(callee.span.lo,callee.span.hi)){
+some(TFn(_,_,effects))=>{
+for eff in effects{
+self.perform(eff,e.span)
+}
+}
+_=>{}
+}
+self.module_effect(callee,e.span)
+}
+}
+// One function body to check.
+struct FnInfo{
+decl:ast.FnDecl
+public:Bool
+is_member:Bool
+body:Body
+}
+fn walk_expr(ck:typeck.Ck,inferred:Map[Str,Bool],e:ast.Expr,found:List[(Str,Int,Int)])->(Body,List[(Str,Int,Int)]){
+var w=new_walker(ck,inferred)
+w.found=found
+w.expr(e)
+(w.body,w.found)
+}
+fn walk_block(ck:typeck.Ck,inferred:Map[Str,Bool],b:ast.Block,found:List[(Str,Int,Int)])->(Body,List[(Str,Int,Int)]){
+var w=new_walker(ck,inferred)
+w.found=found
+w.block(b)
+(w.body,w.found)
+}
+fn show_first(b:Body)->Opt[(Str,ast.Span)]{
+if not b.sites.is_empty(){
+return some(b.sites[0])
+}
+if not b.calls.is_empty(){
+return some(("the effects of `{b.calls[0].0}`",b.calls[0].1))
+}
+none
+}
+/// The findings of effect checking over the first `nuser` items of the program.
+pub fn check(ck:typeck.Ck,nuser:Int)->List[(Str,Int,Int)]{
+var found:List[(Str,Int,Int)]=[]
+// Private top-level functions without declared effects are inferred.
+var inferred:Map[Str,Bool]=Map.new()
+for i in 0..nuser{
+let item=ck.cx.items[i]
+match item.kind{
+Fn(f)=>{
+if item.vis==ast.Vis.Private and f.effects.is_empty(){
+let _p=inferred.insert(f.name.name,true)
+}
+}
+_=>{}
+}
+}
+// Collect every function body, including methods.
+var fns:List[FnInfo]=[]
+for i in 0..nuser{
+let item=ck.cx.items[i]
+var members:List[(ast.FnDecl,Bool,Bool)]=[]
+match item.kind{
+Fn(f)=>members.push((f,item.vis!=ast.Vis.Private,false))
+Impl(im)=>{
+for it in im.items{
+match it.kind{
+Fn(f)=>members.push((f,true,true))
+_=>{}
+}
+}
+}
+Trait(t)=>{
+for it in t.items{
+match it.kind{
+Fn(f)=>members.push((f,true,true))
+_=>{}
+}
+}
+}
+_=>{}
+}
+for m in members{
+let decl=m.0
+let b=match decl.body{
+some(x)=>x
+none=>continue
+}
+// Contracts must be pure.
+var conds:List[ast.Expr]=decl.reqs
+for en in decl.ens{
+conds.push(en.cond)
+}
+for c in conds{
+let r=walk_expr(ck,inferred,c,found)
+found=r.1
+match show_first(r.0){
+some(s)=>found.push(("E0442",s.1.lo,s.1.hi))
+none=>{}
+}
+}
+let r=walk_block(ck,inferred,b,found)
+found=r.1
+fns.push(FnInfo{decl:decl,public:m.1,is_member:m.2,body:r.0})
+}
+}
+// Fixpoint over inferred private functions.
+var effects:Map[Str,List[Str]]=Map.new()
+loop{
+var changed=false
+for f in fns{
+if f.is_member or not inferred.contains(f.decl.name.name){
+continue
+}
+var set:List[Str]=f.body.sites.map(|s|s.0)
+for c in f.body.calls{
+for x in effects.get(c.0).unwrap_or([]){
+set.push(x)
+}
+}
+let sorted_set=set.sorted().unique()
+if effects.get(f.decl.name.name).unwrap_or([])!=sorted_set or not effects.contains(f.decl.name.name){
+let _p=effects.insert(f.decl.name.name,sorted_set)
+changed=true
+}
+}
+if not changed{
+break
+}
+}
+// Declared functions: performed is a subset of declared.
+for f in fns{
+if not f.is_member and inferred.contains(f.decl.name.name){
+continue
+}
+let declared=expand(f.decl.effects.map(|e|e.name))
+var performed:List[(Str,ast.Span)]=f.body.sites
+for c in f.body.calls{
+for x in effects.get(c.0).unwrap_or([]){
+performed.push((x,c.1))
+}
+}
+var missing:List[(Str,ast.Span)]=[]
+for p in performed{
+if not declared.contains(p.0)and not missing.any(|m|m.0==p.0){
+missing.push(p)
+}
+}
+// A whole `!io` group missing at one place is one problem, not six.
+var spans:List[ast.Span]=[]
+for m in missing{
+if spans.is_empty()or spans[spans.len()-1]!=m.1{
+spans.push(m.1)
+}
+}
+for sp in spans{
+var all=true
+for g in io_group(){
+if not missing.any(|m|m.0==g and m.1==sp){
+all=false
+}
+}
+if all{
+missing=missing.filter(|m|not(m.1==sp and io_group().contains(m.0)))
+missing.push(("io",sp))
+}
+}
+for m in missing{
+found.push(("E0440",m.1.lo,m.1.hi))
+}
+if f.is_member{
+// Trait signatures may declare more than one implementation uses.
+continue
+}
+for d in f.decl.effects{
+let covered=expand([d.name])
+let used=d.name=="alloc"or performed.any(|p|covered.contains(p.0))
+if not used{
+found.push(("W0006",d.span.lo,d.span.hi))
+}
+}
+}
+// Constants are evaluated at compile time and must be pure.
+for i in 0..nuser{
+match ck.cx.items[i].kind{
+Const(c)=>{
+let r=walk_expr(ck,inferred,c.value,found)
+found=r.1
+var first:Opt[(Str,ast.Span)]=none
+if not r.0.sites.is_empty(){
+first=some(r.0.sites[0])
+}else{
+for call in r.0.calls{
+let es=effects.get(call.0).unwrap_or([])
+if first.is_none()and not es.is_empty(){
+first=some((es[0],call.1))
+}
+}
+}
+match first{
+some(s)=>found.push(("E0442",s.1.lo,s.1.hi))
+none=>{}
+}
+}
+_=>{}
+}
+}
+// Tests may perform any effect, but the `unsafe` block rules still apply.
+for i in 0..nuser{
+match ck.cx.items[i].kind{
+Test(t)=>{
+let r=walk_block(ck,inferred,t.body,found)
+found=r.1
+}
+_=>{}
+}
+}
+found
+}
+/// The findings of effect checking for a file, in the line format of `siq effects`.
+pub fn dump(src:Str,stddir:Str)->Res[Str,Str]!fs{
+if not lexer.lex_range(src,0,src.byte_len()).diags.is_empty(){
+return err("syntax errors")
+}
+let user=parser.parse_module(src)?
+let items=stdlink.link(user.items,src,stddir)?
+let prelude_text=tyctx.read_prelude(stddir)?
+let prelude=parser.parse_module(prelude_text)?
+let r=resolver.resolve_items(items,user.items.len(),src)
+let cx=tyctx.collect(prelude.items,items)
+var ck=typeck.new_ck(cx,r)
+ck.run(user.items.len())
+ck.finish()
+let limit=src.byte_len()
+var out:List[Str]=[]
+for f in check(ck,user.items.len()){
+if f.1<limit{
+out.push("X {f.0} {f.1} {f.2}")
+}
+}
+out.push("")
+ok(out.join("\n"))
+}

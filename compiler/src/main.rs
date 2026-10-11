@@ -66,6 +66,8 @@ fn main() -> ExitCode {
         "resolve" => resolve_cmd(rest),
         "types" => types_cmd(rest),
         "typeck" => typeck_cmd(rest),
+        "effects" => effects_cmd(rest),
+        "ownership" => ownership_cmd(rest),
         "explain" => explain(rest),
         "version" | "--version" | "-V" => {
             println!("siq {}", env!("CARGO_PKG_VERSION"));
@@ -744,6 +746,56 @@ fn typeck_cmd(args: &[String]) -> ExitCode {
         }
     };
     match siqod::typeck::dump(&text) {
+        Some(out) => {
+            print!("{out}");
+            ExitCode::SUCCESS
+        }
+        None => {
+            eprintln!("error: syntax errors");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// The findings of effect checking for a single file (see `effects::dump`).
+fn effects_cmd(args: &[String]) -> ExitCode {
+    let Some(path) = args.first() else {
+        eprintln!("error: no input file");
+        return ExitCode::from(2);
+    };
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("error: cannot read `{path}`: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    match siqod::effects::dump(&text) {
+        Some(out) => {
+            print!("{out}");
+            ExitCode::SUCCESS
+        }
+        None => {
+            eprintln!("error: syntax errors");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// The findings of ownership checking for a single file (see `ownership::dump`).
+fn ownership_cmd(args: &[String]) -> ExitCode {
+    let Some(path) = args.first() else {
+        eprintln!("error: no input file");
+        return ExitCode::from(2);
+    };
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("error: cannot read `{path}`: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    match siqod::ownership::dump(&text) {
         Some(out) => {
             print!("{out}");
             ExitCode::SUCCESS

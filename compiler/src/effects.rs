@@ -445,6 +445,31 @@ fn show_eff(e: &str) -> String {
     if e.starts_with("the effects") { e.to_string() } else { format!("`!{e}`") }
 }
 
+/// Run the whole front end on the single file `text` and describe the findings of effect
+/// checking for the file itself: `X code lo hi` per finding. `None` when it has syntax errors.
+pub fn dump(text: &str) -> Option<String> {
+    let file = crate::source::SourceFile::new("t.sq", text);
+    let mut diags = vec![];
+    let mut module = crate::parser::parse(&file, &mut diags);
+    if crate::diag::has_errors(&diags) {
+        return None;
+    }
+    crate::stdlib::link(&file, &mut module);
+    let mut found = vec![];
+    let res = crate::resolve::resolve(&module, &mut found);
+    let mut cx = crate::tyctx::collect(&module, &mut found);
+    let tr = crate::typeck::check(&module, &res, &mut cx, &mut found);
+    let mut mine = vec![];
+    check(&module, &res, &cx, &tr, &mut mine);
+    let user = text.len() as u32;
+    let mut out = String::new();
+    for d in mine.iter().filter(|d| d.span.lo < user) {
+        out.push_str(&format!("X {} {} {}
+", d.code, d.span.lo, d.span.hi));
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use crate::source::SourceFile;
