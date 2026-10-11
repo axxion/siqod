@@ -82,6 +82,13 @@ pub enum Inst {
     Field(Value, u32),
     /// Copy of the struct with one field replaced.
     SetField(Value, u32, Value),
+    /// `Field` for a field that is updated in place and stored back with `PutField`: when
+    /// the struct is unique the reference is taken over instead of duplicated, so the
+    /// update does not see a shared value and copy it.
+    TakeField(Value, u32),
+    /// `SetField` after a `TakeField` of the same field: a unique struct is updated
+    /// without releasing the field (it was taken), a shared one is copied as usual.
+    PutField(Value, u32, Value),
     Variant(AdtId, u32, Vec<Value>),
     /// Variant index of an enum value.
     Tag(Value),
@@ -132,8 +139,8 @@ impl Inst {
     pub fn uses(&self) -> Vec<Value> {
         match self {
             Inst::Const(_) | Inst::Asm(_) => vec![],
-            Inst::Bin(_, a, b) | Inst::SetField(a, _, b) => vec![*a, *b],
-            Inst::Dup(a) | Inst::Drop(a) | Inst::Un(_, a) | Inst::TupleGet(a, _) | Inst::Field(a, _) | Inst::Tag(a) | Inst::VariantField(a, _, _) => vec![*a],
+            Inst::Bin(_, a, b) | Inst::SetField(a, _, b) | Inst::PutField(a, _, b) => vec![*a, *b],
+            Inst::Dup(a) | Inst::Drop(a) | Inst::Un(_, a) | Inst::TupleGet(a, _) | Inst::Field(a, _) | Inst::Tag(a) | Inst::VariantField(a, _, _) | Inst::TakeField(a, _) => vec![*a],
             Inst::Call(_, xs) | Inst::CallExtern(_, xs) | Inst::Builtin(_, xs) | Inst::Tuple(xs) | Inst::Struct(_, xs) | Inst::Variant(_, _, xs) | Inst::Closure(_, xs) => xs.clone(),
             Inst::CallIndirect(f, xs) => std::iter::once(*f).chain(xs.iter().copied()).collect(),
         }
@@ -578,6 +585,8 @@ fn print_func(s: &mut String, p: &Program, f: &Func, cx: &TyCtx) {
                 Inst::Struct(a, xs) => format!("struct {}({})", cx.adt(*a).name, vlist(xs)),
                 Inst::Field(v, i) => format!("field v{}.{i}", v.0),
                 Inst::SetField(v, i, x) => format!("set_field v{}.{i} = v{}", v.0, x.0),
+                Inst::TakeField(v, i) => format!("take_field v{}.{i}", v.0),
+                Inst::PutField(v, i, x) => format!("put_field v{}.{i} = v{}", v.0, x.0),
                 Inst::Variant(a, i, xs) => format!("variant {}.{i}({})", cx.adt(*a).name, vlist(xs)),
                 Inst::Tag(v) => format!("tag v{}", v.0),
                 Inst::VariantField(v, vi, fi) => format!("variant_field v{}.{vi}.{fi}", v.0),

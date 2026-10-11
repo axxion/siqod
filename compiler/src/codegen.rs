@@ -251,6 +251,8 @@ fn check_supported(f: &Func, cx: &TyCtx, runtime: bool) -> Result<(), String> {
                 | Inst::TupleGet(..)
                 | Inst::Field(..)
                 | Inst::SetField(..)
+                | Inst::TakeField(..)
+                | Inst::PutField(..)
                 | Inst::Variant(..)
                 | Inst::Tag(_)
                 | Inst::VariantField(..)
@@ -1212,7 +1214,7 @@ enum Kind {
 fn inst_kind(i: &Inst, f: &Func, cx: &TyCtx) -> Kind {
     match i {
         Inst::Call(..) | Inst::CallIndirect(..) | Inst::CallExtern(..) | Inst::Drop(_) => Kind::CallArgs,
-        Inst::Struct(..) | Inst::Tuple(_) | Inst::Closure(..) | Inst::SetField(..) => Kind::CallInside,
+        Inst::Struct(..) | Inst::Tuple(_) | Inst::Closure(..) | Inst::SetField(..) | Inst::PutField(..) => Kind::CallInside,
         Inst::Variant(_, _, xs) if !xs.is_empty() => Kind::CallInside,
         Inst::Builtin(n, args) => match n.as_str() {
             "list" | "List.with_capacity" => Kind::CallInside,
@@ -2005,7 +2007,9 @@ impl<'a> FnGen<'a> {
             }
             Inst::Field(x, i) | Inst::TupleGet(x, i) => self.load_field(v, x, 8 + 8 * i as i32),
             Inst::VariantField(x, _, i) => self.load_field(v, x, 16 + 8 * i as i32),
-            Inst::SetField(x, i, y) => self.set_field(v, x, i, y),
+            Inst::SetField(x, i, y) => self.set_field(v, x, i, y, false),
+            Inst::PutField(x, i, y) => self.set_field(v, x, i, y, true),
+            Inst::TakeField(x, i) => self.take_field(v, x, 8 + 8 * i as i32),
             Inst::Closure(fid, caps) => {
                 let (tramp, capdrop) = self.heap.thunk(self.a, fid, caps.len() as u32);
                 self.alloc_obj(24 + 8 * caps.len() as i32);
@@ -2051,7 +2055,23 @@ impl<'a> FnGen<'a> {
     }
 
     /// Copy-on-write field update: in place when the object is unique, else on a copy.
-    fn set_field(&mut self, v: Value, x: Value, i: u32, y: Value) {
+    /// `Field` that leaves the reference in the struct when it is unique (see `Inst::TakeField`).
+    fn take_field(&mut self, v: Value, obj: Value, off: i32) {
+        self.load(Reg::RCX, obj);
+        self.a.load(Size::B64, Reg::RAX, Mem::base(Reg::RCX, off));
+        if self.is_heap(self.f.ty(v)) {
+            let unique = self.a.new_label();
+            self.a.load(Size::B64, Reg::RDX, Mem::base(Reg::RCX, 0));
+            self.a.alu_ri(Alu::Cmp, Size::B64, Reg::RDX, 1);
+            self.a.jcc(Cond::E, unique);
+            crate::runtime::emit_dup(self.a, Reg::RAX);
+            self.a.bind(unique);
+        }
+        self.store(v, Reg::RAX);
+    }
+
+    /// `steal`: the old field was taken by `take_field`, so a unique struct does not release it.
+    fn set_field(&mut self, v: Value, x: Value, i: u32, y: Value, steal: bool) {
         let fields = self.layouts.fields.get(&self.f.ty(x)).cloned().unwrap_or_default();
         let off = 8 + 8 * i as i32;
         let (copy, done) = (self.a.new_label(), self.a.new_label());
@@ -2062,6 +2082,7 @@ impl<'a> FnGen<'a> {
         // Unique: release the old field, store the new one.
         if let Some(ft) = fields.get(i as usize).copied()
             && self.is_heap(ft)
+            && !steal
         {
             let l = self.heap.drop_label(self.a, ft);
             self.a.load(Size::B64, Reg::RDI, Mem::base(Reg::RCX, off));

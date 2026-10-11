@@ -486,3 +486,28 @@ fn the_allocator_serves_small_and_large_blocks() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(stdout(&out), "44999850000 97 300000\n");
 }
+
+const FIELD_UPDATES: &str = "struct Bag{\nitems:List[Int]\nnames:List[Str]\n}\nimpl Bag{\nfn add(mut self,x:Int){\nself.items.push(x)\nself.names.push(\"n{x}\")\n}\nfn total(self)->Int{\nself.items.sum()\n}\n}\nvar a=Bag{items:[1,2],names:[]}\nvar b=a\nb.add(10)\nb.add(20)\nvar c=b\nc.add(30)\nprint(\"{a.items.len()} {b.items.len()} {c.items.len()} {a.total()} {b.total()} {c.total()} {c.names.join(\",\")}\")\nvar m:Map[Str,Int]=Map.new()\nfor i in 0..50{\nm.insert(\"k{i%7}\",i)\n}\nlet snapshot=m\nm.insert(\"k0\",1000)\nprint(\"{m.len()} {m.get(\"k0\").unwrap_or(0)} {snapshot.get(\"k0\").unwrap_or(0)}\")\n";
+const FIELD_UPDATES_OUT: &str = "2 4 5 3 33 63 n10,n20,n30\n7 1000 49\n";
+/// Many updates through a field: linear when the struct is unique.
+const FIELD_PUSHES: &str = "struct Bag{\nitems:List[Int]\n}\nimpl Bag{\nfn add(mut self,x:Int){\nself.items.push(x)\n}\n}\nvar big=Bag{items:[]}\nfor i in 0..200000{\nbig.add(i)\n}\nprint(big.items.len())\n";
+
+#[test]
+fn field_updates_keep_value_semantics() {
+    assert_eq!(interp(FIELD_UPDATES).unwrap(), FIELD_UPDATES_OUT);
+}
+
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[test]
+fn field_updates_are_in_place_when_unique_and_copied_when_shared() {
+    let start = std::time::Instant::now();
+    let out = native(FIELD_UPDATES);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(stdout(&out), FIELD_UPDATES_OUT);
+    // 200 000 pushes through a field copied the list each time (minutes).
+    let out = native(FIELD_PUSHES);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(stdout(&out), "200000
+");
+    assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+}

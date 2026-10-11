@@ -76,7 +76,7 @@ Work proceeds top to bottom. A task is done when it is implemented, covered by t
 - [?] 2.7 macOS ARM64 backend (cannot be built or tested without that hardware; needs a decision)
 
 - [x] S.1 Robustness: mutate the references (drop, swap, duplicate tokens and lines) and check that the compiler never panics and `fmt` keeps the token sequence
-- [ ] S.2 Performance suite `bench/perf`: loops, allocation, strings, maps and sorting, native against Python, tracked in the repository
+- [x] S.2 Performance suite `bench/perf`: loops, allocation, strings, maps and sorting, native against Python, tracked in the repository
 
 ## Phase 4 (deferred items from earlier phases)
 
@@ -150,4 +150,5 @@ Work proceeds top to bottom. A task is done when it is implemented, covered by t
 - **2.6** Measured first: the Perceus-style pass already leaves loops without reference-count operations (borrowed parameters, drops at last use), so there was little to elide. The cost was the allocator: Windows called `GetProcessHeap` and `HeapAlloc` for every object. It now uses the size-class free lists of the Linux runtime over 1 MiB `VirtualAlloc` chunks (large blocks get their own allocation), which makes an allocation-heavy loop 3.3 times faster (0.143 s to 0.043 s for 3 million struct allocations and 50 000 strings). Reuse of a dying object's memory for the next allocation of the same size (in-place update) is not done yet.
 - **2.5** Measured instead of built: checking a 12 000-line program takes 0.17 s and building one 0.3 s, a typical task including the library 18 ms. Incremental compilation waits until packages are far larger.
 - **S.1** `tests/robust.rs`: every reference is mutated at the token level (drop, double, swap, replace, drop a line; one to three times) and put through check, lowering and `fmt`; none may panic and `fmt` keeps the tokens. 30 000 mutants passed once; the suite runs 2 500 of them.
+- **S.2** `bench/perf`: six workloads, native Siqod against Python, with `run.py`; results in `docs/performance.md`. It found two quadratic costs, now fixed: updating a field in place (`self.items.push(x)`, `Map.insert`) copied the field every time because the load made it look shared, and is now `take_field`/`put_field` (the reference moves when the struct is unique); word counts went from 8.3 s to 0.19 s. Value semantics are tested: a copy of a struct is not changed by updates to the original.
 

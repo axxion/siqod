@@ -43,7 +43,96 @@ pub fn insert(prog: &mut Program, cx: &TyCtx) {
     let borrowed: Vec<Vec<bool>> = prog.funcs.iter().map(|f| f.borrowed.clone()).collect();
     for f in &mut prog.funcs {
         split_edges(f);
+        take_fields(f);
         insert_func(f, cx, &borrowed);
+    }
+}
+
+/// Find `x = field s.i` ... `set_field s.i = y` pairs around a consuming update of `x`
+/// (`s.items.push(v)`), and turn them into `take_field`/`put_field`, which update a unique
+/// struct's field in place instead of copying a field that looks shared only because the
+/// struct still points at it. Both instructions must see the same count for `s`, so the
+/// struct has to be owned here, not used between them, and dead after the second.
+fn take_fields(f: &mut Func) {
+    let nb = f.blocks.len();
+    // Where each value is defined, and every use of it as (block, position; usize::MAX for the terminator).
+    let mut def_block: HashMap<Value, usize> = HashMap::new();
+    let mut uses: HashMap<Value, Vec<(usize, usize)>> = HashMap::new();
+    for (b, blk) in f.blocks.iter().enumerate() {
+        for &p in &blk.params {
+            def_block.insert(p, b);
+        }
+        for (k, &v) in blk.insts.iter().enumerate() {
+            def_block.insert(v, b);
+            if let ValueDef::Inst(i) = &f.values[v.0 as usize].def {
+                for u in i.uses() {
+                    uses.entry(u).or_default().push((b, k));
+                }
+            }
+        }
+        if let Some(t) = &blk.term {
+            for u in term_uses(t) {
+                uses.entry(u).or_default().push((b, usize::MAX));
+            }
+        }
+    }
+    let entry_borrowed: HashSet<Value> = f.blocks[0].params.iter().zip(&f.borrowed).filter(|(_, b)| **b).map(|(v, _)| *v).collect();
+    let mut rewrites = vec![];
+    for b in 0..nb {
+        let insts = f.blocks[b].insts.clone();
+        for (p, &put) in insts.iter().enumerate() {
+            let ValueDef::Inst(Inst::SetField(s, i, _)) = &f.values[put.0 as usize].def else { continue };
+            let (s, i) = (*s, *i);
+            if entry_borrowed.contains(&s) {
+                continue;
+            }
+            // The nearest earlier `field s.i` in this block.
+            let Some(q) = (0..p).rev().find(|&q| matches!(&f.values[insts[q].0 as usize].def, ValueDef::Inst(Inst::Field(s2, j)) if *s2 == s && *j == i)) else { continue };
+            let take = insts[q];
+            // Between the two, nothing else touches the struct.
+            let all = uses.get(&s).cloned().unwrap_or_default();
+            if all.iter().any(|&(ub, uk)| ub == b && uk > q && uk < p) {
+                continue;
+            }
+            // The taken field is used once: consumed by an update between the two.
+            let taken = uses.get(&take).cloned().unwrap_or_default();
+            let [(tb, tk)] = taken[..] else { continue };
+            let consumed = tb == b && tk > q && tk < p && matches!(&f.values[insts[tk].0 as usize].def, ValueDef::Inst(Inst::Builtin(n, args)) if args.first() == Some(&take) && builtin_consumes(n, 0));
+            if !consumed {
+                continue;
+            }
+            // The struct is dead after the second: not used later in the block, and not
+            // reachable from here in any block that reads it (its definition kills it).
+            if all.iter().any(|&(ub, uk)| ub == b && (uk == usize::MAX || uk > p)) {
+                continue;
+            }
+            let home = def_block.get(&s).copied().unwrap_or(0);
+            let mut seen = vec![false; nb];
+            let mut stack: Vec<usize> = f.blocks[b].term.as_ref().map(|t| t.successors().iter().map(|x| x.0 as usize).collect()).unwrap_or_default();
+            let mut live = false;
+            while let Some(c) = stack.pop() {
+                if seen[c] || c == home {
+                    continue;
+                }
+                seen[c] = true;
+                if all.iter().any(|&(ub, _)| ub == c) {
+                    live = true;
+                    break;
+                }
+                if let Some(t) = &f.blocks[c].term {
+                    stack.extend(t.successors().iter().map(|x| x.0 as usize));
+                }
+            }
+            if live || (home == b && false) {
+                continue;
+            }
+            rewrites.push((take, put, s, i));
+        }
+    }
+    for (take, put, s, i) in rewrites {
+        let ValueDef::Inst(Inst::SetField(_, _, y)) = f.values[put.0 as usize].def.clone() else { continue };
+        f.values[take.0 as usize].def = ValueDef::Inst(Inst::TakeField(s, i));
+        f.values[put.0 as usize].def = ValueDef::Inst(Inst::PutField(s, i, y));
     }
 }
 
@@ -85,7 +174,7 @@ fn operand_modes(inst: &Inst, borrowed: &[Vec<bool>]) -> (Vec<Value>, Vec<Value>
     let (mut c, mut b) = (vec![], vec![]);
     match inst {
         Inst::Struct(_, xs) | Inst::Tuple(xs) | Inst::Variant(_, _, xs) | Inst::Closure(_, xs) => c.extend(xs),
-        Inst::SetField(v, _, x) => c.extend([*v, *x]),
+        Inst::SetField(v, _, x) | Inst::PutField(v, _, x) => c.extend([*v, *x]),
         Inst::Call(fid, args) => {
             let modes = &borrowed[fid.0 as usize];
             for (i, a) in args.iter().enumerate() {

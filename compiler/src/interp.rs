@@ -638,7 +638,7 @@ impl<'p> Interp<'p> {
                 self.builtin(name, av, &arg_tys, ty)?
             }
             Inst::Tuple(xs) | Inst::Struct(_, xs) => Val::Agg(Rc::new(xs.iter().map(get).collect())),
-            Inst::TupleGet(v, i) | Inst::Field(v, i) => {
+            Inst::TupleGet(v, i) | Inst::Field(v, i) | Inst::TakeField(v, i) => {
                 // A dying aggregate gives its field away when nobody else holds it.
                 let agg = match self.taken.pop() {
                     Some((_, t)) => t,
@@ -652,7 +652,7 @@ impl<'p> Interp<'p> {
                     other => return trap(format!("field access on {other:?}")),
                 }
             }
-            Inst::SetField(v, i, x) => match get(v) {
+            Inst::SetField(v, i, x) | Inst::PutField(v, i, x) => match get(v) {
                 Val::Agg(mut xs) => {
                     if self.rc.is_some() {
                         // Fresh identity, so the shadow can model copy-on-write explicitly.
@@ -709,7 +709,7 @@ impl<'p> Interp<'p> {
             // Constructors take over their operands' references.
             Inst::Struct(..) | Inst::Tuple(..) | Inst::Variant(..) | Inst::Closure(..) => sh.adopt(r, false),
             Inst::Builtin(n, _) if n == "list" => sh.adopt(r, false),
-            Inst::SetField(v, i, _) => {
+            Inst::SetField(v, i, _) | Inst::PutField(v, i, _) => {
                 let old = get(v);
                 let Val::Agg(old_xs) = &old else { return };
                 let id = ident(&old).unwrap();
@@ -733,7 +733,7 @@ impl<'p> Interp<'p> {
                 }
             }
             // Loads return owned references.
-            Inst::Field(..) | Inst::TupleGet(..) | Inst::VariantField(..) => {
+            Inst::Field(..) | Inst::TakeField(..) | Inst::TupleGet(..) | Inst::VariantField(..) => {
                 if heap_result {
                     sh.adopt(r, true);
                 }
