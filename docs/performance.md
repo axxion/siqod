@@ -157,3 +157,16 @@ Interleaved runs of the same programs compiled by the compiler before (A: sorted
 | the Siqod compiler compiles itself (`selfhost/`) | 7.97 s | 4.96 s | |
 
 The first two beat or approach Rust: counts is 1.65x faster than `HashMap` (the words are short and SipHash is slow on them), `Map.get` is 1.4x slower (the loop is 10 M lookups on 5 000 integer keys that fit the cache: the cost is the bounds and overflow checks of the probe, the reference counts of the three lists it touches and the hash, about 9 ns against 7). Building a big map by ascending keys is the case that lost: the sorted array appended in O(1) and the table pays a hash, a probe and the rehash at every doubling (about 100 ns per insert at a million entries, most of it cache misses); a map stays a sorted array while it has fewer than 256 entries, which keeps the many small maps of the compiler as fast as before (60 random keys: 1.2x). Two things found with a sampling profiler (a Python script that suspends the process, reads `rip` and maps it to the labels of the compiler): in a medium-map benchmark 67% of the time was `rt.free` and `rt.alloc`, the allocator mapping and unmapping every block over 2 KiB, which hurts any program with lists over 256 elements; the size classes now go up to 64 KiB. The compiler benefits most from that (8.0 s to 5.0 s for the self-compile, of which the maps are a small part). And the inliner's growth budget was used up by straight-line calls before it reached the call in the hot loop of a small `main`, so the lookup was a call with a heap-allocated `Opt` per iteration; calls in loops go first now.
+
+### P.11: constant calls at compile time, caches for pure recursive functions
+
+Interleaved runs of the same programs compiled before (A) and after (B); median of 5, the start of an empty program (10 ms) included:
+
+| workload | A | B |
+|---|---|---|
+| `fib(40)` (`scaled/fib.sq`; the program is a constant now, with the argument unknown at compile time it is the cache: 0.012 s) | 0.402 s | 0.010 s |
+| `fib(40, "x")` with a text parameter that keeps the cache away (`scaled/fibcalls.sq`) | 0.402 s | 0.402 s |
+| longest Collatz chain below 300 000, `collatz(n, steps)` with two parameters | 0.146 s | 0.063 s |
+| 16 M calls of a two-parameter function that never repeats its arguments (the worst case) | 0.044 s | 0.063 s |
+
+The Rust column of `scaled/fib.rs` is 0.21 s, so the plain `fib` row no longer says anything about the cost of a call: `fibcalls` does. The cache costs a hash (about 15 instructions), a call counter, three or four loads and, on a miss, a miss counter and four stores per call: a function whose arguments never repeat was 4x slower (0.062 s to 0.25 s for the 16 M calls above). So the table counts calls and misses and switches itself off when the hit rate stays below an eighth (after about 32 768 calls): what is left is the test of the flag at every call, 1.4x in this worst case. The Collatz function above, whose `(n, steps)` pairs repeat only occasionally, is faster anyway because the chains of neighbouring starting numbers merge. The pass leaves alone everything it cannot show to be pure, so a function that prints, reads a file, takes a list or text, or whose result is not an `Int` runs as before.

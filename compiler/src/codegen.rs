@@ -199,11 +199,17 @@ pub fn compile(prog: &Program, cx: &mut TyCtx, target: Target, opts: crate::runt
     strings.emit(&mut asm);
     asm.finish().map_err(|e| vec![e])?;
     let data_size = match rt {
+        Some(_) if heap.memo_bytes > 0 => memo_base() + heap.memo_bytes,
         Some(_) if heap.uses_tasks => crate::runtime::data::SIZE + crate::tasks::AREA,
         Some(_) => crate::runtime::data::SIZE,
         None => 0,
     };
     Ok(Native { asm, funcs: labels, traps, entry, data_size, imports: heap.imports, funcs_end })
+}
+
+/// Where the memo tables start in the data area: after the runtime's data and the task area, on a cache line.
+fn memo_base() -> u32 {
+    (crate::runtime::data::SIZE + crate::tasks::AREA).div_ceil(64) * 64
 }
 
 /// Functions reachable from `root` through direct calls.
@@ -1652,7 +1658,9 @@ mod tests {
     fn build(src: &str) -> Built {
         let file = SourceFile::new("t.sq", src);
         let mut diags = vec![];
-        let (prog, mut cx) = crate::driver::build(&file, &mut diags, crate::lower::Options::default()).unwrap_or_else(|| panic!("{}", crate::diag::render_human(&diags, &file)));
+        // The caches of `memo` need the data area of an executable.
+        let opts = crate::lower::Options { opt: crate::opt::ALL & !crate::opt::MEMO, ..Default::default() };
+        let (prog, mut cx) = crate::driver::build(&file, &mut diags, opts).unwrap_or_else(|| panic!("{}", crate::diag::render_human(&diags, &file)));
         let native = compile(&prog, &mut cx, Target::Jit, Default::default()).unwrap_or_else(|e| panic!("{}", e.join("\n")));
         let base = crate::jit::alloc(&native.asm.code);
         let mut offsets = HashMap::new();
@@ -1809,6 +1817,7 @@ fn inst_kind(i: &Inst, f: &Func, cx: &TyCtx) -> Kind {
         Inst::Builtin(n, args) => match n.as_str() {
             "list" | "List.with_capacity" => Kind::CallInside,
             n if n.ends_with(".to") => Kind::Pure,
+            n if n.starts_with("memo.") => Kind::Pure,
             "Str.byte_len" | "Str.byte_at" | "Char.code" | "Char.from_code_unchecked" | "List.sum" | "Float.bits" | "F32.bits" | "Float.from_bits" => Kind::Pure,
             // Reading a C struct allocates the Siqod value.
             "Ptr.read" if matches!(cx.get(f.ty(args[0])), Ty::Builtin(_, a) if cx.c_layout(a[0]).is_some()) => Kind::CallInside,
@@ -1868,6 +1877,8 @@ fn builtin_supported(name: &str, args: &[Value], f: &Func, cx: &TyCtx, ret: TyId
         "Ptr.alloc" => matches!(cx.get(ret), Ty::Builtin(crate::types::Builtin::Ptr, a) if cx.mem_size(a[0]).is_some()),
         "Ptr.offset" | "Ptr.read" | "Ptr.write" => pointee(cx, f, args, name).is_some(),
         "Float.bits" | "F32.bits" | "Float.from_bits" => true,
+        n if n.starts_with("memo.table.") => true,
+        "memo.load" | "memo.store" => true,
         "List.sum" => ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Builtin(crate::types::Builtin::List, a) if matches!(cx.get(a[0]), Ty::Int(IntTy::I64) | Ty::Float(crate::types::FloatTy::F64)))),
         "Ptr.free" | "Str.to_c" | "Str.from_c" | "Str.byte_len" | "Str.byte_at" | "Str.byte_slice" | "Str.join_all" | "Char.code" | "Char.from_code_unchecked" => true,
         "slice" => ty(0).is_some_and(|t| is_list(cx, t) || matches!(cx.get(t), Ty::Str)),
@@ -1982,6 +1993,9 @@ pub struct HeapCtx {
     pub uses_tasks: bool,
     /// Whether any `sys` routine is called; they are emitted only then.
     pub uses_sys: bool,
+    /// Memo tables (`opt`): name and offset in the memo area; the bytes handed out so far.
+    memo: Vec<(String, u32)>,
+    pub memo_bytes: u32,
     /// Foreign function -> library, from the program.
     libs: HashMap<String, String>,
     target: Target,
@@ -2003,6 +2017,8 @@ impl HeapCtx {
             tasks: crate::tasks::Tasks::new(a),
             uses_tasks: false,
             uses_sys: false,
+            memo: vec![],
+            memo_bytes: 0,
             drops: HashMap::new(),
             pending_drops: vec![],
             thunks: HashMap::new(),
@@ -2012,6 +2028,17 @@ impl HeapCtx {
             target: Target::Jit,
             imports: vec![],
         }
+    }
+
+    /// Offset in the data area of the memo table `name` of `bytes` bytes (the tables follow the runtime's data and the task area).
+    fn memo_table(&mut self, name: &str, bytes: u32) -> u32 {
+        if let Some((_, off)) = self.memo.iter().find(|(n, _)| n == name) {
+            return *off;
+        }
+        let off = memo_base() + self.memo_bytes;
+        self.memo.push((name.to_string(), off));
+        self.memo_bytes += bytes.div_ceil(64) * 64;
+        off
     }
 
     fn drop_label(&mut self, a: &mut Asm, t: TyId) -> Label {
@@ -3005,6 +3032,22 @@ impl<'a> FnGen<'a> {
                 self.a.movq_rx(Reg::RAX, Xmm(0));
                 self.a.mov_rr(Size::B32, Reg::RAX, Reg::RAX);
                 self.store(v, Reg::RAX);
+            }
+            n if n.starts_with("memo.table.") => {
+                let bytes: u32 = n.rsplit('.').next().and_then(|x| x.parse().ok()).unwrap_or(0);
+                let off = self.heap.memo_table(n, bytes);
+                self.a.lea(Reg::RAX, Mem::data(off));
+                self.store(v, Reg::RAX);
+            }
+            "memo.load" => {
+                self.load(Reg::RAX, args[0]);
+                self.a.load(Size::B64, Reg::RAX, Mem::base(Reg::RAX, 0));
+                self.store(v, Reg::RAX);
+            }
+            "memo.store" => {
+                self.load(Reg::RAX, args[0]);
+                self.load(Reg::RCX, args[1]);
+                self.a.store(Size::B64, Mem::base(Reg::RAX, 0), Reg::RCX);
             }
             "Str.byte_len" => {
                 self.load(Reg::RCX, args[0]);

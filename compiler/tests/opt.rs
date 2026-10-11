@@ -50,7 +50,7 @@ fn interpret(text: &str, passes: u32) -> Option<(String, Option<String>)> {
     })
 }
 
-const SINGLE: [(&str, u32); 8] = [("fold", opt::FOLD), ("params", opt::PARAMS), ("branch", opt::BRANCH), ("cfg", opt::CFG), ("dce", opt::DCE), ("sroa", opt::SROA), ("inline", opt::INLINE), ("loop", opt::LOOP)];
+const SINGLE: [(&str, u32); 10] = [("fold", opt::FOLD), ("params", opt::PARAMS), ("branch", opt::BRANCH), ("cfg", opt::CFG), ("dce", opt::DCE), ("sroa", opt::SROA), ("inline", opt::INLINE), ("loop", opt::LOOP), ("pure", opt::PURE), ("memo", opt::MEMO)];
 
 #[test]
 fn the_interpreter_sees_no_difference() {
@@ -286,10 +286,11 @@ fn the_optimizer_converges_and_the_result_verifies() {
 
 #[test]
 fn small_callees_are_inlined_but_recursive_ones_are_not() {
+    // (Calls with constant arguments would be evaluated by the `pure` pass.)
     let src = "fn inc(x: Int) -> Int {\n    x + 1\n}\nfn fact(n: Int) -> Int {\n    if n <= 1 { 1 } else { n * fact(n - 1) }\n}\npub fn main() -> Int {\n    inc(inc(fact(3)))\n}\n";
-    let plain = func(&sir(src, opt::ALL & !opt::INLINE), "main");
+    let plain = func(&sir(src, opt::ALL & !opt::INLINE & !opt::PURE), "main");
     assert!(plain.contains("call inc") && plain.contains("call fact"), "{plain}");
-    let text = func(&sir(src, opt::ALL), "main");
+    let text = func(&sir(src, opt::ALL & !opt::PURE), "main");
     assert!(!text.contains("call inc") && text.contains("call fact"), "{text}");
 }
 
@@ -299,8 +300,8 @@ fn the_inline_attribute_inlines_bigger_functions() {
     let main = "pub fn main() -> Int {\n    clamp(-5, 0, 100) + clamp(500, 0, 100)\n}\n";
     let plain = format!("fn clamp(v: Int, lo: Int, hi: Int) -> Int {{\n{body}{main}");
     let marked = format!("@inline\nfn clamp(v: Int, lo: Int, hi: Int) -> Int {{\n{body}{main}");
-    assert!(func(&sir(&plain, opt::ALL), "main").contains("call clamp"));
-    let text = func(&sir(&marked, opt::ALL), "main");
+    assert!(func(&sir(&plain, opt::ALL & !opt::PURE), "main").contains("call clamp"));
+    let text = func(&sir(&marked, opt::ALL & !opt::PURE), "main");
     assert!(!text.contains("call clamp"), "{text}");
 }
 
@@ -433,4 +434,66 @@ fn an_unproven_index_still_traps_in_a_loop() {
         assert!(trap.contains("out of bounds"), "passes {passes}: {trap}");
     }
     assert_eq!(interpret(src, 0), interpret(src, opt::ALL));
+}
+
+#[test]
+fn calls_with_constant_arguments_are_evaluated_when_the_program_is_compiled() {
+    let src = std::fs::read_to_string(root().join("tests/opt/pure_calls.sq")).unwrap().replace("\r\n", "\n");
+    let plain = func(&sir(&src, opt::ALL & !opt::PURE), "main");
+    let folded = func(&sir(&src, opt::ALL), "main");
+    // The small callees (`sq`, `even`, `initial`, `tiny`) are inlined and folded as before; `fib(15)` is recursive and
+    // `spin(1000)` has a loop, so only the evaluation at compile time reaches them. `spin(300000)` runs out of steps.
+    for what in ["const 610", "const 499500"] {
+        assert!(folded.contains(what) && !plain.contains(what), "{what}\n{folded}");
+    }
+    assert!(folded.contains("call spin") && !folded.contains("call fib"), "{folded}");
+    assert!(plain.contains("call fib"), "{plain}");
+    assert_eq!(interpret(&src, opt::ALL), interpret(&src, 0));
+    // A trap, or a call that is not evaluated at all, stays where it was.
+    let trap = std::fs::read_to_string(root().join("tests/opt_traps/trap_in_pure_call.sq")).unwrap().replace("\r\n", "\n");
+    let t = func(&sir(&trap, opt::ALL), "main");
+    assert!(t.contains("div") && t.contains("const 0"), "{t}");
+    let got = interpret(&trap, opt::ALL).unwrap();
+    assert_eq!(got, interpret(&trap, 0).unwrap());
+    assert!(got.0.starts_with("50") && got.1.as_deref() == Some("division by zero"), "{got:?}");
+}
+
+#[test]
+fn pure_recursive_functions_get_a_cache() {
+    let src = std::fs::read_to_string(root().join("tests/opt/memo.sq")).unwrap().replace("\r\n", "\n");
+    let text = sir(&src, opt::ALL);
+    for f in ["fib", "binom", "ack", "paths", "collatz", "big"] {
+        let t = func(&text, f);
+        assert!(t.contains("builtin memo.table.") && t.contains("builtin memo.store"), "{f} has no cache\n{t}");
+    }
+    // Not: one call, four parameters, an effect, a text parameter, no call of itself.
+    for f in ["tri", "four", "noisy", "weight", "even", "odd"] {
+        assert!(!func(&text, f).contains("memo."), "{f} was cached");
+    }
+    assert!(!sir(&src, opt::ALL & !opt::MEMO).contains("memo."));
+    assert_eq!(interpret(&src, opt::ALL), interpret(&src, 0));
+    assert_eq!(interpret(&src, opt::MEMO), interpret(&src, 0));
+}
+
+/// `fib(80)` takes a few hundred years without the cache and no time with it, natively.
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[test]
+fn a_cached_function_is_fast_natively_and_traps_every_time() {
+    let dir = std::env::temp_dir().join(format!("siqod-memo-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join(if cfg!(windows) { "m.exe" } else { "m" });
+    let src = dir.join("m.sq");
+    std::fs::write(&src, "use std.io\nfn fib(n: Int) -> Int {\n    if n < 2 {\n        n\n    } else {\n        fib(n - 1) + fib(n - 2)\n    }\n}\nfn boom(n: Int) -> Int {\n    if n <= 0 {\n        1 / n\n    } else {\n        boom(n - 1) + boom(n - 2)\n    }\n}\nfn grow(n: Int) -> Int {\n    if n < 2 {\n        n\n    } else {\n        grow(n - 1) * 2 + grow(n - 2)\n    }\n}\npub fn main() !io {\n    var n = 80\n    io.print(\"{fib(n)}\")\n    io.print(\"{fib(n + 5)}\")\n    io.print(\"{grow(70)}\")\n}\n").unwrap();
+    let target = if cfg!(windows) { "windows" } else { "linux" };
+    let build = siq(&["build", src.to_str().unwrap(), "-o", exe.to_str().unwrap(), "--target", target, "--check-leaks"]);
+    assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+    let start = std::time::Instant::now();
+    let out = std::process::Command::new(&exe).output().unwrap();
+    assert!(start.elapsed().as_secs() < 5, "took {:?}", start.elapsed());
+    // fib(80) is 23416728348467685; fib(85) is 259695496911122585; the third overflows and traps, as without the cache.
+    let stdout = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+    assert!(stdout.starts_with("23416728348467685\n259695496911122585\n"), "{stdout}");
+    assert_eq!(out.status.code(), Some(101));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("overflow"), "{}", String::from_utf8_lossy(&out.stderr));
+    let _ = std::fs::remove_dir_all(&dir);
 }

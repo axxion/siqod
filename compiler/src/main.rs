@@ -19,7 +19,7 @@ USAGE:
                                       Check files and report diagnostics (--brief: one line each)
     siq build [file.sq] [-o out] [--target windows|linux] [--check-leaks]
                                       Compile to a native executable (default: host)
-    (build, run, test, sir, code) [--no-opt | --opt=fold,params,branch,cfg,dce,sroa,inline]
+    (build, run, test, sir, code) [--no-opt | --opt=fold,params,branch,cfg,dce,sroa,inline,loop,pure,memo]
                                       Turn the SIR optimizer off, or run only some passes
     siq run [file.sq] [-- args...]    Run `main` on the interpreter
     siq test [--json] [file.sq...]    Run the tests of each file

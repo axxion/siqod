@@ -13,7 +13,7 @@ use crate::interp::{Interp, Val};
 use crate::sir::{Const, FuncId, Inst, Program, ValueDef};
 use crate::tyctx::TyCtx;
 
-fn constant(v: &Val) -> Option<Const> {
+pub fn constant(v: &Val) -> Option<Const> {
     Some(match v {
         Val::Int(i) => Const::Int(*i),
         Val::Float(x) => Const::Float(*x),

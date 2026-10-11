@@ -12,6 +12,12 @@
 // - DCE: unused pure instructions and block parameters
 // - LOOP: instructions of a loop that cannot trap and do not change in it move in front of it, and
 //   `xs[i]` in `for i in 0..xs.len()` loses its bounds check
+// - PURE: a call with constant arguments and a number, boolean, character or text result is evaluated
+//   at compile time (no effects, a small step budget, never a trap)
+// - MEMO: a pure function of up to three `Int` parameters that returns an `Int` and calls itself at two
+//   places or more remembers its results in a table of the data area
+use pkg.ctfe
+use pkg.interp
 use pkg.sir
 use pkg.tyctx
 use pkg.types
@@ -23,7 +29,9 @@ pub const DCE=16
 pub const INLINE=32
 pub const SROA=64
 pub const LOOP=128
-pub const ALL=255
+pub const PURE=256
+pub const MEMO=512
+pub const ALL=1023
 const ROUNDS=16
 // Constants are folded only when they are this small, so the arithmetic cannot overflow 64 bits.
 const LIM=2147483648
@@ -48,11 +56,15 @@ mask=mask|SROA
 mask=mask|INLINE
 }else if name=="loop"{
 mask=mask|LOOP
+}else if name=="pure"{
+mask=mask|PURE
+}else if name=="memo"{
+mask=mask|MEMO
 }else if name=="all"{
 mask=mask|ALL
 }else if name=="none"or name==""{
 }else{
-return err("unknown optimization pass `{name}`; expected fold, params, branch, cfg, dce, sroa, inline, loop, all or none")
+return err("unknown optimization pass `{name}`; expected fold, params, branch, cfg, dce, sroa, inline, loop, pure, memo, all or none")
 }
 }
 ok(mask)
@@ -79,6 +91,9 @@ pub fn run(funcs:List[sir.Func],cx:tyctx.Cx,passes:Int,roots:List[Int])->List[si
 if passes==0{
 return funcs
 }
+// Steps all the compile-time calls of the program may take together.
+var budget=PURE_TOTAL
+var cur=funcs
 if passes&INLINE==0{
 var out:List[sir.Func]=[]
 for f0 in funcs{
@@ -86,19 +101,415 @@ var f=f0
 optimize(mut f,cx,passes)
 out.push(f)
 }
-return out
-}
+cur=out
+}else{
 // Callees before callers: a function is optimized before it is copied anywhere.
 var info=call_info(funcs,roots)
-var cur=funcs
 for fi in info.order{
 var f=cur[fi]
 inline_into(mut f,fi,cur,info)
 optimize(mut f,cx,passes)
-record(mut info,fi,f)
 cur.set(fi,f)
+if passes&PURE!=0{
+budget=fold_rounds(mut cur,cx,fi,passes,budget)
+}
+record(mut info,fi,cur[fi])
+}
+}
+if passes&MEMO!=0{
+cur=memoize(cur,cx,passes,roots)
+}
+// The calls the interpreter could not finish are tried again once the caches are in (and, without
+// inlining, for the first time).
+if passes&PURE!=0 and(passes&MEMO!=0 or passes&INLINE==0){
+for fi in 0..cur.len(){
+budget=fold_rounds(mut cur,cx,fi,passes,budget)
+}
 }
 cur
+}
+// `fold_pure_calls` on function `fi` until nothing is left to fold: the value of a call may be the
+// argument of the next. Returns the steps left.
+fn fold_rounds(mut funcs:List[sir.Func],cx:tyctx.Cx,fi:Int,passes:Int,budget:Int)->Int{
+var left=budget
+for _r in 0..PURE_ROUNDS{
+let r=fold_pure_calls(funcs,cx,fi,left)
+left=r.1
+match r.0{
+some(nf)=>{
+var g=nf
+optimize(mut g,cx,passes)
+funcs.set(fi,g)
+}
+none=>break
+}
+}
+left
+}
+// Steps one compile-time call may take, and all of them in a program.
+const PURE_FUEL=100000
+const PURE_TOTAL=4000000
+// Rounds of compile-time evaluation per function at most, and the depth of calls it may go.
+const PURE_ROUNDS=4
+const PURE_DEPTH=100
+// Longest text a compile-time call may leave in the program.
+const PURE_TEXT=256
+fn const_rv(c:sir.Const)->interp.Rv{
+match c{
+KInt(i)=>interp.Rv.RInt(i)
+KFloat(x)=>interp.Rv.RFloat(x)
+KBool(b)=>interp.Rv.RBool(b)
+KChar(ch)=>interp.Rv.RChar(ch)
+KStr(s)=>interp.Rv.RStr(s)
+KUnit=>interp.Rv.RUnit
+}
+}
+// Replace the calls in function `fi` whose arguments are constants and whose result is a number,
+// boolean, character or text by their value, computed by the interpreter without effects. A call that
+// traps, runs out of steps or does anything but compute is left alone. Returns the new function (when
+// something changed) and the steps left.
+fn fold_pure_calls(funcs:List[sir.Func],cx:tyctx.Cx,fi:Int,budget:Int)->(Opt[sir.Func],Int){
+if budget==0{
+return(none,budget)
+}
+let f=funcs[fi]
+var sites:List[(Int,Int,List[sir.Const])]=[]
+for blk in f.blocks{
+for v in blk.insts{
+match f.values[v].def{
+DInst(ICall(g,args))=>{
+var wanted=false
+match f.values[v].ty{
+TInt(it)=>wanted=it!=types.IntTy.U64
+TBool=>wanted=true
+TChar=>wanted=true
+TStr=>wanted=true
+_=>{}
+}
+if wanted{
+var consts:List[sir.Const]=[]
+var all=true
+for a in args{
+match f.values[a].def{
+DInst(IConst(c))=>{
+if f.values[a].ty==types.Ty.TInt(types.IntTy.U64){
+all=false
+}
+consts.push(c)
+}
+_=>all=false
+}
+}
+if all{
+sites.push((v,g,consts))
+}
+}
+}
+_=>{}
+}
+}
+}
+if sites.is_empty(){
+return(none,budget)
+}
+var results:List[(Int,sir.Const)]=[]
+var left=budget
+var it=interp.new_interp(funcs,cx)
+it.max_depth=PURE_DEPTH
+for s in sites{
+if left==0{
+break
+}
+it.fuel=if PURE_FUEL<left{PURE_FUEL}else{left}
+let before=it.fuel
+var av:List[interp.Rv]=[]
+for c in s.2{
+av.push(const_rv(c))
+}
+let r=it.call(s.1,own av)
+left-=before-it.fuel
+match r{
+ok(val)=>{
+match ctfe.constant(val){
+some(k)=>{
+var long=false
+match k{
+KStr(t)=>long=t.byte_len()>PURE_TEXT
+_=>{}
+}
+if not long{
+results.push((s.0,k))
+}
+}
+none=>{}
+}
+}
+err(_)=>{}
+}
+}
+if results.is_empty(){
+return(none,left)
+}
+var g=f
+for r in results{
+g.values.set(r.0,sir.ValueData{ty:f.values[r.0].ty,def:sir.ValueDef.DInst(sir.Inst.IConst(r.1))})
+}
+(some(g),left)
+}
+// Entries of a memo table (a power of two).
+const MEMO_ENTRIES=16384
+// Library operations that have no effect besides their result (and a trap): what a function may use
+// to count as pure.
+fn memo_builtin(name:Str)->Bool{
+if name.ends_with(".to"){
+return true
+}
+for n in ["list","len","concat","eq","cmp","show","index","slice","panic","List.len","List.is_empty","List.push","List.insert","List.remove","List.set","List.with_capacity","List.sum","Str.len","Str.byte_len","Str.byte_at","Str.byte_slice","Str.join_all","Char.code","Char.from_code_unchecked","Float.bits","F32.bits","Float.from_bits","math.sqrt"]{
+if n==name{
+return true
+}
+}
+false
+}
+// Which functions have no effect but their result: they use no foreign call, no assembly, no call of an
+// unknown closure and only the library operations above, and call only such functions.
+fn pure_functions(funcs:List[sir.Func])->List[Bool]{
+let n=funcs.len()
+var pure:List[Bool]=[]
+var calls:List[List[Int]]=[]
+for _i in 0..n{
+pure.push(true)
+calls.push([])
+}
+for i in 0..n{
+let f=funcs[i]
+for blk in f.blocks{
+for v in blk.insts{
+match f.values[v].def{
+DInst(IAsm(_))=>pure.set(i,false)
+DInst(ICallExtern(_,_))=>pure.set(i,false)
+DInst(ICallIndirect(_,_))=>pure.set(i,false)
+DInst(IBuiltin(name,_))=>{
+if not memo_builtin(name){
+pure.set(i,false)
+}
+}
+DInst(ICall(g,_))=>calls[i].push(g)
+_=>{}
+}
+}
+}
+}
+var changed=true
+while changed{
+changed=false
+for i in 0..n{
+if pure[i]{
+var bad=false
+for g in calls[i]{
+if not pure[g]{
+bad=true
+}
+}
+if bad{
+pure.set(i,false)
+changed=true
+}
+}
+}
+}
+pure
+}
+// Give the pure functions that call themselves twice or more, and take and return `Int`s, a cache.
+// The function keeps its body; a new entry block looks the arguments up in the table (a direct mapped
+// cache of `MEMO_ENTRIES` entries, each a flag, the arguments and the result, in the data area) and
+// returns at once on a hit, and every `return` stores its value first. A function that traps stores
+// nothing, so the trap happens every time. The stack is as deep as before: it is still one frame per call.
+// The table also counts calls and misses, and when the hits are fewer than an eighth of the calls (after a
+// few thousand) the cache is switched off and the function runs as it did.
+fn memoize(funcs:List[sir.Func],cx:tyctx.Cx,passes:Int,roots:List[Int])->List[sir.Func]{
+let int=types.Ty.TInt(types.IntTy.I64)
+let pure=pure_functions(funcs)
+var cur=funcs
+var tables=0
+for fi in 0..cur.len(){
+let f=cur[fi]
+let k=f.params.len()
+var all_int=true
+for t in f.params{
+if t!=int{
+all_int=false
+}
+}
+if not pure[fi]or roots.contains(fi)or k==0 or k>3 or f.ret!=int or not all_int or not f.mut_params.is_empty()or f.blocks.is_empty()or func_size(f)>600{
+continue
+}
+var selfcalls=0
+for blk in f.blocks{
+for v in blk.insts{
+match f.values[v].def{
+DInst(ICall(g,_))=>{
+if g==fi{
+selfcalls+=1
+}
+}
+_=>{}
+}
+}
+}
+var to_entry=false
+for blk in f.blocks{
+match blk.term{
+some(t)=>{
+if sir.term_successors(t).contains(0){
+to_entry=true
+}
+}
+none=>{}
+}
+}
+if selfcalls<2 or to_entry or tables>=8{
+continue
+}
+tables+=1
+var g=f
+add_memo(mut g,fi)
+optimize(mut g,cx,passes&(ALL-MEMO))
+cur.set(fi,g)
+}
+cur
+}
+fn memo_const(mut f:sir.Func,b:Int,n:Int)->Int{
+f.push(b,sir.Inst.IConst(sir.Const.KInt(n)),types.Ty.TInt(types.IntTy.I64))
+}
+fn memo_bin(mut f:sir.Func,b:Int,op:sir.SBin,x:Int,y:Int,t:types.Ty)->Int{
+f.push(b,sir.Inst.IBin(op,x,y),t)
+}
+// The word `i` of the entry at address `e`.
+fn memo_word(mut f:sir.Func,b:Int,e:Int,i:Int)->Int{
+let w=memo_const(mut f,b,8*i)
+memo_bin(mut f,b,sir.SBin.Add,e,w,types.Ty.TInt(types.IntTy.I64))
+}
+fn memo_load(mut f:sir.Func,b:Int,at:Int)->Int{
+f.push(b,sir.Inst.IBuiltin("memo.load",[at]),types.Ty.TInt(types.IntTy.I64))
+}
+fn memo_put(mut f:sir.Func,b:Int,at:Int,v:Int)->Int{
+f.push(b,sir.Inst.IBuiltin("memo.store",[at,v]),types.Ty.TUnit)
+}
+fn add_memo(mut f:sir.Func,id:Int){
+let int=types.Ty.TInt(types.IntTy.I64)
+let bool_t=types.Ty.TBool
+let k=f.params.len()
+let entry_bytes=8*(k+2)
+// After the entries: the number of calls, the number of misses and the flag that switches the cache off.
+let top=MEMO_ENTRIES*entry_bytes
+let table_bytes=top+24
+let ps=f.blocks[0].params
+// The old body moves to `miss`, which gets the address of the entry as a parameter (0 when the cache is
+// off); the entry block keeps the parameters and gets the lookup.
+let miss=f.new_block()
+let ep=f.add_param(miss,int)
+f.blocks[miss].insts=f.blocks[0].insts
+f.blocks[0].insts=[]
+f.blocks[miss].term=f.blocks[0].term
+f.blocks[0].term=none
+// Every return stores its value on the way out, unless the cache is off.
+let store=f.new_block()
+let r=f.add_param(store,int)
+let sp=f.add_param(store,int)
+for b in 0..f.blocks.len(){
+if b==store{
+continue
+}
+match f.blocks[b].term{
+some(TReturn(v))=>f.blocks[b].term=some(sir.Term.TJump(store,[v,ep]))
+_=>{}
+}
+}
+let table=f.push(0,sir.Inst.IBuiltin("memo.table.{id}.{table_bytes}",[]),int)
+let off_at=memo_const(mut f,0,top+16)
+let off_a=memo_bin(mut f,0,sir.SBin.Add,table,off_at,int)
+let off=memo_load(mut f,0,off_a)
+let zero=memo_const(mut f,0,0)
+let is_off=memo_bin(mut f,0,sir.SBin.Ne,off,zero,bool_t)
+let lookup=f.new_block()
+f.blocks[0].term=some(sir.Term.TBranch(is_off,miss,[zero],lookup,[]))
+// One more call; the hash of the arguments picks the entry.
+let cnt_at=memo_const(mut f,lookup,top)
+let cnt_a=memo_bin(mut f,lookup,sir.SBin.Add,table,cnt_at,int)
+let cnt=memo_load(mut f,lookup,cnt_a)
+let one=memo_const(mut f,lookup,1)
+let cnt1=memo_bin(mut f,lookup,sir.SBin.Add,cnt,one,int)
+let _c=memo_put(mut f,lookup,cnt_a,cnt1)
+let mask32=memo_const(mut f,lookup,4294967295)
+let mult=memo_const(mut f,lookup,1540483477)
+let sh=memo_const(mut f,lookup,29)
+var h=memo_const(mut f,lookup,0)
+for a in ps{
+let x=memo_bin(mut f,lookup,sir.SBin.Xor,a,h,int)
+let lo=memo_bin(mut f,lookup,sir.SBin.And,x,mask32,int)
+let y=memo_bin(mut f,lookup,sir.SBin.Mul,lo,mult,int)
+let z=memo_bin(mut f,lookup,sir.SBin.Shr,y,sh,int)
+h=memo_bin(mut f,lookup,sir.SBin.Xor,y,z,int)
+}
+let mask=memo_const(mut f,lookup,MEMO_ENTRIES-1)
+let idx=memo_bin(mut f,lookup,sir.SBin.And,h,mask,int)
+let size=memo_const(mut f,lookup,entry_bytes)
+let off1=memo_bin(mut f,lookup,sir.SBin.Mul,idx,size,int)
+let e=memo_bin(mut f,lookup,sir.SBin.Add,table,off1,int)
+let flag=memo_load(mut f,lookup,e)
+var valid=memo_bin(mut f,lookup,sir.SBin.Ne,flag,zero,bool_t)
+// Compare the arguments one by one; any difference is a miss.
+let missed=f.new_block()
+var at=lookup
+for i in 0..ps.len(){
+let a=ps[i]
+let next=f.new_block()
+f.blocks[at].term=some(sir.Term.TBranch(valid,next,[],missed,[]))
+at=next
+let w=memo_word(mut f,at,e,1+i)
+let key=memo_load(mut f,at,w)
+valid=memo_bin(mut f,at,sir.SBin.Eq,key,a,bool_t)
+}
+let hit=f.new_block()
+f.blocks[at].term=some(sir.Term.TBranch(valid,hit,[],missed,[]))
+let w=memo_word(mut f,hit,e,k+1)
+let v=memo_load(mut f,hit,w)
+f.blocks[hit].term=some(sir.Term.TReturn(v))
+// A miss is counted. When the misses are more than seven eighths of the calls by a margin, the cache does
+// not pay for itself and is switched off.
+let miss_at=memo_const(mut f,missed,top+8)
+let miss_a=memo_bin(mut f,missed,sir.SBin.Add,table,miss_at,int)
+let m=memo_load(mut f,missed,miss_a)
+let m1=memo_bin(mut f,missed,sir.SBin.Add,m,one,int)
+let _m=memo_put(mut f,missed,miss_a,m1)
+let eight=memo_const(mut f,missed,8)
+let seven=memo_const(mut f,missed,7)
+let lim=memo_const(mut f,missed,32768)
+let lhs=memo_bin(mut f,missed,sir.SBin.Mul,m1,eight,int)
+let rhs=memo_bin(mut f,missed,sir.SBin.Mul,cnt1,seven,int)
+let diff=memo_bin(mut f,missed,sir.SBin.Sub,lhs,rhs,int)
+let cond=memo_bin(mut f,missed,sir.SBin.Gt,diff,lim,bool_t)
+let switch_off=f.new_block()
+f.blocks[missed].term=some(sir.Term.TBranch(cond,switch_off,[],miss,[e]))
+let _o=memo_put(mut f,switch_off,off_a,one)
+f.blocks[switch_off].term=some(sir.Term.TJump(miss,[e]))
+// The values the old body returns are stored where the arguments hashed to.
+let off2=memo_load(mut f,store,off_a)
+let is_off2=memo_bin(mut f,store,sir.SBin.Ne,off2,zero,bool_t)
+let leave=f.new_block()
+let save=f.new_block()
+f.blocks[store].term=some(sir.Term.TBranch(is_off2,leave,[],save,[]))
+f.blocks[leave].term=some(sir.Term.TReturn(r))
+for i in 0..ps.len(){
+let w2=memo_word(mut f,save,sp,1+i)
+let _s=memo_put(mut f,save,w2,ps[i])
+}
+let w3=memo_word(mut f,save,sp,k+1)
+let _s2=memo_put(mut f,save,w3,r)
+let flag_one=memo_const(mut f,save,1)
+let _s3=memo_put(mut f,save,sp,flag_one)
+f.blocks[save].term=some(sir.Term.TReturn(r))
 }
 pub fn optimize(mut f:sir.Func,cx:tyctx.Cx,passes:Int){
 if passes==0{

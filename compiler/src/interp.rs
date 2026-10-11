@@ -30,6 +30,20 @@ pub enum Val {
     Range(i128, i128),
 }
 
+impl Val {
+    /// The value of a constant.
+    pub fn from_const(c: &Const) -> Val {
+        match c {
+            Const::Int(i) => Val::Int(*i),
+            Const::Float(x) => Val::Float(*x),
+            Const::Bool(b) => Val::Bool(*b),
+            Const::Char(c) => Val::Char(*c),
+            Const::Str(s) => Val::Str(Rc::from(s.as_str())),
+            Const::Unit => Val::Unit,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Trap {
     pub msg: String,
@@ -47,6 +61,8 @@ pub struct Interp<'p> {
     prog: &'p Program,
     cx: &'p TyCtx,
     depth: u32,
+    /// Calls deep the interpreter goes before it stops with a trap.
+    pub max_depth: u32,
     /// Remaining instruction budget (guards `comptime` against runaway loops).
     pub fuel: u64,
     /// Output of `io.print`; written to stdout when `echo` is set.
@@ -58,6 +74,8 @@ pub struct Interp<'p> {
     pub args: Vec<String>,
     /// Set while running `comptime` code: effects trap.
     pub pure: bool,
+    /// The words of the memo tables of `opt` (`memo.load`, `memo.store`), by address; absent is zero.
+    memo: HashMap<i128, i128>,
     /// Memory reached through `Ptr`.
     mem: Memory,
     /// Tasks (`std.task`), created on first use; `task` is the one running this interpreter.
@@ -224,11 +242,11 @@ const MAX_DEPTH: u32 = 10_000;
 
 impl<'p> Interp<'p> {
     pub fn new(prog: &'p Program, cx: &'p TyCtx) -> Self {
-        Interp { prog, cx, depth: 0, fuel: u64::MAX, out: Rc::new(RefCell::new(String::new())), echo: false, rc: None, args: vec![], pure: false, mem: Memory::default(), sched: None, task: 0, kills: HashMap::new(), taken: vec![] }
+        Interp { prog, cx, depth: 0, max_depth: MAX_DEPTH, fuel: u64::MAX, out: Rc::new(RefCell::new(String::new())), echo: false, rc: None, args: vec![], pure: false, memo: HashMap::new(), mem: Memory::default(), sched: None, task: 0, kills: HashMap::new(), taken: vec![] }
     }
 
     pub fn call(&mut self, fid: FuncId, args: Vec<Val>) -> R<Val> {
-        if self.depth >= MAX_DEPTH {
+        if self.depth >= self.max_depth {
             return trap("stack overflow: recursion too deep");
         }
         self.depth += 1;
@@ -792,6 +810,15 @@ impl<'p> Interp<'p> {
             "Clone.clone" => a.swap_remove(0),
             "Default.default" => self.default_of(ret)?,
             "Hash.hash" => Val::Int(hash(&a[0]) as i128),
+            // The tables `opt` gives pure recursive functions: the address of a table is made from its number.
+            n if n.starts_with("memo.table.") => Val::Int((n.split('.').nth(2).and_then(|x| x.parse::<i128>().ok()).unwrap_or(0) + 1) << 32),
+            "memo.load" => Val::Int(*self.memo.get(&int(&a[0])?).unwrap_or(&0)),
+            "memo.store" => {
+                let at = int(&a[0])?;
+                let v = int(&a[1])?;
+                self.memo.insert(at, v);
+                Val::Unit
+            }
             "panic" => {
                 let msg = match &a[0] {
                     Val::Str(s) => s.to_string(),

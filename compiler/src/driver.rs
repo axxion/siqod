@@ -112,7 +112,8 @@ pub fn built_text_opt(text: &str, passes: u32) -> Option<Result<String, Vec<Stri
 /// check: `F name` and the hex of the function's bytes per function, then `T offset message` per trap
 /// site. Functions the native backend cannot compile are listed as `U message` instead.
 pub fn code_text(text: &str) -> Option<String> {
-    code_text_opt(text, crate::opt::ALL)
+    // Without the runtime there is no data area for the caches of `memo`.
+    code_text_opt(text, crate::opt::ALL & !crate::opt::MEMO)
 }
 
 /// `code_text` with the optimizer passes `passes`.

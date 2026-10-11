@@ -17,13 +17,19 @@
 //! - `INLINE`: small, single-use and `@inline` functions are copied into their callers (callees
 //!   first, so each is optimized before it is copied),
 //! - `LOOP`: instructions of a loop that cannot trap and do not change in it move in front of it, and
-//!   `xs[i]` in `for i in 0..xs.len()` loses its bounds check.
+//!   `xs[i]` in `for i in 0..xs.len()` loses its bounds check,
+//! - `PURE`: a call whose arguments are all constants and whose result is a number, boolean,
+//!   character or text is evaluated at compile time by the interpreter (no effects, a small step
+//!   budget, never a trap) and replaced by the value,
+//! - `MEMO`: a pure function of up to three `Int` parameters that returns an `Int` and calls itself
+//!   at two places or more remembers its results in a table of the program's data area (a direct
+//!   mapped cache keyed by the arguments), so that `fib(40)` computes 41 values.
 //!
 //! `selfhost/src/opt.sq` is the same algorithm, step by step: the two must produce the same SIR.
 
-use crate::sir::{BinOp, BlockId, Const, Func, Inst, Program, Term, UnOp, Value, ValueDef, ValueData};
+use crate::sir::{BinOp, BlockId, Const, Func, FuncId, Inst, Program, Term, UnOp, Value, ValueDef, ValueData};
 use crate::tyctx::TyCtx;
-use crate::types::{IntTy, Ty};
+use crate::types::{IntTy, Ty, TyId};
 
 pub const FOLD: u32 = 1;
 pub const PARAMS: u32 = 2;
@@ -33,7 +39,9 @@ pub const DCE: u32 = 16;
 pub const INLINE: u32 = 32;
 pub const SROA: u32 = 64;
 pub const LOOP: u32 = 128;
-pub const ALL: u32 = 255;
+pub const PURE: u32 = 256;
+pub const MEMO: u32 = 512;
+pub const ALL: u32 = 1023;
 
 /// Rounds of the pass pipeline at most.
 const ROUNDS: usize = 16;
@@ -53,9 +61,11 @@ pub fn parse_passes(list: &str) -> Result<u32, String> {
             "sroa" => SROA,
             "inline" => INLINE,
             "loop" => LOOP,
+            "pure" => PURE,
+            "memo" => MEMO,
             "all" => ALL,
             "none" | "" => 0,
-            other => return Err(format!("unknown optimization pass `{other}`; expected fold, params, branch, cfg, dce, sroa, inline, loop, all or none")),
+            other => return Err(format!("unknown optimization pass `{other}`; expected fold, params, branch, cfg, dce, sroa, inline, loop, pure, memo, all or none")),
         };
     }
     Ok(mask)
@@ -65,23 +75,319 @@ pub fn run(prog: &mut Program, cx: &TyCtx, passes: u32) {
     if passes == 0 {
         return;
     }
+    // Steps all the compile-time calls of the program may take together.
+    let mut budget = PURE_TOTAL;
     if passes & INLINE == 0 {
         for f in &mut prog.funcs {
             optimize(f, cx, passes);
         }
-        return;
+    } else {
+        // Callees before callers: a function is optimized before it is copied anywhere.
+        let mut info = CallInfo::new(prog);
+        for fi in info.order.clone() {
+            let ret = prog.funcs[fi].ret;
+            let mut f = std::mem::replace(&mut prog.funcs[fi], Func::new(String::new(), vec![], ret, vec![]));
+            inline_into(&mut f, fi, &prog.funcs, &info);
+            check(&f, "inline");
+            optimize(&mut f, cx, passes);
+            prog.funcs[fi] = f;
+            if passes & PURE != 0 {
+                fold_rounds(prog, cx, fi, passes, &mut budget);
+            }
+            info.record(fi, &prog.funcs[fi]);
+        }
     }
-    // Callees before callers: a function is optimized before it is copied anywhere.
-    let mut info = CallInfo::new(prog);
-    for fi in info.order.clone() {
-        let ret = prog.funcs[fi].ret;
-        let mut f = std::mem::replace(&mut prog.funcs[fi], Func::new(String::new(), vec![], ret, vec![]));
-        inline_into(&mut f, fi, &prog.funcs, &info);
-        check(&f, "inline");
-        optimize(&mut f, cx, passes);
-        info.record(fi, &f);
+    if passes & MEMO != 0 {
+        memoize(prog, cx, passes);
+    }
+    // The calls the interpreter could not finish are tried again once the caches are in (and, without
+    // inlining, for the first time).
+    if passes & PURE != 0 && (passes & MEMO != 0 || passes & INLINE == 0) {
+        for fi in 0..prog.funcs.len() {
+            fold_rounds(prog, cx, fi, passes, &mut budget);
+        }
+    }
+}
+
+/// `fold_pure_calls` on function `fi` until nothing is left to fold: the value of a call may be the
+/// argument of the next.
+fn fold_rounds(prog: &mut Program, cx: &TyCtx, fi: usize, passes: u32, budget: &mut u64) {
+    for _ in 0..PURE_ROUNDS {
+        if !fold_pure_calls(prog, cx, fi, budget) {
+            break;
+        }
+        optimize(&mut prog.funcs[fi], cx, passes);
+    }
+}
+
+/// Entries of a memo table (a power of two).
+const MEMO_ENTRIES: i128 = 1 << 14;
+/// Library operations that have no effect besides their result (and a trap): what a function may use
+/// to count as pure.
+const MEMO_BUILTINS: &[&str] = &[
+    "list", "len", "concat", "eq", "cmp", "show", "index", "slice", "panic", "List.len", "List.is_empty", "List.push", "List.insert", "List.remove",
+    "List.set", "List.with_capacity", "List.sum", "Str.len", "Str.byte_len", "Str.byte_at", "Str.byte_slice", "Str.join_all", "Char.code",
+    "Char.from_code_unchecked", "Float.bits", "F32.bits", "Float.from_bits", "math.sqrt",
+];
+
+/// Which functions have no effect but their result: they use no foreign call, no assembly, no call of an
+/// unknown closure and only the library operations above, and call only such functions.
+fn pure_functions(prog: &Program) -> Vec<bool> {
+    let n = prog.funcs.len();
+    let mut pure = vec![true; n];
+    let mut calls: Vec<Vec<usize>> = vec![vec![]; n];
+    for (i, f) in prog.funcs.iter().enumerate() {
+        for blk in &f.blocks {
+            for &v in &blk.insts {
+                match &f.values[v.0 as usize].def {
+                    ValueDef::Inst(Inst::Asm(_) | Inst::CallExtern(..) | Inst::CallIndirect(..)) => pure[i] = false,
+                    ValueDef::Inst(Inst::Builtin(name, _)) if !(MEMO_BUILTINS.contains(&name.as_str()) || name.ends_with(".to")) => pure[i] = false,
+                    ValueDef::Inst(Inst::Call(g, _)) => calls[i].push(g.0 as usize),
+                    _ => {}
+                }
+            }
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for i in 0..n {
+            if pure[i] && calls[i].iter().any(|&g| !pure[g]) {
+                pure[i] = false;
+                changed = true;
+            }
+        }
+    }
+    pure
+}
+
+/// Give the pure functions that call themselves twice or more, and take and return `Int`s, a cache.
+/// The function keeps its body; a new entry block looks the arguments up in the table (a direct mapped
+/// cache of `MEMO_ENTRIES` entries, each a flag, the arguments and the result, in the data area) and
+/// returns at once on a hit, and every `return` stores its value first. A function that traps stores
+/// nothing, so the trap happens every time. The stack is as deep as before: it is still one frame per call.
+/// The table also counts calls and misses, and when the hits are fewer than an eighth of the calls (after a
+/// few thousand) the cache is switched off and the function runs as it did.
+fn memoize(prog: &mut Program, cx: &TyCtx, passes: u32) {
+    let int = cx.common.int;
+    let pure = pure_functions(prog);
+    let roots: Vec<usize> = prog
+        .main
+        .iter()
+        .map(|m| m.0 as usize)
+        .chain(prog.tests.iter().map(|t| t.1.0 as usize))
+        .chain(prog.props.iter().map(|t| t.1.0 as usize))
+        .chain(prog.comptime.iter().map(|t| t.0.0 as usize))
+        .collect();
+    let mut tables = 0;
+    for fi in 0..prog.funcs.len() {
+        let f = &prog.funcs[fi];
+        let k = f.params.len();
+        if !pure[fi] || roots.contains(&fi) || k == 0 || k > 3 || f.ret != int || !f.params.iter().all(|&t| t == int) || !f.mut_params.is_empty() || f.blocks.is_empty() || size(f) > 600 {
+            continue;
+        }
+        let selfcalls = f.blocks.iter().flat_map(|b| b.insts.iter()).filter(|v| matches!(&f.values[v.0 as usize].def, ValueDef::Inst(Inst::Call(g, _)) if g.0 as usize == fi)).count();
+        let to_entry = f.blocks.iter().any(|b| b.term.as_ref().is_some_and(|t| t.successors().contains(&BlockId(0))));
+        if selfcalls < 2 || to_entry || tables >= 8 {
+            continue;
+        }
+        tables += 1;
+        let mut f = std::mem::replace(&mut prog.funcs[fi], Func::new(String::new(), vec![], int, vec![]));
+        add_memo(&mut f, fi, cx);
+        check(&f, "memo");
+        optimize(&mut f, cx, passes & !MEMO);
         prog.funcs[fi] = f;
     }
+}
+
+fn add_memo(f: &mut Func, id: usize, cx: &TyCtx) {
+    let int = cx.common.int;
+    let bool_t = cx.common.bool;
+    let unit = cx.common.unit;
+    let k = f.params.len();
+    let entry_bytes = 8 * (k as i128 + 2);
+    // After the entries: the number of calls, the number of misses and the flag that switches the cache off.
+    let top = MEMO_ENTRIES * entry_bytes;
+    let table_bytes = top + 24;
+    let params = f.blocks[0].params.clone();
+    // The old body moves to `miss`, which gets the address of the entry as a parameter (0 when the cache is
+    // off); the entry block keeps the parameters and gets the lookup.
+    let miss = f.new_block();
+    let ep = f.add_param(miss, int);
+    let insts = std::mem::take(&mut f.blocks[0].insts);
+    f.blocks[miss.0 as usize].insts = insts;
+    f.blocks[miss.0 as usize].term = f.blocks[0].term.take();
+    // Every return stores its value on the way out, unless the cache is off.
+    let store = f.new_block();
+    let r = f.add_param(store, int);
+    let sp = f.add_param(store, int);
+    for b in 0..f.blocks.len() {
+        if b == store.0 as usize {
+            continue;
+        }
+        if let Some(Term::Return(v)) = f.blocks[b].term.clone() {
+            f.blocks[b].term = Some(Term::Jump(store, vec![v, ep]));
+        }
+    }
+    let c = |f: &mut Func, b: BlockId, n: i128| f.push(b, Inst::Const(Const::Int(n)), int);
+    let bin = |f: &mut Func, b: BlockId, op: BinOp, x: Value, y: Value, t: TyId| f.push(b, Inst::Bin(op, x, y), t);
+    let load = |f: &mut Func, b: BlockId, at: Value| f.push(b, Inst::Builtin("memo.load".into(), vec![at]), int);
+    let put = |f: &mut Func, b: BlockId, at: Value, v: Value| f.push(b, Inst::Builtin("memo.store".into(), vec![at, v]), unit);
+    let e0 = BlockId(0);
+    let table = f.push(e0, Inst::Builtin(format!("memo.table.{id}.{table_bytes}"), vec![]), int);
+    let off_at = c(f, e0, top + 16);
+    let off_a = bin(f, e0, BinOp::Add, table, off_at, int);
+    let off = load(f, e0, off_a);
+    let zero = c(f, e0, 0);
+    let is_off = bin(f, e0, BinOp::Ne, off, zero, bool_t);
+    let lookup = f.new_block();
+    f.blocks[0].term = Some(Term::Branch(is_off, miss, vec![zero], lookup, vec![]));
+    // One more call; the hash of the arguments picks the entry.
+    let cnt_at = c(f, lookup, top);
+    let cnt_a = bin(f, lookup, BinOp::Add, table, cnt_at, int);
+    let cnt = load(f, lookup, cnt_a);
+    let one = c(f, lookup, 1);
+    let cnt1 = bin(f, lookup, BinOp::Add, cnt, one, int);
+    put(f, lookup, cnt_a, cnt1);
+    let mask32 = c(f, lookup, 0xFFFF_FFFF);
+    let mult = c(f, lookup, 1540483477);
+    let sh = c(f, lookup, 29);
+    let mut h = c(f, lookup, 0);
+    for &a in &params {
+        let x = bin(f, lookup, BinOp::Xor, a, h, int);
+        let lo = bin(f, lookup, BinOp::And, x, mask32, int);
+        let y = bin(f, lookup, BinOp::Mul, lo, mult, int);
+        let z = bin(f, lookup, BinOp::Shr, y, sh, int);
+        h = bin(f, lookup, BinOp::Xor, y, z, int);
+    }
+    let mask = c(f, lookup, MEMO_ENTRIES - 1);
+    let idx = bin(f, lookup, BinOp::And, h, mask, int);
+    let size = c(f, lookup, entry_bytes);
+    let off = bin(f, lookup, BinOp::Mul, idx, size, int);
+    let e = bin(f, lookup, BinOp::Add, table, off, int);
+    let word = |f: &mut Func, b: BlockId, base: Value, i: usize| -> Value {
+        let w = c(f, b, 8 * i as i128);
+        bin(f, b, BinOp::Add, base, w, int)
+    };
+    let flag = load(f, lookup, e);
+    let mut valid = bin(f, lookup, BinOp::Ne, flag, zero, bool_t);
+    // Compare the arguments one by one; any difference is a miss.
+    let missed = f.new_block();
+    let mut at = lookup;
+    for (i, &a) in params.iter().enumerate() {
+        let next = f.new_block();
+        f.blocks[at.0 as usize].term = Some(Term::Branch(valid, next, vec![], missed, vec![]));
+        at = next;
+        let w = word(f, at, e, 1 + i);
+        let key = load(f, at, w);
+        valid = bin(f, at, BinOp::Eq, key, a, bool_t);
+    }
+    let hit = f.new_block();
+    f.blocks[at.0 as usize].term = Some(Term::Branch(valid, hit, vec![], missed, vec![]));
+    let w = word(f, hit, e, k + 1);
+    let v = load(f, hit, w);
+    f.blocks[hit.0 as usize].term = Some(Term::Return(v));
+    // A miss is counted. When the misses are more than seven eighths of the calls by a margin, the cache does
+    // not pay for itself and is switched off.
+    let miss_at = c(f, missed, top + 8);
+    let miss_a = bin(f, missed, BinOp::Add, table, miss_at, int);
+    let m = load(f, missed, miss_a);
+    let m1 = bin(f, missed, BinOp::Add, m, one, int);
+    put(f, missed, miss_a, m1);
+    let eight = c(f, missed, 8);
+    let seven = c(f, missed, 7);
+    let lim = c(f, missed, 32768);
+    let lhs = bin(f, missed, BinOp::Mul, m1, eight, int);
+    let rhs = bin(f, missed, BinOp::Mul, cnt1, seven, int);
+    let diff = bin(f, missed, BinOp::Sub, lhs, rhs, int);
+    let cond = bin(f, missed, BinOp::Gt, diff, lim, bool_t);
+    let switch_off = f.new_block();
+    f.blocks[missed.0 as usize].term = Some(Term::Branch(cond, switch_off, vec![], miss, vec![e]));
+    put(f, switch_off, off_a, one);
+    f.blocks[switch_off.0 as usize].term = Some(Term::Jump(miss, vec![e]));
+    // The values the old body returns are stored where the arguments hashed to.
+    let off2 = load(f, store, off_a);
+    let is_off2 = bin(f, store, BinOp::Ne, off2, zero, bool_t);
+    let leave = f.new_block();
+    let save = f.new_block();
+    f.blocks[store.0 as usize].term = Some(Term::Branch(is_off2, leave, vec![], save, vec![]));
+    f.blocks[leave.0 as usize].term = Some(Term::Return(r));
+    for (i, &a) in params.iter().enumerate() {
+        let w = word(f, save, sp, 1 + i);
+        put(f, save, w, a);
+    }
+    let w = word(f, save, sp, k + 1);
+    put(f, save, w, r);
+    let flag_one = c(f, save, 1);
+    put(f, save, sp, flag_one);
+    f.blocks[save.0 as usize].term = Some(Term::Return(r));
+}
+
+/// Steps one compile-time call may take, and all of them in a program.
+const PURE_FUEL: u64 = 100_000;
+const PURE_TOTAL: u64 = 4_000_000;
+/// Rounds of compile-time evaluation per function at most, and the depth of calls it may go.
+const PURE_ROUNDS: usize = 4;
+const PURE_DEPTH: u32 = 100;
+/// Longest text a compile-time call may leave in the program.
+const PURE_TEXT: usize = 256;
+
+/// Replace the calls in function `fi` whose arguments are constants and whose result is a number,
+/// boolean, character or text by their value, computed by the interpreter without effects. A call
+/// that traps, runs out of steps or does anything but compute is left alone.
+fn fold_pure_calls(prog: &mut Program, cx: &TyCtx, fi: usize, budget: &mut u64) -> bool {
+    if *budget == 0 {
+        return false;
+    }
+    let f = &prog.funcs[fi];
+    let mut sites: Vec<(Value, FuncId, Vec<Const>)> = vec![];
+    for blk in &f.blocks {
+        for &v in &blk.insts {
+            let ValueDef::Inst(Inst::Call(g, args)) = &f.values[v.0 as usize].def else { continue };
+            if !matches!(cx.get(f.values[v.0 as usize].ty), Ty::Int(it) if *it != IntTy::U64) && !matches!(cx.get(f.values[v.0 as usize].ty), Ty::Bool | Ty::Char | Ty::Str) {
+                continue;
+            }
+            let consts: Option<Vec<Const>> = args
+                .iter()
+                .map(|a| match &f.values[a.0 as usize].def {
+                    ValueDef::Inst(Inst::Const(c)) if !matches!(cx.get(f.values[a.0 as usize].ty), Ty::Int(IntTy::U64)) => Some(c.clone()),
+                    _ => None,
+                })
+                .collect();
+            if let Some(cs) = consts {
+                sites.push((v, *g, cs));
+            }
+        }
+    }
+    if sites.is_empty() {
+        return false;
+    }
+    let mut results: Vec<(Value, Const)> = vec![];
+    {
+        let mut it = crate::interp::Interp::new(prog, cx);
+        it.pure = true;
+        it.max_depth = PURE_DEPTH;
+        for (v, g, cs) in sites {
+            if *budget == 0 {
+                break;
+            }
+            it.fuel = PURE_FUEL.min(*budget);
+            let before = it.fuel;
+            let r = it.call(g, cs.iter().map(crate::interp::Val::from_const).collect());
+            *budget -= before - it.fuel;
+            if let Ok(val) = r
+                && let Some(c) = crate::comptime::constant(&val)
+                && !matches!(&c, Const::Str(t) if t.len() > PURE_TEXT)
+            {
+                results.push((v, c));
+            }
+        }
+    }
+    let changed = !results.is_empty();
+    for (v, c) in results {
+        prog.funcs[fi].values[v.0 as usize].def = ValueDef::Inst(Inst::Const(c));
+    }
+    changed
 }
 
 pub fn optimize(f: &mut Func, cx: &TyCtx, passes: u32) {
