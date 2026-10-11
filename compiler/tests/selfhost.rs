@@ -353,3 +353,49 @@ fn type_inference_in_siqod_matches_the_checker_in_rust() {
     assert!(items > 100, "{items} items compared ({lines} lines, {rejected} rejected)");
     let _ = std::fs::remove_dir_all(&scratch);
 }
+
+#[test]
+fn inference_findings_in_siqod_match_rust_on_known_mistakes() {
+    let exe = build();
+    let std_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("std");
+    let cases = [
+        "enum E {\n    A\n    B\n    C\n}\nfn f(e: E) -> Int {\n    match e {\n        A => 1\n        B => 2\n    }\n}\n",
+        "enum E {\n    A\n    B\n    C\n}\nfn f(e: E) -> Int {\n    match e {\n        A => 1\n        _ => 2\n    }\n}\n",
+        "fn f(x: Int) -> Int {\n    match x {\n        1 => 1\n        1 => 2\n        _ => 3\n    }\n}\n",
+        "fn f(x: Int) -> Int {\n    match x {\n        1 => 1\n    }\n}\n",
+        "fn f(o: Opt[Int]) -> Int {\n    let some(x) = o\n    x\n}\n",
+        "fn f(b: Bool, c: Bool) -> Int {\n    match (b, c) {\n        (true, _) => 1\n        (false, true) => 2\n    }\n}\n",
+        "fn f(n: Int) -> Int requires n > 0 {\n    n\n}\nfn g() -> Int {\n    f(0)\n}\n",
+        "fn f(n: Int) -> Int requires 1 > 2 {\n    n\n}\n",
+        "struct P {\n    x: Int\n    invariant x > 0\n}\nfn g() -> P {\n    P { x: 0 }\n}\n",
+        "@derive(Eq)\nstruct P {\n    f: Float\n    g: |Int| -> Int\n}\n",
+        "fn f() -> Res[Int, Str] {\n    ok(1)\n}\nfn g() {\n    f()\n}\n",
+        "fn f(x: Int) -> Int {\n    let y: Str = x\n    1\n}\n",
+        "fn f(s: Str) -> Str {\n    s + s\n}\n",
+        "fn f(xs: List[Int]) -> Int {\n    xs.nope()\n}\n",
+    ];
+    let scratch = std::env::temp_dir().join(format!("siqod-kmcmp-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let mut compared = 0;
+    for (k, case) in cases.iter().enumerate() {
+        let input = scratch.join("input.sq");
+        std::fs::write(&input, case).unwrap();
+        let out = std::process::Command::new(&exe).arg("typeck").arg(&input).arg(&std_dir).output().unwrap();
+        assert!(out.status.success(), "case {k}: the Siqod checker crashed\n{}", String::from_utf8_lossy(&out.stderr));
+        let got = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+        let want = siqod::typeck::dump(case).unwrap_or_else(|| panic!("case {k} has syntax errors"));
+        let spans: Vec<(u32, u32)> = got
+            .lines()
+            .filter_map(|l| l.strip_prefix("S "))
+            .map(|l| {
+                let (a, b) = l.split_once(' ').unwrap();
+                (a.parse().unwrap(), b.parse().unwrap())
+            })
+            .collect();
+        let (w, g) = (within(&want, &spans), within(&got, &spans));
+        assert!(w == g, "case {k}: the inferences differ\n--- rust\n{}\n--- siqod\n{}", w.join("\n"), g.join("\n"));
+        compared += spans.len();
+    }
+    assert!(compared >= cases.len(), "only {compared} items compared");
+    let _ = std::fs::remove_dir_all(&scratch);
+}

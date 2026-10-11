@@ -1,0 +1,496 @@
+// Pattern exhaustiveness and reachability, as `compiler/src/exhaust.rs` (Maranget, "Warnings for
+// pattern matching"): a pattern vector is useful with respect to a matrix of earlier rows if some
+// value matches it and none of the rows. Only the yes/no answer is kept: the checker reports a
+// finding, not the missing pattern.
+use pkg.ast
+use pkg.types
+@derive(Eq)
+pub enum Ctor{
+// Enum variant by index.
+CVariant(Int)
+// The only constructor of a struct, tuple or `()`.
+CSingle
+CBool(Bool)
+CInt(Int)
+// Inclusive integer or char range.
+CRange(Int,Int)
+CStr(Str)
+CFloat(Int)
+}
+pub enum P{
+PWild
+PCtor(Ctor,List[P])
+POr(List[P])
+}
+fn covers(h:Ctor,c:Ctor)->Bool{
+match h{
+CRange(lo,hi)=>{
+match c{
+CInt(x)=>lo<=x and x<=hi
+CRange(c1,d1)=>lo<=c1 and d1<=hi
+_=>h==c
+}
+}
+CInt(x)=>{
+match c{
+CRange(c1,d1)=>c1==d1 and x==c1
+_=>h==c
+}
+}
+_=>h==c
+}
+}
+pub fn wilds(n:Int)->List[P]{
+var out:List[P]=[]
+for _i in 0..n{
+out.push(P.PWild)
+}
+out
+}
+fn tail(xs:List[P])->List[P]{
+var out:List[P]=[]
+for i in 1..xs.len(){
+out.push(xs[i])
+}
+out
+}
+fn tail_tys(xs:List[types.Ty])->List[types.Ty]{
+var out:List[types.Ty]=[]
+for i in 1..xs.len(){
+out.push(xs[i])
+}
+out
+}
+fn cons(head:P,rest:List[P])->List[P]{
+var out:List[P]=[head]
+for i in 1..rest.len(){
+out.push(rest[i])
+}
+out
+}
+fn append(a:List[P],b:List[P])->List[P]{
+var out=a
+for x in b{
+out.push(x)
+}
+out
+}
+fn int_of(e:ast.Expr)->Opt[Int]{
+match e.kind{
+IntLit(text)=>if text.byte_len()>18{none}else{some(text.int_or(0))}
+CharLit(c)=>some(c)
+Unary{op,expr}=>{
+match op{
+Neg=>{
+match int_of(expr){
+some(v)=>some(-v)
+none=>none
+}
+}
+_=>none
+}
+}
+_=>none
+}
+}
+fn lit_ctor(e:ast.Expr)->Opt[Ctor]{
+match e.kind{
+BoolLit(b)=>some(Ctor.CBool(b))
+StrLit(parts)=>{
+var s=""
+for p in parts{
+match p{
+PartText(t)=>s="{s}{t}"
+PartExpr(_)=>return none
+}
+}
+some(Ctor.CStr(s))
+}
+FloatLit(f)=>some(Ctor.CFloat(f.bits()))
+Unary{op,expr}=>{
+match op{
+Neg=>{
+match expr.kind{
+FloatLit(f)=>some(Ctor.CFloat((-f).bits()))
+_=>lit_int(e)
+}
+}
+_=>lit_int(e)
+}
+}
+_=>lit_int(e)
+}
+}
+fn lit_int(e:ast.Expr)->Opt[Ctor]{
+match int_of(e){
+some(v)=>some(Ctor.CInt(v))
+none=>none
+}
+}
+pub struct Matcher{
+pub adts:List[types.AdtDef]
+// Set when a pattern could not be interpreted (it had a type error); callers then
+// skip coverage findings to avoid follow-up noise.
+pub bad:Bool
+}
+fn subst_map(t:types.Ty,m:Map[Str,types.Ty])->types.Ty{
+if m.is_empty(){
+return t
+}
+match t{
+TParam(n)=>m.get(n).unwrap_or(t)
+TTuple(ts)=>types.Ty.TTuple(ts.map(|x|subst_map(x,m)))
+TAdt(a,args)=>types.Ty.TAdt(a,args.map(|x|subst_map(x,m)))
+TBuiltin(b,args)=>types.Ty.TBuiltin(b,args.map(|x|subst_map(x,m)))
+TFn(params,ret,effects)=>types.Ty.TFn(params.map(|x|subst_map(x,m)),subst_map(ret,m),effects)
+_=>t
+}
+}
+fn generic_map(def:types.AdtDef,args:List[types.Ty])->Map[Str,types.Ty]{
+var map:Map[Str,types.Ty]=Map.new()
+for i in 0..def.generics.len(){
+if i<args.len(){
+let _p=map.insert(def.generics[i],args[i])
+}
+}
+map
+}
+fn variant_of(def:types.AdtDef,name:Str)->Opt[Int]{
+match def.kind{
+EnumKind(vs)=>{
+for i in 0..vs.len(){
+if vs[i].name==name{
+return some(i)
+}
+}
+none
+}
+StructKind(_)=>none
+}
+}
+impl Matcher{
+// All constructors of a type, or `none` if there are infinitely many.
+fn all_ctors(self,ty:types.Ty)->Opt[List[Ctor]]{
+match ty{
+TAdt(id,_)=>{
+match self.adts[id].kind{
+EnumKind(vs)=>{
+var out:List[Ctor]=[]
+for i in 0..vs.len(){
+out.push(Ctor.CVariant(i))
+}
+some(out)
+}
+StructKind(_)=>some([Ctor.CSingle])
+}
+}
+TTuple(_)=>some([Ctor.CSingle])
+TUnit=>some([Ctor.CSingle])
+TBool=>some([Ctor.CBool(false),Ctor.CBool(true)])
+TNever=>some([])
+_=>none
+}
+}
+// Field types of constructor `c` of type `ty`.
+fn arg_tys(self,ty:types.Ty,c:Ctor)->List[types.Ty]{
+match ty{
+TAdt(id,args)=>{
+let def=self.adts[id]
+let map=generic_map(def,args)
+match c{
+CVariant(i)=>{
+match def.kind{
+EnumKind(vs)=>vs[i].fields.map(|f|subst_map(f.ty,map))
+StructKind(_)=>[]
+}
+}
+CSingle=>{
+match def.kind{
+StructKind(fs)=>fs.map(|f|subst_map(f.ty,map))
+EnumKind(_)=>[]
+}
+}
+_=>[]
+}
+}
+TTuple(ts)=>{
+match c{
+CSingle=>ts
+_=>[]
+}
+}
+_=>[]
+}
+}
+fn mark_bad(mut self)->P{
+self.bad=true
+P.PWild
+}
+// Lower a type-checked pattern. Anything that cannot be interpreted becomes `_`.
+pub fn lower(mut self,pat:ast.Pat,ty:types.Ty)->P{
+match pat.kind{
+Wild=>P.PWild
+Bind(_)=>P.PWild
+Error=>self.mark_bad()
+Lit(e)=>{
+match lit_ctor(e){
+some(c)=>P.PCtor(c,[])
+none=>P.PWild
+}
+}
+Range{lo,hi,inclusive}=>{
+match int_of(lo){
+some(a)=>{
+match int_of(hi){
+some(b)=>P.PCtor(Ctor.CRange(a,if inclusive{b}else{b-1}),[])
+none=>P.PWild
+}
+}
+none=>P.PWild
+}
+}
+Tuple(ps)=>{
+match ty{
+TTuple(ts)=>{
+if ts.len()!=ps.len(){
+return self.mark_bad()
+}
+var subs:List[P]=[]
+for i in 0..ps.len(){
+subs.push(self.lower(ps[i],ts[i]))
+}
+P.PCtor(Ctor.CSingle,subs)
+}
+_=>self.mark_bad()
+}
+}
+Path(path)=>self.lower_variant(path[path.len()-1].name,[],ty)
+Variant{path,args}=>self.lower_variant(path[path.len()-1].name,args,ty)
+Struct{path,fields,..}=>self.lower_struct(path[path.len()-1].name,fields,ty)
+Or(alts)=>{
+var out:List[P]=[]
+for a in alts{
+out.push(self.lower(a,ty))
+}
+P.POr(out)
+}
+}
+}
+fn lower_struct(mut self,name:Str,fields:List[(ast.Ident,Opt[ast.Pat])],ty:types.Ty)->P{
+var ctor=Ctor.CSingle
+var names:List[Str]=[]
+match ty{
+TAdt(id,_)=>{
+match self.adts[id].kind{
+StructKind(fs)=>names=fs.map(|f|f.name)
+EnumKind(vs)=>{
+match variant_of(self.adts[id],name){
+some(i)=>{
+ctor=Ctor.CVariant(i)
+names=vs[i].fields.map(|f|f.name)
+}
+none=>return self.mark_bad()
+}
+}
+}
+}
+_=>return self.mark_bad()
+}
+let tys=self.arg_tys(ty,ctor)
+var args:List[P]=[]
+let n=if names.len()<tys.len(){names.len()}else{tys.len()}
+for i in 0..n{
+var sub=P.PWild
+for f in fields{
+if f.0.name==names[i]{
+match f.1{
+some(s)=>sub=self.lower(s,tys[i])
+none=>{}
+}
+}
+}
+args.push(sub)
+}
+P.PCtor(ctor,args)
+}
+fn lower_variant(mut self,name:Str,args:List[ast.Pat],ty:types.Ty)->P{
+let id=match ty{
+TAdt(i,_)=>i
+_=>return self.mark_bad()
+}
+let vi=match variant_of(self.adts[id],name){
+some(i)=>i
+none=>return self.mark_bad()
+}
+var named=false
+var nfields=0
+match self.adts[id].kind{
+EnumKind(vs)=>{
+named=vs[vi].named
+nfields=vs[vi].fields.len()
+}
+StructKind(_)=>{}
+}
+let ctor=Ctor.CVariant(vi)
+let tys=self.arg_tys(ty,ctor)
+if not named and args.len()!=nfields{
+return self.mark_bad()
+}
+var subs:List[P]=[]
+if args.is_empty(){
+subs=wilds(tys.len())
+}else{
+let n=if args.len()<tys.len(){args.len()}else{tys.len()}
+for i in 0..n{
+subs.push(self.lower(args[i],tys[i]))
+}
+}
+P.PCtor(ctor,subs)
+}
+// ------------------------------------------------------------ usefulness
+fn useful_or(mut self,alts:List[P],rows:List[List[P]],v:List[P],tys:List[types.Ty])->Bool{
+for a in alts{
+if self.useful(rows,cons(a,v),tys){
+return true
+}
+}
+false
+}
+// Is `v` a pattern that matches a value no row of `rows` matches?
+pub fn useful(mut self,rows:List[List[P]],v:List[P],tys:List[types.Ty])->Bool{
+if v.is_empty(){
+return rows.is_empty()
+}
+match v[0]{
+POr(alts)=>self.useful_or(alts,rows,v,tys)
+PCtor(c,args)=>{
+let sub=self.arg_tys(tys[0],c)
+let arity=args.len()
+let m=specialize_rows(rows,c,arity)
+var ntys:List[types.Ty]=[]
+if sub.len()==arity{
+ntys=sub
+}else{
+for _i in 0..arity{
+ntys.push(types.Ty.TError)
+}
+}
+for t in tail_tys(tys){
+ntys.push(t)
+}
+self.useful(m,append(args,tail(v)),ntys)
+}
+PWild=>{
+let hs=heads(rows)
+match self.all_ctors(tys[0]){
+some(all)=>{
+var complete=true
+for c in all{
+if not hs.any(|h|covers(h,c)){
+complete=false
+}
+}
+if complete{
+for c in all{
+let sub=self.arg_tys(tys[0],c)
+let arity=sub.len()
+let m=specialize_rows(rows,c,arity)
+var ntys=sub
+for t in tail_tys(tys){
+ntys.push(t)
+}
+if self.useful(m,append(wilds(arity),tail(v)),ntys){
+return true
+}
+}
+return false
+}
+}
+none=>{}
+}
+self.useful(default_rows(rows),tail(v),tail_tys(tys))
+}
+}
+}
+// Does the matrix miss some value of the type?
+pub fn missing(mut self,rows:List[P],ty:types.Ty)->Bool{
+var m:List[List[P]]=[]
+for p in rows{
+m.push([p])
+}
+self.useful(m,[P.PWild],[ty])
+}
+}
+fn specialize_go(row:List[P],c:Ctor,arity:Int)->List[List[P]]{
+var out:List[List[P]]=[]
+match row[0]{
+PWild=>out.push(append(wilds(arity),tail(row)))
+PCtor(h,args)=>{
+if covers(h,c){
+let r=if args.len()==arity{args}else{wilds(arity)}
+out.push(append(r,tail(row)))
+}
+}
+POr(alts)=>{
+for a in alts{
+for r in specialize_go(cons(a,row),c,arity){
+out.push(r)
+}
+}
+}
+}
+out
+}
+fn specialize_rows(rows:List[List[P]],c:Ctor,arity:Int)->List[List[P]]{
+var out:List[List[P]]=[]
+for row in rows{
+for r in specialize_go(row,c,arity){
+out.push(r)
+}
+}
+out
+}
+fn default_go(row:List[P])->List[List[P]]{
+var out:List[List[P]]=[]
+match row[0]{
+PWild=>out.push(tail(row))
+PCtor(_,_)=>{}
+POr(alts)=>{
+for a in alts{
+for r in default_go(cons(a,row)){
+out.push(r)
+}
+}
+}
+}
+out
+}
+fn default_rows(rows:List[List[P]])->List[List[P]]{
+var out:List[List[P]]=[]
+for row in rows{
+for r in default_go(row){
+out.push(r)
+}
+}
+out
+}
+fn heads_go(p:P,out:List[Ctor])->List[Ctor]{
+var acc=out
+match p{
+PCtor(c,_)=>acc.push(c)
+POr(alts)=>{
+for a in alts{
+acc=heads_go(a,acc)
+}
+}
+PWild=>{}
+}
+acc
+}
+fn heads(rows:List[List[P]])->List[Ctor]{
+var out:List[Ctor]=[]
+for r in rows{
+out=heads_go(r[0],out)
+}
+out
+}

@@ -4,6 +4,8 @@
 // whole (`bail`): the dump names the functions it checked, and only those are compared.
 use std.fs
 use pkg.ast
+use pkg.consteval
+use pkg.exhaust
 use pkg.lexer
 use pkg.parser
 use pkg.resolver
@@ -26,6 +28,15 @@ pub enum Pending{
 PTry(types.Ty,types.Ty,ast.Span)
 // An expression statement whose value is discarded.
 PDiscarded(types.Ty,ast.Span,types.Ty)
+// A `match`: the scrutinee type and its arms.
+PMatch(types.Ty,List[MArm])
+// A `let` or `for` pattern, which must match every value.
+PIrrefutable(types.Ty,ast.Pat)
+}
+pub struct MArm{
+pub pat:ast.Pat
+pub guarded:Bool
+pub span:ast.Span
 }
 // A resolved method or associated function.
 pub struct Hit{
@@ -49,7 +60,9 @@ pub method_generics:Opt[(Int,List[types.Ty])]
 pub pending:List[Pending]
 pub callee:Opt[Int]
 // Functions with `requires` (checked against literal arguments, not ported yet).
-pub contracts:Map[Str,Bool]
+pub fn_decls:Map[Str,ast.FnDecl]
+pub struct_decls:Map[Str,ast.StructDecl]
+pub const_decls:Map[Str,ast.Expr]
 pub bail:Bool
 // Spans of the items checked completely.
 pub checked:List[(Int,Int)]
@@ -187,17 +200,20 @@ _=>false
 }
 }
 pub fn new_ck(cx:tyctx.Cx,r:resolver.Resolver)->Ck{
-var contracts:Map[Str,Bool]=Map.new()
+var fn_decls:Map[Str,ast.FnDecl]=Map.new()
+var struct_decls:Map[Str,ast.StructDecl]=Map.new()
+var const_decls:Map[Str,ast.Expr]=Map.new()
 for item in cx.items{
 match item.kind{
 Fn(f)=>{
-if not f.reqs.is_empty(){
-let _p=contracts.insert(f.name.name,true)
+let _p=fn_decls.insert(f.name.name,f)
 }
+Struct(sd)=>{
+let _p=struct_decls.insert(sd.name.name,sd)
 }
-Struct(s)=>{
-if not s.invariants.is_empty(){
-let _p=contracts.insert("struct {s.name.name}",true)
+Const(c)=>{
+if not const_decls.contains(c.name.name){
+let _p=const_decls.insert(c.name.name,c.value)
 }
 }
 _=>{}
@@ -207,7 +223,7 @@ var locals:List[Opt[types.Ty]]=[]
 for _l in r.locals{
 locals.push(none)
 }
-Ck{cx:cx,uses:r.uses,rlocals:r.locals,vars:[],kinds:[],locals:locals,expr_types:Map.new(),recorded:[],fcx:[],method_modes:Map.new(),method_generics:none,pending:[],callee:none,contracts:contracts,bail:false,checked:[]}
+Ck{cx:cx,uses:r.uses,rlocals:r.locals,vars:[],kinds:[],locals:locals,expr_types:Map.new(),recorded:[],fcx:[],method_modes:Map.new(),method_generics:none,pending:[],callee:none,fn_decls:fn_decls,struct_decls:struct_decls,const_decls:const_decls,bail:false,checked:[]}
 }
 impl Ck{
 // ------------------------------------------------------------ inference variables
@@ -551,15 +567,6 @@ _=>{}
 }
 }
 }
-// A pattern that cannot fail: names, `_` and tuples of them.
-fn trivially_irrefutable(self,p:ast.Pat)->Bool{
-match p.kind{
-Bind(_)=>true
-Wild=>true
-Tuple(ps)=>ps.all(|x|self.trivially_irrefutable(x))
-_=>false
-}
-}
 fn check_stmt(mut self,s:ast.Stmt){
 match s.kind{
 Let{pat,ty,init}=>{
@@ -579,8 +586,8 @@ Bind(_)=>true
 Wild=>true
 _=>false
 }
-if not simple and not self.trivially_irrefutable(pat){
-self.bail=true
+if not simple{
+self.pending.push(Pending.PIrrefutable(t,pat))
 }
 }
 Var{name,ty,init}=>{
@@ -1132,8 +1139,6 @@ types.Ty.TUnit
 }
 }
 Match{scrutinee,arms}=>{
-// Exhaustiveness is not ported yet.
-self.bail=true
 let st=self.check_expr(scrutinee,none)
 let result=match expected{
 some(x)=>x
@@ -1153,15 +1158,18 @@ if self.shallow(at0)!=types.Ty.TNever{
 all_never=false
 }
 }
+var marms:List[MArm]=[]
+for arm in arms{
+marms.push(MArm{pat:arm.pat,guarded:arm.guard.is_some(),span:arm.span})
+}
+self.pending.push(Pending.PMatch(st,marms))
 if all_never{types.Ty.TNever}else{result}
 }
 For{pat,iter,body}=>{
 let it=self.check_expr(iter,none)
 let elem=self.elem_type(iter,it)
 self.check_pat(pat,elem)
-if not self.trivially_irrefutable(pat){
-self.bail=true
-}
+self.pending.push(Pending.PIrrefutable(elem,pat))
 let c=self.cur()
 self.fcx[c].loops.push(none)
 self.check_loop_body(body)
@@ -1380,9 +1388,27 @@ match callee.kind{
 Ident(n)=>{
 match self.uses.get(callee.span.lo){
 some(Item(_))=>{
-if self.contracts.contains(n){
-// Contracts are checked against literal arguments; not ported yet.
-self.bail=true
+match self.fn_decls.get(n){
+some(f)=>{
+if not f.reqs.is_empty(){
+var bind:Map[Str,consteval.Val]=Map.new()
+let k=if f.params.len()<args.len(){f.params.len()}else{args.len()}
+for i in 0..k{
+match consteval.eval(args[i].expr,|x|self.const_val(x)){
+some(v)=>{
+let _p=bind.insert(f.params[i].name.name,v)
+}
+none=>{}
+}
+}
+if not bind.is_empty(){
+for r in f.reqs{
+self.static_contract(r,bind,e.span)
+}
+}
+}
+}
+none=>{}
 }
 }
 _=>{}
@@ -2072,9 +2098,29 @@ missing=true
 if missing{
 self.err("E0402",e.span.lo,e.span.hi)
 }
-if self.contracts.contains("struct {target.owner}"){
-// Invariants are checked against literal fields; not ported yet.
-self.bail=true
+match self.struct_decls.get(target.owner){
+some(sd)=>{
+if not sd.invariants.is_empty(){
+var bind:Map[Str,consteval.Val]=Map.new()
+for f in fields{
+match f.value{
+some(v)=>{
+match consteval.eval(v,|x|self.const_val(x)){
+some(x)=>{
+let _p=bind.insert(f.name.name,x)
+}
+none=>{}
+}
+}
+none=>{}
+}
+}
+for inv in sd.invariants{
+self.static_contract(inv,bind,e.span)
+}
+}
+}
+none=>{}
 }
 target.t
 }
@@ -2697,6 +2743,164 @@ none=>{}
 }
 self.err("E0432",span.lo,span.hi)
 }
+fn check_match(mut self,ty0:types.Ty,arms:List[MArm]){
+let ty=self.zonk(ty0)
+if ty==types.Ty.TError{
+return
+}
+var m=exhaust.Matcher{adts:self.cx.adts,bad:false}
+var lowered:List[exhaust.P]=[]
+for a in arms{
+lowered.push(m.lower(a.pat,ty))
+}
+if m.bad{
+return
+}
+var rows:List[List[exhaust.P]]=[]
+for i in 0..arms.len(){
+let a=arms[i]
+let lp=lowered[i]
+if not m.useful(rows,[lp],[ty]){
+self.err("W0002",a.span.lo,a.span.hi)
+}else{
+let wild=match a.pat.kind{
+Wild=>not a.guarded
+_=>false
+}
+if wild{
+match ty{
+TAdt(id,_)=>{
+if self.cx.adts[id].item.is_some(){
+match self.cx.adts[id].kind{
+EnumKind(vs)=>{
+// `_` on a user enum silently swallows variants added later; name the few it covers.
+var covered=0
+for vi in 0..vs.len(){
+let probe=exhaust.P.PCtor(exhaust.Ctor.CVariant(vi),exhaust.wilds(vs[vi].fields.len()))
+if m.useful(rows,[probe],[ty]){
+covered+=1
+}
+}
+if covered>=1 and covered<=3{
+self.err("W0003",a.span.lo,a.span.hi)
+}
+}
+StructKind(_)=>{}
+}
+}
+}
+_=>{}
+}
+}
+}
+if not a.guarded{
+rows.push([lp])
+}
+}
+var flat:List[exhaust.P]=[]
+for r in rows{
+flat.push(r[0])
+}
+if m.missing(flat,ty){
+var lo=0
+var hi=0
+if not arms.is_empty(){
+let first=arms[0].span
+let last=arms[arms.len()-1].span
+lo=if first.lo<last.lo{first.lo}else{last.lo}
+hi=if first.hi>last.hi{first.hi}else{last.hi}
+}
+self.err("E0430",lo,hi)
+}
+}
+// Value of a module constant initialized with a literal expression.
+fn const_val(self,name:Str)->Opt[consteval.Val]{
+match self.const_decls.get(name){
+some(e)=>consteval.eval(e,|_x|none)
+none=>none
+}
+}
+// Check a contract against literal inputs. `bind` maps names to known values.
+fn static_contract(mut self,cond:ast.Expr,bind:Map[Str,consteval.Val],span:ast.Span){
+let r=consteval.eval(cond,|n|match bind.get(n){
+some(v)=>some(v)
+none=>self.const_val(n)
+})
+match r{
+some(VBool(false))=>self.err("E0435",span.lo,span.hi)
+_=>{}
+}
+}
+// Contracts that are constant regardless of inputs.
+fn constant_contracts(mut self,f:ast.FnDecl){
+for r in f.reqs{
+if f.params.any(|p|mentions(r,p.name.name)){
+continue
+}
+match consteval.eval(r,|n|self.const_val(n)){
+some(VBool(false))=>self.err("E0435",r.span.lo,r.span.hi)
+some(VBool(true))=>self.err("W0005",r.span.lo,r.span.hi)
+_=>{}
+}
+}
+}
+// Give the quiet field locals used by struct invariants their field types.
+fn bind_field_locals(mut self,e:ast.Expr,fields:List[types.FieldDef]){
+match e.kind{
+Ident(n)=>{
+match self.uses.get(e.span.lo){
+some(Local(l))=>{
+match field_named(fields,n){
+some(f)=>self.locals.set(l,some(f.ty))
+none=>{}
+}
+}
+_=>{}
+}
+}
+Binary{lhs,rhs,..}=>{
+self.bind_field_locals(lhs,fields)
+self.bind_field_locals(rhs,fields)
+}
+Unary{expr,..}=>self.bind_field_locals(expr,fields)
+Field{base,..}=>self.bind_field_locals(base,fields)
+Call{callee,args}=>{
+self.bind_field_locals(callee,fields)
+for a in args{
+self.bind_field_locals(a.expr,fields)
+}
+}
+_=>{}
+}
+}
+// `@derive(T)` requires every field to implement `T` (generic parameters are assumed to).
+fn check_derives_of(mut self,id:Int,span:ast.Span){
+let def=self.cx.adts[id]
+var fields:List[types.FieldDef]=[]
+match def.kind{
+StructKind(sfs)=>fields=sfs
+EnumKind(vs)=>{
+for v in vs{
+for f in v.fields{
+fields.push(f)
+}
+}
+}
+}
+for tr in self.cx.derives.get(id).unwrap_or([]){
+var bounds:Map[Str,List[Str]]=Map.new()
+for g in def.generics{
+let _p=bounds.insert(g,[tr])
+}
+self.push_fcx(types.Ty.TUnit,none,false,self.no_env(),bounds)
+for f in fields{
+if self.implements(f.ty,tr)==some(false){
+self.err("E0428",span.lo,span.hi)
+}
+}
+let _p=self.fcx.pop()
+}
+}
 fn check_patterns(mut self){
 let pending=self.pending
 self.pending=[]
@@ -2712,6 +2916,17 @@ self.err("E0437",span.lo,span.hi)
 }
 }
 _=>{}
+}
+}
+PMatch(ty0,arms)=>self.check_match(ty0,arms)
+PIrrefutable(ty0,pat)=>{
+let ty=self.zonk(ty0)
+if ty!=types.Ty.TError{
+var m=exhaust.Matcher{adts:self.cx.adts,bad:false}
+let lp=m.lower(pat,ty)
+if not m.bad and m.missing([lp],ty){
+self.err("E0431",pat.span.lo,pat.span.hi)
+}
 }
 }
 }
@@ -2838,10 +3053,10 @@ i+=1
 none=>{}
 }
 }
-// `requires` are checked against literal arguments and constants; not ported yet.
-if not f.reqs.is_empty(){
-self.bail=true
+for r in f.reqs{
+let _t=self.check_expr(r,some(types.Ty.TBool))
 }
+self.constant_contracts(f)
 for en in f.ens{
 match en.binding{
 some(b)=>{
@@ -2904,6 +3119,32 @@ self.commit(snap,it.span)
 _=>{}
 }
 }
+}
+Struct(sd)=>{
+let snap=self.snapshot()
+let id=self.cx.adt_by_name.get(sd.name.name).unwrap_or(0)
+self.check_derives_of(id,sd.name.span)
+match self.cx.adts[id].kind{
+StructKind(fields)=>{
+if not sd.invariants.is_empty(){
+self.push_fcx(types.Ty.TUnit,none,false,tyctx.env_for(sd.generics),Map.new())
+// Invariant field names were bound as quiet locals in declaration order.
+for inv in sd.invariants{
+self.bind_field_locals(inv,fields)
+let _t=self.check_expr(inv,some(types.Ty.TBool))
+}
+self.pop_fcx()
+}
+}
+EnumKind(_)=>{}
+}
+self.commit(snap,item.span)
+}
+Enum(en)=>{
+let snap=self.snapshot()
+let id=self.cx.adt_by_name.get(en.name.name).unwrap_or(0)
+self.check_derives_of(id,en.name.span)
+self.commit(snap,item.span)
 }
 Test(t)=>{
 let snap=self.snapshot()
@@ -2990,4 +3231,14 @@ out.push("X {f.code} {f.lo} {f.hi}")
 }
 out.push("")
 ok(out.join("\n"))
+}
+fn mentions(e:ast.Expr,n:Str)->Bool{
+match e.kind{
+Ident(x)=>x==n
+Unary{expr,..}=>mentions(expr,n)
+Field{base,..}=>mentions(base,n)
+Binary{lhs,rhs,..}=>mentions(lhs,n)or mentions(rhs,n)
+Call{callee,args}=>mentions(callee,n)or args.any(|a|mentions(a.expr,n))
+_=>false
+}
 }
