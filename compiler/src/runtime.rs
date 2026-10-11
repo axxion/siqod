@@ -33,7 +33,9 @@ pub mod data {
     pub const CHUNK_END: u32 = CHUNK_PTR + 8;
     /// Linux: the initial stack pointer (argc, argv, envp).
     pub const START: u32 = CHUNK_END + 8;
-    pub const SIZE: u32 = START + 8;
+    /// Windows: bytes obtained from the system so far (chunks and large blocks).
+    pub const HEAP_BYTES: u32 = START + 8;
+    pub const SIZE: u32 = HEAP_BYTES + 8;
 }
 
 /// Options that change the emitted runtime.
@@ -91,6 +93,8 @@ pub const WINDOWS_IMPORTS: &[&str] = &[
 const EXIT_PROCESS: u32 = 0;
 const GET_STD_HANDLE: u32 = 1;
 const WRITE_FILE: u32 = 2;
+/// Most memory a program may take from the system; past it, allocation traps.
+pub const HEAP_LIMIT: i64 = 4 << 30;
 const VIRTUAL_ALLOC: u32 = 3;
 const VIRTUAL_FREE: u32 = 4;
 
@@ -258,6 +262,12 @@ pub fn emit_windows(a: &mut Asm, main: Label, rt: Runtime, strings: &mut Strings
     a.jmp(have);
     a.bind(refill);
     // The rest of the old chunk is abandoned; small blocks never span chunks.
+    a.load(Size::B64, Reg::R8, Mem::data(data::HEAP_BYTES));
+    a.alu_ri(Alu::Add, Size::B64, Reg::R8, CHUNK as i32);
+    a.mov_ri(Reg::R9, HEAP_LIMIT);
+    a.alu_rr(Alu::Cmp, Size::B64, Reg::R8, Reg::R9);
+    a.jcc(Cond::A, fail);
+    a.store(Size::B64, Mem::data(data::HEAP_BYTES), Reg::R8);
     a.alu_ri(Alu::Sub, Size::B64, Reg::RSP, 56);
     a.store(Size::B64, Mem::base(Reg::RSP, 32), Reg::RCX);
     a.store(Size::B64, Mem::base(Reg::RSP, 40), Reg::RDX);
@@ -283,6 +293,12 @@ pub fn emit_windows(a: &mut Asm, main: Label, rt: Runtime, strings: &mut Strings
     a.ret();
     // Large block: its own allocation, the size kept in the header.
     a.bind(large);
+    a.load(Size::B64, Reg::R8, Mem::data(data::HEAP_BYTES));
+    a.alu_rr(Alu::Add, Size::B64, Reg::R8, Reg::RAX);
+    a.mov_ri(Reg::R9, HEAP_LIMIT);
+    a.alu_rr(Alu::Cmp, Size::B64, Reg::R8, Reg::R9);
+    a.jcc(Cond::A, fail);
+    a.store(Size::B64, Mem::data(data::HEAP_BYTES), Reg::R8);
     a.alu_ri(Alu::Sub, Size::B64, Reg::RSP, 56);
     a.store(Size::B64, Mem::base(Reg::RSP, 32), Reg::RAX);
     a.mov_ri(Reg::RCX, 0);
@@ -318,6 +334,10 @@ pub fn emit_windows(a: &mut Asm, main: Label, rt: Runtime, strings: &mut Strings
     bump_live(a, -1);
     a.ret();
     a.bind(free_large);
+    a.load(Size::B64, Reg::R9, Mem::base(Reg::RAX, 8));
+    a.load(Size::B64, Reg::R8, Mem::data(data::HEAP_BYTES));
+    a.alu_rr(Alu::Sub, Size::B64, Reg::R8, Reg::R9);
+    a.store(Size::B64, Mem::data(data::HEAP_BYTES), Reg::R8);
     a.alu_ri(Alu::Sub, Size::B64, Reg::RSP, 40);
     a.mov_rr(Size::B64, Reg::RCX, Reg::RAX);
     a.mov_ri(Reg::RDX, 0);

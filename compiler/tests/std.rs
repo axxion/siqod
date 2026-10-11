@@ -527,3 +527,16 @@ fn crashes_end_with_an_error_message_and_exit_code_101() {
     assert_eq!(out.status.code(), Some(101));
     assert!(String::from_utf8_lossy(&out.stderr).contains("index out of bounds"));
 }
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn memory_use_is_capped() {
+    // 800 million words would be 6.4 GB; the cap is 4 GiB.
+    let out = native("let xs:List[Int]=List.with_capacity(800000000)\nprint(xs.len())\n");
+    assert_eq!(out.status.code(), Some(101));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("out of memory"), "{}", String::from_utf8_lossy(&out.stderr));
+    // Blocks freed give their share back: repeated large allocations stay within the cap.
+    let out = native("var n=0\nfor i in 0..40{\nlet xs:List[Int]=List.with_capacity(30000000)\nn+=xs.len()\n}\nprint(n)\n");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(stdout(&out), "0\n");
+}

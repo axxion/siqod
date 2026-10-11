@@ -79,7 +79,7 @@ Work proceeds top to bottom. A task is done when it is implemented, covered by t
 - [x] S.2 Performance suite `bench/perf`: loops, allocation, strings, maps and sorting, native against Python, tracked in the repository
 
 - [x] A.1 Safety audit of the native runtime: bounds, overflow, division, unwrap and allocation failures trap cleanly; stack overflow and wild pointers end with a message and exit code 101 (Windows)
-- [ ] A.2 The same crash handler on Linux (`sigaltstack` and `rt_sigaction` for SIGSEGV and SIGBUS), verified on a Linux machine, and a cap on total heap size
+- [ ] A.2 On Linux, verified on a Linux machine: the crash handler (`sigaltstack` and `rt_sigaction` for SIGSEGV and SIGBUS) and the heap cap
 
 ## Phase 4 (deferred items from earlier phases)
 
@@ -155,4 +155,5 @@ Work proceeds top to bottom. A task is done when it is implemented, covered by t
 - **S.1** `tests/robust.rs`: every reference is mutated at the token level (drop, double, swap, replace, drop a line; one to three times) and put through check, lowering and `fmt`; none may panic and `fmt` keeps the tokens. 30 000 mutants passed once; the suite runs 2 500 of them.
 - **S.2** `bench/perf`: six workloads, native Siqod against Python, with `run.py`; results in `docs/performance.md`. It found two quadratic costs, now fixed: updating a field in place (`self.items.push(x)`, `Map.insert`) copied the field every time because the load made it look shared, and is now `take_field`/`put_field` (the reference moves when the struct is unique); word counts went from 8.3 s to 0.19 s. Value semantics are tested: a copy of a struct is not changed by updates to the original.
 - **A.1** Probed the native runtime with adversarial programs. Index and slice bounds, integer overflow (including `MIN / -1`), division by zero, `unwrap` on `none`, and allocation failure all stop with `error: ...` and exit code 101. Unbounded recursion and a null pointer read crashed with the operating system's report. Now a vectored exception handler (it runs before unwinding, which generated code has no tables for) turns a stack overflow, access violation, in-page error and illegal instruction into `error: stack overflow: recursion too deep` / `error: invalid memory access` and exit code 101, after reserving 64 KiB of stack for itself; other exceptions (a foreign library's own) pass through. Linux is not done (A.2). Memory is not capped: a program that doubles a string forever uses all of it.
+- **A.1b** Windows programs may take at most 4 GiB from the system (`HEAP_LIMIT`, counting chunks and large blocks, freed large blocks give theirs back); past it, `error: out of memory` and exit code 101, instead of exhausting the machine.
 
