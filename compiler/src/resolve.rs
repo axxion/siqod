@@ -59,6 +59,44 @@ pub const EFFECTS: &[&str] = &["fs", "net", "env", "proc", "time", "rand", "io",
 pub const ATTRS: &[&str] =
     &["derive", "layout", "packed", "align", "inline", "cold", "no_mangle", "section", "interrupt", "export", "test_only", "intrinsic", "link"];
 
+/// Resolve the single file `text` (with the library it uses) and describe the result for the
+/// part of the program that is the file itself; `None` when it has syntax errors.
+pub fn dump(text: &str) -> Option<String> {
+    let file = crate::source::SourceFile::new("t.sq", text);
+    let mut diags = vec![];
+    let mut module = crate::parser::parse(&file, &mut diags);
+    if crate::diag::has_errors(&diags) {
+        return None;
+    }
+    crate::stdlib::link(&file, &mut module);
+    let mut found = vec![];
+    let res = resolve(&module, &mut found);
+    let user = text.len() as u32;
+    let mut out = String::new();
+    let mut uses: Vec<(&u32, &Def)> = res.uses.iter().filter(|(lo, _)| **lo < user).collect();
+    uses.sort_by_key(|(lo, _)| **lo);
+    for (lo, def) in uses {
+        let what = match def {
+            Def::Local(i) => format!("Local {i}"),
+            Def::Item(i) => format!("Item {i}"),
+            Def::Import(i) => format!("Import {i}"),
+            Def::Generic => "Generic".to_string(),
+            Def::Builtin => "Builtin".to_string(),
+        };
+        out.push_str(&format!("U {lo} {what}
+"));
+    }
+    for (i, l) in res.locals.iter().enumerate().filter(|(_, l)| l.span.lo < user) {
+        out.push_str(&format!("L {i} {} {} {} {}
+", l.name, l.span.lo, l.mutable, l.used));
+    }
+    for d in found.iter().filter(|d| d.span.lo < user) {
+        out.push_str(&format!("D {} {} {}
+", d.code, d.span.lo, d.span.hi));
+    }
+    Some(out)
+}
+
 // ------------------------------------------------------------------ naming
 
 pub fn is_pascal(s: &str) -> bool {

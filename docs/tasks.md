@@ -86,7 +86,11 @@ Work proceeds top to bottom. A task is done when it is implemented, covered by t
 - [x] SH.2b The parser in Siqod for valid programs: items, types, patterns, statements and expressions, building the tree field by field as `ast.rs` defines it; `siq parse FILE` (Rust `Debug` output) is the reference
 - [x] SH.2c Compare on every repository file (identical output), then on broken copies (at least no crash; error codes and recovery come later)
 - [x] SH.3 The formatter in Siqod
-- [ ] SH.4 Name resolution in Siqod
+- [x] SH.4 Name resolution in Siqod
+- [ ] SH.5 Types in Siqod: `tyctx` (type collection) and `typeck` (inference), compared through a dump of every expression's type
+- [ ] SH.6 Effects, ownership and exhaustiveness in Siqod
+- [ ] SH.7 Lowering to SIR and the reference-count pass in Siqod, compared through `siq sir`
+- [ ] SH.8 The code generator, the encoder and the PE/ELF writers in Siqod; a compiler that compiles itself
 
 - [x] L.1 Import aliases scoped to the file that writes them (today an alias is visible package-wide and clashes with locals of other files)
 - [x] L.2 A module may define functions named like prelude patterns (`some`, `none`) without shadowing the patterns in its own match arms
@@ -171,4 +175,5 @@ Work proceeds top to bottom. A task is done when it is implemented, covered by t
 - **L.2** A module that defines a name the language reserves (`some`, `none`, `ok`, `err`, `panic`, a built-in type, ...) gets E0201 at the definition instead of silently losing the pattern.
 - **SH.3** `selfhost/src/fmt.sq`: the formatter over the Siqod lexer (`siq run -- fmt FILE`), same tokens, same layout, same rejection of broken text as `compiler/src/fmt.rs`. Compared on every repository file, on sloppy copies (doubled blank lines, extra spaces) and on broken copies. The comparison found a language footgun: `"{"` is not a one-brace string but an interpolation that ends at the next `}` on the line (the formatter helper returned false until it was written `"\{"`).
 - **SH.4a** The Siqod parser builds a typed tree (`selfhost/src/ast.sq`, mirroring `ast.rs`, with variants that would clash renamed) instead of printing generic values; `astdump.sq` turns it back into the `{:#?}` layout, so the comparison with `siq parse` still holds on every repository file. Later phases (resolution, types, lowering) read this tree.
+- **SH.4** `siq resolve FILE` prints the Rust resolver's result for a file (`U lo what` per identifier use, `L id name lo mutable used` per local, `D code lo hi` per finding). `selfhost/src/stdlink.sq` links the library the way `stdlib.rs` does (same wanted modules, implicit imports, qualified names and item order, so item indices agree) by parsing `compiler/std/*.sq`; `resolver.sq` is `resolve.rs` over the typed tree: scopes, generics, locals and unused warnings, naming rules, imports and `module.item` access with its privacy check. Identical output on the examples, the 100 references and the benchmarks, and on random broken copies that still parse. The comparison exposed a native gap, fixed in the compiler: `==` on tuples, structs and enums (including `Opt` and `Res`) had no native code; lowering now synthesizes a field-by-field equality function per type, used by both backends.
 

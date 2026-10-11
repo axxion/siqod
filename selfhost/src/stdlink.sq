@@ -1,0 +1,132 @@
+// Linking the library: the parts of the standard library a file needs, parsed from source and
+// appended to its items as `compiler/src/stdlib.rs` does, so item indices agree.
+use pkg.ast
+use pkg.parser
+use std.fs
+pub fn modules_known()->List[Str]{
+["core","io","math","fs","env","time","json","task","prelude"]
+}
+fn is_name_byte(b:Int)->Bool{
+(b>=48 and b<=57)or(b>=65 and b<=90)or(b>=97 and b<=122)or b==95 or b==46
+}
+// Whether `word` occurs in `text` as a name followed by the byte `follow`, and not as a
+// member (`x.print(`) or part of a longer name.
+fn mentions(text:Str,word:Str,follow:Int)->Bool{
+let n=text.byte_len()
+let w=word.byte_len()
+let first=word.byte_at(0)
+var at=0
+while at+w<n{
+if text.byte_at(at)==first and text.byte_slice(at,at+w)==word{
+let before=if at==0{32}else{text.byte_at(at-1)}
+if not is_name_byte(before)and text.byte_at(at+w)==follow{
+return true
+}
+}
+at+=1
+}
+false
+}
+fn defines_fn(items:List[ast.Item],name:Str)->Bool{
+items.any(|i|match i.kind{
+Fn(f)=>f.name.name==name
+_=>false
+})
+}
+fn imports_std(items:List[ast.Item],name:Str)->Bool{
+items.any(|i|match i.kind{
+Use(u)=>u.path.len()==2 and u.path[0].name=="std"and u.path[1].name==name
+_=>false
+})
+}
+fn add(mut out:List[Str],name:Str){
+if not out.contains(name){
+out.push(name)
+}
+}
+// The library modules a program needs: `core`, those it imports, and those it reaches
+// without importing (`io.`, `env.`, `math.` members, the prelude's `print(` and `args(`).
+pub fn wanted(user:List[ast.Item],text:Str)->List[Str]{
+var out=["core"]
+for item in user{
+match item.kind{
+Use(u)=>{
+if u.path.len()>=2 and u.path[0].name=="std"and modules_known().contains(u.path[1].name){
+add(mut out,u.path[1].name)
+}
+}
+_=>{}
+}
+}
+let prelude=(mentions(text,"print",40)and not defines_fn(user,"print"))or(mentions(text,"args",40)and not defines_fn(user,"args"))
+if prelude{
+add(mut out,"prelude")
+}
+if prelude or mentions(text,"io",46){
+add(mut out,"io")
+}
+if prelude or mentions(text,"env",46){
+add(mut out,"env")
+}
+if mentions(text,"math",46){
+add(mut out,"math")
+}
+out
+}
+// `name` with the module's prefix, for the items the library qualifies.
+fn qualify(item:ast.Item,module:Str)->ast.Item{
+let prefix=|id:ast.Ident|ast.Ident{name:"{module}.{id.name}",span:id.span}
+var kind=item.kind
+match item.kind{
+Fn(f)=>kind=ast.ItemKind.Fn(ast.FnDecl{name:prefix(f.name),generics:f.generics,params:f.params,ret:f.ret,effects:f.effects,reqs:f.reqs,ens:f.ens,body:f.body,sig_end:f.sig_end})
+Const(c)=>kind=ast.ItemKind.Const(ast.ConstDecl{name:prefix(c.name),ty:c.ty,value:c.value})
+Struct(s)=>kind=ast.ItemKind.Struct(ast.StructDecl{name:prefix(s.name),generics:s.generics,fields:s.fields,invariants:s.invariants})
+Enum(e)=>kind=ast.ItemKind.Enum(ast.EnumDecl{name:prefix(e.name),generics:e.generics,variants:e.variants})
+_=>{}
+}
+ast.Item{doc:item.doc,attrs:item.attrs,vis:item.vis,kind:kind,span:item.span,origin:some(module)}
+}
+/// The user's items followed by the library's, in the order the Rust linker puts them.
+pub fn link(user:List[ast.Item],text:Str,stddir:Str)->Res[List[ast.Item],Str]!fs{
+var items=user
+// `io.` and `env.` need no `use`: the program gets the import the file left out.
+for name in["io","env","math"]{
+if not imports_std(user,name)and mentions(text,name,46){
+let at=ast.span(0,0)
+items.push(ast.Item{
+doc:none,
+attrs:[],
+vis:ast.Vis.Private,
+kind:ast.ItemKind.Use(ast.UseDecl{path:[ast.ident("std",0,0),ast.ident(name,0,0)],alias:none}),
+span:at,
+origin:none,
+})
+}
+}
+for name in wanted(user,text){
+let source=match fs.read_text("{stddir}/{name}.sq"){
+ok(s)=>s
+err(_)=>return err("cannot read the library module {name}")
+}
+let parsed=parser.parse_module(source)?
+for item in parsed.items{
+if name=="core"or name=="prelude"{
+items.push(ast.Item{doc:item.doc,attrs:item.attrs,vis:item.vis,kind:item.kind,span:item.span,origin:some(name)})
+}else{
+items.push(qualify(item,name))
+}
+}
+// Library code names every module by its own name, whatever the user's aliases.
+if name!="core"and name!="prelude"{
+items.push(ast.Item{
+doc:none,
+attrs:[],
+vis:ast.Vis.Private,
+kind:ast.ItemKind.Use(ast.UseDecl{path:[ast.ident("std",0,0),ast.ident(name,0,0)],alias:none}),
+span:ast.span(0,0),
+origin:some(name),
+})
+}
+}
+ok(items)
+}

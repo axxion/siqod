@@ -540,3 +540,20 @@ fn memory_use_is_capped() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(stdout(&out), "0\n");
 }
+
+const STRUCTURAL_EQ: &str = "@derive(Eq)
+enum Shape {\n    Dot\n    Circle(Float)\n    Rect { w: Int, h: Int }\n}\n@derive(Eq)\nenum Tree {\n    Leaf(Int)\n    Node(Tree, Tree)\n}\n@derive(Eq)\nstruct P {\n    x: Int\n    name: Str\n    tags: List[Int]\n}\nlet a: Opt[Str] = some(\"x\")\nlet b: Opt[Str] = some(\"x\")\nlet c: Opt[Str] = none\nprint(\"{a == b} {a == c} {c == c} {a != c}\")\nprint(\"{(1, \"a\") == (1, \"a\")} {(1, \"a\") == (2, \"a\")} {(1, (2, \"z\")) == (1, (2, \"z\"))}\")\nprint(\"{Shape.Dot == Shape.Dot} {Shape.Circle(1.5) == Shape.Circle(1.5)} {Shape.Circle(1.5) == Shape.Dot} {Shape.Rect { w: 1, h: 2 } == Shape.Rect { w: 1, h: 2 }} {Shape.Rect { w: 1, h: 2 } == Shape.Rect { w: 1, h: 3 }}\")\nlet t1 = Tree.Node(Tree.Leaf(1), Tree.Node(Tree.Leaf(2), Tree.Leaf(3)))\nlet t2 = Tree.Node(Tree.Leaf(1), Tree.Node(Tree.Leaf(2), Tree.Leaf(3)))\nlet t3 = Tree.Node(Tree.Leaf(1), Tree.Node(Tree.Leaf(2), Tree.Leaf(4)))\nprint(\"{t1 == t2} {t1 == t3}\")\nlet r: Res[Int, Str] = ok(1)\nlet s: Res[Int, Str] = err(\"e\")\nprint(\"{r == r} {r == s} {s == s}\")\nlet p = P { x: 1, name: \"n\", tags: [1, 2] }\nprint(\"{p == P { x: 1, name: \"n\", tags: [1, 2] }} {p == P { x: 1, name: \"n\", tags: [1] }}\")\n";
+const STRUCTURAL_EQ_OUT: &str = "true false true true\ntrue false true\ntrue true false true false\ntrue false\ntrue false true\ntrue false\n";
+
+#[test]
+fn equality_is_structural() {
+    assert_eq!(interp(STRUCTURAL_EQ).unwrap(), STRUCTURAL_EQ_OUT);
+}
+
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[test]
+fn equality_is_structural_natively() {
+    let out = native(STRUCTURAL_EQ);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(stdout(&out), STRUCTURAL_EQ_OUT);
+}

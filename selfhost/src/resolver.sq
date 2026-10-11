@@ -1,0 +1,1081 @@
+// Name resolution, written in Siqod: `compiler/src/resolve.rs` over the typed tree. It binds every
+// identifier use to its definition and enforces the syntactic naming rules. Messages and fix
+// suggestions are not reproduced, only the code and the span of each finding.
+use pkg.ast
+use pkg.parser
+use pkg.stdlink
+pub enum Def{
+Local(Int)
+Item(Int)
+Generic
+Import(Int)
+Builtin
+}
+pub struct Local{
+pub name:Str
+pub lo:Int
+pub mutable:Bool
+pub used:Bool
+}
+pub struct Finding{
+pub code:Str
+pub lo:Int
+pub hi:Int
+}
+fn builtin_types()->List[Str]{
+["Int","I8","I16","I32","I64","U8","U16","U32","U64","F32","F64","Float","Bool","Char","Str","Bytes","List","Array","Slice","Opt","Res","Ref","Weak","Shared","Atomic","Ptr","Never","Vec","Arena","Pool","Range","Eq","Ord","Hash","Show","Clone","Default","Add","Sub","Mul","Div","Rem","Neg","Index","From","Iter","Send","Json","Order"]
+}
+fn builtin_values()->List[Str]{
+["some","none","ok","err","panic","todo","unreachable","asm","type_info","embed","size_of"]
+}
+fn effect_names()->List[Str]{
+["fs","net","env","proc","time","rand","io","alloc","async","panic","unsafe","ffi"]
+}
+fn known_attrs()->List[Str]{
+["derive","layout","packed","align","inline","cold","no_mangle","section","interrupt","export","test_only","intrinsic","link"]
+}
+// ------------------------------------------------------------------ naming
+fn is_lower_byte(b:Int)->Bool{
+b>=97 and b<=122
+}
+fn is_upper_byte(b:Int)->Bool{
+b>=65 and b<=90
+}
+fn is_digit_byte(b:Int)->Bool{
+b>=48 and b<=57
+}
+fn is_pascal(s:Str)->Bool{
+let n=s.byte_len()
+if n==0 or not is_upper_byte(s.byte_at(0)){
+return false
+}
+var lower=false
+for k in 0..n{
+if s.byte_at(k)==95{
+return false
+}
+if is_lower_byte(s.byte_at(k)){
+lower=true
+}
+}
+n==1 or lower or n<=3
+}
+fn is_snake(s:Str)->Bool{
+var start=0
+while start<s.byte_len()and s.byte_at(start)==95{
+start+=1
+}
+if start==s.byte_len(){
+return true
+}
+if not is_lower_byte(s.byte_at(start)){
+return false
+}
+for k in start..s.byte_len(){
+let b=s.byte_at(k)
+if not(is_lower_byte(b)or is_digit_byte(b)or b==95){
+return false
+}
+}
+true
+}
+fn is_screaming(s:Str)->Bool{
+if s.byte_len()==0 or not is_upper_byte(s.byte_at(0)){
+return false
+}
+for k in 0..s.byte_len(){
+let b=s.byte_at(k)
+if not(is_upper_byte(b)or is_digit_byte(b)or b==95){
+return false
+}
+}
+true
+}
+// The part after the last dot: a package module's names are qualified.
+fn plain_name(s:Str)->Str{
+var at=s.byte_len()
+while at>0 and s.byte_at(at-1)!=46{
+at-=1
+}
+s.byte_slice(at,s.byte_len())
+}
+// Collect the names a pattern binds.
+fn pat_bindings(p:ast.Pat,out:List[Str])->List[Str]{
+var names=out
+match p.kind{
+Bind(id)=>names.push(id.name)
+Tuple(ps)=>{
+for q in ps{
+names=pat_bindings(q,names)
+}
+}
+Variant{args,..}=>{
+for q in args{
+names=pat_bindings(q,names)
+}
+}
+Struct{fields,..}=>{
+for f in fields{
+match f.1{
+some(q)=>names=pat_bindings(q,names)
+none=>names.push(f.0.name)
+}
+}
+}
+Or(ps)=>{
+if not ps.is_empty(){
+names=pat_bindings(ps[0],names)
+}
+}
+_=>{}
+}
+names
+}
+// ------------------------------------------------------------------ the resolver
+pub struct Resolver{
+findings:List[Finding]
+comptime_start:List[Int]
+uses:Map[Int,Def]
+locals:List[Local]
+items:Map[Str,Def]
+// Visible locals, innermost last, and where each scope starts.
+names:List[(Str,Int)]
+scope_starts:List[Int]
+gen_names:List[Str]
+gen_starts:List[Int]
+in_self_method:Bool
+in_impl:Bool
+loop_depth:Int
+std_imports:Map[Int,Str]
+std_scope:Map[Str,Def]
+in_std:Bool
+known_modules:List[Str]
+item_vis:List[ast.Vis]
+item_origin:List[Opt[Str]]
+current_origin:Opt[Str]
+}
+fn from_std(item:ast.Item)->Bool{
+match item.origin{
+some(o)=>not o.contains(".")
+none=>false
+}
+}
+impl Resolver{
+fn error(mut self,code:Str,span:ast.Span){
+self.findings.push(Finding{code:code,lo:span.lo,hi:span.hi})
+}
+fn check_case(mut self,id:ast.Ident,style:Int){
+let plain=plain_name(id.name)
+if self.in_std or id.name=="_"{
+return
+}
+let good=if style==0{is_snake(plain)}else if style==1{is_pascal(plain)}else{is_screaming(plain)}
+if not good{
+self.error("E0210",id.span)
+}
+}
+fn define_item(mut self,name:ast.Ident,def:Def){
+if self.items.contains(name.name){
+self.error("E0201",name.span)
+return
+}
+if builtin_types().contains(name.name)or builtin_values().contains(name.name){
+self.error("E0201",name.span)
+return
+}
+let _prev=self.items.insert(name.name,def)
+}
+// -------------------------------------------------------- module level
+fn collect(mut self,items:List[ast.Item]){
+for i in 0..items.len(){
+let item=items[i]
+match item.kind{
+Use(u)=>{
+if from_std(item){
+let _a=self.std_scope.insert(u.path[1].name,Def.Import(i))
+let _b=self.std_imports.insert(i,u.path[1].name)
+}else{
+let name=match u.alias{
+some(a)=>a
+none=>u.path[u.path.len()-1]
+}
+self.check_case(name,0)
+// The module an import names: a library module, if it is one.
+var id:Opt[Str]=none
+if u.path.len()==2 and u.path[0].name=="std"and stdlink.modules_known().contains(u.path[1].name){
+id=some(u.path[1].name)
+}
+// Several files may import one module under one alias; that is a single import.
+var same=false
+match self.items.get(name.name){
+some(Import(j))=>{
+match id{
+some(m)=>{
+match self.std_imports.get(j){
+some(other)=>same=other==m
+none=>{}
+}
+}
+none=>{}
+}
+}
+_=>{}
+}
+if not same{
+self.define_item(name,Def.Import(i))
+}
+match id{
+some(m)=>{
+let _c=self.std_imports.insert(i,m)
+}
+none=>{}
+}
+}
+}
+Fn(f)=>self.define_item(f.name,Def.Item(i))
+Struct(s)=>self.define_item(s.name,Def.Item(i))
+Enum(e)=>self.define_item(e.name,Def.Item(i))
+Trait(t)=>self.define_item(t.name,Def.Item(i))
+Const(c)=>self.define_item(c.name,Def.Item(i))
+TypeAlias(t)=>self.define_item(t.name,Def.Item(i))
+Extern(e)=>{
+for it in e.items{
+match it.kind{
+Fn(f)=>self.define_item(f.name,Def.Item(i))
+_=>{}
+}
+}
+}
+Impl(_)=>{}
+Test(_)=>{}
+}
+}
+}
+fn attrs(mut self,attrs:List[ast.Attr]){
+for a in attrs{
+if not known_attrs().contains(a.name.name){
+self.error("E0207",a.name.span)
+}
+// Attribute arguments are trait/type names or literals; only check type-like names.
+for arg in a.args{
+match arg.kind{
+Ident(n)=>{
+if is_upper_byte(n.byte_at(0)){
+self.lookup_type_name(n,arg.span)
+}
+}
+_=>{}
+}
+}
+}
+}
+pub fn item(mut self,item:ast.Item){
+self.in_std=from_std(item)
+self.current_origin=item.origin
+self.attrs(item.attrs)
+match item.kind{
+Use(_)=>{}
+Fn(f)=>self.fn_decl(f,false)
+Struct(s)=>{
+self.check_case(s.name,1)
+self.push_generics(s.generics)
+self.fields(s.fields)
+// Invariants see the fields as plain names.
+self.push_scope()
+for f in s.fields{
+self.bind_quiet(f.name)
+}
+for inv in s.invariants{
+self.expr(inv)
+}
+self.pop_scope_silent()
+self.pop_generics()
+}
+Enum(e)=>{
+self.check_case(e.name,1)
+self.push_generics(e.generics)
+var seen:List[Str]=[]
+for v in e.variants{
+self.check_case(v.name,1)
+if seen.contains(v.name.name){
+self.error("E0201",v.name.span)
+}
+seen.push(v.name.name)
+match v.kind{
+Unit=>{}
+Tuple(tys)=>{
+for t in tys{
+self.ty(t)
+}
+}
+Struct(fs)=>self.fields(fs)
+}
+}
+self.pop_generics()
+}
+Trait(t)=>{
+self.check_case(t.name,1)
+self.push_generics(t.generics)
+for s in t.supertraits{
+self.ty(s)
+}
+let saved=self.in_impl
+self.in_impl=true
+for it in t.items{
+self.member(it)
+}
+self.in_impl=saved
+self.pop_generics()
+}
+Impl(i)=>{
+self.push_generics(i.generics)
+match i.trait_{
+some(t)=>self.ty(t)
+none=>{}
+}
+self.ty(i.target)
+let saved=self.in_impl
+self.in_impl=true
+for it in i.items{
+self.member(it)
+}
+self.in_impl=saved
+self.pop_generics()
+}
+Const(c)=>{
+self.check_case(c.name,2)
+match c.ty{
+some(t)=>self.ty(t)
+none=>{}
+}
+self.expr(c.value)
+}
+TypeAlias(t)=>{
+self.check_case(t.name,1)
+self.push_generics(t.generics)
+self.ty(t.ty)
+self.pop_generics()
+}
+Test(t)=>{
+self.push_scope()
+for p in t.params{
+match p.ty{
+some(ty)=>self.ty(ty)
+none=>{}
+}
+let _lid=self.bind(p.name,false,true)
+}
+self.block_inner(t.body)
+self.pop_scope()
+}
+Extern(e)=>{
+for it in e.items{
+match it.kind{
+Fn(f)=>self.fn_decl(f,true)
+_=>{}
+}
+}
+}
+}
+}
+fn member(mut self,it:ast.Item){
+self.attrs(it.attrs)
+match it.kind{
+Fn(f)=>self.fn_decl(f,false)
+Const(c)=>{
+self.check_case(c.name,2)
+match c.ty{
+some(t)=>self.ty(t)
+none=>{}
+}
+self.expr(c.value)
+}
+_=>{}
+}
+}
+fn fields(mut self,fields:List[ast.Field]){
+var seen:List[Str]=[]
+for f in fields{
+self.check_case(f.name,0)
+if seen.contains(f.name.name){
+self.error("E0201",f.name.span)
+}
+seen.push(f.name.name)
+self.ty(f.ty)
+}
+}
+fn push_generics(mut self,gs:List[ast.GenericParam]){
+self.gen_starts.push(self.gen_names.len())
+var names:List[Str]=[]
+for g in gs{
+// Lowercase generic parameters are effect variables (`fn map[T, e](...)`).
+if not is_lower_byte(g.name.name.byte_at(0)){
+self.check_case(g.name,1)
+}
+if names.contains(g.name.name){
+self.error("E0201",g.name.span)
+}
+names.push(g.name.name)
+}
+for n in names{
+self.gen_names.push(n)
+}
+for g in gs{
+for b in g.bounds{
+self.ty(b)
+}
+}
+}
+fn pop_generics(mut self){
+let start=self.gen_starts.pop().unwrap_or(0)
+while self.gen_names.len()>start{
+let _gone=self.gen_names.pop()
+}
+}
+fn is_generic(self,name:Str)->Bool{
+self.gen_names.contains(name)
+}
+fn fn_decl(mut self,f:ast.FnDecl,is_extern:Bool){
+// Foreign functions keep the spelling of the symbol they bind to.
+if not is_extern{
+self.check_case(f.name,0)
+}
+self.push_generics(f.generics)
+self.push_scope()
+let has_self=f.params.any(|p|p.name.name=="self")
+let saved=self.in_self_method
+self.in_self_method=has_self
+for i in 0..f.params.len(){
+let p=f.params[i]
+if p.name.name=="self"{
+if i!=0{
+self.error("E0204",p.span)
+}
+if not self.in_impl{
+self.error("E0204",p.span)
+}
+continue
+}
+match p.ty{
+some(t)=>self.ty(t)
+none=>{}
+}
+self.check_case(p.name,0)
+let is_mut=match p.mode{
+Mut=>true
+_=>false
+}
+let _lid=self.bind(p.name,is_mut,true)
+}
+match f.ret{
+some(r)=>self.ty(r)
+none=>{}
+}
+self.effects(f.effects)
+for r in f.reqs{
+self.expr(r)
+}
+for e in f.ens{
+self.push_scope()
+match e.binding{
+some(b)=>{
+let _lid=self.bind(b,false,true)
+}
+none=>{}
+}
+self.expr(e.cond)
+self.pop_scope()
+}
+if is_extern and f.body.is_some(){
+self.error("E0105",f.name.span)
+}
+match f.body{
+some(b)=>{
+let saved_loop=self.loop_depth
+self.loop_depth=0
+self.block_inner(b)
+self.loop_depth=saved_loop
+}
+none=>{}
+}
+self.pop_scope()
+self.in_self_method=saved
+self.pop_generics()
+}
+fn effects(mut self,effects:List[ast.Ident]){
+for e in effects{
+if effect_names().contains(e.name)or self.is_generic(e.name){
+continue
+}
+self.error("E0203",e.span)
+}
+}
+// -------------------------------------------------------- types
+fn lookup_type_name(mut self,name:Str,span:ast.Span){
+if self.is_generic(name)or builtin_types().contains(name){
+return
+}
+match self.items.get(name){
+some(d)=>{
+let _p=self.uses.insert(span.lo,d)
+}
+none=>self.error("E0202",span)
+}
+}
+fn ty(mut self,t:ast.Type){
+match t.kind{
+Path{path,args}=>{
+if path.len()==1{
+self.lookup_type_name(path[0].name,path[0].span)
+}else{
+// `module.Type`: the module must be imported.
+self.value_name(path[0].name,path[0].span)
+if path.len()==2{
+let base=ast.expr(ast.ExprKind.Ident(path[0].name),path[0].span.lo,path[0].span.hi)
+self.module_member(base,path[1])
+}
+}
+for a in args{
+match a{
+TypeArgType(x)=>self.ty(x)
+TypeArgConst(e)=>self.expr(e)
+}
+}
+}
+SelfType=>{
+if not self.in_impl{
+self.error("E0204",t.span)
+}
+}
+Unit=>{}
+Error=>{}
+Tuple(ts)=>{
+for x in ts{
+self.ty(x)
+}
+}
+Fn{params,ret,effects}=>{
+for x in params{
+self.ty(x)
+}
+self.ty(ret)
+self.effects(effects)
+}
+Dyn(x)=>self.ty(x)
+}
+}
+// -------------------------------------------------------- locals
+fn push_scope(mut self){
+self.scope_starts.push(self.names.len())
+}
+fn lookup_local(self,name:Str)->Opt[Int]{
+var i=self.names.len()-1
+while i>=0{
+if self.names[i].0==name{
+return some(self.names[i].1)
+}
+i-=1
+}
+none
+}
+// Introduce a local. `quiet` bindings are never reported as unused.
+fn bind(mut self,id:ast.Ident,mutable:Bool,quiet:Bool)->Int{
+if id.name!="_"{
+if self.lookup_local(id.name).is_some(){
+self.error("E0205",id.span)
+}else if not self.in_std and self.current_origin.is_none()and self.shadows_item(id.name){
+self.error("E0205",id.span)
+}else if builtin_values().contains(id.name){
+self.error("E0201",id.span)
+}
+}
+let lid=self.locals.len()
+self.locals.push(Local{name:id.name,lo:id.span.lo,mutable:mutable,used:quiet or id.name.starts_with("_")})
+self.names.push((id.name,lid))
+self.uses.insert(id.span.lo,Def.Local(lid))
+lid
+}
+// Whether `name` is a module-level item (other than a prelude one).
+fn shadows_item(self,name:Str)->Bool{
+match self.items.get(name){
+some(d)=>not self.is_prelude(d)
+none=>false
+}
+}
+fn is_prelude(self,d:Def)->Bool{
+match d{
+Item(i)=>{
+match self.item_origin[i]{
+some(o)=>o=="prelude"
+none=>false
+}
+}
+_=>false
+}
+}
+fn bind_quiet(mut self,id:ast.Ident){
+let lid=self.locals.len()
+self.locals.push(Local{name:id.name,lo:id.span.lo,mutable:false,used:true})
+self.names.push((id.name,lid))
+}
+fn pop_scope_silent(mut self){
+let start=self.scope_starts.pop().unwrap_or(0)
+while self.names.len()>start{
+let _gone=self.names.pop()
+}
+}
+fn pop_scope(mut self){
+let start=self.scope_starts.pop().unwrap_or(0)
+for k in start..self.names.len(){
+let l=self.locals[self.names[k].1]
+if not l.used{
+self.findings.push(Finding{code:"W0001",lo:l.lo,hi:l.lo+l.name.byte_len()})
+}
+}
+while self.names.len()>start{
+let _gone=self.names.pop()
+}
+}
+fn mark_used(mut self,lid:Int){
+let l=self.locals[lid]
+self.locals.set(lid,Local{name:l.name,lo:l.lo,mutable:l.mutable,used:true})
+}
+fn value_name(mut self,name:Str,span:ast.Span){
+match self.lookup_local(name){
+some(lid)=>{
+// `comptime` runs before the program does: it cannot see the function's locals.
+if not self.comptime_start.is_empty()and self.locals[lid].lo<self.comptime_start[self.comptime_start.len()-1]{
+self.error("E0442",span)
+}
+self.mark_used(lid)
+self.uses.insert(span.lo,Def.Local(lid))
+return
+}
+none=>{}
+}
+if self.in_std{
+match self.std_scope.get(name){
+some(d)=>{
+self.uses.insert(span.lo,d)
+return
+}
+none=>{}
+}
+}
+match self.items.get(name){
+some(d)=>{
+self.uses.insert(span.lo,d)
+return
+}
+none=>{}
+}
+if self.is_generic(name){
+self.uses.insert(span.lo,Def.Generic)
+return
+}
+if builtin_values().contains(name)or builtin_types().contains(name){
+self.uses.insert(span.lo,Def.Builtin)
+return
+}
+self.error("E0200",span)
+}
+// -------------------------------------------------------- patterns
+fn pat(mut self,p:ast.Pat){
+match p.kind{
+Wild=>{}
+Error=>{}
+Bind(id)=>{
+self.check_case(id,0)
+let _lid=self.bind(id,false,false)
+}
+Lit(e)=>self.expr(e)
+Range{lo,hi,..}=>{
+self.expr(lo)
+self.expr(hi)
+}
+Tuple(ps)=>{
+for q in ps{
+self.pat(q)
+}
+}
+Path(path)=>self.pat_path(path)
+Variant{path,args}=>{
+self.pat_path(path)
+for q in args{
+self.pat(q)
+}
+}
+Struct{path,fields,..}=>{
+self.pat_path(path)
+for f in fields{
+match f.1{
+some(q)=>self.pat(q)
+none=>{
+let _lid=self.bind(f.0,false,false)
+}
+}
+}
+}
+Or(alts)=>{
+// Every alternative must bind the same names; bind from the first only.
+let start=self.scope_starts[self.scope_starts.len()-1]
+let before=self.names.len()
+self.pat(alts[0])
+var first:List[Str]=[]
+for k in before..self.names.len(){
+first.push(self.names[k].0)
+}
+let _start=start
+for k in 1..alts.len(){
+var found:List[Str]=pat_bindings(alts[k],[])
+found.sort()
+var want=first
+want.sort()
+if found!=want{
+self.error("E0208",alts[k].span)
+}
+}
+}
+}
+}
+// Only the first segment of a qualified pattern path is checked here; bare variant names
+// (`Circle`) are resolved by the type checker.
+fn pat_path(mut self,path:List[ast.Ident]){
+if path.len()>1{
+let first=path[0]
+if first.name!="Self"{
+self.value_name(first.name,first.span)
+}else if not self.in_impl{
+self.error("E0204",first.span)
+}
+}
+}
+// -------------------------------------------------------- expressions
+fn block_inner(mut self,b:ast.Block){
+for s in b.stmts{
+self.stmt(s)
+}
+}
+fn block(mut self,b:ast.Block){
+self.push_scope()
+self.block_inner(b)
+self.pop_scope()
+}
+fn stmt(mut self,s:ast.Stmt){
+match s.kind{
+Let{pat,ty,init}=>{
+match ty{
+some(t)=>self.ty(t)
+none=>{}
+}
+self.expr(init)
+// `let none = ...` reads as the pattern `none`, not a new name.
+match pat.kind{
+Path(path)=>{
+if path.len()==1 and builtin_values().contains(path[0].name){
+self.error("E0201",path[0].span)
+}
+}
+_=>{}
+}
+self.pat(pat)
+}
+Var{name,ty,init}=>{
+match ty{
+some(t)=>self.ty(t)
+none=>{}
+}
+self.expr(init)
+self.check_case(name,0)
+let _lid=self.bind(name,true,false)
+}
+Assign{place,value,..}=>{
+self.expr(place)
+self.expr(value)
+}
+Defer(e)=>self.expr(e)
+ExprStmt(e)=>self.expr(e)
+Assert{cond,msg}=>{
+self.expr(cond)
+match msg{
+some(m)=>self.expr(m)
+none=>{}
+}
+}
+}
+}
+pub fn expr(mut self,e:ast.Expr){
+match e.kind{
+IntLit(_)=>{}
+FloatLit(_)=>{}
+CharLit(_)=>{}
+BoolLit(_)=>{}
+Unit=>{}
+Error=>{}
+StrLit(parts)=>{
+for p in parts{
+match p{
+PartExpr(x)=>self.expr(x)
+PartText(_)=>{}
+}
+}
+}
+Ident(name)=>self.value_name(name,e.span)
+SelfValue=>{
+if not self.in_self_method{
+self.error("E0204",e.span)
+}
+}
+SelfType=>{
+if not self.in_impl{
+self.error("E0204",e.span)
+}
+}
+TupleLit(es)=>{
+for x in es{
+self.expr(x)
+}
+}
+ListLit(es)=>{
+for x in es{
+self.expr(x)
+}
+}
+StructLit{ty,fields}=>{
+self.expr(ty)
+for f in fields{
+match f.value{
+some(v)=>self.expr(v)
+none=>self.value_name(f.name.name,f.name.span)
+}
+}
+}
+Unary{expr,..}=>self.expr(expr)
+Binary{lhs,rhs,..}=>{
+self.expr(lhs)
+self.expr(rhs)
+}
+Range{lo,hi,..}=>{
+match lo{
+some(l)=>self.expr(l)
+none=>{}
+}
+match hi{
+some(h)=>self.expr(h)
+none=>{}
+}
+}
+Call{callee,args}=>{
+self.expr(callee)
+for a in args{
+self.expr(a.expr)
+}
+}
+Index{base,args}=>{
+self.expr(base)
+for a in args{
+self.expr(a)
+}
+}
+Field{base,name}=>{
+self.expr(base)
+self.module_member(base,name)
+}
+TupleField{base,..}=>self.expr(base)
+Try(inner)=>self.expr(inner)
+Comptime(inner)=>{
+self.comptime_start.push(e.span.lo)
+self.expr(inner)
+let _gone=self.comptime_start.pop()
+}
+If{cond,then,else_}=>{
+self.expr(cond)
+self.block(then)
+match else_{
+some(x)=>self.expr(x)
+none=>{}
+}
+}
+Match{scrutinee,arms}=>{
+self.expr(scrutinee)
+for arm in arms{
+self.push_scope()
+self.pat(arm.pat)
+match arm.guard{
+some(g)=>self.expr(g)
+none=>{}
+}
+self.expr(arm.body)
+self.pop_scope()
+}
+}
+For{pat,iter,body}=>{
+self.expr(iter)
+self.push_scope()
+self.pat(pat)
+self.loop_depth+=1
+self.block(body)
+self.loop_depth-=1
+self.pop_scope()
+}
+While{cond,body}=>{
+self.expr(cond)
+self.loop_depth+=1
+self.block(body)
+self.loop_depth-=1
+}
+Loop(body)=>{
+self.loop_depth+=1
+self.block(body)
+self.loop_depth-=1
+}
+BlockExpr(b)=>self.block(b)
+Unsafe(b)=>self.block(b)
+Closure{params,ret,body}=>{
+self.push_scope()
+for p in params{
+match p.ty{
+some(t)=>self.ty(t)
+none=>{}
+}
+self.check_case(p.name,0)
+let _lid=self.bind(p.name,false,false)
+}
+match ret{
+some(r)=>self.ty(r)
+none=>{}
+}
+// `break`/`continue` cannot cross a closure boundary.
+let saved=self.loop_depth
+self.loop_depth=0
+self.expr(body)
+self.loop_depth=saved
+self.pop_scope()
+}
+Return(v)=>{
+match v{
+some(x)=>self.expr(x)
+none=>{}
+}
+}
+Break(v)=>{
+if self.loop_depth==0{
+self.error("E0206",e.span)
+}
+match v{
+some(x)=>self.expr(x)
+none=>{}
+}
+}
+Continue=>{
+if self.loop_depth==0{
+self.error("E0206",e.span)
+}
+}
+With{name,value,body}=>{
+self.value_name(name.name,name.span)
+self.expr(value)
+self.block(body)
+}
+}
+}
+// `module.item` for an imported library module.
+fn module_member(mut self,base:ast.Expr,name:ast.Ident){
+match base.kind{
+Ident(_)=>{}
+_=>return
+}
+let import=match self.uses.get(base.span.lo){
+some(Import(i))=>i
+_=>return
+}
+let module=match self.std_imports.get(import){
+some(m)=>m
+none=>return
+}
+let qualified="{module}.{name.name}"
+match self.items.get(qualified){
+some(d)=>{
+// Items are private to their module unless marked `pub`.
+match d{
+Item(i)=>{
+let private=match self.item_vis[i]{
+Private=>true
+_=>false
+}
+if private and self.item_origin[i]!=self.current_origin{
+self.error("E0211",name.span)
+}
+}
+_=>{}
+}
+let _p=self.uses.insert(name.span.lo,d)
+}
+none=>self.error("E0209",name.span)
+}
+}
+}
+/// Resolve the single file `src` with the library from `stddir`, and describe the result for the
+/// part that is the file itself, in the line format of `siq resolve`.
+pub fn resolve_dump(src:Str,stddir:Str)->Res[Str,Str]!fs{
+let user=parser.parse_module(src)?
+let items=stdlink.link(user.items,src,stddir)?
+var r=Resolver{
+findings:[],
+comptime_start:[],
+uses:Map.new(),
+locals:[],
+items:Map.new(),
+names:[],
+scope_starts:[],
+gen_names:[],
+gen_starts:[],
+in_self_method:false,
+in_impl:false,
+loop_depth:0,
+std_imports:Map.new(),
+std_scope:Map.new(),
+in_std:false,
+known_modules:items.filter(|i|i.origin.is_some()).map(|i|match i.origin{
+some(o)=>o
+none=>""
+}),
+item_vis:items.map(|i|i.vis),
+item_origin:items.map(|i|i.origin),
+current_origin:none,
+}
+r.collect(items)
+// Only the file's own items are resolved: the library is trusted, and its names are what
+// the file's items are bound to.
+for k in 0..user.items.len(){
+r.item(items[k])
+}
+let limit=src.byte_len()
+var lines:List[Str]=[]
+for u in r.uses.entries(){
+if u.0<limit{
+lines.push("U {u.0} {def_text(u.1)}")
+}
+}
+for i in 0..r.locals.len(){
+let l=r.locals[i]
+if l.lo<limit{
+lines.push("L {i} {l.name} {l.lo} {l.mutable} {l.used}")
+}
+}
+for f in r.findings{
+if f.lo<limit{
+lines.push("D {f.code} {f.lo} {f.hi}")
+}
+}
+ok(lines.join("\n"))
+}
+fn def_text(d:Def)->Str{
+match d{
+Local(i)=>"Local {i}"
+Item(i)=>"Item {i}"
+Import(i)=>"Import {i}"
+Generic=>"Generic"
+Builtin=>"Builtin"
+}
+}

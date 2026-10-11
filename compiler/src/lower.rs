@@ -65,10 +65,12 @@ pub struct Lowerer<'a> {
     queue: Vec<(FuncId, InstKey)>,
     consts: HashMap<String, FuncId>,
     closures: u32,
+    /// Structural equality functions by type (see `eq_function`).
+    eq_fns: HashMap<TyId, FuncId>,
 }
 
 pub fn lower(module: &Module, res: &Resolution, cx: &mut TyCtx, tr: &TypeckResult, opts: Options) -> Program {
-    let mut l = Lowerer { module, res, cx, tr, opts, prog: Program::default(), instances: HashMap::new(), queue: vec![], consts: HashMap::new(), closures: 0 };
+    let mut l = Lowerer { module, res, cx, tr, opts, prog: Program::default(), instances: HashMap::new(), queue: vec![], consts: HashMap::new(), closures: 0, eq_fns: HashMap::new() };
     for item in &module.items {
         if let ItemKind::Extern(e) = &item.kind {
             let lib = link_name(item).unwrap_or("c");
@@ -163,6 +165,93 @@ fn match_ty(cx: &TyCtx, pat: TyId, conc: TyId, map: &mut HashMap<String, TyId>) 
 }
 
 impl<'a> Lowerer<'a> {
+    /// The function comparing two values of the tuple, struct or enum type `t` for equality,
+    /// field by field (equal tags first, for an enum). Recursive types reach themselves through
+    /// the reserved id.
+    fn eq_function(&mut self, t: TyId) -> FuncId {
+        if let Some(f) = self.eq_fns.get(&t) {
+            return *f;
+        }
+        let bool_t = self.cx.common.bool;
+        let int = self.cx.common.int;
+        let name = format!("eq[{}]", self.cx.show(t));
+        let fid = self.reserve(name.clone());
+        self.eq_fns.insert(t, fid);
+        let mut func = Func::new(name, vec![t, t], bool_t, vec![]);
+        func.borrowed = vec![true, true];
+        let mut fl = FnLower::new(self, func, HashMap::new(), bool_t);
+        fl.fn_name = "eq".into();
+        let params = fl.f.blocks[0].params.clone();
+        let (a, b) = (params[0], params[1]);
+        let fail = fl.new_block();
+        match fl.l.cx.get(t).clone() {
+            Ty::Tuple(ts) => {
+                for (i, ft) in ts.into_iter().enumerate() {
+                    let x = fl.emit(Inst::TupleGet(a, i as u32), ft);
+                    let y = fl.emit(Inst::TupleGet(b, i as u32), ft);
+                    let c = fl.eq(x, y, ft);
+                    fl.branch_or_fail(c, fail);
+                }
+            }
+            Ty::Adt(id, args) => {
+                let def = fl.l.cx.adt(id).clone();
+                let map: HashMap<String, TyId> = def.generics.iter().cloned().zip(args).collect();
+                match &def.kind {
+                    AdtKind::Struct(fs) => {
+                        for (i, f) in fs.iter().enumerate() {
+                            let ft = fl.l.cx.subst(f.ty, &map);
+                            let x = fl.emit(Inst::Field(a, i as u32), ft);
+                            let y = fl.emit(Inst::Field(b, i as u32), ft);
+                            let c = fl.eq(x, y, ft);
+                            fl.branch_or_fail(c, fail);
+                        }
+                    }
+                    AdtKind::Enum(vs) => {
+                        let ta = fl.emit(Inst::Tag(a), int);
+                        let tb = fl.emit(Inst::Tag(b), int);
+                        let same = fl.emit(Inst::Bin(sir::BinOp::Eq, ta, tb), bool_t);
+                        fl.branch_or_fail(same, fail);
+                        let done = fl.new_block();
+                        for (vi, v) in vs.iter().enumerate() {
+                            if v.fields.is_empty() {
+                                continue;
+                            }
+                            let here = fl.new_block();
+                            let next = fl.new_block();
+                            let is_v = fl.cmp_const(ta, Const::Int(vi as i128), int);
+                            fl.term(Term::Branch(is_v, here, vec![], next, vec![]));
+                            fl.seal(here);
+                            fl.switch_to(here);
+                            for (k, f) in v.fields.iter().enumerate() {
+                                let ft = fl.l.cx.subst(f.ty, &map);
+                                let x = fl.emit(Inst::VariantField(a, vi as u32, k as u32), ft);
+                                let y = fl.emit(Inst::VariantField(b, vi as u32, k as u32), ft);
+                                let c = fl.eq(x, y, ft);
+                                fl.branch_or_fail(c, fail);
+                            }
+                            fl.jump(done, vec![]);
+                            fl.seal(next);
+                            fl.switch_to(next);
+                        }
+                        fl.jump(done, vec![]);
+                        fl.seal(done);
+                        fl.switch_to(done);
+                    }
+                }
+            }
+            _ => {}
+        }
+        let yes = fl.emit(Inst::Const(Const::Bool(true)), bool_t);
+        fl.ret(yes);
+        fl.seal(fail);
+        fl.switch_to(fail);
+        let no = fl.emit(Inst::Const(Const::Bool(false)), bool_t);
+        fl.ret(no);
+        let f = fl.finish();
+        self.prog.funcs[fid.0 as usize] = f;
+        fid
+    }
+
     fn reserve(&mut self, name: String) -> FuncId {
         let unit = self.cx.common.unit;
         self.prog.funcs.push(Func::new(name, vec![], unit, vec![]));
@@ -1225,6 +1314,11 @@ impl<'l, 'a> FnLower<'l, 'a> {
             _ => {
                 if let Some((i, map)) = self.l.find_impl(t, "Eq", "eq") {
                     let fid = self.l.request(FnRef::Impl(i as u32, "eq".into()), map);
+                    return self.emit(Inst::Call(fid, vec![a, b]), bool_t);
+                }
+                // Tuples, structs and enums compare field by field.
+                if matches!(self.l.cx.get(t), Ty::Tuple(_) | Ty::Adt(..)) {
+                    let fid = self.l.eq_function(t);
                     return self.emit(Inst::Call(fid, vec![a, b]), bool_t);
                 }
                 self.emit(Inst::Builtin("eq".into(), vec![a, b]), bool_t)

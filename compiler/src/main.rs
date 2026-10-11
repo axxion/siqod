@@ -63,6 +63,7 @@ fn main() -> ExitCode {
         "sir" => sir_cmd(rest),
         "parse" => parse_cmd(rest),
         "lex" => lex_cmd(rest),
+        "resolve" => resolve_cmd(rest),
         "explain" => explain(rest),
         "version" | "--version" | "-V" => {
             println!("siq {}", env!("CARGO_PKG_VERSION"));
@@ -673,6 +674,33 @@ fn lex_cmd(args: &[String]) -> ExitCode {
     };
     print!("{}", siqod::lexer::dump(&text));
     ExitCode::SUCCESS
+}
+
+/// The result of name resolution on a single file, in a plain line format that the Siqod
+/// resolver in `selfhost/` must reproduce: `U lo what` for each identifier use in the file,
+/// `L id name lo mutable used` for each local, `D code lo hi` for each finding.
+fn resolve_cmd(args: &[String]) -> ExitCode {
+    let Some(path) = args.first() else {
+        eprintln!("error: no input file");
+        return ExitCode::from(2);
+    };
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("error: cannot read `{path}`: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    match siqod::resolve::dump(&text) {
+        Some(out) => {
+            print!("{out}");
+            ExitCode::SUCCESS
+        }
+        None => {
+            eprintln!("error: syntax errors");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn parse_cmd(args: &[String]) -> ExitCode {

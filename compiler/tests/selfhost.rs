@@ -204,3 +204,41 @@ fn the_formatter_in_siqod_formats_like_the_formatter_in_rust() {
     assert!(same > 100 && rejected > 3, "{same} formatted, {rejected} rejected");
     let _ = std::fs::remove_dir_all(&scratch);
 }
+
+#[test]
+fn name_resolution_in_siqod_matches_the_resolver_in_rust() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let exe = build();
+    let std_dir = root.join("compiler/std");
+    let mut files = vec![];
+    sources(&root.join("examples"), &mut files);
+    sources(&root.join("bench"), &mut files);
+    let scratch = std::env::temp_dir().join(format!("siqod-rescmp-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let mut rng = Rng(0x5EED_0000_1234_5678);
+    let (mut same, mut rejected) = (0, 0);
+    for (n, path) in files.iter().enumerate() {
+        let text = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+        let mut cases = vec![text.clone()];
+        // Broken copies often still parse, and then resolve with errors: the findings must agree.
+        if n % 2 == 0 {
+            cases.extend((0..3).map(|_| mutate(&text, &mut rng)));
+        }
+        for (k, case) in cases.iter().enumerate() {
+            let input = scratch.join("input.sq");
+            std::fs::write(&input, case).unwrap();
+            let out = std::process::Command::new(&exe).arg("resolve").arg(&input).arg(&std_dir).output().unwrap();
+            assert!(out.status.success(), "{} case {k}: the Siqod resolver crashed", path.display());
+            let got = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+            match siqod::resolve::dump(case) {
+                Some(want) => {
+                    assert!(got.trim_end() == want.trim_end(), "{} case {k}: the resolutions differ\n--- rust\n{want}\n--- siqod\n{got}", path.display());
+                    same += 1;
+                }
+                None => rejected += 1,
+            }
+        }
+    }
+    assert!(same > 100, "{same} resolutions compared ({rejected} rejected)");
+    let _ = std::fs::remove_dir_all(&scratch);
+}
