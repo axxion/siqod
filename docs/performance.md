@@ -18,3 +18,19 @@ Three changes came out of measuring:
 - **Interpreter.** It copied a list on every `push` because every value stayed referenced by its slot. Arguments that nothing reads afterwards are now handed over: building a 200 000-element list takes 1.2 s in a debug build instead of minutes.
 
 The interpreter still copies on field updates (it is for checking, not for speed), and an object that dies is not yet reused for the next allocation of its size.
+
+## Scaled workloads
+
+`bench/perf/scaled.py` runs the programs of `bench/perf/scaled/` (0.5-3 s each) as Siqod native code, Rust `-O` (`rustc -O`, where an equivalent `.rs` exists), Node and Python (only where tractable), prints medians of 5 runs (3 for Python) and subtracts the start of an empty program of each system (about 10 ms for Siqod and Rust, 50 ms Node, 70-110 ms Python). Seconds, this machine, 2026-10 (the Rust versions use `black_box` so that loops are not folded away; `set` is still vectorised in part):
+
+| workload | Siqod | Rust -O | Node | Python | Siqod / Rust |
+|---|---|---|---|---|---|
+| `fib(40)` | 0.703 | 0.208 | 0.837 | - | 3.4x |
+| 40000x4000 loop `(i*j)%7` | 0.902 | 0.219 | 0.253 | - | 4.1x |
+| sort 3 M integers | 1.747 | 0.176 | 0.823 | 3.97 | 9.9x |
+| counts over 3 M words (5 003 distinct) | 1.319 | 0.620 (BTreeMap) | 0.421 | 0.897 | 2.1x |
+| 20 M `push` | 0.279 | 0.075 | 0.282 | 1.274 | 3.7x |
+| 20 M `set` | 0.203 | 0.014 | 0.020 | 1.201 | 14x |
+| 50 M index | 0.125 | 0.038 | 0.058 | 4.668 | 3.3x |
+
+The first column is the BEFORE state of the performance work (P.1 onwards).

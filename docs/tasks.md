@@ -209,7 +209,7 @@ Work proceeds top to bottom. A task is done when it is implemented, covered by t
 
 Root causes measured on scaled workloads (fib(40) 3.6x, 160M-iteration loop 4x, 3M sort 9x, 3M-word counts 2.2x): no optimizer at all; every mutating list builtin allocates a result tuple; `Map`/`Set` are sorted arrays with allocating lookups; template instruction selection with inline trap branches; no inlining. Every Rust change is mirrored in `selfhost/` (byte-identical outputs are tested); changes to `compiler/std/*.sq` are shared and free of mirroring.
 
-- [ ] P.0 Scaled benchmarks in `bench/perf` (fib(40), 40000x4000 loop, 3M sort, 3M-word counts, 20M push/set, 50M index) with the process-start baseline subtracted, so 2x gains are visible
+- [x] P.0 Scaled benchmarks in `bench/perf` (fib(40), 40000x4000 loop, 3M sort, 3M-word counts, 20M push/set, 50M index) with the process-start baseline subtracted, so 2x gains are visible
 - [ ] P.1 `push` and `set` return the list directly instead of a `((), List)` tuple (lowering, runtime helpers, codegen; mirrored in Siqod)
 - [ ] P.2 Backend peepholes: cold trap stubs at the end of the function, compare-and-branch fusion, immediate operands, compute into the destination register, no jump to the next block (mirrored)
 - [ ] P.3 Standard-library rewrites (shared, no mirroring): `Map.find` without a heap tuple, one-lookup `counts` and `Map.update`, `sort` with insertion-sorted runs and ping-pong merge without copy-back
@@ -222,3 +222,4 @@ Root causes measured on scaled workloads (fib(40) 3.6x, 160M-iteration loop 4x, 
 - [ ] P.10 Reference-count elision and reuse of dead same-size objects
 - [ ] P.11 Pure-function specialization: compile-time evaluation of literal calls, bounded memoization of pure self-recursive functions
 - [ ] P.12 Register allocator and calling convention: coalescing, leaf functions without frame, scalar pair returns, SIMD list sum/min/max/eq
+- **P.0** `bench/perf/scaled.py` runs `bench/perf/scaled/*.sq` (7 workloads of 0.5-3 s) against Rust `-O`, Node and Python (where tractable) with medians of several runs and the start of an empty program subtracted; the before numbers are in `docs/performance.md`.
