@@ -560,17 +560,34 @@ fn lowering_in_siqod_matches_the_lowering_in_rust() {
     }
     let (mut compared, mut skipped) = (0, 0);
     for (k, case) in cases.iter().enumerate() {
-        let Some(want) = siqod::driver::lowered_text(case) else {
-            skipped += 1;
-            continue;
-        };
-        std::fs::write(&input, case).unwrap();
-        let std_dir = root.join("compiler/std");
-        let out = std::process::Command::new(&exe).arg("sir").arg(&input).arg(&std_dir).output().unwrap();
-        assert!(out.status.success(), "case {k}: the Siqod lowering crashed\n{}\n{case}", String::from_utf8_lossy(&out.stderr));
-        let got = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
-        assert!(got.trim_end() == want.trim_end(), "case {k}: the lowered programs differ\n{case}\n--- rust\n{want}\n--- siqod\n{got}");
-        compared += 1;
+        // The first cases are checked before and after reference counting, the rest after.
+        for rc in if k < 12 { vec![false, true] } else { vec![true] } {
+            let Some(want) = siqod::driver::lowered_text(case, rc) else {
+                skipped += 1;
+                continue;
+            };
+            std::fs::write(&input, case).unwrap();
+            let std_dir = root.join("compiler/std");
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.arg("sir").arg(&input).arg(&std_dir);
+            if rc {
+                cmd.arg("rc");
+            }
+            let out = cmd.output().unwrap();
+            assert!(out.status.success(), "case {k}: the Siqod lowering crashed
+{}
+{case}", String::from_utf8_lossy(&out.stderr));
+            let got = String::from_utf8_lossy(&out.stdout).replace("
+", "
+");
+            assert!(got.trim_end() == want.trim_end(), "case {k} (rc {rc}): the lowered programs differ
+{case}
+--- rust
+{want}
+--- siqod
+{got}");
+            compared += 1;
+        }
     }
     assert!(compared > 100, "{compared} programs compared ({skipped} skipped)");
     let _ = std::fs::remove_dir_all(&scratch);

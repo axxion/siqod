@@ -651,7 +651,17 @@ fn sir_cmd(args: &[String]) -> ExitCode {
     };
     let mut diags = vec![];
     // `--lowered`: the program before `comptime` evaluation and reference counting.
-    let built = if args.iter().any(|a| a == "--lowered") { driver::lowered(&file, &mut diags, Options::default()) } else { driver::build(&file, &mut diags, Options::default()) };
+    // `--lowered --rc` adds reference counting, still without `comptime` evaluation.
+    let built = if args.iter().any(|a| a == "--lowered") {
+        driver::lowered(&file, &mut diags, Options::default()).map(|(mut p, cx)| {
+            if args.iter().any(|a| a == "--rc") {
+                siqod::rc::insert(&mut p, &cx);
+            }
+            (p, cx)
+        })
+    } else {
+        driver::build(&file, &mut diags, Options::default())
+    };
     report(&mut diags, &file);
     let Some((prog, cx)) = built else { return ExitCode::FAILURE };
     print!("{}", prog.print(&cx));

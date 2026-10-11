@@ -75,10 +75,14 @@ pub fn lowered(file: &SourceFile, diags: &mut Vec<Diag>, opts: Options) -> Optio
 }
 
 /// The lowered program of a single file as text (`siq sir --lowered`), `None` when the file does not check.
-pub fn lowered_text(text: &str) -> Option<String> {
+/// With `rc`, reference counting is inserted as well (still without `comptime` evaluation).
+pub fn lowered_text(text: &str, rc: bool) -> Option<String> {
     let file = SourceFile::new("t.sq", text);
     let mut diags = vec![];
-    let (prog, cx) = lowered(&file, &mut diags, Options::default())?;
+    let (mut prog, cx) = lowered(&file, &mut diags, Options::default())?;
+    if rc {
+        crate::rc::insert(&mut prog, &cx);
+    }
     Some(prog.print(&cx))
 }
 
