@@ -15,6 +15,7 @@ pub mod interp;
 pub(crate) mod jit;
 pub mod json;
 pub mod lexer;
+pub mod lock;
 pub mod lower;
 pub mod manifest;
 pub mod lsp;

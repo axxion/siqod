@@ -68,7 +68,7 @@ Work proceeds top to bottom. A task is done when it is implemented, covered by t
 - [x] E.2 Rewrite the 100 references in the shortest idiomatic style the library allows, keeping every case passing; re-measure
 - [x] E.3 One-line forms the measurements justify: statements at the top of a file are `main`, and `print` takes any value
 - [x] E.4 Layout blocks: braces optional where the indentation says the same, with `siq fmt` normalizing; measured against the references
-- [ ] 2.3d Lock file with content hashes, reproducible builds, semantic-version check of the public API
+- [x] 2.3d Lock file with content hashes, reproducible builds, semantic-version check of the public API
 - [ ] 2.4 `comptime` evaluation and `@derive` through it
 - [ ] 2.5 Incremental compilation
 - [ ] 2.6 Reference-count elision
@@ -141,4 +141,5 @@ Work proceeds top to bottom. A task is done when it is implemented, covered by t
 - **E.3** `print[T: Show](value)`, so `print(total)` replaces `print("{total}")`; statements at the top of a file (`let`, `var`, `for`, `while`, `loop`, `if`, `match`, calls) are the body of a synthesized `main` (E0102 if `fn main` also exists), interpreted, native and formatted like any other. The 100 references are scripts now: 132 to 88 tokens per task; on the 25-task subset 45.5 against Python's 46.8. Expression-bodied functions were not worth a new syntax (few helper functions in the tasks).
 - **T.5** `siq fmt` writes the layout that costs the fewest tokens on a real tokenizer: no indentation, no blank lines, a space only where two tokens would lex differently. Everything in the repository was reformatted. 100 references: 73 to 61 real tokens per task; 25-task subset 31.5 against Python's 36.3. `bench/gen/tokens.py` counts with `tiktoken` when available.
 - **E.4** Measured and dropped: with the compact layout, layout blocks need indentation again, and one space per level costs more than the closing-brace lines it removes (60.6 to 60.9 tokens per task, a tab 61.5).
+- **2.3d** `lock.rs`: SHA-256 (own, checked against the standard vectors) over a package's manifest and sources. `siq.lock` pins each dependency (`dep <name> <version> <sha256>`); a build writes it when missing and refuses a dependency whose content differs (`siq lock` accepts the change). `siq lock --release` records the package's public API at its version, and `siq semver` compares the current API with it: a removed or changed item needs a major bump (a minor one before 1.0), a new item a minor one (a patch one before 1.0). Two builds of the same sources are byte-identical (tested). Registry fetching is not part of this.
 

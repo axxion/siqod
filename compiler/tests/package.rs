@@ -309,3 +309,69 @@ fn brief_diagnostics_are_one_line_each() {
     assert!(siq(&dir, &["check", "--brief", "a.sq"]).status.success());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn the_lock_pins_dependencies_by_content() {
+    let pkg = with_dep("lock", "greet = { path = \"../libs/greet\" }", GREET_APP, GREET_LIB, GREET_EXTRA);
+    // The first build writes the lock.
+    assert!(siq(&pkg, &["run"]).status.success());
+    let lock = std::fs::read_to_string(pkg.join("siq.lock")).unwrap();
+    let line = lock.lines().next().unwrap();
+    let parts: Vec<&str> = line.split(' ').collect();
+    assert_eq!(&parts[..3], ["dep", "greet", "1.4.2"]);
+    assert_eq!(parts[3].len(), 64);
+    assert!(siq(&pkg, &["run"]).status.success(), "an unchanged dependency passes");
+    // Changing the dependency's code is caught, and `siq lock` accepts it.
+    let extra = pkg.parent().unwrap().join("libs/greet/src/extra.sq");
+    std::fs::write(&extra, "pub fn mark() -> Str {\n    \"?\"\n}\n").unwrap();
+    let out = siq(&pkg, &["run"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(text(&out.stderr).contains("dependency `greet` differs from siq.lock"), "{}", text(&out.stderr));
+    assert!(siq(&pkg, &["lock"]).status.success());
+    let out = siq(&pkg, &["run"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), "Hello, Ada? ?\n");
+    let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
+}
+
+#[test]
+fn builds_are_reproducible() {
+    let pkg = with_dep("repro", "greet = { path = \"../libs/greet\" }", GREET_APP, GREET_LIB, GREET_EXTRA);
+    let exe = pkg.join("target").join(if cfg!(windows) { "app.exe" } else { "app" });
+    assert!(siq(&pkg, &["build"]).status.success());
+    let first = std::fs::read(&exe).unwrap();
+    std::fs::remove_dir_all(pkg.join("target")).unwrap();
+    assert!(siq(&pkg, &["build"]).status.success());
+    assert!(first == std::fs::read(&exe).unwrap(), "two builds of the same sources differ");
+    let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
+}
+
+#[test]
+fn semver_compares_the_public_api_with_the_release() {
+    let v1 = "pub fn area(w: Int, h: Int) -> Int {\n    w * h\n}\n\npub struct Pt {\n    pub x: Int\n}\n\nfn hidden() -> Int {\n    1\n}\n";
+    let pkg = package("semver", &[("src/main.sq", "print(1)\n"), ("src/shapes.sq", v1)]);
+    // No baseline yet.
+    assert_eq!(siq(&pkg, &["semver"]).status.code(), Some(1));
+    assert!(siq(&pkg, &["lock", "--release"]).status.success());
+    let ok = siq(&pkg, &["semver"]);
+    assert!(ok.status.success(), "{}", text(&ok.stderr));
+    let set_version = |v: &str| {
+        let m = std::fs::read_to_string(pkg.join("siq.toml")).unwrap();
+        let m: String = m.lines().map(|l| if l.starts_with("version") { format!("version = \"{v}\"") } else { l.to_string() }).collect::<Vec<_>>().join("\n");
+        std::fs::write(pkg.join("siq.toml"), m + "\n").unwrap();
+    };
+    // A private change needs nothing; a new public item needs a minor version.
+    std::fs::write(pkg.join("src/shapes.sq"), format!("{v1}\npub fn perimeter(w: Int, h: Int) -> Int {{\n    2 * (w + h)\n}}\n")).unwrap();
+    let out = siq(&pkg, &["semver"]);
+    assert!(!out.status.success());
+    assert!(text(&out.stderr).contains("needs a minor bump") && text(&out.stderr).contains("added: shapes: pub fn perimeter"), "{}", text(&out.stderr));
+    set_version("0.1.1");
+    assert!(siq(&pkg, &["semver"]).status.success(), "before 1.0 a patch step may add items");
+    // Changing a signature is breaking: before 1.0 that needs a minor step.
+    std::fs::write(pkg.join("src/shapes.sq"), v1.replace("w: Int, h: Int", "w: Int, h: Int, d: Int")).unwrap();
+    let out = siq(&pkg, &["semver"]);
+    assert!(text(&out.stderr).contains("needs a major bump") && text(&out.stderr).contains("changed: shapes: pub fn area"), "{}", text(&out.stderr));
+    set_version("0.2.0");
+    assert!(siq(&pkg, &["semver"]).status.success());
+    let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
+}

@@ -13,6 +13,8 @@ const HELP: &str = "siq — Siqod toolchain
 
 USAGE:
     siq new <name>                    Create a package in a new directory
+    siq lock [--release]              Pin dependencies in siq.lock (--release: also record the public API)
+    siq semver                        Check the version against the API recorded by `lock --release`
     siq check [--json|--brief] [file.sq...]
                                       Check files and report diagnostics (--brief: one line each)
     siq build [file.sq] [-o out] [--target windows|linux] [--check-leaks]
@@ -51,6 +53,8 @@ fn main() -> ExitCode {
         "fmt" => fmt_cmd(rest),
         "lsp" => lsp_cmd(),
         "new" => new_cmd(rest),
+        "lock" => lock_cmd(rest),
+        "semver" => semver_cmd(),
         "fix" => fix_cmd(rest),
         "ctx" => ctx_cmd(rest),
         "api" => api_cmd(rest),
@@ -116,6 +120,56 @@ fn sources(args: &[String]) -> Result<Vec<String>, ExitCode> {
     }
 }
 
+fn lock_cmd(args: &[String]) -> ExitCode {
+    let Some(package) = (match current_package() {
+        Ok(p) => p,
+        Err(c) => return c,
+    }) else {
+        eprintln!("error: no `siq.toml` in this directory or above");
+        return ExitCode::from(2);
+    };
+    let result = package.resolve_deps().and_then(|resolved| {
+        let mut lock = siqod::lock::read(&package.root)?.unwrap_or_default();
+        lock.deps = siqod::lock::current_deps(&resolved);
+        if args.iter().any(|a| a == "--release") {
+            lock.api = Some(siqod::lock::Baseline { version: package.manifest.version.clone(), items: siqod::lock::api_items(&package) });
+        }
+        siqod::lock::write(&package.root, &lock)?;
+        Ok((lock.deps.len(), lock.api.as_ref().map(|b| b.items.len())))
+    });
+    match result {
+        Ok((deps, api)) => {
+            println!("wrote {}: {deps} dependencies{}", siqod::lock::LOCK, api.map_or(String::new(), |n| format!(", {n} public items at version {}", package.manifest.version)));
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn semver_cmd() -> ExitCode {
+    let Some(package) = (match current_package() {
+        Ok(p) => p,
+        Err(c) => return c,
+    }) else {
+        eprintln!("error: no `siq.toml` in this directory or above");
+        return ExitCode::from(2);
+    };
+    let verdict = siqod::lock::read(&package.root).and_then(|l| l.ok_or_else(|| format!("no {}; run `siq lock --release` at a release", siqod::lock::LOCK))).and_then(|l| siqod::lock::semver(&package, &l));
+    match verdict {
+        Ok(msg) => {
+            println!("ok: {msg}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn new_cmd(args: &[String]) -> ExitCode {
     let [name] = args else {
         eprintln!("usage: siq new <name>");
@@ -164,7 +218,7 @@ fn load(path: &str) -> Result<SourceFile, ExitCode> {
     let plain = load_plain(path)?;
     match package_of(path) {
         Some(package) => {
-            let deps = package.resolve_deps().map_err(|e| {
+            let deps = package.resolve_deps().and_then(|d| siqod::lock::verify(&package, &d).map(|()| d)).map_err(|e| {
                 eprintln!("error: {e}");
                 ExitCode::from(2)
             })?;
