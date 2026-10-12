@@ -194,3 +194,145 @@ fn run_in_siqod_runs_a_package_directory_like_run_in_rust() {
     assert_eq!(want.status, got.status);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The times a test run reports differ from run to run: `(12 us)` and `"micros":12` become `T`.
+fn without_times(s: &str) -> String {
+    let mut out = String::new();
+    for line in s.lines() {
+        let mut l = line.to_string();
+        if l.ends_with(" us)")
+            && let Some(open) = l.rfind('(')
+        {
+            let inner = &l[open + 1..l.len() - 4];
+            let (cases, _) = inner.rsplit_once(", ").map_or(("", inner), |(c, t)| (c, t));
+            let head = if inner.contains(", ") { format!("{cases}, ") } else { String::new() };
+            l = format!("{}({head}T us)", &l[..open]);
+        }
+        let mut from = 0;
+        while let Some(found) = l[from..].find("\"micros\":") {
+            let start = from + found + "\"micros\":".len();
+            let end = l[start..].find(|c: char| !c.is_ascii_digit()).map_or(l.len(), |e| start + e);
+            l = format!("{}T{}", &l[..start], &l[end..]);
+            from = start + 1;
+        }
+        out.push_str(&l);
+        out.push('\n');
+    }
+    out
+}
+
+/// `test` of `file` in both compilers, in the form and with the options given.
+fn same_test(dir: &Path, file: &Path, extra: &[&str]) {
+    let name = file.file_name().unwrap().to_string_lossy().to_string();
+    std::fs::copy(file, dir.join(&name)).unwrap();
+    let mut args = vec!["test", name.as_str()];
+    args.extend_from_slice(extra);
+    let want = rust(dir, &args);
+    let got = siqod(dir, &args);
+    let label = format!("test {name} {}", extra.join(" "));
+    let (w, g) = (without_times(&rust_in_order(&want)), without_times(&got.stdout));
+    assert_same(&label, &w, &g);
+    assert_eq!(want.status, got.status, "{label}: the exit status differs\n{}", got.stdout);
+    let _ = std::fs::remove_file(dir.join(&name));
+}
+
+#[test]
+fn test_in_siqod_prints_what_test_in_rust_prints() {
+    build();
+    let dir = scratch("test-hand");
+    let mut files = vec![];
+    sources(&manifest().join("tests/cli/test"), &mut files);
+    sources(&manifest().join("../examples"), &mut files);
+    for f in &files {
+        same_test(&dir, f, &[]);
+        same_test(&dir, f, &["--json"]);
+        same_test(&dir, f, &["--no-opt"]);
+    }
+    assert!(files.len() >= 11, "{} programs", files.len());
+    // Several files in one run.
+    let (a, b) = (manifest().join("tests/cli/test/basic.sq"), manifest().join("tests/cli/test/props_pass.sq"));
+    std::fs::copy(&a, dir.join("basic.sq")).unwrap();
+    std::fs::copy(&b, dir.join("props_pass.sq")).unwrap();
+    let args = ["test", "basic.sq", "props_pass.sq"];
+    let (want, got) = (rust(&dir, &args), siqod(&dir, &args));
+    assert_same("test two files", &without_times(&rust_in_order(&want)), &without_times(&got.stdout));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The tests of the compiler written in Siqod run on its own interpreter.
+#[test]
+fn test_in_siqod_runs_the_tests_of_a_package_like_test_in_rust() {
+    build();
+    let pkg = manifest().join("../selfhost");
+    let want = rust(&pkg, &["test"]);
+    let got = siqod(&pkg, &["test"]);
+    // `siq` names the program's file by its absolute path.
+    let root = std::fs::canonicalize(&pkg).unwrap().to_string_lossy().replace('\\', "/");
+    let root = root.trim_start_matches("//?/").to_string();
+    let w = rust_in_order(&want).replace(&format!("{root}/"), "");
+    assert_same("test selfhost", &without_times(&w), &without_times(&got.stdout));
+    assert_eq!(want.status, got.status);
+    assert!(got.stdout.contains(" passed, 0 failed"), "{}", got.stdout);
+}
+
+/// Every file below `dir`, relative, with its contents.
+fn tree(dir: &Path) -> Vec<(String, String)> {
+    fn walk(base: &Path, dir: &Path, out: &mut Vec<(String, String)>) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        let mut entries: Vec<PathBuf> = rd.map(|e| e.unwrap().path()).collect();
+        entries.sort();
+        for p in entries {
+            let rel = p.strip_prefix(base).unwrap().to_string_lossy().replace('\\', "/");
+            if p.is_dir() {
+                out.push((format!("{rel}/"), String::new()));
+                walk(base, &p, out);
+            } else {
+                out.push((rel, std::fs::read_to_string(&p).unwrap().replace("\r\n", "\n")));
+            }
+        }
+    }
+    let mut out = vec![];
+    walk(dir, dir, &mut out);
+    out
+}
+
+#[test]
+fn explain_in_siqod_prints_what_explain_in_rust_prints() {
+    build();
+    let dir = scratch("explain");
+    let all = rust(&dir, &["explain"]);
+    assert!(all.stdout.lines().count() > 90);
+    assert_eq!(all.stdout, siqod(&dir, &["explain"]).stdout);
+    for code in all.stdout.lines().map(|l| l.split(' ').next().unwrap().to_string()).chain(["e0430".to_string(), "E9999".to_string(), "nonsense".to_string(), "".to_string()]) {
+        let (want, got) = (rust(&dir, &["explain", &code]), siqod(&dir, &["explain", &code]));
+        assert_eq!(want.stdout.clone() + &want.stderr, got.stdout, "explain {code}");
+        assert_eq!(want.status, got.status, "explain {code}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn new_in_siqod_creates_what_new_in_rust_creates() {
+    build();
+    let dir = scratch("new");
+    let (a, b) = (dir.join("rust"), dir.join("siqod"));
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    let names = ["hello", "my_pkg2", "nested/deep/proj", "trailing/", "Bad", "1st", "has space", "std", "core", "pkg", "io", "x-y", "", "a.b", "two words/ok"];
+    for name in names {
+        let want = rust(&a, &["new", name]);
+        let got = siqod(&b, &["new", name]);
+        assert_same(&format!("new {name:?}"), &(want.stdout.clone() + &want.stderr), &got.stdout);
+        assert_eq!(want.status, got.status, "new {name:?}");
+        assert_eq!(tree(&a), tree(&b), "new {name:?}: the files differ");
+    }
+    // A name that exists already, and the wrong number of arguments.
+    for args in [vec!["new", "hello"], vec!["new"], vec!["new", "a", "b"]] {
+        let want = rust(&a, &args);
+        let got = siqod(&b, &args);
+        assert_same(&format!("{args:?}"), &(want.stdout.clone() + &want.stderr), &got.stdout);
+        assert_eq!(want.status, got.status, "{args:?}");
+    }
+    assert!(tree(&a).iter().any(|(p, _)| p == "hello/src/main.sq"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

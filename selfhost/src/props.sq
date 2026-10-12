@@ -1,0 +1,638 @@
+// Property tests, as `compiler/src/prop.rs` runs them: random inputs generated from the parameter types, and
+// shrinking of a failing input to a small one. Generation is deterministic (seeded by the property's name), so
+// a failure reproduces on every run.
+use pkg.interp
+use pkg.tyctx
+use pkg.types
+/// Cases run per property.
+pub const CASES=100
+// Candidate inputs tried while shrinking.
+const SHRINK_BUDGET=2000
+const LOW32=4294967295
+const GOLDEN=-7046029254386353131
+const MIX1=-4658895280553007687
+const MIX2=-7723592293110705685
+const FNV_BASIS=-3750763034362895579
+const FNV_PRIME=1099511628211
+// ---------------------------------------------------------------- 64-bit words
+// The generator works on unsigned 64-bit words, held as the `Int` with the same bits.
+fn lo32(a:Int)->Int{
+a&LOW32
+}
+fn hi32(a:Int)->Int{
+(a>>32)&LOW32
+}
+fn join(h:Int,l:Int)->Int{
+let signed=if h>=2147483648{h-4294967296}else{h}
+signed*4294967296+l
+}
+fn add64(a:Int,b:Int)->Int{
+let l=lo32(a)+lo32(b)
+let carry=l>>32
+join((hi32(a)+hi32(b)+carry)&LOW32,l&LOW32)
+}
+fn mul64(a:Int,b:Int)->Int{
+let a0=a&65535
+let a1=(a>>16)&65535
+let a2=(a>>32)&65535
+let a3=(a>>48)&65535
+let b0=b&65535
+let b1=(b>>16)&65535
+let b2=(b>>32)&65535
+let b3=(b>>48)&65535
+let c0=a0*b0
+let c1=a0*b1+a1*b0
+let c2=a0*b2+a1*b1+a2*b0
+let c3=a0*b3+a1*b2+a2*b1+a3*b0
+let r0=c0&65535
+let t1=c1+(c0>>16)
+let r1=t1&65535
+let t2=c2+(t1>>16)
+let r2=t2&65535
+let t3=c3+(t2>>16)
+let r3=t3&65535
+join(r3*65536+r2,r1*65536+r0)
+}
+// Logical shift right by `k` (1 to 63).
+fn lsr(a:Int,k:Int)->Int{
+let mask=if k==1{9223372036854775807}else{(1<<(64-k))-1}
+(a>>k)&mask
+}
+/// `a % n` for the unsigned word `a` and a small positive `n`.
+fn rem64(a:Int,n:Int)->Int{
+let high=hi32(a)%n
+let radix=4294967296%n
+((high*radix)%n+lo32(a)%n)%n
+}
+fn seed(name:Str)->Int{
+var h=FNV_BASIS
+for i in 0..name.byte_len(){
+h=mul64(h^name.byte_at(i),FNV_PRIME)
+}
+h
+}
+// ---------------------------------------------------------------- generation
+struct Gen{
+cx:tyctx.Cx
+state:Int
+}
+impl Gen{
+fn next(mut self)->Int{
+self.state=add64(self.state,GOLDEN)
+var z=self.state
+z=mul64(z^lsr(z,30),MIX1)
+z=mul64(z^lsr(z,27),MIX2)
+z^lsr(z,31)
+}
+/// Uniform in `0..n` (`n > 0`).
+fn below(mut self,n:Int)->Int{
+rem64(self.next(),n)
+}
+fn one_in(mut self,n:Int)->Bool{
+self.below(n)==0
+}
+fn char_code(mut self)->Int{
+if self.one_in(8){
+let table=[48,32,90,233,223,20013,128512,10]
+table[self.below(8)]
+}else{
+97+self.below(26)
+}
+}
+fn chars_of(mut self,n:Int)->Str{
+var parts:List[Str]=[]
+for _i in 0..n{
+parts.push("{Char.from_code_unchecked(self.char_code())}")
+}
+Str.join_all(parts)
+}
+fn list(mut self,elem:types.Ty,size:Int)->Res[List[interp.Rv],Str]{
+let n=self.below(size/4+2)
+var out:List[interp.Rv]=[]
+for _i in 0..n{
+out.push(self.value(elem,size)?)
+}
+ok(out)
+}
+/// A random value of type `t`; `size` bounds magnitudes and lengths.
+fn value(mut self,t:types.Ty,size:Int)->Res[interp.Rv,Str]{
+match t{
+TInt(it)=>{
+if it==types.IntTy.U64{
+if self.one_in(10){
+let k=self.below(5)
+return ok(match k{
+0=>interp.Rv.RInt(0)
+1=>interp.Rv.RInt(1)
+2=>interp.Rv.RInt(0)
+3=>interp.Rv.RInt(0)
+_=>interp.Rv.RBig(-1)
+})
+}
+let n=self.below(2*size+1)-size
+return ok(interp.Rv.RInt(if n<0{0}else{n}))
+}
+let bounds=int_range(it)
+if self.one_in(10){
+let k=self.below(5)
+let lo=bounds.0
+let hi=bounds.1
+let edge=if k==0{0}else if k==1{1}else if k==2{-1}else if k==3{lo}else{hi}
+return ok(interp.Rv.RInt(clamp(edge,lo,hi)))
+}
+let n=self.below(2*size+1)-size
+ok(interp.Rv.RInt(clamp(n,bounds.0,bounds.1)))
+}
+TFloat(ft)=>{
+var x=0.0
+if self.one_in(10){
+let k=self.below(4)
+x=if k==0{0.0}else if k==1{1.0}else if k==2{-1.0}else{0.5}
+}else{
+let whole=(self.below(2*size+1)-size).to[Float]()
+x=whole+self.below(1000).to[Float]()/1000.0
+}
+match ft{
+F32=>ok(interp.Rv.RFloat(x.to[F32]().to[Float]()))
+F64=>ok(interp.Rv.RFloat(x))
+}
+}
+TBool=>ok(interp.Rv.RBool(self.one_in(2)))
+TChar=>ok(interp.Rv.RChar(self.char_code()))
+TStr=>{
+let n=self.below(size/2+1)
+ok(interp.Rv.RStr(self.chars_of(n)))
+}
+TUnit=>ok(interp.Rv.RUnit)
+TTuple(ts)=>{
+var out:List[interp.Rv]=[]
+for x in ts{
+out.push(self.value(x,size)?)
+}
+ok(interp.Rv.RAgg(out))
+}
+TBuiltin(b,args)=>{
+match b{
+List=>ok(interp.Rv.RList(self.list(args[0],size)?))
+_=>err("cannot generate values of type `{self.cx.show(t)}`")
+}
+}
+TAdt(id,args)=>{
+let def=self.cx.adts[id]
+let m=adt_map(def,args)
+match def.kind{
+StructKind(fs)=>{
+if def.item.is_some()and(def.name=="Map"or def.name=="Set"){
+var keys=sort_vals(self.list(args[0],size)?)
+keys=dedup_vals(keys)
+if def.name=="Set"{
+return ok(interp.Rv.RAgg([interp.Rv.RList(keys),interp.Rv.RList([])]))
+}
+var values:List[interp.Rv]=[]
+for _k in keys{
+values.push(self.value(args[1],size)?)
+}
+return ok(interp.Rv.RAgg([interp.Rv.RList(keys),interp.Rv.RList(values),interp.Rv.RList([])]))
+}
+var out:List[interp.Rv]=[]
+for f in fs{
+out.push(self.value(sub(f.ty,m),size)?)
+}
+ok(interp.Rv.RAgg(out))
+}
+EnumKind(vs)=>{
+// Small sizes prefer variants without fields, so recursive types stay finite.
+var leaves:List[Int]=[]
+for i in 0..vs.len(){
+if vs[i].fields.is_empty(){
+leaves.push(i)
+}
+}
+let i=if size<2 and not leaves.is_empty(){leaves[self.below(leaves.len())]}else{self.below(vs.len())}
+var fields:List[interp.Rv]=[]
+for f in vs[i].fields{
+fields.push(self.value(sub(f.ty,m),size/2)?)
+}
+ok(interp.Rv.RVariant(i,fields))
+}
+}
+}
+_=>err("cannot generate values of type `{self.cx.show(t)}`")
+}
+}
+}
+fn clamp(x:Int,lo:Int,hi:Int)->Int{
+if x<lo{lo}else if x>hi{hi}else{x}
+}
+// The range of an integer type that fits `Int`.
+fn int_range(it:types.IntTy)->(Int,Int){
+match it{
+I8=>(-128,127)
+I16=>(-32768,32767)
+I32=>(-2147483648,2147483647)
+I64=>(-9223372036854775807-1,9223372036854775807)
+U8=>(0,255)
+U16=>(0,65535)
+U32=>(0,4294967295)
+U64=>(0,9223372036854775807)
+}
+}
+fn adt_map(def:types.AdtDef,args:List[types.Ty])->Map[Str,types.Ty]{
+var m:Map[Str,types.Ty]=Map.new()
+for i in 0..def.generics.len(){
+if i<args.len(){
+let _p=m.insert(def.generics[i],args[i])
+}
+}
+m
+}
+// Substitution of a bare generic parameter only.
+fn sub(t:types.Ty,m:Map[Str,types.Ty])->types.Ty{
+match t{
+TParam(n)=>m.get(n).unwrap_or(t)
+_=>t
+}
+}
+fn sort_vals(xs:List[interp.Rv])->List[interp.Rv]{
+if xs.len()<2{
+return xs
+}
+let mid=xs.len()/2
+var left:List[interp.Rv]=[]
+var right:List[interp.Rv]=[]
+for i in 0..xs.len(){
+if i<mid{
+left.push(xs[i])
+}else{
+right.push(xs[i])
+}
+}
+let a=sort_vals(left)
+let b=sort_vals(right)
+var out:List[interp.Rv]=List.with_capacity(xs.len())
+var i=0
+var j=0
+while i<a.len()and j<b.len(){
+if interp.cmp_vals(b[j],a[i])<0{
+out.push(b[j])
+j+=1
+}else{
+out.push(a[i])
+i+=1
+}
+}
+while i<a.len(){
+out.push(a[i])
+i+=1
+}
+while j<b.len(){
+out.push(b[j])
+j+=1
+}
+out
+}
+fn dedup_vals(xs:List[interp.Rv])->List[interp.Rv]{
+var out:List[interp.Rv]=[]
+for x in xs{
+if out.is_empty()or interp.cmp_vals(out[out.len()-1],x)!=0{
+out.push(x)
+}
+}
+out
+}
+// ---------------------------------------------------------------- shrinking
+fn halves_str(cs:List[Char])->List[List[Char]]{
+if cs.len()<2{
+return[]
+}
+let mid=cs.len()/2
+var a:List[Char]=[]
+var b:List[Char]=[]
+for i in 0..cs.len(){
+if i<mid{
+a.push(cs[i])
+}else{
+b.push(cs[i])
+}
+}
+[a,b]
+}
+fn halves_vals(xs:List[interp.Rv])->List[List[interp.Rv]]{
+if xs.len()<2{
+return[]
+}
+let mid=xs.len()/2
+var a:List[interp.Rv]=[]
+var b:List[interp.Rv]=[]
+for i in 0..xs.len(){
+if i<mid{
+a.push(xs[i])
+}else{
+b.push(xs[i])
+}
+}
+[a,b]
+}
+fn text_of(cs:List[Char])->Str{
+var parts:List[Str]=[]
+for c in cs{
+parts.push("{c}")
+}
+Str.join_all(parts)
+}
+fn without_chars(cs:List[Char],i:Int)->List[Char]{
+var out:List[Char]=[]
+for k in 0..cs.len(){
+if k!=i{
+out.push(cs[k])
+}
+}
+out
+}
+fn without_vals(xs:List[interp.Rv],i:Int)->List[interp.Rv]{
+var out:List[interp.Rv]=[]
+for k in 0..xs.len(){
+if k!=i{
+out.push(xs[k])
+}
+}
+out
+}
+fn same_int(a:Int,b:Int)->Bool{
+a==b
+}
+fn int_shrinks(x:Int,it:types.IntTy)->List[interp.Rv]{
+let bounds=int_range(it)
+var cands:List[Int]=[0,x/2,x-(if x>0{1}else{-1})]
+if x<0 and x!=bounds.0 and x!=-9223372036854775807-1{
+cands.push(-x)
+}
+// Consecutive duplicates are dropped, like `Vec::dedup`.
+var out:List[interp.Rv]=[]
+var prev=0
+var first=true
+for c in cands{
+if first or c!=prev{
+if c!=x and c>=bounds.0 and c<=bounds.1{
+out.push(interp.Rv.RInt(c))
+}
+}
+prev=c
+first=false
+}
+out
+}
+/// `fs` with one field replaced by each of its shrinks.
+fn field_shrinks(cx:tyctx.Cx,fs:List[interp.Rv],ts:List[types.Ty])->List[List[interp.Rv]]{
+var out:List[List[interp.Rv]]=[]
+for i in 0..ts.len(){
+if i<fs.len(){
+for c in shrinks(cx,fs[i],ts[i]){
+var d=fs
+d.set(i,c)
+out.push(d)
+}
+}
+}
+out
+}
+/// Simpler values than `v`, simplest first.
+fn shrinks(cx:tyctx.Cx,v:interp.Rv,t:types.Ty)->List[interp.Rv]{
+var out:List[interp.Rv]=[]
+match v{
+RInt(x)=>{
+if x!=0{
+match t{
+TInt(it)=>{
+for c in int_shrinks(x,it){
+out.push(c)
+}
+}
+_=>{
+for c in int_shrinks(x,types.IntTy.I64){
+out.push(c)
+}
+}
+}
+}
+}
+RBig(p)=>{
+// A `U64` above the largest `Int`: half of it, and one less.
+out.push(interp.Rv.RInt(0))
+out.push(interp.Rv.RInt(lsr(p,1)))
+if p==-9223372036854775807-1{
+out.push(interp.Rv.RInt(9223372036854775807))
+}else{
+out.push(interp.Rv.RBig(p-1))
+}
+}
+RFloat(x)=>{
+if x!=0.0 and x==x and x-x==0.0{
+var whole=x
+if x>-9000000000000000000.0 and x<9000000000000000000.0{
+whole=x.to[Int]().to[Float]()
+if whole==0.0 and x<0.0{
+whole=-1.0*0.0
+}
+}
+for c in[0.0,whole,x/2.0]{
+if c!=x{
+out.push(interp.Rv.RFloat(c))
+}
+}
+}
+}
+RBool(b)=>{
+if b{
+out.push(interp.Rv.RBool(false))
+}
+}
+RChar(c)=>{
+if c!=97{
+out.push(interp.Rv.RChar(97))
+}
+}
+RStr(s)=>{
+if not s.is_empty(){
+let cs=s.chars()
+out.push(interp.Rv.RStr(""))
+for part in halves_str(cs){
+out.push(interp.Rv.RStr(text_of(part)))
+}
+let cap=if cs.len()<16{cs.len()}else{16}
+for i in 0..cap{
+out.push(interp.Rv.RStr(text_of(without_chars(cs,i))))
+}
+for i in 0..cap{
+if cs[i].code()!=97{
+var d=cs
+d.set(i,'a')
+out.push(interp.Rv.RStr(text_of(d)))
+}
+}
+}
+}
+RList(xs)=>{
+if not xs.is_empty(){
+var elem=t
+match t{
+TBuiltin(_,args)=>elem=args[0]
+_=>{}
+}
+out.push(interp.Rv.RList([]))
+for part in halves_vals(xs){
+out.push(interp.Rv.RList(part))
+}
+let cap=if xs.len()<32{xs.len()}else{32}
+for i in 0..cap{
+out.push(interp.Rv.RList(without_vals(xs,i)))
+}
+for i in 0..cap{
+for c in shrinks(cx,xs[i],elem){
+var d=xs
+d.set(i,c)
+out.push(interp.Rv.RList(d))
+}
+}
+}
+}
+RAgg(fs)=>{
+match t{
+TTuple(ts)=>{
+for f in field_shrinks(cx,fs,ts){
+out.push(interp.Rv.RAgg(f))
+}
+}
+TAdt(id,args)=>{
+let def=cx.adts[id]
+if def.item.is_some()and(def.name=="Map"or def.name=="Set"){
+// Shrink only to empty: keys and values must stay aligned and sorted.
+match fs[0]{
+RList(keys)=>{
+if not keys.is_empty(){
+out.push(interp.Rv.RAgg(fs.map(|_x|interp.Rv.RList([]))))
+}
+}
+_=>{}
+}
+}else{
+match def.kind{
+StructKind(defs)=>{
+let m=adt_map(def,args)
+let ts=defs.map(|f|sub(f.ty,m))
+for f in field_shrinks(cx,fs,ts){
+out.push(interp.Rv.RAgg(f))
+}
+}
+EnumKind(_)=>{}
+}
+}
+}
+_=>{}
+}
+}
+RVariant(i,fs)=>{
+match t{
+TAdt(id,args)=>{
+let def=cx.adts[id]
+match def.kind{
+EnumKind(vs)=>{
+// A variant without fields that comes earlier is simpler.
+for j in 0..vs.len(){
+if vs[j].fields.is_empty()and j!=i and(not fs.is_empty()or j<i){
+out.push(interp.Rv.RVariant(j,[]))
+}
+}
+let m=adt_map(def,args)
+let ts=vs[i].fields.map(|f|sub(f.ty,m))
+for f in field_shrinks(cx,fs,ts){
+out.push(interp.Rv.RVariant(i,f))
+}
+}
+StructKind(_)=>{}
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+out
+}
+// ---------------------------------------------------------------- running
+/// What a property run found: `none` when it held, else the message; and the cases run.
+pub struct Outcome{
+pub failure:Opt[Str]
+pub cases:Int
+}
+/// The message of the trap `fid` ends in when run with `args` on a fresh interpreter (no memory, no tables,
+/// but what `it` learned about the functions).
+fn trap_of(mut it:interp.Interp,fid:Int,args:List[interp.Rv])->Opt[Str]{
+it.reset()
+var a=args
+match it.call(fid,own a){
+ok(_)=>none
+err(m)=>some(m)
+}
+}
+/// Run the property `name` (function `fid` with parameters `params`) over `CASES` generated inputs; on failure,
+/// shrink the input and report it. `template` is an interpreter to copy for each call.
+pub fn run(mut template:interp.Interp,name:Str,fid:Int,params:List[Str])->Outcome{
+let tys=template.funcs[fid].params
+var g=Gen{cx:template.cx,state:seed(name)}
+for case in 0..CASES{
+var args:List[interp.Rv]=[]
+for t in tys{
+match g.value(t,case){
+ok(v)=>args.push(v)
+err(msg)=>return Outcome{failure:some(msg),cases:case}
+}
+}
+match trap_of(mut template,fid,args){
+none=>{}
+some(first)=>{
+var trap=first
+// Shrink one argument at a time while the property still fails.
+var steps=0
+var tried=0
+var current=args
+var searching=true
+while searching{
+searching=false
+var i=0
+while i<current.len()and not searching and tried<=SHRINK_BUDGET{
+for c in shrinks(template.cx,current[i],tys[i]){
+if searching or tried>SHRINK_BUDGET{
+break
+}
+tried+=1
+if tried>SHRINK_BUDGET{
+break
+}
+var next=current
+next.set(i,c)
+match trap_of(mut template,fid,next){
+some(m)=>{
+current=next
+trap=m
+steps+=1
+searching=true
+}
+none=>{}
+}
+}
+i+=1
+}
+}
+var shown:List[Str]=[]
+for k in 0..params.len(){
+if k<current.len()and k<tys.len(){
+shown.push("{params[k]} = {template.show_nested(current[k], tys[k])}")
+}
+}
+return Outcome{failure:some("falsified by {shown.join(", ")} (case {case+1}, {steps} shrinks): {trap}"),cases:case+1}
+}
+}
+}
+Outcome{failure:none,cases:CASES}
+}

@@ -1,0 +1,122 @@
+// `selfhost test`: run the `test` and `prop` blocks of programs, as `siq test` does.
+use std.fs
+use std.time
+use pkg.build
+use pkg.diag
+use pkg.front
+use pkg.host
+use pkg.interp
+use pkg.lower
+use pkg.proc
+use pkg.props
+use pkg.runner
+// A test that ran: its file, name, the message when it failed, how long it took in microseconds and, for a
+// property, the cases generated (-1 for a test).
+struct Ran{
+file:Str
+name:Str
+failure:Opt[Str]
+micros:Int
+cases:Int
+}
+fn json_line(r:Ran)->Str{
+let error=match r.failure{
+some(m)=>diag.json_str(m)
+none=>"null"
+}
+let cases=if r.cases>=0{",\"cases\":{r.cases}"}else{""}
+"\{\"file\":{diag.json_str(r.file)},\"test\":{diag.json_str(r.name)},\"ok\":{r.failure.is_none()},\"micros\":{r.micros}{cases},\"error\":{error}\}"
+}
+fn text_line(r:Ran)->Str{
+match r.failure{
+none=>{
+let cases=if r.cases>=0{"{r.cases} cases, "}else{""}
+"ok    {r.file} \"{r.name}\" ({cases}{r.micros} us)"
+}
+some(m)=>"FAIL  {r.file} \"{r.name}\": {m}"
+}
+}
+/// `test [FILE...] [--json] [--no-opt|--opt=LIST] [--std DIR]`: run the tests of each file (of the package around
+/// the working directory when none is named). Status 1 when one fails.
+pub fn cli(args:List[Str])!fs!env!io!unsafe!ffi!time{
+let o=runner.parse_opts(args)
+var mains:List[Str]=[]
+if o.paths.is_empty(){
+match runner.input_of(""){
+ok(p)=>mains.push(p)
+err(e)=>{
+print("error: {e}")
+proc.quit(2)
+}
+}
+}else{
+for p in o.paths{
+mains.push(front.main_file(p))
+}
+}
+var passed=0
+var failed=0
+var json_out:List[Str]=[]
+for main_path in mains{
+let built=front.program_diag_at(main_path,build.std_dir(o.stddir),true,true,o.passes)
+let checked=match built{
+ok(r)=>r
+err(f)=>{
+if f.message!=""{
+print(build.error_text(f.message))
+proc.quit(2)
+}else{
+print(diag.render_human(f.diags,f.source).trim())
+}
+failed+=1
+continue
+}
+}
+if not checked.1.is_empty(){
+print(diag.render_human(checked.1,checked.2).trim())
+}
+let p=checked.0
+var it=interp.new_runner(p.0,p.1,host.make([],false))
+var ran:List[Ran]=[]
+// Tests first, then properties, each in the order of the program.
+for t in p.5{
+if not t.is_prop{
+it.reset()
+let start=time.now()
+var failure:Opt[Str]=none
+match it.call(t.fid,own[]){
+ok(_)=>{}
+err(m)=>failure=some(m)
+}
+ran.push(Ran{file:main_path,name:t.name,failure:failure,micros:time.elapsed(start).nanos()/1000,cases:-1})
+}
+}
+for t in p.5{
+if t.is_prop{
+let start=time.now()
+let r=props.run(mut it,t.name,t.fid,t.params)
+ran.push(Ran{file:main_path,name:t.name,failure:r.failure,micros:time.elapsed(start).nanos()/1000,cases:r.cases})
+}
+}
+for r in ran{
+if r.failure.is_none(){
+passed+=1
+}else{
+failed+=1
+}
+if o.json{
+json_out.push(json_line(r))
+}else{
+print(text_line(r))
+}
+}
+}
+if o.json{
+print("\{\"passed\":{passed},\"failed\":{failed},\"tests\":[{json_out.join(",")}]\}")
+}else{
+print("\n{passed} passed, {failed} failed")
+}
+if failed>0{
+proc.quit(1)
+}
+}
