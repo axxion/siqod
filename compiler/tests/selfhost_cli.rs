@@ -144,7 +144,7 @@ fn run_in_siqod_prints_what_run_in_rust_prints_on_hand_written_programs() {
         same_run(&dir, f, &[], &["x", "y z"]);
         same_run(&dir, f, &["--no-opt"], &[]);
     }
-    assert!(files.len() >= 14, "{} programs", files.len());
+    assert!(files.len() >= 19, "{} programs", files.len());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -157,14 +157,12 @@ fn run_in_siqod_prints_what_run_in_rust_prints_on_the_programs_of_the_repository
     for d in ["tests/heap", "tests/lib", "tests/opt", "tests/opt_traps", "tests/comptime", "tests/comptime_err"] {
         sources(&manifest().join(d), &mut files);
     }
-    // Tasks need a scheduler (not in the Siqod interpreter yet).
-    files.retain(|f| !std::fs::read_to_string(f).unwrap().contains("std.task"));
     let mut count = 0;
     for f in &files {
         same_run(&dir, f, &[], &[]);
         count += 1;
     }
-    assert!(count >= 100, "{count} programs");
+    assert!(count >= 105, "{count} programs");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -248,7 +246,7 @@ fn test_in_siqod_prints_what_test_in_rust_prints() {
         same_test(&dir, f, &["--json"]);
         same_test(&dir, f, &["--no-opt"]);
     }
-    assert!(files.len() >= 11, "{} programs", files.len());
+    assert!(files.len() >= 12, "{} programs", files.len());
     // Several files in one run.
     let (a, b) = (manifest().join("tests/cli/test/basic.sq"), manifest().join("tests/cli/test/props_pass.sq"));
     std::fs::copy(&a, dir.join("basic.sq")).unwrap();

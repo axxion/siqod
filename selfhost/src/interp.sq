@@ -3,6 +3,7 @@
 // operations are the pure ones (effects trap). Integers are held in 64 bits: a value of a
 // `U64` type above the largest `Int` is `RBig`, its two's complement pattern (see `wide`).
 use std.math
+use std.task
 use pkg.sir
 use pkg.tyctx
 use pkg.types
@@ -23,6 +24,50 @@ RList(List[Rv])
 RRange(Int,Int)
 }
 pub const MAX_DEPTH=10000
+/// What a task waits for.
+@derive(Eq)
+pub enum Wait{
+WNone
+WJoin(Int)
+WRecv(Int)
+WScope(Int)
+// Any send or close on any channel.
+WActivity
+}
+pub struct TaskState{
+pub done:Bool
+pub result:Opt[Res[Rv,Str]]
+pub joined:Bool
+pub waiting:Wait
+// The functions a failing task passed through.
+pub trace:List[Str]
+}
+pub struct ChanState{
+pub queue:List[Rv]
+pub closed:Bool
+}
+/// The scheduler of the tasks of a program (`std.task`): each task runs on a native task of its own, but only the one
+/// that holds the turn does, and the whole state travels with the turn (see `sched.sq`).
+pub struct Sched{
+pub current:Int
+pub ready:List[Int]
+pub tasks:List[TaskState]
+pub chans:List[ChanState]
+pub scopes:List[List[Int]]
+pub deadlock:Bool
+// The channel each task waits on for the turn.
+pub gos:List[task.Channel[Sched]]
+// The trace of the failure of a task that is being handed to the task that joined it.
+pub pending:List[Str]
+}
+impl Send for Sched{
+}
+pub fn new_sched()->Sched{
+Sched{current:0,ready:[],tasks:[TaskState{done:false,result:none,joined:true,waiting:Wait.WNone,trace:[]}],chans:[],scopes:[],deadlock:false,gos:[],pending:[]}
+}
+/// The operations on tasks: the operation, its arguments, the scheduler and the task asking; the result and the
+/// scheduler afterwards.
+pub type Tasks=|Str,List[Rv],Sched,Int|->(Res[Rv,Str],Sched)
 fn mk_unsigned(p:Int)->Rv{
 if p>=0{
 Rv.RInt(p)
@@ -829,22 +874,26 @@ pub max_depth:Int
 /// Remaining instruction budget (guards `comptime` against runaway loops).
 pub fuel:Int
 mem:List[MemBlock]
-kills:Map[Int,Kills]
+pub kills:Map[Int,Kills]
 // The words of the memo tables of `opt` (`memo.load`, `memo.store`), by address; absent is zero.
 memo:Map[Int,Int]
 // Whether library operations with effects trap (`comptime` code is pure), or go to `host`.
 pure:Bool
 // Performs the operations with effects (`io.print`, `fs.sys_read`, ...); see `host.sq`.
-host:|Str,List[Rv]|->Res[Rv,Str]
+pub host:|Str,List[Rv]|->Res[Rv,Str]
 // Names of the functions a trap passed through, innermost first.
 pub frames:List[Str]
+pub sched:Sched
+pub tasks:Tasks
+// The task this interpreter runs.
+pub me:Int
 }
 pub fn new_interp(funcs:List[sir.Func],cx:tyctx.Cx)->Interp{
-Interp{funcs:funcs,cx:cx,depth:0,max_depth:MAX_DEPTH,fuel:MAX_INT_FUEL,mem:[],kills:Map.new(),memo:Map.new(),pure:true,host:|n,a|err("`{n}` is not available"),frames:[]}
+Interp{funcs:funcs,cx:cx,depth:0,max_depth:MAX_DEPTH,fuel:MAX_INT_FUEL,mem:[],kills:Map.new(),memo:Map.new(),pure:true,host:|n,a|err("`{n}` is not available"),frames:[],sched:new_sched(),tasks:|n,a,s,m|(err("`{n}` is not available"),s),me:0}
 }
 /// An interpreter for running a program: effects go to `host`.
 pub fn new_runner(funcs:List[sir.Func],cx:tyctx.Cx,host:|Str,List[Rv]|->Res[Rv,Str])->Interp{
-Interp{funcs:funcs,cx:cx,depth:0,max_depth:MAX_DEPTH,fuel:MAX_INT_FUEL,mem:[],kills:Map.new(),memo:Map.new(),pure:false,host:host,frames:[]}
+Interp{funcs:funcs,cx:cx,depth:0,max_depth:MAX_DEPTH,fuel:MAX_INT_FUEL,mem:[],kills:Map.new(),memo:Map.new(),pure:false,host:host,frames:[],sched:new_sched(),tasks:|n,a,s,m|(err("`{n}` is not available yet"),s),me:0}
 }
 const MAX_INT_FUEL=9223372036854775807
 fn pure_blocked(head:Str)->Bool{
@@ -1096,6 +1145,7 @@ self.depth=0
 self.mem=[]
 self.memo=Map.new()
 self.frames=[]
+self.sched=new_sched()
 }
 pub fn call(mut self,fid:Int,own args:List[Rv])->Res[Rv,Str]{
 if self.depth>=self.max_depth{
@@ -2154,6 +2204,18 @@ fn builtin(mut self,raw_name:Str,own given:List[Rv],tys:List[types.Ty],ret:types
 if pure_blocked(raw_name.split(".")[0]){
 if self.pure{
 return err("`comptime` code must be pure, but it called `{raw_name}`")
+}
+if raw_name.starts_with("task."){
+let run=self.tasks
+let r=run(raw_name,given,self.sched,self.me)
+self.sched=r.1
+if not self.sched.pending.is_empty(){
+for f in self.sched.pending{
+self.frames.push(f)
+}
+self.sched.pending=[]
+}
+return r.0
 }
 let hook=self.host
 return hook(raw_name,given)
