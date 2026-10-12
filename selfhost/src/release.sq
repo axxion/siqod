@@ -1,0 +1,240 @@
+// `selfhost lock` and `selfhost semver`: pin the dependencies and the public API a release promised
+// (`compiler/src/lock.rs`).
+use std.fs
+use pkg.build
+use pkg.lockfile
+use pkg.manifest
+use pkg.proc
+use pkg.tools
+// `pub fn get` for `pub fn get(url:Str)->Str`, `pub struct P` for `pub struct P{`.
+fn key(line:Str)->Str{
+var end=line.byte_len()
+for i in 0..line.byte_len(){
+let b=line.byte_at(i)
+if end==line.byte_len()and(b==40 or b==123 or b==91 or b==58 or b==61){
+end=i
+}
+}
+line.byte_slice(0,end).trim()
+}
+// `items` kept sorted by key, as a `BTreeMap` keeps them.
+fn put(mut keys:List[Str],mut values:List[Str],k:Str,v:Str){
+var at=0
+while at<keys.len()and keys[at]<k{
+at+=1
+}
+if at<keys.len()and keys[at]==k{
+values.set(at,v)
+}else{
+keys.insert(at,k)
+values.insert(at,v)
+}
+}
+/// The public API of the package: one record per public item and per public method, keyed by module and
+/// signature head, valued by the full signature without docs.
+pub fn api_items(p:manifest.Package,stddir:Str)->(List[Str],List[Str])!fs{
+var keys:List[Str]=[]
+var values:List[Str]=[]
+let src="{p.root}/src/"
+for path in manifest.sources(p){
+let text=match fs.read_text(path){
+ok(t)=>t
+err(_)=>continue
+}
+let rel=path.byte_slice(src.byte_len(),path.byte_len())
+let module=rel.byte_slice(0,rel.byte_len()-3)
+match tools.load_plain(module,text,stddir){
+ok(project)=>{
+for chunk in tools.api(project,none).split("\n\n"){
+var lines:List[Str]=[]
+for l in chunk.split("\n"){
+let t=l.trim()
+if not l.trim().starts_with("///")and not t.is_empty(){
+lines.push(t)
+}
+}
+if lines.is_empty(){
+continue
+}
+let head=lines[0]
+if head.starts_with("impl"){
+for k in 1..lines.len(){
+if lines[k]!="\}"{
+put(mut keys,mut values,"{module}: {head} {key(lines[k])}",lines[k])
+}
+}
+}else{
+put(mut keys,mut values,"{module}: {key(head)}",lines.join("|"))
+}
+}
+}
+err(_)=>{}
+}
+}
+(keys,values)
+}
+// 0 none, 1 patch, 2 minor, 3 major.
+fn part(v:Str,i:Int)->Int{
+let ps=v.split(".")
+if i<ps.len(){
+ps[i].int()
+}else{
+0
+}
+}
+/// How far `new` is from `old`: a major, minor or patch step (before 1.0 each is one step down).
+pub fn bump_between(old:Str,new:Str)->Int{
+let o=[part(old,0),part(old,1),part(old,2)]
+let n=[part(new,0),part(new,1),part(new,2)]
+var higher=false
+for i in 0..3{
+if not higher{
+if n[i]>o[i]{
+higher=true
+}else if n[i]<o[i]{
+return 0
+}
+}
+}
+if not higher{
+return 0
+}
+let step=if n[0]>o[0]{3}else if n[1]>o[1]{2}else{1}
+// Before 1.0 the minor version is the breaking one.
+if o[0]==0 and n[0]==0{
+if step==2{
+return 3
+}
+if step==1{
+return 2
+}
+}
+step
+}
+fn list(label:Str,v:List[Str])->Str{
+if v.is_empty(){
+""
+}else{
+"\n  {label}: {v.join(", ")}"
+}
+}
+/// The verdict of `semver`: `ok` with a summary, or `err` with what the version must be.
+pub fn semver(p:manifest.Package,l:lockfile.Lock,stddir:Str)->Res[Str,Str]!fs{
+let base=match l.api{
+some(b)=>b
+none=>return err("{lockfile.LOCK} has no API baseline; run `siq lock --release` at a release")
+}
+let now=api_items(p,stddir)
+var removed:List[Str]=[]
+var changed:List[Str]=[]
+var added:List[Str]=[]
+for i in 0..base.keys.len(){
+let at=now.0.index_of(base.keys[i])
+match at{
+none=>removed.push(base.keys[i])
+some(j)=>{
+if now.1[j]!=base.values[i]{
+changed.push(base.keys[i])
+}
+}
+}
+}
+for k in now.0{
+if not base.keys.contains(k){
+added.push(k)
+}
+}
+let need=if not removed.is_empty()or not changed.is_empty(){3}else if not added.is_empty(){2}else{0}
+let have=bump_between(base.version,p.manifest.version)
+let detail="{list("removed", removed)}{list("changed", changed)}{list("added", added)}"
+if have>=need{
+ok("version {p.manifest.version} after {base.version}: {removed.len() + changed.len()} item(s) removed or changed, {added.len()} added{detail}")
+}else{
+let wanted=if need==3{"major"}else{"minor"}
+err("the public API changed since {base.version} but the version is {p.manifest.version}: it needs a {wanted} bump{detail}")
+}
+}
+fn current(stddir:Str)->manifest.Package!fs!io!unsafe!ffi{
+match manifest.find("."){
+ok(found)=>{
+match found{
+some(p)=>return p
+none=>print("error: no `siq.toml` in this directory or above")
+}
+}
+err(e)=>print("error: {e}")
+}
+proc.quit(2)
+manifest.Package{root:".",manifest:manifest.Manifest{name:"",version:"",edition:"",allow:[],deps:[]}}
+}
+/// `lock [--release] [--std DIR]`: pin the dependencies in `siq.lock` (`--release`: also record the public API).
+pub fn lock_cli(args:List[Str])!fs!io!unsafe!ffi{
+var stddir=""
+for k in 0..args.len(){
+if args[k]=="--std"and k+1<args.len(){
+stddir=args[k+1]
+}
+}
+let p=current(stddir)
+let resolved=match manifest.resolve_deps(p){
+ok(r)=>r
+err(e)=>{
+print("error: {e}")
+proc.quit(2)
+return
+}
+}
+var l=match lockfile.read(p.root){
+ok(found)=>found.unwrap_or(lockfile.empty())
+err(e)=>{
+print("error: {e}")
+proc.quit(2)
+return
+}
+}
+l.deps=lockfile.current_deps(resolved)
+if args.contains("--release"){
+let items=api_items(p,build.std_dir(stddir))
+l.api=some(lockfile.Baseline{version:p.manifest.version,keys:items.0,values:items.1})
+}
+match lockfile.write(p.root,l){
+ok(_)=>{}
+err(e)=>{
+print("error: {e}")
+proc.quit(2)
+return
+}
+}
+var tail=""
+match l.api{
+some(b)=>tail=", {b.keys.len()} public items at version {p.manifest.version}"
+none=>{}
+}
+print("wrote {lockfile.LOCK}: {l.deps.len()} dependencies{tail}")
+}
+/// `semver [--std DIR]`: check the version against the API recorded by `lock --release`.
+pub fn semver_cli(args:List[Str])!fs!io!unsafe!ffi{
+var stddir=""
+for k in 0..args.len(){
+if args[k]=="--std"and k+1<args.len(){
+stddir=args[k+1]
+}
+}
+let p=current(stddir)
+let verdict=match lockfile.read(p.root){
+ok(found)=>{
+match found{
+some(l)=>semver(p,l,build.std_dir(stddir))
+none=>err("no {lockfile.LOCK}; run `siq lock --release` at a release")
+}
+}
+err(e)=>err(e)
+}
+match verdict{
+ok(msg)=>print("ok: {msg}")
+err(e)=>{
+print("error: {e}")
+proc.quit(1)
+}
+}
+}

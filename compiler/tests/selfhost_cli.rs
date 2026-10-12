@@ -53,7 +53,7 @@ fn rust(dir: &Path, args: &[&str]) -> Out {
 fn siqod(dir: &Path, args: &[&str]) -> Out {
     let mut cmd = Command::new(build());
     let mut all: Vec<String> = args.iter().map(|a| a.to_string()).collect();
-    if matches!(args.first(), Some(&("run" | "test" | "check" | "build" | "ctx" | "api" | "query" | "fix"))) {
+    if matches!(args.first(), Some(&("run" | "test" | "check" | "build" | "ctx" | "api" | "query" | "fix" | "lock" | "semver"))) {
         // Before the program's own arguments.
         let at = all.iter().position(|a| a == "--").unwrap_or(all.len());
         all.splice(at..at, ["--std".to_string(), std_dir().to_string_lossy().to_string()]);
@@ -469,4 +469,162 @@ fn api_ctx_and_query_in_siqod_answer_like_the_ones_in_rust() {
     }
     assert!(asked >= 300, "{asked} questions");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------- packages
+
+const GREET_TOML: &str = "[package]\nname = \"greet\"\nversion = \"1.4.2\"\nedition = \"2027\"\n";
+const GREET_LIB: &str = "/// Says hello.\npub fn hello(who: Str) -> Str {\n    \"hello, {who}\"\n}\npub fn loud(who: Str) -> Str !io {\n    print(\"hey\")\n    who\n}\n";
+const APP_TOML: &str = "[package]\nname = \"app\"\nversion = \"0.3.0\"\nedition = \"2027\"\n\n[caps]\nallow = [\"io\"]\n\n[deps]\ngreet = { path = \"../greet\", caps = [\"io\"] }\n";
+const APP_MAIN: &str = "use greet\nuse pkg.util\nprint(greet.hello(\"you\"))\nprint(\"{util.twice(4)}\")\n";
+const APP_UTIL: &str = "pub fn twice(n: Int) -> Int {\n    n * 2\n}\n";
+
+fn write(dir: &Path, path: &str, text: &str) {
+    let at = dir.join(path);
+    std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+    std::fs::write(at, text).unwrap();
+}
+
+/// A directory with the two packages `app` (which depends on `greet`) and `greet`.
+fn two_packages(name: &str) -> PathBuf {
+    let root = scratch(name);
+    for (path, text) in [("greet/siq.toml", GREET_TOML), ("greet/src/lib.sq", GREET_LIB), ("app/siq.toml", APP_TOML), ("app/src/main.sq", APP_MAIN), ("app/src/util.sq", APP_UTIL)] {
+        write(&root, path, text);
+    }
+    root
+}
+
+/// What `siq` printed, with the directories of the test written the way `selfhost` writes paths: relative to `app`.
+fn relative(o: &Out, root: &Path) -> String {
+    let abs = std::fs::canonicalize(root).unwrap().to_string_lossy().replace('\\', "/");
+    let abs = abs.trim_start_matches("//?/").to_string();
+    let s = (o.stdout.clone() + &o.stderr).replace('\\', "/").replace("//?/", "");
+    s.replace(&format!("{abs}/app/"), "").replace(&format!("{abs}/"), "../")
+}
+
+/// The commands of a package, in both compilers on copies of the same files; outputs, statuses and `siq.lock` agree.
+fn same_in_packages(label: &str, commands: &[&[&str]], setup: impl Fn(&Path)) {
+    let (a_root, b_root) = (two_packages(&format!("{label}-rust")), two_packages(&format!("{label}-siqod")));
+    setup(&a_root);
+    setup(&b_root);
+    let (a, b) = (a_root.join("app"), b_root.join("app"));
+    for cmd in commands {
+        let want = rust(&a, cmd);
+        let got = siqod(&b, cmd);
+        let l = format!("{label}: {}", cmd.join(" "));
+        let w = relative(&want, &a_root);
+        assert_same(&l, &w, &got.stdout.replace('\\', "/"));
+        assert_eq!(want.status, got.status, "{l}\n{w}\n{}", got.stdout);
+        for f in ["app/siq.lock", "greet/siq.lock"] {
+            assert_eq!(std::fs::read_to_string(a_root.join(f)).ok(), std::fs::read_to_string(b_root.join(f)).ok(), "{l}: {f} differs");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&a_root);
+    let _ = std::fs::remove_dir_all(&b_root);
+}
+
+#[test]
+fn locks_and_versions_in_siqod_work_like_the_ones_in_rust() {
+    build();
+    same_in_packages("base", &[&["run"], &["lock"], &["lock", "--release"], &["semver"], &["check"]], |_| {});
+    // The public API changes: an item added, one removed, one changed; with and without a version bump.
+    let twice = "pub fn twice(n: Int) -> Int {\n    n * 2\n}\n";
+    for (label, util, version) in [
+        ("added-item", format!("{twice}pub fn thrice(n: Int) -> Int {{\n    n * 3\n}}\n"), "0.3.0"),
+        ("added-item-bumped", format!("{twice}pub fn thrice(n: Int) -> Int {{\n    n * 3\n}}\n"), "0.3.1"),
+        ("changed", "pub fn twice(n: Int, k: Int) -> Int {\n    n * k\n}\n".to_string(), "0.3.1"),
+        ("changed-bumped", "pub fn twice(n: Int, k: Int) -> Int {\n    n * k\n}\n".to_string(), "0.4.0"),
+        ("removed", "fn twice(n: Int) -> Int {\n    n * 2\n}\n".to_string(), "1.0.0"),
+        ("removed-minor", "fn twice(n: Int) -> Int {\n    n * 2\n}\n".to_string(), "0.3.1"),
+        ("methods", format!("{twice}pub struct P {{\n    pub x: Int\n}}\nimpl P {{\n    pub fn get(self) -> Int {{\n        self.x\n    }}\n}}\n"), "0.4.0"),
+    ] {
+        let (a_root, b_root) = (two_packages(&format!("{label}-rust")), two_packages(&format!("{label}-siqod")));
+        // The release is made with the Rust compiler in both; then the package changes and both are asked.
+        for root in [&a_root, &b_root] {
+            assert_eq!(rust(&root.join("app"), &["lock", "--release"]).status, 0);
+            write(root, "app/src/util.sq", &util);
+            write(root, "app/siq.toml", &APP_TOML.replace("0.3.0", version));
+        }
+        let want = rust(&a_root.join("app"), &["semver"]);
+        let got = siqod(&b_root.join("app"), &["semver"]);
+        assert_same(label, &(want.stdout.clone() + &want.stderr), &got.stdout);
+        assert_eq!(want.status, got.status, "{label}");
+        // `lock --release` writes the lock the Rust one does.
+        let (ra, rb) = (rust(&a_root.join("app"), &["lock", "--release"]), siqod(&b_root.join("app"), &["lock", "--release"]));
+        assert_same(label, &(ra.stdout + &ra.stderr), &rb.stdout);
+        assert_eq!(std::fs::read_to_string(a_root.join("app/siq.lock")).unwrap(), std::fs::read_to_string(b_root.join("app/siq.lock")).unwrap(), "{label}");
+        let _ = std::fs::remove_dir_all(&a_root);
+        let _ = std::fs::remove_dir_all(&b_root);
+    }
+}
+
+#[test]
+fn package_problems_in_siqod_are_reported_like_the_ones_in_rust() {
+    build();
+    let cmds: &[&[&str]] = &[&["check"], &["run"]];
+    // The lock catches a dependency that changed.
+    same_in_packages("lock-then-run", &[&["run"], &["run"], &["lock"], &["run"]], |_| {});
+    same_in_packages("tampered-dep", &[&["lock"], &["run"]], |root| write(root, "greet/src/lib.sq", &format!("{GREET_LIB}pub fn extra() -> Int {{\n    1\n}}\n")));
+    same_in_packages("lock-with-wrong-hash", cmds, |root| write(root, "app/siq.lock", "dep greet 1.4.2 0000000000000000000000000000000000000000000000000000000000000000\n"));
+    same_in_packages("lock-missing-dep", cmds, |root| write(root, "app/siq.lock", "# empty\n"));
+    same_in_packages("lock-garbage", cmds, |root| write(root, "app/siq.lock", "nonsense\n"));
+    same_in_packages("lock-bad-dep", cmds, |root| write(root, "app/siq.lock", "dep greet 1.4.2\n"));
+    // Capabilities.
+    same_in_packages("not-granted", cmds, |root| write(root, "app/siq.toml", &APP_TOML.replace(", caps = [\"io\"]", "")));
+    same_in_packages("granted-too-much", cmds, |root| write(root, "app/siq.toml", &APP_TOML.replace("[\"io\"] }", "[\"io\", \"fs\"] }")));
+    same_in_packages("grant-beyond-own", cmds, |root| write(root, "app/siq.toml", &APP_TOML.replace("allow = [\"io\"]", "allow = []")));
+    same_in_packages("extern-in-dep", cmds, |root| write(root, "greet/src/lib.sq", &format!("{GREET_LIB}extern \"c\" {{\n    fn abs(n: I32) -> I32\n}}\n")));
+    // Versions.
+    same_in_packages("version-ok", cmds, |root| write(root, "app/siq.toml", &APP_TOML.replace("path = \"../greet\"", "path = \"../greet\", version = \"1.4\"")));
+    same_in_packages("version-mismatch", cmds, |root| write(root, "app/siq.toml", &APP_TOML.replace("path = \"../greet\"", "path = \"../greet\", version = \"2\"")));
+    same_in_packages("version-only", cmds, |root| write(root, "app/siq.toml", &APP_TOML.replace("{ path = \"../greet\", caps = [\"io\"] }", "\"1.4\"")));
+    same_in_packages("version-bad", cmds, |root| write(root, "app/siq.toml", &APP_TOML.replace("path = \"../greet\"", "path = \"../greet\", version = \"1.x\"")));
+    // Import cycles and missing modules.
+    same_in_packages("cycle", cmds, |root| {
+        write(root, "app/src/util.sq", "use pkg.other\npub fn twice(n: Int) -> Int {\n    other.back(n)\n}\n");
+        write(root, "app/src/other.sq", "use pkg.util\npub fn back(n: Int) -> Int {\n    util.twice(n)\n}\n");
+    });
+    same_in_packages("long-cycle", cmds, |root| {
+        write(root, "app/src/util.sq", "use pkg.a\npub fn twice(n: Int) -> Int {\n    a.f(n)\n}\n");
+        write(root, "app/src/a.sq", "use pkg.b\npub fn f(n: Int) -> Int {\n    b.g(n)\n}\n");
+        write(root, "app/src/b.sq", "use pkg.util\npub fn g(n: Int) -> Int {\n    util.twice(n)\n}\n");
+    });
+    same_in_packages("self-import", cmds, |root| write(root, "app/src/util.sq", "use pkg.util\npub fn twice(n: Int) -> Int {\n    n * 2\n}\n"));
+    same_in_packages("missing-module", cmds, |root| write(root, "app/src/main.sq", &format!("use pkg.nothing\n{APP_MAIN}")));
+    // Manifests.
+    let head = "[package]\nname = \"app\"\nversion = \"0.3.0\"\nedition = \"2027\"\n";
+    for (label, toml) in [
+        ("no-edition", "[package]\nname = \"app\"\nversion = \"0.3.0\"\n".to_string()),
+        ("bad-edition", head.replace("2027", "1999")),
+        ("bad-version", head.replace("0.3.0", "0.3")),
+        ("bad-name", head.replace("\"app\"", "\"App\"")),
+        ("std-name", head.replace("\"app\"", "\"core\"")),
+        ("unknown-key", format!("{head}flavor = \"x\"\n")),
+        ("unknown-table", format!("{head}[extra]\nx = 1\n")),
+        ("bad-cap", format!("{head}[caps]\nallow = [\"teleport\"]\n")),
+        ("not-a-string", head.replace("\"app\"", "3")),
+        ("no-package", "[caps]\nallow = []\n".to_string()),
+        ("syntax", "[package\nname = \"app\"\n".to_string()),
+        ("no-equals", "[package]\nname \"app\"\n".to_string()),
+        ("twice", format!("{head}name = \"b\"\n")),
+        ("dep-no-path", format!("{head}[deps]\ngreet = \"1\"\n")),
+        ("dep-empty", format!("{head}[deps]\ngreet = {{}}\n")),
+        ("dep-bad-setting", format!("{head}[deps]\ngreet = {{ path = \"../greet\", color = \"red\" }}\n")),
+        ("dep-bad-name", format!("{head}[deps]\nstd = {{ path = \"../greet\" }}\n")),
+        ("dep-missing-dir", format!("{head}[deps]\nghost = {{ path = \"../ghost\" }}\n")),
+        ("dep-wrong-name", format!("{head}[deps]\nother = {{ path = \"../greet\" }}\n")),
+        ("array-value", format!("{head}[caps]\nallow = [\"io\", 3]\n")),
+        ("unterminated", format!("{head}[caps]\nallow = [\"io\n")),
+        ("comments-and-spaces", "# my app\n[package]   # head\nname   =   \"app\"   # n\nversion = \"0.3.0\"\nedition=\"2027\"\n\n[caps]\nallow = [ \"io\" , ]\n".to_string()),
+    ] {
+        same_in_packages(label, cmds, |root| write(root, "app/siq.toml", &toml));
+    }
+    same_in_packages("dependency-cycle", cmds, |root| write(root, "greet/siq.toml", &format!("{GREET_TOML}\n[deps]\napp = {{ path = \"../app\" }}\n")));
+    same_in_packages("two-roots", cmds, |root| {
+        write(root, "other/greet/siq.toml", GREET_TOML);
+        write(root, "other/greet/src/lib.sq", GREET_LIB);
+        write(root, "mid/siq.toml", "[package]\nname = \"mid\"\nversion = \"0.1.0\"\nedition = \"2027\"\n[caps]\nallow = [\"io\"]\n[deps]\ngreet = { path = \"../other/greet\", caps = [\"io\"] }\n");
+        write(root, "mid/src/lib.sq", "pub fn m() -> Int {\n    1\n}\n");
+        write(root, "app/siq.toml", &APP_TOML.replace("[deps]\n", "[deps]\nmid = { path = \"../mid\" }\n"));
+    });
 }

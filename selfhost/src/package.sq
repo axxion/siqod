@@ -9,6 +9,8 @@ use std.fs
 use pkg.ast
 use pkg.diag
 use pkg.lexer
+use pkg.lockfile
+use pkg.manifest
 use pkg.parser
 use pkg.qualify
 /// A package of the program: its directory, name and the names it can import.
@@ -16,11 +18,8 @@ pub struct Pkg{
 pub name:Str
 pub dir:Str
 pub deps:List[Str]
-}
-/// What the manifest of a package says: its name and its path dependencies as (name, path).
-pub struct Manifest{
-pub name:Str
-pub deps:List[(Str,Str)]
+// The effects its dependents grant it (empty for the root).
+pub caps:List[Str]
 }
 /// The program: its items (the root file's, then each module's, qualified), the text they were parsed
 /// from (spans are offsets into it) and the package name.
@@ -32,81 +31,6 @@ pub package:Str
 pub parts:List[diag.Part]
 // What the parser found in them.
 pub diags:List[diag.Diag]
-}
-fn strip_comment(line:Str)->Str{
-var in_string=false
-for k in 0..line.byte_len(){
-let b=line.byte_at(k)
-if b==34{
-in_string=not in_string
-}else if b==35 and not in_string{
-return line.byte_slice(0,k)
-}
-}
-line
-}
-// The text of the first `"..."` in `s`.
-fn quoted(s:Str)->Opt[Str]{
-match s.find("\""){
-some(a)=>{
-let rest=s.byte_slice(a+1,s.byte_len())
-match rest.find("\""){
-some(b)=>some(rest.byte_slice(0,b))
-none=>none
-}
-}
-none=>none
-}
-}
-/// The name and path dependencies of a `siq.toml`.
-pub fn parse_manifest(text:Str)->Res[Manifest,Str]{
-var section=""
-var name=""
-var deps:List[(Str,Str)]=[]
-for raw in text.split("\n"){
-let line=strip_comment(raw).trim()
-if line.is_empty(){
-continue
-}
-if line.starts_with("["){
-section=line.byte_slice(1,line.byte_len()-1).trim()
-continue
-}
-match line.find("="){
-some(eq)=>{
-let key=line.byte_slice(0,eq).trim()
-let value=line.byte_slice(eq+1,line.byte_len()).trim()
-if section=="package"and key=="name"{
-match quoted(value){
-some(n)=>name=n
-none=>return err("[package] name must be a string")
-}
-}else if section=="deps"{
-var path=""
-if value.starts_with("\{"){
-match value.find("path"){
-some(at)=>{
-match quoted(value.byte_slice(at,value.byte_len())){
-some(p)=>path=p
-none=>{}
-}
-}
-none=>{}
-}
-}
-if path.is_empty(){
-return err("dependency `{key}` has no `path`; fetching by version is not available yet")
-}
-deps.push((key,path))
-}
-}
-none=>return err("expected `key = value` in siq.toml: {line}")
-}
-}
-if name.is_empty(){
-return err("siq.toml is missing [package] name")
-}
-ok(Manifest{name:name,deps:deps})
 }
 /// Every `use` path of a file.
 fn imports(text:Str)->List[List[Str]]{
@@ -155,30 +79,6 @@ return some((first,["lib"]))
 }
 none
 }
-fn collect_deps(dir:Str,m:Manifest,mut infos:List[Pkg])->Res[(),Str]!fs{
-for dep in m.deps{
-let ddir="{dir}/{dep.1}"
-let text=match fs.read_text("{ddir}/siq.toml"){
-ok(t)=>t
-err(_)=>return err("dependency `{dep.0}` of `{m.name}`: no `siq.toml` at `{ddir}`")
-}
-let dm=parse_manifest(text)?
-if dm.name!=dep.0{
-return err("dependency `{dep.0}` of `{m.name}` is the package `{dm.name}` at `{ddir}`; the name must match")
-}
-var known=false
-for p in infos{
-if p.name==dm.name{
-known=true
-}
-}
-if not known{
-infos.push(Pkg{name:dm.name,dir:ddir,deps:dm.deps.map(|d|d.0)})
-collect_deps(ddir,dm,mut infos)?
-}
-}
-ok(())
-}
 // A module file as diagnostics show it: relative to its package root, a dependency's with its directory name.
 fn shown_name(dir:Str,root:Str,file:Str)->Str{
 var rel=file
@@ -193,13 +93,15 @@ let cut=dir.replace("\\","/").split("/")
 }
 /// Load the program that starts at `main_path`, a file of the package in `root`.
 pub fn load(root:Str,main_path:Str)->Res[Program,Str]!fs{
-let manifest_text=match fs.read_text("{root}/siq.toml"){
-ok(t)=>t
-err(_)=>return err("no `siq.toml` at `{root}`")
+let pk=manifest.read_package(root)?
+let resolved=manifest.resolve_deps(pk)?
+lockfile.verify(pk,resolved)?
+let manifest_name=pk.manifest.name
+let root_deps=pk.manifest.deps.map(|d|d.name)
+var infos:List[Pkg]=[Pkg{name:manifest_name,dir:root,deps:root_deps,caps:[]}]
+for r in resolved{
+infos.push(Pkg{name:r.package.manifest.name,dir:r.package.root,deps:r.package.manifest.deps.map(|d|d.name),caps:r.caps})
 }
-let manifest=parse_manifest(manifest_text)?
-var infos:List[Pkg]=[Pkg{name:manifest.name,dir:root,deps:manifest.deps.map(|d|d.0)}]
-collect_deps(root,manifest,mut infos)?
 let root_text=match fs.read_text(main_path){
 ok(t)=>t
 err(_)=>return err("cannot read `{main_path}`")
@@ -209,7 +111,7 @@ var modules:List[(Str,Str,Str)]=[]
 var seen:Set[Str]=Set.new()
 var queue:List[(Str,List[Str])]=[]
 for p in imports(root_text){
-match target(manifest.name,manifest.deps.map(|d|d.0),p){
+match target(manifest_name,root_deps,p){
 some(t)=>queue.push(t)
 none=>{}
 }
@@ -270,13 +172,16 @@ items.push(it)
 }
 }
 if diag.has_syntax_errors(found){
-return ok(Program{items:[],text:text,package:manifest.name,parts:shown,diags:found})
+return ok(Program{items:[],text:text,package:manifest_name,parts:shown,diags:found})
 }
-let wired=wire_imports(items,manifest.name,infos)
+let wired=wire_imports(items,manifest_name,infos)
 for d in wired.1{
 found.push(d)
 }
-ok(Program{items:wired.0,text:text,package:manifest.name,parts:shown,diags:found})
+for d in check_caps(wired.0,manifest_name,infos){
+found.push(d)
+}
+ok(Program{items:wired.0,text:text,package:manifest_name,parts:shown,diags:found})
 }
 /// Point `use pkg.x.y` and `use dep.x.y` at the modules `<package>.x.y`, and report imports of modules that
 /// do not exist.
@@ -292,6 +197,8 @@ none=>{}
 }
 }
 var out:List[ast.Item]=[]
+// (importer module, imported module, where) for each import of a package module.
+var edges:List[(Str,Str,Int,Int)]=[]
 for item in items{
 var next=item
 let in_std=match item.origin{
@@ -328,6 +235,11 @@ if not known.contains(id){
 var d=diag.error("E0212",item.span.lo,item.span.hi,"the package has no module `{id}`")
 d.note("it would be the file `{module_file("",t.1).byte_slice(1,module_file("",t.1).byte_len())}`")
 problems.push(d)
+}else{
+match item.origin{
+some(from)=>edges.push((from,id,item.span.lo,item.span.hi))
+none=>{}
+}
 }
 next=ast.Item{doc:item.doc,attrs:item.attrs,vis:item.vis,kind:ast.ItemKind.Use(ast.UseDecl{path:path,alias:alias}),span:item.span,origin:item.origin}
 }
@@ -339,7 +251,99 @@ _=>{}
 }
 out.push(next)
 }
+// A depth-first walk; an edge back to a module on the current path closes a cycle.
+var done:Set[Str]=Set.new()
+for e in edges{
+visit(e.0,edges,[],mut done,mut problems)
+}
 (out,problems)
+}
+fn visit(at:Str,edges:List[(Str,Str,Int,Int)],path:List[Str],mut done:Set[Str],mut problems:List[diag.Diag]){
+if done.contains(at){
+return
+}
+var here=path
+here.push(at)
+for e in edges{
+if e.0!=at{
+continue
+}
+match here.index_of(e.1){
+some(i)=>{
+var cycle:List[Str]=[]
+for k in i..here.len(){
+cycle.push(here[k])
+}
+cycle.push(e.1)
+var d=diag.error("E0213",e.2,e.3,"modules import each other: {cycle.join(" -> ")}")
+d.note("`{e.0}` imports `{e.1}`")
+problems.push(d)
+}
+none=>visit(e.1,edges,here,mut done,mut problems)
+}
+}
+let _new=done.insert(at)
+}
+/// The effects a dependency may perform are those its dependents grant it in `[deps]` (`panic` is always allowed).
+/// Every function states its effects in its signature, so reading the declared effects of a dependency's functions
+/// bounds everything it can do.
+fn check_caps(items:List[ast.Item],root:Str,infos:List[Pkg])->List[diag.Diag]{
+var out:List[diag.Diag]=[]
+for item in items{
+let id=match item.origin{
+some(o)=>o
+none=>continue
+}
+if not id.contains("."){
+continue
+}
+let owner=id.split(".")[0]
+if owner==root{
+continue
+}
+var granted:List[Str]=[]
+for p in infos{
+if p.name==owner{
+granted=p.caps
+}
+}
+cap_walk(item,owner,granted,mut out)
+}
+out
+}
+fn cap_walk(item:ast.Item,owner:Str,granted:List[Str],mut out:List[diag.Diag]){
+match item.kind{
+Fn(f)=>{
+for e in f.effects{
+if e.name!="panic"and not granted.contains(e.name){
+out.push(denied(owner,e.name,e.span.lo,e.span.hi))
+}
+}
+}
+Impl(i)=>{
+for x in i.items{
+cap_walk(x,owner,granted,mut out)
+}
+}
+Trait(t)=>{
+for x in t.items{
+cap_walk(x,owner,granted,mut out)
+}
+}
+Extern(_)=>{
+for e in["ffi","unsafe"]{
+if not granted.contains(e){
+out.push(denied(owner,e,item.span.lo,item.span.hi))
+}
+}
+}
+_=>{}
+}
+}
+fn denied(owner:Str,effect:Str,lo:Int,hi:Int)->diag.Diag{
+var d=diag.error("E0214",lo,hi,"package `{owner}` is not granted the capability `{effect}`")
+d.note("grant it where the package is declared: `{owner} = \{ path = \"..\", caps = [\"{effect}\"] \}` in [deps]")
+d
 }
 /// The root of the package that `path` (a file under its `src` directory) belongs to, if any: the nearest
 /// directory above it that holds a `siq.toml`.

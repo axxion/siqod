@@ -1,0 +1,174 @@
+// `siq.lock`: the content of every dependency, as `compiler/src/lock.rs` pins it. The lock file holds a SHA-256
+// of each dependency's manifest and sources, so a build reads exactly the code that was locked. The format is one
+// record per line:
+//   dep greet 1.4.2 <sha256>
+//   api 1.4.2
+//   net/http: pub fn get<TAB>pub fn get(url:Str)->Str
+use std.fs
+use pkg.manifest
+use pkg.sha256
+pub const LOCK="siq.lock"
+/// The hash of a package: its manifest and sources, by relative path, with line breaks normalized, so the same
+/// content hashes the same on every machine.
+pub fn package_hash(p:manifest.Package)->Str!fs{
+var files=[manifest.join(p.root,"siq.toml")]
+for f in manifest.sources(p){
+files.push(f)
+}
+var data:List[Int]=[]
+let prefix=if p.root=="."{""}else{"{p.root}/"}
+for f in files{
+let rel=if f.starts_with(prefix){f.byte_slice(prefix.byte_len(),f.byte_len())}else{f}
+let body=match fs.read_text(f){
+ok(t)=>t.replace("\r\n","\n")
+err(_)=>""
+}
+for b in sha256.bytes_of("{rel}\0{body.byte_len()}\0"){
+data.push(b)
+}
+for b in sha256.bytes_of(body){
+data.push(b)
+}
+}
+sha256.hex(sha256.hash(data))
+}
+pub struct LockDep{
+pub name:Str
+pub version:Str
+pub hash:Str
+}
+/// The API a release promised: `module: item` records by key, sorted.
+pub struct Baseline{
+pub version:Str
+pub keys:List[Str]
+pub values:List[Str]
+}
+pub struct Lock{
+pub deps:List[LockDep]
+pub api:Opt[Baseline]
+}
+pub fn empty()->Lock{
+Lock{deps:[],api:none}
+}
+pub fn render(l:Lock)->Str{
+var out=""
+for d in l.deps{
+out="{out}dep {d.name} {d.version} {d.hash}\n"
+}
+match l.api{
+some(b)=>{
+out="{out}api {b.version}\n"
+for i in 0..b.keys.len(){
+out="{out}{b.keys[i]}\t{b.values[i]}\n"
+}
+}
+none=>{}
+}
+out
+}
+pub fn parse(text:Str)->Res[Lock,Str]{
+var lock=empty()
+var n=0
+for raw in text.split("\n"){
+n+=1
+let line=if raw.ends_with("\r"){raw.byte_slice(0,raw.byte_len()-1)}else{raw}
+if line.is_empty()or line.starts_with("#"){
+continue
+}
+if line.starts_with("dep "){
+let parts=line.byte_slice(4,line.byte_len()).split(" ")
+if parts.len()!=3{
+return err("{LOCK} line {n}: expected `dep <name> <version> <sha256>`")
+}
+lock.deps.push(LockDep{name:parts[0],version:parts[1],hash:parts[2]})
+}else if line.starts_with("api "){
+lock.api=some(Baseline{version:line.byte_slice(4,line.byte_len()),keys:[],values:[]})
+}else{
+var tab=-1
+for i in 0..line.byte_len(){
+if tab<0 and line.byte_at(i)==9{
+tab=i
+}
+}
+match lock.api{
+some(b)=>{
+if tab<0{
+return err("{LOCK} line {n}: unrecognized record")
+}
+var more=b
+more.keys.push(line.byte_slice(0,tab))
+more.values.push(line.byte_slice(tab+1,line.byte_len()))
+lock.api=some(more)
+}
+none=>return err("{LOCK} line {n}: unrecognized record")
+}
+}
+}
+ok(lock)
+}
+pub fn read(root:Str)->Res[Opt[Lock],Str]!fs{
+let file=manifest.join(root,LOCK)
+if not fs.exists(file){
+return ok(none)
+}
+let text=match fs.read_text(file){
+ok(t)=>t
+err(_)=>return err("cannot read `{file}`")
+}
+match parse(text){
+ok(l)=>ok(some(l))
+err(e)=>err(e)
+}
+}
+pub fn write(root:Str,l:Lock)->Res[(),Str]!fs{
+let file=manifest.join(root,LOCK)
+match fs.write_text(file,render(l)){
+ok(_)=>ok(())
+err(_)=>err("cannot write `{file}`")
+}
+}
+/// The dependencies as they are on disk now, sorted by name.
+pub fn current_deps(resolved:List[manifest.Resolved])->List[LockDep]!fs{
+var deps:List[LockDep]=[]
+for r in resolved{
+let d=LockDep{name:r.package.manifest.name,version:r.package.manifest.version,hash:package_hash(r.package)}
+var at=deps.len()
+while at>0 and deps[at-1].name>d.name{
+at-=1
+}
+deps.insert(at,d)
+}
+deps
+}
+fn head12(h:Str)->Str{
+h.byte_slice(0,if h.byte_len()<12{h.byte_len()}else{12})
+}
+/// Check the dependencies against the lock, writing the lock when there is none.
+pub fn verify(p:manifest.Package,resolved:List[manifest.Resolved])->Res[(),Str]!fs{
+if resolved.is_empty(){
+return ok(())
+}
+let current=current_deps(resolved)
+match read(p.root)?{
+none=>write(p.root,Lock{deps:current,api:none})
+some(lock)=>{
+for d in current{
+var found:Opt[LockDep]=none
+for l in lock.deps{
+if l.name==d.name and found.is_none(){
+found=some(l)
+}
+}
+match found{
+none=>return err("dependency `{d.name}` is not in {LOCK}; run `siq lock` to add it")
+some(l)=>{
+if l.hash!=d.hash{
+return err("dependency `{d.name}` differs from {LOCK} (locked {head12(l.hash)}, found {head12(d.hash)}); run `siq lock` to accept the change")
+}
+}
+}
+}
+ok(())
+}
+}
+}

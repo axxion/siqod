@@ -499,3 +499,180 @@ none=>err("[package] is missing `{key}`")
 pub fn template(name:Str)->List[(Str,Str)]{
 [("siq.toml","[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[caps]\nallow = [\"io\"]\n"),("src/main.sq","fn main()\{\nprint(\"Hello, world!\")\n\}\n"),(".gitignore","/target\n")]
 }
+/// A package on disk: the directory with its `siq.toml`, and what the manifest says.
+pub struct Package{
+pub root:Str
+pub manifest:Manifest
+}
+/// The path of a file in a directory, as it is shown: `.` is left out.
+pub fn join(dir:Str,name:Str)->Str{
+if dir=="."{
+name
+}else{
+"{dir}/{name}"
+}
+}
+/// The package whose manifest is in `dir`.
+pub fn read_package(dir:Str)->Res[Package,Str]!fs{
+let file=join(dir,"siq.toml")
+let text=match fs.read_text(file){
+ok(t)=>t
+err(_)=>return err("cannot read `{file}`")
+}
+match parse(text){
+ok(m)=>ok(Package{root:dir,manifest:m})
+err(e)=>err("{file}: {e}")
+}
+}
+/// The package whose directory is `dir` or contains it (`.`, `..`, `../..`, ...).
+pub fn find(dir:Str)->Res[Opt[Package],Str]!fs{
+var at=dir
+for _k in 0..40{
+if fs.exists("{at}/siq.toml"){
+return match read_package(at){
+ok(p)=>ok(some(p))
+err(e)=>err(e)
+}
+}
+at="{at}/.."
+}
+ok(none)
+}
+/// The file a program starts from.
+pub fn main_file(p:Package)->Str{
+join(p.root,"src/main.sq")
+}
+fn walk_sources(dir:Str,mut out:List[Str])!fs{
+match fs.list_dir(dir){
+ok(names)=>{
+for n in names{
+let at="{dir}/{n}"
+if n.ends_with(".sq"){
+out.push(at)
+}else{
+match fs.list_dir(at){
+ok(_)=>walk_sources(at,mut out)
+err(_)=>{}
+}
+}
+}
+}
+err(_)=>{}
+}
+}
+/// Every source file of the package, sorted: the `.sq` files under `src`.
+pub fn sources(p:Package)->List[Str]!fs{
+var out:List[Str]=[]
+walk_sources("{p.root}/src",mut out)
+out
+}
+/// A dependency found on disk, with the effects its dependents grant it.
+pub struct Resolved{
+pub package:Package
+pub caps:List[Str]
+}
+/// Whether `version` meets the requirement `req`: the requirement's parts are a prefix.
+pub fn version_satisfies(version:Str,req:Str)->Bool{
+let v=version.split(".")
+let r=req.split(".")
+for i in 0..r.len(){
+if i>=v.len()or v[i]!=r[i]{
+return false
+}
+}
+true
+}
+// A path with `.` and `..` resolved where it can be, so two spellings of one directory compare equal.
+fn normal(path:Str)->Str{
+var parts:List[Str]=[]
+for p in path.replace("\\","/").split("/"){
+if p=="."or p==""{
+continue
+}
+if p==".."and not parts.is_empty()and parts[parts.len()-1]!=".."{
+let _gone=parts.pop()
+}else{
+parts.push(p)
+}
+}
+parts.join("/")
+}
+/// Every package this one depends on, directly or not, with the effects it is granted. A package's grants cannot
+/// exceed what its dependent holds, and a package reached from several dependents holds the union of their grants.
+pub fn resolve_deps(p:Package)->Res[List[Resolved],Str]!fs{
+var out:List[Resolved]=[]
+var stack=[p.manifest.name]
+collect_deps(p,none,mut stack,mut out)?
+ok(out)
+}
+// `held` is what this package may do: `none` for the root, which may do anything.
+fn collect_deps(p:Package,held:Opt[List[Str]],mut stack:List[Str],mut out:List[Resolved])->Res[(),Str]!fs{
+for dep in p.manifest.deps{
+let path=match dep.path{
+some(x)=>x
+none=>return err("dependency `{dep.name}` of `{p.manifest.name}` has no `path`; fetching by version is not available yet")
+}
+let dir=join(p.root,path)
+let file="{dir}/siq.toml"
+let text=match fs.read_text(file){
+ok(t)=>t
+err(_)=>return err("dependency `{dep.name}` of `{p.manifest.name}`: no `siq.toml` at `{dir}`")
+}
+let m=match parse(text){
+ok(x)=>x
+err(e)=>return err("{file}: {e}")
+}
+if m.name!=dep.name{
+return err("dependency `{dep.name}` of `{p.manifest.name}` is the package `{m.name}` at `{dir}`; the name must match")
+}
+match dep.version{
+some(req)=>{
+if not version_satisfies(m.version,req){
+return err("dependency `{dep.name}` of `{p.manifest.name}` requires version {req}, but `{dir}` is {m.version}")
+}
+}
+none=>{}
+}
+if stack.contains(dep.name){
+return err("packages depend on each other: {stack.join(" -> ")} -> {dep.name}")
+}
+match held{
+some(h)=>{
+for c in dep.caps{
+if c!="panic"and not h.contains(c){
+return err("`{p.manifest.name}` grants `{dep.name}` the capability `{c}`, which `{p.manifest.name}` does not hold itself")
+}
+}
+}
+none=>{}
+}
+let package=Package{root:dir,manifest:m}
+var known=-1
+for i in 0..out.len(){
+if out[i].package.manifest.name==dep.name{
+known=i
+}
+}
+var grants:List[Str]=[]
+if known>=0{
+if normal(out[known].package.root)!=normal(package.root){
+return err("two different packages are named `{dep.name}`: `{out[known].package.root}` and `{package.root}`")
+}
+var caps=out[known].caps
+for c in dep.caps{
+if not caps.contains(c){
+caps.push(c)
+}
+}
+out.set(known,Resolved{package:out[known].package,caps:caps})
+grants=caps
+}else{
+out.push(Resolved{package:package,caps:dep.caps})
+grants=dep.caps
+}
+stack.push(dep.name)
+collect_deps(package,some(grants),mut stack,mut out)?
+let _gone=stack.pop()
+}
+ok(())
+}
