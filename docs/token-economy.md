@@ -120,3 +120,20 @@ The references are algorithmic and short, so each construct touches few of them;
 |---|---|---|
 | after T.5 `_` closures | 51.5 | 25.0 |
 | T.4 map indexing | 51.1 | 25.0 |
+
+## Pilot with a real model (T.6b, 2026-10-12, 25 tasks)
+
+Protocol of `bench/gen/eval.md`, reduced: one fresh `sonnet` agent per task, whose only input was `spec/siqod.llms.md` plus the task text; first attempt, repairs available (none needed). Tasks: the 15 worst by token ratio plus 10 spread over the range (001, 004, 010, 013, 016, 019, 022, 023, 024, 030, 036, 040, 044, 048, 050, 060, 070, 073, 080, 083, 085, 087, 090, 095, 100). Answers and `results.json` are in `bench/gen/results/pilot25-2026-10-12/`.
+
+| measure | result |
+|---|---|
+| compiled by `siq run`, first try | 25 of 25 |
+| every test case passed, first try | 25 of 25 |
+| repairs needed | 0 |
+| tokens per task (tiktoken cl100k), model answers | 65.0 |
+| same tasks, hand-tuned references | 54.9 (the model is 18% longer) |
+| 9 tasks that also have a Python reference: model / Python | 347 / 377 (8% fewer than Python) |
+
+Caveats: one model, one sample per task, short algorithmic tasks, the reader of the spec is the same family as the author of the language, 25 of 100 tasks. The result shows that the spec plus the library tranche and the Python-natural forms (`m[k] += 1`, `_`, `[0] * n`, `abs`, `min`/`max`, `runs`, `enumerate`, `drop`, `ints`, tuple patterns in `for` and closures) let a model write correct Siqod on the first attempt; it does not show the rate on harder or longer programs.
+
+Where the model spends more tokens than the references (the library gaps to close, T.7): case swap 61 vs 27 (no `swapcase`; hand-written `code()` ranges), most frequent 39 vs 19 and min/max 43 vs 20 (loops where `max_by` and `min()`/`max()` exist: the spec does not make them visible enough), word lengths 21 vs 10 (`map(_.len())` and `join`), islands 244 vs 164 (grids encoded as integers and a manual stack; `Set` of tuples and a neighbours idiom would be shorter), factorial 27 vs 13 (`prod`).
