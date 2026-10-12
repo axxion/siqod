@@ -336,3 +336,137 @@ fn new_in_siqod_creates_what_new_in_rust_creates() {
     assert!(tree(&a).iter().any(|(p, _)| p == "hello/src/main.sq"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Both compilers run `args` in `dir`; the output (standard output and error in the order `selfhost` prints
+/// them) and the status agree.
+fn same_command(dir: &Path, args: &[&str]) -> Out {
+    let want = rust(dir, args);
+    let got = siqod(dir, args);
+    let label = args.join(" ");
+    assert_same(&label, &(want.stdout.clone() + &want.stderr), &got.stdout);
+    assert_eq!(want.status, got.status, "{label}: the exit status differs\n{}", got.stdout);
+    want
+}
+
+fn programs_in(dirs: &[&str]) -> Vec<PathBuf> {
+    let mut files = vec![];
+    for d in dirs {
+        sources(&manifest().join(d), &mut files);
+    }
+    files
+}
+
+/// `siq fix` on the broken programs of `tests/diag`: the text it produces, the summary line and the file it
+/// writes are the same, with and without `--all` and `--dry-run`.
+#[test]
+fn fix_in_siqod_repairs_what_fix_in_rust_repairs() {
+    build();
+    let dir = scratch("fix");
+    let (a, b) = (dir.join("rust"), dir.join("siqod"));
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    let files = programs_in(&["tests/diag", "tests/cli/tools"]);
+    let mut changed = 0;
+    for f in &files {
+        let text = std::fs::read_to_string(f).unwrap();
+        for flags in [vec![], vec!["--all"], vec!["--dry-run"], vec!["--all", "--dry-run"]] {
+            std::fs::write(a.join("case.sq"), &text).unwrap();
+            std::fs::write(b.join("case.sq"), &text).unwrap();
+            let mut args = vec!["fix"];
+            args.extend(flags.iter());
+            args.push("case.sq");
+            let (want, got) = (rust(&a, &args), siqod(&b, &args));
+            let label = format!("{} {}", f.file_name().unwrap().to_string_lossy(), args.join(" "));
+            // Without a final newline the dry-run text of `siq` has none either; `selfhost` adds one.
+            let mut printed = want.stdout.clone();
+            if !printed.is_empty() && !printed.ends_with('\n') {
+                printed.push('\n');
+            }
+            assert_same(&label, &(printed + &want.stderr), &got.stdout);
+            assert_eq!(want.status, got.status, "{label}");
+            let (ta, tb) = (std::fs::read_to_string(a.join("case.sq")).unwrap(), std::fs::read_to_string(b.join("case.sq")).unwrap());
+            assert_eq!(ta, tb, "{label}: the files differ");
+            if ta != text {
+                changed += 1;
+            }
+        }
+    }
+    assert!(files.len() >= 90 && changed >= 40, "{} programs, {changed} rewritten", files.len());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Names declared by the public API text: `fn`, `struct`, `enum`, `trait` items and `Type.method`.
+fn api_names(api: &str) -> Vec<String> {
+    let mut out = vec![];
+    let mut owner: Option<String> = None;
+    for line in api.lines() {
+        if let Some(rest) = line.strip_prefix("impl ") {
+            let head = rest.trim_end_matches(" {").trim_end_matches(" { ... }");
+            owner = Some(head.rsplit(" for ").next().unwrap().split('[').next().unwrap().trim().to_string());
+            continue;
+        }
+        if line == "}" {
+            owner = None;
+            continue;
+        }
+        let t = line.trim_start();
+        for kw in ["pub fn ", "pub struct ", "pub enum ", "pub trait ", "pub const ", "pub type "] {
+            if let Some(rest) = t.strip_prefix(kw) {
+                let name: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+                if !name.is_empty() {
+                    out.push(match (&owner, line.starts_with("    ")) {
+                        (Some(o), true) => format!("{o}.{name}"),
+                        _ => name,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn api_ctx_and_query_in_siqod_answer_like_the_ones_in_rust() {
+    build();
+    let dir = scratch("queries");
+    let mut rng = 0x2545F4914F6CDD1Du64;
+    let mut next = |n: usize| {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        (rng % n.max(1) as u64) as usize
+    };
+    let files = programs_in(&["tests/cli/tools", "../examples", "tests/lib", "tests/heap"]);
+    let mut asked = 0;
+    for f in files.iter().take(48) {
+        let name = f.file_name().unwrap().to_string_lossy().to_string();
+        let text = std::fs::read_to_string(f).unwrap().replace("\r\n", "\n");
+        std::fs::write(dir.join(&name), &text).unwrap();
+        let api = same_command(&dir, &["api", &name]);
+        let names = api_names(&api.stdout);
+        for _ in 0..5.min(names.len()) {
+            let n = &names[next(names.len())];
+            same_command(&dir, &["ctx", &name, n]);
+            same_command(&dir, &["query", "callers", &name, n]);
+            asked += 2;
+        }
+        same_command(&dir, &["ctx", &name, "nothing_like_this"]);
+        let lines: Vec<&str> = text.lines().collect();
+        for _ in 0..12 {
+            let l = next(lines.len().max(1));
+            let c = 1 + next(lines.get(l).map_or(1, |s| s.chars().count().max(1)));
+            same_command(&dir, &["query", "type", &format!("{name}:{}:{c}", l + 1)]);
+            asked += 1;
+        }
+        let _ = std::fs::remove_file(dir.join(&name));
+    }
+    // Library modules.
+    for m in ["core", "io", "math", "fs", "env", "time", "json", "task", "prelude", "nothing"] {
+        same_command(&dir, &["api", &format!("std.{m}")]);
+    }
+    for args in [vec!["ctx"], vec!["api"], vec!["query"], vec!["query", "type", "x"], vec!["query", "type", "x.sq:a:b"]] {
+        same_command(&dir, &args);
+    }
+    assert!(asked >= 300, "{asked} questions");
+    let _ = std::fs::remove_dir_all(&dir);
+}

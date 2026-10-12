@@ -1,0 +1,732 @@
+// Commands that answer questions about code and repair it, as `compiler/src/tools.rs` has them: `fix`, `ctx`,
+// `api`, `query`. Output is plain Siqod-shaped text: signatures with their documentation, never bodies, so a
+// reader gets exactly what it needs to use an item.
+use std.fs
+use pkg.ast
+use pkg.diag
+use pkg.fmt
+use pkg.front
+use pkg.lower
+use pkg.package
+use pkg.parser
+use pkg.resolver
+use pkg.typeck
+// ------------------------------------------------------------ fix
+/// The result of `fix`.
+pub struct Fixed{
+pub text:Str
+// Patches applied.
+pub applied:Int
+// Diagnostics left after the last round.
+pub remaining:List[diag.Diag]
+}
+const ROUNDS=8
+/// The diagnostics of the single file `text`.
+fn check_text(text:Str,stddir:Str)->List[diag.Diag]!fs{
+let parsed=parser.parse_with(text,0,text.byte_len(),[])
+if diag.has_syntax_errors(parsed.1){
+return parsed.1
+}
+match lower.check_items(parsed.0.items,text,stddir,parsed.1){
+ok(c)=>diag.sorted(c.found)
+err(_)=>[]
+}
+}
+fn overlaps(a:diag.Fix,b:diag.Fix)->Bool{
+(a.lo<b.hi and b.lo<a.hi)or a.lo==b.lo
+}
+fn first_lo(d:diag.Diag)->Int{
+var lo=d.fixes[0].lo
+for f in d.fixes{
+if f.lo<lo{
+lo=f.lo
+}
+}
+lo
+}
+// Inserted code (new match arms, method stubs) gets the canonical layout.
+fn tidy(text:Str,applied:Int)->Str{
+if applied==0{
+return text
+}
+match fmt.format(text){
+some(t)=>t
+none=>text
+}
+}
+/// Apply diagnostic patches until none applies: safe ones, or all with `all`. Each round re-checks the file, so
+/// patches never act on stale positions.
+pub fn fix(text:Str,all:Bool,stddir:Str)->Fixed!fs{
+var current=text
+var applied=0
+for _round in 0..ROUNDS{
+let diags=check_text(current,stddir)
+var patches:List[diag.Diag]=[]
+for d in diags{
+if not d.fixes.is_empty()and(all or d.safe_fix()){
+patches.push(d)
+}
+}
+// A stable sort by the first position each patch touches.
+var order:List[diag.Diag]=[]
+for d in patches{
+var at=order.len()
+while at>0 and first_lo(order[at-1])>first_lo(d){
+at-=1
+}
+order.insert(at,d)
+}
+// Non-overlapping patches only; the rest wait for the next round.
+var taken:List[diag.Fix]=[]
+var edits:List[diag.Fix]=[]
+for d in order{
+var clash=false
+for f in d.fixes{
+for t in taken{
+if overlaps(t,f){
+clash=true
+}
+}
+}
+if clash{
+continue
+}
+for f in d.fixes{
+taken.push(f)
+edits.push(f)
+}
+applied+=1
+}
+if edits.is_empty(){
+return Fixed{text:tidy(current,applied),applied:applied,remaining:diags}
+}
+// Latest edits first, so earlier positions stay valid.
+var sorted:List[diag.Fix]=[]
+for e in edits{
+var at=sorted.len()
+while at>0 and(sorted[at-1].lo<e.lo or(sorted[at-1].lo==e.lo and sorted[at-1].hi<e.hi)){
+at-=1
+}
+sorted.insert(at,e)
+}
+for e in sorted{
+current="{current.byte_slice(0, e.lo)}{e.text}{current.byte_slice(e.hi, current.byte_len())}"
+}
+}
+let done=tidy(current,applied)
+Fixed{text:done,applied:applied,remaining:check_text(done,stddir)}
+}
+// ------------------------------------------------------------ rendering
+/// A checked program with the standard library linked in.
+pub struct Project{
+pub ck:typeck.Ck
+pub items:List[ast.Item]
+// The text the spans index: the user's, then the library's.
+pub text:Str
+pub user_len:Int
+pub source:diag.Source
+}
+/// Check the program that starts at `path` (a file, possibly of a package). The failure holds the syntax errors
+/// or the message.
+pub fn load_project(path:Str,stddir:Str)->Res[Project,front.Failure]!fs{
+var items:List[ast.Item]=[]
+var user_text=""
+var prior:List[diag.Diag]=[]
+var source=diag.source(path,"")
+match package.root_of(path){
+some(root)=>{
+let p=match package.load(root,path){
+ok(x)=>x
+err(e)=>return err(front.failed(e))
+}
+source=diag.source_parts(p.text,p.parts)
+if diag.has_syntax_errors(p.diags){
+return err(front.Failure{message:"",diags:diag.sorted(p.diags),source:source})
+}
+items=p.items
+user_text=p.text
+prior=p.diags
+}
+none=>{
+let text=match fs.read_text(path){
+ok(t)=>t
+err(_)=>return err(front.failed("cannot read `{path}`"))
+}
+source=diag.source(path,text)
+let parsed=parser.parse_with(text,0,text.byte_len(),[])
+if diag.has_syntax_errors(parsed.1){
+return err(front.Failure{message:"",diags:diag.sorted(parsed.1),source:source})
+}
+items=parsed.0.items
+user_text=text
+prior=parsed.1
+}
+}
+match lower.check_items(items,user_text,stddir,prior){
+ok(c)=>ok(Project{ck:c.ck,items:c.items,text:c.combined,user_len:user_text.byte_len(),source:source})
+err(m)=>err(front.failed(m))
+}
+}
+/// The project of a library module (`std.fs`): a program that imports it.
+pub fn load_module(name:Str,stddir:Str)->Res[Project,front.Failure]!fs{
+let text="use std.{name}\n"
+let parsed=parser.parse_with(text,0,text.byte_len(),[])
+match lower.check_items(parsed.0.items,text,stddir,parsed.1){
+ok(c)=>ok(Project{ck:c.ck,items:c.items,text:c.combined,user_len:text.byte_len(),source:diag.source("api.sq",text)})
+err(m)=>err(front.failed(m))
+}
+}
+fn trim_end(s:Str)->Str{
+var hi=s.byte_len()
+while hi>0 and(s.byte_at(hi-1)==32 or(s.byte_at(hi-1)>=9 and s.byte_at(hi-1)<=13)){
+hi-=1
+}
+s.byte_slice(0,hi)
+}
+fn trim_braces(s:Str)->Str{
+var hi=s.byte_len()
+while hi>0 and s.byte_at(hi-1)==123{
+hi-=1
+}
+s.byte_slice(0,hi)
+}
+// The lines of a text, as `str::lines` has them.
+fn lines_of(t:Str)->List[Str]{
+var parts=t.split("\n")
+if parts.len()>0 and parts[parts.len()-1].is_empty(){
+parts.pop()
+}
+parts.map(|l|if l.ends_with("\r"){l.byte_slice(0,l.byte_len()-1)}else{l})
+}
+/// `/// doc` lines, indented.
+fn doc_text(d:Opt[Str],indent:Str)->Str{
+match d{
+some(t)=>{
+var parts:List[Str]=[]
+for l in lines_of(t){
+parts.push("{indent}///{if l.is_empty(){""}else{" "}}{l}\n")
+}
+Str.join_all(parts)
+}
+none=>""
+}
+}
+fn item_lo(item:ast.Item)->Int{
+var lo=item.span.lo
+for a in item.attrs{
+if a.span.lo<lo{
+lo=a.span.lo
+}
+}
+lo
+}
+/// The item's source without its body: attributes (except `@intrinsic`), signature, contracts. Library structs
+/// hide their private fields.
+fn header(p:Project,item:ast.Item)->Str{
+let src=p.text
+var end=item.span.hi
+match item.kind{
+Fn(f)=>{
+match f.body{
+some(b)=>end=b.span.lo
+none=>{}
+}
+}
+_=>{}
+}
+let lo=item_lo(item)
+// Lines holding private fields of a library struct.
+var hidden:List[Int]=[]
+match item.kind{
+Struct(st)=>{
+if item.origin.is_some(){
+for f in st.fields{
+if f.vis==ast.Vis.Private{
+hidden.push(f.name.span.lo)
+}
+}
+}
+}
+_=>{}
+}
+var lines:List[Str]=[]
+var at=lo
+for line in trim_end(src.byte_slice(lo,end)).split("\n"){
+let next=at+line.byte_len()+1
+var private=false
+for h in hidden{
+if h>=at and h<next{
+private=true
+}
+}
+if not private and line.trim()!="@intrinsic"{
+lines.push(trim_end(line))
+}
+at=next
+}
+// A struct whose fields are all hidden shows as `pub struct Name[T]`.
+if not hidden.is_empty()and lines.len()>=2 and lines[lines.len()-1].trim()=="\}"and trim_end(lines[lines.len()-2]).ends_with("\{"){
+lines.pop()
+let head=lines.pop().unwrap_or("")
+lines.push(trim_end(trim_braces(trim_end(head))))
+}
+lines.join("\n")
+}
+fn render(p:Project,item:ast.Item,indent:Str)->Str{
+var out=doc_text(item.doc,indent)
+for line in header(p,item).split("\n"){
+let body=if line.starts_with(indent){line.byte_slice(indent.byte_len(),line.byte_len())}else{line}
+out="{out}{indent}{body}\n"
+}
+out
+}
+fn type_head(t:ast.Type)->Opt[Str]{
+match t.kind{
+Path{path,..}=>{
+if path.is_empty(){
+none
+}else{
+some(path[path.len()-1].name)
+}
+}
+_=>none
+}
+}
+fn item_name(item:ast.Item)->Opt[Str]{
+match item.kind{
+Fn(f)=>some(f.name.name)
+Struct(s)=>some(s.name.name)
+Enum(e)=>some(e.name.name)
+Trait(t)=>some(t.name.name)
+Const(c)=>some(c.name.name)
+TypeAlias(t)=>some(t.name.name)
+_=>none
+}
+}
+/// Where an item's text starts, including documentation and attributes.
+fn item_start(p:Project,item:ast.Item)->Int{
+var lo=item_lo(item)
+if item.doc.is_some(){
+// Doc comments sit on the lines before; back up over them.
+let src=p.text
+loop{
+var line_start=lo
+while line_start>0 and src.byte_at(line_start-1)!=10{
+line_start-=1
+}
+if line_start==0{
+break
+}
+var prev_start=line_start-1
+while prev_start>0 and src.byte_at(prev_start-1)!=10{
+prev_start-=1
+}
+if src.byte_slice(prev_start,line_start).trim().starts_with("///"){
+lo=prev_start
+}else{
+break
+}
+}
+}
+lo
+}
+/// Methods of the impls whose target is named `ty`, grouped per impl.
+fn impls_of(p:Project,ty:Str,only_pub:Bool,method:Opt[Str])->Str{
+var out=""
+for item in p.items{
+match item.kind{
+Impl(im)=>{
+if type_head(im.target)!=some(ty){
+continue
+}
+let open=if im.items.is_empty(){item.span.hi}else{item_start(p,im.items[0])}
+let head=trim_end(trim_braces(trim_end(p.text.byte_slice(item.span.lo,open).trim())))
+var methods:List[ast.Item]=[]
+for m in im.items{
+match m.kind{
+Fn(f)=>{
+let named=match method{
+some(n)=>f.name.name==n
+none=>true
+}
+if named and(not only_pub or m.vis!=ast.Vis.Private or im.trait_.is_some()){
+methods.push(m)
+}
+}
+_=>{}
+}
+}
+if methods.is_empty()and(method.is_some()or im.trait_.is_none()){
+continue
+}
+if im.trait_.is_some()and method.is_none(){
+// Trait impls are summarized; the trait documents the methods.
+out="{out}{head} \{ ... \}\n"
+continue
+}
+out="{out}{head} \{\n"
+for m in methods{
+out="{out}{render(p,m,"    ")}"
+}
+out="{out}\}\n"
+}
+_=>{}
+}
+}
+out
+}
+fn find(p:Project,name:Str)->Opt[Int]{
+for i in 0..p.items.len(){
+if item_name(p.items[i])==some(name){
+return some(i)
+}
+}
+none
+}
+fn names(p:Project)->List[Str]{
+var out:List[Str]=[]
+for item in p.items{
+match item_name(item){
+some(n)=>out.push(n)
+none=>{}
+}
+}
+for item in p.items{
+match item.kind{
+Impl(im)=>{
+match type_head(im.target){
+some(t)=>{
+for m in im.items{
+match m.kind{
+Fn(f)=>out.push("{t}.{f.name.name}")
+_=>{}
+}
+}
+}
+none=>{}
+}
+}
+_=>{}
+}
+}
+out
+}
+// Names of the types a signature mentions.
+fn walk_type(t:ast.Type,mut out:List[Str]){
+match t.kind{
+Path{path,args}=>{
+out.push(path.map(|i|i.name).join("."))
+for a in args{
+match a{
+TypeArgType(x)=>walk_type(x,mut out)
+TypeArgConst(_)=>{}
+}
+}
+}
+Tuple(ts)=>{
+for x in ts{
+walk_type(x,mut out)
+}
+}
+Fn{params,ret,..}=>{
+for x in params{
+walk_type(x,mut out)
+}
+walk_type(ret,mut out)
+}
+Dyn(x)=>walk_type(x,mut out)
+_=>{}
+}
+}
+fn sig_types(f:ast.FnDecl)->List[Str]{
+var out:List[Str]=[]
+for prm in f.params{
+match prm.ty{
+some(t)=>walk_type(t,mut out)
+none=>{}
+}
+}
+match f.ret{
+some(t)=>walk_type(t,mut out)
+none=>{}
+}
+out
+}
+// ------------------------------------------------------------ ctx
+/// The context needed to use `symbol`: its signature and documentation, the definitions of the types it
+/// mentions, and for a type, its methods.
+pub fn ctx(p:Project,symbol:Str)->Res[Str,Str]{
+// `Type.method` or `module.item`.
+if find(p,symbol).is_none(){
+let cut=symbol.split(".")
+if cut.len()>1{
+let method=cut[cut.len()-1]
+let ty=symbol.byte_slice(0,symbol.byte_len()-method.byte_len()-1)
+let found=impls_of(p,ty,false,some(method))
+if not found.is_empty(){
+return ok(found)
+}
+}
+}
+let at=match find(p,symbol){
+some(i)=>i
+none=>{
+let impls=impls_of(p,symbol,true,none)
+if not impls.is_empty(){
+return ok(impls)
+}
+let hint=match resolver.suggest(symbol,names(p)){
+some(s)=>"; did you mean `{s}`?"
+none=>""
+}
+return err("no item named `{symbol}`{hint}")
+}
+}
+let item=p.items[at]
+var out=render(p,item,"")
+match item.kind{
+Fn(f)=>{
+var tys:List[Str]=[]
+for t in sig_types(f){
+if tys.is_empty()or tys[tys.len()-1]!=t{
+tys.push(t)
+}
+}
+for t in tys{
+match find(p,t){
+some(di)=>{
+let def=p.items[di]
+var shown=false
+match def.kind{
+Struct(_)=>shown=true
+Enum(_)=>shown=true
+TypeAlias(_)=>shown=true
+_=>{}
+}
+if shown and di!=at{
+out="{out}\n{render(p,def,"")}"
+}
+}
+none=>{}
+}
+}
+}
+Struct(_)=>out=with_impls(p,symbol,out)
+Enum(_)=>out=with_impls(p,symbol,out)
+Trait(_)=>out=with_impls(p,symbol,out)
+_=>{}
+}
+ok(out)
+}
+fn with_impls(p:Project,symbol:Str,out:Str)->Str{
+let impls=impls_of(p,symbol,true,none)
+if impls.is_empty(){
+out
+}else{
+"{out}\n{impls}"
+}
+}
+// ------------------------------------------------------------ api
+/// The public API of the user file, or of a library module (`std.fs`).
+pub fn api(p:Project,module:Opt[Str])->Str{
+var out=""
+var heads:List[Str]=[]
+for item in p.items{
+let wanted=match module{
+none=>item.origin.is_none()
+some(m)=>item.origin==some(m)
+}
+if not wanted or item.vis==ast.Vis.Private{
+continue
+}
+var skip=false
+match item.kind{
+Use(_)=>skip=true
+Test(_)=>skip=true
+Impl(_)=>skip=true
+Extern(_)=>skip=true
+_=>{}
+}
+if skip{
+continue
+}
+if not out.is_empty(){
+out="{out}\n"
+}
+out="{out}{render(p,item,"")}"
+match item.kind{
+Struct(_)=>heads.push(item_name(item).unwrap_or(""))
+Enum(_)=>heads.push(item_name(item).unwrap_or(""))
+_=>{}
+}
+}
+// Methods: of this module's types, and for `core`, of the built-in types.
+if module==some("core"){
+for item in p.items{
+match item.kind{
+Impl(im)=>{
+if item.origin==some("core"){
+match type_head(im.target){
+some(t)=>{
+if not heads.contains(t){
+heads.push(t)
+}
+}
+none=>{}
+}
+}
+}
+_=>{}
+}
+}
+}
+for t in heads{
+let impls=impls_of(p,t,true,none)
+if not impls.is_empty(){
+out="{out}\n{impls}"
+}
+}
+out
+}
+// ------------------------------------------------------------ query
+/// Byte offset of 1-based `line` and `col` (in characters), or `none`.
+pub fn offset(text:Str,line:Int,col:Int)->Opt[Int]{
+if line<1 or col<1{
+return none
+}
+var start=0
+var seen=1
+while seen<line{
+var k=start
+while k<text.byte_len()and text.byte_at(k)!=10{
+k+=1
+}
+if k>=text.byte_len(){
+return none
+}
+start=k+1
+seen+=1
+}
+var end=start
+while end<text.byte_len()and text.byte_at(end)!=10{
+end+=1
+}
+let row=text.byte_slice(start,end)
+var at=0
+var chars=0
+while at<row.byte_len()and chars<col-1{
+let b=row.byte_at(at)
+at+=if b<128{1}else if b<224{2}else if b<240{3}else{4}
+chars+=1
+}
+some(start+at)
+}
+/// Type of the innermost expression or binding at `pos`, and where it is written.
+pub fn type_at(p:Project,pos:Int)->Opt[(Str,Int,Int)]{
+var best_lo=0
+var best_hi=0
+var best_ty=types.Ty.TError
+var found=false
+var keys=p.ck.expr_types.keys().sorted()
+for k in keys{
+let lo=k/4294967296
+let hi=k%4294967296
+let top=if hi>lo+1{hi}else{lo+1}
+if lo<=pos and pos<top and hi<=p.user_len and(not found or hi-lo<best_hi-best_lo){
+found=true
+best_lo=lo
+best_hi=hi
+best_ty=p.ck.expr_types.get(k).unwrap_or(types.Ty.TError)
+}
+}
+for i in 0..p.ck.rlocals.len(){
+if i<p.ck.local_types.len(){
+let lo=p.ck.rlocals[i].lo
+let hi=lo+p.ck.rlocals[i].name.byte_len()
+let top=if hi>lo+1{hi}else{lo+1}
+if lo<=pos and pos<top and hi<=p.user_len and(not found or hi-lo<best_hi-best_lo){
+found=true
+best_lo=lo
+best_hi=hi
+best_ty=p.ck.local_types[i]
+}
+}
+}
+if found{
+some((p.ck.cx.show(best_ty),best_lo,best_hi))
+}else{
+none
+}
+}
+/// Uses of a function or method: `name` or `Type.method`, as byte ranges.
+pub fn callers(p:Project,name:Str)->List[(Int,Int)]{
+var out:List[(Int,Int)]=[]
+var ty:Opt[Str]=none
+var method=name
+if find(p,name).is_none(){
+let cut=name.split(".")
+if cut.len()>1{
+method=cut[cut.len()-1]
+ty=some(name.byte_slice(0,name.byte_len()-method.byte_len()-1))
+}
+}
+if ty.is_none(){
+match find(p,name){
+some(i)=>{
+let len=name.split(".")
+let last=len[len.len()-1].byte_len()
+for at in p.ck.uses.keys().sorted(){
+match p.ck.uses.get(at){
+some(Item(j))=>{
+if j==i and at<p.user_len{
+out.push((at,at+last))
+}
+}
+_=>{}
+}
+}
+}
+none=>{}
+}
+}
+for k in p.ck.method_targets.keys().sorted(){
+let lo=k/4294967296
+let hi=k%4294967296
+match p.ck.method_targets.get(k){
+some(target)=>{
+if target.name==method and lo<p.user_len{
+var owner:Opt[Str]=none
+match target.origin{
+OImpl(i)=>{
+match p.items[p.ck.cx.impls[i].item].kind{
+Impl(im)=>owner=type_head(im.target)
+_=>{}
+}
+}
+OTrait(t)=>owner=some(t)
+}
+if ty.is_none()or owner==ty{
+// The span covers `recv.method`; point at the method name.
+out.push((hi-method.byte_len(),hi))
+}
+}
+}
+none=>{}
+}
+}
+var sorted:List[(Int,Int)]=[]
+for r in out{
+var at=sorted.len()
+while at>0 and(sorted[at-1].0>r.0 or(sorted[at-1].0==r.0 and sorted[at-1].1>r.1)){
+at-=1
+}
+sorted.insert(at,r)
+}
+var unique:List[(Int,Int)]=[]
+for r in sorted{
+if unique.is_empty()or unique[unique.len()-1]!=r{
+unique.push(r)
+}
+}
+unique
+}
