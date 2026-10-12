@@ -24,12 +24,30 @@ on every source file of the repository, and on broken copies of them, the two mu
 | `src/interp.sq`, `src/wide.sq`, `src/ctfe.sq` | Done: `comptime`. An SIR interpreter (same traps, fuel and recursion limit as `interp.rs`, 128-bit exact integer checks, the pure library operations) and the pass that puts the values in place of the calls, as `comptime.rs`; it runs between lowering and reference counting. |
 | `src/diag.sq`, `src/check.sq` | Done: diagnostics as `diag.rs` and `source.rs` have them (code, severity, message, span, fixes, notes) and the three renderers (human, `--json`, `--brief`); `selfhost check`. Every pass reports with the messages, notes, fixes and spelling suggestions of its Rust counterpart: lexer, parser, resolver, type collection, type checking (exhaustiveness witnesses, contracts, `?` rules, traits and methods), effects, ownership, `comptime`, package modules (`E0201`, `E0205`, `E0212`). |
 | `src/build.sq` | Done: `selfhost build`, a usable compiler. |
+| `src/runner.sq`, `src/host.sq`, `src/interp.sq` | Done: `selfhost run`, the SIR interpreter as a program runner (effects through the host closure, traps with a trace, status 101). Not yet: tasks. |
+| `src/tester.sq`, `src/props.sq` | Done: `selfhost test`, the `test` and `prop` runners (generation and shrinking as `prop.rs`). |
+| `src/tools.sq`, `src/toolcli.sq`, `src/explain.sq`, `src/codes.sq`, `src/scaffold.sq` | Done: `fix`, `ctx`, `api`, `query`, `explain`, `new`. |
+| `src/manifest.sq`, `src/lockfile.sq`, `src/sha256.sq`, `src/release.sq` | Done: the manifest reader, dependency resolution, `siq.lock` (SHA-256), `lock`, `semver`; dependency capabilities (`E0214`) and import cycles (`E0213`) are reported by `package.sq`. |
 
 ## Using it as a compiler
 
 `selfhost build [PATH] [-o OUT] [--target windows|linux] [--std DIR] [--check-leaks]` compiles the file or package at PATH (a directory with a `siq.toml`, or a file under a package's `src`; the working directory when absent). The output defaults to `target/NAME` for a package, or the file name with `.exe`/no extension. `--std` is the directory of the standard library sources (`compiler/std`; found automatically from the repository root or `selfhost/`). The target defaults to the host. A program with errors is refused like `siq build` refuses it: the diagnostics are printed (sorted by position, as `siq check` prints them, but on standard output) and the status is 1, nothing is written. Warnings are printed and the program is built. `comptime` expressions are evaluated like the Rust compiler does, and a failing one is reported as `error[E0444]: ...` with its source line. Files written for Linux have no execute bit when the compiler runs on Windows.
 
 `selfhost check [PATH...] [--json|--brief] [--std DIR]` prints what `siq check` prints (`ok` when there is nothing to report; status 1 on errors) for each file or package, with the file name and line of each package module. `compiler/tests/selfhost.rs` compares the output byte for byte on about 95 broken programs in `compiler/tests/diag` (every code the checker reports for a single file or package, human, JSON and one-line forms) and on mutated copies of the examples and benchmarks. Not yet: the capability checks of dependencies (`E0214`), import cycles (`E0213`) and `siq.lock` (SH.9c).
+
+## Commands
+
+| Command | Does what `siq` does |
+|---|---|
+| `selfhost run [FILE\|DIR] [--no-opt\|--opt=LIST] [-- ARGS]` | runs `main` on the interpreter (status 101 on a trap) |
+| `selfhost test [FILE...] [--json]` | runs the tests and properties |
+| `selfhost check [PATH...] [--json\|--brief]`, `selfhost build [PATH] [-o OUT] [--target T]` | diagnostics, executables |
+| `selfhost fix [--all] [--dry-run] [FILE...]` | applies the machine-applicable fixes |
+| `selfhost ctx FILE SYMBOL`, `selfhost api FILE\|std.MODULE`, `selfhost query type FILE:LINE:COL`, `selfhost query callers FILE FN` | signatures, public API, types and uses |
+| `selfhost explain [CODE]`, `selfhost new NAME` | diagnostic codes, a new package |
+| `selfhost lock [--release]`, `selfhost semver` | `siq.lock` and the public API check |
+
+They print on standard output what `siq` prints on standard error (diagnostics, traps, errors). Every command takes `--std DIR` (found automatically from the repository root or `selfhost/`). `compiler/tests/selfhost_cli.rs` runs both binaries on the same inputs and compares output, status and written files. Not yet: `lsp` and tasks (`std.task`) in `run` and `test`.
 
 ## Bootstrap
 
