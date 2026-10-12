@@ -14,27 +14,19 @@ i+=1
 }
 ```
 
-Statements at the top of a file are the body of `main` (a file cannot also define `fn main`); items may come before or after them. Write `fn main()` only when the program needs it. A script's effects are inferred.
+Top-level statements are the body of `main` (the file then cannot define `fn main`); items may come before or after them. Effects are inferred.
 
-- A file is a module. `main` is the entry point; it needs no `pub` and no effect list (private functions have their effects inferred). `siq run file.sq -- args`, `siq build file.sq`.
+- A file is a module. `main` is the entry point; it needs no `pub` and no effect list. `siq run file.sq -- args`, `siq build file.sq`.
 - Always in scope: `print(value)` (any `Show` value), `args()`, `arg(i)` (the i-th argument, `""` when absent), `min(a,b)`, `max(a,b)`, `abs(n)`, `gcd(a,b)`, `pow(n,e)`; `io.` and `env.` members need no `use`. A local may take these names. `s.int()` is `s.parse_int().unwrap_or(0)`, `s.int_or(d)` uses `d`; `s.float_or(0.0)` likewise.
 - `use std.<module>` imports a library module; members are reached as `module.name`. In a package, `use pkg.net.http` imports `src/net/http.sq`; only its `pub` items are visible.
 - No semicolons: a newline ends a statement. Braces delimit blocks. Write code in the compact layout shown in every block (it costs the fewest tokens, and `siq fmt` produces it): no indentation, no blank lines, a space only where two tokens would otherwise merge (`a+b==c`, `f(x,y)`, `if x{`, `}else{`, but `let x`).
-- Comments: `//` and `///` (documentation, before items). No block comments.
+- Comments: `//` and `///` (documentation). No block comments.
 - A line continues when it ends with an operator, `,`, `=`, `->` or `=>`, or when the next line starts with `.`.
 
 ## Names
 
-Enforced by the compiler:
-
-| Kind | Style | Example |
-|---|---|---|
-| types, traits, variants | `PascalCase` | `Shape`, `Circle` |
-| functions, values, fields, modules | `snake_case` | `total_len` |
-| constants | `SCREAMING_CASE` | `MAX_SIZE` |
-
-No shadowing: a name has one meaning per function (`let x` twice is an error; pick a new name).
-Unused bindings warn; prefix them with `_` (`let _unused = f()`).
+Enforced: types, traits and variants are `PascalCase`; functions, values, fields and modules `snake_case`; constants `SCREAMING_CASE`.
+No shadowing: a name has one meaning per function (`let x` twice is an error). Unused bindings warn; prefix them with `_`.
 
 ## Values and types
 
@@ -52,13 +44,12 @@ Unused bindings warn; prefix them with `_` (`let _unused = f()`).
 | `(A, B)` | tuples; `()` is unit |
 
 - No implicit conversions. Convert numbers with `x.to[Float]()`, `n.to[I32]()`: floats truncate toward zero; a value that does not fit panics.
-- Integer literals never become floats: write `2.0`, not `2`, where a `Float` is expected.
-- Arithmetic overflow, division by zero and out-of-bounds indexing panic.
-- As in Python: `a + b` joins two `Str` or two lists (also `s += t`), `s * n` and `n * xs` repeat a `Str` or list (`[0] * n`), `a ** n` is the power (`Int ** Int`, `Float ** Int`; right-associative, binds tighter than a unary minus: `-2 ** 2` is `-4`; a negative `Int` exponent and overflow panic).
+- Integer literals never become floats (`2.0`, not `2`). Overflow, division by zero and out-of-bounds indexing panic.
+- As in Python: `a + b` joins two `Str` or two lists (also `s += t`), `s * n` and `n * xs` repeat (`[0] * n`), `a ** n` is the power (`Int ** Int`, `Float ** Int`; right-associative, binds tighter than a unary minus: `-2 ** 2` is `-4`; a negative `Int` exponent and overflow panic).
 - Floats print in the shortest exact form: `0.1`, `1.0`, `1e16`, `1.5e-5`.
 - Strings interpolate with braces: `"total: {a + b}"`. Write `\{` for a literal brace. Strings inside braces need no escaping: `"{xs.join(", ")}"`.
 - `let` binds once; `var` can be reassigned (`=`, `+=`, `-=`, `*=`, `/=`, `%=`).
-- Several variables change at once with a tuple assignment: `(a, b) = (b, a + b)`. The right side is computed first; the targets can be `var`s, fields or elements (`(xs[i], xs[j]) = (xs[j], xs[i])`).
+- Tuple assignment changes several places at once, the right side first: `(a, b) = (b, a + b)`, `(xs[i], xs[j]) = (xs[j], xs[i])`.
 - `var xs = []`, `Map.new()` and `Set.new()` take their types from later use.
 
 ## Control flow
@@ -119,7 +110,7 @@ twice(inc,c)+add(1,2)
 - Closures: `|x| x + 1`, `|a, b| { ... }`, `|| 0`. Their type is written `|Int| -> Int`.
 - `_` inside a call argument makes the argument a closure: `xs.map(_ * 2)`, `xs.filter(_ > 3)`, `xs.sort_by(_.len())`, `xs.fold(0, _ + _)` (each `_` is the next parameter; one `_` per use). `xs.map(add(_, 1))` is `xs.map(|x| add(x, 1))`. `_` anywhere else, or inside a written closure `|x| ...`, is an error (E0113); in patterns `_` still ignores a value.
 - A closure parameter may destructure a tuple: `pairs.map(|(i, x)| i * x)`, `fold(0, |acc, (a, b)| acc + a * b)`. `for (i, x) in xs.enumerate()` does the same in loops.
-- Public functions spell out all parameter and return types and effects.
+- Public functions spell out parameter and return types and effects.
 
 ## Structs, enums, matching
 
@@ -231,7 +222,6 @@ A function lists what it may do after its return type: `fn f() -> Int !io !panic
 | `!ffi` | calls to `extern` functions |
 
 - A function with no effects is pure. Public functions declare their effects; private ones may omit them and have them inferred.
-- A declared but unused effect warns: keep lists exact.
 - Effect variables (lowercase generics) let one function serve pure and effectful callers: `fn apply[e](f: || -> Int !e) -> Int !e`.
 
 ## Contracts and tests
@@ -275,14 +265,14 @@ assert r*r<=n and(r+1)*(r+1)>n
 List[T]:  with_capacity(n)  len()  is_empty()  push(x)  pop() -> Opt[T]  get(i) -> Opt[T]
           contains(x)  insert(i, x)  remove(i) -> T  set(i, x)  reverse()  sort()  clear()
           map(f)  filter(f)  any(f)  all(f)  count(f)  fold(init, f)  sum()  join(sep) -> Str  xs[i]
-          first() last() -> Opt[T]  reversed()  enumerate() -> List[(Int, T)]  zip(ys)  index_of(x)
-          take(n)  drop(n)  windows(n) -> List[List[T]]  flat_map(f)  max_by(f)  min_by(f) -> Opt[T]  sort_by(f)
+          first() last() -> Opt[T]  reversed()  enumerate() -> List[(Int, T)]  zip(ys) -> List[(T, U)]  index_of(x)
+          take(n)  drop(n)  windows(n)  chunks(n) -> List[List[T]]  flat_map(f)  max_by(f)  min_by(f) -> Opt[T]  sort_by(f) -> sorted copy
           (ordered T) min() max() -> Opt[T]  sorted()  unique()  counts() -> Map[T, Int]
-          (equatable T) runs() -> List[(T, Int)]   List[Int]: prod()   List[Str]: ints()  concat()
+          (equatable T) runs() -> List[(T, Int)]   (Int, Float) sum()  prod()   List[Str]: ints()  concat()
 Str:      len()  is_empty()  contains(s)  upper()  lower()  trim()  split(sep) -> List[Str]
-          chars() -> List[Char]  rev()  int()  parse_int() -> Opt[Int]  int_or(d)  parse_float()  float_or(d)
+          chars() -> List[Char]  rev()  swapcase()  int()  parse_int() -> Opt[Int]  int_or(d)  parse_float()  float_or(d)
           starts_with(s)  ends_with(s)  replace(from, to)  repeat(n)  find(s) -> Opt[Int]
-Char:     is_digit()  is_alpha()  is_space()  is_upper()  is_lower()  upper()  lower()  digit() -> Int  code() -> Int  Char.from_code(n) -> Opt[Char]
+Char:     is_digit()  is_alpha()  is_space()  is_upper()  is_lower()  upper()  lower()  swapcase()  digit() -> Int  code() -> Int  Char.from_code(n) -> Opt[Char]
 Map[K,V]: Map.new()  len()  m[k] (panics if absent)  m[k] = v  m[k] += d (starts at 0, "" or [])  get(k) -> Opt[V]  contains(k)  insert(k, v) -> Opt[V]
           remove(k) -> Opt[V]  keys()  values()  entries() -> List[(K, V)]
 Set[T]:   Set.new()  len()  contains(x)  insert(x) -> Bool  remove(x) -> Bool  to_list()
@@ -290,6 +280,8 @@ Opt[T]:   unwrap()  expect(why)  unwrap_or(x)  is_some()  is_none()  ok_or(e)
 Res[T,E]: unwrap()  expect(why)  unwrap_or(x)  is_ok()  is_err()  ok() -> Opt[T]
 numbers:  x.to[T]()   Int: abs()  min(b)  max(b)  pow(e)  gcd(b)  digits() -> List[Int]  radix(base) -> Str  bin()  hex()
 ```
+
+Use these, not loops: `xs.sum()`, `xs.prod()`, `xs.min().unwrap()`, `xs.max().unwrap()`, `xs.max_by(_.len())` (the element with the largest key; `min_by` likewise), `xs.sort_by(_.1)`, `abs(n)`, `xs.zip(ys)`, `xs.chunks(3)`, `for (i, x) in xs.enumerate()`, `s.swapcase()`. A `Set` or `Map` may have tuple keys (grids): `seen.insert((y, x))`, `seen.contains((y, x))`, `for (dy, dx) in [(-1, 0), (1, 0), (0, -1), (0, 1)]`.
 
 `split("")` splits on runs of whitespace; `trim`, `upper`, `lower` act on ASCII. Slices `s[a..b]`, `xs[a..b]` count characters and elements and panic when out of bounds. `sort` orders ascending. `Map` and `Set` iterate in key order.
 Mutating methods (`push`, `sort`, `insert`, ...) need a `var`.
@@ -302,7 +294,7 @@ Mutating methods (`push`, `sort`, `insert`, ...) need a `var`.
 | `std.fs` | `read_text`, `write_text`, `append_text`, `remove`, `create_dir`, `list_dir` (all return `Res[_, fs.Err]`), `exists(path) -> Bool`; `fs.Err` is `NotFound(path)`, `Denied(path)`, `Exists(path)`, `Other(path, message)` |
 | `std.time` | `now() -> time.Instant`, `elapsed(start) -> time.Duration`, `unix_millis()`, `sleep(d)` (all `!time`); `time.Duration.from_secs(n)` / `from_millis` / `from_nanos`, `d.secs()`, `d.millis()`, `d.nanos()`, `plus`, `minus`; `later.since(earlier)` |
 | `std.json` | `parse(text) -> Res[json.Value, json.Err]`, `print(v) -> Str`; `encode(x) -> Str`, `decode[T](text) -> Res[T, json.Err]` for types with `@derive(Json)`, numbers, `Bool`, `Str`, lists, `Opt`; `json.Value` is `Null`, `Boolean(b)`, `Number(x)`, `Text(s)`, `Items(xs)`, `Fields(members)` with `get(key)`, `at(i)`, `as_int()`, `as_float()`, `as_text()`, `as_bool()`; `json.Err` is `Syntax(offset, expected)` or `Shape(path, expected)` |
-| `std.task` | `task.scope(\|s\| ...)` runs a body and waits for its tasks; `s.spawn(\|\| ...) -> task.Handle[T]`, `h.join() -> T`; `task.channel() -> task.Channel[T]` with `send(x)`, `recv() -> Opt[T]` (`none` once closed and empty), `close()`; `task.yield_now()`; `task.select(channels) -> Opt[(Int, T)]` waits for a value on any channel of one type (first ready wins, `none` when all are closed and empty); `task.par_map(xs, f)` runs `f` on every element in its own task, keeping order. All waiting needs `!async`; a task's own effects are the caller's |
+| `std.task` | `task.scope(\|s\| ...)` runs a body and waits for its tasks; `s.spawn(\|\| ...) -> task.Handle[T]`, `h.join() -> T`; `task.channel() -> task.Channel[T]` with `send(x)`, `recv() -> Opt[T]` (`none` once closed and empty), `close()`; `task.yield_now()`; `task.select(channels) -> Opt[(Int, T)]` (first ready channel of one type; `none` when all are closed and empty); `task.par_map(xs, f)` runs `f` on every element in its own task, keeping order. Waiting needs `!async` |
 | `std.math` | `PI`, `E`, `clamp`, `abs_float`, `sqrt` (`min`, `max`, `abs`, `gcd`, `pow` are always in scope) |
 
 ## Low level
@@ -328,7 +320,7 @@ cbrt(x)+sum.to[Float]()
 }
 ```
 
-- `extern "c" { }` declares C functions (names keep their C spelling); `@link("name")` picks the library, the C runtime otherwise. Calls go inside `unsafe { }` in a function declaring `!ffi !unsafe`.
+- `extern "c" { }` declares C functions; `@link("name")` picks the library (default: the C runtime). Calls go inside `unsafe { }` in a function declaring `!ffi !unsafe`.
 - `Ptr[T]`: `Ptr.null()`, `Ptr.alloc(n)`, `p.read()`, `p.write(v)`, `p.offset(n)`, `p.free()`, `p.is_null()`, `p.addr()`; `"text".to_c()` and `Str.from_c(p)` convert strings. `T` is a number, `Bool`, `Char`, `Ptr` or a `@layout(c)` struct.
 
 ## Common mistakes
@@ -336,7 +328,6 @@ cbrt(x)+sum.to[Float]()
 | Wrong | Right |
 |---|---|
 | `a && b`, `a \|\| b`, `!a` | `a and b`, `a or b`, `not a` |
-| `x;` | `x` (no semicolons) |
 | `a, b = b, a`, `for i, x in xs` | `(a, b) = (b, a)`, `for (i, x) in xs.enumerate()` |
 | `let x = 1` then `let x = 2` | `var x = 1` then `x = 2`, or a new name |
 | `let f: Float = n` with `n: Int` | `let f = n.to[Float]()` |
@@ -345,7 +336,6 @@ cbrt(x)+sum.to[Float]()
 | `xs.push(1)` on a `let` | declare `var xs` |
 | `x.to_string()`, `s.parse::<Int>()`, `n.digits(2)` | `"{x}"`, `s.int()`, `n.radix(2)` (`digits()` lists the decimal digits) |
 | `args()[0]` when it may be missing | `arg(0)` is `""` then |
-| `fn main()` calling `io.print` | `pub fn main() !io` |
 | `x.unwrap()` without `!panic` | add `!panic`, or `x.unwrap_or(default)` |
 | `Circle(1.0)` outside a match | `Shape.Circle(1.0)` |
 | `var ok = true` | another name: `some`, `none`, `ok`, `err`, `panic`, `todo` are built in |

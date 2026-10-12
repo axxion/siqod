@@ -356,6 +356,18 @@ fn hash_maps_and_sets() {
     );
 }
 
+/// `<`, `sort`, `min`/`max` and the key order of `Map`/`Set` on tuples, structs, enums and lists work
+/// natively (generated `cmp` functions and `List.cmp_items`), a user `impl Ord` runs (`Order.Less` as a
+/// value), and `swapcase` and `Float` `prod` agree between the interpreter and native code.
+#[test]
+fn ordering_of_compound_values() {
+    let out = same("ordering", include_str!("lib/ordering.sq"));
+    assert_eq!(
+        out,
+        "true false true true false\nfalse true\n09 12 13\n3 2 1\n3\n24 25 10\nA2 A5 B Ca3 Ca7 Cb1\n11 12 20 31\n1\n3\ntrue false true\ntrue true false true true\n,15,155,2,21\n4 true false\n05 10 11 21\n00 12\nac\n600 00 24-23 12\n12\nhELLO wORLD 1A!\nAz5\n12.0\n1.0\n24 120\n"
+    );
+}
+
 /// `List[Int].sort` is a radix sort for long lists: negative numbers, constant digits, extreme values.
 #[test]
 fn radix_sort_of_integers() {

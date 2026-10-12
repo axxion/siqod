@@ -71,10 +71,12 @@ pub struct Lowerer<'a> {
     eq_fns: HashMap<TyId, FuncId>,
     /// Structural hash functions by type (see `hash_function`).
     hash_fns: HashMap<TyId, FuncId>,
+    /// Structural ordering functions by type (see `cmp_function`).
+    cmp_fns: HashMap<TyId, FuncId>,
 }
 
 pub fn lower(module: &Module, res: &Resolution, cx: &mut TyCtx, tr: &TypeckResult, opts: Options) -> Program {
-    let mut l = Lowerer { module, res, cx, tr, opts, prog: Program::default(), instances: HashMap::new(), queue: vec![], consts: HashMap::new(), closures: 0, eq_fns: HashMap::new(), hash_fns: HashMap::new() };
+    let mut l = Lowerer { module, res, cx, tr, opts, prog: Program::default(), instances: HashMap::new(), queue: vec![], consts: HashMap::new(), closures: 0, eq_fns: HashMap::new(), hash_fns: HashMap::new(), cmp_fns: HashMap::new() };
     for item in &module.items {
         if let ItemKind::Extern(e) = &item.kind {
             let lib = link_name(item).unwrap_or("c");
@@ -251,6 +253,83 @@ impl<'a> Lowerer<'a> {
         fl.switch_to(fail);
         let no = fl.emit(Inst::Const(Const::Bool(false)), bool_t);
         fl.ret(no);
+        let f = fl.finish();
+        self.prog.funcs[fid.0 as usize] = f;
+        fid
+    }
+
+    /// The function ordering two values of the tuple, struct or enum type `t`: 0, 1 or 2 (`Less`,
+    /// `Equal`, `Greater`, the tag of `Order`), field by field (the variant index first, for an enum).
+    /// Recursive types reach themselves through the reserved id.
+    fn cmp_function(&mut self, t: TyId) -> FuncId {
+        if let Some(f) = self.cmp_fns.get(&t) {
+            return *f;
+        }
+        let int = self.cx.common.int;
+        let name = format!("cmp[{}]", self.cx.show(t));
+        let fid = self.reserve(name.clone());
+        self.cmp_fns.insert(t, fid);
+        let mut func = Func::new(name, vec![t, t], int, vec![]);
+        func.borrowed = vec![true, true];
+        let mut fl = FnLower::new(self, func, HashMap::new(), int);
+        fl.fn_name = "cmp".into();
+        let params = fl.f.blocks[0].params.clone();
+        let (a, b) = (params[0], params[1]);
+        match fl.l.cx.get(t).clone() {
+            Ty::Tuple(ts) => {
+                for (i, ft) in ts.into_iter().enumerate() {
+                    let x = fl.emit(Inst::TupleGet(a, i as u32), ft);
+                    let y = fl.emit(Inst::TupleGet(b, i as u32), ft);
+                    fl.cmp_or_ret(x, y, ft);
+                }
+            }
+            Ty::Adt(id, args) => {
+                let def = fl.l.cx.adt(id).clone();
+                let map: HashMap<String, TyId> = def.generics.iter().cloned().zip(args).collect();
+                match &def.kind {
+                    AdtKind::Struct(fs) => {
+                        for (i, f) in fs.iter().enumerate() {
+                            let ft = fl.l.cx.subst(f.ty, &map);
+                            let x = fl.emit(Inst::Field(a, i as u32), ft);
+                            let y = fl.emit(Inst::Field(b, i as u32), ft);
+                            fl.cmp_or_ret(x, y, ft);
+                        }
+                    }
+                    AdtKind::Enum(vs) => {
+                        let ta = fl.emit(Inst::Tag(a), int);
+                        let tb = fl.emit(Inst::Tag(b), int);
+                        fl.cmp_or_ret(ta, tb, int);
+                        let done = fl.new_block();
+                        for (vi, v) in vs.iter().enumerate() {
+                            if v.fields.is_empty() {
+                                continue;
+                            }
+                            let here = fl.new_block();
+                            let next = fl.new_block();
+                            let is_v = fl.cmp_const(ta, Const::Int(vi as i128), int);
+                            fl.term(Term::Branch(is_v, here, vec![], next, vec![]));
+                            fl.seal(here);
+                            fl.switch_to(here);
+                            for (k, f) in v.fields.iter().enumerate() {
+                                let ft = fl.l.cx.subst(f.ty, &map);
+                                let x = fl.emit(Inst::VariantField(a, vi as u32, k as u32), ft);
+                                let y = fl.emit(Inst::VariantField(b, vi as u32, k as u32), ft);
+                                fl.cmp_or_ret(x, y, ft);
+                            }
+                            fl.jump(done, vec![]);
+                            fl.seal(next);
+                            fl.switch_to(next);
+                        }
+                        fl.jump(done, vec![]);
+                        fl.seal(done);
+                        fl.switch_to(done);
+                    }
+                }
+            }
+            _ => {}
+        }
+        let equal = fl.emit(Inst::Const(Const::Int(1)), int);
+        fl.ret(equal);
         let f = fl.finish();
         self.prog.funcs[fid.0 as usize] = f;
         fid
@@ -1485,6 +1564,69 @@ impl<'l, 'a> FnLower<'l, 'a> {
         }
     }
 
+    /// Return 0 or 2 from the current function when `x` is less or greater than `y`, else go on.
+    /// Numbers, booleans and characters compare directly, everything else through `order_of`.
+    fn cmp_or_ret(&mut self, x: Value, y: Value, ft: TyId) {
+        let bool_t = self.l.cx.common.bool;
+        let int = self.l.cx.common.int;
+        match self.l.cx.get(ft) {
+            Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char => {
+                for (op, k) in [(sir::BinOp::Lt, 0), (sir::BinOp::Gt, 2)] {
+                    let c = self.emit(Inst::Bin(op, x, y), bool_t);
+                    let hit = self.new_block();
+                    let next = self.new_block();
+                    self.term(Term::Branch(c, hit, vec![], next, vec![]));
+                    self.seal(hit);
+                    self.switch_to(hit);
+                    let r = self.emit(Inst::Const(Const::Int(k)), int);
+                    self.ret(r);
+                    self.seal(next);
+                    self.switch_to(next);
+                }
+            }
+            Ty::Unit => {}
+            _ => {
+                let c = self.order_of(x, y, ft);
+                let one = self.emit(Inst::Const(Const::Int(1)), int);
+                let ne = self.emit(Inst::Bin(sir::BinOp::Ne, c, one), bool_t);
+                let hit = self.new_block();
+                let next = self.new_block();
+                self.term(Term::Branch(ne, hit, vec![], next, vec![]));
+                self.seal(hit);
+                self.switch_to(hit);
+                self.ret(c);
+                self.seal(next);
+                self.switch_to(next);
+            }
+        }
+    }
+
+    /// The order of `a` and `b` (of type `at`) as the tag of `Order`: 0, 1 or 2. A user `Ord` impl
+    /// decides when there is one; tuples, structs and enums compare field by field, lists element by
+    /// element, text by the built-in comparison.
+    fn order_of(&mut self, a: Value, b: Value, at: TyId) -> Value {
+        let int = self.l.cx.common.int;
+        match self.l.find_impl(at, "Ord", "cmp") {
+            Some((i, map)) => {
+                let fid = self.l.request(FnRef::Impl(i as u32, "cmp".into()), map);
+                let ot = match self.l.cx.adt_by_name.get("Order").copied() {
+                    Some(id) => self.l.cx.intern(Ty::Adt(id, vec![])),
+                    None => int,
+                };
+                let o = self.emit(Inst::Call(fid, vec![a, b]), ot);
+                self.emit(Inst::Tag(o), int)
+            }
+            None => match self.l.cx.get(at) {
+                Ty::Tuple(_) | Ty::Adt(..) => {
+                    let fid = self.l.cmp_function(at);
+                    self.emit(Inst::Call(fid, vec![a, b]), int)
+                }
+                Ty::Builtin(Builtin::List, _) => self.call_inherent(at, "cmp_items", vec![a, b], int),
+                _ => self.emit(Inst::Builtin("cmp".into(), vec![a, b]), int),
+            },
+        }
+    }
+
     /// The inherent method `method` for `self_ty` when that is a `List[Int]`.
     fn int_list_special(&mut self, self_ty: TyId, method: &str) -> Option<(usize, HashMap<String, TyId>)> {
         let int = self.l.cx.common.int;
@@ -1679,18 +1821,7 @@ impl<'l, 'a> FnLower<'l, 'a> {
                 }
                 // Ordering through `Ord.cmp`, which returns `Order` (Less = 0, Equal = 1, Greater = 2).
                 let int = self.l.cx.common.int;
-                let order = match self.l.find_impl(at, "Ord", "cmp") {
-                    Some((i, map)) => {
-                        let fid = self.l.request(FnRef::Impl(i as u32, "cmp".into()), map);
-                        let ot = match self.l.cx.adt_by_name.get("Order").copied() {
-                            Some(id) => self.l.cx.intern(Ty::Adt(id, vec![])),
-                            None => int,
-                        };
-                        let o = self.emit(Inst::Call(fid, vec![a, b]), ot);
-                        self.emit(Inst::Tag(o), int)
-                    }
-                    None => self.emit(Inst::Builtin("cmp".into(), vec![a, b]), int),
-                };
+                let order = self.order_of(a, b, at);
                 let (k, sop) = match op {
                     ast::BinOp::Lt => (0, sir::BinOp::Eq),
                     ast::BinOp::Le => (2, sir::BinOp::Ne),
@@ -2387,7 +2518,12 @@ impl<'l, 'a> FnLower<'l, 'a> {
             ExprKind::Field { base, name } if matches!(base.kind, ExprKind::Ident(_)) && matches!(self.l.res.uses.get(&base.span.lo), Some(Def::Import(_))) => name.span.lo,
             _ => return false,
         };
-        matches!(self.l.res.uses.get(&at), Some(Def::Item(_)))
+        match self.l.res.uses.get(&at) {
+            Some(Def::Item(_)) => true,
+            // A type of the prelude (`Order`) is no item of the module.
+            Some(Def::Builtin) => matches!(&e.kind, ExprKind::Ident(n) if self.l.cx.adt_by_name.contains_key(n)),
+            _ => false,
+        }
     }
 
     fn field(&mut self, base: &'a Expr, name: &'a Ident, t: TyId) -> Value {

@@ -83,6 +83,7 @@ pub closures:Int
 // Structural equality functions by type.
 pub eq_fns:Map[Str,Int]
 pub hash_fns:Map[Str,Int]
+pub cmp_fns:Map[Str,Int]
 pub comptimes:List[(Int,Int,Int)]
 pub fs:Fs
 // Set when something the port does not handle yet was met.
@@ -191,7 +192,7 @@ Fs{f:f,cur:0,subst:subst,ret_ty:ret_ty,self_ty:none,fn_name:"",defs:Map.new(),va
 }
 pub fn new_lw(ck:typeck.Ck)->Lw{
 let unit=types.Ty.TUnit
-Lw{ck:ck,contracts:true,funcs:[],main:none,instances:Map.new(),inst_keys:Map.new(),queue:[],consts:Map.new(),closures:0,eq_fns:Map.new(),hash_fns:Map.new(),comptimes:[],fs:new_fs(sir.new_func("",[],unit,[]),Map.new(),unit),unsupported:false}
+Lw{ck:ck,contracts:true,funcs:[],main:none,instances:Map.new(),inst_keys:Map.new(),queue:[],consts:Map.new(),closures:0,eq_fns:Map.new(),hash_fns:Map.new(),cmp_fns:Map.new(),comptimes:[],fs:new_fs(sir.new_func("",[],unit,[]),Map.new(),unit),unsupported:false}
 }
 // Expressions nested in `e`, pre-order.
 fn walk_block(b:ast.Block,acc:List[ast.Expr])->List[ast.Expr]{
@@ -1997,20 +1998,7 @@ return if is_ne{self.emit(sir.Inst.IUn(sir.SUn.Not,r),bool_t)}else{r}
 }
 // Ordering through `Ord.cmp`, which returns `Order` (Less = 0, Equal = 1, Greater = 2).
 let int=types.Ty.TInt(types.IntTy.I64)
-var order=0
-match self.find_impl(at,"Ord","cmp"){
-some(fi)=>{
-let fid=self.request(FnRef.FImpl(fi.0,"cmp"),fi.1)
-var ot=int
-match self.ck.cx.adt_by_name.get("Order"){
-some(id)=>ot=types.Ty.TAdt(id,[])
-none=>{}
-}
-let o=self.emit(sir.Inst.ICall(fid,[a,b]),ot)
-order=self.emit(sir.Inst.ITag(o),int)
-}
-none=>order=self.emit(sir.Inst.IBuiltin("cmp",[a,b]),int)
-}
+let order=self.order_of(a,b,at)
 var k=0
 var sop=sir.SBin.Ne
 match op{
@@ -2033,6 +2021,86 @@ sop=sir.SBin.Ne
 }
 let kv=self.int_const(k,int)
 self.emit(sir.Inst.IBin(sop,order,kv),bool_t)
+}
+// Return 0 or 2 from the current function when `x` is less or greater than `y`, else go on.
+// Numbers, booleans and characters compare directly, everything else through `order_of`.
+fn cmp_or_ret(mut self,x:Int,y:Int,ft:types.Ty){
+let bool_t=types.Ty.TBool
+let int=types.Ty.TInt(types.IntTy.I64)
+var direct=false
+var unit=false
+match ft{
+TInt(_)=>direct=true
+TFloat(_)=>direct=true
+TBool=>direct=true
+TChar=>direct=true
+TUnit=>unit=true
+_=>{}
+}
+if direct{
+for step in 0..2{
+let op=if step==0{sir.SBin.Lt}else{sir.SBin.Gt}
+let k=if step==0{0}else{2}
+let c=self.emit(sir.Inst.IBin(op,x,y),bool_t)
+let hit=self.new_block()
+let next=self.new_block()
+self.term(sir.Term.TBranch(c,hit,[],next,[]))
+self.seal(hit)
+self.switch_to(hit)
+let r=self.emit(sir.Inst.IConst(sir.Const.KInt(k)),int)
+self.ret(r)
+self.seal(next)
+self.switch_to(next)
+}
+}else if not unit{
+let c=self.order_of(x,y,ft)
+let one=self.emit(sir.Inst.IConst(sir.Const.KInt(1)),int)
+let ne=self.emit(sir.Inst.IBin(sir.SBin.Ne,c,one),bool_t)
+let hit=self.new_block()
+let next=self.new_block()
+self.term(sir.Term.TBranch(ne,hit,[],next,[]))
+self.seal(hit)
+self.switch_to(hit)
+self.ret(c)
+self.seal(next)
+self.switch_to(next)
+}
+}
+// The order of `a` and `b` (of type `at`) as the tag of `Order`: 0, 1 or 2. A user `Ord` impl
+// decides when there is one; tuples, structs and enums compare field by field, lists element by
+// element, text by the built-in comparison.
+fn order_of(mut self,a:Int,b:Int,at:types.Ty)->Int{
+let int=types.Ty.TInt(types.IntTy.I64)
+match self.find_impl(at,"Ord","cmp"){
+some(fi)=>{
+let fid=self.request(FnRef.FImpl(fi.0,"cmp"),fi.1)
+var ot=int
+match self.ck.cx.adt_by_name.get("Order"){
+some(id)=>ot=types.Ty.TAdt(id,[])
+none=>{}
+}
+let o=self.emit(sir.Inst.ICall(fid,[a,b]),ot)
+return self.emit(sir.Inst.ITag(o),int)
+}
+none=>{}
+}
+match at{
+TTuple(_)=>{
+let fid=self.cmp_function(at)
+return self.emit(sir.Inst.ICall(fid,[a,b]),int)
+}
+TAdt(_,_)=>{
+let fid=self.cmp_function(at)
+return self.emit(sir.Inst.ICall(fid,[a,b]),int)
+}
+TBuiltin(bt,_)=>{
+if bt==types.BuiltinTy.List{
+return self.call_inherent(at,"cmp_items",[a,b],int)
+}
+}
+_=>{}
+}
+self.emit(sir.Inst.IBuiltin("cmp",[a,b]),int)
 }
 // `Int.flat_key(x)` is known when the program is lowered: whether the type of `x` is a number, boolean,
 // character or text, whose order the native code compares.
@@ -2982,6 +3050,12 @@ _=>return false
 }
 match self.ck.uses.get(at){
 some(Item(_))=>true
+some(Builtin)=>{
+match e.kind{
+Ident(n)=>self.ck.cx.adt_by_name.contains(n)
+_=>false
+}
+}
 _=>false
 }
 }
@@ -3140,6 +3214,88 @@ self.seal(fail)
 self.switch_to(fail)
 let no=self.emit(sir.Inst.IConst(sir.Const.KBool(false)),bool_t)
 self.ret(no)
+let f=self.fs.f
+self.fs=saved
+self.funcs.set(fid,f)
+fid
+}
+// The function ordering two values of the tuple, struct or enum type `t`: 0, 1 or 2 (`Less`,
+// `Equal`, `Greater`, the tag of `Order`), field by field (the variant index first, for an enum).
+// Recursive types reach themselves through the reserved id.
+fn cmp_function(mut self,t:types.Ty)->Int{
+let k=ty_key(t)
+match self.cmp_fns.get(k){
+some(f)=>return f
+none=>{}
+}
+let int=types.Ty.TInt(types.IntTy.I64)
+let name="cmp[{self.ck.cx.show(t)}]"
+let fid=self.reserve(name)
+let _p=self.cmp_fns.insert(k,fid)
+var func=sir.new_func(name,[t,t],int,[])
+func.borrowed=[true,true]
+let saved=self.fs
+self.fs=new_fs(func,Map.new(),int)
+self.fs.fn_name="cmp"
+let params=self.fs.f.blocks[0].params
+let a=params[0]
+let b=params[1]
+match t{
+TTuple(ts)=>{
+for i in 0..ts.len(){
+let x=self.emit(sir.Inst.ITupleGet(a,i),ts[i])
+let y=self.emit(sir.Inst.ITupleGet(b,i),ts[i])
+self.cmp_or_ret(x,y,ts[i])
+}
+}
+TAdt(id,args)=>{
+let def=self.ck.cx.adts[id]
+let map=self.adt_map(def,args)
+match def.kind{
+StructKind(sfs)=>{
+for i in 0..sfs.len(){
+let ft=typeck.subst_map(sfs[i].ty,map)
+let x=self.emit(sir.Inst.IField(a,i),ft)
+let y=self.emit(sir.Inst.IField(b,i),ft)
+self.cmp_or_ret(x,y,ft)
+}
+}
+EnumKind(vs)=>{
+let ta=self.emit(sir.Inst.ITag(a),int)
+let tb=self.emit(sir.Inst.ITag(b),int)
+self.cmp_or_ret(ta,tb,int)
+let done=self.new_block()
+for vi in 0..vs.len(){
+let v=vs[vi]
+if v.fields.is_empty(){
+continue
+}
+let here=self.new_block()
+let next=self.new_block()
+let is_v=self.cmp_const(ta,sir.Const.KInt(vi),int)
+self.term(sir.Term.TBranch(is_v,here,[],next,[]))
+self.seal(here)
+self.switch_to(here)
+for kf in 0..v.fields.len(){
+let ft=typeck.subst_map(v.fields[kf].ty,map)
+let x=self.emit(sir.Inst.IVariantField(a,vi,kf),ft)
+let y=self.emit(sir.Inst.IVariantField(b,vi,kf),ft)
+self.cmp_or_ret(x,y,ft)
+}
+self.jump(done,[])
+self.seal(next)
+self.switch_to(next)
+}
+self.jump(done,[])
+self.seal(done)
+self.switch_to(done)
+}
+}
+}
+_=>{}
+}
+let equal=self.emit(sir.Inst.IConst(sir.Const.KInt(1)),int)
+self.ret(equal)
 let f=self.fs.f
 self.fs=saved
 self.funcs.set(fid,f)

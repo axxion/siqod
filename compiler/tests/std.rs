@@ -580,7 +580,7 @@ const TRANCHE: &str = r#"fn main() {
     let nothing: List[Int] = []
     let rs = "aabccc".chars().runs()
     print("{rs.len()} {rs.map(|r| "{r.0}{r.1}").concat()} {nothing.runs().len()}")
-    print("{(1..=5).prod()} {[].prod()} {xs.take(2).join(",")} {xs.take(9).len()} {xs.take(-1).len()} {xs.drop(3).join(",")} {xs.drop(9).len()} {xs.drop(-2).len()}")
+    print("{(1..=5).prod()} {(1..1).prod()} {xs.take(2).join(",")} {xs.take(9).len()} {xs.take(-1).len()} {xs.drop(3).join(",")} {xs.drop(9).len()} {xs.drop(-2).len()}")
     print("{xs.flat_map(|x| [x, x * 10]).join(",")} {[1, 2].flat_map(|_x| "ab".chars()).len()}")
     let words = ["bb", "a", "ccc", "dd", "e"]
     print("{words.max_by(|w| w.len()).unwrap()} {words.min_by(|w| w.len()).unwrap()} {words.sort_by(|w| w.len()).join(",")} {words.sort_by(|w| 0 - w.len()).join(",")}")

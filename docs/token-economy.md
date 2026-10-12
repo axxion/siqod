@@ -137,3 +137,18 @@ Protocol of `bench/gen/eval.md`, reduced: one fresh `sonnet` agent per task, who
 Caveats: one model, one sample per task, short algorithmic tasks, the reader of the spec is the same family as the author of the language, 25 of 100 tasks. The result shows that the spec plus the library tranche and the Python-natural forms (`m[k] += 1`, `_`, `[0] * n`, `abs`, `min`/`max`, `runs`, `enumerate`, `drop`, `ints`, tuple patterns in `for` and closures) let a model write correct Siqod on the first attempt; it does not show the rate on harder or longer programs.
 
 Where the model spends more tokens than the references (the library gaps to close, T.7): case swap 61 vs 27 (no `swapcase`; hand-written `code()` ranges), most frequent 39 vs 19 and min/max 43 vs 20 (loops where `max_by` and `min()`/`max()` exist: the spec does not make them visible enough), word lengths 21 vs 10 (`map(_.len())` and `join`), islands 244 vs 164 (grids encoded as integers and a manual stack; `Set` of tuples and a neighbours idiom would be shorter), factorial 27 vs 13 (`prod`).
+
+## Pilot again after the library tranche (T.7, 2026-10-12, same 25 tasks)
+
+Same protocol and tasks, fresh `sonnet` agents given only the new spec (5108 tokens, 5103 before) and the task text; answers in `bench/gen/results/pilot25-2026-10-12-t7/`.
+
+| measure | T.6b | T.7 |
+|---|---|---|
+| compiled by `siq run`, first try | 25 of 25 | 25 of 25 |
+| every case passed, first try | 25 of 25 | 25 of 25 |
+| tokens per task, model answers | 65.0 | 58.8 (9.5% fewer) |
+| hand-tuned references (100 tasks) | 51.1 | 50.9 |
+
+What moved: case swap 61 to 8 tokens (`swapcase`), min/max 43 to 20 and word lengths 21 to 10 (the model now writes `xs.min().unwrap()` and `args().map(_.len())`), islands 244 to 206 (a `Set` of tuples instead of integers packed into one number). Worse, by sampling noise or because the model still does not reach for the helper: most frequent 39 to 55 (a `Map` and a loop instead of `counts().entries().max_by(..)`) and factorial 27 to 37 (a loop; `prod` is in the spec but was not used). The one-line list of helpers is not enough for those two; a worked example in the spec is the next thing to try.
+
+Library changes behind it: `swapcase`, `Float` `prod`, native ordering of tuples, structs, enums and lists (generated `cmp` functions, so `Set[(Int, Int)]`, `sort` and `keys()` on such types work in native code), and `Order.Less` as a value, which makes a user `impl Ord` run. A flood fill of 490 000 cells over a `Set[(Int, Int)]` takes 0.29 s natively, so the grid idiom needs no helper. One sample per task, one model: differences of a few tokens on a single task are noise.
