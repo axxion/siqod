@@ -1,0 +1,591 @@
+// `selfhost lsp`: a language server over standard input and output, as `compiler/src/lsp.rs` serves it.
+//
+// Documents are synchronized in full. Every change is re-checked and its diagnostics published, with each
+// diagnostic's fix attached as data for editors. Requests: hover (the type under the cursor), go to definition,
+// document symbols, code actions (the fixes of diagnostics), completion and formatting. Positions count UTF-16
+// code units, as the protocol says.
+//
+// Messages are read and written through the C library's `getchar` and `putchar`, which exist under these names on
+// every platform.
+use std.env
+use std.json
+use pkg.build
+use pkg.diag
+use pkg.fmt
+use pkg.lower
+use pkg.parser
+use pkg.proc
+use pkg.tools
+extern"c"{
+fn getchar()->I32
+fn putchar(c:I32)->I32
+fn fflush(stream:Ptr[U8])->I32
+}
+// Keep in step with the version in `compiler/Cargo.toml`.
+const VERSION="0.0.1"
+// ---------------------------------------------------------------- positions
+/// Line and UTF-16 column (both from 0) of a byte offset.
+fn position(text:Str,offset:Int)->(Int,Int){
+let end=if offset<text.byte_len(){offset}else{text.byte_len()}
+var line=0
+var start=0
+for i in 0..end{
+if text.byte_at(i)==10{
+line+=1
+start=i+1
+}
+}
+var units=0
+for i in start..end{
+let b=text.byte_at(i)
+if b<128 or b>=192{
+units+=if b>=240{2}else{1}
+}
+}
+(line,units)
+}
+/// Byte offset of a line and UTF-16 column, clamped to the line.
+fn offset_of(text:Str,line:Int,col:Int)->Int{
+var start=0
+for _k in 0..line{
+var at=start
+while at<text.byte_len()and text.byte_at(at)!=10{
+at+=1
+}
+if at>=text.byte_len(){
+return text.byte_len()
+}
+start=at+1
+}
+var end=start
+while end<text.byte_len()and text.byte_at(end)!=10{
+end+=1
+}
+var units=0
+var i=start
+while i<end{
+let b=text.byte_at(i)
+let n=if b<128{1}else if b<224{2}else if b<240{3}else{4}
+let w=if n==4{2}else{1}
+if units+w>col{
+return i
+}
+units+=w
+i+=n
+}
+end
+}
+fn range_json(text:Str,lo:Int,hi:Int)->Str{
+let a=position(text,lo)
+let b=position(text,hi)
+"\{\"start\":\{\"line\":{a.0},\"character\":{a.1}\},\"end\":\{\"line\":{b.0},\"character\":{b.1}\}\}"
+}
+fn error_response(id:Str,code:Int,message:Str)->Str{
+"\{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":\{\"code\":{code},\"message\":{diag.json_str(message)}\}\}"
+}
+fn edit_json(text:Str,f:diag.Fix)->Str{
+"\{\"range\":{range_json(text, f.lo, f.hi)},\"newText\":{diag.json_str(f.text)}\}"
+}
+/// A diagnostic in LSP form; its machine-applicable fix travels in `data`.
+fn diagnostic_json(text:Str,d:diag.Diag)->Str{
+var message=d.msg
+for n in d.notes{
+message="{message}\n{n}"
+}
+let severity=if d.warning{2}else{1}
+let top=if d.hi>d.lo+1{d.hi}else{d.lo+1}
+let shown=if top<text.byte_len(){top}else{text.byte_len()}
+let edits=d.fixes.map(|f|edit_json(text,f))
+"\{\"range\":{range_json(text, d.lo, shown)},\"severity\":{severity},\"code\":{diag.json_str(d.code)},\"source\":\"siq\",\"message\":{diag.json_str(message)},\"data\":\{\"safe\":{d.safe_fix()},\"edits\":[{edits.join(",")}]\}\}"
+}
+// ---------------------------------------------------------------- the server
+struct Server{
+docs:Map[Str,Str]
+// The latest text of each document that parsed, for completion in code being typed.
+good:Map[Str,Str]
+shutdown:Bool
+exited:Bool
+stddir:Str
+}
+fn path(v:json.Value,keys:List[Str])->Opt[json.Value]{
+var cur=v
+for k in keys{
+match cur.get(k){
+some(x)=>cur=x
+none=>return none
+}
+}
+some(cur)
+}
+fn text_at(v:json.Value,keys:List[Str])->Opt[Str]{
+match path(v,keys){
+some(x)=>x.as_text()
+none=>none
+}
+}
+fn int_at(v:json.Value,keys:List[Str])->Opt[Int]{
+match path(v,keys){
+some(x)=>x.as_int()
+none=>none
+}
+}
+/// The diagnostics of a document, and whether it parsed.
+fn check(text:Str,stddir:Str)->(List[diag.Diag],Bool)!fs{
+let parsed=parser.parse_with(text,0,text.byte_len(),[])
+if diag.has_syntax_errors(parsed.1){
+return(parsed.1,false)
+}
+match lower.check_items(parsed.0.items,text,stddir,parsed.1){
+ok(c)=>(c.found,true)
+err(_)=>(parsed.1,false)
+}
+}
+impl Server{
+fn publish(mut self,uri:Str)->Str!fs{
+let text=self.docs.get(uri).unwrap_or("")
+let checked=check(text,self.stddir)
+if checked.1{
+let _old=self.good.insert(uri,text)
+}
+let sorted=diag.sorted(checked.0)
+let items=sorted.map(|d|diagnostic_json(text,d))
+"\{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":\{\"uri\":{diag.json_str(uri)},\"diagnostics\":[{items.join(",")}]\}\}"
+}
+/// The open document a request names: its uri and text.
+fn document(self,params:json.Value)->Opt[(Str,Str)]{
+match text_at(params,["textDocument","uri"]){
+some(uri)=>{
+match self.docs.get(uri){
+some(t)=>some((uri,t))
+none=>none
+}
+}
+none=>none
+}
+}
+fn project(self,uri:Str,text:Str)->Opt[tools.Project]!fs{
+match tools.load_plain(uri,text,self.stddir){
+ok(p)=>some(p)
+err(_)=>none
+}
+}
+/// The cursor of a request: byte offset into the document.
+fn cursor(text:Str,params:json.Value)->Opt[Int]{
+match(int_at(params,["position","line"]),int_at(params,["position","character"])){
+(some(l),some(c))=>some(offset_of(text,if l<0{0}else{l},if c<0{0}else{c}))
+_=>none
+}
+}
+fn hover(self,params:json.Value)->Str!fs{
+let doc=match self.document(params){
+some(d)=>d
+none=>return"null"
+}
+let at=match Server.cursor(doc.1,params){
+some(a)=>a
+none=>return"null"
+}
+let p=match self.project(doc.0,doc.1){
+some(x)=>x
+none=>return"null"
+}
+match tools.type_at(p,at){
+some(found)=>"\{\"contents\":\{\"kind\":\"markdown\",\"value\":{diag.json_str("```siqod\n{found.0}\n```")}\},\"range\":{range_json(doc.1, found.1, found.2)}\}"
+none=>"null"
+}
+}
+fn definition(self,params:json.Value)->Str!fs{
+let doc=match self.document(params){
+some(d)=>d
+none=>return"null"
+}
+let at=match Server.cursor(doc.1,params){
+some(a)=>a
+none=>return"null"
+}
+let p=match self.project(doc.0,doc.1){
+some(x)=>x
+none=>return"null"
+}
+match tools.definition(p,doc.1,at){
+some(s)=>"\{\"uri\":{diag.json_str(doc.0)},\"range\":{range_json(doc.1, s.lo, s.hi)}\}"
+none=>"null"
+}
+}
+fn symbols(self,params:json.Value)->Str!fs{
+let doc=match self.document(params){
+some(d)=>d
+none=>return"[]"
+}
+let p=match self.project(doc.0,doc.1){
+some(x)=>x
+none=>return"[]"
+}
+"[{tools.symbols(p).map(|s|symbol_json(doc.1,s)).join(",")}]"
+}
+/// Quick fixes for the diagnostics that touch the requested range.
+fn code_actions(self,params:json.Value)->Str!fs{
+let doc=match self.document(params){
+some(d)=>d
+none=>return"[]"
+}
+let text=doc.1
+let ends=(position_at(text,params,"start"),position_at(text,params,"end"))
+let lo=match ends.0{
+some(x)=>x
+none=>return"[]"
+}
+let hi=match ends.1{
+some(x)=>x
+none=>return"[]"
+}
+var actions:List[Str]=[]
+for d in check(text,self.stddir).0{
+if d.fixes.is_empty()or d.lo>hi or d.hi<lo{
+continue
+}
+let edits=d.fixes.map(|f|edit_json(text,f))
+var title="{d.code}: apply the suggested fix"
+if d.fixes.len()==1{
+let w=d.fixes[0].text
+if not w.is_empty()and w.byte_len()<=40 and not w.contains("\n"){
+title="{d.code}: change to `{w}`"
+}
+}
+actions.push("\{\"title\":{diag.json_str(title)},\"kind\":\"quickfix\",\"isPreferred\":{d.safe_fix()},\"diagnostics\":[{diagnostic_json(text, d)}],\"edit\":\{\"changes\":\{{diag.json_str(doc.0)}:[{edits.join(",")}]\}\}\}")
+}
+"[{actions.join(",")}]"
+}
+fn completion(self,params:json.Value)->Str!fs{
+let doc=match self.document(params){
+some(d)=>d
+none=>return"[]"
+}
+let text=doc.1
+let at=match Server.cursor(text,params){
+some(a)=>a
+none=>return"[]"
+}
+// The word being typed ends at the cursor.
+var prefix_lo=at
+while prefix_lo>0{
+let before=tools.char_before(text,prefix_lo)
+if tools.is_word_code(before.1){
+prefix_lo=before.0
+}else{
+break
+}
+}
+let prefix=text.byte_slice(prefix_lo,at)
+let dotted=prefix_lo>0 and text.byte_at(prefix_lo-1)==46
+let items=if dotted{self.member_completions(doc.0,text,prefix_lo-1)}else{self.scope_completions(doc.0,text,at)}
+var kept:List[Str]=[]
+for c in items{
+if c.label.starts_with(prefix){
+kept.push("\{\"label\":{diag.json_str(c.label)},\"kind\":{c.kind},\"detail\":{diag.json_str(c.detail)}\}")
+}
+}
+"[{kept.join(",")}]"
+}
+/// Names after `receiver.`: the members of a module or type, or the methods and fields of the value's type. The
+/// unfinished member is cut out so the rest of the file still checks.
+fn member_completions(self,uri:Str,text:Str,dot:Int)->List[tools.Completion]!fs{
+var end=dot
+while end<text.byte_len(){
+let b=text.byte_at(end)
+if(b>=48 and b<=57)or(b>=65 and b<=90)or(b>=97 and b<=122)or b==95 or b==46 or b>=128{
+end+=1
+}else{
+break
+}
+}
+let cut="{text.byte_slice(0, dot)}{text.byte_slice(end, text.byte_len())}"
+let p=match self.project(uri,cut){
+some(x)=>x
+none=>return[]
+}
+if dot==0{
+return[]
+}
+// A bare name before the dot may be a module or a type.
+match tools.word_at(cut,dot){
+some(w)=>{
+let word=cut.byte_slice(w.0,w.1)
+if w.1==dot and not(w.0>0 and cut.byte_at(w.0-1)==46){
+match tools.is_module(p,word){
+some(m)=>return tools.module_members(p,m)
+none=>{}
+}
+let first=word.chars()[0]
+if first.is_upper(){
+return tools.type_members(p,word)
+}
+}
+}
+none=>{}
+}
+let found=match tools.type_at(p,dot-1){
+some(t)=>t
+none=>return[]
+}
+let head=found.0.split("[")[0].trim()
+var out=tools.fields_of(p,head)
+for c in tools.methods_of(p,head){
+if c.kind==2{
+out.push(c)
+}
+}
+out
+}
+/// Names visible at the cursor, from the file as it last parsed when it does not now.
+fn scope_completions(self,uri:Str,text:Str,at:Int)->List[tools.Completion]!fs{
+match self.project(uri,text){
+some(p)=>return tools.names_in_scope(p,at)
+none=>{}
+}
+match self.good.get(uri){
+some(old)=>{
+match self.project(uri,old){
+some(p)=>tools.names_in_scope(p,4294967295)
+none=>[]
+}
+}
+none=>[]
+}
+}
+fn formatting(self,params:json.Value)->Str{
+let doc=match self.document(params){
+some(d)=>d
+none=>return"null"
+}
+match fmt.format(doc.1){
+some(formatted)=>{
+if formatted!=doc.1{
+"[\{\"range\":{range_json(doc.1, 0, doc.1.byte_len())},\"newText\":{diag.json_str(formatted)}\}]"
+}else{
+"[]"
+}
+}
+none=>"[]"
+}
+}
+/// Handle one message; returns the messages to send back, in order.
+fn handle(mut self,msg:Str)->List[Str]!fs{
+let v=match json.parse(msg){
+ok(x)=>x
+err(_)=>return[error_response("null",-32700,"parse error")]
+}
+var id:Opt[Str]=none
+match v.get("id"){
+some(x)=>id=some(json.print(x))
+none=>{}
+}
+let method=text_at(v,["method"]).unwrap_or("")
+let params=v.get("params").unwrap_or(json.Value.Null)
+var out:List[Str]=[]
+var result:Opt[Str]=none
+if method=="initialize"{
+result=some("\{\"capabilities\":\{\"textDocumentSync\":1,\"hoverProvider\":true,\"documentFormattingProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"codeActionProvider\":true,\"completionProvider\":\{\"triggerCharacters\":[\".\"]\}\},\"serverInfo\":\{\"name\":\"siq\",\"version\":{diag.json_str(VERSION)}\}\}")
+}else if method=="shutdown"{
+self.shutdown=true
+result=some("null")
+}else if method=="exit"{
+self.exited=true
+}else if method=="textDocument/didOpen"{
+match(text_at(params,["textDocument","uri"]),text_at(params,["textDocument","text"])){
+(some(uri),some(text))=>{
+let _old=self.docs.insert(uri,text)
+out.push(self.publish(uri))
+}
+_=>{}
+}
+}else if method=="textDocument/didChange"{
+// Full synchronization: the last change holds the whole text.
+var text:Opt[Str]=none
+match path(params,["contentChanges"]){
+some(changes)=>{
+match changes.as_items(){
+some(xs)=>{
+if not xs.is_empty(){
+text=text_at(xs[xs.len()-1],["text"])
+}
+}
+none=>{}
+}
+}
+none=>{}
+}
+match(text_at(params,["textDocument","uri"]),text){
+(some(uri),some(t))=>{
+let _old=self.docs.insert(uri,t)
+out.push(self.publish(uri))
+}
+_=>{}
+}
+}else if method=="textDocument/didClose"{
+match text_at(params,["textDocument","uri"]){
+some(uri)=>{
+let _a=self.docs.remove(uri)
+let _b=self.good.remove(uri)
+out.push("\{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":\{\"uri\":{diag.json_str(uri)},\"diagnostics\":[]\}\}")
+}
+none=>{}
+}
+}else if method=="textDocument/hover"{
+result=some(self.hover(params))
+}else if method=="textDocument/definition"{
+result=some(self.definition(params))
+}else if method=="textDocument/documentSymbol"{
+result=some(self.symbols(params))
+}else if method=="textDocument/codeAction"{
+result=some(self.code_actions(params))
+}else if method=="textDocument/completion"{
+result=some(self.completion(params))
+}else if method=="textDocument/formatting"{
+result=some(self.formatting(params))
+}else{
+match id{
+some(i)=>out.push(error_response(i,-32601,"method not found: {method}"))
+none=>{}
+}
+return out
+}
+match(id,result){
+(some(i),some(r))=>out.push("\{\"jsonrpc\":\"2.0\",\"id\":{i},\"result\":{r}\}")
+_=>{}
+}
+out
+}
+}
+fn position_at(text:Str,params:json.Value,key:Str)->Opt[Int]{
+match(int_at(params,["range",key,"line"]),int_at(params,["range",key,"character"])){
+(some(l),some(c))=>some(offset_of(text,if l<0{0}else{l},if c<0{0}else{c}))
+_=>none
+}
+}
+fn symbol_json(text:Str,s:tools.Symbol)->Str{
+let children=s.children.map(|c|symbol_json(text,c))
+"\{\"name\":{diag.json_str(s.name)},\"kind\":{s.kind},\"range\":{range_json(text, s.range.lo, s.range.hi)},\"selectionRange\":{range_json(text, s.selection.lo, s.selection.hi)},\"children\":[{children.join(",")}]\}"
+}
+// ---------------------------------------------------------------- the transport
+// One line of the headers, without its line break; `none` at the end of input.
+fn read_line()->Opt[Str]!unsafe!ffi{
+var bytes:List[Int]=[]
+unsafe{
+loop{
+let c=getchar()
+if c<0{
+if bytes.is_empty(){
+return none
+}
+break
+}
+if c==10{
+break
+}
+bytes.push(c.to[Int]())
+}
+}
+while not bytes.is_empty()and bytes[bytes.len()-1]==13{
+let _gone=bytes.pop()
+}
+some(text_of(bytes))
+}
+fn text_of(bytes:List[Int])->Str{
+var parts:List[Str]=[]
+var i=0
+let n=bytes.len()
+while i<n{
+let b=bytes[i]
+var len=1
+var code=b
+if b>=240{
+len=4
+code=b&7
+}else if b>=224{
+len=3
+code=b&15
+}else if b>=192{
+len=2
+code=b&31
+}
+if i+len>n{
+parts.push("{Char.from_code_unchecked(65533)}")
+break
+}
+for k in 1..len{
+code=(code<<6)|(bytes[i+k]&63)
+}
+if code>1114111 or(code>=55296 and code<=57343){
+code=65533
+}
+parts.push("{Char.from_code_unchecked(code)}")
+i+=len
+}
+Str.join_all(parts)
+}
+fn write_text(s:Str)!unsafe!ffi{
+unsafe{
+for i in 0..s.byte_len(){
+let _c=putchar(s.byte_at(i).to[I32]())
+}
+}
+}
+/// `lsp [--std DIR]`: serve until `exit` or the end of the input. Status 0 after a `shutdown` request, else 1.
+pub fn cli(args:List[Str])!fs!env!io!unsafe!ffi{
+var stddir=""
+for k in 0..args.len(){
+if args[k]=="--std"and k+1<args.len(){
+stddir=args[k+1]
+}
+}
+let windows=match env.get("OS"){
+some(os)=>os=="Windows_NT"
+none=>false
+}
+var server=Server{docs:Map.new(),good:Map.new(),shutdown:false,exited:false,stddir:build.std_dir(stddir)}
+loop{
+var length=-1
+loop{
+let line=match read_line(){
+some(l)=>l
+none=>{
+proc.quit(if server.shutdown{0}else{1})
+return
+}
+}
+if line.is_empty(){
+break
+}
+if line.starts_with("Content-Length:"){
+length=line.byte_slice(15,line.byte_len()).trim().int_or(-1)
+}
+}
+if length<0{
+continue
+}
+var body:List[Int]=[]
+unsafe{
+for _i in 0..length{
+let c=getchar()
+if c<0{
+proc.quit(if server.shutdown{0}else{1})
+return
+}
+body.push(c.to[Int]())
+}
+}
+for reply in server.handle(text_of(body)){
+// Windows writes text-mode streams: a line feed becomes a carriage return and a line feed.
+write_text("Content-Length: {reply.byte_len()}{if windows { "\n\n" } else { "\r\n\r\n" }}{reply}")
+}
+unsafe{
+let nothing:Ptr[U8]=Ptr.null()
+let _f=fflush(nothing)
+}
+if server.exited{
+proc.quit(if server.shutdown{0}else{1})
+return
+}
+}
+}

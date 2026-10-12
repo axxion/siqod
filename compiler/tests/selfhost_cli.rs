@@ -626,3 +626,224 @@ fn package_problems_in_siqod_are_reported_like_the_ones_in_rust() {
         write(root, "app/siq.toml", &APP_TOML.replace("[deps]\n", "[deps]\nmid = { path = \"../mid\" }\n"));
     });
 }
+
+// ---------------------------------------------------------------- the language server
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
+
+/// A language server process, driven over standard input and output.
+struct Server {
+    child: Child,
+    stdin: ChildStdin,
+    out: BufReader<ChildStdout>,
+}
+
+impl Server {
+    fn start(mut cmd: Command) -> Server {
+        let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let out = BufReader::new(child.stdout.take().unwrap());
+        Server { child, stdin, out }
+    }
+
+    fn send(&mut self, body: &str) {
+        write!(self.stdin, "Content-Length: {}\r\n\r\n{}", body.len(), body).unwrap();
+        self.stdin.flush().unwrap();
+    }
+
+    fn read(&mut self) -> String {
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            assert!(self.out.read_line(&mut line).unwrap() > 0, "the server ended");
+            let line = line.trim_end();
+            if line.is_empty() {
+                break;
+            }
+            if let Some(n) = line.strip_prefix("Content-Length:") {
+                length = n.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0; length];
+        self.out.read_exact(&mut body).unwrap();
+        String::from_utf8(body).unwrap()
+    }
+}
+
+fn quote(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Both servers get the same messages; every reply must be the same text.
+struct Pair {
+    rust: Server,
+    siqod: Server,
+    next_id: i64,
+    replies: usize,
+}
+
+impl Pair {
+    fn start() -> Pair {
+        let mut a = Command::new(env!("CARGO_BIN_EXE_siq"));
+        a.arg("lsp");
+        let mut b = Command::new(build());
+        b.arg("lsp").arg("--std").arg(std_dir());
+        Pair { rust: Server::start(a), siqod: Server::start(b), next_id: 1, replies: 0 }
+    }
+
+    fn both_send(&mut self, body: &str) {
+        self.rust.send(body);
+        self.siqod.send(body);
+    }
+
+    /// Read one message from each and compare them.
+    fn same_reply(&mut self, what: &str) -> String {
+        let (a, b) = (self.rust.read(), self.siqod.read());
+        assert_eq!(a, b, "{what}: the replies differ");
+        self.replies += 1;
+        a
+    }
+
+    fn request(&mut self, method: &str, params: &str) -> String {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.both_send(&format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"{method}\",\"params\":{params}}}"));
+        self.same_reply(&format!("{method} {params}"))
+    }
+
+    /// A notification after which each server publishes one message.
+    fn notify_reply(&mut self, method: &str, params: &str) -> String {
+        self.both_send(&format!("{{\"jsonrpc\":\"2.0\",\"method\":\"{method}\",\"params\":{params}}}"));
+        self.same_reply(method)
+    }
+
+    fn notify(&mut self, method: &str, params: &str) {
+        self.both_send(&format!("{{\"jsonrpc\":\"2.0\",\"method\":\"{method}\",\"params\":{params}}}"));
+    }
+
+    fn open(&mut self, uri: &str, text: &str) -> String {
+        self.notify_reply("textDocument/didOpen", &format!("{{\"textDocument\":{{\"uri\":{},\"languageId\":\"siqod\",\"version\":1,\"text\":{}}}}}", quote(uri), quote(text)))
+    }
+
+    fn change(&mut self, uri: &str, text: &str) -> String {
+        self.notify_reply("textDocument/didChange", &format!("{{\"textDocument\":{{\"uri\":{},\"version\":2}},\"contentChanges\":[{{\"text\":{}}}]}}", quote(uri), quote(text)))
+    }
+
+    fn at(&mut self, method: &str, uri: &str, line: u32, character: u32) -> String {
+        self.request(method, &format!("{{\"textDocument\":{{\"uri\":{}}},\"position\":{{\"line\":{line},\"character\":{character}}}}}", quote(uri)))
+    }
+
+    fn finish(mut self, shutdown: bool) {
+        if shutdown {
+            self.request("shutdown", "null");
+        }
+        self.notify("exit", "null");
+        let (a, b) = (self.rust.child.wait().unwrap(), self.siqod.child.wait().unwrap());
+        assert_eq!(a.success(), b.success());
+        assert_eq!(a.success(), shutdown);
+    }
+}
+
+const LSP_PROJECT: &str = "use std.fs\nuse std.math\n\n/// A point.\nstruct Point {\n    x: Int\n    y: Int\n}\n\nenum Shape {\n    Dot\n    Circle(Float)\n}\n\nimpl Point {\n    fn norm(self) -> Int {\n        self.x + self.y\n    }\n}\n\nfn total(xs: List[Int]) -> Int {\n    xs.sum()\n}\n\npub fn main() !fs {\n    let p = Point { x: 1, y: 2 }\n    let n = p.norm()\n    let ys = [n, 3]\n    let _t = total(ys)\n    let _s = Shape.Dot\n    let _e = fs.exists(\"x\")\n    let _m = math.max(1, 2)\n}\n";
+
+#[test]
+fn the_language_server_in_siqod_answers_like_the_one_in_rust() {
+    build();
+    let mut c = Pair::start();
+    let init = c.request("initialize", "{\"capabilities\":{}}");
+    assert!(init.contains("\"hoverProvider\":true"), "{init}");
+    c.notify("initialized", "{}");
+
+    // Diagnostics, their fixes and edits, hover, formatting, closing, unknown requests.
+    let uri = "file:///t.sq";
+    let broken = "fn total(xs: List[Int]) -> Int {\n    xs.sum()\n}\npub fn main() {\n    let _t = totl([1, 2])\n}\n";
+    let n = c.open(uri, broken);
+    assert!(n.contains("E0200"), "{n}");
+    let fixed = broken.replace("totl", "total");
+    assert!(c.change(uri, &fixed).contains("\"diagnostics\":[]"));
+    for (l, ch) in [(4, 13), (4, 5), (0, 3), (1, 6), (40, 0), (4, 1000), (2, 0)] {
+        c.at("textDocument/hover", uri, l, ch);
+    }
+    c.open("file:///m.sq", "fn  f( ) ->Int{\n 1\n}\n");
+    c.request("textDocument/formatting", "{\"textDocument\":{\"uri\":\"file:///m.sq\"},\"options\":{}}");
+    c.open("file:///ok.sq", "fn f()->Int{\n1\n}\n");
+    c.request("textDocument/formatting", "{\"textDocument\":{\"uri\":\"file:///ok.sq\"},\"options\":{}}");
+    c.request("textDocument/formatting", "{\"textDocument\":{\"uri\":\"file:///nothing.sq\"},\"options\":{}}");
+    c.notify_reply("textDocument/didClose", "{\"textDocument\":{\"uri\":\"file:///m.sq\"}}");
+    c.request("textDocument/nonsense", "{}");
+    c.request("textDocument/hover", "{}");
+    // Syntax errors and positions in UTF-16 units.
+    c.open("file:///u.sq", "pub fn main() {\n    let _s = \"\u{1F600}\" +\n}\n");
+    c.open("file:///w.sq", "pub fn main() {\n    let _s = \"\u{e9}\u{1F600}x\"\n    let _t: Int = 1.5\n}\n");
+    c.at("textDocument/hover", "file:///w.sq", 1, 16);
+    c.at("textDocument/hover", "file:///w.sq", 2, 20);
+
+    // Definitions and symbols.
+    assert!(c.open("file:///p.sq", LSP_PROJECT).contains("\"diagnostics\":[]"));
+    let p = "file:///p.sq";
+    let line_of = |needle: &str| LSP_PROJECT.lines().position(|l| l.contains(needle)).unwrap() as u32;
+    let call = line_of("let _t = total(ys)");
+    let norm = line_of("let n = p.norm()");
+    let lit = line_of("let p = Point");
+    let exists = line_of("fs.exists");
+    for (l, ch) in [(call, 15), (call, 21), (norm, 16), (lit, 14), (exists, 20), (exists, 24), (call, 4), (0, 0), (lit, 0)] {
+        c.at("textDocument/definition", p, l, ch);
+    }
+    c.request("textDocument/documentSymbol", &format!("{{\"textDocument\":{{\"uri\":{}}}}}", quote(p)));
+
+    // Code actions.
+    let f = "file:///f.sq";
+    let text = "fn total(xs: List[Int]) -> Int {\n    xs.sum()\n}\npub fn main() {\n    let _t = totl([1])\n    let unused = 1\n}\n";
+    assert_eq!(c.open(f, text).matches("\"code\"").count(), 2);
+    for (l1, c1, l2, c2) in [(4, 15, 4, 15), (0, 0, 7, 0), (5, 8, 5, 8), (1, 0, 1, 2), (3, 0, 3, 3)] {
+        c.request("textDocument/codeAction", &format!("{{\"textDocument\":{{\"uri\":{}}},\"range\":{{\"start\":{{\"line\":{l1},\"character\":{c1}}},\"end\":{{\"line\":{l2},\"character\":{c2}}}}},\"context\":{{\"diagnostics\":[]}}}}", quote(f)));
+    }
+
+    // Completion of names and members: each step edits a fresh copy of the project.
+    let cu = "file:///c.sq";
+    c.open(cu, LSP_PROJECT);
+    let line_in = |text: &str, needle: &str| text.lines().position(|l| l.contains(needle)).unwrap() as u32;
+    for (from, to, col) in [
+        ("let _e = fs.exists(\"x\")", "let _e = fs.re", 18),
+        ("let _e = fs.exists(\"x\")", "let _e = fs.", 16),
+        ("let _s = Shape.Dot", "let _s = Shape.", 19),
+        ("let n = p.norm()", "let n = p.", 14),
+        ("let n = p.norm()", "let n = p.no", 16),
+        ("let _t = total(ys)", "let _t = ys.pu", 18),
+        ("let _t = total(ys)", "let _t = ys.", 16),
+        ("let _m = math.max(1, 2)", "let _m = math.", 18),
+        ("let _m = math.max(1, 2)", "let _m = Point.", 19),
+        ("let _m = math.max(1, 2)", "let _m = to", 14),
+        ("let _m = math.max(1, 2)", "let _m = ", 13),
+        ("let _m = math.max(1, 2)", "let _m = n.", 15),
+    ] {
+        let text = LSP_PROJECT.replace(from, to);
+        c.change(cu, &text);
+        c.at("textDocument/completion", cu, line_in(&text, to), col);
+    }
+    c.open("file:///n.sq", "use std.fs\nfn alpha() -> Int {\n    1\n}\npub fn main() {\n    let apple = alpha()\n    let _b = a\n}\n");
+    c.at("textDocument/completion", "file:///n.sq", 6, 14);
+    c.at("textDocument/completion", "file:///n.sq", 6, 0);
+    assert!(c.replies > 60, "{} replies compared", c.replies);
+    c.finish(true);
+}
+
+#[test]
+fn the_language_server_in_siqod_exits_with_an_error_without_shutdown() {
+    build();
+    let mut c = Pair::start();
+    c.request("initialize", "{}");
+    c.open("file:///u.sq", "pub fn main() {\n    let _s = 1 +\n}\n");
+    c.finish(false);
+}

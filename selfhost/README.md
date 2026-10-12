@@ -24,9 +24,11 @@ on every source file of the repository, and on broken copies of them, the two mu
 | `src/interp.sq`, `src/wide.sq`, `src/ctfe.sq` | Done: `comptime`. An SIR interpreter (same traps, fuel and recursion limit as `interp.rs`, 128-bit exact integer checks, the pure library operations) and the pass that puts the values in place of the calls, as `comptime.rs`; it runs between lowering and reference counting. |
 | `src/diag.sq`, `src/check.sq` | Done: diagnostics as `diag.rs` and `source.rs` have them (code, severity, message, span, fixes, notes) and the three renderers (human, `--json`, `--brief`); `selfhost check`. Every pass reports with the messages, notes, fixes and spelling suggestions of its Rust counterpart: lexer, parser, resolver, type collection, type checking (exhaustiveness witnesses, contracts, `?` rules, traits and methods), effects, ownership, `comptime`, package modules (`E0201`, `E0205`, `E0212`). |
 | `src/build.sq` | Done: `selfhost build`, a usable compiler. |
-| `src/runner.sq`, `src/host.sq`, `src/interp.sq` | Done: `selfhost run`, the SIR interpreter as a program runner (effects through the host closure, traps with a trace, status 101). Not yet: tasks. |
+| `src/runner.sq`, `src/host.sq`, `src/interp.sq` | Done: `selfhost run`, the SIR interpreter as a program runner (effects through the host closure, traps with a trace, status 101). Tasks run through `sched.sq`. |
 | `src/tester.sq`, `src/props.sq` | Done: `selfhost test`, the `test` and `prop` runners (generation and shrinking as `prop.rs`). |
 | `src/tools.sq`, `src/toolcli.sq`, `src/explain.sq`, `src/codes.sq`, `src/scaffold.sq` | Done: `fix`, `ctx`, `api`, `query`, `explain`, `new`. |
+| `src/sched.sq` | Done: `std.task` in the interpreter (native tasks passing the turn and the scheduler state on). |
+| `src/lsp.sq` | Done: `selfhost lsp`, the language server (the editor queries are in `tools.sq`). |
 | `src/manifest.sq`, `src/lockfile.sq`, `src/sha256.sq`, `src/release.sq` | Done: the manifest reader, dependency resolution, `siq.lock` (SHA-256), `lock`, `semver`; dependency capabilities (`E0214`) and import cycles (`E0213`) are reported by `package.sq`. |
 
 ## Using it as a compiler
@@ -46,8 +48,9 @@ on every source file of the repository, and on broken copies of them, the two mu
 | `selfhost ctx FILE SYMBOL`, `selfhost api FILE\|std.MODULE`, `selfhost query type FILE:LINE:COL`, `selfhost query callers FILE FN` | signatures, public API, types and uses |
 | `selfhost explain [CODE]`, `selfhost new NAME` | diagnostic codes, a new package |
 | `selfhost lock [--release]`, `selfhost semver` | `siq.lock` and the public API check |
+| `selfhost lsp` | the language server on standard input and output |
 
-They print on standard output what `siq` prints on standard error (diagnostics, traps, errors). Every command takes `--std DIR` (found automatically from the repository root or `selfhost/`). `compiler/tests/selfhost_cli.rs` runs both binaries on the same inputs and compares output, status and written files. Not yet: `lsp` and tasks (`std.task`) in `run` and `test`.
+They print on standard output what `siq` prints on standard error (diagnostics, traps, errors). Every command takes `--std DIR` (found automatically from the repository root or `selfhost/`). `compiler/tests/selfhost_cli.rs` runs both binaries on the same inputs and compares output, status and written files.
 
 ## Bootstrap
 

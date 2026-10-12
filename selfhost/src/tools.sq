@@ -6,10 +6,13 @@ use pkg.ast
 use pkg.diag
 use pkg.fmt
 use pkg.front
+use pkg.interp
 use pkg.lower
 use pkg.package
 use pkg.parser
 use pkg.resolver
+use pkg.stdlink
+use pkg.types
 use pkg.typeck
 // ------------------------------------------------------------ fix
 /// The result of `fix`.
@@ -741,4 +744,488 @@ match lower.check_items(parsed.0.items,text,stddir,parsed.1){
 ok(c)=>ok(Project{ck:c.ck,items:c.items,text:c.combined,user_len:text.byte_len(),source:source})
 err(m)=>err(front.failed(m))
 }
+}
+// ------------------------------------------------------------ editor queries
+fn name_span(item:ast.Item)->Opt[ast.Span]{
+match item.kind{
+Fn(f)=>some(f.name.span)
+Struct(s)=>some(s.name.span)
+Enum(e)=>some(e.name.span)
+Trait(t)=>some(t.name.span)
+Const(c)=>some(c.name.span)
+TypeAlias(t)=>some(t.name.span)
+_=>none
+}
+}
+/// An entry of a document's outline.
+pub struct Symbol{
+pub name:Str
+// LSP `SymbolKind`.
+pub kind:Int
+pub range:ast.Span
+pub selection:ast.Span
+pub children:List[Symbol]
+}
+/// A name offered by completion.
+pub struct Completion{
+pub label:Str
+// LSP `CompletionItemKind`.
+pub kind:Int
+pub detail:Str
+}
+// The first Unicode scalar value that ends at byte `end`, and where it starts.
+pub fn char_before(text:Str,end:Int)->(Int,Int){
+var start=end-1
+while start>0 and(text.byte_at(start)&192)==128{
+start-=1
+}
+(start,text.byte_slice(start,end).chars()[0].code())
+}
+pub fn is_word_code(c:Int)->Bool{
+(c>=48 and c<=57)or(c>=65 and c<=90)or(c>=97 and c<=122)or c==95 or(c>=128 and interp.is_alphabetic(c))
+}
+/// The identifier containing byte `at`, or ending there.
+pub fn word_at(text:Str,at:Int)->Opt[(Int,Int)]{
+let end=if at<text.byte_len(){at}else{text.byte_len()}
+var lo=end
+while lo>0{
+let c=char_before(text,lo)
+if is_word_code(c.1){
+lo=c.0
+}else{
+break
+}
+}
+var hi=end
+while hi<text.byte_len(){
+let b=text.byte_at(hi)
+let n=if b<128{1}else if b<224{2}else if b<240{3}else{4}
+let c=text.byte_slice(hi,if hi+n>text.byte_len(){text.byte_len()}else{hi+n}).chars()[0].code()
+if is_word_code(c){
+hi+=n
+}else{
+break
+}
+}
+if hi>lo{some((lo,hi))}else{none}
+}
+fn user_item(p:Project,item:ast.Item)->Bool{
+item.origin.is_none()and item.span.lo<p.user_len
+}
+/// The method named `name` called at a call ending at `end`.
+fn method_definition(p:Project,name:Str,end:Int)->Opt[ast.Span]{
+var found:Opt[MTargetInfo]=none
+for k in p.ck.method_targets.keys().sorted(){
+if found.is_none()and k%4294967296==end{
+match p.ck.method_targets.get(k){
+some(t)=>{
+if t.name==name{
+found=some(MTargetInfo{origin:t.origin})
+}
+}
+none=>{}
+}
+}
+}
+match found{
+none=>none
+some(t)=>{
+match t.origin{
+OImpl(i)=>{
+match p.items[p.ck.cx.impls[i].item].kind{
+Impl(im)=>fn_named(im.items,name)
+_=>none
+}
+}
+OTrait(tr)=>{
+for item in p.items{
+match item.kind{
+Trait(td)=>{
+if td.name.name==tr{
+return fn_named(td.items,name)
+}
+}
+_=>{}
+}
+}
+none
+}
+}
+}
+}
+}
+struct MTargetInfo{
+origin:typeck.MethodOrigin
+}
+fn fn_named(items:List[ast.Item],name:Str)->Opt[ast.Span]{
+for m in items{
+match m.kind{
+Fn(f)=>{
+if f.name.name==name{
+return some(f.name.span)
+}
+}
+_=>{}
+}
+}
+none
+}
+/// Where the name at byte `at` of the user file is defined, if in the file.
+pub fn definition(p:Project,text:Str,at:Int)->Opt[ast.Span]{
+let w=match word_at(text,at){
+some(x)=>x
+none=>return none
+}
+let word=text.byte_slice(w.0,w.1)
+var span:Opt[ast.Span]=none
+match p.ck.uses.get(w.0){
+some(Item(i))=>{
+let item=p.items[i]
+match item.kind{
+Extern(e)=>{
+match fn_named(e.items,word){
+some(s)=>span=some(s)
+none=>span=some(item.span)
+}
+}
+_=>{
+match name_span(item){
+some(s)=>span=some(s)
+none=>span=some(item.span)
+}
+}
+}
+}
+some(Local(l))=>span=some(ast.span(p.ck.rlocals[l].lo,p.ck.rlocals[l].lo+p.ck.rlocals[l].name.byte_len()))
+some(Import(i))=>span=some(p.items[i].span)
+_=>span=method_definition(p,word,w.1)
+}
+match span{
+some(s)=>{
+if s.hi<=p.user_len{some(s)}else{none}
+}
+none=>none
+}
+}
+fn methods_symbols(items:List[ast.Item])->List[Symbol]{
+var out:List[Symbol]=[]
+for m in items{
+match m.kind{
+Fn(f)=>out.push(Symbol{name:f.name.name,kind:6,range:m.span,selection:f.name.span,children:[]})
+_=>{}
+}
+}
+out
+}
+fn leaf(name:Str,kind:Int,range:ast.Span,selection:ast.Span)->Symbol{
+Symbol{name:name,kind:kind,range:range,selection:selection,children:[]}
+}
+/// The outline of the user file: items, with fields, variants and methods inside.
+pub fn symbols(p:Project)->List[Symbol]{
+var out:List[Symbol]=[]
+for item in p.items{
+if not user_item(p,item){
+continue
+}
+match item.kind{
+Fn(f)=>out.push(leaf(f.name.name,12,item.span,f.name.span))
+Const(c)=>out.push(leaf(c.name.name,14,item.span,c.name.span))
+TypeAlias(t)=>out.push(leaf(t.name.name,5,item.span,t.name.span))
+Struct(s)=>{
+var sym=leaf(s.name.name,23,item.span,s.name.span)
+for f in s.fields{
+sym.children.push(leaf(f.name.name,8,ast.span(f.name.span.lo,f.ty.span.hi),f.name.span))
+}
+out.push(sym)
+}
+Enum(e)=>{
+var sym=leaf(e.name.name,10,item.span,e.name.span)
+for v in e.variants{
+sym.children.push(leaf(v.name.name,22,v.name.span,v.name.span))
+}
+out.push(sym)
+}
+Trait(t)=>{
+var sym=leaf(t.name.name,11,item.span,t.name.span)
+sym.children=methods_symbols(t.items)
+out.push(sym)
+}
+Impl(im)=>{
+let target=type_head(im.target).unwrap_or("?")
+var name="impl {target}"
+match im.trait_{
+some(tt)=>{
+match type_head(tt){
+some(tr)=>name="impl {tr} for {target}"
+none=>{}
+}
+}
+none=>{}
+}
+var sym=leaf(name,5,item.span,im.target.span)
+sym.children=methods_symbols(im.items)
+out.push(sym)
+}
+Test(t)=>out.push(leaf("{if t.is_prop { "prop" } else { "test" }} \"{t.name}\"",12,item.span,item.span))
+Extern(e)=>{
+var sym=leaf("extern",3,item.span,item.span)
+sym.children=methods_symbols(e.items)
+out.push(sym)
+}
+Use(_)=>{}
+}
+}
+out
+}
+/// The first line of an item's header: `pub fn name(params) -> Ret !effects`.
+fn signature(p:Project,item:ast.Item)->Str{
+var end=item.span.hi
+match item.kind{
+Fn(f)=>{
+match f.body{
+some(b)=>end=b.span.lo
+none=>{}
+}
+}
+Struct(s)=>end=s.name.span.hi
+Enum(e)=>end=e.name.span.hi
+_=>{}
+}
+let to=if end>item.span.lo{end}else{item.span.lo}
+let first=p.text.byte_slice(item.span.lo,to).split("\n")[0].trim()
+trim_braces(first).trim()
+}
+/// Methods and associated functions of the type named `head`, with their signatures.
+pub fn methods_of(p:Project,head:Str)->List[Completion]{
+var out:List[Completion]=[]
+for item in p.items{
+match item.kind{
+Impl(im)=>{
+if type_head(im.target)!=some(head){
+continue
+}
+for m in im.items{
+match m.kind{
+Fn(f)=>{
+if m.vis==ast.Vis.Private and im.trait_.is_none()and item.origin.is_some(){
+continue
+}
+var seen=false
+for c in out{
+if c.label==f.name.name{
+seen=true
+}
+}
+if seen{
+continue
+}
+let is_method=not f.params.is_empty()and f.params[0].name.name=="self"
+out.push(Completion{label:f.name.name,kind:if is_method{2}else{3},detail:signature(p,m)})
+}
+_=>{}
+}
+}
+}
+_=>{}
+}
+}
+out
+}
+/// Fields of the struct named `name`.
+pub fn fields_of(p:Project,name:Str)->List[Completion]{
+var out:List[Completion]=[]
+match p.ck.cx.adt_by_name.get(name){
+some(id)=>{
+match p.ck.cx.adts[id].kind{
+StructKind(fields)=>{
+for f in fields{
+out.push(Completion{label:f.name,kind:5,detail:p.ck.cx.show(f.ty)})
+}
+}
+EnumKind(_)=>{}
+}
+}
+none=>{}
+}
+out
+}
+/// Variants and associated functions of the user or library type `name`.
+pub fn type_members(p:Project,name:Str)->List[Completion]{
+var out:List[Completion]=[]
+for c in methods_of(p,name){
+if c.kind==3{
+out.push(c)
+}
+}
+match p.ck.cx.adt_by_name.get(name){
+some(id)=>{
+match p.ck.cx.adts[id].kind{
+EnumKind(vs)=>{
+for v in vs{
+out.push(Completion{label:v.name,kind:20,detail:""})
+}
+}
+StructKind(_)=>{}
+}
+}
+none=>{}
+}
+out
+}
+/// Public members of a library module: `fs.read_text`, `math.PI`.
+pub fn module_members(p:Project,module:Str)->List[Completion]{
+let prefix="{module}."
+var out:List[Completion]=[]
+for item in p.items{
+if item.origin!=some(module)or item.vis==ast.Vis.Private{
+continue
+}
+var named:Opt[Str]=none
+var kind=0
+match item.kind{
+Fn(f)=>{
+named=some(f.name.name)
+kind=3
+}
+Const(c)=>{
+named=some(c.name.name)
+kind=21
+}
+Struct(s)=>{
+named=some(s.name.name)
+kind=7
+}
+Enum(e)=>{
+named=some(e.name.name)
+kind=13
+}
+_=>{}
+}
+match named{
+some(n)=>{
+if n.starts_with(prefix){
+out.push(Completion{label:n.byte_slice(prefix.byte_len(),n.byte_len()),kind:kind,detail:signature(p,item)})
+}
+}
+none=>{}
+}
+}
+out
+}
+/// Names usable at byte `at`: the file's items, imports, prelude names, and the locals of the function around `at`.
+pub fn names_in_scope(p:Project,at:Int)->List[Completion]{
+var out:List[Completion]=[]
+for item in p.items{
+match item.kind{
+Use(u)=>{
+if user_item(p,item)and not u.path.is_empty(){
+let alias=match u.alias{
+some(a)=>a.name
+none=>u.path[u.path.len()-1].name
+}
+out.push(Completion{label:alias,kind:9,detail:u.path.map(|x|x.name).join(".")})
+}
+}
+_=>{}
+}
+if not user_item(p,item){
+continue
+}
+var named:Opt[Str]=none
+var kind=0
+match item.kind{
+Fn(f)=>{
+named=some(f.name.name)
+kind=3
+}
+Struct(s)=>{
+named=some(s.name.name)
+kind=7
+}
+Enum(e)=>{
+named=some(e.name.name)
+kind=13
+}
+Trait(t)=>{
+named=some(t.name.name)
+kind=8
+}
+Const(c)=>{
+named=some(c.name.name)
+kind=21
+}
+TypeAlias(t)=>{
+named=some(t.name.name)
+kind=7
+}
+_=>{}
+}
+match named{
+some(n)=>out.push(Completion{label:n,kind:kind,detail:signature(p,item)})
+none=>{}
+}
+}
+for n in["some","none","ok","err","panic","todo"]{
+out.push(Completion{label:n,kind:3,detail:"prelude"})
+}
+// Locals of the function containing `at`.
+var around:Opt[ast.Item]=none
+for item in p.items{
+if around.is_none()and user_item(p,item)and item.span.lo<=at and at<=item.span.hi{
+around=some(item)
+}
+}
+match around{
+some(item)=>{
+for i in 0..p.ck.rlocals.len(){
+let l=p.ck.rlocals[i]
+let hi=l.lo+l.name.byte_len()
+if l.lo>=item.span.lo and hi<=at and not l.name.starts_with("_"){
+let detail=if i<p.ck.local_types.len(){p.ck.cx.show(p.ck.local_types[i])}else{""}
+out.push(Completion{label:l.name,kind:6,detail:detail})
+}
+}
+}
+none=>{}
+}
+out
+}
+/// The module a `use` names: a library module (`use std.fs`) or a module of the package.
+fn use_module(p:Project,u:ast.UseDecl)->Opt[Str]{
+if u.path.len()==2 and u.path[0].name=="std"{
+if stdlink.modules_known().contains(u.path[1].name){
+return some(u.path[1].name)
+}
+return none
+}
+let id=u.path.map(|x|x.name).join(".")
+for item in p.items{
+if item.origin==some(id){
+return some(id)
+}
+}
+none
+}
+/// Whether `name` is a module imported by the user file (possibly under an alias): the module's name.
+pub fn is_module(p:Project,name:Str)->Opt[Str]{
+for item in p.items{
+match item.kind{
+Use(u)=>{
+if not u.path.is_empty(){
+let alias=match u.alias{
+some(a)=>a.name
+none=>u.path[u.path.len()-1].name
+}
+if alias==name{
+match use_module(p,u){
+some(m)=>return some(m)
+none=>{}
+}
+}
+}
+}
+_=>{}
+}
+}
+none
 }
