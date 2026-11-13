@@ -174,6 +174,16 @@ pub fn ldst_index(opc: u32, pre: bool, t: u32, n: u32, off: i32) -> u32 {
     0x3800_0400 | 3 << 30 | u32::from(pre) << 11 | opc << 22 | (off as u32 & 0x1FF) << 12 | n << 5 | t
 }
 
+/// `stp`/`ldp` (`opc` 0/1) of two 64-bit registers at `[n, #off]`.
+pub fn ldst_pair(opc: u32, t: u32, t2: u32, n: u32, off: i32) -> u32 {
+    0xA900_0000 | opc << 22 | ((off >> 3) as u32 & 0x7F) << 15 | t2 << 10 | n << 5 | t
+}
+
+/// `ldp t, t2, [n], #off`.
+pub fn ldp_post(t: u32, t2: u32, n: u32, off: i32) -> u32 {
+    0xA8C0_0000 | ((off >> 3) as u32 & 0x7F) << 15 | t2 << 10 | n << 5 | t
+}
+
 /// Register offset, `m` shifted left by the access size with `scaled`.
 pub fn ldst_reg(size: u32, fp: bool, opc: u32, t: u32, n: u32, m: u32, scaled: bool) -> u32 {
     0x3820_0800 | size << 30 | u32::from(fp) << 26 | opc << 22 | m << 16 | 0b011 << 13 | u32::from(scaled) << 12 | n << 5 | t

@@ -234,6 +234,25 @@ pub struct Asm {
     pub shim: Option<Label>,
     /// AArch64: the first instruction with no translation, reported by `finish`.
     arm_error: Option<String>,
+    /// AArch64: the x86-64 stack pointer is x28 plus this many bytes. Pushes, pops and
+    /// adjustments of rsp only change it, so that they do not wait on each other, until code
+    /// needs x28 itself (a call, a branch, a label, rsp as a value).
+    sp_off: i32,
+    /// AArch64: the last instruction, when the next one may merge into it.
+    last: Last,
+}
+
+/// An AArch64 instruction the next one may merge into (always the last word of the code).
+#[derive(Clone, Copy, Default)]
+enum Last {
+    #[default]
+    None,
+    /// `stur r, [x28, #off]` of a push.
+    Push(u32, i32),
+    /// `ldur r, [x28, #off]` of a pop.
+    Pop(u32, i32),
+    /// `mov d, s` (64-bit).
+    Mov(u32, u32),
 }
 
 impl Asm {
@@ -251,6 +270,10 @@ impl Asm {
     }
 
     pub fn bind(&mut self, l: Label) {
+        if self.arm {
+            self.arm_sync();
+            self.last = Last::None;
+        }
         assert!(self.labels[l.0 as usize].is_none(), "label bound twice");
         self.labels[l.0 as usize] = Some(self.code.len());
     }
@@ -386,6 +409,17 @@ impl Asm {
 
     pub fn mov_rr(&mut self, size: Size, dst: Reg, src: Reg) {
         if self.arm {
+            if size == Size::B64 && (dst == Reg::RSP || src == Reg::RSP) {
+                // rsp as x28 plus the pending offset; writing it discards the offset.
+                if src == Reg::RSP {
+                    if dst != Reg::RSP {
+                        self.arm_add_imm(a64::GPR[dst.0 as usize], a64::SP, self.sp_off as i64);
+                    }
+                    return;
+                }
+                self.sp_off = 0;
+            }
+            self.arm_sp_regs(&[dst, src]);
             return self.arm_mov_rr(size, dst, src);
         }
         let op = if size == Size::B8 { 0x88 } else { 0x89 };
@@ -418,7 +452,11 @@ impl Asm {
     /// Load, zero-extending narrow values to 64 bits.
     pub fn load(&mut self, size: Size, dst: Reg, m: Mem) {
         if self.arm {
-            return self.arm_ldst(size, false, 1, a64::GPR[dst.0 as usize], m);
+            self.arm_ldst(size, false, 1, a64::GPR[dst.0 as usize], m);
+            if dst == Reg::RSP {
+                self.sp_off = 0;
+            }
+            return;
         }
         match size {
             Size::B8 => self.emit(None, false, false, &[0x0F, 0xB6], dst.0, RmOperand::Mem(m), false, 0),
@@ -443,6 +481,7 @@ impl Asm {
 
     pub fn store(&mut self, size: Size, m: Mem, src: Reg) {
         if self.arm {
+            self.arm_sp_regs(&[src]);
             return self.arm_ldst(size, false, 0, a64::GPR[src.0 as usize], m);
         }
         let op = if size == Size::B8 { 0x88 } else { 0x89 };
@@ -473,6 +512,7 @@ impl Asm {
     /// Sign-extend the low `size` bits of `src` into `dst` (64-bit).
     pub fn movsx_rr(&mut self, size: Size, dst: Reg, src: Reg) {
         if self.arm {
+            self.arm_sp_regs(&[dst, src]);
             return self.arm_extend(true, size, dst, src);
         }
         match size {
@@ -486,6 +526,7 @@ impl Asm {
     /// Zero-extend the low `size` bits of `src` into `dst`.
     pub fn movzx_rr(&mut self, size: Size, dst: Reg, src: Reg) {
         if self.arm {
+            self.arm_sp_regs(&[dst, src]);
             return self.arm_extend(false, size, dst, src);
         }
         match size {
@@ -498,7 +539,11 @@ impl Asm {
 
     pub fn lea(&mut self, dst: Reg, m: Mem) {
         if self.arm {
-            return self.arm_lea(a64::GPR[dst.0 as usize], m);
+            self.arm_lea(a64::GPR[dst.0 as usize], m);
+            if dst == Reg::RSP {
+                self.sp_off = 0;
+            }
+            return;
         }
         self.emit(None, false, true, &[0x8D], dst.0, RmOperand::Mem(m), false, 0);
     }
@@ -507,6 +552,7 @@ impl Asm {
 
     pub fn alu_rr(&mut self, op: Alu, size: Size, dst: Reg, src: Reg) {
         if self.arm {
+            self.arm_sp_regs(&[dst, src]);
             return self.arm_alu(op, size, a64::GPR[dst.0 as usize], Src::Reg(a64::GPR[src.0 as usize]));
         }
         let base = (op as u8) * 8;
@@ -517,6 +563,10 @@ impl Asm {
 
     pub fn alu_ri(&mut self, op: Alu, size: Size, dst: Reg, v: i32) {
         if self.arm {
+            if dst == Reg::RSP && size == Size::B64 && (op == Alu::Add || op == Alu::Sub) {
+                return self.arm_sp_move(if op == Alu::Add { v } else { -v });
+            }
+            self.arm_sp_regs(&[dst]);
             return self.arm_alu(op, size, a64::GPR[dst.0 as usize], Src::Imm(v as i64));
         }
         if let Ok(v8) = i8::try_from(v) {
@@ -545,6 +595,7 @@ impl Asm {
     /// `dst op= [m]`.
     pub fn alu_rm(&mut self, op: Alu, size: Size, dst: Reg, m: Mem) {
         if self.arm {
+            self.arm_sp_regs(&[dst]);
             return self.arm_alu_rm(op, size, dst, m);
         }
         let opc = (op as u8) * 8 + 3;
@@ -553,6 +604,7 @@ impl Asm {
 
     pub fn test_rr(&mut self, size: Size, a: Reg, b: Reg) {
         if self.arm {
+            self.arm_sp_regs(&[a, b]);
             return self.arm_test(size, a, b);
         }
         self.emit(None, size == Size::B16, size == Size::B64, &[0x85], b.0, RmOperand::Reg(a.0), false, 0);
@@ -560,6 +612,7 @@ impl Asm {
 
     pub fn imul_rr(&mut self, size: Size, dst: Reg, src: Reg) {
         if self.arm {
+            self.arm_sp_regs(&[dst, src]);
             return self.arm_imul(size, dst, dst, Src::Reg(a64::GPR[src.0 as usize]));
         }
         self.emit(None, size == Size::B16, size == Size::B64, &[0x0F, 0xAF], dst.0, RmOperand::Reg(src.0), false, 0);
@@ -567,6 +620,7 @@ impl Asm {
 
     pub fn imul_rri(&mut self, size: Size, dst: Reg, src: Reg, v: i32) {
         if self.arm {
+            self.arm_sp_regs(&[dst, src]);
             return self.arm_imul(size, dst, src, Src::Imm(v as i64));
         }
         if let Ok(v8) = i8::try_from(v) {
@@ -578,8 +632,46 @@ impl Asm {
         }
     }
 
+    /// `dst = src * v` where nothing reads the flags afterwards: AArch64 then skips the
+    /// overflow test.
+    pub fn mul_rri(&mut self, size: Size, dst: Reg, src: Reg, v: i32) {
+        if self.arm && (size == Size::B64 || size == Size::B32) {
+            self.arm_sp_regs(&[dst, src]);
+            let mut s = a64::GPR[src.0 as usize];
+            let d = a64::GPR[dst.0 as usize];
+            if dst == src {
+                s = self.arm_source(d, None);
+            }
+            self.arm_mov_imm(a64::T3, v as i64);
+            return self.word(a64::madd(wide(size), false, d, s, a64::T3, a64::ZR));
+        }
+        self.imul_rri(size, dst, src, v);
+    }
+
+    /// `dst *= src` where nothing reads the flags afterwards.
+    pub fn mul_rr(&mut self, size: Size, dst: Reg, src: Reg) {
+        if self.arm && (size == Size::B64 || size == Size::B32) {
+            self.arm_sp_regs(&[dst, src]);
+            let (d, m) = (a64::GPR[dst.0 as usize], a64::GPR[src.0 as usize]);
+            let s = self.arm_source(d, Some(m));
+            return self.word(a64::madd(wide(size), false, d, s, m, a64::ZR));
+        }
+        self.imul_rr(size, dst, src);
+    }
+
+    /// rdx = the high half of the signed product of rax and `r`; rax and the flags are not
+    /// kept.
+    pub fn imul_high(&mut self, r: Reg) {
+        if self.arm {
+            self.arm_sp_regs(&[r]);
+            return self.word(a64::mulh(true, a64::GPR[2], a64::GPR[0], a64::GPR[r.0 as usize]));
+        }
+        self.unary(Unary::Imul, Size::B64, r);
+    }
+
     pub fn unary(&mut self, op: Unary, size: Size, r: Reg) {
         if self.arm {
+            self.arm_sp_regs(&[r]);
             return self.arm_unary(op, size, r);
         }
         self.emit(None, size == Size::B16, size == Size::B64, &[0xF7], op as u8, RmOperand::Reg(r.0), false, 0);
@@ -603,6 +695,7 @@ impl Asm {
 
     pub fn shift_cl(&mut self, op: Shift, size: Size, r: Reg) {
         if self.arm {
+            self.arm_sp_regs(&[r]);
             return self.arm_shift(op, size, r, -1);
         }
         self.emit(None, size == Size::B16, size == Size::B64, &[0xD3], op as u8, RmOperand::Reg(r.0), false, 0);
@@ -610,6 +703,7 @@ impl Asm {
 
     pub fn shift_ri(&mut self, op: Shift, size: Size, r: Reg, n: u8) {
         if self.arm {
+            self.arm_sp_regs(&[r]);
             return self.arm_shift(op, size, r, n as i32);
         }
         self.emit(None, size == Size::B16, size == Size::B64, &[0xC1], op as u8, RmOperand::Reg(r.0), false, 1);
@@ -626,6 +720,7 @@ impl Asm {
 
     pub fn cmov(&mut self, c: Cond, size: Size, dst: Reg, src: Reg) {
         if self.arm {
+            self.arm_sp_regs(&[dst, src]);
             return self.arm_cmov(c, size, dst, src);
         }
         self.emit(None, size == Size::B16, size == Size::B64, &[0x0F, 0x40 + c as u8], dst.0, RmOperand::Reg(src.0), false, 0);
@@ -635,6 +730,12 @@ impl Asm {
 
     pub fn jmp(&mut self, l: Label) {
         if self.arm {
+            self.arm_sync();
+            if let Some(p) = self.labels[l.0 as usize]
+                && self.arm_repeat_test(p)
+            {
+                return;
+            }
             return self.arm_fixup(l, FIX_B26, a64::branch(false, 0));
         }
         self.byte(0xE9);
@@ -671,6 +772,7 @@ impl Asm {
 
     pub fn call_r(&mut self, r: Reg) {
         if self.arm {
+            self.arm_sp_regs(&[r]);
             return self.arm_call_reg(a64::GPR[r.0 as usize]);
         }
         self.emit(None, false, false, &[0xFF], 2, RmOperand::Reg(r.0), false, 0);
@@ -686,6 +788,7 @@ impl Asm {
 
     pub fn jmp_r(&mut self, r: Reg) {
         if self.arm {
+            self.arm_sync();
             return self.word(a64::branch_reg(false, a64::GPR[r.0 as usize]));
         }
         self.emit(None, false, false, &[0xFF], 4, RmOperand::Reg(r.0), false, 0);
@@ -700,7 +803,8 @@ impl Asm {
 
     pub fn push(&mut self, r: Reg) {
         if self.arm {
-            return self.word(a64::ldst_index(0, true, a64::GPR[r.0 as usize], a64::SP, -8));
+            self.arm_sp_regs(&[r]);
+            return self.arm_push(a64::GPR[r.0 as usize]);
         }
         if r.high() != 0 {
             self.byte(0x41);
@@ -710,7 +814,8 @@ impl Asm {
 
     pub fn pop(&mut self, r: Reg) {
         if self.arm {
-            return self.word(a64::ldst_index(1, false, a64::GPR[r.0 as usize], a64::SP, 8));
+            self.arm_sp_regs(&[r]);
+            return self.arm_pop(a64::GPR[r.0 as usize]);
         }
         if r.high() != 0 {
             self.byte(0x41);
@@ -873,6 +978,7 @@ impl Asm {
 
     pub fn align(&mut self, n: usize, fill: u8) {
         if self.arm && fill != 0 {
+            self.arm_sync();
             // Code: the rest of a word, then no-ops.
             while self.code.len() % 4 != 0 {
                 self.byte(0);
@@ -932,11 +1038,117 @@ impl Asm {
     /// Emit one AArch64 instruction.
     pub fn word(&mut self, w: u32) {
         self.bytes(&w.to_le_bytes());
+        self.last = Last::None;
     }
 
     /// `x28 = sp`: the start of code called from C (the entry point, signal handlers).
     pub fn c_entry(&mut self) {
         self.word(a64::mov_sp(a64::SP, a64::ZR));
+        self.sp_off = 0;
+    }
+
+    /// Make x28 the x86-64 stack pointer again (without touching the flags).
+    fn arm_sync(&mut self) {
+        let off = std::mem::take(&mut self.sp_off);
+        self.arm_add_imm(a64::SP, a64::SP, off as i64);
+    }
+
+    /// Code that uses rsp as a register needs x28 to be it.
+    fn arm_sp_regs(&mut self, regs: &[Reg]) {
+        if regs.contains(&Reg::RSP) {
+            self.arm_sync();
+        }
+    }
+
+    /// `rsp += by`, pending while it stays within the reach of unscaled offsets.
+    fn arm_sp_move(&mut self, by: i32) {
+        self.sp_off += by;
+        if !(-256..256).contains(&self.sp_off) {
+            self.arm_sync();
+        }
+    }
+
+    /// `push`: a store below the pending stack pointer; two in a row become one `stp`.
+    fn arm_push(&mut self, r: u32) {
+        if self.sp_off - 8 < -256 {
+            self.arm_sync();
+        }
+        self.sp_off -= 8;
+        let off = self.sp_off;
+        if let Last::Push(prev, at) = self.last
+            && at == off + 8
+        {
+            self.code.truncate(self.code.len() - 4);
+            self.word(a64::ldst_pair(0, r, prev, a64::SP, off));
+            return;
+        }
+        self.word(a64::ldst_unscaled(3, false, 0, r, a64::SP, off));
+        self.last = Last::Push(r, off);
+    }
+
+    /// `pop`: a load at the pending stack pointer; two in a row become one `ldp`.
+    fn arm_pop(&mut self, r: u32) {
+        if self.sp_off > 248 {
+            self.arm_sync();
+        }
+        let off = self.sp_off;
+        self.sp_off += 8;
+        if let Last::Pop(prev, at) = self.last
+            && at + 8 == off
+            && prev != r
+        {
+            self.code.truncate(self.code.len() - 4);
+            self.word(a64::ldst_pair(1, prev, r, a64::SP, at));
+            return;
+        }
+        self.word(a64::ldst_unscaled(3, false, 1, r, a64::SP, off));
+        self.last = Last::Pop(r, off);
+    }
+
+    /// The register an instruction that writes `d` may read instead of `d`: `s` right after
+    /// `mov d, s`, which it then replaces (unless the instruction reads `d` again as `y`).
+    fn arm_source(&mut self, d: u32, y: Option<u32>) -> u32 {
+        if let Last::Mov(md, s) = self.last
+            && md == d
+            && y != Some(d)
+        {
+            self.code.truncate(self.code.len() - 4);
+            self.last = Last::None;
+            return s;
+        }
+        d
+    }
+
+    /// A jump back to a test (up to three plain instructions and a conditional branch, as at the
+    /// top of a loop) repeats the test instead, so that a loop takes one branch per iteration:
+    /// the instructions, the `b.cond` and a `b` to what follows them.
+    fn arm_repeat_test(&mut self, p: usize) -> bool {
+        for k in 0..4 {
+            let at = p + 4 * k;
+            if at + 4 > self.code.len() || self.relocs.binary_search_by_key(&at, |r| r.offset).is_ok() {
+                return false;
+            }
+            let w = u32::from_le_bytes(self.code[at..at + 4].try_into().unwrap());
+            if let Ok(i) = self.arm_fixups.binary_search_by_key(&at, |f| f.0) {
+                let (_, l, kind) = self.arm_fixups[i];
+                if kind != FIX_B19 {
+                    return false;
+                }
+                for j in 0..k {
+                    let v = u32::from_le_bytes(self.code[p + 4 * j..p + 4 * j + 4].try_into().unwrap());
+                    self.word(v);
+                }
+                self.arm_fixup(l, FIX_B19, w);
+                let back = (at as i64 + 4 - self.code.len() as i64) >> 2;
+                self.word(a64::branch(false, back));
+                return true;
+            }
+            // Instructions that depend on where they are: `adr`/`adrp` and branches.
+            if w & 0x1F00_0000 == 0x1000_0000 || w & 0x7C00_0000 == 0x1400_0000 || w & 0xFF00_0010 == 0x5400_0000 || w & 0xFE00_0000 == 0xD600_0000 || w & 0x7C00_0000 == 0x3400_0000 {
+                return false;
+            }
+        }
+        false
     }
 
     /// Record an instruction that has no translation (the first one is reported).
@@ -1026,7 +1238,7 @@ impl Asm {
 
     /// An address for an access of `2^log` bytes; may compute into x17.
     fn arm_addr(&mut self, m: Mem, log: u32) -> Addr {
-        match m {
+        match self.arm_mem(m) {
             Mem::Base { base, index: None, disp } => self.arm_offset(a64::GPR[base.0 as usize], disp, log),
             Mem::Base { base, index: Some((i, s)), disp } => {
                 let (b, x) = (a64::GPR[base.0 as usize], a64::GPR[i.0 as usize]);
@@ -1050,6 +1262,14 @@ impl Asm {
                 self.arm_reloc(s, RelocKind::PageOff12, a64::addsub_ri(true, 0, false, a64::T1, a64::T1, 0, false));
                 Addr::Scaled(a64::T1, 0)
             }
+        }
+    }
+
+    /// `m` with the pending offset of the stack pointer added when rsp is its base.
+    fn arm_mem(&self, m: Mem) -> Mem {
+        match m {
+            Mem::Base { base: Reg::RSP, index, disp } => Mem::Base { base: Reg::RSP, index, disp: disp + self.sp_off },
+            m => m,
         }
     }
 
@@ -1097,6 +1317,9 @@ impl Asm {
             Size::B64 | Size::B32 => self.word(a64::logic_rr(wide(size), 1, false, d, a64::ZR, s, 0, 0)),
             _ => self.word(a64::bfm(true, 1, d, s, 0, (8 << size_log(size)) - 1)),
         }
+        if size == Size::B64 && d != s {
+            self.last = Last::Mov(d, s);
+        }
     }
 
     fn arm_extend(&mut self, signed: bool, size: Size, dst: Reg, src: Reg) {
@@ -1125,7 +1348,7 @@ impl Asm {
     }
 
     fn arm_lea(&mut self, d: u32, m: Mem) {
-        match m {
+        match self.arm_mem(m) {
             Mem::Base { base, index: None, disp } => self.arm_add_imm(d, a64::GPR[base.0 as usize], disp as i64),
             Mem::Base { base, index: Some((i, s)), disp } => {
                 let (b, x) = (a64::GPR[base.0 as usize], a64::GPR[i.0 as usize]);
@@ -1173,21 +1396,27 @@ impl Asm {
             return;
         }
         let rd = if op == Alu::Cmp { a64::ZR } else { d };
+        // Three operands: `mov d, s; add d, y` is `add d, s, y`.
+        let n = match (op, y) {
+            (Alu::Cmp | Alu::Adc | Alu::Sbb, _) => d,
+            (_, Src::Reg(r)) => self.arm_source(d, Some(r)),
+            (_, Src::Imm(_)) => self.arm_source(d, None),
+        };
         match op {
             Alu::Add | Alu::Sub | Alu::Cmp => {
                 let sub = u32::from(op != Alu::Add);
                 self.flags = if op == Alu::Add { Flags::Add } else { Flags::Sub };
                 match y {
-                    Src::Reg(r) => self.word(a64::addsub_rr(w, sub, true, rd, d, r, 0, 0)),
+                    Src::Reg(r) => self.word(a64::addsub_rr(w, sub, true, rd, n, r, 0, 0)),
                     Src::Imm(v) => {
                         if let Some((imm, hi)) = arith_imm(v) {
-                            self.word(a64::addsub_ri(w, sub, true, rd, d, imm, hi));
+                            self.word(a64::addsub_ri(w, sub, true, rd, n, imm, hi));
                         } else if let Some((imm, hi)) = arith_imm(-v) {
                             // The opposite operation of the negated immediate sets the same carry.
-                            self.word(a64::addsub_ri(w, 1 - sub, true, rd, d, imm, hi));
+                            self.word(a64::addsub_ri(w, 1 - sub, true, rd, n, imm, hi));
                         } else {
                             self.arm_mov_imm(a64::T3, v);
-                            self.word(a64::addsub_rr(w, sub, true, rd, d, a64::T3, 0, 0));
+                            self.word(a64::addsub_rr(w, sub, true, rd, n, a64::T3, 0, 0));
                         }
                     }
                 }
@@ -1200,13 +1429,13 @@ impl Asm {
                 };
                 match y {
                     Src::Imm(v) => match a64::bitmask(v as u64, w) {
-                        Some(m) => self.word(a64::logic_ri(w, opc, d, d, m)),
+                        Some(m) => self.word(a64::logic_ri(w, opc, d, n, m)),
                         None => {
                             self.arm_mov_imm(a64::T3, v);
-                            self.word(a64::logic_rr(w, opc, false, d, d, a64::T3, 0, 0));
+                            self.word(a64::logic_rr(w, opc, false, d, n, a64::T3, 0, 0));
                         }
                     },
-                    Src::Reg(r) => self.word(a64::logic_rr(w, opc, false, d, d, r, 0, 0)),
+                    Src::Reg(r) => self.word(a64::logic_rr(w, opc, false, d, n, r, 0, 0)),
                 }
                 // `orr` and `eor` set no flags: test the result.
                 if op != Alu::And {
@@ -1265,7 +1494,10 @@ impl Asm {
 
     /// `dst = src * y`, signed; the flags say whether it overflowed.
     fn arm_imul(&mut self, size: Size, dst: Reg, src: Reg, y: Src) {
-        let (d, s) = (a64::GPR[dst.0 as usize], a64::GPR[src.0 as usize]);
+        let (d, mut s) = (a64::GPR[dst.0 as usize], a64::GPR[src.0 as usize]);
+        if dst == src {
+            s = self.arm_source(d, if let Src::Reg(r) = y { Some(r) } else { None });
+        }
         let m = match y {
             Src::Reg(r) => r,
             Src::Imm(v) => {
@@ -1295,9 +1527,13 @@ impl Asm {
         let w = wide(size);
         let (rax, rdx) = (a64::GPR[0], a64::GPR[2]);
         match op {
-            Unary::Not => self.word(a64::logic_rr(w, 1, true, x, a64::ZR, x, 0, 0)),
+            Unary::Not => {
+                let s = self.arm_source(x, None);
+                self.word(a64::logic_rr(w, 1, true, x, a64::ZR, s, 0, 0));
+            }
             Unary::Neg => {
-                self.word(a64::addsub_rr(w, 1, true, x, a64::ZR, x, 0, 0));
+                let s = self.arm_source(x, None);
+                self.word(a64::addsub_rr(w, 1, true, x, a64::ZR, s, 0, 0));
                 self.flags = Flags::Sub;
             }
             Unary::Mul | Unary::Imul => {
@@ -1342,14 +1578,16 @@ impl Asm {
                 Shift::Shr => 1,
                 Shift::Sar => 2,
             };
-            self.word(a64::shiftv(w, kind, x, x, a64::GPR[1]));
+            let s = self.arm_source(x, Some(a64::GPR[1]));
+            self.word(a64::shiftv(w, kind, x, s, a64::GPR[1]));
             return;
         }
         let n = n as u32;
+        let s = self.arm_source(x, None);
         match op {
-            Shift::Shl => self.word(a64::bfm(w, 2, x, x, (top + 1 - n) & top, top - n)),
-            Shift::Shr => self.word(a64::bfm(w, 2, x, x, n, top)),
-            Shift::Sar => self.word(a64::bfm(w, 0, x, x, n, top)),
+            Shift::Shl => self.word(a64::bfm(w, 2, x, s, (top + 1 - n) & top, top - n)),
+            Shift::Shr => self.word(a64::bfm(w, 2, x, s, n, top)),
+            Shift::Sar => self.word(a64::bfm(w, 0, x, s, n, top)),
         }
     }
 
@@ -1368,14 +1606,20 @@ impl Asm {
 
     fn arm_jcc(&mut self, c: Cond, l: Label) {
         let cond = self.arm_cond(c);
+        self.arm_sync();
         self.arm_fixup(l, FIX_B19, a64::bcond(cond, 0));
     }
 
-    /// Push the return address on the emulated stack: `adr x16, after; str x16, [x28, #-8]!`,
-    /// followed by the `bl`/`blr`, which also feeds the return predictor.
+    /// Push the return address on the emulated stack: `adr x16, after; str x16, [x28, #-8]!`
+    /// (the pending offset of the stack pointer joins the write-back), followed by the
+    /// `bl`/`blr`, which also feeds the return predictor.
     fn arm_push_return(&mut self) {
+        if self.sp_off - 8 < -256 {
+            self.arm_sync();
+        }
+        let off = std::mem::take(&mut self.sp_off) - 8;
         self.word(a64::adr(false, a64::T0, 12));
-        self.word(a64::ldst_index(0, true, a64::T0, a64::SP, -8));
+        self.word(a64::ldst_index(0, true, a64::T0, a64::SP, off));
     }
 
     fn arm_call_label(&mut self, l: Label) {
@@ -1388,8 +1632,28 @@ impl Asm {
         self.word(a64::branch_reg(true, r));
     }
 
+    /// `ret`: the return address is popped like a register, so it pairs with a pop before it.
     fn arm_ret(&mut self) {
-        self.word(a64::ldst_index(1, false, a64::LR, a64::SP, 8));
+        if !(-256..=248).contains(&self.sp_off) {
+            self.arm_sync();
+        }
+        let off = std::mem::take(&mut self.sp_off);
+        match self.last {
+            Last::Pop(prev, at) if at + 8 == off => {
+                self.code.truncate(self.code.len() - 4);
+                if at == 0 {
+                    self.word(a64::ldp_post(prev, a64::LR, a64::SP, 16));
+                } else {
+                    self.word(a64::ldst_pair(1, prev, a64::LR, a64::SP, at));
+                    self.arm_add_imm(a64::SP, a64::SP, off as i64 + 8);
+                }
+            }
+            _ if off == 0 => self.word(a64::ldst_index(1, false, a64::LR, a64::SP, 8)),
+            _ => {
+                self.word(a64::ldst_unscaled(3, false, 1, a64::LR, a64::SP, off));
+                self.arm_add_imm(a64::SP, a64::SP, off as i64 + 8);
+            }
+        }
         self.word(a64::ret(a64::LR));
     }
 
@@ -1400,6 +1664,7 @@ impl Asm {
         if let Mem::Sym(s) = m
             && s < DATA_SYM
         {
+            self.arm_sync();
             // and sp, x28, #-16
             self.word(a64::logic_ri(true, 0, a64::ZR, a64::SP, (1, 60, 59)));
             self.arm_ldst(Size::B64, false, 1, a64::T0, m);

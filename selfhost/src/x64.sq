@@ -158,9 +158,23 @@ flags:Int
 pub shim:Int
 // AArch64: the first instruction with no translation, reported by `finish`.
 arm_error:Str
+// AArch64: the x86-64 stack pointer is x28 plus this many bytes. Pushes, pops and adjustments of rsp
+// only change it, so that they do not wait on each other, until code needs x28 itself (a call, a
+// branch, a label, rsp as a value).
+sp_off:Int
+// AArch64: the last instruction, when the next one may merge into it (always the last word of the
+// code): `LAST_PUSH` (`stur r, [x28, #off]` of a push), `LAST_POP` (`ldur r, [x28, #off]` of a pop)
+// or `LAST_MOV` (`mov d, s`, 64-bit) with its two operands, or `LAST_NONE`.
+last:Int
+last_a:Int
+last_b:Int
 }
+const LAST_NONE=0
+const LAST_PUSH=1
+const LAST_POP=2
+const LAST_MOV=3
 pub fn new_asm()->Asm{
-Asm{code:[],labels:[],fixups:[],relocs:[],arm:false,arm_fixups:[],flags:FL_SUB,shim:-1,arm_error:""}
+Asm{code:[],labels:[],fixups:[],relocs:[],arm:false,arm_fixups:[],flags:FL_SUB,shim:-1,arm_error:"",sp_off:0,last:LAST_NONE,last_a:0,last_b:0}
 }
 fn low(r:Int)->Int{
 r&7
@@ -183,6 +197,10 @@ self.labels.push(-1)
 self.labels.len()-1
 }
 pub fn bind(mut self,l:Int){
+if self.arm{
+self.arm_sync()
+self.last=LAST_NONE
+}
 self.labels.set(l,self.code.len())
 }
 // The position of a bound label, or -1.
@@ -371,6 +389,18 @@ self.imm32(disp)
 // ------------------------------------------------------------ moves
 pub fn mov_rr(mut self,size:Size,dst:Int,src:Int){
 if self.arm{
+if size==Size.B64 and(dst==RSP or src==RSP){
+// rsp as x28 plus the pending offset; writing it discards the offset.
+if src==RSP{
+if dst!=RSP{
+let off=self.sp_off
+self.arm_add_imm(a64.gpr(dst),a64.SP,off)
+}
+return
+}
+self.sp_off=0
+}
+self.arm_sp_regs([dst,src])
 self.arm_mov_rr(size,dst,src)
 return
 }
@@ -404,6 +434,9 @@ self.imm64(v)
 pub fn load(mut self,size:Size,dst:Int,m:Mem){
 if self.arm{
 self.arm_ldst(size,false,1,a64.gpr(dst),m)
+if dst==RSP{
+self.sp_off=0
+}
 return
 }
 match size{
@@ -428,6 +461,7 @@ B64=>self.emit(-1,false,true,[139],dst,Rm.RMem(m),false,0)
 }
 pub fn store(mut self,size:Size,m:Mem,src:Int){
 if self.arm{
+self.arm_sp_regs([src])
 self.arm_ldst(size,false,0,a64.gpr(src),m)
 return
 }
@@ -463,6 +497,7 @@ self.imm32(v)
 // Sign-extend the low `size` bits of `src` into `dst` (64-bit).
 pub fn movsx_rr(mut self,size:Size,dst:Int,src:Int){
 if self.arm{
+self.arm_sp_regs([dst,src])
 self.arm_extend(true,size,dst,src)
 return
 }
@@ -476,6 +511,7 @@ B64=>self.mov_rr(Size.B64,dst,src)
 // Zero-extend the low `size` bits of `src` into `dst`.
 pub fn movzx_rr(mut self,size:Size,dst:Int,src:Int){
 if self.arm{
+self.arm_sp_regs([dst,src])
 self.arm_extend(false,size,dst,src)
 return
 }
@@ -489,6 +525,9 @@ B64=>self.mov_rr(Size.B64,dst,src)
 pub fn lea(mut self,dst:Int,m:Mem){
 if self.arm{
 self.arm_lea(a64.gpr(dst),m)
+if dst==RSP{
+self.sp_off=0
+}
 return
 }
 self.emit(-1,false,true,[141],dst,Rm.RMem(m),false,0)
@@ -496,6 +535,7 @@ self.emit(-1,false,true,[141],dst,Rm.RMem(m),false,0)
 // ------------------------------------------------------------ integer arithmetic
 pub fn alu_rr(mut self,op:Int,size:Size,dst:Int,src:Int){
 if self.arm{
+self.arm_sp_regs([dst,src])
 self.arm_alu(op,size,a64.gpr(dst),Src.SReg(a64.gpr(src)))
 return
 }
@@ -506,6 +546,11 @@ self.emit(-1,size==Size.B16,size==Size.B64,[opc],src,Rm.RReg(dst),rex8,0)
 }
 pub fn alu_ri(mut self,op:Int,size:Size,dst:Int,v:Int){
 if self.arm{
+if dst==RSP and size==Size.B64 and(op==ALU_ADD or op==ALU_SUB){
+self.arm_sp_move(if op==ALU_ADD{v}else{-v})
+return
+}
+self.arm_sp_regs([dst])
 self.arm_alu(op,size,a64.gpr(dst),Src.SImm(v))
 return
 }
@@ -534,6 +579,7 @@ self.imm32(v)
 // `dst op= [m]`.
 pub fn alu_rm(mut self,op:Int,size:Size,dst:Int,m:Mem){
 if self.arm{
+self.arm_sp_regs([dst])
 self.arm_alu_rm(op,size,dst,m)
 return
 }
@@ -541,6 +587,7 @@ self.emit(-1,size==Size.B16,size==Size.B64,[op*8+3],dst,Rm.RMem(m),false,0)
 }
 pub fn test_rr(mut self,size:Size,a:Int,b:Int){
 if self.arm{
+self.arm_sp_regs([a,b])
 self.arm_test(size,a,b)
 return
 }
@@ -548,6 +595,7 @@ self.emit(-1,size==Size.B16,size==Size.B64,[133],b,Rm.RReg(a),false,0)
 }
 pub fn imul_rr(mut self,size:Size,dst:Int,src:Int){
 if self.arm{
+self.arm_sp_regs([dst,src])
 self.arm_imul(size,dst,dst,Src.SReg(a64.gpr(src)))
 return
 }
@@ -555,6 +603,7 @@ self.emit(-1,size==Size.B16,size==Size.B64,[15,175],dst,Rm.RReg(src),false,0)
 }
 pub fn imul_rri(mut self,size:Size,dst:Int,src:Int,v:Int){
 if self.arm{
+self.arm_sp_regs([dst,src])
 self.arm_imul(size,dst,src,Src.SImm(v))
 return
 }
@@ -566,8 +615,45 @@ self.emit(-1,size==Size.B16,size==Size.B64,[105],dst,Rm.RReg(src),false,4)
 self.imm32(v)
 }
 }
+// `dst = src * v` where nothing reads the flags afterwards: AArch64 then skips the overflow test.
+pub fn mul_rri(mut self,size:Size,dst:Int,src:Int,v:Int){
+if self.arm and(size==Size.B64 or size==Size.B32){
+self.arm_sp_regs([dst,src])
+var s=a64.gpr(src)
+let d=a64.gpr(dst)
+if dst==src{
+s=self.arm_source(d,-1)
+}
+self.arm_mov_imm(a64.T3,v)
+self.word(a64.madd(wide(size),false,d,s,a64.T3,a64.ZR))
+return
+}
+self.imul_rri(size,dst,src,v)
+}
+// `dst *= src` where nothing reads the flags afterwards.
+pub fn mul_rr(mut self,size:Size,dst:Int,src:Int){
+if self.arm and(size==Size.B64 or size==Size.B32){
+self.arm_sp_regs([dst,src])
+let d=a64.gpr(dst)
+let m=a64.gpr(src)
+let s=self.arm_source(d,m)
+self.word(a64.madd(wide(size),false,d,s,m,a64.ZR))
+return
+}
+self.imul_rr(size,dst,src)
+}
+// rdx = the high half of the signed product of rax and `r`; rax and the flags are not kept.
+pub fn imul_high(mut self,r:Int){
+if self.arm{
+self.arm_sp_regs([r])
+self.word(a64.mulh(true,a64.gpr(RDX),a64.gpr(RAX),a64.gpr(r)))
+return
+}
+self.unary(UN_IMUL,Size.B64,r)
+}
 pub fn unary(mut self,op:Int,size:Size,r:Int){
 if self.arm{
+self.arm_sp_regs([r])
 self.arm_unary(op,size,r)
 return
 }
@@ -591,6 +677,7 @@ self.byte(153)
 }
 pub fn shift_cl(mut self,op:Int,size:Size,r:Int){
 if self.arm{
+self.arm_sp_regs([r])
 self.arm_shift(op,size,r,-1)
 return
 }
@@ -598,6 +685,7 @@ self.emit(-1,size==Size.B16,size==Size.B64,[211],op,Rm.RReg(r),false,0)
 }
 pub fn shift_ri(mut self,op:Int,size:Size,r:Int,n:Int){
 if self.arm{
+self.arm_sp_regs([r])
 self.arm_shift(op,size,r,n)
 return
 }
@@ -614,6 +702,7 @@ self.emit(-1,false,false,[15,144+c],0,Rm.RReg(r),r>=4,0)
 }
 pub fn cmov(mut self,c:Int,size:Size,dst:Int,src:Int){
 if self.arm{
+self.arm_sp_regs([dst,src])
 self.arm_cmov(c,size,dst,src)
 return
 }
@@ -622,6 +711,11 @@ self.emit(-1,size==Size.B16,size==Size.B64,[15,64+c],dst,Rm.RReg(src),false,0)
 // ------------------------------------------------------------ control flow
 pub fn jmp(mut self,l:Int){
 if self.arm{
+self.arm_sync()
+let p=self.labels[l]
+if p>=0 and self.arm_repeat_test(p){
+return
+}
 self.arm_fixup(l,FIX_B26,a64.branch(false,0))
 return
 }
@@ -658,6 +752,7 @@ self.imm32(0)
 }
 pub fn call_r(mut self,r:Int){
 if self.arm{
+self.arm_sp_regs([r])
 self.arm_call_reg(a64.gpr(r))
 return
 }
@@ -673,6 +768,7 @@ self.emit(-1,false,false,[255],2,Rm.RMem(m),false,0)
 }
 pub fn jmp_r(mut self,r:Int){
 if self.arm{
+self.arm_sync()
 self.word(a64.branch_reg(false,a64.gpr(r)))
 return
 }
@@ -687,7 +783,8 @@ self.byte(195)
 }
 pub fn push(mut self,r:Int){
 if self.arm{
-self.word(a64.ldst_index(0,true,a64.gpr(r),a64.SP,-8))
+self.arm_sp_regs([r])
+self.arm_push(a64.gpr(r))
 return
 }
 if high(r)!=0{
@@ -697,7 +794,8 @@ self.byte(80+low(r))
 }
 pub fn pop(mut self,r:Int){
 if self.arm{
-self.word(a64.ldst_index(1,false,a64.gpr(r),a64.SP,8))
+self.arm_sp_regs([r])
+self.arm_pop(a64.gpr(r))
 return
 }
 if high(r)!=0{
@@ -860,6 +958,7 @@ self.emit(102,false,false,[15,87],dst,Rm.RReg(src),false,0)
 // ------------------------------------------------------------ data
 pub fn align(mut self,n:Int,fill:Int){
 if self.arm and fill!=0{
+self.arm_sync()
 // Code: the rest of a word, then no-ops.
 while self.code.len()%4!=0{
 self.byte(0)
@@ -920,10 +1019,145 @@ self.byte(w)
 self.byte(w>>8)
 self.byte(w>>16)
 self.byte(w>>24)
+self.last=LAST_NONE
+}
+// Remove the last word of the code.
+fn drop_word(mut self){
+for _ in 0..4{
+let _b=self.code.pop()
+}
 }
 // `x28 = sp`: the start of code called from C (the entry point, signal handlers).
 pub fn c_entry(mut self){
 self.word(a64.mov_sp(a64.SP,a64.ZR))
+self.sp_off=0
+}
+// Make x28 the x86-64 stack pointer again (without touching the flags).
+fn arm_sync(mut self){
+let off=self.sp_off
+self.sp_off=0
+self.arm_add_imm(a64.SP,a64.SP,off)
+}
+// Code that uses rsp as a register needs x28 to be it.
+fn arm_sp_regs(mut self,regs:List[Int]){
+if regs.contains(RSP){
+self.arm_sync()
+}
+}
+// `rsp += by`, pending while it stays within the reach of unscaled offsets.
+fn arm_sp_move(mut self,by:Int){
+self.sp_off+=by
+if self.sp_off< -256 or self.sp_off>=256{
+self.arm_sync()
+}
+}
+// `push`: a store below the pending stack pointer; two in a row become one `stp`.
+fn arm_push(mut self,r:Int){
+if self.sp_off-8< -256{
+self.arm_sync()
+}
+self.sp_off-=8
+let off=self.sp_off
+if self.last==LAST_PUSH and self.last_b==off+8{
+let prev=self.last_a
+self.drop_word()
+self.word(a64.ldst_pair(0,r,prev,a64.SP,off))
+return
+}
+self.word(a64.ldst_unscaled(3,false,0,r,a64.SP,off))
+self.last=LAST_PUSH
+self.last_a=r
+self.last_b=off
+}
+// `pop`: a load at the pending stack pointer; two in a row become one `ldp`.
+fn arm_pop(mut self,r:Int){
+if self.sp_off>248{
+self.arm_sync()
+}
+let off=self.sp_off
+self.sp_off+=8
+if self.last==LAST_POP and self.last_b+8==off and self.last_a!=r{
+let prev=self.last_a
+let at=self.last_b
+self.drop_word()
+self.word(a64.ldst_pair(1,prev,r,a64.SP,at))
+return
+}
+self.word(a64.ldst_unscaled(3,false,1,r,a64.SP,off))
+self.last=LAST_POP
+self.last_a=r
+self.last_b=off
+}
+// The register an instruction that writes `d` may read instead of `d`: `s` right after `mov d, s`,
+// which it then replaces (unless the instruction reads `d` again as `y`, -1 for none).
+fn arm_source(mut self,d:Int,y:Int)->Int{
+if self.last==LAST_MOV and self.last_a==d and y!=d{
+let s=self.last_b
+self.drop_word()
+self.last=LAST_NONE
+return s
+}
+d
+}
+// Whether a relocation is at `at` (they are in code order).
+fn reloc_at(self,at:Int)->Bool{
+var lo=0
+var hi=self.relocs.len()
+while lo<hi{
+let mid=(lo+hi)/2
+if self.relocs[mid].offset<at{
+lo=mid+1
+}else{
+hi=mid
+}
+}
+lo<self.relocs.len() and self.relocs[lo].offset==at
+}
+// The index of the AArch64 label reference at `at` (they are in code order), or -1.
+fn arm_fixup_at(self,at:Int)->Int{
+var lo=0
+var hi=self.arm_fixups.len()
+while lo<hi{
+let mid=(lo+hi)/2
+if self.arm_fixups[mid].0<at{
+lo=mid+1
+}else{
+hi=mid
+}
+}
+if lo<self.arm_fixups.len() and self.arm_fixups[lo].0==at{lo}else{-1}
+}
+// A jump back to a test (up to three plain instructions and a conditional branch, as at the top of a
+// loop) repeats the test instead, so that a loop takes one branch per iteration: the instructions,
+// the `b.cond` and a `b` to what follows them.
+fn arm_repeat_test(mut self,p:Int)->Bool{
+for k in 0..4{
+let at=p+4*k
+if at+4>self.code.len() or self.reloc_at(at){
+return false
+}
+let w=self.word_at(at)
+let i=self.arm_fixup_at(at)
+if i>=0{
+let f=self.arm_fixups[i]
+if f.2!=FIX_B19{
+return false
+}
+for j in 0..k{
+let v=self.word_at(p+4*j)
+self.word(v)
+}
+self.arm_fixup(f.1,FIX_B19,w)
+let back=(at+4-self.code.len())>>2
+self.word(a64.branch(false,back))
+return true
+}
+// Instructions that depend on where they are: `adr`/`adrp` and branches.
+if w&520093696==268435456 or w&2080374784==335544320 or w&4278190096==1409286144 or w&4261412864==3590324224 or w&2080374784==872415232{
+return false
+}
+}
+false
 }
 fn arm_fixup(mut self,l:Int,kind:Int,w:Int){
 self.arm_fixups.push((self.code.len(),l,kind))
@@ -1074,7 +1308,7 @@ self.word(a64.movw(true,3,d,c,k))
 }
 // An address for an access of `2^lg` bytes; may compute into x17.
 fn arm_addr(mut self,m:Mem,lg:Int)->Addr{
-match m{
+match self.arm_mem(m){
 MBase(base,index,disp)=>{
 match index{
 none=>return self.arm_offset(a64.gpr(base),disp,lg)
@@ -1104,6 +1338,13 @@ return Addr.APage(a64.T1,s)
 self.arm_reloc(s,PAGEOFF12,a64.addsub_ri(true,0,false,a64.T1,a64.T1,0,false))
 Addr.AScaled(a64.T1,0)
 }
+}
+}
+// `m` with the pending offset of the stack pointer added when rsp is its base.
+fn arm_mem(self,m:Mem)->Mem{
+match m{
+MBase(base,index,disp)=>if base==RSP{Mem.MBase(base,index,disp+self.sp_off)}else{m}
+_=>m
 }
 }
 fn arm_offset(mut self,b:Int,disp:Int,lg:Int)->Addr{
@@ -1148,6 +1389,11 @@ self.word(a64.logic_rr(wide(size),1,false,d,a64.ZR,s,0,0))
 }else{
 self.word(a64.bfm(true,1,d,s,0,(8<<size_log(size))-1))
 }
+if size==Size.B64 and d!=s{
+self.last=LAST_MOV
+self.last_a=d
+self.last_b=s
+}
 }
 fn arm_extend(mut self,signed:Bool,size:Size,dst:Int,src:Int){
 let d=a64.gpr(dst)
@@ -1186,7 +1432,7 @@ self.arm_mov_imm(a64.T1,disp)
 self.word(a64.addsub_rr(true,0,false,d,b,a64.T1,0,0))
 }
 fn arm_lea(mut self,d:Int,m:Mem){
-match m{
+match self.arm_mem(m){
 MBase(base,index,disp)=>{
 match index{
 none=>self.arm_add_imm(d,a64.gpr(base),disp)
@@ -1234,15 +1480,23 @@ self.word(a64.bfm(true,1,d,a64.T0,0,bits-1))
 return
 }
 let rd=if op==ALU_CMP{a64.ZR}else{d}
+// Three operands: `mov d, s; add d, y` is `add d, s, y`.
+var n=d
+if op!=ALU_CMP and op!=ALU_ADC and op!=ALU_SBB{
+n=match y{
+SReg(r)=>self.arm_source(d,r)
+SImm(_)=>self.arm_source(d,-1)
+}
+}
 if op==ALU_ADD or op==ALU_SUB or op==ALU_CMP{
 let sub=if op!=ALU_ADD{1}else{0}
 self.flags=if op==ALU_ADD{FL_ADD}else{FL_SUB}
 match y{
-SReg(r)=>self.word(a64.addsub_rr(w,sub,true,rd,d,r,0,0))
+SReg(r)=>self.word(a64.addsub_rr(w,sub,true,rd,n,r,0,0))
 SImm(v)=>{
 match arith_imm(v){
 some(f)=>{
-self.word(a64.addsub_ri(w,sub,true,rd,d,f.0,f.1))
+self.word(a64.addsub_ri(w,sub,true,rd,n,f.0,f.1))
 return
 }
 none=>{}
@@ -1250,13 +1504,13 @@ none=>{}
 // The opposite operation of the negated immediate sets the same carry.
 match arith_imm(-v){
 some(f)=>{
-self.word(a64.addsub_ri(w,1-sub,true,rd,d,f.0,f.1))
+self.word(a64.addsub_ri(w,1-sub,true,rd,n,f.0,f.1))
 return
 }
 none=>{}
 }
 self.arm_mov_imm(a64.T3,v)
-self.word(a64.addsub_rr(w,sub,true,rd,d,a64.T3,0,0))
+self.word(a64.addsub_rr(w,sub,true,rd,n,a64.T3,0,0))
 }
 }
 }else if op==ALU_AND or op==ALU_OR or op==ALU_XOR{
@@ -1264,14 +1518,14 @@ let opc=if op==ALU_AND{3}else if op==ALU_OR{1}else{2}
 match y{
 SImm(v)=>{
 match a64.bitmask(v,w){
-some(m)=>self.word(a64.logic_ri(w,opc,d,d,m))
+some(m)=>self.word(a64.logic_ri(w,opc,d,n,m))
 none=>{
 self.arm_mov_imm(a64.T3,v)
-self.word(a64.logic_rr(w,opc,false,d,d,a64.T3,0,0))
+self.word(a64.logic_rr(w,opc,false,d,n,a64.T3,0,0))
 }
 }
 }
-SReg(r)=>self.word(a64.logic_rr(w,opc,false,d,d,r,0,0))
+SReg(r)=>self.word(a64.logic_rr(w,opc,false,d,n,r,0,0))
 }
 // `orr` and `eor` set no flags: test the result.
 if op!=ALU_AND{
@@ -1322,7 +1576,13 @@ self.flags=FL_ADD
 // `dst = src * y`, signed; the flags say whether it overflowed.
 fn arm_imul(mut self,size:Size,dst:Int,src:Int,y:Src){
 let d=a64.gpr(dst)
-let s=a64.gpr(src)
+var s=a64.gpr(src)
+if dst==src{
+s=match y{
+SReg(r)=>self.arm_source(d,r)
+SImm(_)=>self.arm_source(d,-1)
+}
+}
 var m=a64.T3
 match y{
 SReg(r)=>m=r
@@ -1348,9 +1608,11 @@ let w=wide(size)
 let rax=a64.gpr(RAX)
 let rdx=a64.gpr(RDX)
 if op==UN_NOT{
-self.word(a64.logic_rr(w,1,true,x,a64.ZR,x,0,0))
+let s=self.arm_source(x,-1)
+self.word(a64.logic_rr(w,1,true,x,a64.ZR,s,0,0))
 }else if op==UN_NEG{
-self.word(a64.addsub_rr(w,1,true,x,a64.ZR,x,0,0))
+let s=self.arm_source(x,-1)
+self.word(a64.addsub_rr(w,1,true,x,a64.ZR,s,0,0))
 self.flags=FL_SUB
 }else if op==UN_MUL or op==UN_IMUL{
 // rdx:rax = rax * x; the flags say whether rdx is more than the extension of rax.
@@ -1387,15 +1649,17 @@ self.arm_fail("narrow shifts are not translated")
 let top=if w{63}else{31}
 if n<0{
 let kind=if op==SH_SHL{0}else if op==SH_SHR{1}else{2}
-self.word(a64.shiftv(w,kind,x,x,a64.gpr(RCX)))
+let s=self.arm_source(x,a64.gpr(RCX))
+self.word(a64.shiftv(w,kind,x,s,a64.gpr(RCX)))
 return
 }
+let s=self.arm_source(x,-1)
 if op==SH_SHL{
-self.word(a64.bfm(w,2,x,x,(top+1-n)&top,top-n))
+self.word(a64.bfm(w,2,x,s,(top+1-n)&top,top-n))
 }else if op==SH_SHR{
-self.word(a64.bfm(w,2,x,x,n,top))
+self.word(a64.bfm(w,2,x,s,n,top))
 }else{
-self.word(a64.bfm(w,0,x,x,n,top))
+self.word(a64.bfm(w,0,x,s,n,top))
 }
 }
 fn arm_setcc(mut self,c:Int,r:Int){
@@ -1411,13 +1675,20 @@ self.word(a64.csel(wide(size),false,d,a64.gpr(src),d,cond))
 }
 fn arm_jcc(mut self,c:Int,l:Int){
 let cond=self.arm_cond(c)
+self.arm_sync()
 self.arm_fixup(l,FIX_B19,a64.bcond(cond,0))
 }
-// Push the return address on the emulated stack: `adr x16, after; str x16, [x28, #-8]!`, followed
-// by the `bl`/`blr`, which also feeds the return predictor.
+// Push the return address on the emulated stack: `adr x16, after; str x16, [x28, #-8]!` (the pending
+// offset of the stack pointer joins the write-back), followed by the `bl`/`blr`, which also feeds the
+// return predictor.
 fn arm_push_return(mut self){
+if self.sp_off-8< -256{
+self.arm_sync()
+}
+let off=self.sp_off-8
+self.sp_off=0
 self.word(a64.adr(false,a64.T0,12))
-self.word(a64.ldst_index(0,true,a64.T0,a64.SP,-8))
+self.word(a64.ldst_index(0,true,a64.T0,a64.SP,off))
 }
 fn arm_call_label(mut self,l:Int){
 self.arm_push_return()
@@ -1427,8 +1698,29 @@ fn arm_call_reg(mut self,r:Int){
 self.arm_push_return()
 self.word(a64.branch_reg(true,r))
 }
+// `ret`: the return address is popped like a register, so it pairs with a pop before it.
 fn arm_ret(mut self){
+if self.sp_off< -256 or self.sp_off>248{
+self.arm_sync()
+}
+let off=self.sp_off
+self.sp_off=0
+if self.last==LAST_POP and self.last_b+8==off{
+let prev=self.last_a
+let at=self.last_b
+self.drop_word()
+if at==0{
+self.word(a64.ldp_post(prev,a64.LR,a64.SP,16))
+}else{
+self.word(a64.ldst_pair(1,prev,a64.LR,a64.SP,at))
+self.arm_add_imm(a64.SP,a64.SP,off+8)
+}
+}else if off==0{
 self.word(a64.ldst_index(1,false,a64.LR,a64.SP,8))
+}else{
+self.word(a64.ldst_unscaled(3,false,1,a64.LR,a64.SP,off))
+self.arm_add_imm(a64.SP,a64.SP,off+8)
+}
 self.word(a64.ret(a64.LR))
 }
 // `call [m]`: an import slot is a C function, called with `sp` set from x28 (16-byte aligned) and
@@ -1437,6 +1729,7 @@ fn arm_call_m(mut self,m:Mem){
 match m{
 MSym(s)=>{
 if s<DATA_SYM{
+self.arm_sync()
 // and sp, x28, #-16
 self.word(a64.logic_ri(true,0,a64.ZR,a64.SP,(1,60,59)))
 self.arm_ldst(Size.B64,false,1,a64.T0,m)

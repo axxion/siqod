@@ -1526,14 +1526,23 @@ impl<'a> FnGen<'a> {
                     let (x, y) = if self.imm[x.0 as usize].is_some() && self.imm[y.0 as usize].is_none() { (y, x) } else { (x, y) };
                     let w = self.dest(v);
                     match self.imm[y.0 as usize].and_then(|c| i32::try_from(c).ok()) {
+                        // Narrow types check the range of the result, not the flags.
                         Some(c) => {
                             let xr = self.src(x, w);
-                            self.a.imul_rri(Size::B64, w, xr, c);
+                            if wide {
+                                self.a.imul_rri(Size::B64, w, xr, c);
+                            } else {
+                                self.a.mul_rri(Size::B64, w, xr, c);
+                            }
                         }
                         None => {
                             self.into(w, x);
                             let yr = self.src(y, Reg::RCX);
-                            self.a.imul_rr(Size::B64, w, yr);
+                            if wide {
+                                self.a.imul_rr(Size::B64, w, yr);
+                            } else {
+                                self.a.mul_rr(Size::B64, w, yr);
+                            }
                         }
                     }
                     if wide {
@@ -1672,7 +1681,7 @@ impl<'a> FnGen<'a> {
         let (m, s) = magic(d as u64);
         self.into(Reg::RCX, x);
         self.a.mov_ri(Reg::RAX, m);
-        self.a.unary(Unary::Imul, Size::B64, Reg::RCX);
+        self.a.imul_high(Reg::RCX);
         if m < 0 {
             self.a.alu_rr(Alu::Add, Size::B64, Reg::RDX, Reg::RCX);
         }
@@ -1683,7 +1692,7 @@ impl<'a> FnGen<'a> {
         self.a.shift_ri(Shift::Shr, Size::B64, Reg::RAX, 63);
         self.a.alu_rr(Alu::Add, Size::B64, Reg::RDX, Reg::RAX);
         if rem {
-            self.a.imul_rri(Size::B64, Reg::RAX, Reg::RDX, d as i32);
+            self.a.mul_rri(Size::B64, Reg::RAX, Reg::RDX, d as i32);
             self.a.alu_rr(Alu::Sub, Size::B64, Reg::RCX, Reg::RAX);
             self.store(v, Reg::RCX);
         } else {
