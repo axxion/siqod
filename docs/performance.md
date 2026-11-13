@@ -170,3 +170,25 @@ Interleaved runs of the same programs compiled before (A) and after (B); median 
 | 16 M calls of a two-parameter function that never repeats its arguments (the worst case) | 0.044 s | 0.063 s |
 
 The Rust column of `scaled/fib.rs` is 0.21 s, so the plain `fib` row no longer says anything about the cost of a call: `fibcalls` does. The cache costs a hash (about 15 instructions), a call counter, three or four loads and, on a miss, a miss counter and four stores per call: a function whose arguments never repeat was 4x slower (0.062 s to 0.25 s for the 16 M calls above). So the table counts calls and misses and switches itself off when the hit rate stays below an eighth (after about 32 768 calls): what is left is the test of the flag at every call, 1.4x in this worst case. The Collatz function above, whose `(n, steps)` pairs repeat only occasionally, is faster anyway because the chains of neighbouring starting numbers merge. The pass leaves alone everything it cannot show to be pure, so a function that prints, reads a file, takes a list or text, or whose result is not an `Int` runs as before.
+
+### 2.7b: AArch64 on an M1 (macOS 27)
+
+`bench/perf/scaled.py` on the M1 (medians of 7, the start of an empty program subtracted), the macOS executables against Rust `-O`. Before: the translator as 2.7 left it; after: the pending stack pointer with paired pushes and pops, three-operand forms, multiplications without unused flags, division by constants with `smulh`/`msub`, `cset`, one load per reference count tested and decremented, loop tests repeated at the back edge, and lists that grow with `mremap` (details in `docs/tasks.md`, 2.7b).
+
+| workload | Siqod before | Siqod after | Rust -O | before / Rust | after / Rust |
+|---|---|---|---|---|---|
+| alloc | 0.924 | 0.704 | 1.076 | 0.9x | 0.7x |
+| counts | 0.218 | 0.209 | 0.427 | 0.5x | 0.5x |
+| counts_hash | 0.210 | 0.206 | 0.208 | 1.0x | 1.0x |
+| fibcalls | 0.864 | 0.397 | 0.312 | 2.8x | 1.3x |
+| index | 0.068 | 0.047 | 0.100 | 0.7x | 0.5x |
+| loops | 0.254 | 0.161 | 0.098 | 2.7x | 1.6x |
+| mapbuild | 0.127 | 0.140 | 0.054 | 2.6x | 2.6x |
+| mapget | 0.145 | 0.131 | 0.412 | 0.4x | 0.3x |
+| mapget_hash | 0.143 | 0.131 | 0.096 | 1.5x | 1.4x |
+| push | 0.094 | 0.051 | 0.033 | 3.1x | 1.6x |
+| scan | 0.058 | 0.058 | 0.006 | 4.9x | ~10x |
+| set | 0.025 | 0.017 | 0.007 | 1.9x | 2.5x |
+| sort | 0.058 | 0.051 | 0.065 | 0.9x | 0.8x |
+
+`fib` is cached by `memo` and not listed. `set` and `scan` run for a few milliseconds of Rust time, so their ratios move by a factor of two between runs; Rust vectorises `scan` (P.12b). Instruction and cycle counts (`/usr/bin/time -l`) show where the time went: `fibcalls` took 2 700 M cycles for 7 298 M instructions (a serial chain of x28 updates, about eight per call) and takes 1 280 M for 6 635 M; `push` touched 433 MB of pages (26 440 reclaims, the copies of every doubling) and touches 167 MB, as Rust does; `loops` went from 31 to 21 instructions per iteration (Rust 8). What remains is in the code generator rather than in the translation: `mapbuild` keeps values in frame slots because only the five x86-64 callee-saved registers exist for it, `push` and `set` keep a list's length in memory, and a loop's test sits at its top.
