@@ -410,6 +410,40 @@ pub fn emit_linux(a: &mut Asm, rt: Runtime, s: Sys, n: Net, strings: &mut String
     }
 }
 
+// ------------------------------------------------------------ macOS
+
+/// The status of every operation on macOS: `Other(45)` (`ENOTSUP`).
+const UNSUPPORTED: i64 = -1045;
+
+/// macOS: the libSystem shim does not translate the socket system calls yet (R.4l), so every
+/// operation fails with `UNSUPPORTED`.
+pub fn emit_unsupported(a: &mut Asm, s: Sys, n: Net, strings: &mut Strings) {
+    let empty = strings.get(a, "");
+    for l in [n.connect, n.listen, n.accept, n.write, n.wait, n.port] {
+        start(a, l);
+        a.mov_ri(Reg::RAX, UNSUPPORTED);
+        a.ret();
+    }
+    for l in [n.close, n.shutdown] {
+        start(a, l);
+        a.ret();
+    }
+    for l in [n.read, n.udp, n.resolve] {
+        start(a, l);
+        a.alu_ri(Alu::Sub, Size::B64, Reg::RSP, 8);
+        if l == n.resolve {
+            a.call(s.empty_list);
+            a.mov_rr(Size::B64, Reg::RSI, Reg::RAX);
+        } else {
+            a.lea(Reg::RSI, Mem::Label(empty));
+        }
+        a.mov_ri(Reg::RDI, UNSUPPORTED);
+        a.call(s.pair);
+        a.alu_ri(Alu::Add, Size::B64, Reg::RSP, 8);
+        a.ret();
+    }
+}
+
 // ------------------------------------------------------------ Windows
 
 const WINDOWS_CODES: [(i32, i64); 12] = [(10035, -1), (10061, -2), (10054, -3), (10053, -3), (10057, -3), (10058, -3), (10048, -4), (11001, -5), (11004, -5), (10060, -6), (10051, -6), (10065, -6)];

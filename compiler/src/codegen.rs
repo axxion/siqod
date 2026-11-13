@@ -216,10 +216,6 @@ pub fn compile(prog: &Program, cx: &mut TyCtx, target: Target, opts: crate::runt
         return Err(errs);
     }
     let funcs_end = asm.pos();
-    // The macOS shim does not translate the socket system calls yet.
-    if heap.uses_net && target == Target::MacOS {
-        return Err(vec!["`std.net` is not available on macOS yet".into()]);
-    }
     if let Some(rt) = rt {
         heap.emit(&mut asm, prog, cx, rt, &labels, &mut strings).map_err(|e| vec![e])?;
         let oob = strings.get(&mut asm, "index out of bounds");
@@ -234,7 +230,8 @@ pub fn compile(prog: &Program, cx: &mut TyCtx, target: Target, opts: crate::runt
         if heap.uses_net {
             match target {
                 Target::Windows => crate::net::emit_windows(&mut asm, rt, heap.sys, heap.net, &mut strings, &mut heap.imports),
-                Target::Linux | Target::MacOS => crate::net::emit_linux(&mut asm, rt, heap.sys, heap.net, &mut strings),
+                Target::Linux => crate::net::emit_linux(&mut asm, rt, heap.sys, heap.net, &mut strings),
+                Target::MacOS => crate::net::emit_unsupported(&mut asm, heap.sys, heap.net, &mut strings),
                 Target::Jit => {}
             }
         }
