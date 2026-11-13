@@ -162,3 +162,21 @@ fn crashes_and_exhausted_memory_end_with_a_message() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A C function with seven arguments (2.7d): the seventh goes in x6, as AAPCS64 wants, not on the
+/// stack as System V would put it; `getnameinfo` then honours its flags (`NI_NUMERICHOST` or none).
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn c_calls_use_eight_integer_registers() {
+    let text = "use std.io\nextern \"c\" {\n    fn getnameinfo(sa: Ptr[U8], salen: U32, host: Ptr[U8], hostlen: U32, serv: Ptr[U8], servlen: U32, flags: I32) -> I32\n}\nfn name(flags: I32) -> Str !ffi !unsafe {\n    unsafe {\n        let sa: Ptr[U8] = Ptr.alloc(16)\n        sa.write(16)\n        sa.offset(1).write(2)\n        sa.offset(4).write(127)\n        sa.offset(7).write(1)\n        let host: Ptr[U8] = Ptr.alloc(256)\n        let serv: Ptr[U8] = Ptr.alloc(32)\n        let r = getnameinfo(sa, 16, host, 256, serv, 32, flags)\n        let s = \"{r} {Str.from_c(host)}\"\n        sa.free()\n        host.free()\n        serv.free()\n        s\n    }\n}\npub fn main() !io !ffi !unsafe {\n    io.print(name(2))\n    io.print(name(0))\n}\n";
+    let image = executable(text, Target::MacOS, false).unwrap().unwrap();
+    let dir = std::env::temp_dir().join(format!("siqod-macos-ffi-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("gni");
+    std::fs::write(&exe, image).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = std::process::Command::new(&exe).output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "0 127.0.0.1\n0 localhost\n");
+}
