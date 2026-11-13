@@ -227,7 +227,7 @@ pub fn compile(prog: &Program, cx: &mut TyCtx, target: Target, opts: crate::runt
     if let Some(rt) = rt {
         heap.emit(&mut asm, prog, cx, rt, &labels, &mut strings).map_err(|e| vec![e])?;
         let oob = strings.get(&mut asm, "index out of bounds");
-        crate::runtime::emit_helpers(&mut asm, rt, heap.helpers, oob);
+        crate::runtime::emit_helpers(&mut asm, rt, heap.helpers, oob, matches!(target, Target::Linux | Target::MacOS));
         if heap.uses_sys {
             match target {
                 Target::Windows => crate::sys::emit_windows(&mut asm, rt, heap.sys, &mut strings),

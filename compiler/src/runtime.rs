@@ -481,11 +481,15 @@ pub fn emit_windows(a: &mut Asm, main: Label, rt: Runtime, strings: &mut Strings
 const SYS_WRITE: i64 = 1;
 const SYS_MMAP: i64 = 9;
 const SYS_MUNMAP: i64 = 11;
+const SYS_MREMAP: i64 = 25;
 const SYS_EXIT_GROUP: i64 = 231;
 const CHUNK: i64 = 1 << 20;
 /// Blocks start with a 16-byte header: size class (or `LARGE`) and, for large
 /// blocks, the mapping size; free blocks keep the free-list link in the second word.
 const LARGE: i64 = 0xFF;
+/// Large blocks are whole multiples of this (the pages of macOS on Apple Silicon),
+/// so that a mapping can grow where it ends.
+const LARGE_ALIGN: i32 = 1 << 14;
 
 /// Write every byte of the string object at `ptr` to file descriptor `fd`,
 /// retrying short writes. Clobbers rax, rcx, rdx, rsi, rdi, r8, r9, r11.
@@ -659,6 +663,8 @@ fn emit_linux_routines(a: &mut Asm, rt: Runtime, strings: &mut Strings, newline:
     a.ret();
     // Large block: its own mapping.
     a.bind(large);
+    a.alu_ri(Alu::Add, Size::B64, Reg::RAX, LARGE_ALIGN - 1);
+    a.alu_ri(Alu::And, Size::B64, Reg::RAX, -LARGE_ALIGN);
     a.mov_rr(Size::B64, Reg::RSI, Reg::RAX);
     a.push(Reg::RSI);
     linux_mmap(a, fail);
@@ -840,7 +846,7 @@ fn emit_shim(a: &mut Asm) {
     let (int, long, out) = (a.new_label(), a.new_label(), a.new_label());
     // Calls that return the result of the C function: (Linux number, function, int result).
     let direct = [(0, "read", false), (1, "write", false), (3, "close", true), (21, "access", true), (83, "mkdir", true), (84, "rmdir", true), (35, "nanosleep", true)];
-    let cases: Vec<(i64, Label)> = [2, 5, 9, 11, 87, 217, 228, 231].iter().map(|&n| (n, a.new_label())).collect();
+    let cases: Vec<(i64, Label)> = [2, 5, 9, 11, 25, 87, 217, 228, 231].iter().map(|&n| (n, a.new_label())).collect();
     let direct_labels: Vec<Label> = direct.iter().map(|_| a.new_label()).collect();
     for (&(n, _, _), &l) in direct.iter().zip(&direct_labels) {
         a.alu_ri(Alu::Cmp, Size::B64, Reg::RAX, n as i32);
@@ -910,6 +916,49 @@ fn emit_shim(a: &mut Asm) {
     a.store(Size::B64, Mem::data(data::HEAP_BYTES), Reg::RAX);
     a.call_m(mac("munmap"));
     a.jmp(int);
+    // mremap: a mapping cannot move, but grows where it ends when the pages there are free
+    // (`mmap` takes the address as a hint); otherwise ENOMEM.
+    a.bind(case(25));
+    let (room, grown, refused) = (a.new_label(), a.new_label(), a.new_label());
+    a.load(Size::B64, Reg::RAX, Mem::data(data::HEAP_BYTES));
+    a.alu_rr(Alu::Add, Size::B64, Reg::RAX, Reg::RDX);
+    a.alu_rr(Alu::Sub, Size::B64, Reg::RAX, Reg::RSI);
+    a.mov_ri(Reg::RCX, HEAP_LIMIT);
+    a.alu_rr(Alu::Cmp, Size::B64, Reg::RAX, Reg::RCX);
+    a.jcc(Cond::Be, room);
+    a.mov_ri(Reg::RAX, -12);
+    a.jmp(out);
+    a.bind(room);
+    a.alu_rr(Alu::Add, Size::B64, Reg::RDI, Reg::RSI);
+    a.alu_rr(Alu::Sub, Size::B64, Reg::RDX, Reg::RSI);
+    a.mov_rr(Size::B64, Reg::RSI, Reg::RDX);
+    a.mov_ri(Reg::RDX, 3);
+    a.mov_ri(Reg::RCX, 0x1002);
+    a.mov_ri(Reg::R8, -1);
+    a.mov_ri(Reg::R9, 0);
+    a.call_m(mac("mmap"));
+    a.load(Size::B64, Reg::RDI, Mem::base(Reg::RBP, -8));
+    a.load(Size::B64, Reg::RSI, Mem::base(Reg::RBP, -16));
+    a.load(Size::B64, Reg::RDX, Mem::base(Reg::RBP, -24));
+    a.lea(Reg::RCX, Mem::indexed(Reg::RDI, Reg::RSI, 1, 0));
+    a.alu_rr(Alu::Cmp, Size::B64, Reg::RAX, Reg::RCX);
+    a.jcc(Cond::E, grown);
+    a.alu_ri(Alu::Cmp, Size::B64, Reg::RAX, -1);
+    a.jcc(Cond::E, refused);
+    a.mov_rr(Size::B64, Reg::RDI, Reg::RAX);
+    a.alu_rr(Alu::Sub, Size::B64, Reg::RDX, Reg::RSI);
+    a.mov_rr(Size::B64, Reg::RSI, Reg::RDX);
+    a.call_m(mac("munmap"));
+    a.bind(refused);
+    a.mov_ri(Reg::RAX, -12);
+    a.jmp(out);
+    a.bind(grown);
+    a.load(Size::B64, Reg::RAX, Mem::data(data::HEAP_BYTES));
+    a.alu_rr(Alu::Add, Size::B64, Reg::RAX, Reg::RDX);
+    a.alu_rr(Alu::Sub, Size::B64, Reg::RAX, Reg::RSI);
+    a.store(Size::B64, Mem::data(data::HEAP_BYTES), Reg::RAX);
+    a.mov_rr(Size::B64, Reg::RAX, Reg::RDI);
+    a.jmp(out);
     // unlink: a directory fails with EPERM, where Linux says EISDIR.
     a.bind(case(87));
     let not_dir = a.new_label();
@@ -1229,12 +1278,13 @@ fn copy_bytes(a: &mut Asm, dst: Reg, src: Reg, len: Reg) {
 
 /// Emit the helpers. Each is entered with rsp 8 mod 16 and keeps its calls aligned.
 /// `oob` is the out-of-bounds message.
-pub fn emit_helpers(a: &mut Asm, rt: Runtime, h: Helpers, oob: Label) {
+/// Emit the shared helpers; `remap`: lists grow with `mremap` (Linux and macOS).
+pub fn emit_helpers(a: &mut Asm, rt: Runtime, h: Helpers, oob: Label, remap: bool) {
     emit_show_int(a, rt, h.show_int);
     emit_show_char(a, rt, h.show_char);
     emit_str_eq(a, h.str_eq);
     emit_concat(a, rt, h.concat);
-    emit_list_push(a, rt, h.list_push);
+    emit_list_push(a, rt, h.list_push, remap);
     emit_list_helpers(a, rt, h, oob);
     emit_c_helpers(a, rt, h);
     emit_slices(a, rt, h, oob);
@@ -1719,7 +1769,7 @@ fn emit_concat(a: &mut Asm, rt: Runtime, at: Label) {
 
 /// Append in place when the list is unique and has spare capacity; otherwise
 /// grow into a new list. Returns the list.
-fn emit_list_push(a: &mut Asm, rt: Runtime, at: Label) {
+fn emit_list_push(a: &mut Asm, rt: Runtime, at: Label, remap: bool) {
     a.align(16, 0xCC);
     a.bind(at);
     // Frame: [rsp] list, [rsp+8] element, [rsp+16] heap flag, [rsp+24] result list, [rsp+32] capacity.
@@ -1744,6 +1794,38 @@ fn emit_list_push(a: &mut Asm, rt: Runtime, at: Label) {
     a.alu_rr(Alu::Cmp, Size::B64, Reg::RCX, Reg::RDX);
     a.cmov(Cond::B, Size::B64, Reg::RCX, Reg::RDX);
     a.store(Size::B64, Mem::base(Reg::RSP, 32), Reg::RCX);
+    if remap {
+        // A unique list in a mapping of its own grows with `mremap`, without copying (macOS: where
+        // the mapping ends, or not at all).
+        let copy_new = a.new_label();
+        a.load(Size::B64, Reg::RAX, Mem::base(Reg::RDI, 0));
+        a.alu_ri(Alu::Cmp, Size::B64, Reg::RAX, 1);
+        a.jcc(Cond::Ne, copy_new);
+        a.load(Size::B64, Reg::RAX, Mem::base(Reg::RDI, -16));
+        a.alu_ri(Alu::Cmp, Size::B64, Reg::RAX, LARGE as i32);
+        a.jcc(Cond::Ne, copy_new);
+        // The new size: the header, the list and its elements, rounded as `alloc` does.
+        a.mov_rr(Size::B64, Reg::RDX, Reg::RCX);
+        a.shift_ri(Shift::Shl, Size::B64, Reg::RDX, 3);
+        a.alu_ri(Alu::Add, Size::B64, Reg::RDX, 40 + LARGE_ALIGN - 1);
+        a.alu_ri(Alu::And, Size::B64, Reg::RDX, -LARGE_ALIGN);
+        a.load(Size::B64, Reg::RSI, Mem::base(Reg::RDI, -8));
+        a.alu_ri(Alu::Sub, Size::B64, Reg::RDI, 16);
+        a.mov_ri(Reg::R10, 1); // MREMAP_MAYMOVE
+        a.mov_ri(Reg::RAX, SYS_MREMAP);
+        a.syscall();
+        a.mov_ri(Reg::R11, -4096);
+        a.alu_rr(Alu::Cmp, Size::B64, Reg::RAX, Reg::R11);
+        a.jcc(Cond::A, copy_new);
+        a.store(Size::B64, Mem::base(Reg::RAX, 8), Reg::RDX);
+        a.lea(Reg::RAX, Mem::base(Reg::RAX, 16));
+        a.load(Size::B64, Reg::RCX, Mem::base(Reg::RSP, 32));
+        a.store(Size::B64, Mem::base(Reg::RAX, 16), Reg::RCX);
+        a.store(Size::B64, Mem::base(Reg::RSP, 24), Reg::RAX);
+        a.jmp(append);
+        a.bind(copy_new);
+        a.load(Size::B64, Reg::RCX, Mem::base(Reg::RSP, 32));
+    }
     a.mov_rr(Size::B64, Reg::RDI, Reg::RCX);
     a.shift_ri(Shift::Shl, Size::B64, Reg::RDI, 3);
     a.alu_ri(Alu::Add, Size::B64, Reg::RDI, 24);
@@ -1756,24 +1838,29 @@ fn emit_list_push(a: &mut Asm, rt: Runtime, at: Label) {
     a.load(Size::B64, Reg::RCX, Mem::base(Reg::RSI, 8));
     a.store(Size::B64, Mem::base(Reg::RAX, 8), Reg::RCX);
     // Copy the elements; copies out of a shared list are new references.
-    let (copy, copied) = (a.new_label(), a.new_label());
+    let (copy, dup, copied) = (a.new_label(), a.new_label(), a.new_label());
     a.mov_ri(Reg::RDX, 0);
+    a.load(Size::B64, Reg::R9, Mem::base(Reg::RSP, 16));
+    a.test_rr(Size::B64, Reg::R9, Reg::R9);
+    a.jcc(Cond::E, copy);
+    a.load(Size::B64, Reg::R9, Mem::base(Reg::RSI, 0));
+    a.alu_ri(Alu::Cmp, Size::B64, Reg::R9, 1);
+    a.jcc(Cond::Ne, dup);
     a.bind(copy);
     a.alu_rr(Alu::Cmp, Size::B64, Reg::RDX, Reg::RCX);
     a.jcc(Cond::Ae, copied);
     a.load(Size::B64, Reg::R8, Mem::indexed(Reg::RSI, Reg::RDX, 8, 24));
     a.store(Size::B64, Mem::indexed(Reg::RAX, Reg::RDX, 8, 24), Reg::R8);
-    let next = a.new_label();
-    a.load(Size::B64, Reg::R9, Mem::base(Reg::RSP, 16));
-    a.test_rr(Size::B64, Reg::R9, Reg::R9);
-    a.jcc(Cond::E, next);
-    a.load(Size::B64, Reg::R9, Mem::base(Reg::RSI, 0));
-    a.alu_ri(Alu::Cmp, Size::B64, Reg::R9, 1);
-    a.jcc(Cond::E, next);
-    emit_dup(a, Reg::R8);
-    a.bind(next);
     a.alu_ri(Alu::Add, Size::B64, Reg::RDX, 1);
     a.jmp(copy);
+    a.bind(dup);
+    a.alu_rr(Alu::Cmp, Size::B64, Reg::RDX, Reg::RCX);
+    a.jcc(Cond::Ae, copied);
+    a.load(Size::B64, Reg::R8, Mem::indexed(Reg::RSI, Reg::RDX, 8, 24));
+    a.store(Size::B64, Mem::indexed(Reg::RAX, Reg::RDX, 8, 24), Reg::R8);
+    emit_dup(a, Reg::R8);
+    a.alu_ri(Alu::Add, Size::B64, Reg::RDX, 1);
+    a.jmp(dup);
     a.bind(copied);
     // Release the old list: freed when unique (its elements moved), otherwise one reference less.
     let (shared, released) = (a.new_label(), a.new_label());
