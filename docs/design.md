@@ -407,6 +407,8 @@ The standard library is Siqod source shipped inside `siq`. `core` (methods of `L
 
 Targets: `native` (Windows, Linux, macOS, iOS, Android), `wasm` (browser, WASI), `freestanding` (kernels, microcontrollers; `core` plus optional `alloc`).
 
+`siq build --target freestanding` (x86-64 today) writes a static ELF image that makes no system call: its entry `_start` is a function a boot loader (or a test) calls, returning the status in rax (0, or 101 after a trap) and the address of the console in rdx. `io.print` and traps write to the console, a buffer in the image's data (a length word, then 64 KiB); memory comes from a 256 MiB arena in the data, in the size classes of the Linux allocator. Tasks need nothing more (§7), so `std.task` programs run there; a program that uses files, clocks, the environment, the network or C functions is refused.
+
 ```siqod
 @layout(c)
 struct GdtEntry { limit: U16, base_lo: U16, ... }

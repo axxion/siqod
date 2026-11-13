@@ -702,6 +702,206 @@ fn emit_linux_routines(a: &mut Asm, rt: Runtime, strings: &mut Strings, newline:
     a.ret();
 }
 
+// ------------------------------------------------------------ freestanding
+
+/// Bytes of the console of a freestanding program (after its length word).
+pub const CONSOLE: u32 = 1 << 16;
+/// Bytes of the arena a freestanding program allocates from.
+pub const ARENA: u32 = 256 << 20;
+
+/// Append the bytes of the string object at `ptr` to the console at data offset `console` (its length,
+/// then the bytes; what does not fit is dropped). Keeps rbx, rbp and r12-r15.
+fn console_write(a: &mut Asm, console: u32, ptr: Reg) {
+    a.load(Size::B64, Reg::RCX, Mem::base(ptr, 8));
+    a.lea(Reg::RSI, Mem::base(ptr, 16));
+    a.load(Size::B64, Reg::RDX, Mem::data(console));
+    a.mov_ri(Reg::R8, CONSOLE as i64);
+    a.alu_rr(Alu::Sub, Size::B64, Reg::R8, Reg::RDX);
+    a.alu_rr(Alu::Cmp, Size::B64, Reg::RCX, Reg::R8);
+    a.cmov(Cond::A, Size::B64, Reg::RCX, Reg::R8);
+    a.lea(Reg::RDI, Mem::data(console + 8));
+    a.alu_rr(Alu::Add, Size::B64, Reg::RDI, Reg::RDX);
+    a.alu_rr(Alu::Add, Size::B64, Reg::RDX, Reg::RCX);
+    a.store(Size::B64, Mem::data(console), Reg::RDX);
+    copy_bytes(a, Reg::RDI, Reg::RSI, Reg::RCX);
+}
+
+/// The runtime of the `freestanding` target: no operating system. The entry is a function: whoever
+/// starts the image (a boot loader, a test) calls it and gets the status back in rax, 0 when `main`
+/// returns and 101 after a trap, with the address of the console in rdx. Output goes to a console in the data area (at `console`: its length, then up
+/// to `CONSOLE` bytes), for a debugger, a driver or a test to read; memory comes from an arena in the
+/// data area (at `arena`, `ARENA` bytes, handed out by the allocator of the Linux runtime in 1 MiB
+/// chunks; large blocks are not taken back). Returns the entry label.
+pub fn emit_freestanding(a: &mut Asm, main: Label, rt: Runtime, strings: &mut Strings, opts: RuntimeOptions, console: u32, arena: u32) -> Label {
+    let newline = strings.get(a, "\n");
+    let prefix = strings.get(a, "error: ");
+    let leaked = strings.get(a, "memory leaked: objects are still alive at exit");
+    let oom = strings.get(a, "out of memory");
+    const SAVED: [Reg; 6] = [Reg::RBX, Reg::RBP, Reg::R12, Reg::R13, Reg::R14, Reg::R15];
+    // Entry: keep the caller's registers; the stack pointer after them is where traces stop and
+    // where a trap returns from.
+    a.align(16, 0xCC);
+    let entry = a.new_label();
+    let leave = a.new_label();
+    a.bind(entry);
+    for r in SAVED {
+        a.push(r);
+    }
+    a.store(Size::B64, Mem::data(data::START), Reg::RSP);
+    a.alu_ri(Alu::Sub, Size::B64, Reg::RSP, 8);
+    a.call(main);
+    if opts.check_leaks {
+        let ok = a.new_label();
+        a.load(Size::B64, Reg::RAX, Mem::data(data::LIVE));
+        a.test_rr(Size::B64, Reg::RAX, Reg::RAX);
+        a.jcc(Cond::E, ok);
+        a.lea(Reg::RDI, Mem::Label(leaked));
+        a.mov_ri(Reg::RSI, LEAK_EXIT);
+        a.call(rt.trap_code);
+        a.bind(ok);
+    }
+    a.mov_ri(Reg::RAX, 0);
+    a.bind(leave);
+    a.load(Size::B64, Reg::RSP, Mem::data(data::START));
+    for r in SAVED.iter().rev() {
+        a.pop(*r);
+    }
+    a.lea(Reg::RDX, Mem::data(console));
+    a.ret();
+
+    // print(rdi: Str)
+    a.align(16, 0xCC);
+    a.bind(rt.print);
+    a.push(Reg::RBX);
+    a.mov_rr(Size::B64, Reg::RBX, Reg::RDI);
+    console_write(a, console, Reg::RBX);
+    a.lea(Reg::RBX, Mem::Label(newline));
+    console_write(a, console, Reg::RBX);
+    a.pop(Reg::RBX);
+    a.ret();
+
+    // trap(rdi: Str) / trap_code(rdi: Str, rsi: status): the message and the trace on the console,
+    // then the entry returns the status.
+    a.align(16, 0xCC);
+    a.bind(rt.trap);
+    a.mov_rr(Size::B64, Reg::R12, Reg::RSP);
+    a.mov_ri(Reg::RSI, TRAP_EXIT);
+    let common = a.new_label();
+    a.jmp(common);
+    a.bind(rt.trap_code);
+    a.mov_ri(Reg::R12, 0);
+    a.bind(common);
+    a.alu_ri(Alu::And, Size::B64, Reg::RSP, -16);
+    a.alu_ri(Alu::Sub, Size::B64, Reg::RSP, 128);
+    a.mov_rr(Size::B64, Reg::RBX, Reg::RDI);
+    a.mov_rr(Size::B64, Reg::RBP, Reg::RSI);
+    a.lea(Reg::R10, Mem::Label(prefix));
+    console_write(a, console, Reg::R10);
+    console_write(a, console, Reg::RBX);
+    a.lea(Reg::R10, Mem::Label(newline));
+    console_write(a, console, Reg::R10);
+    emit_trace(a, rt, strings, newline, false, |a, r| console_write(a, console, r));
+    a.mov_rr(Size::B64, Reg::RAX, Reg::RBP);
+    a.jmp(leave);
+
+    // alloc(rdi: size) -> rax: the size classes of the Linux runtime; chunks and large blocks are
+    // carved from the arena (`data::HEAP_BYTES` counts what was taken).
+    a.align(16, 0xCC);
+    a.bind(rt.alloc);
+    let fail = a.new_label();
+    let large = a.new_label();
+    let found = a.new_label();
+    let class_loop = a.new_label();
+    let bump = a.new_label();
+    let have = a.new_label();
+    a.lea(Reg::RAX, Mem::base(Reg::RDI, 16));
+    a.mov_ri(Reg::RCX, 0);
+    a.mov_ri(Reg::RDX, 16);
+    a.bind(class_loop);
+    a.alu_rr(Alu::Cmp, Size::B64, Reg::RDX, Reg::RAX);
+    a.jcc(Cond::Ae, found);
+    a.shift_ri(Shift::Shl, Size::B64, Reg::RDX, 1);
+    a.alu_ri(Alu::Add, Size::B64, Reg::RCX, 1);
+    a.alu_ri(Alu::Cmp, Size::B64, Reg::RCX, data::CLASSES as i32);
+    a.jcc(Cond::B, class_loop);
+    a.jmp(large);
+    a.bind(found);
+    a.lea(Reg::R8, Mem::data(data::FREE_LISTS));
+    a.load(Size::B64, Reg::RAX, Mem::indexed(Reg::R8, Reg::RCX, 8, 0));
+    a.test_rr(Size::B64, Reg::RAX, Reg::RAX);
+    a.jcc(Cond::E, bump);
+    a.load(Size::B64, Reg::R9, Mem::base(Reg::RAX, 8));
+    a.store(Size::B64, Mem::indexed(Reg::R8, Reg::RCX, 8, 0), Reg::R9);
+    a.jmp(have);
+    a.bind(bump);
+    let refill = a.new_label();
+    a.load(Size::B64, Reg::RAX, Mem::data(data::CHUNK_PTR));
+    a.lea(Reg::R10, Mem::indexed(Reg::RAX, Reg::RDX, 1, 0));
+    a.load(Size::B64, Reg::R9, Mem::data(data::CHUNK_END));
+    a.test_rr(Size::B64, Reg::RAX, Reg::RAX);
+    a.jcc(Cond::E, refill);
+    a.alu_rr(Alu::Cmp, Size::B64, Reg::R10, Reg::R9);
+    a.jcc(Cond::A, refill);
+    a.store(Size::B64, Mem::data(data::CHUNK_PTR), Reg::R10);
+    a.jmp(have);
+    a.bind(refill);
+    a.mov_ri(Reg::RSI, CHUNK);
+    carve(a, arena, fail);
+    a.store(Size::B64, Mem::data(data::CHUNK_PTR), Reg::RAX);
+    a.mov_ri(Reg::R9, CHUNK);
+    a.alu_rr(Alu::Add, Size::B64, Reg::R9, Reg::RAX);
+    a.store(Size::B64, Mem::data(data::CHUNK_END), Reg::R9);
+    a.jmp(bump);
+    a.bind(have);
+    a.store(Size::B64, Mem::base(Reg::RAX, 0), Reg::RCX);
+    bump_live(a, 1);
+    a.lea(Reg::RAX, Mem::base(Reg::RAX, 16));
+    a.ret();
+    a.bind(large);
+    a.lea(Reg::RSI, Mem::base(Reg::RAX, 15));
+    a.alu_ri(Alu::And, Size::B64, Reg::RSI, -16);
+    carve(a, arena, fail);
+    a.store_imm(Size::B64, Mem::base(Reg::RAX, 0), LARGE as i32);
+    a.store(Size::B64, Mem::base(Reg::RAX, 8), Reg::RSI);
+    bump_live(a, 1);
+    a.lea(Reg::RAX, Mem::base(Reg::RAX, 16));
+    a.ret();
+    a.bind(fail);
+    a.lea(Reg::RDI, Mem::Label(oom));
+    a.call(rt.trap);
+
+    // free(rdi: block)
+    a.align(16, 0xCC);
+    a.bind(rt.free);
+    let free_large = a.new_label();
+    a.lea(Reg::RAX, Mem::base(Reg::RDI, -16));
+    a.load(Size::B64, Reg::RCX, Mem::base(Reg::RAX, 0));
+    a.alu_ri(Alu::Cmp, Size::B64, Reg::RCX, LARGE as i32);
+    a.jcc(Cond::E, free_large);
+    a.lea(Reg::R8, Mem::data(data::FREE_LISTS));
+    a.load(Size::B64, Reg::R9, Mem::indexed(Reg::R8, Reg::RCX, 8, 0));
+    a.store(Size::B64, Mem::base(Reg::RAX, 8), Reg::R9);
+    a.store(Size::B64, Mem::indexed(Reg::R8, Reg::RCX, 8, 0), Reg::RAX);
+    bump_live(a, -1);
+    a.ret();
+    a.bind(free_large);
+    bump_live(a, -1);
+    a.ret();
+    entry
+}
+
+/// `rax` = the next `rsi` bytes of the arena at data offset `arena`; jumps to `fail` when it is used up.
+fn carve(a: &mut Asm, arena: u32, fail: Label) {
+    a.load(Size::B64, Reg::RAX, Mem::data(data::HEAP_BYTES));
+    a.lea(Reg::R11, Mem::indexed(Reg::RAX, Reg::RSI, 1, 0));
+    a.mov_ri(Reg::R9, ARENA as i64);
+    a.alu_rr(Alu::Cmp, Size::B64, Reg::R11, Reg::R9);
+    a.jcc(Cond::A, fail);
+    a.store(Size::B64, Mem::data(data::HEAP_BYTES), Reg::R11);
+    a.lea(Reg::R9, Mem::data(arena));
+    a.alu_rr(Alu::Add, Size::B64, Reg::RAX, Reg::R9);
+}
+
 // ------------------------------------------------------------ macOS
 
 /// Functions of libSystem the macOS runtime calls. Index = relocation symbol.

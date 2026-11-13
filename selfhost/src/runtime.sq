@@ -1144,7 +1144,7 @@ linux_write_all(mut a,2,RBX)
 a.lea(R10,x64.Mem.MLabel(newline))
 linux_write_all(mut a,2,R10)
 if trace{
-emit_trace(mut a,rt,mut strings,newline,false)
+emit_trace(mut a,rt,mut strings,newline,false,-1)
 }
 a.mov_rr(B64,RDI,RBP)
 a.mov_ri(RAX,SYS_EXIT_GROUP)
@@ -1248,6 +1248,194 @@ a.ret()
 }
 // ------------------------------------------------------------ macOS
 // Functions of libSystem the macOS runtime calls. Index = relocation symbol.
+// ------------------------------------------------------------ freestanding
+/// Bytes of the console of a freestanding program (after its length word).
+pub const CONSOLE=65536
+/// Bytes of the arena a freestanding program allocates from.
+pub const ARENA=268435456
+// Append the bytes of the string object at `ptr` to the console at data offset `console` (its length,
+// then the bytes; what does not fit is dropped). Keeps rbx, rbp and r12-r15.
+fn console_write(mut a:x64.Asm,console:Int,ptr:Int){
+a.load(B64,RCX,x64.mem_base(ptr,8))
+a.lea(RSI,x64.mem_base(ptr,16))
+a.load(B64,RDX,x64.mem_data(console))
+a.mov_ri(R8,CONSOLE)
+a.alu_rr(x64.ALU_SUB,B64,R8,RDX)
+a.alu_rr(x64.ALU_CMP,B64,RCX,R8)
+a.cmov(x64.CC_A,B64,RCX,R8)
+a.lea(RDI,x64.mem_data(console+8))
+a.alu_rr(x64.ALU_ADD,B64,RDI,RDX)
+a.alu_rr(x64.ALU_ADD,B64,RDX,RCX)
+a.store(B64,x64.mem_data(console),RDX)
+copy_bytes(mut a,RDI,RSI,RCX)
+}
+/// The runtime of the `freestanding` target, as `runtime::emit_freestanding`: the entry is a function
+/// returning the status (0, or 101 after a trap) and the console's address; output goes to the
+/// console, memory comes from the arena. Returns the entry label.
+pub fn emit_freestanding(mut a:x64.Asm,main:Int,rt:Runtime,mut strings:Strings,opts:RuntimeOptions,console:Int,arena:Int)->Int{
+let newline=str_label(mut a,mut strings,"\n")
+let prefix=str_label(mut a,mut strings,"error: ")
+let leaked=str_label(mut a,mut strings,"memory leaked: objects are still alive at exit")
+let oom=str_label(mut a,mut strings,"out of memory")
+let saved=[RBX,RBP,R12,R13,R14,R15]
+// Entry: keep the caller's registers; the stack pointer after them is where traces stop and where a
+// trap returns from.
+a.align(16,0xCC)
+let entry=a.new_label()
+let leave=a.new_label()
+a.bind(entry)
+for r in saved{
+a.push(r)
+}
+a.store(B64,x64.mem_data(D_START),RSP)
+a.alu_ri(x64.ALU_SUB,B64,RSP,8)
+a.call(main)
+if opts.check_leaks{
+let okl=a.new_label()
+a.load(B64,RAX,x64.mem_data(D_LIVE))
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_E,okl)
+a.lea(RDI,x64.Mem.MLabel(leaked))
+a.mov_ri(RSI,LEAK_EXIT)
+a.call(rt.trap_code)
+a.bind(okl)
+}
+a.mov_ri(RAX,0)
+a.bind(leave)
+a.load(B64,RSP,x64.mem_data(D_START))
+for r in saved.reversed(){
+a.pop(r)
+}
+a.lea(RDX,x64.mem_data(console))
+a.ret()
+// print(rdi: Str)
+a.align(16,0xCC)
+a.bind(rt.print)
+a.push(RBX)
+a.mov_rr(B64,RBX,RDI)
+console_write(mut a,console,RBX)
+a.lea(RBX,x64.Mem.MLabel(newline))
+console_write(mut a,console,RBX)
+a.pop(RBX)
+a.ret()
+// trap(rdi: Str) / trap_code(rdi: Str, rsi: status): the message and the trace on the console, then the
+// entry returns the status.
+a.align(16,0xCC)
+a.bind(rt.trap)
+a.mov_rr(B64,R12,RSP)
+a.mov_ri(RSI,TRAP_EXIT)
+let common=a.new_label()
+a.jmp(common)
+a.bind(rt.trap_code)
+a.mov_ri(R12,0)
+a.bind(common)
+a.alu_ri(x64.ALU_AND,B64,RSP,-16)
+a.alu_ri(x64.ALU_SUB,B64,RSP,128)
+a.mov_rr(B64,RBX,RDI)
+a.mov_rr(B64,RBP,RSI)
+a.lea(R10,x64.Mem.MLabel(prefix))
+console_write(mut a,console,R10)
+console_write(mut a,console,RBX)
+a.lea(R10,x64.Mem.MLabel(newline))
+console_write(mut a,console,R10)
+emit_trace(mut a,rt,mut strings,newline,false,console)
+a.mov_rr(B64,RAX,RBP)
+a.jmp(leave)
+// alloc(rdi: size) -> rax: the size classes of the Linux runtime; chunks and large blocks are carved
+// from the arena (`D_HEAP_BYTES` counts what was taken).
+a.align(16,0xCC)
+a.bind(rt.alloc)
+let fail=a.new_label()
+let large=a.new_label()
+let found=a.new_label()
+let class_loop=a.new_label()
+let bump=a.new_label()
+let have=a.new_label()
+a.lea(RAX,x64.mem_base(RDI,16))
+a.mov_ri(RCX,0)
+a.mov_ri(RDX,16)
+a.bind(class_loop)
+a.alu_rr(x64.ALU_CMP,B64,RDX,RAX)
+a.jcc(x64.CC_AE,found)
+a.shift_ri(x64.SH_SHL,B64,RDX,1)
+a.alu_ri(x64.ALU_ADD,B64,RCX,1)
+a.alu_ri(x64.ALU_CMP,B64,RCX,D_CLASSES)
+a.jcc(x64.CC_B,class_loop)
+a.jmp(large)
+a.bind(found)
+a.lea(R8,x64.mem_data(D_FREE_LISTS))
+a.load(B64,RAX,x64.mem_indexed(R8,RCX,8,0))
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_E,bump)
+a.load(B64,R9,x64.mem_base(RAX,8))
+a.store(B64,x64.mem_indexed(R8,RCX,8,0),R9)
+a.jmp(have)
+a.bind(bump)
+let refill=a.new_label()
+a.load(B64,RAX,x64.mem_data(D_CHUNK_PTR))
+a.lea(R10,x64.mem_indexed(RAX,RDX,1,0))
+a.load(B64,R9,x64.mem_data(D_CHUNK_END))
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_E,refill)
+a.alu_rr(x64.ALU_CMP,B64,R10,R9)
+a.jcc(x64.CC_A,refill)
+a.store(B64,x64.mem_data(D_CHUNK_PTR),R10)
+a.jmp(have)
+a.bind(refill)
+a.mov_ri(RSI,CHUNK)
+carve(mut a,arena,fail)
+a.store(B64,x64.mem_data(D_CHUNK_PTR),RAX)
+a.mov_ri(R9,CHUNK)
+a.alu_rr(x64.ALU_ADD,B64,R9,RAX)
+a.store(B64,x64.mem_data(D_CHUNK_END),R9)
+a.jmp(bump)
+a.bind(have)
+a.store(B64,x64.mem_base(RAX,0),RCX)
+bump_live(mut a,1)
+a.lea(RAX,x64.mem_base(RAX,16))
+a.ret()
+a.bind(large)
+a.lea(RSI,x64.mem_base(RAX,15))
+a.alu_ri(x64.ALU_AND,B64,RSI,-16)
+carve(mut a,arena,fail)
+a.store_imm(B64,x64.mem_base(RAX,0),LARGE)
+a.store(B64,x64.mem_base(RAX,8),RSI)
+bump_live(mut a,1)
+a.lea(RAX,x64.mem_base(RAX,16))
+a.ret()
+a.bind(fail)
+a.lea(RDI,x64.Mem.MLabel(oom))
+a.call(rt.trap)
+// free(rdi: block)
+a.align(16,0xCC)
+a.bind(rt.free)
+let free_large=a.new_label()
+a.lea(RAX,x64.mem_base(RDI,-16))
+a.load(B64,RCX,x64.mem_base(RAX,0))
+a.alu_ri(x64.ALU_CMP,B64,RCX,LARGE)
+a.jcc(x64.CC_E,free_large)
+a.lea(R8,x64.mem_data(D_FREE_LISTS))
+a.load(B64,R9,x64.mem_indexed(R8,RCX,8,0))
+a.store(B64,x64.mem_base(RAX,8),R9)
+a.store(B64,x64.mem_indexed(R8,RCX,8,0),RAX)
+bump_live(mut a,-1)
+a.ret()
+a.bind(free_large)
+bump_live(mut a,-1)
+a.ret()
+entry
+}
+// `rax` = the next `rsi` bytes of the arena at data offset `arena`; jumps to `fail` when it is used up.
+fn carve(mut a:x64.Asm,arena:Int,fail:Int){
+a.load(B64,RAX,x64.mem_data(D_HEAP_BYTES))
+a.lea(R11,x64.mem_indexed(RAX,RSI,1,0))
+a.mov_ri(R9,ARENA)
+a.alu_rr(x64.ALU_CMP,B64,R11,R9)
+a.jcc(x64.CC_A,fail)
+a.store(B64,x64.mem_data(D_HEAP_BYTES),R11)
+a.lea(R9,x64.mem_data(arena))
+a.alu_rr(x64.ALU_ADD,B64,RAX,R9)
+}
 pub fn macos_imports()->List[Str]{
 ["read","write","open","close","fstat","mmap","munmap","access","mkdir","rmdir","unlink","nanosleep","clock_gettime","_exit","dup","fdopendir","readdir","closedir","__error","sigaltstack","sigaction"]
 }
@@ -1620,9 +1808,12 @@ const STDERR=-12
 const FRAME=56
 // `WriteFile(handle at [rsp+48], str.bytes, str.len, &written, null)` for the string object whose
 // address is in `ptr`.
-// Write the string object in rax on standard error, the way the platform's trap routine does.
-fn trace_write(mut a:x64.Asm,windows:Bool){
-if windows{
+// Write the string object in rax on standard error, the way the platform's trap routine does (to the
+// console at data offset `console` when it is not -1).
+fn trace_write(mut a:x64.Asm,windows:Bool,console:Int){
+if console>=0{
+console_write(mut a,console,RAX)
+}else if windows{
 write_str(mut a,RAX)
 }else{
 linux_write_all(mut a,2,RAX)
@@ -1634,7 +1825,7 @@ linux_write_all(mut a,2,RAX)
 // for in the 16 words above, so traps inside runtime helpers find their caller. Uses rbx and
 // r12-r15, which the output routine keeps; rsp has 128 bytes of frame, its upper half a buffer
 // for the line number.
-fn emit_trace(mut a:x64.Asm,rt:Runtime,mut strings:Strings,newline:Int,windows:Bool){
+fn emit_trace(mut a:x64.Asm,rt:Runtime,mut strings:Strings,newline:Int,windows:Bool,console:Int){
 let inn=str_label(mut a,mut strings,"  in ")
 let at=str_label(mut a,mut strings," at ")
 let colon=str_label(mut a,mut strings,":")
@@ -1681,20 +1872,20 @@ a.load(B32,RAX,x64.mem_base(RBX,0))
 a.test_rr(B64,RAX,RAX)
 a.jcc(x64.CC_E,caller)
 a.lea(RAX,x64.Mem.MLabel(inn))
-trace_write(mut a,windows)
+trace_write(mut a,windows,console)
 a.load(B32,RAX,x64.mem_base(RBX,0))
 a.lea(RAX,x64.mem_indexed(R13,RAX,1,0))
-trace_write(mut a,windows)
+trace_write(mut a,windows,console)
 a.load(B32,RAX,x64.mem_base(R14,8))
 a.test_rr(B64,RAX,RAX)
 a.jcc(x64.CC_E,noline)
 a.lea(RAX,x64.Mem.MLabel(at))
-trace_write(mut a,windows)
+trace_write(mut a,windows,console)
 a.load(B32,RAX,x64.mem_base(R14,8))
 a.lea(RAX,x64.mem_indexed(R13,RAX,1,0))
-trace_write(mut a,windows)
+trace_write(mut a,windows,console)
 a.lea(RAX,x64.Mem.MLabel(colon))
-trace_write(mut a,windows)
+trace_write(mut a,windows,console)
 // The line in decimal, as a string object built below the end of the buffer.
 a.load(B32,RAX,x64.mem_base(R14,12))
 a.lea(RCX,x64.mem_base(RSP,120))
@@ -1712,10 +1903,10 @@ a.alu_rr(x64.ALU_SUB,B64,RAX,RCX)
 a.store(B64,x64.mem_base(RCX,-8),RAX)
 a.store_imm(B64,x64.mem_base(RCX,-16),-1)
 a.lea(RAX,x64.mem_base(RCX,-16))
-trace_write(mut a,windows)
+trace_write(mut a,windows,console)
 a.bind(noline)
 a.lea(RAX,x64.Mem.MLabel(newline))
-trace_write(mut a,windows)
+trace_write(mut a,windows,console)
 // The caller: above the stack arguments of the call and the function's frame.
 a.bind(caller)
 a.load(B32,RAX,x64.mem_base(R14,16))
@@ -1864,7 +2055,7 @@ write_str(mut a,RAX)
 write_str(mut a,RDI)
 a.lea(RAX,x64.Mem.MLabel(newline))
 write_str(mut a,RAX)
-emit_trace(mut a,rt,mut strings,newline,true)
+emit_trace(mut a,rt,mut strings,newline,true,-1)
 a.mov_rr(B64,RCX,RSI)
 a.call_m(x64.Mem.MSym(EXIT_PROCESS))
 a.int3()

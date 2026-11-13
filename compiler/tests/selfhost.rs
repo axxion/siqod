@@ -2019,3 +2019,28 @@ fn suspension_analysis_and_state_machines_match() {
     }
     let _ = std::fs::remove_dir_all(&scratch);
 }
+
+/// Freestanding images (4.1d) of the task programs are the Rust compiler's, byte for byte.
+#[test]
+fn freestanding_images_match() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let exe = build();
+    let scratch = std::env::temp_dir().join(format!("siqod-free-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let mut files = vec![];
+    for dir in ["compiler/tests/cli/run", "compiler/tests/lib"] {
+        sources(&root.join(dir), &mut files);
+    }
+    files.retain(|p| p.file_name().unwrap().to_string_lossy().starts_with("task_"));
+    assert!(files.len() >= 10, "{} task programs", files.len());
+    for path in &files {
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        let (want, got) = (scratch.join("want.bin"), scratch.join("got.bin"));
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_siq")).arg("build").arg(path).args(["--target", "freestanding", "-o"]).arg(&want).output().unwrap();
+        assert!(out.status.success(), "{name}: {}", String::from_utf8_lossy(&out.stderr));
+        let out = std::process::Command::new(&exe).arg("build").arg(path).arg("--std").arg(root.join("compiler/std")).args(["--target", "freestanding", "-o"]).arg(&got).output().unwrap();
+        assert!(out.status.success(), "{name}: {}", String::from_utf8_lossy(&out.stdout));
+        assert!(std::fs::read(&want).unwrap() == std::fs::read(&got).unwrap(), "{name}: the images differ");
+    }
+    let _ = std::fs::remove_dir_all(&scratch);
+}

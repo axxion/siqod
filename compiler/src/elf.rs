@@ -76,6 +76,14 @@ pub fn build_elf(prog: &crate::sir::Program, cx: &mut crate::tyctx::TyCtx, opts:
     }
 }
 
+/// Compile a program into a `freestanding` image: a static ELF executable without system calls whose
+/// entry (`_start`, a function) returns the status in rax and the address of the console in rdx.
+pub fn build_freestanding(prog: &crate::sir::Program, cx: &mut crate::tyctx::TyCtx, opts: crate::runtime::RuntimeOptions) -> Result<Vec<u8>, Vec<String>> {
+    let native = crate::codegen::compile(prog, cx, crate::codegen::Target::Freestanding, opts)?;
+    let entry = native.asm.label_pos(native.entry.expect("freestanding target has an entry")).unwrap();
+    link(&native.asm.code, entry, &native.asm.relocs, native.data_size).map_err(|e| vec![e])
+}
+
 /// The dynamic loader of x86-64 Linux.
 pub const INTERPRETER: &str = "/lib64/ld-linux-x86-64.so.2";
 

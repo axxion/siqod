@@ -334,7 +334,7 @@ fn build(args: &[String]) -> ExitCode {
         Some(t) => match Target::parse(t) {
             Some(t) => t,
             None => {
-                eprintln!("error: unknown target `{t}`; expected `windows`, `linux` or `macos`");
+                eprintln!("error: unknown target `{t}`; expected `windows`, `linux`, `macos` or `freestanding`");
                 return ExitCode::from(2);
             }
         },

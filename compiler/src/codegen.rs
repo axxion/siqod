@@ -69,6 +69,14 @@ pub struct Native {
     pub funcs_end: usize,
 }
 
+/// The data area of a `freestanding` program after `base` bytes: the console (its length, then
+/// `runtime::CONSOLE` bytes), then the arena on a page. Returns (console, arena, data size).
+pub fn freestanding_layout(base: u32) -> (u32, u32, u32) {
+    let console = base.div_ceil(64) * 64;
+    let arena = (console + 8 + crate::runtime::CONSOLE).div_ceil(4096) * 4096;
+    (console, arena, arena + crate::runtime::ARENA)
+}
+
 /// What the generated code runs on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
@@ -81,6 +89,9 @@ pub enum Target {
     /// macOS AArch64 executable: the Linux runtime translated to AArch64,
     /// its system calls made through libSystem (`runtime::emit_macos`).
     MacOS,
+    /// x86-64 without an operating system: an ELF image whose entry is a function returning a
+    /// status, output in a console buffer, memory from a static arena (`runtime::emit_freestanding`).
+    Freestanding,
 }
 
 impl Target {
@@ -101,6 +112,7 @@ impl Target {
             "windows" => Some(Target::Windows),
             "linux" => Some(Target::Linux),
             "macos" | "macos-arm64" => Some(Target::MacOS),
+            "freestanding" => Some(Target::Freestanding),
             _ => None,
         }
     }
@@ -112,6 +124,7 @@ pub fn executable(prog: &Program, cx: &mut TyCtx, target: Target, opts: crate::r
         Target::Windows => crate::pe::build_exe(prog, cx, opts),
         Target::Linux => crate::elf::build_elf(prog, cx, opts),
         Target::MacOS => crate::macho::build_macho(prog, cx, opts),
+        Target::Freestanding => crate::elf::build_freestanding(prog, cx, opts),
         Target::Jit => Err(vec!["the in-process target makes no executable".into()]),
     }
 }
@@ -180,7 +193,7 @@ pub fn compile(prog: &Program, cx: &mut TyCtx, target: Target, opts: crate::runt
     }
     let rt = match target {
         Target::Jit => None,
-        Target::Windows | Target::Linux | Target::MacOS => {
+        Target::Windows | Target::Linux | Target::MacOS | Target::Freestanding => {
             Some(Runtime { print: asm.new_label(), trap: asm.new_label(), trap_code: asm.new_label(), alloc: asm.new_label(), free: asm.new_label(), trace: asm.new_label(), code: asm.new_label() })
         }
     };
@@ -224,6 +237,10 @@ pub fn compile(prog: &Program, cx: &mut TyCtx, target: Target, opts: crate::runt
         return Err(errs);
     }
     let funcs_end = asm.pos();
+    // Without an operating system there are no files, clocks, processes, sockets or C library.
+    if target == Target::Freestanding && (heap.uses_sys || heap.uses_net || !heap.imports.is_empty()) {
+        return Err(vec!["a `freestanding` program has no operating system: only `core`, `task` and `io.print` (to the console) are there".into()]);
+    }
     if let Some(rt) = rt {
         heap.emit(&mut asm, prog, cx, rt, &labels, &mut strings).map_err(|e| vec![e])?;
         let oob = strings.get(&mut asm, "index out of bounds");
@@ -232,7 +249,7 @@ pub fn compile(prog: &Program, cx: &mut TyCtx, target: Target, opts: crate::runt
             match target {
                 Target::Windows => crate::sys::emit_windows(&mut asm, rt, heap.sys, &mut strings),
                 Target::Linux | Target::MacOS => crate::sys::emit_linux(&mut asm, rt, heap.sys, &mut strings),
-                Target::Jit => {}
+                Target::Jit | Target::Freestanding => {}
             }
         }
         if heap.uses_net {
@@ -240,14 +257,22 @@ pub fn compile(prog: &Program, cx: &mut TyCtx, target: Target, opts: crate::runt
                 Target::Windows => crate::net::emit_windows(&mut asm, rt, heap.sys, heap.net, &mut strings, &mut heap.imports),
                 Target::Linux => crate::net::emit_linux(&mut asm, rt, heap.sys, heap.net, &mut strings),
                 Target::MacOS => crate::net::emit_macos(&mut asm, rt, heap.sys, heap.net, &mut strings, &mut heap.imports),
-                Target::Jit => {}
+                Target::Jit | Target::Freestanding => {}
             }
         }
     }
+    let base_data = match rt {
+        Some(_) if heap.memo_bytes > 0 => memo_base() + heap.memo_bytes,
+        Some(_) if heap.uses_tasks => TASK_WORD + 8,
+        Some(_) => crate::runtime::data::SIZE,
+        None => 0,
+    };
+    let (console, arena, free_size) = freestanding_layout(base_data);
     let entry = match (target, rt) {
         (Target::Windows, Some(rt)) => Some(crate::runtime::emit_windows(&mut asm, labels[&prog.main.unwrap()], rt, &mut strings, opts)),
         (Target::Linux, Some(rt)) => Some(crate::runtime::emit_linux(&mut asm, labels[&prog.main.unwrap()], rt, &mut strings, opts)),
         (Target::MacOS, Some(rt)) => Some(crate::runtime::emit_macos(&mut asm, labels[&prog.main.unwrap()], rt, &mut strings, opts)),
+        (Target::Freestanding, Some(rt)) => Some(crate::runtime::emit_freestanding(&mut asm, labels[&prog.main.unwrap()], rt, &mut strings, opts, console, arena)),
         _ => None,
     };
     if let Some(rt) = rt {
@@ -255,12 +280,7 @@ pub fn compile(prog: &Program, cx: &mut TyCtx, target: Target, opts: crate::runt
     }
     strings.emit(&mut asm);
     asm.finish().map_err(|e| vec![e])?;
-    let data_size = match rt {
-        Some(_) if heap.memo_bytes > 0 => memo_base() + heap.memo_bytes,
-        Some(_) if heap.uses_tasks => TASK_WORD + 8,
-        Some(_) => crate::runtime::data::SIZE,
-        None => 0,
-    };
+    let data_size = if target == Target::Freestanding { free_size } else { base_data };
     Ok(Native { asm, funcs: labels, traps, entry, data_size, imports: heap.imports, funcs_end })
 }
 
