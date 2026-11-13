@@ -1680,20 +1680,9 @@ impl<'a> FnGen<'a> {
         }
         let (m, s) = magic(d as u64);
         self.into(Reg::RCX, x);
-        self.a.mov_ri(Reg::RAX, m);
-        self.a.imul_high(Reg::RCX);
-        if m < 0 {
-            self.a.alu_rr(Alu::Add, Size::B64, Reg::RDX, Reg::RCX);
-        }
-        if s > 0 {
-            self.a.shift_ri(Shift::Sar, Size::B64, Reg::RDX, s as u8);
-        }
-        self.a.mov_rr(Size::B64, Reg::RAX, Reg::RDX);
-        self.a.shift_ri(Shift::Shr, Size::B64, Reg::RAX, 63);
-        self.a.alu_rr(Alu::Add, Size::B64, Reg::RDX, Reg::RAX);
+        self.a.magic_quotient(m, s);
         if rem {
-            self.a.mul_rri(Size::B64, Reg::RAX, Reg::RDX, d as i32);
-            self.a.alu_rr(Alu::Sub, Size::B64, Reg::RCX, Reg::RAX);
+            self.a.sub_product(Reg::RCX, Reg::RDX, d as i32);
             self.store(v, Reg::RCX);
         } else {
             if negate {
@@ -2684,6 +2673,7 @@ impl<'a> FnGen<'a> {
         let slot = Mem::Sym(import_base(self.heap.target) + index as u32);
         match self.heap.target {
             Target::Windows => self.call_win64(slot, args),
+            Target::MacOS => self.call_darwin(slot, args),
             _ => self.call_sysv(slot, args),
         }
         self.foreign_result(v);
@@ -2731,6 +2721,77 @@ impl<'a> FnGen<'a> {
         let frame = self.push_stack_args(0, &stack);
         self.parallel_move(moves);
         self.a.mov_ri(Reg::RAX, nf as i64);
+        self.a.call_m(slot);
+        if frame > 0 {
+            self.a.alu_ri(Alu::Add, Size::B64, Reg::RSP, frame);
+        }
+    }
+
+    /// AAPCS64 as Darwin has it: eight integer registers (x0-x7, which the translation calls rdi,
+    /// rsi, rdx, rcx, r8, r9, r10 and r11) and eight float registers, then the stack, where each
+    /// integer takes its own size at its own alignment. r11 is the scratch register of the moves,
+    /// so the eighth integer argument waits on the stack until they are done.
+    fn call_darwin(&mut self, slot: Mem, args: &[Value]) {
+        let (mut ni, mut nf) = (0, 0);
+        let (mut moves, mut stack, mut eighth) = (vec![], vec![], None);
+        for a in args {
+            let fl = self.class(*a) == Class::Float;
+            if fl && nf < 8 {
+                nf += 1;
+                moves.push((Loc::Xmm(Xmm(nf as u8 - 1)), self.loc[a.0 as usize], true));
+            } else if !fl && ni < 7 {
+                let r = if ni < 6 { INT_ARGS[ni] } else { Reg::R10 };
+                moves.push((Loc::Reg(r), self.loc[a.0 as usize], false));
+                ni += 1;
+            } else if !fl && ni == 7 {
+                eighth = Some(*a);
+                ni += 1;
+            } else {
+                stack.push(*a);
+            }
+        }
+        let mut places = vec![];
+        let mut off = 0;
+        for a in &stack {
+            let size = match self.cx.get(self.f.ty(*a)) {
+                Ty::Int(it) => it.bits() as i32 / 8,
+                Ty::Bool => 1,
+                Ty::Char => 4,
+                _ => 8,
+            };
+            off = (off + size - 1) & -size;
+            places.push((off, size));
+            off += size;
+        }
+        let temp = (off + 7) & !7;
+        let frame = (temp + if eighth.is_some() { 8 } else { 0 } + 15) & !15;
+        if frame > 0 {
+            self.a.alu_ri(Alu::Sub, Size::B64, Reg::RSP, frame);
+        }
+        for (a, &(at, size)) in stack.iter().zip(&places) {
+            let m = Mem::base(Reg::RSP, at);
+            if self.class(*a) == Class::Float {
+                self.fload(FSCRATCH, *a);
+                self.a.movsd_store(m, FSCRATCH);
+            } else {
+                self.load(SCRATCH, *a);
+                let size = match size {
+                    1 => Size::B8,
+                    2 => Size::B16,
+                    4 => Size::B32,
+                    _ => Size::B64,
+                };
+                self.a.store(size, m, SCRATCH);
+            }
+        }
+        if let Some(a) = eighth {
+            self.load(SCRATCH, a);
+            self.a.store(Size::B64, Mem::base(Reg::RSP, temp), SCRATCH);
+        }
+        self.parallel_move(moves);
+        if eighth.is_some() {
+            self.a.load(Size::B64, Reg::R11, Mem::base(Reg::RSP, temp));
+        }
         self.a.call_m(slot);
         if frame > 0 {
             self.a.alu_ri(Alu::Add, Size::B64, Reg::RSP, frame);

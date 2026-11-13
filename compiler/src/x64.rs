@@ -240,6 +240,9 @@ pub struct Asm {
     sp_off: i32,
     /// AArch64: the last instruction, when the next one may merge into it.
     last: Last,
+    /// AArch64: x9 holds `[base + disp]` of this size (log2 of bytes) after a `cmp` of memory,
+    /// until another instruction than a conditional branch follows.
+    t2_mem: Option<(u8, i32, u32)>,
 }
 
 /// An AArch64 instruction the next one may merge into (always the last word of the code).
@@ -253,6 +256,8 @@ enum Last {
     Pop(u32, i32),
     /// `mov d, s` (64-bit).
     Mov(u32, u32),
+    /// The two words of `setcc` into `r` with the AArch64 condition.
+    Setcc(u32, u32),
 }
 
 impl Asm {
@@ -659,6 +664,47 @@ impl Asm {
         self.imul_rr(size, dst, src);
     }
 
+    /// rdx = the quotient of rcx by the divisor whose magic number and shift are `m` and `s`
+    /// (Hacker's Delight 10-4: the high half of rcx * m, plus rcx when m is negative, shifted
+    /// right, plus one when negative). Clobbers rax and the flags.
+    pub fn magic_quotient(&mut self, m: i64, s: u32) {
+        if self.arm {
+            let (rax, rcx, rdx) = (a64::GPR[0], a64::GPR[1], a64::GPR[2]);
+            self.arm_mov_imm(rax, m);
+            self.word(a64::mulh(true, rdx, rax, rcx));
+            if m < 0 {
+                self.word(a64::addsub_rr(true, 0, false, rdx, rdx, rcx, 0, 0));
+            }
+            if s > 0 {
+                self.word(a64::bfm(true, 0, rdx, rdx, s, 63));
+            }
+            // add rdx, rdx, rdx, lsr #63
+            return self.word(a64::addsub_rr(true, 0, false, rdx, rdx, rdx, 1, 63));
+        }
+        self.mov_ri(Reg::RAX, m);
+        self.imul_high(Reg::RCX);
+        if m < 0 {
+            self.alu_rr(Alu::Add, Size::B64, Reg::RDX, Reg::RCX);
+        }
+        if s > 0 {
+            self.shift_ri(Shift::Sar, Size::B64, Reg::RDX, s as u8);
+        }
+        self.mov_rr(Size::B64, Reg::RAX, Reg::RDX);
+        self.shift_ri(Shift::Shr, Size::B64, Reg::RAX, 63);
+        self.alu_rr(Alu::Add, Size::B64, Reg::RDX, Reg::RAX);
+    }
+
+    /// `dst -= src * v`; clobbers rax and the flags.
+    pub fn sub_product(&mut self, dst: Reg, src: Reg, v: i32) {
+        if self.arm {
+            self.arm_mov_imm(a64::T3, v as i64);
+            let (d, s) = (a64::GPR[dst.0 as usize], a64::GPR[src.0 as usize]);
+            return self.word(a64::madd(true, true, d, s, a64::T3, d));
+        }
+        self.mul_rri(Size::B64, Reg::RAX, src, v);
+        self.alu_rr(Alu::Sub, Size::B64, dst, Reg::RAX);
+    }
+
     /// rdx = the high half of the signed product of rax and `r`; rax and the flags are not
     /// kept.
     pub fn imul_high(&mut self, r: Reg) {
@@ -1039,6 +1085,7 @@ impl Asm {
     pub fn word(&mut self, w: u32) {
         self.bytes(&w.to_le_bytes());
         self.last = Last::None;
+        self.t2_mem = None;
     }
 
     /// `x28 = sp`: the start of code called from C (the entry point, signal handlers).
@@ -1131,7 +1178,9 @@ impl Asm {
             let w = u32::from_le_bytes(self.code[at..at + 4].try_into().unwrap());
             if let Ok(i) = self.arm_fixups.binary_search_by_key(&at, |f| f.0) {
                 let (_, l, kind) = self.arm_fixups[i];
-                if kind != FIX_B19 {
+                // The copy must reach the branch's target too (a bound one is behind the test).
+                let copy = self.code.len() + 4 * k;
+                if kind != FIX_B19 || self.labels[l.0 as usize].is_some_and(|t| copy - t >= 1 << 19) {
                     return false;
                 }
                 for j in 0..k {
@@ -1324,6 +1373,16 @@ impl Asm {
 
     fn arm_extend(&mut self, signed: bool, size: Size, dst: Reg, src: Reg) {
         let (d, s) = (a64::GPR[dst.0 as usize], a64::GPR[src.0 as usize]);
+        // `setcc r; movzx r, r8` is `cset r`.
+        if let Last::Setcc(r, cond) = self.last
+            && r == d
+            && d == s
+            && size == Size::B8
+            && !signed
+        {
+            self.code.truncate(self.code.len() - 8);
+            return self.word(a64::csel(true, true, d, a64::ZR, a64::ZR, cond ^ 1));
+        }
         match (size, signed) {
             (Size::B64, _) => self.word(a64::logic_rr(true, 1, false, d, a64::ZR, s, 0, 0)),
             (Size::B32, false) => self.word(a64::logic_rr(false, 1, false, d, a64::ZR, s, 0, 0)),
@@ -1461,10 +1520,19 @@ impl Asm {
     }
 
     fn arm_alu_mem(&mut self, op: Alu, size: Size, m: Mem, v: i32) {
-        self.arm_ldst(size, false, 1, a64::T2, m);
+        // `cmp [m], v; jcc; sub [m], w` (a reference count) loads `[m]` once.
+        let key = match m {
+            Mem::Base { base, index: None, disp } if base != Reg::RSP => Some((base.0, disp, size_log(size))),
+            _ => None,
+        };
+        if key.is_none() || self.t2_mem != key {
+            self.arm_ldst(size, false, 1, a64::T2, m);
+        }
         self.arm_alu(op, size, a64::T2, Src::Imm(v as i64));
         if op != Alu::Cmp {
             self.arm_ldst(size, false, 0, a64::T2, m);
+        } else {
+            self.t2_mem = key;
         }
     }
 
@@ -1596,6 +1664,7 @@ impl Asm {
         let cond = self.arm_cond(c);
         self.word(a64::csel(false, true, a64::T0, a64::ZR, a64::ZR, cond ^ 1));
         self.word(a64::bfm(true, 1, a64::GPR[r.0 as usize], a64::T0, 0, 7));
+        self.last = Last::Setcc(a64::GPR[r.0 as usize], cond);
     }
 
     fn arm_cmov(&mut self, c: Cond, size: Size, dst: Reg, src: Reg) {
@@ -1607,7 +1676,9 @@ impl Asm {
     fn arm_jcc(&mut self, c: Cond, l: Label) {
         let cond = self.arm_cond(c);
         self.arm_sync();
+        let t2 = self.t2_mem;
         self.arm_fixup(l, FIX_B19, a64::bcond(cond, 0));
+        self.t2_mem = t2;
     }
 
     /// Push the return address on the emulated stack: `adr x16, after; str x16, [x28, #-8]!`

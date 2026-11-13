@@ -164,17 +164,22 @@ arm_error:Str
 sp_off:Int
 // AArch64: the last instruction, when the next one may merge into it (always the last word of the
 // code): `LAST_PUSH` (`stur r, [x28, #off]` of a push), `LAST_POP` (`ldur r, [x28, #off]` of a pop)
-// or `LAST_MOV` (`mov d, s`, 64-bit) with its two operands, or `LAST_NONE`.
+// or `LAST_MOV` (`mov d, s`, 64-bit) with its two operands, `LAST_SETCC` (the two words of `setcc` into
+// a register, with the AArch64 condition), or `LAST_NONE`.
 last:Int
 last_a:Int
 last_b:Int
+// AArch64: x9 holds `[base + disp]` of this size (log2 of bytes) after a `cmp` of memory, until another
+// instruction than a conditional branch follows: (base, disp, size), or base -1.
+t2_mem:(Int,Int,Int)
 }
 const LAST_NONE=0
 const LAST_PUSH=1
 const LAST_POP=2
 const LAST_MOV=3
+const LAST_SETCC=4
 pub fn new_asm()->Asm{
-Asm{code:[],labels:[],fixups:[],relocs:[],arm:false,arm_fixups:[],flags:FL_SUB,shim:-1,arm_error:"",sp_off:0,last:LAST_NONE,last_a:0,last_b:0}
+Asm{code:[],labels:[],fixups:[],relocs:[],arm:false,arm_fixups:[],flags:FL_SUB,shim:-1,arm_error:"",sp_off:0,last:LAST_NONE,last_a:0,last_b:0,t2_mem:(-1,0,0)}
 }
 fn low(r:Int)->Int{
 r&7
@@ -642,6 +647,49 @@ return
 }
 self.imul_rr(size,dst,src)
 }
+// rdx = the quotient of rcx by the divisor whose magic number and shift are `m` and `s` (Hacker's Delight
+// 10-4: the high half of rcx * m, plus rcx when m is negative, shifted right, plus one when negative).
+// Clobbers rax and the flags.
+pub fn magic_quotient(mut self,m:Int,s:Int){
+if self.arm{
+let rax=a64.gpr(RAX)
+let rcx=a64.gpr(RCX)
+let rdx=a64.gpr(RDX)
+self.arm_mov_imm(rax,m)
+self.word(a64.mulh(true,rdx,rax,rcx))
+if m<0{
+self.word(a64.addsub_rr(true,0,false,rdx,rdx,rcx,0,0))
+}
+if s>0{
+self.word(a64.bfm(true,0,rdx,rdx,s,63))
+}
+// add rdx, rdx, rdx, lsr #63
+self.word(a64.addsub_rr(true,0,false,rdx,rdx,rdx,1,63))
+return
+}
+self.mov_ri(RAX,m)
+self.imul_high(RCX)
+if m<0{
+self.alu_rr(ALU_ADD,Size.B64,RDX,RCX)
+}
+if s>0{
+self.shift_ri(SH_SAR,Size.B64,RDX,s)
+}
+self.mov_rr(Size.B64,RAX,RDX)
+self.shift_ri(SH_SHR,Size.B64,RAX,63)
+self.alu_rr(ALU_ADD,Size.B64,RDX,RAX)
+}
+// `dst -= src * v`; clobbers rax and the flags.
+pub fn sub_product(mut self,dst:Int,src:Int,v:Int){
+if self.arm{
+self.arm_mov_imm(a64.T3,v)
+let d=a64.gpr(dst)
+self.word(a64.madd(true,true,d,a64.gpr(src),a64.T3,d))
+return
+}
+self.mul_rri(Size.B64,RAX,src,v)
+self.alu_rr(ALU_SUB,Size.B64,dst,RAX)
+}
 // rdx = the high half of the signed product of rax and `r`; rax and the flags are not kept.
 pub fn imul_high(mut self,r:Int){
 if self.arm{
@@ -1020,6 +1068,7 @@ self.byte(w>>8)
 self.byte(w>>16)
 self.byte(w>>24)
 self.last=LAST_NONE
+self.t2_mem=(-1,0,0)
 }
 // Remove the last word of the code.
 fn drop_word(mut self){
@@ -1140,7 +1189,10 @@ let w=self.word_at(at)
 let i=self.arm_fixup_at(at)
 if i>=0{
 let f=self.arm_fixups[i]
-if f.2!=FIX_B19{
+// The copy must reach the branch's target too (a bound one is behind the test).
+let copy=self.code.len()+4*k
+let t=self.labels[f.1]
+if f.2!=FIX_B19 or(t>=0 and copy-t>=1<<19){
 return false
 }
 for j in 0..k{
@@ -1398,6 +1450,14 @@ self.last_b=s
 fn arm_extend(mut self,signed:Bool,size:Size,dst:Int,src:Int){
 let d=a64.gpr(dst)
 let s=a64.gpr(src)
+// `setcc r; movzx r, r8` is `cset r`.
+if self.last==LAST_SETCC and self.last_a==d and d==s and size==Size.B8 and not signed{
+let cond=self.last_b
+self.drop_word()
+self.drop_word()
+self.word(a64.csel(true,true,d,a64.ZR,a64.ZR,cond^1))
+return
+}
 if size==Size.B64{
 self.word(a64.logic_rr(true,1,false,d,a64.ZR,s,0,0))
 }else if size==Size.B32 and not signed{
@@ -1546,10 +1606,24 @@ self.word(a64.adc(w,if op==ALU_SBB{1}else{0},true,d,d,r))
 }
 }
 fn arm_alu_mem(mut self,op:Int,size:Size,m:Mem,v:Int){
+// `cmp [m], v; jcc; sub [m], w` (a reference count) loads `[m]` once.
+var key=(-1,0,0)
+match m{
+MBase(base,index,disp)=>{
+if index.is_none()and base!=RSP{
+key=(base,disp,size_log(size))
+}
+}
+_=>{}
+}
+if key.0<0 or self.t2_mem!=key{
 self.arm_ldst(size,false,1,a64.T2,m)
+}
 self.arm_alu(op,size,a64.T2,Src.SImm(v))
 if op!=ALU_CMP{
 self.arm_ldst(size,false,0,a64.T2,m)
+}else{
+self.t2_mem=key
 }
 }
 fn arm_alu_rm(mut self,op:Int,size:Size,dst:Int,m:Mem){
@@ -1667,6 +1741,9 @@ fn arm_setcc(mut self,c:Int,r:Int){
 let cond=self.arm_cond(c)
 self.word(a64.csel(false,true,a64.T0,a64.ZR,a64.ZR,cond^1))
 self.word(a64.bfm(true,1,a64.gpr(r),a64.T0,0,7))
+self.last=LAST_SETCC
+self.last_a=a64.gpr(r)
+self.last_b=cond
 }
 fn arm_cmov(mut self,c:Int,size:Size,dst:Int,src:Int){
 let d=a64.gpr(dst)
@@ -1676,7 +1753,9 @@ self.word(a64.csel(wide(size),false,d,a64.gpr(src),d,cond))
 fn arm_jcc(mut self,c:Int,l:Int){
 let cond=self.arm_cond(c)
 self.arm_sync()
+let t2=self.t2_mem
 self.arm_fixup(l,FIX_B19,a64.bcond(cond,0))
+self.t2_mem=t2
 }
 // Push the return address on the emulated stack: `adr x16, after; str x16, [x28, #-8]!` (the pending
 // offset of the stack pointer joins the write-back), followed by the `bl`/`blr`, which also feeds the
