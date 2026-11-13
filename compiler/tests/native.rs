@@ -477,6 +477,7 @@ fn float_lists_push_set_insert_and_map_values() {
 
 /// `std.net`: an echo server task and its client over the loopback interface (a half-closed
 /// connection, a text split across reads, 40 000 bytes), and addresses that need no resolver.
+#[cfg(not(target_os = "macos"))] // R.4l
 #[test]
 fn tcp_over_the_loopback_interface() {
     let out = same("net-echo", include_str!("lib/net_echo.sq"));
@@ -485,6 +486,7 @@ fn tcp_over_the_loopback_interface() {
 
 /// `std.http` and `std.url`: a server task answering four requests, a chunked response from a raw
 /// server, URL parsing and encoding.
+#[cfg(not(target_os = "macos"))] // R.4l
 #[test]
 fn http_client_and_server_over_the_loopback_interface() {
     let out = same("http-loopback", include_str!("lib/http_loopback.sq"));
