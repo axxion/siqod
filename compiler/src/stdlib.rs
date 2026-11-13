@@ -20,6 +20,13 @@ pub const MODULES: &[(&str, &str)] = &[
     ("net", include_str!("../std/net.sq")),
     ("url", include_str!("../std/url.sq")),
     ("http", include_str!("../std/http.sq")),
+    ("base64", include_str!("../std/base64.sq")),
+    ("hash", include_str!("../std/hash.sq")),
+    ("csv", include_str!("../std/csv.sq")),
+    ("regex", include_str!("../std/regex.sq")),
+    ("date", include_str!("../std/date.sq")),
+    ("cli", include_str!("../std/cli.sq")),
+    ("log", include_str!("../std/log.sq")),
     ("prelude", include_str!("../std/prelude.sq")),
 ];
 
@@ -109,7 +116,7 @@ fn wanted(module: &Module, text: &str) -> Vec<&'static str> {
 }
 
 /// Library modules written on top of other library modules.
-const DEPS: &[(&str, &[&str])] = &[("http", &["net", "url"]), ("date", &["time"]), ("log", &["io", "time", "date"])];
+const DEPS: &[(&str, &[&str])] = &[("http", &["net", "url"]), ("date", &["time"]), ("log", &["io", "env", "time", "date"])];
 
 /// Append the standard modules `module` needs. The returned source file holds
 /// the user text followed by the library text, so spans never collide; every
