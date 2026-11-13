@@ -44,7 +44,7 @@ fn reference_solutions_pass_every_case() {
 
 /// The same references compiled to native executables (with leak checks)
 /// give the same output on every case.
-#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
 #[test]
 fn reference_solutions_run_natively() {
     let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../bench/gen");
@@ -58,10 +58,7 @@ fn reference_solutions_run_natively() {
         let mut diags = vec![];
         let (prog, mut cx) = driver::build(&file, &mut diags, Options::default()).unwrap();
         let opts = siqod::runtime::RuntimeOptions { check_leaks: true };
-        #[cfg(windows)]
-        let bytes = siqod::pe::build_exe(&prog, &mut cx, opts);
-        #[cfg(target_os = "linux")]
-        let bytes = siqod::elf::build_elf(&prog, &mut cx, opts);
+        let bytes = siqod::codegen::executable(&prog, &mut cx, siqod::codegen::Target::host(), opts);
         let bytes = bytes.unwrap_or_else(|e| panic!("{task}: {}", e.join("\n")));
         let exe = dir.join(format!("{task}.exe"));
         std::fs::write(&exe, bytes).unwrap();

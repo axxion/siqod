@@ -1,5 +1,5 @@
 //! Native executables: build with `siq`'s own backend and linker, run them.
-#![cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#![cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
 
 use std::process::Command;
 
@@ -11,10 +11,7 @@ fn exe(name: &str, src: &str) -> std::path::PathBuf {
     let file = SourceFile::new(format!("{name}.sq"), src);
     let mut diags = vec![];
     let (prog, mut cx) = driver::build(&file, &mut diags, Options::default()).unwrap_or_else(|| panic!("{}", siqod::diag::render_human(&diags, &file)));
-    #[cfg(windows)]
-    let bytes = siqod::pe::build_exe(&prog, &mut cx, siqod::runtime::RuntimeOptions { check_leaks: true });
-    #[cfg(target_os = "linux")]
-    let bytes = siqod::elf::build_elf(&prog, &mut cx, siqod::runtime::RuntimeOptions { check_leaks: true });
+    let bytes = siqod::codegen::executable(&prog, &mut cx, siqod::codegen::Target::host(), siqod::runtime::RuntimeOptions { check_leaks: true });
     let bytes = bytes.unwrap_or_else(|e| panic!("{}", e.join("\n")));
     let dir = std::env::temp_dir().join("siqod-native-tests");
     std::fs::create_dir_all(&dir).unwrap();
@@ -292,6 +289,8 @@ fn sqlite_example() {
     let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../examples/sqlite.sq")).unwrap();
     #[cfg(target_os = "linux")]
     let src = src.replace("@link(\"winsqlite3\")", "@link(\"libsqlite3.so.0\")");
+    #[cfg(target_os = "macos")]
+    let src = src.replace("@link(\"winsqlite3\")", "@link(\"sqlite3\")");
     let path = exe("sqlite", Box::leak(src.into_boxed_str()));
     let out = Command::new(&path).output().unwrap();
     let _ = std::fs::remove_file(&path);

@@ -2,7 +2,7 @@
 //! source file of the repository, and on mutated copies of them (broken programs), the Siqod
 //! lexer must print exactly what the Rust lexer does.
 
-#![cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#![cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
 
 use std::path::{Path, PathBuf};
 
@@ -1177,12 +1177,12 @@ fn the_tests_of_the_siqod_compiler_pass() {
 
 /// The result of `siq build` for a single-file program as the Rust compiler computes it: the bytes of the
 /// executable, or the error lines. `None` when the program does not check.
-fn rust_executable(text: &str, linux: bool) -> Option<Result<Vec<u8>, Vec<String>>> {
+fn rust_executable(text: &str, target: &str) -> Option<Result<Vec<u8>, Vec<String>>> {
     let file = siqod::source::SourceFile::new("t.sq", text);
     let mut diags = vec![];
     let (prog, mut cx) = siqod::driver::build(&file, &mut diags, Default::default())?;
     let opts = siqod::runtime::RuntimeOptions::default();
-    Some(if linux { siqod::elf::build_elf(&prog, &mut cx, opts) } else { siqod::pe::build_exe(&prog, &mut cx, opts) })
+    Some(siqod::codegen::executable(&prog, &mut cx, siqod::codegen::Target::parse(target).unwrap(), opts))
 }
 
 /// The Siqod compiler's `build FILE --std DIR -o OUT --target T`: the bytes it wrote, or its error lines.
@@ -1228,7 +1228,7 @@ fn compare_executables(target: &str) -> (usize, usize, usize) {
     for path in executable_programs() {
         let case = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
         let name = path.file_name().unwrap().to_string_lossy().to_string();
-        let Some(want) = rust_executable(&case, target == "linux") else { continue };
+        let Some(want) = rust_executable(&case, target) else { continue };
         let got = siqod_executable(&exe, &scratch, &case, &std_dir, target);
         match (want, got) {
             (Ok(w), Ok(g)) => {
@@ -1262,6 +1262,16 @@ fn linux_executables_written_in_siqod_are_byte_identical_to_the_ones_written_in_
 #[test]
 fn windows_executables_written_in_siqod_are_byte_identical_to_the_ones_written_in_rust() {
     let (same, rejected, comptime) = compare_executables("windows");
+    assert!(same >= 160, "{same} executables compared");
+    assert_eq!(comptime, 0, "programs skipped for comptime");
+    assert!(rejected >= 2, "{rejected} rejected programs compared");
+}
+
+/// The same for macOS executables (Mach-O images for AArch64: the translated code, the shim over libSystem,
+/// chained fixups and the code signature).
+#[test]
+fn macos_executables_written_in_siqod_are_byte_identical_to_the_ones_written_in_rust() {
+    let (same, rejected, comptime) = compare_executables("macos");
     assert!(same >= 160, "{same} executables compared");
     assert_eq!(comptime, 0, "programs skipped for comptime");
     assert!(rejected >= 2, "{rejected} rejected programs compared");
@@ -1329,10 +1339,10 @@ fn the_siqod_compiler_compiles_itself_and_the_result_compiles_itself_to_the_same
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../selfhost");
     let scratch = std::env::temp_dir().join(format!("siqod-bootstrap-{}", std::process::id()));
     std::fs::create_dir_all(&scratch).unwrap();
-    let host = if cfg!(windows) { "windows" } else { "linux" };
+    let host = if cfg!(windows) { "windows" } else if cfg!(target_os = "macos") { "macos" } else { "linux" };
     let ext = |t: &str| if t == "windows" { ".exe" } else { "" };
     let mut stage2_host = None;
-    for target in ["windows", "linux"] {
+    for target in ["windows", "linux", "macos"] {
         // The Rust compiler's executable of the package.
         let reference = scratch.join(format!("rust{}", ext(target)));
         let out = std::process::Command::new(env!("CARGO_BIN_EXE_siq")).current_dir(&dir).arg("build").arg("--target").arg(target).arg("-o").arg(&reference).output().unwrap();
@@ -1349,7 +1359,7 @@ fn the_siqod_compiler_compiles_itself_and_the_result_compiles_itself_to_the_same
     }
     // Stage 3: compiled by stage 2, which is itself a product of the Siqod compiler.
     let stage2 = stage2_host.unwrap();
-    for target in ["windows", "linux"] {
+    for target in ["windows", "linux", "macos"] {
         let stage3 = scratch.join(format!("stage3-{target}{}", ext(target)));
         compile_selfhost(&stage2, target, &stage3);
         let want = std::fs::read(scratch.join(format!("rust{}", ext(target)))).unwrap();

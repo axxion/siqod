@@ -3,7 +3,7 @@
 //! write must agree. Diagnostics and traps are printed by `selfhost` on standard output where `siq` uses
 //! standard error; the helpers below put the Rust streams back in the order the commands print them.
 
-#![cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#![cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

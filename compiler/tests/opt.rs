@@ -73,7 +73,7 @@ fn siq(args: &[&str]) -> std::process::Output {
 }
 
 /// Native executables built with and without the optimizer behave the same (with leak checking).
-#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
 #[test]
 fn native_executables_see_no_difference() {
     let dir = std::env::temp_dir().join(format!("siqod-opt-{}", std::process::id()));
@@ -82,7 +82,7 @@ fn native_executables_see_no_difference() {
     for path in programs() {
         let src = path.to_str().unwrap();
         let (a, b) = (dir.join(if cfg!(windows) { "a.exe" } else { "a" }), dir.join(if cfg!(windows) { "b.exe" } else { "b" }));
-        let linux = if cfg!(windows) { "windows" } else { "linux" };
+        let linux = if cfg!(windows) { "windows" } else if cfg!(target_os = "macos") { "macos" } else { "linux" };
         let plain = siq(&["build", src, "-o", a.to_str().unwrap(), "--target", linux, "--no-opt", "--check-leaks"]);
         let fast = siq(&["build", src, "-o", b.to_str().unwrap(), "--target", linux, "--check-leaks"]);
         assert_eq!(plain.status.success(), fast.status.success(), "{src}: only one of the builds succeeds");
@@ -476,7 +476,7 @@ fn pure_recursive_functions_get_a_cache() {
 }
 
 /// `fib(80)` takes a few hundred years without the cache and no time with it, natively.
-#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
 #[test]
 fn a_cached_function_is_fast_natively_and_traps_every_time() {
     let dir = std::env::temp_dir().join(format!("siqod-memo-{}", std::process::id()));
@@ -484,7 +484,7 @@ fn a_cached_function_is_fast_natively_and_traps_every_time() {
     let exe = dir.join(if cfg!(windows) { "m.exe" } else { "m" });
     let src = dir.join("m.sq");
     std::fs::write(&src, "use std.io\nfn fib(n: Int) -> Int {\n    if n < 2 {\n        n\n    } else {\n        fib(n - 1) + fib(n - 2)\n    }\n}\nfn boom(n: Int) -> Int {\n    if n <= 0 {\n        1 / n\n    } else {\n        boom(n - 1) + boom(n - 2)\n    }\n}\nfn grow(n: Int) -> Int {\n    if n < 2 {\n        n\n    } else {\n        grow(n - 1) * 2 + grow(n - 2)\n    }\n}\npub fn main() !io {\n    var n = 80\n    io.print(\"{fib(n)}\")\n    io.print(\"{fib(n + 5)}\")\n    io.print(\"{grow(70)}\")\n}\n").unwrap();
-    let target = if cfg!(windows) { "windows" } else { "linux" };
+    let target = if cfg!(windows) { "windows" } else if cfg!(target_os = "macos") { "macos" } else { "linux" };
     let build = siq(&["build", src.to_str().unwrap(), "-o", exe.to_str().unwrap(), "--target", target, "--check-leaks"]);
     assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
     let start = std::time::Instant::now();

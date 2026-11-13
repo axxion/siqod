@@ -87,21 +87,18 @@ fn file_effects_are_checked() {
 }
 
 /// Build `src` with leak checks, run it, return the process output.
-#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
 fn native(src: &str) -> std::process::Output {
     native_args(src, &[])
 }
 
-#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
 fn native_args(src: &str, args: &[&str]) -> std::process::Output {
     let file = SourceFile::new("t.sq", src);
     let mut diags = vec![];
     let (prog, mut cx) = driver::build(&file, &mut diags, Options::default()).unwrap();
     let opts = siqod::runtime::RuntimeOptions { check_leaks: true };
-    #[cfg(windows)]
-    let bytes = siqod::pe::build_exe(&prog, &mut cx, opts).unwrap();
-    #[cfg(target_os = "linux")]
-    let bytes = siqod::elf::build_elf(&prog, &mut cx, opts).unwrap();
+    let bytes = siqod::codegen::executable(&prog, &mut cx, siqod::codegen::Target::host(), opts).unwrap();
     static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!("siqod-std-{}-{n}.exe", std::process::id()));
@@ -116,14 +113,14 @@ fn native_args(src: &str, args: &[&str]) -> std::process::Output {
     out
 }
 
-#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
 fn stdout(out: &std::process::Output) -> String {
     String::from_utf8_lossy(&out.stdout).replace("
 ", "
 ")
 }
 
-#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
 #[test]
 fn library_runs_natively() {
     let out = native("use std.io
@@ -153,7 +150,7 @@ fn maps_and_sets() {
 }
 
 /// Map and Set with Str and Int keys, natively and without leaks.
-#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
 #[test]
 fn maps_and_sets_natively() {
     let out = native(MAPS);
@@ -188,7 +185,7 @@ pub fn main() !io !panic {
 }
 
 /// File and environment operations give the same results natively and on the interpreter.
-#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
 #[test]
 fn files_and_environment_natively() {
     let dir = std::env::temp_dir().join(format!("siqod-native-fs-{}", std::process::id())).display().to_string().replace('\\', "/");
@@ -367,7 +364,7 @@ fn list_str_and_int_helpers() {
     assert_eq!(interp(HELPERS).unwrap(), HELPERS_OUT);
 }
 
-#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
 #[test]
 fn list_str_and_int_helpers_natively() {
     let out = native(HELPERS);
@@ -383,7 +380,7 @@ fn ranges_are_lists_of_their_values() {
     assert_eq!(interp(RANGES).unwrap(), RANGES_OUT);
 }
 
-#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
 #[test]
 fn ranges_are_lists_natively() {
     let out = native(RANGES);
@@ -422,7 +419,7 @@ fn a_loop_body_may_end_in_any_value() {
 fn statements_at_the_top_of_a_file_are_main() {
     let src = "fn double(n: Int) -> Int {\n    n * 2\n}\n\nvar total = 0\nfor a in args() {\n    total += double(a.int_or(0))\n}\nprint(total)\n";
     assert_eq!(interp_args(src, vec!["1".into(), "2".into(), "3".into()]).unwrap(), "12\n");
-    #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
     assert_eq!(stdout(&native_args(src, &["4", "5"])), "18\n");
 }
 
@@ -448,7 +445,7 @@ fn comptime_values_are_computed_by_the_compiler() {
     assert_eq!(calls, 0);
 }
 
-#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
 #[test]
 fn comptime_values_run_natively() {
     assert_eq!(stdout(&native(COMPTIME)), "6765\nababab\n10.0\ntrue\n");
@@ -476,7 +473,7 @@ fn comptime_mistakes_are_reported() {
     assert_eq!(build_codes("fn boom() -> Int {\n    panic(\"no\")\n}\nprint(comptime boom())\n", 1000), vec!["E0444"]);
 }
 
-#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
 #[test]
 fn the_allocator_serves_small_and_large_blocks() {
     // Small blocks from the size classes, large lists from their own mappings (growing by
@@ -497,7 +494,7 @@ fn field_updates_keep_value_semantics() {
     assert_eq!(interp(FIELD_UPDATES).unwrap(), FIELD_UPDATES_OUT);
 }
 
-#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
 #[test]
 fn field_updates_are_in_place_when_unique_and_copied_when_shared() {
     let start = std::time::Instant::now();
@@ -550,7 +547,7 @@ fn equality_is_structural() {
     assert_eq!(interp(STRUCTURAL_EQ).unwrap(), STRUCTURAL_EQ_OUT);
 }
 
-#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
 #[test]
 fn equality_is_structural_natively() {
     let out = native(STRUCTURAL_EQ);
@@ -611,7 +608,7 @@ fn library_tranche_for_short_programs() {
     assert_eq!(out, TRANCHE_OUT);
 }
 
-#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
 #[test]
 fn library_tranche_for_short_programs_natively() {
     let out = native_args(TRANCHE, &["12", "7"]);
@@ -679,7 +676,7 @@ fn python_operators_on_strings_lists_and_powers() {
     assert_eq!(interp(OPERATORS).unwrap(), OPERATORS_OUT);
 }
 
-#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
 #[test]
 fn python_operators_natively() {
     let out = native(OPERATORS);
@@ -753,7 +750,7 @@ fn closure_parameters_and_assignments_destructure() {
     assert_eq!(interp(DESTRUCTURING).unwrap(), DESTRUCTURING_OUT);
 }
 
-#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
 #[test]
 fn destructuring_natively() {
     let out = native(DESTRUCTURING);
@@ -810,7 +807,7 @@ fn underscore_in_a_call_argument_is_a_closure() {
     assert_eq!(interp(HOLES).unwrap(), HOLES_OUT);
 }
 
-#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
 #[test]
 fn underscore_closures_natively() {
     let out = native(HOLES);
@@ -871,7 +868,7 @@ fn map_indexing() {
 ").unwrap(), "-3.0
 ");
     assert_eq!(interp(MAP_INDEX).unwrap(), "20 10 2 zabcd 3 7 2 -3\n");
-    #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
     {
         let out = native(MAP_INDEX);
         assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
@@ -884,7 +881,7 @@ fn a_missing_map_key_traps() {
     let src = "fn main() {\n    var m: Map[Str, Int] = Map.new()\n    m[\"a\"] = 1\n    print(m[\"b\"])\n}\n";
     let err = interp(src).unwrap_err();
     assert!(err.contains("key not found in map"), "{err}");
-    #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
     {
         let out = native(src);
         assert_eq!(out.status.code(), Some(101));
