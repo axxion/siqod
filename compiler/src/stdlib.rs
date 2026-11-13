@@ -17,6 +17,9 @@ pub const MODULES: &[(&str, &str)] = &[
     ("time", include_str!("../std/time.sq")),
     ("json", include_str!("../std/json.sq")),
     ("task", include_str!("../std/task.sq")),
+    ("net", include_str!("../std/net.sq")),
+    ("url", include_str!("../std/url.sq")),
+    ("http", include_str!("../std/http.sq")),
     ("prelude", include_str!("../std/prelude.sq")),
 ];
 
@@ -92,8 +95,21 @@ fn wanted(module: &Module, text: &str) -> Vec<&'static str> {
     if mentions(text, "math", '.') {
         add("math", &mut out);
     }
+    // Modules the linked ones build on, after them.
+    let mut i = 0;
+    while i < out.len() {
+        if let Some((_, deps)) = DEPS.iter().find(|(m, _)| *m == out[i]) {
+            for d in *deps {
+                add(d, &mut out);
+            }
+        }
+        i += 1;
+    }
     out
 }
+
+/// Library modules written on top of other library modules.
+const DEPS: &[(&str, &[&str])] = &[("http", &["net", "url"]), ("date", &["time"]), ("log", &["io", "time", "date"])];
 
 /// Append the standard modules `module` needs. The returned source file holds
 /// the user text followed by the library text, so spans never collide; every

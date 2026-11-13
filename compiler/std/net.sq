@@ -1,0 +1,299 @@
+// TCP connections and listeners over IPv4, and host names. Operations that wait (except
+// connecting) let the other tasks run meanwhile.
+/// Why a network operation failed.
+@derive(Eq,Show)
+pub enum Err{
+/// Nothing listens at the address.
+Refused
+/// The peer reset or closed the connection.
+Reset
+/// The address is already in use.
+InUse
+/// The host name did not resolve.
+NotFound(Str)
+/// The network or the host cannot be reached, or the attempt timed out.
+Unreachable
+/// Any other failure: the system's error code.
+Other(Int)
+}
+/// A TCP connection.
+pub struct Conn{
+fd:Int
+}
+/// A listening TCP socket.
+pub struct Listener{
+fd:Int
+}
+/// Connects to `host` (a name or an IPv4 address) on `port`.
+pub fn connect(host:Str,port:Int)->Res[net.Conn,net.Err]!net{
+var last=net.Err.Unreachable
+for ip in net.resolve(host)?{
+let fd=net.sys_connect(net.sockaddr(ip,port))
+if fd>=0{
+return ok(net.Conn{fd:fd})
+}
+last=net.failure(fd,host)
+}
+err(last)
+}
+/// Listens on `host` (`""` for every interface) and `port` (0: any free port).
+pub fn listen(host:Str,port:Int)->Res[net.Listener,net.Err]!net{
+let ip=if host==""{"0.0.0.0"}else{net.resolve(host)?[0]}
+let fd=net.sys_listen(net.sockaddr(ip,port))
+if fd<0{
+return err(net.failure(fd,host))
+}
+ok(net.Listener{fd:fd})
+}
+/// The IPv4 addresses of `host`, as text (`"127.0.0.1"`).
+pub fn resolve(host:Str)->Res[List[Str],net.Err]!net{
+if net.is_ip(host){
+return ok([host])
+}
+if host=="localhost"{
+return ok(["127.0.0.1"])
+}
+let(status,raw)=net.sys_resolve(host)
+if status==-7{
+return net.lookup(host)
+}
+if status<0 or raw.is_empty(){
+return err(net.Err.NotFound(host))
+}
+ok(raw.map(net.ip_text(_)))
+}
+impl net.Listener{
+/// The local port, useful after listening on port 0.
+pub fn port(self)->Int!net{
+let w=net.sys_port(self.fd)
+((w>>16)&255)*256+((w>>24)&255)
+}
+/// Waits for the next connection.
+pub fn accept(self)->Res[net.Conn,net.Err]!net{
+loop{
+let fd=net.sys_accept(self.fd)
+if fd>=0{
+return ok(net.Conn{fd:fd})
+}
+if fd!=-1{
+return err(net.failure(fd,""))
+}
+net.wait(self.fd,false)?
+}
+}
+pub fn close(self)!net{
+net.sys_close(self.fd)
+}
+}
+impl net.Conn{
+/// The bytes that arrived next, waiting for some; `""` once the peer has closed its side.
+pub fn read(self)->Res[Str,net.Err]!net{
+loop{
+let(n,data)=net.sys_read(self.fd,16000)
+if n>=0{
+return ok(data)
+}
+if n!=-1{
+return err(net.failure(n,""))
+}
+net.wait(self.fd,false)?
+}
+}
+/// Everything until the peer closes its side.
+pub fn read_all(self)->Res[Str,net.Err]!net{
+var parts:List[Str]=[]
+loop{
+let part=self.read()?
+if part==""{
+return ok(Str.join_all(parts))
+}
+parts.push(part)
+}
+}
+/// Sends all of `data`.
+pub fn write(self,data:Str)->Res[(),net.Err]!net{
+var from=0
+while from<data.byte_len(){
+let n=net.sys_write(self.fd,data,from)
+if n>=0{
+from+=n
+}else if n==-1{
+net.wait(self.fd,true)?
+}else{
+return err(net.failure(n,""))
+}
+}
+ok(())
+}
+/// No more data will be sent; the peer reads the end.
+pub fn shutdown(self)!net{
+net.sys_shutdown(self.fd)
+}
+pub fn close(self)!net{
+net.sys_close(self.fd)
+}
+}
+// Waits until `fd` can be read (or written): other tasks run first, then the system is asked.
+fn wait(fd:Int,write:Bool)->Res[(),net.Err]!net{
+loop{
+let now=net.sys_wait(fd,write,0)
+if now>0{
+return ok(())
+}
+if now< -1{
+return err(net.failure(now,""))
+}
+net.sys_yield()
+let later=net.sys_wait(fd,write,20)
+if later>0{
+return ok(())
+}
+if later< -1{
+return err(net.failure(later,""))
+}
+}
+}
+fn failure(status:Int,host:Str)->net.Err{
+match status{
+-2=>net.Err.Refused
+-3=>net.Err.Reset
+-4=>net.Err.InUse
+-5=>net.Err.NotFound(host)
+-6=>net.Err.Unreachable
+_=>net.Err.Other(-status-1000)
+}
+}
+// Dotted IPv4 text.
+fn is_ip(host:Str)->Bool{
+let parts=host.split(".")
+parts.len()==4 and parts.all(|p|p.len()>0 and p.len()<=3 and p.chars().all(_.is_digit())and p.int()<=255)
+}
+// The first 8 bytes of a `sockaddr_in` as one word: family, port and address in network order.
+fn sockaddr(ip:Str,port:Int)->Int{
+let b=ip.split(".").ints()
+let addr=b[0]|(b[1]<<8)|(b[2]<<16)|(b[3]<<24)
+2|(((port>>8)&255)<<16)|((port&255)<<24)|(addr<<32)
+}
+// An address in network order as text.
+fn ip_text(raw:Int)->Str{
+"{raw&255}.{(raw>>8)&255}.{(raw>>16)&255}.{(raw>>24)&255}"
+}
+// The resolver used where the system has none to call (Linux without a C library): `/etc/hosts`,
+// then a DNS query to each name server of `/etc/resolv.conf`.
+fn lookup(host:Str)->Res[List[Str],net.Err]!net{
+let(hs,hosts)=net.sys_file("/etc/hosts")
+if hs==0{
+for line in hosts.split("\n"){
+let words=line.split("#")[0].split("")
+if words.len()>=2 and net.is_ip(words[0])and words.drop(1).contains(host){
+return ok([words[0]])
+}
+}
+}
+let(rs,conf)=net.sys_file("/etc/resolv.conf")
+if rs!=0{
+return err(net.Err.NotFound(host))
+}
+for line in conf.split("\n"){
+let words=line.split("")
+if words.len()>=2 and words[0]=="nameserver"and net.is_ip(words[1]){
+let(n,reply)=net.sys_udp(net.sockaddr(words[1],53),net.dns_query(host),3000)
+if n>0{
+let ips=net.dns_answers(reply)
+if not ips.is_empty(){
+return ok(ips)
+}
+}
+}
+}
+err(net.Err.NotFound(host))
+}
+// A DNS query for the A records of `host`, with recursion desired.
+fn dns_query(host:Str)->Str{
+let c=Char.from_code_unchecked(_)
+var parts=["{c(18)}{c(52)}{c(1)}{c(0)}{c(0)}{c(1)}{c(0)}{c(0)}{c(0)}{c(0)}{c(0)}{c(0)}"]
+for label in host.split("."){
+parts.push("{c(label.byte_len())}{label}")
+}
+parts.push("{c(0)}{c(0)}{c(1)}{c(0)}{c(1)}")
+Str.join_all(parts)
+}
+// The addresses in the A records of a DNS reply.
+fn dns_answers(r:Str)->List[Str]{
+var out:List[Str]=[]
+if r.byte_len()<12 or(r.byte_at(3)&15)!=0{
+return out
+}
+let questions=r.byte_at(4)*256+r.byte_at(5)
+let answers=r.byte_at(6)*256+r.byte_at(7)
+var at=12
+for _q in 0..questions{
+at=net.skip_name(r,at)+4
+}
+for _a in 0..answers{
+at=net.skip_name(r,at)
+if at+10>r.byte_len(){
+return out
+}
+let kind=r.byte_at(at)*256+r.byte_at(at+1)
+let size=r.byte_at(at+8)*256+r.byte_at(at+9)
+at+=10
+if kind==1 and size==4 and at+4<=r.byte_len(){
+out.push("{r.byte_at(at)}.{r.byte_at(at+1)}.{r.byte_at(at+2)}.{r.byte_at(at+3)}")
+}
+at+=size
+}
+out
+}
+// The offset after a (possibly compressed) name.
+fn skip_name(r:Str,from:Int)->Int{
+var at=from
+while at<r.byte_len(){
+let n=r.byte_at(at)
+if n==0{
+return at+1
+}
+if n>=192{
+return at+2
+}
+at+=n+1
+}
+at
+}
+// System interface. Results below zero are statuses: -1 not ready yet, -2 refused, -3 reset, -4 in
+// use, -5 not found, -6 unreachable, -7 no system resolver, or -1000 minus the system error code.
+// Sockets other than listeners are connected first and then made non-blocking.
+@intrinsic
+pub fn sys_connect(addr:Int)->Int!net
+@intrinsic
+pub fn sys_listen(addr:Int)->Int!net
+@intrinsic
+pub fn sys_accept(fd:Int)->Int!net
+/// Up to `max` bytes: their number (0 at the end) and the bytes.
+@intrinsic
+pub fn sys_read(fd:Int,max:Int)->(Int,Str)!net
+/// Writes the bytes of `data` from `from` on, as many as fit: their number.
+@intrinsic
+pub fn sys_write(fd:Int,data:Str,from:Int)->Int!net
+@intrinsic
+pub fn sys_close(fd:Int)!net
+@intrinsic
+pub fn sys_shutdown(fd:Int)!net
+/// 1 when `fd` can be read (or written), 0 when `ms` milliseconds passed first.
+@intrinsic
+pub fn sys_wait(fd:Int,write:Bool,ms:Int)->Int!net
+/// The first 4 bytes of the local address: family and port.
+@intrinsic
+pub fn sys_port(fd:Int)->Int!net
+/// The addresses of a host name from the system's resolver, in network order.
+@intrinsic
+pub fn sys_resolve(host:Str)->(Int,List[Int])!net
+/// One UDP datagram sent to `addr`, and the first reply within `ms` milliseconds.
+@intrinsic
+pub fn sys_udp(addr:Int,data:Str,ms:Int)->(Int,Str)!net
+/// `fs.sys_read`, for the resolver's configuration files.
+@intrinsic
+pub fn sys_file(path:Str)->(Int,Str)!net
+/// `task.yield_now`.
+@intrinsic
+pub fn sys_yield()!net

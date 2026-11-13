@@ -22,6 +22,8 @@ pub mod lower;
 pub mod manifest;
 pub mod lsp;
 pub mod macho;
+pub mod net;
+pub mod netio;
 pub mod opt;
 pub mod ownership;
 pub mod parser;

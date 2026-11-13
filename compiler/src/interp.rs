@@ -793,6 +793,39 @@ impl<'p> Interp<'p> {
                 self.scheduler().yield_now(self.task)?;
                 Val::Unit
             }
+            "net.sys_yield" => {
+                self.scheduler().yield_now(self.task)?;
+                Val::Unit
+            }
+            "net.sys_connect" => Val::Int(crate::netio::connect(int(&a[0])?)),
+            "net.sys_listen" => Val::Int(crate::netio::listen(int(&a[0])?)),
+            "net.sys_accept" => Val::Int(crate::netio::accept(int(&a[0])?)),
+            "net.sys_read" | "net.sys_udp" | "net.sys_file" => {
+                let (n, s) = match name {
+                    "net.sys_read" => crate::netio::read(int(&a[0])?, int(&a[1])?),
+                    "net.sys_udp" => crate::netio::udp(int(&a[0])?, text(&a[1])?, int(&a[2])?),
+                    _ => match sys_status(std::fs::read_to_string(text(&a[0])?)) {
+                        (Val::Int(st), t) => (st, t.unwrap_or_default()),
+                        _ => unreachable!(),
+                    },
+                };
+                Val::Agg(Rc::new(vec![Val::Int(n), Val::Str(Rc::from(s))]))
+            }
+            "net.sys_write" => Val::Int(crate::netio::write(int(&a[0])?, text(&a[1])?, int(&a[2])?)),
+            "net.sys_close" => {
+                crate::netio::close(int(&a[0])?);
+                Val::Unit
+            }
+            "net.sys_shutdown" => {
+                crate::netio::shutdown(int(&a[0])?);
+                Val::Unit
+            }
+            "net.sys_wait" => Val::Int(crate::netio::wait(int(&a[0])?, matches!(a[1], Val::Bool(true)), int(&a[2])?)),
+            "net.sys_port" => Val::Int(crate::netio::port(int(&a[0])?)),
+            "net.sys_resolve" => {
+                let (st, ips) = crate::netio::resolve(text(&a[0])?);
+                Val::Agg(Rc::new(vec![Val::Int(st), Val::List(Rc::new(ips.into_iter().map(Val::Int).collect()))]))
+            }
             "time.sys_monotonic" => {
                 static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
                 Val::Int(START.get_or_init(std::time::Instant::now).elapsed().as_nanos() as i128)

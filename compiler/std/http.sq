@@ -1,0 +1,333 @@
+// HTTP/1.1 over std.net: a client and a small server. One request per connection; no TLS
+// (`https` URLs are refused).
+/// A request, as a server handler receives it.
+pub struct Request{
+method:Str
+/// The path, still percent-encoded, without the query.
+path:Str
+/// The query string without `?`; `url.query(req.query)` splits it.
+query:Str
+headers:List[(Str,Str)]
+body:Str
+}
+/// A response, as the client receives it and a handler returns it.
+pub struct Response{
+status:Int
+headers:List[(Str,Str)]
+body:Str
+}
+/// Why an exchange failed.
+@derive(Eq,Show)
+pub enum Err{
+Net(net.Err)
+/// The URL cannot be fetched: why.
+Url(Str)
+/// The peer did not speak HTTP/1.x: what was wrong.
+Bad(Str)
+}
+impl http.Request{
+/// The first header called `name`, in any case.
+pub fn header(self,name:Str)->Opt[Str]{
+http.find_header(self.headers,name)
+}
+}
+impl http.Response{
+/// The first header called `name`, in any case.
+pub fn header(self,name:Str)->Opt[Str]{
+http.find_header(self.headers,name)
+}
+/// The response with the header `name` set to `value` (replacing one of that name).
+pub fn set(self,name:Str,value:Str)->http.Response{
+let want=name.lower()
+http.Response{status:self.status,headers:self.headers.filter(_.0.lower()!=want)+[(name,value)],body:self.body}
+}
+}
+/// A response with a text body (`text/plain`, or `application/json` when it looks like JSON).
+pub fn reply(status:Int,body:Str)->http.Response{
+http.Response{status:status,headers:[("Content-Type",http.kind_of(body))],body:body}
+}
+/// `GET url`.
+pub fn get(target:Str)->Res[http.Response,http.Err]!net{
+http.send("GET",target,[],"")
+}
+/// `POST url` with `body` (`application/json` when it looks like JSON, else `text/plain`).
+pub fn post(target:Str,body:Str)->Res[http.Response,http.Err]!net{
+http.send("POST",target,[("Content-Type",http.kind_of(body))],body)
+}
+/// Any request; `Host`, `Content-Length` and `Connection` are added.
+pub fn send(method:Str,target:Str,headers:List[(Str,Str)],body:Str)->Res[http.Response,http.Err]!net{
+let u=match url.parse(target){
+ok(u)=>u
+err(why)=>return err(http.Err.Url(why))
+}
+if u.scheme!="http"{
+return err(http.Err.Url("only http is supported, not {u.scheme}"))
+}
+let host=if u.port==80{u.host}else{"{u.host}:{u.port}"}
+var head=["{method} {u.target()} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: siqod\r\nConnection: close\r\n"]
+for(k,v)in headers{
+head.push("{k}: {v}\r\n")
+}
+if body!=""or method=="POST"or method=="PUT"or method=="PATCH"{
+head.push("Content-Length: {body.byte_len()}\r\n")
+}
+head.push("\r\n")
+head.push(body)
+let c=net.connect(u.host,u.port)?
+let r=http.exchange(c,Str.join_all(head),method=="HEAD")
+c.close()
+r
+}
+fn exchange(c:net.Conn,message:Str,head_only:Bool)->Res[http.Response,http.Err]!net{
+c.write(message)?
+var r=http.Reader{c:c,buf:"",pos:0}
+let line=r.line()?
+let words=line.split(" ")
+if words.len()<2 or not words[0].starts_with("HTTP/1.")or words[1].len()!=3 or not words[1].chars().all(_.is_digit()){
+return err(http.Err.Bad("status line `{line}`"))
+}
+let status=words[1].int()
+let headers=r.headers()?
+let body=if head_only or status==204 or status==304 or(status>=100 and status<200){""}else{r.body(headers,true)?}
+ok(http.Response{status:status,headers:headers,body:body})
+}
+/// A listening server; see `next` and `serve`.
+pub struct Server{
+l:net.Listener
+}
+/// Listens on `host` (`""` for every interface) and `port` (0: any free port).
+pub fn listen(host:Str,port:Int)->Res[http.Server,http.Err]!net{
+ok(http.Server{l:net.listen(host,port)?})
+}
+impl http.Server{
+pub fn port(self)->Int!net{
+self.l.port()
+}
+/// Answers the next request with `handler`.
+pub fn next[e](self,handler:|http.Request|->http.Response!e)->Res[(),http.Err]!net!e{
+let c=self.l.accept()?
+let r=http.answer(c,handler)
+c.close()
+r
+}
+/// Answers requests until accepting a connection fails; failed exchanges are skipped.
+pub fn serve[e](self,handler:|http.Request|->http.Response!e)->http.Err!net!e{
+loop{
+match self.next(handler){
+err(http.Err.Net(e))=>return http.Err.Net(e)
+_=>{}
+}
+}
+}
+pub fn close(self)!net{
+self.l.close()
+}
+}
+fn answer[e](c:net.Conn,handler:|http.Request|->http.Response!e)->Res[(),http.Err]!net!e{
+var r=http.Reader{c:c,buf:"",pos:0}
+let req=match http.request(mut r){
+ok(req)=>req
+err(e)=>{
+let _=c.write("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+return err(e)
+}
+}
+let resp=handler(req)
+var head=["HTTP/1.1 {resp.status} {http.reason(resp.status)}\r\n"]
+for(k,v)in resp.headers{
+head.push("{k}: {v}\r\n")
+}
+head.push("Content-Length: {resp.body.byte_len()}\r\nConnection: close\r\n\r\n")
+if req.method!="HEAD"{
+head.push(resp.body)
+}
+c.write(Str.join_all(head))?
+ok(())
+}
+fn request(mut r:http.Reader)->Res[http.Request,http.Err]!net{
+let line=r.line()?
+let words=line.split(" ")
+if words.len()!=3 or not words[2].starts_with("HTTP/1."){
+return err(http.Err.Bad("request line `{line}`"))
+}
+let headers=r.headers()?
+let body=r.body(headers,false)?
+let target=words[1]
+let(path,query)=match target.find("?"){
+some(i)=>(target[0..i],target[i+1..target.len()])
+none=>(target,"")
+}
+ok(http.Request{method:words[0],path:path,query:query,headers:headers,body:body})
+}
+fn find_header(headers:List[(Str,Str)],name:Str)->Opt[Str]{
+let want=name.lower()
+for(k,v)in headers{
+if k.lower()==want{
+return some(v)
+}
+}
+none
+}
+fn kind_of(body:Str)->Str{
+let t=body.trim()
+if t.starts_with("\{")or t.starts_with("["){"application/json"}else{"text/plain; charset=utf-8"}
+}
+fn reason(status:Int)->Str{
+match status{
+200=>"OK"
+201=>"Created"
+204=>"No Content"
+301=>"Moved Permanently"
+302=>"Found"
+304=>"Not Modified"
+400=>"Bad Request"
+401=>"Unauthorized"
+403=>"Forbidden"
+404=>"Not Found"
+405=>"Method Not Allowed"
+500=>"Internal Server Error"
+501=>"Not Implemented"
+503=>"Service Unavailable"
+_=>"Status"
+}
+}
+// Buffered reading of a message from a connection.
+struct Reader{
+c:net.Conn
+buf:Str
+pos:Int
+}
+impl http.Reader{
+// Reads more into the buffer; false at the end of the stream.
+fn fill(mut self)->Res[Bool,http.Err]!net{
+let more=self.c.read()?
+if more==""{
+return ok(false)
+}
+self.buf=self.buf.byte_slice(self.pos,self.buf.byte_len())+more
+self.pos=0
+ok(true)
+}
+// The next line without its `\r\n` (or `\n`).
+fn line(mut self)->Res[Str,http.Err]!net{
+var from=self.pos
+loop{
+var i=from
+let n=self.buf.byte_len()
+while i<n{
+if self.buf.byte_at(i)==10{
+let end=if i>self.pos and self.buf.byte_at(i-1)==13{i-1}else{i}
+let line=self.buf.byte_slice(self.pos,end)
+self.pos=i+1
+return ok(line)
+}
+i+=1
+}
+if n-self.pos>65536{
+return err(http.Err.Bad("a line longer than 64 KiB"))
+}
+from=n-self.pos
+if not self.fill()?{
+return err(http.Err.Bad("the connection closed in the middle of a line"))
+}
+}
+}
+fn headers(mut self)->Res[List[(Str,Str)],http.Err]!net{
+var out:List[(Str,Str)]=[]
+loop{
+let line=self.line()?
+if line==""{
+return ok(out)
+}
+match line.find(":"){
+some(i)=>out.push((line[0..i].trim(),line[i+1..line.len()].trim()))
+none=>return err(http.Err.Bad("header `{line}`"))
+}
+if out.len()>200{
+return err(http.Err.Bad("more than 200 headers"))
+}
+}
+}
+// Exactly `n` bytes.
+fn take(mut self,n:Int)->Res[Str,http.Err]!net{
+var parts:List[Str]=[]
+var need=n
+loop{
+let have=self.buf.byte_len()-self.pos
+if have>=need{
+parts.push(self.buf.byte_slice(self.pos,self.pos+need))
+self.pos+=need
+return ok(Str.join_all(parts))
+}
+parts.push(self.buf.byte_slice(self.pos,self.buf.byte_len()))
+need-=have
+self.buf=""
+self.pos=0
+if not self.fill()?{
+return err(http.Err.Bad("the connection closed {need} bytes before the end of the body"))
+}
+}
+}
+// The body the headers announce: chunked, sized, or (for a response) up to the end.
+fn body(mut self,headers:List[(Str,Str)],to_end:Bool)->Res[Str,http.Err]!net{
+match http.find_header(headers,"Transfer-Encoding"){
+some(te)=>{
+if te.lower().contains("chunked"){
+return self.chunked()
+}
+}
+none=>{}
+}
+match http.find_header(headers,"Content-Length"){
+some(len)=>{
+let t=len.trim()
+if t==""or not t.chars().all(_.is_digit()){
+return err(http.Err.Bad("Content-Length `{len}`"))
+}
+return self.take(t.int())
+}
+none=>{}
+}
+if not to_end{
+return ok("")
+}
+var parts=[self.buf.byte_slice(self.pos,self.buf.byte_len())]
+self.buf=""
+self.pos=0
+loop{
+let more=self.c.read()?
+if more==""{
+return ok(Str.join_all(parts))
+}
+parts.push(more)
+}
+}
+fn chunked(mut self)->Res[Str,http.Err]!net{
+var parts:List[Str]=[]
+loop{
+let line=self.line()?
+let digits=line.split(";")[0].trim()
+var size=0
+if digits==""{
+return err(http.Err.Bad("chunk size `{line}`"))
+}
+for b in digits.bytes(){
+let d=if b>=48 and b<=57{b-48}else if b>=97 and b<=102{b-87}else if b>=65 and b<=70{b-55}else{-1}
+if d<0 or size>1<<40{
+return err(http.Err.Bad("chunk size `{line}`"))
+}
+size=size*16+d
+}
+if size==0{
+// Trailer fields, then the empty line.
+while self.line()?!=""{
+}
+return ok(Str.join_all(parts))
+}
+parts.push(self.take(size)?)
+if self.line()?!=""{
+return err(http.Err.Bad("no line end after a chunk"))
+}
+}
+}
+}

@@ -41,19 +41,19 @@ pub struct Sys {
     /// (rdi: nanoseconds) -> ()
     pub sleep: Label,
     /// (rdi: List, unique; rsi: element, owned) -> List
-    append: Label,
+    pub(crate) append: Label,
     /// (rdi: first, rsi: second) -> tuple
-    pair: Label,
+    pub(crate) pair: Label,
     /// (rdi: bytes, rsi: length) -> Str
-    from_bytes: Label,
+    pub(crate) from_bytes: Label,
     /// () -> empty List
-    empty_list: Label,
+    pub(crate) empty_list: Label,
     /// Linux: (rdi: Str) -> NUL-terminated copy. Windows: (rdi: Str, rsi: append `\*`) -> UTF-16 copy.
-    to_os: Label,
+    pub(crate) to_os: Label,
     /// Linux: (rdi: negative return value) -> status. Windows: () -> status of the last error.
-    status: Label,
+    pub(crate) status: Label,
     /// Windows: (rdi: NUL-terminated UTF-16) -> Str.
-    from_wide: Label,
+    pub(crate) from_wide: Label,
 }
 
 impl Sys {
@@ -85,7 +85,7 @@ const SAVED: [Reg; 5] = [Reg::RBX, Reg::R12, Reg::R13, Reg::R14, Reg::R15];
 
 /// Save the callee-saved registers and reserve `frame` bytes (a multiple of 16);
 /// calls made afterwards are 16-byte aligned.
-fn enter(a: &mut Asm, frame: i32) {
+pub(crate) fn enter(a: &mut Asm, frame: i32) {
     for r in SAVED {
         a.push(r);
     }
@@ -94,7 +94,7 @@ fn enter(a: &mut Asm, frame: i32) {
     }
 }
 
-fn leave(a: &mut Asm, frame: i32) {
+pub(crate) fn leave(a: &mut Asm, frame: i32) {
     if frame > 0 {
         a.alu_ri(Alu::Add, Size::B64, Reg::RSP, frame);
     }
@@ -104,19 +104,19 @@ fn leave(a: &mut Asm, frame: i32) {
     a.ret();
 }
 
-fn start(a: &mut Asm, l: Label) {
+pub(crate) fn start(a: &mut Asm, l: Label) {
     a.align(16, 0xCC);
     a.bind(l);
 }
 
 /// rax = the result of `pair(first, second)`; `first` may be an immediate.
-fn pair_ri(a: &mut Asm, s: Sys, first: i64, second: Reg) {
+pub(crate) fn pair_ri(a: &mut Asm, s: Sys, first: i64, second: Reg) {
     a.mov_rr(Size::B64, Reg::RSI, second);
     a.mov_ri(Reg::RDI, first);
     a.call(s.pair);
 }
 
-fn pair_rr(a: &mut Asm, s: Sys, first: Reg, second: Reg) {
+pub(crate) fn pair_rr(a: &mut Asm, s: Sys, first: Reg, second: Reg) {
     a.mov_rr(Size::B64, Reg::RSI, second);
     a.mov_rr(Size::B64, Reg::RDI, first);
     a.call(s.pair);
@@ -283,7 +283,7 @@ const O_CLOEXEC: i64 = 0x80000;
 const EISDIR: i32 = 21;
 const EEXIST: i32 = 17;
 
-fn syscall(a: &mut Asm, n: i64) {
+pub(crate) fn syscall(a: &mut Asm, n: i64) {
     a.mov_ri(Reg::RAX, n);
     a.syscall();
 }
@@ -294,7 +294,7 @@ fn syscall1(a: &mut Asm, n: i64, r: Reg) {
     syscall(a, n);
 }
 
-fn free(a: &mut Asm, rt: Runtime, r: Reg) {
+pub(crate) fn free(a: &mut Asm, rt: Runtime, r: Reg) {
     a.mov_rr(Size::B64, Reg::RDI, r);
     a.call(rt.free);
 }
@@ -717,7 +717,7 @@ const ATTRIBUTE_DIRECTORY: i32 = 0x10;
 /// Largest transfer per `ReadFile` / `WriteFile` call.
 const CHUNK: i32 = 1 << 30;
 
-fn win(a: &mut Asm, name: &str) {
+pub(crate) fn win(a: &mut Asm, name: &str) {
     let i = crate::runtime::WINDOWS_IMPORTS.iter().position(|n| *n == name).unwrap_or_else(|| panic!("`{name}` is not imported"));
     a.call_m(Mem::Sym(i as u32));
 }
@@ -771,12 +771,12 @@ fn emit_windows_time(a: &mut Asm, s: Sys) {
 }
 
 /// Stack argument `n` (5th = 0) of the next Windows call.
-fn stack_arg(n: i32) -> Mem {
+pub(crate) fn stack_arg(n: i32) -> Mem {
     Mem::base(Reg::RSP, 32 + 8 * n)
 }
 
 /// `rax = min(rax, CHUNK)`. Clobbers r11.
-fn clamp_chunk(a: &mut Asm) {
+pub(crate) fn clamp_chunk(a: &mut Asm) {
     a.mov_ri(Reg::R11, CHUNK as i64);
     a.alu_rr(Alu::Cmp, Size::B64, Reg::RAX, Reg::R11);
     a.cmov(Cond::A, Size::B64, Reg::RAX, Reg::R11);

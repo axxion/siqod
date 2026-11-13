@@ -227,6 +227,13 @@ pub fn compile(prog: &Program, cx: &mut TyCtx, target: Target, opts: crate::runt
                 Target::Jit => {}
             }
         }
+        if heap.uses_net {
+            match target {
+                Target::Windows => crate::net::emit_windows(&mut asm, rt, heap.sys, heap.net, &mut strings, &mut heap.imports),
+                Target::Linux => crate::net::emit_linux(&mut asm, rt, heap.sys, heap.net, &mut strings),
+                Target::Jit => {}
+            }
+        }
         if heap.uses_tasks && target != Target::Jit {
             crate::tasks::emit(&mut asm, target, rt, heap.tasks, &mut strings);
         }
@@ -1930,6 +1937,7 @@ fn builtin_supported(name: &str, args: &[Value], f: &Func, cx: &TyCtx, ret: TyId
         }
         "math.sqrt" | "fs.sys_read" | "fs.sys_write" | "fs.exists" | "fs.sys_remove" | "fs.sys_create_dir" | "fs.sys_list_dir" | "env.args" | "env.sys_get" => true,
         "time.sys_monotonic" | "time.sys_wall" | "time.sys_sleep" => true,
+        "net.sys_connect" | "net.sys_listen" | "net.sys_accept" | "net.sys_read" | "net.sys_write" | "net.sys_close" | "net.sys_shutdown" | "net.sys_wait" | "net.sys_port" | "net.sys_resolve" | "net.sys_udp" | "net.sys_file" | "net.sys_yield" => true,
         "task.sys_open_scope" | "task.sys_close_scope" | "task.sys_spawn" | "task.sys_join" | "task.sys_channel" | "task.sys_send" | "task.sys_recv_wait" | "task.sys_take" | "task.sys_close" | "task.sys_yield" | "task.sys_ready" | "task.sys_wait_activity" => true,
         "panic" => ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Str)),
         // Lists of scalars or strings.
@@ -2035,6 +2043,9 @@ pub struct HeapCtx {
     pub uses_tasks: bool,
     /// Whether any `sys` routine is called; they are emitted only then.
     pub uses_sys: bool,
+    pub net: crate::net::Net,
+    /// Whether any `net` routine is called (they need the `sys` ones).
+    pub uses_net: bool,
     /// Memo tables (`opt`): name and offset in the memo area; the bytes handed out so far.
     memo: Vec<(String, u32)>,
     pub memo_bytes: u32,
@@ -2059,6 +2070,8 @@ impl HeapCtx {
             tasks: crate::tasks::Tasks::new(a),
             uses_tasks: false,
             uses_sys: false,
+            net: crate::net::Net::new(a),
+            uses_net: false,
             memo: vec![],
             memo_bytes: 0,
             drops: HashMap::new(),
@@ -3021,6 +3034,32 @@ impl<'a> FnGen<'a> {
                     _ => s.env_get,
                 };
                 self.heap.uses_sys = true;
+                self.call_rt(target, args, None);
+                self.store(v, Reg::RAX);
+            }
+            "net.sys_file" => {
+                self.heap.uses_sys = true;
+                self.call_rt(self.heap.sys.read, args, None);
+                self.store(v, Reg::RAX);
+            }
+            "net.sys_yield" => self.task_builtin(v, "task.sys_yield", args),
+            n if n.starts_with("net.sys_") => {
+                let s = self.heap.net;
+                let target = match n {
+                    "net.sys_connect" => s.connect,
+                    "net.sys_listen" => s.listen,
+                    "net.sys_accept" => s.accept,
+                    "net.sys_read" => s.read,
+                    "net.sys_write" => s.write,
+                    "net.sys_close" => s.close,
+                    "net.sys_shutdown" => s.shutdown,
+                    "net.sys_wait" => s.wait,
+                    "net.sys_port" => s.port,
+                    "net.sys_resolve" => s.resolve,
+                    _ => s.udp,
+                };
+                self.heap.uses_sys = true;
+                self.heap.uses_net = true;
                 self.call_rt(target, args, None);
                 self.store(v, Reg::RAX);
             }
