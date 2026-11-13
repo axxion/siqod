@@ -722,7 +722,7 @@ pub const MACOS_IMPORTS: &[&str] = &[
     "sigaction",
 ];
 
-fn mac(name: &str) -> Mem {
+pub(crate) fn mac(name: &str) -> Mem {
     Mem::Sym(MACOS_IMPORTS.iter().position(|n| *n == name).unwrap() as u32)
 }
 

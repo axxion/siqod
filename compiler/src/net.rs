@@ -8,7 +8,8 @@
 //! Linux uses system calls and has no resolver to call: `resolve` answers -7
 //! and the library reads `/etc/hosts` and asks a DNS server itself. Windows
 //! uses ws2_32, imported only by programs that use the network; the routines
-//! that create sockets call `WSAStartup` first.
+//! that create sockets call `WSAStartup` first. macOS calls libSystem's socket
+//! functions, imported the same way, and has no resolver to call either.
 
 use crate::codegen::{Runtime, Strings, Target};
 use crate::sys::{Sys, clamp_chunk, enter, free, leave, pair_rr, stack_arg, start, syscall};
@@ -332,15 +333,7 @@ pub fn emit_linux(a: &mut Asm, rt: Runtime, s: Sys, n: Net, strings: &mut String
         leave(a, L_FRAME);
     }
 
-    // resolve: no resolver without a C library; the library has its own.
-    start(a, n.resolve);
-    a.alu_ri(Alu::Sub, Size::B64, Reg::RSP, 8);
-    a.call(s.empty_list);
-    a.mov_rr(Size::B64, Reg::RSI, Reg::RAX);
-    a.mov_ri(Reg::RDI, -7);
-    a.call(s.pair);
-    a.alu_ri(Alu::Add, Size::B64, Reg::RSP, 8);
-    a.ret();
+    emit_no_resolver(a, s, n);
 
     start(a, n.udp);
     {
@@ -410,37 +403,313 @@ pub fn emit_linux(a: &mut Asm, rt: Runtime, s: Sys, n: Net, strings: &mut String
     }
 }
 
+/// resolve: no resolver to call; the library reads `/etc/hosts` and asks a DNS server itself.
+fn emit_no_resolver(a: &mut Asm, s: Sys, n: Net) {
+    start(a, n.resolve);
+    a.alu_ri(Alu::Sub, Size::B64, Reg::RSP, 8);
+    a.call(s.empty_list);
+    a.mov_rr(Size::B64, Reg::RSI, Reg::RAX);
+    a.mov_ri(Reg::RDI, -7);
+    a.call(s.pair);
+    a.alu_ri(Alu::Add, Size::B64, Reg::RSP, 8);
+    a.ret();
+}
+
 // ------------------------------------------------------------ macOS
 
-/// The status of every operation on macOS: `Other(45)` (`ENOTSUP`).
-const UNSUPPORTED: i64 = -1045;
+const MACOS_CODES: [(i32, i64); 11] = [(35, -1), (4, -1), (61, -2), (54, -3), (32, -3), (53, -3), (57, -3), (48, -4), (60, -6), (51, -6), (65, -6)];
+/// A variadic argument at 0 (Darwin passes them on the stack), a socket address or `pollfd` at 16, an
+/// `int` at 32.
+const M_FRAME: i32 = 48;
+const SOL_SOCKET: i64 = 0xFFFF;
+const SO_REUSEADDR: i64 = 4;
+const SO_NOSIGPIPE: i64 = 0x1022;
+const F_SETFD: i64 = 2;
+const F_SETFL: i64 = 4;
+const O_NONBLOCK: i32 = 4;
+const FD_CLOEXEC: i32 = 1;
 
-/// macOS: the libSystem shim does not translate the socket system calls yet (R.4l), so every
-/// operation fails with `UNSUPPORTED`.
-pub fn emit_unsupported(a: &mut Asm, s: Sys, n: Net, strings: &mut Strings) {
-    let empty = strings.get(a, "");
-    for l in [n.connect, n.listen, n.accept, n.write, n.wait, n.port] {
-        start(a, l);
-        a.mov_ri(Reg::RAX, UNSUPPORTED);
-        a.ret();
-    }
-    for l in [n.close, n.shutdown] {
-        start(a, l);
-        a.ret();
-    }
-    for l in [n.read, n.udp, n.resolve] {
-        start(a, l);
-        a.alu_ri(Alu::Sub, Size::B64, Reg::RSP, 8);
-        if l == n.resolve {
-            a.call(s.empty_list);
-            a.mov_rr(Size::B64, Reg::RSI, Reg::RAX);
-        } else {
-            a.lea(Reg::RSI, Mem::Label(empty));
+/// A call of the libSystem function `name`, imported on first use.
+fn lc(a: &mut Asm, imports: &mut Vec<(String, String)>, name: &str) {
+    let i = match imports.iter().position(|(_, n)| n == name) {
+        Some(i) => i,
+        None => {
+            imports.push(("c".into(), name.into()));
+            imports.len() - 1
         }
-        a.mov_ri(Reg::RDI, UNSUPPORTED);
-        a.call(s.pair);
-        a.alu_ri(Alu::Add, Size::B64, Reg::RSP, 8);
-        a.ret();
+    };
+    a.call_m(Mem::Sym(crate::codegen::import_base(Target::MacOS) + i as u32));
+}
+
+/// `rax = status(errno)`.
+fn errno_status(a: &mut Asm, n: Net) {
+    a.call_m(crate::runtime::mac("__error"));
+    a.load_signed(Size::B32, Reg::RDI, Mem::base(Reg::RAX, 0));
+    a.call(n.status);
+}
+
+/// `rax = socket(AF_INET, kind, 0)`, closed on `exec`; jumps to `failed` when it fails.
+fn m_socket(a: &mut Asm, imports: &mut Vec<(String, String)>, kind: i64, failed: Label) {
+    a.mov_ri(Reg::RDI, 2);
+    a.mov_ri(Reg::RSI, kind);
+    a.mov_ri(Reg::RDX, 0);
+    lc(a, imports, "socket");
+    w_check(a, failed);
+    a.mov_rr(Size::B64, Reg::R12, Reg::RAX);
+    m_fcntl(a, imports, Reg::R12, F_SETFD, FD_CLOEXEC);
+}
+
+/// `fcntl(r, cmd, value)`, the value passed as a variadic argument.
+fn m_fcntl(a: &mut Asm, imports: &mut Vec<(String, String)>, r: Reg, cmd: i64, value: i32) {
+    a.store_imm(Size::B64, Mem::base(Reg::RSP, 0), value);
+    a.mov_rr(Size::B64, Reg::RDI, r);
+    a.mov_ri(Reg::RSI, cmd);
+    lc(a, imports, "fcntl");
+}
+
+/// `setsockopt(r, SOL_SOCKET, option, &1, 4)`.
+fn m_option(a: &mut Asm, imports: &mut Vec<(String, String)>, r: Reg, option: i64) {
+    a.store_imm(Size::B32, Mem::base(Reg::RSP, 32), 1);
+    a.mov_rr(Size::B64, Reg::RDI, r);
+    a.mov_ri(Reg::RSI, SOL_SOCKET);
+    a.mov_ri(Reg::RDX, option);
+    a.lea(Reg::RCX, Mem::base(Reg::RSP, 32));
+    a.mov_ri(Reg::R8, 4);
+    lc(a, imports, "setsockopt");
+}
+
+/// The address word `r` as a BSD `sockaddr_in` at 16: its first byte is the length.
+fn m_sockaddr(a: &mut Asm, r: Reg) {
+    sockaddr(a, 16, r);
+    a.store_imm(Size::B16, Mem::base(Reg::RSP, 16), 0x0210);
+}
+
+fn m_close(a: &mut Asm, imports: &mut Vec<(String, String)>, r: Reg) {
+    a.mov_rr(Size::B64, Reg::RDI, r);
+    lc(a, imports, "close");
+}
+
+/// macOS: libSystem's socket functions, imported only by programs that use the network. Sockets do not
+/// raise `SIGPIPE` (`SO_NOSIGPIPE`, as there is no `MSG_NOSIGNAL`); like Linux there is no resolver to
+/// call, the library has its own.
+pub fn emit_macos(a: &mut Asm, rt: Runtime, s: Sys, n: Net, strings: &mut Strings, imports: &mut Vec<(String, String)>) {
+    let empty = strings.get(a, "");
+    emit_status(a, n, &MACOS_CODES);
+
+    // connect: a blocking connect, then the socket is made non-blocking; listen: non-blocking, the
+    // address reusable at once.
+    for listen in [false, true] {
+        start(a, if listen { n.listen } else { n.connect });
+        let (failed, opened_failed) = (a.new_label(), a.new_label());
+        enter(a, M_FRAME);
+        a.mov_rr(Size::B64, Reg::RBX, Reg::RDI);
+        m_socket(a, imports, SOCK_STREAM, failed);
+        m_option(a, imports, Reg::R12, if listen { SO_REUSEADDR } else { SO_NOSIGPIPE });
+        m_sockaddr(a, Reg::RBX);
+        a.mov_rr(Size::B64, Reg::RDI, Reg::R12);
+        a.lea(Reg::RSI, Mem::base(Reg::RSP, 16));
+        a.mov_ri(Reg::RDX, 16);
+        lc(a, imports, if listen { "bind" } else { "connect" });
+        w_check(a, opened_failed);
+        if listen {
+            a.mov_rr(Size::B64, Reg::RDI, Reg::R12);
+            a.mov_ri(Reg::RSI, 128);
+            lc(a, imports, "listen");
+            w_check(a, opened_failed);
+        }
+        m_fcntl(a, imports, Reg::R12, F_SETFL, O_NONBLOCK);
+        a.mov_rr(Size::B64, Reg::RAX, Reg::R12);
+        leave(a, M_FRAME);
+        a.bind(opened_failed);
+        errno_status(a, n);
+        a.mov_rr(Size::B64, Reg::R13, Reg::RAX);
+        m_close(a, imports, Reg::R12);
+        a.mov_rr(Size::B64, Reg::RAX, Reg::R13);
+        leave(a, M_FRAME);
+        a.bind(failed);
+        errno_status(a, n);
+        leave(a, M_FRAME);
+    }
+
+    start(a, n.accept);
+    {
+        let failed = a.new_label();
+        enter(a, M_FRAME);
+        a.mov_ri(Reg::RSI, 0);
+        a.mov_ri(Reg::RDX, 0);
+        lc(a, imports, "accept");
+        w_check(a, failed);
+        a.mov_rr(Size::B64, Reg::R12, Reg::RAX);
+        m_fcntl(a, imports, Reg::R12, F_SETFD, FD_CLOEXEC);
+        m_fcntl(a, imports, Reg::R12, F_SETFL, O_NONBLOCK);
+        m_option(a, imports, Reg::R12, SO_NOSIGPIPE);
+        a.mov_rr(Size::B64, Reg::RAX, Reg::R12);
+        leave(a, M_FRAME);
+        a.bind(failed);
+        errno_status(a, n);
+        leave(a, M_FRAME);
+    }
+
+    start(a, n.read);
+    {
+        let failed = a.new_label();
+        enter(a, M_FRAME);
+        a.mov_rr(Size::B64, Reg::RBX, Reg::RDI);
+        a.mov_rr(Size::B64, Reg::R12, Reg::RSI);
+        a.lea(Reg::RDI, Mem::base(Reg::R12, 16));
+        a.call(rt.alloc);
+        a.mov_rr(Size::B64, Reg::R13, Reg::RAX);
+        a.store_imm(Size::B64, Mem::base(Reg::R13, 0), 1);
+        a.mov_rr(Size::B64, Reg::RDI, Reg::RBX);
+        a.lea(Reg::RSI, Mem::base(Reg::R13, 16));
+        a.mov_rr(Size::B64, Reg::RDX, Reg::R12);
+        a.mov_ri(Reg::RCX, 0);
+        lc(a, imports, "recv");
+        a.test_rr(Size::B64, Reg::RAX, Reg::RAX);
+        a.jcc(Cond::S, failed);
+        a.store(Size::B64, Mem::base(Reg::R13, 8), Reg::RAX);
+        pair_rr(a, s, Reg::RAX, Reg::R13);
+        leave(a, M_FRAME);
+        a.bind(failed);
+        errno_status(a, n);
+        a.mov_rr(Size::B64, Reg::R14, Reg::RAX);
+        free(a, rt, Reg::R13);
+        pair_empty(a, s, Reg::R14, empty);
+        leave(a, M_FRAME);
+    }
+
+    start(a, n.write);
+    {
+        let done = a.new_label();
+        enter(a, M_FRAME);
+        a.load(Size::B64, Reg::RCX, Mem::base(Reg::RSI, 8));
+        a.alu_rr(Alu::Sub, Size::B64, Reg::RCX, Reg::RDX);
+        a.lea(Reg::RSI, Mem::indexed(Reg::RSI, Reg::RDX, 1, 16));
+        a.mov_rr(Size::B64, Reg::RDX, Reg::RCX);
+        a.mov_ri(Reg::RCX, 0);
+        lc(a, imports, "send");
+        a.test_rr(Size::B64, Reg::RAX, Reg::RAX);
+        a.jcc(Cond::Ns, done);
+        errno_status(a, n);
+        a.bind(done);
+        leave(a, M_FRAME);
+    }
+
+    start(a, n.close);
+    enter(a, 0);
+    lc(a, imports, "close");
+    leave(a, 0);
+
+    start(a, n.shutdown);
+    enter(a, 0);
+    a.mov_ri(Reg::RSI, 1);
+    lc(a, imports, "shutdown");
+    leave(a, 0);
+
+    start(a, n.wait);
+    {
+        let (failed, done) = (a.new_label(), a.new_label());
+        enter(a, M_FRAME);
+        a.store(Size::B32, Mem::base(Reg::RSP, 16), Reg::RDI);
+        a.mov_ri(Reg::RAX, 1);
+        a.mov_ri(Reg::RCX, 4);
+        a.test_rr(Size::B64, Reg::RSI, Reg::RSI);
+        a.cmov(Cond::Ne, Size::B64, Reg::RAX, Reg::RCX);
+        a.store(Size::B32, Mem::base(Reg::RSP, 20), Reg::RAX);
+        a.lea(Reg::RDI, Mem::base(Reg::RSP, 16));
+        a.mov_ri(Reg::RSI, 1);
+        lc(a, imports, "poll");
+        w_check(a, failed);
+        a.test_rr(Size::B64, Reg::RAX, Reg::RAX);
+        a.jcc(Cond::E, done);
+        a.mov_ri(Reg::RAX, 1);
+        a.bind(done);
+        leave(a, M_FRAME);
+        a.bind(failed);
+        errno_status(a, n);
+        leave(a, M_FRAME);
+    }
+
+    start(a, n.port);
+    {
+        let failed = a.new_label();
+        enter(a, M_FRAME);
+        a.store_imm(Size::B32, Mem::base(Reg::RSP, 32), 16);
+        a.lea(Reg::RSI, Mem::base(Reg::RSP, 16));
+        a.lea(Reg::RDX, Mem::base(Reg::RSP, 32));
+        lc(a, imports, "getsockname");
+        w_check(a, failed);
+        a.load(Size::B32, Reg::RAX, Mem::base(Reg::RSP, 16));
+        leave(a, M_FRAME);
+        a.bind(failed);
+        errno_status(a, n);
+        leave(a, M_FRAME);
+    }
+
+    emit_no_resolver(a, s, n);
+
+    start(a, n.udp);
+    {
+        let (failed, opened_failed, closed_failed, timeout, read_failed) = (a.new_label(), a.new_label(), a.new_label(), a.new_label(), a.new_label());
+        enter(a, M_FRAME);
+        a.mov_rr(Size::B64, Reg::RBX, Reg::RDI);
+        a.mov_rr(Size::B64, Reg::R14, Reg::RSI);
+        a.mov_rr(Size::B64, Reg::R13, Reg::RDX);
+        m_socket(a, imports, SOCK_DGRAM, failed);
+        m_sockaddr(a, Reg::RBX);
+        a.mov_rr(Size::B64, Reg::RDI, Reg::R12);
+        a.lea(Reg::RSI, Mem::base(Reg::R14, 16));
+        a.load(Size::B64, Reg::RDX, Mem::base(Reg::R14, 8));
+        a.mov_ri(Reg::RCX, 0);
+        a.lea(Reg::R8, Mem::base(Reg::RSP, 16));
+        a.mov_ri(Reg::R9, 16);
+        lc(a, imports, "sendto");
+        a.test_rr(Size::B64, Reg::RAX, Reg::RAX);
+        a.jcc(Cond::S, opened_failed);
+        a.store(Size::B32, Mem::base(Reg::RSP, 16), Reg::R12);
+        a.store_imm(Size::B32, Mem::base(Reg::RSP, 20), 1);
+        a.lea(Reg::RDI, Mem::base(Reg::RSP, 16));
+        a.mov_ri(Reg::RSI, 1);
+        a.mov_rr(Size::B64, Reg::RDX, Reg::R13);
+        lc(a, imports, "poll");
+        w_check(a, opened_failed);
+        a.test_rr(Size::B64, Reg::RAX, Reg::RAX);
+        a.jcc(Cond::E, timeout);
+        a.mov_ri(Reg::RDI, DATAGRAM as i64 + 16);
+        a.call(rt.alloc);
+        a.mov_rr(Size::B64, Reg::R15, Reg::RAX);
+        a.store_imm(Size::B64, Mem::base(Reg::R15, 0), 1);
+        a.mov_rr(Size::B64, Reg::RDI, Reg::R12);
+        a.lea(Reg::RSI, Mem::base(Reg::R15, 16));
+        a.mov_ri(Reg::RDX, DATAGRAM as i64);
+        a.mov_ri(Reg::RCX, 0);
+        lc(a, imports, "recv");
+        a.test_rr(Size::B64, Reg::RAX, Reg::RAX);
+        a.jcc(Cond::S, read_failed);
+        a.store(Size::B64, Mem::base(Reg::R15, 8), Reg::RAX);
+        a.mov_rr(Size::B64, Reg::RBX, Reg::RAX);
+        m_close(a, imports, Reg::R12);
+        pair_rr(a, s, Reg::RBX, Reg::R15);
+        leave(a, M_FRAME);
+        a.bind(read_failed);
+        errno_status(a, n);
+        a.mov_rr(Size::B64, Reg::RBX, Reg::RAX);
+        free(a, rt, Reg::R15);
+        a.jmp(closed_failed);
+        a.bind(timeout);
+        a.mov_ri(Reg::RBX, -6);
+        a.jmp(closed_failed);
+        a.bind(opened_failed);
+        errno_status(a, n);
+        a.mov_rr(Size::B64, Reg::RBX, Reg::RAX);
+        a.bind(closed_failed);
+        m_close(a, imports, Reg::R12);
+        pair_empty(a, s, Reg::RBX, empty);
+        leave(a, M_FRAME);
+        a.bind(failed);
+        errno_status(a, n);
+        pair_empty(a, s, Reg::RAX, empty);
+        leave(a, M_FRAME);
     }
 }
 

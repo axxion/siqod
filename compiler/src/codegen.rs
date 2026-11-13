@@ -239,7 +239,7 @@ pub fn compile(prog: &Program, cx: &mut TyCtx, target: Target, opts: crate::runt
             match target {
                 Target::Windows => crate::net::emit_windows(&mut asm, rt, heap.sys, heap.net, &mut strings, &mut heap.imports),
                 Target::Linux => crate::net::emit_linux(&mut asm, rt, heap.sys, heap.net, &mut strings),
-                Target::MacOS => crate::net::emit_unsupported(&mut asm, heap.sys, heap.net, &mut strings),
+                Target::MacOS => crate::net::emit_macos(&mut asm, rt, heap.sys, heap.net, &mut strings, &mut heap.imports),
                 Target::Jit => {}
             }
         }

@@ -2,7 +2,8 @@
 // exchanges and the system's resolver. Results below zero are statuses (-1 not ready yet, -2 refused, -3
 // reset, -4 in use, -5 not found, -6 unreachable or timed out, -7 no resolver, -1000 minus other system
 // codes); a socket address travels as one word, the first 8 bytes of a `sockaddr_in`. Linux uses system
-// calls and has no resolver (the library has its own); Windows imports ws2_32 on first use.
+// calls and has no resolver (the library has its own); Windows imports ws2_32 and macOS libSystem's socket
+// functions on first use.
 use pkg.runtime
 use pkg.sys
 use pkg.x64
@@ -295,15 +296,7 @@ a.bind(failed)
 neg_status(mut a,n)
 sys.leave(mut a,L_FRAME)
 }
-// resolve: no resolver without a C library; the library has its own.
-sys.start(mut a,n.resolve)
-a.alu_ri(x64.ALU_SUB,B64,RSP,8)
-a.call(s.empty_list)
-a.mov_rr(B64,RSI,RAX)
-a.mov_ri(RDI,-7)
-a.call(s.pair)
-a.alu_ri(x64.ALU_ADD,B64,RSP,8)
-a.ret()
+emit_no_resolver(mut a,s,n)
 sys.start(mut a,n.udp)
 if true{
 let failed=a.new_label()
@@ -375,35 +368,304 @@ pair_empty(mut a,s,RAX,empty)
 sys.leave(mut a,L_FRAME)
 }
 }
-// ------------------------------------------------------------ macOS
-// The status of every operation on macOS: `Other(45)` (`ENOTSUP`).
-const UNSUPPORTED=-1045
-// macOS: the libSystem shim does not translate the socket system calls yet (R.4l), so every operation
-// fails with `UNSUPPORTED`.
-pub fn emit_unsupported(mut a:x64.Asm,s:sys.Sys,n:Net,mut strings:runtime.Strings){
-let empty=runtime.str_label(mut a,mut strings,"")
-for l in[n.connect,n.listen,n.accept,n.write,n.wait,n.port]{
-sys.start(mut a,l)
-a.mov_ri(RAX,UNSUPPORTED)
-a.ret()
-}
-for l in[n.close,n.shutdown]{
-sys.start(mut a,l)
-a.ret()
-}
-for l in[n.read,n.udp,n.resolve]{
-sys.start(mut a,l)
+// resolve: no resolver to call; the library reads `/etc/hosts` and asks a DNS server itself.
+fn emit_no_resolver(mut a:x64.Asm,s:sys.Sys,n:Net){
+sys.start(mut a,n.resolve)
 a.alu_ri(x64.ALU_SUB,B64,RSP,8)
-if l==n.resolve{
 a.call(s.empty_list)
 a.mov_rr(B64,RSI,RAX)
-}else{
-a.lea(RSI,x64.Mem.MLabel(empty))
-}
-a.mov_ri(RDI,UNSUPPORTED)
+a.mov_ri(RDI,-7)
 a.call(s.pair)
 a.alu_ri(x64.ALU_ADD,B64,RSP,8)
 a.ret()
+}
+// ------------------------------------------------------------ macOS
+fn macos_codes()->List[(Int,Int)]{
+[(35,-1),(4,-1),(61,-2),(54,-3),(32,-3),(53,-3),(57,-3),(48,-4),(60,-6),(51,-6),(65,-6)]
+}
+// A variadic argument at 0 (Darwin passes them on the stack), a socket address or `pollfd` at 16, an `int`
+// at 32.
+const M_FRAME=48
+const SOL_SOCKET=0xFFFF
+const SO_REUSEADDR=4
+const SO_NOSIGPIPE=0x1022
+const F_SETFD=2
+const F_SETFL=4
+const O_NONBLOCK=4
+const FD_CLOEXEC=1
+// A call of the libSystem function `name`, imported on first use.
+fn lc(mut a:x64.Asm,mut im:Imports,name:Str){
+var index=-1
+for k in 0..im.names.len(){
+if index<0 and im.names[k]==name{
+index=k
+}
+}
+if index<0{
+im.names.push(name)
+index=im.names.len()-1
+}
+a.call_m(x64.Mem.MSym(runtime.macos_imports().len()+index))
+}
+// `rax = status(errno)`.
+fn errno_status(mut a:x64.Asm,n:Net){
+a.call_m(runtime.mac("__error"))
+a.load_signed(B32,RDI,x64.mem_base(RAX,0))
+a.call(n.status)
+}
+// `rax = socket(AF_INET, kind, 0)`, closed on `exec`; jumps to `failed` when it fails.
+fn m_socket(mut a:x64.Asm,mut im:Imports,kind:Int,failed:Int){
+a.mov_ri(RDI,2)
+a.mov_ri(RSI,kind)
+a.mov_ri(RDX,0)
+lc(mut a,mut im,"socket")
+w_check(mut a,failed)
+a.mov_rr(B64,R12,RAX)
+m_fcntl(mut a,mut im,R12,F_SETFD,FD_CLOEXEC)
+}
+// `fcntl(r, cmd, value)`, the value passed as a variadic argument.
+fn m_fcntl(mut a:x64.Asm,mut im:Imports,r:Int,cmd:Int,value:Int){
+a.store_imm(B64,x64.mem_base(RSP,0),value)
+a.mov_rr(B64,RDI,r)
+a.mov_ri(RSI,cmd)
+lc(mut a,mut im,"fcntl")
+}
+// `setsockopt(r, SOL_SOCKET, option, &1, 4)`.
+fn m_option(mut a:x64.Asm,mut im:Imports,r:Int,option:Int){
+a.store_imm(B32,x64.mem_base(RSP,32),1)
+a.mov_rr(B64,RDI,r)
+a.mov_ri(RSI,SOL_SOCKET)
+a.mov_ri(RDX,option)
+a.lea(RCX,x64.mem_base(RSP,32))
+a.mov_ri(R8,4)
+lc(mut a,mut im,"setsockopt")
+}
+// The address word `r` as a BSD `sockaddr_in` at 16: its first byte is the length.
+fn m_sockaddr(mut a:x64.Asm,r:Int){
+sockaddr(mut a,16,r)
+a.store_imm(x64.Size.B16,x64.mem_base(RSP,16),0x0210)
+}
+fn m_close(mut a:x64.Asm,mut im:Imports,r:Int){
+a.mov_rr(B64,RDI,r)
+lc(mut a,mut im,"close")
+}
+// macOS: libSystem's socket functions, imported only by programs that use the network. Sockets do not raise
+// `SIGPIPE` (`SO_NOSIGPIPE`, as there is no `MSG_NOSIGNAL`); like Linux there is no resolver to call, the
+// library has its own.
+pub fn emit_macos(mut a:x64.Asm,rt:runtime.Runtime,s:sys.Sys,n:Net,mut strings:runtime.Strings,mut im:Imports){
+let empty=runtime.str_label(mut a,mut strings,"")
+emit_status(mut a,n,macos_codes())
+// connect: a blocking connect, then the socket is made non-blocking; listen: non-blocking, the address
+// reusable at once.
+for listen in[false,true]{
+sys.start(mut a,if listen{n.listen}else{n.connect})
+let failed=a.new_label()
+let opened_failed=a.new_label()
+sys.enter(mut a,M_FRAME)
+a.mov_rr(B64,RBX,RDI)
+m_socket(mut a,mut im,SOCK_STREAM,failed)
+m_option(mut a,mut im,R12,if listen{SO_REUSEADDR}else{SO_NOSIGPIPE})
+m_sockaddr(mut a,RBX)
+a.mov_rr(B64,RDI,R12)
+a.lea(RSI,x64.mem_base(RSP,16))
+a.mov_ri(RDX,16)
+lc(mut a,mut im,if listen{"bind"}else{"connect"})
+w_check(mut a,opened_failed)
+if listen{
+a.mov_rr(B64,RDI,R12)
+a.mov_ri(RSI,128)
+lc(mut a,mut im,"listen")
+w_check(mut a,opened_failed)
+}
+m_fcntl(mut a,mut im,R12,F_SETFL,O_NONBLOCK)
+a.mov_rr(B64,RAX,R12)
+sys.leave(mut a,M_FRAME)
+a.bind(opened_failed)
+errno_status(mut a,n)
+a.mov_rr(B64,R13,RAX)
+m_close(mut a,mut im,R12)
+a.mov_rr(B64,RAX,R13)
+sys.leave(mut a,M_FRAME)
+a.bind(failed)
+errno_status(mut a,n)
+sys.leave(mut a,M_FRAME)
+}
+sys.start(mut a,n.accept)
+if true{
+let failed=a.new_label()
+sys.enter(mut a,M_FRAME)
+a.mov_ri(RSI,0)
+a.mov_ri(RDX,0)
+lc(mut a,mut im,"accept")
+w_check(mut a,failed)
+a.mov_rr(B64,R12,RAX)
+m_fcntl(mut a,mut im,R12,F_SETFD,FD_CLOEXEC)
+m_fcntl(mut a,mut im,R12,F_SETFL,O_NONBLOCK)
+m_option(mut a,mut im,R12,SO_NOSIGPIPE)
+a.mov_rr(B64,RAX,R12)
+sys.leave(mut a,M_FRAME)
+a.bind(failed)
+errno_status(mut a,n)
+sys.leave(mut a,M_FRAME)
+}
+sys.start(mut a,n.read)
+if true{
+let failed=a.new_label()
+sys.enter(mut a,M_FRAME)
+a.mov_rr(B64,RBX,RDI)
+a.mov_rr(B64,R12,RSI)
+a.lea(RDI,x64.mem_base(R12,16))
+a.call(rt.alloc)
+a.mov_rr(B64,R13,RAX)
+a.store_imm(B64,x64.mem_base(R13,0),1)
+a.mov_rr(B64,RDI,RBX)
+a.lea(RSI,x64.mem_base(R13,16))
+a.mov_rr(B64,RDX,R12)
+a.mov_ri(RCX,0)
+lc(mut a,mut im,"recv")
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_S,failed)
+a.store(B64,x64.mem_base(R13,8),RAX)
+sys.pair_rr(mut a,s,RAX,R13)
+sys.leave(mut a,M_FRAME)
+a.bind(failed)
+errno_status(mut a,n)
+a.mov_rr(B64,R14,RAX)
+sys.free(mut a,rt,R13)
+pair_empty(mut a,s,R14,empty)
+sys.leave(mut a,M_FRAME)
+}
+sys.start(mut a,n.write)
+if true{
+let done=a.new_label()
+sys.enter(mut a,M_FRAME)
+a.load(B64,RCX,x64.mem_base(RSI,8))
+a.alu_rr(x64.ALU_SUB,B64,RCX,RDX)
+a.lea(RSI,x64.mem_indexed(RSI,RDX,1,16))
+a.mov_rr(B64,RDX,RCX)
+a.mov_ri(RCX,0)
+lc(mut a,mut im,"send")
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_NS,done)
+errno_status(mut a,n)
+a.bind(done)
+sys.leave(mut a,M_FRAME)
+}
+sys.start(mut a,n.close)
+sys.enter(mut a,0)
+lc(mut a,mut im,"close")
+sys.leave(mut a,0)
+sys.start(mut a,n.shutdown)
+sys.enter(mut a,0)
+a.mov_ri(RSI,1)
+lc(mut a,mut im,"shutdown")
+sys.leave(mut a,0)
+sys.start(mut a,n.wait)
+if true{
+let failed=a.new_label()
+let done=a.new_label()
+sys.enter(mut a,M_FRAME)
+a.store(B32,x64.mem_base(RSP,16),RDI)
+a.mov_ri(RAX,1)
+a.mov_ri(RCX,4)
+a.test_rr(B64,RSI,RSI)
+a.cmov(x64.CC_NE,B64,RAX,RCX)
+a.store(B32,x64.mem_base(RSP,20),RAX)
+a.lea(RDI,x64.mem_base(RSP,16))
+a.mov_ri(RSI,1)
+lc(mut a,mut im,"poll")
+w_check(mut a,failed)
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_E,done)
+a.mov_ri(RAX,1)
+a.bind(done)
+sys.leave(mut a,M_FRAME)
+a.bind(failed)
+errno_status(mut a,n)
+sys.leave(mut a,M_FRAME)
+}
+sys.start(mut a,n.port)
+if true{
+let failed=a.new_label()
+sys.enter(mut a,M_FRAME)
+a.store_imm(B32,x64.mem_base(RSP,32),16)
+a.lea(RSI,x64.mem_base(RSP,16))
+a.lea(RDX,x64.mem_base(RSP,32))
+lc(mut a,mut im,"getsockname")
+w_check(mut a,failed)
+a.load(B32,RAX,x64.mem_base(RSP,16))
+sys.leave(mut a,M_FRAME)
+a.bind(failed)
+errno_status(mut a,n)
+sys.leave(mut a,M_FRAME)
+}
+emit_no_resolver(mut a,s,n)
+sys.start(mut a,n.udp)
+if true{
+let failed=a.new_label()
+let opened_failed=a.new_label()
+let closed_failed=a.new_label()
+let timeout=a.new_label()
+let read_failed=a.new_label()
+sys.enter(mut a,M_FRAME)
+a.mov_rr(B64,RBX,RDI)
+a.mov_rr(B64,R14,RSI)
+a.mov_rr(B64,R13,RDX)
+m_socket(mut a,mut im,SOCK_DGRAM,failed)
+m_sockaddr(mut a,RBX)
+a.mov_rr(B64,RDI,R12)
+a.lea(RSI,x64.mem_base(R14,16))
+a.load(B64,RDX,x64.mem_base(R14,8))
+a.mov_ri(RCX,0)
+a.lea(R8,x64.mem_base(RSP,16))
+a.mov_ri(R9,16)
+lc(mut a,mut im,"sendto")
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_S,opened_failed)
+a.store(B32,x64.mem_base(RSP,16),R12)
+a.store_imm(B32,x64.mem_base(RSP,20),1)
+a.lea(RDI,x64.mem_base(RSP,16))
+a.mov_ri(RSI,1)
+a.mov_rr(B64,RDX,R13)
+lc(mut a,mut im,"poll")
+w_check(mut a,opened_failed)
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_E,timeout)
+a.mov_ri(RDI,DATAGRAM+16)
+a.call(rt.alloc)
+a.mov_rr(B64,R15,RAX)
+a.store_imm(B64,x64.mem_base(R15,0),1)
+a.mov_rr(B64,RDI,R12)
+a.lea(RSI,x64.mem_base(R15,16))
+a.mov_ri(RDX,DATAGRAM)
+a.mov_ri(RCX,0)
+lc(mut a,mut im,"recv")
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_S,read_failed)
+a.store(B64,x64.mem_base(R15,8),RAX)
+a.mov_rr(B64,RBX,RAX)
+m_close(mut a,mut im,R12)
+sys.pair_rr(mut a,s,RBX,R15)
+sys.leave(mut a,M_FRAME)
+a.bind(read_failed)
+errno_status(mut a,n)
+a.mov_rr(B64,RBX,RAX)
+sys.free(mut a,rt,R15)
+a.jmp(closed_failed)
+a.bind(timeout)
+a.mov_ri(RBX,-6)
+a.jmp(closed_failed)
+a.bind(opened_failed)
+errno_status(mut a,n)
+a.mov_rr(B64,RBX,RAX)
+a.bind(closed_failed)
+m_close(mut a,mut im,R12)
+pair_empty(mut a,s,RBX,empty)
+sys.leave(mut a,M_FRAME)
+a.bind(failed)
+errno_status(mut a,n)
+pair_empty(mut a,s,RAX,empty)
+sys.leave(mut a,M_FRAME)
 }
 }
 // ------------------------------------------------------------ Windows
