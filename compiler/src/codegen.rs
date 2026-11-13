@@ -33,7 +33,7 @@
 
 use std::collections::HashMap;
 
-use crate::sir::{BinOp, BlockId, Const, Func, FuncId, Inst, Program, Term, UnOp, Value, ValueDef};
+use crate::sir::{BinOp, BlockId, Const, Func, FuncId, Inst, Program, SrcFile, Term, UnOp, Value, ValueDef};
 use crate::tyctx::TyCtx;
 use crate::types::{IntTy, Ty, TyId};
 use crate::x64::{Alu, Asm, Cond, Label, Mem, Reg, Shift, Size, Sse, Unary, Xmm};
@@ -125,6 +125,10 @@ pub struct Runtime {
     pub trap_code: Label,
     pub alloc: Label,
     pub free: Label,
+    /// The table of return addresses for traces (`trace_table`).
+    pub trace: Label,
+    /// The start of the code: table offsets count from it.
+    pub code: Label,
 }
 
 /// Static string objects, laid out like heap strings: `[rc = -1 | len | bytes]`.
@@ -177,15 +181,19 @@ pub fn compile(prog: &Program, cx: &mut TyCtx, target: Target, opts: crate::runt
     let rt = match target {
         Target::Jit => None,
         Target::Windows | Target::Linux | Target::MacOS => {
-            Some(Runtime { print: asm.new_label(), trap: asm.new_label(), trap_code: asm.new_label(), alloc: asm.new_label(), free: asm.new_label() })
+            Some(Runtime { print: asm.new_label(), trap: asm.new_label(), trap_code: asm.new_label(), alloc: asm.new_label(), free: asm.new_label(), trace: asm.new_label(), code: asm.new_label() })
         }
     };
+    if let Some(rt) = rt {
+        asm.bind(rt.code);
+    }
     let mut strings = Strings::default();
     let mut heap = HeapCtx::new(&mut asm);
     heap.libs = prog.externs.clone();
     heap.target = target;
     let mut errs = vec![];
     let mut traps = vec![];
+    let mut trace = Trace::default();
     // Executables contain what `main` reaches; tests compile everything they can.
     let needed = match (target, prog.main) {
         (Target::Jit, _) => (0..prog.funcs.len()).collect::<Vec<_>>(),
@@ -209,7 +217,7 @@ pub fn compile(prog: &Program, cx: &mut TyCtx, target: Target, opts: crate::runt
         }
         asm.align(16, 0xCC);
         asm.bind(labels[&FuncId(i as u32)]);
-        let mut g = FnGen::new(f, cx, &mut asm, &labels, &mut traps, rt, &mut strings, &mut heap, &layouts);
+        let mut g = FnGen::new(f, cx, &mut asm, &labels, &mut traps, rt, &mut strings, &mut heap, &layouts, &mut trace, &prog.files);
         g.emit_function();
     }
     if !errs.is_empty() {
@@ -245,6 +253,9 @@ pub fn compile(prog: &Program, cx: &mut TyCtx, target: Target, opts: crate::runt
         (Target::MacOS, Some(rt)) => Some(crate::runtime::emit_macos(&mut asm, labels[&prog.main.unwrap()], rt, &mut strings, opts)),
         _ => None,
     };
+    if let Some(rt) = rt {
+        trace_table(&mut asm, rt, &trace, &prog.files);
+    }
     strings.emit(&mut asm);
     asm.finish().map_err(|e| vec![e])?;
     let data_size = match rt {
@@ -254,6 +265,69 @@ pub fn compile(prog: &Program, cx: &mut TyCtx, target: Target, opts: crate::runt
         None => 0,
     };
     Ok(Native { asm, funcs: labels, traps, entry, data_size, imports: heap.imports, funcs_end })
+}
+
+/// Return addresses in the generated functions, for the call trace a trap prints.
+#[derive(Default)]
+pub struct Trace {
+    /// Each function's name and depth: the bytes from its stack pointer (in the body) to its return address.
+    pub funcs: Vec<(String, u32)>,
+    /// (code offset after the call, function, file + 1 or 0, line, bytes of stack arguments of the call)
+    pub sites: Vec<(u32, u32, u32, u32, u32)>,
+}
+
+/// The file (index + 1) and 1-based line of source position `at` (`ValueData::at`), or (0, 0)
+/// when it has none or lies outside the program's files (the standard library).
+pub fn line_of(files: &[SrcFile], at: u32) -> (u32, u32) {
+    if at == 0 {
+        return (0, 0);
+    }
+    let pos = at - 1;
+    for (i, f) in files.iter().enumerate() {
+        if f.lo <= pos && pos < f.hi {
+            return (i as u32 + 1, f.lines.iter().filter(|&&s| s <= pos).count() as u32);
+        }
+    }
+    (0, 0)
+}
+
+/// The trace table at `rt.trace`: the number of sites, then per site 24 bytes (return offset from
+/// `rt.code`, offset of its function's record, offset of its file's name or 0, line, bytes of stack
+/// arguments, 0), per function 8 bytes (offset of its name, depth), then the names as string
+/// objects. Offsets count from the start of the table. Files are named without their directory.
+pub fn trace_table(a: &mut Asm, rt: Runtime, trace: &Trace, files: &[SrcFile]) {
+    let names_at = 8 + 24 * trace.sites.len() + 8 * trace.funcs.len();
+    let mut names: Vec<u8> = vec![];
+    let mut name = |s: &str| -> u32 {
+        let off = (names_at + names.len()) as u32;
+        names.extend((-1i64).to_le_bytes());
+        names.extend((s.len() as i64).to_le_bytes());
+        names.extend(s.as_bytes());
+        while names.len() % 8 != 0 {
+            names.push(0);
+        }
+        off
+    };
+    let fnames: Vec<u32> = trace.funcs.iter().map(|(n, _)| name(n)).collect();
+    let files_at: Vec<u32> = files.iter().map(|f| name(f.name.rsplit(['/', '\\']).next().unwrap_or(&f.name))).collect();
+    let mut out: Vec<u8> = vec![];
+    let word = |out: &mut Vec<u8>, x: u32| out.extend(x.to_le_bytes());
+    word(&mut out, trace.sites.len() as u32);
+    word(&mut out, 0);
+    for &(ret, func, file, line, extra) in &trace.sites {
+        let file_off = if file == 0 { 0 } else { files_at[file as usize - 1] };
+        for x in [ret, (8 + 24 * trace.sites.len() + 8 * func as usize) as u32, file_off, line, extra, 0] {
+            word(&mut out, x);
+        }
+    }
+    for (k, (_, depth)) in trace.funcs.iter().enumerate() {
+        word(&mut out, fnames[k]);
+        word(&mut out, *depth);
+    }
+    out.extend(names);
+    a.align(8, 0);
+    a.bind(rt.trace);
+    a.data(&out);
 }
 
 /// Where the memo tables start in the data area: after the runtime's data and the task area, on a cache line.
@@ -762,12 +836,18 @@ struct FnGen<'a> {
     frameless: bool,
     /// Out-of-line paths emitted after the function.
     cold: Vec<(Label, Cold)>,
+    trace: &'a mut Trace,
+    files: &'a [SrcFile],
+    /// This function's index in `trace.funcs`.
+    index: u32,
+    /// Source position of the instruction being compiled (`ValueData::at`).
+    at: u32,
 }
 
 /// A path that runs rarely and so sits after the function's code.
 enum Cold {
-    /// A trap with a message (one per message).
-    Trap(String),
+    /// A trap with a message and source position (one per message and line).
+    Trap(String, u32),
     /// Call `target` with `args` and `extra`, store the result, and go back.
     Call { target: Label, args: Vec<Value>, extra: Vec<RtArg>, result: Option<Value>, back: Label },
 }
@@ -791,6 +871,8 @@ impl<'a> FnGen<'a> {
         strings: &'a mut Strings,
         heap: &'a mut HeapCtx,
         layouts: &'a Layouts,
+        trace: &'a mut Trace,
+        files: &'a [SrcFile],
     ) -> Self {
         let order = f.rpo();
         let (imm, mut elided) = analyze(f, cx, &order);
@@ -829,8 +911,11 @@ impl<'a> FnGen<'a> {
         let simple = order.iter().all(|&b| {
             f.block(b).insts.iter().all(|&v| matches!(&f.values[v.0 as usize].def, ValueDef::Inst(Inst::Const(_) | Inst::Bin(..) | Inst::Un(..))))
         });
-        let mut g = FnGen { f, cx, a, funcs, traps, rt, strings, heap, layouts, concat_base: slots, loc, saved, blocks, order, frame: 0, imm, elided, rets, frameless, cold: vec![] };
+        let mut g = FnGen { f, cx, a, funcs, traps, rt, strings, heap, layouts, concat_base: slots, loc, saved, blocks, order, frame: 0, imm, elided, rets, frameless, cold: vec![], index: trace.funcs.len() as u32, trace, files, at: 0 };
         g.prologue(slots + concat_parts, simple);
+        // The return address sits above the frame, the saved registers and the frame pointer.
+        let depth = g.frame as u32 + 8 * (g.saved.len() as u32 + u32::from(!g.frameless));
+        g.trace.funcs.push((f.name.clone(), depth));
         g
     }
 
@@ -912,7 +997,10 @@ impl<'a> FnGen<'a> {
         for (l, c) in std::mem::take(&mut self.cold) {
             self.a.bind(l);
             match c {
-                Cold::Trap(msg) => self.trap(&msg),
+                Cold::Trap(msg, at) => {
+                    self.at = at;
+                    self.trap(&msg)
+                }
                 Cold::Call { target, args, extra, result, back } => {
                     self.call_rt_then(target, &args, &extra);
                     if let Some(v) = result {
@@ -1055,6 +1143,16 @@ impl<'a> FnGen<'a> {
 
     // -------------------------------------------------------- traps
 
+    /// Record the return address of the call just emitted, for the trace of a trap; `extra` bytes
+    /// of stack arguments sit between it and the body's stack pointer.
+    fn site(&mut self, extra: i32) {
+        if self.rt.is_none() {
+            return;
+        }
+        let (file, line) = line_of(self.files, self.at);
+        self.trace.sites.push((self.a.pos() as u32, self.index, file, line, extra as u32));
+    }
+
     fn trap(&mut self, msg: &str) {
         self.traps.push((self.a.pos(), msg.to_string()));
         match self.rt {
@@ -1062,6 +1160,7 @@ impl<'a> FnGen<'a> {
                 let l = self.strings.get(self.a, msg);
                 self.a.lea(Reg::RDI, Mem::Label(l));
                 self.a.call(rt.trap);
+                self.site(0);
             }
             None => self.a.ud2(),
         }
@@ -1069,12 +1168,14 @@ impl<'a> FnGen<'a> {
 
     /// Jump to an out-of-line trap (after the function's code) when `c` holds.
     fn trap_if(&mut self, c: Cond, msg: &str) {
-        let known = self.cold.iter().find(|(_, k)| matches!(k, Cold::Trap(m) if m == msg)).map(|(l, _)| *l);
+        // One stub per message and source line, so that the trace names the line.
+        let line = line_of(self.files, self.at);
+        let known = self.cold.iter().find(|(_, k)| matches!(k, Cold::Trap(m, at) if m == msg && line_of(self.files, *at) == line)).map(|(l, _)| *l);
         let l = match known {
             Some(l) => l,
             None => {
                 let l = self.a.new_label();
-                self.cold.push((l, Cold::Trap(msg.to_string())));
+                self.cold.push((l, Cold::Trap(msg.to_string(), self.at)));
                 l
             }
         };
@@ -1108,6 +1209,7 @@ impl<'a> FnGen<'a> {
             if self.elided[v.0 as usize] {
                 continue;
             }
+            self.at = self.f.values[v.0 as usize].at;
             self.inst(v, inst.clone());
         }
         match self.f.block(b).term.clone().unwrap() {
@@ -1142,7 +1244,10 @@ impl<'a> FnGen<'a> {
                 }
                 self.epilogue();
             }
-            Term::Trap(m) => self.trap(&m),
+            Term::Trap(m, at) => {
+                self.at = at;
+                self.trap(&m)
+            }
             Term::Unreachable => self.trap("entered unreachable code"),
         }
     }
@@ -1357,6 +1462,7 @@ impl<'a> FnGen<'a> {
                 let frame = self.push_stack_args(0, &stack);
                 self.parallel_move(moves);
                 self.a.call(self.funcs[&fid]);
+                self.site(frame);
                 if frame > 0 {
                     self.a.alu_ri(Alu::Add, Size::B64, Reg::RSP, frame);
                 }
@@ -2727,6 +2833,7 @@ impl<'a> FnGen<'a> {
                 self.parallel_move(moves);
                 self.a.load(Size::B64, SCRATCH, Mem::base(Reg::RDI, 8));
                 self.a.call_r(SCRATCH);
+                self.site(0);
                 match self.class(v) {
                     Class::Float => self.fstore(v, Xmm(0)),
                     Class::Int(_) => self.store(v, Reg::RAX),

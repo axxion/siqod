@@ -408,7 +408,7 @@ fn insert_func(f: &mut Func, cx: &TyCtx, borrowed: &[Vec<bool>]) {
 /// Create a value for an inserted instruction without placing it in a block.
 fn f_push(f: &mut Func, inst: Inst, ty: TyId) -> Value {
     let v = Value(f.values.len() as u32);
-    f.values.push(crate::sir::ValueData { ty, def: ValueDef::Inst(inst) });
+    f.values.push(crate::sir::ValueData { ty, def: ValueDef::Inst(inst), at: 0 });
     v
 }
 

@@ -677,7 +677,8 @@ impl<'l, 'a> FnLower<'l, 'a> {
         s
     }
 
-    fn finish(self) -> Func {
+    fn finish(mut self) -> Func {
+        self.f.pos = 0;
         self.f
     }
 
@@ -752,7 +753,7 @@ impl<'l, 'a> FnLower<'l, 'a> {
         } else if self.preds[b.0 as usize].is_empty() {
             // Unreachable code: any value will do.
             let val = Value(self.f.values.len() as u32);
-            self.f.values.push(sir::ValueData { ty, def: sir::ValueDef::Inst(Inst::Const(Const::Unit)) });
+            self.f.values.push(sir::ValueData { ty, def: sir::ValueDef::Inst(Inst::Const(Const::Unit)), at: 0 });
             self.f.blocks[b.0 as usize].insts.insert(0, val);
             val
         } else {
@@ -840,7 +841,9 @@ impl<'l, 'a> FnLower<'l, 'a> {
         self.seal(ok);
         self.seal(fail);
         self.switch_to(fail);
-        self.term(Term::Trap(msg));
+        // At the condition: a contract is checked outside the expressions it is written in.
+        let at = if self.f.values[cond.0 as usize].at != 0 { self.f.values[cond.0 as usize].at } else { self.f.pos };
+        self.term(Term::Trap(msg, at));
         self.switch_to(ok);
     }
 
@@ -906,6 +909,14 @@ impl<'l, 'a> FnLower<'l, 'a> {
     }
 
     fn stmt(&mut self, s: &'a Stmt) -> Option<Value> {
+        let saved = self.f.pos;
+        self.f.pos = s.span.lo + 1;
+        let v = self.stmt_kind(s);
+        self.f.pos = saved;
+        v
+    }
+
+    fn stmt_kind(&mut self, s: &'a Stmt) -> Option<Value> {
         match &s.kind {
             StmtKind::Let { pat, init, .. } => {
                 let v = self.expr(init);
@@ -1230,7 +1241,16 @@ impl<'l, 'a> FnLower<'l, 'a> {
 
     // ------------------------------------------------------------ expressions
 
+    /// Lower e; the values it makes carry its position (`ValueData::at`).
     fn expr(&mut self, e: &'a Expr) -> Value {
+        let saved = self.f.pos;
+        self.f.pos = e.span.lo + 1;
+        let v = self.expr_kind(e);
+        self.f.pos = saved;
+        v
+    }
+
+    fn expr_kind(&mut self, e: &'a Expr) -> Value {
         let t = self.ty_of(e);
         match &e.kind {
             ExprKind::Int(v) => self.emit(Inst::Const(Const::Int(*v as i128)), t),
@@ -2337,7 +2357,7 @@ impl<'l, 'a> FnLower<'l, 'a> {
             _ => return None,
         };
         let Some(k) = self.info_index(vals[0], recv) else {
-            self.term(Term::Trap("reflection info used outside its `comptime for`".into()));
+            self.term(Term::Trap("reflection info used outside its `comptime for`".into(), self.f.pos));
             return Some(self.emit(Inst::Const(Const::Unit), t));
         };
         let x = vals[1];
@@ -2455,7 +2475,7 @@ impl<'l, 'a> FnLower<'l, 'a> {
         let item = self.l.module.items.iter().position(|i| matches!(&i.kind, ItemKind::Fn(f) if f.name.name == fname));
         let Some(item) = item else {
             let shown = self.l.cx.show(at);
-            self.term(Term::Trap(format!("`{shown}` has no JSON form")));
+            self.term(Term::Trap(format!("`{shown}` has no JSON form"), self.f.pos));
             return self.emit(Inst::Const(Const::Unit), t);
         };
         let mut map = HashMap::new();
@@ -2704,15 +2724,15 @@ impl<'l, 'a> FnLower<'l, 'a> {
             }
             "panic" => {
                 self.emit(Inst::Builtin("panic".into(), vals), t);
-                self.term(Term::Trap("panic".into()));
+                self.term(Term::Trap("panic".into(), self.f.pos));
                 self.unit()
             }
             "todo" => {
-                self.term(Term::Trap("not yet implemented".into()));
+                self.term(Term::Trap("not yet implemented".into(), self.f.pos));
                 self.unit()
             }
             "unreachable" => {
-                self.term(Term::Trap("entered unreachable code".into()));
+                self.term(Term::Trap("entered unreachable code".into(), self.f.pos));
                 self.unit()
             }
             "asm" => {

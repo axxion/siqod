@@ -17,7 +17,7 @@
 //! system calls made through libSystem by a shim (`emit_macos`).
 
 use crate::codegen::{Runtime, Strings};
-use crate::x64::{Alu, Asm, Cond, Label, Mem, Reg, Shift, Size};
+use crate::x64::{Alu, Asm, Cond, Label, Mem, Reg, Shift, Size, Unary};
 
 /// Exit code of a program stopped by a trap.
 pub const TRAP_EXIT: i64 = 101;
@@ -121,6 +121,103 @@ fn write_str(a: &mut Asm, ptr: Reg) {
     a.call_m(Mem::Sym(WRITE_FILE));
 }
 
+/// The call trace of a trap, one `  in NAME at FILE:LINE` line per function, from the table of
+/// return addresses `codegen::trace_table` lays out at `rt.trace` (see there). r12 holds where the
+/// return address into the trapping function is (0: no trace); the first known one is searched
+/// for in the 64 words above, so traps inside runtime helpers find their caller. Uses rbx and
+/// r12-r15, which the output routine `write` (of a string object in rax) keeps; rsp has 128 bytes
+/// of frame, its upper half a buffer for the line number.
+fn emit_trace(a: &mut Asm, rt: Runtime, strings: &mut Strings, newline: Label, write: impl Fn(&mut Asm, Reg)) {
+    let (inn, at, colon) = (strings.get(a, "  in "), strings.get(a, " at "), strings.get(a, ":"));
+    let (find, scan, walk, noline, digit, done) = (a.new_label(), a.new_label(), a.new_label(), a.new_label(), a.new_label(), a.new_label());
+    a.test_rr(Size::B64, Reg::R12, Reg::R12);
+    a.jcc(Cond::E, done);
+    a.lea(Reg::R13, Mem::Label(rt.trace));
+    a.mov_ri(Reg::R15, 64);
+    a.bind(scan);
+    a.call(find);
+    a.test_rr(Size::B64, Reg::RAX, Reg::RAX);
+    a.jcc(Cond::Ne, walk);
+    a.alu_ri(Alu::Add, Size::B64, Reg::R12, 8);
+    a.alu_ri(Alu::Sub, Size::B64, Reg::R15, 1);
+    a.jcc(Cond::Ne, scan);
+    a.jmp(done);
+    // r14: the site; rbx: its function's record.
+    a.bind(walk);
+    a.mov_rr(Size::B64, Reg::R14, Reg::RAX);
+    a.lea(Reg::RAX, Mem::Label(inn));
+    write(a, Reg::RAX);
+    a.load(Size::B32, Reg::RAX, Mem::base(Reg::R14, 4));
+    a.lea(Reg::RBX, Mem::indexed(Reg::R13, Reg::RAX, 1, 0));
+    a.load(Size::B32, Reg::RAX, Mem::base(Reg::RBX, 0));
+    a.lea(Reg::RAX, Mem::indexed(Reg::R13, Reg::RAX, 1, 0));
+    write(a, Reg::RAX);
+    a.load(Size::B32, Reg::RAX, Mem::base(Reg::R14, 8));
+    a.test_rr(Size::B64, Reg::RAX, Reg::RAX);
+    a.jcc(Cond::E, noline);
+    a.lea(Reg::RAX, Mem::Label(at));
+    write(a, Reg::RAX);
+    a.load(Size::B32, Reg::RAX, Mem::base(Reg::R14, 8));
+    a.lea(Reg::RAX, Mem::indexed(Reg::R13, Reg::RAX, 1, 0));
+    write(a, Reg::RAX);
+    a.lea(Reg::RAX, Mem::Label(colon));
+    write(a, Reg::RAX);
+    // The line in decimal, as a string object built below the end of the buffer.
+    a.load(Size::B32, Reg::RAX, Mem::base(Reg::R14, 12));
+    a.lea(Reg::RCX, Mem::base(Reg::RSP, 120));
+    a.mov_ri(Reg::R8, 10);
+    a.bind(digit);
+    a.mov_ri(Reg::RDX, 0);
+    a.unary(Unary::Div, Size::B64, Reg::R8);
+    a.alu_ri(Alu::Add, Size::B64, Reg::RDX, 48);
+    a.alu_ri(Alu::Sub, Size::B64, Reg::RCX, 1);
+    a.store(Size::B8, Mem::base(Reg::RCX, 0), Reg::RDX);
+    a.test_rr(Size::B64, Reg::RAX, Reg::RAX);
+    a.jcc(Cond::Ne, digit);
+    a.lea(Reg::RAX, Mem::base(Reg::RSP, 120));
+    a.alu_rr(Alu::Sub, Size::B64, Reg::RAX, Reg::RCX);
+    a.store(Size::B64, Mem::base(Reg::RCX, -8), Reg::RAX);
+    a.store_imm(Size::B64, Mem::base(Reg::RCX, -16), -1);
+    a.lea(Reg::RAX, Mem::base(Reg::RCX, -16));
+    write(a, Reg::RAX);
+    a.bind(noline);
+    a.lea(Reg::RAX, Mem::Label(newline));
+    write(a, Reg::RAX);
+    // The caller: above the stack arguments of the call and the function's frame.
+    a.load(Size::B32, Reg::RAX, Mem::base(Reg::R14, 16));
+    a.alu_rr(Alu::Add, Size::B64, Reg::R12, Reg::RAX);
+    a.load(Size::B32, Reg::RAX, Mem::base(Reg::RBX, 4));
+    a.alu_rr(Alu::Add, Size::B64, Reg::R12, Reg::RAX);
+    a.alu_ri(Alu::Add, Size::B64, Reg::R12, 8);
+    a.call(find);
+    a.test_rr(Size::B64, Reg::RAX, Reg::RAX);
+    a.jcc(Cond::Ne, walk);
+    a.jmp(done);
+    // find: rax = the site whose return address is at [r12], or 0.
+    let (lp, hit, miss) = (a.new_label(), a.new_label(), a.new_label());
+    a.bind(find);
+    a.load(Size::B64, Reg::RAX, Mem::base(Reg::R12, 0));
+    a.lea(Reg::RCX, Mem::Label(rt.code));
+    a.alu_rr(Alu::Sub, Size::B64, Reg::RAX, Reg::RCX);
+    a.load(Size::B32, Reg::RCX, Mem::base(Reg::R13, 0));
+    a.lea(Reg::RDX, Mem::base(Reg::R13, 8));
+    a.bind(lp);
+    a.test_rr(Size::B64, Reg::RCX, Reg::RCX);
+    a.jcc(Cond::E, miss);
+    a.alu_rm(Alu::Cmp, Size::B32, Reg::RAX, Mem::base(Reg::RDX, 0));
+    a.jcc(Cond::E, hit);
+    a.alu_ri(Alu::Add, Size::B64, Reg::RDX, 24);
+    a.alu_ri(Alu::Sub, Size::B64, Reg::RCX, 1);
+    a.jmp(lp);
+    a.bind(hit);
+    a.mov_rr(Size::B64, Reg::RAX, Reg::RDX);
+    a.ret();
+    a.bind(miss);
+    a.mov_ri(Reg::RAX, 0);
+    a.ret();
+    a.bind(done);
+}
+
 fn std_handle(a: &mut Asm, which: i64) {
     a.mov_ri(Reg::RCX, which);
     a.call_m(Mem::Sym(GET_STD_HANDLE));
@@ -208,17 +305,24 @@ pub fn emit_windows(a: &mut Asm, main: Label, rt: Runtime, strings: &mut Strings
     // trap(rdi: Str): "error: <message>" on stderr, exit with TRAP_EXIT.
     a.align(16, 0xCC);
     a.bind(rt.trap);
+    // r12: where the return address into the trapping function is, for the trace.
+    a.mov_rr(Size::B64, Reg::R12, Reg::RSP);
     a.mov_ri(Reg::RSI, TRAP_EXIT);
-    // trap_code(rdi: Str, rsi: exit code)
+    let common = a.new_label();
+    a.jmp(common);
+    // trap_code(rdi: Str, rsi: exit code): no trace.
     a.bind(rt.trap_code);
+    a.mov_ri(Reg::R12, 0);
+    a.bind(common);
     a.alu_ri(Alu::And, Size::B64, Reg::RSP, -16);
-    a.alu_ri(Alu::Sub, Size::B64, Reg::RSP, 64);
+    a.alu_ri(Alu::Sub, Size::B64, Reg::RSP, 128);
     std_handle(a, STDERR);
     a.lea(Reg::RAX, Mem::Label(prefix));
     write_str(a, Reg::RAX);
     write_str(a, Reg::RDI);
     a.lea(Reg::RAX, Mem::Label(newline));
     write_str(a, Reg::RAX);
+    emit_trace(a, rt, strings, newline, write_str);
     a.mov_rr(Size::B64, Reg::RCX, Reg::RSI);
     a.call_m(Mem::Sym(EXIT_PROCESS));
     a.int3();
@@ -432,12 +536,13 @@ pub fn emit_linux(a: &mut Asm, main: Label, rt: Runtime, strings: &mut Strings, 
     a.mov_ri(Reg::RAX, SYS_EXIT_GROUP);
     a.syscall();
     a.int3();
-    emit_linux_routines(a, rt, newline, prefix, oom);
+    emit_linux_routines(a, rt, strings, newline, prefix, oom, true);
     entry
 }
 
 /// `print`, `trap`, `alloc` and `free` over Linux system calls.
-fn emit_linux_routines(a: &mut Asm, rt: Runtime, newline: Label, prefix: Label, oom: Label) {
+/// `trace`: the trap prints the call trace (not on macOS yet: the stack walk assumes x86-64 frames).
+fn emit_linux_routines(a: &mut Asm, rt: Runtime, strings: &mut Strings, newline: Label, prefix: Label, oom: Label, trace: bool) {
     // print(rdi: Str)
     a.align(16, 0xCC);
     a.bind(rt.print);
@@ -452,16 +557,26 @@ fn emit_linux_routines(a: &mut Asm, rt: Runtime, newline: Label, prefix: Label, 
     // trap(rdi: Str) / trap_code(rdi: Str, rsi: exit code)
     a.align(16, 0xCC);
     a.bind(rt.trap);
+    a.mov_rr(Size::B64, Reg::R12, Reg::RSP);
     a.mov_ri(Reg::RSI, TRAP_EXIT);
+    let common = a.new_label();
+    a.jmp(common);
     a.bind(rt.trap_code);
+    a.mov_ri(Reg::R12, 0);
+    a.bind(common);
+    a.alu_ri(Alu::And, Size::B64, Reg::RSP, -16);
+    a.alu_ri(Alu::Sub, Size::B64, Reg::RSP, 128);
     a.mov_rr(Size::B64, Reg::RBX, Reg::RDI);
-    a.mov_rr(Size::B64, Reg::R12, Reg::RSI);
+    a.mov_rr(Size::B64, Reg::RBP, Reg::RSI);
     a.lea(Reg::R10, Mem::Label(prefix));
     linux_write_all(a, 2, Reg::R10);
     linux_write_all(a, 2, Reg::RBX);
     a.lea(Reg::R10, Mem::Label(newline));
     linux_write_all(a, 2, Reg::R10);
-    a.mov_rr(Size::B64, Reg::RDI, Reg::R12);
+    if trace {
+        emit_trace(a, rt, strings, newline, |a, r| linux_write_all(a, 2, r));
+    }
+    a.mov_rr(Size::B64, Reg::RDI, Reg::RBP);
     a.mov_ri(Reg::RAX, SYS_EXIT_GROUP);
     a.syscall();
     a.int3();
@@ -683,7 +798,7 @@ pub fn emit_macos(a: &mut Asm, main: Label, rt: Runtime, strings: &mut Strings, 
     a.call(rt.trap);
 
     emit_shim(a);
-    emit_linux_routines(a, rt, newline, prefix, oom);
+    emit_linux_routines(a, rt, strings, newline, prefix, oom, false);
     entry
 }
 
@@ -878,8 +993,9 @@ mod tests {
     /// and return (exit code, stderr).
     fn run_asm(name: &str, body: impl FnOnce(&mut Asm, Runtime, &mut Strings)) -> (i32, String) {
         let mut a = Asm::new();
-        let rt = Runtime { print: a.new_label(), trap: a.new_label(), trap_code: a.new_label(), alloc: a.new_label(), free: a.new_label() };
+        let rt = Runtime { print: a.new_label(), trap: a.new_label(), trap_code: a.new_label(), alloc: a.new_label(), free: a.new_label(), trace: a.new_label(), code: a.new_label() };
         let mut strings = Strings::default();
+        a.bind(rt.code);
         let main = a.new_label();
         a.bind(main);
         body(&mut a, rt, &mut strings);
@@ -888,6 +1004,7 @@ mod tests {
         let entry = emit_windows(&mut a, main, rt, &mut strings, opts);
         #[cfg(target_os = "linux")]
         let entry = emit_linux(&mut a, main, rt, &mut strings, opts);
+        crate::codegen::trace_table(&mut a, rt, &Default::default(), &[]);
         strings.emit(&mut a);
         a.finish().unwrap();
         let entry = a.label_pos(entry).unwrap();

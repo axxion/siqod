@@ -138,7 +138,7 @@ pub fn main() !io !panic {
 true
 ");
     assert_eq!(out.status.code(), Some(101));
-    assert_eq!(String::from_utf8_lossy(&out.stderr).trim(), "error: odd input");
+    assert_eq!(String::from_utf8_lossy(&out.stderr).lines().next(), Some("error: odd input"));
 }
 
 const MAPS: &str = "use std.io\npub fn main() !io !panic {\n    var m: Map[Str, Int] = Map.new()\n    let a = m.insert(\"pear\", 3)\n    let _b = m.insert(\"apple\", 1)\n    let c = m.insert(\"pear\", 5)\n    io.print(\"{a.is_none()} {c.unwrap()} {m.len()} {m.get(\"pear\").unwrap()} {m.contains(\"fig\")}\")\n    for (k, v) in m.entries() {\n        io.print(\"{k}={v}\")\n    }\n    let r = m.remove(\"apple\")\n    io.print(\"{r.unwrap()} {m.len()} {m.remove(\"apple\").is_none()}\")\n    var s: Set[Int] = Set.new()\n    let x = s.insert(4)\n    let y = s.insert(2)\n    let z = s.insert(4)\n    io.print(\"{x} {y} {z} {s.len()} {s.contains(2)} {s.remove(9)} {s.remove(2)} {s.to_list()[0]}\")\n}\n";
@@ -181,7 +181,7 @@ pub fn main() !io !panic {
 }
 ");
     assert_eq!(out.status.code(), Some(101));
-    assert_eq!(String::from_utf8_lossy(&out.stderr).trim(), "error: index out of bounds");
+    assert_eq!(String::from_utf8_lossy(&out.stderr).lines().next(), Some("error: index out of bounds"));
 }
 
 /// File and environment operations give the same results natively and on the interpreter.

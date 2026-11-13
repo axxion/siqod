@@ -321,7 +321,7 @@ impl<'p> Interp<'p> {
                     block = cases.iter().find(|(c, _)| *c as i128 == k).map(|(_, b)| *b).unwrap_or(*d);
                 }
                 Term::Return(v) => return Ok(get(v)),
-                Term::Trap(m) => return trap(m.clone()),
+                Term::Trap(m, _) => return trap(m.clone()),
                 Term::Unreachable => return trap("entered unreachable code"),
             }
         }

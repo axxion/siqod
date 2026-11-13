@@ -49,9 +49,13 @@ pub trap:Int
 pub trap_code:Int
 pub alloc:Int
 pub free:Int
+// The table of return addresses for traces (`codegen.trace_table`).
+pub trace:Int
+// The start of the code: table offsets count from it.
+pub code:Int
 }
 pub fn new_runtime(mut a:x64.Asm)->Runtime{
-Runtime{print:a.new_label(),trap:a.new_label(),trap_code:a.new_label(),alloc:a.new_label(),free:a.new_label()}
+Runtime{print:a.new_label(),trap:a.new_label(),trap_code:a.new_label(),alloc:a.new_label(),free:a.new_label(),trace:a.new_label(),code:a.new_label()}
 }
 // Labels of the target-independent helpers used by generated code.
 pub struct Helpers{
@@ -1060,11 +1064,12 @@ a.mov_ri(RDI,0)
 a.mov_ri(RAX,SYS_EXIT_GROUP)
 a.syscall()
 a.int3()
-emit_linux_routines(mut a,rt,newline,prefix,oom)
+emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,true)
 entry
 }
 // `print`, `trap`, `alloc` and `free` over Linux system calls.
-fn emit_linux_routines(mut a:x64.Asm,rt:Runtime,newline:Int,prefix:Int,oom:Int){
+// `trace`: the trap prints the call trace (not on macOS yet: the stack walk assumes x86-64 frames).
+fn emit_linux_routines(mut a:x64.Asm,rt:Runtime,mut strings:Strings,newline:Int,prefix:Int,oom:Int,trace:Bool){
 // print(rdi: Str)
 a.align(16,0xCC)
 a.bind(rt.print)
@@ -1078,16 +1083,26 @@ a.ret()
 // trap(rdi: Str) / trap_code(rdi: Str, rsi: exit code)
 a.align(16,0xCC)
 a.bind(rt.trap)
+a.mov_rr(B64,R12,RSP)
 a.mov_ri(RSI,TRAP_EXIT)
+let common=a.new_label()
+a.jmp(common)
 a.bind(rt.trap_code)
+a.mov_ri(R12,0)
+a.bind(common)
+a.alu_ri(x64.ALU_AND,B64,RSP,-16)
+a.alu_ri(x64.ALU_SUB,B64,RSP,128)
 a.mov_rr(B64,RBX,RDI)
-a.mov_rr(B64,R12,RSI)
+a.mov_rr(B64,RBP,RSI)
 a.lea(R10,x64.Mem.MLabel(prefix))
 linux_write_all(mut a,2,R10)
 linux_write_all(mut a,2,RBX)
 a.lea(R10,x64.Mem.MLabel(newline))
 linux_write_all(mut a,2,R10)
-a.mov_rr(B64,RDI,R12)
+if trace{
+emit_trace(mut a,rt,mut strings,newline,false)
+}
+a.mov_rr(B64,RDI,RBP)
 a.mov_ri(RAX,SYS_EXIT_GROUP)
 a.syscall()
 a.int3()
@@ -1285,7 +1300,7 @@ a.bind(other)
 a.lea(RDI,x64.Mem.MLabel(fault))
 a.call(rt.trap)
 emit_shim(mut a)
-emit_linux_routines(mut a,rt,newline,prefix,oom)
+emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,false)
 entry
 }
 // Linux flags of `open` and their macOS values.
@@ -1514,8 +1529,120 @@ const STDERR=-12
 const FRAME=56
 // `WriteFile(handle at [rsp+48], str.bytes, str.len, &written, null)` for the string object whose
 // address is in `ptr`.
-fn write_str(mut a:x64.Asm,ptr:Int){
-a.load(B64,RCX,x64.mem_base(RSP,48))
+// Write the string object in rax on standard error, the way the platform's trap routine does.
+fn trace_write(mut a:x64.Asm,windows:Bool){
+if windows{
+write_str(mut a,RAX)
+}else{
+linux_write_all(mut a,2,RAX)
+}
+}
+// The call trace of a trap, one `  in NAME at FILE:LINE` line per function, from the table of
+// return addresses `codegen.trace_table` lays out at `rt.trace` (see there). r12 holds where the
+// return address into the trapping function is (0: no trace); the first known one is searched
+// for in the 64 words above, so traps inside runtime helpers find their caller. Uses rbx and
+// r12-r15, which the output routine keeps; rsp has 128 bytes of frame, its upper half a buffer
+// for the line number.
+fn emit_trace(mut a:x64.Asm,rt:Runtime,mut strings:Strings,newline:Int,windows:Bool){
+let inn=str_label(mut a,mut strings,"  in ")
+let at=str_label(mut a,mut strings," at ")
+let colon=str_label(mut a,mut strings,":")
+let find=a.new_label()
+let scan=a.new_label()
+let walk=a.new_label()
+let noline=a.new_label()
+let digit=a.new_label()
+let done=a.new_label()
+a.test_rr(B64,R12,R12)
+a.jcc(x64.CC_E,done)
+a.lea(R13,x64.Mem.MLabel(rt.trace))
+a.mov_ri(R15,64)
+a.bind(scan)
+a.call(find)
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_NE,walk)
+a.alu_ri(x64.ALU_ADD,B64,R12,8)
+a.alu_ri(x64.ALU_SUB,B64,R15,1)
+a.jcc(x64.CC_NE,scan)
+a.jmp(done)
+// r14: the site; rbx: its function's record.
+a.bind(walk)
+a.mov_rr(B64,R14,RAX)
+a.lea(RAX,x64.Mem.MLabel(inn))
+trace_write(mut a,windows)
+a.load(B32,RAX,x64.mem_base(R14,4))
+a.lea(RBX,x64.mem_indexed(R13,RAX,1,0))
+a.load(B32,RAX,x64.mem_base(RBX,0))
+a.lea(RAX,x64.mem_indexed(R13,RAX,1,0))
+trace_write(mut a,windows)
+a.load(B32,RAX,x64.mem_base(R14,8))
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_E,noline)
+a.lea(RAX,x64.Mem.MLabel(at))
+trace_write(mut a,windows)
+a.load(B32,RAX,x64.mem_base(R14,8))
+a.lea(RAX,x64.mem_indexed(R13,RAX,1,0))
+trace_write(mut a,windows)
+a.lea(RAX,x64.Mem.MLabel(colon))
+trace_write(mut a,windows)
+// The line in decimal, as a string object built below the end of the buffer.
+a.load(B32,RAX,x64.mem_base(R14,12))
+a.lea(RCX,x64.mem_base(RSP,120))
+a.mov_ri(R8,10)
+a.bind(digit)
+a.mov_ri(RDX,0)
+a.unary(x64.UN_DIV,B64,R8)
+a.alu_ri(x64.ALU_ADD,B64,RDX,48)
+a.alu_ri(x64.ALU_SUB,B64,RCX,1)
+a.store(B8,x64.mem_base(RCX,0),RDX)
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_NE,digit)
+a.lea(RAX,x64.mem_base(RSP,120))
+a.alu_rr(x64.ALU_SUB,B64,RAX,RCX)
+a.store(B64,x64.mem_base(RCX,-8),RAX)
+a.store_imm(B64,x64.mem_base(RCX,-16),-1)
+a.lea(RAX,x64.mem_base(RCX,-16))
+trace_write(mut a,windows)
+a.bind(noline)
+a.lea(RAX,x64.Mem.MLabel(newline))
+trace_write(mut a,windows)
+// The caller: above the stack arguments of the call and the function's frame.
+a.load(B32,RAX,x64.mem_base(R14,16))
+a.alu_rr(x64.ALU_ADD,B64,R12,RAX)
+a.load(B32,RAX,x64.mem_base(RBX,4))
+a.alu_rr(x64.ALU_ADD,B64,R12,RAX)
+a.alu_ri(x64.ALU_ADD,B64,R12,8)
+a.call(find)
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_NE,walk)
+a.jmp(done)
+// find: rax = the site whose return address is at [r12], or 0.
+let lp=a.new_label()
+let hit=a.new_label()
+let miss=a.new_label()
+a.bind(find)
+a.load(B64,RAX,x64.mem_base(R12,0))
+a.lea(RCX,x64.Mem.MLabel(rt.code))
+a.alu_rr(x64.ALU_SUB,B64,RAX,RCX)
+a.load(B32,RCX,x64.mem_base(R13,0))
+a.lea(RDX,x64.mem_base(R13,8))
+a.bind(lp)
+a.test_rr(B64,RCX,RCX)
+a.jcc(x64.CC_E,miss)
+a.alu_rm(x64.ALU_CMP,B32,RAX,x64.mem_base(RDX,0))
+a.jcc(x64.CC_E,hit)
+a.alu_ri(x64.ALU_ADD,B64,RDX,24)
+a.alu_ri(x64.ALU_SUB,B64,RCX,1)
+a.jmp(lp)
+a.bind(hit)
+a.mov_rr(B64,RAX,RDX)
+a.ret()
+a.bind(miss)
+a.mov_ri(RAX,0)
+a.ret()
+a.bind(done)
+}
+fn write_str(mut a:x64.Asm,ptr:Int){a.load(B64,RCX,x64.mem_base(RSP,48))
 a.lea(RDX,x64.mem_base(ptr,16))
 a.load(B64,R8,x64.mem_base(ptr,8))
 a.lea(R9,x64.mem_base(RSP,40))
@@ -1605,17 +1732,24 @@ a.ret()
 // trap(rdi: Str): "error: <message>" on stderr, exit with TRAP_EXIT.
 a.align(16,0xCC)
 a.bind(rt.trap)
+// r12: where the return address into the trapping function is, for the trace.
+a.mov_rr(B64,R12,RSP)
 a.mov_ri(RSI,TRAP_EXIT)
-// trap_code(rdi: Str, rsi: exit code)
+let common=a.new_label()
+a.jmp(common)
+// trap_code(rdi: Str, rsi: exit code): no trace.
 a.bind(rt.trap_code)
+a.mov_ri(R12,0)
+a.bind(common)
 a.alu_ri(x64.ALU_AND,B64,RSP,-16)
-a.alu_ri(x64.ALU_SUB,B64,RSP,64)
+a.alu_ri(x64.ALU_SUB,B64,RSP,128)
 std_handle(mut a,STDERR)
 a.lea(RAX,x64.Mem.MLabel(prefix))
 write_str(mut a,RAX)
 write_str(mut a,RDI)
 a.lea(RAX,x64.Mem.MLabel(newline))
 write_str(mut a,RAX)
+emit_trace(mut a,rt,mut strings,newline,true)
 a.mov_rr(B64,RCX,RSI)
 a.call_m(x64.Mem.MSym(EXIT_PROCESS))
 a.int3()

@@ -1296,7 +1296,7 @@ fn compact(f: &mut Func) {
         .into_iter()
         .enumerate()
         .filter(|(i, _)| used[*i])
-        .map(|(_, vd)| ValueData { ty: vd.ty, def: match &vd.def { ValueDef::Inst(i) => ValueDef::Inst(remap_inst(i, &r)), other => other.clone() } })
+        .map(|(_, vd)| ValueData { ty: vd.ty, def: match &vd.def { ValueDef::Inst(i) => ValueDef::Inst(remap_inst(i, &r)), other => other.clone() }, at: vd.at })
         .collect();
     for blk in &mut f.blocks {
         blk.params = blk.params.iter().map(|p| r(*p)).collect();
@@ -1455,7 +1455,7 @@ fn sroa(f: &mut Func) -> bool {
         for &t in &sp.tys {
             let idx = f.blocks[sp.b].params.len() as u32;
             let q = Value(f.values.len() as u32);
-            f.values.push(ValueData { ty: t, def: ValueDef::Param(BlockId(sp.b as u32), idx) });
+            f.values.push(ValueData { ty: t, def: ValueDef::Param(BlockId(sp.b as u32), idx), at: 0 });
             f.blocks[sp.b].params.push(q);
             qs.push(q);
         }
@@ -1771,14 +1771,14 @@ fn inline_call(f: &mut Func, b: usize, k: usize, args: &[Value], callee: &Func) 
         if cb != 0 {
             for (i, p) in blk.params.iter().enumerate() {
                 let nv = Value(f.values.len() as u32);
-                f.values.push(ValueData { ty: callee.values[p.0 as usize].ty, def: ValueDef::Param(BlockId(nb as u32), i as u32) });
+                f.values.push(ValueData { ty: callee.values[p.0 as usize].ty, def: ValueDef::Param(BlockId(nb as u32), i as u32), at: callee.values[p.0 as usize].at });
                 f.blocks[nb].params.push(nv);
                 map[p.0 as usize] = nv.0;
             }
         }
         for &iv in &blk.insts {
             let nv = Value(f.values.len() as u32);
-            f.values.push(ValueData { ty: callee.values[iv.0 as usize].ty, def: callee.values[iv.0 as usize].def.clone() });
+            f.values.push(ValueData { ty: callee.values[iv.0 as usize].ty, def: callee.values[iv.0 as usize].def.clone(), at: callee.values[iv.0 as usize].at });
             f.blocks[nb].insts.push(nv);
             map[iv.0 as usize] = nv.0;
         }
@@ -1946,7 +1946,7 @@ fn vsplit(f: &mut Func, cx: &TyCtx) -> bool {
         for t in tys {
             let idx = f.blocks[sp.b].params.len() as u32;
             let q = Value(f.values.len() as u32);
-            f.values.push(ValueData { ty: t, def: ValueDef::Param(BlockId(sp.b as u32), idx) });
+            f.values.push(ValueData { ty: t, def: ValueDef::Param(BlockId(sp.b as u32), idx), at: 0 });
             f.blocks[sp.b].params.push(q);
             qs.push(q);
         }

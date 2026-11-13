@@ -62,7 +62,24 @@ pub fn build(file: &SourceFile, diags: &mut Vec<Diag>, opts: Options) -> Option<
     }
     crate::opt::run(&mut prog, &c.cx, opts.opt);
     crate::rc::insert(&mut prog, &c.cx);
+    prog.files = src_files(file);
     Some((prog, c.cx))
+}
+
+/// The files of `file` with their line starts, for the traces of native traps.
+pub fn src_files(file: &SourceFile) -> Vec<crate::sir::SrcFile> {
+    file.parts()
+        .iter()
+        .map(|p| {
+            let mut lines = vec![p.lo];
+            for (i, b) in file.text.as_bytes()[p.lo as usize..p.hi as usize].iter().enumerate() {
+                if *b == b'\n' {
+                    lines.push(p.lo + i as u32 + 1);
+                }
+            }
+            crate::sir::SrcFile { name: p.name.clone(), lo: p.lo, hi: p.hi, lines }
+        })
+        .collect()
 }
 
 /// The program as lowering leaves it: before `comptime` evaluation and reference counting.

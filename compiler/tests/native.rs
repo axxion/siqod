@@ -51,18 +51,41 @@ fn traps_report_and_exit_101() {
     let (code, out, err) = run("overflow", "fn add(a: U8, b: U8) -> U8 {\n    a + b\n}\npub fn main() {\n    let _x = add(200, 100)\n}\n");
     assert_eq!(code, 101);
     assert_eq!(out, "");
-    assert_eq!(err.trim(), "error: integer overflow");
+    // The call trace names each function with the line; `add` is inlined into `main`.
+    assert_eq!(err.trim().replace("\r\n", "\n"), trap_text("error: integer overflow", &["main at overflow.sq:2"]));
     let (code, _, err) = run("assert", "pub fn main() !panic {\n    assert 1 + 1 == 3, \"math is broken\"\n}\n");
-    assert_eq!((code, err.trim()), (101, "error: math is broken"));
+    assert_eq!((code, err.trim().replace("\r\n", "\n").as_str()), (101, trap_text("error: math is broken", &["main at assert.sq:2"]).as_str()));
     let (code, _, err) = run("contract", "fn half(n: Int) -> Int\n    requires n % 2 == 0\n{\n    n / 2\n}\npub fn main() {\n    var k = 7\n    let _h = half(k)\n}\n");
-    assert_eq!((code, err.trim()), (101, "error: requires #1 of `half` failed"));
+    assert_eq!((code, err.trim().replace("\r\n", "\n").as_str()), (101, trap_text("error: requires #1 of `half` failed", &["main at contract.sq:2"]).as_str()));
+}
+
+/// A trap prints the functions it went through with their lines, innermost first, like the interpreter
+/// (whose trace has the names only); a trap in a runtime helper starts at its caller.
+#[test]
+fn traps_print_a_call_trace_with_lines() {
+    let src = "fn down(n: Int, xs: List[Int]) -> Int {\n    if n == 0 {\n        return xs[5]\n    }\n    down(n - 1, xs) + 1\n}\npub fn main() {\n    let _x = down(2, [1])\n}\n";
+    let (code, _, err) = run("deep", src);
+    assert_eq!(code, 101);
+    assert_eq!(err.trim().replace("\r\n", "\n"), trap_text("error: index out of bounds", &["down at deep.sq:3", "down at deep.sq:5", "down at deep.sq:5", "main at deep.sq:8"]));
+}
+
+/// What a trap prints: the message, then the call trace (x86-64; the macOS stack walk is task D.4).
+fn trap_text(msg: &str, trace: &[&str]) -> String {
+    let mut out = msg.to_string();
+    if cfg!(target_arch = "x86_64") {
+        for t in trace {
+            out.push_str(&format!("\n  in {t}"));
+        }
+    }
+    out
 }
 
 #[test]
 fn builds_are_reproducible() {
     let src = "use std.io\npub fn main() !io {\n    io.print(\"same\")\n}\n";
-    let a = std::fs::read(exe("repro-a", src)).unwrap();
-    let b = std::fs::read(exe("repro-b", src)).unwrap();
+    // The file name is part of the image (traces name it).
+    let a = std::fs::read(exe("repro", src)).unwrap();
+    let b = std::fs::read(exe("repro", src)).unwrap();
     assert_eq!(a, b);
 }
 
@@ -430,7 +453,7 @@ fn arithmetic_traps_keep_their_messages() {
     ];
     for (name, src, msg) in cases {
         let (code, out, err) = run(name, src);
-        assert_eq!((code, out.as_str(), err.trim()), (101, "", format!("error: {msg}").as_str()), "{name}");
+        assert_eq!((code, out.as_str(), err.trim()), (101, "", trap_text(&format!("error: {msg}"), &[&format!("main at {name}.sq:2")]).as_str()), "{name}");
     }
 }
 

@@ -1178,7 +1178,8 @@ fn the_tests_of_the_siqod_compiler_pass() {
 /// The result of `siq build` for a single-file program as the Rust compiler computes it: the bytes of the
 /// executable, or the error lines. `None` when the program does not check.
 fn rust_executable(text: &str, target: &str) -> Option<Result<Vec<u8>, Vec<String>>> {
-    let file = siqod::source::SourceFile::new("t.sq", text);
+    // Named like the file `siqod_executable` writes: the trace table holds the name.
+    let file = siqod::source::SourceFile::new("input.sq", text);
     let mut diags = vec![];
     let (prog, mut cx) = siqod::driver::build(&file, &mut diags, Default::default())?;
     let opts = siqod::runtime::RuntimeOptions::default();

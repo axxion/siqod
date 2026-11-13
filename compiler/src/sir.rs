@@ -110,7 +110,8 @@ pub enum Term {
     /// Jump on an integer (enum tag). Targets take no parameters.
     Switch(Value, Vec<(u32, BlockId)>, BlockId),
     Return(Value),
-    Trap(String),
+    /// A trap with its message and source position (t of ValueData).
+    Trap(String, u32),
     Unreachable,
 }
 
@@ -158,6 +159,8 @@ pub enum ValueDef {
 pub struct ValueData {
     pub ty: TyId,
     pub def: ValueDef,
+    /// Source position plus one (0: none), for traces of native traps.
+    pub at: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -181,6 +184,8 @@ pub struct Func {
     pub inline: bool,
     pub blocks: Vec<Block>,
     pub values: Vec<ValueData>,
+    /// Source position (as in `ValueData::at`) given to the values `push` and `add_param` make.
+    pub pos: u32,
 }
 
 impl Func {
@@ -265,7 +270,7 @@ impl Func {
 
     pub fn new(name: String, params: Vec<TyId>, ret: TyId, mut_params: Vec<usize>) -> Func {
         let borrowed = vec![false; params.len()];
-        let mut f = Func { name, params: params.clone(), ret, mut_params, borrowed, inline: false, blocks: vec![], values: vec![] };
+        let mut f = Func { name, params: params.clone(), ret, mut_params, borrowed, inline: false, blocks: vec![], values: vec![], pos: 0 };
         let entry = f.new_block();
         for t in params {
             f.add_param(entry, t);
@@ -285,14 +290,14 @@ impl Func {
     pub fn add_param(&mut self, b: BlockId, ty: TyId) -> Value {
         let idx = self.blocks[b.0 as usize].params.len() as u32;
         let v = Value(self.values.len() as u32);
-        self.values.push(ValueData { ty, def: ValueDef::Param(b, idx) });
+        self.values.push(ValueData { ty, def: ValueDef::Param(b, idx), at: self.pos });
         self.blocks[b.0 as usize].params.push(v);
         v
     }
 
     pub fn push(&mut self, b: BlockId, inst: Inst, ty: TyId) -> Value {
         let v = Value(self.values.len() as u32);
-        self.values.push(ValueData { ty, def: ValueDef::Inst(inst) });
+        self.values.push(ValueData { ty, def: ValueDef::Inst(inst), at: self.pos });
         self.blocks[b.0 as usize].insts.push(v);
         v
     }
@@ -527,6 +532,17 @@ pub struct Program {
     pub externs: std::collections::HashMap<String, String>,
     /// `comptime` expressions: the function computing each, and where it is written.
     pub comptime: Vec<(FuncId, crate::source::Span)>,
+    /// The program's files, for the source lines of native traces.
+    pub files: Vec<SrcFile>,
+}
+
+/// A file of the program's text: its name, byte range and the offsets where its lines start.
+#[derive(Clone, Debug, Default)]
+pub struct SrcFile {
+    pub name: String,
+    pub lo: u32,
+    pub hi: u32,
+    pub lines: Vec<u32>,
 }
 
 impl Program {
@@ -608,7 +624,7 @@ fn print_func(s: &mut String, p: &Program, f: &Func, cx: &TyCtx) {
                 format!("switch v{} [{}], default b{}", v.0, cs.join(", "), d.0)
             }
             Some(Term::Return(v)) => format!("return v{}", v.0),
-            Some(Term::Trap(m)) => format!("trap {m:?}"),
+            Some(Term::Trap(m, _)) => format!("trap {m:?}"),
             Some(Term::Unreachable) => "unreachable".into(),
         };
         let _ = writeln!(s, "  {term}");

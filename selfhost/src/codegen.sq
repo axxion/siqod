@@ -52,7 +52,8 @@ LocStack(Int)
 // message), or a call of a target with arguments and extra arguments, the result (or -1) stored
 // to a value, and a jump back.
 enum Cold{
-CoTrap(Str)
+// A trap with a message and source position (one per message and line).
+CoTrap(Str,Int)
 CoCall(Int,List[Int],List[RtArg],Int,Int)
 }
 // A source operand of a two-address instruction.
@@ -1128,6 +1129,14 @@ libs:Map[Str,Str]
 target:Int
 // First of the frame slots that hold `concat` part pointers.
 concat_base:Int
+// For traces: each function's name and depth (bytes from its body's stack pointer to its return address),
+// the call sites (code offset after the call, function, file + 1 or 0, line, stack argument bytes), the
+// program's files, this function's index and the position of the instruction being compiled.
+tr_funcs:List[(Str,Int)]
+tr_sites:List[(Int,Int,Int,Int,Int)]
+files:List[sir.SrcFile]
+index:Int
+at:Int
 }
 // Where the memo tables start in the data area: after the runtime's data and the task area, on a cache line.
 fn memo_base()->Int{
@@ -1278,7 +1287,15 @@ DParam(_,_)=>simple=false
 }
 }
 }
+self.index=self.tr_funcs.len()
+self.at=0
 self.prologue(al.slots+concat_parts,simple)
+// The return address sits above the frame, the saved registers and the frame pointer.
+var pushed=self.saved.len()
+if not self.frameless{
+pushed+=1
+}
+self.tr_funcs.push((f.name,self.frame+8*pushed))
 }
 fn prologue(mut self,slots:Int,simple:Bool){
 if not self.frameless{
@@ -1367,7 +1384,10 @@ self.cold=[]
 for k in cold{
 self.a.bind(k.0)
 match k.1{
-CoTrap(msg)=>self.trap(msg)
+CoTrap(msg,at)=>{
+self.at=at
+self.trap(msg)
+}
 CoCall(target,args,extra,result,back)=>{
 self.call_rt_then(target,args,extra)
 if result>=0{
@@ -1520,23 +1540,35 @@ moves.push((self.loc[params[i]],self.loc[args[i]],self.is_float(params[i])))
 self.parallel_move(moves)
 }
 // -------------------------------------------------------- traps
+// Record the return address of the call just emitted, for the trace of a trap; `extra` bytes
+// of stack arguments sit between it and the body's stack pointer.
+fn site(mut self,extra:Int){
+if not self.use_rt{
+return
+}
+let fl=sir.line_of(self.files,self.at)
+self.tr_sites.push((self.a.pos(),self.index,fl.0,fl.1,extra))
+}
 fn trap(mut self,msg:Str){
 self.traps.push((self.a.pos(),msg))
 if self.use_rt{
 let l=self.string_label(msg)
 self.a.lea(RDI,x64.Mem.MLabel(l))
 self.a.call(self.rt.trap)
+self.site(0)
 }else{
 self.a.ud2()
 }
 }
 // Jump to an out-of-line trap (after the function's code) when `c` holds.
 fn trap_if(mut self,c:Int,msg:Str){
+// One stub per message and source line, so that the trace names the line.
+let line=sir.line_of(self.files,self.at)
 var l=-1
 for k in self.cold{
 match k.1{
-CoTrap(m)=>{
-if m==msg{
+CoTrap(m,at)=>{
+if m==msg and sir.line_of(self.files,at)==line{
 l=k.0
 }
 }
@@ -1545,7 +1577,7 @@ CoCall(_,_,_,_,_)=>{}
 }
 if l<0{
 l=self.a.new_label()
-self.cold.push((l,Cold.CoTrap(msg)))
+self.cold.push((l,Cold.CoTrap(msg,self.at)))
 }
 self.a.jcc(c,l)
 }
@@ -1570,6 +1602,7 @@ for v in self.f.blocks[b].insts{
 if self.elided[v]{
 continue
 }
+self.at=self.f.values[v].at
 match self.f.values[v].def{
 DInst(i)=>self.inst(v,i)
 DParam(_,_)=>{}
@@ -1619,7 +1652,10 @@ self.load(RAX,v)
 }
 self.epilogue()
 }
-TTrap(m)=>self.trap(m)
+TTrap(m,at)=>{
+self.at=at
+self.trap(m)
+}
 TUnreachable=>self.trap("entered unreachable code")
 }
 }
@@ -1872,6 +1908,7 @@ none=>stack.push(args[i])
 let frame=self.push_stack_args(0,stack)
 self.parallel_move(moves)
 self.a.call(self.labels[fid])
+self.site(frame)
 if frame>0{
 self.a.alu_ri(x64.ALU_ADD,x64.Size.B64,RSP,frame)
 }
@@ -2591,6 +2628,7 @@ moves.push((dests[k],self.loc[all[k]],self.is_float(all[k])))
 self.parallel_move(moves)
 self.a.load(B64,SCRATCH,x64.mem_base(RDI,8))
 self.a.call_r(SCRATCH)
+self.site(0)
 if self.is_float(v){
 self.fstore(v,0)
 }else{
@@ -3699,7 +3737,7 @@ let prog=lower.program_main(src,stddir,true,true,passes)?
 let cx=prog.1
 let funcs=prog.0
 if rt{
-return dump_rt(cx,funcs,prog.2)
+return dump_rt(cx,funcs,prog.2,[sir.src_file("t.sq",src,0,src.byte_len())])
 }
 if funcs.is_empty(){
 return ok("")
@@ -3709,6 +3747,7 @@ if not errs.is_empty(){
 return ok(errs.join("\n"))
 }
 var g=new_gen(cx,funcs,false,Map.new(),TARGET_LINUX)
+g.files=[sir.src_file("t.sq",src,0,src.byte_len())]
 for _k in 0..funcs.len(){
 let l=g.a.new_label()
 g.labels.push(l)
@@ -3789,7 +3828,7 @@ let hl=runtime.new_helpers(mut a)
 let sy=sys.new_sys(mut a)
 let tk=tasks.new_tasks(mut a)
 let nt=netsys.new_net(mut a)
-var g=Gen{cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,has_imm:[],imm:[],elided:[],cold:[],use_rt:rt,rt:runtime.Runtime{print:0,trap:0,trap_code:0,alloc:0,free:0},h:hl,funcs:funcs,drops:[],pending_drops:[],thunks:[],pending_thunks:[],unit_variants:[],sy:sy,tk:tk,uses_sys:false,nt:nt,uses_net:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0}
+var g=Gen{cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,has_imm:[],imm:[],elided:[],cold:[],use_rt:rt,rt:runtime.Runtime{print:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0},h:hl,funcs:funcs,drops:[],pending_drops:[],thunks:[],pending_thunks:[],unit_variants:[],sy:sy,tk:tk,uses_sys:false,nt:nt,uses_net:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],files:[],index:0,at:0}
 return g
 }
 pub const TARGET_LINUX=0
@@ -3797,6 +3836,70 @@ pub const TARGET_WINDOWS=1
 // macOS AArch64: the Linux runtime translated to AArch64, its system calls made through libSystem
 // (`runtime.emit_macos`).
 pub const TARGET_MACOS=2
+fn le32(mut out:List[Int],x:Int){
+for k in 0..4{
+out.push((x>>(8*k))&255)
+}
+}
+// The trace table at `rt.trace`: the number of sites, then per site 24 bytes (return offset from
+// `rt.code`, offset of its function's record, offset of its file's name or 0, line, bytes of stack
+// arguments, 0), per function 8 bytes (offset of its name, depth), then the names as string
+// objects. Offsets count from the start of the table. Files are named without their directory.
+fn trace_table(mut a:x64.Asm,rt:runtime.Runtime,funcs:List[(Str,Int)],sites:List[(Int,Int,Int,Int,Int)],files:List[sir.SrcFile]){
+let names_at=8+24*sites.len()+8*funcs.len()
+var names:List[Int]=[]
+var fnames:List[Int]=[]
+var files_at:List[Int]=[]
+var all:List[Str]=[]
+for f in funcs{
+all.push(f.0)
+}
+for f in files{
+var base=f.name
+let cut=base.replace("\\","/").split("/")
+if not cut.is_empty(){
+base=cut[cut.len()-1]
+}
+all.push(base)
+}
+for k in 0..all.len(){
+let off=names_at+names.len()
+le32(mut names,-1)
+le32(mut names,-1)
+le32(mut names,all[k].byte_len())
+le32(mut names,0)
+for i in 0..all[k].byte_len(){
+names.push(all[k].byte_at(i))
+}
+while names.len()%8!=0{
+names.push(0)
+}
+if k<funcs.len(){
+fnames.push(off)
+}else{
+files_at.push(off)
+}
+}
+var out:List[Int]=[]
+le32(mut out,sites.len())
+le32(mut out,0)
+for s in sites{
+let file_off=if s.2==0{0}else{files_at[s.2-1]}
+for x in[s.0,8+24*sites.len()+8*s.1,file_off,s.3,s.4,0]{
+le32(mut out,x)
+}
+}
+for k in 0..funcs.len(){
+le32(mut out,fnames[k])
+le32(mut out,funcs[k].1)
+}
+for b in names{
+out.push(b)
+}
+a.align(8,0)
+a.bind(rt.trace)
+a.data(out)
+}
 // A program compiled with the runtime: the code and relocations in `a`, where every function `main`
 // reaches starts (`starts`, for the functions `needed`), the entry point, the size of the writable data and
 // the foreign functions as (library, name).
@@ -3812,7 +3915,7 @@ pub imports:List[(Str,Str)]
 }
 // Compile what `main` reaches together with the runtime of `target`; the rejections are
 // `name: reason` strings.
-pub fn compile_native(cx:tyctx.Cx,funcs:List[sir.Func],m:Int,libs:Map[Str,Str],target:Int,check_leaks:Bool)->Res[Native,List[Str]]{
+pub fn compile_native(cx:tyctx.Cx,funcs:List[sir.Func],m:Int,libs:Map[Str,Str],target:Int,check_leaks:Bool,files:List[sir.SrcFile])->Res[Native,List[Str]]{
 let needed=reachable(funcs,m)
 let errs=check_errors(cx,funcs,needed,true)
 if not errs.is_empty(){
@@ -3824,6 +3927,8 @@ let l=g.a.new_label()
 g.labels.push(l)
 }
 g.rt=runtime.new_runtime(mut g.a)
+g.a.bind(g.rt.code)
+g.files=files
 var starts:List[Int]=[]
 for k in needed{
 g.a.align(16,204)
@@ -3870,6 +3975,7 @@ runtime.emit_macos(mut g.a,g.labels[m],g.rt,mut g.st,opts)
 }else{
 runtime.emit_linux(mut g.a,g.labels[m],g.rt,mut g.st,opts)
 }
+trace_table(mut g.a,g.rt,g.tr_funcs,g.tr_sites,g.files)
 runtime.emit_strings(mut g.a,g.st)
 match g.a.finish(){
 ok(_)=>{}
@@ -3886,12 +3992,12 @@ ok(Native{a:g.a,traps:g.traps,needed:needed,starts:starts,funcs_end:funcs_end,en
 // hex of each function `main` reaches, `H` and the hex of everything after them (drop functions,
 // thunks, static variants, runtime helpers, entry point and static strings), `R` per relocation,
 // `T` per trap site, `D` the data size and `E` the entry offset; or `U` per rejection.
-fn dump_rt(cx:tyctx.Cx,funcs:List[sir.Func],main:Opt[Int])->Res[Str,Str]{
+fn dump_rt(cx:tyctx.Cx,funcs:List[sir.Func],main:Opt[Int],files:List[sir.SrcFile])->Res[Str,Str]{
 let m=match main{
 some(x)=>x
 none=>return ok("U the program has no `fn main`")
 }
-let n=match compile_native(cx,funcs,m,Map.new(),TARGET_LINUX,false){
+let n=match compile_native(cx,funcs,m,Map.new(),TARGET_LINUX,false,files){
 ok(n)=>n
 err(errs)=>{
 var lines:List[Str]=[]
