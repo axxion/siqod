@@ -519,6 +519,6 @@ Diagnostics do not cascade: when a file has syntax errors, semantic passes are s
 | License | MIT or Apache-2.0 |
 | Default arguments | None; use an `Options` struct |
 | Contracts in release | `requires` on; `ensures` and `invariant` off |
-| First platforms | Windows x64, Linux x64 |
+| First platforms | Windows x64, Linux x64; then macOS ARM64 (translated x86-64 instruction stream, see `compiler/src/a64.rs`) |
 | Backend | Own code generator and linker; no LLVM, no C |
 | Primary author of Siqod code | Machines; zero ambiguity, token economy and correctness come first |
