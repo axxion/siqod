@@ -647,6 +647,8 @@ struct FnLower<'l, 'a> {
     mut_vars: Vec<Var>,
     ensures: Vec<&'a Ensures>,
     temps: u32,
+    /// The index of the field or variant each comptime for binding stands for, by local.
+    reflect_index: HashMap<u32, u32>,
 }
 
 impl<'l, 'a> FnLower<'l, 'a> {
@@ -669,6 +671,7 @@ impl<'l, 'a> FnLower<'l, 'a> {
             mut_vars: vec![],
             ensures: vec![],
             temps: 0,
+            reflect_index: HashMap::new(),
         };
         s.sealed.insert(BlockId(0));
         s
@@ -1280,6 +1283,12 @@ impl<'l, 'a> FnLower<'l, 'a> {
                 self.emit(Inst::Builtin(name.into(), args), t)
             }
             ExprKind::Call { callee, args } => self.call(e, callee, args, t),
+            ExprKind::Index { base, .. } if matches!(&base.kind, ExprKind::Ident(n) if n == "type_info") && matches!(self.l.res.uses.get(&base.span.lo), Some(Def::Builtin)) => {
+                match self.l.cx.get(t).clone() {
+                    Ty::Adt(_, a) => self.type_info_value(a[0]),
+                    _ => self.unit(),
+                }
+            }
             ExprKind::Index { base, args } => {
                 let bt = self.ty_of(base);
                 if let Ty::Adt(..) = self.l.cx.get(bt)
@@ -1363,7 +1372,10 @@ impl<'l, 'a> FnLower<'l, 'a> {
                 self.expr(value);
                 self.block(body)
             }
-            ExprKind::Comptime(x) => self.comptime(x, e.span, t),
+            ExprKind::Comptime(x) => match crate::ast::reflect_loop(x) {
+                Some((pat, base, which, body)) => self.reflect_for(pat, base, which, body, t),
+                None => self.comptime(x, e.span, t),
+            },
             ExprKind::Closure { params, body, .. } => self.closure(e, params, body, t),
             ExprKind::Return(v) => {
                 let val = match v {
@@ -1428,6 +1440,18 @@ impl<'l, 'a> FnLower<'l, 'a> {
             let fid = self.l.request(FnRef::Impl(i as u32, "show".into()), map);
             return self.emit(Inst::Call(fid, vec![v]), str_ty);
         }
+        // Text is itself; lists, tuples, structs and enums go through the library's derived forms.
+        match self.l.cx.get(vt).clone() {
+            Ty::Str => return v,
+            Ty::Unit => return self.emit(Inst::Const(Const::Str("()".into())), str_ty),
+            Ty::Builtin(Builtin::List, a) => return self.call_str_fn("of_items", a[0], v, str_ty),
+            Ty::Tuple(_) => return self.call_str_fn("of_tuple", vt, v, str_ty),
+            Ty::Adt(id, _) => {
+                let f = if matches!(self.l.cx.adt(id).kind, AdtKind::Enum(_)) { "of_variant" } else { "of_struct" };
+                return self.call_str_fn(f, vt, v, str_ty);
+            }
+            _ => {}
+        }
         self.emit(Inst::Builtin("show".into(), vec![v]), str_ty)
     }
 
@@ -1462,6 +1486,15 @@ impl<'l, 'a> FnLower<'l, 'a> {
         let ItemKind::Fn(d) = &self.l.module.items[item as usize].kind else { unreachable!() };
         let sig = self.l.cx.fns[&d.name.name].clone();
         let mut map = HashMap::new();
+        // Explicit generic arguments first: `size[T]()` has no other trace of `T`.
+        if let ExprKind::Index { args, .. } = &at.kind {
+            for (g, a) in sig.generics.iter().zip(args) {
+                if let Some(&t) = self.l.tr.expr_types.get(&(a.span.lo, a.span.hi)) {
+                    let t = self.ty(t);
+                    map.insert(g.name.clone(), t);
+                }
+            }
+        }
         if !sig.generics.is_empty()
             && let Ty::Fn { params, ret, .. } = self.l.cx.get(fn_ty).clone()
         {
@@ -1470,7 +1503,6 @@ impl<'l, 'a> FnLower<'l, 'a> {
             }
             match_ty(self.l.cx, sig.ret, ret, &mut map);
         }
-        let _ = at;
         map.retain(|k, _| sig.generics.iter().any(|g| &g.name == k));
         self.l.request(FnRef::Item(item), map)
     }
@@ -2132,6 +2164,310 @@ impl<'l, 'a> FnLower<'l, 'a> {
         self.emit(Inst::Call(fid, vec![]), t)
     }
 
+    /// What `type_info` says of `t`: its name without generic arguments ("" for a tuple) and its kind.
+    fn type_desc(&self, t: TyId) -> (String, &'static str) {
+        let kind = match self.l.cx.get(t) {
+            Ty::Int(_) => "int",
+            Ty::Float(_) => "float",
+            Ty::Bool => "bool",
+            Ty::Char => "char",
+            Ty::Str => "str",
+            Ty::Unit => "unit",
+            Ty::Builtin(Builtin::List, _) => "list",
+            Ty::Tuple(_) => "tuple",
+            Ty::Adt(id, _) => match self.l.cx.adt(*id).kind {
+                AdtKind::Struct(_) => "struct",
+                AdtKind::Enum(_) => "enum",
+            },
+            _ => "other",
+        };
+        let name = if kind == "tuple" { String::new() } else { type_name(&self.l.cx.show(t)).to_string() };
+        (name, kind)
+    }
+
+    /// The `TypeInfo[t]` value.
+    fn type_info_value(&mut self, t: TyId) -> Value {
+        let (name, kind) = self.type_desc(t);
+        let ti = self.l.cx.adt_by_name["TypeInfo"];
+        let tt = self.l.cx.intern(Ty::Adt(ti, vec![t]));
+        let s = self.l.cx.common.str;
+        let n = self.emit(Inst::Const(Const::Str(name)), s);
+        let k = self.emit(Inst::Const(Const::Str(kind.into())), s);
+        self.emit(Inst::Struct(ti, vec![n, k]), tt)
+    }
+
+    /// The fields of `t` (a struct or tuple) with their types.
+    fn fields_of(&mut self, t: TyId) -> Vec<(String, TyId)> {
+        match self.l.cx.get(t).clone() {
+            Ty::Tuple(ts) => ts.into_iter().enumerate().map(|(i, x)| (i.to_string(), x)).collect(),
+            Ty::Adt(id, args) => {
+                let def = self.l.cx.adt(id).clone();
+                let map: HashMap<String, TyId> = def.generics.iter().cloned().zip(args).collect();
+                match &def.kind {
+                    AdtKind::Struct(fs) => fs.iter().map(|f| (f.name.clone(), self.l.cx.subst(f.ty, &map))).collect(),
+                    AdtKind::Enum(_) => vec![],
+                }
+            }
+            _ => vec![],
+        }
+    }
+
+    /// The variants of `t` as (name, named, fields): an enum's, or the struct or tuple itself.
+    fn variants_of(&mut self, t: TyId) -> Vec<(String, bool, Vec<(String, TyId)>)> {
+        match self.l.cx.get(t).clone() {
+            Ty::Adt(id, args) if matches!(self.l.cx.adt(id).kind, AdtKind::Enum(_)) => {
+                let def = self.l.cx.adt(id).clone();
+                let map: HashMap<String, TyId> = def.generics.iter().cloned().zip(args).collect();
+                let AdtKind::Enum(vs) = &def.kind else { return vec![] };
+                vs.iter()
+                    .map(|v| {
+                        let fs = v.fields.iter().enumerate().map(|(i, f)| (if v.named { f.name.clone() } else { i.to_string() }, self.l.cx.subst(f.ty, &map))).collect();
+                        (v.name.clone(), v.named, fs)
+                    })
+                    .collect()
+            }
+            Ty::Adt(..) => {
+                let (name, _) = self.type_desc(t);
+                vec![(name, true, self.fields_of(t))]
+            }
+            Ty::Tuple(_) => vec![(String::new(), false, self.fields_of(t))],
+            _ => vec![],
+        }
+    }
+
+    /// The `index` of a `FieldInfo` or `VariantInfo` value built by a `comptime for`.
+    fn info_index(&self, v: Value, e: &Expr) -> Option<u32> {
+        if let Some(l) = self.local(e.span)
+            && let Some(k) = self.reflect_index.get(&l)
+        {
+            return Some(*k);
+        }
+        let sir::ValueDef::Inst(Inst::Struct(_, ops)) = &self.f.values[v.0 as usize].def else { return None };
+        match &self.f.values[ops.get(1)?.0 as usize].def {
+            sir::ValueDef::Inst(Inst::Const(Const::Int(i))) => Some(*i as u32),
+            _ => None,
+        }
+    }
+
+    /// `comptime for x in base.fields { body }` (or `.variants`): the body once per field or variant of
+    /// the type, with the field's type for the generic parameter `x@<offset>` the checker gave it. A
+    /// body whose value has that type builds the value (the checker typed the loop as it).
+    fn reflect_for(&mut self, pat: &'a Pat, base: &'a Expr, which: &str, body: &'a Block, t: TyId) -> Value {
+        let bt = self.ty_of(base);
+        let ids = |s: &Self, n: &str| s.l.cx.adt_by_name.get(n).copied();
+        let (ti, fi, vi) = (ids(self, "TypeInfo"), ids(self, "FieldInfo"), ids(self, "VariantInfo"));
+        let (Some(fi), Some(vi)) = (fi, vi) else { return self.unit() };
+        // (owner, items: name, index, field type or variant fields)
+        let (owner, items): (TyId, Vec<(String, bool, Vec<(String, TyId)>)>) = match self.l.cx.get(bt).clone() {
+            Ty::Adt(i, a) if Some(i) == ti && which == "fields" => (a[0], self.fields_of(a[0]).into_iter().map(|(n, x)| (n, false, vec![(String::new(), x)])).collect()),
+            Ty::Adt(i, a) if Some(i) == ti => (a[0], self.variants_of(a[0])),
+            Ty::Adt(i, a) if i == vi => {
+                // The fields of one variant: their names come from the variant.
+                let bv = self.expr(base);
+                let k = self.info_index(bv, base).unwrap_or(0) as usize;
+                let vs = self.variants_of(a[0]);
+                let fs = vs.get(k).map(|v| v.2.clone()).unwrap_or_default();
+                (a[1], fs.into_iter().map(|(n, x)| (n, false, vec![(String::new(), x)])).collect())
+            }
+            _ => return self.unit(),
+        };
+        let pname = match &pat.kind {
+            PatKind::Bind(id) => format!("{}@{}", id.name, pat.span.lo),
+            _ => format!("_@{}", pat.span.lo),
+        };
+        let local = match &pat.kind {
+            PatKind::Bind(id) => self.local(id.span),
+            _ => None,
+        };
+        let builds = which == "fields" && !self.is_unit(t);
+        let (int, bool_t, str_t) = (self.l.cx.common.int, self.l.cx.common.bool, self.l.cx.common.str);
+        let mut parts = vec![];
+        for (k, (name, named, fs)) in items.into_iter().enumerate() {
+            let ft = if which == "fields" { fs[0].1 } else { self.l.cx.intern(Ty::Tuple(fs.iter().map(|f| f.1).collect())) };
+            self.subst.insert(pname.clone(), ft);
+            let n = self.emit(Inst::Const(Const::Str(name)), str_t);
+            let i = self.emit(Inst::Const(Const::Int(k as i128)), int);
+            let info = if which == "fields" {
+                let ty = self.type_info_value(ft);
+                let it = self.l.cx.intern(Ty::Adt(fi, vec![owner, ft]));
+                self.emit(Inst::Struct(fi, vec![n, i, ty]), it)
+            } else {
+                let nm = self.emit(Inst::Const(Const::Bool(named)), bool_t);
+                let c = self.emit(Inst::Const(Const::Int(fs.len() as i128)), int);
+                let it = self.l.cx.intern(Ty::Adt(vi, vec![owner, ft]));
+                self.emit(Inst::Struct(vi, vec![n, i, nm, c]), it)
+            };
+            let known: HashSet<Var> = self.var_ty.keys().copied().collect();
+            if let Some(l) = local {
+                self.var_ty.remove(&Var::Local(l));
+                self.write(Var::Local(l), info);
+                self.reflect_index.insert(l, k as u32);
+            }
+            let v = self.block(body);
+            if builds {
+                parts.push(v);
+            }
+            // Locals of the body have another type in the next iteration.
+            self.var_ty.retain(|x, _| known.contains(x));
+        }
+        self.subst.remove(&pname);
+        if let Some(l) = local {
+            self.reflect_index.remove(&l);
+        }
+        if !builds {
+            return self.unit();
+        }
+        match self.l.cx.get(owner).clone() {
+            Ty::Adt(id, _) => self.emit(Inst::Struct(id, parts), owner),
+            _ => self.emit(Inst::Tuple(parts), owner),
+        }
+    }
+
+    /// `FieldInfo.get`, `VariantInfo.get`, `VariantInfo.make` and `Str.of_item`.
+    fn reflect_intrinsic(&mut self, bname: &str, recv: &Expr, vals: &[Value], t: TyId) -> Option<Value> {
+        if bname == "Str.of_item" {
+            let at = self.f.ty(vals[0]);
+            return Some(self.show_item(vals[0], at, t));
+        }
+        if !matches!(bname, "FieldInfo.get" | "VariantInfo.get" | "VariantInfo.make") {
+            return None;
+        }
+        let owner = match self.l.cx.get(self.f.ty(vals[0])) {
+            Ty::Adt(_, a) => a[0],
+            _ => return None,
+        };
+        let Some(k) = self.info_index(vals[0], recv) else {
+            self.term(Term::Trap("reflection info used outside its `comptime for`".into()));
+            return Some(self.emit(Inst::Const(Const::Unit), t));
+        };
+        let x = vals[1];
+        let enum_id = match self.l.cx.get(owner) {
+            Ty::Adt(id, _) if matches!(self.l.cx.adt(*id).kind, AdtKind::Enum(_)) => Some(*id),
+            _ => None,
+        };
+        let tuple = matches!(self.l.cx.get(owner), Ty::Tuple(_));
+        let v = match bname {
+            "FieldInfo.get" if tuple => self.emit(Inst::TupleGet(x, k), t),
+            "FieldInfo.get" => self.emit(Inst::Field(x, k), t),
+            "VariantInfo.make" => {
+                let fs = self.variants_of(owner).get(k as usize).map(|v| v.2.clone()).unwrap_or_default();
+                let parts: Vec<Value> = fs.iter().enumerate().map(|(j, f)| self.emit(Inst::TupleGet(x, j as u32), f.1)).collect();
+                match (enum_id, self.l.cx.get(owner).clone()) {
+                    (Some(id), _) => self.emit(Inst::Variant(id, k, parts), t),
+                    (None, Ty::Adt(id, _)) => self.emit(Inst::Struct(id, parts), t),
+                    _ => x,
+                }
+            }
+            _ => {
+                // `VariantInfo.get`: `some` of the fields when `x` is variant `k`.
+                let opt = self.l.cx.opt;
+                let ft = match self.l.cx.get(t) {
+                    Ty::Adt(_, a) => a[0],
+                    _ => t,
+                };
+                let fs = self.variants_of(owner).get(k as usize).map(|v| v.2.clone()).unwrap_or_default();
+                let Some(id) = enum_id else {
+                    let tup = if tuple { x } else {
+                        let parts: Vec<Value> = fs.iter().enumerate().map(|(j, f)| self.emit(Inst::Field(x, j as u32), f.1)).collect();
+                        self.emit(Inst::Tuple(parts), ft)
+                    };
+                    return Some(self.emit(Inst::Variant(opt, 0, vec![tup]), t));
+                };
+                let _ = id;
+                let int = self.l.cx.common.int;
+                let bool_t = self.l.cx.common.bool;
+                let tag = self.emit(Inst::Tag(x), int);
+                let kv = self.emit(Inst::Const(Const::Int(k as i128)), int);
+                let c = self.emit(Inst::Bin(sir::BinOp::Eq, tag, kv), bool_t);
+                let (yes, no, join) = (self.new_block(), self.new_block(), self.new_block());
+                let p = self.f.add_param(join, t);
+                self.term(Term::Branch(c, yes, vec![], no, vec![]));
+                self.seal(yes);
+                self.seal(no);
+                self.switch_to(yes);
+                let parts: Vec<Value> = fs.iter().enumerate().map(|(j, f)| self.emit(Inst::VariantField(x, k, j as u32), f.1)).collect();
+                let tup = self.emit(Inst::Tuple(parts), ft);
+                let s = self.emit(Inst::Variant(opt, 0, vec![tup]), t);
+                self.jump(join, vec![s]);
+                self.switch_to(no);
+                let n = self.emit(Inst::Variant(opt, 1, vec![]), t);
+                self.jump(join, vec![n]);
+                self.seal(join);
+                self.switch_to(join);
+                p
+            }
+        };
+        Some(v)
+    }
+
+    /// `show` of a value inside another one: text and characters in quotes.
+    fn show_item(&mut self, v: Value, vt: TyId, str_ty: TyId) -> Value {
+        if matches!(self.l.cx.get(vt), Ty::Str | Ty::Char) {
+            return self.call_inherent(vt, "quoted", vec![v], str_ty);
+        }
+        self.show(v, vt, str_ty)
+    }
+
+    /// The library's generic `Str` function `name` (`of_items`, `of_struct`, ...) for `T = targ`.
+    fn call_str_fn(&mut self, name: &str, targ: TyId, v: Value, t: TyId) -> Value {
+        let str_t = self.l.cx.common.str;
+        let (i, mut map) = self.l.find_inherent(str_t, name).unwrap_or_else(|| panic!("std function Str.{name} missing"));
+        map.insert("T".into(), targ);
+        let fid = self.l.request(FnRef::Impl(i as u32, name.into()), map);
+        self.emit(Inst::Call(fid, vec![v]), t)
+    }
+
+    /// `json.to_value` and `json.from_at` for the type at hand: a call of the library function
+    /// for its kind (`json.struct_to`, `json.list_from`, ...); numbers go through `Float`.
+    fn json_call(&mut self, name: &str, mut vals: Vec<Value>, t: TyId) -> Value {
+        let to = name == "json.to_value";
+        let at = if to {
+            self.f.ty(vals[0])
+        } else {
+            match self.l.cx.get(t) {
+                Ty::Adt(_, a) => a[0],
+                _ => t,
+            }
+        };
+        let (kind, targ) = match self.l.cx.get(at).clone() {
+            Ty::Int(_) if !to => ("int", at),
+            Ty::Float(_) if !to => ("float", at),
+            Ty::Int(_) | Ty::Float(_) => {
+                let float = self.l.cx.common.float;
+                if at != float {
+                    let n = type_name(&self.l.cx.show(at)).to_string();
+                    vals[0] = self.emit(Inst::Builtin(format!("{n}.to"), vec![vals[0]]), float);
+                }
+                ("number", at)
+            }
+            Ty::Bool => ("bool", at),
+            Ty::Char => ("char", at),
+            Ty::Str => ("text", at),
+            Ty::Unit => ("unit", at),
+            Ty::Builtin(Builtin::List, a) => ("list", a[0]),
+            Ty::Adt(id, a) if id == self.l.cx.opt => ("opt", a[0]),
+            Ty::Tuple(_) => ("tuple", at),
+            Ty::Adt(id, _) if matches!(self.l.cx.adt(id).kind, AdtKind::Enum(_)) => ("enum", at),
+            Ty::Adt(..) => ("struct", at),
+            _ => ("", at),
+        };
+        let fname = format!("json.{kind}_{}", if to { "to" } else { "from" });
+        let item = self.l.module.items.iter().position(|i| matches!(&i.kind, ItemKind::Fn(f) if f.name.name == fname));
+        let Some(item) = item else {
+            let shown = self.l.cx.show(at);
+            self.term(Term::Trap(format!("`{shown}` has no JSON form")));
+            return self.emit(Inst::Const(Const::Unit), t);
+        };
+        let mut map = HashMap::new();
+        if let ItemKind::Fn(f) = &self.l.module.items[item].kind
+            && !f.generics.is_empty()
+        {
+            map.insert("T".to_string(), targ);
+        }
+        let fid = self.l.request(FnRef::Item(item as u32), map);
+        self.emit(Inst::Call(fid, vals), t)
+    }
+
     fn closure(&mut self, e: &'a Expr, params: &'a [ClosureParam], body: &'a Expr, t: TyId) -> Value {
         // Captures: locals used in the body but declared outside it.
         let mut declared = vec![];
@@ -2271,7 +2607,7 @@ impl<'l, 'a> FnLower<'l, 'a> {
         {
             if self.l.module.items[i as usize].has_attr("intrinsic") {
                 let (vals, _) = self.args(args);
-                return self.emit(Inst::Builtin(d.name.name.clone(), vals), t);
+                return self.intrinsic_fn(&d.name.name, vals, t);
             }
             let ft = self.ty_of(callee);
             let fid = self.item_instance(i, callee, ft);
@@ -2295,7 +2631,7 @@ impl<'l, 'a> FnLower<'l, 'a> {
                 if let ItemKind::Fn(d) = &item.kind {
                     if item.has_attr("intrinsic") {
                         let (vals, _) = self.args(args);
-                        return self.emit(Inst::Builtin(d.name.name.clone(), vals), t);
+                        return self.intrinsic_fn(&d.name.name, vals, t);
                     }
                     let ft = self.ty_of(callee);
                     let fid = self.item_instance(i, callee, ft);
@@ -2345,6 +2681,14 @@ impl<'l, 'a> FnLower<'l, 'a> {
         let f = self.expr(callee);
         let (vals, _) = self.args(args);
         self.emit(Inst::CallIndirect(f, vals), t)
+    }
+
+    /// A call of a library function the compiler implements.
+    fn intrinsic_fn(&mut self, name: &str, vals: Vec<Value>, t: TyId) -> Value {
+        if name == "json.to_value" || name == "json.from_at" {
+            return self.json_call(name, vals, t);
+        }
+        self.emit(Inst::Builtin(name.to_string(), vals), t)
     }
 
     fn builtin_call(&mut self, n: &str, args: &'a [Arg], t: TyId) -> Value {
@@ -2422,6 +2766,9 @@ impl<'l, 'a> FnLower<'l, 'a> {
             if bname == "Int.hash_of" {
                 let at = self.ty_of(&args[0].expr);
                 return self.hash_value(vals[0], at);
+            }
+            if let Some(v) = self.reflect_intrinsic(&bname, base, &vals, t) {
+                return v;
             }
             if bname == "Int.flat_key" {
                 let at = self.ty_of(&args[0].expr);
@@ -2505,8 +2852,15 @@ impl<'l, 'a> FnLower<'l, 'a> {
                     Some(MethodOrigin::Trait(tr)) => tr.clone(),
                     _ => String::new(),
                 };
-                let _ = self_ty;
-                self.emit(Inst::Builtin(format!("{tname}.{name}"), vals), t)
+                match (tname.as_str(), name) {
+                    ("Show", "show") => {
+                        let vt = self.f.ty(vals[0]);
+                        self.show(vals[0], vt, t)
+                    }
+                    // Values are copied on write: a clone is the value.
+                    ("Clone", "clone") => vals[0],
+                    _ => self.emit(Inst::Builtin(format!("{tname}.{name}"), vals), t),
+                }
             }
         }
     }

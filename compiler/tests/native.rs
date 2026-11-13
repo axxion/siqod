@@ -368,6 +368,19 @@ fn ordering_of_compound_values() {
     );
 }
 
+/// `type_info`, `comptime for` over fields and variants (reading, matching, building values), and the
+/// derived `Show` and `Json` the library builds on them: natively the same text as in the interpreter.
+#[test]
+fn reflection_and_derived_show_and_json() {
+    let out = same("reflection", include_str!("lib/reflection.sq"));
+    assert!(out.starts_with("P { x: 1, s: \"a\\\"b\\n\\t\\\\\", c: '\\'' }\n"), "{out}");
+    for line in ["(\"a\", 'b', [some(1), none], ())", "Empty {  }", "1/Rect/2/true w=4 h=5", "3\n3\n0\nShape\nlist\n0\nBox struct enum unit", "shape $.Rect.h: a value (the field is missing)", "shape $[1]: an integer that fits in U8"] {
+        assert!(out.contains(line), "{line} missing from {out}");
+    }
+    assert!(out.ends_with("err(\"bad\")\n[[1,\"x\"]]\n"), "{out}");
+    assert_eq!(out.lines().count(), 51);
+}
+
 /// `List[Int].sort` is a radix sort for long lists: negative numbers, constant digits, extreme values.
 #[test]
 fn radix_sort_of_integers() {

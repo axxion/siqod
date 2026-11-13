@@ -1,11 +1,11 @@
 //! Type checking and inference.
 //!
-//! Unification-based (Hindley–Milner style, no let-generalisation) with
+//! Unification-based (Hindleyâ€“Milner style, no let-generalisation) with
 //! bidirectional propagation of the expected type, so closures and literals
 //! get their types from context:
 //!
 //! - integer literals are polymorphic over integer types and default to `Int`,
-//! - float literals over float types and default to `Float` (no int→float mixing),
+//! - float literals over float types and default to `Float` (no intâ†’float mixing),
 //! - `Never` (return/break/panic) unifies with everything.
 //!
 //! Method calls, trait bounds and generic receivers are completed in 1.4c;
@@ -1465,7 +1465,16 @@ impl<'a> Checker<'a> {
                 c.never
             }
             ExprKind::Continue => c.never,
-            ExprKind::Comptime(x) => self.check_expr(x, expected),
+            ExprKind::Comptime(x) => match crate::ast::reflect_loop(x) {
+                Some((pat, base, which, body)) => {
+                    let t = self.reflect_for(pat, base, which, body);
+                    if let Some(exp) = expected {
+                        self.expect(x, exp, t);
+                    }
+                    t
+                }
+                None => self.check_expr(x, expected),
+            },
             ExprKind::With { value, body, .. } => {
                 self.check_expr(value, None);
                 self.check_block(body, expected)
@@ -1741,8 +1750,81 @@ impl<'a> Checker<'a> {
         self.method_modes.get(&(callee.span.lo, callee.span.hi)).cloned()
     }
 
+    /// `comptime for f in type_info[T].fields { .. }` (also `.variants`, and `v.fields` of a variant
+    /// `v`): the body is checked once, the field's type being a generic parameter `f@<offset>` with
+    /// the bounds of `T` (or the traits `T` derives or, for a tuple, has). A body whose value has
+    /// that type makes the loop build a `T` from the values of its iterations.
+    fn reflect_for(&mut self, pat: &Pat, base: &Expr, which: &str, body: &Block) -> TyId {
+        let c = self.cx.common;
+        let bt = self.check_expr(base, None);
+        let bt = self.shallow(bt);
+        let id = |s: &Self, n: &str| s.cx.adt_by_name.get(n).copied();
+        let (ti, fi, vi) = (id(self, "TypeInfo"), id(self, "FieldInfo"), id(self, "VariantInfo"));
+        let owner = match self.cx.get(bt).clone() {
+            Ty::Adt(i, a) if Some(i) == ti => Some(a[0]),
+            Ty::Adt(i, a) if Some(i) == vi && which == "fields" => Some(a[1]),
+            _ => None,
+        };
+        let (Some(owner), Some(fi), Some(vi)) = (owner, fi, vi) else {
+            if !matches!(self.cx.get(bt), Ty::Error) {
+                let s = self.show(bt);
+                self.diags.push(Diag::error("E0445", base.span, format!("`comptime for` goes over `type_info[T].fields`, `type_info[T].variants` or the `fields` of a variant, not `{s}`")));
+            }
+            self.check_pat(pat, c.error);
+            self.check_block(body, None);
+            return c.unit;
+        };
+        let name = match &pat.kind {
+            PatKind::Bind(id) => id.name.clone(),
+            _ => "_".into(),
+        };
+        let pname = format!("{name}@{}", pat.span.lo);
+        let bounds = match self.cx.get(owner).clone() {
+            Ty::Param(p) => self.bounds_of(&p),
+            Ty::Adt(i, _) => self.cx.derives.get(&i).cloned().unwrap_or_default(),
+            Ty::Tuple(_) => ["Eq", "Ord", "Hash", "Show", "Clone", "Default", "Json", "Send"].iter().filter(|t| self.implements(owner, t) == Some(true)).map(|t| t.to_string()).collect(),
+            _ => vec![],
+        };
+        if let Some(f) = self.fcx.last_mut() {
+            f.bounds.insert(pname.clone(), bounds);
+        }
+        let p = self.cx.intern(Ty::Param(pname.clone()));
+        let elem = self.cx.intern(Ty::Adt(if which == "fields" { fi } else { vi }, vec![owner, p]));
+        self.check_pat(pat, elem);
+        let bt = self.check_block(body, None);
+        let bt = self.shallow(bt);
+        let builds = which == "fields"
+            && match self.cx.get(bt).clone() {
+                Ty::Param(n) => n == pname,
+                Ty::Var(v) => matches!(self.kinds[v as usize], VarKind::General) && self.unify(bt, p),
+                _ => false,
+            };
+        if builds { owner } else { c.unit }
+    }
+
     fn index(&mut self, e: &Expr, base: &Expr, args: &[Expr]) -> TyId {
         let c = self.cx.common;
+        // `type_info[T]`: what the compiler knows about `T` (see `reflect_for`).
+        if let ExprKind::Ident(n) = &base.kind
+            && n == "type_info"
+            && matches!(self.res.uses.get(&base.span.lo), Some(Def::Builtin))
+            && let Some(ti) = self.cx.adt_by_name.get("TypeInfo").copied()
+        {
+            let t = match args {
+                [a] => match expr_as_type(a) {
+                    Some(t) => self.lower(&t),
+                    None => {
+                        self.diags.push(Diag::error("E0108", a.span, "expected a type"));
+                        c.error
+                    }
+                },
+                _ => {
+                    self.diags.push(Diag::error("E0300", e.span, format!("`type_info` takes 1 generic argument(s), found {}", args.len())));
+                    c.error
+                }
+            };
+            return self.cx.intern(Ty::Adt(ti, vec![t]));
+        }
         // Explicit generic instantiation of a named function: `parse[Int](s)`,
         // or of a library function: `json.decode[User](text)`.
         let fn_name = match &base.kind {
@@ -1770,7 +1852,11 @@ impl<'a> Checker<'a> {
             let mut map = HashMap::new();
             for (g, a) in sig.generics.iter().zip(args) {
                 let t = match expr_as_type(a) {
-                    Some(t) => self.lower(&t),
+                    // Recorded for lowering: a generic used only in the body (`size[T]()`).
+                    Some(t) => {
+                        let t = self.lower(&t);
+                        self.record(a, t)
+                    }
                     None => {
                         self.diags.push(Diag::error("E0108", a.span, "expected a type"));
                         c.error

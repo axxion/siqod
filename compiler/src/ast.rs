@@ -385,3 +385,15 @@ pub enum ExprKind {
     With { name: Ident, value: Box<Expr>, body: Block },
     Error,
 }
+
+/// The parts of `comptime for x in base.fields { .. }` (or `.variants`), given what follows
+/// `comptime`: a loop over the fields or variants of a type, unrolled when the program is lowered.
+pub fn reflect_loop(inner: &Expr) -> Option<(&Pat, &Expr, &str, &Block)> {
+    if let ExprKind::For { pat, iter, body } = &inner.kind
+        && let ExprKind::Field { base, name } = &iter.kind
+        && (name.name == "fields" || name.name == "variants")
+    {
+        return Some((pat, base, &name.name, body));
+    }
+    None
+}

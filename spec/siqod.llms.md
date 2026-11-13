@@ -145,7 +145,7 @@ total+origin_distance(p)
 - Construct variants qualified: `Shape.Circle(1.0)`. Inside `match`, variants may be unqualified.
 - `match` must cover every case; the compiler names missing patterns. Guards: `x if x > 0 => ...`. `_` matches anything.
 - Update a field of a `var`: `p.x = 1.0`.
-- `@derive(Eq, Ord, Hash, Show, Clone, Default)` implements standard traits.
+- `@derive(Eq, Ord, Hash, Show, Clone, Default, Json)` implements standard traits.
 
 ## Traits and generics
 
@@ -182,6 +182,8 @@ xs.map(|x|x.describe())
 ## Compile-time values
 
 `comptime e` computes `e` while compiling and puts the value (a number, boolean, character or text) into the program: `const FIB_20=comptime fib(20)`. It must be pure and cannot use the locals around it.
+
+Reflection: `comptime for f in type_info[T].fields { s+="{f.name}={f.get(x)}" }` is unrolled per field (`f.index`, `f.ty.name`); `.variants` gives `v.name`, `v.get(x) -> Opt[fields]`, `v.make(fields)`. A body of the field's type builds a `T`.
 
 ## Errors
 

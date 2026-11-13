@@ -84,11 +84,245 @@ _=>false
 /// The JSON form of a value. Numbers and `Bool` map to themselves, `Str` to text,
 /// lists to arrays, `none` to `null`, structs to objects keyed by field name, and
 /// enum variants to their name (alone, or as the key of an object holding the fields).
+/// The compiler calls the function below for the kind of `T` (`json.struct_to`, ...).
 @intrinsic
 pub fn to_value[T:Json](x:T)->json.Value
 /// The value whose JSON form is `v`; `Shape` errors name the path that does not fit.
+pub fn from_value[T:Json](v:json.Value)->Res[T,json.Err]{
+json.from_at(v,"$")
+}
+/// `from_value` of the value at `path`; the compiler calls the function below for the kind of `T`.
 @intrinsic
-pub fn from_value[T:Json](v:json.Value)->Res[T,json.Err]
+fn from_at[T:Json](v:json.Value,path:Str)->Res[T,json.Err]
+fn number_to(x:Float)->json.Value{
+json.Value.Number(x)
+}
+fn bool_to(x:Bool)->json.Value{
+json.Value.Boolean(x)
+}
+fn text_to(x:Str)->json.Value{
+json.Value.Text(x)
+}
+fn char_to(x:Char)->json.Value{
+json.Value.Text("{x}")
+}
+fn unit_to(_x:())->json.Value{
+json.Value.Null
+}
+fn list_to[T:Json](xs:List[T])->json.Value{
+var out:List[json.Value]=List.with_capacity(xs.len())
+for x in xs{
+out.push(json.to_value(x))
+}
+json.Value.Items(out)
+}
+fn opt_to[T:Json](x:Opt[T])->json.Value{
+match x{
+some(y)=>json.to_value(y)
+none=>json.Value.Null
+}
+}
+fn tuple_to[T:Json](x:T)->json.Value{
+var out:List[json.Value]=[]
+comptime for f in type_info[T].fields{
+out.push(json.to_value(f.get(x)))
+}
+json.Value.Items(out)
+}
+fn struct_to[T:Json](x:T)->json.Value{
+var out:List[(Str,json.Value)]=[]
+comptime for f in type_info[T].fields{
+out.push((f.name,json.to_value(f.get(x))))
+}
+json.Value.Fields(out)
+}
+fn enum_to[T:Json](x:T)->json.Value{
+comptime for v in type_info[T].variants{
+match v.get(x){
+some(p)=>{
+if v.count==0{
+return json.Value.Text(v.name)
+}
+var items:List[json.Value]=[]
+var members:List[(Str,json.Value)]=[]
+comptime for f in v.fields{
+let j=json.to_value(f.get(p))
+items.push(j)
+members.push((f.name,j))
+}
+let payload=if v.named{json.Value.Fields(members)}else if v.count==1{items[0]}else{json.Value.Items(items)}
+return json.Value.Fields([(v.name,payload)])
+}
+none=>{}
+}
+}
+json.Value.Null
+}
+fn shape[T](path:Str,expected:Str)->Res[T,json.Err]{
+err(json.Err.Shape(path,expected))
+}
+/// The smallest and largest value of an integer type.
+fn int_range(name:Str)->(Float,Float){
+match name{
+"I8"=>(-128.0,127.0)
+"I16"=>(-32768.0,32767.0)
+"I32"=>(-2147483648.0,2147483647.0)
+"U8"=>(0.0,255.0)
+"U16"=>(0.0,65535.0)
+"U32"=>(0.0,4294967295.0)
+"U64"=>(0.0,18446744073709551615.0)
+_=>(-9223372036854775808.0,9223372036854775807.0)
+}
+}
+fn int_from[T](v:json.Value,path:Str)->Res[T,json.Err]{
+let name=type_info[T].name
+match v{
+Number(x)=>{
+let(lo,hi)=json.int_range(name)
+let whole=x<=-4503599627370496.0 or x>=4503599627370496.0 or x==x.to[Int]().to[Float]()
+if whole and x>=lo and x<=hi{ok(x.to[T]())}else{json.shape(path,"an integer that fits in {name}")}
+}
+_=>json.shape(path,"a number")
+}
+}
+fn float_from[T](v:json.Value,path:Str)->Res[T,json.Err]{
+match v{
+Number(x)=>ok(x.to[T]())
+_=>json.shape(path,"a number")
+}
+}
+fn bool_from(v:json.Value,path:Str)->Res[Bool,json.Err]{
+match v{
+Boolean(b)=>ok(b)
+_=>json.shape(path,"`true` or `false`")
+}
+}
+fn text_from(v:json.Value,path:Str)->Res[Str,json.Err]{
+match v{
+Text(s)=>ok(s)
+_=>json.shape(path,"a string")
+}
+}
+fn char_from(v:json.Value,path:Str)->Res[Char,json.Err]{
+match v{
+Text(s)=>{
+let cs=s.chars()
+if cs.len()==1{ok(cs[0])}else{json.shape(path,"a one-character string")}
+}
+_=>json.shape(path,"a one-character string")
+}
+}
+fn unit_from(v:json.Value,path:Str)->Res[(),json.Err]{
+match v{
+Null=>ok(())
+_=>json.shape(path,"`null`")
+}
+}
+fn list_from[T:Json](v:json.Value,path:Str)->Res[List[T],json.Err]{
+match v{
+Items(xs)=>{
+var out:List[T]=List.with_capacity(xs.len())
+for(i,x)in xs.enumerate(){
+out.push(json.from_at(x,"{path}[{i}]")?)
+}
+ok(out)
+}
+_=>json.shape(path,"an array")
+}
+}
+fn opt_from[T:Json](v:json.Value,path:Str)->Res[Opt[T],json.Err]{
+match v{
+Null=>ok(none)
+_=>ok(some(json.from_at(v,path)?))
+}
+}
+fn tuple_from[T:Json](v:json.Value,path:Str)->Res[T,json.Err]{
+var n=0
+comptime for _f in type_info[T].fields{
+n+=1
+}
+match v{
+Items(xs)=>{
+if xs.len()!=n{
+return json.shape(path,"an array of {n} elements")
+}
+ok(comptime for f in type_info[T].fields{
+json.from_at(xs[f.index],"{path}[{f.index}]")?
+})
+}
+_=>json.shape(path,"an array")
+}
+}
+/// The member `name` of an object; a missing member is `none` when the type is `Opt`.
+fn member_from[T:Json](ms:List[(Str,json.Value)],name:Str,ty:Str,path:Str)->Res[T,json.Err]{
+let at="{path}.{name}"
+for(k,x)in ms{
+if k==name{
+return json.from_at(x,at)
+}
+}
+if ty=="Opt"{json.from_at(json.Value.Null,at)}else{json.shape(at,"a value (the field is missing)")}
+}
+fn struct_from[T:Json](v:json.Value,path:Str)->Res[T,json.Err]{
+match v{
+Fields(ms)=>ok(comptime for f in type_info[T].fields{
+json.member_from(ms,f.name,f.ty.name,path)?
+})
+_=>json.shape(path,"an object for `{type_info[T].name}`")
+}
+}
+/// Field `index` of a variant's payload: a member of an object, the payload itself, or an array item.
+fn payload_from[T:Json](payload:json.Value,named:Bool,count:Int,index:Int,name:Str,ty:Str,at:Str)->Res[T,json.Err]{
+match payload{
+Fields(ms)if named=>json.member_from(ms,name,ty,at)
+Items(xs)if not named and count>1=>json.from_at(xs[index],"{at}[{index}]")
+_=>json.from_at(payload,at)
+}
+}
+fn enum_from[T:Json](v:json.Value,path:Str)->Res[T,json.Err]{
+var names=""
+comptime for c in type_info[T].variants{
+if c.index>0{
+names+=", "
+}
+names+=c.name
+}
+let expected="a variant of `{type_info[T].name}`: {names}"
+var name=""
+var payload=json.Value.Null
+var unit=false
+match v{
+Text(s)=>{
+name=s
+unit=true
+}
+Fields(ms)=>{
+if ms.len()!=1{
+return json.shape(path,expected)
+}
+name=ms[0].0
+payload=ms[0].1
+}
+_=>return json.shape(path,expected)
+}
+let at="{path}.{name}"
+comptime for c in type_info[T].variants{
+if c.name==name and(c.count==0)==unit{
+let fits=match payload{
+Fields(_)=>c.named or c.count==1
+Items(xs)=>not c.named and(c.count==1 or xs.len()==c.count)
+_=>unit or(not c.named and c.count==1)
+}
+if not fits{
+return json.shape(at,if c.named{"an object"}else{"an array of {c.count} elements"})
+}
+return ok(c.make(comptime for f in c.fields{
+json.payload_from(payload,c.named,c.count,f.index,f.name,f.ty.name,at)?
+}))
+}
+}
+json.shape(path,expected)
+}
 /// The JSON text of a value.
 pub fn encode[T:Json](x:T)->Str{
 json.print(json.to_value(x))

@@ -321,7 +321,7 @@ A function's signature states everything it can do. Effects double as capabiliti
   }
   ```
 - **No `await`.** Calling an `!async` function suspends implicitly; the effect in the signature carries the information.
-- `!async` functions compile to stackless state machines, so they run in a kernel without a runtime. The scheduler is a library.
+- `!async` functions compile to stackless state machines, so they run in a kernel without a runtime. The scheduler is a library. Today tasks run on the interpreter's threads and natively on fibers or `mmap`ed stacks; the plan (4.1) is a pass on SIR after reference counting: a function suspends if it calls a scheduler operation that waits (`join`, `recv_wait`, `yield`, `wait_activity`, the end of a scope), a suspending function, or a closure whose type has `!async`, decided to a fixpoint over the call graph; effect parameters make it per instance, so a generic function called with an `!async` closure is lowered twice. A suspending function becomes a frame struct (its parameters, its state number and the values live across each suspension point, owned by the frame) and a `resume(frame) -> Poll[T]` function: a `switch` on the state at entry, and at each suspending call the callee's frame stored in the caller's and resumed until it is ready. Closures of `!async` type are compiled the same way, so `spawn` stores a frame. The scheduler of `std.task` becomes Siqod code over these frames (the same FIFO queue, wait states and deadlock check as `sched.rs`), and neither the interpreter's threads nor native stacks are needed.
 - **No data races.** Only `Send` values cross task boundaries. Plain values are `Send`; `Ref[T]` is not; `Shared[T]` is.
 - Channels and `select` live in the library; `xs.par_map(f)` for data parallelism.
 - Tasks take turns: one runs until it waits (`join`, `recv`, `yield_now`, the end of a scope), then the next ready task runs, first come first served. Runs are deterministic, and a program in which every task waits stops with a deadlock error. A failing task fails whoever joins it, or else its scope.
@@ -362,13 +362,21 @@ No macros. Ordinary Siqod code runs at compile time:
 ```siqod
 const FIB_20 = comptime fib(20)
 
-fn to_json[T](v: T) -> Str {
-    comptime for f in type_info[T].fields { ... }
+fn fields_text[T: Show](x: T) -> Str {
+    var out = ""
+    comptime for f in type_info[T].fields {
+        out += "{f.name}={f.get(x)} "
+    }
+    out
 }
 ```
 - `comptime` code must be pure (no effects but `panic`), cannot read the locals around it, and yields a number, boolean, character or text; it runs on the interpreter with a step budget before code generation.
-- `@derive`, serialization, embedded files (`comptime embed("logo.png")`) are built on it.
-- `siq expand` shows the generated code. Nothing is hidden.
+- **Reflection.** Generics are monomorphized, so every type is known when the program is lowered. `type_info[T]` is a `TypeInfo[T]`: `name` (without generic arguments, "" for a tuple) and `kind` (`int`, `float`, `bool`, `char`, `str`, `unit`, `list`, `tuple`, `struct`, `enum`, `other`).
+- `comptime for f in type_info[T].fields { .. }` is unrolled when the program is lowered, once per field of a struct or tuple (an enum has none). `f` is a `FieldInfo[T, F]`: `name`, `index`, `ty` (a `TypeInfo[F]`) and `f.get(x) -> F`. `comptime for v in type_info[T].variants` goes over the variants of an enum (a struct or tuple is its own only variant); `v` is a `VariantInfo[T, F]` whose fields form the tuple `F`: `name`, `index`, `named`, `count`, `v.get(x) -> Opt[F]` (the fields when `x` is that variant), `v.make(fields: F) -> T`, and `comptime for f in v.fields` over them.
+- The body is checked once, with `F` a generic parameter named after the loop variable (`f@<offset>` in messages) that has the bounds of `T`, or the traits a concrete `T` derives (which `@derive` requires of every field); each unrolled copy is lowered with the real field type. The loop variable is meaningful only inside its loop; `break` and `continue` have no loop to leave.
+- A loop over fields whose body has the field's type builds a value of the type from the iterations: `ok(comptime for f in type_info[T].fields { decode_member(f.name)? })` is a `T`. Generic code constructs values this way, with no placeholder values.
+- `@derive(Show)` and `@derive(Json)` are library code on top of this (`Str.of_struct`, `of_variant`, `of_tuple`, `of_items`; `json.struct_to`, `struct_from`, `enum_to`, ...); the compiler only picks the function for the kind of the type, as it does for `hash_of`. They run the same in the interpreter and natively. `Eq`, `Ord` and `Hash` keep the comparison and hash functions the lowering generates per type: they are field by field without allocation, and reflection would make them neither shorter nor faster.
+- Embedded files (`comptime embed("logo.png")`) are planned on the same footing. `siq expand` shows the generated code. Nothing is hidden.
 
 ---
 

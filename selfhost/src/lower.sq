@@ -68,6 +68,8 @@ pub defers:List[List[ast.Expr]]
 pub mut_vars:List[Int]
 pub ens:List[ast.Ensures]
 pub temps:Int
+// The index of the field or variant each `comptime for` binding stands for, by local.
+pub reflect_index:Map[Int,Int]
 }
 /// A `test` or `prop` block: its name, the function that runs it, whether it is a property and the names of the
 /// parameters a property is given.
@@ -198,7 +200,7 @@ out
 fn new_fs(f:sir.Func,subst:Map[Str,types.Ty],ret_ty:types.Ty)->Fs{
 var sealed:Map[Int,Bool]=Map.new()
 let _p=sealed.insert(0,true)
-Fs{f:f,cur:0,subst:subst,ret_ty:ret_ty,self_ty:none,fn_name:"",defs:Map.new(),var_ty:Map.new(),sealed:sealed,incomplete:Map.new(),preds:[[]],loops:[],defers:[],mut_vars:[],ens:[],temps:0}
+Fs{f:f,cur:0,subst:subst,ret_ty:ret_ty,self_ty:none,fn_name:"",defs:Map.new(),var_ty:Map.new(),sealed:sealed,incomplete:Map.new(),preds:[[]],loops:[],defers:[],mut_vars:[],ens:[],temps:0,reflect_index:Map.new()}
 }
 pub fn new_lw(ck:typeck.Ck)->Lw{
 let unit=types.Ty.TUnit
@@ -1254,7 +1256,16 @@ self.emit(sir.Inst.IUn(sop,v),t)
 Binary{op,lhs,rhs}=>self.binary(op,lhs,rhs,t)
 Range{lo,hi,inclusive}=>self.range(lo,hi,inclusive,t)
 Call{callee,args}=>self.call(e,callee,args,t)
-Index{base,args}=>self.index(base,args,t)
+Index{base,args}=>{
+if self.is_type_info(base){
+match t{
+TAdt(_,a)=>self.type_info_value(a[0])
+_=>self.unit()
+}
+}else{
+self.index(base,args,t)
+}
+}
 Field{base,name}=>self.field(base,name,t)
 TupleField{base,index:idx}=>{
 let v=self.expr(base)
@@ -1306,7 +1317,12 @@ With{value,body,..}=>{
 let _v=self.expr(value)
 self.block(body)
 }
-Comptime(x)=>self.comptime_expr(x,e.span,t)
+Comptime(x)=>{
+match ast.reflect_loop(x){
+some((pat,base,which,body))=>self.reflect_for(pat,base,which,body,t)
+none=>self.comptime_expr(x,e.span,t)
+}
+}
 Closure{params,body,..}=>self.closure(params,body,t)
 Return(v)=>{
 var val=0
@@ -1489,7 +1505,44 @@ return self.emit(sir.Inst.ICall(fid,[v]),str_ty)
 }
 none=>{}
 }
+// Text is itself; lists, tuples, structs and enums go through the library's derived forms.
+match vt{
+TStr=>return v
+TUnit=>return self.emit(sir.Inst.IConst(sir.Const.KStr("()")),str_ty)
+TBuiltin(b,a)=>{
+if b==types.BuiltinTy.List{
+return self.call_str_fn("of_items",a[0],v,str_ty)
+}
+}
+TTuple(_)=>return self.call_str_fn("of_tuple",vt,v,str_ty)
+TAdt(id,_)=>{
+let f=match self.ck.cx.adts[id].kind{
+EnumKind(_)=>"of_variant"
+StructKind(_)=>"of_struct"
+}
+return self.call_str_fn(f,vt,v,str_ty)
+}
+_=>{}
+}
 self.emit(sir.Inst.IBuiltin("show",[v]),str_ty)
+}
+// `show` of a value inside another one: text and characters in quotes.
+fn show_item(mut self,v:Int,vt:types.Ty,str_ty:types.Ty)->Int{
+if vt==types.Ty.TStr or vt==types.Ty.TChar{
+return self.call_inherent(vt,"quoted",[v],str_ty)
+}
+self.show(v,vt,str_ty)
+}
+// The library's generic `Str` function `name` (`of_items`, `of_struct`, ...) for `T = targ`.
+fn call_str_fn(mut self,name:Str,targ:types.Ty,v:Int,t:types.Ty)->Int{
+let fi=match self.find_inherent(types.Ty.TStr,name){
+some(x)=>x
+none=>(0,Map.new())
+}
+var map=fi.1
+let _p=map.insert("T",targ)
+let fid=self.request(FnRef.FImpl(fi.0,name),map)
+self.emit(sir.Inst.ICall(fid,[v]),t)
 }
 fn ident(mut self,e:ast.Expr,n:Str,t:types.Ty)->Int{
 match self.ck.uses.get(e.span.lo){
@@ -1509,7 +1562,7 @@ none=>self.unit()
 }
 }
 Fn(_)=>{
-let fid=self.item_instance(i,t)
+let fid=self.item_instance(i,e,t)
 self.emit(sir.Inst.IClosure(fid,[]),t)
 }
 _=>self.emit(sir.Inst.IBuiltin("value:{n}",[]),t)
@@ -1526,7 +1579,7 @@ _=>self.emit(sir.Inst.IBuiltin("value:{n}",[]),t)
 }
 }
 // Instance of a top-level function, with type arguments deduced from its use-site type.
-fn item_instance(mut self,item:Int,fn_ty:types.Ty)->Int{
+fn item_instance(mut self,item:Int,at:ast.Expr,fn_ty:types.Ty)->Int{
 var name=""
 match self.ck.cx.items[item].kind{
 Fn(d)=>name=d.name.name
@@ -1534,6 +1587,21 @@ _=>{}
 }
 let sig=self.ck.cx.fns.get(name).unwrap_or(self.ck.cx.fns.get(name).unwrap_or(tyctx.FnSig{name:name,generics:[],effect_params:[],self_mode:none,params:[],ret:types.Ty.TError,effects:[],public:false,is_extern:false,lo:0,hi:0}))
 var map:Map[Str,types.Ty]=Map.new()
+// Explicit generic arguments first: `size[T]()` has no other trace of `T`.
+match at.kind{
+Index{args,..}=>{
+let n=if sig.generics.len()<args.len(){sig.generics.len()}else{args.len()}
+for i in 0..n{
+match self.ck.expr_types.get(typeck.key(args[i].span.lo,args[i].span.hi)){
+some(x)=>{
+let _p=map.insert(sig.generics[i].name,self.ty(x))
+}
+none=>{}
+}
+}
+}
+_=>{}
+}
 if not sig.generics.is_empty(){
 match fn_ty{
 TFn(params,ret,_)=>{
@@ -2497,6 +2565,450 @@ self.funcs.set(fid,f)
 self.comptimes.push((fid,span.lo,span.hi))
 self.emit(sir.Inst.ICall(fid,[]),t)
 }
+// `type_info[T]` (`base` is the name `type_info`).
+fn is_type_info(self,base:ast.Expr)->Bool{
+match base.kind{
+Ident(n)=>{
+if n=="type_info"{
+match self.ck.uses.get(base.span.lo){
+some(Builtin)=>return true
+_=>{}
+}
+}
+}
+_=>{}
+}
+false
+}
+// What `type_info` says of `t`: its name without generic arguments ("" for a tuple) and its kind.
+fn type_desc(self,t:types.Ty)->(Str,Str){
+var kind="other"
+match t{
+TInt(_)=>kind="int"
+TFloat(_)=>kind="float"
+TBool=>kind="bool"
+TChar=>kind="char"
+TStr=>kind="str"
+TUnit=>kind="unit"
+TBuiltin(b,_)=>{
+if b==types.BuiltinTy.List{
+kind="list"
+}
+}
+TTuple(_)=>kind="tuple"
+TAdt(id,_)=>{
+kind=match self.ck.cx.adts[id].kind{
+StructKind(_)=>"struct"
+EnumKind(_)=>"enum"
+}
+}
+_=>{}
+}
+let name=if kind=="tuple"{""}else{type_name(self.ck.cx.show(t))}
+(name,kind)
+}
+// The `TypeInfo[t]` value.
+fn type_info_value(mut self,t:types.Ty)->Int{
+let d=self.type_desc(t)
+let ti=self.ck.cx.adt_by_name.get("TypeInfo").unwrap_or(0)
+let n=self.emit(sir.Inst.IConst(sir.Const.KStr(d.0)),types.Ty.TStr)
+let k=self.emit(sir.Inst.IConst(sir.Const.KStr(d.1)),types.Ty.TStr)
+self.emit(sir.Inst.IStruct(ti,[n,k]),types.Ty.TAdt(ti,[t]))
+}
+// The fields of `t` (a struct or tuple) with their types.
+fn fields_of(self,t:types.Ty)->List[(Str,types.Ty)]{
+var out:List[(Str,types.Ty)]=[]
+match t{
+TTuple(ts)=>{
+for i in 0..ts.len(){
+out.push(("{i}",ts[i]))
+}
+}
+TAdt(id,args)=>{
+let def=self.ck.cx.adts[id]
+var map:Map[Str,types.Ty]=Map.new()
+for i in 0..def.generics.len(){
+if i<args.len(){
+let _p=map.insert(def.generics[i],args[i])
+}
+}
+match def.kind{
+StructKind(fs)=>{
+for f in fs{
+out.push((f.name,typeck.subst_map(f.ty,map)))
+}
+}
+EnumKind(_)=>{}
+}
+}
+_=>{}
+}
+out
+}
+// The variants of `t` as (name, named, fields): an enum's, or the struct or tuple itself.
+fn variants_of(self,t:types.Ty)->List[(Str,Bool,List[(Str,types.Ty)])]{
+var out:List[(Str,Bool,List[(Str,types.Ty)])]=[]
+match t{
+TAdt(id,args)=>{
+let def=self.ck.cx.adts[id]
+match def.kind{
+EnumKind(vs)=>{
+var map:Map[Str,types.Ty]=Map.new()
+for i in 0..def.generics.len(){
+if i<args.len(){
+let _p=map.insert(def.generics[i],args[i])
+}
+}
+for v in vs{
+var fs:List[(Str,types.Ty)]=[]
+for i in 0..v.fields.len(){
+fs.push((if v.named{v.fields[i].name}else{"{i}"},typeck.subst_map(v.fields[i].ty,map)))
+}
+out.push((v.name,v.named,fs))
+}
+}
+StructKind(_)=>out.push((self.type_desc(t).0,true,self.fields_of(t)))
+}
+}
+TTuple(_)=>out.push(("",false,self.fields_of(t)))
+_=>{}
+}
+out
+}
+// The `index` of a `FieldInfo` or `VariantInfo` value built by a `comptime for`.
+fn info_index(self,v:Int,e:ast.Expr)->Opt[Int]{
+match self.local_of(e.span.lo){
+some(l)=>{
+match self.fs.reflect_index.get(l){
+some(k)=>return some(k)
+none=>{}
+}
+}
+none=>{}
+}
+match self.fs.f.values[v].def{
+DInst(i)=>{
+match i{
+IStruct(_,ops)=>{
+if ops.len()>1{
+match self.fs.f.values[ops[1]].def{
+DInst(c)=>{
+match c{
+IConst(k)=>{
+match k{
+KInt(x)=>return some(x)
+_=>{}
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+none
+}
+// `comptime for x in base.fields { body }` (or `.variants`): the body once per field or variant of
+// the type, with the field's type for the generic parameter `x@<offset>` the checker gave it. A
+// body whose value has that type builds the value (the checker typed the loop as it).
+fn reflect_for(mut self,pat:ast.Pat,base:ast.Expr,which:Str,body:ast.Block,t:types.Ty)->Int{
+let bt=self.ty_of(base)
+let ti=self.ck.cx.adt_by_name.get("TypeInfo")
+let fi0=self.ck.cx.adt_by_name.get("FieldInfo")
+let vi0=self.ck.cx.adt_by_name.get("VariantInfo")
+if fi0.is_none()or vi0.is_none(){
+return self.unit()
+}
+let fi=fi0.unwrap_or(0)
+let vi=vi0.unwrap_or(0)
+var owner=types.Ty.TUnit
+var items:List[(Str,Bool,List[(Str,types.Ty)])]=[]
+var known_base=false
+match bt{
+TAdt(i,a)=>{
+if some(i)==ti and which=="fields"{
+owner=a[0]
+for f in self.fields_of(a[0]){
+items.push((f.0,false,[("",f.1)]))
+}
+known_base=true
+}else if some(i)==ti{
+owner=a[0]
+items=self.variants_of(a[0])
+known_base=true
+}else if i==vi{
+// The fields of one variant: their names come from the variant.
+let bv=self.expr(base)
+let k=self.info_index(bv,base).unwrap_or(0)
+let vs=self.variants_of(a[0])
+owner=a[1]
+if k<vs.len(){
+for f in vs[k].2{
+items.push((f.0,false,[("",f.1)]))
+}
+}
+known_base=true
+}
+}
+_=>{}
+}
+if not known_base{
+return self.unit()
+}
+var pname="_@{pat.span.lo}"
+var local:Opt[Int]=none
+match pat.kind{
+Bind(id)=>{
+pname="{id.name}@{pat.span.lo}"
+local=self.local_of(id.span.lo)
+}
+_=>{}
+}
+let builds=which=="fields" and not self.is_unit(t)
+var parts:List[Int]=[]
+for k in 0..items.len(){
+let item=items[k]
+let fs=item.2
+let ft=if which=="fields"{fs[0].1}else{types.Ty.TTuple(fs.map(|f|f.1))}
+let _s=self.fs.subst.insert(pname,ft)
+let n=self.emit(sir.Inst.IConst(sir.Const.KStr(item.0)),types.Ty.TStr)
+let i=self.emit(sir.Inst.IConst(sir.Const.KInt(k)),types.Ty.TInt(types.IntTy.I64))
+var info=0
+if which=="fields"{
+let ty=self.type_info_value(ft)
+info=self.emit(sir.Inst.IStruct(fi,[n,i,ty]),types.Ty.TAdt(fi,[owner,ft]))
+}else{
+let nm=self.emit(sir.Inst.IConst(sir.Const.KBool(item.1)),types.Ty.TBool)
+let c=self.emit(sir.Inst.IConst(sir.Const.KInt(fs.len())),types.Ty.TInt(types.IntTy.I64))
+info=self.emit(sir.Inst.IStruct(vi,[n,i,nm,c]),types.Ty.TAdt(vi,[owner,ft]))
+}
+let known=self.fs.var_ty.keys()
+match local{
+some(l)=>{
+let _r=self.fs.var_ty.remove(var_local(l))
+self.write(var_local(l),info)
+let _x=self.fs.reflect_index.insert(l,k)
+}
+none=>{}
+}
+let v=self.block(body)
+if builds{
+parts.push(v)
+}
+// Locals of the body have another type in the next iteration.
+for key in self.fs.var_ty.keys(){
+if not known.contains(key){
+let _r=self.fs.var_ty.remove(key)
+}
+}
+}
+let _s=self.fs.subst.remove(pname)
+match local{
+some(l)=>{
+let _r=self.fs.reflect_index.remove(l)
+}
+none=>{}
+}
+if not builds{
+return self.unit()
+}
+match owner{
+TAdt(id,_)=>self.emit(sir.Inst.IStruct(id,parts),owner)
+_=>self.emit(sir.Inst.ITuple(parts),owner)
+}
+}
+// `FieldInfo.get`, `VariantInfo.get`, `VariantInfo.make` and `Str.of_item`.
+fn reflect_intrinsic(mut self,bname:Str,recv:ast.Expr,vals:List[Int],t:types.Ty)->Opt[Int]{
+if bname=="Str.of_item"{
+return some(self.show_item(vals[0],self.vty(vals[0]),t))
+}
+if bname!="FieldInfo.get" and bname!="VariantInfo.get" and bname!="VariantInfo.make"{
+return none
+}
+let owner=match self.vty(vals[0]){
+TAdt(_,a)=>a[0]
+_=>return none
+}
+let k=match self.info_index(vals[0],recv){
+some(x)=>x
+none=>{
+self.term(sir.Term.TTrap("reflection info used outside its `comptime for`"))
+return some(self.emit(sir.Inst.IConst(sir.Const.KUnit),t))
+}
+}
+let x=vals[1]
+var enum_id:Opt[Int]=none
+var tuple=false
+match owner{
+TAdt(id,_)=>{
+match self.ck.cx.adts[id].kind{
+EnumKind(_)=>enum_id=some(id)
+_=>{}
+}
+}
+TTuple(_)=>tuple=true
+_=>{}
+}
+if bname=="FieldInfo.get"{
+if tuple{
+return some(self.emit(sir.Inst.ITupleGet(x,k),t))
+}
+return some(self.emit(sir.Inst.IField(x,k),t))
+}
+let vs=self.variants_of(owner)
+let fs=if k<vs.len(){vs[k].2}else{[]}
+if bname=="VariantInfo.make"{
+var parts:List[Int]=[]
+for j in 0..fs.len(){
+parts.push(self.emit(sir.Inst.ITupleGet(x,j),fs[j].1))
+}
+match enum_id{
+some(id)=>return some(self.emit(sir.Inst.IVariant(id,k,parts),t))
+none=>{}
+}
+match owner{
+TAdt(id,_)=>return some(self.emit(sir.Inst.IStruct(id,parts),t))
+_=>return some(x)
+}
+}
+// `VariantInfo.get`: `some` of the fields when `x` is variant `k`.
+let ft=match t{
+TAdt(_,a)=>a[0]
+_=>t
+}
+if enum_id.is_none(){
+var tup=x
+if not tuple{
+var parts:List[Int]=[]
+for j in 0..fs.len(){
+parts.push(self.emit(sir.Inst.IField(x,j),fs[j].1))
+}
+tup=self.emit(sir.Inst.ITuple(parts),ft)
+}
+return some(self.emit(sir.Inst.IVariant(0,0,[tup]),t))
+}
+let int=types.Ty.TInt(types.IntTy.I64)
+let tag=self.emit(sir.Inst.ITag(x),int)
+let kv=self.emit(sir.Inst.IConst(sir.Const.KInt(k)),int)
+let c=self.emit(sir.Inst.IBin(sir.SBin.Eq,tag,kv),types.Ty.TBool)
+let yes=self.new_block()
+let no=self.new_block()
+let join=self.new_block()
+let p=self.fs.f.add_param(join,t)
+self.term(sir.Term.TBranch(c,yes,[],no,[]))
+self.seal(yes)
+self.seal(no)
+self.switch_to(yes)
+var parts:List[Int]=[]
+for j in 0..fs.len(){
+parts.push(self.emit(sir.Inst.IVariantField(x,k,j),fs[j].1))
+}
+let tup=self.emit(sir.Inst.ITuple(parts),ft)
+let s=self.emit(sir.Inst.IVariant(0,0,[tup]),t)
+self.jump(join,[s])
+self.switch_to(no)
+let nv=self.emit(sir.Inst.IVariant(0,1,[]),t)
+self.jump(join,[nv])
+self.seal(join)
+self.switch_to(join)
+some(p)
+}
+// A call of a library function the compiler implements.
+fn intrinsic_fn(mut self,name:Str,vals:List[Int],t:types.Ty)->Int{
+if name=="json.to_value" or name=="json.from_at"{
+return self.json_call(name,vals,t)
+}
+self.emit(sir.Inst.IBuiltin(name,vals),t)
+}
+// `json.to_value` and `json.from_at` for the type at hand: a call of the library function
+// for its kind (`json.struct_to`, `json.list_from`, ...); numbers go through `Float`.
+fn json_call(mut self,name:Str,vals0:List[Int],t:types.Ty)->Int{
+var vals=vals0
+let to=name=="json.to_value"
+let at=if to{
+self.vty(vals[0])
+}else{
+match t{
+TAdt(_,a)=>a[0]
+_=>t
+}
+}
+var kind=""
+var targ=at
+match at{
+TInt(_)=>{
+kind="number"
+if not to{
+kind="int"
+}
+}
+TFloat(_)=>{
+kind="number"
+if not to{
+kind="float"
+}
+}
+TBool=>kind="bool"
+TChar=>kind="char"
+TStr=>kind="text"
+TUnit=>kind="unit"
+TBuiltin(b,a)=>{
+if b==types.BuiltinTy.List{
+kind="list"
+targ=a[0]
+}
+}
+TAdt(id,a)=>{
+if id==0{
+kind="opt"
+targ=a[0]
+}else{
+kind=match self.ck.cx.adts[id].kind{
+EnumKind(_)=>"enum"
+StructKind(_)=>"struct"
+}
+}
+}
+TTuple(_)=>kind="tuple"
+_=>{}
+}
+if kind=="number" and at!=types.Ty.TFloat(types.FloatTy.F64){
+let n=type_name(self.ck.cx.show(at))
+vals.set(0,self.emit(sir.Inst.IBuiltin("{n}.to",[vals[0]]),types.Ty.TFloat(types.FloatTy.F64)))
+}
+let fname="json.{kind}_{if to{"to"}else{"from"}}"
+var item=-1
+var generic=false
+for i in 0..self.ck.cx.items.len(){
+if item<0{
+match self.ck.cx.items[i].kind{
+Fn(f)=>{
+if f.name.name==fname{
+item=i
+generic=not f.generics.is_empty()
+}
+}
+_=>{}
+}
+}
+}
+if item<0{
+self.term(sir.Term.TTrap("`{self.ck.cx.show(at)}` has no JSON form"))
+return self.emit(sir.Inst.IConst(sir.Const.KUnit),t)
+}
+var map:Map[Str,types.Ty]=Map.new()
+if generic{
+let _p=map.insert("T",targ)
+}
+let fid=self.request(FnRef.FItem(item),map)
+self.emit(sir.Inst.ICall(fid,vals),t)
+}
 fn closure(mut self,params:List[ast.ClosureParam],body:ast.Expr,t:types.Ty)->Int{
 // Captures: locals used in the body but declared outside it.
 var declared:List[Int]=[]
@@ -2639,7 +3151,7 @@ some(Item(i))=>{
 match self.ck.cx.items[i].kind{
 Fn(_)=>{
 let ft=self.ty_of(callee)
-let fid=self.item_instance(i,ft)
+let fid=self.item_instance(i,callee,ft)
 let ab=self.args(args)
 return self.finish_call(fid,ab.0,ab.1,t)
 }
@@ -2676,10 +3188,10 @@ match self.ck.cx.items[i].kind{
 Fn(d)=>{
 if has_attr(self.ck.cx.items[i],"intrinsic"){
 let ab=self.args(args)
-return self.emit(sir.Inst.IBuiltin(d.name.name,ab.0),t)
+return self.intrinsic_fn(d.name.name,ab.0,t)
 }
 let ft=self.ty_of(callee)
-let fid=self.item_instance(i,ft)
+let fid=self.item_instance(i,callee,ft)
 let ab=self.args(args)
 return self.finish_call(fid,ab.0,ab.1,t)
 }
@@ -2738,10 +3250,10 @@ match item.kind{
 Fn(d)=>{
 if has_attr(item,"intrinsic"){
 let ab=self.args(args)
-return self.emit(sir.Inst.IBuiltin(d.name.name,ab.0),t)
+return self.intrinsic_fn(d.name.name,ab.0,t)
 }
 let ft=self.ty_of(callee)
-let fid=self.item_instance(i,ft)
+let fid=self.item_instance(i,callee,ft)
 let ab=self.args(args)
 return self.finish_call(fid,ab.0,ab.1,t)
 }
@@ -2906,6 +3418,10 @@ if bname=="Int.hash_of"{
 let at=self.ty_of(args[0].expr)
 return self.hash_value(vals[0],at)
 }
+match self.reflect_intrinsic(bname,base,vals,t){
+some(v)=>return v
+none=>{}
+}
 if bname=="Int.flat_key"{
 let at=self.ty_of(args[0].expr)
 var flat=false
@@ -3035,6 +3551,13 @@ _=>{}
 }
 }
 none=>{}
+}
+if tname=="Show" and name=="show"{
+return self.show(vals[0],self.vty(vals[0]),t)
+}
+// Values are copied on write: a clone is the value.
+if tname=="Clone" and name=="clone"{
+return vals[0]
 }
 self.emit(sir.Inst.IBuiltin("{tname}.{name}",vals),t)
 }

@@ -188,6 +188,8 @@ impl<'a> Walker<'a> {
             }),
             ExprKind::Tuple(es) | ExprKind::List(es) => es.iter().for_each(|x| self.expr(x)),
             ExprKind::StructLit { fields, .. } => fields.iter().filter_map(|f| f.value.as_ref()).for_each(|v| self.expr(v)),
+            // A loop over fields or variants runs in the program.
+            ExprKind::Comptime(inner) if crate::ast::reflect_loop(inner).is_some() => self.expr(inner),
             ExprKind::Comptime(inner) => {
                 // Compile-time code must be pure, so builds stay reproducible.
                 let before = self.body.sites.len();

@@ -1472,7 +1472,19 @@ none=>{}
 types.Ty.TNever
 }
 Continue=>types.Ty.TNever
-Comptime(x)=>self.check_expr(x,expected)
+Comptime(x)=>{
+match ast.reflect_loop(x){
+some((pat,base,which,body))=>{
+let t=self.reflect_for(pat,base,which,body)
+match expected{
+some(exp)=>self.expect(x,exp,t)
+none=>{}
+}
+t
+}
+none=>self.check_expr(x,expected)
+}
+}
 With{value,body,..}=>{
 let _t=self.check_expr(value,none)
 self.check_block(body,expected)
@@ -1870,7 +1882,98 @@ tys.push(types.Ty.TError)
 }
 tys
 }
+// `comptime for f in type_info[T].fields { .. }` (also `.variants`, and `v.fields` of a variant
+// `v`): the body is checked once, the field's type being a generic parameter `f@<offset>` with
+// the bounds of `T` (or the traits `T` derives or, for a tuple, has). A body whose value has
+// that type makes the loop build a `T` from the values of its iterations.
+fn reflect_for(mut self,pat:ast.Pat,base:ast.Expr,which:Str,body:ast.Block)->types.Ty{
+let bt0=self.check_expr(base,none)
+let bt=self.shallow(bt0)
+let ti=self.cx.adt_by_name.get("TypeInfo")
+let fi=self.cx.adt_by_name.get("FieldInfo")
+let vi=self.cx.adt_by_name.get("VariantInfo")
+var owner:Opt[types.Ty]=none
+match bt{
+TAdt(i,a)=>{
+if some(i)==ti{
+owner=some(a[0])
+}else if some(i)==vi and which=="fields"{
+owner=some(a[1])
+}
+}
+_=>{}
+}
+if owner.is_none()or fi.is_none()or vi.is_none(){
+if bt!=types.Ty.TError{
+self.err("E0445",base.span.lo,base.span.hi,"`comptime for` goes over `type_info[T].fields`, `type_info[T].variants` or the `fields` of a variant, not `{self.show(bt)}`")
+}
+self.check_pat(pat,types.Ty.TError)
+let _b=self.check_block(body,none)
+return types.Ty.TUnit
+}
+let o=owner.unwrap_or(types.Ty.TError)
+let name=match pat.kind{
+Bind(id)=>id.name
+_=>"_"
+}
+let pname="{name}@{pat.span.lo}"
+var bounds:List[Str]=[]
+match o{
+TParam(p)=>bounds=self.bounds_of(p)
+TAdt(i,_)=>bounds=self.cx.derives.get(i).unwrap_or([])
+TTuple(_)=>{
+for tr in["Eq","Ord","Hash","Show","Clone","Default","Json","Send"]{
+if self.implements(o,tr)==some(true){
+bounds.push(tr)
+}
+}
+}
+_=>{}
+}
+if not self.fcx.is_empty(){
+let c=self.cur()
+let _p=self.fcx[c].bounds.insert(pname,bounds)
+}
+let p=types.Ty.TParam(pname)
+let elem=types.Ty.TAdt(if which=="fields"{fi.unwrap_or(0)}else{vi.unwrap_or(0)},[o,p])
+self.check_pat(pat,elem)
+let rt0=self.check_block(body,none)
+let rt=self.shallow(rt0)
+var builds=false
+if which=="fields"{
+match rt{
+TParam(n)=>builds=n==pname
+TVar(v)=>builds=(if v<self.kinds.len(){self.kinds[v]}else{0})==0 and self.unify(rt,p)
+_=>{}
+}
+}
+if builds{o}else{types.Ty.TUnit}
+}
 fn index(mut self,e:ast.Expr,base:ast.Expr,args:List[ast.Expr])->types.Ty{
+// `type_info[T]`: what the compiler knows about `T` (see `reflect_for`).
+match base.kind{
+Ident(n)=>{
+let builtin=match self.uses.get(base.span.lo){
+some(Builtin)=>true
+_=>false
+}
+if n=="type_info" and builtin{
+match self.cx.adt_by_name.get("TypeInfo"){
+some(ti)=>{
+var t=types.Ty.TError
+if args.len()==1{
+t=self.args_as_types(args,e.span)[0]
+}else{
+self.err("E0300",e.span.lo,e.span.hi,"`type_info` takes 1 generic argument(s), found {args.len()}")
+}
+return types.Ty.TAdt(ti,[t])
+}
+none=>{}
+}
+}
+}
+_=>{}
+}
 // Explicit generic instantiation of a named function: `parse[Int](s)`,
 // or of a library function: `json.decode[User](text)`.
 var fn_name:Opt[Str]=none
@@ -1916,6 +2019,10 @@ var map:Map[Str,types.Ty]=Map.new()
 let n_args=if args.len()<sig.generics.len(){args.len()}else{sig.generics.len()}
 for i in 0..n_args{
 let tys=self.args_as_types([args[i]],e.span)
+// Recorded for lowering: a generic used only in the body (`size[T]()`).
+if expr_as_type(args[i]).is_some(){
+let _r=self.record(args[i],tys[0])
+}
 let _p=map.insert(sig.generics[i].name,tys[0])
 }
 for i in args.len()..sig.generics.len(){

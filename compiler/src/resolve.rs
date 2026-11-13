@@ -910,6 +910,19 @@ impl<'a> Resolver<'a> {
             }
             ExprKind::TupleField { base, .. } => self.expr(base),
             ExprKind::Try(inner) => self.expr(inner),
+            ExprKind::Comptime(inner) if crate::ast::reflect_loop(inner).is_some() => {
+                // Unrolled when lowered: the body runs in the program and sees the locals, and
+                // `break`/`continue` have no loop to leave.
+                let (pat, base, _, body) = crate::ast::reflect_loop(inner).unwrap();
+                self.expr(base);
+                self.scopes.push(Scope { names: vec![] });
+                self.pat(pat);
+                let saved = self.loop_depth;
+                self.loop_depth = 0;
+                self.block(body);
+                self.loop_depth = saved;
+                self.pop_scope();
+            }
             ExprKind::Comptime(inner) => {
                 self.comptime_start.push(e.span.lo);
                 self.expr(inner);
