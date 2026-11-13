@@ -491,7 +491,7 @@ mod tests {
     }
 
     /// `a` really uses the network and may panic.
-    const A: &str = "use std.net\npub fn a() !net !panic {\n    let _ = net.resolve(\"x\")\n    todo()\n}\n";
+    const A: &str = "use std.net.raw as net\npub fn a() !net !panic {\n    net.connect()\n    todo()\n}\n";
 
     #[test]
     fn declared_effects() {
