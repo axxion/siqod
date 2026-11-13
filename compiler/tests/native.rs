@@ -149,7 +149,7 @@ fn foreign_calls() {
 #[cfg(target_os = "linux")]
 #[test]
 fn foreign_calls_on_linux() {
-    let path = exe("ffi", "use std.io\n\n@link(\"m\")\nextern \"c\" {\n    fn pow(x: Float, y: Float) -> Float\n    fn ldexp(x: Float, e: I32) -> Float\n}\n\nextern \"c\" {\n    fn labs(x: I64) -> I64\n    fn getpid() -> I32\n    fn syscall(n: I64, a: I64, b: I64, c: I64, d: I64, e: I64, f: I64) -> I64\n}\n\npub fn main() !io !ffi !unsafe {\n    unsafe {\n        let pid = getpid()\n        io.print(\"{labs(-42)} {pow(2.0, 10.0) == 1024.0} {ldexp(1.5, 3) == 12.0} {pid > 0} {syscall(39, 0, 0, 0, 0, 0, 0) == pid}\")\n    }\n}\n");
+    let path = exe("ffi", "use std.io\n\n@link(\"m\")\nextern \"c\" {\n    fn pow(x: Float, y: Float) -> Float\n    fn ldexp(x: Float, e: I32) -> Float\n}\n\nextern \"c\" {\n    fn labs(x: I64) -> I64\n    fn getpid() -> I32\n    fn syscall(n: I64, a: I64, b: I64, c: I64, d: I64, e: I64, f: I64) -> I64\n}\n\npub fn main() !io !ffi !unsafe {\n    unsafe {\n        let pid = getpid()\n        io.print(\"{labs(-42)} {pow(2.0, 10.0) == 1024.0} {ldexp(1.5, 3) == 12.0} {pid > 0} {syscall(39, 0, 0, 0, 0, 0, 0) == pid.to[Int]()}\")\n    }\n}\n");
     let out = Command::new(&path).output().unwrap();
     let _ = std::fs::remove_file(&path);
     assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));

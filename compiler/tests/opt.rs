@@ -95,9 +95,10 @@ fn native_executables_see_no_difference() {
         assert_eq!(x.stdout, y.stdout, "{src}: output");
         // A program whose library is missing is stopped by dyld, which names the process and the file.
         if !(x.stderr.starts_with(b"dyld[") && y.stderr.starts_with(b"dyld[")) {
-            // The message; the call trace after it differs where functions were inlined.
-            let first = |e: &[u8]| String::from_utf8_lossy(e).lines().next().map(str::to_string);
-            assert_eq!(first(&x.stderr), first(&y.stderr), "{src}: error output");
+            // The message, without the executable's name (the Linux loader prints it); the call
+            // trace after it differs where functions were inlined.
+            let first = |e: &[u8], exe: &Path| String::from_utf8_lossy(e).lines().next().map(|l| l.replace(exe.to_str().unwrap(), "EXE"));
+            assert_eq!(first(&x.stderr, &a), first(&y.stderr, &b), "{src}: error output");
         }
         compared += 1;
     }
