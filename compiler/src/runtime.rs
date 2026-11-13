@@ -124,16 +124,30 @@ fn write_str(a: &mut Asm, ptr: Reg) {
 /// The call trace of a trap, one `  in NAME at FILE:LINE` line per function, from the table of
 /// return addresses `codegen::trace_table` lays out at `rt.trace` (see there). r12 holds where the
 /// return address into the trapping function is (0: no trace); the first known one is searched
-/// for in the 64 words above, so traps inside runtime helpers find their caller. Uses rbx and
+/// for in the 16 words above, so traps inside runtime helpers find their caller. Uses rbx and
 /// r12-r15, which the output routine `write` (of a string object in rax) keeps; rsp has 128 bytes
 /// of frame, its upper half a buffer for the line number.
-fn emit_trace(a: &mut Asm, rt: Runtime, strings: &mut Strings, newline: Label, write: impl Fn(&mut Asm, Reg)) {
+fn emit_trace(a: &mut Asm, rt: Runtime, strings: &mut Strings, newline: Label, windows: bool, write: impl Fn(&mut Asm, Reg)) {
     let (inn, at, colon) = (strings.get(a, "  in "), strings.get(a, " at "), strings.get(a, ":"));
     let (find, scan, walk, noline, digit, done) = (a.new_label(), a.new_label(), a.new_label(), a.new_label(), a.new_label(), a.new_label());
     a.test_rr(Size::B64, Reg::R12, Reg::R12);
     a.jcc(Cond::E, done);
+    // The top of the stack (nothing at or above it is read), at [rsp+56]: the thread's (or fiber's)
+    // stack base from the TEB on Windows; on Linux the stack pointer at entry, and a trap on another
+    // stack (a task's) prints no trace.
+    if windows {
+        a.data(&[0x65, 0x48, 0x8B, 0x04, 0x25, 0x08, 0, 0, 0]); // mov rax, gs:[8]
+    } else {
+        a.load(Size::B64, Reg::RAX, Mem::data(data::START));
+        a.alu_rr(Alu::Cmp, Size::B64, Reg::R12, Reg::RAX);
+        a.jcc(Cond::Ae, done);
+        a.lea(Reg::RCX, Mem::base(Reg::RAX, -(8 << 20)));
+        a.alu_rr(Alu::Cmp, Size::B64, Reg::R12, Reg::RCX);
+        a.jcc(Cond::B, done);
+    }
+    a.store(Size::B64, Mem::base(Reg::RSP, 56), Reg::RAX);
     a.lea(Reg::R13, Mem::Label(rt.trace));
-    a.mov_ri(Reg::R15, 64);
+    a.mov_ri(Reg::R15, 16);
     a.bind(scan);
     a.call(find);
     a.test_rr(Size::B64, Reg::RAX, Reg::RAX);
@@ -196,6 +210,10 @@ fn emit_trace(a: &mut Asm, rt: Runtime, strings: &mut Strings, newline: Label, w
     // find: rax = the site whose return address is at [r12], or 0.
     let (lp, hit, miss) = (a.new_label(), a.new_label(), a.new_label());
     a.bind(find);
+    // [rsp+64]: the top of the stack, above this call's return address.
+    a.lea(Reg::RAX, Mem::base(Reg::R12, 8));
+    a.alu_rm(Alu::Cmp, Size::B64, Reg::RAX, Mem::base(Reg::RSP, 64));
+    a.jcc(Cond::A, miss);
     a.load(Size::B64, Reg::RAX, Mem::base(Reg::R12, 0));
     a.lea(Reg::RCX, Mem::Label(rt.code));
     a.alu_rr(Alu::Sub, Size::B64, Reg::RAX, Reg::RCX);
@@ -322,7 +340,7 @@ pub fn emit_windows(a: &mut Asm, main: Label, rt: Runtime, strings: &mut Strings
     write_str(a, Reg::RDI);
     a.lea(Reg::RAX, Mem::Label(newline));
     write_str(a, Reg::RAX);
-    emit_trace(a, rt, strings, newline, write_str);
+    emit_trace(a, rt, strings, newline, true, write_str);
     a.mov_rr(Size::B64, Reg::RCX, Reg::RSI);
     a.call_m(Mem::Sym(EXIT_PROCESS));
     a.int3();
@@ -574,7 +592,7 @@ fn emit_linux_routines(a: &mut Asm, rt: Runtime, strings: &mut Strings, newline:
     a.lea(Reg::R10, Mem::Label(newline));
     linux_write_all(a, 2, Reg::R10);
     if trace {
-        emit_trace(a, rt, strings, newline, |a, r| linux_write_all(a, 2, r));
+        emit_trace(a, rt, strings, newline, false, |a, r| linux_write_all(a, 2, r));
     }
     a.mov_rr(Size::B64, Reg::RDI, Reg::RBP);
     a.mov_ri(Reg::RAX, SYS_EXIT_GROUP);
