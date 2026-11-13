@@ -3,6 +3,7 @@
 // and methods are instantiated on demand per type substitution; closures are lifted to functions
 // taking their captures first; `mut` parameters are copied in and out; contracts become traps.
 use pkg.ast
+use pkg.coro
 use pkg.ctfe
 use pkg.diag
 use pkg.effects
@@ -4287,6 +4288,22 @@ self.funcs.set(id,f)
 /// Lower the program: every user function, constant and test, and what they request.
 pub fn lower_program(mut self){
 let n=self.ck.cx.items.len()
+// A program whose `main` waits runs it through the scheduler (`coro.sq`). Requested first, it is
+// lowered last.
+var run_main=-1
+for i in 0..n{
+match self.ck.cx.items[i].kind{
+Fn(f)=>{
+if run_main<0 and f.name.name=="task.sys_run_main"{
+run_main=i
+}
+}
+_=>{}
+}
+}
+if run_main>=0{
+let _r=self.request(FnRef.FItem(run_main),Map.new())
+}
 for i in 0..n{
 let item=self.ck.cx.items[i]
 match item.kind{
@@ -4479,7 +4496,22 @@ mine.push(f)
 ok(Checked{ck:ck,items:items,found:mine,combined:linked.1})
 }
 /// Check the program made of `user` items and lower it. `prior` are the diagnostics found while parsing.
+/// With reference counts and `comptime` evaluated, functions that wait become state machines (`coro.sq`).
 pub fn program_items_diag(user:List[ast.Item],src:Str,stddir:Str,with_rc:Bool,with_comptime:Bool,passes:Int,prior:List[diag.Diag])->Res[(Lowered,List[diag.Diag]),List[diag.Diag]]!fs{
+let p=program_items_counted(user,src,stddir,with_rc,with_comptime,passes,prior)?
+if not(with_rc and with_comptime){
+return ok(p)
+}
+let l=p.0
+var tests=l.5
+let t=coro.transform(l.0,l.1,l.2,tests.map(|x|(x.name,x.fid,x.is_prop)))
+for j in 0..tests.len(){
+tests[j].fid=t.3[j].1
+}
+ok(((t.0,t.1,t.2,l.3,l.4,tests),p.1))
+}
+/// `program_items_diag` before functions that wait become state machines.
+pub fn program_items_counted(user:List[ast.Item],src:Str,stddir:Str,with_rc:Bool,with_comptime:Bool,passes:Int,prior:List[diag.Diag])->Res[(Lowered,List[diag.Diag]),List[diag.Diag]]!fs{
 let c=match check_items(user,src,stddir,prior){
 ok(x)=>x
 err(msg)=>return err([diag.error("E0209",0,0,msg)])
@@ -4520,6 +4552,22 @@ if with_rc{
 funcs=rc.insert(funcs,lw.ck.cx)
 }
 ok(((funcs,lw.ck.cx,lw.main,extern_libs(c.items),not lw.comptimes.is_empty(),lw.tests),diag.sorted(mine)))
+}
+/// `siq sir --async`: which functions of the program in `src` suspend and which closure shapes are frames.
+pub fn dump_async(src:Str,stddir:Str,passes:Int)->Res[Str,Str]!fs{
+let parsed=parser.parse_with(src,0,src.byte_len(),[])
+if diag.has_syntax_errors(parsed.1){
+return err(heads(parsed.1))
+}
+match program_items_counted(parsed.0.items,src,stddir,true,true,passes,parsed.1){
+ok(p)=>{
+let l=p.0
+// `print` ends the last line.
+let out=coro.dump(l.0,l.1)
+ok(if out.ends_with("\n"){out.byte_slice(0,out.byte_len()-1)}else{out})
+}
+err(ds)=>err(heads(ds))
+}
 }
 /// The program as lowering leaves it, for a file, in the format of `siq sir --lowered`.
 pub fn dump(src:Str,stddir:Str,with_rc:Bool,with_comptime:Bool,passes:Int)->Res[Str,Str]!fs{

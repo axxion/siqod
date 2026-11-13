@@ -5,7 +5,7 @@
 // (`rt`) the heap objects are built here: structs, tuples, enum variants and closures with their
 // reference counts, the drop functions and closure thunks, and the runtime itself comes from
 // `runtime.sq`. Library builtins (printing, strings, lists, conversions, raw memory), system calls
-// (`sys.sq`), tasks (`tasks.sq`) and foreign calls are compiled here too, for Linux.
+// (`sys.sq`), what the scheduler of `std.task` needs and foreign calls are compiled here too, for Linux.
 use pkg.sir
 use pkg.tyctx
 use pkg.types
@@ -14,7 +14,6 @@ use pkg.rc
 use pkg.runtime
 use pkg.sys
 use pkg.netsys
-use pkg.tasks
 use pkg.x64
 use std.fs
 const RAX=0
@@ -294,10 +293,13 @@ if name.ends_with(".to"){
 return is_numeric_ty(t0)and is_numeric_ty(ret)
 }
 if name.starts_with("net.sys_"){
-return["net.sys_connect","net.sys_listen","net.sys_accept","net.sys_read","net.sys_write","net.sys_close","net.sys_shutdown","net.sys_wait","net.sys_port","net.sys_resolve","net.sys_udp","net.sys_file","net.sys_yield"].contains(name)
+return["net.sys_connect","net.sys_listen","net.sys_accept","net.sys_read","net.sys_write","net.sys_close","net.sys_shutdown","net.sys_wait","net.sys_port","net.sys_resolve","net.sys_udp","net.sys_file"].contains(name)
+}
+if name=="task.sys_fail"{
+return str0
 }
 if name.starts_with("task.sys_"){
-return["task.sys_open_scope","task.sys_close_scope","task.sys_spawn","task.sys_join","task.sys_channel","task.sys_send","task.sys_recv_wait","task.sys_take","task.sys_close","task.sys_yield","task.sys_ready","task.sys_wait_activity"].contains(name)
+return["task.sys_global","task.sys_set_global","task.sys_box","task.sys_unbox","task.sys_try_step","task.sys_rethrow"].contains(name)
 }
 if name=="eq"{
 var lists_ok=false
@@ -1111,9 +1113,9 @@ pending_drops:List[types.Ty]
 thunks:List[(Int,Int,Int,Int)]
 pending_thunks:List[Int]
 unit_variants:List[(Int,Int)]
-// System-call routines and the task scheduler, emitted when the program uses them.
+// System-call routines, emitted when the program uses them; whether the scheduler's word is used (the
+// data area grows by it only then).
 sy:sys.Sys
-tk:tasks.Tasks
 uses_sys:Bool
 nt:netsys.Net
 uses_net:Bool
@@ -1138,9 +1140,14 @@ files:List[sir.SrcFile]
 index:Int
 at:Int
 }
-// Where the memo tables start in the data area: after the runtime's data and the task area, on a cache line.
+// The word of the data area where the scheduler of `std.task` keeps its state (`task.sys_global`), after
+// the runtime's data.
+fn task_word()->Int{
+runtime.DATA_SIZE
+}
+// Where the memo tables start in the data area: after the runtime's data and the task word, on a cache line.
 fn memo_base()->Int{
-(runtime.DATA_SIZE+tasks.AREA+63)/64*64
+(task_word()+8+63)/64*64
 }
 // Multiplier and shift for signed 64-bit division by the constant `d >= 2`.
 fn magic(d:Int)->(Int,Int){
@@ -2609,30 +2616,7 @@ self.store_field(24+8*k,caps[k])
 }
 self.store(v,RAX)
 }
-ICallIndirect(c,args)=>{
-var all:List[Int]=[c]
-for a in args{
-all.push(a)
-}
-var tys:List[types.Ty]=[]
-for a in all{
-tys.push(self.f.ty(a))
-}
-let dests=classify_locs(tys).unwrap_or([])
-var moves:List[(Loc,Loc,Bool)]=[]
-for k in 0..all.len(){
-moves.push((dests[k],self.loc[all[k]],self.is_float(all[k])))
-}
-self.parallel_move(moves)
-self.a.load(B64,SCRATCH,x64.mem_base(RDI,8))
-self.a.call_r(SCRATCH)
-self.site(0)
-if self.is_float(v){
-self.fstore(v,0)
-}else{
-self.store(v,RAX)
-}
-}
+ICallIndirect(c,args)=>self.call_closure(v,c,args)
 IBuiltin(n,args)=>self.builtin(v,n,args)
 ICallExtern(n,args)=>self.call_foreign(v,n,args)
 IDup(x)=>{
@@ -3275,8 +3259,6 @@ self.uses_sys=true
 let target=self.sy.read
 self.call_rt(target,args)
 self.store(v,RAX)
-}else if name=="net.sys_yield"{
-self.task_builtin(v,"task.sys_yield",args)
 }else if name.starts_with("net.sys_"){
 let s=self.nt
 let target=match name{
@@ -3553,66 +3535,60 @@ self.memo.push((name,off))
 self.memo_bytes+=(bytes+63)/64*64
 off
 }
-// The scheduler's entry points (`tasks.sq`).
+// What the scheduler of `std.task` (Siqod code) needs from the machine: its word, values moved into words and
+// back, a step of a task (a call: natively a failing task ends the program).
 fn task_builtin(mut self,v:Int,name:Str,args:List[Int]){
-let t=self.tk
+if name=="task.sys_global"{
 self.uses_tasks=true
-if name=="task.sys_spawn"{
-// The closure's drop, and the result's drop and class, travel with the task.
-let ct=self.f.ty(args[1])
-var ret=types.Ty.TError
-match ct{
-TFn(_,r,_)=>{
-ret=r
-}
-_=>{}
-}
-let closure_drop=self.drop_label(ct)
-var result_drop:Opt[Int]=none
-if self.is_heap(ret){
-result_drop=some(self.drop_label(ret))
-}
-self.call_rt_then(t.spawn,slice(args,0,2),[RtArg.RtFn(some(closure_drop)),RtArg.RtFn(result_drop),RtArg.RtImm(self.float_flag(ret))])
-}else if name=="task.sys_send"{
-let heap=if self.is_heap(self.f.ty(args[1])){1}else{0}
-self.load(SCRATCH,args[1])
-self.load(RDI,args[0])
-self.a.mov_rr(B64,RSI,SCRATCH)
-self.a.mov_ri(RDX,heap)
-self.a.call(t.send)
+self.a.load(B64,RAX,x64.mem_data(task_word()))
+self.store(v,RAX)
+}else if name=="task.sys_set_global"{
+self.uses_tasks=true
+self.load(RAX,args[0])
+self.a.store(B64,x64.mem_data(task_word()),RAX)
+}else if name=="task.sys_box"or name=="task.sys_unbox"{
+if self.is_float(args[0]){
+self.fload(0,args[0])
+self.a.movq_rx(RAX,0)
 }else{
-var target=t.yield_now
-var n=0
-if name=="task.sys_open_scope"{
-target=t.open_scope
-}else if name=="task.sys_close_scope"{
-target=t.close_scope
-n=1
-}else if name=="task.sys_join"{
-target=t.join
-n=1
-}else if name=="task.sys_channel"{
-target=t.channel
-}else if name=="task.sys_recv_wait"{
-target=t.recv_wait
-n=1
-}else if name=="task.sys_take"{
-target=t.take
-n=1
-}else if name=="task.sys_close"{
-target=t.close
-n=1
-}else if name=="task.sys_ready"{
-target=t.ready
-n=1
-}else if name=="task.sys_wait_activity"{
-target=t.wait_activity
+self.load(RAX,args[0])
 }
-self.call_rt(target,slice(args,0,n))
-}
-// Results come back as a word in rax; floats as their bits.
-if is_float_ty(self.f.ty(v)){
+if self.is_float(v){
 self.a.movq_xr(0,RAX)
+self.fstore(v,0)
+}else{
+self.store(v,RAX)
+}
+}else if name=="task.sys_try_step"{
+self.call_closure(v,args[0],slice(args,1,3))
+}else if name=="task.sys_fail"{
+let tr=self.rt.trap
+self.call_rt(tr,slice(args,0,1))
+self.site(0)
+}else{
+self.trap("a task failed")
+}
+}
+// `v = c(args)`: the closure object goes first, then the arguments; its trampoline is at offset 8.
+fn call_closure(mut self,v:Int,c:Int,args:List[Int]){
+var all:List[Int]=[c]
+for a in args{
+all.push(a)
+}
+var tys:List[types.Ty]=[]
+for a in all{
+tys.push(self.f.ty(a))
+}
+let dests=classify_locs(tys).unwrap_or([])
+var moves:List[(Loc,Loc,Bool)]=[]
+for k in 0..all.len(){
+moves.push((dests[k],self.loc[all[k]],self.is_float(all[k])))
+}
+self.parallel_move(moves)
+self.a.load(B64,SCRATCH,x64.mem_base(RDI,8))
+self.a.call_r(SCRATCH)
+self.site(0)
+if self.is_float(v){
 self.fstore(v,0)
 }else{
 self.store(v,RAX)
@@ -3895,9 +3871,8 @@ a.shim=a.new_label()
 }
 let hl=runtime.new_helpers(mut a)
 let sy=sys.new_sys(mut a)
-let tk=tasks.new_tasks(mut a)
 let nt=netsys.new_net(mut a)
-var g=Gen{cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,has_imm:[],imm:[],elided:[],cold:[],use_rt:rt,rt:runtime.Runtime{print:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0},h:hl,funcs:funcs,drops:[],pending_drops:[],thunks:[],pending_thunks:[],unit_variants:[],sy:sy,tk:tk,uses_sys:false,nt:nt,uses_net:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],files:[],index:0,at:0}
+var g=Gen{cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,has_imm:[],imm:[],elided:[],cold:[],use_rt:rt,rt:runtime.Runtime{print:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0},h:hl,funcs:funcs,drops:[],pending_drops:[],thunks:[],pending_thunks:[],unit_variants:[],sy:sy,uses_sys:false,nt:nt,uses_net:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],files:[],index:0,at:0}
 return g
 }
 pub const TARGET_LINUX=0
@@ -3919,10 +3894,16 @@ let names_at=8+24*sites.len()+8*funcs.len()
 var names:List[Int]=[]
 var fnames:List[Int]=[]
 var files_at:List[Int]=[]
+// Functions traces leave out have no name (0).
 var all:List[Str]=[]
+var named:List[Bool]=[]
 for f in funcs{
+named.push(not sir.hidden_in_traces(f.0))
+if not sir.hidden_in_traces(f.0){
 all.push(f.0)
 }
+}
+let nnamed=all.len()
 for f in files{
 var base=f.name
 let cut=base.replace("\\","/").split("/")
@@ -3943,10 +3924,20 @@ names.push(all[k].byte_at(i))
 while names.len()%8!=0{
 names.push(0)
 }
-if k<funcs.len(){
+if k<nnamed{
 fnames.push(off)
 }else{
 files_at.push(off)
+}
+}
+var func_names:List[Int]=[]
+var nk=0
+for k in 0..funcs.len(){
+if named[k]{
+func_names.push(fnames[nk])
+nk+=1
+}else{
+func_names.push(0)
 }
 }
 var out:List[Int]=[]
@@ -3959,7 +3950,7 @@ le32(mut out,x)
 }
 }
 for k in 0..funcs.len(){
-le32(mut out,fnames[k])
+le32(mut out,func_names[k])
 le32(mut out,funcs[k].1)
 }
 for b in names{
@@ -4036,9 +4027,6 @@ g.libs=im.libs
 netsys.emit_linux(mut g.a,g.rt,g.sy,g.nt,mut g.st)
 }
 }
-if g.uses_tasks{
-tasks.emit(mut g.a,g.rt,g.tk,mut g.st,windows)
-}
 let opts=runtime.RuntimeOptions{check_leaks:check_leaks}
 let entry=if windows{
 runtime.emit_windows(mut g.a,g.labels[m],g.rt,mut g.st,opts)
@@ -4057,7 +4045,7 @@ var imports:List[(Str,Str)]=[]
 for name in g.imports{
 imports.push((g.libs.get(name).unwrap_or("c"),name))
 }
-let data_size=if g.memo_bytes>0{memo_base()+g.memo_bytes}else if g.uses_tasks{runtime.DATA_SIZE+tasks.AREA}else{runtime.DATA_SIZE}
+let data_size=if g.memo_bytes>0{memo_base()+g.memo_bytes}else if g.uses_tasks{task_word()+8}else{runtime.DATA_SIZE}
 ok(Native{a:g.a,traps:g.traps,needed:needed,starts:starts,funcs_end:funcs_end,entry:g.a.label_pos(entry),data_size:data_size,imports:imports})
 }
 // The program compiled with the runtime for Linux, in the format of `siq code --rt`: `F name` and the

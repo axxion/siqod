@@ -704,6 +704,14 @@ fn sir_cmd(args: &[String]) -> ExitCode {
         Err(c) => return c,
     };
     let mut diags = vec![];
+    // `--async`: which functions suspend and which closure shapes are frames (`coro.rs`).
+    if args.iter().any(|a| a == "--async") {
+        let built = driver::build_counted(&file, &mut diags, opts);
+        report(&mut diags, &file);
+        let Some((prog, cx)) = built else { return ExitCode::FAILURE };
+        print!("{}", siqod::coro::dump(&prog, &cx));
+        return ExitCode::SUCCESS;
+    }
     // `--lowered`: the program before `comptime` evaluation and reference counting.
     // `--lowered --rc` adds reference counting, still without `comptime` evaluation.
     let built = if args.iter().any(|a| a == "--lowered") {

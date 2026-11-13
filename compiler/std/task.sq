@@ -2,6 +2,11 @@
 // after all of its tasks; a failing task fails whoever joins it, or the scope.
 // Tasks take turns: one runs until it waits (`join`, `recv`, `yield_now`, the
 // end of a scope), then the next ready task runs, in the order they became ready.
+//
+// Tasks are stackless. The compiler turns every function that may wait into a
+// state machine whose frame holds what it needs across the wait (`docs/design.md`,
+// §7); the scheduler below is plain Siqod over those frames. Its state is one
+// value kept in a word of the runtime between operations.
 /// Where tasks start; see `task.scope`.
 pub struct Scope{
 id:Int
@@ -24,7 +29,7 @@ result
 impl task.Scope{
 /// Starts `f` as a task of this scope.
 pub fn spawn[T:Send,e](self,f:||->T!e)->task.Handle[T]!e!async{
-task.Handle{id:task.sys_spawn(self.id,f)}
+task.Handle{id:task.sys_start[T](self.id,task.sys_box(task.sys_frame(f)))}
 }
 }
 impl[T]task.Handle[T]{
@@ -40,7 +45,7 @@ task.Channel{id:task.sys_channel()}
 impl[T]task.Channel[T]{
 /// Queues `value`. Sending on a closed channel panics.
 pub fn send(self,value:T)!async{
-task.sys_send(self.id,value)
+task.sys_send(self.id,task.sys_box(value))
 }
 /// The next value, waiting for one; `none` once the channel is closed and empty.
 pub fn recv(self)->Opt[T]!async{
@@ -86,32 +91,430 @@ handles.map(|h|h.join())
 pub fn yield_now()!async{
 task.sys_yield()
 }
-// Scheduler interface.
-@intrinsic
-fn sys_open_scope()->Int!async
-@intrinsic
-fn sys_close_scope(scope:Int)!async
-@intrinsic
-fn sys_spawn[T,e](scope:Int,f:||->T!e)->Int!e!async
-@intrinsic
-fn sys_join[T](id:Int)->T!async
-@intrinsic
-fn sys_channel()->Int
-@intrinsic
-fn sys_send[T](channel:Int,value:T)!async
+// ---------------------------------------------------------------- the scheduler
+/// One step of a suspended computation: its result, or the computation that is left. The
+/// compiler builds these for the frames of functions that wait.
+enum Next[T]{
+Done(T)
+More(||->task.Next[T])
+}
+/// Gives the closures of the scheduler types of their own, so that no closure of a program
+/// shares their shape (a closure shape that waits makes every closure of that shape a frame).
+enum Turn{
+Step
+}
+/// The scheduler. Tasks, channels and scopes are numbers indexing the lists; task 0 is `main`
+/// (or a test). Lists of waiting tasks are chained through `next`.
+struct Sched{
+current:Int
+/// Every task waits: task 0 is resumed to fail.
+deadlock:Bool
+/// Tasks ready to run, first come first served, from `head` on.
+ready:List[Int]
+head:Int
+// Per task: its frame (a boxed `||->task.Next[T]`; 0 while it runs or once done), how to
+// run a step of it and how to release its result, the result (boxed), its scope, the next
+// task in the list it waits in, the first task waiting to join it, the next task of its scope.
+frame:List[Int]
+step:List[|Int,task.Turn|->Int]
+release:List[|Int,task.Turn|->()]
+result:List[Int]
+done:List[Bool]
+failed:List[Bool]
+joined:List[Bool]
+waiting:List[Bool]
+scope:List[Int]
+next:List[Int]
+joiners:List[Int]
+sibling:List[Int]
+// Per channel: its queue (nodes `first` to `last`, chained through `link`), the number of
+// values in it, whether it is closed, the first task waiting to receive.
+first:List[Int]
+last:List[Int]
+count:List[Int]
+closed:List[Bool]
+receivers:List[Int]
+// Queue nodes: a boxed value and the next node; `free` chains the unused ones.
+value:List[Int]
+link:List[Int]
+free:Int
+// Per scope: its unfinished tasks, the first task waiting for it to end, its first and last task.
+open:List[Int]
+closers:List[Int]
+oldest:List[Int]
+newest:List[Int]
+/// The first task waiting for a send or a close on any channel.
+activity:Int
+}
+const DEADLOCK="deadlock: every task is waiting"
+fn sys_fresh()->task.Sched{
+task.Sched{current:0,deadlock:false,ready:[],head:0,frame:[0],step:[|w,_k|w],release:[|_w,_k|{}],result:[0],done:[false],failed:[false],joined:[true],waiting:[false],scope:[-1],next:[-1],joiners:[-1],sibling:[-1],first:[],last:[],count:[],closed:[],receivers:[],value:[],link:[],free:-1,open:[],closers:[],oldest:[],newest:[],activity:-1}
+}
+/// The scheduler, taken out of its word (a fresh one the first time).
+fn sys_state()->task.Sched{
+let w=task.sys_global()
+if w==0{
+return task.sys_fresh()
+}
+task.sys_set_global(0)
+task.sys_unbox(w)
+}
+/// Puts the scheduler back.
+fn sys_put(own st:task.Sched){
+task.sys_set_global(task.sys_box(st))
+}
+/// Runs the frame `e` of `main` (or of a test) as task 0, with every task it starts, until it
+/// ends. The compiler calls this from the `main` of a program whose `main` waits.
+fn sys_run_main(e:||->task.Next[()]){
+var st=task.sys_fresh()
+st.frame[0]=task.sys_box(e)
+st.step[0]=|w,_k|task.sys_step[()](w)
+st.ready.push(0)
+task.sys_put(own st)
+loop{
+var s=task.sys_state()
+if s.done[0]{
+task.sys_put(own s)
+break
+}
+var next=0
+if s.head<s.ready.len(){
+next=s.ready[s.head]
+s.head+=1
+if s.head==s.ready.len(){
+s.ready.clear()
+s.head=0
+}
+}else{
+s.deadlock=true
+}
+s.current=next
+let w=s.frame[next]
+s.frame[next]=0
+let step=s.step[next]
+task.sys_put(own s)
+// The main task fails the program; another one fails whoever joins it (natively a failing
+// task ends the program at once).
+let r=if next==0{step(w,task.Turn.Step)}else{task.sys_try_step(step,w,task.Turn.Step,next)}
+var t=task.sys_state()
+if r==0 or r==-1{
+t.done[next]=true
+t.failed[next]=r==-1
+let j=t.joiners[next]
+t.joiners[next]=-1
+task.sys_wake(mut t,j)
+let sc=t.scope[next]
+if sc>=0{
+t.open[sc]-=1
+let c=t.closers[sc]
+t.closers[sc]=-1
+task.sys_wake(mut t,c)
+}
+}else{
+t.frame[next]=r
+// A task that stops without waiting for anything yields: it is ready again, at the back.
+if not t.waiting[next]{
+t.ready.push(next)
+}
+}
+task.sys_put(own t)
+}
+let _end=task.sys_state()
+}
+/// Runs a step of a task whose result is a `T`: 0 when it finished (its result is stored),
+/// otherwise its next frame.
+fn sys_step[T](w:Int)->Int{
+let e:||->task.Next[T]=task.sys_unbox(w)
+match e(){
+Done(v)=>{
+var st=task.sys_state()
+st.result[st.current]=task.sys_box(v)
+task.sys_put(own st)
+0
+}
+More(rest)=>task.sys_box(rest)
+}
+}
+/// Releases a result nobody joined.
+fn sys_release[T](w:Int){
+let _v:T=task.sys_unbox(w)
+}
+/// Makes the tasks of the list starting at `first` ready, in the order of their numbers.
+fn sys_wake(mut st:task.Sched,first:Int){
+if first<0{
+return
+}
+if st.next[first]<0{
+st.waiting[first]=false
+st.ready.push(first)
+return
+}
+var ids:List[Int]=[]
+var t=first
+while t>=0{
+ids.push(t)
+let n=st.next[t]
+st.next[t]=-1
+st.waiting[t]=false
+t=n
+}
+ids.sort()
+for id in ids{
+st.ready.push(id)
+}
+}
+/// Waits until a task wakes this one (it was put in a list of waiting tasks). When every task
+/// waits, the main task fails here.
+fn sys_block()!async{
+task.sys_suspend()
+let st=task.sys_state()
+let dead=st.deadlock
+task.sys_put(own st)
+if dead{
+task.sys_fail(task.DEADLOCK)
+}
+}
+fn sys_open_scope()->Int{
+var st=task.sys_state()
+let id=st.open.len()
+st.open.push(0)
+st.closers.push(-1)
+st.oldest.push(-1)
+st.newest.push(-1)
+task.sys_put(own st)
+id
+}
+/// Waits for the tasks of `scope`. A failure nobody joined fails the scope; results nobody
+/// joined are released.
+fn sys_close_scope(scope:Int)!async{
+loop{
+var st=task.sys_state()
+if st.open[scope]==0{
+task.sys_put(own st)
+break
+}
+let me=st.current
+st.next[me]=st.closers[scope]
+st.closers[scope]=me
+st.waiting[me]=true
+task.sys_put(own st)
+task.sys_block()
+}
+var all=task.sys_state()
+var t=all.oldest[scope]
+while t>=0{
+if not all.joined[t]{
+all.joined[t]=true
+if all.failed[t]{
+task.sys_put(own all)
+task.sys_rethrow(t)
+return
+}
+let w=all.result[t]
+all.result[t]=0
+let release=all.release[t]
+release(w,task.Turn.Step)
+}
+t=all.sibling[t]
+}
+task.sys_put(own all)
+}
+/// Starts the task whose frame is `frame`, with the steps of its result type.
+fn sys_start[T](scope:Int,frame:Int)->Int{
+task.sys_spawn(scope,frame,|w,_k|task.sys_step[T](w),|w,_k|task.sys_release[T](w))
+}
+fn sys_spawn(scope:Int,frame:Int,step:|Int,task.Turn|->Int,release:|Int,task.Turn|->())->Int{
+var st=task.sys_state()
+let id=st.frame.len()
+st.frame.push(frame)
+st.step.push(step)
+st.release.push(release)
+st.result.push(0)
+st.done.push(false)
+st.failed.push(false)
+st.joined.push(false)
+st.waiting.push(false)
+st.scope.push(scope)
+st.next.push(-1)
+st.joiners.push(-1)
+st.sibling.push(-1)
+if st.newest[scope]<0{
+st.oldest[scope]=id
+}else{
+st.sibling[st.newest[scope]]=id
+}
+st.newest[scope]=id
+st.open[scope]+=1
+st.ready.push(id)
+task.sys_put(own st)
+id
+}
+fn sys_join[T](id:Int)->T!async{
+loop{
+var st=task.sys_state()
+if st.done[id]{
+if st.joined[id]{
+task.sys_put(own st)
+task.sys_fail("a task was joined twice")
+return task.sys_unbox(0)
+}
+st.joined[id]=true
+let failed=st.failed[id]
+let w=st.result[id]
+st.result[id]=0
+task.sys_put(own st)
+if failed{
+task.sys_rethrow(id)
+}
+return task.sys_unbox(w)
+}
+let me=st.current
+st.next[me]=st.joiners[id]
+st.joiners[id]=me
+st.waiting[me]=true
+task.sys_put(own st)
+task.sys_block()
+}
+}
+fn sys_channel()->Int{
+var st=task.sys_state()
+let id=st.first.len()
+st.first.push(-1)
+st.last.push(-1)
+st.count.push(0)
+st.closed.push(false)
+st.receivers.push(-1)
+task.sys_put(own st)
+id
+}
+fn sys_send(channel:Int,w:Int){
+var st=task.sys_state()
+if st.closed[channel]{
+task.sys_put(own st)
+task.sys_fail("send on a closed channel")
+return
+}
+var node=st.free
+if node<0{
+node=st.value.len()
+st.value.push(w)
+st.link.push(-1)
+}else{
+st.free=st.link[node]
+st.value[node]=w
+st.link[node]=-1
+}
+if st.last[channel]<0{
+st.first[channel]=node
+}else{
+st.link[st.last[channel]]=node
+}
+st.last[channel]=node
+st.count[channel]+=1
+task.sys_wake_all(mut st,channel)
+task.sys_put(own st)
+}
+/// Wakes the receivers of `channel`, then the tasks waiting for any activity.
+fn sys_wake_all(mut st:task.Sched,channel:Int){
+let r=st.receivers[channel]
+st.receivers[channel]=-1
+task.sys_wake(mut st,r)
+let a=st.activity
+st.activity=-1
+task.sys_wake(mut st,a)
+}
 /// Waits until the channel has a value (true) or is closed and empty (false).
-@intrinsic
-fn sys_recv_wait(channel:Int)->Bool!async
+fn sys_recv_wait(channel:Int)->Bool!async{
+loop{
+var st=task.sys_state()
+if st.count[channel]>0 or st.closed[channel]{
+let has=st.count[channel]>0
+task.sys_put(own st)
+return has
+}
+let me=st.current
+st.next[me]=st.receivers[channel]
+st.receivers[channel]=me
+st.waiting[me]=true
+task.sys_put(own st)
+task.sys_block()
+}
+}
 /// Takes the next value; the channel has one.
-@intrinsic
-fn sys_take[T](channel:Int)->T
+fn sys_take[T](channel:Int)->T{
+var st=task.sys_state()
+if st.count[channel]==0{
+task.sys_put(own st)
+task.sys_fail("take from an empty channel")
+return task.sys_unbox(0)
+}
+let node=st.first[channel]
+let w=st.value[node]
+st.first[channel]=st.link[node]
+if st.first[channel]<0{
+st.last[channel]=-1
+}
+st.count[channel]-=1
+st.link[node]=st.free
+st.free=node
+task.sys_put(own st)
+task.sys_unbox(w)
+}
 /// 1 when the channel has a value, 2 when it is open and empty, 0 when closed and empty.
-@intrinsic
-fn sys_ready(channel:Int)->Int
+fn sys_ready(channel:Int)->Int{
+let st=task.sys_state()
+let r=if st.count[channel]>0{1}else if st.closed[channel]{0}else{2}
+task.sys_put(own st)
+r
+}
 /// Waits until some task sends on or closes a channel.
+fn sys_wait_activity()!async{
+var st=task.sys_state()
+let me=st.current
+st.next[me]=st.activity
+st.activity=me
+st.waiting[me]=true
+task.sys_put(own st)
+task.sys_block()
+}
+fn sys_close(channel:Int){
+var st=task.sys_state()
+st.closed[channel]=true
+task.sys_wake_all(mut st,channel)
+task.sys_put(own st)
+}
+fn sys_yield()!async{
+let st=task.sys_state()
+let alone=st.head>=st.ready.len()
+task.sys_put(own st)
+if not alone{
+task.sys_suspend()
+}
+}
+// Operations the compiler provides.
+/// The word the scheduler is kept in between operations (0 at first).
 @intrinsic
-fn sys_wait_activity()!async
+fn sys_global()->Int
 @intrinsic
-fn sys_close(channel:Int)
+fn sys_set_global(w:Int)
+/// Moves a value into a word: the word holds its reference until `sys_unbox` takes it back.
 @intrinsic
-fn sys_yield()!async
+fn sys_box[T](value:T)->Int
+@intrinsic
+fn sys_unbox[T](w:Int)->T
+/// Stops the running task here; it continues where it stopped when the scheduler runs its
+/// frame again.
+@intrinsic
+fn sys_suspend()!async
+/// The frame of `f` before it starts.
+@intrinsic
+fn sys_frame[T,e](f:||->T!e)->||->task.Next[T]!e
+/// `step(frame,turn)`; task `id` failing there gives -1 (the interpreter keeps the failure for
+/// `sys_rethrow`; natively a failure ends the program).
+@intrinsic
+fn sys_try_step(step:|Int,task.Turn|->Int,frame:Int,turn:task.Turn,id:Int)->Int
+/// Fails with the failure of task `id`.
+@intrinsic
+fn sys_rethrow(id:Int)
+@intrinsic
+fn sys_fail(message:Str)

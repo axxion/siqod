@@ -100,3 +100,41 @@ fn fields_updated_by_user_functions_are_taken_not_copied() {
     let out = check(Box::leak(src.to_string().into_boxed_str()));
     assert_eq!(out, "4 2 12 g\n");
 }
+
+/// Functions that wait are state machines whose frames own what they keep across a wait: tasks,
+/// channels, joins and failures release everything.
+#[test]
+fn tasks_as_state_machines() {
+    let out = check("use std.io
+use std.task
+fn count(xs: List[Str], c: task.Channel[Str]) -> Int !async {
+    var n = 0
+    for x in xs {
+        c.send(x)
+        task.yield_now()
+        n += x.len()
+    }
+    n
+}
+pub fn main() !io !async {
+    let c: task.Channel[Str] = task.channel()
+    let words = [\"ab\", \"cde\"]
+    let total = task.scope(|s| {
+        let h = s.spawn(|| count(words, c))
+        let g = s.spawn(|| \"unjoined {words.len()}\")
+        let _ignored = g
+        var got: List[Str] = []
+        for _i in 0..2 {
+            got.push(c.recv().unwrap_or(\"\"))
+        }
+        io.print(got.join(\",\"))
+        h.join()
+    })
+    let squares = task.par_map([1, 2, 3], |n| [n * n])
+    io.print(\"{total} {squares.len()}\")
+}
+");
+    assert_eq!(out, "ab,cde
+5 3
+");
+}

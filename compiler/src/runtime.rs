@@ -87,10 +87,6 @@ pub const WINDOWS_IMPORTS: &[&str] = &[
     "QueryPerformanceFrequency",
     "GetSystemTimePreciseAsFileTime",
     "Sleep",
-    // Used by `tasks`.
-    "ConvertThreadToFiber",
-    "CreateFiber",
-    "SwitchToFiber",
     // Used for the crash handler.
     "AddVectoredExceptionHandler",
     "SetThreadStackGuarantee",
@@ -132,9 +128,9 @@ fn emit_trace(a: &mut Asm, rt: Runtime, strings: &mut Strings, newline: Label, w
     let (find, scan, walk, noline, digit, done) = (a.new_label(), a.new_label(), a.new_label(), a.new_label(), a.new_label(), a.new_label());
     a.test_rr(Size::B64, Reg::R12, Reg::R12);
     a.jcc(Cond::E, done);
-    // The top of the stack (nothing at or above it is read), at [rsp+56]: the thread's (or fiber's)
-    // stack base from the TEB on Windows; on Linux the stack pointer at entry, and a trap on another
-    // stack (a task's) prints no trace.
+    // The top of the stack (nothing at or above it is read), at [rsp+56]: the thread's stack base
+    // from the TEB on Windows; on Linux the stack pointer at entry, and a trap on another stack
+    // prints no trace.
     if windows {
         a.data(&[0x65, 0x48, 0x8B, 0x04, 0x25, 0x08, 0, 0, 0]); // mov rax, gs:[8]
     } else {
@@ -156,13 +152,17 @@ fn emit_trace(a: &mut Asm, rt: Runtime, strings: &mut Strings, newline: Label, w
     a.alu_ri(Alu::Sub, Size::B64, Reg::R15, 1);
     a.jcc(Cond::Ne, scan);
     a.jmp(done);
-    // r14: the site; rbx: its function's record.
+    // r14: the site; rbx: its function's record. A function without a name prints no line.
+    let caller = a.new_label();
     a.bind(walk);
     a.mov_rr(Size::B64, Reg::R14, Reg::RAX);
-    a.lea(Reg::RAX, Mem::Label(inn));
-    write(a, Reg::RAX);
     a.load(Size::B32, Reg::RAX, Mem::base(Reg::R14, 4));
     a.lea(Reg::RBX, Mem::indexed(Reg::R13, Reg::RAX, 1, 0));
+    a.load(Size::B32, Reg::RAX, Mem::base(Reg::RBX, 0));
+    a.test_rr(Size::B64, Reg::RAX, Reg::RAX);
+    a.jcc(Cond::E, caller);
+    a.lea(Reg::RAX, Mem::Label(inn));
+    write(a, Reg::RAX);
     a.load(Size::B32, Reg::RAX, Mem::base(Reg::RBX, 0));
     a.lea(Reg::RAX, Mem::indexed(Reg::R13, Reg::RAX, 1, 0));
     write(a, Reg::RAX);
@@ -198,6 +198,7 @@ fn emit_trace(a: &mut Asm, rt: Runtime, strings: &mut Strings, newline: Label, w
     a.lea(Reg::RAX, Mem::Label(newline));
     write(a, Reg::RAX);
     // The caller: above the stack arguments of the call and the function's frame.
+    a.bind(caller);
     a.load(Size::B32, Reg::RAX, Mem::base(Reg::R14, 16));
     a.alu_rr(Alu::Add, Size::B64, Reg::R12, Reg::RAX);
     a.load(Size::B32, Reg::RAX, Mem::base(Reg::RBX, 4));

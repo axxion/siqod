@@ -243,9 +243,6 @@ pub fn compile(prog: &Program, cx: &mut TyCtx, target: Target, opts: crate::runt
                 Target::Jit => {}
             }
         }
-        if heap.uses_tasks && target != Target::Jit {
-            crate::tasks::emit(&mut asm, target, rt, heap.tasks, &mut strings);
-        }
     }
     let entry = match (target, rt) {
         (Target::Windows, Some(rt)) => Some(crate::runtime::emit_windows(&mut asm, labels[&prog.main.unwrap()], rt, &mut strings, opts)),
@@ -260,7 +257,7 @@ pub fn compile(prog: &Program, cx: &mut TyCtx, target: Target, opts: crate::runt
     asm.finish().map_err(|e| vec![e])?;
     let data_size = match rt {
         Some(_) if heap.memo_bytes > 0 => memo_base() + heap.memo_bytes,
-        Some(_) if heap.uses_tasks => crate::runtime::data::SIZE + crate::tasks::AREA,
+        Some(_) if heap.uses_tasks => TASK_WORD + 8,
         Some(_) => crate::runtime::data::SIZE,
         None => 0,
     };
@@ -308,7 +305,8 @@ pub fn trace_table(a: &mut Asm, rt: Runtime, trace: &Trace, files: &[SrcFile]) {
         }
         off
     };
-    let fnames: Vec<u32> = trace.funcs.iter().map(|(n, _)| name(n)).collect();
+    // Functions traces leave out have no name (0).
+    let fnames: Vec<u32> = trace.funcs.iter().map(|(n, _)| if crate::sir::hidden_in_traces(n) { 0 } else { name(n) }).collect();
     let files_at: Vec<u32> = files.iter().map(|f| name(f.name.rsplit(['/', '\\']).next().unwrap_or(&f.name))).collect();
     let mut out: Vec<u8> = vec![];
     let word = |out: &mut Vec<u8>, x: u32| out.extend(x.to_le_bytes());
@@ -330,9 +328,13 @@ pub fn trace_table(a: &mut Asm, rt: Runtime, trace: &Trace, files: &[SrcFile]) {
     a.data(&out);
 }
 
-/// Where the memo tables start in the data area: after the runtime's data and the task area, on a cache line.
+/// The word of the data area where the scheduler of `std.task` keeps its state (`task.sys_global`),
+/// after the runtime's data.
+const TASK_WORD: u32 = crate::runtime::data::SIZE;
+
+/// Where the memo tables start in the data area: after the runtime's data and the task word, on a cache line.
 fn memo_base() -> u32 {
-    (crate::runtime::data::SIZE + crate::tasks::AREA).div_ceil(64) * 64
+    (TASK_WORD + 8).div_ceil(64) * 64
 }
 
 /// Functions reachable from `root` through direct calls.
@@ -2042,8 +2044,9 @@ fn builtin_supported(name: &str, args: &[Value], f: &Func, cx: &TyCtx, ret: TyId
         }
         "math.sqrt" | "fs.sys_read" | "fs.sys_write" | "fs.exists" | "fs.sys_remove" | "fs.sys_create_dir" | "fs.sys_list_dir" | "env.args" | "env.sys_get" => true,
         "time.sys_monotonic" | "time.sys_wall" | "time.sys_sleep" => true,
-        "net.sys_connect" | "net.sys_listen" | "net.sys_accept" | "net.sys_read" | "net.sys_write" | "net.sys_close" | "net.sys_shutdown" | "net.sys_wait" | "net.sys_port" | "net.sys_resolve" | "net.sys_udp" | "net.sys_file" | "net.sys_yield" => true,
-        "task.sys_open_scope" | "task.sys_close_scope" | "task.sys_spawn" | "task.sys_join" | "task.sys_channel" | "task.sys_send" | "task.sys_recv_wait" | "task.sys_take" | "task.sys_close" | "task.sys_yield" | "task.sys_ready" | "task.sys_wait_activity" => true,
+        "net.sys_connect" | "net.sys_listen" | "net.sys_accept" | "net.sys_read" | "net.sys_write" | "net.sys_close" | "net.sys_shutdown" | "net.sys_wait" | "net.sys_port" | "net.sys_resolve" | "net.sys_udp" | "net.sys_file" => true,
+        "task.sys_global" | "task.sys_set_global" | "task.sys_box" | "task.sys_unbox" | "task.sys_try_step" | "task.sys_rethrow" => true,
+        "task.sys_fail" => ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Str)),
         "panic" => ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Str)),
         // Lists of scalars or strings.
         "eq" if ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Builtin(crate::types::Builtin::List, a) if cx.scalar_size(a[0]).is_some() || matches!(cx.get(a[0]), Ty::Str))) => true,
@@ -2143,8 +2146,7 @@ fn classify(cx: &TyCtx, tys: &[TyId]) -> Option<Vec<Loc>> {
 pub struct HeapCtx {
     pub helpers: crate::runtime::Helpers,
     pub sys: crate::sys::Sys,
-    pub tasks: crate::tasks::Tasks,
-    /// Whether tasks are used; the scheduler and its data are added only then.
+    /// Whether the scheduler's word is used; the data area grows by it only then.
     pub uses_tasks: bool,
     /// Whether any `sys` routine is called; they are emitted only then.
     pub uses_sys: bool,
@@ -2172,7 +2174,6 @@ impl HeapCtx {
         HeapCtx {
             helpers: crate::runtime::Helpers::new(a),
             sys: crate::sys::Sys::new(a),
-            tasks: crate::tasks::Tasks::new(a),
             uses_tasks: false,
             uses_sys: false,
             net: crate::net::Net::new(a),
@@ -2550,53 +2551,41 @@ impl<'a> FnGen<'a> {
         }
     }
 
-    /// The scheduler's entry points (`tasks.rs`).
+    /// What the scheduler of `std.task` (Siqod code) needs from the machine: its word, values moved
+    /// into words and back, a step of a task (a call: natively a failing task ends the program).
     fn task_builtin(&mut self, v: Value, name: &str, args: &[Value]) {
-        let t = self.heap.tasks;
-        self.heap.uses_tasks = true;
         match name {
-            "task.sys_spawn" => {
-                // The closure's drop, and the result's drop and class, travel with the task.
-                let ct = self.f.ty(args[1]);
-                let ret = match self.cx.get(ct).clone() {
-                    Ty::Fn { ret, .. } => ret,
-                    other => unreachable!("spawn of {other:?}"),
-                };
-                let closure_drop = self.heap.drop_label(self.a, ct);
-                let result_drop = if self.is_heap(ret) { Some(self.heap.drop_label(self.a, ret)) } else { None };
-                let float = matches!(self.cx.get(ret), Ty::Float(_)) as i64;
-                self.call_rt_then(t.spawn, &args[..2], &[RtArg::Fn(Some(closure_drop)), RtArg::Fn(result_drop), RtArg::Imm(float)]);
+            "task.sys_global" => {
+                self.heap.uses_tasks = true;
+                self.a.load(Size::B64, Reg::RAX, Mem::data(TASK_WORD));
+                self.store(v, Reg::RAX);
             }
-            "task.sys_send" => {
-                let heap = self.is_heap(self.f.ty(args[1])) as i64;
-                self.load(SCRATCH, args[1]);
-                self.load(Reg::RDI, args[0]);
-                self.a.mov_rr(Size::B64, Reg::RSI, SCRATCH);
-                self.a.mov_ri(Reg::RDX, heap);
-                self.a.call(t.send);
+            "task.sys_set_global" => {
+                self.heap.uses_tasks = true;
+                self.load(Reg::RAX, args[0]);
+                self.a.store(Size::B64, Mem::data(TASK_WORD), Reg::RAX);
             }
-            _ => {
-                let (target, n) = match name {
-                    "task.sys_open_scope" => (t.open_scope, 0),
-                    "task.sys_close_scope" => (t.close_scope, 1),
-                    "task.sys_join" => (t.join, 1),
-                    "task.sys_channel" => (t.channel, 0),
-                    "task.sys_recv_wait" => (t.recv_wait, 1),
-                    "task.sys_take" => (t.take, 1),
-                    "task.sys_close" => (t.close, 1),
-                    "task.sys_ready" => (t.ready, 1),
-                    "task.sys_wait_activity" => (t.wait_activity, 0),
-                    _ => (t.yield_now, 0),
-                };
-                self.call_rt(target, &args[..n], None);
+            "task.sys_box" | "task.sys_unbox" => {
+                if self.class(args[0]) == Class::Float {
+                    self.fload(Xmm(0), args[0]);
+                    self.a.movq_rx(Reg::RAX, Xmm(0));
+                } else {
+                    self.load(Reg::RAX, args[0]);
+                }
+                if self.class(v) == Class::Float {
+                    self.a.movq_xr(Xmm(0), Reg::RAX);
+                    self.fstore(v, Xmm(0));
+                } else {
+                    self.store(v, Reg::RAX);
+                }
             }
-        }
-        // Results come back as a word in rax; floats as their bits.
-        if matches!(self.cx.get(self.f.ty(v)), Ty::Float(_)) {
-            self.a.movq_xr(Xmm(0), Reg::RAX);
-            self.fstore(v, Xmm(0));
-        } else {
-            self.store(v, Reg::RAX);
+            "task.sys_try_step" => self.call_closure(v, args[0], &args[1..3]),
+            "task.sys_fail" => {
+                let rt = self.runtime();
+                self.call_rt(rt.trap, &args[..1], None);
+                self.site(0);
+            }
+            _ => self.trap("a task failed"),
         }
     }
 
@@ -2894,21 +2883,7 @@ impl<'a> FnGen<'a> {
                 }
                 self.store(v, Reg::RAX);
             }
-            Inst::CallIndirect(c, args) => {
-                let mut all = vec![c];
-                all.extend(args);
-                let tys: Vec<TyId> = all.iter().map(|a| self.f.ty(*a)).collect();
-                let dests = classify(self.cx, &tys).expect("checked by check_supported");
-                let moves = all.iter().zip(&dests).map(|(a, d)| (*d, self.loc[a.0 as usize], self.class(*a) == Class::Float)).collect();
-                self.parallel_move(moves);
-                self.a.load(Size::B64, SCRATCH, Mem::base(Reg::RDI, 8));
-                self.a.call_r(SCRATCH);
-                self.site(0);
-                match self.class(v) {
-                    Class::Float => self.fstore(v, Xmm(0)),
-                    Class::Int(_) => self.store(v, Reg::RAX),
-                }
-            }
+            Inst::CallIndirect(c, args) => self.call_closure(v, c, &args),
             Inst::Dup(x) => {
                 if self.is_heap(self.f.ty(x)) {
                     let r = self.src(x, Reg::RAX);
@@ -2932,6 +2907,23 @@ impl<'a> FnGen<'a> {
             }
             Inst::Builtin(name, args) => self.builtin(v, &name, &args),
             other => unreachable!("rejected by check_supported: {other:?}"),
+        }
+    }
+
+    /// `v = c(args)`: the closure object goes first, then the arguments; its trampoline is at offset 8.
+    fn call_closure(&mut self, v: Value, c: Value, args: &[Value]) {
+        let mut all = vec![c];
+        all.extend(args);
+        let tys: Vec<TyId> = all.iter().map(|a| self.f.ty(*a)).collect();
+        let dests = classify(self.cx, &tys).expect("checked by check_supported");
+        let moves = all.iter().zip(&dests).map(|(a, d)| (*d, self.loc[a.0 as usize], self.class(*a) == Class::Float)).collect();
+        self.parallel_move(moves);
+        self.a.load(Size::B64, SCRATCH, Mem::base(Reg::RDI, 8));
+        self.a.call_r(SCRATCH);
+        self.site(0);
+        match self.class(v) {
+            Class::Float => self.fstore(v, Xmm(0)),
+            Class::Int(_) => self.store(v, Reg::RAX),
         }
     }
 
@@ -3220,7 +3212,6 @@ impl<'a> FnGen<'a> {
                 self.call_rt(self.heap.sys.read, args, None);
                 self.store(v, Reg::RAX);
             }
-            "net.sys_yield" => self.task_builtin(v, "task.sys_yield", args),
             n if n.starts_with("net.sys_") => {
                 let s = self.heap.net;
                 let target = match n {

@@ -1968,3 +1968,54 @@ fn package_diagnostics_in_siqod_match_rust() {
     assert_eq!(compared, 3);
     let _ = std::fs::remove_dir_all(&scratch);
 }
+
+/// Functions that wait become state machines in both compilers alike (4.1): the same functions suspend
+/// and the same closure shapes are frames (`sir --async`), and the programs after the transform are
+/// the same text, for the programs with tasks and network waits.
+#[test]
+fn suspension_analysis_and_state_machines_match() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let exe = build();
+    let scratch = std::env::temp_dir().join(format!("siqod-coro-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let input = scratch.join("input.sq");
+    let mut files = vec![];
+    for dir in ["compiler/tests/cli/run", "compiler/tests/lib", "bench/tasks", "examples"] {
+        sources(&root.join(dir), &mut files);
+    }
+    files.retain(|p| std::fs::read_to_string(p).is_ok_and(|t| t.contains("use std.task") || t.contains("use std.net") || t.contains("use std.http")));
+    assert!(files.len() >= 12, "{} programs with tasks", files.len());
+    for path in &files {
+        let case = std::fs::read_to_string(path).unwrap().replace("
+", "
+");
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        std::fs::write(&input, &case).unwrap();
+        let want = siqod::driver::async_text(&case).unwrap_or_else(|| panic!("{name} does not check"));
+        assert!(want.contains("suspends "), "{name}: nothing waits
+{want}");
+        let out = std::process::Command::new(&exe).arg("sir").arg(&input).arg(root.join("compiler/std")).arg("async").output().unwrap();
+        let got = String::from_utf8_lossy(&out.stdout).replace("
+", "
+");
+        assert_eq!(want.trim_end(), got.trim_end(), "{name}: the analyses differ");
+        let want = match siqod::driver::built_text(&case) {
+            Some(Ok(text)) => text,
+            other => panic!("{name}: the Rust compiler does not build it: {other:?}"),
+        };
+        let out = std::process::Command::new(&exe).arg("sir").arg(&input).arg(root.join("compiler/std")).arg("rc").arg("comptime").output().unwrap();
+        let got = String::from_utf8_lossy(&out.stdout).replace("
+", "
+");
+        if want.trim_end() != got.trim_end() {
+            let (w, g): (Vec<&str>, Vec<&str>) = (want.lines().collect(), got.lines().collect());
+            let at = w.iter().zip(&g).position(|(a, b)| a != b).unwrap_or(w.len().min(g.len()));
+            panic!("{name}: the programs differ at line {at}
+--- rust
+{}
+--- siqod
+{}", w.get(at).unwrap_or(&""), g.get(at).unwrap_or(&""));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&scratch);
+}

@@ -20,6 +20,12 @@ use crate::types::{AdtId, TyId};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Value(pub u32);
 
+/// Functions a trap's call trace leaves out: what the compiler adds around functions that wait
+/// (`coro.rs`, names with `$`) and the scheduler of `std.task` (`task.sys_...`).
+pub fn hidden_in_traces(name: &str) -> bool {
+    name.contains('$') || name.starts_with("task.sys_")
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct BlockId(pub u32);
 
@@ -189,7 +195,7 @@ pub struct Func {
 }
 
 impl Func {
-    /// For each value that is a call or builtin: a bit per argument (the first 32) that
+    /// For each value that is a call, builtin, field load or field update: a bit per argument (the first 32) that
     /// nothing reads afterwards, so it can be handed over instead of copied. A `drop`
     /// reads nothing: it only matters to the reference-count checks.
     pub fn dead_args(&self) -> (Vec<u32>, Vec<u32>) {
@@ -249,7 +255,7 @@ impl Func {
                 uses.into_iter().for_each(|u| set(&mut live, u));
             }
             for &v in block.insts.iter().rev() {
-                if let ValueDef::Inst(i @ (Inst::Builtin(..) | Inst::Call(..) | Inst::TupleGet(..) | Inst::Field(..))) = &self.values[v.0 as usize].def {
+                if let ValueDef::Inst(i @ (Inst::Builtin(..) | Inst::Call(..) | Inst::TupleGet(..) | Inst::Field(..) | Inst::SetField(..) | Inst::PutField(..))) = &self.values[v.0 as usize].def {
                     let args = i.uses();
                     for (k, &a) in args.iter().enumerate().take(32) {
                         if !has(&live, a) && args.iter().filter(|&&x| x == a).count() == 1 {

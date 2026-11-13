@@ -51,6 +51,13 @@ pub struct Checked {
 
 /// Check and lower to SIR. `None` if the file has errors.
 pub fn build(file: &SourceFile, diags: &mut Vec<Diag>, opts: Options) -> Option<(Program, TyCtx)> {
+    let (mut prog, mut cx) = build_counted(file, diags, opts)?;
+    crate::coro::transform(&mut prog, &mut cx);
+    Some((prog, cx))
+}
+
+/// `build` before functions that wait become state machines (`siq sir --async` analyzes this).
+pub fn build_counted(file: &SourceFile, diags: &mut Vec<Diag>, opts: Options) -> Option<(Program, TyCtx)> {
     let mut c = check(file, diags)?;
     if diag::has_errors(diags) {
         return None;
@@ -104,6 +111,15 @@ pub fn lowered_text(text: &str, rc: bool) -> Option<String> {
     Some(prog.print(&cx))
 }
 
+/// `siq sir --async` of a single file: which functions suspend and which closure shapes are frames
+/// (`coro.rs`); `None` when the file does not check.
+pub fn async_text(text: &str) -> Option<String> {
+    let file = SourceFile::new("t.sq", text);
+    let mut diags = vec![];
+    let (prog, cx) = build_counted(&file, &mut diags, Options::default())?;
+    Some(crate::coro::dump(&prog, &cx))
+}
+
 /// The program as `siq build` hands it to the code generator (`comptime` evaluated, reference counts
 /// inserted) as text (`siq sir`). `None` when the file does not check; `Some(Err(heads))` with the
 /// `error[CODE]: message` line of each error when `comptime` evaluation fails.
@@ -115,13 +131,14 @@ pub fn built_text(text: &str) -> Option<Result<String, Vec<String>>> {
 pub fn built_text_opt(text: &str, passes: u32) -> Option<Result<String, Vec<String>>> {
     let file = SourceFile::new("t.sq", text);
     let mut diags = vec![];
-    let (mut prog, cx) = lowered(&file, &mut diags, Options::default())?;
+    let (mut prog, mut cx) = lowered(&file, &mut diags, Options::default())?;
     crate::comptime::evaluate(&mut prog, &cx, Options::default().comptime_fuel, &mut diags);
     if diag::has_errors(&diags) {
         return Some(Err(diags.iter().filter(|d| d.severity == diag::Severity::Error).map(|d| format!("error[{}]: {}", d.code, d.msg)).collect()));
     }
     crate::opt::run(&mut prog, &cx, passes);
     crate::rc::insert(&mut prog, &cx);
+    crate::coro::transform(&mut prog, &mut cx);
     Some(Ok(prog.print(&cx)))
 }
 

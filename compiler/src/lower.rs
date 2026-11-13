@@ -87,6 +87,11 @@ pub fn lower(module: &Module, res: &Resolution, cx: &mut TyCtx, tr: &TypeckResul
             }
         }
     }
+    // A program whose `main` waits runs it through the scheduler (`coro.rs`). Requested first, it
+    // is lowered last.
+    if let Some(i) = module.items.iter().position(|i| matches!(&i.kind, ItemKind::Fn(f) if f.name.name == "task.sys_run_main")) {
+        l.request(FnRef::Item(i as u32), HashMap::new());
+    }
     for (i, item) in module.items.iter().enumerate() {
         match &item.kind {
             // Library functions are lowered only when used.

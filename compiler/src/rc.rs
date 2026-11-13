@@ -36,7 +36,7 @@ pub fn is_heap(cx: &TyCtx, t: TyId) -> bool {
 
 /// Library operations that take over their first argument (they return the updated value).
 fn builtin_consumes(name: &str, i: usize) -> bool {
-    i == 0 && (name == "index_set" || name.rsplit('.').next().is_some_and(|m| crate::lower::MUTATING_BUILTINS.contains(&m)) && name.contains('.'))
+    i == 0 && (name == "index_set" || name == "task.sys_box" || name.rsplit('.').next().is_some_and(|m| crate::lower::MUTATING_BUILTINS.contains(&m)) && name.contains('.'))
 }
 
 pub fn insert(prog: &mut Program, cx: &TyCtx) {

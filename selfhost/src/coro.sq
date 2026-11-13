@@ -1,0 +1,1069 @@
+// Functions that wait become stackless state machines, as `compiler/src/coro.rs` (see there and
+// `docs/design.md` section 7): after reference counting, every suspending function becomes its own
+// resume function over an enum frame; closures of a frame shape start frames; `main` (or a test)
+// that suspends runs through `task.sys_run_main`.
+use pkg.rc
+use pkg.sir
+use pkg.tyctx
+use pkg.types
+// Parameter and result types of a closure type.
+type Shape=(List[types.Ty],types.Ty)
+fn shape(t:types.Ty)->Opt[Shape]{
+match t{
+TFn(ps,r,_)=>some((ps,r))
+_=>none
+}
+}
+fn inst_of(f:sir.Func,v:Int)->Opt[sir.Inst]{
+match f.values[v].def{
+DInst(i)=>some(i)
+DParam(_,_)=>none
+}
+}
+// A wait of the scheduler: the running task stops here.
+fn waits(i:sir.Inst)->Bool{
+match i{
+IBuiltin(n,_)=>n=="task.sys_suspend"or n=="net.sys_yield"
+_=>false
+}
+}
+/// Which functions suspend, and the frame shapes in the order they were found.
+pub struct Analysis{
+pub suspends:List[Bool]
+pub shapes:List[Shape]
+}
+fn has_shape(a:Analysis,t:types.Ty)->Bool{
+match shape(t){
+some(s)=>a.shapes.contains(s)
+none=>false
+}
+}
+fn is_point(f:sir.Func,v:Int,a:Analysis)->Bool{
+match inst_of(f,v){
+some(i)=>{
+if waits(i){
+return true
+}
+match i{
+ICall(g,_)=>a.suspends[g]
+ICallIndirect(c,_)=>has_shape(a,f.values[c].ty)
+_=>false
+}
+}
+none=>false
+}
+}
+pub fn analyze(funcs:List[sir.Func])->Analysis{
+var a=Analysis{suspends:[false]*funcs.len(),shapes:[]}
+loop{
+var changed=false
+for i in 0..funcs.len(){
+if not a.suspends[i]{
+let f=funcs[i]
+var found=false
+for b in f.blocks{
+for v in b.insts{
+if not found and is_point(f,v,a){
+found=true
+}
+}
+}
+if found{
+a.suspends[i]=true
+changed=true
+}
+}
+}
+for f in funcs{
+for b in f.blocks{
+for v in b.insts{
+match inst_of(f,v){
+some(IClosure(g,_))=>{
+if a.suspends[g]{
+match shape(f.values[v].ty){
+some(s)=>{
+if not a.shapes.contains(s){
+a.shapes.push(s)
+changed=true
+}
+}
+none=>{}
+}
+}
+}
+_=>{}
+}
+}
+}
+}
+if not changed{
+return a
+}
+}
+}
+/// `sir --async`: the functions that suspend and the frame shapes.
+pub fn dump(funcs:List[sir.Func],cx:tyctx.Cx)->Str{
+let a=analyze(funcs)
+var s=""
+for i in 0..funcs.len(){
+if a.suspends[i]{
+s+="suspends {funcs[i].name}\n"
+}
+}
+for sh in a.shapes{
+let ps=sh.0.map(|t|cx.show(t)).join(", ")
+s+="frames |{ps}| -> {cx.show(sh.1)}\n"
+}
+s
+}
+// A suspension point: where it is, the values live across it (in increasing order) and what it
+// waits for: 0 the scheduler, 1 a call of `callee`, 2 a closure call.
+struct Point{
+block:Int
+index:Int
+value:Int
+live:List[Int]
+kind:Int
+callee:Int
+}
+const WAIT=0
+const CALL=1
+const INDIRECT=2
+// Types the transform builds.
+struct Types{
+unit:types.Ty
+next:Int
+// Frame type of each suspending function (its adt, -1 for the others).
+frames:List[Int]
+// What each function returns (a suspending one's `done` field).
+results:List[types.Ty]
+}
+fn int_ty()->types.Ty{
+types.Ty.TInt(types.IntTy.I64)
+}
+fn frame_ty(ty:Types,g:Int)->types.Ty{
+types.Ty.TAdt(ty.frames[g],[])
+}
+fn next_of(ty:Types,t:types.Ty)->types.Ty{
+types.Ty.TAdt(ty.next,[t])
+}
+// The type of a frame as a closure, `|| -> task.Next[T]`.
+fn erased(ty:Types,t:types.Ty)->types.Ty{
+types.Ty.TFn([],next_of(ty,t),[])
+}
+fn push_at(mut f:sir.Func,b:Int,inst:sir.Inst,t:types.Ty,at:Int)->Int{
+let v=f.values.len()
+f.values.push(sir.ValueData{ty:t,def:sir.ValueDef.DInst(inst),at:at})
+f.blocks[b].insts.push(v)
+v
+}
+fn heap(cx:tyctx.Cx,f:sir.Func,v:Int)->Bool{
+rc.is_heap(cx,f.values[v].ty)
+}
+// The type a function really returns: a function with `mut` parameters returns them after its result.
+fn result_ty(f:sir.Func)->types.Ty{
+for b in f.blocks{
+match b.term{
+some(TReturn(v))=>return f.values[v].ty
+_=>{}
+}
+}
+f.ret
+}
+fn successors_of(f:sir.Func,b:Int)->List[Int]{
+match f.blocks[b].term{
+some(t)=>sir.term_successors(t)
+none=>[]
+}
+}
+// The values live at the end of block `b`, given the values live at the start of each block.
+fn live_out(f:sir.Func,live_in:List[List[Bool]],b:Int)->List[Bool]{
+var out=[false]*f.values.len()
+for s in successors_of(f,b){
+let l=live_in[s]
+for k in 0..l.len(){
+if l[k]{
+out[k]=true
+}
+}
+}
+match f.blocks[b].term{
+some(t)=>{
+for u in sir.term_uses(t){
+out[u]=true
+}
+}
+none=>{}
+}
+out
+}
+// Liveness of every value (a `drop` counts as a use): the values live after instruction `index` of
+// block `block`, for each point, without the point's own value.
+fn live_across(f:sir.Func,points:List[(Int,Int)])->List[List[Int]]{
+let nv=f.values.len()
+let nb=f.blocks.len()
+var live_in:List[List[Bool]]=[]
+for _b in 0..nb{
+live_in.push([false]*nv)
+}
+var changed=true
+while changed{
+changed=false
+var b=nb-1
+while b>=0{
+var live=live_out(f,live_in,b)
+let insts=f.blocks[b].insts
+var k=insts.len()-1
+while k>=0{
+let v=insts[k]
+live[v]=false
+match inst_of(f,v){
+some(i)=>{
+for u in sir.inst_uses(i){
+live[u]=true
+}
+}
+none=>{}
+}
+k-=1
+}
+for p in f.blocks[b].params{
+live[p]=false
+}
+if live!=live_in[b]{
+live_in[b]=live
+changed=true
+}
+b-=1
+}
+}
+var out:List[List[Int]]=[]
+for pt in points{
+let b=pt.0
+let index=pt.1
+var live=live_out(f,live_in,b)
+let insts=f.blocks[b].insts
+var k=insts.len()-1
+while k>index{
+let v=insts[k]
+live[v]=false
+match inst_of(f,v){
+some(i)=>{
+for u in sir.inst_uses(i){
+live[u]=true
+}
+}
+none=>{}
+}
+k-=1
+}
+live[insts[index]]=false
+var vs:List[Int]=[]
+for x in 0..nv{
+if live[x]{
+vs.push(x)
+}
+}
+out.push(vs)
+}
+out
+}
+/// The program with its waiting functions as state machines: the functions, the type context with
+/// the frame types, `main` and the tests (their wrappers when they suspend).
+pub fn transform(funcs0:List[sir.Func],cx0:tyctx.Cx,main0:Opt[Int],tests0:List[(Str,Int,Bool)])->(List[sir.Func],tyctx.Cx,Opt[Int],List[(Str,Int,Bool)]){
+var funcs=funcs0
+var cx=cx0
+var main=main0
+var tests=tests0
+let a=analyze(funcs)
+let n=funcs.len()
+var frames_built=false
+for f in funcs{
+for b in f.blocks{
+for v in b.insts{
+match inst_of(f,v){
+some(IBuiltin(name,_))=>{
+if name=="task.sys_frame"{
+frames_built=true
+}
+}
+_=>{}
+}
+}
+}
+}
+if not a.suspends.any(|s|s)and not frames_built{
+return(funcs,cx,main,tests)
+}
+let next=match cx.adt_by_name.get("task.Next"){
+some(x)=>x
+none=>return(funcs,cx,main,tests)
+}
+var ty=Types{unit:types.Ty.TUnit,next:next,frames:[-1]*n,results:funcs.map(|f|result_ty(f))}
+// Frame types first: callers need their callees' (recursion included).
+for i in 0..n{
+if a.suspends[i]{
+cx.adts.push(types.AdtDef{name:"{funcs[i].name}$frame",generics:[],kind:types.AdtKind.EnumKind([]),item:none,public:false,c_layout:none})
+ty.frames[i]=cx.adts.len()-1
+}
+}
+// Closures of a frame shape, and the helpers they need, in function order.
+var needs_start=[false]*n
+for f in funcs{
+for b in f.blocks{
+for v in b.insts{
+match inst_of(f,v){
+some(IClosure(g,_))=>{
+if has_shape(a,f.values[v].ty){
+needs_start[g]=true
+}
+}
+_=>{}
+}
+}
+}
+}
+var roots:List[Int]=[]
+match main{
+some(m)=>roots.push(m)
+none=>{}
+}
+for t in tests{
+if not t.2{
+roots.push(t.1)
+}
+}
+for t in tests{
+if t.2{
+roots.push(t.1)
+}
+}
+roots=roots.filter(|r|a.suspends[r])
+// Helper numbers: per function its start, step (or lazy); then the lazy frames of task bodies by
+// closure type; then the roots' wrappers.
+var next_id=n
+var start=[-1]*n
+var step=[-1]*n
+var lazy=[-1]*n
+for i in 0..n{
+if needs_start[i]{
+start[i]=next_id
+next_id+=1
+}
+if a.suspends[i]and(needs_start[i]or roots.contains(i)){
+step[i]=next_id
+next_id+=1
+}
+if not a.suspends[i]and needs_start[i]{
+lazy[i]=next_id
+next_id+=1
+}
+}
+var task_lazies:List[(types.Ty,Int)]=[]
+for f in funcs{
+for b in f.blocks{
+for v in b.insts{
+match inst_of(f,v){
+some(IBuiltin(name,args))=>{
+if name=="task.sys_frame"{
+let ft=f.values[args[0]].ty
+if not has_shape(a,ft)and not task_lazies.any(|tl|tl.0==ft){
+task_lazies.push((ft,next_id))
+next_id+=1
+}
+}
+}
+_=>{}
+}
+}
+}
+}
+var wrappers:List[Int]=[]
+for _r in roots{
+wrappers.push(next_id)
+next_id+=1
+}
+// Parameters and modes before the functions become resume functions.
+let origs:List[(List[types.Ty],List[Bool])]=funcs.map(|f|(f.params,f.borrowed))
+// Frames: every suspending function becomes its resume function.
+var plans:List[List[Point]]=[]
+for i in 0..n{
+if a.suspends[i]{
+var f=funcs[i]
+funcs[i]=sir.new_func("",[],types.Ty.TUnit,[])
+plans.push(prepare(mut f,cx,a,ty,i))
+funcs[i]=f
+}else{
+plans.push([])
+}
+}
+for i in 0..n{
+if a.suspends[i]{
+fill_frame(funcs[i],mut cx,ty,i,plans[i])
+}
+}
+for i in 0..n{
+if a.suspends[i]{
+let old=funcs[i]
+funcs[i]=sir.new_func("",[],types.Ty.TUnit,[])
+funcs[i]=resume(old,origs,cx,ty,i,plans[i])
+}
+}
+// Closures of frame shapes start frames; the body of a task is a frame.
+for i in 0..n{
+var f=funcs[i]
+funcs[i]=sir.new_func("",[],types.Ty.TUnit,[])
+rewrite_closures(mut f,a,start,task_lazies)
+funcs[i]=f
+}
+// The helpers, in the order of their numbers.
+for i in 0..n{
+if start[i]>=0{
+funcs.push(start_fn(funcs,cx,ty,origs,i,step[i],lazy[i]))
+}
+if step[i]>=0{
+funcs.push(step_fn(funcs,ty,i,step[i]))
+}
+if lazy[i]>=0{
+funcs.push(lazy_fn(funcs,cx,ty,i))
+}
+}
+for k in 0..task_lazies.len(){
+funcs.push(task_lazy_fn(ty,task_lazies[k].0,k))
+}
+var run_main=-1
+for i in 0..funcs.len(){
+if run_main<0 and funcs[i].name=="task.sys_run_main"{
+run_main=i
+}
+}
+for k in 0..roots.len(){
+let r=roots[k]
+funcs.push(wrapper_fn(funcs,cx,ty,origs,r,step[r],run_main))
+if main==some(r){
+main=some(wrappers[k])
+}
+for j in 0..tests.len(){
+if tests[j].1==r{
+tests[j]=(tests[j].0,wrappers[k],tests[j].2)
+}
+}
+}
+(funcs,cx,main,tests)
+}
+// Before liveness: a `return` gives the frame of variant 0, after releasing the borrowed parameters
+// the frame holds. Then the points with the values live across them.
+fn prepare(mut f:sir.Func,cx:tyctx.Cx,a:Analysis,ty:Types,me:Int)->List[Point]{
+let frame=frame_ty(ty,me)
+var held:List[Int]=[]
+let ps=f.blocks[0].params
+for j in 0..ps.len(){
+if f.borrowed[j]and heap(cx,f,ps[j]){
+held.push(ps[j])
+}
+}
+for b in 0..f.blocks.len(){
+match f.blocks[b].term{
+some(TReturn(v))=>{
+let at=f.values[v].at
+for p in held{
+let _d=push_at(mut f,b,sir.Inst.IDrop(p),ty.unit,at)
+}
+let d=push_at(mut f,b,sir.Inst.IVariant(ty.frames[me],0,[v]),frame,at)
+f.blocks[b].term=some(sir.Term.TReturn(d))
+}
+_=>{}
+}
+}
+var at:List[(Int,Int)]=[]
+var kinds:List[(Int,Int)]=[]
+for b in 0..f.blocks.len(){
+let insts=f.blocks[b].insts
+for k in 0..insts.len(){
+let v=insts[k]
+if is_point(f,v,a){
+at.push((b,k))
+kinds.push(match inst_of(f,v){
+some(ICall(g,_))=>(CALL,g)
+some(ICallIndirect(_,_))=>(INDIRECT,-1)
+_=>(WAIT,-1)
+})
+}
+}
+}
+let lives=live_across(f,at)
+var out:List[Point]=[]
+for i in 0..at.len(){
+out.push(Point{block:at[i].0,index:at[i].1,value:f.blocks[at[i].0].insts[at[i].1],live:lives[i],kind:kinds[i].0,callee:kinds[i].1})
+}
+out
+}
+fn field(t:types.Ty)->types.FieldDef{
+types.FieldDef{name:"",ty:t,public:true}
+}
+// The variants of the frame of function `me`.
+fn fill_frame(f:sir.Func,mut cx:tyctx.Cx,ty:Types,me:Int,points:List[Point]){
+var variants=[types.VariantDef{name:"done",fields:[field(ty.results[me])],named:false},types.VariantDef{name:"start",fields:f.params.map(|t|field(t)),named:false}]
+for k in 0..points.len(){
+let p=points[k]
+var fields=p.live.map(|v|field(f.values[v].ty))
+if p.kind==CALL{
+fields.push(field(frame_ty(ty,p.callee)))
+}else if p.kind==INDIRECT{
+fields.push(field(erased(ty,f.values[p.value].ty)))
+}
+variants.push(types.VariantDef{name:"at{k}",fields:fields,named:false})
+}
+cx.adts[ty.frames[me]].kind=types.AdtKind.EnumKind(variants)
+}
+fn shift_term(t:sir.Term)->sir.Term{
+match t{
+TJump(b,a)=>sir.Term.TJump(b+1,a)
+TBranch(c,x,xa,y,ya)=>sir.Term.TBranch(c,x+1,xa,y+1,ya)
+TSwitch(v,cases,d)=>sir.Term.TSwitch(v,cases.map(|k|(k.0,k.1+1)),d+1)
+_=>t
+}
+}
+// The resume function of suspending function `me` (see `compiler/src/coro.rs`).
+fn resume(old:sir.Func,origs:List[(List[types.Ty],List[Bool])],cx:tyctx.Cx,ty:Types,me:Int,points:List[Point])->sir.Func{
+let frame=frame_ty(ty,me)
+let adt=ty.frames[me]
+let nb=old.blocks.len()
+var f=sir.Func{name:old.name,params:[frame],ret:frame,mut_params:[],borrowed:[false],inline:false,blocks:[],values:old.values,pos:old.pos}
+for i in 0..f.values.len(){
+match f.values[i].def{
+DParam(b,k)=>f.values[i].def=sir.ValueDef.DParam(b+1,k)
+_=>{}
+}
+}
+let dispatch=f.new_block()
+let fr=f.add_param(dispatch,frame)
+for blk in old.blocks{
+let term=match blk.term{
+some(t)=>some(shift_term(t))
+none=>none
+}
+f.blocks.push(sir.Blk{params:blk.params,insts:blk.insts,term:term})
+}
+// The start, then one block per point reloading its state.
+let start=f.new_block()
+var ps:List[Int]=[]
+for j in 0..old.params.len(){
+ps.push(push_at(mut f,start,sir.Inst.IVariantField(fr,1,j),old.params[j],0))
+}
+let _d0=push_at(mut f,start,sir.Inst.IDrop(fr),ty.unit,0)
+f.blocks[start].term=some(sir.Term.TJump(1,ps))
+var cases:List[Int]=[]
+for _p in points{
+cases.push(f.new_block())
+}
+let dead=f.new_block()
+f.blocks[dead].term=some(sir.Term.TUnreachable)
+let tag=push_at(mut f,dispatch,sir.Inst.ITag(fr),int_ty(),0)
+var targets:List[(Int,Int)]=[(1,start)]
+for k in 0..cases.len(){
+targets.push((2+k,cases[k]))
+}
+f.blocks[dispatch].term=some(sir.Term.TSwitch(tag,targets,dead))
+// Split the blocks at their points. Each point gets its new definitions of the live values.
+var defs:List[(Int,Int,Int)]=[]
+var current:List[Int]=[]
+for b in 0..nb{
+current.push(b+1)
+}
+// Per block: the first original instruction still in `current`, and where it is there.
+var base=[0]*nb
+var shift_by=[0]*nb
+for k in 0..points.len(){
+let p=points[k]
+let state=2+k
+let at=f.values[p.value].at
+let cb=current[p.block]
+let index=p.index-base[p.block]+shift_by[p.block]
+let all=f.blocks[cb].insts
+let rest=all.drop(index+1)
+f.blocks[cb].insts=all.take(index)
+base[p.block]=p.index+1
+let term=f.blocks[cb].term
+f.blocks[cb].term=none
+let live_tys=p.live.map(|v|f.values[v].ty)
+// The reloading block of the point.
+let case=cases[k]
+var reloaded:List[Int]=[]
+for j in 0..live_tys.len(){
+reloaded.push(push_at(mut f,case,sir.Inst.IVariantField(fr,state,j),live_tys[j],0))
+}
+let point=f.values[p.value].def
+let result=f.values[p.value].ty
+var cont=0
+if p.kind==WAIT{
+let suspended=push_at(mut f,cb,sir.Inst.IVariant(adt,state,p.live),frame,at)
+f.blocks[cb].term=some(sir.Term.TReturn(suspended))
+let _d1=push_at(mut f,case,sir.Inst.IDrop(fr),ty.unit,0)
+cont=f.new_block()
+for j in 0..live_tys.len(){
+let d=f.add_param(cont,live_tys[j])
+defs.push((p.live[j],cont,d))
+}
+f.blocks[case].term=some(sir.Term.TJump(cont,reloaded))
+f.values[p.value].def=sir.ValueDef.DInst(sir.Inst.IConst(sir.Const.KUnit))
+f.blocks[cont].insts.push(p.value)
+}else{
+var child_ty=types.Ty.TUnit
+var child=0
+match point{
+DInst(ICall(_,args))=>{
+let callee_borrowed=origs[p.callee].1
+for j in 0..args.len(){
+let x=args[j]
+if(j>=callee_borrowed.len()or callee_borrowed[j])and heap(cx,f,x){
+let _dup=push_at(mut f,cb,sir.Inst.IDup(x),ty.unit,at)
+}
+}
+child_ty=frame_ty(ty,p.callee)
+child=push_at(mut f,cb,sir.Inst.IVariant(ty.frames[p.callee],1,args),child_ty,at)
+}
+DInst(ICallIndirect(c,args))=>{
+child_ty=erased(ty,result)
+child=push_at(mut f,cb,sir.Inst.ICallIndirect(c,args),child_ty,at)
+}
+_=>{}
+}
+let resumed=f.new_block()
+var jump_args=p.live
+jump_args.push(child)
+f.blocks[cb].term=some(sir.Term.TJump(resumed,jump_args))
+let child_reloaded=push_at(mut f,case,sir.Inst.IVariantField(fr,state,p.live.len()),child_ty,0)
+let _d2=push_at(mut f,case,sir.Inst.IDrop(fr),ty.unit,0)
+reloaded.push(child_reloaded)
+f.blocks[case].term=some(sir.Term.TJump(resumed,reloaded))
+var held:List[Int]=[]
+for j in 0..live_tys.len(){
+let d=f.add_param(resumed,live_tys[j])
+defs.push((p.live[j],resumed,d))
+held.push(d)
+}
+let c=f.add_param(resumed,child_ty)
+cont=f.new_block()
+let pending=f.new_block()
+// Resume the callee; done (variant 0) continues, otherwise this frame is pending too.
+var stepped=0
+var more=0
+if p.kind==CALL{
+stepped=push_at(mut f,resumed,sir.Inst.ICall(p.callee,[c]),child_ty,at)
+more=stepped
+}else{
+stepped=push_at(mut f,resumed,sir.Inst.ICallIndirect(c,[]),next_of(ty,result),at)
+let _d3=push_at(mut f,resumed,sir.Inst.IDrop(c),ty.unit,at)
+more=push_at(mut f,pending,sir.Inst.IVariantField(stepped,1,0),child_ty,at)
+let _d4=push_at(mut f,pending,sir.Inst.IDrop(stepped),ty.unit,at)
+}
+let t=push_at(mut f,resumed,sir.Inst.ITag(stepped),int_ty(),at)
+f.blocks[resumed].term=some(sir.Term.TSwitch(t,[(0,cont)],pending))
+held.push(more)
+let suspended=push_at(mut f,pending,sir.Inst.IVariant(adt,state,held),frame,at)
+f.blocks[pending].term=some(sir.Term.TReturn(suspended))
+f.values[p.value].def=sir.ValueDef.DInst(sir.Inst.IVariantField(stepped,0,0))
+f.blocks[cont].insts.push(p.value)
+let _d5=push_at(mut f,cont,sir.Inst.IDrop(stepped),ty.unit,at)
+}
+shift_by[p.block]=f.blocks[cont].insts.len()
+for x in rest{
+f.blocks[cont].insts.push(x)
+}
+f.blocks[cont].term=term
+current[p.block]=cont
+}
+var vars:List[Int]=[]
+for p in points{
+for v in p.live{
+vars.push(v)
+}
+}
+for v in vars.sorted().unique(){
+let extra=defs.filter(|d|d.0==v).map(|d|(d.1,d.2))
+repair(mut f,v,extra)
+}
+f
+}
+const END=4611686018427387904
+// The definitions of one variable, read as `compiler/src/coro.rs` reads them (Braun et al.).
+struct Reader{
+v:Int
+ty:types.Ty
+// Per block: the position of its definition (0: the start; i + 1: instruction i; -1: none) and the value.
+def_in:List[(Int,Int)]
+preds:List[List[Int]]
+memo:List[Int]
+// New parameters: block, value, incoming values (one per predecessor).
+phis:List[(Int,Int,List[Int])]
+// Parameters found trivial, and the value each stands for.
+alias:List[(Int,Int)]
+}
+fn resolve(r:Reader,x0:Int)->Int{
+var x=x0
+loop{
+var to=-1
+for a in r.alias{
+if to<0 and a.0==x{
+to=a.1
+}
+}
+if to<0{
+return x
+}
+x=to
+}
+}
+// The definition of the variable reaching position `pos` of block `b`.
+fn read(mut r:Reader,mut f:sir.Func,b:Int,pos:Int)->Int{
+let d=r.def_in[b]
+if d.0>=0 and d.0<pos{
+return d.1
+}
+if r.memo[b]>=0{
+return r.memo[b]
+}
+let preds=r.preds[b]
+var x=r.v
+if preds.len()==1{
+x=read(mut r,mut f,preds[0],END)
+}else if preds.len()>1{
+// A parameter, placed on the block once it is known to stay.
+let phi=f.values.len()
+f.values.push(sir.ValueData{ty:r.ty,def:sir.ValueDef.DParam(b,-1),at:f.pos})
+r.memo[b]=phi
+let k=r.phis.len()
+r.phis.push((b,phi,[]))
+var args:List[Int]=[]
+for p in preds{
+args.push(read(mut r,mut f,p,END))
+}
+r.phis[k]=(b,phi,args)
+x=phi
+}
+r.memo[b]=x
+x
+}
+fn swap(x:Int,from:Int,to:Int)->Int{
+if x==from{to}else{x}
+}
+fn swap_all(xs:List[Int],from:Int,to:Int)->List[Int]{
+xs.map(|x|swap(x,from,to))
+}
+fn swap_inst(i:sir.Inst,from:Int,to:Int)->sir.Inst{
+match i{
+IBin(op,a,b)=>sir.Inst.IBin(op,swap(a,from,to),swap(b,from,to))
+ISetField(a,k,b)=>sir.Inst.ISetField(swap(a,from,to),k,swap(b,from,to))
+IPutField(a,k,b)=>sir.Inst.IPutField(swap(a,from,to),k,swap(b,from,to))
+IDup(a)=>sir.Inst.IDup(swap(a,from,to))
+IDrop(a)=>sir.Inst.IDrop(swap(a,from,to))
+IUn(op,a)=>sir.Inst.IUn(op,swap(a,from,to))
+ITupleGet(a,k)=>sir.Inst.ITupleGet(swap(a,from,to),k)
+IField(a,k)=>sir.Inst.IField(swap(a,from,to),k)
+ITag(a)=>sir.Inst.ITag(swap(a,from,to))
+IVariantField(a,x,y)=>sir.Inst.IVariantField(swap(a,from,to),x,y)
+ITakeField(a,k)=>sir.Inst.ITakeField(swap(a,from,to),k)
+ICall(g,xs)=>sir.Inst.ICall(g,swap_all(xs,from,to))
+ICallExtern(n,xs)=>sir.Inst.ICallExtern(n,swap_all(xs,from,to))
+IBuiltin(n,xs)=>sir.Inst.IBuiltin(n,swap_all(xs,from,to))
+ITuple(xs)=>sir.Inst.ITuple(swap_all(xs,from,to))
+IStruct(id,xs)=>sir.Inst.IStruct(id,swap_all(xs,from,to))
+IVariant(id,k,xs)=>sir.Inst.IVariant(id,k,swap_all(xs,from,to))
+IClosure(g,xs)=>sir.Inst.IClosure(g,swap_all(xs,from,to))
+ICallIndirect(c,xs)=>sir.Inst.ICallIndirect(swap(c,from,to),swap_all(xs,from,to))
+_=>i
+}
+}
+fn swap_term(t:sir.Term,from:Int,to:Int)->sir.Term{
+match t{
+TJump(b,a)=>sir.Term.TJump(b,swap_all(a,from,to))
+TBranch(c,x,xa,y,ya)=>sir.Term.TBranch(swap(c,from,to),x,swap_all(xa,from,to),y,swap_all(ya,from,to))
+TSwitch(v,cases,d)=>sir.Term.TSwitch(swap(v,from,to),cases,d)
+TReturn(v)=>sir.Term.TReturn(swap(v,from,to))
+_=>t
+}
+}
+// Rewire the uses of `v` to the reaching definition: its own, or one of `extra` (block parameters at
+// the start of a block). Blocks where definitions meet get a parameter, unless every incoming value
+// is the same.
+fn repair(mut f:sir.Func,v:Int,extra:List[(Int,Int)]){
+let nb=f.blocks.len()
+var def_in:List[(Int,Int)]=[(-1,0)]*nb
+for b in 0..nb{
+let blk=f.blocks[b]
+if blk.params.contains(v){
+def_in[b]=(0,v)
+}
+match blk.insts.index_of(v){
+some(i)=>def_in[b]=(i+1,v)
+none=>{}
+}
+}
+for e in extra{
+def_in[e.0]=(0,e.1)
+}
+var r=Reader{v:v,ty:f.values[v].ty,def_in:def_in,preds:f.preds(),memo:[-1]*nb,phis:[],alias:[]}
+// Rewrite every use.
+for b in 0..nb{
+for i in 0..f.blocks[b].insts.len(){
+let x=f.blocks[b].insts[i]
+match f.values[x].def{
+DInst(inst)=>{
+if sir.inst_uses(inst).contains(v){
+let d=read(mut r,mut f,b,i+1)
+f.values[x].def=sir.ValueDef.DInst(swap_inst(inst,v,d))
+}
+}
+_=>{}
+}
+}
+match f.blocks[b].term{
+some(t)=>{
+if sir.term_uses(t).contains(v){
+let d=read(mut r,mut f,b,END)
+f.blocks[b].term=some(swap_term(t,v,d))
+}
+}
+none=>{}
+}
+}
+// Parameters whose incoming values are all one value (or themselves) are that value.
+var changed=true
+while changed{
+changed=false
+for k in 0..r.phis.len(){
+let phi=r.phis[k].1
+if resolve(r,phi)!=phi{
+continue
+}
+var same=-1
+var trivial=true
+for x0 in r.phis[k].2{
+let x=resolve(r,x0)
+if trivial and x!=phi and x!=same{
+if same>=0{
+trivial=false
+}else{
+same=x
+}
+}
+}
+if trivial and same>=0{
+r.alias.push((phi,same))
+changed=true
+}
+}
+}
+if r.alias.is_empty()and r.phis.is_empty(){
+return
+}
+// Uses of removed parameters take their value.
+for b in 0..nb{
+for i in 0..f.blocks[b].insts.len(){
+let x=f.blocks[b].insts[i]
+match f.values[x].def{
+DInst(inst)=>{
+var now=inst
+for u in sir.inst_uses(inst){
+let to=resolve(r,u)
+if to!=u{
+now=swap_inst(now,u,to)
+}
+}
+f.values[x].def=sir.ValueDef.DInst(now)
+}
+_=>{}
+}
+}
+match f.blocks[b].term{
+some(t)=>{
+var now=t
+for u in sir.term_uses(t){
+let to=resolve(r,u)
+if to!=u{
+now=swap_term(now,u,to)
+}
+}
+f.blocks[b].term=some(now)
+}
+none=>{}
+}
+}
+// The parameters that stay, with an argument on every incoming jump.
+for k in 0..r.phis.len(){
+let b=r.phis[k].0
+let phi=r.phis[k].1
+if resolve(r,phi)!=phi{
+continue
+}
+let idx=f.blocks[b].params.len()
+f.values[phi].def=sir.ValueDef.DParam(b,idx)
+f.blocks[b].params.push(phi)
+let args=r.phis[k].2.map(|x|resolve(r,x))
+let preds=r.preds[b]
+for j in 0..preds.len(){
+let p=preds[j]
+match f.blocks[p].term{
+// Edges into a block with several predecessors are jumps (`rc` split the others).
+some(TJump(t,a))=>{
+var a2=a
+a2.push(args[j])
+f.blocks[p].term=some(sir.Term.TJump(t,a2))
+}
+_=>{}
+}
+}
+}
+}
+// Closures of frame shapes are built on their start functions; `task.sys_frame(f)` gives the frame of
+// a task's body: a call of `f` when it is a frame already, otherwise a lazy frame.
+fn rewrite_closures(mut f:sir.Func,a:Analysis,start:List[Int],lazies:List[(types.Ty,Int)]){
+for b in 0..f.blocks.len(){
+var out:List[Int]=[]
+let insts=f.blocks[b].insts
+for v in insts{
+match f.values[v].def{
+DInst(IClosure(g,caps))=>{
+if start[g]>=0 and has_shape(a,f.values[v].ty){
+f.values[v].def=sir.ValueDef.DInst(sir.Inst.IClosure(start[g],caps))
+}
+}
+DInst(IBuiltin(name,args))=>{
+if name=="task.sys_frame"{
+let body=args[0]
+let ft=f.values[body].ty
+if has_shape(a,ft){
+f.values[v].def=sir.ValueDef.DInst(sir.Inst.ICallIndirect(body,[]))
+}else{
+var l=0
+for tl in lazies{
+if tl.0==ft{
+l=tl.1
+}
+}
+let d=f.values.len()
+f.values.push(sir.ValueData{ty:types.Ty.TUnit,def:sir.ValueDef.DInst(sir.Inst.IDup(body)),at:f.values[v].at})
+out.push(d)
+f.values[v].def=sir.ValueDef.DInst(sir.Inst.IClosure(l,[body]))
+}
+}
+}
+_=>{}
+}
+out.push(v)
+}
+f.blocks[b].insts=out
+}
+}
+// A function with every parameter borrowed and the given types.
+fn helper(name:Str,params:List[types.Ty],ret:types.Ty,pos:Int)->sir.Func{
+var f=sir.new_func(name,params,ret,[])
+f.borrowed=[true]*f.params.len()
+f.pos=pos
+f
+}
+// `g$start(params) -> || -> task.Next[T]`: the frame of a closure call before it starts. The parameters
+// (all borrowed, as closures take them) are copied into it.
+fn start_fn(funcs:List[sir.Func],cx:tyctx.Cx,ty:Types,origs:List[(List[types.Ty],List[Bool])],g:Int,step:Int,lazy:Int)->sir.Func{
+let src=funcs[g]
+let e_ty=erased(ty,ty.results[g])
+var f=helper("{src.name}$start",origs[g].0,e_ty,src.pos)
+let ps=f.blocks[0].params
+for p in ps{
+if heap(cx,f,p){
+let _d=push_at(mut f,0,sir.Inst.IDup(p),ty.unit,0)
+}
+}
+var e=0
+if step>=0{
+let fr=push_at(mut f,0,sir.Inst.IVariant(ty.frames[g],1,ps),frame_ty(ty,g),0)
+let w=push_at(mut f,0,sir.Inst.IBuiltin("task.sys_box",[fr]),int_ty(),0)
+e=push_at(mut f,0,sir.Inst.IClosure(step,[w]),e_ty,0)
+}else{
+e=push_at(mut f,0,sir.Inst.IClosure(lazy,ps),e_ty,0)
+}
+f.blocks[0].term=some(sir.Term.TReturn(e))
+f
+}
+// `g$step(w: Int) -> task.Next[T]`: resumes the boxed frame `w` of `g` once.
+fn step_fn(funcs:List[sir.Func],ty:Types,g:Int,me:Int)->sir.Func{
+let frame=frame_ty(ty,g)
+let t=ty.results[g]
+let nx=next_of(ty,t)
+let e_ty=erased(ty,t)
+var f=helper("{funcs[g].name}$step",[int_ty()],nx,funcs[g].pos)
+let w=f.blocks[0].params[0]
+let fr=push_at(mut f,0,sir.Inst.IBuiltin("task.sys_unbox",[w]),frame,0)
+let fr2=push_at(mut f,0,sir.Inst.ICall(g,[fr]),frame,0)
+let tag=push_at(mut f,0,sir.Inst.ITag(fr2),int_ty(),0)
+let done=f.new_block()
+let more=f.new_block()
+f.blocks[0].term=some(sir.Term.TSwitch(tag,[(0,done)],more))
+let v=push_at(mut f,done,sir.Inst.IVariantField(fr2,0,0),t,0)
+let _d=push_at(mut f,done,sir.Inst.IDrop(fr2),ty.unit,0)
+let n1=push_at(mut f,done,sir.Inst.IVariant(ty.next,0,[v]),nx,0)
+f.blocks[done].term=some(sir.Term.TReturn(n1))
+let w2=push_at(mut f,more,sir.Inst.IBuiltin("task.sys_box",[fr2]),int_ty(),0)
+let rest=push_at(mut f,more,sir.Inst.IClosure(me,[w2]),e_ty,0)
+let n2=push_at(mut f,more,sir.Inst.IVariant(ty.next,1,[rest]),nx,0)
+f.blocks[more].term=some(sir.Term.TReturn(n2))
+f
+}
+// `g$lazy(params) -> task.Next[T]`: runs `g`, which does not suspend, as one step.
+fn lazy_fn(funcs:List[sir.Func],cx:tyctx.Cx,ty:Types,g:Int)->sir.Func{
+let src=funcs[g]
+let t=result_ty(src)
+let nx=next_of(ty,t)
+var f=helper("{src.name}$lazy",src.params,nx,src.pos)
+let ps=f.blocks[0].params
+for j in 0..ps.len(){
+let borrowed=j>=src.borrowed.len()or src.borrowed[j]
+if not borrowed and heap(cx,f,ps[j]){
+let _d=push_at(mut f,0,sir.Inst.IDup(ps[j]),ty.unit,0)
+}
+}
+let v=push_at(mut f,0,sir.Inst.ICall(g,ps),t,0)
+let n1=push_at(mut f,0,sir.Inst.IVariant(ty.next,0,[v]),nx,0)
+f.blocks[0].term=some(sir.Term.TReturn(n1))
+f
+}
+// `task.sys_lazy$k(f) -> task.Next[T]`: the body `f` of a task, a closure that does not suspend, as one step.
+fn task_lazy_fn(ty:Types,ft:types.Ty,k:Int)->sir.Func{
+let t=match ft{
+TFn(_,r,_)=>r
+_=>types.Ty.TUnit
+}
+let nx=next_of(ty,t)
+var f=helper("task.sys_lazy${k}",[ft],nx,0)
+let body=f.blocks[0].params[0]
+let v=push_at(mut f,0,sir.Inst.ICallIndirect(body,[]),t,0)
+let n1=push_at(mut f,0,sir.Inst.IVariant(ty.next,0,[v]),nx,0)
+f.blocks[0].term=some(sir.Term.TReturn(n1))
+f
+}
+// `main$run`: runs the frame of a suspending `main` (or test, or property) with the scheduler.
+fn wrapper_fn(funcs:List[sir.Func],cx:tyctx.Cx,ty:Types,origs:List[(List[types.Ty],List[Bool])],g:Int,step:Int,run_main:Int)->sir.Func{
+let src=funcs[g]
+let e_ty=erased(ty,ty.results[g])
+let params=origs[g].0
+let borrowed=origs[g].1
+var f=sir.new_func("{src.name}$run",params,types.Ty.TUnit,[])
+f.borrowed=borrowed
+f.pos=src.pos
+let ps=f.blocks[0].params
+// As for a call: the frame takes the parameters over, copying the borrowed ones.
+for j in 0..ps.len(){
+if borrowed[j]and heap(cx,f,ps[j]){
+let _d=push_at(mut f,0,sir.Inst.IDup(ps[j]),ty.unit,0)
+}
+}
+let fr=push_at(mut f,0,sir.Inst.IVariant(ty.frames[g],1,ps),frame_ty(ty,g),0)
+let w=push_at(mut f,0,sir.Inst.IBuiltin("task.sys_box",[fr]),int_ty(),0)
+let e=push_at(mut f,0,sir.Inst.IClosure(step,[w]),e_ty,0)
+let _c=push_at(mut f,0,sir.Inst.ICall(run_main,[e]),types.Ty.TUnit,0)
+let _d2=push_at(mut f,0,sir.Inst.IDrop(e),ty.unit,0)
+let u=push_at(mut f,0,sir.Inst.IConst(sir.Const.KUnit),types.Ty.TUnit,0)
+f.blocks[0].term=some(sir.Term.TReturn(u))
+f
+}

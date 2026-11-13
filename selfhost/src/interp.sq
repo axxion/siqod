@@ -3,7 +3,6 @@
 // operations are the pure ones (effects trap). Integers are held in 64 bits: a value of a
 // `U64` type above the largest `Int` is `RBig`, its two's complement pattern (see `wide`).
 use std.math
-use std.task
 use pkg.sir
 use pkg.tyctx
 use pkg.types
@@ -24,50 +23,6 @@ RList(List[Rv])
 RRange(Int,Int)
 }
 pub const MAX_DEPTH=10000
-/// What a task waits for.
-@derive(Eq)
-pub enum Wait{
-WNone
-WJoin(Int)
-WRecv(Int)
-WScope(Int)
-// Any send or close on any channel.
-WActivity
-}
-pub struct TaskState{
-pub done:Bool
-pub result:Opt[Res[Rv,Str]]
-pub joined:Bool
-pub waiting:Wait
-// The functions a failing task passed through.
-pub trace:List[Str]
-}
-pub struct ChanState{
-pub queue:List[Rv]
-pub closed:Bool
-}
-/// The scheduler of the tasks of a program (`std.task`): each task runs on a native task of its own, but only the one
-/// that holds the turn does, and the whole state travels with the turn (see `sched.sq`).
-pub struct Sched{
-pub current:Int
-pub ready:List[Int]
-pub tasks:List[TaskState]
-pub chans:List[ChanState]
-pub scopes:List[List[Int]]
-pub deadlock:Bool
-// The channel each task waits on for the turn.
-pub gos:List[task.Channel[Sched]]
-// The trace of the failure of a task that is being handed to the task that joined it.
-pub pending:List[Str]
-}
-impl Send for Sched{
-}
-pub fn new_sched()->Sched{
-Sched{current:0,ready:[],tasks:[TaskState{done:false,result:none,joined:true,waiting:Wait.WNone,trace:[]}],chans:[],scopes:[],deadlock:false,gos:[],pending:[]}
-}
-/// The operations on tasks: the operation, its arguments, the scheduler and the task asking; the result and the
-/// scheduler afterwards.
-pub type Tasks=|Str,List[Rv],Sched,Int|->(Res[Rv,Str],Sched)
 fn mk_unsigned(p:Int)->Rv{
 if p>=0{
 Rv.RInt(p)
@@ -883,17 +838,20 @@ pure:Bool
 pub host:|Str,List[Rv]|->Res[Rv,Str]
 // Names of the functions a trap passed through, innermost first.
 pub frames:List[Str]
-pub sched:Sched
-pub tasks:Tasks
-// The task this interpreter runs.
-pub me:Int
+// The word the scheduler of `std.task` keeps its state in (`task.sys_global`).
+global:Int
+// Values moved into words (`task.sys_box`): word `k` is slot `k - 1`; freed slots are reused.
+boxes:List[Rv]
+free_boxes:List[Int]
+// Failures of tasks, kept for whoever joins them: the task, the message and the functions it passed through.
+failures:List[(Int,Str,List[Str])]
 }
 pub fn new_interp(funcs:List[sir.Func],cx:tyctx.Cx)->Interp{
-Interp{funcs:funcs,cx:cx,depth:0,max_depth:MAX_DEPTH,fuel:MAX_INT_FUEL,mem:[],kills:Map.new(),memo:Map.new(),pure:true,host:|n,a|err("`{n}` is not available"),frames:[],sched:new_sched(),tasks:|n,a,s,m|(err("`{n}` is not available"),s),me:0}
+Interp{funcs:funcs,cx:cx,depth:0,max_depth:MAX_DEPTH,fuel:MAX_INT_FUEL,mem:[],kills:Map.new(),memo:Map.new(),pure:true,host:|n,a|err("`{n}` is not available"),frames:[],global:0,boxes:[],free_boxes:[],failures:[]}
 }
 /// An interpreter for running a program: effects go to `host`.
 pub fn new_runner(funcs:List[sir.Func],cx:tyctx.Cx,host:|Str,List[Rv]|->Res[Rv,Str])->Interp{
-Interp{funcs:funcs,cx:cx,depth:0,max_depth:MAX_DEPTH,fuel:MAX_INT_FUEL,mem:[],kills:Map.new(),memo:Map.new(),pure:false,host:host,frames:[],sched:new_sched(),tasks:|n,a,s,m|(err("`{n}` is not available yet"),s),me:0}
+Interp{funcs:funcs,cx:cx,depth:0,max_depth:MAX_DEPTH,fuel:MAX_INT_FUEL,mem:[],kills:Map.new(),memo:Map.new(),pure:false,host:host,frames:[],global:0,boxes:[],free_boxes:[],failures:[]}
 }
 const MAX_INT_FUEL=9223372036854775807
 fn pure_blocked(head:Str)->Bool{
@@ -1094,6 +1052,8 @@ ICall(_,_)=>relevant=true
 IBuiltin(_,_)=>relevant=true
 ITupleGet(_,_)=>relevant=true
 IField(_,_)=>relevant=true
+ISetField(_,_,_)=>relevant=true
+IPutField(_,_,_)=>relevant=true
 _=>{}
 }
 if relevant{
@@ -1145,7 +1105,10 @@ self.depth=0
 self.mem=[]
 self.memo=Map.new()
 self.frames=[]
-self.sched=new_sched()
+self.global=0
+self.boxes=[]
+self.free_boxes=[]
+self.failures=[]
 }
 pub fn call(mut self,fid:Int,own args:List[Rv])->Res[Rv,Str]{
 if self.depth>=self.max_depth{
@@ -1156,7 +1119,7 @@ let r=self.run(fid,own args)
 self.depth-=1
 match r{
 err(_)=>{
-if not self.pure{
+if not self.pure and not sir.hidden_in_traces(self.funcs[fid].name){
 self.frames.push(self.funcs[fid].name)
 }
 }
@@ -1223,6 +1186,40 @@ IField(x,i)=>{
 let agg=take_one(mut vals,x,(mask&1)==1)
 field_of(agg,i)?
 }
+// A dying struct (and value) are handed over, so a unique struct is updated in place.
+ISetField(x,i,y)=>{
+let agg=take_one(mut vals,x,(mask&1)==1)
+let val=take_one(mut vals,y,(mask&2)==2)
+set_field(agg,i,val)?
+}
+IPutField(x,i,y)=>{
+let agg=take_one(mut vals,x,(mask&1)==1)
+let val=take_one(mut vals,y,(mask&2)==2)
+set_field(agg,i,val)?
+}
+// `take_field` takes the reference over (the struct gives the field up until `put_field`), so the
+// field is not shared with it, as natively.
+ITakeField(x,i)=>{
+let agg=take_one(mut vals,x,true)
+match agg{
+RAgg(xs)=>{
+var ys=xs
+let field=ys[i]
+ys.set(i,Rv.RUnit)
+vals.set(x,Rv.RAgg(ys))
+field
+}
+other=>{
+vals.set(x,other)
+field_of(other,i)?
+}
+}
+}
+IDrop(x)=>{
+// Its last use: letting go of it keeps what it shared unique.
+vals.set(x,Rv.RUnit)
+Rv.RUnit
+}
 _=>self.simple(f,inst,v,vals)?
 }
 vals.set(v,r)
@@ -1272,6 +1269,76 @@ TReturn(v)=>return ok(vals[v])
 TTrap(m,_)=>return err(m)
 TUnreachable=>return err("entered unreachable code")
 }
+}
+}
+/// What the scheduler of `std.task` (Siqod code) needs from the interpreter: its word, values moved
+/// into words and back, a step of a task that keeps its failure for whoever joins it.
+fn task_op(mut self,name:Str,own a:List[Rv])->Res[Rv,Str]{
+match name{
+"task.sys_global"=>ok(Rv.RInt(self.global))
+"task.sys_set_global"=>{
+self.global=int_arg(a[0])?
+ok(Rv.RUnit)
+}
+"task.sys_box"=>{
+var k=0
+match self.free_boxes.pop(){
+some(free)=>{
+k=free
+self.boxes.set(k,a[0])
+}
+none=>{
+k=self.boxes.len()
+self.boxes.push(a[0])
+}
+}
+ok(Rv.RInt(k+1))
+}
+"task.sys_unbox"=>{
+let k=int_arg(a[0])?
+if k<=0 or k>self.boxes.len(){
+return err("unbox of an empty word")
+}
+let v=self.boxes[k-1]
+self.boxes.set(k-1,Rv.RUnit)
+self.free_boxes.push(k-1)
+ok(v)
+}
+"task.sys_try_step"=>{
+let id=int_arg(a[3])?
+let saved=self.frames
+self.frames=[]
+match self.call_closure(a[0],own[a[1],a[2]]){
+ok(r)=>{
+self.frames=saved
+ok(r)
+}
+err(msg)=>{
+self.failures.push((id,msg,self.frames))
+self.frames=saved
+ok(Rv.RInt(-1))
+}
+}
+}
+"task.sys_rethrow"=>{
+let id=int_arg(a[0])?
+for i in 0..self.failures.len(){
+let fl=self.failures[i]
+if fl.0==id{
+let _gone=self.failures.remove(i)
+self.frames=fl.2
+return err(fl.1)
+}
+}
+err("a task failed")
+}
+"task.sys_fail"=>{
+match a[0]{
+RStr(msg)=>err(msg)
+_=>err("a task failed")
+}
+}
+_=>err("`{name}` is not available")
 }
 }
 pub fn call_closure(mut self,c:Rv,own args:List[Rv])->Res[Rv,Str]{
@@ -1794,17 +1861,8 @@ if pure_blocked(raw_name.split(".")[0]){
 if self.pure{
 return err("`comptime` code must be pure, but it called `{raw_name}`")
 }
-if raw_name.starts_with("task.")or raw_name=="net.sys_yield"{
-let run=self.tasks
-let r=run(if raw_name=="net.sys_yield"{"task.sys_yield"}else{raw_name},given,self.sched,self.me)
-self.sched=r.1
-if not self.sched.pending.is_empty(){
-for f in self.sched.pending{
-self.frames.push(f)
-}
-self.sched.pending=[]
-}
-return r.0
+if raw_name.starts_with("task."){
+return self.task_op(raw_name,own given)
 }
 let hook=self.host
 return hook(raw_name,given)

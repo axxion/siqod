@@ -78,9 +78,13 @@ pub struct Interp<'p> {
     memo: HashMap<i128, i128>,
     /// Memory reached through `Ptr`.
     mem: Memory,
-    /// Tasks (`std.task`), created on first use; `task` is the one running this interpreter.
-    sched: Option<std::sync::Arc<crate::sched::Sched>>,
-    task: usize,
+    /// The word the scheduler of `std.task` keeps its state in (`task.sys_global`).
+    global: i128,
+    /// Values moved into words (`task.sys_box`): word `k` is slot `k - 1`; freed slots are reused.
+    boxes: Vec<Val>,
+    free_boxes: Vec<usize>,
+    /// Failures of tasks, kept for whoever joins them (`task.sys_try_step`, `task.sys_rethrow`).
+    failures: Vec<(i128, Trap)>,
     /// Per function (by address): mutating builtins whose receiver dies there.
     kills: HashMap<usize, Rc<(Vec<u32>, Vec<u32>)>>,
     /// The receiver taken out of its slot for the builtin about to run.
@@ -242,7 +246,7 @@ const MAX_DEPTH: u32 = 10_000;
 
 impl<'p> Interp<'p> {
     pub fn new(prog: &'p Program, cx: &'p TyCtx) -> Self {
-        Interp { prog, cx, depth: 0, max_depth: MAX_DEPTH, fuel: u64::MAX, out: Rc::new(RefCell::new(String::new())), echo: false, rc: None, args: vec![], pure: false, memo: HashMap::new(), mem: Memory::default(), sched: None, task: 0, kills: HashMap::new(), taken: vec![] }
+        Interp { prog, cx, depth: 0, max_depth: MAX_DEPTH, fuel: u64::MAX, out: Rc::new(RefCell::new(String::new())), echo: false, rc: None, args: vec![], pure: false, memo: HashMap::new(), mem: Memory::default(), global: 0, boxes: vec![], free_boxes: vec![], failures: vec![], kills: HashMap::new(), taken: vec![] }
     }
 
     pub fn call(&mut self, fid: FuncId, args: Vec<Val>) -> R<Val> {
@@ -254,7 +258,9 @@ impl<'p> Interp<'p> {
         let r = self.run(f, args);
         self.depth -= 1;
         r.map_err(|mut t| {
-            t.trace.push(f.name.clone());
+            if !crate::sir::hidden_in_traces(&f.name) {
+                t.trace.push(f.name.clone());
+            }
             t
         })
     }
@@ -286,7 +292,7 @@ impl<'p> Interp<'p> {
                 }
                 if let Some(&mask) = kills.0.get(v.0 as usize)
                     && mask != 0
-                    && matches!(inst, Inst::Builtin(..) | Inst::Call(..) | Inst::TupleGet(..) | Inst::Field(..))
+                    && matches!(inst, Inst::Builtin(..) | Inst::Call(..) | Inst::TupleGet(..) | Inst::Field(..) | Inst::SetField(..) | Inst::PutField(..))
                 {
                     for (k, x) in inst.uses().iter().enumerate().take(32) {
                         if mask >> k & 1 == 1 {
@@ -294,9 +300,22 @@ impl<'p> Interp<'p> {
                         }
                     }
                 }
+                // `take_field` takes the reference over (the struct gives the field up until `put_field`),
+                // so the field is not shared with it, as natively.
+                if self.rc.is_none()
+                    && let Inst::TakeField(x, i) = inst
+                    && let Val::Agg(xs) = &mut vals[x.0 as usize]
+                {
+                    let field = std::mem::replace(&mut Rc::make_mut(xs)[*i as usize], Val::Unit);
+                    vals[v.0 as usize] = field;
+                    continue;
+                }
                 let r = self.inst(f, inst, v, &vals)?;
                 if self.rc.is_some() {
                     self.rc_after(f, inst, v, &r, &vals);
+                } else if let Inst::Drop(x) = inst {
+                    // Its last use: letting go of it keeps what it shared unique.
+                    vals[x.0 as usize] = Val::Unit;
                 }
                 vals[v.0 as usize] = r;
             }
@@ -325,10 +344,6 @@ impl<'p> Interp<'p> {
                 Term::Unreachable => return trap("entered unreachable code"),
             }
         }
-    }
-
-    fn scheduler(&mut self) -> std::sync::Arc<crate::sched::Sched> {
-        std::sync::Arc::clone(self.sched.get_or_insert_with(crate::sched::Sched::new))
     }
 
     /// `x.to[T]()`: integers must fit; floats truncate toward zero and must fit.
@@ -479,17 +494,24 @@ impl<'p> Interp<'p> {
                     other => return trap(format!("field access on {other:?}")),
                 }
             }
-            Inst::SetField(v, i, x) | Inst::PutField(v, i, x) => match get(v) {
-                Val::Agg(mut xs) => {
-                    if self.rc.is_some() {
-                        // Fresh identity, so the shadow can model copy-on-write explicitly.
-                        xs = Rc::new(xs.as_ref().clone());
-                    }
-                    Rc::make_mut(&mut xs)[*i as usize] = get(x);
-                    Val::Agg(xs)
+            Inst::SetField(v, i, x) | Inst::PutField(v, i, x) => {
+                // A dying struct (and value) are handed over, so a unique struct is updated in place.
+                let (mut agg, mut val) = (None, None);
+                for (k, t) in self.taken.drain(..) {
+                    if k == 0 { agg = Some(t) } else { val = Some(t) }
                 }
-                other => return trap(format!("field update on {other:?}")),
-            },
+                match agg.unwrap_or_else(|| get(v)) {
+                    Val::Agg(mut xs) => {
+                        if self.rc.is_some() {
+                            // Fresh identity, so the shadow can model copy-on-write explicitly.
+                            xs = Rc::new(xs.as_ref().clone());
+                        }
+                        Rc::make_mut(&mut xs)[*i as usize] = val.unwrap_or_else(|| get(x));
+                        Val::Agg(xs)
+                    }
+                    other => return trap(format!("field update on {other:?}")),
+                }
+            }
             Inst::Variant(_, i, xs) => Val::Variant(*i, Rc::new(xs.iter().map(get).collect())),
             Inst::Tag(v) => match get(v) {
                 Val::Variant(t, _) => Val::Int(t as i128),
@@ -570,6 +592,8 @@ impl<'p> Interp<'p> {
                     sh.adopt(r, true);
                 }
             }
+            // A word holds a reference without counting it: moving it in and out changes nothing.
+            Inst::Builtin(n, _) if n == "task.sys_box" || n == "task.sys_unbox" => {}
             Inst::Builtin(n, args) => {
                 if heap_result {
                     sh.adopt(r, true);
@@ -744,59 +768,52 @@ impl<'p> Interp<'p> {
             }
             "List.with_capacity" => Val::List(Rc::new(Vec::with_capacity(int(&a[0])?.clamp(0, 1 << 20) as usize))),
             n if n.ends_with(".to") => self.convert(&a[0], ret)?,
-            "task.sys_open_scope" => Val::Int(self.scheduler().open_scope() as i128),
-            "task.sys_close_scope" => {
-                let scope = int(&a[0])? as usize;
-                self.scheduler().close_scope(self.task, scope)?;
+            "task.sys_global" => Val::Int(self.global),
+            "task.sys_set_global" => {
+                self.global = int(&a[0])?;
                 Val::Unit
             }
-            "task.sys_spawn" => {
-                let sched = self.scheduler();
-                let scope = int(&a[0])? as usize;
-                // The program outlives every task: scopes wait for theirs.
-                let prog: &'static Program = unsafe { std::mem::transmute::<&Program, &'static Program>(self.prog) };
-                let cx: &'static TyCtx = unsafe { std::mem::transmute::<&TyCtx, &'static TyCtx>(self.cx) };
-                let (f, out, echo, args) = (a[1].clone(), Rc::clone(&self.out), self.echo, self.args.clone());
-                let child = std::sync::Arc::clone(&sched);
-                let body: Box<dyn FnOnce(usize) -> R<Val>> = Box::new(move |id| {
-                    let mut it = Interp::new(prog, cx);
-                    it.out = out;
-                    it.echo = echo;
-                    it.args = args;
-                    it.task = id;
-                    it.sched = Some(child);
-                    it.call_closure(&f, vec![])
-                });
-                Val::Int(sched.spawn(scope, crate::sched::Unsync(body)) as i128)
+            "task.sys_box" => {
+                let v = a.swap_remove(0);
+                let k = match self.free_boxes.pop() {
+                    Some(k) => {
+                        self.boxes[k] = v;
+                        k
+                    }
+                    None => {
+                        self.boxes.push(v);
+                        self.boxes.len() - 1
+                    }
+                };
+                Val::Int(k as i128 + 1)
             }
-            "task.sys_join" => {
-                let id = int(&a[0])? as usize;
-                self.scheduler().join(self.task, id)?
+            "task.sys_unbox" => {
+                let k = int(&a[0])? as usize;
+                if k == 0 || k > self.boxes.len() {
+                    return trap("unbox of an empty word");
+                }
+                self.free_boxes.push(k - 1);
+                std::mem::replace(&mut self.boxes[k - 1], Val::Unit)
             }
-            "task.sys_channel" => Val::Int(self.scheduler().channel() as i128),
-            "task.sys_send" => {
-                self.scheduler().send(int(&a[0])? as usize, a[1].clone())?;
-                Val::Unit
+            "task.sys_try_step" => {
+                let id = int(&a[3])?;
+                let (step, w, turn) = (a[0].clone(), a[1].clone(), a[2].clone());
+                match self.call_closure(&step, vec![w, turn]) {
+                    Ok(r) => r,
+                    Err(t) => {
+                        self.failures.push((id, t));
+                        Val::Int(-1)
+                    }
+                }
             }
-            "task.sys_recv_wait" => Val::Bool(self.scheduler().recv_wait(self.task, int(&a[0])? as usize)?),
-            "task.sys_ready" => Val::Int(self.scheduler().ready(int(&a[0])? as usize) as i128),
-            "task.sys_wait_activity" => {
-                self.scheduler().wait_activity(self.task)?;
-                Val::Unit
+            "task.sys_rethrow" => {
+                let id = int(&a[0])?;
+                return match self.failures.iter().position(|(k, _)| *k == id) {
+                    Some(i) => Err(self.failures.remove(i).1),
+                    None => trap("a task failed"),
+                };
             }
-            "task.sys_take" => self.scheduler().take(int(&a[0])? as usize)?,
-            "task.sys_close" => {
-                self.scheduler().close(int(&a[0])? as usize);
-                Val::Unit
-            }
-            "task.sys_yield" => {
-                self.scheduler().yield_now(self.task)?;
-                Val::Unit
-            }
-            "net.sys_yield" => {
-                self.scheduler().yield_now(self.task)?;
-                Val::Unit
-            }
+            "task.sys_fail" => return trap(text(&a[0])?.to_string()),
             "net.sys_connect" => Val::Int(crate::netio::connect(int(&a[0])?)),
             "net.sys_listen" => Val::Int(crate::netio::listen(int(&a[0])?)),
             "net.sys_accept" => Val::Int(crate::netio::accept(int(&a[0])?)),

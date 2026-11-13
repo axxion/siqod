@@ -333,7 +333,9 @@ fn tasks_natively() {
 #[test]
 fn task_failures_natively() {
     let (code, _, err) = run("tasks_deadlock", "use std.task\npub fn main() !async {\n    let ch: task.Channel[Int] = task.channel()\n    let _x = ch.recv()\n}\n");
-    assert_eq!((code, err.trim()), (101, "error: deadlock: every task is waiting"));
+    // Tasks run on the program's stack, so the trace names where `main` waits (`recv` is inlined).
+    assert_eq!((code, err.trim()), (101, "error: deadlock: every task is waiting
+  in main"));
     let (code, _, err) = run("tasks_failure", "use std.io\nuse std.task\npub fn main() !io !async {\n    let r = task.scope(|s| {\n        let h = s.spawn(|| {\n            let xs: List[Int] = []\n            xs[3]\n        })\n        h.join()\n    })\n    io.print(\"{r}\")\n}\n");
     assert_eq!(code, 101, "{err}");
 }

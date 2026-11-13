@@ -116,7 +116,7 @@ fn wanted(module: &Module, text: &str) -> Vec<&'static str> {
 }
 
 /// Library modules written on top of other library modules.
-const DEPS: &[(&str, &[&str])] = &[("http", &["net", "url"]), ("date", &["time"]), ("log", &["io", "env", "time", "date"])];
+const DEPS: &[(&str, &[&str])] = &[("http", &["net", "url"]), ("net", &["task"]), ("date", &["time"]), ("log", &["io", "env", "time", "date"])];
 
 /// Append the standard modules `module` needs. The returned source file holds
 /// the user text followed by the library text, so spans never collide; every

@@ -192,3 +192,28 @@ The Rust column of `scaled/fib.rs` is 0.21 s, so the plain `fib` row no longer s
 | sort | 0.058 | 0.051 | 0.065 | 0.9x | 0.8x |
 
 `fib` is cached by `memo` and not listed. `set` and `scan` run for a few milliseconds of Rust time, so their ratios move by a factor of two between runs; Rust vectorises `scan` (P.12b). Instruction and cycle counts (`/usr/bin/time -l`) show where the time went: `fibcalls` took 2 700 M cycles for 7 298 M instructions (a serial chain of x28 updates, about eight per call) and takes 1 280 M for 6 635 M; `push` touched 433 MB of pages (26 440 reclaims, the copies of every doubling) and touches 167 MB, as Rust does; `loops` went from 31 to 21 instructions per iteration (Rust 8). What remains is in the code generator rather than in the translation: `mapbuild` keeps values in frame slots because only the five x86-64 callee-saved registers exist for it, `push` and `set` keep a list's length in memory, and a loop's test sits at its top.
+### 4.1: tasks as state machines
+
+`bench/tasks/ring.sq` on Windows (x86-64): `pingpong R` bounces a number between two tasks over two channels (two switches per round trip); `ring N R` starts N tasks in a chain of channels, each passing a number on, and sends R numbers through it (N x R hops; a hop is a receive, a send and a switch). Before: tasks on fibers (`tasks.rs`, 1 MiB stacks, at most 1024 tasks, wakes scanning every task); after: frames and the Siqod scheduler of `std.task`. Memory is the process's peak working set and peak commit (from `GetProcessMemoryInfo`) with every task waiting in `recv`.
+
+| measure | fibers | state machines |
+|---|---|---|
+| ping-pong, per switch | 57 ns | 236 ns |
+| ring of 100 tasks, per hop | 202 ns | 200 ns |
+| ring of 1 000 tasks, per hop | 1 556 ns | 201 ns |
+| ring of 100 000 tasks, per hop | (1 024 tasks at most) | 312 ns |
+| 1 000 waiting tasks: peak working set / commit | 9.2 MB / 1 043 MB | 4.4 MB / 1.6 MB |
+| 100 000 waiting tasks: peak working set / commit | | 60.5 MB / 62.2 MB |
+| memory per task | about 6 KB touched, 1 MB committed | about 0.6 KB |
+
+A switch costs four times the fiber switch: every suspension rebuilds the frame of each level of the waiting task (a new enum variant, and for a closure level a closure and a `Next`), and the scheduler's state goes in and out of its word around each operation (4.1e). Waking is no longer a scan of every task, so the cost per hop does not grow with the number of tasks; a task costs its frames and its entries in the scheduler's lists instead of a stack.
+
+Interpreters (`siq run`, `selfhost run`; the same programs, smaller): before, every task was a thread holding a baton (Rust) or a native task (Siqod) and every switch woke every thread.
+
+| measure | Rust interpreter before | after | Siqod interpreter after |
+|---|---|---|---|
+| ping-pong, per switch | 9.1 us | 28.9 us | 49.5 us |
+| ring of 200 tasks, per hop | 988 us | 32 us | 54 us |
+| ring of 3 000 tasks, per hop | not run (every switch wakes 3 000 threads) | 32 us | 54 us |
+
+The interpreters now run the scheduler as SIR, so a switch interprets a few hundred instructions where a thread handoff used to be one condition variable; the cost no longer grows with the number of tasks. Two interpreter changes made that so: a `drop` lets go of the value's slot (a frame's fields stay unique once it is dropped), and `take_field`, `set_field` and `put_field` take a dying struct over as calls already did, instead of leaving a copy that kept its lists shared (every update of a scheduler list copied it).

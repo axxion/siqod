@@ -13,12 +13,13 @@ on every source file of the repository, and on broken copies of them, the two mu
 | `src/typeck.sq`, `src/exhaust.sq`, `src/consteval.sq` | Done: type inference with exhaustiveness and contracts, same output as `siq typeck`. |
 | `src/effects.sq`, `src/ownership.sq` | Done: same findings as `siq effects` and `siq ownership`. |
 | `src/sir.sq`, `src/lower.sq`, `src/rc.sq` | Done: same SIR as `siq sir --lowered --rc`. |
+| `src/coro.sq` | Done: functions that wait as stackless state machines, after reference counting, as `compiler/src/coro.rs` (`sir FILE STD async` prints the analysis as `siq sir --async`; `sir FILE STD rc comptime` the program after it). |
 | `src/opt.sq` | Done: the SIR optimizer (constant folding, trivial block parameters, branch and CFG simplification, dead code, inlining, scalar replacement of structs, tuples and enums, loop-invariant code motion and bounds-check removal in counted loops), the same program as `compiler/src/opt.rs` leaves, between `comptime` and reference counting; `build --no-opt`, `--opt=LIST`, dump commands `opt`/`noopt`/`opt=LIST`. |
 | `src/x64.sq` | Done: the machine-code assembler, tested against the byte sequences of the Rust one. |
 | `src/codegen.sq` | Done for Linux: the same machine code as `siq code`, byte for byte, with and without the runtime (heap values, closures, library operations, foreign calls). |
 | `src/runtime.sq` | Done for Linux: the allocator, entry point and shared helpers, byte for byte as `runtime.rs`. |
-| `src/sys.sq`, `src/tasks.sq` | Done for Linux: files, environment, clocks, tasks and channels, byte for byte as `sys.rs` and `tasks.rs`. |
-| `src/runtime.sq`, `src/sys.sq`, `src/tasks.sq` (Windows parts) | Done: the Windows entry point, allocator on `VirtualAlloc`, `kernel32` system calls and fibers, plus `call_win64` in `codegen.sq`. |
+| `src/sys.sq` | Done for Linux: files, environment and clocks, byte for byte as `sys.rs`. Tasks need nothing of the system: their scheduler is `std.task` itself. |
+| `src/runtime.sq`, `src/sys.sq` (Windows parts) | Done: the Windows entry point, allocator on `VirtualAlloc` and `kernel32` system calls, plus `call_win64` in `codegen.sq`. |
 | `src/netsys.sq` | Done: `std.net` natively (Linux system calls, Windows ws2_32, macOS libSystem), byte for byte as `net.rs`; `host.sq` passes the operations of interpreted programs to it. |
 | `src/elf.sq`, `src/pe.sq`, `src/bytes.sq` | Done: the ELF (static and dynamic) and PE writers; the executable of a program is byte for byte the Rust compiler's. |
 | `src/a64.sq`, `src/x64.sq` (AArch64 part), `src/macho.sq`, `src/runtime.sq` (macOS part) | Done: macOS on Apple Silicon. The AArch64 instruction words, the translation of the assembler's x86-64 instructions into them, the macOS entry point, crash handler and system-call shim over libSystem, and the signed Mach-O writer, as `a64.rs`, `x64.rs`, `runtime.rs` and `macho.rs`; byte for byte the Rust compiler's executables. |
@@ -26,10 +27,9 @@ on every source file of the repository, and on broken copies of them, the two mu
 | `src/interp.sq`, `src/wide.sq`, `src/ctfe.sq` | Done: `comptime`. An SIR interpreter (same traps, fuel and recursion limit as `interp.rs`, 128-bit exact integer checks, the pure library operations) and the pass that puts the values in place of the calls, as `comptime.rs`; it runs between lowering and reference counting. |
 | `src/diag.sq`, `src/check.sq` | Done: diagnostics as `diag.rs` and `source.rs` have them (code, severity, message, span, fixes, notes) and the three renderers (human, `--json`, `--brief`); `selfhost check`. Every pass reports with the messages, notes, fixes and spelling suggestions of its Rust counterpart: lexer, parser, resolver, type collection, type checking (exhaustiveness witnesses, contracts, `?` rules, traits and methods), effects, ownership, `comptime`, package modules (`E0201`, `E0205`, `E0212`). |
 | `src/build.sq` | Done: `selfhost build`, a usable compiler. |
-| `src/runner.sq`, `src/host.sq`, `src/interp.sq` | Done: `selfhost run`, the SIR interpreter as a program runner (effects through the host closure, traps with a trace, status 101). Tasks run through `sched.sq`. |
+| `src/runner.sq`, `src/host.sq`, `src/interp.sq` | Done: `selfhost run`, the SIR interpreter as a program runner (effects through the host closure, traps with a trace, status 101). Tasks are state machines the scheduler of `std.task` runs; the interpreter only keeps the scheduler's word, boxed values and the failures of tasks. |
 | `src/tester.sq`, `src/props.sq` | Done: `selfhost test`, the `test` and `prop` runners (generation and shrinking as `prop.rs`). |
 | `src/tools.sq`, `src/toolcli.sq`, `src/explain.sq`, `src/codes.sq`, `src/scaffold.sq` | Done: `fix`, `ctx`, `api`, `query`, `explain`, `new`. |
-| `src/sched.sq` | Done: `std.task` in the interpreter (native tasks passing the turn and the scheduler state on). |
 | `src/lsp.sq` | Done: `selfhost lsp`, the language server (the editor queries are in `tools.sq`). |
 | `src/manifest.sq`, `src/lockfile.sq`, `src/sha256.sq`, `src/release.sq` | Done: the manifest reader, dependency resolution, `siq.lock` (SHA-256), `lock`, `semver`; dependency capabilities (`E0214`) and import cycles (`E0213`) are reported by `package.sq`. |
 
@@ -65,4 +65,4 @@ stage2.exe build . --std ../compiler/std -o stage3.exe                 # stage 3
 
 Stage 1, 2 and 3 are the same bytes (about 7 seconds per pass); `--target linux` and `--target macos` give the Linux and macOS executables, equal to `siq build --target linux` and `--target macos`. On an Apple Silicon Mac (M1) the macOS build of the compiler compiles itself in 7 seconds, stage 1 = stage 2 = stage 3. `compiler/tests/selfhost.rs` checks this, and that the executable of every test program is the Rust compiler's, byte for byte.
 
-`selfhost sir FILE STD [rc] [comptime]` prints the lowered program (with reference counting, after `comptime` evaluation), `selfhost code FILE STD [rt]` its machine code. Run the other commands from this directory: `siq run -- lex FILE` or `siq run -- parse FILE`. `compiler/tests/selfhost.rs` compares both parts with the Rust ones on every source file of the repository and on broken copies.
+`selfhost sir FILE STD [rc] [comptime]` prints the lowered program (with reference counting, after `comptime` evaluation; with both, functions that wait are state machines), `selfhost sir FILE STD async` which functions suspend, `selfhost code FILE STD [rt]` its machine code. Run the other commands from this directory: `siq run -- lex FILE` or `siq run -- parse FILE`. `compiler/tests/selfhost.rs` compares both parts with the Rust ones on every source file of the repository and on broken copies.
