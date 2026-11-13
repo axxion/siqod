@@ -201,7 +201,7 @@ impl Area for Shape {
 - Static dispatch by default; `dyn Area` for dynamic dispatch.
 - Orphan rule: `impl T for X` lives in the module of `T` or of `X`, so two packages can never conflict.
 - The standard traits are ordinary Siqod source in the prelude: `Eq`, `Ord` (`cmp -> Order`), `Hash`, `Show`, `Clone`, `Default`, `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `Index[K, V]`, `From[T]`, `Iter[T]`, `Send`, `Json`.
-- Derivable: `Eq, Ord, Hash, Show, Clone, Default, Json`. Deriving requires every field to implement the trait.
+- Derivable: `Eq, Ord, Hash, Show, Clone, Default, Json`. Deriving requires every field to implement the trait. `Send` (a value a task may return or send on a channel) needs nothing: every type but pointers and references has it.
 - A missing trait method is reported with a stub carrying the exact signature.
 - A method taking `mut self` needs a mutable receiver (`var` or a `mut` parameter).
 - Associated functions are called on the type: `Point.new(1, 2)`, `T.default()`.
@@ -313,7 +313,7 @@ A function's signature states everything it can do. Effects double as capabiliti
 
 - **Structured.** Every task starts inside a scope; the scope does not end before its tasks do. No leaked tasks.
   ```siqod
-  fn fetch_all(urls: List[Str]) -> List[Res[Bytes, http.Err]] !net !async {
+  fn fetch_all(urls: List[Str]) -> List[Res[http.Response, http.Err]] !net !async {
       task.scope(|s| {
           let handles = urls.map(|u| s.spawn(|| http.get(u)))
           handles.map(|h| h.join())
@@ -346,7 +346,7 @@ edition = "2027"
 allow = ["fs", "net", "async"]
 
 [deps]
-http = "1.2"
+httpx = "1.2"
 postgres = { version = "0.9", caps = ["net"] }
 ```
 - **Capabilities.** A dependency using an effect it was not granted fails the build (E0214). Supply-chain attacks need a capability they do not get. A dependency is `name = { path = "../name", caps = [..] }`; its modules are `use name.x` and `use name` (its `src/lib.sq`). A package cannot grant a dependency more than it holds itself.
@@ -391,7 +391,7 @@ fn fields_text[T: Show](x: T) -> Str {
 
 ## 11. Platforms and low-level access
 
-The standard library is Siqod source shipped inside `siq`. `core` (methods of `List`, `Str`, `Opt`, `Res`; `Map`, `Set`) is always present; other modules join through `use std.<module>`. Operations that need the machine are declared `@intrinsic` and implemented by the compiler; everything else (`Opt.unwrap`, `math.gcd`, ...) is ordinary Siqod, checked and compiled like user code. Library items are named by their module everywhere, including inside it: `fs.Err`, `fs.Err.NotFound(path)`. Operating-system access goes through a small private system interface per module (`fs.sys_read`, ...), implemented by the compiler for each target; error mapping and everything else stay in Siqod.
+The standard library is Siqod source shipped inside `siq`. `core` (methods of `List`, `Str`, `Opt`, `Res`; `Map`, `Set`) is always present; other modules join through `use std.<module>`. Operations that need the machine are declared `@intrinsic` and implemented by the compiler; everything else (`Opt.unwrap`, `math.gcd`, ...) is ordinary Siqod, checked and compiled like user code. Library items are named by their module everywhere, including inside it: `fs.Err`, `fs.Err.NotFound(path)`. Operating-system access goes through a small private system interface per module (`fs.sys_read`, ...), implemented by the compiler for each target; error mapping and everything else stay in Siqod. A library module may build on others (`std.http` on `std.net` and `std.url`): the linker adds them after it. `std.net`'s interface (`net.sys_connect`, ...) is public so that the Siqod interpreter's host can call it.
 
 | Library layer | Contents | Requires |
 |---|---|---|

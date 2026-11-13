@@ -502,7 +502,7 @@ pub fn template(name: &str) -> Vec<(&'static str, String)> {
 mod tests {
     use super::*;
 
-    const FULL: &str = "# a package\n[package]\nname = \"webshop\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[caps]\nallow = [\"fs\", \"net\", \"async\"]\n\n[deps]\nhttp = \"1.2\"\npostgres = { version = \"0.9\", caps = [\"net\"] }\nlocal = { path = \"../local\" } # next door\n";
+    const FULL: &str = "# a package\n[package]\nname = \"webshop\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[caps]\nallow = [\"fs\", \"net\", \"async\"]\n\n[deps]\nhttpx = \"1.2\"\npostgres = { version = \"0.9\", caps = [\"net\"] }\nlocal = { path = \"../local\" } # next door\n";
 
     #[test]
     fn reads_the_design_example() {
@@ -510,7 +510,7 @@ mod tests {
         assert_eq!((m.name.as_str(), m.version.as_str(), m.edition.as_str()), ("webshop", "0.1.0", "2027"));
         assert_eq!(m.allow, ["fs", "net", "async"]);
         assert_eq!(m.deps.len(), 3);
-        assert_eq!(m.deps[0], Dep { name: "http".into(), version: Some("1.2".into()), path: None, caps: vec![] });
+        assert_eq!(m.deps[0], Dep { name: "httpx".into(), version: Some("1.2".into()), path: None, caps: vec![] });
         assert_eq!(m.deps[1].caps, ["net"]);
         assert_eq!(m.deps[2].path.as_deref(), Some("../local"));
     }

@@ -30,7 +30,7 @@ fn programs() -> Vec<PathBuf> {
     for dir in ["../examples", "tests/opt", "tests/opt_traps", "tests/heap", "tests/lib", "tests/comptime"] {
         sources(&root().join(dir), &mut files);
     }
-    files.retain(|p| !p.ends_with("errors.sq") && !p.ends_with("concurrency.sq"));
+    files.retain(|p| !p.ends_with("errors.sq") && !p.ends_with("concurrency.sq") && !p.ends_with("http_server.sq"));
     files
 }
 

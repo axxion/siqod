@@ -500,7 +500,7 @@ fn effect_checking_in_siqod_matches_the_checker_in_rust() {
     let mut rng = Rng(0xEFFE_C700_1357_9BDF);
     let mut compared = 0;
     // Mistakes the Rust unit tests also cover.
-    let a = "use std.net\npub fn a() !net !panic {\n    net.connect()\n    todo()\n}\n";
+    let a = "use std.net\npub fn a() !net !panic {\n    let _ = net.resolve(\"x\")\n    todo()\n}\n";
     let snippets = [
         "pub fn a() !panic {\n    todo()\n}\npub fn b() {\n    a()\n}\n".to_string(),
         format!("{a}pub fn b() !io !panic {{\n    a()\n}}\n"),

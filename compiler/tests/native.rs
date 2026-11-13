@@ -474,3 +474,26 @@ fn float_lists_push_set_insert_and_map_values() {
     let out = same("float-lists", include_str!("lib/float_lists.sq"));
     assert_eq!(out, "4.0 9.5 0.25 4 16.25 0.25 9.5 3.5\n");
 }
+
+/// `std.net`: an echo server task and its client over the loopback interface (a half-closed
+/// connection, a text split across reads, 40 000 bytes), and addresses that need no resolver.
+#[test]
+fn tcp_over_the_loopback_interface() {
+    let out = same("net-echo", include_str!("lib/net_echo.sq"));
+    assert_eq!(out, "true\necho:hello\necho:wörld\n40005\n3\n127.0.0.1\n10.1.2.3\n");
+}
+
+/// `std.http` and `std.url`: a server task answering four requests, a chunked response from a raw
+/// server, URL parsing and encoding.
+#[test]
+fn http_client_and_server_over_the_loopback_interface() {
+    let out = same("http-loopback", include_str!("lib/http_loopback.sq"));
+    assert_eq!(out, include_str!("lib/http_loopback.out").replace("\r\n", "\n"));
+}
+
+/// The pure library modules: base64, hash, csv, date, regex and cli.
+#[test]
+fn text_format_libraries() {
+    let out = same("std-formats", include_str!("lib/std_formats.sq"));
+    assert_eq!(out, include_str!("lib/std_formats.out").replace("\r\n", "\n"));
+}

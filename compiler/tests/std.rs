@@ -898,3 +898,17 @@ fn map_index_misuse() {
     assert_eq!(codes("fn f(m: Map[Int, Int]) {\n    m[1] = 2\n}\n"), vec!["E0408"]);
     assert_eq!(codes("fn f() {\n    var m: Map[Int, Opt[Int]] = Map.new()\n    m[1] += some(1)\n}\n"), vec!["E0401"]);
 }
+
+#[test]
+fn network_effects_are_checked() {
+    assert_eq!(codes("use std.net\npub fn f() -> Bool {\n    net.connect(\"localhost\", 80).is_ok()\n}\n"), vec!["E0440"]);
+    // `std.http` brings `std.net` and `std.url` along; the pure modules need no effects.
+    assert!(codes("use std.http\nuse std.net\npub fn f() -> Int !net {\n    match http.get(\"http://localhost/\") {\n        ok(r) => r.status\n        err(http.Err.Net(net.Err.Refused)) => -1\n        err(_) => 0\n    }\n}\n").is_empty());
+    assert!(codes("use std.regex\nuse std.base64\nuse std.date\npub fn f() -> Bool {\n    regex.compile(\"a+\").is_ok() and base64.encode(\"x\") == \"eA==\" and date.from_unix(0).year == 1970\n}\n").is_empty());
+}
+
+#[test]
+fn libraries_on_the_interpreter() {
+    let out = interp("use std.hash\nuse std.csv\nuse std.log\npub fn main() !io !panic {\n    print(hash.sha256(\"abc\"))\n    print(csv.write(csv.parse(\"a,\\\"b,c\\\"\").unwrap()))\n    log.debug(\"hidden unless LOG=debug\")\n}\n").unwrap();
+    assert_eq!(out, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\na,\"b,c\"\n\n");
+}

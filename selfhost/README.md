@@ -19,6 +19,7 @@ on every source file of the repository, and on broken copies of them, the two mu
 | `src/runtime.sq` | Done for Linux: the allocator, entry point and shared helpers, byte for byte as `runtime.rs`. |
 | `src/sys.sq`, `src/tasks.sq` | Done for Linux: files, environment, clocks, tasks and channels, byte for byte as `sys.rs` and `tasks.rs`. |
 | `src/runtime.sq`, `src/sys.sq`, `src/tasks.sq` (Windows parts) | Done: the Windows entry point, allocator on `VirtualAlloc`, `kernel32` system calls and fibers, plus `call_win64` in `codegen.sq`. |
+| `src/netsys.sq` | Done: `std.net` natively (Linux system calls, Windows ws2_32), byte for byte as `net.rs`; `host.sq` passes the operations of interpreted programs to it. |
 | `src/elf.sq`, `src/pe.sq`, `src/bytes.sq` | Done: the ELF (static and dynamic) and PE writers; the executable of a program is byte for byte the Rust compiler's. |
 | `src/a64.sq`, `src/x64.sq` (AArch64 part), `src/macho.sq`, `src/runtime.sq` (macOS part) | Done: macOS on Apple Silicon. The AArch64 instruction words, the translation of the assembler's x86-64 instructions into them, the macOS entry point, crash handler and system-call shim over libSystem, and the signed Mach-O writer, as `a64.rs`, `x64.rs`, `runtime.rs` and `macho.rs`; byte for byte the Rust compiler's executables. |
 | `src/qualify.sq`, `src/package.sq`, `src/front.sq` | Done: packages (`siq.toml`, `use pkg.x` modules, dependencies by `path`, qualified names), same lowered program as Rust. |

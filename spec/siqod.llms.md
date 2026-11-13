@@ -298,6 +298,10 @@ Mutating methods (`push`, `sort`, `insert`, ...) need a `var`.
 | `std.json` | `parse(text) -> Res[json.Value, json.Err]`, `print(v) -> Str`; `encode(x) -> Str`, `decode[T](text) -> Res[T, json.Err]` for types with `@derive(Json)`, numbers, `Bool`, `Str`, lists, `Opt`; `json.Value` is `Null`, `Boolean(b)`, `Number(x)`, `Text(s)`, `Items(xs)`, `Fields(members)` with `get(key)`, `at(i)`, `as_int()`, `as_float()`, `as_text()`, `as_bool()`; `json.Err` is `Syntax(offset, expected)` or `Shape(path, expected)` |
 | `std.task` | `task.scope(\|s\| ...)` runs a body and waits for its tasks; `s.spawn(\|\| ...) -> task.Handle[T]`, `h.join() -> T`; `task.channel() -> task.Channel[T]` with `send(x)`, `recv() -> Opt[T]` (`none` once closed and empty), `close()`; `task.yield_now()`; `task.select(channels) -> Opt[(Int, T)]` (first ready channel of one type; `none` when all are closed and empty); `task.par_map(xs, f)` runs `f` on every element in its own task, keeping order. Waiting needs `!async` |
 | `std.math` | `PI`, `E`, `clamp`, `abs_float`, `sqrt` (`min`, `max`, `abs`, `gcd`, `pow` are always in scope) |
+| `std.net` | `connect(host, port)`, `listen(host, port)` (port 0: any) -> `Res[_, net.Err]`; `c.read()` (`""` at the end), `read_all()`, `write(s)`, `close()`; `l.accept()`, `l.port()` (`!net`) |
+| `std.http` | `get(url)`, `post(url, body)`, `send(method, url, headers, body)` -> `Res[http.Response, _]` (`status`, `body`, `header(name)`); `s=http.listen(host, port)?`, `s.serve(\|req\| http.reply(200, text))`; `req.method`, `path`, `query`, `body` |
+
+Also `std.url` (`parse`, `query`), `base64`, `hash` (`sha256`), `csv` (`parse`, `write`), `regex` (`compile`, then `find`, `replace`), `date` (`parse`, `from_unix`, `iso()`), `cli` (`parse(spec, args())`), `log` (`info`); `siq api std.regex` lists one.
 
 ## Low level
 
