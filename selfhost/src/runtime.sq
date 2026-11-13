@@ -1,5 +1,6 @@
 // The runtime of generated programs, as `compiler/src/runtime.rs`: the entry point, output, traps
-// and the allocator (Linux flavour), and the helpers shared by all targets. Every routine is emitted
+// and the allocator (Linux flavour, which macOS runs translated to AArch64 behind a shim over libSystem), and the
+// helpers shared by all targets. Every routine is emitted
 // into the same assembler as the program, so the code is byte-identical to the Rust compiler's.
 use pkg.x64
 const RAX=0
@@ -34,7 +35,9 @@ const D_CHUNK_PTR=112
 const D_CHUNK_END=120
 pub const D_START=128
 const D_HEAP_BYTES=136
-pub const DATA_SIZE=144
+// macOS: the directory stream `getdents64` reads.
+const D_DIR=144
+pub const DATA_SIZE=152
 pub struct RuntimeOptions{
 pub check_leaks:Bool
 }
@@ -1057,6 +1060,11 @@ a.mov_ri(RDI,0)
 a.mov_ri(RAX,SYS_EXIT_GROUP)
 a.syscall()
 a.int3()
+emit_linux_routines(mut a,rt,newline,prefix,oom)
+entry
+}
+// `print`, `trap`, `alloc` and `free` over Linux system calls.
+fn emit_linux_routines(mut a:x64.Asm,rt:Runtime,newline:Int,prefix:Int,oom:Int){
 // print(rdi: Str)
 a.align(16,0xCC)
 a.bind(rt.print)
@@ -1176,7 +1184,305 @@ a.mov_ri(RAX,SYS_MUNMAP)
 a.syscall()
 bump_live(mut a,-1)
 a.ret()
+}
+// ------------------------------------------------------------ macOS
+// Functions of libSystem the macOS runtime calls. Index = relocation symbol.
+pub fn macos_imports()->List[Str]{
+["read","write","open","close","fstat","mmap","munmap","access","mkdir","rmdir","unlink","nanosleep","clock_gettime","_exit","dup","fdopendir","readdir","closedir","__error","sigaltstack","sigaction"]
+}
+fn mac(name:Str)->x64.Mem{
+let names=macos_imports()
+var at=-1
+for k in 0..names.len(){
+if names[k]==name{
+at=k
+}
+}
+x64.Mem.MSym(at)
+}
+// Size of the signal stack the crash handler runs on.
+const ALT_STACK=65536
+// Emit the macOS (AArch64) entry point and runtime routines; returns the entry label.
+//
+// macOS has no stable system call interface: programs call libSystem. The runtime is the Linux one,
+// whose `syscall` instruction becomes a call of a shim that performs the Linux system call through
+// libSystem, translating flags, structures and errors (`-errno` results). The entry point and the
+// crash handler are called by C code.
+pub fn emit_macos(mut a:x64.Asm,main:Int,rt:Runtime,mut strings:Strings,opts:RuntimeOptions)->Int{
+let newline=str_label(mut a,mut strings,"\n")
+let prefix=str_label(mut a,mut strings,"error: ")
+let leaked=str_label(mut a,mut strings,"memory leaked: objects are still alive at exit")
+let oom=str_label(mut a,mut strings,"out of memory")
+let overflow=str_label(mut a,mut strings,"stack overflow: recursion too deep")
+let fault=str_label(mut a,mut strings,"invalid memory access")
+let handler=a.new_label()
+// Entry: main(argc, argv, envp) from dyld; argc sits before argv as on the Linux initial stack.
+a.align(16,0xCC)
+let entry=a.new_label()
+a.bind(entry)
+a.c_entry()
+a.lea(RAX,x64.mem_base(RSI,-8))
+a.store(B64,x64.mem_data(D_START),RAX)
+a.alu_ri(x64.ALU_AND,B64,RSP,-16)
+// A crash (a stack that ran out, a wild pointer) ends in an error message and exit code 101, like
+// any other trap: SIGSEGV and SIGBUS run `handler` on a stack of its own.
+let no_stack=a.new_label()
+a.alu_ri(x64.ALU_SUB,B64,RSP,48)
+a.mov_ri(RSI,ALT_STACK)
+linux_mmap(mut a,no_stack)
+a.store(B64,x64.mem_base(RSP,0),RAX)
+a.mov_ri(RAX,ALT_STACK)
+a.store(B64,x64.mem_base(RSP,8),RAX)
+a.store_imm(B64,x64.mem_base(RSP,16),0)
+a.mov_rr(B64,RDI,RSP)
+a.mov_ri(RSI,0)
+a.call_m(mac("sigaltstack"))
+// struct sigaction { handler, mask: u32, flags: i32 = SA_ONSTACK | SA_SIGINFO }
+a.lea(RAX,x64.Mem.MLabel(handler))
+a.store(B64,x64.mem_base(RSP,24),RAX)
+a.store_imm(B32,x64.mem_base(RSP,32),0)
+a.store_imm(B32,x64.mem_base(RSP,36),0x41)
+for signal in[11,10]{
+a.mov_ri(RDI,signal)
+a.lea(RSI,x64.mem_base(RSP,24))
+a.mov_ri(RDX,0)
+a.call_m(mac("sigaction"))
+}
+a.alu_ri(x64.ALU_ADD,B64,RSP,48)
+a.call(main)
+if opts.check_leaks{
+let okl=a.new_label()
+a.load(B64,RAX,x64.mem_data(D_LIVE))
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_E,okl)
+a.lea(RDI,x64.Mem.MLabel(leaked))
+a.mov_ri(RSI,LEAK_EXIT)
+a.call(rt.trap_code)
+a.bind(okl)
+}
+a.mov_ri(RDI,0)
+a.mov_ri(RAX,SYS_EXIT_GROUP)
+a.syscall()
+a.int3()
+a.bind(no_stack)
+a.lea(RDI,x64.Mem.MLabel(oom))
+a.call(rt.trap)
+// handler(rdi: signal, rsi: siginfo, rdx: ucontext): a fault within 64 KiB of the faulting code's
+// stack pointer (x28 in the saved registers) is a stack overflow.
+a.align(16,0xCC)
+a.bind(handler)
+a.c_entry()
+let other=a.new_label()
+a.load(B64,RAX,x64.mem_base(RDX,48))
+a.load(B64,RAX,x64.mem_base(RAX,16+8*28))
+a.alu_rm(x64.ALU_SUB,B64,RAX,x64.mem_base(RSI,24))
+a.alu_ri(x64.ALU_ADD,B64,RAX,1<<16)
+a.alu_ri(x64.ALU_CMP,B64,RAX,2<<16)
+a.jcc(x64.CC_AE,other)
+a.lea(RDI,x64.Mem.MLabel(overflow))
+a.call(rt.trap)
+a.bind(other)
+a.lea(RDI,x64.Mem.MLabel(fault))
+a.call(rt.trap)
+emit_shim(mut a)
+emit_linux_routines(mut a,rt,newline,prefix,oom)
 entry
+}
+// Linux flags of `open` and their macOS values.
+fn open_flags()->List[(Int,Int)]{
+[(0x40,0x200),(0x200,0x400),(0x400,0x8),(0x10000,0x100000),(0x80000,0x1000000)]
+}
+// The shim: the Linux system call in rax (arguments rdi, rsi, rdx, r10, r8, r9) through libSystem.
+// Like `syscall`, it keeps every register but rax, rcx and r11.
+fn emit_shim(mut a:x64.Asm){
+a.align(16,0xCC)
+let shim=a.shim
+a.bind(shim)
+let saved=[RDI,RSI,RDX,R8,R9,R10]
+a.push(RBP)
+a.mov_rr(B64,RBP,RSP)
+for r in saved{
+a.push(r)
+}
+a.alu_ri(x64.ALU_AND,B64,RSP,-16)
+a.alu_ri(x64.ALU_SUB,B64,RSP,16)
+let int=a.new_label()
+let long=a.new_label()
+let out=a.new_label()
+// Calls that return the result of the C function: (Linux number, function, int result).
+let direct=[(0,"read",false),(1,"write",false),(3,"close",true),(21,"access",true),(83,"mkdir",true),(84,"rmdir",true),(35,"nanosleep",true)]
+var cases:List[(Int,Int)]=[]
+for n in[2,5,9,11,87,217,228,231]{
+cases.push((n,a.new_label()))
+}
+var direct_labels:List[Int]=[]
+for _d in direct{
+direct_labels.push(a.new_label())
+}
+for k in 0..direct.len(){
+a.alu_ri(x64.ALU_CMP,B64,RAX,direct[k].0)
+a.jcc(x64.CC_E,direct_labels[k])
+}
+for c in cases{
+a.alu_ri(x64.ALU_CMP,B64,RAX,c.0)
+a.jcc(x64.CC_E,c.1)
+}
+a.ud2()
+for k in 0..direct.len(){
+a.bind(direct_labels[k])
+a.call_m(mac(direct[k].1))
+a.jmp(if direct[k].2{int}else{long})
+}
+// open: flags translated, the mode passed on the stack as a variadic argument.
+a.bind(cases[0].1)
+a.mov_rr(B64,R11,RSI)
+a.alu_ri(x64.ALU_AND,B64,RSI,3)
+for f in open_flags(){
+let skip=a.new_label()
+a.mov_rr(B64,RAX,R11)
+a.alu_ri(x64.ALU_AND,B64,RAX,f.0)
+a.jcc(x64.CC_E,skip)
+a.alu_ri(x64.ALU_OR,B64,RSI,f.1)
+a.bind(skip)
+}
+a.store(B64,x64.mem_base(RSP,0),RDX)
+a.call_m(mac("open"))
+a.jmp(int)
+// fstat: the size moves to where Linux keeps it.
+a.bind(cases[1].1)
+a.call_m(mac("fstat"))
+a.movsx_rr(B32,RAX,RAX)
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_NE,long)
+a.load(B64,RSI,x64.mem_base(RBP,-16))
+a.load(B64,RCX,x64.mem_base(RSI,96))
+a.store(B64,x64.mem_base(RSI,48),RCX)
+a.jmp(out)
+// mmap (always private and anonymous), counted against the heap limit.
+a.bind(cases[2].1)
+let fits=a.new_label()
+a.load(B64,RAX,x64.mem_data(D_HEAP_BYTES))
+a.alu_rr(x64.ALU_ADD,B64,RAX,RSI)
+a.mov_ri(RCX,HEAP_LIMIT)
+a.alu_rr(x64.ALU_CMP,B64,RAX,RCX)
+a.jcc(x64.CC_BE,fits)
+// ENOMEM
+a.mov_ri(RAX,-12)
+a.jmp(out)
+a.bind(fits)
+a.store(B64,x64.mem_data(D_HEAP_BYTES),RAX)
+// MAP_PRIVATE | MAP_ANON
+a.mov_ri(RCX,0x1002)
+a.call_m(mac("mmap"))
+a.alu_ri(x64.ALU_CMP,B64,RAX,-1)
+a.jcc(x64.CC_NE,out)
+a.load(B64,RSI,x64.mem_base(RBP,-16))
+a.load(B64,RCX,x64.mem_data(D_HEAP_BYTES))
+a.alu_rr(x64.ALU_SUB,B64,RCX,RSI)
+a.store(B64,x64.mem_data(D_HEAP_BYTES),RCX)
+a.jmp(long)
+// munmap gives the bytes back.
+a.bind(cases[3].1)
+a.load(B64,RAX,x64.mem_data(D_HEAP_BYTES))
+a.alu_rr(x64.ALU_SUB,B64,RAX,RSI)
+a.store(B64,x64.mem_data(D_HEAP_BYTES),RAX)
+a.call_m(mac("munmap"))
+a.jmp(int)
+// unlink: a directory fails with EPERM, where Linux says EISDIR.
+a.bind(cases[4].1)
+let not_dir=a.new_label()
+a.call_m(mac("unlink"))
+a.movsx_rr(B32,RAX,RAX)
+a.alu_ri(x64.ALU_CMP,B64,RAX,-1)
+a.jcc(x64.CC_NE,out)
+a.call_m(mac("__error"))
+a.load_signed(B32,RAX,x64.mem_base(RAX,0))
+a.alu_ri(x64.ALU_CMP,B64,RAX,1)
+a.jcc(x64.CC_NE,not_dir)
+a.mov_ri(RAX,21)
+a.bind(not_dir)
+a.unary(x64.UN_NEG,B64,RAX)
+a.jmp(out)
+// getdents64: one entry per call, read through a directory stream on a duplicate of the descriptor,
+// closed at the end.
+a.bind(cases[5].1)
+let have=a.new_label()
+let dirent=a.new_label()
+let copy=a.new_label()
+let copied=a.new_label()
+a.load(B64,RAX,x64.mem_data(D_DIR))
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_NE,have)
+a.call_m(mac("dup"))
+a.movsx_rr(B32,RDI,RAX)
+a.call_m(mac("fdopendir"))
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_E,out)
+a.store(B64,x64.mem_data(D_DIR),RAX)
+a.bind(have)
+a.mov_rr(B64,RDI,RAX)
+a.call_m(mac("readdir"))
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_NE,dirent)
+a.load(B64,RDI,x64.mem_data(D_DIR))
+a.store_imm(B64,x64.mem_data(D_DIR),0)
+a.call_m(mac("closedir"))
+a.mov_ri(RAX,0)
+a.jmp(out)
+// struct dirent { ino: u64, seekoff: u64, reclen: u16, namlen: u16, type: u8, name }
+// -> struct linux_dirent64 { ino: u64, off: i64, reclen: u16, type: u8, name }
+a.bind(dirent)
+a.load(B64,RSI,x64.mem_base(RBP,-16))
+a.load(B64,RCX,x64.mem_base(RAX,0))
+a.store(B64,x64.mem_base(RSI,0),RCX)
+a.store_imm(B64,x64.mem_base(RSI,8),0)
+a.load(B8,RCX,x64.mem_base(RAX,20))
+a.store(B8,x64.mem_base(RSI,18),RCX)
+a.load(B16,R11,x64.mem_base(RAX,18))
+a.mov_ri(RCX,0)
+a.bind(copy)
+a.alu_rr(x64.ALU_CMP,B64,RCX,R11)
+a.jcc(x64.CC_AE,copied)
+a.load(B8,RDX,x64.mem_indexed(RAX,RCX,1,21))
+a.store(B8,x64.mem_indexed(RSI,RCX,1,19),RDX)
+a.alu_ri(x64.ALU_ADD,B64,RCX,1)
+a.jmp(copy)
+a.bind(copied)
+a.store_imm(B8,x64.mem_indexed(RSI,RCX,1,19),0)
+a.lea(RAX,x64.mem_base(R11,19+1+7))
+a.alu_ri(x64.ALU_AND,B64,RAX,-8)
+a.store(B16,x64.mem_base(RSI,16),RAX)
+a.jmp(out)
+// clock_gettime: CLOCK_MONOTONIC is 6 on macOS.
+a.bind(cases[6].1)
+let realtime=a.new_label()
+a.test_rr(B64,RDI,RDI)
+a.jcc(x64.CC_E,realtime)
+a.mov_ri(RDI,6)
+a.bind(realtime)
+a.call_m(mac("clock_gettime"))
+a.jmp(int)
+a.bind(cases[7].1)
+a.call_m(mac("_exit"))
+a.int3()
+// An int result is sign-extended; -1 becomes -errno.
+a.bind(int)
+a.movsx_rr(B32,RAX,RAX)
+a.bind(long)
+a.alu_ri(x64.ALU_CMP,B64,RAX,-1)
+a.jcc(x64.CC_NE,out)
+a.call_m(mac("__error"))
+a.load_signed(B32,RAX,x64.mem_base(RAX,0))
+a.unary(x64.UN_NEG,B64,RAX)
+a.bind(out)
+a.lea(RSP,x64.mem_base(RBP,-8*saved.len()))
+var k=saved.len()
+while k>0{
+k-=1
+a.pop(saved[k])
+}
+a.pop(RBP)
+a.ret()
 }
 // ------------------------------------------------------------ Windows
 // Imported functions, all from kernel32.dll. Index = relocation symbol.

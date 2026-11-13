@@ -1,5 +1,6 @@
 //! Siqod compiler library.
 
+pub mod a64;
 pub mod ast;
 pub mod caps;
 pub mod codegen;
@@ -20,6 +21,7 @@ pub mod lock;
 pub mod lower;
 pub mod manifest;
 pub mod lsp;
+pub mod macho;
 pub mod opt;
 pub mod ownership;
 pub mod parser;

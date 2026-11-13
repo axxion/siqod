@@ -3,6 +3,16 @@
 //! Emits machine code directly: REX prefixes, ModRM/SIB addressing with the
 //! shortest displacement, RIP-relative operands, labels with rel32 fixups, and
 //! relocations against external symbols for the linker.
+//!
+//! With `arm` set, the same instructions are translated into AArch64 words
+//! (`a64.rs`) instead, which is how the ARM64 backend reuses the code
+//! generator and the runtime: registers map one to one, memory operands
+//! become loads and stores with an address computed in a scratch register
+//! where needed, `push`/`pop`/`call`/`ret` work on an emulated stack pointer
+//! (x28), and the flags of the last flag-setting instruction decide how an
+//! x86-64 condition reads the AArch64 flags (`Flags`).
+
+use crate::a64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Reg(pub u8);
@@ -147,6 +157,10 @@ pub enum RelocKind {
     Rel32,
     /// 64-bit absolute address: `S + A`.
     Abs64,
+    /// AArch64 `adrp`: the 4 KiB page of `S + A` relative to the page of `P`.
+    Page21,
+    /// AArch64 `add` or load/store: the low 12 bits of `S + A`, scaled by the access size.
+    PageOff12,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -162,6 +176,48 @@ enum RmOperand {
     Mem(Mem),
 }
 
+/// What the last flag-setting AArch64 instruction stands for, which decides
+/// how an x86-64 condition reads its flags. AArch64 sets the carry on a
+/// subtraction without borrow where x86-64 sets it on a borrow.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Flags {
+    /// `cmp`, `sub`, `neg`: carry inverted.
+    #[default]
+    Sub,
+    /// `add` and logical operations: carry as on x86-64.
+    Add,
+    /// Overflow of a multiplication: `ne` when it overflowed.
+    Mul,
+    /// `fcmp`: unordered sets C and V.
+    Float,
+}
+
+/// Second operand of an AArch64 data-processing instruction.
+#[derive(Clone, Copy)]
+enum Src {
+    Reg(u32),
+    Imm(i64),
+}
+
+/// An AArch64 address.
+#[derive(Clone, Copy)]
+enum Addr {
+    /// Base and an offset that is a multiple of the access size.
+    Scaled(u32, i32),
+    /// Base and a 9-bit signed offset.
+    Unscaled(u32, i32),
+    /// Base and an index, shifted by the access size or not.
+    Index(u32, u32, bool),
+    /// Base holding the page of a symbol; the access adds its low bits.
+    Page(u32, u32),
+}
+
+// Kinds of AArch64 label references.
+const FIX_B26: u8 = 0;
+const FIX_B19: u8 = 1;
+const FIX_PAGE: u8 = 2;
+const FIX_LO12: u8 = 3;
+
 #[derive(Default)]
 pub struct Asm {
     pub code: Vec<u8>,
@@ -169,6 +225,15 @@ pub struct Asm {
     /// (position of rel32, label, bytes after the rel32 that belong to the instruction).
     fixups: Vec<(usize, Label, usize)>,
     pub relocs: Vec<Reloc>,
+    /// Translate into AArch64.
+    pub arm: bool,
+    /// AArch64 label references: (position of the instruction, label, kind).
+    arm_fixups: Vec<(usize, Label, u8)>,
+    flags: Flags,
+    /// AArch64: the routine `syscall` calls (Linux system calls on top of the C library).
+    pub shim: Option<Label>,
+    /// AArch64: the first instruction with no translation, reported by `finish`.
+    arm_error: Option<String>,
 }
 
 impl Asm {
@@ -196,6 +261,9 @@ impl Asm {
 
     /// Resolve label references. Fails if a referenced label was never bound.
     pub fn finish(&mut self) -> Result<(), String> {
+        if let Some(e) = &self.arm_error {
+            return Err(e.clone());
+        }
         for &(pos, l, tail) in &self.fixups {
             let target = self.labels[l.0 as usize].ok_or_else(|| format!("label {} is never bound", l.0))?;
             let rel = target as i64 - (pos as i64 + 4 + tail as i64);
@@ -203,6 +271,29 @@ impl Asm {
             self.code[pos..pos + 4].copy_from_slice(&rel.to_le_bytes());
         }
         self.fixups.clear();
+        // AArch64: code is placed at a page boundary, so pages are those of code offsets.
+        for &(pos, l, kind) in &self.arm_fixups {
+            let target = self.labels[l.0 as usize].ok_or_else(|| format!("label {} is never bound", l.0))? as i64;
+            let p = pos as i64;
+            let (field, bits) = match kind {
+                FIX_B26 => ((target - p) >> 2, 26),
+                FIX_B19 => ((target - p) >> 2, 19),
+                FIX_PAGE => ((target >> 12) - (p >> 12), 21),
+                _ => (target & 0xFFF, 13),
+            };
+            if field < -(1 << (bits - 1)) || field >= 1 << (bits - 1) {
+                return Err("branch out of AArch64 range".into());
+            }
+            let w = u32::from_le_bytes(self.code[pos..pos + 4].try_into().unwrap());
+            let w = w | match kind {
+                FIX_B26 => a64::branch(false, field) & 0x03FF_FFFF,
+                FIX_B19 => a64::bcond(0, field),
+                FIX_PAGE => a64::adr(false, 0, field) & 0x7FFF_FFFF,
+                _ => (field as u32) << 10,
+            };
+            self.code[pos..pos + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        self.arm_fixups.clear();
         Ok(())
     }
 
@@ -294,6 +385,9 @@ impl Asm {
     // ------------------------------------------------------------ moves
 
     pub fn mov_rr(&mut self, size: Size, dst: Reg, src: Reg) {
+        if self.arm {
+            return self.arm_mov_rr(size, dst, src);
+        }
         let op = if size == Size::B8 { 0x88 } else { 0x89 };
         let rex8 = size == Size::B8 && (src.0 >= 4 || dst.0 >= 4);
         self.emit(None, size == Size::B16, size == Size::B64, &[op], src.0, RmOperand::Reg(dst.0), rex8, 0);
@@ -301,6 +395,9 @@ impl Asm {
 
     /// Load a 64-bit constant with the shortest encoding.
     pub fn mov_ri(&mut self, dst: Reg, v: i64) {
+        if self.arm {
+            return self.arm_mov_imm(a64::GPR[dst.0 as usize], v);
+        }
         if (0..=u32::MAX as i64).contains(&v) {
             // `mov r32, imm32` zero-extends.
             if dst.high() != 0 {
@@ -320,6 +417,9 @@ impl Asm {
 
     /// Load, zero-extending narrow values to 64 bits.
     pub fn load(&mut self, size: Size, dst: Reg, m: Mem) {
+        if self.arm {
+            return self.arm_ldst(size, false, 1, a64::GPR[dst.0 as usize], m);
+        }
         match size {
             Size::B8 => self.emit(None, false, false, &[0x0F, 0xB6], dst.0, RmOperand::Mem(m), false, 0),
             Size::B16 => self.emit(None, false, false, &[0x0F, 0xB7], dst.0, RmOperand::Mem(m), false, 0),
@@ -330,6 +430,9 @@ impl Asm {
 
     /// Load, sign-extending narrow values to 64 bits.
     pub fn load_signed(&mut self, size: Size, dst: Reg, m: Mem) {
+        if self.arm {
+            return self.arm_ldst(size, false, if size == Size::B64 { 1 } else { 2 }, a64::GPR[dst.0 as usize], m);
+        }
         match size {
             Size::B8 => self.emit(None, false, true, &[0x0F, 0xBE], dst.0, RmOperand::Mem(m), false, 0),
             Size::B16 => self.emit(None, false, true, &[0x0F, 0xBF], dst.0, RmOperand::Mem(m), false, 0),
@@ -339,12 +442,18 @@ impl Asm {
     }
 
     pub fn store(&mut self, size: Size, m: Mem, src: Reg) {
+        if self.arm {
+            return self.arm_ldst(size, false, 0, a64::GPR[src.0 as usize], m);
+        }
         let op = if size == Size::B8 { 0x88 } else { 0x89 };
         self.emit(None, size == Size::B16, size == Size::B64, &[op], src.0, RmOperand::Mem(m), size == Size::B8 && src.0 >= 4, 0);
     }
 
     /// Store an immediate (sign-extended to 64 bits for `B64`).
     pub fn store_imm(&mut self, size: Size, m: Mem, v: i32) {
+        if self.arm {
+            return self.arm_store_imm(size, m, v);
+        }
         match size {
             Size::B8 => {
                 self.emit(None, false, false, &[0xC6], 0, RmOperand::Mem(m), false, 1);
@@ -363,6 +472,9 @@ impl Asm {
 
     /// Sign-extend the low `size` bits of `src` into `dst` (64-bit).
     pub fn movsx_rr(&mut self, size: Size, dst: Reg, src: Reg) {
+        if self.arm {
+            return self.arm_extend(true, size, dst, src);
+        }
         match size {
             Size::B8 => self.emit(None, false, true, &[0x0F, 0xBE], dst.0, RmOperand::Reg(src.0), false, 0),
             Size::B16 => self.emit(None, false, true, &[0x0F, 0xBF], dst.0, RmOperand::Reg(src.0), false, 0),
@@ -373,6 +485,9 @@ impl Asm {
 
     /// Zero-extend the low `size` bits of `src` into `dst`.
     pub fn movzx_rr(&mut self, size: Size, dst: Reg, src: Reg) {
+        if self.arm {
+            return self.arm_extend(false, size, dst, src);
+        }
         match size {
             Size::B8 => self.emit(None, false, false, &[0x0F, 0xB6], dst.0, RmOperand::Reg(src.0), src.0 >= 4, 0),
             Size::B16 => self.emit(None, false, false, &[0x0F, 0xB7], dst.0, RmOperand::Reg(src.0), false, 0),
@@ -382,12 +497,18 @@ impl Asm {
     }
 
     pub fn lea(&mut self, dst: Reg, m: Mem) {
+        if self.arm {
+            return self.arm_lea(a64::GPR[dst.0 as usize], m);
+        }
         self.emit(None, false, true, &[0x8D], dst.0, RmOperand::Mem(m), false, 0);
     }
 
     // ------------------------------------------------------------ integer arithmetic
 
     pub fn alu_rr(&mut self, op: Alu, size: Size, dst: Reg, src: Reg) {
+        if self.arm {
+            return self.arm_alu(op, size, a64::GPR[dst.0 as usize], Src::Reg(a64::GPR[src.0 as usize]));
+        }
         let base = (op as u8) * 8;
         let opc = if size == Size::B8 { base } else { base + 1 };
         let rex8 = size == Size::B8 && (src.0 >= 4 || dst.0 >= 4);
@@ -395,6 +516,9 @@ impl Asm {
     }
 
     pub fn alu_ri(&mut self, op: Alu, size: Size, dst: Reg, v: i32) {
+        if self.arm {
+            return self.arm_alu(op, size, a64::GPR[dst.0 as usize], Src::Imm(v as i64));
+        }
         if let Ok(v8) = i8::try_from(v) {
             self.emit(None, size == Size::B16, size == Size::B64, &[0x83], op as u8, RmOperand::Reg(dst.0), false, 1);
             self.byte(v8 as u8);
@@ -406,6 +530,9 @@ impl Asm {
 
     /// `[m] op= v`.
     pub fn alu_mi(&mut self, op: Alu, size: Size, m: Mem, v: i32) {
+        if self.arm {
+            return self.arm_alu_mem(op, size, m, v);
+        }
         if let Ok(v8) = i8::try_from(v) {
             self.emit(None, size == Size::B16, size == Size::B64, &[0x83], op as u8, RmOperand::Mem(m), false, 1);
             self.byte(v8 as u8);
@@ -417,19 +544,31 @@ impl Asm {
 
     /// `dst op= [m]`.
     pub fn alu_rm(&mut self, op: Alu, size: Size, dst: Reg, m: Mem) {
+        if self.arm {
+            return self.arm_alu_rm(op, size, dst, m);
+        }
         let opc = (op as u8) * 8 + 3;
         self.emit(None, size == Size::B16, size == Size::B64, &[opc], dst.0, RmOperand::Mem(m), false, 0);
     }
 
     pub fn test_rr(&mut self, size: Size, a: Reg, b: Reg) {
+        if self.arm {
+            return self.arm_test(size, a, b);
+        }
         self.emit(None, size == Size::B16, size == Size::B64, &[0x85], b.0, RmOperand::Reg(a.0), false, 0);
     }
 
     pub fn imul_rr(&mut self, size: Size, dst: Reg, src: Reg) {
+        if self.arm {
+            return self.arm_imul(size, dst, dst, Src::Reg(a64::GPR[src.0 as usize]));
+        }
         self.emit(None, size == Size::B16, size == Size::B64, &[0x0F, 0xAF], dst.0, RmOperand::Reg(src.0), false, 0);
     }
 
     pub fn imul_rri(&mut self, size: Size, dst: Reg, src: Reg, v: i32) {
+        if self.arm {
+            return self.arm_imul(size, dst, src, Src::Imm(v as i64));
+        }
         if let Ok(v8) = i8::try_from(v) {
             self.emit(None, size == Size::B16, size == Size::B64, &[0x6B], dst.0, RmOperand::Reg(src.0), false, 1);
             self.byte(v8 as u8);
@@ -440,81 +579,129 @@ impl Asm {
     }
 
     pub fn unary(&mut self, op: Unary, size: Size, r: Reg) {
+        if self.arm {
+            return self.arm_unary(op, size, r);
+        }
         self.emit(None, size == Size::B16, size == Size::B64, &[0xF7], op as u8, RmOperand::Reg(r.0), false, 0);
     }
 
     /// Sign-extend rax into rdx:rax (before `idiv`).
     pub fn cqo(&mut self) {
+        if self.arm {
+            return self.word(a64::bfm(true, 0, 2, 8, 63, 63));
+        }
         self.bytes(&[0x48, 0x99]);
     }
 
     /// Sign-extend eax into edx:eax.
     pub fn cdq(&mut self) {
+        if self.arm {
+            return self.word(a64::bfm(false, 0, 2, 8, 31, 31));
+        }
         self.byte(0x99);
     }
 
     pub fn shift_cl(&mut self, op: Shift, size: Size, r: Reg) {
+        if self.arm {
+            return self.arm_shift(op, size, r, -1);
+        }
         self.emit(None, size == Size::B16, size == Size::B64, &[0xD3], op as u8, RmOperand::Reg(r.0), false, 0);
     }
 
     pub fn shift_ri(&mut self, op: Shift, size: Size, r: Reg, n: u8) {
+        if self.arm {
+            return self.arm_shift(op, size, r, n as i32);
+        }
         self.emit(None, size == Size::B16, size == Size::B64, &[0xC1], op as u8, RmOperand::Reg(r.0), false, 1);
         self.byte(n);
     }
 
     /// `r8 = cond ? 1 : 0` (low byte only).
     pub fn setcc(&mut self, c: Cond, r: Reg) {
+        if self.arm {
+            return self.arm_setcc(c, r);
+        }
         self.emit(None, false, false, &[0x0F, 0x90 + c as u8], 0, RmOperand::Reg(r.0), r.0 >= 4, 0);
     }
 
     pub fn cmov(&mut self, c: Cond, size: Size, dst: Reg, src: Reg) {
+        if self.arm {
+            return self.arm_cmov(c, size, dst, src);
+        }
         self.emit(None, size == Size::B16, size == Size::B64, &[0x0F, 0x40 + c as u8], dst.0, RmOperand::Reg(src.0), false, 0);
     }
 
     // ------------------------------------------------------------ control flow
 
     pub fn jmp(&mut self, l: Label) {
+        if self.arm {
+            return self.arm_fixup(l, FIX_B26, a64::branch(false, 0));
+        }
         self.byte(0xE9);
         self.fixups.push((self.code.len(), l, 0));
         self.imm32(0);
     }
 
     pub fn jcc(&mut self, c: Cond, l: Label) {
+        if self.arm {
+            return self.arm_jcc(c, l);
+        }
         self.bytes(&[0x0F, 0x80 + c as u8]);
         self.fixups.push((self.code.len(), l, 0));
         self.imm32(0);
     }
 
     pub fn call(&mut self, l: Label) {
+        if self.arm {
+            return self.arm_call_label(l);
+        }
         self.byte(0xE8);
         self.fixups.push((self.code.len(), l, 0));
         self.imm32(0);
     }
 
     pub fn call_sym(&mut self, sym: u32) {
+        if self.arm {
+            return self.arm_fail(format!("call_sym({sym}) has no AArch64 form"));
+        }
         self.byte(0xE8);
         self.relocs.push(Reloc { offset: self.code.len(), sym, addend: -4, kind: RelocKind::Rel32 });
         self.imm32(0);
     }
 
     pub fn call_r(&mut self, r: Reg) {
+        if self.arm {
+            return self.arm_call_reg(a64::GPR[r.0 as usize]);
+        }
         self.emit(None, false, false, &[0xFF], 2, RmOperand::Reg(r.0), false, 0);
     }
 
     /// `call [m]` (e.g. through an import address table).
     pub fn call_m(&mut self, m: Mem) {
+        if self.arm {
+            return self.arm_call_m(m);
+        }
         self.emit(None, false, false, &[0xFF], 2, RmOperand::Mem(m), false, 0);
     }
 
     pub fn jmp_r(&mut self, r: Reg) {
+        if self.arm {
+            return self.word(a64::branch_reg(false, a64::GPR[r.0 as usize]));
+        }
         self.emit(None, false, false, &[0xFF], 4, RmOperand::Reg(r.0), false, 0);
     }
 
     pub fn ret(&mut self) {
+        if self.arm {
+            return self.arm_ret();
+        }
         self.byte(0xC3);
     }
 
     pub fn push(&mut self, r: Reg) {
+        if self.arm {
+            return self.word(a64::ldst_index(0, true, a64::GPR[r.0 as usize], a64::SP, -8));
+        }
         if r.high() != 0 {
             self.byte(0x41);
         }
@@ -522,6 +709,9 @@ impl Asm {
     }
 
     pub fn pop(&mut self, r: Reg) {
+        if self.arm {
+            return self.word(a64::ldst_index(1, false, a64::GPR[r.0 as usize], a64::SP, 8));
+        }
         if r.high() != 0 {
             self.byte(0x41);
         }
@@ -529,96 +719,169 @@ impl Asm {
     }
 
     pub fn ud2(&mut self) {
+        if self.arm {
+            return self.word(a64::UDF);
+        }
         self.bytes(&[0x0F, 0x0B]);
     }
 
     pub fn int3(&mut self) {
+        if self.arm {
+            return self.word(a64::BRK);
+        }
         self.byte(0xCC);
     }
 
     pub fn nop(&mut self) {
+        if self.arm {
+            return self.word(a64::NOP);
+        }
         self.byte(0x90);
     }
 
     pub fn syscall(&mut self) {
+        if self.arm {
+            return match self.shim {
+                Some(l) => self.arm_call_label(l),
+                None => self.arm_fail("a system call without the shim".into()),
+            };
+        }
         self.bytes(&[0x0F, 0x05]);
     }
 
     // ------------------------------------------------------------ SSE2
 
     pub fn movsd_rr(&mut self, dst: Xmm, src: Xmm) {
+        if self.arm {
+            return self.word(a64::fmov(a64::fpr(dst.0), a64::fpr(src.0)));
+        }
         self.emit(Some(0xF2), false, false, &[0x0F, 0x10], dst.0, RmOperand::Reg(src.0), false, 0);
     }
 
     pub fn movsd_load(&mut self, dst: Xmm, m: Mem) {
+        if self.arm {
+            return self.arm_ldst(Size::B64, true, 1, a64::fpr(dst.0), m);
+        }
         self.emit(Some(0xF2), false, false, &[0x0F, 0x10], dst.0, RmOperand::Mem(m), false, 0);
     }
 
     pub fn movsd_store(&mut self, m: Mem, src: Xmm) {
+        if self.arm {
+            return self.arm_ldst(Size::B64, true, 0, a64::fpr(src.0), m);
+        }
         self.emit(Some(0xF2), false, false, &[0x0F, 0x11], src.0, RmOperand::Mem(m), false, 0);
     }
 
     pub fn movss_load(&mut self, dst: Xmm, m: Mem) {
+        if self.arm {
+            return self.arm_ldst(Size::B32, true, 1, a64::fpr(dst.0), m);
+        }
         self.emit(Some(0xF3), false, false, &[0x0F, 0x10], dst.0, RmOperand::Mem(m), false, 0);
     }
 
     pub fn movss_store(&mut self, m: Mem, src: Xmm) {
+        if self.arm {
+            return self.arm_ldst(Size::B32, true, 0, a64::fpr(src.0), m);
+        }
         self.emit(Some(0xF3), false, false, &[0x0F, 0x11], src.0, RmOperand::Mem(m), false, 0);
     }
 
     /// Scalar double arithmetic: `dst = dst op src`.
     pub fn sse_sd(&mut self, op: Sse, dst: Xmm, src: Xmm) {
+        if self.arm {
+            return self.arm_sse(true, op, dst, src);
+        }
         self.emit(Some(0xF2), false, false, &[0x0F, op as u8], dst.0, RmOperand::Reg(src.0), false, 0);
     }
 
     /// Scalar single arithmetic.
     pub fn sse_ss(&mut self, op: Sse, dst: Xmm, src: Xmm) {
+        if self.arm {
+            return self.arm_sse(false, op, dst, src);
+        }
         self.emit(Some(0xF3), false, false, &[0x0F, op as u8], dst.0, RmOperand::Reg(src.0), false, 0);
     }
 
     /// Compare doubles, setting ZF/PF/CF (unordered sets all three).
     pub fn ucomisd(&mut self, a: Xmm, b: Xmm) {
+        if self.arm {
+            return self.arm_fcmp(true, a, b);
+        }
         self.emit(Some(0x66), false, false, &[0x0F, 0x2E], a.0, RmOperand::Reg(b.0), false, 0);
     }
 
     pub fn ucomiss(&mut self, a: Xmm, b: Xmm) {
+        if self.arm {
+            return self.arm_fcmp(false, a, b);
+        }
         self.emit(None, false, false, &[0x0F, 0x2E], a.0, RmOperand::Reg(b.0), false, 0);
     }
 
     pub fn cvtsi2sd(&mut self, dst: Xmm, src: Reg) {
+        if self.arm {
+            return self.word(a64::scvtf(a64::fpr(dst.0), a64::GPR[src.0 as usize]));
+        }
         self.emit(Some(0xF2), false, true, &[0x0F, 0x2A], dst.0, RmOperand::Reg(src.0), false, 0);
     }
 
     /// Truncating double-to-integer conversion.
     pub fn cvttsd2si(&mut self, dst: Reg, src: Xmm) {
+        if self.arm {
+            return self.word(a64::fcvtzs(a64::GPR[dst.0 as usize], a64::fpr(src.0)));
+        }
         self.emit(Some(0xF2), false, true, &[0x0F, 0x2C], dst.0, RmOperand::Reg(src.0), false, 0);
     }
 
     pub fn cvtss2sd(&mut self, dst: Xmm, src: Xmm) {
+        if self.arm {
+            return self.word(a64::fcvt(true, a64::fpr(dst.0), a64::fpr(src.0)));
+        }
         self.emit(Some(0xF3), false, false, &[0x0F, 0x5A], dst.0, RmOperand::Reg(src.0), false, 0);
     }
 
     pub fn cvtsd2ss(&mut self, dst: Xmm, src: Xmm) {
+        if self.arm {
+            return self.word(a64::fcvt(false, a64::fpr(dst.0), a64::fpr(src.0)));
+        }
         self.emit(Some(0xF2), false, false, &[0x0F, 0x5A], dst.0, RmOperand::Reg(src.0), false, 0);
     }
 
     /// Bit-copy a general register into an XMM register.
     pub fn movq_xr(&mut self, dst: Xmm, src: Reg) {
+        if self.arm {
+            return self.word(a64::fmov_gen(true, a64::fpr(dst.0), a64::GPR[src.0 as usize]));
+        }
         self.emit(Some(0x66), false, true, &[0x0F, 0x6E], dst.0, RmOperand::Reg(src.0), false, 0);
     }
 
     /// Bit-copy an XMM register into a general register.
     pub fn movq_rx(&mut self, dst: Reg, src: Xmm) {
+        if self.arm {
+            return self.word(a64::fmov_gen(false, a64::GPR[dst.0 as usize], a64::fpr(src.0)));
+        }
         self.emit(Some(0x66), false, true, &[0x0F, 0x7E], src.0, RmOperand::Reg(dst.0), false, 0);
     }
 
     pub fn xorpd(&mut self, dst: Xmm, src: Xmm) {
+        if self.arm {
+            return self.word(a64::eor_vec(a64::fpr(dst.0), a64::fpr(dst.0), a64::fpr(src.0)));
+        }
         self.emit(Some(0x66), false, false, &[0x0F, 0x57], dst.0, RmOperand::Reg(src.0), false, 0);
     }
 
     // ------------------------------------------------------------ data
 
     pub fn align(&mut self, n: usize, fill: u8) {
+        if self.arm && fill != 0 {
+            // Code: the rest of a word, then no-ops.
+            while self.code.len() % 4 != 0 {
+                self.byte(0);
+            }
+            while self.code.len() % n != 0 {
+                self.word(a64::NOP);
+            }
+            return;
+        }
         while self.code.len() % n != 0 {
             self.byte(fill);
         }
@@ -630,8 +893,544 @@ impl Asm {
 
     /// 64-bit absolute address of a symbol (data relocation).
     pub fn data_abs64(&mut self, sym: u32, addend: i64) {
+        if self.arm {
+            return self.arm_fail(format!("absolute relocations ({sym}+{addend}) have no AArch64 form"));
+        }
         self.relocs.push(Reloc { offset: self.code.len(), sym, addend, kind: RelocKind::Abs64 });
         self.bytes(&[0; 8]);
+    }
+}
+
+// ------------------------------------------------------------ AArch64 translation
+
+fn wide(size: Size) -> bool {
+    size == Size::B64
+}
+
+/// log2 of the bytes of a size.
+fn size_log(size: Size) -> u32 {
+    match size {
+        Size::B8 => 0,
+        Size::B16 => 1,
+        Size::B32 => 2,
+        Size::B64 => 3,
+    }
+}
+
+/// Whether `v` fits an `add`/`sub` immediate: 12 bits, optionally shifted by 12.
+fn arith_imm(v: i64) -> Option<(u32, bool)> {
+    if (0..4096).contains(&v) {
+        Some((v as u32, false))
+    } else if v & 0xFFF == 0 && (0..4096).contains(&(v >> 12)) {
+        Some(((v >> 12) as u32, true))
+    } else {
+        None
+    }
+}
+
+impl Asm {
+    /// Emit one AArch64 instruction.
+    pub fn word(&mut self, w: u32) {
+        self.bytes(&w.to_le_bytes());
+    }
+
+    /// `x28 = sp`: the start of code called from C (the entry point, signal handlers).
+    pub fn c_entry(&mut self) {
+        self.word(a64::mov_sp(a64::SP, a64::ZR));
+    }
+
+    /// Record an instruction that has no translation (the first one is reported).
+    fn arm_fail(&mut self, msg: String) {
+        if self.arm_error.is_none() {
+            self.arm_error = Some(msg);
+        }
+    }
+
+    fn arm_fixup(&mut self, l: Label, kind: u8, w: u32) {
+        self.arm_fixups.push((self.code.len(), l, kind));
+        self.word(w);
+    }
+
+    fn arm_reloc(&mut self, sym: u32, kind: RelocKind, w: u32) {
+        self.relocs.push(Reloc { offset: self.code.len(), sym, addend: 0, kind });
+        self.word(w);
+    }
+
+    /// The AArch64 condition under which the x86-64 condition `c` holds after the last flag-setting instruction.
+    fn arm_cond(&mut self, c: Cond) -> u32 {
+        use a64::*;
+        match (self.flags, c) {
+            (_, Cond::E) => EQ,
+            (_, Cond::Ne) => NE,
+            (Flags::Mul, Cond::O | Cond::B) => NE,
+            (Flags::Mul, Cond::No | Cond::Ae) => EQ,
+            (Flags::Float, Cond::B) => LT,
+            (Flags::Float, Cond::Ae) => GE,
+            (Flags::Float, Cond::A) => GT,
+            (Flags::Float, Cond::Be) => LE,
+            (Flags::Float, Cond::P) => VS,
+            (Flags::Float, Cond::Np) => VC,
+            (Flags::Sub | Flags::Add, Cond::O) => VS,
+            (Flags::Sub | Flags::Add, Cond::No) => VC,
+            (Flags::Sub | Flags::Add, Cond::S) => MI,
+            (Flags::Sub | Flags::Add, Cond::Ns) => PL,
+            (Flags::Sub | Flags::Add, Cond::L) => LT,
+            (Flags::Sub | Flags::Add, Cond::Ge) => GE,
+            (Flags::Sub | Flags::Add, Cond::Le) => LE,
+            (Flags::Sub | Flags::Add, Cond::G) => GT,
+            (Flags::Sub, Cond::B) => LO,
+            (Flags::Sub, Cond::Ae) => HS,
+            (Flags::Sub, Cond::Be) => LS,
+            (Flags::Sub, Cond::A) => HI,
+            (Flags::Add, Cond::B) => HS,
+            (Flags::Add, Cond::Ae) => LO,
+            (f, c) => {
+                self.arm_fail(format!("no AArch64 condition for {c:?} after {f:?}"));
+                NE
+            }
+        }
+    }
+
+    /// Load a 64-bit constant: one `orr` of a logical immediate, or the fewest `movz`/`movn` and `movk`.
+    fn arm_mov_imm(&mut self, d: u32, v: i64) {
+        let u = v as u64;
+        let chunks: Vec<u32> = (0..4).map(|k| ((u >> (16 * k)) & 0xFFFF) as u32).collect();
+        let zeros = chunks.iter().filter(|&&c| c == 0).count();
+        let ones = chunks.iter().filter(|&&c| c == 0xFFFF).count();
+        let inverted = ones > zeros;
+        let skip = if inverted { 0xFFFF } else { 0 };
+        if 4 - zeros.max(ones) > 1
+            && let Some(m) = a64::bitmask(u, true)
+        {
+            self.word(a64::logic_ri(true, 1, d, a64::ZR, m));
+            return;
+        }
+        if zeros == 4 || ones == 4 {
+            self.word(a64::movw(true, if inverted { 0 } else { 2 }, d, 0, 0));
+            return;
+        }
+        let mut first = true;
+        for (k, &c) in chunks.iter().enumerate() {
+            if c == skip {
+                continue;
+            }
+            if first {
+                let imm = if inverted { !c & 0xFFFF } else { c };
+                self.word(a64::movw(true, if inverted { 0 } else { 2 }, d, imm, k as u32));
+                first = false;
+            } else {
+                self.word(a64::movw(true, 3, d, c, k as u32));
+            }
+        }
+    }
+
+    /// An address for an access of `2^log` bytes; may compute into x17.
+    fn arm_addr(&mut self, m: Mem, log: u32) -> Addr {
+        match m {
+            Mem::Base { base, index: None, disp } => self.arm_offset(a64::GPR[base.0 as usize], disp, log),
+            Mem::Base { base, index: Some((i, s)), disp } => {
+                let (b, x) = (a64::GPR[base.0 as usize], a64::GPR[i.0 as usize]);
+                if disp == 0 && (s == 1 || s == 1 << log) {
+                    return Addr::Index(b, x, s != 1);
+                }
+                self.word(a64::addsub_rr(true, 0, false, a64::T1, b, x, 0, s.trailing_zeros()));
+                self.arm_offset(a64::T1, disp, log)
+            }
+            Mem::Label(l) => {
+                self.arm_fixup(l, FIX_PAGE, a64::adr(true, a64::T1, 0));
+                self.arm_fixup(l, FIX_LO12, a64::addsub_ri(true, 0, false, a64::T1, a64::T1, 0, false));
+                Addr::Scaled(a64::T1, 0)
+            }
+            Mem::Sym(s) => {
+                self.arm_reloc(s, RelocKind::Page21, a64::adr(true, a64::T1, 0));
+                // The data section and import slots start on a page; an unaligned offset needs an `add`.
+                if s < DATA_SYM || (s - DATA_SYM) % (1 << log) == 0 {
+                    return Addr::Page(a64::T1, s);
+                }
+                self.arm_reloc(s, RelocKind::PageOff12, a64::addsub_ri(true, 0, false, a64::T1, a64::T1, 0, false));
+                Addr::Scaled(a64::T1, 0)
+            }
+        }
+    }
+
+    fn arm_offset(&mut self, b: u32, disp: i32, log: u32) -> Addr {
+        if disp >= 0 && disp % (1 << log) == 0 && disp >> log < 4096 {
+            Addr::Scaled(b, disp)
+        } else if (-256..256).contains(&disp) {
+            Addr::Unscaled(b, disp)
+        } else {
+            self.arm_mov_imm(a64::T1, disp as i64);
+            Addr::Index(b, a64::T1, false)
+        }
+    }
+
+    /// Load (`opc` 1, or 2 sign-extending) or store (`opc` 0) register `t` at `m`.
+    fn arm_ldst(&mut self, size: Size, fp: bool, opc: u32, t: u32, m: Mem) {
+        let log = size_log(size);
+        // Floating-point accesses keep the size in `size` and need no sign extension.
+        let w = match self.arm_addr(m, log) {
+            Addr::Scaled(b, off) => a64::ldst_imm(log, fp, opc, t, b, (off >> log) as u32),
+            Addr::Unscaled(b, off) => a64::ldst_unscaled(log, fp, opc, t, b, off),
+            Addr::Index(b, x, scaled) => a64::ldst_reg(log, fp, opc, t, b, x, scaled),
+            Addr::Page(b, sym) => {
+                self.relocs.push(Reloc { offset: self.code.len(), sym, addend: 0, kind: RelocKind::PageOff12 });
+                a64::ldst_imm(log, fp, opc, t, b, 0)
+            }
+        };
+        self.word(w);
+    }
+
+    fn arm_store_imm(&mut self, size: Size, m: Mem, v: i32) {
+        let t = if v == 0 {
+            a64::ZR
+        } else {
+            self.arm_mov_imm(a64::T0, v as i64);
+            a64::T0
+        };
+        self.arm_ldst(size, false, 0, t, m);
+    }
+
+    /// `d = s`; narrow moves keep the upper bits, as on x86-64.
+    fn arm_mov_rr(&mut self, size: Size, dst: Reg, src: Reg) {
+        let (d, s) = (a64::GPR[dst.0 as usize], a64::GPR[src.0 as usize]);
+        match size {
+            Size::B64 | Size::B32 => self.word(a64::logic_rr(wide(size), 1, false, d, a64::ZR, s, 0, 0)),
+            _ => self.word(a64::bfm(true, 1, d, s, 0, (8 << size_log(size)) - 1)),
+        }
+    }
+
+    fn arm_extend(&mut self, signed: bool, size: Size, dst: Reg, src: Reg) {
+        let (d, s) = (a64::GPR[dst.0 as usize], a64::GPR[src.0 as usize]);
+        match (size, signed) {
+            (Size::B64, _) => self.word(a64::logic_rr(true, 1, false, d, a64::ZR, s, 0, 0)),
+            (Size::B32, false) => self.word(a64::logic_rr(false, 1, false, d, a64::ZR, s, 0, 0)),
+            _ => self.word(a64::bfm(true, if signed { 0 } else { 2 }, d, s, 0, (8 << size_log(size)) - 1)),
+        }
+    }
+
+    /// `d = b + disp`.
+    fn arm_add_imm(&mut self, d: u32, b: u32, disp: i64) {
+        if disp == 0 {
+            if d != b {
+                self.word(a64::logic_rr(true, 1, false, d, a64::ZR, b, 0, 0));
+            }
+        } else if let Some((imm, hi)) = arith_imm(disp) {
+            self.word(a64::addsub_ri(true, 0, false, d, b, imm, hi));
+        } else if let Some((imm, hi)) = arith_imm(-disp) {
+            self.word(a64::addsub_ri(true, 1, false, d, b, imm, hi));
+        } else {
+            self.arm_mov_imm(a64::T1, disp);
+            self.word(a64::addsub_rr(true, 0, false, d, b, a64::T1, 0, 0));
+        }
+    }
+
+    fn arm_lea(&mut self, d: u32, m: Mem) {
+        match m {
+            Mem::Base { base, index: None, disp } => self.arm_add_imm(d, a64::GPR[base.0 as usize], disp as i64),
+            Mem::Base { base, index: Some((i, s)), disp } => {
+                let (b, x) = (a64::GPR[base.0 as usize], a64::GPR[i.0 as usize]);
+                let t = if disp == 0 { d } else { a64::T1 };
+                self.word(a64::addsub_rr(true, 0, false, t, b, x, 0, s.trailing_zeros()));
+                if disp != 0 {
+                    self.arm_add_imm(d, t, disp as i64);
+                }
+            }
+            Mem::Label(l) => {
+                self.arm_fixup(l, FIX_PAGE, a64::adr(true, d, 0));
+                self.arm_fixup(l, FIX_LO12, a64::addsub_ri(true, 0, false, d, d, 0, false));
+            }
+            Mem::Sym(s) => {
+                self.arm_reloc(s, RelocKind::Page21, a64::adr(true, d, 0));
+                self.arm_reloc(s, RelocKind::PageOff12, a64::addsub_ri(true, 0, false, d, d, 0, false));
+            }
+        }
+    }
+
+    /// `d op= y`, setting the flags like x86-64. Narrow operations compute in
+    /// 32 bits and insert the low bits; their flags are only right for `e`/`ne`.
+    fn arm_alu(&mut self, op: Alu, size: Size, d: u32, y: Src) {
+        let narrow = size == Size::B8 || size == Size::B16;
+        let bits = 8 << size_log(size);
+        let w = wide(size);
+        if narrow {
+            let y = match y {
+                Src::Reg(r) => r,
+                Src::Imm(v) => {
+                    self.arm_mov_imm(a64::T3, v);
+                    a64::T3
+                }
+            };
+            if op == Alu::Cmp {
+                self.word(a64::bfm(false, 2, a64::T0, d, 0, bits - 1));
+                self.word(a64::bfm(false, 2, a64::T3, y, 0, bits - 1));
+                self.word(a64::addsub_rr(false, 1, true, a64::ZR, a64::T0, a64::T3, 0, 0));
+                self.flags = Flags::Sub;
+                return;
+            }
+            self.word(a64::logic_rr(false, 1, false, a64::T0, a64::ZR, d, 0, 0));
+            self.arm_alu(op, Size::B32, a64::T0, Src::Reg(y));
+            self.word(a64::bfm(true, 1, d, a64::T0, 0, bits - 1));
+            return;
+        }
+        let rd = if op == Alu::Cmp { a64::ZR } else { d };
+        match op {
+            Alu::Add | Alu::Sub | Alu::Cmp => {
+                let sub = u32::from(op != Alu::Add);
+                self.flags = if op == Alu::Add { Flags::Add } else { Flags::Sub };
+                match y {
+                    Src::Reg(r) => self.word(a64::addsub_rr(w, sub, true, rd, d, r, 0, 0)),
+                    Src::Imm(v) => {
+                        if let Some((imm, hi)) = arith_imm(v) {
+                            self.word(a64::addsub_ri(w, sub, true, rd, d, imm, hi));
+                        } else if let Some((imm, hi)) = arith_imm(-v) {
+                            // The opposite operation of the negated immediate sets the same carry.
+                            self.word(a64::addsub_ri(w, 1 - sub, true, rd, d, imm, hi));
+                        } else {
+                            self.arm_mov_imm(a64::T3, v);
+                            self.word(a64::addsub_rr(w, sub, true, rd, d, a64::T3, 0, 0));
+                        }
+                    }
+                }
+            }
+            Alu::And | Alu::Or | Alu::Xor => {
+                let opc = match op {
+                    Alu::And => 3,
+                    Alu::Or => 1,
+                    _ => 2,
+                };
+                match y {
+                    Src::Imm(v) => match a64::bitmask(v as u64, w) {
+                        Some(m) => self.word(a64::logic_ri(w, opc, d, d, m)),
+                        None => {
+                            self.arm_mov_imm(a64::T3, v);
+                            self.word(a64::logic_rr(w, opc, false, d, d, a64::T3, 0, 0));
+                        }
+                    },
+                    Src::Reg(r) => self.word(a64::logic_rr(w, opc, false, d, d, r, 0, 0)),
+                }
+                // `orr` and `eor` set no flags: test the result.
+                if op != Alu::And {
+                    self.word(a64::logic_rr(w, 3, false, a64::ZR, d, d, 0, 0));
+                }
+                self.flags = Flags::Add;
+            }
+            Alu::Adc | Alu::Sbb => {
+                let want = if op == Alu::Adc { Flags::Add } else { Flags::Sub };
+                if self.flags != want {
+                    self.arm_fail(format!("{op:?} after {:?} flags", self.flags));
+                }
+                let r = match y {
+                    Src::Reg(r) => r,
+                    Src::Imm(v) => {
+                        self.arm_mov_imm(a64::T3, v);
+                        a64::T3
+                    }
+                };
+                self.word(a64::adc(w, u32::from(op == Alu::Sbb), true, d, d, r));
+            }
+        }
+    }
+
+    fn arm_alu_mem(&mut self, op: Alu, size: Size, m: Mem, v: i32) {
+        self.arm_ldst(size, false, 1, a64::T2, m);
+        self.arm_alu(op, size, a64::T2, Src::Imm(v as i64));
+        if op != Alu::Cmp {
+            self.arm_ldst(size, false, 0, a64::T2, m);
+        }
+    }
+
+    fn arm_alu_rm(&mut self, op: Alu, size: Size, dst: Reg, m: Mem) {
+        self.arm_ldst(size, false, 1, a64::T2, m);
+        self.arm_alu(op, size, a64::GPR[dst.0 as usize], Src::Reg(a64::T2));
+    }
+
+    fn arm_test(&mut self, size: Size, a: Reg, b: Reg) {
+        let (x, y) = (a64::GPR[a.0 as usize], a64::GPR[b.0 as usize]);
+        match size {
+            Size::B64 | Size::B32 => self.word(a64::logic_rr(wide(size), 3, false, a64::ZR, x, y, 0, 0)),
+            _ => {
+                // The low 8 or 16 bits as a logical immediate.
+                let mask = (0, 0, (8 << size_log(size)) - 1);
+                let r = if x == y {
+                    x
+                } else {
+                    self.word(a64::logic_rr(false, 0, false, a64::T0, x, y, 0, 0));
+                    a64::T0
+                };
+                self.word(a64::logic_ri(false, 3, a64::ZR, r, mask));
+            }
+        }
+        self.flags = Flags::Add;
+    }
+
+    /// `dst = src * y`, signed; the flags say whether it overflowed.
+    fn arm_imul(&mut self, size: Size, dst: Reg, src: Reg, y: Src) {
+        let (d, s) = (a64::GPR[dst.0 as usize], a64::GPR[src.0 as usize]);
+        let m = match y {
+            Src::Reg(r) => r,
+            Src::Imm(v) => {
+                self.arm_mov_imm(a64::T3, v);
+                a64::T3
+            }
+        };
+        match size {
+            Size::B64 => {
+                self.word(a64::mulh(true, a64::T0, s, m));
+                self.word(a64::madd(true, false, d, s, m, a64::ZR));
+                // Overflow: the high half is not the sign of the low half (cmp x16, d, asr #63).
+                self.word(a64::addsub_rr(true, 1, true, a64::ZR, a64::T0, d, 2, 63));
+            }
+            Size::B32 => {
+                self.word(a64::smull(a64::T0, s, m));
+                self.word(a64::cmp_sxtw(a64::T0, a64::T0));
+                self.word(a64::logic_rr(false, 1, false, d, a64::ZR, a64::T0, 0, 0));
+            }
+            _ => self.arm_fail("16-bit multiplication has no AArch64 translation".into()),
+        }
+        self.flags = Flags::Mul;
+    }
+
+    fn arm_unary(&mut self, op: Unary, size: Size, r: Reg) {
+        let x = a64::GPR[r.0 as usize];
+        let w = wide(size);
+        let (rax, rdx) = (a64::GPR[0], a64::GPR[2]);
+        match op {
+            Unary::Not => self.word(a64::logic_rr(w, 1, true, x, a64::ZR, x, 0, 0)),
+            Unary::Neg => {
+                self.word(a64::addsub_rr(w, 1, true, x, a64::ZR, x, 0, 0));
+                self.flags = Flags::Sub;
+            }
+            Unary::Mul | Unary::Imul => {
+                // rdx:rax = rax * x; the flags say whether rdx is more than the extension of rax.
+                if !w {
+                    self.arm_fail("only 64-bit wide multiplication is translated".into());
+                }
+                let signed = op == Unary::Imul;
+                self.word(a64::mulh(signed, a64::T0, rax, x));
+                self.word(a64::madd(true, false, rax, rax, x, a64::ZR));
+                self.word(a64::logic_rr(true, 1, false, rdx, a64::ZR, a64::T0, 0, 0));
+                if signed {
+                    self.word(a64::addsub_rr(true, 1, true, a64::ZR, rdx, rax, 2, 63));
+                } else {
+                    self.word(a64::addsub_ri(true, 1, true, a64::ZR, rdx, 0, false));
+                }
+                self.flags = Flags::Mul;
+            }
+            Unary::Div | Unary::Idiv => {
+                // rax = rax / x, rdx = rax % x (rdx holds the extension of rax, which is not read).
+                if !w {
+                    self.arm_fail("only 64-bit division is translated".into());
+                }
+                self.word(a64::div(true, op == Unary::Idiv, a64::T0, rax, x));
+                self.word(a64::madd(true, true, rdx, a64::T0, x, rax));
+                self.word(a64::logic_rr(true, 1, false, rax, a64::ZR, a64::T0, 0, 0));
+            }
+        }
+    }
+
+    /// Shift by `n` bits, or by cl when `n` is negative.
+    fn arm_shift(&mut self, op: Shift, size: Size, r: Reg, n: i32) {
+        let x = a64::GPR[r.0 as usize];
+        let w = wide(size);
+        if !w && size != Size::B32 {
+            self.arm_fail("narrow shifts are not translated".into());
+        }
+        let top = if w { 63 } else { 31 };
+        if n < 0 {
+            let kind = match op {
+                Shift::Shl => 0,
+                Shift::Shr => 1,
+                Shift::Sar => 2,
+            };
+            self.word(a64::shiftv(w, kind, x, x, a64::GPR[1]));
+            return;
+        }
+        let n = n as u32;
+        match op {
+            Shift::Shl => self.word(a64::bfm(w, 2, x, x, (top + 1 - n) & top, top - n)),
+            Shift::Shr => self.word(a64::bfm(w, 2, x, x, n, top)),
+            Shift::Sar => self.word(a64::bfm(w, 0, x, x, n, top)),
+        }
+    }
+
+    fn arm_setcc(&mut self, c: Cond, r: Reg) {
+        // cset w16, c; then insert the low byte, as `setcc` writes only that.
+        let cond = self.arm_cond(c);
+        self.word(a64::csel(false, true, a64::T0, a64::ZR, a64::ZR, cond ^ 1));
+        self.word(a64::bfm(true, 1, a64::GPR[r.0 as usize], a64::T0, 0, 7));
+    }
+
+    fn arm_cmov(&mut self, c: Cond, size: Size, dst: Reg, src: Reg) {
+        let (d, s) = (a64::GPR[dst.0 as usize], a64::GPR[src.0 as usize]);
+        let cond = self.arm_cond(c);
+        self.word(a64::csel(wide(size), false, d, s, d, cond));
+    }
+
+    fn arm_jcc(&mut self, c: Cond, l: Label) {
+        let cond = self.arm_cond(c);
+        self.arm_fixup(l, FIX_B19, a64::bcond(cond, 0));
+    }
+
+    /// Push the return address on the emulated stack: `adr x16, after; str x16, [x28, #-8]!`,
+    /// followed by the `bl`/`blr`, which also feeds the return predictor.
+    fn arm_push_return(&mut self) {
+        self.word(a64::adr(false, a64::T0, 12));
+        self.word(a64::ldst_index(0, true, a64::T0, a64::SP, -8));
+    }
+
+    fn arm_call_label(&mut self, l: Label) {
+        self.arm_push_return();
+        self.arm_fixup(l, FIX_B26, a64::branch(true, 0));
+    }
+
+    fn arm_call_reg(&mut self, r: u32) {
+        self.arm_push_return();
+        self.word(a64::branch_reg(true, r));
+    }
+
+    fn arm_ret(&mut self) {
+        self.word(a64::ldst_index(1, false, a64::LR, a64::SP, 8));
+        self.word(a64::ret(a64::LR));
+    }
+
+    /// `call [m]`: an import slot is a C function, called with `sp` set
+    /// from x28 (16-byte aligned) and its result moved to rax; any other
+    /// slot holds generated code.
+    fn arm_call_m(&mut self, m: Mem) {
+        if let Mem::Sym(s) = m
+            && s < DATA_SYM
+        {
+            // and sp, x28, #-16
+            self.word(a64::logic_ri(true, 0, a64::ZR, a64::SP, (1, 60, 59)));
+            self.arm_ldst(Size::B64, false, 1, a64::T0, m);
+            self.word(a64::branch_reg(true, a64::T0));
+            self.word(a64::logic_rr(true, 1, false, a64::GPR[0], a64::ZR, 0, 0, 0));
+            return;
+        }
+        self.arm_ldst(Size::B64, false, 1, a64::T1, m);
+        self.arm_call_reg(a64::T1);
+    }
+
+    fn arm_sse(&mut self, double: bool, op: Sse, dst: Xmm, src: Xmm) {
+        let (d, s) = (a64::fpr(dst.0), a64::fpr(src.0));
+        match op {
+            Sse::Add => self.word(a64::farith(double, 2, d, d, s)),
+            Sse::Sub => self.word(a64::farith(double, 3, d, d, s)),
+            Sse::Mul => self.word(a64::farith(double, 0, d, d, s)),
+            Sse::Div => self.word(a64::farith(double, 1, d, d, s)),
+            Sse::Sqrt => self.word(a64::fsqrt(double, d, s)),
+            // x86-64 picks the second operand unless the first is strictly smaller (larger).
+            Sse::Min | Sse::Max => {
+                self.word(a64::fcmp(double, d, s));
+                self.word(a64::fcsel(double, d, d, s, if op == Sse::Min { a64::MI } else { a64::GT }));
+                self.flags = Flags::Float;
+            }
+        }
+    }
+
+    fn arm_fcmp(&mut self, double: bool, a: Xmm, b: Xmm) {
+        self.word(a64::fcmp(double, a64::fpr(a.0), a64::fpr(b.0)));
+        self.flags = Flags::Float;
     }
 }
 

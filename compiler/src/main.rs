@@ -17,7 +17,7 @@ USAGE:
     siq semver                        Check the version against the API recorded by `lock --release`
     siq check [--json|--brief] [file.sq...]
                                       Check files and report diagnostics (--brief: one line each)
-    siq build [file.sq] [-o out] [--target windows|linux] [--check-leaks]
+    siq build [file.sq] [-o out] [--target windows|linux|macos] [--check-leaks]
                                       Compile to a native executable (default: host)
     (build, run, test, sir, code) [--no-opt | --opt=fold,params,branch,cfg,dce,sroa,inline,loop,pure,memo]
                                       Turn the SIR optimizer off, or run only some passes
@@ -329,15 +329,18 @@ fn check(args: &[String]) -> ExitCode {
 
 fn build(args: &[String]) -> ExitCode {
     let value_of = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
-    let linux = match value_of("--target").as_deref() {
-        Some("linux") => true,
-        Some("windows") => false,
-        Some(t) => {
-            eprintln!("error: unknown target `{t}`; expected `windows` or `linux`");
-            return ExitCode::from(2);
-        }
-        None => !cfg!(windows),
+    use siqod::codegen::Target;
+    let target = match value_of("--target").as_deref() {
+        Some(t) => match Target::parse(t) {
+            Some(t) => t,
+            None => {
+                eprintln!("error: unknown target `{t}`; expected `windows`, `linux` or `macos`");
+                return ExitCode::from(2);
+            }
+        },
+        None => Target::host(),
     };
+    let linux = target != Target::Windows;
     let positional: Vec<&String> = args.iter().enumerate().filter(|(i, a)| !a.starts_with('-') && (*i == 0 || !matches!(args[i - 1].as_str(), "-o" | "--target"))).map(|(_, a)| a).collect();
     let package = if positional.is_empty() {
         match current_package() {
@@ -386,7 +389,7 @@ fn build(args: &[String]) -> ExitCode {
     report(&mut diags, &file);
     let Some((prog, mut cx)) = built else { return ExitCode::FAILURE };
     let opts = siqod::runtime::RuntimeOptions { check_leaks: args.iter().any(|a| a == "--check-leaks") };
-    let image = if linux { siqod::elf::build_elf(&prog, &mut cx, opts) } else { siqod::pe::build_exe(&prog, &mut cx, opts) };
+    let image = siqod::codegen::executable(&prog, &mut cx, target, opts);
     match image {
         Ok(bytes) => match write_executable(&out, &bytes) {
             Ok(()) => {
@@ -934,6 +937,9 @@ fn explain(args: &[String]) -> ExitCode {
 }
 
 fn write_executable(path: &str, bytes: &[u8]) -> std::io::Result<()> {
+    // A new file: macOS keeps the code signature of a file it has run and kills
+    // the process when the file is rewritten in place.
+    let _ = std::fs::remove_file(path);
     std::fs::write(path, bytes)?;
     #[cfg(unix)]
     {

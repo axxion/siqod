@@ -1,0 +1,324 @@
+// The Mach-O (macOS AArch64) executable writer, as `compiler/src/macho.rs`. macOS programs must be
+// dynamically linked to libSystem, and Apple Silicon runs only signed code. The image has four
+// segments: `__PAGEZERO`; `__TEXT` with the headers and the code, which starts on a page so that
+// `adrp` page offsets computed by the assembler hold; `__DATA` with one import slot per libSystem (or
+// foreign) function, bound by dyld at load through chained fixups, followed by the zero-filled runtime
+// state; and `__LINKEDIT` with the fixups and an ad-hoc code signature (a SHA-256 CodeDirectory over
+// every 4 KiB of the file before it, as `ld` writes it).
+use pkg.x64
+use pkg.a64
+use pkg.bytes
+use pkg.sha256
+// Segments are aligned to the 16 KiB pages of Apple Silicon.
+const PAGE=16384
+const BASE=4294967296
+const HEADER=32
+// The identifier in the code signature.
+const IDENT="siqod"
+fn name16(mut o:List[Int],name:Str){
+bytes.put_str(mut o,name)
+for _k in name.byte_len()..16{
+o.push(0)
+}
+}
+fn segment(mut o:List[Int],name:Str,vmaddr:Int,vmsize:Int,fileoff:Int,filesize:Int,prot:Int,nsects:Int){
+// LC_SEGMENT_64
+bytes.put32(mut o,25)
+bytes.put32(mut o,72+80*nsects)
+name16(mut o,name)
+bytes.put64(mut o,vmaddr)
+bytes.put64(mut o,vmsize)
+bytes.put64(mut o,fileoff)
+bytes.put64(mut o,filesize)
+bytes.put32(mut o,prot)
+bytes.put32(mut o,prot)
+bytes.put32(mut o,nsects)
+bytes.put32(mut o,0)
+}
+fn section(mut o:List[Int],name:Str,seg:Str,addr:Int,size:Int,offset:Int,align:Int,flags:Int){
+name16(mut o,name)
+name16(mut o,seg)
+bytes.put64(mut o,addr)
+bytes.put64(mut o,size)
+bytes.put32(mut o,offset)
+bytes.put32(mut o,align)
+bytes.put32(mut o,0)
+bytes.put32(mut o,0)
+bytes.put32(mut o,flags)
+bytes.put32(mut o,0)
+bytes.put32(mut o,0)
+bytes.put32(mut o,0)
+}
+/// The dylib that provides a library: `c` (the default) and `m` are libSystem.
+pub fn dylib(lib:Str)->Str{
+if lib=="c" or lib=="m" or lib=="System"{
+return "/usr/lib/libSystem.B.dylib"
+}
+if lib.starts_with("/"){
+return lib
+}
+if lib.contains(".dylib"){
+return "/usr/lib/{lib}"
+}
+"/usr/lib/lib{lib}.dylib"
+}
+fn cmd_size(path:Str)->Int{
+bytes.next_multiple(24+path.byte_len()+1,8)
+}
+fn be32(mut o:List[Int],v:Int){
+for k in 0..4{
+o.push((v>>(24-8*k))&255)
+}
+}
+fn be64(mut o:List[Int],v:Int){
+for k in 0..8{
+o.push((v>>(56-8*k))&255)
+}
+}
+/// Link code into a Mach-O executable. `imports` are (library, function) per import symbol;
+/// relocations refer to them or to the data section.
+pub fn link(code:List[Int],entry:Int,relocs:List[x64.Reloc],data_size:Int,imports:List[(Str,Str)])->Res[List[Int],Str]{
+var dylibs:List[Str]=[]
+for im in imports{
+let d=dylib(im.0)
+if not dylibs.contains(d){
+dylibs.push(d)
+}
+}
+let ncmds=11+dylibs.len()
+var sizeofcmds=72+152+232+72+16+24+80+32+24+24+16
+for d in dylibs{
+sizeofcmds+=cmd_size(d)
+}
+let code_off=bytes.next_multiple(HEADER+sizeofcmds,4096)
+let text_size=bytes.next_multiple(code_off+code.len(),PAGE)
+// __DATA: the import slots, then the runtime state on a cache line.
+let room=if data_size>8{data_size}else{8}
+let got_size=8*imports.len()
+let data_off=bytes.next_multiple(got_size,64)
+let data_vm=BASE+text_size
+let data_vmsize=bytes.next_multiple(data_off+room,PAGE)
+let data_filesize=bytes.next_multiple(got_size,PAGE)
+let link_off=text_size+data_filesize
+// Resolve relocations: everything is PC-relative within the image.
+var image=code
+for r in relocs{
+var target=0
+if r.sym>=x64.DATA_SYM{
+if r.sym-x64.DATA_SYM>=room{
+return err("relocation to data offset {r.sym-x64.DATA_SYM} past the data")
+}
+target=data_vm+data_off+(r.sym-x64.DATA_SYM)
+}else if r.sym<imports.len(){
+target=data_vm+8*r.sym
+}else{
+return err("unknown import symbol {r.sym}")
+}
+target+=r.addend
+let p=BASE+code_off+r.offset
+let w=image[r.offset]|(image[r.offset+1]<<8)|(image[r.offset+2]<<16)|(image[r.offset+3]<<24)
+var field=0
+if r.kind==x64.PAGE21{
+let pages=(target>>12)-(p>>12)
+field=a64.adr(true,0,pages)&2147483647
+}else if r.kind==x64.PAGEOFF12{
+// A load or store scales the offset by its access size; `add` does not.
+let shift=if w&989855744==956301312{w>>30}else{0}
+let lo=target&4095
+if lo%(1<<shift)!=0{
+return err("misaligned page offset")
+}
+field=(lo>>shift)<<10
+}else{
+return err("only AArch64 page relocations apply to Mach-O images")
+}
+bytes.patch32(mut image,r.offset,w|field)
+}
+// Chained fixups: one bind per import slot, chained within each 16 KiB page.
+var symbols=[0]
+var import_table:List[Int]=[]
+for im in imports{
+var ordinal=0
+for k in 0..dylibs.len(){
+if dylibs[k]==dylib(im.0){
+ordinal=k+1
+}
+}
+bytes.put32(mut import_table,ordinal|(symbols.len()<<9))
+symbols.push(95)
+bytes.put_str(mut symbols,im.1)
+symbols.push(0)
+}
+var pages=(got_size+PAGE-1)/PAGE
+if pages<1{
+pages=1
+}
+var fixups:List[Int]=[]
+let starts=32
+// After the count and four segment offsets, 8-aligned.
+let seg_starts=24
+let seg_size=22+2*pages
+let imports_at=bytes.next_multiple(starts+seg_starts+seg_size,4)
+let symbols_at=imports_at+import_table.len()
+bytes.put32(mut fixups,0)
+bytes.put32(mut fixups,starts)
+bytes.put32(mut fixups,imports_at)
+bytes.put32(mut fixups,symbols_at)
+bytes.put32(mut fixups,imports.len())
+// DYLD_CHAINED_IMPORT
+bytes.put32(mut fixups,1)
+bytes.put32(mut fixups,0)
+bytes.resize(mut fixups,starts)
+bytes.put32(mut fixups,4)
+for seg in 0..4{
+bytes.put32(mut fixups,if seg==2 and not imports.is_empty(){seg_starts}else{0})
+}
+bytes.resize(mut fixups,starts+seg_starts)
+bytes.put32(mut fixups,seg_size)
+bytes.put16(mut fixups,PAGE)
+// DYLD_CHAINED_PTR_64_OFFSET
+bytes.put16(mut fixups,6)
+bytes.put64(mut fixups,data_vm-BASE)
+bytes.put32(mut fixups,0)
+bytes.put16(mut fixups,pages)
+for pg in 0..pages{
+bytes.put16(mut fixups,if pg*PAGE<got_size{0}else{65535})
+}
+bytes.resize(mut fixups,imports_at)
+bytes.put_all(mut fixups,import_table)
+bytes.put_all(mut fixups,symbols)
+while fixups.len()%8!=0{
+fixups.push(0)
+}
+// The import slots: bind to import i, next slot 8 bytes on unless it starts a new page.
+var got:List[Int]=[]
+for i in 0..imports.len(){
+let last_in_page=i+1==imports.len()or(8*(i+1))%PAGE==0
+let next=if last_in_page{0}else{2}
+bytes.put64(mut got,(1<<63)|(next<<51)|i)
+}
+// __LINKEDIT: fixups, an empty string table, then the signature.
+let fixups_off=link_off
+let strings_off=fixups_off+fixups.len()
+let sig_off=bytes.next_multiple(strings_off+8,16)
+let slots=(sig_off+4095)/4096
+let cd_size=88+IDENT.byte_len()+1+32*slots
+let sig_size=bytes.next_multiple(20+cd_size,16)
+let link_size=sig_off+sig_size-link_off
+var o:List[Int]=[]
+bytes.put32(mut o,4277009103)
+// CPU_TYPE_ARM64
+bytes.put32(mut o,16777228)
+bytes.put32(mut o,0)
+// MH_EXECUTE
+bytes.put32(mut o,2)
+bytes.put32(mut o,ncmds)
+bytes.put32(mut o,sizeofcmds)
+// NOUNDEFS | DYLDLINK | TWOLEVEL | PIE
+bytes.put32(mut o,2097285)
+bytes.put32(mut o,0)
+segment(mut o,"__PAGEZERO",0,BASE,0,0,0,0)
+segment(mut o,"__TEXT",BASE,text_size,0,text_size,5,1)
+section(mut o,"__text","__TEXT",BASE+code_off,code.len(),code_off,4,2147484672)
+segment(mut o,"__DATA",data_vm,data_vmsize,text_size,data_filesize,3,2)
+section(mut o,"__got","__DATA",data_vm,got_size,text_size,3,0)
+section(mut o,"__bss","__DATA",data_vm+data_off,room,0,6,1)
+segment(mut o,"__LINKEDIT",data_vm+data_vmsize,bytes.next_multiple(link_size,PAGE),link_off,link_size,1,0)
+// LC_DYLD_CHAINED_FIXUPS
+bytes.put32(mut o,2147483700)
+bytes.put32(mut o,16)
+bytes.put32(mut o,fixups_off)
+bytes.put32(mut o,fixups.len())
+// LC_SYMTAB
+bytes.put32(mut o,2)
+bytes.put32(mut o,24)
+bytes.put32(mut o,0)
+bytes.put32(mut o,0)
+bytes.put32(mut o,strings_off)
+bytes.put32(mut o,8)
+// LC_DYSYMTAB
+bytes.put32(mut o,11)
+bytes.put32(mut o,80)
+bytes.resize(mut o,o.len()+72)
+// LC_LOAD_DYLINKER
+bytes.put32(mut o,14)
+bytes.put32(mut o,32)
+bytes.put32(mut o,12)
+bytes.put_str(mut o,"/usr/lib/dyld")
+bytes.resize(mut o,o.len()+7)
+// LC_BUILD_VERSION: macOS 11.0
+bytes.put32(mut o,50)
+bytes.put32(mut o,24)
+bytes.put32(mut o,1)
+bytes.put32(mut o,720896)
+bytes.put32(mut o,720896)
+bytes.put32(mut o,0)
+// LC_MAIN
+bytes.put32(mut o,2147483688)
+bytes.put32(mut o,24)
+bytes.put64(mut o,code_off+entry)
+bytes.put64(mut o,0)
+for d in dylibs{
+// LC_LOAD_DYLIB
+bytes.put32(mut o,12)
+bytes.put32(mut o,cmd_size(d))
+bytes.put32(mut o,24)
+bytes.put32(mut o,2)
+bytes.put32(mut o,65536)
+bytes.put32(mut o,65536)
+let end=o.len()+cmd_size(d)-24
+bytes.put_str(mut o,d)
+bytes.resize(mut o,end)
+}
+// LC_CODE_SIGNATURE
+bytes.put32(mut o,29)
+bytes.put32(mut o,16)
+bytes.put32(mut o,sig_off)
+bytes.put32(mut o,sig_size)
+bytes.resize(mut o,code_off)
+bytes.put_all(mut o,image)
+bytes.resize(mut o,text_size)
+bytes.put_all(mut o,got)
+bytes.resize(mut o,link_off)
+bytes.put_all(mut o,fixups)
+bytes.resize(mut o,sig_off)
+// The signature (big-endian): a SuperBlob holding one CodeDirectory.
+var s:List[Int]=[]
+be32(mut s,4208856256)
+be32(mut s,20+cd_size)
+be32(mut s,1)
+// CSSLOT_CODEDIRECTORY
+be32(mut s,0)
+be32(mut s,20)
+be32(mut s,4208856066)
+be32(mut s,cd_size)
+be32(mut s,132096)
+// adhoc | linker-signed
+be32(mut s,131074)
+// hash and identifier offsets, special slots, code slots, code limit
+be32(mut s,88+IDENT.byte_len()+1)
+be32(mut s,88)
+be32(mut s,0)
+be32(mut s,slots)
+be32(mut s,sig_off)
+// SHA-256, 4 KiB pages
+bytes.put_all(mut s,[32,2,0,12])
+be32(mut s,0)
+// scatter, team, spare, 64-bit code limit
+bytes.resize(mut s,s.len()+20)
+// executable segment: __TEXT, CS_EXECSEG_MAIN_BINARY
+be64(mut s,0)
+be64(mut s,text_size)
+be64(mut s,1)
+bytes.put_str(mut s,IDENT)
+s.push(0)
+var at=0
+while at<sig_off{
+let stop=if at+4096<sig_off{at+4096}else{sig_off}
+bytes.put_all(mut s,sha256.hash(o[at..stop]))
+at=stop
+}
+bytes.resize(mut s,sig_size)
+bytes.put_all(mut o,s)
+ok(o)
+}

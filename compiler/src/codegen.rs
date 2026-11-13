@@ -78,6 +78,42 @@ pub enum Target {
     Windows,
     /// Static Linux x86-64 executable using system calls directly.
     Linux,
+    /// macOS AArch64 executable: the Linux runtime translated to AArch64,
+    /// its system calls made through libSystem (`runtime::emit_macos`).
+    MacOS,
+}
+
+impl Target {
+    /// The executable target of the machine `siq` runs on.
+    pub fn host() -> Target {
+        if cfg!(windows) {
+            Target::Windows
+        } else if cfg!(target_os = "macos") {
+            Target::MacOS
+        } else {
+            Target::Linux
+        }
+    }
+
+    /// A `--target` name.
+    pub fn parse(name: &str) -> Option<Target> {
+        match name {
+            "windows" => Some(Target::Windows),
+            "linux" => Some(Target::Linux),
+            "macos" | "macos-arm64" => Some(Target::MacOS),
+            _ => None,
+        }
+    }
+}
+
+/// Compile a program into an executable for `target`.
+pub fn executable(prog: &Program, cx: &mut TyCtx, target: Target, opts: crate::runtime::RuntimeOptions) -> Result<Vec<u8>, Vec<String>> {
+    match target {
+        Target::Windows => crate::pe::build_exe(prog, cx, opts),
+        Target::Linux => crate::elf::build_elf(prog, cx, opts),
+        Target::MacOS => crate::macho::build_macho(prog, cx, opts),
+        Target::Jit => Err(vec!["the in-process target makes no executable".into()]),
+    }
 }
 
 /// Runtime entry points the generated code calls.
@@ -130,13 +166,17 @@ const FSCRATCH: Xmm = Xmm(15);
 /// Unsupported functions (and functions calling them) are listed in the error.
 pub fn compile(prog: &Program, cx: &mut TyCtx, target: Target, opts: crate::runtime::RuntimeOptions) -> Result<Native, Vec<String>> {
     let mut asm = Asm::new();
+    if target == Target::MacOS {
+        asm.arm = true;
+        asm.shim = Some(asm.new_label());
+    }
     let mut labels = HashMap::new();
     for i in 0..prog.funcs.len() {
         labels.insert(FuncId(i as u32), asm.new_label());
     }
     let rt = match target {
         Target::Jit => None,
-        Target::Windows | Target::Linux => {
+        Target::Windows | Target::Linux | Target::MacOS => {
             Some(Runtime { print: asm.new_label(), trap: asm.new_label(), trap_code: asm.new_label(), alloc: asm.new_label(), free: asm.new_label() })
         }
     };
@@ -183,7 +223,7 @@ pub fn compile(prog: &Program, cx: &mut TyCtx, target: Target, opts: crate::runt
         if heap.uses_sys {
             match target {
                 Target::Windows => crate::sys::emit_windows(&mut asm, rt, heap.sys, &mut strings),
-                Target::Linux => crate::sys::emit_linux(&mut asm, rt, heap.sys, &mut strings),
+                Target::Linux | Target::MacOS => crate::sys::emit_linux(&mut asm, rt, heap.sys, &mut strings),
                 Target::Jit => {}
             }
         }
@@ -194,6 +234,7 @@ pub fn compile(prog: &Program, cx: &mut TyCtx, target: Target, opts: crate::runt
     let entry = match (target, rt) {
         (Target::Windows, Some(rt)) => Some(crate::runtime::emit_windows(&mut asm, labels[&prog.main.unwrap()], rt, &mut strings, opts)),
         (Target::Linux, Some(rt)) => Some(crate::runtime::emit_linux(&mut asm, labels[&prog.main.unwrap()], rt, &mut strings, opts)),
+        (Target::MacOS, Some(rt)) => Some(crate::runtime::emit_macos(&mut asm, labels[&prog.main.unwrap()], rt, &mut strings, opts)),
         _ => None,
     };
     strings.emit(&mut asm);
@@ -1857,6 +1898,7 @@ fn pointee(cx: &TyCtx, f: &Func, args: &[Value], name: &str) -> Option<u32> {
 pub fn import_base(target: Target) -> u32 {
     match target {
         Target::Windows => crate::runtime::WINDOWS_IMPORTS.len() as u32,
+        Target::MacOS => crate::runtime::MACOS_IMPORTS.len() as u32,
         _ => 0,
     }
 }

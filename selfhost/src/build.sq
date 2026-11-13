@@ -1,4 +1,4 @@
-// Building an executable: the pipeline from source text to the bytes of a Linux or Windows program, and
+// Building an executable: the pipeline from source text to the bytes of a Linux, Windows or macOS program, and
 // writing them to disk (through the C library, since the standard library only writes text).
 use std.fs
 use std.env
@@ -11,6 +11,7 @@ use pkg.package
 use pkg.codegen
 use pkg.elf
 use pkg.pe
+use pkg.macho
 use pkg.runtime
 use pkg.x64
 extern"c"{
@@ -19,7 +20,10 @@ fn fwrite(buf:Ptr[U8],size:U64,count:U64,file:Ptr[U8])->U64
 fn fclose(file:Ptr[U8])->I32
 }
 /// Write `bytes` (values 0 to 255) to the file `path`.
-pub fn write_bytes(path:Str,bytes:List[Int])->Bool!unsafe!ffi{
+pub fn write_bytes(path:Str,bytes:List[Int])->Bool!unsafe!ffi!fs{
+// A new file: macOS keeps the code signature of a file it has run and kills the process when the
+// file is rewritten in place.
+let _gone=fs.remove(path)
 unsafe{
 let n=bytes.len()
 let buf:Ptr[U8]=Ptr.alloc(if n>0{n}else{1})
@@ -42,9 +46,9 @@ buf.free()
 good
 }
 }
-/// The executable for the program that starts at `path` (a file, possibly of a package): for Linux
-/// (`windows` false) or Windows.
-pub fn executable(path:Str,stddir:Str,windows:Bool,check_leaks:Bool,passes:Int)->Res[(List[Int],Str),List[Str]]!fs{
+/// The executable for the program that starts at `path` (a file, possibly of a package), for `target`
+/// (`codegen.TARGET_LINUX`, `TARGET_WINDOWS` or `TARGET_MACOS`).
+pub fn executable(path:Str,stddir:Str,target:Int,check_leaks:Bool,passes:Int)->Res[(List[Int],Str),List[Str]]!fs{
 let checked=match front.program_diag_at(path,stddir,true,true,passes){
 ok(r)=>r
 err(f)=>{
@@ -60,9 +64,21 @@ let m=match p.2{
 some(x)=>x
 none=>return err(["the program has no `fn main`"])
 }
-let target=if windows{codegen.TARGET_WINDOWS}else{codegen.TARGET_LINUX}
 let n=codegen.compile_native(p.1,p.0,m,p.3,target,check_leaks)?
-if windows{
+if target==codegen.TARGET_MACOS{
+var imports:List[(Str,Str)]=[]
+for name in runtime.macos_imports(){
+imports.push(("c",name))
+}
+for im in n.imports{
+imports.push(im)
+}
+return match macho.link(n.a.code,n.entry,n.a.relocs,n.data_size,imports){
+ok(bytes)=>ok((bytes,warnings))
+err(e)=>err([e])
+}
+}
+if target==codegen.TARGET_WINDOWS{
 let g=pe.group_imports(n.imports)
 let base=runtime.windows_imports().len()
 var relocs:List[x64.Reloc]=[]
@@ -113,15 +129,19 @@ return c
 }
 "compiler/std"
 }
-/// `selfhost build [PATH] [-o OUT] [--target windows|linux] [--std DIR] [--check-leaks]`: compile the file
+/// `selfhost build [PATH] [-o OUT] [--target windows|linux|macos] [--std DIR] [--check-leaks]`: compile the file
 /// or package at PATH (a directory with a `siq.toml`, or a file of a package; the working directory when
 /// absent). The output defaults to `target/NAME` of a package, or the file with its extension replaced.
 pub fn cli(args:List[Str])!fs!env!io!unsafe!ffi{
 var path="."
 var out=""
-var windows=match env.get("OS"){
-some(os)=>os=="Windows_NT"
-none=>false
+// The host's target: Windows by its environment, macOS by its dynamic loader.
+var target=match env.get("OS"){
+some(os)=>if os=="Windows_NT"{codegen.TARGET_WINDOWS}else{codegen.TARGET_LINUX}
+none=>codegen.TARGET_LINUX
+}
+if target==codegen.TARGET_LINUX and fs.exists("/usr/lib/dyld"){
+target=codegen.TARGET_MACOS
 }
 var std_given=""
 var leaks=false
@@ -139,11 +159,13 @@ out=v
 }else if a=="--std"{
 std_given=v
 }else if v=="windows"{
-windows=true
+target=codegen.TARGET_WINDOWS
 }else if v=="linux"{
-windows=false
+target=codegen.TARGET_LINUX
+}else if v=="macos" or v=="macos-arm64"{
+target=codegen.TARGET_MACOS
 }else{
-fail("unknown target `{v}`; expected `windows` or `linux`")
+fail("unknown target `{v}`; expected `windows`, `linux` or `macos`")
 }
 k+=2
 }else if a=="--check-leaks"{
@@ -190,13 +212,13 @@ err(_)=>fail("cannot read `{root}/siq.toml`")
 if out.is_empty(){
 if not name.is_empty(){
 let _made=fs.create_dir("{root}/target")
-out="{root}/target/{name}{if windows{".exe"}else{""}}"
+out="{root}/target/{name}{if target==codegen.TARGET_WINDOWS{".exe"}else{""}}"
 }else{
 let stem=if path.ends_with(".sq"){path.byte_slice(0,path.byte_len()-3)}else{path}
-out="{stem}{if windows{".exe"}else{""}}"
+out="{stem}{if target==codegen.TARGET_WINDOWS{".exe"}else{""}}"
 }
 }
-match executable(main_path,std_dir(std_given),windows,leaks,passes){
+match executable(main_path,std_dir(std_given),target,leaks,passes){
 ok(built)=>{
 let bytes=built.0
 if built.1!=""{

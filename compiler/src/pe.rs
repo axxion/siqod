@@ -144,7 +144,7 @@ pub fn link(img: &Image) -> Result<Vec<u8>, String> {
                 let v = i32::try_from(target + r.addend - p).map_err(|_| "relocation out of range")?;
                 code[r.offset..r.offset + 4].copy_from_slice(&v.to_le_bytes());
             }
-            RelocKind::Abs64 => return Err("absolute relocations need base relocations".into()),
+            _ => return Err("absolute and AArch64 relocations do not apply to PE images".into()),
         }
     }
 

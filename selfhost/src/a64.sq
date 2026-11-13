@@ -1,0 +1,250 @@
+// AArch64 instruction words, as `compiler/src/a64.rs`. The ARM64 backend reuses the x86-64 code
+// generator: `x64.Asm` with `arm` set translates each x86-64 instruction it is asked for into one or a
+// few AArch64 instructions built here. The sixteen x86-64 registers map to fixed AArch64 registers
+// chosen so that the System V argument registers are the AAPCS64 ones (rdi = x0, rsi = x1, ...) and
+// the registers System V callees preserve are preserved by C callees too (rbx, rbp, r12-r15 in
+// x19-x23 and x29). The x86-64 stack pointer is x28: the generated code pushes 8-byte words, which
+// the 16-byte aligned `sp` does not allow, so `sp` is set from x28 only for calls into C.
+// The AArch64 register of each x86-64 register (rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8-r15).
+pub fn gpr(r:Int)->Int{
+[8,3,2,19,28,29,1,0,4,5,6,7,20,21,22,23][r]
+}
+// Scratch registers of the translation: x16 for results, x17 for addresses, x9 for memory operands.
+pub const T0=16
+pub const T1=17
+pub const T2=9
+// Scratch register for immediates the instructions cannot hold.
+pub const T3=10
+// The x86-64 stack pointer.
+pub const SP=28
+// The zero register (or `sp`, depending on the instruction).
+pub const ZR=31
+pub const LR=30
+// The AArch64 register of an XMM register: xmm0-7 are the AAPCS64 argument registers v0-v7,
+// xmm8-15 the caller-saved v16-v23.
+pub fn fpr(x:Int)->Int{
+if x<8{x}else{x+8}
+}
+// Condition codes.
+pub const EQ=0
+pub const NE=1
+pub const HS=2
+pub const LO=3
+pub const MI=4
+pub const PL=5
+pub const VS=6
+pub const VC=7
+pub const HI=8
+pub const LS=9
+pub const GE=10
+pub const LT=11
+pub const GT=12
+pub const LE=13
+pub const NOP=3573751839
+pub const BRK=3558866944
+pub const UDF=0
+fn sf(wide:Bool)->Int{
+if wide{2147483648}else{0}
+}
+fn bit(b:Bool)->Int{
+if b{1}else{0}
+}
+// `add`/`sub` (`op` 0/1), flag-setting with `s`, of a shifted register.
+pub fn addsub_rr(wide:Bool,op:Int,s:Bool,d:Int,n:Int,m:Int,shift:Int,amount:Int)->Int{
+sf(wide)|(op<<30)|(bit(s)<<29)|(11<<24)|(shift<<22)|(m<<16)|(amount<<10)|(n<<5)|d
+}
+// `add`/`sub` of a 12-bit immediate, shifted left by 12 with `hi`.
+pub fn addsub_ri(wide:Bool,op:Int,s:Bool,d:Int,n:Int,imm:Int,hi:Bool)->Int{
+sf(wide)|(op<<30)|(bit(s)<<29)|(34<<23)|(bit(hi)<<22)|(imm<<10)|(n<<5)|d
+}
+// `cmp xn, wm, sxtw`: compare with a sign-extended 32-bit register.
+pub fn cmp_sxtw(n:Int,m:Int)->Int{
+sf(true)|(1<<30)|(1<<29)|(89<<21)|(m<<16)|(6<<13)|(n<<5)|ZR
+}
+// Logical operation (`opc`: 0 and, 1 orr, 2 eor, 3 ands) of a shifted register, inverted with `inv`
+// (bic, orn, eon).
+pub fn logic_rr(wide:Bool,opc:Int,inv:Bool,d:Int,n:Int,m:Int,shift:Int,amount:Int)->Int{
+sf(wide)|(opc<<29)|(10<<24)|(shift<<22)|(bit(inv)<<21)|(m<<16)|(amount<<10)|(n<<5)|d
+}
+// Logical operation with an immediate encoded by `bitmask`.
+pub fn logic_ri(wide:Bool,opc:Int,d:Int,n:Int,f:(Int,Int,Int))->Int{
+sf(wide)|(opc<<29)|(36<<23)|(f.0<<22)|(f.1<<16)|(f.2<<10)|(n<<5)|d
+}
+// `a >> k` with zeros shifted in, for 0 < k < 64.
+fn lsr(a:Int,k:Int)->Int{
+let mask=if k==1{9223372036854775807}else{(1<<(64-k))-1}
+(a>>k)&mask
+}
+fn ones(v:Int)->Int{
+var n=0
+var x=v
+for _k in 0..64{
+n+=x&1
+x=x>>1
+}
+n
+}
+// The (N, immr, imms) fields of a logical immediate, if `v` (its low 32 bits unless `wide`) is a
+// rotated run of ones repeated in elements of 2 to 64 bits.
+pub fn bitmask(v0:Int,wide:Bool)->Opt[(Int,Int,Int)]{
+let v=if wide{v0}else{(v0&4294967295)|(v0<<32)}
+if v==0 or v==-1{
+return none
+}
+var e=64
+while e>2{
+let h=e/2
+let mask=(1<<h)-1
+if(v&mask)!=(lsr(v,h)&mask){
+break
+}
+e=h
+}
+let mask=if e==64{-1}else{(1<<e)-1}
+let elt=v&mask
+let n=ones(elt)
+let run=lsr(-1,64-n)
+for r in 0..e{
+let rot=if r==0{elt}else{((elt<<r)|lsr(elt,e-r))&mask}
+if rot==run{
+return some((bit(e==64),r,((-2*e)&63)|(n-1)))
+}
+}
+none
+}
+// `adc`/`sbc` (`op` 0/1), flag-setting with `s`.
+pub fn adc(wide:Bool,op:Int,s:Bool,d:Int,n:Int,m:Int)->Int{
+sf(wide)|(op<<30)|(bit(s)<<29)|(208<<21)|(m<<16)|(n<<5)|d
+}
+// `movn`/`movz`/`movk` (`opc` 0/2/3) of a 16-bit chunk at position `hw`.
+pub fn movw(wide:Bool,opc:Int,d:Int,imm:Int,hw:Int)->Int{
+sf(wide)|(opc<<29)|(37<<23)|(hw<<21)|(imm<<5)|d
+}
+// Bitfield move (`opc`: 0 sbfm, 1 bfm, 2 ubfm).
+pub fn bfm(wide:Bool,opc:Int,d:Int,n:Int,immr:Int,imms:Int)->Int{
+sf(wide)|(opc<<29)|(38<<23)|(bit(wide)<<22)|(immr<<16)|(imms<<10)|(n<<5)|d
+}
+// Shift by a register (`op`: 0 lslv, 1 lsrv, 2 asrv).
+pub fn shiftv(wide:Bool,op:Int,d:Int,n:Int,m:Int)->Int{
+sf(wide)|(214<<21)|(m<<16)|(2<<12)|(op<<10)|(n<<5)|d
+}
+// `madd` (`sub` false) or `msub`: d = a +- n * m.
+pub fn madd(wide:Bool,sub:Bool,d:Int,n:Int,m:Int,a:Int)->Int{
+sf(wide)|(27<<24)|(m<<16)|(bit(sub)<<15)|(a<<10)|(n<<5)|d
+}
+// High 64 bits of a 128-bit product, signed or unsigned.
+pub fn mulh(signed:Bool,d:Int,n:Int,m:Int)->Int{
+(if signed{2604662784}else{2613051392})|(m<<16)|(ZR<<10)|(n<<5)|d
+}
+// `smull xd, wn, wm`.
+pub fn smull(d:Int,n:Int,m:Int)->Int{
+2602565632|(m<<16)|(ZR<<10)|(n<<5)|d
+}
+// `udiv`/`sdiv`.
+pub fn div(wide:Bool,signed:Bool,d:Int,n:Int,m:Int)->Int{
+sf(wide)|448792576|(bit(signed)<<10)|(m<<16)|(n<<5)|d
+}
+// `csel` (or `csinc` with `inc`): d = cond ? n : m (+ 1).
+pub fn csel(wide:Bool,inc:Bool,d:Int,n:Int,m:Int,cond:Int)->Int{
+sf(wide)|444596224|(m<<16)|(cond<<12)|(bit(inc)<<10)|(n<<5)|d
+}
+// Loads and stores: `size` 0-3 (bytes to doublewords), `opc` 0 store, 1 load, 2 load sign-extended to
+// 64 bits; `fp` for floating-point registers.
+pub fn ldst_imm(size:Int,fp:Bool,opc:Int,t:Int,n:Int,scaled:Int)->Int{
+956301312|(size<<30)|(bit(fp)<<26)|(opc<<22)|(scaled<<10)|(n<<5)|t
+}
+// Unscaled 9-bit signed offset (`ldur`/`stur`).
+pub fn ldst_unscaled(size:Int,fp:Bool,opc:Int,t:Int,n:Int,off:Int)->Int{
+939524096|(size<<30)|(bit(fp)<<26)|(opc<<22)|((off&511)<<12)|(n<<5)|t
+}
+// Pre-indexed (`[n, #off]!`) or post-indexed (`[n], #off`) 64-bit access.
+pub fn ldst_index(opc:Int,pre:Bool,t:Int,n:Int,off:Int)->Int{
+939525120|(3<<30)|(bit(pre)<<11)|(opc<<22)|((off&511)<<12)|(n<<5)|t
+}
+// Register offset, `m` shifted left by the access size with `scaled`.
+pub fn ldst_reg(size:Int,fp:Bool,opc:Int,t:Int,n:Int,m:Int,scaled:Bool)->Int{
+941623296|(size<<30)|(bit(fp)<<26)|(opc<<22)|(m<<16)|(3<<13)|(bit(scaled)<<12)|(n<<5)|t
+}
+// `adr` with a byte offset, or `adrp` with a page offset.
+pub fn adr(page:Bool,d:Int,off:Int)->Int{
+(bit(page)<<31)|268435456|((off&3)<<29)|(((off>>2)&524287)<<5)|d
+}
+// `b` or `bl` with an offset in instructions.
+pub fn branch(link:Bool,off:Int)->Int{
+(if link{2483027968}else{335544320})|(off&67108863)
+}
+// `b.cond` with an offset in instructions.
+pub fn bcond(cond:Int,off:Int)->Int{
+1409286144|((off&524287)<<5)|cond
+}
+// `br`, `blr`.
+pub fn branch_reg(link:Bool,n:Int)->Int{
+(if link{3594452992}else{3592355840})|(n<<5)
+}
+// `ret xn` (a return predicted through the return stack).
+pub fn ret(n:Int)->Int{
+3596550144|(n<<5)
+}
+// Scalar floating-point arithmetic (`op`: 0 mul, 1 div, 2 add, 3 sub), double or single.
+pub fn farith(double:Bool,op:Int,d:Int,n:Int,m:Int)->Int{
+505415680|(bit(double)<<22)|(m<<16)|(op<<12)|(n<<5)|d
+}
+pub fn fsqrt(double:Bool,d:Int,n:Int)->Int{
+505528320|(bit(double)<<22)|(n<<5)|d
+}
+pub fn fcmp(double:Bool,n:Int,m:Int)->Int{
+505421824|(bit(double)<<22)|(m<<16)|(n<<5)
+}
+pub fn fcsel(double:Bool,d:Int,n:Int,m:Int,cond:Int)->Int{
+505416704|(bit(double)<<22)|(m<<16)|(cond<<12)|(n<<5)|d
+}
+// `fmov dd, dn`.
+pub fn fmov(d:Int,n:Int)->Int{
+509624320|(n<<5)|d
+}
+// `fmov dd, xn` (`to_fp`) or `fmov xd, dn`.
+pub fn fmov_gen(to_fp:Bool,d:Int,n:Int)->Int{
+(if to_fp{2657550336}else{2657484800})|(n<<5)|d
+}
+// `scvtf dd, xn`.
+pub fn scvtf(d:Int,n:Int)->Int{
+2657222656|(n<<5)|d
+}
+// `fcvtzs xd, dn`.
+pub fn fcvtzs(d:Int,n:Int)->Int{
+2658664448|(n<<5)|d
+}
+// `fcvt`: single to double (`widen`) or double to single.
+pub fn fcvt(widen:Bool,d:Int,n:Int)->Int{
+(if widen{505593856}else{509755392})|(n<<5)|d
+}
+// `eor vd.8b, vn.8b, vm.8b`.
+pub fn eor_vec(d:Int,n:Int,m:Int)->Int{
+773856256|(m<<16)|(n<<5)|d
+}
+// `add d, n, #0`, which reads or writes `sp` as register 31.
+pub fn mov_sp(d:Int,n:Int)->Int{
+addsub_ri(true,0,false,d,n,0,false)
+}
+// ------------------------------------------------------------------ tests
+test"words"{
+// Checked against an assembler.
+assert addsub_rr(true,0,true,8,8,3,0,0)==2869100808
+assert addsub_ri(true,1,true,ZR,8,5,false)==4043314463
+assert logic_rr(true,1,false,0,ZR,1,0,0)==2852193248
+assert movw(true,2,8,4660,1)==3533850248
+assert ldst_index(0,true,16,28,-8)==4162817936
+assert ldst_index(1,false,LR,28,8)==4164978590
+assert bfm(true,2,8,8,0,7)==3544194312
+assert csel(false,true,16,ZR,ZR,NE)==446633968
+assert farith(true,2,0,0,1)==509683712
+assert mulh(true,16,8,3)==2604891408
+}
+test"logical immediates"{
+assert bitmask(255,true)==some((1,0,7))
+assert bitmask(-16,true)==some((1,60,59))
+assert bitmask(6148914691236517205,true)==some((0,0,60))
+assert bitmask(65535,false)==some((0,0,15))
+assert bitmask(0,true)==none
+assert bitmask(5,true)==none
+}
