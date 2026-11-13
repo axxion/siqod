@@ -1344,7 +1344,7 @@ fn the_siqod_compiler_compiles_itself_and_the_result_compiles_itself_to_the_same
     let mut stage2_host = None;
     for target in ["windows", "linux", "macos"] {
         // The Rust compiler's executable of the package.
-        let reference = scratch.join(format!("rust{}", ext(target)));
+        let reference = scratch.join(format!("rust-{target}{}", ext(target)));
         let out = std::process::Command::new(env!("CARGO_BIN_EXE_siq")).current_dir(&dir).arg("build").arg("--target").arg(target).arg("-o").arg(&reference).output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         let want = std::fs::read(&reference).unwrap();
@@ -1362,7 +1362,7 @@ fn the_siqod_compiler_compiles_itself_and_the_result_compiles_itself_to_the_same
     for target in ["windows", "linux", "macos"] {
         let stage3 = scratch.join(format!("stage3-{target}{}", ext(target)));
         compile_selfhost(&stage2, target, &stage3);
-        let want = std::fs::read(scratch.join(format!("rust{}", ext(target)))).unwrap();
+        let want = std::fs::read(scratch.join(format!("rust-{target}{}", ext(target)))).unwrap();
         let got = std::fs::read(&stage3).unwrap();
         assert!(want == got, "stage 3 for {target} differs from the Rust compiler's executable (lengths {} and {})", want.len(), got.len());
     }
@@ -1955,7 +1955,9 @@ fn package_diagnostics_in_siqod_match_rust() {
         }
         let want = std::process::Command::new(env!("CARGO_BIN_EXE_siq")).current_dir(&dir).arg("check").output().unwrap();
         let prefix = format!("{}/", dir.display().to_string().replace('\\', "/"));
-        let want = String::from_utf8_lossy(&want.stderr).replace("\r\n", "\n").replace('\\', "/").replace(&prefix, "");
+        // macOS reaches the temporary directory through a link (`/var` is `/private/var`).
+        let real = format!("{}/", std::fs::canonicalize(&dir).unwrap().display().to_string().replace('\\', "/"));
+        let want = String::from_utf8_lossy(&want.stderr).replace("\r\n", "\n").replace('\\', "/").replace(&real, "").replace(&prefix, "");
         let got = std::process::Command::new(&exe).current_dir(&dir).arg("check").arg("--std").arg(&std_dir).output().unwrap();
         let got = String::from_utf8_lossy(&got.stdout).replace("\r\n", "\n");
         assert!(want.trim_end() == got.trim_end(), "{label}: the package reports differ\n{}", first_difference(&want, &got));
