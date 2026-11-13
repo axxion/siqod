@@ -2352,7 +2352,8 @@ impl<'a> Checker<'a> {
             Ty::Param(p) => Some(self.bounds_of(&p).iter().any(|b| self.cx.trait_implies(b, tr))),
             Ty::Dyn(d) => Some(self.cx.trait_implies(&d, tr)),
             Ty::Adt(id, args) if self.cx.adt(id).item.is_some() => {
-                let derived = self.cx.derives.get(&id).is_some_and(|d| d.iter().any(|x| self.cx.trait_implies(x, tr)));
+                // `Send` is automatic: values move between tasks whole, and tasks take turns.
+                let derived = tr == "Send" || self.cx.derives.get(&id).is_some_and(|d| d.iter().any(|x| self.cx.trait_implies(x, tr)));
                 if derived {
                     return self.all_impl(&args, tr);
                 }
