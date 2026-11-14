@@ -2099,7 +2099,7 @@ fn inst_kind(i: &Inst, f: &Func, cx: &TyCtx) -> Kind {
         Inst::Reuse(..) => Kind::CallInside,
         Inst::Builtin(n, args) => match n.as_str() {
             "list" | "List.with_capacity" => Kind::CallInside,
-            n if n.ends_with(".to") => Kind::Pure,
+            n if n.ends_with(".to") || is_wrap(n) => Kind::Pure,
             n if n.starts_with("memo.") => Kind::Pure,
             "Str.byte_len" | "Str.byte_at" | "Char.code" | "Char.from_code_unchecked" | "List.sum" | "Float.bits" | "F32.bits" | "Float.from_bits" => Kind::Pure,
             // Reading a C struct allocates the Siqod value.
@@ -2149,6 +2149,11 @@ fn is_list(cx: &TyCtx, t: TyId) -> bool {
     matches!(cx.get(t), Ty::Builtin(crate::types::Builtin::List, _))
 }
 
+/// `wrap_add`, `wrap_sub` or `wrap_mul` of an integer type.
+fn is_wrap(n: &str) -> bool {
+    n.ends_with(".wrap_add") || n.ends_with(".wrap_sub") || n.ends_with(".wrap_mul")
+}
+
 /// Library operations the native backend implements.
 fn builtin_supported(name: &str, args: &[Value], f: &Func, cx: &TyCtx, ret: TyId) -> bool {
     let ty = |i: usize| args.get(i).map(|a| f.ty(*a));
@@ -2161,6 +2166,7 @@ fn builtin_supported(name: &str, args: &[Value], f: &Func, cx: &TyCtx, ret: TyId
         "Ptr.alloc" => matches!(cx.get(ret), Ty::Builtin(crate::types::Builtin::Ptr, a) if cx.mem_size(a[0]).is_some()),
         "Ptr.offset" | "Ptr.read" | "Ptr.write" => pointee(cx, f, args, name).is_some(),
         "Float.bits" | "F32.bits" | "Float.from_bits" => true,
+        n if is_wrap(n) => true,
         n if n.starts_with("memo.table.") => true,
         "memo.load" | "memo.store" => true,
         "List.sum" => ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Builtin(crate::types::Builtin::List, a) if matches!(cx.get(a[0]), Ty::Int(IntTy::I64) | Ty::Float(crate::types::FloatTy::F64)))),
@@ -3459,6 +3465,33 @@ impl<'a> FnGen<'a> {
                 }
             }
             n if n.starts_with("task.sys_") => self.task_builtin(v, n, args),
+            n if is_wrap(n) => {
+                // The 64-bit operation (its low bits are the same signed or not), then the
+                // type's width, as the interpreter wraps.
+                self.load(Reg::RAX, args[0]);
+                self.load(Reg::RCX, args[1]);
+                match &n[n.len() - 3..] {
+                    "add" => self.a.alu_rr(Alu::Add, Size::B64, Reg::RAX, Reg::RCX),
+                    "sub" => self.a.alu_rr(Alu::Sub, Size::B64, Reg::RAX, Reg::RCX),
+                    _ => self.a.imul_rr(Size::B64, Reg::RAX, Reg::RCX),
+                }
+                if let Ty::Int(t) = *self.cx.get(self.f.ty(v)) {
+                    let size = match t.bits() {
+                        8 => Some(Size::B8),
+                        16 => Some(Size::B16),
+                        32 => Some(Size::B32),
+                        _ => None,
+                    };
+                    if let Some(size) = size {
+                        if t.signed() {
+                            self.a.movsx_rr(size, Reg::RAX, Reg::RAX);
+                        } else {
+                            self.a.movzx_rr(size, Reg::RAX, Reg::RAX);
+                        }
+                    }
+                }
+                self.store(v, Reg::RAX);
+            }
             "Float.from_bits" => {
                 self.load(Reg::RAX, args[0]);
                 self.a.movq_xr(Xmm(0), Reg::RAX);

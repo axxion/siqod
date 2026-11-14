@@ -475,6 +475,17 @@ fn prefixes_and_suffixes_may_end_inside_a_character() {
 ");
 }
 
+/// `wrap_add`, `wrap_sub` and `wrap_mul` on every integer type wrap modulo 2^bits natively as in the
+/// interpreter, and FNV-1a is a wrapping product.
+#[test]
+fn wrapping_arithmetic() {
+    let out = same("wrapping", include_str!("lib/wrapping.sq"));
+    assert_eq!(
+        out,
+        "-9223372036854775808 9223372036854775806 9223372036854775807\n-9223372036854775806 9223372036854775806 0\n579 -333 56088\n1 18446744073709551613 18446744073709551614\n1 18446744073709551615 0\n-128 126 127\n127 -127 -128\n44 100 32\n1 255 0\n-5536 0 -5888\n3 65535 2\n-2147483647 2147483645 -2\n205032704 3500000000 1321730048\n-6615550055289275125\n-9223372036854775808\n"
+    );
+}
+
 #[test]
 fn arithmetic_with_constants_and_fused_branches() {
     let out = same("arith-edges", include_str!("lib/arith_edges.sq"));

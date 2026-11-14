@@ -130,6 +130,11 @@ const MEMO_BUILTINS: &[&str] = &[
     "Char.from_code_unchecked", "Float.bits", "F32.bits", "Float.from_bits", "math.sqrt",
 ];
 
+/// Whether a library operation counts as pure (`MEMO_BUILTINS`, conversions, wrapping arithmetic).
+fn memo_builtin(n: &str) -> bool {
+    MEMO_BUILTINS.contains(&n) || n.ends_with(".to") || n.ends_with(".wrap_add") || n.ends_with(".wrap_sub") || n.ends_with(".wrap_mul")
+}
+
 /// Which functions have no effect but their result: they use no foreign call, no assembly, no call of an
 /// unknown closure and only the library operations above, and call only such functions.
 fn pure_functions(prog: &Program) -> Vec<bool> {
@@ -141,7 +146,7 @@ fn pure_functions(prog: &Program) -> Vec<bool> {
             for &v in &blk.insts {
                 match &f.values[v.0 as usize].def {
                     ValueDef::Inst(Inst::Asm(_) | Inst::CallExtern(..) | Inst::CallIndirect(..)) => pure[i] = false,
-                    ValueDef::Inst(Inst::Builtin(name, _)) if !(MEMO_BUILTINS.contains(&name.as_str()) || name.ends_with(".to")) => pure[i] = false,
+                    ValueDef::Inst(Inst::Builtin(name, _)) if !memo_builtin(name) => pure[i] = false,
                     ValueDef::Inst(Inst::Call(g, _)) => calls[i].push(g.0 as usize),
                     _ => {}
                 }

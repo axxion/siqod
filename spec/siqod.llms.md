@@ -44,7 +44,7 @@ No shadowing: a name has one meaning per function (`let x` twice is an error). U
 | `(A, B)` | tuples; `()` is unit |
 
 - No implicit conversions. Convert numbers with `x.to[Float]()`, `n.to[I32]()`: floats truncate toward zero; a value that does not fit panics.
-- Integer literals never become floats (`2.0`, not `2`). Overflow, division by zero and out-of-bounds indexing panic.
+- Integer literals never become floats (`2.0`, not `2`). Overflow, division by zero and out-of-bounds indexing panic; `a.wrap_add(b)`, `wrap_sub`, `wrap_mul` wrap instead.
 - As in Python: `a + b` joins two `Str` or two lists (also `s += t`), `s * n` and `n * xs` repeat (`[0] * n`), `a ** n` is the power (`Int ** Int`, `Float ** Int`; right-associative, binds tighter than a unary minus: `-2 ** 2` is `-4`; a negative `Int` exponent and overflow panic).
 - Floats print in the shortest exact form: `0.1`, `1.0`, `1e16`, `1.5e-5`.
 - Strings interpolate with braces: `"total: {a + b}"`. Write `\{` for a literal brace. Strings inside braces need no escaping: `"{xs.join(", ")}"`.
@@ -283,7 +283,7 @@ Res[T,E]: unwrap()  expect(why)  unwrap_or(x)  is_ok()  is_err()  ok() -> Opt[T]
 numbers:  x.to[T]()   Int: abs()  min(b)  max(b)  pow(e)  gcd(b)  digits() -> List[Int]  radix(base) -> Str  bin()  hex()
 ```
 
-Use these, not loops: `xs.sum()`, `xs.prod()`, `xs.min().unwrap()`, `xs.max().unwrap()`, `xs.max_by(_.len())` (the element with the largest key; `min_by` likewise), `xs.sort_by(_.1)`, `abs(n)`, `xs.zip(ys)`, `xs.chunks(3)`, `for (i, x) in xs.enumerate()`, `s.swapcase()`. A `Set` or `Map` may have tuple keys (grids): `seen.insert((y, x))`, `seen.contains((y, x))`, `for (dy, dx) in [(-1, 0), (1, 0), (0, -1), (0, 1)]`.
+Use these, not loops: `xs.sum()`, `xs.prod()`, `xs.min().unwrap()`, `xs.max().unwrap()`, `xs.max_by(_.len())` (largest key; `min_by` likewise), `xs.sort_by(_.1)`, `abs(n)`, `xs.zip(ys)`, `xs.chunks(3)`, `for (i, x) in xs.enumerate()`, `s.swapcase()`. A `Set` or `Map` may have tuple keys (grids): `seen.insert((y, x))`, `for (dy, dx) in [(-1, 0), (1, 0), (0, -1), (0, 1)]`.
 
 `split("")` splits on runs of whitespace; `trim`, `upper`, `lower` act on ASCII. Slices `s[a..b]`, `xs[a..b]` count characters and elements and panic when out of bounds. `sort` orders ascending. `Map` and `Set` iterate in key order.
 Mutating methods (`push`, `sort`, `insert`, ...) need a `var`.

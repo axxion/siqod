@@ -784,6 +784,15 @@ impl<'p> Interp<'p> {
             }
             "List.with_capacity" => Val::List(Rc::new(Vec::with_capacity(int(&a[0])?.clamp(0, 1 << 20) as usize))),
             n if n.ends_with(".to") => self.convert(&a[0], ret)?,
+            n if n.ends_with(".wrap_add") || n.ends_with(".wrap_sub") || n.ends_with(".wrap_mul") => {
+                let (x, y) = (int(&a[0])?, int(&a[1])?);
+                let r = match &n[n.len() - 3..] {
+                    "add" => x.wrapping_add(y),
+                    "sub" => x.wrapping_sub(y),
+                    _ => x.wrapping_mul(y),
+                };
+                Val::Int(wrap_to(r, self.int_ty(ret).unwrap_or(IntTy::I64)))
+            }
             "task.sys_global" => Val::Int(self.global),
             "task.sys_set_global" => {
                 self.global = int(&a[0])?;
@@ -1195,6 +1204,13 @@ fn opt(v: Option<Val>) -> Val {
         Some(x) => Val::Variant(0, Rc::new(vec![x])),
         None => Val::Variant(1, Rc::new(vec![])),
     }
+}
+
+/// `x` modulo 2^bits of `it`, as a value of `it`.
+fn wrap_to(x: i128, it: IntTy) -> i128 {
+    let bits = it.bits() as i128;
+    let r = x & ((1i128 << bits) - 1);
+    if it.signed() && r >> (bits - 1) & 1 == 1 { r - (1i128 << bits) } else { r }
 }
 
 fn int(v: &Val) -> R<i128> {

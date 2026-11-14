@@ -151,7 +151,7 @@ test "greet without email" {
 There are no implicit conversions. `x.to[F64]()` converts explicitly. Integer literals adapt to any integer type and float literals to any float type, but an integer literal never becomes a float: `x * 2` with `x: Float` is an error whose fix is `2.0`.
 
 ### 3.2 Numeric safety
-- Integer overflow panics in every build mode. Other behavior is opt-in: `wrap_add`, `sat_add`, `checked_add`.
+- Integer overflow panics in every build mode. Other behavior is opt-in, by method: `a.wrap_add(b)`, `wrap_sub` and `wrap_mul` compute modulo 2^bits of the type (every integer type; the low 64 bits of the product, then the type's width). **[open]** `sat_add`, `checked_add`.
 - Division by zero and out-of-bounds indexing panic. Checks the compiler can prove redundant are removed.
 
 ### 3.3 Structs and enums
