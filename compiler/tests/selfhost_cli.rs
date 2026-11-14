@@ -890,12 +890,15 @@ fn errors_in_a_library_module_are_reported() {
     }
     let csv = std::fs::read_to_string(std_dir().join("csv.sq")).unwrap();
     std::fs::write(dir.join("p.sq"), "use std.csv\npub fn main() {\n    print(csv.write([]))\n}\n").unwrap();
-    // A syntax error, then a type that does not exist.
-    for (broken, what) in [(csv.replacen("pub fn ", "pub fn (", 1), "csv.sq:4:"), (csv.replacen("Res[List[List[Str]],Str]", "Res[List[List[Nope]],Str]", 1), "csv.sq:4:")] {
+    // A syntax error, a type that does not exist, and a place passed `mut` and read in one call (the ownership
+    // checks run over the library too, as in the Rust compiler).
+    let exclusive = format!("{csv}fn shared(mut a:Str,b:Str){{\n}}\nfn both(){{\nvar s=\"a\"\ncsv.shared(mut s,s)\n}}\n");
+    let line = csv.lines().count() + 5;
+    for (broken, what) in [(csv.replacen("pub fn ", "pub fn (", 1), "csv.sq:4:".to_string()), (csv.replacen("Res[List[List[Str]],Str]", "Res[List[List[Nope]],Str]", 1), "csv.sq:4:".to_string()), (exclusive, format!("csv.sq:{line}:"))] {
         std::fs::write(lib.join("csv.sq"), broken).unwrap();
         let o = Command::new(&exe).current_dir(&dir).args(["check", "p.sq", "--std"]).arg(&lib).output().unwrap();
         let out = text(&o.stdout);
         assert_ne!(o.status.code(), Some(0), "{out}");
-        assert!(out.contains("error[E0217]: the standard library does not compile: ") && out.contains(what), "{out}");
+        assert!(out.contains("error[E0217]: the standard library does not compile: ") && out.contains(&what), "{out}");
     }
 }
