@@ -409,12 +409,17 @@ fn bounds_checks_go_where_the_index_is_proven() {
     let make = |loop_: &str| format!("fn f(xs: List[Int], ys: List[Int], n: Int) -> Int {{\n    var t = 0\n{loop_}    t\n}}\npub fn main() -> Int {{\n    f([1, 2, 3], [4], 3)\n}}\n");
     let text = |loop_: &str| func(&sir(&make(loop_), opt::ALL), "f");
     // A counter below the length of the list it indexes.
-    let t = text("    for i in 0..xs.len() {\n        t += xs[i]\n    }\n");
+    let t = text("    for i in 0..xs.len() {\n        t += xs[i] * 2\n    }\n");
     assert!(t.contains("index_unchecked") && !t.contains("builtin index("), "{t}");
+    // A plain sum of the list becomes `List.sum_from` (V.3).
+    let t = text("    for i in 0..xs.len() {\n        t += xs[i]\n    }\n");
+    assert!(t.contains("List.sum_from(") && !t.contains("index"), "{t}");
     let t = text("    var i = 1\n    while i < xs.len() {\n        t += xs[i]\n        i += 2\n    }\n");
     assert!(t.contains("index_unchecked") && !t.contains("builtin index("), "{t}");
-    let t = text("    for x in xs {\n        t += x\n    }\n");
+    let t = text("    for x in xs {\n        t += x * 2\n    }\n");
     assert!(t.contains("index_unchecked"), "{t}");
+    let t = text("    for x in xs {\n        t += x\n    }\n");
+    assert!(t.contains("List.sum_from("), "{t}");
     // Not proven: another bound, another list, a bound one past the length, a counter that starts below
     // zero, a list that is replaced in the loop.
     for l in [
@@ -428,7 +433,7 @@ fn bounds_checks_go_where_the_index_is_proven() {
         assert!(!t.contains("index_unchecked"), "{l}\n{t}");
     }
     // The index in the loop at hand only: after the loop the check stays.
-    let t = text("    for i in 0..xs.len() {\n        t += xs[i]\n    }\n    t += xs[n]\n");
+    let t = text("    for i in 0..xs.len() {\n        t += xs[i] * 2\n    }\n    t += xs[n]\n");
     assert!(t.contains("index_unchecked") && t.contains("builtin index("), "{t}");
 }
 

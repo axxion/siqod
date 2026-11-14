@@ -582,6 +582,16 @@ fn simd_vectors() {
     assert_eq!(out, include_str!("lib/simd.out").replace("\r\n", "\n"));
 }
 
+/// V.3: sums of lists of `Int`s with SIMD (`List.sum` and the loops the optimizer turns into `List.sum_from`),
+/// where no partial sum can overflow and one at a time otherwise; `find` and `split` sixteen bytes at a time.
+#[test]
+fn simd_sums_and_searches() {
+    let out = same("simd-sums", include_str!("lib/simd_sums.sq"));
+    assert_eq!(out, include_str!("lib/simd_sums.out").replace("\r\n", "\n"));
+    let out = same("simd-find", include_str!("lib/simd_find.sq"));
+    assert_eq!(out, include_str!("lib/simd_find.out").replace("\r\n", "\n"));
+}
+
 #[test]
 fn float_lists_push_set_insert_and_map_values() {
     let out = same("float-lists", include_str!("lib/float_lists.sq"));

@@ -2773,7 +2773,7 @@ impl FnGen<'_> {
                 let r = self.src(args[0], Reg::RAX);
                 self.a.vsplat(p, x0, r);
             }
-            "load" => {
+            "load" | "load_text" => {
                 // List elements are 8-byte words from offset 24; bytes start at offset 16.
                 let l = self.src(args[0], Reg::RCX);
                 let i = self.src(args[1], Reg::RAX);
@@ -2956,6 +2956,135 @@ impl FnGen<'_> {
                 self.store(v, r);
             }
         }
+    }
+}
+
+impl FnGen<'_> {
+    /// `t + xs[lo] + ... + xs[len - 1]` of a list of `Int`s (`List.sum`: from 0, starting at 0), trapping
+    /// where adding one at a time overflows. Eight elements at a time with SIMD, in four accumulators:
+    /// when no element is negative and the sum cannot overflow there (x86-64: every element below 2^32 and
+    /// fewer than 2^29 of them; AArch64: lanes added with unsigned saturation stay below 2^63), the sums of
+    /// the lanes are exact and so is every partial sum one at a time. Otherwise, and for the last elements,
+    /// one at a time. rsi: the list, rdx: the index, rax: the sum, r10: `t`, rcx: `lo`, r8: the count,
+    /// rdi: the address (on x86-64 first moved by one element to a multiple of 16).
+    fn sum_ints(&mut self, v: Value, args: &[Value]) {
+        let mut moves = vec![(Loc::Reg(Reg::RSI), self.loc[args[0].0 as usize], false)];
+        if args.len() == 3 {
+            moves.push((Loc::Reg(Reg::RDX), self.loc[args[1].0 as usize], false));
+            moves.push((Loc::Reg(Reg::RAX), self.loc[args[2].0 as usize], false));
+        }
+        self.parallel_move(moves);
+        if args.len() == 1 {
+            self.a.mov_ri(Reg::RDX, 0);
+            self.a.mov_ri(Reg::RAX, 0);
+        }
+        let (top, tail, slow, done) = (self.a.new_label(), self.a.new_label(), self.a.new_label(), self.a.new_label());
+        self.a.mov_rr(Size::B64, Reg::R10, Reg::RAX);
+        self.a.mov_rr(Size::B64, Reg::RCX, Reg::RDX);
+        self.a.load(Size::B64, Reg::R8, Mem::base(Reg::RSI, 8));
+        self.a.alu_rr(Alu::Sub, Size::B64, Reg::R8, Reg::RDX);
+        self.a.alu_ri(Alu::Cmp, Size::B64, Reg::R8, 9);
+        self.a.jcc(Cond::L, tail);
+        self.a.lea(Reg::RDI, Mem::indexed(Reg::RSI, Reg::RDX, 8, 24));
+        let x = |k: u8| Xmm(k);
+        if self.a.arm {
+            // Lanes added with unsigned saturation: a negative element (2^63 and up) or a sum past 2^63 leaves
+            // a lane at 2^63 or more.
+            self.a.mov_rr(Size::B64, Reg::R9, Reg::R8);
+            self.a.alu_ri(Alu::And, Size::B64, Reg::R9, -8);
+            for k in 0..4 {
+                self.a.vop(Vop::Xor, Pk::Q, x(k), x(k));
+            }
+            self.a.align(16, 0x90);
+            self.a.bind(top);
+            self.a.vload_pair(x(6), x(7), Reg::RDI);
+            self.a.vload_pair(x(8), x(9), Reg::RDI);
+            for k in 0..4u8 {
+                self.a.vop(Vop::AddSat, Pk::Q, x(k), x(6 + k));
+            }
+            self.a.alu_ri(Alu::Sub, Size::B64, Reg::R9, 8);
+            self.a.test_rr(Size::B64, Reg::R9, Reg::R9);
+            self.a.jcc(Cond::Ne, top);
+            self.a.vop(Vop::AddSat, Pk::Q, x(0), x(1));
+            self.a.vop(Vop::AddSat, Pk::Q, x(2), x(3));
+            self.a.vop(Vop::AddSat, Pk::Q, x(0), x(2));
+            self.a.vlane(Reg::R11, x(0), 0);
+            self.a.vlane(Reg::R9, x(0), 1);
+            self.a.mov_rr(Size::B64, Reg::RDI, Reg::R11);
+            self.a.alu_rr(Alu::Or, Size::B64, Reg::RDI, Reg::R9);
+            self.a.shift_ri(Shift::Shr, Size::B64, Reg::RDI, 63);
+            self.a.test_rr(Size::B64, Reg::RDI, Reg::RDI);
+            self.a.jcc(Cond::Ne, slow);
+            self.a.alu_rr(Alu::Add, Size::B64, Reg::R11, Reg::R9);
+            self.a.jcc(Cond::O, slow);
+        } else {
+            // An address of 8 modulo 16 takes one element first: the loads then stay within cache lines.
+            let aligned = self.a.new_label();
+            self.a.mov_rr(Size::B64, Reg::R11, Reg::RDI);
+            self.a.alu_ri(Alu::And, Size::B64, Reg::R11, 8);
+            self.a.jcc(Cond::E, aligned);
+            self.a.alu_rm(Alu::Add, Size::B64, Reg::RAX, Mem::base(Reg::RDI, 0));
+            self.a.jcc(Cond::O, slow);
+            self.a.alu_ri(Alu::Add, Size::B64, Reg::RDI, 8);
+            self.a.alu_ri(Alu::Add, Size::B64, Reg::RDX, 1);
+            self.a.alu_ri(Alu::Sub, Size::B64, Reg::R8, 1);
+            self.a.bind(aligned);
+            self.a.mov_rr(Size::B64, Reg::R9, Reg::R8);
+            self.a.alu_ri(Alu::And, Size::B64, Reg::R9, -8);
+            // xmm0-3: the sums, xmm4-5: the elements or-ed together (for their bound), xmm6-9: the elements.
+            for k in 0..6 {
+                self.a.vop(Vop::Xor, Pk::Q, x(k), x(k));
+            }
+            self.a.align(16, 0x90);
+            self.a.bind(top);
+            for k in 0..4u8 {
+                self.a.movdqu_load(x(6 + k), Mem::base(Reg::RDI, 16 * k as i32));
+            }
+            for k in 0..4u8 {
+                self.a.vop(Vop::Add, Pk::Q, x(k), x(6 + k));
+            }
+            for k in 0..4u8 {
+                self.a.vop(Vop::Or, Pk::Q, x(4 + k % 2), x(6 + k));
+            }
+            self.a.alu_ri(Alu::Add, Size::B64, Reg::RDI, 64);
+            self.a.alu_ri(Alu::Sub, Size::B64, Reg::R9, 8);
+            self.a.jcc(Cond::Ne, top);
+            // Every element below 2^32 and fewer than 2^29 of them: the lanes are exact.
+            self.a.vop(Vop::Or, Pk::Q, x(4), x(5));
+            self.a.vhigh(x(5), x(4));
+            self.a.vop(Vop::Or, Pk::Q, x(4), x(5));
+            self.a.movq_rx(Reg::R11, x(4));
+            self.a.shift_ri(Shift::Shr, Size::B64, Reg::R11, 32);
+            self.a.mov_rr(Size::B64, Reg::R9, Reg::R8);
+            self.a.shift_ri(Shift::Shr, Size::B64, Reg::R9, 29);
+            self.a.alu_rr(Alu::Or, Size::B64, Reg::R11, Reg::R9);
+            self.a.jcc(Cond::Ne, slow);
+            self.a.vop(Vop::Add, Pk::Q, x(0), x(1));
+            self.a.vop(Vop::Add, Pk::Q, x(2), x(3));
+            self.a.vop(Vop::Add, Pk::Q, x(0), x(2));
+            self.a.vhigh(x(1), x(0));
+            self.a.vop(Vop::Add, Pk::Q, x(0), x(1));
+            self.a.movq_rx(Reg::R11, x(0));
+        }
+        self.a.alu_rr(Alu::Add, Size::B64, Reg::RAX, Reg::R11);
+        self.a.jcc(Cond::O, slow);
+        self.a.mov_rr(Size::B64, Reg::R9, Reg::R8);
+        self.a.alu_ri(Alu::And, Size::B64, Reg::R9, -8);
+        self.a.alu_rr(Alu::Add, Size::B64, Reg::RDX, Reg::R9);
+        self.a.jmp(tail);
+        // From the start, one at a time.
+        self.a.bind(slow);
+        self.a.mov_rr(Size::B64, Reg::RAX, Reg::R10);
+        self.a.mov_rr(Size::B64, Reg::RDX, Reg::RCX);
+        self.a.bind(tail);
+        self.a.alu_rm(Alu::Cmp, Size::B64, Reg::RDX, Mem::base(Reg::RSI, 8));
+        self.a.jcc(Cond::Ge, done);
+        self.a.alu_rm(Alu::Add, Size::B64, Reg::RAX, Mem::indexed(Reg::RSI, Reg::RDX, 8, 24));
+        self.trap_if(Cond::O, "integer overflow");
+        self.a.alu_ri(Alu::Add, Size::B64, Reg::RDX, 1);
+        self.a.jmp(tail);
+        self.a.bind(done);
+        self.store(v, Reg::RAX);
     }
 }
 
@@ -3186,6 +3315,9 @@ fn inst_kind(i: &Inst, f: &Func, cx: &TyCtx) -> Kind {
         Inst::Reuse(..) => Kind::CallInside,
         Inst::Builtin(n, args) => match n.as_str() {
             n if vector_op(n).is_some() || n == "Int.trailing_zeros" => Kind::Pure,
+            // The SIMD sum of a list of integers uses every caller-saved register.
+            "List.sum_from" => Kind::CallArgs,
+            "List.sum" if !matches!(cx.get(f.ty(*args.first().unwrap())), Ty::Builtin(_, a) if matches!(cx.get(a[0]), Ty::Float(_))) => Kind::CallArgs,
             "index_set" if is_vector(cx, f, args[0]) => Kind::Pure,
             "list" | "List.with_capacity" | "List.zeros" => Kind::CallInside,
             n if n.ends_with(".to") || is_wrap(n) => Kind::Pure,
@@ -3264,6 +3396,7 @@ fn builtin_supported(name: &str, args: &[Value], f: &Func, cx: &TyCtx, ret: TyId
         n if n.starts_with("memo.table.") => true,
         "memo.load" | "memo.store" => true,
         "List.sum" => ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Builtin(crate::types::Builtin::List, a) if matches!(cx.get(a[0]), Ty::Int(IntTy::I64) | Ty::Float(crate::types::FloatTy::F64)))),
+        "List.sum_from" => ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Builtin(crate::types::Builtin::List, a) if matches!(cx.get(a[0]), Ty::Int(IntTy::I64)))),
         "Ptr.free" | "Str.to_c" | "Str.from_c" | "Str.byte_len" | "Str.byte_at" | "Str.byte_slice" | "Str.join_all" | "Char.code" | "Char.from_code_unchecked" => true,
         "Bytes.len" | "Bytes.byte_at" | "Bytes.slice" | "Bytes.join_all" | "Bytes.of" | "Bytes.text_unchecked" | "Str.to_bytes" => true,
         "slice" => ty(0).is_some_and(|t| is_list(cx, t) || matches!(cx.get(t), Ty::Str)),
@@ -4579,6 +4712,7 @@ impl<'a> FnGen<'a> {
                 self.store(v, Reg::RAX);
             }
             n if n.ends_with(".to") => self.convert(v, args[0]),
+            "List.sum" | "List.sum_from" if !matches!(self.cx.get(self.f.ty(v)), Ty::Float(_)) => self.sum_ints(v, args),
             "List.sum" => {
                 // rcx: list, rdx: index; integers trap on overflow, as everywhere.
                 let float = matches!(self.cx.get(self.f.ty(v)), Ty::Float(_));

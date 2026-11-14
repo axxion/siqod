@@ -264,7 +264,7 @@ fn memo_builtin(name:Str)->Bool{
 if name.ends_with(".to")or name.ends_with(".wrap_add")or name.ends_with(".wrap_sub")or name.ends_with(".wrap_mul"){
 return true
 }
-for n in ["list","len","concat","eq","cmp","show","index","slice","panic","List.len","List.is_empty","List.push","List.insert","List.remove","List.set","List.with_capacity","List.zeros","List.sum","Str.len","Str.byte_len","Str.byte_at","Str.byte_slice","Str.join_all","Char.code","Char.from_code_unchecked","Float.bits","F32.bits","Float.from_bits","math.sqrt","Bytes.len","Bytes.byte_at","Bytes.slice","Bytes.join_all","Bytes.of","Bytes.text_unchecked","Str.to_bytes"]{
+for n in ["list","len","concat","eq","cmp","show","index","slice","panic","List.len","List.is_empty","List.push","List.insert","List.remove","List.set","List.with_capacity","List.zeros","List.sum","List.sum_from","Str.len","Str.byte_len","Str.byte_at","Str.byte_slice","Str.join_all","Char.code","Char.from_code_unchecked","Float.bits","F32.bits","Float.from_bits","math.sqrt","Bytes.len","Bytes.byte_at","Bytes.slice","Bytes.join_all","Bytes.of","Bytes.text_unchecked","Str.to_bytes"]{
 if n==name{
 return true
 }
@@ -3180,6 +3180,166 @@ _=>{}
 }
 changed
 }
+// `for i in a..xs.len() { t += xs[i] }` over a list of `Int`s, once `unchecked_indexing` has shown the index
+// in bounds: the loop becomes `t = List.sum_from(xs, a, t)`, which the backend sums with SIMD and which traps
+// where the loop would have. The header then leaves at once; the body is no longer reached.
+fn sum_loop(mut f:sir.Func,lp:Loop)->Bool{
+let nb=f.blocks.len()
+let h=lp.head
+var nbody=0
+for b in 0..nb{
+if lp.body[b]{
+nbody+=1
+}
+}
+if nbody!=2 or f.blocks[h].params.len()!=2 or f.blocks[h].insts.len()!=1{
+return false
+}
+var c=0
+var b=0
+var eb=0
+var eargs:List[Int]=[]
+match f.blocks[h].term{
+some(TBranch(c0,t0,ta,e0,ea))=>{
+if not ta.is_empty(){
+return false
+}
+c=c0
+b=t0
+eb=e0
+eargs=ea
+}
+_=>return false
+}
+if f.blocks[h].insts[0]!=c or not lp.body[b]or lp.body[eb]{
+return false
+}
+var i=0
+var n=0
+match f.values[c].def{
+DInst(IBin(op,x,y))=>{
+if op!=sir.SBin.Lt{
+return false
+}
+i=x
+n=y
+}
+_=>return false
+}
+let pi=f.blocks[h].params[0]
+let pt=f.blocks[h].params[1]
+var ki=0
+var t=pt
+if i==pt{
+ki=1
+t=pi
+}else if i!=pi{
+return false
+}
+var xs=0
+match f.values[n].def{
+DInst(IBuiltin(len,ys))=>{
+if(len!="List.len"and len!="len")or ys.len()!=1{
+return false
+}
+xs=ys[0]
+}
+_=>return false
+}
+let int=types.Ty.TInt(types.IntTy.I64)
+if f.ty(t)!=int or f.ty(xs)!=types.Ty.TBuiltin(types.BuiltinTy.List,[int]){
+return false
+}
+// The body: `x = xs[i]`, `t' = t + x`, `i' = i + 1` (and the constant 1), then back to the header.
+var bargs:List[Int]=[]
+match f.blocks[b].term{
+some(TJump(back,a0))=>{
+if back!=h or a0.len()!=2{
+return false
+}
+bargs=a0
+}
+_=>return false
+}
+let ni=bargs[ki]
+let nt=bargs[1-ki]
+var x=-1
+var ok_=true
+for v in f.blocks[b].insts{
+match f.values[v].def{
+DInst(IBuiltin(name,a))=>{
+if name=="index_unchecked"and a[0]==xs and a[1]==i and x<0{
+x=v
+}else{
+ok_=false
+}
+}
+DInst(IBin(op,p,q))=>{
+if op!=sir.SBin.Add{
+ok_=false
+}else if v==nt and(p==t or q==t){
+}else if v==ni and((p==i and kint(f,q)==some(1))or(q==i and kint(f,p)==some(1))){
+}else{
+ok_=false
+}
+}
+DInst(IConst(_))=>{}
+_=>ok_=false
+}
+}
+if x<0 or not ok_ or not f.blocks[b].insts.contains(nt)or not f.blocks[b].insts.contains(ni){
+return false
+}
+match f.values[nt].def{
+DInst(IBin(_,p,q))=>{
+if not((p==t and q==x)or(q==t and p==x)){
+return false
+}
+}
+_=>return false
+}
+// `i`, `x`, `t'` and `i'` are used only where the loop uses them (`t` may be used after it).
+var uses:List[Int]=[]
+for _v in 0..f.values.len(){
+uses.push(0)
+}
+for blk in f.blocks{
+for v in blk.insts{
+match f.values[v].def{
+DInst(inst)=>{
+for u in sir.inst_uses(inst){
+uses.set(u,uses[u]+1)
+}
+}
+DParam(_,_)=>{}
+}
+}
+match blk.term{
+some(term)=>{
+for u in sir.term_uses(term){
+uses.set(u,uses[u]+1)
+}
+}
+none=>{}
+}
+}
+if uses[i]!=3 or uses[x]!=1 or uses[nt]!=1 or uses[ni]!=1 or eargs.contains(i){
+return false
+}
+var start:List[Int]=[]
+match f.blocks[lp.pre].term{
+some(TJump(_,a0))=>start=a0
+_=>return false
+}
+let at=f.values[nt].at
+let s=f.push(lp.pre,sir.Inst.IBuiltin("List.sum_from",[xs,start[ki],start[1-ki]]),f.ty(t))
+f.values[s].at=at
+var args=start
+args.set(1-ki,s)
+f.blocks[lp.pre].term=some(sir.Term.TJump(h,args))
+f.blocks[h].term=some(sir.Term.TJump(eb,eargs))
+true
+}
 fn loop_pass(mut f:sir.Func)->Bool{
 let ls=find_loops(f)
 if ls.is_empty(){
@@ -3201,6 +3361,11 @@ changed=true
 }
 for lp in ls{
 if unchecked_indexing(mut f,lp){
+changed=true
+}
+}
+for lp in ls{
+if sum_loop(mut f,lp){
 changed=true
 }
 }

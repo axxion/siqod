@@ -126,7 +126,7 @@ const MEMO_ENTRIES: i128 = 1 << 14;
 /// to count as pure.
 const MEMO_BUILTINS: &[&str] = &[
     "list", "len", "concat", "eq", "cmp", "show", "index", "slice", "panic", "List.len", "List.is_empty", "List.push", "List.insert", "List.remove",
-    "List.set", "List.with_capacity", "List.zeros", "List.sum", "Str.len", "Str.byte_len", "Str.byte_at", "Str.byte_slice", "Str.join_all", "Char.code",
+    "List.set", "List.with_capacity", "List.zeros", "List.sum", "List.sum_from", "Str.len", "Str.byte_len", "Str.byte_at", "Str.byte_slice", "Str.join_all", "Char.code",
     "Char.from_code_unchecked", "Float.bits", "F32.bits", "Float.from_bits", "math.sqrt", "Bytes.len", "Bytes.byte_at", "Bytes.slice", "Bytes.join_all",
     "Bytes.of", "Bytes.text_unchecked", "Str.to_bytes",
 ];
@@ -2264,6 +2264,83 @@ fn unchecked_indexing(f: &mut Func, cx: &TyCtx, lp: &Loop) -> bool {
     changed
 }
 
+/// `for i in a..xs.len() { t += xs[i] }` over a list of `Int`s, once `unchecked_indexing` has shown the
+/// index in bounds: the loop becomes `t = List.sum_from(xs, a, t)`, which the backend sums with SIMD and
+/// which traps where the loop would have. The header then leaves at once; the body is no longer reached.
+fn sum_loop(f: &mut Func, cx: &TyCtx, lp: &Loop) -> bool {
+    let nb = f.blocks.len();
+    let h = lp.head;
+    if (0..nb).filter(|&b| lp.body[b]).count() != 2 || f.blocks[h].params.len() != 2 || f.blocks[h].insts.len() != 1 {
+        return false;
+    }
+    let Some(Term::Branch(c, tb, targs, eb, eargs)) = f.blocks[h].term.clone() else { return false };
+    let b = tb.0 as usize;
+    if f.blocks[h].insts[0] != c || !targs.is_empty() || !lp.body[b] || lp.body[eb.0 as usize] {
+        return false;
+    }
+    let ValueDef::Inst(Inst::Bin(BinOp::Lt, i, n)) = f.values[c.0 as usize].def.clone() else { return false };
+    let (pi, pt) = (f.blocks[h].params[0], f.blocks[h].params[1]);
+    let (ki, t) = if i == pi { (0, pt) } else if i == pt { (1, pi) } else { return false };
+    let ValueDef::Inst(Inst::Builtin(len, ys)) = f.values[n.0 as usize].def.clone() else { return false };
+    if (len != "List.len" && len != "len") || ys.len() != 1 {
+        return false;
+    }
+    let xs = ys[0];
+    let int = |v: Value| matches!(cx.get(f.ty(v)), crate::types::Ty::Int(IntTy::I64));
+    if !int(t) || !matches!(cx.get(f.ty(xs)), crate::types::Ty::Builtin(crate::types::Builtin::List, a) if matches!(cx.get(a[0]), crate::types::Ty::Int(IntTy::I64))) {
+        return false;
+    }
+    // The body: `x = xs[i]`, `t' = t + x`, `i' = i + 1` (and the constant 1), then back to the header.
+    let Some(Term::Jump(back, bargs)) = f.blocks[b].term.clone() else { return false };
+    if back.0 as usize != h || bargs.len() != 2 {
+        return false;
+    }
+    let (ni, nt) = (bargs[ki], bargs[1 - ki]);
+    let (mut x, mut ok) = (None, true);
+    for &v in &f.blocks[b].insts {
+        match &f.values[v.0 as usize].def {
+            ValueDef::Inst(Inst::Builtin(name, a)) if name == "index_unchecked" && a[0] == xs && a[1] == i && x.is_none() => x = Some(v),
+            ValueDef::Inst(Inst::Bin(BinOp::Add, p, q)) if v == nt && (*p == t || *q == t) => {}
+            ValueDef::Inst(Inst::Bin(BinOp::Add, p, q)) if v == ni && (*p == i && kint(f, cx, *q) == Some(1) || *q == i && kint(f, cx, *p) == Some(1)) => {}
+            ValueDef::Inst(Inst::Const(_)) => {}
+            _ => ok = false,
+        }
+    }
+    let Some(x) = x else { return false };
+    let ValueDef::Inst(Inst::Bin(BinOp::Add, p, q)) = f.values[nt.0 as usize].def.clone() else { return false };
+    if !ok || !f.blocks[b].insts.contains(&nt) || !f.blocks[b].insts.contains(&ni) || !((p == t && q == x) || (q == t && p == x)) {
+        return false;
+    }
+    // `i`, `x`, `t'` and `i'` are used only where the loop uses them (`t` may be used after it).
+    let mut uses = vec![0u32; f.values.len()];
+    for blk in &f.blocks {
+        for v in &blk.insts {
+            if let ValueDef::Inst(inst) = &f.values[v.0 as usize].def {
+                for u in inst.uses() {
+                    uses[u.0 as usize] += 1;
+                }
+            }
+        }
+        if let Some(term) = &blk.term {
+            for u in term.uses() {
+                uses[u.0 as usize] += 1;
+            }
+        }
+    }
+    if uses[i.0 as usize] != 3 || uses[x.0 as usize] != 1 || uses[nt.0 as usize] != 1 || uses[ni.0 as usize] != 1 || eargs.contains(&i) {
+        return false;
+    }
+    let Some(Term::Jump(_, start)) = f.blocks[lp.pre].term.clone() else { return false };
+    let at = f.values[nt.0 as usize].at;
+    let s = f.push(BlockId(lp.pre as u32), Inst::Builtin("List.sum_from".into(), vec![xs, start[ki], start[1 - ki]]), f.ty(t));
+    f.values[s.0 as usize].at = at;
+    let mut args = start;
+    args[1 - ki] = s;
+    f.blocks[lp.pre].term = Some(Term::Jump(BlockId(h as u32), args));
+    f.blocks[h].term = Some(Term::Jump(eb, eargs));
+    true
+}
+
 fn loops(f: &mut Func, cx: &TyCtx) -> bool {
     let ls = find_loops(f);
     if ls.is_empty() {
@@ -2280,6 +2357,9 @@ fn loops(f: &mut Func, cx: &TyCtx) -> bool {
     }
     for lp in &ls {
         changed |= unchecked_indexing(f, cx, lp);
+    }
+    for lp in &ls {
+        changed |= sum_loop(f, cx, lp);
     }
     changed
 }

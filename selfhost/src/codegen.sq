@@ -322,6 +322,7 @@ _=>return false
 "memo.load"=>return true
 "memo.store"=>return true
 "List.sum"=>return is_sum_list(t0)
+"List.sum_from"=>return t0==types.Ty.TBuiltin(types.BuiltinTy.List,[types.Ty.TInt(types.IntTy.I64)])
 "Ptr.free"=>return true
 "Str.to_c"=>return true
 "Str.from_c"=>return true
@@ -526,6 +527,19 @@ return 0
 }
 if name=="index_set"and is_vector(f,args[0]){
 return 0
+}
+// The SIMD sum of a list of integers uses every caller-saved register.
+if name=="List.sum_from"{
+return 1
+}
+if name=="List.sum"{
+let fl=match f.ty(args[0]){
+TBuiltin(_,a)=>is_float_ty(a[0])
+_=>false
+}
+if not fl{
+return 1
+}
 }
 if name=="list"or name=="List.with_capacity"or name=="List.zeros"{
 return 2
@@ -4363,7 +4377,7 @@ self.a.vsplatf(p,0,1)
 }else if op=="splat"{
 let r=self.src(args[0],RAX)
 self.a.vsplat(p,0,r)
-}else if op=="load"{
+}else if op=="load"or op=="load_text"{
 // List elements are 8-byte words from offset 24; bytes start at offset 16.
 let l=self.src(args[0],RCX)
 let i=self.src(args[1],RAX)
@@ -4553,6 +4567,131 @@ self.a.load(size,r,at)
 }
 self.store(v,r)
 }
+}
+// `t + xs[lo] + ... + xs[len - 1]` of a list of `Int`s (`List.sum`: from 0, starting at 0), trapping where
+// adding one at a time overflows, as `sum_ints` of `codegen.rs`: eight elements at a time with SIMD where no
+// partial sum can overflow, else one at a time. rsi: the list, rdx: the index, rax: the sum, r10: `t`, rcx:
+// `lo`, r8: the count, rdi: the address (on x86-64 first moved by one element to a multiple of 16).
+fn sum_ints(mut self,v:Int,args:List[Int]){
+var moves:List[(Loc,Loc,Bool)]=[(Loc.LocReg(RSI),self.loc[args[0]],false)]
+if args.len()==3{
+moves.push((Loc.LocReg(RDX),self.loc[args[1]],false))
+moves.push((Loc.LocReg(RAX),self.loc[args[2]],false))
+}
+self.parallel_move(moves)
+if args.len()==1{
+self.a.mov_ri(RDX,0)
+self.a.mov_ri(RAX,0)
+}
+let top=self.a.new_label()
+let tail=self.a.new_label()
+let slow=self.a.new_label()
+let done=self.a.new_label()
+self.a.mov_rr(B64,R10,RAX)
+self.a.mov_rr(B64,RCX,RDX)
+self.a.load(B64,R8,x64.mem_base(RSI,8))
+self.a.alu_rr(x64.ALU_SUB,B64,R8,RDX)
+self.a.alu_ri(x64.ALU_CMP,B64,R8,9)
+self.a.jcc(x64.CC_L,tail)
+self.a.lea(RDI,x64.mem_indexed(RSI,RDX,8,24))
+if self.a.arm{
+// Lanes added with unsigned saturation: a negative element (2^63 and up) or a sum past 2^63 leaves a lane
+// at 2^63 or more.
+self.a.mov_rr(B64,R9,R8)
+self.a.alu_ri(x64.ALU_AND,B64,R9,-8)
+for k in 0..4{
+self.a.vop(x64.Vop.VXor,x64.Pk.PkQ,k,k)
+}
+self.a.align(16,144)
+self.a.bind(top)
+self.a.vload_pair(6,7,RDI)
+self.a.vload_pair(8,9,RDI)
+for k in 0..4{
+self.a.vop(x64.Vop.VAddSat,x64.Pk.PkQ,k,6+k)
+}
+self.a.alu_ri(x64.ALU_SUB,B64,R9,8)
+self.a.test_rr(B64,R9,R9)
+self.a.jcc(x64.CC_NE,top)
+self.a.vop(x64.Vop.VAddSat,x64.Pk.PkQ,0,1)
+self.a.vop(x64.Vop.VAddSat,x64.Pk.PkQ,2,3)
+self.a.vop(x64.Vop.VAddSat,x64.Pk.PkQ,0,2)
+self.a.vlane(R11,0,0)
+self.a.vlane(R9,0,1)
+self.a.mov_rr(B64,RDI,R11)
+self.a.alu_rr(x64.ALU_OR,B64,RDI,R9)
+self.a.shift_ri(x64.SH_SHR,B64,RDI,63)
+self.a.test_rr(B64,RDI,RDI)
+self.a.jcc(x64.CC_NE,slow)
+self.a.alu_rr(x64.ALU_ADD,B64,R11,R9)
+self.a.jcc(x64.CC_O,slow)
+}else{
+// An address of 8 modulo 16 takes one element first: the loads then stay within cache lines.
+let aligned=self.a.new_label()
+self.a.mov_rr(B64,R11,RDI)
+self.a.alu_ri(x64.ALU_AND,B64,R11,8)
+self.a.jcc(x64.CC_E,aligned)
+self.a.alu_rm(x64.ALU_ADD,B64,RAX,x64.mem_base(RDI,0))
+self.a.jcc(x64.CC_O,slow)
+self.a.alu_ri(x64.ALU_ADD,B64,RDI,8)
+self.a.alu_ri(x64.ALU_ADD,B64,RDX,1)
+self.a.alu_ri(x64.ALU_SUB,B64,R8,1)
+self.a.bind(aligned)
+self.a.mov_rr(B64,R9,R8)
+self.a.alu_ri(x64.ALU_AND,B64,R9,-8)
+// xmm0-3: the sums, xmm4-5: the elements or-ed together (for their bound), xmm6-9: the elements.
+for k in 0..6{
+self.a.vop(x64.Vop.VXor,x64.Pk.PkQ,k,k)
+}
+self.a.align(16,144)
+self.a.bind(top)
+for k in 0..4{
+self.a.movdqu_load(6+k,x64.mem_base(RDI,16*k))
+}
+for k in 0..4{
+self.a.vop(x64.Vop.VAdd,x64.Pk.PkQ,k,6+k)
+}
+for k in 0..4{
+self.a.vop(x64.Vop.VOr,x64.Pk.PkQ,4+k%2,6+k)
+}
+self.a.alu_ri(x64.ALU_ADD,B64,RDI,64)
+self.a.alu_ri(x64.ALU_SUB,B64,R9,8)
+self.a.jcc(x64.CC_NE,top)
+// Every element below 2^32 and fewer than 2^29 of them: the lanes are exact.
+self.a.vop(x64.Vop.VOr,x64.Pk.PkQ,4,5)
+self.a.vhigh(5,4)
+self.a.vop(x64.Vop.VOr,x64.Pk.PkQ,4,5)
+self.a.movq_rx(R11,4)
+self.a.shift_ri(x64.SH_SHR,B64,R11,32)
+self.a.mov_rr(B64,R9,R8)
+self.a.shift_ri(x64.SH_SHR,B64,R9,29)
+self.a.alu_rr(x64.ALU_OR,B64,R11,R9)
+self.a.jcc(x64.CC_NE,slow)
+self.a.vop(x64.Vop.VAdd,x64.Pk.PkQ,0,1)
+self.a.vop(x64.Vop.VAdd,x64.Pk.PkQ,2,3)
+self.a.vop(x64.Vop.VAdd,x64.Pk.PkQ,0,2)
+self.a.vhigh(1,0)
+self.a.vop(x64.Vop.VAdd,x64.Pk.PkQ,0,1)
+self.a.movq_rx(R11,0)
+}
+self.a.alu_rr(x64.ALU_ADD,B64,RAX,R11)
+self.a.jcc(x64.CC_O,slow)
+self.a.mov_rr(B64,R9,R8)
+self.a.alu_ri(x64.ALU_AND,B64,R9,-8)
+self.a.alu_rr(x64.ALU_ADD,B64,RDX,R9)
+self.a.jmp(tail)
+// From the start, one at a time.
+self.a.bind(slow)
+self.a.mov_rr(B64,RAX,R10)
+self.a.mov_rr(B64,RDX,RCX)
+self.a.bind(tail)
+self.a.alu_rm(x64.ALU_CMP,B64,RDX,x64.mem_base(RSI,8))
+self.a.jcc(x64.CC_GE,done)
+self.a.alu_rm(x64.ALU_ADD,B64,RAX,x64.mem_indexed(RSI,RDX,8,24))
+self.trap_if(x64.CC_O,"integer overflow")
+self.a.alu_ri(x64.ALU_ADD,B64,RDX,1)
+self.a.jmp(tail)
+self.a.bind(done)
+self.store(v,RAX)
 }
 fn builtin(mut self,v:Int,name:Str,args:List[Int]){
 let h=self.h
@@ -4820,7 +4959,12 @@ self.store(v,RAX)
 self.a.mov_ri(RAX,0)
 self.store(v,RAX)
 }
+"List.sum_from"=>self.sum_ints(v,args)
 "List.sum"=>{
+if not is_float_ty(self.f.ty(v)){
+self.sum_ints(v,args)
+return
+}
 // rcx: list, rdx: index; integers trap on overflow, as everywhere.
 let float=is_float_ty(self.f.ty(v))
 let top=self.a.new_label()

@@ -759,6 +759,15 @@ impl<'p> Interp<'p> {
                 unit_pair(out, Val::List(xs))
             }
             "List.is_empty" => Val::Bool(len(&a[0])? == 0),
+            // `t + xs[lo] + ... + xs[len - 1]`, one at a time (a loop the optimizer replaced).
+            "List.sum_from" => {
+                let Val::List(xs) = &a[0] else { return trap("sum on a non-list") };
+                let mut acc = a[2].clone();
+                for x in xs.iter().skip(int(&a[1])?.max(0) as usize) {
+                    acc = bin(BinOp::Add, acc, x.clone(), Some(IntTy::I64))?;
+                }
+                acc
+            }
             "List.sum" => {
                 let Val::List(xs) = &a[0] else { return trap("sum on a non-list") };
                 let it = self.int_ty(ret);
@@ -1292,6 +1301,14 @@ fn vector_op(lane: crate::types::Lane, op: &str, a: Vec<Val>) -> R<Val> {
     };
     Ok(match op {
         "splat" => Val::List(Rc::new(vec![round(a[0].clone()); n])),
+        "load_text" => {
+            let Val::Str(s) = &a[0] else { return trap("expected a text") };
+            let at = int(&a[1])?;
+            if at < 0 || at + 16 > s.len() as i128 {
+                return Err(oob(if at < 0 { at } else { at + 15 }, s.len()));
+            }
+            Val::List(Rc::new(s.as_bytes()[at as usize..at as usize + 16].iter().map(|b| Val::Int(*b as i128)).collect()))
+        }
         "load" => {
             let xs = lanes(&a[0])?;
             let at = int(&a[1])?;

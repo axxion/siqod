@@ -141,7 +141,9 @@ Work proceeds top to bottom. A task is done when it is implemented, covered by t
     - [ ] V.1b Shifts, conversions between vector types (`I32x4` <-> `F32x4`), integer multiplication, `load` for `I32x4`/`F32x4` (lists hold 8-byte elements: a gather), stores into lists and `Bytes`
     - [ ] V.1c 256-bit types on AVX2, behind a check of the processor or a target option, when a measured workload needs them
 - [ ] V.2 Working inline `asm`: today `asm("...")` is an `IAsm` that the backend rejects; a small assembler syntax for the encoder's instructions with operands bound to values (inputs, outputs, clobbers), checked inside `unsafe`, both compilers
-- [ ] V.3 (with P.12b) SIMD loops in the library and backend for `List[Int]`/`List[Float]` `sum`, `min`, `max`, `==`
+- [x] V.3 (with P.12b) SIMD loops in the library and backend for `List[Int]`/`List[Float]` `sum`, `min`, `max`, `==`
+    - [ ] V.3a `min`, `max` and `==` of lists of `Int`s and `Float`s with SIMD (`sum` of `Float`s stays one at a time: a different order of additions gives a different result); more loop shapes for `List.sum_from` (`for x in xs`, a step other than one, other accumulations such as counts)
+    - [ ] V.3b `find` on the operations of V.1a: today each vector operation goes through xmm0/xmm1, so the search is 3x faster than before but 6x behind Rust's `memchr`-based search; a two-byte (first and last) filter did not pay on text with frequent first bytes
 - [x] `spec/siqod.llms.md`
 
 ## Log

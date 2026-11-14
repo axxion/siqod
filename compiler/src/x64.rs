@@ -180,7 +180,7 @@ impl Pk {
 pub enum Vop {
     Add,
     Sub,
-    /// Unsigned saturating `+` and `-` (bytes).
+    /// Unsigned saturating `+` and `-` (bytes; on AArch64 also 64-bit lanes).
     AddSat,
     SubSat,
     /// Floats.
@@ -1274,6 +1274,32 @@ impl Asm {
         self.pshufd(dst, src, if pk == Pk::Pd { 0x44 } else { 0 });
     }
 
+    /// AArch64: `ldp q, q` of the 32 bytes at `base`, which then moves past them.
+    pub fn vload_pair(&mut self, a: Xmm, b: Xmm, base: Reg) {
+        if self.arm {
+            return self.word(0xACC1_0000 | a64::fpr(b.0) << 10 | a64::GPR[base.0 as usize] << 5 | a64::fpr(a.0));
+        }
+        self.movdqu_load(a, Mem::base(base, 0));
+        self.movdqu_load(b, Mem::base(base, 16));
+        self.alu_ri(Alu::Add, Size::B64, base, 32);
+    }
+
+    /// AArch64: 64-bit lane `i` of `src` into `dst` (`umov`); on x86-64 lane 0 only.
+    pub fn vlane(&mut self, dst: Reg, src: Xmm, i: u32) {
+        if self.arm {
+            return self.word(a64::simd_umov(64, a64::GPR[dst.0 as usize], a64::fpr(src.0), i));
+        }
+        self.movq_rx(dst, src);
+    }
+
+    /// The high 64 bits of `src` in both halves of `dst`.
+    pub fn vhigh(&mut self, dst: Xmm, src: Xmm) {
+        if self.arm {
+            return self.word(0x4E18_0400 | a64::fpr(src.0) << 5 | a64::fpr(dst.0));
+        }
+        self.pshufd(dst, src, 0xEE);
+    }
+
     /// The top bit of each lane of `src` into the low bits of `dst`, lane 0 in bit 0 (`tmp` is scratch).
     pub fn vmask(&mut self, pk: Pk, dst: Reg, src: Xmm, tmp: Xmm) {
         if self.arm {
@@ -2077,8 +2103,8 @@ impl Asm {
             Vop::Sub if pk.float() => w(0x4EA0_D400 | sz),
             Vop::Add => w(0x4E20_8400 | size),
             Vop::Sub => w(0x6E20_8400 | size),
-            Vop::AddSat => w(0x6E20_0C00),
-            Vop::SubSat => w(0x6E20_2C00),
+            Vop::AddSat => w(0x6E20_0C00 | size),
+            Vop::SubSat => w(0x6E20_2C00 | size),
             Vop::Mul => w(0x6E20_DC00 | sz),
             Vop::Div => w(0x6E20_FC00 | sz),
             Vop::And => w(0x4E20_1C00),
@@ -2286,16 +2312,20 @@ mod tests {
         a.vmask(Pk::D, Reg::RAX, Xmm(0), Xmm(13));
         a.vmask(Pk::Pd, Reg::RAX, Xmm(0), Xmm(13));
         a.tzcnt(Reg::RAX, Reg::RCX, Reg::R11);
+        a.vhigh(Xmm(1), Xmm(8));
+        a.vload_pair(Xmm(6), Xmm(9), Reg::RDI);
+        a.vlane(Reg::R11, Xmm(0), 0);
+        a.vop(Vop::AddSat, Pk::Q, Xmm(2), Xmm(3));
     }
 
     #[test]
     fn packed() {
-        check(packed_seq, "41 0F 28 C1 F3 0F 6F 4C C1 18 F3 44 0F 7F 75 E0 66 0F D4 C1 66 0F F8 C1 0F 58 C1 66 0F 59 C1 0F 5E C1 66 0F DC C1 66 0F D8 C1 66 44 0F DB EA 66 44 0F EB EA 66 44 0F EF EA 66 44 0F DF EA 66 44 0F 74 EA 66 44 0F 66 EA 66 44 0F DE EA 66 44 0F 5D EA 44 0F 5F EA 66 0F C2 C1 01 0F C2 C1 04 66 45 0F 76 ED 66 41 0F EF C5 66 0F 76 C1 66 44 0F 70 E8 B1 66 41 0F DB C5 44 0F 28 E9 66 44 0F FB E8 44 0F 28 F1 66 44 0F EF F0 0F 28 C1 66 41 0F EF C5 66 41 0F DB C6 66 41 0F EF C5 66 0F 72 E0 1F 66 0F 70 C0 F5 44 0F 28 E8 66 44 0F DE E9 66 44 0F 74 E9 66 0F 76 C0 66 41 0F EF C5 66 48 0F 6E C0 66 0F 60 C0 66 0F 61 C0 66 0F 70 C0 00 66 48 0F 6E C6 66 0F 6C C0 66 0F 70 C1 44 66 0F 70 C1 00 66 0F D7 C0 0F 50 C0 66 0F 50 C0 48 0F BC C1 41 BB 40 00 00 00 49 0F 44 C3");
+        check(packed_seq, "41 0F 28 C1 F3 0F 6F 4C C1 18 F3 44 0F 7F 75 E0 66 0F D4 C1 66 0F F8 C1 0F 58 C1 66 0F 59 C1 0F 5E C1 66 0F DC C1 66 0F D8 C1 66 44 0F DB EA 66 44 0F EB EA 66 44 0F EF EA 66 44 0F DF EA 66 44 0F 74 EA 66 44 0F 66 EA 66 44 0F DE EA 66 44 0F 5D EA 44 0F 5F EA 66 0F C2 C1 01 0F C2 C1 04 66 45 0F 76 ED 66 41 0F EF C5 66 0F 76 C1 66 44 0F 70 E8 B1 66 41 0F DB C5 44 0F 28 E9 66 44 0F FB E8 44 0F 28 F1 66 44 0F EF F0 0F 28 C1 66 41 0F EF C5 66 41 0F DB C6 66 41 0F EF C5 66 0F 72 E0 1F 66 0F 70 C0 F5 44 0F 28 E8 66 44 0F DE E9 66 44 0F 74 E9 66 0F 76 C0 66 41 0F EF C5 66 48 0F 6E C0 66 0F 60 C0 66 0F 61 C0 66 0F 70 C0 00 66 48 0F 6E C6 66 0F 6C C0 66 0F 70 C1 44 66 0F 70 C1 00 66 0F D7 C0 0F 50 C0 66 0F 50 C0 48 0F BC C1 41 BB 40 00 00 00 49 0F 44 C3 66 41 0F 70 C8 EE F3 0F 6F 37 F3 44 0F 6F 4F 10 48 83 C7 20 66 49 0F 7E C3 66 0F DC D3");
         let mut a = Asm::new();
         a.arm = true;
         packed_seq(&mut a);
         a.finish().unwrap();
-        assert_eq!(hex(&a.code), "20 1E B1 4E 71 0C 08 8B 21 82 C1 3C B6 03 9E 3C 00 84 E1 4E 00 84 21 6E 00 D4 21 4E 00 DC 61 6E 00 FC 21 6E 00 0C 21 6E 00 2C 21 6E B5 1E 22 4E B5 1E A2 4E B5 1E 22 6E 55 1C 75 4E B5 8E 22 6E B5 36 A2 4E B5 66 22 6E 5F E4 F5 6E BF 1E 62 6E F5 1F BF 4E BF E6 A2 6E BF 1E 62 6E F5 1F BF 4E 20 E4 E0 6E 00 E4 21 4E 00 58 20 6E 00 58 20 6E 00 8C E1 6E 00 34 E1 4E 00 34 21 6E 00 0D 01 4E 20 0C 08 4E 20 04 08 4E 20 04 04 4E 15 04 09 6F 10 20 80 D2 50 60 A0 F2 90 A0 C0 F2 D0 E0 E0 F2 1F 0E 08 4E B5 46 3F 6E BF 42 15 6E B5 BA 31 0E FF BB 31 0E B0 3E 01 0E F1 3F 01 0E 08 22 11 AA 15 04 21 6F B0 3E 04 0E B1 3E 0C 0E 10 06 11 AA B1 3E 14 0E 10 0A 11 AA B1 3E 1C 0E 08 0E 11 AA 15 04 41 6F B0 3E 08 4E B1 3E 18 4E 08 06 11 AA 70 00 C0 DA 08 12 C0 DA");
+        assert_eq!(hex(&a.code), "20 1E B1 4E 71 0C 08 8B 21 82 C1 3C B6 03 9E 3C 00 84 E1 4E 00 84 21 6E 00 D4 21 4E 00 DC 61 6E 00 FC 21 6E 00 0C 21 6E 00 2C 21 6E B5 1E 22 4E B5 1E A2 4E B5 1E 22 6E 55 1C 75 4E B5 8E 22 6E B5 36 A2 4E B5 66 22 6E 5F E4 F5 6E BF 1E 62 6E F5 1F BF 4E BF E6 A2 6E BF 1E 62 6E F5 1F BF 4E 20 E4 E0 6E 00 E4 21 4E 00 58 20 6E 00 58 20 6E 00 8C E1 6E 00 34 E1 4E 00 34 21 6E 00 0D 01 4E 20 0C 08 4E 20 04 08 4E 20 04 04 4E 15 04 09 6F 10 20 80 D2 50 60 A0 F2 90 A0 C0 F2 D0 E0 E0 F2 1F 0E 08 4E B5 46 3F 6E BF 42 15 6E B5 BA 31 0E FF BB 31 0E B0 3E 01 0E F1 3F 01 0E 08 22 11 AA 15 04 21 6F B0 3E 04 0E B1 3E 0C 0E 10 06 11 AA B1 3E 14 0E 10 0A 11 AA B1 3E 1C 0E 08 0E 11 AA 15 04 41 6F B0 3E 08 4E B1 3E 18 4E 08 06 11 AA 70 00 C0 DA 08 12 C0 DA 01 06 18 4E 06 44 C1 AC 07 3C 08 4E 42 0C E3 6E");
     }
 
     #[test]
