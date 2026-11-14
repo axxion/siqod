@@ -783,6 +783,7 @@ impl<'p> Interp<'p> {
                 Val::Agg(Rc::new(vec![status, Val::List(Rc::new(names.unwrap_or_default()))]))
             }
             "List.with_capacity" => Val::List(Rc::new(Vec::with_capacity(int(&a[0])?.clamp(0, 1 << 20) as usize))),
+            "List.zeros" => Val::List(Rc::new(vec![Val::Int(0); int(&a[0])?.max(0) as usize])),
             n if n.ends_with(".to") => self.convert(&a[0], ret)?,
             n if n.ends_with(".wrap_add") || n.ends_with(".wrap_sub") || n.ends_with(".wrap_mul") => {
                 let (x, y) = (int(&a[0])?, int(&a[1])?);

@@ -242,6 +242,7 @@ match name{
 "list"=>return true
 "concat"=>return true
 "List.with_capacity"=>return true
+"List.zeros"=>return true
 "Ptr.null"=>return true
 "Ptr.from_addr"=>return true
 "Ptr.addr"=>return true
@@ -440,7 +441,7 @@ none
 // How a library operation uses the machine: 0 inline, 1 it calls with its operands in place, 2 it
 // calls (to allocate) and reads its operands afterwards.
 fn builtin_kind(cx:tyctx.Cx,f:sir.Func,name:Str,args:List[Int])->Int{
-if name=="list"or name=="List.with_capacity"{
+if name=="list"or name=="List.with_capacity"or name=="List.zeros"{
 return 2
 }
 if name.ends_with(".to")or is_wrap(name){
@@ -872,6 +873,149 @@ _=>[]
 //   below a constant there) cannot overflow when the product of the bounds fits.
 // The target of the edge must have the branch as its only entry; the blocks it dominates are those the
 // entry cannot reach without it.
+const RMAX=9223372036854775807
+fn iabs(x:Int)->Int{
+if x<0{0-x}else{x}
+}
+// The range of an `Int` value, with both ends within +-`RMAX` (`none`: unknown).
+fn range_add(a:(Int,Int),b:(Int,Int))->Opt[(Int,Int)]{
+if(b.0<0 and a.0<0-RMAX-b.0)or(b.1>0 and a.1>RMAX-b.1){
+return none
+}
+some((a.0+b.0,a.1+b.1))
+}
+fn range_mul(a:(Int,Int),b:(Int,Int))->Opt[(Int,Int)]{
+var lo=RMAX
+var hi=0-RMAX
+for p in[a.0,a.1]{
+for q in[b.0,b.1]{
+if p!=0 and q!=0 and iabs(p)>RMAX/iabs(q){
+return none
+}
+let c=p*q
+if c<lo{
+lo=c
+}
+if c>hi{
+hi=c
+}
+}
+}
+some((lo,hi))
+}
+fn nonneg(r:Opt[(Int,Int)])->Opt[(Int,Int)]{
+match r{
+some(x)=>if x.0>=0{some(x)}else{none}
+none=>none
+}
+}
+// `Int` arithmetic that cannot overflow by the ranges of its operands, found in one pass over `order`:
+// constants, list and text lengths (0 to 2^60), `x & m` with `m` from zero up (0 to `m`), `x >> k` for a
+// constant `k` from 1 to 63, `x % c` for a constant `c` (below `c` in magnitude), and the sums,
+// differences and products of values with ranges, when those fit.
+fn bounded_arith(f:sir.Func,order:List[Int],has_imm:List[Bool],imm:List[Int])->List[Bool]{
+let nv=f.values.len()
+var out:List[Bool]=[]
+var ranges:List[Opt[(Int,Int)]]=[]
+for _v in 0..nv{
+out.push(false)
+ranges.push(none)
+}
+let min=0-RMAX-1
+for b in order{
+for v in f.blocks[b].insts{
+var is_int=false
+match f.ty(v){
+TInt(I64)=>is_int=true
+_=>{}
+}
+if not is_int{
+continue
+}
+var r:Opt[(Int,Int)]=none
+match f.values[v].def{
+DInst(IConst(_))=>{
+if has_imm[v]and imm[v]!=min{
+r=some((imm[v],imm[v]))
+}
+}
+DInst(IBuiltin(n,_))=>{
+if n=="len"or n=="List.len"or n=="Str.len"or n=="Str.byte_len"or n=="Bytes.len"{
+r=some((0,1<<60))
+}
+}
+DInst(IBin(op,x,y))=>{
+let rx=ranges[x]
+let ry=ranges[y]
+match op{
+And=>{
+match nonneg(rx){
+some(a)=>{
+match nonneg(ry){
+some(c)=>r=some((0,if a.1<c.1{a.1}else{c.1}))
+none=>r=some((0,a.1))
+}
+}
+none=>{
+match nonneg(ry){
+some(c)=>r=some((0,c.1))
+none=>{}
+}
+}
+}
+}
+Shr=>{
+if has_imm[y]and imm[y]>=1 and imm[y]<=63{
+let k=imm[y]
+match rx{
+some(a)=>r=some((a.0>>k,a.1>>k))
+none=>r=some((min>>k,RMAX>>k))
+}
+}
+}
+Rem=>{
+if has_imm[y]and imm[y]!=0 and imm[y]!=min{
+let m=iabs(imm[y])-1
+r=if nonneg(rx).is_some(){some((0,m))}else{some((0-m,m))}
+}
+}
+Add=>{
+match(rx,ry){
+(some(a),some(c))=>r=range_add(a,c)
+_=>{}
+}
+if r.is_some(){
+out.set(v,true)
+}
+}
+Sub=>{
+match(rx,ry){
+(some(a),some(c))=>r=range_add(a,(0-c.1,0-c.0))
+_=>{}
+}
+if r.is_some(){
+out.set(v,true)
+}
+}
+Mul=>{
+match(rx,ry){
+(some(a),some(c))=>r=range_mul(a,c)
+_=>{}
+}
+if r.is_some(){
+out.set(v,true)
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+ranges.set(v,r)
+}
+}
+out
+}
 fn no_overflow(f:sir.Func,order:List[Int],has_imm:List[Bool],imm:List[Int])->List[Bool]{
 let nv=f.values.len()
 let nb=f.blocks.len()
@@ -1602,6 +1746,8 @@ no_overflow:List[Bool]
 consts:List[(Int,Int,Int)]
 // Per block, the position of its end (`block_ends`).
 ends:Map[Int,Int]
+// Field takes and updates of a struct known to be unique (`unique_updates`).
+unique:List[Bool]
 }
 // The word of the data area where the scheduler of `std.task` keeps its state (`task.sys_global`), after
 // the runtime's data.
@@ -1675,6 +1821,7 @@ runtime.str_label(mut self.a,mut self.st,s)
 fn begin(mut self,f:sir.Func){
 self.f=f
 self.order=f.rpo()
+self.unique=unique_updates(f,self.order)
 let facts=analyze(f,self.order)
 self.has_imm=facts.has_imm
 self.imm=facts.imm
@@ -1741,7 +1888,14 @@ for i in 0..self.order.len(){
 ends.insert(self.order[i],ends_at[i])
 }
 self.ends=ends
-self.no_overflow=no_overflow(f,self.order,self.has_imm,self.imm)
+var nof=no_overflow(f,self.order,self.has_imm,self.imm)
+let bounded=bounded_arith(f,self.order,self.has_imm,self.imm)
+for v in 0..nof.len(){
+if bounded[v]{
+nof.set(v,true)
+}
+}
+self.no_overflow=nof
 var loc:List[Loc]=[]
 for v in 0..nv{
 loc.push(al.loc[v])
@@ -3186,6 +3340,56 @@ _=>{}
 }
 false
 }
+// The `take_field`s, `put_field`s and `set_field`s whose struct is unique without a test: it was made
+// earlier in the block by a struct literal or a field update (either leaves a struct of one reference),
+// and nothing but field reads used it since.
+fn unique_updates(f:sir.Func,order:List[Int])->List[Bool]{
+var out:List[Bool]=[]
+for _v in 0..f.values.len(){
+out.push(false)
+}
+for b in order{
+var fresh:List[Int]=[]
+for v in f.blocks[b].insts{
+match f.values[v].def{
+DInst(i)=>{
+var s=-1
+var reader=false
+var made=false
+match i{
+ITakeField(x,_)=>{
+s=x
+reader=true
+}
+IPutField(x,_,_)=>{
+s=x
+made=true
+}
+ISetField(x,_,_)=>{
+s=x
+made=true
+}
+IField(_,_)=>reader=true
+IStruct(_,_)=>made=true
+_=>{}
+}
+if s>=0 and fresh.contains(s){
+out.set(v,true)
+}
+if not reader{
+let uses=sir.inst_uses(i)
+fresh=fresh.filter(|x|not uses.contains(x))
+}
+if made{
+fresh.push(v)
+}
+}
+DParam(_,_)=>{}
+}
+}
+}
+out
+}
 fn reachable(funcs:List[sir.Func],root:Int)->List[Int]{
 var seen:List[Bool]=[]
 for _k in 0..funcs.len(){
@@ -3610,7 +3814,7 @@ self.store(v,RAX)
 fn take_field(mut self,v:Int,obj:Int,off:Int){
 self.load(RCX,obj)
 self.a.load(B64,RAX,x64.mem_base(RCX,off))
-if self.is_heap(self.f.ty(v)){
+if self.is_heap(self.f.ty(v))and not self.unique[v]{
 let unique=self.a.new_label()
 self.a.load(B64,RDX,x64.mem_base(RCX,0))
 self.a.alu_ri(x64.ALU_CMP,B64,RDX,1)
@@ -3627,10 +3831,13 @@ let fields=field_types(self.cx,self.f.ty(x))
 let off=8+8*i
 let copy=self.a.new_label()
 let done=self.a.new_label()
+let unique=self.unique[v]
 self.load(RCX,x)
+if not unique{
 self.a.load(B64,RAX,x64.mem_base(RCX,0))
 self.a.alu_ri(x64.ALU_CMP,B64,RAX,1)
 self.a.jcc(x64.CC_NE,copy)
+}
 // Unique: release the old field, store the new one.
 if i<fields.len()and self.is_heap(fields[i])and not steal{
 let l=self.drop_label(fields[i])
@@ -3639,6 +3846,10 @@ self.a.call(l)
 }
 self.load(RAX,x)
 self.store_field(off,y)
+if unique{
+self.store(v,RAX)
+return
+}
 self.a.jmp(done)
 // Shared: copy, with new references to the fields that are kept.
 self.a.bind(copy)
@@ -3864,7 +4075,7 @@ self.store_field(24+8*k,args[k])
 }
 self.store(v,RAX)
 }
-"List.with_capacity"=>{
+"List.with_capacity"|"List.zeros"=>{
 // Capacity max(n, 0); the operand is still readable after the allocation.
 self.clamp_capacity(RDI,args[0])
 self.a.shift_ri(x64.SH_SHL,B64,RDI,3)
@@ -3874,6 +4085,21 @@ self.a.store_imm(B64,x64.mem_base(RAX,0),1)
 self.a.store_imm(B64,x64.mem_base(RAX,8),0)
 self.clamp_capacity(RCX,args[0])
 self.a.store(B64,x64.mem_base(RAX,16),RCX)
+if name=="List.zeros"{
+// Length n too, and every element 0.
+self.a.store(B64,x64.mem_base(RAX,8),RCX)
+let top=self.a.new_label()
+let done=self.a.new_label()
+self.a.mov_ri(RDX,0)
+self.a.mov_ri(SCRATCH,0)
+self.a.bind(top)
+self.a.alu_rr(x64.ALU_CMP,B64,RDX,RCX)
+self.a.jcc(x64.CC_AE,done)
+self.a.store(B64,x64.mem_indexed(RAX,RDX,8,24),SCRATCH)
+self.a.alu_ri(x64.ALU_ADD,B64,RDX,1)
+self.a.jmp(top)
+self.a.bind(done)
+}
 self.store(v,RAX)
 }
 "len"|"List.len"=>{
@@ -4918,7 +5144,7 @@ a.shim=a.new_label()
 let hl=runtime.new_helpers(mut a)
 let sy=sys.new_sys(mut a)
 let nt=netsys.new_net(mut a)
-var g=Gen{cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,has_imm:[],imm:[],elided:[],cold:[],use_rt:rt,rt:runtime.Runtime{print:0,eprint:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0},h:hl,funcs:funcs,drops:[],pending_drops:[],thunks:[],pending_thunks:[],unit_variants:[],sy:sy,uses_sys:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],files:[],index:0,at:0,no_overflow:[],consts:[],ends:Map.new()}
+var g=Gen{cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,has_imm:[],imm:[],elided:[],cold:[],use_rt:rt,rt:runtime.Runtime{print:0,eprint:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0},h:hl,funcs:funcs,drops:[],pending_drops:[],thunks:[],pending_thunks:[],unit_variants:[],sy:sy,uses_sys:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],files:[],index:0,at:0,no_overflow:[],consts:[],ends:Map.new(),unique:[]}
 return g
 }
 pub const TARGET_LINUX=0

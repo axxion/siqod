@@ -238,6 +238,16 @@ The other workloads are unchanged (their hot loops read no fields). Rust `-O` in
 
 The others are unchanged within the noise. The Siqod compiler itself returns most of its `mut self` results this way.
 
+**Stage 3, checks and the table.** Three changes. The table of a `Map` is made zeroed in one go (`List.zeros`: an allocation and a store per word, against a `push` of about 20 instructions per word; at a million entries the tables made on the way hold 8 M words, which was a fifth of all instructions of `mapbuild`). A `take_field`, `put_field` or `set_field` of a struct made earlier in the block by a literal or a field update needs no uniqueness test (`unique_updates`: such a struct has one reference), which leaves the four field updates of an insertion one test. And `Int` arithmetic whose operands have known ranges needs no overflow test (`bounded_arith`): constants, lengths, `x & m` for `m` from zero up, `x >> k`, `x % c`, and sums, differences and products of those, which covers the hash of an integer key and the table arithmetic. M1 on a quiet machine (load below 3), medians of 11:
+
+| workload | M1 stage 2 | stage 3 | instructions | Windows stage 2 | stage 3 | Linux stage 2 | stage 3 |
+|---|---|---|---|---|---|---|---|
+| mapbuild | 0.100 (1.62x) | 0.089 (1.45x) | 766 M -> 543 M | 0.113 (0.96x) | 0.103 (0.87x) | 0.339 (1.24x) | 0.318 (1.17x) |
+| mapget_hash | 0.113 (1.13x) | 0.114 (1.14x) | 1 021 M -> 939 M | 0.095 (1.30x) | 0.093 (1.27x) | 0.110 (1.39x) | 0.104 (1.32x) |
+| counts | 0.183 | 0.184 | 2 474 M -> 2 455 M | 0.192 | 0.194 | 0.426 | 0.399 |
+
+Windows and Linux shared the machine with other test runs this time (the Linux times are about twice those of the earlier stages; only the ratios in one run mean something). From the start of 2.7b1 to here, `mapbuild` against Rust `-O`: M1 1.95x -> 1.45x (983 M -> 543 M instructions; Rust 395 M), Windows 1.32x -> 0.87x, Linux 1.59x -> 1.17x (same runs as above, first column the compiler before stage 1).
+
 ### 4.1: tasks as state machines
 
 `bench/tasks/ring.sq` on Windows (x86-64): `pingpong R` bounces a number between two tasks over two channels (two switches per round trip); `ring N R` starts N tasks in a chain of channels, each passing a number on, and sends R numbers through it (N x R hops; a hop is a receive, a send and a switch). Before: tasks on fibers (`tasks.rs`, 1 MiB stacks, at most 1024 tasks, wakes scanning every task); after: frames and the Siqod scheduler of `std.task`. Memory is the process's peak working set and peak commit (from `GetProcessMemoryInfo`) with every task waiting in `recv`.

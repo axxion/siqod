@@ -957,6 +957,32 @@ fn analyze(f: &Func, cx: &TyCtx, order: &[BlockId]) -> (Vec<Option<i64>>, Vec<bo
     (imm, elided)
 }
 
+/// The `take_field`s, `put_field`s and `set_field`s whose struct is unique without a test: it was made
+/// earlier in the block by a struct literal or a field update (either leaves a struct of one reference),
+/// and nothing but field reads used it since.
+fn unique_updates(f: &Func, order: &[BlockId]) -> Vec<bool> {
+    let mut out = vec![false; f.values.len()];
+    for &b in order {
+        let mut fresh: Vec<Value> = vec![];
+        for &v in &f.block(b).insts {
+            let ValueDef::Inst(i) = &f.values[v.0 as usize].def else { continue };
+            if let Inst::TakeField(s, _) | Inst::PutField(s, _, _) | Inst::SetField(s, _, _) = i
+                && fresh.contains(s)
+            {
+                out[v.0 as usize] = true;
+            }
+            if !matches!(i, Inst::Field(..) | Inst::TakeField(..)) {
+                let uses = i.uses();
+                fresh.retain(|x| !uses.contains(x));
+            }
+            if matches!(i, Inst::PutField(..) | Inst::SetField(..) | Inst::Struct(..)) {
+                fresh.push(v);
+            }
+        }
+    }
+    out
+}
+
 /// Per block of `order`, the position of its start and its end in the numbering of `intervals`.
 fn block_positions(f: &Func, order: &[BlockId]) -> (Vec<u32>, Vec<u32>) {
     let (mut starts, mut ends) = (vec![], vec![]);
@@ -1131,6 +1157,95 @@ fn no_overflow(f: &Func, cx: &TyCtx, order: &[BlockId], imm: &[Option<i64>]) -> 
     for &(v, _, _, ba, bb) in &muls {
         if ba >= 0 && bb >= 0 && (ba as i128) * (bb as i128) <= i64::MAX as i128 {
             out[v.0 as usize] = true;
+        }
+    }
+    out
+}
+
+/// The range of an `Int` value, with both ends within +-`i64::MAX`.
+type Range = (i64, i64);
+
+fn range_add(a: Range, b: Range) -> Option<Range> {
+    let m = i64::MAX;
+    if (b.0 < 0 && a.0 < -m - b.0) || (b.1 > 0 && a.1 > m - b.1) {
+        return None;
+    }
+    Some((a.0 + b.0, a.1 + b.1))
+}
+
+fn range_mul(a: Range, b: Range) -> Option<Range> {
+    let mut lo = i64::MAX;
+    let mut hi = -i64::MAX;
+    for p in [a.0, a.1] {
+        for q in [b.0, b.1] {
+            if p != 0 && q != 0 && p.abs() > i64::MAX / q.abs() {
+                return None;
+            }
+            lo = lo.min(p * q);
+            hi = hi.max(p * q);
+        }
+    }
+    Some((lo, hi))
+}
+
+/// `Int` arithmetic that cannot overflow by the ranges of its operands, found in one pass over `order`:
+/// constants, list and text lengths (0 to 2^60), `x & m` with `m` from zero up (0 to `m`), `x >> k`
+/// for a constant `k` from 1 to 63, `x % c` for a constant `c` (below `c` in magnitude), and the sums,
+/// differences and products of values with ranges, when those fit.
+fn bounded_arith(f: &Func, cx: &TyCtx, order: &[BlockId], imm: &[Option<i64>]) -> Vec<bool> {
+    let nv = f.values.len();
+    let mut out = vec![false; nv];
+    let mut range: Vec<Option<Range>> = vec![None; nv];
+    let int = |v: Value| matches!(cx.get(f.ty(v)), Ty::Int(IntTy::I64));
+    for &b in order {
+        for &v in &f.block(b).insts {
+            if !int(v) {
+                continue;
+            }
+            let r = match &f.values[v.0 as usize].def {
+                ValueDef::Inst(Inst::Const(_)) => imm[v.0 as usize].filter(|&c| c != i64::MIN).map(|c| (c, c)),
+                ValueDef::Inst(Inst::Builtin(n, _)) if matches!(n.as_str(), "len" | "List.len" | "Str.len" | "Str.byte_len" | "Bytes.len") => Some((0, 1 << 60)),
+                ValueDef::Inst(Inst::Bin(op, x, y)) => {
+                    let (rx, ry) = (range[x.0 as usize], range[y.0 as usize]);
+                    let nonneg = |r: Option<Range>| r.filter(|r| r.0 >= 0);
+                    match op {
+                        BinOp::And => match (nonneg(rx), nonneg(ry)) {
+                            (Some(a), Some(b)) => Some((0, a.1.min(b.1))),
+                            (Some(a), None) | (None, Some(a)) => Some((0, a.1)),
+                            (None, None) => None,
+                        },
+                        BinOp::Shr => match imm[y.0 as usize] {
+                            Some(k) if (1..=63).contains(&k) => Some(match rx {
+                                Some(a) => (a.0 >> k, a.1 >> k),
+                                None => (i64::MIN >> k, i64::MAX >> k),
+                            }),
+                            _ => None,
+                        },
+                        BinOp::Rem => match imm[y.0 as usize] {
+                            Some(c) if c != 0 && c != i64::MIN => {
+                                let m = c.abs() - 1;
+                                Some(if nonneg(rx).is_some() { (0, m) } else { (-m, m) })
+                            }
+                            _ => None,
+                        },
+                        BinOp::Add | BinOp::Sub | BinOp::Mul => {
+                            let r = match (rx, ry, op) {
+                                (Some(a), Some(b), BinOp::Add) => range_add(a, b),
+                                (Some(a), Some(b), BinOp::Sub) => range_add(a, (-b.1, -b.0)),
+                                (Some(a), Some(b), _) => range_mul(a, b),
+                                _ => None,
+                            };
+                            if r.is_some() {
+                                out[v.0 as usize] = true;
+                            }
+                            r
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            range[v.0 as usize] = r;
         }
     }
     out
@@ -1391,6 +1506,8 @@ struct FnGen<'a> {
     consts: Vec<(i64, Reg, u32)>,
     /// Per block, the position of its end (`block_positions`).
     ends: HashMap<BlockId, u32>,
+    /// Field takes and updates of a struct known to be unique (`unique_updates`).
+    unique: Vec<bool>,
 }
 
 /// A path that runs rarely and so sits after the function's code.
@@ -1459,7 +1576,11 @@ impl<'a> FnGen<'a> {
             .collect();
         loc.truncate(nv);
         let ends: HashMap<BlockId, u32> = order.iter().copied().zip(ends_at.iter().copied()).collect();
-        let no_overflow = no_overflow(f, cx, &order, &imm);
+        let mut no_overflow = no_overflow(f, cx, &order, &imm);
+        for (v, b) in bounded_arith(f, cx, &order, &imm).into_iter().enumerate() {
+            no_overflow[v] |= b;
+        }
+        let unique = unique_updates(f, &order);
         // Frame slots for the part pointers of the widest `concat`.
         let concat_parts = f
             .values
@@ -1481,7 +1602,7 @@ impl<'a> FnGen<'a> {
         let simple = order.iter().all(|&b| {
             f.block(b).insts.iter().all(|&v| matches!(&f.values[v.0 as usize].def, ValueDef::Inst(Inst::Const(_) | Inst::Bin(..) | Inst::Un(..))))
         });
-        let mut g = FnGen { f, cx, a, funcs, traps, rt, strings, heap, layouts, concat_base: slots, loc, saved, blocks, order, frame: 0, imm, elided, rets, frameless, cold: vec![], index: trace.funcs.len() as u32, trace, files, at: 0, no_overflow, consts, ends };
+        let mut g = FnGen { f, cx, a, funcs, traps, rt, strings, heap, layouts, concat_base: slots, loc, saved, blocks, order, frame: 0, imm, elided, rets, frameless, cold: vec![], index: trace.funcs.len() as u32, trace, files, at: 0, no_overflow, consts, ends, unique };
         g.prologue(slots + concat_parts, simple);
         // The return address sits above the frame, the saved registers and the frame pointer.
         let depth = g.frame as u32 + 8 * (g.saved.len() as u32 + u32::from(!g.frameless));
@@ -2636,7 +2757,7 @@ fn inst_kind(i: &Inst, f: &Func, cx: &TyCtx) -> Kind {
         Inst::Variant(_, _, xs) if !xs.is_empty() => Kind::CallInside,
         Inst::Reuse(..) => Kind::CallInside,
         Inst::Builtin(n, args) => match n.as_str() {
-            "list" | "List.with_capacity" => Kind::CallInside,
+            "list" | "List.with_capacity" | "List.zeros" => Kind::CallInside,
             n if n.ends_with(".to") || is_wrap(n) => Kind::Pure,
             n if n.starts_with("memo.") || n.starts_with("pair.") => Kind::Pure,
             "Str.byte_len" | "Str.byte_at" | "Char.code" | "Char.from_code_unchecked" | "List.sum" | "Float.bits" | "F32.bits" | "Float.from_bits" | "Bytes.len" | "Bytes.byte_at" => Kind::Pure,
@@ -2696,7 +2817,7 @@ fn is_wrap(n: &str) -> bool {
 fn builtin_supported(name: &str, args: &[Value], f: &Func, cx: &TyCtx, ret: TyId) -> bool {
     let ty = |i: usize| args.get(i).map(|a| f.ty(*a));
     match name {
-        "io.print" | "io.eprint" | "list" | "concat" | "List.with_capacity" | "Ptr.null" | "Ptr.from_addr" | "Ptr.addr" | "Ptr.is_null" => true,
+        "io.print" | "io.eprint" | "list" | "concat" | "List.with_capacity" | "List.zeros" | "Ptr.null" | "Ptr.from_addr" | "Ptr.addr" | "Ptr.is_null" => true,
         "len" | "List.len" | "List.is_empty" | "List.push" | "List.insert" | "List.remove" | "List.set" => ty(0).is_some_and(|t| is_list(cx, t)),
         "Str.len" => ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Str)),
         "index" | "index_unchecked" => ty(0).is_some_and(|t| is_list(cx, t)) && ty(1).is_some_and(|t| matches!(cx.get(t), Ty::Int(_))),
@@ -3674,7 +3795,7 @@ impl<'a> FnGen<'a> {
     fn take_field(&mut self, v: Value, obj: Value, off: i32) {
         self.load(Reg::RCX, obj);
         self.a.load(Size::B64, Reg::RAX, Mem::base(Reg::RCX, off));
-        if self.is_heap(self.f.ty(v)) {
+        if self.is_heap(self.f.ty(v)) && !self.unique[v.0 as usize] {
             let unique = self.a.new_label();
             self.a.load(Size::B64, Reg::RDX, Mem::base(Reg::RCX, 0));
             self.a.alu_ri(Alu::Cmp, Size::B64, Reg::RDX, 1);
@@ -3690,10 +3811,13 @@ impl<'a> FnGen<'a> {
         let fields = self.layouts.fields.get(&self.f.ty(x)).cloned().unwrap_or_default();
         let off = 8 + 8 * i as i32;
         let (copy, done) = (self.a.new_label(), self.a.new_label());
+        let unique = self.unique[v.0 as usize];
         self.load(Reg::RCX, x);
-        self.a.load(Size::B64, Reg::RAX, Mem::base(Reg::RCX, 0));
-        self.a.alu_ri(Alu::Cmp, Size::B64, Reg::RAX, 1);
-        self.a.jcc(Cond::Ne, copy);
+        if !unique {
+            self.a.load(Size::B64, Reg::RAX, Mem::base(Reg::RCX, 0));
+            self.a.alu_ri(Alu::Cmp, Size::B64, Reg::RAX, 1);
+            self.a.jcc(Cond::Ne, copy);
+        }
         // Unique: release the old field, store the new one.
         if let Some(ft) = fields.get(i as usize).copied()
             && self.is_heap(ft)
@@ -3705,6 +3829,10 @@ impl<'a> FnGen<'a> {
         }
         self.load(Reg::RAX, x);
         self.store_field(off, y);
+        if unique {
+            self.store(v, Reg::RAX);
+            return;
+        }
         self.a.jmp(done);
         // Shared: copy, with new references to the fields that are kept.
         self.a.bind(copy);
@@ -3756,7 +3884,7 @@ impl<'a> FnGen<'a> {
                 }
                 self.store(v, Reg::RAX);
             }
-            "List.with_capacity" => {
+            "List.with_capacity" | "List.zeros" => {
                 // Capacity max(n, 0); the operand is still readable after the allocation.
                 let clamp = |g: &mut Self, r: Reg| {
                     g.load(r, args[0]);
@@ -3773,6 +3901,20 @@ impl<'a> FnGen<'a> {
                 self.a.store_imm(Size::B64, Mem::base(Reg::RAX, 8), 0);
                 clamp(self, Reg::RCX);
                 self.a.store(Size::B64, Mem::base(Reg::RAX, 16), Reg::RCX);
+                if name == "List.zeros" {
+                    // Length n too, and every element 0.
+                    self.a.store(Size::B64, Mem::base(Reg::RAX, 8), Reg::RCX);
+                    let (top, done) = (self.a.new_label(), self.a.new_label());
+                    self.a.mov_ri(Reg::RDX, 0);
+                    self.a.mov_ri(SCRATCH, 0);
+                    self.a.bind(top);
+                    self.a.alu_rr(Alu::Cmp, Size::B64, Reg::RDX, Reg::RCX);
+                    self.a.jcc(Cond::Ae, done);
+                    self.a.store(Size::B64, Mem::indexed(Reg::RAX, Reg::RDX, 8, 24), SCRATCH);
+                    self.a.alu_ri(Alu::Add, Size::B64, Reg::RDX, 1);
+                    self.a.jmp(top);
+                    self.a.bind(done);
+                }
                 self.store(v, Reg::RAX);
             }
             "len" | "List.len" => {
