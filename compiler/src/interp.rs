@@ -854,6 +854,13 @@ impl<'p> Interp<'p> {
                 let (st, servers) = crate::netio::dns();
                 Val::Agg(Rc::new(vec![Val::Int(st), Val::List(Rc::new(servers.into_iter().map(|s| Val::Str(Rc::from(s))).collect()))]))
             }
+            "net.sys_random" => Val::List(Rc::new(crate::netio::random(int(&a[0])?.max(0) as usize).into_iter().map(|x| Val::Int(x as i128)).collect())),
+            "net.sys_wall" => Val::Int(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as i128)),
+            "net.sys_roots" => {
+                let (st, certs) = crate::netio::roots();
+                let certs = certs.into_iter().map(|c| Val::List(Rc::new(c.into_iter().map(|x| Val::Int(x as i128)).collect()))).collect();
+                Val::Agg(Rc::new(vec![Val::Int(st), Val::List(Rc::new(certs))]))
+            }
             "net.sys_read_bytes" => {
                 let (n, b) = crate::netio::read_bytes(int(&a[0])?, int(&a[1])?);
                 Val::Agg(Rc::new(vec![Val::Int(n), Val::List(Rc::new(b.into_iter().map(|x| Val::Int(x as i128)).collect()))]))

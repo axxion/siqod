@@ -45,9 +45,11 @@ pub udp:Int
 pub poll:Int
 status:Int
 startup:Int
+pub random:Int
+pub roots:Int
 }
 pub fn new_net(mut a:x64.Asm)->Net{
-Net{connect:a.new_label(),connected:a.new_label(),listen:a.new_label(),accept:a.new_label(),read:a.new_label(),write:a.new_label(),close:a.new_label(),shutdown:a.new_label(),wait:a.new_label(),port:a.new_label(),resolve:a.new_label(),dns:a.new_label(),udp:a.new_label(),poll:a.new_label(),status:a.new_label(),startup:a.new_label()}
+Net{connect:a.new_label(),connected:a.new_label(),listen:a.new_label(),accept:a.new_label(),read:a.new_label(),write:a.new_label(),close:a.new_label(),shutdown:a.new_label(),wait:a.new_label(),port:a.new_label(),resolve:a.new_label(),dns:a.new_label(),udp:a.new_label(),poll:a.new_label(),status:a.new_label(),startup:a.new_label(),random:a.new_label(),roots:a.new_label()}
 }
 // The status routine: `codes` maps system error codes to statuses.
 fn emit_status(mut a:x64.Asm,n:Net,codes:List[(Int,Int)]){
@@ -179,6 +181,7 @@ const SYS_SOCKET=41
 const SYS_CONNECT=42
 const SYS_SENDTO=44
 const SYS_RECVFROM=45
+const SYS_GETRANDOM=318
 const SYS_SHUTDOWN=48
 const SYS_BIND=49
 const SYS_LISTEN=50
@@ -462,6 +465,51 @@ a.bind(failed)
 neg_status(mut a,n)
 sys.leave(mut a,L_FRAME)
 }
+// random: `getrandom` until the buffer is full (it may fill less, or be interrupted).
+sys.start(mut a,n.random)
+if true{
+let top=a.new_label()
+let done=a.new_label()
+sys.enter(mut a,L_FRAME)
+random_buffer(mut a,rt)
+a.bind(top)
+a.alu_rr(x64.ALU_CMP,B64,R12,RBX)
+a.jcc(x64.CC_AE,done)
+a.lea(RDI,x64.mem_indexed(R13,R12,1,16))
+a.mov_rr(B64,RSI,RBX)
+a.alu_rr(x64.ALU_SUB,B64,RSI,R12)
+a.mov_ri(RDX,0)
+sys.syscall(mut a,SYS_GETRANDOM)
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_S,top)
+a.alu_rr(x64.ALU_ADD,B64,R12,RAX)
+a.jmp(top)
+a.bind(done)
+a.mov_rr(B64,RAX,R13)
+sys.leave(mut a,L_FRAME)
+}
+emit_no_roots(mut a,s,n)
+}
+// The start of `random`: rbx = the count, r13 = a fresh `Bytes` of that length, r12 = 0 (bytes filled).
+fn random_buffer(mut a:x64.Asm,rt:runtime.Runtime){
+a.mov_rr(B64,RBX,RDI)
+a.lea(RDI,x64.mem_base(RBX,16))
+a.call(rt.alloc)
+a.mov_rr(B64,R13,RAX)
+a.store_imm(B64,x64.mem_base(R13,0),1)
+a.store(B64,x64.mem_base(R13,8),RBX)
+a.mov_ri(R12,0)
+}
+// roots: no root store to read; the library reads the certificate files.
+fn emit_no_roots(mut a:x64.Asm,s:sys.Sys,n:Net){
+sys.start(mut a,n.roots)
+a.alu_ri(x64.ALU_SUB,B64,RSP,8)
+a.call(s.empty_list)
+a.mov_rr(B64,RSI,RAX)
+a.mov_ri(RDI,-7)
+a.call(s.pair)
+a.alu_ri(x64.ALU_ADD,B64,RSP,8)
+a.ret()
 }
 // resolve: no resolver to call; the library reads `/etc/hosts` and asks a DNS server itself.
 fn emit_no_resolver(mut a:x64.Asm,s:sys.Sys,n:Net){
@@ -784,6 +832,33 @@ a.mov_rr(B64,RDX,R12)
 lc(mut a,mut im,"poll")
 a.movsx_rr(B32,RAX,RAX)
 poll_ready(mut a,rt,s,M_FRAME,3,B32)
+// random: `getentropy`, at most 256 bytes a call.
+sys.start(mut a,n.random)
+if true{
+let top=a.new_label()
+let done=a.new_label()
+sys.enter(mut a,M_FRAME)
+random_buffer(mut a,rt)
+a.bind(top)
+a.alu_rr(x64.ALU_CMP,B64,R12,RBX)
+a.jcc(x64.CC_AE,done)
+a.mov_rr(B64,R14,RBX)
+a.alu_rr(x64.ALU_SUB,B64,R14,R12)
+a.mov_ri(R11,256)
+a.alu_rr(x64.ALU_CMP,B64,R14,R11)
+a.cmov(x64.CC_A,B64,R14,R11)
+a.lea(RDI,x64.mem_indexed(R13,R12,1,16))
+a.mov_rr(B64,RSI,R14)
+lc(mut a,mut im,"getentropy")
+a.test_rr(B32,RAX,RAX)
+a.jcc(x64.CC_NE,top)
+a.alu_rr(x64.ALU_ADD,B64,R12,R14)
+a.jmp(top)
+a.bind(done)
+a.mov_rr(B64,RAX,R13)
+sys.leave(mut a,M_FRAME)
+}
+emit_no_roots(mut a,s,n)
 }
 // ------------------------------------------------------------ Windows
 fn windows_codes()->List[(Int,Int)]{
@@ -1211,4 +1286,81 @@ a.mov_rr(B64,R8,R12)
 ws(mut a,mut im,"WSAPoll")
 a.movsx_rr(B32,RAX,RAX)
 poll_ready(mut a,rt,s,W_FRAME,4,B64)
+// random: `BCryptGenRandom` with the system's preferred generator.
+sys.start(mut a,n.random)
+if true{
+sys.enter(mut a,W_FRAME)
+random_buffer(mut a,rt)
+a.mov_ri(RCX,0)
+a.lea(RDX,x64.mem_base(R13,16))
+a.mov_rr(B32,R8,RBX)
+a.mov_ri(R9,2)
+import(mut a,mut im,"bcrypt","BCryptGenRandom")
+a.mov_rr(B64,RAX,R13)
+sys.leave(mut a,W_FRAME)
+}
+// roots: the encoded certificates of the system stores `ROOT` and `AuthRoot` (crypt32), in the order they
+// list them.
+sys.start(mut a,n.roots)
+if true{
+sys.enter(mut a,W_FRAME)
+a.call(s.empty_list)
+a.mov_rr(B64,R15,RAX)
+a.mov_ri(RBX,-5)
+// Each name as NUL-terminated ANSI text.
+for name in[[0x544F4F52,0,0],[0x68747541,0x746F6F52,0]]{
+let top=a.new_label()
+let done=a.new_label()
+let closed=a.new_label()
+for(k,w)in name.enumerate(){
+a.store_imm(B32,x64.mem_base(RSP,96+4*k),w)
+}
+a.mov_ri(RCX,0)
+a.lea(RDX,x64.mem_base(RSP,96))
+import(mut a,mut im,"crypt32","CertOpenSystemStoreA")
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_E,closed)
+a.mov_rr(B64,R12,RAX)
+a.mov_ri(RBX,0)
+a.mov_ri(R14,0)
+a.bind(top)
+a.mov_rr(B64,RCX,R12)
+a.mov_rr(B64,RDX,R14)
+import(mut a,mut im,"crypt32","CertEnumCertificatesInStore")
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_E,done)
+a.mov_rr(B64,R14,RAX)
+// CERT_CONTEXT: the encoded bytes at 8, their length at 16.
+a.load(B64,RDI,x64.mem_base(R14,8))
+a.load(B32,RSI,x64.mem_base(R14,16))
+a.call(s.from_bytes)
+a.mov_rr(B64,RSI,RAX)
+a.mov_rr(B64,RDI,R15)
+a.call(s.append)
+a.mov_rr(B64,R15,RAX)
+a.jmp(top)
+a.bind(done)
+a.mov_rr(B64,RCX,R12)
+a.mov_ri(RDX,0)
+import(mut a,mut im,"crypt32","CertCloseStore")
+a.bind(closed)
+}
+sys.pair_rr(mut a,s,RBX,R15)
+sys.leave(mut a,W_FRAME)
+}
+}
+// A call of the function `name` of the Windows library `lib`, imported on first use.
+fn import(mut a:x64.Asm,mut im:Imports,lib:Str,name:Str){
+var index=-1
+for k in 0..im.names.len(){
+if index<0 and im.names[k]==name{
+index=k
+}
+}
+if index<0{
+im.names.push(name)
+im.libs.insert(name,lib)
+index=im.names.len()-1
+}
+a.call_m(x64.Mem.MSym(runtime.windows_imports().len()+index))
 }

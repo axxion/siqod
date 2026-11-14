@@ -325,6 +325,23 @@ The first megabyte of `compiler/src`, best of five runs, against Python's zlib (
 
 Inflate pays most for writing the output one `push` at a time (a bounds and uniqueness check each) and for copying a match byte by byte.
 
+### R.4s: cryptography and TLS 1.3
+
+Primitives of `std.crypto`, one run each (1 MB of data; a single operation for the keys), against OpenSSL 3.0.13 (`openssl speed`, Linux, with AES-NI and AVX2):
+
+| | Windows | Linux (WSL 2) | macOS (M1) | OpenSSL, Linux |
+|---|---|---|---|---|
+| SHA-256, 1 MB | 10.8 ms | 9.9 ms | 26 ms | |
+| SHA-384, 1 MB | 10.5 ms | 10.8 ms | 7.1 ms | |
+| ChaCha20-Poly1305 seal, 1 MB | 15.6 ms | 29 ms | 10.0 ms | 0.4 ms |
+| AES-128-GCM seal, 1 MB | 22 ms | 33 ms | 17 ms | 0.25 ms |
+| AES-256-GCM seal, 1 MB | 26 ms | 31-61 ms | 20 ms | |
+| X25519 | 2.8 ms | 2.5 ms | 2.3 ms | 0.036 ms |
+| ECDSA P-256 sign / verify | 9.0 / 6.6 ms | 10 / 8.8 ms | 7.0 / 6.0 ms | 0.025 / 0.07 ms |
+| ECDSA P-384 verify | 21.5 ms | 17.3 ms | 13.0 ms | |
+
+So the symmetric ciphers run at 30-100 MB/s, 40-100 times below OpenSSL's vector code, and the public-key operations 70-110 times slower (30-bit limbs in `Int`s with bounds-checked list accesses; no 64x64->128 multiplication). Over TLS (Linux, the client of `std.tls` against `openssl s_server` on the loopback interface, a P-256 leaf under a P-384 intermediate and an RSA-2048 root): a handshake takes 24 ms with X25519 and 36 ms when the server asks for P-256 by a HelloRetryRequest (8 ms for a self-signed RSA-2048 certificate); OpenSSL's `s_client` takes 5 ms a connection, process start included. Receiving 50 MB: 896 ms with AES-128-GCM and 704 ms with ChaCha20-Poly1305 (56 and 71 MB/s), against 249 and 284 ms for `s_client`, where `s_server` bounds both. Public sites (Google, Cloudflare, Wikipedia, Let's Encrypt) take 72-215 ms a handshake from each platform, most of it the network. Reading the root store takes 2-6 ms (146 PEM certificates on Ubuntu, 150 in the macOS keychain, 123 in Windows' stores).
+
 ### 4.1e: task switches
 
 `bench/tasks/ring.sq` on the M1, the binary before 4.1e and after interleaved in one run (the machine was shared, so ranges over five runs):

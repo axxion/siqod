@@ -2927,7 +2927,7 @@ fn builtin_supported(name: &str, args: &[Value], f: &Func, cx: &TyCtx, ret: TyId
         }
         "math.sqrt" | "fs.sys_read" | "fs.sys_write" | "fs.exists" | "fs.sys_remove" | "fs.sys_create_dir" | "fs.sys_list_dir" | "env.args" | "env.sys_get" => true,
         "time.sys_monotonic" | "time.sys_wall" | "time.sys_sleep" | "task.sys_now" | "task.sys_pause" => true,
-        "net.sys_connect" | "net.sys_connected" | "net.sys_listen" | "net.sys_accept" | "net.sys_read" | "net.sys_write" | "net.sys_read_bytes" | "net.sys_write_bytes" | "net.sys_close" | "net.sys_shutdown" | "net.sys_wait" | "net.sys_port" | "net.sys_resolve" | "net.sys_dns" | "net.sys_udp" | "net.sys_file" => true,
+        "net.sys_connect" | "net.sys_connected" | "net.sys_listen" | "net.sys_accept" | "net.sys_read" | "net.sys_write" | "net.sys_read_bytes" | "net.sys_write_bytes" | "net.sys_close" | "net.sys_shutdown" | "net.sys_wait" | "net.sys_port" | "net.sys_resolve" | "net.sys_dns" | "net.sys_udp" | "net.sys_file" | "net.sys_random" | "net.sys_roots" | "net.sys_wall" => true,
         "task.sys_global" | "task.sys_set_global" | "task.sys_box" | "task.sys_unbox" | "task.sys_try_step" | "task.sys_rethrow" | "task.sys_poll" => true,
         "task.sys_fail" => ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Str)),
         "panic" => ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Str)),
@@ -4184,9 +4184,10 @@ impl<'a> FnGen<'a> {
                 self.call_rt(target, args, None);
                 self.store(v, Reg::RAX);
             }
-            "net.sys_file" => {
+            "net.sys_file" | "net.sys_wall" => {
                 self.heap.uses_sys = true;
-                self.call_rt(self.heap.sys.read, args, None);
+                let target = if name == "net.sys_file" { self.heap.sys.read } else { self.heap.sys.wall };
+                self.call_rt(target, args, None);
                 self.store(v, Reg::RAX);
             }
             n if n.starts_with("net.sys_") => {
@@ -4205,6 +4206,8 @@ impl<'a> FnGen<'a> {
                     "net.sys_port" => s.port,
                     "net.sys_resolve" => s.resolve,
                     "net.sys_dns" => s.dns,
+                    "net.sys_random" => s.random,
+                    "net.sys_roots" => s.roots,
                     _ => s.udp,
                 };
                 self.heap.uses_sys = true;

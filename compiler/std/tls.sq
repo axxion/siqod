@@ -1,0 +1,1632 @@
+// TLS 1.3 (RFC 8446) over std.net, client and server, in Siqod on std.crypto: X25519 or P-256 key
+// exchange (a HelloRetryRequest from a server is followed), ChaCha20-Poly1305, AES-128-GCM and
+// AES-256-GCM, server certificates checked against a root store (the system's by default: Windows'
+// store, else the certificate file of the system) and the host name. The protocol is a `Session`
+// that takes the bytes received and gives the bytes to send, so it is tested without a network;
+// `Conn` runs one over a connection. No session resumption, 0-RTT data, client certificates or
+// TLS 1.2.
+/// Why a TLS connection failed.
+@derive(Eq,Show)
+pub enum Err{
+Net(net.Err)
+/// The peer sent this alert (its number; 0 is a close without one during the handshake).
+Alert(Int)
+/// The peer broke the protocol, or nothing it offers is supported: what was wrong.
+Bad(Str)
+/// The server's certificates are not trusted for the host: why.
+Cert(Str)
+}
+/// What a client checks and offers.
+pub struct Options{
+/// Trusted root certificates (DER); empty: the system's (`tls.system_roots()`).
+pub roots:List[Bytes]
+/// Whether the server's certificates are checked against the roots and the host name (when false,
+/// only the server's signature of the handshake is checked).
+pub verify:Bool
+/// Application protocols to offer (ALPN), in order of preference.
+pub alpn:List[Str]
+/// Milliseconds connecting, or waiting for each read or write, may take (0: no limit).
+pub timeout:Int
+}
+/// The defaults: the system's roots, certificates checked, no ALPN, no time limit.
+pub fn options()->tls.Options{
+tls.Options{roots:[],verify:true,alpn:[],timeout:0}
+}
+/// A TLS connection.
+pub struct Conn{
+c:net.Conn
+s:tls.Session
+}
+/// Connects to `host` on `port` and makes a TLS connection, with `tls.options()`.
+pub fn connect(host:Str,port:Int)->Res[tls.Conn,tls.Err]!net{
+tls.connect_with(host,port,tls.options())
+}
+/// `connect` with options.
+pub fn connect_with(host:Str,port:Int,o:tls.Options)->Res[tls.Conn,tls.Err]!net{
+let c=net.connect_within(host,port,o.timeout)?.with_timeout(o.timeout)
+match tls.client(c,host,o){
+ok(t)=>ok(t)
+err(e)=>{
+c.close()
+err(e)
+}
+}
+}
+/// A TLS client over the connection `c` to `host` (its name is checked against the certificate).
+pub fn client(c:net.Conn,host:Str,o:tls.Options)->Res[tls.Conn,tls.Err]!net{
+let roots=if o.verify and o.roots.is_empty(){tls.system_roots()}else{o.roots}
+var s=tls.start_client(host,o.alpn,net.sys_random(64),net.sys_random(32),roots,o.verify,tls.now_text(net.sys_wall()))
+var t=tls.Conn{c:c,s:s}
+t.handshake()?
+ok(t)
+}
+/// A server's certificate chain (leaf first, DER) and its P-256 private key.
+pub struct Identity{
+pub chain:List[Bytes]
+key:Bytes
+/// Application protocols the server speaks (ALPN), in order of preference.
+pub alpn:List[Str]
+}
+/// An identity from PEM text: the certificates (leaf first) and the key (`EC PRIVATE KEY` or
+/// `PRIVATE KEY` of a P-256 key).
+pub fn identity(certs:Str,key:Str)->Res[tls.Identity,tls.Err]{
+let chain=tls.pem(certs,"CERTIFICATE")
+if chain.is_empty(){
+return err(tls.Err.Cert("no certificate in the PEM text"))
+}
+let ders=tls.pem(key,"EC PRIVATE KEY")+tls.pem(key,"PRIVATE KEY")
+if ders.is_empty(){
+return err(tls.Err.Cert("no EC PRIVATE KEY or PRIVATE KEY in the PEM text"))
+}
+match tls.ec_key(ders[0]){
+some(k)=>ok(tls.Identity{chain:chain,key:k,alpn:[]})
+none=>err(tls.Err.Cert("the key is not a P-256 key"))
+}
+}
+/// The server side of a TLS connection on the accepted connection `c`.
+pub fn accept(c:net.Conn,id:tls.Identity)->Res[tls.Conn,tls.Err]!net{
+var t=tls.Conn{c:c,s:tls.start_server(id,net.sys_random(64))}
+t.handshake()?
+ok(t)
+}
+impl tls.Conn{
+// Runs the handshake to its end.
+fn handshake(mut self)->Res[(),tls.Err]!net{
+loop{
+self.flush()?
+if self.s.state==tls.CONNECTED{
+return ok(())
+}
+let data=self.c.read_bytes()?
+if data.is_empty(){
+return err(tls.Err.Alert(0))
+}
+self.s.feed(data)
+match self.s.process(){
+ok(_)=>{}
+err(e)=>{
+let _=self.flush()
+return err(e)
+}
+}
+}
+}
+// Sends what the session has to send.
+fn flush(mut self)->Res[(),tls.Err]!net{
+if not self.s.out.is_empty(){
+let all=Bytes.join_all(self.s.out)
+self.s.out.clear()
+self.c.write_bytes(all)?
+}
+ok(())
+}
+/// The application data that arrived next, waiting for some; empty once the peer has closed.
+pub fn read_bytes(mut self)->Res[Bytes,tls.Err]!net{
+loop{
+if not self.s.app.is_empty(){
+return ok(self.s.app.remove(0))
+}
+if self.s.closed{
+return ok(Bytes.of([]))
+}
+let data=self.c.read_bytes()?
+if data.is_empty(){
+// Closed without close_notify: taken as the end.
+self.s.closed=true
+return ok(data)
+}
+self.s.feed(data)
+let res=self.s.process()
+self.flush()?
+res?
+}
+}
+/// The next application data as text (U+FFFD is not substituted: invalid UTF-8 is an error).
+pub fn read(mut self)->Res[Str,tls.Err]!net{
+let b=self.read_bytes()?
+match b.text(){
+some(t)=>ok(t)
+none=>err(tls.Err.Bad("data that is not UTF-8"))
+}
+}
+/// Sends all of `data` as application data.
+pub fn write_bytes(mut self,data:Bytes)->Res[(),tls.Err]!net{
+self.s.send(tls.APP,data)
+self.flush()
+}
+/// Sends the bytes of `text`.
+pub fn write(mut self,text:Str)->Res[(),tls.Err]!net{
+self.write_bytes(text.to_bytes())
+}
+/// The application protocol agreed (ALPN), or `""`.
+pub fn protocol(self)->Str{
+self.s.protocol
+}
+/// The cipher suite in use, as its IANA name.
+pub fn cipher(self)->Str{
+match self.s.suite{
+0x1301=>"TLS_AES_128_GCM_SHA256"
+0x1302=>"TLS_AES_256_GCM_SHA384"
+_=>"TLS_CHACHA20_POLY1305_SHA256"
+}
+}
+/// The connection, a read or a write failing with `Net(Timeout)` after `ms` milliseconds.
+pub fn with_timeout(self,ms:Int)->tls.Conn{
+tls.Conn{c:self.c.with_timeout(ms),s:self.s}
+}
+/// Sends close_notify and closes the connection.
+pub fn close(mut self)!net{
+self.s.send(tls.ALERT,Bytes.of([1,0]))
+let _=self.flush()
+self.c.close()
+}
+}
+// ------------------------------------------------------------------ roots and PEM
+/// The system's trusted root certificates (DER): Windows' `ROOT` and `AuthRoot` stores, the root
+/// keychain of macOS (its trust settings are not read), else the first certificate
+/// file found among the usual places (`/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/tls/certs/ca-bundle.crt`,
+/// `/etc/ssl/cert.pem`, ...); empty when there is none.
+pub fn system_roots()->List[Bytes]!net{
+let(st,certs)=net.sys_roots()
+if st==0{
+return certs
+}
+// macOS: the system's root keychain.
+let(ks,kc)=net.sys_file("/System/Library/Keychains/SystemRootCertificates.keychain")
+if ks==0{
+let found=tls.keychain(kc.to_bytes())
+if not found.is_empty(){
+return found
+}
+}
+for path in["/etc/ssl/certs/ca-certificates.crt","/etc/pki/tls/certs/ca-bundle.crt","/etc/ssl/ca-bundle.pem","/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem","/etc/ssl/cert.pem","/usr/local/etc/openssl/cert.pem","/opt/homebrew/etc/openssl@3/cert.pem"]{
+let(fs,text)=net.sys_file(path)
+if fs==0{
+let found=tls.pem(text,"CERTIFICATE")
+if not found.is_empty(){
+return found
+}
+}
+}
+[]
+}
+/// The DER bytes of each PEM block labelled `label` (`CERTIFICATE`, ...) in `text`.
+pub fn pem(text:Str,label:Str)->List[Bytes]{
+var out:List[Bytes]=[]
+let b=text.to_bytes()
+let begin="-----BEGIN {label}-----".to_bytes()
+let end="-----END {label}-----".to_bytes()
+var at=0
+loop{
+let i=match b.find(begin,at){
+some(i)=>i
+none=>return out
+}
+let from=i+begin.len()
+let j=match b.find(end,from){
+some(j)=>j
+none=>return out
+}
+match base64.decode_bytes(b[from..j].text().unwrap_or("")){
+ok(d)=>out.push(d)
+err(_)=>{}
+}
+at=j+end.len()
+}
+}
+// The certificates in a macOS keychain file: the DER certificates found in its bytes.
+fn keychain(b:Bytes)->List[Bytes]{
+var out:List[Bytes]=[]
+let n=b.len()
+var i=0
+while i+6<n{
+if b[i]==48 and b[i+1]==130 and b[i+4]==48{
+let end=i+4+b[i+2]*256+b[i+3]
+if end<=n and tls.parse_cert(b[i..end]).is_ok(){
+out.push(b[i..end])
+i=end
+}else{
+i+=1
+}
+}else{
+i+=1
+}
+}
+out
+}
+// The P-256 private key of a DER `ECPrivateKey` (SEC 1) or a PKCS #8 `PrivateKeyInfo` holding one.
+fn ec_key(der:Bytes)->Opt[Bytes]{
+let(t0,a0,e0)=tls.tlv(der,0,der.len())?
+if t0!=48{
+return none
+}
+let(t1,a1,e1)=tls.tlv(der,a0,e0)?
+if t1!=2{
+return none
+}
+let(t2,a2,e2)=tls.tlv(der,e1,e0)?
+if t2==4 and der[a1..e1]==Bytes.of([1]){
+// ECPrivateKey: version 1, the key, then its curve.
+let k=der[a2..e2]
+return if k.len()<=32{some(Bytes.of([0]*(32-k.len())).plus(k))}else{none}
+}
+if t2==48 and der[a1..e1]==Bytes.of([0]){
+let(t3,a3,e3)=tls.tlv(der,e2,e0)?
+let(_t4,a4,e4)=tls.tlv(der,a2,e2)?
+let(_t5,a5,e5)=tls.tlv(der,e4,e2)?
+if t3==4 and der[a4..e4]==tls.unhex("2a8648ce3d0201")and der[a5..e5]==tls.unhex("2a8648ce3d030107"){
+return tls.ec_key(der[a3..e3])
+}
+}
+none
+}
+fn unhex(h:Str)->Bytes{
+var out:List[Int]=[]
+var i=0
+while i+1<h.byte_len(){
+let a=h.byte_at(i)
+let b=h.byte_at(i+1)
+out.push((if a<=57{a-48}else{a-87})*16+(if b<=57{b-48}else{b-87}))
+i+=2
+}
+Bytes.of(out)
+}
+// The time `ns` nanoseconds after 1970 (UTC) as `YYYYMMDDHHMMSS`, as certificates' times compare.
+fn now_text(ns:Int)->Str{
+let secs=ns/1000000000
+let days=secs/86400
+let rem=secs%86400
+// Days to a civil date (Howard Hinnant's algorithm).
+let z=days+719468
+let era=z/146097
+let doe=z-era*146097
+let yoe=(doe-doe/1460+doe/36524-doe/146096)/365
+let doy=doe-(365*yoe+yoe/4-yoe/100)
+let mp=(5*doy+2)/153
+let d=doy-(153*mp+2)/5+1
+let m=if mp<10{mp+3}else{mp-9}
+let y=yoe+era*400+(if m<=2{1}else{0})
+let two=|n:Int|if n<10{"0{n}"}else{"{n}"}
+"{y}{two(m)}{two(d)}{two(rem/3600)}{two(rem/60%60)}{two(rem%60)}"
+}
+// ------------------------------------------------------------------ DER and X.509
+// The tag, then the start and end of the contents, of the DER element at `at` (before `end`).
+fn tlv(b:Bytes,at:Int,end:Int)->Opt[(Int,Int,Int)]{
+if at+2>end{
+return none
+}
+let tag=b[at]
+let first=b[at+1]
+if first<128{
+let to=at+2+first
+return if to<=end{some((tag,at+2,to))}else{none}
+}
+let n=first-128
+if n<1 or n>3 or at+2+n>end{
+return none
+}
+var len=0
+for k in 0..n{
+len=len*256+b[at+2+k]
+}
+let from=at+2+n
+if from+len>end{
+return none
+}
+some((tag,from,from+len))
+}
+// A certificate's parts that the checks need.
+struct Cert{
+// The bytes the signature covers (the TBSCertificate with its header), the signature's
+// algorithm (the OID's bytes) and parameters, the signature.
+tbs:Bytes
+sig_alg:Bytes
+sig_params:Bytes
+sig:Bytes
+issuer:Bytes
+subject:Bytes
+not_before:Str
+not_after:Str
+key:tls.PubKey
+ca:Bool
+// The most CA certificates that may follow below this one (-1: no limit).
+path_len:Int
+// The keyUsage bits (bit 0 is digitalSignature, bit 5 keyCertSign), -1 when absent.
+usage:Int
+// Extended key usages (OIDs), empty when absent.
+eku:List[Bytes]
+dns:List[Str]
+ips:List[Bytes]
+cn:Str
+}
+// A public key: RSA (`n`, `e`) or EC (`point` on `curve`).
+struct PubKey{
+rsa:Bool
+n:Bytes
+e:Bytes
+curve:Int
+point:Bytes
+}
+// The parsed certificate, or why it cannot be read.
+fn parse_cert(der:Bytes)->Res[tls.Cert,Str]{
+let bad=|what:Str|"a malformed certificate ({what})"
+let(t0,a0,e0)=tls.tlv(der,0,der.len()).ok_or(bad("outer"))?
+if t0!=48 or e0!=der.len(){
+return err(bad("outer"))
+}
+let(tt,ta,te)=tls.tlv(der,a0,e0).ok_or(bad("tbs"))?
+if tt!=48{
+return err(bad("tbs"))
+}
+let tbs=der[a0..te]
+let(sa,sp)=tls.alg_id(der,te,e0).ok_or(bad("signature algorithm"))?
+let(_st,_sa0,se0)=tls.tlv(der,te,e0).ok_or(bad("signature algorithm"))?
+let(bt,ba,be)=tls.tlv(der,se0,e0).ok_or(bad("signature"))?
+if bt!=3 or be<=ba or der[ba]!=0{
+return err(bad("signature"))
+}
+let sig=der[ba+1..be]
+// TBSCertificate
+var at=ta
+let(vt,_va,ve)=tls.tlv(der,at,te).ok_or(bad("version"))?
+if vt==160{
+at=ve
+}
+let(_serial_t,_sa,serial_end)=tls.tlv(der,at,te).ok_or(bad("serial"))?
+let(_at0,_aa0,inner_alg_end)=tls.tlv(der,serial_end,te).ok_or(bad("algorithm"))?
+let(it,_ia,ie)=tls.tlv(der,inner_alg_end,te).ok_or(bad("issuer"))?
+if it!=48{
+return err(bad("issuer"))
+}
+let issuer=der[inner_alg_end..ie]
+let(dt,da,de)=tls.tlv(der,ie,te).ok_or(bad("validity"))?
+if dt!=48{
+return err(bad("validity"))
+}
+let(nb_t,nb_a,nb_e)=tls.tlv(der,da,de).ok_or(bad("notBefore"))?
+let(na_t,na_a,na_e)=tls.tlv(der,nb_e,de).ok_or(bad("notAfter"))?
+let not_before=tls.cert_time(nb_t,der[nb_a..nb_e]).ok_or(bad("notBefore"))?
+let not_after=tls.cert_time(na_t,der[na_a..na_e]).ok_or(bad("notAfter"))?
+let(jt,_ja,je)=tls.tlv(der,de,te).ok_or(bad("subject"))?
+if jt!=48{
+return err(bad("subject"))
+}
+let subject=der[de..je]
+let(kt,ka,ke)=tls.tlv(der,je,te).ok_or(bad("key"))?
+if kt!=48{
+return err(bad("key"))
+}
+let key=tls.parse_key(der,ka,ke).ok_or("an unsupported public key (only RSA, P-256 and P-384 are)")?
+var c=tls.Cert{tbs:tbs,sig_alg:sa,sig_params:sp,sig:sig,issuer:issuer,subject:subject,not_before:not_before,not_after:not_after,key:key,ca:false,path_len:-1,usage:-1,eku:[],dns:[],ips:[],cn:tls.common_name(der[de..je])}
+// Extensions: [3] { SEQUENCE OF Extension }
+at=ke
+while at<te{
+let(xt,xa,xe)=tls.tlv(der,at,te).ok_or(bad("extensions"))?
+if xt==163{
+let(_lt,la,le)=tls.tlv(der,xa,xe).ok_or(bad("extensions"))?
+var p=la
+while p<le{
+let(_et,ea,ee)=tls.tlv(der,p,le).ok_or(bad("extension"))?
+let(ot,oa,oe)=tls.tlv(der,ea,ee).ok_or(bad("extension"))?
+if ot!=6{
+return err(bad("extension"))
+}
+let oid=der[oa..oe]
+var q=oe
+var critical=false
+let(ct,ca,ce)=tls.tlv(der,q,ee).ok_or(bad("extension"))?
+if ct==1{
+critical=ce==ca+1 and der[ca]!=0
+q=ce
+}
+let(vt2,va2,ve2)=tls.tlv(der,q,ee).ok_or(bad("extension"))?
+if vt2!=4{
+return err(bad("extension"))
+}
+let known=tls.extension(mut c,tls.hex(oid),der[va2..ve2])
+if not known and critical{
+return err("an unknown critical extension {tls.hex(oid)}")
+}
+p=ee
+}
+}
+at=xe
+}
+ok(c)
+}
+fn hex(b:Bytes)->Str{
+b.hex()
+}
+// The algorithm OID and parameters of the AlgorithmIdentifier at `at`.
+fn alg_id(b:Bytes,at:Int,end:Int)->Opt[(Bytes,Bytes)]{
+let(t,a,e)=tls.tlv(b,at,end)?
+if t!=48{
+return none
+}
+let(ot,oa,oe)=tls.tlv(b,a,e)?
+if ot!=6{
+return none
+}
+some((b[oa..oe],b[oe..e]))
+}
+// A time of a certificate (UTCTime or GeneralizedTime, in UTC) as `YYYYMMDDHHMMSS`.
+fn cert_time(tag:Int,v:Bytes)->Opt[Str]{
+let t=v.text()?
+if tag==23 and t.len()==13 and t.ends_with("Z"){
+let yy=t[0..2].int()
+return some("{if yy>=50{19}else{20}}{t[0..12]}")
+}
+if tag==24 and t.len()==15 and t.ends_with("Z"){
+return some(t[0..14])
+}
+none
+}
+// The commonName of a Name, or `""`.
+fn common_name(name:Bytes)->Str{
+let(_t,a,e)=match tls.tlv(name,0,name.len()){
+some(x)=>x
+none=>return""
+}
+var p=a
+while p<e{
+let(_st,sa,se)=match tls.tlv(name,p,e){
+some(x)=>x
+none=>return""
+}
+let(_at,aa,ae)=match tls.tlv(name,sa,se){
+some(x)=>x
+none=>return""
+}
+let(ot,oa,oe)=match tls.tlv(name,aa,ae){
+some(x)=>x
+none=>return""
+}
+if ot==6 and name[oa..oe]==Bytes.of([85,4,3]){
+let(_vt,va,ve)=match tls.tlv(name,oe,ae){
+some(x)=>x
+none=>return""
+}
+return name[va..ve].text().unwrap_or("")
+}
+p=se
+}
+""
+}
+// The public key of a SubjectPublicKeyInfo (contents from `a` to `e`).
+fn parse_key(b:Bytes,a:Int,e:Int)->Opt[tls.PubKey]{
+let(alg,params)=tls.alg_id(b,a,e)?
+let(_at,_aa,ae)=tls.tlv(b,a,e)?
+let(bt,ba,be)=tls.tlv(b,ae,e)?
+if bt!=3 or be<=ba or b[ba]!=0{
+return none
+}
+let bits=b[ba+1..be]
+let id=tls.hex(alg)
+if id=="2a864886f70d010101"{
+let(st,sa,se)=tls.tlv(bits,0,bits.len())?
+if st!=48{
+return none
+}
+let(nt,na,ne)=tls.tlv(bits,sa,se)?
+let(et,ea,ee)=tls.tlv(bits,ne,se)?
+if nt!=2 or et!=2{
+return none
+}
+return some(tls.PubKey{rsa:true,n:bits[na..ne],e:bits[ea..ee],curve:0,point:Bytes.of([])})
+}
+if id=="2a8648ce3d0201"{
+let curve=match tls.hex(params){
+"06082a8648ce3d030107"=>256
+"06052b81040022"=>384
+_=>return none
+}
+return some(tls.PubKey{rsa:false,n:Bytes.of([]),e:Bytes.of([]),curve:curve,point:bits})
+}
+none
+}
+// Records a known extension in `c`; false for one not known.
+fn extension(mut c:tls.Cert,oid:Str,v:Bytes)->Bool{
+match oid{
+"551d13"=>{
+// basicConstraints: SEQUENCE { cA BOOLEAN DEFAULT FALSE, pathLenConstraint INTEGER OPTIONAL }
+match tls.tlv(v,0,v.len()){
+some((_t,a,e))=>{
+var p=a
+match tls.tlv(v,p,e){
+some((1,ba,be))=>{
+c.ca=be==ba+1 and v[ba]!=0
+p=be
+}
+_=>{}
+}
+match tls.tlv(v,p,e){
+some((2,ia,ie))=>{
+var n=0
+for k in ia..ie.min(ia+4){
+n=n*256+v[k]
+}
+c.path_len=n
+}
+_=>{}
+}
+}
+none=>{}
+}
+true
+}
+"551d0f"=>{
+// keyUsage: a BIT STRING; bit 0 is the top bit of the first byte.
+match tls.tlv(v,0,v.len()){
+some((3,a,e))=>{
+var u=0
+for k in a+1..e.min(a+3){
+let byte=v[k]
+for j in 0..8{
+if((byte>>(7-j))&1)==1{
+u=u|(1<<(8*(k-a-1)+j))
+}
+}
+}
+c.usage=u
+}
+_=>{}
+}
+true
+}
+"551d25"=>{
+match tls.tlv(v,0,v.len()){
+some((_t,a,e))=>{
+var p=a
+while p<e{
+match tls.tlv(v,p,e){
+some((_ot,oa,oe))=>{
+c.eku.push(v[oa..oe])
+p=oe
+}
+none=>{
+p=e
+}
+}
+}
+}
+none=>{}
+}
+true
+}
+"551d11"=>{
+match tls.tlv(v,0,v.len()){
+some((_t,a,e))=>{
+var p=a
+while p<e{
+match tls.tlv(v,p,e){
+some((gt,ga,ge))=>{
+if gt==130{
+c.dns.push(v[ga..ge].text().unwrap_or("").lower())
+}else if gt==135{
+c.ips.push(v[ga..ge])
+}
+p=ge
+}
+none=>{
+p=e
+}
+}
+}
+}
+none=>{}
+}
+true
+}
+// nameConstraints (not enforced), certificatePolicies, policy mappings and constraints, inhibitAnyPolicy.
+"551d1e"=>true
+"551d20"=>true
+"551d21"=>true
+"551d24"=>true
+"551d36"=>true
+_=>false
+}
+}
+// Whether `host` (a name or an IP address) is one the certificate names.
+fn names_host(c:tls.Cert,host:Str)->Bool{
+let h=host.lower()
+if net.is_ip(h){
+let raw=if h.contains(":"){
+match net.ip6_bytes(h){
+some((b,_z))=>Bytes.of(b)
+none=>return false
+}
+}else{
+Bytes.of(h.split(".").ints())
+}
+return c.ips.contains(raw)
+}
+let names=if c.dns.is_empty(){[c.cn.lower()]}else{c.dns}
+for n in names{
+if n==h{
+return true
+}
+// A wildcard stands for the whole first label, and only there.
+if n.starts_with("*.")and n.len()>2{
+match h.find("."){
+some(i)=>{
+if i>0 and h[i..h.len()]==n[1..n.len()]and n[2..n.len()].contains("."){
+return true
+}
+}
+none=>{}
+}
+}
+}
+false
+}
+// Whether `sig` is the signature of `data` by `key`, with the algorithm of a certificate
+// (`alg`, `params`).
+fn cert_signed(key:tls.PubKey,alg:Bytes,params:Bytes,data:Bytes,sig:Bytes)->Bool{
+match tls.hex(alg){
+"2a864886f70d01010b"=>tls.signed_by(key,0x0401,data,sig)
+"2a864886f70d01010c"=>tls.signed_by(key,0x0501,data,sig)
+"2a864886f70d01010d"=>tls.signed_by(key,0x0601,data,sig)
+"2a8648ce3d040302"=>tls.ecdsa_by(key,crypto.Hash.Sha256,data,sig)
+"2a8648ce3d040303"=>tls.ecdsa_by(key,crypto.Hash.Sha384,data,sig)
+"2a8648ce3d040304"=>tls.ecdsa_by(key,crypto.Hash.Sha512,data,sig)
+"2a864886f70d01010a"=>{
+// RSASSA-PSS: the hash is named in the parameters.
+let p=tls.hex(params)
+let scheme=if p.contains("608648016503040201"){0x0804}else if p.contains("608648016503040202"){0x0805}else if p.contains("608648016503040203"){0x0806}else{0}
+scheme!=0 and tls.signed_by(key,scheme,data,sig)
+}
+_=>false
+}
+}
+fn ecdsa_by(key:tls.PubKey,h:crypto.Hash,data:Bytes,sig:Bytes)->Bool{
+if key.rsa{
+return false
+}
+let curve=if key.curve==256{crypto.Curve.P256}else{crypto.Curve.P384}
+crypto.ecdsa_verify(curve,key.point,crypto.digest(h,data),sig)
+}
+// Whether `sig` is the signature of `data` by `key` with the TLS signature scheme `scheme`.
+fn signed_by(key:tls.PubKey,scheme:Int,data:Bytes,sig:Bytes)->Bool{
+match scheme{
+0x0403=>key.curve==256 and tls.ecdsa_by(key,crypto.Hash.Sha256,data,sig)
+0x0503=>key.curve==384 and tls.ecdsa_by(key,crypto.Hash.Sha384,data,sig)
+_=>{
+if not key.rsa{
+return false
+}
+let(h,pss)=match scheme{
+0x0401=>(crypto.Hash.Sha256,false)
+0x0501=>(crypto.Hash.Sha384,false)
+0x0601=>(crypto.Hash.Sha512,false)
+0x0804=>(crypto.Hash.Sha256,true)
+0x0805=>(crypto.Hash.Sha384,true)
+0x0806=>(crypto.Hash.Sha512,true)
+_=>return false
+}
+crypto.rsa_verify(key.n,key.e,h,pss,crypto.digest(h,data),sig)
+}
+}
+}
+// Checks the chain `certs` (the server's, leaf first) for `host` at the time `now`, up to a root
+// of `roots`: the error says why it is not trusted.
+fn verify_chain(certs:List[Bytes],roots:List[Bytes],host:Str,now:Str)->Res[(),Str]{
+if certs.is_empty(){
+return err("no certificate")
+}
+let leaf=tls.parse_cert(certs[0])?
+if now<leaf.not_before or now>leaf.not_after{
+return err("the certificate is not valid now (from {leaf.not_before} to {leaf.not_after} UTC)")
+}
+if not tls.names_host(leaf,host){
+return err("the certificate is not for {host}")
+}
+let server_auth=tls.unhex("2b06010505070301")
+let any=tls.unhex("551d2500")
+if not leaf.eku.is_empty()and not leaf.eku.contains(server_auth)and not leaf.eku.contains(any){
+return err("the certificate is not for servers")
+}
+if roots.contains(certs[0]){
+return ok(())
+}
+var cur=leaf
+var below=0
+for _depth in 0..10{
+// A root that issued it ends the chain; else an intermediate the server sent.
+for r in roots{
+if tls.subject_of(r)==cur.issuer{
+match tls.parse_cert(r){
+ok(root)=>{
+if tls.cert_signed(root.key,cur.sig_alg,cur.sig_params,cur.tbs,cur.sig){
+return ok(())
+}
+}
+err(_)=>{}
+}
+}
+}
+var next:Opt[tls.Cert]=none
+for k in 1..certs.len(){
+if next.is_none(){
+match tls.parse_cert(certs[k]){
+ok(ic)=>{
+if ic.subject==cur.issuer and tls.cert_signed(ic.key,cur.sig_alg,cur.sig_params,cur.tbs,cur.sig){
+next=some(ic)
+}
+}
+err(_)=>{}
+}
+}
+}
+let up=match next{
+some(ic)=>ic
+none=>return err("no trusted root issued the certificate of {tls.common_name(cur.subject)}")
+}
+if not up.ca or(up.usage>=0 and(up.usage&32)==0){
+return err("{tls.common_name(up.subject)} is not a certificate authority")
+}
+if up.path_len>=0 and below>up.path_len{
+return err("the chain below {tls.common_name(up.subject)} is too long")
+}
+if now<up.not_before or now>up.not_after{
+return err("the certificate of {tls.common_name(up.subject)} is not valid now")
+}
+below+=1
+cur=up
+}
+err("the chain is too long")
+}
+// The subject Name of a certificate (raw DER), read without parsing the rest; empty when malformed.
+fn subject_of(der:Bytes)->Bytes{
+let empty=Bytes.of([])
+let(_t0,a0,e0)=match tls.tlv(der,0,der.len()){
+some(x)=>x
+none=>return empty
+}
+let(_t1,a1,e1)=match tls.tlv(der,a0,e0){
+some(x)=>x
+none=>return empty
+}
+var at=a1
+// An explicit version, then the serial, algorithm, issuer and validity before the subject.
+for k in 0..6{
+let(t,_a,e)=match tls.tlv(der,at,e1){
+some(x)=>x
+none=>return empty
+}
+if k==5{
+return der[at..e]
+}
+if k>0 or t==160{
+at=e
+}
+}
+empty
+}
+// ------------------------------------------------------------------ the protocol
+const HANDSHAKE:Int=22
+const APP:Int=23
+const ALERT:Int=21
+const CCS:Int=20
+const CONNECTED:Int=5
+// The state of a TLS connection, without the connection: `feed` it the bytes received, `process`
+// them, send the records of `out`; application data received is in `app`.
+struct Session{
+server:Bool
+// Client: 0 waits for ServerHello, 1 EncryptedExtensions, 2 Certificate (or a request for
+// one), 3 CertificateVerify, 4 Finished, 5 connected; server: 10 waits for ClientHello, 11
+// for the client's Finished.
+state:Int
+inbuf:Bytes
+hsbuf:Bytes
+pub out:List[Bytes]
+pub app:List[Bytes]
+pub closed:Bool
+// The handshake messages so far (until the hash is known), and the transcript hash.
+msgs:List[Bytes]
+transcript:crypto.Hasher
+suite:Int
+alg:crypto.Hash
+cipher:crypto.Cipher
+// Client: its random, session id, X25519 and P-256 private keys, the hello sent; whether a
+// HelloRetryRequest came.
+random:Bytes
+session:Bytes
+x_key:Bytes
+p_key:Bytes
+group:Int
+hello:Bytes
+retried:Bool
+host:Str
+offer:List[Str]
+roots:List[Bytes]
+verify:Bool
+now:Str
+certs:List[Bytes]
+asked:Bool
+ask_context:Bytes
+// Server: the identity.
+chain:List[Bytes]
+key:Bytes
+// Secrets: handshake, master, the traffic secrets of each direction.
+hs_secret:Bytes
+master:Bytes
+c_secret:Bytes
+s_secret:Bytes
+read_key:crypto.Aead
+read_iv:Bytes
+read_seq:Int
+reading:Bool
+write_key:crypto.Aead
+write_iv:Bytes
+write_seq:Int
+writing:Bool
+pub protocol:Str
+}
+fn blank_session(server:Bool,state:Int,random:Bytes)->tls.Session{
+let none_key=crypto.aead(crypto.Cipher.ChaCha20Poly1305,Bytes.of([0]*32))
+let empty=Bytes.of([])
+tls.Session{server:server,state:state,inbuf:empty,hsbuf:empty,out:[],app:[],closed:false,msgs:[],transcript:crypto.hasher(crypto.Hash.Sha256),suite:0,alg:crypto.Hash.Sha256,cipher:crypto.Cipher.ChaCha20Poly1305,random:random[0..32],session:empty,x_key:random[32..64],p_key:empty,group:0,hello:empty,retried:false,host:"",offer:[],roots:[],verify:false,now:"",certs:[],asked:false,ask_context:empty,chain:[],key:empty,hs_secret:empty,master:empty,c_secret:empty,s_secret:empty,read_key:none_key,read_iv:empty,read_seq:0,reading:false,write_key:none_key,write_iv:empty,write_seq:0,writing:false,protocol:""}
+}
+// A client session for `host`: `secret` gives the random (32 bytes) and the X25519 key (32),
+// `session` the legacy session id; its ClientHello is in `out`.
+fn start_client(host:Str,alpn:List[Str],secret:Bytes,session:Bytes,roots:List[Bytes],verify:Bool,now:Str)->tls.Session{
+var s=tls.blank_session(false,0,secret)
+s.session=session
+s.host=host
+s.offer=alpn
+s.roots=roots
+s.verify=verify
+s.now=now
+s.group=0x1d
+let hello=tls.client_hello(s,crypto.x25519_base(s.x_key),Bytes.of([]))
+s.begin_client(hello)
+s
+}
+fn start_server(id:tls.Identity,secret:Bytes)->tls.Session{
+var s=tls.blank_session(true,10,secret)
+s.chain=id.chain
+s.key=id.key
+s.offer=id.alpn
+s
+}
+fn u16(n:Int)->Bytes{
+Bytes.of([(n>>8)&255,n&255])
+}
+fn vec8(b:Bytes)->Bytes{
+Bytes.of([b.len()]).plus(b)
+}
+fn vec16(b:Bytes)->Bytes{
+tls.u16(b.len()).plus(b)
+}
+fn vec24(b:Bytes)->Bytes{
+Bytes.of([(b.len()>>16)&255,(b.len()>>8)&255,b.len()&255]).plus(b)
+}
+fn ext(kind:Int,body:Bytes)->Bytes{
+tls.u16(kind).plus(tls.vec16(body))
+}
+fn message(kind:Int,body:Bytes)->Bytes{
+Bytes.of([kind]).plus(tls.vec24(body))
+}
+// The ClientHello with the key share `share` of `s.group` and the `cookie` of a retry.
+fn client_hello(s:tls.Session,share:Bytes,cookie:Bytes)->Bytes{
+var exts:List[Bytes]=[]
+if not net.is_ip(s.host)and s.host!=""{
+exts.push(tls.ext(0,tls.vec16(Bytes.of([0]).plus(tls.vec16(s.host.to_bytes())))))
+}
+exts.push(tls.ext(10,tls.vec16(tls.unhex("001d0017"))))
+exts.push(tls.ext(13,tls.vec16(tls.unhex("04030503080408050806040105010601"))))
+exts.push(tls.ext(43,tls.vec8(tls.unhex("0304"))))
+exts.push(tls.ext(51,tls.vec16(tls.u16(s.group).plus(tls.vec16(share)))))
+if not s.offer.is_empty(){
+exts.push(tls.ext(16,tls.vec16(Bytes.join_all(s.offer.map(|p|tls.vec8(p.to_bytes()))))))
+}
+if not cookie.is_empty(){
+exts.push(tls.ext(44,cookie))
+}
+let body=Bytes.join_all([tls.unhex("0303"),s.random,tls.vec8(s.session),tls.vec16(tls.unhex("130313011302")),tls.unhex("0100"),tls.vec16(Bytes.join_all(exts))])
+tls.message(1,body)
+}
+// A reader of the fields of a message; reading past the end gives zeros and clears `ok`.
+struct Rd{
+b:Bytes
+at:Int
+end:Int
+ok:Bool
+}
+fn reader(b:Bytes)->tls.Rd{
+tls.Rd{b:b,at:0,end:b.len(),ok:true}
+}
+impl tls.Rd{
+fn int(mut self,n:Int)->Int{
+if self.at+n>self.end{
+self.ok=false
+self.at=self.end
+return 0
+}
+var v=0
+for k in 0..n{
+v=v*256+self.b[self.at+k]
+}
+self.at+=n
+v
+}
+fn take(mut self,n:Int)->Bytes{
+if n<0 or self.at+n>self.end{
+self.ok=false
+self.at=self.end
+return Bytes.of([])
+}
+let v=self.b[self.at..self.at+n]
+self.at+=n
+v
+}
+fn vec(mut self,size:Int)->Bytes{
+let n=self.int(size)
+self.take(n)
+}
+fn left(self)->Int{
+self.end-self.at
+}
+}
+// The extensions of a message as (type, body), or `none` when malformed or repeated.
+fn extensions(data:Bytes)->Opt[List[(Int,Bytes)]]{
+var r=tls.reader(data)
+var out:List[(Int,Bytes)]=[]
+while r.left()>0{
+let kind=r.int(2)
+let body=r.vec(2)
+if not r.ok or out.any(_.0==kind){
+return none
+}
+out.push((kind,body))
+}
+some(out)
+}
+fn find_ext(exts:List[(Int,Bytes)],kind:Int)->Opt[Bytes]{
+for(k,b)in exts{
+if k==kind{
+return some(b)
+}
+}
+none
+}
+// The expansion of a TLS label (HKDF-Expand-Label).
+fn expand(alg:crypto.Hash,secret:Bytes,label:Str,context:Bytes,len:Int)->Bytes{
+let info=Bytes.join_all([tls.u16(len),tls.vec8("tls13 {label}".to_bytes()),tls.vec8(context)])
+crypto.hkdf_expand(alg,secret,info,len)
+}
+impl tls.Session{
+// Adds received bytes.
+fn feed(mut self,data:Bytes){
+self.inbuf=if self.inbuf.is_empty(){data}else{self.inbuf.plus(data)}
+}
+// The handshake starting with the ClientHello `hello` (sent, and kept for the transcript).
+fn begin_client(mut self,hello:Bytes){
+self.hello=hello
+self.msgs=[hello]
+self.out.push(Bytes.join_all([tls.unhex("160301"),tls.u16(hello.len()),hello]))
+}
+// Hashes a handshake message into the transcript.
+fn add(mut self,msg:Bytes){
+if self.suite==0{
+self.msgs.push(msg)
+}else{
+self.transcript.update(msg)
+}
+}
+fn hash(self)->Bytes{
+self.transcript.digest()
+}
+// Sends `data` as records of type `kind` (encrypted once the keys are set).
+fn send(mut self,kind:Int,data:Bytes){
+var at=0
+loop{
+let n=(data.len()-at).min(16384)
+let part=data[at..at+n]
+if self.writing{
+let inner=part.plus(Bytes.of([kind]))
+let head=Bytes.join_all([tls.unhex("170303"),tls.u16(inner.len()+16)])
+let sealed=self.write_key.seal(tls.nonce(self.write_iv,self.write_seq),head,inner)
+self.write_seq+=1
+self.out.push(head.plus(sealed))
+}else{
+self.out.push(Bytes.join_all([Bytes.of([kind,3,3]),tls.u16(n),part]))
+}
+at+=n
+if at>=data.len(){
+return
+}
+}
+}
+// The keys of a traffic secret, for reading or writing.
+fn set_read(mut self,secret:Bytes){
+self.read_key=crypto.aead(self.cipher,tls.expand(self.alg,secret,"key",Bytes.of([]),self.cipher.key_size()))
+self.read_iv=tls.expand(self.alg,secret,"iv",Bytes.of([]),12)
+self.read_seq=0
+self.reading=true
+}
+fn set_write(mut self,secret:Bytes){
+self.write_key=crypto.aead(self.cipher,tls.expand(self.alg,secret,"key",Bytes.of([]),self.cipher.key_size()))
+self.write_iv=tls.expand(self.alg,secret,"iv",Bytes.of([]),12)
+self.write_seq=0
+self.writing=true
+}
+// Fails with `e` after queueing the fatal alert `alert`.
+fn fail(mut self,alert:Int,e:tls.Err)->Res[(),tls.Err]{
+self.send(tls.ALERT,Bytes.of([2,alert]))
+self.closed=true
+self.state=-1
+err(e)
+}
+fn bad(mut self,alert:Int,why:Str)->Res[(),tls.Err]{
+self.fail(alert,tls.Err.Bad(why))
+}
+// Handles the complete records received so far.
+fn process(mut self)->Res[(),tls.Err]{
+if self.state<0{
+return err(tls.Err.Bad("the connection failed before"))
+}
+var at=0
+let n=self.inbuf.len()
+while n-at>=5{
+let kind=self.inbuf[at]
+let len=self.inbuf[at+3]*256+self.inbuf[at+4]
+if kind<20 or kind>23 or self.inbuf[at+1]!=3{
+return self.bad(10,"bytes that are not a TLS record")
+}
+if len>16384+256{
+return self.bad(22,"a record of {len} bytes")
+}
+if n-at<5+len{
+break
+}
+let head=self.inbuf[at..at+5]
+let body=self.inbuf[at+5..at+5+len]
+at+=5+len
+if kind==tls.CCS and self.state!=tls.CONNECTED and body==Bytes.of([1]){
+continue
+}
+var inner_kind=kind
+var data=body
+if self.reading{
+if kind!=tls.APP{
+return self.bad(10,"a record of type {kind} after the keys were set")
+}
+let plain=match self.read_key.open(tls.nonce(self.read_iv,self.read_seq),head,body){
+some(p)=>p
+none=>return self.bad(20,"a record that does not decrypt")
+}
+self.read_seq+=1
+var end=plain.len()
+while end>0 and plain[end-1]==0{
+end-=1
+}
+if end==0{
+return self.bad(10,"a record with no content type")
+}
+inner_kind=plain[end-1]
+data=plain[0..end-1]
+if data.len()>16384{
+return self.bad(22,"a record of {data.len()} bytes")
+}
+}else if kind==tls.APP{
+return self.bad(10,"application data before the handshake")
+}
+match inner_kind{
+22=>{
+self.hsbuf=self.hsbuf.plus(data)
+self.messages()?
+}
+21=>{
+if data.len()!=2{
+return self.bad(50,"an alert of {data.len()} bytes")
+}
+if data[1]==0{
+self.closed=true
+}else{
+self.closed=true
+self.state=-1
+return err(tls.Err.Alert(data[1]))
+}
+}
+23=>{
+if self.state!=tls.CONNECTED{
+return self.bad(10,"application data before the handshake")
+}
+if not data.is_empty(){
+self.app.push(data)
+}
+}
+_=>return self.bad(10,"a record of type {inner_kind}")
+}
+if self.state<0{
+return err(tls.Err.Bad("the connection failed"))
+}
+}
+self.inbuf=self.inbuf[at..n]
+ok(())
+}
+// Handles the complete handshake messages buffered.
+fn messages(mut self)->Res[(),tls.Err]{
+loop{
+let n=self.hsbuf.len()
+if n<4{
+return ok(())
+}
+let len=(self.hsbuf[1]<<16)|(self.hsbuf[2]<<8)|self.hsbuf[3]
+if len>65536{
+return self.bad(50,"a handshake message of {len} bytes")
+}
+if n<4+len{
+return ok(())
+}
+let msg=self.hsbuf[0..4+len]
+self.hsbuf=self.hsbuf[4+len..n]
+let kind=msg[0]
+let body=msg[4..4+len]
+let before=self.reading
+if self.server{
+self.server_message(kind,body,msg)?
+}else{
+self.client_message(kind,body,msg)?
+}
+// A change of keys may not split a message.
+if self.reading!=before and not self.hsbuf.is_empty(){
+return self.bad(10,"a handshake message across a change of keys")
+}
+}
+}
+// ------------------------------------------------------------ client
+fn client_message(mut self,kind:Int,body:Bytes,msg:Bytes)->Res[(),tls.Err]{
+match(self.state,kind){
+(0,2)=>self.server_hello(body,msg)
+(1,8)=>{
+let exts=match tls.extensions(tls.reader(body).vec(2)){
+some(x)=>x
+none=>return self.bad(50,"EncryptedExtensions")
+}
+match tls.find_ext(exts,16){
+some(b)=>{
+var r=tls.reader(b)
+var names=tls.reader(r.vec(2))
+let p=names.vec(1).text().unwrap_or("")
+if not r.ok or not names.ok or not self.offer.contains(p){
+return self.bad(47,"an application protocol not offered")
+}
+self.protocol=p
+}
+none=>{}
+}
+self.add(msg)
+self.state=2
+ok(())
+}
+(2,13)=>{
+var r=tls.reader(body)
+self.ask_context=r.vec(1)
+self.asked=true
+self.add(msg)
+ok(())
+}
+(2,11)=>{
+var r=tls.reader(body)
+let _context=r.vec(1)
+var list=tls.reader(r.vec(3))
+var certs:List[Bytes]=[]
+while list.left()>0 and list.ok{
+certs.push(list.vec(3))
+let _exts=list.vec(2)
+}
+if not r.ok or not list.ok or certs.is_empty(){
+return self.bad(50,"Certificate")
+}
+self.certs=certs
+self.add(msg)
+self.state=3
+ok(())
+}
+(3,15)=>{
+var r=tls.reader(body)
+let scheme=r.int(2)
+let sig=r.vec(2)
+if not r.ok or r.left()!=0{
+return self.bad(50,"CertificateVerify")
+}
+let leaf=match tls.parse_cert(self.certs[0]){
+ok(c)=>c
+err(why)=>return self.fail(42,tls.Err.Cert(why))
+}
+let signed=Bytes.join_all([Bytes.of([32]*64),"TLS 1.3, server CertificateVerify".to_bytes(),Bytes.of([0]),self.hash()])
+if not[0x0403,0x0503,0x0804,0x0805,0x0806].contains(scheme)or not tls.signed_by(leaf.key,scheme,signed,sig){
+return self.bad(51,"the server's signature of the handshake does not verify")
+}
+if self.verify{
+match tls.verify_chain(self.certs,self.roots,self.host,self.now){
+ok(_)=>{}
+err(why)=>return self.fail(if why.contains("not valid now"){45}else if why.contains("no trusted root"){48}else{42},tls.Err.Cert(why))
+}
+}
+self.add(msg)
+self.state=4
+ok(())
+}
+(4,20)=>{
+let want=crypto.hmac(self.alg,tls.expand(self.alg,self.s_secret,"finished",Bytes.of([]),self.alg.size()),self.hash())
+if not crypto.equal(body,want){
+return self.bad(51,"the server's Finished does not match")
+}
+self.add(msg)
+let h=self.hash()
+let c_ap=tls.expand(self.alg,self.master,"c ap traffic",h,self.alg.size())
+let s_ap=tls.expand(self.alg,self.master,"s ap traffic",h,self.alg.size())
+if not self.session.is_empty(){
+self.out.push(tls.unhex("140303000101"))
+}
+if self.asked{
+let none_certs=tls.message(11,tls.vec8(self.ask_context).plus(tls.vec24(Bytes.of([]))))
+self.add(none_certs)
+self.send(tls.HANDSHAKE,none_certs)
+}
+let fin=tls.message(20,crypto.hmac(self.alg,tls.expand(self.alg,self.c_secret,"finished",Bytes.of([]),self.alg.size()),self.hash()))
+self.add(fin)
+self.send(tls.HANDSHAKE,fin)
+self.c_secret=c_ap
+self.s_secret=s_ap
+self.set_read(s_ap)
+self.set_write(c_ap)
+self.state=tls.CONNECTED
+ok(())
+}
+(5,4)=>ok(())
+(5,24)=>self.key_update(body)
+_=>self.bad(10,"handshake message {kind} in state {self.state}")
+}
+}
+fn key_update(mut self,body:Bytes)->Res[(),tls.Err]{
+if body.len()!=1 or body[0]>1{
+return self.bad(50,"KeyUpdate")
+}
+let mine=if self.server{self.c_secret}else{self.s_secret}
+let next=tls.expand(self.alg,mine,"traffic upd",Bytes.of([]),self.alg.size())
+if self.server{
+self.c_secret=next
+}else{
+self.s_secret=next
+}
+self.set_read(next)
+if body[0]==1{
+self.send(tls.HANDSHAKE,tls.message(24,Bytes.of([0])))
+let mine_w=if self.server{self.s_secret}else{self.c_secret}
+let up=tls.expand(self.alg,mine_w,"traffic upd",Bytes.of([]),self.alg.size())
+if self.server{
+self.s_secret=up
+}else{
+self.c_secret=up
+}
+self.set_write(up)
+}
+ok(())
+}
+fn choose_suite(mut self,suite:Int)->Bool{
+let(alg,cipher)=match suite{
+0x1301=>(crypto.Hash.Sha256,crypto.Cipher.Aes128Gcm)
+0x1302=>(crypto.Hash.Sha384,crypto.Cipher.Aes256Gcm)
+0x1303=>(crypto.Hash.Sha256,crypto.Cipher.ChaCha20Poly1305)
+_=>return false
+}
+self.suite=suite
+self.alg=alg
+self.cipher=cipher
+self.transcript=crypto.hasher(alg)
+for m in self.msgs{
+self.transcript.update(m)
+}
+self.msgs=[]
+true
+}
+fn server_hello(mut self,body:Bytes,msg:Bytes)->Res[(),tls.Err]{
+var r=tls.reader(body)
+let version=r.int(2)
+let random=r.take(32)
+let session=r.vec(1)
+let suite=r.int(2)
+let compression=r.int(1)
+let exts=match tls.extensions(r.vec(2)){
+some(x)=>x
+none=>return self.bad(50,"ServerHello")
+}
+if not r.ok or r.left()!=0 or version!=0x0303 or compression!=0{
+return self.bad(50,"ServerHello")
+}
+if session!=self.session{
+return self.bad(47,"a session id that is not the client's")
+}
+if tls.find_ext(exts,43)!=some(tls.unhex("0304")){
+return self.bad(70,"a server without TLS 1.3")
+}
+let retry=random==tls.unhex("cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c")
+if self.suite==0{
+if not self.choose_suite(suite){
+return self.bad(47,"cipher suite {suite}")
+}
+}else if suite!=self.suite{
+return self.bad(47,"cipher suite {suite} after a retry with another")
+}
+let share=match tls.find_ext(exts,51){
+some(b)=>b
+none=>return self.bad(109,"no key_share")
+}
+var sr=tls.reader(share)
+let group=sr.int(2)
+if retry{
+// HelloRetryRequest: hash the first hello into a message_hash, offer the group asked for.
+if self.retried or group!=0x17 or self.group==0x17{
+return self.bad(47,"a HelloRetryRequest for group {group}")
+}
+self.retried=true
+let first=self.hash()
+self.transcript=crypto.hasher(self.alg)
+self.transcript.update(Bytes.join_all([Bytes.of([254,0,0,first.len()]),first]))
+self.transcript.update(msg)
+self.group=0x17
+self.p_key=crypto.sha256(self.x_key.plus(Bytes.of([1])))
+let cookie=match tls.find_ext(exts,44){
+some(c)=>c
+none=>Bytes.of([])
+}
+let hello=tls.client_hello(self,crypto.ecdsa_public(crypto.Curve.P256,self.p_key),cookie)
+self.transcript.update(hello)
+if not self.session.is_empty(){
+self.out.push(tls.unhex("140303000101"))
+}
+self.out.push(Bytes.join_all([tls.unhex("160303"),tls.u16(hello.len()),hello]))
+return ok(())
+}
+let key=sr.vec(2)
+if not sr.ok or group!=self.group{
+return self.bad(47,"a key share of group {group}")
+}
+let shared=if group==0x1d{
+let z=crypto.x25519(self.x_key,key)
+if key.len()!=32 or z==Bytes.of([0]*32){
+return self.bad(47,"an X25519 share")
+}
+z
+}else{
+match crypto.ecdh(crypto.Curve.P256,self.p_key,key){
+some(z)=>z
+none=>return self.bad(47,"a P-256 share")
+}
+}
+self.add(msg)
+self.schedule(shared)
+let key_read=self.s_secret
+self.set_read(key_read)
+let key_write=self.c_secret
+self.set_write(key_write)
+self.state=1
+ok(())
+}
+// The handshake secrets from the shared secret and the transcript up to ServerHello.
+fn schedule(mut self,shared:Bytes){
+let hl=self.alg.size()
+let zero=Bytes.of([0]*hl)
+let empty_hash=crypto.digest(self.alg,Bytes.of([]))
+let early=crypto.hkdf_extract(self.alg,zero,zero)
+let hs=crypto.hkdf_extract(self.alg,tls.expand(self.alg,early,"derived",empty_hash,hl),shared)
+let h=self.hash()
+self.c_secret=tls.expand(self.alg,hs,"c hs traffic",h,hl)
+self.s_secret=tls.expand(self.alg,hs,"s hs traffic",h,hl)
+self.hs_secret=hs
+self.master=crypto.hkdf_extract(self.alg,tls.expand(self.alg,hs,"derived",empty_hash,hl),zero)
+}
+// ------------------------------------------------------------ server
+fn server_message(mut self,kind:Int,body:Bytes,msg:Bytes)->Res[(),tls.Err]{
+match(self.state,kind){
+(10,1)=>self.client_hello_in(body,msg)
+(11,20)=>{
+let want=crypto.hmac(self.alg,tls.expand(self.alg,self.hs_secret,"finished",Bytes.of([]),self.alg.size()),self.hash())
+if not crypto.equal(body,want){
+return self.bad(51,"the client's Finished does not match")
+}
+self.add(msg)
+let key_read=self.c_secret
+self.set_read(key_read)
+self.state=tls.CONNECTED
+ok(())
+}
+(5,24)=>self.key_update(body)
+_=>self.bad(10,"handshake message {kind} in state {self.state}")
+}
+}
+fn client_hello_in(mut self,body:Bytes,msg:Bytes)->Res[(),tls.Err]{
+var r=tls.reader(body)
+let _version=r.int(2)
+let _random=r.take(32)
+let session=r.vec(1)
+let suites=r.vec(2)
+let _compression=r.vec(1)
+let exts=match tls.extensions(r.vec(2)){
+some(x)=>x
+none=>return self.bad(50,"ClientHello")
+}
+if not r.ok{
+return self.bad(50,"ClientHello")
+}
+let versions=tls.find_ext(exts,43).unwrap_or(Bytes.of([]))
+var vr=tls.reader(versions)
+let vlist=vr.vec(1)
+var tls13=false
+var i=0
+while i+1<vlist.len(){
+if vlist[i]==3 and vlist[i+1]==4{
+tls13=true
+}
+i+=2
+}
+if not tls13{
+return self.bad(70,"a client without TLS 1.3")
+}
+// The client's first suite the server has.
+var suite=0
+var k=0
+while k+1<suites.len()and suite==0{
+let s=suites[k]*256+suites[k+1]
+if s>=0x1301 and s<=0x1303{
+suite=s
+}
+k+=2
+}
+if suite==0 or not self.choose_suite(suite){
+return self.bad(40,"no cipher suite in common")
+}
+let algs=tls.find_ext(exts,13).unwrap_or(Bytes.of([]))
+if algs.find(tls.unhex("0403"),0).is_none(){
+return self.bad(40,"a client without ecdsa_secp256r1_sha256")
+}
+// An X25519 share, else a P-256 one.
+var sr=tls.reader(tls.reader(tls.find_ext(exts,51).unwrap_or(Bytes.of([0,0]))).vec(2))
+var group=0
+var theirs=Bytes.of([])
+while sr.left()>0 and sr.ok{
+let g=sr.int(2)
+let kx=sr.vec(2)
+if g==0x1d and group!=0x1d or g==0x17 and group==0{
+group=g
+theirs=kx
+}
+}
+let(shared,mine)=if group==0x1d{
+let z=crypto.x25519(self.x_key,theirs)
+if theirs.len()!=32 or z==Bytes.of([0]*32){
+return self.bad(47,"an X25519 share")
+}
+(z,crypto.x25519_base(self.x_key))
+}else if group==0x17{
+let pk=crypto.sha256(self.x_key)
+match crypto.ecdh(crypto.Curve.P256,pk,theirs){
+some(z)=>(z,crypto.ecdsa_public(crypto.Curve.P256,pk))
+none=>return self.bad(47,"a P-256 share")
+}
+}else{
+return self.bad(40,"no key share for X25519 or P-256")
+}
+// ALPN: the server's first protocol the client offers.
+match tls.find_ext(exts,16){
+some(b)=>{
+var pr=tls.reader(tls.reader(b).vec(2))
+var theirs_p:List[Str]=[]
+while pr.left()>0 and pr.ok{
+theirs_p.push(pr.vec(1).text().unwrap_or(""))
+}
+for p in self.offer{
+if self.protocol==""and theirs_p.contains(p){
+self.protocol=p
+}
+}
+if self.protocol==""and not self.offer.is_empty(){
+return self.bad(120,"no application protocol in common")
+}
+}
+none=>{}
+}
+self.add(msg)
+let hello=tls.message(2,Bytes.join_all([tls.unhex("0303"),self.random,tls.vec8(session),tls.u16(suite),Bytes.of([0]),tls.vec16(tls.ext(51,tls.u16(group).plus(tls.vec16(mine))).plus(tls.ext(43,tls.unhex("0304"))))]))
+self.add(hello)
+self.send(tls.HANDSHAKE,hello)
+if not session.is_empty(){
+self.out.push(tls.unhex("140303000101"))
+}
+self.schedule(shared)
+let key_write=self.s_secret
+self.set_write(key_write)
+let ee_exts=if self.protocol==""{Bytes.of([])}else{tls.ext(16,tls.vec16(tls.vec8(self.protocol.to_bytes())))}
+let ee=tls.message(8,tls.vec16(ee_exts))
+let cert=tls.message(11,Bytes.of([0]).plus(tls.vec24(Bytes.join_all(self.chain.map(|c|tls.vec24(c).plus(tls.u16(0)))))))
+self.add(ee)
+self.add(cert)
+let signed=Bytes.join_all([Bytes.of([32]*64),"TLS 1.3, server CertificateVerify".to_bytes(),Bytes.of([0]),self.hash()])
+let sig=crypto.ecdsa_sign(crypto.Curve.P256,crypto.Hash.Sha256,self.key,crypto.sha256(signed))
+let cv=tls.message(15,tls.u16(0x0403).plus(tls.vec16(sig)))
+self.add(cv)
+let fin=tls.message(20,crypto.hmac(self.alg,tls.expand(self.alg,self.s_secret,"finished",Bytes.of([]),self.alg.size()),self.hash()))
+self.add(fin)
+self.send(tls.HANDSHAKE,Bytes.join_all([ee,cert,cv,fin]))
+let h=self.hash()
+let c_ap=tls.expand(self.alg,self.master,"c ap traffic",h,self.alg.size())
+let s_ap=tls.expand(self.alg,self.master,"s ap traffic",h,self.alg.size())
+// The client's Finished is read with the handshake key; application data then with c_ap.
+let key_read=self.c_secret
+self.set_read(key_read)
+let c_hs=self.c_secret
+self.c_secret=c_ap
+self.s_secret=s_ap
+self.set_write(s_ap)
+self.hs_secret=c_hs
+self.state=11
+ok(())
+}
+}
+// The nonce of record `seq`: the IV XORed with the sequence number.
+fn nonce(iv:Bytes,seq:Int)->Bytes{
+var n=iv.to_list()
+for k in 0..8{
+n[11-k]=n[11-k]^((seq>>(8*k))&255)
+}
+Bytes.of(n)
+}
+// Tests of the protocol without a network (`siq test std.tls`).
+test"the client of RFC 8448 section 3: its Finished, data and alert match the trace"{
+var s=tls.blank_session(false,0,Bytes.of([0]*32).plus(tls.unhex("49af42ba7f7994852d713ef2784bcbcaa7911de26adc5642cb634540e7ea5005")))
+s.group=0x1d
+s.begin_client(tls.unhex("010000c00303cb34ecb1e78163ba1c38c6dacb196a6dffa21a8d9912ec18a2ef6283024dece7000006130113031302010000910000000b0009000006736572766572ff01000100000a00140012001d0017001800190100010101020103010400230000003300260024001d002099381de560e4bd43d23d8e435a7dbafeb3c06e51c13cae4d5413691e529aaf2c002b0003020304000d0020001e040305030603020308040805080604010501060102010402050206020202002d00020101001c00024001"))
+assert s.out==[tls.unhex("16030100c4010000c00303cb34ecb1e78163ba1c38c6dacb196a6dffa21a8d9912ec18a2ef6283024dece7000006130113031302010000910000000b0009000006736572766572ff01000100000a00140012001d0017001800190100010101020103010400230000003300260024001d002099381de560e4bd43d23d8e435a7dbafeb3c06e51c13cae4d5413691e529aaf2c002b0003020304000d0020001e040305030603020308040805080604010501060102010402050206020202002d00020101001c00024001")]
+s.out.clear()
+s.feed(tls.unhex("160303005a020000560303a6af06a4121860dc5e6e60249cd34c95930c8ac5cb1434dac155772ed3e2692800130100002e00330024001d0020c9828876112095fe66762bdbf7c672e156d6cc253b833df1dd69b1b04e751f0f002b00020304"))
+s.feed(tls.unhex("17030302a2d1ff334a56f5bff6594a07cc87b580233f500f45e489e7f33af35edf7869fcf40aa40aa2b8ea73f848a7ca07612ef9f945cb960b4068905123ea78b111b429ba9191cd05d2a389280f526134aadc7fc78c4b729df828b5ecf7b13bd9aefb0e57f271585b8ea9bb355c7c79020716cfb9b1183ef3ab20e37d57a6b9d7477609aee6e122a4cf51427325250c7d0e509289444c9b3a648f1d71035d2ed65b0e3cdd0cbae8bf2d0b227812cbb360987255cc744110c453baa4fcd610928d809810e4b7ed1a8fd991f06aa6248204797e36a6a73b70a2559c09ead686945ba246ab66e5edd8044b4c6de3fcf2a89441ac66272fd8fb330ef8190579b3684596c960bd596eea520a56a8d650f563aad27409960dca63d3e688611ea5e22f4415cf9538d51a200c27034272968a264ed6540c84838d89f72c24461aad6d26f59ecaba9acbbb317b66d902f4f292a36ac1b639c637ce343117b659622245317b49eeda0c6258f100d7d961ffb138647e92ea330faeea6dfa31c7a84dc3bd7e1b7a6c7178af36879018e3f252107f243d243dc7339d5684c8b0378bf30244da8c87c843f5e56eb4c5e8280a2b48052cf93b16499a66db7cca71e4599426f7d461e66f99882bd89fc50800becca62d6c74116dbd2972fda1fa80f85df881edbe5a37668936b335583b599186dc5c6918a396fa48a181d6b6fa4f9d62d513afbb992f2b992f67f8afe67f76913fa388cb5630c8ca01e0c65d11c66a1e2ac4c85977b7c7a6999bbf10dc35ae69f5515614636c0b9b68c19ed2e31c0b3b66763038ebba42f3b38edc0399f3a9f23faa63978c317fc9fa66a73f60f0504de93b5b845e275592c12335ee340bbc4fddd502784016e4b3be7ef04dda49f4b440a30cb5d2af939828fd4ae3794e44f94df5a631ede42c1719bfdabf0253fe5175be898e750edc53370d2b"))
+assert s.process().is_ok()
+assert s.state==tls.CONNECTED and s.cipher==crypto.Cipher.Aes128Gcm
+assert s.out==[tls.unhex("170303003575ec4dc238cce60b298044a71e219c56cc77b0517fe9b93c7a4bfc44d87f38f80338ac98fc46deb384bd1caeacab6867d726c40546")]
+s.out.clear()
+s.feed(tls.unhex("17030300de3a6b8f90414a97d6959c3487680de5134a2b240e6cffac116e95d41d6af8f6b580dcf3d11d63c758db289a015940252f55713e061dc13e078891a38efbcf5753ad8ef170ad3c7353d16d9da773b9ca7f2b9fa1b6c0d4a3d03f75e09c30ba1e62972ac46f75f7b981be63439b2999ce13064615139891d5e4c5b406f16e3fc181a77ca475840025db2f0a77f81b5ab05b94c01346755f69232c86519d86cbeeac87aac347d143f9605d64f650db4d023e70e952ca49fe5137121c74bc2697687e248746d6df353005f3bce18696129c8153556b3b6c6779b37bf15985684f"))
+s.feed(tls.unhex("17030300432e937e11ef4ac740e538ad36005fc4a46932fc3225d05f82aa1b36e30efaf97d90e6dffc602dcb501a59a8fcc49c4bf2e5f0a21c0047c2abf332540dd032e167c2955d"))
+assert s.process().is_ok()
+assert s.app==[tls.unhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f3031")]
+s.send(tls.APP,tls.unhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f3031"))
+s.send(tls.ALERT,Bytes.of([1,0]))
+assert s.out==[tls.unhex("1703030043a23f7054b62c94d0affafe8228ba55cbefacea42f914aa66bcab3f2b9819a8a5b46b395bd54a9a20441e2b62974e1f5a6292a2977014bd1e3deae63aeebb21694915e4"),tls.unhex("1703030013c9872760655666b74d7ff1153efd6db6d0b0e3")]
+s.feed(tls.unhex("1703030013b58fd67166ebf599d24720cfbe7efa7a8864a9"))
+assert s.process().is_ok()and s.closed
+}
+test"a changed byte of the server's flight fails the handshake with an alert"{
+var s=tls.blank_session(false,0,Bytes.of([0]*32).plus(tls.unhex("49af42ba7f7994852d713ef2784bcbcaa7911de26adc5642cb634540e7ea5005")))
+s.group=0x1d
+s.begin_client(tls.unhex("010000c00303cb34ecb1e78163ba1c38c6dacb196a6dffa21a8d9912ec18a2ef6283024dece7000006130113031302010000910000000b0009000006736572766572ff01000100000a00140012001d0017001800190100010101020103010400230000003300260024001d002099381de560e4bd43d23d8e435a7dbafeb3c06e51c13cae4d5413691e529aaf2c002b0003020304000d0020001e040305030603020308040805080604010501060102010402050206020202002d00020101001c00024001"))
+s.out.clear()
+var flight=tls.unhex("17030302a2d1ff334a56f5bff6594a07cc87b580233f500f45e489e7f33af35edf7869fcf40aa40aa2b8ea73f848a7ca07612ef9f945cb960b4068905123ea78b111b429ba9191cd05d2a389280f526134aadc7fc78c4b729df828b5ecf7b13bd9aefb0e57f271585b8ea9bb355c7c79020716cfb9b1183ef3ab20e37d57a6b9d7477609aee6e122a4cf51427325250c7d0e509289444c9b3a648f1d71035d2ed65b0e3cdd0cbae8bf2d0b227812cbb360987255cc744110c453baa4fcd610928d809810e4b7ed1a8fd991f06aa6248204797e36a6a73b70a2559c09ead686945ba246ab66e5edd8044b4c6de3fcf2a89441ac66272fd8fb330ef8190579b3684596c960bd596eea520a56a8d650f563aad27409960dca63d3e688611ea5e22f4415cf9538d51a200c27034272968a264ed6540c84838d89f72c24461aad6d26f59ecaba9acbbb317b66d902f4f292a36ac1b639c637ce343117b659622245317b49eeda0c6258f100d7d961ffb138647e92ea330faeea6dfa31c7a84dc3bd7e1b7a6c7178af36879018e3f252107f243d243dc7339d5684c8b0378bf30244da8c87c843f5e56eb4c5e8280a2b48052cf93b16499a66db7cca71e4599426f7d461e66f99882bd89fc50800becca62d6c74116dbd2972fda1fa80f85df881edbe5a37668936b335583b599186dc5c6918a396fa48a181d6b6fa4f9d62d513afbb992f2b992f67f8afe67f76913fa388cb5630c8ca01e0c65d11c66a1e2ac4c85977b7c7a6999bbf10dc35ae69f5515614636c0b9b68c19ed2e31c0b3b66763038ebba42f3b38edc0399f3a9f23faa63978c317fc9fa66a73f60f0504de93b5b845e275592c12335ee340bbc4fddd502784016e4b3be7ef04dda49f4b440a30cb5d2af939828fd4ae3794e44f94df5a631ede42c1719bfdabf0253fe5175be898e750edc53370d2b").to_list()
+flight[100]=flight[100]^1
+s.feed(tls.unhex("160303005a020000560303a6af06a4121860dc5e6e60249cd34c95930c8ac5cb1434dac155772ed3e2692800130100002e00330024001d0020c9828876112095fe66762bdbf7c672e156d6cc253b833df1dd69b1b04e751f0f002b00020304"))
+s.feed(Bytes.of(flight))
+assert s.process()==err(tls.Err.Bad("a record that does not decrypt"))
+assert s.out.len()==1 and s.state<0
+}

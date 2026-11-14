@@ -62,6 +62,10 @@ pub struct Net {
     status: Label,
     /// Windows: `WSAStartup`.
     startup: Label,
+    /// (rdi: count) -> Bytes from the system's random number generator
+    pub random: Label,
+    /// () -> (status, List[Bytes]): the certificates of the system's root store (Windows; elsewhere -7)
+    pub roots: Label,
 }
 
 impl Net {
@@ -83,6 +87,8 @@ impl Net {
             poll: a.new_label(),
             status: a.new_label(),
             startup: a.new_label(),
+            random: a.new_label(),
+            roots: a.new_label(),
         }
     }
 }
@@ -216,6 +222,7 @@ const SYS_SOCKET: i64 = 41;
 const SYS_CONNECT: i64 = 42;
 const SYS_SENDTO: i64 = 44;
 const SYS_RECVFROM: i64 = 45;
+const SYS_GETRANDOM: i64 = 318;
 const SYS_BIND: i64 = 49;
 const SYS_LISTEN: i64 = 50;
 const SYS_GETSOCKNAME: i64 = 51;
@@ -508,6 +515,53 @@ pub fn emit_linux(a: &mut Asm, rt: Runtime, s: Sys, n: Net, strings: &mut String
         neg_status(a, n);
         leave(a, L_FRAME);
     }
+
+    // random: `getrandom` until the buffer is full (it may fill less, or be interrupted).
+    start(a, n.random);
+    {
+        let (top, done) = (a.new_label(), a.new_label());
+        enter(a, L_FRAME);
+        random_buffer(a, rt);
+        a.bind(top);
+        a.alu_rr(Alu::Cmp, Size::B64, Reg::R12, Reg::RBX);
+        a.jcc(Cond::Ae, done);
+        a.lea(Reg::RDI, Mem::indexed(Reg::R13, Reg::R12, 1, 16));
+        a.mov_rr(Size::B64, Reg::RSI, Reg::RBX);
+        a.alu_rr(Alu::Sub, Size::B64, Reg::RSI, Reg::R12);
+        a.mov_ri(Reg::RDX, 0);
+        syscall(a, SYS_GETRANDOM);
+        a.test_rr(Size::B64, Reg::RAX, Reg::RAX);
+        a.jcc(Cond::S, top);
+        a.alu_rr(Alu::Add, Size::B64, Reg::R12, Reg::RAX);
+        a.jmp(top);
+        a.bind(done);
+        a.mov_rr(Size::B64, Reg::RAX, Reg::R13);
+        leave(a, L_FRAME);
+    }
+    emit_no_roots(a, s, n);
+}
+
+/// The start of `random`: rbx = the count, r13 = a fresh `Bytes` of that length, r12 = 0 (bytes filled).
+fn random_buffer(a: &mut Asm, rt: Runtime) {
+    a.mov_rr(Size::B64, Reg::RBX, Reg::RDI);
+    a.lea(Reg::RDI, Mem::base(Reg::RBX, 16));
+    a.call(rt.alloc);
+    a.mov_rr(Size::B64, Reg::R13, Reg::RAX);
+    a.store_imm(Size::B64, Mem::base(Reg::R13, 0), 1);
+    a.store(Size::B64, Mem::base(Reg::R13, 8), Reg::RBX);
+    a.mov_ri(Reg::R12, 0);
+}
+
+/// roots: no root store to read; the library reads the certificate files.
+fn emit_no_roots(a: &mut Asm, s: Sys, n: Net) {
+    start(a, n.roots);
+    a.alu_ri(Alu::Sub, Size::B64, Reg::RSP, 8);
+    a.call(s.empty_list);
+    a.mov_rr(Size::B64, Reg::RSI, Reg::RAX);
+    a.mov_ri(Reg::RDI, -7);
+    a.call(s.pair);
+    a.alu_ri(Alu::Add, Size::B64, Reg::RSP, 8);
+    a.ret();
 }
 
 /// resolve: no resolver to call; the library reads `/etc/hosts` and asks a DNS server itself.
@@ -845,6 +899,33 @@ pub fn emit_macos(a: &mut Asm, rt: Runtime, s: Sys, n: Net, strings: &mut String
         lc(a, imports, "poll");
         a.movsx_rr(Size::B32, Reg::RAX, Reg::RAX);
     });
+
+    // random: `getentropy`, at most 256 bytes a call.
+    start(a, n.random);
+    {
+        let (top, done) = (a.new_label(), a.new_label());
+        enter(a, M_FRAME);
+        random_buffer(a, rt);
+        a.bind(top);
+        a.alu_rr(Alu::Cmp, Size::B64, Reg::R12, Reg::RBX);
+        a.jcc(Cond::Ae, done);
+        a.mov_rr(Size::B64, Reg::R14, Reg::RBX);
+        a.alu_rr(Alu::Sub, Size::B64, Reg::R14, Reg::R12);
+        a.mov_ri(Reg::R11, 256);
+        a.alu_rr(Alu::Cmp, Size::B64, Reg::R14, Reg::R11);
+        a.cmov(Cond::A, Size::B64, Reg::R14, Reg::R11);
+        a.lea(Reg::RDI, Mem::indexed(Reg::R13, Reg::R12, 1, 16));
+        a.mov_rr(Size::B64, Reg::RSI, Reg::R14);
+        lc(a, imports, "getentropy");
+        a.test_rr(Size::B32, Reg::RAX, Reg::RAX);
+        a.jcc(Cond::Ne, top);
+        a.alu_rr(Alu::Add, Size::B64, Reg::R12, Reg::R14);
+        a.jmp(top);
+        a.bind(done);
+        a.mov_rr(Size::B64, Reg::RAX, Reg::R13);
+        leave(a, M_FRAME);
+    }
+    emit_no_roots(a, s, n);
 }
 
 // ------------------------------------------------------------ Windows
@@ -1274,4 +1355,78 @@ pub fn emit_windows(a: &mut Asm, rt: Runtime, s: Sys, n: Net, strings: &mut Stri
         ws(a, imports, "WSAPoll");
         a.movsx_rr(Size::B32, Reg::RAX, Reg::RAX);
     });
+
+    // random: `BCryptGenRandom` with the system's preferred generator.
+    start(a, n.random);
+    {
+        enter(a, W_FRAME);
+        random_buffer(a, rt);
+        a.mov_ri(Reg::RCX, 0);
+        a.lea(Reg::RDX, Mem::base(Reg::R13, 16));
+        a.mov_rr(Size::B32, Reg::R8, Reg::RBX);
+        a.mov_ri(Reg::R9, 2);
+        import(a, imports, "bcrypt", "BCryptGenRandom");
+        a.mov_rr(Size::B64, Reg::RAX, Reg::R13);
+        leave(a, W_FRAME);
+    }
+
+    // roots: the encoded certificates of the system stores `ROOT` and `AuthRoot` (crypt32), in the
+    // order they list them.
+    start(a, n.roots);
+    {
+        enter(a, W_FRAME);
+        a.call(s.empty_list);
+        a.mov_rr(Size::B64, Reg::R15, Reg::RAX);
+        a.mov_ri(Reg::RBX, -5);
+        // Each name as NUL-terminated ANSI text.
+        for name in [[0x544F_4F52, 0, 0], [0x6874_7541, 0x746F_6F52, 0]] {
+            let (top, done, closed) = (a.new_label(), a.new_label(), a.new_label());
+            for (k, w) in name.iter().enumerate() {
+                a.store_imm(Size::B32, Mem::base(Reg::RSP, 96 + 4 * k as i32), *w);
+            }
+            a.mov_ri(Reg::RCX, 0);
+            a.lea(Reg::RDX, Mem::base(Reg::RSP, 96));
+            import(a, imports, "crypt32", "CertOpenSystemStoreA");
+            a.test_rr(Size::B64, Reg::RAX, Reg::RAX);
+            a.jcc(Cond::E, closed);
+            a.mov_rr(Size::B64, Reg::R12, Reg::RAX);
+            a.mov_ri(Reg::RBX, 0);
+            a.mov_ri(Reg::R14, 0);
+            a.bind(top);
+            a.mov_rr(Size::B64, Reg::RCX, Reg::R12);
+            a.mov_rr(Size::B64, Reg::RDX, Reg::R14);
+            import(a, imports, "crypt32", "CertEnumCertificatesInStore");
+            a.test_rr(Size::B64, Reg::RAX, Reg::RAX);
+            a.jcc(Cond::E, done);
+            a.mov_rr(Size::B64, Reg::R14, Reg::RAX);
+            // CERT_CONTEXT: the encoded bytes at 8, their length at 16.
+            a.load(Size::B64, Reg::RDI, Mem::base(Reg::R14, 8));
+            a.load(Size::B32, Reg::RSI, Mem::base(Reg::R14, 16));
+            a.call(s.from_bytes);
+            a.mov_rr(Size::B64, Reg::RSI, Reg::RAX);
+            a.mov_rr(Size::B64, Reg::RDI, Reg::R15);
+            a.call(s.append);
+            a.mov_rr(Size::B64, Reg::R15, Reg::RAX);
+            a.jmp(top);
+            a.bind(done);
+            a.mov_rr(Size::B64, Reg::RCX, Reg::R12);
+            a.mov_ri(Reg::RDX, 0);
+            import(a, imports, "crypt32", "CertCloseStore");
+            a.bind(closed);
+        }
+        pair_rr(a, s, Reg::RBX, Reg::R15);
+        leave(a, W_FRAME);
+    }
+}
+
+/// A call of the function `name` of the Windows library `lib`, imported on first use.
+fn import(a: &mut Asm, imports: &mut Vec<(String, String)>, lib: &str, name: &str) {
+    let i = match imports.iter().position(|(_, n)| n == name) {
+        Some(i) => i,
+        None => {
+            imports.push((lib.into(), name.into()));
+            imports.len() - 1
+        }
+    };
+    a.call_m(Mem::Sym(crate::codegen::import_base(Target::Windows) + i as u32));
 }

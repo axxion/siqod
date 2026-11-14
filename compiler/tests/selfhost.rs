@@ -1223,6 +1223,8 @@ fn executable_programs() -> Vec<PathBuf> {
     let mut files = vec![];
     sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/heap"), &mut files);
     sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/lib"), &mut files);
+    // Library programs too slow for the interpreters (`native.rs` runs them natively).
+    sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/slow"), &mut files);
     sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/comptime"), &mut files);
     sources(&root.join("examples"), &mut files);
     sources(&root.join("bench/perf"), &mut files);

@@ -23,6 +23,8 @@ pub const MODULES: &[(&str, &str)] = &[
     ("base64", include_str!("../std/base64.sq")),
     ("hash", include_str!("../std/hash.sq")),
     ("compress", include_str!("../std/compress.sq")),
+    ("crypto", include_str!("../std/crypto.sq")),
+    ("tls", include_str!("../std/tls.sq")),
     ("template", include_str!("../std/template.sq")),
     ("csv", include_str!("../std/csv.sq")),
     ("regex", include_str!("../std/regex.sq")),
@@ -136,7 +138,7 @@ fn tested_module(text: &str) -> Option<&str> {
 }
 
 /// Library modules written on top of other library modules.
-const DEPS: &[(&str, &[&str])] = &[("http", &["net", "url"]), ("net", &["task"]), ("date", &["time"]), ("compress", &["hash"]), ("template", &["json"]), ("log", &["io", "env", "time", "date"])];
+const DEPS: &[(&str, &[&str])] = &[("http", &["net", "url"]), ("tls", &["net", "crypto", "base64"]), ("net", &["task"]), ("date", &["time"]), ("compress", &["hash"]), ("template", &["json"]), ("log", &["io", "env", "time", "date"])];
 
 /// Append the standard modules `module` needs. The returned source file holds
 /// the user text followed by the library text, so spans never collide; every

@@ -652,6 +652,34 @@ fn templates() {
     assert_eq!(out, include_str!("lib/template.out").replace("\r\n", "\n"));
 }
 
+/// `std.crypto` (R.4b): hashes, HMAC, HKDF, X25519, AES, ChaCha20-Poly1305, AES-GCM, ECDSA and RSA
+/// against vectors from Python's hashlib and cryptography (OpenSSL). Natively only: the interpreter
+/// takes minutes for the signatures.
+#[test]
+fn crypto_primitives_match_their_test_vectors() {
+    let (code, out, err) = run("crypto", include_str!("slow/crypto.sq"));
+    assert_eq!((code, err.as_str()), (0, ""), "native run failed");
+    assert_eq!(out.replace("\r\n", "\n"), include_str!("slow/crypto.out").replace("\r\n", "\n"));
+}
+
+/// The system interface of TLS: random bytes, the wall clock and the root store, natively and on
+/// the interpreter.
+#[test]
+fn random_bytes_clock_and_root_store() {
+    let out = same("net-random", include_str!("lib/net_random.sq"));
+    assert_eq!(out, "1000 0 300 true\nmean in range: true\nafter 2025: true\nroots: true true true\n");
+}
+
+/// `std.tls` (R.4b): a TLS 1.3 server task and clients over the loopback interface: a chain of
+/// three algorithms, host names, wildcards and addresses, untrusted roots, unchecked
+/// certificates, an expired chain, ALPN, 100 KB in many records. Natively only, as above.
+#[test]
+fn tls_clients_and_server_over_the_loopback_interface() {
+    let (code, out, err) = run("tls-loopback", include_str!("slow/tls_loopback.sq"));
+    assert_eq!((code, err.as_str()), (0, ""), "native run failed");
+    assert_eq!(out.replace("\r\n", "\n"), include_str!("slow/tls_loopback.out").replace("\r\n", "\n"));
+}
+
 /// `std.http` and `std.url`: a server task answering four requests, a chunked response from a raw
 /// server, URL parsing and encoding.
 #[test]

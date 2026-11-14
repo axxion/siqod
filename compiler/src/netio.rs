@@ -359,3 +359,67 @@ pub fn dns() -> (i128, Vec<String>) {
 pub fn dns() -> (i128, Vec<String>) {
     (-7, vec![])
 }
+
+/// `n` bytes from the system's random number generator.
+pub fn random(n: usize) -> Vec<u8> {
+    let mut buf = vec![0u8; n];
+    #[cfg(windows)]
+    {
+        #[link(name = "bcrypt")]
+        unsafe extern "system" {
+            fn BCryptGenRandom(alg: *mut u8, buf: *mut u8, len: u32, flags: u32) -> i32;
+        }
+        // BCRYPT_USE_SYSTEM_PREFERRED_RNG
+        unsafe { BCryptGenRandom(std::ptr::null_mut(), buf.as_mut_ptr(), n as u32, 2) };
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut buf));
+    }
+    buf
+}
+
+/// The encoded certificates of the system's root stores (`ROOT` and `AuthRoot`, Windows);
+/// elsewhere status -7.
+#[cfg(windows)]
+pub fn roots() -> (i128, Vec<Vec<u8>>) {
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct CertContext {
+        kind: u32,
+        encoded: *const u8,
+        len: u32,
+    }
+    #[link(name = "crypt32")]
+    unsafe extern "system" {
+        fn CertOpenSystemStoreA(prov: usize, name: *const u8) -> *mut u8;
+        fn CertEnumCertificatesInStore(store: *mut u8, prev: *const CertContext) -> *const CertContext;
+        fn CertCloseStore(store: *mut u8, flags: u32) -> i32;
+    }
+    let mut out = vec![];
+    let mut status = -5;
+    for name in [c"ROOT", c"AuthRoot"] {
+        unsafe {
+            let store = CertOpenSystemStoreA(0, name.as_ptr().cast());
+            if store.is_null() {
+                continue;
+            }
+            status = 0;
+            let mut c: *const CertContext = std::ptr::null();
+            loop {
+                c = CertEnumCertificatesInStore(store, c);
+                if c.is_null() {
+                    break;
+                }
+                out.push(std::slice::from_raw_parts((*c).encoded, (*c).len as usize).to_vec());
+            }
+            CertCloseStore(store, 0);
+        }
+    }
+    (status, out)
+}
+
+#[cfg(not(windows))]
+pub fn roots() -> (i128, Vec<Vec<u8>>) {
+    (-7, vec![])
+}
