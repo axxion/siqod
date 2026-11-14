@@ -1344,24 +1344,24 @@ fn loop_constants(f: &Func, cx: &TyCtx, order: &[BlockId], imm: &[Option<i64>]) 
     // Loops whose ranges overlap are one region: their blocks may run in any order, so a constant
     // used in one is held to the end of all of them (an exit laid out inside the outer loop, before
     // the inner loop's body, would otherwise lose its register to that body).
-    let mut k = 0;
-    while k < order.len() {
-        if until[k] == usize::MAX {
-            k += 1;
+    let mut start = 0;
+    while start < order.len() {
+        if until[start] == usize::MAX {
+            start += 1;
             continue;
         }
-        let mut end = until[k];
-        let mut m = k;
-        while m <= end {
-            if until[m] != usize::MAX && until[m] > end {
-                end = until[m];
+        let mut last = until[start];
+        let mut scan = start;
+        while scan <= last {
+            if until[scan] != usize::MAX && until[scan] > last {
+                last = until[scan];
             }
-            m += 1;
+            scan += 1;
         }
-        for u in until.iter_mut().take(end + 1).skip(k) {
-            *u = end;
+        for u in until.iter_mut().take(last + 1).skip(start) {
+            *u = last;
         }
-        k = end + 1;
+        start = last + 1;
     }
     let arith = |c: i64| crate::x64::arith_imm(c).is_some() || c.checked_neg().and_then(crate::x64::arith_imm).is_some();
     let built = |c: i64| crate::a64::mov_imm_len(c) > 1;
