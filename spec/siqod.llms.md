@@ -1,7 +1,6 @@
 # Siqod reference for code generation
 
-Everything needed to write correct Siqod. Every `siqod` block below compiles.
-When the compiler reports an error, its fix is usually exact: apply it.
+Everything needed to write correct Siqod; every `siqod` block below compiles. A compiler error's fix is usually exact: apply it.
 
 ## Program
 
@@ -284,7 +283,7 @@ Res[T,E]: unwrap()  expect(why)  unwrap_or(x)  is_ok()  is_err()  ok() -> Opt[T]
 numbers:  x.to[T]()   Int: abs()  min(b)  max(b)  pow(e)  gcd(b)  digits() -> List[Int]  radix(base) -> Str  bin()  hex()
 ```
 
-Use these, not loops: `xs.sum()`, `xs.prod()`, `xs.min().unwrap()`, `xs.max().unwrap()`, `xs.max_by(_.len())` (largest key; `min_by` likewise), `xs.sort_by(_.1)`, `abs(n)`, `xs.zip(ys)`, `xs.chunks(3)`, `for (i, x) in xs.enumerate()`, `s.swapcase()`. A `Set` or `Map` may have tuple keys (grids): `seen.insert((y, x))`, `for (dy, dx) in [(-1, 0), (1, 0), (0, -1), (0, 1)]`.
+Use these, not loops: `xs.sum()`, `xs.prod()`, `xs.max_by(_.len())` (largest key; `min_by` likewise), `xs.sort_by(_.1)`, `abs(n)`, `for (i, x) in xs.enumerate()`. A `Set` or `Map` may have tuple keys (grids): `seen.insert((y, x))`, `for (dy, dx) in [(-1, 0), (1, 0), (0, -1), (0, 1)]`.
 
 `split("")` splits on runs of whitespace; `trim`, `upper`, `lower` act on ASCII. Slices `s[a..b]`, `xs[a..b]` count characters and elements and panic when out of bounds. `sort` orders ascending. `Map` and `Set` iterate in key order.
 `a..b` and `a..=b` are also lists of the values: `(1..=n).filter(..).sum()`. The last line of a loop body or of an `if` without `else` may have any type; it is dropped.
@@ -294,11 +293,11 @@ Use these, not loops: `xs.sum()`, `xs.prod()`, `xs.min().unwrap()`, `xs.max().un
 | `std.io` | `print(text)`, `eprint(text)` (to stderr), `!io` |
 | `std.env` | `args() -> List[Str]` (without the program name), `get(name) -> Opt[Str]` |
 | `std.fs` | `read_text`, `write_text`, `append_text`, `remove`, `create_dir`, `list_dir` (all return `Res[_, fs.Err]`), `exists(path) -> Bool`; `fs.Err` is `NotFound(path)`, `Denied(path)`, `Exists(path)`, `Other(path, message)` |
-| `std.time` | `now() -> time.Instant`, `elapsed(start) -> time.Duration`, `unix_millis()`, `sleep(d)` (all `!time`); `time.Duration.from_secs(n)` / `from_millis` / `from_nanos`, `d.secs()`, `d.millis()`, `d.nanos()`, `plus`, `minus`; `later.since(earlier)` |
+| `std.time` | `now() -> time.Instant`, `elapsed(start) -> time.Duration`, `unix_millis()`, `sleep(d)` (all `!time`); `time.Duration.from_secs(n)` / `from_millis` / `from_nanos`, `d.secs()` / `millis()` / `nanos()`, `plus`, `minus`; `later.since(earlier)` |
 | `std.json` | `parse(text) -> Res[json.Value, json.Err]`, `print(v) -> Str`; `encode(x) -> Str`, `decode[T](text) -> Res[T, json.Err]` for types with `@derive(Json)`, numbers, `Bool`, `Str`, lists, `Opt`; `json.Value` is `Null`, `Boolean(b)`, `Number(x)`, `Text(s)`, `Items(xs)`, `Fields(members)` with `get(key)`, `at(i)`, `as_int()`, `as_float()`, `as_text()`, `as_bool()`; `json.Err` is `Syntax(offset, expected)` or `Shape(path, expected)` |
-| `std.task` | `task.scope(\|s\| ...)` runs a body and waits for its tasks; `s.spawn(\|\| ...) -> task.Handle[T]`, `h.join() -> T`; `task.channel() -> task.Channel[T]` with `send(x)`, `recv() -> Opt[T]` (`none` once closed and empty), `close()`; `task.yield_now()`; `task.select(channels) -> Opt[(Int, T)]` (first ready channel; `none` when all are closed); `task.par_map(xs, f)` runs `f` on every element in its own task, keeping order. Waiting needs `!async` |
+| `std.task` | `task.scope(\|s\| ...)` runs a body and waits for its tasks; `s.spawn(\|\| ...) -> task.Handle[T]`, `h.join() -> T`; `task.channel() -> task.Channel[T]` with `send(x)`, `recv() -> Opt[T]` (`none` once closed and empty), `close()`; `task.yield_now()`; `task.sleep(ms)`; `task.select(channels) -> Opt[(Int, T)]` (first ready channel; `none` when all are closed); `task.par_map(xs, f)` runs `f` on every element in its own task, keeping order. Waiting needs `!async` |
 | `std.math` | `PI`, `E`, `clamp`, `abs_float`, `sqrt` |
-| `std.net` | `connect(host, port)`, `listen(host, port)` -> `Res[_, net.Err]`; `c.read()` (`""` at end), `read_all()`, `write(s)`, `read_bytes()`, `write_bytes(b)`, `close()`; `l.accept()`, `l.port()` |
+| `std.net` | `connect(host, port)`, `listen(host, port)` -> `Res[_, net.Err]`; `c.read()` (`""` at end), `read_all()`, `write(s)`, `read_bytes()`, `write_bytes(b)`, `close()`; `l.accept()`, `l.port()`; limits: `connect_within(host, port, ms)`, `c.with_timeout(ms)` (also `l.`) |
 | `std.http` | `get(url)`, `post(url, body)`, `send(method, url, headers, body)` -> `Res[http.Response, _]` (`status`, `body`, `header(k)`); `http.listen(host, port)?.serve(\|req\| http.reply(200, text))`; `req.method`, `path`, `query`, `body` |
 
 Also `std.url`, `base64`, `hash`, `csv`, `regex` (`compile`, `find`, `replace`), `date` (`parse`, `iso()`), `cli` (`parse(spec, args())`), `log`; `siq api std.regex` lists one.

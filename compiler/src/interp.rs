@@ -881,12 +881,12 @@ impl<'p> Interp<'p> {
                 let (st, ips) = crate::netio::resolve(text(&a[0])?);
                 Val::Agg(Rc::new(vec![Val::Int(st), Val::List(Rc::new(ips.into_iter().map(Val::Int).collect()))]))
             }
-            "time.sys_monotonic" => {
+            "time.sys_monotonic" | "task.sys_now" => {
                 static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
                 Val::Int(START.get_or_init(std::time::Instant::now).elapsed().as_nanos() as i128)
             }
             "time.sys_wall" => Val::Int(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as i128)),
-            "time.sys_sleep" => {
+            "time.sys_sleep" | "task.sys_pause" => {
                 std::thread::sleep(std::time::Duration::from_nanos(int(&a[0])?.max(0) as u64));
                 Val::Unit
             }

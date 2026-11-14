@@ -333,6 +333,7 @@ A function's signature states everything it can do. Effects double as capabiliti
 - **No data races.** Only `Send` values cross task boundaries. Plain values are `Send`; `Ref[T]` is not; `Shared[T]` is.
 - Channels and `select` live in the library; `xs.par_map(f)` for data parallelism.
 - Tasks take turns: one runs until it waits (`join`, `recv`, `yield_now`, the end of a scope), then the next ready task runs, first come first served. Runs are deterministic, and a program in which every task waits stops with a deadlock error. A failing task fails whoever joins it, or else its scope.
+- **Timed waits.** `task.sleep(ms)` waits while the other tasks run (`time.sleep` stops the whole program). Network operations take a time limit in milliseconds (`net.connect_within(host, port, ms)`, `c.with_timeout(ms)`, `l.with_timeout(ms)`) and fail with `net.Err.Timeout` when it passes. The scheduler keeps the times of waiting tasks beside their sockets: with no task ready it waits in one `poll` (one sleep when no task waits for a socket) until the first socket or time, a task woken by one no longer waits for the other, and it reads the clock only once a program has made a timed wait (`task.sys_now`, `task.sys_pause`). A timed wait is `!async`, not `!time`: like waiting for a channel it changes only the order in which tasks run, and the clock is part of the scheduler's interface as its poll is.
 
 ---
 

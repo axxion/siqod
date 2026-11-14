@@ -16,25 +16,40 @@ NotFound(Str)
 Unreachable
 /// Any other failure: the system's error code.
 Other(Int)
+/// Waiting took longer than the time limit (`connect_within`, `with_timeout`).
+Timeout
 }
 /// A TCP connection.
 pub struct Conn{
 fd:Int
+/// Milliseconds a read or write may wait (0: no limit).
+limit:Int
 }
 /// A listening TCP socket.
 pub struct Listener{
 fd:Int
+limit:Int
 }
 /// Connects to `host` (a name or an IPv4 address) on `port`.
 pub fn connect(host:Str,port:Int)->Res[net.Conn,net.Err]!net{
+net.connect_within(host,port,0)
+}
+/// `connect`, failing with `Timeout` when connecting takes more than `ms` milliseconds (0: no limit).
+pub fn connect_within(host:Str,port:Int,ms:Int)->Res[net.Conn,net.Err]!net{
+let until=net.deadline(ms)
 var last=net.Err.Unreachable
 for ip in net.resolve(host)?{
 let fd=net.sys_connect(net.sockaddr(ip,port))
 if fd>=0{
-net.wait(fd,true)?
+// Woken by the time limit, the socket may still be connecting.
+let waited=net.wait(fd,true,until)
+if waited.is_err()or(until>0 and net.sys_wait(fd,true,0)==0){
+net.sys_close(fd)
+return err(net.Err.Timeout)
+}
 let status=net.sys_connected(fd)
 if status==0{
-return ok(net.Conn{fd:fd})
+return ok(net.Conn{fd:fd,limit:0})
 }
 net.sys_close(fd)
 last=net.failure(status,host)
@@ -51,7 +66,7 @@ let fd=net.sys_listen(net.sockaddr(ip,port))
 if fd<0{
 return err(net.failure(fd,host))
 }
-ok(net.Listener{fd:fd})
+ok(net.Listener{fd:fd,limit:0})
 }
 /// The IPv4 addresses of `host`, as text (`"127.0.0.1"`).
 pub fn resolve(host:Str)->Res[List[Str],net.Err]!net{
@@ -76,17 +91,22 @@ pub fn port(self)->Int!net{
 let w=net.sys_port(self.fd)
 ((w>>16)&255)*256+((w>>24)&255)
 }
+/// The listener, its `accept` failing with `Timeout` after waiting `ms` milliseconds (0: no limit).
+pub fn with_timeout(self,ms:Int)->net.Listener{
+net.Listener{fd:self.fd,limit:ms}
+}
 /// Waits for the next connection.
 pub fn accept(self)->Res[net.Conn,net.Err]!net{
+let until=net.deadline(self.limit)
 loop{
 let fd=net.sys_accept(self.fd)
 if fd>=0{
-return ok(net.Conn{fd:fd})
+return ok(net.Conn{fd:fd,limit:0})
 }
 if fd!=-1{
 return err(net.failure(fd,""))
 }
-net.wait(self.fd,false)?
+net.wait(self.fd,false,until)?
 }
 }
 pub fn close(self)!net{
@@ -94,8 +114,14 @@ net.sys_close(self.fd)
 }
 }
 impl net.Conn{
+/// The connection, a read or a write failing with `Timeout` after waiting `ms` milliseconds
+/// (0: no limit).
+pub fn with_timeout(self,ms:Int)->net.Conn{
+net.Conn{fd:self.fd,limit:ms}
+}
 /// The bytes that arrived next, waiting for some; `""` once the peer has closed its side.
 pub fn read(self)->Res[Str,net.Err]!net{
+let until=net.deadline(self.limit)
 loop{
 let(n,data)=net.sys_read(self.fd,16000)
 if n>=0{
@@ -104,7 +130,7 @@ return ok(data)
 if n!=-1{
 return err(net.failure(n,""))
 }
-net.wait(self.fd,false)?
+net.wait(self.fd,false,until)?
 }
 }
 /// Everything until the peer closes its side.
@@ -120,13 +146,14 @@ parts.push(part)
 }
 /// Sends all of `data`.
 pub fn write(self,data:Str)->Res[(),net.Err]!net{
+let until=net.deadline(self.limit)
 var from=0
 while from<data.byte_len(){
 let n=net.sys_write(self.fd,data,from)
 if n>=0{
 from+=n
 }else if n==-1{
-net.wait(self.fd,true)?
+net.wait(self.fd,true,until)?
 }else{
 return err(net.failure(n,""))
 }
@@ -135,6 +162,7 @@ ok(())
 }
 /// The bytes that arrived next, as they are (`read` gives text); empty once the peer has closed its side.
 pub fn read_bytes(self)->Res[Bytes,net.Err]!net{
+let until=net.deadline(self.limit)
 loop{
 let(n,data)=net.sys_read_bytes(self.fd,16000)
 if n>=0{
@@ -143,18 +171,19 @@ return ok(data)
 if n!=-1{
 return err(net.failure(n,""))
 }
-net.wait(self.fd,false)?
+net.wait(self.fd,false,until)?
 }
 }
 /// Sends all of `data`.
 pub fn write_bytes(self,data:Bytes)->Res[(),net.Err]!net{
+let until=net.deadline(self.limit)
 var from=0
 while from<data.len(){
 let n=net.sys_write_bytes(self.fd,data,from)
 if n>=0{
 from+=n
 }else if n==-1{
-net.wait(self.fd,true)?
+net.wait(self.fd,true,until)?
 }else{
 return err(net.failure(n,""))
 }
@@ -169,11 +198,19 @@ pub fn close(self)!net{
 net.sys_close(self.fd)
 }
 }
-// Waits until `fd` can be read (or written), or has failed: other tasks run meanwhile.
-fn wait(fd:Int,write:Bool)->Res[(),net.Err]!net{
-task.sys_wait_socket(fd,write)
+// Waits until `fd` can be read (or written), or has failed, or the time `until` (0: none) has
+// come: other tasks run meanwhile. `Timeout` once that time has passed.
+fn wait(fd:Int,write:Bool,until:Int)->Res[(),net.Err]!net{
+if until>0 and task.sys_now()>=until{
+return err(net.Err.Timeout)
+}
+task.sys_wait_socket(fd,write,until)
 net.sys_yield()
 ok(())
+}
+// The time of `task.sys_now` `ms` milliseconds from now, or 0 for no limit.
+fn deadline(ms:Int)->Int{
+if ms>0{task.sys_now()+ms*1000000}else{0}
 }
 fn failure(status:Int,host:Str)->net.Err{
 match status{

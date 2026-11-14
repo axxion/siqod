@@ -2521,7 +2521,7 @@ fn builtin_supported(name: &str, args: &[Value], f: &Func, cx: &TyCtx, ret: TyId
             ty(0).is_some_and(numeric) && numeric(ret)
         }
         "math.sqrt" | "fs.sys_read" | "fs.sys_write" | "fs.exists" | "fs.sys_remove" | "fs.sys_create_dir" | "fs.sys_list_dir" | "env.args" | "env.sys_get" => true,
-        "time.sys_monotonic" | "time.sys_wall" | "time.sys_sleep" => true,
+        "time.sys_monotonic" | "time.sys_wall" | "time.sys_sleep" | "task.sys_now" | "task.sys_pause" => true,
         "net.sys_connect" | "net.sys_connected" | "net.sys_listen" | "net.sys_accept" | "net.sys_read" | "net.sys_write" | "net.sys_read_bytes" | "net.sys_write_bytes" | "net.sys_close" | "net.sys_shutdown" | "net.sys_wait" | "net.sys_port" | "net.sys_resolve" | "net.sys_udp" | "net.sys_file" => true,
         "task.sys_global" | "task.sys_set_global" | "task.sys_box" | "task.sys_unbox" | "task.sys_try_step" | "task.sys_rethrow" | "task.sys_poll" => true,
         "task.sys_fail" => ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Str)),
@@ -3736,12 +3736,12 @@ impl<'a> FnGen<'a> {
                 let rt = self.runtime();
                 self.call_rt(rt.trap, &args[..1], None);
             }
-            "fs.sys_read" | "fs.sys_write" | "fs.exists" | "fs.sys_remove" | "fs.sys_create_dir" | "fs.sys_list_dir" | "env.args" | "env.sys_get" | "time.sys_monotonic" | "time.sys_wall" | "time.sys_sleep" => {
+            "fs.sys_read" | "fs.sys_write" | "fs.exists" | "fs.sys_remove" | "fs.sys_create_dir" | "fs.sys_list_dir" | "env.args" | "env.sys_get" | "time.sys_monotonic" | "time.sys_wall" | "time.sys_sleep" | "task.sys_now" | "task.sys_pause" => {
                 let s = self.heap.sys;
                 let target = match name {
-                    "time.sys_monotonic" => s.monotonic,
+                    "time.sys_monotonic" | "task.sys_now" => s.monotonic,
                     "time.sys_wall" => s.wall,
-                    "time.sys_sleep" => s.sleep,
+                    "time.sys_sleep" | "task.sys_pause" => s.sleep,
                     "fs.sys_read" => s.read,
                     "fs.sys_write" => s.write,
                     "fs.exists" => s.exists,

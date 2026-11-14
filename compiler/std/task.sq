@@ -91,6 +91,15 @@ handles.map(|h|h.join())
 pub fn yield_now()!async{
 task.sys_yield()
 }
+/// Waits at least `ms` milliseconds while the other tasks run (`time.sleep` stops the whole program).
+pub fn sleep(ms:Int)!async{
+if ms<=0{
+task.sys_yield()
+return
+}
+task.sys_wait_until(task.sys_now()+ms*1000000)
+task.sys_suspend()
+}
 // ---------------------------------------------------------------- the scheduler
 /// One step of a suspended computation: its result, or the computation that is left (`Again`:
 /// the same one goes on). The compiler builds these for the frames of functions that wait.
@@ -149,10 +158,16 @@ activity:Int
 /// Tasks waiting for a socket, with what they wait for (`socket * 2 + 1 to write`).
 io:List[Int]
 sockets:List[Int]
+/// Tasks waiting until a time (of `sys_now`), maybe for a socket too, and the times.
+timers:List[Int]
+until:List[Int]
+/// Sleeps the milliseconds it is given (when above 0), then reads the clock: set by the first
+/// timed wait, so that a program without one reads no clock.
+clock:|task.Turn,Int|->Int
 }
 const DEADLOCK="deadlock: every task is waiting"
 fn sys_fresh()->task.Sched{
-task.Sched{current:0,deadlock:false,ready:[],head:0,frame:[0],step:[|w,_k|w],release:[|_w,_k|{}],result:[0],done:[false],failed:[false],joined:[true],waiting:[false],scope:[-1],next:[-1],joiners:[-1],sibling:[-1],first:[],last:[],count:[],closed:[],receivers:[],value:[],link:[],free:-1,open:[],closers:[],oldest:[],newest:[],activity:-1,io:[],sockets:[]}
+task.Sched{current:0,deadlock:false,ready:[],head:0,frame:[0],step:[|w,_k|w],release:[|_w,_k|{}],result:[0],done:[false],failed:[false],joined:[true],waiting:[false],scope:[-1],next:[-1],joiners:[-1],sibling:[-1],first:[],last:[],count:[],closed:[],receivers:[],value:[],link:[],free:-1,open:[],closers:[],oldest:[],newest:[],activity:-1,io:[],sockets:[],timers:[],until:[],clock:|_k,_ms|0}
 }
 /// The scheduler, taken out of its word (a fresh one the first time).
 fn sys_state()->task.Sched{
@@ -181,10 +196,14 @@ if s.done[0]{
 task.sys_put(own s)
 break
 }
-// Tasks waiting for sockets: when no task is ready the program waits for them; otherwise it
-// looks at them, without waiting, once per round of the ready queue.
-if s.io.len()>0 and(s.head==0 or s.head>=s.ready.len()){
+// Tasks waiting for sockets or times: when no task is ready the program waits for the first of
+// them; otherwise it looks at them, without waiting, once per round of the ready queue.
+if(s.io.len()>0 or s.timers.len()>0)and(s.head==0 or s.head>=s.ready.len()){
 s=task.sys_wake_io(own s,s.head>=s.ready.len())
+if s.head>=s.ready.len()and s.timers.len()>0{
+task.sys_put(own s)
+continue
+}
 }
 var next=0
 if s.head<s.ready.len(){
@@ -249,22 +268,34 @@ Again=>task.sys_box(e)
 fn sys_release[T](w:Int){
 let _v:T=task.sys_unbox(w)
 }
-/// Asks the system which sockets of the waiting tasks are ready (waiting for one when `block`)
-/// and makes their tasks ready.
+/// Asks the system which sockets of the waiting tasks are ready and which times have come
+/// (waiting for the first of them when `block`), and makes their tasks ready: those of sockets
+/// first, in the order they started waiting, then those of times. A task woken by one no longer
+/// waits for the other.
 fn sys_wake_io(own from:task.Sched,block:Bool)->task.Sched{
 var st=from
-let ready=task.sys_poll(st.sockets,if block{-1}else{0})
-if ready.is_empty(){
-return st
+let clock=st.clock
+var ms=if block{-1}else{0}
+if block and st.timers.len()>0{
+let now=clock(task.Turn.Step,0)
+var first=st.until[0]
+for u in st.until{
+if u<first{
+first=u
 }
+}
+ms=if first<=now{0}else{(first-now+999999)/1000000}
+}
+var woke:List[Int]=[]
+if st.io.len()>0{
+let ready=task.sys_poll(st.sockets,ms)
+if not ready.is_empty(){
 var io:List[Int]=[]
 var sockets:List[Int]=[]
 var k=0
 for i in 0..st.io.len(){
 if k<ready.len()and ready[k]==i{
-let t=st.io[i]
-st.waiting[t]=false
-st.ready.push(t)
+woke.push(st.io[i])
 k+=1
 }else{
 io.push(st.io[i])
@@ -273,17 +304,82 @@ sockets.push(st.sockets[i])
 }
 st.io=io
 st.sockets=sockets
+}
+}else if ms>0{
+let _now=clock(task.Turn.Step,ms)
+}
+if st.timers.len()>0{
+let now=clock(task.Turn.Step,0)
+let by_socket=woke.len()
+var timers:List[Int]=[]
+var until:List[Int]=[]
+for i in 0..st.timers.len(){
+let t=st.timers[i]
+if woke.contains(t){
+}else if st.until[i]<=now{
+woke.push(t)
+}else{
+timers.push(t)
+until.push(st.until[i])
+}
+}
+st.timers=timers
+st.until=until
+if woke.len()>by_socket{
+let late=woke.drop(by_socket)
+var io:List[Int]=[]
+var sockets:List[Int]=[]
+for i in 0..st.io.len(){
+if not late.contains(st.io[i]){
+io.push(st.io[i])
+sockets.push(st.sockets[i])
+}
+}
+st.io=io
+st.sockets=sockets
+}
+}
+for t in woke{
+st.waiting[t]=false
+st.ready.push(t)
+}
 st
 }
-/// Makes the running task wait until socket `fd` can be read (or written, when `write`): `std.net`
-/// calls this, then suspends.
-pub fn sys_wait_socket(fd:Int,write:Bool){
+/// Makes the running task wait until socket `fd` can be read (or written, when `write`), or until
+/// the time `until` of `sys_now` when it is above 0: `std.net` calls this, then suspends.
+pub fn sys_wait_socket(fd:Int,write:Bool,until:Int){
 var st=task.sys_state()
 let me=st.current
 st.io.push(me)
 st.sockets.push(fd*2+if write{1}else{0})
 st.waiting[me]=true
+if until>0{
+st=task.sys_add_timer(own st,me,until)
+}
 task.sys_put(own st)
+}
+/// Makes the running task wait until the time `until` of `sys_now`; it suspends next.
+fn sys_wait_until(until:Int){
+var st=task.sys_state()
+let me=st.current
+st.waiting[me]=true
+task.sys_put(own task.sys_add_timer(own st,me,until))
+}
+fn sys_add_timer(own from:task.Sched,t:Int,until:Int)->task.Sched{
+var st=from
+st.timers.push(t)
+st.until.push(until)
+if st.timers.len()==1{
+st.clock=|_k,ms|task.sys_clock(ms)
+}
+st
+}
+/// Sleeps `ms` milliseconds (when above 0), then reads the clock.
+fn sys_clock(ms:Int)->Int{
+if ms>0{
+task.sys_pause(ms*1000000)
+}
+task.sys_now()
 }
 /// Makes the tasks of the list starting at `first` ready, in the order of their numbers. The
 /// helpers that update the scheduler take it and give it back (`own`), as a `mut` parameter
@@ -571,3 +667,10 @@ fn sys_fail(message:Str)
 /// ready, closed or failed, after at most `ms` milliseconds (-1: no limit); `poll`, or `WSAPoll`.
 @intrinsic
 pub fn sys_poll(sockets:List[Int],ms:Int)->List[Int]
+/// The monotonic clock in nanoseconds (`time.sys_monotonic`), for timed waits.
+@intrinsic
+pub fn sys_now()->Int
+/// Stops the program for `nanos` nanoseconds (`time.sys_sleep`): the scheduler waits so when no
+/// task is ready and none waits for a socket.
+@intrinsic
+fn sys_pause(nanos:Int)

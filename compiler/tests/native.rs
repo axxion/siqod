@@ -610,6 +610,14 @@ fn tasks_wait_for_many_sockets_at_once() {
     }
 }
 
+/// Timed waits (R.4b): `task.sleep` wakes in the order of the times while other tasks run, and
+/// reads, accepts and connections with a time limit fail with `Timeout` once it has passed.
+#[test]
+fn sleeps_and_time_limits_on_sockets() {
+    let out = same("net-timeouts", include_str!("lib/net_timeouts.sq"));
+    assert_eq!(out, "[0, 30, 60, 90]\ntrue\nTimeout true\nTimeout late slept\n");
+}
+
 /// `std.http` and `std.url`: a server task answering four requests, a chunked response from a raw
 /// server, URL parsing and encoding.
 #[test]
