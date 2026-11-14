@@ -246,6 +246,24 @@ fn same_test(dir: &Path, file: &Path, extra: &[&str]) {
     let _ = std::fs::remove_file(dir.join(&name));
 }
 
+/// `test std.net std.regex`: the tests inside library modules, which reach their private functions,
+/// run in both compilers alike; a program using the modules does not get them.
+#[test]
+fn tests_of_library_modules_run_like_in_rust() {
+    build();
+    let dir = scratch("test-std");
+    let args = ["test", "std.net", "std.regex"];
+    let (want, got) = (rust(&dir, &args), siqod(&dir, &args));
+    let (w, g) = (without_times(&rust_in_order(&want)), without_times(&got.stdout));
+    assert_same("test std.net std.regex", &w, &g);
+    assert!(want.status == 0 && got.status == 0 && w.contains("std.net \"a DNS query") && w.contains("5 passed, 0 failed"), "{w}");
+    std::fs::write(dir.join("u.sq"), "use std.net\nuse std.regex\ntest \"mine\" {\n    assert net.resolve(\"1.2.3.4\").is_ok()\n}\n").unwrap();
+    for o in [rust(&dir, &["test", "u.sq"]), siqod(&dir, &["test", "u.sq"])] {
+        assert!(o.stdout.contains("1 passed, 0 failed"), "{}", o.stdout);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn test_in_siqod_prints_what_test_in_rust_prints() {
     build();

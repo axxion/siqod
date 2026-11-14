@@ -393,6 +393,7 @@ fn fields_text[T: Show](x: T) -> Str {
 - `test "name" { }` sits next to the code it tests.
 - `prop "name" (xs: List[Int]) { ... }` for property-based tests: 100 inputs generated from the parameter types, seeded by the name so every run is the same; a failing input is shrunk and reported (`falsified by xs = [0, 0, 0]`).
 - Code blocks in `///` comments run as tests.
+- Library modules carry `test` blocks too, next to the code, with access to its private items. They join no program: `siq test std.net` runs them (the command makes a program whose first line `// siq test std.net` tells the linker to keep that module's tests).
 - `siq test --coverage`, `siq bench`. **[open]** `fuzz` blocks.
 
 ---

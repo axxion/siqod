@@ -912,3 +912,26 @@ fn libraries_on_the_interpreter() {
     let out = interp("use std.hash\nuse std.csv\nuse std.log\npub fn main() !io !panic {\n    print(hash.sha256(\"abc\"))\n    print(csv.write(csv.parse(\"a,\\\"b,c\\\"\").unwrap()))\n    log.debug(\"hidden unless LOG=debug\")\n}\n").unwrap();
     assert_eq!(out, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\na,\"b,c\"\n\n");
 }
+
+/// The `test` blocks inside library modules (`siq test std.net`) pass, can reach the module's private
+/// items, and join no other program.
+#[test]
+fn tests_inside_library_modules() {
+    driver::with_big_stack(|| {
+        let mut ran = 0;
+        for (name, _) in siqod::stdlib::MODULES {
+            let Some(file) = siqod::stdlib::test_program(name) else { continue };
+            let mut diags = vec![];
+            let (prog, cx) = driver::build(&file, &mut diags, Options::default()).unwrap_or_else(|| panic!("{}", siqod::diag::render_human(&diags, &file)));
+            for t in siqod::interp::run_tests(&prog, &cx) {
+                assert!(t.result.is_ok(), "std.{name} \"{}\": {:?}", t.name, t.result.err().map(|e| e.msg));
+                ran += 1;
+            }
+        }
+        assert!(ran >= 5, "{ran} tests");
+        let file = SourceFile::new("t.sq", "use std.net\nuse std.regex\ntest \"mine\" {\n    assert 1 + 1 == 2\n}\n");
+        let mut diags = vec![];
+        let (prog, cx) = driver::build(&file, &mut diags, Options::default()).unwrap();
+        assert_eq!(siqod::interp::run_tests(&prog, &cx).len(), 1);
+    });
+}

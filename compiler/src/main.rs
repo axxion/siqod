@@ -256,6 +256,13 @@ fn package_of(path: &str) -> Option<siqod::manifest::Package> {
 /// A file as a program: its package modules come with it. Formatting and fixing
 /// work on one file at a time and use `load_plain`.
 fn load(path: &str) -> Result<SourceFile, ExitCode> {
+    // `std.<module>` names a library module: its tests (`siq test std.net`).
+    if let Some(name) = path.strip_prefix("std.")
+        && !std::path::Path::new(path).exists()
+        && let Some(f) = siqod::stdlib::test_program(name)
+    {
+        return Ok(f);
+    }
     let plain = load_plain(path)?;
     match package_of(path) {
         Some(package) => {

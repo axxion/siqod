@@ -115,6 +115,24 @@ fn wanted(module: &Module, text: &str) -> Vec<&'static str> {
     out
 }
 
+/// The first line of the program `siq test std.<name>` runs: the library module whose tests it keeps.
+const TEST_MARK: &str = "// siq test std.";
+
+/// The program whose tests are those of the library module `name` (`siq test std.name`), or `None`
+/// when there is no such module.
+pub fn test_program(name: &str) -> Option<SourceFile> {
+    if name == "core" || name == "prelude" {
+        return None;
+    }
+    source(name)?;
+    Some(SourceFile::new(format!("std.{name}"), format!("{TEST_MARK}{name}\nuse std.{name}\n")))
+}
+
+/// The library module whose tests the program keeps (see `test_program`).
+fn tested_module(text: &str) -> Option<&str> {
+    text.strip_prefix(TEST_MARK)?.split('\n').next()
+}
+
 /// Library modules written on top of other library modules.
 const DEPS: &[(&str, &[&str])] = &[("http", &["net", "url"]), ("net", &["task"]), ("date", &["time"]), ("log", &["io", "env", "time", "date"])];
 
@@ -123,6 +141,7 @@ const DEPS: &[(&str, &[&str])] = &[("http", &["net", "url"]), ("net", &["task"])
 /// library span is at or beyond `file.text.len()`.
 pub fn link(file: &SourceFile, module: &mut Module) -> SourceFile {
     let mods = wanted(module, &file.text);
+    let tested = tested_module(&file.text);
     let used = prelude_names(module, &file.text);
     // `io.` and `env.` need no `use`: the program gets the import the file left out.
     for name in ["io", "env", "math"] {
@@ -156,6 +175,10 @@ pub fn link(file: &SourceFile, module: &mut Module) -> SourceFile {
         for mut item in m.items {
             // Only the prelude functions the program calls join it.
             if name == "prelude" && matches!(&item.kind, ItemKind::Fn(f) if !used.contains(&f.name.name.as_str())) {
+                continue;
+            }
+            // The tests of a library module run only in the program `test_program` makes for it.
+            if matches!(item.kind, ItemKind::Test(_)) && tested != Some(name) {
                 continue;
             }
             if name != "core" && name != "prelude" {
