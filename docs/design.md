@@ -303,7 +303,7 @@ A function's signature states everything it can do. Effects double as capabiliti
 - A function without effects is pure.
 - Public functions declare their effects; private ones may have them inferred.
 - Effect polymorphism: `fn map[T, U, e](xs: List[T], f: |T| -> U !e) -> List[U] !e`. One `map` serves pure, I/O and async callers.
-- The effects of a closure are charged to the function that writes it; calling a function-typed parameter performs the effects of its type.
+- The effects of a closure are charged to the function that writes it; calling a function-typed parameter performs the effects of its type, and so does passing it on to a callee that calls it (a parameter whose function type names an effect parameter the callee declares): `fn g[e](f: || -> () !e) !e { apply(f) }` needs its `!e`.
 - A failing `assert` panics, so `assert` performs `!panic`.
 - Private functions without an effect list have their effects inferred, transitively and through recursion. Writing a list turns inference off and makes the list binding.
 - A declared effect that is never performed is a warning: signatures stay exact.

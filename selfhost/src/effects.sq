@@ -40,6 +40,7 @@ struct Walker{
 uses:Map[Int,resolver.Def]
 cx:tyctx.Cx
 etypes:Map[Int,types.Ty]
+targets:Map[Int,typeck.MTarget]
 // Private functions without declared effects.
 inferred:Map[Str,Bool]
 body:Body
@@ -49,7 +50,7 @@ handled:List[Str]
 found:List[diag.Diag]
 }
 fn new_walker(ck:typeck.Ck,inferred:Map[Str,Bool])->Walker{
-Walker{uses:ck.uses,cx:ck.cx,etypes:ck.expr_types,inferred:inferred,body:Body{sites:[],calls:[]},unsafe_depth:0,handled:[],found:[]}
+Walker{uses:ck.uses,cx:ck.cx,etypes:ck.expr_types,targets:ck.method_targets,inferred:inferred,body:Body{sites:[],calls:[]},unsafe_depth:0,handled:[],found:[]}
 }
 impl Walker{
 fn err(mut self,code:Str,span:ast.Span,msg:Str){
@@ -164,7 +165,7 @@ self.expr(x)
 fn expr(mut self,e:ast.Expr){
 match e.kind{
 Call{callee,args}=>{
-self.call(e,callee)
+self.call(e,callee,args)
 // The callee itself is not a value reference; only walk its sub-expressions.
 match callee.kind{
 Ident(_)=>{}
@@ -318,7 +319,7 @@ none=>{}
 _=>{}
 }
 }
-fn call(mut self,e:ast.Expr,callee:ast.Expr){
+fn call(mut self,e:ast.Expr,callee:ast.Expr,args:List[ast.Arg]){
 var named:Opt[(Str,ast.Expr)]=none
 match callee.kind{
 Ident(n)=>named=some((n,callee))
@@ -342,6 +343,10 @@ self.perform("ffi",e.span)
 self.perform("unsafe",e.span)
 }else{
 self.fn_item(name,e.span)
+match self.cx.fns.get(name){
+some(sig)=>self.pass_on(sig,args)
+none=>{}
+}
 }
 return
 }
@@ -371,6 +376,10 @@ some(Item(i))=>{
 match self.cx.items[i].kind{
 Fn(f)=>{
 self.fn_item(f.name.name,e.span)
+match self.cx.fns.get(f.name.name){
+some(sig)=>self.pass_on(sig,args)
+none=>{}
+}
 return
 }
 _=>{}
@@ -396,7 +405,65 @@ self.perform(eff,e.span)
 }
 _=>{}
 }
+match self.targets.get(typeck.key(callee.span.lo,callee.span.hi)){
+some(t)=>{
+var sig:Opt[tyctx.FnSig]=none
+match t.origin{
+OImpl(i)=>{
+for m in self.cx.impls[i].methods{
+if sig.is_none()and m.name==t.name{
+sig=some(m)
+}
+}
+}
+OTrait(tr)=>{
+match self.cx.traits.get(tr){
+some(d)=>{
+for m in d.methods{
+if sig.is_none()and m.sig.name==t.name{
+sig=some(m.sig)
+}
+}
+}
+none=>{}
+}
+}
+}
+match sig{
+some(s)=>self.pass_on(s,args)
+none=>{}
+}
+}
+none=>{}
+}
 self.module_effect(callee,e.span)
+}
+// A function value passed on to a callee that calls it (a parameter whose function type names an effect
+// parameter the callee performs): the call performs the effects of the value's type there. Closures written
+// at the call are charged where they are written.
+fn pass_on(mut self,sig:tyctx.FnSig,args:List[ast.Arg]){
+let n=if sig.params.len()<args.len(){sig.params.len()}else{args.len()}
+for i in 0..n{
+let a=args[i]
+let named=match sig.params[i].ty{
+TFn(_,_,effects)=>effects.any(|x|sig.effect_params.contains(x)and sig.effects.contains(x))
+_=>false
+}
+let closure=match a.expr.kind{
+Closure{..}=>true
+_=>false
+}
+if named and not closure{
+match self.etypes.get(typeck.key(a.expr.span.lo,a.expr.span.hi)){
+some(TFn(_,_,effects))=>{
+for eff in effects{
+self.perform(eff,a.expr.span)
+}
+}
+_=>{}
+}
+}
+}
 }
 }
 // One function body to check.

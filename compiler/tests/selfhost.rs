@@ -515,6 +515,8 @@ fn effect_checking_in_siqod_matches_the_checker_in_rust() {
         "fn bad() -> Int {\n    todo()\n}\nconst C = bad()\n".to_string(),
         format!("{a}pub fn f() !panic {{\n    with net = 1 {{\n        a()\n    }}\n}}\n"),
         "pub fn f() !net {\n}\n".to_string(),
+        "fn apply[e](f: || -> () !e) !e {\n    f()\n}\npub fn g[e](f: || -> () !e) {\n    apply(f)\n}\npub fn h(f: || -> () !net) {\n    apply(f)\n}\n".to_string(),
+        "struct B {\n    v: Int\n}\nimpl B {\n    fn each[e](self, f: |Int| -> () !e) !e {\n        f(self.v)\n    }\n}\npub fn g[e](b: B, f: |Int| -> () !e) {\n    b.each(f)\n}\npub fn h[e](xs: List[Int], f: |Int| -> Int !e) -> List[Int] {\n    xs.map(f)\n}\n".to_string(),
     ];
     for (k, s) in snippets.iter().enumerate() {
         assert!(same_findings(&exe, "effects", |c| siqod::effects::dump(c), s, &input, &format!("snippet {k}")));

@@ -19,7 +19,7 @@ use crate::ast::*;
 use crate::diag::Diag;
 use crate::resolve::{Def, Resolution};
 use crate::source::Span;
-use crate::tyctx::TyCtx;
+use crate::tyctx::{FnSig, TyCtx};
 use crate::typeck::TypeckResult;
 use crate::types::Ty;
 
@@ -150,7 +150,7 @@ impl<'a> Walker<'a> {
     fn expr(&mut self, e: &Expr) {
         match &e.kind {
             ExprKind::Call { callee, args } => {
-                self.call(e, callee);
+                self.call(e, callee, args);
                 // The callee itself is not a value reference; only walk its sub-expressions.
                 match &callee.kind {
                     ExprKind::Ident(_) => {}
@@ -246,7 +246,8 @@ impl<'a> Walker<'a> {
         }
     }
 
-    fn call(&mut self, e: &Expr, callee: &Expr) {
+    fn call(&mut self, e: &Expr, callee: &Expr, args: &[Arg]) {
+        let cx = self.cx;
         let named = match &callee.kind {
             ExprKind::Ident(n) => Some((n.as_str(), callee)),
             ExprKind::Index { base, .. } => match &base.kind {
@@ -265,6 +266,9 @@ impl<'a> Walker<'a> {
                 }
                 Some(Def::Item(_)) => {
                     self.fn_item(name, e.span);
+                    if let Some(sig) = cx.fns.get(name) {
+                        self.pass_on(sig, args);
+                    }
                     return;
                 }
                 Some(Def::Builtin) => {
@@ -290,6 +294,9 @@ impl<'a> Walker<'a> {
         {
             let n = f.name.name.clone();
             self.fn_item(&n, e.span);
+            if let Some(sig) = cx.fns.get(&n) {
+                self.pass_on(sig, args);
+            }
             return;
         }
         // Methods and function values: the effects of the callee's type.
@@ -300,7 +307,36 @@ impl<'a> Walker<'a> {
                 self.perform(&eff, e.span);
             }
         }
+        if let Some(t) = self.tr.method_targets.get(&(callee.span.lo, callee.span.hi)) {
+            let sig = match &t.origin {
+                crate::typeck::MethodOrigin::Impl(i) => cx.impls[*i].methods.iter().find(|m| m.name == t.name),
+                crate::typeck::MethodOrigin::Trait(tr) => cx.traits.get(tr).and_then(|d| d.method(&t.name)).map(|m| &m.sig),
+            };
+            if let Some(sig) = sig {
+                self.pass_on(sig, args);
+            }
+        }
         self.module_effect(callee, e.span);
+    }
+
+    /// A function value passed on to a callee that calls it (a parameter whose function type
+    /// names an effect parameter the callee performs): the call performs the effects of the
+    /// value's type there. Closures written at the call are charged where they are written.
+    fn pass_on(&mut self, sig: &FnSig, args: &[Arg]) {
+        let cx = self.cx;
+        for (p, a) in sig.params.iter().zip(args) {
+            let Ty::Fn { effects, .. } = cx.get(p.ty) else { continue };
+            if !effects.iter().any(|x| sig.effect_params.contains(x) && sig.effects.contains(x)) || matches!(a.expr.kind, ExprKind::Closure { .. }) {
+                continue;
+            }
+            if let Some(&t) = self.tr.expr_types.get(&(a.expr.span.lo, a.expr.span.hi))
+                && let Ty::Fn { effects, .. } = cx.get(t)
+            {
+                for eff in effects {
+                    self.perform(eff, a.expr.span);
+                }
+            }
+        }
     }
 }
 
@@ -512,6 +548,16 @@ mod tests {
     fn effect_polymorphism() {
         assert!(codes("fn apply[e](f: || -> () !e) !e {\n    f()\n}\npub fn g() !panic {\n    apply(|| todo())\n}\n").is_empty());
         assert_eq!(codes("pub fn call(f: || -> () !net) {\n    f()\n}\n"), vec!["E0440"]);
+        // A function value passed on to a callee that calls it performs its effects.
+        let apply = "fn apply[e](f: || -> () !e) !e {\n    f()\n}\n";
+        assert_eq!(codes(&format!("{apply}pub fn g[e](f: || -> () !e) {{\n    apply(f)\n}}\n")), vec!["E0440"]);
+        assert!(codes(&format!("{apply}pub fn g[e](f: || -> () !e) !e {{\n    apply(f)\n}}\n")).is_empty());
+        assert_eq!(codes(&format!("{apply}pub fn g(f: || -> () !net) {{\n    apply(f)\n}}\n")), vec!["E0440"]);
+        let each = "struct B {\n    v: Int\n}\nimpl B {\n    fn each[e](self, f: |Int| -> () !e) !e {\n        f(self.v)\n    }\n}\n";
+        assert_eq!(codes(&format!("{each}pub fn g[e](b: B, f: |Int| -> () !e) {{\n    b.each(f)\n}}\n")), vec!["E0440"]);
+        assert!(codes(&format!("{each}pub fn g[e](b: B, f: |Int| -> () !e) !e {{\n    b.each(f)\n}}\n")).is_empty());
+        // A callee that only keeps the value does not perform its effects.
+        assert!(codes("pub fn keep[T](x: T) -> List[T] {\n    [x]\n}\npub fn g(f: || -> () !net) -> List[|| -> () !net] {\n    keep(f)\n}\n").is_empty());
     }
 
     #[test]
