@@ -35,7 +35,7 @@ use std::collections::HashMap;
 
 use crate::sir::{BinOp, BlockId, Const, Func, FuncId, Inst, Program, SrcFile, Term, UnOp, Value, ValueDef};
 use crate::tyctx::TyCtx;
-use crate::types::{IntTy, Ty, TyId};
+use crate::types::{AdtId, IntTy, Ty, TyId};
 use crate::x64::{Alu, Asm, Cond, Label, Mem, Reg, Shift, Size, Sse, Unary, Xmm};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -427,6 +427,8 @@ fn check_supported(f: &Func, cx: &TyCtx, runtime: bool, closure_target: bool) ->
                 | Inst::Variant(..)
                 | Inst::Tag(_)
                 | Inst::VariantField(..)
+                | Inst::TakeVariantField(..)
+                | Inst::Reuse(..)
                 | Inst::Closure(..)
                 | Inst::CallIndirect(..)
                 | Inst::Dup(_)
@@ -1991,6 +1993,7 @@ fn inst_kind(i: &Inst, f: &Func, cx: &TyCtx) -> Kind {
         Inst::Call(..) | Inst::CallIndirect(..) | Inst::CallExtern(..) | Inst::Drop(_) => Kind::CallArgs,
         Inst::Struct(..) | Inst::Tuple(_) | Inst::Closure(..) | Inst::SetField(..) | Inst::PutField(..) => Kind::CallInside,
         Inst::Variant(_, _, xs) if !xs.is_empty() => Kind::CallInside,
+        Inst::Reuse(..) => Kind::CallInside,
         Inst::Builtin(n, args) => match n.as_str() {
             "list" | "List.with_capacity" => Kind::CallInside,
             n if n.ends_with(".to") => Kind::Pure,
@@ -2090,6 +2093,15 @@ fn field_types(cx: &mut TyCtx, t: TyId) -> Vec<TyId> {
             }
         }
         _ => vec![],
+    }
+}
+
+/// The most fields a variant of `adt` has, when it is the frame of a function that waits (`coro`).
+fn frame_fields(cx: &TyCtx, adt: AdtId) -> Option<usize> {
+    let def = cx.adt(adt);
+    match &def.kind {
+        crate::types::AdtKind::Enum(vs) if def.name.ends_with("$frame") => vs.iter().map(|v| v.fields.len()).max(),
+        _ => None,
     }
 }
 
@@ -2662,6 +2674,23 @@ impl<'a> FnGen<'a> {
         self.a.store_imm(Size::B64, Mem::base(Reg::RAX, 0), 1);
     }
 
+    /// rax = variant `tag` of enum type `t` with fields `xs`. A frame (`coro`) takes the size of its
+    /// largest variant, so that `Reuse` can build any variant in it.
+    fn variant(&mut self, t: TyId, adt: AdtId, tag: u32, xs: &[Value]) {
+        if !self.is_heap(t) {
+            self.a.mov_ri(Reg::RAX, tag as i64);
+        } else if xs.is_empty() {
+            let l = self.heap.unit_variant(self.a, tag);
+            self.a.lea(Reg::RAX, Mem::Label(l));
+        } else {
+            self.alloc_obj(16 + 8 * frame_fields(self.cx, adt).unwrap_or(xs.len()) as i32);
+            self.a.store_imm(Size::B64, Mem::base(Reg::RAX, 8), tag as i32);
+            for (k, x) in xs.iter().enumerate() {
+                self.store_field(16 + 8 * k as i32, *x);
+            }
+        }
+    }
+
     /// `[rax + off] = x`. Clobbers rcx.
     fn store_field(&mut self, off: i32, x: Value) {
         self.load(Reg::RCX, x);
@@ -2890,19 +2919,31 @@ impl<'a> FnGen<'a> {
                 }
                 self.store(v, Reg::RAX);
             }
-            Inst::Variant(_, tag, xs) => {
-                if !self.is_heap(t) {
-                    self.a.mov_ri(Reg::RAX, tag as i64);
-                } else if xs.is_empty() {
-                    let l = self.heap.unit_variant(self.a, tag);
-                    self.a.lea(Reg::RAX, Mem::Label(l));
-                } else {
-                    self.alloc_obj(16 + 8 * xs.len() as i32);
-                    self.a.store_imm(Size::B64, Mem::base(Reg::RAX, 8), tag as i32);
-                    for (k, x) in xs.iter().enumerate() {
-                        self.store_field(16 + 8 * k as i32, *x);
-                    }
+            Inst::Variant(adt, tag, xs) => {
+                self.variant(t, adt, tag, &xs);
+                self.store(v, Reg::RAX);
+            }
+            Inst::Reuse(old, adt, tag, xs) => {
+                // Unique: the fields were taken, so the memory takes the new variant as it is.
+                let (fresh, done) = (self.a.new_label(), self.a.new_label());
+                self.load(Reg::RCX, old);
+                self.a.alu_mi(Alu::Cmp, Size::B64, Mem::base(Reg::RCX, 0), 1);
+                self.a.jcc(Cond::Ne, fresh);
+                self.a.mov_rr(Size::B64, Reg::RAX, Reg::RCX);
+                self.a.store_imm(Size::B64, Mem::base(Reg::RAX, 8), tag as i32);
+                for (k, x) in xs.iter().enumerate() {
+                    self.store_field(16 + 8 * k as i32, *x);
                 }
+                self.a.jmp(done);
+                // Shared (or static): one reference less, and a new frame.
+                self.a.bind(fresh);
+                let immortal = self.a.new_label();
+                self.a.alu_mi(Alu::Cmp, Size::B64, Mem::base(Reg::RCX, 0), 0);
+                self.a.jcc(Cond::L, immortal);
+                self.a.alu_mi(Alu::Sub, Size::B64, Mem::base(Reg::RCX, 0), 1);
+                self.a.bind(immortal);
+                self.variant(t, adt, tag, &xs);
+                self.a.bind(done);
                 self.store(v, Reg::RAX);
             }
             Inst::Tag(x) => {
@@ -2916,6 +2957,7 @@ impl<'a> FnGen<'a> {
             }
             Inst::Field(x, i) | Inst::TupleGet(x, i) => self.load_field(v, x, 8 + 8 * i as i32),
             Inst::VariantField(x, _, i) => self.load_field(v, x, 16 + 8 * i as i32),
+            Inst::TakeVariantField(x, _, i) => self.take_field(v, x, 16 + 8 * i as i32),
             Inst::SetField(x, i, y) => self.set_field(v, x, i, y, false),
             Inst::PutField(x, i, y) => self.set_field(v, x, i, y, true),
             Inst::TakeField(x, i) => self.take_field(v, x, 8 + 8 * i as i32),

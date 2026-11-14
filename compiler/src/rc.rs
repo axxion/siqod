@@ -231,6 +231,10 @@ fn operand_modes(inst: &Inst, borrowed: &[Vec<bool>]) -> (Vec<Value>, Vec<Value>
     let (mut c, mut b) = (vec![], vec![]);
     match inst {
         Inst::Struct(_, xs) | Inst::Tuple(xs) | Inst::Variant(_, _, xs) | Inst::Closure(_, xs) => c.extend(xs),
+        Inst::Reuse(old, _, _, xs) => {
+            c.push(*old);
+            c.extend(xs);
+        }
         Inst::SetField(v, _, x) | Inst::PutField(v, _, x) => c.extend([*v, *x]),
         Inst::Call(fid, args) => {
             let modes = &borrowed[fid.0 as usize];

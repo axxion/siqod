@@ -479,6 +479,8 @@ fn remap_inst(inst: &Inst, r: &dyn Fn(Value) -> Value) -> Inst {
         Inst::Variant(a, i, xs) => Inst::Variant(*a, *i, l(xs)),
         Inst::Tag(a) => Inst::Tag(r(*a)),
         Inst::VariantField(a, i, j) => Inst::VariantField(r(*a), *i, *j),
+        Inst::TakeVariantField(a, i, j) => Inst::TakeVariantField(r(*a), *i, *j),
+        Inst::Reuse(o, a, i, xs) => Inst::Reuse(r(*o), *a, *i, l(xs)),
         Inst::Closure(f, xs) => Inst::Closure(*f, l(xs)),
         Inst::Dup(a) => Inst::Dup(r(*a)),
         Inst::Drop(a) => Inst::Drop(r(*a)),

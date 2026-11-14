@@ -333,6 +333,8 @@ IPutField(_,_,_)=>"putfield"
 IVariant(_,_,_)=>"variant"
 ITag(_)=>"tag"
 IVariantField(_,_,_)=>"variantfield"
+ITakeVariantField(_,_,_)=>"takevariantfield"
+IReuse(_,_,_,_)=>"reuse"
 IClosure(_,_)=>"closure"
 IAsm(_)=>"asm"
 IDup(_)=>"dup"
@@ -448,6 +450,25 @@ return 0
 }
 1
 }
+// The most fields a variant of `adt` has, when it is the frame of a function that waits (`coro`).
+fn frame_fields(cx:tyctx.Cx,adt:Int)->Opt[Int]{
+let def=cx.adts[adt]
+if not def.name.ends_with("$frame"){
+return none
+}
+match def.kind{
+EnumKind(vs)=>{
+var most=0
+for vd in vs{
+if vd.fields.len()>most{
+most=vd.fields.len()
+}
+}
+some(most)
+}
+_=>none
+}
+}
 // Does the instruction call (so that values living across it need callee-saved registers)?
 fn inst_is_call(cx:tyctx.Cx,f:sir.Func,i:sir.Inst)->Bool{
 match i{
@@ -461,6 +482,7 @@ IClosure(_,_)=>true
 ISetField(_,_,_)=>true
 IPutField(_,_,_)=>true
 IVariant(_,_,xs)=>not xs.is_empty()
+IReuse(_,_,_,_)=>true
 IBuiltin(n,args)=>builtin_kind(cx,f,n,args)!=0
 _=>false
 }
@@ -474,6 +496,7 @@ IClosure(_,_)=>true
 ISetField(_,_,_)=>true
 IPutField(_,_,_)=>true
 IVariant(_,_,xs)=>not xs.is_empty()
+IReuse(_,_,_,_)=>true
 IBuiltin(n,args)=>builtin_kind(cx,f,n,args)==2
 _=>false
 }
@@ -2571,24 +2594,57 @@ runtime.emit_dup(mut self.a,RAX)
 }
 self.store(v,RAX)
 }
-fn heap_inst(mut self,v:Int,i:sir.Inst){
-let t=self.f.ty(v)
-match i{
-IStruct(_,xs)=>self.build_object(v,xs)
-ITuple(xs)=>self.build_object(v,xs)
-IVariant(_,tag,xs)=>{
+// rax = variant `tag` of enum type `t` with fields `xs`. A frame (`coro`) takes the size of its largest
+// variant, so that `IReuse` can build any variant in it.
+fn variant(mut self,t:types.Ty,adt:Int,tag:Int,xs:List[Int]){
 if not self.is_heap(t){
 self.a.mov_ri(RAX,tag)
 }else if xs.is_empty(){
 let l=self.unit_variant(tag)
 self.a.lea(RAX,x64.Mem.MLabel(l))
 }else{
-self.alloc_obj(16+8*xs.len())
+let n=match frame_fields(self.cx,adt){
+some(m)=>m
+none=>xs.len()
+}
+self.alloc_obj(16+8*n)
 self.a.store_imm(B64,x64.mem_base(RAX,8),tag)
 for k in 0..xs.len(){
 self.store_field(16+8*k,xs[k])
 }
 }
+}
+fn heap_inst(mut self,v:Int,i:sir.Inst){
+let t=self.f.ty(v)
+match i{
+IStruct(_,xs)=>self.build_object(v,xs)
+ITuple(xs)=>self.build_object(v,xs)
+IVariant(adt,tag,xs)=>{
+self.variant(t,adt,tag,xs)
+self.store(v,RAX)
+}
+IReuse(old,adt,tag,xs)=>{
+// Unique: the fields were taken, so the memory takes the new variant as it is.
+let fresh=self.a.new_label()
+let done=self.a.new_label()
+self.load(RCX,old)
+self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(RCX,0),1)
+self.a.jcc(x64.CC_NE,fresh)
+self.a.mov_rr(B64,RAX,RCX)
+self.a.store_imm(B64,x64.mem_base(RAX,8),tag)
+for k in 0..xs.len(){
+self.store_field(16+8*k,xs[k])
+}
+self.a.jmp(done)
+// Shared (or static): one reference less, and a new frame.
+self.a.bind(fresh)
+let immortal=self.a.new_label()
+self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(RCX,0),0)
+self.a.jcc(x64.CC_L,immortal)
+self.a.alu_mi(x64.ALU_SUB,B64,x64.mem_base(RCX,0),1)
+self.a.bind(immortal)
+self.variant(t,adt,tag,xs)
+self.a.bind(done)
 self.store(v,RAX)
 }
 ITag(x)=>{
@@ -2603,6 +2659,7 @@ self.store(v,RAX)
 IField(x,k)=>self.load_field(v,x,8+8*k)
 ITupleGet(x,k)=>self.load_field(v,x,8+8*k)
 IVariantField(x,_,k)=>self.load_field(v,x,16+8*k)
+ITakeVariantField(x,_,k)=>self.take_field(v,x,16+8*k)
 ISetField(x,k,y)=>self.set_field(v,x,k,y,false)
 IPutField(x,k,y)=>self.set_field(v,x,k,y,true)
 ITakeField(x,k)=>self.take_field(v,x,8+8*k)

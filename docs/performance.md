@@ -206,7 +206,7 @@ The Rust column of `scaled/fib.rs` is 0.21 s, so the plain `fib` row no longer s
 | 100 000 waiting tasks: peak working set / commit | | 60.5 MB / 62.2 MB |
 | memory per task | about 6 KB touched, 1 MB committed | about 0.6 KB |
 
-A switch costs four times the fiber switch: every suspension rebuilds the frame of each level of the waiting task (a new enum variant, and for a closure level a closure and a `Next`), and the scheduler's state goes in and out of its word around each operation (4.1e). Waking is no longer a scan of every task, so the cost per hop does not grow with the number of tasks; a task costs its frames and its entries in the scheduler's lists instead of a stack.
+A switch costs four times the fiber switch: every suspension rebuilds the frame of each level of the waiting task (a new enum variant, and for a closure level a closure and a `Next`), and the scheduler's state goes in and out of its word around each operation (4.1e, below). Waking is no longer a scan of every task, so the cost per hop does not grow with the number of tasks; a task costs its frames and its entries in the scheduler's lists instead of a stack.
 
 Interpreters (`siq run`, `selfhost run`; the same programs, smaller): before, every task was a thread holding a baton (Rust) or a native task (Siqod) and every switch woke every thread.
 
@@ -232,3 +232,14 @@ The interpreters now run the scheduler as SIR, so a switch interprets a few hund
 | Windows, 16 clients x 100 | 1 792-2 215 | 1 725-2 122 |
 
 On Windows the loopback connection itself takes most of the 0.5 ms of a request, so the scheduler changes nothing measurable there; a non-blocking connection waited for with `WSAPoll` cost about 0.3 ms more per connection (1 310 requests a second), so `connect` still waits on Windows.
+
+### 4.1e: task switches
+
+`bench/tasks/ring.sq` on the M1, the binary before 4.1e and after interleaved in one run (the machine was shared, so ranges over five runs):
+
+| measure | before | frames in place | and `Again` |
+|---|---|---|---|
+| ping-pong, per switch | 175-187 ns | 121-133 ns | 106-114 ns |
+| ring of 1 000 tasks, per hop | 152-173 ns | 117-133 ns | 100-117 ns |
+
+Where the time went, from smaller programs on Windows: a send and a receive in one task (no switch) took 132 ns and take 88 ns once the scheduler's helpers stopped returning tuples (`mut` parameters); two levels of functions that may wait but do not, 43 ns, then 21 ns; taking the scheduler's state out of its word and back, 2 ns. Each level of a waiting task cost a start frame, a frame per suspension and a result frame, and each closure level a closure and a `Next` per step; now one frame per call, rewritten in place, and nothing per step while the frame stays in its word.

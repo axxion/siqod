@@ -549,9 +549,8 @@ f.blocks.push(sir.Blk{params:blk.params,insts:blk.insts,term:term})
 let start=f.new_block()
 var ps:List[Int]=[]
 for j in 0..old.params.len(){
-ps.push(push_at(mut f,start,sir.Inst.IVariantField(fr,1,j),old.params[j],0))
+ps.push(push_at(mut f,start,sir.Inst.ITakeVariantField(fr,1,j),old.params[j],0))
 }
-let _d0=push_at(mut f,start,sir.Inst.IDrop(fr),ty.unit,0)
 f.blocks[start].term=some(sir.Term.TJump(1,ps))
 var cases:List[Int]=[]
 for _p in points{
@@ -591,7 +590,7 @@ let live_tys=p.live.map(|v|f.values[v].ty)
 let case=cases[k]
 var reloaded:List[Int]=[]
 for j in 0..live_tys.len(){
-reloaded.push(push_at(mut f,case,sir.Inst.IVariantField(fr,state,j),live_tys[j],0))
+reloaded.push(push_at(mut f,case,sir.Inst.ITakeVariantField(fr,state,j),live_tys[j],0))
 }
 let point=f.values[p.value].def
 let result=f.values[p.value].ty
@@ -599,7 +598,6 @@ var cont=0
 if p.kind==WAIT{
 let suspended=push_at(mut f,cb,sir.Inst.IVariant(adt,state,p.live),frame,at)
 f.blocks[cb].term=some(sir.Term.TReturn(suspended))
-let _d1=push_at(mut f,case,sir.Inst.IDrop(fr),ty.unit,0)
 cont=f.new_block()
 for j in 0..live_tys.len(){
 let d=f.add_param(cont,live_tys[j])
@@ -633,8 +631,7 @@ let resumed=f.new_block()
 var jump_args=p.live
 jump_args.push(child)
 f.blocks[cb].term=some(sir.Term.TJump(resumed,jump_args))
-let child_reloaded=push_at(mut f,case,sir.Inst.IVariantField(fr,state,p.live.len()),child_ty,0)
-let _d2=push_at(mut f,case,sir.Inst.IDrop(fr),ty.unit,0)
+let child_reloaded=push_at(mut f,case,sir.Inst.ITakeVariantField(fr,state,p.live.len()),child_ty,0)
 reloaded.push(child_reloaded)
 f.blocks[case].term=some(sir.Term.TJump(resumed,reloaded))
 var held:List[Int]=[]
@@ -653,13 +650,25 @@ if p.kind==CALL{
 stepped=push_at(mut f,resumed,sir.Inst.ICall(p.callee,[c]),child_ty,at)
 more=stepped
 }else{
+// The closure goes on (`Again`) or gives the one that does (`More`).
 stepped=push_at(mut f,resumed,sir.Inst.ICallIndirect(c,[]),next_of(ty,result),at)
-let _d3=push_at(mut f,resumed,sir.Inst.IDrop(c),ty.unit,at)
+let _d3=push_at(mut f,pending,sir.Inst.IDrop(c),ty.unit,at)
 more=push_at(mut f,pending,sir.Inst.IVariantField(stepped,1,0),child_ty,at)
 let _d4=push_at(mut f,pending,sir.Inst.IDrop(stepped),ty.unit,at)
+let _d6=push_at(mut f,cont,sir.Inst.IDrop(c),ty.unit,at)
 }
 let t=push_at(mut f,resumed,sir.Inst.ITag(stepped),int_ty(),at)
-f.blocks[resumed].term=some(sir.Term.TSwitch(t,[(0,cont)],pending))
+var arms=[(0,cont)]
+if p.kind==INDIRECT{
+let again=f.new_block()
+arms.push((2,again))
+let _d7=push_at(mut f,again,sir.Inst.IDrop(stepped),ty.unit,at)
+var same=held
+same.push(c)
+let suspended2=push_at(mut f,again,sir.Inst.IVariant(adt,state,same),frame,at)
+f.blocks[again].term=some(sir.Term.TReturn(suspended2))
+}
+f.blocks[resumed].term=some(sir.Term.TSwitch(t,arms,pending))
 held.push(more)
 let suspended=push_at(mut f,pending,sir.Inst.IVariant(adt,state,held),frame,at)
 f.blocks[pending].term=some(sir.Term.TReturn(suspended))
@@ -683,6 +692,22 @@ vars.push(v)
 for v in vars.sorted().unique(){
 let extra=defs.filter(|d|d.0==v).map(|d|(d.1,d.2))
 repair(mut f,v,extra)
+}
+// Every frame returned (the next state, or the result) is built where the given one was.
+for b in 0..f.blocks.len(){
+match f.blocks[b].term{
+some(TReturn(r))=>{
+match f.values[r].def{
+DInst(IVariant(a,k,xs))=>{
+if a==adt{
+f.values[r].def=sir.ValueDef.DInst(sir.Inst.IReuse(fr,a,k,xs))
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
 }
 f
 }
@@ -763,6 +788,7 @@ ITupleGet(a,k)=>sir.Inst.ITupleGet(swap(a,from,to),k)
 IField(a,k)=>sir.Inst.IField(swap(a,from,to),k)
 ITag(a)=>sir.Inst.ITag(swap(a,from,to))
 IVariantField(a,x,y)=>sir.Inst.IVariantField(swap(a,from,to),x,y)
+ITakeVariantField(a,x,y)=>sir.Inst.ITakeVariantField(swap(a,from,to),x,y)
 ITakeField(a,k)=>sir.Inst.ITakeField(swap(a,from,to),k)
 ICall(g,xs)=>sir.Inst.ICall(g,swap_all(xs,from,to))
 ICallExtern(n,xs)=>sir.Inst.ICallExtern(n,swap_all(xs,from,to))
@@ -772,6 +798,7 @@ IStruct(id,xs)=>sir.Inst.IStruct(id,swap_all(xs,from,to))
 IVariant(id,k,xs)=>sir.Inst.IVariant(id,k,swap_all(xs,from,to))
 IClosure(g,xs)=>sir.Inst.IClosure(g,swap_all(xs,from,to))
 ICallIndirect(c,xs)=>sir.Inst.ICallIndirect(swap(c,from,to),swap_all(xs,from,to))
+IReuse(o,id,k,xs)=>sir.Inst.IReuse(swap(o,from,to),id,k,swap_all(xs,from,to))
 _=>i
 }
 }
@@ -1005,9 +1032,16 @@ let _d=push_at(mut f,done,sir.Inst.IDrop(fr2),ty.unit,0)
 let n1=push_at(mut f,done,sir.Inst.IVariant(ty.next,0,[v]),nx,0)
 f.blocks[done].term=some(sir.Term.TReturn(n1))
 let w2=push_at(mut f,more,sir.Inst.IBuiltin("task.sys_box",[fr2]),int_ty(),0)
-let rest=push_at(mut f,more,sir.Inst.IClosure(me,[w2]),e_ty,0)
-let n2=push_at(mut f,more,sir.Inst.IVariant(ty.next,1,[rest]),nx,0)
-f.blocks[more].term=some(sir.Term.TReturn(n2))
+// A frame built where the last one was keeps its word: the closure over `w` goes on.
+let same=push_at(mut f,more,sir.Inst.IBin(sir.SBin.Eq,w2,w),types.Ty.TBool,0)
+let again=f.new_block()
+let moved=f.new_block()
+f.blocks[more].term=some(sir.Term.TBranch(same,again,[],moved,[]))
+let n3=push_at(mut f,again,sir.Inst.IVariant(ty.next,2,[]),nx,0)
+f.blocks[again].term=some(sir.Term.TReturn(n3))
+let rest=push_at(mut f,moved,sir.Inst.IClosure(me,[w2]),e_ty,0)
+let n2=push_at(mut f,moved,sir.Inst.IVariant(ty.next,1,[rest]),nx,0)
+f.blocks[moved].term=some(sir.Term.TReturn(n2))
 f
 }
 // `g$lazy(params) -> task.Next[T]`: runs `g`, which does not suspend, as one step.

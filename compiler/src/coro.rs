@@ -16,14 +16,17 @@
 //! that never finishes is released like any value.
 //!
 //! **Resume.** `f` itself becomes `f(own frame) -> frame`: a `switch` on the variant, which
-//! reloads the values of the state and continues; at a suspension point it builds the frame of
-//! the state and returns it. A call of a suspending `g` builds `g`'s start frame and resumes it
+//! takes the values of the state out of the frame and continues; at a suspension point, and at
+//! the end, it builds the next frame in the memory of the one it was given (`Reuse`: frames are
+//! allocated at the size of their largest variant), so a function allocates its frame once per
+//! call, when its caller starts it. A call of a suspending `g` builds `g`'s start frame and resumes it
 //! until it is done (variant 0), storing it in `f`'s frame meanwhile. Values defined before a
 //! point and used after it get a second definition where they are reloaded; uses are rewired to
 //! the reaching definition (block parameters where definitions meet).
 //!
 //! **Closures.** A closure of a frame shape is built on `g$start`, which returns the frame as a
-//! closure `|| -> task.Next[T]`: calling it runs a step and gives `Done(result)` or `More(rest)`.
+//! closure `|| -> task.Next[T]`: calling it runs a step and gives `Done(result)`, `More(rest)`, or
+//! `Again` when the closure itself goes on (its frame stayed in the same word).
 //! A suspending `g` steps through `g$step` over its boxed frame; any other through `g$lazy`, which
 //! runs it whole. `task.sys_frame(f)` (a task's body) is such a frame. A `main` (or test) that
 //! suspends becomes `main$run`, which hands its frame to `task.sys_run_main`.
@@ -467,9 +470,8 @@ fn resume(old: Func, origs: &[(Vec<TyId>, Vec<bool>)], cx: &mut TyCtx, ty: &mut 
     let start = new_block(&mut f);
     let mut ps = vec![];
     for (j, &t) in old.params.iter().enumerate() {
-        ps.push(push(&mut f, start, Inst::VariantField(fr, 1, j as u32), t, 0));
+        ps.push(push(&mut f, start, Inst::TakeVariantField(fr, 1, j as u32), t, 0));
     }
-    push(&mut f, start, Inst::Drop(fr), ty.unit, 0);
     f.blocks[start].term = Some(Term::Jump(BlockId(1), ps));
     let cases: Vec<usize> = points.iter().map(|_| new_block(&mut f)).collect();
     let unreachable = new_block(&mut f);
@@ -498,7 +500,7 @@ fn resume(old: Func, origs: &[(Vec<TyId>, Vec<bool>)], cx: &mut TyCtx, ty: &mut 
         let case = cases[k];
         let mut reloaded = vec![];
         for (j, &t) in live_tys.iter().enumerate() {
-            reloaded.push(push(&mut f, case, Inst::VariantField(fr, state, j as u32), t, 0));
+            reloaded.push(push(&mut f, case, Inst::TakeVariantField(fr, state, j as u32), t, 0));
         }
         let point = f.values[p.value.0 as usize].def.clone();
         let result = f.ty(p.value);
@@ -507,7 +509,6 @@ fn resume(old: Func, origs: &[(Vec<TyId>, Vec<bool>)], cx: &mut TyCtx, ty: &mut 
             Kind::Wait => {
                 let suspended = push(&mut f, cb, Inst::Variant(adt, state, p.live.clone()), frame, at);
                 f.blocks[cb].term = Some(Term::Return(suspended));
-                push(&mut f, case, Inst::Drop(fr), ty.unit, 0);
                 cont = new_block(&mut f);
                 for (j, &t) in live_tys.iter().enumerate() {
                     let d = param(&mut f, cont, t);
@@ -539,8 +540,7 @@ fn resume(old: Func, origs: &[(Vec<TyId>, Vec<bool>)], cx: &mut TyCtx, ty: &mut 
                 let mut jump_args = p.live.clone();
                 jump_args.push(child);
                 f.blocks[cb].term = Some(Term::Jump(BlockId(resumed as u32), jump_args));
-                let child_reloaded = push(&mut f, case, Inst::VariantField(fr, state, p.live.len() as u32), child_ty, 0);
-                push(&mut f, case, Inst::Drop(fr), ty.unit, 0);
+                let child_reloaded = push(&mut f, case, Inst::TakeVariantField(fr, state, p.live.len() as u32), child_ty, 0);
                 reloaded.push(child_reloaded);
                 f.blocks[case].term = Some(Term::Jump(BlockId(resumed as u32), reloaded));
                 let mut held = vec![];
@@ -559,16 +559,28 @@ fn resume(old: Func, origs: &[(Vec<TyId>, Vec<bool>)], cx: &mut TyCtx, ty: &mut 
                         (s, s)
                     }
                     _ => {
+                        // The closure goes on (`Again`) or gives the one that does (`More`).
                         let next_ty = ty.next_of(cx, result);
                         let s = push(&mut f, resumed, Inst::CallIndirect(c, vec![]), next_ty, at);
-                        push(&mut f, resumed, Inst::Drop(c), ty.unit, at);
+                        push(&mut f, pending, Inst::Drop(c), ty.unit, at);
                         let rest = push(&mut f, pending, Inst::VariantField(s, 1, 0), child_ty, at);
                         push(&mut f, pending, Inst::Drop(s), ty.unit, at);
+                        push(&mut f, cont, Inst::Drop(c), ty.unit, at);
                         (s, rest)
                     }
                 };
                 let t = push(&mut f, resumed, Inst::Tag(stepped), cx.common.int, at);
-                f.blocks[resumed].term = Some(Term::Switch(t, vec![(0, BlockId(cont as u32))], BlockId(pending as u32)));
+                let mut cases = vec![(0, BlockId(cont as u32))];
+                if matches!(p.kind, Kind::Indirect) {
+                    let again = new_block(&mut f);
+                    cases.push((2, BlockId(again as u32)));
+                    push(&mut f, again, Inst::Drop(stepped), ty.unit, at);
+                    let mut same = held.clone();
+                    same.push(c);
+                    let suspended = push(&mut f, again, Inst::Variant(adt, state, same), frame, at);
+                    f.blocks[again].term = Some(Term::Return(suspended));
+                }
+                f.blocks[resumed].term = Some(Term::Switch(t, cases, BlockId(pending as u32)));
                 held.push(more);
                 let suspended = push(&mut f, pending, Inst::Variant(adt, state, held), frame, at);
                 f.blocks[pending].term = Some(Term::Return(suspended));
@@ -588,6 +600,15 @@ fn resume(old: Func, origs: &[(Vec<TyId>, Vec<bool>)], cx: &mut TyCtx, ty: &mut 
     for v in vars {
         let extra: Vec<(usize, Value)> = defs.iter().filter(|d| d.0 == v).map(|d| (d.1, d.2)).collect();
         repair(&mut f, v, &extra);
+    }
+    // Every frame returned (the next state, or the result) is built where the given one was.
+    for b in 0..f.blocks.len() {
+        if let Some(Term::Return(r)) = f.blocks[b].term
+            && let ValueDef::Inst(Inst::Variant(a, k, xs)) = &f.values[r.0 as usize].def
+            && *a == adt
+        {
+            f.values[r.0 as usize].def = ValueDef::Inst(Inst::Reuse(fr, *a, *k, xs.clone()));
+        }
     }
     f
 }
@@ -776,9 +797,9 @@ fn replace_uses(inst: &mut Inst, from: Value, to: Value) {
             swap(a);
             swap(b);
         }
-        Inst::Dup(a) | Inst::Drop(a) | Inst::Un(_, a) | Inst::TupleGet(a, _) | Inst::Field(a, _) | Inst::Tag(a) | Inst::VariantField(a, _, _) | Inst::TakeField(a, _) => swap(a),
+        Inst::Dup(a) | Inst::Drop(a) | Inst::Un(_, a) | Inst::TupleGet(a, _) | Inst::Field(a, _) | Inst::Tag(a) | Inst::VariantField(a, _, _) | Inst::TakeField(a, _) | Inst::TakeVariantField(a, _, _) => swap(a),
         Inst::Call(_, xs) | Inst::CallExtern(_, xs) | Inst::Builtin(_, xs) | Inst::Tuple(xs) | Inst::Struct(_, xs) | Inst::Variant(_, _, xs) | Inst::Closure(_, xs) => xs.iter_mut().for_each(swap),
-        Inst::CallIndirect(c, xs) => {
+        Inst::CallIndirect(c, xs) | Inst::Reuse(c, _, _, xs) => {
             swap(c);
             xs.iter_mut().for_each(swap);
         }
@@ -872,7 +893,9 @@ fn start_fn(prog: &Program, cx: &mut TyCtx, ty: &mut Types, origs: &[(Vec<TyId>,
     f
 }
 
-/// `g$step(w: Int) -> task.Next[T]`: resumes the boxed frame `w` of `g` once.
+/// `g$step(w: Int) -> task.Next[T]`: resumes the boxed frame `w` of `g` once. A frame built where
+/// the last one was keeps its word, so the closure over `w` goes on (`Again`, nothing allocated);
+/// otherwise a closure over the new word (`More`).
 fn step_fn(prog: &Program, cx: &mut TyCtx, ty: &mut Types, g: usize, me: FuncId) -> Func {
     let frame = ty.frames[g].unwrap();
     let t = done_ty(cx, ty, g);
@@ -890,9 +913,14 @@ fn step_fn(prog: &Program, cx: &mut TyCtx, ty: &mut Types, g: usize, me: FuncId)
     let n = push(&mut f, done, Inst::Variant(ty.next, 0, vec![v]), next, 0);
     f.blocks[done].term = Some(Term::Return(n));
     let w2 = push(&mut f, more, Inst::Builtin("task.sys_box".into(), vec![fr2]), cx.common.int, 0);
-    let rest = push(&mut f, more, Inst::Closure(me, vec![w2]), erased, 0);
-    let n = push(&mut f, more, Inst::Variant(ty.next, 1, vec![rest]), next, 0);
-    f.blocks[more].term = Some(Term::Return(n));
+    let same = push(&mut f, more, Inst::Bin(crate::sir::BinOp::Eq, w2, w), cx.common.bool, 0);
+    let (again, moved) = (new_block(&mut f), new_block(&mut f));
+    f.blocks[more].term = Some(Term::Branch(same, BlockId(again as u32), vec![], BlockId(moved as u32), vec![]));
+    let n = push(&mut f, again, Inst::Variant(ty.next, 2, vec![]), next, 0);
+    f.blocks[again].term = Some(Term::Return(n));
+    let rest = push(&mut f, moved, Inst::Closure(me, vec![w2]), erased, 0);
+    let n = push(&mut f, moved, Inst::Variant(ty.next, 1, vec![rest]), next, 0);
+    f.blocks[moved].term = Some(Term::Return(n));
     f
 }
 

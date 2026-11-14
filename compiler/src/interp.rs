@@ -313,7 +313,7 @@ impl<'p> Interp<'p> {
                 let r = self.inst(f, inst, v, &vals)?;
                 if self.rc.is_some() {
                     self.rc_after(f, inst, v, &r, &vals);
-                } else if let Inst::Drop(x) = inst {
+                } else if let Inst::Drop(x) | Inst::Reuse(x, ..) = inst {
                     // Its last use: letting go of it keeps what it shared unique.
                     vals[x.0 as usize] = Val::Unit;
                 }
@@ -512,12 +512,12 @@ impl<'p> Interp<'p> {
                     other => return trap(format!("field update on {other:?}")),
                 }
             }
-            Inst::Variant(_, i, xs) => Val::Variant(*i, Rc::new(xs.iter().map(get).collect())),
+            Inst::Variant(_, i, xs) | Inst::Reuse(_, _, i, xs) => Val::Variant(*i, Rc::new(xs.iter().map(get).collect())),
             Inst::Tag(v) => match get(v) {
                 Val::Variant(t, _) => Val::Int(t as i128),
                 other => return trap(format!("tag of {other:?}")),
             },
-            Inst::VariantField(v, _, i) => match get(v) {
+            Inst::VariantField(v, _, i) | Inst::TakeVariantField(v, _, i) => match get(v) {
                 Val::Variant(_, xs) => xs[*i as usize].clone(),
                 other => return trap(format!("variant field of {other:?}")),
             },
@@ -557,6 +557,12 @@ impl<'p> Interp<'p> {
             }
             // Constructors take over their operands' references.
             Inst::Struct(..) | Inst::Tuple(..) | Inst::Variant(..) | Inst::Closure(..) => sh.adopt(r, false),
+            // A frame built where the old one was: as if the old one were released (its fields were
+            // taken with new references) and a new one built.
+            Inst::Reuse(old, ..) => {
+                sh.adopt(r, false);
+                sh.release(&get(old));
+            }
             Inst::Builtin(n, _) if n == "list" => sh.adopt(r, false),
             Inst::SetField(v, i, _) | Inst::PutField(v, i, _) => {
                 let old = get(v);
@@ -582,7 +588,7 @@ impl<'p> Interp<'p> {
                 }
             }
             // Loads return owned references.
-            Inst::Field(..) | Inst::TakeField(..) | Inst::TupleGet(..) | Inst::VariantField(..) => {
+            Inst::Field(..) | Inst::TakeField(..) | Inst::TupleGet(..) | Inst::VariantField(..) | Inst::TakeVariantField(..) => {
                 if heap_result {
                     sh.adopt(r, true);
                 }

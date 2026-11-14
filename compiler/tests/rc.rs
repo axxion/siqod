@@ -138,3 +138,20 @@ pub fn main() !io !async {
 5 3
 ");
 }
+
+/// 4.1e: a function that waits takes its state out of the frame it is given and builds every frame
+/// it returns (each state and the result) in its memory; closure levels step with `Again`.
+#[test]
+fn frames_are_built_in_place() {
+    let src = "use std.task\nfn count(xs: List[Str]) -> Int !async {\n    var n = 0\n    for x in xs {\n        task.yield_now()\n        n += x.len()\n    }\n    n\n}\nfn main() {\n    let t = task.scope(|s| s.spawn(|| count([\"ab\", \"c\"])).join())\n    print(t)\n}\n";
+    let file = SourceFile::new("t.sq", src);
+    let mut diags = vec![];
+    let (prog, cx) = driver::build(&file, &mut diags, Options::default()).unwrap();
+    let text = prog.print(&cx);
+    let body = text.split("\nfn ").find(|f| f.starts_with("count ")).expect("count");
+    assert!(body.contains("take_variant_field") && body.contains("reuse v"), "{body}");
+    assert!(!body.contains("= variant count$frame"), "{body}");
+    let step = text.split("\nfn ").find(|f| f.starts_with("main.closure1.closure2$step ")).expect("step");
+    assert!(step.contains("variant task.Next.2()"), "{step}");
+    assert_eq!(check(Box::leak(src.replace("print(t)", "print(\"{t}\")").into_boxed_str())), "3\n");
+}
