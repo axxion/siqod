@@ -1384,7 +1384,7 @@ fn compile_selfhost(exe: &Path, target: &str, out: &Path) {
 
 /// The bootstrap. The Siqod compiler built by the Rust one (stage 1) compiles the `selfhost` package into stage 2;
 /// stage 2 compiles it again into stage 3. The Rust compiler's executables are the reference: stage 2 and stage 3
-/// must be the same bytes, for Windows and for Linux (the Linux ones are only compared, never run, on a Windows host).
+/// must be the same bytes, for Windows, Linux (x86-64 and AArch64) and macOS (only compared, never run, on other hosts).
 /// Takes about half a minute: the Siqod compiler compiles its own 30 000 lines in a few seconds per pass.
 #[test]
 fn the_siqod_compiler_compiles_itself_and_the_result_compiles_itself_to_the_same_bytes() {
@@ -1395,7 +1395,7 @@ fn the_siqod_compiler_compiles_itself_and_the_result_compiles_itself_to_the_same
     let host = if cfg!(windows) { "windows" } else if cfg!(target_os = "macos") { "macos" } else { "linux" };
     let ext = |t: &str| if t == "windows" { ".exe" } else { "" };
     let mut stage2_host = None;
-    for target in ["windows", "linux", "macos"] {
+    for target in ["windows", "linux", "linux-arm64", "macos"] {
         // The Rust compiler's executable of the package.
         let reference = scratch.join(format!("rust-{target}{}", ext(target)));
         let out = std::process::Command::new(env!("CARGO_BIN_EXE_siq")).current_dir(&dir).arg("build").arg("--target").arg(target).arg("-o").arg(&reference).output().unwrap();
@@ -1412,7 +1412,7 @@ fn the_siqod_compiler_compiles_itself_and_the_result_compiles_itself_to_the_same
     }
     // Stage 3: compiled by stage 2, which is itself a product of the Siqod compiler.
     let stage2 = stage2_host.unwrap();
-    for target in ["windows", "linux", "macos"] {
+    for target in ["windows", "linux", "linux-arm64", "macos"] {
         let stage3 = scratch.join(format!("stage3-{target}{}", ext(target)));
         compile_selfhost(&stage2, target, &stage3);
         let want = std::fs::read(scratch.join(format!("rust-{target}{}", ext(target)))).unwrap();

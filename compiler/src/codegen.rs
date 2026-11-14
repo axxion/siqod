@@ -291,10 +291,6 @@ pub fn compile(prog: &Program, cx: &mut TyCtx, target: Target, opts: crate::runt
     if target == Target::Freestanding && (heap.uses_sys || heap.uses_net || !heap.imports.is_empty()) {
         return Err(vec!["a `freestanding` program has no operating system: only `core`, `task` and `io.print` (to the console) are there".into()]);
     }
-    // Static AArch64 Linux images have no C library to call.
-    if target == Target::LinuxArm64 && !heap.imports.is_empty() {
-        return Err(vec!["error[E0218]: C functions (`extern \"c\"`) are not available on `--target linux-arm64` (see `siq explain E0218`)".into()]);
-    }
     if let Some(rt) = rt {
         heap.emit(&mut asm, prog, cx, rt, &labels, &mut strings).map_err(|e| vec![e])?;
         let oob = strings.get(&mut asm, "index out of bounds");
@@ -4144,7 +4140,9 @@ impl<'a> FnGen<'a> {
         };
         match self.heap.target {
             Target::Windows => self.call_win64(slot, args, fixed),
-            Target::MacOS => self.call_darwin(slot, args, fixed),
+            Target::MacOS => self.call_aapcs64(slot, args, fixed, true),
+            // Linux passes variadic arguments like the others.
+            Target::LinuxArm64 => self.call_aapcs64(slot, args, args.len(), false),
             _ => self.call_sysv(slot, args),
         }
         self.foreign_result(v);
@@ -4205,12 +4203,12 @@ impl<'a> FnGen<'a> {
         }
     }
 
-    /// AAPCS64 as Darwin has it: eight integer registers (x0-x7, which the translation calls rdi,
-    /// rsi, rdx, rcx, r8, r9, r10 and r11) and eight float registers, then the stack, where each
-    /// integer takes its own size at its own alignment. r11 is the scratch register of the moves,
-    /// so the eighth integer argument waits on the stack until they are done. Variadic
-    /// arguments (from `fixed` on) all go on the stack, each in an 8-byte slot.
-    fn call_darwin(&mut self, slot: Mem, args: &[Value], fixed: usize) {
+    /// AAPCS64: eight integer registers (x0-x7, which the translation calls rdi, rsi, rdx, rcx, r8,
+    /// r9, r10 and r11) and eight float registers, then the stack, in 8-byte slots, or on Darwin
+    /// (`darwin`) where each integer takes its own size at its own alignment. r11 is the scratch
+    /// register of the moves, so the eighth integer argument waits on the stack until they are
+    /// done. Variadic arguments (from `fixed` on) all go on the stack, each in an 8-byte slot.
+    fn call_aapcs64(&mut self, slot: Mem, args: &[Value], fixed: usize, darwin: bool) {
         let (mut ni, mut nf) = (0, 0);
         let (mut moves, mut stack, mut eighth) = (vec![], vec![], None);
         for (i, a) in args.iter().enumerate() {
@@ -4236,7 +4234,7 @@ impl<'a> FnGen<'a> {
         let named = stack.len() - (args.len() - fixed);
         for (i, a) in stack.iter().enumerate() {
             let size = match self.cx.get(self.f.ty(*a)) {
-                _ if i >= named => 8,
+                _ if i >= named || !darwin => 8,
                 Ty::Int(it) => it.bits() as i32 / 8,
                 Ty::Bool => 1,
                 Ty::Char => 4,

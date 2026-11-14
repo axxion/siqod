@@ -87,6 +87,8 @@ o.set(63,(shstrndx>>8)&255)
 }
 // The dynamic loader of x86-64 Linux.
 const INTERPRETER="/lib64/ld-linux-x86-64.so.2"
+// The dynamic loader of AArch64 Linux.
+const ARM_INTERPRETER="/lib/ld-linux-aarch64.so.1"
 fn data_room(data_size:Int)->Int{
 if data_size>8{
 data_size
@@ -236,9 +238,12 @@ bytes.put64(mut o,val)
 // Link into a dynamically linked, position-independent executable: one read+execute segment holds the
 // headers, the interpreter path, the symbol, string, hash and relocation tables and the code; one
 // read+write segment holds the dynamic section, the global offset table (one slot per foreign function)
-// and the zero-filled runtime state. `imports` are (library, function) pairs.
-pub fn link_dynamic(code:List[Int],entry:Int,relocs:List[x64.Reloc],data_size:Int,imports:List[(Str,Str)])->Res[List[Int],Str]{
+// and the zero-filled runtime state. `imports` are (library, function) pairs. With `arm` the image is for
+// AArch64, laid out as `link_for` lays out its static ones.
+pub fn link_dynamic(code:List[Int],entry:Int,relocs:List[x64.Reloc],data_size:Int,imports:List[(Str,Str)],arm:Bool)->Res[List[Int],Str]{
 let phnum=6
+let interpreter=if arm{ARM_INTERPRETER}else{INTERPRETER}
+let page=if arm{ARM_PAGE}else{4096}
 let n=imports.len()
 var dynstr:List[Int]=[0]
 var needed:List[Str]=[]
@@ -258,13 +263,13 @@ for imp in imports{
 names_at.push(add_str(mut dynstr,imp.1))
 }
 let interp_off=HEADER+phnum*PHDR
-let dynsym_off=bytes.next_multiple(interp_off+INTERPRETER.byte_len()+1,8)
+let dynsym_off=bytes.next_multiple(interp_off+interpreter.byte_len()+1,8)
 let dynstr_off=dynsym_off+24*(n+1)
 let hash_off=bytes.next_multiple(dynstr_off+dynstr.len(),8)
 let rela_off=bytes.next_multiple(hash_off+4*(3+n+1),8)
-let code_off=bytes.next_multiple(rela_off+24*n,16)
+let code_off=bytes.next_multiple(rela_off+24*n,if arm{4096}else{16})
 let rx_end=code_off+code.len()
-let rw_off=bytes.next_multiple(rx_end,4096)
+let rw_off=bytes.next_multiple(rx_end,page)
 let dynamic_size=16*(needed.len()+13)
 let got=rw_off+dynamic_size
 let data=bytes.next_multiple(got+8*n,16)
@@ -280,10 +285,16 @@ target=got+8*r.sym
 }else{
 return err("unsupported relocation to symbol {r.sym}")
 }
+let p=code_off+r.offset
+if arm{
+let w=image[r.offset]|(image[r.offset+1]<<8)|(image[r.offset+2]<<16)|(image[r.offset+3]<<24)
+let fixed=arm_fixup(w,r.kind,p,target+r.addend)?
+bytes.patch32(mut image,r.offset,fixed)
+continue
+}
 if r.kind!=x64.REL32{
 return err("only RIP-relative relocations are supported")
 }
-let p=code_off+r.offset
 let v=target+r.addend-p
 if not bytes.fits_i32(v){
 return err("relocation out of range")
@@ -293,7 +304,7 @@ bytes.patch32(mut image,r.offset,v)
 var o:List[Int]=[]
 elf_ident(mut o)
 bytes.put16(mut o,3)
-bytes.put16(mut o,62)
+bytes.put16(mut o,machine(arm))
 bytes.put32(mut o,1)
 bytes.put64(mut o,code_off+entry)
 bytes.put64(mut o,HEADER)
@@ -305,14 +316,14 @@ bytes.put16(mut o,phnum)
 bytes.put16(mut o,64)
 bytes.put16(mut o,0)
 bytes.put16(mut o,0)
-let interp_len=INTERPRETER.byte_len()+1
+let interp_len=interpreter.byte_len()+1
 dphdr(mut o,6,4,HEADER,phnum*PHDR,phnum*PHDR,8)
 dphdr(mut o,3,4,interp_off,interp_len,interp_len,1)
-dphdr(mut o,1,5,0,rx_end,rx_end,4096)
-dphdr(mut o,1,6,rw_off,rw_filesz,rw_memsz,4096)
+dphdr(mut o,1,5,0,rx_end,rx_end,page)
+dphdr(mut o,1,6,rw_off,rw_filesz,rw_memsz,page)
 dphdr(mut o,2,6,rw_off,dynamic_size,dynamic_size,8)
 dphdr(mut o,1685382481,6,0,0,0,16)
-bytes.put_str(mut o,INTERPRETER)
+bytes.put_str(mut o,interpreter)
 o.push(0)
 // Symbols: the null symbol, then one undefined global function per import.
 bytes.resize(mut o,dynsym_off+24)
@@ -327,11 +338,11 @@ bytes.put32(mut o,n+1)
 for _k in 0..n+2{
 bytes.put32(mut o,0)
 }
-// One R_X86_64_GLOB_DAT per slot.
+// One R_X86_64_GLOB_DAT (R_AARCH64_GLOB_DAT) per slot.
 bytes.resize(mut o,rela_off)
 for i in 0..n{
 bytes.put64(mut o,got+8*i)
-bytes.put64(mut o,((i+1)<<32)|6)
+bytes.put64(mut o,((i+1)<<32)|(if arm{1025}else{6}))
 bytes.put64(mut o,0)
 }
 bytes.resize(mut o,code_off)
