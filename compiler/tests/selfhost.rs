@@ -1294,6 +1294,16 @@ fn macos_executables_written_in_siqod_are_byte_identical_to_the_ones_written_in_
     assert!(rejected >= 2, "{rejected} rejected programs compared");
 }
 
+/// The same for WebAssembly modules (`--target wasm`: the runtime text both compilers assemble, structured
+/// control flow, the drop functions and closure tables), and the same refusals (E0218).
+#[test]
+fn wasm_modules_written_in_siqod_are_byte_identical_to_the_ones_written_in_rust() {
+    let (same, rejected, comptime) = compare_executables("wasm", false);
+    assert!(same >= 150, "{same} modules compared");
+    assert_eq!(comptime, 0, "programs skipped for comptime");
+    assert!(rejected >= 10, "{rejected} rejected programs compared");
+}
+
 /// `build -g`: the debug information (DWARF and the symbols of ELF and Mach-O images, the program database
 /// of Windows executables) is the Rust compiler's too.
 #[test]

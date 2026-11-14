@@ -47,4 +47,5 @@ pub mod tools;
 pub mod tyctx;
 pub mod typeck;
 pub mod types;
+pub mod wasm;
 pub mod x64;

@@ -121,6 +121,8 @@ pub enum Target {
     /// x86-64 without an operating system: an ELF image whose entry is a function returning a
     /// status, output in a console buffer, memory from a static arena (`runtime::emit_freestanding`).
     Freestanding,
+    /// A WebAssembly module for WASI preview 1 runtimes (`wasm.rs`).
+    Wasm,
 }
 
 impl Target {
@@ -142,6 +144,7 @@ impl Target {
             "linux" => Some(Target::Linux),
             "macos" | "macos-arm64" => Some(Target::MacOS),
             "freestanding" => Some(Target::Freestanding),
+            "wasm" => Some(Target::Wasm),
             _ => None,
         }
     }
@@ -154,6 +157,7 @@ pub fn executable(prog: &Program, cx: &mut TyCtx, target: Target, opts: crate::r
         Target::Linux => crate::elf::build_elf(prog, cx, opts),
         Target::MacOS => crate::macho::build_macho(prog, cx, opts),
         Target::Freestanding => crate::elf::build_freestanding(prog, cx, opts),
+        Target::Wasm => crate::wasm::module(prog, cx, opts.check_leaks),
         Target::Jit => Err(vec!["the in-process target makes no executable".into()]),
     }
 }
@@ -227,7 +231,7 @@ pub fn compile(prog: &Program, cx: &mut TyCtx, target: Target, opts: crate::runt
         labels.insert(FuncId(i as u32), asm.new_label());
     }
     let rt = match target {
-        Target::Jit => None,
+        Target::Jit | Target::Wasm => None,
         Target::Windows | Target::Linux | Target::MacOS | Target::Freestanding => {
             Some(Runtime { print: asm.new_label(), eprint: asm.new_label(), trap: asm.new_label(), trap_code: asm.new_label(), alloc: asm.new_label(), free: asm.new_label(), trace: asm.new_label(), code: asm.new_label() })
         }
@@ -290,7 +294,7 @@ pub fn compile(prog: &Program, cx: &mut TyCtx, target: Target, opts: crate::runt
             match target {
                 Target::Windows => crate::sys::emit_windows(&mut asm, rt, heap.sys, &mut strings),
                 Target::Linux | Target::MacOS => crate::sys::emit_linux(&mut asm, rt, heap.sys, &mut strings),
-                Target::Jit | Target::Freestanding => {}
+                Target::Jit | Target::Freestanding | Target::Wasm => {}
             }
         }
         if heap.uses_net {
@@ -298,7 +302,7 @@ pub fn compile(prog: &Program, cx: &mut TyCtx, target: Target, opts: crate::runt
                 Target::Windows => crate::net::emit_windows(&mut asm, rt, heap.sys, heap.net, &mut strings, &mut heap.imports),
                 Target::Linux => crate::net::emit_linux(&mut asm, rt, heap.sys, heap.net, &mut strings),
                 Target::MacOS => crate::net::emit_macos(&mut asm, rt, heap.sys, heap.net, &mut strings, &mut heap.imports),
-                Target::Jit | Target::Freestanding => {}
+                Target::Jit | Target::Freestanding | Target::Wasm => {}
             }
         } else if heap.uses_poll {
             crate::net::emit_no_poll(&mut asm, rt, heap.net);

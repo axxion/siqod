@@ -1,0 +1,2614 @@
+// `--target wasm`, as `compiler/src/wasm.rs`: SIR to a WebAssembly 1.0 module for WASI preview 1
+// runtimes, step by step the same bytes. Every SIR value is a local (i64 for integers, booleans,
+// characters and addresses; f64 for floats); reducible functions become structured code (Ramsey,
+// "Beyond Relooper"), the others a dispatch loop; memory is the native layout in linear memory, with
+// the same reference counts, drop functions and traps. The runtime is the text `wasm.wat` of the
+// library directory, assembled here as the Rust compiler assembles it.
+use pkg.sir
+use pkg.tyctx
+use pkg.types
+use pkg.rc
+const WI32=127
+const WI64=126
+const WF64=124
+// Where the memo tables start; the program's static data follows them.
+const MEMO_BASE=2560
+// The parts of a `concat` (at most `CONCAT_MAX`; more go through a block of their own).
+const CONCAT_AT=512
+const CONCAT_MAX=256
+// The scheduler's word and the element `list_set` replaced.
+const TASK_WORD=144
+const SET_OLD=152
+const MIN64=-9223372036854775807-1
+const MAX64=9223372036854775807
+// An unsigned LEB128 number.
+fn uleb(mut out:List[Int],x:Int){
+var y=x
+loop{
+let b=y&127
+y=y>>7
+if y==0{
+out.push(b)
+return
+}
+out.push(b|128)
+}
+}
+// A signed LEB128 number.
+fn sleb(mut out:List[Int],x:Int){
+var y=x
+loop{
+let b=y&127
+y=y>>7
+if(y==0 and(b&64)==0)or(y==-1 and(b&64)!=0){
+out.push(b)
+return
+}
+out.push(b|128)
+}
+}
+fn append(mut out:List[Int],xs:List[Int]){
+for x in xs{
+out.push(x)
+}
+}
+fn name_bytes(mut out:List[Int],s:Str){
+uleb(mut out,s.byte_len())
+for k in 0..s.byte_len(){
+out.push(s.byte_at(k))
+}
+}
+// A section: its id, its size and its contents.
+fn section(mut out:List[Int],id:Int,body:List[Int]){
+out.push(id)
+uleb(mut out,body.len())
+append(mut out,body)
+}
+fn word64(mut out:List[Int],x:Int){
+for k in 0..8{
+out.push((x>>(8*k))&255)
+}
+}
+// The class of a value: an integer type (held in an i64) or a float (f64).
+@derive(Eq)
+enum WClass{
+WInt(types.IntTy)
+WFloat
+}
+fn class_of(t:types.Ty)->Opt[WClass]{
+match t{
+TInt(i)=>some(WClass.WInt(i))
+TBool=>some(WClass.WInt(types.IntTy.U8))
+TUnit=>some(WClass.WInt(types.IntTy.U8))
+TNever=>some(WClass.WInt(types.IntTy.U8))
+TStr=>some(WClass.WInt(types.IntTy.U64))
+TBytes=>some(WClass.WInt(types.IntTy.U64))
+TAdt(_,_)=>some(WClass.WInt(types.IntTy.U64))
+TTuple(_)=>some(WClass.WInt(types.IntTy.U64))
+TFn(_,_,_)=>some(WClass.WInt(types.IntTy.U64))
+TBuiltin(b,_)=>{
+match b{
+List=>some(WClass.WInt(types.IntTy.U64))
+_=>none
+}
+}
+TChar=>some(WClass.WInt(types.IntTy.U32))
+TFloat(_)=>some(WClass.WFloat)
+_=>none
+}
+}
+fn is_float_class(c:Opt[WClass])->Bool{
+match c{
+some(k)=>match k{
+WFloat=>true
+WInt(_)=>false
+}
+none=>false
+}
+}
+fn vtype(t:types.Ty)->Int{
+if is_float_class(class_of(t)){WF64}else{WI64}
+}
+// The result type of a function: a tuple with the `mut` parameters, or the declared result.
+fn result_type(f:sir.Func)->Int{
+if f.mut_params.is_empty(){vtype(f.ret)}else{WI64}
+}
+fn signed(t:types.IntTy)->Bool{
+match t{
+I8=>true
+I16=>true
+I32=>true
+I64=>true
+_=>false
+}
+}
+fn field_types(cx:tyctx.Cx,t:types.Ty)->List[types.Ty]{
+match t{
+TTuple(ts)=>ts
+TAdt(id,args)=>{
+let def=cx.adts[id]
+match def.kind{
+StructKind(flds)=>flds.map(|f|types.subst(f.ty,def.generics,args))
+EnumKind(_)=>[]
+}
+}
+_=>[]
+}
+}
+fn variant_types(cx:tyctx.Cx,t:types.Ty)->List[List[types.Ty]]{
+match t{
+TAdt(id,args)=>{
+let def=cx.adts[id]
+match def.kind{
+EnumKind(vs)=>vs.map(|v|v.fields.map(|f|types.subst(f.ty,def.generics,args)))
+StructKind(_)=>[]
+}
+}
+_=>[]
+}
+}
+// The most fields a variant of `adt` has, when it is the frame of a function that waits (`coro`).
+fn frame_fields(cx:tyctx.Cx,adt:Int)->Opt[Int]{
+let def=cx.adts[adt]
+if not def.name.ends_with("$frame"){
+return none
+}
+match def.kind{
+EnumKind(vs)=>{
+var most=0
+for v in vs{
+if v.fields.len()>most{
+most=v.fields.len()
+}
+}
+if vs.is_empty(){none}else{some(most)}
+}
+StructKind(_)=>none
+}
+}
+fn is_enum(cx:tyctx.Cx,t:types.Ty)->Bool{
+match t{
+TAdt(id,_)=>match cx.adts[id].kind{
+EnumKind(_)=>true
+StructKind(_)=>false
+}
+_=>false
+}
+}
+// 2^k as a float.
+fn pow2(k:Int)->Float{
+var x=1.0
+for _i in 0..k{
+x=x*2.0
+}
+x
+}
+// ------------------------------------------------------------ the module
+// A function defined by the module: its type, its local declarations and its code (with the final
+// `end`), and its name for the name section.
+struct Defined{
+ty:Int
+locals:List[Int]
+code:List[Int]
+name:Str
+}
+// Work the code generator asked for: a drop function for a type, a closure's trampoline and the
+// release of its captures.
+enum Pending{
+PDrop(types.Ty,Int)
+PThunk(Int,Int,Int,Int)
+}
+struct Module{
+types:List[(List[Int],List[Int])]
+// (module, field, type) of each import.
+imports:List[(Str,Str,Int)]
+import_names:List[Str]
+// Defined functions in index order (after the imports); `none` until written.
+funcs:List[Opt[Defined]]
+// Function indices of the table, which closures call through.
+table:List[Int]
+// The static data from `data_base`: strings and payload-less variants.
+data:List[Int]
+data_base:Int
+strings:Map[Str,Int]
+units:Map[Int,Int]
+// Runtime functions by name (indices).
+rt:Map[Str,Int]
+drops:List[(types.Ty,Int)]
+thunks:Map[Int,(Int,Int)]
+pending:List[Pending]
+memo:List[(Str,Int)]
+}
+impl Module{
+fn type_index(mut self,params:List[Int],results:List[Int])->Int{
+for k in 0..self.types.len(){
+let t=self.types[k]
+if t.0==params and t.1==results{
+return k
+}
+}
+self.types.push((params,results))
+self.types.len()-1
+}
+// A function index for a body written later.
+fn reserve(mut self)->Int{
+self.funcs.push(none)
+self.imports.len()+self.funcs.len()-1
+}
+fn define(mut self,index:Int,d:Defined){
+self.funcs.set(index-self.imports.len(),some(d))
+}
+fn align8(mut self){
+while self.data.len()%8!=0{
+self.data.push(0)
+}
+}
+// The address of a static string object `[-1 | len | bytes]`.
+fn string(mut self,s:Str)->Int{
+match self.strings.get(s){
+some(a)=>return a
+none=>{}
+}
+self.align8()
+let at=self.data_base+self.data.len()
+word64(mut self.data,-1)
+word64(mut self.data,s.byte_len())
+for k in 0..s.byte_len(){
+self.data.push(s.byte_at(k))
+}
+self.strings.insert(s,at)
+at
+}
+// The static object `[-1 | tag]` of a payload-less variant of an enum with payloads.
+fn unit_variant(mut self,tag:Int)->Int{
+match self.units.get(tag){
+some(a)=>return a
+none=>{}
+}
+self.align8()
+let at=self.data_base+self.data.len()
+word64(mut self.data,-1)
+word64(mut self.data,tag)
+self.units.insert(tag,at)
+at
+}
+fn rt_index(self,name:Str)->Int{
+self.rt.get(name).unwrap_or(0)
+}
+// The drop function of heap type `t` (written later).
+fn drop_fn(mut self,t:types.Ty)->Int{
+for d in self.drops{
+if d.0==t{
+return d.1
+}
+}
+let k=self.reserve()
+self.drops.push((t,k))
+self.pending.push(Pending.PDrop(t,k))
+k
+}
+// Table indices of the trampoline and the capture release of closure function `fid` with `n`
+// captures.
+fn thunk(mut self,fid:Int,n:Int)->(Int,Int){
+match self.thunks.get(fid){
+some(t)=>return t
+none=>{}
+}
+let tramp=self.reserve()
+let caps=self.reserve()
+let at=self.table.len()
+self.table.push(tramp)
+self.table.push(caps)
+self.thunks.insert(fid,(at,at+1))
+self.pending.push(Pending.PThunk(fid,n,tramp,caps))
+(at,at+1)
+}
+}
+// ------------------------------------------------------------ the runtime text
+// The tokens of the runtime text: `(`, `)`, words and strings (kept with their quotes).
+fn tokens(text:Str)->List[Str]{
+var out:List[Str]=[]
+let n=text.byte_len()
+var i=0
+while i<n{
+let c=text.byte_at(i)
+if c==59 and i+1<n and text.byte_at(i+1)==59{
+while i<n and text.byte_at(i)!=10{
+i+=1
+}
+}else if c==40 or c==41{
+out.push(text.byte_slice(i,i+1))
+i+=1
+}else if c==34{
+let start=i
+i+=1
+while i<n and text.byte_at(i)!=34{
+if text.byte_at(i)==92{
+i+=1
+}
+i+=1
+}
+i+=1
+out.push(text.byte_slice(start,i))
+}else if c==32 or c==10 or c==13 or c==9{
+i+=1
+}else{
+let start=i
+while i<n and not is_break(text.byte_at(i)){
+i+=1
+}
+out.push(text.byte_slice(start,i))
+}
+}
+out
+}
+fn is_break(c:Int)->Bool{
+c==32 or c==10 or c==13 or c==9 or c==40 or c==41
+}
+// The text of a string token, its escapes (`\n`, `\"`, `\\`) resolved.
+fn unquote(tok:Str)->Str{
+var out:List[Int]=[]
+var i=1
+while i+1<tok.byte_len(){
+if tok.byte_at(i)==92{
+i+=1
+out.push(if tok.byte_at(i)==110{10}else{tok.byte_at(i)})
+}else{
+out.push(tok.byte_at(i))
+}
+i+=1
+}
+Str.from_bytes(out).unwrap_or("")
+}
+fn val_type(name:Str)->Int{
+match name{
+"i32"=>WI32
+"f64"=>WF64
+_=>WI64
+}
+}
+fn plain_opcode(name:Str)->Int{
+match name{
+"unreachable"=>0
+"nop"=>1
+"else"=>5
+"end"=>11
+"return"=>15
+"drop"=>26
+"select"=>27
+"i32.eqz"=>69
+"i32.eq"=>70
+"i32.ne"=>71
+"i32.lt_s"=>72
+"i32.lt_u"=>73
+"i32.gt_s"=>74
+"i32.gt_u"=>75
+"i32.le_s"=>76
+"i32.le_u"=>77
+"i32.ge_s"=>78
+"i32.ge_u"=>79
+"i64.eqz"=>80
+"i64.eq"=>81
+"i64.ne"=>82
+"i64.lt_s"=>83
+"i64.lt_u"=>84
+"i64.gt_s"=>85
+"i64.gt_u"=>86
+"i64.le_s"=>87
+"i64.le_u"=>88
+"i64.ge_s"=>89
+"i64.ge_u"=>90
+"f64.eq"=>97
+"f64.ne"=>98
+"f64.lt"=>99
+"f64.gt"=>100
+"f64.le"=>101
+"f64.ge"=>102
+"i32.add"=>106
+"i32.sub"=>107
+"i32.mul"=>108
+"i32.div_s"=>109
+"i32.div_u"=>110
+"i32.rem_s"=>111
+"i32.rem_u"=>112
+"i32.and"=>113
+"i32.or"=>114
+"i32.xor"=>115
+"i32.shl"=>116
+"i32.shr_s"=>117
+"i32.shr_u"=>118
+"i64.add"=>124
+"i64.sub"=>125
+"i64.mul"=>126
+"i64.div_s"=>127
+"i64.div_u"=>128
+"i64.rem_s"=>129
+"i64.rem_u"=>130
+"i64.and"=>131
+"i64.or"=>132
+"i64.xor"=>133
+"i64.shl"=>134
+"i64.shr_s"=>135
+"i64.shr_u"=>136
+"f64.neg"=>154
+"f64.trunc"=>157
+"f64.sqrt"=>159
+"f64.add"=>160
+"f64.sub"=>161
+"f64.mul"=>162
+"f64.div"=>163
+"i32.wrap_i64"=>167
+"i64.extend_i32_s"=>172
+"i64.extend_i32_u"=>173
+"i64.trunc_f64_s"=>176
+"i64.trunc_f64_u"=>177
+"f32.demote_f64"=>182
+"f64.convert_i64_s"=>185
+"f64.convert_i64_u"=>186
+"f64.promote_f32"=>187
+"i32.reinterpret_f32"=>188
+"i64.reinterpret_f64"=>189
+"f64.reinterpret_i64"=>191
+_=>-1
+}
+}
+// Opcode and natural alignment of a memory access, or (-1, -1).
+fn mem_opcode(name:Str)->(Int,Int){
+match name{
+"i32.load"=>(40,2)
+"i64.load"=>(41,3)
+"f64.load"=>(43,3)
+"i32.load8_u"=>(45,0)
+"i64.load8_u"=>(49,0)
+"i32.store"=>(54,2)
+"i64.store"=>(55,3)
+"f64.store"=>(57,3)
+"i32.store8"=>(58,0)
+"i64.store8"=>(60,0)
+_=>(-1,-1)
+}
+}
+// The token after the form that starts at `k` (a `(`).
+fn skip_form(toks:List[Str],k:Int)->Int{
+var depth=0
+var j=k
+loop{
+if toks[j]=="("{
+depth+=1
+}else if toks[j]==")"{
+depth-=1
+if depth==0{
+return j+1
+}
+}
+j+=1
+}
+}
+fn bare(name:Str)->Str{
+name.byte_slice(1,name.byte_len())
+}
+// Assemble the runtime text into `m`: its imports and functions, in order, from index 0.
+fn assemble_runtime(mut m:Module,text:Str)->Res[(),Str]{
+let toks=tokens(text)
+// The names first: calls may go forward. Imports come first in the index space.
+var k=0
+var funcs:List[Str]=[]
+while k<toks.len(){
+if toks[k]=="(" and toks[k+1]=="import"{
+m.import_names.push(toks[k+6])
+var params:List[Int]=[]
+var results:List[Int]=[]
+var j=k+7
+while toks[j]=="("{
+let kind=toks[j+1]
+j+=2
+while toks[j]!=")"{
+if kind=="param"{
+params.push(val_type(toks[j]))
+}else{
+results.push(val_type(toks[j]))
+}
+j+=1
+}
+j+=1
+}
+let ty=m.type_index(params,results)
+m.imports.push((unquote(toks[k+2]),unquote(toks[k+3]),ty))
+k=j+2
+}else if toks[k]=="(" and toks[k+1]=="func"{
+funcs.push(bare(toks[k+2]))
+k=skip_form(toks,k)
+}else{
+return err("wasm runtime: unexpected `{toks[k]}`")
+}
+}
+for i in 0..m.import_names.len(){
+m.rt.insert(bare(m.import_names[i]),i)
+}
+for i in 0..funcs.len(){
+m.rt.insert(funcs[i],m.imports.len()+i)
+}
+k=0
+while k<toks.len(){
+if toks[k+1]=="import"{
+k=skip_form(toks,k)
+continue
+}
+let end=skip_form(toks,k)
+let index=m.reserve()
+var part:List[Str]=[]
+for j in k..end{
+part.push(toks[j])
+}
+let d=assemble_func(mut m,part)?
+m.define(index,d)
+k=end
+}
+ok(())
+}
+fn position_of(xs:List[Str],x:Str)->Int{
+for k in 0..xs.len(){
+if xs[k]==x{
+return k
+}
+}
+-1
+}
+fn assemble_func(mut m:Module,toks:List[Str])->Res[Defined,Str]{
+let name=bare(toks[2])
+var locals:List[Str]=[]
+var params:List[Int]=[]
+var results:List[Int]=[]
+var decl:List[Int]=[]
+var j=3
+while toks[j]=="("{
+let kind=toks[j+1]
+if kind=="result"{
+results.push(val_type(toks[j+2]))
+}else{
+locals.push(toks[j+2])
+if kind=="param"{
+params.push(val_type(toks[j+3]))
+}else{
+decl.push(val_type(toks[j+3]))
+}
+}
+j=skip_form(toks,j)
+}
+let ty=m.type_index(params,results)
+var code:List[Int]=[]
+var labels:List[Str]=[]
+let last=toks.len()-1
+while j<last{
+let w=toks[j]
+j+=1
+if w=="block" or w=="loop" or w=="if"{
+code.push(if w=="block"{2}else if w=="loop"{3}else{4})
+var label=""
+if j<last and toks[j].starts_with("$"){
+label=toks[j]
+j+=1
+}
+if toks[j]=="("{
+code.push(val_type(toks[j+2]))
+j+=4
+}else{
+code.push(64)
+}
+labels.push(label)
+}else if w=="end"{
+code.push(11)
+let _l=labels.pop()
+}else if w=="br" or w=="br_if"{
+code.push(if w=="br"{12}else{13})
+let target=toks[j]
+j+=1
+var depth=-1
+var d=labels.len()-1
+while d>=0{
+if labels[d]==target{
+depth=labels.len()-1-d
+break
+}
+d-=1
+}
+if depth<0{
+return err("wasm runtime: {name}: no label {target}")
+}
+uleb(mut code,depth)
+}else if w=="local.get" or w=="local.set" or w=="local.tee"{
+code.push(if w=="local.get"{32}else if w=="local.set"{33}else{34})
+let k=position_of(locals,toks[j])
+if k<0{
+return err("wasm runtime: {name}: no local {toks[j]}")
+}
+j+=1
+uleb(mut code,k)
+}else if w=="call"{
+code.push(16)
+let callee=bare(toks[j])
+let k=match m.rt.get(callee){
+some(x)=>x
+none=>return err("wasm runtime: {name}: no function {callee}")
+}
+j+=1
+uleb(mut code,k)
+}else if w=="i32.const" or w=="i64.const"{
+code.push(if w=="i32.const"{65}else{66})
+let x=match toks[j].parse_int(){
+some(x)=>x
+none=>return err("wasm runtime: {name}: bad number {toks[j]}")
+}
+j+=1
+sleb(mut code,x)
+}else if w=="str"{
+let a=m.string(unquote(toks[j]))
+j+=1
+code.push(66)
+sleb(mut code,a)
+}else if w=="memory.grow"{
+code.push(64)
+code.push(0)
+}else{
+let op=plain_opcode(w)
+if op>=0{
+code.push(op)
+}else{
+let ma=mem_opcode(w)
+if ma.0<0{
+return err("wasm runtime: {name}: unknown instruction `{w}`")
+}
+code.push(ma.0)
+var offset=0
+if toks[j].starts_with("offset="){
+offset=match toks[j].byte_slice(7,toks[j].byte_len()).parse_int(){
+some(x)=>x
+none=>return err("wasm runtime: {name}: bad offset")
+}
+j+=1
+}
+uleb(mut code,ma.1)
+uleb(mut code,offset)
+}
+}
+}
+code.push(11)
+ok(Defined{ty:ty,locals:group_locals(decl),code:code,name:name})
+}
+// Local declarations: runs of one type, as (count, type).
+fn group_locals(kinds:List[Int])->List[Int]{
+var groups:List[(Int,Int)]=[]
+for t in kinds{
+let n=groups.len()
+if n>0 and groups[n-1].1==t{
+groups.set(n-1,(groups[n-1].0+1,t))
+}else{
+groups.push((1,t))
+}
+}
+var out:List[Int]=[]
+uleb(mut out,groups.len())
+for g in groups{
+uleb(mut out,g.0)
+out.push(g.1)
+}
+out
+}
+// ------------------------------------------------------------ checks
+// What the module cannot have, for E0218: a library facility, or "" when `name` is fine.
+fn unavailable_builtin(name:Str)->Str{
+if name.starts_with("net."){
+"`std.net` (sockets, and `std.http` and `std.tls` over them)"
+}else if name.starts_with("fs."){
+"`std.fs` (files)"
+}else if name.starts_with("Ptr.") or name=="Str.to_c" or name=="Str.from_c"{
+"raw memory (`Ptr`)"
+}else{
+""
+}
+}
+fn unavailable(what:Str)->Str{
+"error[E0218]: {what} is not available on `--target wasm` (see `siq explain E0218`)"
+}
+fn builtin_supported(name:Str)->Bool{
+match name{
+"io.print"|"io.eprint"|"list"|"List.with_capacity"|"List.zeros"|"len"|"List.len"|"List.is_empty"|"Str.len"|"Str.byte_len"|"Bytes.len"|"index"|"index_unchecked"=>true
+"List.push"|"List.insert"|"List.remove"|"List.set"|"concat"|"show"|"eq"|"cmp"|"panic"|"env.args"|"env.sys_get"=>true
+"time.sys_monotonic"|"time.sys_wall"|"time.sys_sleep"|"task.sys_now"|"task.sys_pause"|"List.sum"=>true
+"task.sys_global"|"task.sys_set_global"|"task.sys_box"|"task.sys_unbox"|"task.sys_try_step"|"task.sys_poll"|"task.sys_fail"|"task.sys_rethrow"=>true
+"Float.from_bits"|"Float.bits"|"F32.bits"|"memo.load"|"memo.store"|"Str.byte_at"|"Bytes.byte_at"|"Char.code"|"Char.from_code_unchecked"=>true
+"Str.byte_slice"|"Bytes.slice"|"Bytes.of"|"Str.to_bytes"|"Bytes.text_unchecked"|"Str.join_all"|"Bytes.join_all"|"slice"|"math.sqrt"=>true
+_=>name.ends_with(".to")or name.starts_with("memo.table.")or name.ends_with(".wrap_add")or name.ends_with(".wrap_sub")or name.ends_with(".wrap_mul")
+}
+}
+// The first thing of `f` the module cannot do: (E0218, the message) or (a plain error).
+fn check(cx:tyctx.Cx,f:sir.Func)->Opt[(Bool,Str)]{
+for v in f.values{
+match v.ty{
+TBuiltin(b,_)=>{
+if b==types.BuiltinTy.Vec{
+return some((true,unavailable("SIMD vectors (`U8x16`, `I32x4`, `I64x2`, `F32x4`, `F64x2`)")))
+}
+}
+_=>{}
+}
+match v.def{
+DInst(i)=>{
+match i{
+ICallExtern(_,_)=>return some((true,unavailable("C functions (`extern \"c\"`)")))
+IAsm(_)=>return some((true,unavailable("`asm`")))
+IBuiltin(n,_)=>{
+let what=unavailable_builtin(n)
+if what!=""{
+return some((true,unavailable(what)))
+}
+if not builtin_supported(n){
+return some((false,"{f.name}: `builtin {n}` is not supported on `--target wasm`"))
+}
+}
+_=>{}
+}
+}
+DParam(_,_)=>{}
+}
+if class_of(v.ty)==none{
+return some((false,"{f.name}: a value of type `{cx.show(v.ty)}` cannot be held on `--target wasm`"))
+}
+}
+none
+}
+// Functions reachable from `root` through direct calls and closures.
+fn reachable(funcs:List[sir.Func],root:Int)->List[Int]{
+var seen:List[Bool]=[]
+for _k in 0..funcs.len(){
+seen.push(false)
+}
+var stack=[root]
+while not stack.is_empty(){
+let i=stack.pop().unwrap_or(0)
+if seen[i]{
+continue
+}
+seen.set(i,true)
+for v in funcs[i].values{
+match v.def{
+DInst(inst)=>match inst{
+ICall(g,_)=>stack.push(g)
+IClosure(g,_)=>stack.push(g)
+_=>{}
+}
+DParam(_,_)=>{}
+}
+}
+}
+var out:List[Int]=[]
+for i in 0..funcs.len(){
+if seen[i]{
+out.push(i)
+}
+}
+out
+}
+// The last part of a name after its last `.`.
+fn last_part(n:Str)->Str{
+var at=0
+for k in 0..n.byte_len(){
+if n.byte_at(k)==46{
+at=k+1
+}
+}
+n.byte_slice(at,n.byte_len())
+}
+// ------------------------------------------------------------ the module of a program
+// The module of the program whose functions are `funcs` and whose `main` is `main`, with the runtime
+// text `runtime`: `_start` runs `main` (and with `check_leaks` exits with 102 when objects are still
+// alive).
+pub fn module(cx:tyctx.Cx,funcs:List[sir.Func],main:Int,check_leaks:Bool,rt_text:Str)->Res[List[Int],List[Str]]{
+let needed=reachable(funcs,main)
+var errs:List[Str]=[]
+for i in needed{
+match check(cx,funcs[i]){
+some(c)=>{
+if c.0{
+return err([c.1])
+}
+errs.push(c.1)
+}
+none=>{}
+}
+}
+if not errs.is_empty(){
+return err(errs)
+}
+// The memo tables, in the order of their first appearance.
+var memo:List[(Str,Int)]=[]
+var memo_bytes=0
+for i in needed{
+for v in funcs[i].values{
+match v.def{
+DInst(inst)=>match inst{
+IBuiltin(n,_)=>{
+if n.starts_with("memo.table.") and not memo.any(|x|x.0==n){
+let bytes=last_part(n).parse_int().unwrap_or(0)
+memo.push((n,MEMO_BASE+memo_bytes))
+memo_bytes+=(bytes+63)/64*64
+}
+}
+_=>{}
+}
+DParam(_,_)=>{}
+}
+}
+}
+var m=Module{types:[],imports:[],import_names:[],funcs:[],table:[],data:[],data_base:MEMO_BASE+memo_bytes,strings:Map.new(),units:Map.new(),rt:Map.new(),drops:[],thunks:Map.new(),pending:[],memo:memo}
+match assemble_runtime(mut m,rt_text){
+ok(_)=>{}
+err(e)=>return err([e])
+}
+var index:List[Int]=[]
+for _k in 0..funcs.len(){
+index.push(-1)
+}
+for i in needed{
+index.set(i,m.reserve())
+}
+let start=m.reserve()
+for i in needed{
+let d=gen_function(mut m,cx,funcs,funcs[i],index)
+m.define(index[i],d)
+}
+// `_start`.
+var code=[16]
+uleb(mut code,index[main])
+code.push(26)
+if check_leaks{
+code.push(16)
+uleb(mut code,m.rt_index("leaks"))
+}
+code.push(11)
+let ty=m.type_index([],[])
+m.define(start,Defined{ty:ty,locals:group_locals([]),code:code,name:"_start"})
+// What the functions asked for, in the order of their indices.
+var done=0
+while done<m.pending.len(){
+match m.pending[done]{
+PDrop(t,k)=>{
+let d=gen_drop(mut m,cx,t)
+m.define(k,d)
+}
+PThunk(fid,n,tramp,caps)=>{
+let both=gen_thunk(mut m,funcs[fid],fid,n,index,cx)
+m.define(tramp,both.0)
+m.define(caps,both.1)
+}
+}
+done+=1
+}
+ok(write_module(m,start))
+}
+fn write_module(m:Module,start:Int)->List[Int]{
+var out=[0,97,115,109,1,0,0,0]
+var s:List[Int]=[]
+uleb(mut s,m.types.len())
+for t in m.types{
+s.push(96)
+uleb(mut s,t.0.len())
+append(mut s,t.0)
+uleb(mut s,t.1.len())
+append(mut s,t.1)
+}
+section(mut out,1,s)
+s=[]
+uleb(mut s,m.imports.len())
+for im in m.imports{
+name_bytes(mut s,im.0)
+name_bytes(mut s,im.1)
+s.push(0)
+uleb(mut s,im.2)
+}
+section(mut out,2,s)
+s=[]
+uleb(mut s,m.funcs.len())
+for f in m.funcs{
+match f{
+some(d)=>uleb(mut s,d.ty)
+none=>uleb(mut s,0)
+}
+}
+section(mut out,3,s)
+// The table of closure functions.
+s=[1,112,0]
+uleb(mut s,m.table.len())
+section(mut out,4,s)
+// Memory: the static data, then the heap grows.
+let end=m.data_base+m.data.len()
+s=[1,0]
+uleb(mut s,(end+65535)/65536)
+section(mut out,5,s)
+s=[2]
+name_bytes(mut s,"memory")
+s.push(2)
+s.push(0)
+name_bytes(mut s,"_start")
+s.push(0)
+uleb(mut s,start)
+section(mut out,7,s)
+if not m.table.is_empty(){
+s=[1,0,65,0,11]
+uleb(mut s,m.table.len())
+for k in m.table{
+uleb(mut s,k)
+}
+section(mut out,9,s)
+}
+s=[]
+uleb(mut s,m.funcs.len())
+for f in m.funcs{
+match f{
+some(d)=>{
+uleb(mut s,d.locals.len()+d.code.len())
+append(mut s,d.locals)
+append(mut s,d.code)
+}
+none=>{}
+}
+}
+section(mut out,10,s)
+s=[1,0,65]
+sleb(mut s,m.data_base)
+s.push(11)
+uleb(mut s,m.data.len())
+append(mut s,m.data)
+section(mut out,11,s)
+// Function names, for the traces of the runtime that runs the module.
+var names:List[Int]=[]
+uleb(mut names,m.imports.len()+m.funcs.len())
+for k in 0..m.import_names.len(){
+uleb(mut names,k)
+name_bytes(mut names,bare(m.import_names[k]))
+}
+for k in 0..m.funcs.len(){
+uleb(mut names,m.imports.len()+k)
+match m.funcs[k]{
+some(d)=>name_bytes(mut names,d.name)
+none=>name_bytes(mut names,"")
+}
+}
+s=[]
+name_bytes(mut s,"name")
+s.push(1)
+uleb(mut s,names.len())
+append(mut s,names)
+section(mut out,0,s)
+out
+}
+// ------------------------------------------------------------ the shape of a function
+// Immediate dominators (Cooper, Harvey, Kennedy, as `Func::idoms`): -1 for unreachable blocks.
+fn idoms(f:sir.Func)->List[Int]{
+let rpo=f.rpo()
+var order:List[Int]=[]
+var idom:List[Int]=[]
+for _b in f.blocks{
+order.push(MAX64)
+idom.push(-1)
+}
+for i in 0..rpo.len(){
+order.set(rpo[i],i)
+}
+let preds=f.preds()
+idom.set(0,0)
+var changed=true
+while changed{
+changed=false
+for k in 1..rpo.len(){
+let b=rpo[k]
+var new=-1
+for p in preds[b]{
+if idom[p]<0{
+continue
+}
+if new<0{
+new=p
+}else{
+var x=p
+var y=new
+while x!=y{
+while order[x]>order[y]{
+x=idom[x]
+}
+while order[y]>order[x]{
+y=idom[y]
+}
+}
+new=x
+}
+}
+if new>=0 and idom[b]!=new{
+idom.set(b,new)
+changed=true
+}
+}
+}
+idom
+}
+// The shape of a reducible control-flow graph, for structured code: reverse postorder numbers, the
+// children of each block in the dominator tree (in that order), loop headers (targets of back edges)
+// and merge blocks (two or more forward edges). `none` when a back edge enters a loop that does not
+// dominate it.
+struct Shape{
+num:List[Int]
+children:List[List[Int]]
+header:List[Bool]
+merge:List[Bool]
+}
+fn shape(f:sir.Func)->Opt[Shape]{
+let n=f.blocks.len()
+let order=f.rpo()
+var num:List[Int]=[]
+var header:List[Bool]=[]
+var forward:List[Int]=[]
+var children:List[List[Int]]=[]
+for _b in 0..n{
+num.push(MAX64)
+header.push(false)
+forward.push(0)
+children.push([])
+}
+for k in 0..order.len(){
+num.set(order[k],k)
+}
+let idom=idoms(f)
+for b in order{
+let succ=match f.blocks[b].term{
+some(t)=>sir.term_successors(t)
+none=>[]
+}
+for s in succ{
+if num[s]<=num[b]{
+// A back edge: its target must dominate its source.
+var d=b
+while d!=s{
+let p=idom[d]
+if p<0 or p==d{
+return none
+}
+d=p
+}
+header.set(s,true)
+}else{
+forward.set(s,forward[s]+1)
+}
+}
+}
+for b in order{
+let p=idom[b]
+if p>=0 and p!=b{
+children[p].push(b)
+}
+}
+var merge:List[Bool]=[]
+for k in forward{
+merge.push(k>=2)
+}
+some(Shape{num:num,children:children,header:header,merge:merge})
+}
+// ------------------------------------------------------------ functions
+struct Gen{
+m:Module
+cx:tyctx.Cx
+funcs:List[sir.Func]
+f:sir.Func
+index:List[Int]
+code:List[Int]
+// The local of each value.
+local:List[Int]
+// The program counter of the dispatch loop and the scratch locals: i32, i64, i64.
+pc:Int
+s32:Int
+t64:Int
+u64:Int
+// The block being written; dispatch loop: the `if`s open inside it.
+cur:Int
+depth:Int
+// Structured code: the labels around the code being written, innermost last (kind 0 a loop headed by
+// the block, 1 a block the block follows, 2 an `if`), and the shape of the graph.
+ctx:List[(Int,Int)]
+structured:Bool
+sh:Shape
+}
+fn gen_function(mut m:Module,cx:tyctx.Cx,funcs:List[sir.Func],f:sir.Func,index:List[Int])->Defined{
+let nparams=f.params.len()
+var local:List[Int]=[]
+var kinds:List[Int]=[]
+for v in f.values{
+var entry=-1
+match v.def{
+DParam(b,i)=>{
+if b==0{
+entry=i
+}
+}
+DInst(_)=>{}
+}
+if entry>=0{
+local.push(entry)
+}else{
+local.push(nparams+kinds.len())
+kinds.push(vtype(v.ty))
+}
+}
+let pc=nparams+kinds.len()
+kinds.push(WI32)
+kinds.push(WI32)
+kinds.push(WI64)
+kinds.push(WI64)
+var params:List[Int]=[]
+for t in f.params{
+params.push(vtype(t))
+}
+let ty=m.type_index(params,[result_type(f)])
+let sh=shape(f)
+let empty=Shape{num:[],children:[],header:[],merge:[]}
+var g=Gen{m:m,cx:cx,funcs:funcs,f:f,index:index,code:[],local:local,pc:pc,s32:pc+1,t64:pc+2,u64:pc+3,cur:0,depth:0,ctx:[],structured:false,sh:empty}
+let n=f.blocks.len()
+match sh{
+some(s)=>{
+g.structured=true
+g.sh=s
+g.tree(0)
+}
+none=>{
+// loop { block_{n-1} { ... block_0 { br_table pc } code_0 } ... code_{n-1} }
+g.code.push(3)
+g.code.push(64)
+for _k in 0..n{
+g.code.push(2)
+g.code.push(64)
+}
+g.op(32)
+uleb(mut g.code,pc)
+g.op(14)
+uleb(mut g.code,n)
+for k in 0..n{
+uleb(mut g.code,k)
+}
+uleb(mut g.code,n-1)
+for b in 0..n{
+g.op(11)
+g.depth=0
+g.block(b)
+}
+g.op(11)
+}
+}
+g.op(0)
+g.op(11)
+m=g.m
+Defined{ty:ty,locals:group_locals(kinds),code:g.code,name:f.name}
+}
+impl Gen{
+fn op(mut self,b:Int){
+self.code.push(b)
+}
+fn get(mut self,v:Int){
+self.code.push(32)
+uleb(mut self.code,self.local[v])
+}
+fn set(mut self,v:Int){
+self.code.push(33)
+uleb(mut self.code,self.local[v])
+}
+// The scratch locals after the values: 0 the program counter, 1 an i32, 2 and 3 i64s.
+fn get_s(mut self,k:Int){
+self.code.push(32)
+uleb(mut self.code,self.pc+k)
+}
+fn set_s(mut self,k:Int){
+self.code.push(33)
+uleb(mut self.code,self.pc+k)
+}
+fn tee_s(mut self,k:Int){
+self.code.push(34)
+uleb(mut self.code,self.pc+k)
+}
+fn i64c(mut self,x:Int){
+self.code.push(66)
+sleb(mut self.code,x)
+}
+fn i32c(mut self,x:Int){
+self.code.push(65)
+sleb(mut self.code,x)
+}
+fn f64c(mut self,x:Float){
+self.code.push(68)
+word64(mut self.code,x.bits())
+}
+fn call(mut self,k:Int){
+self.code.push(16)
+uleb(mut self.code,k)
+}
+fn call_rt(mut self,name:Str){
+let k=self.m.rt_index(name)
+self.call(k)
+}
+// A memory access: opcode, alignment, offset.
+fn mem(mut self,op:Int,align:Int,off:Int){
+self.code.push(op)
+self.code.push(align)
+uleb(mut self.code,off)
+}
+// The address in `v` as an i32.
+fn addr(mut self,v:Int){
+self.get(v)
+self.op(167)
+}
+fn ty(self,v:Int)->types.Ty{
+self.f.values[v].ty
+}
+// After `get(v)`: the value as type `want` when its own class differs (a value of type `Never` where
+// a float is expected, or the reverse; such code never runs).
+fn coerce(mut self,v:Int,want:Int){
+let have=vtype(self.ty(v))
+if have!=want{
+self.op(if have==WF64{189}else{191})
+}
+}
+fn is_float(self,v:Int)->Bool{
+is_float_class(class_of(self.ty(v)))
+}
+fn is_heap(self,t:types.Ty)->Bool{
+rc.is_heap(self.cx,t)
+}
+fn int_ty(self,v:Int)->types.IntTy{
+match class_of(self.ty(v)){
+some(c)=>match c{
+WInt(t)=>t
+WFloat=>types.IntTy.U64
+}
+none=>types.IntTy.U64
+}
+}
+// `if; trap msg; end` on the i32 condition on the stack.
+fn trap_if(mut self,msg:Str){
+self.op(4)
+self.op(64)
+self.trap(msg)
+self.op(11)
+}
+fn trap(mut self,msg:Str){
+let a=self.m.string(msg)
+self.i64c(a)
+self.call_rt("trap")
+self.op(0)
+}
+// `v = [obj + off]` of the value's class.
+fn load_into(mut self,v:Int,obj:Int,off:Int){
+self.addr(obj)
+if self.is_float(v){
+self.mem(43,3,off)
+}else{
+self.mem(41,3,off)
+}
+self.set(v)
+}
+// `[obj + off] = x`.
+fn store_at(mut self,obj:Int,off:Int,x:Int){
+self.addr(obj)
+self.get(x)
+if self.is_float(x){
+self.mem(57,3,off)
+}else{
+self.mem(55,3,off)
+}
+}
+// One more reference to the object in `v`.
+fn dup(mut self,v:Int){
+self.addr(v)
+self.tee_s(1)
+self.mem(41,3,0)
+self.tee_s(2)
+self.i64c(0)
+self.op(89)
+self.op(4)
+self.op(64)
+self.get_s(1)
+self.get_s(2)
+self.i64c(1)
+self.op(124)
+self.mem(55,3,0)
+self.op(11)
+}
+// One reference less to the object in `x` of type `t`: the last one (or an immortal object) goes
+// through the drop function.
+fn release(mut self,x:Int,t:types.Ty){
+let d=self.m.drop_fn(t)
+self.addr(x)
+self.tee_s(1)
+self.mem(41,3,0)
+self.tee_s(2)
+self.i64c(1)
+self.op(85)
+self.op(4)
+self.op(64)
+self.get_s(1)
+self.get_s(2)
+self.i64c(1)
+self.op(125)
+self.mem(55,3,0)
+self.op(5)
+self.get(x)
+self.call(d)
+self.op(11)
+}
+// Value `v` holds a new object of `size` bytes with a count of 1.
+fn alloc(mut self,v:Int,size:Int){
+self.i64c(size)
+self.call_rt("alloc_obj")
+self.set(v)
+}
+// The code of block `x` and of the blocks it dominates.
+fn tree(mut self,x:Int){
+var merges:List[Int]=[]
+for c in self.sh.children[x]{
+if self.sh.merge[c]{
+merges.push(c)
+}
+}
+if self.sh.header[x]{
+self.op(3)
+self.op(64)
+self.ctx.push((0,x))
+self.within(x,merges)
+let _c=self.ctx.pop()
+self.op(11)
+}else{
+self.within(x,merges)
+}
+}
+// Block `x` inside a `block` per merge child (the last, latest in reverse postorder, outermost), each
+// merge child's code after its `block`.
+fn within(mut self,x:Int,merges:List[Int]){
+let n=merges.len()
+if n==0{
+self.block(x)
+return
+}
+let y=merges[n-1]
+var rest:List[Int]=[]
+for k in 0..n-1{
+rest.push(merges[k])
+}
+self.op(2)
+self.op(64)
+self.ctx.push((1,y))
+self.within(x,rest)
+let _c=self.ctx.pop()
+self.op(11)
+self.tree(y)
+}
+fn block(mut self,b:Int){
+self.cur=b
+let insts=self.f.blocks[b].insts
+for v in insts{
+match self.f.values[v].def{
+DInst(inst)=>self.inst(v,inst)
+DParam(_,_)=>{}
+}
+}
+let term=self.f.blocks[b].term.unwrap_or(sir.Term.TUnreachable)
+match term{
+TJump(t,args)=>self.jump(t,args)
+TBranch(c,t,ta,e,ea)=>{
+self.get(c)
+self.op(167)
+self.op(4)
+self.op(64)
+self.depth+=1
+self.ctx.push((2,0))
+self.jump(t,ta)
+self.op(5)
+self.jump(e,ea)
+let _c=self.ctx.pop()
+self.depth-=1
+self.op(11)
+}
+TSwitch(v,cases,d)=>{
+for c in cases{
+self.get(v)
+self.i64c(c.0)
+self.op(81)
+self.op(4)
+self.op(64)
+self.depth+=1
+self.ctx.push((2,0))
+self.jump(c.1,[])
+let _c=self.ctx.pop()
+self.depth-=1
+self.op(11)
+}
+self.jump(d,[])
+}
+TReturn(v)=>{
+self.get(v)
+let want=result_type(self.f)
+self.coerce(v,want)
+self.op(15)
+}
+TTrap(msg,_)=>self.trap(msg)
+TUnreachable=>self.trap("entered unreachable code")
+}
+}
+// The edge to block `t`: its parameters get `args` (all read first), then the code goes on there.
+fn jump(mut self,t:Int,args:List[Int]){
+let params=self.f.blocks[t].params
+for k in 0..args.len(){
+if k<params.len(){
+self.get(args[k])
+let want=vtype(self.ty(params[k]))
+self.coerce(args[k],want)
+}
+}
+var k=params.len()-1
+while k>=0{
+self.set(params[k])
+k-=1
+}
+let from=self.cur
+if not self.structured{
+self.i32c(t)
+self.set_s(0)
+self.op(12)
+uleb(mut self.code,self.f.blocks.len()-1-from+self.depth)
+return
+}
+if self.sh.num[t]<=self.sh.num[from] or self.sh.merge[t]{
+// A loop around, or a block followed by `t`.
+let kind=if self.sh.num[t]<=self.sh.num[from]{0}else{1}
+var depth=0
+var i=self.ctx.len()-1
+while i>=0{
+if self.ctx[i].0==kind and self.ctx[i].1==t{
+depth=self.ctx.len()-1-i
+break
+}
+i-=1
+}
+self.op(12)
+uleb(mut self.code,depth)
+}else{
+// Only this edge enters `t`: its code goes here.
+self.tree(t)
+self.cur=from
+}
+}
+fn inst(mut self,v:Int,inst:sir.Inst){
+match inst{
+IConst(c)=>{
+match c{
+KInt(x)=>self.i64c(x)
+KBool(b)=>self.i64c(if b{1}else{0})
+KChar(x)=>self.i64c(x)
+KUnit=>self.i64c(0)
+KFloat(x)=>self.f64c(x)
+KStr(s)=>{
+let a=self.m.string(s)
+self.i64c(a)
+}
+}
+self.set(v)
+}
+IBin(op,x,y)=>{
+if self.is_float(x){
+self.fbin(v,op,x,y)
+}else{
+let t=self.int_ty(x)
+self.ibin(v,op,x,y,t)
+}
+}
+IUn(op,x)=>self.un(v,op,x)
+ICall(fid,args)=>{
+let callee=self.funcs[fid]
+for k in 0..args.len(){
+self.get(args[k])
+if k<callee.params.len(){
+let want=vtype(callee.params[k])
+self.coerce(args[k],want)
+}
+}
+let k=self.index[fid]
+self.call(k)
+// A result of type `Never` may stand where the callee has another class.
+let have=result_type(callee)
+if have!=vtype(self.ty(v)){
+self.op(if have==WF64{189}else{191})
+}
+self.set(v)
+}
+ICallIndirect(c,args)=>self.call_closure(v,c,args)
+IStruct(_,xs)=>self.build(v,xs)
+ITuple(xs)=>self.build(v,xs)
+IVariant(adt,tag,xs)=>self.variant(v,adt,tag,xs)
+IReuse(old,adt,tag,xs)=>{
+// Unique: the fields were taken, so the memory takes the new variant as it is.
+self.addr(old)
+self.mem(41,3,0)
+self.i64c(1)
+self.op(81)
+self.op(4)
+self.op(64)
+self.get(old)
+self.set(v)
+self.addr(v)
+self.i64c(tag)
+self.mem(55,3,8)
+for k in 0..xs.len(){
+self.store_at(v,16+8*k,xs[k])
+}
+self.op(5)
+// Shared (or static): one reference less, and a new frame.
+self.addr(old)
+self.tee_s(1)
+self.mem(41,3,0)
+self.tee_s(2)
+self.i64c(0)
+self.op(89)
+self.op(4)
+self.op(64)
+self.get_s(1)
+self.get_s(2)
+self.i64c(1)
+self.op(125)
+self.mem(55,3,0)
+self.op(11)
+self.variant(v,adt,tag,xs)
+self.op(11)
+}
+ITag(x)=>{
+if self.is_heap(self.ty(x)){
+self.addr(x)
+self.mem(41,3,8)
+}else{
+self.get(x)
+}
+self.set(v)
+}
+IField(x,i)=>self.load_field(v,x,8+8*i)
+ITupleGet(x,i)=>self.load_field(v,x,8+8*i)
+IVariantField(x,_,i)=>self.load_field(v,x,16+8*i)
+ITakeVariantField(x,_,i)=>self.take_field(v,x,16+8*i)
+ITakeField(x,i)=>self.take_field(v,x,8+8*i)
+ISetField(x,i,y)=>self.set_field(v,x,i,y,false)
+IPutField(x,i,y)=>self.set_field(v,x,i,y,true)
+IClosure(fid,caps)=>{
+let th=self.m.thunk(fid,caps.len())
+self.alloc(v,24+8*caps.len())
+self.addr(v)
+self.i64c(th.0)
+self.mem(55,3,8)
+self.addr(v)
+self.i64c(th.1)
+self.mem(55,3,16)
+for k in 0..caps.len(){
+self.store_at(v,24+8*k,caps[k])
+}
+}
+IDup(x)=>{
+if self.is_heap(self.ty(x)){
+self.dup(x)
+}
+}
+IDrop(x)=>{
+let t=self.ty(x)
+if self.is_heap(t){
+self.release(x,t)
+}
+}
+IBuiltin(name,args)=>self.builtin(v,name,args)
+ICallExtern(_,_)=>{}
+IAsm(_)=>{}
+}
+}
+// A struct or tuple of the values `xs`.
+fn build(mut self,v:Int,xs:List[Int]){
+self.alloc(v,8+8*xs.len())
+for k in 0..xs.len(){
+self.store_at(v,8+8*k,xs[k])
+}
+}
+// `v` = variant `tag` of enum `adt` with fields `xs`. A frame (`coro`) takes the size of its largest
+// variant, so that `IReuse` can build any variant in it.
+fn variant(mut self,v:Int,adt:Int,tag:Int,xs:List[Int]){
+let t=self.ty(v)
+if not self.is_heap(t){
+self.i64c(tag)
+self.set(v)
+}else if xs.is_empty(){
+let a=self.m.unit_variant(tag)
+self.i64c(a)
+self.set(v)
+}else{
+let n=frame_fields(self.cx,adt).unwrap_or(xs.len())
+self.alloc(v,16+8*n)
+self.addr(v)
+self.i64c(tag)
+self.mem(55,3,8)
+for k in 0..xs.len(){
+self.store_at(v,16+8*k,xs[k])
+}
+}
+}
+// `v = [obj + off]` with a new reference to a heap value.
+fn load_field(mut self,v:Int,obj:Int,off:Int){
+self.load_into(v,obj,off)
+if self.is_heap(self.ty(v)){
+self.dup(v)
+}
+}
+// A field load that leaves the reference in the object when it is unique (`ITakeField`).
+fn take_field(mut self,v:Int,obj:Int,off:Int){
+self.load_into(v,obj,off)
+if self.is_heap(self.ty(v)){
+self.addr(obj)
+self.mem(41,3,0)
+self.i64c(1)
+self.op(82)
+self.op(4)
+self.op(64)
+self.dup(v)
+self.op(11)
+}
+}
+// Copy-on-write field update; `steal`: the old field was taken, so a unique object does not release
+// it.
+fn set_field(mut self,v:Int,x:Int,i:Int,y:Int,steal:Bool){
+let fields=field_types(self.cx,self.ty(x))
+let off=8+8*i
+self.addr(x)
+self.mem(41,3,0)
+self.i64c(1)
+self.op(81)
+self.op(4)
+self.op(64)
+if i<fields.len() and self.is_heap(fields[i]) and not steal{
+let d=self.m.drop_fn(fields[i])
+self.addr(x)
+self.mem(41,3,off)
+self.call(d)
+}
+self.store_at(x,off,y)
+self.get(x)
+self.set(v)
+self.op(5)
+// Shared: a copy with new references to the fields that are kept.
+self.alloc(v,8+8*fields.len())
+for k in 0..fields.len(){
+let o=8+8*k
+if k==i{
+self.store_at(v,o,y)
+continue
+}
+self.addr(v)
+self.addr(x)
+self.mem(41,3,o)
+self.mem(55,3,o)
+if self.is_heap(fields[k]){
+self.addr(x)
+self.mem(41,3,o)
+self.call_rt("dup")
+}
+}
+// The original keeps its other owners: one reference less (cannot reach zero).
+self.addr(x)
+self.addr(x)
+self.mem(41,3,0)
+self.i64c(1)
+self.op(125)
+self.mem(55,3,0)
+self.op(11)
+}
+// `v = c(args)`: the closure first, then the arguments, through the table entry at offset 8.
+fn call_closure(mut self,v:Int,c:Int,args:List[Int]){
+var params=[WI64]
+self.get(c)
+for a in args{
+self.get(a)
+params.push(vtype(self.ty(a)))
+}
+self.addr(c)
+self.mem(41,3,8)
+self.op(167)
+let ty=self.m.type_index(params,[vtype(self.ty(v))])
+self.op(17)
+uleb(mut self.code,ty)
+self.op(0)
+self.set(v)
+}
+// Trap unless the narrow integer in `v` fits type `t`.
+fn check_range(mut self,v:Int,t:types.IntTy){
+let bits=types.int_bits(t)
+if bits==64{
+return
+}
+if signed(t){
+self.get(v)
+self.i64c(64-bits)
+self.op(134)
+self.i64c(64-bits)
+self.op(135)
+self.get(v)
+self.op(82)
+}else{
+self.get(v)
+self.i64c(bits)
+self.op(136)
+self.i64c(0)
+self.op(82)
+}
+self.trap_if("integer overflow")
+}
+// Cut the integer in `v` to the width of `t` (sign- or zero-extended).
+fn wrap(mut self,v:Int,t:types.IntTy){
+let bits=types.int_bits(t)
+if bits==64{
+return
+}
+self.get(v)
+if signed(t){
+self.i64c(64-bits)
+self.op(134)
+self.i64c(64-bits)
+self.op(135)
+}else{
+self.i64c((1<<bits)-1)
+self.op(131)
+}
+self.set(v)
+}
+fn ibin(mut self,v:Int,op:sir.SBin,x:Int,y:Int,t:types.IntTy){
+let sg=signed(t)
+let wide=types.int_bits(t)==64
+match op{
+Add|Sub=>{
+let add=op==sir.SBin.Add
+self.get(x)
+self.get(y)
+self.op(if add{124}else{125})
+self.set(v)
+if not wide{
+self.check_range(v,t)
+}else if sg{
+// Overflow: the result's sign differs from both operands' (add), or the operands differ in
+// sign and the result's differs from the first (sub).
+self.get(x)
+self.get(v)
+self.op(133)
+if add{
+self.get(y)
+self.get(v)
+}else{
+self.get(x)
+self.get(y)
+}
+self.op(133)
+self.op(131)
+self.i64c(0)
+self.op(83)
+self.trap_if("integer overflow")
+}else{
+if add{
+self.get(v)
+self.get(x)
+}else{
+self.get(x)
+self.get(y)
+}
+self.op(84)
+self.trap_if("integer overflow")
+}
+}
+And|Or|Xor=>{
+self.get(x)
+self.get(y)
+self.op(match op{
+And=>131
+Or=>132
+_=>133
+})
+self.set(v)
+}
+Mul=>{
+if wide and sg{
+// Both operands within 32 bits: the product fits; otherwise the runtime checks.
+self.get(x)
+self.i64c(1<<31)
+self.op(124)
+self.get(y)
+self.i64c(1<<31)
+self.op(124)
+self.op(132)
+self.i64c(1<<32)
+self.op(84)
+self.op(4)
+self.op(WI64)
+self.get(x)
+self.get(y)
+self.op(126)
+self.op(5)
+self.get(x)
+self.get(y)
+self.call_rt("mul_s")
+self.op(11)
+self.set(v)
+return
+}
+self.get(x)
+self.get(y)
+if wide{
+self.call_rt("mul_u")
+self.set(v)
+}else{
+self.op(126)
+self.set(v)
+self.check_range(v,t)
+}
+}
+Div|Rem=>{
+let div=op==sir.SBin.Div
+self.get(y)
+self.op(80)
+self.trap_if("division by zero")
+if sg and wide{
+// i64::MIN / -1 overflows.
+self.get(y)
+self.i64c(-1)
+self.op(81)
+self.get(x)
+self.i64c(MIN64)
+self.op(81)
+self.op(113)
+self.trap_if("integer overflow")
+}
+self.get(x)
+self.get(y)
+self.op(if div and sg{127}else if div{128}else if sg{129}else{130})
+self.set(v)
+if not wide and div{
+self.check_range(v,t)
+}
+}
+Shl|Shr=>{
+let shl=op==sir.SBin.Shl
+self.get(y)
+self.i64c(types.int_bits(t))
+self.op(90)
+self.trap_if("shift amount out of range")
+self.get(x)
+self.get(y)
+self.op(if shl{134}else if sg{135}else{136})
+self.set(v)
+if shl{
+self.wrap(v,t)
+}
+}
+_=>{
+self.get(x)
+self.get(y)
+self.op(match op{
+Eq=>81
+Ne=>82
+Lt=>if sg{83}else{84}
+Gt=>if sg{85}else{86}
+Le=>if sg{87}else{88}
+_=>if sg{89}else{90}
+})
+self.op(173)
+self.set(v)
+}
+}
+}
+fn fbin(mut self,v:Int,op:sir.SBin,x:Int,y:Int){
+if op==sir.SBin.Rem{
+// x - trunc(x / y) * y, as natively.
+self.get(x)
+self.get(x)
+self.get(y)
+self.op(163)
+self.op(157)
+self.get(y)
+self.op(162)
+self.op(161)
+self.set(v)
+return
+}
+self.get(x)
+self.get(y)
+let code=match op{
+Add=>160
+Sub=>161
+Mul=>162
+Div=>163
+Eq=>97
+Ne=>98
+Lt=>99
+Gt=>100
+Le=>101
+_=>102
+}
+self.op(code)
+if code<160{
+self.op(173)
+}
+self.set(v)
+}
+fn un(mut self,v:Int,op:sir.SUn,x:Int){
+if self.is_float(x){
+self.get(x)
+self.op(154)
+self.set(v)
+return
+}
+let t=self.int_ty(x)
+let bits=types.int_bits(t)
+match op{
+Neg=>{
+if bits==64{
+self.get(x)
+self.i64c(MIN64)
+self.op(81)
+self.trap_if("integer overflow")
+}
+self.i64c(0)
+self.get(x)
+self.op(125)
+self.set(v)
+self.check_range(v,t)
+}
+Not=>{
+self.get(x)
+self.i64c(1)
+self.op(133)
+self.set(v)
+}
+BitNot=>{
+self.get(x)
+self.i64c(-1)
+self.op(133)
+if not signed(t) and bits<64{
+self.i64c((1<<bits)-1)
+self.op(131)
+}
+self.set(v)
+}
+}
+}
+// `x.to[T]()` between numeric types, trapping when the value does not fit.
+fn convert(mut self,v:Int,x:Int){
+let msg="value does not fit in the target type"
+let from=self.ty(x)
+let to=self.ty(v)
+match from{
+TInt(src)=>{
+match to{
+TInt(dst)=>{
+let sb=types.int_bits(src)
+let db=types.int_bits(dst)
+let hi=if db==64{MAX64}else if signed(dst){(1<<(db-1))-1}else{(1<<db)-1}
+if signed(src){
+if not signed(dst){
+self.get(x)
+self.i64c(0)
+self.op(83)
+self.trap_if(msg)
+}else if db<sb{
+self.get(x)
+self.i64c(-(1<<(db-1)))
+self.op(83)
+self.trap_if(msg)
+}
+if db<64 and(db<sb or not signed(dst)){
+self.get(x)
+self.i64c(hi)
+self.op(85)
+self.trap_if(msg)
+}
+}else if(signed(dst)and db<=sb)or(not signed(dst)and db<sb){
+// Unsigned source: only the upper bound can fail.
+self.get(x)
+self.i64c(hi)
+self.op(86)
+self.trap_if(msg)
+}
+self.get(x)
+self.set(v)
+}
+TFloat(dst)=>{
+self.get(x)
+self.op(if src==types.IntTy.U64{186}else{185})
+if dst==types.FloatTy.F32{
+self.op(182)
+self.op(187)
+}
+self.set(v)
+}
+_=>{}
+}
+}
+TFloat(_)=>{
+match to{
+TFloat(dst)=>{
+self.get(x)
+if dst==types.FloatTy.F32{
+self.op(182)
+self.op(187)
+}
+self.set(v)
+}
+TInt(dst)=>{
+// Fits after truncation: lo - 1 < x < hi + 1 (NaN fails both).
+let b=types.int_bits(dst)
+self.get(x)
+if b==64 and signed(dst){
+self.f64c(-pow2(63))
+self.op(102)
+}else{
+self.f64c(if signed(dst){-pow2(b-1)-1.0}else{-1.0})
+self.op(100)
+}
+self.op(69)
+self.trap_if(msg)
+self.get(x)
+self.f64c(if signed(dst){pow2(b-1)}else{pow2(b)})
+self.op(99)
+self.op(69)
+self.trap_if(msg)
+self.get(x)
+self.op(if dst==types.IntTy.U64{177}else{176})
+self.set(v)
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
+fn elem_of(self,list:Int)->types.Ty{
+match self.ty(list){
+TBuiltin(_,a)=>a[0]
+_=>types.Ty.TError
+}
+}
+fn builtin(mut self,v:Int,name:Str,args:List[Int]){
+match name{
+"io.print"|"io.eprint"=>{
+self.get(args[0])
+self.call_rt(if name=="io.print"{"print"}else{"eprint"})
+self.i64c(0)
+self.set(v)
+}
+"list"=>{
+let n=args.len()
+self.alloc(v,24+8*n)
+self.addr(v)
+self.i64c(n)
+self.mem(55,3,8)
+self.addr(v)
+self.i64c(n)
+self.mem(55,3,16)
+for k in 0..n{
+self.store_at(v,24+8*k,args[k])
+}
+}
+"List.with_capacity"|"List.zeros"=>{
+self.get(args[0])
+self.i64c(if name=="List.zeros"{1}else{0})
+self.call_rt("list_new")
+self.set(v)
+}
+"len"|"List.len"|"Str.byte_len"|"Bytes.len"=>{
+self.addr(args[0])
+self.mem(41,3,8)
+self.set(v)
+}
+"List.is_empty"=>{
+self.addr(args[0])
+self.mem(41,3,8)
+self.op(80)
+self.op(173)
+self.set(v)
+}
+"Str.len"=>self.rt_call(v,"str_len",args,[])
+"index"|"index_unchecked"=>{
+if name=="index"{
+self.get(args[1])
+self.addr(args[0])
+self.mem(41,3,8)
+self.op(90)
+self.trap_if("index out of bounds")
+}
+self.addr(args[0])
+self.get(args[1])
+self.op(167)
+self.i32c(3)
+self.op(116)
+self.op(106)
+if self.is_float(v){
+self.mem(43,3,24)
+}else{
+self.mem(41,3,24)
+}
+self.set(v)
+if self.is_heap(self.ty(v)){
+self.dup(v)
+}
+}
+"List.push"|"List.insert"|"List.remove"|"List.set"=>self.list_change(v,name,args)
+"concat"=>{
+let n=args.len()
+if n<=CONCAT_MAX{
+for k in 0..n{
+self.i32c(CONCAT_AT+8*k)
+self.get(args[k])
+self.mem(55,3,0)
+}
+self.i32c(CONCAT_AT)
+self.i64c(n)
+self.call_rt("concat")
+self.set(v)
+}else{
+self.i64c(8*n)
+self.call_rt("alloc")
+self.set_s(3)
+for k in 0..n{
+self.get_s(3)
+self.op(167)
+self.get(args[k])
+self.mem(55,3,8*k)
+}
+self.get_s(3)
+self.op(167)
+self.i64c(n)
+self.call_rt("concat")
+self.set(v)
+self.get_s(3)
+self.call_rt("free")
+}
+}
+"show"=>{
+match self.ty(args[0]){
+TInt(it)=>self.rt_call(v,"show_int",args,[if signed(it){1}else{0}])
+TChar=>self.rt_call(v,"show_char",args,[])
+_=>{
+let t=self.m.string("true")
+let f=self.m.string("false")
+self.i64c(t)
+self.i64c(f)
+self.get(args[0])
+self.op(167)
+self.op(27)
+self.set(v)
+}
+}
+}
+"eq"=>{
+match self.ty(args[0]){
+TBuiltin(_,a)=>{
+let strings=a[0]==types.Ty.TStr
+self.rt_call(v,"list_eq",args,[if strings{1}else{0}])
+}
+_=>self.rt_call(v,"str_eq",args,[])
+}
+}
+"cmp"=>self.rt_call(v,"str_cmp",args,[])
+"panic"|"task.sys_fail"=>{
+self.get(args[0])
+self.call_rt("trap")
+self.op(0)
+}
+"env.args"=>self.rt_call(v,"args",args,[])
+"env.sys_get"=>self.rt_call(v,"env_get",args,[])
+"time.sys_monotonic"|"task.sys_now"=>self.rt_call(v,"monotonic",args,[])
+"time.sys_wall"=>self.rt_call(v,"wall",args,[])
+"time.sys_sleep"|"task.sys_pause"=>{
+self.get(args[0])
+self.call_rt("sleep")
+self.i64c(0)
+self.set(v)
+}
+"List.sum"=>{
+let f=self.is_float(v)
+self.rt_call(v,if f{"sum_float"}else{"sum_int"},args,[])
+}
+"task.sys_global"=>{
+self.i32c(TASK_WORD)
+self.mem(41,3,0)
+self.set(v)
+}
+"task.sys_set_global"=>{
+self.i32c(TASK_WORD)
+self.get(args[0])
+self.mem(55,3,0)
+self.i64c(0)
+self.set(v)
+}
+"task.sys_box"|"task.sys_unbox"=>{
+self.get(args[0])
+let from=self.is_float(args[0])
+let to=self.is_float(v)
+if from and not to{
+self.op(189)
+}else if to and not from{
+self.op(191)
+}
+self.set(v)
+}
+"task.sys_try_step"=>self.call_closure(v,args[0],[args[1],args[2]])
+"task.sys_poll"=>self.rt_call(v,"poll_none",args,[])
+"task.sys_rethrow"=>self.trap("a task failed")
+"Float.from_bits"=>{
+self.get(args[0])
+self.op(191)
+self.set(v)
+}
+"Float.bits"=>{
+self.get(args[0])
+self.op(189)
+self.set(v)
+}
+"F32.bits"=>{
+// F32 values are held as WF64: narrow, then the 32 bits.
+self.get(args[0])
+self.op(182)
+self.op(188)
+self.op(173)
+self.set(v)
+}
+"memo.load"=>{
+self.addr(args[0])
+self.mem(41,3,0)
+self.set(v)
+}
+"memo.store"=>{
+self.addr(args[0])
+self.get(args[1])
+self.mem(55,3,0)
+self.i64c(0)
+self.set(v)
+}
+"Str.byte_at"|"Bytes.byte_at"=>self.rt_call(v,"byte_at",args,[])
+"Char.code"|"Char.from_code_unchecked"=>{
+self.get(args[0])
+self.set(v)
+}
+"Str.byte_slice"=>self.rt_call(v,"byte_slice",args,[])
+"Bytes.slice"=>self.rt_call(v,"bytes_slice",args,[])
+"Bytes.of"=>self.rt_call(v,"bytes_of",args,[])
+// The same object, as the other type: one more reference.
+"Str.to_bytes"|"Bytes.text_unchecked"=>{
+self.get(args[0])
+self.set(v)
+self.dup(v)
+}
+"Str.join_all"|"Bytes.join_all"=>{
+// The list's elements are the addresses `concat` takes.
+self.addr(args[0])
+self.i32c(24)
+self.op(106)
+self.addr(args[0])
+self.mem(41,3,8)
+self.call_rt("concat")
+self.set(v)
+}
+"slice"=>{
+if self.ty(args[0])==types.Ty.TStr{
+self.rt_call(v,"str_slice",args,[])
+}else{
+let heap=self.is_heap(self.elem_of(args[0]))
+self.rt_call(v,"list_slice",args,[if heap{1}else{0}])
+}
+}
+"math.sqrt"=>{
+self.get(args[0])
+self.op(159)
+self.set(v)
+}
+_=>{
+if name.ends_with(".to"){
+self.convert(v,args[0])
+}else if name.starts_with("memo.table."){
+var off=MEMO_BASE
+for x in self.m.memo{
+if x.0==name{
+off=x.1
+break
+}
+}
+self.i64c(off)
+self.set(v)
+}else{
+// `wrap_add`, `wrap_sub`, `wrap_mul`: the 64-bit operation, then the type's width.
+self.get(args[0])
+self.get(args[1])
+self.op(if name.ends_with("add"){124}else if name.ends_with("sub"){125}else{126})
+self.set(v)
+let t=self.int_ty(v)
+self.wrap(v,t)
+}
+}
+}
+}
+// `List.push`, `insert`, `remove` and `set`: push (and set of a scalar element) in place when the list
+// is unique and has room (in range); the runtime grows or copies.
+fn list_change(mut self,v:Int,name:Str,args:List[Int]){
+let elem=self.elem_of(args[0])
+let heap=self.is_heap(elem)
+let fast=name=="List.push" or(name=="List.set" and not heap)
+if fast{
+let push=name=="List.push"
+self.addr(args[0])
+self.tee_s(1)
+self.mem(41,3,0)
+self.i64c(1)
+self.op(81)
+if push{
+self.get_s(1)
+self.mem(41,3,8)
+self.tee_s(2)
+self.get_s(1)
+self.mem(41,3,16)
+}else{
+self.get(args[1])
+self.get_s(1)
+self.mem(41,3,8)
+}
+self.op(84)
+self.op(113)
+self.op(4)
+self.op(64)
+self.get_s(1)
+if push{
+self.get_s(2)
+}else{
+self.get(args[1])
+}
+self.op(167)
+self.i32c(3)
+self.op(116)
+self.op(106)
+let e=args[args.len()-1]
+self.get(e)
+if self.is_float(e){
+self.op(189)
+}
+self.mem(55,3,24)
+if push{
+self.get_s(1)
+self.get_s(2)
+self.i64c(1)
+self.op(124)
+self.mem(55,3,8)
+if heap{
+self.dup(e)
+}
+}
+self.get(args[0])
+self.set(v)
+self.op(5)
+}
+for a in args{
+self.get(a)
+if self.is_float(a){
+self.op(189)
+}
+}
+self.i64c(if heap{1}else{0})
+self.call_rt(match name{
+"List.push"=>"list_push"
+"List.insert"=>"list_insert"
+"List.remove"=>"list_remove"
+_=>"list_set"
+})
+self.set(v)
+if fast{
+self.op(11)
+}
+if name=="List.set" and heap{
+// The replaced element.
+let d=self.m.drop_fn(elem)
+self.i32c(SET_OLD)
+self.mem(41,3,0)
+self.call(d)
+}
+}
+// `v = name(args, extra...)` of a runtime function.
+fn rt_call(mut self,v:Int,name:Str,args:List[Int],extra:List[Int]){
+for a in args{
+self.get(a)
+}
+for x in extra{
+self.i64c(x)
+}
+self.call_rt(name)
+self.set(v)
+}
+}
+// ------------------------------------------------------------ generated functions
+fn op_get(mut c:List[Int],k:Int){
+c.push(32)
+uleb(mut c,k)
+}
+fn op_mem(mut c:List[Int],op:Int,align:Int,off:Int){
+c.push(op)
+c.push(align)
+uleb(mut c,off)
+}
+fn op_call(mut c:List[Int],k:Int){
+c.push(16)
+uleb(mut c,k)
+}
+// Release the field at `off` of the object whose address is local 1, when its type `ft` is a heap type.
+fn release_at(mut m:Module,cx:tyctx.Cx,mut c:List[Int],off:Int,ft:types.Ty){
+if rc.is_heap(cx,ft){
+let d=m.drop_fn(ft)
+op_get(mut c,1)
+op_mem(mut c,41,3,off)
+op_call(mut c,d)
+}
+}
+// `drop(o)` of heap type `t`: one reference less; at zero the children are released and the object
+// freed. Locals: 0 the object, 1 its address, 2 its count, 3 a counter.
+fn gen_drop(mut m:Module,cx:tyctx.Cx,t:types.Ty)->Defined{
+var c:List[Int]=[]
+op_get(mut c,0)
+c.push(167)
+c.push(34)
+uleb(mut c,1)
+op_mem(mut c,41,3,0)
+c.push(34)
+uleb(mut c,2)
+c.push(66)
+sleb(mut c,0)
+c.push(83)
+append(mut c,[4,64,15,11])
+op_get(mut c,1)
+op_get(mut c,2)
+c.push(66)
+sleb(mut c,1)
+c.push(125)
+c.push(34)
+uleb(mut c,2)
+op_mem(mut c,55,3,0)
+op_get(mut c,2)
+c.push(80)
+c.push(69)
+append(mut c,[4,64,15,11])
+match t{
+TFn(_,_,_)=>{
+// A closure knows how to release its captures (and frees itself).
+op_get(mut c,0)
+op_get(mut c,1)
+op_mem(mut c,41,3,16)
+c.push(167)
+let k=m.type_index([WI64],[])
+c.push(17)
+uleb(mut c,k)
+c.push(0)
+c.push(15)
+}
+TBuiltin(b,a)=>{
+if b==types.BuiltinTy.List{
+let et=a[0]
+if rc.is_heap(cx,et){
+let d=m.drop_fn(et)
+append(mut c,[2,64,3,64])
+op_get(mut c,3)
+op_get(mut c,1)
+op_mem(mut c,40,2,8)
+c.push(79)
+c.push(13)
+uleb(mut c,1)
+op_get(mut c,1)
+op_get(mut c,3)
+c.push(65)
+sleb(mut c,3)
+c.push(116)
+c.push(106)
+op_mem(mut c,41,3,24)
+op_call(mut c,d)
+op_get(mut c,3)
+c.push(65)
+sleb(mut c,1)
+c.push(106)
+c.push(33)
+uleb(mut c,3)
+c.push(12)
+uleb(mut c,0)
+append(mut c,[11,11])
+}
+}
+}
+TAdt(_,_)=>{
+if is_enum(cx,t){
+let variants=variant_types(cx,t)
+for vi in 0..variants.len(){
+let fields=variants[vi]
+if not fields.any(|f|rc.is_heap(cx,f)){
+continue
+}
+op_get(mut c,1)
+op_mem(mut c,41,3,8)
+c.push(66)
+sleb(mut c,vi)
+c.push(81)
+append(mut c,[4,64])
+for k in 0..fields.len(){
+release_at(mut m,cx,mut c,16+8*k,fields[k])
+}
+c.push(11)
+}
+}else{
+let fields=field_types(cx,t)
+for k in 0..fields.len(){
+release_at(mut m,cx,mut c,8+8*k,fields[k])
+}
+}
+}
+TTuple(_)=>{
+let fields=field_types(cx,t)
+for k in 0..fields.len(){
+release_at(mut m,cx,mut c,8+8*k,fields[k])
+}
+}
+_=>{}
+}
+op_get(mut c,0)
+op_call(mut c,m.rt_index("free"))
+c.push(11)
+let ty=m.type_index([WI64],[])
+var mine=0
+for d in m.drops{
+if d.0==t{
+mine=d.1
+}
+}
+Defined{ty:ty,locals:group_locals([WI32,WI64,WI32]),code:c,name:"drop.{mine}"}
+}
+// The trampoline of closure function `f` with `n` captures (the closure, then the arguments: the
+// captures are loaded and `f` called) and the release of its captures (entered with the count at zero).
+fn gen_thunk(mut m:Module,f:sir.Func,fid:Int,n:Int,index:List[Int],cx:tyctx.Cx)->(Defined,Defined){
+var c:List[Int]=[]
+for k in 0..n{
+if k<f.params.len(){
+op_get(mut c,0)
+c.push(167)
+if vtype(f.params[k])==WF64{
+op_mem(mut c,43,3,24+8*k)
+}else{
+op_mem(mut c,41,3,24+8*k)
+}
+}
+}
+var params=[WI64]
+for k in n..f.params.len(){
+op_get(mut c,k-n+1)
+params.push(vtype(f.params[k]))
+}
+op_call(mut c,index[fid])
+c.push(11)
+let ty=m.type_index(params,[result_type(f)])
+let tramp=Defined{ty:ty,locals:group_locals([]),code:c,name:"{f.name}.closure"}
+var d:List[Int]=[]
+for k in 0..n{
+if k<f.params.len() and rc.is_heap(cx,f.params[k]){
+let dk=m.drop_fn(f.params[k])
+op_get(mut d,0)
+d.push(167)
+op_mem(mut d,41,3,24+8*k)
+op_call(mut d,dk)
+}
+}
+op_get(mut d,0)
+op_call(mut d,m.rt_index("free"))
+d.push(11)
+let ty2=m.type_index([WI64],[])
+(tramp,Defined{ty:ty2,locals:group_locals([]),code:d,name:"{f.name}.captures"})
+}

@@ -17,7 +17,7 @@ USAGE:
     siq semver                        Check the version against the API recorded by `lock --release`
     siq check [--json|--brief] [file.sq...]
                                       Check files and report diagnostics (--brief: one line each)
-    siq build [file.sq] [-o out] [--target windows|linux|macos] [--check-leaks] [-g]
+    siq build [file.sq] [-o out] [--target windows|linux|macos|freestanding|wasm] [--check-leaks] [-g]
                                       Compile to a native executable (default: host;
                                       -g: with debug information for debuggers)
     (build, run, test, sir, code) [--no-opt | --opt=fold,params,branch,cfg,dce,sroa,inline,loop,pure,memo]
@@ -342,7 +342,7 @@ fn build(args: &[String]) -> ExitCode {
         Some(t) => match Target::parse(t) {
             Some(t) => t,
             None => {
-                eprintln!("error: unknown target `{t}`; expected `windows`, `linux`, `macos` or `freestanding`");
+                eprintln!("error: unknown target `{t}`; expected `windows`, `linux`, `macos`, `freestanding` or `wasm`");
                 return ExitCode::from(2);
             }
         },
@@ -378,10 +378,10 @@ fn build(args: &[String]) -> ExitCode {
         None => match &package {
             Some(pkg) => {
                 let _ = std::fs::create_dir_all(pkg.target_dir());
-                let ext = if linux { "" } else { ".exe" };
+                let ext = if target == Target::Wasm { ".wasm" } else if linux { "" } else { ".exe" };
                 pkg.target_dir().join(format!("{}{ext}", pkg.manifest.name)).to_string_lossy().into_owned()
             }
-            None => std::path::Path::new(&path).with_extension(if linux { "" } else { "exe" }).to_string_lossy().into_owned(),
+            None => std::path::Path::new(&path).with_extension(if target == Target::Wasm { "wasm" } else if linux { "" } else { "exe" }).to_string_lossy().into_owned(),
         },
     };
     let file = match load(&path) {
@@ -423,7 +423,12 @@ fn build(args: &[String]) -> ExitCode {
         },
         Err(errs) => {
             for e in errs {
-                eprintln!("error: {e}");
+                // A diagnostic with a code carries its own head (`error[E0218]: ...`).
+                if e.starts_with("error[") {
+                    eprintln!("{e}");
+                } else {
+                    eprintln!("error: {e}");
+                }
             }
             ExitCode::FAILURE
         }

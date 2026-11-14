@@ -15,7 +15,7 @@ Markers: **[open]** not yet decided, **[measure]** to be validated by benchmarks
 **No runtime layer.** Output is plain machine code: no interpreter, no VM, no garbage collector. The `freestanding` target needs no operating system at all.
 
 **Backend.** SIR (Siqod IR, SSA form) → machine IR → instruction selection → register allocation → encoding.
-- Targets: x86-64 first, then ARM64, RISC-V, WASM (emitted directly as binary).
+- Targets: x86-64 first, then ARM64, RISC-V, WASM (emitted directly as binary; `--target wasm`, §11).
 - Linker writes PE/COFF, ELF and Mach-O. Cross-compilation works out of the box: `siq build --target linux-x64` on Windows.
 - Two optimization levels from the same backend: `dev` (fast compile) and `release`.
 - Inline `asm` for code that must talk to the CPU directly.
@@ -415,6 +415,14 @@ The standard library is Siqod source shipped inside `siq`. `core` (methods of `L
 Targets: `native` (Windows, Linux, macOS, iOS, Android), `wasm` (browser, WASI), `freestanding` (kernels, microcontrollers; `core` plus optional `alloc`).
 
 `siq build --target freestanding` (x86-64 today) writes a static ELF image that makes no system call: its entry `_start` is a function a boot loader (or a test) calls, returning the status in rax (0, or 101 after a trap) and the address of the console in rdx. `io.print` and traps write to the console, a buffer in the image's data (a length word, then 64 KiB); memory comes from a 256 MiB arena in the data, in the size classes of the Linux allocator. Tasks need nothing more (§7), so `std.task` programs run there; a program that uses files, clocks, the environment, the network or C functions is refused.
+
+`siq build --target wasm` (and `selfhost build --target wasm`, the same bytes) writes a WebAssembly 1.0 module (`NAME.wasm`) for WASI preview 1 runtimes (wasmtime, wasmer, node's `wasi`): no proposal beyond the first standard (no multi-value, bulk memory, sign extension or tail calls; nothing measured needed them), imports from `wasi_snapshot_preview1` only, exports `memory` and `_start`. It comes from SIR directly (`wasm.rs`, `wasm.sq`):
+- Every SIR value is a local: integers, booleans, characters and addresses an i64 (signed types sign-extended, unsigned ones zero-extended, as in native registers), floats an f64 (`F32` held as `F64`). Arithmetic, conversions and bounds trap where native code does, with its messages.
+- Control flow is structured where the graph is reducible (Ramsey, "Beyond Relooper", 2022: a `loop` at each back-edge target, a `block` before each block with two or more forward edges, everything else nested in its dominator); a function with a loop entered elsewhere than at its head (`coro` resumes inside loops) runs its blocks as the arms of one `br_table` in a loop instead.
+- Memory is the native layout in linear memory (§4), addresses as i64 values; closures hold indices into the module's table (trampoline and capture release), and drop functions are generated per type as natively. The heap grows with `memory.grow` in 1 MiB chunks with the size classes of the Linux allocator; large blocks are reused best-fit, since memory cannot shrink.
+- The runtime (output, traps, the allocator, the string and list helpers, arguments, the environment, clocks, sleeping) is one text in a subset of the WebAssembly text format, `compiler/std/wasm.wat`, that both compilers assemble, rather than code mirrored twice: the Siqod compiler reads it from its library directory.
+- A trap writes `error: message` to standard error and ends the program with status 101 (`proc_exit`); there is no call trace (the module cannot walk its own stack), and a recursion too deep for the runtime's stack is the runtime's own trap. `--check-leaks` ends with 102 as natively.
+- `std.task` works unchanged: tasks are state machines (§7) and the scheduler's poll has no sockets to wait for. Sockets, files, C functions, raw memory (`Ptr`) and `asm` are refused with `E0218`. There is no browser host yet: a JavaScript host would provide the same imports.
 
 ```siqod
 @layout(c)
