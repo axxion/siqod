@@ -1,13 +1,18 @@
 //! The macOS AArch64 target: every program that builds for Linux builds for macOS, into a Mach-O image
 //! whose code signature covers it; on an Apple Silicon Mac the programs run and print what the
-//! interpreter prints (`bench/perf/scaled.py` checks the scaled workloads against Rust there).
+//! interpreter prints (`bench/perf/scaled.py` checks the scaled workloads against Rust there). The images are
+//! built by the compiler under test.
+
+mod common;
 
 use std::path::{Path, PathBuf};
 
-use siqod::codegen::Target;
-use siqod::driver;
-use siqod::lower::Options;
-use siqod::source::SourceFile;
+/// The targets `siq build --target` names.
+#[derive(Clone, Copy)]
+enum Target {
+    Linux,
+    MacOS,
+}
 
 fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
     let mut entries: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
@@ -33,10 +38,10 @@ fn programs() -> Vec<PathBuf> {
 }
 
 fn executable(text: &str, target: Target, check_leaks: bool) -> Option<Result<Vec<u8>, Vec<String>>> {
-    let file = SourceFile::new("t.sq", text);
-    let mut diags = vec![];
-    let (prog, mut cx) = driver::build(&file, &mut diags, Options::default())?;
-    Some(siqod::codegen::executable(&prog, &mut cx, target, siqod::runtime::RuntimeOptions { check_leaks, debug: false }))
+    common::build_target("t.sq", text, match target {
+        Target::Linux => "linux",
+        Target::MacOS => "macos",
+    }, check_leaks)
 }
 
 fn u32_at(b: &[u8], at: usize) -> u32 {
@@ -112,16 +117,12 @@ fn programs_run_on_macos_like_on_the_interpreter() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
         let native = std::process::Command::new(&exe).current_dir(&dir).output().unwrap();
-        let t = text.clone();
-        let (out, trap) = driver::with_big_stack(move || {
-            let file = SourceFile::new("t.sq", t);
-            let mut diags = vec![];
-            let (prog, cx) = driver::build(&file, &mut diags, Options::default()).unwrap();
-            let mut it = siqod::interp::Interp::new(&prog, &cx);
-            let r = it.call(prog.main.unwrap(), vec![]);
-            let out = it.out.borrow().clone();
-            (out, r.err().map(|t| t.msg))
-        });
+        let (out, trap) = {
+            let d = common::program("t.sq", &text);
+            let o = common::siq_in(&d, &["run", "t.sq"]);
+            let _ = std::fs::remove_dir_all(&d);
+            (o.stdout, (o.status != 0).then(|| common::trap_message(&o.stderr)))
+        };
         assert_eq!(String::from_utf8_lossy(&native.stdout), out, "{name}: output");
         match trap {
             None => assert_eq!(native.status.code(), Some(0), "{name}: {}", String::from_utf8_lossy(&native.stderr)),
@@ -188,10 +189,11 @@ fn c_calls_use_eight_integer_registers() {
 #[test]
 fn debug_information_is_a_segment_of_its_own() {
     let text = "use std.io\nfn down(n: Int) -> Int !io {\n    io.print(\"{n}\")\n    if n == 0 { 0 } else { down(n - 1) + 1 }\n}\npub fn main() !io {\n    io.print(\"{down(2)}\")\n}\n";
-    let file = SourceFile::new("t.sq", text);
-    let mut diags = vec![];
-    let (prog, mut cx) = driver::build(&file, &mut diags, Options::default()).unwrap();
-    let image = siqod::codegen::executable(&prog, &mut cx, Target::MacOS, siqod::runtime::RuntimeOptions { check_leaks: false, debug: true }).unwrap();
+    let d = common::program("t.sq", text);
+    let o = common::siq_in(&d, &["build", "t.sq", "--target", "macos", "-g", "-o", "image.out"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    let image = std::fs::read(d.join("image.out")).unwrap();
+    let _ = std::fs::remove_dir_all(&d);
     check_image("debug", &image);
     let (ncmds, mut at) = (u32_at(&image, 16), 32);
     let mut segments = vec![];

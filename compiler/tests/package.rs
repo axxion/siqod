@@ -1,10 +1,12 @@
 //! Packages: `siq new`, the manifest, and commands that work from a package directory.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 fn siq(dir: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_siq")).current_dir(dir).args(args).output().unwrap()
+    Command::new(common::siq()).current_dir(dir).args(args).output().unwrap()
 }
 
 fn text(b: &[u8]) -> String {

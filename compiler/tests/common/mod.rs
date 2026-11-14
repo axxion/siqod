@@ -1,0 +1,271 @@
+//! The compiler under test, driven through its command line, for the tests that compile and run programs.
+//!
+//! By default it is the Siqod compiler (`selfhost/`, the compiler of record), built once by the Rust one and kept
+//! in `selfhost/target` under a name that changes with its sources. `SIQ=path` runs the same tests against
+//! another executable: `SIQ=compiler/target/release/siq cargo test --release` checks the Rust compiler with them.
+#![allow(dead_code)]
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+/// The repository root.
+pub fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
+}
+
+/// The compiler under test.
+pub fn siq() -> PathBuf {
+    static EXE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    EXE.get_or_init(|| match std::env::var_os("SIQ") {
+        Some(p) if !p.is_empty() => std::fs::canonicalize(&p).unwrap_or_else(|e| panic!("SIQ={}: {e}", Path::new(&p).display())),
+        _ => build_siqod(),
+    })
+    .clone()
+}
+
+/// FNV-1a over the bytes.
+fn fnv(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100_0000_01b3);
+    }
+    h
+}
+
+/// The Siqod compiler as the Rust one builds it from `selfhost/`: built when its sources (or the Rust compiler)
+/// changed, else the one built before. Written under a temporary name and renamed, so concurrent runs agree.
+fn build_siqod() -> PathBuf {
+    let dir = root().join("selfhost");
+    let rust = PathBuf::from(env!("CARGO_BIN_EXE_siq"));
+    let mut files = vec![dir.join("siq.toml"), rust.clone()];
+    let mut srcs: Vec<PathBuf> = std::fs::read_dir(dir.join("src")).unwrap().map(|e| e.unwrap().path()).collect();
+    srcs.sort();
+    files.extend(srcs);
+    let mut h = 0xcbf2_9ce4_8422_2325;
+    for f in &files {
+        h = fnv(h, f.file_name().unwrap().to_string_lossy().as_bytes());
+        h = fnv(h, &std::fs::read(f).unwrap());
+    }
+    let ext = if cfg!(windows) { ".exe" } else { "" };
+    let target = dir.join("target");
+    let exe = target.join(format!("siq-test-{h:016x}{ext}"));
+    if exe.exists() {
+        return exe;
+    }
+    std::fs::create_dir_all(&target).unwrap();
+    let tmp = target.join(format!("siq-test-{h:016x}-{}{ext}", std::process::id()));
+    let out = Command::new(&rust).current_dir(&dir).arg("build").arg("-o").arg(&tmp).output().unwrap();
+    assert!(out.status.success(), "the Rust compiler did not build the Siqod compiler:\n{}", String::from_utf8_lossy(&out.stderr));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    if std::fs::rename(&tmp, &exe).is_err() {
+        // Another run put it there first.
+        let _ = std::fs::remove_file(&tmp);
+    }
+    exe
+}
+
+/// What a command printed, with `\r\n` as `\n`.
+pub struct Out {
+    pub status: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+pub fn text(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).replace("\r\n", "\n")
+}
+
+fn out_of(o: Output) -> Out {
+    Out { status: o.status.code().unwrap_or(-1), stdout: text(&o.stdout), stderr: text(&o.stderr) }
+}
+
+/// A new, empty directory for one test.
+pub fn scratch(tag: &str) -> PathBuf {
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("siqod-{tag}-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// `siq ARGS` in `dir`.
+pub fn siq_in(dir: &Path, args: &[&str]) -> Out {
+    out_of(Command::new(siq()).current_dir(dir).args(args).output().unwrap())
+}
+
+/// `src` written as `name` in a new directory, which is returned.
+pub fn program(name: &str, src: &str) -> PathBuf {
+    let dir = scratch(name.trim_end_matches(".sq"));
+    std::fs::write(dir.join(name), src).unwrap();
+    dir
+}
+
+/// The message of the trap a `run` ended with: the last `error: ` line, without its head.
+pub fn trap_message(stderr: &str) -> String {
+    stderr.lines().filter(|l| l.starts_with("error: ")).last().map_or(String::new(), |l| l["error: ".len()..].to_string())
+}
+
+/// `siq run NAME -- ARGS` on the interpreter: what `main` printed, or the message of its trap. A program that does
+/// not compile fails the test with its diagnostics.
+pub fn interp_named(name: &str, src: &str, args: &[&str], flags: &[&str]) -> Result<String, String> {
+    let dir = program(name, src);
+    let mut all = vec!["run", name];
+    all.extend_from_slice(flags);
+    if !args.is_empty() {
+        all.push("--");
+        all.extend_from_slice(args);
+    }
+    let o = siq_in(&dir, &all);
+    let _ = std::fs::remove_dir_all(&dir);
+    match o.status {
+        0 => Ok(o.stdout),
+        101 => Err(trap_message(&o.stderr)),
+        _ => panic!("`siq run` ended with status {}:\n{}{}", o.status, o.stdout, o.stderr),
+    }
+}
+
+/// `interp_named` for a file `t.sq`.
+pub fn interp(src: &str) -> Result<String, String> {
+    interp_named("t.sq", src, &[], &[])
+}
+
+/// `siq build NAME.sq -o OUT --check-leaks` and the flags: the executable, or what the compiler printed.
+pub fn build_exe(name: &str, src: &str, flags: &[&str]) -> Result<PathBuf, String> {
+    let dir = program(&format!("{name}.sq"), src);
+    let file = format!("{name}.sq");
+    let exe = dir.join(if flags.contains(&"wasm") { format!("{name}.wasm") } else { format!("{name}.exe") });
+    let exe_s = exe.to_string_lossy().to_string();
+    let mut all = vec!["build", file.as_str(), "-o", exe_s.as_str()];
+    all.extend_from_slice(flags);
+    let o = siq_in(&dir, &all);
+    if o.status == 0 { Ok(exe) } else { Err(format!("{}{}", o.stdout, o.stderr)) }
+}
+
+/// `siq build NAME --target TARGET [--check-leaks]`: the image, or the errors of the backend (`error[E0218]: ...`, one
+/// line each); `None` for a program that does not check or has no `main`.
+pub fn build_target(name: &str, src: &str, target: &str, check_leaks: bool) -> Option<Result<Vec<u8>, Vec<String>>> {
+    let dir = program(name, src);
+    let mut args = vec!["build", name, "--target", target, "-o", "image.out"];
+    if check_leaks {
+        args.push("--check-leaks");
+    }
+    let o = siq_in(&dir, &args);
+    let bytes = std::fs::read(dir.join("image.out"));
+    let _ = std::fs::remove_dir_all(&dir);
+    if o.status == 0 {
+        return Some(Ok(bytes.unwrap()));
+    }
+    // A diagnostic of the checker has a place (`  --> file:line:col`); the backend's errors are one line each.
+    let lines: Vec<&str> = o.stderr.lines().collect();
+    let errors: Vec<String> = lines.iter().filter(|l| l.starts_with("error")).map(|l| l.to_string()).collect();
+    let placed = lines.windows(2).any(|w| w[0].starts_with("error") && w[1].starts_with("  --> "));
+    if placed || errors.is_empty() || errors.iter().any(|e| e.contains("has no `fn main`")) {
+        return None;
+    }
+    Some(Err(errors.into_iter().map(|e| e.strip_prefix("error: ").map(str::to_string).unwrap_or(e)).collect()))
+}
+
+/// Run an executable with arguments. Linux refuses to run a file another test's child still holds open for writing
+/// (it inherited the descriptor while this one was written); that passes.
+pub fn run_exe(path: &Path, args: &[&str]) -> Output {
+    let mut tries = 0;
+    loop {
+        match Command::new(path).args(args).output() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 50 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            r => break r.unwrap(),
+        }
+    }
+}
+
+/// `siq check --json` of `src` (as `t.sq`): the code of each finding, in order.
+pub fn codes(src: &str) -> Vec<String> {
+    findings(src).into_iter().map(|f| f.0).collect()
+}
+
+/// `siq check --json` of `src` (as `t.sq`): the code and message of each finding, in order.
+pub fn findings(src: &str) -> Vec<(String, String)> {
+    let dir = program("t.sq", src);
+    let o = siq_in(&dir, &["check", "--json", "t.sq"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    let v = siqod::json::parse(o.stdout.trim()).unwrap_or_else(|| panic!("`siq check --json` printed no JSON:\n{}{}", o.stdout, o.stderr));
+    let mut out = vec![];
+    for file in v.as_array().unwrap() {
+        for d in file.get("diagnostics").and_then(|d| d.as_array()).unwrap_or(&[]) {
+            let s = |k: &str| d.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+            out.push((s("code"), s("msg")));
+        }
+    }
+    out
+}
+
+/// `siq check --json` of `src` (as `t.sq`): the diagnostics of the file.
+pub fn check_json(src: &str) -> Vec<siqod::json::Value> {
+    let dir = program("t.sq", src);
+    let o = siq_in(&dir, &["check", "--json", "t.sq"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    let v = siqod::json::parse(o.stdout.trim()).unwrap_or_else(|| panic!("`siq check --json` printed no JSON:\n{}{}", o.stdout, o.stderr));
+    v.as_array().unwrap()[0].get("diagnostics").and_then(|d| d.as_array()).unwrap().to_vec()
+}
+
+/// The text the first fix of a JSON diagnostic puts in.
+pub fn first_fix(d: &siqod::json::Value) -> String {
+    d.get("fix").and_then(|f| f.as_array()).and_then(|f| f.first()).and_then(|f| f.get("with")).and_then(|w| w.as_str()).unwrap_or_else(|| panic!("no fix in {}", d.to_json())).to_string()
+}
+
+/// The codes `siq build` of `src` (as `t.sq`) reports, `error[E0444]` and `warning[W0001]` heads in order;
+/// `comptime` evaluation runs only when building.
+pub fn build_codes(src: &str) -> Vec<String> {
+    let dir = program("t.sq", src);
+    let o = siq_in(&dir, &["build", "t.sq", "-o", "t.out"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    o.stderr
+        .lines()
+        .filter_map(|l| {
+            let rest = l.strip_prefix("error[").or_else(|| l.strip_prefix("warning["))?;
+            Some(rest.split(']').next()?.to_string())
+        })
+        .collect()
+}
+
+/// `siq check` of `src` (as `t.sq`): whether it passed, and the diagnostics as printed.
+pub fn check(src: &str) -> (bool, String) {
+    let dir = program("t.sq", src);
+    let o = siq_in(&dir, &["check", "t.sq"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    (o.status == 0, o.stderr)
+}
+
+/// One test or property of `siq test --json`.
+pub struct TestResult {
+    pub name: String,
+    pub ok: bool,
+    pub cases: Option<u64>,
+    pub error: Option<String>,
+}
+
+/// `siq test --json` of `src` (as `t.sq`).
+pub fn tests(src: &str) -> Vec<TestResult> {
+    let dir = program("t.sq", src);
+    let o = siq_in(&dir, &["test", "--json", "t.sq"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    let v = siqod::json::parse(o.stdout.trim()).unwrap_or_else(|| panic!("`siq test --json` printed no JSON:\n{}{}", o.stdout, o.stderr));
+    v.get("tests")
+        .and_then(|t| t.as_array())
+        .unwrap()
+        .iter()
+        .map(|t| TestResult {
+            name: t.get("test").and_then(|x| x.as_str()).unwrap().to_string(),
+            ok: matches!(t.get("ok"), Some(siqod::json::Value::Bool(true))),
+            cases: t.get("cases").and_then(|x| x.as_i64()).map(|n| n as u64),
+            error: t.get("error").and_then(|x| x.as_str()).map(str::to_string),
+        })
+        .collect()
+}

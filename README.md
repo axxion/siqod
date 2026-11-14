@@ -77,7 +77,7 @@ bin/siq test examples/shapes.sq
 bin/siq check --json examples/errors.sq
 ```
 
-The test suite (`cd compiler && cargo test --release`) builds the Siqod compiler with the Rust one and compares the two on every command, program and executable.
+The test suite (`cd compiler && cargo test --release`) builds the Siqod compiler with the Rust one, runs the language tests against it through its command line (`SIQ=path` names another compiler to test, such as `compiler/target/release/siq`), checks its diagnostics against the recordings in `compiler/tests/expect`, and compares the two compilers on every command, program and executable.
 
 ## Documentation
 

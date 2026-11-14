@@ -1,29 +1,13 @@
-//! Structured concurrency (`std.task`) on the interpreter.
+//! Structured concurrency (`std.task`) on the interpreter of the compiler under test.
 
-use siqod::driver;
-use siqod::interp::Interp;
-use siqod::lower::Options;
-use siqod::source::SourceFile;
+mod common;
 
 fn run(src: &'static str) -> Result<String, String> {
-    driver::with_big_stack(move || {
-        let file = SourceFile::new("t.sq", src);
-        let mut diags = vec![];
-        let Some((prog, cx)) = driver::build(&file, &mut diags, Options::default()) else {
-            panic!("{}", siqod::diag::render_human(&diags, &file));
-        };
-        let mut it = Interp::new(&prog, &cx);
-        let r = it.call(prog.main.unwrap(), vec![]);
-        let out = it.out.borrow().clone();
-        r.map(|_| out).map_err(|t| t.msg)
-    })
+    common::interp(src)
 }
 
-fn codes(src: &str) -> Vec<&'static str> {
-    let file = SourceFile::new("t.sq", src);
-    let mut diags = vec![];
-    driver::check(&file, &mut diags);
-    diags.iter().map(|d| d.code).collect()
+fn codes(src: &str) -> Vec<String> {
+    common::codes(src)
 }
 
 #[test]

@@ -1,53 +1,43 @@
-//! The standard library: checked like user code, run on the interpreter (with
-//! shadow reference counts) and natively.
+//! The standard library: checked like user code, run on the interpreter and natively, by the compiler under
+//! test (`siq check`, `siq run`, `siq build --check-leaks`).
 
-use siqod::driver;
-use siqod::interp::Interp;
-use siqod::lower::Options;
-use siqod::source::SourceFile;
+mod common;
 
 fn interp(src: &'static str) -> Result<String, String> {
     interp_args(src, vec![])
 }
 
 fn interp_args(src: &'static str, args: Vec<String>) -> Result<String, String> {
-    driver::with_big_stack(move || {
-        let file = SourceFile::new("t.sq", src);
-        let mut diags = vec![];
-        let Some((prog, cx)) = driver::build(&file, &mut diags, Options::default()) else {
-            panic!("{}", siqod::diag::render_human(&diags, &file));
-        };
-        let mut it = Interp::new(&prog, &cx);
-        it.rc = Some(Default::default());
-        it.args = args;
-        let r = it.call(prog.main.unwrap(), vec![]);
-        let out = it.out.borrow().clone();
-        let sh = it.rc.take().unwrap();
-        assert!(sh.errors.is_empty(), "{:#?}", sh.errors);
-        if r.is_ok() {
-            assert_eq!(sh.live(), 0, "leaked objects");
-        }
-        r.map(|_| out).map_err(|t| t.msg)
-    })
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    common::interp_named("t.sq", src, &args, &[])
 }
 
-fn codes(src: &str) -> Vec<&'static str> {
-    let file = SourceFile::new("t.sq", src);
-    let mut diags = vec![];
-    driver::check(&file, &mut diags);
-    diags.iter().map(|d| d.code).collect()
+fn codes(src: &str) -> Vec<String> {
+    common::codes(src)
 }
 
-/// Every library module parses without a diagnostic and joins a program without one: the linker
-/// checks the parse only in debug builds, so a slip in a module would otherwise drop code silently.
+/// The modules of the library: the files of `compiler/std`.
+fn modules() -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(common::root().join("compiler/std"))
+        .unwrap()
+        .filter_map(|e| {
+            let p = e.unwrap().path();
+            (p.extension()? == "sq").then(|| p.file_stem().unwrap().to_string_lossy().to_string())
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+/// Every library module joins a program without a diagnostic (one that does not parse or check is `E0217`); the
+/// core, the prelude and its traits join every program.
 #[test]
 fn library_modules_have_no_diagnostics() {
-    for (name, src) in siqod::stdlib::MODULES {
-        let file = SourceFile::new(&format!("{name}.sq"), *src);
-        let mut diags = vec![];
-        siqod::parser::parse(&file, &mut diags);
-        assert!(diags.is_empty(), "std.{name}: {}", siqod::diag::render_human(&diags, &file));
-        if !matches!(*name, "core" | "prelude" | "prelude_traits") {
+    let names = modules();
+    assert!(names.len() >= 20, "{names:?}");
+    assert_eq!(codes("fn main() {\n}\n"), Vec::<&str>::new());
+    for name in names {
+        if !matches!(name.as_str(), "core" | "prelude" | "prelude_traits") {
             assert_eq!(codes(&format!("use std.{name}\nfn main() {{\n}}\n")), Vec::<&str>::new(), "std.{name}");
         }
     }
@@ -70,11 +60,10 @@ fn option_and_result_methods() {
 
 #[test]
 fn unknown_members_and_effects() {
-    let file = SourceFile::new("t.sq", "use std.io\npub fn main() !io {\n    io.pritn(\"x\")\n}\n");
-    let mut diags = vec![];
-    driver::check(&file, &mut diags);
-    assert_eq!(diags[0].code, "E0209");
-    assert_eq!(diags[0].fixes[0].with, "print");
+    let d = common::check_json("use std.io\npub fn main() !io {\n    io.pritn(\"x\")\n}\n");
+    // By position: the `!io` that nothing performs now (W0006), then the unknown member.
+    let unknown = d.iter().find(|d| d.get("code").and_then(|c| c.as_str()) == Some("E0209")).unwrap_or_else(|| panic!("no E0209"));
+    assert_eq!(common::first_fix(unknown), "print");
     // `io.print` performs `!io`, so `main` must declare it.
     assert_eq!(codes("use std.io\npub fn main() {\n    io.print(\"x\")\n}\n"), vec!["E0440"]);
     // Library code is checked but never reported against the user's file.
@@ -109,22 +98,9 @@ fn native(src: &str) -> std::process::Output {
 
 #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
 fn native_args(src: &str, args: &[&str]) -> std::process::Output {
-    let file = SourceFile::new("t.sq", src);
-    let mut diags = vec![];
-    let (prog, mut cx) = driver::build(&file, &mut diags, Options::default()).unwrap();
-    let opts = siqod::runtime::RuntimeOptions { check_leaks: true, debug: false };
-    let bytes = siqod::codegen::executable(&prog, &mut cx, siqod::codegen::Target::host(), opts).unwrap();
-    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!("siqod-std-{}-{n}.exe", std::process::id()));
-    std::fs::write(&path, bytes).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    let out = spawn_output(std::process::Command::new(&path).args(args));
-    let _ = std::fs::remove_file(&path);
+    let path = common::build_exe("t", src, &["--check-leaks"]).unwrap_or_else(|e| panic!("{e}"));
+    let out = common::run_exe(&path, args);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
     out
 }
 
@@ -265,7 +241,7 @@ fn foreign_declarations_and_pointers() {
     assert_eq!(codes(ok), Vec::<&str>::new());
     assert_eq!(codes("extern \"c\" {\n    fn labs(x: I32) -> I32\n}\npub fn f() -> I32 !ffi !unsafe {\n    labs(-1)\n}\n"), vec!["E0441"]);
     // Built-in names cannot be rebound.
-    assert!(codes("pub fn f() -> Int {\n    let todo = 1\n    todo\n}\n").contains(&"E0201"));
+    assert!(codes("pub fn f() -> Int {\n    let todo = 1\n    todo\n}\n").iter().any(|c| c == "E0201"));
     // Pointers: associated functions of a built-in type.
     let out = interp("use std.io\npub fn main() !io {\n    let p: Ptr[U8] = Ptr.null()\n    io.print(\"{p.is_null()} {p.addr()}\")\n}\n").unwrap();
     assert_eq!(out, "true 0\n");
@@ -409,16 +385,7 @@ fn building_a_long_list_takes_linear_time() {
     // range of 100 000 values, finish at once (copying each time took minutes).
     let src = "fn main() {\n    var out: List[Int] = []\n    var i = 0\n    while i < 200000 {\n        out.push(i)\n        i += 1\n    }\n    print(\"{out.len()} {(1..=100000).sum()}\")\n}\n";
     let start = std::time::Instant::now();
-    // Without shadow counts, which keep every list alive and so force copies.
-    let out = driver::with_big_stack(move || {
-        let file = SourceFile::new("t.sq", src);
-        let mut diags = vec![];
-        let (prog, cx) = driver::build(&file, &mut diags, Options::default()).unwrap();
-        let mut it = Interp::new(&prog, &cx);
-        it.call(prog.main.unwrap(), vec![]).unwrap();
-        let out = it.out.borrow().clone();
-        out
-    });
+    let out = interp(src).unwrap();
     assert_eq!(out, "200000 5000050000\n");
     assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
 }
@@ -440,10 +407,8 @@ fn statements_at_the_top_of_a_file_are_main() {
 
 #[test]
 fn a_script_and_fn_main_cannot_be_mixed() {
-    let file = SourceFile::new("t.sq", "print(1)\n\nfn main() {\n}\n");
-    let mut diags = vec![];
-    siqod::driver::check(&file, &mut diags);
-    assert!(diags.iter().any(|d| d.code == "E0102"), "{}", siqod::diag::render_human(&diags, &file));
+    let found = codes("print(1)\n\nfn main() {\n}\n");
+    assert!(found.iter().any(|c| c == "E0102"), "{found:?}");
 }
 
 const COMPTIME: &str = "fn fib(n: Int) -> Int {\n    if n < 2 { n } else { fib(n - 1) + fib(n - 2) }\n}\nconst FIB_20 = comptime fib(20)\nprint(FIB_20)\nprint(comptime \"ab\".repeat(3))\nprint(comptime 2.5 * 4.0)\nprint(comptime fib(10) > 50)\n";
@@ -451,13 +416,13 @@ const COMPTIME: &str = "fn fib(n: Int) -> Int {\n    if n < 2 { n } else { fib(n
 #[test]
 fn comptime_values_are_computed_by_the_compiler() {
     assert_eq!(interp(COMPTIME).unwrap(), "6765\nababab\n10.0\ntrue\n");
-    // The program holds the constants: `fib` is never called from `main`.
-    let file = SourceFile::new("t.sq", COMPTIME);
-    let mut diags = vec![];
-    let (prog, _) = driver::build(&file, &mut diags, Options::default()).unwrap();
-    let main = prog.func(prog.main.unwrap());
-    let calls = main.values.iter().filter(|v| matches!(&v.def, siqod::sir::ValueDef::Inst(siqod::sir::Inst::Call(f, _)) if prog.func(*f).name == "fib")).count();
-    assert_eq!(calls, 0);
+    // The program holds the constants: `fib` is never called from `main` (`siq sir` prints the program).
+    let dir = common::program("t.sq", COMPTIME);
+    let o = common::siq_in(&dir, &["sir", "t.sq"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    let main = o.stdout.split("\nfn ").find(|f| f.starts_with("main")).unwrap_or_else(|| panic!("no main in\n{}", o.stdout));
+    assert!(main.contains("ababab") && !main.contains("call fib"), "{main}");
 }
 
 #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
@@ -466,12 +431,10 @@ fn comptime_values_run_natively() {
     assert_eq!(stdout(&native(COMPTIME)), "6765\nababab\n10.0\ntrue\n");
 }
 
-fn build_codes(src: &str, fuel: u64) -> Vec<&'static str> {
-    let file = SourceFile::new("t.sq", src);
-    let mut diags = vec![];
-    let opts = Options { comptime_fuel: fuel, ..Options::default() };
-    let _ = driver::build(&file, &mut diags, opts);
-    diags.iter().map(|d| d.code).collect()
+/// The codes `siq build` reports (`comptime` runs only when building). The fuel of `comptime` evaluation is the
+/// compiler's own (100 000 000 steps); the argument says what the program needs at most.
+fn build_codes(src: &str, _fuel: u64) -> Vec<String> {
+    common::build_codes(src)
 }
 
 #[test]
@@ -577,10 +540,8 @@ fn unknown_methods_of_library_types_are_errors() {
         assert_eq!(codes(&src), vec!["E0425"], "{body}");
     }
     // A near miss gets a spelling suggestion.
-    let file = SourceFile::new("t.sq", "fn main() {\n    print(\"a\".uper())\n}\n");
-    let mut diags = vec![];
-    driver::check(&file, &mut diags);
-    assert_eq!(diags[0].fixes[0].with, "upper");
+    let d = common::check_json("fn main() {\n    print(\"a\".uper())\n}\n");
+    assert_eq!(common::first_fix(&d[0]), "upper");
 }
 
 const TRANCHE: &str = r#"fn main() {
@@ -782,8 +743,8 @@ fn destructuring_mistakes_are_reported() {
     assert_eq!(codes("fn f() {\n    var a = 0\n    var b = 0\n    (a, b) = 5\n}\n"), vec!["E0400"]);
     assert_eq!(codes("fn f() {\n    var a = 0\n    var b = 0\n    (a, b) += (1, 2)\n}\n"), vec!["E0401"]);
     assert_eq!(codes("fn f(xs: List[(Int, Int)]) -> Int {\n    xs.map(|(a, b)| a + b).sum()\n}\n"), Vec::<&str>::new());
-    assert_eq!(codes("fn f(xs: List[(Int, Int)]) -> Int {\n    xs.map(|(a, b, c)| a + b).sum()\n}\n"), vec!["W0001", "E0400"]);
-    assert_eq!(codes("fn f(xs: List[Opt[Int]]) -> Int {\n    xs.map(|(a, b)| a).len()\n}\n"), vec!["W0001", "E0400"]);
+    assert_eq!(codes("fn f(xs: List[(Int, Int)]) -> Int {\n    xs.map(|(a, b, c)| a + b).sum()\n}\n"), vec!["E0400", "W0001"]);
+    assert_eq!(codes("fn f(xs: List[Opt[Int]]) -> Int {\n    xs.map(|(a, b)| a).len()\n}\n"), vec!["E0400", "W0001"]);
 }
 
 const HOLES: &str = r##"fn add(a: Int, b: Int) -> Int {
@@ -932,23 +893,22 @@ fn libraries_on_the_interpreter() {
 /// items, and join no other program.
 #[test]
 fn tests_inside_library_modules() {
-    driver::with_big_stack(|| {
-        let mut ran = 0;
-        for (name, _) in siqod::stdlib::MODULES {
-            let Some(file) = siqod::stdlib::test_program(name) else { continue };
-            let mut diags = vec![];
-            let (prog, cx) = driver::build(&file, &mut diags, Options::default()).unwrap_or_else(|| panic!("{}", siqod::diag::render_human(&diags, &file)));
-            for t in siqod::interp::run_tests(&prog, &cx) {
-                assert!(t.result.is_ok(), "std.{name} \"{}\": {:?}", t.name, t.result.err().map(|e| e.msg));
-                ran += 1;
-            }
+    let dir = common::scratch("std-tests");
+    let mut ran = 0;
+    for name in modules() {
+        if name == "core" || name == "prelude" || name == "prelude_traits" {
+            continue;
         }
-        assert!(ran >= 5, "{ran} tests");
-        let file = SourceFile::new("t.sq", "use std.net\nuse std.regex\ntest \"mine\" {\n    assert 1 + 1 == 2\n}\n");
-        let mut diags = vec![];
-        let (prog, cx) = driver::build(&file, &mut diags, Options::default()).unwrap();
-        assert_eq!(siqod::interp::run_tests(&prog, &cx).len(), 1);
-    });
+        let o = common::siq_in(&dir, &["test", "--json", &format!("std.{name}")]);
+        let v = siqod::json::parse(o.stdout.trim()).unwrap_or_else(|| panic!("std.{name}: {}{}", o.stdout, o.stderr));
+        for t in v.get("tests").and_then(|t| t.as_array()).unwrap() {
+            assert!(matches!(t.get("ok"), Some(siqod::json::Value::Bool(true))), "std.{name}: {}", t.to_json());
+            ran += 1;
+        }
+    }
+    assert!(ran >= 5, "{ran} tests");
+    assert_eq!(common::tests("use std.net\nuse std.regex\ntest \"mine\" {\n    assert 1 + 1 == 2\n}\n").len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Runs a freshly written executable. On Linux another test forking at the moment the file

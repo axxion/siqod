@@ -3,16 +3,12 @@
 //! or the command in `SIQOD_WASMTIME`) each module runs and must print what the interpreter prints
 //! (and trap where it traps, with status 101), without leaks. Without a runtime that part is skipped.
 //! Programs that need what the module does not have (sockets, files, C functions, raw memory) are
-//! refused with E0218.
+//! refused with E0218. The modules are built by the compiler under test (`siq build --target wasm`).
+
+mod common;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-
-use siqod::codegen::Target;
-use siqod::driver;
-use siqod::interp::Interp;
-use siqod::lower::Options;
-use siqod::source::SourceFile;
 
 fn corpus() -> Vec<PathBuf> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
@@ -25,25 +21,19 @@ fn corpus() -> Vec<PathBuf> {
     files
 }
 
+/// `siq build NAME --target wasm --check-leaks`: the module, or the errors of the backend (`error[E0218]: ...`);
+/// `None` for a program that does not check or has no `main`.
 fn module(name: &str, src: &str) -> Option<Result<Vec<u8>, Vec<String>>> {
-    let file = SourceFile::new(name, src);
-    let mut diags = vec![];
-    let (prog, mut cx) = driver::build(&file, &mut diags, Options::default())?;
-    prog.main?;
-    Some(siqod::codegen::executable(&prog, &mut cx, Target::Wasm, siqod::runtime::RuntimeOptions { check_leaks: true, debug: false }))
+    common::build_target(name, src, "wasm", true)
 }
 
-/// The interpreter's output and its error, if the program failed.
+/// The interpreter's output (`siq run`) and the message of its trap, if the program failed.
 fn interpret(name: String, src: String) -> (String, Option<String>) {
-    driver::with_big_stack(move || {
-        let file = SourceFile::new(name, &src);
-        let mut diags = vec![];
-        let (prog, cx) = driver::build(&file, &mut diags, Options::default()).unwrap();
-        let mut it = Interp::new(&prog, &cx);
-        let r = it.call(prog.main.unwrap(), vec![]);
-        let out = it.out.borrow().clone();
-        (out, r.err().map(|e| format!("{e:?}")))
-    })
+    let dir = common::program(&name, &src);
+    let o = common::siq_in(&dir, &["run", &name]);
+    let _ = std::fs::remove_dir_all(&dir);
+    let failed = (o.status != 0).then(|| common::trap_message(&o.stderr));
+    (o.stdout, failed)
 }
 
 /// The command that runs a module (the module's path follows it), if there is one: `SIQOD_WASMTIME`,
@@ -128,7 +118,7 @@ fn what_the_module_cannot_have_is_e0218() {
         assert_eq!(e.len(), 1, "{e:?}");
         assert!(e[0].starts_with("error[E0218]: ") && e[0].contains(what) && e[0].contains("siq explain E0218"), "{e:?}");
     }
-    let text = siqod::diag::explain("E0218").unwrap();
+    let text = common::siq_in(&common::root(), &["explain", "E0218"]).stdout;
     assert!(text.contains("--target wasm") && text.contains("std.net"), "{text}");
 }
 

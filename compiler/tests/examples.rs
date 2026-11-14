@@ -1,24 +1,30 @@
 //! Every example program (except `errors.sq`) must check without diagnostics;
-//! `errors.sq` must produce errors, each carrying a stable code.
+//! `errors.sq` must produce errors, each carrying a stable code. Checked by the compiler under test.
 
-use siqod::{diag, driver, source::SourceFile};
+mod common;
 
 #[test]
 fn examples_check() {
-    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../examples");
+    let dir = common::root().join("examples");
     let mut count = 0;
-    for entry in std::fs::read_dir(dir).unwrap() {
+    for entry in std::fs::read_dir(&dir).unwrap() {
         let path = entry.unwrap().path();
         if path.extension().is_none_or(|e| e != "sq") {
             continue;
         }
-        let file = SourceFile::new(path.display().to_string(), std::fs::read_to_string(&path).unwrap());
-        let mut diags = vec![];
-        driver::check(&file, &mut diags);
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        let o = common::siq_in(&dir, &["check", "--json", &name]);
+        let v = siqod::json::parse(o.stdout.trim()).unwrap_or_else(|| panic!("{name}: no JSON\n{}{}", o.stdout, o.stderr));
+        let diags = v.as_array().unwrap()[0].get("diagnostics").and_then(|d| d.as_array()).unwrap().to_vec();
         if path.file_stem().unwrap() == "errors" {
-            assert!(diag::has_errors(&diags));
+            assert!(o.status == 1 && !diags.is_empty(), "{name}: {}", o.stdout);
+            for d in &diags {
+                let code = d.get("code").and_then(|c| c.as_str()).unwrap();
+                assert!(code.len() == 5 && (code.starts_with('E') || code.starts_with('W')), "{name}: {code}");
+            }
         } else {
-            assert!(diags.is_empty(), "{}", diag::render_human(&diags, &file));
+            let (ok, human) = (o.status == 0, common::siq_in(&dir, &["check", &name]).stderr);
+            assert!(ok && diags.is_empty(), "{name}: {human}");
         }
         count += 1;
     }

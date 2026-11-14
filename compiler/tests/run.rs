@@ -1,24 +1,10 @@
-//! End-to-end semantics: Siqod programs run on the SIR interpreter.
+//! End-to-end semantics: Siqod programs run on the interpreter of the compiler under test (`siq run`).
 
-use siqod::driver;
-use siqod::interp::{self, Interp};
-use siqod::lower::Options;
-use siqod::source::SourceFile;
+mod common;
 
 /// Run `main` and return what it printed, or the trap message.
 fn run(src: &'static str) -> Result<String, String> {
-    driver::with_big_stack(move || {
-        let file = SourceFile::new("t.sq", src);
-        let mut diags = vec![];
-        let Some((prog, cx)) = driver::build(&file, &mut diags, Options::default()) else {
-            panic!("{}", siqod::diag::render_human(&diags, &file));
-        };
-        assert!(prog.verify().is_empty(), "{:?}", prog.verify());
-        let mut it = Interp::new(&prog, &cx);
-        let r = it.call(prog.main.expect("main"), vec![]);
-        let out = it.out.borrow().clone();
-        r.map(|_| out).map_err(|t| t.msg)
-    })
+    common::interp(src)
 }
 
 fn out(src: &'static str) -> String {
@@ -85,24 +71,13 @@ fn traps() {
 #[test]
 fn test_blocks() {
     let src = "fn sq(x: Int) -> Int {\n    x * x\n}\ntest \"squares\" {\n    assert sq(3) == 9\n}\ntest \"fails\" {\n    assert sq(2) == 5, \"two squared\"\n}\n";
-    let results = driver::with_big_stack(move || {
-        let file = SourceFile::new("t.sq", src);
-        let mut diags = vec![];
-        let (prog, cx) = driver::build(&file, &mut diags, Options::default()).unwrap();
-        interp::run_tests(&prog, &cx).into_iter().map(|t| (t.name, t.result.map_err(|e| e.msg))).collect::<Vec<_>>()
-    });
+    let results: Vec<(String, Result<(), String>)> = common::tests(src).into_iter().map(|t| (t.name, if t.ok { Ok(()) } else { Err(t.error.unwrap_or_default()) })).collect();
     assert_eq!(results, vec![("squares".to_string(), Ok(())), ("fails".to_string(), Err("two squared".to_string()))]);
 }
 
 #[test]
 fn example_tests_pass() {
-    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../examples/shapes.sq");
-    let src: &'static str = Box::leak(std::fs::read_to_string(dir).unwrap().into_boxed_str());
-    let results = driver::with_big_stack(move || {
-        let file = SourceFile::new("shapes.sq", src);
-        let mut diags = vec![];
-        let (prog, cx) = driver::build(&file, &mut diags, Options::default()).unwrap();
-        interp::run_tests(&prog, &cx).into_iter().map(|t| t.result.map_err(|e| e.msg)).collect::<Vec<_>>()
-    });
-    assert!(!results.is_empty() && results.iter().all(|r| r.is_ok()), "{results:?}");
+    let src = std::fs::read_to_string(common::root().join("examples/shapes.sq")).unwrap();
+    let results = common::tests(&src);
+    assert!(!results.is_empty() && results.iter().all(|r| r.ok), "{:?}", results.iter().map(|r| (&r.name, &r.error)).collect::<Vec<_>>());
 }

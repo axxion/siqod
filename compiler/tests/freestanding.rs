@@ -5,11 +5,8 @@
 
 #![cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 
-use siqod::codegen::Target;
-use siqod::driver;
-use siqod::interp::Interp;
-use siqod::lower::Options;
-use siqod::source::SourceFile;
+// The images are built by the compiler under test (`siq build --target freestanding`).
+mod common;
 
 #[cfg(windows)]
 unsafe extern "system" {
@@ -70,22 +67,14 @@ fn boot(image: &[u8]) -> (i64, String) {
 }
 
 fn build(src: &str, leaks: bool) -> Vec<u8> {
-    let file = SourceFile::new("t.sq", src);
-    let mut diags = vec![];
-    let Some((prog, mut cx)) = driver::build(&file, &mut diags, Options::default()) else { panic!("{}", siqod::diag::render_human(&diags, &file)) };
-    siqod::codegen::executable(&prog, &mut cx, Target::Freestanding, siqod::runtime::RuntimeOptions { check_leaks: leaks, debug: false }).unwrap_or_else(|e| panic!("{}", e.join("\n")))
+    match common::build_target("t.sq", src, "freestanding", leaks) {
+        Some(Ok(image)) => image,
+        other => panic!("not built: {:?}", other.map(|r| r.err())),
+    }
 }
 
 fn interpret(src: &'static str) -> String {
-    driver::with_big_stack(move || {
-        let file = SourceFile::new("t.sq", src);
-        let mut diags = vec![];
-        let (prog, cx) = driver::build(&file, &mut diags, Options::default()).unwrap();
-        let mut it = Interp::new(&prog, &cx);
-        it.call(prog.main.unwrap(), vec![]).unwrap();
-        let out = it.out.borrow().clone();
-        out
-    })
+    common::interp(src).unwrap()
 }
 
 /// The task programs give the interpreter's output on the console, without leaks.
@@ -109,9 +98,6 @@ fn freestanding_limits_and_failures() {
     assert!(out.starts_with("spawned\nerror: index out of bounds\n  in main.closure1.closure2 at t.sq:5\n"), "{out}");
     let (status, out) = boot(&build(include_str!("cli/run/task_deadlock.sq"), false));
     assert_eq!((status, out.as_str()), (101, "waiting\nerror: deadlock: every task is waiting\n  in task.Channel.recv[Int]\n  in main at t.sq:4\n"));
-    let file = SourceFile::new("t.sq", "use std.fs\nprint(fs.exists(\"x\"))\n");
-    let mut diags = vec![];
-    let (prog, mut cx) = driver::build(&file, &mut diags, Options::default()).unwrap();
-    let errs = siqod::codegen::executable(&prog, &mut cx, Target::Freestanding, Default::default()).unwrap_err();
+    let errs = common::build_target("t.sq", "use std.fs\nprint(fs.exists(\"x\"))\n", "freestanding", false).unwrap().unwrap_err();
     assert!(errs[0].contains("no operating system"), "{errs:?}");
 }

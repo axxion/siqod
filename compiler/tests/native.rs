@@ -1,45 +1,18 @@
-//! Native executables: build with `siq`'s own backend and linker, run them.
+//! Native executables: built by the compiler under test (`siq build --check-leaks`) for this host, then run.
 #![cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+
+mod common;
 
 use std::process::Command;
 
-use siqod::driver;
-use siqod::lower::Options;
-use siqod::source::SourceFile;
-
 fn exe(name: &str, src: &str) -> std::path::PathBuf {
-    let file = SourceFile::new(format!("{name}.sq"), src);
-    let mut diags = vec![];
-    let (prog, mut cx) = driver::build(&file, &mut diags, Options::default()).unwrap_or_else(|| panic!("{}", siqod::diag::render_human(&diags, &file)));
-    let bytes = siqod::codegen::executable(&prog, &mut cx, siqod::codegen::Target::host(), siqod::runtime::RuntimeOptions { check_leaks: true, debug: false });
-    let bytes = bytes.unwrap_or_else(|e| panic!("{}", e.join("\n")));
-    let dir = std::env::temp_dir().join("siqod-native-tests");
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join(format!("{name}-{}.exe", std::process::id()));
-    std::fs::write(&path, bytes).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    path
+    common::build_exe(name, src, &["--check-leaks"]).unwrap_or_else(|e| panic!("{e}"))
 }
 
 fn run(name: &str, src: &str) -> (i32, String, String) {
     let path = exe(name, src);
-    // Linux refuses to run a file another test's child still holds open for writing (it inherited the
-    // descriptor while this one was written); that passes.
-    let mut tries = 0;
-    let out = loop {
-        match Command::new(&path).output() {
-            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 50 => {
-                tries += 1;
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            r => break r.unwrap(),
-        }
-    };
-    let _ = std::fs::remove_file(&path);
+    let out = common::run_exe(&path, &[]);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
     (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
 }
 
@@ -126,15 +99,7 @@ fn builds_are_reproducible() {
 
 /// Run `main` natively (with leak checking) and on the interpreter; the outputs must match.
 fn same(name: &str, src: &'static str) -> String {
-    let interp = driver::with_big_stack(move || {
-        let file = SourceFile::new("t.sq", src);
-        let mut diags = vec![];
-        let (prog, cx) = driver::build(&file, &mut diags, Options::default()).unwrap();
-        let mut it = siqod::interp::Interp::new(&prog, &cx);
-        it.call(prog.main.unwrap(), vec![]).unwrap();
-        let out = it.out.borrow().clone();
-        out
-    });
+    let interp = common::interp(src).unwrap_or_else(|e| panic!("the interpreter trapped: {e}"));
     let (code, out, err) = run(name, src);
     assert_eq!((code, err.as_str()), (0, ""), "native run failed");
     assert_eq!(out.replace("\r\n", "\n"), interp);
