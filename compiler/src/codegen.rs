@@ -259,6 +259,8 @@ pub fn compile(prog: &Program, cx: &mut TyCtx, target: Target, opts: crate::runt
                 Target::MacOS => crate::net::emit_macos(&mut asm, rt, heap.sys, heap.net, &mut strings, &mut heap.imports),
                 Target::Jit | Target::Freestanding => {}
             }
+        } else if heap.uses_poll {
+            crate::net::emit_no_poll(&mut asm, rt, heap.net);
         }
     }
     let base_data = match rt {
@@ -2064,8 +2066,8 @@ fn builtin_supported(name: &str, args: &[Value], f: &Func, cx: &TyCtx, ret: TyId
         }
         "math.sqrt" | "fs.sys_read" | "fs.sys_write" | "fs.exists" | "fs.sys_remove" | "fs.sys_create_dir" | "fs.sys_list_dir" | "env.args" | "env.sys_get" => true,
         "time.sys_monotonic" | "time.sys_wall" | "time.sys_sleep" => true,
-        "net.sys_connect" | "net.sys_listen" | "net.sys_accept" | "net.sys_read" | "net.sys_write" | "net.sys_close" | "net.sys_shutdown" | "net.sys_wait" | "net.sys_port" | "net.sys_resolve" | "net.sys_udp" | "net.sys_file" => true,
-        "task.sys_global" | "task.sys_set_global" | "task.sys_box" | "task.sys_unbox" | "task.sys_try_step" | "task.sys_rethrow" => true,
+        "net.sys_connect" | "net.sys_connected" | "net.sys_listen" | "net.sys_accept" | "net.sys_read" | "net.sys_write" | "net.sys_close" | "net.sys_shutdown" | "net.sys_wait" | "net.sys_port" | "net.sys_resolve" | "net.sys_udp" | "net.sys_file" => true,
+        "task.sys_global" | "task.sys_set_global" | "task.sys_box" | "task.sys_unbox" | "task.sys_try_step" | "task.sys_rethrow" | "task.sys_poll" => true,
         "task.sys_fail" => ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Str)),
         "panic" => ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Str)),
         // Lists of scalars or strings.
@@ -2173,6 +2175,8 @@ pub struct HeapCtx {
     pub net: crate::net::Net,
     /// Whether any `net` routine is called (they need the `sys` ones).
     pub uses_net: bool,
+    /// Whether the scheduler polls sockets (`task.sys_poll`): without the network, a stand-in.
+    pub uses_poll: bool,
     /// Memo tables (`opt`): name and offset in the memo area; the bytes handed out so far.
     memo: Vec<(String, u32)>,
     pub memo_bytes: u32,
@@ -2198,6 +2202,7 @@ impl HeapCtx {
             uses_sys: false,
             net: crate::net::Net::new(a),
             uses_net: false,
+            uses_poll: false,
             memo: vec![],
             memo_bytes: 0,
             drops: HashMap::new(),
@@ -2600,6 +2605,12 @@ impl<'a> FnGen<'a> {
                 }
             }
             "task.sys_try_step" => self.call_closure(v, args[0], &args[1..3]),
+            "task.sys_poll" => {
+                self.heap.uses_poll = true;
+                let poll = self.heap.net.poll;
+                self.call_rt(poll, args, None);
+                self.store(v, Reg::RAX);
+            }
             "task.sys_fail" => {
                 let rt = self.runtime();
                 self.call_rt(rt.trap, &args[..1], None);
@@ -3253,6 +3264,7 @@ impl<'a> FnGen<'a> {
                 let s = self.heap.net;
                 let target = match n {
                     "net.sys_connect" => s.connect,
+                    "net.sys_connected" => s.connected,
                     "net.sys_listen" => s.listen,
                     "net.sys_accept" => s.accept,
                     "net.sys_read" => s.read,

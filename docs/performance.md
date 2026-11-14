@@ -217,3 +217,18 @@ Interpreters (`siq run`, `selfhost run`; the same programs, smaller): before, ev
 | ring of 3 000 tasks, per hop | not run (every switch wakes 3 000 threads) | 32 us | 54 us |
 
 The interpreters now run the scheduler as SIR, so a switch interprets a few hundred instructions where a thread handoff used to be one condition variable; the cost no longer grows with the number of tasks. Two interpreter changes made that so: a `drop` lets go of the value's slot (a frame's fields stay unique once it is dropped), and `take_field`, `set_field` and `put_field` take a dying struct over as calls already did, instead of leaving a copy that kept its lists shared (every update of a scheduler list copied it).
+
+### R.4g: waiting for sockets in the scheduler
+
+`bench/tasks/http.sq R C`: a server task and C client tasks in one program, each client sending R requests one after another over the loopback interface, a connection per request (`http.get`). Before, a task waiting for a socket yielded and then polled its socket for up to 20 ms, so tasks waiting for different sockets took turns polling; after, the run loop polls every waiting socket at once (`task.sys_poll`), blocking only when no task is ready, and on Linux and macOS connecting does not block.
+
+| requests a second | before | after |
+|---|---|---|
+| Linux (WSL 2), 1 client x 1 000 | 5 621 | 11 959 |
+| Linux, 4 clients x 250 | 6 866 | 14 972 |
+| Linux, 16 clients x 100 | 6 904 | 15 295 |
+| macOS (M1), 1 / 4 / 16 clients | | 5 979 / 9 864 / 13 335 |
+| Windows, 1 client x 1 000 | 1 806-1 993 | 2 011-2 019 |
+| Windows, 16 clients x 100 | 1 792-2 215 | 1 725-2 122 |
+
+On Windows the loopback connection itself takes most of the 0.5 ms of a request, so the scheduler changes nothing measurable there; a non-blocking connection waited for with `WSAPoll` cost about 0.3 ms more per connection (1 310 requests a second), so `connect` still waits on Windows.

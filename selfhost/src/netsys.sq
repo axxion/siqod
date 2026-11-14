@@ -3,7 +3,8 @@
 // reset, -4 in use, -5 not found, -6 unreachable or timed out, -7 no resolver, -1000 minus other system
 // codes); a socket address travels as one word, the first 8 bytes of a `sockaddr_in`. Linux uses system
 // calls and has no resolver (the library has its own); Windows imports ws2_32 and macOS libSystem's socket
-// functions on first use.
+// functions on first use. Connections are made without waiting on Linux and macOS (`connected` tells how
+// one ended; on Windows `connect` waits); `poll` waits for many sockets at once, for `std.task`.
 use pkg.runtime
 use pkg.sys
 use pkg.x64
@@ -27,6 +28,7 @@ const B64=x64.Size.B64
 // Entry points, one per intrinsic, plus shared internals.
 pub struct Net{
 pub connect:Int
+pub connected:Int
 pub listen:Int
 pub accept:Int
 pub read:Int
@@ -37,11 +39,12 @@ pub wait:Int
 pub port:Int
 pub resolve:Int
 pub udp:Int
+pub poll:Int
 status:Int
 startup:Int
 }
 pub fn new_net(mut a:x64.Asm)->Net{
-Net{connect:a.new_label(),listen:a.new_label(),accept:a.new_label(),read:a.new_label(),write:a.new_label(),close:a.new_label(),shutdown:a.new_label(),wait:a.new_label(),port:a.new_label(),resolve:a.new_label(),udp:a.new_label(),status:a.new_label(),startup:a.new_label()}
+Net{connect:a.new_label(),connected:a.new_label(),listen:a.new_label(),accept:a.new_label(),read:a.new_label(),write:a.new_label(),close:a.new_label(),shutdown:a.new_label(),wait:a.new_label(),port:a.new_label(),resolve:a.new_label(),udp:a.new_label(),poll:a.new_label(),status:a.new_label(),startup:a.new_label()}
 }
 // Most bytes one UDP reply may have.
 const DATAGRAM=2048
@@ -74,6 +77,88 @@ fn sockaddr(mut a:x64.Asm,at:Int,r:Int){
 a.store(B64,x64.mem_base(RSP,at),r)
 a.store_imm(B64,x64.mem_base(RSP,at+8),0)
 }
+// poll, first half: each entry of the list in rdi becomes a `pollfd` of `1 << shift` bytes (the socket takes
+// `fd_size`, then the events `read` or `write`) in a block kept in r14; the count is in r13, the milliseconds
+// in r12. The system's `poll` follows.
+fn poll_entries(mut a:x64.Asm,rt:runtime.Runtime,n:Net,frame:Int,shift:Int,fd_size:x64.Size,read:Int,write:Int){
+sys.start(mut a,n.poll)
+let fill=a.new_label()
+let filled=a.new_label()
+let at=if fd_size==B64{8}else{4}
+sys.enter(mut a,frame)
+a.mov_rr(B64,RBX,RDI)
+a.mov_rr(B64,R12,RSI)
+a.load(B64,R13,x64.mem_base(RBX,8))
+a.mov_rr(B64,RDI,R13)
+a.shift_ri(x64.SH_SHL,B64,RDI,shift)
+a.alu_ri(x64.ALU_ADD,B64,RDI,8)
+a.call(rt.alloc)
+a.mov_rr(B64,R14,RAX)
+a.mov_ri(RCX,0)
+a.bind(fill)
+a.alu_rr(x64.ALU_CMP,B64,RCX,R13)
+a.jcc(x64.CC_AE,filled)
+a.load(B64,RAX,x64.mem_indexed(RBX,RCX,8,24))
+a.mov_rr(B64,RDX,RAX)
+a.shift_ri(x64.SH_SAR,B64,RDX,1)
+a.mov_rr(B64,R9,RCX)
+a.shift_ri(x64.SH_SHL,B64,R9,shift)
+a.store(fd_size,x64.mem_indexed(R14,R9,1,0),RDX)
+a.mov_ri(R10,read)
+a.mov_ri(R11,write)
+a.alu_ri(x64.ALU_AND,B64,RAX,1)
+a.cmov(x64.CC_NE,B64,R10,R11)
+a.store(B32,x64.mem_indexed(R14,R9,1,at),R10)
+a.alu_ri(x64.ALU_ADD,B64,RCX,1)
+a.jmp(fill)
+a.bind(filled)
+}
+// poll, second half, after the system's `poll` left its result in rax: the positions of the entries with any
+// returned event (ready, closed or failed), none when the call failed.
+fn poll_ready(mut a:x64.Asm,rt:runtime.Runtime,s:sys.Sys,frame:Int,shift:Int,fd_size:x64.Size){
+let scan=a.new_label()
+let next=a.new_label()
+let done=a.new_label()
+let at=if fd_size==B64{8}else{4}
+a.mov_rr(B64,RBX,RAX)
+a.call(s.empty_list)
+a.mov_rr(B64,R15,RAX)
+a.alu_ri(x64.ALU_CMP,B64,RBX,0)
+a.jcc(x64.CC_LE,done)
+a.mov_ri(R12,0)
+a.bind(scan)
+a.alu_rr(x64.ALU_CMP,B64,R12,R13)
+a.jcc(x64.CC_AE,done)
+a.mov_rr(B64,R9,R12)
+a.shift_ri(x64.SH_SHL,B64,R9,shift)
+a.load(x64.Size.B16,RAX,x64.mem_indexed(R14,R9,1,at+2))
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_E,next)
+a.mov_rr(B64,RDI,R15)
+a.mov_rr(B64,RSI,R12)
+a.call(s.append)
+a.mov_rr(B64,R15,RAX)
+a.bind(next)
+a.alu_ri(x64.ALU_ADD,B64,R12,1)
+a.jmp(scan)
+a.bind(done)
+sys.free(mut a,rt,R14)
+a.mov_rr(B64,RAX,R15)
+sys.leave(mut a,frame)
+}
+// The stand-in for `poll` in programs without the network, where no task ever waits for a socket: an empty
+// list.
+pub fn emit_no_poll(mut a:x64.Asm,rt:runtime.Runtime,n:Net){
+sys.start(mut a,n.poll)
+a.alu_ri(x64.ALU_SUB,B64,RSP,8)
+a.mov_ri(RDI,24)
+a.call(rt.alloc)
+a.store_imm(B64,x64.mem_base(RAX,0),1)
+a.store_imm(B64,x64.mem_base(RAX,8),0)
+a.store_imm(B64,x64.mem_base(RAX,16),0)
+a.alu_ri(x64.ALU_ADD,B64,RSP,8)
+a.ret()
+}
 // ------------------------------------------------------------ Linux
 const SYS_POLL=7
 const SYS_SOCKET=41
@@ -85,7 +170,7 @@ const SYS_BIND=49
 const SYS_LISTEN=50
 const SYS_GETSOCKNAME=51
 const SYS_SETSOCKOPT=54
-const SYS_FCNTL=72
+const SYS_GETSOCKOPT=55
 const SYS_ACCEPT4=288
 const SYS_CLOSE=3
 const SOCK_STREAM=1
@@ -95,7 +180,7 @@ const SOCK_CLOEXEC=0x80000
 const MSG_NOSIGNAL=0x4000
 const L_FRAME=48
 fn linux_codes()->List[(Int,Int)]{
-[(11,-1),(4,-1),(111,-2),(104,-3),(32,-3),(103,-3),(107,-3),(98,-4),(110,-6),(101,-6),(113,-6)]
+[(11,-1),(4,-1),(115,-1),(111,-2),(104,-3),(32,-3),(103,-3),(107,-3),(98,-4),(110,-6),(101,-6),(113,-6)]
 }
 // `rax = status(-rax)`.
 fn neg_status(mut a:x64.Asm,n:Net){
@@ -119,14 +204,16 @@ sys.syscall(mut a,SYS_CLOSE)
 pub fn emit_linux(mut a:x64.Asm,rt:runtime.Runtime,s:sys.Sys,n:Net,mut strings:runtime.Strings){
 let empty=runtime.str_label(mut a,mut strings,"")
 emit_status(mut a,n,linux_codes())
-// connect: a blocking connect, then the socket is made non-blocking.
+// connect: a non-blocking socket; a connection in progress (`EINPROGRESS`, status -1) is answered like a
+// made one.
 sys.start(mut a,n.connect)
 if true{
 let failed=a.new_label()
 let opened_failed=a.new_label()
+let made=a.new_label()
 sys.enter(mut a,L_FRAME)
 a.mov_rr(B64,RBX,RDI)
-l_socket(mut a,SOCK_STREAM|SOCK_CLOEXEC,failed)
+l_socket(mut a,SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC,failed)
 a.mov_rr(B64,R12,RAX)
 sockaddr(mut a,0,RBX)
 a.mov_rr(B64,RDI,R12)
@@ -135,16 +222,43 @@ a.mov_ri(RDX,16)
 sys.syscall(mut a,SYS_CONNECT)
 a.test_rr(B64,RAX,RAX)
 a.jcc(x64.CC_S,opened_failed)
-a.mov_rr(B64,RDI,R12)
-a.mov_ri(RSI,4)
-a.mov_ri(RDX,SOCK_NONBLOCK)
-sys.syscall(mut a,SYS_FCNTL)
+a.bind(made)
 a.mov_rr(B64,RAX,R12)
 sys.leave(mut a,L_FRAME)
 a.bind(opened_failed)
+neg_status(mut a,n)
+a.alu_ri(x64.ALU_CMP,B64,RAX,-1)
+a.jcc(x64.CC_E,made)
 a.mov_rr(B64,R13,RAX)
 l_close(mut a,R12)
 a.mov_rr(B64,RAX,R13)
+sys.leave(mut a,L_FRAME)
+a.bind(failed)
+neg_status(mut a,n)
+sys.leave(mut a,L_FRAME)
+}
+// connected: the socket's pending error (`SO_ERROR`).
+sys.start(mut a,n.connected)
+if true{
+let failed=a.new_label()
+let done=a.new_label()
+sys.enter(mut a,L_FRAME)
+a.store_imm(B32,x64.mem_base(RSP,16),0)
+a.store_imm(B32,x64.mem_base(RSP,20),4)
+a.mov_ri(RSI,1)
+a.mov_ri(RDX,4)
+a.lea(R10,x64.mem_base(RSP,16))
+a.lea(R8,x64.mem_base(RSP,20))
+sys.syscall(mut a,SYS_GETSOCKOPT)
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_S,failed)
+a.load(B32,RDI,x64.mem_base(RSP,16))
+a.mov_ri(RAX,0)
+a.test_rr(B64,RDI,RDI)
+a.jcc(x64.CC_E,done)
+a.call(n.status)
+a.bind(done)
+sys.leave(mut a,L_FRAME)
 a.bind(failed)
 neg_status(mut a,n)
 sys.leave(mut a,L_FRAME)
@@ -297,6 +411,12 @@ neg_status(mut a,n)
 sys.leave(mut a,L_FRAME)
 }
 emit_no_resolver(mut a,s,n)
+poll_entries(mut a,rt,n,L_FRAME,3,B32,1,4)
+a.mov_rr(B64,RDI,R14)
+a.mov_rr(B64,RSI,R13)
+a.mov_rr(B64,RDX,R12)
+sys.syscall(mut a,SYS_POLL)
+poll_ready(mut a,rt,s,L_FRAME,3,B32)
 sys.start(mut a,n.udp)
 if true{
 let failed=a.new_label()
@@ -381,7 +501,7 @@ a.ret()
 }
 // ------------------------------------------------------------ macOS
 fn macos_codes()->List[(Int,Int)]{
-[(35,-1),(4,-1),(61,-2),(54,-3),(32,-3),(53,-3),(57,-3),(48,-4),(60,-6),(51,-6),(65,-6)]
+[(35,-1),(4,-1),(36,-1),(61,-2),(54,-3),(32,-3),(53,-3),(57,-3),(48,-4),(60,-6),(51,-6),(65,-6)]
 }
 // A variadic argument at 0 (Darwin passes them on the stack), a socket address or `pollfd` at 16, an `int`
 // at 32.
@@ -389,6 +509,7 @@ const M_FRAME=48
 const SOL_SOCKET=0xFFFF
 const SO_REUSEADDR=4
 const SO_NOSIGPIPE=0x1022
+const SO_ERROR=0x1007
 const F_SETFD=2
 const F_SETFL=4
 const O_NONBLOCK=4
@@ -455,16 +576,20 @@ lc(mut a,mut im,"close")
 pub fn emit_macos(mut a:x64.Asm,rt:runtime.Runtime,s:sys.Sys,n:Net,mut strings:runtime.Strings,mut im:Imports){
 let empty=runtime.str_label(mut a,mut strings,"")
 emit_status(mut a,n,macos_codes())
-// connect: a blocking connect, then the socket is made non-blocking; listen: non-blocking, the address
-// reusable at once.
+// connect: a non-blocking socket, a connection in progress (`EINPROGRESS`, status -1) answered like a made
+// one; listen: non-blocking, the address reusable at once.
 for listen in[false,true]{
 sys.start(mut a,if listen{n.listen}else{n.connect})
 let failed=a.new_label()
 let opened_failed=a.new_label()
+let made=a.new_label()
 sys.enter(mut a,M_FRAME)
 a.mov_rr(B64,RBX,RDI)
 m_socket(mut a,mut im,SOCK_STREAM,failed)
 m_option(mut a,mut im,R12,if listen{SO_REUSEADDR}else{SO_NOSIGPIPE})
+if not listen{
+m_fcntl(mut a,mut im,R12,F_SETFL,O_NONBLOCK)
+}
 m_sockaddr(mut a,RBX)
 a.mov_rr(B64,RDI,R12)
 a.lea(RSI,x64.mem_base(RSP,16))
@@ -476,12 +601,17 @@ a.mov_rr(B64,RDI,R12)
 a.mov_ri(RSI,128)
 lc(mut a,mut im,"listen")
 w_check(mut a,opened_failed)
-}
 m_fcntl(mut a,mut im,R12,F_SETFL,O_NONBLOCK)
+}
+a.bind(made)
 a.mov_rr(B64,RAX,R12)
 sys.leave(mut a,M_FRAME)
 a.bind(opened_failed)
 errno_status(mut a,n)
+if not listen{
+a.alu_ri(x64.ALU_CMP,B64,RAX,-1)
+a.jcc(x64.CC_E,made)
+}
 a.mov_rr(B64,R13,RAX)
 m_close(mut a,mut im,R12)
 a.mov_rr(B64,RAX,R13)
@@ -667,6 +797,38 @@ errno_status(mut a,n)
 pair_empty(mut a,s,RAX,empty)
 sys.leave(mut a,M_FRAME)
 }
+// connected: the socket's pending error (`SO_ERROR`).
+sys.start(mut a,n.connected)
+if true{
+let failed=a.new_label()
+let done=a.new_label()
+sys.enter(mut a,M_FRAME)
+a.store_imm(B32,x64.mem_base(RSP,32),0)
+a.store_imm(B32,x64.mem_base(RSP,36),4)
+a.mov_ri(RSI,SOL_SOCKET)
+a.mov_ri(RDX,SO_ERROR)
+a.lea(RCX,x64.mem_base(RSP,32))
+a.lea(R8,x64.mem_base(RSP,36))
+lc(mut a,mut im,"getsockopt")
+w_check(mut a,failed)
+a.load(B32,RDI,x64.mem_base(RSP,32))
+a.mov_ri(RAX,0)
+a.test_rr(B64,RDI,RDI)
+a.jcc(x64.CC_E,done)
+a.call(n.status)
+a.bind(done)
+sys.leave(mut a,M_FRAME)
+a.bind(failed)
+errno_status(mut a,n)
+sys.leave(mut a,M_FRAME)
+}
+poll_entries(mut a,rt,n,M_FRAME,3,B32,1,4)
+a.mov_rr(B64,RDI,R14)
+a.mov_rr(B64,RSI,R13)
+a.mov_rr(B64,RDX,R12)
+lc(mut a,mut im,"poll")
+a.movsx_rr(B32,RAX,RAX)
+poll_ready(mut a,rt,s,M_FRAME,3,B32)
 }
 // ------------------------------------------------------------ Windows
 fn windows_codes()->List[(Int,Int)]{
@@ -677,6 +839,7 @@ const W_FRAME=112
 const FIONBIO=0x8004667E
 const POLLRDNORM=0x100
 const POLLWRNORM=0x10
+const SO_ERROR_W=0x1007
 // The foreign functions of the program so far, which the ws2_32 ones join on first use.
 pub struct Imports{
 pub names:List[Str]
@@ -742,7 +905,9 @@ a.lea(RDX,x64.mem_base(RSP,32))
 ws(mut a,mut im,"WSAStartup")
 a.alu_ri(x64.ALU_ADD,B64,RSP,456)
 a.ret()
-// connect and listen: a socket, then `connect`, or `bind` and `listen`; then non-blocking.
+// connect and listen: a socket, then `connect`, or `bind` and `listen`; then non-blocking. Connecting waits
+// here: over the loopback interface a non-blocking connection, waited for with `WSAPoll`, took about 0.3 ms
+// more (1 300 against 2 100 HTTP requests a second).
 for listen in[false,true]{
 sys.start(mut a,if listen{n.listen}else{n.connect})
 let failed=a.new_label()
@@ -1016,4 +1181,38 @@ last_status(mut a,n,mut im)
 pair_empty(mut a,s,RAX,empty)
 sys.leave(mut a,W_FRAME)
 }
+// connected: the socket's pending error (`SO_ERROR`).
+sys.start(mut a,n.connected)
+if true{
+let failed=a.new_label()
+let done=a.new_label()
+sys.enter(mut a,W_FRAME)
+a.store_imm(B32,x64.mem_base(RSP,80),0)
+a.store_imm(B32,x64.mem_base(RSP,84),4)
+a.mov_rr(B64,RCX,RDI)
+a.mov_ri(RDX,0xFFFF)
+a.mov_ri(R8,SO_ERROR_W)
+a.lea(R9,x64.mem_base(RSP,80))
+a.lea(RAX,x64.mem_base(RSP,84))
+a.store(B64,sys.stack_arg(0),RAX)
+ws(mut a,mut im,"getsockopt")
+w_check(mut a,failed)
+a.load(B32,RDI,x64.mem_base(RSP,80))
+a.mov_ri(RAX,0)
+a.test_rr(B64,RDI,RDI)
+a.jcc(x64.CC_E,done)
+a.call(n.status)
+a.bind(done)
+sys.leave(mut a,W_FRAME)
+a.bind(failed)
+last_status(mut a,n,mut im)
+sys.leave(mut a,W_FRAME)
+}
+poll_entries(mut a,rt,n,W_FRAME,4,B64,POLLRDNORM,POLLWRNORM)
+a.mov_rr(B64,RCX,R14)
+a.mov_rr(B64,RDX,R13)
+a.mov_rr(B64,R8,R12)
+ws(mut a,mut im,"WSAPoll")
+a.movsx_rr(B32,RAX,RAX)
+poll_ready(mut a,rt,s,W_FRAME,4,B64)
 }

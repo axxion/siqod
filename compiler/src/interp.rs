@@ -814,7 +814,13 @@ impl<'p> Interp<'p> {
                 };
             }
             "task.sys_fail" => return trap(text(&a[0])?.to_string()),
+            "task.sys_poll" => {
+                let Val::List(xs) = &a[0] else { return trap("expected a list") };
+                let entries = xs.iter().map(int).collect::<R<Vec<_>>>()?;
+                Val::List(Rc::new(crate::netio::poll(&entries, int(&a[1])?).into_iter().map(Val::Int).collect()))
+            }
             "net.sys_connect" => Val::Int(crate::netio::connect(int(&a[0])?)),
+            "net.sys_connected" => Val::Int(crate::netio::connected(int(&a[0])?)),
             "net.sys_listen" => Val::Int(crate::netio::listen(int(&a[0])?)),
             "net.sys_accept" => Val::Int(crate::netio::accept(int(&a[0])?)),
             "net.sys_read" | "net.sys_udp" | "net.sys_file" => {

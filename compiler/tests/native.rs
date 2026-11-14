@@ -529,6 +529,21 @@ fn tcp_over_the_loopback_interface() {
     assert_eq!(out, "true\necho:hello\necho:wörld\n40005\n3\n127.0.0.1\n10.1.2.3\n");
 }
 
+/// Waiting for sockets (R.4g): twelve clients and a server waiting on different connections at
+/// once, woken by the scheduler's polls, while another task keeps yielding; and natively (on
+/// Linux and macOS, where connecting does not wait) a refused connection found once the
+/// connection attempt ends. Windows takes about two seconds to refuse a loopback connection.
+#[test]
+fn tasks_wait_for_many_sockets_at_once() {
+    let out = same("net-wait", include_str!("lib/net_wait.sq"));
+    assert_eq!(out, "12 re:0,re:1,re:2,re:3,re:4,re:5,re:6,re:7,re:8,re:9,re:10,re:11 499500\n");
+    #[cfg(not(windows))]
+    {
+        let src = "use std.net\nfn main() {\n    let l = net.listen(\"127.0.0.1\", 0).unwrap()\n    let port = l.port()\n    l.close()\n    match net.connect(\"127.0.0.1\", port) {\n        ok(_) => print(\"connected\")\n        err(e) => print(\"{e}\")\n    }\n}\n";
+        assert_eq!(same("net-refused", src), "Refused\n");
+    }
+}
+
 /// `std.http` and `std.url`: a server task answering four requests, a chunked response from a raw
 /// server, URL parsing and encoding.
 #[test]

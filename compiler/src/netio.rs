@@ -1,5 +1,6 @@
 //! `std.net` for the interpreter: the system interface of `std/net.sq` on the
-//! host's sockets, kept in a process-wide table (tasks run on threads).
+//! host's sockets, kept in a process-wide table, and `task.sys_poll` over them.
+//! Connecting waits here (`connected` then has nothing to report).
 //!
 //! Statuses and addresses are those of the native routines (`net.rs`): a
 //! socket address travels as the first 8 bytes of a `sockaddr_in` in one
@@ -43,9 +44,9 @@ fn add(s: Sock) -> i128 {
 #[cfg(windows)]
 const CODES: &[(i32, i128)] = &[(10035, -1), (10061, -2), (10054, -3), (10053, -3), (10057, -3), (10058, -3), (10048, -4), (11001, -5), (11004, -5), (10060, -6), (10051, -6), (10065, -6)];
 #[cfg(target_os = "macos")]
-const CODES: &[(i32, i128)] = &[(35, -1), (4, -1), (61, -2), (54, -3), (32, -3), (53, -3), (57, -3), (48, -4), (60, -6), (51, -6), (65, -6)];
+const CODES: &[(i32, i128)] = &[(35, -1), (4, -1), (36, -1), (61, -2), (54, -3), (32, -3), (53, -3), (57, -3), (48, -4), (60, -6), (51, -6), (65, -6)];
 #[cfg(not(any(windows, target_os = "macos")))]
-const CODES: &[(i32, i128)] = &[(11, -1), (4, -1), (111, -2), (104, -3), (32, -3), (103, -3), (107, -3), (98, -4), (110, -6), (101, -6), (113, -6)];
+const CODES: &[(i32, i128)] = &[(11, -1), (4, -1), (115, -1), (111, -2), (104, -3), (32, -3), (103, -3), (107, -3), (98, -4), (110, -6), (101, -6), (113, -6)];
 
 fn status(e: &std::io::Error) -> i128 {
     use std::io::ErrorKind as K;
@@ -73,6 +74,11 @@ pub fn connect(word: i128) -> i128 {
         Ok(s) => add(Sock::Conn(s, vec![])),
         Err(e) => status(&e),
     }
+}
+
+/// The connection was made by `connect`.
+pub fn connected(_h: i128) -> i128 {
+    0
 }
 
 pub fn listen(word: i128) -> i128 {
@@ -172,6 +178,9 @@ mod os {
         let mut p = PollFd { fd, events, revents: 0 };
         unsafe { WSAPoll(&mut p, 1, ms) }
     }
+    pub fn poll_all(fds: &mut [PollFd], ms: i32) -> i32 {
+        unsafe { WSAPoll(fds.as_mut_ptr(), fds.len() as u32, ms) }
+    }
     pub fn raw(s: &impl std::os::windows::io::AsRawSocket) -> u64 {
         s.as_raw_socket()
     }
@@ -195,6 +204,9 @@ mod os {
         let mut p = PollFd { fd, events, revents: 0 };
         unsafe { sys_poll(&mut p, 1, ms) }
     }
+    pub fn poll_all(fds: &mut [PollFd], ms: i32) -> i32 {
+        unsafe { sys_poll(fds.as_mut_ptr(), fds.len() as u64, ms) }
+    }
     pub fn raw(s: &impl std::os::fd::AsRawFd) -> i32 {
         s.as_raw_fd()
     }
@@ -213,6 +225,30 @@ pub fn wait(h: i128, write: bool, ms: i128) -> i128 {
         return status(&std::io::Error::last_os_error());
     }
     (r > 0) as i128
+}
+
+/// `task.sys_poll`: `entries` are `socket * 2 + 1 to wait for writing`; the positions of those
+/// ready (or closed, or failed) after at most `ms` milliseconds (-1: no limit). A socket that is
+/// gone counts as ready, so that its task finds out.
+pub fn poll(entries: &[i128], ms: i128) -> Vec<i128> {
+    let socks: Vec<_> = with(|t| {
+        entries
+            .iter()
+            .map(|e| match t.socks.get(&(e >> 1)) {
+                Some(Sock::Conn(s, _)) => Some(os::raw(s)),
+                Some(Sock::Listen(l)) => Some(os::raw(l)),
+                None => None,
+            })
+            .collect()
+    });
+    if socks.iter().any(|s| s.is_none()) {
+        return (0..entries.len() as i128).filter(|&i| socks[i as usize].is_none()).collect();
+    }
+    let mut fds: Vec<os::PollFd> = socks.iter().zip(entries).map(|(s, e)| os::PollFd { fd: s.unwrap(), events: if e & 1 == 1 { os::WRITE } else { os::READ }, revents: 0 }).collect();
+    if os::poll_all(&mut fds, ms.clamp(-1, i32::MAX as i128) as i32) <= 0 {
+        return vec![];
+    }
+    (0..fds.len() as i128).filter(|&i| fds[i as usize].revents != 0).collect()
 }
 
 pub fn port(h: i128) -> i128 {
