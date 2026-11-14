@@ -172,6 +172,9 @@ last_b:Int
 // AArch64: x9 holds `[base + disp]` of this size (log2 of bytes) after a `cmp` of memory, until another
 // instruction than a conditional branch follows: (base, disp, size), or base -1.
 t2_mem:(Int,Int,Int)
+// AArch64: constants the code generator keeps in registers here (in loops), used in place of
+// immediates the instructions cannot hold: (value, register).
+pub arm_consts:List[(Int,Int)]
 }
 const LAST_NONE=0
 const LAST_PUSH=1
@@ -179,7 +182,7 @@ const LAST_POP=2
 const LAST_MOV=3
 const LAST_SETCC=4
 pub fn new_asm()->Asm{
-Asm{code:[],labels:[],fixups:[],relocs:[],arm:false,arm_fixups:[],flags:FL_SUB,shim:-1,arm_error:"",sp_off:0,last:LAST_NONE,last_a:0,last_b:0,t2_mem:(-1,0,0)}
+Asm{code:[],labels:[],fixups:[],relocs:[],arm:false,arm_fixups:[],flags:FL_SUB,shim:-1,arm_error:"",sp_off:0,last:LAST_NONE,last_a:0,last_b:0,t2_mem:(-1,0,0),arm_consts:[]}
 }
 fn low(r:Int)->Int{
 r&7
@@ -629,8 +632,8 @@ let d=a64.gpr(dst)
 if dst==src{
 s=self.arm_source(d,-1)
 }
-self.arm_mov_imm(a64.T3,v)
-self.word(a64.madd(wide(size),false,d,s,a64.T3,a64.ZR))
+let k=self.arm_imm(a64.T3,v)
+self.word(a64.madd(wide(size),false,d,s,k,a64.ZR))
 return
 }
 self.imul_rri(size,dst,src,v)
@@ -652,19 +655,7 @@ self.imul_rr(size,dst,src)
 // Clobbers rax and the flags.
 pub fn magic_quotient(mut self,m:Int,s:Int){
 if self.arm{
-let rax=a64.gpr(RAX)
-let rcx=a64.gpr(RCX)
-let rdx=a64.gpr(RDX)
-self.arm_mov_imm(rax,m)
-self.word(a64.mulh(true,rdx,rax,rcx))
-if m<0{
-self.word(a64.addsub_rr(true,0,false,rdx,rdx,rcx,0,0))
-}
-if s>0{
-self.word(a64.bfm(true,0,rdx,rdx,s,63))
-}
-// add rdx, rdx, rdx, lsr #63
-self.word(a64.addsub_rr(true,0,false,rdx,rdx,rdx,1,63))
+self.magic_quotient_of(RCX,m,s)
 return
 }
 self.mov_ri(RAX,m)
@@ -679,16 +670,35 @@ self.mov_rr(Size.B64,RAX,RDX)
 self.shift_ri(SH_SHR,Size.B64,RAX,63)
 self.alu_rr(ALU_ADD,Size.B64,RDX,RAX)
 }
+// AArch64 only: `magic_quotient` of `x` instead of rcx (rdx must not be `x`).
+pub fn magic_quotient_of(mut self,x0:Int,m:Int,s:Int){
+let rax=a64.gpr(RAX)
+let rdx=a64.gpr(RDX)
+let x=a64.gpr(x0)
+let k=self.arm_imm(rax,m)
+self.word(a64.mulh(true,rdx,k,x))
+if m<0{
+self.word(a64.addsub_rr(true,0,false,rdx,rdx,x,0,0))
+}
+if s>0{
+self.word(a64.bfm(true,0,rdx,rdx,s,63))
+}
+// add rdx, rdx, rdx, lsr #63
+self.word(a64.addsub_rr(true,0,false,rdx,rdx,rdx,1,63))
+}
 // `dst -= src * v`; clobbers rax and the flags.
 pub fn sub_product(mut self,dst:Int,src:Int,v:Int){
 if self.arm{
-self.arm_mov_imm(a64.T3,v)
-let d=a64.gpr(dst)
-self.word(a64.madd(true,true,d,a64.gpr(src),a64.T3,d))
+self.sub_product_of(dst,dst,src,v)
 return
 }
 self.mul_rri(Size.B64,RAX,src,v)
 self.alu_rr(ALU_SUB,Size.B64,dst,RAX)
+}
+// AArch64 only: `dst = x - q * v` (`msub`).
+pub fn sub_product_of(mut self,dst:Int,x:Int,q:Int,v:Int){
+let k=self.arm_imm(a64.T3,v)
+self.word(a64.madd(true,true,a64.gpr(dst),a64.gpr(q),k,a64.gpr(x)))
 }
 // rdx = the high half of the signed product of rax and `r`; rax and the flags are not kept.
 pub fn imul_high(mut self,r:Int){
@@ -1047,7 +1057,7 @@ B64=>3
 }
 }
 // The fields of an `add`/`sub` immediate holding `v`: 12 bits, optionally shifted by 12.
-fn arith_imm(v:Int)->Opt[(Int,Bool)]{
+pub fn arith_imm(v:Int)->Opt[(Int,Bool)]{
 if v>=0 and v<4096{
 return some((v,false))
 }
@@ -1311,8 +1321,32 @@ return a64.LO
 self.arm_fail("no AArch64 condition for {c} after flags {f}")
 a64.NE
 }
-// Load a 64-bit constant: one `orr` of a logical immediate, or the fewest `movz`/`movn` and `movk`.
+// The register that holds the constant `v` (`arm_consts`), or -1.
+fn arm_const(self,v:Int)->Int{
+for c in self.arm_consts{
+if c.0==v{
+return a64.gpr(c.1)
+}
+}
+-1
+}
+// A register holding `v`: the one of `arm_consts`, or `t` after loading `v` into it.
+fn arm_imm(mut self,t:Int,v:Int)->Int{
+let k=self.arm_const(v)
+if k>=0{
+return k
+}
+self.arm_mov_imm(t,v)
+t
+}
+// Load a 64-bit constant: one `orr` of a logical immediate, or the fewest `movz`/`movn` and `movk`, or a
+// `mov` from the register that holds it when that takes fewer.
 fn arm_mov_imm(mut self,d:Int,v:Int){
+let held=self.arm_const(v)
+if held>=0 and a64.mov_imm_len(v)>1{
+self.word(a64.logic_rr(true,1,false,d,a64.ZR,held,0,0))
+return
+}
 var chunks:List[Int]=[]
 for k in 0..4{
 chunks.push((v>>(16*k))&65535)
@@ -1525,7 +1559,7 @@ if narrow{
 var yr=a64.T3
 match y{
 SReg(r)=>yr=r
-SImm(v)=>self.arm_mov_imm(a64.T3,v)
+SImm(v)=>yr=self.arm_imm(a64.T3,v)
 }
 if op==ALU_CMP{
 self.word(a64.bfm(false,2,a64.T0,d,0,bits-1))
@@ -1569,8 +1603,8 @@ return
 }
 none=>{}
 }
-self.arm_mov_imm(a64.T3,v)
-self.word(a64.addsub_rr(w,sub,true,rd,n,a64.T3,0,0))
+let k=self.arm_imm(a64.T3,v)
+self.word(a64.addsub_rr(w,sub,true,rd,n,k,0,0))
 }
 }
 }else if op==ALU_AND or op==ALU_OR or op==ALU_XOR{
@@ -1580,8 +1614,8 @@ SImm(v)=>{
 match a64.bitmask(v,w){
 some(m)=>self.word(a64.logic_ri(w,opc,d,n,m))
 none=>{
-self.arm_mov_imm(a64.T3,v)
-self.word(a64.logic_rr(w,opc,false,d,n,a64.T3,0,0))
+let k=self.arm_imm(a64.T3,v)
+self.word(a64.logic_rr(w,opc,false,d,n,k,0,0))
 }
 }
 }
@@ -1600,7 +1634,7 @@ self.arm_fail("{op} after flags {self.flags}")
 var r=a64.T3
 match y{
 SReg(x)=>r=x
-SImm(v)=>self.arm_mov_imm(a64.T3,v)
+SImm(v)=>r=self.arm_imm(a64.T3,v)
 }
 self.word(a64.adc(w,if op==ALU_SBB{1}else{0},true,d,d,r))
 }
@@ -1660,7 +1694,7 @@ SImm(_)=>self.arm_source(d,-1)
 var m=a64.T3
 match y{
 SReg(r)=>m=r
-SImm(v)=>self.arm_mov_imm(a64.T3,v)
+SImm(v)=>m=self.arm_imm(a64.T3,v)
 }
 if size==Size.B64{
 self.word(a64.mulh(true,a64.T0,s,m))

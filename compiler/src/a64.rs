@@ -10,8 +10,9 @@
 //! pushes 8-byte words, which the 16-byte aligned `sp` does not allow, so
 //! `sp` is set from x28 only for calls into C.
 
-/// AArch64 register of each x86-64 register (rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8-r15).
-pub const GPR: [u32; 16] = [8, 3, 2, 19, 28, 29, 1, 0, 4, 5, 6, 7, 20, 21, 22, 23];
+/// AArch64 register of each x86-64 register (rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8-r15), then of
+/// the registers only the AArch64 allocation has: the caller-saved x11-x15 and the callee-saved x24-x27.
+pub const GPR: [u32; 25] = [8, 3, 2, 19, 28, 29, 1, 0, 4, 5, 6, 7, 20, 21, 22, 23, 11, 12, 13, 14, 15, 24, 25, 26, 27];
 /// Scratch registers of the translation: x16 for results, x17 for addresses, x9 for memory operands.
 pub const T0: u32 = 16;
 pub const T1: u32 = 17;
@@ -111,6 +112,16 @@ pub fn bitmask(v: u64, wide: bool) -> Option<(u32, u32, u32)> {
         }
     }
     None
+}
+
+/// The number of instructions `x64::Asm` takes to load `v` (one `orr` of a logical immediate, or
+/// one `movz`/`movn` and a `movk` per further 16 bits that are not all zeros or all ones).
+pub fn mov_imm_len(v: i64) -> u32 {
+    let u = v as u64;
+    let zeros = (0..4).filter(|k| (u >> (16 * k)) & 0xFFFF == 0).count() as u32;
+    let ones = (0..4).filter(|k| (u >> (16 * k)) & 0xFFFF == 0xFFFF).count() as u32;
+    let n = 4 - zeros.max(ones);
+    if n > 1 && bitmask(u, true).is_some() { 1 } else { n.max(1) }
 }
 
 /// `adc`/`sbc` (`op` 0/1), flag-setting with `s`.

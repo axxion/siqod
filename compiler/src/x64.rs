@@ -243,6 +243,9 @@ pub struct Asm {
     /// AArch64: x9 holds `[base + disp]` of this size (log2 of bytes) after a `cmp` of memory,
     /// until another instruction than a conditional branch follows.
     t2_mem: Option<(u8, i32, u32)>,
+    /// AArch64: constants the code generator keeps in registers here (in loops), used in place of
+    /// immediates the instructions cannot hold.
+    pub arm_consts: Vec<(i64, Reg)>,
 }
 
 /// An AArch64 instruction the next one may merge into (always the last word of the code).
@@ -647,8 +650,8 @@ impl Asm {
             if dst == src {
                 s = self.arm_source(d, None);
             }
-            self.arm_mov_imm(a64::T3, v as i64);
-            return self.word(a64::madd(wide(size), false, d, s, a64::T3, a64::ZR));
+            let k = self.arm_imm(a64::T3, v as i64);
+            return self.word(a64::madd(wide(size), false, d, s, k, a64::ZR));
         }
         self.imul_rri(size, dst, src, v);
     }
@@ -669,17 +672,7 @@ impl Asm {
     /// right, plus one when negative). Clobbers rax and the flags.
     pub fn magic_quotient(&mut self, m: i64, s: u32) {
         if self.arm {
-            let (rax, rcx, rdx) = (a64::GPR[0], a64::GPR[1], a64::GPR[2]);
-            self.arm_mov_imm(rax, m);
-            self.word(a64::mulh(true, rdx, rax, rcx));
-            if m < 0 {
-                self.word(a64::addsub_rr(true, 0, false, rdx, rdx, rcx, 0, 0));
-            }
-            if s > 0 {
-                self.word(a64::bfm(true, 0, rdx, rdx, s, 63));
-            }
-            // add rdx, rdx, rdx, lsr #63
-            return self.word(a64::addsub_rr(true, 0, false, rdx, rdx, rdx, 1, 63));
+            return self.magic_quotient_of(Reg::RCX, m, s);
         }
         self.mov_ri(Reg::RAX, m);
         self.imul_high(Reg::RCX);
@@ -694,15 +687,35 @@ impl Asm {
         self.alu_rr(Alu::Add, Size::B64, Reg::RDX, Reg::RAX);
     }
 
+    /// AArch64 only: `magic_quotient` of `x` instead of rcx (rdx must not be `x`).
+    pub fn magic_quotient_of(&mut self, x: Reg, m: i64, s: u32) {
+        let (rax, rdx, x) = (a64::GPR[0], a64::GPR[2], a64::GPR[x.0 as usize]);
+        let k = self.arm_imm(rax, m);
+        self.word(a64::mulh(true, rdx, k, x));
+        if m < 0 {
+            self.word(a64::addsub_rr(true, 0, false, rdx, rdx, x, 0, 0));
+        }
+        if s > 0 {
+            self.word(a64::bfm(true, 0, rdx, rdx, s, 63));
+        }
+        // add rdx, rdx, rdx, lsr #63
+        self.word(a64::addsub_rr(true, 0, false, rdx, rdx, rdx, 1, 63));
+    }
+
     /// `dst -= src * v`; clobbers rax and the flags.
     pub fn sub_product(&mut self, dst: Reg, src: Reg, v: i32) {
         if self.arm {
-            self.arm_mov_imm(a64::T3, v as i64);
-            let (d, s) = (a64::GPR[dst.0 as usize], a64::GPR[src.0 as usize]);
-            return self.word(a64::madd(true, true, d, s, a64::T3, d));
+            return self.sub_product_of(dst, dst, src, v);
         }
         self.mul_rri(Size::B64, Reg::RAX, src, v);
         self.alu_rr(Alu::Sub, Size::B64, dst, Reg::RAX);
+    }
+
+    /// AArch64 only: `dst = x - q * v` (`msub`).
+    pub fn sub_product_of(&mut self, dst: Reg, x: Reg, q: Reg, v: i32) {
+        let k = self.arm_imm(a64::T3, v as i64);
+        let (d, x, q) = (a64::GPR[dst.0 as usize], a64::GPR[x.0 as usize], a64::GPR[q.0 as usize]);
+        self.word(a64::madd(true, true, d, q, k, x));
     }
 
     /// rdx = the high half of the signed product of rax and `r`; rax and the flags are not
@@ -1070,7 +1083,7 @@ fn size_log(size: Size) -> u32 {
 }
 
 /// Whether `v` fits an `add`/`sub` immediate: 12 bits, optionally shifted by 12.
-fn arith_imm(v: i64) -> Option<(u32, bool)> {
+pub fn arith_imm(v: i64) -> Option<(u32, bool)> {
     if (0..4096).contains(&v) {
         Some((v as u32, false))
     } else if v & 0xFFF == 0 && (0..4096).contains(&(v >> 12)) {
@@ -1252,8 +1265,29 @@ impl Asm {
         }
     }
 
-    /// Load a 64-bit constant: one `orr` of a logical immediate, or the fewest `movz`/`movn` and `movk`.
+    /// The register that holds the constant `v` (`arm_consts`), if any.
+    fn arm_const(&self, v: i64) -> Option<u32> {
+        self.arm_consts.iter().find(|c| c.0 == v).map(|c| a64::GPR[c.1.0 as usize])
+    }
+
+    /// A register holding `v`: the one of `arm_consts`, or `t` after loading `v` into it.
+    fn arm_imm(&mut self, t: u32, v: i64) -> u32 {
+        if let Some(k) = self.arm_const(v) {
+            return k;
+        }
+        self.arm_mov_imm(t, v);
+        t
+    }
+
+    /// Load a 64-bit constant: one `orr` of a logical immediate, or the fewest `movz`/`movn` and `movk`,
+    /// or a `mov` from the register that holds it when that takes fewer.
     fn arm_mov_imm(&mut self, d: u32, v: i64) {
+        if let Some(k) = self.arm_const(v)
+            && a64::mov_imm_len(v) > 1
+        {
+            self.word(a64::logic_rr(true, 1, false, d, a64::ZR, k, 0, 0));
+            return;
+        }
         let u = v as u64;
         let chunks: Vec<u32> = (0..4).map(|k| ((u >> (16 * k)) & 0xFFFF) as u32).collect();
         let zeros = chunks.iter().filter(|&&c| c == 0).count();
@@ -1437,10 +1471,7 @@ impl Asm {
         if narrow {
             let y = match y {
                 Src::Reg(r) => r,
-                Src::Imm(v) => {
-                    self.arm_mov_imm(a64::T3, v);
-                    a64::T3
-                }
+                Src::Imm(v) => self.arm_imm(a64::T3, v),
             };
             if op == Alu::Cmp {
                 self.word(a64::bfm(false, 2, a64::T0, d, 0, bits - 1));
@@ -1474,8 +1505,8 @@ impl Asm {
                             // The opposite operation of the negated immediate sets the same carry.
                             self.word(a64::addsub_ri(w, 1 - sub, true, rd, n, imm, hi));
                         } else {
-                            self.arm_mov_imm(a64::T3, v);
-                            self.word(a64::addsub_rr(w, sub, true, rd, n, a64::T3, 0, 0));
+                            let k = self.arm_imm(a64::T3, v);
+                            self.word(a64::addsub_rr(w, sub, true, rd, n, k, 0, 0));
                         }
                     }
                 }
@@ -1490,8 +1521,8 @@ impl Asm {
                     Src::Imm(v) => match a64::bitmask(v as u64, w) {
                         Some(m) => self.word(a64::logic_ri(w, opc, d, n, m)),
                         None => {
-                            self.arm_mov_imm(a64::T3, v);
-                            self.word(a64::logic_rr(w, opc, false, d, n, a64::T3, 0, 0));
+                            let k = self.arm_imm(a64::T3, v);
+                            self.word(a64::logic_rr(w, opc, false, d, n, k, 0, 0));
                         }
                     },
                     Src::Reg(r) => self.word(a64::logic_rr(w, opc, false, d, n, r, 0, 0)),
@@ -1509,10 +1540,7 @@ impl Asm {
                 }
                 let r = match y {
                     Src::Reg(r) => r,
-                    Src::Imm(v) => {
-                        self.arm_mov_imm(a64::T3, v);
-                        a64::T3
-                    }
+                    Src::Imm(v) => self.arm_imm(a64::T3, v),
                 };
                 self.word(a64::adc(w, u32::from(op == Alu::Sbb), true, d, d, r));
             }
@@ -1568,10 +1596,7 @@ impl Asm {
         }
         let m = match y {
             Src::Reg(r) => r,
-            Src::Imm(v) => {
-                self.arm_mov_imm(a64::T3, v);
-                a64::T3
-            }
+            Src::Imm(v) => self.arm_imm(a64::T3, v),
         };
         match size {
             Size::B64 => {

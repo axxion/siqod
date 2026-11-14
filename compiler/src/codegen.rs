@@ -179,6 +179,10 @@ const INT_ARGS: [Reg; 6] = [Reg::RDI, Reg::RSI, Reg::RDX, Reg::RCX, Reg::R8, Reg
 /// Allocatable integer registers. rax, rcx, rdx and r11 are scratch; rsp/rbp hold the frame.
 const CALLER_SAVED: [Reg; 4] = [Reg::RSI, Reg::RDI, Reg::R8, Reg::R9];
 const CALLEE_SAVED: [Reg; 5] = [Reg::RBX, Reg::R12, Reg::R13, Reg::R14, Reg::R15];
+/// AArch64 has registers x86-64 lacks (`a64::GPR` past r15): x11-x15, which nothing else of the
+/// translated code touches, and the callee-saved x24-x27.
+const ARM_CALLER_SAVED: [Reg; 9] = [Reg::RSI, Reg::RDI, Reg::R8, Reg::R9, Reg(16), Reg(17), Reg(18), Reg(19), Reg(20)];
+const ARM_CALLEE_SAVED: [Reg; 9] = [Reg::RBX, Reg::R12, Reg::R13, Reg::R14, Reg::R15, Reg(21), Reg(22), Reg(23), Reg(24)];
 const FLOAT_POOL: [u8; 11] = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
 const SCRATCH: Reg = Reg::R11;
 const FSCRATCH: Xmm = Xmm(15);
@@ -549,6 +553,8 @@ fn hints(f: &Func, cx: &TyCtx, order: &[BlockId]) -> Vec<Vec<Hint>> {
                     }
                 }
                 Inst::Un(_, x) if int(*x) => reuse[v.0 as usize].push(Hint::Reuse(*x)),
+                // A list updated in place stays where it is.
+                Inst::Builtin(name, args) if name == "List.push" || name == "List.set" => reuse[v.0 as usize].push(Hint::Reuse(args[0])),
                 Inst::Call(_, args) => {
                     let tys: Vec<TyId> = args.iter().map(|a| f.ty(*a)).collect();
                     for (a, slot) in args.iter().zip(plan(cx, &tys)) {
@@ -756,16 +762,262 @@ fn analyze(f: &Func, cx: &TyCtx, order: &[BlockId]) -> (Vec<Option<i64>>, Vec<bo
     (imm, elided)
 }
 
+/// Per block of `order`, the position of its start and its end in the numbering of `intervals`.
+fn block_positions(f: &Func, order: &[BlockId]) -> (Vec<u32>, Vec<u32>) {
+    let (mut starts, mut ends) = (vec![], vec![]);
+    let mut p = 0u32;
+    for &b in order {
+        starts.push(p);
+        p += 2 + 2 * f.block(b).insts.len() as u32;
+        ends.push(p);
+        p += 2;
+    }
+    (starts, ends)
+}
+
+/// The divisor of a division or remainder that `divide_const` does without dividing: a constant from 2
+/// to `i32::MAX` in magnitude or a power of two up to 2^62 (negative ones for signed types; for unsigned
+/// 64-bit ones, powers of two only).
+fn const_divisor(c: Option<i64>, signed: bool, wide: bool) -> Option<i64> {
+    c.filter(|&d| {
+        let ad = d.unsigned_abs();
+        let pow = ad.is_power_of_two();
+        ((2..=i32::MAX as u64).contains(&ad) || (pow && (2..=1 << 62).contains(&ad))) && (d > 0 || signed) && (signed || !wide || pow)
+    })
+}
+
+/// Arithmetic that cannot overflow, so it needs no test:
+/// - `x + 1` (`x - 1`) computed only where a branch on `x < n` (`x > n`) took its true edge, so `x` is
+///   below the type's maximum (above its minimum);
+/// - a 64-bit signed `a * b` of operands that are constants from zero up or counters bounded that way:
+///   block parameters that only ever receive constants from zero up or themselves plus such constants,
+///   computed only where a branch on `a < N` with a constant `N` took its true edge, when the product of
+///   the bounds fits.
+///
+/// The true target must have that branch as its only entry; the blocks it dominates are those the
+/// entry cannot reach without it.
+fn no_overflow(f: &Func, cx: &TyCtx, order: &[BlockId], imm: &[Option<i64>]) -> Vec<bool> {
+    let nv = f.values.len();
+    let mut out = vec![false; nv];
+    // (x, x + 1 or x - 1, whether it is the addition)
+    let mut steps: Vec<(Value, Value, bool)> = vec![];
+    // (a * b, a, b, the bounds of a and b found so far)
+    let mut muls: Vec<(Value, Value, Value, i64, i64)> = vec![];
+    let mut block_of = vec![usize::MAX; nv];
+    for &b in order {
+        for &v in &f.block(b).insts {
+            block_of[v.0 as usize] = b.0 as usize;
+            let ValueDef::Inst(Inst::Bin(op, x, y)) = &f.values[v.0 as usize].def else { continue };
+            let Some(Class::Int(t)) = class_of(cx, f.ty(v)) else { continue };
+            let (kx, ky) = (imm[x.0 as usize], imm[y.0 as usize]);
+            match op {
+                BinOp::Add if ky == Some(1) && kx.is_none() => steps.push((*x, v, true)),
+                BinOp::Add if kx == Some(1) && ky.is_none() => steps.push((*y, v, true)),
+                BinOp::Sub if ky == Some(1) && kx.is_none() => steps.push((*x, v, false)),
+                BinOp::Mul if t == IntTy::I64 && (kx.is_none() || ky.is_none()) => {
+                    let bound = |k: Option<i64>| k.filter(|&c| c >= 0).unwrap_or(-1);
+                    muls.push((v, *x, *y, bound(kx), bound(ky)));
+                }
+                _ => {}
+            }
+        }
+    }
+    if steps.is_empty() && muls.is_empty() {
+        return out;
+    }
+    let mut entries = vec![0u32; f.blocks.len()];
+    for &b in order {
+        for s in f.block(b).term.as_ref().unwrap().successors() {
+            entries[s.0 as usize] += 1;
+        }
+    }
+    // Block parameters that are never negative: every edge passes a constant from zero up or the
+    // parameter plus one.
+    let mut counter = vec![false; nv];
+    if !muls.is_empty() {
+        for &b in order {
+            for &p in &f.block(b).params {
+                counter[p.0 as usize] = b != f.entry();
+            }
+        }
+        for &b in order {
+            let term = f.block(b).term.as_ref().unwrap();
+            let edges: Vec<(BlockId, &Vec<Value>)> = match term {
+                Term::Jump(t, a) => vec![(*t, a)],
+                Term::Branch(_, t, ta, e, ea) => vec![(*t, ta), (*e, ea)],
+                _ => vec![],
+            };
+            for (t, args) in edges {
+                for (p, a) in f.block(t).params.iter().zip(args) {
+                    let ok = a == p || match imm[a.0 as usize] {
+                        Some(c) => c >= 0,
+                        None => matches!(&f.values[a.0 as usize].def, ValueDef::Inst(Inst::Bin(BinOp::Add, x, y))
+                            if (x == p && imm[y.0 as usize].is_some_and(|c| c >= 0)) || (y == p && imm[x.0 as usize].is_some_and(|c| c >= 0))),
+                    };
+                    if !ok {
+                        counter[p.0 as usize] = false;
+                    }
+                }
+            }
+        }
+    }
+    for &b in order {
+        let Some(Term::Branch(c, t, _, e, _)) = &f.block(b).term else { continue };
+        let ValueDef::Inst(Inst::Bin(op, x, y)) = &f.values[c.0 as usize].def else { continue };
+        if t == e || entries[t.0 as usize] != 1 || !matches!(class_of(cx, f.ty(*x)), Some(Class::Int(_))) {
+            continue;
+        }
+        // Where the true edge was taken, `lo` is below `hi`.
+        let (lo, hi) = match op {
+            BinOp::Lt => (*x, *y),
+            BinOp::Gt => (*y, *x),
+            _ => continue,
+        };
+        let bounded = |u: Value, add: bool| if add { u == lo } else { u == hi };
+        let limit = imm[hi.0 as usize].filter(|&n| n > 0 && counter[lo.0 as usize]);
+        if !steps.iter().any(|&(u, _, add)| bounded(u, add)) && !(limit.is_some() && muls.iter().any(|m| m.1 == lo || m.2 == lo)) {
+            continue;
+        }
+        // The blocks the entry reaches without passing the true target.
+        let mut seen = vec![false; f.blocks.len()];
+        let mut stack = vec![f.entry().0 as usize];
+        seen[f.entry().0 as usize] = true;
+        while let Some(k) = stack.pop() {
+            for s in f.blocks[k].term.as_ref().unwrap().successors() {
+                let s = s.0 as usize;
+                if s != t.0 as usize && !seen[s] {
+                    seen[s] = true;
+                    stack.push(s);
+                }
+            }
+        }
+        for &(u, v, add) in &steps {
+            if bounded(u, add) && !seen[block_of[v.0 as usize]] {
+                out[v.0 as usize] = true;
+            }
+        }
+        if let Some(n) = limit {
+            for m in muls.iter_mut() {
+                if !seen[block_of[m.0.0 as usize]] {
+                    // `lo` is from 0 to n - 1 here.
+                    if m.1 == lo && (m.3 < 0 || n - 1 < m.3) {
+                        m.3 = n - 1;
+                    }
+                    if m.2 == lo && (m.4 < 0 || n - 1 < m.4) {
+                        m.4 = n - 1;
+                    }
+                }
+            }
+        }
+    }
+    for &(v, _, _, ba, bb) in &muls {
+        if ba >= 0 && bb >= 0 && (ba as i128) * (bb as i128) <= i64::MAX as i128 {
+            out[v.0 as usize] = true;
+        }
+    }
+    out
+}
+
+/// AArch64: the constants that the loops of `order` use where an instruction cannot take them as an
+/// immediate, or where building them takes more than one instruction (`divide_const` needs the magic
+/// number, and the divisor for a remainder), each with the index in `order` of the last block of the
+/// loops that use it; in order of first use, at most six.
+fn loop_constants(f: &Func, cx: &TyCtx, order: &[BlockId], imm: &[Option<i64>]) -> Vec<(i64, usize)> {
+    let mut index = vec![usize::MAX; f.blocks.len()];
+    for (i, &b) in order.iter().enumerate() {
+        index[b.0 as usize] = i;
+    }
+    // Per block, the last block of the loops around it (the furthest back edge over it).
+    let mut until = vec![usize::MAX; order.len()];
+    for (i, &b) in order.iter().enumerate() {
+        for s in f.block(b).term.as_ref().unwrap().successors() {
+            let j = index[s.0 as usize];
+            if j <= i {
+                for u in until.iter_mut().take(i + 1).skip(j) {
+                    if *u == usize::MAX || *u < i {
+                        *u = i;
+                    }
+                }
+            }
+        }
+    }
+    let arith = |c: i64| crate::x64::arith_imm(c).is_some() || c.checked_neg().and_then(crate::x64::arith_imm).is_some();
+    let built = |c: i64| crate::a64::mov_imm_len(c) > 1;
+    let mut out: Vec<(i64, usize)> = vec![];
+    for (i, &b) in order.iter().enumerate() {
+        if until[i] == usize::MAX {
+            continue;
+        }
+        for &v in &f.block(b).insts {
+            let ValueDef::Inst(Inst::Bin(op, x, y)) = &f.values[v.0 as usize].def else { continue };
+            let Some(Class::Int(t)) = class_of(cx, f.ty(*x)) else { continue };
+            let (kx, ky) = (imm[x.0 as usize], imm[y.0 as usize]);
+            let Some(c) = kx.or(ky) else { continue };
+            if kx.is_some() && ky.is_some() {
+                continue;
+            }
+            let (signed, wide) = (t.signed(), t.bits() == 64);
+            let mut want: Vec<i64> = vec![];
+            match op {
+                BinOp::Add => {
+                    if !arith(c) {
+                        want.push(c);
+                    }
+                }
+                BinOp::Sub | BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                    if (ky.is_some() && !arith(c)) || (kx.is_some() && built(c)) {
+                        want.push(c);
+                    }
+                }
+                BinOp::And | BinOp::Or | BinOp::Xor => {
+                    if crate::a64::bitmask(c as u64, true).is_none() {
+                        want.push(c);
+                    }
+                }
+                BinOp::Mul => {
+                    if !wide || signed || built(c) {
+                        want.push(c);
+                    }
+                }
+                BinOp::Div | BinOp::Rem => match const_divisor(ky, signed, wide) {
+                    Some(d) if !d.unsigned_abs().is_power_of_two() => {
+                        want.push(magic(d.unsigned_abs()).0);
+                        if *op == BinOp::Rem {
+                            want.push(d.abs());
+                        }
+                    }
+                    Some(_) => {}
+                    None => {
+                        if built(c) {
+                            want.push(c);
+                        }
+                    }
+                },
+                BinOp::Shl | BinOp::Shr => {}
+            }
+            for c in want {
+                match out.iter().position(|o| o.0 == c) {
+                    Some(k) => out[k].1 = out[k].1.max(until[i]),
+                    None if out.len() < 6 => out.push((c, until[i])),
+                    None => {}
+                }
+            }
+        }
+    }
+    out
+}
+
 fn is_compare(op: BinOp) -> bool {
     matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
 }
 
 /// Linear scan. Returns the location of every value and the callee-saved registers used.
-fn allocate(ivs: &[Interval], nv: usize) -> (Vec<Loc>, Vec<Reg>, u32) {
+fn allocate(ivs: &[Interval], nv: usize, arm: bool) -> (Vec<Loc>, Vec<Reg>, u32) {
+    let (caller_saved, callee_saved): (&[Reg], &[Reg]) = if arm { (&ARM_CALLER_SAVED, &ARM_CALLEE_SAVED) } else { (&CALLER_SAVED, &CALLEE_SAVED) };
     let mut loc = vec![Loc::Stack(0); nv];
     let mut slots = 0u32;
     let mut active: Vec<(u32, Value, Loc, bool)> = vec![]; // (end, value, loc, crosses_call)
-    let mut free_int: Vec<Reg> = CALLER_SAVED.iter().chain(CALLEE_SAVED.iter()).copied().collect();
+    let mut free_int: Vec<Reg> = caller_saved.iter().chain(callee_saved.iter()).copied().collect();
     let mut free_f: Vec<u8> = FLOAT_POOL.to_vec();
     let mut used_callee = vec![];
     for iv in ivs {
@@ -782,7 +1034,7 @@ fn allocate(ivs: &[Interval], nv: usize) -> (Vec<Loc>, Vec<Reg>, u32) {
                 true
             }
         });
-        let fits = |r: Reg| !iv.crosses_call || CALLEE_SAVED.contains(&r);
+        let fits = |r: Reg| !iv.crosses_call || callee_saved.contains(&r);
         let mut hinted = None;
         for h in &iv.hints {
             if iv.float {
@@ -828,9 +1080,9 @@ fn allocate(ivs: &[Interval], nv: usize) -> (Vec<Loc>, Vec<Reg>, u32) {
             if iv.crosses_call { None } else { free_f.pop().map(|x| Loc::Xmm(Xmm(x))) }
         } else {
             let pick = if iv.crosses_call {
-                free_int.iter().position(|r| CALLEE_SAVED.contains(r))
+                free_int.iter().position(|r| callee_saved.contains(r))
             } else {
-                free_int.iter().position(|r| CALLER_SAVED.contains(r)).or_else(|| (!free_int.is_empty()).then_some(0))
+                free_int.iter().position(|r| caller_saved.contains(r)).or_else(|| (!free_int.is_empty()).then_some(0))
             };
             pick.map(|i| Loc::Reg(free_int.remove(i)))
         };
@@ -845,7 +1097,7 @@ fn allocate(ivs: &[Interval], nv: usize) -> (Vec<Loc>, Vec<Reg>, u32) {
                         // The freed register must suit the current interval.
                         *end > iv.end
                             && match l {
-                                Loc::Reg(r) => !iv.float && (!iv.crosses_call || CALLEE_SAVED.contains(r)),
+                                Loc::Reg(r) => !iv.float && (!iv.crosses_call || callee_saved.contains(r)),
                                 Loc::Xmm(_) => iv.float && !iv.crosses_call,
                                 Loc::Stack(_) => false,
                             }
@@ -868,7 +1120,7 @@ fn allocate(ivs: &[Interval], nv: usize) -> (Vec<Loc>, Vec<Reg>, u32) {
             }
         };
         if let Loc::Reg(r) = l
-            && CALLEE_SAVED.contains(&r)
+            && callee_saved.contains(&r)
             && !used_callee.contains(&r)
         {
             used_callee.push(r);
@@ -915,6 +1167,12 @@ struct FnGen<'a> {
     index: u32,
     /// Source position of the instruction being compiled (`ValueData::at`).
     at: u32,
+    /// Additions and subtractions of one that cannot overflow (`no_overflow`).
+    no_overflow: Vec<bool>,
+    /// AArch64: constants held in registers from the entry to a position (`loop_constants`).
+    consts: Vec<(i64, Reg, u32)>,
+    /// Per block, the position of its end (`block_positions`).
+    ends: HashMap<BlockId, u32>,
 }
 
 /// A path that runs rarely and so sits after the function's code.
@@ -961,8 +1219,29 @@ impl<'a> FnGen<'a> {
                 elided[v.0 as usize] = true;
             }
         }
-        let (ivs, _) = intervals(f, cx, &order, &elided);
-        let (loc, saved, slots) = allocate(&ivs, f.values.len());
+        let (mut ivs, calls) = intervals(f, cx, &order, &elided);
+        // AArch64: the constants of loops live in registers from the entry on, as values after the others.
+        let nv = f.values.len();
+        let (_, ends_at) = block_positions(f, &order);
+        let wanted = if a.arm { loop_constants(f, cx, &order, &imm) } else { vec![] };
+        for (k, &(_, last)) in wanted.iter().enumerate() {
+            let end = ends_at[last];
+            let value = Value((nv + k) as u32);
+            let at = ivs.iter().position(|i| i.start > 0).unwrap_or(ivs.len());
+            ivs.insert(at, Interval { value, start: 0, end, float: false, crosses_call: calls.iter().any(|&c| c < end), hints: vec![] });
+        }
+        let (mut loc, saved, slots) = allocate(&ivs, nv + wanted.len(), a.arm);
+        let consts: Vec<(i64, Reg, u32)> = wanted
+            .iter()
+            .enumerate()
+            .filter_map(|(k, &(c, last))| match loc[nv + k] {
+                Loc::Reg(r) => Some((c, r, ends_at[last])),
+                _ => None,
+            })
+            .collect();
+        loc.truncate(nv);
+        let ends: HashMap<BlockId, u32> = order.iter().copied().zip(ends_at.iter().copied()).collect();
+        let no_overflow = no_overflow(f, cx, &order, &imm);
         // Frame slots for the part pointers of the widest `concat`.
         let concat_parts = f
             .values
@@ -984,7 +1263,7 @@ impl<'a> FnGen<'a> {
         let simple = order.iter().all(|&b| {
             f.block(b).insts.iter().all(|&v| matches!(&f.values[v.0 as usize].def, ValueDef::Inst(Inst::Const(_) | Inst::Bin(..) | Inst::Un(..))))
         });
-        let mut g = FnGen { f, cx, a, funcs, traps, rt, strings, heap, layouts, concat_base: slots, loc, saved, blocks, order, frame: 0, imm, elided, rets, frameless, cold: vec![], index: trace.funcs.len() as u32, trace, files, at: 0 };
+        let mut g = FnGen { f, cx, a, funcs, traps, rt, strings, heap, layouts, concat_base: slots, loc, saved, blocks, order, frame: 0, imm, elided, rets, frameless, cold: vec![], index: trace.funcs.len() as u32, trace, files, at: 0, no_overflow, consts, ends };
         g.prologue(slots + concat_parts, simple);
         // The return address sits above the frame, the saved registers and the frame pointer.
         let depth = g.frame as u32 + 8 * (g.saved.len() as u32 + u32::from(!g.frameless));
@@ -1063,6 +1342,9 @@ impl<'a> FnGen<'a> {
                 self.store(p, SCRATCH);
             }
         }
+        for (c, r, _) in self.consts.clone() {
+            self.a.mov_ri(r, c);
+        }
         let order: Vec<BlockId> = self.order.iter().copied().filter(|b| !self.rets.contains_key(b)).collect();
         // Targets of back edges start on a 16-byte boundary.
         let mut headers = vec![];
@@ -1082,8 +1364,12 @@ impl<'a> FnGen<'a> {
                 self.a.align(16, 0x90);
             }
             self.a.bind(self.blocks[&b]);
+            // The constants whose registers hold them through this block.
+            let end = self.ends[&b];
+            self.a.arm_consts = self.consts.iter().filter(|k| k.2 >= end).map(|k| (k.0, k.1)).collect();
             self.block(b, next);
         }
+        self.a.arm_consts.clear();
         // Out-of-line failure paths.
         for (l, c) in std::mem::take(&mut self.cold) {
             self.a.bind(l);
@@ -1459,12 +1745,24 @@ impl<'a> FnGen<'a> {
         {
             return r;
         }
+        if let Some(r) = self.const_reg(x) {
+            return r;
+        }
         self.into(scratch, x);
         scratch
     }
 
     /// `y` as the second operand of an instruction: a register, an immediate or a frame slot.
+    /// AArch64: the register that holds the constant `x` here (`consts`), if any.
+    fn const_reg(&self, x: Value) -> Option<Reg> {
+        let c = self.imm[x.0 as usize]?;
+        self.a.arm_consts.iter().find(|k| k.0 == c).map(|k| k.1)
+    }
+
     fn operand(&mut self, y: Value, scratch: Reg) -> Opd {
+        if let Some(r) = self.const_reg(y) {
+            return Opd::R(r);
+        }
         if let Some(c) = self.imm[y.0 as usize] {
             return match i32::try_from(c) {
                 Ok(c32) => Opd::I(c32),
@@ -1635,7 +1933,7 @@ impl<'a> FnGen<'a> {
                 self.into(w, x);
                 let yo = self.operand(y, Reg::RCX);
                 self.alu(alu, w, yo);
-                if op == BinOp::Add || op == BinOp::Sub {
+                if (op == BinOp::Add || op == BinOp::Sub) && !self.no_overflow[v.0 as usize] {
                     match (wide, signed) {
                         (true, true) => self.trap_if(Cond::O, "integer overflow"),
                         (true, false) => self.trap_if(Cond::B, "integer overflow"),
@@ -1654,11 +1952,12 @@ impl<'a> FnGen<'a> {
                 } else {
                     let (x, y) = if self.imm[x.0 as usize].is_some() && self.imm[y.0 as usize].is_none() { (y, x) } else { (x, y) };
                     let w = self.dest(v);
+                    // Narrow types check the range of the result, not the flags.
+                    let flags = wide && !self.no_overflow[v.0 as usize];
                     match self.imm[y.0 as usize].and_then(|c| i32::try_from(c).ok()) {
-                        // Narrow types check the range of the result, not the flags.
                         Some(c) => {
                             let xr = self.src(x, w);
-                            if wide {
+                            if flags {
                                 self.a.imul_rri(Size::B64, w, xr, c);
                             } else {
                                 self.a.mul_rri(Size::B64, w, xr, c);
@@ -1667,16 +1966,16 @@ impl<'a> FnGen<'a> {
                         None => {
                             self.into(w, x);
                             let yr = self.src(y, Reg::RCX);
-                            if wide {
+                            if flags {
                                 self.a.imul_rr(Size::B64, w, yr);
                             } else {
                                 self.a.mul_rr(Size::B64, w, yr);
                             }
                         }
                     }
-                    if wide {
+                    if flags {
                         self.trap_if(Cond::O, "integer overflow");
-                    } else {
+                    } else if !wide {
                         self.check_range(w, t);
                     }
                     self.store(v, w);
@@ -1686,7 +1985,7 @@ impl<'a> FnGen<'a> {
                 // A constant divisor from 2 to i32::MAX (and, for signed types, from -i32::MAX to -2):
                 // multiply by a magic number (values of the types whose 64-bit form is never above
                 // 2^63 - 1: signed ones and narrow unsigned ones), or shift when it is a power of two.
-                if let Some(d) = self.imm[y.0 as usize].filter(|&d| (2..=i32::MAX as u64).contains(&d.unsigned_abs()) && (d > 0 || signed) && (signed || !wide || d & (d - 1) == 0)) {
+                if let Some(d) = const_divisor(self.imm[y.0 as usize], signed, wide) {
                     self.divide_const(v, op == BinOp::Rem, x, d, signed);
                     return;
                 }
@@ -1780,7 +2079,7 @@ impl<'a> FnGen<'a> {
             if !signed {
                 // Unsigned: a shift or a mask.
                 if rem {
-                    self.a.alu_ri(Alu::And, Size::B64, Reg::RCX, (d - 1) as i32);
+                    self.and_mask(Reg::RCX, d - 1);
                 } else {
                     self.a.shift_ri(Shift::Shr, Size::B64, Reg::RCX, k);
                 }
@@ -1794,7 +2093,7 @@ impl<'a> FnGen<'a> {
             if rem {
                 self.a.mov_rr(Size::B64, Reg::RDX, Reg::RCX);
                 self.a.alu_rr(Alu::Add, Size::B64, Reg::RDX, Reg::RAX);
-                self.a.alu_ri(Alu::And, Size::B64, Reg::RDX, (d - 1) as i32);
+                self.and_mask(Reg::RDX, d - 1);
                 self.a.alu_rr(Alu::Sub, Size::B64, Reg::RDX, Reg::RAX);
                 self.store(v, Reg::RDX);
             } else {
@@ -1808,6 +2107,15 @@ impl<'a> FnGen<'a> {
             return;
         }
         let (m, s) = magic(d as u64);
+        if self.a.arm && rem {
+            // AArch64 takes the dividend and leaves the remainder in any register.
+            let xr = self.src(x, Reg::RCX);
+            self.a.magic_quotient_of(xr, m, s);
+            let w = self.dest(v);
+            self.a.sub_product_of(w, xr, Reg::RDX, d as i32);
+            self.store(v, w);
+            return;
+        }
         self.into(Reg::RCX, x);
         self.a.magic_quotient(m, s);
         if rem {
@@ -1818,6 +2126,17 @@ impl<'a> FnGen<'a> {
                 self.a.unary(Unary::Neg, Size::B64, Reg::RDX);
             }
             self.store(v, Reg::RDX);
+        }
+    }
+
+    /// `r &= mask`.
+    fn and_mask(&mut self, r: Reg, mask: i64) {
+        match i32::try_from(mask) {
+            Ok(m) => self.a.alu_ri(Alu::And, Size::B64, r, m),
+            Err(_) => {
+                self.a.mov_ri(SCRATCH, mask);
+                self.a.alu_rr(Alu::And, Size::B64, r, SCRATCH);
+            }
         }
     }
 
@@ -3301,7 +3620,8 @@ impl<'a> FnGen<'a> {
                     self.dup_inline(er);
                 }
                 self.a.store(Size::B64, Mem::indexed(lr, Reg::RCX, 8, 24), er);
-                self.a.alu_mi(Alu::Add, Size::B64, Mem::base(lr, 8), 1);
+                self.a.alu_ri(Alu::Add, Size::B64, Reg::RCX, 1);
+                self.a.store(Size::B64, Mem::base(lr, 8), Reg::RCX);
                 self.store(v, lr);
                 self.a.bind(back);
             }
