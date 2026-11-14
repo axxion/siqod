@@ -1,0 +1,128 @@
+// HTTP keep-alive, chunked bodies and a server answering connections in tasks (R.4b). A raw
+// server that accepts a single connection answers a client's three requests on it; a raw client
+// sends two requests on one connection to `serve`; eight clients talk to `serve` at once; chunked
+// bodies go both ways, bytes that are not UTF-8 cross unchanged, and a kept connection the server
+// closed is replaced.
+use std.http
+use std.net
+use std.task
+fn handle(req:http.Request)->http.Response{
+if req.path=="/bytes"{
+return http.reply_bytes(200,"application/octet-stream",req.body)
+}
+if req.path=="/chunked"{
+return http.reply(200,"{req.method} {req.body.len()} {req.header("transfer-encoding").unwrap_or("-")}").set("Transfer-Encoding","chunked")
+}
+http.reply(200,"{req.method} {req.path} {req.text()}")
+}
+// Accepts one connection, then answers `n` requests on it (closing it after `close_after` of them),
+// then accepts again for the rest.
+fn raw(l:net.Listener,n:Int,close_after:Int)->Int!net{
+var accepted=0
+var answered=0
+while answered<n{
+let c=match l.accept(){
+ok(c)=>c
+err(_)=>return accepted
+}
+accepted+=1
+var buf=""
+var here=0
+while answered<n and here<close_after{
+while not buf.contains("\r\n\r\n"){
+match c.read(){
+ok(more)=>if more==""{
+buf="\r\n\r\n"
+}else{
+buf+=more
+}
+err(_)=>buf="\r\n\r\n"
+}
+}
+let end=buf.find("\r\n\r\n").unwrap_or(0)
+buf=buf[end+4..buf.len()]
+answered+=1
+here+=1
+let body="answer {answered}"
+let _=c.write("HTTP/1.1 200 OK\r\nContent-Length: {body.len()}\r\n\r\n{body}")
+}
+c.close()
+}
+accepted
+}
+fn texts(rs:List[Res[http.Response,http.Err]])->Str{
+rs.map(|r|match r{
+ok(resp)=>resp.text()
+err(e)=>"{e}"
+}).join(", ")
+}
+fn main(){
+// One connection carries all three requests.
+let l=net.listen("127.0.0.1",0).unwrap()
+let port=l.port()
+let(accepted,got)=task.scope(|t|{
+let h=t.spawn(||raw(l,3,3))
+var c=http.client()
+let rs=[c.get("http://127.0.0.1:{port}/a"),c.get("http://127.0.0.1:{port}/b"),c.post("http://127.0.0.1:{port}/c","x")]
+c.close()
+(h.join(),texts(rs))
+})
+print("{accepted} {got}")
+// The server closes the kept connection after one answer: the next request goes on a new one.
+let(accepted2,got2)=task.scope(|t|{
+let h=t.spawn(||raw(l,2,1))
+var c=http.client()
+let rs=[c.get("http://127.0.0.1:{port}/a"),c.get("http://127.0.0.1:{port}/b")]
+c.close()
+(h.join(),texts(rs))
+})
+print("{accepted2} {got2}")
+l.close()
+let s=http.listen("127.0.0.1",0).unwrap().with_timeout(500)
+let base="http://127.0.0.1:{s.port()}"
+let(stopped,lines)=task.scope(|t|{
+let server=t.spawn(||s.serve(handle))
+// Two requests on one raw connection, the second asking to close it.
+let raw_answers=match net.connect("127.0.0.1",s.port()){
+ok(c)=>{
+let _=c.write("GET /one HTTP/1.1\r\nHost: x\r\n\r\nPOST /two HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi")
+let all=c.read_all().unwrap_or("?")
+c.close()
+"{all.split("HTTP/1.1 200 OK").len()-1} answers ({all.contains("GET /one ")} {all.contains("POST /two hi")}), closed: {all.contains("Connection: close")}"
+}
+err(e)=>"{e}"
+}
+// Eight clients at once, five requests each on their own kept connection.
+let clients=(0..8).map(|k|t.spawn(||{
+var c=http.client()
+var ok_count=0
+for i in 0..5{
+match c.get("{base}/{k}/{i}"){
+ok(r)=>if r.text()=="GET /{k}/{i} "{
+ok_count+=1
+}
+err(_)=>{}
+}
+}
+c.close()
+ok_count
+}))
+var good=0
+for h in clients{
+good+=h.join()
+}
+var c=http.client()
+let binary=Bytes.of((0..256).map(|b|255-b))
+let echoed=match c.send("POST","{base}/bytes",[],binary){
+ok(r)=>r.body==binary
+err(_)=>false
+}
+let chunked=texts([c.send("PUT","{base}/chunked",[("Transfer-Encoding","chunked")],"z".repeat(5000).to_bytes()),c.send("GET","{base}/chunked",[],Bytes.of([])),c.send("POST","{base}/e",[("Expect","100-continue")],"go".to_bytes())])
+c.close()
+(server.join(),[raw_answers,"{good} of 40","{echoed}",chunked])
+})
+for line in lines{
+print(line)
+}
+print(stopped)
+}

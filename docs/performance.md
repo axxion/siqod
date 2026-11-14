@@ -260,6 +260,21 @@ The same benchmark on Windows, the binary that connects blocking and the one tha
 
 Names: the library's own resolver (hosts file, then DNS over a non-blocking UDP socket) answered `example.com` in 10-30 ms, `github.com` in 9-14 ms and `nonexistent.invalid` (not found) in 19-28 ms, letting another task run meanwhile. `GetAddrInfoW` takes about as long the first time (6-24 ms, measured through Python's `getaddrinfo`) but answers again from the system's cache in under 1 ms, which the library does not have: each `net.resolve` asks the DNS server again.
 
+### R.4o: HTTP keep-alive and a task per connection
+
+`bench/tasks/http.sq R C [keep]` now serves with `serve` (a task per connection) where the server task used to answer one request at a time (`next`); with `keep` each client sends its requests on one kept connection (`http.client()`). The binary before R.4o and after, interleaved, three runs each (ranges), requests a second:
+
+| | before | after, a connection each | after, `keep` |
+|---|---|---|---|
+| Linux (WSL 2), 1 client x 1 000 | 8 177-13 242 | 7 848-11 090 | 27 747-39 203 |
+| Linux, 16 clients x 100 | 14 391-15 738 | 12 415-13 978 | 44 121-46 022 |
+| macOS (M1), 1 client x 1 000 | 8 894-11 540 | 10 914-13 153 | 15 849-16 553 |
+| macOS, 16 clients x 100 | 18 522-18 655 | 29 309-30 481 | 29 392-31 271 |
+| Windows, 1 client x 1 000 | 3 074-3 154 | 2 793-2 975 | 24 165-24 500 |
+| Windows, 16 clients x 100 | 3 193-3 217 | 3 192-3 377 | 25 640-26 950 |
+
+Serving connections in tasks helps where the server was the bottleneck (16 clients on macOS); on Linux a task per connection costs about 10% with a connection per request (a spawn, a frame and a scope entry each); kept connections help most where connecting is expensive (Windows, about 0.3 ms a loopback connection). With one kept connection a request costs a round of the scheduler on each side, about 60 us on the M1.
+
 ### 4.1e: task switches
 
 `bench/tasks/ring.sq` on the M1, the binary before 4.1e and after interleaved in one run (the machine was shared, so ranges over five runs):

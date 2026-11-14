@@ -618,6 +618,16 @@ fn sleeps_and_time_limits_on_sockets() {
     assert_eq!(out, "[0, 30, 60, 90]\ntrue\nTimeout true\nTimeout late slept\n");
 }
 
+/// HTTP keep-alive (R.4b): one connection carries a client's requests, a kept connection the server
+/// closed is replaced, `serve` answers two requests on one raw connection and eight clients at
+/// once (a task per connection), chunked bodies both ways, `100 Continue`, bytes that are not
+/// UTF-8.
+#[test]
+fn http_keep_alive_chunked_bodies_and_a_server_with_a_task_per_connection() {
+    let out = same("http-keepalive", include_str!("lib/http_keepalive.sq"));
+    assert_eq!(out, "1 answer 1, answer 2, answer 3\n2 answer 1, answer 2\n2 answers (true true), closed: true\n40 of 40\ntrue\nPUT 5000 chunked, GET 0 -, POST /e go\nNet(Timeout)\n");
+}
+
 /// `std.http` and `std.url`: a server task answering four requests, a chunked response from a raw
 /// server, URL parsing and encoding.
 #[test]

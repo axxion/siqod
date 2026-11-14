@@ -1,5 +1,6 @@
-// HTTP/1.1 over std.net: a client and a small server. One request per connection; no TLS
-// (`https` URLs are refused).
+// HTTP/1.1 over std.net: a client that keeps connections open between requests (`http.client()`)
+// and a server that answers each connection in its own task. Bodies are bytes; `text()` reads
+// them as text. No TLS (`https` URLs are refused).
 /// A request, as a server handler receives it.
 pub struct Request{
 pub method:Str
@@ -8,13 +9,13 @@ pub path:Str
 /// The query string without `?`; `url.query(req.query)` splits it.
 pub query:Str
 pub headers:List[(Str,Str)]
-pub body:Str
+pub body:Bytes
 }
 /// A response, as the client receives it and a handler returns it.
 pub struct Response{
 pub status:Int
 pub headers:List[(Str,Str)]
-pub body:Str
+pub body:Bytes
 }
 /// Why an exchange failed.
 @derive(Eq,Show)
@@ -30,11 +31,19 @@ impl http.Request{
 pub fn header(self,name:Str)->Opt[Str]{
 http.find_header(self.headers,name)
 }
+/// The body as text (U+FFFD for bytes that are not UTF-8).
+pub fn text(self)->Str{
+http.text_of(self.body)
+}
 }
 impl http.Response{
 /// The first header called `name`, in any case.
 pub fn header(self,name:Str)->Opt[Str]{
 http.find_header(self.headers,name)
+}
+/// The body as text (U+FFFD for bytes that are not UTF-8).
+pub fn text(self)->Str{
+http.text_of(self.body)
 }
 /// The response with the header `name` set to `value` (replacing one of that name).
 pub fn set(self,name:Str,value:Str)->http.Response{
@@ -44,18 +53,52 @@ http.Response{status:self.status,headers:self.headers.filter(_.0.lower()!=want)+
 }
 /// A response with a text body (`text/plain`, or `application/json` when it looks like JSON).
 pub fn reply(status:Int,body:Str)->http.Response{
-http.Response{status:status,headers:[("Content-Type",http.kind_of(body))],body:body}
+http.Response{status:status,headers:[("Content-Type",http.kind_of(body))],body:body.to_bytes()}
 }
-/// `GET url`.
+/// A response with a body of bytes of the given `Content-Type`.
+pub fn reply_bytes(status:Int,kind:Str,body:Bytes)->http.Response{
+http.Response{status:status,headers:[("Content-Type",kind)],body:body}
+}
+/// `GET url`, on a connection of its own.
 pub fn get(target:Str)->Res[http.Response,http.Err]!net{
-http.send("GET",target,[],"")
+http.once("GET",target,[],Bytes.of([]))
 }
 /// `POST url` with `body` (`application/json` when it looks like JSON, else `text/plain`).
 pub fn post(target:Str,body:Str)->Res[http.Response,http.Err]!net{
-http.send("POST",target,[("Content-Type",http.kind_of(body))],body)
+http.once("POST",target,[("Content-Type",http.kind_of(body))],body.to_bytes())
 }
-/// Any request; `Host`, `Content-Length` and `Connection` are added.
-pub fn send(method:Str,target:Str,headers:List[(Str,Str)],body:Str)->Res[http.Response,http.Err]!net{
+/// Any request, on a connection of its own; `Host`, `Content-Length` (or, when `headers` ask for
+/// it, chunked framing) and `Connection` are added.
+pub fn send(method:Str,target:Str,headers:List[(Str,Str)],body:Bytes)->Res[http.Response,http.Err]!net{
+http.once(method,target,headers,body)
+}
+fn once(method:Str,target:Str,headers:List[(Str,Str)],body:Bytes)->Res[http.Response,http.Err]!net{
+var c=http.Client{idle:[],keep:false,timeout:0}
+c.send(method,target,headers,body)
+}
+/// A client that keeps a connection open to each server it talks to (HTTP keep-alive), so that
+/// later requests to it skip connecting.
+pub struct Client{
+idle:List[(Str,net.Conn)]
+keep:Bool
+/// Milliseconds connecting, or waiting for each read or write, may take (0: no limit).
+pub timeout:Int
+}
+/// A client with no connection open yet.
+pub fn client()->http.Client{
+http.Client{idle:[],keep:true,timeout:0}
+}
+impl http.Client{
+/// `GET url`.
+pub fn get(mut self,target:Str)->Res[http.Response,http.Err]!net{
+self.send("GET",target,[],Bytes.of([]))
+}
+/// `POST url` with a text body, as `http.post`.
+pub fn post(mut self,target:Str,body:Str)->Res[http.Response,http.Err]!net{
+self.send("POST",target,[("Content-Type",http.kind_of(body))],body.to_bytes())
+}
+/// Any request, as `http.send`, on an open connection to the server when there is one.
+pub fn send(mut self,method:Str,target:Str,headers:List[(Str,Str)],body:Bytes)->Res[http.Response,http.Err]!net{
 let u=match url.parse(target){
 ok(u)=>u
 err(why)=>return err(http.Err.Url(why))
@@ -64,23 +107,102 @@ if u.scheme!="http"{
 return err(http.Err.Url("only http is supported, not {u.scheme}"))
 }
 let host=if u.port==80{u.host}else{"{u.host}:{u.port}"}
-var head=["{method} {u.target()} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: siqod\r\nConnection: close\r\n"]
-for(k,v)in headers{
-head.push("{k}: {v}\r\n")
+var head=["{method} {u.target()} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: siqod\r\n"]
+if not self.keep{
+head.push("Connection: close\r\n")
 }
-if body!=""or method=="POST"or method=="PUT"or method=="PATCH"{
-head.push("Content-Length: {body.byte_len()}\r\n")
+let sized=body.len()>0 or method=="POST"or method=="PUT"or method=="PATCH"
+let message=http.encode(head,headers,body,sized,false)
+let head_only=method=="HEAD"
+// A kept connection may have been closed by the server meanwhile: then the request goes again
+// on a new one, unless it may have taken effect (`POST`, `PATCH`).
+var i=0
+while i<self.idle.len(){
+if self.idle[i].0==host{
+let c=self.idle.remove(i).1
+match http.exchange(c,message,head_only){
+ok((resp,again))=>{
+self.done(host,c,again)
+return ok(resp)
 }
-head.push("\r\n")
-head.push(body)
-let c=net.connect(u.host,u.port)?
-let r=http.exchange(c,Str.join_all(head),method=="HEAD")
+err(e)=>{
 c.close()
-r
+if e!=http.Err.Net(net.Err.Reset)or method=="POST"or method=="PATCH"{
+return err(e)
 }
-fn exchange(c:net.Conn,message:Str,head_only:Bool)->Res[http.Response,http.Err]!net{
-c.write(message)?
-var r=http.Reader{c:c,buf:"",pos:0}
+}
+}
+i=self.idle.len()
+}else{
+i+=1
+}
+}
+let c=net.connect_within(u.host,u.port,self.timeout)?.with_timeout(self.timeout)
+match http.exchange(c,message,head_only){
+ok((resp,again))=>{
+self.done(host,c,again)
+ok(resp)
+}
+err(e)=>{
+c.close()
+err(e)
+}
+}
+}
+// Keeps `c` for later requests to `host` when the response allows it, else closes it.
+fn done(mut self,host:Str,c:net.Conn,again:Bool)!net{
+if again and self.keep{
+self.idle.push((host,c))
+}else{
+c.close()
+}
+}
+/// Closes the open connections.
+pub fn close(mut self)!net{
+for(_h,c)in self.idle{
+c.close()
+}
+self.idle.clear()
+}
+}
+// A message: the start line and headers in `head`, then `headers`, the framing of `body` (chunked when
+// the headers ask for it, else its length when `sized`) and the body.
+fn encode(head:List[Str],headers:List[(Str,Str)],body:Bytes,sized:Bool,head_only:Bool)->Bytes{
+var lines=head
+var chunked=false
+for(k,v)in headers{
+lines.push("{k}: {v}\r\n")
+if k.lower()=="transfer-encoding"and v.lower().contains("chunked"){
+chunked=true
+}
+}
+if not chunked and(sized or body.len()>0){
+lines.push("Content-Length: {body.len()}\r\n")
+}
+lines.push("\r\n")
+let start=Str.join_all(lines).to_bytes()
+if head_only{
+return start
+}
+if not chunked{
+return start.plus(body)
+}
+if body.is_empty(){
+return start.plus("0\r\n\r\n".to_bytes())
+}
+Bytes.join_all([start,"{body.len().hex()}\r\n".to_bytes(),body,"\r\n0\r\n\r\n".to_bytes()])
+}
+// Sends a request and reads the response: the response, and whether the connection may carry
+// another request.
+fn exchange(c:net.Conn,message:Bytes,head_only:Bool)->Res[(http.Response,Bool),http.Err]!net{
+c.write_bytes(message)?
+var r=http.Reader{c:c,buf:Bytes.of([]),pos:0}
+// A kept connection the server closed ends before the response starts.
+if not r.more()?{
+return err(http.Err.Net(net.Err.Reset))
+}
+// Interim responses (`100 Continue`) come before the response.
+loop{
 let line=r.line()?
 let words=line.split(" ")
 if words.len()<2 or not words[0].starts_with("HTTP/1.")or words[1].len()!=3 or not words[1].chars().all(_.is_digit()){
@@ -88,10 +210,19 @@ return err(http.Err.Bad("status line `{line}`"))
 }
 let status=words[1].int()
 let headers=r.headers()?
-let body=if head_only or status==204 or status==304 or(status>=100 and status<200){""}else{r.body(headers,true)?}
-ok(http.Response{status:status,headers:headers,body:body})
+if status>=100 and status<200 and status!=101{
+continue
 }
-/// A listening server; see `next` and `serve`.
+let bodiless=head_only or status==204 or status==304 or(status>=100 and status<200)
+let(body,framed)=if bodiless{(Bytes.of([]),true)}else{r.body(headers,true)?}
+let again=framed and words[0]=="HTTP/1.1"and not http.says_close(headers)
+return ok((http.Response{status:status,headers:headers,body:body},again))
+}
+}
+fn says_close(headers:List[(Str,Str)])->Bool{
+http.find_header(headers,"Connection").unwrap_or("").lower().contains("close")
+}
+/// A listening server; see `serve` and `next`.
 pub struct Server{
 l:net.Listener
 }
@@ -99,65 +230,99 @@ l:net.Listener
 pub fn listen(host:Str,port:Int)->Res[http.Server,http.Err]!net{
 ok(http.Server{l:net.listen(host,port)?})
 }
+/// How long a kept connection may stay silent before the server closes it, in milliseconds.
+const IDLE=30000
 impl http.Server{
 pub fn port(self)->Int!net{
 self.l.port()
 }
-/// Answers the next request with `handler`.
+/// The server, accepting failing with `Net(Timeout)` after `ms` milliseconds without a new
+/// connection (0: no limit): `serve` then returns.
+pub fn with_timeout(self,ms:Int)->http.Server{
+http.Server{l:self.l.with_timeout(ms)}
+}
+/// Answers the requests of each connection, in a task per connection, until accepting a
+/// connection fails; then waits for the connections being answered. Connections stay open between
+/// requests unless the client asks otherwise.
+pub fn serve[e](self,handler:|http.Request|->http.Response!e)->http.Err!net!async!e{
+task.scope(|s|{
+loop{
+match self.l.accept(){
+ok(c)=>{
+s.spawn(||http.answer_all(c,handler))
+}
+err(e)=>return http.Err.Net(e)
+}
+}
+})
+}
+/// Answers one request on the next connection, then closes it.
 pub fn next[e](self,handler:|http.Request|->http.Response!e)->Res[(),http.Err]!net!e{
 let c=self.l.accept()?
-let r=http.answer(c,handler)
+var r=http.Reader{c:c,buf:Bytes.of([]),pos:0}
+let res=http.answer(mut r,handler,false)
 c.close()
-r
-}
-/// Answers requests until accepting a connection fails; failed exchanges are skipped.
-pub fn serve[e](self,handler:|http.Request|->http.Response!e)->http.Err!net!e{
-loop{
-match self.next(handler){
-err(http.Err.Net(e))=>return http.Err.Net(e)
-_=>{}
-}
+match res{
+ok(_)=>ok(())
+err(e)=>err(e)
 }
 }
 pub fn close(self)!net{
 self.l.close()
 }
 }
-fn answer[e](c:net.Conn,handler:|http.Request|->http.Response!e)->Res[(),http.Err]!net!e{
-var r=http.Reader{c:c,buf:"",pos:0}
-let req=match http.request(mut r){
-ok(req)=>req
+// The requests of one connection, answered until the client closes it or asks to.
+fn answer_all[e](c:net.Conn,handler:|http.Request|->http.Response!e)!net{
+var r=http.Reader{c:c.with_timeout(http.IDLE),buf:Bytes.of([]),pos:0}
+loop{
+match r.more(){
+ok(true)=>{}
+_=>break
+}
+match http.answer(mut r,handler,true){
+ok(true)=>{}
+_=>break
+}
+}
+c.close()
+}
+// Reads a request and answers it: whether the connection stays open (only when `keep`).
+fn answer[e](mut r:http.Reader,handler:|http.Request|->http.Response!e,keep:Bool)->Res[Bool,http.Err]!net!e{
+let(req,version)=match http.request(mut r){
+ok(got)=>got
 err(e)=>{
-let _=c.write("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+let _=r.c.write("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 return err(e)
 }
 }
 let resp=handler(req)
+let open=keep and version=="HTTP/1.1"and not http.says_close(req.headers)and not http.says_close(resp.headers)
 var head=["HTTP/1.1 {resp.status} {http.reason(resp.status)}\r\n"]
-for(k,v)in resp.headers{
-head.push("{k}: {v}\r\n")
+if not open{
+head.push("Connection: close\r\n")
 }
-head.push("Content-Length: {resp.body.byte_len()}\r\nConnection: close\r\n\r\n")
-if req.method!="HEAD"{
-head.push(resp.body)
+let bodiless=resp.status==204 or resp.status==304 or(resp.status>=100 and resp.status<200)
+r.c.write_bytes(http.encode(head,resp.headers,resp.body,not bodiless,req.method=="HEAD"))?
+ok(open)
 }
-c.write(Str.join_all(head))?
-ok(())
-}
-fn request(mut r:http.Reader)->Res[http.Request,http.Err]!net{
+// The next request and its HTTP version.
+fn request(mut r:http.Reader)->Res[(http.Request,Str),http.Err]!net{
 let line=r.line()?
 let words=line.split(" ")
 if words.len()!=3 or not words[2].starts_with("HTTP/1."){
 return err(http.Err.Bad("request line `{line}`"))
 }
 let headers=r.headers()?
-let body=r.body(headers,false)?
+if http.find_header(headers,"Expect").unwrap_or("").lower()=="100-continue"{
+r.c.write("HTTP/1.1 100 Continue\r\n\r\n")?
+}
+let(body,_framed)=r.body(headers,false)?
 let target=words[1]
 let(path,query)=match target.find("?"){
 some(i)=>(target[0..i],target[i+1..target.len()])
 none=>(target,"")
 }
-ok(http.Request{method:words[0],path:path,query:query,headers:headers,body:body})
+ok((http.Request{method:words[0],path:path,query:query,headers:headers,body:body},words[2]))
 }
 fn find_header(headers:List[(Str,Str)],name:Str)->Opt[Str]{
 let want=name.lower()
@@ -172,8 +337,43 @@ fn kind_of(body:Str)->Str{
 let t=body.trim()
 if t.starts_with("\{")or t.starts_with("["){"application/json"}else{"text/plain; charset=utf-8"}
 }
+// Text of bytes, each invalid sequence replaced by U+FFFD.
+fn text_of(b:Bytes)->Str{
+match b.text(){
+some(t)=>t
+none=>{
+var parts:List[Str]=[]
+var from=0
+var i=0
+let n=b.len()
+while i<n{
+let len=http.utf8_len(b,i)
+if len==0{
+parts.push(b[from..i].text().unwrap_or(""))
+parts.push("�")
+i+=1
+from=i
+}else{
+i+=len
+}
+}
+parts.push(b[from..n].text().unwrap_or(""))
+Str.join_all(parts)
+}
+}
+}
+// The length of the UTF-8 sequence at `i`, 0 when it is not one.
+fn utf8_len(b:Bytes,i:Int)->Int{
+let c=b[i]
+let len=if c<128{1}else if c>=194 and c<224{2}else if c>=224 and c<240{3}else if c>=240 and c<245{4}else{0}
+if len==0 or i+len>b.len(){
+return 0
+}
+if b[i..i+len].text().is_some(){len}else{0}
+}
 fn reason(status:Int)->Str{
 match status{
+100=>"Continue"
 200=>"OK"
 201=>"Created"
 204=>"No Content"
@@ -191,33 +391,43 @@ match status{
 _=>"Status"
 }
 }
-// Buffered reading of a message from a connection.
+// Buffered reading of messages from a connection.
 struct Reader{
 c:net.Conn
-buf:Str
+buf:Bytes
 pos:Int
 }
 impl http.Reader{
 // Reads more into the buffer; false at the end of the stream.
 fn fill(mut self)->Res[Bool,http.Err]!net{
-let more=self.c.read()?
-if more==""{
+let more=self.c.read_bytes()?
+if more.is_empty(){
 return ok(false)
 }
-self.buf=self.buf.byte_slice(self.pos,self.buf.byte_len())+more
+self.buf=if self.pos==self.buf.len(){more}else{self.buf[self.pos..self.buf.len()].plus(more)}
 self.pos=0
 ok(true)
+}
+// Whether anything is left to read (waiting for it); false once the peer has closed.
+fn more(mut self)->Res[Bool,http.Err]!net{
+if self.pos<self.buf.len(){
+return ok(true)
+}
+self.fill()
 }
 // The next line without its `\r\n` (or `\n`).
 fn line(mut self)->Res[Str,http.Err]!net{
 var from=self.pos
 loop{
 var i=from
-let n=self.buf.byte_len()
+let n=self.buf.len()
 while i<n{
-if self.buf.byte_at(i)==10{
-let end=if i>self.pos and self.buf.byte_at(i-1)==13{i-1}else{i}
-let line=self.buf.byte_slice(self.pos,end)
+if self.buf[i]==10{
+let end=if i>self.pos and self.buf[i-1]==13{i-1}else{i}
+let line=match self.buf[self.pos..end].text(){
+some(t)=>t
+none=>return err(http.Err.Bad("a line that is not UTF-8"))
+}
 self.pos=i+1
 return ok(line)
 }
@@ -249,31 +459,32 @@ return err(http.Err.Bad("more than 200 headers"))
 }
 }
 // Exactly `n` bytes.
-fn take(mut self,n:Int)->Res[Str,http.Err]!net{
-var parts:List[Str]=[]
+fn take(mut self,n:Int)->Res[Bytes,http.Err]!net{
+var parts:List[Bytes]=[]
 var need=n
 loop{
-let have=self.buf.byte_len()-self.pos
+let have=self.buf.len()-self.pos
 if have>=need{
-parts.push(self.buf.byte_slice(self.pos,self.pos+need))
+parts.push(self.buf[self.pos..self.pos+need])
 self.pos+=need
-return ok(Str.join_all(parts))
+return ok(Bytes.join_all(parts))
 }
-parts.push(self.buf.byte_slice(self.pos,self.buf.byte_len()))
+parts.push(self.buf[self.pos..self.buf.len()])
 need-=have
-self.buf=""
+self.buf=Bytes.of([])
 self.pos=0
 if not self.fill()?{
 return err(http.Err.Bad("the connection closed {need} bytes before the end of the body"))
 }
 }
 }
-// The body the headers announce: chunked, sized, or (for a response) up to the end.
-fn body(mut self,headers:List[(Str,Str)],to_end:Bool)->Res[Str,http.Err]!net{
+// The body the headers announce: chunked, sized, or (for a response) up to the end; and whether
+// it was framed (a body up to the end of the stream is not).
+fn body(mut self,headers:List[(Str,Str)],to_end:Bool)->Res[(Bytes,Bool),http.Err]!net{
 match http.find_header(headers,"Transfer-Encoding"){
 some(te)=>{
 if te.lower().contains("chunked"){
-return self.chunked()
+return ok((self.chunked()?,true))
 }
 }
 none=>{}
@@ -281,29 +492,29 @@ none=>{}
 match http.find_header(headers,"Content-Length"){
 some(len)=>{
 let t=len.trim()
-if t==""or not t.chars().all(_.is_digit()){
+if t==""or not t.chars().all(_.is_digit())or t.len()>15{
 return err(http.Err.Bad("Content-Length `{len}`"))
 }
-return self.take(t.int())
+return ok((self.take(t.int())?,true))
 }
 none=>{}
 }
 if not to_end{
-return ok("")
+return ok((Bytes.of([]),true))
 }
-var parts=[self.buf.byte_slice(self.pos,self.buf.byte_len())]
-self.buf=""
+var parts=[self.buf[self.pos..self.buf.len()]]
+self.buf=Bytes.of([])
 self.pos=0
 loop{
-let more=self.c.read()?
-if more==""{
-return ok(Str.join_all(parts))
+let more=self.c.read_bytes()?
+if more.is_empty(){
+return ok((Bytes.join_all(parts),false))
 }
 parts.push(more)
 }
 }
-fn chunked(mut self)->Res[Str,http.Err]!net{
-var parts:List[Str]=[]
+fn chunked(mut self)->Res[Bytes,http.Err]!net{
+var parts:List[Bytes]=[]
 loop{
 let line=self.line()?
 let digits=line.split(";")[0].trim()
@@ -322,7 +533,7 @@ if size==0{
 // Trailer fields, then the empty line.
 while self.line()?!=""{
 }
-return ok(Str.join_all(parts))
+return ok(Bytes.join_all(parts))
 }
 parts.push(self.take(size)?)
 if self.line()?!=""{
