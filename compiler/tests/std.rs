@@ -38,6 +38,21 @@ fn codes(src: &str) -> Vec<&'static str> {
     diags.iter().map(|d| d.code).collect()
 }
 
+/// Every library module parses without a diagnostic and joins a program without one: the linker
+/// checks the parse only in debug builds, so a slip in a module would otherwise drop code silently.
+#[test]
+fn library_modules_have_no_diagnostics() {
+    for (name, src) in siqod::stdlib::MODULES {
+        let file = SourceFile::new(&format!("{name}.sq"), *src);
+        let mut diags = vec![];
+        siqod::parser::parse(&file, &mut diags);
+        assert!(diags.is_empty(), "std.{name}: {}", siqod::diag::render_human(&diags, &file));
+        if !matches!(*name, "core" | "prelude" | "prelude_traits") {
+            assert_eq!(codes(&format!("use std.{name}\nfn main() {{\n}}\n")), Vec::<&str>::new(), "std.{name}");
+        }
+    }
+}
+
 const MATH: &str = "use std.io\nuse std.math\npub fn main() !io !panic {\n    io.print(\"{math.min(3, 9)} {math.max(3, 9)} {math.min(\"b\", \"a\")} {math.clamp(15, 0, 10)}\")\n    io.print(\"{math.gcd(-1071, 462)} {math.pow(3, 13)} {math.abs(-7)}\")\n    let r = math.sqrt(2.0)\n    io.print(\"{r > 1.414 and r < 1.415} {math.PI > 3.14}\")\n}\n";
 
 #[test]

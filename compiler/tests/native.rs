@@ -636,6 +636,14 @@ fn ipv6_connections_and_urls() {
     assert_eq!(out, "hi six:hi\n/v6 true\n::1 8080 http://[::1]:8080/a\n2001:db8::1 80 http://[2001:db8::1]/\nbad port in `http://[::1]x`\nno `]` after the IPv6 address in `http://[::1`\n[\"::ffff:10.0.0.1\"]\n");
 }
 
+/// `std.compress` (R.4b): streams written by zlib inflate to their data, deflate, gzip and zlib
+/// round-trip several kinds of data, damaged data gives errors.
+#[test]
+fn deflate_gzip_and_zlib() {
+    let out = same("compress", include_str!("lib/compress.sq"));
+    assert_eq!(out, include_str!("lib/compress.out").replace("\r\n", "\n"));
+}
+
 /// `std.http` and `std.url`: a server task answering four requests, a chunked response from a raw
 /// server, URL parsing and encoding.
 #[test]

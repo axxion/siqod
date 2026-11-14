@@ -312,6 +312,19 @@ Names: the library's own resolver (hosts file, then DNS over a non-blocking UDP 
 
 Serving connections in tasks helps where the server was the bottleneck (16 clients on macOS); on Linux a task per connection costs about 10% with a connection per request (a spawn, a frame and a scope entry each); kept connections help most where connecting is expensive (Windows, about 0.3 ms a loopback connection). With one kept connection a request costs a round of the scheduler on each side, about 60 us on the M1.
 
+### R.4q: compression
+
+The first megabyte of `compiler/src`, best of five runs, against Python's zlib (C) at level 6:
+
+| | size | deflate | inflate |
+|---|---|---|---|
+| `std.compress`, Linux (WSL 2) | 238 169 | 40 ms | 9 ms |
+| zlib, Linux | 238 094 | 18.8 ms | 2.5 ms |
+| `std.compress`, Windows | 238 169 | 38 ms | 8 ms |
+| zlib, Windows | 238 094 | 24 ms | 2.2 ms |
+
+Inflate pays most for writing the output one `push` at a time (a bounds and uniqueness check each) and for copying a match byte by byte.
+
 ### 4.1e: task switches
 
 `bench/tasks/ring.sq` on the M1, the binary before 4.1e and after interleaved in one run (the machine was shared, so ranges over five runs):

@@ -110,7 +110,6 @@ twice(inc,c)+add(1,2)
 - Closures: `|x| x + 1`, `|a, b| { ... }`, `|| 0`. Their type is written `|Int| -> Int`.
 - `_` inside a call argument makes the argument a closure: `xs.map(_ * 2)`, `xs.filter(_ > 3)`, `xs.sort_by(_.len())`, `xs.fold(0, _ + _)` (each `_` is the next parameter; one `_` per use). `xs.map(add(_, 1))` is `xs.map(|x| add(x, 1))`. `_` anywhere else, or inside a written closure `|x| ...`, is an error (E0113); in patterns `_` still ignores a value.
 - A closure parameter may destructure a tuple: `pairs.map(|(i, x)| i * x)`, `fold(0, |acc, (a, b)| acc + a * b)`. `for (i, x) in xs.enumerate()` does the same in loops.
-- Public functions spell out parameter and return types and effects.
 
 ## Structs, enums, matching
 
@@ -300,7 +299,7 @@ Use these, not loops: `xs.sum()`, `xs.prod()`, `xs.max_by(_.len())` (largest key
 | `std.net` | `connect(host, port)` (IPv4, IPv6), `listen(host, port)` -> `Res[_, net.Err]`; `c.read()` (`""` at end), `read_all()`, `write(s)`, `read_bytes()`, `write_bytes(b)`, `close()`; `l.accept()`, `l.port()`; limits: `connect_within(host, port, ms)`, `c.with_timeout(ms)` (also `l.`) |
 | `std.http` | `get(url)`, `post(url, text)`, `send(method, url, headers, bytes)` -> `Res[http.Response, _]` (`status`, `text()`, `body` bytes, `header(k)`); `var c=http.client()` keeps connections: `c.get(url)`; `http.listen(host, port)?.serve(\|req\| http.reply(200, text))` (concurrently); `req.method`, `path`, `query`, `text()` |
 
-Also `std.url`, `base64`, `hash`, `csv`, `regex` (`compile`, `find`, `replace`), `date` (`parse`, `iso()`), `cli` (`parse(spec, args())`), `log`; `siq api std.regex` lists one.
+Also `std.url`, `base64`, `hash`, `csv`, `regex` (`compile`, `find`, `replace`), `date` (`parse`, `iso()`), `cli` (`parse(spec, args())`), `log`, `compress` (`gzip`, `gunzip`, `zlib`, `unzlib`, `deflate`, `inflate` on `Bytes`); `siq api std.regex` lists one.
 
 ## Low level
 
@@ -338,8 +337,6 @@ cbrt(x)+sum.to[Float]()
 | `let f: Float = n` with `n: Int` | `let f = n.to[Float]()` |
 | `"n=" + n` with `n: Int` | `"n={n}"` (`+` joins only two `Str`) |
 | `a ** 0.5`, `2.0 ** x` with `x: Float` | `**` takes an `Int` exponent; there is no float power |
-| `xs.push(1)` on a `let` | declare `var xs` |
 | `x.to_string()`, `s.parse::<Int>()`, `n.digits(2)` | `"{x}"`, `s.int()`, `n.radix(2)` (`digits()` lists the decimal digits) |
-| `x.unwrap()` without `!panic` | add `!panic`, or `x.unwrap_or(default)` |
 | `var ok = true` | another name: `some`, `none`, `ok`, `err`, `panic`, `todo` are built in |
 | `f(x)` where the parameter is `mut` | `f(mut x)` |
