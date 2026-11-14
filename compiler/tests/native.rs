@@ -486,6 +486,14 @@ fn wrapping_arithmetic() {
     );
 }
 
+/// `Char.is_alpha` is the Unicode property `Alphabetic` natively and in the interpreter (the counts
+/// are Rust's `char::is_alphabetic` with Unicode 17).
+#[test]
+fn letters_of_every_script() {
+    let out = same("char-alpha", include_str!("lib/char_alpha.sq"));
+    assert_eq!(out, "21063 2321252773\nyynnnyyyyyyynnyyyyn\n");
+}
+
 #[test]
 fn arithmetic_with_constants_and_fused_branches() {
     let out = same("arith-edges", include_str!("lib/arith_edges.sq"));

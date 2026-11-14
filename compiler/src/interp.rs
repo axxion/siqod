@@ -955,9 +955,9 @@ impl<'p> Interp<'p> {
                 Val::Float(x) => Val::Float(x.sqrt()),
                 v => return trap(format!("sqrt of {v:?}")),
             },
-            "Char.is_alpha" | "Char.code" => {
+            "Char.code" => {
                 let Val::Char(c) = a[0] else { return trap("expected a character") };
-                if name == "Char.code" { Val::Int(c as i128) } else { Val::Bool(c.is_alphabetic()) }
+                Val::Int(c as i128)
             }
             "Str.byte_len" => Val::Int(text(&a[0])?.len() as i128),
             "Str.byte_at" => {
