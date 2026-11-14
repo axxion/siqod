@@ -1,6 +1,7 @@
 // HTTP/1.1 over std.net: a client that keeps connections open between requests (`http.client()`)
 // and a server that answers each connection in its own task. Bodies are bytes; `text()` reads
-// them as text. No TLS (`https` URLs are refused).
+// them as text. `https` URLs go over TLS 1.3 (std.tls), checked against the system's roots
+// unless the client says otherwise; `listen_tls` serves HTTPS.
 /// A request, as a server handler receives it.
 pub struct Request{
 pub method:Str
@@ -21,6 +22,8 @@ pub body:Bytes
 @derive(Eq,Show)
 pub enum Err{
 Net(net.Err)
+/// TLS failed (`https`): the server's certificate is not trusted, or the protocol failed.
+Tls(tls.Err)
 /// The URL cannot be fetched: why.
 Url(Str)
 /// The peer did not speak HTTP/1.x: what was wrong.
@@ -73,20 +76,22 @@ pub fn send(method:Str,target:Str,headers:List[(Str,Str)],body:Bytes)->Res[http.
 http.once(method,target,headers,body)
 }
 fn once(method:Str,target:Str,headers:List[(Str,Str)],body:Bytes)->Res[http.Response,http.Err]!net{
-var c=http.Client{idle:[],keep:false,timeout:0}
+var c=http.Client{idle:[],keep:false,timeout:0,tls_options:tls.options()}
 c.send(method,target,headers,body)
 }
 /// A client that keeps a connection open to each server it talks to (HTTP keep-alive), so that
 /// later requests to it skip connecting.
 pub struct Client{
-idle:List[(Str,net.Conn)]
+idle:List[(Str,http.Stream)]
 keep:Bool
 /// Milliseconds connecting, or waiting for each read or write, may take (0: no limit).
 pub timeout:Int
+/// How `https` servers are checked (`tls.options()`: against the system's roots, read once).
+pub tls_options:tls.Options
 }
 /// A client with no connection open yet.
 pub fn client()->http.Client{
-http.Client{idle:[],keep:true,timeout:0}
+http.Client{idle:[],keep:true,timeout:0,tls_options:tls.options()}
 }
 impl http.Client{
 /// `GET url`.
@@ -103,10 +108,13 @@ let u=match url.parse(target){
 ok(u)=>u
 err(why)=>return err(http.Err.Url(why))
 }
-if u.scheme!="http"{
-return err(http.Err.Url("only http is supported, not {u.scheme}"))
+let secure=u.scheme=="https"
+if u.scheme!="http"and not secure{
+return err(http.Err.Url("only http and https are supported, not {u.scheme}"))
 }
-let host=if u.port==80{u.authority()}else{"{u.authority()}:{u.port}"}
+let host=if u.port==(if secure{443}else{80}){u.authority()}else{"{u.authority()}:{u.port}"}
+// Kept connections are found by scheme and host.
+let key="{u.scheme}://{host}"
 var head=["{method} {u.target()} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: siqod\r\n"]
 if not self.keep{
 head.push("Connection: close\r\n")
@@ -118,11 +126,11 @@ let head_only=method=="HEAD"
 // on a new one, unless it may have taken effect (`POST`, `PATCH`).
 var i=0
 while i<self.idle.len(){
-if self.idle[i].0==host{
-let c=self.idle.remove(i).1
-match http.exchange(c,message,head_only){
+if self.idle[i].0==key{
+var c=self.idle.remove(i).1
+match http.exchange(mut c,message,head_only){
 ok((resp,again))=>{
-self.done(host,c,again)
+self.done(key,c,again)
 return ok(resp)
 }
 err(e)=>{
@@ -137,10 +145,29 @@ i=self.idle.len()
 i+=1
 }
 }
-let c=net.connect_within(u.host,u.port,self.timeout)?.with_timeout(self.timeout)
-match http.exchange(c,message,head_only){
+let conn=net.connect_within(u.host,u.port,self.timeout)?.with_timeout(self.timeout)
+var c=http.Stream{c:conn,t:none}
+if secure{
+if self.tls_options.verify and self.tls_options.roots.is_empty(){
+self.tls_options.roots=tls.system_roots()
+}
+var o=self.tls_options
+if o.alpn.is_empty(){
+o.alpn=["http/1.1"]
+}
+match tls.client(conn,u.host,o){
+ok(t)=>{
+c.t=some(t)
+}
+err(e)=>{
+conn.close()
+return err(http.Err.Tls(e))
+}
+}
+}
+match http.exchange(mut c,message,head_only){
 ok((resp,again))=>{
-self.done(host,c,again)
+self.done(key,c,again)
 ok(resp)
 }
 err(e)=>{
@@ -150,17 +177,19 @@ err(e)
 }
 }
 // Keeps `c` for later requests to `host` when the response allows it, else closes it.
-fn done(mut self,host:Str,c:net.Conn,again:Bool)!net{
+fn done(mut self,key:Str,c:http.Stream,again:Bool)!net{
+var s=c
 if again and self.keep{
-self.idle.push((host,c))
+self.idle.push((key,s))
 }else{
-c.close()
+s.close()
 }
 }
 /// Closes the open connections.
 pub fn close(mut self)!net{
 for(_h,c)in self.idle{
-c.close()
+var s=c
+s.close()
 }
 self.idle.clear()
 }
@@ -194,9 +223,15 @@ Bytes.join_all([start,"{body.len().hex()}\r\n".to_bytes(),body,"\r\n0\r\n\r\n".t
 }
 // Sends a request and reads the response: the response, and whether the connection may carry
 // another request.
-fn exchange(c:net.Conn,message:Bytes,head_only:Bool)->Res[(http.Response,Bool),http.Err]!net{
+fn exchange(mut c:http.Stream,message:Bytes,head_only:Bool)->Res[(http.Response,Bool),http.Err]!net{
 c.write_bytes(message)?
 var r=http.Reader{c:c,buf:Bytes.of([]),pos:0}
+let res=http.response(mut r,head_only)
+c=r.c
+res
+}
+// Reads a response: it, and whether the connection may carry another request.
+fn response(mut r:http.Reader,head_only:Bool)->Res[(http.Response,Bool),http.Err]!net{
 // A kept connection the server closed ends before the response starts.
 if not r.more()?{
 return err(http.Err.Net(net.Err.Reset))
@@ -225,10 +260,15 @@ http.find_header(headers,"Connection").unwrap_or("").lower().contains("close")
 /// A listening server; see `serve` and `next`.
 pub struct Server{
 l:net.Listener
+id:Opt[tls.Identity]
 }
 /// Listens on `host` (`""` for every interface) and `port` (0: any free port).
 pub fn listen(host:Str,port:Int)->Res[http.Server,http.Err]!net{
-ok(http.Server{l:net.listen(host,port)?})
+ok(http.Server{l:net.listen(host,port)?,id:none})
+}
+/// `listen` for HTTPS: each connection is TLS with the certificate and key of `id`.
+pub fn listen_tls(host:Str,port:Int,id:tls.Identity)->Res[http.Server,http.Err]!net{
+ok(http.Server{l:net.listen(host,port)?,id:some(id)})
 }
 /// How long a kept connection may stay silent before the server closes it, in milliseconds.
 const IDLE=30000
@@ -239,7 +279,7 @@ self.l.port()
 /// The server, accepting failing with `Net(Timeout)` after `ms` milliseconds without a new
 /// connection (0: no limit): `serve` then returns.
 pub fn with_timeout(self,ms:Int)->http.Server{
-http.Server{l:self.l.with_timeout(ms)}
+http.Server{l:self.l.with_timeout(ms),id:self.id}
 }
 /// Answers the requests of each connection, in a task per connection, until accepting a
 /// connection fails; then waits for the connections being answered. Connections stay open between
@@ -249,7 +289,7 @@ task.scope(|s|{
 loop{
 match self.l.accept(){
 ok(c)=>{
-s.spawn(||http.answer_all(c,handler))
+s.spawn(||http.answer_all(c,self.id,handler))
 }
 err(e)=>return http.Err.Net(e)
 }
@@ -259,9 +299,16 @@ err(e)=>return http.Err.Net(e)
 /// Answers one request on the next connection, then closes it.
 pub fn next[e](self,handler:|http.Request|->http.Response!e)->Res[(),http.Err]!net!e{
 let c=self.l.accept()?
-var r=http.Reader{c:c,buf:Bytes.of([]),pos:0}
-let res=http.answer(mut r,handler,false)
+let st=match http.stream_in(c,self.id){
+ok(st)=>st
+err(e)=>{
 c.close()
+return err(e)
+}
+}
+var r=http.Reader{c:st,buf:Bytes.of([]),pos:0}
+let res=http.answer(mut r,handler,false)
+r.c.close()
 match res{
 ok(_)=>ok(())
 err(e)=>err(e)
@@ -272,8 +319,15 @@ self.l.close()
 }
 }
 // The requests of one connection, answered until the client closes it or asks to.
-fn answer_all[e](c:net.Conn,handler:|http.Request|->http.Response!e)!net!e{
-var r=http.Reader{c:c.with_timeout(http.IDLE),buf:Bytes.of([]),pos:0}
+fn answer_all[e](c:net.Conn,id:Opt[tls.Identity],handler:|http.Request|->http.Response!e)!net!e{
+let st=match http.stream_in(c.with_timeout(http.IDLE),id){
+ok(st)=>st
+err(_)=>{
+c.close()
+return
+}
+}
+var r=http.Reader{c:st,buf:Bytes.of([]),pos:0}
 loop{
 match r.more(){
 ok(true)=>{}
@@ -284,7 +338,55 @@ ok(true)=>{}
 _=>break
 }
 }
-c.close()
+r.c.close()
+}
+// The stream of an accepted connection: TLS with `id` when there is one.
+fn stream_in(c:net.Conn,id:Opt[tls.Identity])->Res[http.Stream,http.Err]!net{
+match id{
+some(i)=>ok(http.Stream{c:c,t:some(tls.accept(c,i)?)})
+none=>ok(http.Stream{c:c,t:none})
+}
+}
+// A connection: plain, or TLS for `https`.
+struct Stream{
+c:net.Conn
+t:Opt[tls.Conn]
+}
+impl http.Stream{
+fn read_bytes(mut self)->Res[Bytes,http.Err]!net{
+match self.t{
+some(t)=>{
+var x=t
+let got=x.read_bytes()
+self.t=some(x)
+ok(got?)
+}
+none=>ok(self.c.read_bytes()?)
+}
+}
+fn write_bytes(mut self,data:Bytes)->Res[(),http.Err]!net{
+match self.t{
+some(t)=>{
+var x=t
+let done=x.write_bytes(data)
+self.t=some(x)
+ok(done?)
+}
+none=>ok(self.c.write_bytes(data)?)
+}
+}
+fn write(mut self,text:Str)->Res[(),http.Err]!net{
+self.write_bytes(text.to_bytes())
+}
+fn close(mut self)!net{
+match self.t{
+some(t)=>{
+var x=t
+x.close()
+}
+none=>self.c.close()
+}
+}
 }
 // Reads a request and answers it: whether the connection stays open (only when `keep`).
 fn answer[e](mut r:http.Reader,handler:|http.Request|->http.Response!e,keep:Bool)->Res[Bool,http.Err]!net!e{
@@ -393,7 +495,7 @@ _=>"Status"
 }
 // Buffered reading of messages from a connection.
 struct Reader{
-c:net.Conn
+c:http.Stream
 buf:Bytes
 pos:Int
 }

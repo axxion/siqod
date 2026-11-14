@@ -680,6 +680,16 @@ fn tls_clients_and_server_over_the_loopback_interface() {
     assert_eq!(out.replace("\r\n", "\n"), include_str!("slow/tls_loopback.out").replace("\r\n", "\n"));
 }
 
+/// `https` in `std.http` (R.4b): `listen_tls` serving each connection in a task, a client trusting the
+/// test root (a kept connection, a chunked body, bytes, an address), the system's roots refusing
+/// it, an unchecked client, plain HTTP to a TLS server. Natively only, as above.
+#[test]
+fn https_client_and_server_over_the_loopback_interface() {
+    let (code, out, err) = run("https-loopback", include_str!("slow/https_loopback.sq"));
+    assert_eq!((code, err.as_str()), (0, ""), "native run failed");
+    assert_eq!(out.replace("\r\n", "\n"), include_str!("slow/https_loopback.out").replace("\r\n", "\n"));
+}
+
 /// `std.http` and `std.url`: a server task answering four requests, a chunked response from a raw
 /// server, URL parsing and encoding.
 #[test]

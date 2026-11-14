@@ -138,7 +138,7 @@ fn tested_module(text: &str) -> Option<&str> {
 }
 
 /// Library modules written on top of other library modules.
-const DEPS: &[(&str, &[&str])] = &[("http", &["net", "url"]), ("tls", &["net", "crypto", "base64"]), ("net", &["task"]), ("date", &["time"]), ("compress", &["hash"]), ("template", &["json"]), ("log", &["io", "env", "time", "date"])];
+const DEPS: &[(&str, &[&str])] = &[("http", &["net", "url", "tls"]), ("tls", &["net", "crypto", "base64"]), ("net", &["task"]), ("date", &["time"]), ("compress", &["hash"]), ("template", &["json"]), ("log", &["io", "env", "time", "date"])];
 
 /// Append the standard modules `module` needs. The returned source file holds
 /// the user text followed by the library text, so spans never collide; every
