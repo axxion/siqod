@@ -165,7 +165,7 @@ enum Shape {
     Rect { w: Float, h: Float }
 }
 ```
-- Fields are module-private unless marked `pub`.
+- Fields are module-private unless marked `pub`: another module cannot read or set a private field, nor build the struct with a literal while it has one (E0216), so a library keeps its representation (`net.Conn`, `regex.Regex`) behind its functions. Variant fields are as visible as their enum.
 - No inheritance. Shared behavior comes from traits.
 - Enums may be recursive (`enum Tree { Leaf, Node(Tree, Tree) }`); the compiler boxes them. A struct may not contain itself by value; put the field behind `Opt`, `List` or `Ref`.
 - Construction: `Point { x: 1.0, y: 2.0 }`, `Shape.Circle(1.0)`, `Shape.Rect { w: 1.0, h: 2.0 }`.

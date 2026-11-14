@@ -145,7 +145,7 @@ total+origin_distance(p)
 
 - Construct variants qualified: `Shape.Circle(1.0)`. Inside `match`, variants may be unqualified.
 - `match` must cover every case; the compiler names missing patterns. Guards: `x if x > 0 => ...`. `_` matches anything.
-- Update a field of a `var`: `p.x = 1.0`.
+- Update a field of a `var`: `p.x = 1.0`. Fields are private to their module unless `pub`.
 - `@derive(Eq, Ord, Hash, Show, Clone, Default, Json)` implements standard traits.
 
 ## Traits and generics
@@ -297,7 +297,7 @@ Use these, not loops: `xs.sum()`, `xs.prod()`, `xs.min().unwrap()`, `xs.max().un
 | `std.time` | `now() -> time.Instant`, `elapsed(start) -> time.Duration`, `unix_millis()`, `sleep(d)` (all `!time`); `time.Duration.from_secs(n)` / `from_millis` / `from_nanos`, `d.secs()`, `d.millis()`, `d.nanos()`, `plus`, `minus`; `later.since(earlier)` |
 | `std.json` | `parse(text) -> Res[json.Value, json.Err]`, `print(v) -> Str`; `encode(x) -> Str`, `decode[T](text) -> Res[T, json.Err]` for types with `@derive(Json)`, numbers, `Bool`, `Str`, lists, `Opt`; `json.Value` is `Null`, `Boolean(b)`, `Number(x)`, `Text(s)`, `Items(xs)`, `Fields(members)` with `get(key)`, `at(i)`, `as_int()`, `as_float()`, `as_text()`, `as_bool()`; `json.Err` is `Syntax(offset, expected)` or `Shape(path, expected)` |
 | `std.task` | `task.scope(\|s\| ...)` runs a body and waits for its tasks; `s.spawn(\|\| ...) -> task.Handle[T]`, `h.join() -> T`; `task.channel() -> task.Channel[T]` with `send(x)`, `recv() -> Opt[T]` (`none` once closed and empty), `close()`; `task.yield_now()`; `task.select(channels) -> Opt[(Int, T)]` (first ready channel; `none` when all are closed); `task.par_map(xs, f)` runs `f` on every element in its own task, keeping order. Waiting needs `!async` |
-| `std.math` | `PI`, `E`, `clamp`, `abs_float`, `sqrt` (`min`, `max`, `abs`, `gcd`, `pow` are always in scope) |
+| `std.math` | `PI`, `E`, `clamp`, `abs_float`, `sqrt` |
 | `std.net` | `connect(host, port)`, `listen(host, port)` -> `Res[_, net.Err]`; `c.read()` (`""` at end), `read_all()`, `write(s)`, `read_bytes()`, `write_bytes(b)`, `close()`; `l.accept()`, `l.port()` |
 | `std.http` | `get(url)`, `post(url, body)`, `send(method, url, headers, body)` -> `Res[http.Response, _]` (`status`, `body`, `header(k)`); `http.listen(host, port)?.serve(\|req\| http.reply(200, text))`; `req.method`, `path`, `query`, `body` |
 

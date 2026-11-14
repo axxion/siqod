@@ -201,6 +201,7 @@ pub const CODES: &[(&str, &str)] = &[
     ("E0208", "Every alternative of an or-pattern `a | b` must bind exactly the same names."),
     ("E0209", "The imported module has no item of that name."),
     ("E0211", "An item is private to its module. Mark it `pub` to use it from another module."),
+    ("E0216", "A field is private to the module of its struct unless marked `pub`. Other modules cannot read or set it, nor build the struct with a literal while it has a private field: use the functions of its module."),
     ("E0212", "A `use pkg.x.y` names no module of the package: the file `src/x/y.sq` does not exist."),
     ("E0442", "`comptime` code runs before the program and cannot use the locals of the function around it."),
     ("E0443", "`comptime` code must be pure: no effects other than `panic`, so builds stay reproducible."),

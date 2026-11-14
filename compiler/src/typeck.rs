@@ -130,6 +130,8 @@ pub struct Checker<'a> {
     callee: Option<(u32, u32)>,
     fn_decls: HashMap<&'a str, &'a FnDecl>,
     struct_decls: HashMap<&'a str, &'a StructDecl>,
+    /// The module of the item being checked (`None`: the program's own file), for field privacy.
+    origin: Option<String>,
 }
 
 pub fn check(module: &Module, res: &Resolution, cx: &mut TyCtx, diags: &mut Vec<Diag>) -> TypeckResult {
@@ -150,6 +152,7 @@ pub fn check(module: &Module, res: &Resolution, cx: &mut TyCtx, diags: &mut Vec<
         method_targets: HashMap::new(),
         callee: None,
         method_generics: None,
+        origin: None,
         fn_decls: module
             .items
             .iter()
@@ -710,11 +713,14 @@ impl<'a> Checker<'a> {
         // Constants first, so functions see their (possibly inferred) types.
         for item in &module.items {
             if let ItemKind::Const(c) = &item.kind {
+                self.origin = item.origin.clone();
                 self.check_const(c, None);
             }
         }
+        self.origin = None;
         self.check_derives();
         for (idx, item) in module.items.iter().enumerate() {
+            self.origin = item.origin.clone();
             match &item.kind {
                 ItemKind::Fn(f) => {
                     let sig = self.cx.fns[&f.name.name].clone();
@@ -2070,6 +2076,13 @@ impl<'a> Checker<'a> {
             && let Some(f) = fields.iter().find(|f| f.name == name.name)
             && !(called && self.lookup_method(bt, &name.name).is_some())
         {
+            if !f.public && self.foreign_adt(id) {
+                let shown = self.show(bt);
+                self.diags.push(
+                    Diag::error("E0216", name.span, format!("field `{}` of `{shown}` is private to its module", name.name))
+                        .note("fields are private to the module of their struct unless marked `pub`"),
+                );
+            }
             let map = self.adt_map(id, &args);
             return self.cx.subst(f.ty, &map);
         }
@@ -2184,6 +2197,14 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// Whether the struct or enum `id` belongs to another module than the item being checked.
+    fn foreign_adt(&self, id: crate::types::AdtId) -> bool {
+        match self.cx.adt(id).item {
+            Some(i) => self.module.items[i as usize].origin != self.origin,
+            None => false,
+        }
+    }
+
     fn struct_lit(&mut self, e: &Expr, ty: &Expr, fields: &[FieldInit]) -> TyId {
         let c = self.cx.common;
         let before = self.diags.len();
@@ -2199,6 +2220,12 @@ impl<'a> Checker<'a> {
                 let id = self.cx.adt_by_name[&name];
                 match self.cx.adt(id).kind.clone() {
                     AdtKind::Struct(fs) => {
+                        if fs.iter().any(|f| !f.public) && self.foreign_adt(id) {
+                            self.diags.push(
+                                Diag::error("E0216", ty.span, format!("`{name}` has private fields; it can only be built in its own module"))
+                                    .note("fields are private to the module of their struct unless marked `pub`; use the module's functions to make one"),
+                            );
+                        }
                         let (t, map) = self.fresh_adt(id);
                         if let ExprKind::Index { args, .. } = &ty.kind {
                             let gens = self.cx.adt(id).generics.clone();

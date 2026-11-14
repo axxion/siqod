@@ -167,6 +167,22 @@ fn module_mistakes_are_reported_in_the_right_file() {
     let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
 }
 
+/// Fields are private to the module of their struct unless `pub` (E0216): reading, setting and
+/// building from another module are refused, the module itself and `pub` fields are fine.
+#[test]
+fn private_fields_stay_in_their_module() {
+    let shape = "pub struct Pt {\n    pub x: Int\n    secret: Int\n}\n\npub fn origin() -> Pt {\n    Pt { x: 0, secret: 7 }\n}\n\npub fn peek(p: Pt) -> Int {\n    p.secret\n}\n";
+    let app = "use pkg.shape\n\npub fn main() {\n    var p = shape.origin()\n    p.x = 2\n    let _a = p.secret\n    let _b = shape.Pt { x: 1, secret: 2 }\n    let _c = shape.peek(p) + p.x\n}\n";
+    let pkg = package("fields", &[("src/main.sq", app), ("src/shape.sq", shape)]);
+    let out = siq(&pkg, &["check", "--brief"]);
+    let report = text(&out.stdout) + &text(&out.stderr);
+    assert!(!out.status.success());
+    let lines: Vec<&str> = report.lines().filter(|l| l.contains("E0216")).collect();
+    assert_eq!(lines.len(), 2, "{report}");
+    assert!(lines[0].contains("main.sq:6:") && lines[1].contains("main.sq:7:"), "{report}");
+    let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
+}
+
 #[test]
 fn import_cycles_are_rejected() {
     let pkg = package("cycle", &[("src/main.sq", "use pkg.a\n\npub fn main() {\n    a.f()\n}\n"), ("src/a.sq", "use pkg.b\n\npub fn f() {\n    b.g()\n}\n"), ("src/b.sq", "use pkg.a\n\npub fn g() {\n    a.f()\n}\n")]);
