@@ -715,6 +715,7 @@ fn check_supported(f: &Func, cx: &TyCtx, runtime: bool, closure_target: bool) ->
         if let ValueDef::Inst(i) = &v.def {
             match i {
                 Inst::Const(_) | Inst::Bin(..) | Inst::Un(..) | Inst::Call(..) => {}
+                Inst::Asm(text, xs) if crate::asm::parse(text, xs.len()).is_ok() => {}
                 Inst::Struct(..)
                 | Inst::Tuple(_)
                 | Inst::TupleGet(..)
@@ -2459,6 +2460,7 @@ impl<'a> FnGen<'a> {
                 }
             }
             Inst::CallExtern(name, args) => self.call_foreign(v, &name, &args),
+            Inst::Asm(text, xs) => self.inline_asm(v, &text, &xs),
             Inst::Builtin(name, args) if name == "io.print" || name == "io.eprint" => {
                 let rt = self.rt.expect("checked by check_supported");
                 self.call_rt(if name == "io.print" { rt.print } else { rt.eprint }, &args, None);
@@ -2752,6 +2754,67 @@ impl<'a> FnGen<'a> {
 
 /// Multiplier and shift for signed 64-bit division by the constant `d >= 2`.
 impl FnGen<'_> {
+    /// Inline `asm`: the operands in r8, r9, r10, r11, rsi, rdi (in order), the instructions through the
+    /// encoder (so the AArch64 translation takes them too), the result in rax. It counts as a call: the
+    /// values living across it are in callee-saved registers or the frame.
+    fn inline_asm(&mut self, v: Value, text: &str, xs: &[Value]) {
+        use crate::asm::Opd;
+        const REGS: [Reg; 6] = [Reg::R8, Reg::R9, Reg::R10, Reg::R11, Reg::RSI, Reg::RDI];
+        let moves = xs.iter().enumerate().map(|(k, x)| (Loc::Reg(REGS[k]), self.loc[x.0 as usize], false)).collect();
+        self.parallel_move(moves);
+        let r = |o: &Opd| match o {
+            Opd::Reg(n) => Reg(*n),
+            Opd::Arg(k) => REGS[*k as usize],
+            _ => Reg::RAX,
+        };
+        let mem = |o: &Opd| match o {
+            Opd::Mem(b, None, d) => Mem::base(r(b), *d),
+            Opd::Mem(b, Some((i, s)), d) => Mem::indexed(r(b), r(i), *s, *d),
+            _ => Mem::base(Reg::RAX, 0),
+        };
+        for ins in crate::asm::parse(text, xs.len()).expect("checked by check_supported") {
+            let alu = match ins.op.as_str() {
+                "add" => Some(Alu::Add),
+                "sub" => Some(Alu::Sub),
+                "and" => Some(Alu::And),
+                "or" => Some(Alu::Or),
+                "xor" => Some(Alu::Xor),
+                "cmp" => Some(Alu::Cmp),
+                _ => None,
+            };
+            match (ins.op.as_str(), ins.args.as_slice()) {
+                (op, []) => self.a.plain(op),
+                ("mov", [d @ Opd::Mem(..), Opd::Imm(c)]) => self.a.store_imm(Size::B64, mem(d), *c as i32),
+                ("mov", [d @ Opd::Mem(..), s]) => self.a.store(Size::B64, mem(d), r(s)),
+                ("mov", [d, Opd::Imm(c)]) => self.a.mov_ri(r(d), *c),
+                ("mov", [d, s @ Opd::Mem(..)]) => self.a.load(Size::B64, r(d), mem(s)),
+                ("mov", [d, s]) => self.a.mov_rr(Size::B64, r(d), r(s)),
+                ("lea", [d, s]) => self.a.lea(r(d), mem(s)),
+                ("test", [d, s]) => self.a.test_rr(Size::B64, r(d), r(s)),
+                ("imul", [d, s]) => self.a.imul_rr(Size::B64, r(d), r(s)),
+                ("shl" | "shr" | "sar", [d, s]) => {
+                    let op = match ins.op.as_str() {
+                        "shl" => Shift::Shl,
+                        "shr" => Shift::Shr,
+                        _ => Shift::Sar,
+                    };
+                    match s {
+                        Opd::Imm(n) => self.a.shift_ri(op, Size::B64, r(d), *n as u8),
+                        _ => self.a.shift_cl(op, Size::B64, r(d)),
+                    }
+                }
+                ("neg", [d]) => self.a.unary(Unary::Neg, Size::B64, r(d)),
+                ("not", [d]) => self.a.unary(Unary::Not, Size::B64, r(d)),
+                (_, [d @ Opd::Mem(..), Opd::Imm(c)]) => self.a.alu_mi(alu.unwrap(), Size::B64, mem(d), *c as i32),
+                (_, [d, Opd::Imm(c)]) => self.a.alu_ri(alu.unwrap(), Size::B64, r(d), *c as i32),
+                (_, [d, s @ Opd::Mem(..)]) => self.a.alu_rm(alu.unwrap(), Size::B64, r(d), mem(s)),
+                (_, [d, s]) => self.a.alu_rr(alu.unwrap(), Size::B64, r(d), r(s)),
+                _ => {}
+            }
+        }
+        self.store(v, Reg::RAX);
+    }
+
     /// An operation of a SIMD vector type: the operands in xmm0 and xmm1, the result in xmm0 (xmm13 and
     /// xmm14 are scratch).
     fn vector(&mut self, v: Value, lane: Lane, op: &str, args: &[Value]) {
@@ -3309,7 +3372,7 @@ enum Kind {
 
 fn inst_kind(i: &Inst, f: &Func, cx: &TyCtx) -> Kind {
     match i {
-        Inst::Call(..) | Inst::CallIndirect(..) | Inst::CallExtern(..) | Inst::Drop(_) => Kind::CallArgs,
+        Inst::Call(..) | Inst::CallIndirect(..) | Inst::CallExtern(..) | Inst::Drop(_) | Inst::Asm(..) => Kind::CallArgs,
         Inst::Struct(..) | Inst::Tuple(_) | Inst::Closure(..) | Inst::SetField(..) | Inst::PutField(..) => Kind::CallInside,
         Inst::Variant(_, _, xs) if !xs.is_empty() => Kind::CallInside,
         Inst::Reuse(..) => Kind::CallInside,

@@ -2763,17 +2763,20 @@ impl<'l, 'a> FnLower<'l, 'a> {
                 self.unit()
             }
             "asm" => {
-                let text = match args.first().map(|a| &a.expr.kind) {
-                    Some(ExprKind::Str(parts)) => parts
-                        .iter()
-                        .map(|p| match p {
-                            StrPart::Lit(s) => s.clone(),
-                            StrPart::Expr(_) => String::new(),
-                        })
-                        .collect(),
-                    _ => String::new(),
-                };
-                self.emit(Inst::Asm(text), t)
+                // The interpolated values are the operands, `{0}`, `{1}`, ... in the text.
+                let (mut text, mut ops) = (String::new(), vec![]);
+                if let Some(ExprKind::Str(parts)) = args.first().map(|a| &a.expr.kind) {
+                    for p in parts {
+                        match p {
+                            StrPart::Lit(s) => text.push_str(s),
+                            StrPart::Expr(x) => {
+                                text.push_str(&format!("{{{}}}", ops.len()));
+                                ops.push(self.expr(x));
+                            }
+                        }
+                    }
+                }
+                self.emit(Inst::Asm(text, ops), t)
             }
             _ => self.emit(Inst::Builtin(n.to_string(), vals), t),
         }

@@ -792,13 +792,13 @@ fn replace_uses(inst: &mut Inst, from: Value, to: Value) {
         }
     };
     match inst {
-        Inst::Const(_) | Inst::Asm(_) => {}
+        Inst::Const(_) => {}
         Inst::Bin(_, a, b) | Inst::SetField(a, _, b) | Inst::PutField(a, _, b) => {
             swap(a);
             swap(b);
         }
         Inst::Dup(a) | Inst::Drop(a) | Inst::Un(_, a) | Inst::TupleGet(a, _) | Inst::Field(a, _) | Inst::Tag(a) | Inst::VariantField(a, _, _) | Inst::TakeField(a, _) | Inst::TakeVariantField(a, _, _) => swap(a),
-        Inst::Call(_, xs) | Inst::CallExtern(_, xs) | Inst::Builtin(_, xs) | Inst::Tuple(xs) | Inst::Struct(_, xs) | Inst::Variant(_, _, xs) | Inst::Closure(_, xs) => xs.iter_mut().for_each(swap),
+        Inst::Call(_, xs) | Inst::CallExtern(_, xs) | Inst::Builtin(_, xs) | Inst::Tuple(xs) | Inst::Struct(_, xs) | Inst::Variant(_, _, xs) | Inst::Closure(_, xs) | Inst::Asm(_, xs) => xs.iter_mut().for_each(swap),
         Inst::CallIndirect(c, xs) | Inst::Reuse(c, _, _, xs) => {
             swap(c);
             xs.iter_mut().for_each(swap);

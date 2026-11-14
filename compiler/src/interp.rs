@@ -470,7 +470,7 @@ impl<'p> Interp<'p> {
                 self.call_closure(&c, args.iter().map(get).collect())?
             }
             Inst::CallExtern(n, _) => return trap(format!("foreign function `{n}` cannot run in the interpreter")),
-            Inst::Asm(_) => return trap("`asm` cannot run in the interpreter"),
+            Inst::Asm(..) => return trap("inline `asm` runs only in native code (`siq build`)"),
             Inst::Builtin(name, args) => {
                 let arg_tys: Vec<TyId> = args.iter().map(|a| f.ty(*a)).collect();
                 let mut av: Vec<Val> = args.iter().map(get).collect();

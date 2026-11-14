@@ -1274,6 +1274,22 @@ impl Asm {
         self.pshufd(dst, src, if pk == Pk::Pd { 0x44 } else { 0 });
     }
 
+    /// An instruction without operands of inline `asm` (`asm::PLAIN`); on AArch64 its equivalent, or an error.
+    pub fn plain(&mut self, name: &str) {
+        if self.arm {
+            let w = match name {
+                "nop" => a64::NOP,
+                "pause" => 0xD503_203F,
+                "mfence" | "lfence" | "sfence" => 0xD503_3BBF,
+                "int3" => a64::BRK,
+                _ => return self.arm_fail(format!("`asm` instruction `{name}` has no AArch64 equivalent")),
+            };
+            return self.word(w);
+        }
+        let bytes = crate::asm::PLAIN.iter().find(|p| p.0 == name).map_or(&[0x90u8][..], |p| p.1);
+        self.bytes(bytes);
+    }
+
     /// AArch64: `ldp q, q` of the 32 bytes at `base`, which then moves past them.
     pub fn vload_pair(&mut self, a: Xmm, b: Xmm, base: Reg) {
         if self.arm {

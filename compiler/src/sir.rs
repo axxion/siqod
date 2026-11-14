@@ -109,7 +109,8 @@ pub enum Inst {
     Reuse(Value, AdtId, u32, Vec<Value>),
     /// Closure value: function plus captured values (passed as its first parameters).
     Closure(FuncId, Vec<Value>),
-    Asm(String),
+    /// Inline `asm`: its text (operands written `{0}`, `{1}`, ...) and the operands; the result is `rax`.
+    Asm(String, Vec<Value>),
     /// Take one more reference to a heap value.
     Dup(Value),
     /// Release one reference; the object is freed when the count reaches zero.
@@ -152,10 +153,10 @@ impl Term {
 impl Inst {
     pub fn uses(&self) -> Vec<Value> {
         match self {
-            Inst::Const(_) | Inst::Asm(_) => vec![],
+            Inst::Const(_) => vec![],
             Inst::Bin(_, a, b) | Inst::SetField(a, _, b) | Inst::PutField(a, _, b) => vec![*a, *b],
             Inst::Dup(a) | Inst::Drop(a) | Inst::Un(_, a) | Inst::TupleGet(a, _) | Inst::Field(a, _) | Inst::Tag(a) | Inst::VariantField(a, _, _) | Inst::TakeField(a, _) | Inst::TakeVariantField(a, _, _) => vec![*a],
-            Inst::Call(_, xs) | Inst::CallExtern(_, xs) | Inst::Builtin(_, xs) | Inst::Tuple(xs) | Inst::Struct(_, xs) | Inst::Variant(_, _, xs) | Inst::Closure(_, xs) => xs.clone(),
+            Inst::Call(_, xs) | Inst::CallExtern(_, xs) | Inst::Builtin(_, xs) | Inst::Tuple(xs) | Inst::Struct(_, xs) | Inst::Variant(_, _, xs) | Inst::Closure(_, xs) | Inst::Asm(_, xs) => xs.clone(),
             Inst::CallIndirect(f, xs) | Inst::Reuse(f, _, _, xs) => std::iter::once(*f).chain(xs.iter().copied()).collect(),
         }
     }
@@ -654,7 +655,7 @@ fn print_func(s: &mut String, p: &Program, f: &Func, cx: &TyCtx) {
                 Inst::TakeVariantField(v, vi, fi) => format!("take_variant_field v{}.{vi}.{fi}", v.0),
                 Inst::Reuse(old, a, i, xs) => format!("reuse v{} as {}.{i}({})", old.0, cx.adt(*a).name, vlist(xs)),
                 Inst::Closure(fid, xs) => format!("closure {}({})", p.funcs.get(fid.0 as usize).map_or("?", |f| f.name.as_str()), vlist(xs)),
-                Inst::Asm(a) => format!("asm {a:?}"),
+                Inst::Asm(a, xs) => format!("asm {a:?}({})", vlist(xs)),
                 Inst::Dup(a) => format!("dup v{}", a.0),
                 Inst::Drop(a) => format!("drop v{}", a.0),
             };

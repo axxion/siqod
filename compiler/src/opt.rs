@@ -146,7 +146,7 @@ fn pure_functions(prog: &Program) -> Vec<bool> {
         for blk in &f.blocks {
             for &v in &blk.insts {
                 match &f.values[v.0 as usize].def {
-                    ValueDef::Inst(Inst::Asm(_) | Inst::CallExtern(..) | Inst::CallIndirect(..)) => pure[i] = false,
+                    ValueDef::Inst(Inst::Asm(..) | Inst::CallExtern(..) | Inst::CallIndirect(..)) => pure[i] = false,
                     ValueDef::Inst(Inst::Builtin(name, _)) if !memo_builtin(name) => pure[i] = false,
                     ValueDef::Inst(Inst::Call(g, _)) => calls[i].push(g.0 as usize),
                     _ => {}
@@ -468,7 +468,7 @@ pub(crate) fn remap_inst(inst: &Inst, r: &dyn Fn(Value) -> Value) -> Inst {
     let l = |xs: &Vec<Value>| xs.iter().map(|x| r(*x)).collect::<Vec<_>>();
     match inst {
         Inst::Const(c) => Inst::Const(c.clone()),
-        Inst::Asm(s) => Inst::Asm(s.clone()),
+        Inst::Asm(s, xs) => Inst::Asm(s.clone(), l(xs)),
         Inst::Bin(op, a, b) => Inst::Bin(*op, r(*a), r(*b)),
         Inst::Un(op, a) => Inst::Un(*op, r(*a)),
         Inst::Call(f, xs) => Inst::Call(*f, l(xs)),
@@ -1608,7 +1608,7 @@ impl CallInfo {
     /// Note what inlining needs to know about function `fi`, which is finished.
     fn record(&mut self, fi: usize, f: &Func) {
         self.sizes[fi] = size(f);
-        let asm = f.blocks.iter().any(|b| b.insts.iter().any(|v| matches!(f.values[v.0 as usize].def, ValueDef::Inst(Inst::Asm(_)))));
+        let asm = f.blocks.iter().any(|b| b.insts.iter().any(|v| matches!(f.values[v.0 as usize].def, ValueDef::Inst(Inst::Asm(..)))));
         self.blocked[fi] = asm || f.blocks.iter().any(|b| b.term.is_none());
         self.loops[fi] = has_loop(f);
     }

@@ -6,6 +6,7 @@
 // reference counts, the drop functions and closure thunks, and the runtime itself comes from
 // `runtime.sq`. Library builtins (printing, strings, lists, conversions, raw memory), system calls
 // (`sys.sq`), what the scheduler of `std.task` needs and foreign calls are compiled here too, for Linux.
+use pkg.asmtext
 use pkg.sir
 use pkg.tyctx
 use pkg.types
@@ -411,7 +412,7 @@ IVariantField(_,_,_)=>"variantfield"
 ITakeVariantField(_,_,_)=>"takevariantfield"
 IReuse(_,_,_,_)=>"reuse"
 IClosure(_,_)=>"closure"
-IAsm(_)=>"asm"
+IAsm(_,_)=>"asm"
 IDup(_)=>"dup"
 IDrop(_)=>"drop"
 }
@@ -504,8 +505,10 @@ if not has_rt{
 return some("`{inst_name(i)}` is not supported natively yet")
 }
 }
-IAsm(_)=>{
+IAsm(text,xs)=>{
+if asmtext.parse(text,xs.len()).is_err(){
 return some("`{inst_name(i)}` is not supported natively yet")
+}
 }
 _=>{
 if not has_rt{
@@ -600,6 +603,7 @@ match i{
 ICall(_,_)=>true
 ICallIndirect(_,_)=>true
 ICallExtern(_,_)=>true
+IAsm(_,_)=>true
 IDrop(_)=>true
 IStruct(_,_)=>true
 ITuple(_)=>true
@@ -2915,6 +2919,7 @@ ClsVec(_)=>{}
 }
 IUn(op,x)=>self.un(v,op,x)
 ICall(fid,args)=>self.call(v,fid,args)
+IAsm(text,xs)=>self.inline_asm(v,text,xs)
 _=>self.heap_inst(v,i)
 }
 }
@@ -4363,6 +4368,87 @@ self.a.alu_mi(x64.ALU_ADD,B64,x64.mem_base(r,0),1)
 self.a.bind(skip)
 }
 // A library operation of the native backend.
+// Inline `asm`, as `inline_asm` of `codegen.rs`: the operands in r8, r9, r10, r11, rsi, rdi (in order), the
+// instructions through the encoder (so the AArch64 translation takes them too), the result in rax.
+fn inline_asm(mut self,v:Int,text:Str,xs:List[Int]){
+let regs=[R8,R9,R10,R11,RSI,RDI]
+var moves:List[(Loc,Loc,Bool)]=[]
+for k in 0..xs.len(){
+moves.push((Loc.LocReg(regs[k]),self.loc[xs[k]],false))
+}
+self.parallel_move(moves)
+let r=|o:asmtext.Opd|match o{
+OReg(n)=>n
+OArg(k)=>regs[k]
+_=>RAX
+}
+let mem=|o:asmtext.Opd|match o{
+OMem(bk,b,idx,d)=>{
+let base=if bk==0{b}else{regs[b]}
+match idx{
+some(ix)=>x64.mem_indexed(base,if ix.0==0{ix.1}else{regs[ix.1]},ix.2,d)
+none=>x64.mem_base(base,d)
+}
+}
+_=>x64.mem_base(RAX,0)
+}
+let ins=asmtext.parse(text,xs.len()).unwrap_or([])
+for i in ins{
+let alu=match i.op{
+"add"=>x64.ALU_ADD
+"sub"=>x64.ALU_SUB
+"and"=>x64.ALU_AND
+"or"=>x64.ALU_OR
+"xor"=>x64.ALU_XOR
+_=>x64.ALU_CMP
+}
+let a=i.args
+if a.is_empty(){
+self.a.plain(i.op)
+}else if i.op=="mov"{
+if asmtext.is_mem(a[0]){
+match a[1]{
+OImm(c)=>self.a.store_imm(B64,mem(a[0]),c)
+_=>self.a.store(B64,mem(a[0]),r(a[1]))
+}
+}else{
+match a[1]{
+OImm(c)=>self.a.mov_ri(r(a[0]),c)
+OMem(_,_,_,_)=>self.a.load(B64,r(a[0]),mem(a[1]))
+_=>self.a.mov_rr(B64,r(a[0]),r(a[1]))
+}
+}
+}else if i.op=="lea"{
+self.a.lea(r(a[0]),mem(a[1]))
+}else if i.op=="test"{
+self.a.test_rr(B64,r(a[0]),r(a[1]))
+}else if i.op=="imul"{
+self.a.imul_rr(B64,r(a[0]),r(a[1]))
+}else if i.op=="shl"or i.op=="shr"or i.op=="sar"{
+let op=if i.op=="shl"{x64.SH_SHL}else if i.op=="shr"{x64.SH_SHR}else{x64.SH_SAR}
+match a[1]{
+OImm(n)=>self.a.shift_ri(op,B64,r(a[0]),n)
+_=>self.a.shift_cl(op,B64,r(a[0]))
+}
+}else if i.op=="neg"{
+self.a.unary(x64.UN_NEG,B64,r(a[0]))
+}else if i.op=="not"{
+self.a.unary(x64.UN_NOT,B64,r(a[0]))
+}else if asmtext.is_mem(a[0]){
+match a[1]{
+OImm(c)=>self.a.alu_mi(alu,B64,mem(a[0]),c)
+_=>{}
+}
+}else{
+match a[1]{
+OImm(c)=>self.a.alu_ri(alu,B64,r(a[0]),c)
+OMem(_,_,_,_)=>self.a.alu_rm(alu,B64,r(a[0]),mem(a[1]))
+_=>self.a.alu_rr(alu,B64,r(a[0]),r(a[1]))
+}
+}
+}
+self.store(v,RAX)
+}
 // An operation of a SIMD vector type: the operands in xmm0 and xmm1, the result in xmm0 (xmm13 and xmm14 are
 // scratch).
 fn vector(mut self,v:Int,lane:types.Lane,op:Str,args:List[Int]){

@@ -256,7 +256,7 @@ assert r*r<=n and(r+1)*(r+1)>n
 ```
 
 - `requires` / `ensures` / `invariant` are checked at compile time for constant inputs and at run time otherwise. Contracts must be pure.
-- `test "name" { }` and `prop "name" (x: T) { }` run with `siq test file.sq`; a property gets 100 generated inputs and failures are shrunk.
+- `test "name" { }` and `prop "name" (x: T) { }` run with `siq test file.sq`; properties get 100 generated, shrunk inputs.
 
 ## Standard library
 
@@ -282,7 +282,7 @@ Res[T,E]: unwrap()  expect(why)  unwrap_or(x)  is_ok()  is_err()  ok() -> Opt[T]
 numbers:  x.to[T]()   Int: abs()  min(b)  max(b)  pow(e)  gcd(b)  digits() -> List[Int]  radix(base) -> Str  bin()  hex()
 ```
 
-Use these, not loops: `xs.sum()`, `xs.prod()`, `xs.max_by(_.len())` (largest key; `min_by` likewise), `xs.sort_by(_.1)`, `abs(n)`. A `Set` or `Map` may have tuple keys (grids): `seen.insert((y, x))`.
+Use these, not loops: `xs.sum()`, `xs.prod()`, `xs.max_by(_.len())`, `xs.sort_by(_.1)`, `abs(n)`. A `Set` or `Map` may have tuple keys (grids): `seen.insert((y, x))`.
 
 `split("")` splits on runs of whitespace; `trim`, `upper`, `lower` act on ASCII. Slices `s[a..b]`, `xs[a..b]` count characters and elements and panic when out of bounds.
 `a..b` and `a..=b` are also lists of the values: `(1..=n).filter(..).sum()`. The last line of a loop body or of an `if` without `else` may have any type; it is dropped.
@@ -326,7 +326,8 @@ cbrt(x)+sum.to[Float]()
 
 - `extern "c" { }` declares C functions (a trailing `...`: variadic); `@link("name")` picks the library (default: C runtime). Calls need `unsafe { }` and `!ffi !unsafe`.
 - `Ptr[T]`: `Ptr.null()`, `Ptr.alloc(n)`, `p.read()`, `p.write(v)`, `p.offset(n)`, `p.free()`, `p.is_null()`, `p.addr()`; `"text".to_c()` and `Str.from_c(p)` convert strings. `T` is a number, `Bool`, `Char`, `Ptr` or a `@layout(c)` struct.
-- SIMD: `U8x16 I32x4 I64x2 F32x4 F64x2`, in registers only (never inside other values). `T.splat(x)`, `T.of(a,b)`, `I64x2.load(xs,i)`, `U8x16.load(bytes,i)`, `v[i]`; lane-wise `+ - * / & | ^`; `a.cmp_eq(b)` (`ne lt le gt ge`) gives a mask: `m.mask()`, `m.select(a,b)`; `sum()`, `to_list()`.
+- `unsafe { asm("mov rax, {x}; add rax, 1") }`: x86-64 over `rax rcx rdx` and interpolated scalars; gives `rax` (native only).
+- SIMD: `U8x16 I32x4 I64x2 F32x4 F64x2`, never inside other values. `T.splat(x)`, `T.of(a,b)`, `I64x2.load(xs,i)`, `U8x16.load(bytes,i)`, `v[i]`; lane-wise `+ - * / & | ^`; `a.cmp_eq(b)` (`ne lt le gt ge`) gives a mask: `m.mask()`, `m.select(a,b)`; `sum()`, `to_list()`.
 
 ## Common mistakes
 
@@ -340,4 +341,3 @@ cbrt(x)+sum.to[Float]()
 | `a ** 0.5`, `2.0 ** x` with `x: Float` | `**` takes an `Int` exponent; there is no float power |
 | `x.to_string()`, `s.parse::<Int>()`, `n.digits(2)` | `"{x}"`, `s.int()`, `n.radix(2)` (`digits()` lists the decimal digits) |
 | `var ok = true` | another name: `some`, `none`, `ok`, `err`, `panic`, `todo` are built in |
-| `f(x)` where the parameter is `mut` | `f(mut x)` |

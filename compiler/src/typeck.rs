@@ -1379,7 +1379,12 @@ impl<'a> Checker<'a> {
                 let kind = if lo.is_some() && hi.is_some() { Builtin::List } else { Builtin::Range };
                 self.cx.intern(Ty::Builtin(kind, vec![elem]))
             }
-            ExprKind::Call { callee, args } => self.call(e, callee, args),
+            ExprKind::Call { callee, args } => {
+                let t = self.call(e, callee, args);
+                // `asm` where no value is wanted: its `rax` is dropped.
+                let asm = matches!(&callee.kind, ExprKind::Ident(n) if n == "asm") && matches!(self.res.uses.get(&callee.span.lo), Some(Def::Builtin));
+                if asm && expected.is_some_and(|x| self.shallow(x) == self.cx.common.unit) { self.cx.common.unit } else { t }
+            }
             ExprKind::Index { base, args } => self.index(e, base, args),
             ExprKind::Field { base, name } => self.field(e, base, name),
             ExprKind::TupleField { base, index } => {
@@ -1566,7 +1571,7 @@ impl<'a> Checker<'a> {
                     let params = if name == "panic" { vec![c.str] } else { vec![] };
                     self.cx.intern(Ty::Fn { params, ret: c.never, effects: vec!["panic".into()] })
                 }
-                "asm" => self.cx.intern(Ty::Fn { params: vec![c.str], ret: c.unit, effects: vec!["unsafe".into()] }),
+                "asm" => self.cx.intern(Ty::Fn { params: vec![c.str], ret: c.int, effects: vec!["unsafe".into()] }),
                 _ => self.fresh(),
             },
             // Modules, generic parameters as values, and std items are completed later.

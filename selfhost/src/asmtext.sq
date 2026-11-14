@@ -1,0 +1,273 @@
+// The text of inline `asm`, as `compiler/src/asm.rs` reads it: x86-64 instructions in Intel order, one per
+// line or separated by `;`, over `rax`, `rcx`, `rdx` and the operands `{0}`, `{1}`, ... (the values the
+// string interpolates, each in a register the compiler picks). `asm` gives the final `rax`.
+// An operand: a register (0-15), an operand `{k}`, an immediate, or memory `[base + index * scale + disp]`.
+@derive(Eq)
+pub enum Opd{
+OReg(Int)
+OArg(Int)
+OImm(Int)
+// Base and index (an `OReg` or `OArg`; the index with its scale, or none) and displacement.
+OMem(Int,Int,Opt[(Int,Int,Int)],Int)
+}
+pub struct Ins{
+pub op:Str
+pub args:List[Opd]
+}
+/// Instructions without operands: name, x86-64 bytes, whether AArch64 has an equivalent.
+pub fn plain()->List[(Str,List[Int],Bool)]{
+[("nop",[144],true),("pause",[243,144],true),("mfence",[15,174,240],true),("lfence",[15,174,232],true),("sfence",[15,174,248],true),("int3",[204],true),("cli",[250],false),("sti",[251],false),("hlt",[244],false),("rdtsc",[15,49],false)]
+}
+fn two()->List[Str]{
+["mov","lea","add","sub","and","or","xor","cmp","test","imul","shl","shr","sar"]
+}
+fn one()->List[Str]{
+["neg","not"]
+}
+fn kept()->List[Str]{
+["rbx","rsp","rbp","rsi","rdi","r8","r9","r10","r11","r12","r13","r14","r15"]
+}
+fn is_digits(t:Str,hex:Bool)->Bool{
+if t.byte_len()==0{
+return false
+}
+for i in 0..t.byte_len(){
+let b=t.byte_at(i)
+let digit=b>=48 and b<=57
+let letter=(b>=97 and b<=102)or(b>=65 and b<=70)
+if not(digit or hex and letter){
+return false
+}
+}
+true
+}
+fn hex_value(t:Str)->Opt[Int]{
+var v=0
+for i in 0..t.byte_len(){
+let b=t.byte_at(i)
+let d=if b>=48 and b<=57{b-48}else if b>=97{b-87}else{b-55}
+if v>576460752303423487{
+return none
+}
+v=v*16+d
+}
+some(v)
+}
+fn number(t0:Str)->Opt[Int]{
+var t=t0
+var neg=false
+if t.starts_with("-"){
+neg=true
+t=t.byte_slice(1,t.byte_len())
+}
+var v=0
+if t.starts_with("0x")and is_digits(t.byte_slice(2,t.byte_len()),true){
+match hex_value(t.byte_slice(2,t.byte_len())){
+some(x)=>v=x
+none=>return none
+}
+}else if is_digits(t,false){
+if t.byte_len()>18{
+return none
+}
+v=t.int()
+}else{
+return none
+}
+if neg{
+v=-v
+}
+if v< -2147483648 or v>2147483647{none}else{some(v)}
+}
+fn simple(t0:Str,args:Int)->Res[Opd,Str]{
+let t=t0.trim()
+if t.starts_with("\{")and t.ends_with("}"){
+let k=t.byte_slice(1,t.byte_len()-1)
+if is_digits(k,false)and k.byte_len()<=3 and k.int()<args{
+return ok(Opd.OArg(k.int()))
+}
+return err("`{t}` is not an operand")
+}
+if t=="rax"{
+return ok(Opd.OReg(0))
+}
+if t=="rcx"or t=="cl"{
+return ok(Opd.OReg(1))
+}
+if t=="rdx"{
+return ok(Opd.OReg(2))
+}
+if kept().contains(t){
+return err("`{t}` belongs to the compiler: use `rax`, `rcx`, `rdx` and operands `\{e}`")
+}
+match number(t){
+some(v)=>ok(Opd.OImm(v))
+none=>err("`{t}` is not a register (`rax`, `rcx`, `rdx`), an operand or a 32-bit number")
+}
+}
+// The register kind of an operand: 0 a register, 1 an operand `{k}`; and its number.
+fn reg_of(o:Opd)->Opt[(Int,Int)]{
+match o{
+OReg(r)=>some((0,r))
+OArg(k)=>some((1,k))
+_=>none
+}
+}
+fn operand(t0:Str,args:Int)->Res[Opd,Str]{
+let t=t0.trim()
+if not(t.starts_with("[")and t.ends_with("]")){
+return simple(t,args)
+}
+let inner=t.byte_slice(1,t.byte_len()-1)
+var base:Opt[(Int,Int)]=none
+var index:Opt[(Int,Int,Int)]=none
+var disp=0
+for term0 in inner.replace("-","+-").split("+"){
+let term=term0.trim()
+if term.is_empty(){
+continue
+}
+let star=term.find_byte("*",0)
+if star>=0{
+let s=term.byte_slice(star+1,term.byte_len()).trim()
+var scale=0
+if s=="1"{
+scale=1
+}else if s=="2"{
+scale=2
+}else if s=="4"{
+scale=4
+}else if s=="8"{
+scale=8
+}else{
+return err("the scale of `{term}` must be 1, 2, 4 or 8")
+}
+let r=simple(term.byte_slice(0,star),args)?
+match reg_of(r){
+some(k)=>{
+if index.is_some(){
+return err("`{t}` is not an address")
+}
+index=some((k.0,k.1,scale))
+}
+none=>return err("`{t}` is not an address")
+}
+continue
+}
+let o=simple(term,args)?
+match o{
+OImm(v)=>disp+=v
+_=>{
+let k=reg_of(o).unwrap_or((0,0))
+if base.is_none(){
+base=some(k)
+}else if index.is_none(){
+index=some((k.0,k.1,1))
+}else{
+return err("`{t}` is not an address")
+}
+}
+}
+}
+match base{
+some(b)=>{
+if disp< -2147483648 or disp>2147483647{
+return err("the displacement of `{t}` does not fit in 32 bits")
+}
+ok(Opd.OMem(b.0,b.1,index,disp))
+}
+none=>err("`{t}` has no base register")
+}
+}
+pub fn is_mem(o:Opd)->Bool{
+match o{
+OMem(_,_,_,_)=>true
+_=>false
+}
+}
+fn is_reg(o:Opd)->Bool{
+reg_of(o).is_some()
+}
+fn is_imm(o:Opd)->Bool{
+match o{
+OImm(_)=>true
+_=>false
+}
+}
+/// The instructions of `text` (operands written `{0}`...`{args-1}`), or what is wrong with them.
+pub fn parse(text:Str,args:Int)->Res[List[Ins],Str]{
+if args>6{
+return err("`asm` takes at most six operands")
+}
+var out:List[Ins]=[]
+for line0 in text.replace(";","\n").split("\n"){
+let line=line0.trim()
+if line.is_empty(){
+continue
+}
+let sp=line.find_byte(" ",0)
+let op=(if sp<0{line}else{line.byte_slice(0,sp)}).lower()
+let rest=if sp<0{""}else{line.byte_slice(sp+1,line.byte_len())}
+let ops=if rest.trim().is_empty(){[]}else{rest.split(",")}
+var want=-1
+for p in plain(){
+if p.0==op{
+want=0
+}
+}
+if want<0{
+if two().contains(op){
+want=2
+}else if one().contains(op){
+want=1
+}else{
+return err("`{op}` is not an instruction `asm` knows (it knows {plain().map(|p|p.0).join(" ")}, {two().join(" ")}, {one().join(" ")})")
+}
+}
+if ops.len()!=want{
+return err("`{op}` takes {want} operand{if want==1{""}else{"s"}}, found {ops.len()}")
+}
+var a:List[Opd]=[]
+for o in ops{
+a.push(operand(o,args)?)
+}
+var fine=false
+if a.is_empty(){
+fine=true
+}else if op=="neg"or op=="not"{
+fine=is_reg(a[0])
+}else if op=="mov"{
+fine=is_reg(a[0])or is_mem(a[0])and not is_mem(a[1])
+}else if op=="lea"{
+fine=is_reg(a[0])and is_mem(a[1])
+}else if op=="test"or op=="imul"{
+fine=is_reg(a[0])and is_reg(a[1])
+}else if op=="shl"or op=="shr"or op=="sar"{
+let count=match a[1]{
+OImm(n)=>n>=0 and n<=63
+OReg(r)=>r==1 and ops[1].trim()=="cl"
+_=>false
+}
+fine=is_reg(a[0])and count
+}else{
+fine=is_reg(a[0])or is_mem(a[0])and is_imm(a[1])
+}
+let shift=op=="shl"or op=="shr"or op=="sar"
+if not fine or(not shift and ops.any(|o|o.trim()=="cl")){
+return err("`{line}` has operands `{op}` does not take")
+}
+out.push(Ins{op:op,args:a})
+}
+ok(out)
+}
+test"asm text"{
+let a=parse("mov rax, \{0}\nadd rax, [\{1} + rcx*8 + 16]; shl rax, cl\nrdtsc",2).unwrap_or([])
+assert a.len()==4
+assert a[1].args[1]==Opd.OMem(1,1,some((0,1,8)),16)
+assert parse("push rax",0).is_err()
+assert parse("mov rbx, 1",0).is_err()
+assert parse("mov rax, \{1}",1).is_err()
+assert parse("lea rax, rcx",0).is_err()
+assert parse("mov [rax], [rcx]",0).is_err()
+assert parse("add rax, cl",0).is_err()
+}

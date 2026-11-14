@@ -592,6 +592,14 @@ fn simd_sums_and_searches() {
     assert_eq!(out, include_str!("lib/simd_find.out").replace("\r\n", "\n"));
 }
 
+/// Inline `asm` (V.2): operands, memory, shifts and the result in `rax`, natively (also on AArch64).
+#[test]
+fn inline_asm() {
+    let (code, out, err) = run("inline-asm", include_str!("slow/inline_asm.sq"));
+    assert_eq!((code, err.as_str()), (0, ""), "native run failed");
+    assert_eq!(out.replace("\r\n", "\n"), include_str!("slow/inline_asm.out"));
+}
+
 #[test]
 fn float_lists_push_set_insert_and_map_values() {
     let out = same("float-lists", include_str!("lib/float_lists.sq"));

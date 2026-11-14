@@ -277,6 +277,7 @@ impl<'a> Walker<'a> {
                         "asm" => {
                             self.require_unsafe_block(e.span, "`asm`");
                             self.perform("unsafe", e.span);
+                            self.check_asm(args);
                         }
                         _ => {}
                     }
@@ -317,6 +318,32 @@ impl<'a> Walker<'a> {
             }
         }
         self.module_effect(callee, e.span);
+    }
+
+    /// The text of `asm`: a string literal of instructions it knows, over 64-bit scalar operands.
+    fn check_asm(&mut self, args: &[Arg]) {
+        let Some(a) = args.first() else { return };
+        let ExprKind::Str(parts) = &a.expr.kind else {
+            self.diags.push(Diag::error("E0457", a.expr.span, "`asm` takes a string literal"));
+            return;
+        };
+        let (mut text, mut n) = (String::new(), 0);
+        for p in parts {
+            match p {
+                StrPart::Lit(s) => text.push_str(s),
+                StrPart::Expr(x) => {
+                    text.push_str(&format!("{{{n}}}"));
+                    n += 1;
+                    let scalar = self.tr.expr_types.get(&(x.span.lo, x.span.hi)).is_some_and(|t| matches!(self.cx.get(*t), Ty::Int(_) | Ty::Bool | Ty::Char | Ty::Builtin(crate::types::Builtin::Ptr, _)));
+                    if !scalar {
+                        self.diags.push(Diag::error("E0457", x.span, "an operand of `asm` is an integer, `Bool`, `Char` or `Ptr`"));
+                    }
+                }
+            }
+        }
+        if let Err(msg) = crate::asm::parse(&text, n) {
+            self.diags.push(Diag::error("E0457", a.expr.span, msg));
+        }
     }
 
     /// A function value passed on to a callee that calls it (a parameter whose function type
