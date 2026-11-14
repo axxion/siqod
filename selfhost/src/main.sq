@@ -1,4 +1,5 @@
 use std.fs
+use std.io
 use pkg.lexer
 use pkg.parser
 use pkg.fmt
@@ -25,16 +26,108 @@ use pkg.qualify
 use pkg.x64
 use pkg.ast
 use pkg.astdump
-// siq run selfhost -- lex FILE | parse FILE
-// The optimizer passes a dump command asks for (`opt`, `noopt`, `opt=LIST`), or `default`.
-fn passes_of(default:Int)->Int{
+use pkg.stdgen
+use pkg.proc
+// The version `siq version` prints.
+const VERSION="0.0.1"
+// What `siq help` prints (and `siq` alone, and an unknown command after its error).
+fn help()->Str{
+[
+"siq — Siqod toolchain",
+"",
+"USAGE:",
+"    siq new <name>                    Create a package in a new directory",
+"    siq lock [--release]              Pin dependencies in siq.lock (--release: also record the public API)",
+"    siq semver                        Check the version against the API recorded by `lock --release`",
+"    siq check [--json|--brief] [file.sq...]",
+"                                      Check files and report diagnostics (--brief: one line each)",
+"    siq build [file.sq] [-o out] [--target windows|linux|macos|freestanding|wasm] [--check-leaks] [-g]",
+"                                      Compile to a native executable (default: host;",
+"                                      -g: with debug information for debuggers)",
+"    (build, run, test, sir, code) [--no-opt | --opt=fold,params,branch,cfg,dce,sroa,inline,loop,pure,memo]",
+"                                      Turn the SIR optimizer off, or run only some passes",
+"    siq run [file.sq] [-- args...]    Run `main` on the interpreter",
+"    siq test [--json] [file.sq...]    Run the tests of each file",
+"",
+"Without a file, commands work on the package around the current directory",
+"(the directory with `siq.toml`; its program starts at `src/main.sq`).",
+"    siq fmt [--check] <file.sq>...    Format files in place (--check: only report)",
+"    siq fix [--all] [--dry-run] <file.sq>...",
+"                                      Apply safe fixes (--all: also guesses)",
+"    siq ctx <file.sq> <symbol>        Signatures and docs needed to use a symbol",
+"    siq api <file.sq | std.module>    Public API without bodies",
+"    siq query type <file.sq:line:col> Type of the expression at a position",
+"    siq query callers <file.sq> <fn>  Uses of a function or `Type.method`",
+"    siq lsp                           Language server on standard input and output",
+"    siq sir <file.sq>                 Print the intermediate representation",
+"    siq code <file.sq>                Print the machine code of plain functions",
+"    siq parse <file.sq>               Print the syntax tree",
+"    siq explain <CODE>                Explain a diagnostic code (e.g. E0430)",
+"    siq version                       Print the version"
+].join("\n")
+}
+// The optimizer passes a dump command asks for (`opt`, `noopt`, `opt=LIST`, `--no-opt`, `--opt=LIST`), or
+// `default`; a list that does not parse ends the process with status 2.
+fn passes_of(default:Int)->Int!io!unsafe!ffi{
 match opt.from_args(args(),default){
 ok(p)=>p
 err(e)=>{
-print("error: {e}")
+io.eprint("error: {e}")
+proc.quit(2)
 default
 }
 }
+}
+// The library directory of a dump command: `dump FILE STD ...` names it; `dump FILE --flags` (the spelling of
+// `siq`) uses the library inside the compiler, or the one given with `--std DIR`.
+fn std_arg()->Str{
+let a=args()
+if a.len()>2 and not a[2].starts_with("-"){
+return a[2]
+}
+for k in 0..a.len(){
+if a[k]=="--std"and k+1<a.len(){
+return a[k+1]
+}
+}
+""
+}
+// Whether the dump command has the flag `--name` (the spelling of `siq`) or the word `name` after its library
+// directory (the older spelling the tests use).
+fn has(name:Str)->Bool{
+args().contains("--{name}")or args().contains(name)
+}
+// Print a dump as `siq` does: the text as it is (`print` adds the last line break).
+fn emit(text:Str)!io{
+if text.is_empty(){
+return
+}
+if text.ends_with("\n"){
+print(text.byte_slice(0,text.byte_len()-1))
+}else{
+print(text)
+}
+}
+// Whether a dump command names the library directory after the file (`types FILE STD`), the spelling the tests use.
+fn old_spelling()->Bool{
+let a=args()
+a.len()>2 and not a[2].starts_with("-")
+}
+// A file dump: as `siq` prints it in the spelling of `siq`, as it always was in the older one.
+fn show(text:Str)!io{
+if old_spelling(){
+print(text)
+}else{
+emit(text)
+}
+}
+fn dump_failed(message:Str)!io!unsafe!ffi{
+io.eprint(build.error_text(message))
+proc.quit(1)
+}
+if args().is_empty(){
+print(help())
+proc.quit(0)
 }
 let command=args()[0]
 if command=="check"{
@@ -48,6 +141,8 @@ runner.cli(args())
 }else if command=="test"{
 // test [FILE...] [--json] [--no-opt]
 tester.cli(args())
+}else if command=="fmt"{
+toolcli.fmt_cli(args())
 }else if command=="explain"{
 explain.cli(args())
 }else if command=="new"{
@@ -66,11 +161,70 @@ release.lock_cli(args())
 release.semver_cli(args())
 }else if command=="lsp"{
 lsp.cli(args())
+}else if command=="version"or command=="--version"or command=="-V"{
+print("siq {VERSION}")
+}else if command=="help"or command=="--help"or command=="-h"{
+print(help())
+}else if command=="stdsrc"{
+stdgen.cli(args())
 }else if command=="psir"{
 // psir PATH STDDIR [rc]: the lowered program of a file or package.
 match front.dump(args()[1],args()[2],args().contains("rc"),args().contains("comptime"),passes_of(0)){
 ok(out)=>print(out)
 err(message)=>print(build.error_text(message))
+}
+}else if not["lex","parse","resolve","types","typeck","effects","ownership","sir","code","fmtdump"].contains(command){
+io.eprint("error: unknown command `{command}`\n\n{help()}\n")
+proc.quit(2)
+}else if args().len()<2{
+io.eprint("error: no input file")
+proc.quit(2)
+}else if command=="sir"and not std_arg().is_empty()and args().len()>2 and not args()[2].starts_with("-"){
+// The older spelling: `sir FILE STD [rc] [comptime] [async] [opt|noopt|opt=LIST]`.
+match fs.read_text(args()[1]){
+ok(text)=>{
+if args().contains("async"){
+match lower.dump_async(text,args()[2],passes_of(opt.ALL)){
+ok(out)=>print(out)
+err(message)=>print(build.error_text(message))
+}
+}else{
+match lower.dump(text,args()[2],args().contains("rc"),args().contains("comptime"),passes_of(0)){
+ok(out)=>print(out)
+err(message)=>print(build.error_text(message))
+}
+}
+}
+err(_)=>print("cannot read the file")
+}
+}else if command=="sir"{
+// `sir FILE [--lowered [--rc]] [--async]`: after the whole pipeline (`comptime`, the optimizer, reference
+// counting, state machines), or as lowering leaves it, or which functions wait.
+let path=args()[1].replace("\\","/")
+if has("async"){
+match fs.read_text(path){
+ok(text)=>{
+match lower.dump_async(text,std_arg(),passes_of(opt.ALL)){
+ok(out)=>emit(out)
+err(message)=>dump_failed(message)
+}
+}
+err(_)=>{
+io.eprint("error: cannot read `{path}`")
+proc.quit(2)
+}
+}
+}else{
+let lowered=args().contains("--lowered")
+let out=if lowered{
+front.dump(path,std_arg(),args().contains("--rc"),false,0)
+}else{
+front.dump(path,std_arg(),true,true,passes_of(opt.ALL))
+}
+match out{
+ok(text)=>emit(text)
+err(message)=>dump_failed(message)
+}
 }
 }else{
 match fs.read_text(args()[1]){
@@ -79,59 +233,54 @@ if command=="lex"{
 print(lexer.dump(text))
 }else if command=="parse"{
 match parser.parse(text){
-ok(out)=>print(out)
+ok(out)=>show(out)
 err(message)=>print("error: {message}")
 }
 }else if command=="resolve"{
-match resolver.resolve_dump(text,args()[2]){
-ok(out)=>print(out)
+match resolver.resolve_dump(text,std_arg()){
+ok(out)=>show(out)
 err(message)=>print("error: {message}")
 }
 }else if command=="types"{
-match tyctx.dump(text,args()[2]){
-ok(out)=>print(out)
+match tyctx.dump(text,std_arg()){
+ok(out)=>show(out)
 err(message)=>print("error: {message}")
 }
 }else if command=="typeck"{
-match typeck.dump(text,args()[2]){
-ok(out)=>print(out)
+match typeck.dump(text,std_arg()){
+// The `S` lines (the items checked completely) are for the tests, which pass the library directory.
+ok(out)=>show(if old_spelling(){out}else{out.split("\n").filter(|l|not l.starts_with("S ")).join("\n")})
 err(message)=>print("error: {message}")
 }
 }else if command=="effects"{
-match effects.dump(text,args()[2]){
-ok(out)=>print(out)
+match effects.dump(text,std_arg()){
+ok(out)=>show(out)
 err(message)=>print("error: {message}")
 }
 }else if command=="ownership"{
-match ownership.dump(text,args()[2]){
-ok(out)=>print(out)
+match ownership.dump(text,std_arg()){
+ok(out)=>show(out)
 err(message)=>print("error: {message}")
-}
-}else if command=="sir"and args().contains("async"){
-match lower.dump_async(text,args()[2],passes_of(opt.ALL)){
-ok(out)=>print(out)
-err(message)=>print(build.error_text(message))
-}
-}else if command=="sir"{
-match lower.dump(text,args()[2],args().contains("rc"),args().contains("comptime"),passes_of(0)){
-ok(out)=>print(out)
-err(message)=>print(build.error_text(message))
 }
 }else if command=="code"{
 // Without the runtime there is no data area for the caches of `memo`.
-match codegen.dump(text,args()[2],args().contains("rt"),passes_of(if args().contains("rt"){opt.ALL}else{opt.ALL-opt.MEMO})){
-ok(out)=>print(out)
+// (The older spelling leaves `memo` out: the tests compare the code of every function.)
+let rt=has("rt")
+match codegen.dump(text,std_arg(),rt,passes_of(if rt or not old_spelling(){opt.ALL}else{opt.ALL-opt.MEMO})){
+ok(out)=>show(out)
 err(message)=>print("error: {message}")
 }
-}else if command=="fmt"{
+}else if command=="fmtdump"{
+// The formatted text, or `!` for a text the formatter refuses.
 match fmt.format(text){
 some(out)=>print(out)
 none=>print("!")
 }
-}else{
-print("unknown command")
 }
 }
-err(_)=>print("cannot read the file")
+err(_)=>{
+io.eprint("error: cannot read `{args()[1]}`")
+proc.quit(2)
+}
 }
 }

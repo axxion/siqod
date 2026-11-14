@@ -27,9 +27,15 @@ fn build() -> PathBuf {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../selfhost");
         let out = std::process::Command::new(env!("CARGO_BIN_EXE_siq")).current_dir(&dir).arg("build").output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        dir.join("target").join(if cfg!(windows) { "selfhost.exe" } else { "selfhost" })
+        dir.join("target").join(if cfg!(windows) { "siq.exe" } else { "siq" })
     })
     .clone()
+}
+
+/// What a command of the Siqod compiler printed, standard output then standard error: diagnostics, `wrote`
+/// lines and errors go to standard error as with `siq`, the output a command exists for (`--json`) to standard output.
+fn both(o: &std::process::Output) -> String {
+    format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))
 }
 
 struct Rng(u64);
@@ -260,7 +266,7 @@ fn the_formatter_in_siqod_formats_like_the_formatter_in_rust() {
         for (k, case) in cases.iter().enumerate() {
             let input = scratch.join("input.sq");
             std::fs::write(&input, case).unwrap();
-            let out = std::process::Command::new(&exe).arg("fmt").arg(&input).output().unwrap();
+            let out = std::process::Command::new(&exe).arg("fmtdump").arg(&input).output().unwrap();
             assert!(out.status.success(), "{} case {k}: the Siqod formatter crashed", path.display());
             let got = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
             match siqod::fmt::format(case) {
@@ -1203,7 +1209,7 @@ fn siqod_executable(exe: &Path, scratch: &Path, text: &str, std_dir: &Path, targ
     let _ = std::fs::remove_file(&pdb);
     std::fs::write(&input, text).unwrap();
     let out = std::process::Command::new(exe).arg("build").arg(&input).arg("--std").arg(std_dir).arg("-o").arg(&output).arg("--target").arg(target).args(debug.then_some("-g")).output().unwrap();
-    let stdout = String::from_utf8_lossy(&out.stdout).replace('\r', "");
+    let stdout = both(&out).replace('\r', "");
     // A built program may print warnings first; a rejected one ends with status 1 and diagnostics.
     let built = stdout.lines().any(|l| l.starts_with("wrote "));
     let known = |l: &str| l.starts_with("error") || l.starts_with("warning[") || l.starts_with("  --> ") || l.starts_with("   |") || l.starts_with("   = ") || l.starts_with("wrote ");
@@ -1357,7 +1363,7 @@ fn compile_selfhost(exe: &Path, target: &str, out: &Path) {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../selfhost");
     let std_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("std");
     let run = std::process::Command::new(exe).arg("build").arg(&dir).arg("--std").arg(&std_dir).arg("-o").arg(out).arg("--target").arg(target).output().unwrap();
-    let stdout = String::from_utf8_lossy(&run.stdout);
+    let stdout = both(&run);
     assert!(run.status.success() && stdout.lines().any(|l| l.starts_with("wrote ")), "the Siqod compiler failed on the selfhost package for {target}:\n{stdout}\n{}", String::from_utf8_lossy(&run.stderr));
     #[cfg(unix)]
     {
@@ -1406,6 +1412,35 @@ fn the_siqod_compiler_compiles_itself_and_the_result_compiles_itself_to_the_same
     let _ = std::fs::remove_dir_all(&scratch);
 }
 
+/// `bootstrap/bootstrap.sh` (`bootstrap.ps1` on Windows) with the Rust compiler as the seed: three stages, stage 2 =
+/// stage 3 (and stage 1, while both compilers are in lockstep), the result installed where `SIQ_INSTALL` says and
+/// the same bytes as the compiler the other tests build.
+#[test]
+fn the_bootstrap_script_builds_siq_from_the_seed() {
+    let stage1 = build();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let install = std::env::temp_dir().join(format!("siqod-install-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&install);
+    let mut cmd = if cfg!(windows) {
+        let mut c = std::process::Command::new("powershell");
+        c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]).arg(root.join("bootstrap/bootstrap.ps1"));
+        c
+    } else {
+        let mut c = std::process::Command::new("sh");
+        c.arg(root.join("bootstrap/bootstrap.sh"));
+        c
+    };
+    let out = cmd.env("SIQ_SEED", env!("CARGO_BIN_EXE_siq")).env("SIQ_INSTALL", &install).output().unwrap();
+    let text = both(&out).replace("\r\n", "\n");
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("not listed in bootstrap/seeds.sha256") || text.contains("not listed in bootstrap\\seeds.sha256"), "{text}");
+    assert!(text.contains("stage 1 = stage 2 = stage 3"), "{text}");
+    assert_eq!(text.lines().filter(|l| l.starts_with("stage ") && l.contains(": ")).count(), 3, "{text}");
+    let installed = install.join(if cfg!(windows) { "siq.exe" } else { "siq" });
+    assert!(std::fs::read(&installed).unwrap() == std::fs::read(&stage1).unwrap(), "the installed compiler is not the one built by `siq build`");
+    let _ = std::fs::remove_dir_all(&install);
+}
+
 /// Packages: the program of a package (modules found from `use pkg.x`, a dependency by path, import aliases, qualified
 /// names) lowers to the same SIR in Siqod as in Rust, and so does the `selfhost` package itself.
 #[test]
@@ -1451,12 +1486,12 @@ fn packages_in_siqod_lower_like_the_packages_in_rust() {
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         let ours = scratch.join(format!("siqod-{target}"));
         let out = std::process::Command::new(&exe).arg("build").arg(&app).arg("--std").arg(&std_dir).arg("--target").arg(target).arg("-o").arg(&ours).output().unwrap();
-        assert!(String::from_utf8_lossy(&out.stdout).lines().any(|l| l.starts_with("wrote ")), "{}", String::from_utf8_lossy(&out.stdout));
+        assert!(both(&out).lines().any(|l| l.starts_with("wrote ")), "{}", both(&out));
         assert!(std::fs::read(&reference).unwrap() == std::fs::read(&ours).unwrap(), "the {target} executables of the package differ");
     }
     // `selfhost build` finds the package from a file inside it and names the output after it.
     let out = std::process::Command::new(&exe).current_dir(&app).arg("build").arg("--std").arg(&std_dir).arg("--target").arg(if cfg!(windows) { "windows" } else { "linux" }).output().unwrap();
-    assert!(String::from_utf8_lossy(&out.stdout).lines().any(|l| l.starts_with("wrote ")), "{}", String::from_utf8_lossy(&out.stdout));
+    assert!(both(&out).lines().any(|l| l.starts_with("wrote ")), "{}", both(&out));
     assert!(app.join("target").join(if cfg!(windows) { "demo.exe" } else { "demo" }).exists());
     #[cfg(windows)]
     {
@@ -1539,7 +1574,7 @@ fn comptime_failures_in_siqod_are_reported_like_the_ones_in_rust() {
         assert_eq!(want, got, "{name}: the errors differ");
         // `build` prints the diagnostics as `siq build` does and ends with a failure status.
         let out = std::process::Command::new(&exe).arg("build").arg(&input).arg("--std").arg(root.join("compiler/std")).arg("-o").arg(scratch.join("out.bin")).output().unwrap();
-        let built = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+        let built = both(&out).replace("\r\n", "\n");
         assert!(!out.status.success(), "{name}: the build succeeded");
         let shown = input.display().to_string().replace('\\', "/");
         let file = siqod::source::SourceFile::new(shown, case.as_str());
@@ -1723,7 +1758,7 @@ fn siqod_report(exe: &Path, dir: &Path, name: &str, flag: &str) -> (String, bool
         cmd.arg(flag);
     }
     let out = cmd.output().unwrap();
-    let text = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+    let text = both(&out).replace("\r\n", "\n");
     (text, out.status.success())
 }
 
@@ -1928,7 +1963,7 @@ fn build_in_siqod_refuses_programs_with_errors_like_rust_and_prints_warnings() {
         let out_file = scratch.join("case.bin");
         let _ = std::fs::remove_file(&out_file);
         let out = std::process::Command::new(&exe).current_dir(&scratch).arg("build").arg("case.sq").arg("--std").arg(&std_dir).arg("-o").arg(&out_file).output().unwrap();
-        let got = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+        let got = both(&out).replace("\r\n", "\n");
         if built {
             continue;
         }
@@ -1943,7 +1978,7 @@ fn build_in_siqod_refuses_programs_with_errors_like_rust_and_prints_warnings() {
     std::fs::write(scratch.join("warn.sq"), text).unwrap();
     let out_file = scratch.join("warn.bin");
     let out = std::process::Command::new(&exe).current_dir(&scratch).arg("build").arg("warn.sq").arg("--std").arg(&std_dir).arg("-o").arg(&out_file).output().unwrap();
-    let got = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+    let got = both(&out).replace("\r\n", "\n");
     assert!(out.status.success() && out_file.exists(), "{got}");
     let (human, _, _, failed) = rust_report("warn.sq", text);
     assert!(!failed);
@@ -1996,7 +2031,7 @@ fn package_diagnostics_in_siqod_match_rust() {
         let real = format!("{}/", std::fs::canonicalize(&dir).unwrap().display().to_string().replace('\\', "/"));
         let want = String::from_utf8_lossy(&want.stderr).replace("\r\n", "\n").replace('\\', "/").replace(&real, "").replace(&prefix, "");
         let got = std::process::Command::new(&exe).current_dir(&dir).arg("check").arg("--std").arg(&std_dir).output().unwrap();
-        let got = String::from_utf8_lossy(&got.stdout).replace("\r\n", "\n");
+        let got = both(&got).replace("\r\n", "\n");
         assert!(want.trim_end() == got.trim_end(), "{label}: the package reports differ\n{}", first_difference(&want, &got));
         assert!(want.contains("error["), "{label}: no error");
         compared += 1;

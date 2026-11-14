@@ -59,18 +59,25 @@ See [docs/roadmap.md](docs/roadmap.md) and [docs/tasks.md](docs/tasks.md).
 
 ## Building
 
-Requires a recent stable Rust toolchain. The compiler has no dependencies.
+The compiler of record is written in Siqod (`selfhost/`) and builds itself. From a fresh clone it is bootstrapped from the Rust compiler in `compiler/` (a recent stable Rust toolchain; no other dependencies):
 
 ```
-cd compiler
-cargo build --release
-./target/release/siq build ../examples/hello.sq                  # native executable for this host
-./target/release/siq build ../examples/hello.sq --target linux   # 663-byte static ELF
-./target/release/siq build ../examples/hello.sq --target macos   # signed Mach-O for Apple Silicon
-./target/release/siq run ../examples/hello.sq
-./target/release/siq test ../examples/shapes.sq
-./target/release/siq check --json ../examples/errors.sq
+bootstrap/bootstrap.sh                       # Linux (x86-64) and macOS (Apple Silicon): installs bin/siq
+powershell -File bootstrap\bootstrap.ps1     # Windows (x86-64): installs bin\siq.exe
 ```
+
+The script builds the Rust compiler with cargo, lets it compile the Siqod compiler (stage 1), which compiles itself (stage 2) and again (stage 3); stage 2 and stage 3 must be the same bytes, and their SHA-256 is printed. `SIQ_SEED=path` uses an existing Siqod compiler as the seed instead of cargo (checked against `bootstrap/seeds.sha256`). Then:
+
+```
+bin/siq build examples/hello.sq                  # native executable for this host
+bin/siq build examples/hello.sq --target linux   # 663-byte static ELF
+bin/siq build examples/hello.sq --target macos   # signed Mach-O for Apple Silicon
+bin/siq run examples/hello.sq
+bin/siq test examples/shapes.sq
+bin/siq check --json examples/errors.sq
+```
+
+The test suite (`cd compiler && cargo test --release`) builds the Siqod compiler with the Rust one and compares the two on every command, program and executable.
 
 ## Documentation
 

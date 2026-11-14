@@ -34,37 +34,43 @@ on every source file of the repository, and on broken copies of them, the two mu
 | `src/tools.sq`, `src/toolcli.sq`, `src/explain.sq`, `src/codes.sq`, `src/scaffold.sq` | Done: `fix`, `ctx`, `api`, `query`, `explain`, `new`. |
 | `src/lsp.sq` | Done: `selfhost lsp`, the language server (the editor queries are in `tools.sq`). |
 | `src/manifest.sq`, `src/lockfile.sq`, `src/sha256.sq`, `src/release.sq` | Done: the manifest reader, dependency resolution, `siq.lock` (SHA-256), `lock`, `semver`; dependency capabilities (`E0214`) and import cycles (`E0213`) are reported by `package.sq`. |
+| `src/main.sq`, `src/toolcli.sq`, `src/stdgen.sq`, `src/stdsrc.sq` | Done: the command line of `siq` (R.2a): every command and option of `compiler/src/main.rs`, with the standard library inside the executable. |
 
-## Using it as a compiler
+## It is `siq`
 
-`selfhost build [PATH] [-o OUT] [--target windows|linux|macos] [--std DIR] [--check-leaks] [-g]` compiles the file or package at PATH (a directory with a `siq.toml`, or a file under a package's `src`; the working directory when absent). The output defaults to `target/NAME` for a package, or the file name with `.exe`/no extension. `--std` is the directory of the standard library sources (`compiler/std`; found automatically from the repository root or `selfhost/`). The target defaults to the host (macOS when `/usr/lib/dyld` exists). A program with errors is refused like `siq build` refuses it: the diagnostics are printed (sorted by position, as `siq check` prints them, but on standard output) and the status is 1, nothing is written. Warnings are printed and the program is built. `comptime` expressions are evaluated like the Rust compiler does, and a failing one is reported as `error[E0444]: ...` with its source line. Files written for Linux and macOS have no execute bit (SH.9d). A file is removed before it is written: macOS kills a process whose executable was rewritten in place.
+The package is named `siq` and builds `target/siq` (`target/siq.exe` on Windows): the command `siq` with every command of `compiler/src/main.rs`, printing the same text on the same streams (diagnostics, traps, `wrote` lines and errors on standard error, what a command is for on standard output) with the same exit statuses. `bootstrap/bootstrap.sh` and `bootstrap/bootstrap.ps1` build it from scratch and install it as `bin/siq` (see the README at the top).
 
-`selfhost check [PATH...] [--json|--brief] [--std DIR]` prints what `siq check` prints (`ok` when there is nothing to report; status 1 on errors) for each file or package, with the file name and line of each package module. `compiler/tests/selfhost.rs` compares the output byte for byte on about 95 broken programs in `compiler/tests/diag` (every code the checker reports for a single file or package, human, JSON and one-line forms) and on mutated copies of the examples and benchmarks. Not yet: the capability checks of dependencies (`E0214`), import cycles (`E0213`) and `siq.lock` (SH.9c).
-
-## Commands
-
-| Command | Does what `siq` does |
+| Command | Does |
 |---|---|
-| `selfhost run [FILE\|DIR] [--no-opt\|--opt=LIST] [-- ARGS]` | runs `main` on the interpreter (status 101 on a trap) |
-| `selfhost test [FILE...] [--json]` | runs the tests and properties |
-| `selfhost check [PATH...] [--json\|--brief]`, `selfhost build [PATH] [-o OUT] [--target T]` | diagnostics, executables |
-| `selfhost fix [--all] [--dry-run] [FILE...]` | applies the machine-applicable fixes |
-| `selfhost ctx FILE SYMBOL`, `selfhost api FILE\|std.MODULE`, `selfhost query type FILE:LINE:COL`, `selfhost query callers FILE FN` | signatures, public API, types and uses |
-| `selfhost explain [CODE]`, `selfhost new NAME` | diagnostic codes, a new package |
-| `selfhost lock [--release]`, `selfhost semver` | `siq.lock` and the public API check |
-| `selfhost lsp` | the language server on standard input and output |
+| `siq run [FILE\|DIR] [--no-opt\|--opt=LIST] [-- ARGS]` | runs `main` on the interpreter (status 101 on a trap) |
+| `siq test [FILE...\|std.MODULE...] [--json]` | runs the tests and properties |
+| `siq check [PATH...] [--json\|--brief]` | diagnostics (`ok`, or status 1 on errors) |
+| `siq build [PATH] [-o OUT] [--target windows\|linux\|macos\|freestanding\|wasm] [--check-leaks] [-g]` | executables (with the execute bit on Linux and macOS hosts) |
+| `siq fmt [--check] [FILE...]`, `siq fix [--all] [--dry-run] [FILE...]` | formats in place, applies the machine-applicable fixes |
+| `siq ctx FILE SYMBOL`, `siq api FILE\|std.MODULE`, `siq query type FILE:LINE:COL`, `siq query callers FILE FN` | signatures, public API, types and uses |
+| `siq explain [CODE]`, `siq new NAME`, `siq version`, `siq help` | diagnostic codes, a new package, the version, the usage |
+| `siq lock [--release]`, `siq semver` | `siq.lock` and the public API check |
+| `siq lsp` | the language server on standard input and output |
+| `siq lex\|parse\|resolve\|types\|typeck\|effects\|ownership FILE`, `siq sir FILE [--lowered [--rc]] [--async]`, `siq code FILE [--rt]` | the developer dumps of the Rust compiler, the same text |
 
-They print on standard output what `siq` prints on standard error (diagnostics, traps, errors). Every command takes `--std DIR` (found automatically from the repository root or `selfhost/`). `compiler/tests/selfhost_cli.rs` runs both binaries on the same inputs and compares output, status and written files.
+Without a file, the commands work on the package around the working directory. The standard library is inside the executable (`src/stdsrc.sq`, generated from `compiler/std` by `siq stdsrc compiler/std src/stdsrc.sq`; `compiler/tests/selfhost_cli.rs` fails while it is not current); every command takes `--std DIR` to use a library directory instead. `build` refuses a program with errors as the Rust compiler does (diagnostics sorted by position, status 1, nothing written), prints the warnings of one it builds, and removes a file before writing it (macOS kills a process whose executable was rewritten in place). `comptime` expressions are evaluated as in the Rust compiler; a failing one is `error[E0444]` with its line. Left: a package found from the working directory is named by a path relative to it (`src/main.sq`), where the Rust compiler shows the absolute path (SH.9b2); the Rust compiler adds the system's words to `cannot read` errors.
+
+`compiler/tests/selfhost_cli.rs` runs both compilers on the same inputs and compares both streams, the status and the files written; `compiler/tests/selfhost.rs` compares every part with the Rust one on every source file of the repository and on broken copies, and the executables of the test programs byte for byte. The older spellings the tests use name the library directory after the file: `siq sir FILE STD [rc] [comptime] [async] [opt|noopt|opt=LIST]`, `siq code FILE STD [rt]`, `siq types FILE STD` (with the `S` lines of the items checked completely in `typeck`), `siq psir PATH STD [rc]` for packages, `siq fmtdump FILE` (the formatted text, or `!`).
 
 ## Bootstrap
 
 ```
-cd compiler && cargo build                      # the Rust compiler
-cd ../selfhost && ../compiler/target/debug/siq build        # stage 1: target/selfhost.exe, built by Rust
-target/selfhost.exe build . --std ../compiler/std -o stage2.exe        # stage 2, built by stage 1
-stage2.exe build . --std ../compiler/std -o stage3.exe                 # stage 3, built by stage 2
+bootstrap/bootstrap.sh                 # Linux, macOS: seed -> stage 1 -> stage 2 -> stage 3, installed as bin/siq
+powershell -File bootstrap\bootstrap.ps1   # Windows: the same, bin\siq.exe
 ```
 
-Stage 1, 2 and 3 are the same bytes (about 7 seconds per pass); `--target linux` and `--target macos` give the Linux and macOS executables, equal to `siq build --target linux` and `--target macos`. On an Apple Silicon Mac (M1) the macOS build of the compiler compiles itself in 7 seconds, stage 1 = stage 2 = stage 3. `compiler/tests/selfhost.rs` checks this, and that the executable of every test program is the Rust compiler's, byte for byte.
+The seed is the Rust compiler in `compiler/` (built with cargo), or an executable named by `SIQ_SEED` (checked against `bootstrap/seeds.sha256`). Stage 2 must equal stage 3 byte for byte; while the two compilers are in lockstep stage 1 equals them too (about 7 seconds per pass on a desktop x86-64 machine and on an M1). By hand:
 
-`selfhost sir FILE STD [rc] [comptime]` prints the lowered program (with reference counting, after `comptime` evaluation; with both, functions that wait are state machines), `selfhost sir FILE STD async` which functions suspend, `selfhost code FILE STD [rt]` its machine code. Run the other commands from this directory: `siq run -- lex FILE` or `siq run -- parse FILE`. `compiler/tests/selfhost.rs` compares both parts with the Rust ones on every source file of the repository and on broken copies.
+```
+cd compiler && cargo build --release
+cd ../selfhost && ../compiler/target/release/siq build      # stage 1: target/siq(.exe), built by Rust
+target/siq build . -o stage2                                 # stage 2, built by stage 1
+./stage2 build . -o stage3                                   # stage 3, built by stage 2
+```
+
+`--target linux`, `--target macos` and `--target windows` give the executables for the other systems from any host, equal to the Rust compiler's. `compiler/tests/selfhost.rs` checks the chain for every target and runs the bootstrap script.

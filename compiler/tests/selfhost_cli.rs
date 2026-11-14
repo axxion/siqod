@@ -1,7 +1,7 @@
 //! The command line of the compiler written in Siqod (`selfhost/`) against the Rust one: the same programs,
 //! files and options go to `siq` and to `selfhost`, and what they print, their exit status and the files they
-//! write must agree. Diagnostics and traps are printed by `selfhost` on standard output where `siq` uses
-//! standard error; the helpers below put the Rust streams back in the order the commands print them.
+//! write must agree. Both print diagnostics, traps and errors on standard error and what a command is for on
+//! standard output; where a test compares both streams at once, `rust_in_order` merges them the same way for both.
 
 #![cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
 
@@ -23,7 +23,7 @@ fn build() -> PathBuf {
         let dir = manifest().join("../selfhost");
         let out = Command::new(env!("CARGO_BIN_EXE_siq")).current_dir(&dir).arg("build").output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        dir.join("target").join(if cfg!(windows) { "selfhost.exe" } else { "selfhost" })
+        dir.join("target").join(if cfg!(windows) { "siq.exe" } else { "siq" })
     })
     .clone()
 }
@@ -67,8 +67,8 @@ fn lines(s: &str) -> String {
     s.lines().map(|l| l.trim_end()).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n")
 }
 
-/// The output of `siq run` or `siq test` as `selfhost` prints it: the diagnostics `siq` writes to standard error
-/// first, then standard output, then the trap (`error: ...` and the functions it passed through).
+/// Both streams of a `run` or `test` in one text: the diagnostics on standard error first, then standard output,
+/// then the trap (`error: ...` and the functions it passed through).
 fn rust_in_order(o: &Out) -> String {
     let mut head = String::new();
     let mut tail = String::new();
@@ -129,7 +129,9 @@ fn same_run(dir: &Path, file: &Path, extra: &[&str], program_args: &[&str]) {
     let want = rust(dir, &args);
     let got = siqod(dir, &args);
     let label = format!("run {name} {}", extra.join(" "));
-    assert_same(&label, &rust_in_order(&want), &got.stdout);
+    assert_same(&label, &rust_in_order(&want), &rust_in_order(&got));
+    assert_same(&format!("{label} (standard output)"), &want.stdout, &got.stdout);
+    assert_same(&format!("{label} (standard error)"), &want.stderr, &got.stderr);
     assert_eq!(want.status, got.status, "{label}: the exit status differs\n{}", got.stdout);
     let _ = std::fs::remove_file(dir.join(&name));
 }
@@ -191,7 +193,7 @@ fn run_in_siqod_runs_a_package_directory_like_run_in_rust() {
     for (cwd, args) in [(pkg.clone(), vec!["run"]), (pkg.join("src"), vec!["run"]), (dir.clone(), vec!["run", "hello/src/main.sq"])] {
         let want = rust(&cwd, &args);
         let got = siqod(&cwd, &args);
-        assert_same(&format!("{cwd:?} {args:?}"), &rust_in_order(&want), &got.stdout);
+        assert_same(&format!("{cwd:?} {args:?}"), &rust_in_order(&want), &rust_in_order(&got));
         assert_eq!(want.status, got.status);
         assert_eq!(want.status, 0, "{}", want.stderr);
     }
@@ -200,7 +202,7 @@ fn run_in_siqod_runs_a_package_directory_like_run_in_rust() {
     // No input at all.
     let want = rust(&dir, &["run"]);
     let got = siqod(&dir, &["run"]);
-    assert_same("no input", &rust_in_order(&want), &got.stdout);
+    assert_same("no input", &rust_in_order(&want), &rust_in_order(&got));
     assert_eq!(want.status, got.status);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -240,8 +242,10 @@ fn same_test(dir: &Path, file: &Path, extra: &[&str]) {
     let want = rust(dir, &args);
     let got = siqod(dir, &args);
     let label = format!("test {name} {}", extra.join(" "));
-    let (w, g) = (without_times(&rust_in_order(&want)), without_times(&got.stdout));
+    let (w, g) = (without_times(&rust_in_order(&want)), without_times(&rust_in_order(&got)));
     assert_same(&label, &w, &g);
+    assert_same(&format!("{label} (standard output)"), &without_times(&want.stdout), &without_times(&got.stdout));
+    assert_same(&format!("{label} (standard error)"), &want.stderr, &got.stderr);
     assert_eq!(want.status, got.status, "{label}: the exit status differs\n{}", got.stdout);
     let _ = std::fs::remove_file(dir.join(&name));
 }
@@ -254,7 +258,7 @@ fn tests_of_library_modules_run_like_in_rust() {
     let dir = scratch("test-std");
     let args = ["test", "std.net", "std.regex"];
     let (want, got) = (rust(&dir, &args), siqod(&dir, &args));
-    let (w, g) = (without_times(&rust_in_order(&want)), without_times(&got.stdout));
+    let (w, g) = (without_times(&rust_in_order(&want)), without_times(&rust_in_order(&got)));
     assert_same("test std.net std.regex", &w, &g);
     assert!(want.status == 0 && got.status == 0 && w.contains("std.net \"a DNS query") && w.contains("6 passed, 0 failed"), "{w}");
     std::fs::write(dir.join("u.sq"), "use std.net\nuse std.regex\ntest \"mine\" {\n    assert net.resolve(\"1.2.3.4\").is_ok()\n}\n").unwrap();
@@ -283,7 +287,7 @@ fn test_in_siqod_prints_what_test_in_rust_prints() {
     std::fs::copy(&b, dir.join("props_pass.sq")).unwrap();
     let args = ["test", "basic.sq", "props_pass.sq"];
     let (want, got) = (rust(&dir, &args), siqod(&dir, &args));
-    assert_same("test two files", &without_times(&rust_in_order(&want)), &without_times(&got.stdout));
+    assert_same("test two files", &without_times(&rust_in_order(&want)), &without_times(&rust_in_order(&got)));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -298,7 +302,7 @@ fn test_in_siqod_runs_the_tests_of_a_package_like_test_in_rust() {
     let root = std::fs::canonicalize(&pkg).unwrap().to_string_lossy().replace('\\', "/");
     let root = root.trim_start_matches("//?/").to_string();
     let w = rust_in_order(&want).replace(&format!("{root}/"), "");
-    assert_same("test selfhost", &without_times(&w), &without_times(&got.stdout));
+    assert_same("test selfhost", &without_times(&w), &without_times(&rust_in_order(&got)));
     assert_eq!(want.status, got.status);
     assert!(got.stdout.contains(" passed, 0 failed"), "{}", got.stdout);
 }
@@ -333,7 +337,7 @@ fn explain_in_siqod_prints_what_explain_in_rust_prints() {
     assert_eq!(all.stdout, siqod(&dir, &["explain"]).stdout);
     for code in all.stdout.lines().map(|l| l.split(' ').next().unwrap().to_string()).chain(["e0430".to_string(), "E9999".to_string(), "nonsense".to_string(), "".to_string()]) {
         let (want, got) = (rust(&dir, &["explain", &code]), siqod(&dir, &["explain", &code]));
-        assert_eq!(want.stdout.clone() + &want.stderr, got.stdout, "explain {code}");
+        assert_eq!(want.stdout.clone() + &want.stderr, got.stdout.clone() + &got.stderr, "explain {code}");
         assert_eq!(want.status, got.status, "explain {code}");
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -350,7 +354,7 @@ fn new_in_siqod_creates_what_new_in_rust_creates() {
     for name in names {
         let want = rust(&a, &["new", name]);
         let got = siqod(&b, &["new", name]);
-        assert_same(&format!("new {name:?}"), &(want.stdout.clone() + &want.stderr), &got.stdout);
+        assert_same(&format!("new {name:?}"), &(want.stdout.clone() + &want.stderr), &(got.stdout.clone() + &got.stderr));
         assert_eq!(want.status, got.status, "new {name:?}");
         assert_eq!(tree(&a), tree(&b), "new {name:?}: the files differ");
     }
@@ -358,7 +362,7 @@ fn new_in_siqod_creates_what_new_in_rust_creates() {
     for args in [vec!["new", "hello"], vec!["new"], vec!["new", "a", "b"]] {
         let want = rust(&a, &args);
         let got = siqod(&b, &args);
-        assert_same(&format!("{args:?}"), &(want.stdout.clone() + &want.stderr), &got.stdout);
+        assert_same(&format!("{args:?}"), &(want.stdout.clone() + &want.stderr), &(got.stdout.clone() + &got.stderr));
         assert_eq!(want.status, got.status, "{args:?}");
     }
     assert!(tree(&a).iter().any(|(p, _)| p == "hello/src/main.sq"));
@@ -371,7 +375,8 @@ fn same_command(dir: &Path, args: &[&str]) -> Out {
     let want = rust(dir, args);
     let got = siqod(dir, args);
     let label = args.join(" ");
-    assert_same(&label, &(want.stdout.clone() + &want.stderr), &got.stdout);
+    assert_same(&label, &(want.stdout.clone() + &want.stderr), &(got.stdout.clone() + &got.stderr));
+    assert_same(&format!("{label} (standard error)"), &want.stderr, &got.stderr);
     assert_eq!(want.status, got.status, "{label}: the exit status differs\n{}", got.stdout);
     want
 }
@@ -410,7 +415,7 @@ fn fix_in_siqod_repairs_what_fix_in_rust_repairs() {
             if !printed.is_empty() && !printed.ends_with('\n') {
                 printed.push('\n');
             }
-            assert_same(&label, &(printed + &want.stderr), &got.stdout);
+            assert_same(&label, &(printed + &want.stderr), &(got.stdout.clone() + &got.stderr));
             assert_eq!(want.status, got.status, "{label}");
             let (ta, tb) = (std::fs::read_to_string(a.join("case.sq")).unwrap(), std::fs::read_to_string(b.join("case.sq")).unwrap());
             assert_eq!(ta, tb, "{label}: the files differ");
@@ -541,7 +546,7 @@ fn same_in_packages(label: &str, commands: &[&[&str]], setup: impl Fn(&Path)) {
         let got = siqod(&b, cmd);
         let l = format!("{label}: {}", cmd.join(" "));
         let w = relative(&want, &a_root);
-        assert_same(&l, &w, &got.stdout.replace('\\', "/"));
+        assert_same(&l, &w, &(got.stdout.clone() + &got.stderr).replace('\\', "/"));
         assert_eq!(want.status, got.status, "{l}\n{w}\n{}", got.stdout);
         for f in ["app/siq.lock", "greet/siq.lock"] {
             assert_eq!(std::fs::read_to_string(a_root.join(f)).ok(), std::fs::read_to_string(b_root.join(f)).ok(), "{l}: {f} differs");
@@ -575,11 +580,11 @@ fn locks_and_versions_in_siqod_work_like_the_ones_in_rust() {
         }
         let want = rust(&a_root.join("app"), &["semver"]);
         let got = siqod(&b_root.join("app"), &["semver"]);
-        assert_same(label, &(want.stdout.clone() + &want.stderr), &got.stdout);
+        assert_same(label, &(want.stdout.clone() + &want.stderr), &(got.stdout.clone() + &got.stderr));
         assert_eq!(want.status, got.status, "{label}");
         // `lock --release` writes the lock the Rust one does.
         let (ra, rb) = (rust(&a_root.join("app"), &["lock", "--release"]), siqod(&b_root.join("app"), &["lock", "--release"]));
-        assert_same(label, &(ra.stdout + &ra.stderr), &rb.stdout);
+        assert_same(label, &(ra.stdout + &ra.stderr), &(rb.stdout + &rb.stderr));
         assert_eq!(std::fs::read_to_string(a_root.join("app/siq.lock")).unwrap(), std::fs::read_to_string(b_root.join("app/siq.lock")).unwrap(), "{label}");
         let _ = std::fs::remove_dir_all(&a_root);
         let _ = std::fs::remove_dir_all(&b_root);
@@ -897,8 +902,166 @@ fn errors_in_a_library_module_are_reported() {
     for (broken, what) in [(csv.replacen("pub fn ", "pub fn (", 1), "csv.sq:4:".to_string()), (csv.replacen("Res[List[List[Str]],Str]", "Res[List[List[Nope]],Str]", 1), "csv.sq:4:".to_string()), (exclusive, format!("csv.sq:{line}:"))] {
         std::fs::write(lib.join("csv.sq"), broken).unwrap();
         let o = Command::new(&exe).current_dir(&dir).args(["check", "p.sq", "--std"]).arg(&lib).output().unwrap();
-        let out = text(&o.stdout);
+        let out = text(&o.stdout) + &text(&o.stderr);
         assert_ne!(o.status.code(), Some(0), "{out}");
         assert!(out.contains("error[E0217]: the standard library does not compile: ") && out.contains(&what), "{out}");
     }
+}
+
+/// `fmt` in place and with `--check`, on formatted, unformatted and broken files: what both print, their status
+/// and the files they leave agree.
+#[test]
+fn fmt_in_siqod_formats_like_fmt_in_rust() {
+    build();
+    let dir = scratch("fmt");
+    let (a, b) = (dir.join("rust"), dir.join("siqod"));
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    let files = programs_in(&["../examples", "tests/diag", "tests/cli/tools", "tests/heap"]);
+    let mut changed = 0;
+    for f in &files {
+        let text = std::fs::read_to_string(f).unwrap();
+        // The same text with its layout spoiled: indentation and the blanks after commas gone.
+        let spoiled = text.lines().map(|l| l.trim_start().replace(", ", ",")).collect::<Vec<_>>().join("\n") + "\n";
+        for (variant, body) in [("as is", &text), ("spoiled", &spoiled)] {
+            for flags in [vec!["--check"], vec![]] {
+                std::fs::write(a.join("case.sq"), body).unwrap();
+                std::fs::write(b.join("case.sq"), body).unwrap();
+                let mut args = vec!["fmt"];
+                args.extend(flags.iter());
+                args.push("case.sq");
+                let (want, got) = (rust(&a, &args), siqod(&b, &args));
+                let label = format!("{} ({variant}) {}", f.file_name().unwrap().to_string_lossy(), args.join(" "));
+                assert_same(&format!("{label} (standard output)"), &want.stdout, &got.stdout);
+                assert_same(&format!("{label} (standard error)"), &want.stderr, &got.stderr);
+                assert_eq!(want.status, got.status, "{label}");
+                let (ta, tb) = (std::fs::read_to_string(a.join("case.sq")).unwrap(), std::fs::read_to_string(b.join("case.sq")).unwrap());
+                assert_eq!(ta, tb, "{label}: the files differ");
+                if ta != *body {
+                    changed += 1;
+                }
+            }
+        }
+    }
+    assert!(changed >= 20, "{changed} files formatted");
+    // Several files, and one that does not exist.
+    for args in [vec!["fmt", "x.sq", "y.sq"], vec!["fmt", "--check", "x.sq", "y.sq"], vec!["fmt", "x.sq", "missing.sq"]] {
+        for d in [&a, &b] {
+            std::fs::write(d.join("x.sq"), "fn main(){\nprint(1)\n}\n").unwrap();
+            std::fs::write(d.join("y.sq"), "fn main() {\n    print(2)\n}\n").unwrap();
+        }
+        same_command_files(&a, &b, &args, &["x.sq", "y.sq"]);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `args` in `a` (Rust) and `b` (Siqod): the same output on each stream, the same status, the same `files`.
+fn same_command_files(a: &Path, b: &Path, args: &[&str], files: &[&str]) {
+    let (want, got) = (rust(a, args), siqod(b, args));
+    let label = args.join(" ");
+    assert_same(&format!("{label} (standard output)"), &want.stdout, &got.stdout);
+    assert_same(&format!("{label} (standard error)"), &without_system_words(&want.stderr), &got.stderr);
+    assert_eq!(want.status, got.status, "{label}");
+    for f in files {
+        assert_eq!(std::fs::read_to_string(a.join(f)).ok(), std::fs::read_to_string(b.join(f)).ok(), "{label}: {f} differs");
+    }
+}
+
+/// `error: cannot read `x`: <what the system says>` as the Siqod compiler prints it, without the system's words.
+fn without_system_words(s: &str) -> String {
+    s.lines().map(|l| if l.starts_with("error: cannot read `") { l.split("`:").next().unwrap().to_string() + "`" } else { l.to_string() }).collect::<Vec<_>>().join("\n")
+}
+
+/// `version`, `help`, no command at all, a command that does not exist, and missing or wrong arguments.
+#[test]
+fn the_command_line_of_siqod_answers_like_the_one_of_rust() {
+    build();
+    let dir = scratch("usage");
+    std::fs::write(dir.join("x.sq"), "print(1)\n").unwrap();
+    for args in [vec![], vec!["version"], vec!["--version"], vec!["-V"], vec!["help"], vec!["--help"], vec!["-h"], vec!["bogus"], vec!["sir"], vec!["lex"], vec!["run", "--opt=nonsense", "x.sq"]] {
+        let (want, got) = (rust(&dir, &args), siqod(&dir, &args));
+        let label = format!("{args:?}");
+        assert_eq!(want.stdout, got.stdout, "{label} (standard output)");
+        assert_eq!(want.stderr, got.stderr, "{label} (standard error)");
+        assert_eq!(want.status, got.status, "{label}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The developer dumps in the spelling of `siq` (`siq sir FILE --lowered`, without a library directory): the same
+/// text as the Rust ones, on programs of the repository.
+#[test]
+fn dumps_in_siqod_print_what_the_dumps_in_rust_print() {
+    let exe = build();
+    let mut files = programs_in(&["../examples", "tests/heap"]);
+    files.extend(programs_in(&["tests/lib"]).into_iter().filter(|f| f.file_name().unwrap().to_string_lossy().starts_with("task")).take(4));
+    let commands: &[&[&str]] = &[&["sir"], &["sir", "--lowered"], &["sir", "--lowered", "--rc"], &["sir", "--async"], &["sir", "--no-opt"], &["code"], &["code", "--rt"], &["lex"], &["resolve"], &["types"], &["typeck"], &["effects"], &["ownership"]];
+    let mut compared = 0;
+    for f in &files {
+        let path = f.to_string_lossy().replace('\\', "/");
+        for c in commands {
+            let mut args = vec![c[0], path.as_str()];
+            args.extend_from_slice(&c[1..]);
+            let want = rust(&manifest(), &args);
+            if want.status != 0 {
+                continue;
+            }
+            let got = finish({
+                let mut cmd = Command::new(&exe);
+                cmd.current_dir(manifest()).args(&args);
+                cmd
+            });
+            let label = args.join(" ");
+            assert!(want.stdout == got.stdout, "{label}: the dumps differ\n{}", first_difference(&want.stdout, &got.stdout));
+            assert_eq!(want.status, got.status, "{label}");
+            compared += 1;
+        }
+    }
+    assert!(compared >= 300, "{compared} dumps compared");
+}
+
+/// The library inside the Siqod compiler (`selfhost/src/stdsrc.sq`) is `compiler/std` as it is now: run
+/// `selfhost stdsrc compiler/std selfhost/src/stdsrc.sq` after changing the library. Without `--std` the compiler
+/// uses it.
+#[test]
+fn the_library_inside_the_siqod_compiler_is_current() {
+    let exe = build();
+    let dir = scratch("stdsrc");
+    let out = dir.join("stdsrc.sq");
+    let o = Command::new(&exe).arg("stdsrc").arg(std_dir()).arg(&out).output().unwrap();
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    let want = std::fs::read_to_string(&out).unwrap();
+    let have = std::fs::read_to_string(manifest().join("../selfhost/src/stdsrc.sq")).unwrap().replace("\r\n", "\n");
+    assert!(want == have, "selfhost/src/stdsrc.sq is not the library in compiler/std; run `selfhost stdsrc compiler/std selfhost/src/stdsrc.sq`");
+    // No `--std`: the library comes from inside the compiler, in any directory.
+    std::fs::write(dir.join("m.sq"), "use std.math\nuse std.json\nprint(math.sqrt(16.0))\nprint(json.parse(\"[1, 2]\").is_ok())\ntest \"t\" {\n    assert math.sqrt(4.0) == 2.0\n}\n").unwrap();
+    for args in [&["run", "m.sq"][..], &["check", "m.sq"], &["test", "m.sq"], &["api", "std.csv"]] {
+        let want = rust(&dir, args);
+        let got = finish({
+            let mut cmd = Command::new(&exe);
+            cmd.current_dir(&dir).args(args);
+            cmd
+        });
+        assert_same(&format!("{args:?} (standard output)"), &without_times(&want.stdout), &without_times(&got.stdout));
+        assert_same(&format!("{args:?} (standard error)"), &want.stderr, &got.stderr);
+        assert_eq!(want.status, got.status, "{args:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// On Linux and macOS, `build` writes executables that can be run (SH.9d).
+#[cfg(unix)]
+#[test]
+fn executables_built_by_siqod_can_be_run() {
+    use std::os::unix::fs::PermissionsExt;
+    let exe = build();
+    let dir = scratch("exec-bit");
+    std::fs::write(dir.join("hi.sq"), "print(\"hi\")\n").unwrap();
+    let o = Command::new(&exe).current_dir(&dir).args(["build", "hi.sq", "-o", "it's here"]).output().unwrap();
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    let file = dir.join("it's here");
+    assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o755);
+    let run = Command::new(&file).output().unwrap();
+    assert_eq!(text(&run.stdout), "hi\n");
+    let _ = std::fs::remove_dir_all(&dir);
 }
