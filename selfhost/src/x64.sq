@@ -76,6 +76,48 @@ pub const SSE_DIV=94
 pub const SSE_SQRT=81
 pub const SSE_MIN=93
 pub const SSE_MAX=95
+// The lanes of a packed operation: 8-, 32- and 64-bit integers, singles, doubles.
+@derive(Eq)
+pub enum Pk{
+PkB
+PkD
+PkQ
+PkPs
+PkPd
+}
+pub fn pk_bits(p:Pk)->Int{
+match p{
+PkB=>8
+PkD=>32
+PkPs=>32
+PkQ=>64
+PkPd=>64
+}
+}
+pub fn pk_float(p:Pk)->Bool{
+p==Pk.PkPs or p==Pk.PkPd
+}
+// Packed operations, `dst = dst op src` lane by lane: unsigned saturating `+` and `-` (bytes); `*`, `/`,
+// minimum and maximum of floats (`dst` where it is less or greater than `src`, else `src`); `!dst & src`;
+// lanes of all ones where equal or where `dst > src` (signed; bytes and words); unsigned maximum (bytes).
+@derive(Eq)
+pub enum Vop{
+VAdd
+VSub
+VAddSat
+VSubSat
+VMul
+VDiv
+VMin
+VMax
+VAnd
+VOr
+VXor
+VAndNot
+VEq
+VGt
+VMaxU
+}
 // Relocation symbols at or above this value address the writable data section
 // (`symbol - DATA_SYM` is the byte offset); lower values are imports.
 pub const DATA_SYM=2147483648
@@ -1038,6 +1080,197 @@ return
 }
 self.emit(102,false,false,[15,87],dst,Rm.RReg(src),false,0)
 }
+// ------------------------------------------------------------ packed (SIMD)
+// Copy all 128 bits.
+pub fn movaps_rr(mut self,dst:Int,src:Int){
+if self.arm{
+let s=a64.fpr(src)
+self.word(a64.simd3(1319115776,a64.fpr(dst),s,s))
+return
+}
+self.emit(-1,false,false,[15,40],dst,Rm.RReg(src),false,0)
+}
+// Load 128 bits from memory of any alignment.
+pub fn movdqu_load(mut self,dst:Int,m:Mem){
+if self.arm{
+self.arm_ldst_q(3,a64.fpr(dst),m)
+return
+}
+self.emit(243,false,false,[15,111],dst,Rm.RMem(m),false,0)
+}
+pub fn movdqu_store(mut self,m:Mem,src:Int){
+if self.arm{
+self.arm_ldst_q(2,a64.fpr(src),m)
+return
+}
+self.emit(243,false,false,[15,127],src,Rm.RMem(m),false,0)
+}
+// `dst = dst op src` on packed lanes.
+pub fn vop(mut self,op:Vop,p:Pk,dst:Int,src:Int){
+if self.arm{
+self.arm_vop(op,p,dst,src)
+return
+}
+let lane=|b:Int,d:Int,q:Int|if p==Pk.PkB{b}else if p==Pk.PkD{d}else{q}
+let fl=pk_float(p)
+let code=match op{
+VAdd=>if fl{88}else{lane(252,254,212)}
+VSub=>if fl{92}else{lane(248,250,251)}
+VAddSat=>220
+VSubSat=>216
+VMul=>89
+VDiv=>94
+VMin=>93
+VMax=>95
+VAnd=>219
+VOr=>235
+VXor=>239
+VAndNot=>223
+VEq=>lane(116,118,118)
+VGt=>lane(100,102,102)
+VMaxU=>222
+}
+// Single-precision float operations have no 0x66 prefix.
+let arith=match op{
+VAdd=>true
+VSub=>true
+VMul=>true
+VDiv=>true
+VMin=>true
+VMax=>true
+_=>false
+}
+let p66=not(p==Pk.PkPs and arith)
+self.emit(if p66{102}else{-1},false,false,[15,code],dst,Rm.RReg(src),false,0)
+}
+// Float comparison of packed lanes into masks: `pred` 0 equal, 1 less, 2 less or equal, 4 not equal.
+pub fn vcmpf(mut self,p:Pk,pred:Int,dst:Int,src:Int){
+if self.arm{
+let sz=if p==Pk.PkPd{1<<22}else{0}
+let d=a64.fpr(dst)
+let s=a64.fpr(src)
+if pred==0{
+self.word(a64.simd3(1310778368|sz,d,d,s))
+}else if pred==1{
+self.word(a64.simd3(1856037888|sz,d,s,d))
+}else if pred==2{
+self.word(a64.simd3(1847649280|sz,d,s,d))
+}else{
+self.word(a64.simd3(1310778368|sz,d,d,s))
+self.word(a64.simd_not(d,d))
+}
+return
+}
+self.emit(if p==Pk.PkPd{102}else{-1},false,false,[15,194],dst,Rm.RReg(src),false,1)
+self.byte(pred)
+}
+// `dst = !dst` (all 128 bits), with `tmp` as scratch.
+pub fn vnot(mut self,dst:Int,tmp:Int){
+if self.arm{
+self.word(a64.simd_not(a64.fpr(dst),a64.fpr(dst)))
+return
+}
+self.vop(Vop.VEq,Pk.PkD,tmp,tmp)
+self.vop(Vop.VXor,Pk.PkD,dst,tmp)
+}
+// Masks of 64-bit lanes: `dst = dst == src`, with `tmp` as scratch (SSE2 compares 32-bit halves).
+pub fn veq_q(mut self,dst:Int,src:Int,tmp:Int){
+if self.arm{
+let d=a64.fpr(dst)
+self.word(a64.simd3(1847626752|(3<<22),d,d,a64.fpr(src)))
+return
+}
+self.vop(Vop.VEq,Pk.PkD,dst,src)
+self.pshufd(tmp,dst,177)
+self.vop(Vop.VAnd,Pk.PkD,dst,tmp)
+}
+// Masks of signed 64-bit lanes: `dst = dst > src`, with two scratch registers. SSE2 has no such compare:
+// the sign of `src - dst`, corrected where it overflowed, broadcast over each lane.
+pub fn vgt_q(mut self,dst:Int,src:Int,t1:Int,t2:Int){
+if self.arm{
+let d=a64.fpr(dst)
+self.word(a64.simd3(1310733312|(3<<22),d,d,a64.fpr(src)))
+return
+}
+self.movaps_rr(t1,src)
+self.vop(Vop.VSub,Pk.PkQ,t1,dst)
+self.movaps_rr(t2,src)
+self.vop(Vop.VXor,Pk.PkQ,t2,dst)
+self.movaps_rr(dst,src)
+self.vop(Vop.VXor,Pk.PkQ,dst,t1)
+self.vop(Vop.VAnd,Pk.PkQ,dst,t2)
+self.vop(Vop.VXor,Pk.PkQ,dst,t1)
+// psrad dst, 31
+self.emit(102,false,false,[15,114],4,Rm.RReg(dst),false,1)
+self.byte(31)
+self.pshufd(dst,dst,245)
+}
+// Masks of unsigned bytes: `dst = dst > src`, with `tmp` as scratch.
+pub fn vgt_ub(mut self,dst:Int,src:Int,tmp:Int){
+if self.arm{
+let d=a64.fpr(dst)
+self.word(a64.simd3(1847604224,d,d,a64.fpr(src)))
+return
+}
+self.movaps_rr(tmp,dst)
+self.vop(Vop.VMaxU,Pk.PkB,tmp,src)
+self.vop(Vop.VEq,Pk.PkB,tmp,src)
+self.vop(Vop.VEq,Pk.PkD,dst,dst)
+self.vop(Vop.VXor,Pk.PkD,dst,tmp)
+}
+fn pshufd(mut self,dst:Int,src:Int,order:Int){
+self.emit(102,false,false,[15,112],dst,Rm.RReg(src),false,1)
+self.byte(order)
+}
+// Every lane of `dst` the low lane of the general register `src` (integer lanes).
+pub fn vsplat(mut self,p:Pk,dst:Int,src:Int){
+if self.arm{
+self.word(a64.simd_dup_gen(pk_bits(p),a64.fpr(dst),a64.gpr(src)))
+return
+}
+self.movq_xr(dst,src)
+match p{
+PkQ=>self.emit(102,false,false,[15,108],dst,Rm.RReg(dst),false,0)
+PkB=>{
+self.emit(102,false,false,[15,96],dst,Rm.RReg(dst),false,0)
+self.emit(102,false,false,[15,97],dst,Rm.RReg(dst),false,0)
+self.pshufd(dst,dst,0)
+}
+_=>self.pshufd(dst,dst,0)
+}
+}
+// Every lane of `dst` the low lane of `src` (float lanes).
+pub fn vsplatf(mut self,p:Pk,dst:Int,src:Int){
+if self.arm{
+self.word(a64.simd_dup_elem(pk_bits(p),a64.fpr(dst),a64.fpr(src)))
+return
+}
+self.pshufd(dst,src,if p==Pk.PkPd{68}else{0})
+}
+// The top bit of each lane of `src` into the low bits of `dst`, lane 0 in bit 0 (`tmp` is scratch).
+pub fn vmask(mut self,p:Pk,dst:Int,src:Int,tmp:Int){
+if self.arm{
+self.arm_vmask(p,a64.gpr(dst),a64.fpr(src),a64.fpr(tmp))
+return
+}
+match p{
+PkB=>self.emit(102,false,false,[15,215],dst,Rm.RReg(src),false,0)
+PkD=>self.emit(-1,false,false,[15,80],dst,Rm.RReg(src),false,0)
+PkPs=>self.emit(-1,false,false,[15,80],dst,Rm.RReg(src),false,0)
+_=>self.emit(102,false,false,[15,80],dst,Rm.RReg(src),false,0)
+}
+}
+// `dst` = the number of zero bits of `src` below its lowest one bit, 64 when `src` is 0 (`tmp` is scratch).
+pub fn tzcnt(mut self,dst:Int,src:Int,tmp:Int){
+if self.arm{
+self.word(a64.bit_count(false,a64.T0,a64.gpr(src)))
+self.word(a64.bit_count(true,a64.gpr(dst),a64.T0))
+return
+}
+self.emit(-1,false,true,[15,188],dst,Rm.RReg(src),false,0)
+self.mov_ri(tmp,64)
+self.cmov(CC_E,Size.B64,dst,tmp)
+}
 // ------------------------------------------------------------ data
 pub fn align(mut self,n:Int,fill:Int){
 if self.arm and fill!=0{
@@ -1901,6 +2134,82 @@ self.word(a64.fcsel(double,d,d,s,if op==SSE_MIN{a64.MI}else{a64.GT}))
 self.flags=FL_FLOAT
 }
 }
+// `ldr q`/`str q` (`opc` 3/2) of `t` at `m`.
+fn arm_ldst_q(mut self,opc:Int,t:Int,m:Mem){
+let at=self.arm_addr(m,4)
+let w=match at{
+AScaled(b,off)=>a64.ldst_imm(0,true,opc,t,b,off>>4)
+AUnscaled(b,off)=>a64.ldst_unscaled(0,true,opc,t,b,off)
+AIndex(b,x,scaled)=>a64.ldst_reg(0,true,opc,t,b,x,scaled)
+APage(b,sym)=>{
+self.relocs.push(Reloc{offset:self.code.len(),sym:sym,addend:0,kind:PAGEOFF12})
+a64.ldst_imm(0,true,opc,t,b,0)
+}
+}
+self.word(w)
+}
+fn arm_vop(mut self,op:Vop,p:Pk,dst:Int,src:Int){
+let d=a64.fpr(dst)
+let s=a64.fpr(src)
+let size=a64.simd_size(pk_bits(p))<<22
+let sz=if p==Pk.PkPd{1<<22}else{0}
+let fl=pk_float(p)
+let w=|base:Int|a64.simd3(base,d,d,s)
+let word=match op{
+VAdd=>if fl{w(1310774272|sz)}else{w(1310753792|size)}
+VSub=>if fl{w(1319162880|sz)}else{w(1847624704|size)}
+VAddSat=>w(1847593984)
+VSubSat=>w(1847602176)
+VMul=>w(1847647232|sz)
+VDiv=>w(1847655424|sz)
+VAnd=>w(1310727168)
+VOr=>w(1319115776)
+VXor=>w(1847598080)
+VAndNot=>a64.simd3(1314921472,d,s,d)
+VEq=>w(1847626752|size)
+VGt=>w(1310733312|size)
+VMaxU=>w(1847616512)
+_=>{
+// As on x86-64: `dst` where it is less (greater), else `src` (also when either is NaN).
+let ft=a64.FT
+let n=if op==Vop.VMin{s}else{d}
+let m=if op==Vop.VMin{d}else{s}
+self.word(a64.simd3(1856037888|sz,ft,n,m))
+self.word(a64.simd3(1851792384,ft,d,s))
+a64.simd3(1319115776,d,ft,ft)
+}
+}
+self.word(word)
+}
+fn arm_vmask(mut self,p:Pk,r:Int,s:Int,t:Int){
+let x16=a64.T0
+let x17=a64.T1
+let bits=pk_bits(p)
+self.word(a64.simd_ushr(bits,t,s,bits-1))
+if bits==64{
+self.word(a64.simd_umov(64,x16,t,0))
+self.word(a64.simd_umov(64,x17,t,1))
+self.word(a64.logic_rr(true,1,false,r,x16,x17,0,1))
+}else if bits==32{
+self.word(a64.simd_umov(32,x16,t,0))
+for i in 1..4{
+self.word(a64.simd_umov(32,x17,t,i))
+self.word(a64.logic_rr(true,1,false,if i==3{r}else{x16},x16,x17,0,i))
+}
+}else{
+// Each byte's bit moved to its place within its half (shifts 0-7), then the halves summed.
+let ft=a64.FT
+self.arm_mov_imm(x16,506097522914230528)
+self.word(a64.simd_dup_gen(64,ft,x16))
+self.word(a64.simd3(1847608320,t,t,ft))
+self.word(a64.simd_ext(ft,t,t,8))
+self.word(a64.simd_addv8(t,t))
+self.word(a64.simd_addv8(ft,ft))
+self.word(a64.simd_umov(8,x16,t,0))
+self.word(a64.simd_umov(8,x17,ft,0))
+self.word(a64.logic_rr(true,1,false,r,x16,x17,0,8))
+}
+}
 fn arm_fcmp(mut self,double:Bool,a:Int,b:Int){
 self.word(a64.fcmp(double,a64.fpr(a),a64.fpr(b)))
 self.flags=FL_FLOAT
@@ -2010,6 +2319,41 @@ var f=new_asm()
 let n=f.new_label()
 f.jmp(n)
 assert f.finish().is_err()
+}
+// The packed (SIMD) instructions, one of each kind, on x86-64 and translated for AArch64 (as `x64.rs`).
+fn packed_seq(mut a:Asm){
+a.movaps_rr(0,9)
+a.movdqu_load(1,mem_indexed(RCX,RAX,8,24))
+a.movdqu_store(mem_base(RBP,-32),14)
+for op in[(Vop.VAdd,Pk.PkQ),(Vop.VSub,Pk.PkB),(Vop.VAdd,Pk.PkPs),(Vop.VMul,Pk.PkPd),(Vop.VDiv,Pk.PkPs),(Vop.VAddSat,Pk.PkB),(Vop.VSubSat,Pk.PkB)]{
+a.vop(op.0,op.1,0,1)
+}
+for op in[(Vop.VAnd,Pk.PkD),(Vop.VOr,Pk.PkQ),(Vop.VXor,Pk.PkB),(Vop.VAndNot,Pk.PkQ),(Vop.VEq,Pk.PkB),(Vop.VGt,Pk.PkD),(Vop.VMaxU,Pk.PkB),(Vop.VMin,Pk.PkPd),(Vop.VMax,Pk.PkPs)]{
+a.vop(op.0,op.1,13,2)
+}
+a.vcmpf(Pk.PkPd,1,0,1)
+a.vcmpf(Pk.PkPs,4,0,1)
+a.vnot(0,13)
+a.veq_q(0,1,13)
+a.vgt_q(0,1,13,14)
+a.vgt_ub(0,1,13)
+a.vsplat(Pk.PkB,0,RAX)
+a.vsplat(Pk.PkQ,0,RSI)
+a.vsplatf(Pk.PkPd,0,1)
+a.vsplatf(Pk.PkPs,0,1)
+a.vmask(Pk.PkB,RAX,0,13)
+a.vmask(Pk.PkD,RAX,0,13)
+a.vmask(Pk.PkPd,RAX,0,13)
+a.tzcnt(RAX,RCX,11)
+}
+test"packed"{
+var a=new_asm()
+packed_seq(mut a)
+assert hex(a.code)=="41 0F 28 C1 F3 0F 6F 4C C1 18 F3 44 0F 7F 75 E0 66 0F D4 C1 66 0F F8 C1 0F 58 C1 66 0F 59 C1 0F 5E C1 66 0F DC C1 66 0F D8 C1 66 44 0F DB EA 66 44 0F EB EA 66 44 0F EF EA 66 44 0F DF EA 66 44 0F 74 EA 66 44 0F 66 EA 66 44 0F DE EA 66 44 0F 5D EA 44 0F 5F EA 66 0F C2 C1 01 0F C2 C1 04 66 45 0F 76 ED 66 41 0F EF C5 66 0F 76 C1 66 44 0F 70 E8 B1 66 41 0F DB C5 44 0F 28 E9 66 44 0F FB E8 44 0F 28 F1 66 44 0F EF F0 0F 28 C1 66 41 0F EF C5 66 41 0F DB C6 66 41 0F EF C5 66 0F 72 E0 1F 66 0F 70 C0 F5 44 0F 28 E8 66 44 0F DE E9 66 44 0F 74 E9 66 0F 76 C0 66 41 0F EF C5 66 48 0F 6E C0 66 0F 60 C0 66 0F 61 C0 66 0F 70 C0 00 66 48 0F 6E C6 66 0F 6C C0 66 0F 70 C1 44 66 0F 70 C1 00 66 0F D7 C0 0F 50 C0 66 0F 50 C0 48 0F BC C1 41 BB 40 00 00 00 49 0F 44 C3"
+var b=new_asm()
+b.arm=true
+packed_seq(mut b)
+assert hex(b.code)=="20 1E B1 4E 71 0C 08 8B 21 82 C1 3C B6 03 9E 3C 00 84 E1 4E 00 84 21 6E 00 D4 21 4E 00 DC 61 6E 00 FC 21 6E 00 0C 21 6E 00 2C 21 6E B5 1E 22 4E B5 1E A2 4E B5 1E 22 6E 55 1C 75 4E B5 8E 22 6E B5 36 A2 4E B5 66 22 6E 5F E4 F5 6E BF 1E 62 6E F5 1F BF 4E BF E6 A2 6E BF 1E 62 6E F5 1F BF 4E 20 E4 E0 6E 00 E4 21 4E 00 58 20 6E 00 58 20 6E 00 8C E1 6E 00 34 E1 4E 00 34 21 6E 00 0D 01 4E 20 0C 08 4E 20 04 08 4E 20 04 04 4E 15 04 09 6F 10 20 80 D2 50 60 A0 F2 90 A0 C0 F2 D0 E0 E0 F2 1F 0E 08 4E B5 46 3F 6E BF 42 15 6E B5 BA 31 0E FF BB 31 0E B0 3E 01 0E F1 3F 01 0E 08 22 11 AA 15 04 21 6F B0 3E 04 0E B1 3E 0C 0E 10 06 11 AA B1 3E 14 0E 10 0A 11 AA B1 3E 1C 0E 08 0E 11 AA 15 04 41 6F B0 3E 08 4E B1 3E 18 4E 08 06 11 AA 70 00 C0 DA 08 12 C0 DA"
 }
 test"sse"{
 var a=new_asm()

@@ -42,6 +42,40 @@ const MIN_INT=-9223372036854775807-1
 enum Class{
 ClsInt(types.IntTy)
 ClsFloat
+// A SIMD vector: an xmm register, or two frame slots.
+ClsVec(types.Lane)
+}
+// What a move carries: an integer word, a float, or a 128-bit vector.
+@derive(Eq)
+enum Mv{
+MvI
+MvF
+MvV
+}
+// The packed-lane kind of a vector's lanes.
+fn pk(l:types.Lane)->x64.Pk{
+match l{
+Byte=>x64.Pk.PkB
+Word=>x64.Pk.PkD
+Long=>x64.Pk.PkQ
+Single=>x64.Pk.PkPs
+Double=>x64.Pk.PkPd
+}
+}
+// A builtin of a SIMD vector type (`I64x2.add`): its lanes and the operation.
+fn vector_op(name:Str)->Opt[(types.Lane,Str)]{
+let at=name.find_byte(".",0)
+if at<0{
+return none
+}
+match types.lane_by_name(name.byte_slice(0,at)){
+some(l)=>some((l,name.byte_slice(at+1,name.byte_len())))
+none=>none
+}
+}
+// Whether value `v` is a SIMD vector.
+fn is_vector(f:sir.Func,v:Int)->Bool{
+types.vector_lane(f.ty(v)).is_some()
 }
 @derive(Eq)
 enum Loc{
@@ -99,6 +133,12 @@ TBuiltin(b,_)=>{
 match b{
 List=>some(Class.ClsInt(types.IntTy.U64))
 Ptr=>some(Class.ClsInt(types.IntTy.U64))
+Vec=>{
+match types.vector_lane(t){
+some(l)=>some(Class.ClsVec(l))
+none=>none
+}
+}
 _=>none
 }
 }
@@ -117,7 +157,7 @@ var ni=0
 var nf=0
 var out:List[Opt[Loc]]=[]
 for t in tys{
-if is_float_ty(t){
+if is_float_ty(t)or types.vector_lane(t).is_some(){
 out.push(if nf<8{some(Loc.LocXmm(nf))}else{none})
 nf+=1
 }else{
@@ -236,6 +276,15 @@ let t0=if args.len()>0{f.ty(args[0])}else{types.Ty.TError}
 let t1=if args.len()>1{f.ty(args[1])}else{types.Ty.TError}
 let list0=is_list_ty(t0)
 let str0=t0==types.Ty.TStr
+if vector_op(name).is_some(){
+return true
+}
+if name=="Int.trailing_zeros"{
+return true
+}
+if(name=="index"or name=="index_set")and types.vector_lane(t0).is_some(){
+return true
+}
 match name{
 "io.print"=>return true
 "io.eprint"=>return true
@@ -367,6 +416,16 @@ IDrop(_)=>"drop"
 }
 }
 // Why the function cannot be compiled without the runtime, or `none`.
+// Whether every vector among `tys` goes in a register.
+fn in_regs(tys:List[types.Ty])->Bool{
+let p=plan(tys)
+for k in 0..tys.len(){
+if p[k]==none and types.vector_lane(tys[k]).is_some(){
+return false
+}
+}
+true
+}
 fn check_supported(cx:tyctx.Cx,f:sir.Func,closure_target:Bool,has_rt:Bool)->Opt[Str]{
 if not f.mut_params.is_empty()and not has_rt{
 return some("`mut` parameters need the runtime")
@@ -390,9 +449,30 @@ ni+=1
 if closure_target and(ni>6 or nf>8){
 return some("a function used as a closure value takes at most 6 integer or 8 float parameters")
 }
+// SIMD vectors travel in xmm registers only: the first eight float or vector parameters.
+if closure_target and f.params.any(|t|types.vector_lane(t).is_some())or not in_regs(f.params){
+return some("SIMD vector parameters go in the first eight float registers, and not to closures")
+}
 for v in f.values{
 if class_of(v.ty)==none{
 return some("type `{cx.show(v.ty)}` needs the memory model")
+}
+if types.nests_vector(v.ty){
+return some("type `{cx.show(v.ty)}` holds a SIMD vector")
+}
+match v.def{
+DInst(i)=>{
+let vector_args=sir.inst_uses(i).any(|u|is_vector(f,u))
+let fine=match i{
+IBuiltin(n,bargs)=>vector_op(n).is_some()or((n=="index"or n=="index_set")and is_vector(f,bargs[0]))
+ICall(_,cargs)=>in_regs(cargs.map(|a|f.ty(a)))
+_=>false
+}
+if vector_args and not fine{
+return some("`{inst_name(i)}` of a SIMD vector is not supported natively")
+}
+}
+DParam(_,_)=>{}
 }
 match v.def{
 DInst(i)=>{
@@ -441,6 +521,12 @@ none
 // How a library operation uses the machine: 0 inline, 1 it calls with its operands in place, 2 it
 // calls (to allocate) and reads its operands afterwards.
 fn builtin_kind(cx:tyctx.Cx,f:sir.Func,name:Str,args:List[Int])->Int{
+if vector_op(name).is_some()or name=="Int.trailing_zeros"{
+return 0
+}
+if name=="index_set"and is_vector(f,args[0]){
+return 0
+}
 if name=="list"or name=="List.with_capacity"or name=="List.zeros"{
 return 2
 }
@@ -532,6 +618,8 @@ value:Int
 start:Int
 stop:Int
 is_float:Bool
+// A SIMD vector: 16 bytes when it lives in the frame.
+wide:Bool
 crosses_call:Bool
 hints:List[Hint]
 }
@@ -824,12 +912,13 @@ if start<c and c<stop{
 crosses=true
 }
 }
-made.insert(v,Interval{value:v,start:start,stop:stop,is_float:is_float_ty(f.values[v].ty),crosses_call:crosses,hints:hs[v]})
+let wide=types.vector_lane(f.values[v].ty).is_some()
+made.insert(v,Interval{value:v,start:start,stop:stop,is_float:is_float_ty(f.values[v].ty)or wide,wide:wide,crosses_call:crosses,hints:hs[v]})
 keys.push(start*4294967296+v)
 }
 var out:List[Interval]=[]
 for k in keys.sorted(){
-out.push(made.get(k%4294967296).unwrap_or(Interval{value:0,start:0,stop:0,is_float:false,crosses_call:false,hints:[]}))
+out.push(made.get(k%4294967296).unwrap_or(Interval{value:0,start:0,stop:0,is_float:false,wide:false,crosses_call:false,hints:[]}))
 }
 (out,calls)
 }
@@ -1591,6 +1680,7 @@ if is_compare(op){
 match class_of(f.ty(x)).unwrap_or(Class.ClsInt(types.IntTy.I64)){
 ClsInt(_)=>elided.set(c,true)
 ClsFloat=>{}
+ClsVec(_)=>{}
 }
 }
 }
@@ -1633,8 +1723,8 @@ for _v in 0..nv{
 loc.push(Loc.LocStack(0))
 }
 var slots=0
-// (end, value, loc, crosses_call)
-var active:List[(Int,Int,Loc,Bool)]=[]
+// (end, value, loc, crosses_call, wide)
+var active:List[(Int,Int,Loc,Bool,Bool)]=[]
 var free_int:List[Int]=[]
 for r in caller{
 free_int.push(r)
@@ -1645,7 +1735,7 @@ free_int.push(r)
 var free_f:List[Int]=[2,3,4,5,6,7,8,9,10,11,12]
 var used_callee:List[Int]=[]
 for iv in ivs{
-var kept:List[(Int,Int,Loc,Bool)]=[]
+var kept:List[(Int,Int,Loc,Bool,Bool)]=[]
 for a in active{
 if a.0<iv.start{
 match a.2{
@@ -1764,13 +1854,14 @@ match victim{
 some(k)=>{
 let a=active[k]
 loc.set(a.1,Loc.LocStack(slots))
-slots+=1
-active.set(k,(a.0,a.1,Loc.LocStack(slots-1),a.3))
+active.set(k,(a.0,a.1,Loc.LocStack(slots),a.3,a.4))
+slots+=if a.4{2}else{1}
 l=a.2
 }
 none=>{
-slots+=1
-l=Loc.LocStack(slots-1)
+let n=if iv.wide{2}else{1}
+slots+=n
+l=Loc.LocStack(slots-n)
 }
 }
 }
@@ -1784,7 +1875,7 @@ used_callee.push(r)
 _=>{}
 }
 loc.set(iv.value,l)
-active.push((iv.stop,iv.value,l,iv.crosses_call))
+active.push((iv.stop,iv.value,l,iv.crosses_call,iv.wide))
 }
 Alloc{loc:loc,saved:used_callee.sorted(),slots:slots}
 }
@@ -1871,6 +1962,8 @@ consts:List[(Int,Int,Int)]
 ends:Map[Int,Int]
 // Field takes and updates of a struct known to be unique (`unique_updates`).
 unique:List[Bool]
+// The two frame slots where lanes of a vector are read and written (`v[i]`, `v[i] = x`).
+lane_base:Int
 }
 // The word of the data area where the scheduler of `std.task` keeps its state (`task.sys_global`), after
 // the runtime's data.
@@ -1934,6 +2027,39 @@ class_of(self.f.ty(v)).unwrap_or(Class.ClsInt(types.IntTy.I64))
 fn is_float(self,v:Int)->Bool{
 self.class(v)==Class.ClsFloat
 }
+fn mv(self,v:Int)->Mv{
+match self.class(v){
+ClsInt(_)=>Mv.MvI
+ClsFloat=>Mv.MvF
+ClsVec(_)=>Mv.MvV
+}
+}
+// The 16 bytes of a vector in frame slots `slot` and `slot + 1`.
+fn vmem(self,slot:Int)->x64.Mem{
+self.mem(slot+1)
+}
+fn vload(mut self,x:Int,v:Int){
+match self.loc[v]{
+LocXmm(s)=>{
+if s!=x{
+self.a.movaps_rr(x,s)
+}
+}
+LocStack(i)=>self.a.movdqu_load(x,self.vmem(i))
+LocReg(_)=>{}
+}
+}
+fn vstore(mut self,v:Int,x:Int){
+match self.loc[v]{
+LocXmm(d)=>{
+if d!=x{
+self.a.movaps_rr(d,x)
+}
+}
+LocStack(i)=>self.a.movdqu_store(self.vmem(i),x)
+LocReg(_)=>{}
+}
+}
 fn mem(self,slot:Int)->x64.Mem{
 x64.mem_base(RBP,-8*(self.saved.len()+1+slot))
 }
@@ -1995,7 +2121,7 @@ if at==ivs.len()and ivs[j].start>0{
 at=j
 }
 }
-ivs.insert(at,Interval{value:nv+k,start:0,stop:stop,is_float:false,crosses_call:crosses,hints:[]})
+ivs.insert(at,Interval{value:nv+k,start:0,stop:stop,is_float:false,wide:false,crosses_call:crosses,hints:[]})
 }
 let al=allocate(ivs,nv+wanted.len(),self.a.arm)
 var consts:List[(Int,Int,Int)]=[]
@@ -2048,6 +2174,24 @@ DParam(_,_)=>{}
 }
 }
 self.concat_base=al.slots
+// Two slots for the lanes of vectors, when they are read or written.
+var lane_slots=0
+for val in f.values{
+match val.def{
+DInst(inst)=>{
+match inst{
+IBuiltin(n,bargs)=>{
+if(n=="index"or n=="index_set")and is_vector(f,bargs[0]){
+lane_slots=2
+}
+}
+_=>{}
+}
+}
+DParam(_,_)=>{}
+}
+}
+self.lane_base=al.slots+concat_parts
 var entry_tys:List[types.Ty]=[]
 for p in f.blocks[0].params{
 entry_tys.push(f.ty(p))
@@ -2058,7 +2202,7 @@ if sl==none{
 stack_params=true
 }
 }
-self.frameless=al.slots+concat_parts==0 and not stack_params
+self.frameless=al.slots+concat_parts+lane_slots==0 and not stack_params
 // A function of plain arithmetic never calls anything, so it needs no aligned stack.
 var simple=true
 for b in self.order{
@@ -2078,7 +2222,7 @@ DParam(_,_)=>simple=false
 }
 self.index=self.tr_funcs.len()
 self.at=0
-self.prologue(al.slots+concat_parts,simple)
+self.prologue(al.slots+concat_parts+lane_slots,simple)
 // The return address sits above the frame, the saved registers and the frame pointer.
 var pushed=self.saved.len()
 if not self.frameless{
@@ -2134,15 +2278,15 @@ for p in params{
 tys.push(self.f.ty(p))
 }
 let slots=plan(tys)
-var moves:List[(Loc,Loc,Bool)]=[]
+var moves:List[(Loc,Loc,Mv)]=[]
 var from_stack:List[Int]=[]
 for i in 0..params.len(){
 match slots[i]{
-some(src)=>moves.push((self.loc[params[i]],src,self.is_float(params[i])))
+some(src)=>moves.push((self.loc[params[i]],src,self.mv(params[i])))
 none=>from_stack.push(params[i])
 }
 }
-self.parallel_move(moves)
+self.parallel_moves(moves)
 // Arguments passed on the stack sit above the saved frame pointer and the return address.
 for k in 0..from_stack.len(){
 let p=from_stack[k]
@@ -2308,9 +2452,40 @@ LocReg(s)=>self.a.movq_xr(d,s)
 }
 }
 }
-// Perform simultaneous moves `dst <- src`, breaking cycles through a scratch register.
+// Perform simultaneous moves `dst <- src` of integers (or floats, with `true`).
 fn parallel_move(mut self,moves:List[(Loc,Loc,Bool)]){
-var pending:List[(Loc,Loc,Bool)]=[]
+self.parallel_moves(moves.map(|m|(m.0,m.1,if m.2{Mv.MvF}else{Mv.MvI})))
+}
+// A move of 16 bytes of a vector; the others go through `mov_loc`.
+fn mov_kind(mut self,dst:Loc,src:Loc,kind:Mv){
+if kind!=Mv.MvV{
+self.mov_loc(dst,src,kind==Mv.MvF)
+return
+}
+match dst{
+LocXmm(d)=>{
+match src{
+LocXmm(s)=>self.a.movaps_rr(d,s)
+LocStack(i)=>self.a.movdqu_load(d,self.vmem(i))
+LocReg(_)=>{}
+}
+}
+LocStack(i)=>{
+match src{
+LocXmm(s)=>self.a.movdqu_store(self.vmem(i),s)
+LocStack(j)=>{
+self.a.movdqu_load(14,self.vmem(j))
+self.a.movdqu_store(self.vmem(i),14)
+}
+LocReg(_)=>{}
+}
+}
+LocReg(_)=>{}
+}
+}
+// Perform simultaneous moves `dst <- src`, breaking cycles through a scratch register.
+fn parallel_moves(mut self,moves:List[(Loc,Loc,Mv)]){
+var pending:List[(Loc,Loc,Mv)]=[]
 for m in moves{
 if m.0!=m.1{
 pending.push(m)
@@ -2333,13 +2508,13 @@ ready=i
 }
 if ready>=0{
 let m=pending.remove(ready)
-self.mov_loc(m.0,m.1,m.2)
+self.mov_kind(m.0,m.1,m.2)
 }else{
 // A cycle: save one destination in scratch and redirect its readers.
 let d=pending[0].0
-let fl=pending[0].2
-let tmp=if fl{Loc.LocXmm(FSCRATCH)}else{Loc.LocReg(SCRATCH)}
-self.mov_loc(tmp,d,fl)
+let kind=pending[0].2
+let tmp=if kind==Mv.MvI{Loc.LocReg(SCRATCH)}else{Loc.LocXmm(FSCRATCH)}
+self.mov_kind(tmp,d,kind)
 for i in 0..pending.len(){
 let m=pending[i]
 if m.1==d{
@@ -2351,13 +2526,13 @@ pending.set(i,(m.0,tmp,m.2))
 }
 fn edge(mut self,target:Int,args:List[Int]){
 let params=self.f.blocks[target].params
-var moves:List[(Loc,Loc,Bool)]=[]
+var moves:List[(Loc,Loc,Mv)]=[]
 for i in 0..params.len(){
 if i<args.len(){
-moves.push((self.loc[params[i]],self.loc[args[i]],self.is_float(params[i])))
+moves.push((self.loc[params[i]],self.loc[args[i]],self.mv(params[i])))
 }
 }
-self.parallel_move(moves)
+self.parallel_moves(moves)
 }
 // -------------------------------------------------------- traps
 // Record the return address of the call just emitted, for the trace of a trap; `extra` bytes
@@ -2486,6 +2661,7 @@ IBin(op,x,y)=>{
 match self.class(x){
 ClsInt(it)=>cond=self.compare(op,x,y,int_signed(it))
 ClsFloat=>{}
+ClsVec(_)=>{}
 }
 }
 _=>{}
@@ -2510,10 +2686,10 @@ self.a.jmp(self.blocks.get(d).unwrap_or(0))
 }
 }
 TReturn(v)=>{
-if self.is_float(v){
-self.fload(0,v)
-}else{
-self.load(RAX,v)
+match self.class(v){
+ClsFloat=>self.fload(0,v)
+ClsVec(_)=>self.vload(0,v)
+ClsInt(_)=>self.load(RAX,v)
 }
 self.epilogue()
 }
@@ -2529,10 +2705,10 @@ TUnreachable=>self.trap("entered unreachable code")
 fn go(mut self,t:Int,args:List[Int],next:Int){
 if self.rets.contains(t){
 let v=args[self.rets.get(t).unwrap_or(0)]
-if self.is_float(v){
-self.fload(0,v)
-}else{
-self.into(RAX,v)
+match self.class(v){
+ClsFloat=>self.fload(0,v)
+ClsVec(_)=>self.vload(0,v)
+ClsInt(_)=>self.into(RAX,v)
 }
 self.epilogue()
 return
@@ -2720,6 +2896,7 @@ IBin(op,x,y)=>{
 match self.class(x){
 ClsFloat=>self.fbin(v,op,x,y)
 ClsInt(t)=>self.ibin(v,op,x,y,t)
+ClsVec(_)=>{}
 }
 }
 IUn(op,x)=>self.un(v,op,x)
@@ -2749,6 +2926,7 @@ self.check_range(w,t)
 }
 self.store(v,w)
 }
+ClsVec(_)=>{}
 }
 }
 Not=>{
@@ -2771,6 +2949,7 @@ self.a.alu_rr(x64.ALU_AND,x64.Size.B64,w,SCRATCH)
 self.store(v,w)
 }
 ClsFloat=>{}
+ClsVec(_)=>{}
 }
 }
 }
@@ -2781,26 +2960,26 @@ for a in args{
 tys.push(self.f.ty(a))
 }
 let slots=plan(tys)
-var moves:List[(Loc,Loc,Bool)]=[]
+var moves:List[(Loc,Loc,Mv)]=[]
 var stack:List[Int]=[]
 for i in 0..args.len(){
 match slots[i]{
-some(dst)=>moves.push((dst,self.loc[args[i]],self.is_float(args[i])))
+some(dst)=>moves.push((dst,self.loc[args[i]],self.mv(args[i])))
 none=>stack.push(args[i])
 }
 }
 // Stack arguments first: loading them may use scratch registers.
 let frame=self.push_stack_args(0,stack)
-self.parallel_move(moves)
+self.parallel_moves(moves)
 self.a.call_fn(self.labels[fid])
 self.site(frame)
 if frame>0{
 self.a.alu_ri(x64.ALU_ADD,x64.Size.B64,RSP,frame)
 }
-if self.is_float(v){
-self.fstore(v,0)
-}else{
-self.store(v,RAX)
+match self.class(v){
+ClsFloat=>self.fstore(v,0)
+ClsVec(_)=>self.vstore(v,0)
+ClsInt(_)=>self.store(v,RAX)
 }
 }
 // Reserve an aligned area of `reserved` bytes plus `stack` arguments and store the arguments above
@@ -4170,8 +4349,236 @@ self.a.alu_mi(x64.ALU_ADD,B64,x64.mem_base(r,0),1)
 self.a.bind(skip)
 }
 // A library operation of the native backend.
+// An operation of a SIMD vector type: the operands in xmm0 and xmm1, the result in xmm0 (xmm13 and xmm14 are
+// scratch).
+fn vector(mut self,v:Int,lane:types.Lane,op:Str,args:List[Int]){
+let p=pk(lane)
+let fl=types.lane_float(lane)
+if op=="splat"and fl{
+self.fload(1,args[0])
+if lane==types.Lane.Single{
+self.a.cvtsd2ss(1,1)
+}
+self.a.vsplatf(p,0,1)
+}else if op=="splat"{
+let r=self.src(args[0],RAX)
+self.a.vsplat(p,0,r)
+}else if op=="load"{
+// List elements are 8-byte words from offset 24; bytes start at offset 16.
+let l=self.src(args[0],RCX)
+let i=self.src(args[1],RAX)
+let scale=if lane==types.Lane.Byte{1}else{8}
+let off=if lane==types.Lane.Byte{16}else{24}
+self.a.alu_rm(x64.ALU_CMP,B64,i,x64.mem_base(l,8))
+self.trap_if(x64.CC_AE,"index out of bounds")
+self.a.lea(RDX,x64.mem_base(i,types.lane_count(lane)))
+self.a.alu_rm(x64.ALU_CMP,B64,RDX,x64.mem_base(l,8))
+self.trap_if(x64.CC_A,"index out of bounds")
+self.a.movdqu_load(0,x64.mem_indexed(l,i,scale,off))
+}else if(op=="add"or op=="sub")and not fl{
+// Lanes that overflow trap, as integers do everywhere.
+self.vload(0,args[0])
+self.vload(1,args[1])
+let sub=op=="sub"
+if lane==types.Lane.Byte{
+// Unsigned: the saturated result differs from the wrapped one.
+self.a.movaps_rr(13,0)
+self.a.vop(if sub{x64.Vop.VSubSat}else{x64.Vop.VAddSat},p,13,1)
+self.a.vop(if sub{x64.Vop.VSub}else{x64.Vop.VAdd},p,0,1)
+self.a.vop(x64.Vop.VEq,p,13,0)
+self.a.vmask(p,RAX,13,14)
+self.a.alu_ri(x64.ALU_CMP,B64,RAX,65535)
+}else if sub{
+// `a - b` overflows where `a ^ b` and `a ^ r` are negative.
+self.a.movaps_rr(13,0)
+self.a.vop(x64.Vop.VSub,p,0,1)
+self.a.movaps_rr(14,13)
+self.a.vop(x64.Vop.VXor,p,14,1)
+self.a.vop(x64.Vop.VXor,p,13,0)
+self.a.vop(x64.Vop.VAnd,p,13,14)
+self.a.vmask(p,RAX,13,14)
+self.a.test_rr(B64,RAX,RAX)
+}else{
+// `a + b` overflows where `a ^ r` and `b ^ r` are negative.
+self.a.movaps_rr(13,0)
+self.a.vop(x64.Vop.VAdd,p,0,1)
+self.a.vop(x64.Vop.VXor,p,13,0)
+self.a.movaps_rr(14,1)
+self.a.vop(x64.Vop.VXor,p,14,0)
+self.a.vop(x64.Vop.VAnd,p,13,14)
+self.a.vmask(p,RAX,13,14)
+self.a.test_rr(B64,RAX,RAX)
+}
+self.trap_if(x64.CC_NE,"integer overflow")
+}else if["add","sub","mul","div","wrap_add","wrap_sub","and","or","xor","min","max"].contains(op){
+self.vload(0,args[0])
+self.vload(1,args[1])
+let o=match op{
+"add"=>x64.Vop.VAdd
+"wrap_add"=>x64.Vop.VAdd
+"sub"=>x64.Vop.VSub
+"wrap_sub"=>x64.Vop.VSub
+"mul"=>x64.Vop.VMul
+"div"=>x64.Vop.VDiv
+"and"=>x64.Vop.VAnd
+"or"=>x64.Vop.VOr
+"xor"=>x64.Vop.VXor
+"min"=>x64.Vop.VMin
+_=>x64.Vop.VMax
+}
+self.a.vop(o,p,0,1)
+}else if op=="select"{
+// (mask & a) | (!mask & b)
+self.vload(0,args[0])
+self.vload(1,args[1])
+self.vload(13,args[2])
+self.a.movaps_rr(14,0)
+self.a.vop(x64.Vop.VAnd,p,14,1)
+self.a.vop(x64.Vop.VAndNot,p,0,13)
+self.a.vop(x64.Vop.VOr,p,0,14)
+}else if op=="mask"{
+self.vload(0,args[0])
+self.a.vmask(p,RAX,0,13)
+self.store(v,RAX)
+return
+}else if fl{
+// `pred`: 0 equal, 1 less, 2 less or equal, 4 not equal; greater ones swap the operands.
+let swap=op=="cmp_gt"or op=="cmp_ge"
+let pred=match op{
+"cmp_eq"=>0
+"cmp_ne"=>4
+"cmp_lt"=>1
+"cmp_le"=>2
+"cmp_gt"=>1
+_=>2
+}
+self.vload(0,if swap{args[1]}else{args[0]})
+self.vload(1,if swap{args[0]}else{args[1]})
+self.a.vcmpf(p,pred,0,1)
+}else{
+// Equality or `>` (signed; unsigned bytes), the operands swapped for `<`, then negated.
+let swap=op=="cmp_lt"or op=="cmp_ge"
+let gt=not(op=="cmp_eq"or op=="cmp_ne")
+let neg=op=="cmp_ne"or op=="cmp_le"or op=="cmp_ge"
+self.vload(0,if swap{args[1]}else{args[0]})
+self.vload(1,if swap{args[0]}else{args[1]})
+if not gt{
+if lane==types.Lane.Long{
+self.a.veq_q(0,1,13)
+}else{
+self.a.vop(x64.Vop.VEq,p,0,1)
+}
+}else if lane==types.Lane.Long{
+self.a.vgt_q(0,1,13,14)
+}else if lane==types.Lane.Byte{
+self.a.vgt_ub(0,1,13)
+}else{
+self.a.vop(x64.Vop.VGt,p,0,1)
+}
+if neg{
+self.a.vnot(0,13)
+}
+}
+self.vstore(v,0)
+}
+// `v[i]` of a vector, and `v[i] = x` (a new vector), in memory: the vector's own slots, or the two slots
+// at `lane_base`.
+fn lane(mut self,v:Int,lane:types.Lane,args:List[Int]){
+let set=args.len()==3
+var base=self.vmem(self.lane_base)
+var in_place=false
+if not set{
+match self.loc[args[0]]{
+LocStack(i)=>{
+base=self.vmem(i)
+in_place=true
+}
+_=>{}
+}
+}
+if not in_place{
+self.vload(0,args[0])
+self.a.movdqu_store(base,0)
+}
+var b=0
+var disp=0
+match base{
+MBase(r,_,d)=>{
+b=r
+disp=d
+}
+_=>{}
+}
+let w=types.lane_bits(lane)/8
+let n=types.lane_count(lane)
+var at=x64.mem_base(b,disp)
+if self.has_imm[args[1]]and self.imm[args[1]]>=0 and self.imm[args[1]]<n{
+at=x64.mem_base(b,disp+self.imm[args[1]]*w)
+}else{
+let i=self.src(args[1],RCX)
+self.a.alu_ri(x64.ALU_CMP,B64,i,n)
+self.trap_if(x64.CC_AE,"index out of bounds")
+at=x64.mem_indexed(b,i,w,disp)
+}
+let size=if lane==types.Lane.Byte{B8}else if w==4{B32}else{B64}
+if set{
+if lane==types.Lane.Single{
+self.fload(1,args[2])
+self.a.cvtsd2ss(1,1)
+self.a.movss_store(at,1)
+}else if lane==types.Lane.Double{
+self.fload(1,args[2])
+self.a.movsd_store(at,1)
+}else{
+let x=self.src(args[2],RAX)
+self.a.store(size,at,x)
+}
+self.a.movdqu_load(0,base)
+self.vstore(v,0)
+return
+}
+if lane==types.Lane.Single{
+self.a.movss_load(0,at)
+self.a.cvtss2sd(0,0)
+self.fstore(v,0)
+}else if lane==types.Lane.Double{
+self.a.movsd_load(0,at)
+self.fstore(v,0)
+}else{
+let r=self.dest(v)
+if lane==types.Lane.Word{
+self.a.load_signed(size,r,at)
+}else{
+self.a.load(size,r,at)
+}
+self.store(v,r)
+}
+}
 fn builtin(mut self,v:Int,name:Str,args:List[Int]){
 let h=self.h
+match vector_op(name){
+some(lo)=>{
+self.vector(v,lo.0,lo.1,args)
+return
+}
+none=>{}
+}
+if name=="index"or name=="index_set"{
+match types.vector_lane(self.f.ty(args[0])){
+some(l)=>{
+self.lane(v,l,args)
+return
+}
+none=>{}
+}
+}
+if name=="Int.trailing_zeros"{
+let x=self.src(args[0],RCX)
+let w=self.dest(v)
+self.a.tzcnt(w,x,SCRATCH)
+self.store(v,w)
+return
+}
 match name{
 // The second part of the pair the call before returned, and of the pair this block returns.
 "pair.second"=>self.store(v,RDX)
@@ -5269,7 +5676,7 @@ a.shim=a.new_label()
 let hl=runtime.new_helpers(mut a)
 let sy=sys.new_sys(mut a)
 let nt=netsys.new_net(mut a)
-var g=Gen{cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,has_imm:[],imm:[],elided:[],cold:[],use_rt:rt,rt:runtime.Runtime{print:0,eprint:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0},h:hl,funcs:funcs,drops:[],pending_drops:[],thunks:[],pending_thunks:[],unit_variants:[],sy:sy,uses_sys:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],files:[],index:0,at:0,no_overflow:[],consts:[],ends:Map.new(),unique:[]}
+var g=Gen{cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,has_imm:[],imm:[],elided:[],cold:[],use_rt:rt,rt:runtime.Runtime{print:0,eprint:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0},h:hl,funcs:funcs,drops:[],pending_drops:[],thunks:[],pending_thunks:[],unit_variants:[],sy:sy,uses_sys:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],files:[],index:0,at:0,no_overflow:[],consts:[],ends:Map.new(),unique:[],lane_base:0}
 return g
 }
 pub const TARGET_LINUX=0

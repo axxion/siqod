@@ -16,7 +16,7 @@ i+=1
 Top-level statements are the body of `main` (the file then cannot define `fn main`); items may come before or after them. Effects are inferred.
 
 - A file is a module. `main` is the entry point; it needs no `pub` and no effect list. `siq run file.sq -- args`, `siq build file.sq`.
-- Always in scope: `print(value)` (any `Show` value), `args()`, `arg(i)` (`""` when absent), `min(a,b)`, `max(a,b)`, `abs(n)`, `gcd(a,b)`, `pow(n,e)`; `io.` and `env.` members need no `use`. A local may take these names. `s.int()` is `s.parse_int().unwrap_or(0)`, `s.int_or(d)` uses `d`; `s.float_or(0.0)` likewise.
+- Always in scope: `print(value)` (any `Show` value), `args()`, `arg(i)` (`""` when absent), `min(a,b)`, `max(a,b)`, `abs(n)`, `gcd(a,b)`, `pow(n,e)`; `io.` and `env.` members need no `use`. A local may take these names. `s.int()` is `s.parse_int().unwrap_or(0)`.
 - `use std.<module>` imports a library module; members are reached as `module.name`. In a package, `use pkg.net.http` imports `src/net/http.sq`; only its `pub` items are visible.
 - No semicolons: a newline ends a statement. Braces delimit blocks. Write code in the compact layout shown in every block (the fewest tokens; `siq fmt` makes it): no indentation, no blank lines, a space only where two tokens would otherwise merge (`a+b==c`, `f(x,y)`, `if x{`, `}else{`, but `let x`).
 - Comments: `//` and `///` (documentation). No block comments.
@@ -45,7 +45,7 @@ No shadowing: a name has one meaning per function (`let x` twice is an error). U
 
 - No implicit conversions. Convert numbers with `x.to[Float]()`, `n.to[I32]()`: floats truncate toward zero; a value that does not fit panics.
 - Integer literals never become floats (`2.0`, not `2`). Overflow, division by zero and out-of-bounds indexing panic; `a.wrap_add(b)`, `wrap_sub`, `wrap_mul` wrap instead.
-- As in Python: `a + b` joins two `Str` or two lists (also `s += t`), `s * n` and `n * xs` repeat (`[0] * n`), `a ** n` is the power (`Int ** Int`, `Float ** Int`; right-associative, binds tighter than a unary minus: `-2 ** 2` is `-4`; a negative `Int` exponent and overflow panic).
+- As in Python: `a + b` joins two `Str` or two lists (also `s += t`), `s * n` and `n * xs` repeat (`[0] * n`), `a ** n` is the power (`Int ** Int`, `Float ** Int`; `-2 ** 2` is `-4`; a negative exponent panics).
 - Floats print in the shortest exact form: `0.1`, `1.0`, `1e16`.
 - Strings interpolate with braces: `"total: {a + b}"`. Write `\{` for a literal brace (regex counts too: `"a\{2,5}"`). Strings inside braces need no escaping: `"{xs.join(", ")}"`.
 - `let` binds once; `var` can be reassigned (`=`, `+=`, `-=`, `*=`, `/=`, `%=`).
@@ -108,8 +108,8 @@ twice(inc,c)+add(1,2)
 
 - Parameters are read-only by default. `mut p: T` lets the function change the caller's variable; the call says `f(mut x)` and `x` must be a `var`. `own p: T` takes ownership; the call says `f(own x)`.
 - Closures: `|x| x + 1`, `|a, b| { ... }`, `|| 0`. Their type is written `|Int| -> Int`.
-- `_` inside a call argument makes the argument a closure: `xs.map(_ * 2)`, `xs.filter(_ > 3)`, `xs.sort_by(_.len())`, `xs.fold(0, _ + _)` (each `_` is the next parameter; one `_` per use). `xs.map(add(_, 1))` is `xs.map(|x| add(x, 1))`. `_` anywhere else, or inside a written closure `|x| ...`, is an error (E0113); in patterns `_` still ignores a value.
-- A closure parameter may destructure a tuple: `pairs.map(|(i, x)| i * x)`, `fold(0, |acc, (a, b)| acc + a * b)`. `for (i, x) in xs.enumerate()` does the same in loops.
+- `_` inside a call argument makes the argument a closure: `xs.map(_ * 2)`, `xs.filter(_ > 3)`, `xs.sort_by(_.len())`, `xs.fold(0, _ + _)` (each `_` is the next parameter). `xs.map(add(_, 1))` is `xs.map(|x| add(x, 1))`. `_` anywhere else, or inside a written closure `|x| ...`, is an error (E0113); in patterns `_` still ignores a value.
+- A closure parameter may destructure a tuple: `pairs.map(|(i, x)| i * x)`; loops too: `for (i, x) in xs.enumerate()`.
 
 ## Structs, enums, matching
 
@@ -282,7 +282,7 @@ Res[T,E]: unwrap()  expect(why)  unwrap_or(x)  is_ok()  is_err()  ok() -> Opt[T]
 numbers:  x.to[T]()   Int: abs()  min(b)  max(b)  pow(e)  gcd(b)  digits() -> List[Int]  radix(base) -> Str  bin()  hex()
 ```
 
-Use these, not loops: `xs.sum()`, `xs.prod()`, `xs.max_by(_.len())` (largest key; `min_by` likewise), `xs.sort_by(_.1)`, `abs(n)`, `for (i, x) in xs.enumerate()`. A `Set` or `Map` may have tuple keys (grids): `seen.insert((y, x))`, `for (dy, dx) in [(-1, 0), (1, 0), (0, -1), (0, 1)]`.
+Use these, not loops: `xs.sum()`, `xs.prod()`, `xs.max_by(_.len())` (largest key; `min_by` likewise), `xs.sort_by(_.1)`, `abs(n)`. A `Set` or `Map` may have tuple keys (grids): `seen.insert((y, x))`.
 
 `split("")` splits on runs of whitespace; `trim`, `upper`, `lower` act on ASCII. Slices `s[a..b]`, `xs[a..b]` count characters and elements and panic when out of bounds.
 `a..b` and `a..=b` are also lists of the values: `(1..=n).filter(..).sum()`. The last line of a loop body or of an `if` without `else` may have any type; it is dropped.
@@ -294,7 +294,7 @@ Use these, not loops: `xs.sum()`, `xs.prod()`, `xs.max_by(_.len())` (largest key
 | `std.fs` | `read_text`, `write_text`, `append_text`, `remove`, `create_dir`, `list_dir` (all return `Res[_, fs.Err]`), `exists(path) -> Bool`; `fs.Err` is `NotFound(path)`, `Denied(path)`, `Exists(path)`, `Other(path, message)` |
 | `std.time` | `now() -> time.Instant`, `elapsed(start) -> time.Duration`, `unix_millis()`, `sleep(d)` (all `!time`); `time.Duration.from_secs(n)` / `from_millis` / `from_nanos`, `d.secs()` / `millis()` / `nanos()`, `plus`, `minus`; `later.since(earlier)` |
 | `std.json` | `parse(text) -> Res[json.Value, json.Err]`, `print(v) -> Str`; `encode(x) -> Str`, `decode[T](text) -> Res[T, json.Err]` for types with `@derive(Json)`, numbers, `Bool`, `Str`, lists, `Opt`; `json.Value` is `Null`, `Boolean(b)`, `Number(x)`, `Text(s)`, `Items(xs)`, `Fields(members)` with `get(key)`, `at(i)`, `as_int()`, `as_float()`, `as_text()`, `as_bool()` |
-| `std.task` | `task.scope(\|s\| ...)` runs a body and waits for its tasks; `s.spawn(\|\| ...) -> task.Handle[T]`, `h.join() -> T`; `task.channel() -> task.Channel[T]` with `send(x)`, `recv() -> Opt[T]` (`none` once closed and empty), `close()`; `task.yield_now()`; `task.sleep(ms)`; `task.select(channels) -> Opt[(Int, T)]` (first ready channel; `none` when all are closed); `task.par_map(xs, f)` (a task per element, in order). Waiting needs `!async` |
+| `std.task` | `task.scope(\|s\| ...)` runs a body and waits for its tasks; `s.spawn(\|\| ...) -> task.Handle[T]`, `h.join() -> T`; `task.channel() -> task.Channel[T]` with `send(x)`, `recv() -> Opt[T]` (`none` once closed and empty), `close()`; `task.yield_now()`; `task.sleep(ms)`; `task.select(channels) -> Opt[(Int, T)]` (first ready; `none` when all closed); `task.par_map(xs, f)` (a task per element, in order). Waiting needs `!async` |
 | `std.math` | `PI`, `E`, `clamp`, `abs_float`, `sqrt` |
 | `std.net` | `connect(host, port)` (IPv4, IPv6), `listen(host, port)` -> `Res[_, net.Err]`; `c.read()` (`""` at end), `read_all()`, `write(s)`, `read_bytes()`, `write_bytes(b)`, `close()`; `l.accept()`, `l.port()`; limits: `connect_within(host, port, ms)`, `c.with_timeout(ms)` (also `l.`) |
 | `std.http` | `get(url)` (`http://`, `https://`), `post(url, text)`, `send(method, url, headers, bytes)` -> `Res[http.Response, _]` (`status`, `text()`, `body` bytes, `header(k)`); `var c=http.client()` keeps connections: `c.get(url)`; `http.listen(host, port)?.serve(\|req\| http.reply(200, text))` (concurrently); `req.method`, `path`, `query`, `text()` |
@@ -326,6 +326,7 @@ cbrt(x)+sum.to[Float]()
 
 - `extern "c" { }` declares C functions (a trailing `...`: variadic); `@link("name")` picks the library (default: C runtime). Calls need `unsafe { }` and `!ffi !unsafe`.
 - `Ptr[T]`: `Ptr.null()`, `Ptr.alloc(n)`, `p.read()`, `p.write(v)`, `p.offset(n)`, `p.free()`, `p.is_null()`, `p.addr()`; `"text".to_c()` and `Str.from_c(p)` convert strings. `T` is a number, `Bool`, `Char`, `Ptr` or a `@layout(c)` struct.
+- SIMD: `U8x16 I32x4 I64x2 F32x4 F64x2`, in registers only (never inside other values). `T.splat(x)`, `T.of(a,b)`, `I64x2.load(xs,i)`, `U8x16.load(bytes,i)`, `v[i]`; lane-wise `+ - * / & | ^`; `a.cmp_eq(b)` (`ne lt le gt ge`) gives a mask: `m.mask()`, `m.select(a,b)`; `sum()`, `to_list()`.
 
 ## Common mistakes
 

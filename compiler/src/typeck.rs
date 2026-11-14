@@ -122,6 +122,8 @@ pub struct Checker<'a> {
     method_modes: HashMap<(u32, u32), Vec<ParamMode>>,
     /// Explicit generic arguments of a method, keyed by the span of its `recv.name`: `x.to[F64]()`.
     method_generics: Option<((u32, u32), Vec<TyId>)>,
+    /// The spans of closure expressions.
+    closures: Vec<(u32, u32)>,
     pending: Vec<Pending>,
     try_convs: HashMap<(u32, u32), TryConv>,
     self_modes: HashMap<(u32, u32), ParamMode>,
@@ -152,6 +154,7 @@ pub fn check(module: &Module, res: &Resolution, cx: &mut TyCtx, diags: &mut Vec<
         method_targets: HashMap::new(),
         callee: None,
         method_generics: None,
+        closures: vec![],
         origin: None,
         fn_decls: module
             .items
@@ -608,11 +611,22 @@ impl<'a> Checker<'a> {
             }
         }
         self.check_patterns();
-        let keys: Vec<_> = self.expr_types.keys().copied().collect();
+        let mut keys: Vec<_> = self.expr_types.keys().copied().collect();
+        keys.sort();
+        let mut reported = vec![];
         for k in keys {
             let t = self.expr_types[&k];
             let z = self.zonk(t);
             self.expr_types.insert(k, z);
+            // A SIMD vector inside a value's type (a list of vectors, a closure taking one); functions
+            // named in calls may take and return vectors.
+            if self.cx.nests_vector(z) && (!matches!(self.cx.get(z), Ty::Fn { .. }) || self.closures.contains(&k)) && !reported.contains(&z) {
+                reported.push(z);
+                self.diags.push(
+                    Diag::error("E0456", Span::new(k.0, k.1), format!("`{}` holds a SIMD vector, which cannot be part of another value", self.cx.show(z)))
+                        .note("vectors live in registers: keep them in locals and parameters, and take their lanes with `v.to_list()`"),
+                );
+            }
         }
         let mut local_types = vec![];
         for i in 0..self.locals.len() {
@@ -689,6 +703,12 @@ impl<'a> Checker<'a> {
             Ty::Var(_) => true,
             _ => false,
         }
+    }
+
+    /// `v += w` and `v -= w` of vectors, `*=` and `/=` of float vectors.
+    fn vector_assign(&mut self, op: AssignOp, t: TyId) -> bool {
+        let t = self.shallow(t);
+        self.cx.vector(t).is_some_and(|l| matches!(op, AssignOp::Add | AssignOp::Sub) || l.float() && matches!(op, AssignOp::Mul | AssignOp::Div))
     }
 
     fn is_integer(&mut self, t: TyId) -> bool {
@@ -951,7 +971,7 @@ impl<'a> Checker<'a> {
                 let vt = self.check_expr(value, Some(if seq && *op == AssignOp::Mul { self.cx.common.int } else { pt }));
                 let mut bad_type = false;
                 if seq && matches!(op, AssignOp::Add | AssignOp::Mul) {
-                } else if *op != AssignOp::Set && !self.is_numeric(pt) {
+                } else if *op != AssignOp::Set && !self.is_numeric(pt) && !self.vector_assign(*op, pt) {
                     let s = self.show(pt);
                     self.diags.push(Diag::error("E0401", place.span, format!("compound assignment needs a numeric type, found `{s}`")));
                     bad_type = true;
@@ -1461,7 +1481,10 @@ impl<'a> Checker<'a> {
                 if contains_break(body) { bt } else { c.never }
             }
             ExprKind::Block(b) | ExprKind::Unsafe(b) => self.check_block(b, expected),
-            ExprKind::Closure { params, ret, body } => self.closure(params, ret.as_ref(), body, expected),
+            ExprKind::Closure { params, ret, body } => {
+                self.closures.push((e.span.lo, e.span.hi));
+                self.closure(params, ret.as_ref(), body, expected)
+            }
             ExprKind::Return(v) => {
                 let ret = self.fcx.last().map(|f| f.ret).unwrap_or(c.unit);
                 match v {
@@ -1660,7 +1683,9 @@ impl<'a> Checker<'a> {
                 } else {
                     self.check_expr(rhs, Some(lt));
                 }
-                if !self.is_integer(lt) {
+                let sl = self.shallow(lt);
+                let int_vector = !matches!(op, BinOp::Shl | BinOp::Shr) && self.cx.vector(sl).is_some_and(|l| !l.float());
+                if !self.is_integer(lt) && !int_vector {
                     let s = self.show(lt);
                     self.diags.push(Diag::error("E0401", e.span, format!("bit operations need integers, found `{s}`")));
                 }
@@ -2145,9 +2170,12 @@ impl<'a> Checker<'a> {
     /// The type a built-in type name denotes, with fresh arguments: `Float`, `Ptr`.
     fn builtin_type(&mut self, name: &str) -> Option<TyId> {
         let c = self.cx.common;
-        if let Some(&(_, b, arity)) = Builtin::ALL.iter().find(|(n, _, _)| *n == name) {
+        if let Some(&(_, b, arity)) = Builtin::ALL.iter().find(|(n, b, _)| *n == name && *b != Builtin::Vec) {
             let args = (0..arity).map(|_| self.fresh()).collect();
             return Some(self.cx.intern(Ty::Builtin(b, args)));
+        }
+        if let Some(&(_, lane, _)) = crate::types::VECTORS.iter().find(|v| v.0 == name) {
+            return Some(self.cx.vector_ty(lane));
         }
         Some(match name {
             "Str" => c.str,
@@ -2349,7 +2377,7 @@ impl<'a> Checker<'a> {
     fn elem_type(&mut self, iter: &Expr, it: TyId) -> TyId {
         let t = self.shallow(it);
         match self.cx.get(t).clone() {
-            Ty::Builtin(Builtin::List | Builtin::Array | Builtin::Slice | Builtin::Range | Builtin::Vec, a) => a[0],
+            Ty::Builtin(Builtin::List | Builtin::Array | Builtin::Slice | Builtin::Range, a) => a[0],
             Ty::Str => self.cx.common.char,
             Ty::Bytes => self.cx.common.int,
             Ty::Var(_) | Ty::Error => self.fresh(),
@@ -2458,6 +2486,11 @@ impl<'a> Checker<'a> {
                 // Prelude enums: Opt, Res, Order.
                 let is_opt = *id == self.cx.opt;
                 if has(VALUE) && (tr != "Default" || is_opt) { self.all_impl(args, tr) } else { Some(false) }
+            }
+            Ty::Builtin(Builtin::Vec, args) => {
+                // SIMD vectors: lane-wise arithmetic (`*` and `/` of floats), equality of all lanes, shown as a list.
+                let float = matches!(self.cx.get(args[0]), Ty::Float(_));
+                Some(matches!(tr, "Eq" | "Show" | "Clone" | "Send" | "Add" | "Sub") || float && matches!(tr, "Mul" | "Div"))
             }
             Ty::Builtin(b, args) => match b {
                 Builtin::List | Builtin::Array | Builtin::Slice | Builtin::Vec => {

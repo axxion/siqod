@@ -31,6 +31,7 @@ pub const MODULES: &[(&str, &str)] = &[
     ("date", include_str!("../std/date.sq")),
     ("cli", include_str!("../std/cli.sq")),
     ("log", include_str!("../std/log.sq")),
+    ("simd", include_str!("../std/simd.sq")),
     ("prelude", include_str!("../std/prelude.sq")),
 ];
 
@@ -105,6 +106,10 @@ fn wanted(module: &Module, text: &str) -> Vec<&'static str> {
     }
     if mentions(text, "math", '.') {
         add("math", &mut out);
+    }
+    // The methods of the SIMD vector types written in Siqod, for a program that names one.
+    if crate::types::VECTORS.iter().any(|v| text.contains(v.0)) {
+        add("simd", &mut out);
     }
     // Modules the linked ones build on, after them.
     let mut i = 0;

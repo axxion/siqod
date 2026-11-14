@@ -85,6 +85,8 @@ pub struct ImplDef {
 pub enum Head {
     Adt(AdtId),
     Builtin(Builtin),
+    /// A SIMD vector type, by its lanes.
+    Vector(crate::types::Lane),
     Int(IntTy),
     Float(FloatTy),
     Bool,
@@ -242,9 +244,36 @@ impl TyCtx {
         display(&self.types, &self.adts, id)
     }
 
+    /// The lanes of a SIMD vector type.
+    pub fn vector(&self, t: TyId) -> Option<crate::types::Lane> {
+        match self.get(t) {
+            Ty::Builtin(Builtin::Vec, a) if a.len() == 2 => crate::types::Lane::of(self.get(a[0])),
+            _ => None,
+        }
+    }
+
+    /// The vector type of these lanes.
+    pub fn vector_ty(&mut self, lane: crate::types::Lane) -> TyId {
+        let l = self.intern(lane.ty());
+        let n = self.intern(Ty::Const(lane.count() as u64));
+        self.intern(Ty::Builtin(Builtin::Vec, vec![l, n]))
+    }
+
+    /// Whether a SIMD vector is part of `t` (a list of vectors, a tuple with one); a vector itself is not.
+    pub fn nests_vector(&self, t: TyId) -> bool {
+        let has = |x: &TyId| self.vector(*x).is_some() || self.nests_vector(*x);
+        match self.get(t) {
+            Ty::Builtin(Builtin::Vec, _) => false,
+            Ty::Tuple(ts) | Ty::Adt(_, ts) | Ty::Builtin(_, ts) => ts.iter().any(has),
+            Ty::Fn { params, ret, .. } => params.iter().any(has) || has(ret),
+            _ => false,
+        }
+    }
+
     pub fn head(&self, t: TyId) -> Option<Head> {
         Some(match self.get(t) {
             Ty::Adt(id, _) => Head::Adt(*id),
+            Ty::Builtin(Builtin::Vec, _) if self.vector(t).is_some() => Head::Vector(self.vector(t).unwrap()),
             Ty::Builtin(b, _) => Head::Builtin(*b),
             Ty::Int(i) => Head::Int(*i),
             Ty::Float(f) => Head::Float(*f),
@@ -467,7 +496,7 @@ impl<'a> Collector<'a> {
                         let (fields, named) = match &v.kind {
                             ast::VariantKind::Unit => (vec![], false),
                             ast::VariantKind::Tuple(tys) => (
-                                tys.iter().map(|t| FieldDef { name: String::new(), ty: self.lower(t, &env), public: true }).collect(),
+                                tys.iter().map(|t| FieldDef { name: String::new(), ty: self.inner(t, &env), public: true }).collect(),
                                 false,
                             ),
                             ast::VariantKind::Struct(fs) => (self.fields(fs, &env), true),
@@ -749,7 +778,20 @@ impl<'a> Collector<'a> {
     }
 
     fn fields(&mut self, fs: &[ast::Field], env: &Env) -> Vec<FieldDef> {
-        fs.iter().map(|f| FieldDef { name: f.name.name.clone(), ty: self.lower(&f.ty, env), public: f.vis != Vis::Private }).collect()
+        fs.iter().map(|f| FieldDef { name: f.name.name.clone(), ty: self.inner(&f.ty, env), public: f.vis != Vis::Private }).collect()
+    }
+
+    /// A type that is part of another one (an argument, a tuple part, a field): never a SIMD vector,
+    /// which lives in a register.
+    fn inner(&mut self, t: &ast::Type, env: &Env) -> TyId {
+        let ty = self.lower(t, env);
+        if self.cx.vector(ty).is_some() {
+            self.diags.push(
+                Diag::error("E0456", t.span, format!("`{}` is a SIMD vector and cannot be part of another type", self.cx.show(ty)))
+                    .note("vectors live in registers: keep them in locals and parameters, and take their lanes with `v.to_list()`"),
+            );
+        }
+        ty
     }
 
     pub fn fn_sig(&mut self, f: &ast::FnDecl, outer: &Env, public: bool, is_extern: bool) -> FnSig {
@@ -844,7 +886,7 @@ impl<'a> Collector<'a> {
         let mut out = vec![];
         for (i, a) in args.iter().enumerate() {
             match (a, Some(i) == const_at) {
-                (TypeArg::Type(t), false) => out.push(self.lower(t, env)),
+                (TypeArg::Type(t), false) => out.push(self.inner(t, env)),
                 (TypeArg::Const(e), true) => match &e.kind {
                     ast::ExprKind::Int(v) if *v <= u64::MAX as u128 => out.push(self.cx.intern(Ty::Const(*v as u64))),
                     _ => {
@@ -871,12 +913,12 @@ impl<'a> Collector<'a> {
             TypeKind::Unit => self.cx.common.unit,
             TypeKind::Error => self.cx.common.error,
             TypeKind::Tuple(ts) => {
-                let ts = ts.iter().map(|t| self.lower(t, env)).collect();
+                let ts = ts.iter().map(|t| self.inner(t, env)).collect();
                 self.cx.intern(Ty::Tuple(ts))
             }
             TypeKind::Fn { params, ret, effects } => {
-                let params = params.iter().map(|t| self.lower(t, env)).collect();
-                let ret = self.lower(ret, env);
+                let params = params.iter().map(|t| self.inner(t, env)).collect();
+                let ret = self.inner(ret, env);
                 self.cx.intern(Ty::Fn { params, ret, effects: norm_effects(effects) })
             }
             TypeKind::SelfType => env.self_ty.unwrap_or_else(|| self.cx.intern(Ty::Param("Self".into()))),
@@ -923,13 +965,19 @@ impl<'a> Collector<'a> {
                     }
                     return self.cx.intern(p);
                 }
+                if let Some(&(_, lane, _)) = crate::types::VECTORS.iter().find(|v| v.0 == name) {
+                    if !args.is_empty() {
+                        self.arity_err(span, name, 0, args.len());
+                    }
+                    return self.cx.vector_ty(lane);
+                }
                 if env.generics.iter().any(|g| g == name) {
                     if !args.is_empty() {
                         self.err("E0300", span, format!("generic parameter `{name}` cannot take arguments"));
                     }
                     return self.cx.intern(Ty::Param(name.to_string()));
                 }
-                if let Some(&(_, b, arity)) = Builtin::ALL.iter().find(|(n, _, _)| *n == name) {
+                if let Some(&(_, b, arity)) = Builtin::ALL.iter().find(|(n, b, _)| *n == name && *b != Builtin::Vec) {
                     if args.len() != arity {
                         self.arity_err(span, name, arity, args.len());
                         return self.cx.common.error;

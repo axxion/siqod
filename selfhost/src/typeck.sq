@@ -80,6 +80,8 @@ pub local_types:List[types.Ty]
 pub method_generics:Opt[(Int,List[types.Ty])]
 pub pending:List[Pending]
 pub callee:Opt[Int]
+// The keys of closure expressions.
+pub closures:List[Int]
 // Functions with `requires` (checked against literal arguments, not ported yet).
 pub fn_decls:Map[Str,ast.FnDecl]
 pub struct_decls:Map[Str,ast.StructDecl]
@@ -246,7 +248,7 @@ var locals:List[Opt[types.Ty]]=[]
 for _l in r.locals{
 locals.push(none)
 }
-Ck{cx:cx,uses:r.uses,rlocals:r.locals,vars:[],kinds:[],locals:locals,expr_types:Map.new(),recorded:[],fcx:[],method_modes:Map.new(),self_modes:Map.new(),method_targets:Map.new(),try_convs:Map.new(),local_types:[],method_generics:none,pending:[],callee:none,fn_decls:fn_decls,struct_decls:struct_decls,const_decls:const_decls,bail:false,checked:[],origin:none}
+Ck{cx:cx,uses:r.uses,rlocals:r.locals,vars:[],kinds:[],locals:locals,expr_types:Map.new(),recorded:[],fcx:[],method_modes:Map.new(),self_modes:Map.new(),method_targets:Map.new(),try_convs:Map.new(),local_types:[],method_generics:none,pending:[],callee:none,closures:[],fn_decls:fn_decls,struct_decls:struct_decls,const_decls:const_decls,bail:false,checked:[],origin:none}
 }
 impl Ck{
 // ------------------------------------------------------------ inference variables
@@ -598,6 +600,21 @@ TVar(_)=>true
 _=>false
 }
 }
+/// `v += w` and `v -= w` of vectors, `*=` and `/=` of float vectors.
+fn vector_assign(self,op:ast.AssignOp,t:types.Ty)->Bool{
+match types.vector_lane(self.shallow(t)){
+some(l)=>{
+match op{
+Add=>true
+Sub=>true
+Mul=>types.lane_float(l)
+Div=>types.lane_float(l)
+_=>false
+}
+}
+none=>false
+}
+}
 fn is_integer(mut self,t0:types.Ty)->Bool{
 match self.shallow(t0){
 TInt(_)=>true
@@ -728,7 +745,7 @@ hint=types.Ty.TInt(types.IntTy.I64)
 }
 let _vt=self.check_expr(value,some(hint))
 var bad_type=false
-if not plain and not(seq and(is_add or is_mul))and not self.is_numeric(pt){
+if not plain and not(seq and(is_add or is_mul))and not self.is_numeric(pt)and not self.vector_assign(op,pt){
 let sh=self.show(pt)
 self.err("E0401",place.span.lo,place.span.hi,"compound assignment needs a numeric type, found `{sh}`")
 bad_type=true
@@ -1433,7 +1450,10 @@ if contains_break(body){bt}else{types.Ty.TNever}
 }
 BlockExpr(b)=>self.check_block(b,expected)
 Unsafe(b)=>self.check_block(b,expected)
-Closure{params,ret,body}=>self.closure(params,ret,body,expected)
+Closure{params,ret,body}=>{
+self.closures.push(key(e.span.lo,e.span.hi))
+self.closure(params,ret,body,expected)
+}
 Return(v)=>{
 let ret=self.cur_ret()
 match v{
@@ -1590,7 +1610,11 @@ let _t=self.check_expr(rhs,some(r))
 }else{
 let _t=self.check_expr(rhs,some(lt))
 }
-if not self.is_integer(lt){
+let int_vector=not shift and match types.vector_lane(self.shallow(lt)){
+some(l)=>not types.lane_float(l)
+none=>false
+}
+if not self.is_integer(lt)and not int_vector{
 let sh=self.show(lt)
 self.err("E0401",e.span.lo,e.span.hi,"bit operations need integers, found `{sh}`")
 }
@@ -2425,6 +2449,10 @@ return some(types.Ty.TBuiltin(b,args))
 }
 none=>{}
 }
+match types.lane_by_name(name){
+some(l)=>return some(types.vector_ty(l))
+none=>{}
+}
 match name{
 "Str"=>some(types.Ty.TStr)
 "Bytes"=>some(types.Ty.TBytes)
@@ -2708,7 +2736,6 @@ List=>return a[0]
 Array=>return a[0]
 Slice=>return a[0]
 Range=>return a[0]
-Vec=>return a[0]
 _=>{}
 }
 }
@@ -2872,7 +2899,14 @@ match b{
 List=>self.coll_impl(b,args,tr,coll)
 Array=>self.coll_impl(b,args,tr,coll)
 Slice=>self.coll_impl(b,args,tr,coll)
-Vec=>self.coll_impl(b,args,tr,coll)
+// SIMD vectors: lane-wise arithmetic (`*` and `/` of floats), equality of all lanes, shown as a list.
+Vec=>{
+let float=match args[0]{
+TFloat(_)=>true
+_=>false
+}
+some(["Eq","Show","Clone","Send","Add","Sub"].contains(tr)or float and(tr=="Mul"or tr=="Div"))
+}
 Range=>some(["Eq","Show","Clone","Send"].contains(tr))
 Ref=>some(["Clone","Eq"].contains(tr))
 Weak=>some(["Clone","Eq"].contains(tr))
@@ -3645,9 +3679,23 @@ self.vars.set(v,some(t_float()))
 }
 }
 self.check_patterns()
+var reported:List[types.Ty]=[]
 for en in self.expr_types.entries(){
 let z=self.zonk(en.1)
 let _p=self.expr_types.insert(en.0,z)
+// A SIMD vector inside a value's type (a list of vectors, a closure taking one); functions named in
+// calls may take and return vectors.
+let is_fn=match z{
+TFn(_,_,_)=>true
+_=>false
+}
+if types.nests_vector(z)and(not is_fn or self.closures.contains(en.0))and not reported.contains(z){
+reported.push(z)
+let lo=en.0/4294967296
+var d=diag.error("E0456",lo,en.0-lo*4294967296,"`{self.show(z)}` holds a SIMD vector, which cannot be part of another value")
+d.note("vectors live in registers: keep them in locals and parameters, and take their lanes with `v.to_list()`")
+self.cx.findings.push(d)
+}
 }
 self.local_types=[]
 for l in self.locals{

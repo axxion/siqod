@@ -574,6 +574,14 @@ fn power_of_two_and_negative_divisors_agree_with_the_interpreter() {
     assert!(out.contains("int -7: -3 -1 -1 -3 0 -7 0 -7"), "{out}");
 }
 
+/// SIMD vectors (V.1): every operation of the five vector types, overflow checks, lanes, loads, vectors in
+/// registers, in frame slots across calls and carried by loops; the output is checked against `simd.out`.
+#[test]
+fn simd_vectors() {
+    let out = same("simd", include_str!("lib/simd.sq"));
+    assert_eq!(out, include_str!("lib/simd.out").replace("\r\n", "\n"));
+}
+
 #[test]
 fn float_lists_push_set_insert_and_map_values() {
     let out = same("float-lists", include_str!("lib/float_lists.sq"));

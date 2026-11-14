@@ -627,8 +627,14 @@ impl<'p> Interp<'p> {
             return trap(format!("`comptime` code must be pure, but it called `{name}`"));
         }
         let unit_pair = |x: Val, recv: Val| Val::Agg(Rc::new(vec![x, recv]));
+        if let Some((ty, op)) = name.split_once('.')
+            && let Some(&(_, lane, _)) = crate::types::VECTORS.iter().find(|v| v.0 == ty)
+        {
+            return vector_op(lane, op, a);
+        }
         Ok(match name {
             "list" => Val::List(Rc::new(a)),
+            "Int.trailing_zeros" => Val::Int((int(&a[0])? as i64).trailing_zeros() as i128),
             "concat" => {
                 let mut s = String::new();
                 for v in &a {
@@ -694,6 +700,11 @@ impl<'p> Interp<'p> {
             "index" | "index_unchecked" => index(&a[0], &a[1])?,
             "index_set" => match (a.remove(0), int(&a[0])?, a.pop().unwrap()) {
                 (Val::List(mut xs), i, v) => {
+                    // A lane of an `F32x4` holds a 32-bit float.
+                    let v = match v {
+                        Val::Float(x) if self.cx.vector(ret) == Some(crate::types::Lane::F32) => Val::Float(x as f32 as f64),
+                        v => v,
+                    };
                     let n = xs.len();
                     *Rc::make_mut(&mut xs).get_mut(i as usize).ok_or_else(|| oob(i, n))? = v;
                     Val::List(xs)
@@ -1251,6 +1262,97 @@ fn opt(v: Option<Val>) -> Val {
 }
 
 /// `x` modulo 2^bits of `it`, as a value of `it`.
+/// An operation of a SIMD vector type (`I64x2.add`, `U8x16.cmp_eq`, ...), lane by lane. Vectors are lists
+/// of their lanes; the lanes of an `F32x4` are rounded to 32 bits, as in a register.
+fn vector_op(lane: crate::types::Lane, op: &str, a: Vec<Val>) -> R<Val> {
+    use crate::types::Lane;
+    let n = lane.count() as usize;
+    let it = match lane {
+        Lane::U8 => Some(IntTy::U8),
+        Lane::I32 => Some(IntTy::I32),
+        Lane::I64 => Some(IntTy::I64),
+        _ => None,
+    };
+    let round = |x: Val| match x {
+        Val::Float(f) if lane == Lane::F32 => Val::Float(f as f32 as f64),
+        x => x,
+    };
+    let lanes = |v: &Val| -> R<Rc<Vec<Val>>> {
+        match v {
+            Val::List(xs) => Ok(xs.clone()),
+            other => trap(format!("expected a vector, found {other:?}")),
+        }
+    };
+    // The lane of a mask: all ones (as the mask's lane type: 255 for bytes, -1 for signed lanes) or zero.
+    let truth = |b: bool| Val::Int(if !b { 0 } else if lane == Lane::U8 { 255 } else { -1 });
+    let each = |f: &dyn Fn(&Val, &Val) -> R<Val>| -> R<Val> {
+        let (x, y) = (lanes(&a[0])?, lanes(&a[1])?);
+        let out: R<Vec<Val>> = x.iter().zip(y.iter()).map(|(p, q)| f(p, q)).collect();
+        Ok(Val::List(Rc::new(out?)))
+    };
+    Ok(match op {
+        "splat" => Val::List(Rc::new(vec![round(a[0].clone()); n])),
+        "load" => {
+            let xs = lanes(&a[0])?;
+            let at = int(&a[1])?;
+            if at < 0 || at + n as i128 > xs.len() as i128 {
+                return Err(oob(if at < 0 { at } else { at + n as i128 - 1 }, xs.len()));
+            }
+            Val::List(Rc::new(xs[at as usize..at as usize + n].iter().map(|x| round(x.clone())).collect()))
+        }
+        "add" | "sub" | "mul" | "div" | "and" | "or" | "xor" => {
+            let bop = match op {
+                "add" => BinOp::Add,
+                "sub" => BinOp::Sub,
+                "mul" => BinOp::Mul,
+                "div" => BinOp::Div,
+                "and" => BinOp::And,
+                "or" => BinOp::Or,
+                _ => BinOp::Xor,
+            };
+            each(&|p, q| Ok(round(bin(bop, p.clone(), q.clone(), it)?)))?
+        }
+        "wrap_add" | "wrap_sub" => each(&|p, q| {
+            let (x, y) = (int(p)?, int(q)?);
+            Ok(Val::Int(wrap_to(if op == "wrap_add" { x.wrapping_add(y) } else { x.wrapping_sub(y) }, it.unwrap_or(IntTy::I64))))
+        })?,
+        "cmp_eq" | "cmp_ne" | "cmp_lt" | "cmp_le" | "cmp_gt" | "cmp_ge" => {
+            let bop = match op {
+                "cmp_eq" => BinOp::Eq,
+                "cmp_ne" => BinOp::Ne,
+                "cmp_lt" => BinOp::Lt,
+                "cmp_le" => BinOp::Le,
+                "cmp_gt" => BinOp::Gt,
+                _ => BinOp::Ge,
+            };
+            each(&|p, q| Ok(truth(matches!(bin(bop, p.clone(), q.clone(), it)?, Val::Bool(true)))))?
+        }
+        "min" | "max" => each(&|p, q| {
+            let (Val::Float(x), Val::Float(y)) = (p, q) else { return trap("min of non-floats") };
+            Ok(Val::Float(if (op == "min" && x < y) || (op == "max" && x > y) { *x } else { *y }))
+        })?,
+        "select" => {
+            let (m, x, y) = (lanes(&a[0])?, lanes(&a[1])?, lanes(&a[2])?);
+            Val::List(Rc::new((0..n).map(|i| if matches!(m[i], Val::Int(0)) { y[i].clone() } else { x[i].clone() }).collect()))
+        }
+        "mask" => {
+            let xs = lanes(&a[0])?;
+            let mut bits = 0i128;
+            for (i, x) in xs.iter().enumerate() {
+                let top = match x {
+                    Val::Int(v) if lane == Lane::U8 => *v >= 128,
+                    Val::Int(v) => *v < 0,
+                    Val::Float(f) => f.is_sign_negative(),
+                    _ => false,
+                };
+                bits |= i128::from(top) << i;
+            }
+            Val::Int(bits)
+        }
+        _ => return trap(format!("unknown vector operation `{op}`")),
+    })
+}
+
 fn wrap_to(x: i128, it: IntTy) -> i128 {
     let bits = it.bits() as i128;
     let r = x & ((1i128 << bits) - 1);

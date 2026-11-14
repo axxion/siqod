@@ -273,6 +273,63 @@ pub fn eor_vec(d: u32, n: u32, m: u32) -> u32 {
     0x2E20_1C00 | m << 16 | n << 5 | d
 }
 
+/// Advanced SIMD on all 128 bits: an instruction word of the three-register form (`base` holds the
+/// opcode, the lane size and Q), `d = n op m`.
+pub fn simd3(base: u32, d: u32, n: u32, m: u32) -> u32 {
+    base | m << 16 | n << 5 | d
+}
+
+/// The lane size field of an integer SIMD instruction (bytes 0, words 2, doublewords 3).
+pub fn simd_size(bits: u32) -> u32 {
+    match bits {
+        8 => 0,
+        16 => 1,
+        32 => 2,
+        _ => 3,
+    }
+}
+
+/// `mvn d.16b, n.16b`.
+pub fn simd_not(d: u32, n: u32) -> u32 {
+    0x6E20_5800 | n << 5 | d
+}
+
+/// `dup d.<lanes>, xn` (`bits` per lane).
+pub fn simd_dup_gen(bits: u32, d: u32, n: u32) -> u32 {
+    0x4E00_0C00 | (bits / 8) << 16 | n << 5 | d
+}
+
+/// `dup d.<lanes>, n.<lane>[0]` (`bits` per lane).
+pub fn simd_dup_elem(bits: u32, d: u32, n: u32) -> u32 {
+    0x4E00_0400 | (bits / 8) << 16 | n << 5 | d
+}
+
+/// `umov` of lane `i` (of `bits` bits) of `n` into the general register `d` (`x` for 64-bit lanes).
+pub fn simd_umov(bits: u32, d: u32, n: u32, i: u32) -> u32 {
+    let q = u32::from(bits == 64) << 30;
+    0x0E00_3C00 | q | ((i << 1 | 1) << (bits / 8).trailing_zeros()) << 16 | n << 5 | d
+}
+
+/// `ushr d.<lanes>, n.<lanes>, #shift`.
+pub fn simd_ushr(bits: u32, d: u32, n: u32, shift: u32) -> u32 {
+    0x6F00_0400 | (2 * bits - shift) << 16 | n << 5 | d
+}
+
+/// `ext d.16b, n.16b, m.16b, #k`.
+pub fn simd_ext(d: u32, n: u32, m: u32, k: u32) -> u32 {
+    0x6E00_0000 | m << 16 | k << 11 | n << 5 | d
+}
+
+/// `addv bd, n.8b`: the sum of the low eight bytes.
+pub fn simd_addv8(d: u32, n: u32) -> u32 {
+    0x0E31_B800 | n << 5 | d
+}
+
+/// `rbit xd, xn` (`clz` with `clz`).
+pub fn bit_count(clz: bool, d: u32, n: u32) -> u32 {
+    0xDAC0_0000 | u32::from(clz) << 12 | n << 5 | d
+}
+
 /// `add d, n, #0`, which reads or writes `sp` as register 31.
 pub fn mov_sp(d: u32, n: u32) -> u32 {
     addsub_ri(true, 0, false, d, n, 0, false)

@@ -35,13 +35,40 @@ use std::collections::HashMap;
 
 use crate::sir::{BinOp, BlockId, Const, Func, FuncId, INLINED, Inst, Program, SrcFile, Term, UnOp, Value, ValueDef};
 use crate::tyctx::TyCtx;
-use crate::types::{AdtId, IntTy, Ty, TyId};
-use crate::x64::{Alu, Asm, Cond, Label, Mem, Reg, Shift, Size, Sse, Unary, Xmm};
+use crate::types::{AdtId, IntTy, Lane, Ty, TyId};
+use crate::x64::{Alu, Asm, Cond, Label, Mem, Pk, Reg, Shift, Size, Sse, Unary, Vop, Xmm};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Class {
     Int(IntTy),
     Float,
+    /// A SIMD vector: an xmm register, or two frame slots.
+    Vec(Lane),
+}
+
+/// What a move carries: an integer word, a float, or a 128-bit vector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mv {
+    I,
+    F,
+    V,
+}
+
+/// The packed-lane kind of a vector's lanes.
+fn pk(lane: Lane) -> Pk {
+    match lane {
+        Lane::U8 => Pk::B,
+        Lane::I32 => Pk::D,
+        Lane::I64 => Pk::Q,
+        Lane::F32 => Pk::Ps,
+        Lane::F64 => Pk::Pd,
+    }
+}
+
+/// A builtin of a SIMD vector type (`I64x2.add`): its lanes and the operation.
+fn vector_op(name: &str) -> Option<(Lane, &str)> {
+    let (ty, op) = name.split_once('.')?;
+    crate::types::VECTORS.iter().find(|v| v.0 == ty).map(|v| (v.1, op))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -631,8 +658,14 @@ fn class_of(cx: &TyCtx, t: TyId) -> Option<Class> {
         Ty::Builtin(crate::types::Builtin::List | crate::types::Builtin::Ptr, _) => Class::Int(IntTy::U64),
         Ty::Char => Class::Int(IntTy::U32),
         Ty::Float(_) => Class::Float,
+        Ty::Builtin(crate::types::Builtin::Vec, _) => Class::Vec(cx.vector(t)?),
         _ => return None,
     })
+}
+
+/// Whether `v` is a SIMD vector.
+fn is_vector(cx: &TyCtx, f: &Func, v: Value) -> bool {
+    cx.vector(f.ty(v)).is_some()
 }
 
 fn check_supported(f: &Func, cx: &TyCtx, runtime: bool, closure_target: bool) -> Result<(), String> {
@@ -650,9 +683,28 @@ fn check_supported(f: &Func, cx: &TyCtx, runtime: bool, closure_target: bool) ->
     if closure_target && (ni > 6 || nf > 8) {
         return Err("a function used as a closure value takes at most 6 integer or 8 float parameters".into());
     }
+    // SIMD vectors travel in xmm registers only: the first eight float or vector parameters.
+    let in_regs = |tys: &[TyId]| plan(cx, tys).iter().zip(tys).all(|(l, t)| l.is_some() || cx.vector(*t).is_none());
+    if closure_target && f.params.iter().any(|t| cx.vector(*t).is_some()) || !in_regs(&f.params) {
+        return Err("SIMD vector parameters go in the first eight float registers, and not to closures".into());
+    }
     for v in &f.values {
         if class_of(cx, v.ty).is_none() {
             return Err(format!("type `{}` needs the memory model", show(v.ty)));
+        }
+        if cx.nests_vector(v.ty) {
+            return Err(format!("type `{}` holds a SIMD vector", show(v.ty)));
+        }
+        if let ValueDef::Inst(i) = &v.def {
+            let vector_args = i.uses().iter().any(|u| is_vector(cx, f, *u));
+            let fine = match i {
+                Inst::Builtin(n, args) => vector_op(n).is_some() || (matches!(n.as_str(), "index" | "index_set") && is_vector(cx, f, args[0])),
+                Inst::Call(_, args) => in_regs(&args.iter().map(|a| f.ty(*a)).collect::<Vec<_>>()),
+                _ => false,
+            };
+            if vector_args && !fine {
+                return Err(format!("`{}` of a SIMD vector is not supported natively", inst_name(i)));
+            }
         }
         if let ValueDef::Inst(Inst::CallIndirect(c, args)) = &v.def {
             let tys: Vec<TyId> = std::iter::once(c).chain(args.iter()).map(|a| f.ty(*a)).collect();
@@ -704,6 +756,8 @@ struct Interval {
     start: u32,
     end: u32,
     float: bool,
+    /// A SIMD vector: 16 bytes when it lives in the frame.
+    wide: bool,
     crosses_call: bool,
     hints: Vec<Hint>,
 }
@@ -894,9 +948,11 @@ fn intervals(f: &Func, cx: &TyCtx, order: &[BlockId], elided: &[bool]) -> (Vec<I
                 end = end.max(pos_end[bi]);
             }
         }
-        let float = class_of(cx, f.values[v].ty) == Some(Class::Float);
+        let class = class_of(cx, f.values[v].ty);
+        let float = matches!(class, Some(Class::Float | Class::Vec(_)));
+        let wide = matches!(class, Some(Class::Vec(_)));
         let crosses_call = calls.iter().any(|&c| start < c && c < end);
-        out.push(Interval { value: Value(v as u32), start, end, float, crosses_call, hints: std::mem::take(&mut hint[v]) });
+        out.push(Interval { value: Value(v as u32), start, end, float, wide, crosses_call, hints: std::mem::take(&mut hint[v]) });
     }
     out.sort_by_key(|i| (i.start, i.value.0));
     (out, calls)
@@ -1438,13 +1494,13 @@ fn allocate(ivs: &[Interval], nv: usize, arm: bool) -> (Vec<Loc>, Vec<Reg>, u32)
     let (caller_saved, callee_saved): (&[Reg], &[Reg]) = if arm { (&ARM_CALLER_SAVED, &ARM_CALLEE_SAVED) } else { (&CALLER_SAVED, &CALLEE_SAVED) };
     let mut loc = vec![Loc::Stack(0); nv];
     let mut slots = 0u32;
-    let mut active: Vec<(u32, Value, Loc, bool)> = vec![]; // (end, value, loc, crosses_call)
+    let mut active: Vec<(u32, Value, Loc, bool, bool)> = vec![]; // (end, value, loc, crosses_call, wide)
     let mut free_int: Vec<Reg> = caller_saved.iter().chain(callee_saved.iter()).copied().collect();
     let mut free_f: Vec<u8> = FLOAT_POOL.to_vec();
     let mut used_callee = vec![];
     for iv in ivs {
         // Expire intervals that ended.
-        active.retain(|&(end, _, l, _)| {
+        active.retain(|&(end, _, l, _, _)| {
             if end < iv.start {
                 match l {
                     Loc::Reg(r) => free_int.push(r),
@@ -1515,7 +1571,7 @@ fn allocate(ivs: &[Interval], nv: usize, arm: bool) -> (Vec<Loc>, Vec<Reg>, u32)
                 let victim = active
                     .iter()
                     .enumerate()
-                    .filter(|(_, (end, _, l, _))| {
+                    .filter(|(_, (end, _, l, _, _))| {
                         // The freed register must suit the current interval.
                         *end > iv.end
                             && match l {
@@ -1528,15 +1584,15 @@ fn allocate(ivs: &[Interval], nv: usize, arm: bool) -> (Vec<Loc>, Vec<Reg>, u32)
                     .map(|(i, _)| i);
                 match victim {
                     Some(i) => {
-                        let (_, v, l, _) = active[i];
+                        let (_, v, l, _, wide) = active[i];
                         loc[v.0 as usize] = Loc::Stack(slots);
-                        slots += 1;
-                        active[i].2 = Loc::Stack(slots - 1);
+                        active[i].2 = Loc::Stack(slots);
+                        slots += if wide { 2 } else { 1 };
                         l
                     }
                     None => {
-                        slots += 1;
-                        Loc::Stack(slots - 1)
+                        slots += if iv.wide { 2 } else { 1 };
+                        Loc::Stack(slots - if iv.wide { 2 } else { 1 })
                     }
                 }
             }
@@ -1548,7 +1604,7 @@ fn allocate(ivs: &[Interval], nv: usize, arm: bool) -> (Vec<Loc>, Vec<Reg>, u32)
             used_callee.push(r);
         }
         loc[iv.value.0 as usize] = l;
-        active.push((iv.end, iv.value, l, iv.crosses_call));
+        active.push((iv.end, iv.value, l, iv.crosses_call, iv.wide));
     }
     used_callee.sort_by_key(|r| r.0);
     (loc, used_callee, slots)
@@ -1597,6 +1653,8 @@ struct FnGen<'a> {
     ends: HashMap<BlockId, u32>,
     /// Field takes and updates of a struct known to be unique (`unique_updates`).
     unique: Vec<bool>,
+    /// The two frame slots where lanes of a vector are read and written (`v[i]`, `v[i] = x`).
+    lane_base: u32,
 }
 
 /// A path that runs rarely and so sits after the function's code.
@@ -1652,7 +1710,7 @@ impl<'a> FnGen<'a> {
             let end = ends_at[last];
             let value = Value((nv + k) as u32);
             let at = ivs.iter().position(|i| i.start > 0).unwrap_or(ivs.len());
-            ivs.insert(at, Interval { value, start: 0, end, float: false, crosses_call: calls.iter().any(|&c| c < end), hints: vec![] });
+            ivs.insert(at, Interval { value, start: 0, end, float: false, wide: false, crosses_call: calls.iter().any(|&c| c < end), hints: vec![] });
         }
         let (mut loc, saved, slots) = allocate(&ivs, nv + wanted.len(), a.arm);
         let consts: Vec<(i64, Reg, u32)> = wanted
@@ -1680,19 +1738,22 @@ impl<'a> FnGen<'a> {
             })
             .max()
             .unwrap_or(0);
+        // Two slots for the lanes of vectors, when they are read or written.
+        let lane_slots = if f.values.iter().any(|v| matches!(&v.def, ValueDef::Inst(Inst::Builtin(n, a)) if matches!(n.as_str(), "index" | "index_set") && is_vector(cx, f, a[0]))) { 2 } else { 0 };
         let mut blocks = HashMap::new();
         for &b in &order {
             blocks.insert(b, a.new_label());
         }
         let entry_tys: Vec<TyId> = f.block(f.entry()).params.iter().map(|p| f.ty(*p)).collect();
         let stack_params = plan(cx, &entry_tys).iter().any(|s| s.is_none());
-        let frameless = slots + concat_parts == 0 && !stack_params;
+        let frameless = slots + concat_parts + lane_slots == 0 && !stack_params;
         // A function of plain arithmetic never calls anything, so it needs no aligned stack.
         let simple = order.iter().all(|&b| {
             f.block(b).insts.iter().all(|&v| matches!(&f.values[v.0 as usize].def, ValueDef::Inst(Inst::Const(_) | Inst::Bin(..) | Inst::Un(..))))
         });
-        let mut g = FnGen { f, cx, a, funcs, traps, rt, strings, heap, layouts, concat_base: slots, loc, saved, blocks, order, frame: 0, imm, elided, rets, frameless, cold: vec![], index: trace.funcs.len() as u32, trace, files, at: 0, no_overflow, consts, ends, unique };
-        g.prologue(slots + concat_parts, simple);
+        let lane_base = slots + concat_parts;
+        let mut g = FnGen { f, cx, a, funcs, traps, rt, strings, heap, layouts, concat_base: slots, loc, saved, blocks, order, frame: 0, imm, elided, rets, frameless, cold: vec![], index: trace.funcs.len() as u32, trace, files, at: 0, no_overflow, consts, ends, unique, lane_base };
+        g.prologue(slots + concat_parts + lane_slots, simple);
         // The return address sits above the frame, the saved registers and the frame pointer.
         let depth = g.frame as u32 + 8 * (g.saved.len() as u32 + u32::from(!g.frameless));
         g.trace.funcs.push((f.name.clone(), depth, 0, 0));
@@ -1701,6 +1762,43 @@ impl<'a> FnGen<'a> {
 
     fn class(&self, v: Value) -> Class {
         class_of(self.cx, self.f.ty(v)).unwrap_or(Class::Int(IntTy::I64))
+    }
+
+    fn mv(&self, v: Value) -> Mv {
+        match self.class(v) {
+            Class::Int(_) => Mv::I,
+            Class::Float => Mv::F,
+            Class::Vec(_) => Mv::V,
+        }
+    }
+
+    /// The 16 bytes of a vector in frame slots `slot` and `slot + 1`.
+    fn vmem(&self, slot: u32) -> Mem {
+        self.mem(slot + 1)
+    }
+
+    fn vload(&mut self, x: Xmm, v: Value) {
+        match self.loc[v.0 as usize] {
+            Loc::Xmm(s) if s == x => {}
+            Loc::Xmm(s) => self.a.movaps_rr(x, s),
+            Loc::Stack(i) => {
+                let m = self.vmem(i);
+                self.a.movdqu_load(x, m);
+            }
+            Loc::Reg(_) => unreachable!("vectors live in xmm registers or the frame"),
+        }
+    }
+
+    fn vstore(&mut self, v: Value, x: Xmm) {
+        match self.loc[v.0 as usize] {
+            Loc::Xmm(d) if d == x => {}
+            Loc::Xmm(d) => self.a.movaps_rr(d, x),
+            Loc::Stack(i) => {
+                let m = self.vmem(i);
+                self.a.movdqu_store(m, x);
+            }
+            Loc::Reg(_) => unreachable!("vectors live in xmm registers or the frame"),
+        }
     }
 
     fn mem(&self, slot: u32) -> Mem {
@@ -1755,11 +1853,11 @@ impl<'a> FnGen<'a> {
         let mut from_stack = vec![];
         for (p, slot) in params.iter().zip(&slots) {
             match slot {
-                Some(src) => moves.push((self.loc[p.0 as usize], *src, self.class(*p) == Class::Float)),
+                Some(src) => moves.push((self.loc[p.0 as usize], *src, self.mv(*p))),
                 None => from_stack.push(*p),
             }
         }
-        self.parallel_move(moves);
+        self.parallel_moves(moves);
         // Arguments passed on the stack sit above the saved frame pointer and the return address.
         for (k, p) in from_stack.into_iter().enumerate() {
             let at = Mem::base(Reg::RBP, 16 + 8 * k as i32);
@@ -1916,21 +2014,50 @@ impl<'a> FnGen<'a> {
         }
     }
 
-    /// Perform simultaneous moves `dst <- src`, breaking cycles through a scratch register.
+    /// Perform simultaneous moves `dst <- src` of integers (or floats, with `true`).
     fn parallel_move(&mut self, moves: Vec<(Loc, Loc, bool)>) {
-        let mut pending: Vec<(Loc, Loc, bool)> = moves.into_iter().filter(|(d, s, _)| d != s).collect();
+        self.parallel_moves(moves.into_iter().map(|(d, s, fl)| (d, s, if fl { Mv::F } else { Mv::I })).collect());
+    }
+
+    /// A move of 16 bytes of a vector; the others go through `mov_loc`.
+    fn mov_kind(&mut self, dst: Loc, src: Loc, kind: Mv) {
+        if kind != Mv::V {
+            return self.mov_loc(dst, src, kind == Mv::F);
+        }
+        match (dst, src) {
+            (Loc::Xmm(d), Loc::Xmm(s)) => self.a.movaps_rr(d, s),
+            (Loc::Xmm(d), Loc::Stack(i)) => {
+                let m = self.vmem(i);
+                self.a.movdqu_load(d, m);
+            }
+            (Loc::Stack(i), Loc::Xmm(s)) => {
+                let m = self.vmem(i);
+                self.a.movdqu_store(m, s);
+            }
+            (Loc::Stack(i), Loc::Stack(j)) => {
+                let (mi, mj) = (self.vmem(i), self.vmem(j));
+                self.a.movdqu_load(Xmm(14), mj);
+                self.a.movdqu_store(mi, Xmm(14));
+            }
+            _ => unreachable!("vectors live in xmm registers or the frame"),
+        }
+    }
+
+    /// Perform simultaneous moves `dst <- src`, breaking cycles through a scratch register.
+    fn parallel_moves(&mut self, moves: Vec<(Loc, Loc, Mv)>) {
+        let mut pending: Vec<(Loc, Loc, Mv)> = moves.into_iter().filter(|(d, s, _)| d != s).collect();
         while !pending.is_empty() {
             let ready = pending.iter().position(|(d, _, _)| !pending.iter().any(|(_, s, _)| s == d));
             match ready {
                 Some(i) => {
-                    let (d, s, fl) = pending.remove(i);
-                    self.mov_loc(d, s, fl);
+                    let (d, s, kind) = pending.remove(i);
+                    self.mov_kind(d, s, kind);
                 }
                 None => {
                     // A cycle: save one destination in scratch and redirect its readers.
-                    let (d, _, fl) = pending[0];
-                    let tmp = if fl { Loc::Xmm(FSCRATCH) } else { Loc::Reg(SCRATCH) };
-                    self.mov_loc(tmp, d, fl);
+                    let (d, _, kind) = pending[0];
+                    let tmp = if kind == Mv::I { Loc::Reg(SCRATCH) } else { Loc::Xmm(FSCRATCH) };
+                    self.mov_kind(tmp, d, kind);
                     for m in pending.iter_mut() {
                         if m.1 == d {
                             m.1 = tmp;
@@ -1943,8 +2070,8 @@ impl<'a> FnGen<'a> {
 
     fn edge(&mut self, target: BlockId, args: &[Value]) {
         let params = self.f.block(target).params.clone();
-        let moves = params.iter().zip(args).map(|(p, a)| (self.loc[p.0 as usize], self.loc[a.0 as usize], self.class(*p) == Class::Float)).collect();
-        self.parallel_move(moves);
+        let moves = params.iter().zip(args).map(|(p, a)| (self.loc[p.0 as usize], self.loc[a.0 as usize], self.mv(*p))).collect();
+        self.parallel_moves(moves);
     }
 
     // -------------------------------------------------------- traps
@@ -2084,6 +2211,7 @@ impl<'a> FnGen<'a> {
             Term::Return(v) => {
                 match self.class(v) {
                     Class::Float => self.fload(Xmm(0), v),
+                    Class::Vec(_) => self.vload(Xmm(0), v),
                     Class::Int(_) => self.load(Reg::RAX, v),
                 }
                 self.epilogue();
@@ -2103,6 +2231,7 @@ impl<'a> FnGen<'a> {
             let v = args[k];
             match self.class(v) {
                 Class::Float => self.fload(Xmm(0), v),
+                Class::Vec(_) => self.vload(Xmm(0), v),
                 Class::Int(_) => self.into(Reg::RAX, v),
             }
             self.epilogue();
@@ -2265,6 +2394,7 @@ impl<'a> FnGen<'a> {
             Inst::Bin(op, x, y) => match self.class(x) {
                 Class::Float => self.fbin(v, op, x, y),
                 Class::Int(t) => self.ibin(v, op, x, y, t),
+                Class::Vec(_) => unreachable!("vector operations are builtins"),
             },
             Inst::Un(op, x) => match (op, self.class(x)) {
                 (UnOp::Neg, Class::Float) => {
@@ -2301,7 +2431,7 @@ impl<'a> FnGen<'a> {
                     }
                     self.store(v, w);
                 }
-                (UnOp::BitNot, Class::Float) => unreachable!(),
+                (UnOp::BitNot, Class::Float) | (_, Class::Vec(_)) => unreachable!(),
             },
             Inst::Call(fid, args) => {
                 let tys: Vec<TyId> = args.iter().map(|a| self.f.ty(*a)).collect();
@@ -2310,13 +2440,13 @@ impl<'a> FnGen<'a> {
                 let mut stack = vec![];
                 for (a, slot) in args.iter().zip(&slots) {
                     match slot {
-                        Some(dst) => moves.push((*dst, self.loc[a.0 as usize], self.class(*a) == Class::Float)),
+                        Some(dst) => moves.push((*dst, self.loc[a.0 as usize], self.mv(*a))),
                         None => stack.push(*a),
                     }
                 }
                 // Stack arguments first: loading them may use scratch registers.
                 let frame = self.push_stack_args(0, &stack);
-                self.parallel_move(moves);
+                self.parallel_moves(moves);
                 self.a.call_fn(self.funcs[&fid]);
                 self.site(frame);
                 if frame > 0 {
@@ -2324,6 +2454,7 @@ impl<'a> FnGen<'a> {
                 }
                 match self.class(v) {
                     Class::Float => self.fstore(v, Xmm(0)),
+                    Class::Vec(_) => self.vstore(v, Xmm(0)),
                     Class::Int(_) => self.store(v, Reg::RAX),
                 }
             }
@@ -2620,6 +2751,214 @@ impl<'a> FnGen<'a> {
 }
 
 /// Multiplier and shift for signed 64-bit division by the constant `d >= 2`.
+impl FnGen<'_> {
+    /// An operation of a SIMD vector type: the operands in xmm0 and xmm1, the result in xmm0 (xmm13 and
+    /// xmm14 are scratch).
+    fn vector(&mut self, v: Value, lane: Lane, op: &str, args: &[Value]) {
+        let p = pk(lane);
+        let (x0, x1, t1, t2) = (Xmm(0), Xmm(1), Xmm(13), Xmm(14));
+        let two = |g: &mut Self, a: Value, b: Value| {
+            g.vload(x0, a);
+            g.vload(x1, b);
+        };
+        match op {
+            "splat" if lane.float() => {
+                self.fload(x1, args[0]);
+                if lane == Lane::F32 {
+                    self.a.cvtsd2ss(x1, x1);
+                }
+                self.a.vsplatf(p, x0, x1);
+            }
+            "splat" => {
+                let r = self.src(args[0], Reg::RAX);
+                self.a.vsplat(p, x0, r);
+            }
+            "load" => {
+                // List elements are 8-byte words from offset 24; bytes start at offset 16.
+                let l = self.src(args[0], Reg::RCX);
+                let i = self.src(args[1], Reg::RAX);
+                let (scale, off) = if lane == Lane::U8 { (1, 16) } else { (8, 24) };
+                self.a.alu_rm(Alu::Cmp, Size::B64, i, Mem::base(l, 8));
+                self.trap_if(Cond::Ae, "index out of bounds");
+                self.a.lea(Reg::RDX, Mem::base(i, lane.count() as i32));
+                self.a.alu_rm(Alu::Cmp, Size::B64, Reg::RDX, Mem::base(l, 8));
+                self.trap_if(Cond::A, "index out of bounds");
+                self.a.movdqu_load(x0, Mem::indexed(l, i, scale, off));
+            }
+            "add" | "sub" if !lane.float() => {
+                // Lanes that overflow trap, as integers do everywhere.
+                two(self, args[0], args[1]);
+                let sub = op == "sub";
+                if lane == Lane::U8 {
+                    // Unsigned: the saturated result differs from the wrapped one.
+                    self.a.movaps_rr(t1, x0);
+                    self.a.vop(if sub { Vop::SubSat } else { Vop::AddSat }, p, t1, x1);
+                    self.a.vop(if sub { Vop::Sub } else { Vop::Add }, p, x0, x1);
+                    self.a.vop(Vop::Eq, p, t1, x0);
+                    self.a.vmask(p, Reg::RAX, t1, t2);
+                    self.a.alu_ri(Alu::Cmp, Size::B64, Reg::RAX, 0xFFFF);
+                } else if sub {
+                    // `a - b` overflows where `a ^ b` and `a ^ r` are negative.
+                    self.a.movaps_rr(t1, x0);
+                    self.a.vop(Vop::Sub, p, x0, x1);
+                    self.a.movaps_rr(t2, t1);
+                    self.a.vop(Vop::Xor, p, t2, x1);
+                    self.a.vop(Vop::Xor, p, t1, x0);
+                    self.a.vop(Vop::And, p, t1, t2);
+                    self.a.vmask(p, Reg::RAX, t1, t2);
+                    self.a.test_rr(Size::B64, Reg::RAX, Reg::RAX);
+                } else {
+                    // `a + b` overflows where `a ^ r` and `b ^ r` are negative.
+                    self.a.movaps_rr(t1, x0);
+                    self.a.vop(Vop::Add, p, x0, x1);
+                    self.a.vop(Vop::Xor, p, t1, x0);
+                    self.a.movaps_rr(t2, x1);
+                    self.a.vop(Vop::Xor, p, t2, x0);
+                    self.a.vop(Vop::And, p, t1, t2);
+                    self.a.vmask(p, Reg::RAX, t1, t2);
+                    self.a.test_rr(Size::B64, Reg::RAX, Reg::RAX);
+                }
+                self.trap_if(Cond::Ne, "integer overflow");
+            }
+            "add" | "sub" | "mul" | "div" | "wrap_add" | "wrap_sub" | "and" | "or" | "xor" | "min" | "max" => {
+                two(self, args[0], args[1]);
+                let o = match op {
+                    "add" | "wrap_add" => Vop::Add,
+                    "sub" | "wrap_sub" => Vop::Sub,
+                    "mul" => Vop::Mul,
+                    "div" => Vop::Div,
+                    "and" => Vop::And,
+                    "or" => Vop::Or,
+                    "xor" => Vop::Xor,
+                    "min" => Vop::Min,
+                    _ => Vop::Max,
+                };
+                self.a.vop(o, p, x0, x1);
+            }
+            "select" => {
+                // (mask & a) | (!mask & b)
+                two(self, args[0], args[1]);
+                self.vload(t1, args[2]);
+                self.a.movaps_rr(t2, x0);
+                self.a.vop(Vop::And, p, t2, x1);
+                self.a.vop(Vop::AndNot, p, x0, t1);
+                self.a.vop(Vop::Or, p, x0, t2);
+            }
+            "mask" => {
+                self.vload(x0, args[0]);
+                self.a.vmask(p, Reg::RAX, x0, t1);
+                return self.store(v, Reg::RAX);
+            }
+            _ if lane.float() => {
+                // `pred`: 0 equal, 1 less, 2 less or equal, 4 not equal; greater ones swap the operands.
+                let (swap, pred) = match op {
+                    "cmp_eq" => (false, 0),
+                    "cmp_ne" => (false, 4),
+                    "cmp_lt" => (false, 1),
+                    "cmp_le" => (false, 2),
+                    "cmp_gt" => (true, 1),
+                    _ => (true, 2),
+                };
+                if swap { two(self, args[1], args[0]) } else { two(self, args[0], args[1]) }
+                self.a.vcmpf(p, pred, x0, x1);
+            }
+            _ => {
+                // Equality or `>` (signed; unsigned bytes), the operands swapped for `<`, then negated.
+                let (swap, gt, not) = match op {
+                    "cmp_eq" => (false, false, false),
+                    "cmp_ne" => (false, false, true),
+                    "cmp_gt" => (false, true, false),
+                    "cmp_lt" => (true, true, false),
+                    "cmp_le" => (false, true, true),
+                    _ => (true, true, true),
+                };
+                if swap { two(self, args[1], args[0]) } else { two(self, args[0], args[1]) }
+                match (gt, lane) {
+                    (false, Lane::I64) => self.a.veq_q(x0, x1, t1),
+                    (false, _) => self.a.vop(Vop::Eq, p, x0, x1),
+                    (true, Lane::I64) => self.a.vgt_q(x0, x1, t1, t2),
+                    (true, Lane::U8) => self.a.vgt_ub(x0, x1, t1),
+                    (true, _) => self.a.vop(Vop::Gt, p, x0, x1),
+                }
+                if not {
+                    self.a.vnot(x0, t1);
+                }
+            }
+        }
+        self.vstore(v, x0);
+    }
+
+    /// `v[i]` of a vector, and `v[i] = x` (a new vector), in memory: the vector's own slots, or the two
+    /// slots at `lane_base`.
+    fn lane(&mut self, v: Value, lane: Lane, args: &[Value]) {
+        let set = args.len() == 3;
+        let base = match self.loc[args[0].0 as usize] {
+            Loc::Stack(i) if !set => self.vmem(i),
+            _ => {
+                let m = self.vmem(self.lane_base);
+                self.vload(Xmm(0), args[0]);
+                self.a.movdqu_store(m, Xmm(0));
+                m
+            }
+        };
+        let Mem::Base { base: b, disp, .. } = base else { unreachable!() };
+        let w = lane.bits() / 8;
+        let at = match self.imm[args[1].0 as usize] {
+            Some(c) if (0..lane.count() as i64).contains(&c) => Mem::base(b, disp + c as i32 * w as i32),
+            _ => {
+                let i = self.src(args[1], Reg::RCX);
+                self.a.alu_ri(Alu::Cmp, Size::B64, i, lane.count() as i32);
+                self.trap_if(Cond::Ae, "index out of bounds");
+                Mem::indexed(b, i, w as u8, disp)
+            }
+        };
+        let size = match lane {
+            Lane::U8 => Size::B8,
+            Lane::I32 | Lane::F32 => Size::B32,
+            _ => Size::B64,
+        };
+        if set {
+            match lane {
+                Lane::F32 => {
+                    self.fload(Xmm(1), args[2]);
+                    self.a.cvtsd2ss(Xmm(1), Xmm(1));
+                    self.a.movss_store(at, Xmm(1));
+                }
+                Lane::F64 => {
+                    self.fload(Xmm(1), args[2]);
+                    self.a.movsd_store(at, Xmm(1));
+                }
+                _ => {
+                    let x = self.src(args[2], Reg::RAX);
+                    self.a.store(size, at, x);
+                }
+            }
+            self.a.movdqu_load(Xmm(0), base);
+            return self.vstore(v, Xmm(0));
+        }
+        match lane {
+            Lane::F32 => {
+                self.a.movss_load(Xmm(0), at);
+                self.a.cvtss2sd(Xmm(0), Xmm(0));
+                self.fstore(v, Xmm(0));
+            }
+            Lane::F64 => {
+                self.a.movsd_load(Xmm(0), at);
+                self.fstore(v, Xmm(0));
+            }
+            _ => {
+                let r = self.dest(v);
+                if lane == Lane::I32 {
+                    self.a.load_signed(size, r, at);
+                } else {
+                    self.a.load(size, r, at);
+                }
+                self.store(v, r);
+            }
+        }
+    }
+}
+
 fn magic(d: u64) -> (i64, u32) {
     let two63: u64 = 1 << 63;
     let anc = two63 - 1 - two63 % d;
@@ -2846,6 +3185,8 @@ fn inst_kind(i: &Inst, f: &Func, cx: &TyCtx) -> Kind {
         Inst::Variant(_, _, xs) if !xs.is_empty() => Kind::CallInside,
         Inst::Reuse(..) => Kind::CallInside,
         Inst::Builtin(n, args) => match n.as_str() {
+            n if vector_op(n).is_some() || n == "Int.trailing_zeros" => Kind::Pure,
+            "index_set" if is_vector(cx, f, args[0]) => Kind::Pure,
             "list" | "List.with_capacity" | "List.zeros" => Kind::CallInside,
             n if n.ends_with(".to") || is_wrap(n) => Kind::Pure,
             n if n.starts_with("memo.") || n.starts_with("pair.") => Kind::Pure,
@@ -2905,7 +3246,12 @@ fn is_wrap(n: &str) -> bool {
 /// Library operations the native backend implements.
 fn builtin_supported(name: &str, args: &[Value], f: &Func, cx: &TyCtx, ret: TyId) -> bool {
     let ty = |i: usize| args.get(i).map(|a| f.ty(*a));
+    if vector_op(name).is_some() {
+        return true;
+    }
     match name {
+        "Int.trailing_zeros" => true,
+        "index" | "index_set" if ty(0).is_some_and(|t| cx.vector(t).is_some()) => true,
         "io.print" | "io.eprint" | "list" | "concat" | "List.with_capacity" | "List.zeros" | "Ptr.null" | "Ptr.from_addr" | "Ptr.addr" | "Ptr.is_null" => true,
         "len" | "List.len" | "List.is_empty" | "List.push" | "List.insert" | "List.remove" | "List.set" => ty(0).is_some_and(|t| is_list(cx, t)),
         "Str.len" => ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Str)),
@@ -3004,7 +3350,7 @@ fn plan(cx: &TyCtx, tys: &[TyId]) -> Vec<Option<Loc>> {
     let (mut ni, mut nf) = (0, 0);
     let mut out = vec![];
     for t in tys {
-        if class_of(cx, *t) == Some(Class::Float) {
+        if matches!(class_of(cx, *t), Some(Class::Float | Class::Vec(_))) {
             out.push(if nf < 8 { Some(Loc::Xmm(Xmm(nf))) } else { None });
             nf += 1;
         } else {
@@ -3875,6 +4221,7 @@ impl<'a> FnGen<'a> {
         self.site(0);
         match self.class(v) {
             Class::Float => self.fstore(v, Xmm(0)),
+            Class::Vec(_) => unreachable!("closures take and give no vectors"),
             Class::Int(_) => self.store(v, Reg::RAX),
         }
     }
@@ -3959,7 +4306,19 @@ impl<'a> FnGen<'a> {
 
     fn builtin(&mut self, v: Value, name: &str, args: &[Value]) {
         let h = self.heap.helpers;
+        if let Some((lane, op)) = vector_op(name) {
+            return self.vector(v, lane, op, args);
+        }
+        if let Some(lane) = matches!(name, "index" | "index_set").then(|| self.cx.vector(self.f.ty(args[0]))).flatten() {
+            return self.lane(v, lane, args);
+        }
         match name {
+            "Int.trailing_zeros" => {
+                let x = self.src(args[0], Reg::RCX);
+                let w = self.dest(v);
+                self.a.tzcnt(w, x, SCRATCH);
+                self.store(v, w);
+            }
             // The second part of the pair the call before returned, and of the pair this block returns.
             "pair.second" => self.store(v, Reg::RDX),
             "pair.ret" => self.into(Reg::RDX, args[0]),

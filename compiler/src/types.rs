@@ -102,6 +102,63 @@ impl Builtin {
     }
 }
 
+/// The lanes of a SIMD vector type (`docs/design.md` §11).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Lane {
+    U8,
+    I32,
+    I64,
+    F32,
+    F64,
+}
+
+/// The SIMD vector types: 128 bits of lanes, each `Ty::Builtin(Builtin::Vec, [lane, Const(count)])`.
+pub const VECTORS: &[(&str, Lane, u64)] = &[("U8x16", Lane::U8, 16), ("I32x4", Lane::I32, 4), ("I64x2", Lane::I64, 2), ("F32x4", Lane::F32, 4), ("F64x2", Lane::F64, 2)];
+
+impl Lane {
+    pub fn ty(self) -> Ty {
+        match self {
+            Lane::U8 => Ty::Int(IntTy::U8),
+            Lane::I32 => Ty::Int(IntTy::I32),
+            Lane::I64 => Ty::Int(IntTy::I64),
+            Lane::F32 => Ty::Float(FloatTy::F32),
+            Lane::F64 => Ty::Float(FloatTy::F64),
+        }
+    }
+
+    pub fn of(t: &Ty) -> Option<Lane> {
+        Some(match t {
+            Ty::Int(IntTy::U8) => Lane::U8,
+            Ty::Int(IntTy::I32) => Lane::I32,
+            Ty::Int(IntTy::I64) => Lane::I64,
+            Ty::Float(FloatTy::F32) => Lane::F32,
+            Ty::Float(FloatTy::F64) => Lane::F64,
+            _ => return None,
+        })
+    }
+
+    pub fn bits(self) -> u32 {
+        match self {
+            Lane::U8 => 8,
+            Lane::I32 | Lane::F32 => 32,
+            Lane::I64 | Lane::F64 => 64,
+        }
+    }
+
+    pub fn float(self) -> bool {
+        matches!(self, Lane::F32 | Lane::F64)
+    }
+
+    pub fn count(self) -> u32 {
+        128 / self.bits()
+    }
+
+    /// The name of the vector type with these lanes.
+    pub fn name(self) -> &'static str {
+        VECTORS.iter().find(|v| v.1 == self).unwrap().0
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct AdtId(pub u32);
 
@@ -247,6 +304,7 @@ pub fn display(types: &Types, adts: &[AdtDef], id: TyId) -> String {
             let name = &adts[a.0 as usize].name;
             if args.is_empty() { name.clone() } else { format!("{name}[{}]", list(args)) }
         }
+        Ty::Builtin(Builtin::Vec, args) if args.len() == 2 && Lane::of(types.get(args[0])).is_some() => Lane::of(types.get(args[0])).unwrap().name().into(),
         Ty::Builtin(b, args) => {
             if args.is_empty() {
                 b.name().into()

@@ -251,6 +251,12 @@ impl<'a> Checker<'a> {
         match &e.kind {
             ExprKind::Ident(n) => {
                 if let Some(l) = self.local(e.span) {
+                    if self.closure_outer.last().is_some_and(|o| o.contains(&l)) && self.tr.expr_types.get(&(e.span.lo, e.span.hi)).is_some_and(|t| self.cx.vector(*t).is_some()) {
+                        self.diags.push(
+                            Diag::error("E0456", e.span, format!("`{n}` is a SIMD vector and cannot be captured by a closure"))
+                                .note("vectors live in registers: pass it to the closure as an argument, or capture its lanes (`v.to_list()`)"),
+                        );
+                    }
                     self.use_local(l, n, e.span);
                 }
             }

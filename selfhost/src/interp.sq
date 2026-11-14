@@ -872,6 +872,131 @@ const MAX_INT_FUEL=9223372036854775807
 fn pure_blocked(head:Str)->Bool{
 head=="io"or head=="env"or head=="fs"or head=="time"or head=="task"or head=="net"or head=="proc"or head=="rand"
 }
+/// An operation of a SIMD vector type (`I64x2.add`, `U8x16.cmp_eq`, ...), lane by lane, as `interp.rs`
+/// does it. Vectors are lists of their lanes; the lanes of an `F32x4` are rounded to 32 bits.
+fn vector_op(lane:types.Lane,op:Str,a:List[Rv])->Res[Rv,Str]{
+let n=types.lane_count(lane)
+let it=match lane{
+Byte=>some(types.IntTy.U8)
+Word=>some(types.IntTy.I32)
+Long=>some(types.IntTy.I64)
+_=>none
+}
+let f32=lane==types.Lane.Single
+let round=|x:Rv|match x{
+RFloat(f)=>if f32{Rv.RFloat(f.to[F32]().to[Float]())}else{x}
+_=>x
+}
+let lanes=|v:Rv|->Res[List[Rv],Str]{
+match v{
+RList(xs)=>ok(xs)
+other=>err("expected a vector, found {dbg(other)}")
+}
+}
+// The lane of a mask: all ones (255 for bytes, -1 for signed lanes) or zero.
+let truth=|b:Bool|Rv.RInt(if not b{0}else if lane==types.Lane.Byte{255}else{-1})
+match op{
+"splat"=>{
+var out:List[Rv]=[]
+for _i in 0..n{
+out.push(round(a[0]))
+}
+ok(Rv.RList(out))
+}
+"load"=>{
+let xs=lanes(a[0])?
+let at=int_arg(a[1])?
+if at<0 or at+n>xs.len(){
+return err(oob(if at<0{at}else{at+n-1},xs.len()))
+}
+var out:List[Rv]=[]
+for k in 0..n{
+out.push(round(xs[at+k]))
+}
+ok(Rv.RList(out))
+}
+"select"=>{
+let m=lanes(a[0])?
+let x=lanes(a[1])?
+let y=lanes(a[2])?
+var out:List[Rv]=[]
+for k in 0..n{
+out.push(if m[k].is_zero(){y[k]}else{x[k]})
+}
+ok(Rv.RList(out))
+}
+"mask"=>{
+let xs=lanes(a[0])?
+var bits=0
+for k in 0..xs.len(){
+let top=match xs[k]{
+RInt(v)=>if lane==types.Lane.Byte{v>=128}else{v<0}
+RFloat(f)=>f.bits()<0
+_=>false
+}
+if top{
+bits=bits|(1<<k)
+}
+}
+ok(Rv.RInt(bits))
+}
+_=>{
+let x=lanes(a[0])?
+let y=lanes(a[1])?
+var out:List[Rv]=[]
+for k in 0..n{
+let p=x[k]
+let q=y[k]
+let r=match op{
+"add"=>round(bin_op(sir.SBin.Add,p,q,it)?)
+"sub"=>round(bin_op(sir.SBin.Sub,p,q,it)?)
+"mul"=>round(bin_op(sir.SBin.Mul,p,q,it)?)
+"div"=>round(bin_op(sir.SBin.Div,p,q,it)?)
+"and"=>bin_op(sir.SBin.And,p,q,it)?
+"or"=>bin_op(sir.SBin.Or,p,q,it)?
+"xor"=>bin_op(sir.SBin.Xor,p,q,it)?
+"wrap_add"=>wrap_to(wide.wadd(int_arg(p)?,int_arg(q)?),it.unwrap_or(types.IntTy.I64))
+"wrap_sub"=>wrap_to(wide.wsub(int_arg(p)?,int_arg(q)?),it.unwrap_or(types.IntTy.I64))
+"cmp_eq"=>truth(bin_op(sir.SBin.Eq,p,q,it)?.is_true())
+"cmp_ne"=>truth(bin_op(sir.SBin.Ne,p,q,it)?.is_true())
+"cmp_lt"=>truth(bin_op(sir.SBin.Lt,p,q,it)?.is_true())
+"cmp_le"=>truth(bin_op(sir.SBin.Le,p,q,it)?.is_true())
+"cmp_gt"=>truth(bin_op(sir.SBin.Gt,p,q,it)?.is_true())
+"cmp_ge"=>truth(bin_op(sir.SBin.Ge,p,q,it)?.is_true())
+"min"=>{
+match(p,q){
+(RFloat(u),RFloat(v))=>Rv.RFloat(if u<v{u}else{v})
+_=>return err("min of non-floats")
+}
+}
+"max"=>{
+match(p,q){
+(RFloat(u),RFloat(v))=>Rv.RFloat(if u>v{u}else{v})
+_=>return err("min of non-floats")
+}
+}
+_=>return err("unknown vector operation `{op}`")
+}
+out.push(r)
+}
+ok(Rv.RList(out))
+}
+}
+}
+impl Rv{
+fn is_true(self)->Bool{
+match self{
+RBool(b)=>b
+_=>false
+}
+}
+fn is_zero(self)->Bool{
+match self{
+RInt(x)=>x==0
+_=>false
+}
+}
+}
 fn oob(i:Int,n:Int)->Str{
 "index {i} out of bounds for length {n}"
 }
@@ -1908,6 +2033,10 @@ return hook(raw_name,given)
 }
 var a=given
 let name=canonical(raw_name)
+match types.lane_by_name(name.split(".")[0]){
+some(l)=>return vector_op(l,name.byte_slice(name.find_byte(".",0)+1,name.byte_len()),a)
+none=>{}
+}
 // The tables `opt` gives pure recursive functions: the address of a table is made from its number.
 if name.starts_with("memo.table."){
 return ok(Rv.RInt((name.split(".")[2].int()+1)*4294967296))
@@ -1921,6 +2050,17 @@ self.memo.put(at,v)
 ok(Rv.RUnit)
 }
 "list"=>ok(Rv.RList(a))
+"Int.trailing_zeros"=>{
+let x=int_arg(a[0])?
+if x==0{
+return ok(Rv.RInt(64))
+}
+var k=0
+while(x>>k)&1==0{
+k+=1
+}
+ok(Rv.RInt(k))
+}
 "concat"=>{
 var parts:List[Str]=[]
 for v in a{
@@ -1960,6 +2100,15 @@ if i<0 or i>=xs.len(){
 return err(oob(i,xs.len()))
 }
 var ys=xs
+// A lane of an `F32x4` holds a 32-bit float.
+match a[2]{
+RFloat(x)=>{
+if types.vector_lane(ret)==some(types.Lane.Single){
+a.set(2,Rv.RFloat(x.to[F32]().to[Float]()))
+}
+}
+_=>{}
+}
 ys.set(i,a[2])
 ok(Rv.RList(ys))
 }

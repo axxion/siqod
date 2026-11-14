@@ -1796,6 +1796,19 @@ impl<'l, 'a> FnLower<'l, 'a> {
     fn arith(&mut self, op: ast::BinOp, a: Value, b: Value, t: TyId) -> Value {
         // Python-style operators on library types: `Str + Str`, `List + List`, `Str * Int`, `Int * List`, `a ** n`.
         let (at, bt) = (self.f.ty(a), self.f.ty(b));
+        // SIMD vectors: lane-wise operations of the backend (`I64x2.add`, ...).
+        if let Some(lane) = self.l.cx.vector(at) {
+            let m = match op {
+                ast::BinOp::Add => "add",
+                ast::BinOp::Sub => "sub",
+                ast::BinOp::Mul => "mul",
+                ast::BinOp::Div => "div",
+                ast::BinOp::BitAnd => "and",
+                ast::BinOp::BitOr => "or",
+                _ => "xor",
+            };
+            return self.emit(Inst::Builtin(format!("{}.{m}", lane.name()), vec![a, b]), t);
+        }
         let kind = |l: &Self, t: TyId| match l.l.cx.get(t) {
             Ty::Str => 1,
             Ty::Builtin(Builtin::List, _) => 2,

@@ -268,6 +268,7 @@ pub const CODES: &[(&str, &str)] = &[
     ("E0452", "Exclusivity: within one call, a place passed `mut` or `own` (or a `mut self` receiver) cannot overlap any other place argument."),
     ("E0453", "A parameter taken by borrow or `mut` belongs to the caller and cannot be moved. Move a copy, or declare the parameter `own`."),
     ("E0454", "A closure cannot move a variable it captures. Move a copy with `.clone()`."),
+    ("E0456", "A SIMD vector (`U8x16`, `I32x4`, `I64x2`, `F32x4`, `F64x2`) lives in a register: it can be a local, a parameter or a result, but not part of another type or value (a list or tuple of vectors, a struct field, an `Opt` of one, a closure that takes, returns or captures one). Keep vectors in locals, pass them as arguments, and take their lanes with `v.to_list()` or `v[i]`."),
     ("W0001", "Unused binding. Remove it, or prefix it with `_` to mark it as intentionally unused."),
     ("E0112", "A closure with an explicit return type must have a block body: `|x: Int| -> Int { x + 1 }`."),
     ("E0113", "`_` as a value stands for a closure parameter and is only allowed inside a call argument: `xs.map(_ * 2)`, `xs.fold(0, _ + _)` (one parameter per `_`, in order). Elsewhere, and inside an explicit closure, name the value or write the closure: `|x| x * 2`."),
