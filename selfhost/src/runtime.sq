@@ -1145,6 +1145,10 @@ let crash=a.new_label()
 a.align(16,0xCC)
 let entry=a.new_label()
 a.bind(entry)
+// AArch64 (`linux-arm64`): the translated code's stack pointer x28 starts as `sp`.
+if a.arm{
+a.c_entry()
+}
 a.store(B64,x64.mem_data(D_START),RSP)
 a.alu_ri(x64.ALU_AND,B64,RSP,-16)
 // A crash (a stack that ran out, a wild pointer) ends in an error message, the trace and exit
@@ -1198,12 +1202,19 @@ a.lea(RDI,x64.Mem.MLabel(oom))
 a.call(rt.trap)
 // handler(rdi: signal, rsi: siginfo, rdx: ucontext): a fault within 64 KiB of the faulting
 // code's stack pointer is a stack overflow. The trace starts at the faulting instruction and
-// stack pointer (rip and rsp of the saved registers, at 168 and 160).
+// stack pointer (rip and rsp of the saved registers, at 168 and 160; on AArch64 the kernel calls the handler
+// on `sp`, and the machine context at 176 has x28 at 408 and pc at 440).
 a.align(16,0xCC)
 a.bind(handler)
 let other=a.new_label()
+if a.arm{
+a.c_entry()
+a.load(B64,R12,x64.mem_base(RDX,176+8+8*28))
+a.load(B64,R14,x64.mem_base(RDX,176+8+8*33))
+}else{
 a.load(B64,R12,x64.mem_base(RDX,160))
 a.load(B64,R14,x64.mem_base(RDX,168))
+}
 a.mov_rr(B64,RAX,R12)
 a.alu_rm(x64.ALU_SUB,B64,RAX,x64.mem_base(RSI,16))
 a.alu_ri(x64.ALU_ADD,B64,RAX,1<<16)
@@ -1214,8 +1225,138 @@ a.jmp(crash)
 a.bind(other)
 a.lea(RDI,x64.Mem.MLabel(fault))
 a.jmp(crash)
+if a.arm{
+emit_linux_shim(mut a)
+}
 emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash)
 entry
+}
+// x86-64 system calls the Linux runtime makes that keep their arguments on AArch64 Linux: (x86-64 number,
+// AArch64 number). Also those of `asm` code: an unknown number fails with ENOSYS.
+fn arm64_calls()->List[(Int,Int)]{
+// read, write, close, fstat (the size is at 48 in both `struct stat`s), mmap, munmap, rt_sigaction, mremap,
+// nanosleep, socket, connect, sendto, recvfrom, shutdown, bind, listen, getsockname, setsockopt, getsockopt,
+// sigaltstack, getdents64, clock_gettime, exit_group, accept4, getrandom
+[(0,63),(1,64),(3,57),(5,80),(9,222),(11,215),(13,134),(25,216),(35,101),(41,198),(42,203),(44,206),(45,207),(48,210),(49,200),(50,201),(51,204),(54,208),(55,209),(131,132),(217,61),(228,113),(231,94),(288,242),(318,278)]
+}
+const AT_FDCWD=-100
+/// The shim of `linux-arm64`: the x86-64 Linux system call in rax (arguments rdi, rsi, rdx, r10, r8, r9) as the
+/// AArch64 one. Most keep their arguments and change their number; `open`, `access`, `mkdir`, `rmdir` and
+/// `unlink` become the `*at` calls on the working directory (`O_DIRECTORY` has another value), and `poll`
+/// becomes `ppoll` with the milliseconds as a `timespec`. Like `syscall`, it keeps every register but rax,
+/// rcx and r11.
+pub fn emit_linux_shim(mut a:x64.Asm){
+a.align(16,0xCC)
+let shim=a.shim
+a.bind(shim)
+a.push(RDI)
+a.push(RSI)
+a.push(RDX)
+let svc=a.new_label()
+let moved=a.new_label()
+let out=a.new_label()
+let calls=arm64_calls()
+var labels:List[Int]=[]
+for _c in calls{
+labels.push(a.new_label())
+}
+for k in 0..calls.len(){
+a.alu_ri(x64.ALU_CMP,B64,RAX,calls[k].0)
+a.jcc(x64.CC_E,labels[k])
+}
+var cases:List[Int]=[]
+for n in[2,7,21,83,84,87]{
+let l=a.new_label()
+cases.push(l)
+a.alu_ri(x64.ALU_CMP,B64,RAX,n)
+a.jcc(x64.CC_E,l)
+}
+// ENOSYS
+a.mov_ri(RAX,-38)
+a.jmp(out)
+for k in 0..calls.len(){
+a.bind(labels[k])
+a.mov_ri(RAX,calls[k].1)
+a.jmp(moved)
+}
+// open(path, flags, mode) -> openat(AT_FDCWD, path, flags, mode)
+a.bind(cases[0])
+let plain=a.new_label()
+a.mov_rr(B64,RCX,RDX)
+a.mov_rr(B64,RDX,RSI)
+a.mov_rr(B64,RAX,RDX)
+a.alu_ri(x64.ALU_AND,B64,RAX,0x10000)
+a.jcc(x64.CC_E,plain)
+// O_DIRECTORY
+a.alu_ri(x64.ALU_XOR,B64,RDX,0x10000|0x4000)
+a.bind(plain)
+a.mov_rr(B64,RSI,RDI)
+a.mov_ri(RDI,AT_FDCWD)
+a.mov_ri(RAX,56)
+a.jmp(svc)
+// poll(fds, n, ms) -> ppoll(fds, n, ms < 0 ? NULL : &timespec, NULL, 0)
+a.bind(cases[1])
+let forever=a.new_label()
+let polled=a.new_label()
+a.mov_ri(RCX,0)
+a.test_rr(B64,RDX,RDX)
+a.jcc(x64.CC_S,forever)
+a.mov_rr(B64,RAX,RDX)
+a.mov_ri(R11,1000)
+a.cqo()
+a.unary(x64.UN_IDIV,B64,R11)
+a.imul_rri(B64,RDX,RDX,1000000)
+a.push(RDX)
+a.push(RAX)
+a.mov_rr(B64,RDX,RSP)
+a.mov_ri(RAX,73)
+a.svc()
+a.alu_ri(x64.ALU_ADD,B64,RSP,16)
+a.jmp(polled)
+a.bind(forever)
+a.mov_ri(RDX,0)
+a.mov_ri(RAX,73)
+a.svc()
+a.bind(polled)
+a.mov_rr(B64,RAX,RDI)
+a.jmp(out)
+// access(path, mode) -> faccessat(AT_FDCWD, path, mode)
+a.bind(cases[2])
+a.mov_ri(RAX,48)
+let at2=a.new_label()
+a.bind(at2)
+a.mov_rr(B64,RDX,RSI)
+a.mov_rr(B64,RSI,RDI)
+a.mov_ri(RDI,AT_FDCWD)
+a.jmp(svc)
+// mkdir(path, mode) -> mkdirat(AT_FDCWD, path, mode)
+a.bind(cases[3])
+a.mov_ri(RAX,34)
+a.jmp(at2)
+// rmdir(path) -> unlinkat(AT_FDCWD, path, AT_REMOVEDIR); unlink(path) -> unlinkat(.., 0)
+a.bind(cases[4])
+a.mov_ri(RSI,0x200)
+let unlink=a.new_label()
+a.jmp(unlink)
+a.bind(cases[5])
+a.mov_ri(RSI,0)
+a.bind(unlink)
+a.mov_rr(B64,RDX,RSI)
+a.mov_rr(B64,RSI,RDI)
+a.mov_ri(RDI,AT_FDCWD)
+a.mov_ri(RAX,35)
+a.jmp(svc)
+// The fourth argument is in r10 on x86-64 and in x3 (rcx) on AArch64.
+a.bind(moved)
+a.mov_rr(B64,RCX,R10)
+a.bind(svc)
+a.svc()
+a.mov_rr(B64,RAX,RDI)
+a.bind(out)
+a.pop(RDX)
+a.pop(RSI)
+a.pop(RDI)
+a.ret()
 }
 // `print`, `trap`, `alloc` and `free` over Linux system calls.
 fn emit_linux_routines(mut a:x64.Asm,rt:Runtime,mut strings:Strings,newline:Int,prefix:Int,oom:Int,crash:Int){

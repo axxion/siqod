@@ -990,6 +990,15 @@ impl Asm {
         self.bytes(&[0x0F, 0x05]);
     }
 
+    /// AArch64 only: `svc #0`, the Linux system call (number in x8 = rax, arguments in x0-x5 = rdi,
+    /// rsi, rdx, rcx, r8, r9, the result in x0 = rdi; every other register is kept).
+    pub fn svc(&mut self) {
+        if !self.arm {
+            return self.arm_fail("`svc` is an AArch64 instruction".into());
+        }
+        self.word(a64::SVC);
+    }
+
     // ------------------------------------------------------------ SSE2
 
     pub fn movsd_rr(&mut self, dst: Xmm, src: Xmm) {

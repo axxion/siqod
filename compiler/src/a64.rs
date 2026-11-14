@@ -53,6 +53,8 @@ pub const NOP: u32 = 0xD503_201F;
 pub const BRK: u32 = 0xD420_0000;
 pub const UDF: u32 = 0;
 pub const RET: u32 = 0xD65F_03C0;
+/// `svc #0`: a Linux system call.
+pub const SVC: u32 = 0xD400_0001;
 
 fn sf(wide: bool) -> u32 {
     u32::from(wide) << 31

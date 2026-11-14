@@ -17,7 +17,7 @@ USAGE:
     siq semver                        Check the version against the API recorded by `lock --release`
     siq check [--json|--brief] [file.sq...]
                                       Check files and report diagnostics (--brief: one line each)
-    siq build [file.sq] [-o out] [--target windows|linux|macos|freestanding|wasm] [--check-leaks] [-g]
+    siq build [file.sq] [-o out] [--target windows|linux|linux-arm64|macos|freestanding|wasm] [--check-leaks] [-g]
                                       Compile to a native executable (default: host;
                                       -g: with debug information for debuggers)
     (build, run, test, sir, code) [--no-opt | --opt=fold,params,branch,cfg,dce,sroa,inline,loop,pure,memo]
@@ -342,7 +342,7 @@ fn build(args: &[String]) -> ExitCode {
         Some(t) => match Target::parse(t) {
             Some(t) => t,
             None => {
-                eprintln!("error: unknown target `{t}`; expected `windows`, `linux`, `macos`, `freestanding` or `wasm`");
+                eprintln!("error: unknown target `{t}`; expected `windows`, `linux`, `linux-arm64`, `macos`, `freestanding` or `wasm`");
                 return ExitCode::from(2);
             }
         },

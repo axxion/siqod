@@ -13,17 +13,60 @@ const PHDR: usize = 56;
 /// Link code into an ELF executable. `entry` is an offset into `code`;
 /// relocations may only refer to the data section.
 pub fn link(code: &[u8], entry: usize, relocs: &[crate::x64::Reloc], data_size: u32) -> Result<Vec<u8>, String> {
-    let code_off = (HEADER + 3 * PHDR).next_multiple_of(16);
+    link_for(code, entry, relocs, data_size, false)
+}
+
+/// Segments of AArch64 images are aligned to 64 KiB, the largest page AArch64 Linux kernels use.
+pub const ARM_PAGE: u64 = 0x1_0000;
+
+/// `e_machine`: EM_X86_64, or EM_AARCH64 with `arm`.
+fn machine(arm: bool) -> u16 {
+    if arm { 183 } else { 62 }
+}
+
+/// The instruction `w` at address `p` with the AArch64 page relocation (`Page21`, `PageOff12`) to
+/// `target` filled in.
+pub fn arm_fixup(w: u32, kind: crate::x64::RelocKind, p: u64, target: u64) -> Result<u32, String> {
+    match kind {
+        crate::x64::RelocKind::Page21 => {
+            let pages = (target >> 12) as i64 - (p >> 12) as i64;
+            Ok(w | crate::a64::adr(true, 0, pages) & 0x7FFF_FFFF)
+        }
+        crate::x64::RelocKind::PageOff12 => {
+            // A load or store scales the offset by its access size; `add` does not.
+            let shift = if w & 0x3B00_0000 == 0x3900_0000 { w >> 30 } else { 0 };
+            let lo = target & 0xFFF;
+            if lo % (1 << shift) != 0 {
+                return Err("misaligned page offset".into());
+            }
+            Ok(w | ((lo >> shift) as u32) << 10)
+        }
+        _ => Err("only AArch64 page relocations apply to AArch64 images".into()),
+    }
+}
+
+/// `link` for x86-64 or, with `arm`, AArch64 (`linux-arm64`): there the code starts on a 4 KiB page,
+/// as the `adrp` offsets of the assembler assume, the data on a 64 KiB page, and relocations are
+/// page relocations.
+pub fn link_for(code: &[u8], entry: usize, relocs: &[crate::x64::Reloc], data_size: u32, arm: bool) -> Result<Vec<u8>, String> {
+    let code_off = if arm { 0x1000 } else { (HEADER + 3 * PHDR).next_multiple_of(16) };
+    let page = if arm { ARM_PAGE } else { 0x1000 };
     let total = code_off + code.len();
-    let data_vaddr = (total as u64).next_multiple_of(0x1000);
+    let data_vaddr = (total as u64).next_multiple_of(page);
     let mut code = code.to_vec();
     for r in relocs {
-        let ok = r.sym >= crate::x64::DATA_SYM && r.sym - crate::x64::DATA_SYM < data_size.max(8) && r.kind == crate::x64::RelocKind::Rel32;
+        let ok = r.sym >= crate::x64::DATA_SYM && r.sym - crate::x64::DATA_SYM < data_size.max(8) && (arm || r.kind == crate::x64::RelocKind::Rel32);
         if !ok {
             return Err(format!("unsupported relocation to symbol {}", r.sym));
         }
         let target = data_vaddr as i64 + (r.sym - crate::x64::DATA_SYM) as i64;
         let p = (code_off + r.offset) as i64;
+        if arm {
+            let w = u32::from_le_bytes(code[r.offset..r.offset + 4].try_into().unwrap());
+            let w = arm_fixup(w, r.kind, p as u64, (target + r.addend) as u64)?;
+            code[r.offset..r.offset + 4].copy_from_slice(&w.to_le_bytes());
+            continue;
+        }
         let v = i32::try_from(target + r.addend - p).map_err(|_| "relocation out of range")?;
         code[r.offset..r.offset + 4].copy_from_slice(&v.to_le_bytes());
     }
@@ -32,7 +75,7 @@ pub fn link(code: &[u8], entry: usize, relocs: &[crate::x64::Reloc], data_size: 
     o.extend_from_slice(&[0x7F, b'E', b'L', b'F', 2, 1, 1, 0]);
     o.resize(16, 0);
     o.extend_from_slice(&3u16.to_le_bytes()); // ET_DYN
-    o.extend_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+    o.extend_from_slice(&machine(arm).to_le_bytes());
     o.extend_from_slice(&1u32.to_le_bytes());
     o.extend_from_slice(&((code_off + entry) as u64).to_le_bytes());
     o.extend_from_slice(&(HEADER as u64).to_le_bytes()); // program headers
@@ -55,9 +98,9 @@ pub fn link(code: &[u8], entry: usize, relocs: &[crate::x64::Reloc], data_size: 
         o.extend_from_slice(&memsz.to_le_bytes());
         o.extend_from_slice(&align.to_le_bytes());
     };
-    phdr(&mut o, 1, 5, 0, total as u64, total as u64, 0x1000);
+    phdr(&mut o, 1, 5, 0, total as u64, total as u64, page);
     // Writable runtime state: nothing in the file, zero-filled by the kernel.
-    phdr(&mut o, 1, 6, data_vaddr, 0, data_size.max(8) as u64, 0x1000);
+    phdr(&mut o, 1, 6, data_vaddr, 0, data_size.max(8) as u64, page);
     // PT_GNU_STACK, read + write: the stack is not executable.
     phdr(&mut o, 0x6474_E551, 6, 0, 0, 0, 16);
     o.resize(code_off, 0);
@@ -65,17 +108,19 @@ pub fn link(code: &[u8], entry: usize, relocs: &[crate::x64::Reloc], data_size: 
     Ok(o)
 }
 
-/// Compile a program into a Linux executable: static unless it calls foreign functions.
-pub fn build_elf(prog: &crate::sir::Program, cx: &mut crate::tyctx::TyCtx, opts: crate::runtime::RuntimeOptions) -> Result<Vec<u8>, Vec<String>> {
-    let native = crate::codegen::compile(prog, cx, crate::codegen::Target::Linux, opts)?;
+/// Compile a program into a Linux executable for `target` (`Linux` or `LinuxArm64`): static unless
+/// it calls foreign functions.
+pub fn build_elf(prog: &crate::sir::Program, cx: &mut crate::tyctx::TyCtx, target: crate::codegen::Target, opts: crate::runtime::RuntimeOptions) -> Result<Vec<u8>, Vec<String>> {
+    let native = crate::codegen::compile(prog, cx, target, opts)?;
+    let arm = target == crate::codegen::Target::LinuxArm64;
     let entry = native.asm.label_pos(native.entry.expect("linux target has an entry")).unwrap();
     let mut image = if native.imports.is_empty() {
-        link(&native.asm.code, entry, &native.asm.relocs, native.data_size).map_err(|e| vec![e])?
+        link_for(&native.asm.code, entry, &native.asm.relocs, native.data_size, arm).map_err(|e| vec![e])?
     } else {
         link_dynamic(&native.asm.code, entry, &native.asm.relocs, native.data_size, &native.imports).map_err(|e| vec![e])?
     };
     if opts.debug {
-        add_debug(&mut image, entry, native.asm.code.len(), &native.debug);
+        add_debug(&mut image, entry, native.asm.code.len(), &native.debug, !arm);
     }
     Ok(image)
 }
@@ -87,7 +132,7 @@ pub fn build_freestanding(prog: &crate::sir::Program, cx: &mut crate::tyctx::TyC
     let entry = native.asm.label_pos(native.entry.expect("freestanding target has an entry")).unwrap();
     let mut image = link(&native.asm.code, entry, &native.asm.relocs, native.data_size).map_err(|e| vec![e])?;
     if opts.debug {
-        add_debug(&mut image, entry, native.asm.code.len(), &native.debug);
+        add_debug(&mut image, entry, native.asm.code.len(), &native.debug, true);
     }
     Ok(image)
 }
@@ -95,8 +140,9 @@ pub fn build_freestanding(prog: &crate::sir::Program, cx: &mut crate::tyctx::TyC
 /// Append section headers to an image `link` or `link_dynamic` wrote, for debuggers and tools: the
 /// code as `.text`, the DWARF sections (`dwarf::sections`) and a symbol table of the functions. None
 /// of them is loaded. `entry` is the entry point's offset in the code, which tells where the code
-/// starts (file offsets are addresses).
-pub fn add_debug(o: &mut Vec<u8>, entry: usize, code_len: usize, d: &crate::dwarf::Debug) {
+/// starts (file offsets are addresses). AArch64 images have no `.debug_frame` (`frames` false): their
+/// frames are those of the translation, as in Mach-O images.
+pub fn add_debug(o: &mut Vec<u8>, entry: usize, code_len: usize, d: &crate::dwarf::Debug, frames: bool) {
     let base = u64::from_le_bytes(o[24..32].try_into().unwrap()) - entry as u64;
     let mut shstr = vec![0u8];
     let mut name = |s: &str| {
@@ -116,7 +162,7 @@ pub fn add_debug(o: &mut Vec<u8>, entry: usize, code_len: usize, d: &crate::dwar
         o.extend(data);
         at
     };
-    for (n, data) in crate::dwarf::sections(d, base, code_len as u64, true) {
+    for (n, data) in crate::dwarf::sections(d, base, code_len as u64, frames) {
         let at = put(o, &data, 8);
         let flags = if n == ".debug_str" { 0x30 } else { 0 };
         headers.push((name(n), 1, flags, 0, at, data.len() as u64, 0, 0, 1, u64::from(n == ".debug_str")));
@@ -356,7 +402,7 @@ mod tests {
         let file = crate::source::SourceFile::new("t.sq", "use std.io\npub fn main() !io {\n    io.print(\"hi\")\n}\n");
         let mut d = vec![];
         let (prog, mut cx) = crate::driver::build(&file, &mut d, crate::lower::Options::default()).unwrap();
-        let b = build_elf(&prog, &mut cx, Default::default()).unwrap();
+        let b = build_elf(&prog, &mut cx, crate::codegen::Target::Linux, Default::default()).unwrap();
         assert_eq!(&b[..4], b"\x7FELF");
         assert_eq!((b[4], b[5]), (2, 1)); // 64-bit, little endian
         assert_eq!(u16_at(&b, 16), 3); // ET_DYN
@@ -382,8 +428,8 @@ mod tests {
         let file = crate::source::SourceFile::new("t.sq", src);
         let mut d = vec![];
         let (prog, mut cx) = crate::driver::build(&file, &mut d, crate::lower::Options::default()).unwrap();
-        let plain = build_elf(&prog, &mut cx, Default::default()).unwrap();
-        let b = build_elf(&prog, &mut cx, crate::runtime::RuntimeOptions { debug: true, ..Default::default() }).unwrap();
+        let plain = build_elf(&prog, &mut cx, crate::codegen::Target::Linux, Default::default()).unwrap();
+        let b = build_elf(&prog, &mut cx, crate::codegen::Target::Linux, crate::runtime::RuntimeOptions { debug: true, ..Default::default() }).unwrap();
         assert_eq!(&b[..40], &plain[..40]);
         assert_eq!(&b[64..plain.len()], &plain[64..]);
         let (shoff, shnum, shstrndx) = (u64_at(&b, 40) as usize, u16_at(&b, 60) as usize, u16_at(&b, 62) as usize);
@@ -418,7 +464,7 @@ mod tests {
         let file = crate::source::SourceFile::new("t.sq", src);
         let mut d = vec![];
         let (prog, mut cx) = crate::driver::build(&file, &mut d, crate::lower::Options::default()).unwrap();
-        let b = build_elf(&prog, &mut cx, Default::default()).unwrap();
+        let b = build_elf(&prog, &mut cx, crate::codegen::Target::Linux, Default::default()).unwrap();
         let u32_at = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
         let phnum = u16_at(&b, 56) as usize;
         let ph = |kind: u32| (0..phnum).map(|i| 64 + 56 * i).find(|&o| u32_at(o) == kind).map(|o| (u64_at(&b, o + 8) as usize, u64_at(&b, o + 32) as usize));

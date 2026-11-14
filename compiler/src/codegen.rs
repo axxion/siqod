@@ -118,6 +118,10 @@ pub enum Target {
     /// macOS AArch64 executable: the Linux runtime translated to AArch64,
     /// its system calls made through libSystem (`runtime::emit_macos`).
     MacOS,
+    /// Static Linux AArch64 executable: the Linux runtime translated to AArch64 like the macOS one,
+    /// its system calls renumbered (and the x86-64 calls AArch64 lacks rewritten) by a shim
+    /// (`runtime::emit_linux_shim`).
+    LinuxArm64,
     /// x86-64 without an operating system: an ELF image whose entry is a function returning a
     /// status, output in a console buffer, memory from a static arena (`runtime::emit_freestanding`).
     Freestanding,
@@ -142,6 +146,7 @@ impl Target {
         match name {
             "windows" => Some(Target::Windows),
             "linux" => Some(Target::Linux),
+            "linux-arm64" => Some(Target::LinuxArm64),
             "macos" | "macos-arm64" => Some(Target::MacOS),
             "freestanding" => Some(Target::Freestanding),
             "wasm" => Some(Target::Wasm),
@@ -154,7 +159,7 @@ impl Target {
 pub fn executable(prog: &Program, cx: &mut TyCtx, target: Target, opts: crate::runtime::RuntimeOptions) -> Result<Vec<u8>, Vec<String>> {
     match target {
         Target::Windows => crate::pe::build_exe(prog, cx, opts),
-        Target::Linux => crate::elf::build_elf(prog, cx, opts),
+        Target::Linux | Target::LinuxArm64 => crate::elf::build_elf(prog, cx, target, opts),
         Target::MacOS => crate::macho::build_macho(prog, cx, opts),
         Target::Freestanding => crate::elf::build_freestanding(prog, cx, opts),
         Target::Wasm => crate::wasm::module(prog, cx, opts.check_leaks),
@@ -222,7 +227,7 @@ const FSCRATCH: Xmm = Xmm(15);
 /// Unsupported functions (and functions calling them) are listed in the error.
 pub fn compile(prog: &Program, cx: &mut TyCtx, target: Target, opts: crate::runtime::RuntimeOptions) -> Result<Native, Vec<String>> {
     let mut asm = Asm::new();
-    if target == Target::MacOS {
+    if matches!(target, Target::MacOS | Target::LinuxArm64) {
         asm.arm = true;
         asm.shim = Some(asm.new_label());
     }
@@ -232,7 +237,7 @@ pub fn compile(prog: &Program, cx: &mut TyCtx, target: Target, opts: crate::runt
     }
     let rt = match target {
         Target::Jit | Target::Wasm => None,
-        Target::Windows | Target::Linux | Target::MacOS | Target::Freestanding => {
+        Target::Windows | Target::Linux | Target::LinuxArm64 | Target::MacOS | Target::Freestanding => {
             Some(Runtime { print: asm.new_label(), eprint: asm.new_label(), trap: asm.new_label(), trap_code: asm.new_label(), alloc: asm.new_label(), free: asm.new_label(), trace: asm.new_label(), code: asm.new_label() })
         }
     };
@@ -286,21 +291,25 @@ pub fn compile(prog: &Program, cx: &mut TyCtx, target: Target, opts: crate::runt
     if target == Target::Freestanding && (heap.uses_sys || heap.uses_net || !heap.imports.is_empty()) {
         return Err(vec!["a `freestanding` program has no operating system: only `core`, `task` and `io.print` (to the console) are there".into()]);
     }
+    // Static AArch64 Linux images have no C library to call.
+    if target == Target::LinuxArm64 && !heap.imports.is_empty() {
+        return Err(vec!["error[E0218]: C functions (`extern \"c\"`) are not available on `--target linux-arm64` (see `siq explain E0218`)".into()]);
+    }
     if let Some(rt) = rt {
         heap.emit(&mut asm, prog, cx, rt, &labels, &mut strings).map_err(|e| vec![e])?;
         let oob = strings.get(&mut asm, "index out of bounds");
-        crate::runtime::emit_helpers(&mut asm, rt, heap.helpers, oob, matches!(target, Target::Linux | Target::MacOS));
+        crate::runtime::emit_helpers(&mut asm, rt, heap.helpers, oob, matches!(target, Target::Linux | Target::LinuxArm64 | Target::MacOS));
         if heap.uses_sys {
             match target {
                 Target::Windows => crate::sys::emit_windows(&mut asm, rt, heap.sys, &mut strings),
-                Target::Linux | Target::MacOS => crate::sys::emit_linux(&mut asm, rt, heap.sys, &mut strings),
+                Target::Linux | Target::LinuxArm64 | Target::MacOS => crate::sys::emit_linux(&mut asm, rt, heap.sys, &mut strings),
                 Target::Jit | Target::Freestanding | Target::Wasm => {}
             }
         }
         if heap.uses_net {
             match target {
                 Target::Windows => crate::net::emit_windows(&mut asm, rt, heap.sys, heap.net, &mut strings, &mut heap.imports),
-                Target::Linux => crate::net::emit_linux(&mut asm, rt, heap.sys, heap.net, &mut strings),
+                Target::Linux | Target::LinuxArm64 => crate::net::emit_linux(&mut asm, rt, heap.sys, heap.net, &mut strings),
                 Target::MacOS => crate::net::emit_macos(&mut asm, rt, heap.sys, heap.net, &mut strings, &mut heap.imports),
                 Target::Jit | Target::Freestanding | Target::Wasm => {}
             }
@@ -317,7 +326,7 @@ pub fn compile(prog: &Program, cx: &mut TyCtx, target: Target, opts: crate::runt
     let (console, arena, free_size) = freestanding_layout(base_data);
     let entry = match (target, rt) {
         (Target::Windows, Some(rt)) => Some(crate::runtime::emit_windows(&mut asm, labels[&prog.main.unwrap()], rt, &mut strings, opts)),
-        (Target::Linux, Some(rt)) => Some(crate::runtime::emit_linux(&mut asm, labels[&prog.main.unwrap()], rt, &mut strings, opts)),
+        (Target::Linux | Target::LinuxArm64, Some(rt)) => Some(crate::runtime::emit_linux(&mut asm, labels[&prog.main.unwrap()], rt, &mut strings, opts)),
         (Target::MacOS, Some(rt)) => Some(crate::runtime::emit_macos(&mut asm, labels[&prog.main.unwrap()], rt, &mut strings, opts)),
         (Target::Freestanding, Some(rt)) => Some(crate::runtime::emit_freestanding(&mut asm, labels[&prog.main.unwrap()], rt, &mut strings, opts, console, arena)),
         _ => None,

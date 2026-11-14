@@ -656,6 +656,10 @@ pub fn emit_linux(a: &mut Asm, main: Label, rt: Runtime, strings: &mut Strings, 
     a.align(16, 0xCC);
     let entry = a.new_label();
     a.bind(entry);
+    // AArch64 (`linux-arm64`): the translated code's stack pointer x28 starts as `sp`.
+    if a.arm {
+        a.c_entry();
+    }
     a.store(Size::B64, Mem::data(data::START), Reg::RSP);
     a.alu_ri(Alu::And, Size::B64, Reg::RSP, -16);
     // A crash (a stack that ran out, a wild pointer) ends in an error message, the trace and exit
@@ -710,12 +714,19 @@ pub fn emit_linux(a: &mut Asm, main: Label, rt: Runtime, strings: &mut Strings, 
 
     // handler(rdi: signal, rsi: siginfo, rdx: ucontext): a fault within 64 KiB of the faulting
     // code's stack pointer is a stack overflow. The trace starts at the faulting instruction and
-    // stack pointer (rip and rsp of the saved registers, at 168 and 160).
+    // stack pointer (rip and rsp of the saved registers, at 168 and 160; on AArch64 the kernel calls
+    // the handler on `sp`, and the machine context at 176 has x28 at 408 and pc at 440).
     a.align(16, 0xCC);
     a.bind(handler);
     let other = a.new_label();
-    a.load(Size::B64, Reg::R12, Mem::base(Reg::RDX, 160));
-    a.load(Size::B64, Reg::R14, Mem::base(Reg::RDX, 168));
+    if a.arm {
+        a.c_entry();
+        a.load(Size::B64, Reg::R12, Mem::base(Reg::RDX, 176 + 8 + 8 * 28));
+        a.load(Size::B64, Reg::R14, Mem::base(Reg::RDX, 176 + 8 + 8 * 33));
+    } else {
+        a.load(Size::B64, Reg::R12, Mem::base(Reg::RDX, 160));
+        a.load(Size::B64, Reg::R14, Mem::base(Reg::RDX, 168));
+    }
     a.mov_rr(Size::B64, Reg::RAX, Reg::R12);
     a.alu_rm(Alu::Sub, Size::B64, Reg::RAX, Mem::base(Reg::RSI, 16));
     a.alu_ri(Alu::Add, Size::B64, Reg::RAX, 1 << 16);
@@ -726,8 +737,151 @@ pub fn emit_linux(a: &mut Asm, main: Label, rt: Runtime, strings: &mut Strings, 
     a.bind(other);
     a.lea(Reg::RDI, Mem::Label(fault));
     a.jmp(crash);
+    if a.arm {
+        emit_linux_shim(a);
+    }
     emit_linux_routines(a, rt, strings, newline, prefix, oom, crash);
     entry
+}
+
+/// x86-64 system calls the Linux runtime makes that keep their arguments on AArch64 Linux:
+/// (x86-64 number, AArch64 number). Also those of `asm` code: an unknown number fails with ENOSYS.
+const ARM64_CALLS: [(i64, i64); 25] = [
+    (0, 63),    // read
+    (1, 64),    // write
+    (3, 57),    // close
+    (5, 80),    // fstat (the size is at 48 in both `struct stat`s)
+    (9, 222),   // mmap
+    (11, 215),  // munmap
+    (13, 134),  // rt_sigaction
+    (25, 216),  // mremap
+    (35, 101),  // nanosleep
+    (41, 198),  // socket
+    (42, 203),  // connect
+    (44, 206),  // sendto
+    (45, 207),  // recvfrom
+    (48, 210),  // shutdown
+    (49, 200),  // bind
+    (50, 201),  // listen
+    (51, 204),  // getsockname
+    (54, 208),  // setsockopt
+    (55, 209),  // getsockopt
+    (131, 132), // sigaltstack
+    (217, 61),  // getdents64
+    (228, 113), // clock_gettime
+    (231, 94),  // exit_group
+    (288, 242), // accept4
+    (318, 278), // getrandom
+];
+const AT_FDCWD: i64 = -100;
+
+/// The shim of `linux-arm64`: the x86-64 Linux system call in rax (arguments rdi, rsi, rdx, r10,
+/// r8, r9) as the AArch64 one. Most keep their arguments and change their number; `open`, `access`,
+/// `mkdir`, `rmdir` and `unlink` become the `*at` calls on the working directory (`O_DIRECTORY`
+/// has another value), and `poll` becomes `ppoll` with the milliseconds as a `timespec`. Like
+/// `syscall`, it keeps every register but rax, rcx and r11.
+pub fn emit_linux_shim(a: &mut Asm) {
+    a.align(16, 0xCC);
+    let shim = a.shim.expect("AArch64 code has a shim");
+    a.bind(shim);
+    a.push(Reg::RDI);
+    a.push(Reg::RSI);
+    a.push(Reg::RDX);
+    let (svc, moved, out) = (a.new_label(), a.new_label(), a.new_label());
+    let labels: Vec<Label> = ARM64_CALLS.iter().map(|_| a.new_label()).collect();
+    for (&(n, _), &l) in ARM64_CALLS.iter().zip(&labels) {
+        a.alu_ri(Alu::Cmp, Size::B64, Reg::RAX, n as i32);
+        a.jcc(Cond::E, l);
+    }
+    let cases: Vec<(i64, Label)> = [2, 7, 21, 83, 84, 87].iter().map(|&n| (n, a.new_label())).collect();
+    for &(n, l) in &cases {
+        a.alu_ri(Alu::Cmp, Size::B64, Reg::RAX, n as i32);
+        a.jcc(Cond::E, l);
+    }
+    a.mov_ri(Reg::RAX, -38); // ENOSYS
+    a.jmp(out);
+    for (&(_, m), &l) in ARM64_CALLS.iter().zip(&labels) {
+        a.bind(l);
+        a.mov_ri(Reg::RAX, m);
+        a.jmp(moved);
+    }
+    let case = |n: i64| cases.iter().find(|c| c.0 == n).unwrap().1;
+    // open(path, flags, mode) -> openat(AT_FDCWD, path, flags, mode)
+    a.bind(case(2));
+    let plain = a.new_label();
+    a.mov_rr(Size::B64, Reg::RCX, Reg::RDX);
+    a.mov_rr(Size::B64, Reg::RDX, Reg::RSI);
+    a.mov_rr(Size::B64, Reg::RAX, Reg::RDX);
+    a.alu_ri(Alu::And, Size::B64, Reg::RAX, 0x10000);
+    a.jcc(Cond::E, plain);
+    a.alu_ri(Alu::Xor, Size::B64, Reg::RDX, 0x10000 | 0x4000); // O_DIRECTORY
+    a.bind(plain);
+    a.mov_rr(Size::B64, Reg::RSI, Reg::RDI);
+    a.mov_ri(Reg::RDI, AT_FDCWD);
+    a.mov_ri(Reg::RAX, 56);
+    a.jmp(svc);
+    // poll(fds, n, ms) -> ppoll(fds, n, ms < 0 ? NULL : &timespec, NULL, 0)
+    a.bind(case(7));
+    let (forever, polled) = (a.new_label(), a.new_label());
+    a.mov_ri(Reg::RCX, 0);
+    a.test_rr(Size::B64, Reg::RDX, Reg::RDX);
+    a.jcc(Cond::S, forever);
+    a.mov_rr(Size::B64, Reg::RAX, Reg::RDX);
+    a.mov_ri(Reg::R11, 1000);
+    a.cqo();
+    a.unary(crate::x64::Unary::Idiv, Size::B64, Reg::R11);
+    a.imul_rri(Size::B64, Reg::RDX, Reg::RDX, 1_000_000);
+    a.push(Reg::RDX);
+    a.push(Reg::RAX);
+    a.mov_rr(Size::B64, Reg::RDX, Reg::RSP);
+    a.mov_ri(Reg::RAX, 73);
+    a.svc();
+    a.alu_ri(Alu::Add, Size::B64, Reg::RSP, 16);
+    a.jmp(polled);
+    a.bind(forever);
+    a.mov_ri(Reg::RDX, 0);
+    a.mov_ri(Reg::RAX, 73);
+    a.svc();
+    a.bind(polled);
+    a.mov_rr(Size::B64, Reg::RAX, Reg::RDI);
+    a.jmp(out);
+    // access(path, mode) -> faccessat(AT_FDCWD, path, mode)
+    a.bind(case(21));
+    a.mov_ri(Reg::RAX, 48);
+    let at2 = a.new_label();
+    a.bind(at2);
+    a.mov_rr(Size::B64, Reg::RDX, Reg::RSI);
+    a.mov_rr(Size::B64, Reg::RSI, Reg::RDI);
+    a.mov_ri(Reg::RDI, AT_FDCWD);
+    a.jmp(svc);
+    // mkdir(path, mode) -> mkdirat(AT_FDCWD, path, mode)
+    a.bind(case(83));
+    a.mov_ri(Reg::RAX, 34);
+    a.jmp(at2);
+    // rmdir(path) -> unlinkat(AT_FDCWD, path, AT_REMOVEDIR); unlink(path) -> unlinkat(.., 0)
+    a.bind(case(84));
+    a.mov_ri(Reg::RSI, 0x200);
+    let unlink = a.new_label();
+    a.jmp(unlink);
+    a.bind(case(87));
+    a.mov_ri(Reg::RSI, 0);
+    a.bind(unlink);
+    a.mov_rr(Size::B64, Reg::RDX, Reg::RSI);
+    a.mov_rr(Size::B64, Reg::RSI, Reg::RDI);
+    a.mov_ri(Reg::RDI, AT_FDCWD);
+    a.mov_ri(Reg::RAX, 35);
+    a.jmp(svc);
+    // The fourth argument is in r10 on x86-64 and in x3 (rcx) on AArch64.
+    a.bind(moved);
+    a.mov_rr(Size::B64, Reg::RCX, Reg::R10);
+    a.bind(svc);
+    a.svc();
+    a.mov_rr(Size::B64, Reg::RAX, Reg::RDI);
+    a.bind(out);
+    a.pop(Reg::RDX);
+    a.pop(Reg::RSI);
+    a.pop(Reg::RDI);
+    a.ret();
 }
 
 /// `print`, `trap`, `alloc` and `free` over Linux system calls.

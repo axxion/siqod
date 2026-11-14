@@ -1,5 +1,6 @@
 // The ELF64 (Linux x86-64) executable writer, as `compiler/src/elf.rs`: a static position-independent
 // executable for programs without foreign calls, a dynamically linked one for the others.
+use pkg.a64
 use pkg.x64
 use pkg.bytes
 use pkg.dwarf
@@ -17,8 +18,9 @@ at
 // Append section headers to an image `link` or `link_dynamic` wrote, for debuggers and tools: the
 // code as `.text`, the DWARF sections (`dwarf.sections`) and a symbol table of the functions. None of
 // them is loaded. `entry` is the entry point's offset in the code, which tells where the code starts
-// (file offsets are addresses).
-pub fn add_debug(mut o:List[Int],entry:Int,code_len:Int,d:dwarf.Debug){
+// (file offsets are addresses). AArch64 images have no `.debug_frame` (`frames` false): their frames are
+// those of the translation, as in Mach-O images.
+pub fn add_debug(mut o:List[Int],entry:Int,code_len:Int,d:dwarf.Debug,frames:Bool){
 var base=0
 for k in 0..8{
 base=base|(o[24+k]<<(8*k))
@@ -28,7 +30,7 @@ var shstr=[0]
 // (name, type, flags, address, offset, size, link, info, alignment, entry size)
 var headers:List[(Int,Int,Int,Int,Int,Int,Int,Int,Int,Int)]=[(0,0,0,0,0,0,0,0,0,0)]
 headers.push((add_str(mut shstr,".text"),1,6,base,base,code_len,0,0,16,0))
-for sec in dwarf.sections(d,base,code_len,true){
+for sec in dwarf.sections(d,base,code_len,frames){
 let at=put_at(mut o,sec.1,8)
 let is_str=sec.0==".debug_str"
 let flags=if is_str{0x30}else{0}
@@ -123,17 +125,53 @@ bytes.resize(mut o,16)
 // Link code into an ELF executable. `entry` is an offset into `code`; relocations may only refer to
 // the data section.
 pub fn link(code:List[Int],entry:Int,relocs:List[x64.Reloc],data_size:Int)->Res[List[Int],Str]{
-let code_off=bytes.next_multiple(HEADER+3*PHDR,16)
+link_for(code,entry,relocs,data_size,false)
+}
+/// Segments of AArch64 images are aligned to 64 KiB, the largest page AArch64 Linux kernels use.
+pub const ARM_PAGE=65536
+// `e_machine`: EM_X86_64, or EM_AARCH64 with `arm`.
+fn machine(arm:Bool)->Int{
+if arm{183}else{62}
+}
+/// The instruction `w` at address `p` with the AArch64 page relocation (`PAGE21`, `PAGEOFF12`) to `target`
+/// filled in.
+pub fn arm_fixup(w:Int,kind:Int,p:Int,target:Int)->Res[Int,Str]{
+if kind==x64.PAGE21{
+let pages=(target>>12)-(p>>12)
+return ok(w|(a64.adr(true,0,pages)&2147483647))
+}
+if kind==x64.PAGEOFF12{
+// A load or store scales the offset by its access size; `add` does not.
+let shift=if w&989855744==956301312{w>>30}else{0}
+let lo=target&4095
+if lo%(1<<shift)!=0{
+return err("misaligned page offset")
+}
+return ok(w|((lo>>shift)<<10))
+}
+err("only AArch64 page relocations apply to AArch64 images")
+}
+/// `link` for x86-64 or, with `arm`, AArch64 (`linux-arm64`): there the code starts on a 4 KiB page, as the
+/// `adrp` offsets of the assembler assume, the data on a 64 KiB page, and relocations are page relocations.
+pub fn link_for(code:List[Int],entry:Int,relocs:List[x64.Reloc],data_size:Int,arm:Bool)->Res[List[Int],Str]{
+let code_off=if arm{4096}else{bytes.next_multiple(HEADER+3*PHDR,16)}
+let page=if arm{ARM_PAGE}else{4096}
 let total=code_off+code.len()
-let data_vaddr=bytes.next_multiple(total,4096)
+let data_vaddr=bytes.next_multiple(total,page)
 var image=code
 for r in relocs{
-let good=r.sym>=x64.DATA_SYM and r.sym-x64.DATA_SYM<data_room(data_size)and r.kind==x64.REL32
+let good=r.sym>=x64.DATA_SYM and r.sym-x64.DATA_SYM<data_room(data_size)and(arm or r.kind==x64.REL32)
 if not good{
 return err("unsupported relocation to symbol {r.sym}")
 }
 let target=data_vaddr+(r.sym-x64.DATA_SYM)
 let p=code_off+r.offset
+if arm{
+let w=image[r.offset]|(image[r.offset+1]<<8)|(image[r.offset+2]<<16)|(image[r.offset+3]<<24)
+let fixed=arm_fixup(w,r.kind,p,target+r.addend)?
+bytes.patch32(mut image,r.offset,fixed)
+continue
+}
 let v=target+r.addend-p
 if not bytes.fits_i32(v){
 return err("relocation out of range")
@@ -143,7 +181,7 @@ bytes.patch32(mut image,r.offset,v)
 var o:List[Int]=[]
 elf_ident(mut o)
 bytes.put16(mut o,3)
-bytes.put16(mut o,62)
+bytes.put16(mut o,machine(arm))
 bytes.put32(mut o,1)
 bytes.put64(mut o,code_off+entry)
 bytes.put64(mut o,HEADER)
@@ -156,9 +194,9 @@ bytes.put16(mut o,64)
 bytes.put16(mut o,0)
 bytes.put16(mut o,0)
 // PT_LOAD, read + execute, the whole file.
-phdr(mut o,1,5,0,total,total,4096)
+phdr(mut o,1,5,0,total,total,page)
 // Writable runtime state: nothing in the file, zero-filled by the kernel.
-phdr(mut o,1,6,data_vaddr,0,data_room(data_size),4096)
+phdr(mut o,1,6,data_vaddr,0,data_room(data_size),page)
 // PT_GNU_STACK, read + write: the stack is not executable.
 phdr(mut o,1685382481,6,0,0,0,16)
 bytes.resize(mut o,code_off)

@@ -1300,6 +1300,16 @@ fn macos_executables_written_in_siqod_are_byte_identical_to_the_ones_written_in_
     assert!(rejected >= 2, "{rejected} rejected programs compared");
 }
 
+/// The same for Linux AArch64 executables (static ELF images of the translated code with the system call shim;
+/// programs calling C are refused by both with E0218).
+#[test]
+fn linux_arm64_executables_written_in_siqod_are_byte_identical_to_the_ones_written_in_rust() {
+    let (same, rejected, comptime) = compare_executables("linux-arm64", false);
+    assert!(same >= 160, "{same} executables compared");
+    assert_eq!(comptime, 0, "programs skipped for comptime");
+    assert!(rejected >= 6, "{rejected} rejected programs compared");
+}
+
 /// The same for WebAssembly modules (`--target wasm`: the runtime text both compilers assemble, structured
 /// control flow, the drop functions and closure tables), and the same refusals (E0218).
 #[test]
@@ -1314,7 +1324,7 @@ fn wasm_modules_written_in_siqod_are_byte_identical_to_the_ones_written_in_rust(
 /// of Windows executables) is the Rust compiler's too.
 #[test]
 fn debug_information_written_in_siqod_is_byte_identical_to_the_one_written_in_rust() {
-    for target in ["linux", "macos", "windows"] {
+    for target in ["linux", "linux-arm64", "macos", "windows"] {
         let (same, _, _) = compare_executables(target, true);
         assert!(same >= 160, "{target}: {same} executables compared");
     }
