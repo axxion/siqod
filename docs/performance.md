@@ -365,3 +365,26 @@ So the symmetric ciphers run at 30-100 MB/s, 40-100 times below OpenSSL's vector
 | ring of 1 000 tasks, per hop | 152-173 ns | 117-133 ns | 100-117 ns |
 
 Where the time went, from smaller programs on Windows: a send and a receive in one task (no switch) took 132 ns and take 88 ns once the scheduler's helpers stopped returning tuples (`mut` parameters); two levels of functions that may wait but do not, 43 ns, then 21 ns; taking the scheduler's state out of its word and back, 2 ns. Each level of a waiting task cost a start frame, a frame per suspension and a result frame, and each closure level a closure and a `Next` per step; now one frame per call, rewritten in place, and nothing per step while the frame stays in its word.
+
+### R.3a: `--target wasm`
+
+`bench/perf/scaled` on Linux (WSL 2, x86-64): the native executable against the module compiled ahead of time by wasmtime 25 (`wasmtime compile`, then `run --allow-precompiled`, so Cranelift's compile is not timed), best of three wall-clock seconds, the same output. wasmtime's start costs about 9 ms (`empty`), which dominates `fib` (a constant since P.11).
+
+| workload | native | wasm | ratio |
+|---|---|---|---|
+| alloc | 0.618 | 0.710 | 1.15 |
+| counts | 0.371 | 0.680 | 1.83 |
+| counts_hash | 0.361 | 0.537 | 1.48 |
+| fibcalls | 0.508 | 0.831 | 1.64 |
+| index | 0.058 | 0.102 | 1.76 |
+| loops | 0.208 | 0.326 | 1.57 |
+| mapbuild | 0.214 | 0.333 | 1.55 |
+| mapget | 0.102 | 0.166 | 1.64 |
+| mapget_hash | 0.123 | 0.173 | 1.40 |
+| push | 0.114 | 0.381 | 3.34 |
+| scan | 0.068 | 0.101 | 1.50 |
+| set | 0.025 | 0.050 | 2.05 |
+| sort | 0.128 | 0.185 | 1.44 |
+| empty | 0.002 | 0.011 | |
+
+Before the fast paths now inlined (a product of two 32-bit values without the runtime's check, `push` and the `set` of a scalar in place), `loops` was 2.6x, `set` 4.3x and `sort` 2.8x; before structured control flow every jump went through the `br_table` of a dispatch loop. `push` stays slowest: a growing list is copied (natively `mremap` moves its pages), and 20 M pushes copy 40 M words. Tasks (`bench/tasks/ring.sq`): a ping-pong switch 95 ns natively, 188 ns in the module; a hop in a ring of 1 000 tasks 95 and 163 ns. Hello world is a 17 KB module (the whole runtime is always included).
