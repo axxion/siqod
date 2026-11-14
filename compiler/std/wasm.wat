@@ -811,6 +811,31 @@
   local.get $s
 )
 
+;; `t + xs[lo] + ... + xs[len - 1]` (a summing loop the optimizer replaced), trapping where one addition overflows.
+(func $sum_from (param $l i64) (param $lo i64) (param $t i64) (result i64)
+  (local $a i32) (local $end i32) (local $s i64) (local $x i64) (local $r i64)
+  local.get $l i32.wrap_i64 local.tee $a i32.load offset=8 i32.const 3 i32.shl local.get $a i32.add local.set $end
+  local.get $lo i64.const 0 i64.gt_s
+  if
+    local.get $a local.get $lo i32.wrap_i64 i32.const 3 i32.shl i32.add local.set $a
+  end
+  local.get $t local.set $s
+  block $done
+    loop $top
+      local.get $a local.get $end i32.ge_u br_if $done
+      local.get $s local.get $a i64.load offset=24 local.tee $x i64.add local.set $r
+      local.get $s local.get $r i64.xor local.get $x local.get $r i64.xor i64.and i64.const 0 i64.lt_s
+      if
+        str "integer overflow" call $trap
+      end
+      local.get $r local.set $s
+      local.get $a i32.const 8 i32.add local.set $a
+      br $top
+    end
+  end
+  local.get $s
+)
+
 (func $sum_float (param $l i64) (result f64)
   (local $a i32) (local $end i32) (local $s f64)
   local.get $l i32.wrap_i64 local.tee $a i32.load offset=8 i32.const 3 i32.shl local.get $a i32.add local.set $end

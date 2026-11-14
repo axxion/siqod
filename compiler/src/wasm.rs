@@ -689,6 +689,7 @@ fn builtin_supported(name: &str) -> bool {
             | "task.sys_now"
             | "task.sys_pause"
             | "List.sum"
+            | "List.sum_from"
             | "task.sys_global"
             | "task.sys_set_global"
             | "task.sys_box"
@@ -731,7 +732,7 @@ fn check(cx: &TyCtx, f: &Func) -> Option<(bool, String)> {
         if let ValueDef::Inst(i) = &v.def {
             match i {
                 Inst::CallExtern(..) => return Some((true, unavailable("C functions (`extern \"c\"`)"))),
-                Inst::Asm(_) => return Some((true, unavailable("`asm`"))),
+                Inst::Asm(..) => return Some((true, unavailable("`asm`"))),
                 Inst::Builtin(n, _) => {
                     if let Some(what) = unavailable_builtin(n) {
                         return Some((true, unavailable(what)));
@@ -1501,7 +1502,7 @@ impl<'a> Gen<'a> {
                 }
             }
             Inst::Builtin(name, args) => self.builtin(v, &name, &args),
-            Inst::CallExtern(..) | Inst::Asm(_) => unreachable!("refused by check"),
+            Inst::CallExtern(..) | Inst::Asm(..) => unreachable!("refused by check"),
         }
     }
 
@@ -2188,6 +2189,7 @@ impl<'a> Gen<'a> {
                 self.set(v);
             }
             "List.sum" => self.rt_call(v, if self.is_float(v) { "sum_float" } else { "sum_int" }, args, &[]),
+            "List.sum_from" => self.rt_call(v, "sum_from", args, &[]),
             "task.sys_global" => {
                 self.i32c(TASK_WORD as i64);
                 self.mem(0x29, 3, 0);
