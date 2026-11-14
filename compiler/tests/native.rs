@@ -644,6 +644,14 @@ fn deflate_gzip_and_zlib() {
     assert_eq!(out, include_str!("lib/compress.out").replace("\r\n", "\n"));
 }
 
+/// `std.template` (R.4b): values, loops, conditions, escaping, lines of block tags left out, and
+/// errors with their places.
+#[test]
+fn templates() {
+    let out = same("template", include_str!("lib/template.sq"));
+    assert_eq!(out, include_str!("lib/template.out").replace("\r\n", "\n"));
+}
+
 /// `std.http` and `std.url`: a server task answering four requests, a chunked response from a raw
 /// server, URL parsing and encoding.
 #[test]

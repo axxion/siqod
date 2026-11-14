@@ -299,7 +299,7 @@ Use these, not loops: `xs.sum()`, `xs.prod()`, `xs.max_by(_.len())` (largest key
 | `std.net` | `connect(host, port)` (IPv4, IPv6), `listen(host, port)` -> `Res[_, net.Err]`; `c.read()` (`""` at end), `read_all()`, `write(s)`, `read_bytes()`, `write_bytes(b)`, `close()`; `l.accept()`, `l.port()`; limits: `connect_within(host, port, ms)`, `c.with_timeout(ms)` (also `l.`) |
 | `std.http` | `get(url)`, `post(url, text)`, `send(method, url, headers, bytes)` -> `Res[http.Response, _]` (`status`, `text()`, `body` bytes, `header(k)`); `var c=http.client()` keeps connections: `c.get(url)`; `http.listen(host, port)?.serve(\|req\| http.reply(200, text))` (concurrently); `req.method`, `path`, `query`, `text()` |
 
-Also `std.url`, `base64`, `hash`, `csv`, `regex` (`compile`, `find`, `replace`), `date` (`parse`, `iso()`), `cli` (`parse(spec, args())`), `log`, `compress` (`gzip`, `gunzip`, `zlib`, `unzlib`, `deflate`, `inflate` on `Bytes`); `siq api std.regex` lists one.
+Also `std.url`, `base64`, `hash`, `csv`, `regex` (`compile`, `find`, `replace`), `date` (`parse`, `iso()`), `cli` (`parse(spec, args())`), `log`, `compress` (`gzip`, `gunzip`, `zlib`, `unzlib`, `deflate`, `inflate` on `Bytes`), `template` (`render(text, data)`, `html`: `[[x.y]]`, `[[for x in xs]]`, `[[if x]]`, `[[else]]`, `[[end]]`); `siq api std.regex` lists one.
 
 ## Low level
 

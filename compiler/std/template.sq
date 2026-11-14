@@ -1,0 +1,344 @@
+// Text templates. Tags are in double brackets, so templates need no escaping inside Siqod strings:
+// `[[name]]` and `[[user.name]]` (fields, list positions `[[xs.0]]`) insert a value, `[[for x in xs]]`
+// ... `[[end]]` repeats (`[[for i, x in xs]]` with the position from 0, or the key over an object),
+// `[[if x]]` ... `[[else]]` ... `[[end]]` (also `[[if not x]]`) chooses, `[[# note]]` is a comment and
+// `[['[[']]` writes the text in quotes. A tag alone on its line takes the line with it. The data is any
+// value with `Json` (`@derive(Json)` structs, lists, numbers, text, `Opt`); `html` escapes what it
+// inserts, except `[[raw x]]`. Unknown names, lists where text belongs and unclosed blocks are errors
+// with their line and column.
+/// What is wrong, and where in the template (line and column from 1).
+@derive(Eq)
+pub struct Err{
+pub line:Int
+pub col:Int
+pub why:Str
+}
+impl Show for template.Err{
+fn show(self)->Str{
+"{self.line}:{self.col}: {self.why}"
+}
+}
+/// A template read once, to fill many times.
+pub struct Template{
+nodes:List[template.Node]
+}
+/// `text` filled with `data`, nothing escaped.
+pub fn render[T:Json](text:Str,data:T)->Res[Str,template.Err]{
+template.compile(text)?.render(data)
+}
+/// `text` filled with `data`, inserted values escaped for HTML (`& < > " '`) unless written `[[raw x]]`.
+pub fn html[T:Json](text:Str,data:T)->Res[Str,template.Err]{
+template.compile(text)?.html(data)
+}
+/// Reads a template; the error says what is malformed and where.
+pub fn compile(text:Str)->Res[template.Template,template.Err]{
+let tags=template.scan(text)?
+var at=0
+let(nodes,stop)=template.block(tags,mut at)?
+match stop{
+some(t)=>err(template.Err{line:t.line,col:t.col,why:"`[[{t.code}]]` without a block to close"})
+none=>ok(template.Template{nodes:nodes})
+}
+}
+impl template.Template{
+/// The template filled with `data`, nothing escaped.
+pub fn render[T:Json](self,data:T)->Res[Str,template.Err]{
+var out:List[Str]=[]
+template.fill(self.nodes,[("",json.to_value(data))],false,mut out)?
+ok(Str.join_all(out))
+}
+/// The template filled with `data`, inserted values escaped for HTML unless written `[[raw x]]`.
+pub fn html[T:Json](self,data:T)->Res[Str,template.Err]{
+var out:List[Str]=[]
+template.fill(self.nodes,[("",json.to_value(data))],true,mut out)?
+ok(Str.join_all(out))
+}
+}
+enum Node{
+Text(Str)
+/// The path of a value, written raw, line, column.
+Value(List[Str],Bool,Int,Int)
+/// The name of the position or key (`""`: none), of the element, the path of the list, the body.
+For(Str,Str,List[Str],List[template.Node],Int,Int)
+/// The path, negated, the body, the `else` body.
+If(List[Str],Bool,List[template.Node],List[template.Node],Int,Int)
+}
+// A piece of the template: text (`code` is empty and `text` holds it) or a tag.
+struct Tag{
+text:Str
+code:Str
+line:Int
+col:Int
+}
+// The text and tags of `text`; a block tag alone on its line takes the line's spaces and line end.
+fn scan(text:Str)->Res[List[template.Tag],template.Err]{
+var out:List[template.Tag]=[]
+let n=text.byte_len()
+var from=0
+var line=1
+var line_start=0
+var i=0
+while i<n{
+if text.byte_at(i)==91 and i+1<n and text.byte_at(i+1)==91{
+let col=i-line_start+1
+var close=-1
+var k=i+2
+while k+1<n and close<0{
+if text.byte_at(k)==93 and text.byte_at(k+1)==93{
+close=k
+}else if text.byte_at(k)==10{
+return err(template.Err{line:line,col:col,why:"`[[` without `]]` on its line"})
+}
+k+=1
+}
+if close<0{
+return err(template.Err{line:line,col:col,why:"`[[` without `]]` on its line"})
+}
+let code=text.byte_slice(i+2,close).trim()
+var before=text.byte_slice(from,i)
+var after=close+2
+// A block tag alone on its line (no tag before it there) takes the line from its start to its end.
+if template.is_block(code)and line_start>=from{
+var e=after
+while e<n and(text.byte_at(e)==32 or text.byte_at(e)==9 or text.byte_at(e)==13){
+e+=1
+}
+if text.byte_slice(line_start,i).trim()==""and(e==n or text.byte_at(e)==10){
+before=text.byte_slice(from,line_start)
+after=if e<n{e+1}else{e}
+}
+}
+if before!=""{
+out.push(template.Tag{text:before,code:"",line:line,col:col})
+}
+if code==""{
+return err(template.Err{line:line,col:col,why:"an empty tag `[[]]`"})
+}
+out.push(template.Tag{text:"",code:code,line:line,col:col})
+for p in i..after{
+if text.byte_at(p)==10{
+line+=1
+line_start=p+1
+}
+}
+from=after
+i=after
+}else{
+if text.byte_at(i)==10{
+line+=1
+line_start=i+1
+}
+i+=1
+}
+}
+if from<n{
+out.push(template.Tag{text:text.byte_slice(from,n),code:"",line:line,col:1})
+}
+ok(out)
+}
+fn is_block(code:Str)->Bool{
+code.starts_with("for ")or code.starts_with("if ")or code=="else"or code=="end"or code.starts_with("#")
+}
+// Nodes up to the end of the template or to the `else` or `end` that stops them (returned).
+fn block(tags:List[template.Tag],mut at:Int)->Res[(List[template.Node],Opt[template.Tag]),template.Err]{
+var nodes:List[template.Node]=[]
+while at<tags.len(){
+let t=tags[at]
+at+=1
+let c=t.code
+let bad=|why:Str|template.Err{line:t.line,col:t.col,why:why}
+if c==""{
+nodes.push(template.Node.Text(t.text))
+}else if c=="else"or c=="end"{
+return ok((nodes,some(t)))
+}else if c.starts_with("#"){
+}else if c.starts_with("'"){
+if c.len()<2 or not c.ends_with("'"){
+return err(bad("a quoted text `{c}` without its closing `'`"))
+}
+nodes.push(template.Node.Text(c[1..c.len()-1]))
+}else if c=="for"or c=="if"or c=="raw"{
+return err(bad("`[[{c}]]` needs more: `[[for x in xs]]`, `[[if x]]`, `[[raw x]]`"))
+}else if c.starts_with("for "){
+let words=c[4..c.len()].split(" in ")
+if words.len()!=2{
+return err(bad("`[[{c}]]` should be `[[for x in xs]]` or `[[for i, x in xs]]`"))
+}
+let names=words[0].split(",").map(_.trim())
+if names.len()>2 or not names.all(template.is_name(_)){
+return err(bad("`[[{c}]]`: `{words[0].trim()}` should be a name, or two names: `i, x`"))
+}
+let path=template.parse_path(words[1].trim()).ok_or(bad("`[[{c}]]`: `{words[1].trim()}` is not a name or a path like `user.items`"))?
+let(body,stop)=template.block(tags,mut at)?
+match stop{
+some(s)=>if s.code!="end"{
+return err(template.Err{line:s.line,col:s.col,why:"`[[else]]` inside `[[{c}]]`, which has no `[[else]]`"})
+}
+none=>return err(bad("`[[{c}]]` without `[[end]]`"))
+}
+let(index,name)=if names.len()==2{(names[0],names[1])}else{("",names[0])}
+nodes.push(template.Node.For(index,name,path,body,t.line,t.col))
+}else if c.starts_with("if "){
+var cond=c[3..c.len()].trim()
+let negate=cond.starts_with("not ")
+if negate{
+cond=cond[4..cond.len()].trim()
+}
+let path=template.parse_path(cond).ok_or(bad("`[[{c}]]`: `{cond}` is not a name or a path like `user.admin`"))?
+let(then,stop)=template.block(tags,mut at)?
+var other:List[template.Node]=[]
+match stop{
+some(s)=>if s.code=="else"{
+let(rest,end)=template.block(tags,mut at)?
+match end{
+some(e)=>if e.code!="end"{
+return err(template.Err{line:e.line,col:e.col,why:"a second `[[else]]` in `[[{c}]]`"})
+}
+none=>return err(bad("`[[{c}]]` without `[[end]]`"))
+}
+other=rest
+}
+none=>return err(bad("`[[{c}]]` without `[[end]]`"))
+}
+nodes.push(template.Node.If(path,negate,then,other,t.line,t.col))
+}else{
+let raw=c.starts_with("raw ")
+let p=if raw{c[4..c.len()].trim()}else{c}
+match template.parse_path(p){
+some(path)=>nodes.push(template.Node.Value(path,raw,t.line,t.col))
+none=>return err(bad("unknown tag `[[{c}]]`: write `[[name]]`, `[[for x in xs]]`, `[[if x]]`, `[[else]]` or `[[end]]`"))
+}
+}
+}
+ok((nodes,none))
+}
+fn is_name(s:Str)->Bool{
+s!=""and s.chars().all(|c|c.is_digit()or(c>='a'and c<='z')or(c>='A'and c<='Z')or c=='_')and not s.chars()[0].is_digit()
+}
+// The parts of `a.b.0`, each a name or a position.
+fn parse_path(s:Str)->Opt[List[Str]]{
+let parts=s.split(".")
+if parts.len()==0 or not template.is_name(parts[0]){
+return none
+}
+for p in parts{
+if not template.is_name(p)and not(p!=""and p.chars().all(_.is_digit())){
+return none
+}
+}
+some(parts)
+}
+// Fills `nodes` into `out`; `scope` holds the names of the loops around, innermost last (the data as `""`).
+fn fill(nodes:List[template.Node],scope:List[(Str,json.Value)],escape:Bool,mut out:List[Str])->Res[(),template.Err]{
+for node in nodes{
+match node{
+Text(t)=>out.push(t)
+Value(path,raw,line,col)=>{
+let v=template.lookup(scope,path,line,col)?
+let s=match v{
+Text(t)=>t
+Number(x)=>template.number(x)
+Boolean(b)=>"{b}"
+Null=>""
+Items(_)=>return err(template.Err{line:line,col:col,why:"`{path.join(".")}` is a list: write `[[for x in {path.join(".")}]]`"})
+Fields(_)=>return err(template.Err{line:line,col:col,why:"`{path.join(".")}` is an object: name one of its fields, `[[{path.join(".")}.name]]`"})
+}
+out.push(if escape and not raw{template.escape_html(s)}else{s})
+}
+For(index,name,path,body,line,col)=>{
+let v=template.lookup(scope,path,line,col)?
+let items:List[(json.Value,json.Value)]=match v{
+Items(xs)=>xs.enumerate().map(|(i,x)|(json.Value.Number(i.to[Float]()),x))
+Fields(fs)=>fs.map(|(k,x)|(json.Value.Text(k),x))
+Null=>[]
+Boolean(_)|Number(_)|Text(_)=>return err(template.Err{line:line,col:col,why:"`{path.join(".")}` is not a list: `[[for]]` needs one"})
+}
+for(k,x)in items{
+var inner=scope+[(name,x)]
+if index!=""{
+inner.push((index,k))
+}
+template.fill(body,inner,escape,mut out)?
+}
+}
+If(path,negate,then,other,line,col)=>{
+let v=template.lookup(scope,path,line,col)?
+let yes=match v{
+Null=>false
+Boolean(b)=>b
+Number(x)=>x!=0.0
+Text(t)=>t!=""
+Items(xs)=>not xs.is_empty()
+Fields(fs)=>not fs.is_empty()
+}
+template.fill(if yes!=negate{then}else{other},scope,escape,mut out)?
+}
+}
+}
+ok(())
+}
+// The value at `path`: its first part names a loop variable or a field of the data.
+fn lookup(scope:List[(Str,json.Value)],path:List[Str],line:Int,col:Int)->Res[json.Value,template.Err]{
+let first=path[0]
+var found:Opt[json.Value]=none
+var k=scope.len()-1
+while k>=1 and found.is_none(){
+if scope[k].0==first{
+found=some(scope[k].1)
+}
+k-=1
+}
+if found.is_none(){
+found=scope[0].1.get(first)
+}
+var v=match found{
+some(x)=>x
+none=>{
+var names:List[Str]=[]
+for k2 in 1..scope.len(){
+names.push(scope[k2].0)
+}
+match scope[0].1{
+Fields(fs)=>{
+for(f,_x)in fs{
+names.push(f)
+}
+}
+_=>{}
+}
+let have=if names.is_empty(){"the data has no fields: give a struct"}else{"there are: {names.join(", ")}"}
+return err(template.Err{line:line,col:col,why:"no value `{first}` here ({have})"})
+}
+}
+for(i,part)in path.enumerate(){
+if i>0{
+let next=match v{
+Fields(_)=>v.get(part)
+Items(_)=>v.at(part.int_or(-1))
+_=>none
+}
+v=match next{
+some(x)=>x
+none=>return err(template.Err{line:line,col:col,why:"`{path[0..i].join(".")}` has no `{part}`"})
+}
+}
+}
+ok(v)
+}
+// A number as JSON writes it: whole numbers without a fraction.
+fn number(x:Float)->Str{
+if x<1e15 and x>-1e15 and x==x.to[Int]().to[Float](){"{x.to[Int]()}"}else{"{x}"}
+}
+fn escape_html(s:Str)->Str{
+if not(s.contains("&")or s.contains("<")or s.contains(">")or s.contains("\"")or s.contains("'")){
+return s
+}
+s.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;").replace("\"","&quot;").replace("'","&#39;")
+}
+// Tests of the private parts (`siq test std.template`).
+test"paths and names"{
+assert template.parse_path("user.items.0")==some(["user","items","0"])
+assert template.parse_path("0").is_none()and template.parse_path("a..b").is_none()and template.parse_path("a-b").is_none()
+assert template.number(3.0)=="3"and template.number(2.5)=="2.5"
+assert template.escape_html("<a href='x'>&</a>")=="&lt;a href=&#39;x&#39;&gt;&amp;&lt;/a&gt;"
+}
