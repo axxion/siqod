@@ -254,6 +254,12 @@ The interpreters now run the scheduler as SIR, so a switch interprets a few hund
 
 On Windows the loopback connection itself takes most of the 0.5 ms of a request, so the scheduler changes nothing measurable there; a non-blocking connection waited for with `WSAPoll` cost about 0.3 ms more per connection (1 310 requests a second), so `connect` still waits on Windows.
 
+### R.4n: connecting and resolving on Windows without blocking
+
+The same benchmark on Windows, the binary that connects blocking and the one that does not interleaved, three runs each: 1 client x 1 000, 2 919-3 199 requests a second blocking against 2 687-3 016 not blocking; 16 clients x 100, 3 217-3 400 against 2 984-3 508. The 0.3 ms that R.4g measured has shrunk to about 0.03 ms (the scheduler has since learned to wait for many sockets in one `WSAPoll`), which buys a connection that no longer stops every task: connecting to an address that does not answer (`10.255.255.1`) with a limit of 500 ms gives `Timeout` after 514 ms while another task sleeping 1 ms at a time takes 40 turns (the blocking connect, still in the Rust interpreter, stops the program for 21 s and gives `Unreachable`). A refused loopback connection still takes Windows 2 s, now without stopping the other tasks.
+
+Names: the library's own resolver (hosts file, then DNS over a non-blocking UDP socket) answered `example.com` in 10-30 ms, `github.com` in 9-14 ms and `nonexistent.invalid` (not found) in 19-28 ms, letting another task run meanwhile. `GetAddrInfoW` takes about as long the first time (6-24 ms, measured through Python's `getaddrinfo`) but answers again from the system's cache in under 1 ms, which the library does not have: each `net.resolve` asks the DNS server again.
+
 ### 4.1e: task switches
 
 `bench/tasks/ring.sq` on the M1, the binary before 4.1e and after interleaved in one run (the machine was shared, so ranges over five runs):

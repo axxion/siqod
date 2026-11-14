@@ -1,19 +1,23 @@
 //! Operating-system interface of `std.net` (see `std/net.sq`): TCP sockets,
-//! one-datagram UDP exchanges and the system's resolver. Routines use the
+//! UDP sockets that send one datagram, the system's resolver and DNS servers. Routines use the
 //! System V convention of generated code; results below zero are statuses
 //! (-1 not ready yet, -2 refused, -3 reset, -4 in use, -5 not found, -6
 //! unreachable or timed out, -7 no resolver, -1000 minus other system codes).
 //! A socket address travels as one word: the first 8 bytes of a `sockaddr_in`.
-//! Connections are made without waiting on Linux and macOS: `connect` answers
-//! a socket whose connection may still be in progress, and `connected` tells
-//! how it ended (on Windows `connect` waits, and `connected` finds no error).
+//! `connect` answers a socket whose connection may still be in progress, and
+//! `connected` tells how it ended.
 //! `poll` waits for many sockets at once, for the scheduler of `std.task`.
 //!
-//! Linux uses system calls and has no resolver to call: `resolve` answers -7
-//! and the library reads `/etc/hosts` and asks a DNS server itself. Windows
-//! uses ws2_32, imported only by programs that use the network; the routines
-//! that create sockets call `WSAStartup` first. macOS calls libSystem's socket
-//! functions, imported the same way, and has no resolver to call either.
+//! Connections are made without waiting on every system.
+//!
+//! The library resolves names itself (the hosts file, then DNS over UDP).
+//! Linux uses system calls and has no resolver to call: `resolve` and `dns`
+//! answer -7, and the library reads `/etc/resolv.conf`. Windows uses ws2_32,
+//! imported only by programs that use the network (the routines that create
+//! sockets call `WSAStartup` first), `GetAddrInfoW` for names DNS does not
+//! know and `GetNetworkParams` of iphlpapi for the DNS servers. macOS calls
+//! libSystem's socket functions, imported the same way, and has no resolver
+//! to call either.
 
 use crate::codegen::{Runtime, Strings, Target};
 use crate::sys::{Sys, clamp_chunk, enter, free, leave, pair_rr, stack_arg, start, syscall};
@@ -44,7 +48,9 @@ pub struct Net {
     pub port: Label,
     /// (rdi: host name) -> (status, List[Int])
     pub resolve: Label,
-    /// (rdi: address, rsi: Str, rdx: milliseconds) -> (count, Str)
+    /// () -> (status, List[Str]): the system's DNS servers
+    pub dns: Label,
+    /// (rdi: address, rsi: Bytes) -> a non-blocking datagram socket that has sent them there
     pub udp: Label,
     /// (rdi: List of `socket * 2 + 1 to wait for writing`, rsi: milliseconds or -1) -> List of the
     /// positions of the ready ones (`task.sys_poll`)
@@ -69,6 +75,7 @@ impl Net {
             wait: a.new_label(),
             port: a.new_label(),
             resolve: a.new_label(),
+            dns: a.new_label(),
             udp: a.new_label(),
             poll: a.new_label(),
             status: a.new_label(),
@@ -76,9 +83,6 @@ impl Net {
         }
     }
 }
-
-/// Most bytes one UDP reply may have.
-const DATAGRAM: i32 = 2048;
 
 /// The status routine: `codes` maps system error codes to statuses.
 fn emit_status(a: &mut Asm, n: Net, codes: &[(i32, i64)]) {
@@ -450,6 +454,7 @@ pub fn emit_linux(a: &mut Asm, rt: Runtime, s: Sys, n: Net, strings: &mut String
     }
 
     emit_no_resolver(a, s, n);
+    emit_no_dns(a, s, n);
 
     emit_poll(a, rt, s, n, L_FRAME, 3, Size::B32, (1, 4), |a| {
         a.mov_rr(Size::B64, Reg::RDI, Reg::R14);
@@ -458,14 +463,15 @@ pub fn emit_linux(a: &mut Asm, rt: Runtime, s: Sys, n: Net, strings: &mut String
         syscall(a, SYS_POLL);
     });
 
+    // udp: a non-blocking datagram socket that has sent `data` to the address; replies are read
+    // like a connection's bytes.
     start(a, n.udp);
     {
-        let (failed, opened_failed, closed_failed, timeout, read_failed) = (a.new_label(), a.new_label(), a.new_label(), a.new_label(), a.new_label());
+        let (failed, opened_failed) = (a.new_label(), a.new_label());
         enter(a, L_FRAME);
         a.mov_rr(Size::B64, Reg::RBX, Reg::RDI);
         a.mov_rr(Size::B64, Reg::R12, Reg::RSI);
-        a.mov_rr(Size::B64, Reg::R13, Reg::RDX);
-        l_socket(a, SOCK_DGRAM | SOCK_CLOEXEC, failed);
+        l_socket(a, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, failed);
         a.mov_rr(Size::B64, Reg::R14, Reg::RAX);
         sockaddr(a, 0, Reg::RBX);
         a.mov_rr(Size::B64, Reg::RDI, Reg::R14);
@@ -477,51 +483,16 @@ pub fn emit_linux(a: &mut Asm, rt: Runtime, s: Sys, n: Net, strings: &mut String
         syscall(a, SYS_SENDTO);
         a.test_rr(Size::B64, Reg::RAX, Reg::RAX);
         a.jcc(Cond::S, opened_failed);
-        a.store(Size::B32, Mem::base(Reg::RSP, 16), Reg::R14);
-        a.store_imm(Size::B32, Mem::base(Reg::RSP, 20), 1);
-        a.lea(Reg::RDI, Mem::base(Reg::RSP, 16));
-        a.mov_ri(Reg::RSI, 1);
-        a.mov_rr(Size::B64, Reg::RDX, Reg::R13);
-        syscall(a, SYS_POLL);
-        a.test_rr(Size::B64, Reg::RAX, Reg::RAX);
-        a.jcc(Cond::S, opened_failed);
-        a.jcc(Cond::E, timeout);
-        a.mov_ri(Reg::RDI, DATAGRAM as i64 + 16);
-        a.call(rt.alloc);
-        a.mov_rr(Size::B64, Reg::R15, Reg::RAX);
-        a.store_imm(Size::B64, Mem::base(Reg::R15, 0), 1);
-        a.mov_rr(Size::B64, Reg::RDI, Reg::R14);
-        a.lea(Reg::RSI, Mem::base(Reg::R15, 16));
-        a.mov_ri(Reg::RDX, DATAGRAM as i64);
-        a.mov_ri(Reg::R10, 0);
-        a.mov_ri(Reg::R8, 0);
-        a.mov_ri(Reg::R9, 0);
-        syscall(a, SYS_RECVFROM);
-        a.test_rr(Size::B64, Reg::RAX, Reg::RAX);
-        a.jcc(Cond::S, read_failed);
-        a.store(Size::B64, Mem::base(Reg::R15, 8), Reg::RAX);
-        a.mov_rr(Size::B64, Reg::RBX, Reg::RAX);
-        l_close(a, Reg::R14);
-        pair_rr(a, s, Reg::RBX, Reg::R15);
+        a.mov_rr(Size::B64, Reg::RAX, Reg::R14);
         leave(a, L_FRAME);
-        a.bind(read_failed);
-        neg_status(a, n);
-        a.mov_rr(Size::B64, Reg::RBX, Reg::RAX);
-        free(a, rt, Reg::R15);
-        a.jmp(closed_failed);
-        a.bind(timeout);
-        a.mov_ri(Reg::RBX, -6);
-        a.jmp(closed_failed);
         a.bind(opened_failed);
         neg_status(a, n);
         a.mov_rr(Size::B64, Reg::RBX, Reg::RAX);
-        a.bind(closed_failed);
         l_close(a, Reg::R14);
-        pair_empty(a, s, Reg::RBX, empty);
+        a.mov_rr(Size::B64, Reg::RAX, Reg::RBX);
         leave(a, L_FRAME);
         a.bind(failed);
         neg_status(a, n);
-        pair_empty(a, s, Reg::RAX, empty);
         leave(a, L_FRAME);
     }
 }
@@ -529,6 +500,18 @@ pub fn emit_linux(a: &mut Asm, rt: Runtime, s: Sys, n: Net, strings: &mut String
 /// resolve: no resolver to call; the library reads `/etc/hosts` and asks a DNS server itself.
 fn emit_no_resolver(a: &mut Asm, s: Sys, n: Net) {
     start(a, n.resolve);
+    a.alu_ri(Alu::Sub, Size::B64, Reg::RSP, 8);
+    a.call(s.empty_list);
+    a.mov_rr(Size::B64, Reg::RSI, Reg::RAX);
+    a.mov_ri(Reg::RDI, -7);
+    a.call(s.pair);
+    a.alu_ri(Alu::Add, Size::B64, Reg::RSP, 8);
+    a.ret();
+}
+
+/// dns: no list to ask for; the library reads `/etc/resolv.conf`.
+fn emit_no_dns(a: &mut Asm, s: Sys, n: Net) {
+    start(a, n.dns);
     a.alu_ri(Alu::Sub, Size::B64, Reg::RSP, 8);
     a.call(s.empty_list);
     a.mov_rr(Size::B64, Reg::RSI, Reg::RAX);
@@ -779,15 +762,17 @@ pub fn emit_macos(a: &mut Asm, rt: Runtime, s: Sys, n: Net, strings: &mut String
     }
 
     emit_no_resolver(a, s, n);
+    emit_no_dns(a, s, n);
 
+    // udp: a non-blocking datagram socket that has sent `data` to the address.
     start(a, n.udp);
     {
-        let (failed, opened_failed, closed_failed, timeout, read_failed) = (a.new_label(), a.new_label(), a.new_label(), a.new_label(), a.new_label());
+        let (failed, opened_failed) = (a.new_label(), a.new_label());
         enter(a, M_FRAME);
         a.mov_rr(Size::B64, Reg::RBX, Reg::RDI);
         a.mov_rr(Size::B64, Reg::R14, Reg::RSI);
-        a.mov_rr(Size::B64, Reg::R13, Reg::RDX);
         m_socket(a, imports, SOCK_DGRAM, failed);
+        m_fcntl(a, imports, Reg::R12, F_SETFL, O_NONBLOCK);
         m_sockaddr(a, Reg::RBX);
         a.mov_rr(Size::B64, Reg::RDI, Reg::R12);
         a.lea(Reg::RSI, Mem::base(Reg::R14, 16));
@@ -798,49 +783,16 @@ pub fn emit_macos(a: &mut Asm, rt: Runtime, s: Sys, n: Net, strings: &mut String
         lc(a, imports, "sendto");
         a.test_rr(Size::B64, Reg::RAX, Reg::RAX);
         a.jcc(Cond::S, opened_failed);
-        a.store(Size::B32, Mem::base(Reg::RSP, 16), Reg::R12);
-        a.store_imm(Size::B32, Mem::base(Reg::RSP, 20), 1);
-        a.lea(Reg::RDI, Mem::base(Reg::RSP, 16));
-        a.mov_ri(Reg::RSI, 1);
-        a.mov_rr(Size::B64, Reg::RDX, Reg::R13);
-        lc(a, imports, "poll");
-        w_check(a, opened_failed);
-        a.test_rr(Size::B64, Reg::RAX, Reg::RAX);
-        a.jcc(Cond::E, timeout);
-        a.mov_ri(Reg::RDI, DATAGRAM as i64 + 16);
-        a.call(rt.alloc);
-        a.mov_rr(Size::B64, Reg::R15, Reg::RAX);
-        a.store_imm(Size::B64, Mem::base(Reg::R15, 0), 1);
-        a.mov_rr(Size::B64, Reg::RDI, Reg::R12);
-        a.lea(Reg::RSI, Mem::base(Reg::R15, 16));
-        a.mov_ri(Reg::RDX, DATAGRAM as i64);
-        a.mov_ri(Reg::RCX, 0);
-        lc(a, imports, "recv");
-        a.test_rr(Size::B64, Reg::RAX, Reg::RAX);
-        a.jcc(Cond::S, read_failed);
-        a.store(Size::B64, Mem::base(Reg::R15, 8), Reg::RAX);
-        a.mov_rr(Size::B64, Reg::RBX, Reg::RAX);
-        m_close(a, imports, Reg::R12);
-        pair_rr(a, s, Reg::RBX, Reg::R15);
+        a.mov_rr(Size::B64, Reg::RAX, Reg::R12);
         leave(a, M_FRAME);
-        a.bind(read_failed);
-        errno_status(a, n);
-        a.mov_rr(Size::B64, Reg::RBX, Reg::RAX);
-        free(a, rt, Reg::R15);
-        a.jmp(closed_failed);
-        a.bind(timeout);
-        a.mov_ri(Reg::RBX, -6);
-        a.jmp(closed_failed);
         a.bind(opened_failed);
         errno_status(a, n);
         a.mov_rr(Size::B64, Reg::RBX, Reg::RAX);
-        a.bind(closed_failed);
         m_close(a, imports, Reg::R12);
-        pair_empty(a, s, Reg::RBX, empty);
+        a.mov_rr(Size::B64, Reg::RAX, Reg::RBX);
         leave(a, M_FRAME);
         a.bind(failed);
         errno_status(a, n);
-        pair_empty(a, s, Reg::RAX, empty);
         leave(a, M_FRAME);
     }
 
@@ -900,6 +852,18 @@ fn ws(a: &mut Asm, imports: &mut Vec<(String, String)>, name: &str) {
     a.call_m(Mem::Sym(crate::codegen::import_base(Target::Windows) + i as u32));
 }
 
+/// A call of the iphlpapi function `name`, imported on first use.
+fn iphlp(a: &mut Asm, imports: &mut Vec<(String, String)>, name: &str) {
+    let i = match imports.iter().position(|(_, n)| n == name) {
+        Some(i) => i,
+        None => {
+            imports.push(("iphlpapi".into(), name.into()));
+            imports.len() - 1
+        }
+    };
+    a.call_m(Mem::Sym(crate::codegen::import_base(Target::Windows) + i as u32));
+}
+
 /// `rax = status(WSAGetLastError())`.
 fn last_status(a: &mut Asm, n: Net, imports: &mut Vec<(String, String)>) {
     ws(a, imports, "WSAGetLastError");
@@ -952,17 +916,19 @@ pub fn emit_windows(a: &mut Asm, rt: Runtime, s: Sys, n: Net, strings: &mut Stri
     a.alu_ri(Alu::Add, Size::B64, Reg::RSP, 456);
     a.ret();
 
-    // connect and listen: a socket, then `connect`, or `bind` and `listen`; then non-blocking.
-    // Connecting waits here: over the loopback interface a non-blocking connection, waited for
-    // with `WSAPoll`, took about 0.3 ms more (1 300 against 2 100 HTTP requests a second).
+    // connect: a non-blocking socket, a connection in progress (`WSAEWOULDBLOCK`, status -1)
+    // answered like a made one; listen: `bind` and `listen`, then non-blocking.
     for listen in [false, true] {
         start(a, if listen { n.listen } else { n.connect });
-        let (failed, opened_failed) = (a.new_label(), a.new_label());
+        let (failed, opened_failed, made) = (a.new_label(), a.new_label(), a.new_label());
         enter(a, W_FRAME);
         a.mov_rr(Size::B64, Reg::RBX, Reg::RDI);
         a.call(n.startup);
         w_socket(a, imports, 1, 6, failed);
         a.mov_rr(Size::B64, Reg::R12, Reg::RAX);
+        if !listen {
+            w_nonblocking(a, imports, Reg::R12);
+        }
         sockaddr(a, 64, Reg::RBX);
         a.mov_rr(Size::B64, Reg::RCX, Reg::R12);
         a.lea(Reg::RDX, Mem::base(Reg::RSP, 64));
@@ -974,12 +940,17 @@ pub fn emit_windows(a: &mut Asm, rt: Runtime, s: Sys, n: Net, strings: &mut Stri
             a.mov_ri(Reg::RDX, 128);
             ws(a, imports, "listen");
             w_check(a, opened_failed);
+            w_nonblocking(a, imports, Reg::R12);
         }
-        w_nonblocking(a, imports, Reg::R12);
+        a.bind(made);
         a.mov_rr(Size::B64, Reg::RAX, Reg::R12);
         leave(a, W_FRAME);
         a.bind(opened_failed);
         last_status(a, n, imports);
+        if !listen {
+            a.alu_ri(Alu::Cmp, Size::B64, Reg::RAX, -1);
+            a.jcc(Cond::E, made);
+        }
         a.mov_rr(Size::B64, Reg::R13, Reg::RAX);
         w_close(a, imports, Reg::R12);
         a.mov_rr(Size::B64, Reg::RAX, Reg::R13);
@@ -1164,16 +1135,60 @@ pub fn emit_windows(a: &mut Asm, rt: Runtime, s: Sys, n: Net, strings: &mut Stri
         leave(a, W_FRAME);
     }
 
+    // dns: `GetNetworkParams` twice (for the size, then the data); the result lists the text of each
+    // entry of `DnsServerList` (an `IP_ADDR_STRING` at 272 of `FIXED_INFO`: the next entry, then the
+    // address). Status 0 even when the call fails, as the system has a list (an empty one then).
+    start(a, n.dns);
+    {
+        let (top, done) = (a.new_label(), a.new_label());
+        enter(a, W_FRAME);
+        a.store_imm(Size::B32, Mem::base(Reg::RSP, 80), 0);
+        a.mov_ri(Reg::RCX, 0);
+        a.lea(Reg::RDX, Mem::base(Reg::RSP, 80));
+        iphlp(a, imports, "GetNetworkParams");
+        a.load(Size::B32, Reg::RDI, Mem::base(Reg::RSP, 80));
+        a.alu_ri(Alu::Add, Size::B64, Reg::RDI, 16);
+        a.call(rt.alloc);
+        a.mov_rr(Size::B64, Reg::R12, Reg::RAX);
+        a.mov_rr(Size::B64, Reg::RCX, Reg::R12);
+        a.lea(Reg::RDX, Mem::base(Reg::RSP, 80));
+        iphlp(a, imports, "GetNetworkParams");
+        a.mov_rr(Size::B32, Reg::R13, Reg::RAX);
+        a.call(s.empty_list);
+        a.mov_rr(Size::B64, Reg::R15, Reg::RAX);
+        a.test_rr(Size::B64, Reg::R13, Reg::R13);
+        a.jcc(Cond::Ne, done);
+        a.lea(Reg::R14, Mem::base(Reg::R12, 272));
+        a.bind(top);
+        a.test_rr(Size::B64, Reg::R14, Reg::R14);
+        a.jcc(Cond::E, done);
+        a.lea(Reg::RDI, Mem::base(Reg::R14, 8));
+        crate::sys::strlen(a);
+        a.call(s.from_bytes);
+        a.mov_rr(Size::B64, Reg::RSI, Reg::RAX);
+        a.mov_rr(Size::B64, Reg::RDI, Reg::R15);
+        a.call(s.append);
+        a.mov_rr(Size::B64, Reg::R15, Reg::RAX);
+        a.load(Size::B64, Reg::R14, Mem::base(Reg::R14, 0));
+        a.jmp(top);
+        a.bind(done);
+        free(a, rt, Reg::R12);
+        a.mov_ri(Reg::RAX, 0);
+        pair_rr(a, s, Reg::RAX, Reg::R15);
+        leave(a, W_FRAME);
+    }
+
+    // udp: a non-blocking datagram socket that has sent `data` to the address.
     start(a, n.udp);
     {
-        let (failed, opened_failed, closed_failed, timeout, read_failed) = (a.new_label(), a.new_label(), a.new_label(), a.new_label(), a.new_label());
+        let (failed, opened_failed) = (a.new_label(), a.new_label());
         enter(a, W_FRAME);
         a.mov_rr(Size::B64, Reg::RBX, Reg::RDI);
         a.mov_rr(Size::B64, Reg::R12, Reg::RSI);
-        a.mov_rr(Size::B64, Reg::R13, Reg::RDX);
         a.call(n.startup);
         w_socket(a, imports, 2, 17, failed);
         a.mov_rr(Size::B64, Reg::R14, Reg::RAX);
+        w_nonblocking(a, imports, Reg::R14);
         sockaddr(a, 64, Reg::RBX);
         a.mov_rr(Size::B64, Reg::RCX, Reg::R14);
         a.lea(Reg::RDX, Mem::base(Reg::R12, 16));
@@ -1184,48 +1199,16 @@ pub fn emit_windows(a: &mut Asm, rt: Runtime, s: Sys, n: Net, strings: &mut Stri
         a.store_imm(Size::B64, stack_arg(1), 16);
         ws(a, imports, "sendto");
         w_check(a, opened_failed);
-        a.store(Size::B64, Mem::base(Reg::RSP, 80), Reg::R14);
-        a.store_imm(Size::B32, Mem::base(Reg::RSP, 88), POLLRDNORM);
-        a.lea(Reg::RCX, Mem::base(Reg::RSP, 80));
-        a.mov_ri(Reg::RDX, 1);
-        a.mov_rr(Size::B64, Reg::R8, Reg::R13);
-        ws(a, imports, "WSAPoll");
-        w_check(a, opened_failed);
-        a.test_rr(Size::B64, Reg::RAX, Reg::RAX);
-        a.jcc(Cond::E, timeout);
-        a.mov_ri(Reg::RDI, DATAGRAM as i64 + 16);
-        a.call(rt.alloc);
-        a.mov_rr(Size::B64, Reg::R15, Reg::RAX);
-        a.store_imm(Size::B64, Mem::base(Reg::R15, 0), 1);
-        a.mov_rr(Size::B64, Reg::RCX, Reg::R14);
-        a.lea(Reg::RDX, Mem::base(Reg::R15, 16));
-        a.mov_ri(Reg::R8, DATAGRAM as i64);
-        a.mov_ri(Reg::R9, 0);
-        ws(a, imports, "recv");
-        w_check(a, read_failed);
-        a.store(Size::B64, Mem::base(Reg::R15, 8), Reg::RAX);
-        a.mov_rr(Size::B64, Reg::RBX, Reg::RAX);
-        w_close(a, imports, Reg::R14);
-        pair_rr(a, s, Reg::RBX, Reg::R15);
+        a.mov_rr(Size::B64, Reg::RAX, Reg::R14);
         leave(a, W_FRAME);
-        a.bind(read_failed);
-        last_status(a, n, imports);
-        a.mov_rr(Size::B64, Reg::RBX, Reg::RAX);
-        free(a, rt, Reg::R15);
-        a.jmp(closed_failed);
-        a.bind(timeout);
-        a.mov_ri(Reg::RBX, -6);
-        a.jmp(closed_failed);
         a.bind(opened_failed);
         last_status(a, n, imports);
         a.mov_rr(Size::B64, Reg::RBX, Reg::RAX);
-        a.bind(closed_failed);
         w_close(a, imports, Reg::R14);
-        pair_empty(a, s, Reg::RBX, empty);
+        a.mov_rr(Size::B64, Reg::RAX, Reg::RBX);
         leave(a, W_FRAME);
         a.bind(failed);
         last_status(a, n, imports);
-        pair_empty(a, s, Reg::RAX, empty);
         leave(a, W_FRAME);
     }
 

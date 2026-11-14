@@ -1,6 +1,7 @@
 // TCP connections and listeners over IPv4, and host names. Operations that wait let the other
 // tasks run meanwhile; the scheduler of `std.task` waits for the sockets of all of them at once.
-// (Resolving a name through the system's resolver, on Windows, still blocks every task.)
+// Names are resolved by the library (the hosts file, then the system's DNS servers over UDP); on
+// Windows a name they do not know goes to the system's resolver, which blocks every task.
 /// Why a network operation failed.
 @derive(Eq,Show)
 pub enum Err{
@@ -76,10 +77,12 @@ return ok([host])
 if host=="localhost"{
 return ok(["127.0.0.1"])
 }
-let(status,raw)=net.sys_resolve(host)
-if status==-7{
-return net.lookup(host)
+let found=net.lookup(host)
+if not found.is_empty(){
+return ok(found)
 }
+// Windows: the system's resolver also knows names DNS does not (LLMNR, NetBIOS, search suffixes).
+let(status,raw)=net.sys_resolve(host)
 if status<0 or raw.is_empty(){
 return err(net.Err.NotFound(host))
 }
@@ -237,35 +240,61 @@ let addr=b[0]|(b[1]<<8)|(b[2]<<16)|(b[3]<<24)
 fn ip_text(raw:Int)->Str{
 "{raw&255}.{(raw>>8)&255}.{(raw>>16)&255}.{(raw>>24)&255}"
 }
-// The resolver used where the system has none to call (Linux without a C library): `/etc/hosts`,
-// then a DNS query to each name server of `/etc/resolv.conf`.
-fn lookup(host:Str)->Res[List[Str],net.Err]!net{
-let(hs,hosts)=net.sys_file("/etc/hosts")
+// The addresses of `host` in the hosts file, or else from the DNS servers (those the system lists on
+// Windows, those of `/etc/resolv.conf` elsewhere), asked one after another over UDP, each for up
+// to two seconds, while the other tasks run.
+fn lookup(host:Str)->List[Str]!net{
+let(ds,listed)=net.sys_dns()
+let windows=ds==0
+let(hs,hosts)=net.sys_file(if windows{"C:/Windows/System32/drivers/etc/hosts"}else{"/etc/hosts"})
 if hs==0{
 for line in hosts.split("\n"){
 let words=line.split("#")[0].split("")
 if words.len()>=2 and net.is_ip(words[0])and words.drop(1).contains(host){
-return ok([words[0]])
+return[words[0]]
 }
 }
 }
+var servers=listed
+if not windows{
 let(rs,conf)=net.sys_file("/etc/resolv.conf")
-if rs!=0{
-return err(net.Err.NotFound(host))
-}
+if rs==0{
 for line in conf.split("\n"){
 let words=line.split("")
-if words.len()>=2 and words[0]=="nameserver"and net.is_ip(words[1]){
-let(n,reply)=net.sys_udp(net.sockaddr(words[1],53),net.dns_query(host),3000)
-if n>0{
-let ips=net.dns_answers(reply)
+if words.len()>=2 and words[0]=="nameserver"{
+servers.push(words[1])
+}
+}
+}
+}
+let q=net.dns_query(host)
+for server in servers{
+if net.is_ip(server){
+let ips=net.dns_answers(net.ask(server,q,net.deadline(2000)))
 if not ips.is_empty(){
-return ok(ips)
+return ips
 }
 }
 }
+[]
 }
-err(net.Err.NotFound(host))
+// The reply of the DNS server at `server` to the query `q`, or nothing by the time `until`.
+fn ask(server:Str,q:Bytes,until:Int)->Bytes!net{
+let fd=net.sys_udp(net.sockaddr(server,53),q)
+if fd<0{
+return Bytes.of([])
+}
+loop{
+let(n,reply)=net.sys_read_bytes(fd,2048)
+if n>=12 and reply[0..2]==q[0..2]{
+net.sys_close(fd)
+return reply
+}
+if n<0 and n!=-1 or net.wait(fd,false,until).is_err(){
+net.sys_close(fd)
+return Bytes.of([])
+}
+}
 }
 // A DNS query for the A records of `host`, with recursion desired.
 fn dns_query(host:Str)->Bytes{
@@ -355,12 +384,16 @@ pub fn sys_wait(fd:Int,write:Bool,ms:Int)->Int!net
 /// The first 4 bytes of the local address: family and port.
 @intrinsic
 pub fn sys_port(fd:Int)->Int!net
-/// The addresses of a host name from the system's resolver, in network order.
+/// The addresses of a host name from the system's resolver, in network order (Windows; elsewhere
+/// -7, no resolver to call).
 @intrinsic
 pub fn sys_resolve(host:Str)->(Int,List[Int])!net
-/// One UDP datagram sent to `addr`, and the first reply within `ms` milliseconds.
+/// The system's DNS servers (Windows; elsewhere -7, they are in `/etc/resolv.conf`).
 @intrinsic
-pub fn sys_udp(addr:Int,data:Bytes,ms:Int)->(Int,Bytes)!net
+pub fn sys_dns()->(Int,List[Str])!net
+/// A non-blocking UDP socket that has sent `data` to `addr`; replies are read with `sys_read_bytes`.
+@intrinsic
+pub fn sys_udp(addr:Int,data:Bytes)->Int!net
 /// `fs.sys_read`, for the resolver's configuration files.
 @intrinsic
 pub fn sys_file(path:Str)->(Int,Str)!net

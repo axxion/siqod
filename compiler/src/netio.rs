@@ -1,6 +1,7 @@
 //! `std.net` for the interpreter: the system interface of `std/net.sq` on the
 //! host's sockets, kept in a process-wide table, and `task.sys_poll` over them.
 //! Connecting waits here (`connected` then has nothing to report).
+//! UDP sockets send their datagram when they are made and are read like connections.
 //!
 //! Statuses and addresses are those of the native routines (`net.rs`): a
 //! socket address travels as the first 8 bytes of a `sockaddr_in` in one
@@ -17,6 +18,7 @@ enum Sock {
     /// A connection and the bytes of a character not complete yet.
     Conn(TcpStream, Vec<u8>),
     Listen(TcpListener),
+    Udp(UdpSocket),
 }
 
 struct Table {
@@ -139,13 +141,19 @@ pub fn read(h: i128, max: i128) -> (i128, String) {
 /// What arrived next as it is: first any bytes `read` kept back from an unfinished character.
 pub fn read_bytes(h: i128, max: i128) -> (i128, Vec<u8>) {
     with(|t| {
-        let Some(Sock::Conn(s, pending)) = t.socks.get_mut(&h) else { return (-1009, vec![]) };
-        if !pending.is_empty() {
-            let rest = std::mem::take(pending);
-            return (rest.len() as i128, rest);
-        }
         let mut buf = vec![0u8; max.clamp(1, 1 << 20) as usize];
-        match s.read(&mut buf) {
+        let got = match t.socks.get_mut(&h) {
+            Some(Sock::Conn(s, pending)) => {
+                if !pending.is_empty() {
+                    let rest = std::mem::take(pending);
+                    return (rest.len() as i128, rest);
+                }
+                s.read(&mut buf)
+            }
+            Some(Sock::Udp(s)) => s.recv(&mut buf),
+            _ => return (-1009, vec![]),
+        };
+        match got {
             Ok(n) => {
                 buf.truncate(n);
                 (n as i128, buf)
@@ -235,6 +243,7 @@ pub fn wait(h: i128, write: bool, ms: i128) -> i128 {
     let fd = with(|t| match t.socks.get(&h) {
         Some(Sock::Conn(s, _)) => Some(os::raw(s)),
         Some(Sock::Listen(l)) => Some(os::raw(l)),
+        Some(Sock::Udp(u)) => Some(os::raw(u)),
         None => None,
     });
     let Some(fd) = fd else { return -1009 };
@@ -255,6 +264,7 @@ pub fn poll(entries: &[i128], ms: i128) -> Vec<i128> {
             .map(|e| match t.socks.get(&(e >> 1)) {
                 Some(Sock::Conn(s, _)) => Some(os::raw(s)),
                 Some(Sock::Listen(l)) => Some(os::raw(l)),
+                Some(Sock::Udp(u)) => Some(os::raw(u)),
                 None => None,
             })
             .collect()
@@ -273,6 +283,7 @@ pub fn port(h: i128) -> i128 {
     let local = with(|t| match t.socks.get(&h) {
         Some(Sock::Conn(s, _)) => s.local_addr().ok(),
         Some(Sock::Listen(l)) => l.local_addr().ok(),
+        Some(Sock::Udp(u)) => u.local_addr().ok(),
         None => None,
     });
     match local {
@@ -299,18 +310,46 @@ pub fn resolve(host: &str) -> (i128, Vec<i128>) {
     }
 }
 
-pub fn udp(word: i128, data: &[u8], ms: i128) -> (i128, Vec<u8>) {
-    let run = || -> std::io::Result<Vec<u8>> {
+/// A non-blocking UDP socket that has sent `data` to the address.
+pub fn udp(word: i128, data: &[u8]) -> i128 {
+    let run = || -> std::io::Result<UdpSocket> {
         let s = UdpSocket::bind("0.0.0.0:0")?;
+        s.set_nonblocking(true)?;
         s.send_to(data, addr(word))?;
-        s.set_read_timeout(Some(std::time::Duration::from_millis(ms.max(1) as u64)))?;
-        let mut buf = [0u8; 2048];
-        let n = s.recv(&mut buf)?;
-        Ok(buf[..n].to_vec())
+        Ok(s)
     };
     match run() {
-        Ok(b) => (b.len() as i128, b),
-        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => (-6, vec![]),
-        Err(e) => (status(&e), vec![]),
+        Ok(s) => add(Sock::Udp(s)),
+        Err(e) => status(&e),
     }
+}
+
+/// The system's DNS servers: on Windows those of `GetNetworkParams`, elsewhere -7 (the library
+/// reads `/etc/resolv.conf`).
+#[cfg(windows)]
+pub fn dns() -> (i128, Vec<String>) {
+    #[link(name = "iphlpapi")]
+    unsafe extern "system" {
+        fn GetNetworkParams(info: *mut u8, len: *mut u32) -> u32;
+    }
+    let mut len = 0u32;
+    unsafe { GetNetworkParams(std::ptr::null_mut(), &mut len) };
+    let mut buf = vec![0u64; len as usize / 8 + 2];
+    if unsafe { GetNetworkParams(buf.as_mut_ptr() as *mut u8, &mut len) } != 0 {
+        return (0, vec![]);
+    }
+    let mut out = vec![];
+    // `FIXED_INFO.DnsServerList` at 272: an `IP_ADDR_STRING`, the next entry, then the address text.
+    let mut entry = unsafe { (buf.as_ptr() as *const u8).add(272) };
+    while !entry.is_null() {
+        let text = unsafe { std::ffi::CStr::from_ptr(entry.add(8) as *const std::ffi::c_char) };
+        out.push(text.to_string_lossy().into_owned());
+        entry = unsafe { *(entry as *const *const u8) };
+    }
+    (0, out)
+}
+
+#[cfg(not(windows))]
+pub fn dns() -> (i128, Vec<String>) {
+    (-7, vec![])
 }

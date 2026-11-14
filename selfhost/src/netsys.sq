@@ -1,10 +1,11 @@
-// Operating-system interface of `std.net`, as `compiler/src/net.rs`: TCP sockets, one-datagram UDP
-// exchanges and the system's resolver. Results below zero are statuses (-1 not ready yet, -2 refused, -3
-// reset, -4 in use, -5 not found, -6 unreachable or timed out, -7 no resolver, -1000 minus other system
-// codes); a socket address travels as one word, the first 8 bytes of a `sockaddr_in`. Linux uses system
-// calls and has no resolver (the library has its own); Windows imports ws2_32 and macOS libSystem's socket
-// functions on first use. Connections are made without waiting on Linux and macOS (`connected` tells how
-// one ended; on Windows `connect` waits); `poll` waits for many sockets at once, for `std.task`.
+// Operating-system interface of `std.net`, as `compiler/src/net.rs`: TCP sockets, UDP sockets that send
+// one datagram, the system's resolver and DNS servers. Results below zero are statuses (-1 not ready yet,
+// -2 refused, -3 reset, -4 in use, -5 not found, -6 unreachable or timed out, -7 no resolver, -1000 minus
+// other system codes); a socket address travels as one word, the first 8 bytes of a `sockaddr_in`. Linux
+// uses system calls and has no resolver or list of DNS servers (the library reads `/etc/resolv.conf`);
+// Windows imports ws2_32 (and iphlpapi for the DNS servers) and macOS libSystem's socket functions on
+// first use. Connections are made without waiting (`connected` tells how one ended); `poll` waits for
+// many sockets at once, for `std.task`.
 use pkg.runtime
 use pkg.sys
 use pkg.x64
@@ -38,16 +39,15 @@ pub shutdown:Int
 pub wait:Int
 pub port:Int
 pub resolve:Int
+pub dns:Int
 pub udp:Int
 pub poll:Int
 status:Int
 startup:Int
 }
 pub fn new_net(mut a:x64.Asm)->Net{
-Net{connect:a.new_label(),connected:a.new_label(),listen:a.new_label(),accept:a.new_label(),read:a.new_label(),write:a.new_label(),close:a.new_label(),shutdown:a.new_label(),wait:a.new_label(),port:a.new_label(),resolve:a.new_label(),udp:a.new_label(),poll:a.new_label(),status:a.new_label(),startup:a.new_label()}
+Net{connect:a.new_label(),connected:a.new_label(),listen:a.new_label(),accept:a.new_label(),read:a.new_label(),write:a.new_label(),close:a.new_label(),shutdown:a.new_label(),wait:a.new_label(),port:a.new_label(),resolve:a.new_label(),dns:a.new_label(),udp:a.new_label(),poll:a.new_label(),status:a.new_label(),startup:a.new_label()}
 }
-// Most bytes one UDP reply may have.
-const DATAGRAM=2048
 // The status routine: `codes` maps system error codes to statuses.
 fn emit_status(mut a:x64.Asm,n:Net,codes:List[(Int,Int)]){
 sys.start(mut a,n.status)
@@ -411,24 +411,23 @@ neg_status(mut a,n)
 sys.leave(mut a,L_FRAME)
 }
 emit_no_resolver(mut a,s,n)
+emit_no_dns(mut a,s,n)
 poll_entries(mut a,rt,n,L_FRAME,3,B32,1,4)
 a.mov_rr(B64,RDI,R14)
 a.mov_rr(B64,RSI,R13)
 a.mov_rr(B64,RDX,R12)
 sys.syscall(mut a,SYS_POLL)
 poll_ready(mut a,rt,s,L_FRAME,3,B32)
+// udp: a non-blocking datagram socket that has sent `data` to the address; replies are read like a
+// connection's bytes.
 sys.start(mut a,n.udp)
 if true{
 let failed=a.new_label()
 let opened_failed=a.new_label()
-let closed_failed=a.new_label()
-let timeout=a.new_label()
-let read_failed=a.new_label()
 sys.enter(mut a,L_FRAME)
 a.mov_rr(B64,RBX,RDI)
 a.mov_rr(B64,R12,RSI)
-a.mov_rr(B64,R13,RDX)
-l_socket(mut a,SOCK_DGRAM|SOCK_CLOEXEC,failed)
+l_socket(mut a,SOCK_DGRAM|SOCK_NONBLOCK|SOCK_CLOEXEC,failed)
 a.mov_rr(B64,R14,RAX)
 sockaddr(mut a,0,RBX)
 a.mov_rr(B64,RDI,R14)
@@ -440,57 +439,33 @@ a.mov_ri(R9,16)
 sys.syscall(mut a,SYS_SENDTO)
 a.test_rr(B64,RAX,RAX)
 a.jcc(x64.CC_S,opened_failed)
-a.store(B32,x64.mem_base(RSP,16),R14)
-a.store_imm(B32,x64.mem_base(RSP,20),1)
-a.lea(RDI,x64.mem_base(RSP,16))
-a.mov_ri(RSI,1)
-a.mov_rr(B64,RDX,R13)
-sys.syscall(mut a,SYS_POLL)
-a.test_rr(B64,RAX,RAX)
-a.jcc(x64.CC_S,opened_failed)
-a.jcc(x64.CC_E,timeout)
-a.mov_ri(RDI,DATAGRAM+16)
-a.call(rt.alloc)
-a.mov_rr(B64,R15,RAX)
-a.store_imm(B64,x64.mem_base(R15,0),1)
-a.mov_rr(B64,RDI,R14)
-a.lea(RSI,x64.mem_base(R15,16))
-a.mov_ri(RDX,DATAGRAM)
-a.mov_ri(R10,0)
-a.mov_ri(R8,0)
-a.mov_ri(R9,0)
-sys.syscall(mut a,SYS_RECVFROM)
-a.test_rr(B64,RAX,RAX)
-a.jcc(x64.CC_S,read_failed)
-a.store(B64,x64.mem_base(R15,8),RAX)
-a.mov_rr(B64,RBX,RAX)
-l_close(mut a,R14)
-sys.pair_rr(mut a,s,RBX,R15)
+a.mov_rr(B64,RAX,R14)
 sys.leave(mut a,L_FRAME)
-a.bind(read_failed)
-neg_status(mut a,n)
-a.mov_rr(B64,RBX,RAX)
-sys.free(mut a,rt,R15)
-a.jmp(closed_failed)
-a.bind(timeout)
-a.mov_ri(RBX,-6)
-a.jmp(closed_failed)
 a.bind(opened_failed)
 neg_status(mut a,n)
 a.mov_rr(B64,RBX,RAX)
-a.bind(closed_failed)
 l_close(mut a,R14)
-pair_empty(mut a,s,RBX,empty)
+a.mov_rr(B64,RAX,RBX)
 sys.leave(mut a,L_FRAME)
 a.bind(failed)
 neg_status(mut a,n)
-pair_empty(mut a,s,RAX,empty)
 sys.leave(mut a,L_FRAME)
 }
 }
 // resolve: no resolver to call; the library reads `/etc/hosts` and asks a DNS server itself.
 fn emit_no_resolver(mut a:x64.Asm,s:sys.Sys,n:Net){
 sys.start(mut a,n.resolve)
+a.alu_ri(x64.ALU_SUB,B64,RSP,8)
+a.call(s.empty_list)
+a.mov_rr(B64,RSI,RAX)
+a.mov_ri(RDI,-7)
+a.call(s.pair)
+a.alu_ri(x64.ALU_ADD,B64,RSP,8)
+a.ret()
+}
+// dns: no list to ask for; the library reads `/etc/resolv.conf`.
+fn emit_no_dns(mut a:x64.Asm,s:sys.Sys,n:Net){
+sys.start(mut a,n.dns)
 a.alu_ri(x64.ALU_SUB,B64,RSP,8)
 a.call(s.empty_list)
 a.mov_rr(B64,RSI,RAX)
@@ -730,18 +705,17 @@ errno_status(mut a,n)
 sys.leave(mut a,M_FRAME)
 }
 emit_no_resolver(mut a,s,n)
+emit_no_dns(mut a,s,n)
+// udp: a non-blocking datagram socket that has sent `data` to the address.
 sys.start(mut a,n.udp)
 if true{
 let failed=a.new_label()
 let opened_failed=a.new_label()
-let closed_failed=a.new_label()
-let timeout=a.new_label()
-let read_failed=a.new_label()
 sys.enter(mut a,M_FRAME)
 a.mov_rr(B64,RBX,RDI)
 a.mov_rr(B64,R14,RSI)
-a.mov_rr(B64,R13,RDX)
 m_socket(mut a,mut im,SOCK_DGRAM,failed)
+m_fcntl(mut a,mut im,R12,F_SETFL,O_NONBLOCK)
 m_sockaddr(mut a,RBX)
 a.mov_rr(B64,RDI,R12)
 a.lea(RSI,x64.mem_base(R14,16))
@@ -752,49 +726,16 @@ a.mov_ri(R9,16)
 lc(mut a,mut im,"sendto")
 a.test_rr(B64,RAX,RAX)
 a.jcc(x64.CC_S,opened_failed)
-a.store(B32,x64.mem_base(RSP,16),R12)
-a.store_imm(B32,x64.mem_base(RSP,20),1)
-a.lea(RDI,x64.mem_base(RSP,16))
-a.mov_ri(RSI,1)
-a.mov_rr(B64,RDX,R13)
-lc(mut a,mut im,"poll")
-w_check(mut a,opened_failed)
-a.test_rr(B64,RAX,RAX)
-a.jcc(x64.CC_E,timeout)
-a.mov_ri(RDI,DATAGRAM+16)
-a.call(rt.alloc)
-a.mov_rr(B64,R15,RAX)
-a.store_imm(B64,x64.mem_base(R15,0),1)
-a.mov_rr(B64,RDI,R12)
-a.lea(RSI,x64.mem_base(R15,16))
-a.mov_ri(RDX,DATAGRAM)
-a.mov_ri(RCX,0)
-lc(mut a,mut im,"recv")
-a.test_rr(B64,RAX,RAX)
-a.jcc(x64.CC_S,read_failed)
-a.store(B64,x64.mem_base(R15,8),RAX)
-a.mov_rr(B64,RBX,RAX)
-m_close(mut a,mut im,R12)
-sys.pair_rr(mut a,s,RBX,R15)
+a.mov_rr(B64,RAX,R12)
 sys.leave(mut a,M_FRAME)
-a.bind(read_failed)
-errno_status(mut a,n)
-a.mov_rr(B64,RBX,RAX)
-sys.free(mut a,rt,R15)
-a.jmp(closed_failed)
-a.bind(timeout)
-a.mov_ri(RBX,-6)
-a.jmp(closed_failed)
 a.bind(opened_failed)
 errno_status(mut a,n)
 a.mov_rr(B64,RBX,RAX)
-a.bind(closed_failed)
 m_close(mut a,mut im,R12)
-pair_empty(mut a,s,RBX,empty)
+a.mov_rr(B64,RAX,RBX)
 sys.leave(mut a,M_FRAME)
 a.bind(failed)
 errno_status(mut a,n)
-pair_empty(mut a,s,RAX,empty)
 sys.leave(mut a,M_FRAME)
 }
 // connected: the socket's pending error (`SO_ERROR`).
@@ -860,6 +801,21 @@ index=im.names.len()-1
 }
 a.call_m(x64.Mem.MSym(runtime.windows_imports().len()+index))
 }
+// A call of the iphlpapi function `name`, imported on first use.
+fn iphlp(mut a:x64.Asm,mut im:Imports,name:Str){
+var index=-1
+for k in 0..im.names.len(){
+if index<0 and im.names[k]==name{
+index=k
+}
+}
+if index<0{
+im.names.push(name)
+im.libs.insert(name,"iphlpapi")
+index=im.names.len()-1
+}
+a.call_m(x64.Mem.MSym(runtime.windows_imports().len()+index))
+}
 // `rax = status(WSAGetLastError())`.
 fn last_status(mut a:x64.Asm,n:Net,mut im:Imports){
 ws(mut a,mut im,"WSAGetLastError")
@@ -905,18 +861,21 @@ a.lea(RDX,x64.mem_base(RSP,32))
 ws(mut a,mut im,"WSAStartup")
 a.alu_ri(x64.ALU_ADD,B64,RSP,456)
 a.ret()
-// connect and listen: a socket, then `connect`, or `bind` and `listen`; then non-blocking. Connecting waits
-// here: over the loopback interface a non-blocking connection, waited for with `WSAPoll`, took about 0.3 ms
-// more (1 300 against 2 100 HTTP requests a second).
+// connect: a non-blocking socket, a connection in progress (`WSAEWOULDBLOCK`, status -1) answered like a
+// made one; listen: `bind` and `listen`, then non-blocking.
 for listen in[false,true]{
 sys.start(mut a,if listen{n.listen}else{n.connect})
 let failed=a.new_label()
 let opened_failed=a.new_label()
+let made=a.new_label()
 sys.enter(mut a,W_FRAME)
 a.mov_rr(B64,RBX,RDI)
 a.call(n.startup)
 w_socket(mut a,mut im,1,6,failed)
 a.mov_rr(B64,R12,RAX)
+if not listen{
+w_nonblocking(mut a,mut im,R12)
+}
 sockaddr(mut a,64,RBX)
 a.mov_rr(B64,RCX,R12)
 a.lea(RDX,x64.mem_base(RSP,64))
@@ -928,12 +887,17 @@ a.mov_rr(B64,RCX,R12)
 a.mov_ri(RDX,128)
 ws(mut a,mut im,"listen")
 w_check(mut a,opened_failed)
-}
 w_nonblocking(mut a,mut im,R12)
+}
+a.bind(made)
 a.mov_rr(B64,RAX,R12)
 sys.leave(mut a,W_FRAME)
 a.bind(opened_failed)
 last_status(mut a,n,mut im)
+if not listen{
+a.alu_ri(x64.ALU_CMP,B64,RAX,-1)
+a.jcc(x64.CC_E,made)
+}
 a.mov_rr(B64,R13,RAX)
 w_close(mut a,mut im,R12)
 a.mov_rr(B64,RAX,R13)
@@ -1113,20 +1077,61 @@ a.call(s.empty_list)
 sys.pair_rr(mut a,s,R13,RAX)
 sys.leave(mut a,W_FRAME)
 }
+// dns: `GetNetworkParams` twice (for the size, then the data); the result lists the text of each entry of
+// `DnsServerList` (an `IP_ADDR_STRING` at 272 of `FIXED_INFO`: the next entry, then the address). Status 0
+// even when the call fails, as the system has a list (an empty one then).
+sys.start(mut a,n.dns)
+if true{
+let top=a.new_label()
+let done=a.new_label()
+sys.enter(mut a,W_FRAME)
+a.store_imm(B32,x64.mem_base(RSP,80),0)
+a.mov_ri(RCX,0)
+a.lea(RDX,x64.mem_base(RSP,80))
+iphlp(mut a,mut im,"GetNetworkParams")
+a.load(B32,RDI,x64.mem_base(RSP,80))
+a.alu_ri(x64.ALU_ADD,B64,RDI,16)
+a.call(rt.alloc)
+a.mov_rr(B64,R12,RAX)
+a.mov_rr(B64,RCX,R12)
+a.lea(RDX,x64.mem_base(RSP,80))
+iphlp(mut a,mut im,"GetNetworkParams")
+a.mov_rr(B32,R13,RAX)
+a.call(s.empty_list)
+a.mov_rr(B64,R15,RAX)
+a.test_rr(B64,R13,R13)
+a.jcc(x64.CC_NE,done)
+a.lea(R14,x64.mem_base(R12,272))
+a.bind(top)
+a.test_rr(B64,R14,R14)
+a.jcc(x64.CC_E,done)
+a.lea(RDI,x64.mem_base(R14,8))
+sys.strlen(mut a)
+a.call(s.from_bytes)
+a.mov_rr(B64,RSI,RAX)
+a.mov_rr(B64,RDI,R15)
+a.call(s.append)
+a.mov_rr(B64,R15,RAX)
+a.load(B64,R14,x64.mem_base(R14,0))
+a.jmp(top)
+a.bind(done)
+sys.free(mut a,rt,R12)
+a.mov_ri(RAX,0)
+sys.pair_rr(mut a,s,RAX,R15)
+sys.leave(mut a,W_FRAME)
+}
+// udp: a non-blocking datagram socket that has sent `data` to the address.
 sys.start(mut a,n.udp)
 if true{
 let failed=a.new_label()
 let opened_failed=a.new_label()
-let closed_failed=a.new_label()
-let timeout=a.new_label()
-let read_failed=a.new_label()
 sys.enter(mut a,W_FRAME)
 a.mov_rr(B64,RBX,RDI)
 a.mov_rr(B64,R12,RSI)
-a.mov_rr(B64,R13,RDX)
 a.call(n.startup)
 w_socket(mut a,mut im,2,17,failed)
 a.mov_rr(B64,R14,RAX)
+w_nonblocking(mut a,mut im,R14)
 sockaddr(mut a,64,RBX)
 a.mov_rr(B64,RCX,R14)
 a.lea(RDX,x64.mem_base(R12,16))
@@ -1137,48 +1142,16 @@ a.store(B64,sys.stack_arg(0),RAX)
 a.store_imm(B64,sys.stack_arg(1),16)
 ws(mut a,mut im,"sendto")
 w_check(mut a,opened_failed)
-a.store(B64,x64.mem_base(RSP,80),R14)
-a.store_imm(B32,x64.mem_base(RSP,88),POLLRDNORM)
-a.lea(RCX,x64.mem_base(RSP,80))
-a.mov_ri(RDX,1)
-a.mov_rr(B64,R8,R13)
-ws(mut a,mut im,"WSAPoll")
-w_check(mut a,opened_failed)
-a.test_rr(B64,RAX,RAX)
-a.jcc(x64.CC_E,timeout)
-a.mov_ri(RDI,DATAGRAM+16)
-a.call(rt.alloc)
-a.mov_rr(B64,R15,RAX)
-a.store_imm(B64,x64.mem_base(R15,0),1)
-a.mov_rr(B64,RCX,R14)
-a.lea(RDX,x64.mem_base(R15,16))
-a.mov_ri(R8,DATAGRAM)
-a.mov_ri(R9,0)
-ws(mut a,mut im,"recv")
-w_check(mut a,read_failed)
-a.store(B64,x64.mem_base(R15,8),RAX)
-a.mov_rr(B64,RBX,RAX)
-w_close(mut a,mut im,R14)
-sys.pair_rr(mut a,s,RBX,R15)
+a.mov_rr(B64,RAX,R14)
 sys.leave(mut a,W_FRAME)
-a.bind(read_failed)
-last_status(mut a,n,mut im)
-a.mov_rr(B64,RBX,RAX)
-sys.free(mut a,rt,R15)
-a.jmp(closed_failed)
-a.bind(timeout)
-a.mov_ri(RBX,-6)
-a.jmp(closed_failed)
 a.bind(opened_failed)
 last_status(mut a,n,mut im)
 a.mov_rr(B64,RBX,RAX)
-a.bind(closed_failed)
 w_close(mut a,mut im,R14)
-pair_empty(mut a,s,RBX,empty)
+a.mov_rr(B64,RAX,RBX)
 sys.leave(mut a,W_FRAME)
 a.bind(failed)
 last_status(mut a,n,mut im)
-pair_empty(mut a,s,RAX,empty)
 sys.leave(mut a,W_FRAME)
 }
 // connected: the socket's pending error (`SO_ERROR`).

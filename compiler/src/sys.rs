@@ -123,7 +123,7 @@ pub(crate) fn pair_rr(a: &mut Asm, s: Sys, first: Reg, second: Reg) {
 }
 
 /// `rsi = strlen(rdi)`. Clobbers rax.
-fn strlen(a: &mut Asm) {
+pub(crate) fn strlen(a: &mut Asm) {
     let (top, done) = (a.new_label(), a.new_label());
     a.mov_ri(Reg::RSI, 0);
     a.bind(top);
