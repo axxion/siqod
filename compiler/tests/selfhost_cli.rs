@@ -256,7 +256,7 @@ fn tests_of_library_modules_run_like_in_rust() {
     let (want, got) = (rust(&dir, &args), siqod(&dir, &args));
     let (w, g) = (without_times(&rust_in_order(&want)), without_times(&got.stdout));
     assert_same("test std.net std.regex", &w, &g);
-    assert!(want.status == 0 && got.status == 0 && w.contains("std.net \"a DNS query") && w.contains("5 passed, 0 failed"), "{w}");
+    assert!(want.status == 0 && got.status == 0 && w.contains("std.net \"a DNS query") && w.contains("6 passed, 0 failed"), "{w}");
     std::fs::write(dir.join("u.sq"), "use std.net\nuse std.regex\ntest \"mine\" {\n    assert net.resolve(\"1.2.3.4\").is_ok()\n}\n").unwrap();
     for o in [rust(&dir, &["test", "u.sq"]), siqod(&dir, &["test", "u.sq"])] {
         assert!(o.stdout.contains("1 passed, 0 failed"), "{}", o.stdout);

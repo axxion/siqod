@@ -4,14 +4,14 @@
 //! UDP sockets send their datagram when they are made and are read like connections.
 //!
 //! Statuses and addresses are those of the native routines (`net.rs`): a
-//! socket address travels as the first 8 bytes of a `sockaddr_in` in one
-//! word, statuses below zero name the failure. Text read from a connection
+//! socket address travels as 28 bytes laid out as Linux's `sockaddr_in` or
+//! `sockaddr_in6`, statuses below zero name the failure. Text read from a connection
 //! must be UTF-8 here: a character split between two reads waits for the rest,
 //! and invalid bytes become U+FFFD.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::Mutex;
 
 enum Sock {
@@ -65,13 +65,19 @@ fn status(e: &std::io::Error) -> i128 {
     }
 }
 
-fn addr(word: i128) -> SocketAddrV4 {
-    let w = word as u64;
-    let port = (((w >> 16) & 255) << 8 | ((w >> 24) & 255)) as u16;
-    SocketAddrV4::new(Ipv4Addr::from(((w >> 32) as u32).to_le_bytes()), port)
+fn addr(b: &[u8]) -> SocketAddr {
+    let at = |i: usize| b.get(i).copied().unwrap_or(0);
+    let port = u16::from_be_bytes([at(2), at(3)]);
+    if at(0) == 10 {
+        let ip: [u8; 16] = std::array::from_fn(|i| at(8 + i));
+        let zone = u32::from_le_bytes([at(24), at(25), at(26), at(27)]);
+        SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::from(ip), port, 0, zone))
+    } else {
+        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(at(4), at(5), at(6), at(7)), port))
+    }
 }
 
-pub fn connect(word: i128) -> i128 {
+pub fn connect(word: &[u8]) -> i128 {
     match TcpStream::connect(addr(word)).and_then(|s| s.set_nonblocking(true).map(|_| s)) {
         Ok(s) => add(Sock::Conn(s, vec![])),
         Err(e) => status(&e),
@@ -83,7 +89,7 @@ pub fn connected(_h: i128) -> i128 {
     0
 }
 
-pub fn listen(word: i128) -> i128 {
+pub fn listen(word: &[u8]) -> i128 {
     match TcpListener::bind(addr(word)).and_then(|l| l.set_nonblocking(true).map(|_| l)) {
         Ok(l) => add(Sock::Listen(l)),
         Err(e) => status(&e),
@@ -311,9 +317,9 @@ pub fn resolve(host: &str) -> (i128, Vec<i128>) {
 }
 
 /// A non-blocking UDP socket that has sent `data` to the address.
-pub fn udp(word: i128, data: &[u8]) -> i128 {
+pub fn udp(word: &[u8], data: &[u8]) -> i128 {
     let run = || -> std::io::Result<UdpSocket> {
-        let s = UdpSocket::bind("0.0.0.0:0")?;
+        let s = UdpSocket::bind(if addr(word).is_ipv6() { "[::]:0" } else { "0.0.0.0:0" })?;
         s.set_nonblocking(true)?;
         s.send_to(data, addr(word))?;
         Ok(s)

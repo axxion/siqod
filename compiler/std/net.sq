@@ -1,4 +1,4 @@
-// TCP connections and listeners over IPv4, and host names. Operations that wait let the other
+// TCP connections and listeners over IPv4 and IPv6, and host names. Operations that wait let the other
 // tasks run meanwhile; the scheduler of `std.task` waits for the sockets of all of them at once.
 // Names are resolved by the library (the hosts file, then the system's DNS servers over UDP); on
 // Windows a name they do not know goes to the system's resolver, which blocks every task.
@@ -31,7 +31,8 @@ pub struct Listener{
 fd:Int
 limit:Int
 }
-/// Connects to `host` (a name or an IPv4 address) on `port`.
+/// Connects to `host` (a name, an IPv4 address or an IPv6 one) on `port`, trying its addresses in
+/// turn (IPv4 first).
 pub fn connect(host:Str,port:Int)->Res[net.Conn,net.Err]!net{
 net.connect_within(host,port,0)
 }
@@ -60,7 +61,8 @@ last=net.failure(fd,host)
 }
 err(last)
 }
-/// Listens on `host` (`""` for every interface) and `port` (0: any free port).
+/// Listens on `host` (`""` for every IPv4 interface, `"::"` for every IPv6 one) and `port` (0: any
+/// free port).
 pub fn listen(host:Str,port:Int)->Res[net.Listener,net.Err]!net{
 let ip=if host==""{"0.0.0.0"}else{net.resolve(host)?[0]}
 let fd=net.sys_listen(net.sockaddr(ip,port))
@@ -69,7 +71,7 @@ return err(net.failure(fd,host))
 }
 ok(net.Listener{fd:fd,limit:0})
 }
-/// The IPv4 addresses of `host`, as text (`"127.0.0.1"`).
+/// The addresses of `host`, as text (`"127.0.0.1"`, `"::1"`): IPv4 ones first.
 pub fn resolve(host:Str)->Res[List[Str],net.Err]!net{
 if net.is_ip(host){
 return ok([host])
@@ -225,16 +227,118 @@ match status{
 _=>net.Err.Other(-status-1000)
 }
 }
-// Dotted IPv4 text.
+// An IPv4 address in dotted text, or an IPv6 one.
 fn is_ip(host:Str)->Bool{
+net.is_ip4(host)or net.ip6_bytes(host).is_some()
+}
+fn is_ip4(host:Str)->Bool{
 let parts=host.split(".")
 parts.len()==4 and parts.all(|p|p.len()>0 and p.len()<=3 and p.chars().all(_.is_digit())and p.int()<=255)
 }
-// The first 8 bytes of a `sockaddr_in` as one word: family, port and address in network order.
-fn sockaddr(ip:Str,port:Int)->Int{
-let b=ip.split(".").ints()
-let addr=b[0]|(b[1]<<8)|(b[2]<<16)|(b[3]<<24)
-2|(((port>>8)&255)<<16)|((port&255)<<24)|(addr<<32)
+// The 16 bytes of an IPv6 address in text (`::1`, `2001:db8::7334`, `::ffff:10.0.0.1`, with a
+// numeric zone `fe80::1%2`), and the zone.
+fn ip6_bytes(text:Str)->Opt[(List[Int],Int)]{
+if not text.contains(":"){
+return none
+}
+let(addr,zone)=match text.find("%"){
+some(i)=>{
+let z=text[i+1..text.len()]
+if z==""or not z.chars().all(_.is_digit())or z.len()>9{
+return none
+}
+(text[0..i],z.int())
+}
+none=>(text,0)
+}
+let halves=addr.split("::")
+if halves.len()>2{
+return none
+}
+let head=net.ip6_groups(halves[0],halves.len()==1)?
+let tail=if halves.len()==2{net.ip6_groups(halves[1],true)?}else{[]}
+let gap=8-head.len()-tail.len()
+if(halves.len()==1 and gap!=0)or(halves.len()==2 and gap<1){
+return none
+}
+var out:List[Int]=[]
+for g in head+[0]*gap+tail{
+out.push(g>>8)
+out.push(g&255)
+}
+some((out,zone))
+}
+// The 16-bit groups of `text` (`""` has none); when `last`, the final group may be dotted IPv4.
+fn ip6_groups(text:Str,last:Bool)->Opt[List[Int]]{
+var out:List[Int]=[]
+if text==""{
+return some(out)
+}
+let parts=text.split(":")
+for(k,p)in parts.enumerate(){
+if last and k==parts.len()-1 and p.contains("."){
+if not net.is_ip4(p){
+return none
+}
+let b=p.split(".").ints()
+out.push(b[0]*256+b[1])
+out.push(b[2]*256+b[3])
+}else{
+if p==""or p.len()>4{
+return none
+}
+var g=0
+for c in p.lower().chars(){
+let d=if c.is_digit(){c.digit()}else if c>='a'and c<='f'{c.code()-87}else{-1}
+if d<0{
+return none
+}
+g=g*16+d
+}
+out.push(g)
+}
+}
+some(out)
+}
+// An IPv6 address as text (RFC 5952: lowercase, the longest run of two or more zero groups as `::`).
+fn ip6_text(b:List[Int])->Str{
+let groups=(0..8).map(|k|b[2*k]*256+b[2*k+1])
+var best=-1
+var best_len=1
+var k=0
+while k<8{
+if groups[k]==0{
+var e=k
+while e<8 and groups[e]==0{
+e+=1
+}
+if e-k>best_len{
+best=k
+best_len=e-k
+}
+k=e
+}else{
+k+=1
+}
+}
+let hex=|xs:List[Int]|xs.map(|g|g.hex()).join(":")
+if best<0{
+return hex(groups)
+}
+"{hex(groups[0..best])}::{hex(groups[best+best_len..8])}"
+}
+// A socket address for the system interface: 28 bytes laid out as Linux's `sockaddr_in` (family 2,
+// the port and the address in network order) or `sockaddr_in6` (family 10, the port, flow 0, the
+// address, the zone); the code generators turn them into the system's own.
+fn sockaddr(ip:Str,port:Int)->Bytes{
+var p=[2,0,(port>>8)&255,port&255]
+match net.ip6_bytes(ip){
+some((addr,zone))=>{
+p[0]=10
+Bytes.of(p+[0,0,0,0]+addr+[zone&255,(zone>>8)&255,(zone>>16)&255,(zone>>24)&255])
+}
+none=>Bytes.of(p+ip.split(".").ints()+[0]*20)
+}
 }
 // An address in network order as text.
 fn ip_text(raw:Int)->Str{
@@ -267,10 +371,15 @@ servers.push(words[1])
 }
 }
 }
-let q=net.dns_query(host)
+// A and AAAA queries at once, each on its own socket.
+let qs=[net.dns_query(host,1),net.dns_query(host,28)]
 for server in servers{
 if net.is_ip(server){
-let ips=net.dns_answers(net.ask(server,q,net.deadline(2000)))
+let fds=qs.map(|q|net.sys_udp(net.sockaddr(server,53),q))
+// The first reply may take two seconds; the other, 200 ms more.
+let first=net.ask(fds[0],qs[0],net.deadline(2000))
+let second=net.ask(fds[1],qs[1],net.deadline(if first.is_empty(){2000}else{200}))
+let ips=net.dns_answers(first)+net.dns_answers(second)
 if not ips.is_empty(){
 return ips
 }
@@ -278,9 +387,8 @@ return ips
 }
 []
 }
-// The reply of the DNS server at `server` to the query `q`, or nothing by the time `until`.
-fn ask(server:Str,q:Bytes,until:Int)->Bytes!net{
-let fd=net.sys_udp(net.sockaddr(server,53),q)
+// The reply on the UDP socket `fd` (closed then) to the query `q`, or nothing by the time `until`.
+fn ask(fd:Int,q:Bytes,until:Int)->Bytes!net{
 if fd<0{
 return Bytes.of([])
 }
@@ -296,17 +404,17 @@ return Bytes.of([])
 }
 }
 }
-// A DNS query for the A records of `host`, with recursion desired.
-fn dns_query(host:Str)->Bytes{
+// A DNS query for the records of `host` of type `kind` (1: A, 28: AAAA), with recursion desired.
+fn dns_query(host:Str,kind:Int)->Bytes{
 var parts=[Bytes.of([18,52,1,0,0,1,0,0,0,0,0,0])]
 for label in host.split("."){
 parts.push(Bytes.of([label.byte_len()]))
 parts.push(label.to_bytes())
 }
-parts.push(Bytes.of([0,0,1,0,1]))
+parts.push(Bytes.of([0,0,kind,0,1]))
 Bytes.join_all(parts)
 }
-// The addresses in the A records of a DNS reply.
+// The addresses in the A and AAAA records of a DNS reply.
 fn dns_answers(r:Bytes)->List[Str]{
 var out:List[Str]=[]
 if r.len()<12 or(r[3]&15)!=0{
@@ -328,6 +436,8 @@ let size=r[at+8]*256+r[at+9]
 at+=10
 if kind==1 and size==4 and at+4<=r.len(){
 out.push("{r[at]}.{r[at+1]}.{r[at+2]}.{r[at+3]}")
+}else if kind==28 and size==16 and at+16<=r.len(){
+out.push(net.ip6_text(r[at..at+16].to_list()))
 }
 at+=size
 }
@@ -351,15 +461,15 @@ at
 // System interface. Results below zero are statuses: -1 not ready yet, -2 refused, -3 reset, -4 in
 // use, -5 not found, -6 unreachable, -7 no system resolver, or -1000 minus the system error code.
 // Sockets are non-blocking.
-/// A socket connecting to `addr`, maybe not connected yet: wait until it can be written, then
-/// ask `sys_connected`.
+/// A socket connecting to `addr` (see `sockaddr`), maybe not connected yet: wait until it can be
+/// written, then ask `sys_connected`.
 @intrinsic
-pub fn sys_connect(addr:Int)->Int!net
+pub fn sys_connect(addr:Bytes)->Int!net
 /// 0 once the connection of `fd` is made, or the status of its failure.
 @intrinsic
 pub fn sys_connected(fd:Int)->Int!net
 @intrinsic
-pub fn sys_listen(addr:Int)->Int!net
+pub fn sys_listen(addr:Bytes)->Int!net
 @intrinsic
 pub fn sys_accept(fd:Int)->Int!net
 /// Up to `max` bytes: their number (0 at the end) and the bytes.
@@ -381,7 +491,7 @@ pub fn sys_shutdown(fd:Int)!net
 /// 1 when `fd` can be read (or written), 0 when `ms` milliseconds passed first.
 @intrinsic
 pub fn sys_wait(fd:Int,write:Bool,ms:Int)->Int!net
-/// The first 4 bytes of the local address: family and port.
+/// The first 4 bytes of the local address: family (or length and family) and port.
 @intrinsic
 pub fn sys_port(fd:Int)->Int!net
 /// The addresses of a host name from the system's resolver, in network order (Windows; elsewhere
@@ -393,7 +503,7 @@ pub fn sys_resolve(host:Str)->(Int,List[Int])!net
 pub fn sys_dns()->(Int,List[Str])!net
 /// A non-blocking UDP socket that has sent `data` to `addr`; replies are read with `sys_read_bytes`.
 @intrinsic
-pub fn sys_udp(addr:Int,data:Bytes)->Int!net
+pub fn sys_udp(addr:Bytes,data:Bytes)->Int!net
 /// `fs.sys_read`, for the resolver's configuration files.
 @intrinsic
 pub fn sys_file(path:Str)->(Int,Str)!net
@@ -402,14 +512,14 @@ pub fn sys_file(path:Str)->(Int,Str)!net
 pub fn sys_yield()!net
 // Tests of the private DNS message code (`siq test std.net`).
 test"a DNS query asks for the A records of each label"{
-let q=net.dns_query("example.com")
+let q=net.dns_query("example.com",1)
 assert q.len()==29
 assert q[0..6]==Bytes.of([18,52,1,0,0,1])
 assert q[12..21]==Bytes.of([7]).plus("example".to_bytes()).plus(Bytes.of([3]))
 assert q[25..29]==Bytes.of([0,1,0,1])
 }
 test"the addresses of a DNS reply, past a compressed name"{
-let q=net.dns_query("a.io")
+let q=net.dns_query("a.io",1)
 var reply=q.to_list()
 reply[2]=129
 reply[3]=128
@@ -423,6 +533,19 @@ assert net.dns_answers(Bytes.of(reply)).is_empty()
 assert net.dns_answers(Bytes.of([1,2,3])).is_empty()
 }
 test"addresses in network order"{
-assert net.ip_text(net.sockaddr("10.1.2.3",80)>>32)=="10.1.2.3"
+assert net.sockaddr("10.1.2.3",80)[0..8]==Bytes.of([2,0,0,80,10,1,2,3])
+assert net.sockaddr("::1",443)[0..8]==Bytes.of([10,0,1,187,0,0,0,0])
+assert net.sockaddr("::1",443)[8..24]==Bytes.of([0]*15+[1])
+assert net.sockaddr("fe80::1%3",1)[24..28]==Bytes.of([3,0,0,0])
 assert net.is_ip("127.0.0.1")and not net.is_ip("1.2.3")and not net.is_ip("a.b.c.d")
+}
+test"IPv6 addresses"{
+for(text,shown)in[("::1","::1"),("::","::"),("2001:DB8::1","2001:db8::1"),("2001:db8:0:0:1:0:0:1","2001:db8::1:0:0:1"),("::ffff:10.0.0.1","::ffff:a00:1"),("1:2:3:4:5:6:7:8","1:2:3:4:5:6:7:8"),("fe80::1%2","fe80::1")]{
+let(b,_zone)=net.ip6_bytes(text).unwrap_or(([],0))
+assert b.len()==16
+assert net.ip6_text(b)==shown
+}
+for bad in["1:2","1::2::3",":::","12345::","1:2:3:4:5:6:7:8:9","::g","1.2.3.4","fe80::1%x"]{
+assert net.ip6_bytes(bad).is_none()
+}
 }

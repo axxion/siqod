@@ -1,7 +1,8 @@
 // Operating-system interface of `std.net`, as `compiler/src/net.rs`: TCP sockets, UDP sockets that send
 // one datagram, the system's resolver and DNS servers. Results below zero are statuses (-1 not ready yet,
 // -2 refused, -3 reset, -4 in use, -5 not found, -6 unreachable or timed out, -7 no resolver, -1000 minus
-// other system codes); a socket address travels as one word, the first 8 bytes of a `sockaddr_in`. Linux
+// other system codes); a socket address travels as 28 bytes laid out as Linux's `sockaddr_in` or `sockaddr_in6` (family 2
+// or 10), which the routines make the system's own. Linux
 // uses system calls and has no resolver or list of DNS servers (the library reads `/etc/resolv.conf`);
 // Windows imports ws2_32 (and iphlpapi for the DNS servers) and macOS libSystem's socket functions on
 // first use. Connections are made without waiting (`connected` tells how one ended); `poll` waits for
@@ -73,9 +74,22 @@ a.mov_rr(B64,RDI,first)
 a.call(s.pair)
 }
 // Store the address word `r` and 8 zero bytes at `at`.
+// Copy the 28 bytes of the address `r` (a `Bytes`) to `at`.
 fn sockaddr(mut a:x64.Asm,at:Int,r:Int){
-a.store(B64,x64.mem_base(RSP,at),r)
-a.store_imm(B64,x64.mem_base(RSP,at+8),0)
+for k in[0,8,16]{
+a.load(B64,RAX,x64.mem_base(r,16+k))
+a.store(B64,x64.mem_base(RSP,at+k),RAX)
+}
+a.load(B32,RAX,x64.mem_base(r,40))
+a.store(B32,x64.mem_base(RSP,at+24),RAX)
+}
+// `r = 16`, or 28 when the family at `at` is not IPv4 (2). Clobbers r11.
+fn addr_len(mut a:x64.Asm,at:Int,r:Int){
+a.load(x64.Size.B16,r,x64.mem_base(RSP,at))
+a.alu_ri(x64.ALU_CMP,B64,r,2)
+a.mov_ri(r,16)
+a.mov_ri(R11,28)
+a.cmov(x64.CC_NE,B64,r,R11)
 }
 // poll, first half: each entry of the list in rdi becomes a `pollfd` of `1 << shift` bytes (the socket takes
 // `fd_size`, then the events `read` or `write`) in a block kept in r14; the count is in r13, the milliseconds
@@ -190,7 +204,7 @@ a.call(n.status)
 }
 // `socket(AF_INET, kind, 0)`; jumps to `failed` with the negative error in rax.
 fn l_socket(mut a:x64.Asm,kind:Int,failed:Int){
-a.mov_ri(RDI,2)
+a.load(x64.Size.B16,RDI,x64.mem_base(RSP,0))
 a.mov_ri(RSI,kind)
 a.mov_ri(RDX,0)
 sys.syscall(mut a,SYS_SOCKET)
@@ -212,13 +226,12 @@ let failed=a.new_label()
 let opened_failed=a.new_label()
 let made=a.new_label()
 sys.enter(mut a,L_FRAME)
-a.mov_rr(B64,RBX,RDI)
+sockaddr(mut a,0,RDI)
 l_socket(mut a,SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC,failed)
 a.mov_rr(B64,R12,RAX)
-sockaddr(mut a,0,RBX)
 a.mov_rr(B64,RDI,R12)
 a.mov_rr(B64,RSI,RSP)
-a.mov_ri(RDX,16)
+addr_len(mut a,0,RDX)
 sys.syscall(mut a,SYS_CONNECT)
 a.test_rr(B64,RAX,RAX)
 a.jcc(x64.CC_S,opened_failed)
@@ -269,20 +282,19 @@ if true{
 let failed=a.new_label()
 let opened_failed=a.new_label()
 sys.enter(mut a,L_FRAME)
-a.mov_rr(B64,RBX,RDI)
+sockaddr(mut a,0,RDI)
 l_socket(mut a,SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC,failed)
 a.mov_rr(B64,R12,RAX)
-a.store_imm(B32,x64.mem_base(RSP,16),1)
+a.store_imm(B32,x64.mem_base(RSP,32),1)
 a.mov_rr(B64,RDI,R12)
 a.mov_ri(RSI,1)
 a.mov_ri(RDX,2)
-a.lea(R10,x64.mem_base(RSP,16))
+a.lea(R10,x64.mem_base(RSP,32))
 a.mov_ri(R8,4)
 sys.syscall(mut a,SYS_SETSOCKOPT)
-sockaddr(mut a,0,RBX)
 a.mov_rr(B64,RDI,R12)
 a.mov_rr(B64,RSI,RSP)
-a.mov_ri(RDX,16)
+addr_len(mut a,0,RDX)
 sys.syscall(mut a,SYS_BIND)
 a.test_rr(B64,RAX,RAX)
 a.jcc(x64.CC_S,opened_failed)
@@ -398,9 +410,9 @@ sys.start(mut a,n.port)
 if true{
 let failed=a.new_label()
 sys.enter(mut a,L_FRAME)
-a.store_imm(B32,x64.mem_base(RSP,16),16)
+a.store_imm(B32,x64.mem_base(RSP,32),28)
 a.mov_rr(B64,RSI,RSP)
-a.lea(RDX,x64.mem_base(RSP,16))
+a.lea(RDX,x64.mem_base(RSP,32))
 sys.syscall(mut a,SYS_GETSOCKNAME)
 a.test_rr(B64,RAX,RAX)
 a.jcc(x64.CC_S,failed)
@@ -425,17 +437,16 @@ if true{
 let failed=a.new_label()
 let opened_failed=a.new_label()
 sys.enter(mut a,L_FRAME)
-a.mov_rr(B64,RBX,RDI)
 a.mov_rr(B64,R12,RSI)
+sockaddr(mut a,0,RDI)
 l_socket(mut a,SOCK_DGRAM|SOCK_NONBLOCK|SOCK_CLOEXEC,failed)
 a.mov_rr(B64,R14,RAX)
-sockaddr(mut a,0,RBX)
 a.mov_rr(B64,RDI,R14)
 a.lea(RSI,x64.mem_base(R12,16))
 a.load(B64,RDX,x64.mem_base(R12,8))
 a.mov_ri(R10,0)
 a.mov_rr(B64,R8,RSP)
-a.mov_ri(R9,16)
+addr_len(mut a,0,R9)
 sys.syscall(mut a,SYS_SENDTO)
 a.test_rr(B64,RAX,RAX)
 a.jcc(x64.CC_S,opened_failed)
@@ -511,7 +522,7 @@ a.call(n.status)
 }
 // `rax = socket(AF_INET, kind, 0)`, closed on `exec`; jumps to `failed` when it fails.
 fn m_socket(mut a:x64.Asm,mut im:Imports,kind:Int,failed:Int){
-a.mov_ri(RDI,2)
+a.load(x64.Size.B8,RDI,x64.mem_base(RSP,17))
 a.mov_ri(RSI,kind)
 a.mov_ri(RDX,0)
 lc(mut a,mut im,"socket")
@@ -528,18 +539,23 @@ lc(mut a,mut im,"fcntl")
 }
 // `setsockopt(r, SOL_SOCKET, option, &1, 4)`.
 fn m_option(mut a:x64.Asm,mut im:Imports,r:Int,option:Int){
-a.store_imm(B32,x64.mem_base(RSP,32),1)
+a.store_imm(B32,x64.mem_base(RSP,44),1)
 a.mov_rr(B64,RDI,r)
 a.mov_ri(RSI,SOL_SOCKET)
 a.mov_ri(RDX,option)
-a.lea(RCX,x64.mem_base(RSP,32))
+a.lea(RCX,x64.mem_base(RSP,44))
 a.mov_ri(R8,4)
 lc(mut a,mut im,"setsockopt")
 }
 // The address word `r` as a BSD `sockaddr_in` at 16: its first byte is the length.
 fn m_sockaddr(mut a:x64.Asm,r:Int){
 sockaddr(mut a,16,r)
-a.store_imm(x64.Size.B16,x64.mem_base(RSP,16),0x0210)
+a.load(x64.Size.B16,RAX,x64.mem_base(RSP,16))
+a.alu_ri(x64.ALU_CMP,B64,RAX,10)
+a.mov_ri(RAX,0x0210)
+a.mov_ri(R11,0x1E1C)
+a.cmov(x64.CC_E,B64,RAX,R11)
+a.store(x64.Size.B16,x64.mem_base(RSP,16),RAX)
 }
 fn m_close(mut a:x64.Asm,mut im:Imports,r:Int){
 a.mov_rr(B64,RDI,r)
@@ -559,16 +575,15 @@ let failed=a.new_label()
 let opened_failed=a.new_label()
 let made=a.new_label()
 sys.enter(mut a,M_FRAME)
-a.mov_rr(B64,RBX,RDI)
+m_sockaddr(mut a,RDI)
 m_socket(mut a,mut im,SOCK_STREAM,failed)
 m_option(mut a,mut im,R12,if listen{SO_REUSEADDR}else{SO_NOSIGPIPE})
 if not listen{
 m_fcntl(mut a,mut im,R12,F_SETFL,O_NONBLOCK)
 }
-m_sockaddr(mut a,RBX)
 a.mov_rr(B64,RDI,R12)
 a.lea(RSI,x64.mem_base(RSP,16))
-a.mov_ri(RDX,16)
+a.load(x64.Size.B8,RDX,x64.mem_base(RSP,16))
 lc(mut a,mut im,if listen{"bind"}else{"connect"})
 w_check(mut a,opened_failed)
 if listen{
@@ -693,9 +708,9 @@ sys.start(mut a,n.port)
 if true{
 let failed=a.new_label()
 sys.enter(mut a,M_FRAME)
-a.store_imm(B32,x64.mem_base(RSP,32),16)
+a.store_imm(B32,x64.mem_base(RSP,44),28)
 a.lea(RSI,x64.mem_base(RSP,16))
-a.lea(RDX,x64.mem_base(RSP,32))
+a.lea(RDX,x64.mem_base(RSP,44))
 lc(mut a,mut im,"getsockname")
 w_check(mut a,failed)
 a.load(B32,RAX,x64.mem_base(RSP,16))
@@ -712,17 +727,16 @@ if true{
 let failed=a.new_label()
 let opened_failed=a.new_label()
 sys.enter(mut a,M_FRAME)
-a.mov_rr(B64,RBX,RDI)
 a.mov_rr(B64,R14,RSI)
+m_sockaddr(mut a,RDI)
 m_socket(mut a,mut im,SOCK_DGRAM,failed)
 m_fcntl(mut a,mut im,R12,F_SETFL,O_NONBLOCK)
-m_sockaddr(mut a,RBX)
 a.mov_rr(B64,RDI,R12)
 a.lea(RSI,x64.mem_base(R14,16))
 a.load(B64,RDX,x64.mem_base(R14,8))
 a.mov_ri(RCX,0)
 a.lea(R8,x64.mem_base(RSP,16))
-a.mov_ri(R9,16)
+a.load(x64.Size.B8,R9,x64.mem_base(RSP,16))
 lc(mut a,mut im,"sendto")
 a.test_rr(B64,RAX,RAX)
 a.jcc(x64.CC_S,opened_failed)
@@ -824,7 +838,7 @@ a.call(n.status)
 }
 // `rax = socket(AF_INET, kind, protocol)`; jumps to `failed` when it fails.
 fn w_socket(mut a:x64.Asm,mut im:Imports,kind:Int,protocol:Int,failed:Int){
-a.mov_ri(RCX,2)
+a.load(x64.Size.B16,RCX,x64.mem_base(RSP,64))
 a.mov_ri(RDX,kind)
 a.mov_ri(R8,protocol)
 ws(mut a,mut im,"socket")
@@ -844,11 +858,21 @@ ws(mut a,mut im,"closesocket")
 }
 // `ioctlsocket(r, FIONBIO, &1)`.
 fn w_nonblocking(mut a:x64.Asm,mut im:Imports,r:Int){
-a.store_imm(B32,x64.mem_base(RSP,80),1)
+a.store_imm(B32,x64.mem_base(RSP,96),1)
 a.mov_rr(B64,RCX,r)
 a.mov_ri(RDX,FIONBIO)
-a.lea(R8,x64.mem_base(RSP,80))
+a.lea(R8,x64.mem_base(RSP,96))
 ws(mut a,mut im,"ioctlsocket")
+}
+// The address `r` at 64, IPv6 as Windows numbers it (23).
+fn w_sockaddr(mut a:x64.Asm,r:Int){
+let v4=a.new_label()
+sockaddr(mut a,64,r)
+a.load(x64.Size.B16,RAX,x64.mem_base(RSP,64))
+a.alu_ri(x64.ALU_CMP,B64,RAX,10)
+a.jcc(x64.CC_NE,v4)
+a.store_imm(x64.Size.B16,x64.mem_base(RSP,64),23)
+a.bind(v4)
 }
 pub fn emit_windows(mut a:x64.Asm,rt:runtime.Runtime,s:sys.Sys,n:Net,mut strings:runtime.Strings,mut im:Imports){
 let empty=runtime.str_label(mut a,mut strings,"")
@@ -869,17 +893,16 @@ let failed=a.new_label()
 let opened_failed=a.new_label()
 let made=a.new_label()
 sys.enter(mut a,W_FRAME)
-a.mov_rr(B64,RBX,RDI)
+w_sockaddr(mut a,RDI)
 a.call(n.startup)
 w_socket(mut a,mut im,1,6,failed)
 a.mov_rr(B64,R12,RAX)
 if not listen{
 w_nonblocking(mut a,mut im,R12)
 }
-sockaddr(mut a,64,RBX)
 a.mov_rr(B64,RCX,R12)
 a.lea(RDX,x64.mem_base(RSP,64))
-a.mov_ri(R8,16)
+addr_len(mut a,64,R8)
 ws(mut a,mut im,if listen{"bind"}else{"connect"})
 w_check(mut a,opened_failed)
 if listen{
@@ -1010,10 +1033,10 @@ sys.start(mut a,n.port)
 if true{
 let failed=a.new_label()
 sys.enter(mut a,W_FRAME)
-a.store_imm(B32,x64.mem_base(RSP,80),16)
+a.store_imm(B32,x64.mem_base(RSP,96),28)
 a.mov_rr(B64,RCX,RDI)
 a.lea(RDX,x64.mem_base(RSP,64))
-a.lea(R8,x64.mem_base(RSP,80))
+a.lea(R8,x64.mem_base(RSP,96))
 ws(mut a,mut im,"getsockname")
 w_check(mut a,failed)
 a.load(B32,RAX,x64.mem_base(RSP,64))
@@ -1126,20 +1149,20 @@ if true{
 let failed=a.new_label()
 let opened_failed=a.new_label()
 sys.enter(mut a,W_FRAME)
-a.mov_rr(B64,RBX,RDI)
 a.mov_rr(B64,R12,RSI)
+w_sockaddr(mut a,RDI)
 a.call(n.startup)
 w_socket(mut a,mut im,2,17,failed)
 a.mov_rr(B64,R14,RAX)
 w_nonblocking(mut a,mut im,R14)
-sockaddr(mut a,64,RBX)
+addr_len(mut a,64,RAX)
+a.store(B64,sys.stack_arg(1),RAX)
 a.mov_rr(B64,RCX,R14)
 a.lea(RDX,x64.mem_base(R12,16))
 a.load(B64,R8,x64.mem_base(R12,8))
 a.mov_ri(R9,0)
 a.lea(RAX,x64.mem_base(RSP,64))
 a.store(B64,sys.stack_arg(0),RAX)
-a.store_imm(B64,sys.stack_arg(1),16)
 ws(mut a,mut im,"sendto")
 w_check(mut a,opened_failed)
 a.mov_rr(B64,RAX,R14)

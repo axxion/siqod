@@ -46,7 +46,7 @@ No shadowing: a name has one meaning per function (`let x` twice is an error). U
 - No implicit conversions. Convert numbers with `x.to[Float]()`, `n.to[I32]()`: floats truncate toward zero; a value that does not fit panics.
 - Integer literals never become floats (`2.0`, not `2`). Overflow, division by zero and out-of-bounds indexing panic; `a.wrap_add(b)`, `wrap_sub`, `wrap_mul` wrap instead.
 - As in Python: `a + b` joins two `Str` or two lists (also `s += t`), `s * n` and `n * xs` repeat (`[0] * n`), `a ** n` is the power (`Int ** Int`, `Float ** Int`; right-associative, binds tighter than a unary minus: `-2 ** 2` is `-4`; a negative `Int` exponent and overflow panic).
-- Floats print in the shortest exact form: `0.1`, `1.0`, `1e16`, `1.5e-5`.
+- Floats print in the shortest exact form: `0.1`, `1.0`, `1e16`.
 - Strings interpolate with braces: `"total: {a + b}"`. Write `\{` for a literal brace (regex counts too: `"a\{2,5}"`). Strings inside braces need no escaping: `"{xs.join(", ")}"`.
 - `let` binds once; `var` can be reassigned (`=`, `+=`, `-=`, `*=`, `/=`, `%=`).
 - Tuple assignment changes several places at once, the right side first: `(a, b) = (b, a + b)`, `(xs[i], xs[j]) = (xs[j], xs[i])`.
@@ -297,7 +297,7 @@ Use these, not loops: `xs.sum()`, `xs.prod()`, `xs.max_by(_.len())` (largest key
 | `std.json` | `parse(text) -> Res[json.Value, json.Err]`, `print(v) -> Str`; `encode(x) -> Str`, `decode[T](text) -> Res[T, json.Err]` for types with `@derive(Json)`, numbers, `Bool`, `Str`, lists, `Opt`; `json.Value` is `Null`, `Boolean(b)`, `Number(x)`, `Text(s)`, `Items(xs)`, `Fields(members)` with `get(key)`, `at(i)`, `as_int()`, `as_float()`, `as_text()`, `as_bool()`; `json.Err` is `Syntax(offset, expected)` or `Shape(path, expected)` |
 | `std.task` | `task.scope(\|s\| ...)` runs a body and waits for its tasks; `s.spawn(\|\| ...) -> task.Handle[T]`, `h.join() -> T`; `task.channel() -> task.Channel[T]` with `send(x)`, `recv() -> Opt[T]` (`none` once closed and empty), `close()`; `task.yield_now()`; `task.sleep(ms)`; `task.select(channels) -> Opt[(Int, T)]` (first ready channel; `none` when all are closed); `task.par_map(xs, f)` runs `f` on every element in its own task, keeping order. Waiting needs `!async` |
 | `std.math` | `PI`, `E`, `clamp`, `abs_float`, `sqrt` |
-| `std.net` | `connect(host, port)`, `listen(host, port)` -> `Res[_, net.Err]`; `c.read()` (`""` at end), `read_all()`, `write(s)`, `read_bytes()`, `write_bytes(b)`, `close()`; `l.accept()`, `l.port()`; limits: `connect_within(host, port, ms)`, `c.with_timeout(ms)` (also `l.`) |
+| `std.net` | `connect(host, port)` (IPv4, IPv6), `listen(host, port)` -> `Res[_, net.Err]`; `c.read()` (`""` at end), `read_all()`, `write(s)`, `read_bytes()`, `write_bytes(b)`, `close()`; `l.accept()`, `l.port()`; limits: `connect_within(host, port, ms)`, `c.with_timeout(ms)` (also `l.`) |
 | `std.http` | `get(url)`, `post(url, text)`, `send(method, url, headers, bytes)` -> `Res[http.Response, _]` (`status`, `text()`, `body` bytes, `header(k)`); `var c=http.client()` keeps connections: `c.get(url)`; `http.listen(host, port)?.serve(\|req\| http.reply(200, text))` (concurrently); `req.method`, `path`, `query`, `text()` |
 
 Also `std.url`, `base64`, `hash`, `csv`, `regex` (`compile`, `find`, `replace`), `date` (`parse`, `iso()`), `cli` (`parse(spec, args())`), `log`; `siq api std.regex` lists one.

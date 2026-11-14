@@ -844,11 +844,11 @@ impl<'p> Interp<'p> {
                 let entries = xs.iter().map(int).collect::<R<Vec<_>>>()?;
                 Val::List(Rc::new(crate::netio::poll(&entries, int(&a[1])?).into_iter().map(Val::Int).collect()))
             }
-            "net.sys_connect" => Val::Int(crate::netio::connect(int(&a[0])?)),
+            "net.sys_connect" => Val::Int(crate::netio::connect(&bytes_of(&a[0])?)),
             "net.sys_connected" => Val::Int(crate::netio::connected(int(&a[0])?)),
-            "net.sys_listen" => Val::Int(crate::netio::listen(int(&a[0])?)),
+            "net.sys_listen" => Val::Int(crate::netio::listen(&bytes_of(&a[0])?)),
             "net.sys_accept" => Val::Int(crate::netio::accept(int(&a[0])?)),
-            "net.sys_udp" => Val::Int(crate::netio::udp(int(&a[0])?, &bytes_of(&a[1])?)),
+            "net.sys_udp" => Val::Int(crate::netio::udp(&bytes_of(&a[0])?, &bytes_of(&a[1])?)),
             "net.sys_dns" => {
                 let (st, servers) = crate::netio::dns();
                 Val::Agg(Rc::new(vec![Val::Int(st), Val::List(Rc::new(servers.into_iter().map(|s| Val::Str(Rc::from(s))).collect()))]))

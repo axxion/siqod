@@ -628,6 +628,14 @@ fn http_keep_alive_chunked_bodies_and_a_server_with_a_task_per_connection() {
     assert_eq!(out, "1 answer 1, answer 2, answer 3\n2 answer 1, answer 2\n2 answers (true true), closed: true\n40 of 40\ntrue\nPUT 5000 chunked, GET 0 -, POST /e go\nNet(Timeout)\n");
 }
 
+/// IPv6 (R.4b): a listener and a connection on `::1`, HTTP to `http://[::1]:port/`, URLs with
+/// bracketed hosts.
+#[test]
+fn ipv6_connections_and_urls() {
+    let out = same("net-ipv6", include_str!("lib/net_ipv6.sq"));
+    assert_eq!(out, "hi six:hi\n/v6 true\n::1 8080 http://[::1]:8080/a\n2001:db8::1 80 http://[2001:db8::1]/\nbad port in `http://[::1]x`\nno `]` after the IPv6 address in `http://[::1`\n[\"::ffff:10.0.0.1\"]\n");
+}
+
 /// `std.http` and `std.url`: a server task answering four requests, a chunked response from a raw
 /// server, URL parsing and encoding.
 #[test]

@@ -3,7 +3,10 @@
 //! System V convention of generated code; results below zero are statuses
 //! (-1 not ready yet, -2 refused, -3 reset, -4 in use, -5 not found, -6
 //! unreachable or timed out, -7 no resolver, -1000 minus other system codes).
-//! A socket address travels as one word: the first 8 bytes of a `sockaddr_in`.
+//! A socket address travels as 28 bytes laid out as Linux's `sockaddr_in` or
+//! `sockaddr_in6` (family 2 or 10, see `net.sockaddr`): the routines copy them
+//! to the stack and make them the system's own (Windows calls IPv6 23, macOS
+//! 30 and puts the length first), and the family picks the socket's.
 //! `connect` answers a socket whose connection may still be in progress, and
 //! `connected` tells how it ended.
 //! `poll` waits for many sockets at once, for the scheduler of `std.task`.
@@ -26,7 +29,7 @@ use crate::x64::{Alu, Asm, Cond, Label, Mem, Reg, Shift, Size, Unary};
 /// Entry points, one per intrinsic, plus shared internals.
 #[derive(Clone, Copy)]
 pub struct Net {
-    /// (rdi: address) -> socket, maybe still connecting
+    /// (rdi: address, a `Bytes`) -> socket, maybe still connecting
     pub connect: Label,
     /// (rdi: socket) -> 0 once connected, or the status of the failed connection
     pub connected: Label,
@@ -110,10 +113,23 @@ fn pair_empty(a: &mut Asm, s: Sys, first: Reg, empty: Label) {
     a.call(s.pair);
 }
 
-/// Store the address word `r` and 8 zero bytes at `at`.
+/// Copy the 28 bytes of the address `r` (a `Bytes`) to `at`.
 fn sockaddr(a: &mut Asm, at: i32, r: Reg) {
-    a.store(Size::B64, Mem::base(Reg::RSP, at), r);
-    a.store_imm(Size::B64, Mem::base(Reg::RSP, at + 8), 0);
+    for k in [0, 8, 16] {
+        a.load(Size::B64, Reg::RAX, Mem::base(r, 16 + k));
+        a.store(Size::B64, Mem::base(Reg::RSP, at + k), Reg::RAX);
+    }
+    a.load(Size::B32, Reg::RAX, Mem::base(r, 40));
+    a.store(Size::B32, Mem::base(Reg::RSP, at + 24), Reg::RAX);
+}
+
+/// `r = 16`, or 28 when the family at `at` is not IPv4 (2). Clobbers r11.
+fn addr_len(a: &mut Asm, at: i32, r: Reg) {
+    a.load(Size::B16, r, Mem::base(Reg::RSP, at));
+    a.alu_ri(Alu::Cmp, Size::B64, r, 2);
+    a.mov_ri(r, 16);
+    a.mov_ri(Reg::R11, 28);
+    a.cmov(Cond::Ne, Size::B64, r, Reg::R11);
 }
 
 /// poll: each entry becomes a `pollfd` of `1 << shift` bytes (the socket takes `fd_size`, then
@@ -223,9 +239,9 @@ fn neg_status(a: &mut Asm, n: Net) {
     a.call(n.status);
 }
 
-/// `socket(AF_INET, kind, 0)`; jumps to `failed` with the negative error in rax.
+/// `socket(family of the address at 0, kind, 0)`; jumps to `failed` with the negative error in rax.
 fn l_socket(a: &mut Asm, kind: i64, failed: Label) {
-    a.mov_ri(Reg::RDI, 2);
+    a.load(Size::B16, Reg::RDI, Mem::base(Reg::RSP, 0));
     a.mov_ri(Reg::RSI, kind);
     a.mov_ri(Reg::RDX, 0);
     syscall(a, SYS_SOCKET);
@@ -248,13 +264,12 @@ pub fn emit_linux(a: &mut Asm, rt: Runtime, s: Sys, n: Net, strings: &mut String
     {
         let (failed, opened_failed, made) = (a.new_label(), a.new_label(), a.new_label());
         enter(a, L_FRAME);
-        a.mov_rr(Size::B64, Reg::RBX, Reg::RDI);
+        sockaddr(a, 0, Reg::RDI);
         l_socket(a, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, failed);
         a.mov_rr(Size::B64, Reg::R12, Reg::RAX);
-        sockaddr(a, 0, Reg::RBX);
         a.mov_rr(Size::B64, Reg::RDI, Reg::R12);
         a.mov_rr(Size::B64, Reg::RSI, Reg::RSP);
-        a.mov_ri(Reg::RDX, 16);
+        addr_len(a, 0, Reg::RDX);
         syscall(a, SYS_CONNECT);
         a.test_rr(Size::B64, Reg::RAX, Reg::RAX);
         a.jcc(Cond::S, opened_failed);
@@ -305,20 +320,19 @@ pub fn emit_linux(a: &mut Asm, rt: Runtime, s: Sys, n: Net, strings: &mut String
     {
         let (failed, opened_failed) = (a.new_label(), a.new_label());
         enter(a, L_FRAME);
-        a.mov_rr(Size::B64, Reg::RBX, Reg::RDI);
+        sockaddr(a, 0, Reg::RDI);
         l_socket(a, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, failed);
         a.mov_rr(Size::B64, Reg::R12, Reg::RAX);
-        a.store_imm(Size::B32, Mem::base(Reg::RSP, 16), 1);
+        a.store_imm(Size::B32, Mem::base(Reg::RSP, 32), 1);
         a.mov_rr(Size::B64, Reg::RDI, Reg::R12);
         a.mov_ri(Reg::RSI, 1);
         a.mov_ri(Reg::RDX, 2);
-        a.lea(Reg::R10, Mem::base(Reg::RSP, 16));
+        a.lea(Reg::R10, Mem::base(Reg::RSP, 32));
         a.mov_ri(Reg::R8, 4);
         syscall(a, SYS_SETSOCKOPT);
-        sockaddr(a, 0, Reg::RBX);
         a.mov_rr(Size::B64, Reg::RDI, Reg::R12);
         a.mov_rr(Size::B64, Reg::RSI, Reg::RSP);
-        a.mov_ri(Reg::RDX, 16);
+        addr_len(a, 0, Reg::RDX);
         syscall(a, SYS_BIND);
         a.test_rr(Size::B64, Reg::RAX, Reg::RAX);
         a.jcc(Cond::S, opened_failed);
@@ -440,9 +454,9 @@ pub fn emit_linux(a: &mut Asm, rt: Runtime, s: Sys, n: Net, strings: &mut String
     {
         let failed = a.new_label();
         enter(a, L_FRAME);
-        a.store_imm(Size::B32, Mem::base(Reg::RSP, 16), 16);
+        a.store_imm(Size::B32, Mem::base(Reg::RSP, 32), 28);
         a.mov_rr(Size::B64, Reg::RSI, Reg::RSP);
-        a.lea(Reg::RDX, Mem::base(Reg::RSP, 16));
+        a.lea(Reg::RDX, Mem::base(Reg::RSP, 32));
         syscall(a, SYS_GETSOCKNAME);
         a.test_rr(Size::B64, Reg::RAX, Reg::RAX);
         a.jcc(Cond::S, failed);
@@ -469,17 +483,16 @@ pub fn emit_linux(a: &mut Asm, rt: Runtime, s: Sys, n: Net, strings: &mut String
     {
         let (failed, opened_failed) = (a.new_label(), a.new_label());
         enter(a, L_FRAME);
-        a.mov_rr(Size::B64, Reg::RBX, Reg::RDI);
         a.mov_rr(Size::B64, Reg::R12, Reg::RSI);
+        sockaddr(a, 0, Reg::RDI);
         l_socket(a, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, failed);
         a.mov_rr(Size::B64, Reg::R14, Reg::RAX);
-        sockaddr(a, 0, Reg::RBX);
         a.mov_rr(Size::B64, Reg::RDI, Reg::R14);
         a.lea(Reg::RSI, Mem::base(Reg::R12, 16));
         a.load(Size::B64, Reg::RDX, Mem::base(Reg::R12, 8));
         a.mov_ri(Reg::R10, 0);
         a.mov_rr(Size::B64, Reg::R8, Reg::RSP);
-        a.mov_ri(Reg::R9, 16);
+        addr_len(a, 0, Reg::R9);
         syscall(a, SYS_SENDTO);
         a.test_rr(Size::B64, Reg::RAX, Reg::RAX);
         a.jcc(Cond::S, opened_failed);
@@ -555,9 +568,9 @@ fn errno_status(a: &mut Asm, n: Net) {
     a.call(n.status);
 }
 
-/// `rax = socket(AF_INET, kind, 0)`, closed on `exec`; jumps to `failed` when it fails.
+/// `rax = socket(family of the address at 16, kind, 0)`, closed on `exec`; jumps to `failed` when it fails.
 fn m_socket(a: &mut Asm, imports: &mut Vec<(String, String)>, kind: i64, failed: Label) {
-    a.mov_ri(Reg::RDI, 2);
+    a.load(Size::B8, Reg::RDI, Mem::base(Reg::RSP, 17));
     a.mov_ri(Reg::RSI, kind);
     a.mov_ri(Reg::RDX, 0);
     lc(a, imports, "socket");
@@ -576,19 +589,25 @@ fn m_fcntl(a: &mut Asm, imports: &mut Vec<(String, String)>, r: Reg, cmd: i64, v
 
 /// `setsockopt(r, SOL_SOCKET, option, &1, 4)`.
 fn m_option(a: &mut Asm, imports: &mut Vec<(String, String)>, r: Reg, option: i64) {
-    a.store_imm(Size::B32, Mem::base(Reg::RSP, 32), 1);
+    a.store_imm(Size::B32, Mem::base(Reg::RSP, 44), 1);
     a.mov_rr(Size::B64, Reg::RDI, r);
     a.mov_ri(Reg::RSI, SOL_SOCKET);
     a.mov_ri(Reg::RDX, option);
-    a.lea(Reg::RCX, Mem::base(Reg::RSP, 32));
+    a.lea(Reg::RCX, Mem::base(Reg::RSP, 44));
     a.mov_ri(Reg::R8, 4);
     lc(a, imports, "setsockopt");
 }
 
-/// The address word `r` as a BSD `sockaddr_in` at 16: its first byte is the length.
+/// The address `r` as a BSD `sockaddr_in` or `sockaddr_in6` at 16: its first byte is the length,
+/// the second the family (2 or 30).
 fn m_sockaddr(a: &mut Asm, r: Reg) {
     sockaddr(a, 16, r);
-    a.store_imm(Size::B16, Mem::base(Reg::RSP, 16), 0x0210);
+    a.load(Size::B16, Reg::RAX, Mem::base(Reg::RSP, 16));
+    a.alu_ri(Alu::Cmp, Size::B64, Reg::RAX, 10);
+    a.mov_ri(Reg::RAX, 0x0210);
+    a.mov_ri(Reg::R11, 0x1E1C);
+    a.cmov(Cond::E, Size::B64, Reg::RAX, Reg::R11);
+    a.store(Size::B16, Mem::base(Reg::RSP, 16), Reg::RAX);
 }
 
 fn m_close(a: &mut Asm, imports: &mut Vec<(String, String)>, r: Reg) {
@@ -609,16 +628,15 @@ pub fn emit_macos(a: &mut Asm, rt: Runtime, s: Sys, n: Net, strings: &mut String
         start(a, if listen { n.listen } else { n.connect });
         let (failed, opened_failed, made) = (a.new_label(), a.new_label(), a.new_label());
         enter(a, M_FRAME);
-        a.mov_rr(Size::B64, Reg::RBX, Reg::RDI);
+        m_sockaddr(a, Reg::RDI);
         m_socket(a, imports, SOCK_STREAM, failed);
         m_option(a, imports, Reg::R12, if listen { SO_REUSEADDR } else { SO_NOSIGPIPE });
         if !listen {
             m_fcntl(a, imports, Reg::R12, F_SETFL, O_NONBLOCK);
         }
-        m_sockaddr(a, Reg::RBX);
         a.mov_rr(Size::B64, Reg::RDI, Reg::R12);
         a.lea(Reg::RSI, Mem::base(Reg::RSP, 16));
-        a.mov_ri(Reg::RDX, 16);
+        a.load(Size::B8, Reg::RDX, Mem::base(Reg::RSP, 16));
         lc(a, imports, if listen { "bind" } else { "connect" });
         w_check(a, opened_failed);
         if listen {
@@ -749,9 +767,9 @@ pub fn emit_macos(a: &mut Asm, rt: Runtime, s: Sys, n: Net, strings: &mut String
     {
         let failed = a.new_label();
         enter(a, M_FRAME);
-        a.store_imm(Size::B32, Mem::base(Reg::RSP, 32), 16);
+        a.store_imm(Size::B32, Mem::base(Reg::RSP, 44), 28);
         a.lea(Reg::RSI, Mem::base(Reg::RSP, 16));
-        a.lea(Reg::RDX, Mem::base(Reg::RSP, 32));
+        a.lea(Reg::RDX, Mem::base(Reg::RSP, 44));
         lc(a, imports, "getsockname");
         w_check(a, failed);
         a.load(Size::B32, Reg::RAX, Mem::base(Reg::RSP, 16));
@@ -769,17 +787,16 @@ pub fn emit_macos(a: &mut Asm, rt: Runtime, s: Sys, n: Net, strings: &mut String
     {
         let (failed, opened_failed) = (a.new_label(), a.new_label());
         enter(a, M_FRAME);
-        a.mov_rr(Size::B64, Reg::RBX, Reg::RDI);
         a.mov_rr(Size::B64, Reg::R14, Reg::RSI);
+        m_sockaddr(a, Reg::RDI);
         m_socket(a, imports, SOCK_DGRAM, failed);
         m_fcntl(a, imports, Reg::R12, F_SETFL, O_NONBLOCK);
-        m_sockaddr(a, Reg::RBX);
         a.mov_rr(Size::B64, Reg::RDI, Reg::R12);
         a.lea(Reg::RSI, Mem::base(Reg::R14, 16));
         a.load(Size::B64, Reg::RDX, Mem::base(Reg::R14, 8));
         a.mov_ri(Reg::RCX, 0);
         a.lea(Reg::R8, Mem::base(Reg::RSP, 16));
-        a.mov_ri(Reg::R9, 16);
+        a.load(Size::B8, Reg::R9, Mem::base(Reg::RSP, 16));
         lc(a, imports, "sendto");
         a.test_rr(Size::B64, Reg::RAX, Reg::RAX);
         a.jcc(Cond::S, opened_failed);
@@ -833,7 +850,8 @@ pub fn emit_macos(a: &mut Asm, rt: Runtime, s: Sys, n: Net, strings: &mut String
 // ------------------------------------------------------------ Windows
 
 const WINDOWS_CODES: [(i32, i64); 12] = [(10035, -1), (10061, -2), (10054, -3), (10053, -3), (10057, -3), (10058, -3), (10048, -4), (11001, -5), (11004, -5), (10060, -6), (10051, -6), (10065, -6)];
-/// Shadow space and four stack arguments, a socket address at 64, two scratch slots at 80 and 96.
+/// Shadow space and four stack arguments, a socket address at 64 (28 bytes; another use of the frame
+/// may put a scratch slot at 80), a scratch slot at 96.
 const W_FRAME: i32 = 112;
 const FIONBIO: i64 = 0x8004_667E;
 const POLLRDNORM: i32 = 0x100;
@@ -871,9 +889,9 @@ fn last_status(a: &mut Asm, n: Net, imports: &mut Vec<(String, String)>) {
     a.call(n.status);
 }
 
-/// `rax = socket(AF_INET, kind, protocol)`; jumps to `failed` when it fails.
+/// `rax = socket(family of the address at 64, kind, protocol)`; jumps to `failed` when it fails.
 fn w_socket(a: &mut Asm, imports: &mut Vec<(String, String)>, kind: i64, protocol: i64, failed: Label) {
-    a.mov_ri(Reg::RCX, 2);
+    a.load(Size::B16, Reg::RCX, Mem::base(Reg::RSP, 64));
     a.mov_ri(Reg::RDX, kind);
     a.mov_ri(Reg::R8, protocol);
     ws(a, imports, "socket");
@@ -896,11 +914,22 @@ fn w_close(a: &mut Asm, imports: &mut Vec<(String, String)>, r: Reg) {
 
 /// `ioctlsocket(r, FIONBIO, &1)`.
 fn w_nonblocking(a: &mut Asm, imports: &mut Vec<(String, String)>, r: Reg) {
-    a.store_imm(Size::B32, Mem::base(Reg::RSP, 80), 1);
+    a.store_imm(Size::B32, Mem::base(Reg::RSP, 96), 1);
     a.mov_rr(Size::B64, Reg::RCX, r);
     a.mov_ri(Reg::RDX, FIONBIO);
-    a.lea(Reg::R8, Mem::base(Reg::RSP, 80));
+    a.lea(Reg::R8, Mem::base(Reg::RSP, 96));
     ws(a, imports, "ioctlsocket");
+}
+
+/// The address `r` at 64, IPv6 as Windows numbers it (23).
+fn w_sockaddr(a: &mut Asm, r: Reg) {
+    let v4 = a.new_label();
+    sockaddr(a, 64, r);
+    a.load(Size::B16, Reg::RAX, Mem::base(Reg::RSP, 64));
+    a.alu_ri(Alu::Cmp, Size::B64, Reg::RAX, 10);
+    a.jcc(Cond::Ne, v4);
+    a.store_imm(Size::B16, Mem::base(Reg::RSP, 64), 23);
+    a.bind(v4);
 }
 
 pub fn emit_windows(a: &mut Asm, rt: Runtime, s: Sys, n: Net, strings: &mut Strings, imports: &mut Vec<(String, String)>) {
@@ -922,17 +951,16 @@ pub fn emit_windows(a: &mut Asm, rt: Runtime, s: Sys, n: Net, strings: &mut Stri
         start(a, if listen { n.listen } else { n.connect });
         let (failed, opened_failed, made) = (a.new_label(), a.new_label(), a.new_label());
         enter(a, W_FRAME);
-        a.mov_rr(Size::B64, Reg::RBX, Reg::RDI);
+        w_sockaddr(a, Reg::RDI);
         a.call(n.startup);
         w_socket(a, imports, 1, 6, failed);
         a.mov_rr(Size::B64, Reg::R12, Reg::RAX);
         if !listen {
             w_nonblocking(a, imports, Reg::R12);
         }
-        sockaddr(a, 64, Reg::RBX);
         a.mov_rr(Size::B64, Reg::RCX, Reg::R12);
         a.lea(Reg::RDX, Mem::base(Reg::RSP, 64));
-        a.mov_ri(Reg::R8, 16);
+        addr_len(a, 64, Reg::R8);
         ws(a, imports, if listen { "bind" } else { "connect" });
         w_check(a, opened_failed);
         if listen {
@@ -1068,10 +1096,10 @@ pub fn emit_windows(a: &mut Asm, rt: Runtime, s: Sys, n: Net, strings: &mut Stri
     {
         let failed = a.new_label();
         enter(a, W_FRAME);
-        a.store_imm(Size::B32, Mem::base(Reg::RSP, 80), 16);
+        a.store_imm(Size::B32, Mem::base(Reg::RSP, 96), 28);
         a.mov_rr(Size::B64, Reg::RCX, Reg::RDI);
         a.lea(Reg::RDX, Mem::base(Reg::RSP, 64));
-        a.lea(Reg::R8, Mem::base(Reg::RSP, 80));
+        a.lea(Reg::R8, Mem::base(Reg::RSP, 96));
         ws(a, imports, "getsockname");
         w_check(a, failed);
         a.load(Size::B32, Reg::RAX, Mem::base(Reg::RSP, 64));
@@ -1183,20 +1211,20 @@ pub fn emit_windows(a: &mut Asm, rt: Runtime, s: Sys, n: Net, strings: &mut Stri
     {
         let (failed, opened_failed) = (a.new_label(), a.new_label());
         enter(a, W_FRAME);
-        a.mov_rr(Size::B64, Reg::RBX, Reg::RDI);
         a.mov_rr(Size::B64, Reg::R12, Reg::RSI);
+        w_sockaddr(a, Reg::RDI);
         a.call(n.startup);
         w_socket(a, imports, 2, 17, failed);
         a.mov_rr(Size::B64, Reg::R14, Reg::RAX);
         w_nonblocking(a, imports, Reg::R14);
-        sockaddr(a, 64, Reg::RBX);
+        addr_len(a, 64, Reg::RAX);
+        a.store(Size::B64, stack_arg(1), Reg::RAX);
         a.mov_rr(Size::B64, Reg::RCX, Reg::R14);
         a.lea(Reg::RDX, Mem::base(Reg::R12, 16));
         a.load(Size::B64, Reg::R8, Mem::base(Reg::R12, 8));
         a.mov_ri(Reg::R9, 0);
         a.lea(Reg::RAX, Mem::base(Reg::RSP, 64));
         a.store(Size::B64, stack_arg(0), Reg::RAX);
-        a.store_imm(Size::B64, stack_arg(1), 16);
         ws(a, imports, "sendto");
         w_check(a, opened_failed);
         a.mov_rr(Size::B64, Reg::RAX, Reg::R14);
