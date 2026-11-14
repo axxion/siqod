@@ -494,6 +494,13 @@ fn letters_of_every_script() {
     assert_eq!(out, "21063 2321252773\nyynnnyyyyyyynnyyyyn\n");
 }
 
+/// `Bytes` natively (laid out like text, without UTF-8) as in the interpreter (lists of values).
+#[test]
+fn bytes() {
+    let out = same("bytes", include_str!("lib/bytes.sq"));
+    assert_eq!(out, "[0, 255, 128, 65, 44, 255] 6 255 44 747\n[255, 128, 65] [0, 255] [65, 44, 255] [128, 65]\n6 68c3a9e29c93 hé✓ true\né true true\n12 true false true\nsome(8) none 12\n0000011002200330\ntrue [] |\n");
+}
+
 #[test]
 fn arithmetic_with_constants_and_fused_branches() {
     let out = same("arith-edges", include_str!("lib/arith_edges.sq"));
@@ -579,6 +586,13 @@ fn float_lists_push_set_insert_and_map_values() {
 fn tcp_over_the_loopback_interface() {
     let out = same("net-echo", include_str!("lib/net_echo.sq"));
     assert_eq!(out, "true\necho:hello\necho:wörld\n40005\n3\n127.0.0.1\n10.1.2.3\n");
+}
+
+/// `read_bytes` and `write_bytes`: bytes that are not UTF-8 cross a connection unchanged.
+#[test]
+fn bytes_over_the_loopback_interface() {
+    let out = same("net-bytes", include_str!("lib/net_bytes.sq"));
+    assert_eq!(out, "3006 [200, 10, 128, 192, 255, 0] true\n3006\n");
 }
 
 /// Waiting for sockets (R.4g): twelve clients and a server waiting on different connections at

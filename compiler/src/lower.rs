@@ -1325,6 +1325,7 @@ impl<'l, 'a> FnLower<'l, 'a> {
                     return self.emit(Inst::Call(fid, vec![bv, iv]), t);
                 }
                 let bv = self.expr(base);
+                let bytes = matches!(self.l.cx.get(bt), Ty::Bytes);
                 // `x[a..b]`: bounds directly, no range value; open ends are 0 and the length.
                 if let Some(ExprKind::Range { lo, hi, inclusive }) = args.first().map(|a| &a.kind) {
                     let int = self.l.cx.common.int;
@@ -1339,13 +1340,13 @@ impl<'l, 'a> FnLower<'l, 'a> {
                             self.emit(Inst::Bin(sir::BinOp::Add, h, one), int)
                         }
                         Some(e) => self.expr(e),
-                        None => self.emit(Inst::Builtin("len".into(), vec![bv]), int),
+                        None => self.emit(Inst::Builtin(if bytes { "Bytes.len" } else { "len" }.into(), vec![bv]), int),
                     };
-                    return self.emit(Inst::Builtin("slice".into(), vec![bv, lo, hi]), t);
+                    return self.emit(Inst::Builtin(if bytes { "Bytes.slice" } else { "slice" }.into(), vec![bv, lo, hi]), t);
                 }
                 let mut vs = vec![bv];
                 vs.extend(args.iter().map(|a| self.expr(a)));
-                self.emit(Inst::Builtin("index".into(), vs), t)
+                self.emit(Inst::Builtin(if bytes { "Bytes.byte_at" } else { "index" }.into(), vs), t)
             }
             ExprKind::Field { base, name } => self.field(base, name, t),
             ExprKind::TupleField { base, index } => {
@@ -1781,6 +1782,12 @@ impl<'l, 'a> FnLower<'l, 'a> {
                 self.emit(Inst::Tuple(vs), t)
             }
             Ty::Builtin(Builtin::List, _) => self.emit(Inst::Builtin("list".into(), vec![]), t),
+            Ty::Bytes => {
+                let int = self.l.cx.common.int;
+                let lt = self.l.cx.intern(Ty::Builtin(Builtin::List, vec![int]));
+                let empty = self.emit(Inst::Builtin("list".into(), vec![]), lt);
+                self.emit(Inst::Builtin("Bytes.of".into(), vec![empty]), t)
+            }
             Ty::Adt(id, _) if id == self.l.cx.opt => self.emit(Inst::Variant(id, 1, vec![]), t),
             _ => self.emit(Inst::Builtin("Default.default".into(), vec![]), t),
         }
@@ -1995,7 +2002,7 @@ impl<'l, 'a> FnLower<'l, 'a> {
         let elem_t = match self.l.cx.get(it).clone() {
             Ty::Builtin(_, a) if !a.is_empty() => a[0],
             Ty::Str => self.l.cx.common.char,
-            Ty::Bytes => self.l.cx.intern(Ty::Int(IntTy::U8)),
+            Ty::Bytes => self.l.cx.common.int,
             _ => self.l.cx.common.error,
         };
         // User iterators: `while let some(x) = it.next()`.
@@ -2048,7 +2055,8 @@ impl<'l, 'a> FnLower<'l, 'a> {
             _ => {
                 let c = self.expr(iter);
                 let zero = self.emit(Inst::Const(Const::Int(0)), int);
-                let n = self.emit(Inst::Builtin("len".into(), vec![c]), int);
+                let len = if matches!(self.l.cx.get(it), Ty::Bytes) { "Bytes.len" } else { "len" };
+                let n = self.emit(Inst::Builtin(len.into(), vec![c]), int);
                 (zero, n, false, Some(c))
             }
         };
@@ -2067,6 +2075,7 @@ impl<'l, 'a> FnLower<'l, 'a> {
         self.seal(bodyb);
         self.switch_to(bodyb);
         let x = match coll {
+            Some(cv) if matches!(self.l.cx.get(it), Ty::Bytes) => self.emit(Inst::Builtin("Bytes.byte_at".into(), vec![cv, i]), elem_t),
             Some(cv) => self.emit(Inst::Builtin("index".into(), vec![cv, i]), elem_t),
             None => i,
         };

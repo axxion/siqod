@@ -37,6 +37,7 @@ No shadowing: a name has one meaning per function (`let x` twice is an error). U
 | `Float` (`F64`), `F32` | floating point |
 | `Bool`, `Char` | `true`, `'a'` |
 | `Str` | UTF-8 text, immutable |
+| `Bytes` | raw bytes: `s.to_bytes()`, `Bytes.of([0, 255])`, `b[i]` (an `Int`), `b[a..b]`, `len()`, `plus(c)`, `text() -> Opt[Str]` |
 | `List[T]` | `[1, 2, 3]` |
 | `Map[K, V]`, `Set[T]` | ordered by key; `K` and `T` need `Ord` |
 | `Opt[T]` | `some(x)` or `none` |
@@ -297,7 +298,7 @@ Use these, not loops: `xs.sum()`, `xs.prod()`, `xs.min().unwrap()`, `xs.max().un
 | `std.json` | `parse(text) -> Res[json.Value, json.Err]`, `print(v) -> Str`; `encode(x) -> Str`, `decode[T](text) -> Res[T, json.Err]` for types with `@derive(Json)`, numbers, `Bool`, `Str`, lists, `Opt`; `json.Value` is `Null`, `Boolean(b)`, `Number(x)`, `Text(s)`, `Items(xs)`, `Fields(members)` with `get(key)`, `at(i)`, `as_int()`, `as_float()`, `as_text()`, `as_bool()`; `json.Err` is `Syntax(offset, expected)` or `Shape(path, expected)` |
 | `std.task` | `task.scope(\|s\| ...)` runs a body and waits for its tasks; `s.spawn(\|\| ...) -> task.Handle[T]`, `h.join() -> T`; `task.channel() -> task.Channel[T]` with `send(x)`, `recv() -> Opt[T]` (`none` once closed and empty), `close()`; `task.yield_now()`; `task.select(channels) -> Opt[(Int, T)]` (first ready channel; `none` when all are closed); `task.par_map(xs, f)` runs `f` on every element in its own task, keeping order. Waiting needs `!async` |
 | `std.math` | `PI`, `E`, `clamp`, `abs_float`, `sqrt` (`min`, `max`, `abs`, `gcd`, `pow` are always in scope) |
-| `std.net` | `connect(host, port)`, `listen(host, port)` -> `Res[_, net.Err]`; `c.read()` (`""` at end), `read_all()`, `write(s)`, `close()`; `l.accept()`, `l.port()` |
+| `std.net` | `connect(host, port)`, `listen(host, port)` -> `Res[_, net.Err]`; `c.read()` (`""` at end), `read_all()`, `write(s)`, `read_bytes()`, `write_bytes(b)`, `close()`; `l.accept()`, `l.port()` |
 | `std.http` | `get(url)`, `post(url, body)`, `send(method, url, headers, body)` -> `Res[http.Response, _]` (`status`, `body`, `header(k)`); `http.listen(host, port)?.serve(\|req\| http.reply(200, text))`; `req.method`, `path`, `query`, `body` |
 
 Also `std.url`, `base64`, `hash`, `csv`, `regex` (`compile`, `find`, `replace`), `date` (`parse`, `iso()`), `cli` (`parse(spec, args())`), `log`; `siq api std.regex` lists one.
@@ -342,7 +343,5 @@ cbrt(x)+sum.to[Float]()
 | `x.to_string()`, `s.parse::<Int>()`, `n.digits(2)` | `"{x}"`, `s.int()`, `n.radix(2)` (`digits()` lists the decimal digits) |
 | `args()[0]` when it may be missing | `arg(0)` is `""` then |
 | `x.unwrap()` without `!panic` | add `!panic`, or `x.unwrap_or(default)` |
-| `Circle(1.0)` outside a match | `Shape.Circle(1.0)` |
 | `var ok = true` | another name: `some`, `none`, `ok`, `err`, `panic`, `todo` are built in |
 | `f(x)` where the parameter is `mut` | `f(mut x)` |
-| `if p == Point { x: 0.0, y: 0.0 } { }` | `if p == (Point { x: 0.0, y: 0.0 }) { }` |

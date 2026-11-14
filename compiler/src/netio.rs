@@ -136,10 +136,28 @@ pub fn read(h: i128, max: i128) -> (i128, String) {
     })
 }
 
-pub fn write(h: i128, data: &str, from: i128) -> i128 {
+/// What arrived next as it is: first any bytes `read` kept back from an unfinished character.
+pub fn read_bytes(h: i128, max: i128) -> (i128, Vec<u8>) {
+    with(|t| {
+        let Some(Sock::Conn(s, pending)) = t.socks.get_mut(&h) else { return (-1009, vec![]) };
+        if !pending.is_empty() {
+            let rest = std::mem::take(pending);
+            return (rest.len() as i128, rest);
+        }
+        let mut buf = vec![0u8; max.clamp(1, 1 << 20) as usize];
+        match s.read(&mut buf) {
+            Ok(n) => {
+                buf.truncate(n);
+                (n as i128, buf)
+            }
+            Err(e) => (status(&e), vec![]),
+        }
+    })
+}
+
+pub fn write_bytes(h: i128, bytes: &[u8], from: i128) -> i128 {
     with(|t| {
         let Some(Sock::Conn(s, _)) = t.socks.get_mut(&h) else { return -1009 };
-        let bytes = data.as_bytes();
         let from = (from.max(0) as usize).min(bytes.len());
         match s.write(&bytes[from..]) {
             Ok(n) => n as i128,
@@ -281,18 +299,18 @@ pub fn resolve(host: &str) -> (i128, Vec<i128>) {
     }
 }
 
-pub fn udp(word: i128, data: &str, ms: i128) -> (i128, String) {
-    let run = || -> std::io::Result<String> {
+pub fn udp(word: i128, data: &[u8], ms: i128) -> (i128, Vec<u8>) {
+    let run = || -> std::io::Result<Vec<u8>> {
         let s = UdpSocket::bind("0.0.0.0:0")?;
-        s.send_to(data.as_bytes(), addr(word))?;
+        s.send_to(data, addr(word))?;
         s.set_read_timeout(Some(std::time::Duration::from_millis(ms.max(1) as u64)))?;
         let mut buf = [0u8; 2048];
         let n = s.recv(&mut buf)?;
-        Ok(String::from_utf8_lossy(&buf[..n]).into_owned())
+        Ok(buf[..n].to_vec())
     };
     match run() {
-        Ok(s) => (s.len() as i128, s),
-        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => (-6, String::new()),
-        Err(e) => (status(&e), String::new()),
+        Ok(b) => (b.len() as i128, b),
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => (-6, vec![]),
+        Err(e) => (status(&e), vec![]),
     }
 }

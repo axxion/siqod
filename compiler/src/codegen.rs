@@ -428,7 +428,7 @@ fn class_of(cx: &TyCtx, t: TyId) -> Option<Class> {
         Ty::Int(i) => Class::Int(*i),
         Ty::Bool | Ty::Unit | Ty::Never => Class::Int(IntTy::U8),
         // Heap values (and payload-less enums, which are tags) are 64-bit words.
-        Ty::Str | Ty::Adt(..) | Ty::Tuple(_) | Ty::Fn { .. } => Class::Int(IntTy::U64),
+        Ty::Str | Ty::Bytes | Ty::Adt(..) | Ty::Tuple(_) | Ty::Fn { .. } => Class::Int(IntTy::U64),
         Ty::Builtin(crate::types::Builtin::List | crate::types::Builtin::Ptr, _) => Class::Int(IntTy::U64),
         Ty::Char => Class::Int(IntTy::U32),
         Ty::Float(_) => Class::Float,
@@ -2101,7 +2101,7 @@ fn inst_kind(i: &Inst, f: &Func, cx: &TyCtx) -> Kind {
             "list" | "List.with_capacity" => Kind::CallInside,
             n if n.ends_with(".to") || is_wrap(n) => Kind::Pure,
             n if n.starts_with("memo.") => Kind::Pure,
-            "Str.byte_len" | "Str.byte_at" | "Char.code" | "Char.from_code_unchecked" | "List.sum" | "Float.bits" | "F32.bits" | "Float.from_bits" => Kind::Pure,
+            "Str.byte_len" | "Str.byte_at" | "Char.code" | "Char.from_code_unchecked" | "List.sum" | "Float.bits" | "F32.bits" | "Float.from_bits" | "Bytes.len" | "Bytes.byte_at" => Kind::Pure,
             // Reading a C struct allocates the Siqod value.
             "Ptr.read" if matches!(cx.get(f.ty(args[0])), Ty::Builtin(_, a) if cx.c_layout(a[0]).is_some()) => Kind::CallInside,
             "len" | "List.len" | "List.is_empty" | "Str.len" | "index" | "index_unchecked" | "math.sqrt" | "Ptr.null" | "Ptr.from_addr" | "Ptr.addr" | "Ptr.is_null" | "Ptr.read" | "Ptr.write" | "Ptr.offset" => {
@@ -2171,6 +2171,7 @@ fn builtin_supported(name: &str, args: &[Value], f: &Func, cx: &TyCtx, ret: TyId
         "memo.load" | "memo.store" => true,
         "List.sum" => ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Builtin(crate::types::Builtin::List, a) if matches!(cx.get(a[0]), Ty::Int(IntTy::I64) | Ty::Float(crate::types::FloatTy::F64)))),
         "Ptr.free" | "Str.to_c" | "Str.from_c" | "Str.byte_len" | "Str.byte_at" | "Str.byte_slice" | "Str.join_all" | "Char.code" | "Char.from_code_unchecked" => true,
+        "Bytes.len" | "Bytes.byte_at" | "Bytes.slice" | "Bytes.join_all" | "Bytes.of" | "Bytes.text_unchecked" | "Str.to_bytes" => true,
         "slice" => ty(0).is_some_and(|t| is_list(cx, t) || matches!(cx.get(t), Ty::Str)),
         n if n.ends_with(".to") => {
             let numeric = |t: TyId| matches!(cx.get(t), Ty::Int(_) | Ty::Float(_));
@@ -2178,13 +2179,17 @@ fn builtin_supported(name: &str, args: &[Value], f: &Func, cx: &TyCtx, ret: TyId
         }
         "math.sqrt" | "fs.sys_read" | "fs.sys_write" | "fs.exists" | "fs.sys_remove" | "fs.sys_create_dir" | "fs.sys_list_dir" | "env.args" | "env.sys_get" => true,
         "time.sys_monotonic" | "time.sys_wall" | "time.sys_sleep" => true,
-        "net.sys_connect" | "net.sys_connected" | "net.sys_listen" | "net.sys_accept" | "net.sys_read" | "net.sys_write" | "net.sys_close" | "net.sys_shutdown" | "net.sys_wait" | "net.sys_port" | "net.sys_resolve" | "net.sys_udp" | "net.sys_file" => true,
+        "net.sys_connect" | "net.sys_connected" | "net.sys_listen" | "net.sys_accept" | "net.sys_read" | "net.sys_write" | "net.sys_read_bytes" | "net.sys_write_bytes" | "net.sys_close" | "net.sys_shutdown" | "net.sys_wait" | "net.sys_port" | "net.sys_resolve" | "net.sys_udp" | "net.sys_file" => true,
         "task.sys_global" | "task.sys_set_global" | "task.sys_box" | "task.sys_unbox" | "task.sys_try_step" | "task.sys_rethrow" | "task.sys_poll" => true,
         "task.sys_fail" => ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Str)),
         "panic" => ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Str)),
         // Lists of scalars or strings.
         "eq" if ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Builtin(crate::types::Builtin::List, a) if cx.scalar_size(a[0]).is_some() || matches!(cx.get(a[0]), Ty::Str))) => true,
-        "eq" | "cmp" => ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Str)) && ty(1).is_some_and(|t| matches!(cx.get(t), Ty::Str)),
+        // Bytes are laid out like text.
+        "eq" | "cmp" => {
+            let both = |want: &Ty| ty(0).is_some_and(|t| cx.get(t) == want) && ty(1).is_some_and(|t| cx.get(t) == want);
+            both(&Ty::Str) || (name == "eq" && both(&Ty::Bytes))
+        }
         _ => false,
     }
 }
@@ -3418,8 +3423,9 @@ impl<'a> FnGen<'a> {
                     "net.sys_connected" => s.connected,
                     "net.sys_listen" => s.listen,
                     "net.sys_accept" => s.accept,
-                    "net.sys_read" => s.read,
-                    "net.sys_write" => s.write,
+                    // Bytes are laid out like text: the same routines.
+                    "net.sys_read" | "net.sys_read_bytes" => s.read,
+                    "net.sys_write" | "net.sys_write_bytes" => s.write,
                     "net.sys_close" => s.close,
                     "net.sys_shutdown" => s.shutdown,
                     "net.sys_wait" => s.wait,
@@ -3526,12 +3532,12 @@ impl<'a> FnGen<'a> {
                 self.load(Reg::RCX, args[1]);
                 self.a.store(Size::B64, Mem::base(Reg::RAX, 0), Reg::RCX);
             }
-            "Str.byte_len" => {
+            "Str.byte_len" | "Bytes.len" => {
                 self.load(Reg::RCX, args[0]);
                 self.a.load(Size::B64, Reg::RAX, Mem::base(Reg::RCX, 8));
                 self.store(v, Reg::RAX);
             }
-            "Str.byte_at" => {
+            "Str.byte_at" | "Bytes.byte_at" => {
                 self.load(Reg::RCX, args[0]);
                 self.load(Reg::RAX, args[1]);
                 self.a.alu_rm(Alu::Cmp, Size::B64, Reg::RAX, Mem::base(Reg::RCX, 8));
@@ -3547,7 +3553,22 @@ impl<'a> FnGen<'a> {
                 self.call_rt(h.byte_slice, &args[..3], None);
                 self.store(v, Reg::RAX);
             }
-            "Str.join_all" => {
+            "Bytes.slice" => {
+                self.call_rt(h.bytes_slice, &args[..3], None);
+                self.store(v, Reg::RAX);
+            }
+            "Bytes.of" => {
+                self.call_rt(h.bytes_of, &args[..1], None);
+                self.store(v, Reg::RAX);
+            }
+            // The same object, as the other type: one more reference.
+            "Str.to_bytes" | "Bytes.text_unchecked" => {
+                let w = self.dest(v);
+                self.load(w, args[0]);
+                self.dup_inline(w);
+                self.store(v, w);
+            }
+            "Str.join_all" | "Bytes.join_all" => {
                 // The list's elements are the pointer array `concat` takes.
                 self.load(Reg::RCX, args[0]);
                 self.a.load(Size::B64, Reg::RSI, Mem::base(Reg::RCX, 8));

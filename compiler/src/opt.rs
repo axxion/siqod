@@ -127,7 +127,8 @@ const MEMO_ENTRIES: i128 = 1 << 14;
 const MEMO_BUILTINS: &[&str] = &[
     "list", "len", "concat", "eq", "cmp", "show", "index", "slice", "panic", "List.len", "List.is_empty", "List.push", "List.insert", "List.remove",
     "List.set", "List.with_capacity", "List.sum", "Str.len", "Str.byte_len", "Str.byte_at", "Str.byte_slice", "Str.join_all", "Char.code",
-    "Char.from_code_unchecked", "Float.bits", "F32.bits", "Float.from_bits", "math.sqrt",
+    "Char.from_code_unchecked", "Float.bits", "F32.bits", "Float.from_bits", "math.sqrt", "Bytes.len", "Bytes.byte_at", "Bytes.slice", "Bytes.join_all",
+    "Bytes.of", "Bytes.text_unchecked", "Str.to_bytes",
 ];
 
 /// Whether a library operation counts as pure (`MEMO_BUILTINS`, conversions, wrapping arithmetic).

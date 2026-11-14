@@ -1941,7 +1941,7 @@ impl<'a> Checker<'a> {
             }
             Ty::Bytes => {
                 let k = self.fresh_kind(VarKind::IntLit);
-                (k, self.cx.intern(Ty::Int(IntTy::U8)))
+                (k, c.int)
             }
             Ty::Var(_) | Ty::Error => {
                 // Unknown base (e.g. a std function): arguments may be types (`decode[User]`).
@@ -2138,6 +2138,7 @@ impl<'a> Checker<'a> {
         }
         Some(match name {
             "Str" => c.str,
+            "Bytes" => self.cx.intern(Ty::Bytes),
             "Char" => c.char,
             "Bool" => c.bool,
             "Int" | "I64" => c.int,
@@ -2323,7 +2324,7 @@ impl<'a> Checker<'a> {
         match self.cx.get(t).clone() {
             Ty::Builtin(Builtin::List | Builtin::Array | Builtin::Slice | Builtin::Range | Builtin::Vec, a) => a[0],
             Ty::Str => self.cx.common.char,
-            Ty::Bytes => self.cx.intern(Ty::Int(IntTy::U8)),
+            Ty::Bytes => self.cx.common.int,
             Ty::Var(_) | Ty::Error => self.fresh(),
             Ty::Adt(..) | Ty::Param(_) if self.trait_args_of(t, "Iter").is_some() => self.trait_args_of(t, "Iter").unwrap()[0],
             _ => {

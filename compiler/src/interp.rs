@@ -848,10 +848,17 @@ impl<'p> Interp<'p> {
             "net.sys_connected" => Val::Int(crate::netio::connected(int(&a[0])?)),
             "net.sys_listen" => Val::Int(crate::netio::listen(int(&a[0])?)),
             "net.sys_accept" => Val::Int(crate::netio::accept(int(&a[0])?)),
-            "net.sys_read" | "net.sys_udp" | "net.sys_file" => {
+            "net.sys_read_bytes" | "net.sys_udp" => {
+                let (n, b) = match name {
+                    "net.sys_read_bytes" => crate::netio::read_bytes(int(&a[0])?, int(&a[1])?),
+                    _ => crate::netio::udp(int(&a[0])?, &bytes_of(&a[1])?, int(&a[2])?),
+                };
+                Val::Agg(Rc::new(vec![Val::Int(n), Val::List(Rc::new(b.into_iter().map(|x| Val::Int(x as i128)).collect()))]))
+            }
+            "net.sys_write_bytes" => Val::Int(crate::netio::write_bytes(int(&a[0])?, &bytes_of(&a[1])?, int(&a[2])?)),
+            "net.sys_read" | "net.sys_file" => {
                 let (n, s) = match name {
                     "net.sys_read" => crate::netio::read(int(&a[0])?, int(&a[1])?),
-                    "net.sys_udp" => crate::netio::udp(int(&a[0])?, text(&a[1])?, int(&a[2])?),
                     _ => match sys_status(std::fs::read_to_string(text(&a[0])?)) {
                         (Val::Int(st), t) => (st, t.unwrap_or_default()),
                         _ => unreachable!(),
@@ -859,7 +866,7 @@ impl<'p> Interp<'p> {
                 };
                 Val::Agg(Rc::new(vec![Val::Int(n), Val::Str(Rc::from(s))]))
             }
-            "net.sys_write" => Val::Int(crate::netio::write(int(&a[0])?, text(&a[1])?, int(&a[2])?)),
+            "net.sys_write" => Val::Int(crate::netio::write_bytes(int(&a[0])?, text(&a[1])?.as_bytes(), int(&a[2])?)),
             "net.sys_close" => {
                 crate::netio::close(int(&a[0])?);
                 Val::Unit
@@ -959,6 +966,33 @@ impl<'p> Interp<'p> {
                 let Val::Char(c) = a[0] else { return trap("expected a character") };
                 Val::Int(c as i128)
             }
+            // Bytes are lists of their values (0 to 255) here.
+            "Bytes.len" => Val::Int(len(&a[0])?),
+            "Bytes.byte_at" => index(&a[0], &a[1])?,
+            "Bytes.slice" => {
+                let xs = list(&a[0])?;
+                let (lo, hi) = (int(&a[1])?, int(&a[2])?);
+                if lo < 0 || lo > hi || hi > xs.len() as i128 {
+                    return trap("index out of bounds");
+                }
+                Val::List(Rc::new(xs[lo as usize..hi as usize].to_vec()))
+            }
+            "Bytes.join_all" => {
+                let mut out = vec![];
+                for p in list(&a[0])?.iter() {
+                    out.extend(list(p)?.iter().cloned());
+                }
+                Val::List(Rc::new(out))
+            }
+            "Bytes.of" => Val::List(Rc::new(list(&a[0])?.iter().map(|v| Ok(Val::Int(int(v)? & 255))).collect::<R<Vec<_>>>()?)),
+            "Str.to_bytes" => Val::List(Rc::new(text(&a[0])?.bytes().map(|b| Val::Int(b as i128)).collect())),
+            "Bytes.text_unchecked" => {
+                let bytes = list(&a[0])?.iter().map(|v| Ok(int(v)? as u8)).collect::<R<Vec<u8>>>()?;
+                match String::from_utf8(bytes) {
+                    Ok(s) => Val::Str(Rc::from(s.as_str())),
+                    Err(_) => return trap("the bytes are not UTF-8"),
+                }
+            }
             "Str.byte_len" => Val::Int(text(&a[0])?.len() as i128),
             "Str.byte_at" => {
                 let (s, i) = (text(&a[0])?, int(&a[1])?);
@@ -999,7 +1033,7 @@ impl<'p> Interp<'p> {
             Ty::Str => Val::Str(Rc::from("")),
             Ty::Unit => Val::Unit,
             Ty::Tuple(ts) => Val::Agg(Rc::new(ts.iter().map(|t| self.default_of(*t)).collect::<R<_>>()?)),
-            Ty::Builtin(Builtin::List, _) => Val::List(Rc::new(vec![])),
+            Ty::Builtin(Builtin::List, _) | Ty::Bytes => Val::List(Rc::new(vec![])),
             Ty::Adt(id, _) if *id == self.cx.opt => opt(None),
             Ty::Adt(id, args) => match &self.cx.adt(*id).kind {
                 AdtKind::Struct(fs) => {
@@ -1217,6 +1251,18 @@ fn int(v: &Val) -> R<i128> {
     match v {
         Val::Int(i) => Ok(*i),
         other => trap(format!("expected an integer, found {other:?}")),
+    }
+}
+
+/// The bytes of a `Bytes` value (a list of values here).
+fn bytes_of(v: &Val) -> R<Vec<u8>> {
+    list(v)?.iter().map(|x| Ok(int(x)? as u8)).collect()
+}
+
+fn list(v: &Val) -> R<&Rc<Vec<Val>>> {
+    match v {
+        Val::List(xs) => Ok(xs),
+        other => trap(format!("expected a list, found {other:?}")),
     }
 }
 

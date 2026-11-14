@@ -149,6 +149,8 @@ test "greet without email" {
 | `Res[T, E]` | `ok(x)` or `err(e)`. Replaces exceptions. |
 | `()`, `Never` | Unit; the type of expressions that do not return. |
 
+`Bytes` is immutable like `Str` and natively laid out the same way (`[rc | len | bytes]`), without the promise of UTF-8, so `s.to_bytes()` and a validated `b.text() -> Opt[Str]` cost one reference count. Its elements are `Int`s from 0 to 255 (`b[i]`, `for x in b`: an `Int` rather than a `U8`, as the library computes on bytes in `Int`), `b[a..b]` slices bytes, `Bytes.of(values)` takes each value modulo 256, `b.plus(c)` and `Bytes.join_all(parts)` join (no `+` yet). It has `Eq` and `Show` (the list of values), no `Ord`. Network reads and writes (`read_bytes`, `write_bytes`), Base64 (`encode_bytes`, `decode_bytes`) and `hash.sha256_bytes` take and give `Bytes`; the interpreters hold them as lists of values.
+
 There are no implicit conversions. `x.to[F64]()` converts explicitly. Integer literals adapt to any integer type and float literals to any float type, but an integer literal never becomes a float: `x * 2` with `x: Float` is an error whose fix is `2.0`.
 
 ### 3.2 Numeric safety

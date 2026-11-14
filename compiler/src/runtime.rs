@@ -1609,6 +1609,10 @@ pub struct Helpers {
     pub list_slice: Label,
     /// (rdi: List, rsi: List, rdx: 1 if the elements are strings) -> 0 or 1
     pub list_eq: Label,
+    /// (rdi: Bytes, rsi: lo, rdx: hi) -> Bytes; traps when out of bounds
+    pub bytes_slice: Label,
+    /// (rdi: List[Int]) -> Bytes of the low bytes of the values
+    pub bytes_of: Label,
 }
 
 impl Helpers {
@@ -1631,6 +1635,8 @@ impl Helpers {
             str_slice: a.new_label(),
             list_slice: a.new_label(),
             list_eq: a.new_label(),
+            bytes_slice: a.new_label(),
+            bytes_of: a.new_label(),
         }
     }
 }
@@ -1788,6 +1794,49 @@ fn emit_slices(a: &mut Asm, rt: Runtime, h: Helpers, oob: Label) {
         a.ret();
         a.bind(bad);
         fail(a);
+    }
+
+    // bytes_slice: 0 <= lo <= hi <= len (unsigned comparisons catch negative bounds).
+    a.align(16, 0xCC);
+    a.bind(h.bytes_slice);
+    {
+        let bad = a.new_label();
+        a.alu_rr(Alu::Cmp, Size::B64, Reg::RSI, Reg::RDX);
+        a.jcc(Cond::A, bad);
+        a.alu_rm(Alu::Cmp, Size::B64, Reg::RDX, Mem::base(Reg::RDI, 8));
+        a.jcc(Cond::A, bad);
+        a.alu_rr(Alu::Sub, Size::B64, Reg::RDX, Reg::RSI);
+        a.lea(Reg::RSI, Mem::indexed(Reg::RDI, Reg::RSI, 1, 16));
+        new_str_from(a, rt);
+        a.ret();
+        a.bind(bad);
+        fail(a);
+    }
+
+    // bytes_of: a new object of the list's length, each byte the low 8 bits of an element.
+    a.align(16, 0xCC);
+    a.bind(h.bytes_of);
+    {
+        let (top, done) = (a.new_label(), a.new_label());
+        a.push(Reg::RBX);
+        a.mov_rr(Size::B64, Reg::RBX, Reg::RDI);
+        a.load(Size::B64, Reg::RDI, Mem::base(Reg::RBX, 8));
+        a.alu_ri(Alu::Add, Size::B64, Reg::RDI, 16);
+        a.call(rt.alloc);
+        a.store_imm(Size::B64, Mem::base(Reg::RAX, 0), 1);
+        a.load(Size::B64, Reg::RCX, Mem::base(Reg::RBX, 8));
+        a.store(Size::B64, Mem::base(Reg::RAX, 8), Reg::RCX);
+        a.mov_ri(Reg::RDX, 0);
+        a.bind(top);
+        a.alu_rr(Alu::Cmp, Size::B64, Reg::RDX, Reg::RCX);
+        a.jcc(Cond::Ae, done);
+        a.load(Size::B64, Reg::R8, Mem::indexed(Reg::RBX, Reg::RDX, 8, 24));
+        a.store(Size::B8, Mem::indexed(Reg::RAX, Reg::RDX, 1, 16), Reg::R8);
+        a.alu_ri(Alu::Add, Size::B64, Reg::RDX, 1);
+        a.jmp(top);
+        a.bind(done);
+        a.pop(Reg::RBX);
+        a.ret();
     }
 
     // str_slice: walk code points to the byte offsets of lo and hi.
