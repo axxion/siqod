@@ -358,7 +358,7 @@ pub fn emit_windows(a: &mut Asm, main: Label, rt: Runtime, strings: &mut Strings
     a.mov_ri(Reg::RCX, 1);
     a.lea(Reg::RDX, Mem::Label(filter));
     a.call_m(Mem::Sym(set_filter));
-    a.call(main);
+    a.call_fn(main);
     if opts.check_leaks {
         let ok = a.new_label();
         a.load(Size::B64, Reg::RAX, Mem::data(data::LIVE));
@@ -689,7 +689,7 @@ pub fn emit_linux(a: &mut Asm, main: Label, rt: Runtime, strings: &mut Strings, 
         a.syscall();
     }
     a.alu_ri(Alu::Add, Size::B64, Reg::RSP, 64);
-    a.call(main);
+    a.call_fn(main);
     if opts.check_leaks {
         let ok = a.new_label();
         a.load(Size::B64, Reg::RAX, Mem::data(data::LIVE));
@@ -927,7 +927,7 @@ pub fn emit_freestanding(a: &mut Asm, main: Label, rt: Runtime, strings: &mut St
     }
     a.store(Size::B64, Mem::data(data::START), Reg::RSP);
     a.alu_ri(Alu::Sub, Size::B64, Reg::RSP, 8);
-    a.call(main);
+    a.call_fn(main);
     if opts.check_leaks {
         let ok = a.new_label();
         a.load(Size::B64, Reg::RAX, Mem::data(data::LIVE));
@@ -1165,7 +1165,7 @@ pub fn emit_macos(a: &mut Asm, main: Label, rt: Runtime, strings: &mut Strings, 
         a.call_m(mac("sigaction"));
     }
     a.alu_ri(Alu::Add, Size::B64, Reg::RSP, 48);
-    a.call(main);
+    a.call_fn(main);
     if opts.check_leaks {
         let ok = a.new_label();
         a.load(Size::B64, Reg::RAX, Mem::data(data::LIVE));

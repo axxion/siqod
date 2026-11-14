@@ -192,6 +192,27 @@ The Rust column of `scaled/fib.rs` is 0.21 s, so the plain `fib` row no longer s
 | sort | 0.058 | 0.051 | 0.065 | 0.9x | 0.8x |
 
 `fib` is cached by `memo` and not listed. `set` and `scan` run for a few milliseconds of Rust time, so their ratios move by a factor of two between runs; Rust vectorises `scan` (P.12b). Instruction and cycle counts (`/usr/bin/time -l`) show where the time went: `fibcalls` took 2 700 M cycles for 7 298 M instructions (a serial chain of x28 updates, about eight per call) and takes 1 280 M for 6 635 M; `push` touched 433 MB of pages (26 440 reclaims, the copies of every doubling) and touches 167 MB, as Rust does; `loops` went from 31 to 21 instructions per iteration (Rust 8). What remains is in the code generator rather than in the translation: `mapbuild` keeps values in frame slots because only the five x86-64 callee-saved registers exist for it, `push` and `set` keep a list's length in memory, and a loop's test sits at its top.
+### 2.7b (second part): registers, constants, bounded arithmetic and one-instruction calls on the M1
+
+`bench/perf/scaled` on the M1, the macOS executables of the compiler before the second part ("old") and after it ("new", which also has the R.4c-R.4i commits of the same day) alternated with Rust `-O` in one run, medians of 7 with the start of an empty program subtracted. The machine was shared (load average above 20), so the times move by 10-20%; the instructions retired (`/usr/bin/time -l`, the least of the runs, millions) do not.
+
+| workload | old | new | Rust -O | old / Rust | new / Rust | instructions old | new | Rust |
+|---|---|---|---|---|---|---|---|---|
+| alloc | 0.712 | 0.709 | 1.091 | 0.65x | 0.65x | 4 812 | 2 612 | 2 415 |
+| counts | 0.195 | 0.190 | 0.434 | 0.45x | 0.44x | 3 054 | 2 933 | 5 505 |
+| counts_hash | 0.195 | 0.189 | 0.212 | 0.92x | 0.89x | 3 053 | 2 933 | 3 865 |
+| fibcalls | 0.403 | 0.394 | 0.312 | 1.29x | 1.26x | 6 635 | 5 641 | 3 058 |
+| index | 0.049 | 0.037 | 0.101 | 0.48x | 0.37x | 1 211 | 711 | 914 |
+| loops | 0.183 | 0.133 | 0.109 | 1.67x | 1.22x | 3 372 | 1 612 | 1 294 |
+| mapbuild | 0.177 | 0.136 | 0.068 | 2.58x | 1.99x | 1 045 | 964 | 389 |
+| mapget | 0.144 | 0.125 | 0.425 | 0.34x | 0.29x | 1 539 | 1 368 | 2 323 |
+| mapget_hash | 0.154 | 0.137 | 0.107 | 1.44x | 1.28x | 1 539 | 1 368 | 808 |
+| push | 0.054 | 0.034 | 0.037 | 1.48x | 0.93x | 489 | 369 | 261 |
+| scan | 0.065 | 0.032 | 0.005 | 13x | 6.6x | 814 | 714 | 117 |
+| set | 0.021 | 0.013 | 0.010 | 2.2x | 1.4x | 551 | 311 | 274 |
+| sort | 0.062 | 0.052 | 0.078 | 0.79x | 0.66x | 1 004 | 894 | 667 |
+
+Per iteration, `loops` went from 21 instructions to 10 (Rust 8): no `mov`/`movk` of the magic number and of 7, no overflow test of `j + 1`, and no `smulh` beside the `mul` of the bounded `i * j`; `set` from 27 to 16 (the `% 1000` constants in registers, no test of `i + 1`, no moves of the list at the back edge); `push` from 24 to 18; a call of `fibcalls` is a `bl`, the return address stored by the first `stp` of the callee. More registers alone changed nothing measurable (`mapbuild` 0.142 s -> 0.138 s): its loops were not spilling where it counts. What is left in `mapbuild` is in the code it is given rather than in the translation: a `put` takes about 790 instructions and a `get` about 160 (Rust about 200 per operation with SipHash), spent on reference counts of every field read of `self`, the copy-out tuple a `mut self` method allocates per call, bounds and uniqueness checks per table access, and three lists per entry (2.7b1).
 ### 4.1: tasks as state machines
 
 `bench/tasks/ring.sq` on Windows (x86-64): `pingpong R` bounces a number between two tasks over two channels (two switches per round trip); `ring N R` starts N tasks in a chain of channels, each passing a number on, and sends R numbers through it (N x R hops; a hop is a receive, a send and a switch). Before: tasks on fibers (`tasks.rs`, 1 MiB stacks, at most 1024 tasks, wakes scanning every task); after: frames and the Siqod scheduler of `std.task`. Memory is the process's peak working set and peak commit (from `GetProcessMemoryInfo`) with every task waiting in `recv`.

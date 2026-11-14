@@ -820,6 +820,33 @@ impl Asm {
         self.imm32(0);
     }
 
+    /// A call of a Siqod function, which saves the return address itself (`fn_entry`): AArch64 needs
+    /// only the `bl`.
+    pub fn call_fn(&mut self, l: Label) {
+        if self.arm {
+            self.arm_sync();
+            return self.arm_fixup(l, FIX_B26, a64::branch(true, 0));
+        }
+        self.call(l)
+    }
+
+    /// The first instruction of a Siqod function (`call_fn`): AArch64 pushes the return address, as
+    /// the x86-64 `call` did, where it pairs with the pushes of the prologue.
+    pub fn fn_entry(&mut self) {
+        if self.arm {
+            self.arm_push(a64::LR);
+        }
+    }
+
+    /// Jump to a Siqod function from code that was itself called (a closure's trampoline): AArch64
+    /// takes the return address back into x30 first.
+    pub fn jmp_fn(&mut self, l: Label) {
+        if self.arm {
+            self.arm_pop(a64::LR);
+        }
+        self.jmp(l)
+    }
+
     pub fn call_sym(&mut self, sym: u32) {
         if self.arm {
             return self.arm_fail(format!("call_sym({sym}) has no AArch64 form"));

@@ -860,15 +860,15 @@ TBranch(_,b,ba,e,ea)=>[(b,ba),(e,ea)]
 _=>[]
 }
 }
-// Arithmetic that cannot overflow, so it needs no test:
-// - `x + 1` (`x - 1`) computed only where a branch on `x < n` (`x > n`) took its true edge, so `x` is
-//   below the type's maximum (above its minimum);
-// - a 64-bit signed `a * b` of operands that are constants from zero up or counters bounded that way:
-//   block parameters that only ever receive constants from zero up or themselves plus such constants,
-//   computed only where a branch on `a < N` with a constant `N` took its true edge, when the product of
-//   the bounds fits.
-// The true target must have that branch as its only entry; the blocks it dominates are those the entry
-// cannot reach without it.
+// Arithmetic that cannot overflow, so it needs no test. Where a branch on a comparison took one of its
+// edges, `a < b` or `a <= b` holds (`x < y` false is `y <= x`), so:
+// - `a + k` cannot overflow when `a < b` and `k` is 1, or when `b` is a constant at most the type's
+//   maximum minus `k` (plus one if strict), and `b - k` likewise;
+// - a 64-bit signed `a * b` of operands that are constants from zero up or counters bounded that way
+//   (block parameters that only ever receive constants from zero up or themselves plus such constants,
+//   below a constant there) cannot overflow when the product of the bounds fits.
+// The target of the edge must have the branch as its only entry; the blocks it dominates are those the
+// entry cannot reach without it.
 fn no_overflow(f:sir.Func,order:List[Int],has_imm:List[Bool],imm:List[Int])->List[Bool]{
 let nv=f.values.len()
 let nb=f.blocks.len()
@@ -878,8 +878,8 @@ for _v in 0..nv{
 out.push(false)
 block_of.push(-1)
 }
-// (x, x + 1 or x - 1, whether it is the addition)
-var steps:List[(Int,Int,Bool)]=[]
+// (x, x + k or x - k, k, whether it is the addition)
+var steps:List[(Int,Int,Int,Bool)]=[]
 // (a * b, a, b, the bounds of a and b found so far)
 var muls:List[(Int,Int,Int,Int,Int)]=[]
 for b in order{
@@ -893,15 +893,15 @@ let kx=has_imm[x]
 let ky=has_imm[y]
 match op{
 Add=>{
-if ky and imm[y]==1 and not kx{
-steps.push((x,v,true))
-}else if kx and imm[x]==1 and not ky{
-steps.push((y,v,true))
+if not kx and ky and imm[y]>=1{
+steps.push((x,v,imm[y],true))
+}else if not ky and kx and imm[x]>=1{
+steps.push((y,v,imm[x],true))
 }
 }
 Sub=>{
-if ky and imm[y]==1 and not kx{
-steps.push((x,v,false))
+if not kx and ky and imm[y]>=1{
+steps.push((x,v,imm[y],false))
 }
 }
 Mul=>{
@@ -934,7 +934,7 @@ entries.set(s,entries[s]+1)
 }
 }
 // Block parameters that are never negative: every edge passes a constant from zero up or the parameter
-// plus one.
+// plus such a constant.
 var counter:List[Bool]=[]
 for _v in 0..nv{
 counter.push(false)
@@ -975,40 +975,56 @@ match f.blocks[b].term.unwrap_or(sir.Term.TUnreachable){
 TBranch(c,t,_,e,_)=>{
 match f.values[c].def{
 DInst(IBin(op,x,y))=>{
-// Where the true edge was taken, `lo` is below `hi`.
-var lo=-1
-var hi=-1
+match class_of(f.ty(x)){
+some(ClsInt(it))=>{
+if t!=e{
+// The type's bounds, the maximum at most that of `Int`.
+let tmin=int_lo(it)
+let tmax=int_hi(it)
+let signed=int_signed(it)
+// Per edge: (target, a, b, strict) for `a < b` or `a <= b`.
+var facts:List[(Int,Int,Int,Bool)]=[]
 match op{
-Lt=>{
-lo=x
-hi=y
-}
-Gt=>{
-lo=y
-hi=x
-}
+Lt=>facts=[(t,x,y,true),(e,y,x,false)]
+Gt=>facts=[(t,y,x,true),(e,x,y,false)]
+Le=>facts=[(t,x,y,false),(e,y,x,true)]
+Ge=>facts=[(t,y,x,false),(e,x,y,true)]
 _=>{}
 }
-if lo>=0 and t!=e and entries[t]==1 and int_class(f.ty(x)){
+for fact in facts{
+let target=fact.0
+let a=fact.1
+let bv=fact.2
+let strict=fact.3
+if entries[target]!=1{
+continue
+}
+let sbit=if strict{1}else{0}
+// Constants of the comparison, as values of its type.
+let ka=has_imm[a]and(signed or imm[a]>=0)
+let kb=has_imm[bv]and(signed or imm[bv]>=0)
+// `a` is from 0 to `limit` there, or `limit` is -1.
 var limit=-1
-if has_imm[hi]and imm[hi]>0 and counter[lo]{
-limit=imm[hi]
+if kb and imm[bv]>=sbit and counter[a]{
+limit=imm[bv]-sbit
 }
 var wanted=false
 for st in steps{
-if(st.2 and st.0==lo)or(not st.2 and st.0==hi){
+if safe_step(st,a,bv,strict,ka,kb,imm,tmin,tmax){
 wanted=true
 }
 }
-if limit>0{
+if limit>=0{
 for m in muls{
-if m.1==lo or m.2==lo{
+if m.1==a or m.2==a{
 wanted=true
 }
 }
 }
-if wanted{
-// The blocks the entry reaches without passing the true target.
+if not wanted{
+continue
+}
+// The blocks the entry reaches without passing the target.
 var seen:List[Bool]=[]
 for _b in 0..nb{
 seen.push(false)
@@ -1016,37 +1032,39 @@ seen.push(false)
 var stack=[0]
 seen.set(0,true)
 while not stack.is_empty(){
-let k=stack.pop().unwrap_or(0)
-for s in sir.term_successors(f.blocks[k].term.unwrap_or(sir.Term.TUnreachable)){
-if s!=t and not seen[s]{
-seen.set(s,true)
-stack.push(s)
+let blk=stack.pop().unwrap_or(0)
+for sc in sir.term_successors(f.blocks[blk].term.unwrap_or(sir.Term.TUnreachable)){
+if sc!=target and not seen[sc]{
+seen.set(sc,true)
+stack.push(sc)
 }
 }
 }
 for st in steps{
-if((st.2 and st.0==lo)or(not st.2 and st.0==hi))and not seen[block_of[st.1]]{
+if safe_step(st,a,bv,strict,ka,kb,imm,tmin,tmax)and not seen[block_of[st.1]]{
 out.set(st.1,true)
 }
 }
-if limit>0{
+if limit>=0{
 for j in 0..muls.len(){
 let m=muls[j]
 if not seen[block_of[m.0]]{
-// `lo` is from 0 to limit - 1 here.
 var ba=m.3
 var bb=m.4
-if m.1==lo and(ba<0 or limit-1<ba){
-ba=limit-1
+if m.1==a and(ba<0 or limit<ba){
+ba=limit
 }
-if m.2==lo and(bb<0 or limit-1<bb){
-bb=limit-1
+if m.2==a and(bb<0 or limit<bb){
+bb=limit
 }
 muls.set(j,(m.0,m.1,m.2,ba,bb))
 }
 }
 }
 }
+}
+}
+_=>{}
 }
 }
 _=>{}
@@ -1062,6 +1080,17 @@ out.set(m.0,true)
 }
 }
 out
+}
+// Whether `a < b` (`strict`) or `a <= b` makes the step `st` of `no_overflow` safe (`ka`, `kb`: whether
+// `a`, `b` are constants of the comparison's type, which spans `min` to `max`).
+fn safe_step(st:(Int,Int,Int,Bool),a:Int,b:Int,strict:Bool,ka:Bool,kb:Bool,imm:List[Int],lo:Int,hi:Int)->Bool{
+let k=st.2
+let s=if strict{1}else{0}
+if st.3{
+st.0==a and((strict and k==1)or(kb and imm[b]<=hi-k+s))
+}else{
+st.0==b and((strict and k==1)or(ka and imm[a]>=lo+k-s))
+}
 }
 // AArch64: the constants that the loops of `order` use where an instruction cannot take them as an
 // immediate, or where building them takes more than one instruction (`divide_const` needs the magic
@@ -1781,6 +1810,7 @@ fn prologue(mut self,slots:Int,simple:Bool){
 // The canonical frame address is rsp + 8 at the entry, then rbp + 16 (or rsp plus the pushes).
 var steps:List[(Int,dwarf.Step)]=[]
 var cfa=8
+self.a.fn_entry()
 if not self.frameless{
 self.a.push(RBP)
 steps.push((self.a.pos(),dwarf.Step.SCfa(RSP,16)))
@@ -2482,7 +2512,7 @@ none=>stack.push(args[i])
 // Stack arguments first: loading them may use scratch registers.
 let frame=self.push_stack_args(0,stack)
 self.parallel_move(moves)
-self.a.call(self.labels[fid])
+self.a.call_fn(self.labels[fid])
 self.site(frame)
 if frame>0{
 self.a.alu_ri(x64.ALU_ADD,x64.Size.B64,RSP,frame)
@@ -3112,7 +3142,7 @@ LocXmm(x)=>self.a.movsd_load(x,m)
 LocStack(_)=>{}
 }
 }
-self.a.jmp(self.labels[fid])
+self.a.jmp_fn(self.labels[fid])
 // Capture drop: entered with the closure's count already at zero.
 self.a.align(16,204)
 self.a.bind(capdrop)

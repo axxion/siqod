@@ -786,21 +786,21 @@ fn const_divisor(c: Option<i64>, signed: bool, wide: bool) -> Option<i64> {
     })
 }
 
-/// Arithmetic that cannot overflow, so it needs no test:
-/// - `x + 1` (`x - 1`) computed only where a branch on `x < n` (`x > n`) took its true edge, so `x` is
-///   below the type's maximum (above its minimum);
-/// - a 64-bit signed `a * b` of operands that are constants from zero up or counters bounded that way:
-///   block parameters that only ever receive constants from zero up or themselves plus such constants,
-///   computed only where a branch on `a < N` with a constant `N` took its true edge, when the product of
-///   the bounds fits.
+/// Arithmetic that cannot overflow, so it needs no test. Where a branch on a comparison took one of its
+/// edges, `a < b` or `a <= b` holds (`x < y` false is `y <= x`), so:
+/// - `a + k` cannot overflow when `a < b` and `k` is 1, or when `b` is a constant at most the type's
+///   maximum minus `k` (plus one if strict), and `b - k` likewise;
+/// - a 64-bit signed `a * b` of operands that are constants from zero up or counters bounded that way
+///   (block parameters that only ever receive constants from zero up or themselves plus such constants,
+///   below a constant there) cannot overflow when the product of the bounds fits.
 ///
-/// The true target must have that branch as its only entry; the blocks it dominates are those the
+/// The target of the edge must have the branch as its only entry; the blocks it dominates are those the
 /// entry cannot reach without it.
 fn no_overflow(f: &Func, cx: &TyCtx, order: &[BlockId], imm: &[Option<i64>]) -> Vec<bool> {
     let nv = f.values.len();
     let mut out = vec![false; nv];
-    // (x, x + 1 or x - 1, whether it is the addition)
-    let mut steps: Vec<(Value, Value, bool)> = vec![];
+    // (x, x + k or x - k, k, whether it is the addition)
+    let mut steps: Vec<(Value, Value, i64, bool)> = vec![];
     // (a * b, a, b, the bounds of a and b found so far)
     let mut muls: Vec<(Value, Value, Value, i64, i64)> = vec![];
     let mut block_of = vec![usize::MAX; nv];
@@ -810,10 +810,11 @@ fn no_overflow(f: &Func, cx: &TyCtx, order: &[BlockId], imm: &[Option<i64>]) -> 
             let ValueDef::Inst(Inst::Bin(op, x, y)) = &f.values[v.0 as usize].def else { continue };
             let Some(Class::Int(t)) = class_of(cx, f.ty(v)) else { continue };
             let (kx, ky) = (imm[x.0 as usize], imm[y.0 as usize]);
+            let step = |k: Option<i64>| k.filter(|&c| c >= 1);
             match op {
-                BinOp::Add if ky == Some(1) && kx.is_none() => steps.push((*x, v, true)),
-                BinOp::Add if kx == Some(1) && ky.is_none() => steps.push((*y, v, true)),
-                BinOp::Sub if ky == Some(1) && kx.is_none() => steps.push((*x, v, false)),
+                BinOp::Add if kx.is_none() && step(ky).is_some() => steps.push((*x, v, ky.unwrap(), true)),
+                BinOp::Add if ky.is_none() && step(kx).is_some() => steps.push((*y, v, kx.unwrap(), true)),
+                BinOp::Sub if kx.is_none() && step(ky).is_some() => steps.push((*x, v, ky.unwrap(), false)),
                 BinOp::Mul if t == IntTy::I64 && (kx.is_none() || ky.is_none()) => {
                     let bound = |k: Option<i64>| k.filter(|&c| c >= 0).unwrap_or(-1);
                     muls.push((v, *x, *y, bound(kx), bound(ky)));
@@ -832,7 +833,7 @@ fn no_overflow(f: &Func, cx: &TyCtx, order: &[BlockId], imm: &[Option<i64>]) -> 
         }
     }
     // Block parameters that are never negative: every edge passes a constant from zero up or the
-    // parameter plus one.
+    // parameter plus such a constant.
     let mut counter = vec![false; nv];
     if !muls.is_empty() {
         for &b in order {
@@ -849,12 +850,13 @@ fn no_overflow(f: &Func, cx: &TyCtx, order: &[BlockId], imm: &[Option<i64>]) -> 
             };
             for (t, args) in edges {
                 for (p, a) in f.block(t).params.iter().zip(args) {
-                    let ok = a == p || match imm[a.0 as usize] {
-                        Some(c) => c >= 0,
-                        None => matches!(&f.values[a.0 as usize].def, ValueDef::Inst(Inst::Bin(BinOp::Add, x, y))
-                            if (x == p && imm[y.0 as usize].is_some_and(|c| c >= 0)) || (y == p && imm[x.0 as usize].is_some_and(|c| c >= 0))),
-                    };
-                    if !ok {
+                    let good = a == p
+                        || match imm[a.0 as usize] {
+                            Some(c) => c >= 0,
+                            None => matches!(&f.values[a.0 as usize].def, ValueDef::Inst(Inst::Bin(BinOp::Add, x, y))
+                                if (x == p && imm[y.0 as usize].is_some_and(|c| c >= 0)) || (y == p && imm[x.0 as usize].is_some_and(|c| c >= 0))),
+                        };
+                    if !good {
                         counter[p.0 as usize] = false;
                     }
                 }
@@ -864,47 +866,68 @@ fn no_overflow(f: &Func, cx: &TyCtx, order: &[BlockId], imm: &[Option<i64>]) -> 
     for &b in order {
         let Some(Term::Branch(c, t, _, e, _)) = &f.block(b).term else { continue };
         let ValueDef::Inst(Inst::Bin(op, x, y)) = &f.values[c.0 as usize].def else { continue };
-        if t == e || entries[t.0 as usize] != 1 || !matches!(class_of(cx, f.ty(*x)), Some(Class::Int(_))) {
+        let Some(Class::Int(it)) = class_of(cx, f.ty(*x)) else { continue };
+        if t == e {
             continue;
         }
-        // Where the true edge was taken, `lo` is below `hi`.
-        let (lo, hi) = match op {
-            BinOp::Lt => (*x, *y),
-            BinOp::Gt => (*y, *x),
+        // The type's bounds, the maximum at most that of `Int`.
+        let (lo, hi) = int_range(it);
+        let (min, max) = (lo as i64, hi.min(i64::MAX as i128) as i64);
+        // Constants of the comparison, as values of its type.
+        let known = |v: Value| imm[v.0 as usize].filter(|&c| it.signed() || c >= 0);
+        // Per edge: (a, b, strict) for `a < b` or `a <= b`.
+        let facts = match op {
+            BinOp::Lt => [(*t, *x, *y, true), (*e, *y, *x, false)],
+            BinOp::Gt => [(*t, *y, *x, true), (*e, *x, *y, false)],
+            BinOp::Le => [(*t, *x, *y, false), (*e, *y, *x, true)],
+            BinOp::Ge => [(*t, *y, *x, false), (*e, *x, *y, true)],
             _ => continue,
         };
-        let bounded = |u: Value, add: bool| if add { u == lo } else { u == hi };
-        let limit = imm[hi.0 as usize].filter(|&n| n > 0 && counter[lo.0 as usize]);
-        if !steps.iter().any(|&(u, _, add)| bounded(u, add)) && !(limit.is_some() && muls.iter().any(|m| m.1 == lo || m.2 == lo)) {
-            continue;
-        }
-        // The blocks the entry reaches without passing the true target.
-        let mut seen = vec![false; f.blocks.len()];
-        let mut stack = vec![f.entry().0 as usize];
-        seen[f.entry().0 as usize] = true;
-        while let Some(k) = stack.pop() {
-            for s in f.blocks[k].term.as_ref().unwrap().successors() {
-                let s = s.0 as usize;
-                if s != t.0 as usize && !seen[s] {
-                    seen[s] = true;
-                    stack.push(s);
+        for (target, a, bv, strict) in facts {
+            if entries[target.0 as usize] != 1 {
+                continue;
+            }
+            let s = i64::from(strict);
+            // Whether the fact makes a step safe.
+            let safe = |u: Value, k: i64, add: bool| {
+                if add {
+                    u == a && ((strict && k == 1) || known(bv).is_some_and(|c| c <= max - k + s))
+                } else {
+                    u == bv && ((strict && k == 1) || known(a).is_some_and(|c| c >= min + k - s))
+                }
+            };
+            // `a` is from 0 to `limit` there.
+            let limit = known(bv).filter(|&c| c >= s && counter[a.0 as usize]).map(|c| c - s);
+            if !steps.iter().any(|&(u, _, k, add)| safe(u, k, add)) && !(limit.is_some() && muls.iter().any(|m| m.1 == a || m.2 == a)) {
+                continue;
+            }
+            // The blocks the entry reaches without passing the target.
+            let mut seen = vec![false; f.blocks.len()];
+            let mut stack = vec![f.entry().0 as usize];
+            seen[f.entry().0 as usize] = true;
+            while let Some(k) = stack.pop() {
+                for s in f.blocks[k].term.as_ref().unwrap().successors() {
+                    let s = s.0 as usize;
+                    if s != target.0 as usize && !seen[s] {
+                        seen[s] = true;
+                        stack.push(s);
+                    }
                 }
             }
-        }
-        for &(u, v, add) in &steps {
-            if bounded(u, add) && !seen[block_of[v.0 as usize]] {
-                out[v.0 as usize] = true;
+            for &(u, v, k, add) in &steps {
+                if safe(u, k, add) && !seen[block_of[v.0 as usize]] {
+                    out[v.0 as usize] = true;
+                }
             }
-        }
-        if let Some(n) = limit {
-            for m in muls.iter_mut() {
-                if !seen[block_of[m.0.0 as usize]] {
-                    // `lo` is from 0 to n - 1 here.
-                    if m.1 == lo && (m.3 < 0 || n - 1 < m.3) {
-                        m.3 = n - 1;
-                    }
-                    if m.2 == lo && (m.4 < 0 || n - 1 < m.4) {
-                        m.4 = n - 1;
+            if let Some(n) = limit {
+                for m in muls.iter_mut() {
+                    if !seen[block_of[m.0.0 as usize]] {
+                        if m.1 == a && (m.3 < 0 || n < m.3) {
+                            m.3 = n;
+                        }
+                        if m.2 == a && (m.4 < 0 || n < m.4) {
+                            m.4 = n;
+                        }
                     }
                 }
             }
@@ -1284,6 +1307,7 @@ impl<'a> FnGen<'a> {
         // The canonical frame address is rsp + 8 at the entry, then rbp + 16 (or rsp plus the pushes).
         let mut steps = vec![];
         let mut cfa = 8;
+        self.a.fn_entry();
         if !self.frameless {
             self.a.push(Reg::RBP);
             steps.push((self.a.pos() as u32, Step::Cfa(Reg::RSP, 16)));
@@ -1888,7 +1912,7 @@ impl<'a> FnGen<'a> {
                 // Stack arguments first: loading them may use scratch registers.
                 let frame = self.push_stack_args(0, &stack);
                 self.parallel_move(moves);
-                self.a.call(self.funcs[&fid]);
+                self.a.call_fn(self.funcs[&fid]);
                 self.site(frame);
                 if frame > 0 {
                     self.a.alu_ri(Alu::Add, Size::B64, Reg::RSP, frame);
@@ -2823,7 +2847,7 @@ impl HeapCtx {
                 Loc::Stack(_) => unreachable!(),
             }
         }
-        a.jmp(funcs[&fid]);
+        a.jmp_fn(funcs[&fid]);
         // Capture drop: entered with the closure's count already at zero.
         a.align(16, 0xCC);
         a.bind(capdrop);
