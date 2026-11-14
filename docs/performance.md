@@ -325,6 +325,19 @@ The first megabyte of `compiler/src`, best of five runs, against Python's zlib (
 
 Inflate pays most for writing the output one `push` at a time (a bounds and uniqueness check each) and for copying a match byte by byte.
 
+### V.3: integer sums and text searches with SIMD
+
+`bench/perf/scaled` (`scaled.py`, medians of 9 with the start of an empty program subtracted), the compiler before V.3 against the one after it and Rust `-O` in the same runs. `scan` sums a list of 1 000 `Int`s 100 000 times with `for i in 0..xs.len() { t += xs[i] }` (now `List.sum_from`); `find` (new) splits a 670 KB text on a rare word 300 times (`Str.split`, so `find_byte`).
+
+| workload | before | after | Rust -O | before / Rust | after / Rust |
+|---|---|---|---|---|---|
+| scan, Windows | 0.101 s | 0.009-0.017 s | 0.008-0.011 s | 5.5x | 1.2-1.5x |
+| scan, Linux (WSL 2) | | 0.022-0.029 s | 0.021-0.025 s | | 1.1-1.2x |
+| find, Windows | 0.346 s | 0.104-0.162 s | 0.017-0.031 s | 15.7x | 5-7x |
+| find, Linux (WSL 2) | | 0.31-0.34 s | 0.043-0.051 s | | 7x |
+
+On x86-64 the sum runs four `paddq` and four `por` per eight elements after the first element moves the address to a multiple of 16 (without that step every fourth load crossed a cache line and `scan` was 1.6x Rust); Rust's loop has no `por` because its sum may wrap. On AArch64 the lanes are added with `uqadd`, which costs nothing beyond the add. The search is held back by the code around the comparisons (V.1a: every vector operation through xmm0/xmm1) and by checking each place of the first byte one byte at a time; Rust's `split` uses `memchr` and the two-way algorithm.
+
 ### R.4s: cryptography and TLS 1.3
 
 Primitives of `std.crypto`, one run each (1 MB of data; a single operation for the keys), against OpenSSL 3.0.13 (`openssl speed`, Linux, with AES-NI and AVX2):
