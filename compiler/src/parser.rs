@@ -252,7 +252,7 @@ impl<'a> Parser<'a> {
             } else {
                 let at = Span::new(lo.lo, lo.lo);
                 let body = Block { stmts: script, span: lo.to(hi) };
-                let main = FnDecl { name: Ident { name: "main".into(), span: at }, generics: vec![], params: vec![], ret: None, effects: vec![], requires: vec![], ensures: vec![], body: Some(body), sig_end: lo.lo };
+                let main = FnDecl { name: Ident { name: "main".into(), span: at }, generics: vec![], params: vec![], variadic: false, ret: None, effects: vec![], requires: vec![], ensures: vec![], body: Some(body), sig_end: lo.lo };
                 items.push(Item { doc: None, attrs: vec![], vis: Vis::Private, kind: ItemKind::Fn(main), span: lo.to(hi), origin: None });
             }
         }
@@ -395,9 +395,19 @@ impl<'a> Parser<'a> {
     }
 
     fn params(&mut self) -> PResult<Vec<Param>> {
+        Ok(self.params_variadic()?.0)
+    }
+
+    /// Parameters, and whether they end with `...` (checked by the resolver: only C functions may).
+    fn params_variadic(&mut self) -> PResult<(Vec<Param>, bool)> {
         self.expect(&Tok::LParen)?;
         let mut ps = vec![];
+        let mut variadic = false;
         while !self.at(&Tok::RParen) {
+            if self.eat(&Tok::Ellipsis) {
+                variadic = true;
+                break;
+            }
             let lo = self.span();
             let mode = self.param_mode();
             if self.at(&Tok::SelfValue) {
@@ -414,7 +424,7 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(&Tok::RParen)?;
-        Ok(ps)
+        Ok((ps, variadic))
     }
 
     fn effects(&mut self) -> PResult<Vec<Ident>> {
@@ -436,7 +446,7 @@ impl<'a> Parser<'a> {
         self.bump();
         let name = self.ident()?;
         let generics = self.generics()?;
-        let params = self.params()?;
+        let (params, variadic) = self.params_variadic()?;
         let ret = if self.eat(&Tok::Arrow) { Some(self.ty()?) } else { None };
         let effects = self.effects()?;
         let sig_end = self.prev_span().hi;
@@ -475,7 +485,7 @@ impl<'a> Parser<'a> {
             }
             None
         };
-        Ok(FnDecl { name, generics, params, ret, effects, requires, ensures, body, sig_end })
+        Ok(FnDecl { name, generics, params, variadic, ret, effects, requires, ensures, body, sig_end })
     }
 
     fn field(&mut self) -> PResult<Field> {

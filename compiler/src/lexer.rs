@@ -428,6 +428,7 @@ impl<'a> Lexer<'a> {
             (b']', _) => return self.close(Open::Bracket, Tok::RBracket, lo),
             (b'}', _) => return self.close(Open::Brace, Tok::RBrace, lo),
             (b'.', b'.') if self.peek_at(2) == b'=' => (Tok::DotDotEq, 3),
+            (b'.', b'.') if self.peek_at(2) == b'.' => (Tok::Ellipsis, 3),
             (b'.', b'.') => (Tok::DotDot, 2),
             (b'.', _) => (Tok::Dot, 1),
             (b',', _) => (Tok::Comma, 1),

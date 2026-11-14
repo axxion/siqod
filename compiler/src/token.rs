@@ -75,6 +75,8 @@ pub enum Tok {
     Dot,
     DotDot,
     DotDotEq,
+    /// `...`: the variadic tail of a foreign function's parameters.
+    Ellipsis,
     Colon,
     Arrow,
     FatArrow,
@@ -229,6 +231,7 @@ impl Tok {
             Tok::Dot => ".",
             Tok::DotDot => "..",
             Tok::DotDotEq => "..=",
+            Tok::Ellipsis => "...",
             Tok::Colon => ":",
             Tok::Arrow => "->",
             Tok::FatArrow => "=>",

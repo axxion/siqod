@@ -2680,17 +2680,24 @@ impl<'a> FnGen<'a> {
             }
         };
         let slot = Mem::Sym(import_base(self.heap.target) + index as u32);
+        // The arguments of a variadic function after its parameters (`...`).
+        let fixed = match self.cx.fns.get(name) {
+            Some(s) if s.variadic => s.params.len(),
+            _ => args.len(),
+        };
         match self.heap.target {
-            Target::Windows => self.call_win64(slot, args),
-            Target::MacOS => self.call_darwin(slot, args),
+            Target::Windows => self.call_win64(slot, args, fixed),
+            Target::MacOS => self.call_darwin(slot, args, fixed),
             _ => self.call_sysv(slot, args),
         }
         self.foreign_result(v);
     }
 
     /// Windows x64: the first four arguments in rcx/rdx/r8/r9 or xmm0-3 by
-    /// position, the rest on the stack above 32 bytes of shadow space.
-    fn call_win64(&mut self, slot: Mem, args: &[Value]) {
+    /// position, the rest on the stack above 32 bytes of shadow space. A float
+    /// among the variadic arguments (from `fixed` on) goes in both registers,
+    /// since the callee reads it as an integer.
+    fn call_win64(&mut self, slot: Mem, args: &[Value], fixed: usize) {
         const REGS: [Reg; 4] = [Reg::RCX, Reg::RDX, Reg::R8, Reg::R9];
         let stack: Vec<Value> = args.iter().skip(4).copied().collect();
         let frame = self.push_stack_args(32, &stack);
@@ -2704,6 +2711,11 @@ impl<'a> FnGen<'a> {
             })
             .collect();
         self.parallel_move(moves);
+        for (i, a) in args.iter().enumerate().take(4).skip(fixed) {
+            if self.class(*a) == Class::Float {
+                self.a.movq_rx(REGS[i], Xmm(i as u8));
+            }
+        }
         self.a.call_m(slot);
         self.a.alu_ri(Alu::Add, Size::B64, Reg::RSP, frame);
     }
@@ -2739,13 +2751,16 @@ impl<'a> FnGen<'a> {
     /// AAPCS64 as Darwin has it: eight integer registers (x0-x7, which the translation calls rdi,
     /// rsi, rdx, rcx, r8, r9, r10 and r11) and eight float registers, then the stack, where each
     /// integer takes its own size at its own alignment. r11 is the scratch register of the moves,
-    /// so the eighth integer argument waits on the stack until they are done.
-    fn call_darwin(&mut self, slot: Mem, args: &[Value]) {
+    /// so the eighth integer argument waits on the stack until they are done. Variadic
+    /// arguments (from `fixed` on) all go on the stack, each in an 8-byte slot.
+    fn call_darwin(&mut self, slot: Mem, args: &[Value], fixed: usize) {
         let (mut ni, mut nf) = (0, 0);
         let (mut moves, mut stack, mut eighth) = (vec![], vec![], None);
-        for a in args {
+        for (i, a) in args.iter().enumerate() {
             let fl = self.class(*a) == Class::Float;
-            if fl && nf < 8 {
+            if i >= fixed {
+                stack.push(*a);
+            } else if fl && nf < 8 {
                 nf += 1;
                 moves.push((Loc::Xmm(Xmm(nf as u8 - 1)), self.loc[a.0 as usize], true));
             } else if !fl && ni < 7 {
@@ -2761,8 +2776,10 @@ impl<'a> FnGen<'a> {
         }
         let mut places = vec![];
         let mut off = 0;
-        for a in &stack {
+        let named = stack.len() - (args.len() - fixed);
+        for (i, a) in stack.iter().enumerate() {
             let size = match self.cx.get(self.f.ty(*a)) {
+                _ if i >= named => 8,
                 Ty::Int(it) => it.bits() as i32 / 8,
                 Ty::Bool => 1,
                 Ty::Char => 4,

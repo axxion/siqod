@@ -424,9 +424,10 @@ Attributes: `@layout(c)`, `@packed`, `@align(N)`, `@inline`, `@cold`, `@no_mangl
 ```siqod
 extern "c" {
     fn sqlite3_open(path: Ptr[U8], db: Ptr[Ptr[Sqlite3]]) -> I32
+    fn printf(fmt: Ptr[U8], ...) -> I32
 }
 ```
-Extern functions are implicitly `!ffi !unsafe` and keep the symbol's spelling. `@link("name")` on the block names the library (`name.dll`, `libname.so`); without it the symbols come from the C runtime (`msvcrt.dll`; `libc.so.6` and `libm.so.6`). Linux programs that call C are dynamic executables; all others stay static. Calls use the platform C convention; `Ptr[T]` is a plain address with `alloc`, `free`, `read`, `write` and `offset` (all `!unsafe`), and `Str.to_c` / `Str.from_c` copy text across. `@layout(c)` structs (numbers, `Bool`, `Char`, `Ptr` fields; `@packed` removes padding) cross by pointer. `siq bind header.h` generates bindings; `@export(c)` makes Siqod callable from C, Rust, Python, Swift and Kotlin.
+Extern functions are implicitly `!ffi !unsafe` and keep the symbol's spelling. A trailing `...` declares a variadic C function: the arguments after the parameters are passed by their own types, which must be numbers, `Bool`, `Char` or `Ptr` (`F32` goes as a double; `E0438` otherwise), with the platform's variadic convention. `@link("name")` on the block names the library (`name.dll`, `libname.so`); without it the symbols come from the C runtime (`msvcrt.dll`; `libc.so.6` and `libm.so.6`). Linux programs that call C are dynamic executables; all others stay static. Calls use the platform C convention; `Ptr[T]` is a plain address with `alloc`, `free`, `read`, `write` and `offset` (all `!unsafe`), and `Str.to_c` / `Str.from_c` copy text across. `@layout(c)` structs (numbers, `Bool`, `Char`, `Ptr` fields; `@packed` removes padding) cross by pointer. `siq bind header.h` generates bindings; `@export(c)` makes Siqod callable from C, Rust, Python, Swift and Kotlin.
 
 ---
 

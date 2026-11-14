@@ -326,7 +326,7 @@ cbrt(x)+sum.to[Float]()
 }
 ```
 
-- `extern "c" { }` declares C functions; `@link("name")` picks the library (default: the C runtime). Calls go inside `unsafe { }` in a function declaring `!ffi !unsafe`.
+- `extern "c" { }` declares C functions (a trailing `...`: variadic); `@link("name")` picks the library (default: C runtime). Calls need `unsafe { }` and `!ffi !unsafe`.
 - `Ptr[T]`: `Ptr.null()`, `Ptr.alloc(n)`, `p.read()`, `p.write(v)`, `p.offset(n)`, `p.free()`, `p.is_null()`, `p.addr()`; `"text".to_c()` and `Str.from_c(p)` convert strings. `T` is a number, `Bool`, `Char`, `Ptr` or a `@layout(c)` struct.
 
 ## Common mistakes

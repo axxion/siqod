@@ -81,6 +81,8 @@ enum Pending {
     Try { inner: TyId, ret: TyId, span: Span },
     /// An expression statement whose value is discarded.
     Discarded { ty: TyId, span: Span, ret: TyId },
+    /// An argument passed through the `...` of a variadic C function.
+    Variadic { ty: TyId, span: Span },
 }
 
 /// A resolved method or associated function.
@@ -442,6 +444,21 @@ impl<'a> Checker<'a> {
                             d.fix(Span::new(span.lo, span.lo), "let _ = ").note("handle it with `match`, or discard it explicitly with `let _ = ...`")
                         };
                         self.diags.push(d);
+                    }
+                }
+                Pending::Variadic { ty, span } => {
+                    let ty = self.zonk(ty);
+                    let ok = match self.cx.get(ty) {
+                        Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Error => true,
+                        Ty::Builtin(b, _) => *b == Builtin::Ptr,
+                        _ => false,
+                    };
+                    if !ok {
+                        let s = self.show(ty);
+                        self.diags.push(
+                            Diag::error("E0438", span, format!("`{s}` cannot be passed to a variadic C function"))
+                                .note("pass a number, `Bool`, `Char` or `Ptr[T]`; text crosses as `s.to_c()`"),
+                        );
                     }
                 }
                 Pending::Irrefutable { ty, pat, what } => {
@@ -1681,7 +1698,19 @@ impl<'a> Checker<'a> {
         let ct = self.shallow(ct);
         match self.cx.get(ct).clone() {
             Ty::Fn { params, ret, .. } => {
-                if params.len() != args.len() {
+                // A variadic C function takes any number of arguments after its parameters.
+                let variadic = match &callee.kind {
+                    ExprKind::Ident(n) if matches!(self.res.uses.get(&callee.span.lo), Some(Def::Item(_))) => self.cx.fns.get(n.as_str()).is_some_and(|s| s.variadic),
+                    _ => false,
+                };
+                if variadic && args.len() < params.len() {
+                    let fname = self.src(callee);
+                    self.diags.push(Diag::error(
+                        "E0404",
+                        e.span,
+                        format!("`{fname}` takes at least {} argument{}, but {} were given", params.len(), if params.len() == 1 { "" } else { "s" }, args.len()),
+                    ));
+                } else if !variadic && params.len() != args.len() {
                     let fname = self.src(callee);
                     self.diags.push(Diag::error(
                         "E0404",
@@ -1692,7 +1721,10 @@ impl<'a> Checker<'a> {
                 let modes = self.param_modes(callee);
                 for (i, a) in args.iter().enumerate() {
                     let pt = params.get(i).copied();
-                    self.check_expr(&a.expr, pt);
+                    let t = self.check_expr(&a.expr, pt);
+                    if variadic && i >= params.len() {
+                        self.pending.push(Pending::Variadic { ty: t, span: a.expr.span });
+                    }
                     if let Some(Some(m)) = modes.as_ref().map(|ms| ms.get(i).copied())
                         && m != a.mode
                     {

@@ -41,6 +41,8 @@ pub struct FnSig {
     pub effects: Effects,
     pub public: bool,
     pub is_extern: bool,
+    /// A foreign function taking more arguments after `params` (`...`).
+    pub variadic: bool,
     pub span: Span,
 }
 
@@ -786,6 +788,7 @@ impl<'a> Collector<'a> {
             effects: norm_effects(&f.effects),
             public,
             is_extern,
+            variadic: f.variadic,
             span: f.name.span,
         }
     }
@@ -1033,6 +1036,9 @@ pub fn sig_line(cx: &TyCtx, sig: &FnSig) -> String {
     }
     for p in &sig.params {
         params.push(format!("{}{}:{}", mode(p.mode), p.name, cx.show(p.ty)));
+    }
+    if sig.variadic {
+        params.push("...".into());
     }
     format!(
         "{}[{}][{}]({}) -> {} !{} {} {}",

@@ -102,6 +102,8 @@ pub struct FnDecl {
     pub name: Ident,
     pub generics: Vec<GenericParam>,
     pub params: Vec<Param>,
+    /// A trailing `...`: a variadic C function (`extern "c"` only).
+    pub variadic: bool,
     pub ret: Option<Type>,
     pub effects: Vec<Ident>,
     pub requires: Vec<Expr>,

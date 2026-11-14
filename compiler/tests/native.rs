@@ -173,6 +173,26 @@ fn c_strings() {
     assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), "6 -1234 true true\n");
 }
 
+/// Variadic C functions (2.7d): `printf` and `sprintf` of the C runtime with integers, floats
+/// beyond the registers, an `F32` promoted to a double, narrow integers, `Bool`, `Char` and pointers
+/// among the variadic arguments; `snprintf` (`_snprintf` in msvcrt) with a fixed argument between
+/// the buffer and the format. Windows passes variadic floats in integer registers too, macOS every variadic
+/// argument on the stack, System V counts the vector registers in `al`.
+#[test]
+fn variadic_c_calls() {
+    let (code, out, err) = run("ffi-variadic", include_str!("lib/ffi_variadic.sq"));
+    assert_eq!((code, err.as_str()), (0, ""));
+    assert_eq!(
+        out.replace("\r\n", "\n"),
+        "42 abc 2.500 A 1234567890123|\nprinted 29\n51 1-2-3-4-5-6-7-8 0.5 1.5 2.5 3.5 4.5 5.5 6.5 7.5 1.5\n18 -3 65535 1 120 abc\n4 0.25\n"
+    );
+    let name = if cfg!(windows) { "_snprintf" } else { "snprintf" };
+    let src = "use std.io\nextern \"c\" {\n    fn NAME(buf: Ptr[U8], n: U64, fmt: Ptr[U8], ...) -> I32\n}\npub fn main() !io !ffi !unsafe {\n    unsafe {\n        let buf: Ptr[U8] = Ptr.alloc(16)\n        let f = \"%s=%d %g\".to_c()\n        let k = \"key\".to_c()\n        let n = NAME(buf, 16, f, k, -7, 0.125)\n        io.print(\"{n} {Str.from_c(buf)}\")\n        k.free()\n        f.free()\n        buf.free()\n    }\n}\n";
+    let (code, out, err) = run("ffi-snprintf", &src.replace("NAME", name));
+    assert_eq!((code, err.as_str()), (0, ""));
+    assert_eq!(out.replace("\r\n", "\n"), "12 key=-7 0.125\n");
+}
+
 /// `@layout(c)` structs: C offsets and padding, `@packed`, F32 fields; the
 /// interpreter and native code agree byte for byte.
 #[test]

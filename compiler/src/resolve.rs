@@ -542,6 +542,9 @@ impl<'a> Resolver<'a> {
         if is_extern && f.body.is_some() {
             self.error("E0105", f.name.span, "extern functions are declarations and cannot have a body");
         }
+        if f.variadic && !is_extern {
+            self.error("E0215", f.name.span, format!("`{}` ends its parameters with `...`, but only foreign (`extern \"c\"`) functions can be variadic", f.name.name));
+        }
         if let Some(b) = &f.body {
             let saved_loop = self.loop_depth;
             self.loop_depth = 0;
