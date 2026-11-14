@@ -12,6 +12,7 @@ use pkg.codegen
 use pkg.sir
 use pkg.elf
 use pkg.pe
+use pkg.pdb
 use pkg.macho
 use pkg.runtime
 use pkg.x64
@@ -49,7 +50,9 @@ good
 }
 /// The executable for the program that starts at `path` (a file, possibly of a package), for `target`
 /// (`codegen.TARGET_LINUX`, `TARGET_WINDOWS`, `TARGET_MACOS` or `TARGET_FREESTANDING`, a static ELF image).
-pub fn executable(path:Str,stddir:Str,target:Int,check_leaks:Bool,passes:Int)->Res[(List[Int],Str),List[Str]]!fs{
+// The executable, the warnings and, for Windows with `debug`, the program database the executable
+// names `pdb_name`.
+pub fn executable(path:Str,stddir:Str,target:Int,check_leaks:Bool,debug:Bool,pdb_name:Str,passes:Int)->Res[(List[Int],Str,List[Int]),List[Str]]!fs{
 let checked=match front.program_diag_at(path,stddir,true,true,passes){
 ok(r)=>r
 err(f)=>{
@@ -78,8 +81,8 @@ imports.push(("c",name))
 for im in n.imports{
 imports.push(im)
 }
-return match macho.link(n.a.code,n.entry,n.a.relocs,n.data_size,imports){
-ok(bytes)=>ok((bytes,warnings))
+return match macho.link(n.a.code,n.entry,n.a.relocs,n.data_size,imports,debug,n.debug){
+ok(bytes)=>ok((bytes,warnings,[]))
 err(e)=>err([e])
 }
 }
@@ -94,8 +97,19 @@ relocs.push(x64.Reloc{offset:r.offset,sym:g.1[r.sym-base],addend:r.addend,kind:r
 relocs.push(r)
 }
 }
-return match pe.link(n.a.code,relocs,n.entry,g.0,n.data_size){
-ok(bytes)=>ok((bytes,warnings))
+let named=if debug{pdb_name}else{""}
+return match pe.link(n.a.code,relocs,n.entry,g.0,n.data_size,named,n.debug){
+ok(exe)=>{
+var db:List[Int]=[]
+if debug{
+var sections:List[Int]=[]
+for k in pe.SECTIONS_AT..pe.SECTIONS_AT+4*40{
+sections.push(exe[k])
+}
+db=pdb.msf(pdb.streams(n.debug,n.a.code.len(),sections,pe.guid(n.a.code)))
+}
+ok((exe,warnings,db))
+}
 err(e)=>err([e])
 }
 }
@@ -105,9 +119,33 @@ elf.link(n.a.code,n.entry,n.a.relocs,n.data_size)
 elf.link_dynamic(n.a.code,n.entry,n.a.relocs,n.data_size,n.imports)
 }
 match linked{
-ok(bytes)=>ok((bytes,warnings))
+ok(bytes)=>{
+var image=bytes
+if debug{
+elf.add_debug(mut image,n.entry,n.a.code.len(),n.debug)
+}
+ok((image,warnings,[]))
+}
 err(e)=>err([e])
 }
+}
+// `path` with its extension (after the last `.` of its file name, not a leading one) replaced by `ext`,
+// or with `ext` added, as Rust's `Path::with_extension`.
+fn with_extension(path:Str,ext:Str)->Str{
+var start=0
+for k in 0..path.byte_len(){
+let c=path.byte_at(k)
+if c==47 or c==92{
+start=k+1
+}
+}
+var dot=-1
+for k in start+1..path.byte_len(){
+if path.byte_at(k)==46{
+dot=k
+}
+}
+if dot<0{"{path}.{ext}"}else{"{path.byte_slice(0,dot)}.{ext}"}
 }
 /// A message as printed: diagnostics that carry their own `error[CODE]:` head are shown as they are.
 pub fn error_text(message:Str)->Str{
@@ -150,6 +188,7 @@ target=codegen.TARGET_MACOS
 }
 var std_given=""
 var leaks=false
+var debug=false
 var passes=opt.ALL
 var k=1
 while k<args.len(){
@@ -177,6 +216,9 @@ fail("unknown target `{v}`; expected `windows`, `linux`, `macos` or `freestandin
 k+=2
 }else if a=="--check-leaks"{
 leaks=true
+k+=1
+}else if a=="-g"{
+debug=true
 k+=1
 }else if a=="--no-opt"{
 passes=0
@@ -225,7 +267,10 @@ let stem=if path.ends_with(".sq"){path.byte_slice(0,path.byte_len()-3)}else{path
 out="{stem}{if target==codegen.TARGET_WINDOWS{".exe"}else{""}}"
 }
 }
-match executable(main_path,std_dir(std_given),target,leaks,passes){
+// On Windows the debug information is a program database next to the executable.
+let pdb_path=with_extension(out,"pdb")
+let pdb_file=pdb_path.replace("\\","/").split("/")
+match executable(main_path,std_dir(std_given),target,leaks,debug,pdb_file[pdb_file.len()-1],passes){
 ok(built)=>{
 let bytes=built.0
 if built.1!=""{
@@ -235,6 +280,13 @@ if write_bytes(out,bytes){
 print("wrote {out} ({bytes.len()} bytes)")
 }else{
 fail("cannot write `{out}`")
+}
+if target==codegen.TARGET_WINDOWS and debug{
+if write_bytes(pdb_path,built.2){
+print("wrote {pdb_path} ({built.2.len()} bytes)")
+}else{
+fail("cannot write `{pdb_path}`")
+}
 }
 }
 err(errs)=>{

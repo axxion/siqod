@@ -97,7 +97,7 @@ fn native_args(src: &str, args: &[&str]) -> std::process::Output {
     let file = SourceFile::new("t.sq", src);
     let mut diags = vec![];
     let (prog, mut cx) = driver::build(&file, &mut diags, Options::default()).unwrap();
-    let opts = siqod::runtime::RuntimeOptions { check_leaks: true };
+    let opts = siqod::runtime::RuntimeOptions { check_leaks: true, debug: false };
     let bytes = siqod::codegen::executable(&prog, &mut cx, siqod::codegen::Target::host(), opts).unwrap();
     static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

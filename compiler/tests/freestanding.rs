@@ -73,7 +73,7 @@ fn build(src: &str, leaks: bool) -> Vec<u8> {
     let file = SourceFile::new("t.sq", src);
     let mut diags = vec![];
     let Some((prog, mut cx)) = driver::build(&file, &mut diags, Options::default()) else { panic!("{}", siqod::diag::render_human(&diags, &file)) };
-    siqod::codegen::executable(&prog, &mut cx, Target::Freestanding, siqod::runtime::RuntimeOptions { check_leaks: leaks }).unwrap_or_else(|e| panic!("{}", e.join("\n")))
+    siqod::codegen::executable(&prog, &mut cx, Target::Freestanding, siqod::runtime::RuntimeOptions { check_leaks: leaks, debug: false }).unwrap_or_else(|e| panic!("{}", e.join("\n")))
 }
 
 fn interpret(src: &'static str) -> String {
@@ -107,7 +107,7 @@ fn freestanding_limits_and_failures() {
     assert_eq!(status, 101);
     assert!(out.starts_with("spawned\nerror: index out of bounds\n  in main.closure1.closure2 at t.sq:5\n"), "{out}");
     let (status, out) = boot(&build(include_str!("cli/run/task_deadlock.sq"), false));
-    assert_eq!((status, out.as_str()), (101, "waiting\nerror: deadlock: every task is waiting\n  in main\n"));
+    assert_eq!((status, out.as_str()), (101, "waiting\nerror: deadlock: every task is waiting\n  in task.Channel.recv[Int]\n  in main at t.sq:4\n"));
     let file = SourceFile::new("t.sq", "use std.fs\nprint(fs.exists(\"x\"))\n");
     let mut diags = vec![];
     let (prog, mut cx) = driver::build(&file, &mut diags, Options::default()).unwrap();

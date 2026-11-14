@@ -36,7 +36,7 @@ fn executable(text: &str, target: Target, check_leaks: bool) -> Option<Result<Ve
     let file = SourceFile::new("t.sq", text);
     let mut diags = vec![];
     let (prog, mut cx) = driver::build(&file, &mut diags, Options::default())?;
-    Some(siqod::codegen::executable(&prog, &mut cx, target, siqod::runtime::RuntimeOptions { check_leaks }))
+    Some(siqod::codegen::executable(&prog, &mut cx, target, siqod::runtime::RuntimeOptions { check_leaks, debug: false }))
 }
 
 fn u32_at(b: &[u8], at: usize) -> u32 {
@@ -128,8 +128,9 @@ fn programs_run_on_macos_like_on_the_interpreter() {
             Some(msg) => {
                 // The interpreter words some messages with the values (`index 7 out of bounds for length 3`).
                 assert_eq!(native.status.code(), Some(101), "{name}: exit status");
+                // The message, then the call trace (`  in NAME at FILE:LINE`).
                 let err = String::from_utf8_lossy(&native.stderr).trim_end().to_string();
-                assert!(err.starts_with("error: ") && !err.contains('\n'), "{name}: trap `{err}`, interpreter `{msg}`");
+                assert!(err.starts_with("error: ") && err.lines().skip(1).all(|l| l.starts_with("  in ")), "{name}: trap `{err}`, interpreter `{msg}`");
             }
         }
         compared += 1;
@@ -158,7 +159,8 @@ fn crashes_and_exhausted_memory_end_with_a_message() {
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
         let out = std::process::Command::new(&exe).output().unwrap();
         assert_eq!(out.status.code(), Some(101), "{want}");
-        assert_eq!(String::from_utf8_lossy(&out.stderr).trim_end(), *want);
+        // The message, then the call trace (none for memory that ran out).
+        assert_eq!(String::from_utf8_lossy(&out.stderr).lines().next(), Some(*want));
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -179,4 +181,46 @@ fn c_calls_use_eight_integer_registers() {
     let out = std::process::Command::new(&exe).output().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(String::from_utf8_lossy(&out.stdout), "0 127.0.0.1\n0 localhost\n");
+}
+
+/// `-g`: the functions as symbols and the DWARF sections in a `__DWARF` segment that is not loaded;
+/// the signature still covers the file, the program runs and `dwarfdump` finds nothing to report.
+#[test]
+fn debug_information_is_a_segment_of_its_own() {
+    let text = "use std.io\nfn down(n: Int) -> Int !io {\n    io.print(\"{n}\")\n    if n == 0 { 0 } else { down(n - 1) + 1 }\n}\npub fn main() !io {\n    io.print(\"{down(2)}\")\n}\n";
+    let file = SourceFile::new("t.sq", text);
+    let mut diags = vec![];
+    let (prog, mut cx) = driver::build(&file, &mut diags, Options::default()).unwrap();
+    let image = siqod::codegen::executable(&prog, &mut cx, Target::MacOS, siqod::runtime::RuntimeOptions { check_leaks: false, debug: true }).unwrap();
+    check_image("debug", &image);
+    let (ncmds, mut at) = (u32_at(&image, 16), 32);
+    let mut segments = vec![];
+    let mut symbols = 0;
+    for _ in 0..ncmds {
+        match u32_at(&image, at) {
+            0x19 => segments.push(String::from_utf8_lossy(&image[at + 8..at + 24]).trim_end_matches('\0').to_string()),
+            2 => symbols = u32_at(&image, at + 12),
+            _ => {}
+        }
+        at += u32_at(&image, at + 4) as usize;
+    }
+    assert_eq!(segments, ["__PAGEZERO", "__TEXT", "__DATA", "__DWARF", "__LINKEDIT"]);
+    assert!(symbols >= 2, "{symbols} symbols");
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let dir = std::env::temp_dir().join(format!("siqod-macos-debug-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("down");
+        std::fs::write(&exe, image).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = std::process::Command::new(&exe).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "2\n1\n0\n2\n");
+        let nm = std::process::Command::new("nm").arg(&exe).output().unwrap();
+        assert!(String::from_utf8_lossy(&nm.stdout).contains(" t down"), "{}", String::from_utf8_lossy(&nm.stdout));
+        if let Ok(v) = std::process::Command::new("dwarfdump").arg("--verify").arg(&exe).output() {
+            assert!(v.status.success(), "{}", String::from_utf8_lossy(&v.stdout));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

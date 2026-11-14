@@ -27,7 +27,7 @@
 //!
 //! `selfhost/src/opt.sq` is the same algorithm, step by step: the two must produce the same SIR.
 
-use crate::sir::{BinOp, BlockId, Const, Func, FuncId, Inst, Program, Term, UnOp, Value, ValueDef, ValueData};
+use crate::sir::{BinOp, BlockId, Const, Func, FuncId, Inst, Program, Term, UnOp, Value, ValueDef, ValueData, INLINED};
 use crate::tyctx::TyCtx;
 use crate::types::{IntTy, Ty, TyId};
 
@@ -1746,6 +1746,16 @@ fn inline_into(f: &mut Func, me: usize, funcs: &[Func], info: &CallInfo) {
     }
 }
 
+/// Position `at` of `callee` (plain or one of its inlined positions) inlined into `f` at position `call`.
+fn inlined_pos(f: &mut Func, callee: &Func, at: u32, call: u32) -> u32 {
+    if at & INLINED == 0 {
+        return f.inlined_at(at, &callee.name, call);
+    }
+    let e = &callee.inlined[(at & !INLINED) as usize];
+    let outer = inlined_pos(f, callee, e.call, call);
+    f.inlined_at(e.at, &e.callee, outer)
+}
+
 /// Replace the call at position `k` of block `b` by a copy of `callee`: the block is split there, the
 /// copy's `return`s jump to the second half, whose first parameter is the call's result.
 fn inline_call(f: &mut Func, b: usize, k: usize, args: &[Value], callee: &Func) {
@@ -1767,20 +1777,25 @@ fn inline_call(f: &mut Func, b: usize, k: usize, args: &[Value], callee: &Func) 
     for (i, p) in callee.blocks[0].params.iter().enumerate() {
         map[p.0 as usize] = args[i].0;
     }
+    // Positions in the copy are the callee's, inlined at the call's.
+    let call = f.values[v.0 as usize].at;
+    let pos = |f: &mut Func, at: u32| inlined_pos(f, callee, at, call);
     // New values first (an operand may be defined in a block that comes later), then their operands.
     for (cb, blk) in callee.blocks.iter().enumerate() {
         let nb = base as usize + cb;
         if cb != 0 {
             for (i, p) in blk.params.iter().enumerate() {
                 let nv = Value(f.values.len() as u32);
-                f.values.push(ValueData { ty: callee.values[p.0 as usize].ty, def: ValueDef::Param(BlockId(nb as u32), i as u32), at: callee.values[p.0 as usize].at });
+                f.values.push(ValueData { ty: callee.values[p.0 as usize].ty, def: ValueDef::Param(BlockId(nb as u32), i as u32), at: 0 });
+                f.values[nv.0 as usize].at = pos(f, callee.values[p.0 as usize].at);
                 f.blocks[nb].params.push(nv);
                 map[p.0 as usize] = nv.0;
             }
         }
         for &iv in &blk.insts {
             let nv = Value(f.values.len() as u32);
-            f.values.push(ValueData { ty: callee.values[iv.0 as usize].ty, def: callee.values[iv.0 as usize].def.clone(), at: callee.values[iv.0 as usize].at });
+            let at = pos(f, callee.values[iv.0 as usize].at);
+            f.values.push(ValueData { ty: callee.values[iv.0 as usize].ty, def: callee.values[iv.0 as usize].def.clone(), at });
             f.blocks[nb].insts.push(nv);
             map[iv.0 as usize] = nv.0;
         }
@@ -1800,6 +1815,7 @@ fn inline_call(f: &mut Func, b: usize, k: usize, args: &[Value], callee: &Func) 
             Term::Jump(t, a) => Term::Jump(blk_of(*t), a.iter().map(|x| r(*x)).collect()),
             Term::Branch(c, x, a, y, bb) => Term::Branch(r(*c), blk_of(*x), a.iter().map(|x| r(*x)).collect(), blk_of(*y), bb.iter().map(|x| r(*x)).collect()),
             Term::Switch(s, cs, d) => Term::Switch(r(*s), cs.iter().map(|(k, t)| (*k, blk_of(*t))).collect(), blk_of(*d)),
+            Term::Trap(m, at) => Term::Trap(m.clone(), pos(f, *at)),
             other => other.clone(),
         };
         f.blocks[nb].term = Some(new);

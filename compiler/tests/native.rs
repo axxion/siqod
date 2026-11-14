@@ -11,7 +11,7 @@ fn exe(name: &str, src: &str) -> std::path::PathBuf {
     let file = SourceFile::new(format!("{name}.sq"), src);
     let mut diags = vec![];
     let (prog, mut cx) = driver::build(&file, &mut diags, Options::default()).unwrap_or_else(|| panic!("{}", siqod::diag::render_human(&diags, &file)));
-    let bytes = siqod::codegen::executable(&prog, &mut cx, siqod::codegen::Target::host(), siqod::runtime::RuntimeOptions { check_leaks: true });
+    let bytes = siqod::codegen::executable(&prog, &mut cx, siqod::codegen::Target::host(), siqod::runtime::RuntimeOptions { check_leaks: true, debug: false });
     let bytes = bytes.unwrap_or_else(|e| panic!("{}", e.join("\n")));
     let dir = std::env::temp_dir().join("siqod-native-tests");
     std::fs::create_dir_all(&dir).unwrap();
@@ -27,7 +27,18 @@ fn exe(name: &str, src: &str) -> std::path::PathBuf {
 
 fn run(name: &str, src: &str) -> (i32, String, String) {
     let path = exe(name, src);
-    let out = Command::new(&path).output().unwrap();
+    // Linux refuses to run a file another test's child still holds open for writing (it inherited the
+    // descriptor while this one was written); that passes.
+    let mut tries = 0;
+    let out = loop {
+        match Command::new(&path).output() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 50 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            r => break r.unwrap(),
+        }
+    };
     let _ = std::fs::remove_file(&path);
     (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
 }
@@ -51,12 +62,12 @@ fn traps_report_and_exit_101() {
     let (code, out, err) = run("overflow", "fn add(a: U8, b: U8) -> U8 {\n    a + b\n}\npub fn main() {\n    let _x = add(200, 100)\n}\n");
     assert_eq!(code, 101);
     assert_eq!(out, "");
-    // The call trace names each function with the line; `add` is inlined into `main`.
-    assert_eq!(err.trim().replace("\r\n", "\n"), trap_text("error: integer overflow", &["main at overflow.sq:2"]));
+    // The call trace names each function with the line; `add` is inlined into `main` and keeps its frame.
+    assert_eq!(err.trim().replace("\r\n", "\n"), trap_text("error: integer overflow", &["add at overflow.sq:2", "main at overflow.sq:5"]));
     let (code, _, err) = run("assert", "pub fn main() !panic {\n    assert 1 + 1 == 3, \"math is broken\"\n}\n");
     assert_eq!((code, err.trim().replace("\r\n", "\n").as_str()), (101, trap_text("error: math is broken", &["main at assert.sq:2"]).as_str()));
     let (code, _, err) = run("contract", "fn half(n: Int) -> Int\n    requires n % 2 == 0\n{\n    n / 2\n}\npub fn main() {\n    var k = 7\n    let _h = half(k)\n}\n");
-    assert_eq!((code, err.trim().replace("\r\n", "\n").as_str()), (101, trap_text("error: requires #1 of `half` failed", &["main at contract.sq:2"]).as_str()));
+    assert_eq!((code, err.trim().replace("\r\n", "\n").as_str()), (101, trap_text("error: requires #1 of `half` failed", &["half at contract.sq:2", "main at contract.sq:8"]).as_str()));
 }
 
 /// A trap prints the functions it went through with their lines, innermost first, like the interpreter
@@ -69,13 +80,28 @@ fn traps_print_a_call_trace_with_lines() {
     assert_eq!(err.trim().replace("\r\n", "\n"), trap_text("error: index out of bounds", &["down at deep.sq:3", "down at deep.sq:5", "down at deep.sq:5", "main at deep.sq:8"]));
 }
 
-/// What a trap prints: the message, then the call trace (x86-64; the macOS stack walk is task D.4).
+/// A crash caught by the handler prints the trace from the faulting function (without a line: the
+/// instruction is not a call), cut after 32 frames; a wild pointer names the function that read it.
+#[test]
+fn crashes_print_a_call_trace() {
+    let src = "fn depth(n: Int) -> Int {\n    if n == 0 { 0 } else { 1 + depth(n - 1) }\n}\npub fn main() {\n    let _x = depth(100000000)\n}\n";
+    let (code, _, err) = run("overflow-trace", src);
+    let err = err.replace("\r\n", "\n");
+    let lines: Vec<&str> = err.lines().collect();
+    assert_eq!(code, 101);
+    assert_eq!(lines.len(), 34, "{err}");
+    assert_eq!(&lines[..3], &["error: stack overflow: recursion too deep", "  in depth", "  in depth at overflow-trace.sq:2"], "{err}");
+    assert_eq!(lines[33], "  ...");
+    let src = "use std.io\nfn peek(a: U64, n: Int) -> Int !unsafe {\n    if n > 0 {\n        return peek(a, n - 1) + 1\n    }\n    unsafe {\n        let p: Ptr[Int] = Ptr.from_addr(a)\n        p.read()\n    }\n}\npub fn main() !io !unsafe {\n    io.print(\"{peek(16, 1)}\")\n}\n";
+    let (code, _, err) = run("wild-trace", src);
+    assert_eq!((code, err.trim().replace("\r\n", "\n").as_str()), (101, trap_text("error: invalid memory access", &["peek", "peek at wild-trace.sq:4", "main at wild-trace.sq:12"]).as_str()));
+}
+
+/// What a trap prints: the message, then the call trace.
 fn trap_text(msg: &str, trace: &[&str]) -> String {
     let mut out = msg.to_string();
-    if cfg!(target_arch = "x86_64") {
-        for t in trace {
-            out.push_str(&format!("\n  in {t}"));
-        }
+    for t in trace {
+        out.push_str(&format!("\n  in {t}"));
     }
     out
 }
@@ -353,10 +379,8 @@ fn tasks_natively() {
 #[test]
 fn task_failures_natively() {
     let (code, _, err) = run("tasks_deadlock", "use std.task\npub fn main() !async {\n    let ch: task.Channel[Int] = task.channel()\n    let _x = ch.recv()\n}\n");
-    // Tasks run on the program's stack, so the trace names where `main` waits (`recv` is inlined).
-    // macOS prints no trace yet (D.4).
-    let trace = if cfg!(target_os = "macos") { "" } else { "\n  in main" };
-    assert_eq!((code, err.trim()), (101, format!("error: deadlock: every task is waiting{trace}").as_str()));
+    // Tasks run on the program's stack, so the trace names where `main` waits (in `recv`, inlined).
+    assert_eq!((code, err.trim().replace("\r\n", "\n").as_str()), (101, "error: deadlock: every task is waiting\n  in task.Channel.recv[Int]\n  in main at tasks_deadlock.sq:4"));
     let (code, _, err) = run("tasks_failure", "use std.io\nuse std.task\npub fn main() !io !async {\n    let r = task.scope(|s| {\n        let h = s.spawn(|| {\n            let xs: List[Int] = []\n            xs[3]\n        })\n        h.join()\n    })\n    io.print(\"{r}\")\n}\n");
     assert_eq!(code, 101, "{err}");
 }
@@ -476,7 +500,7 @@ fn arithmetic_traps_keep_their_messages() {
     ];
     for (name, src, msg) in cases {
         let (code, out, err) = run(name, src);
-        assert_eq!((code, out.as_str(), err.trim()), (101, "", trap_text(&format!("error: {msg}"), &[&format!("main at {name}.sq:2")]).as_str()), "{name}");
+        assert_eq!((code, out.as_str(), err.trim()), (101, "", trap_text(&format!("error: {msg}"), &[&format!("f at {name}.sq:2"), &format!("main at {name}.sq:5")]).as_str()), "{name}");
     }
 }
 

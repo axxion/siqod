@@ -1,0 +1,547 @@
+// Program databases for Windows debuggers (`build -g`), as `compiler/src/pdb.rs`: a PDB (MSF 7.0
+// container) that WinDbg and Visual Studio read next to the executable, which names it in its debug
+// directory (`pe.link`). The streams: the PDB information (the GUID and age of the executable's `RSDS`
+// record, and `/names`), empty type streams, the DBI stream (one module `siq`, its section
+// contribution, the section map, the source files, the PE section headers in a stream of their own),
+// the module's symbols (`S_GPROC32` per function) and C13 lines, `/names`, and the global and public
+// symbols with their hash tables.
+use pkg.bytes
+use pkg.dwarf
+const BLOCK=4096
+// Hidden code in a CodeView line table (no source line).
+const NO_LINE=0xF00F00
+fn cstr(mut o:List[Int],s:Str){
+bytes.put_str(mut o,s)
+o.push(0)
+}
+fn align4(mut o:List[Int]){
+while o.len()%4!=0{
+o.push(0)
+}
+}
+// The hash of names in PDB hash tables (`hashStringV1` in LLVM).
+pub fn hash_v1(s:Str)->Int{
+let n=s.byte_len()
+var h=0
+let words=n/4
+for k in 0..words{
+h=h^(s.byte_at(4*k)|(s.byte_at(4*k+1)<<8)|(s.byte_at(4*k+2)<<16)|(s.byte_at(4*k+3)<<24))
+}
+var at=4*words
+if n-at>=2{
+h=h^(s.byte_at(at)|(s.byte_at(at+1)<<8))
+at+=2
+}
+if n-at==1{
+h=h^s.byte_at(at)
+}
+h=h|0x20202020
+h=h^(h>>11)
+h^(h>>16)
+}
+// A CodeView symbol record: its length, kind and contents, padded to 4 bytes.
+fn record(mut o:List[Int],kind:Int,body:List[Int]){
+let total=bytes.next_multiple(4+body.len(),4)
+bytes.put16(mut o,total-2)
+bytes.put16(mut o,kind)
+bytes.put_all(mut o,body)
+bytes.resize(mut o,o.len()+total-4-body.len())
+}
+// A string table (`/names`, the DBI's edit-and-continue names): the strings, then a hash table of their
+// offsets. Returns the table and the offset of each string.
+fn string_table(strings:List[Str])->(List[Int],List[Int]){
+var buf=[0]
+var offs:List[Int]=[]
+for s in strings{
+offs.push(buf.len())
+cstr(mut buf,s)
+}
+let n=strings.len()
+let buckets=n*4/3+1
+var table:List[Int]=[]
+bytes.resize(mut table,buckets)
+for i in 0..n{
+var k=hash_v1(strings[i])%buckets
+while table[k]!=0{
+k=(k+1)%buckets
+}
+table.set(k,offs[i])
+}
+var o:List[Int]=[]
+bytes.put32(mut o,0xEFFEEFFE)
+bytes.put32(mut o,1)
+bytes.put32(mut o,buf.len())
+bytes.put_all(mut o,buf)
+bytes.put32(mut o,buckets)
+for t in table{
+bytes.put32(mut o,t)
+}
+bytes.put32(mut o,n)
+(o,offs)
+}
+// Whether name `a` sorts before `b` in a hash bucket: shorter first, then by bytes.
+fn name_before(a:Str,b:Str)->Bool{
+if a.byte_len()!=b.byte_len(){
+return a.byte_len()<b.byte_len()
+}
+for k in 0..a.byte_len(){
+if a.byte_at(k)!=b.byte_at(k){
+return a.byte_at(k)<b.byte_at(k)
+}
+}
+false
+}
+// The hash table of a global or public symbol stream over `syms` (offset in the symbol record stream,
+// name): 4096 buckets by `hash_v1`, a bitmap of the used ones and where each starts.
+fn gsi_hash(syms:List[(Int,Str)])->List[Int]{
+var buckets:List[List[(Int,Str)]]=[]
+for _k in 0..4096{
+buckets.push([])
+}
+for s in syms{
+let k=hash_v1(s.1)%4096
+var b=buckets[k]
+// Sorted as it fills, stably.
+var at=b.len()
+while at>0 and name_before(s.1,b[at-1].1){
+at-=1
+}
+b.insert(at,s)
+buckets.set(k,b)
+}
+var records:List[Int]=[]
+var bitmap:List[Int]=[]
+bytes.resize(mut bitmap,129)
+var starts:List[Int]=[]
+for i in 0..4096{
+let b=buckets[i]
+if b.is_empty(){
+continue
+}
+bitmap.set(i/32,bitmap[i/32]|(1<<(i%32)))
+starts.push(12*(records.len()/8))
+for e in b{
+bytes.put32(mut records,e.0+1)
+bytes.put32(mut records,1)
+}
+}
+var o:List[Int]=[]
+bytes.put32(mut o,0xFFFFFFFF)
+bytes.put32(mut o,0xEFFE0000+19990810)
+bytes.put32(mut o,records.len())
+bytes.put32(mut o,4*(bitmap.len()+starts.len()))
+bytes.put_all(mut o,records)
+for w in bitmap{
+bytes.put32(mut o,w)
+}
+for st in starts{
+bytes.put32(mut o,st)
+}
+o
+}
+// The rows of a function's line table: (offset in the function, file index, line), the prologue taking
+// the body's first line.
+fn function_lines(d:dwarf.Debug,f:dwarf.DFunc)->List[(Int,Int,Int)]{
+var body:List[(Int,Int,Int)]=[]
+for r in d.lines{
+if r.0>=f.start and r.0<f.end{
+body.push(r)
+}
+}
+var first=(0,0)
+for r in body{
+if r.2!=0 and first.1==0{
+first=(r.1,r.2)
+}
+}
+var rows=[(0,first.0,first.1)]
+if(body.is_empty() or body[0].0>f.body)and f.body>f.start{
+rows.push((f.body-f.start,first.0,first.1))
+}
+for r in body{
+if rows[rows.len()-1].0==r.0-f.start{
+rows.pop()
+}
+rows.push((r.0-f.start,r.1,r.2))
+}
+var out:List[(Int,Int,Int)]=[]
+for r in rows{
+let file=if r.1>1{r.1-1}else{0}
+let line=if r.2==0{NO_LINE}else{r.2}
+out.push((r.0,file,line))
+}
+out
+}
+// The section contribution of the module: all of the code, in the first section.
+fn contribution(mut o:List[Int],code_len:Int){
+bytes.put16(mut o,1)
+bytes.put16(mut o,0)
+bytes.put32(mut o,0)
+bytes.put32(mut o,code_len)
+bytes.put32(mut o,0x60000020)
+bytes.put16(mut o,0)
+bytes.put16(mut o,0)
+bytes.put32(mut o,0)
+bytes.put32(mut o,0)
+}
+fn subsection(mut o:List[Int],kind:Int,data:List[Int]){
+bytes.put32(mut o,kind)
+bytes.put32(mut o,data.len())
+bytes.put_all(mut o,data)
+align4(mut o)
+}
+fn le32_at(b:List[Int],at:Int)->Int{
+b[at]|(b[at+1]<<8)|(b[at+2]<<16)|(b[at+3]<<24)
+}
+// A type stream (TPI, IPI) holding `count` type records, with the hash stream `hash` (0xFFFF: none).
+fn type_stream(records:List[Int],count:Int,hash:Int)->List[Int]{
+var o:List[Int]=[]
+for x in[20040203,56,0x1000,0x1000+count,records.len()]{
+bytes.put32(mut o,x)
+}
+bytes.put16(mut o,hash)
+bytes.put16(mut o,0xFFFF)
+let offsets=if hash==0xFFFF{0}else{8}
+for x in[4,0x3FFFF,0,0,0,offsets,offsets,0]{
+bytes.put32(mut o,x)
+}
+bytes.put_all(mut o,records)
+o
+}
+// The streams of the PDB of an image whose code (`code_len` bytes) is the first PE section, whose
+// section headers are `sections` (40 bytes each), with `guid` as its `RSDS` record has it.
+pub fn streams(d:dwarf.Debug,code_len:Int,sections:List[Int],guid:List[Int])->List[List[Int]]{
+// Stream numbers.
+let module_stream=5
+let names_stream=6
+let sections_stream=7
+let records_stream=8
+let publics_stream=9
+let globals_stream=10
+let type_hash_stream=11
+let nsections=sections.len()/40
+// The PDB information: version 7.0, signature, age, GUID, `/names` and the VC140 feature.
+var info:List[Int]=[]
+bytes.put32(mut info,20000404)
+for k in 0..4{
+info.push(guid[k])
+}
+bytes.put32(mut info,1)
+bytes.put_all(mut info,guid)
+bytes.put32(mut info,7)
+cstr(mut info,"/names")
+for x in[1,1,1,1,0,0,names_stream]{
+bytes.put32(mut info,x)
+}
+bytes.put32(mut info,20140508)
+// The types: one for every function (`LF_PROCEDURE`, no parameters, returning nothing, 0x1001) with
+// its empty argument list (`LF_ARGLIST`, 0x1000); no identifiers. Debuggers want a hash stream for
+// types: it holds where the first type starts, no hash values.
+var type_records:List[Int]=[]
+for x in[6,0x1201,0,0,14,0x1008,3,0,0,0,0x1000,0]{
+bytes.put16(mut type_records,x)
+}
+let tpi=type_stream(type_records,2,type_hash_stream)
+let ipi=type_stream([],0,0xFFFF)
+var type_hash:List[Int]=[]
+bytes.put32(mut type_hash,0x1000)
+bytes.put32(mut type_hash,0)
+// `/names`: the source files.
+let nt=string_table(d.files)
+let names=nt.0
+let file_names=nt.1
+// The module's symbols: its name and compiler, then each function.
+var syms:List[Int]=[]
+// CV_SIGNATURE_C13
+bytes.put32(mut syms,4)
+var body:List[Int]=[]
+bytes.put32(mut body,0)
+cstr(mut body,"siq")
+// S_OBJNAME
+record(mut syms,0x1101,body)
+body=[]
+// C, x64
+bytes.put32(mut body,0)
+bytes.put16(mut body,0xD0)
+bytes.resize(mut body,body.len()+16)
+cstr(mut body,"siq")
+// S_COMPILE3
+record(mut syms,0x113C,body)
+var procs:List[Int]=[]
+for f in d.funcs{
+let at=syms.len()
+let size=f.end-f.start
+let end=at+bytes.next_multiple(4+35+f.name.byte_len()+1,4)
+var pb:List[Int]=[]
+let dbg_end=if size>0{size-1}else{0}
+for x in[0,end,0,size,f.body-f.start,dbg_end,0x1001,f.start]{
+bytes.put32(mut pb,x)
+}
+bytes.put16(mut pb,1)
+pb.push(0)
+cstr(mut pb,f.name)
+// S_GPROC32, S_END
+record(mut syms,0x1110,pb)
+record(mut syms,0x0006,[])
+procs.push(at)
+}
+// Line information: the files (no checksums), then the lines of each function by file.
+var c13:List[Int]=[]
+var files:List[Int]=[]
+for off in file_names{
+bytes.put32(mut files,off)
+for b in[0,0,0,0]{
+files.push(b)
+}
+}
+// DEBUG_S_FILECHKSMS
+subsection(mut c13,0xF4,files)
+if not d.files.is_empty(){
+for f in d.funcs{
+let rows=function_lines(d,f)
+var lines:List[Int]=[]
+bytes.put32(mut lines,f.start)
+bytes.put16(mut lines,1)
+bytes.put16(mut lines,0)
+bytes.put32(mut lines,f.end-f.start)
+var k=0
+while k<rows.len(){
+let file=rows[k].1
+var n=0
+while k+n<rows.len() and rows[k+n].1==file{
+n+=1
+}
+bytes.put32(mut lines,8*file)
+bytes.put32(mut lines,n)
+bytes.put32(mut lines,12+8*n)
+for j in k..k+n{
+bytes.put32(mut lines,rows[j].0)
+bytes.put32(mut lines,rows[j].2|(1<<31))
+}
+k+=n
+}
+// DEBUG_S_LINES
+subsection(mut c13,0xF2,lines)
+}
+}
+var module=syms
+bytes.put_all(mut module,c13)
+bytes.put32(mut module,0)
+// The symbol records: a public symbol per function, then a reference to its procedure.
+var records:List[Int]=[]
+var publics:List[(Int,Str)]=[]
+var addresses:List[(Int,Int)]=[]
+for f in d.funcs{
+let at=records.len()
+var rb:List[Int]=[]
+// a function
+bytes.put32(mut rb,2)
+bytes.put32(mut rb,f.start)
+bytes.put16(mut rb,1)
+cstr(mut rb,f.name)
+// S_PUB32
+record(mut records,0x110E,rb)
+publics.push((at,f.name))
+// Sorted by address as they come, stably.
+var i=addresses.len()
+while i>0 and addresses[i-1].1>f.start{
+i-=1
+}
+addresses.insert(i,(at,f.start))
+}
+var globals:List[(Int,Str)]=[]
+for k in 0..d.funcs.len(){
+let at=records.len()
+var rb:List[Int]=[]
+bytes.put32(mut rb,0)
+bytes.put32(mut rb,procs[k])
+bytes.put16(mut rb,1)
+cstr(mut rb,d.funcs[k].name)
+// S_PROCREF
+record(mut records,0x1125,rb)
+globals.push((at,d.funcs[k].name))
+}
+let pub_hash=gsi_hash(publics)
+var psi:List[Int]=[]
+for x in[pub_hash.len(),4*addresses.len(),0,0]{
+bytes.put32(mut psi,x)
+}
+bytes.put16(mut psi,0)
+bytes.put16(mut psi,0)
+bytes.put32(mut psi,0)
+bytes.put32(mut psi,0)
+bytes.put_all(mut psi,pub_hash)
+for a in addresses{
+bytes.put32(mut psi,a.0)
+}
+let gsi=gsi_hash(globals)
+// DBI: the module, its section contribution, the section map, the files, the stream of the section
+// headers.
+var modi:List[Int]=[]
+bytes.put32(mut modi,0)
+contribution(mut modi,code_len)
+bytes.put16(mut modi,0)
+bytes.put16(mut modi,module_stream)
+bytes.put32(mut modi,syms.len())
+bytes.put32(mut modi,0)
+bytes.put32(mut modi,c13.len())
+bytes.put16(mut modi,d.files.len())
+bytes.put16(mut modi,0)
+for _k in 0..3{
+bytes.put32(mut modi,0)
+}
+cstr(mut modi,"siq")
+cstr(mut modi,"siq")
+align4(mut modi)
+var contributions:List[Int]=[]
+bytes.put32(mut contributions,0xEFFE0000+19970605)
+contribution(mut contributions,code_len)
+var map:List[Int]=[]
+bytes.put16(mut map,nsections+1)
+bytes.put16(mut map,nsections+1)
+for k in 0..nsections{
+let chars=le32_at(sections,40*k+36)
+// a selector, 32-bit addresses
+var flags=0x108
+if chars&0x40000000!=0{
+flags=flags|1
+}
+if chars&0x80000000!=0{
+flags=flags|2
+}
+if chars&0x20000000!=0{
+flags=flags|4
+}
+for x in[flags,0,0,k+1,0xFFFF,0xFFFF]{
+bytes.put16(mut map,x)
+}
+bytes.put32(mut map,0)
+for j in 8..12{
+map.push(sections[40*k+j])
+}
+}
+for x in[0x208,0,0,nsections+1,0xFFFF,0xFFFF]{
+bytes.put16(mut map,x)
+}
+bytes.put32(mut map,0)
+bytes.put32(mut map,0xFFFFFFFF)
+var sources:List[Int]=[]
+bytes.put16(mut sources,1)
+bytes.put16(mut sources,d.files.len())
+bytes.put16(mut sources,0)
+bytes.put16(mut sources,d.files.len())
+var buf:List[Int]=[]
+for f in d.files{
+bytes.put32(mut sources,buf.len())
+cstr(mut buf,f)
+}
+bytes.put_all(mut sources,buf)
+align4(mut sources)
+let ec=string_table([]).0
+var dbi:List[Int]=[]
+bytes.put32(mut dbi,0xFFFFFFFF)
+bytes.put32(mut dbi,19990903)
+bytes.put32(mut dbi,1)
+for x in[globals_stream,0x8E00,publics_stream,0,records_stream,0]{
+bytes.put16(mut dbi,x)
+}
+for x in[modi.len(),contributions.len(),map.len(),sources.len(),0,0,22,ec.len()]{
+bytes.put32(mut dbi,x)
+}
+bytes.put16(mut dbi,0)
+bytes.put16(mut dbi,0x8664)
+bytes.put32(mut dbi,0)
+for part in[modi,contributions,map,sources,ec]{
+bytes.put_all(mut dbi,part)
+}
+for k in 0..11{
+bytes.put16(mut dbi,if k==5{sections_stream}else{0xFFFF})
+}
+[[],info,tpi,dbi,ipi,module,names,sections,records,psi,gsi,type_hash]
+}
+// The MSF container of the streams `all`: the superblock, the free block map, the streams' blocks, the stream
+// directory and the block that lists the directory's blocks.
+pub fn msf(all:List[List[Int]])->List[Int]{
+// Blocks 1 and 2 (and every 4096th block after them) belong to the free block maps.
+var next=3
+var blocks:List[List[Int]]=[]
+for s in all{
+var bl:List[Int]=[]
+let n=(s.len()+BLOCK-1)/BLOCK
+while bl.len()<n{
+if next%BLOCK!=1 and next%BLOCK!=2{
+bl.push(next)
+}
+next+=1
+}
+blocks.push(bl)
+}
+var dir:List[Int]=[]
+bytes.put32(mut dir,all.len())
+for s in all{
+bytes.put32(mut dir,s.len())
+}
+for bl in blocks{
+for x in bl{
+bytes.put32(mut dir,x)
+}
+}
+var dir_blocks:List[Int]=[]
+let nd=(dir.len()+BLOCK-1)/BLOCK
+while dir_blocks.len()<nd{
+if next%BLOCK!=1 and next%BLOCK!=2{
+dir_blocks.push(next)
+}
+next+=1
+}
+while next%BLOCK==1 or next%BLOCK==2{
+next+=1
+}
+let map_block=next
+next+=1
+let count=next
+var o:List[Int]=[]
+bytes.resize(mut o,count*BLOCK)
+var sb:List[Int]=[]
+bytes.put_str(mut sb,"Microsoft C/C++ MSF 7.00\r\n")
+for b in[0x1A,0x44,0x53,0,0,0]{
+sb.push(b)
+}
+for x in[BLOCK,1,count,dir.len(),0,map_block]{
+bytes.put32(mut sb,x)
+}
+put_block(mut o,0,sb)
+// The free block map: a bit per block, set when it is free (none is, below the end).
+var fpm:List[Int]=[]
+for _k in 0..BLOCK{
+fpm.push(255)
+}
+let used=if count<8*BLOCK{count}else{8*BLOCK}
+for b in 0..used{
+fpm.set(b/8,fpm[b/8]&(255-(1<<(b%8))))
+}
+put_block(mut o,1,fpm)
+put_block(mut o,2,fpm)
+for i in 0..all.len(){
+put_chunks(mut o,all[i],blocks[i])
+}
+put_chunks(mut o,dir,dir_blocks)
+var list:List[Int]=[]
+for b in dir_blocks{
+bytes.put32(mut list,b)
+}
+put_block(mut o,map_block,list)
+o
+}
+fn put_block(mut o:List[Int],block:Int,data:List[Int]){
+let at=block*BLOCK
+for k in 0..data.len(){
+o.set(at+k,data[k])
+}
+}
+// The bytes of `data` in the blocks `bl`, a block each.
+fn put_chunks(mut o:List[Int],data:List[Int],bl:List[Int]){
+for k in 0..data.len(){
+o.set(bl[k/BLOCK]*BLOCK+k%BLOCK,data[k])
+}
+}

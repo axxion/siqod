@@ -69,11 +69,15 @@ pub fn link(code: &[u8], entry: usize, relocs: &[crate::x64::Reloc], data_size: 
 pub fn build_elf(prog: &crate::sir::Program, cx: &mut crate::tyctx::TyCtx, opts: crate::runtime::RuntimeOptions) -> Result<Vec<u8>, Vec<String>> {
     let native = crate::codegen::compile(prog, cx, crate::codegen::Target::Linux, opts)?;
     let entry = native.asm.label_pos(native.entry.expect("linux target has an entry")).unwrap();
-    if native.imports.is_empty() {
-        link(&native.asm.code, entry, &native.asm.relocs, native.data_size).map_err(|e| vec![e])
+    let mut image = if native.imports.is_empty() {
+        link(&native.asm.code, entry, &native.asm.relocs, native.data_size).map_err(|e| vec![e])?
     } else {
-        link_dynamic(&native.asm.code, entry, &native.asm.relocs, native.data_size, &native.imports).map_err(|e| vec![e])
+        link_dynamic(&native.asm.code, entry, &native.asm.relocs, native.data_size, &native.imports).map_err(|e| vec![e])?
+    };
+    if opts.debug {
+        add_debug(&mut image, entry, native.asm.code.len(), &native.debug);
     }
+    Ok(image)
 }
 
 /// Compile a program into a `freestanding` image: a static ELF executable without system calls whose
@@ -81,7 +85,83 @@ pub fn build_elf(prog: &crate::sir::Program, cx: &mut crate::tyctx::TyCtx, opts:
 pub fn build_freestanding(prog: &crate::sir::Program, cx: &mut crate::tyctx::TyCtx, opts: crate::runtime::RuntimeOptions) -> Result<Vec<u8>, Vec<String>> {
     let native = crate::codegen::compile(prog, cx, crate::codegen::Target::Freestanding, opts)?;
     let entry = native.asm.label_pos(native.entry.expect("freestanding target has an entry")).unwrap();
-    link(&native.asm.code, entry, &native.asm.relocs, native.data_size).map_err(|e| vec![e])
+    let mut image = link(&native.asm.code, entry, &native.asm.relocs, native.data_size).map_err(|e| vec![e])?;
+    if opts.debug {
+        add_debug(&mut image, entry, native.asm.code.len(), &native.debug);
+    }
+    Ok(image)
+}
+
+/// Append section headers to an image `link` or `link_dynamic` wrote, for debuggers and tools: the
+/// code as `.text`, the DWARF sections (`dwarf::sections`) and a symbol table of the functions. None
+/// of them is loaded. `entry` is the entry point's offset in the code, which tells where the code
+/// starts (file offsets are addresses).
+pub fn add_debug(o: &mut Vec<u8>, entry: usize, code_len: usize, d: &crate::dwarf::Debug) {
+    let base = u64::from_le_bytes(o[24..32].try_into().unwrap()) - entry as u64;
+    let mut shstr = vec![0u8];
+    let mut name = |s: &str| {
+        let at = shstr.len() as u32;
+        shstr.extend(s.as_bytes());
+        shstr.push(0);
+        at
+    };
+    // (name, type, flags, address, offset, size, link, info, alignment, entry size)
+    let mut headers: Vec<(u32, u32, u64, u64, u64, u64, u32, u32, u64, u64)> = vec![(0, 0, 0, 0, 0, 0, 0, 0, 0, 0)];
+    headers.push((name(".text"), 1, 6, base, base, code_len as u64, 0, 0, 16, 0));
+    let put = |o: &mut Vec<u8>, data: &[u8], align: usize| {
+        while o.len() % align != 0 {
+            o.push(0);
+        }
+        let at = o.len() as u64;
+        o.extend(data);
+        at
+    };
+    for (n, data) in crate::dwarf::sections(d, base, code_len as u64, true) {
+        let at = put(o, &data, 8);
+        let flags = if n == ".debug_str" { 0x30 } else { 0 };
+        headers.push((name(n), 1, flags, 0, at, data.len() as u64, 0, 0, 1, u64::from(n == ".debug_str")));
+    }
+    // The functions as local symbols of `.text`.
+    let mut strtab = vec![0u8];
+    let mut symtab = vec![0u8; 24];
+    for f in &d.funcs {
+        put32(&mut symtab, strtab.len() as u32);
+        strtab.extend(f.name.as_bytes());
+        strtab.push(0);
+        symtab.push(2); // STB_LOCAL, STT_FUNC
+        symtab.push(0);
+        put16(&mut symtab, 1);
+        put64(&mut symtab, base + f.start as u64);
+        put64(&mut symtab, (f.end - f.start) as u64);
+    }
+    let symtab_index = headers.len() as u32;
+    let at = put(o, &symtab, 8);
+    headers.push((name(".symtab"), 2, 0, 0, at, symtab.len() as u64, symtab_index + 1, d.funcs.len() as u32 + 1, 8, 24));
+    let at = put(o, &strtab, 1);
+    headers.push((name(".strtab"), 3, 0, 0, at, strtab.len() as u64, 0, 0, 1, 0));
+    let shstrndx = headers.len() as u16;
+    let n = name(".shstrtab");
+    let at = put(o, &shstr, 1);
+    headers.push((n, 3, 0, 0, at, shstr.len() as u64, 0, 0, 1, 0));
+    while o.len() % 8 != 0 {
+        o.push(0);
+    }
+    let shoff = o.len() as u64;
+    for (name, kind, flags, addr, offset, size, link, info, align, entsize) in &headers {
+        put32(o, *name);
+        put32(o, *kind);
+        put64(o, *flags);
+        put64(o, *addr);
+        put64(o, *offset);
+        put64(o, *size);
+        put32(o, *link);
+        put32(o, *info);
+        put64(o, *align);
+        put64(o, *entsize);
+    }
+    o[40..48].copy_from_slice(&shoff.to_le_bytes());
+    o[60..62].copy_from_slice(&(headers.len() as u16).to_le_bytes());
+    o[62..64].copy_from_slice(&shstrndx.to_le_bytes());
 }
 
 /// The dynamic loader of x86-64 Linux.
@@ -292,6 +372,42 @@ mod tests {
         assert_eq!(&b[entry + 7..entry + 11], &[0x48, 0x83, 0xE4, 0xF0]);
         // The string literal is present as a static object.
         assert!(b.windows(2).any(|w| w == b"hi"));
+    }
+
+    /// `-g` appends what debuggers read after the image, which stays the same: section headers for the
+    /// code, the DWARF sections and the symbols of the functions.
+    #[test]
+    fn debug_information_follows_the_image() {
+        let src = "use std.io\nfn sq(n: Int) !io {\n    io.print(\"{n}\")\n    if n > 1 {\n        sq(n - 1)\n    }\n}\npub fn main() !io {\n    sq(3)\n}\n";
+        let file = crate::source::SourceFile::new("t.sq", src);
+        let mut d = vec![];
+        let (prog, mut cx) = crate::driver::build(&file, &mut d, crate::lower::Options::default()).unwrap();
+        let plain = build_elf(&prog, &mut cx, Default::default()).unwrap();
+        let b = build_elf(&prog, &mut cx, crate::runtime::RuntimeOptions { debug: true, ..Default::default() }).unwrap();
+        assert_eq!(&b[..40], &plain[..40]);
+        assert_eq!(&b[64..plain.len()], &plain[64..]);
+        let (shoff, shnum, shstrndx) = (u64_at(&b, 40) as usize, u16_at(&b, 60) as usize, u16_at(&b, 62) as usize);
+        let u32_at = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+        let header = |i: usize| shoff + 64 * i;
+        let names = u64_at(&b, header(shstrndx) + 24) as usize;
+        let name = |i: usize| {
+            let o = names + u32_at(header(i)) as usize;
+            String::from_utf8(b[o..o + b[o..].iter().position(|&c| c == 0).unwrap()].to_vec()).unwrap()
+        };
+        let all: Vec<String> = (0..shnum).map(name).collect();
+        assert_eq!(all, ["", ".text", ".debug_abbrev", ".debug_info", ".debug_line", ".debug_str", ".debug_frame", ".symtab", ".strtab", ".shstrtab"]);
+        // `.text` is the code, where the entry point is.
+        let (text, size) = (u64_at(&b, header(1) + 24), u64_at(&b, header(1) + 32));
+        assert!((text..text + size).contains(&u64_at(&b, 24)));
+        // The symbols name the functions.
+        let (strtab, sym) = (u64_at(&b, header(8) + 24) as usize, u64_at(&b, header(7) + 24) as usize);
+        let syms: Vec<String> = (1..u64_at(&b, header(7) + 32) as usize / 24)
+            .map(|k| {
+                let o = strtab + u32_at(sym + 24 * k) as usize;
+                String::from_utf8(b[o..o + b[o..].iter().position(|&c| c == 0).unwrap()].to_vec()).unwrap()
+            })
+            .collect();
+        assert!(syms.contains(&"main".to_string()) && syms.contains(&"sq".to_string()), "{syms:?}");
     }
 
     /// The dynamic executable as the loader reads it: program headers, the

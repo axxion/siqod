@@ -5,6 +5,10 @@
 //! state), `.reloc` (an empty base-relocation
 //! block: the code is position independent, so the image supports ASLR without
 //! fixups). Timestamps are zero so identical input yields identical output.
+//! With a program database (`siq build -g`), the debug directory and its
+//! CodeView `RSDS` record (the PDB's GUID, age and file name) follow the code
+//! in `.text`, then the functions' unwind information (`unwind`), so that
+//! debuggers walk the stack.
 
 use crate::x64::{DATA_SYM, RelocKind, Reloc};
 
@@ -45,13 +49,77 @@ pub struct Image<'a> {
     pub imports: &'a [(&'a str, Vec<&'a str>)],
     /// Size of the zero-initialized writable data section.
     pub data_size: u32,
+    /// The file name of the program database (`pdb`) and the functions it describes, if there is one.
+    pub pdb: Option<(&'a str, &'a crate::dwarf::Debug)>,
 }
+
+/// The exception directory (`.pdata`: begin, end and unwind information of each function, relative to
+/// `base`, the address of the code) and the unwind information after it, at `at` from `base`. A
+/// prologue is described by its pushes and its stack allocation (`UNWIND_INFO` version 1 without a
+/// frame register: the stack pointer stays put in the body).
+pub fn unwind(d: &crate::dwarf::Debug, base: u32, at: u32) -> (Vec<u8>, Vec<u8>) {
+    use crate::dwarf::Step;
+    let (mut pdata, mut xdata) = (vec![], vec![]);
+    let xdata_at = at + 12 * d.funcs.len() as u32;
+    for f in &d.funcs {
+        let mut codes: Vec<u16> = vec![];
+        for &(pos, step) in f.steps.iter().rev() {
+            let off = (pos - f.start) as u16;
+            match step {
+                Step::Saved(r, _) => codes.push(off | (r.0 as u16) << 12),
+                Step::Alloc(n) if n <= 128 => codes.push(off | (2 | ((n / 8 - 1) as u16) << 4) << 8),
+                Step::Alloc(n) if n < 512 << 10 => {
+                    codes.push(off | 1 << 8);
+                    codes.push((n / 8) as u16);
+                }
+                Step::Alloc(n) => {
+                    codes.push(off | (1 | 1 << 4) << 8);
+                    codes.push(n as u16);
+                    codes.push((n >> 16) as u16);
+                }
+                Step::Cfa(..) => {}
+            }
+        }
+        for x in [base + f.start, base + f.end, base + xdata_at + xdata.len() as u32] {
+            pdata.extend(x.to_le_bytes());
+        }
+        xdata.extend([1, (f.body - f.start) as u8, codes.len() as u8, 0]);
+        if codes.len() % 2 == 1 {
+            codes.push(0);
+        }
+        for c in codes {
+            xdata.extend(c.to_le_bytes());
+        }
+    }
+    (pdata, xdata)
+}
+
+/// The GUID of the program database of `code`: the start of its SHA-256.
+pub fn guid(code: &[u8]) -> [u8; 16] {
+    crate::lock::sha256(code)[..16].try_into().unwrap()
+}
+
+/// Offset of the section headers in an image `link` writes.
+pub const SECTIONS_AT: usize = 0x40 + 4 + 20 + 240;
 
 /// Link into a PE32+ console executable.
 pub fn link(img: &Image) -> Result<Vec<u8>, String> {
     let headers_size = align(0x40 + 4 + 20 + 240 + 4 * 40, FILE_ALIGN);
     let text_rva = SECTION_ALIGN;
-    let text_size = img.code.len() as u32;
+    // The CodeView record: `RSDS`, GUID, age 1, the PDB's name.
+    let debug_at = (img.code.len() as u32).next_multiple_of(8);
+    let mut cv = vec![];
+    let (mut pdata, mut xdata, mut pdata_at) = (vec![], vec![], 0);
+    if let Some((name, d)) = img.pdb {
+        cv.extend(b"RSDS");
+        cv.extend(guid(img.code));
+        cv.extend(1u32.to_le_bytes());
+        cv.extend(name.as_bytes());
+        cv.push(0);
+        pdata_at = (debug_at + 28 + cv.len() as u32).next_multiple_of(4);
+        (pdata, xdata) = unwind(d, text_rva, pdata_at);
+    }
+    let text_size = if img.pdb.is_some() { pdata_at + (pdata.len() + xdata.len()) as u32 } else { img.code.len() as u32 };
     let idata_rva = align(text_rva + text_size.max(1), SECTION_ALIGN);
 
     // .idata contents, built relative to idata_rva.
@@ -206,6 +274,10 @@ pub fn link(img: &Image) -> Result<Vec<u8>, String> {
     let mut dirs = [(0u32, 0u32); 16];
     dirs[1] = (idata_rva, idt_size); // imports
     dirs[5] = (reloc_rva, reloc_data.len() as u32); // base relocations
+    if img.pdb.is_some() {
+        dirs[3] = (text_rva + pdata_at, pdata.len() as u32); // exceptions (unwind information)
+        dirs[6] = (text_rva + debug_at, 28); // debug
+    }
     dirs[12] = (idata_rva + iat_start, iat_size); // import address table
     for (rva, size) in dirs {
         o.u32(rva);
@@ -232,6 +304,17 @@ pub fn link(img: &Image) -> Result<Vec<u8>, String> {
     section(&mut o, b".reloc", reloc_data.len() as u32, reloc_rva, reloc_raw, reloc_ptr, 0x4200_0040);
     o.pad_to(text_ptr as usize);
     o.0.extend_from_slice(&code);
+    if img.pdb.is_some() {
+        // IMAGE_DEBUG_DIRECTORY: CodeView, the record right after it.
+        o.pad_to((text_ptr + debug_at) as usize);
+        for x in [0, 0, 0, 2, cv.len() as u32, text_rva + debug_at + 28, text_ptr + debug_at + 28] {
+            o.u32(x);
+        }
+        o.0.extend_from_slice(&cv);
+        o.pad_to((text_ptr + pdata_at) as usize);
+        o.0.extend_from_slice(&pdata);
+        o.0.extend_from_slice(&xdata);
+    }
     o.pad_to(idata_ptr as usize);
     o.0.extend_from_slice(&idata.0);
     o.pad_to(data_ptr as usize);
@@ -243,6 +326,17 @@ pub fn link(img: &Image) -> Result<Vec<u8>, String> {
 
 /// Compile a program into a Windows executable.
 pub fn build_exe(prog: &crate::sir::Program, cx: &mut crate::tyctx::TyCtx, opts: crate::runtime::RuntimeOptions) -> Result<Vec<u8>, Vec<String>> {
+    Ok(build(prog, cx, opts, None)?.0)
+}
+
+/// Compile a program into a Windows executable and its program database, which the executable
+/// names `pdb_name` (a file next to it).
+pub fn build_exe_and_pdb(prog: &crate::sir::Program, cx: &mut crate::tyctx::TyCtx, opts: crate::runtime::RuntimeOptions, pdb_name: &str) -> Result<(Vec<u8>, Vec<u8>), Vec<String>> {
+    let (image, pdb) = build(prog, cx, opts, Some(pdb_name))?;
+    Ok((image, pdb.unwrap()))
+}
+
+fn build(prog: &crate::sir::Program, cx: &mut crate::tyctx::TyCtx, opts: crate::runtime::RuntimeOptions, pdb: Option<&str>) -> Result<(Vec<u8>, Option<Vec<u8>>), Vec<String>> {
     let native = crate::codegen::compile(prog, cx, crate::codegen::Target::Windows, opts)?;
     let entry = native.asm.label_pos(native.entry.expect("windows target has an entry")).unwrap();
     let (imports, remap) = group_imports(&native.imports);
@@ -254,7 +348,12 @@ pub fn build_exe(prog: &crate::sir::Program, cx: &mut crate::tyctx::TyCtx, opts:
         }
     }
     let imports: Vec<(&str, Vec<&str>)> = imports.iter().map(|(d, fs)| (d.as_str(), fs.iter().map(String::as_str).collect())).collect();
-    link(&Image { code: &native.asm.code, relocs: &relocs, entry, imports: &imports, data_size: native.data_size }).map_err(|e| vec![e])
+    let image = link(&Image { code: &native.asm.code, relocs: &relocs, entry, imports: &imports, data_size: native.data_size, pdb: pdb.map(|n| (n, &native.debug)) }).map_err(|e| vec![e])?;
+    let pdb = pdb.map(|_| {
+        let sections = &image[SECTIONS_AT..SECTIONS_AT + 4 * 40];
+        crate::pdb::msf(&crate::pdb::streams(&native.debug, native.asm.code.len() as u32, sections, guid(&native.asm.code)))
+    });
+    Ok((image, pdb))
 }
 
 /// The DLL providing a library: `c` is the C runtime.

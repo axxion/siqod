@@ -57,7 +57,7 @@ fn reference_solutions_run_natively() {
         let file = SourceFile::new(format!("{task}.sq"), src);
         let mut diags = vec![];
         let (prog, mut cx) = driver::build(&file, &mut diags, Options::default()).unwrap();
-        let opts = siqod::runtime::RuntimeOptions { check_leaks: true };
+        let opts = siqod::runtime::RuntimeOptions { check_leaks: true, debug: false };
         let bytes = siqod::codegen::executable(&prog, &mut cx, siqod::codegen::Target::host(), opts);
         let bytes = bytes.unwrap_or_else(|e| panic!("{task}: {}", e.join("\n")));
         let exe = dir.join(format!("{task}.exe"));

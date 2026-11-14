@@ -48,6 +48,8 @@ pub mod data {
 pub struct RuntimeOptions {
     /// Report objects still alive at exit and exit with `LEAK_EXIT`.
     pub check_leaks: bool,
+    /// Add debug information for debuggers (`siq build -g`; not loaded, so the program is the same).
+    pub debug: bool,
 }
 
 fn bump_live(a: &mut Asm, delta: i32) {
@@ -117,19 +119,26 @@ fn write_str(a: &mut Asm, ptr: Reg) {
     a.call_m(Mem::Sym(WRITE_FILE));
 }
 
+/// Frames a trace prints at most (a stack overflow has many).
+const TRACE_FRAMES: i64 = 32;
+
 /// The call trace of a trap, one `  in NAME at FILE:LINE` line per function, from the table of
 /// return addresses `codegen::trace_table` lays out at `rt.trace` (see there). r12 holds where the
 /// return address into the trapping function is (0: no trace); the first known one is searched
-/// for in the 16 words above, so traps inside runtime helpers find their caller. Uses rbx and
-/// r12-r15, which the output routine `write` (of a string object in rax) keeps; rsp has 128 bytes
-/// of frame, its upper half a buffer for the line number.
+/// for in the 16 words above, so traps inside runtime helpers find their caller. For a crash, r14
+/// holds the faulting instruction (0 otherwise) and r12 the stack pointer at the fault: the function
+/// whose code holds it comes first, without a line, then its callers. Code inlined into a function
+/// prints a frame for each inlined call, innermost first. Uses rbx and r12-r15, which the output
+/// routine `write` (of a string object in rax) keeps; rsp has 128 bytes of frame, the top of the
+/// stack at +56, a buffer for the line number below +120 and the count of frames left at +120.
 fn emit_trace(a: &mut Asm, rt: Runtime, strings: &mut Strings, newline: Label, windows: bool, write: impl Fn(&mut Asm, Reg)) {
-    let (inn, at, colon) = (strings.get(a, "  in "), strings.get(a, " at "), strings.get(a, ":"));
+    let (inn, at, colon, more) = (strings.get(a, "  in "), strings.get(a, " at "), strings.get(a, ":"), strings.get(a, "  ..."));
     let (find, scan, walk, noline, digit, done) = (a.new_label(), a.new_label(), a.new_label(), a.new_label(), a.new_label(), a.new_label());
+    let (frame, last, print, after, caller, crashed, cut) = (a.new_label(), a.new_label(), a.new_label(), a.new_label(), a.new_label(), a.new_label(), a.new_label());
     a.test_rr(Size::B64, Reg::R12, Reg::R12);
     a.jcc(Cond::E, done);
     // The top of the stack (nothing at or above it is read), at [rsp+56]: the thread's stack base
-    // from the TEB on Windows; on Linux the stack pointer at entry, and a trap on another stack
+    // from the TEB on Windows; elsewhere the stack pointer at entry, and a trap on another stack
     // prints no trace.
     if windows {
         a.data(&[0x65, 0x48, 0x8B, 0x04, 0x25, 0x08, 0, 0, 0]); // mov rax, gs:[8]
@@ -137,13 +146,46 @@ fn emit_trace(a: &mut Asm, rt: Runtime, strings: &mut Strings, newline: Label, w
         a.load(Size::B64, Reg::RAX, Mem::data(data::START));
         a.alu_rr(Alu::Cmp, Size::B64, Reg::R12, Reg::RAX);
         a.jcc(Cond::Ae, done);
-        a.lea(Reg::RCX, Mem::base(Reg::RAX, -(8 << 20)));
+        a.lea(Reg::RCX, Mem::base(Reg::RAX, -(1 << 30)));
         a.alu_rr(Alu::Cmp, Size::B64, Reg::R12, Reg::RCX);
         a.jcc(Cond::B, done);
     }
     a.store(Size::B64, Mem::base(Reg::RSP, 56), Reg::RAX);
+    a.store_imm(Size::B64, Mem::base(Reg::RSP, 120), TRACE_FRAMES as i32);
     a.lea(Reg::R13, Mem::Label(rt.trace));
     a.mov_ri(Reg::R15, 16);
+    a.test_rr(Size::B64, Reg::R14, Reg::R14);
+    a.jcc(Cond::E, scan);
+    // A crash: the function whose code holds r14 (rbx: its record), printed without a line (r14 at
+    // the table's start, whose third word is 0, stands for a position without a file). Outside the
+    // functions (in a runtime helper) the caller is searched for further.
+    let (lp, next, found, unknown) = (a.new_label(), a.new_label(), a.new_label(), a.new_label());
+    a.lea(Reg::RCX, Mem::Label(rt.code));
+    a.alu_rr(Alu::Sub, Size::B64, Reg::R14, Reg::RCX);
+    a.mov_rr(Size::B64, Reg::RAX, Reg::R14);
+    a.shift_ri(Shift::Shr, Size::B64, Reg::RAX, 32);
+    a.test_rr(Size::B64, Reg::RAX, Reg::RAX);
+    a.jcc(Cond::Ne, unknown);
+    a.load(Size::B32, Reg::RAX, Mem::base(Reg::R13, 0));
+    a.imul_rri(Size::B64, Reg::RAX, Reg::RAX, 24);
+    a.lea(Reg::RBX, Mem::indexed(Reg::R13, Reg::RAX, 1, 16));
+    a.load(Size::B32, Reg::RCX, Mem::base(Reg::R13, 4));
+    a.bind(lp);
+    a.test_rr(Size::B64, Reg::RCX, Reg::RCX);
+    a.jcc(Cond::E, unknown);
+    a.alu_rm(Alu::Cmp, Size::B32, Reg::R14, Mem::base(Reg::RBX, 8));
+    a.jcc(Cond::B, next);
+    a.alu_rm(Alu::Cmp, Size::B32, Reg::R14, Mem::base(Reg::RBX, 12));
+    a.jcc(Cond::B, found);
+    a.bind(next);
+    a.alu_ri(Alu::Add, Size::B64, Reg::RBX, 16);
+    a.alu_ri(Alu::Sub, Size::B64, Reg::RCX, 1);
+    a.jmp(lp);
+    a.bind(found);
+    a.mov_rr(Size::B64, Reg::R14, Reg::R13);
+    a.jmp(print);
+    a.bind(unknown);
+    a.mov_ri(Reg::R15, 64);
     a.bind(scan);
     a.call(find);
     a.test_rr(Size::B64, Reg::RAX, Reg::RAX);
@@ -152,15 +194,30 @@ fn emit_trace(a: &mut Asm, rt: Runtime, strings: &mut Strings, newline: Label, w
     a.alu_ri(Alu::Sub, Size::B64, Reg::R15, 1);
     a.jcc(Cond::Ne, scan);
     a.jmp(done);
-    // r14: the site; rbx: its function's record. A function without a name prints no line.
-    let caller = a.new_label();
+    // r15: the site; r14: the position printed (the site, then each inlined call's); rbx: the record
+    // whose name is printed (each inlined call's callee, then the function's).
     a.bind(walk);
+    a.mov_rr(Size::B64, Reg::R15, Reg::RAX);
     a.mov_rr(Size::B64, Reg::R14, Reg::RAX);
-    a.load(Size::B32, Reg::RAX, Mem::base(Reg::R14, 4));
+    a.load(Size::B32, Reg::RAX, Mem::base(Reg::R15, 20));
+    a.bind(frame);
+    a.test_rr(Size::B64, Reg::RAX, Reg::RAX);
+    a.jcc(Cond::E, last);
     a.lea(Reg::RBX, Mem::indexed(Reg::R13, Reg::RAX, 1, 0));
+    a.jmp(print);
+    a.bind(last);
+    a.load(Size::B32, Reg::RAX, Mem::base(Reg::R15, 4));
+    a.lea(Reg::RBX, Mem::indexed(Reg::R13, Reg::RAX, 1, 0));
+    // A frame without a name prints no line; after `TRACE_FRAMES` lines the trace ends in `...`.
+    a.bind(print);
     a.load(Size::B32, Reg::RAX, Mem::base(Reg::RBX, 0));
     a.test_rr(Size::B64, Reg::RAX, Reg::RAX);
-    a.jcc(Cond::E, caller);
+    a.jcc(Cond::E, after);
+    a.load(Size::B64, Reg::RAX, Mem::base(Reg::RSP, 120));
+    a.test_rr(Size::B64, Reg::RAX, Reg::RAX);
+    a.jcc(Cond::E, cut);
+    a.alu_ri(Alu::Sub, Size::B64, Reg::RAX, 1);
+    a.store(Size::B64, Mem::base(Reg::RSP, 120), Reg::RAX);
     a.lea(Reg::RAX, Mem::Label(inn));
     write(a, Reg::RAX);
     a.load(Size::B32, Reg::RAX, Mem::base(Reg::RBX, 0));
@@ -197,9 +254,20 @@ fn emit_trace(a: &mut Asm, rt: Runtime, strings: &mut Strings, newline: Label, w
     a.bind(noline);
     a.lea(Reg::RAX, Mem::Label(newline));
     write(a, Reg::RAX);
+    // Next: the crashed function's caller, the call an inlined one is inlined into, or the caller.
+    a.bind(after);
+    a.alu_rr(Alu::Cmp, Size::B64, Reg::R14, Reg::R13);
+    a.jcc(Cond::E, crashed);
+    a.load(Size::B32, Reg::RAX, Mem::base(Reg::R15, 4));
+    a.lea(Reg::RAX, Mem::indexed(Reg::R13, Reg::RAX, 1, 0));
+    a.alu_rr(Alu::Cmp, Size::B64, Reg::RBX, Reg::RAX);
+    a.jcc(Cond::E, caller);
+    a.mov_rr(Size::B64, Reg::R14, Reg::RBX);
+    a.load(Size::B32, Reg::RAX, Mem::base(Reg::RBX, 4));
+    a.jmp(frame);
     // The caller: above the stack arguments of the call and the function's frame.
     a.bind(caller);
-    a.load(Size::B32, Reg::RAX, Mem::base(Reg::R14, 16));
+    a.load(Size::B32, Reg::RAX, Mem::base(Reg::R15, 16));
     a.alu_rr(Alu::Add, Size::B64, Reg::R12, Reg::RAX);
     a.load(Size::B32, Reg::RAX, Mem::base(Reg::RBX, 4));
     a.alu_rr(Alu::Add, Size::B64, Reg::R12, Reg::RAX);
@@ -207,6 +275,25 @@ fn emit_trace(a: &mut Asm, rt: Runtime, strings: &mut Strings, newline: Label, w
     a.call(find);
     a.test_rr(Size::B64, Reg::RAX, Reg::RAX);
     a.jcc(Cond::Ne, walk);
+    a.jmp(done);
+    // The crashed function's return address: at its depth above the stack pointer in the body;
+    // nearer in the prologue (or farther by the pending pushes of the AArch64 translation).
+    a.bind(crashed);
+    a.load(Size::B32, Reg::RAX, Mem::base(Reg::RBX, 4));
+    a.alu_rr(Alu::Add, Size::B64, Reg::R12, Reg::RAX);
+    a.call(find);
+    a.test_rr(Size::B64, Reg::RAX, Reg::RAX);
+    a.jcc(Cond::Ne, walk);
+    a.load(Size::B32, Reg::RAX, Mem::base(Reg::RBX, 4));
+    a.alu_rr(Alu::Sub, Size::B64, Reg::R12, Reg::RAX);
+    a.shift_ri(Shift::Shr, Size::B64, Reg::RAX, 3);
+    a.lea(Reg::R15, Mem::base(Reg::RAX, 33));
+    a.jmp(scan);
+    a.bind(cut);
+    a.lea(Reg::RAX, Mem::Label(more));
+    write(a, Reg::RAX);
+    a.lea(Reg::RAX, Mem::Label(newline));
+    write(a, Reg::RAX);
     a.jmp(done);
     // find: rax = the site whose return address is at [r12], or 0.
     let (lp, hit, miss) = (a.new_label(), a.new_label(), a.new_label());
@@ -219,7 +306,7 @@ fn emit_trace(a: &mut Asm, rt: Runtime, strings: &mut Strings, newline: Label, w
     a.lea(Reg::RCX, Mem::Label(rt.code));
     a.alu_rr(Alu::Sub, Size::B64, Reg::RAX, Reg::RCX);
     a.load(Size::B32, Reg::RCX, Mem::base(Reg::R13, 0));
-    a.lea(Reg::RDX, Mem::base(Reg::R13, 8));
+    a.lea(Reg::RDX, Mem::base(Reg::R13, 16));
     a.bind(lp);
     a.test_rr(Size::B64, Reg::RCX, Reg::RCX);
     a.jcc(Cond::E, miss);
@@ -252,6 +339,7 @@ pub fn emit_windows(a: &mut Asm, main: Label, rt: Runtime, strings: &mut Strings
     let overflow = strings.get(a, "stack overflow: recursion too deep");
     let fault = strings.get(a, "invalid memory access");
     let filter = a.new_label();
+    let crash = a.new_label();
 
     // Entry: called like a function, so rsp is 8 mod 16.
     a.align(16, 0xCC);
@@ -285,16 +373,17 @@ pub fn emit_windows(a: &mut Asm, main: Label, rt: Runtime, strings: &mut Strings
     a.call_m(Mem::Sym(EXIT_PROCESS));
     a.int3();
 
-    // The exception handler: rcx = EXCEPTION_POINTERS. Reports through `trap`, which exits.
+    // The exception handler: rcx = EXCEPTION_POINTERS. Reports through `trap`, which exits, with the
+    // trace from the faulting instruction and stack pointer of the context record.
     a.align(16, 0xCC);
     a.bind(filter);
-    let (access, other) = (a.new_label(), a.new_label());
+    let (access, other, fatal) = (a.new_label(), a.new_label(), a.new_label());
     a.load(Size::B64, Reg::RAX, Mem::base(Reg::RCX, 0));
     a.load(Size::B32, Reg::RAX, Mem::base(Reg::RAX, 0));
     a.alu_ri(Alu::Cmp, Size::B32, Reg::RAX, 0xC000_00FDu32 as i32); // EXCEPTION_STACK_OVERFLOW
     a.jcc(Cond::Ne, access);
     a.lea(Reg::RDI, Mem::Label(overflow));
-    a.call(rt.trap);
+    a.jmp(fatal);
     a.bind(access);
     // Access violation, in-page error, illegal or privileged instruction: fatal. Anything
     // else (a foreign library's own exceptions, breakpoints) is not ours to stop.
@@ -303,12 +392,18 @@ pub fn emit_windows(a: &mut Asm, main: Label, rt: Runtime, strings: &mut Strings
         a.alu_ri(Alu::Cmp, Size::B32, Reg::RAX, code as i32);
         a.jcc(Cond::Ne, next);
         a.lea(Reg::RDI, Mem::Label(fault));
-        a.call(rt.trap);
+        a.jmp(fatal);
         a.bind(next);
     }
     a.bind(other);
     a.mov_ri(Reg::RAX, 0); // EXCEPTION_CONTINUE_SEARCH
     a.ret();
+    // CONTEXT: Rsp at 0x98, Rip at 0xF8.
+    a.bind(fatal);
+    a.load(Size::B64, Reg::RAX, Mem::base(Reg::RCX, 8));
+    a.load(Size::B64, Reg::R12, Mem::base(Reg::RAX, 0x98));
+    a.load(Size::B64, Reg::R14, Mem::base(Reg::RAX, 0xF8));
+    a.jmp(crash);
 
     // print(rdi: Str): the text and a newline on stdout.
     a.align(16, 0xCC);
@@ -324,8 +419,11 @@ pub fn emit_windows(a: &mut Asm, main: Label, rt: Runtime, strings: &mut Strings
     // trap(rdi: Str): "error: <message>" on stderr, exit with TRAP_EXIT.
     a.align(16, 0xCC);
     a.bind(rt.trap);
-    // r12: where the return address into the trapping function is, for the trace.
+    // r12: where the return address into the trapping function is, for the trace; r14: no crash.
     a.mov_rr(Size::B64, Reg::R12, Reg::RSP);
+    a.mov_ri(Reg::R14, 0);
+    // A crash: r12 and r14 from the handler.
+    a.bind(crash);
     a.mov_ri(Reg::RSI, TRAP_EXIT);
     let common = a.new_label();
     a.jmp(common);
@@ -484,6 +582,8 @@ const SYS_MMAP: i64 = 9;
 const SYS_MUNMAP: i64 = 11;
 const SYS_MREMAP: i64 = 25;
 const SYS_EXIT_GROUP: i64 = 231;
+const SYS_SIGALTSTACK: i64 = 131;
+const SYS_RT_SIGACTION: i64 = 13;
 const CHUNK: i64 = 1 << 20;
 /// Blocks start with a 16-byte header: size class (or `LARGE`) and, for large
 /// blocks, the mapping size; free blocks keep the free-list link in the second word.
@@ -536,6 +636,9 @@ pub fn emit_linux(a: &mut Asm, main: Label, rt: Runtime, strings: &mut Strings, 
     let prefix = strings.get(a, "error: ");
     let leaked = strings.get(a, "memory leaked: objects are still alive at exit");
     let oom = strings.get(a, "out of memory");
+    let overflow = strings.get(a, "stack overflow: recursion too deep");
+    let fault = strings.get(a, "invalid memory access");
+    let (handler, crash) = (a.new_label(), a.new_label());
 
     // Entry: the kernel starts us with rsp 16-byte aligned (not via a call),
     // pointing at argc, argv and envp.
@@ -544,6 +647,37 @@ pub fn emit_linux(a: &mut Asm, main: Label, rt: Runtime, strings: &mut Strings, 
     a.bind(entry);
     a.store(Size::B64, Mem::data(data::START), Reg::RSP);
     a.alu_ri(Alu::And, Size::B64, Reg::RSP, -16);
+    // A crash (a stack that ran out, a wild pointer) ends in an error message, the trace and exit
+    // code 101, like any other trap: SIGSEGV and SIGBUS run `handler` on a stack of its own.
+    let no_stack = a.new_label();
+    a.alu_ri(Alu::Sub, Size::B64, Reg::RSP, 64);
+    a.mov_ri(Reg::RSI, ALT_STACK);
+    linux_mmap(a, no_stack);
+    // stack_t { sp, flags: i32, size }
+    a.store(Size::B64, Mem::base(Reg::RSP, 0), Reg::RAX);
+    a.store_imm(Size::B64, Mem::base(Reg::RSP, 8), 0);
+    a.mov_ri(Reg::RAX, ALT_STACK);
+    a.store(Size::B64, Mem::base(Reg::RSP, 16), Reg::RAX);
+    a.mov_rr(Size::B64, Reg::RDI, Reg::RSP);
+    a.mov_ri(Reg::RSI, 0);
+    a.mov_ri(Reg::RAX, SYS_SIGALTSTACK);
+    a.syscall();
+    // struct sigaction { handler, flags = SA_SIGINFO | SA_ONSTACK | SA_RESTORER, restorer, mask };
+    // the handler never returns, but the kernel wants a restorer.
+    a.lea(Reg::RAX, Mem::Label(handler));
+    a.store(Size::B64, Mem::base(Reg::RSP, 24), Reg::RAX);
+    a.store_imm(Size::B64, Mem::base(Reg::RSP, 32), 0x0C00_0004);
+    a.store(Size::B64, Mem::base(Reg::RSP, 40), Reg::RAX);
+    a.store_imm(Size::B64, Mem::base(Reg::RSP, 48), 0);
+    for signal in [11, 7] {
+        a.mov_ri(Reg::RDI, signal);
+        a.lea(Reg::RSI, Mem::base(Reg::RSP, 24));
+        a.mov_ri(Reg::RDX, 0);
+        a.mov_ri(Reg::R10, 8);
+        a.mov_ri(Reg::RAX, SYS_RT_SIGACTION);
+        a.syscall();
+    }
+    a.alu_ri(Alu::Add, Size::B64, Reg::RSP, 64);
     a.call(main);
     if opts.check_leaks {
         let ok = a.new_label();
@@ -559,13 +693,34 @@ pub fn emit_linux(a: &mut Asm, main: Label, rt: Runtime, strings: &mut Strings, 
     a.mov_ri(Reg::RAX, SYS_EXIT_GROUP);
     a.syscall();
     a.int3();
-    emit_linux_routines(a, rt, strings, newline, prefix, oom, true);
+    a.bind(no_stack);
+    a.lea(Reg::RDI, Mem::Label(oom));
+    a.call(rt.trap);
+
+    // handler(rdi: signal, rsi: siginfo, rdx: ucontext): a fault within 64 KiB of the faulting
+    // code's stack pointer is a stack overflow. The trace starts at the faulting instruction and
+    // stack pointer (rip and rsp of the saved registers, at 168 and 160).
+    a.align(16, 0xCC);
+    a.bind(handler);
+    let other = a.new_label();
+    a.load(Size::B64, Reg::R12, Mem::base(Reg::RDX, 160));
+    a.load(Size::B64, Reg::R14, Mem::base(Reg::RDX, 168));
+    a.mov_rr(Size::B64, Reg::RAX, Reg::R12);
+    a.alu_rm(Alu::Sub, Size::B64, Reg::RAX, Mem::base(Reg::RSI, 16));
+    a.alu_ri(Alu::Add, Size::B64, Reg::RAX, 1 << 16);
+    a.alu_ri(Alu::Cmp, Size::B64, Reg::RAX, 2 << 16);
+    a.jcc(Cond::Ae, other);
+    a.lea(Reg::RDI, Mem::Label(overflow));
+    a.jmp(crash);
+    a.bind(other);
+    a.lea(Reg::RDI, Mem::Label(fault));
+    a.jmp(crash);
+    emit_linux_routines(a, rt, strings, newline, prefix, oom, crash);
     entry
 }
 
 /// `print`, `trap`, `alloc` and `free` over Linux system calls.
-/// `trace`: the trap prints the call trace (not on macOS yet: the stack walk assumes x86-64 frames).
-fn emit_linux_routines(a: &mut Asm, rt: Runtime, strings: &mut Strings, newline: Label, prefix: Label, oom: Label, trace: bool) {
+fn emit_linux_routines(a: &mut Asm, rt: Runtime, strings: &mut Strings, newline: Label, prefix: Label, oom: Label, crash: Label) {
     // print(rdi: Str)
     a.align(16, 0xCC);
     a.bind(rt.print);
@@ -577,10 +732,13 @@ fn emit_linux_routines(a: &mut Asm, rt: Runtime, strings: &mut Strings, newline:
     a.pop(Reg::RBX);
     a.ret();
 
-    // trap(rdi: Str) / trap_code(rdi: Str, rsi: exit code)
+    // trap(rdi: Str) / trap_code(rdi: Str, rsi: exit code); `crash` is `trap` with r12 and r14 set
+    // by the crash handler (see `emit_trace`).
     a.align(16, 0xCC);
     a.bind(rt.trap);
     a.mov_rr(Size::B64, Reg::R12, Reg::RSP);
+    a.mov_ri(Reg::R14, 0);
+    a.bind(crash);
     a.mov_ri(Reg::RSI, TRAP_EXIT);
     let common = a.new_label();
     a.jmp(common);
@@ -596,9 +754,7 @@ fn emit_linux_routines(a: &mut Asm, rt: Runtime, strings: &mut Strings, newline:
     linux_write_all(a, 2, Reg::RBX);
     a.lea(Reg::R10, Mem::Label(newline));
     linux_write_all(a, 2, Reg::R10);
-    if trace {
-        emit_trace(a, rt, strings, newline, false, |a, r| linux_write_all(a, 2, r));
-    }
+    emit_trace(a, rt, strings, newline, false, |a, r| linux_write_all(a, 2, r));
     a.mov_rr(Size::B64, Reg::RDI, Reg::RBP);
     a.mov_ri(Reg::RAX, SYS_EXIT_GROUP);
     a.syscall();
@@ -785,6 +941,7 @@ pub fn emit_freestanding(a: &mut Asm, main: Label, rt: Runtime, strings: &mut St
     a.align(16, 0xCC);
     a.bind(rt.trap);
     a.mov_rr(Size::B64, Reg::R12, Reg::RSP);
+    a.mov_ri(Reg::R14, 0);
     a.mov_ri(Reg::RSI, TRAP_EXIT);
     let common = a.new_label();
     a.jmp(common);
@@ -950,7 +1107,7 @@ pub fn emit_macos(a: &mut Asm, main: Label, rt: Runtime, strings: &mut Strings, 
     let oom = strings.get(a, "out of memory");
     let overflow = strings.get(a, "stack overflow: recursion too deep");
     let fault = strings.get(a, "invalid memory access");
-    let handler = a.new_label();
+    let (handler, crash) = (a.new_label(), a.new_label());
 
     // Entry: main(argc, argv, envp) from dyld; argc sits before argv as on the Linux initial stack.
     a.align(16, 0xCC);
@@ -1005,25 +1162,29 @@ pub fn emit_macos(a: &mut Asm, main: Label, rt: Runtime, strings: &mut Strings, 
     a.call(rt.trap);
 
     // handler(rdi: signal, rsi: siginfo, rdx: ucontext): a fault within 64 KiB of the
-    // faulting code's stack pointer (x28 in the saved registers) is a stack overflow.
+    // faulting code's stack pointer (x28 in the saved registers) is a stack overflow. The trace
+    // starts at the faulting instruction and stack pointer (pc at 272 and x28 at 240 of the
+    // machine context).
     a.align(16, 0xCC);
     a.bind(handler);
     a.c_entry();
     let other = a.new_label();
     a.load(Size::B64, Reg::RAX, Mem::base(Reg::RDX, 48));
-    a.load(Size::B64, Reg::RAX, Mem::base(Reg::RAX, 16 + 8 * 28));
+    a.load(Size::B64, Reg::R12, Mem::base(Reg::RAX, 16 + 8 * 28));
+    a.load(Size::B64, Reg::R14, Mem::base(Reg::RAX, 272));
+    a.mov_rr(Size::B64, Reg::RAX, Reg::R12);
     a.alu_rm(Alu::Sub, Size::B64, Reg::RAX, Mem::base(Reg::RSI, 24));
     a.alu_ri(Alu::Add, Size::B64, Reg::RAX, 1 << 16);
     a.alu_ri(Alu::Cmp, Size::B64, Reg::RAX, 2 << 16);
     a.jcc(Cond::Ae, other);
     a.lea(Reg::RDI, Mem::Label(overflow));
-    a.call(rt.trap);
+    a.jmp(crash);
     a.bind(other);
     a.lea(Reg::RDI, Mem::Label(fault));
-    a.call(rt.trap);
+    a.jmp(crash);
 
     emit_shim(a);
-    emit_linux_routines(a, rt, strings, newline, prefix, oom, false);
+    emit_linux_routines(a, rt, strings, newline, prefix, oom, crash);
     entry
 }
 
@@ -1267,7 +1428,7 @@ mod tests {
         let main = a.new_label();
         a.bind(main);
         body(&mut a, rt, &mut strings);
-        let opts = RuntimeOptions { check_leaks: true };
+        let opts = RuntimeOptions { check_leaks: true, debug: false };
         #[cfg(windows)]
         let entry = emit_windows(&mut a, main, rt, &mut strings, opts);
         #[cfg(target_os = "linux")]
@@ -1283,6 +1444,7 @@ mod tests {
             entry,
             imports: &[("kernel32.dll", WINDOWS_IMPORTS.to_vec())],
             data_size: data::SIZE,
+            pdb: None,
         })
         .unwrap();
         #[cfg(target_os = "linux")]

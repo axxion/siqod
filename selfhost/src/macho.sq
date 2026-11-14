@@ -9,6 +9,7 @@ use pkg.x64
 use pkg.a64
 use pkg.bytes
 use pkg.sha256
+use pkg.dwarf
 // Segments are aligned to the 16 KiB pages of Apple Silicon.
 const PAGE=16384
 const BASE=4294967296
@@ -77,7 +78,10 @@ o.push((v>>(56-8*k))&255)
 }
 /// Link code into a Mach-O executable. `imports` are (library, function) per import symbol;
 /// relocations refer to them or to the data section.
-pub fn link(code:List[Int],entry:Int,relocs:List[x64.Reloc],data_size:Int,imports:List[(Str,Str)])->Res[List[Int],Str]{
+// With `debug`, the image also has the functions of `dbg` as local symbols and the DWARF sections
+// (`dwarf.sections`, without frames: the AArch64 frames are the translation's) in a `__DWARF` segment
+// before `__LINKEDIT`, which is not loaded.
+pub fn link(code:List[Int],entry:Int,relocs:List[x64.Reloc],data_size:Int,imports:List[(Str,Str)],debug:Bool,dbg:dwarf.Debug)->Res[List[Int],Str]{
 var dylibs:List[Str]=[]
 for im in imports{
 let d=dylib(im.0)
@@ -85,8 +89,12 @@ if not dylibs.contains(d){
 dylibs.push(d)
 }
 }
-let ncmds=11+dylibs.len()
+let dwarf_names=[".debug_abbrev",".debug_info",".debug_line",".debug_str"]
+let ncmds=11+dylibs.len()+(if debug{1}else{0})
 var sizeofcmds=72+152+232+72+16+24+80+32+24+24+16
+if debug{
+sizeofcmds+=72+80*dwarf_names.len()
+}
 for d in dylibs{
 sizeofcmds+=cmd_size(d)
 }
@@ -99,7 +107,21 @@ let data_off=bytes.next_multiple(got_size,64)
 let data_vm=BASE+text_size
 let data_vmsize=bytes.next_multiple(data_off+room,PAGE)
 let data_filesize=bytes.next_multiple(got_size,PAGE)
-let link_off=text_size+data_filesize
+// __DWARF: the sections one after the other, 8-aligned.
+let dwarf_off=text_size+data_filesize
+var dw:List[Int]=[]
+var dwarf_at:List[(Int,Int)]=[]
+if debug{
+for sec in dwarf.sections(dbg,BASE+code_off,code.len(),false){
+while dw.len()%8!=0{
+dw.push(0)
+}
+dwarf_at.push((dw.len(),sec.1.len()))
+bytes.put_all(mut dw,sec.1)
+}
+}
+let dwarf_size=bytes.next_multiple(dw.len(),PAGE)
+let link_off=dwarf_off+dwarf_size
 // Resolve relocations: everything is PC-relative within the image.
 var image=code
 for r in relocs{
@@ -197,10 +219,30 @@ let last_in_page=i+1==imports.len()or(8*(i+1))%PAGE==0
 let next=if last_in_page{0}else{2}
 bytes.put64(mut got,(1<<63)|(next<<51)|i)
 }
-// __LINKEDIT: fixups, an empty string table, then the signature.
+// __LINKEDIT: fixups, the symbols (with `debug`) and their names, then the signature.
+var nlist:List[Int]=[]
+var strings=[0,0,0,0,0,0,0,0]
+if debug{
+strings=[0]
+for f in dbg.funcs{
+bytes.put32(mut nlist,strings.len())
+bytes.put_str(mut strings,f.name)
+strings.push(0)
+// N_SECT, local, in __text
+nlist.push(14)
+nlist.push(1)
+bytes.put16(mut nlist,0)
+bytes.put64(mut nlist,BASE+code_off+f.start)
+}
+while strings.len()%8!=0{
+strings.push(0)
+}
+}
+let nsyms=nlist.len()/16
 let fixups_off=link_off
-let strings_off=fixups_off+fixups.len()
-let sig_off=bytes.next_multiple(strings_off+8,16)
+let symbols_off=fixups_off+fixups.len()
+let strings_off=symbols_off+nlist.len()
+let sig_off=bytes.next_multiple(strings_off+strings.len(),16)
 let slots=(sig_off+4095)/4096
 let cd_size=88+IDENT.byte_len()+1+32*slots
 let sig_size=bytes.next_multiple(20+cd_size,16)
@@ -223,7 +265,18 @@ section(mut o,"__text","__TEXT",BASE+code_off,code.len(),code_off,4,2147484672)
 segment(mut o,"__DATA",data_vm,data_vmsize,text_size,data_filesize,3,2)
 section(mut o,"__got","__DATA",data_vm,got_size,text_size,3,0)
 section(mut o,"__bss","__DATA",data_vm+data_off,room,0,6,1)
-segment(mut o,"__LINKEDIT",data_vm+data_vmsize,bytes.next_multiple(link_size,PAGE),link_off,link_size,1,0)
+var link_vm=data_vm+data_vmsize
+if debug{
+segment(mut o,"__DWARF",link_vm,dwarf_size,dwarf_off,dwarf_size,0,dwarf_names.len())
+for k in 0..dwarf_names.len(){
+let at=dwarf_at[k]
+let name=dwarf_names[k]
+let sname="__"+name.byte_slice(1,name.byte_len())
+section(mut o,sname,"__DWARF",link_vm+at.0,at.1,dwarf_off+at.0,0,33554432)
+}
+link_vm+=dwarf_size
+}
+segment(mut o,"__LINKEDIT",link_vm,bytes.next_multiple(link_size,PAGE),link_off,link_size,1,0)
 // LC_DYLD_CHAINED_FIXUPS
 bytes.put32(mut o,2147483700)
 bytes.put32(mut o,16)
@@ -232,14 +285,17 @@ bytes.put32(mut o,fixups.len())
 // LC_SYMTAB
 bytes.put32(mut o,2)
 bytes.put32(mut o,24)
-bytes.put32(mut o,0)
-bytes.put32(mut o,0)
+bytes.put32(mut o,if nsyms>0{symbols_off}else{0})
+bytes.put32(mut o,nsyms)
 bytes.put32(mut o,strings_off)
-bytes.put32(mut o,8)
-// LC_DYSYMTAB
+bytes.put32(mut o,strings.len())
+// LC_DYSYMTAB: the symbols are local
 bytes.put32(mut o,11)
 bytes.put32(mut o,80)
-bytes.resize(mut o,o.len()+72)
+for x in[0,nsyms,nsyms,0,nsyms,0]{
+bytes.put32(mut o,x)
+}
+bytes.resize(mut o,o.len()+48)
 // LC_LOAD_DYLINKER
 bytes.put32(mut o,14)
 bytes.put32(mut o,32)
@@ -279,8 +335,12 @@ bytes.resize(mut o,code_off)
 bytes.put_all(mut o,image)
 bytes.resize(mut o,text_size)
 bytes.put_all(mut o,got)
+bytes.resize(mut o,dwarf_off)
+bytes.put_all(mut o,dw)
 bytes.resize(mut o,link_off)
 bytes.put_all(mut o,fixups)
+bytes.put_all(mut o,nlist)
+bytes.put_all(mut o,strings)
 bytes.resize(mut o,sig_off)
 // The signature (big-endian): a SuperBlob holding one CodeDirectory.
 var s:List[Int]=[]

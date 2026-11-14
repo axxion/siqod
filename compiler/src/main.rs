@@ -17,8 +17,9 @@ USAGE:
     siq semver                        Check the version against the API recorded by `lock --release`
     siq check [--json|--brief] [file.sq...]
                                       Check files and report diagnostics (--brief: one line each)
-    siq build [file.sq] [-o out] [--target windows|linux|macos] [--check-leaks]
-                                      Compile to a native executable (default: host)
+    siq build [file.sq] [-o out] [--target windows|linux|macos] [--check-leaks] [-g]
+                                      Compile to a native executable (default: host;
+                                      -g: with debug information for debuggers)
     (build, run, test, sir, code) [--no-opt | --opt=fold,params,branch,cfg,dce,sroa,inline,loop,pure,memo]
                                       Turn the SIR optimizer off, or run only some passes
     siq run [file.sq] [-- args...]    Run `main` on the interpreter
@@ -388,12 +389,24 @@ fn build(args: &[String]) -> ExitCode {
     let built = driver::build(&file, &mut diags, opts);
     report(&mut diags, &file);
     let Some((prog, mut cx)) = built else { return ExitCode::FAILURE };
-    let opts = siqod::runtime::RuntimeOptions { check_leaks: args.iter().any(|a| a == "--check-leaks") };
-    let image = siqod::codegen::executable(&prog, &mut cx, target, opts);
+    let opts = siqod::runtime::RuntimeOptions { check_leaks: args.iter().any(|a| a == "--check-leaks"), debug: args.iter().any(|a| a == "-g") };
+    // On Windows the debug information is a program database next to the executable.
+    let pdb = (target == Target::Windows && opts.debug).then(|| std::path::Path::new(&out).with_extension("pdb"));
+    let image = match &pdb {
+        Some(p) => siqod::pe::build_exe_and_pdb(&prog, &mut cx, opts, &p.file_name().unwrap().to_string_lossy()).map(|(exe, db)| (exe, Some(db))),
+        None => siqod::codegen::executable(&prog, &mut cx, target, opts).map(|b| (b, None)),
+    };
     match image {
-        Ok(bytes) => match write_executable(&out, &bytes) {
+        Ok((bytes, db)) => match write_executable(&out, &bytes) {
             Ok(()) => {
                 eprintln!("wrote {out} ({} bytes)", bytes.len());
+                if let (Some(p), Some(db)) = (&pdb, db) {
+                    if let Err(e) = std::fs::write(p, &db) {
+                        eprintln!("error: cannot write `{}`: {e}", p.display());
+                        return ExitCode::FAILURE;
+                    }
+                    eprintln!("wrote {} ({} bytes)", p.display(), db.len());
+                }
                 ExitCode::SUCCESS
             }
             Err(e) => {

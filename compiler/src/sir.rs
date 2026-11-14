@@ -172,8 +172,21 @@ pub enum ValueDef {
 pub struct ValueData {
     pub ty: TyId,
     pub def: ValueDef,
-    /// Source position plus one (0: none), for traces of native traps.
+    /// Source position plus one (0: none), for traces of native traps; `INLINED` plus an index into
+    /// `Func::inlined` for code the optimizer inlined.
     pub at: u32,
+}
+
+/// Marks a position (`ValueData::at`) that is an entry of `Func::inlined`.
+pub const INLINED: u32 = 1 << 31;
+
+/// A position in inlined code: `at` in `callee`, inlined at position `call` of the function (which
+/// may itself be inlined code).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Inlined {
+    pub at: u32,
+    pub callee: String,
+    pub call: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -199,6 +212,8 @@ pub struct Func {
     pub values: Vec<ValueData>,
     /// Source position (as in `ValueData::at`) given to the values `push` and `add_param` make.
     pub pos: u32,
+    /// The positions of inlined code (`INLINED` in `ValueData::at`).
+    pub inlined: Vec<Inlined>,
 }
 
 impl Func {
@@ -283,12 +298,24 @@ impl Func {
 
     pub fn new(name: String, params: Vec<TyId>, ret: TyId, mut_params: Vec<usize>) -> Func {
         let borrowed = vec![false; params.len()];
-        let mut f = Func { name, params: params.clone(), ret, mut_params, borrowed, inline: false, blocks: vec![], values: vec![], pos: 0 };
+        let mut f = Func { name, params: params.clone(), ret, mut_params, borrowed, inline: false, blocks: vec![], values: vec![], pos: 0, inlined: vec![] };
         let entry = f.new_block();
         for t in params {
             f.add_param(entry, t);
         }
         f
+    }
+
+    /// The position of `at` in `callee`, inlined here at position `call`.
+    pub fn inlined_at(&mut self, at: u32, callee: &str, call: u32) -> u32 {
+        let k = match self.inlined.iter().position(|x| x.at == at && x.callee == callee && x.call == call) {
+            Some(k) => k,
+            None => {
+                self.inlined.push(Inlined { at, callee: callee.to_string(), call });
+                self.inlined.len() - 1
+            }
+        };
+        INLINED | k as u32
     }
 
     pub fn entry(&self) -> BlockId {

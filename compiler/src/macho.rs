@@ -83,8 +83,11 @@ fn cmd_size(path: &str) -> usize {
 }
 
 /// Link code into a Mach-O executable. `imports` are (library, function) per
-/// import symbol; relocations refer to them or to the data section.
-pub fn link(code: &[u8], entry: usize, relocs: &[Reloc], data_size: u32, imports: &[(String, String)]) -> Result<Vec<u8>, String> {
+/// import symbol; relocations refer to them or to the data section. With `debug`, the
+/// image also has the functions as local symbols and the DWARF sections (`dwarf::sections`,
+/// without frames: the AArch64 frames are the translation's) in a `__DWARF` segment before
+/// `__LINKEDIT`, which is not loaded.
+pub fn link(code: &[u8], entry: usize, relocs: &[Reloc], data_size: u32, imports: &[(String, String)], debug: Option<&crate::dwarf::Debug>) -> Result<Vec<u8>, String> {
     let mut dylibs: Vec<String> = vec![];
     for (lib, _) in imports {
         let d = dylib(lib);
@@ -92,8 +95,10 @@ pub fn link(code: &[u8], entry: usize, relocs: &[Reloc], data_size: u32, imports
             dylibs.push(d);
         }
     }
-    let ncmds = 11 + dylibs.len() as u32;
-    let sizeofcmds = 72 + 152 + 232 + 72 + 16 + 24 + 80 + 32 + 24 + 24 + 16 + dylibs.iter().map(|d| cmd_size(d)).sum::<usize>();
+    let dwarf_names = [".debug_abbrev", ".debug_info", ".debug_line", ".debug_str"];
+    let dwarf_cmd = if debug.is_some() { 72 + 80 * dwarf_names.len() } else { 0 };
+    let ncmds = 11 + dylibs.len() as u32 + u32::from(debug.is_some());
+    let sizeofcmds = 72 + 152 + 232 + dwarf_cmd + 72 + 16 + 24 + 80 + 32 + 24 + 24 + 16 + dylibs.iter().map(|d| cmd_size(d)).sum::<usize>();
     let code_off = (HEADER + sizeofcmds).next_multiple_of(0x1000);
     let text_size = ((code_off + code.len()) as u64).next_multiple_of(PAGE);
     // __DATA: the import slots, then the runtime state on a cache line.
@@ -102,7 +107,21 @@ pub fn link(code: &[u8], entry: usize, relocs: &[Reloc], data_size: u32, imports
     let data_vm = BASE + text_size;
     let data_vmsize = (data_off + data_size.max(8) as u64).next_multiple_of(PAGE);
     let data_filesize = got_size.next_multiple_of(PAGE);
-    let link_off = text_size + data_filesize;
+    // __DWARF: the sections one after the other, 8-aligned.
+    let dwarf_off = text_size + data_filesize;
+    let mut dwarf = vec![];
+    let mut dwarf_at = vec![];
+    if let Some(d) = debug {
+        for (_, data) in crate::dwarf::sections(d, BASE + code_off as u64, code.len() as u64, false) {
+            while dwarf.len() % 8 != 0 {
+                dwarf.push(0);
+            }
+            dwarf_at.push((dwarf.len() as u64, data.len() as u64));
+            dwarf.extend(data);
+        }
+    }
+    let dwarf_size = (dwarf.len() as u64).next_multiple_of(PAGE);
+    let link_off = dwarf_off + dwarf_size;
 
     // Resolve relocations: everything is PC-relative within the image.
     let mut code = code.to_vec();
@@ -192,10 +211,28 @@ pub fn link(code: &[u8], entry: usize, relocs: &[Reloc], data_size: u32, imports
         put64(&mut got, 1 << 63 | next << 51 | i);
     }
 
-    // __LINKEDIT: fixups, an empty string table, then the signature.
+    // __LINKEDIT: fixups, the symbols (with `debug`) and their names, then the signature.
+    let mut nlist = vec![];
+    let mut strings = vec![0u8; 8];
+    if let Some(d) = debug {
+        strings.truncate(1);
+        for f in &d.funcs {
+            put32(&mut nlist, strings.len() as u32);
+            strings.extend_from_slice(f.name.as_bytes());
+            strings.push(0);
+            nlist.extend([0x0E, 1]); // N_SECT, local, in __text
+            put16(&mut nlist, 0);
+            put64(&mut nlist, BASE + (code_off + f.start as usize) as u64);
+        }
+        while strings.len() % 8 != 0 {
+            strings.push(0);
+        }
+    }
+    let nsyms = nlist.len() as u32 / 16;
     let fixups_off = link_off;
-    let strings_off = fixups_off + fixups.len() as u64;
-    let sig_off = (strings_off + 8).next_multiple_of(16);
+    let symbols_off = fixups_off + fixups.len() as u64;
+    let strings_off = symbols_off + nlist.len() as u64;
+    let sig_off = (strings_off + strings.len() as u64).next_multiple_of(16);
     let slots = sig_off.div_ceil(0x1000);
     let cd_size = 88 + IDENT.len() as u64 + 1 + 32 * slots;
     let sig_size = (20 + cd_size).next_multiple_of(16);
@@ -216,20 +253,31 @@ pub fn link(code: &[u8], entry: usize, relocs: &[Reloc], data_size: u32, imports
     segment(&mut o, "__DATA", data_vm, data_vmsize, text_size, data_filesize, 3, 2);
     section(&mut o, "__got", "__DATA", data_vm, got_size, text_size as u32, 3, 0);
     section(&mut o, "__bss", "__DATA", data_vm + data_off, data_size.max(8) as u64, 0, 6, 1);
-    segment(&mut o, "__LINKEDIT", data_vm + data_vmsize, link_size.next_multiple_of(PAGE), link_off, link_size, 1, 0);
+    let mut link_vm = data_vm + data_vmsize;
+    if debug.is_some() {
+        segment(&mut o, "__DWARF", link_vm, dwarf_size, dwarf_off, dwarf_size, 0, dwarf_names.len() as u32);
+        for (name, &(at, size)) in dwarf_names.iter().zip(&dwarf_at) {
+            section(&mut o, &format!("__{}", &name[1..]), "__DWARF", link_vm + at, size, (dwarf_off + at) as u32, 0, 0x0200_0000);
+        }
+        link_vm += dwarf_size;
+    }
+    segment(&mut o, "__LINKEDIT", link_vm, link_size.next_multiple_of(PAGE), link_off, link_size, 1, 0);
     put32(&mut o, 0x8000_0034); // LC_DYLD_CHAINED_FIXUPS
     put32(&mut o, 16);
     put32(&mut o, fixups_off as u32);
     put32(&mut o, fixups.len() as u32);
     put32(&mut o, 2); // LC_SYMTAB
     put32(&mut o, 24);
-    put32(&mut o, 0);
-    put32(&mut o, 0);
+    put32(&mut o, if nsyms > 0 { symbols_off as u32 } else { 0 });
+    put32(&mut o, nsyms);
     put32(&mut o, strings_off as u32);
-    put32(&mut o, 8);
-    put32(&mut o, 0xB); // LC_DYSYMTAB
+    put32(&mut o, strings.len() as u32);
+    put32(&mut o, 0xB); // LC_DYSYMTAB: the symbols are local
     put32(&mut o, 80);
-    o.resize(o.len() + 72, 0);
+    for x in [0, nsyms, nsyms, 0, nsyms, 0] {
+        put32(&mut o, x);
+    }
+    o.resize(o.len() + 48, 0);
     put32(&mut o, 0xE); // LC_LOAD_DYLINKER
     put32(&mut o, 32);
     put32(&mut o, 12);
@@ -266,8 +314,12 @@ pub fn link(code: &[u8], entry: usize, relocs: &[Reloc], data_size: u32, imports
     o.extend_from_slice(&code);
     o.resize(text_size as usize, 0);
     o.extend_from_slice(&got);
+    o.resize(dwarf_off as usize, 0);
+    o.extend_from_slice(&dwarf);
     o.resize(link_off as usize, 0);
     o.extend_from_slice(&fixups);
+    o.extend_from_slice(&nlist);
+    o.extend_from_slice(&strings);
     o.resize(sig_off as usize, 0);
 
     // The signature (big-endian): a SuperBlob holding one CodeDirectory.
@@ -309,5 +361,5 @@ pub fn build_macho(prog: &crate::sir::Program, cx: &mut crate::tyctx::TyCtx, opt
     let entry = native.asm.label_pos(native.entry.expect("macOS target has an entry")).unwrap();
     let mut imports: Vec<(String, String)> = crate::runtime::MACOS_IMPORTS.iter().map(|n| ("c".to_string(), n.to_string())).collect();
     imports.extend(native.imports.iter().cloned());
-    link(&native.asm.code, entry, &native.asm.relocs, native.data_size, &imports).map_err(|e| vec![e])
+    link(&native.asm.code, entry, &native.asm.relocs, native.data_size, &imports, opts.debug.then_some(&native.debug)).map_err(|e| vec![e])
 }

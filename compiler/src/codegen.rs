@@ -33,7 +33,7 @@
 
 use std::collections::HashMap;
 
-use crate::sir::{BinOp, BlockId, Const, Func, FuncId, Inst, Program, SrcFile, Term, UnOp, Value, ValueDef};
+use crate::sir::{BinOp, BlockId, Const, Func, FuncId, INLINED, Inst, Program, SrcFile, Term, UnOp, Value, ValueDef};
 use crate::tyctx::TyCtx;
 use crate::types::{AdtId, IntTy, Ty, TyId};
 use crate::x64::{Alu, Asm, Cond, Label, Mem, Reg, Shift, Size, Sse, Unary, Xmm};
@@ -67,6 +67,8 @@ pub struct Native {
     pub imports: Vec<(String, String)>,
     /// Code offset after the last compiled function; the shared generated code follows.
     pub funcs_end: usize,
+    /// What debuggers need (`dwarf`): the functions, their frames and the lines of their code.
+    pub debug: crate::dwarf::Debug,
 }
 
 /// The data area of a `freestanding` program after `base` bytes: the console (its length, then
@@ -230,8 +232,12 @@ pub fn compile(prog: &Program, cx: &mut TyCtx, target: Target, opts: crate::runt
         }
         asm.align(16, 0xCC);
         asm.bind(labels[&FuncId(i as u32)]);
+        let start = asm.pos() as u32;
         let mut g = FnGen::new(f, cx, &mut asm, &labels, &mut traps, rt, &mut strings, &mut heap, &layouts, &mut trace, &prog.files);
         g.emit_function();
+        let k = trace.funcs.len() - 1;
+        trace.funcs[k].2 = start;
+        trace.funcs[k].3 = asm.pos() as u32;
     }
     if !errs.is_empty() {
         return Err(errs);
@@ -283,16 +289,41 @@ pub fn compile(prog: &Program, cx: &mut TyCtx, target: Target, opts: crate::runt
     strings.emit(&mut asm);
     asm.finish().map_err(|e| vec![e])?;
     let data_size = if target == Target::Freestanding { free_size } else { base_data };
-    Ok(Native { asm, funcs: labels, traps, entry, data_size, imports: heap.imports, funcs_end })
+    let debug = crate::dwarf::Debug::new(&trace, &prog.files);
+    Ok(Native { asm, funcs: labels, traps, entry, data_size, imports: heap.imports, funcs_end, debug })
 }
 
 /// Return addresses in the generated functions, for the call trace a trap prints.
 #[derive(Default)]
 pub struct Trace {
-    /// Each function's name and depth: the bytes from its stack pointer (in the body) to its return address.
-    pub funcs: Vec<(String, u32)>,
-    /// (code offset after the call, function, file + 1 or 0, line, bytes of stack arguments of the call)
-    pub sites: Vec<(u32, u32, u32, u32, u32)>,
+    /// Each function's name, depth (the bytes from its stack pointer in the body to its return
+    /// address) and code (start and end offsets).
+    pub funcs: Vec<(String, u32, u32, u32)>,
+    /// (code offset after the call, function, file + 1 or 0, line, bytes of stack arguments of the
+    /// call, inlined call + 1 or 0)
+    pub sites: Vec<(u32, u32, u32, u32, u32, u32)>,
+    /// Inlined calls: (callee, file + 1 or 0, line of the call, the call it is inlined into + 1 or 0).
+    pub inlines: Vec<(String, u32, u32, u32)>,
+    known: HashMap<(String, u32, u32, u32), u32>,
+    /// For debuggers, per function: the code offset where the body starts (after the prologue) and how
+    /// the prologue moves the frame (`dwarf::Step`, at the code offset after each instruction).
+    pub frames: Vec<(u32, Vec<(u32, crate::dwarf::Step)>)>,
+    /// For debuggers: (code offset, file + 1 or 0, line) where the source line changes.
+    pub lines: Vec<(u32, u32, u32)>,
+}
+
+impl Trace {
+    /// The number (+ 1) of an inlined call.
+    fn inline(&mut self, callee: &str, file: u32, line: u32, parent: u32) -> u32 {
+        let key = (callee.to_string(), file, line, parent);
+        if let Some(&k) = self.known.get(&key) {
+            return k;
+        }
+        self.inlines.push(key.clone());
+        let k = self.inlines.len() as u32;
+        self.known.insert(key, k);
+        k
+    }
 }
 
 /// The file (index + 1) and 1-based line of source position `at` (`ValueData::at`), or (0, 0)
@@ -310,12 +341,17 @@ pub fn line_of(files: &[SrcFile], at: u32) -> (u32, u32) {
     (0, 0)
 }
 
-/// The trace table at `rt.trace`: the number of sites, then per site 24 bytes (return offset from
-/// `rt.code`, offset of its function's record, offset of its file's name or 0, line, bytes of stack
-/// arguments, 0), per function 8 bytes (offset of its name, depth), then the names as string
-/// objects. Offsets count from the start of the table. Files are named without their directory.
+/// The trace table at `rt.trace`: the number of sites and of functions and two zero words, then per
+/// site 24 bytes (return offset from `rt.code`, offset of its function's record, offset of its file's
+/// name or 0, line, bytes of stack arguments, offset of its inlined call or 0), per function 16 bytes
+/// (offset of its name, depth, start and end offsets of its code), per inlined call 16 bytes (offset
+/// of the callee's name, offset of the call it is inlined into or 0, offset of the file's name or 0,
+/// line of the call), then the names as string objects. Offsets count from the start of the table; a
+/// name offset of 0 leaves the frame out. Files are named without their directory.
 pub fn trace_table(a: &mut Asm, rt: Runtime, trace: &Trace, files: &[SrcFile]) {
-    let names_at = 8 + 24 * trace.sites.len() + 8 * trace.funcs.len();
+    let funcs_at = 16 + 24 * trace.sites.len();
+    let inlines_at = funcs_at + 16 * trace.funcs.len();
+    let names_at = inlines_at + 16 * trace.inlines.len();
     let mut names: Vec<u8> = vec![];
     let mut name = |s: &str| -> u32 {
         let off = (names_at + names.len()) as u32;
@@ -328,21 +364,30 @@ pub fn trace_table(a: &mut Asm, rt: Runtime, trace: &Trace, files: &[SrcFile]) {
         off
     };
     // Functions traces leave out have no name (0).
-    let fnames: Vec<u32> = trace.funcs.iter().map(|(n, _)| if crate::sir::hidden_in_traces(n) { 0 } else { name(n) }).collect();
+    let fnames: Vec<u32> = trace.funcs.iter().map(|(n, ..)| if crate::sir::hidden_in_traces(n) { 0 } else { name(n) }).collect();
     let files_at: Vec<u32> = files.iter().map(|f| name(f.name.rsplit(['/', '\\']).next().unwrap_or(&f.name))).collect();
+    let inames: Vec<u32> = trace.inlines.iter().map(|(n, ..)| if crate::sir::hidden_in_traces(n) { 0 } else { name(n) }).collect();
+    let file_off = |file: u32| if file == 0 { 0 } else { files_at[file as usize - 1] };
+    let inline_off = |k: u32| if k == 0 { 0 } else { (inlines_at + 16 * (k as usize - 1)) as u32 };
     let mut out: Vec<u8> = vec![];
     let word = |out: &mut Vec<u8>, x: u32| out.extend(x.to_le_bytes());
-    word(&mut out, trace.sites.len() as u32);
-    word(&mut out, 0);
-    for &(ret, func, file, line, extra) in &trace.sites {
-        let file_off = if file == 0 { 0 } else { files_at[file as usize - 1] };
-        for x in [ret, (8 + 24 * trace.sites.len() + 8 * func as usize) as u32, file_off, line, extra, 0] {
+    for x in [trace.sites.len() as u32, trace.funcs.len() as u32, 0, 0] {
+        word(&mut out, x);
+    }
+    for &(ret, func, file, line, extra, inl) in &trace.sites {
+        for x in [ret, (funcs_at + 16 * func as usize) as u32, file_off(file), line, extra, inline_off(inl)] {
             word(&mut out, x);
         }
     }
-    for (k, (_, depth)) in trace.funcs.iter().enumerate() {
-        word(&mut out, fnames[k]);
-        word(&mut out, *depth);
+    for (k, (_, depth, start, end)) in trace.funcs.iter().enumerate() {
+        for x in [fnames[k], *depth, *start, *end] {
+            word(&mut out, x);
+        }
+    }
+    for (k, (_, file, line, parent)) in trace.inlines.iter().enumerate() {
+        for x in [inames[k], inline_off(*parent), file_off(*file), *line] {
+            word(&mut out, x);
+        }
     }
     out.extend(names);
     a.align(8, 0);
@@ -941,7 +986,7 @@ impl<'a> FnGen<'a> {
         g.prologue(slots + concat_parts, simple);
         // The return address sits above the frame, the saved registers and the frame pointer.
         let depth = g.frame as u32 + 8 * (g.saved.len() as u32 + u32::from(!g.frameless));
-        g.trace.funcs.push((f.name.clone(), depth));
+        g.trace.funcs.push((f.name.clone(), depth, 0, 0));
         g
     }
 
@@ -954,12 +999,25 @@ impl<'a> FnGen<'a> {
     }
 
     fn prologue(&mut self, slots: u32, simple: bool) {
+        use crate::dwarf::Step;
+        // The canonical frame address is rsp + 8 at the entry, then rbp + 16 (or rsp plus the pushes).
+        let mut steps = vec![];
+        let mut cfa = 8;
         if !self.frameless {
             self.a.push(Reg::RBP);
+            steps.push((self.a.pos() as u32, Step::Cfa(Reg::RSP, 16)));
+            steps.push((self.a.pos() as u32, Step::Saved(Reg::RBP, 16)));
             self.a.mov_rr(Size::B64, Reg::RBP, Reg::RSP);
+            steps.push((self.a.pos() as u32, Step::Cfa(Reg::RBP, 16)));
+            cfa = 16;
         }
         for r in self.saved.clone() {
             self.a.push(r);
+            cfa += 8;
+            if self.frameless {
+                steps.push((self.a.pos() as u32, Step::Cfa(Reg::RSP, cfa)));
+            }
+            steps.push((self.a.pos() as u32, Step::Saved(r, cfa)));
         }
         let mut frame = slots as i32 * 8;
         // The return address and the saved registers (and the frame pointer) must leave rsp 16-aligned.
@@ -969,8 +1027,13 @@ impl<'a> FnGen<'a> {
         }
         if frame > 0 {
             self.a.alu_ri(Alu::Sub, Size::B64, Reg::RSP, frame);
+            if self.frameless {
+                steps.push((self.a.pos() as u32, Step::Cfa(Reg::RSP, cfa + frame as u32)));
+            }
+            steps.push((self.a.pos() as u32, Step::Alloc(frame as u32)));
         }
         self.frame = frame;
+        self.trace.frames.push((self.a.pos() as u32, steps));
     }
 
     fn emit_function(&mut self) {
@@ -1024,7 +1087,7 @@ impl<'a> FnGen<'a> {
             self.a.bind(l);
             match c {
                 Cold::Trap(msg, at) => {
-                    self.at = at;
+                    self.locate(at);
                     self.trap(&msg)
                 }
                 Cold::Call { target, args, extra, result, back } => {
@@ -1175,8 +1238,35 @@ impl<'a> FnGen<'a> {
         if self.rt.is_none() {
             return;
         }
-        let (file, line) = line_of(self.files, self.at);
-        self.trace.sites.push((self.a.pos() as u32, self.index, file, line, extra as u32));
+        let (file, line, inl) = self.position(self.at);
+        self.trace.sites.push((self.a.pos() as u32, self.index, file, line, extra as u32, inl));
+    }
+
+    /// Make `at` the position of the code that follows, for traces and debuggers.
+    fn locate(&mut self, at: u32) {
+        self.at = at;
+        let at = if at & INLINED != 0 { self.f.inlined[(at & !INLINED) as usize].at } else { at };
+        let (file, line) = line_of(self.files, at);
+        let pos = self.a.pos() as u32;
+        let lines = &mut self.trace.lines;
+        match lines.last() {
+            Some(&(_, f, l)) if (f, l) == (file, line) => {}
+            Some(&(p, ..)) if p == pos => *lines.last_mut().unwrap() = (pos, file, line),
+            _ => lines.push((pos, file, line)),
+        }
+    }
+
+    /// The file (+ 1), line and inlined call (+ 1, see `Trace::inline`) of position `at`.
+    fn position(&mut self, at: u32) -> (u32, u32, u32) {
+        if at & INLINED == 0 {
+            let (file, line) = line_of(self.files, at);
+            return (file, line, 0);
+        }
+        let e = self.f.inlined[(at & !INLINED) as usize].clone();
+        let (file, line, outer) = self.position(e.call);
+        let inl = self.trace.inline(&e.callee, file, line, outer);
+        let (file, line) = line_of(self.files, e.at);
+        (file, line, inl)
     }
 
     fn trap(&mut self, msg: &str) {
@@ -1195,8 +1285,19 @@ impl<'a> FnGen<'a> {
     /// Jump to an out-of-line trap (after the function's code) when `c` holds.
     fn trap_if(&mut self, c: Cond, msg: &str) {
         // One stub per message and source line, so that the trace names the line.
-        let line = line_of(self.files, self.at);
-        let known = self.cold.iter().find(|(_, k)| matches!(k, Cold::Trap(m, at) if m == msg && line_of(self.files, *at) == line)).map(|(l, _)| *l);
+        let here = self.position(self.at);
+        let mut known = None;
+        for k in 0..self.cold.len() {
+            if let (l, Cold::Trap(m, at)) = &self.cold[k]
+                && m == msg
+            {
+                let (l, at) = (*l, *at);
+                if self.position(at) == here {
+                    known = Some(l);
+                    break;
+                }
+            }
+        }
         let l = match known {
             Some(l) => l,
             None => {
@@ -1235,7 +1336,7 @@ impl<'a> FnGen<'a> {
             if self.elided[v.0 as usize] {
                 continue;
             }
-            self.at = self.f.values[v.0 as usize].at;
+            self.locate(self.f.values[v.0 as usize].at);
             self.inst(v, inst.clone());
         }
         match self.f.block(b).term.clone().unwrap() {
@@ -1271,7 +1372,7 @@ impl<'a> FnGen<'a> {
                 self.epilogue();
             }
             Term::Trap(m, at) => {
-                self.at = at;
+                self.locate(at);
                 self.trap(&m)
             }
             Term::Unreachable => self.trap("entered unreachable code"),

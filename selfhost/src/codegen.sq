@@ -15,6 +15,7 @@ use pkg.runtime
 use pkg.sys
 use pkg.netsys
 use pkg.x64
+use pkg.dwarf
 use std.fs
 const RAX=0
 const RCX=1
@@ -1156,11 +1157,20 @@ libs:Map[Str,Str]
 target:Int
 // First of the frame slots that hold `concat` part pointers.
 concat_base:Int
-// For traces: each function's name and depth (bytes from its body's stack pointer to its return address),
-// the call sites (code offset after the call, function, file + 1 or 0, line, stack argument bytes), the
-// program's files, this function's index and the position of the instruction being compiled.
-tr_funcs:List[(Str,Int)]
-tr_sites:List[(Int,Int,Int,Int,Int)]
+// For traces: each function's name, depth (bytes from its body's stack pointer to its return address)
+// and code (start and end offsets), the call sites (code offset after the call, function, file + 1 or 0,
+// line, stack argument bytes, inlined call + 1 or 0), the inlined calls (callee, file + 1 or 0, line of
+// the call, the call it is inlined into + 1 or 0) with their numbers by key, the program's files, this
+// function's index and the position of the instruction being compiled.
+tr_funcs:List[(Str,Int,Int,Int)]
+tr_sites:List[(Int,Int,Int,Int,Int,Int)]
+tr_inlines:List[(Str,Int,Int,Int)]
+tr_known:Map[Str,Int]
+// For debuggers, per function: the code offset where the body starts (after the prologue) and how the
+// prologue moves the frame (`dwarf.Step`, at the code offset after each instruction); and (code offset,
+// file + 1 or 0, line) where the source line changes.
+tr_frames:List[(Int,List[(Int,dwarf.Step)])]
+tr_lines:List[(Int,Int,Int)]
 files:List[sir.SrcFile]
 index:Int
 at:Int
@@ -1327,15 +1337,27 @@ var pushed=self.saved.len()
 if not self.frameless{
 pushed+=1
 }
-self.tr_funcs.push((f.name,self.frame+8*pushed))
+self.tr_funcs.push((f.name,self.frame+8*pushed,0,0))
 }
 fn prologue(mut self,slots:Int,simple:Bool){
+// The canonical frame address is rsp + 8 at the entry, then rbp + 16 (or rsp plus the pushes).
+var steps:List[(Int,dwarf.Step)]=[]
+var cfa=8
 if not self.frameless{
 self.a.push(RBP)
+steps.push((self.a.pos(),dwarf.Step.SCfa(RSP,16)))
+steps.push((self.a.pos(),dwarf.Step.SSaved(RBP,16)))
 self.a.mov_rr(x64.Size.B64,RBP,RSP)
+steps.push((self.a.pos(),dwarf.Step.SCfa(RBP,16)))
+cfa=16
 }
 for r in self.saved{
 self.a.push(r)
+cfa+=8
+if self.frameless{
+steps.push((self.a.pos(),dwarf.Step.SCfa(RSP,cfa)))
+}
+steps.push((self.a.pos(),dwarf.Step.SSaved(r,cfa)))
 }
 var frame=slots*8
 // The return address and the saved registers (and the frame pointer) must leave rsp 16-aligned.
@@ -1348,8 +1370,13 @@ frame+=8
 }
 if frame>0{
 self.a.alu_ri(x64.ALU_SUB,x64.Size.B64,RSP,frame)
+if self.frameless{
+steps.push((self.a.pos(),dwarf.Step.SCfa(RSP,cfa+frame)))
+}
+steps.push((self.a.pos(),dwarf.Step.SAlloc(frame)))
 }
 self.frame=frame
+self.tr_frames.push((self.a.pos(),steps))
 }
 fn emit_function(mut self){
 // Incoming arguments -> entry block parameters.
@@ -1417,7 +1444,7 @@ for k in cold{
 self.a.bind(k.0)
 match k.1{
 CoTrap(msg,at)=>{
-self.at=at
+self.locate(at)
 self.trap(msg)
 }
 CoCall(target,args,extra,result,back)=>{
@@ -1578,8 +1605,52 @@ fn site(mut self,extra:Int){
 if not self.use_rt{
 return
 }
-let fl=sir.line_of(self.files,self.at)
-self.tr_sites.push((self.a.pos(),self.index,fl.0,fl.1,extra))
+let here=self.at
+let p=self.position(here)
+self.tr_sites.push((self.a.pos(),self.index,p.0,p.1,extra,p.2))
+}
+// Make `at` the position of the code that follows, for traces and debuggers.
+fn locate(mut self,at:Int){
+self.at=at
+let deep=if at>=sir.INLINED{self.f.inlined[at-sir.INLINED].at}else{at}
+let fl=sir.line_of(self.files,deep)
+let pos=self.a.pos()
+let n=self.tr_lines.len()
+if n>0{
+let last=self.tr_lines[n-1]
+if last.1==fl.0 and last.2==fl.1{
+return
+}
+if last.0==pos{
+self.tr_lines.set(n-1,(pos,fl.0,fl.1))
+return
+}
+}
+self.tr_lines.push((pos,fl.0,fl.1))
+}
+// The file (+ 1), line and inlined call (+ 1, see `trace_inline`) of position `at`.
+fn position(mut self,at:Int)->(Int,Int,Int){
+if at<sir.INLINED{
+let fl=sir.line_of(self.files,at)
+return(fl.0,fl.1,0)
+}
+let e=self.f.inlined[at-sir.INLINED]
+let outer=self.position(e.call)
+let inl=self.trace_inline(e.callee,outer.0,outer.1,outer.2)
+let fl=sir.line_of(self.files,e.at)
+(fl.0,fl.1,inl)
+}
+// The number (+ 1) of an inlined call.
+fn trace_inline(mut self,callee:Str,file:Int,line:Int,parent:Int)->Int{
+let key="{callee} {file} {line} {parent}"
+match self.tr_known.get(key){
+some(k)=>return k
+none=>{}
+}
+self.tr_inlines.push((callee,file,line,parent))
+let k=self.tr_inlines.len()
+self.tr_known.insert(key,k)
+k
 }
 fn trap(mut self,msg:Str){
 self.traps.push((self.a.pos(),msg))
@@ -1595,12 +1666,13 @@ self.a.ud2()
 // Jump to an out-of-line trap (after the function's code) when `c` holds.
 fn trap_if(mut self,c:Int,msg:Str){
 // One stub per message and source line, so that the trace names the line.
-let line=sir.line_of(self.files,self.at)
+let cur=self.at
+let here=self.position(cur)
 var l=-1
 for k in self.cold{
 match k.1{
 CoTrap(m,at)=>{
-if m==msg and sir.line_of(self.files,at)==line{
+if l<0 and m==msg and self.position(at)==here{
 l=k.0
 }
 }
@@ -1634,7 +1706,7 @@ for v in self.f.blocks[b].insts{
 if self.elided[v]{
 continue
 }
-self.at=self.f.values[v].at
+self.locate(self.f.values[v].at)
 match self.f.values[v].def{
 DInst(i)=>self.inst(v,i)
 DParam(_,_)=>{}
@@ -1685,7 +1757,7 @@ self.load(RAX,v)
 self.epilogue()
 }
 TTrap(m,at)=>{
-self.at=at
+self.locate(at)
 self.trap(m)
 }
 TUnreachable=>self.trap("entered unreachable code")
@@ -3951,7 +4023,7 @@ a.shim=a.new_label()
 let hl=runtime.new_helpers(mut a)
 let sy=sys.new_sys(mut a)
 let nt=netsys.new_net(mut a)
-var g=Gen{cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,has_imm:[],imm:[],elided:[],cold:[],use_rt:rt,rt:runtime.Runtime{print:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0},h:hl,funcs:funcs,drops:[],pending_drops:[],thunks:[],pending_thunks:[],unit_variants:[],sy:sy,uses_sys:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],files:[],index:0,at:0}
+var g=Gen{cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,has_imm:[],imm:[],elided:[],cold:[],use_rt:rt,rt:runtime.Runtime{print:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0},h:hl,funcs:funcs,drops:[],pending_drops:[],thunks:[],pending_thunks:[],unit_variants:[],sy:sy,uses_sys:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],files:[],index:0,at:0}
 return g
 }
 pub const TARGET_LINUX=0
@@ -3974,12 +4046,17 @@ for k in 0..4{
 out.push((x>>(8*k))&255)
 }
 }
-// The trace table at `rt.trace`: the number of sites, then per site 24 bytes (return offset from
-// `rt.code`, offset of its function's record, offset of its file's name or 0, line, bytes of stack
-// arguments, 0), per function 8 bytes (offset of its name, depth), then the names as string
-// objects. Offsets count from the start of the table. Files are named without their directory.
-fn trace_table(mut a:x64.Asm,rt:runtime.Runtime,funcs:List[(Str,Int)],sites:List[(Int,Int,Int,Int,Int)],files:List[sir.SrcFile]){
-let names_at=8+24*sites.len()+8*funcs.len()
+// The trace table at `rt.trace`: the number of sites and of functions and two zero words, then per
+// site 24 bytes (return offset from `rt.code`, offset of its function's record, offset of its file's
+// name or 0, line, bytes of stack arguments, offset of its inlined call or 0), per function 16 bytes
+// (offset of its name, depth, start and end offsets of its code), per inlined call 16 bytes (offset
+// of the callee's name, offset of the call it is inlined into or 0, offset of the file's name or 0,
+// line of the call), then the names as string objects. Offsets count from the start of the table; a
+// name offset of 0 leaves the frame out. Files are named without their directory.
+fn trace_table(mut a:x64.Asm,rt:runtime.Runtime,funcs:List[(Str,Int,Int,Int)],sites:List[(Int,Int,Int,Int,Int,Int)],inlines:List[(Str,Int,Int,Int)],files:List[sir.SrcFile]){
+let funcs_at=16+24*sites.len()
+let inlines_at=funcs_at+16*funcs.len()
+let names_at=inlines_at+16*inlines.len()
 var names:List[Int]=[]
 var fnames:List[Int]=[]
 var files_at:List[Int]=[]
@@ -4001,6 +4078,13 @@ base=cut[cut.len()-1]
 }
 all.push(base)
 }
+let nfiled=all.len()
+for i in inlines{
+if not sir.hidden_in_traces(i.0){
+all.push(i.0)
+}
+}
+var inames:List[Int]=[]
 for k in 0..all.len(){
 let off=names_at+names.len()
 le32(mut names,-1)
@@ -4015,8 +4099,10 @@ names.push(0)
 }
 if k<nnamed{
 fnames.push(off)
-}else{
+}else if k<nfiled{
 files_at.push(off)
+}else{
+inames.push(off)
 }
 }
 var func_names:List[Int]=[]
@@ -4029,18 +4115,35 @@ nk+=1
 func_names.push(0)
 }
 }
+var inline_names:List[Int]=[]
+var ik=0
+for i in inlines{
+if sir.hidden_in_traces(i.0){
+inline_names.push(0)
+}else{
+inline_names.push(inames[ik])
+ik+=1
+}
+}
 var out:List[Int]=[]
-le32(mut out,sites.len())
-le32(mut out,0)
+for x in[sites.len(),funcs.len(),0,0]{
+le32(mut out,x)
+}
 for s in sites{
-let file_off=if s.2==0{0}else{files_at[s.2-1]}
-for x in[s.0,8+24*sites.len()+8*s.1,file_off,s.3,s.4,0]{
+for x in[s.0,funcs_at+16*s.1,file_offset(files_at,s.2),s.3,s.4,inline_offset(inlines_at,s.5)]{
 le32(mut out,x)
 }
 }
 for k in 0..funcs.len(){
-le32(mut out,func_names[k])
-le32(mut out,funcs[k].1)
+for x in[func_names[k],funcs[k].1,funcs[k].2,funcs[k].3]{
+le32(mut out,x)
+}
+}
+for k in 0..inlines.len(){
+let i=inlines[k]
+for x in[inline_names[k],inline_offset(inlines_at,i.3),file_offset(files_at,i.1),i.2]{
+le32(mut out,x)
+}
 }
 for b in names{
 out.push(b)
@@ -4048,6 +4151,14 @@ out.push(b)
 a.align(8,0)
 a.bind(rt.trace)
 a.data(out)
+}
+// The offset of file `file` (+ 1) in the trace table, or 0.
+fn file_offset(files_at:List[Int],file:Int)->Int{
+if file==0{0}else{files_at[file-1]}
+}
+// The offset of inlined call `k` (+ 1) in the trace table, or 0.
+fn inline_offset(inlines_at:Int,k:Int)->Int{
+if k==0{0}else{inlines_at+16*(k-1)}
 }
 // A program compiled with the runtime: the code and relocations in `a`, where every function `main`
 // reaches starts (`starts`, for the functions `needed`), the entry point, the size of the writable data and
@@ -4061,6 +4172,8 @@ pub funcs_end:Int
 pub entry:Int
 pub data_size:Int
 pub imports:List[(Str,Str)]
+// What debuggers need (`dwarf`): the functions, their frames and the lines of their code.
+pub debug:dwarf.Debug
 }
 // Compile what `main` reaches together with the runtime of `target`; the rejections are
 // `name: reason` strings.
@@ -4082,9 +4195,12 @@ var starts:List[Int]=[]
 for k in needed{
 g.a.align(16,204)
 g.a.bind(g.labels[k])
-starts.push(g.a.pos())
+let start=g.a.pos()
+starts.push(start)
 g.begin(funcs[k])
 g.emit_function()
+let t=g.tr_funcs[g.tr_funcs.len()-1]
+g.tr_funcs.set(g.tr_funcs.len()-1,(t.0,t.1,start,g.a.pos()))
 }
 let funcs_end=g.a.pos()
 // Without an operating system there are no files, clocks, processes, sockets or C library.
@@ -4134,7 +4250,7 @@ runtime.emit_macos(mut g.a,g.labels[m],g.rt,mut g.st,opts)
 }else{
 runtime.emit_linux(mut g.a,g.labels[m],g.rt,mut g.st,opts)
 }
-trace_table(mut g.a,g.rt,g.tr_funcs,g.tr_sites,g.files)
+trace_table(mut g.a,g.rt,g.tr_funcs,g.tr_sites,g.tr_inlines,g.files)
 runtime.emit_strings(mut g.a,g.st)
 match g.a.finish(){
 ok(_)=>{}
@@ -4145,7 +4261,18 @@ for name in g.imports{
 imports.push((g.libs.get(name).unwrap_or("c"),name))
 }
 let data_size=if target==TARGET_FREESTANDING{layout.2}else{base_data}
-ok(Native{a:g.a,traps:g.traps,needed:needed,starts:starts,funcs_end:funcs_end,entry:g.a.label_pos(entry),data_size:data_size,imports:imports})
+var dfuncs:List[dwarf.DFunc]=[]
+for k in 0..g.tr_funcs.len(){
+let t=g.tr_funcs[k]
+let fr=g.tr_frames[k]
+dfuncs.push(dwarf.DFunc{name:t.0,start:t.2,body:fr.0,end:t.3,steps:fr.1})
+}
+var fnames:List[Str]=[]
+for f in g.files{
+fnames.push(f.name.replace("\\","/"))
+}
+let debug=dwarf.Debug{funcs:dfuncs,lines:g.tr_lines,files:fnames}
+ok(Native{a:g.a,traps:g.traps,needed:needed,starts:starts,funcs_end:funcs_end,entry:g.a.label_pos(entry),data_size:data_size,imports:imports,debug:debug})
 }
 // The program compiled with the runtime for Linux, in the format of `siq code --rt`: `F name` and the
 // hex of each function `main` reaches, `H` and the hex of everything after them (drop functions,

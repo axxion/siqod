@@ -1176,30 +1176,40 @@ fn the_tests_of_the_siqod_compiler_pass() {
 }
 
 /// The result of `siq build` for a single-file program as the Rust compiler computes it: the bytes of the
-/// executable, or the error lines. `None` when the program does not check.
-fn rust_executable(text: &str, target: &str) -> Option<Result<Vec<u8>, Vec<String>>> {
-    // Named like the file `siqod_executable` writes: the trace table holds the name.
-    let file = siqod::source::SourceFile::new("input.sq", text);
+/// executable (followed by those of the program database for Windows with `debug`), or the error lines.
+/// `None` when the program does not check.
+fn rust_executable(text: &str, target: &str, debug: bool, name: &str) -> Option<Result<Vec<u8>, Vec<String>>> {
+    // Named like the file `siqod_executable` writes: the trace table holds the name (debug information
+    // the whole path).
+    let file = siqod::source::SourceFile::new(name, text);
     let mut diags = vec![];
     let (prog, mut cx) = siqod::driver::build(&file, &mut diags, Default::default())?;
-    let opts = siqod::runtime::RuntimeOptions::default();
+    let opts = siqod::runtime::RuntimeOptions { debug, ..Default::default() };
+    if debug && target == "windows" {
+        return Some(siqod::pe::build_exe_and_pdb(&prog, &mut cx, opts, "output.pdb").map(|(exe, pdb)| [exe, pdb].concat()));
+    }
     Some(siqod::codegen::executable(&prog, &mut cx, siqod::codegen::Target::parse(target).unwrap(), opts))
 }
 
-/// The Siqod compiler's `build FILE --std DIR -o OUT --target T`: the bytes it wrote, or its error lines.
-fn siqod_executable(exe: &Path, scratch: &Path, text: &str, std_dir: &Path, target: &str) -> Result<Vec<u8>, Vec<String>> {
+/// The Siqod compiler's `build FILE --std DIR -o OUT --target T [-g]`: the bytes it wrote (the executable,
+/// then the program database it may write next to it), or its error lines.
+fn siqod_executable(exe: &Path, scratch: &Path, text: &str, std_dir: &Path, target: &str, debug: bool) -> Result<Vec<u8>, Vec<String>> {
     let input = scratch.join("input.sq");
     let output = scratch.join("output.bin");
+    let pdb = scratch.join("output.pdb");
     let _ = std::fs::remove_file(&output);
+    let _ = std::fs::remove_file(&pdb);
     std::fs::write(&input, text).unwrap();
-    let out = std::process::Command::new(exe).arg("build").arg(&input).arg("--std").arg(std_dir).arg("-o").arg(&output).arg("--target").arg(target).output().unwrap();
+    let out = std::process::Command::new(exe).arg("build").arg(&input).arg("--std").arg(std_dir).arg("-o").arg(&output).arg("--target").arg(target).args(debug.then_some("-g")).output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout).replace('\r', "");
     // A built program may print warnings first; a rejected one ends with status 1 and diagnostics.
     let built = stdout.lines().any(|l| l.starts_with("wrote "));
     let known = |l: &str| l.starts_with("error") || l.starts_with("warning[") || l.starts_with("  --> ") || l.starts_with("   |") || l.starts_with("   = ") || l.starts_with("wrote ");
     assert!(built || stdout.lines().all(known) && !stdout.is_empty(), "the Siqod compiler crashed\n{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
     if built {
-        Ok(std::fs::read(&output).unwrap())
+        let mut bytes = std::fs::read(&output).unwrap();
+        bytes.extend(std::fs::read(&pdb).unwrap_or_default());
+        Ok(bytes)
     } else {
         Err(stdout.lines().filter(|l| l.starts_with("error")).map(|l| l.strip_prefix("error: ").unwrap_or(l).to_string()).collect())
     }
@@ -1218,19 +1228,21 @@ fn executable_programs() -> Vec<PathBuf> {
     files
 }
 
-/// Compare the executables of every program for `target` byte for byte; returns (identical, rejected by both,
-/// skipped for `comptime`: none any more).
-fn compare_executables(target: &str) -> (usize, usize, usize) {
+/// Compare the executables of every program for `target` (with debug information with `debug`) byte for
+/// byte; returns (identical, rejected by both, skipped for `comptime`: none any more).
+fn compare_executables(target: &str, debug: bool) -> (usize, usize, usize) {
     let exe = build();
     let std_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("std");
-    let scratch = std::env::temp_dir().join(format!("siqod-exe-{target}-{}", std::process::id()));
+    // Each test its own directory: the tests of the same target with and without `-g` run at once.
+    let scratch = std::env::temp_dir().join(format!("siqod-exe-{target}{}-{}", if debug { "-g" } else { "" }, std::process::id()));
     std::fs::create_dir_all(&scratch).unwrap();
     let (mut same, mut rejected, mut comptime) = (0, 0, 0);
     for path in executable_programs() {
         let case = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
         let name = path.file_name().unwrap().to_string_lossy().to_string();
-        let Some(want) = rust_executable(&case, target) else { continue };
-        let got = siqod_executable(&exe, &scratch, &case, &std_dir, target);
+        let input = if debug { scratch.join("input.sq").to_string_lossy().into_owned() } else { "input.sq".to_string() };
+        let Some(want) = rust_executable(&case, target, debug, &input) else { continue };
+        let got = siqod_executable(&exe, &scratch, &case, &std_dir, target, debug);
         match (want, got) {
             (Ok(w), Ok(g)) => {
                 let at = w.iter().zip(&g).position(|(a, b)| a != b);
@@ -1253,7 +1265,7 @@ fn compare_executables(target: &str) -> (usize, usize, usize) {
 /// as the ones the Rust compiler writes; they cannot be run on every host, so the bytes are compared.
 #[test]
 fn linux_executables_written_in_siqod_are_byte_identical_to_the_ones_written_in_rust() {
-    let (same, rejected, comptime) = compare_executables("linux");
+    let (same, rejected, comptime) = compare_executables("linux", false);
     assert!(same >= 160, "{same} executables compared");
     assert_eq!(comptime, 0, "programs skipped for comptime");
     assert!(rejected >= 2, "{rejected} rejected programs compared");
@@ -1262,7 +1274,7 @@ fn linux_executables_written_in_siqod_are_byte_identical_to_the_ones_written_in_
 /// The same for Windows executables (PE images with the Windows runtime, fibers and kernel32 system calls).
 #[test]
 fn windows_executables_written_in_siqod_are_byte_identical_to_the_ones_written_in_rust() {
-    let (same, rejected, comptime) = compare_executables("windows");
+    let (same, rejected, comptime) = compare_executables("windows", false);
     assert!(same >= 160, "{same} executables compared");
     assert_eq!(comptime, 0, "programs skipped for comptime");
     assert!(rejected >= 2, "{rejected} rejected programs compared");
@@ -1272,10 +1284,20 @@ fn windows_executables_written_in_siqod_are_byte_identical_to_the_ones_written_i
 /// chained fixups and the code signature).
 #[test]
 fn macos_executables_written_in_siqod_are_byte_identical_to_the_ones_written_in_rust() {
-    let (same, rejected, comptime) = compare_executables("macos");
+    let (same, rejected, comptime) = compare_executables("macos", false);
     assert!(same >= 160, "{same} executables compared");
     assert_eq!(comptime, 0, "programs skipped for comptime");
     assert!(rejected >= 2, "{rejected} rejected programs compared");
+}
+
+/// `build -g`: the debug information (DWARF and the symbols of ELF and Mach-O images, the program database
+/// of Windows executables) is the Rust compiler's too.
+#[test]
+fn debug_information_written_in_siqod_is_byte_identical_to_the_one_written_in_rust() {
+    for target in ["linux", "macos", "windows"] {
+        let (same, _, _) = compare_executables(target, true);
+        assert!(same >= 160, "{target}: {same} executables compared");
+    }
 }
 
 /// Executables built by the Siqod compiler run and print what the programs mean.
@@ -1302,7 +1324,7 @@ fn windows_executables_built_by_the_siqod_compiler_run() {
         ),
     ];
     for (k, (src, want)) in cases.iter().enumerate() {
-        let out = siqod_executable(&exe, &scratch, src, &std_dir, "windows");
+        let out = siqod_executable(&exe, &scratch, src, &std_dir, "windows", false);
         let bytes = match out {
             Ok(b) => b,
             Err(e) => panic!("case {k}: {e:?}"),
