@@ -1,7 +1,9 @@
 // Timed waits (R.4b): `task.sleep` lets the other tasks run and wakes in the order of the times,
-// whatever the order the sleeps started in; a sleeping task and tasks waiting for sockets are woken
-// by the same wait of the scheduler; reads, accepts and connections with a time limit fail with
-// `Timeout` once it has passed, and succeed when the data comes first.
+// whatever the order the sleeps started in (also when the program was stalled past all of them); a
+// sleeping task and tasks waiting for sockets are woken by the same wait of the scheduler; reads,
+// accepts and connections with a time limit fail with `Timeout` once it has passed, and succeed when
+// the data comes first. The outcomes do not depend on how loaded the machine is: the server that
+// answers late waits for the client to have given up, and the other margins are seconds.
 use std.net
 use std.task
 use std.time
@@ -25,10 +27,11 @@ none=>return got
 }
 }
 }
-// Accepts one connection and answers after `ms` milliseconds.
-fn slow(l:net.Listener,ms:Int)->Bool!net!async{
+// Accepts one connection and answers once `go` has a value, after `ms` milliseconds.
+fn slow(l:net.Listener,go:task.Channel[Int],ms:Int)->Bool!net!async{
 match l.accept(){
 ok(c)=>{
+let _=go.recv()
 task.sleep(ms)
 let sent=c.write("late").is_ok()
 let _=c.read_all()
@@ -39,7 +42,7 @@ err(_)=>false
 }
 }
 fn ask(port:Int,limit:Int)->Str!net{
-match net.connect_within("127.0.0.1",port,1000){
+match net.connect_within("127.0.0.1",port,10000){
 ok(c)=>{
 let r=c.with_timeout(limit).read()
 c.close()
@@ -63,17 +66,21 @@ match l.with_timeout(40).accept(){
 ok(_)=>print("accepted?")
 err(e)=>print("{e} {time.elapsed(t0).millis()>=40}")
 }
-// The server answers after 80 ms: a limit of 20 ms runs out, one of 2 s does not; a task that
-// sleeps meanwhile wakes too.
-let(first,second,slept)=task.scope(|s|{
-let a=s.spawn(||slow(l,80))
+// The first server answers only after its client gave up (a limit of 20 ms); the second answers
+// at once to a client that waits up to 10 s; a task that sleeps meanwhile wakes too.
+let(first,second,slept)=task.scope(|t|{
+let gate_a:task.Channel[Int]=task.channel()
+let gate_b:task.Channel[Int]=task.channel()
+let a=t.spawn(||slow(l,gate_a,0))
 let early=ask(port,20)
-let b=s.spawn(||slow(l,10))
-let napper=s.spawn(||{
+gate_a.send(1)
+let b=t.spawn(||slow(l,gate_b,10))
+gate_b.send(1)
+let napper=t.spawn(||{
 task.sleep(5)
 "slept"
 })
-let late=ask(port,2000)
+let late=ask(port,10000)
 let _=a.join()
 let _=b.join()
 (early,late,napper.join())
