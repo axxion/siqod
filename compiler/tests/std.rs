@@ -108,7 +108,7 @@ fn native_args(src: &str, args: &[&str]) -> std::process::Output {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
-    let out = std::process::Command::new(&path).args(args).output().unwrap();
+    let out = spawn_output(std::process::Command::new(&path).args(args));
     let _ = std::fs::remove_file(&path);
     out
 }
@@ -934,4 +934,20 @@ fn tests_inside_library_modules() {
         let (prog, cx) = driver::build(&file, &mut diags, Options::default()).unwrap();
         assert_eq!(siqod::interp::run_tests(&prog, &cx).len(), 1);
     });
+}
+
+/// Runs a freshly written executable. On Linux another test forking at the moment the file
+/// was written can hold it open for writing, so the start retries on "Text file busy".
+#[allow(dead_code)]
+fn spawn_output(cmd: &mut std::process::Command) -> std::process::Output {
+    let mut tries = 0;
+    loop {
+        match cmd.output() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 50 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            r => break r.unwrap(),
+        }
+    }
 }

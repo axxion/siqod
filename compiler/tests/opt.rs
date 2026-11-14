@@ -494,7 +494,7 @@ fn a_cached_function_is_fast_natively_and_traps_every_time() {
     let build = siq(&["build", src.to_str().unwrap(), "-o", exe.to_str().unwrap(), "--target", target, "--check-leaks"]);
     assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
     let start = std::time::Instant::now();
-    let out = std::process::Command::new(&exe).output().unwrap();
+    let out = spawn_output(&mut std::process::Command::new(&exe));
     assert!(start.elapsed().as_secs() < 5, "took {:?}", start.elapsed());
     // fib(80) is 23416728348467685; fib(85) is 259695496911122585; the third overflows and traps, as without the cache.
     let stdout = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
@@ -502,4 +502,20 @@ fn a_cached_function_is_fast_natively_and_traps_every_time() {
     assert_eq!(out.status.code(), Some(101));
     assert!(String::from_utf8_lossy(&out.stderr).contains("overflow"), "{}", String::from_utf8_lossy(&out.stderr));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Runs a freshly written executable. On Linux another test forking at the moment the file
+/// was written can hold it open for writing, so the start retries on "Text file busy".
+#[allow(dead_code)]
+fn spawn_output(cmd: &mut std::process::Command) -> std::process::Output {
+    let mut tries = 0;
+    loop {
+        match cmd.output() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 50 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            r => break r.unwrap(),
+        }
+    }
 }

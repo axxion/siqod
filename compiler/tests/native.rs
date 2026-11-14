@@ -173,7 +173,7 @@ fn closures_lists_and_strings() {
 #[test]
 fn foreign_calls() {
     let path = exe("ffi", "use std.io\n\n@link(\"kernel32\")\nextern \"c\" {\n    fn MulDiv(a: I32, b: I32, c: I32) -> I32\n    fn GetCurrentProcessId() -> U32\n    fn CreateFileA(name: Ptr[U8], access: U32, share: U32, security: Ptr[U8], disposition: U32, flags: U32, template: Ptr[U8]) -> Ptr[U8]\n}\n\nextern \"c\" {\n    fn labs(x: I32) -> I32\n    fn pow(x: Float, y: Float) -> Float\n    fn ldexp(x: Float, e: I32) -> Float\n}\n\npub fn main() !io !ffi !unsafe {\n    unsafe {\n        let m = MulDiv(7, 6, 4)\n        let n = labs(-42)\n        let p = pow(2.0, 10.0)\n        let l = ldexp(1.5, 3)\n        let nil: Ptr[U8] = Ptr.null()\n        let h = CreateFileA(nil, 0, 0, nil, 3, 0, nil)\n        io.print(\"{m} {n} {p == 1024.0} {l == 12.0} {GetCurrentProcessId() > 0} {h.addr() == 18446744073709551615} {nil.is_null()}\")\n    }\n}\n");
-    let out = Command::new(&path).output().unwrap();
+    let out = spawn_output(&mut Command::new(&path));
     let _ = std::fs::remove_file(&path);
     assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), "11 42 true true true true true\n");
@@ -185,7 +185,7 @@ fn foreign_calls() {
 #[test]
 fn foreign_calls_on_linux() {
     let path = exe("ffi", "use std.io\n\n@link(\"m\")\nextern \"c\" {\n    fn pow(x: Float, y: Float) -> Float\n    fn ldexp(x: Float, e: I32) -> Float\n}\n\nextern \"c\" {\n    fn labs(x: I64) -> I64\n    fn getpid() -> I32\n    fn syscall(n: I64, a: I64, b: I64, c: I64, d: I64, e: I64, f: I64) -> I64\n}\n\npub fn main() !io !ffi !unsafe {\n    unsafe {\n        let pid = getpid()\n        io.print(\"{labs(-42)} {pow(2.0, 10.0) == 1024.0} {ldexp(1.5, 3) == 12.0} {pid > 0} {syscall(39, 0, 0, 0, 0, 0, 0) == pid.to[Int]()}\")\n    }\n}\n");
-    let out = Command::new(&path).output().unwrap();
+    let out = spawn_output(&mut Command::new(&path));
     let _ = std::fs::remove_file(&path);
     assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(String::from_utf8_lossy(&out.stdout), "42 true true true true\n");
@@ -202,7 +202,7 @@ fn raw_memory() {
 #[test]
 fn c_strings() {
     let path = exe("c_strings", "use std.io\n\nextern \"c\" {\n    fn strlen(s: Ptr[U8]) -> U64\n    fn atoi(s: Ptr[U8]) -> I32\n    fn getenv(name: Ptr[U8]) -> Ptr[U8]\n}\n\npub fn main() !io !ffi !unsafe {\n    unsafe {\n        let text = \"héllo\".to_c()\n        let number = \"-1234\".to_c()\n        let name = \"PATH\".to_c()\n        let missing = \"SIQOD_UNSET_VARIABLE\".to_c()\n        let path = getenv(name)\n        io.print(\"{strlen(text)} {atoi(number)} {Str.from_c(path).len() > 0} {getenv(missing).is_null()}\")\n        text.free()\n        number.free()\n        name.free()\n        missing.free()\n    }\n}\n");
-    let out = Command::new(&path).output().unwrap();
+    let out = spawn_output(&mut Command::new(&path));
     let _ = std::fs::remove_file(&path);
     assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), "6 -1234 true true\n");
@@ -240,7 +240,7 @@ fn c_layout_structs() {
 #[test]
 fn c_structs_from_windows() {
     let path = exe("systime", "use std.io\n\n@layout(c)\nstruct SystemTime {\n    year: U16\n    month: U16\n    weekday: U16\n    day: U16\n    hour: U16\n    minute: U16\n    second: U16\n    millis: U16\n}\n\n@link(\"kernel32\")\nextern \"c\" {\n    fn GetSystemTime(out: Ptr[SystemTime])\n}\n\npub fn main() !io !ffi !unsafe {\n    unsafe {\n        let p: Ptr[SystemTime] = Ptr.alloc(1)\n        GetSystemTime(p)\n        let t = p.read()\n        io.print(\"{t.year >= 2024} {t.month >= 1 and t.month <= 12} {t.day >= 1 and t.day <= 31} {t.weekday <= 6}\")\n        p.free()\n    }\n}\n");
-    let out = Command::new(&path).output().unwrap();
+    let out = spawn_output(&mut Command::new(&path));
     let _ = std::fs::remove_file(&path);
     assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), "true true true true\n");
@@ -370,7 +370,7 @@ fn sqlite_example() {
     #[cfg(target_os = "macos")]
     let src = src.replace("@link(\"winsqlite3\")", "@link(\"sqlite3\")");
     let path = exe("sqlite", Box::leak(src.into_boxed_str()));
-    let out = Command::new(&path).output().unwrap();
+    let out = spawn_output(&mut Command::new(&path));
     let _ = std::fs::remove_file(&path);
     assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), "true true\n2:Grace 3:Linus\nfalse\n");
@@ -623,4 +623,20 @@ fn http_client_and_server_over_the_loopback_interface() {
 fn text_format_libraries() {
     let out = same("std-formats", include_str!("lib/std_formats.sq"));
     assert_eq!(out, include_str!("lib/std_formats.out").replace("\r\n", "\n"));
+}
+
+/// Runs a freshly written executable. On Linux another test forking at the moment the file
+/// was written can hold it open for writing, so the start retries on "Text file busy".
+#[allow(dead_code)]
+fn spawn_output(cmd: &mut std::process::Command) -> std::process::Output {
+    let mut tries = 0;
+    loop {
+        match cmd.output() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 50 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            r => break r.unwrap(),
+        }
+    }
 }
