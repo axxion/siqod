@@ -42,6 +42,7 @@ Target: 70–85% of C at first release, 90–100% as the optimizer matures. **[m
 - No semicolons. A newline ends a statement.
 - Everything is an expression. The last expression of a block is its value.
 - Comments: `//` and `///` (documentation). No block comments.
+- Strings interpolate `{expr}`; `\{` is a literal brace. There are no raw strings (one more string form to choose between): a regular expression writes its counts `"a\{2,5}"`, and a string whose braces hold only a count is caught, `{2,5}`, `{2,}` and `{,5}` as an error (E0006) and a lone number `{2}` as a warning (W0007), both fixed by `\{`.
 - Naming is enforced by the compiler: types `PascalCase`, values, functions and modules `snake_case`, constants `SCREAMING_CASE`. A name's kind is visible without looking it up.
 
 ### 2.2 Keywords (43)

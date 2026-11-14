@@ -52,6 +52,16 @@ pub fn lex_range(src: &str, lo: usize, hi: usize, diags: &mut Vec<Diag>) -> Lexe
     Lexed { tokens: lx.tokens, comments: lx.comments }
 }
 
+/// Whether the inside of `{...}` in a string has the form of a count of a regular expression:
+/// `Some(true)` for `n`, `Some(false)` for `n,m`, `n,` and `,m`.
+fn brace_count(inner: &str) -> Option<bool> {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    match inner.split_once(',') {
+        None => digits(inner).then_some(true),
+        Some((a, b)) => ((digits(a) || a.is_empty()) && (digits(b) || b.is_empty()) && !(a.is_empty() && b.is_empty())).then_some(false),
+    }
+}
+
 impl<'a> Lexer<'a> {
     fn peek(&self) -> u8 {
         if self.pos < self.end { self.b[self.pos] } else { 0 }
@@ -331,6 +341,23 @@ impl<'a> Lexer<'a> {
                     if self.src[start..end].trim().is_empty() {
                         self.err("E0006", open, self.pos, "empty interpolation `{}`; use `\\{\\}` for literal braces");
                         continue;
+                    }
+                    // A count of a regular expression (`{2}`, `{2,5}`, `{2,}`, `{,5}`) written without `\{`.
+                    let inner = &self.src[start..end];
+                    if let Some(exact) = brace_count(inner) {
+                        let at = Span::new(open as u32, open as u32);
+                        let span = Span::new(open as u32, self.pos as u32);
+                        if exact {
+                            let msg = format!("`{{{inner}}}` interpolates the number {inner}; a literal brace is written `\\{{`");
+                            self.diags.push(Diag::warning("W0007", span, msg).fix(at, "\\"));
+                        } else {
+                            let msg = format!("`{{{inner}}}` is not an interpolation; a literal brace is written `\\{{`");
+                            self.diags.push(Diag::error("E0006", span, msg).fix(at, "\\"));
+                            cur.push('{');
+                            cur.push_str(inner);
+                            cur.push('}');
+                            continue;
+                        }
                     }
                     if !cur.is_empty() {
                         pieces.push(StrPiece::Lit(std::mem::take(&mut cur)));

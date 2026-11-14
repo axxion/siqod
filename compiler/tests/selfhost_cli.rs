@@ -153,7 +153,7 @@ fn run_in_siqod_prints_what_run_in_rust_prints_on_hand_written_programs() {
 fn run_in_siqod_writes_eprint_to_standard_error() {
     build();
     let dir = scratch("run-eprint");
-    std::fs::write(dir.join("e.sq"), "print(1)\nio.eprint(\"to stderr {2}\")\nprint(3)\n").unwrap();
+    std::fs::write(dir.join("e.sq"), "print(1)\nio.eprint(\"to stderr {1 + 1}\")\nprint(3)\n").unwrap();
     for o in [rust(&dir, &["run", "e.sq"]), siqod(&dir, &["run", "e.sq"])] {
         assert_eq!((lines(&o.stdout), lines(&o.stderr), o.status), ("1\n3".to_string(), "to stderr 2".to_string(), 0));
     }

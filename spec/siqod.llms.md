@@ -47,7 +47,7 @@ No shadowing: a name has one meaning per function (`let x` twice is an error). U
 - Integer literals never become floats (`2.0`, not `2`). Overflow, division by zero and out-of-bounds indexing panic; `a.wrap_add(b)`, `wrap_sub`, `wrap_mul` wrap instead.
 - As in Python: `a + b` joins two `Str` or two lists (also `s += t`), `s * n` and `n * xs` repeat (`[0] * n`), `a ** n` is the power (`Int ** Int`, `Float ** Int`; right-associative, binds tighter than a unary minus: `-2 ** 2` is `-4`; a negative `Int` exponent and overflow panic).
 - Floats print in the shortest exact form: `0.1`, `1.0`, `1e16`, `1.5e-5`.
-- Strings interpolate with braces: `"total: {a + b}"`. Write `\{` for a literal brace. Strings inside braces need no escaping: `"{xs.join(", ")}"`.
+- Strings interpolate with braces: `"total: {a + b}"`. Write `\{` for a literal brace (regex counts too: `"a\{2,5}"`). Strings inside braces need no escaping: `"{xs.join(", ")}"`.
 - `let` binds once; `var` can be reassigned (`=`, `+=`, `-=`, `*=`, `/=`, `%=`).
 - Tuple assignment changes several places at once, the right side first: `(a, b) = (b, a + b)`, `(xs[i], xs[j]) = (xs[j], xs[i])`.
 - `var xs = []`, `Map.new()` and `Set.new()` take their types from later use.
@@ -286,7 +286,6 @@ numbers:  x.to[T]()   Int: abs()  min(b)  max(b)  pow(e)  gcd(b)  digits() -> Li
 Use these, not loops: `xs.sum()`, `xs.prod()`, `xs.min().unwrap()`, `xs.max().unwrap()`, `xs.max_by(_.len())` (largest key; `min_by` likewise), `xs.sort_by(_.1)`, `abs(n)`, `xs.zip(ys)`, `xs.chunks(3)`, `for (i, x) in xs.enumerate()`, `s.swapcase()`. A `Set` or `Map` may have tuple keys (grids): `seen.insert((y, x))`, `for (dy, dx) in [(-1, 0), (1, 0), (0, -1), (0, 1)]`.
 
 `split("")` splits on runs of whitespace; `trim`, `upper`, `lower` act on ASCII. Slices `s[a..b]`, `xs[a..b]` count characters and elements and panic when out of bounds. `sort` orders ascending. `Map` and `Set` iterate in key order.
-Mutating methods (`push`, `sort`, `insert`, ...) need a `var`.
 `a..b` and `a..=b` are also lists of the values: `(1..=n).filter(..).sum()`. The last line of a loop body or of an `if` without `else` may have any type; it is dropped.
 
 | Module | Members |
