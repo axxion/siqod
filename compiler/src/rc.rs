@@ -305,6 +305,7 @@ fn insert_func(f: &mut Func, cx: &TyCtx, borrowed: &[Vec<bool>]) {
             }
         }
     }
+    f.borrowed_loads = borrowed_loads(f, &heap, &not_owned, &live_out, borrowed);
     let preds = f.preds();
     let unit = f.values.iter().find(|v| matches!(cx.get(v.ty), Ty::Unit)).map(|v| v.ty).unwrap_or(cx.common.unit);
 
@@ -407,6 +408,76 @@ fn insert_func(f: &mut Func, cx: &TyCtx, borrowed: &[Vec<bool>]) {
         }
         f.blocks[bi].insts = new_insts;
     }
+}
+
+/// The loads (`field`, `tuple_get`, `variant_field`) whose value the native code reads without a reference
+/// of its own (`Func::borrowed_loads`): the value is never consumed, and the aggregate it comes from holds
+/// it wherever it is used. That is, at each use the aggregate is a borrowed parameter, is used later or is
+/// borrowed by the same instruction (so its drop comes after), and no `take_field` of it runs while the
+/// loaded value is live. The program keeps its `drop`s of such values (the interpreters count them); the
+/// code generator leaves out the `dup` of the load and those `drop`s.
+fn borrowed_loads(f: &Func, heap: &[bool], not_owned: &HashSet<Value>, live_out: &[HashSet<Value>], borrowed: &[Vec<bool>]) -> Vec<bool> {
+    let n = f.values.len();
+    // Per candidate: the aggregate, and the field (`None` for a variant's).
+    let mut parent: Vec<Option<(Value, Option<u32>)>> = vec![None; n];
+    for (x, vd) in f.values.iter().enumerate() {
+        if !heap[x] {
+            continue;
+        }
+        parent[x] = match &vd.def {
+            ValueDef::Inst(Inst::Field(s, i) | Inst::TupleGet(s, i)) => Some((*s, Some(*i))),
+            ValueDef::Inst(Inst::VariantField(s, _, _)) => Some((*s, None)),
+            _ => None,
+        };
+    }
+    if parent.iter().all(|p| p.is_none()) {
+        return vec![];
+    }
+    let mut ok: Vec<bool> = parent.iter().map(|p| p.is_some()).collect();
+    for blk in &f.blocks {
+        for &r in &blk.insts {
+            if let ValueDef::Inst(inst) = &f.values[r.0 as usize].def {
+                for c in operand_modes(inst, borrowed).0 {
+                    ok[c.0 as usize] = false;
+                }
+            }
+        }
+        match blk.term.as_ref() {
+            Some(Term::Return(v)) => ok[v.0 as usize] = false,
+            Some(Term::Jump(_, args)) => args.iter().for_each(|a| ok[a.0 as usize] = false),
+            _ => {}
+        }
+    }
+    for (b, blk) in f.blocks.iter().enumerate() {
+        let mut live: HashSet<Value> = live_out[b].clone();
+        if let Some(t) = &blk.term {
+            live.extend(term_uses(t).into_iter().filter(|u| heap[u.0 as usize]));
+        }
+        for &r in blk.insts.iter().rev() {
+            let ValueDef::Inst(inst) = &f.values[r.0 as usize].def else { continue };
+            let bor = operand_modes(inst, borrowed).1;
+            for u in inst.uses() {
+                let Some((s, _)) = parent[u.0 as usize] else { continue };
+                if ok[u.0 as usize] && !(not_owned.contains(&s) || live.contains(&s) || bor.contains(&s)) {
+                    ok[u.0 as usize] = false;
+                }
+            }
+            if let Inst::TakeField(s, j) | Inst::TakeVariantField(s, _, j) = inst {
+                let field = if matches!(inst, Inst::TakeField(..)) { Some(*j) } else { None };
+                for x in &live {
+                    if let Some((p, i)) = parent[x.0 as usize]
+                        && p == *s
+                        && (field.is_none() || i.is_none() || i == field)
+                    {
+                        ok[x.0 as usize] = false;
+                    }
+                }
+            }
+            live.remove(&r);
+            live.extend(inst.uses().into_iter().filter(|u| heap[u.0 as usize]));
+        }
+    }
+    ok
 }
 
 /// Create a value for an inserted instruction without placing it in a block.

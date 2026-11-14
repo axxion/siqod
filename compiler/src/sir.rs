@@ -214,6 +214,9 @@ pub struct Func {
     pub pos: u32,
     /// The positions of inlined code (`INLINED` in `ValueData::at`).
     pub inlined: Vec<Inlined>,
+    /// Per value (set by `rc`): a load the native code reads without a reference of its own, whose
+    /// `drop`s it leaves out (`rc::borrowed_loads`). Empty when there are none.
+    pub borrowed_loads: Vec<bool>,
 }
 
 impl Func {
@@ -298,7 +301,7 @@ impl Func {
 
     pub fn new(name: String, params: Vec<TyId>, ret: TyId, mut_params: Vec<usize>) -> Func {
         let borrowed = vec![false; params.len()];
-        let mut f = Func { name, params: params.clone(), ret, mut_params, borrowed, inline: false, blocks: vec![], values: vec![], pos: 0, inlined: vec![] };
+        let mut f = Func { name, params: params.clone(), ret, mut_params, borrowed, inline: false, blocks: vec![], values: vec![], pos: 0, inlined: vec![], borrowed_loads: vec![] };
         let entry = f.new_block();
         for t in params {
             f.add_param(entry, t);

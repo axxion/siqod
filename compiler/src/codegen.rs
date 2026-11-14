@@ -231,7 +231,13 @@ pub fn compile(prog: &Program, cx: &mut TyCtx, target: Target, opts: crate::runt
         }
     }
     for &i in &needed {
-        let f = &prog.funcs[i];
+        let stripped;
+        let f = if prog.funcs[i].borrowed_loads.iter().any(|b| *b) {
+            stripped = without_borrowed_drops(&prog.funcs[i]);
+            &stripped
+        } else {
+            &prog.funcs[i]
+        };
         if let Err(e) = check_supported(f, cx, rt.is_some(), closure_targets.contains(&i)) {
             errs.push(format!("{}: {e}", f.name));
             continue;
@@ -408,6 +414,15 @@ const TASK_WORD: u32 = crate::runtime::data::SIZE;
 /// Where the memo tables start in the data area: after the runtime's data and the task word, on a cache line.
 fn memo_base() -> u32 {
     (TASK_WORD + 8).div_ceil(64) * 64
+}
+
+/// `f` without the `drop`s of its borrowed loads (`Func::borrowed_loads`), which hold no reference here.
+fn without_borrowed_drops(f: &Func) -> Func {
+    let mut g = f.clone();
+    for b in &mut g.blocks {
+        b.insts.retain(|v| !matches!(&f.values[v.0 as usize].def, ValueDef::Inst(Inst::Drop(x)) if f.borrowed_loads.get(x.0 as usize).copied().unwrap_or(false)));
+    }
+    g
 }
 
 /// Functions reachable from `root` through direct calls.
@@ -3154,11 +3169,11 @@ impl<'a> FnGen<'a> {
         self.a.store(Size::B64, Mem::base(Reg::RAX, off), Reg::RCX);
     }
 
-    /// `v = [obj + off]`, taking a new reference if it is a heap value.
+    /// `v = [obj + off]`, taking a new reference if it is a heap value (and not a borrowed load).
     fn load_field(&mut self, v: Value, obj: Value, off: i32) {
         self.load(Reg::RCX, obj);
         self.a.load(Size::B64, Reg::RAX, Mem::base(Reg::RCX, off));
-        if self.is_heap(self.f.ty(v)) {
+        if self.is_heap(self.f.ty(v)) && !self.f.borrowed_loads.get(v.0 as usize).copied().unwrap_or(false) {
             crate::runtime::emit_dup(self.a, Reg::RAX);
         }
         self.store(v, Reg::RAX);

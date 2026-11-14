@@ -213,6 +213,21 @@ The Rust column of `scaled/fib.rs` is 0.21 s, so the plain `fib` row no longer s
 | sort | 0.062 | 0.052 | 0.078 | 0.79x | 0.66x | 1 004 | 894 | 667 |
 
 Per iteration, `loops` went from 21 instructions to 10 (Rust 8): no `mov`/`movk` of the magic number and of 7, no overflow test of `j + 1`, and no `smulh` beside the `mul` of the bounded `i * j`; `set` from 27 to 16 (the `% 1000` constants in registers, no test of `i + 1`, no moves of the list at the back edge); `push` from 24 to 18; a call of `fibcalls` is a `bl`, the return address stored by the first `stp` of the callee. More registers alone changed nothing measurable (`mapbuild` 0.142 s -> 0.138 s): its loops were not spilling where it counts. What is left in `mapbuild` is in the code it is given rather than in the translation: a `put` takes about 790 instructions and a `get` about 160 (Rust about 200 per operation with SipHash), spent on reference counts of every field read of `self`, the copy-out tuple a `mut self` method allocates per call, bounds and uniqueness checks per table access, and three lists per entry (2.7b1).
+### 2.7b1: building maps
+
+`bench/perf/scaled` with the compiler before each stage and after it alternated in one run (medians of 7 or 9, the start of an empty program subtracted), against Rust `-O`; instructions retired on the M1 (`/usr/bin/time -l`, millions). Windows and Linux (WSL 2) are x86-64 on the same machine.
+
+**Stage 1, borrowed loads.** A field, tuple part or payload read while its aggregate holds it no longer takes a reference of its own (`rc::borrowed_loads`): no `dup` at the load and no `drop` after its last use, five instructions each on x86-64, about four on AArch64.
+
+| workload | M1 before | after | instructions | Windows before | after | Linux before | after |
+|---|---|---|---|---|---|---|---|
+| mapbuild | 0.114 (1.96x) | 0.106 (1.81x) | 986 M -> 860 M | 0.161 (1.26x) | 0.146 (1.14x) | 0.188 (1.41x) | 0.171 (1.29x) |
+| mapget | 0.120 | 0.110 | 1 367 M -> 1 021 M | 0.103 | 0.095 | 0.107 | 0.096 |
+| mapget_hash | 0.120 (1.19x) | 0.109 (1.08x) | 1 367 M -> 1 021 M | 0.103 (1.43x) | 0.096 (1.33x) | 0.105 (1.56x) | 0.092 (1.37x) |
+| counts | 0.206 | 0.195 | 2 972 M -> 2 792 M | 0.216 | 0.211 | 0.271 | 0.254 |
+
+The other workloads are unchanged (their hot loops read no fields). Rust `-O` in the same runs: mapbuild 0.058 s on the M1 (393 M instructions), 0.128 s on Windows, 0.133 s on Linux.
+
 ### 4.1: tasks as state machines
 
 `bench/tasks/ring.sq` on Windows (x86-64): `pingpong R` bounces a number between two tasks over two channels (two switches per round trip); `ring N R` starts N tasks in a chain of channels, each passing a number on, and sends R numbers through it (N x R hops; a hop is a receive, a send and a switch). Before: tasks on fibers (`tasks.rs`, 1 MiB stacks, at most 1024 tasks, wakes scanning every task); after: frames and the Siqod scheduler of `std.task`. Memory is the process's peak working set and peak commit (from `GetProcessMemoryInfo`) with every task waiting in `recv`.

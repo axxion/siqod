@@ -422,6 +422,123 @@ other=>b=sir.inst_uses(other)
 }
 (c,b)
 }
+// The loads (`field`, `tuple_get`, `variant_field`) whose value the native code reads without a reference
+// of its own (`Func.borrowed_loads`): the value is never consumed, and the aggregate it comes from holds
+// it wherever it is used. That is, at each use the aggregate is a borrowed parameter, is used later or is
+// borrowed by the same instruction (so its drop comes after), and no `take_field` of it runs while the
+// loaded value is live. The program keeps its `drop`s of such values (the interpreters count them); the
+// code generator leaves out the `dup` of the load and those `drop`s.
+fn borrowed_loads(f:sir.Func,heap:List[Bool],not_owned:Set[Int],live_out:List[Set[Int]],borrowed:List[List[Bool]])->List[Bool]{
+let n=f.values.len()
+// Per candidate: the aggregate (-1: none), and the field (-1 for a variant's).
+var parent:List[Int]=[]
+var fidx:List[Int]=[]
+var any=false
+for x in 0..n{
+var p=-1
+var i=-1
+if heap[x]{
+match f.values[x].def{
+DInst(IField(s,k))=>{
+p=s
+i=k
+}
+DInst(ITupleGet(s,k))=>{
+p=s
+i=k
+}
+DInst(IVariantField(s,_,_))=>p=s
+DInst(_)=>{}
+DParam(_,_)=>{}
+}
+}
+if p>=0{
+any=true
+}
+parent.push(p)
+fidx.push(i)
+}
+if not any{
+return []
+}
+var good=parent.map(|p|p>=0)
+for blk in f.blocks{
+for r in blk.insts{
+match inst_of(f,r){
+some(inst)=>{
+for c in operand_modes(inst,borrowed).0{
+good.set(c,false)
+}
+}
+none=>{}
+}
+}
+match blk.term{
+some(TReturn(v))=>good.set(v,false)
+some(TJump(_,args))=>{
+for a in args{
+good.set(a,false)
+}
+}
+_=>{}
+}
+}
+for b in 0..f.blocks.len(){
+let blk=f.blocks[b]
+var live=live_out[b]
+match blk.term{
+some(t)=>{
+for u in sir.term_uses(t){
+if heap[u]{
+let _p=live.insert(u)
+}
+}
+}
+none=>{}
+}
+var ii=blk.insts.len()
+while ii>0{
+ii-=1
+let r=blk.insts[ii]
+let inst=match inst_of(f,r){
+some(x)=>x
+none=>continue
+}
+let bor=operand_modes(inst,borrowed).1
+let uses=sir.inst_uses(inst)
+for u in uses{
+let s=parent[u]
+if s>=0 and good[u]and not(not_owned.contains(s)or live.contains(s)or bor.contains(s)){
+good.set(u,false)
+}
+}
+var taken=-1
+var tfield=-1
+match inst{
+ITakeField(s,j)=>{
+taken=s
+tfield=j
+}
+ITakeVariantField(s,_,_)=>taken=s
+_=>{}
+}
+if taken>=0{
+for x in live.to_list(){
+if parent[x]==taken and(tfield<0 or fidx[x]<0 or fidx[x]==tfield){
+good.set(x,false)
+}
+}
+}
+let _rm=live.remove(r)
+for u in uses{
+if heap[u]{
+let _p=live.insert(u)
+}
+}
+}
+}
+good
+}
 // Create a value for an inserted instruction without placing it in a block.
 fn f_push(mut f:sir.Func,inst:sir.Inst,ty:types.Ty)->Int{
 let v=f.values.len()
@@ -532,6 +649,7 @@ changed=true
 }
 }
 }
+f.borrowed_loads=borrowed_loads(f,heap,not_owned,live_out,borrowed)
 let preds=f.preds()
 let unit=types.Ty.TUnit
 for bi in order{

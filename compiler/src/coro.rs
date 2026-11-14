@@ -448,7 +448,7 @@ fn resume(old: Func, origs: &[(Vec<TyId>, Vec<bool>)], cx: &mut TyCtx, ty: &mut 
     let frame = ty.frames[me].unwrap();
     let adt = ty.frame_adts[me].unwrap();
     let nb = old.blocks.len();
-    let mut f = Func { name: old.name.clone(), params: vec![frame], ret: frame, mut_params: vec![], borrowed: vec![false], inline: false, blocks: vec![], values: old.values.clone(), pos: old.pos, inlined: old.inlined.clone() };
+    let mut f = Func { name: old.name.clone(), params: vec![frame], ret: frame, mut_params: vec![], borrowed: vec![false], inline: false, blocks: vec![], values: old.values.clone(), pos: old.pos, inlined: old.inlined.clone(), borrowed_loads: vec![] };
     for v in &mut f.values {
         if let ValueDef::Param(b, i) = v.def {
             v.def = ValueDef::Param(BlockId(b.0 + 1), i);
