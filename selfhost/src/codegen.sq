@@ -909,11 +909,109 @@ some(x)=>if x.0>=0{some(x)}else{none}
 none=>none
 }
 }
-// `Int` arithmetic that cannot overflow by the ranges of its operands, found in one pass over `order`:
-// constants, list and text lengths (0 to 2^60), `x & m` with `m` from zero up (0 to `m`), `x >> k` for a
-// constant `k` from 1 to 63, `x % c` for a constant `c` (below `c` in magnitude), and the sums,
-// differences and products of values with ranges, when those fit.
+fn is_int64(t:types.Ty)->Bool{
+match t{
+TInt(I64)=>true
+_=>false
+}
+}
+// `Int` arithmetic that cannot overflow by the ranges of its operands: constants, list and text lengths
+// (0 to 2^60), `x & m` with `m` from zero up (0 to `m`), `x >> k` for a constant `k` from 1 to 63,
+// `x % c` for a constant `c` (below `c` in magnitude), the sums, differences and products of values with
+// ranges when those fit, and block parameters: the hull of what their edges pass, found by assuming
+// those hulls and checking them (a parameter whose hull grows past what was assumed has none; at most
+// eight rounds).
 fn bounded_arith(f:sir.Func,order:List[Int],has_imm:List[Bool],imm:List[Int])->List[Bool]{
+let nv=f.values.len()
+var assumed:List[Opt[(Int,Int)]]=[]
+var given_up:List[Bool]=[]
+for _v in 0..nv{
+assumed.push(none)
+given_up.push(false)
+}
+for _round in 0..8{
+let pass=range_pass(f,order,has_imm,imm,assumed)
+let ranges=pass.1
+// Per parameter: the hull of what its edges pass (unknown once one passes an unknown value).
+var hull:List[Opt[(Int,Int)]]=[]
+var known:List[Bool]=[]
+for _v in 0..nv{
+hull.push(none)
+known.push(true)
+}
+for b in order{
+var edges:List[(Int,List[Int])]=[]
+match f.blocks[b].term{
+some(TJump(t,a))=>edges=[(t,a)]
+some(TBranch(_,t,ta,e,ea))=>edges=[(t,ta),(e,ea)]
+_=>{}
+}
+for ed in edges{
+let ps=f.blocks[ed.0].params
+for k in 0..ps.len(){
+if k<ed.1.len(){
+let p=ps[k]
+match ranges[ed.1[k]]{
+none=>known.set(p,false)
+some(r)=>{
+match hull[p]{
+none=>hull.set(p,some(r))
+some(h)=>hull.set(p,some((if r.0<h.0{r.0}else{h.0},if r.1>h.1{r.1}else{h.1})))
+}
+}
+}
+}
+}
+}
+}
+var stable=true
+for b in order{
+if b==0{
+continue
+}
+for p in f.blocks[b].params{
+if given_up[p]or not is_int64(f.ty(p)){
+continue
+}
+let h=if known[p]{hull[p]}else{none}
+match assumed[p]{
+none=>{
+match h{
+some(x)=>{
+assumed.set(p,some(x))
+stable=false
+}
+none=>{}
+}
+}
+some(a)=>{
+var inside=false
+match h{
+some(x)=>inside=a.0<=x.0 and x.1<=a.1
+none=>{}
+}
+if not inside{
+given_up.set(p,true)
+assumed.set(p,none)
+stable=false
+}
+}
+}
+}
+}
+if stable{
+return pass.0
+}
+}
+var nothing:List[Opt[(Int,Int)]]=[]
+for _v in 0..nv{
+nothing.push(none)
+}
+range_pass(f,order,has_imm,imm,nothing).0
+}
+// One pass of `bounded_arith` over `order` with the given ranges of block parameters: the operations
+// that cannot overflow, and the range of each value.
+fn range_pass(f:sir.Func,order:List[Int],has_imm:List[Bool],imm:List[Int],params:List[Opt[(Int,Int)]])->(List[Bool],List[Opt[(Int,Int)]]){
 let nv=f.values.len()
 var out:List[Bool]=[]
 var ranges:List[Opt[(Int,Int)]]=[]
@@ -923,6 +1021,9 @@ ranges.push(none)
 }
 let min=0-RMAX-1
 for b in order{
+for p in f.blocks[b].params{
+ranges.set(p,params[p])
+}
 for v in f.blocks[b].insts{
 var is_int=false
 match f.ty(v){
@@ -1014,7 +1115,7 @@ _=>{}
 ranges.set(v,r)
 }
 }
-out
+(out,ranges)
 }
 fn no_overflow(f:sir.Func,order:List[Int],has_imm:List[Bool],imm:List[Int])->List[Bool]{
 let nv=f.values.len()

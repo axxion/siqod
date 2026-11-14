@@ -1188,16 +1188,83 @@ fn range_mul(a: Range, b: Range) -> Option<Range> {
     Some((lo, hi))
 }
 
-/// `Int` arithmetic that cannot overflow by the ranges of its operands, found in one pass over `order`:
-/// constants, list and text lengths (0 to 2^60), `x & m` with `m` from zero up (0 to `m`), `x >> k`
-/// for a constant `k` from 1 to 63, `x % c` for a constant `c` (below `c` in magnitude), and the sums,
-/// differences and products of values with ranges, when those fit.
+/// `Int` arithmetic that cannot overflow by the ranges of its operands: constants, list and text
+/// lengths (0 to 2^60), `x & m` with `m` from zero up (0 to `m`), `x >> k` for a constant `k` from 1 to
+/// 63, `x % c` for a constant `c` (below `c` in magnitude), the sums, differences and products of values
+/// with ranges when those fit, and block parameters: the hull of what their edges pass, found by
+/// assuming those hulls and checking them (a parameter whose hull grows past what was assumed has
+/// none; at most eight rounds).
 fn bounded_arith(f: &Func, cx: &TyCtx, order: &[BlockId], imm: &[Option<i64>]) -> Vec<bool> {
+    let nv = f.values.len();
+    let int = |v: Value| matches!(cx.get(f.ty(v)), Ty::Int(IntTy::I64));
+    let mut assumed: Vec<Option<Range>> = vec![None; nv];
+    let mut given_up = vec![false; nv];
+    for _ in 0..8 {
+        let (out, range) = range_pass(f, cx, order, imm, &assumed);
+        // Per parameter: the hull of what its edges pass (`None` once one passes an unknown value).
+        let mut hull: Vec<Option<Range>> = vec![None; nv];
+        let mut known = vec![true; nv];
+        for &b in order {
+            let edges: Vec<(BlockId, &Vec<Value>)> = match f.block(b).term.as_ref().unwrap() {
+                Term::Jump(t, a) => vec![(*t, a)],
+                Term::Branch(_, t, ta, e, ea) => vec![(*t, ta), (*e, ea)],
+                _ => vec![],
+            };
+            for (t, args) in edges {
+                for (p, a) in f.block(t).params.iter().zip(args) {
+                    let p = p.0 as usize;
+                    match (range[a.0 as usize], hull[p]) {
+                        (None, _) => known[p] = false,
+                        (Some(r), None) => hull[p] = Some(r),
+                        (Some(r), Some(h)) => hull[p] = Some((h.0.min(r.0), h.1.max(r.1))),
+                    }
+                }
+            }
+        }
+        let mut stable = true;
+        for &b in order {
+            if b == f.entry() {
+                continue;
+            }
+            for &p in &f.block(b).params {
+                let p = p.0 as usize;
+                if given_up[p] || !int(Value(p as u32)) {
+                    continue;
+                }
+                let h = if known[p] { hull[p] } else { None };
+                match (assumed[p], h) {
+                    (None, None) => {}
+                    (None, Some(h)) => {
+                        assumed[p] = Some(h);
+                        stable = false;
+                    }
+                    (Some(a), Some(h)) if a.0 <= h.0 && h.1 <= a.1 => {}
+                    (Some(_), _) => {
+                        given_up[p] = true;
+                        assumed[p] = None;
+                        stable = false;
+                    }
+                }
+            }
+        }
+        if stable {
+            return out;
+        }
+    }
+    range_pass(f, cx, order, imm, &vec![None; nv]).0
+}
+
+/// One pass of `bounded_arith` over `order` with the given ranges of block parameters: the operations
+/// that cannot overflow, and the range of each value.
+fn range_pass(f: &Func, cx: &TyCtx, order: &[BlockId], imm: &[Option<i64>], params: &[Option<Range>]) -> (Vec<bool>, Vec<Option<Range>>) {
     let nv = f.values.len();
     let mut out = vec![false; nv];
     let mut range: Vec<Option<Range>> = vec![None; nv];
     let int = |v: Value| matches!(cx.get(f.ty(v)), Ty::Int(IntTy::I64));
     for &b in order {
+        for &p in &f.block(b).params {
+            range[p.0 as usize] = params[p.0 as usize];
+        }
         for &v in &f.block(b).insts {
             if !int(v) {
                 continue;
@@ -1248,7 +1315,7 @@ fn bounded_arith(f: &Func, cx: &TyCtx, order: &[BlockId], imm: &[Option<i64>]) -
             range[v.0 as usize] = r;
         }
     }
-    out
+    (out, range)
 }
 
 /// AArch64: the constants that the loops of `order` use where an instruction cannot take them as an
