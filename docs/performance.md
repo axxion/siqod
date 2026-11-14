@@ -228,6 +228,16 @@ Per iteration, `loops` went from 21 instructions to 10 (Rust 8): no `mov`/`movk`
 
 The other workloads are unchanged (their hot loops read no fields). Rust `-O` in the same runs: mapbuild 0.058 s on the M1 (393 M instructions), 0.128 s on Windows, 0.133 s on Linux.
 
+**Stage 2, pairs in registers.** A function whose every `return` builds a two-part tuple (the copy-out of a `mut self` method, or any pair of integer-class values), called only directly and taken apart by its callers, returns the parts in rax and rdx (x8 and x2) instead of a tuple on the heap: per `m.put(k, v)` no allocation, no stores into the tuple, no `dup` of the map taken out of it and no release of the tuple. The M1 was shared with other builds (load average about 20), so its times move by 10%; its instruction counts do not.
+
+| workload | M1 before | after | instructions | Windows before | after | Linux before | after |
+|---|---|---|---|---|---|---|---|
+| mapbuild | 0.246 (1.74x) | 0.225 (1.59x) | 853 M -> 754 M | 0.146 (1.14x) | 0.130 (1.02x) | 0.174 (1.27x) | 0.160 (1.18x) |
+| counts | 0.550 | 0.489 | 2 795 M -> 2 477 M | 0.211 | 0.195 | 0.256 | 0.257 |
+| counts_hash | 0.658 | 0.581 | 2 784 M -> 2 466 M | 0.404 | 0.365 | 0.292 | 0.257 |
+
+The others are unchanged within the noise. The Siqod compiler itself returns most of its `mut self` results this way.
+
 ### 4.1: tasks as state machines
 
 `bench/tasks/ring.sq` on Windows (x86-64): `pingpong R` bounces a number between two tasks over two channels (two switches per round trip); `ring N R` starts N tasks in a chain of channels, each passing a number on, and sends R numbers through it (N x R hops; a hop is a receive, a send and a switch). Before: tasks on fibers (`tasks.rs`, 1 MiB stacks, at most 1024 tasks, wakes scanning every task); after: frames and the Siqod scheduler of `std.task`. Memory is the process's peak working set and peak commit (from `GetProcessMemoryInfo`) with every task waiting in `recv`.

@@ -230,18 +230,14 @@ pub fn compile(prog: &Program, cx: &mut TyCtx, target: Target, opts: crate::runt
             }
         }
     }
+    let pairs = pair_returns(prog, &needed, cx, &closure_targets, target);
     for &i in &needed {
-        let stripped;
-        let f = if prog.funcs[i].borrowed_loads.iter().any(|b| *b) {
-            stripped = without_borrowed_drops(&prog.funcs[i]);
-            &stripped
-        } else {
-            &prog.funcs[i]
-        };
-        if let Err(e) = check_supported(f, cx, rt.is_some(), closure_targets.contains(&i)) {
-            errs.push(format!("{}: {e}", f.name));
+        if let Err(e) = check_supported(&prog.funcs[i], cx, rt.is_some(), closure_targets.contains(&i)) {
+            errs.push(format!("{}: {e}", prog.funcs[i].name));
             continue;
         }
+        let rewritten = native_form(&prog.funcs[i], i, &pairs, cx);
+        let f = rewritten.as_ref().unwrap_or(&prog.funcs[i]);
         asm.align(16, 0xCC);
         asm.bind(labels[&FuncId(i as u32)]);
         let start = asm.pos() as u32;
@@ -416,13 +412,197 @@ fn memo_base() -> u32 {
     (TASK_WORD + 8).div_ceil(64) * 64
 }
 
-/// `f` without the `drop`s of its borrowed loads (`Func::borrowed_loads`), which hold no reference here.
-fn without_borrowed_drops(f: &Func) -> Func {
-    let mut g = f.clone();
-    for b in &mut g.blocks {
-        b.insts.retain(|v| !matches!(&f.values[v.0 as usize].def, ValueDef::Inst(Inst::Drop(x)) if f.borrowed_loads.get(x.0 as usize).copied().unwrap_or(false)));
+/// The two parts of a tuple type whose values fit integer registers.
+fn pair_parts(cx: &TyCtx, t: TyId) -> Option<(TyId, TyId)> {
+    match cx.get(t) {
+        Ty::Tuple(ts) if ts.len() == 2 && ts.iter().all(|p| matches!(class_of(cx, *p), Some(Class::Int(_)))) => Some((ts[0], ts[1])),
+        _ => None,
     }
-    g
+}
+
+/// Functions that return a pair (the copy-out of a `mut` parameter, or any two-part tuple of
+/// integer-class values) in rax and rdx instead of a tuple on the heap: every `return` returns a tuple
+/// built for it, the function is called only directly (it is not `main` or a closure), and every
+/// call's result is only taken apart, by at most one `tuple_get` per part in the block of the call, and
+/// dropped.
+fn pair_returns(prog: &Program, needed: &[usize], cx: &TyCtx, closure_targets: &std::collections::HashSet<usize>, target: Target) -> Vec<bool> {
+    let n = prog.funcs.len();
+    let mut pairs = vec![false; n];
+    if target == Target::Jit {
+        return pairs;
+    }
+    for &i in needed {
+        pairs[i] = prog.main != Some(FuncId(i as u32)) && !closure_targets.contains(&i) && returns_pair(&prog.funcs[i], cx);
+    }
+    for &i in needed {
+        let f = &prog.funcs[i];
+        for b in &f.blocks {
+            for &r in &b.insts {
+                if let ValueDef::Inst(Inst::Call(fid, _)) = &f.values[r.0 as usize].def
+                    && pairs[fid.0 as usize]
+                    && pair_gets(f, r).is_none()
+                {
+                    pairs[fid.0 as usize] = false;
+                }
+            }
+        }
+    }
+    pairs
+}
+
+/// Every `return` of `f` returns a two-part `tuple` (see `pair_parts`) that nothing else uses.
+fn returns_pair(f: &Func, cx: &TyCtx) -> bool {
+    let mut uses = vec![0u32; f.values.len()];
+    let mut returns = vec![0u32; f.values.len()];
+    for b in &f.blocks {
+        for &v in &b.insts {
+            if let ValueDef::Inst(i) = &f.values[v.0 as usize].def {
+                for u in i.uses() {
+                    uses[u.0 as usize] += 1;
+                }
+            }
+        }
+        if let Some(t) = &b.term {
+            for u in t.uses() {
+                uses[u.0 as usize] += 1;
+            }
+            if let Term::Return(v) = t {
+                returns[v.0 as usize] += 1;
+            }
+        }
+    }
+    let mut any = false;
+    for (v, &k) in returns.iter().enumerate() {
+        if k == 0 {
+            continue;
+        }
+        if uses[v] != k || !matches!(&f.values[v].def, ValueDef::Inst(Inst::Tuple(xs)) if xs.len() == 2) || pair_parts(cx, f.values[v].ty).is_none() {
+            return false;
+        }
+        any = true;
+    }
+    any
+}
+
+/// The `tuple_get` of each part of the pair the call `r` returns, when the result is only taken apart,
+/// by at most one `tuple_get` per part in the call's block, and dropped.
+fn pair_gets(f: &Func, r: Value) -> Option<[Option<Value>; 2]> {
+    let home = f.blocks.iter().position(|b| b.insts.contains(&r))?;
+    let mut gets = [None, None];
+    for (b, blk) in f.blocks.iter().enumerate() {
+        for &v in &blk.insts {
+            let ValueDef::Inst(i) = &f.values[v.0 as usize].def else { continue };
+            match i {
+                Inst::TupleGet(x, k) if *x == r => {
+                    if b != home || *k > 1 || gets[*k as usize].is_some() {
+                        return None;
+                    }
+                    gets[*k as usize] = Some(v);
+                }
+                Inst::Drop(x) if *x == r => {}
+                other => {
+                    if other.uses().contains(&r) {
+                        return None;
+                    }
+                }
+            }
+        }
+        if blk.term.as_ref().is_some_and(|t| t.uses().contains(&r)) {
+            return None;
+        }
+    }
+    Some(gets)
+}
+
+/// `f` as the native code generator compiles it: without the `drop`s of its borrowed loads
+/// (`Func::borrowed_loads`), which hold no reference here, and with pairs returned in registers
+/// (`pair_returns`). A returned pair's tuple is not built: `pair.ret(second)` puts the second part in rdx
+/// at the end of the block and the first is returned. A call of such a function is its first part,
+/// followed by `pair.second` (rdx) when the second is used or must be dropped; its `tuple_get`s become
+/// those values, and a `drop` of the pair drops the parts that no owned `tuple_get` took over. `None`
+/// when nothing changes.
+fn native_form(f: &Func, me: usize, pairs: &[bool], cx: &TyCtx) -> Option<Func> {
+    let borrowed = |x: Value| f.borrowed_loads.get(x.0 as usize).copied().unwrap_or(false);
+    let pair_call = |v: Value| matches!(&f.values[v.0 as usize].def, ValueDef::Inst(Inst::Call(fid, _)) if pairs[fid.0 as usize]);
+    if !f.borrowed_loads.iter().any(|b| *b) && !pairs[me] && !(0..f.values.len()).any(|v| pair_call(Value(v as u32))) {
+        return None;
+    }
+    let mut g = f.clone();
+    let mut map: Vec<Value> = (0..f.values.len() as u32).map(Value).collect();
+    // Per call of a pair function: its second value, and the parts an owned `tuple_get` takes over.
+    let mut seconds: HashMap<Value, (Option<Value>, [bool; 2])> = HashMap::new();
+    let new_value = |g: &mut Func, ty: TyId, def: Inst, at: u32| -> Value {
+        g.values.push(crate::sir::ValueData { ty, def: ValueDef::Inst(def), at });
+        Value(g.values.len() as u32 - 1)
+    };
+    let returned = |v: Value| f.blocks.iter().any(|blk| matches!(blk.term, Some(Term::Return(r)) if r == v));
+    for b in 0..f.blocks.len() {
+        let mut out = vec![];
+        for &v in &f.blocks[b].insts {
+            let at = f.values[v.0 as usize].at;
+            match &f.values[v.0 as usize].def {
+                ValueDef::Inst(Inst::Drop(x)) if borrowed(*x) => {}
+                ValueDef::Inst(Inst::Tuple(_)) if pairs[me] && returned(v) => {}
+                ValueDef::Inst(Inst::Call(..)) if pair_call(v) => {
+                    let (p0, p1) = pair_parts(cx, f.values[v.0 as usize].ty).expect("checked by pair_returns");
+                    let gets = pair_gets(f, v).expect("checked by pair_returns");
+                    g.values[v.0 as usize].ty = p0;
+                    out.push(v);
+                    let moved = [gets[0].is_some_and(|x| !borrowed(x)), gets[1].is_some_and(|x| !borrowed(x))];
+                    let second = if gets[1].is_some() || crate::rc::is_heap(cx, p1) {
+                        let s = new_value(&mut g, p1, Inst::Builtin("pair.second".into(), vec![v]), at);
+                        out.push(s);
+                        Some(s)
+                    } else {
+                        None
+                    };
+                    if let Some(x) = gets[0] {
+                        map[x.0 as usize] = v;
+                    }
+                    if let (Some(x), Some(s)) = (gets[1], second) {
+                        map[x.0 as usize] = s;
+                    }
+                    seconds.insert(v, (second, moved));
+                }
+                ValueDef::Inst(Inst::TupleGet(r, _)) if seconds.contains_key(r) => {}
+                ValueDef::Inst(Inst::Drop(r)) if seconds.contains_key(r) => {
+                    let (second, moved) = seconds[r];
+                    if crate::rc::is_heap(cx, g.values[r.0 as usize].ty) && !moved[0] {
+                        out.push(v);
+                    }
+                    if let Some(s) = second
+                        && crate::rc::is_heap(cx, g.values[s.0 as usize].ty)
+                        && !moved[1]
+                    {
+                        out.push(new_value(&mut g, cx.common.unit, Inst::Drop(s), at));
+                    }
+                }
+                _ => out.push(v),
+            }
+        }
+        if pairs[me]
+            && let Some(Term::Return(t)) = f.blocks[b].term
+            && let ValueDef::Inst(Inst::Tuple(xs)) = &f.values[t.0 as usize].def
+        {
+            out.push(new_value(&mut g, cx.common.unit, Inst::Builtin("pair.ret".into(), vec![xs[1]]), f.values[t.0 as usize].at));
+            g.blocks[b].term = Some(Term::Return(xs[0]));
+        }
+        g.blocks[b].insts = out;
+    }
+    map.extend((f.values.len()..g.values.len()).map(|v| Value(v as u32)));
+    for b in 0..g.blocks.len() {
+        for k in 0..g.blocks[b].insts.len() {
+            let v = g.blocks[b].insts[k];
+            if let ValueDef::Inst(i) = &g.values[v.0 as usize].def {
+                let i = crate::opt::remap_inst(i, &|u| map[u.0 as usize]);
+                g.values[v.0 as usize].def = ValueDef::Inst(i);
+            }
+        }
+        if let Some(t) = &g.blocks[b].term {
+            g.blocks[b].term = Some(crate::opt::remap_term(t, &|u| map[u.0 as usize]));
+        }
+    }
+    Some(g)
 }
 
 /// Functions reachable from `root` through direct calls.
@@ -2458,7 +2638,7 @@ fn inst_kind(i: &Inst, f: &Func, cx: &TyCtx) -> Kind {
         Inst::Builtin(n, args) => match n.as_str() {
             "list" | "List.with_capacity" => Kind::CallInside,
             n if n.ends_with(".to") || is_wrap(n) => Kind::Pure,
-            n if n.starts_with("memo.") => Kind::Pure,
+            n if n.starts_with("memo.") || n.starts_with("pair.") => Kind::Pure,
             "Str.byte_len" | "Str.byte_at" | "Char.code" | "Char.from_code_unchecked" | "List.sum" | "Float.bits" | "F32.bits" | "Float.from_bits" | "Bytes.len" | "Bytes.byte_at" => Kind::Pure,
             // Reading a C struct allocates the Siqod value.
             "Ptr.read" if matches!(cx.get(f.ty(args[0])), Ty::Builtin(_, a) if cx.c_layout(a[0]).is_some()) => Kind::CallInside,
@@ -3563,6 +3743,9 @@ impl<'a> FnGen<'a> {
     fn builtin(&mut self, v: Value, name: &str, args: &[Value]) {
         let h = self.heap.helpers;
         match name {
+            // The second part of the pair the call before returned, and of the pair this block returns.
+            "pair.second" => self.store(v, Reg::RDX),
+            "pair.ret" => self.into(Reg::RDX, args[0]),
             "list" => {
                 let n = args.len() as i32;
                 self.alloc_obj(24 + 8 * n);

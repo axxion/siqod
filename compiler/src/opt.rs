@@ -464,7 +464,7 @@ fn identity(f: &Func) -> Vec<u32> {
     (0..f.values.len() as u32).collect()
 }
 
-fn remap_inst(inst: &Inst, r: &dyn Fn(Value) -> Value) -> Inst {
+pub(crate) fn remap_inst(inst: &Inst, r: &dyn Fn(Value) -> Value) -> Inst {
     let l = |xs: &Vec<Value>| xs.iter().map(|x| r(*x)).collect::<Vec<_>>();
     match inst {
         Inst::Const(c) => Inst::Const(c.clone()),
@@ -493,7 +493,7 @@ fn remap_inst(inst: &Inst, r: &dyn Fn(Value) -> Value) -> Inst {
     }
 }
 
-fn remap_term(t: &Term, r: &dyn Fn(Value) -> Value) -> Term {
+pub(crate) fn remap_term(t: &Term, r: &dyn Fn(Value) -> Value) -> Term {
     let l = |xs: &Vec<Value>| xs.iter().map(|x| r(*x)).collect::<Vec<_>>();
     match t {
         Term::Jump(b, a) => Term::Jump(*b, l(a)),
