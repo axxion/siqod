@@ -678,6 +678,16 @@ impl<'p> Interp<'p> {
                 out.push('\n');
                 Val::Unit
             }
+            "io.eprint" => {
+                let s = match &a[0] {
+                    Val::Str(s) => s.to_string(),
+                    v => self.show(v, tys[0]),
+                };
+                if self.echo {
+                    eprintln!("{s}");
+                }
+                Val::Unit
+            }
             "range" => Val::Range(int(&a[0])?, int(&a[1])?),
             "range_inclusive" => Val::Range(int(&a[0])?, int(&a[1])? + 1),
             "len" | "List.len" | "Str.len" | "Range.len" => Val::Int(len(&a[0])?),

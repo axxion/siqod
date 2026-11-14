@@ -50,6 +50,15 @@ fn hello_world() {
     assert_eq!(out.replace("\r\n", "\n"), "Hello, world!\nMerhaba, dünya!\n");
 }
 
+/// `io.eprint` writes to standard error, and `std.log` with it.
+#[test]
+fn eprint_and_log_write_to_standard_error() {
+    let (code, out, err) = run("eprint", "use std.log\nio.print(\"out\")\nio.eprint(\"err {1 + 1}\")\nlog.warn(\"careful\")\nio.print(\"out2\")\n");
+    assert_eq!((code, out.replace("\r\n", "\n").as_str()), (0, "out\nout2\n"));
+    let err = err.replace("\r\n", "\n");
+    assert!(err.starts_with("err 2\n") && err.ends_with(" WARN careful\n") && err.lines().count() == 2, "{err}");
+}
+
 #[test]
 fn computation_checked_by_assert() {
     let src = "use std.io\nfn fib(n: Int) -> Int {\n    if n < 2 { n } else { fib(n - 1) + fib(n - 2) }\n}\nfn depth(n: Int) -> Int {\n    if n == 0 { 0 } else { 1 + depth(n - 1) }\n}\npub fn main() !io !panic {\n    assert fib(25) == 75025, \"fib\"\n    assert depth(100000) == 100000, \"depth\"\n    io.print(\"ok\")\n}\n";

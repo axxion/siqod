@@ -103,6 +103,7 @@ fn task_programs_run_freestanding() {
 fn freestanding_limits_and_failures() {
     let ring = "use std.task\nlet n=100000\nlet first:task.Channel[Int]=task.channel()\nvar link=first\nlet total=task.scope(|s|{\nfor _i in 0..n{\nlet from=link\nlet to:task.Channel[Int]=task.channel()\nlet _h=s.spawn(||{\nmatch from.recv(){\nsome(v)=>to.send(v+1)\nnone=>to.close()\n}\n})\nlink=to\n}\nfirst.send(0)\nlink.recv().unwrap_or(-1)\n})\nprint(total)\n";
     assert_eq!(boot(&build(ring, true)), (0, "100000\n".to_string()));
+    assert_eq!(boot(&build("print(1)\nio.eprint(\"two\")\nprint(3)\n", true)), (0, "1\ntwo\n3\n".to_string()));
     let (status, out) = boot(&build(include_str!("cli/run/task_scope_error.sq"), false));
     assert_eq!(status, 101);
     assert!(out.starts_with("spawned\nerror: index out of bounds\n  in main.closure1.closure2 at t.sq:5\n"), "{out}");

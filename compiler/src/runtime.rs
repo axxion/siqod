@@ -416,6 +416,17 @@ pub fn emit_windows(a: &mut Asm, main: Label, rt: Runtime, strings: &mut Strings
     a.alu_ri(Alu::Add, Size::B64, Reg::RSP, FRAME);
     a.ret();
 
+    // eprint(rdi: Str): the same on stderr.
+    a.align(16, 0xCC);
+    a.bind(rt.eprint);
+    a.alu_ri(Alu::Sub, Size::B64, Reg::RSP, FRAME);
+    std_handle(a, STDERR);
+    write_str(a, Reg::RDI);
+    a.lea(Reg::RAX, Mem::Label(newline));
+    write_str(a, Reg::RAX);
+    a.alu_ri(Alu::Add, Size::B64, Reg::RSP, FRAME);
+    a.ret();
+
     // trap(rdi: Str): "error: <message>" on stderr, exit with TRAP_EXIT.
     a.align(16, 0xCC);
     a.bind(rt.trap);
@@ -732,6 +743,17 @@ fn emit_linux_routines(a: &mut Asm, rt: Runtime, strings: &mut Strings, newline:
     a.pop(Reg::RBX);
     a.ret();
 
+    // eprint(rdi: Str)
+    a.align(16, 0xCC);
+    a.bind(rt.eprint);
+    a.push(Reg::RBX);
+    a.mov_rr(Size::B64, Reg::RBX, Reg::RDI);
+    linux_write_all(a, 2, Reg::RBX);
+    a.lea(Reg::RBX, Mem::Label(newline));
+    linux_write_all(a, 2, Reg::RBX);
+    a.pop(Reg::RBX);
+    a.ret();
+
     // trap(rdi: Str) / trap_code(rdi: Str, rsi: exit code); `crash` is `trap` with r12 and r14 set
     // by the crash handler (see `emit_trace`).
     a.align(16, 0xCC);
@@ -925,9 +947,10 @@ pub fn emit_freestanding(a: &mut Asm, main: Label, rt: Runtime, strings: &mut St
     a.lea(Reg::RDX, Mem::data(console));
     a.ret();
 
-    // print(rdi: Str)
+    // print(rdi: Str) and eprint: both go to the console.
     a.align(16, 0xCC);
     a.bind(rt.print);
+    a.bind(rt.eprint);
     a.push(Reg::RBX);
     a.mov_rr(Size::B64, Reg::RBX, Reg::RDI);
     console_write(a, console, Reg::RBX);
@@ -1422,7 +1445,7 @@ mod tests {
     /// and return (exit code, stderr).
     fn run_asm(name: &str, body: impl FnOnce(&mut Asm, Runtime, &mut Strings)) -> (i32, String) {
         let mut a = Asm::new();
-        let rt = Runtime { print: a.new_label(), trap: a.new_label(), trap_code: a.new_label(), alloc: a.new_label(), free: a.new_label(), trace: a.new_label(), code: a.new_label() };
+        let rt = Runtime { print: a.new_label(), eprint: a.new_label(), trap: a.new_label(), trap_code: a.new_label(), alloc: a.new_label(), free: a.new_label(), trace: a.new_label(), code: a.new_label() };
         let mut strings = Strings::default();
         a.bind(rt.code);
         let main = a.new_label();

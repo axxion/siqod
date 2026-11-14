@@ -148,6 +148,18 @@ fn run_in_siqod_prints_what_run_in_rust_prints_on_hand_written_programs() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `io.eprint` goes to standard error in both interpreters.
+#[test]
+fn run_in_siqod_writes_eprint_to_standard_error() {
+    build();
+    let dir = scratch("run-eprint");
+    std::fs::write(dir.join("e.sq"), "print(1)\nio.eprint(\"to stderr {2}\")\nprint(3)\n").unwrap();
+    for o in [rust(&dir, &["run", "e.sq"]), siqod(&dir, &["run", "e.sq"])] {
+        assert_eq!((lines(&o.stdout), lines(&o.stderr), o.status), ("1\n3".to_string(), "to stderr 2".to_string(), 0));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Programs written for the compiler's other tests: heap values, the library, the optimizer.
 #[test]
 fn run_in_siqod_prints_what_run_in_rust_prints_on_the_programs_of_the_repository() {

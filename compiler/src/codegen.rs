@@ -135,6 +135,8 @@ pub fn executable(prog: &Program, cx: &mut TyCtx, target: Target, opts: crate::r
 #[derive(Clone, Copy)]
 pub struct Runtime {
     pub print: Label,
+    /// `print` on standard error.
+    pub eprint: Label,
     pub trap: Label,
     /// `trap` with an explicit exit code in rsi.
     pub trap_code: Label,
@@ -196,7 +198,7 @@ pub fn compile(prog: &Program, cx: &mut TyCtx, target: Target, opts: crate::runt
     let rt = match target {
         Target::Jit => None,
         Target::Windows | Target::Linux | Target::MacOS | Target::Freestanding => {
-            Some(Runtime { print: asm.new_label(), trap: asm.new_label(), trap_code: asm.new_label(), alloc: asm.new_label(), free: asm.new_label(), trace: asm.new_label(), code: asm.new_label() })
+            Some(Runtime { print: asm.new_label(), eprint: asm.new_label(), trap: asm.new_label(), trap_code: asm.new_label(), alloc: asm.new_label(), free: asm.new_label(), trace: asm.new_label(), code: asm.new_label() })
         }
     };
     if let Some(rt) = rt {
@@ -1599,9 +1601,9 @@ impl<'a> FnGen<'a> {
                 }
             }
             Inst::CallExtern(name, args) => self.call_foreign(v, &name, &args),
-            Inst::Builtin(name, args) if name == "io.print" => {
+            Inst::Builtin(name, args) if name == "io.print" || name == "io.eprint" => {
                 let rt = self.rt.expect("checked by check_supported");
-                self.call_rt(rt.print, &args, None);
+                self.call_rt(if name == "io.print" { rt.print } else { rt.eprint }, &args, None);
                 self.a.mov_ri(Reg::RAX, 0);
                 self.store(v, Reg::RAX);
             }
@@ -2151,7 +2153,7 @@ fn is_list(cx: &TyCtx, t: TyId) -> bool {
 fn builtin_supported(name: &str, args: &[Value], f: &Func, cx: &TyCtx, ret: TyId) -> bool {
     let ty = |i: usize| args.get(i).map(|a| f.ty(*a));
     match name {
-        "io.print" | "list" | "concat" | "List.with_capacity" | "Ptr.null" | "Ptr.from_addr" | "Ptr.addr" | "Ptr.is_null" => true,
+        "io.print" | "io.eprint" | "list" | "concat" | "List.with_capacity" | "Ptr.null" | "Ptr.from_addr" | "Ptr.addr" | "Ptr.is_null" => true,
         "len" | "List.len" | "List.is_empty" | "List.push" | "List.insert" | "List.remove" | "List.set" => ty(0).is_some_and(|t| is_list(cx, t)),
         "Str.len" => ty(0).is_some_and(|t| matches!(cx.get(t), Ty::Str)),
         "index" | "index_unchecked" => ty(0).is_some_and(|t| is_list(cx, t)) && ty(1).is_some_and(|t| matches!(cx.get(t), Ty::Int(_))),
