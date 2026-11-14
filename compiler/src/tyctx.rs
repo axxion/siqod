@@ -333,7 +333,7 @@ struct Collector<'a> {
 /// Build the type context for a module. Call after name resolution.
 pub fn collect(module: &ast::Module, diags: &mut Vec<Diag>) -> TyCtx {
     let mut cx = TyCtx::new();
-    // Prelude first. It is part of the compiler, so it must be error-free.
+    // Prelude first. It is part of the compiler: its errors are bugs there, reported as such.
     let pfile = crate::source::SourceFile::new("<prelude>", PRELUDE);
     let mut pdiags = vec![];
     let prelude = crate::parser::parse(&pfile, &mut pdiags);
@@ -342,7 +342,9 @@ pub fn collect(module: &ast::Module, diags: &mut Vec<Diag>) -> TyCtx {
         c.declare();
         c.define();
     }
-    debug_assert!(pdiags.is_empty(), "prelude: {}", crate::diag::render_human(&pdiags, &pfile));
+    for d in pdiags.iter().filter(|d| d.severity == crate::diag::Severity::Error) {
+        diags.push(crate::stdlib::lib_error("prelude_traits", PRELUDE, d, 0));
+    }
     for t in cx.traits.values_mut() {
         t.item = None;
     }
@@ -1064,7 +1066,7 @@ pub fn dump(text: &str) -> Option<String> {
         return None;
     }
     let user_items = module.items.len();
-    crate::stdlib::link(&file, &mut module);
+    crate::stdlib::link(&file, &mut module, &mut diags);
     let mut found = vec![];
     let _res = crate::resolve::resolve(&module, &mut found);
     let mut found = vec![];

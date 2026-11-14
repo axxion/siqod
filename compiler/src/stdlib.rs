@@ -141,7 +141,13 @@ const DEPS: &[(&str, &[&str])] = &[("http", &["net", "url"]), ("net", &["task"])
 /// Append the standard modules `module` needs. The returned source file holds
 /// the user text followed by the library text, so spans never collide; every
 /// library span is at or beyond `file.text.len()`.
-pub fn link(file: &SourceFile, module: &mut Module) -> SourceFile {
+/// A syntax error in a library module is reported (`E0217`) into `diags`.
+pub fn link(file: &SourceFile, module: &mut Module, out: &mut Vec<Diag>) -> SourceFile {
+    link_with(file, module, out, &|name| source(name).unwrap().to_string())
+}
+
+/// `link` with the text of each module from `text_of` (a test breaks one).
+fn link_with(file: &SourceFile, module: &mut Module, out: &mut Vec<Diag>, text_of: &dyn Fn(&str) -> String) -> SourceFile {
     let mods = wanted(module, &file.text);
     let tested = tested_module(&file.text);
     let used = prelude_names(module, &file.text);
@@ -166,14 +172,16 @@ pub fn link(file: &SourceFile, module: &mut Module) -> SourceFile {
     for name in &mods {
         text.push('\n');
         let lo = text.len();
-        text.push_str(source(name).unwrap());
+        text.push_str(&text_of(name));
         ranges.push((*name, lo, text.len()));
     }
     let combined = SourceFile::new(file.name.clone(), text);
     for (name, lo, hi) in ranges {
         let mut diags: Vec<Diag> = vec![];
         let m = crate::parser::parse_range(&combined, lo, hi, &mut diags);
-        debug_assert!(diags.is_empty(), "std.{name}: {}", crate::diag::render_human(&diags, &combined));
+        for d in diags.iter().filter(|d| d.severity == crate::diag::Severity::Error) {
+            out.push(lib_error(name, &combined.text[lo..hi], d, lo));
+        }
         for mut item in m.items {
             // Only the prelude functions the program calls join it.
             if name == "prelude" && matches!(&item.kind, ItemKind::Fn(f) if !used.contains(&f.name.name.as_str())) {
@@ -213,6 +221,34 @@ pub fn link(file: &SourceFile, module: &mut Module) -> SourceFile {
     combined
 }
 
+/// A finding inside the library module `name` (whose text `text` starts at byte `lo` of the text
+/// `d` was found in) as an error of the program: the library ships with the compiler, so it is a
+/// bug there, and code built on a library that does not check would be wrong.
+pub fn lib_error(name: &str, text: &str, d: &Diag, lo: usize) -> Diag {
+    let pos = (d.span.lo as usize).saturating_sub(lo).min(text.len());
+    let before = &text.as_bytes()[..pos];
+    let line = before.iter().filter(|&&b| b == b'\n').count() + 1;
+    let start = before.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    let col = before[start..].iter().filter(|&&b| b & 0xC0 != 0x80).count() + 1;
+    Diag::error("E0217", Span::new(0, 0), format!("the standard library does not compile: {name}.sq:{line}:{col}: {} ({})", d.msg, d.code))
+        .note("this is a bug in the library, not in the program")
+}
+
+/// The library module holding byte `pos` of a text `link` combined (user text of `user_len`
+/// bytes, then each module after a line break), with the offset where it starts.
+pub fn module_at(text: &str, user_len: usize, pos: usize) -> Option<(&'static str, usize, usize)> {
+    let mut at = user_len;
+    while at < text.len() {
+        at += 1;
+        let (name, src) = MODULES.iter().find(|(_, src)| text[at..].starts_with(src))?;
+        if pos < at + src.len() {
+            return Some((name, at, at + src.len()));
+        }
+        at += src.len();
+    }
+    None
+}
+
 /// The module an import names: a library module (`use std.fs`) or a module of
 /// the package (`use pkg.net.http`, written with the package name by then).
 pub fn use_module(module: &Module, u: &crate::ast::UseDecl) -> Option<String> {
@@ -230,4 +266,23 @@ pub fn module_of(module: &Module, name: &str) -> Option<String> {
         ItemKind::Use(u) if u.alias.as_ref().or(u.path.last()).is_some_and(|a| a.name == name) => use_module(module, u),
         _ => None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn library_syntax_errors_are_reported() {
+        let file = SourceFile::new("t.sq", "use std.csv\nfn main() {}\n");
+        let mut diags = vec![];
+        let mut module = crate::parser::parse(&file, &mut diags);
+        let broken = |name: &str| {
+            let text = super::source(name).unwrap().to_string();
+            if name == "csv" { text.replacen("pub fn ", "pub fn (", 1) } else { text }
+        };
+        super::link_with(&file, &mut module, &mut diags, &broken);
+        assert!(!diags.is_empty());
+        assert!(diags.iter().all(|d| d.code == "E0217" && d.span.lo == 0), "{diags:?}");
+        assert!(diags[0].msg.starts_with("the standard library does not compile: csv.sq:"), "{}", diags[0].msg);
+    }
+    use crate::source::SourceFile;
 }

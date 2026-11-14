@@ -877,3 +877,25 @@ fn the_language_server_in_siqod_exits_with_an_error_without_shutdown() {
     c.open("file:///u.sq", "pub fn main() {\n    let _s = 1 +\n}\n");
     c.finish(false);
 }
+
+#[test]
+fn errors_in_a_library_module_are_reported() {
+    let exe = build();
+    let dir = scratch("broken-std");
+    let lib = dir.join("std");
+    std::fs::create_dir_all(&lib).unwrap();
+    for e in std::fs::read_dir(std_dir()).unwrap() {
+        let p = e.unwrap().path();
+        std::fs::copy(&p, lib.join(p.file_name().unwrap())).unwrap();
+    }
+    let csv = std::fs::read_to_string(std_dir().join("csv.sq")).unwrap();
+    std::fs::write(dir.join("p.sq"), "use std.csv\npub fn main() {\n    print(csv.write([]))\n}\n").unwrap();
+    // A syntax error, then a type that does not exist.
+    for (broken, what) in [(csv.replacen("pub fn ", "pub fn (", 1), "csv.sq:4:"), (csv.replacen("Res[List[List[Str]],Str]", "Res[List[List[Nope]],Str]", 1), "csv.sq:4:")] {
+        std::fs::write(lib.join("csv.sq"), broken).unwrap();
+        let o = Command::new(&exe).current_dir(&dir).args(["check", "p.sq", "--std"]).arg(&lib).output().unwrap();
+        let out = text(&o.stdout);
+        assert_ne!(o.status.code(), Some(0), "{out}");
+        assert!(out.contains("error[E0217]: the standard library does not compile: ") && out.contains(what), "{out}");
+    }
+}

@@ -2859,7 +2859,7 @@ pub fn dump(text: &str) -> Option<String> {
     if crate::diag::has_errors(&diags) {
         return None;
     }
-    crate::stdlib::link(&file, &mut module);
+    crate::stdlib::link(&file, &mut module, &mut diags);
     let mut found = vec![];
     let res = crate::resolve::resolve(&module, &mut found);
     let mut found = vec![];

@@ -26,17 +26,25 @@ pub fn check(file: &SourceFile, diags: &mut Vec<Diag>) -> Option<Checked> {
         crate::caps::check(&module, file, diags);
     }
     let user_len = file.text.len() as u32;
-    let combined = crate::stdlib::link(file, &mut module);
+    let before = diags.len();
+    let combined = crate::stdlib::link(file, &mut module, diags);
+    if diags.len() > before {
+        return None;
+    }
     let mut all = vec![];
     let res = crate::resolve::resolve(&module, &mut all);
     let mut cx = crate::tyctx::collect(&module, &mut all);
     let tr = crate::typeck::check(&module, &res, &mut cx, &mut all);
     crate::effects::check(&module, &res, &cx, &tr, &mut all);
     crate::ownership::check(&module, &res, &cx, &tr, &mut all);
-    // The library is checked like user code; its findings would be compiler bugs.
-    let (user, lib): (Vec<Diag>, Vec<Diag>) = all.into_iter().partition(|d| d.span.lo < user_len);
-    debug_assert!(!diag::has_errors(&lib), "standard library: {}", diag::render_human(&lib, &combined));
+    // The library is checked like user code; its errors are compiler bugs, reported as such.
+    let (user, lib): (Vec<Diag>, Vec<Diag>) = all.into_iter().partition(|d| d.span.lo < user_len || d.code == "E0217");
     diags.extend(user);
+    for d in lib.iter().filter(|d| d.severity == diag::Severity::Error) {
+        if let Some((name, lo, hi)) = crate::stdlib::module_at(&combined.text, user_len as usize, d.span.lo as usize) {
+            diags.push(crate::stdlib::lib_error(name, &combined.text[lo..hi], d, lo));
+        }
+    }
     Some(Checked { module, res, cx, tr, combined })
 }
 
