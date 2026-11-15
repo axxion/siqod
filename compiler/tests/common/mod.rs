@@ -349,3 +349,68 @@ pub fn tests(src: &str) -> Vec<TestResult> {
         })
         .collect()
 }
+
+/// Run `f` on every item, a few at a time (at most 8), results in the order of the items.
+pub fn parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let n = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 8);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        for _ in 0..n {
+            // A big stack: the program generator recurses deeply.
+            std::thread::Builder::new()
+                .stack_size(64 << 20)
+                .spawn_scoped(s, || {
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= items.len() {
+                            break;
+                        }
+                        let r = f(&items[i]);
+                        results.lock().unwrap().push((i, r));
+                    }
+                })
+                .unwrap();
+        }
+    });
+    let mut v = results.into_inner().unwrap();
+    v.sort_by_key(|(i, _)| *i);
+    v.into_iter().map(|(_, r)| r).collect()
+}
+
+/// The status `run_limited` reports for a command it had to kill.
+pub const TIMED_OUT: i32 = -999;
+
+/// A command run to the end and killed after `secs` (a hang is a finding too: the status is `TIMED_OUT`). The limit is
+/// generous, a guard against a hang and not a measure of speed.
+pub fn run_limited(mut cmd: Command, secs: u64) -> Out {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let t1 = std::thread::spawn(move || {
+        let mut b = vec![];
+        let _ = stdout.read_to_end(&mut b);
+        b
+    });
+    let t2 = std::thread::spawn(move || {
+        let mut b = vec![];
+        let _ = stderr.read_to_end(&mut b);
+        b
+    });
+    let start = Instant::now();
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s.code().unwrap_or(-1);
+        }
+        if start.elapsed() > Duration::from_secs(secs) {
+            let _ = child.kill();
+            let _ = child.wait();
+            break TIMED_OUT;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    Out { status, stdout: text(&t1.join().unwrap()), stderr: text(&t2.join().unwrap()) }
+}

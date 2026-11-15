@@ -9,7 +9,7 @@
 
 mod common;
 
-use common::{scratch, siq, siq_in};
+use common::{parallel, scratch, siq, siq_in};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -37,30 +37,6 @@ fn programs() -> Vec<PathBuf> {
         sources(&root().join(dir), &mut files);
     }
     files
-}
-
-/// Run `f` on every item, a few at a time.
-fn parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    let n = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 8);
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let results = std::sync::Mutex::new(Vec::new());
-    std::thread::scope(|s| {
-        for _ in 0..n {
-            s.spawn(|| {
-                loop {
-                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if i >= items.len() {
-                        break;
-                    }
-                    let r = f(&items[i]);
-                    results.lock().unwrap().push((i, r));
-                }
-            });
-        }
-    });
-    let mut v = results.into_inner().unwrap();
-    v.sort_by_key(|(i, _)| *i);
-    v.into_iter().map(|(_, r)| r).collect()
 }
 
 #[test]

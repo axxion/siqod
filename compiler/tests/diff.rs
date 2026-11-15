@@ -1,0 +1,226 @@
+//! Differential testing of the backends (6.3b): random well-typed programs (`progen`, deterministic from a seed) must
+//! print the same and end the same on the SIR interpreter, natively (optimized and not), on wasm when a runtime is
+//! installed and, on Linux hosts with `qemu-aarch64`, as AArch64 code. Any difference is a compiler bug; the program
+//! that shows it is kept in `compiler/target/diff-failures/seed-N.sq` and `SIQ_DIFF_SEED=N SIQ_DIFF_PROGRAMS=1`
+//! repeats it.
+//!
+//! `SIQ_DIFF_PROGRAMS=N` (default 12) is how many programs a run makes, `SIQ_DIFF_SEED=S` (default 1) the seed of the
+//! first; a long run is `SIQ_DIFF_PROGRAMS=2000 cargo test --release --test diff`.
+
+mod common;
+mod progen;
+
+use common::{Out, parallel, run_exe, run_limited, siq_in, text, trap_message};
+use progen::{Expect, generate};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn env_num(name: &str, default: u64) -> u64 {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+/// The command that runs a wasm module (the module's path follows it), if there is one.
+fn wasm_runtime() -> Option<Vec<String>> {
+    if let Ok(cmd) = std::env::var("SIQOD_WASMTIME") {
+        return Some(cmd.split_whitespace().map(String::from).collect());
+    }
+    let works = |cmd: &str| Command::new(cmd).arg("--version").output().is_ok_and(|o| o.status.success());
+    if works("wasmtime") {
+        return Some(["wasmtime", "-W", "max-wasm-stack=67108864", "--env", "PATH"].map(String::from).to_vec());
+    }
+    if works("node") {
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/wasm_node.mjs");
+        return Some(vec!["node".into(), "--no-warnings".into(), script.to_string_lossy().into_owned()]);
+    }
+    None
+}
+
+fn qemu_aarch64() -> bool {
+    cfg!(target_os = "linux") && Command::new("qemu-aarch64").arg("--version").output().is_ok_and(|o| o.status.success())
+}
+
+/// What a run came to: the output, the status, and the message of a trap.
+#[derive(PartialEq, Debug, Clone)]
+struct Outcome {
+    stdout: String,
+    status: i32,
+    trap: String,
+}
+
+/// Does a backend's outcome agree with the interpreter's? Output and status always; the words of a trap only between
+/// the interpreters (the native code and wasm name a trap in fewer words, see `docs/tasks.md` 6.3b).
+fn agree(name: &str, got: &Outcome, reference: &Outcome) -> bool {
+    got.stdout == reference.stdout && got.status == reference.status && (!name.starts_with("interpreter") || got.trap == reference.trap)
+}
+
+fn outcome(o: &Out) -> Outcome {
+    Outcome { stdout: o.stdout.clone(), status: o.status, trap: if o.status == 0 { String::new() } else { trap_message(&o.stderr) } }
+}
+
+/// Every backend's outcome for the program in `dir/p.sq`: `(name, outcome or the build's failure)`.
+fn run_all(dir: &Path, wasm: &Option<Vec<String>>, arm: bool) -> Vec<(&'static str, Result<Outcome, String>)> {
+    let mut results = vec![];
+    let siq_run = |flags: &[&str]| {
+        let mut args = vec!["run", "p.sq"];
+        args.extend_from_slice(flags);
+        siq_in(dir, &args)
+    };
+    let o = siq_run(&[]);
+    results.push(("interpreter", if o.status == 1 || o.status == 2 { Err(format!("{}{}", o.stdout, o.stderr)) } else { Ok(outcome(&o)) }));
+    if results[0].1.is_err() {
+        return results;
+    }
+    let o = siq_run(&["--no-opt"]);
+    results.push(("interpreter --no-opt", Ok(outcome(&o))));
+    let native = |name: &'static str, flags: &[&str], out: &str| {
+        let mut args = vec!["build", "p.sq", "-o", out];
+        args.extend_from_slice(flags);
+        let b = siq_in(dir, &args);
+        if b.status != 0 {
+            return (name, Err(format!("build failed:\n{}{}", b.stdout, b.stderr)));
+        }
+        let exe = dir.join(out);
+        let mut cmd = Command::new(&exe);
+        cmd.current_dir(dir);
+        (name, Ok(outcome(&run_limited(cmd, 120))))
+    };
+    results.push(native("native", &[], if cfg!(windows) { "p.exe" } else { "p.out" }));
+    results.push(native("native --no-opt", &["--no-opt"], if cfg!(windows) { "q.exe" } else { "q.out" }));
+    if let Some(rt) = wasm {
+        let b = siq_in(dir, &["build", "p.sq", "--target", "wasm", "-o", "p.wasm"]);
+        if b.status != 0 {
+            // What the module cannot hold (`E0218`: SIMD in `Str.split`, sockets, files) is refused, not wrong.
+            if !b.stderr.contains("E0218") {
+                results.push(("wasm", Err(format!("build failed:\n{}{}", b.stdout, b.stderr))));
+            }
+        } else {
+            let mut cmd = Command::new(&rt[0]);
+            cmd.args(&rt[1..]).arg(dir.join("p.wasm")).current_dir(dir);
+            results.push(("wasm", Ok(outcome(&run_limited(cmd, 120)))));
+        }
+    }
+    if arm {
+        let b = siq_in(dir, &["build", "p.sq", "--target", "linux-arm64", "-o", "p.arm"]);
+        if b.status != 0 {
+            results.push(("linux-arm64", Err(format!("build failed:\n{}{}", b.stdout, b.stderr))));
+        } else {
+            let mut cmd = Command::new("qemu-aarch64");
+            cmd.arg(dir.join("p.arm")).current_dir(dir);
+            results.push(("linux-arm64 (qemu)", Ok(outcome(&run_limited(cmd, 240)))));
+        }
+    }
+    let _ = run_exe;
+    results
+}
+
+fn failures_dir() -> PathBuf {
+    let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/diff-failures");
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
+/// The programs of seeds `first..first+count` on every backend; the findings, one text per failing seed.
+fn check_seeds(first: u64, count: u64) -> Vec<String> {
+    let seeds: Vec<u64> = (first..first + count).collect();
+    let wasm = wasm_runtime();
+    let arm = qemu_aarch64();
+    let results = parallel(&seeds, |&seed| {
+        if std::env::var_os("SIQ_DIFF_TRACE").is_some() {
+            eprintln!("generating seed {seed}");
+        }
+        let prog = match std::panic::catch_unwind(|| generate(seed)) {
+            Ok(p) => p,
+            Err(_) => {
+                let prog = progen::Program { source: String::new(), expect: Expect::Finishes };
+                return (seed, prog, vec![format!("the generator panicked for seed {seed}")]);
+            }
+        };
+        let dir = common::scratch(&format!("diff{seed}"));
+        std::fs::write(dir.join("p.sq"), &prog.source).unwrap();
+        let all = run_all(&dir, &wasm, arm);
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut problems = vec![];
+        let reference = match &all[0].1 {
+            Ok(o) => o.clone(),
+            Err(e) => {
+                problems.push(format!("the generated program does not compile (a bug of the generator or of the checker):\n{e}"));
+                return (seed, prog, problems);
+            }
+        };
+        match &prog.expect {
+            Expect::Finishes if reference.status != 0 => problems.push(format!("the program was to finish but ended with status {} ({})", reference.status, reference.trap)),
+            Expect::Traps(_) if reference.status != 101 => problems.push(format!("the program was to trap but ended with status {}", reference.status)),
+            _ => {}
+        }
+        for (name, r) in &all[1..] {
+            match r {
+                Err(e) => problems.push(format!("{name}: {e}")),
+                Ok(o) if !agree(name, o, &reference) => {
+                    let first_diff = o.stdout.lines().zip(reference.stdout.lines()).position(|(a, b)| a != b);
+                    let at = first_diff.map_or_else(|| format!("(output lengths {} and {} lines)", o.stdout.lines().count(), reference.stdout.lines().count()), |i| format!("first differing line {}: {:?} against the interpreter's {:?}", i + 1, o.stdout.lines().nth(i).unwrap_or(""), reference.stdout.lines().nth(i).unwrap_or("")));
+                    problems.push(format!("{name} differs from the interpreter: status {} against {}, trap {:?} against {:?}, {at}", o.status, reference.status, o.trap, reference.trap));
+                }
+                Ok(_) => {}
+            }
+        }
+        (seed, prog, problems)
+    });
+    let mut findings = vec![];
+    for (seed, prog, problems) in results {
+        if !problems.is_empty() {
+            let path = failures_dir().join(format!("seed-{seed}.sq"));
+            let _ = std::fs::write(&path, &prog.source);
+            findings.push(format!("seed {seed} ({}):\n  {}", path.display(), problems.join("\n  ")));
+        }
+    }
+    findings
+}
+
+#[test]
+fn random_programs_agree_on_every_backend() {
+    let count = env_num("SIQ_DIFF_PROGRAMS", 12);
+    let first = env_num("SIQ_DIFF_SEED", 1);
+    let findings = check_seeds(first, count);
+    assert!(findings.is_empty(), "{} of {count} programs differ between backends:\n{}", findings.len(), findings.join("\n"));
+}
+
+#[test]
+fn the_generator_is_deterministic_and_varied() {
+    let a = generate(7);
+    let b = generate(7);
+    assert_eq!(a.source, b.source);
+    let distinct: std::collections::BTreeSet<String> = (1..30).map(|s| generate(s).source).collect();
+    assert_eq!(distinct.len(), 29);
+    assert!(
+        (1..200).any(|s| matches!(generate(s).expect, Expect::Traps(_))),
+        "no generated program traps"
+    );
+}
+
+/// What `src` prints on the interpreter and natively.
+fn both(name: &str, src: &str) -> (String, String) {
+    let i = common::interp(src).unwrap_or_else(|e| panic!("{name}: the interpreter trapped: {e}"));
+    let exe = common::build_exe(name, src, &[]).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let n = text(&run_exe(&exe, &[]).stdout);
+    let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+    (i, n)
+}
+
+/// Compiler bugs the generated programs showed, each as the smallest program that did.
+#[test]
+fn bugs_the_generator_found_stay_fixed() {
+    // A trait of the program implemented for built-in types satisfied no generic bound.
+    let src = "trait Scale{\nfn scale(self,k:Int)->Self\n}\nimpl Scale for Int{\nfn scale(self,k:Int)->Int{\nself*k\n}\n}\nimpl Scale for Str{\nfn scale(self,k:Int)->Str{\nself.repeat(k)\n}\n}\nfn twice[T:Scale](x:T,k:Int)->T{\nx.scale(k).scale(2)\n}\nfn main(){\nprint(twice(5,3))\nprint(twice(\"ab\",1))\n}\n";
+    assert_eq!(both("scale", src), ("30\nabab\n".to_string(), "30\nabab\n".to_string()));
+    // Explicit conversions in a chain: `n.to[I16]().to[Int]()` lost the argument of the outer call.
+    let src = "fn main(){\nlet n=300\nprint(n.to[I16]().to[Int]())\nprint((n%256).to[U8]().to[Int]().to[Float]())\n}\n";
+    assert_eq!(both("chain", src), ("300\n44.0\n".to_string(), "300\n44.0\n".to_string()));
+    // A borrowed list returned after a wait: the interpreter let go of it at the `drop` that follows the `dup` the
+    // state machine keeps, and gave back `()`.
+    let src = "use std.task\nfn par_sum(xs:List[Int])->Int !async{\ntask.scope(|s|{\nlet hs=xs.chunks(2).map(|c|s.spawn(||c.sum()))\nhs.map(|h|h.join()).sum()\n})\n}\nfn keep(p:List[Int])->List[Int]{\nlet v=par_sum([1])\np\n}\nfn main(){\nprint(keep([1,2]))\n}\n";
+    assert_eq!(both("after_wait", src), ("[1, 2]\n".to_string(), "[1, 2]\n".to_string()));
+    // `>>` of a `U64` above the largest `Int` trapped in the interpreter (`(1<<63)-1` overflowed in its own mask).
+    let src = "fn main(){\nlet x:U64=18446744073709551615\nprint(x>>1)\nprint(x>>63)\nprint((x-5)>>4)\n}\n";
+    let want = "9223372036854775807\n1\n1152921504606846975\n".to_string();
+    assert_eq!(both("u64_shr", src), (want.clone(), want));
+}
