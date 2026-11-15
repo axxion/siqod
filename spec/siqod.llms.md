@@ -1,6 +1,6 @@
 # Siqod reference for code generation
 
-Everything needed to write correct Siqod; each `siqod` block compiles. A compiler error's fix is usually exact: apply it.
+Everything needed to write correct Siqod; each `siqod` block compiles. A compiler error's fix is usually exact.
 
 ## Program
 
@@ -13,19 +13,19 @@ i+=1
 }
 ```
 
-Top-level statements are the body of `main` (the file then cannot define `fn main`); items may come before or after them.
+Top-level statements are the body of `main` (then no `fn main`); items may come before or after them.
 
 - A file is a module. `main` is the entry point; it needs no `pub` and no effect list. `siq run file.sq -- args`, `siq build file.sq` (`--target wasm`: WASI, no net/fs/C; `android-arm64`: `.apk`, logcat; `ios-sim`: `.app`).
 - Always in scope: `print(value)` (any `Show` value), `args()`, `arg(i)` (`""` when absent), `min(a,b)`, `max(a,b)`, `abs(n)`, `gcd(a,b)`, `pow(n,e)`; `io.` and `env.` members need no `use`. A local may take these names. `s.int()` is `s.parse_int().unwrap_or(0)`.
 - `use std.<module>` imports a library module; members are reached as `module.name`. In a package, `use pkg.net.http` imports `src/net/http.sq`; only its `pub` items are visible.
 - No semicolons: a newline ends a statement. Braces delimit blocks. Write code in the compact layout shown in every block (`siq fmt` makes it): no indentation, no blank lines, a space only where two tokens would otherwise merge (`a+b==c`, `f(x,y)`, `if x{`, `}else{`, but `let x`).
-- Comments: `//` and `///` (documentation). No block comments.
+- Comments: `//` and `///` (documentation).
 - A line continues when it ends with an operator, `,`, `=`, `->` or `=>`, or when the next line starts with `.`.
 
 ## Names
 
 Enforced: types, traits and variants are `PascalCase`; functions, values, fields and modules `snake_case`; constants `SCREAMING_CASE`.
-No shadowing: a name has one meaning per function (`let x` twice is an error). Unused bindings warn; prefix them with `_`.
+No shadowing: a name has one meaning per function (`let x` twice is an error). Unused bindings warn; prefix with `_`.
 
 ## Values and types
 
@@ -218,11 +218,13 @@ A function lists what it may do after its return type: `fn f() -> Int !io !panic
 | `!fs` | `std.fs` |
 | `!env` | `std.env` |
 | `!time` | `std.time` clocks and `sleep` |
-| `!async` | starting and waiting for tasks (`std.task`) |
+| `!async` | waiting for tasks (`std.task`) |
 | `!panic` | `unwrap`, `expect`, `panic(...)`, `assert` |
 | `!unsafe` | `unsafe { }` blocks, raw pointers |
 | `!ffi` | calls to `extern` functions |
+| `!ui` | `std.ui` |
 
+- `with v{...}` runs the block, then `v.exit()` (trait `Scope`) on any way out.
 - A function with no effects is pure. Public functions declare their effects; private ones may omit them and have them inferred.
 - Effect variables (lowercase generics) let one function serve pure and effectful callers: `fn apply[e](f: || -> Int !e) -> Int !e`.
 
@@ -300,7 +302,7 @@ Use these, not loops: `xs.sum()`, `xs.prod()`, `xs.max_by(_.len())`, `xs.sort_by
 | `std.net` | `connect(host, port)`, `listen(host, port)` -> `Res[_, net.Err]`; `c.read()` (`""` at end), `read_all()`, `write(s)`, `read_bytes()`, `write_bytes(b)`, `close()`; `l.accept()`, `l.port()`; limits: `connect_within(host, port, ms)`, `c.with_timeout(ms)` (also `l.`) |
 | `std.http` | `get(url)`, `post(url, text)`, `send(method, url, headers, bytes)` -> `Res[http.Response, _]` (`status`, `text()`, `body` bytes, `header(k)`); `var c=http.client()` keeps connections: `c.get(url)`; `http.listen(host, port)?.serve(\|req\| http.reply(200, text))`; `req.method`, `path`, `query`, `text()` |
 
-Also `std.url`, `base64`, `hash`, `csv`, `regex` (`compile`, `find`, `replace`), `date` (`parse`, `iso()`), `cli` (`parse(spec, args())`), `log`, `compress` (`gzip`, `gunzip`, `zlib`, `unzlib`, `deflate`, `inflate` on `Bytes`), `template` (`render(text, data)`, `html`: `[[x.y]]`, `[[for x in xs]]`, `[[if x]]`, `[[else]]`, `[[end]]`), `crypto` (`sha256`, `hmac`, `aead`, `x25519`, `ecdsa_verify`), `tls` (`connect(host, port)`: a `tls.Conn` used like `net.Conn`; `accept(c, identity)`); `siq api std.x` lists one.
+Also `std.url`, `base64`, `hash`, `csv`, `regex` (`compile`, `find`, `replace`), `date` (`parse`, `iso()`), `cli` (`parse(spec, args())`), `log`, `compress` (`gzip`, `gunzip`, `zlib`, `unzlib`, `deflate`, `inflate` on `Bytes`), `template` (`render(text, data)`, `html`: `[[x.y]]`, `[[for x in xs]]`, `[[if x]]`, `[[else]]`, `[[end]]`), `crypto` (`sha256`, `hmac`, `aead`, `x25519`, `ecdsa_verify`), `tls` (`connect(host, port)`: a `tls.Conn` used like `net.Conn`; `accept(c, identity)`); `siq api std.x` lists it.
 
 ## Low level
 
@@ -340,5 +342,5 @@ cbrt(x)+sum.to[Float]()
 | `let f: Float = n` with `n: Int` | `let f = n.to[Float]()` |
 | `"n=" + n` with `n: Int` | `"n={n}"` (`+` joins only two `Str`) |
 | `a ** 0.5`, `2.0 ** x` with `x: Float` | `**` takes an `Int` exponent; there is no float power |
-| `x.to_string()`, `s.parse::<Int>()`, `n.digits(2)` | `"{x}"`, `s.int()`, `n.radix(2)` (`digits()` lists the decimal digits) |
+| `x.to_string()`, `s.parse::<Int>()`, `n.digits(2)` | `"{x}"`, `s.int()`, `n.radix(2)` |
 | `var ok = true` | another name: `some`, `none`, `ok`, `err`, `panic`, `todo` are built in |

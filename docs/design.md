@@ -308,6 +308,7 @@ A function's signature states everything it can do. Effects double as capabiliti
 | `!panic` | may panic (arithmetic panics excluded) |
 | `!unsafe` | raw memory, `asm` |
 | `!ffi` | foreign calls |
+| `!ui` | windows, drawing and input (`std.ui`, `docs/ui-design.md`); not part of `!io` |
 
 - A function without effects is pure.
 - Public functions declare their effects; private ones may have them inferred.
@@ -319,6 +320,8 @@ A function's signature states everything it can do. Effects double as capabiliti
 - Contracts and constant initializers must be pure.
 - `asm` and foreign calls must appear inside `unsafe { }`, and `unsafe { }` performs `!unsafe`.
 - Effects can be replaced in tests: `with fs = MemFs.new() { ... }` discharges `!fs` inside the block. No mocking framework needed.
+
+**Scopes.** `with value { ... }` (no name and no `=`) runs the block and then calls `value.exit()`, on every way out of it: its end, `return`, `break`, `continue` and `?`; scopes inside one another leave innermost first. The value's type implements the prelude trait `Scope` (`fn exit(mut self)`; anything else is `E0471`), and the statement has the block's value (`let n = with timer("parse") { parse(text) }`). It is what a container of an interface, a lock or a timer is closed with: the call that closes cannot be forgotten or misplaced, because it is not written. The statement is the block `{ var w = value; defer w.exit(); { ... } }` with a hidden name (`_with<offset>`), so a trap leaves without `exit`, as it skips `defer`. Like `if`, the head takes no struct literal (`with (Row { .. }) { }` or a variable).
 
 ---
 

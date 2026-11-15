@@ -639,6 +639,16 @@ fn packed_buffers_trap_out_of_bounds() {
     }
 }
 
+/// `with value { }` (5.6c1): `exit` runs on every way out of the block (its end, `return`, `break`, `continue`,
+/// `?`, and in a task that waits), innermost scope first; the statement has the block's value.
+#[test]
+fn scopes_leave_on_every_way_out() {
+    let out = same("with-scope", include_str!("lib/with_scope.sq"));
+    assert_eq!(out, include_str!("lib/with_scope.out").replace("\r\n", "\n"));
+    assert!(out.contains("<fn>\n<inner>\n</inner>\n</fn>\n<fn>\n<inner>\n</inner>\nafter inner\n</fn>\n1 0\n"), "{out}");
+    assert!(out.contains("<loop1>\n</loop1>\n<loop2>\n</loop2>\n<try>\nparsed 12\n</try>\n<try>\n</try>\nok(12) err(\"not a number: x\")\n"), "{out}");
+}
+
 /// V.3: sums of lists of `Int`s with SIMD (`List.sum` and the loops the optimizer turns into `List.sum_from`),
 /// where no partial sum can overflow and one at a time otherwise; `find` and `split` sixteen bytes at a time.
 #[test]
