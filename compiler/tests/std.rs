@@ -43,6 +43,41 @@ fn library_modules_have_no_diagnostics() {
     }
 }
 
+/// `std.png` (5.6c8) against PngSuite: natively every file of `tests/png/suite` decodes to the pixels an independent
+/// decoder gives (`tests/png/expected.txt`) or is refused, and what `encode` and `encode_as` write (RGBA, RGB,
+/// gray, palette) reads back as the same pixels; the interpreter does the same on a sample of the files, and
+/// writes the same bytes.
+#[test]
+fn png_reads_the_suite_and_writes_what_it_reads() {
+    let dir = common::root().join("compiler/tests/png");
+    let expected = std::fs::read_to_string(dir.join("expected.txt")).unwrap().replace("\r\n", "\n");
+    let want: Vec<&str> = expected.lines().collect();
+    assert!(want.len() >= 170 && want.iter().filter(|l| l.ends_with(" error")).count() == 14, "{} files", want.len());
+    let out = common::scratch("png");
+    let exe = out.join("suite.exe");
+    let o = common::siq_in(&dir, &["build", "suite.sq", "-o", &exe.to_string_lossy(), "--check-leaks"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    let ran = std::process::Command::new(&exe).current_dir(&dir).output().unwrap();
+    assert_eq!((ran.status.code(), String::from_utf8_lossy(&ran.stderr).into_owned()), (Some(0), String::new()));
+    let native = String::from_utf8_lossy(&ran.stdout).replace("\r\n", "\n");
+    let lines: Vec<&str> = native.lines().collect();
+    assert_eq!(&lines[..want.len()], &want[..]);
+    let tail = &lines[want.len()..];
+    assert_eq!(tail.len(), 6, "{tail:?}");
+    assert_eq!(tail[4], "true err(Bad(\"an image of 2 by 2 pixels with 3 bytes\"))");
+    assert!(tail[5].starts_with("written 162 and ") && tail[5].ends_with(", 0 wrong"), "{}", tail[5]);
+    // The interpreter (slow at this): every fortieth file, one of them written.
+    let o = common::siq_in(&dir, &["run", "suite.sq", "--", "40", "1"]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""));
+    let interp = o.stdout.replace("\r\n", "\n");
+    let got: Vec<&str> = interp.lines().collect();
+    let sample: Vec<&str> = want.iter().step_by(40).copied().collect();
+    assert_eq!(&got[..sample.len()], &sample[..]);
+    assert_eq!(&got[sample.len()..sample.len() + 5], &tail[..5], "the interpreter writes other bytes");
+    assert!(got[sample.len() + 5].starts_with("written 1 and ") && got[sample.len() + 5].ends_with(", 0 wrong"), "{}", got[sample.len() + 5]);
+    let _ = std::fs::remove_dir_all(&out);
+}
+
 const MATH: &str = "use std.io\nuse std.math\npub fn main() !io !panic {\n    io.print(\"{math.min(3, 9)} {math.max(3, 9)} {math.min(\"b\", \"a\")} {math.clamp(15, 0, 10)}\")\n    io.print(\"{math.gcd(-1071, 462)} {math.pow(3, 13)} {math.abs(-7)}\")\n    let r = math.sqrt(2.0)\n    io.print(\"{r > 1.414 and r < 1.415} {math.PI > 3.14}\")\n}\n";
 
 #[test]

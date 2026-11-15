@@ -1,0 +1,438 @@
+// PNG images (Portable Network Graphics, ISO/IEC 15948). `decode` reads every colour type and bit depth,
+// interlaced or not, into 8-bit RGBA; `encode` writes 8-bit RGBA and `encode_as` gray, RGB or palette images,
+// each row with the filter that leaves the smallest residue. Gamma and colour profiles are not applied: the
+// bytes are the samples of the file (the high byte of a 16-bit sample, a shallower one scaled to 0..255).
+/// Why a PNG could not be read or written.
+@derive(Eq,Show)
+pub enum Err{
+/// Not a PNG, or one that breaks the format: what was wrong.
+Bad(Str)
+/// The data ends early.
+Truncated
+/// The CRC-32 of a chunk (or the Adler-32 of the pixels, under `IDAT`) does not match: the chunk.
+Checksum(Str)
+}
+/// An image: `width * height` pixels in rows from the top, four bytes each in the order red, green, blue,
+/// alpha (255 is opaque; the colours are not multiplied by it).
+pub struct Image{
+pub width:Int
+pub height:Int
+pub rgba:Buf[U8]
+}
+/// How `encode_as` stores an image.
+@derive(Eq,Show)
+pub enum Kind{
+/// One byte per pixel, its red channel (for images whose three channels are equal); alpha is dropped.
+Gray
+/// Three bytes per pixel; alpha is dropped.
+Rgb
+/// Four bytes per pixel.
+Rgba
+/// One byte per pixel naming one of at most 256 colours (each with its alpha).
+Palette
+}
+impl png.Image{
+/// An image of transparent black pixels.
+pub fn new(width:Int,height:Int)->png.Image{
+png.Image{width:width,height:height,rgba:Buf.new(width*height*4)}
+}
+/// The pixel at `x`, `y` as `(red, green, blue, alpha)`.
+pub fn at(self,x:Int,y:Int)->(Int,Int,Int,Int){
+let o=(y*self.width+x)*4
+(self.rgba[o].to[Int](),self.rgba[o+1].to[Int](),self.rgba[o+2].to[Int](),self.rgba[o+3].to[Int]())
+}
+/// Sets the pixel at `x`, `y`; each part is taken modulo 256.
+pub fn put(mut self,x:Int,y:Int,r:Int,g:Int,b:Int,a:Int){
+let o=(y*self.width+x)*4
+self.rgba[o]=(r&255).to[U8]()
+self.rgba[o+1]=(g&255).to[U8]()
+self.rgba[o+2]=(b&255).to[U8]()
+self.rgba[o+3]=(a&255).to[U8]()
+}
+}
+fn be32(d:Bytes,at:Int)->Int{
+d[at]*16777216+d[at+1]*65536+d[at+2]*256+d[at+3]
+}
+fn be(n:Int)->Bytes{
+Bytes.of([(n>>24)&255,(n>>16)&255,(n>>8)&255,n&255])
+}
+// The Paeth predictor: of left, above and upper left, the one nearest to left + above - upper left.
+fn paeth(a:Int,b:Int,c:Int)->Int{
+let p=a+b-c
+let pa=if p>a{p-a}else{a-p}
+let pb=if p>b{p-b}else{b-p}
+let pc=if p>c{p-c}else{c-p}
+if pa<=pb and pa<=pc{a}else if pb<=pc{b}else{c}
+}
+// The `k`-th sample of a row of samples of `depth` bits each.
+fn sample(row:Buf[U8],depth:Int,k:Int)->Int{
+if depth==8{
+return row[k].to[Int]()
+}
+if depth==16{
+return row[2*k].to[Int]()*256+row[2*k+1].to[Int]()
+}
+let bit=k*depth
+(row[bit/8].to[Int]()>>(8-depth-bit%8))&((1<<depth)-1)
+}
+// A sample of `depth` bits as a byte.
+fn byte_of(v:Int,depth:Int)->Int{
+if depth==8{v}else if depth==16{v>>8}else{v*255/((1<<depth)-1)}
+}
+/// The image of PNG data.
+pub fn decode(data:Bytes)->Res[png.Image,png.Err]{
+let n=data.len()
+if n<8{
+return err(png.Err.Truncated)
+}
+let sig=[137,80,78,71,13,10,26,10]
+for si in 0..8{
+if data[si]!=sig[si]{
+return err(png.Err.Bad("not a PNG: the signature is wrong"))
+}
+}
+var at=8
+var width=0
+var height=0
+var depth=0
+var kind=0
+var lace=0
+var seen_header=false
+var palette:List[Int]=[]
+var alphas:List[Int]=[]
+var parts:List[Bytes]=[]
+var idat_done=false
+var ended=false
+while not ended{
+if at+12>n{
+return err(png.Err.Truncated)
+}
+let len=png.be32(data,at)
+if at+12+len>n{
+return err(png.Err.Truncated)
+}
+let tag=data[at+4..at+8].text().unwrap_or("?")
+let body=data[at+8..at+8+len]
+if hash.crc32_bytes(data[at+4..at+8+len])!=png.be32(data,at+8+len){
+return err(png.Err.Checksum(tag))
+}
+let critical=(data[at+4]&32)==0
+at+=12+len
+if not seen_header and tag!="IHDR"{
+return err(png.Err.Bad("the first chunk is `{tag}`, not `IHDR`"))
+}
+if tag=="IHDR"{
+if seen_header or len!=13{
+return err(png.Err.Bad("a wrong `IHDR` chunk"))
+}
+seen_header=true
+width=png.be32(body,0)
+height=png.be32(body,4)
+depth=body[8]
+kind=body[9]
+lace=body[12]
+if width==0 or height==0 or width>2147483647 or height>2147483647{
+return err(png.Err.Bad("an image of {width} by {height} pixels"))
+}
+if width*height>67108864{
+return err(png.Err.Bad("an image of {width} by {height} pixels is too large"))
+}
+let fits=match kind{
+0=>[1,2,4,8,16].contains(depth)
+3=>[1,2,4,8].contains(depth)
+2=>depth==8 or depth==16
+4=>depth==8 or depth==16
+6=>depth==8 or depth==16
+_=>false
+}
+if not fits{
+return err(png.Err.Bad("colour type {kind} with bit depth {depth}"))
+}
+if body[10]!=0 or body[11]!=0 or lace>1{
+return err(png.Err.Bad("an unknown compression, filter or interlace method"))
+}
+}else if tag=="PLTE"{
+if len==0 or len%3!=0 or len>768{
+return err(png.Err.Bad("a palette of {len} bytes"))
+}
+palette=body.to_list()
+}else if tag=="tRNS"{
+alphas=body.to_list()
+}else if tag=="IDAT"{
+if idat_done{
+return err(png.Err.Bad("`IDAT` chunks with another chunk between them"))
+}
+parts.push(body)
+}else if tag=="IEND"{
+ended=true
+}else if critical{
+return err(png.Err.Bad("the unknown chunk `{tag}` cannot be skipped"))
+}
+if tag!="IDAT"and not parts.is_empty(){
+idat_done=true
+}
+}
+if parts.is_empty(){
+return err(png.Err.Bad("no `IDAT` chunk"))
+}
+if kind==3 and palette.is_empty(){
+return err(png.Err.Bad("no palette"))
+}
+let raw=match compress.unzlib(Bytes.join_all(parts)){
+ok(bytes)=>bytes
+err(compress.Err.Truncated)=>return err(png.Err.Truncated)
+err(compress.Err.Checksum(_))=>return err(png.Err.Checksum("IDAT"))
+err(compress.Err.Bad(why))=>return err(png.Err.Bad(why))
+}
+let chans=match kind{
+0=>1
+2=>3
+3=>1
+4=>2
+_=>4
+}
+let bits=chans*depth
+let unit=if bits<8{1}else{bits/8}
+// The passes: the whole image, or the seven of Adam7 (first column and row, steps).
+var x0s=[0]
+var y0s=[0]
+var dxs=[1]
+var dys=[1]
+if lace==1{
+x0s=[0,4,0,2,0,1,0]
+y0s=[0,0,4,0,2,0,1]
+dxs=[8,8,4,4,2,2,1]
+dys=[8,8,8,4,4,2,2]
+}
+var need=0
+for pc in 0..x0s.len(){
+let cw=(width-x0s[pc]+dxs[pc]-1)/dxs[pc]
+let ch=(height-y0s[pc]+dys[pc]-1)/dys[pc]
+if cw>0 and ch>0{
+need+=ch*(1+(cw*bits+7)/8)
+}
+}
+if raw.len()<need{
+return err(png.Err.Truncated)
+}
+var out:Buf[U8]=Buf.new(width*height*4)
+var pos=0
+for p in 0..x0s.len(){
+let pw=(width-x0s[p]+dxs[p]-1)/dxs[p]
+let ph=(height-y0s[p]+dys[p]-1)/dys[p]
+if pw<=0 or ph<=0{
+continue
+}
+let rowlen=(pw*bits+7)/8
+var cur:Buf[U8]=Buf.new(rowlen)
+var prev:Buf[U8]=Buf.new(rowlen)
+for r in 0..ph{
+let ft=raw[pos]
+if ft>4{
+return err(png.Err.Bad("filter type {ft}"))
+}
+for i in 0..rowlen{
+let x=raw[pos+1+i]
+let a=if i>=unit{cur[i-unit].to[Int]()}else{0}
+let b=prev[i].to[Int]()
+let c=if i>=unit{prev[i-unit].to[Int]()}else{0}
+let v=match ft{
+0=>x
+1=>x+a
+2=>x+b
+3=>x+(a+b)/2
+_=>x+png.paeth(a,b,c)
+}
+cur[i]=(v&255).to[U8]()
+}
+pos+=1+rowlen
+let line=(y0s[p]+r*dys[p])*width
+for k in 0..pw{
+var red=0
+var green=0
+var blue=0
+var alpha=255
+if kind==0{
+let g=png.sample(cur,depth,k)
+red=png.byte_of(g,depth)
+green=red
+blue=red
+if alphas.len()>=2 and g==alphas[0]*256+alphas[1]{
+alpha=0
+}
+}else if kind==2{
+let sr=png.sample(cur,depth,3*k)
+let sg=png.sample(cur,depth,3*k+1)
+let sb=png.sample(cur,depth,3*k+2)
+red=png.byte_of(sr,depth)
+green=png.byte_of(sg,depth)
+blue=png.byte_of(sb,depth)
+if alphas.len()>=6 and sr==alphas[0]*256+alphas[1]and sg==alphas[2]*256+alphas[3]and sb==alphas[4]*256+alphas[5]{
+alpha=0
+}
+}else if kind==3{
+let ix=png.sample(cur,depth,k)
+if ix*3+2>=palette.len(){
+return err(png.Err.Bad("colour {ix} of a palette of {palette.len()/3}"))
+}
+red=palette[ix*3]
+green=palette[ix*3+1]
+blue=palette[ix*3+2]
+if ix<alphas.len(){
+alpha=alphas[ix]
+}
+}else if kind==4{
+red=png.byte_of(png.sample(cur,depth,2*k),depth)
+green=red
+blue=red
+alpha=png.byte_of(png.sample(cur,depth,2*k+1),depth)
+}else{
+red=png.byte_of(png.sample(cur,depth,4*k),depth)
+green=png.byte_of(png.sample(cur,depth,4*k+1),depth)
+blue=png.byte_of(png.sample(cur,depth,4*k+2),depth)
+alpha=png.byte_of(png.sample(cur,depth,4*k+3),depth)
+}
+let o=(line+x0s[p]+k*dxs[p])*4
+out[o]=red.to[U8]()
+out[o+1]=green.to[U8]()
+out[o+2]=blue.to[U8]()
+out[o+3]=alpha.to[U8]()
+}
+prev.copy_from(0,cur,0,rowlen)
+}
+}
+ok(png.Image{width:width,height:height,rgba:out})
+}
+fn chunk(tag:Str,body:Bytes)->Bytes{
+let named=tag.to_bytes().plus(body)
+Bytes.join_all([png.be(body.len()),named,png.be(hash.crc32_bytes(named))])
+}
+// What filter `ft` leaves of byte `i` of a row at `at` in `px` (`unit` bytes per pixel, `up`: there is a row
+// above), from 0 to 255.
+fn residue(px:Buf[U8],at:Int,i:Int,unit:Int,rowlen:Int,up:Bool,ft:Int)->Int{
+let x=px[at+i].to[Int]()
+if ft==0{
+return x
+}
+let a=if i>=unit{px[at+i-unit].to[Int]()}else{0}
+let b=if up{px[at-rowlen+i].to[Int]()}else{0}
+let c=if up and i>=unit{px[at-rowlen+i-unit].to[Int]()}else{0}
+let pred=match ft{
+1=>a
+2=>b
+3=>(a+b)/2
+_=>png.paeth(a,b,c)
+}
+(x-pred)&255
+}
+/// The image as PNG data with 8-bit RGBA pixels.
+pub fn encode(img:png.Image)->Res[Bytes,png.Err]{
+png.encode_as(img,png.Kind.Rgba)
+}
+/// The image as PNG data of the given kind.
+pub fn encode_as(img:png.Image,kind:png.Kind)->Res[Bytes,png.Err]{
+let w=img.width
+let h=img.height
+if w<=0 or h<=0 or w>2147483647 or h>2147483647 or img.rgba.len()!=w*h*4{
+return err(png.Err.Bad("an image of {w} by {h} pixels with {img.rgba.len()} bytes"))
+}
+let count=w*h
+var ctype=6
+var unit=4
+var plte:List[Int]=[]
+var trns:List[Int]=[]
+// The samples as the file stores them, row after row.
+var px:Buf[U8]=Buf.new(0)
+match kind{
+Rgba=>px=img.rgba
+Gray=>{
+ctype=0
+unit=1
+px=Buf.new(count)
+for gi in 0..count{
+px[gi]=img.rgba[gi*4]
+}
+}
+Rgb=>{
+ctype=2
+unit=3
+px=Buf.new(count*3)
+for ri in 0..count{
+px[ri*3]=img.rgba[ri*4]
+px[ri*3+1]=img.rgba[ri*4+1]
+px[ri*3+2]=img.rgba[ri*4+2]
+}
+}
+Palette=>{
+ctype=3
+unit=1
+px=Buf.new(count)
+var index:Map[Int,Int]=Map.new()
+var last_clear=0
+for pi in 0..count{
+let pr=img.rgba[pi*4].to[Int]()
+let pg=img.rgba[pi*4+1].to[Int]()
+let pb=img.rgba[pi*4+2].to[Int]()
+let pa=img.rgba[pi*4+3].to[Int]()
+let key=pr*16777216+pg*65536+pb*256+pa
+var slot=0
+match index.get(key){
+some(found)=>slot=found
+none=>{
+slot=index.len()
+if slot==256{
+return err(png.Err.Bad("more than 256 colours for a palette"))
+}
+index[key]=slot
+plte.push(pr)
+plte.push(pg)
+plte.push(pb)
+trns.push(pa)
+if pa!=255{
+last_clear=slot+1
+}
+}
+}
+px[pi]=slot.to[U8]()
+}
+trns=trns[0..last_clear]
+}
+}
+// Each row behind the filter that leaves the smallest sum of residues (as signed bytes); a palette's
+// indexes are left as they are.
+let rowlen=w*unit
+var raw:Buf[U8]=Buf.new(h*(1+rowlen))
+for y in 0..h{
+let at=y*rowlen
+var best=0
+if ctype!=3{
+var least=-1
+for ft in 0..5{
+var total=0
+for i in 0..rowlen{
+let d=png.residue(px,at,i,unit,rowlen,y>0,ft)
+total+=if d<128{d}else{256-d}
+}
+if least<0 or total<least{
+least=total
+best=ft
+}
+}
+}
+let to=y*(1+rowlen)
+raw[to]=best.to[U8]()
+for j in 0..rowlen{
+raw[to+1+j]=png.residue(px,at,j,unit,rowlen,y>0,best).to[U8]()
+}
+}
+var chunks=[Bytes.of([137,80,78,71,13,10,26,10]),png.chunk("IHDR",Bytes.join_all([png.be(w),png.be(h),Bytes.of([8,ctype,0,0,0])]))]
+if ctype==3{
+chunks.push(png.chunk("PLTE",Bytes.of(plte)))
+if not trns.is_empty(){
+chunks.push(png.chunk("tRNS",Bytes.of(trns)))
+}
+}
+chunks.push(png.chunk("IDAT",compress.zlib(raw.to_bytes())))
+chunks.push(png.chunk("IEND",Bytes.of([])))
+ok(Bytes.join_all(chunks))
+}
