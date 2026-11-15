@@ -39,6 +39,12 @@ const B64=x64.Size.B64
 const FSCRATCH=15
 const SCRATCH=11
 const MIN_INT=-9223372036854775807-1
+// What a branch tests when it is not a condition of the flags (`branch`, `jump_if`): whether register r
+// is zero, as TEST_ZERO + 2 r, plus 1 for not zero (so that `^ 1` inverts it like a condition).
+const TEST_ZERO=32
+fn test_zero(r:Int,zero:Bool)->Int{
+TEST_ZERO+2*r+if zero{0}else{1}
+}
 @derive(Eq)
 enum Class{
 ClsInt(types.IntTy)
@@ -2285,6 +2291,8 @@ steps.push((self.a.pos(),dwarf.Step.SCfa(RSP,cfa+frame)))
 }
 steps.push((self.a.pos(),dwarf.Step.SAlloc(frame)))
 }
+// AArch64: x28 takes the frame now, in the lowest push when it can.
+self.a.settle()
 self.frame=frame
 self.tr_frames.push((self.a.pos(),steps))
 }
@@ -2619,6 +2627,11 @@ self.a.ud2()
 }
 // Jump to an out-of-line trap (after the function's code) when `c` holds.
 fn trap_if(mut self,c:Int,msg:Str){
+let l=self.trap_label(msg)
+self.a.jcc(c,l)
+}
+// The out-of-line trap with `msg` at the current position.
+fn trap_label(mut self,msg:Str)->Int{
 // One stub per message and source line, so that the trace names the line.
 let cur=self.at
 let here=self.position(cur)
@@ -2637,7 +2650,7 @@ if l<0{
 l=self.a.new_label()
 self.cold.push((l,Cold.CoTrap(msg,self.at)))
 }
-self.a.jcc(c,l)
+l
 }
 // Trap unless the 64-bit value in `r` is a canonical `t`.
 fn check_range(mut self,r:Int,t:types.IntTy){
@@ -2671,13 +2684,25 @@ TJump(t,args)=>self.go(t,args,next)
 TBranch(c,t,ta,e,ea)=>{
 var cond=x64.CC_NE
 if self.elided[c]{
-// A comparison used only here: compare and branch on the flags.
+// A comparison used only here: compare and branch on the flags (or, with zero, on the register:
+// AArch64 `cbz`).
 match self.f.values[c].def{
 DInst(i)=>{
 match i{
 IBin(op,x,y)=>{
 match self.class(x){
-ClsInt(it)=>cond=self.compare(op,x,y,int_signed(it))
+ClsInt(it)=>{
+let eq=match op{
+Eq=>1
+Ne=>0
+_=> -1
+}
+if eq>=0 and self.has_imm[y] and self.imm[y]==0 and self.const_reg(y)<0{
+cond=test_zero(self.src(x,RAX),eq==1)
+}else{
+cond=self.compare(op,x,y,int_signed(it))
+}
+}
 ClsFloat=>{}
 ClsVec(_)=>{}
 }
@@ -2696,8 +2721,12 @@ self.branch(cond,t,ta,e,ea,next)
 TSwitch(v,cases,d)=>{
 let r=self.src(v,RAX)
 for c in cases{
+if c.0==0{
+self.a.jz_cmp(r,true,self.blocks.get(c.1).unwrap_or(0))
+}else{
 self.a.alu_ri(x64.ALU_CMP,x64.Size.B64,r,c.0)
 self.a.jcc(x64.CC_E,self.blocks.get(c.1).unwrap_or(0))
+}
 }
 if d!=next{
 self.a.jmp(self.blocks.get(d).unwrap_or(0))
@@ -2753,7 +2782,8 @@ return false
 }
 true
 }
-// Branch to `t` when `c` holds, else to `e`, falling through to `next` where possible.
+// Branch to `t` when `c` (a condition, or a `test_zero`) holds, else to `e`, falling through to `next`
+// where possible.
 fn branch(mut self,c:Int,t:Int,ta:List[Int],e:Int,ea:List[Int],next:Int){
 let te=self.edge_empty(t,ta)
 let ee=self.edge_empty(e,ea)
@@ -2761,25 +2791,34 @@ let tl=self.blocks.get(t).unwrap_or(0)
 let el=self.blocks.get(e).unwrap_or(0)
 if te and ee{
 if t==next{
-self.a.jcc(c^1,el)
+self.jump_if(c^1,el)
 }else{
-self.a.jcc(c,tl)
+self.jump_if(c,tl)
 if e!=next{
 self.a.jmp(el)
 }
 }
 }else if te{
-self.a.jcc(c,tl)
+self.jump_if(c,tl)
 self.go(e,ea,next)
 }else if ee{
-self.a.jcc(c^1,el)
+self.jump_if(c^1,el)
 self.go(t,ta,next)
 }else{
 let else_l=self.a.new_label()
-self.a.jcc(c^1,else_l)
+self.jump_if(c^1,else_l)
 self.go(t,ta,-1)
 self.a.bind(else_l)
 self.go(e,ea,next)
+}
+}
+// The conditional jump of a branch: on the flags, or on whether a register is zero (the comparison
+// with zero made by the jump: `cmp r, 0` and `je`/`jne`, AArch64 `cbz`/`cbnz`).
+fn jump_if(mut self,c:Int,l:Int){
+if c>=TEST_ZERO{
+self.a.jz_cmp((c-TEST_ZERO)>>1,c&1==0,l)
+}else{
+self.a.jcc(c,l)
 }
 }
 // The register that receives the result of `v`: its own, or rax when it lives in memory.
@@ -3136,8 +3175,8 @@ self.into(RCX,y)
 // A constant divisor needs no zero (or -1) test.
 let known=self.has_imm[y]and self.imm[y]!=0
 if not known{
-self.a.test_rr(x64.Size.B64,RCX,RCX)
-self.trap_if(x64.CC_E,"division by zero")
+let l=self.trap_label("division by zero")
+self.a.jz(RCX,true,l)
 }
 if signed{
 if wide and(not known or self.imm[y]==-1){
@@ -4696,8 +4735,7 @@ for k in 0..4{
 self.a.vop(x64.Vop.VAddSat,x64.Pk.PkQ,k,6+k)
 }
 self.a.alu_ri(x64.ALU_SUB,B64,R9,8)
-self.a.test_rr(B64,R9,R9)
-self.a.jcc(x64.CC_NE,top)
+self.a.jz(R9,false,top)
 self.a.vop(x64.Vop.VAddSat,x64.Pk.PkQ,0,1)
 self.a.vop(x64.Vop.VAddSat,x64.Pk.PkQ,2,3)
 self.a.vop(x64.Vop.VAddSat,x64.Pk.PkQ,0,2)
@@ -4706,8 +4744,7 @@ self.a.vlane(R9,0,1)
 self.a.mov_rr(B64,RDI,R11)
 self.a.alu_rr(x64.ALU_OR,B64,RDI,R9)
 self.a.shift_ri(x64.SH_SHR,B64,RDI,63)
-self.a.test_rr(B64,RDI,RDI)
-self.a.jcc(x64.CC_NE,slow)
+self.a.jz(RDI,false,slow)
 self.a.alu_rr(x64.ALU_ADD,B64,R11,R9)
 self.a.jcc(x64.CC_O,slow)
 }else{
@@ -4881,8 +4918,7 @@ let top=self.a.new_label()
 let done=self.a.new_label()
 let skip=self.a.new_label()
 self.a.bind(top)
-self.a.test_rr(B64,RDX,RDX)
-self.a.jcc(x64.CC_E,done)
+self.a.jz(RDX,true,done)
 self.a.load(B8,SCRATCH,x64.mem_base(RCX,0))
 self.a.alu_ri(x64.ALU_AND,B64,SCRATCH,0xC0)
 self.a.alu_ri(x64.ALU_CMP,B64,SCRATCH,0x80)
@@ -5161,8 +5197,7 @@ self.store(v,RAX)
 "Ptr.free"=>{
 let skip=self.a.new_label()
 self.load(RDI,args[0])
-self.a.test_rr(B64,RDI,RDI)
-self.a.jcc(x64.CC_E,skip)
+self.a.jz(RDI,true,skip)
 self.a.call(self.rt.free)
 self.a.bind(skip)
 self.a.mov_ri(RAX,0)

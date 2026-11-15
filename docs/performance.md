@@ -388,3 +388,27 @@ Where the time went, from smaller programs on Windows: a send and a receive in o
 | empty | 0.002 | 0.011 | |
 
 Before the fast paths now inlined (a product of two 32-bit values without the runtime's check, `push` and the `set` of a scalar in place), `loops` was 2.6x, `set` 4.3x and `sort` 2.8x; before structured control flow every jump went through the `br_table` of a dispatch loop. `push` stays slowest: a growing list is copied (natively `mremap` moves its pages), and 20 M pushes copy 40 M words. Tasks (`bench/tasks/ring.sq`): a ping-pong switch 95 ns natively, 188 ns in the module; a hop in a ring of 1 000 tasks 95 and 163 ns. Hello world is a 17 KB module (the whole runtime is always included).
+
+### 2.7b2: AArch64 code from the code generator
+
+`bench/perf/scaled` on the M1 through `ab.py` (the macOS executables of the compiler before and after each stage alternated with Rust `-O` in one run, medians of 9 with the start of an empty program subtracted, instructions retired from `/usr/bin/time -l`, the least of the runs, millions). The machine was quiet (load average about 2).
+
+**Stage 1: frames, `cbz`, one-instruction calls of the runtime.**
+
+| workload | before | after | Rust -O | before / Rust | after / Rust | instructions before | after | Rust |
+|---|---|---|---|---|---|---|---|---|
+| alloc | 0.689 | 0.689 | 1.066 | 0.65x | 0.65x | 2 612 | 2 612 | 2 415 |
+| counts | 0.168 | 0.163 | 0.423 | 0.40x | 0.39x | 2 387 | 2 359 | 5 515 |
+| counts_hash | 0.167 | 0.164 | 0.213 | 0.79x | 0.77x | 2 388 | 2 360 | 3 875 |
+| fibcalls | 0.386 | 0.387 | 0.305 | 1.27x | 1.27x | 5 641 | 4 979 | 3 058 |
+| index | 0.037 | 0.036 | 0.098 | 0.37x | 0.37x | 711 | 711 | 914 |
+| loops | 0.115 | 0.114 | 0.096 | 1.20x | 1.19x | 1 612 | 1 612 | 1 294 |
+| mapbuild | 0.080 | 0.077 | 0.054 | 1.47x | 1.42x | 530 | 522 | 393 |
+| mapget | 0.104 | 0.103 | 0.408 | 0.25x | 0.25x | 940 | 916 | 2 323 |
+| mapget_hash | 0.103 | 0.103 | 0.097 | 1.07x | 1.06x | 940 | 916 | 810 |
+| push | 0.035 | 0.033 | 0.034 | 1.04x | 0.97x | 376 | 376 | 267 |
+| scan | 0.008 | 0.007 | 0.003 | 2.55x | 2.34x | 128 | 116 | 117 |
+| set | 0.011 | 0.011 | 0.007 | 1.56x | 1.48x | 311 | 311 | 274 |
+| sort | 0.042 | 0.042 | 0.067 | 0.63x | 0.62x | 877 | 877 | 671 |
+
+A call of `fib` lost the `sub` and `add` of x28 (two of 17 instructions), without a change in time: they did not wait on anything. The `cbz` of the probe loops gives `mapget` 2.6% fewer instructions; the calls of runtime helpers with one `bl` (instead of `adr`, `str`, `bl`) about 1% in `counts`. Taken separately (same method, s1 -> s2 -> s3 in two runs): the frames alone gave all of `fibcalls`, `cbz` gave `mapget` and `scan`, the calls `counts`.

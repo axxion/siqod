@@ -296,6 +296,13 @@ pub struct Asm {
     /// AArch64: constants the code generator keeps in registers here (in loops), used in place of
     /// immediates the instructions cannot hold.
     pub arm_consts: Vec<(i64, Reg)>,
+    /// AArch64: the run of pops that ends the code (`pop_end` is the code's length after it): the
+    /// position of its first word and that word's offset from the pending stack pointer.
+    pop_start: Option<(usize, i32)>,
+    pop_end: usize,
+    /// AArch64: per label, the label of the word before it that pushes the return address
+    /// (`str x30, [x28, #-8]!`), for calls made before the label is bound: they are one `bl`.
+    stubs: Vec<Option<Label>>,
 }
 
 /// An AArch64 instruction the next one may merge into (always the last word of the code).
@@ -305,6 +312,8 @@ enum Last {
     None,
     /// `stur r, [x28, #off]` of a push.
     Push(u32, i32),
+    /// `stp lo, hi, [x28, #off]` of two pushes.
+    PushPair(u32, u32, i32),
     /// `ldur r, [x28, #off]` of a pop.
     Pop(u32, i32),
     /// `mov d, s` (64-bit).
@@ -324,6 +333,7 @@ impl Asm {
 
     pub fn new_label(&mut self) -> Label {
         self.labels.push(None);
+        self.stubs.push(None);
         Label(self.labels.len() as u32 - 1)
     }
 
@@ -331,6 +341,15 @@ impl Asm {
         if self.arm {
             self.arm_sync();
             self.last = Last::None;
+            self.pop_start = None;
+            if let Some(s) = self.stubs[l.0 as usize] {
+                // Code that falls into the label jumps over the push.
+                if !self.arm_ends_flow() {
+                    self.arm_fixup(l, FIX_B26, a64::branch(false, 0));
+                }
+                self.labels[s.0 as usize] = Some(self.code.len());
+                self.word(a64::ldst_index(0, true, a64::LR, a64::SP, -8));
+            }
         }
         assert!(self.labels[l.0 as usize].is_none(), "label bound twice");
         self.labels[l.0 as usize] = Some(self.code.len());
@@ -368,7 +387,8 @@ impl Asm {
             let w = u32::from_le_bytes(self.code[pos..pos + 4].try_into().unwrap());
             let w = w | match kind {
                 FIX_B26 => a64::branch(false, field) & 0x03FF_FFFF,
-                FIX_B19 => a64::bcond(0, field),
+                // `b.cond`, `cbz` and `cbnz` hold the offset in the same bits.
+                FIX_B19 => (field as u32 & 0x7FFFF) << 5,
                 FIX_PAGE => a64::adr(false, 0, field) & 0x7FFF_FFFF,
                 _ => (field as u32) << 10,
             };
@@ -859,6 +879,25 @@ impl Asm {
         self.bytes(&[0x0F, 0x80 + c as u8]);
         self.fixups.push((self.code.len(), l, 0));
         self.imm32(0);
+    }
+
+    /// Jump to `l` when the 64-bit `r` is zero (`zero`) or not: `test r, r` and `je`/`jne`; AArch64
+    /// `cbz`/`cbnz`, which leaves the flags alone (so only where nothing reads them after).
+    pub fn jz(&mut self, r: Reg, zero: bool, l: Label) {
+        if self.arm {
+            return self.arm_cbz(r, zero, l);
+        }
+        self.test_rr(Size::B64, r, r);
+        self.jcc(if zero { Cond::E } else { Cond::Ne }, l);
+    }
+
+    /// `jz` after `cmp r, 0` on x86-64 (the code of a comparison with zero).
+    pub fn jz_cmp(&mut self, r: Reg, zero: bool, l: Label) {
+        if self.arm {
+            return self.arm_cbz(r, zero, l);
+        }
+        self.alu_ri(Alu::Cmp, Size::B64, r, 0);
+        self.jcc(if zero { Cond::E } else { Cond::Ne }, l);
     }
 
     pub fn call(&mut self, l: Label) {
@@ -1455,10 +1494,33 @@ impl Asm {
         {
             self.code.truncate(self.code.len() - 4);
             self.word(a64::ldst_pair(0, r, prev, a64::SP, off));
+            self.last = Last::PushPair(r, prev, off);
             return;
         }
         self.word(a64::ldst_unscaled(3, false, 0, r, a64::SP, off));
         self.last = Last::Push(r, off);
+    }
+
+    /// The end of a prologue: x28 becomes the stack pointer, in the last push when that push is the
+    /// lowest (as a pre-indexed store), else by an `add`.
+    pub fn settle(&mut self) {
+        if !self.arm || self.sp_off == 0 {
+            return;
+        }
+        let off = self.sp_off;
+        match self.last {
+            Last::Push(r, at) if at == off => {
+                self.code.truncate(self.code.len() - 4);
+                self.word(a64::ldst_index(0, true, r, a64::SP, off));
+                self.sp_off = 0;
+            }
+            Last::PushPair(lo, hi, at) if at == off && off >= -512 => {
+                self.code.truncate(self.code.len() - 4);
+                self.word(a64::stp_pre(lo, hi, a64::SP, off));
+                self.sp_off = 0;
+            }
+            _ => self.arm_sync(),
+        }
     }
 
     /// `pop`: a load at the pending stack pointer; two in a row become one `ldp`.
@@ -1468,16 +1530,21 @@ impl Asm {
         }
         let off = self.sp_off;
         self.sp_off += 8;
+        if self.pop_start.is_none() || self.pop_end != self.code.len() {
+            self.pop_start = Some((self.code.len(), off));
+        }
         if let Last::Pop(prev, at) = self.last
             && at + 8 == off
             && prev != r
         {
             self.code.truncate(self.code.len() - 4);
             self.word(a64::ldst_pair(1, prev, r, a64::SP, at));
+            self.pop_end = self.code.len();
             return;
         }
         self.word(a64::ldst_unscaled(3, false, 1, r, a64::SP, off));
         self.last = Last::Pop(r, off);
+        self.pop_end = self.code.len();
     }
 
     /// The register an instruction that writes `d` may read instead of `d`: `s` right after
@@ -2013,6 +2080,12 @@ impl Asm {
         self.word(a64::csel(wide(size), false, d, s, d, cond));
     }
 
+    fn arm_cbz(&mut self, r: Reg, zero: bool, l: Label) {
+        self.arm_sp_regs(&[r]);
+        self.arm_sync();
+        self.arm_fixup(l, FIX_B19, a64::cbz(true, !zero, a64::GPR[r.0 as usize]));
+    }
+
     fn arm_jcc(&mut self, c: Cond, l: Label) {
         let cond = self.arm_cond(c);
         self.arm_sync();
@@ -2033,7 +2106,31 @@ impl Asm {
         self.word(a64::ldst_index(0, true, a64::T0, a64::SP, off));
     }
 
+    /// Whether the last word never falls through (`b`, `br`, `ret`, `udf`, `brk`), or there is none.
+    fn arm_ends_flow(&self) -> bool {
+        let n = self.code.len();
+        if n < 4 {
+            return true;
+        }
+        let w = u32::from_le_bytes(self.code[n - 4..].try_into().unwrap());
+        w & 0xFC00_0000 == 0x1400_0000 || w & 0xFFFF_FC1F == 0xD61F_0000 || w & 0xFFFF_FC1F == 0xD65F_0000 || w & 0xFFFF_0000 == 0 || w & 0xFFE0_001F == 0xD420_0000
+    }
+
+    /// A call of a label not bound yet is a `bl` to the word before it, which pushes the return
+    /// address (`stubs`); a bound one pushes the return address itself.
     fn arm_call_label(&mut self, l: Label) {
+        if self.labels[l.0 as usize].is_none() {
+            let s = match self.stubs[l.0 as usize] {
+                Some(s) => s,
+                None => {
+                    let s = self.new_label();
+                    self.stubs[l.0 as usize] = Some(s);
+                    s
+                }
+            };
+            self.arm_sync();
+            return self.arm_fixup(s, FIX_B26, a64::branch(true, 0));
+        }
         self.arm_push_return();
         self.arm_fixup(l, FIX_B26, a64::branch(true, 0));
     }
@@ -2049,6 +2146,40 @@ impl Asm {
             self.arm_sync();
         }
         let off = std::mem::take(&mut self.sp_off);
+        // A run of pops from the stack pointer itself: its first word moves after the others and
+        // after the load of the return address, and frees the frame by post-indexing.
+        if let Some((p, 0)) = self.pop_start
+            && self.pop_end == self.code.len()
+            && p + 4 < self.code.len()
+        {
+            let w = u32::from_le_bytes(self.code[p..p + 4].try_into().unwrap());
+            let (t, t2) = (w & 31, (w >> 10) & 31);
+            let total = off + 8;
+            let pair = w & 0xFFC0_0000 == 0xA940_0000 && (w >> 15) & 0x7F == 0;
+            let single = w & 0xFFE0_0C00 == 0xF840_0000 && (w >> 12) & 0x1FF == 0;
+            // The later pops must not load the registers it loads.
+            let mut apart = t != a64::LR && (single || t2 != a64::LR);
+            for q in (p + 4..self.code.len()).step_by(4) {
+                let v = u32::from_le_bytes(self.code[q..q + 4].try_into().unwrap());
+                let loads = [v & 31, if v & 0xFFC0_0000 == 0xA940_0000 { (v >> 10) & 31 } else { v & 31 }];
+                if loads.iter().any(|&r| r == t || (pair && r == t2)) {
+                    apart = false;
+                }
+            }
+            if apart && ((pair && total <= 504) || (single && total <= 255)) {
+                self.code.drain(p..p + 4);
+                match self.last {
+                    Last::Pop(prev, at) if at + 8 == off => {
+                        self.code.truncate(self.code.len() - 4);
+                        self.word(a64::ldst_pair(1, prev, a64::LR, a64::SP, at));
+                    }
+                    _ => self.arm_ldst(Size::B64, false, 1, a64::LR, Mem::base(Reg::RSP, off)),
+                }
+                self.word(if pair { a64::ldp_post(t, t2, a64::SP, total) } else { a64::ldst_index(1, false, t, a64::SP, total) });
+                self.word(a64::ret(a64::LR));
+                return;
+            }
+        }
         match self.last {
             Last::Pop(prev, at) if at + 8 == off => {
                 self.code.truncate(self.code.len() - 4);

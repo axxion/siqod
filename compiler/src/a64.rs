@@ -197,6 +197,11 @@ pub fn ldp_post(t: u32, t2: u32, n: u32, off: i32) -> u32 {
     0xA8C0_0000 | ((off >> 3) as u32 & 0x7F) << 15 | t2 << 10 | n << 5 | t
 }
 
+/// `stp t, t2, [n, #off]!`.
+pub fn stp_pre(t: u32, t2: u32, n: u32, off: i32) -> u32 {
+    0xA980_0000 | ((off >> 3) as u32 & 0x7F) << 15 | t2 << 10 | n << 5 | t
+}
+
 /// Register offset, `m` shifted left by the access size with `scaled`.
 pub fn ldst_reg(size: u32, fp: bool, opc: u32, t: u32, n: u32, m: u32, scaled: bool) -> u32 {
     0x3820_0800 | size << 30 | u32::from(fp) << 26 | opc << 22 | m << 16 | 0b011 << 13 | u32::from(scaled) << 12 | n << 5 | t
@@ -216,6 +221,11 @@ pub fn branch(link: bool, off: i64) -> u32 {
 /// `b.cond` with an offset in instructions.
 pub fn bcond(cond: u32, off: i64) -> u32 {
     0x5400_0000 | (off as u32 & 0x7FFFF) << 5 | cond
+}
+
+/// `cbz` (`cbnz` with `nonzero`) of `t`, offset 0 (patched like `b.cond`).
+pub fn cbz(wide: bool, nonzero: bool, t: u32) -> u32 {
+    sf(wide) | 0x3400_0000 | u32::from(nonzero) << 24 | t
 }
 
 /// `br`, `blr`.

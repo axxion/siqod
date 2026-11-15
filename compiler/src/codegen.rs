@@ -1675,6 +1675,23 @@ enum Cold {
     Call { target: Label, args: Vec<Value>, extra: Vec<RtArg>, result: Option<Value>, back: Label },
 }
 
+/// What a branch tests: the flags of a comparison already made, or whether a register is zero (the
+/// comparison with zero is made by the jump: `cmp r, 0` and `je`/`jne`, AArch64 `cbz`/`cbnz`).
+#[derive(Clone, Copy)]
+enum Test {
+    Flags(Cond),
+    Zero(Reg, bool),
+}
+
+impl Test {
+    fn invert(self) -> Test {
+        match self {
+            Test::Flags(c) => Test::Flags(invert(c)),
+            Test::Zero(r, z) => Test::Zero(r, !z),
+        }
+    }
+}
+
 /// A source operand of a two-address instruction.
 enum Opd {
     R(Reg),
@@ -1850,6 +1867,8 @@ impl<'a> FnGen<'a> {
             }
             steps.push((self.a.pos() as u32, Step::Alloc(frame as u32)));
         }
+        // AArch64: x28 takes the frame now, in the lowest push when it can.
+        self.a.settle();
         self.frame = frame;
         self.trace.frames.push((self.a.pos() as u32, steps));
     }
@@ -2138,6 +2157,12 @@ impl<'a> FnGen<'a> {
 
     /// Jump to an out-of-line trap (after the function's code) when `c` holds.
     fn trap_if(&mut self, c: Cond, msg: &str) {
+        let l = self.trap_label(msg);
+        self.a.jcc(c, l);
+    }
+
+    /// The out-of-line trap with `msg` at the current position.
+    fn trap_label(&mut self, msg: &str) -> Label {
         // One stub per message and source line, so that the trace names the line.
         let here = self.position(self.at);
         let mut known = None;
@@ -2152,15 +2177,14 @@ impl<'a> FnGen<'a> {
                 }
             }
         }
-        let l = match known {
+        match known {
             Some(l) => l,
             None => {
                 let l = self.a.new_label();
                 self.cold.push((l, Cold::Trap(msg.to_string(), self.at)));
                 l
             }
-        };
-        self.a.jcc(c, l);
+        }
     }
 
     /// Trap unless the 64-bit value in `r` is a canonical `t`.
@@ -2197,22 +2221,31 @@ impl<'a> FnGen<'a> {
             Term::Jump(t, args) => self.go(t, &args, next),
             Term::Branch(c, t, ta, e, ea) => {
                 let cond = if self.elided[c.0 as usize] {
-                    // A comparison used only here: compare and branch on the flags.
+                    // A comparison used only here: compare and branch on the flags (or, with zero, on
+                    // the register: AArch64 `cbz`).
                     let ValueDef::Inst(Inst::Bin(op, x, y)) = self.f.values[c.0 as usize].def.clone() else { unreachable!() };
                     let Class::Int(it) = self.class(x) else { unreachable!() };
-                    self.compare(op, x, y, it.signed())
+                    if matches!(op, BinOp::Eq | BinOp::Ne) && self.imm[y.0 as usize] == Some(0) && self.const_reg(y).is_none() {
+                        Test::Zero(self.src(x, Reg::RAX), op == BinOp::Eq)
+                    } else {
+                        Test::Flags(self.compare(op, x, y, it.signed()))
+                    }
                 } else {
                     let r = self.src(c, Reg::RAX);
                     self.a.test_rr(Size::B8, r, r);
-                    Cond::Ne
+                    Test::Flags(Cond::Ne)
                 };
                 self.branch(cond, t, &ta, e, &ea, next);
             }
             Term::Switch(v, cases, d) => {
                 let r = self.src(v, Reg::RAX);
                 for (k, target) in cases {
-                    self.a.alu_ri(Alu::Cmp, Size::B64, r, k as i32);
-                    self.a.jcc(Cond::E, self.blocks[&target]);
+                    if k == 0 {
+                        self.a.jz_cmp(r, true, self.blocks[&target]);
+                    } else {
+                        self.a.alu_ri(Alu::Cmp, Size::B64, r, k as i32);
+                        self.a.jcc(Cond::E, self.blocks[&target]);
+                    }
                 }
                 if Some(d) != next {
                     self.a.jmp(self.blocks[&d]);
@@ -2263,30 +2296,38 @@ impl<'a> FnGen<'a> {
     }
 
     /// Branch to `t` when `c` holds, else to `e`, falling through to `next` where possible.
-    fn branch(&mut self, c: Cond, t: BlockId, ta: &[Value], e: BlockId, ea: &[Value], next: Option<BlockId>) {
+    fn branch(&mut self, c: Test, t: BlockId, ta: &[Value], e: BlockId, ea: &[Value], next: Option<BlockId>) {
         let (te, ee) = (self.edge_empty(t, ta), self.edge_empty(e, ea));
         let (tl, el) = (self.blocks[&t], self.blocks[&e]);
         if te && ee {
             if Some(t) == next {
-                self.a.jcc(invert(c), el);
+                self.jump_if(c.invert(), el);
             } else {
-                self.a.jcc(c, tl);
+                self.jump_if(c, tl);
                 if Some(e) != next {
                     self.a.jmp(el);
                 }
             }
         } else if te {
-            self.a.jcc(c, tl);
+            self.jump_if(c, tl);
             self.go(e, ea, next);
         } else if ee {
-            self.a.jcc(invert(c), el);
+            self.jump_if(c.invert(), el);
             self.go(t, ta, next);
         } else {
             let else_l = self.a.new_label();
-            self.a.jcc(invert(c), else_l);
+            self.jump_if(c.invert(), else_l);
             self.go(t, ta, None);
             self.a.bind(else_l);
             self.go(e, ea, next);
+        }
+    }
+
+    /// The conditional jump of a branch.
+    fn jump_if(&mut self, c: Test, l: Label) {
+        match c {
+            Test::Flags(c) => self.a.jcc(c, l),
+            Test::Zero(r, zero) => self.a.jz_cmp(r, zero, l),
         }
     }
 
@@ -2565,8 +2606,8 @@ impl<'a> FnGen<'a> {
                 // A constant divisor needs no zero (or -1) test.
                 let known = self.imm[y.0 as usize].filter(|&c| c != 0);
                 if known.is_none() {
-                    self.a.test_rr(Size::B64, Reg::RCX, Reg::RCX);
-                    self.trap_if(Cond::E, "division by zero");
+                    let l = self.trap_label("division by zero");
+                    self.a.jz(Reg::RCX, true, l);
                 }
                 if signed {
                     if wide && known.is_none_or(|c| c == -1) {
@@ -3075,8 +3116,7 @@ impl FnGen<'_> {
                 self.a.vop(Vop::AddSat, Pk::Q, x(k), x(6 + k));
             }
             self.a.alu_ri(Alu::Sub, Size::B64, Reg::R9, 8);
-            self.a.test_rr(Size::B64, Reg::R9, Reg::R9);
-            self.a.jcc(Cond::Ne, top);
+            self.a.jz(Reg::R9, false, top);
             self.a.vop(Vop::AddSat, Pk::Q, x(0), x(1));
             self.a.vop(Vop::AddSat, Pk::Q, x(2), x(3));
             self.a.vop(Vop::AddSat, Pk::Q, x(0), x(2));
@@ -3085,8 +3125,7 @@ impl FnGen<'_> {
             self.a.mov_rr(Size::B64, Reg::RDI, Reg::R11);
             self.a.alu_rr(Alu::Or, Size::B64, Reg::RDI, Reg::R9);
             self.a.shift_ri(Shift::Shr, Size::B64, Reg::RDI, 63);
-            self.a.test_rr(Size::B64, Reg::RDI, Reg::RDI);
-            self.a.jcc(Cond::Ne, slow);
+            self.a.jz(Reg::RDI, false, slow);
             self.a.alu_rr(Alu::Add, Size::B64, Reg::R11, Reg::R9);
             self.a.jcc(Cond::O, slow);
         } else {
@@ -4594,8 +4633,7 @@ impl<'a> FnGen<'a> {
                 self.a.mov_ri(Reg::RAX, 0);
                 let (top, done, skip) = (self.a.new_label(), self.a.new_label(), self.a.new_label());
                 self.a.bind(top);
-                self.a.test_rr(Size::B64, Reg::RDX, Reg::RDX);
-                self.a.jcc(Cond::E, done);
+                self.a.jz(Reg::RDX, true, done);
                 self.a.load(Size::B8, SCRATCH, Mem::base(Reg::RCX, 0));
                 self.a.alu_ri(Alu::And, Size::B64, SCRATCH, 0xC0);
                 self.a.alu_ri(Alu::Cmp, Size::B64, SCRATCH, 0x80);
@@ -4942,8 +4980,7 @@ impl<'a> FnGen<'a> {
                 let rt = self.runtime();
                 let skip = self.a.new_label();
                 self.load(Reg::RDI, args[0]);
-                self.a.test_rr(Size::B64, Reg::RDI, Reg::RDI);
-                self.a.jcc(Cond::E, skip);
+                self.a.jz(Reg::RDI, true, skip);
                 self.a.call(rt.free);
                 self.a.bind(skip);
                 self.a.mov_ri(Reg::RAX, 0);
