@@ -412,6 +412,8 @@ The standard library is Siqod source shipped inside `siq`. `core` (methods of `L
 | `std` | `fs`, `net`, `task`, `time`, `proc`, `env` | an operating system |
 | `web`, `gfx`, `ui` | platform libraries | the target |
 
+The design of `gfx` and `ui` (not yet implemented) is `docs/ui-design.md`.
+
 Targets: `native` (Windows, Linux, macOS, iOS, Android), `wasm` (browser, WASI), `freestanding` (kernels, microcontrollers; `core` plus optional `alloc`).
 
 Native target names are the system, then the architecture where the system has more than one: `windows`, `linux` (x86-64), `linux-arm64`, `macos` (`macos-arm64`), `android-arm64`, `android-x64` (the emulator's), `android` (both, in one APK). `siq build --target linux-arm64` writes a static ELF executable for AArch64 Linux with the code generator of `macos`: the x86-64 code translated to AArch64 (2.7), the Linux runtime unchanged, and each `syscall` a call of a shim that makes the AArch64 system call (`svc`): the numbers differ, `open`, `access`, `mkdir`, `rmdir` and `unlink` become the `*at` calls, `poll` becomes `ppoll`, and an unknown number fails with `ENOSYS`. Segments are aligned to 64 KiB, so that kernels with 4, 16 or 64 KiB pages load it. A program that calls C is linked dynamically, as on `linux` (`/lib/ld-linux-aarch64.so.1`, `R_AARCH64_GLOB_DAT` slots), and calls with the AAPCS64 of Linux: eight integer and eight float registers, variadic arguments like the others (Darwin puts them on the stack), stack arguments in 8-byte slots (Darwin packs them by size). `-g` writes the DWARF of `linux` without `.debug_frame`, as on macOS.
