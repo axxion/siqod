@@ -1,0 +1,734 @@
+// Threads of native programs (`docs/design.md` §4 and §7): the runtime starts a thread for a closure and joins
+// it, says how many threads to run tasks on, gives the processor away and names the running thread. Each thread
+// has a slot (one of `MAX_THREADS`) with an allocator block of its own (`runtime.thread_block`): on Linux and
+// macOS the slot is also its stack, so that a thread finds its block from its stack pointer without
+// thread-local storage (which a C library may own); on Windows the block is the thread's TLS value.
+//
+// Linux: `clone` on the slot's stack, `exit`, and `futex` on the thread id the kernel clears when the thread is
+// gone (on AArch64 the `svc` of `clone` is made here, since the child must not return through the shim's
+// stack). macOS: `pthread_create` with the slot as the stack, `pthread_join`. Windows: `CreateThread`,
+// `WaitForSingleObject`.
+use pkg.x64
+use pkg.runtime
+use pkg.netsys
+const RAX=0
+const RCX=1
+const RDX=2
+const RBX=3
+const RSP=4
+const RBP=5
+const RSI=6
+const RDI=7
+const R8=8
+const R9=9
+const R10=10
+const R11=11
+const R12=12
+const R13=13
+const R14=14
+const R15=15
+const B8=x64.Size.B8
+const B16=x64.Size.B16
+const B32=x64.Size.B32
+const B64=x64.Size.B64
+pub const OS_LINUX=0
+pub const OS_WINDOWS=1
+pub const OS_MACOS=2
+// Entry points: `start(rdi: closure |Turn| -> T) -> rax: slot`, `join(rdi: slot) -> rax, xmm0: result`,
+// `count() -> rax: threads to run tasks on`, `idle()`, `worker() -> rax: 0 on the main thread, else the slot + 1`,
+// `acquire(rdi: address of a word) -> rax`: the word's value, leaving 1 in it until the holder stores another.
+pub struct Threads{
+pub start:Int
+pub join:Int
+pub count:Int
+pub idle:Int
+pub worker:Int
+pub acquire:Int
+}
+pub fn new_threads(mut a:x64.Asm)->Threads{
+Threads{start:a.new_label(),join:a.new_label(),count:a.new_label(),idle:a.new_label(),worker:a.new_label(),acquire:a.new_label()}
+}
+// Linux system calls (x86-64 numbers; the AArch64 shim maps them).
+const SYS_MMAP=9
+const SYS_MPROTECT=10
+const SYS_SCHED_YIELD=24
+const SYS_CLONE=56
+const SYS_EXIT=60
+const SYS_SIGALTSTACK=131
+const SYS_FUTEX=202
+const SYS_SCHED_GETAFFINITY=204
+// CLONE_VM | FS | FILES | SIGHAND | THREAD | SYSVSEM | PARENT_SETTID | CHILD_CLEARTID
+const CLONE_FLAGS=0x350F00
+const ALT_STACK=65536
+// The bytes of the variable that sets the number of threads.
+fn var_name()->Str{
+"SIQ_THREADS="
+}
+// A call of the C function `name` (libSystem on macOS, kernel32 on Windows), imported on first use.
+fn ccall(mut a:x64.Asm,mut im:netsys.Imports,os:Int,name:Str){
+if os==OS_WINDOWS{
+let fixed=runtime.import_index(name)
+if fixed>=0{
+a.call_m(x64.Mem.MSym(fixed))
+return
+}
+}else{
+let names=runtime.macos_imports()
+for k in 0..names.len(){
+if names[k]==name{
+a.call_m(x64.Mem.MSym(k))
+return
+}
+}
+}
+var index=-1
+for k in 0..im.names.len(){
+if index<0 and im.names[k]==name{
+index=k
+}
+}
+if index<0{
+im.names.push(name)
+if os==OS_WINDOWS{
+im.libs.insert(name,"kernel32")
+}
+index=im.names.len()-1
+}
+let base=if os==OS_WINDOWS{runtime.windows_imports().len()}else{runtime.macos_imports().len()}
+a.call_m(x64.Mem.MSym(base+index))
+}
+fn enter(mut a:x64.Asm,frame:Int){
+for r in[RBX,R12,R13,R14,R15]{
+a.push(r)
+}
+a.alu_ri(x64.ALU_SUB,B64,RSP,frame)
+}
+fn leave(mut a:x64.Asm,frame:Int){
+a.alu_ri(x64.ALU_ADD,B64,RSP,frame)
+for r in[R15,R14,R13,R12,RBX]{
+a.pop(r)
+}
+a.ret()
+}
+// rbx = the block of slot r13.
+fn slot_block(mut a:x64.Asm,os:Int){
+a.mov_rr(B64,RBX,R13)
+a.shift_ri(x64.SH_SHL,B64,RBX,if os==OS_WINDOWS{8}else{23})
+a.alu_rm(x64.ALU_ADD,B64,RBX,x64.mem_data(runtime.D_REGION))
+}
+// Linux: `rax = mmap(0, rsi, READ | WRITE, flags, -1, 0)`; jumps to `fail` on error.
+fn linux_map(mut a:x64.Asm,flags:Int,fail:Int){
+a.mov_ri(RDI,0)
+a.mov_ri(RDX,3)
+a.mov_ri(R10,flags)
+a.mov_ri(R8,-1)
+a.mov_ri(R9,0)
+a.mov_ri(RAX,SYS_MMAP)
+a.syscall()
+a.mov_ri(R11,-4096)
+a.alu_rr(x64.ALU_CMP,B64,RAX,R11)
+a.jcc(x64.CC_A,fail)
+}
+pub fn emit(mut a:x64.Asm,rt:runtime.Runtime,th:Threads,os:Int,allow:Bool,mut strings:runtime.Strings,mut im:netsys.Imports){
+let too_many=runtime.str_label(mut a,mut strings,"too many threads: at most 64 run at once")
+let no_thread=runtime.str_label(mut a,mut strings,"cannot start a thread")
+let ensure=a.new_label()
+let fail=a.new_label()
+let name=runtime.str_label(mut a,mut strings,var_name())
+// ensure: the slots, made by the first thread to come (the others wait until they are there).
+a.align(16,0xCC)
+a.bind(ensure)
+{
+let wait=a.new_label()
+let ready=a.new_label()
+let spin=a.new_label()
+enter(mut a,48)
+a.bind(wait)
+a.load_acquire(RAX,x64.mem_data(runtime.D_REGION))
+a.alu_ri(x64.ALU_CMP,B64,RAX,1)
+a.jcc(x64.CC_A,ready)
+a.jcc(x64.CC_E,spin)
+a.mov_ri(RCX,1)
+a.lock_cmpxchg(x64.mem_data(runtime.D_REGION),RCX)
+a.jcc(x64.CC_NE,wait)
+if os==OS_WINDOWS{
+// The blocks, and the TLS index that holds each thread's (0 for the main thread).
+a.mov_ri(RCX,0)
+a.mov_ri(RDX,runtime.MAX_THREADS*runtime.BLOCK)
+a.mov_ri(R8,0x3000)
+a.mov_ri(R9,4)
+ccall(mut a,mut im,os,"VirtualAlloc")
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_E,fail)
+a.mov_rr(B64,RBX,RAX)
+ccall(mut a,mut im,os,"TlsAlloc")
+// Only the 64 slots in the TEB are read directly.
+a.alu_ri(x64.ALU_CMP,B32,RAX,64)
+a.jcc(x64.CC_AE,fail)
+a.store(B32,x64.mem_data(runtime.D_TLS),RAX)
+}else{
+// The slots: aligned to their size, each with a guard below its stack.
+a.mov_ri(RSI,(runtime.MAX_THREADS+1)*runtime.SLOT)
+if os==OS_MACOS{
+a.mov_ri(RDI,0)
+a.mov_ri(RDX,3)
+a.mov_ri(RCX,0x1002)
+a.mov_ri(R8,-1)
+a.mov_ri(R9,0)
+ccall(mut a,mut im,os,"mmap")
+a.alu_ri(x64.ALU_CMP,B64,RAX,-1)
+a.jcc(x64.CC_E,fail)
+}else{
+// MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE
+linux_map(mut a,0x4022,fail)
+}
+a.alu_ri(x64.ALU_ADD,B64,RAX,runtime.SLOT-1)
+a.alu_ri(x64.ALU_AND,B64,RAX,-runtime.SLOT)
+a.mov_rr(B64,RBX,RAX)
+let top=a.new_label()
+let guarded=a.new_label()
+a.mov_ri(R12,0)
+a.bind(top)
+a.alu_ri(x64.ALU_CMP,B64,R12,runtime.MAX_THREADS)
+a.jcc(x64.CC_AE,guarded)
+a.mov_rr(B64,RDI,R12)
+a.shift_ri(x64.SH_SHL,B64,RDI,23)
+a.alu_rr(x64.ALU_ADD,B64,RDI,RBX)
+a.alu_ri(x64.ALU_ADD,B64,RDI,runtime.STACK_LOW-runtime.GUARD)
+a.mov_ri(RSI,runtime.GUARD)
+a.mov_ri(RDX,0)
+if os==OS_MACOS{
+ccall(mut a,mut im,os,"mprotect")
+}else{
+a.mov_ri(RAX,SYS_MPROTECT)
+a.syscall()
+}
+a.alu_ri(x64.ALU_ADD,B64,R12,1)
+a.jmp(top)
+a.bind(guarded)
+}
+a.store_release(x64.mem_data(runtime.D_REGION),RBX)
+a.bind(ready)
+leave(mut a,48)
+a.bind(spin)
+a.plain("pause")
+a.jmp(wait)
+}
+// start(rdi: closure) -> rax: the slot of the thread that runs it.
+a.align(16,0xCC)
+a.bind(th.start)
+{
+let claim=a.new_label()
+let full=a.new_label()
+enter(mut a,64)
+a.mov_rr(B64,R12,RDI)
+a.call(ensure)
+a.bind(claim)
+a.load(B64,RAX,x64.mem_data(runtime.D_SLOTS))
+a.mov_rr(B64,RCX,RAX)
+a.unary(x64.UN_NOT,B64,RCX)
+a.test_rr(B64,RCX,RCX)
+a.jcc(x64.CC_E,full)
+a.tzcnt(R13,RCX,R11)
+a.mov_rr(B64,RCX,R13)
+a.mov_ri(RDX,1)
+a.shift_cl(x64.SH_SHL,B64,RDX)
+a.alu_rr(x64.ALU_OR,B64,RDX,RAX)
+a.lock_cmpxchg(x64.mem_data(runtime.D_SLOTS),RDX)
+a.jcc(x64.CC_NE,claim)
+slot_block(mut a,os)
+a.store(B64,x64.mem_base(RBX,runtime.B_CLOSURE),R12)
+a.store_imm(B64,x64.mem_base(RBX,runtime.B_HANDLE),0)
+// Memo tables are switched off while threads run (their entries are several words).
+a.store_imm(B64,x64.mem_data(runtime.D_MEMO_OFF),1)
+a.store_imm(B64,x64.mem_data(runtime.D_THREADS),1)
+let child=a.new_label()
+let thread_main=a.new_label()
+if os==OS_WINDOWS{
+let entry=a.new_label()
+a.mov_ri(RCX,0)
+a.mov_ri(RDX,runtime.SLOT)
+a.lea(R8,x64.Mem.MLabel(entry))
+a.mov_rr(B64,R9,RBX)
+// STACK_SIZE_PARAM_IS_A_RESERVATION
+a.store_imm(B64,x64.mem_base(RSP,32),0x10000)
+a.store_imm(B64,x64.mem_base(RSP,40),0)
+ccall(mut a,mut im,os,"CreateThread")
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_E,fail)
+a.store(B64,x64.mem_base(RBX,runtime.B_HANDLE),RAX)
+a.mov_rr(B64,RAX,R13)
+leave(mut a,64)
+// The thread: rcx = its block. Its TLS value is the block; a stack overflow leaves room for the handler.
+a.align(16,0xCC)
+a.bind(entry)
+a.push(RBX)
+a.alu_ri(x64.ALU_SUB,B64,RSP,48)
+a.mov_rr(B64,RBX,RCX)
+a.load(B32,RCX,x64.mem_data(runtime.D_TLS))
+a.mov_rr(B64,RDX,RBX)
+ccall(mut a,mut im,os,"TlsSetValue")
+a.store_imm(B32,x64.mem_base(RSP,32),64<<10)
+a.lea(RCX,x64.mem_base(RSP,32))
+ccall(mut a,mut im,os,"SetThreadStackGuarantee")
+a.jmp(thread_main)
+}else if os==OS_MACOS{
+let entry=a.new_label()
+// pthread_attr_t (64 bytes) at rsp; the stack is the slot above its guard.
+a.mov_rr(B64,RDI,RSP)
+ccall(mut a,mut im,os,"pthread_attr_init")
+a.mov_rr(B64,RDI,RSP)
+a.lea(RSI,x64.mem_base(RBX,runtime.STACK_LOW))
+a.mov_ri(RDX,runtime.SLOT-runtime.STACK_LOW)
+ccall(mut a,mut im,os,"pthread_attr_setstack")
+a.lea(RDI,x64.mem_base(RBX,runtime.B_HANDLE))
+a.mov_rr(B64,RSI,RSP)
+a.lea(RDX,x64.Mem.MLabel(entry))
+a.mov_rr(B64,RCX,RBX)
+ccall(mut a,mut im,os,"pthread_create")
+a.test_rr(B32,RAX,RAX)
+a.jcc(x64.CC_NE,fail)
+a.mov_rr(B64,RDI,RSP)
+ccall(mut a,mut im,os,"pthread_attr_destroy")
+a.mov_rr(B64,RAX,R13)
+leave(mut a,64)
+// The thread, called from C with its block in x0.
+a.align(16,0xCC)
+a.bind(entry)
+a.c_entry()
+a.mov_rr(B64,RBX,RDI)
+a.jmp(thread_main)
+}else{
+let made=a.new_label()
+a.mov_ri(RDI,CLONE_FLAGS)
+a.lea(RSI,x64.mem_base(RBX,runtime.SLOT))
+a.lea(RDX,x64.mem_base(RBX,runtime.B_HANDLE))
+if a.arm{
+// clone(flags, stack, parent_tid, tls, child_tid): the result in x0 (rdi).
+a.mov_ri(RCX,0)
+a.mov_rr(B64,R8,RDX)
+a.mov_ri(RAX,220)
+let call=a.new_label()
+a.bind(call)
+a.svc()
+a.test_rr(B64,RDI,RDI)
+a.jcc(x64.CC_E,child)
+a.jcc(x64.CC_S,fail)
+}else{
+// clone(flags, stack, parent_tid, child_tid, tls)
+a.mov_rr(B64,R10,RDX)
+a.mov_ri(R8,0)
+a.mov_ri(RAX,SYS_CLONE)
+a.syscall()
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_E,child)
+a.jcc(x64.CC_S,fail)
+}
+a.bind(made)
+a.mov_rr(B64,RAX,R13)
+leave(mut a,64)
+// The new thread, on its slot's stack; rbx is its block.
+a.bind(child)
+if a.arm{
+a.c_entry()
+}
+a.jmp(thread_main)
+}
+a.bind(full)
+a.lea(RDI,x64.Mem.MLabel(too_many))
+a.call(rt.trap)
+// The thread's body: its signal stack (Linux, macOS), the closure, its result; then the closure is
+// released and the thread ends.
+a.align(16,0xCC)
+a.bind(thread_main)
+if os!=OS_WINDOWS{
+let have=a.new_label()
+a.alu_ri(x64.ALU_SUB,B64,RSP,32)
+a.load(B64,RAX,x64.mem_base(RBX,runtime.B_ALT))
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_NE,have)
+a.mov_ri(RSI,ALT_STACK)
+if os==OS_MACOS{
+a.mov_ri(RDI,0)
+a.mov_ri(RDX,3)
+a.mov_ri(RCX,0x1002)
+a.mov_ri(R8,-1)
+a.mov_ri(R9,0)
+ccall(mut a,mut im,os,"mmap")
+a.alu_ri(x64.ALU_CMP,B64,RAX,-1)
+a.jcc(x64.CC_E,fail)
+}else{
+linux_map(mut a,0x22,fail)
+}
+a.store(B64,x64.mem_base(RBX,runtime.B_ALT),RAX)
+a.bind(have)
+a.store(B64,x64.mem_base(RSP,0),RAX)
+if os==OS_MACOS{
+// stack_t { sp, size, flags }
+a.mov_ri(RAX,ALT_STACK)
+a.store(B64,x64.mem_base(RSP,8),RAX)
+a.store_imm(B64,x64.mem_base(RSP,16),0)
+a.mov_rr(B64,RDI,RSP)
+a.mov_ri(RSI,0)
+ccall(mut a,mut im,os,"sigaltstack")
+}else{
+// stack_t { sp, flags, size }
+a.store_imm(B64,x64.mem_base(RSP,8),0)
+a.mov_ri(RAX,ALT_STACK)
+a.store(B64,x64.mem_base(RSP,16),RAX)
+a.mov_rr(B64,RDI,RSP)
+a.mov_ri(RSI,0)
+a.mov_ri(RAX,SYS_SIGALTSTACK)
+a.syscall()
+}
+a.alu_ri(x64.ALU_ADD,B64,RSP,32)
+}
+// closure(Turn.Step)
+a.load(B64,RDI,x64.mem_base(RBX,runtime.B_CLOSURE))
+a.mov_ri(RSI,0)
+a.load(B64,R11,x64.mem_base(RDI,8))
+a.call_r(R11)
+a.store(B64,x64.mem_base(RBX,runtime.B_RESULT),RAX)
+a.movsd_store(x64.mem_base(RBX,runtime.B_RESULT_F),0)
+// Release the closure: the last reference runs its capture drop.
+let kept=a.new_label()
+let neg=a.new_label()
+let last=a.new_label()
+a.load(B64,RDI,x64.mem_base(RBX,runtime.B_CLOSURE))
+a.load(B64,RAX,x64.mem_base(RDI,0))
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_S,neg)
+a.alu_ri(x64.ALU_SUB,B64,RAX,1)
+a.store(B64,x64.mem_base(RDI,0),RAX)
+a.jcc(x64.CC_NE,kept)
+a.bind(last)
+a.load(B64,R11,x64.mem_base(RDI,16))
+a.call_r(R11)
+a.jmp(kept)
+a.bind(neg)
+a.alu_ri(x64.ALU_CMP,B64,RAX,runtime.IMMORTAL_MIN)
+a.jcc(x64.CC_GE,kept)
+a.mov_ri(RAX,-1)
+a.lock_xadd(x64.mem_base(RDI,0),RAX)
+a.mov_ri(R11,runtime.SHARED+1)
+a.alu_rr(x64.ALU_CMP,B64,RAX,R11)
+a.jcc(x64.CC_E,last)
+a.bind(kept)
+if os==OS_WINDOWS{
+a.mov_ri(RCX,0)
+ccall(mut a,mut im,os,"ExitThread")
+}else if os==OS_MACOS{
+a.mov_ri(RDI,0)
+ccall(mut a,mut im,os,"pthread_exit")
+}else{
+a.mov_ri(RDI,0)
+a.mov_ri(RAX,SYS_EXIT)
+a.syscall()
+}
+a.int3()
+}
+// join(rdi: slot) -> the result (rax, and xmm0 for a float): waits for the thread to end, takes over the
+// count of objects it left alive and frees its slot.
+a.align(16,0xCC)
+a.bind(th.join)
+{
+let gone=a.new_label()
+let free=a.new_label()
+enter(mut a,48)
+a.mov_rr(B64,R13,RDI)
+slot_block(mut a,os)
+if os==OS_WINDOWS{
+a.load(B64,RCX,x64.mem_base(RBX,runtime.B_HANDLE))
+a.mov_ri(RDX,0xFFFFFFFF)
+ccall(mut a,mut im,os,"WaitForSingleObject")
+a.load(B64,RCX,x64.mem_base(RBX,runtime.B_HANDLE))
+ccall(mut a,mut im,os,"CloseHandle")
+}else if os==OS_MACOS{
+a.load(B64,RDI,x64.mem_base(RBX,runtime.B_HANDLE))
+a.mov_ri(RSI,0)
+ccall(mut a,mut im,os,"pthread_join")
+}else{
+let wait=a.new_label()
+a.bind(wait)
+a.load(B32,RDX,x64.mem_base(RBX,runtime.B_HANDLE))
+a.test_rr(B64,RDX,RDX)
+a.jcc(x64.CC_E,gone)
+// futex(&tid, FUTEX_WAIT, tid, null)
+a.lea(RDI,x64.mem_base(RBX,runtime.B_HANDLE))
+a.mov_ri(RSI,0)
+a.mov_ri(R10,0)
+a.mov_ri(RAX,SYS_FUTEX)
+a.syscall()
+a.jmp(wait)
+}
+a.bind(gone)
+a.load(B64,RCX,x64.mem_base(RBX,runtime.B_LIVE))
+a.store_imm(B64,x64.mem_base(RBX,runtime.B_LIVE),0)
+runtime.thread_block(mut a,true,os==OS_WINDOWS)
+a.load(B64,R11,x64.mem_base(R8,runtime.B_LIVE))
+a.alu_rr(x64.ALU_ADD,B64,R11,RCX)
+a.store(B64,x64.mem_base(R8,runtime.B_LIVE),R11)
+a.load(B64,R14,x64.mem_base(RBX,runtime.B_RESULT))
+a.movsd_load(0,x64.mem_base(RBX,runtime.B_RESULT_F))
+a.bind(free)
+a.load(B64,RAX,x64.mem_data(runtime.D_SLOTS))
+a.mov_rr(B64,RCX,R13)
+a.mov_ri(RDX,1)
+a.shift_cl(x64.SH_SHL,B64,RDX)
+a.unary(x64.UN_NOT,B64,RDX)
+a.alu_rr(x64.ALU_AND,B64,RDX,RAX)
+a.lock_cmpxchg(x64.mem_data(runtime.D_SLOTS),RDX)
+a.jcc(x64.CC_NE,free)
+a.mov_rr(B64,RAX,R14)
+leave(mut a,48)
+}
+// count() -> rax: SIQ_THREADS when it is a number from 1, else the processors the program may run on; at most
+// `MAX_THREADS`. Where threads are not allowed (Linux programs that link C libraries), 1.
+a.align(16,0xCC)
+a.bind(th.count)
+{
+if not allow{
+a.mov_ri(RAX,1)
+a.ret()
+}else{
+let cores=a.new_label()
+let clamp=a.new_label()
+let parse=a.new_label()
+enter(mut a,144)
+if os==OS_WINDOWS{
+// GetEnvironmentVariableW(L"SIQ_THREADS", buffer at rsp+48, 40 units)
+let wide=a.new_label()
+let got=a.new_label()
+a.lea(RCX,x64.Mem.MLabel(wide))
+a.lea(RDX,x64.mem_base(RSP,48))
+a.mov_ri(R8,40)
+ccall(mut a,mut im,os,"GetEnvironmentVariableW")
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_E,cores)
+a.alu_ri(x64.ALU_CMP,B64,RAX,40)
+a.jcc(x64.CC_AE,cores)
+// The digits, one UTF-16 unit each, into bytes at rsp+48 followed by a NUL.
+a.mov_ri(RCX,0)
+let narrow=a.new_label()
+a.bind(narrow)
+a.alu_rr(x64.ALU_CMP,B64,RCX,RAX)
+a.jcc(x64.CC_AE,got)
+a.load(B16,RDX,x64.mem_indexed(RSP,RCX,2,48))
+a.store(B8,x64.mem_indexed(RSP,RCX,1,48),RDX)
+a.alu_ri(x64.ALU_ADD,B64,RCX,1)
+a.jmp(narrow)
+a.bind(got)
+a.store_imm(B8,x64.mem_indexed(RSP,RCX,1,48),0)
+a.lea(R14,x64.mem_base(RSP,48))
+a.jmp(parse)
+// The name in UTF-16, after the code of this routine.
+let after=a.new_label()
+a.jmp(after)
+a.bind(wide)
+var units:List[Int]=[]
+for c in var_name().chars(){
+if c!='='{
+units.push(c.code())
+units.push(0)
+}
+}
+units.push(0)
+units.push(0)
+a.data(units)
+a.align(16,0xCC)
+a.bind(after)
+}else{
+// envp follows argv's terminating null on the initial stack.
+let top=a.new_label()
+let next=a.new_label()
+let cmp=a.new_label()
+a.load(B64,R13,x64.mem_data(runtime.D_START))
+a.load(B64,RAX,x64.mem_base(R13,0))
+a.lea(R13,x64.mem_indexed(R13,RAX,8,16))
+a.lea(R12,x64.Mem.MLabel(name))
+a.bind(top)
+a.load(B64,R14,x64.mem_base(R13,0))
+a.test_rr(B64,R14,R14)
+a.jcc(x64.CC_E,cores)
+a.mov_ri(RCX,0)
+a.bind(cmp)
+a.alu_ri(x64.ALU_CMP,B64,RCX,var_name().byte_len())
+let matched=a.new_label()
+a.jcc(x64.CC_AE,matched)
+a.load(B8,RAX,x64.mem_indexed(R14,RCX,1,0))
+a.load(B8,RDX,x64.mem_indexed(R12,RCX,1,16))
+a.alu_rr(x64.ALU_CMP,B64,RAX,RDX)
+a.jcc(x64.CC_NE,next)
+a.alu_ri(x64.ALU_ADD,B64,RCX,1)
+a.jmp(cmp)
+a.bind(next)
+a.alu_ri(x64.ALU_ADD,B64,R13,8)
+a.jmp(top)
+a.bind(matched)
+a.alu_rr(x64.ALU_ADD,B64,R14,RCX)
+}
+// parse: decimal digits at r14 up to a NUL; anything else, or 0, falls back to the processors.
+a.bind(parse)
+let digit=a.new_label()
+let parsed=a.new_label()
+a.mov_ri(RAX,0)
+a.mov_ri(RCX,0)
+a.bind(digit)
+a.load(B8,RDX,x64.mem_indexed(R14,RCX,1,0))
+a.test_rr(B64,RDX,RDX)
+a.jcc(x64.CC_E,parsed)
+a.alu_ri(x64.ALU_SUB,B64,RDX,48)
+a.alu_ri(x64.ALU_CMP,B64,RDX,9)
+a.jcc(x64.CC_A,cores)
+a.alu_ri(x64.ALU_CMP,B64,RAX,100000)
+a.jcc(x64.CC_A,cores)
+a.imul_rri(B64,RAX,RAX,10)
+a.alu_rr(x64.ALU_ADD,B64,RAX,RDX)
+a.alu_ri(x64.ALU_ADD,B64,RCX,1)
+a.jmp(digit)
+a.bind(parsed)
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_NE,clamp)
+// The processors.
+a.bind(cores)
+if os==OS_WINDOWS{
+// ALL_PROCESSOR_GROUPS
+a.mov_ri(RCX,0xFFFF)
+ccall(mut a,mut im,os,"GetActiveProcessorCount")
+a.mov_rr(B32,RAX,RAX)
+}else if os==OS_MACOS{
+// _SC_NPROCESSORS_ONLN
+a.mov_ri(RDI,58)
+ccall(mut a,mut im,os,"sysconf")
+}else{
+// sched_getaffinity(0, 128, mask at rsp): the bits set in the mask.
+let byte=a.new_label()
+let bit=a.new_label()
+let counted=a.new_label()
+let next_byte=a.new_label()
+a.mov_ri(RDI,0)
+a.mov_ri(RSI,128)
+a.mov_rr(B64,RDX,RSP)
+a.mov_ri(RAX,SYS_SCHED_GETAFFINITY)
+a.syscall()
+a.mov_rr(B64,R12,RAX)
+a.mov_ri(RAX,0)
+a.test_rr(B64,R12,R12)
+a.jcc(x64.CC_LE,counted)
+a.mov_ri(RCX,0)
+a.bind(byte)
+a.alu_rr(x64.ALU_CMP,B64,RCX,R12)
+a.jcc(x64.CC_AE,counted)
+a.load(B8,RDX,x64.mem_indexed(RSP,RCX,1,0))
+a.bind(bit)
+a.test_rr(B64,RDX,RDX)
+a.jcc(x64.CC_E,next_byte)
+a.mov_rr(B64,R11,RDX)
+a.alu_ri(x64.ALU_AND,B64,R11,1)
+a.alu_rr(x64.ALU_ADD,B64,RAX,R11)
+a.shift_ri(x64.SH_SHR,B64,RDX,1)
+a.jmp(bit)
+a.bind(next_byte)
+a.alu_ri(x64.ALU_ADD,B64,RCX,1)
+a.jmp(byte)
+a.bind(counted)
+}
+a.bind(clamp)
+let low=a.new_label()
+let high=a.new_label()
+let out=a.new_label()
+a.alu_ri(x64.ALU_CMP,B64,RAX,1)
+a.jcc(x64.CC_L,low)
+a.alu_ri(x64.ALU_CMP,B64,RAX,runtime.MAX_THREADS)
+a.jcc(x64.CC_G,high)
+a.jmp(out)
+a.bind(low)
+a.mov_ri(RAX,1)
+a.jmp(out)
+a.bind(high)
+a.mov_ri(RAX,runtime.MAX_THREADS)
+a.bind(out)
+leave(mut a,144)
+}
+}
+// idle(): give the processor to another thread.
+a.align(16,0xCC)
+a.bind(th.idle)
+if os==OS_WINDOWS{
+a.alu_ri(x64.ALU_SUB,B64,RSP,40)
+ccall(mut a,mut im,os,"SwitchToThread")
+a.alu_ri(x64.ALU_ADD,B64,RSP,40)
+a.ret()
+}else if os==OS_MACOS{
+a.push(RBP)
+a.mov_rr(B64,RBP,RSP)
+a.alu_ri(x64.ALU_AND,B64,RSP,-16)
+ccall(mut a,mut im,os,"sched_yield")
+a.mov_rr(B64,RSP,RBP)
+a.pop(RBP)
+a.ret()
+}else{
+a.mov_ri(RAX,SYS_SCHED_YIELD)
+a.syscall()
+a.ret()
+}
+// worker() -> rax: 0 on the main thread, else the thread's slot + 1.
+a.align(16,0xCC)
+a.bind(th.worker)
+{
+let is_main=a.new_label()
+runtime.thread_block(mut a,true,os==OS_WINDOWS)
+a.lea(RAX,x64.mem_data(0))
+a.alu_rr(x64.ALU_CMP,B64,R8,RAX)
+a.jcc(x64.CC_E,is_main)
+a.mov_rr(B64,RAX,R8)
+a.alu_rm(x64.ALU_SUB,B64,RAX,x64.mem_data(runtime.D_REGION))
+a.shift_ri(x64.SH_SHR,B64,RAX,if os==OS_WINDOWS{8}else{23})
+a.alu_ri(x64.ALU_ADD,B64,RAX,1)
+a.ret()
+a.bind(is_main)
+a.mov_ri(RAX,0)
+a.ret()
+}
+// acquire(rdi: word) -> rax: swap 1 in until the old value is not 1; after 64 looks at a held word the
+// thread gives the processor away.
+a.align(16,0xCC)
+a.bind(th.acquire)
+{
+let attempt=a.new_label()
+let spin=a.new_label()
+let give=a.new_label()
+let got=a.new_label()
+a.push(RBX)
+a.push(R12)
+a.push(R13)
+a.mov_rr(B64,RBX,RDI)
+a.mov_ri(R12,0)
+a.bind(attempt)
+a.mov_ri(RAX,1)
+a.xchg(x64.mem_base(RBX,0),RAX)
+a.alu_ri(x64.ALU_CMP,B64,RAX,1)
+a.jcc(x64.CC_NE,got)
+a.bind(spin)
+a.plain("pause")
+a.alu_ri(x64.ALU_ADD,B64,R12,1)
+a.alu_ri(x64.ALU_CMP,B64,R12,64)
+a.jcc(x64.CC_AE,give)
+a.load(B64,RAX,x64.mem_base(RBX,0))
+a.alu_ri(x64.ALU_CMP,B64,RAX,1)
+a.jcc(x64.CC_E,spin)
+a.jmp(attempt)
+a.bind(give)
+a.call(th.idle)
+a.mov_ri(R12,0)
+a.jmp(attempt)
+a.bind(got)
+a.pop(R13)
+a.pop(R12)
+a.pop(RBX)
+a.ret()
+}
+a.bind(fail)
+a.lea(RDI,x64.Mem.MLabel(no_thread))
+a.call(rt.trap)
+}

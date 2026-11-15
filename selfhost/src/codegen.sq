@@ -16,6 +16,7 @@ use pkg.opt
 use pkg.runtime
 use pkg.sys
 use pkg.netsys
+use pkg.threads
 use pkg.x64
 use pkg.a64
 use pkg.dwarf
@@ -32,6 +33,8 @@ const R8=8
 const R9=9
 const R10=10
 const R11=11
+const R12=12
+const R13=13
 const B8=x64.Size.B8
 const B16=x64.Size.B16
 const B32=x64.Size.B32
@@ -98,6 +101,9 @@ enum Cold{
 // A trap with a message and source position (one per message and line).
 CoTrap(Str,Int)
 CoCall(Int,List[Int],List[RtArg],Int,Int)
+// One more reference to an object with a negative count (the register holding it, the jump back): an
+// atomic increment when the object is shared between threads, nothing when it is immortal.
+CoDup(Int,Int)
 }
 // A source operand of a two-address instruction.
 enum Opd{
@@ -380,7 +386,7 @@ if name=="task.sys_fail"{
 return str0
 }
 if name.starts_with("task.sys_"){
-return["task.sys_global","task.sys_set_global","task.sys_box","task.sys_unbox","task.sys_try_step","task.sys_rethrow","task.sys_poll"].contains(name)
+return["task.sys_global","task.sys_set_global","task.sys_box","task.sys_unbox","task.sys_try_step","task.sys_rethrow","task.sys_poll","task.sys_send_box","task.sys_thread","task.sys_thread_join","task.sys_threads","task.sys_worker","task.sys_idle","task.sys_take_word","task.sys_put_word"].contains(name)
 }
 if name=="eq"{
 var lists_ok=false
@@ -1967,6 +1973,14 @@ funcs:List[sir.Func]
 // drop, number of captures), the functions still to emit, static payload-less variants (tag, label).
 drops:List[(types.Ty,Int)]
 pending_drops:List[types.Ty]
+// The share functions of types (`share_label`) and those still to emit; whether the program starts threads
+// (closures then get the code that shares their captures).
+shares:List[(types.Ty,Int)]
+pending_shares:List[types.Ty]
+threads:Bool
+// The thread routines (`threads.sq`), and whether the program calls them.
+th:threads.Threads
+uses_threads:Bool
 thunks:List[(Int,Int,Int,Int)]
 pending_thunks:List[Int]
 unit_variants:List[(Int,Int)]
@@ -2699,6 +2713,12 @@ self.store(result,RAX)
 }
 self.a.jmp(back)
 }
+CoDup(r,back)=>{
+self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(r,0),runtime.IMMORTAL_MIN)
+self.a.jcc(x64.CC_GE,back)
+self.a.lock_add(x64.mem_base(r,0),1)
+self.a.jmp(back)
+}
 }
 }
 }
@@ -2962,6 +2982,7 @@ l=k.0
 }
 }
 CoCall(_,_,_,_,_)=>{}
+CoDup(_,_)=>{}
 }
 }
 if l<0{
@@ -4140,6 +4161,133 @@ self.drops.push((t,l))
 self.pending_drops.push(t)
 l
 }
+fn share_label(mut self,t:types.Ty)->Int{
+for e in self.shares{
+if e.0==t{
+return e.1
+}
+}
+let l=self.a.new_label()
+self.shares.push((t,l))
+self.pending_shares.push(t)
+l
+}
+// `share_T(rdi: object, rsi: force)`: prepare a value to cross threads (`docs/design.md` §4). An object with a
+// count of 1 has one owner, which gives it away: it stays plain, but what it holds may have other owners. An
+// object with other owners (or any object when `force` is set, below one that is shared) becomes shared: its
+// count `n` turns into `SHARED + n`, and everything below it too. Immortal and shared objects end the walk.
+fn emit_share(mut self,t:types.Ty){
+let label=self.share_label(t)
+self.a.align(16,204)
+self.a.bind(label)
+let ret=self.a.new_label()
+let mark=self.a.new_label()
+let children=self.a.new_label()
+self.a.load(B64,RAX,x64.mem_base(RDI,0))
+self.a.test_rr(B64,RAX,RAX)
+self.a.jcc(x64.CC_S,ret)
+self.a.test_rr(B64,RSI,RSI)
+self.a.jcc(x64.CC_NE,mark)
+self.a.alu_ri(x64.ALU_CMP,B64,RAX,1)
+self.a.jcc(x64.CC_E,children)
+self.a.bind(mark)
+self.a.mov_ri(R11,runtime.SHARED)
+self.a.alu_rr(x64.ALU_ADD,B64,RAX,R11)
+self.a.store(B64,x64.mem_base(RDI,0),RAX)
+self.a.mov_ri(RSI,1)
+self.a.bind(children)
+match t{
+TFn(_,_,_)=>{
+// A closure knows its captures: the code before its capture drop shares them.
+self.a.load(B64,R11,x64.mem_base(RDI,16))
+self.a.alu_ri(x64.ALU_SUB,B64,R11,16)
+self.a.jmp_r(R11)
+}
+_=>{
+self.a.push(RBX)
+self.a.push(R12)
+self.a.push(R13)
+self.a.mov_rr(B64,RBX,RDI)
+self.a.mov_rr(B64,R12,RSI)
+self.share_children(t)
+self.a.pop(R13)
+self.a.pop(R12)
+self.a.pop(RBX)
+}
+}
+self.a.bind(ret)
+self.a.ret()
+}
+// Share the child at `off` of the object in rbx (force in r12).
+fn share_at(mut self,off:Int,ft:types.Ty){
+if self.is_heap(ft){
+let l=self.share_label(ft)
+self.a.load(B64,RDI,x64.mem_base(RBX,off))
+self.a.mov_rr(B64,RSI,R12)
+self.a.call(l)
+}
+}
+fn share_children(mut self,t:types.Ty){
+match t{
+TBuiltin(b,args)=>{
+if b==types.BuiltinTy.List{
+let et=args[0]
+if self.is_heap(et){
+let l=self.share_label(et)
+self.a.mov_ri(R13,0)
+let top=self.a.new_label()
+let done=self.a.new_label()
+self.a.bind(top)
+self.a.alu_rm(x64.ALU_CMP,B64,R13,x64.mem_base(RBX,8))
+self.a.jcc(x64.CC_AE,done)
+self.a.load(B64,RDI,x64.mem_indexed(RBX,R13,8,24))
+self.a.mov_rr(B64,RSI,R12)
+self.a.call(l)
+self.a.alu_ri(x64.ALU_ADD,B64,R13,1)
+self.a.jmp(top)
+self.a.bind(done)
+}
+}
+}
+TAdt(id,_)=>{
+match self.cx.adts[id].kind{
+EnumKind(_)=>{
+let variants=variant_types(self.cx,t)
+let out=self.a.new_label()
+for vi in 0..variants.len(){
+let fields=variants[vi]
+if not fields.any(|f|self.is_heap(f)){
+continue
+}
+let next=self.a.new_label()
+self.a.load(B64,RAX,x64.mem_base(RBX,8))
+self.a.alu_ri(x64.ALU_CMP,B64,RAX,vi)
+self.a.jcc(x64.CC_NE,next)
+for k in 0..fields.len(){
+self.share_at(16+8*k,fields[k])
+}
+self.a.jmp(out)
+self.a.bind(next)
+}
+self.a.bind(out)
+}
+StructKind(_)=>{
+let fts=field_types(self.cx,t)
+for k in 0..fts.len(){
+self.share_at(8+8*k,fts[k])
+}
+}
+}
+}
+TTuple(_)=>{
+let fts=field_types(self.cx,t)
+for k in 0..fts.len(){
+self.share_at(8+8*k,fts[k])
+}
+}
+_=>{}
+}
+}
 // The trampoline and the capture drop of a closure function.
 fn thunk(mut self,f:Int,captures:Int)->(Int,Int){
 for e in self.thunks{
@@ -4166,6 +4314,13 @@ l
 // Emit everything requested while compiling the functions (and what that requires).
 fn heap_emit(mut self)->Opt[Str]{
 loop{
+match self.pending_shares.pop(){
+some(t)=>{
+self.emit_share(t)
+continue
+}
+none=>{}
+}
 match self.pending_drops.pop(){
 some(t)=>self.emit_drop(t)
 none=>{
@@ -4209,12 +4364,15 @@ let label=self.drop_label(t)
 self.a.align(16,204)
 self.a.bind(label)
 let ret=self.a.new_label()
+let neg=self.a.new_label()
+let last=self.a.new_label()
 self.a.load(B64,RAX,x64.mem_base(RDI,0))
 self.a.test_rr(B64,RAX,RAX)
-self.a.jcc(x64.CC_S,ret)
+self.a.jcc(x64.CC_S,neg)
 self.a.alu_ri(x64.ALU_SUB,B64,RAX,1)
 self.a.store(B64,x64.mem_base(RDI,0),RAX)
 self.a.jcc(x64.CC_NE,ret)
+self.a.bind(last)
 match t{
 TFn(_,_,_)=>{
 // A closure knows how to release its own captures (and frees itself).
@@ -4231,6 +4389,16 @@ self.a.pop(RBX)
 }
 }
 self.a.bind(ret)
+self.a.ret()
+// A negative count: immortal, or shared between threads (an atomic decrement, the last one frees).
+self.a.bind(neg)
+self.a.alu_ri(x64.ALU_CMP,B64,RAX,runtime.IMMORTAL_MIN)
+self.a.jcc(x64.CC_GE,ret)
+self.a.mov_ri(RAX,-1)
+self.a.lock_xadd(x64.mem_base(RDI,0),RAX)
+self.a.mov_ri(R11,runtime.SHARED+1)
+self.a.alu_rr(x64.ALU_CMP,B64,RAX,R11)
+self.a.jcc(x64.CC_E,last)
 self.a.ret()
 }
 fn release_children(mut self,t:types.Ty){
@@ -4339,6 +4507,18 @@ LocStack(_)=>{}
 }
 }
 self.a.jmp_fn(self.labels[fid])
+// In a program with threads, the 16 bytes before the capture drop jump to the code that shares the captures
+// (`emit_share`): rdi the closure, rsi whether to force.
+let capshare=self.a.new_label()
+if self.threads{
+self.a.align(16,204)
+let stub=self.a.pos()
+self.a.jmp(capshare)
+self.a.align(16,204)
+if self.a.pos()!=stub+16{
+return some("{f.name}: the capture share stub is not 16 bytes")
+}
+}
 // Capture drop: entered with the closure's count already at zero.
 self.a.align(16,204)
 self.a.bind(capdrop)
@@ -4356,6 +4536,22 @@ self.a.mov_rr(B64,RDI,RBX)
 self.a.call(self.rt.free)
 self.a.pop(RBX)
 self.a.ret()
+if self.threads{
+self.a.align(16,204)
+self.a.bind(capshare)
+self.a.push(RBX)
+self.a.push(R12)
+self.a.push(R13)
+self.a.mov_rr(B64,RBX,RDI)
+self.a.mov_rr(B64,R12,RSI)
+for k in 0..n{
+self.share_at(24+8*k,f.params[k])
+}
+self.a.pop(R13)
+self.a.pop(R12)
+self.a.pop(RBX)
+self.a.ret()
+}
 none
 }
 // rax = a new object of `size` bytes with a count of 1.
@@ -4374,7 +4570,7 @@ fn load_field(mut self,v:Int,obj:Int,off:Int){
 self.load(RCX,obj)
 self.a.load(B64,RAX,x64.mem_base(RCX,off))
 if self.is_heap(self.f.ty(v))and not(v<self.f.borrowed_loads.len()and self.f.borrowed_loads[v]){
-runtime.emit_dup(mut self.a,RAX)
+self.dup_inline(RAX)
 }
 self.store(v,RAX)
 }
@@ -4420,12 +4616,21 @@ for k in 0..xs.len(){
 self.store_field(16+8*k,xs[k])
 }
 self.a.jmp(done)
-// Shared (or static): one reference less, and a new frame.
+// Not unique (or static): one reference less, and a new frame. A frame shared between threads may lose
+// its last reference here, which its drop function handles.
 self.a.bind(fresh)
 let immortal=self.a.new_label()
+let neg=self.a.new_label()
 self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(RCX,0),0)
-self.a.jcc(x64.CC_L,immortal)
+self.a.jcc(x64.CC_L,neg)
 self.a.alu_mi(x64.ALU_SUB,B64,x64.mem_base(RCX,0),1)
+self.a.jmp(immortal)
+self.a.bind(neg)
+self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(RCX,0),runtime.IMMORTAL_MIN)
+self.a.jcc(x64.CC_GE,immortal)
+let l=self.drop_label(t)
+self.a.mov_rr(B64,RDI,RCX)
+self.a.call(l)
 self.a.bind(immortal)
 self.variant(t,adt,tag,xs)
 self.a.bind(done)
@@ -4503,7 +4708,7 @@ let unique=self.a.new_label()
 self.a.load(B64,RDX,x64.mem_base(RCX,0))
 self.a.alu_ri(x64.ALU_CMP,B64,RDX,1)
 self.a.jcc(x64.CC_E,unique)
-runtime.emit_dup(mut self.a,RAX)
+self.dup_inline(RAX)
 self.a.bind(unique)
 }
 self.store(v,RAX)
@@ -4548,14 +4753,29 @@ self.load(RCX,x)
 self.a.load(B64,RDX,x64.mem_base(RCX,o))
 self.a.store(B64,x64.mem_base(RAX,o),RDX)
 if self.is_heap(fields[k]){
-runtime.emit_dup(mut self.a,RDX)
+self.dup_inline(RDX)
 }
 }
-// The original keeps its other owners: one reference less (cannot reach zero).
+// The original keeps its other owners: one reference less (cannot reach zero, unless the object is shared
+// between threads, whose drop function handles the last reference).
 self.load(RCX,x)
+let neg=self.a.new_label()
 self.a.load(B64,RDX,x64.mem_base(RCX,0))
+self.a.test_rr(B64,RDX,RDX)
+self.a.jcc(x64.CC_S,neg)
 self.a.alu_ri(x64.ALU_SUB,B64,RDX,1)
 self.a.store(B64,x64.mem_base(RCX,0),RDX)
+self.a.jmp(done)
+self.a.bind(neg)
+self.a.alu_ri(x64.ALU_CMP,B64,RDX,runtime.IMMORTAL_MIN)
+self.a.jcc(x64.CC_GE,done)
+let l=self.drop_label(self.f.ty(x))
+self.a.push(RAX)
+self.a.push(RAX)
+self.a.mov_rr(B64,RDI,RCX)
+self.a.call(l)
+self.a.pop(RAX)
+self.a.pop(RAX)
 self.a.bind(done)
 self.store(v,RAX)
 }
@@ -4724,11 +4944,13 @@ _=>0
 }
 // One more reference to the object `r` points to (immortal objects keep their negative count).
 fn dup_inline(mut self,r:Int){
-let skip=self.a.new_label()
+let shared=self.a.new_label()
+let back=self.a.new_label()
+self.cold.push((shared,Cold.CoDup(r,back)))
 self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(r,0),0)
-self.a.jcc(x64.CC_L,skip)
+self.a.jcc(x64.CC_L,shared)
 self.a.alu_mi(x64.ALU_ADD,B64,x64.mem_base(r,0),1)
-self.a.bind(skip)
+self.a.bind(back)
 }
 // A library operation of the native backend.
 // Inline `asm`, as `inline_asm` of `codegen.rs`: the operands in r8, r9, r10, r11, rsi, rdi (in order), the
@@ -5604,6 +5826,16 @@ self.store(v,RAX)
 let parts=name.split(".")
 let off=self.memo_table(name,parts[parts.len()-1].int())
 self.a.lea(RAX,x64.mem_data(off))
+if self.threads{
+// Once threads run, a table whose flag says the cache is off (`runtime.D_MEMO_OFF`): an entry is several
+// words, which threads could write over each other.
+let plain=self.a.new_label()
+self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_data(runtime.D_THREADS),0)
+self.a.jcc(x64.CC_E,plain)
+self.a.lea(RAX,x64.mem_data(runtime.D_MEMO_OFF))
+self.a.alu_ri(x64.ALU_SUB,B64,RAX,parts[parts.len()-1].int()-8)
+self.a.bind(plain)
+}
 self.store(v,RAX)
 }else if name=="net.sys_file"or name=="net.sys_wall"{
 self.uses_sys=true
@@ -5896,7 +6128,118 @@ off
 // What the scheduler of `std.task` (Siqod code) needs from the machine: its word, values moved into words and
 // back, a step of a task (a call: natively a failing task ends the program).
 fn task_builtin(mut self,v:Int,name:Str,args:List[Int]){
-if name=="task.sys_global"{
+let free=self.target==TARGET_FREESTANDING
+if name=="task.sys_thread"{
+// Natively a thread of its own; without an operating system the closure runs at once and the handle
+// holds its result.
+let ft=self.f.ty(args[0])
+// The closure is the call's (the operand may live in a register a call takes): kept on the stack.
+self.load(RDI,args[0])
+self.a.push(RDI)
+self.a.push(RDI)
+if free{
+self.a.mov_ri(RSI,0)
+self.a.load(B64,SCRATCH,x64.mem_base(RDI,8))
+self.a.call_r(SCRATCH)
+let float=match ft{
+TFn(_,r,_)=>is_float_ty(r)
+_=>false
+}
+if float{
+self.a.movq_rx(RAX,0)
+}
+self.a.pop(RDI)
+self.a.store(B64,x64.mem_base(RSP,0),RAX)
+let l=self.drop_label(ft)
+self.a.call(l)
+self.a.pop(RAX)
+self.store(v,RAX)
+return
+}
+self.uses_threads=true
+// What the closure holds crosses to the thread.
+self.a.mov_ri(RSI,0)
+let l=self.share_label(ft)
+self.a.call(l)
+self.a.pop(RDI)
+self.a.pop(RDI)
+self.a.call(self.th.start)
+self.store(v,RAX)
+}else if name=="task.sys_thread_join"{
+if free{
+self.load(RAX,args[0])
+if self.is_float(v){
+self.a.movq_xr(0,RAX)
+self.fstore(v,0)
+}else{
+self.store(v,RAX)
+}
+return
+}
+self.uses_threads=true
+self.load(RDI,args[0])
+self.a.call(self.th.join)
+if self.is_float(v){
+self.fstore(v,0)
+}else{
+self.store(v,RAX)
+}
+}else if name=="task.sys_threads"or name=="task.sys_worker"{
+if free or not self.threads{
+self.a.mov_ri(RAX,if name=="task.sys_threads"{1}else{0})
+}else{
+self.uses_threads=true
+self.a.call(if name=="task.sys_threads"{self.th.count}else{self.th.worker})
+}
+self.store(v,RAX)
+}else if name=="task.sys_idle"{
+if not free and self.threads{
+self.uses_threads=true
+self.a.call(self.th.idle)
+}
+}else if name=="task.sys_take_word"{
+// The scheduler's word, taken: with threads a lock (1 while a thread holds it), otherwise read and cleared.
+self.uses_tasks=true
+if not free and self.threads{
+self.uses_threads=true
+self.a.lea(RDI,x64.mem_data(task_word()))
+self.a.call(self.th.acquire)
+}else{
+self.a.load(B64,RAX,x64.mem_data(task_word()))
+self.a.store_imm(B64,x64.mem_data(task_word()),0)
+}
+self.store(v,RAX)
+}else if name=="task.sys_put_word"{
+self.uses_tasks=true
+self.load(RAX,args[0])
+if self.threads{
+self.a.store_release(x64.mem_data(task_word()),RAX)
+}else{
+self.a.store(B64,x64.mem_data(task_word()),RAX)
+}
+}else if name=="task.sys_send_box"{
+// A value another task may take, on another thread: what it holds is shared first.
+let t=self.f.ty(args[0])
+if self.threads and self.is_heap(t){
+self.load(RDI,args[0])
+self.a.push(RDI)
+self.a.push(RDI)
+self.a.mov_ri(RSI,0)
+let l=self.share_label(t)
+self.a.call(l)
+self.a.pop(RAX)
+self.a.pop(RAX)
+self.store(v,RAX)
+return
+}
+if self.is_float(args[0]){
+self.fload(0,args[0])
+self.a.movq_rx(RAX,0)
+}else{
+self.load(RAX,args[0])
+}
+self.store(v,RAX)
+}else if name=="task.sys_global"{
 self.uses_tasks=true
 self.a.load(B64,RAX,x64.mem_data(task_word()))
 self.store(v,RAX)
@@ -6272,7 +6615,8 @@ a.shim=a.new_label()
 let hl=runtime.new_helpers(mut a)
 let sy=sys.new_sys(mut a)
 let nt=netsys.new_net(mut a)
-var g=Gen{cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],saved_f:[],fsave:0,blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,has_imm:[],imm:[],elided:[],cold:[],use_rt:rt,rt:runtime.Runtime{print:0,eprint:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0},h:hl,funcs:funcs,drops:[],pending_drops:[],thunks:[],pending_thunks:[],unit_variants:[],sy:sy,uses_sys:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],files:[],index:0,at:0,no_overflow:[],consts:[],ends:Map.new(),unique:[],lane_base:0,leaf:none}
+let th=threads.new_threads(mut a)
+var g=Gen{cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],saved_f:[],fsave:0,blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,has_imm:[],imm:[],elided:[],cold:[],use_rt:rt,rt:runtime.Runtime{print:0,eprint:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0},h:hl,funcs:funcs,drops:[],pending_drops:[],shares:[],pending_shares:[],threads:false,th:th,uses_threads:false,thunks:[],pending_thunks:[],unit_variants:[],sy:sy,uses_sys:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],files:[],index:0,at:0,no_overflow:[],consts:[],ends:Map.new(),unique:[],lane_base:0,leaf:none}
 return g
 }
 pub const TARGET_LINUX=0
@@ -6450,6 +6794,23 @@ for _k in 0..funcs.len(){
 let l=g.a.new_label()
 g.labels.push(l)
 }
+// A program that starts threads (`task.sys_thread`) gets the code that shares values crossing them.
+if target!=TARGET_FREESTANDING{
+for k in needed{
+for blk in funcs[k].blocks{
+for x in blk.insts{
+match funcs[k].values[x].def{
+DInst(IBuiltin(n,_))=>{
+if n=="task.sys_thread"or n=="task.sys_threads"{
+g.threads=true
+}
+}
+_=>{}
+}
+}
+}
+}
+}
 g.rt=runtime.new_runtime(mut g.a)
 g.a.bind(g.rt.code)
 g.files=files
@@ -6500,7 +6861,18 @@ netsys.emit_linux(mut g.a,g.rt,g.sy,g.nt,mut g.st)
 }else if g.uses_poll{
 netsys.emit_no_poll(mut g.a,g.rt,g.nt)
 }
-let opts=runtime.RuntimeOptions{check_leaks:check_leaks}
+if g.uses_threads{
+// Linux programs that call C, and Android ones (bionic), run on one thread: the C library owns the thread
+// pointer and would not know the threads made here.
+let os=if windows{threads.OS_WINDOWS}else if target==TARGET_MACOS{threads.OS_MACOS}else{threads.OS_LINUX}
+let android=target==TARGET_ANDROID_X64 or target==TARGET_ANDROID_ARM64
+let allow=windows or target==TARGET_MACOS or g.imports.is_empty()and not android
+var im=netsys.Imports{names:g.imports,libs:g.libs}
+threads.emit(mut g.a,g.rt,g.th,os,allow,mut g.st,mut im)
+g.imports=im.names
+g.libs=im.libs
+}
+let opts=runtime.RuntimeOptions{check_leaks:check_leaks,threads:g.threads}
 let base_data=if g.memo_bytes>0{memo_base()+g.memo_bytes}else if g.uses_tasks{task_word()+8}else{runtime.DATA_SIZE}
 let layout=freestanding_layout(base_data)
 let entry=if target==TARGET_FREESTANDING{

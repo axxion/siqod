@@ -341,6 +341,44 @@ fn sqlite_example() {
     assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), "true true\n2:Grace 3:Linus\nfalse\n");
 }
 
+/// Threads that take and release references to the same values at once, allocate and free their own and
+/// free what others allocated: every run gives the interpreter's output and no object is lost or freed twice
+/// (`--check-leaks`). A race on a count shows up as a leak, a crash or a wrong sum within a few runs.
+#[test]
+fn threads_share_values_with_atomic_counts() {
+    let src = "use std.io\nuse std.task\n\nfn churn(words: List[Str], k: Int, f: |Int| -> Int) -> Int {\n    var keep: List[Str] = []\n    var total = 0\n    for i in 0..20000 {\n        let w = words[(i * 7 + k) % words.len()]\n        keep.push(w)\n        if keep.len() > 40 {\n            keep = []\n        }\n        total += \"{w}{i % 10}\".len() + f(i)\n    }\n    total + keep.len()\n}\n\npub fn main() !io {\n    var words: List[Str] = []\n    for i in 0..64 {\n        words.push(\"word{i}\".repeat(1 + i % 3))\n    }\n    let pairs = [(1, \"a\"), (2, \"bb\")]\n    let base = 2\n    let f = |x: Int| x % 3 + base\n    var made: List[Int] = []\n    for k in 0..12 {\n        made.push(task.sys_thread(own |_t| churn(words, k, f) + pairs[k % 2].1.len()))\n    }\n    var sum = 0\n    for h in made {\n        let r: Int = task.sys_thread_join(h)\n        sum += r\n    }\n    // A list built by one thread is released by another.\n    let built = task.sys_thread(own |_t| words.map(|w| \"{w}!\"))\n    let back: List[Str] = task.sys_thread_join(built)\n    let freed = task.sys_thread(own |_t| back.len())\n    let n: Int = task.sys_thread_join(freed)\n    io.print(\"{sum} {n} {words[5]}\")\n}\n";
+    let want = common::interp(src).unwrap_or_else(|e| panic!("the interpreter trapped: {e}"));
+    let path = exe("threads_share", src);
+    for round in 0..20 {
+        let out = common::run_exe(&path, &[]);
+        assert_eq!((out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned()), (Some(0), String::new()), "run {round}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), want, "run {round}");
+    }
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+/// `SIQ_THREADS` sets how many threads tasks run on; without it, one per processor. A trap on a thread ends the
+/// program like one on the main thread.
+#[test]
+fn thread_count_and_traps_on_threads() {
+    let path = exe("threads_count", "use std.io\nuse std.task\npub fn main() !io {\n    io.print(\"{task.sys_threads()}\")\n}\n");
+    let count = |v: Option<&str>| {
+        let mut c = Command::new(&path);
+        match v {
+            Some(v) => c.env("SIQ_THREADS", v),
+            None => c.env_remove("SIQ_THREADS"),
+        };
+        String::from_utf8_lossy(&c.output().unwrap().stdout).trim().parse::<i64>().unwrap()
+    };
+    assert_eq!((count(Some("3")), count(Some("1")), count(Some("500"))), (3, 1, 64));
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get()).min(64) as i64;
+    assert_eq!((count(None), count(Some("0")), count(Some("x"))), (cores, cores, cores));
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    let (code, _, err) = run("threads_trap", "use std.task\nfn pick(xs: List[Int], i: Int) -> Int {\n    xs[i]\n}\npub fn main() {\n    let xs = [1, 2]\n    let h = task.sys_thread(own |_t| pick(xs, 5))\n    let _r: Int = task.sys_thread_join(h)\n}\n");
+    assert_eq!(code, 101, "{err}");
+    assert!(err.replace("\r\n", "\n").starts_with("error: index out of bounds\n  in pick at threads_trap.sq:3\n"), "{err}");
+}
+
 /// Native tasks run in the interpreter's order, with the same output and no leaks.
 #[test]
 fn tasks_natively() {

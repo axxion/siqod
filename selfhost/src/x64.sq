@@ -228,6 +228,9 @@ pop_end:Int
 // AArch64: per label, the label of the word before it that pushes the return address (`str x30, [x28,
 // #-8]!`), for calls made before the label is bound: they are one `bl` (-1 for none).
 stubs:List[Int]
+// Out-of-line code of reference increments in the runtime's helpers (`runtime.emit_dup`): the label, the
+// register holding the object, the label to go back to.
+pub cold_dups:List[(Int,Int,Int)]
 }
 const LAST_NONE=0
 const LAST_PUSH=1
@@ -236,7 +239,7 @@ const LAST_MOV=3
 const LAST_SETCC=4
 const LAST_PUSH_PAIR=5
 pub fn new_asm()->Asm{
-Asm{code:[],labels:[],fixups:[],relocs:[],arm:false,arm_fixups:[],flags:FL_SUB,shim:-1,arm_error:"",sp_off:0,last:LAST_NONE,last_a:0,last_b:0,last_c:0,t2_mem:(-1,0,0),arm_consts:[],pop_start:-1,pop_start_off:0,pop_end:0,stubs:[]}
+Asm{code:[],labels:[],fixups:[],relocs:[],arm:false,arm_fixups:[],flags:FL_SUB,shim:-1,arm_error:"",sp_off:0,last:LAST_NONE,last_a:0,last_b:0,last_c:0,t2_mem:(-1,0,0),arm_consts:[],pop_start:-1,pop_start_off:0,pop_end:0,stubs:[],cold_dups:[]}
 }
 fn low(r:Int)->Int{
 r&7
@@ -1021,6 +1024,108 @@ self.bytes([15,5])
 /// x86-64: the `syscall` instruction itself, for a shim.
 pub fn raw_syscall(mut self){
 self.bytes([15,5])
+}
+// ------------------------------------------------------------ atomics
+// Atomic read-modify-write instructions on a 64-bit word, for reference counts of values that cross threads,
+// locks and flags. On AArch64 each is a loop of `ldaxr`/`stlxr` (no LSE: ARMv8.0 machines run it too) over the
+// address in a scratch register, with acquire and release order, like the full barrier of `lock` on x86-64.
+/// `lock xadd [m], r`: `r` gets the old value, memory the sum.
+pub fn lock_xadd(mut self,m:Mem,r:Int){
+if self.arm{
+let a=self.arm_atomic_addr(m)
+let x=a64.gpr(r)
+self.word(a64.ldaxr(a64.T0,a))
+self.word(a64.addsub_rr(true,0,false,a64.T2,a64.T0,x,0,0))
+self.word(a64.stlxr(a64.T3,a64.T2,a))
+self.word(a64.cbz(false,true,a64.T3)|(((-3)&524287)<<5))
+self.word(a64.logic_rr(true,1,false,x,a64.ZR,a64.T0,0,0))
+return
+}
+self.emit(240,false,true,[15,193],r,Rm.RMem(m),false,0)
+}
+/// `lock add qword [m], v` for a small `v` (-128..127); the flags are not meaningful afterwards.
+pub fn lock_add(mut self,m:Mem,v:Int){
+if self.arm{
+let a=self.arm_atomic_addr(m)
+self.word(a64.ldaxr(a64.T0,a))
+if v>=0{
+self.word(a64.addsub_ri(true,0,false,a64.T0,a64.T0,v,false))
+}else{
+self.word(a64.addsub_ri(true,1,false,a64.T0,a64.T0,-v,false))
+}
+self.word(a64.stlxr(a64.T3,a64.T0,a))
+self.word(a64.cbz(false,true,a64.T3)|(((-3)&524287)<<5))
+return
+}
+self.emit(240,false,true,[131],0,Rm.RMem(m),false,1)
+self.byte(v)
+}
+/// `lock cmpxchg [m], r`: when `[m]` equals rax it becomes `r` and ZF is set; otherwise rax gets `[m]` and
+/// ZF is clear (`e`/`ne` after it).
+pub fn lock_cmpxchg(mut self,m:Mem,r:Int){
+if self.arm{
+let a=self.arm_atomic_addr(m)
+let x=a64.gpr(r)
+let rax=a64.gpr(RAX)
+self.word(a64.ldaxr(a64.T0,a))
+self.word(a64.addsub_rr(true,1,true,a64.ZR,a64.T0,rax,0,0))
+self.word(a64.bcond(a64.NE,3))
+self.word(a64.stlxr(a64.T3,x,a))
+self.word(a64.cbz(false,true,a64.T3)|(((-4)&524287)<<5))
+self.word(a64.logic_rr(true,1,false,rax,a64.ZR,a64.T0,0,0))
+self.flags=FL_SUB
+return
+}
+self.emit(240,false,true,[15,177],r,Rm.RMem(m),false,0)
+}
+/// `xchg [m], r`: `r` gets the old value, memory the new one.
+pub fn xchg(mut self,m:Mem,r:Int){
+if self.arm{
+let a=self.arm_atomic_addr(m)
+let x=a64.gpr(r)
+self.word(a64.ldaxr(a64.T0,a))
+self.word(a64.stlxr(a64.T3,x,a))
+self.word(a64.cbz(false,true,a64.T3)|(((-2)&524287)<<5))
+self.word(a64.logic_rr(true,1,false,x,a64.ZR,a64.T0,0,0))
+return
+}
+self.emit(-1,false,true,[135],r,Rm.RMem(m),false,0)
+}
+/// A 64-bit store that later loads of another thread see after everything before it (`stlr`; a plain
+/// store on x86-64).
+pub fn store_release(mut self,m:Mem,r:Int){
+if self.arm{
+let a=self.arm_atomic_addr(m)
+self.word(a64.stlr(a64.gpr(r),a))
+return
+}
+self.store(Size.B64,m,r)
+}
+/// A 64-bit load that sees everything before the store it reads (`ldar`; a plain load on x86-64).
+pub fn load_acquire(mut self,r:Int,m:Mem){
+if self.arm{
+let a=self.arm_atomic_addr(m)
+self.word(a64.ldar(a64.gpr(r),a))
+return
+}
+self.load(Size.B64,r,m)
+}
+// AArch64: the register holding the address of `m` for an exclusive access (x17 unless `m` is a register
+// with no offset).
+fn arm_atomic_addr(mut self,m:Mem)->Int{
+match m{
+MBase(base,index,disp)=>{
+if base==RSP{
+self.arm_sync()
+}
+if disp==0 and index.is_none(){
+return a64.gpr(base)
+}
+self.arm_lea(a64.T1,m)
+}
+_=>self.arm_lea(a64.T1,m)
+}
+a64.T1
 }
 /// AArch64 only: `svc #0`, the Linux system call (number in x8 = rax, arguments in x0-x5 = rdi, rsi, rdx,
 /// rcx, r8, r9, the result in x0 = rdi; every other register is kept).

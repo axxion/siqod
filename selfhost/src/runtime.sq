@@ -38,9 +38,97 @@ pub const D_START=128
 const D_HEAP_BYTES=136
 // macOS: the directory stream `getdents64` reads.
 const D_DIR=144
-pub const DATA_SIZE=152
+// Threads (`threads.sq`): 1 once a thread was started (allocation then looks up the thread's block); the
+// slots in use, a bit each; where the slots are (Linux and macOS: their stacks with the blocks at their
+// bottom, `SLOT` bytes each; Windows: the blocks; 0 before the first thread, 1 while it is being made); the
+// TLS index of the blocks (Windows); the lock of `print` and `eprint`; a word that is 1 once threads run, the
+// flag of the memo tables that threads use instead of theirs (a cache switched off).
+pub const D_THREADS=152
+pub const D_SLOTS=160
+pub const D_REGION=168
+pub const D_TLS=176
+pub const D_PRINT_LOCK=184
+pub const D_MEMO_OFF=192
+pub const DATA_SIZE=200
+// The allocator block of a thread: the count of live objects, the free lists and the chunk, laid out as
+// the runtime's data from offset 0 (the block of the main thread); then the thread's closure, its result
+// (integer and float), its handle (Linux: the thread id, cleared by the kernel when the thread is gone) and its
+// signal stack.
+pub const B_LIVE=0
+pub const B_LISTS=8
+pub const B_CHUNK_PTR=112
+pub const B_CHUNK_END=120
+pub const B_CLOSURE=128
+pub const B_RESULT=136
+pub const B_RESULT_F=144
+pub const B_HANDLE=152
+pub const B_ALT=160
+// Windows: the blocks are this far apart.
+pub const BLOCK=256
+// Linux and macOS: a thread's slot is `SLOT` bytes, aligned to it: the block at the bottom, `GUARD` bytes
+// that fault below the stack, which fills the rest (`STACK_LOW` to `SLOT`). At most `MAX_THREADS` threads
+// run besides the main one.
+pub const SLOT=8388608
+pub const GUARD=65536
+pub const STACK_LOW=81920
+pub const MAX_THREADS=64
 pub struct RuntimeOptions{
 pub check_leaks:Bool
+// The program starts threads: allocation finds the block of the thread, output takes a lock.
+pub threads:Bool
+}
+// r8 = the allocator block of the running thread: the runtime's data, or, once threads run, the block of the
+// slot whose stack holds rsp (Linux, macOS) or the thread's TLS value (Windows; 0 for the main thread).
+// Clobbers r8 only (and the flags).
+pub fn thread_block(mut a:x64.Asm,threads:Bool,windows:Bool){
+a.lea(R8,x64.mem_data(0))
+if not threads{
+return
+}
+let done=a.new_label()
+a.alu_mi(x64.ALU_CMP,B64,x64.mem_data(D_THREADS),0)
+a.jcc(x64.CC_E,done)
+if windows{
+// mov r8d, [D_TLS]; mov r8, gs:[r8 * 8 + 0x1480] (the TLS slots of the TEB)
+a.load(B32,R8,x64.mem_data(D_TLS))
+a.data([0x65,0x4E,0x8B,0x04,0xC5,0x80,0x14,0,0])
+a.test_rr(B64,R8,R8)
+a.jcc(x64.CC_NE,done)
+a.lea(R8,x64.mem_data(0))
+}else{
+let main=a.new_label()
+a.mov_rr(B64,R8,RSP)
+a.alu_rm(x64.ALU_SUB,B64,R8,x64.mem_data(D_REGION))
+a.alu_ri(x64.ALU_CMP,B64,R8,MAX_THREADS*SLOT)
+a.jcc(x64.CC_AE,main)
+a.mov_rr(B64,R8,RSP)
+a.alu_ri(x64.ALU_AND,B64,R8,-SLOT)
+a.jmp(done)
+a.bind(main)
+a.lea(R8,x64.mem_data(0))
+}
+a.bind(done)
+}
+// Take the lock of output (threads only): spin on `xchg`. Clobbers rax.
+fn print_lock(mut a:x64.Asm,threads:Bool){
+if threads{
+let top=a.new_label()
+let got=a.new_label()
+a.bind(top)
+a.mov_ri(RAX,1)
+a.xchg(x64.mem_data(D_PRINT_LOCK),RAX)
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_E,got)
+a.plain("pause")
+a.jmp(top)
+a.bind(got)
+}
+}
+fn print_unlock(mut a:x64.Asm,threads:Bool){
+if threads{
+a.mov_ri(RAX,0)
+a.store_release(x64.mem_data(D_PRINT_LOCK),RAX)
+}
 }
 // Runtime entry points the generated code calls.
 pub struct Runtime{
@@ -158,16 +246,89 @@ a.load(B64,R11,x64.mem_data(D_LIVE))
 a.alu_ri(x64.ALU_ADD,B64,R11,delta)
 a.store(B64,x64.mem_data(D_LIVE),R11)
 }
-// ------------------------------------------------------------ Windows
+// The count of live objects of the block in r8.
+fn bump_block_live(mut a:x64.Asm,delta:Int){
+a.load(B64,R11,x64.mem_base(R8,B_LIVE))
+a.alu_ri(x64.ALU_ADD,B64,R11,delta)
+a.store(B64,x64.mem_base(R8,B_LIVE),R11)
+}
+// Reference counts (`docs/design.md` §4): a positive count is the plain count of an object only one thread
+// can reach; -1 (any count from `IMMORTAL_MIN` to -1) marks an immortal object (static data), never counted
+// or freed; `SHARED + n` is the count `n` of an object that crossed threads, changed only by atomic
+// instructions. Static objects keep -1 even where a copy-on-write path lowers it by one.
+pub const SHARED=-4611686018427387904
+pub const IMMORTAL_MIN=-2147483648
+// One more reference to the object `r` points to; a negative count goes out of line (`emit_cold_dups`).
+// Clobbers r11.
 pub fn emit_dup(mut a:x64.Asm,r:Int){
 let skip=a.new_label()
+let neg=a.new_label()
+a.cold_dups.push((neg,r,skip))
 a.load(B64,R11,x64.mem_base(r,0))
 a.test_rr(B64,R11,R11)
-a.jcc(x64.CC_S,skip)
+a.jcc(x64.CC_S,neg)
 a.alu_ri(x64.ALU_ADD,B64,R11,1)
 a.store(B64,x64.mem_base(r,0),R11)
 a.bind(skip)
 }
+// The out-of-line part of the increments of `emit_dup`: nothing for an immortal object, an atomic increment
+// for a shared one.
+pub fn emit_cold_dups(mut a:x64.Asm){
+let cold=a.cold_dups
+a.cold_dups=[]
+for c in cold{
+a.bind(c.0)
+a.alu_ri(x64.ALU_CMP,B64,R11,IMMORTAL_MIN)
+a.jcc(x64.CC_GE,c.2)
+a.lock_add(x64.mem_base(c.1,0),1)
+a.jmp(c.2)
+}
+}
+// One reference less to the object `r` points to, which a copy took the place of (its children all have
+// another reference): freed when it was the last (its children lose a reference each when `heap`), kept when
+// immortal. The plain count of a non-unique object only goes down; a shared count goes down atomically.
+// Clobbers rax, rcx, rdx, rdi, r8-r11 (it may call `free`).
+fn release_copied(mut a:x64.Asm,rt:Runtime,r:Int,heap:x64.Mem){
+let done=a.new_label()
+let neg=a.new_label()
+a.load(B64,R9,x64.mem_base(r,0))
+a.test_rr(B64,R9,R9)
+a.jcc(x64.CC_S,neg)
+a.alu_ri(x64.ALU_SUB,B64,R9,1)
+a.store(B64,x64.mem_base(r,0),R9)
+a.jmp(done)
+a.bind(neg)
+a.alu_ri(x64.ALU_CMP,B64,R9,IMMORTAL_MIN)
+a.jcc(x64.CC_GE,done)
+a.mov_ri(R9,-1)
+a.lock_xadd(x64.mem_base(r,0),R9)
+a.mov_ri(R10,SHARED+1)
+a.alu_rr(x64.ALU_CMP,B64,R9,R10)
+a.jcc(x64.CC_NE,done)
+// The last reference: the elements (shared, with other references) lose one each; then the list goes.
+let freed=a.new_label()
+a.load(B64,R9,heap)
+a.test_rr(B64,R9,R9)
+a.jcc(x64.CC_E,freed)
+a.mov_ri(RCX,0)
+let top=a.new_label()
+let skip=a.new_label()
+a.bind(top)
+a.alu_rm(x64.ALU_CMP,B64,RCX,x64.mem_base(r,8))
+a.jcc(x64.CC_AE,freed)
+a.load(B64,R8,x64.mem_indexed(r,RCX,8,24))
+a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(R8,0),IMMORTAL_MIN)
+a.jcc(x64.CC_GE,skip)
+a.lock_add(x64.mem_base(R8,0),-1)
+a.bind(skip)
+a.alu_ri(x64.ALU_ADD,B64,RCX,1)
+a.jmp(top)
+a.bind(freed)
+a.mov_rr(B64,RDI,r)
+a.call(rt.free)
+a.bind(done)
+}
+// ------------------------------------------------------------ Windows
 // Copy `len` bytes from `src` to `dst`; all three registers are advanced. Clobbers rax.
 fn copy_bytes(mut a:x64.Asm,dst:Int,src:Int,len:Int){
 let top=a.new_label()
@@ -196,6 +357,7 @@ emit_list_helpers(mut a,rt,h,oob)
 emit_c_helpers(mut a,rt,h)
 emit_slices(mut a,rt,h,oob)
 emit_list_eq(mut a,h)
+emit_cold_dups(mut a)
 }
 // Element-wise equality: words compared directly, or strings with `str_eq`.
 fn emit_list_eq(mut a:x64.Asm,h:Helpers){
@@ -811,8 +973,7 @@ a.mov_rr(B64,RDI,RSI)
 a.call(rt.free)
 a.jmp(released)
 a.bind(shared)
-a.alu_ri(x64.ALU_SUB,B64,R9,1)
-a.store(B64,x64.mem_base(RSI,0),R9)
+release_copied(mut a,rt,RSI,x64.mem_base(RSP,16))
 a.bind(released)
 // Append. The element is borrowed: the list stores a new reference to it.
 a.bind(append)
@@ -921,8 +1082,7 @@ a.mov_rr(B64,RDI,RSI)
 a.call(rt.free)
 a.jmp(released)
 a.bind(shared)
-a.alu_ri(x64.ALU_SUB,B64,R9,1)
-a.store(B64,x64.mem_base(RSI,0),R9)
+release_copied(mut a,rt,RSI,x64.mem_base(RSP,8))
 a.bind(released)
 a.load(B64,RAX,x64.mem_base(RSP,16))
 a.bind(done)
@@ -1420,7 +1580,7 @@ emit_linux_shim(mut a)
 }else{
 emit_x64_shim(mut a)
 }
-emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,log,quit)
+emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,log,quit,opts.threads)
 entry
 }
 // Emit the Linux entry point and runtime routines; returns the entry label.
@@ -1521,16 +1681,17 @@ a.jmp(crash)
 if a.arm{
 emit_linux_shim(mut a)
 }
-emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,-1,-1)
+emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,-1,-1,opts.threads)
 entry
 }
 // x86-64 system calls the Linux runtime makes that keep their arguments on AArch64 Linux: (x86-64 number,
 // AArch64 number). Also those of `asm` code: an unknown number fails with ENOSYS.
 fn arm64_calls()->List[(Int,Int)]{
-// read, write, close, fstat (the size is at 48 in both `struct stat`s), mmap, munmap, rt_sigaction, mremap,
-// nanosleep, socket, connect, sendto, recvfrom, shutdown, bind, listen, getsockname, setsockopt, getsockopt,
-// sigaltstack, getdents64, clock_gettime, exit_group, accept4, getrandom
-[(0,63),(1,64),(3,57),(5,80),(9,222),(11,215),(13,134),(25,216),(35,101),(41,198),(42,203),(44,206),(45,207),(48,210),(49,200),(50,201),(51,204),(54,208),(55,209),(131,132),(217,61),(228,113),(231,94),(288,242),(318,278)]
+// read, write, close, fstat (the size is at 48 in both `struct stat`s), mmap, mprotect, munmap, rt_sigaction,
+// sched_yield, mremap, nanosleep, socket, connect, sendto, recvfrom, shutdown, bind, listen, getsockname,
+// setsockopt, getsockopt, exit, sigaltstack, futex, sched_getaffinity, getdents64, clock_gettime, exit_group,
+// accept4, getrandom
+[(0,63),(1,64),(3,57),(5,80),(9,222),(10,226),(11,215),(13,134),(24,124),(25,216),(35,101),(41,198),(42,203),(44,206),(45,207),(48,210),(49,200),(50,201),(51,204),(54,208),(55,209),(60,93),(131,132),(202,98),(204,123),(217,61),(228,113),(231,94),(288,242),(318,278)]
 }
 const AT_FDCWD=-100
 /// The shim of `linux-arm64`: the x86-64 Linux system call in rax (arguments rdi, rsi, rdx, r10, r8, r9) as the
@@ -1654,15 +1815,17 @@ a.ret()
 // `print`, `trap`, `alloc` and `free` over Linux system calls.
 // With `log` (not -1) output goes to the Android log routine at that label and a trap ends at `quit` (rdi: the
 // status) instead of the process.
-fn emit_linux_routines(mut a:x64.Asm,rt:Runtime,mut strings:Strings,newline:Int,prefix:Int,oom:Int,crash:Int,log:Int,quit:Int){
+fn emit_linux_routines(mut a:x64.Asm,rt:Runtime,mut strings:Strings,newline:Int,prefix:Int,oom:Int,crash:Int,log:Int,quit:Int,threads:Bool){
 // print(rdi: Str)
 a.align(16,0xCC)
 a.bind(rt.print)
 a.push(RBX)
 a.mov_rr(B64,RBX,RDI)
+print_lock(mut a,threads)
 log_write(mut a,1,RBX,log)
 a.lea(RBX,x64.Mem.MLabel(newline))
 log_write(mut a,1,RBX,log)
+print_unlock(mut a,threads)
 a.pop(RBX)
 a.ret()
 // eprint(rdi: Str)
@@ -1670,9 +1833,11 @@ a.align(16,0xCC)
 a.bind(rt.eprint)
 a.push(RBX)
 a.mov_rr(B64,RBX,RDI)
+print_lock(mut a,threads)
 log_write(mut a,2,RBX,log)
 a.lea(RBX,x64.Mem.MLabel(newline))
 log_write(mut a,2,RBX,log)
+print_unlock(mut a,threads)
 a.pop(RBX)
 a.ret()
 // trap(rdi: Str) / trap_code(rdi: Str, rsi: exit code); `crash` is `trap` with r12 and r14 set
@@ -1725,42 +1890,44 @@ a.alu_ri(x64.ALU_ADD,B64,RCX,1)
 a.alu_ri(x64.ALU_CMP,B64,RCX,D_CLASSES)
 a.jcc(x64.CC_B,class_loop)
 a.jmp(large)
-// Small block of class rcx and size rdx: pop the free list, or bump-allocate.
+// Small block of class rcx and size rdx: pop the free list of the thread's block (r8), or bump-allocate.
 a.bind(found)
-a.lea(R8,x64.mem_data(D_FREE_LISTS))
-a.load(B64,RAX,x64.mem_indexed(R8,RCX,8,0))
+thread_block(mut a,threads,false)
+a.load(B64,RAX,x64.mem_indexed(R8,RCX,8,B_LISTS))
 a.test_rr(B64,RAX,RAX)
 a.jcc(x64.CC_E,bump)
 a.load(B64,R9,x64.mem_base(RAX,8))
-a.store(B64,x64.mem_indexed(R8,RCX,8,0),R9)
+a.store(B64,x64.mem_indexed(R8,RCX,8,B_LISTS),R9)
 a.jmp(have)
 a.bind(bump)
 let refill=a.new_label()
-a.load(B64,RAX,x64.mem_data(D_CHUNK_PTR))
+a.load(B64,RAX,x64.mem_base(R8,B_CHUNK_PTR))
 a.lea(R10,x64.mem_indexed(RAX,RDX,1,0))
-a.load(B64,R9,x64.mem_data(D_CHUNK_END))
+a.load(B64,R9,x64.mem_base(R8,B_CHUNK_END))
 a.test_rr(B64,RAX,RAX)
 a.jcc(x64.CC_E,refill)
 a.alu_rr(x64.ALU_CMP,B64,R10,R9)
 a.jcc(x64.CC_A,refill)
-a.store(B64,x64.mem_data(D_CHUNK_PTR),R10)
+a.store(B64,x64.mem_base(R8,B_CHUNK_PTR),R10)
 a.jmp(have)
 a.bind(refill)
 // The rest of the old chunk is abandoned; small blocks never span chunks.
 a.push(RCX)
 a.push(RDX)
+a.push(R8)
 a.mov_ri(RSI,CHUNK)
 linux_mmap(mut a,fail)
+a.pop(R8)
 a.pop(RDX)
 a.pop(RCX)
-a.store(B64,x64.mem_data(D_CHUNK_PTR),RAX)
+a.store(B64,x64.mem_base(R8,B_CHUNK_PTR),RAX)
 a.mov_ri(R9,CHUNK)
 a.alu_rr(x64.ALU_ADD,B64,R9,RAX)
-a.store(B64,x64.mem_data(D_CHUNK_END),R9)
+a.store(B64,x64.mem_base(R8,B_CHUNK_END),R9)
 a.jmp(bump)
 a.bind(have)
 a.store(B64,x64.mem_base(RAX,0),RCX)
-bump_live(mut a,1)
+bump_block_live(mut a,1)
 a.lea(RAX,x64.mem_base(RAX,16))
 a.ret()
 // Large block: its own mapping.
@@ -1773,13 +1940,14 @@ linux_mmap(mut a,fail)
 a.pop(RSI)
 a.store_imm(B64,x64.mem_base(RAX,0),LARGE)
 a.store(B64,x64.mem_base(RAX,8),RSI)
-bump_live(mut a,1)
+thread_block(mut a,threads,false)
+bump_block_live(mut a,1)
 a.lea(RAX,x64.mem_base(RAX,16))
 a.ret()
 a.bind(fail)
 a.lea(RDI,x64.Mem.MLabel(oom))
 a.call(rt.trap)
-// free(rdi: block)
+// free(rdi: block): onto the free list of the thread's block, whichever thread allocated it.
 a.align(16,0xCC)
 a.bind(rt.free)
 let free_large=a.new_label()
@@ -1787,18 +1955,19 @@ a.lea(RAX,x64.mem_base(RDI,-16))
 a.load(B64,RCX,x64.mem_base(RAX,0))
 a.alu_ri(x64.ALU_CMP,B64,RCX,LARGE)
 a.jcc(x64.CC_E,free_large)
-a.lea(R8,x64.mem_data(D_FREE_LISTS))
-a.load(B64,R9,x64.mem_indexed(R8,RCX,8,0))
+thread_block(mut a,threads,false)
+a.load(B64,R9,x64.mem_indexed(R8,RCX,8,B_LISTS))
 a.store(B64,x64.mem_base(RAX,8),R9)
-a.store(B64,x64.mem_indexed(R8,RCX,8,0),RAX)
-bump_live(mut a,-1)
+a.store(B64,x64.mem_indexed(R8,RCX,8,B_LISTS),RAX)
+bump_block_live(mut a,-1)
 a.ret()
 a.bind(free_large)
 a.load(B64,RSI,x64.mem_base(RAX,8))
 a.mov_rr(B64,RDI,RAX)
 a.mov_ri(RAX,SYS_MUNMAP)
 a.syscall()
-bump_live(mut a,-1)
+thread_block(mut a,threads,false)
+bump_block_live(mut a,-1)
 a.ret()
 }
 // ------------------------------------------------------------ macOS
@@ -2094,9 +2263,21 @@ a.jmp(crash)
 a.bind(other)
 a.lea(RDI,x64.Mem.MLabel(fault))
 a.jmp(crash)
-emit_shim(mut a)
-emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,-1,-1)
+emit_shim(mut a,opts.threads)
+emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,-1,-1,opts.threads)
 entry
+}
+// macOS: `r` bytes fewer taken from the system (atomically when threads run). Clobbers `t`.
+fn heap_less(mut a:x64.Asm,threads:Bool,r:Int,t:Int){
+if threads{
+a.mov_rr(B64,t,r)
+a.unary(x64.UN_NEG,B64,t)
+a.lock_xadd(x64.mem_data(D_HEAP_BYTES),t)
+}else{
+a.load(B64,t,x64.mem_data(D_HEAP_BYTES))
+a.alu_rr(x64.ALU_SUB,B64,t,r)
+a.store(B64,x64.mem_data(D_HEAP_BYTES),t)
+}
 }
 // Linux flags of `open` and their macOS values.
 fn open_flags()->List[(Int,Int)]{
@@ -2104,7 +2285,7 @@ fn open_flags()->List[(Int,Int)]{
 }
 // The shim: the Linux system call in rax (arguments rdi, rsi, rdx, r10, r8, r9) through libSystem.
 // Like `syscall`, it keeps every register but rax, rcx and r11.
-fn emit_shim(mut a:x64.Asm){
+fn emit_shim(mut a:x64.Asm,threads:Bool){
 a.align(16,0xCC)
 let shim=a.shim
 a.bind(shim)
@@ -2168,34 +2349,43 @@ a.load(B64,RSI,x64.mem_base(RBP,-16))
 a.load(B64,RCX,x64.mem_base(RSI,96))
 a.store(B64,x64.mem_base(RSI,48),RCX)
 a.jmp(out)
-// mmap (always private and anonymous), counted against the heap limit.
+// mmap (always private and anonymous), counted against the heap limit (atomically when threads run).
 a.bind(cases[2].1)
 let fits=a.new_label()
+if threads{
+a.mov_rr(B64,RAX,RSI)
+a.lock_xadd(x64.mem_data(D_HEAP_BYTES),RAX)
+a.alu_rr(x64.ALU_ADD,B64,RAX,RSI)
+}else{
 a.load(B64,RAX,x64.mem_data(D_HEAP_BYTES))
 a.alu_rr(x64.ALU_ADD,B64,RAX,RSI)
+}
 a.mov_ri(RCX,HEAP_LIMIT)
 a.alu_rr(x64.ALU_CMP,B64,RAX,RCX)
 a.jcc(x64.CC_BE,fits)
+if threads{
+a.mov_rr(B64,RAX,RSI)
+a.unary(x64.UN_NEG,B64,RAX)
+a.lock_xadd(x64.mem_data(D_HEAP_BYTES),RAX)
+}
 // ENOMEM
 a.mov_ri(RAX,-12)
 a.jmp(out)
 a.bind(fits)
+if not threads{
 a.store(B64,x64.mem_data(D_HEAP_BYTES),RAX)
+}
 // MAP_PRIVATE | MAP_ANON
 a.mov_ri(RCX,0x1002)
 a.call_m(mac("mmap"))
 a.alu_ri(x64.ALU_CMP,B64,RAX,-1)
 a.jcc(x64.CC_NE,out)
 a.load(B64,RSI,x64.mem_base(RBP,-16))
-a.load(B64,RCX,x64.mem_data(D_HEAP_BYTES))
-a.alu_rr(x64.ALU_SUB,B64,RCX,RSI)
-a.store(B64,x64.mem_data(D_HEAP_BYTES),RCX)
+heap_less(mut a,threads,RSI,RCX)
 a.jmp(long)
 // munmap gives the bytes back.
 a.bind(cases[3].1)
-a.load(B64,RAX,x64.mem_data(D_HEAP_BYTES))
-a.alu_rr(x64.ALU_SUB,B64,RAX,RSI)
-a.store(B64,x64.mem_data(D_HEAP_BYTES),RAX)
+heap_less(mut a,threads,RSI,RAX)
 a.call_m(mac("munmap"))
 a.jmp(int)
 // mremap: a mapping cannot move, but grows where it ends when the pages there are free (`mmap` takes
@@ -2237,10 +2427,16 @@ a.bind(refused)
 a.mov_ri(RAX,-12)
 a.jmp(out)
 a.bind(grown)
+if threads{
+a.mov_rr(B64,RAX,RDX)
+a.alu_rr(x64.ALU_SUB,B64,RAX,RSI)
+a.lock_xadd(x64.mem_data(D_HEAP_BYTES),RAX)
+}else{
 a.load(B64,RAX,x64.mem_data(D_HEAP_BYTES))
 a.alu_rr(x64.ALU_ADD,B64,RAX,RDX)
 a.alu_rr(x64.ALU_SUB,B64,RAX,RSI)
 a.store(B64,x64.mem_data(D_HEAP_BYTES),RAX)
+}
 a.mov_rr(B64,RAX,RDI)
 a.jmp(out)
 // unlink: a directory fails with EPERM, where Linux says EISDIR.
@@ -2369,6 +2565,22 @@ const STDERR=-12
 const FRAME=56
 // `WriteFile(handle at [rsp+48], str.bytes, str.len, &written, null)` for the string object whose
 // address is in `ptr`.
+// Windows: count `r10` more bytes taken from the system (atomically with threads), or jump to `fail` past
+// `HEAP_LIMIT`. Clobbers r9 and r11.
+fn heap_grow(mut a:x64.Asm,threads:Bool,fail:Int){
+if threads{
+a.mov_rr(B64,R9,R10)
+a.lock_xadd(x64.mem_data(D_HEAP_BYTES),R9)
+a.alu_rr(x64.ALU_ADD,B64,R9,R10)
+}else{
+a.load(B64,R9,x64.mem_data(D_HEAP_BYTES))
+a.alu_rr(x64.ALU_ADD,B64,R9,R10)
+a.store(B64,x64.mem_data(D_HEAP_BYTES),R9)
+}
+a.mov_ri(R11,HEAP_LIMIT)
+a.alu_rr(x64.ALU_CMP,B64,R9,R11)
+a.jcc(x64.CC_A,fail)
+}
 // Write the string object in rax on standard error, the way the platform's trap routine does (to the
 // console at data offset `console` when it is not -1).
 fn trace_write(mut a:x64.Asm,windows:Bool,console:Int,log:Int){
@@ -2420,12 +2632,25 @@ if windows{
 // mov rax, gs:[8]
 a.data([0x65,0x48,0x8B,0x04,0x25,0x08,0,0,0])
 }else{
+// A thread's stack ends where its slot does (`threads.sq`).
+let main_stack=a.new_label()
+let top=a.new_label()
+a.mov_rr(B64,RAX,R12)
+a.alu_rm(x64.ALU_SUB,B64,RAX,x64.mem_data(D_REGION))
+a.alu_ri(x64.ALU_CMP,B64,RAX,MAX_THREADS*SLOT)
+a.jcc(x64.CC_AE,main_stack)
+a.mov_rr(B64,RAX,R12)
+a.alu_ri(x64.ALU_AND,B64,RAX,-SLOT)
+a.alu_ri(x64.ALU_ADD,B64,RAX,SLOT)
+a.jmp(top)
+a.bind(main_stack)
 a.load(B64,RAX,x64.mem_data(D_START))
 a.alu_rr(x64.ALU_CMP,B64,R12,RAX)
 a.jcc(x64.CC_AE,done)
 a.lea(RCX,x64.mem_base(RAX,0-(1<<30)))
 a.alu_rr(x64.ALU_CMP,B64,R12,RCX)
 a.jcc(x64.CC_B,done)
+a.bind(top)
 }
 a.store(B64,x64.mem_base(RSP,56),RAX)
 a.store_imm(B64,x64.mem_base(RSP,120),TRACE_FRAMES)
@@ -2695,20 +2920,24 @@ a.jmp(crash)
 a.align(16,0xCC)
 a.bind(rt.print)
 a.alu_ri(x64.ALU_SUB,B64,RSP,FRAME)
+print_lock(mut a,opts.threads)
 std_handle(mut a,STDOUT)
 write_str(mut a,RDI)
 a.lea(RAX,x64.Mem.MLabel(newline))
 write_str(mut a,RAX)
+print_unlock(mut a,opts.threads)
 a.alu_ri(x64.ALU_ADD,B64,RSP,FRAME)
 a.ret()
 // eprint(rdi: Str): the same on stderr.
 a.align(16,0xCC)
 a.bind(rt.eprint)
 a.alu_ri(x64.ALU_SUB,B64,RSP,FRAME)
+print_lock(mut a,opts.threads)
 std_handle(mut a,STDERR)
 write_str(mut a,RDI)
 a.lea(RAX,x64.Mem.MLabel(newline))
 write_str(mut a,RAX)
+print_unlock(mut a,opts.threads)
 a.alu_ri(x64.ALU_ADD,B64,RSP,FRAME)
 a.ret()
 // trap(rdi: Str): "error: <message>" on stderr, exit with TRAP_EXIT.
@@ -2760,37 +2989,34 @@ a.alu_ri(x64.ALU_ADD,B64,RCX,1)
 a.alu_ri(x64.ALU_CMP,B64,RCX,D_CLASSES)
 a.jcc(x64.CC_B,class_loop)
 a.jmp(large)
-// Small block of class rcx and size rdx: pop the free list, or bump-allocate.
+// Small block of class rcx and size rdx: pop the free list of the thread's block (r8), or bump-allocate.
 a.bind(found)
-a.lea(R8,x64.mem_data(D_FREE_LISTS))
-a.load(B64,RAX,x64.mem_indexed(R8,RCX,8,0))
+thread_block(mut a,opts.threads,true)
+a.load(B64,RAX,x64.mem_indexed(R8,RCX,8,B_LISTS))
 a.test_rr(B64,RAX,RAX)
 a.jcc(x64.CC_E,bump)
 a.load(B64,R9,x64.mem_base(RAX,8))
-a.store(B64,x64.mem_indexed(R8,RCX,8,0),R9)
+a.store(B64,x64.mem_indexed(R8,RCX,8,B_LISTS),R9)
 a.jmp(have)
 a.bind(bump)
 let refill=a.new_label()
-a.load(B64,RAX,x64.mem_data(D_CHUNK_PTR))
+a.load(B64,RAX,x64.mem_base(R8,B_CHUNK_PTR))
 a.lea(R10,x64.mem_indexed(RAX,RDX,1,0))
-a.load(B64,R9,x64.mem_data(D_CHUNK_END))
+a.load(B64,R9,x64.mem_base(R8,B_CHUNK_END))
 a.test_rr(B64,RAX,RAX)
 a.jcc(x64.CC_E,refill)
 a.alu_rr(x64.ALU_CMP,B64,R10,R9)
 a.jcc(x64.CC_A,refill)
-a.store(B64,x64.mem_data(D_CHUNK_PTR),R10)
+a.store(B64,x64.mem_base(R8,B_CHUNK_PTR),R10)
 a.jmp(have)
 a.bind(refill)
 // The rest of the old chunk is abandoned; small blocks never span chunks.
-a.load(B64,R8,x64.mem_data(D_HEAP_BYTES))
-a.alu_ri(x64.ALU_ADD,B64,R8,CHUNK)
-a.mov_ri(R9,HEAP_LIMIT)
-a.alu_rr(x64.ALU_CMP,B64,R8,R9)
-a.jcc(x64.CC_A,fail)
-a.store(B64,x64.mem_data(D_HEAP_BYTES),R8)
+a.mov_ri(R10,CHUNK)
+heap_grow(mut a,opts.threads,fail)
 a.alu_ri(x64.ALU_SUB,B64,RSP,56)
 a.store(B64,x64.mem_base(RSP,32),RCX)
 a.store(B64,x64.mem_base(RSP,40),RDX)
+a.store(B64,x64.mem_base(RSP,48),R8)
 a.mov_ri(RCX,0)
 a.mov_ri(RDX,CHUNK)
 a.mov_ri(R8,0x3000)
@@ -2798,31 +3024,28 @@ a.mov_ri(R9,4)
 a.call_m(x64.Mem.MSym(VIRTUAL_ALLOC))
 a.load(B64,RCX,x64.mem_base(RSP,32))
 a.load(B64,RDX,x64.mem_base(RSP,40))
+a.load(B64,R8,x64.mem_base(RSP,48))
 a.alu_ri(x64.ALU_ADD,B64,RSP,56)
 a.test_rr(B64,RAX,RAX)
 a.jcc(x64.CC_E,fail)
-a.store(B64,x64.mem_data(D_CHUNK_PTR),RAX)
+a.store(B64,x64.mem_base(R8,B_CHUNK_PTR),RAX)
 a.mov_ri(R9,CHUNK)
 a.alu_rr(x64.ALU_ADD,B64,R9,RAX)
-a.store(B64,x64.mem_data(D_CHUNK_END),R9)
+a.store(B64,x64.mem_base(R8,B_CHUNK_END),R9)
 a.jmp(bump)
 a.bind(have)
 a.store(B64,x64.mem_base(RAX,0),RCX)
-bump_live(mut a,1)
+bump_block_live(mut a,1)
 a.lea(RAX,x64.mem_base(RAX,16))
 a.ret()
 // Large block: its own allocation, the size kept in the header.
 a.bind(large)
-a.load(B64,R8,x64.mem_data(D_HEAP_BYTES))
-a.alu_rr(x64.ALU_ADD,B64,R8,RAX)
-a.mov_ri(R9,HEAP_LIMIT)
-a.alu_rr(x64.ALU_CMP,B64,R8,R9)
-a.jcc(x64.CC_A,fail)
-a.store(B64,x64.mem_data(D_HEAP_BYTES),R8)
-a.alu_ri(x64.ALU_SUB,B64,RSP,56)
-a.store(B64,x64.mem_base(RSP,32),RAX)
-a.mov_ri(RCX,0)
 a.mov_rr(B64,RDX,RAX)
+a.mov_rr(B64,R10,RAX)
+heap_grow(mut a,opts.threads,fail)
+a.alu_ri(x64.ALU_SUB,B64,RSP,56)
+a.store(B64,x64.mem_base(RSP,32),RDX)
+a.mov_ri(RCX,0)
 a.mov_ri(R8,0x3000)
 a.mov_ri(R9,4)
 a.call_m(x64.Mem.MSym(VIRTUAL_ALLOC))
@@ -2832,13 +3055,14 @@ a.test_rr(B64,RAX,RAX)
 a.jcc(x64.CC_E,fail)
 a.store_imm(B64,x64.mem_base(RAX,0),LARGE)
 a.store(B64,x64.mem_base(RAX,8),RDX)
-bump_live(mut a,1)
+thread_block(mut a,opts.threads,true)
+bump_block_live(mut a,1)
 a.lea(RAX,x64.mem_base(RAX,16))
 a.ret()
 a.bind(fail)
 a.lea(RDI,x64.Mem.MLabel(oom))
 a.call(rt.trap)
-// free(rdi: block)
+// free(rdi: block): onto the free list of the thread's block, whichever thread allocated it.
 a.align(16,0xCC)
 a.bind(rt.free)
 let free_large=a.new_label()
@@ -2846,24 +3070,29 @@ a.lea(RAX,x64.mem_base(RDI,-16))
 a.load(B64,RCX,x64.mem_base(RAX,0))
 a.alu_ri(x64.ALU_CMP,B64,RCX,LARGE)
 a.jcc(x64.CC_E,free_large)
-a.lea(R8,x64.mem_data(D_FREE_LISTS))
-a.load(B64,R9,x64.mem_indexed(R8,RCX,8,0))
+thread_block(mut a,opts.threads,true)
+a.load(B64,R9,x64.mem_indexed(R8,RCX,8,B_LISTS))
 a.store(B64,x64.mem_base(RAX,8),R9)
-a.store(B64,x64.mem_indexed(R8,RCX,8,0),RAX)
-bump_live(mut a,-1)
+a.store(B64,x64.mem_indexed(R8,RCX,8,B_LISTS),RAX)
+bump_block_live(mut a,-1)
 a.ret()
 a.bind(free_large)
 a.load(B64,R9,x64.mem_base(RAX,8))
-a.load(B64,R8,x64.mem_data(D_HEAP_BYTES))
-a.alu_rr(x64.ALU_SUB,B64,R8,R9)
-a.store(B64,x64.mem_data(D_HEAP_BYTES),R8)
+a.unary(x64.UN_NEG,B64,R9)
+if opts.threads{
+a.lock_xadd(x64.mem_data(D_HEAP_BYTES),R9)
+}else{
+a.alu_rm(x64.ALU_ADD,B64,R9,x64.mem_data(D_HEAP_BYTES))
+a.store(B64,x64.mem_data(D_HEAP_BYTES),R9)
+}
 a.alu_ri(x64.ALU_SUB,B64,RSP,40)
 a.mov_rr(B64,RCX,RAX)
 a.mov_ri(RDX,0)
 a.mov_ri(R8,0x8000)
 a.call_m(x64.Mem.MSym(VIRTUAL_FREE))
 a.alu_ri(x64.ALU_ADD,B64,RSP,40)
-bump_live(mut a,-1)
+thread_block(mut a,opts.threads,true)
+bump_block_live(mut a,-1)
 a.ret()
 entry
 }
