@@ -413,7 +413,7 @@ if cell_op(name){
 return true
 }
 if name.starts_with("task.sys_"){
-return["task.sys_global","task.sys_set_global","task.sys_box","task.sys_unbox","task.sys_try_step","task.sys_rethrow","task.sys_poll","task.sys_send_box","task.sys_thread","task.sys_thread_join","task.sys_threads","task.sys_worker","task.sys_idle","task.sys_take_word","task.sys_put_word"].contains(name)
+return["task.sys_global","task.sys_set_global","task.sys_box","task.sys_unbox","task.sys_try_step","task.sys_rethrow","task.sys_poll","task.sys_send_box","task.sys_thread","task.sys_thread_join","task.sys_threads","task.sys_worker","task.sys_idle","task.sys_take_word","task.sys_put_word","task.sys_share_all"].contains(name)
 }
 if name=="eq"{
 var lists_ok=false
@@ -5733,6 +5733,13 @@ let tr=self.rt.trap
 self.call_rt(tr,slice(args,0,1))
 }
 "fs.sys_read"|"fs.sys_write"|"fs.sys_write_bytes"|"fs.exists"|"fs.sys_remove"|"fs.sys_create_dir"|"fs.sys_list_dir"|"env.args"|"env.sys_get"|"time.sys_monotonic"|"time.sys_wall"|"time.sys_sleep"|"task.sys_now"|"task.sys_pause"=>{
+// Without an operating system there is one thread: the scheduler's pauses between looks for work (which only
+// threads take) are nothing.
+if name=="task.sys_pause"and self.target==TARGET_FREESTANDING{
+self.a.mov_ri(RAX,0)
+self.store(v,RAX)
+return
+}
 let s=self.sy
 var target=s.env_get
 if name=="time.sys_monotonic"or name=="task.sys_now"{
@@ -6474,16 +6481,23 @@ self.uses_threads=true
 self.a.call(self.th.idle)
 }
 }else if name=="task.sys_take_word"{
-// The scheduler's word, taken: with threads a lock (1 while a thread holds it), otherwise read and cleared.
+// The scheduler's word, taken: once threads run a lock (1 while a thread holds it), before that read and
+// cleared.
 self.uses_tasks=true
+let done=self.a.new_label()
 if not free and self.threads{
 self.uses_threads=true
+let alone=self.a.new_label()
+self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_data(runtime.D_THREADS),0)
+self.a.jcc(x64.CC_E,alone)
 self.a.lea(RDI,x64.mem_data(task_word()))
 self.a.call(self.th.acquire)
-}else{
+self.a.jmp(done)
+self.a.bind(alone)
+}
 self.a.load(B64,RAX,x64.mem_data(task_word()))
 self.a.store_imm(B64,x64.mem_data(task_word()),0)
-}
+self.a.bind(done)
 self.store(v,RAX)
 }else if name=="task.sys_put_word"{
 self.uses_tasks=true
@@ -6493,16 +6507,33 @@ self.a.store_release(x64.mem_data(task_word()),RAX)
 }else{
 self.a.store(B64,x64.mem_data(task_word()),RAX)
 }
-}else if name=="task.sys_send_box"{
-// A value another task may take, on another thread: what it holds is shared first.
+}else if name=="task.sys_share_all"{
 let t=self.f.ty(args[0])
 if self.threads and self.is_heap(t){
+let alone=self.a.new_label()
+self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_data(runtime.D_THREADS),0)
+self.a.jcc(x64.CC_E,alone)
+self.load(RDI,args[0])
+self.a.mov_ri(RSI,1)
+let l=self.share_label(t)
+self.a.call(l)
+self.a.bind(alone)
+}
+}else if name=="task.sys_send_box"{
+// A value another task may take, on another thread: once threads run, what it holds is shared first (tasks
+// start on other threads only after `sys_run_main` started them).
+let t=self.f.ty(args[0])
+if self.threads and self.is_heap(t){
+let alone=self.a.new_label()
 self.load(RDI,args[0])
 self.a.push(RDI)
 self.a.push(RDI)
+self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_data(runtime.D_THREADS),0)
+self.a.jcc(x64.CC_E,alone)
 self.a.mov_ri(RSI,0)
 let l=self.share_label(t)
 self.a.call(l)
+self.a.bind(alone)
 self.a.pop(RAX)
 self.a.pop(RAX)
 self.store(v,RAX)

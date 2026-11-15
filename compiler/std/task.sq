@@ -1,7 +1,9 @@
 // Structured concurrency. Tasks start inside a scope, and a scope ends only
 // after all of its tasks; a failing task fails whoever joins it, or the scope.
-// Tasks take turns: one runs until it waits (`join`, `recv`, `yield_now`, the
-// end of a scope), then the next ready task runs, in the order they became ready.
+// A task runs until it waits (`join`, `recv`, `yield_now`, the end of a scope);
+// ready tasks run in the order they became ready, on as many threads as
+// `sys_threads` says (one per processor natively, `SIQ_THREADS=1` for one): with
+// one thread they take turns in a fixed order, as in the interpreter.
 //
 // Tasks are stackless. The compiler turns every function that may wait into a
 // state machine whose frame holds what it needs across the wait (`docs/design.md`,
@@ -29,7 +31,10 @@ result
 impl task.Scope{
 /// Starts `f` as a task of this scope.
 pub fn spawn[T:Send,e](self,f:||->T!e)->task.Handle[T]!e!async{
-task.Handle{id:task.sys_start[T](self.id,task.sys_box(task.sys_frame(f)))}
+// The task's frame holds what `f` captures, out of sight of `sys_send_box` (frames are kept in words): all of
+// it is shared first, as the spawner keeps `f`.
+task.sys_share_all(f)
+task.Handle{id:task.sys_start[T](self.id,task.sys_send_box(task.sys_frame(f)))}
 }
 }
 impl[T]task.Handle[T]{
@@ -45,7 +50,7 @@ task.Channel{id:task.sys_channel()}
 impl[T]task.Channel[T]{
 /// Queues `value`. Sending on a closed channel panics.
 pub fn send(self,value:T)!async{
-task.sys_send(self.id,task.sys_box(value))
+task.sys_send(self.id,task.sys_send_box(value))
 }
 /// The next value, waiting for one; `none` once the channel is closed and empty.
 pub fn recv(self)->Opt[T]!async{
@@ -114,14 +119,20 @@ enum Turn{
 Step
 }
 /// The scheduler. Tasks, channels and scopes are numbers indexing the lists; task 0 is `main`
-/// (or a test). Lists of waiting tasks are chained through `next`.
+/// (or a test). Lists of waiting tasks are chained through `next`. Threads take it out of its word
+/// in turn (`sys_take_word` waits while another thread has it).
 struct Sched{
-current:Int
+/// The task each thread runs (`sys_worker`), and how many run now.
+current:List[Int]
+running:Int
 /// Every task waits: task 0 is resumed to fail.
 deadlock:Bool
 /// Tasks ready to run, first come first served, from `head` on.
 ready:List[Int]
 head:Int
+/// Per task: whether a thread runs a step of it now (a wake then only clears `waiting`: the task is
+/// ready again when its step ends).
+active:List[Bool]
 // Per task: its frame (a boxed `||->task.Next[T]`; 0 while it runs or once done), how to
 // run a step of it and how to release its result, the result (boxed), its scope, the next
 // task in the list it waits in, the first task waiting to join it, the next task of its scope.
@@ -167,45 +178,79 @@ clock:|task.Turn,Int|->Int
 }
 const DEADLOCK="deadlock: every task is waiting"
 fn sys_fresh()->task.Sched{
-task.Sched{current:0,deadlock:false,ready:[],head:0,frame:[0],step:[|w,_k|w],release:[|_w,_k|{}],result:[0],done:[false],failed:[false],joined:[true],waiting:[false],scope:[-1],next:[-1],joiners:[-1],sibling:[-1],first:[],last:[],count:[],closed:[],receivers:[],value:[],link:[],free:-1,open:[],closers:[],oldest:[],newest:[],activity:-1,io:[],sockets:[],timers:[],until:[],clock:|_k,_ms|0}
+task.Sched{current:task.sys_zeros(65),running:0,deadlock:false,ready:[],head:0,active:[false],frame:[0],step:[|w,_k|w],release:[|_w,_k|{}],result:[0],done:[false],failed:[false],joined:[true],waiting:[false],scope:[-1],next:[-1],joiners:[-1],sibling:[-1],first:[],last:[],count:[],closed:[],receivers:[],value:[],link:[],free:-1,open:[],closers:[],oldest:[],newest:[],activity:-1,io:[],sockets:[],timers:[],until:[],clock:|_k,_ms|0}
 }
-/// The scheduler, taken out of its word (a fresh one the first time).
+fn sys_zeros(n:Int)->List[Int]{
+var out:List[Int]=[]
+for _i in 0..n{
+out.push(0)
+}
+out
+}
+/// The scheduler, taken out of its word (a fresh one the first time); no other thread has it until
+/// `sys_put`.
 fn sys_state()->task.Sched{
-let w=task.sys_global()
+let w=task.sys_take_word()
 if w==0{
 return task.sys_fresh()
 }
-task.sys_set_global(0)
 task.sys_unbox(w)
 }
 /// Puts the scheduler back.
 fn sys_put(own st:task.Sched){
-task.sys_set_global(task.sys_box(st))
+task.sys_put_word(task.sys_box(st))
+}
+/// The task the running thread steps.
+fn sys_me(st:task.Sched)->Int{
+st.current[task.sys_worker()]
 }
 /// Runs the frame `e` of `main` (or of a test) as task 0, with every task it starts, until it
-/// ends. The compiler calls this from the `main` of a program whose `main` waits.
+/// ends: on this thread and `sys_threads() - 1` more. The compiler calls this from the `main` of a
+/// program whose `main` waits.
 fn sys_run_main(e:||->task.Next[()]){
 var st=task.sys_fresh()
 st.frame[0]=task.sys_box(e)
 st.step[0]=|w,_k|task.sys_step[()](w)
 st.ready.push(0)
 task.sys_put(own st)
+var threads:List[Int]=[]
+for _k in 1..task.sys_threads(){
+threads.push(task.sys_thread(own|_t|task.sys_work()))
+}
+task.sys_work()
+for h in threads{
+let _done:()=task.sys_thread_join(h)
+}
+let _end=task.sys_state()
+}
+/// The loop of each thread: take the first ready task, run a step of it, note what became of it;
+/// until task 0 is done.
+fn sys_work(){
+let me=task.sys_worker()
+var waits=0
 loop{
 var s=task.sys_state()
 if s.done[0]{
 task.sys_put(own s)
 break
 }
-// Tasks waiting for sockets or times: when no task is ready the program waits for the first of
-// them; otherwise it looks at them, without waiting, once per round of the ready queue.
-if(s.io.len()>0 or s.timers.len()>0)and(s.head==0 or s.head>=s.ready.len()){
-s=task.sys_wake_io(own s,s.head>=s.ready.len())
-if s.head>=s.ready.len()and s.timers.len()>0{
+// Tasks waiting for sockets or times: when no task is ready (and none runs) the program waits for
+// the first of them; otherwise it looks at them, without waiting, once per round of the ready queue.
+let none_ready=s.head>=s.ready.len()
+if(s.io.len()>0 or s.timers.len()>0)and(s.head==0 or none_ready){
+let block=none_ready and s.running==0
+s=task.sys_wake_io(own s,block)
+// Other threads ran tasks while this one waited: task 0 may be done.
+if s.done[0]{
+task.sys_put(own s)
+break
+}
+if block and s.head>=s.ready.len()and(s.timers.len()>0 or s.io.len()>0){
 task.sys_put(own s)
 continue
 }
 }
-var next=0
+var next=-1
 if s.head<s.ready.len(){
 next=s.ready[s.head]
 s.head+=1
@@ -213,10 +258,27 @@ if s.head==s.ready.len(){
 s.ready.clear()
 s.head=0
 }
-}else{
+}else if s.running==0{
+// Every task waits: task 0 is resumed to fail.
 s.deadlock=true
+next=0
 }
-s.current=next
+if next<0{
+// The tasks that can run run on other threads: wait for one of them to make another ready.
+task.sys_put(own s)
+waits+=1
+if waits<64{
+task.sys_idle()
+}else{
+// Up to a millisecond between looks once nothing came for a while.
+task.sys_pause(if waits<74{(waits-63)*100000}else{1000000})
+}
+continue
+}
+waits=0
+s.current[me]=next
+s.running+=1
+s.active[next]=true
 let w=s.frame[next]
 s.frame[next]=0
 let step=s.step[next]
@@ -225,6 +287,8 @@ task.sys_put(own s)
 // task ends the program at once).
 let r=if next==0{step(w,task.Turn.Step)}else{task.sys_try_step(step,w,task.Turn.Step,next)}
 var t=task.sys_state()
+t.running-=1
+t.active[next]=false
 if r==0 or r==-1{
 t.done[next]=true
 t.failed[next]=r==-1
@@ -240,14 +304,14 @@ t=task.sys_wake(own t,c)
 }
 }else{
 t.frame[next]=r
-// A task that stops without waiting for anything yields: it is ready again, at the back.
+// A task that stops without waiting for anything (or was woken while its step ran) is ready
+// again, at the back.
 if not t.waiting[next]{
 t.ready.push(next)
 }
 }
 task.sys_put(own t)
 }
-let _end=task.sys_state()
 }
 /// Runs a step of a task whose result is a `T`: 0 when it finished (its result is stored),
 /// otherwise its next frame.
@@ -256,7 +320,7 @@ let e:||->task.Next[T]=task.sys_unbox(w)
 match e(){
 Done(v)=>{
 var st=task.sys_state()
-st.result[st.current]=task.sys_box(v)
+st.result[task.sys_me(st)]=task.sys_send_box(v)
 task.sys_put(own st)
 0
 }
@@ -274,9 +338,9 @@ let _v:T=task.sys_unbox(w)
 /// waits for the other.
 fn sys_wake_io(own from:task.Sched,block:Bool)->task.Sched{
 var st=from
-let clock=st.clock
 var ms=if block{-1}else{0}
 if block and st.timers.len()>0{
+let clock=st.clock
 let now=clock(task.Turn.Step,0)
 var first=st.until[0]
 for u in st.until{
@@ -287,8 +351,42 @@ first=u
 ms=if first<=now{0}else{(first-now+999999)/1000000}
 }
 var woke:List[Int]=[]
+var ready:List[Int]=[]
+if block and ms!=0{
+// A wait of the system: the scheduler is let go meanwhile, so that tasks other threads wake (by their times)
+// run; this thread counts as running, so that no other one waits too or finds a deadlock. Nothing the
+// scheduler holds is used meanwhile (other threads count it): the sockets and their tasks are copies, and
+// what is ready is found again by task, as other threads may have changed the lists.
+var sockets:List[Int]=[]
+var tasks:List[Int]=[]
+for i in 0..st.io.len(){
+sockets.push(st.sockets[i])
+tasks.push(st.io[i])
+}
+st.running+=1
+task.sys_put(own st)
+var ready_tasks:List[Int]=[]
+if tasks.len()>0{
+// With other threads, which may run the tasks it waits for meanwhile (and end the program), a wait for
+// sockets looks again every 10 ms.
+let limit=if(ms<0 or ms>10)and task.sys_threads()>1{10}else{ms}
+for i in task.sys_poll(sockets,limit){
+ready_tasks.push(tasks[i])
+}
+}else if ms>0{
+task.sys_pause(ms*1000000)
+}
+st=task.sys_state()
+st.running-=1
+for i in 0..st.io.len(){
+if ready_tasks.contains(st.io[i]){
+ready.push(i)
+}
+}
+}else if st.io.len()>0{
+ready=task.sys_poll(st.sockets,ms)
+}
 if st.io.len()>0{
-let ready=task.sys_poll(st.sockets,ms)
 if not ready.is_empty(){
 var io:List[Int]=[]
 var sockets:List[Int]=[]
@@ -305,10 +403,9 @@ sockets.push(st.sockets[i])
 st.io=io
 st.sockets=sockets
 }
-}else if ms>0{
-let _now=clock(task.Turn.Step,ms)
 }
 if st.timers.len()>0{
+let clock=st.clock
 let now=clock(task.Turn.Step,0)
 let by_socket=woke.len()
 var timers:List[Int]=[]
@@ -346,7 +443,9 @@ st.sockets=sockets
 }
 for t in woke{
 st.waiting[t]=false
+if not st.active[t]{
 st.ready.push(t)
+}
 }
 st
 }
@@ -354,7 +453,7 @@ st
 /// the time `until` of `sys_now` when it is above 0: `std.net` calls this, then suspends.
 pub fn sys_wait_socket(fd:Int,write:Bool,until:Int){
 var st=task.sys_state()
-let me=st.current
+let me=task.sys_me(st)
 st.io.push(me)
 st.sockets.push(fd*2+if write{1}else{0})
 st.waiting[me]=true
@@ -366,7 +465,7 @@ task.sys_put(own st)
 /// Makes the running task wait until the time `until` of `sys_now`; it suspends next.
 fn sys_wait_until(until:Int){
 var st=task.sys_state()
-let me=st.current
+let me=task.sys_me(st)
 st.waiting[me]=true
 task.sys_put(own task.sys_add_timer(own st,me,until))
 }
@@ -396,7 +495,9 @@ return st
 }
 if st.next[first]<0{
 st.waiting[first]=false
+if not st.active[first]{
 st.ready.push(first)
+}
 return st
 }
 var ids:List[Int]=[]
@@ -410,7 +511,9 @@ t=n
 }
 ids.sort()
 for id in ids{
+if not st.active[id]{
 st.ready.push(id)
+}
 }
 st
 }
@@ -444,7 +547,7 @@ if st.open[scope]==0{
 task.sys_put(own st)
 break
 }
-let me=st.current
+let me=task.sys_me(st)
 st.next[me]=st.closers[scope]
 st.closers[scope]=me
 st.waiting[me]=true
@@ -489,6 +592,7 @@ st.scope.push(scope)
 st.next.push(-1)
 st.joiners.push(-1)
 st.sibling.push(-1)
+st.active.push(false)
 if st.newest[scope]<0{
 st.oldest[scope]=id
 }else{
@@ -519,7 +623,7 @@ task.sys_rethrow(id)
 }
 return task.sys_unbox(w)
 }
-let me=st.current
+let me=task.sys_me(st)
 st.next[me]=st.joiners[id]
 st.joiners[id]=me
 st.waiting[me]=true
@@ -583,7 +687,7 @@ let has=st.count[channel]>0
 task.sys_put(own st)
 return has
 }
-let me=st.current
+let me=task.sys_me(st)
 st.next[me]=st.receivers[channel]
 st.receivers[channel]=me
 st.waiting[me]=true
@@ -621,7 +725,7 @@ r
 /// Waits until some task sends on or closes a channel.
 fn sys_wait_activity()!async{
 var st=task.sys_state()
-let me=st.current
+let me=task.sys_me(st)
 st.next[me]=st.activity
 st.activity=me
 st.waiting[me]=true
@@ -706,3 +810,6 @@ fn sys_put_word(w:Int)
 /// `sys_box` of a value that another task may take on another thread: what it holds is shared first.
 @intrinsic
 fn sys_send_box[T](value:T)->Int
+/// Once threads run, `value` and everything it holds becomes shared (atomic counts).
+@intrinsic
+fn sys_share_all[T](value:T)

@@ -16,7 +16,7 @@ i+=1
 Top-level statements are the body of `main` (then no `fn main`); items may come before or after them.
 
 - A file is a module. `main` is the entry point; it needs no `pub` and no effect list. `siq run file.sq -- args`, `siq build file.sq` (`--target wasm`: WASI, no net/fs/C; `android-arm64`: `.apk`, logcat; `ios-sim`: `.app`).
-- Always in scope: `print(value)` (any `Show` value), `args()`, `arg(i)` (`""` when absent), `min(a,b)`, `max(a,b)`, `abs(n)`, `gcd(a,b)`, `pow(n,e)`; `io.` and `env.` members need no `use`. A local may take these names. `s.int()` is `s.parse_int().unwrap_or(0)`.
+- Always in scope: `print(value)` (any `Show` value), `args()`, `arg(i)` (`""` when absent), `min(a,b)`, `max(a,b)`, `abs(n)`, `gcd(a,b)`, `pow(n,e)`; `io.` and `env.` members need no `use`. A local may take these names.
 - `use std.<module>` imports a library module; members are reached as `module.name`. In a package, `use pkg.net.http` imports `src/net/http.sq`; only its `pub` items are visible.
 - No semicolons: a newline ends a statement. Braces delimit blocks. Write code in the compact layout shown in every block (`siq fmt` makes it): no indentation, no blank lines, a space only where two tokens would otherwise merge (`a+b==c`, `f(x,y)`, `if x{`, `}else{`, but `let x`).
 - Comments: `//`, `///` (documentation).
@@ -43,11 +43,12 @@ No shadowing: a name has one meaning per function (`let x` twice is an error). U
 | `Opt[T]` | `some(x)` or `none` |
 | `Res[T, E]` | `ok(x)` or `err(e)` |
 | `(A, B)` | tuples; `()` is unit |
+| `Shared[T]`, `Atomic[T]` | one value across tasks: `Shared.new(x)`: `get()`, `set(x)`, `update(\|v\| new)`, `read(\|v\| ..)` (no waiting inside); `Atomic.new(0)`: `load`, `store`, `add`, `swap`, `compare_exchange` |
 
-- No implicit conversions. Convert numbers with `x.to[Float]()`, `n.to[I32]()`: floats truncate toward zero; a value that does not fit panics.
+- No implicit conversions. Convert numbers with `x.to[Float]()`: floats truncate; a value that does not fit panics.
 - Integer literals never become floats (`2.0`, not `2`). Overflow, division by zero and out-of-bounds indexing panic; `a.wrap_add(b)`, `wrap_sub`, `wrap_mul` wrap instead.
-- As in Python: `a + b` joins two `Str` or two lists (also `s += t`), `s * n` and `n * xs` repeat (`[0] * n`), `a ** n` is the power (`Int ** Int`, `Float ** Int`; `-2 ** 2` is `-4`; a negative exponent panics).
-- Floats print in the shortest exact form: `0.1`, `1.0`, `1e16`.
+- `a + b` joins two `Str` or two lists, `s * n` and `n * xs` repeat, `a ** n` is the power (`Int ** Int`, `Float ** Int`; `-2 ** 2` is `-4`; a negative exponent panics).
+- Floats print shortest: `0.1`, `1.0`, `1e16`.
 - Strings interpolate with braces: `"total: {a + b}"`. Write `\{` for a literal brace (regex counts too: `"a\{2,5}"`). Strings inside braces need no escaping: `"{xs.join(", ")}"`.
 - `let` binds once; `var` can be reassigned (`=`, `+=`, `-=`, `*=`, `/=`, `%=`).
 - Tuple assignment changes several places at once, the right side first: `(a, b) = (b, a + b)`, `(xs[i], xs[j]) = (xs[j], xs[i])`.
@@ -109,8 +110,8 @@ twice(inc,c)+add(1,2)
 
 - Parameters are read-only by default. `mut p: T` lets the function change the caller's variable; the call says `f(mut x)` and `x` must be a `var`. `own p: T` takes ownership; the call says `f(own x)`.
 - Closures: `|x| x + 1`, `|a, b| { ... }`, `|| 0`. Their type is written `|Int| -> Int`.
-- `_` inside a call argument makes the argument a closure: `xs.map(_ * 2)`, `xs.filter(_ > 3)`, `xs.sort_by(_.len())`, `xs.fold(0, _ + _)` (each `_` is the next parameter). `xs.map(add(_, 1))` is `xs.map(|x| add(x, 1))`. `_` anywhere else, or inside a written closure `|x| ...`, is an error (E0113); in patterns `_` still ignores a value.
-- A closure parameter may destructure a tuple: `pairs.map(|(i, x)| i * x)`; loops too: `for (i, x) in xs.enumerate()`.
+- `_` inside a call argument makes the argument a closure: `xs.map(_ * 2)`, `xs.filter(_ > 3)`, `xs.sort_by(_.len())`, `xs.fold(0, _ + _)` (each `_` is the next parameter). `xs.map(add(_, 1))` is `xs.map(|x| add(x, 1))`. Elsewhere `_` is an error (E0113), but in patterns it ignores a value.
+- A closure parameter may destructure a tuple: `pairs.map(|(i, x)| i * x)`.
 
 ## Structs, enums, matching
 
@@ -298,7 +299,7 @@ Use these, not loops: `xs.sum()`, `xs.prod()`, `xs.max_by(_.len())`, `xs.sort_by
 | `std.fs` | `read_text`, `write_text`, `append_text`, `read_bytes`, `write_bytes`, `remove`, `create_dir`, `list_dir` (all `Res[_, fs.Err]`), `exists(path) -> Bool`; `fs.Err` is `NotFound(path)`, `Denied(path)`, `Exists(path)`, `Other(path, message)` |
 | `std.time` | `now() -> time.Instant`, `elapsed(start) -> time.Duration`, `unix_millis()`, `sleep(d)` (all `!time`); `time.Duration.from_secs(n)` / `from_millis`, `d.secs()` / `millis()`, `plus`, `minus`; `later.since(earlier)` |
 | `std.json` | `parse(text) -> Res[json.Value, json.Err]`, `print(v) -> Str`; `encode(x) -> Str`, `decode[T](text) -> Res[T, json.Err]` for types with `@derive(Json)`, numbers, `Bool`, `Str`, lists, `Opt`; `json.Value` is `Null`, `Boolean(b)`, `Number(x)`, `Text(s)`, `Items(xs)`, `Fields(members)` with `get(key)`, `at(i)`, `as_int()`, `as_float()`, `as_text()`, `as_bool()` |
-| `std.task` | `task.scope(\|s\| ...)` waits for its tasks; `s.spawn(\|\| ...) -> task.Handle[T]`, `h.join() -> T`; `task.channel() -> task.Channel[T]` with `send(x)`, `recv() -> Opt[T]` (`none` once closed), `close()`; `task.yield_now()`; `task.sleep(ms)`; `task.select(channels) -> Opt[(Int, T)]` (first ready); `task.par_map(xs, f)` (in order). Waiting needs `!async` |
+| `std.task` | `task.scope(\|s\| ...)` waits for its tasks; `s.spawn(\|\| ...)`, `h.join()`; `task.channel()` with `send(x)`, `recv()` (`none` once closed), `close()`; `yield_now()`, `sleep(ms)`, `select(channels)`; `par_map`, `par_filter`, `par_reduce`. Tasks use all cores (`SIQ_THREADS=1`: one); `spawn` closures capture only `Send` values. Waiting needs `!async` |
 | `std.math` | `PI`, `E`, `clamp`, `abs_float`, `sqrt` |
 | `std.net` | `connect(host, port)`, `listen(host, port)` -> `Res[_, net.Err]`; `c.read()` (`""` at end), `read_all()`, `write(s)`, `read_bytes()`, `write_bytes(b)`, `close()`; `l.accept()`, `l.port()`; limits: `connect_within(host, port, ms)`, `c.with_timeout(ms)` |
 | `std.http` | `get(url)`, `post(url, text)`, `send(method, url, headers, bytes)` -> `Res[http.Response, _]` (`status`, `text()`, `body` bytes, `header(k)`); `var c=http.client()` keeps connections: `c.get(url)`; `http.listen(host, port)?.serve(\|req\| http.reply(200, text))`; `req.method`, `path`, `query`, `text()` |

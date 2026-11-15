@@ -402,6 +402,42 @@ fn tasks_natively() {
     assert_eq!(same("tasks_chain", "use std.io\nuse std.task\n\npub fn main() !io !async {\n    // Float results, unjoined string results (released at the end of the scope),\n    // and many tasks passing values along a chain of channels.\n    let half = task.scope(|s| {\n        let _ignored = s.spawn(|| \"never joined {1}\")\n        let h = s.spawn(|| 1.0 / 4.0)\n        h.join()\n    })\n    io.print(\"{half}\")\n    let first: task.Channel[Int] = task.channel()\n    var link = first\n    let last = task.scope(|s| {\n        for _i in 0..50 {\n            let from = link\n            let to: task.Channel[Int] = task.channel()\n            let _h = s.spawn(|| {\n                match from.recv() {\n                    some(n) => to.send(n + 1)\n                    none => to.close()\n                }\n            })\n            link = to\n        }\n        first.send(0)\n        let end = link\n        end.recv().unwrap_or(-1)\n    })\n    io.print(\"{last}\")\n}\n"), "0.25\n50\n");
 }
 
+/// Build `src` with leak checks and run it with `SIQ_THREADS` at 2, 4 and 8, three times each: always `want`.
+fn on_threads(name: &str, src: &str, want: &str) {
+    let path = exe(name, src);
+    for threads in ["2", "4", "8"] {
+        for round in 0..3 {
+            let out = Command::new(&path).env("SIQ_THREADS", threads).output().unwrap();
+            let err = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert_eq!((out.status.code(), err.as_str()), (Some(0), ""), "{name} on {threads} threads, run {round}");
+            assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), want, "{name} on {threads} threads, run {round}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+/// The scheduler on several threads (5.1c): programs whose output does not depend on the order in which tasks run
+/// print the same on 2, 4 and 8 threads, run after run, with no leaks: joins, scopes, channels, `select`, results of
+/// several kinds, timed waits, and tasks waiting for sockets.
+#[test]
+fn tasks_run_on_several_threads() {
+    on_threads("threads_tasks", include_str!("lib/threads_tasks.sq"), "3273513\n2,4,6\n0.25\n125500 1000\n14850 200\n60\n");
+    // A deadlock is still found, and a failing task still ends the program.
+    let path = exe("threads_deadlock", "use std.task\npub fn main() !async {\n    let ch: task.Channel[Int] = task.channel()\n    task.scope(|s| {\n        let _h = s.spawn(|| task.sleep(5))\n    })\n    let _x = ch.recv()\n}\n");
+    for threads in ["2", "8"] {
+        let out = Command::new(&path).env("SIQ_THREADS", threads).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n");
+        assert_eq!(out.status.code(), Some(101), "{err}");
+        assert!(err.starts_with("error: deadlock: every task is waiting\n"), "{err}");
+    }
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    on_threads("threads_net", include_str!("lib/net_echo.sq"), "true\necho:hello\necho:wörld\n40005\n3\n127.0.0.1\n10.1.2.3\n");
+    on_threads("threads_net_wait", include_str!("lib/net_wait.sq"), "12 re:0,re:1,re:2,re:3,re:4,re:5,re:6,re:7,re:8,re:9,re:10,re:11 499500\n");
+    on_threads("threads_timeouts", include_str!("lib/net_timeouts.sq"), "[0, 30, 60, 90]\ntrue\nTimeout true\nTimeout late slept\n");
+    // A server with a task per connection, serving clients that run at the same time.
+    on_threads("threads_http", include_str!("lib/http_keepalive.sq"), "1 answer 1, answer 2, answer 3\n2 answer 1, answer 2\n2 answers (true true), closed: true\n40 of 40\ntrue\nPUT 5000 chunked, GET 0 -, POST /e go\nNet(Timeout)\n");
+}
+
 /// A deadlock or a failing task stops the program with a trap.
 #[test]
 fn task_failures_natively() {
