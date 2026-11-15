@@ -120,7 +120,7 @@ pub fn build_elf(prog: &crate::sir::Program, cx: &mut crate::tyctx::TyCtx, targe
         link_dynamic(&native.asm.code, entry, &native.asm.relocs, native.data_size, &native.imports, arm).map_err(|e| vec![e])?
     };
     if opts.debug {
-        add_debug(&mut image, entry, native.asm.code.len(), &native.debug, !arm);
+        add_debug(&mut image, entry, native.asm.code.len(), &native.debug, arm);
     }
     Ok(image)
 }
@@ -132,7 +132,7 @@ pub fn build_freestanding(prog: &crate::sir::Program, cx: &mut crate::tyctx::TyC
     let entry = native.asm.label_pos(native.entry.expect("freestanding target has an entry")).unwrap();
     let mut image = link(&native.asm.code, entry, &native.asm.relocs, native.data_size).map_err(|e| vec![e])?;
     if opts.debug {
-        add_debug(&mut image, entry, native.asm.code.len(), &native.debug, true);
+        add_debug(&mut image, entry, native.asm.code.len(), &native.debug, false);
     }
     Ok(image)
 }
@@ -140,9 +140,8 @@ pub fn build_freestanding(prog: &crate::sir::Program, cx: &mut crate::tyctx::TyC
 /// Append section headers to an image `link` or `link_dynamic` wrote, for debuggers and tools: the
 /// code as `.text`, the DWARF sections (`dwarf::sections`) and a symbol table of the functions. None
 /// of them is loaded. `entry` is the entry point's offset in the code, which tells where the code
-/// starts (file offsets are addresses). AArch64 images have no `.debug_frame` (`frames` false): their
-/// frames are those of the translation, as in Mach-O images.
-pub fn add_debug(o: &mut Vec<u8>, entry: usize, code_len: usize, d: &crate::dwarf::Debug, frames: bool) {
+/// starts (file offsets are addresses). `arm`: the code is AArch64 (its `.debug_frame` too).
+pub fn add_debug(o: &mut Vec<u8>, entry: usize, code_len: usize, d: &crate::dwarf::Debug, arm: bool) {
     let base = u64::from_le_bytes(o[24..32].try_into().unwrap()) - entry as u64;
     let mut shstr = vec![0u8];
     let mut name = |s: &str| {
@@ -162,7 +161,7 @@ pub fn add_debug(o: &mut Vec<u8>, entry: usize, code_len: usize, d: &crate::dwar
         o.extend(data);
         at
     };
-    for (n, data) in crate::dwarf::sections(d, base, code_len as u64, frames) {
+    for (n, data) in crate::dwarf::sections(d, base, code_len as u64, arm) {
         let at = put(o, &data, 8);
         let flags = if n == ".debug_str" { 0x30 } else { 0 };
         headers.push((name(n), 1, flags, 0, at, data.len() as u64, 0, 0, 1, u64::from(n == ".debug_str")));

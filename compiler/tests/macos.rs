@@ -207,6 +207,7 @@ fn debug_information_is_a_segment_of_its_own() {
         at += u32_at(&image, at + 4) as usize;
     }
     assert_eq!(segments, ["__PAGEZERO", "__TEXT", "__DATA", "__DWARF", "__LINKEDIT"]);
+    assert!(image.windows(13).any(|w| w == b"__debug_frame"), "the frames are there");
     assert!(symbols >= 2, "{symbols} symbols");
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {

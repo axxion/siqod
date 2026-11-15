@@ -1737,8 +1737,11 @@ struct Alloc{
 loc:List[Loc]
 saved:List[Int]
 slots:Int
+// AArch64: the callee-saved float registers used (d8-d15, as xmm16-23).
+saved_f:List[Int]
 }
-// Linear scan. Returns the location of every value and the callee-saved registers used.
+// Linear scan. Returns the location of every value, the callee-saved registers used and the frame
+// slots; AArch64 also the callee-saved float registers used.
 fn allocate(ivs:List[Interval],nv:Int,arm:Bool)->Alloc{
 let caller=caller_saved(arm)
 let callee=callee_saved(arm)
@@ -1757,14 +1760,26 @@ for r in callee{
 free_int.push(r)
 }
 var free_f:List[Int]=[2,3,4,5,6,7,8,9,10,11,12]
+// AArch64: floats live across calls take d8-d15, whose low halves callees keep (popped from the end).
+var free_cf:List[Int]=[]
+if arm{
+free_cf=[23,22,21,20,19,18,17,16]
+}
 var used_callee:List[Int]=[]
+var used_f:List[Int]=[]
 for iv in ivs{
 var kept:List[(Int,Int,Loc,Bool,Bool)]=[]
 for a in active{
 if a.0<iv.start{
 match a.2{
 LocReg(r)=>free_int.push(r)
-LocXmm(x)=>free_f.push(x)
+LocXmm(x)=>{
+if x>=16{
+free_cf.push(x)
+}else{
+free_f.push(x)
+}
+}
 LocStack(_)=>{}
 }
 }else{
@@ -1822,8 +1837,15 @@ _=>{}
 }
 if got!=none{
 }else if iv.is_float{
+// The xmm registers are caller-saved: floats live across calls go to the stack (AArch64: to d8-d15;
+// vectors need all 128 bits, which callees do not keep).
 if not iv.crosses_call{
 match free_f.pop(){
+some(x)=>got=some(Loc.LocXmm(x))
+none=>{}
+}
+}else if not iv.wide{
+match free_cf.pop(){
 some(x)=>got=some(Loc.LocXmm(x))
 none=>{}
 }
@@ -1864,7 +1886,7 @@ var ok_=false
 if a.0>iv.stop{
 match a.2{
 LocReg(r)=>ok_=not iv.is_float and(not iv.crosses_call or callee.contains(r))
-LocXmm(_)=>ok_=iv.is_float and not iv.crosses_call
+LocXmm(x)=>ok_=iv.is_float and(not iv.crosses_call or(x>=16 and not iv.wide))
 LocStack(_)=>ok_=false
 }
 }
@@ -1896,12 +1918,17 @@ if callee.contains(r)and not used_callee.contains(r){
 used_callee.push(r)
 }
 }
+LocXmm(x)=>{
+if x>=16 and not used_f.contains(x){
+used_f.push(x)
+}
+}
 _=>{}
 }
 loc.set(iv.value,l)
 active.push((iv.stop,iv.value,l,iv.crosses_call,iv.wide))
 }
-Alloc{loc:loc,saved:used_callee.sorted(),slots:slots}
+Alloc{loc:loc,saved:used_callee.sorted(),slots:slots,saved_f:used_f.sorted()}
 }
 // ------------------------------------------------------------ emission
 struct Gen{
@@ -1914,6 +1941,9 @@ st:runtime.Strings
 f:sir.Func
 loc:List[Loc]
 saved:List[Int]
+// AArch64: the callee-saved float registers used (`allocate`), kept in frame slots from `fsave`.
+saved_f:List[Int]
+fsave:Int
 blocks:Map[Int,Int]
 order:List[Int]
 frame:Int
@@ -1988,6 +2018,187 @@ ends:Map[Int,Int]
 unique:List[Bool]
 // The two frame slots where lanes of a vector are read and written (`v[i]`, `v[i] = x`).
 lane_base:Int
+// A return before the prologue (`leaf_exit`): the entry block's branch then always takes its other side.
+leaf:Opt[LeafExit]
+}
+// A path that returns before the prologue, with nothing saved (AArch64: the return address stays in
+// x30): the entry block only compares integers held in argument registers or constants, and one side of
+// its branch returns one of them without other code. `on_true`: the side taken when the comparison
+// holds (else when it fails); `skip`: that side's block when nothing else jumps to it (it is not
+// emitted), or -1.
+struct LeafExit{
+op:sir.SBin
+x:Int
+y:Int
+signed:Bool
+on_true:Bool
+ret:Int
+skip:Int
+}
+// The condition under which comparison `op` holds after `cmp x, y`.
+fn cond_of(op:sir.SBin,signed:Bool)->Int{
+match op{
+Eq=>x64.CC_E
+Ne=>x64.CC_NE
+Lt=>if signed{x64.CC_L}else{x64.CC_B}
+Le=>if signed{x64.CC_LE}else{x64.CC_BE}
+Gt=>if signed{x64.CC_G}else{x64.CC_A}
+_=>if signed{x64.CC_GE}else{x64.CC_AE}
+}
+}
+// The leaf exit of `f`, if it has one (see `LeafExit`).
+fn leaf_exit(f:sir.Func,has_imm:List[Bool],elided:List[Bool],rets:Map[Int,Int])->Opt[LeafExit]{
+for blk in f.blocks{
+match blk.term{
+some(t)=>{
+if sir.term_successors(t).contains(0){
+return none
+}
+}
+none=>{}
+}
+}
+let entry=f.blocks[0]
+var tys:List[types.Ty]=[]
+for p in entry.params{
+tys.push(f.ty(p))
+}
+let places=plan(tys)
+for v in entry.insts{
+if not elided[v]{
+return none
+}
+}
+let term=entry.term.unwrap_or(sir.Term.TUnreachable)
+match term{
+TBranch(c,t,ta,e,ea)=>{
+if not elided[c]{
+return none
+}
+match f.values[c].def{
+DInst(i)=>{
+match i{
+IBin(op,x,y)=>{
+match class_of(f.ty(x)){
+some(cl)=>{
+match cl{
+ClsInt(it)=>{
+if not is_compare(op) or not leaf_plain(f,has_imm,places,x) or not leaf_plain(f,has_imm,places,y) or(has_imm[x] and has_imm[y]){
+return none
+}
+for side in [(t,ta,true),(e,ea,false)]{
+let r=leaf_returned(f,rets,side.0,side.1)
+if r>=0 and leaf_plain(f,has_imm,places,r){
+var preds=0
+for blk in f.blocks{
+match blk.term{
+some(bt)=>{
+for s in sir.term_successors(bt){
+if s==side.0{
+preds+=1
+}
+}
+}
+none=>{}
+}
+}
+return some(LeafExit{op:op,x:x,y:y,signed:int_signed(it),on_true:side.2,ret:r,skip:if preds==1{side.0}else{-1}})
+}
+}
+}
+_=>{}
+}
+}
+none=>{}
+}
+}
+_=>{}
+}
+}
+DParam(_,_)=>{}
+}
+}
+_=>{}
+}
+none
+}
+// An integer argument of the entry block in a register, or a constant (`leaf_exit`).
+fn leaf_plain(f:sir.Func,has_imm:List[Bool],places:List[Opt[Loc]],v:Int)->Bool{
+match class_of(f.ty(v)){
+some(cl)=>{
+match cl{
+ClsInt(_)=>{}
+_=>{
+return false
+}
+}
+}
+none=>{
+return false
+}
+}
+if has_imm[v]{
+return true
+}
+let params=f.blocks[0].params
+for k in 0..params.len(){
+if params[k]==v{
+match places[k]{
+some(l)=>{
+match l{
+LocReg(_)=>{
+return true
+}
+_=>{
+return false
+}
+}
+}
+none=>{
+return false
+}
+}
+}
+}
+false
+}
+// The value block `b` returns without code of its own when entered with `args`, or -1 (`leaf_exit`).
+fn leaf_returned(f:sir.Func,rets:Map[Int,Int],b:Int,args:List[Int])->Int{
+match rets.get(b){
+some(k)=>{
+return if k<args.len(){args[k]}else{-1}
+}
+none=>{}
+}
+let blk=f.blocks[b]
+if not blk.insts.is_empty(){
+return -1
+}
+match blk.term.unwrap_or(sir.Term.TUnreachable){
+TReturn(v)=>leaf_param(blk.params,args,v)
+TJump(j,jargs)=>{
+match rets.get(j){
+some(k)=>{
+if k<jargs.len(){
+leaf_param(blk.params,args,jargs[k])
+}else{
+-1
+}
+}
+none=> -1
+}
+}
+_=> -1
+}
+}
+// `v`, or the argument passed for it when it is one of `params`.
+fn leaf_param(params:List[Int],args:List[Int],v:Int)->Int{
+for k in 0..params.len(){
+if params[k]==v{
+return if k<args.len(){args[k]}else{-1}
+}
+}
+v
 }
 // The word of the data area where the scheduler of `std.task` keeps its state (`task.sys_global`), after
 // the runtime's data.
@@ -2175,6 +2386,7 @@ loc.push(al.loc[v])
 }
 self.loc=loc
 self.saved=al.saved
+self.saved_f=al.saved_f
 self.blocks=Map.new()
 for b in self.order{
 let l=self.a.new_label()
@@ -2226,7 +2438,8 @@ if sl==none{
 stack_params=true
 }
 }
-self.frameless=al.slots+concat_parts+lane_slots==0 and not stack_params
+self.fsave=al.slots+concat_parts+lane_slots
+self.frameless=self.fsave+al.saved_f.len()==0 and not stack_params
 // A function of plain arithmetic never calls anything, so it needs no aligned stack.
 var simple=true
 for b in self.order{
@@ -2246,7 +2459,8 @@ DParam(_,_)=>simple=false
 }
 self.index=self.tr_funcs.len()
 self.at=0
-self.prologue(al.slots+concat_parts+lane_slots,simple)
+self.leaf=leaf_exit(f,self.has_imm,self.elided,self.rets)
+self.prologue(self.fsave+al.saved_f.len(),simple)
 // The return address sits above the frame, the saved registers and the frame pointer.
 var pushed=self.saved.len()
 if not self.frameless{
@@ -2258,10 +2472,22 @@ fn prologue(mut self,slots:Int,simple:Bool){
 // The canonical frame address is rsp + 8 at the entry, then rbp + 16 (or rsp plus the pushes).
 var steps:List[(Int,dwarf.Step)]=[]
 var cfa=8
+match self.leaf{
+some(l)=>self.emit_leaf_exit(l)
+none=>{}
+}
+// AArch64: x28 is the canonical frame address until `settle` (the pushes are pending), and the return
+// address is in x30 until `fn_entry` stores it.
+let arm=self.a.arm
 self.a.fn_entry()
+if arm{
+steps.push((self.a.pos(),dwarf.Step.SRet(8)))
+}
 if not self.frameless{
 self.a.push(RBP)
+if not arm{
 steps.push((self.a.pos(),dwarf.Step.SCfa(RSP,16)))
+}
 steps.push((self.a.pos(),dwarf.Step.SSaved(RBP,16)))
 self.a.mov_rr(x64.Size.B64,RBP,RSP)
 steps.push((self.a.pos(),dwarf.Step.SCfa(RBP,16)))
@@ -2270,7 +2496,7 @@ cfa=16
 for r in self.saved{
 self.a.push(r)
 cfa+=8
-if self.frameless{
+if self.frameless and not arm{
 steps.push((self.a.pos(),dwarf.Step.SCfa(RSP,cfa)))
 }
 steps.push((self.a.pos(),dwarf.Step.SSaved(r,cfa)))
@@ -2286,15 +2512,98 @@ frame+=8
 }
 if frame>0{
 self.a.alu_ri(x64.ALU_SUB,x64.Size.B64,RSP,frame)
-if self.frameless{
+if self.frameless and not arm{
 steps.push((self.a.pos(),dwarf.Step.SCfa(RSP,cfa+frame)))
 }
 steps.push((self.a.pos(),dwarf.Step.SAlloc(frame)))
 }
 // AArch64: x28 takes the frame now, in the lowest push when it can.
 self.a.settle()
+if arm and self.frameless{
+steps.push((self.a.pos(),dwarf.Step.SCfa(RSP,cfa+frame)))
+}
+for k in 0..self.saved_f.len(){
+let m=self.mem(self.fsave+k)
+self.a.movsd_store(m,self.saved_f[k])
+}
 self.frame=frame
 self.tr_frames.push((self.a.pos(),steps))
+}
+// The leaf exit: the comparison on the argument registers, a jump to the prologue unless it takes the
+// exit, the result in rax and a return.
+fn emit_leaf_exit(mut self,l:LeafExit){
+var tys:List[types.Ty]=[]
+for p in self.f.blocks[0].params{
+tys.push(self.f.ty(p))
+}
+let places=plan(tys)
+let full=self.a.new_label()
+var xr=self.leaf_arg(places,l.x)
+if xr<0{
+self.a.mov_ri(RAX,self.imm[l.x])
+xr=RAX
+}
+let eq=match l.op{
+Eq=>true
+Ne=>true
+_=>false
+}
+if eq and self.has_imm[l.y] and self.imm[l.y]==0{
+// The exit is taken when `x == 0` holds as `op` wants it.
+let is_eq=match l.op{
+Eq=>true
+_=>false
+}
+let exit_on_zero=is_eq==l.on_true
+self.a.jz_cmp(xr,not exit_on_zero,full)
+}else{
+let yr=self.leaf_arg(places,l.y)
+if yr>=0{
+self.a.alu_rr(x64.ALU_CMP,x64.Size.B64,xr,yr)
+}else{
+let c=self.imm[l.y]
+if c>=-2147483648 and c<=2147483647{
+self.a.alu_ri(x64.ALU_CMP,x64.Size.B64,xr,c)
+}else{
+self.a.mov_ri(RCX,c)
+self.a.alu_rr(x64.ALU_CMP,x64.Size.B64,xr,RCX)
+}
+}
+let c=cond_of(l.op,l.signed)
+self.a.jcc(if l.on_true{c^1}else{c},full)
+}
+let rr=self.leaf_arg(places,l.ret)
+if rr>=0{
+self.a.mov_rr(x64.Size.B64,RAX,rr)
+}else{
+self.a.mov_ri(RAX,self.imm[l.ret])
+}
+self.a.leaf_ret()
+self.a.bind(full)
+}
+// The argument register of entry parameter `v` (from `places`), or -1.
+fn leaf_arg(self,places:List[Opt[Loc]],v:Int)->Int{
+let params=self.f.blocks[0].params
+for k in 0..params.len(){
+if params[k]==v{
+match places[k]{
+some(l)=>{
+match l{
+LocReg(r)=>{
+return r
+}
+_=>{
+return -1
+}
+}
+}
+none=>{
+return -1
+}
+}
+}
+}
+-1
 }
 fn emit_function(mut self){
 // Incoming arguments -> entry block parameters.
@@ -2328,9 +2637,14 @@ self.store(p,SCRATCH)
 for k in self.consts{
 self.a.mov_ri(k.1,k.0)
 }
+var skip=-1
+match self.leaf{
+some(l)=>skip=l.skip
+none=>{}
+}
 var order:List[Int]=[]
 for b in self.order{
-if not self.rets.contains(b){
+if not self.rets.contains(b) and b!=skip{
 order.push(b)
 }
 }
@@ -2389,6 +2703,10 @@ self.a.jmp(back)
 }
 }
 fn epilogue(mut self){
+for k in 0..self.saved_f.len(){
+let m=self.mem(self.fsave+k)
+self.a.movsd_load(self.saved_f[k],m)
+}
 if self.frame>0{
 self.a.alu_ri(x64.ALU_ADD,x64.Size.B64,RSP,self.frame)
 }
@@ -2682,6 +3000,20 @@ DParam(_,_)=>{}
 match self.f.blocks[b].term.unwrap_or(sir.Term.TUnreachable){
 TJump(t,args)=>self.go(t,args,next)
 TBranch(c,t,ta,e,ea)=>{
+match self.leaf{
+some(l)=>{
+if b==0{
+// The leaf exit took the other side before the prologue.
+if l.on_true{
+self.go(e,ea,next)
+}else{
+self.go(t,ta,next)
+}
+return
+}
+}
+none=>{}
+}
 var cond=x64.CC_NE
 if self.elided[c]{
 // A comparison used only here: compare and branch on the flags (or, with zero, on the register:
@@ -2902,15 +3234,7 @@ fn compare(mut self,op:sir.SBin,x:Int,y:Int,signed:Bool)->Int{
 let xr=self.src(x,RAX)
 let yo=self.operand(y,RCX)
 self.alu(x64.ALU_CMP,xr,yo)
-var c=x64.CC_AE
-match op{
-Eq=>c=x64.CC_E
-Ne=>c=x64.CC_NE
-Lt=>c=if signed{x64.CC_L}else{x64.CC_B}
-Le=>c=if signed{x64.CC_LE}else{x64.CC_BE}
-Gt=>c=if signed{x64.CC_G}else{x64.CC_A}
-_=>c=if signed{x64.CC_GE}else{x64.CC_AE}
-}
+let c=cond_of(op,signed)
 c
 }
 fn inst(mut self,v:Int,i:sir.Inst){
@@ -5945,7 +6269,7 @@ a.shim=a.new_label()
 let hl=runtime.new_helpers(mut a)
 let sy=sys.new_sys(mut a)
 let nt=netsys.new_net(mut a)
-var g=Gen{cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,has_imm:[],imm:[],elided:[],cold:[],use_rt:rt,rt:runtime.Runtime{print:0,eprint:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0},h:hl,funcs:funcs,drops:[],pending_drops:[],thunks:[],pending_thunks:[],unit_variants:[],sy:sy,uses_sys:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],files:[],index:0,at:0,no_overflow:[],consts:[],ends:Map.new(),unique:[],lane_base:0}
+var g=Gen{cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],saved_f:[],fsave:0,blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,has_imm:[],imm:[],elided:[],cold:[],use_rt:rt,rt:runtime.Runtime{print:0,eprint:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0},h:hl,funcs:funcs,drops:[],pending_drops:[],thunks:[],pending_thunks:[],unit_variants:[],sy:sy,uses_sys:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],files:[],index:0,at:0,no_overflow:[],consts:[],ends:Map.new(),unique:[],lane_base:0,leaf:none}
 return g
 }
 pub const TARGET_LINUX=0

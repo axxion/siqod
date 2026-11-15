@@ -77,7 +77,7 @@ pub fn unwind(d: &crate::dwarf::Debug, base: u32, at: u32) -> (Vec<u8>, Vec<u8>)
                     codes.push(n as u16);
                     codes.push((n >> 16) as u16);
                 }
-                Step::Cfa(..) => {}
+                Step::Cfa(..) | Step::Ret(_) => {}
             }
         }
         for x in [base + f.start, base + f.end, base + xdata_at + xdata.len() as u32] {

@@ -976,6 +976,16 @@ impl Asm {
         self.byte(0xC3);
     }
 
+    /// The return of a Siqod function before its prologue (nothing pushed): AArch64 returns through
+    /// x30, where the call left the return address.
+    pub fn leaf_ret(&mut self) {
+        if self.arm {
+            self.arm_sync();
+            return self.word(a64::ret(a64::LR));
+        }
+        self.byte(0xC3);
+    }
+
     pub fn push(&mut self, r: Reg) {
         if self.arm {
             self.arm_sp_regs(&[r]);

@@ -1499,21 +1499,26 @@ fn is_compare(op: BinOp) -> bool {
     matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
 }
 
-/// Linear scan. Returns the location of every value and the callee-saved registers used.
-fn allocate(ivs: &[Interval], nv: usize, arm: bool) -> (Vec<Loc>, Vec<Reg>, u32) {
+/// Linear scan. Returns the location of every value, the callee-saved registers used and the
+/// frame slots; AArch64 also returns the callee-saved float registers used (d8-d15, as xmm16-23).
+fn allocate(ivs: &[Interval], nv: usize, arm: bool) -> (Vec<Loc>, Vec<Reg>, u32, Vec<u8>) {
     let (caller_saved, callee_saved): (&[Reg], &[Reg]) = if arm { (&ARM_CALLER_SAVED, &ARM_CALLEE_SAVED) } else { (&CALLER_SAVED, &CALLEE_SAVED) };
     let mut loc = vec![Loc::Stack(0); nv];
     let mut slots = 0u32;
     let mut active: Vec<(u32, Value, Loc, bool, bool)> = vec![]; // (end, value, loc, crosses_call, wide)
     let mut free_int: Vec<Reg> = caller_saved.iter().chain(callee_saved.iter()).copied().collect();
     let mut free_f: Vec<u8> = FLOAT_POOL.to_vec();
+    // AArch64: floats live across calls take d8-d15, whose low halves callees keep (popped from the end).
+    let mut free_cf: Vec<u8> = if arm { (16..24).rev().collect() } else { vec![] };
     let mut used_callee = vec![];
+    let mut used_f = vec![];
     for iv in ivs {
         // Expire intervals that ended.
         active.retain(|&(end, _, l, _, _)| {
             if end < iv.start {
                 match l {
                     Loc::Reg(r) => free_int.push(r),
+                    Loc::Xmm(x) if x.0 >= 16 => free_cf.push(x.0),
                     Loc::Xmm(x) => free_f.push(x.0),
                     Loc::Stack(_) => {}
                 }
@@ -1564,8 +1569,15 @@ fn allocate(ivs: &[Interval], nv: usize, arm: bool) -> (Vec<Loc>, Vec<Reg>, u32)
         let got = if hinted.is_some() {
             hinted
         } else if iv.float {
-            // All xmm registers are caller-saved: floats live across calls go to the stack.
-            if iv.crosses_call { None } else { free_f.pop().map(|x| Loc::Xmm(Xmm(x))) }
+            // The xmm registers are caller-saved: floats live across calls go to the stack (AArch64:
+            // to d8-d15; vectors need all 128 bits, which callees do not keep).
+            if !iv.crosses_call {
+                free_f.pop().map(|x| Loc::Xmm(Xmm(x)))
+            } else if !iv.wide {
+                free_cf.pop().map(|x| Loc::Xmm(Xmm(x)))
+            } else {
+                None
+            }
         } else {
             let pick = if iv.crosses_call {
                 free_int.iter().position(|r| callee_saved.contains(r))
@@ -1586,7 +1598,7 @@ fn allocate(ivs: &[Interval], nv: usize, arm: bool) -> (Vec<Loc>, Vec<Reg>, u32)
                         *end > iv.end
                             && match l {
                                 Loc::Reg(r) => !iv.float && (!iv.crosses_call || callee_saved.contains(r)),
-                                Loc::Xmm(_) => iv.float && !iv.crosses_call,
+                                Loc::Xmm(x) => iv.float && (!iv.crosses_call || (x.0 >= 16 && !iv.wide)),
                                 Loc::Stack(_) => false,
                             }
                     })
@@ -1613,11 +1625,18 @@ fn allocate(ivs: &[Interval], nv: usize, arm: bool) -> (Vec<Loc>, Vec<Reg>, u32)
         {
             used_callee.push(r);
         }
+        if let Loc::Xmm(x) = l
+            && x.0 >= 16
+            && !used_f.contains(&x.0)
+        {
+            used_f.push(x.0);
+        }
         loc[iv.value.0 as usize] = l;
         active.push((iv.end, iv.value, l, iv.crosses_call, iv.wide));
     }
     used_callee.sort_by_key(|r| r.0);
-    (loc, used_callee, slots)
+    used_f.sort();
+    (loc, used_callee, slots, used_f)
 }
 
 // ------------------------------------------------------------ emission
@@ -1636,6 +1655,9 @@ struct FnGen<'a> {
     concat_base: u32,
     loc: Vec<Loc>,
     saved: Vec<Reg>,
+    /// AArch64: the callee-saved float registers used (`allocate`), kept in frame slots from `fsave`.
+    saved_f: Vec<u8>,
+    fsave: u32,
     blocks: HashMap<BlockId, Label>,
     order: Vec<BlockId>,
     frame: i32,
@@ -1665,6 +1687,25 @@ struct FnGen<'a> {
     unique: Vec<bool>,
     /// The two frame slots where lanes of a vector are read and written (`v[i]`, `v[i] = x`).
     lane_base: u32,
+    /// A return before the prologue (`leaf_exit`): the entry block's branch then always takes its
+    /// other side.
+    leaf: Option<LeafExit>,
+}
+
+/// A path that returns before the prologue, with nothing saved (AArch64: the return address stays in
+/// x30): the entry block only compares integers held in argument registers or constants, and one
+/// side of its branch returns one of them without other code.
+#[derive(Clone, Copy)]
+struct LeafExit {
+    op: BinOp,
+    x: Value,
+    y: Value,
+    signed: bool,
+    /// The side taken when the comparison holds (else when it fails).
+    on_true: bool,
+    ret: Value,
+    /// That side's block when nothing else jumps to it (it is not emitted).
+    skip: Option<BlockId>,
 }
 
 /// A path that runs rarely and so sits after the function's code.
@@ -1739,7 +1780,7 @@ impl<'a> FnGen<'a> {
             let at = ivs.iter().position(|i| i.start > 0).unwrap_or(ivs.len());
             ivs.insert(at, Interval { value, start: 0, end, float: false, wide: false, crosses_call: calls.iter().any(|&c| c < end), hints: vec![] });
         }
-        let (mut loc, saved, slots) = allocate(&ivs, nv + wanted.len(), a.arm);
+        let (mut loc, saved, slots, saved_f) = allocate(&ivs, nv + wanted.len(), a.arm);
         let consts: Vec<(i64, Reg, u32)> = wanted
             .iter()
             .enumerate()
@@ -1773,14 +1814,16 @@ impl<'a> FnGen<'a> {
         }
         let entry_tys: Vec<TyId> = f.block(f.entry()).params.iter().map(|p| f.ty(*p)).collect();
         let stack_params = plan(cx, &entry_tys).iter().any(|s| s.is_none());
-        let frameless = slots + concat_parts + lane_slots == 0 && !stack_params;
+        let fsave = slots + concat_parts + lane_slots;
+        let frameless = fsave + saved_f.len() as u32 == 0 && !stack_params;
         // A function of plain arithmetic never calls anything, so it needs no aligned stack.
         let simple = order.iter().all(|&b| {
             f.block(b).insts.iter().all(|&v| matches!(&f.values[v.0 as usize].def, ValueDef::Inst(Inst::Const(_) | Inst::Bin(..) | Inst::Un(..))))
         });
         let lane_base = slots + concat_parts;
-        let mut g = FnGen { f, cx, a, funcs, traps, rt, strings, heap, layouts, concat_base: slots, loc, saved, blocks, order, frame: 0, imm, elided, rets, frameless, cold: vec![], index: trace.funcs.len() as u32, trace, files, at: 0, no_overflow, consts, ends, unique, lane_base };
-        g.prologue(slots + concat_parts + lane_slots, simple);
+        let leaf = leaf_exit(f, cx, &imm, &elided, &rets);
+        let mut g = FnGen { f, cx, a, funcs, traps, rt, strings, heap, layouts, concat_base: slots, loc, saved, saved_f, fsave, blocks, order, frame: 0, imm, elided, rets, frameless, cold: vec![], index: trace.funcs.len() as u32, trace, files, at: 0, no_overflow, consts, ends, unique, lane_base, leaf };
+        g.prologue(fsave + g.saved_f.len() as u32, simple);
         // The return address sits above the frame, the saved registers and the frame pointer.
         let depth = g.frame as u32 + 8 * (g.saved.len() as u32 + u32::from(!g.frameless));
         g.trace.funcs.push((f.name.clone(), depth, 0, 0));
@@ -1837,10 +1880,21 @@ impl<'a> FnGen<'a> {
         // The canonical frame address is rsp + 8 at the entry, then rbp + 16 (or rsp plus the pushes).
         let mut steps = vec![];
         let mut cfa = 8;
+        if let Some(l) = self.leaf {
+            self.emit_leaf_exit(l);
+        }
+        // AArch64: x28 is the canonical frame address until `settle` (the pushes are pending), and the
+        // return address is in x30 until `fn_entry` stores it.
+        let arm = self.a.arm;
         self.a.fn_entry();
+        if arm {
+            steps.push((self.a.pos() as u32, Step::Ret(8)));
+        }
         if !self.frameless {
             self.a.push(Reg::RBP);
-            steps.push((self.a.pos() as u32, Step::Cfa(Reg::RSP, 16)));
+            if !arm {
+                steps.push((self.a.pos() as u32, Step::Cfa(Reg::RSP, 16)));
+            }
             steps.push((self.a.pos() as u32, Step::Saved(Reg::RBP, 16)));
             self.a.mov_rr(Size::B64, Reg::RBP, Reg::RSP);
             steps.push((self.a.pos() as u32, Step::Cfa(Reg::RBP, 16)));
@@ -1849,7 +1903,7 @@ impl<'a> FnGen<'a> {
         for r in self.saved.clone() {
             self.a.push(r);
             cfa += 8;
-            if self.frameless {
+            if self.frameless && !arm {
                 steps.push((self.a.pos() as u32, Step::Cfa(Reg::RSP, cfa)));
             }
             steps.push((self.a.pos() as u32, Step::Saved(r, cfa)));
@@ -1862,15 +1916,70 @@ impl<'a> FnGen<'a> {
         }
         if frame > 0 {
             self.a.alu_ri(Alu::Sub, Size::B64, Reg::RSP, frame);
-            if self.frameless {
+            if self.frameless && !arm {
                 steps.push((self.a.pos() as u32, Step::Cfa(Reg::RSP, cfa + frame as u32)));
             }
             steps.push((self.a.pos() as u32, Step::Alloc(frame as u32)));
         }
         // AArch64: x28 takes the frame now, in the lowest push when it can.
         self.a.settle();
+        if arm && self.frameless {
+            steps.push((self.a.pos() as u32, Step::Cfa(Reg::RSP, cfa + frame as u32)));
+        }
+        for (k, x) in self.saved_f.clone().into_iter().enumerate() {
+            let m = self.mem(self.fsave + k as u32);
+            self.a.movsd_store(m, Xmm(x));
+        }
         self.frame = frame;
         self.trace.frames.push((self.a.pos() as u32, steps));
+    }
+
+    /// The leaf exit: the comparison on the argument registers, a jump to the prologue unless it
+    /// takes the exit, the result in rax and a return.
+    fn emit_leaf_exit(&mut self, l: LeafExit) {
+        let entry_tys: Vec<TyId> = self.f.block(self.f.entry()).params.iter().map(|p| self.f.ty(*p)).collect();
+        let places = plan(self.cx, &entry_tys);
+        let params = self.f.block(self.f.entry()).params.clone();
+        let arg = |v: Value| -> Option<Reg> {
+            let k = params.iter().position(|p| *p == v)?;
+            match places[k] {
+                Some(Loc::Reg(r)) => Some(r),
+                _ => None,
+            }
+        };
+        let full = self.a.new_label();
+        let xr = match arg(l.x) {
+            Some(r) => r,
+            None => {
+                self.a.mov_ri(Reg::RAX, self.imm[l.x.0 as usize].unwrap());
+                Reg::RAX
+            }
+        };
+        if matches!(l.op, BinOp::Eq | BinOp::Ne) && self.imm[l.y.0 as usize] == Some(0) {
+            // The exit is taken when `x == 0` holds as `op` wants it.
+            let exit_on_zero = (l.op == BinOp::Eq) == l.on_true;
+            self.a.jz_cmp(xr, !exit_on_zero, full);
+        } else {
+            match (arg(l.y), self.imm[l.y.0 as usize]) {
+                (Some(r), _) => self.a.alu_rr(Alu::Cmp, Size::B64, xr, r),
+                (None, Some(c)) => match i32::try_from(c) {
+                    Ok(c32) => self.a.alu_ri(Alu::Cmp, Size::B64, xr, c32),
+                    Err(_) => {
+                        self.a.mov_ri(Reg::RCX, c);
+                        self.a.alu_rr(Alu::Cmp, Size::B64, xr, Reg::RCX);
+                    }
+                },
+                (None, None) => unreachable!("leaf exits compare arguments and constants"),
+            }
+            let c = cond_of(l.op, l.signed);
+            self.a.jcc(if l.on_true { invert(c) } else { c }, full);
+        }
+        match arg(l.ret) {
+            Some(r) => self.a.mov_rr(Size::B64, Reg::RAX, r),
+            None => self.a.mov_ri(Reg::RAX, self.imm[l.ret.0 as usize].unwrap()),
+        }
+        self.a.leaf_ret();
+        self.a.bind(full);
     }
 
     fn emit_function(&mut self) {
@@ -1901,7 +2010,8 @@ impl<'a> FnGen<'a> {
         for (c, r, _) in self.consts.clone() {
             self.a.mov_ri(r, c);
         }
-        let order: Vec<BlockId> = self.order.iter().copied().filter(|b| !self.rets.contains_key(b)).collect();
+        let skip = self.leaf.and_then(|l| l.skip);
+        let order: Vec<BlockId> = self.order.iter().copied().filter(|b| !self.rets.contains_key(b) && Some(*b) != skip).collect();
         // Targets of back edges start on a 16-byte boundary.
         let mut headers = vec![];
         for (i, &b) in order.iter().enumerate() {
@@ -1946,6 +2056,10 @@ impl<'a> FnGen<'a> {
     }
 
     fn epilogue(&mut self) {
+        for (k, x) in self.saved_f.clone().into_iter().enumerate() {
+            let m = self.mem(self.fsave + k as u32);
+            self.a.movsd_load(Xmm(x), m);
+        }
         if self.frame > 0 {
             self.a.alu_ri(Alu::Add, Size::B64, Reg::RSP, self.frame);
         }
@@ -2219,6 +2333,14 @@ impl<'a> FnGen<'a> {
         }
         match self.f.block(b).term.clone().unwrap() {
             Term::Jump(t, args) => self.go(t, &args, next),
+            Term::Branch(_, t, ta, e, ea) if b == self.f.entry() && self.leaf.is_some() => {
+                // The leaf exit took the other side before the prologue.
+                if self.leaf.unwrap().on_true {
+                    self.go(e, &ea, next)
+                } else {
+                    self.go(t, &ta, next)
+                }
+            }
             Term::Branch(c, t, ta, e, ea) => {
                 let cond = if self.elided[c.0 as usize] {
                     // A comparison used only here: compare and branch on the flags (or, with zero, on
@@ -2404,18 +2526,7 @@ impl<'a> FnGen<'a> {
         let xr = self.src(x, Reg::RAX);
         let yo = self.operand(y, Reg::RCX);
         self.alu(Alu::Cmp, xr, yo);
-        match (op, signed) {
-            (BinOp::Eq, _) => Cond::E,
-            (BinOp::Ne, _) => Cond::Ne,
-            (BinOp::Lt, true) => Cond::L,
-            (BinOp::Le, true) => Cond::Le,
-            (BinOp::Gt, true) => Cond::G,
-            (BinOp::Ge, true) => Cond::Ge,
-            (BinOp::Lt, false) => Cond::B,
-            (BinOp::Le, false) => Cond::Be,
-            (BinOp::Gt, false) => Cond::A,
-            _ => Cond::Ae,
-        }
+        cond_of(op, signed)
     }
 
     fn inst(&mut self, v: Value, inst: Inst) {
@@ -3227,6 +3338,76 @@ fn magic(d: u64) -> (i64, u32) {
         }
     }
     (q2.wrapping_add(1) as i64, p - 64)
+}
+
+/// The condition under which comparison `op` holds after `cmp x, y`.
+fn cond_of(op: BinOp, signed: bool) -> Cond {
+    match (op, signed) {
+        (BinOp::Eq, _) => Cond::E,
+        (BinOp::Ne, _) => Cond::Ne,
+        (BinOp::Lt, true) => Cond::L,
+        (BinOp::Le, true) => Cond::Le,
+        (BinOp::Gt, true) => Cond::G,
+        (BinOp::Ge, true) => Cond::Ge,
+        (BinOp::Lt, false) => Cond::B,
+        (BinOp::Le, false) => Cond::Be,
+        (BinOp::Gt, false) => Cond::A,
+        _ => Cond::Ae,
+    }
+}
+
+/// The leaf exit of `f`, if it has one (see `LeafExit`).
+fn leaf_exit(f: &Func, cx: &TyCtx, imm: &[Option<i64>], elided: &[bool], rets: &HashMap<BlockId, usize>) -> Option<LeafExit> {
+    let entry = f.block(f.entry());
+    if f.blocks.iter().any(|b| b.term.as_ref().is_some_and(|t| t.successors().contains(&f.entry()))) {
+        return None;
+    }
+    let tys: Vec<TyId> = entry.params.iter().map(|p| f.ty(*p)).collect();
+    let places = plan(cx, &tys);
+    let int = |v: Value| matches!(class_of(cx, f.ty(v)), Some(Class::Int(_)));
+    // An integer argument in a register, or a constant.
+    let plain = |v: Value| int(v) && (imm[v.0 as usize].is_some() || entry.params.iter().position(|p| *p == v).is_some_and(|k| matches!(places[k], Some(Loc::Reg(_)))));
+    if !entry.insts.iter().all(|v| elided[v.0 as usize]) {
+        return None;
+    }
+    let Some(Term::Branch(c, t, ta, e, ea)) = &entry.term else { return None };
+    if !elided[c.0 as usize] {
+        return None;
+    }
+    let ValueDef::Inst(Inst::Bin(op, x, y)) = f.values[c.0 as usize].def.clone() else { return None };
+    let Some(Class::Int(it)) = class_of(cx, f.ty(x)) else { return None };
+    if !is_compare(op) || !plain(x) || !plain(y) || (imm[x.0 as usize].is_some() && imm[y.0 as usize].is_some()) {
+        return None;
+    }
+    // The value a side returns without code of its own.
+    let returned = |b: BlockId, args: &[Value]| -> Option<Value> {
+        if let Some(&k) = rets.get(&b) {
+            return args.get(k).copied();
+        }
+        let blk = f.block(b);
+        if !blk.insts.is_empty() {
+            return None;
+        }
+        let param = |v: Value| blk.params.iter().position(|p| *p == v).map_or(Some(v), |k| args.get(k).copied());
+        match blk.term.as_ref()? {
+            Term::Return(v) => param(*v),
+            Term::Jump(j, jargs) => {
+                let k = *rets.get(j)?;
+                param(*jargs.get(k)?)
+            }
+            _ => None,
+        }
+    };
+    for (side, args, on_true) in [(*t, ta, true), (*e, ea, false)] {
+        if let Some(r) = returned(side, args)
+            && plain(r)
+        {
+            let preds: usize = f.blocks.iter().filter_map(|b| b.term.as_ref()).map(|t| t.successors().iter().filter(|s| **s == side).count()).sum();
+            let skip = (preds == 1).then_some(side);
+            return Some(LeafExit { op, x, y, signed: it.signed(), on_true, ret: r, skip });
+        }
+    }
+    None
 }
 
 fn invert(c: Cond) -> Cond {

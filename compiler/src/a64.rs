@@ -28,9 +28,16 @@ pub const LR: u32 = 30;
 pub const FT: u32 = 31;
 
 /// AArch64 register of an XMM register: xmm0-7 are the AAPCS64 argument
-/// registers v0-v7, xmm8-15 the caller-saved v16-v23.
+/// registers v0-v7, xmm8-15 the caller-saved v16-v23; past them, the allocation of AArch64 has
+/// xmm16-23 for v8-v15, whose low halves callees keep.
 pub fn fpr(x: u8) -> u32 {
-    if x < 8 { x as u32 } else { x as u32 + 8 }
+    if x < 8 {
+        x as u32
+    } else if x < 16 {
+        x as u32 + 8
+    } else {
+        x as u32 - 8
+    }
 }
 
 // Condition codes.

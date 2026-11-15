@@ -1,17 +1,21 @@
-// Debug information for debuggers (`build -g`), as `compiler/src/dwarf.rs`: DWARF 4 for ELF. One
-// compile unit covers the program's code: `.debug_info` names each function with its code range,
-// `.debug_line` maps code to file and line (the prologue taking the first line of the body),
+// Debug information for debuggers (`build -g`), as `compiler/src/dwarf.rs`: DWARF 4 for ELF and
+// Mach-O. One compile unit covers the program's code: `.debug_info` names each function with its code
+// range, `.debug_line` maps code to file and line (the prologue taking the first line of the body),
 // `.debug_frame` says where the return address and the saved registers are. Epilogues are not
-// described.
+// described. On AArch64 the stack pointer of the frames is x28 (the translation's), the return address
+// arrives in x30, and the caller's x28 is the canonical frame address.
+use pkg.a64
 use pkg.bytes
 use pkg.sir
 // How an instruction of a prologue moves the frame: the canonical frame address (the stack pointer
 // before the call) is the register plus the offset, the register is saved that many bytes below it
-// (by a `push`), or the stack pointer goes down that many bytes (`sub rsp`).
+// (by a `push`), the stack pointer goes down that many bytes (`sub rsp`), or (AArch64) the return
+// address (x30) is saved that many bytes below the canonical frame address.
 pub enum Step{
 SCfa(Int,Int)
 SSaved(Int,Int)
 SAlloc(Int)
+SRet(Int)
 }
 // A compiled function: its name, code offsets (start, body after the prologue, end) and prologue.
 pub struct DFunc{
@@ -28,8 +32,11 @@ pub funcs:List[DFunc]
 pub lines:List[(Int,Int,Int)]
 pub files:List[Str]
 }
-// DWARF number of an x86-64 register.
-fn dwarf_reg(r:Int)->Int{
+// DWARF number of an x86-64 register, or of the AArch64 register the translation gives it.
+fn dwarf_reg(r:Int,arm:Bool)->Int{
+if arm{
+return a64.gpr(r)
+}
 [0,2,1,3,7,6,4,5,8,9,10,11,12,13,14,15][r]
 }
 pub fn uleb(mut o:List[Int],n:Int){
@@ -63,9 +70,9 @@ strs.push(0)
 at
 }
 // The DWARF sections of a program whose code starts at address `base` and is `len` bytes long, as
-// (name, contents): `.debug_abbrev`, `.debug_info`, `.debug_line`, `.debug_str` and, with `frame`,
-// `.debug_frame` (the prologues are x86-64 ones).
-pub fn sections(d:Debug,base:Int,len:Int,frame:Bool)->List[(Str,List[Int])]{
+// (name, contents): `.debug_abbrev`, `.debug_info`, `.debug_line`, `.debug_str` and `.debug_frame` (of
+// AArch64 code with `arm`).
+pub fn sections(d:Debug,base:Int,len:Int,arm:Bool)->List[(Str,List[Int])]{
 var strs:List[Int]=[]
 // Abbreviations: 1 the compile unit, 2 a function.
 var abbrev:List[Int]=[]
@@ -101,11 +108,7 @@ info.push(0x9C)
 }
 info.push(0)
 bytes.patch32(mut info,0,info.len()-4)
-var out=[(".debug_abbrev",abbrev),(".debug_info",info),(".debug_line",line_program(d,base,len)),(".debug_str",strs)]
-if frame{
-out.push((".debug_frame",frames(d,base)))
-}
-out
+[(".debug_abbrev",abbrev),(".debug_info",info),(".debug_line",line_program(d,base,len)),(".debug_str",strs),(".debug_frame",frames(d,base,arm))]
 }
 // The rows of the line table: (code offset, file + 1, line, end of the prologue), in order.
 fn rows(d:Debug,len:Int)->List[(Int,Int,Int,Bool)]{
@@ -219,17 +222,28 @@ bytes.put32(mut o,b.len())
 bytes.put_all(mut o,b)
 }
 // `.debug_frame`: a common entry (the return address at the canonical frame address minus 8, which
-// is rsp + 8 at the entry), then each function's prologue.
-fn frames(d:Debug,base:Int)->List[Int]{
+// is rsp + 8 at the entry; AArch64: the address is x28 and the return address in x30), then each
+// function's prologue.
+fn frames(d:Debug,base:Int,arm:Bool)->List[Int]{
 var o:List[Int]=[]
 var cie:List[Int]=[]
 bytes.put32(mut cie,0xFFFFFFFF)
+if arm{
+// Version 1, no augmentation, code alignment 4, data alignment -8, return address in x30;
+// DW_CFA_def_cfa x28, 0; DW_CFA_val_offset x28, 0 (the caller's x28 is the address);
+// DW_CFA_same_value x30 and sp (the real stack pointer, which the code leaves alone).
+for b in[1,0,4,0x78,30,0x0C,28,0,0x14,28,0,0x08,30,0x08,31]{
+cie.push(b)
+}
+}else{
 // Version 1, no augmentation, code alignment 1, data alignment -8, return address in register 16;
 // DW_CFA_def_cfa rsp, 8; DW_CFA_offset rip, 8.
 for b in[1,0,1,0x78,16,0x0C,7,8,0x90,1]{
 cie.push(b)
 }
+}
 frame_entry(mut o,cie)
+let unit=if arm{4}else{1}
 for f in d.funcs{
 var fde:List[Int]=[]
 bytes.put32(mut fde,0)
@@ -238,7 +252,7 @@ bytes.put64(mut fde,f.end-f.start)
 var at=f.start
 for st in f.steps{
 if st.0>at{
-let delta=st.0-at
+let delta=(st.0-at)/unit
 if delta<64{
 // DW_CFA_advance_loc
 fde.push(0x40|delta)
@@ -252,11 +266,15 @@ at=st.0
 match st.1{
 SCfa(r,off)=>{
 fde.push(0x0C)
-fde.push(dwarf_reg(r))
+fde.push(dwarf_reg(r,arm))
 uleb(mut fde,off)
 }
 SSaved(r,off)=>{
-fde.push(0x80|dwarf_reg(r))
+fde.push(0x80|dwarf_reg(r,arm))
+uleb(mut fde,off/8)
+}
+SRet(off)=>{
+fde.push(0x80|30)
 uleb(mut fde,off/8)
 }
 SAlloc(_)=>{}

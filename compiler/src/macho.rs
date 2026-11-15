@@ -84,9 +84,8 @@ fn cmd_size(path: &str) -> usize {
 
 /// Link code into a Mach-O executable. `imports` are (library, function) per
 /// import symbol; relocations refer to them or to the data section. With `debug`, the
-/// image also has the functions as local symbols and the DWARF sections (`dwarf::sections`,
-/// without frames: the AArch64 frames are the translation's) in a `__DWARF` segment before
-/// `__LINKEDIT`, which is not loaded.
+/// image also has the functions as local symbols and the DWARF sections (`dwarf::sections`, with
+/// the AArch64 frames over x28) in a `__DWARF` segment before `__LINKEDIT`, which is not loaded.
 pub fn link(code: &[u8], entry: usize, relocs: &[Reloc], data_size: u32, imports: &[(String, String)], debug: Option<&crate::dwarf::Debug>) -> Result<Vec<u8>, String> {
     let mut dylibs: Vec<String> = vec![];
     for (lib, _) in imports {
@@ -95,7 +94,7 @@ pub fn link(code: &[u8], entry: usize, relocs: &[Reloc], data_size: u32, imports
             dylibs.push(d);
         }
     }
-    let dwarf_names = [".debug_abbrev", ".debug_info", ".debug_line", ".debug_str"];
+    let dwarf_names = [".debug_abbrev", ".debug_info", ".debug_line", ".debug_str", ".debug_frame"];
     let dwarf_cmd = if debug.is_some() { 72 + 80 * dwarf_names.len() } else { 0 };
     let ncmds = 11 + dylibs.len() as u32 + u32::from(debug.is_some());
     let sizeofcmds = 72 + 152 + 232 + dwarf_cmd + 72 + 16 + 24 + 80 + 32 + 24 + 24 + 16 + dylibs.iter().map(|d| cmd_size(d)).sum::<usize>();
@@ -112,7 +111,7 @@ pub fn link(code: &[u8], entry: usize, relocs: &[Reloc], data_size: u32, imports
     let mut dwarf = vec![];
     let mut dwarf_at = vec![];
     if let Some(d) = debug {
-        for (_, data) in crate::dwarf::sections(d, BASE + code_off as u64, code.len() as u64, false) {
+        for (_, data) in crate::dwarf::sections(d, BASE + code_off as u64, code.len() as u64, true) {
             while dwarf.len() % 8 != 0 {
                 dwarf.push(0);
             }

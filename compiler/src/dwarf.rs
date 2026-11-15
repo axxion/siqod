@@ -1,11 +1,12 @@
-//! Debug information for debuggers (`siq build -g`): DWARF 4 for ELF.
+//! Debug information for debuggers (`siq build -g`): DWARF 4 for ELF and Mach-O.
 //!
 //! One compile unit covers the program's code. `.debug_info` names each function with its code
 //! range, `.debug_line` maps code to file and line (where the line of the SIR values changes, the
 //! prologue taking the first line of the body), `.debug_frame` says where the return address and
 //! the saved registers are (the frame pointer after the prologue, or the stack pointer plus the
 //! pushes). Epilogues are not described: a debugger stopped on the last instructions of a function
-//! may show a wrong caller.
+//! may show a wrong caller. On AArch64 the stack pointer of the frames is x28 (the translation's),
+//! the return address arrives in x30, and the caller's x28 is the canonical frame address.
 
 use crate::sir::SrcFile;
 use crate::x64::Reg;
@@ -19,6 +20,8 @@ pub enum Step {
     Saved(Reg, u32),
     /// The stack pointer goes down this many bytes (`sub rsp`).
     Alloc(u32),
+    /// AArch64: the return address (x30) is saved this many bytes below the canonical frame address.
+    Ret(u32),
 }
 
 /// A compiled function: its name, code offsets (start, body after the prologue, end) and prologue.
@@ -53,8 +56,11 @@ impl Debug {
     }
 }
 
-/// DWARF number of an x86-64 register.
-fn dwarf_reg(r: Reg) -> u8 {
+/// DWARF number of an x86-64 register, or of the AArch64 register the translation gives it.
+fn dwarf_reg(r: Reg, arm: bool) -> u8 {
+    if arm {
+        return crate::a64::GPR[r.0 as usize] as u8;
+    }
     [0, 2, 1, 3, 7, 6, 4, 5, 8, 9, 10, 11, 12, 13, 14, 15][r.0 as usize]
 }
 
@@ -93,9 +99,9 @@ fn put64(o: &mut Vec<u8>, v: u64) {
 }
 
 /// The DWARF sections of a program whose code starts at address `base` and is `len` bytes long, as
-/// (name, contents): `.debug_abbrev`, `.debug_info`, `.debug_line`, `.debug_str` and, with `frame`,
-/// `.debug_frame` (the prologues are x86-64 ones).
-pub fn sections(d: &Debug, base: u64, len: u64, frame: bool) -> Vec<(&'static str, Vec<u8>)> {
+/// (name, contents): `.debug_abbrev`, `.debug_info`, `.debug_line`, `.debug_str` and `.debug_frame`
+/// (of AArch64 code with `arm`).
+pub fn sections(d: &Debug, base: u64, len: u64, arm: bool) -> Vec<(&'static str, Vec<u8>)> {
     let mut strs: Vec<u8> = vec![];
     let mut str_at = |s: &str| -> u32 {
         let at = strs.len() as u32;
@@ -140,11 +146,7 @@ pub fn sections(d: &Debug, base: u64, len: u64, frame: bool) -> Vec<(&'static st
     info.push(0);
     let n = info.len() as u32 - 4;
     info[..4].copy_from_slice(&n.to_le_bytes());
-    let mut out = vec![(".debug_abbrev", abbrev), (".debug_info", info), (".debug_line", line_program(d, base, len)), (".debug_str", strs)];
-    if frame {
-        out.push((".debug_frame", frames(d, base)));
-    }
-    out
+    vec![(".debug_abbrev", abbrev), (".debug_info", info), (".debug_line", line_program(d, base, len)), (".debug_str", strs), (".debug_frame", frames(d, base, arm))]
 }
 
 /// The rows of the line table: (code offset, file + 1, line, end of the prologue), in order.
@@ -237,8 +239,9 @@ fn line_program(d: &Debug, base: u64, len: u64) -> Vec<u8> {
 }
 
 /// `.debug_frame`: a common entry (the return address at the canonical frame address minus 8, which
-/// is rsp + 8 at the entry), then each function's prologue.
-fn frames(d: &Debug, base: u64) -> Vec<u8> {
+/// is rsp + 8 at the entry; AArch64: the address is x28 and the return address in x30), then each
+/// function's prologue.
+fn frames(d: &Debug, base: u64, arm: bool) -> Vec<u8> {
     let mut o = vec![];
     let entry = |o: &mut Vec<u8>, body: &[u8]| {
         let mut body = body.to_vec();
@@ -250,11 +253,19 @@ fn frames(d: &Debug, base: u64) -> Vec<u8> {
     };
     let mut cie = vec![];
     put32(&mut cie, 0xFFFF_FFFF);
-    // Version 1, no augmentation, code alignment 1, data alignment -8, return address in register 16.
-    cie.extend([1, 0, 1, 0x78, 16]);
-    // DW_CFA_def_cfa rsp, 8; DW_CFA_offset rip, 8.
-    cie.extend([0x0C, 7, 8, 0x90, 1]);
+    if arm {
+        // Version 1, no augmentation, code alignment 4, data alignment -8, return address in x30;
+        // DW_CFA_def_cfa x28, 0; DW_CFA_val_offset x28, 0 (the caller's x28 is the address);
+        // DW_CFA_same_value x30 and sp (the real stack pointer, which the code leaves alone).
+        cie.extend([1, 0, 4, 0x78, 30, 0x0C, 28, 0, 0x14, 28, 0, 0x08, 30, 0x08, 31]);
+    } else {
+        // Version 1, no augmentation, code alignment 1, data alignment -8, return address in register 16.
+        cie.extend([1, 0, 1, 0x78, 16]);
+        // DW_CFA_def_cfa rsp, 8; DW_CFA_offset rip, 8.
+        cie.extend([0x0C, 7, 8, 0x90, 1]);
+    }
     entry(&mut o, &cie);
+    let unit = if arm { 4 } else { 1 };
     for f in &d.funcs {
         let mut fde = vec![];
         put32(&mut fde, 0);
@@ -263,7 +274,7 @@ fn frames(d: &Debug, base: u64) -> Vec<u8> {
         let mut at = f.start;
         for &(pos, step) in &f.steps {
             if pos > at {
-                let delta = pos - at;
+                let delta = (pos - at) / unit;
                 if delta < 64 {
                     fde.push(0x40 | delta as u8); // DW_CFA_advance_loc
                 } else {
@@ -274,11 +285,15 @@ fn frames(d: &Debug, base: u64) -> Vec<u8> {
             }
             match step {
                 Step::Cfa(r, off) => {
-                    fde.extend([0x0C, dwarf_reg(r)]);
+                    fde.extend([0x0C, dwarf_reg(r, arm)]);
                     uleb(&mut fde, off as u64);
                 }
                 Step::Saved(r, off) => {
-                    fde.push(0x80 | dwarf_reg(r));
+                    fde.push(0x80 | dwarf_reg(r, arm));
+                    uleb(&mut fde, (off / 8) as u64);
+                }
+                Step::Ret(off) => {
+                    fde.push(0x80 | 30);
                     uleb(&mut fde, (off / 8) as u64);
                 }
                 Step::Alloc(_) => {}

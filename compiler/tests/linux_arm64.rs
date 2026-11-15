@@ -258,8 +258,8 @@ fn crashes_end_with_a_message_and_a_trace() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `-g`: section headers with the functions as symbols and the DWARF sections (no `.debug_frame`:
-/// the frames are the translation's), after an image that is otherwise the one without `-g`.
+/// `-g`: section headers with the functions as symbols and the DWARF sections (`.debug_frame` with the
+/// rules over x28), after an image that is otherwise the one without `-g`.
 #[test]
 fn debug_information_follows_the_image() {
     let text = "use std.io\nfn down(n: Int) -> Int !io {\n    io.print(\"{n}\")\n    if n == 0 { 0 } else { down(n - 1) + 1 }\n}\npub fn main() !io {\n    io.print(\"{down(2)}\")\n}\n";
@@ -276,10 +276,9 @@ fn debug_information_follows_the_image() {
             String::from_utf8_lossy(&image[at..end]).to_string()
         })
         .collect();
-    for n in [".text", ".debug_info", ".debug_line", ".symtab"] {
+    for n in [".text", ".debug_info", ".debug_line", ".debug_frame", ".symtab"] {
         assert!(names.iter().any(|x| x == n), "{n} in {names:?}");
     }
-    assert!(!names.iter().any(|x| x == ".debug_frame"), "{names:?}");
     if let Some(runner) = runner() {
         let dir = std::env::temp_dir().join(format!("siqod-arm64-debug-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

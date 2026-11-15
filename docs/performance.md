@@ -412,3 +412,25 @@ Before the fast paths now inlined (a product of two 32-bit values without the ru
 | sort | 0.042 | 0.042 | 0.067 | 0.63x | 0.62x | 877 | 877 | 671 |
 
 A call of `fib` lost the `sub` and `add` of x28 (two of 17 instructions), without a change in time: they did not wait on anything. The `cbz` of the probe loops gives `mapget` 2.6% fewer instructions; the calls of runtime helpers with one `bl` (instead of `adr`, `str`, `bl`) about 1% in `counts`. Taken separately (same method, s1 -> s2 -> s3 in two runs): the frames alone gave all of `fibcalls`, `cbz` gave `mapget` and `scan`, the calls `counts`.
+
+**Stage 2: leaf exits, floats in d8-d15, `.debug_frame`.** Same method, stage 1 against stage 2:
+
+| workload | stage 1 | stage 2 | Rust -O | stage 1 / Rust | stage 2 / Rust | instructions stage 1 | stage 2 | Rust |
+|---|---|---|---|---|---|---|---|---|
+| alloc | 0.700 | 0.704 | 1.085 | 0.65x | 0.65x | 2 612 | 2 612 | 2 415 |
+| counts | 0.160 | 0.160 | 0.426 | 0.38x | 0.38x | 2 320 | 2 321 | 5 505 |
+| counts_hash | 0.161 | 0.161 | 0.211 | 0.76x | 0.77x | 2 327 | 2 327 | 3 865 |
+| fibcalls | 0.395 | 0.342 | 0.311 | 1.27x | 1.10x | 4 979 | 3 985 | 3 058 |
+| index | 0.038 | 0.038 | 0.100 | 0.38x | 0.38x | 711 | 711 | 914 |
+| loops | 0.117 | 0.117 | 0.098 | 1.19x | 1.20x | 1 612 | 1 612 | 1 294 |
+| mapbuild | 0.077 | 0.078 | 0.056 | 1.38x | 1.39x | 510 | 509 | 389 |
+| mapget | 0.104 | 0.104 | 0.415 | 0.25x | 0.25x | 916 | 916 | 2 323 |
+| mapget_hash | 0.104 | 0.106 | 0.097 | 1.08x | 1.09x | 916 | 916 | 810 |
+| push | 0.034 | 0.035 | 0.035 | 0.97x | 0.98x | 369 | 370 | 262 |
+| scan | 0.008 | 0.009 | 0.004 | 2.37x | 2.41x | 116 | 116 | 117 |
+| set | 0.012 | 0.012 | 0.008 | 1.57x | 1.57x | 311 | 311 | 274 |
+| sort | 0.042 | 0.042 | 0.067 | 0.63x | 0.63x | 872 | 872 | 667 |
+
+Half the calls of `fib` are leaves (`n < 2`): they are `cmp`, `b.ge`, `mov`, `ret` now instead of ten instructions with two pairs saved and loaded, so `fibcalls` runs 13% faster with 20% fewer instructions. No other workload has a leaf exit or a float across a call; their differences are within the noise (the times of `mapget_hash`, `scan` and `push` move by 2-10% between runs of the same binary). From the start of 2.7b2: `fibcalls` 1.27x -> 1.10x of Rust (5 641 M -> 3 985 M instructions).
+
+Tried and dropped: without the 16-byte alignment of loop headers on AArch64 (the `nop`s before a header run whenever the code falls into it), `mapget` and `mapget_hash` retire 2% fewer instructions but take 2-3% longer, `mapbuild` and `scan` too; the alignment stays.
