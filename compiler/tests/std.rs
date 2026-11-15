@@ -900,9 +900,9 @@ fn tests_inside_library_modules() {
             continue;
         }
         let o = common::siq_in(&dir, &["test", "--json", &format!("std.{name}")]);
-        let v = siqod::json::parse(o.stdout.trim()).unwrap_or_else(|| panic!("std.{name}: {}{}", o.stdout, o.stderr));
+        let v = common::json::parse(o.stdout.trim()).unwrap_or_else(|| panic!("std.{name}: {}{}", o.stdout, o.stderr));
         for t in v.get("tests").and_then(|t| t.as_array()).unwrap() {
-            assert!(matches!(t.get("ok"), Some(siqod::json::Value::Bool(true))), "std.{name}: {}", t.to_json());
+            assert!(matches!(t.get("ok"), Some(common::json::Value::Bool(true))), "std.{name}: {}", t.to_json());
             ran += 1;
         }
     }

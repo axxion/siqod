@@ -1,33 +1,29 @@
-//! Reference counting: programs run with shadow counts must finish without
-//! use-after-free or double free, and with every object released.
+//! Reference counting: programs built with `--check-leaks` must finish natively with every object released
+//! (the runtime counts the live objects and fails the exit otherwise), and print what the interpreter prints.
+//! (The Rust compiler checked the same programs on its interpreter with shadow counts.)
 
-use siqod::driver;
-use siqod::interp::{self, Val};
-use siqod::lower::Options;
-use siqod::sir::FuncId;
-use siqod::source::SourceFile;
+#![cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
 
-/// Run `main` with shadow counts; returns printed output.
+mod common;
+
+/// Build `main` with leak checks and run it; returns the printed output, which the interpreter must print too.
 fn check(src: &'static str) -> String {
-    driver::with_big_stack(move || {
-        let file = SourceFile::new("t.sq", src);
-        let mut diags = vec![];
-        let Some((prog, cx)) = driver::build(&file, &mut diags, Options::default()) else {
-            panic!("{}", siqod::diag::render_human(&diags, &file));
-        };
-        let main = prog.main.expect("main");
-        let mut it = interp::Interp::new(&prog, &cx);
-        it.rc = Some(Default::default());
-        let r = it.call(main, vec![]);
-        let out = it.out.borrow().clone();
-        let sh = it.rc.take().unwrap();
-        if let Err(t) = &r {
-            panic!("trapped: {}\n{}", t.msg, prog.print(&cx));
-        }
-        assert!(sh.errors.is_empty(), "{:#?}\n{}", sh.errors, prog.print(&cx));
-        assert_eq!(sh.live(), 0, "leaked objects\n{}", prog.print(&cx));
-        out
-    })
+    let exe = common::build_exe("t", src, &["--check-leaks"]).unwrap_or_else(|e| panic!("{e}"));
+    let o = common::run_exe(&exe, &[]);
+    let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+    let (out, err) = (common::text(&o.stdout), common::text(&o.stderr));
+    assert_eq!(o.status.code(), Some(0), "{out}{err}");
+    assert_eq!(common::interp(src).as_deref(), Ok(out.as_str()), "the interpreter prints something else");
+    out
+}
+
+/// The program as `siq sir` prints it: after the optimizer, reference counting and the state machines.
+fn sir(src: &str) -> String {
+    let dir = common::program("t.sq", src);
+    let o = common::siq_in(&dir, &["sir", "t.sq"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    o.stdout
 }
 
 #[test]
@@ -65,25 +61,18 @@ fn unused_values_and_tuples_are_released() {
     check("struct S { v: Str }\nfn make() -> S {\n    S { v: \"x\" }\n}\npub fn main() {\n    make()\n    let (a, b) = (make(), make())\n    let _t = (a, 1)\n    let _ = b\n    loop {\n        let _s = make()\n        break\n    }\n}\n");
 }
 
+/// The checker itself: memory that is never released (a C string without its `free`) fails the exit.
 #[test]
 fn checker_detects_a_leak() {
-    // Sanity check of the checker itself: remove every `drop` and expect leaks.
-    let src = "struct S { v: Str }\npub fn main() {\n    let _s = S { v: \"x\" }\n}\n";
-    let file = SourceFile::new("t.sq", src);
-    let mut diags = vec![];
-    // Without the optimizer: it would remove the unused value, and with it the leak.
-    let (mut prog, cx) = driver::build(&file, &mut diags, Options { opt: 0, ..Options::default() }).unwrap();
-    for f in &mut prog.funcs {
-        for b in &mut f.blocks {
-            let values = &f.values;
-            b.insts.retain(|v| !matches!(values[v.0 as usize].def, siqod::sir::ValueDef::Inst(siqod::sir::Inst::Drop(_))));
-        }
-    }
-    let main: FuncId = prog.main.unwrap();
-    let (r, errors, live) = interp::run_checked(&prog, &cx, main, vec![]);
-    assert!(r.is_ok() && errors.is_empty());
-    assert_eq!(live, 1);
-    let _ = Val::Unit;
+    let src = "pub fn main() !io !unsafe {\n    let _p = \"x\".to_c()\n    print(1)\n}\n";
+    let exe = common::build_exe("t", src, &["--check-leaks"]).unwrap_or_else(|e| panic!("{e}"));
+    let o = common::run_exe(&exe, &[]);
+    assert_eq!((o.status.code(), common::text(&o.stdout)), (Some(102), "1\n".to_string()));
+    assert!(common::text(&o.stderr).contains("memory leaked: objects are still alive at exit"), "{}", common::text(&o.stderr));
+    // Released, nothing is left.
+    let freed = "pub fn main() !io !unsafe {\n    let p = \"x\".to_c()\n    p.free()\n    print(1)\n}\n";
+    let exe = common::build_exe("t", freed, &["--check-leaks"]).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(common::run_exe(&exe, &[]).status.code(), Some(0));
 }
 
 /// `s.buf.emit(..)` with arguments that read `s`: the field is taken and put back (no copy of the buffer), with
@@ -91,10 +80,7 @@ fn checker_detects_a_leak() {
 #[test]
 fn fields_updated_by_user_functions_are_taken_not_copied() {
     let src = "use std.io\nstruct Buf { bytes: List[Int] }\nimpl Buf {\n    fn put(mut self, b: Int) {\n        self.bytes.push(b)\n    }\n}\nstruct Gen { buf: Buf, base: Int, name: Str }\nimpl Gen {\n    fn offset(self, k: Int) -> Int {\n        self.base + k\n    }\n    fn step(mut self, k: Int) {\n        self.buf.put(self.offset(k))\n        self.buf.put(self.base)\n    }\n}\npub fn main() !io {\n    var g = Gen { buf: Buf { bytes: [] }, base: 10, name: \"g\" }\n    g.step(1)\n    let before = g\n    g.step(2)\n    io.print(\"{g.buf.bytes.len()} {before.buf.bytes.len()} {g.buf.bytes[2]} {before.name}\")\n}\n";
-    let file = SourceFile::new("t.sq", src);
-    let mut diags = vec![];
-    let (prog, cx) = driver::build(&file, &mut diags, Options::default()).expect("builds");
-    let text = prog.print(&cx);
+    let text = sir(src);
     let step = text.split("fn Gen.step").nth(1).unwrap().split("\nfn ").next().unwrap();
     assert!(step.matches("take_field").count() == 2 && step.matches("put_field").count() == 2, "{step}");
     let out = check(Box::leak(src.to_string().into_boxed_str()));
@@ -144,10 +130,7 @@ pub fn main() !io !async {
 #[test]
 fn frames_are_built_in_place() {
     let src = "use std.task\nfn count(xs: List[Str]) -> Int !async {\n    var n = 0\n    for x in xs {\n        task.yield_now()\n        n += x.len()\n    }\n    n\n}\nfn main() {\n    let t = task.scope(|s| s.spawn(|| count([\"ab\", \"c\"])).join())\n    print(t)\n}\n";
-    let file = SourceFile::new("t.sq", src);
-    let mut diags = vec![];
-    let (prog, cx) = driver::build(&file, &mut diags, Options::default()).unwrap();
-    let text = prog.print(&cx);
+    let text = sir(src);
     let body = text.split("\nfn ").find(|f| f.starts_with("count ")).expect("count");
     assert!(body.contains("take_variant_field") && body.contains("reuse v"), "{body}");
     assert!(!body.contains("= variant count$frame"), "{body}");

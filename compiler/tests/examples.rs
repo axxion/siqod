@@ -14,7 +14,7 @@ fn examples_check() {
         }
         let name = path.file_name().unwrap().to_string_lossy().to_string();
         let o = common::siq_in(&dir, &["check", "--json", &name]);
-        let v = siqod::json::parse(o.stdout.trim()).unwrap_or_else(|| panic!("{name}: no JSON\n{}{}", o.stdout, o.stderr));
+        let v = common::json::parse(o.stdout.trim()).unwrap_or_else(|| panic!("{name}: no JSON\n{}{}", o.stdout, o.stderr));
         let diags = v.as_array().unwrap()[0].get("diagnostics").and_then(|d| d.as_array()).unwrap().to_vec();
         if path.file_stem().unwrap() == "errors" {
             assert!(o.status == 1 && !diags.is_empty(), "{name}: {}", o.stdout);

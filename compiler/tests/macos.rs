@@ -73,7 +73,7 @@ fn check_image(name: &str, b: &[u8]) {
     assert_eq!(limit, off, "{name}: the signature covers everything before it");
     for (i, page) in b[..limit].chunks(0x1000).enumerate() {
         assert!(i < slots);
-        assert_eq!(&b[hashes + 32 * i..hashes + 32 * (i + 1)], &siqod::lock::sha256(page), "{name}: hash of page {i}");
+        assert_eq!(&b[hashes + 32 * i..hashes + 32 * (i + 1)], &common::sha256::sha256(page), "{name}: hash of page {i}");
     }
 }
 

@@ -1,24 +1,20 @@
 //! The generation benchmark (`bench/gen`): every task has cases, and the
 //! reference Siqod solution passes all of them on the interpreter.
 
-use siqod::driver;
-use siqod::interp::Interp;
-use siqod::lower::Options;
-use siqod::source::SourceFile;
+mod common;
 
+/// `siq run` of the reference with the arguments: what it printed, or why it failed.
 fn run(src: String, args: Vec<String>) -> Result<String, String> {
-    driver::with_big_stack(move || {
-        let file = SourceFile::new("t.sq", src);
-        let mut diags = vec![];
-        let Some((prog, cx)) = driver::build(&file, &mut diags, Options::default()) else {
-            return Err(siqod::diag::render_human(&diags, &file));
-        };
-        let mut it = Interp::new(&prog, &cx);
-        it.args = args;
-        let r = it.call(prog.main.unwrap(), vec![]);
-        let out = it.out.borrow().clone();
-        r.map(|_| out).map_err(|t| t.msg)
-    })
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let dir = common::program("t.sq", &src);
+    let mut all = vec!["run", "t.sq"];
+    if !args.is_empty() {
+        all.push("--");
+        all.extend_from_slice(&args);
+    }
+    let o = common::siq_in(&dir, &all);
+    let _ = std::fs::remove_dir_all(&dir);
+    if o.status == 0 { Ok(o.stdout) } else { Err(format!("status {}\n{}", o.status, o.stderr)) }
 }
 
 #[test]
@@ -48,36 +44,22 @@ fn reference_solutions_pass_every_case() {
 #[test]
 fn reference_solutions_run_natively() {
     let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../bench/gen");
-    let dir = std::env::temp_dir().join(format!("siqod-bench-native-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
     let mut tasks: Vec<_> = std::fs::read_dir(format!("{root}/tasks")).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
     tasks.sort();
     for task in tasks {
         let src = std::fs::read_to_string(format!("{root}/reference/siqod/{task}.sq")).unwrap();
-        let file = SourceFile::new(format!("{task}.sq"), src);
-        let mut diags = vec![];
-        let (prog, mut cx) = driver::build(&file, &mut diags, Options::default()).unwrap();
-        let opts = siqod::runtime::RuntimeOptions { check_leaks: true, debug: false };
-        let bytes = siqod::codegen::executable(&prog, &mut cx, siqod::codegen::Target::host(), opts);
-        let bytes = bytes.unwrap_or_else(|e| panic!("{task}: {}", e.join("\n")));
-        let exe = dir.join(format!("{task}.exe"));
-        std::fs::write(&exe, bytes).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        let exe = common::build_exe(&task, &src, &["--check-leaks"]).unwrap_or_else(|e| panic!("{task}: {e}"));
         let cases = std::fs::read_to_string(format!("{root}/tasks/{task}/cases.txt")).unwrap();
         for line in cases.lines() {
             let (args, want) = line.split_once("=>").unwrap();
             let args: Vec<&str> = args.split_whitespace().collect();
-            let out = std::process::Command::new(&exe).args(&args).output().unwrap();
+            let out = common::run_exe(&exe, &args);
             assert_eq!(out.status.code(), Some(0), "{task} {args:?}: {}", String::from_utf8_lossy(&out.stderr));
             let got = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
             assert_eq!(got.trim_end(), want.trim(), "{task} {args:?}");
         }
+        let _ = std::fs::remove_dir_all(exe.parent().unwrap());
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

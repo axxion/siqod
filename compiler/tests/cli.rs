@@ -1,0 +1,991 @@
+//! The command line of the compiler of record against recorded outputs (`tests/expect/cli/*.txt`): `run` and
+//! `test` on the programs of the repository, `fix`, `fmt`, `ctx`, `api`, `query`, `explain`, `new`, `lock`,
+//! `semver`, the problems of packages and a language server conversation. Each command's standard output, standard
+//! error and exit status (and the files it writes) must be what was recorded; the directories of the test are
+//! written `$DIR`. `SIQ_BLESS=1 cargo test --release --test cli` records the outputs of the compiler under test.
+
+#![cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+
+mod common;
+
+use common::record::{Recording, without_dirs};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn manifest() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn std_dir() -> PathBuf {
+    manifest().join("std")
+}
+
+struct Out {
+    stdout: String,
+    stderr: String,
+    status: i32,
+}
+
+fn text(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).replace("\r\n", "\n")
+}
+
+fn finish(mut cmd: Command) -> Out {
+    let o = cmd.output().unwrap();
+    Out { stdout: text(&o.stdout), stderr: text(&o.stderr), status: o.status.code().unwrap_or(-1) }
+}
+
+/// The compiler under test with `args` in `dir`.
+fn siq(dir: &Path, args: &[&str]) -> Out {
+    let mut cmd = Command::new(common::siq());
+    cmd.current_dir(dir).args(args).env("SIQOD_CLI_TEST", "present");
+    finish(cmd)
+}
+
+/// A command's output as it is recorded: the status, then each stream that printed something.
+fn shown(o: &Out) -> String {
+    let mut s = format!("status {}\n", o.status);
+    for (name, t) in [("standard output", &o.stdout), ("standard error", &o.stderr)] {
+        if !t.is_empty() {
+            s.push_str(&format!("-- {name}\n{t}"));
+            if !t.ends_with('\n') {
+                s.push_str("\n-- (no line break at the end)\n");
+            }
+        }
+    }
+    s
+}
+
+/// `shown` with the directory `dir` written `$DIR`.
+fn shown_in(o: &Out, dir: &Path) -> String {
+    without_dirs(&shown(o), &[(dir, "$DIR")])
+}
+
+fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
+    entries.sort();
+    for p in entries {
+        if p.is_dir() {
+            if !p.ends_with("target") {
+                sources(&p, out);
+            }
+        } else if p.extension().is_some_and(|e| e == "sq") {
+            out.push(p);
+        }
+    }
+}
+
+fn programs_in(dirs: &[&str]) -> Vec<PathBuf> {
+    let mut files = vec![];
+    for d in dirs {
+        sources(&manifest().join(d), &mut files);
+    }
+    files
+}
+
+fn scratch(name: &str) -> PathBuf {
+    common::scratch(&format!("cli-{name}"))
+}
+
+fn name_of(file: &Path) -> String {
+    file.file_name().unwrap().to_string_lossy().to_string()
+}
+
+/// The program's path below the repository, for labels.
+fn rel(file: &Path) -> String {
+    let root = std::fs::canonicalize(manifest().join("..")).unwrap();
+    let f = std::fs::canonicalize(file).unwrap();
+    f.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/")
+}
+
+/// `run` of `file` (copied into `dir`) with the options and the program's arguments: output and status.
+fn record_run(rec: &mut Recording, dir: &Path, file: &Path, extra: &[&str], program_args: &[&str]) {
+    let name = name_of(file);
+    std::fs::copy(file, dir.join(&name)).unwrap();
+    let mut args = vec!["run", name.as_str()];
+    args.extend_from_slice(extra);
+    if !program_args.is_empty() {
+        args.push("--");
+        args.extend_from_slice(program_args);
+    }
+    let o = siq(dir, &args);
+    rec.check(format!("{} {}", rel(file), args[2..].join(" ")).trim_end(), &shown_in(&o, dir));
+    let _ = std::fs::remove_file(dir.join(&name));
+}
+
+#[test]
+fn run_prints_what_was_recorded_on_hand_written_programs() {
+    let mut rec = Recording::open("cli/run_hand");
+    let dir = scratch("run-hand");
+    let files = programs_in(&["tests/cli/run"]);
+    for f in &files {
+        record_run(&mut rec, &dir, f, &[], &["x", "y z"]);
+        record_run(&mut rec, &dir, f, &["--no-opt"], &[]);
+    }
+    assert!(files.len() >= 19, "{} programs", files.len());
+    rec.finish();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `io.eprint` goes to standard error.
+#[test]
+fn run_writes_eprint_to_standard_error() {
+    let dir = scratch("run-eprint");
+    std::fs::write(dir.join("e.sq"), "print(1)\nio.eprint(\"to stderr {1 + 1}\")\nprint(3)\n").unwrap();
+    let o = siq(&dir, &["run", "e.sq"]);
+    assert_eq!((o.stdout.as_str(), o.stderr.as_str(), o.status), ("1\n3\n", "to stderr 2\n", 0));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Programs written for the compiler's other tests: heap values, the library, the optimizer, `comptime`.
+#[test]
+fn run_prints_what_was_recorded_on_the_programs_of_the_repository() {
+    let mut rec = Recording::open("cli/run_repo");
+    let dir = scratch("run-repo");
+    let files = programs_in(&["tests/heap", "tests/lib", "tests/opt", "tests/opt_traps", "tests/comptime", "tests/comptime_err"]);
+    for f in &files {
+        record_run(&mut rec, &dir, f, &[], &[]);
+    }
+    assert!(files.len() >= 105, "{} programs", files.len());
+    rec.finish();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn run_runs_a_package_directory() {
+    let mut rec = Recording::open("cli/run_package");
+    let dir = scratch("run-package");
+    let pkg = dir.join("hello");
+    std::fs::create_dir_all(pkg.join("src")).unwrap();
+    std::fs::write(pkg.join("siq.toml"), "[package]\nname = \"hello\"\nversion = \"0.1.0\"\nedition = \"2027\"\n").unwrap();
+    std::fs::write(pkg.join("src/main.sq"), "use pkg.util\nprint(util.greet(\"you\"))\nprint(\"{util.twice(21)}\")\n").unwrap();
+    std::fs::write(pkg.join("src/util.sq"), "pub fn greet(who:Str)->Str{\n\"hello, {who}\"\n}\npub fn twice(n:Int)->Int{\nn*2\n}\n").unwrap();
+    // From the package directory, from below it, by naming the file and the directory, and without input.
+    for (cwd, sub, args) in [(pkg.clone(), "hello", vec!["run"]), (pkg.join("src"), "hello/src", vec!["run"]), (dir.clone(), ".", vec!["run", "hello/src/main.sq"]), (dir.clone(), ".", vec!["run", "hello"]), (dir.clone(), ".", vec!["run"])] {
+        let o = siq(&cwd, &args);
+        rec.check(&format!("in {sub}: {}", args.join(" ")), &shown_in(&o, &dir));
+    }
+    assert_eq!(siq(&dir, &["run", "hello"]).stdout, "hello, you\n42\n");
+    rec.finish();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The times a test run reports differ from run to run: `(12 us)` and `"micros":12` become `T`.
+fn without_times(s: &str) -> String {
+    let mut out = String::new();
+    for line in s.lines() {
+        let mut l = line.to_string();
+        if l.ends_with(" us)")
+            && let Some(open) = l.rfind('(')
+        {
+            let inner = &l[open + 1..l.len() - 4];
+            let (cases, _) = inner.rsplit_once(", ").map_or(("", inner), |(c, t)| (c, t));
+            let head = if inner.contains(", ") { format!("{cases}, ") } else { String::new() };
+            l = format!("{}({head}T us)", &l[..open]);
+        }
+        let mut from = 0;
+        while let Some(found) = l[from..].find("\"micros\":") {
+            let start = from + found + "\"micros\":".len();
+            let end = l[start..].find(|c: char| !c.is_ascii_digit()).map_or(l.len(), |e| start + e);
+            l = format!("{}T{}", &l[..start], &l[end..]);
+            from = start + 1;
+        }
+        out.push_str(&l);
+        out.push('\n');
+    }
+    out
+}
+
+/// A test run as it is recorded: `shown`, without the times.
+fn shown_test(o: &Out, dir: &Path) -> String {
+    without_times(&shown_in(o, dir))
+}
+
+/// `test std.net std.regex`: the tests inside library modules, which reach their private functions; a program
+/// using the modules does not get them.
+#[test]
+fn tests_of_library_modules_run() {
+    let mut rec = Recording::open("cli/test_std");
+    let dir = scratch("test-std");
+    let o = siq(&dir, &["test", "std.net", "std.regex"]);
+    assert!(o.status == 0 && o.stdout.contains("std.net \"a DNS query") && o.stdout.contains("6 passed, 0 failed"), "{}", o.stdout);
+    rec.check("test std.net std.regex", &shown_test(&o, &dir));
+    std::fs::write(dir.join("u.sq"), "use std.net\nuse std.regex\ntest \"mine\" {\n    assert net.resolve(\"1.2.3.4\").is_ok()\n}\n").unwrap();
+    let o = siq(&dir, &["test", "u.sq"]);
+    assert!(o.stdout.contains("1 passed, 0 failed"), "{}", o.stdout);
+    rec.finish();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_prints_what_was_recorded() {
+    let mut rec = Recording::open("cli/test");
+    let dir = scratch("test-hand");
+    let mut files = programs_in(&["tests/cli/test", "../examples"]);
+    files.sort_by_key(|f| rel(f));
+    for f in &files {
+        let name = name_of(f);
+        std::fs::copy(f, dir.join(&name)).unwrap();
+        for extra in [&[][..], &["--json"], &["--no-opt"]] {
+            let mut args = vec!["test", name.as_str()];
+            args.extend_from_slice(extra);
+            let o = siq(&dir, &args);
+            rec.check(&format!("{} {}", rel(f), extra.join(" ")).trim_end().to_string(), &shown_test(&o, &dir));
+        }
+        let _ = std::fs::remove_file(dir.join(&name));
+    }
+    assert!(files.len() >= 12, "{} programs", files.len());
+    // Several files in one run.
+    let (a, b) = (manifest().join("tests/cli/test/basic.sq"), manifest().join("tests/cli/test/props_pass.sq"));
+    std::fs::copy(&a, dir.join("basic.sq")).unwrap();
+    std::fs::copy(&b, dir.join("props_pass.sq")).unwrap();
+    let o = siq(&dir, &["test", "basic.sq", "props_pass.sq"]);
+    rec.check("test basic.sq props_pass.sq", &shown_test(&o, &dir));
+    rec.finish();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The tests of the compiler written in Siqod run on its own interpreter.
+#[test]
+fn test_runs_the_tests_of_the_siqod_compiler() {
+    let o = siq(&manifest().join("../selfhost"), &["test"]);
+    assert!(o.status == 0 && o.stdout.contains(" passed, 0 failed"), "{}{}", o.stdout, o.stderr);
+    let passed: usize = o.stdout.lines().find_map(|l| l.strip_suffix(" failed")).and_then(|l| l.split(' ').next()).and_then(|n| n.parse().ok()).unwrap_or(0);
+    assert!(passed >= 5, "only {passed} tests ran:\n{}", o.stdout);
+}
+
+/// Every file below `dir`, relative, with its contents.
+fn tree(dir: &Path) -> String {
+    fn walk(base: &Path, dir: &Path, out: &mut String) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        let mut entries: Vec<PathBuf> = rd.map(|e| e.unwrap().path()).collect();
+        entries.sort();
+        for p in entries {
+            let rel = p.strip_prefix(base).unwrap().to_string_lossy().replace('\\', "/");
+            if p.is_dir() {
+                out.push_str(&format!("{rel}/\n"));
+                walk(base, &p, out);
+            } else {
+                out.push_str(&format!("{rel}:\n{}", std::fs::read_to_string(&p).unwrap().replace("\r\n", "\n")));
+            }
+        }
+    }
+    let mut out = String::new();
+    walk(dir, dir, &mut out);
+    out
+}
+
+#[test]
+fn explain_prints_what_was_recorded() {
+    let mut rec = Recording::open("cli/explain");
+    let dir = scratch("explain");
+    let all = siq(&dir, &["explain"]);
+    assert!(all.stdout.lines().count() > 90);
+    rec.check("explain", &shown(&all));
+    for code in all.stdout.lines().map(|l| l.split(' ').next().unwrap().to_string()).chain(["e0430".to_string(), "E9999".to_string(), "nonsense".to_string(), "".to_string()]) {
+        rec.check(&format!("explain {code:?}"), &shown(&siq(&dir, &["explain", &code])));
+    }
+    rec.finish();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn new_creates_what_was_recorded() {
+    let mut rec = Recording::open("cli/new");
+    let dir = scratch("new");
+    let names = ["hello", "my_pkg2", "nested/deep/proj", "trailing/", "Bad", "1st", "has space", "std", "core", "pkg", "io", "x-y", "", "a.b", "two words/ok"];
+    for name in names {
+        let o = siq(&dir, &["new", name]);
+        rec.check(&format!("new {name:?}"), &format!("{}{}", shown_in(&o, &dir), tree(&dir)));
+    }
+    // A name that exists already, and the wrong number of arguments.
+    for args in [vec!["new", "hello"], vec!["new"], vec!["new", "a", "b"]] {
+        let o = siq(&dir, &args);
+        rec.check(&format!("{args:?}"), &format!("{}{}", shown_in(&o, &dir), tree(&dir)));
+    }
+    assert!(dir.join("hello/src/main.sq").exists());
+    rec.finish();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `siq fix` on the broken programs of `tests/diag`: the text it produces, the summary line and the file it
+/// writes, with and without `--all` and `--dry-run`.
+#[test]
+fn fix_repairs_what_was_recorded() {
+    let mut rec = Recording::open("cli/fix");
+    let dir = scratch("fix");
+    let files = programs_in(&["tests/diag", "tests/cli/tools"]);
+    let mut changed = 0;
+    for f in &files {
+        let text = std::fs::read_to_string(f).unwrap().replace("\r\n", "\n");
+        for flags in [vec![], vec!["--all"], vec!["--dry-run"], vec!["--all", "--dry-run"]] {
+            std::fs::write(dir.join("case.sq"), &text).unwrap();
+            let mut args = vec!["fix"];
+            args.extend(flags.iter());
+            args.push("case.sq");
+            let o = siq(&dir, &args);
+            let after = std::fs::read_to_string(dir.join("case.sq")).unwrap();
+            let file = if after == text {
+                "-- the file is unchanged\n".to_string()
+            } else {
+                changed += 1;
+                format!("-- the file\n{after}")
+            };
+            rec.check(&format!("{} {}", rel(f), args.join(" ")), &format!("{}{file}", shown_in(&o, &dir)));
+        }
+    }
+    assert!(files.len() >= 90 && changed >= 40, "{} programs, {changed} rewritten", files.len());
+    rec.finish();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Names declared by the public API text: `fn`, `struct`, `enum`, `trait` items and `Type.method`.
+fn api_names(api: &str) -> Vec<String> {
+    let mut out = vec![];
+    let mut owner: Option<String> = None;
+    for line in api.lines() {
+        if let Some(rest) = line.strip_prefix("impl ") {
+            let head = rest.trim_end_matches(" {").trim_end_matches(" { ... }");
+            owner = Some(head.rsplit(" for ").next().unwrap().split('[').next().unwrap().trim().to_string());
+            continue;
+        }
+        if line == "}" {
+            owner = None;
+            continue;
+        }
+        let t = line.trim_start();
+        for kw in ["pub fn ", "pub struct ", "pub enum ", "pub trait ", "pub const ", "pub type "] {
+            if let Some(rest) = t.strip_prefix(kw) {
+                let name: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+                if !name.is_empty() {
+                    out.push(match (&owner, line.starts_with("    ")) {
+                        (Some(o), true) => format!("{o}.{name}"),
+                        _ => name,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn api_ctx_and_query_answer_what_was_recorded() {
+    let mut rec = Recording::open("cli/queries");
+    let dir = scratch("queries");
+    let mut rng = 0x2545F4914F6CDD1Du64;
+    let mut next = |n: usize| {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        (rng % n.max(1) as u64) as usize
+    };
+    let files = programs_in(&["tests/cli/tools", "../examples", "tests/lib", "tests/heap"]);
+    let mut asked = 0;
+    let ask = |rec: &mut Recording, args: &[&str]| {
+        let o = siq(&dir, args);
+        rec.check(&args.join(" "), &shown_in(&o, &dir));
+        o
+    };
+    for f in files.iter().take(48) {
+        let name = name_of(f);
+        let text = std::fs::read_to_string(f).unwrap().replace("\r\n", "\n");
+        std::fs::write(dir.join(&name), &text).unwrap();
+        let api = ask(&mut rec, &["api", &name]);
+        let names = api_names(&api.stdout);
+        for _ in 0..5.min(names.len()) {
+            let n = &names[next(names.len())];
+            ask(&mut rec, &["ctx", &name, n]);
+            ask(&mut rec, &["query", "callers", &name, n]);
+            asked += 2;
+        }
+        ask(&mut rec, &["ctx", &name, "nothing_like_this"]);
+        let lines: Vec<&str> = text.lines().collect();
+        for _ in 0..12 {
+            let l = next(lines.len().max(1));
+            let c = 1 + next(lines.get(l).map_or(1, |s| s.chars().count().max(1)));
+            ask(&mut rec, &["query", "type", &format!("{name}:{}:{c}", l + 1)]);
+            asked += 1;
+        }
+        let _ = std::fs::remove_file(dir.join(&name));
+    }
+    // Library modules.
+    for m in ["core", "io", "math", "fs", "env", "time", "json", "task", "prelude", "nothing"] {
+        ask(&mut rec, &["api", &format!("std.{m}")]);
+    }
+    for args in [vec!["ctx"], vec!["api"], vec!["query"], vec!["query", "type", "x"], vec!["query", "type", "x.sq:a:b"]] {
+        ask(&mut rec, &args);
+    }
+    assert!(asked >= 300, "{asked} questions");
+    rec.finish();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------- packages
+
+const GREET_TOML: &str = "[package]\nname = \"greet\"\nversion = \"1.4.2\"\nedition = \"2027\"\n";
+const GREET_LIB: &str = "/// Says hello.\npub fn hello(who: Str) -> Str {\n    \"hello, {who}\"\n}\npub fn loud(who: Str) -> Str !io {\n    print(\"hey\")\n    who\n}\n";
+const APP_TOML: &str = "[package]\nname = \"app\"\nversion = \"0.3.0\"\nedition = \"2027\"\n\n[caps]\nallow = [\"io\"]\n\n[deps]\ngreet = { path = \"../greet\", caps = [\"io\"] }\n";
+const APP_MAIN: &str = "use greet\nuse pkg.util\nprint(greet.hello(\"you\"))\nprint(\"{util.twice(4)}\")\n";
+const APP_UTIL: &str = "pub fn twice(n: Int) -> Int {\n    n * 2\n}\n";
+
+fn write(dir: &Path, path: &str, text: &str) {
+    let at = dir.join(path);
+    std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+    std::fs::write(at, text).unwrap();
+}
+
+/// A directory with the two packages `app` (which depends on `greet`) and `greet`.
+fn two_packages(name: &str) -> PathBuf {
+    let root = scratch(name);
+    for (path, text) in [("greet/siq.toml", GREET_TOML), ("greet/src/lib.sq", GREET_LIB), ("app/siq.toml", APP_TOML), ("app/src/main.sq", APP_MAIN), ("app/src/util.sq", APP_UTIL)] {
+        write(&root, path, text);
+    }
+    root
+}
+
+/// The locks of both packages, as they are after a command.
+fn locks(root: &Path) -> String {
+    let mut s = String::new();
+    for f in ["app/siq.lock", "greet/siq.lock"] {
+        if let Ok(t) = std::fs::read_to_string(root.join(f)) {
+            s.push_str(&format!("-- {f}\n{}", t.replace("\r\n", "\n")));
+        }
+    }
+    s
+}
+
+/// The commands of a package, in `app`: outputs, statuses and the locks.
+fn in_packages(rec: &mut Recording, label: &str, commands: &[&[&str]], setup: impl Fn(&Path)) {
+    let root = two_packages(label);
+    setup(&root);
+    for cmd in commands {
+        let o = siq(&root.join("app"), cmd);
+        rec.check(&format!("{label}: {}", cmd.join(" ")), &format!("{}{}", without_dirs(&shown(&o), &[(&root, "$DIR")]), locks(&root)));
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn locks_and_versions_work_as_recorded() {
+    let mut rec = Recording::open("cli/locks");
+    in_packages(&mut rec, "base", &[&["run"], &["lock"], &["lock", "--release"], &["semver"], &["check"]], |_| {});
+    // The public API changes: an item added, one removed, one changed; with and without a version bump.
+    let twice = "pub fn twice(n: Int) -> Int {\n    n * 2\n}\n";
+    for (label, util, version) in [
+        ("added-item", format!("{twice}pub fn thrice(n: Int) -> Int {{\n    n * 3\n}}\n"), "0.3.0"),
+        ("added-item-bumped", format!("{twice}pub fn thrice(n: Int) -> Int {{\n    n * 3\n}}\n"), "0.3.1"),
+        ("changed", "pub fn twice(n: Int, k: Int) -> Int {\n    n * k\n}\n".to_string(), "0.3.1"),
+        ("changed-bumped", "pub fn twice(n: Int, k: Int) -> Int {\n    n * k\n}\n".to_string(), "0.4.0"),
+        ("removed", "fn twice(n: Int) -> Int {\n    n * 2\n}\n".to_string(), "1.0.0"),
+        ("removed-minor", "fn twice(n: Int) -> Int {\n    n * 2\n}\n".to_string(), "0.3.1"),
+        ("methods", format!("{twice}pub struct P {{\n    pub x: Int\n}}\nimpl P {{\n    pub fn get(self) -> Int {{\n        self.x\n    }}\n}}\n"), "0.4.0"),
+    ] {
+        let root = two_packages(label);
+        let app = root.join("app");
+        // The release is made, then the package changes and is asked.
+        assert_eq!(siq(&app, &["lock", "--release"]).status, 0);
+        write(&root, "app/src/util.sq", &util);
+        write(&root, "app/siq.toml", &APP_TOML.replace("0.3.0", version));
+        for cmd in [&["semver"][..], &["lock", "--release"]] {
+            let o = siq(&app, cmd);
+            rec.check(&format!("{label}: {}", cmd.join(" ")), &format!("{}{}", without_dirs(&shown(&o), &[(&root, "$DIR")]), locks(&root)));
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    rec.finish();
+}
+
+#[test]
+fn package_problems_are_reported_as_recorded() {
+    let mut owned = Recording::open("cli/package_problems");
+    let rec = &mut owned;
+    let cmds: &[&[&str]] = &[&["check"], &["run"]];
+    // The lock catches a dependency that changed.
+    in_packages(rec, "lock-then-run", &[&["run"], &["run"], &["lock"], &["run"]], |_| {});
+    in_packages(rec, "tampered-dep", &[&["lock"], &["run"]], |root| write(root, "greet/src/lib.sq", &format!("{GREET_LIB}pub fn extra() -> Int {{\n    1\n}}\n")));
+    in_packages(rec, "lock-with-wrong-hash", cmds, |root| write(root, "app/siq.lock", "dep greet 1.4.2 0000000000000000000000000000000000000000000000000000000000000000\n"));
+    in_packages(rec, "lock-missing-dep", cmds, |root| write(root, "app/siq.lock", "# empty\n"));
+    in_packages(rec, "lock-garbage", cmds, |root| write(root, "app/siq.lock", "nonsense\n"));
+    in_packages(rec, "lock-bad-dep", cmds, |root| write(root, "app/siq.lock", "dep greet 1.4.2\n"));
+    // Capabilities.
+    in_packages(rec, "not-granted", cmds, |root| write(root, "app/siq.toml", &APP_TOML.replace(", caps = [\"io\"]", "")));
+    in_packages(rec, "granted-too-much", cmds, |root| write(root, "app/siq.toml", &APP_TOML.replace("[\"io\"] }", "[\"io\", \"fs\"] }")));
+    in_packages(rec, "grant-beyond-own", cmds, |root| write(root, "app/siq.toml", &APP_TOML.replace("allow = [\"io\"]", "allow = []")));
+    in_packages(rec, "extern-in-dep", cmds, |root| write(root, "greet/src/lib.sq", &format!("{GREET_LIB}extern \"c\" {{\n    fn abs(n: I32) -> I32\n}}\n")));
+    // Versions.
+    in_packages(rec, "version-ok", cmds, |root| write(root, "app/siq.toml", &APP_TOML.replace("path = \"../greet\"", "path = \"../greet\", version = \"1.4\"")));
+    in_packages(rec, "version-mismatch", cmds, |root| write(root, "app/siq.toml", &APP_TOML.replace("path = \"../greet\"", "path = \"../greet\", version = \"2\"")));
+    in_packages(rec, "version-only", cmds, |root| write(root, "app/siq.toml", &APP_TOML.replace("{ path = \"../greet\", caps = [\"io\"] }", "\"1.4\"")));
+    in_packages(rec, "version-bad", cmds, |root| write(root, "app/siq.toml", &APP_TOML.replace("path = \"../greet\"", "path = \"../greet\", version = \"1.x\"")));
+    // Import cycles and missing modules.
+    in_packages(rec, "cycle", cmds, |root| {
+        write(root, "app/src/util.sq", "use pkg.other\npub fn twice(n: Int) -> Int {\n    other.back(n)\n}\n");
+        write(root, "app/src/other.sq", "use pkg.util\npub fn back(n: Int) -> Int {\n    util.twice(n)\n}\n");
+    });
+    in_packages(rec, "long-cycle", cmds, |root| {
+        write(root, "app/src/util.sq", "use pkg.a\npub fn twice(n: Int) -> Int {\n    a.f(n)\n}\n");
+        write(root, "app/src/a.sq", "use pkg.b\npub fn f(n: Int) -> Int {\n    b.g(n)\n}\n");
+        write(root, "app/src/b.sq", "use pkg.util\npub fn g(n: Int) -> Int {\n    util.twice(n)\n}\n");
+    });
+    in_packages(rec, "self-import", cmds, |root| write(root, "app/src/util.sq", "use pkg.util\npub fn twice(n: Int) -> Int {\n    n * 2\n}\n"));
+    in_packages(rec, "missing-module", cmds, |root| write(root, "app/src/main.sq", &format!("use pkg.nothing\n{APP_MAIN}")));
+    // Modules with errors: each is reported with its file.
+    in_packages(rec, "module-syntax", cmds, |root| {
+        write(root, "app/src/util.sq", "pub fn twice( {\n}\n");
+        write(root, "app/src/other.sq", "fn x() {\n");
+    });
+    in_packages(rec, "module-semantic", cmds, |root| {
+        write(root, "app/src/main.sq", &format!("use pkg.net.http\nuse pkg.missing.module\n{APP_MAIN}let unused = 1\nprint(http.get(\"a\"))\n"));
+        write(root, "app/src/net/http.sq", "pub fn some() -> Int {\n    1\n}\npub fn get(s: Str) -> Str {\n    let get = 5\n    s\n}\n");
+    });
+    in_packages(rec, "module-types", cmds, |root| write(root, "app/src/util.sq", "pub fn twice(n: Int) -> Str {\n    n * 2\n}\nfn dead(a: Int) -> Int {\n    a + \"x\"\n}\n"));
+    // Manifests.
+    let head = "[package]\nname = \"app\"\nversion = \"0.3.0\"\nedition = \"2027\"\n";
+    for (label, toml) in [
+        ("no-edition", "[package]\nname = \"app\"\nversion = \"0.3.0\"\n".to_string()),
+        ("bad-edition", head.replace("2027", "1999")),
+        ("bad-version", head.replace("0.3.0", "0.3")),
+        ("bad-name", head.replace("\"app\"", "\"App\"")),
+        ("std-name", head.replace("\"app\"", "\"core\"")),
+        ("unknown-key", format!("{head}flavor = \"x\"\n")),
+        ("unknown-table", format!("{head}[extra]\nx = 1\n")),
+        ("bad-cap", format!("{head}[caps]\nallow = [\"teleport\"]\n")),
+        ("not-a-string", head.replace("\"app\"", "3")),
+        ("no-package", "[caps]\nallow = []\n".to_string()),
+        ("syntax", "[package\nname = \"app\"\n".to_string()),
+        ("no-equals", "[package]\nname \"app\"\n".to_string()),
+        ("twice", format!("{head}name = \"b\"\n")),
+        ("dep-no-path", format!("{head}[deps]\ngreet = \"1\"\n")),
+        ("dep-empty", format!("{head}[deps]\ngreet = {{}}\n")),
+        ("dep-bad-setting", format!("{head}[deps]\ngreet = {{ path = \"../greet\", color = \"red\" }}\n")),
+        ("dep-bad-name", format!("{head}[deps]\nstd = {{ path = \"../greet\" }}\n")),
+        ("dep-missing-dir", format!("{head}[deps]\nghost = {{ path = \"../ghost\" }}\n")),
+        ("dep-wrong-name", format!("{head}[deps]\nother = {{ path = \"../greet\" }}\n")),
+        ("array-value", format!("{head}[caps]\nallow = [\"io\", 3]\n")),
+        ("unterminated", format!("{head}[caps]\nallow = [\"io\n")),
+        ("comments-and-spaces", "# my app\n[package]   # head\nname   =   \"app\"   # n\nversion = \"0.3.0\"\nedition=\"2027\"\n\n[caps]\nallow = [ \"io\" , ]\n".to_string()),
+    ] {
+        in_packages(rec, label, cmds, |root| write(root, "app/siq.toml", &toml));
+    }
+    in_packages(rec, "dependency-cycle", cmds, |root| write(root, "greet/siq.toml", &format!("{GREET_TOML}\n[deps]\napp = {{ path = \"../app\" }}\n")));
+    in_packages(rec, "two-roots", cmds, |root| {
+        write(root, "other/greet/siq.toml", GREET_TOML);
+        write(root, "other/greet/src/lib.sq", GREET_LIB);
+        write(root, "mid/siq.toml", "[package]\nname = \"mid\"\nversion = \"0.1.0\"\nedition = \"2027\"\n[caps]\nallow = [\"io\"]\n[deps]\ngreet = { path = \"../other/greet\", caps = [\"io\"] }\n");
+        write(root, "mid/src/lib.sq", "pub fn m() -> Int {\n    1\n}\n");
+        write(root, "app/siq.toml", &APP_TOML.replace("[deps]\n", "[deps]\nmid = { path = \"../mid\" }\n"));
+    });
+    owned.finish();
+}
+
+// ---------------------------------------------------------------- the language server
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
+
+fn quote(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// A language server process, driven over standard input and output; every reply is compared with the
+/// recording.
+struct Server {
+    child: Child,
+    stdin: ChildStdin,
+    out: BufReader<ChildStdout>,
+    rec: Recording,
+    next_id: i64,
+}
+
+impl Server {
+    fn start(recording: &str) -> Server {
+        let mut child = Command::new(common::siq()).arg("lsp").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let out = BufReader::new(child.stdout.take().unwrap());
+        Server { child, stdin, out, rec: Recording::open(recording), next_id: 1 }
+    }
+
+    fn send(&mut self, body: &str) {
+        write!(self.stdin, "Content-Length: {}\r\n\r\n{}", body.len(), body).unwrap();
+        self.stdin.flush().unwrap();
+    }
+
+    fn read(&mut self) -> String {
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            assert!(self.out.read_line(&mut line).unwrap() > 0, "the server ended");
+            let line = line.trim_end();
+            if line.is_empty() {
+                break;
+            }
+            if let Some(n) = line.strip_prefix("Content-Length:") {
+                length = n.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0; length];
+        self.out.read_exact(&mut body).unwrap();
+        String::from_utf8(body).unwrap()
+    }
+
+    /// Read one message and compare it.
+    fn reply(&mut self, what: &str) -> String {
+        let r = self.read();
+        let n = self.rec.len() + 1;
+        self.rec.check(&format!("{n:03} {what}"), &r);
+        r
+    }
+
+    fn request(&mut self, method: &str, params: &str) -> String {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send(&format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"{method}\",\"params\":{params}}}"));
+        self.reply(&format!("{method} {params}"))
+    }
+
+    /// A notification after which the server publishes one message.
+    fn notify_reply(&mut self, method: &str, params: &str) -> String {
+        self.notify(method, params);
+        self.reply(method)
+    }
+
+    fn notify(&mut self, method: &str, params: &str) {
+        self.send(&format!("{{\"jsonrpc\":\"2.0\",\"method\":\"{method}\",\"params\":{params}}}"));
+    }
+
+    fn open(&mut self, uri: &str, text: &str) -> String {
+        self.notify_reply("textDocument/didOpen", &format!("{{\"textDocument\":{{\"uri\":{},\"languageId\":\"siqod\",\"version\":1,\"text\":{}}}}}", quote(uri), quote(text)))
+    }
+
+    fn change(&mut self, uri: &str, text: &str) -> String {
+        self.notify_reply("textDocument/didChange", &format!("{{\"textDocument\":{{\"uri\":{},\"version\":2}},\"contentChanges\":[{{\"text\":{}}}]}}", quote(uri), quote(text)))
+    }
+
+    fn at(&mut self, method: &str, uri: &str, line: u32, character: u32) -> String {
+        self.request(method, &format!("{{\"textDocument\":{{\"uri\":{}}},\"position\":{{\"line\":{line},\"character\":{character}}}}}", quote(uri)))
+    }
+
+    fn finish(mut self, shutdown: bool) -> usize {
+        if shutdown {
+            self.request("shutdown", "null");
+        }
+        self.notify("exit", "null");
+        let status = self.child.wait().unwrap();
+        assert_eq!(status.success(), shutdown);
+        let n = self.rec.len();
+        self.rec.finish();
+        n
+    }
+}
+
+const LSP_PROJECT: &str = "use std.fs\nuse std.math\n\n/// A point.\nstruct Point {\n    x: Int\n    y: Int\n}\n\nenum Shape {\n    Dot\n    Circle(Float)\n}\n\nimpl Point {\n    fn norm(self) -> Int {\n        self.x + self.y\n    }\n}\n\nfn total(xs: List[Int]) -> Int {\n    xs.sum()\n}\n\npub fn main() !fs {\n    let p = Point { x: 1, y: 2 }\n    let n = p.norm()\n    let ys = [n, 3]\n    let _t = total(ys)\n    let _s = Shape.Dot\n    let _e = fs.exists(\"x\")\n    let _m = math.max(1, 2)\n}\n";
+
+#[test]
+fn the_language_server_answers_what_was_recorded() {
+    let mut c = Server::start("cli/lsp");
+    let init = c.request("initialize", "{\"capabilities\":{}}");
+    assert!(init.contains("\"hoverProvider\":true"), "{init}");
+    c.notify("initialized", "{}");
+
+    // Diagnostics, their fixes and edits, hover, formatting, closing, unknown requests.
+    let uri = "file:///t.sq";
+    let broken = "fn total(xs: List[Int]) -> Int {\n    xs.sum()\n}\npub fn main() {\n    let _t = totl([1, 2])\n}\n";
+    let n = c.open(uri, broken);
+    assert!(n.contains("E0200"), "{n}");
+    let fixed = broken.replace("totl", "total");
+    assert!(c.change(uri, &fixed).contains("\"diagnostics\":[]"));
+    for (l, ch) in [(4, 13), (4, 5), (0, 3), (1, 6), (40, 0), (4, 1000), (2, 0)] {
+        c.at("textDocument/hover", uri, l, ch);
+    }
+    c.open("file:///m.sq", "fn  f( ) ->Int{\n 1\n}\n");
+    c.request("textDocument/formatting", "{\"textDocument\":{\"uri\":\"file:///m.sq\"},\"options\":{}}");
+    c.open("file:///ok.sq", "fn f()->Int{\n1\n}\n");
+    c.request("textDocument/formatting", "{\"textDocument\":{\"uri\":\"file:///ok.sq\"},\"options\":{}}");
+    c.request("textDocument/formatting", "{\"textDocument\":{\"uri\":\"file:///nothing.sq\"},\"options\":{}}");
+    c.notify_reply("textDocument/didClose", "{\"textDocument\":{\"uri\":\"file:///m.sq\"}}");
+    c.request("textDocument/nonsense", "{}");
+    c.request("textDocument/hover", "{}");
+    // Syntax errors and positions in UTF-16 units.
+    c.open("file:///u.sq", "pub fn main() {\n    let _s = \"\u{1F600}\" +\n}\n");
+    c.open("file:///w.sq", "pub fn main() {\n    let _s = \"\u{e9}\u{1F600}x\"\n    let _t: Int = 1.5\n}\n");
+    c.at("textDocument/hover", "file:///w.sq", 1, 16);
+    c.at("textDocument/hover", "file:///w.sq", 2, 20);
+
+    // Definitions and symbols.
+    assert!(c.open("file:///p.sq", LSP_PROJECT).contains("\"diagnostics\":[]"));
+    let p = "file:///p.sq";
+    let line_of = |needle: &str| LSP_PROJECT.lines().position(|l| l.contains(needle)).unwrap() as u32;
+    let call = line_of("let _t = total(ys)");
+    let norm = line_of("let n = p.norm()");
+    let lit = line_of("let p = Point");
+    let exists = line_of("fs.exists");
+    for (l, ch) in [(call, 15), (call, 21), (norm, 16), (lit, 14), (exists, 20), (exists, 24), (call, 4), (0, 0), (lit, 0)] {
+        c.at("textDocument/definition", p, l, ch);
+    }
+    c.request("textDocument/documentSymbol", &format!("{{\"textDocument\":{{\"uri\":{}}}}}", quote(p)));
+
+    // Code actions.
+    let f = "file:///f.sq";
+    let text = "fn total(xs: List[Int]) -> Int {\n    xs.sum()\n}\npub fn main() {\n    let _t = totl([1])\n    let unused = 1\n}\n";
+    assert_eq!(c.open(f, text).matches("\"code\"").count(), 2);
+    for (l1, c1, l2, c2) in [(4, 15, 4, 15), (0, 0, 7, 0), (5, 8, 5, 8), (1, 0, 1, 2), (3, 0, 3, 3)] {
+        c.request("textDocument/codeAction", &format!("{{\"textDocument\":{{\"uri\":{}}},\"range\":{{\"start\":{{\"line\":{l1},\"character\":{c1}}},\"end\":{{\"line\":{l2},\"character\":{c2}}}}},\"context\":{{\"diagnostics\":[]}}}}", quote(f)));
+    }
+
+    // Completion of names and members: each step edits a fresh copy of the project.
+    let cu = "file:///c.sq";
+    c.open(cu, LSP_PROJECT);
+    let line_in = |text: &str, needle: &str| text.lines().position(|l| l.contains(needle)).unwrap() as u32;
+    for (from, to, col) in [
+        ("let _e = fs.exists(\"x\")", "let _e = fs.re", 18),
+        ("let _e = fs.exists(\"x\")", "let _e = fs.", 16),
+        ("let _s = Shape.Dot", "let _s = Shape.", 19),
+        ("let n = p.norm()", "let n = p.", 14),
+        ("let n = p.norm()", "let n = p.no", 16),
+        ("let _t = total(ys)", "let _t = ys.pu", 18),
+        ("let _t = total(ys)", "let _t = ys.", 16),
+        ("let _m = math.max(1, 2)", "let _m = math.", 18),
+        ("let _m = math.max(1, 2)", "let _m = Point.", 19),
+        ("let _m = math.max(1, 2)", "let _m = to", 14),
+        ("let _m = math.max(1, 2)", "let _m = ", 13),
+        ("let _m = math.max(1, 2)", "let _m = n.", 15),
+    ] {
+        let text = LSP_PROJECT.replace(from, to);
+        c.change(cu, &text);
+        c.at("textDocument/completion", cu, line_in(&text, to), col);
+    }
+    c.open("file:///n.sq", "use std.fs\nfn alpha() -> Int {\n    1\n}\npub fn main() {\n    let apple = alpha()\n    let _b = a\n}\n");
+    c.at("textDocument/completion", "file:///n.sq", 6, 14);
+    c.at("textDocument/completion", "file:///n.sq", 6, 0);
+    let replies = c.finish(true);
+    assert!(replies > 60, "{replies} replies compared");
+}
+
+#[test]
+fn the_language_server_exits_with_an_error_without_shutdown() {
+    let mut c = Server::start("cli/lsp_no_shutdown");
+    c.request("initialize", "{}");
+    c.open("file:///u.sq", "pub fn main() {\n    let _s = 1 +\n}\n");
+    c.finish(false);
+}
+
+#[test]
+fn errors_in_a_library_module_are_reported() {
+    let dir = scratch("broken-std");
+    let lib = dir.join("std");
+    std::fs::create_dir_all(&lib).unwrap();
+    for e in std::fs::read_dir(std_dir()).unwrap() {
+        let p = e.unwrap().path();
+        std::fs::copy(&p, lib.join(p.file_name().unwrap())).unwrap();
+    }
+    let csv = std::fs::read_to_string(std_dir().join("csv.sq")).unwrap();
+    std::fs::write(dir.join("p.sq"), "use std.csv\npub fn main() {\n    print(csv.write([]))\n}\n").unwrap();
+    // A syntax error, a type that does not exist, and a place passed `mut` and read in one call (the ownership
+    // checks run over the library too).
+    let exclusive = format!("{csv}fn shared(mut a:Str,b:Str){{\n}}\nfn both(){{\nvar s=\"a\"\ncsv.shared(mut s,s)\n}}\n");
+    let line = csv.lines().count() + 5;
+    for (broken, what) in [(csv.replacen("pub fn ", "pub fn (", 1), "csv.sq:4:".to_string()), (csv.replacen("Res[List[List[Str]],Str]", "Res[List[List[Nope]],Str]", 1), "csv.sq:4:".to_string()), (exclusive, format!("csv.sq:{line}:"))] {
+        std::fs::write(lib.join("csv.sq"), broken).unwrap();
+        let o = Command::new(common::siq()).current_dir(&dir).args(["check", "p.sq", "--std"]).arg(&lib).output().unwrap();
+        let out = text(&o.stdout) + &text(&o.stderr);
+        assert_ne!(o.status.code(), Some(0), "{out}");
+        assert!(out.contains("error[E0217]: the standard library does not compile: ") && out.contains(&what), "{out}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `fmt` in place and with `--check`, on formatted, unformatted and broken files: what it prints, its status and
+/// the file it leaves.
+#[test]
+fn fmt_formats_as_recorded() {
+    let mut rec = Recording::open("cli/fmt");
+    let dir = scratch("fmt");
+    let files = programs_in(&["../examples", "tests/diag", "tests/cli/tools", "tests/heap"]);
+    let mut changed = 0;
+    for f in &files {
+        let text = std::fs::read_to_string(f).unwrap().replace("\r\n", "\n");
+        // The same text with its layout spoiled: indentation and the blanks after commas gone.
+        let spoiled = text.lines().map(|l| l.trim_start().replace(", ", ",")).collect::<Vec<_>>().join("\n") + "\n";
+        for (variant, body) in [("as is", &text), ("spoiled", &spoiled)] {
+            for flags in [vec!["--check"], vec![]] {
+                std::fs::write(dir.join("case.sq"), body).unwrap();
+                let mut args = vec!["fmt"];
+                args.extend(flags.iter());
+                args.push("case.sq");
+                let o = siq(&dir, &args);
+                let after = std::fs::read_to_string(dir.join("case.sq")).unwrap();
+                let file = if after == *body {
+                    "-- the file is unchanged\n".to_string()
+                } else {
+                    changed += 1;
+                    format!("-- the file\n{after}")
+                };
+                rec.check(&format!("{} ({variant}) {}", rel(f), args.join(" ")), &format!("{}{file}", shown_in(&o, &dir)));
+            }
+        }
+    }
+    assert!(changed >= 20, "{changed} files formatted");
+    // Several files, and one that does not exist.
+    for args in [vec!["fmt", "x.sq", "y.sq"], vec!["fmt", "--check", "x.sq", "y.sq"], vec!["fmt", "x.sq", "missing.sq"]] {
+        std::fs::write(dir.join("x.sq"), "fn main(){\nprint(1)\n}\n").unwrap();
+        std::fs::write(dir.join("y.sq"), "fn main() {\n    print(2)\n}\n").unwrap();
+        let o = siq(&dir, &args);
+        let files: String = ["x.sq", "y.sq"].iter().map(|f| format!("-- {f}\n{}", std::fs::read_to_string(dir.join(f)).unwrap())).collect();
+        rec.check(&args.join(" "), &format!("{}{files}", shown_in(&o, &dir)));
+    }
+    rec.finish();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `version`, `help`, no command at all, a command that does not exist, and missing or wrong arguments.
+#[test]
+fn the_command_line_answers_as_recorded() {
+    let mut rec = Recording::open("cli/usage");
+    let dir = scratch("usage");
+    std::fs::write(dir.join("x.sq"), "print(1)\n").unwrap();
+    for args in [vec![], vec!["version"], vec!["--version"], vec!["-V"], vec!["help"], vec!["--help"], vec!["-h"], vec!["bogus"], vec!["sir"], vec!["lex"], vec!["run", "--opt=nonsense", "x.sq"]] {
+        rec.check(&format!("{args:?}"), &shown_in(&siq(&dir, &args), &dir));
+    }
+    rec.finish();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The developer dumps (`siq sir FILE --lowered`, `siq code`, `siq lex`, ...) work on the programs of the
+/// repository: each ends with status 0 and prints something. (Their text is the compiler's internals; while the
+/// Rust compiler was there, it was compared with its dumps.)
+#[test]
+fn the_dumps_work() {
+    let mut files = programs_in(&["../examples", "tests/heap"]);
+    files.extend(programs_in(&["tests/lib"]).into_iter().filter(|f| f.file_name().unwrap().to_string_lossy().starts_with("task")).take(4));
+    let commands: &[&[&str]] = &[&["sir"], &["sir", "--lowered"], &["sir", "--lowered", "--rc"], &["sir", "--async"], &["sir", "--no-opt"], &["code"], &["code", "--rt"], &["lex"], &["parse"], &["resolve"], &["types"], &["typeck"], &["effects"], &["ownership"]];
+    let mut ran = 0;
+    for f in &files {
+        let path = f.to_string_lossy().replace('\\', "/");
+        // The programs with errors have none of the later dumps.
+        let checks = siq(&manifest(), &["check", &path]).status == 0;
+        for c in commands {
+            let mut args = vec![c[0], path.as_str()];
+            args.extend_from_slice(&c[1..]);
+            let o = siq(&manifest(), &args);
+            let label = args.join(" ");
+            if checks || ["lex", "parse"].contains(&c[0]) {
+                // The findings of `effects` and `ownership` may be none, and so may the functions that wait.
+                let may_be_empty = ["effects", "ownership"].contains(&c[0]) || c.contains(&"--async");
+                assert!(o.status == 0 && (!o.stdout.trim().is_empty() || may_be_empty),"{label}: status {}\n{}{}", o.status, o.stdout, o.stderr);
+            } else {
+                assert!(o.status <= 2, "{label}: status {}\n{}", o.status, o.stderr);
+            }
+            ran += 1;
+        }
+    }
+    assert!(ran >= 300, "{ran} dumps");
+}
+
+/// The library inside the compiler (`selfhost/src/stdsrc.sq`) is `compiler/std` as it is now: run
+/// `siq stdsrc compiler/std selfhost/src/stdsrc.sq` after changing the library. Without `--std` the compiler uses
+/// it, with `--std` the directory, and both give the same answers.
+#[test]
+fn the_library_inside_the_compiler_is_current() {
+    let dir = scratch("stdsrc");
+    let out = dir.join("stdsrc.sq");
+    let o = Command::new(common::siq()).arg("stdsrc").arg(std_dir()).arg(&out).output().unwrap();
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    let want = std::fs::read_to_string(&out).unwrap();
+    let have = std::fs::read_to_string(manifest().join("../selfhost/src/stdsrc.sq")).unwrap().replace("\r\n", "\n");
+    assert!(want == have, "selfhost/src/stdsrc.sq is not the library in compiler/std; run `siq stdsrc compiler/std selfhost/src/stdsrc.sq`");
+    std::fs::write(dir.join("m.sq"), "use std.math\nuse std.json\nprint(math.sqrt(16.0))\nprint(json.parse(\"[1, 2]\").is_ok())\ntest \"t\" {\n    assert math.sqrt(4.0) == 2.0\n}\n").unwrap();
+    let std_s = std_dir().to_string_lossy().to_string();
+    for args in [&["run", "m.sq"][..], &["check", "m.sq"], &["test", "m.sq"], &["api", "std.csv"]] {
+        let inside = siq(&dir, args);
+        let mut with = args.to_vec();
+        with.extend(["--std", std_s.as_str()]);
+        let given = siq(&dir, &with);
+        assert_eq!(without_times(&inside.stdout), without_times(&given.stdout), "{args:?} (standard output)");
+        assert_eq!(inside.stderr, given.stderr, "{args:?} (standard error)");
+        assert_eq!((inside.status, given.status), (0, 0), "{args:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// On Linux and macOS, `build` writes executables that can be run (SH.9d).
+#[cfg(unix)]
+#[test]
+fn executables_built_can_be_run() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch("exec-bit");
+    std::fs::write(dir.join("hi.sq"), "print(\"hi\")\n").unwrap();
+    let o = Command::new(common::siq()).current_dir(&dir).args(["build", "hi.sq", "-o", "it's here"]).output().unwrap();
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    let file = dir.join("it's here");
+    assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o755);
+    let run = Command::new(&file).output().unwrap();
+    assert_eq!(text(&run.stdout), "hi\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `build` on the broken programs of `tests/diag`: a program `check` rejects is refused with the diagnostics
+/// `check` prints (status 1, nothing written); a program with warnings only is built after printing them.
+#[test]
+fn build_refuses_programs_with_errors_and_prints_warnings() {
+    let dir = scratch("refuse");
+    let mut refused = 0;
+    for f in programs_in(&["tests/diag"]) {
+        std::fs::copy(&f, dir.join("case.sq")).unwrap();
+        let checked = siq(&dir, &["check", "case.sq"]);
+        if checked.status != 1 {
+            continue;
+        }
+        let out = dir.join("case.bin");
+        let _ = std::fs::remove_file(&out);
+        let built = siq(&dir, &["build", "case.sq", "-o", "case.bin"]);
+        let label = rel(&f);
+        assert_eq!(built.status, 1, "{label}: the build did not fail\n{}", built.stderr);
+        assert!(!out.exists(), "{label}: an executable was written");
+        assert!(built.stderr.trim_end() == checked.stderr.trim_end(), "{label}: the diagnostics differ from `check`'s: {}", common::record::first_difference(&checked.stderr, &built.stderr));
+        refused += 1;
+    }
+    assert!(refused >= 60, "{refused} programs refused");
+    // Warnings are printed and the program is built.
+    std::fs::write(dir.join("warn.sq"), "fn main() {\n    let unused = 1\n    print(\"hi\")\n}\n").unwrap();
+    let checked = siq(&dir, &["check", "warn.sq"]);
+    let built = siq(&dir, &["build", "warn.sq", "-o", "warn.bin"]);
+    assert!(built.status == 0 && dir.join("warn.bin").exists(), "{}", built.stderr);
+    let warnings = checked.stderr.trim_end().strip_suffix("ok").unwrap_or(&checked.stderr).trim_end();
+    assert!(warnings.contains("warning[W0001]") && built.stderr.starts_with(warnings), "{}\n{}", checked.stderr, built.stderr);
+    assert!(built.stderr.lines().last().unwrap().starts_with("wrote "), "{}", built.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A package with modules in directories, a dependency by path with a module of its own, an import alias and
+/// qualified names builds into an executable named after it, which runs.
+#[test]
+fn a_package_with_a_dependency_builds_and_runs() {
+    let dir = scratch("pkg-build");
+    let (app, lib) = (dir.join("app"), dir.join("libs/greet"));
+    write(&app, "siq.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[caps]\nallow = [\"io\"]\n\n[deps]\ngreet = { path = \"../libs/greet\", caps = [\"io\"] }\n");
+    write(&app, "src/main.sq", "use pkg.geo\nuse pkg.util.text as t\nuse greet\nuse greet.extra\nfn main() {\n    let p = geo.Point { x: 3, y: 4 }\n    print(t.show_point(p))\n    print(geo.norm2(p))\n    print(greet.hello(\"ada\"))\n    print(extra.shout(\"hey\"))\n    match geo.quadrant(p) {\n        geo.Quadrant.First => print(\"first\")\n        _ => print(\"other\")\n    }\n}\n");
+    write(&app, "src/geo.sq", "pub struct Point {\n    pub x: Int\n    pub y: Int\n}\npub enum Quadrant {\n    First\n    Second\n}\npub fn norm2(p: Point) -> Int {\n    p.x * p.x + p.y * p.y\n}\npub fn quadrant(p: Point) -> Quadrant {\n    if p.x > 0 and p.y > 0 { Quadrant.First } else { Quadrant.Second }\n}\n");
+    write(&app, "src/util/text.sq", "use pkg.geo\npub fn show_point(p: geo.Point) -> Str {\n    \"({p.x}, {p.y})\"\n}\n");
+    write(&lib, "siq.toml", "[package]\nname = \"greet\"\nversion = \"1.4.2\"\nedition = \"2027\"\n");
+    write(&lib, "src/lib.sq", "pub fn hello(name: Str) -> Str {\n    \"hello, {name}\"\n}\n");
+    write(&lib, "src/extra.sq", "pub fn shout(s: Str) -> Str {\n    \"{s}!\"\n}\n");
+    let want = "(3, 4)\n25\nhello, ada\nhey!\nfirst\n";
+    let ran = siq(&app, &["run"]);
+    assert_eq!(ran.stdout, want, "{}", ran.stderr);
+    let o = siq(&app, &["build"]);
+    assert!(o.status == 0 && o.stderr.lines().any(|l| l.starts_with("wrote ")), "{}", o.stderr);
+    let exe = app.join("target").join(if cfg!(windows) { "demo.exe" } else { "demo" });
+    assert_eq!(text(&common::run_exe(&exe, &[]).stdout), want);
+    let _ = std::fs::remove_dir_all(&dir);
+}

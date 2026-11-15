@@ -5,13 +5,10 @@
 //! standard error (traces included) and status as the x86-64 executables. Without a way to run them
 //! the run tests say so and pass.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
-
-use siqod::codegen::Target;
-use siqod::driver;
-use siqod::lower::Options;
-use siqod::source::SourceFile;
 
 fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
     let mut entries: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
@@ -36,11 +33,17 @@ fn programs() -> Vec<PathBuf> {
     files
 }
 
-fn executable(text: &str, name: &str, target: Target, check_leaks: bool, debug: bool) -> Option<Result<Vec<u8>, Vec<String>>> {
-    let file = SourceFile::new(name, text);
-    let mut diags = vec![];
-    let (prog, mut cx) = driver::build(&file, &mut diags, Options::default())?;
-    Some(siqod::codegen::executable(&prog, &mut cx, target, siqod::runtime::RuntimeOptions { check_leaks, debug }))
+/// `siq build NAME --target TARGET` (with `--check-leaks`, `-g`): the image, the backend's errors, or `None` for a
+/// program that does not check.
+fn executable(text: &str, name: &str, target: &str, check_leaks: bool, debug: bool) -> Option<Result<Vec<u8>, Vec<String>>> {
+    let mut flags = vec![];
+    if check_leaks {
+        flags.push("--check-leaks");
+    }
+    if debug {
+        flags.push("-g");
+    }
+    common::build_target_with(name, text, target, &flags)
 }
 
 fn u16_at(b: &[u8], at: usize) -> u16 {
@@ -134,7 +137,7 @@ fn programs_build_for_linux_arm64_where_they_build_for_linux() {
     for path in programs() {
         let text = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
         let name = path.file_name().unwrap().to_string_lossy().to_string();
-        let (Some(linux), Some(arm)) = (executable(&text, "t.sq", Target::Linux, false, false), executable(&text, "t.sq", Target::LinuxArm64, false, false)) else { continue };
+        let (Some(linux), Some(arm)) = (executable(&text, "t.sq", "linux", false, false), executable(&text, "t.sq", "linux-arm64", false, false)) else { continue };
         match (linux, arm) {
             (Ok(_), Ok(image)) => {
                 check_image(&name, &image);
@@ -171,7 +174,7 @@ fn programs_run_on_linux_arm64_like_on_the_interpreter() {
         if name == "http_server" || name == "ffi_many_args" || name == "sqlite" || c && !runs_c(&runner) {
             continue;
         }
-        let Some(Ok(image)) = executable(&text, &format!("{name}.sq"), Target::LinuxArm64, true, false) else { continue };
+        let Some(Ok(image)) = executable(&text, &format!("{name}.sq"), "linux-arm64", true, false) else { continue };
         let exe = dir.join(&name);
         write_exe(&exe, &image);
         let mut cmd = command(&runner, &exe);
@@ -186,16 +189,7 @@ fn programs_run_on_linux_arm64_like_on_the_interpreter() {
             assert_eq!(stdout, std::fs::read_to_string(&expected).unwrap().replace("\r\n", "\n"), "{name}: output");
             assert_eq!(native.status.code(), Some(0), "{name}: {stderr}");
         } else {
-            let t = text.clone();
-            let (out, trap) = driver::with_big_stack(move || {
-                let file = SourceFile::new("t.sq", t);
-                let mut diags = vec![];
-                let (prog, cx) = driver::build(&file, &mut diags, Options::default()).unwrap();
-                let mut it = siqod::interp::Interp::new(&prog, &cx);
-                let r = it.call(prog.main.unwrap(), vec![]);
-                let out = it.out.borrow().clone();
-                (out, r.err().map(|t| t.msg))
-            });
+            let (out, trap) = common::interp_full(&text, &[]).expect("the interpreter runs it");
             assert_eq!(stdout, out, "{name}: output");
             match trap {
                 None => assert_eq!(native.status.code(), Some(0), "{name}: {stderr}"),
@@ -208,7 +202,7 @@ fn programs_run_on_linux_arm64_like_on_the_interpreter() {
         }
         // The x86-64 executable of the same program: the same bytes out, the same trace.
         if x86 && path.parent().is_some_and(|p| !p.ends_with("slow")) {
-            let image = executable(&text, &format!("{name}.sq"), Target::Linux, true, false).unwrap().unwrap();
+            let image = executable(&text, &format!("{name}.sq"), "linux", true, false).unwrap().unwrap();
             let exe86 = dir.join(format!("{name}-x86"));
             write_exe(&exe86, &image);
             let mut cmd = Command::new(&exe86);
@@ -246,7 +240,7 @@ fn crashes_end_with_a_message_and_a_trace() {
     let dir = std::env::temp_dir().join(format!("siqod-arm64-crash-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     for (i, (text, want, frame)) in cases.iter().enumerate() {
-        let image = executable(text, "c.sq", Target::LinuxArm64, false, false).unwrap().unwrap();
+        let image = executable(text, "c.sq", "linux-arm64", false, false).unwrap().unwrap();
         let exe = dir.join(format!("c{i}"));
         write_exe(&exe, &image);
         let out = output(command(&runner, &exe));
@@ -263,8 +257,8 @@ fn crashes_end_with_a_message_and_a_trace() {
 #[test]
 fn debug_information_follows_the_image() {
     let text = "use std.io\nfn down(n: Int) -> Int !io {\n    io.print(\"{n}\")\n    if n == 0 { 0 } else { down(n - 1) + 1 }\n}\npub fn main() !io {\n    io.print(\"{down(2)}\")\n}\n";
-    let plain = executable(text, "g.sq", Target::LinuxArm64, false, false).unwrap().unwrap();
-    let image = executable(text, "g.sq", Target::LinuxArm64, false, true).unwrap().unwrap();
+    let plain = executable(text, "g.sq", "linux-arm64", false, false).unwrap().unwrap();
+    let image = executable(text, "g.sq", "linux-arm64", false, true).unwrap().unwrap();
     check_image("debug", &image);
     assert_eq!(&image[64..plain.len()], &plain[64..], "the image itself is the same");
     let (shoff, shnum, shstrndx) = (u64_at(&image, 40) as usize, u16_at(&image, 60) as usize, u16_at(&image, 62) as usize);
@@ -297,7 +291,7 @@ fn debug_information_follows_the_image() {
 #[test]
 fn c_calls_pass_arguments_like_c() {
     let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/lib/ffi_many_args.sq")).unwrap().replace("\r\n", "\n");
-    let image = executable(&text, "ffi_many_args.sq", Target::LinuxArm64, true, false).unwrap().unwrap();
+    let image = executable(&text, "ffi_many_args.sq", "linux-arm64", true, false).unwrap().unwrap();
     check_image("ffi_many_args", &image);
     let interp = b"/lib/ld-linux-aarch64.so.1\0";
     assert!(image.windows(interp.len()).any(|w| w == interp), "no AArch64 interpreter");
@@ -342,8 +336,8 @@ fn c_calls_pass_arguments_like_c() {
 }
 
 /// The Siqod compiler built for AArch64 Linux (it calls C for `lsp`, so the image is dynamically
-/// linked) compiles itself there into the bytes the Rust compiler writes for the target. About two
-/// minutes under qemu-user.
+/// linked) compiles itself there into the bytes it was made of (the compiler under test's build of it for
+/// the target). About two minutes under qemu-user.
 #[test]
 fn the_siqod_compiler_compiles_itself_on_linux_arm64() {
     let Some(runner) = runner().filter(|r| runs_c(r)) else {
@@ -353,12 +347,12 @@ fn the_siqod_compiler_compiles_itself_on_linux_arm64() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let dir = std::env::temp_dir().join(format!("siqod-arm64-self-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let reference = dir.join("rust");
-    let out = Command::new(env!("CARGO_BIN_EXE_siq")).current_dir(root.join("../selfhost")).args(["build", "--target", "linux-arm64", "-o"]).arg(&reference).output().unwrap();
+    let reference = dir.join("built");
+    let out = Command::new(common::siq()).current_dir(root.join("../selfhost")).args(["build", "--target", "linux-arm64", "-o"]).arg(&reference).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let ours = dir.join("ours");
     let mut c = command(&runner, &reference);
-    c.arg("build").arg(root.join("../selfhost")).arg("--std").arg(root.join("std")).args(["--target", "linux-arm64", "-o"]).arg(&ours);
+    c.arg("build").arg(root.join("../selfhost")).args(["--target", "linux-arm64", "-o"]).arg(&ours);
     let run = output(c);
     assert!(run.status.success(), "{}{}", String::from_utf8_lossy(&run.stdout), String::from_utf8_lossy(&run.stderr));
     let (want, got) = (std::fs::read(&reference).unwrap(), std::fs::read(&ours).unwrap());

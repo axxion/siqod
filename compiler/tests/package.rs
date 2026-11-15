@@ -142,7 +142,7 @@ fn module_mistakes_are_reported_in_the_right_file() {
     let json = text(&out.stdout);
     assert!(!out.status.success());
     let reported: Vec<(String, String, String)> = {
-        let v = siqod::json::parse(&json).unwrap();
+        let v = common::json::parse(&json).unwrap();
         v.as_array().unwrap()[0]
             .get("diagnostics")
             .unwrap()
@@ -152,8 +152,8 @@ fn module_mistakes_are_reported_in_the_right_file() {
             .map(|d| {
                 let at = d.get("at").unwrap();
                 (
-                    d.get("code").and_then(siqod::json::Value::as_str).unwrap().to_string(),
-                    at.get("file").and_then(siqod::json::Value::as_str).unwrap().to_string(),
+                    d.get("code").and_then(common::json::Value::as_str).unwrap().to_string(),
+                    at.get("file").and_then(common::json::Value::as_str).unwrap().to_string(),
                     at.get("line").unwrap().to_json(),
                 )
             })

@@ -5,7 +5,7 @@ mod common;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
-use siqod::json::{self, Value};
+use common::json::{self, Value};
 
 struct Client {
     child: Child,

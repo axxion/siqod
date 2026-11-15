@@ -5,6 +5,10 @@
 //! another executable: `SIQ=compiler/target/release/siq cargo test --release` checks the Rust compiler with them.
 #![allow(dead_code)]
 
+pub mod json;
+pub mod record;
+pub mod sha256;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -129,6 +133,22 @@ pub fn interp_named(name: &str, src: &str, args: &[&str], flags: &[&str]) -> Res
     }
 }
 
+/// `siq run t.sq FLAGS` on the interpreter: what `main` printed, and the message of its trap if it ended with one;
+/// `None` for a program that does not compile.
+pub fn interp_full(src: &str, flags: &[&str]) -> Option<(String, Option<String>)> {
+    let dir = program("t.sq", src);
+    let mut all = vec!["run", "t.sq"];
+    all.extend_from_slice(flags);
+    let o = siq_in(&dir, &all);
+    let _ = std::fs::remove_dir_all(&dir);
+    match o.status {
+        0 => Some((o.stdout, None)),
+        101 => Some((o.stdout, Some(trap_message(&o.stderr)))),
+        1 | 2 => None,
+        s => panic!("`siq run` ended with status {s}:\n{}{}", o.stdout, o.stderr),
+    }
+}
+
 /// `interp_named` for a file `t.sq`.
 pub fn interp(src: &str) -> Result<String, String> {
     interp_named("t.sq", src, &[], &[])
@@ -149,11 +169,14 @@ pub fn build_exe(name: &str, src: &str, flags: &[&str]) -> Result<PathBuf, Strin
 /// `siq build NAME --target TARGET [--check-leaks]`: the image, or the errors of the backend (`error[E0218]: ...`, one
 /// line each); `None` for a program that does not check or has no `main`.
 pub fn build_target(name: &str, src: &str, target: &str, check_leaks: bool) -> Option<Result<Vec<u8>, Vec<String>>> {
+    build_target_with(name, src, target, if check_leaks { &["--check-leaks"] } else { &[] })
+}
+
+/// `build_target` with other flags (`--check-leaks`, `-g`, `--no-opt`).
+pub fn build_target_with(name: &str, src: &str, target: &str, flags: &[&str]) -> Option<Result<Vec<u8>, Vec<String>>> {
     let dir = program(name, src);
     let mut args = vec!["build", name, "--target", target, "-o", "image.out"];
-    if check_leaks {
-        args.push("--check-leaks");
-    }
+    args.extend_from_slice(flags);
     let o = siq_in(&dir, &args);
     let bytes = std::fs::read(dir.join("image.out"));
     let _ = std::fs::remove_dir_all(&dir);
@@ -195,7 +218,7 @@ pub fn findings(src: &str) -> Vec<(String, String)> {
     let dir = program("t.sq", src);
     let o = siq_in(&dir, &["check", "--json", "t.sq"]);
     let _ = std::fs::remove_dir_all(&dir);
-    let v = siqod::json::parse(o.stdout.trim()).unwrap_or_else(|| panic!("`siq check --json` printed no JSON:\n{}{}", o.stdout, o.stderr));
+    let v = json::parse(o.stdout.trim()).unwrap_or_else(|| panic!("`siq check --json` printed no JSON:\n{}{}", o.stdout, o.stderr));
     let mut out = vec![];
     for file in v.as_array().unwrap() {
         for d in file.get("diagnostics").and_then(|d| d.as_array()).unwrap_or(&[]) {
@@ -207,16 +230,16 @@ pub fn findings(src: &str) -> Vec<(String, String)> {
 }
 
 /// `siq check --json` of `src` (as `t.sq`): the diagnostics of the file.
-pub fn check_json(src: &str) -> Vec<siqod::json::Value> {
+pub fn check_json(src: &str) -> Vec<json::Value> {
     let dir = program("t.sq", src);
     let o = siq_in(&dir, &["check", "--json", "t.sq"]);
     let _ = std::fs::remove_dir_all(&dir);
-    let v = siqod::json::parse(o.stdout.trim()).unwrap_or_else(|| panic!("`siq check --json` printed no JSON:\n{}{}", o.stdout, o.stderr));
+    let v = json::parse(o.stdout.trim()).unwrap_or_else(|| panic!("`siq check --json` printed no JSON:\n{}{}", o.stdout, o.stderr));
     v.as_array().unwrap()[0].get("diagnostics").and_then(|d| d.as_array()).unwrap().to_vec()
 }
 
 /// The text the first fix of a JSON diagnostic puts in.
-pub fn first_fix(d: &siqod::json::Value) -> String {
+pub fn first_fix(d: &json::Value) -> String {
     d.get("fix").and_then(|f| f.as_array()).and_then(|f| f.first()).and_then(|f| f.get("with")).and_then(|w| w.as_str()).unwrap_or_else(|| panic!("no fix in {}", d.to_json())).to_string()
 }
 
@@ -256,14 +279,14 @@ pub fn tests(src: &str) -> Vec<TestResult> {
     let dir = program("t.sq", src);
     let o = siq_in(&dir, &["test", "--json", "t.sq"]);
     let _ = std::fs::remove_dir_all(&dir);
-    let v = siqod::json::parse(o.stdout.trim()).unwrap_or_else(|| panic!("`siq test --json` printed no JSON:\n{}{}", o.stdout, o.stderr));
+    let v = json::parse(o.stdout.trim()).unwrap_or_else(|| panic!("`siq test --json` printed no JSON:\n{}{}", o.stdout, o.stderr));
     v.get("tests")
         .and_then(|t| t.as_array())
         .unwrap()
         .iter()
         .map(|t| TestResult {
             name: t.get("test").and_then(|x| x.as_str()).unwrap().to_string(),
-            ok: matches!(t.get("ok"), Some(siqod::json::Value::Bool(true))),
+            ok: matches!(t.get("ok"), Some(json::Value::Bool(true))),
             cases: t.get("cases").and_then(|x| x.as_i64()).map(|n| n as u64),
             error: t.get("error").and_then(|x| x.as_str()).map(str::to_string),
         })

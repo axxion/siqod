@@ -1,12 +1,10 @@
-//! The SIR optimizer (`opt.rs`): it must not change what programs do, and each pass must do its job.
+//! The SIR optimizer: it must not change what programs do, and each pass must do its job. The compiler under
+//! test is driven through its command line: `siq run --opt=LIST` for what a program does, `siq sir --opt=LIST`
+//! for the program the passes leave.
+
+mod common;
 
 use std::path::{Path, PathBuf};
-
-use siqod::driver;
-use siqod::interp::Interp;
-use siqod::lower::Options;
-use siqod::opt;
-use siqod::source::SourceFile;
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf()
@@ -34,50 +32,79 @@ fn programs() -> Vec<PathBuf> {
     files
 }
 
-/// What the interpreter does with the program: its output, and the trap message if it ends with one.
-fn interpret(text: &str, passes: u32) -> Option<(String, Option<String>)> {
-    let text = text.to_string();
-    driver::with_big_stack(move || {
-        let file = SourceFile::new("t.sq", text);
-        let mut diags = vec![];
-        let (prog, cx) = driver::build(&file, &mut diags, Options { opt: passes, ..Options::default() })?;
-        assert!(prog.verify().is_empty(), "{:?}", prog.verify());
-        let main = prog.main?;
-        let mut it = Interp::new(&prog, &cx);
-        let r = it.call(main, vec![]);
-        let out = it.out.borrow().clone();
-        Some((out, r.err().map(|t| t.msg)))
-    })
+/// The passes, as the bits of a mask.
+mod opt {
+    pub const FOLD: u32 = 1;
+    pub const PARAMS: u32 = 2;
+    pub const BRANCH: u32 = 4;
+    pub const CFG: u32 = 8;
+    pub const DCE: u32 = 16;
+    pub const INLINE: u32 = 32;
+    pub const SROA: u32 = 64;
+    pub const LOOP: u32 = 128;
+    pub const PURE: u32 = 256;
+    pub const MEMO: u32 = 512;
+    pub const ALL: u32 = 1023;
+    pub const NAMES: [(&str, u32); 10] = [("fold", FOLD), ("params", PARAMS), ("branch", BRANCH), ("cfg", CFG), ("dce", DCE), ("inline", INLINE), ("sroa", SROA), ("loop", LOOP), ("pure", PURE), ("memo", MEMO)];
 }
 
-const SINGLE: [(&str, u32); 10] = [("fold", opt::FOLD), ("params", opt::PARAMS), ("branch", opt::BRANCH), ("cfg", opt::CFG), ("dce", opt::DCE), ("sroa", opt::SROA), ("inline", opt::INLINE), ("loop", opt::LOOP), ("pure", opt::PURE), ("memo", opt::MEMO)];
+/// The option that asks for the passes of `mask`.
+fn flag(mask: u32) -> String {
+    if mask == 0 {
+        return "--no-opt".to_string();
+    }
+    let names: Vec<&str> = opt::NAMES.iter().filter(|(_, m)| mask & m != 0).map(|(n, _)| *n).collect();
+    format!("--opt={}", names.join(","))
+}
+
+/// What `siq run --opt=...` does with the program: its output, and the trap message if it ends with one;
+/// `None` when it does not compile.
+fn interpret(text: &str, passes: u32) -> Option<(String, Option<String>)> {
+    common::interp_full(text, &[&flag(passes)])
+}
+
+const SINGLE: [(&str, u32); 10] = opt::NAMES;
+
+/// `f` on every item of `items`, on as many threads as there are processors (at most 16).
+fn in_parallel<T: Sync>(items: &[T], f: impl Fn(&T) + Sync) {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..std::thread::available_parallelism().map_or(4, |n| n.get()).min(16) {
+            s.spawn(|| {
+                while let Some(item) = items.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                    f(item);
+                }
+            });
+        }
+    });
+}
 
 #[test]
 fn the_interpreter_sees_no_difference() {
-    let mut compared = 0;
-    for path in programs() {
-        let text = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
-        let Some(want) = interpret(&text, 0) else { continue };
+    let compared = std::sync::atomic::AtomicUsize::new(0);
+    in_parallel(&programs(), |path| {
+        let text = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+        let Some(want) = interpret(&text, 0) else { return };
         let name = path.file_name().unwrap().to_string_lossy().to_string();
         assert_eq!(interpret(&text, opt::ALL).as_ref(), Some(&want), "{name}: all passes");
         for (pass, mask) in SINGLE {
             assert_eq!(interpret(&text, mask).as_ref(), Some(&want), "{name}: only {pass}");
         }
-        compared += 1;
-    }
+        compared.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    });
+    let compared = compared.into_inner();
     assert!(compared >= 100, "{compared} programs compared");
 }
 
 fn siq(args: &[&str]) -> std::process::Output {
-    std::process::Command::new(env!("CARGO_BIN_EXE_siq")).args(args).output().unwrap()
+    std::process::Command::new(common::siq()).args(args).output().unwrap()
 }
 
 /// Native executables built with and without the optimizer behave the same (with leak checking).
 #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
 #[test]
 fn native_executables_see_no_difference() {
-    let dir = std::env::temp_dir().join(format!("siqod-opt-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = common::scratch("opt-native");
     let mut compared = 0;
     for path in programs() {
         let src = path.to_str().unwrap();
@@ -89,8 +116,7 @@ fn native_executables_see_no_difference() {
         if !plain.status.success() {
             continue;
         }
-        let run = |exe: &Path| std::process::Command::new(exe).output().unwrap();
-        let (x, y) = (run(&a), run(&b));
+        let (x, y) = (common::run_exe(&a, &[]), common::run_exe(&b, &[]));
         assert_eq!(x.status.code(), y.status.code(), "{src}: exit status");
         assert_eq!(x.stdout, y.stdout, "{src}: output");
         // A program whose library is missing is stopped by dyld, which names the process and the file.
@@ -121,11 +147,27 @@ fn the_command_line_switches_the_passes() {
     assert!(!bad.status.success() && String::from_utf8_lossy(&bad.stderr).contains("unknown optimization pass"));
 }
 
+/// The program after the passes of `passes` as `siq sir` prints it (after `comptime`, the optimizer, reference
+/// counting and the state machines), with the options `extra`; `None` when it does not compile.
+fn sir_with(src: &str, passes: u32, extra: &[&str]) -> Option<String> {
+    let dir = common::program("t.sq", src);
+    let f = flag(passes);
+    let mut args = vec!["sir", "t.sq", f.as_str()];
+    args.extend_from_slice(extra);
+    let o = common::siq_in(&dir, &args);
+    let _ = std::fs::remove_dir_all(&dir);
+    match o.status {
+        0 => Some(o.stdout),
+        1 => None,
+        s => panic!("`siq sir` ended with status {s}:\n{}{}", o.stdout, o.stderr),
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------
 // Each pass on its own.
 
 fn sir(src: &str, passes: u32) -> String {
-    driver::built_text_opt(src, passes).expect("checks").expect("builds")
+    sir_with(src, passes, &[]).expect("builds")
 }
 
 /// The text of function `name` (without the others).
@@ -267,24 +309,20 @@ fn and_or_patterns_through_block_parameters_are_threaded() {
     assert_eq!(text.matches(": Bool)").count(), 1, "{text}");
 }
 
+/// Optimizing a second time (the passes in the same order, without inlining: callees have become smaller, so a
+/// second run may inline more) changes nothing: `siq sir --opt-again`.
 #[test]
-fn the_optimizer_converges_and_the_result_verifies() {
-    for path in programs() {
-        let text = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
-        let Some(Ok(once)) = driver::built_text_opt(&text, opt::ALL) else { continue };
-        // Optimizing a second time (with the passes in the same order) changes nothing but numbering.
-        let file = SourceFile::new("t.sq", text.as_str());
-        let mut diags = vec![];
-        let (mut prog, cx) = driver::lowered(&file, &mut diags, Options::default()).unwrap();
-        siqod::comptime::evaluate(&mut prog, &cx, 100_000_000, &mut diags);
-        opt::run(&mut prog, &cx, opt::ALL);
-        let first = prog.print(&cx);
-        assert!(prog.verify().is_empty(), "{}: {:?}", path.display(), prog.verify());
-        // (A second run with inlining may inline more: callees have become smaller.)
-        opt::run(&mut prog, &cx, opt::ALL & !opt::INLINE);
-        assert_eq!(first, prog.print(&cx), "{}: a second run changes the program", path.display());
-        let _ = once;
-    }
+fn the_optimizer_converges() {
+    let compared = std::sync::atomic::AtomicUsize::new(0);
+    in_parallel(&programs(), |path| {
+        let text = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+        let Some(once) = sir_with(&text, opt::ALL, &[]) else { return };
+        let twice = sir_with(&text, opt::ALL, &["--opt-again"]).unwrap();
+        assert!(once == twice, "{}: a second run changes the program", path.display());
+        compared.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    });
+    let compared = compared.into_inner();
+    assert!(compared >= 100, "{compared} programs");
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -490,8 +528,7 @@ fn pure_recursive_functions_get_a_cache() {
 #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
 #[test]
 fn a_cached_function_is_fast_natively_and_traps_every_time() {
-    let dir = std::env::temp_dir().join(format!("siqod-memo-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = common::scratch("memo");
     let exe = dir.join(if cfg!(windows) { "m.exe" } else { "m" });
     let src = dir.join("m.sq");
     std::fs::write(&src, "use std.io\nfn fib(n: Int) -> Int {\n    if n < 2 {\n        n\n    } else {\n        fib(n - 1) + fib(n - 2)\n    }\n}\nfn boom(n: Int) -> Int {\n    if n <= 0 {\n        1 / n\n    } else {\n        boom(n - 1) + boom(n - 2)\n    }\n}\nfn grow(n: Int) -> Int {\n    if n < 2 {\n        n\n    } else {\n        grow(n - 1) * 2 + grow(n - 2)\n    }\n}\npub fn main() !io {\n    var n = 80\n    io.print(\"{fib(n)}\")\n    io.print(\"{fib(n + 5)}\")\n    io.print(\"{grow(70)}\")\n}\n").unwrap();
@@ -499,7 +536,7 @@ fn a_cached_function_is_fast_natively_and_traps_every_time() {
     let build = siq(&["build", src.to_str().unwrap(), "-o", exe.to_str().unwrap(), "--target", target, "--check-leaks"]);
     assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
     let start = std::time::Instant::now();
-    let out = spawn_output(&mut std::process::Command::new(&exe));
+    let out = common::run_exe(&exe, &[]);
     assert!(start.elapsed().as_secs() < 5, "took {:?}", start.elapsed());
     // fib(80) is 23416728348467685; fib(85) is 259695496911122585; the third overflows and traps, as without the cache.
     let stdout = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
@@ -507,20 +544,4 @@ fn a_cached_function_is_fast_natively_and_traps_every_time() {
     assert_eq!(out.status.code(), Some(101));
     assert!(String::from_utf8_lossy(&out.stderr).contains("overflow"), "{}", String::from_utf8_lossy(&out.stderr));
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// Runs a freshly written executable. On Linux another test forking at the moment the file
-/// was written can hold it open for writing, so the start retries on "Text file busy".
-#[allow(dead_code)]
-fn spawn_output(cmd: &mut std::process::Command) -> std::process::Output {
-    let mut tries = 0;
-    loop {
-        match cmd.output() {
-            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 50 => {
-                tries += 1;
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            r => break r.unwrap(),
-        }
-    }
 }
