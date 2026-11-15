@@ -3,6 +3,7 @@
 // helpers shared by all targets. Every routine is emitted
 // into the same assembler as the program, so the code is byte-identical to the Rust compiler's.
 use pkg.x64
+use pkg.a64
 const RAX=0
 const RCX=1
 const RDX=2
@@ -1130,6 +1131,298 @@ a.mov_ri(R11,-4096)
 a.alu_rr(x64.ALU_CMP,B64,RAX,R11)
 a.jcc(x64.CC_A,fail)
 }
+// Write the string object at `ptr` to file descriptor `fd` (1 or 2): with `write` system calls, or with `log`
+// (not -1) through the Android log routine at that label (`emit_android`), which keeps rbx, rbp and r12-r15.
+fn log_write(mut a:x64.Asm,fd:Int,ptr:Int,log:Int){
+if log<0{
+linux_write_all(mut a,fd,ptr)
+return
+}
+if ptr!=RDI{
+a.mov_rr(B64,RDI,ptr)
+}
+a.mov_ri(RSI,fd)
+a.call(log)
+}
+// ------------------------------------------------------------ Android
+/// The shim of x86-64 Android apps, whose system calls pass a filter (seccomp) that allows only those of the C
+/// library: `open`, `poll`, `access`, `mkdir`, `rmdir` and `unlink` become `openat`, `ppoll`, `faccessat`,
+/// `mkdirat` and `unlinkat` (on the working directory, as on AArch64), the others are made as they are. Like
+/// `syscall`, it keeps every register but rax, rcx and r11.
+pub fn emit_x64_shim(mut a:x64.Asm){
+a.align(16,0xCC)
+let shim=a.shim
+a.bind(shim)
+let numbers=[2,7,21,83,84,87]
+var cases:List[Int]=[]
+for n in numbers{
+let l=a.new_label()
+cases.push(l)
+a.alu_ri(x64.ALU_CMP,B64,RAX,n)
+a.jcc(x64.CC_E,l)
+}
+a.raw_syscall()
+a.ret()
+// (x86-64 number of the `*at` call, the third argument it takes instead of the second: -1 none, -2 the second
+// argument, else that value), for open, access, mkdir, rmdir and unlink.
+let ats=[(0,257,-2),(2,269,-2),(3,258,-2),(4,263,0x200),(5,263,0)]
+for at in ats{
+a.bind(cases[at.0])
+for r in[RDI,RSI,RDX,R10]{
+a.push(r)
+}
+// open: the mode moves to the fourth argument; faccessat takes flags there (0).
+if at.0==0{
+a.mov_rr(B64,R10,RDX)
+}else{
+a.mov_ri(R10,0)
+}
+if at.2==-2{
+a.mov_rr(B64,RDX,RSI)
+}else{
+a.mov_ri(RDX,at.2)
+}
+a.mov_rr(B64,RSI,RDI)
+a.mov_ri(RDI,AT_FDCWD)
+a.mov_ri(RAX,at.1)
+a.raw_syscall()
+for r in[R10,RDX,RSI,RDI]{
+a.pop(r)
+}
+a.ret()
+}
+// poll(fds, n, ms) -> ppoll(fds, n, ms < 0 ? NULL : &timespec, NULL, 8)
+a.bind(cases[1])
+let forever=a.new_label()
+let polled=a.new_label()
+for r in[RDX,R10,R8]{
+a.push(r)
+}
+a.mov_ri(R10,0)
+a.mov_ri(R8,8)
+a.test_rr(B64,RDX,RDX)
+a.jcc(x64.CC_S,forever)
+a.mov_rr(B64,RAX,RDX)
+a.mov_ri(R11,1000)
+a.cqo()
+a.unary(x64.UN_IDIV,B64,R11)
+a.imul_rri(B64,RDX,RDX,1000000)
+a.push(RDX)
+a.push(RAX)
+a.mov_rr(B64,RDX,RSP)
+a.mov_ri(RAX,271)
+a.raw_syscall()
+a.alu_ri(x64.ALU_ADD,B64,RSP,16)
+a.jmp(polled)
+a.bind(forever)
+a.mov_ri(RDX,0)
+a.mov_ri(RAX,271)
+a.raw_syscall()
+a.bind(polled)
+for r in[R8,R10,RDX]{
+a.pop(r)
+}
+a.ret()
+}
+/// Functions an Android app's runtime imports, as (library, function); index = relocation symbol.
+pub fn android_imports()->List[(Str,Str)]{
+[("log","__android_log_write"),("android","ANativeActivity_finish")]
+}
+/// The name the Android app's entry point is exported under, which `NativeActivity` looks up.
+pub const ANDROID_ENTRY="ANativeActivity_onCreate"
+/// The log tag of an Android app's output (`adb logcat -s siq`).
+pub const ANDROID_TAG="siq"
+/// Bytes of the Android app's own data after the runtime's: the activity, then a line buffer (its length,
+/// then the bytes) for standard output and one for standard error.
+pub const ANDROID_DATA=16+2*ANDROID_BUF
+const ANDROID_BUF=1040
+// A longer line is logged in pieces of this many bytes.
+const ANDROID_LINE=1000
+// Log priorities: ANDROID_LOG_INFO for standard output, ANDROID_LOG_ERROR for standard error.
+const LOG_INFO=4
+const LOG_ERROR=6
+// A NUL-terminated string at `label`, in the code.
+fn c_string(mut a:x64.Asm,label:Int,s:Str){
+a.align(8,0)
+a.bind(label)
+var bs:List[Int]=[]
+for k in 0..s.byte_len(){
+bs.push(s.byte_at(k))
+}
+bs.push(0)
+a.data(bs)
+}
+// Callee-saved registers of AArch64 C code, saved by the app's entry: x19-x30 (x28 is the translated
+// stack pointer) and d8-d15.
+fn arm_c_save(mut a:x64.Asm){
+a.word(a64.stp_pre(29,30,a64.ZR,-160))
+for k in 0..5{
+a.word(a64.ldst_pair(0,19+2*k,20+2*k,a64.ZR,16+16*k))
+}
+for k in 0..4{
+a.word(a64.fpair(0,8+2*k,9+2*k,a64.ZR,96+16*k))
+}
+}
+fn arm_c_restore(mut a:x64.Asm){
+a.settle()
+a.word(a64.mov_sp(a64.ZR,a64.SP))
+for k in 0..4{
+a.word(a64.fpair(1,8+2*k,9+2*k,a64.ZR,96+16*k))
+}
+for k in 0..5{
+a.word(a64.ldst_pair(1,19+2*k,20+2*k,a64.ZR,16+16*k))
+}
+a.word(a64.ldp_post(29,30,a64.ZR,160))
+a.word(a64.ret(a64.LR))
+}
+/// The runtime of an Android app (`android-x64`, `android-arm64` shared objects): the Linux runtime, its
+/// output written to the system log (tag `siq`, standard output at the info priority, standard error at the
+/// error one, a line per entry) instead of descriptors 1 and 2, which an app has on `/dev/null`. The entry is
+/// `ANativeActivity_onCreate(activity, state, size)`, called by `NativeActivity` on the main thread: it keeps
+/// the C callee-saved registers, runs `main` with no arguments and an empty environment, asks the activity to
+/// finish and returns. A trap logs its message and trace and ends the process with its status. No crash
+/// handler is installed: the runtime of Java code takes `SIGSEGV` itself (for its null checks) and passes on
+/// only what is not its own through the C library's `sigaction`, so a crash is the platform's report.
+/// `area` is the data offset of the `ANDROID_DATA` bytes. Returns the entry label.
+pub fn emit_android(mut a:x64.Asm,main:Int,rt:Runtime,mut strings:Strings,opts:RuntimeOptions,area:Int)->Int{
+let newline=str_label(mut a,mut strings,"\n")
+let prefix=str_label(mut a,mut strings,"error: ")
+let leaked=str_label(mut a,mut strings,"memory leaked: objects are still alive at exit")
+let oom=str_label(mut a,mut strings,"out of memory")
+let crash=a.new_label()
+let log=a.new_label()
+let quit=a.new_label()
+let status_tag=a.new_label()
+let exits=[a.new_label(),a.new_label(),a.new_label()]
+let saved=[RBX,RBP,R12,R13,R14,R15]
+a.align(16,0xCC)
+let entry=a.new_label()
+a.bind(entry)
+if a.arm{
+arm_c_save(mut a)
+a.c_entry()
+}else{
+for r in saved{
+a.push(r)
+}
+}
+// The initial stack the Linux runtime reads arguments and environment from: argc = 1, argv = { NULL },
+// envp = { NULL }; traces stop there.
+a.alu_ri(x64.ALU_SUB,B64,RSP,40)
+a.store_imm(B64,x64.mem_base(RSP,0),1)
+for k in 1..4{
+a.store_imm(B64,x64.mem_base(RSP,8*k),0)
+}
+a.store(B64,x64.mem_data(D_START),RSP)
+a.store(B64,x64.mem_data(area),RDI)
+a.call_fn(main)
+if opts.check_leaks{
+let okl=a.new_label()
+a.load(B64,RAX,x64.mem_data(D_LIVE))
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_E,okl)
+a.lea(RDI,x64.Mem.MLabel(leaked))
+a.mov_ri(RSI,LEAK_EXIT)
+a.call(rt.trap_code)
+a.bind(okl)
+}
+a.mov_ri(RDI,0)
+// quit(rdi: status), also where a trap ends: back on the entry's stack, `exit STATUS` logged under the tag
+// `siq-status` (so that whoever started the app knows that the program is over and how), the activity asked
+// to finish, and back to Java. The process stays: one that dies under its activity is started again.
+a.bind(quit)
+a.load(B64,RSP,x64.mem_data(D_START))
+let picked=a.new_label()
+let not0=a.new_label()
+a.lea(RDX,x64.Mem.MLabel(exits[1]))
+a.alu_ri(x64.ALU_CMP,B64,RDI,0)
+a.jcc(x64.CC_NE,not0)
+a.lea(RDX,x64.Mem.MLabel(exits[0]))
+a.jmp(picked)
+a.bind(not0)
+a.alu_ri(x64.ALU_CMP,B64,RDI,LEAK_EXIT)
+a.jcc(x64.CC_NE,picked)
+a.lea(RDX,x64.Mem.MLabel(exits[2]))
+a.bind(picked)
+a.mov_ri(RDI,LOG_INFO)
+a.lea(RSI,x64.Mem.MLabel(status_tag))
+a.call_m(x64.Mem.MSym(0))
+a.load(B64,RDI,x64.mem_data(area))
+a.call_m(x64.Mem.MSym(1))
+a.alu_ri(x64.ALU_ADD,B64,RSP,40)
+if a.arm{
+arm_c_restore(mut a)
+}else{
+for r in saved.reversed(){
+a.pop(r)
+}
+a.ret()
+}
+// log(rdi: string object, rsi: 1 or 2): append the bytes to the line buffer of the stream; a newline, or
+// a full buffer, writes the line with `__android_log_write(priority, tag, text)`.
+a.align(16,0xCC)
+a.bind(log)
+let tag=a.new_label()
+let top=a.new_label()
+let flush=a.new_label()
+let done=a.new_label()
+let stdout=a.new_label()
+for r in saved{
+a.push(r)
+}
+a.mov_rr(B64,RBP,RSP)
+a.alu_ri(x64.ALU_AND,B64,RSP,-16)
+a.lea(RBX,x64.mem_data(area+16))
+a.mov_ri(R12,LOG_INFO)
+a.alu_ri(x64.ALU_CMP,B64,RSI,2)
+a.jcc(x64.CC_NE,stdout)
+a.lea(RBX,x64.mem_data(area+16+ANDROID_BUF))
+a.mov_ri(R12,LOG_ERROR)
+a.bind(stdout)
+a.lea(R13,x64.mem_base(RDI,16))
+a.load(B64,R14,x64.mem_base(RDI,8))
+a.bind(top)
+a.test_rr(B64,R14,R14)
+a.jcc(x64.CC_LE,done)
+a.load(B8,RAX,x64.mem_base(R13,0))
+a.alu_ri(x64.ALU_ADD,B64,R13,1)
+a.alu_ri(x64.ALU_SUB,B64,R14,1)
+a.alu_ri(x64.ALU_CMP,B64,RAX,10)
+a.jcc(x64.CC_E,flush)
+a.load(B64,RCX,x64.mem_base(RBX,0))
+a.store(B8,x64.mem_indexed(RBX,RCX,1,8),RAX)
+a.alu_ri(x64.ALU_ADD,B64,RCX,1)
+a.store(B64,x64.mem_base(RBX,0),RCX)
+a.alu_ri(x64.ALU_CMP,B64,RCX,ANDROID_LINE)
+a.jcc(x64.CC_B,top)
+a.bind(flush)
+a.load(B64,RCX,x64.mem_base(RBX,0))
+a.store_imm(B8,x64.mem_indexed(RBX,RCX,1,8),0)
+a.mov_rr(B64,RDI,R12)
+a.lea(RSI,x64.Mem.MLabel(tag))
+a.lea(RDX,x64.mem_base(RBX,8))
+a.call_m(x64.Mem.MSym(0))
+a.store_imm(B64,x64.mem_base(RBX,0),0)
+a.jmp(top)
+a.bind(done)
+a.mov_rr(B64,RSP,RBP)
+for r in saved.reversed(){
+a.pop(r)
+}
+a.ret()
+c_string(mut a,tag,ANDROID_TAG)
+c_string(mut a,status_tag,"{ANDROID_TAG}-status")
+for k in 0..3{
+c_string(mut a,exits[k],"exit {[0,TRAP_EXIT,LEAK_EXIT][k]}")
+}
+if a.arm{
+emit_linux_shim(mut a)
+}else{
+emit_x64_shim(mut a)
+}
+emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,log,quit)
+entry
+}
 // Emit the Linux entry point and runtime routines; returns the entry label.
 pub fn emit_linux(mut a:x64.Asm,main:Int,rt:Runtime,mut strings:Strings,opts:RuntimeOptions)->Int{
 let newline=str_label(mut a,mut strings,"\n")
@@ -1228,7 +1521,7 @@ a.jmp(crash)
 if a.arm{
 emit_linux_shim(mut a)
 }
-emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash)
+emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,-1,-1)
 entry
 }
 // x86-64 system calls the Linux runtime makes that keep their arguments on AArch64 Linux: (x86-64 number,
@@ -1359,15 +1652,17 @@ a.pop(RDI)
 a.ret()
 }
 // `print`, `trap`, `alloc` and `free` over Linux system calls.
-fn emit_linux_routines(mut a:x64.Asm,rt:Runtime,mut strings:Strings,newline:Int,prefix:Int,oom:Int,crash:Int){
+// With `log` (not -1) output goes to the Android log routine at that label and a trap ends at `quit` (rdi: the
+// status) instead of the process.
+fn emit_linux_routines(mut a:x64.Asm,rt:Runtime,mut strings:Strings,newline:Int,prefix:Int,oom:Int,crash:Int,log:Int,quit:Int){
 // print(rdi: Str)
 a.align(16,0xCC)
 a.bind(rt.print)
 a.push(RBX)
 a.mov_rr(B64,RBX,RDI)
-linux_write_all(mut a,1,RBX)
+log_write(mut a,1,RBX,log)
 a.lea(RBX,x64.Mem.MLabel(newline))
-linux_write_all(mut a,1,RBX)
+log_write(mut a,1,RBX,log)
 a.pop(RBX)
 a.ret()
 // eprint(rdi: Str)
@@ -1375,9 +1670,9 @@ a.align(16,0xCC)
 a.bind(rt.eprint)
 a.push(RBX)
 a.mov_rr(B64,RBX,RDI)
-linux_write_all(mut a,2,RBX)
+log_write(mut a,2,RBX,log)
 a.lea(RBX,x64.Mem.MLabel(newline))
-linux_write_all(mut a,2,RBX)
+log_write(mut a,2,RBX,log)
 a.pop(RBX)
 a.ret()
 // trap(rdi: Str) / trap_code(rdi: Str, rsi: exit code); `crash` is `trap` with r12 and r14 set
@@ -1398,12 +1693,15 @@ a.alu_ri(x64.ALU_SUB,B64,RSP,128)
 a.mov_rr(B64,RBX,RDI)
 a.mov_rr(B64,RBP,RSI)
 a.lea(R10,x64.Mem.MLabel(prefix))
-linux_write_all(mut a,2,R10)
-linux_write_all(mut a,2,RBX)
+log_write(mut a,2,R10,log)
+log_write(mut a,2,RBX,log)
 a.lea(R10,x64.Mem.MLabel(newline))
-linux_write_all(mut a,2,R10)
-emit_trace(mut a,rt,mut strings,newline,false,-1)
+log_write(mut a,2,R10,log)
+emit_trace(mut a,rt,mut strings,newline,false,-1,log)
 a.mov_rr(B64,RDI,RBP)
+if quit>=0{
+a.jmp(quit)
+}
 a.mov_ri(RAX,SYS_EXIT_GROUP)
 a.syscall()
 a.int3()
@@ -1597,7 +1895,7 @@ console_write(mut a,console,R10)
 console_write(mut a,console,RBX)
 a.lea(R10,x64.Mem.MLabel(newline))
 console_write(mut a,console,R10)
-emit_trace(mut a,rt,mut strings,newline,false,console)
+emit_trace(mut a,rt,mut strings,newline,false,console,-1)
 a.mov_rr(B64,RAX,RBP)
 a.jmp(leave)
 // alloc(rdi: size) -> rax: the size classes of the Linux runtime; chunks and large blocks are carved
@@ -1797,7 +2095,7 @@ a.bind(other)
 a.lea(RDI,x64.Mem.MLabel(fault))
 a.jmp(crash)
 emit_shim(mut a)
-emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash)
+emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,-1,-1)
 entry
 }
 // Linux flags of `open` and their macOS values.
@@ -2073,8 +2371,10 @@ const FRAME=56
 // address is in `ptr`.
 // Write the string object in rax on standard error, the way the platform's trap routine does (to the
 // console at data offset `console` when it is not -1).
-fn trace_write(mut a:x64.Asm,windows:Bool,console:Int){
-if console>=0{
+fn trace_write(mut a:x64.Asm,windows:Bool,console:Int,log:Int){
+if log>=0{
+log_write(mut a,2,RAX,log)
+}else if console>=0{
 console_write(mut a,console,RAX)
 }else if windows{
 write_str(mut a,RAX)
@@ -2093,7 +2393,7 @@ const TRACE_FRAMES=32
 // prints a frame for each inlined call, innermost first. Uses rbx and r12-r15, which the output
 // routine keeps; rsp has 128 bytes of frame, the top of the stack at +56, a buffer for the line
 // number below +120 and the count of frames left at +120.
-fn emit_trace(mut a:x64.Asm,rt:Runtime,mut strings:Strings,newline:Int,windows:Bool,console:Int){
+fn emit_trace(mut a:x64.Asm,rt:Runtime,mut strings:Strings,newline:Int,windows:Bool,console:Int,log:Int){
 let inn=str_label(mut a,mut strings,"  in ")
 let at=str_label(mut a,mut strings," at ")
 let colon=str_label(mut a,mut strings,":")
@@ -2199,20 +2499,20 @@ a.jcc(x64.CC_E,cut)
 a.alu_ri(x64.ALU_SUB,B64,RAX,1)
 a.store(B64,x64.mem_base(RSP,120),RAX)
 a.lea(RAX,x64.Mem.MLabel(inn))
-trace_write(mut a,windows,console)
+trace_write(mut a,windows,console,log)
 a.load(B32,RAX,x64.mem_base(RBX,0))
 a.lea(RAX,x64.mem_indexed(R13,RAX,1,0))
-trace_write(mut a,windows,console)
+trace_write(mut a,windows,console,log)
 a.load(B32,RAX,x64.mem_base(R14,8))
 a.test_rr(B64,RAX,RAX)
 a.jcc(x64.CC_E,noline)
 a.lea(RAX,x64.Mem.MLabel(at))
-trace_write(mut a,windows,console)
+trace_write(mut a,windows,console,log)
 a.load(B32,RAX,x64.mem_base(R14,8))
 a.lea(RAX,x64.mem_indexed(R13,RAX,1,0))
-trace_write(mut a,windows,console)
+trace_write(mut a,windows,console,log)
 a.lea(RAX,x64.Mem.MLabel(colon))
-trace_write(mut a,windows,console)
+trace_write(mut a,windows,console,log)
 // The line in decimal, as a string object built below the end of the buffer.
 a.load(B32,RAX,x64.mem_base(R14,12))
 a.lea(RCX,x64.mem_base(RSP,120))
@@ -2230,10 +2530,10 @@ a.alu_rr(x64.ALU_SUB,B64,RAX,RCX)
 a.store(B64,x64.mem_base(RCX,-8),RAX)
 a.store_imm(B64,x64.mem_base(RCX,-16),-1)
 a.lea(RAX,x64.mem_base(RCX,-16))
-trace_write(mut a,windows,console)
+trace_write(mut a,windows,console,log)
 a.bind(noline)
 a.lea(RAX,x64.Mem.MLabel(newline))
-trace_write(mut a,windows,console)
+trace_write(mut a,windows,console,log)
 // Next: the crashed function's caller, the call an inlined one is inlined into, or the caller.
 a.bind(after)
 a.alu_rr(x64.ALU_CMP,B64,R14,R13)
@@ -2271,9 +2571,9 @@ a.lea(R15,x64.mem_base(RAX,33))
 a.jmp(scan)
 a.bind(cut)
 a.lea(RAX,x64.Mem.MLabel(more))
-trace_write(mut a,windows,console)
+trace_write(mut a,windows,console,log)
 a.lea(RAX,x64.Mem.MLabel(newline))
-trace_write(mut a,windows,console)
+trace_write(mut a,windows,console,log)
 a.jmp(done)
 // find: rax = the site whose return address is at [r12], or 0.
 let flp=a.new_label()
@@ -2434,7 +2734,7 @@ write_str(mut a,RAX)
 write_str(mut a,RDI)
 a.lea(RAX,x64.Mem.MLabel(newline))
 write_str(mut a,RAX)
-emit_trace(mut a,rt,mut strings,newline,true,-1)
+emit_trace(mut a,rt,mut strings,newline,true,-1,-1)
 a.mov_rr(B64,RCX,RSI)
 a.call_m(x64.Mem.MSym(EXIT_PROCESS))
 a.int3()

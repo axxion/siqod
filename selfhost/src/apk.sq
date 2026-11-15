@@ -1,0 +1,585 @@
+// Android packages: an `.apk` written by `siq` itself, without the SDK's tools. A zip archive (stored entries)
+// with the manifest in Android's binary XML and the program's shared object under `lib/ABI/`, signed with APK
+// Signature Scheme v2 by a debug key (ECDSA P-256 over SHA-256) that `siq` generates once and keeps, in a
+// self-signed X.509 certificate made from it.
+use std.fs
+use std.env
+use std.net
+use std.crypto
+use std.hash
+use pkg.bytes
+// ------------------------------------------------------------ binary XML
+// Attributes of the manifest in the `android` namespace and their resource ids (`android.R.attr`).
+fn attr_ids()->List[(Str,Int)]{
+[("label",0x01010001),("name",0x01010003),("hasCode",0x0101000c),("debuggable",0x0101000f),("exported",0x01010010),("configChanges",0x0101001f),("value",0x01010024),("minSdkVersion",0x0101020c),("versionCode",0x0101021b),("versionName",0x0101021c),("targetSdkVersion",0x01010270),("extractNativeLibs",0x010104ea)]
+}
+const ANDROID_NS="http://schemas.android.com/apk/res/android"
+// Value types of attributes (`Res_value`).
+const T_STRING=3
+const T_INT_DEC=16
+const T_INT_HEX=17
+const T_BOOL=18
+// An attribute: its name (in the `android` namespace unless `plain`), the value's type and the value (an
+// integer, or the text of a string).
+struct Attr{
+name:Str
+plain:Bool
+ty:Int
+num:Int
+text:Str
+}
+fn s_attr(name:Str,text:Str)->Attr{
+Attr{name:name,plain:false,ty:T_STRING,num:0,text:text}
+}
+fn i_attr(name:Str,ty:Int,num:Int)->Attr{
+Attr{name:name,plain:false,ty:ty,num:num,text:""}
+}
+// An element of the document: a start (with attributes) or, with `end`, the end of the last open one.
+struct Node{
+name:Str
+attrs:List[Attr]
+end:Bool
+}
+fn open(name:Str,attrs:List[Attr])->Node{
+Node{name:name,attrs:attrs,end:false}
+}
+fn close(name:Str)->Node{
+Node{name:name,attrs:[],end:true}
+}
+// The resource id of an attribute in the `android` namespace, or 0.
+fn attr_id(a:Attr)->Int{
+if a.plain{
+return 0
+}
+for p in attr_ids(){
+if p.0==a.name{
+return p.1
+}
+}
+0
+}
+// The string pool: the attribute names with resource ids first (in the order of the resource map), then the rest.
+struct StrPool{
+strings:List[Str]
+ids:List[Int]
+}
+fn intern(mut p:StrPool,s:Str)->Int{
+for k in 0..p.strings.len(){
+if p.strings[k]==s and k>=p.ids.len(){
+return k
+}
+}
+p.strings.push(s)
+p.strings.len()-1
+}
+fn chunk(mut o:List[Int],ty:Int,header:Int,body:List[Int]){
+bytes.put16(mut o,ty)
+bytes.put16(mut o,header)
+bytes.put32(mut o,body.len()+8)
+bytes.put_all(mut o,body)
+}
+/// `nodes` as an Android binary XML document (`ResXMLTree`): a string pool in UTF-16, the resource map, the
+/// `android` namespace around the elements.
+fn binary_xml(nodes:List[Node])->List[Int]{
+var p=StrPool{strings:[],ids:[]}
+// Attribute names with ids, each once, in the order of their ids.
+var named:List[(Int,Str)]=[]
+for nd in nodes{
+for a in nd.attrs{
+let id=attr_id(a)
+if id!=0 and not named.contains((id,a.name)){
+named.push((id,a.name))
+}
+}
+}
+named=named.sorted()
+for x in named{
+p.strings.push(x.1)
+p.ids.push(x.0)
+}
+let prefix=intern(mut p,"android")
+let uri=intern(mut p,ANDROID_NS)
+// Element and attribute names and string values.
+var body:List[Int]=[]
+bytes.put_all(mut body,ns_chunk(0x0100,prefix,uri))
+for nd in nodes{
+let name=intern(mut p,nd.name)
+var e:List[Int]=[]
+// line, comment
+bytes.put32(mut e,1)
+bytes.put32(mut e,-1)
+if nd.end{
+bytes.put32(mut e,-1)
+bytes.put32(mut e,name)
+chunk(mut body,0x0103,16,e)
+continue
+}
+bytes.put32(mut e,-1)
+bytes.put32(mut e,name)
+bytes.put16(mut e,20)
+bytes.put16(mut e,20)
+bytes.put16(mut e,nd.attrs.len())
+bytes.put16(mut e,0)
+bytes.put16(mut e,0)
+bytes.put16(mut e,0)
+// Attributes in the order of their resource ids, those without one last.
+var order:List[(Int,Int)]=[]
+for k in 0..nd.attrs.len(){
+let id=attr_id(nd.attrs[k])
+order.push((if id==0{0x7FFFFFFF}else{id},k))
+}
+for x in order.sorted(){
+let a=nd.attrs[x.1]
+let aname=if attr_id(a)!=0{index_of(p.strings,a.name)}else{intern(mut p,a.name)}
+bytes.put32(mut e,if a.plain{-1}else{uri})
+bytes.put32(mut e,aname)
+if a.ty==T_STRING{
+let v=intern(mut p,a.text)
+bytes.put32(mut e,v)
+bytes.put16(mut e,8)
+e.push(0)
+e.push(T_STRING)
+bytes.put32(mut e,v)
+}else{
+bytes.put32(mut e,-1)
+bytes.put16(mut e,8)
+e.push(0)
+e.push(a.ty)
+bytes.put32(mut e,a.num)
+}
+}
+chunk(mut body,0x0102,16,e)
+}
+bytes.put_all(mut body,ns_chunk(0x0101,prefix,uri))
+var doc:List[Int]=[]
+bytes.put_all(mut doc,string_pool(p.strings))
+var map:List[Int]=[]
+for id in p.ids{
+bytes.put32(mut map,id)
+}
+chunk(mut doc,0x0180,8,map)
+bytes.put_all(mut doc,body)
+var out:List[Int]=[]
+chunk(mut out,0x0003,8,doc)
+out
+}
+fn index_of(strings:List[Str],s:Str)->Int{
+for k in 0..strings.len(){
+if strings[k]==s{
+return k
+}
+}
+-1
+}
+fn ns_chunk(ty:Int,prefix:Int,uri:Int)->List[Int]{
+var e:List[Int]=[]
+bytes.put32(mut e,1)
+bytes.put32(mut e,-1)
+bytes.put32(mut e,prefix)
+bytes.put32(mut e,uri)
+var o:List[Int]=[]
+chunk(mut o,ty,16,e)
+o
+}
+// A string pool chunk (`ResStringStrPool_header`) of UTF-16 strings, padded to four bytes.
+fn string_pool(strings:List[Str])->List[Int]{
+var offsets:List[Int]=[]
+var data:List[Int]=[]
+for s in strings{
+bytes.put32(mut offsets,data.len())
+let units=s.chars()
+bytes.put16(mut data,units.len())
+for c in units{
+bytes.put16(mut data,c.code())
+}
+bytes.put16(mut data,0)
+}
+while data.len()%4!=0{
+data.push(0)
+}
+var e:List[Int]=[]
+bytes.put32(mut e,strings.len())
+bytes.put32(mut e,0)
+// flags: UTF-16, not sorted
+bytes.put32(mut e,0)
+bytes.put32(mut e,28+offsets.len())
+bytes.put32(mut e,0)
+bytes.put_all(mut e,offsets)
+bytes.put_all(mut e,data)
+var o:List[Int]=[]
+chunk(mut o,0x0001,28,e)
+o
+}
+/// The manifest of an app whose code is the shared object `lib`NAME`.so` (`NativeActivity` loads it by the
+/// `android.app.lib_name` meta-data): package `id`, label `label`, no Java code, the internet permission.
+pub fn manifest(id:Str,label:Str,name:Str)->List[Int]{
+binary_xml([
+open("manifest",[i_attr("versionCode",T_INT_DEC,1),s_attr("versionName","1.0"),Attr{name:"package",plain:true,ty:T_STRING,num:0,text:id}]),
+open("uses-sdk",[i_attr("minSdkVersion",T_INT_DEC,MIN_SDK),i_attr("targetSdkVersion",T_INT_DEC,TARGET_SDK)]),
+close("uses-sdk"),
+open("uses-permission",[s_attr("name","android.permission.INTERNET")]),
+close("uses-permission"),
+open("application",[s_attr("label",label),i_attr("hasCode",T_BOOL,0),i_attr("debuggable",T_BOOL,-1),i_attr("extractNativeLibs",T_BOOL,0)]),
+open("activity",[s_attr("name","android.app.NativeActivity"),s_attr("label",label),i_attr("exported",T_BOOL,-1),i_attr("configChanges",T_INT_HEX,0x40003FFF)]),
+open("meta-data",[s_attr("name","android.app.lib_name"),s_attr("value",name)]),
+close("meta-data"),
+open("intent-filter",[]),
+open("action",[s_attr("name","android.intent.action.MAIN")]),
+close("action"),
+open("category",[s_attr("name","android.intent.category.LAUNCHER")]),
+close("category"),
+close("intent-filter"),
+close("activity"),
+close("application"),
+close("manifest")
+])
+}
+/// The oldest Android an app runs on: 7.0, the first with APK Signature Scheme v2 alone.
+pub const MIN_SDK=24
+pub const TARGET_SDK=35
+// ------------------------------------------------------------ zip
+// A file of the archive: its name, its bytes and the alignment of its data.
+pub struct Entry{
+pub name:Str
+pub data:List[Int]
+pub align:Int
+}
+// The bytes as `Bytes`.
+fn to_b(xs:List[Int])->Bytes{
+Bytes.of(xs)
+}
+// An extra field that pads a local header so that the data starts on a multiple of `align` (`zipalign`'s
+// record 0xD935: the alignment, then zeros).
+fn pad_field(at:Int,align:Int)->List[Int]{
+if align<=1{
+return []
+}
+var pad=6
+while(at+pad)%align!=0{
+pad+=1
+}
+var o:List[Int]=[]
+bytes.put16(mut o,0xD935)
+bytes.put16(mut o,pad-4)
+bytes.put16(mut o,align)
+bytes.resize(mut o,pad)
+o
+}
+// 1980-01-01 00:00 in MS-DOS form, for every entry (the archive does not depend on the time).
+const DOS_DATE=33
+/// The zip archive of `entries`, every one stored: (the local headers and data, the central directory, the
+/// end record without its directory offset). `apk.signed` puts the signing block between the first two.
+fn zip(entries:List[Entry])->(List[Int],List[Int],List[Int]){
+var o:List[Int]=[]
+var dir:List[Int]=[]
+for e in entries{
+let crc=hash.crc32_bytes(to_b(e.data))
+let at=o.len()
+let extra=pad_field(at+30+e.name.byte_len(),e.align)
+// local file header
+bytes.put32(mut o,0x04034b50)
+bytes.put16(mut o,10)
+bytes.put16(mut o,0)
+bytes.put16(mut o,0)
+bytes.put16(mut o,0)
+bytes.put16(mut o,DOS_DATE)
+bytes.put32(mut o,crc)
+bytes.put32(mut o,e.data.len())
+bytes.put32(mut o,e.data.len())
+bytes.put16(mut o,e.name.byte_len())
+bytes.put16(mut o,extra.len())
+bytes.put_str(mut o,e.name)
+bytes.put_all(mut o,extra)
+bytes.put_all(mut o,e.data)
+// central directory entry
+bytes.put32(mut dir,0x02014b50)
+bytes.put16(mut dir,10)
+bytes.put16(mut dir,10)
+bytes.put16(mut dir,0)
+bytes.put16(mut dir,0)
+bytes.put16(mut dir,0)
+bytes.put16(mut dir,DOS_DATE)
+bytes.put32(mut dir,crc)
+bytes.put32(mut dir,e.data.len())
+bytes.put32(mut dir,e.data.len())
+bytes.put16(mut dir,e.name.byte_len())
+bytes.put16(mut dir,0)
+bytes.put16(mut dir,0)
+bytes.put16(mut dir,0)
+bytes.put16(mut dir,0)
+bytes.put32(mut dir,0)
+bytes.put32(mut dir,at)
+bytes.put_str(mut dir,e.name)
+}
+var end:List[Int]=[]
+bytes.put32(mut end,0x06054b50)
+bytes.put16(mut end,0)
+bytes.put16(mut end,0)
+bytes.put16(mut end,entries.len())
+bytes.put16(mut end,entries.len())
+bytes.put32(mut end,dir.len())
+// the directory's offset (filled in by `signed`), no comment
+bytes.put32(mut end,0)
+bytes.put16(mut end,0)
+(o,dir,end)
+}
+// ------------------------------------------------------------ DER and X.509
+fn der(tag:Int,content:List[Int])->List[Int]{
+var o=[tag]
+let n=content.len()
+if n<128{
+o.push(n)
+}else if n<256{
+o.push(0x81)
+o.push(n)
+}else{
+o.push(0x82)
+o.push(n>>8)
+o.push(n&255)
+}
+bytes.put_all(mut o,content)
+o
+}
+fn seq(parts:List[List[Int]])->List[Int]{
+var c:List[Int]=[]
+for p in parts{
+bytes.put_all(mut c,p)
+}
+der(0x30,c)
+}
+// A non-negative INTEGER from big-endian bytes.
+fn der_uint(b:List[Int])->List[Int]{
+var k=0
+while k+1<b.len()and b[k]==0{
+k+=1
+}
+var c:List[Int]=[]
+if b[k]>=128{
+c.push(0)
+}
+for i in k..b.len(){
+c.push(b[i])
+}
+der(2,c)
+}
+fn bit_string(b:List[Int])->List[Int]{
+var c=[0]
+bytes.put_all(mut c,b)
+der(3,c)
+}
+fn der_text(tag:Int,s:Str)->List[Int]{
+var c:List[Int]=[]
+bytes.put_str(mut c,s)
+der(tag,c)
+}
+// 1.2.840.10045.4.3.2, ecdsa-with-SHA256
+fn ecdsa_sha256()->List[Int]{
+seq([[6,8,0x2A,0x86,0x48,0xCE,0x3D,4,3,2]])
+}
+/// The `SubjectPublicKeyInfo` of a P-256 key (`04 x y`): id-ecPublicKey, prime256v1.
+fn spki(public:List[Int])->List[Int]{
+seq([seq([[6,7,0x2A,0x86,0x48,0xCE,0x3D,2,1],[6,8,0x2A,0x86,0x48,0xCE,0x3D,3,1,7]]),bit_string(public)])
+}
+fn sign(secret:Bytes,data:List[Int])->List[Int]{
+crypto.ecdsa_sign(crypto.Curve.P256,crypto.Hash.Sha256,secret,crypto.sha256(to_b(data))).to_list()
+}
+/// The self-signed certificate of the debug key: `CN=Siqod Debug`, valid from 2026 to 2056, the serial number
+/// from the key, so that the same key always gives the same certificate (Android knows an app by it).
+fn certificate(secret:Bytes,public:List[Int])->List[Int]{
+let name=seq([der(0x31,seq([[6,3,0x55,4,3],der_text(12,"Siqod Debug")]))])
+var serial:List[Int]=[]
+let h=crypto.sha256(to_b(public)).to_list()
+for k in 0..8{
+serial.push(h[k])
+}
+serial.set(0,(serial[0]&0x7F)|0x40)
+let validity=seq([der_text(23,"260101000000Z"),der_text(24,"20560101000000Z")])
+let tbs=seq([[0xA0,3,2,1,2],der_uint(serial),ecdsa_sha256(),name,validity,name,spki(public)])
+seq([tbs,ecdsa_sha256(),bit_string(sign(secret,tbs))])
+}
+// ------------------------------------------------------------ APK Signature Scheme v2
+fn lp(mut o:List[Int],data:List[Int]){
+bytes.put32(mut o,data.len())
+bytes.put_all(mut o,data)
+}
+// The v2 content digest (SHA-256 of 1 MiB chunks) of the sections.
+fn content_digest(sections:List[List[Int]])->List[Int]{
+var digests:List[Bytes]=[]
+for s in sections{
+var at=0
+while at<s.len(){
+let end=if at+1048576<s.len(){at+1048576}else{s.len()}
+var head=[0xa5]
+bytes.put32(mut head,end-at)
+digests.push(crypto.sha256(Bytes.join_all([to_b(head),to_b(s[at..end])])))
+at=end
+}
+}
+var head=[0x5a]
+bytes.put32(mut head,digests.len())
+var all=[to_b(head)]
+for d in digests{
+all.push(d)
+}
+crypto.sha256(Bytes.join_all(all)).to_list()
+}
+// ECDSA with SHA-256.
+const SIG_ECDSA_SHA256=0x0201
+const V2_ID=0x7109871a
+/// The signed APK of `entries`, signed by the debug key `secret` (32 bytes, big-endian).
+pub fn signed(entries:List[Entry],secret:Bytes)->List[Int]{
+let z=zip(entries)
+let(content,dir,end0)=z
+let public=crypto.ecdsa_public(crypto.Curve.P256,secret).to_list()
+let cert=certificate(secret,public)
+var end=end0
+// The end record as digested: the directory's offset is where the signing block starts.
+bytes.patch32(mut end,16,content.len())
+let digest=content_digest([content,dir,end])
+var d:List[Int]=[]
+bytes.put32(mut d,SIG_ECDSA_SHA256)
+lp(mut d,digest)
+var digests:List[Int]=[]
+lp(mut digests,d)
+var certs:List[Int]=[]
+lp(mut certs,cert)
+var sdata:List[Int]=[]
+lp(mut sdata,digests)
+lp(mut sdata,certs)
+lp(mut sdata,[])
+var sig:List[Int]=[]
+bytes.put32(mut sig,SIG_ECDSA_SHA256)
+lp(mut sig,sign(secret,sdata))
+var sigs:List[Int]=[]
+lp(mut sigs,sig)
+var signer:List[Int]=[]
+lp(mut signer,sdata)
+lp(mut signer,sigs)
+lp(mut signer,spki(public))
+var signers:List[Int]=[]
+lp(mut signers,signer)
+var value:List[Int]=[]
+lp(mut value,signers)
+// The signing block: its size, one (id, value) pair, the size again and the magic.
+var pairs:List[Int]=[]
+bytes.put64(mut pairs,value.len()+4)
+bytes.put32(mut pairs,V2_ID)
+bytes.put_all(mut pairs,value)
+let size=pairs.len()+8+16
+var block:List[Int]=[]
+bytes.put64(mut block,size)
+bytes.put_all(mut block,pairs)
+bytes.put64(mut block,size)
+bytes.put_str(mut block,"APK Sig Block 42")
+var o=content
+bytes.put_all(mut o,block)
+let dir_at=o.len()
+bytes.put_all(mut o,dir)
+bytes.patch32(mut end,16,dir_at)
+bytes.put_all(mut o,end)
+o
+}
+/// An APK of the shared objects `libs` (ABI, bytes), each `lib/ABI/lib`NAME`.so`, for app `id` with label `label`.
+pub fn package(libs:List[(Str,List[Int])],id:Str,label:Str,name:Str,secret:Bytes)->List[Int]{
+var entries=[Entry{name:"AndroidManifest.xml",data:manifest(id,label,name),align:4}]
+for l in libs{
+// Uncompressed and on a 16 KiB page, so that the system maps it from the archive.
+entries.push(Entry{name:"lib/{l.0}/lib{name}.so",data:l.1,align:16384})
+}
+signed(entries,secret)
+}
+// ------------------------------------------------------------ the debug key
+/// Where the debug key is kept: `SIQ_ANDROID_KEY`, else `.siq/android-debug-key` in the home directory.
+pub fn key_path()->Str!env{
+match env.get("SIQ_ANDROID_KEY"){
+some(p)=>return p
+none=>{}
+}
+let home=match env.get("HOME"){
+some(h)=>h
+none=>env.get("USERPROFILE").unwrap_or(".")
+}
+"{home.replace("\\","/")}/.siq/android-debug-key"
+}
+fn hex_value(c:Int)->Int{
+if c>=48 and c<=57{c-48}else if c>=97 and c<=102{c-87}else if c>=65 and c<=70{c-55}else{-1}
+}
+/// The debug key (32 bytes): read from `key_path()`, or made from the system's random numbers and written
+/// there (64 hexadecimal digits) the first time.
+pub fn debug_key()->Res[Bytes,Str]!fs!env!net{
+let path=key_path()
+match fs.read_text(path){
+ok(t)=>{
+let s=t.trim()
+if s.byte_len()!=64{
+return err("`{path}` does not hold a debug key (64 hexadecimal digits)")
+}
+var out:List[Int]=[]
+for k in 0..32{
+let hi=hex_value(s.byte_at(2*k))
+let lo=hex_value(s.byte_at(2*k+1))
+if hi<0 or lo<0{
+return err("`{path}` does not hold a debug key (64 hexadecimal digits)")
+}
+out.push(16*hi+lo)
+}
+return ok(Bytes.of(out))
+}
+err(_)=>{}
+}
+var key=net.sys_random(32).to_list()
+// Below the group order (whose first byte is 0xFF) and not zero.
+key.set(0,(key[0]&0x7F)|0x01)
+var digits:List[Str]=[]
+for b in key{
+digits.push(hash.hex([b]))
+}
+let cut=path.split("/")
+var dir=""
+for k in 0..cut.len()-1{
+dir=if k==0{cut[0]}else{"{dir}/{cut[k]}"}
+}
+if dir!=""{
+let _made=fs.create_dir(dir)
+}
+match fs.write_text(path,"{digits.join("")}\n"){
+ok(_)=>ok(Bytes.of(key))
+err(_)=>err("cannot write the debug key to `{path}`")
+}
+}
+/// A package name for an app called `name`: `dev.siqod.` and the name in lower case, letters, digits and `_`.
+pub fn app_id(name:Str)->Str{
+var s=""
+for c in name.lower().chars(){
+let k=c.code()
+if(k>=97 and k<=122)or(k>=48 and k<=57 and s!=""){
+s="{s}{c}"
+}else if s!=""{
+s="{s}_"
+}
+}
+if s==""{
+s="app"
+}
+"dev.siqod.{s}"
+}
+test"zip entries are aligned"{
+let z=zip([Entry{name:"a",data:[1,2,3],align:4},Entry{name:"lib/x86_64/libb.so",data:[9],align:16384}])
+// The second local header: 30 bytes, the name, then the padding field.
+let second=30+1+pad_field(31,4).len()+3
+let data_at=second+30+18+pad_field(second+30+18,16384).len()
+assert data_at%16384==0
+assert z.0[data_at]==9
+assert z.0.len()==data_at+1
+}
+test"app ids"{
+assert app_id("Hello World")=="dev.siqod.hello_world"
+assert app_id("9lives")=="dev.siqod.lives"
+assert app_id("")=="dev.siqod.app"
+}
+test"DER lengths"{
+assert der(4,[1,2]).len()==4
+assert der(4,[0]*200)[1]==0x81
+assert der(4,[0]*300)[1]==0x82
+assert der_uint([0,0,0x80])==[2,2,0,0x80]
+}

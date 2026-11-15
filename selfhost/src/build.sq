@@ -19,8 +19,91 @@ use pkg.runtime
 use pkg.x64
 use pkg.wasm
 use pkg.stdsrc
+use pkg.apk
 // `--target wasm`: a WebAssembly module (`wasm.sq`) instead of a native executable.
 pub const TARGET_WASM=4
+/// `--target android`: an APK with the shared objects of both Android targets.
+pub const TARGET_ANDROID=8
+/// What an Android build writes: an app (`.apk`, the default), its shared object (`--lib`) or an executable for
+/// `adb shell` (`--exe`).
+pub const ANDROID_APK=0
+pub const ANDROID_LIB=1
+pub const ANDROID_EXE=2
+// Whether `target` is one of Android's.
+fn is_android(target:Int)->Bool{
+target==codegen.TARGET_ANDROID_X64 or target==codegen.TARGET_ANDROID_ARM64 or target==TARGET_ANDROID
+}
+// The Android ABI of a target (the directory under `lib/` of an APK).
+fn abi(target:Int)->Str{
+if target==codegen.TARGET_ANDROID_ARM64{"arm64-v8a"}else{"x86_64"}
+}
+/// The Android image of the program at `path` for `target` (`codegen.TARGET_ANDROID_X64` or `_ARM64`): with
+/// `shared` the app's shared object `libNAME.so`, otherwise an executable (the program built for Linux, linked
+/// against bionic). Also the warnings.
+pub fn android_image(path:Str,stddir:Str,target:Int,shared:Bool,check_leaks:Bool,debug:Bool,passes:Int,name:Str)->Res[(List[Int],Str),List[Str]]!fs{
+let arm=target==codegen.TARGET_ANDROID_ARM64
+let code_target=if shared{target}else if arm{codegen.TARGET_LINUX_ARM64}else{codegen.TARGET_LINUX}
+let built=native(path,stddir,code_target,check_leaks,passes)?
+let n=built.0
+var imports:List[(Str,Str)]=[]
+if shared{
+imports=runtime.android_imports()
+}
+for im in n.imports{
+imports.push(im)
+}
+let exports=if shared{[(runtime.ANDROID_ENTRY,n.entry)]}else{[]}
+if shared{
+for im in n.imports{
+if not elf.android_system_library(im.0){
+return err(["error[E0218]: `{im.1}` comes from `{im.0}`, which is not a library an Android app can load (the system's are libc, libm, libdl, liblog, libandroid, libz and the graphics and media libraries of the NDK; see `siq explain E0218`)"])
+}
+}
+}
+match elf.link_android(n.a.code,n.entry,n.a.relocs,n.data_size,imports,arm,shared,"lib{name}.so",exports,debug,n.debug){
+ok(bytes)=>ok((bytes,built.1))
+err(e)=>err([e])
+}
+}
+/// The APK of the program at `path` for `targets` (Android ABIs), named `name` (its package `apk.app_id(name)`).
+pub fn android_apk(path:Str,stddir:Str,targets:List[Int],check_leaks:Bool,debug:Bool,passes:Int,name:Str)->Res[(List[Int],Str),List[Str]]!fs!env!net{
+var libs:List[(Str,List[Int])]=[]
+var warnings=""
+for t in targets{
+let built=android_image(path,stddir,t,true,check_leaks,debug,passes,name)?
+libs.push((abi(t),built.0))
+warnings=built.1
+}
+let key=match apk.debug_key(){
+ok(k)=>k
+err(e)=>return err([e])
+}
+ok((apk.package(libs,apk.app_id(name),name,name,key),warnings))
+}
+// The program at `path` checked and compiled with the runtime of `target`, and its warnings.
+fn native(path:Str,stddir:Str,target:Int,check_leaks:Bool,passes:Int)->Res[(codegen.Native,Str),List[Str]]!fs{
+let checked=match front.program_diag_at(path,stddir,true,true,passes){
+ok(r)=>r
+err(f)=>{
+if f.message!=""{
+return err([f.message])
+}
+return err([diag.render_human(f.diags,f.source)])
+}
+}
+let p=checked.0
+let warnings=if checked.1.is_empty(){""}else{diag.render_human(checked.1,checked.2)}
+let m=match p.2{
+some(x)=>x
+none=>return err(["the program has no `fn main`"])
+}
+var files:List[sir.SrcFile]=[]
+for part in checked.2.parts{
+files.push(sir.src_file(part.name,checked.2.text,part.lo,part.hi))
+}
+let n=codegen.compile_native(p.1,p.0,m,p.3,target,check_leaks,files)?
+ok((n,warnings))
+}
 extern"c"{
 fn fopen(path:Ptr[U8],mode:Ptr[U8])->Ptr[U8]
 fn fwrite(buf:Ptr[U8],size:U64,count:U64,file:Ptr[U8])->U64
@@ -200,10 +283,57 @@ proc.quit(1)
 pub fn std_dir(given:Str)->Str{
 given
 }
-/// `selfhost build [PATH] [-o OUT] [--target windows|linux|linux-arm64|macos|freestanding|wasm] [--std DIR] [--check-leaks]`: compile the file
+// `build` for an Android target: the APK, the shared object or the executable of the program at `main_path`
+// (of the package at `root` named `name`, or the file `path`), written to `out` or next to it.
+fn android_cli(main_path:Str,root:Str,name:Str,path:Str,given:Str,stddir:Str,target:Int,kind:Int,leaks:Bool,debug:Bool,passes:Int)!fs!env!io!unsafe!ffi!net{
+if target==TARGET_ANDROID and kind!=ANDROID_APK{
+fail("`--target android` builds an APK for both architectures; `--exe` and `--lib` need `android-arm64` or `android-x64`")
+}
+let stem=if path.ends_with(".sq"){path.byte_slice(0,path.byte_len()-3)}else{path}
+var cut=stem.split("/")
+var app=if name.is_empty(){cut[cut.len()-1]}else{name}
+// `stem` with its last part replaced by `file`, or a file of the package's `target` directory.
+var dir=""
+if not name.is_empty(){
+let _made=fs.create_dir("{root}/target")
+dir="{root}/target/"
+}else{
+for k in 0..cut.len()-1{
+dir="{dir}{cut[k]}/"
+}
+}
+let file=if kind==ANDROID_APK{"{app}.apk"}else if kind==ANDROID_LIB{"lib{app}.so"}else{app}
+let out=if given.is_empty(){"{dir}{file}"}else{given}
+let built=if kind==ANDROID_APK{
+let targets=if target==TARGET_ANDROID{[codegen.TARGET_ANDROID_ARM64,codegen.TARGET_ANDROID_X64]}else{[target]}
+android_apk(main_path,stddir,targets,leaks,debug,passes,app)
+}else{
+android_image(main_path,stddir,target,kind==ANDROID_LIB,leaks,debug,passes,app)
+}
+match built{
+ok(b)=>{
+if b.1!=""{
+io.eprint(b.1.trim())
+}
+let mode=kind==ANDROID_EXE
+if write_bytes(out,b.0)and(not mode or make_executable(out)){
+io.eprint("wrote {out} ({b.0.len()} bytes)")
+}else{
+fail("cannot write `{out}`")
+}
+}
+err(errs)=>{
+for e in errs{
+io.eprint(error_text(e))
+}
+proc.quit(1)
+}
+}
+}
+/// `selfhost build [PATH] [-o OUT] [--target windows|linux|linux-arm64|macos|android-arm64|android-x64|android|freestanding|wasm] [--exe|--lib|--apk] [--std DIR] [--check-leaks]`: compile the file
 /// or package at PATH (a directory with a `siq.toml`, or a file of a package; the working directory when
 /// absent). The output defaults to `target/NAME` of a package, or the file with its extension replaced.
-pub fn cli(args:List[Str])!fs!env!io!unsafe!ffi{
+pub fn cli(args:List[Str])!fs!env!io!unsafe!ffi!net{
 var path="."
 var out=""
 // The host's target: Windows by its environment, macOS by its dynamic loader.
@@ -217,6 +347,7 @@ target=codegen.TARGET_MACOS
 var std_given=""
 var leaks=false
 var debug=false
+var kind=ANDROID_APK
 var passes=opt.ALL
 var k=1
 while k<args.len(){
@@ -242,8 +373,14 @@ target=codegen.TARGET_MACOS
 target=codegen.TARGET_FREESTANDING
 }else if v=="wasm"{
 target=TARGET_WASM
+}else if v=="android-x64"{
+target=codegen.TARGET_ANDROID_X64
+}else if v=="android-arm64"{
+target=codegen.TARGET_ANDROID_ARM64
+}else if v=="android"{
+target=TARGET_ANDROID
 }else{
-fail("unknown target `{v}`; expected `windows`, `linux`, `linux-arm64`, `macos`, `freestanding` or `wasm`")
+fail("unknown target `{v}`; expected `windows`, `linux`, `linux-arm64`, `macos`, `android-arm64`, `android-x64`, `android`, `freestanding` or `wasm`")
 }
 k+=2
 }else if a=="--check-leaks"{
@@ -251,6 +388,9 @@ leaks=true
 k+=1
 }else if a=="-g"{
 debug=true
+k+=1
+}else if a=="--exe" or a=="--lib" or a=="--apk"{
+kind=if a=="--exe"{ANDROID_EXE}else if a=="--lib"{ANDROID_LIB}else{ANDROID_APK}
 k+=1
 }else if a=="--no-opt"{
 passes=0
@@ -289,6 +429,13 @@ err(e)=>fail(e)
 }
 err(_)=>fail("cannot read `{root}/siq.toml`")
 }
+}
+if is_android(target){
+android_cli(main_path,root,name,path,out,std_dir(std_given),target,kind,leaks,debug,passes)
+return
+}
+if kind!=ANDROID_APK{
+fail("`--exe`, `--lib` and `--apk` are for the Android targets")
 }
 if out.is_empty(){
 if not name.is_empty(){

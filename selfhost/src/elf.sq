@@ -204,6 +204,259 @@ bytes.resize(mut o,code_off)
 bytes.put_all(mut o,image)
 ok(o)
 }
+// The dynamic loader of Android (64-bit, both architectures).
+const ANDROID_INTERPRETER="/system/bin/linker64"
+/// Segments of x86-64 Android images are aligned to 16 KiB, the largest page Android uses there (AArch64 ones to
+/// `ARM_PAGE`).
+pub const ANDROID_PAGE=16384
+// The shared objects of bionic providing a library: `c` is the C library with its math part (`libm.so`).
+fn android_objects(lib:Str)->List[Str]{
+if lib=="c"{
+["libc.so","libm.so"]
+}else if lib.contains(".so"){
+[lib]
+}else{
+["lib{lib}.so"]
+}
+}
+/// Whether an Android app may load the library `lib` (`extern "c"` with `@link`): the C library, or one of the
+/// libraries the NDK makes public to apps. Others would have to come with the app, which `siq` does not pack yet.
+pub fn android_system_library(lib:Str)->Bool{
+let base=if lib.starts_with("lib"){lib.byte_slice(3,lib.byte_len())}else{lib}
+let name=if base.ends_with(".so"){base.byte_slice(0,base.byte_len()-3)}else{base}
+["c","m","dl","log","android","z","jnigraphics","EGL","GLESv1_CM","GLESv2","GLESv3","vulkan","OpenSLES","OpenMAXAL","mediandk","camera2ndk","nativewindow","aaudio","amidi","neuralnetworks","sync","binder_ndk","icu"].contains(name)
+}
+// A section header: (name, type, flags, address, offset, size, link, info, alignment, entry size).
+fn shdr(mut o:List[Int],h:(Int,Int,Int,Int,Int,Int,Int,Int,Int,Int)){
+bytes.put32(mut o,h.0)
+bytes.put32(mut o,h.1)
+bytes.put64(mut o,h.2)
+bytes.put64(mut o,h.3)
+bytes.put64(mut o,h.4)
+bytes.put64(mut o,h.5)
+bytes.put32(mut o,h.6)
+bytes.put32(mut o,h.7)
+bytes.put64(mut o,h.8)
+bytes.put64(mut o,h.9)
+}
+/// Link an Android image, dynamically against bionic: an executable for `adb shell` (`/system/bin/linker64`
+/// loads it; position-independent), or with `shared` a shared object `soname` that exports the functions
+/// `exports` (name, offset in `code`), as an app's `lib/ABI/libNAME.so`. The layout is `link_dynamic`'s
+/// (file offsets are addresses; one read+execute segment with the headers, tables and code, one read+write
+/// segment with the dynamic section, the global offset table and the zero-filled data), with segments on
+/// 16 KiB pages (64 KiB on AArch64), a SysV hash table that finds the exported symbols, and section headers,
+/// which bionic requires of a shared object (`.dynamic` and its `.dynstr`) and the AArch64 translation of
+/// x86-64 emulators of an executable. `imports` are (library, function) pairs; `libc.so` is always needed. With
+/// `debug`, the DWARF sections of `d` and a symbol table of the functions follow, as `add_debug` writes them.
+pub fn link_android(code:List[Int],entry:Int,relocs:List[x64.Reloc],data_size:Int,imports:List[(Str,Str)],arm:Bool,shared:Bool,soname:Str,exports:List[(Str,Int)],debug:Bool,d:dwarf.Debug)->Res[List[Int],Str]{
+let phnum=if shared{4}else{6}
+let page=if arm{ARM_PAGE}else{ANDROID_PAGE}
+let n=imports.len()
+let nsym=1+n+exports.len()
+var dynstr:List[Int]=[0]
+var needed:List[Str]=["libc.so"]
+for imp in imports{
+for so in android_objects(imp.0){
+if not needed.contains(so){
+needed.push(so)
+}
+}
+}
+var needed_at:List[Int]=[]
+for s in needed{
+needed_at.push(add_str(mut dynstr,s))
+}
+let soname_at=if shared{add_str(mut dynstr,soname)}else{0}
+var names_at:List[Int]=[]
+for imp in imports{
+names_at.push(add_str(mut dynstr,imp.1))
+}
+for ex in exports{
+names_at.push(add_str(mut dynstr,ex.0))
+}
+let interp_off=HEADER+phnum*PHDR
+let interp_len=if shared{0}else{ANDROID_INTERPRETER.byte_len()+1}
+let dynsym_off=bytes.next_multiple(interp_off+interp_len,8)
+let dynstr_off=dynsym_off+24*nsym
+let hash_off=bytes.next_multiple(dynstr_off+dynstr.len(),8)
+let hash_size=4*(2+1+nsym)
+let rela_off=bytes.next_multiple(hash_off+hash_size,8)
+let code_off=bytes.next_multiple(rela_off+24*n,if arm{4096}else{16})
+let rx_end=code_off+code.len()
+let rw_off=bytes.next_multiple(rx_end,page)
+// DT_NEEDED each, DT_SONAME (DT_DEBUG of an executable) and eleven more.
+let ndyn=needed.len()+12
+let dynamic_size=16*ndyn
+let got=rw_off+dynamic_size
+let data=bytes.next_multiple(got+8*n,16)
+let rw_filesz=got+8*n-rw_off
+let rw_memsz=data+data_room(data_size)-rw_off
+var image=code
+for r in relocs{
+var target=0
+if r.sym>=x64.DATA_SYM and r.sym-x64.DATA_SYM<data_room(data_size){
+target=data+(r.sym-x64.DATA_SYM)
+}else if r.sym<n{
+target=got+8*r.sym
+}else{
+return err("unsupported relocation to symbol {r.sym}")
+}
+let p=code_off+r.offset
+if arm{
+let w=image[r.offset]|(image[r.offset+1]<<8)|(image[r.offset+2]<<16)|(image[r.offset+3]<<24)
+let fixed=arm_fixup(w,r.kind,p,target+r.addend)?
+bytes.patch32(mut image,r.offset,fixed)
+continue
+}
+if r.kind!=x64.REL32{
+return err("only RIP-relative relocations are supported")
+}
+let v=target+r.addend-p
+if not bytes.fits_i32(v){
+return err("relocation out of range")
+}
+bytes.patch32(mut image,r.offset,v)
+}
+var o:List[Int]=[]
+elf_ident(mut o)
+bytes.put16(mut o,3)
+bytes.put16(mut o,machine(arm))
+bytes.put32(mut o,1)
+bytes.put64(mut o,if shared{0}else{code_off+entry})
+bytes.put64(mut o,HEADER)
+// The section headers' offset, filled in at the end.
+bytes.put64(mut o,0)
+bytes.put32(mut o,0)
+bytes.put16(mut o,HEADER)
+bytes.put16(mut o,PHDR)
+bytes.put16(mut o,phnum)
+bytes.put16(mut o,64)
+bytes.put16(mut o,0)
+bytes.put16(mut o,0)
+if not shared{
+dphdr(mut o,6,4,HEADER,phnum*PHDR,phnum*PHDR,8)
+dphdr(mut o,3,4,interp_off,interp_len,interp_len,1)
+}
+dphdr(mut o,1,5,0,rx_end,rx_end,page)
+dphdr(mut o,1,6,rw_off,rw_filesz,rw_memsz,page)
+dphdr(mut o,2,6,rw_off,dynamic_size,dynamic_size,8)
+dphdr(mut o,1685382481,6,0,0,0,16)
+if not shared{
+bytes.put_str(mut o,ANDROID_INTERPRETER)
+o.push(0)
+}
+// Symbols: the null symbol, one undefined global function per import, one defined per export (in `.text`,
+// section 5).
+bytes.resize(mut o,dynsym_off+24)
+for k in 0..n{
+undefined_function(mut o,names_at[k])
+}
+for k in 0..exports.len(){
+bytes.put32(mut o,names_at[n+k])
+o.push(18)
+o.push(0)
+bytes.put16(mut o,5)
+bytes.put64(mut o,code_off+exports[k].1)
+bytes.put64(mut o,0)
+}
+bytes.put_all(mut o,dynstr)
+// One bucket whose chain runs through every symbol, from the last down.
+bytes.resize(mut o,hash_off)
+bytes.put32(mut o,1)
+bytes.put32(mut o,nsym)
+bytes.put32(mut o,nsym-1)
+bytes.put32(mut o,0)
+for k in 1..nsym{
+bytes.put32(mut o,k-1)
+}
+// One R_X86_64_GLOB_DAT (R_AARCH64_GLOB_DAT) per slot.
+bytes.resize(mut o,rela_off)
+for i in 0..n{
+bytes.put64(mut o,got+8*i)
+bytes.put64(mut o,((i+1)<<32)|(if arm{1025}else{6}))
+bytes.put64(mut o,0)
+}
+bytes.resize(mut o,code_off)
+bytes.put_all(mut o,image)
+// Dynamic section, then the zeroed GOT.
+bytes.resize(mut o,rw_off)
+for at in needed_at{
+dt(mut o,1,at)
+}
+if shared{
+dt(mut o,14,soname_at)
+}else{
+dt(mut o,21,0)
+}
+dt(mut o,4,hash_off)
+dt(mut o,5,dynstr_off)
+dt(mut o,6,dynsym_off)
+dt(mut o,10,dynstr.len())
+dt(mut o,11,24)
+dt(mut o,7,rela_off)
+dt(mut o,8,24*n)
+dt(mut o,9,24)
+// DF_BIND_NOW; DF_1_NOW (and DF_1_PIE for an executable).
+dt(mut o,30,8)
+dt(mut o,1879048187,if shared{1}else{134217729})
+dt(mut o,0,0)
+bytes.resize(mut o,rw_off+rw_filesz)
+// Section headers (none of them adds anything loaded): 1 .dynsym, 2 .dynstr, 3 .hash, 4 .rela.dyn, 5 .text,
+// 6 .dynamic, 7 .got, 8 .bss, 9 .shstrtab.
+var shstr=[0]
+var headers:List[(Int,Int,Int,Int,Int,Int,Int,Int,Int,Int)]=[(0,0,0,0,0,0,0,0,0,0)]
+headers.push((add_str(mut shstr,".dynsym"),11,2,dynsym_off,dynsym_off,24*nsym,2,1,8,24))
+headers.push((add_str(mut shstr,".dynstr"),3,2,dynstr_off,dynstr_off,dynstr.len(),0,0,1,0))
+headers.push((add_str(mut shstr,".hash"),5,2,hash_off,hash_off,hash_size,1,0,8,4))
+headers.push((add_str(mut shstr,".rela.dyn"),4,2,rela_off,rela_off,24*n,1,0,8,24))
+headers.push((add_str(mut shstr,".text"),1,6,code_off,code_off,code.len(),0,0,16,0))
+headers.push((add_str(mut shstr,".dynamic"),6,3,rw_off,rw_off,dynamic_size,2,0,8,16))
+headers.push((add_str(mut shstr,".got"),1,3,got,got,8*n,0,0,8,8))
+headers.push((add_str(mut shstr,".bss"),8,3,data,data,data_room(data_size),0,0,16,0))
+if debug{
+for sec in dwarf.sections(d,code_off,code.len(),arm){
+let at=put_at(mut o,sec.1,8)
+let is_str=sec.0==".debug_str"
+headers.push((add_str(mut shstr,sec.0),1,if is_str{0x30}else{0},0,at,sec.1.len(),0,0,1,if is_str{1}else{0}))
+}
+// The functions as local symbols of `.text` (section 5).
+var strtab=[0]
+var symtab:List[Int]=[]
+bytes.resize(mut symtab,24)
+for f in d.funcs{
+bytes.put32(mut symtab,strtab.len())
+bytes.put_str(mut strtab,f.name)
+strtab.push(0)
+symtab.push(2)
+symtab.push(0)
+bytes.put16(mut symtab,5)
+bytes.put64(mut symtab,code_off+f.start)
+bytes.put64(mut symtab,f.end-f.start)
+}
+let symtab_index=headers.len()
+let sat=put_at(mut o,symtab,8)
+headers.push((add_str(mut shstr,".symtab"),2,0,0,sat,symtab.len(),symtab_index+1,d.funcs.len()+1,8,24))
+let tat=put_at(mut o,strtab,1)
+headers.push((add_str(mut shstr,".strtab"),3,0,0,tat,strtab.len(),0,0,1,0))
+}
+let shstrndx=headers.len()
+let name=add_str(mut shstr,".shstrtab")
+let sat=put_at(mut o,shstr,1)
+headers.push((name,3,0,0,sat,shstr.len(),0,0,1,0))
+while o.len()%8!=0{
+o.push(0)
+}
+let shoff=o.len()
+for h in headers{
+shdr(mut o,h)
+}
+for k in 0..8{
+o.set(40+k,(shoff>>(8*k))&255)
+}
+o.set(60,headers.len())
+o.set(62,shstrndx)
+ok(o)
+}
 // Shared objects providing a library: `c` is the C runtime, including its math part.
 fn shared_objects(lib:Str)->List[Str]{
 if lib=="c"{
