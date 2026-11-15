@@ -54,7 +54,7 @@ Work proceeds top to bottom. A task is done when it is implemented, covered by t
 
 - [x] 2.1a Structured concurrency on the interpreter: `std.task` scopes, `spawn`, `join`, channels, deadlock detection, `Send` checks
 - [x] 2.1b Structured concurrency natively: coroutine stacks and the same scheduler
-- [x] 2.1c `select` and `par_map`, interpreter and native
+- [x] 2.1c `select` and `par_map`, interpreter and native (the API; its tasks take turns on one thread, real parallelism is 5.1)
 - [x] 2.2a Language server: protocol, diagnostics with fixes, hover, formatting
 - [x] 2.2b Language server: go to definition, document symbols, code actions, completion
 - [x] 2.3a Packages: `siq.toml` manifest, `siq new`, commands that work from a package directory
@@ -155,6 +155,25 @@ Work proceeds top to bottom. A task is done when it is implemented, covered by t
     - [ ] V.3a `min`, `max` and `==` of lists of `Int`s and `Float`s with SIMD (`sum` of `Float`s stays one at a time: a different order of additions gives a different result); more loop shapes for `List.sum_from` (`for x in xs`, a step other than one, other accumulations such as counts)
     - [ ] V.3b `find` on the operations of V.1a: today each vector operation goes through xmm0/xmm1, so the search is 3x faster than before but 6x behind Rust's `memchr`-based search; a two-byte (first and last) filter did not pay on text with frequent first bytes
 - [x] `spec/siqod.llms.md`
+
+## Phase 5: native everywhere
+
+The targets `design.md` §11 names but no task covered (audit of 2026-11-15): every core of the machine, phones, microcontrollers, the browser, a user interface. Each target is verified where it really runs (an emulator counts until hardware is at hand, and the task says which).
+
+- [ ] 5.1 Parallelism (today tasks take turns on one thread; `par_map` is not parallel, `Shared[T]` and `Atomic[T]` are types without an implementation)
+  - [ ] 5.1a Threads in the runtime on every OS target (Windows, Linux x86-64/arm64, macOS); thread-safe allocation; atomic reference counts only where a value crosses threads (`Send`), plain counts everywhere else
+  - [ ] 5.1b `Shared[T]` (atomic count plus lock, `s.lock(|mut v| ...)`) and `Atomic[T]` natively and on the interpreter; the `Send` rule checked for every value that crosses
+  - [ ] 5.1c A scheduler over a pool of threads (one per core, work stealing) for the state-machine tasks of §7, keeping structured scopes, channels, `select`, timers and socket waits; deterministic single-thread order stays available (tests, `freestanding`, `wasm`)
+  - [ ] 5.1d `par_map` and data-parallel helpers run on all cores; measured speed-up per core count, recorded in `docs/performance.md`
+- [ ] 5.2 Android: `--target android-arm64` (and `android-x64` for the emulator): ELF shared objects for bionic, a native-activity or JNI entry, an `.apk` packaged and signed with a debug key by `siq` itself; run on the Android emulator of the development machine, later on a phone
+- [ ] 5.3 iOS: `--target ios-arm64` (and the simulator) from the macOS AArch64 backend: Mach-O for iOS, an `.app` bundle; run in the iOS simulator on the Mac. Signing for devices and the App Store needs the user's Apple account (`[?]` when reached)
+- [ ] 5.4 Microcontrollers and RISC-V
+  - [ ] 5.4a RISC-V (RV64GC) encoder and code generator; `linux-riscv64` verified under qemu
+  - [ ] 5.4b ARM Cortex-M (Thumb-2) encoder and code generator for `freestanding` (`core`, optional `alloc`, `@interrupt`, vector table, linker-free images); verified under qemu (`lm3s6965evb` or `mps2-an385`)
+  - [ ] 5.4c RV32IMC `freestanding` for small RISC-V boards; the rest of 4.1g (`!alloc` enforced, arena size chosen by the program)
+- [ ] 5.5 The browser: R.3a3 (a JavaScript host for the wasm imports) and a `web` library (DOM, events, `fetch`, timers) under its own effect, with an example page run in a headless browser
+- [ ] 5.6 A user interface: a design document first (own rendering on a GPU or CPU surface, or the platform's own widgets, or both), decided with the user; then the `gfx` and `ui` layers of §11 on desktop, mobile and the browser
+- [ ] 5.7 The measurable targets of `design.md` §14 that no task tracks: memory against Rust, compile time of 100k lines, binary size; measured and recorded, with tasks for the gaps
 
 ## Log
 
