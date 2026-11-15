@@ -1,0 +1,399 @@
+// The browser host of a Siqod program (`siq build --target wasm --web`), written next to the module by `siq` itself:
+// no bundler, no npm, no dependency. It instantiates the module, gives it the eight imports of WASI preview 1
+// (output, arguments, the environment, the clocks, `poll_oneoff` for sleeping, `proc_exit`), shows what the
+// program prints on the page and how it ended, and, for a program that uses `std.web`, the `env` imports of
+// `extern "host"` (the DOM, events, timers, `fetch`, local storage, a canvas) with the exported `event` function
+// that the page calls back.
+//
+// A program that needs nothing of the page runs in a Worker, so that `time.sleep` and a long computation never
+// block the page. A program with `env` imports runs on the page's own thread (the DOM is there): it runs to the
+// end of `main` and then waits for events, and `time.sleep` blocks the page until the scheduler of `std.task`
+// is a guest of the event loop (`docs/design.md` §11).
+//
+// The page states (`window.siq`, and `data-siq-status` on the document): `running`, then `exited` (`code`) or
+// `trapped` (the runtime's own traps end with status 101; `trap` has what the engine reported when the module
+// itself failed, status 134). `window.siq.done` is a promise of the end of `main`.
+function siqCore() {
+    class Exit {
+        constructor(code) {
+            this.code = code;
+        }
+    }
+    const inWorker = typeof document === "undefined";
+    function sleep(ms) {
+        if (!(ms > 0)) return;
+        if (inWorker && typeof SharedArrayBuffer !== "undefined") {
+            try {
+                Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+                return;
+            } catch (e) {}
+        }
+        const end = performance.now() + ms;
+        while (performance.now() < end) {}
+    }
+    // WASI preview 1, the part the runtime of the module uses. `mem()` is the module's memory.
+    function wasi(mem, args, out) {
+        const enc = new TextEncoder();
+        const words = args.map((a) => enc.encode(a + "\0"));
+        const view = () => new DataView(mem().buffer);
+        const now = (id) => BigInt(Math.round(id === 0 ? Date.now() * 1e6 : performance.now() * 1e6));
+        return {
+            fd_write(fd, iovs, n, written) {
+                const v = view();
+                let total = 0;
+                for (let i = 0; i < n; i++) {
+                    const ptr = v.getUint32(iovs + 8 * i, true);
+                    const len = v.getUint32(iovs + 8 * i + 4, true);
+                    out(fd, new Uint8Array(mem().buffer, ptr, len).slice());
+                    total += len;
+                }
+                v.setUint32(written, total, true);
+                return 0;
+            },
+            proc_exit(code) {
+                throw new Exit(code);
+            },
+            args_sizes_get(argc, size) {
+                const v = view();
+                v.setUint32(argc, words.length, true);
+                v.setUint32(size, words.reduce((s, w) => s + w.length, 0), true);
+                return 0;
+            },
+            args_get(argv, buf) {
+                const v = view();
+                let at = buf;
+                words.forEach((w, i) => {
+                    v.setUint32(argv + 4 * i, at, true);
+                    new Uint8Array(mem().buffer, at, w.length).set(w);
+                    at += w.length;
+                });
+                return 0;
+            },
+            environ_sizes_get(count, size) {
+                const v = view();
+                v.setUint32(count, 0, true);
+                v.setUint32(size, 0, true);
+                return 0;
+            },
+            environ_get() {
+                return 0;
+            },
+            clock_time_get(id, _precision, out_time) {
+                view().setBigUint64(out_time, now(id === 0 ? 0 : 1), true);
+                return 0;
+            },
+            // A subscription is 48 bytes (user data, the kind at 8, a clock at 16 with its timeout at 24 and its flags at
+            // 40), an event 32 (user data, the error at 8, the kind at 10). Only clocks are waited for.
+            poll_oneoff(subs, events, n, count) {
+                const v = view();
+                let wait = Infinity;
+                for (let i = 0; i < n; i++) {
+                    const s = subs + 48 * i;
+                    if (v.getUint8(s + 8) !== 0) continue;
+                    let ns = v.getBigUint64(s + 24, true);
+                    if (v.getUint16(s + 40, true) & 1) ns -= now(v.getUint32(s + 16, true) === 0 ? 0 : 1);
+                    wait = Math.min(wait, Number(ns) / 1e6);
+                }
+                if (wait !== Infinity) sleep(wait);
+                for (let i = 0; i < n; i++) {
+                    const s = subs + 48 * i;
+                    const e = events + 32 * i;
+                    v.setBigUint64(e, v.getBigUint64(s, true), true);
+                    v.setUint16(e + 8, 0, true);
+                    v.setUint8(e + 10, v.getUint8(s + 8));
+                }
+                v.setUint32(count, n, true);
+                return 0;
+            },
+        };
+    }
+    // Runs `_start`; the end is `{code}` (the program's status; a trap of the runtime is 101) or, when the engine itself
+    // stopped the module (an out-of-bounds access, the stack), `{code: 134, trap: text}`.
+    async function start(module, opts) {
+        let memory = null;
+        const env = Object.assign({}, opts.env || {});
+        for (const i of WebAssembly.Module.imports(module)) {
+            if (i.module === "env" && !(i.name in env)) {
+                env[i.name] = () => {
+                    throw new Error('the page does not provide `' + i.name + '` (an `extern "host"` function: add it to `siqImports.env` before the module starts)');
+                };
+            }
+        }
+        const instance = await WebAssembly.instantiate(module, {
+            wasi_snapshot_preview1: wasi(() => memory, opts.args, opts.out),
+            env,
+        });
+        memory = instance.exports.memory;
+        if (opts.ready) opts.ready(instance);
+        try {
+            instance.exports._start();
+            return { code: 0 };
+        } catch (e) {
+            return failure(e);
+        }
+    }
+    function failure(e) {
+        if (e instanceof Exit) return { code: e.code };
+        const text = e instanceof RangeError ? "stack overflow" : String((e && e.message) || e);
+        return { code: 134, trap: text };
+    }
+    return { Exit, start, failure, wasi };
+}
+
+// The worker's source: the core and a message handler.
+function siqWorkerSource() {
+    return (
+        "const siqCore=" +
+        siqCore.toString() +
+        ";const core=siqCore();onmessage=async(e)=>{try{const module=await WebAssembly.compile(e.data.bytes);" +
+        "const r=await core.start(module,{args:e.data.args,out:(fd,b)=>postMessage({t:'out',fd,bytes:b},[b.buffer])});" +
+        "postMessage({t:'end',r})}catch(x){postMessage({t:'end',r:core.failure(x)})}};"
+    );
+}
+
+(function () {
+    if (typeof document === "undefined") return;
+    const script = document.currentScript;
+    const url = (script && script.dataset.wasm) || (script && script.src.replace(/\.js$/, ".wasm"));
+    const el = (id, tag) => {
+        let e = document.getElementById(id);
+        if (!e) {
+            e = document.createElement(tag);
+            e.id = id;
+            document.body.appendChild(e);
+        }
+        return e;
+    };
+    const outEl = el("siq-out", "pre");
+    const statusEl = el("siq-status", "p");
+    const siq = (window.siq = { status: "running", code: null, trap: null, stdout: "", stderr: "" });
+    let finish;
+    siq.done = new Promise((r) => (finish = r));
+    const set = (status) => {
+        siq.status = status;
+        document.documentElement.dataset.siqStatus = status;
+    };
+    set("running");
+    statusEl.textContent = "running";
+    const decoders = [new TextDecoder(), new TextDecoder(), new TextDecoder()];
+    const show = (fd, bytes) => {
+        const text = decoders[fd === 2 ? 2 : 1].decode(bytes, { stream: true });
+        if (fd === 2) {
+            siq.stderr += text;
+            const s = document.createElement("span");
+            s.className = "siq-err";
+            s.textContent = text;
+            outEl.appendChild(s);
+            console.error(text);
+        } else {
+            siq.stdout += text;
+            outEl.appendChild(document.createTextNode(text));
+            console.log(text);
+        }
+    };
+    const ended = (r) => {
+        siq.code = r.code;
+        siq.trap = r.trap || null;
+        if (r.trap) {
+            set("trapped");
+            statusEl.textContent = "trapped: " + r.trap + " (status " + r.code + ")";
+        } else {
+            set(r.code === 0 ? "exited" : "failed");
+            statusEl.textContent = (r.code === 0 ? "exited" : "failed") + " with status " + r.code + (r.code === 101 ? " (a trap: see the message above)" : "");
+        }
+        finish(r);
+    };
+    const args = [url.replace(/^.*\//, "").replace(/\.wasm$/, "")].concat(new URLSearchParams(location.search).getAll("arg"));
+
+    // ---- the page for `extern "host"` functions (std.web) ----
+    function webImports(getInstance, memory) {
+        const dec = new TextDecoder();
+        const enc = new TextEncoder();
+        const els = [null];
+        const ids = new WeakMap();
+        const handle = (e) => {
+            if (!e) return 0;
+            if (!ids.has(e)) {
+                ids.set(e, els.length);
+                els.push(e);
+            }
+            return ids.get(e);
+        };
+        const dv = () => new DataView(memory().buffer);
+        // A string or buffer is the address of its object `[count | len | bytes]`.
+        const len = (a) => Number(dv().getBigInt64(a + 8, true));
+        const str = (a) => dec.decode(new Uint8Array(memory().buffer, a + 16, len(a)));
+        let result = new Uint8Array(0);
+        const text = (s) => {
+            result = enc.encode(s);
+            return result.length;
+        };
+        let event = null;
+        let response = { status: 0, body: "" };
+        const call = (id) => {
+            try {
+                getInstance().exports.event(BigInt(id));
+            } catch (e) {
+                const r = core.failure(e);
+                show(2, enc.encode("error: " + (r.trap || "the program ended with status " + r.code) + " (in an event)\n"));
+                ended(r);
+            }
+        };
+        const timers = new Map();
+        let nextTimer = 1;
+        const timer = (set, ms, id) => {
+            const t = nextTimer++;
+            timers.set(t, set(() => call(id), ms));
+            return t;
+        };
+        const e = (n) => els[n];
+        return {
+            web_log: (m) => console.log(str(m)),
+            web_error: (m) => console.error(str(m)),
+            web_result_read: (buf) => {
+                new Uint8Array(memory().buffer, buf + 16, Math.min(len(buf), result.length)).set(result.subarray(0, len(buf)));
+                return result.length;
+            },
+            web_body: () => handle(document.body),
+            web_query: (sel) => handle(document.querySelector(str(sel))),
+            web_create: (tag) => handle(document.createElement(str(tag))),
+            web_set_text: (n, t) => void (e(n).textContent = str(t)),
+            web_text: (n) => text(e(n).textContent),
+            web_set_attr: (n, k, v) => void e(n).setAttribute(str(k), str(v)),
+            web_attr: (n, k) => (e(n).hasAttribute(str(k)) ? text(e(n).getAttribute(str(k))) : -1),
+            web_set_prop: (n, k, v) => void (e(n)[str(k)] = str(v)),
+            web_prop: (n, k) => text(String(e(n)[str(k)])),
+            web_set_style: (n, k, v) => void e(n).style.setProperty(str(k), str(v)),
+            web_append: (p, c) => void e(p).appendChild(e(c)),
+            web_remove: (n) => void e(n).remove(),
+            web_clear: (n) => void e(n).replaceChildren(),
+            web_focus: (n) => void e(n).focus(),
+            web_on: (n, type, id) => void e(n).addEventListener(str(type), (ev) => {
+                event = ev;
+                call(id);
+                event = null;
+            }),
+            web_event_int: (k) => {
+                const v = event ? event[str(k)] : 0;
+                return typeof v === "boolean" ? +v : Math.trunc(Number(v) || 0);
+            },
+            web_event_str: (k) => text(event && event[str(k)] !== undefined ? String(event[str(k)]) : ""),
+            web_event_prevent: () => void (event && event.preventDefault()),
+            web_timeout: (ms, id) => timer(setTimeout, ms, id),
+            web_interval: (ms, id) => timer(setInterval, ms, id),
+            web_frame: (id) => {
+                const t = nextTimer++;
+                timers.set(t, requestAnimationFrame(() => call(id)));
+                return t;
+            },
+            web_clear_timer: (t) => {
+                const h = timers.get(t);
+                if (h !== undefined) {
+                    clearTimeout(h);
+                    clearInterval(h);
+                    cancelAnimationFrame(h);
+                    timers.delete(t);
+                }
+            },
+            web_now: () => Math.round(performance.now()),
+            web_fetch: (u, method, body, id) => {
+                const init = { method: str(method) };
+                if (str(method) !== "GET" && str(method) !== "HEAD") init.body = str(body);
+                fetch(str(u), init)
+                    .then(async (r) => ({ status: r.status, body: await r.text() }))
+                    .catch((x) => ({ status: 0, body: String(x) }))
+                    .then((r) => {
+                        response = r;
+                        call(id);
+                    });
+            },
+            web_response_status: () => response.status,
+            web_response_body: () => text(response.body),
+            web_storage_get: (k) => {
+                try {
+                    const v = localStorage.getItem(str(k));
+                    return v === null ? -1 : text(v);
+                } catch (x) {
+                    return -1;
+                }
+            },
+            web_storage_set: (k, v) => {
+                try {
+                    localStorage.setItem(str(k), str(v));
+                } catch (x) {}
+            },
+            web_storage_remove: (k) => {
+                try {
+                    localStorage.removeItem(str(k));
+                } catch (x) {}
+            },
+            web_location: () => text(location.href),
+            web_push_state: (u) => void history.pushState(null, "", str(u)),
+            web_replace_state: (u) => void history.replaceState(null, "", str(u)),
+            web_set_title: (t) => void (document.title = str(t)),
+            web_canvas_new: (w, h) => {
+                const c = document.createElement("canvas");
+                c.width = w;
+                c.height = h;
+                return handle(c);
+            },
+            // The pixels `r | g << 8 | b << 16 | a << 24` of a `Buf[U32]` (std.gfx's own) are the bytes ImageData has.
+            web_canvas_put: (n, buf, w, h, x, y) => {
+                const image = new ImageData(new Uint8ClampedArray(memory().buffer, buf + 16, w * h * 4), w, h);
+                e(n).getContext("2d").putImageData(image, x, y);
+            },
+        };
+    }
+
+    const core = siqCore();
+    (async () => {
+        let bytes;
+        try {
+            bytes = await (await fetch(url)).arrayBuffer();
+        } catch (x) {
+            statusEl.textContent = "cannot load " + url + " (a page opened from a file cannot fetch: serve this directory, for example with `python -m http.server`)";
+            set("failed");
+            finish({ code: 1, trap: String(x) });
+            return;
+        }
+        let module;
+        try {
+            module = await WebAssembly.compile(bytes);
+        } catch (x) {
+            statusEl.textContent = "cannot compile " + url + ": " + x;
+            set("failed");
+            finish({ code: 1, trap: String(x) });
+            return;
+        }
+        const wants = WebAssembly.Module.imports(module).some((i) => i.module === "env");
+        if (!wants && typeof Worker !== "undefined") {
+            const worker = new Worker(URL.createObjectURL(new Blob([siqWorkerSource()], { type: "text/javascript" })));
+            worker.onmessage = (m) => {
+                if (m.data.t === "out") show(m.data.fd, m.data.bytes);
+                else ended(m.data.r);
+            };
+            worker.postMessage({ bytes, args });
+            return;
+        }
+        let instance = null;
+        const env = webImports(() => instance, () => instance.exports.memory);
+        // What the program asks of the page is what `siqImports.env` (the page's own functions, given the module's i64 and
+        // f64 values) and this file give; every host function of this file takes numbers and returns one.
+        const mine = {};
+        for (const k of Object.keys(env)) {
+            mine[k] = (...a) => {
+                const r = env[k](...a.map((x) => (typeof x === "bigint" ? Number(x) : x)));
+                return typeof r === "number" ? BigInt(Math.trunc(r)) : 0n;
+            };
+        }
+        const user = (window.siqImports && window.siqImports.env) || {};
+        const r = await core.start(module, {
+            args,
+            out: show,
+            env: Object.assign(mine, user),
+            ready: (i) => void (instance = i),
+        });
+        for (const d of decoders) d.decode();
+        ended(r);
+    })();
+})();

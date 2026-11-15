@@ -1,0 +1,415 @@
+//! The browser (5.5): `siq build --target wasm --web` writes the module, the JavaScript host (`NAME.js`) and a page
+//! (`NAME.html`); `std.web` (`compiler/std/web.sq`) is the DOM, events, timers, `fetch`, local storage and canvas under
+//! the effect `!web`. The tests that need a browser serve the pages from 127.0.0.1 (nothing leaves the machine) and
+//! open them in a headless Chromium-family browser (Chrome, Chromium or Edge: `SIQOD_BROWSER=path` names one, an empty
+//! value turns the tests off), reading the document after its scripts ran (`--dump-dom`); they are skipped when none
+//! exists. What they hold the browser to:
+//!   - programs of the test corpus print in the page what the interpreter prints (and trap with status 101);
+//!   - the counter example counts clicks and timer ticks, and `services` shows storage, `fetch`, history, timers and key
+//!     events;
+//!   - the golden scenes of `gfx` on canvases are the golden pictures, byte for byte (the CRC-32 of the canvas pixels as
+//!     the page reads them back is the one in `tests/gfx/expected.txt`).
+
+mod common;
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// The browser to drive, if there is one.
+fn browser() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("SIQOD_BROWSER") {
+        return if p.is_empty() { None } else { Some(p.into()) };
+    }
+    let fixed = [
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    ];
+    for c in fixed {
+        if Path::new(c).exists() {
+            return Some(c.into());
+        }
+    }
+    ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge", "chrome"]
+        .into_iter()
+        .find(|n| Command::new(n).arg("--version").output().is_ok_and(|o| o.status.success()))
+        .map(PathBuf::from)
+}
+
+/// Serves the files of `dir` on 127.0.0.1 (a free port); the port.
+fn serve(dir: PathBuf) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let dir = dir.clone();
+            std::thread::spawn(move || answer(stream, &dir));
+        }
+    });
+    port
+}
+
+fn answer(mut stream: TcpStream, dir: &Path) {
+    let mut head = vec![];
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") && head.len() < 16384 {
+        match stream.read(&mut byte) {
+            Ok(1) => head.push(byte[0]),
+            _ => return,
+        }
+    }
+    let line = String::from_utf8_lossy(&head).lines().next().unwrap_or("").to_string();
+    let target = line.split(' ').nth(1).unwrap_or("/");
+    let path = target.split(['?', '#']).next().unwrap_or("/").trim_start_matches('/');
+    // The page's own time passes only while the server answers (`--virtual-time-budget`): `tick` is a slow answer.
+    if path == "tick" {
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    let file = dir.join(path);
+    let body = if path.contains("..") { None } else { std::fs::read(&file).ok() };
+    let kind = match file.extension().and_then(|e| e.to_str()) {
+        Some("html") => "text/html; charset=utf-8",
+        Some("js") => "text/javascript",
+        Some("wasm") => "application/wasm",
+        Some("txt") => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    };
+    let _ = match body {
+        Some(b) => {
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", b.len());
+            stream.write_all(&b)
+        }
+        None => write!(stream, "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found"),
+    };
+}
+
+/// The document of `url` after its scripts ran, `budget` ms of the page's own time later.
+fn visit(browser: &Path, url: &str, budget: u32) -> String {
+    let profile = common::scratch("web-profile");
+    let mut cmd = Command::new(browser);
+    cmd.args(["--headless=new", "--disable-gpu", "--no-sandbox", "--no-first-run", "--no-default-browser-check", "--disable-extensions"])
+        .args(["--disable-background-networking", "--disable-component-update", "--disable-sync", "--mute-audio"])
+        .arg(format!("--user-data-dir={}", profile.display()))
+        .arg(format!("--virtual-time-budget={budget}"))
+        .arg("--dump-dom")
+        .arg(url);
+    let out = common::run_limited(cmd, 180);
+    let _ = std::fs::remove_dir_all(&profile);
+    assert_ne!(out.status, common::TIMED_OUT, "{url}: the browser did not finish");
+    out.stdout
+}
+
+fn unescape(s: &str) -> String {
+    s.replace("&nbsp;", "\u{a0}").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&amp;", "&")
+}
+
+/// What is between `open` and the next `close` in `dom`.
+fn between<'a>(dom: &'a str, open: &str, close: &str) -> Option<&'a str> {
+    let at = dom.find(open)? + open.len();
+    let end = dom[at..].find(close)?;
+    Some(&dom[at..at + end])
+}
+
+/// The text of the element `<tag id="id">` of the dumped document.
+fn text_of(dom: &str, tag: &str, id: &str) -> Option<String> {
+    let open = format!("<{tag} id=\"{id}\"");
+    let from = dom.find(&open)?;
+    let rest = &dom[from..];
+    let start = rest.find('>')? + 1;
+    let end = rest.find(&format!("</{tag}>"))?;
+    Some(unescape(&rest[start..end]))
+}
+
+/// What the program printed to standard output and to standard error, as the page shows them (errors are the spans of
+/// class `siq-err`), and the state the page ended in.
+fn page_output(dom: &str) -> (String, String, String) {
+    let pre = text_of_raw(dom, "pre", "siq-out").unwrap_or_default();
+    let (mut out, mut err) = (String::new(), String::new());
+    let mut rest = pre.as_str();
+    while let Some(at) = rest.find("<span class=\"siq-err\">") {
+        out.push_str(&rest[..at]);
+        let inner = &rest[at + "<span class=\"siq-err\">".len()..];
+        let end = inner.find("</span>").unwrap();
+        err.push_str(&inner[..end]);
+        rest = &inner[end + "</span>".len()..];
+    }
+    out.push_str(rest);
+    let state = between(dom, "data-siq-status=\"", "\"").unwrap_or("").to_string();
+    (unescape(&out), unescape(&err), state)
+}
+
+fn text_of_raw(dom: &str, tag: &str, id: &str) -> Option<String> {
+    let open = format!("<{tag} id=\"{id}\"");
+    let from = dom.find(&open)?;
+    let rest = &dom[from..];
+    let start = rest.find('>')? + 1;
+    let end = rest.find(&format!("</{tag}>"))?;
+    Some(rest[start..end].to_string())
+}
+
+/// `siq build FILE --target wasm --web -o DIR/NAME.wasm` in `from`'s directory: NAME.wasm, NAME.js and NAME.html in `dir`.
+fn build_page(src_dir: &Path, file: &str, dir: &Path, name: &str, flags: &[&str]) -> common::Out {
+    let out = dir.join(format!("{name}.wasm"));
+    let mut args = vec!["build", file, "--target", "wasm", "--web", "-o", out.to_str().unwrap()];
+    args.extend_from_slice(flags);
+    common::siq_in(src_dir, &args)
+}
+
+fn example(name: &str) -> String {
+    std::fs::read_to_string(common::root().join("compiler/tests/web").join(name)).unwrap().replace("\r\n", "\n")
+}
+
+/// Files of the corpus of `tests/wasm.rs`.
+fn corpus() -> Vec<PathBuf> {
+    let root = common::root().join("compiler/tests");
+    let mut files = vec![];
+    for dir in ["lib", "heap", "opt", "opt_traps", "cli/run", "comptime"] {
+        let mut here: Vec<PathBuf> = std::fs::read_dir(root.join(dir)).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "sq")).collect();
+        here.sort();
+        files.extend(here);
+    }
+    files
+}
+
+#[test]
+fn web_flag_writes_the_module_the_host_and_the_page() {
+    let src = common::program("hello.sq", "fn main(){\nprint(\"hello\")\n}\n");
+    let site = common::scratch("web-site");
+    let o = build_page(&src, "hello.sq", &site, "hello", &[]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    for f in ["hello.wasm", "hello.js", "hello.html"] {
+        assert!(site.join(f).exists(), "{f}: {}", o.stderr);
+        assert!(o.stderr.contains(&format!("wrote {}", site.join(f).display().to_string().replace('\\', "/"))) || o.stderr.contains(f), "{}", o.stderr);
+    }
+    let page = std::fs::read_to_string(site.join("hello.html")).unwrap();
+    assert!(page.contains("src=\"hello.js\"") && page.contains("data-wasm=\"hello.wasm\"") && page.contains("<title>hello</title>"), "{page}");
+    let host = std::fs::read_to_string(site.join("hello.js")).unwrap();
+    assert!(host.contains("WebAssembly.instantiate") && host.contains("poll_oneoff") && host.contains("proc_exit"));
+    assert!(std::fs::read(site.join("hello.wasm")).unwrap().starts_with(&[0, 0x61, 0x73, 0x6D]));
+    // Without `--web` only the module is written.
+    let plain = common::siq_in(&src, &["build", "hello.sq", "--target", "wasm", "-o", site.join("plain.wasm").to_str().unwrap()]);
+    assert_eq!(plain.status, 0, "{}", plain.stderr);
+    assert!(site.join("plain.wasm").exists() && !site.join("plain.js").exists() && !site.join("plain.html").exists());
+    // The page is for the browser's target only.
+    let native = common::siq_in(&src, &["build", "hello.sq", "--web", "-o", site.join("native").to_str().unwrap()]);
+    assert_ne!(native.status, 0);
+    assert!(native.stderr.contains("`--web` is for `--target wasm`"), "{}", native.stderr);
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&site);
+}
+
+#[test]
+fn page_functions_are_for_wasm_only() {
+    // `extern "host"` functions are imports of the module; nothing else can call them.
+    let src = "use std.web\nfn main(){\nweb.log(\"hi\")\n}\n";
+    let dir = common::program("page_only.sq", src);
+    let run = common::siq_in(&dir, &["run", "page_only.sq"]);
+    assert_ne!(run.status, 0);
+    assert!(run.stderr.contains("runs only on `--target wasm`"), "{}", run.stderr);
+    let native = common::siq_in(&dir, &["build", "page_only.sq", "-o", dir.join("page_only.bin").to_str().unwrap()]);
+    assert_ne!(native.status, 0);
+    assert!(native.stderr.contains("exists only on `--target wasm`"), "{}", native.stderr);
+    // The effect is its own: a function that calls the page declares `!web`.
+    let declared = "use std.web\nfn show() !web {\nweb.log(\"hi\")\n}\nfn main() !web {\nshow()\n}\n";
+    let ok = common::siq_in(&common::program("declared.sq", declared), &["check", "declared.sq"]);
+    assert_eq!(ok.status, 0, "{}", ok.stderr);
+    let pure = "use std.web\nfn show() !fs {\nweb.log(\"hi\")\n}\nfn main() !fs {\nshow()\n}\n";
+    let dir2 = common::program("undeclared.sq", pure);
+    let bad = common::siq_in(&dir2, &["check", "undeclared.sq"]);
+    assert_ne!(bad.status, 0);
+    assert!(bad.stderr.contains("E0440") && bad.stderr.contains("!web"), "{}", bad.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&dir2);
+}
+
+/// Names of the corpus that print in a page what the interpreter prints. One in `STRIDE` runs, `SIQOD_WEB_ALL=1` runs all.
+const STRIDE: usize = 6;
+
+#[test]
+fn programs_print_in_a_browser_what_the_interpreter_prints() {
+    let Some(browser) = browser() else {
+        eprintln!("skipped: no Chromium-family browser (SIQOD_BROWSER=path)");
+        return;
+    };
+    let all = std::env::var("SIQOD_WEB_ALL").is_ok();
+    let site = common::scratch("web-corpus");
+    let port = serve(site.clone());
+    // Programs with no business in a page: they read what the page does not have (environment, arguments) or wait on the clock.
+    let skip = |name: &str| ["env", "args", "time", "sleep", "clock", "rand", "stdin"].iter().any(|w| name.contains(w));
+    let mut chosen: Vec<(String, String, PathBuf)> = vec![];
+    for (i, path) in corpus().into_iter().enumerate() {
+        let file = path.file_name().unwrap().to_string_lossy().into_owned();
+        let stem = path.parent().unwrap().file_name().unwrap().to_string_lossy().to_string() + "_" + file.trim_end_matches(".sq");
+        if skip(&file) || !(all || i % STRIDE == 0) {
+            continue;
+        }
+        chosen.push((file, stem, path));
+    }
+    let results = common::parallel(&chosen, |(file, stem, path)| -> Option<String> {
+        let src = std::fs::read_to_string(path).unwrap();
+        let dir = common::program(file, &src);
+        let built = build_page(&dir, file, &site, stem, &["--check-leaks"]);
+        if built.status != 0 {
+            // Refused (E0218: files, sockets, C...) or not a program: not for a page.
+            assert!(built.stderr.contains("E0218") || built.stderr.contains("no `fn main`") || built.stderr.contains("error["), "{file}: {}", built.stderr);
+            return None;
+        }
+        let run = common::siq_in(&dir, &["run", file]);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::write(site.join(format!("{stem}_d.html")), drive(stem, "")).unwrap();
+        let dom = visit(&browser, &format!("http://127.0.0.1:{port}/{stem}_d.html"), 20000);
+        let (out, err, state) = page_output(&dom);
+        let want = run.stdout.clone();
+        let problem = if run.status == 0 {
+            (out != want || state != "exited").then(|| format!("state {state}\n--- want\n{want}--- got\n{out}--- stderr\n{err}"))
+        } else if run.stderr.contains("stack overflow") {
+            (state == "exited").then(|| "the interpreter overflowed its stack and the page did not".to_string())
+        } else {
+            let msg = common::trap_message(&run.stderr);
+            // A trap ends the program with status 101 and the runtime's message on standard error; what printed before stays.
+            let ok = state == "failed" && want.starts_with(&out) && err.starts_with("error: ") && dom.contains("failed with status 101");
+            (!ok).then(|| format!("state {state}, interpreter trap {msg:?}\n--- want\n{want}--- got\n{out}--- stderr\n{err}"))
+        };
+        Some(problem.map_or(String::new(), |p| format!("{file}: {p}")))
+    });
+    let ran = results.iter().flatten().count();
+    let failures: Vec<&String> = results.iter().flatten().filter(|r| !r.is_empty()).collect();
+    assert!(failures.is_empty(), "{} of {ran} differ:\n{}", failures.len(), failures.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("\n"));
+    assert!(ran >= if all { 100 } else { 10 }, "{ran} programs ran in the browser");
+    let _ = std::fs::remove_dir_all(&site);
+}
+
+/// A page of the test that loads the generated host, waits for the end of `main` and runs `script` (which writes into
+/// `#result`).
+fn drive(name: &str, script: &str) -> String {
+    format!(
+        "<!doctype html>\n<html><head><meta charset=\"utf-8\"><title>drive</title></head><body>\n<main id=\"app\"></main><pre id=\"siq-out\"></pre><p id=\"siq-status\">loading</p><pre id=\"result\"></pre>\n<script src=\"{name}.js\" data-wasm=\"{name}.wasm\"></script>\n<script>\nconst sleep = (ms) => new Promise((r) => setTimeout(r, ms));\nconst $ = (id) => document.getElementById(id);\n(async () => {{\n// The host runs in a worker or waits for answers: time in the page passes only while the server answers.\nfor (let i = 0; siq.status === 'running' && i < 4000; i++) await fetch('tick?' + i);\n{script}\n}})().catch((e) => ($(\"result\").textContent = \"script failed: \" + e));\n</script></body></html>\n"
+    )
+}
+
+#[test]
+fn the_counter_example_counts_clicks_and_timer_ticks() {
+    let Some(browser) = browser() else {
+        eprintln!("skipped: no Chromium-family browser (SIQOD_BROWSER=path)");
+        return;
+    };
+    let site = common::scratch("web-counter");
+    let dir = common::program("counter.sq", &example("counter.sq"));
+    let built = build_page(&dir, "counter.sq", &site, "counter", &[]);
+    assert_eq!(built.status, 0, "{}", built.stderr);
+    std::fs::write(
+        site.join("drive.html"),
+        drive(
+            "counter",
+            "const log = [$('count').textContent];\nfor (let i = 0; i < 3; i++) $('inc').click();\nlog.push($('count').textContent);\nawait sleep(300);\nlog.push($('ticks').textContent.startsWith('ticks ') && Number($('ticks').textContent.slice(6)) > 2);\nlog.push(siq.status);\n$('result').textContent = log.join(';');",
+        ),
+    )
+    .unwrap();
+    let port = serve(site.clone());
+    let dom = visit(&browser, &format!("http://127.0.0.1:{port}/drive.html"), 10000);
+    assert_eq!(text_of(&dom, "pre", "result").as_deref(), Some("0;3;true;exited"), "{dom}");
+    // The page also shows the page's own start: a program that does nothing visible ended with status 0.
+    assert!(text_of(&dom, "p", "siq-status").unwrap().starts_with("exited with status 0"), "{dom}");
+    let _ = std::fs::remove_dir_all(&site);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn storage_fetch_history_timers_and_keys_work_in_a_page() {
+    let Some(browser) = browser() else {
+        eprintln!("skipped: no Chromium-family browser (SIQOD_BROWSER=path)");
+        return;
+    };
+    let site = common::scratch("web-services");
+    let dir = common::program("services.sq", &example("services.sq"));
+    let built = build_page(&dir, "services.sq", &site, "services", &[]);
+    assert_eq!(built.status, 0, "{}", built.stderr);
+    std::fs::write(site.join("data.txt"), "from the server\n").unwrap();
+    std::fs::write(
+        site.join("drive.html"),
+        drive(
+            "services",
+            "await sleep(400);\nconst ev = new KeyboardEvent('keydown', { key: 'a', ctrlKey: true, cancelable: true });\n$('box').dispatchEvent(ev);\nconst ids = ['stored', 'missing', 'removed', 'where', 'later', 'fetched', 'not_found', 'value', 'key'];\n$('result').textContent = ids.map((i) => i + '=' + ($(i) ? $(i).textContent : '-')).join('\\n') + '\\ntitle=' + document.title + '\\nprevented=' + ev.defaultPrevented + '\\nstatus=' + siq.status;",
+        ),
+    )
+    .unwrap();
+    let port = serve(site.clone());
+    let dom = visit(&browser, &format!("http://127.0.0.1:{port}/drive.html"), 10000);
+    let result = text_of(&dom, "pre", "result").unwrap_or_default();
+    let want = [
+        "stored=kept",
+        "missing=false",
+        "removed=false",
+        &format!("where=http://127.0.0.1:{port}/drive.html?moved=1"),
+        "later=timer fired",
+        "fetched=200 from the server",
+        "not_found=404",
+        "value=typed",
+        "key=a 1 keydown",
+        "title=services",
+        "prevented=true",
+        "status=exited",
+    ]
+    .join("\n");
+    assert_eq!(result, want, "{dom}");
+    let _ = std::fs::remove_dir_all(&site);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn gfx_scenes_on_canvases_are_the_golden_pictures() {
+    let Some(browser) = browser() else {
+        eprintln!("skipped: no Chromium-family browser (SIQOD_BROWSER=path)");
+        return;
+    };
+    // The package of the golden scenes, with the canvas example as its `main`.
+    let pkg = common::scratch("web-canvas-pkg");
+    copy(&common::root().join("compiler/tests/gfx"), &pkg);
+    std::fs::write(pkg.join("src/main.sq"), example("canvas.sq")).unwrap();
+    let manifest = std::fs::read_to_string(pkg.join("siq.toml")).unwrap().replace("allow = [\"io\", \"fs\", \"env\"]", "allow = [\"io\", \"fs\", \"env\", \"web\"]");
+    std::fs::write(pkg.join("siq.toml"), manifest).unwrap();
+    let site = common::scratch("web-canvas");
+    let built = build_page(&pkg, ".", &site, "scenes", &[]);
+    assert_eq!(built.status, 0, "{}", built.stderr);
+    let expected = std::fs::read_to_string(common::root().join("compiler/tests/gfx/expected.txt")).unwrap().replace("\r\n", "\n");
+    let names: Vec<&str> = expected.lines().filter(|l| !l.contains('/')).map(|l| l.split(' ').next().unwrap()).collect();
+    assert!(names.len() > 20, "{names:?}");
+    // Every scene whose CRC the page reads back must be the reference's.
+    let crc = "function crc32(b) { let c, crc = ~0; for (let i = 0; i < b.length; i++) { c = (crc ^ b[i]) & 255; for (let k = 0; k < 8; k++) c = c & 1 ? (c >>> 1) ^ 0xEDB88320 : c >>> 1; crc = (crc >>> 8) ^ c; } return (~crc) >>> 0; }";
+    let script = format!(
+        "{crc}\nconst lines = [];\nfor (const c of document.querySelectorAll('canvas')) {{ const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data; lines.push(c.id.slice(2) + ' ' + c.width + 'x' + c.height + ' ' + crc32(d)); }}\n$('result').textContent = lines.join('\\n') + '\\n' + siq.status;"
+    );
+    std::fs::write(site.join("drive.html"), drive("scenes", &script)).unwrap();
+    let port = serve(site.clone());
+    let picked = ["rect_aligned", "circle", "gear", "grad_radial", "clip_star", "fmt_rgb565_dither"];
+    let query: String = picked.iter().map(|n| format!("arg={n}")).collect::<Vec<_>>().join("&");
+    let dom = visit(&browser, &format!("http://127.0.0.1:{port}/drive.html?{query}"), 20000);
+    let result = text_of(&dom, "pre", "result").unwrap_or_default();
+    let got: Vec<&str> = result.lines().collect();
+    let want: Vec<&str> = picked.iter().map(|n| expected.lines().find(|l| l.starts_with(&format!("{n} "))).unwrap()).collect();
+    assert_eq!(&got[..got.len() - 1], &want[..], "{dom}");
+    assert_eq!(got.last(), Some(&"exited"));
+    let (out, _, _) = page_output(&dom);
+    assert_eq!(out, format!("{} scenes\n", picked.len()));
+    let _ = std::fs::remove_dir_all(&site);
+    let _ = std::fs::remove_dir_all(&pkg);
+}
+
+fn copy(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let p = e.unwrap().path();
+        let target = to.join(p.file_name().unwrap());
+        if p.is_dir() {
+            copy(&p, &target);
+        } else {
+            std::fs::copy(&p, &target).unwrap();
+        }
+    }
+}

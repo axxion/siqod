@@ -223,6 +223,8 @@ drops:List[(types.Ty,Int)]
 thunks:Map[Int,(Int,Int)]
 pending:List[Pending]
 memo:List[(Str,Int)]
+// The functions the module exports besides `_start`: `@export` functions of the program (name, index).
+exports:List[(Str,Int)]
 }
 impl Module{
 fn type_index(mut self,params:List[Int],results:List[Int])->Int{
@@ -732,7 +734,7 @@ match name{
 "Float.from_bits"|"Float.bits"|"F32.bits"|"memo.load"|"memo.store"|"Str.byte_at"|"Bytes.byte_at"|"Char.code"|"Char.from_code_unchecked"=>true
 "Str.byte_slice"|"Bytes.slice"|"Bytes.of"|"Str.to_bytes"|"Bytes.text_unchecked"|"Str.join_all"|"Bytes.join_all"|"slice"|"math.sqrt"=>true
 "Buf.new"|"Buf.set"|"Buf.copy_from"|"Buf.to_bytes"|"Bytes.to_buf"=>true
-"sys.fake0"|"sys.fake1"|"sys.fake2"|"sys.set_fake0"|"sys.set_fake1"|"sys.set_fake2"=>true
+"sys.fake0"|"sys.fake1"|"sys.fake2"|"sys.fake3"|"sys.set_fake0"|"sys.set_fake1"|"sys.set_fake2"|"sys.set_fake3"=>true
 _=>name.starts_with("Shared.")or name.starts_with("Atomic.")or name.ends_with(".to")or name.starts_with("memo.table.")or name.ends_with(".wrap_add")or name.ends_with(".wrap_sub")or name.ends_with(".wrap_mul")
 }
 }
@@ -750,7 +752,11 @@ _=>{}
 match v.def{
 DInst(i)=>{
 match i{
-ICallExtern(_,_)=>return some((true,unavailable("C functions (`extern \"c\"`)")))
+ICallExtern(n,_)=>{
+if not n.starts_with("host:"){
+return some((true,unavailable("C functions (`extern \"c\"`)")))
+}
+}
 IAsm(_,_)=>return some((true,unavailable("`asm`")))
 IBuiltin(n,_)=>{
 let what=unavailable_builtin(n)
@@ -773,12 +779,12 @@ return some((false,"{f.name}: a value of type `{cx.show(v.ty)}` cannot be held o
 none
 }
 // Functions reachable from `root` through direct calls and closures.
-fn reachable(funcs:List[sir.Func],root:Int)->List[Int]{
+fn reachable(funcs:List[sir.Func],roots:List[Int])->List[Int]{
 var seen:List[Bool]=[]
 for _k in 0..funcs.len(){
 seen.push(false)
 }
-var stack=[root]
+var stack=roots
 while not stack.is_empty(){
 let i=stack.pop().unwrap_or(0)
 if seen[i]{
@@ -819,7 +825,25 @@ n.byte_slice(at,n.byte_len())
 // text `runtime`: `_start` runs `main` (and with `check_leaks` exits with 102 when objects are still
 // alive).
 pub fn module(cx:tyctx.Cx,funcs:List[sir.Func],main:Int,check_leaks:Bool,rt_text:Str)->Res[List[Int],List[Str]]{
-let needed=reachable(funcs,main)
+// The `@export` functions: top-level functions with that attribute, whatever `main` reaches or not.
+var exported:List[(Str,Int)]=[]
+for item in cx.items{
+if item.attrs.any(|a|a.name.name=="export"){
+match item.kind{
+Fn(d)=>{
+if d.generics.is_empty()and d.body.is_some(){
+for k in 0..funcs.len(){
+if funcs[k].name==d.name.name and not exported.any(|e|e.1==k){
+exported.push((last_part(d.name.name),k))
+}
+}
+}
+}
+_=>{}
+}
+}
+}
+let needed=reachable(funcs,[main]+exported.map(|e|e.1))
 var errs:List[Str]=[]
 for i in needed{
 match check(cx,funcs[i]){
@@ -855,7 +879,31 @@ DParam(_,_)=>{}
 }
 }
 }
-var m=Module{types:[],imports:[],import_names:[],funcs:[],table:[],data:[],data_base:MEMO_BASE+memo_bytes,strings:Map.new(),units:Map.new(),rt:Map.new(),drops:[],thunks:Map.new(),pending:[],memo:memo}
+var m=Module{types:[],imports:[],import_names:[],funcs:[],table:[],data:[],data_base:MEMO_BASE+memo_bytes,strings:Map.new(),units:Map.new(),rt:Map.new(),drops:[],thunks:Map.new(),pending:[],memo:memo,exports:[]}
+// The functions of the page the program calls (`extern "host"`) are imports of `env`, before the runtime's: every
+// value is an i64 (an f64 for floats), a string or buffer the address of its object.
+for i in needed{
+let hf=funcs[i]
+for hv in hf.values{
+match hv.def{
+DInst(hinst)=>match hinst{
+ICallExtern(hn,hargs)=>{
+if hn.starts_with("host:")and not m.import_names.any(|x|x=="${hn}"){
+var hparams:List[Int]=[]
+for a in hargs{
+hparams.push(vtype(hf.values[a].ty))
+}
+let hty=m.type_index(hparams,[vtype(hv.ty)])
+m.imports.push(("env",hn.byte_slice(5,hn.byte_len()),hty))
+m.import_names.push("${hn}")
+}
+}
+_=>{}
+}
+DParam(_,_)=>{}
+}
+}
+}
 match assemble_runtime(mut m,rt_text){
 ok(_)=>{}
 err(e)=>return err([e])
@@ -866,6 +914,9 @@ index.push(-1)
 }
 for i in needed{
 index.set(i,m.reserve())
+}
+for e in exported{
+m.exports.push((e.0,index[e.1]))
 }
 let start=m.reserve()
 for i in needed{
@@ -940,13 +991,19 @@ let end=m.data_base+m.data.len()
 s=[1,0]
 uleb(mut s,(end+65535)/65536)
 section(mut out,5,s)
-s=[2]
+s=[]
+uleb(mut s,2+m.exports.len())
 name_bytes(mut s,"memory")
 s.push(2)
 s.push(0)
 name_bytes(mut s,"_start")
 s.push(0)
 uleb(mut s,start)
+for e in m.exports{
+name_bytes(mut s,e.0)
+s.push(0)
+uleb(mut s,e.1)
+}
 section(mut out,7,s)
 if not m.table.is_empty(){
 s=[1,0,65,0,11]
@@ -1619,7 +1676,14 @@ self.release(x,t)
 }
 }
 IBuiltin(name,args)=>self.builtin(v,name,args)
-ICallExtern(_,_)=>{}
+ICallExtern(name,args)=>{
+// A function of the page: an import of `env`, every value as the i64 or f64 it is held in.
+for a in args{
+self.get(a)
+}
+self.call(self.m.rt_index(name))
+self.set(v)
+}
 IAsm(_,_)=>{}
 }
 }
@@ -2293,12 +2357,12 @@ self.rt_call(v,if f{"sum_float"}else{"sum_int"},args,[])
 "List.sum_from"=>{
 self.rt_call(v,"sum_from",args,[])
 }
-"sys.fake0"|"sys.fake1"|"sys.fake2"=>{
+"sys.fake0"|"sys.fake1"|"sys.fake2"|"sys.fake3"=>{
 self.i32c(FAKE_WORDS+8*(name.byte_at(8)-48))
 self.mem(41,3,0)
 self.set(v)
 }
-"sys.set_fake0"|"sys.set_fake1"|"sys.set_fake2"=>{
+"sys.set_fake0"|"sys.set_fake1"|"sys.set_fake2"|"sys.set_fake3"=>{
 self.i32c(FAKE_WORDS+8*(name.byte_at(12)-48))
 self.get(args[0])
 self.mem(55,3,0)
