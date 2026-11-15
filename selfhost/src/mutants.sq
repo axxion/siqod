@@ -1,0 +1,420 @@
+// Deliberately broken copies of a program, to show that the checks of `verify.sq` catch what they claim to:
+// each mutant applies one kind of damage at the first place it fits. `siq sir FILE --verify-mutants` reports,
+// for each kind, whether the verifier found it.
+use pkg.sir
+use pkg.types
+use pkg.verify
+fn without(xs:List[Int],k:Int)->List[Int]{
+var out:List[Int]=[]
+for i in 0..xs.len(){
+if i!=k{
+out.push(xs[i])
+}
+}
+out
+}
+fn inserted(xs:List[Int],k:Int,v:Int)->List[Int]{
+var out:List[Int]=[]
+for i in 0..xs.len(){
+if i==k{
+out.push(v)
+}
+out.push(xs[i])
+}
+if k>=xs.len(){
+out.push(v)
+}
+out
+}
+// A new instruction (of type `()`) placed at position `k` of block `b`.
+fn put_inst(mut g:sir.Func,b:Int,k:Int,inst:sir.Inst){
+let v=g.values.len()
+g.values.push(sir.ValueData{ty:types.Ty.TUnit,def:sir.ValueDef.DInst(inst),at:0})
+var blk=g.blocks[b]
+blk.insts=inserted(blk.insts,k,v)
+g.blocks.set(b,blk)
+}
+fn set_term(mut g:sir.Func,b:Int,t:Opt[sir.Term]){
+var blk=g.blocks[b]
+blk.term=t
+g.blocks.set(b,blk)
+}
+fn set_insts(mut g:sir.Func,b:Int,xs:List[Int]){
+var blk=g.blocks[b]
+blk.insts=xs
+g.blocks.set(b,blk)
+}
+fn set_def(mut g:sir.Func,v:Int,inst:sir.Inst){
+g.values.set(v,sir.ValueData{ty:g.values[v].ty,def:sir.ValueDef.DInst(inst),at:g.values[v].at})
+}
+fn set_ty(mut g:sir.Func,v:Int,ty:types.Ty){
+g.values.set(v,sir.ValueData{ty:ty,def:g.values[v].def,at:g.values[v].at})
+}
+fn inst_at(f:sir.Func,v:Int)->Opt[sir.Inst]{
+match f.values[v].def{
+DInst(i)=>some(i)
+DParam(_,_)=>none
+}
+}
+// `inst` with its first operand replaced by `d`.
+fn with_operand(inst:sir.Inst,d:Int)->Opt[sir.Inst]{
+match inst{
+IBin(op,_,b)=>some(sir.Inst.IBin(op,d,b))
+IUn(op,_)=>some(sir.Inst.IUn(op,d))
+IField(_,i)=>some(sir.Inst.IField(d,i))
+ITupleGet(_,i)=>some(sir.Inst.ITupleGet(d,i))
+ITag(_)=>some(sir.Inst.ITag(d))
+ICall(g,xs)=>{
+if xs.is_empty(){
+return none
+}
+var ys=xs
+ys.set(0,d)
+some(sir.Inst.ICall(g,ys))
+}
+IBuiltin(n,xs)=>{
+if xs.is_empty(){
+return none
+}
+var ys=xs
+ys.set(0,d)
+some(sir.Inst.IBuiltin(n,ys))
+}
+_=>none
+}
+}
+fn is_comparison(op:sir.SBin)->Bool{
+match op{
+Eq=>true
+Ne=>true
+Lt=>true
+Le=>true
+Gt=>true
+Ge=>true
+_=>false
+}
+}
+fn other_ty(t:types.Ty)->types.Ty{
+if t==types.Ty.TStr{types.Ty.TBool}else{types.Ty.TStr}
+}
+fn heap_text(f:sir.Func,v:Int)->Bool{
+f.values[v].ty==types.Ty.TStr or f.values[v].ty==types.Ty.TBytes
+}
+/// The kinds of damage that make sense at a stage.
+pub fn names(stage:Int)->List[Str]{
+var out=["no-terminator","jump-out-of-range","jump-arg-count","branch-on-non-bool","binop-type","use-before-def","use-not-dominated","call-arity","call-bad-target","return-type","tuple-get-range","field-range"]
+if stage==verify.PLAIN{
+out.push("dup-before-rc")
+}else{
+for n in["rc-delete-dup","rc-delete-drop","rc-double-drop","rc-leak-dup","rc-drop-early","rc-drop-borrowed","rc-take-borrowed"]{
+out.push(n)
+}
+}
+out
+}
+// `f` with the damage `name` done at the first place it fits, or `none` where it fits nowhere.
+fn mutate(name:Str,f:sir.Func)->Opt[sir.Func]{
+var g=f
+let nb=g.blocks.len()
+if name=="no-terminator"{
+for b in 0..nb{
+if g.blocks[b].term.is_some(){
+set_term(mut g,b,none)
+return some(g)
+}
+}
+}else if name=="jump-out-of-range"{
+for b in 0..nb{
+match g.blocks[b].term{
+some(TJump(_,a))=>{
+set_term(mut g,b,some(sir.Term.TJump(nb+3,a)))
+return some(g)
+}
+some(TBranch(c,_,xa,y,ya))=>{
+set_term(mut g,b,some(sir.Term.TBranch(c,nb+3,xa,y,ya)))
+return some(g)
+}
+_=>{}
+}
+}
+}else if name=="jump-arg-count"{
+for b in 0..nb{
+match g.blocks[b].term{
+some(TJump(t,a))=>{
+let more=if a.is_empty(){[0]}else{without(a,a.len()-1)}
+set_term(mut g,b,some(sir.Term.TJump(t,more)))
+return some(g)
+}
+_=>{}
+}
+}
+}else if name=="branch-on-non-bool"{
+for b in 0..nb{
+match g.blocks[b].term{
+some(TBranch(c,_,_,_,_))=>{
+set_ty(mut g,c,types.Ty.TInt(types.IntTy.I64))
+return some(g)
+}
+_=>{}
+}
+}
+}else if name=="binop-type"{
+for b in 0..nb{
+for v in g.blocks[b].insts{
+match inst_at(g,v){
+some(IBin(op,_,_))=>{
+if not is_comparison(op){
+set_ty(mut g,v,other_ty(g.values[v].ty))
+return some(g)
+}
+}
+_=>{}
+}
+}
+}
+}else if name=="use-before-def"{
+for b in 0..nb{
+let xs=g.blocks[b].insts
+for k in 0..xs.len()-1{
+let first=xs[k]
+match inst_at(g,xs[k+1]){
+some(i)=>{
+if sir.inst_uses(i).contains(first)and inst_at(g,first).is_some(){
+var ys=xs
+ys.set(k,xs[k+1])
+ys.set(k+1,first)
+set_insts(mut g,b,ys)
+return some(g)
+}
+}
+none=>{}
+}
+}
+}
+}else if name=="use-not-dominated"{
+// A value of a later block used in the entry block.
+var d=-1
+var bi=nb
+while bi>1 and d<0{
+bi-=1
+for v in g.blocks[bi].insts{
+if d<0 and inst_at(g,v).is_some(){
+d=v
+}
+}
+}
+if d>=0{
+for v in g.blocks[0].insts{
+match inst_at(g,v){
+some(i)=>{
+match with_operand(i,d){
+some(j)=>{
+set_def(mut g,v,j)
+return some(g)
+}
+none=>{}
+}
+}
+none=>{}
+}
+}
+}
+}else if name=="call-arity"{
+for b in 0..nb{
+for v in g.blocks[b].insts{
+match inst_at(g,v){
+some(ICall(t,xs))=>{
+let ys=if xs.is_empty(){[0]}else{without(xs,xs.len()-1)}
+set_def(mut g,v,sir.Inst.ICall(t,ys))
+return some(g)
+}
+_=>{}
+}
+}
+}
+}else if name=="call-bad-target"{
+for b in 0..nb{
+for v in g.blocks[b].insts{
+match inst_at(g,v){
+some(ICall(_,xs))=>{
+set_def(mut g,v,sir.Inst.ICall(1000000,xs))
+return some(g)
+}
+_=>{}
+}
+}
+}
+}else if name=="return-type"{
+for b in 0..nb{
+match g.blocks[b].term{
+some(TReturn(r))=>{
+set_ty(mut g,r,other_ty(g.values[r].ty))
+return some(g)
+}
+_=>{}
+}
+}
+}else if name=="tuple-get-range"{
+for b in 0..nb{
+for v in g.blocks[b].insts{
+match inst_at(g,v){
+some(ITupleGet(a,i))=>{
+set_def(mut g,v,sir.Inst.ITupleGet(a,i+1000))
+return some(g)
+}
+_=>{}
+}
+}
+}
+}else if name=="field-range"{
+for b in 0..nb{
+for v in g.blocks[b].insts{
+match inst_at(g,v){
+some(IField(a,i))=>{
+set_def(mut g,v,sir.Inst.IField(a,i+1000))
+return some(g)
+}
+_=>{}
+}
+}
+}
+}else if name=="dup-before-rc"{
+if g.blocks[0].params.len()>0{
+put_inst(mut g,0,0,sir.Inst.IDup(g.blocks[0].params[0]))
+return some(g)
+}
+}else if name=="rc-delete-dup"{
+for b in 0..nb{
+let xs=g.blocks[b].insts
+for k in 0..xs.len(){
+match inst_at(g,xs[k]){
+some(IDup(_))=>{
+set_insts(mut g,b,without(xs,k))
+return some(g)
+}
+_=>{}
+}
+}
+}
+}else if name=="rc-delete-drop"{
+for b in 0..nb{
+let xs=g.blocks[b].insts
+match g.blocks[b].term{
+some(TReturn(_))=>{
+for k in 0..xs.len(){
+match inst_at(g,xs[k]){
+some(IDrop(_))=>{
+set_insts(mut g,b,without(xs,k))
+return some(g)
+}
+_=>{}
+}
+}
+}
+_=>{}
+}
+}
+}else if name=="rc-double-drop"{
+for b in 0..nb{
+let xs=g.blocks[b].insts
+for k in 0..xs.len(){
+match inst_at(g,xs[k]){
+some(IDrop(a))=>{
+put_inst(mut g,b,k,sir.Inst.IDrop(a))
+return some(g)
+}
+_=>{}
+}
+}
+}
+}else if name=="rc-leak-dup"{
+for b in 0..nb{
+let xs=g.blocks[b].insts
+match g.blocks[b].term{
+some(TReturn(_))=>{
+for k in 0..xs.len(){
+match inst_at(g,xs[k]){
+some(IDrop(a))=>{
+put_inst(mut g,b,k,sir.Inst.IDup(a))
+return some(g)
+}
+_=>{}
+}
+}
+}
+_=>{}
+}
+}
+}else if name=="rc-drop-early"{
+for b in 0..nb{
+let xs=g.blocks[b].insts
+for k in 1..xs.len(){
+match inst_at(g,xs[k]){
+some(IDrop(a))=>{
+match inst_at(g,xs[k-1]){
+some(prev)=>{
+let counted=match prev{
+IDup(_)=>false
+IDrop(_)=>false
+_=>true
+}
+if counted and sir.inst_uses(prev).contains(a){
+var ys=xs
+ys.set(k-1,xs[k])
+ys.set(k,xs[k-1])
+set_insts(mut g,b,ys)
+return some(g)
+}
+}
+none=>{}
+}
+}
+_=>{}
+}
+}
+}
+}else if name=="rc-drop-borrowed"{
+for i in 0..g.params.len(){
+if i<g.borrowed.len()and g.borrowed[i]and heap_text(g,g.blocks[0].params[i]){
+put_inst(mut g,0,0,sir.Inst.IDrop(g.blocks[0].params[i]))
+return some(g)
+}
+}
+}else if name=="rc-take-borrowed"{
+// A borrowed parameter handed on without a `dup`: returned in place of the result.
+for b in 0..nb{
+match g.blocks[b].term{
+some(TReturn(r))=>{
+for i in 0..g.params.len(){
+let p=g.blocks[0].params[i]
+if i<g.borrowed.len()and g.borrowed[i]and g.values[p].ty==g.values[r].ty and p!=r and heap_text(g,p){
+set_term(mut g,b,some(sir.Term.TReturn(p)))
+return some(g)
+}
+}
+}
+_=>{}
+}
+}
+}
+none
+}
+/// The mutants of a program: for each kind of damage (`names`) that fits somewhere, the damage done in the
+/// first function it fits, as (kind, function, program).
+pub fn all(funcs:List[sir.Func],stage:Int)->List[(Str,Str,List[sir.Func])]{
+var out:List[(Str,Str,List[sir.Func])]=[]
+for name in names(stage){
+for fi in 0..funcs.len(){
+match mutate(name,funcs[fi]){
+some(g)=>{
+var broken=funcs
+broken.set(fi,g)
+out.push((name,funcs[fi].name,broken))
+break
+}
+none=>{}
+}
+}
+}
+out
+}

@@ -1,0 +1,977 @@
+// The SIR verifier (6.3a): what must hold of a program of `sir.Func`s at each point of the pipeline, checked
+// without running it. It is a compiler's own defence against itself: since no second compiler cross-checks the
+// first, every pass may be followed by `check`, and a pass that breaks one of these rules is found where it
+// breaks them, not where the program later misbehaves.
+//
+// Structure (every stage): every function has an entry block whose parameters are the function's; every block
+// ends in a terminator; branch targets exist and receive as many arguments as the target has parameters, of
+// the types it declares; every value is defined once, by an instruction of a block or a parameter of one;
+// every use is dominated by its definition (the same block earlier, or a block that dominates the use's).
+// Types: operands of arithmetic agree, a branch tests a `Bool`, a call passes what the callee declares and
+// yields what it returns, aggregates are built and read at the types of their declarations.
+// Reference counts (after `rc`, `RC`; also after `coro`): `dup` and `drop` appear only after it, and along
+// every path a heap value holds exactly the references the instructions give it. A result starts with one,
+// a block parameter starts with one, `dup` adds one, `drop` and an instruction that takes an operand over
+// take one away, an instruction that only borrows needs the value alive (an owned reference, or a borrowed
+// parameter), and nothing is left at `return`: every `dup` has its `drop` path, no value is used after its
+// last reference is gone, and only a reference that is owned is dropped. At a join the counts agree on every
+// edge.
+use pkg.rc
+use pkg.sir
+use pkg.tyctx
+use pkg.types
+/// Before `rc`: no `dup` or `drop`.
+pub const PLAIN=0
+/// After `rc` (and after `coro`): reference counts as above.
+pub const RC=1
+/// After `coro`: as `RC`, and the call of a closure that waits yields the step closure that runs it.
+pub const CORO=2
+struct Ck{
+funcs:List[sir.Func]
+cx:tyctx.Cx
+stage:Int
+out:List[Str]
+}
+const LIMIT=20
+fn show_at(f:sir.Func,b:Int,v:Int)->Str{
+if v<0{
+"fn {f.name} b{b}"
+}else{
+"fn {f.name} b{b} v{v}"
+}
+}
+impl Ck{
+fn bad(mut self,f:sir.Func,b:Int,v:Int,msg:Str){
+self.out.push("{show_at(f, b, v)}: {msg}")
+}
+fn t(self,f:sir.Func,v:Int)->types.Ty{
+f.values[v].ty
+}
+fn show(self,t:types.Ty)->Str{
+self.cx.show(t)
+}
+}
+// The type without the effects of closure types (a closure is `!e` where it is polymorphic in them and the
+// effects of what it was given where it is called).
+fn plain(t:types.Ty)->types.Ty{
+match t{
+TTuple(ts)=>types.Ty.TTuple(ts.map(|x|plain(x)))
+TAdt(a,ts)=>types.Ty.TAdt(a,ts.map(|x|plain(x)))
+TBuiltin(k,ts)=>types.Ty.TBuiltin(k,ts.map(|x|plain(x)))
+TFn(ps,r,_)=>types.Ty.TFn(ps.map(|x|plain(x)),plain(r),[])
+_=>t
+}
+}
+fn compat(a:types.Ty,b:types.Ty)->Bool{
+if a==b{
+return true
+}
+if a==types.Ty.TNever or b==types.Ty.TNever or a==types.Ty.TError or b==types.Ty.TError{
+return true
+}
+plain(a)==plain(b)
+}
+fn is_int(t:types.Ty)->Bool{
+match t{
+TInt(_)=>true
+_=>false
+}
+}
+fn is_num(t:types.Ty)->Bool{
+match t{
+TInt(_)=>true
+TFloat(_)=>true
+_=>false
+}
+}
+// ---------------------------------------------------------------- dominators
+fn idoms(f:sir.Func,order:List[Int],num:List[Int])->List[Int]{
+let n=f.blocks.len()
+let preds=f.preds()
+var idom:List[Int]=[]
+for _b in 0..n{
+idom.push(-1)
+}
+idom.set(0,0)
+var changed=true
+while changed{
+changed=false
+for oi in 1..order.len(){
+let b=order[oi]
+var cur=-1
+for p in preds[b]{
+if num[p]<0 or idom[p]<0{
+continue
+}
+if cur<0{
+cur=p
+}else{
+var x=p
+var y=cur
+while x!=y{
+while num[x]>num[y]{
+x=idom[x]
+}
+while num[y]>num[x]{
+y=idom[y]
+}
+}
+cur=x
+}
+}
+if cur!=idom[b]{
+idom.set(b,cur)
+changed=true
+}
+}
+}
+idom
+}
+// Preorder and postorder numbers of the dominator tree, so that `a` dominates `b` exactly when `a`'s interval
+// contains `b`'s.
+fn dom_intervals(idom:List[Int],order:List[Int])->(List[Int],List[Int]){
+let n=idom.len()
+var kids:List[List[Int]]=[]
+for _b in 0..n{
+kids.push([])
+}
+for oi in 1..order.len(){
+let b=order[oi]
+if idom[b]>=0{
+kids[idom[b]].push(b)
+}
+}
+var pre:List[Int]=[]
+var post:List[Int]=[]
+for _b in 0..n{
+pre.push(-1)
+post.push(-1)
+}
+var clock=0
+var stack:List[(Int,Int)]=[(0,0)]
+pre.set(0,0)
+clock=1
+while not stack.is_empty(){
+let top=stack.pop().unwrap_or((0,0))
+let b=top.0
+let i=top.1
+if i<kids[b].len(){
+stack.push((b,i+1))
+let c=kids[b][i]
+pre.set(c,clock)
+clock+=1
+stack.push((c,0))
+}else{
+post.set(b,clock)
+clock+=1
+}
+}
+(pre,post)
+}
+// ---------------------------------------------------------------- one function
+fn field_tys(cx:tyctx.Cx,t:types.Ty)->Opt[List[types.Ty]]{
+match t{
+TAdt(id,args)=>{
+if id>=cx.adts.len(){
+return none
+}
+let a=cx.adts[id]
+match a.kind{
+StructKind(fs)=>some(fs.map(|x|types.subst(x.ty,a.generics,args)))
+EnumKind(_)=>none
+}
+}
+_=>none
+}
+}
+fn variant_tys(cx:tyctx.Cx,t:types.Ty,vi:Int)->Opt[List[types.Ty]]{
+match t{
+TAdt(id,args)=>{
+if id>=cx.adts.len(){
+return none
+}
+let a=cx.adts[id]
+match a.kind{
+EnumKind(vs)=>{
+if vi<0 or vi>=vs.len(){
+return none
+}
+some(vs[vi].fields.map(|x|types.subst(x.ty,a.generics,args)))
+}
+StructKind(_)=>none
+}
+}
+_=>none
+}
+}
+// The type a call of `g` yields: its result, and the `mut` parameters copied out after it.
+fn call_result(g:sir.Func)->types.Ty{
+if g.mut_params.is_empty(){
+return g.ret
+}
+var ts:List[types.Ty]=[g.ret]
+for i in g.mut_params{
+ts.push(g.params[i])
+}
+types.Ty.TTuple(ts)
+}
+fn check_func(mut ck:Ck,f:sir.Func){
+let nb=f.blocks.len()
+let nv=f.values.len()
+if nb==0{
+ck.out.push("fn {f.name}: no blocks")
+return
+}
+let before=ck.out.len()
+// Where each value is defined.
+var def_block:List[Int]=[]
+var def_pos:List[Int]=[]
+for _v in 0..nv{
+def_block.push(-1)
+def_pos.push(-1)
+}
+for b in 0..nb{
+let blk=f.blocks[b]
+for i in 0..blk.params.len(){
+let p=blk.params[i]
+if p<0 or p>=nv{
+ck.bad(f,b,-1,"parameter {i} is the value v{p}, which does not exist")
+continue
+}
+if def_block[p]>=0{
+ck.bad(f,b,p,"defined twice (also in b{def_block[p]})")
+}
+def_block.set(p,b)
+def_pos.set(p,-1)
+match f.values[p].def{
+DParam(pb,pi)=>{
+if pb!=b or pi!=i{
+ck.bad(f,b,p,"is parameter {pi} of b{pb} but sits as parameter {i} of b{b}")
+}
+}
+DInst(_)=>ck.bad(f,b,p,"is a block parameter but defined by an instruction")
+}
+}
+for k in 0..blk.insts.len(){
+let v=blk.insts[k]
+if v<0 or v>=nv{
+ck.bad(f,b,-1,"instruction {k} is the value v{v}, which does not exist")
+continue
+}
+if def_block[v]>=0{
+ck.bad(f,b,v,"defined twice (also in b{def_block[v]})")
+}
+def_block.set(v,b)
+def_pos.set(v,k)
+match f.values[v].def{
+DInst(_)=>{}
+DParam(_,_)=>ck.bad(f,b,v,"is a block parameter but sits among the instructions")
+}
+}
+if blk.term.is_none(){
+ck.bad(f,b,-1,"has no terminator")
+}
+}
+// The entry block receives the function's parameters.
+let ep=f.blocks[0].params
+if ep.len()!=f.params.len(){
+ck.bad(f,0,-1,"the entry block has {ep.len()} parameters, the function {f.params.len()}")
+}else{
+for i in 0..ep.len(){
+if ep[i]>=0 and ep[i]<nv and not compat(f.values[ep[i]].ty,f.params[i]){
+ck.bad(f,0,ep[i],"entry parameter {i} has type {ck.show(f.values[ep[i]].ty)}, the function declares {ck.show(f.params[i])}")
+}
+}
+}
+if f.borrowed.len()!=f.params.len(){
+ck.bad(f,0,-1,"{f.borrowed.len()} parameter modes for {f.params.len()} parameters")
+}
+// Targets must exist before the graph is walked.
+var targets_ok=true
+for b in 0..nb{
+match f.blocks[b].term{
+some(t)=>{
+for s in sir.term_successors(t){
+if s<0 or s>=nb{
+ck.bad(f,b,-1,"jumps to b{s}, which does not exist")
+targets_ok=false
+}
+}
+}
+none=>{}
+}
+}
+if not targets_ok{
+return
+}
+let order=f.rpo()
+var num:List[Int]=[]
+for _b in 0..nb{
+num.push(-1)
+}
+for i in 0..order.len(){
+num.set(order[i],i)
+}
+let idom=idoms(f,order,num)
+let iv=dom_intervals(idom,order)
+let heap=f.values.map(|d|rc.is_heap(ck.cx,d.ty))
+var borrowed:List[List[Bool]]=[]
+for g in ck.funcs{
+borrowed.push(g.borrowed)
+}
+for bi in 0..order.len(){
+let b=order[bi]
+let blk=f.blocks[b]
+// Operand checks run through `use_ok`: it reports and returns false when the value cannot be used here.
+for k in 0..blk.insts.len(){
+let v=blk.insts[k]
+if v<0 or v>=nv{
+continue
+}
+match f.values[v].def{
+DInst(inst)=>{
+var fine=true
+for u in sir.inst_uses(inst){
+if not use_ok(mut ck,f,b,v,k,u,nv,def_block,def_pos,iv){
+fine=false
+}
+}
+if fine{
+check_inst(mut ck,f,b,v,inst)
+}
+}
+DParam(_,_)=>{}
+}
+}
+match blk.term{
+some(t)=>{
+var fine=true
+for u in sir.term_uses(t){
+if not use_ok(mut ck,f,b,-1,blk.insts.len(),u,nv,def_block,def_pos,iv){
+fine=false
+}
+}
+if fine{
+check_term(mut ck,f,b,t)
+}
+}
+none=>{}
+}
+}
+if ck.stage>=RC and ck.out.len()==before{
+check_counts(mut ck,f,order,heap,borrowed)
+}else if ck.stage==PLAIN{
+for blk in f.blocks{
+for v in blk.insts{
+if v>=0 and v<nv{
+match f.values[v].def{
+DInst(IDup(_))=>ck.bad(f,def_block[v],v,"`dup` before reference counting")
+DInst(IDrop(_))=>ck.bad(f,def_block[v],v,"`drop` before reference counting")
+_=>{}
+}
+}
+}
+}
+}
+}
+// Is value `u`, used at position `k` of block `b` (by `v`, or by the terminator when `v` is -1), defined and
+// does its definition dominate the use?
+fn use_ok(mut ck:Ck,f:sir.Func,b:Int,v:Int,k:Int,u:Int,nv:Int,def_block:List[Int],def_pos:List[Int],iv:(List[Int],List[Int]))->Bool{
+if u<0 or u>=nv{
+ck.bad(f,b,v,"uses v{u}, which does not exist")
+return false
+}
+let db=def_block[u]
+if db<0{
+ck.bad(f,b,v,"uses v{u}, which no block defines")
+return false
+}
+if db==b{
+if def_pos[u]>=k{
+ck.bad(f,b,v,"uses v{u} before it is defined")
+return false
+}
+return true
+}
+// Unreachable blocks have no dominator interval; they are dead code and are not held to it.
+if iv.0[b]<0 or iv.0[db]<0{
+return true
+}
+if iv.0[db]<=iv.0[b]and iv.1[b]<=iv.1[db]{
+return true
+}
+ck.bad(f,b,v,"uses v{u}, defined in b{db}, which does not dominate b{b}")
+false
+}
+fn want(mut ck:Ck,f:sir.Func,b:Int,v:Int,what:Str,got:types.Ty,expected:types.Ty){
+if not compat(got,expected){
+ck.bad(f,b,v,"{what}: found {ck.show(got)}, expected {ck.show(expected)}")
+}
+}
+fn check_inst(mut ck:Ck,f:sir.Func,b:Int,v:Int,inst:sir.Inst){
+let ty=f.values[v].ty
+let cx=ck.cx
+match inst{
+IConst(c)=>{
+var fits=false
+match c{
+KInt(_)=>fits=is_int(ty)or ty==types.Ty.TChar
+KFloat(_)=>{
+match ty{
+TFloat(_)=>fits=true
+_=>{}
+}
+}
+KBool(_)=>fits=ty==types.Ty.TBool
+KChar(_)=>fits=ty==types.Ty.TChar or is_int(ty)
+KStr(_)=>fits=ty==types.Ty.TStr or ty==types.Ty.TBytes
+KUnit=>fits=ty==types.Ty.TUnit
+}
+if not fits{
+ck.bad(f,b,v,"a constant of type {ck.show(ty)}")
+}
+}
+IBin(op,a,c)=>{
+let ta=ck.t(f,a)
+let tc=ck.t(f,c)
+match op{
+Shl=>{
+if not is_int(ta)or not is_int(tc){
+ck.bad(f,b,v,"shift of {ck.show(ta)} by {ck.show(tc)}")
+}
+want(mut ck,f,b,v,"shift result",ty,ta)
+}
+Shr=>{
+if not is_int(ta)or not is_int(tc){
+ck.bad(f,b,v,"shift of {ck.show(ta)} by {ck.show(tc)}")
+}
+want(mut ck,f,b,v,"shift result",ty,ta)
+}
+Eq=>{
+want(mut ck,f,b,v,"right operand",tc,ta)
+want(mut ck,f,b,v,"comparison result",ty,types.Ty.TBool)
+}
+Ne=>{
+want(mut ck,f,b,v,"right operand",tc,ta)
+want(mut ck,f,b,v,"comparison result",ty,types.Ty.TBool)
+}
+Lt=>{
+want(mut ck,f,b,v,"right operand",tc,ta)
+want(mut ck,f,b,v,"comparison result",ty,types.Ty.TBool)
+}
+Le=>{
+want(mut ck,f,b,v,"right operand",tc,ta)
+want(mut ck,f,b,v,"comparison result",ty,types.Ty.TBool)
+}
+Gt=>{
+want(mut ck,f,b,v,"right operand",tc,ta)
+want(mut ck,f,b,v,"comparison result",ty,types.Ty.TBool)
+}
+Ge=>{
+want(mut ck,f,b,v,"right operand",tc,ta)
+want(mut ck,f,b,v,"comparison result",ty,types.Ty.TBool)
+}
+_=>{
+want(mut ck,f,b,v,"right operand",tc,ta)
+want(mut ck,f,b,v,"result",ty,ta)
+if not(is_num(ta)or ta==types.Ty.TBool or ta==types.Ty.TNever){
+ck.bad(f,b,v,"arithmetic on {ck.show(ta)}")
+}
+}
+}
+}
+IUn(op,a)=>{
+let ta=ck.t(f,a)
+want(mut ck,f,b,v,"result",ty,ta)
+match op{
+Neg=>{
+if not is_num(ta){
+ck.bad(f,b,v,"negation of {ck.show(ta)}")
+}
+}
+Not=>{
+if ta!=types.Ty.TBool{
+ck.bad(f,b,v,"`not` of {ck.show(ta)}")
+}
+}
+BitNot=>{
+if not is_int(ta){
+ck.bad(f,b,v,"bitwise `not` of {ck.show(ta)}")
+}
+}
+}
+}
+ICall(g,args)=>{
+if g<0 or g>=ck.funcs.len(){
+ck.bad(f,b,v,"calls function {g}, which does not exist")
+return
+}
+let callee=ck.funcs[g]
+if args.len()!=callee.params.len(){
+ck.bad(f,b,v,"calls {callee.name} with {args.len()} arguments, it takes {callee.params.len()}")
+return
+}
+for i in 0..args.len(){
+want(mut ck,f,b,v,"argument {i} of {callee.name}",ck.t(f,args[i]),callee.params[i])
+}
+want(mut ck,f,b,v,"result of {callee.name}",ty,call_result(callee))
+}
+ICallIndirect(c,args)=>{
+match ck.t(f,c){
+TFn(ps,r,_)=>{
+if args.len()!=ps.len(){
+ck.bad(f,b,v,"calls a closure with {args.len()} arguments, its type takes {ps.len()}")
+return
+}
+for i in 0..args.len(){
+want(mut ck,f,b,v,"closure argument {i}",ck.t(f,args[i]),ps[i])
+}
+match ty{
+TFn(_,_,_)=>{
+if ck.stage<CORO{
+want(mut ck,f,b,v,"closure result",ty,r)
+}
+}
+_=>want(mut ck,f,b,v,"closure result",ty,r)
+}
+}
+TNever=>{}
+TError=>{}
+other=>ck.bad(f,b,v,"calls a value of type {ck.show(other)}")
+}
+}
+ITuple(xs)=>{
+match ty{
+TTuple(ts)=>{
+if ts.len()!=xs.len(){
+ck.bad(f,b,v,"a tuple of {xs.len()} values has the type {ck.show(ty)}")
+return
+}
+for i in 0..xs.len(){
+want(mut ck,f,b,v,"tuple element {i}",ck.t(f,xs[i]),ts[i])
+}
+}
+_=>ck.bad(f,b,v,"a tuple has the type {ck.show(ty)}")
+}
+}
+ITupleGet(a,i)=>{
+match ck.t(f,a){
+TTuple(ts)=>{
+if i<0 or i>=ts.len(){
+ck.bad(f,b,v,"element {i} of a tuple of {ts.len()}")
+return
+}
+want(mut ck,f,b,v,"tuple element {i}",ty,ts[i])
+}
+TNever=>{}
+TError=>{}
+other=>ck.bad(f,b,v,"tuple_get of {ck.show(other)}")
+}
+}
+IStruct(id,xs)=>{
+match ty{
+TAdt(tid,_)=>{
+if tid!=id{
+ck.bad(f,b,v,"builds a struct of {cx.adts[id].name} but has the type {ck.show(ty)}")
+return
+}
+}
+_=>{
+ck.bad(f,b,v,"builds a struct and has the type {ck.show(ty)}")
+return
+}
+}
+match field_tys(cx,ty){
+some(fs)=>{
+if fs.len()!=xs.len(){
+ck.bad(f,b,v,"{ck.show(ty)} has {fs.len()} fields, {xs.len()} are given")
+return
+}
+for i in 0..xs.len(){
+want(mut ck,f,b,v,"field {i} of {ck.show(ty)}",ck.t(f,xs[i]),fs[i])
+}
+}
+none=>ck.bad(f,b,v,"{ck.show(ty)} is not a struct")
+}
+}
+IField(a,i)=>field_access(mut ck,f,b,v,a,i,ty)
+ITakeField(a,i)=>field_access(mut ck,f,b,v,a,i,ty)
+ISetField(a,i,x)=>{
+want(mut ck,f,b,v,"result",ty,ck.t(f,a))
+field_store(mut ck,f,b,v,a,i,x)
+}
+IPutField(a,i,x)=>{
+want(mut ck,f,b,v,"result",ty,ck.t(f,a))
+field_store(mut ck,f,b,v,a,i,x)
+}
+IVariant(id,vi,xs)=>build_variant(mut ck,f,b,v,id,vi,xs,ty)
+IReuse(_,id,vi,xs)=>build_variant(mut ck,f,b,v,id,vi,xs,ty)
+ITag(a)=>{
+let ta=ck.t(f,a)
+match ta{
+TAdt(id,_)=>{
+match cx.adts[id].kind{
+EnumKind(_)=>{}
+StructKind(_)=>ck.bad(f,b,v,"tag of a struct, {ck.show(ta)}")
+}
+}
+TNever=>{}
+TError=>{}
+_=>ck.bad(f,b,v,"tag of {ck.show(ta)}")
+}
+if not is_int(ty){
+ck.bad(f,b,v,"a tag has the type {ck.show(ty)}")
+}
+}
+IVariantField(a,vi,fi)=>variant_access(mut ck,f,b,v,a,vi,fi,ty)
+ITakeVariantField(a,vi,fi)=>variant_access(mut ck,f,b,v,a,vi,fi,ty)
+IClosure(g,xs)=>{
+if g<0 or g>=ck.funcs.len(){
+ck.bad(f,b,v,"closes over function {g}, which does not exist")
+return
+}
+let callee=ck.funcs[g]
+if xs.len()>callee.params.len(){
+ck.bad(f,b,v,"captures {xs.len()} values, {callee.name} has {callee.params.len()} parameters")
+return
+}
+for i in 0..xs.len(){
+want(mut ck,f,b,v,"capture {i} of {callee.name}",ck.t(f,xs[i]),callee.params[i])
+}
+match ty{
+TFn(_,_,_)=>{}
+_=>ck.bad(f,b,v,"a closure has the type {ck.show(ty)}")
+}
+}
+IDup(a)=>{
+if ck.stage<RC{
+ck.bad(f,b,v,"`dup` before reference counting")
+}
+if not rc.is_heap(cx,ck.t(f,a)){
+ck.bad(f,b,v,"`dup` of {ck.show(ck.t(f,a))}, which is not a heap value")
+}
+}
+IDrop(a)=>{
+if ck.stage<RC{
+ck.bad(f,b,v,"`drop` before reference counting")
+}
+if not rc.is_heap(cx,ck.t(f,a)){
+ck.bad(f,b,v,"`drop` of {ck.show(ck.t(f,a))}, which is not a heap value")
+}
+}
+IBuiltin(_,_)=>{}
+ICallExtern(_,_)=>{}
+IAsm(_,_)=>{}
+}
+}
+fn field_access(mut ck:Ck,f:sir.Func,b:Int,v:Int,a:Int,i:Int,ty:types.Ty){
+let ta=ck.t(f,a)
+match field_tys(ck.cx,ta){
+some(fs)=>{
+if i<0 or i>=fs.len(){
+ck.bad(f,b,v,"field {i} of {ck.show(ta)}, which has {fs.len()}")
+return
+}
+want(mut ck,f,b,v,"field {i} of {ck.show(ta)}",ty,fs[i])
+}
+none=>{
+if ta!=types.Ty.TNever and ta!=types.Ty.TError{
+ck.bad(f,b,v,"field of {ck.show(ta)}, which is not a struct")
+}
+}
+}
+}
+fn field_store(mut ck:Ck,f:sir.Func,b:Int,v:Int,a:Int,i:Int,x:Int){
+let ta=ck.t(f,a)
+match field_tys(ck.cx,ta){
+some(fs)=>{
+if i<0 or i>=fs.len(){
+ck.bad(f,b,v,"field {i} of {ck.show(ta)}, which has {fs.len()}")
+return
+}
+want(mut ck,f,b,v,"the value stored in field {i} of {ck.show(ta)}",ck.t(f,x),fs[i])
+}
+none=>{
+if ta!=types.Ty.TNever and ta!=types.Ty.TError{
+ck.bad(f,b,v,"field store into {ck.show(ta)}, which is not a struct")
+}
+}
+}
+}
+fn build_variant(mut ck:Ck,f:sir.Func,b:Int,v:Int,id:Int,vi:Int,xs:List[Int],ty:types.Ty){
+match ty{
+TAdt(tid,_)=>{
+if tid!=id{
+ck.bad(f,b,v,"builds a variant of {ck.cx.adts[id].name} but has the type {ck.show(ty)}")
+return
+}
+}
+_=>{
+ck.bad(f,b,v,"builds a variant and has the type {ck.show(ty)}")
+return
+}
+}
+match variant_tys(ck.cx,ty,vi){
+some(fs)=>{
+if fs.len()!=xs.len(){
+ck.bad(f,b,v,"variant {vi} of {ck.show(ty)} has {fs.len()} fields, {xs.len()} are given")
+return
+}
+for i in 0..xs.len(){
+want(mut ck,f,b,v,"field {i} of variant {vi} of {ck.show(ty)}",ck.t(f,xs[i]),fs[i])
+}
+}
+none=>ck.bad(f,b,v,"{ck.show(ty)} has no variant {vi}")
+}
+}
+fn variant_access(mut ck:Ck,f:sir.Func,b:Int,v:Int,a:Int,vi:Int,fi:Int,ty:types.Ty){
+let ta=ck.t(f,a)
+match variant_tys(ck.cx,ta,vi){
+some(fs)=>{
+if fi<0 or fi>=fs.len(){
+ck.bad(f,b,v,"field {fi} of variant {vi} of {ck.show(ta)}, which has {fs.len()}")
+return
+}
+want(mut ck,f,b,v,"field {fi} of variant {vi} of {ck.show(ta)}",ty,fs[fi])
+}
+none=>{
+if ta!=types.Ty.TNever and ta!=types.Ty.TError{
+ck.bad(f,b,v,"variant {vi} of {ck.show(ta)}, which is not an enum with such a variant")
+}
+}
+}
+}
+fn check_edge(mut ck:Ck,f:sir.Func,b:Int,target:Int,args:List[Int]){
+let ps=f.blocks[target].params
+if ps.len()!=args.len(){
+ck.bad(f,b,-1,"jumps to b{target} with {args.len()} arguments, it has {ps.len()} parameters")
+return
+}
+for i in 0..args.len(){
+want(mut ck,f,b,-1,"argument {i} to b{target}",ck.t(f,args[i]),ck.t(f,ps[i]))
+}
+}
+fn check_term(mut ck:Ck,f:sir.Func,b:Int,t:sir.Term){
+match t{
+TJump(x,a)=>check_edge(mut ck,f,b,x,a)
+TBranch(c,x,xa,y,ya)=>{
+want(mut ck,f,b,-1,"branch condition",ck.t(f,c),types.Ty.TBool)
+check_edge(mut ck,f,b,x,xa)
+check_edge(mut ck,f,b,y,ya)
+}
+TSwitch(s,cases,d)=>{
+if not is_int(ck.t(f,s)){
+ck.bad(f,b,-1,"switch on {ck.show(ck.t(f,s))}")
+}
+for c in cases{
+check_edge(mut ck,f,b,c.1,[])
+}
+check_edge(mut ck,f,b,d,[])
+}
+TReturn(r)=>{
+want(mut ck,f,b,-1,"return value",ck.t(f,r),call_result(f))
+}
+TTrap(_,_)=>{}
+TUnreachable=>{}
+}
+}
+// ---------------------------------------------------------------- reference counts
+fn same_counts(a:Map[Int,Int],b:Map[Int,Int])->Bool{
+if a.len()!=b.len(){
+return false
+}
+for k in a.keys(){
+if a.get(k).unwrap_or(0)!=b.get(k).unwrap_or(0){
+return false
+}
+}
+true
+}
+fn counts_text(m:Map[Int,Int])->Str{
+m.keys().sorted().map(|k|"v{k}x{m.get(k).unwrap_or(0)}").join(" ")
+}
+fn bump(mut m:Map[Int,Int],v:Int,by:Int){
+let n=m.get(v).unwrap_or(0)+by
+if n==0{
+let _r=m.remove(v)
+}else{
+let _p=m.insert(v,n)
+}
+}
+fn check_counts(mut ck:Ck,f:sir.Func,order:List[Int],heap:List[Bool],borrowed:List[List[Bool]]){
+let nb=f.blocks.len()
+var kept:Set[Int]=Set.new()
+let ep=f.blocks[0].params
+for i in 0..ep.len(){
+if i<f.borrowed.len()and f.borrowed[i]{
+let _p=kept.insert(ep[i])
+}
+}
+var states:List[Opt[Map[Int,Int]]]=[]
+for _b in 0..nb{
+states.push(none)
+}
+var entry:Map[Int,Int]=Map.new()
+for i in 0..ep.len(){
+if heap[ep[i]]and not kept.contains(ep[i]){
+bump(mut entry,ep[i],1)
+}
+}
+states.set(0,some(entry))
+for b in order{
+let blk=f.blocks[b]
+var cnt:Map[Int,Int]=match states[b]{
+some(s)=>s
+none=>continue
+}
+for v in blk.insts{
+let inst=match f.values[v].def{
+DInst(i)=>i
+DParam(_,_)=>continue
+}
+match inst{
+IDup(a)=>{
+if cnt.get(a).unwrap_or(0)==0 and not kept.contains(a){
+ck.bad(f,b,v,"`dup` of v{a}, which is not alive here")
+}
+bump(mut cnt,a,1)
+continue
+}
+IDrop(a)=>{
+if cnt.get(a).unwrap_or(0)==0{
+ck.bad(f,b,v,"`drop` of v{a}, which holds no reference here (borrowed, dropped already or never owned)")
+}else{
+bump(mut cnt,a,-1)
+}
+continue
+}
+_=>{}
+}
+let modes=rc.operand_modes(inst,borrowed)
+// Taken over: one reference for each time the operand appears.
+var took:Map[Int,Int]=Map.new()
+for u in modes.0{
+if heap[u]{
+bump(mut took,u,1)
+}
+}
+for u in modes.1{
+if heap[u]{
+if cnt.get(u).unwrap_or(0)==0 and not kept.contains(u){
+ck.bad(f,b,v,"borrows v{u}, which holds no reference here (used after its last reference went)")
+}else if took.get(u).unwrap_or(0)>0 and cnt.get(u).unwrap_or(0)<=took.get(u).unwrap_or(0)and not kept.contains(u){
+ck.bad(f,b,v,"borrows v{u} and takes it over in the same instruction without a reference of its own for the borrow")
+}
+}
+}
+for u in took.keys(){
+let n=took.get(u).unwrap_or(0)
+let have=cnt.get(u).unwrap_or(0)
+if have<n{
+if have==0 and kept.contains(u){
+ck.bad(f,b,v,"takes over v{u}, a borrowed parameter, without a `dup`")
+}else if have==0{
+ck.bad(f,b,v,"takes over v{u}, which holds no reference here")
+}else{
+ck.bad(f,b,v,"takes over v{u} {n} times, it holds {have} references")
+}
+bump(mut cnt,u,-have)
+}else{
+bump(mut cnt,u,-n)
+}
+}
+if heap[v]{
+bump(mut cnt,v,1)
+}
+}
+// The terminator.
+var edge:Map[Int,Int]=cnt
+var take:List[Int]=[]
+match blk.term{
+some(TReturn(r))=>take=[r]
+some(TJump(_,args))=>take=args
+_=>{}
+}
+for u in take{
+if heap[u]{
+let have=edge.get(u).unwrap_or(0)
+if have==0{
+if kept.contains(u){
+ck.bad(f,b,-1,"passes on v{u}, a borrowed parameter, without a `dup`")
+}else{
+ck.bad(f,b,-1,"passes on v{u}, which holds no reference here")
+}
+}else{
+bump(mut edge,u,-1)
+}
+}
+}
+match blk.term{
+some(TReturn(_))=>{
+if not edge.is_empty(){
+ck.bad(f,b,-1,"returns with references left (a leak): {counts_text(edge)}")
+}
+}
+some(t)=>{
+var succ:List[(Int,List[Int])]=[]
+match t{
+TJump(x,_)=>succ=[(x,f.blocks[x].params)]
+TBranch(_,x,_,y,_)=>succ=[(x,f.blocks[x].params),(y,f.blocks[y].params)]
+TSwitch(_,cases,d)=>{
+for c in cases{
+succ.push((c.1,f.blocks[c.1].params))
+}
+succ.push((d,f.blocks[d].params))
+}
+_=>{}
+}
+for s in succ{
+var next=edge
+for p in s.1{
+if heap[p]{
+bump(mut next,p,1)
+}
+}
+match states[s.0]{
+some(prev)=>{
+if not same_counts(prev,next){
+ck.bad(f,b,-1,"b{s.0} is entered with different references along its edges: {counts_text(prev)} against {counts_text(next)}")
+}
+}
+none=>states.set(s.0,some(next))
+}
+}
+}
+_=>{}
+}
+}
+}
+fn trimmed(mut ck:Ck,name:Str,n:Int){
+if ck.out.len()>n+LIMIT{
+let extra=ck.out.len()-n-LIMIT
+var kept:List[Str]=[]
+for i in 0..n+LIMIT{
+kept.push(ck.out[i])
+}
+kept.push("fn {name}: and {extra} more")
+ck.out=kept
+}
+}
+/// The findings for a program at a stage, at most a few per function; empty when it is sound.
+pub fn check(funcs:List[sir.Func],cx:tyctx.Cx,stage:Int)->List[Str]{
+var ck=Ck{funcs:funcs,cx:cx,stage:stage,out:[]}
+for f in funcs{
+let n=ck.out.len()
+check_func(mut ck,f)
+trimmed(mut ck,f.name,n)
+}
+ck.out
+}
+/// The findings for the function `f` of a program (`funcs` gives the signatures of the functions it calls,
+/// `f` itself may be a newer version of its entry).
+pub fn check_fn(funcs:List[sir.Func],f:sir.Func,cx:tyctx.Cx,stage:Int)->List[Str]{
+var ck=Ck{funcs:funcs,cx:cx,stage:stage,out:[]}
+check_func(mut ck,f)
+trimmed(mut ck,f.name,0)
+ck.out
+}

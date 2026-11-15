@@ -17,6 +17,7 @@ use pkg.sir
 use pkg.stdlink
 use pkg.tyctx
 use pkg.typeck
+use pkg.verify
 use pkg.types
 pub enum FnRef{
 // Top-level function, by program item index.
@@ -2829,7 +2830,7 @@ local=self.local_of(id.span.lo)
 }
 _=>{}
 }
-let builds=which=="fields" and not self.is_unit(t)
+let builds=which=="fields"and not self.is_unit(t)
 var parts:List[Int]=[]
 for k in 0..items.len(){
 let item=items[k]
@@ -2887,7 +2888,7 @@ fn reflect_intrinsic(mut self,bname:Str,recv:ast.Expr,vals:List[Int],t:types.Ty)
 if bname=="Str.of_item"{
 return some(self.show_item(vals[0],self.vty(vals[0]),t))
 }
-if bname!="FieldInfo.get" and bname!="VariantInfo.get" and bname!="VariantInfo.make"{
+if bname!="FieldInfo.get"and bname!="VariantInfo.get"and bname!="VariantInfo.make"{
 return none
 }
 let owner=match self.vty(vals[0]){
@@ -2980,7 +2981,7 @@ some(p)
 }
 // A call of a library function the compiler implements.
 fn intrinsic_fn(mut self,name:Str,vals:List[Int],t:types.Ty)->Int{
-if name=="json.to_value" or name=="json.from_at"{
+if name=="json.to_value"or name=="json.from_at"{
 return self.json_call(name,vals,t)
 }
 // What replaces a module's effect (`with fs = ... { }`, design §6) is kept in a word of its own, as a
@@ -3056,7 +3057,7 @@ StructKind(_)=>"struct"
 TTuple(_)=>kind="tuple"
 _=>{}
 }
-if kind=="number" and at!=types.Ty.TFloat(types.FloatTy.F64){
+if kind=="number"and at!=types.Ty.TFloat(types.FloatTy.F64){
 let n=type_name(self.ck.cx.show(at))
 vals.set(0,self.emit(sir.Inst.IBuiltin("{n}.to",[vals[0]]),types.Ty.TFloat(types.FloatTy.F64)))
 }
@@ -3639,11 +3640,11 @@ _=>{}
 }
 none=>{}
 }
-if tname=="Show" and name=="show"{
+if tname=="Show"and name=="show"{
 return self.show(vals[0],self.vty(vals[0]),t)
 }
 // Values are copied on write: a clone is the value.
-if tname=="Clone" and name=="clone"{
+if tname=="Clone"and name=="clone"{
 return vals[0]
 }
 self.emit(sir.Inst.IBuiltin("{tname}.{name}",vals),t)
@@ -4597,10 +4598,31 @@ return ok(p)
 let l=p.0
 var tests=l.5
 let t=coro.transform(l.0,l.1,l.2,tests.map(|x|(x.name,x.fid,x.is_prop)))
+if passes&opt.VERIFY!=0{
+var found:List[Str]=[]
+found_in(mut found,"coroutines",t.0,t.1,verify.CORO)
+if not found.is_empty(){
+return err(verifier_errors(p.1,found))
+}
+}
 for j in 0..tests.len(){
 tests[j].fid=t.3[j].1
 }
 ok(((t.0,t.1,t.2,l.3,l.4,tests),p.1))
+}
+// What the verifier finds in `funcs` after `stage`, added to `found`.
+fn found_in(mut found:List[Str],stage:Str,funcs:List[sir.Func],cx:tyctx.Cx,mode:Int){
+for p in verify.check(funcs,cx,mode){
+found.push("after {stage}: {p}")
+}
+}
+// The diagnostics for what the verifier found (`E0900`: a bug of the compiler, not of the program).
+fn verifier_errors(prior:List[diag.Diag],found:List[Str])->List[diag.Diag]{
+var out=prior
+for p in found{
+out.push(diag.error("E0900",0,0,"SIR verifier: {p}"))
+}
+diag.sorted(out)
 }
 /// `program_items_diag` before functions that wait become state machines.
 pub fn program_items_counted(user:List[ast.Item],src:Str,stddir:Str,with_rc:Bool,with_comptime:Bool,passes:Int,prior:List[diag.Diag])->Res[(Lowered,List[diag.Diag]),List[diag.Diag]]!fs{
@@ -4615,9 +4637,19 @@ return err(diag.sorted(mine))
 var lw=new_lw(c.ck)
 lw.lower_program()
 var funcs=lw.funcs
+let verifying=passes&opt.VERIFY!=0
+var found:List[Str]=[]
+if verifying{
+found_in(mut found,"lowering",funcs,lw.ck.cx,verify.PLAIN)
+}
 if with_comptime{
 match ctfe.evaluate(funcs,lw.ck.cx,lw.comptimes){
-ok(done)=>funcs=done
+ok(done)=>{
+funcs=done
+if verifying{
+found_in(mut found,"comptime",funcs,lw.ck.cx,verify.PLAIN)
+}
+}
 err(more)=>{
 for d in more{
 mine.push(d)
@@ -4626,7 +4658,7 @@ return err(diag.sorted(mine))
 }
 }
 }
-if passes!=0{
+if passes&(opt.VERIFY-1)!=0{
 var roots:List[Int]=[]
 match lw.main{
 some(m)=>roots.push(m)
@@ -4638,15 +4670,21 @@ roots.push(ct.0)
 for t in lw.tests{
 roots.push(t.fid)
 }
-funcs=opt.run(funcs,lw.ck.cx,passes&opt.ALL,roots)
+funcs=opt.run_checked(funcs,lw.ck.cx,passes&(opt.ALL|opt.VERIFY),roots,mut found)
 if passes&opt.AGAIN!=0{
 // `siq sir --opt-again`: once more without inlining (a second run may inline more, callees have
 // become smaller), which must change nothing.
-funcs=opt.run(funcs,lw.ck.cx,passes&(opt.ALL-opt.INLINE),roots)
+funcs=opt.run_checked(funcs,lw.ck.cx,passes&(opt.ALL-opt.INLINE|opt.VERIFY),roots,mut found)
 }
 }
 if with_rc{
 funcs=rc.insert(funcs,lw.ck.cx)
+if verifying{
+found_in(mut found,"reference counting",funcs,lw.ck.cx,verify.RC)
+}
+}
+if not found.is_empty(){
+return err(verifier_errors(mine,found))
 }
 ok(((funcs,lw.ck.cx,lw.main,extern_libs(c.items),not lw.comptimes.is_empty(),lw.tests),diag.sorted(mine)))
 }

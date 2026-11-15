@@ -537,6 +537,7 @@ Diagnostics do not cascade: when a file has syntax errors, semantic passes are s
 - Query-based incremental compilation; parallel per module and function.
 - An error-recovering parser reports every syntax error in one pass.
 - One binary: compiler, linker, package manager, formatter, test runner, language server.
+- No second compiler checks the first, so the compiler checks itself: the SIR verifier (`selfhost/src/verify.sq`) runs after every pass on request (`siq sir FILE --verify`, `siq build --verify`: `E0900` names the pass, function, block and value) and checks the structure of every function (terminators, block arguments, dominance of definitions), the types of operands and, after reference counting, that every `dup` has a drop path and no value is used after its last reference. `siq sir FILE --verify-mutants` breaks the program in memory in twenty ways and reports whether the verifier noticed; the test suite runs the verifier over the whole repository and the compiler's own build.
 
 ---
 

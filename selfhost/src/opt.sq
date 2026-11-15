@@ -21,6 +21,7 @@ use pkg.interp
 use pkg.sir
 use pkg.tyctx
 use pkg.types
+use pkg.verify
 pub const FOLD=1
 pub const PARAMS=2
 pub const BRANCH=4
@@ -35,6 +36,8 @@ pub const ALL=1023
 /// Not a pass: the dump `siq sir FILE --opt-again` runs the passes a second time (without inlining),
 /// so that a test sees that the optimizer has converged.
 pub const AGAIN=1024
+/// Not a pass: check the program with `verify.sq` after every pass (`siq sir --verify`).
+pub const VERIFY=2048
 const ROUNDS=16
 // Constants are folded only when they are this small, so the arithmetic cannot overflow 64 bits.
 const LIM=2147483648
@@ -76,8 +79,11 @@ ok(mask)
 /// them, `opt=LIST` or `--opt=LIST` the named ones; without any of these, `default`.
 pub fn from_args(args:List[Str],default:Int)->Res[Int,Str]{
 var passes=default
+var verifying=false
 for a in args{
-if a=="noopt"or a=="--no-opt"{
+if a=="--verify"{
+verifying=true
+}else if a=="noopt"or a=="--no-opt"{
 passes=0
 }else if a=="opt"or a=="--opt"{
 passes=ALL
@@ -87,10 +93,17 @@ passes=parse_passes(a.byte_slice(4,a.byte_len()))?
 passes=parse_passes(a.byte_slice(6,a.byte_len()))?
 }
 }
-ok(passes)
+ok(if verifying{passes|VERIFY}else{passes})
 }
 /// `roots` are the functions the program starts from (`main`, `comptime` expressions).
 pub fn run(funcs:List[sir.Func],cx:tyctx.Cx,passes:Int,roots:List[Int])->List[sir.Func]{
+var found:List[Str]=[]
+run_checked(funcs,cx,passes,roots,mut found)
+}
+/// `run`; with `VERIFY` among the passes, what `verify.check` finds after each pass is added to `found`.
+pub fn run_checked(funcs:List[sir.Func],cx:tyctx.Cx,passes0:Int,roots:List[Int],mut found:List[Str])->List[sir.Func]{
+let passes=passes0&(VERIFY-1)
+let checking=passes0&VERIFY!=0
 if passes==0{
 return funcs
 }
@@ -101,7 +114,7 @@ if passes&INLINE==0{
 var out:List[sir.Func]=[]
 for f0 in funcs{
 var f=f0
-optimize(mut f,cx,passes)
+optimize_with(mut f,cx,passes,if checking{some(funcs)}else{none},mut found)
 out.push(f)
 }
 cur=out
@@ -111,7 +124,10 @@ var info=call_info(funcs,roots)
 for fi in info.order{
 var f=cur[fi]
 inline_into(mut f,fi,cur,info)
-optimize(mut f,cx,passes)
+if checking{
+note(mut found,cur,f,cx,"inline")
+}
+optimize_with(mut f,cx,passes,if checking{some(cur)}else{none},mut found)
 cur.set(fi,f)
 if passes&PURE!=0{
 budget=fold_rounds(mut cur,cx,fi,passes,budget)
@@ -121,6 +137,11 @@ record(mut info,fi,cur[fi])
 }
 if passes&MEMO!=0{
 cur=memoize(cur,cx,passes,roots)
+if checking{
+for p in verify.check(cur,cx,verify.PLAIN){
+found.push("after memo: {p}")
+}
+}
 }
 // The calls the interpreter could not finish are tried again once the caches are in (and, without
 // inlining, for the first time).
@@ -267,7 +288,7 @@ fn memo_builtin(name:Str)->Bool{
 if name.ends_with(".to")or name.ends_with(".wrap_add")or name.ends_with(".wrap_sub")or name.ends_with(".wrap_mul"){
 return true
 }
-for n in ["list","len","concat","eq","cmp","show","index","slice","panic","List.len","List.is_empty","List.push","List.insert","List.remove","List.set","List.with_capacity","List.zeros","List.sum","List.sum_from","Str.len","Str.byte_len","Str.byte_at","Str.byte_slice","Str.join_all","Char.code","Char.from_code_unchecked","Float.bits","F32.bits","Float.from_bits","math.sqrt","Bytes.len","Bytes.byte_at","Bytes.slice","Bytes.join_all","Bytes.of","Bytes.text_unchecked","Str.to_bytes","Buf.new","Buf.set","Buf.copy_from","Buf.store16","Buf.to_bytes","Bytes.to_buf"]{
+for n in["list","len","concat","eq","cmp","show","index","slice","panic","List.len","List.is_empty","List.push","List.insert","List.remove","List.set","List.with_capacity","List.zeros","List.sum","List.sum_from","Str.len","Str.byte_len","Str.byte_at","Str.byte_slice","Str.join_all","Char.code","Char.from_code_unchecked","Float.bits","F32.bits","Float.from_bits","math.sqrt","Bytes.len","Bytes.byte_at","Bytes.slice","Bytes.join_all","Bytes.of","Bytes.text_unchecked","Str.to_bytes","Buf.new","Buf.set","Buf.copy_from","Buf.store16","Buf.to_bytes","Bytes.to_buf"]{
 if n==name{
 return true
 }
@@ -515,9 +536,32 @@ let _s3=memo_put(mut f,save,sp,flag_one)
 f.blocks[save].term=some(sir.Term.TReturn(r))
 }
 pub fn optimize(mut f:sir.Func,cx:tyctx.Cx,passes:Int){
+var found:List[Str]=[]
+optimize_with(mut f,cx,passes,none,mut found)
+}
+// What `verify` finds in `f` (whose callees are in `funcs`) after the pass `name`, added to `found`.
+fn note(mut found:List[Str],funcs:List[sir.Func],f:sir.Func,cx:tyctx.Cx,name:Str){
+for p in verify.check_fn(funcs,f,cx,verify.PLAIN){
+found.push("after {name}: {p}")
+}
+}
+// `optimize`; given the program in `chk`, the function is verified after every pass until a pass breaks it.
+// After pass `name` on `f`: does the verifier (when it is on) find something? Whether so.
+fn check_pass(mut found:List[Str],chk:Opt[List[sir.Func]],f:sir.Func,cx:tyctx.Cx,name:Str)->Bool{
+match chk{
+some(fs)=>{
+let n=found.len()
+note(mut found,fs,f,cx,name)
+found.len()>n
+}
+none=>false
+}
+}
+fn optimize_with(mut f:sir.Func,cx:tyctx.Cx,passes:Int,chk:Opt[List[sir.Func]],mut found:List[Str]){
 if passes==0{
 return
 }
+var broken=false
 var round=0
 while round<ROUNDS{
 round+=1
@@ -526,38 +570,62 @@ if passes&FOLD!=0{
 if fold(mut f){
 changed=true
 }
+if not broken{
+broken=check_pass(mut found,chk,f,cx,"fold")
+}
 }
 if passes&PARAMS!=0{
 if params(mut f){
 changed=true
+}
+if not broken{
+broken=check_pass(mut found,chk,f,cx,"params")
 }
 }
 if passes&BRANCH!=0{
 if branches(mut f){
 changed=true
 }
+if not broken{
+broken=check_pass(mut found,chk,f,cx,"branch")
+}
 }
 if passes&CFG!=0{
 if cfg(mut f){
 changed=true
+}
+if not broken{
+broken=check_pass(mut found,chk,f,cx,"cfg")
 }
 }
 if passes&SROA!=0{
 if sroa(mut f){
 changed=true
 }
+if not broken{
+broken=check_pass(mut found,chk,f,cx,"sroa")
+}
 if vsplit(mut f){
 changed=true
+}
+if not broken{
+broken=check_pass(mut found,chk,f,cx,"vsplit")
 }
 }
 if passes&LOOP!=0{
 if loop_pass(mut f){
 changed=true
 }
+if not broken{
+broken=check_pass(mut found,chk,f,cx,"loop")
+}
 }
 if passes&DCE!=0{
 if dce(mut f){
 changed=true
+}
+if not broken{
+broken=check_pass(mut found,chk,f,cx,"dce")
 }
 }
 if not changed{
