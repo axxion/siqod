@@ -840,6 +840,40 @@ fn http_keep_alive_survives_stalls_and_crowds() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A connection made while the machine is busy: sixteen copies of the echo program run at once, on one, two
+/// and four threads, each over loopback with a 40 000 byte message. Once a wake that was not for the socket
+/// a task waited on (it had waited on another before) ended `connect` too early: the first write found
+/// the connection not made (`Reset`), the server never saw it and waited for it for ever.
+#[test]
+fn connections_survive_a_crowd_of_programs() {
+    let path = exe("net-crowd", include_str!("lib/net_echo.sq"));
+    let want = "true
+echo:hello
+echo:wörld
+40005
+3
+127.0.0.1
+10.1.2.3
+";
+    std::thread::scope(|s| {
+        let runs: Vec<_> = (0..16)
+            .map(|k| {
+                let path = &path;
+                s.spawn(move || (k, common::output_within(Command::new(path).env("SIQ_THREADS", ["1", "2", "4", "4"][k % 4])).unwrap()))
+            })
+            .collect();
+        for r in runs {
+            let (k, o) = r.join().unwrap();
+            let err = String::from_utf8_lossy(&o.stderr).into_owned();
+            assert_eq!((o.status.code(), err.as_str()), (Some(0), ""), "copy {k}");
+            assert_eq!(String::from_utf8_lossy(&o.stdout).replace("
+", "
+"), want, "copy {k}");
+        }
+    });
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
 /// IPv6 (R.4b): a listener and a connection on `::1`, HTTP to `http://[::1]:port/`, URLs with
 /// bracketed hosts.
 #[test]
