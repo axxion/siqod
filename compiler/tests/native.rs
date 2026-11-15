@@ -717,6 +717,29 @@ fn a_c_library_calls_siqod_back() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), include_str!("standalone/callbacks_probe.out"));
 }
 
+/// `@symbol` (5.6c5): one C symbol declared under several prototypes (`strlen` returning `U64`, `I64` and `U32`, `sqrt` twice,
+/// `sqrtf` on an `F32`), and on macOS the Objective-C runtime through `objc_msgSend` under five prototypes, with
+/// the classes of a framework that `@link("Foundation.framework")` brings in.
+#[test]
+fn one_symbol_has_several_prototypes() {
+    let (code, out, err) = run("symbol-prototypes", include_str!("standalone/symbol_prototypes.sq"));
+    assert_eq!((code, err.as_str()), (0, ""));
+    assert_eq!(out.replace("\r\n", "\n"), include_str!("standalone/symbol_prototypes.out"));
+    if cfg!(target_os = "macos") {
+        let (code, out, err) = run("objc-message", include_str!("standalone/objc_message.sq"));
+        assert_eq!((code, err.as_str()), (0, ""));
+        assert_eq!(out, "framework true\nclass true\nstring true\nlength 13\ndouble 3.75\nequal true\nobject true\n");
+    }
+}
+
+/// `Str.to_utf16`, `Str.from_utf16` and their C forms (5.6c5): surrogate pairs, a lone surrogate, NUL; the interpreter
+/// and native code agree with the recorded output.
+#[test]
+fn utf16_text() {
+    let out = same("str-utf16", include_str!("standalone/str_utf16.sq"));
+    assert_eq!(out, include_str!("standalone/str_utf16.out").replace("\r\n", "\n"));
+}
+
 /// A window procedure in Siqod and a COM object's methods through its vtable (Windows).
 #[cfg(windows)]
 #[test]
