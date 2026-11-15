@@ -1,4 +1,5 @@
-//! `std.gfx` (5.6d), the CPU reference renderer: its pictures must be the same bytes everywhere. The package
+//! `std.gfx` (5.6d), the CPU reference renderer: its pictures must be the same bytes everywhere, drawn whole, in bands
+//! or from the damage of a change. The package
 //! `tests/gfx` draws the golden scenes (`src/scenes.sq`) and prints `name WIDTHxHEIGHT CRC32` for each; with `check`
 //! it also decodes the golden PNG of each scene (embedded in the program, so `wasm` can do it too) and compares
 //! every pixel. `expected.txt` holds the lines the reference gives, so the interpreter, native code on this host,
@@ -44,8 +45,16 @@ fn assert_scenes(out: &str, only: &[&str], check: bool, what: &str) {
     assert!(!want.is_empty(), "{what}: no scenes");
     let (golden, scenes): (Vec<&str>, Vec<&str>) = out.lines().partition(|l| l.contains(" golden "));
     assert_eq!(scenes, want.iter().map(String::as_str).collect::<Vec<_>>(), "{what}: the pictures differ from the reference");
+    // Every other way of drawing a scene (`NAME/bands`, `NAME/damage`) is the picture of the scene itself.
+    for line in &scenes {
+        let name = line.split(' ').next().unwrap();
+        if let Some((scene, _how)) = name.split_once('/') {
+            let whole = scenes.iter().find(|l| l.split(' ').next() == Some(scene)).unwrap_or_else(|| panic!("{what}: no line of {scene}"));
+            assert_eq!(line.split(' ').nth(2), whole.split(' ').nth(2), "{what}: {name} is not the picture of {scene}");
+        }
+    }
     if check {
-        let names: Vec<String> = want.iter().map(|l| format!("{} golden ok", l.split(' ').next().unwrap())).collect();
+        let names: Vec<String> = want.iter().filter(|l| !l.split(' ').next().unwrap().contains('/')).map(|l| format!("{} golden ok", l.split(' ').next().unwrap())).collect();
         assert_eq!(golden, names.iter().map(String::as_str).collect::<Vec<_>>(), "{what}: a golden differs");
     } else {
         assert!(golden.is_empty(), "{what}");
@@ -151,5 +160,27 @@ fn the_scenes_are_the_same_on_linux_arm64() {
             assert_scenes(&common::text(&ran.stdout), &[], true, "linux-arm64");
         }
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `siq ui bench` builds a program natively and runs it: the report of `bench/ui/gfx_scenes.sq` (on a small surface) is
+/// its output, one line for each scene with its strips and compositing times.
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn ui_bench_builds_a_program_and_runs_it() {
+    let dir = common::scratch("gfx-bench");
+    std::fs::create_dir_all(dir.join("bench/ui")).unwrap();
+    std::fs::copy(common::root().join("bench/ui/gfx_scenes.sq"), dir.join("bench/ui/gfx_scenes.sq")).unwrap();
+    let o = common::siq_in(&dir, &["ui", "bench", "bench/ui/gfx_scenes.sq", "--", "small"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    let lines: Vec<&str> = o.stdout.lines().collect();
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    for (line, name) in lines.iter().zip(["list", "dashboard", "confetti"]) {
+        assert!(line.starts_with(&format!("{name} 192x108: ")) && line.contains(" commands, ") && line.contains("; strips ") && line.contains(" composite ") && line.contains(" us; 10% damage "), "{line}");
+    }
+    assert!(!dir.join("bench/ui/gfx_scenes.bench").exists() && !dir.join("bench/ui/gfx_scenes.bench.exe").exists(), "the executable is left behind");
+    let bad = common::siq_in(&dir, &["ui", "dump"]);
+    assert_eq!(bad.status, 2);
+    assert!(bad.stderr.contains("`siq ui` has the command `bench`"), "{}", bad.stderr);
     let _ = std::fs::remove_dir_all(&dir);
 }
