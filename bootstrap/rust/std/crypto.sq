@@ -1,0 +1,1587 @@
+// Cryptography for TLS, in Siqod: SHA-256, SHA-384 and SHA-512, HMAC and HKDF, X25519,
+// ChaCha20-Poly1305 and AES-GCM, and the verification of ECDSA (P-256, P-384) and RSA
+// (PKCS #1 v1.5, PSS) signatures; ECDSA signing with nonces derived from the key and the message
+// (RFC 6979). Secret data is handled in constant time (no branches or indexes on it) except by
+// AES, whose tables are indexed by secret bytes.
+/// A hash function.
+@derive(Eq,Show)
+pub enum Hash{
+Sha256
+Sha384
+Sha512
+}
+impl crypto.Hash{
+/// The length of a digest in bytes.
+pub fn size(self)->Int{
+match self{
+Sha256=>32
+Sha384=>48
+Sha512=>64
+}
+}
+/// The length of a block in bytes.
+pub fn block(self)->Int{
+match self{
+Sha256=>64
+Sha384=>128
+Sha512=>128
+}
+}
+}
+/// A hash being computed: `update` it with data, then take its `digest`.
+pub struct Hasher{
+alg:crypto.Hash
+h:List[Int]
+buf:List[Int]
+total:Int
+}
+/// A hasher with no data yet.
+pub fn hasher(alg:crypto.Hash)->crypto.Hasher{
+let h=match alg{
+Sha256=>[1779033703,3144134277,1013904242,2773480762,1359893119,2600822924,528734635,1541459225]
+Sha384=>[-3766243637369397544,7105036623409894663,-7973340178411365097,1526699215303891257,7436329637833083697,-8163818279084223215,-2662702644619276377,5167115440072839076]
+Sha512=>[7640891576956012808,-4942790177534073029,4354685564936845355,-6534734903238641935,5840696475078001361,-7276294671716946913,2270897969802886507,6620516959819538809]
+}
+crypto.Hasher{alg:alg,h:h,buf:[],total:0}
+}
+/// The digest of `data`.
+pub fn digest(alg:crypto.Hash,data:Bytes)->Bytes{
+var h=crypto.hasher(alg)
+h.update(data)
+h.digest()
+}
+/// SHA-256 of `data`.
+pub fn sha256(data:Bytes)->Bytes{
+crypto.digest(crypto.Hash.Sha256,data)
+}
+/// SHA-384 of `data`.
+pub fn sha384(data:Bytes)->Bytes{
+crypto.digest(crypto.Hash.Sha384,data)
+}
+/// SHA-512 of `data`.
+pub fn sha512(data:Bytes)->Bytes{
+crypto.digest(crypto.Hash.Sha512,data)
+}
+impl crypto.Hasher{
+/// Adds `data` to the hashed bytes.
+pub fn update(mut self,data:Bytes){
+let bs=self.alg.block()
+let n=data.len()
+var at=0
+self.total+=n
+if self.buf.len()>0{
+while at<n and self.buf.len()<bs{
+self.buf.push(data[at])
+at+=1
+}
+if self.buf.len()<bs{
+return
+}
+self.blocks(Bytes.of(self.buf),0,bs)
+self.buf.clear()
+}
+let full=at+(n-at)/bs*bs
+if full>at{
+self.blocks(data,at,full)
+}
+for i in full..n{
+self.buf.push(data[i])
+}
+}
+/// The digest of the bytes so far (the hasher may go on).
+pub fn digest(self)->Bytes{
+let bs=self.alg.block()
+let size=if bs==64{8}else{16}
+var tail=self.buf
+tail.push(128)
+while(tail.len()+size)%bs!=0{
+tail.push(0)
+}
+let bits=self.total*8
+for i in 0..size{
+let by=8*(size-1-i)
+tail.push(if by<64{(bits>>by)&255}else{0})
+}
+var last=self
+last.blocks(Bytes.of(tail),0,tail.len())
+var out:List[Int]=List.with_capacity(64)
+if bs==64{
+for x in last.h{
+out.push((x>>24)&255)
+out.push((x>>16)&255)
+out.push((x>>8)&255)
+out.push(x&255)
+}
+}else{
+for k in 0..self.alg.size()/8{
+let x=last.h[k]
+for j in 0..8{
+out.push((x>>(56-8*j))&255)
+}
+}
+}
+Bytes.of(out)
+}
+fn blocks(mut self,data:Bytes,from:Int,to:Int){
+self.h=if self.alg==crypto.Hash.Sha256{crypto.sha256_blocks(self.h,data,from,to)}else{crypto.sha512_blocks(self.h,data,from,to)}
+}
+}
+const M32:Int=0xffffffff
+// The SHA-256 state after the 64-byte blocks of `data` from `from` to `to`.
+fn sha256_blocks(state:List[Int],data:Bytes,from:Int,to:Int)->List[Int]{
+let k=crypto.k256()
+var h=state
+var w=[0]*64
+var at=from
+while at<to{
+for i in 0..16{
+let p=at+4*i
+w[i]=(data[p]<<24)|(data[p+1]<<16)|(data[p+2]<<8)|data[p+3]
+}
+for i in 16..64{
+let x=w[i-15]
+let y=w[i-2]
+let s0=(((x>>7)|(x<<25))^((x>>18)|(x<<14))^(x>>3))&crypto.M32
+let s1=(((y>>17)|(y<<15))^((y>>19)|(y<<13))^(y>>10))&crypto.M32
+w[i]=(w[i-16]+s0+w[i-7]+s1)&crypto.M32
+}
+var a=h[0]
+var b=h[1]
+var c=h[2]
+var d=h[3]
+var e=h[4]
+var f=h[5]
+var g=h[6]
+var hh=h[7]
+for i in 0..64{
+let s1=(((e>>6)|(e<<26))^((e>>11)|(e<<21))^((e>>25)|(e<<7)))&crypto.M32
+let ch=(e&f)^((e^crypto.M32)&g)
+let t1=hh+s1+ch+k[i]+w[i]
+let s0=(((a>>2)|(a<<30))^((a>>13)|(a<<19))^((a>>22)|(a<<10)))&crypto.M32
+let maj=(a&b)^(a&c)^(b&c)
+hh=g
+g=f
+f=e
+e=(d+t1)&crypto.M32
+d=c
+c=b
+b=a
+a=(t1+s0+maj)&crypto.M32
+}
+h[0]=(h[0]+a)&crypto.M32
+h[1]=(h[1]+b)&crypto.M32
+h[2]=(h[2]+c)&crypto.M32
+h[3]=(h[3]+d)&crypto.M32
+h[4]=(h[4]+e)&crypto.M32
+h[5]=(h[5]+f)&crypto.M32
+h[6]=(h[6]+g)&crypto.M32
+h[7]=(h[7]+hh)&crypto.M32
+at+=64
+}
+h
+}
+// `x` rotated right by `n` (1 to 63) as a 64-bit word.
+fn rotr64(x:Int,n:Int)->Int{
+((x>>n)&~(-1<<(64-n)))|(x<<(64-n))
+}
+// The SHA-512 state after the 128-byte blocks of `data` from `from` to `to`; words are 64-bit,
+// held in `Int`s with the same bits.
+fn sha512_blocks(state:List[Int],data:Bytes,from:Int,to:Int)->List[Int]{
+let k=crypto.k512()
+var h=state
+var w=[0]*80
+var at=from
+while at<to{
+for i in 0..16{
+w[i]=crypto.be64(data,at+8*i)
+}
+for i in 16..80{
+let x=w[i-15]
+let y=w[i-2]
+let s0=crypto.rotr64(x,1)^crypto.rotr64(x,8)^((x>>7)&0x1ffffffffffffff)
+let s1=crypto.rotr64(y,19)^crypto.rotr64(y,61)^((y>>6)&0x3ffffffffffffff)
+w[i]=w[i-16].wrap_add(s0).wrap_add(w[i-7]).wrap_add(s1)
+}
+var a=h[0]
+var b=h[1]
+var c=h[2]
+var d=h[3]
+var e=h[4]
+var f=h[5]
+var g=h[6]
+var hh=h[7]
+for i in 0..80{
+let s1=crypto.rotr64(e,14)^crypto.rotr64(e,18)^crypto.rotr64(e,41)
+let ch=(e&f)^(~e&g)
+let t1=hh.wrap_add(s1).wrap_add(ch).wrap_add(k[i]).wrap_add(w[i])
+let s0=crypto.rotr64(a,28)^crypto.rotr64(a,34)^crypto.rotr64(a,39)
+let maj=(a&b)^(a&c)^(b&c)
+hh=g
+g=f
+f=e
+e=d.wrap_add(t1)
+d=c
+c=b
+b=a
+a=t1.wrap_add(s0.wrap_add(maj))
+}
+h[0]=h[0].wrap_add(a)
+h[1]=h[1].wrap_add(b)
+h[2]=h[2].wrap_add(c)
+h[3]=h[3].wrap_add(d)
+h[4]=h[4].wrap_add(e)
+h[5]=h[5].wrap_add(f)
+h[6]=h[6].wrap_add(g)
+h[7]=h[7].wrap_add(hh)
+at+=128
+}
+h
+}
+fn k256()->List[Int]{
+[1116352408,1899447441,3049323471,3921009573,961987163,1508970993,2453635748,2870763221,3624381080,310598401,607225278,1426881987,1925078388,2162078206,2614888103,3248222580,3835390401,4022224774,264347078,604807628,770255983,1249150122,1555081692,1996064986,2554220882,2821834349,2952996808,3210313671,3336571891,3584528711,113926993,338241895,666307205,773529912,1294757372,1396182291,1695183700,1986661051,2177026350,2456956037,2730485921,2820302411,3259730800,3345764771,3516065817,3600352804,4094571909,275423344,430227734,506948616,659060556,883997877,958139571,1322822218,1537002063,1747873779,1955562222,2024104815,2227730452,2361852424,2428436474,2756734187,3204031479,3329325298]
+}
+fn k512()->List[Int]{
+[4794697086780616226,8158064640168781261,-5349999486874862801,-1606136188198331460,4131703408338449720,6480981068601479193,-7908458776815382629,-6116909921290321640,-2880145864133508542,1334009975649890238,2608012711638119052,6128411473006802146,8268148722764581231,-9160688886553864527,-7215885187991268811,-4495734319001033068,-1973867731355612462,-1171420211273849373,1135362057144423861,2597628984639134821,3308224258029322869,5365058923640841347,6679025012923562964,8573033837759648693,-7476448914759557205,-6327057829258317296,-5763719355590565569,-4658551843659510044,-4116276920077217854,-3051310485924567259,489312712824947311,1452737877330783856,2861767655752347644,3322285676063803686,5560940570517711597,5996557281743188959,7280758554555802590,8532644243296465576,-9096487096722542874,-7894198246740708037,-6719396339535248540,-6333637450476146687,-4446306890439682159,-4076793802049405392,-3345356375505022440,-2983346525034927856,-860691631967231958,1182934255886127544,1847814050463011016,2177327727835720531,2830643537854262169,3796741975233480872,4115178125766777443,5681478168544905931,6601373596472566643,7507060721942968483,8399075790359081724,8693463985226723168,-8878714635349349518,-8302665154208450068,-8016688836872298968,-6606660893046293015,-4685533653050689259,-4147400797238176981,-3880063495543823972,-3348786107499101689,-1523767162380948706,-757361751448694408,500013540394364858,748580250866718886,1242879168328830382,1977374033974150939,2944078676154940804,3659926193048069267,4368137639120453308,4836135668995329356,5532061633213252278,6448918945643986474,6902733635092675308,7801388544844847127]
+}
+/// HMAC of `data` with `key` (RFC 2104).
+pub fn hmac(alg:crypto.Hash,key:Bytes,data:Bytes)->Bytes{
+let bs=alg.block()
+var k=if key.len()>bs{crypto.digest(alg,key).to_list()}else{key.to_list()}
+while k.len()<bs{
+k.push(0)
+}
+var inner=crypto.hasher(alg)
+inner.update(Bytes.of(k.map(_^54)))
+inner.update(data)
+var outer=crypto.hasher(alg)
+outer.update(Bytes.of(k.map(_^92)))
+outer.update(inner.digest())
+outer.digest()
+}
+/// HKDF-Extract (RFC 5869): a pseudorandom key from `ikm` and `salt`.
+pub fn hkdf_extract(alg:crypto.Hash,salt:Bytes,ikm:Bytes)->Bytes{
+crypto.hmac(alg,salt,ikm)
+}
+/// HKDF-Expand (RFC 5869): `len` bytes (at most 255 digests) from `prk` and `info`.
+pub fn hkdf_expand(alg:crypto.Hash,prk:Bytes,info:Bytes,len:Int)->Bytes{
+var parts:List[Bytes]=[]
+var t=Bytes.of([])
+var have=0
+var i=1
+while have<len{
+t=crypto.hmac(alg,prk,Bytes.join_all([t,info,Bytes.of([i])]))
+parts.push(t)
+have+=t.len()
+i+=1
+}
+Bytes.join_all(parts)[0..len]
+}
+/// Whether `a` and `b` are the same bytes, in a time that depends only on their lengths.
+pub fn equal(a:Bytes,b:Bytes)->Bool{
+if a.len()!=b.len(){
+return false
+}
+var d=0
+for i in 0..a.len(){
+d=d|(a[i]^b[i])
+}
+d==0
+}
+// ------------------------------------------------------------------ X25519 (RFC 7748)
+// Field elements modulo 2^255-19 as 16 limbs of 16 bits (as TweetNaCl), signed between carries.
+/// The X25519 function: the shared point of the 32-byte `scalar` and the 32-byte `point`.
+pub fn x25519(scalar:Bytes,point:Bytes)->Bytes{
+var z=scalar.to_list()
+z[31]=(z[31]&127)|64
+z[0]=z[0]&248
+let x=crypto.fe_unpack(point)
+var a=[1]+[0]*15
+var b=x
+var c=[0]*16
+var d=[1]+[0]*15
+let k121665=[0xdb41,1]+[0]*14
+for t in 0..255{
+let i=254-t
+let r=(z[i>>3]>>(i&7))&1
+crypto.fe_swap(mut a,mut b,r)
+crypto.fe_swap(mut c,mut d,r)
+var e=crypto.fe_add(a,c)
+a=crypto.fe_sub(a,c)
+c=crypto.fe_add(b,d)
+b=crypto.fe_sub(b,d)
+d=crypto.fe_mul(e,e)
+let f=crypto.fe_mul(a,a)
+a=crypto.fe_mul(c,a)
+c=crypto.fe_mul(b,e)
+e=crypto.fe_add(a,c)
+a=crypto.fe_sub(a,c)
+b=crypto.fe_mul(a,a)
+c=crypto.fe_sub(d,f)
+a=crypto.fe_mul(c,k121665)
+a=crypto.fe_add(a,d)
+c=crypto.fe_mul(c,a)
+a=crypto.fe_mul(d,f)
+d=crypto.fe_mul(b,x)
+b=crypto.fe_mul(e,e)
+crypto.fe_swap(mut a,mut b,r)
+crypto.fe_swap(mut c,mut d,r)
+}
+crypto.fe_pack(crypto.fe_mul(a,crypto.fe_invert(c)))
+}
+/// The public key of the 32-byte private key `scalar`: its X25519 with the base point 9.
+pub fn x25519_base(scalar:Bytes)->Bytes{
+crypto.x25519(scalar,Bytes.of([9]+[0]*31))
+}
+fn fe_add(a:List[Int],b:List[Int])->List[Int]{
+var o=[0]*16
+for i in 0..16{
+o[i]=a[i]+b[i]
+}
+o
+}
+fn fe_sub(a:List[Int],b:List[Int])->List[Int]{
+var o=[0]*16
+for i in 0..16{
+o[i]=a[i]-b[i]
+}
+o
+}
+fn fe_mul(a:List[Int],b:List[Int])->List[Int]{
+var t=[0]*31
+for i in 0..16{
+let ai=a[i]
+for j in 0..16{
+t[i+j]+=ai*b[j]
+}
+}
+for i in 0..15{
+t[i]+=38*t[i+16]
+}
+var o=t[0..16]
+crypto.fe_carry(mut o)
+crypto.fe_carry(mut o)
+o
+}
+fn fe_carry(mut o:List[Int]){
+for i in 0..16{
+o[i]+=65536
+let c=o[i]>>16
+if i<15{
+o[i+1]+=c-1
+}else{
+o[0]+=c-1+37*(c-1)
+}
+o[i]-=c<<16
+}
+}
+// Swaps `p` and `q` when `bit` is 1, without a branch.
+fn fe_swap(mut p:List[Int],mut q:List[Int],bit:Int){
+let mask=~(bit-1)
+for i in 0..16{
+let t=mask&(p[i]^q[i])
+p[i]=p[i]^t
+q[i]=q[i]^t
+}
+}
+fn fe_invert(x:List[Int])->List[Int]{
+var c=x
+for t in 0..254{
+let a=253-t
+c=crypto.fe_mul(c,c)
+if a!=2 and a!=4{
+c=crypto.fe_mul(c,x)
+}
+}
+c
+}
+fn fe_unpack(n:Bytes)->List[Int]{
+var o=[0]*16
+for i in 0..16{
+o[i]=n[2*i]+(n[2*i+1]<<8)
+}
+o[15]=o[15]&0x7fff
+o
+}
+fn fe_pack(n:List[Int])->Bytes{
+var t=n
+crypto.fe_carry(mut t)
+crypto.fe_carry(mut t)
+crypto.fe_carry(mut t)
+for _j in 0..2{
+var m=[0]*16
+m[0]=t[0]-0xffed
+for i in 1..15{
+m[i]=t[i]-0xffff-((m[i-1]>>16)&1)
+m[i-1]=m[i-1]&0xffff
+}
+m[15]=t[15]-0x7fff-((m[14]>>16)&1)
+let b=(m[15]>>16)&1
+m[14]=m[14]&0xffff
+crypto.fe_swap(mut t,mut m,1-b)
+}
+var o=[0]*32
+for i in 0..16{
+o[2*i]=t[i]&255
+o[2*i+1]=(t[i]>>8)&255
+}
+Bytes.of(o)
+}
+// ------------------------------------------------------------------ AEAD
+/// An authenticated cipher of TLS 1.3.
+@derive(Eq,Show)
+pub enum Cipher{
+ChaCha20Poly1305
+Aes128Gcm
+Aes256Gcm
+}
+impl crypto.Cipher{
+/// The length of a key in bytes.
+pub fn key_size(self)->Int{
+match self{
+ChaCha20Poly1305=>32
+Aes128Gcm=>16
+Aes256Gcm=>32
+}
+}
+}
+/// A key of an authenticated cipher, ready to seal and open with nonces of 12 bytes and tags of 16.
+pub struct Aead{
+alg:crypto.Cipher
+key:Bytes
+// AES: the round keys, the tables (4 x 256 words, then the S-box) and the GHASH table.
+rk:List[Int]
+te:List[Int]
+gh:List[Int]
+}
+/// The cipher `alg` with `key` (of `alg.key_size()` bytes).
+pub fn aead(alg:crypto.Cipher,key:Bytes)->crypto.Aead{
+if alg==crypto.Cipher.ChaCha20Poly1305{
+return crypto.Aead{alg:alg,key:key,rk:[],te:[],gh:[]}
+}
+let te=crypto.aes_tables()
+let rk=crypto.aes_expand(key,te)
+let zero=crypto.aes_block(rk,te,0,0,0,0)
+crypto.Aead{alg:alg,key:key,rk:rk,te:te,gh:crypto.ghash_table(zero)}
+}
+impl crypto.Aead{
+/// `plain` encrypted, then the 16-byte tag over it and `aad`.
+pub fn seal(self,nonce:Bytes,aad:Bytes,plain:Bytes)->Bytes{
+if self.alg==crypto.Cipher.ChaCha20Poly1305{
+let otk=crypto.chacha20(self.key,nonce,0,Bytes.of([0]*32))
+let ct=crypto.chacha20(self.key,nonce,1,plain)
+return ct.plus(crypto.poly1305(otk,crypto.mac_data(aad,ct)))
+}
+let ct=crypto.gcm_ctr(self,nonce,plain)
+ct.plus(crypto.gcm_tag(self,nonce,aad,ct))
+}
+/// The plaintext of `sealed` (ciphertext and tag), or `none` when the tag does not match.
+pub fn open(self,nonce:Bytes,aad:Bytes,sealed:Bytes)->Opt[Bytes]{
+let n=sealed.len()
+if n<16{
+return none
+}
+let ct=sealed[0..n-16]
+let tag=sealed[n-16..n]
+if self.alg==crypto.Cipher.ChaCha20Poly1305{
+let otk=crypto.chacha20(self.key,nonce,0,Bytes.of([0]*32))
+if not crypto.equal(crypto.poly1305(otk,crypto.mac_data(aad,ct)),tag){
+return none
+}
+return some(crypto.chacha20(self.key,nonce,1,ct))
+}
+if not crypto.equal(crypto.gcm_tag(self,nonce,aad,ct),tag){
+return none
+}
+some(crypto.gcm_ctr(self,nonce,ct))
+}
+}
+// The words of `b` read little-endian.
+fn le_words(b:Bytes)->List[Int]{
+var out:List[Int]=List.with_capacity(b.len()/4)
+var i=0
+while i+4<=b.len(){
+out.push(crypto.le32(b,i))
+i+=4
+}
+out
+}
+/// ChaCha20 (RFC 8439): `data` XORed with the key stream of the 32-byte `key` and 12-byte
+/// `nonce`, starting at block `counter`.
+pub fn chacha20(key:Bytes,nonce:Bytes,counter:Int,data:Bytes)->Bytes{
+let k=crypto.le_words(key)
+let nw=crypto.le_words(nonce)
+let n=data.len()
+var out:List[Int]=List.with_capacity(n)
+var ks=[0]*16
+var base=0
+var block=counter
+while base<n{
+crypto.chacha_block(k,block&crypto.M32,nw,mut ks)
+let end=(n-base).min(64)
+for i in 0..end{
+out.push(data[base+i]^((ks[i>>2]>>(8*(i&3)))&255))
+}
+base+=64
+block+=1
+}
+Bytes.of(out)
+}
+fn chacha_block(k:List[Int],counter:Int,n:List[Int],mut out:List[Int]){
+var x0=0x61707865
+var x1=0x3320646e
+var x2=0x79622d32
+var x3=0x6b206574
+var x4=k[0]
+var x5=k[1]
+var x6=k[2]
+var x7=k[3]
+var x8=k[4]
+var x9=k[5]
+var x10=k[6]
+var x11=k[7]
+var x12=counter
+var x13=n[0]
+var x14=n[1]
+var x15=n[2]
+for _r in 0..10{
+x0=(x0+x4)&0xffffffff
+x12=x12^x0
+x12=((x12<<16)|(x12>>16))&0xffffffff
+x8=(x8+x12)&0xffffffff
+x4=x4^x8
+x4=((x4<<12)|(x4>>20))&0xffffffff
+x0=(x0+x4)&0xffffffff
+x12=x12^x0
+x12=((x12<<8)|(x12>>24))&0xffffffff
+x8=(x8+x12)&0xffffffff
+x4=x4^x8
+x4=((x4<<7)|(x4>>25))&0xffffffff
+x1=(x1+x5)&0xffffffff
+x13=x13^x1
+x13=((x13<<16)|(x13>>16))&0xffffffff
+x9=(x9+x13)&0xffffffff
+x5=x5^x9
+x5=((x5<<12)|(x5>>20))&0xffffffff
+x1=(x1+x5)&0xffffffff
+x13=x13^x1
+x13=((x13<<8)|(x13>>24))&0xffffffff
+x9=(x9+x13)&0xffffffff
+x5=x5^x9
+x5=((x5<<7)|(x5>>25))&0xffffffff
+x2=(x2+x6)&0xffffffff
+x14=x14^x2
+x14=((x14<<16)|(x14>>16))&0xffffffff
+x10=(x10+x14)&0xffffffff
+x6=x6^x10
+x6=((x6<<12)|(x6>>20))&0xffffffff
+x2=(x2+x6)&0xffffffff
+x14=x14^x2
+x14=((x14<<8)|(x14>>24))&0xffffffff
+x10=(x10+x14)&0xffffffff
+x6=x6^x10
+x6=((x6<<7)|(x6>>25))&0xffffffff
+x3=(x3+x7)&0xffffffff
+x15=x15^x3
+x15=((x15<<16)|(x15>>16))&0xffffffff
+x11=(x11+x15)&0xffffffff
+x7=x7^x11
+x7=((x7<<12)|(x7>>20))&0xffffffff
+x3=(x3+x7)&0xffffffff
+x15=x15^x3
+x15=((x15<<8)|(x15>>24))&0xffffffff
+x11=(x11+x15)&0xffffffff
+x7=x7^x11
+x7=((x7<<7)|(x7>>25))&0xffffffff
+x0=(x0+x5)&0xffffffff
+x15=x15^x0
+x15=((x15<<16)|(x15>>16))&0xffffffff
+x10=(x10+x15)&0xffffffff
+x5=x5^x10
+x5=((x5<<12)|(x5>>20))&0xffffffff
+x0=(x0+x5)&0xffffffff
+x15=x15^x0
+x15=((x15<<8)|(x15>>24))&0xffffffff
+x10=(x10+x15)&0xffffffff
+x5=x5^x10
+x5=((x5<<7)|(x5>>25))&0xffffffff
+x1=(x1+x6)&0xffffffff
+x12=x12^x1
+x12=((x12<<16)|(x12>>16))&0xffffffff
+x11=(x11+x12)&0xffffffff
+x6=x6^x11
+x6=((x6<<12)|(x6>>20))&0xffffffff
+x1=(x1+x6)&0xffffffff
+x12=x12^x1
+x12=((x12<<8)|(x12>>24))&0xffffffff
+x11=(x11+x12)&0xffffffff
+x6=x6^x11
+x6=((x6<<7)|(x6>>25))&0xffffffff
+x2=(x2+x7)&0xffffffff
+x13=x13^x2
+x13=((x13<<16)|(x13>>16))&0xffffffff
+x8=(x8+x13)&0xffffffff
+x7=x7^x8
+x7=((x7<<12)|(x7>>20))&0xffffffff
+x2=(x2+x7)&0xffffffff
+x13=x13^x2
+x13=((x13<<8)|(x13>>24))&0xffffffff
+x8=(x8+x13)&0xffffffff
+x7=x7^x8
+x7=((x7<<7)|(x7>>25))&0xffffffff
+x3=(x3+x4)&0xffffffff
+x14=x14^x3
+x14=((x14<<16)|(x14>>16))&0xffffffff
+x9=(x9+x14)&0xffffffff
+x4=x4^x9
+x4=((x4<<12)|(x4>>20))&0xffffffff
+x3=(x3+x4)&0xffffffff
+x14=x14^x3
+x14=((x14<<8)|(x14>>24))&0xffffffff
+x9=(x9+x14)&0xffffffff
+x4=x4^x9
+x4=((x4<<7)|(x4>>25))&0xffffffff
+}
+out[0]=(x0+0x61707865)&crypto.M32
+out[1]=(x1+0x3320646e)&crypto.M32
+out[2]=(x2+0x79622d32)&crypto.M32
+out[3]=(x3+0x6b206574)&crypto.M32
+out[4]=(x4+k[0])&crypto.M32
+out[5]=(x5+k[1])&crypto.M32
+out[6]=(x6+k[2])&crypto.M32
+out[7]=(x7+k[3])&crypto.M32
+out[8]=(x8+k[4])&crypto.M32
+out[9]=(x9+k[5])&crypto.M32
+out[10]=(x10+k[6])&crypto.M32
+out[11]=(x11+k[7])&crypto.M32
+out[12]=(x12+counter)&crypto.M32
+out[13]=(x13+n[0])&crypto.M32
+out[14]=(x14+n[1])&crypto.M32
+out[15]=(x15+n[2])&crypto.M32
+}
+// The data Poly1305 authenticates for the AEAD: `aad` and `ct`, each padded to 16 bytes, then
+// their lengths.
+fn mac_data(aad:Bytes,ct:Bytes)->Bytes{
+var lens=[0]*16
+for i in 0..8{
+lens[i]=(aad.len()>>(8*i))&255
+lens[8+i]=(ct.len()>>(8*i))&255
+}
+Bytes.join_all([aad,Bytes.of([0]*((16-aad.len()%16)%16)),ct,Bytes.of([0]*((16-ct.len()%16)%16)),Bytes.of(lens)])
+}
+/// Poly1305 (RFC 8439): the 16-byte tag of `msg` under the one-time 32-byte `key`, in 26-bit
+/// limbs.
+pub fn poly1305(key:Bytes,msg:Bytes)->Bytes{
+let m26=0x3ffffff
+let r0=crypto.le32(key,0)&0x3ffffff
+let r1=(crypto.le32(key,3)>>2)&0x3ffff03
+let r2=(crypto.le32(key,6)>>4)&0x3ffc0ff
+let r3=(crypto.le32(key,9)>>6)&0x3f03fff
+let r4=(crypto.le32(key,12)>>8)&0x00fffff
+let s1=r1*5
+let s2=r2*5
+let s3=r3*5
+let s4=r4*5
+var h0=0
+var h1=0
+var h2=0
+var h3=0
+var h4=0
+let n=msg.len()
+var at=0
+while at<n{
+var m=msg
+var p=at
+var hibit=1<<24
+if n-at<16{
+var last=msg[at..n].to_list()
+last.push(1)
+while last.len()<16{
+last.push(0)
+}
+m=Bytes.of(last)
+p=0
+hibit=0
+}
+h0+=crypto.le32(m,p)&m26
+h1+=(crypto.le32(m,p+3)>>2)&m26
+h2+=(crypto.le32(m,p+6)>>4)&m26
+h3+=(crypto.le32(m,p+9)>>6)&m26
+h4+=(crypto.le32(m,p+12)>>8)|hibit
+let d0=h0*r0+h1*s4+h2*s3+h3*s2+h4*s1
+var d1=h0*r1+h1*r0+h2*s4+h3*s3+h4*s2
+var d2=h0*r2+h1*r1+h2*r0+h3*s4+h4*s3
+var d3=h0*r3+h1*r2+h2*r1+h3*r0+h4*s4
+var d4=h0*r4+h1*r3+h2*r2+h3*r1+h4*r0
+h0=d0&m26
+d1+=d0>>26
+h1=d1&m26
+d2+=d1>>26
+h2=d2&m26
+d3+=d2>>26
+h3=d3&m26
+d4+=d3>>26
+h4=d4&m26
+h0+=(d4>>26)*5
+h1+=h0>>26
+h0=h0&m26
+at+=16
+}
+h2+=h1>>26
+h1=h1&m26
+h3+=h2>>26
+h2=h2&m26
+h4+=h3>>26
+h3=h3&m26
+h0+=(h4>>26)*5
+h4=h4&m26
+h1+=h0>>26
+h0=h0&m26
+// h - p, taken when it is not negative.
+var g0=h0+5
+var g1=h1+(g0>>26)
+g0=g0&m26
+var g2=h2+(g1>>26)
+g1=g1&m26
+var g3=h3+(g2>>26)
+g2=g2&m26
+let g4=h4+(g3>>26)-(1<<26)
+g3=g3&m26
+let keep=g4>>63
+let take=~keep
+h0=(h0&keep)|(g0&take)
+h1=(h1&keep)|(g1&take)
+h2=(h2&keep)|(g2&take)
+h3=(h3&keep)|(g3&take)
+h4=(h4&keep)|((g4&m26)&take)
+let words=[(h0|(h1<<26))&crypto.M32,((h1>>6)|(h2<<20))&crypto.M32,((h2>>12)|(h3<<14))&crypto.M32,((h3>>18)|(h4<<8))&crypto.M32]
+var out=[0]*16
+var f=0
+for i in 0..4{
+f=words[i]+crypto.le32(key,16+4*i)+(f>>32)
+for j in 0..4{
+out[4*i+j]=(f>>(8*j))&255
+}
+}
+Bytes.of(out)
+}
+fn le32(b:Bytes,at:Int)->Int{
+b[at]|(b[at+1]<<8)|(b[at+2]<<16)|(b[at+3]<<24)
+}
+fn be32(b:Bytes,at:Int)->Int{
+(b[at]<<24)|(b[at+1]<<16)|(b[at+2]<<8)|b[at+3]
+}
+fn be64(b:Bytes,at:Int)->Int{
+(b[at]<<56)|(b[at+1]<<48)|(b[at+2]<<40)|(b[at+3]<<32)|(b[at+4]<<24)|(b[at+5]<<16)|(b[at+6]<<8)|b[at+7]
+}
+// AES: the four encryption tables, then the S-box (1024 to 1279).
+fn aes_tables()->List[Int]{
+// The S-box from inverses in GF(2^8), walking the powers of the generator 3 and of its inverse.
+var sbox=[0]*256
+var p=1
+var q=1
+loop{
+p=(p^(p<<1)^(if(p&128)!=0{0x1b}else{0}))&255
+q=q^(q<<1)
+q=q^(q<<2)
+q=q^(q<<4)
+q=q&255
+if(q&128)!=0{
+q=q^0x09
+}
+let x=q^((q<<1)|(q>>7))^((q<<2)|(q>>6))^((q<<3)|(q>>5))^((q<<4)|(q>>4))
+sbox[p]=(x^0x63)&255
+if p==1{
+break
+}
+}
+sbox[0]=0x63
+var te=[0]*1280
+for i in 0..256{
+let s=sbox[i]
+let s2=((s<<1)^(if(s&128)!=0{0x11b}else{0}))&255
+let w=(s2<<24)|(s<<16)|(s<<8)|(s2^s)
+te[i]=w
+te[256+i]=((w>>8)|(w<<24))&crypto.M32
+te[512+i]=((w>>16)|(w<<16))&crypto.M32
+te[768+i]=((w>>24)|(w<<8))&crypto.M32
+te[1024+i]=s
+}
+te
+}
+// The round keys of a 16- or 32-byte AES key.
+fn aes_expand(key:Bytes,te:List[Int])->List[Int]{
+let nk=key.len()/4
+let total=4*(nk+7)
+var w:List[Int]=List.with_capacity(total)
+for i in 0..nk{
+w.push(crypto.be32(key,4*i))
+}
+var rcon=1
+for i in nk..total{
+var t=w[i-1]
+if i%nk==0{
+t=((t<<8)|(t>>24))&crypto.M32
+t=crypto.sub_word(t,te)^(rcon<<24)
+rcon=((rcon<<1)^(if(rcon&128)!=0{0x11b}else{0}))&255
+}else if nk>6 and i%nk==4{
+t=crypto.sub_word(t,te)
+}
+w.push(w[i-nk]^t)
+}
+w
+}
+fn sub_word(t:Int,te:List[Int])->Int{
+(te[1024+(t>>24)]<<24)|(te[1024+((t>>16)&255)]<<16)|(te[1024+((t>>8)&255)]<<8)|te[1024+(t&255)]
+}
+// The AES encryption of the block of the big-endian words `a`, `b`, `c`, `d`, as four words.
+fn aes_block(rk:List[Int],te:List[Int],a:Int,b:Int,c:Int,d:Int)->(Int,Int,Int,Int){
+var s0=a^rk[0]
+var s1=b^rk[1]
+var s2=c^rk[2]
+var s3=d^rk[3]
+let rounds=rk.len()/4-1
+for r in 1..rounds{
+let k=4*r
+let t0=te[s0>>24]^te[256+((s1>>16)&255)]^te[512+((s2>>8)&255)]^te[768+(s3&255)]^rk[k]
+let t1=te[s1>>24]^te[256+((s2>>16)&255)]^te[512+((s3>>8)&255)]^te[768+(s0&255)]^rk[k+1]
+let t2=te[s2>>24]^te[256+((s3>>16)&255)]^te[512+((s0>>8)&255)]^te[768+(s1&255)]^rk[k+2]
+let t3=te[s3>>24]^te[256+((s0>>16)&255)]^te[512+((s1>>8)&255)]^te[768+(s2&255)]^rk[k+3]
+s0=t0
+s1=t1
+s2=t2
+s3=t3
+}
+let k=4*rounds
+let o0=((te[1024+(s0>>24)]<<24)|(te[1024+((s1>>16)&255)]<<16)|(te[1024+((s2>>8)&255)]<<8)|te[1024+(s3&255)])^rk[k]
+let o1=((te[1024+(s1>>24)]<<24)|(te[1024+((s2>>16)&255)]<<16)|(te[1024+((s3>>8)&255)]<<8)|te[1024+(s0&255)])^rk[k+1]
+let o2=((te[1024+(s2>>24)]<<24)|(te[1024+((s3>>16)&255)]<<16)|(te[1024+((s0>>8)&255)]<<8)|te[1024+(s1&255)])^rk[k+2]
+let o3=((te[1024+(s3>>24)]<<24)|(te[1024+((s0>>16)&255)]<<16)|(te[1024+((s1>>8)&255)]<<8)|te[1024+(s2&255)])^rk[k+3]
+(o0,o1,o2,o3)
+}
+/// AES (FIPS 197) of one 16-byte block with a 16- or 32-byte key.
+pub fn aes_encrypt(key:Bytes,block:Bytes)->Bytes{
+let te=crypto.aes_tables()
+let rk=crypto.aes_expand(key,te)
+let(a,b,c,d)=crypto.aes_block(rk,te,crypto.be32(block,0),crypto.be32(block,4),crypto.be32(block,8),crypto.be32(block,12))
+var out:List[Int]=List.with_capacity(16)
+for w in[a,b,c,d]{
+out.push(w>>24)
+out.push((w>>16)&255)
+out.push((w>>8)&255)
+out.push(w&255)
+}
+Bytes.of(out)
+}
+// GCM counter mode from the counter block after J0 (the 12-byte nonce, then 2).
+fn gcm_ctr(k:crypto.Aead,nonce:Bytes,data:Bytes)->Bytes{
+let n0=crypto.be32(nonce,0)
+let n1=crypto.be32(nonce,4)
+let n2=crypto.be32(nonce,8)
+let n=data.len()
+var out:List[Int]=List.with_capacity(n)
+var base=0
+var ctr=2
+while base<n{
+let(a,b,c,d)=crypto.aes_block(k.rk,k.te,n0,n1,n2,ctr&crypto.M32)
+let ks=[a,b,c,d]
+let end=(n-base).min(16)
+for i in 0..end{
+out.push(data[base+i]^((ks[i>>2]>>(24-8*(i&3)))&255))
+}
+base+=16
+ctr+=1
+}
+Bytes.of(out)
+}
+// The GCM tag of `aad` and `ct`: GHASH, XORed with the encrypted J0.
+fn gcm_tag(k:crypto.Aead,nonce:Bytes,aad:Bytes,ct:Bytes)->Bytes{
+let(ah,al)=crypto.ghash(k.gh,0,0,aad)
+let(ch,cl)=crypto.ghash(k.gh,ah,al,ct)
+let(h,l)=crypto.gmult(k.gh,ch^(aad.len()*8),cl^(ct.len()*8))
+let(a,b,c,d)=crypto.aes_block(k.rk,k.te,crypto.be32(nonce,0),crypto.be32(nonce,4),crypto.be32(nonce,8),1)
+let th=h^((a<<32)|b)
+let tl=l^((c<<32)|d)
+var out:List[Int]=List.with_capacity(16)
+for j in 0..8{
+out.push((th>>(56-8*j))&255)
+}
+for j in 0..8{
+out.push((tl>>(56-8*j))&255)
+}
+Bytes.of(out)
+}
+// GHASH of `data` (zero-padded to whole blocks) continuing from `x`.
+fn ghash(t:List[Int],h0:Int,l0:Int,data:Bytes)->(Int,Int){
+var xh=h0
+var xl=l0
+let n=data.len()
+var at=0
+while at<n{
+if n-at>=16{
+xh=xh^crypto.be64(data,at)
+xl=xl^crypto.be64(data,at+8)
+}else{
+let b=Bytes.of(data[at..n].to_list()+[0]*(16-(n-at)))
+xh=xh^crypto.be64(b,0)
+xl=xl^crypto.be64(b,8)
+}
+let(h,l)=crypto.gmult(t,xh,xl)
+xh=h
+xl=l
+at+=16
+}
+(xh,xl)
+}
+// The 4-bit multiplication table of the hash key (the encrypted zero block): 16 entries of two
+// 64-bit halves, as OpenSSL's gcm_init_4bit makes it.
+fn ghash_table(zero:(Int,Int,Int,Int))->List[Int]{
+let(a,b,c,d)=zero
+var t=[0]*32
+var vh=(a<<32)|b
+var vl=(c<<32)|d
+for i in[8,4,2,1]{
+t[2*i]=vh
+t[2*i+1]=vl
+let red=(0xe1<<56)&(0-(vl&1))
+vl=(vh<<63)|((vl>>1)&0x7fffffffffffffff)
+vh=((vh>>1)&0x7fffffffffffffff)^red
+}
+for i in[3,5,6,7,9,10,11,12,13,14,15]{
+let hi=if i>8{8}else if i>4{4}else{2}
+t[2*i]=t[2*hi]^t[2*(i-hi)]
+t[2*i+1]=t[2*hi+1]^t[2*(i-hi)+1]
+}
+t
+}
+// `x` times the hash key in GF(2^128) (gcm_gmult_4bit).
+fn gmult(t:List[Int],xh:Int,xl:Int)->(Int,Int){
+let rem=[0,0x1c20<<48,0x3840<<48,0x2460<<48,0x7080<<48,0x6ca0<<48,0x48c0<<48,0x54e0<<48,0xe100<<48,0xfd20<<48,0xd940<<48,0xc560<<48,0x9180<<48,0x8da0<<48,0xa9c0<<48,0xb5e0<<48]
+var nlo=xl&15
+var nhi=(xl>>4)&15
+var zh=t[2*nlo]
+var zl=t[2*nlo+1]
+var cnt=15
+loop{
+var r=zl&15
+zl=(zh<<60)|((zl>>4)&0xfffffffffffffff)
+zh=((zh>>4)&0xfffffffffffffff)^rem[r]
+zh=zh^t[2*nhi]
+zl=zl^t[2*nhi+1]
+cnt-=1
+if cnt<0{
+break
+}
+let byte=if cnt>=8{(xl>>(8*(15-cnt)))&255}else{(xh>>(8*(7-cnt)))&255}
+nlo=byte&15
+nhi=byte>>4
+r=zl&15
+zl=(zh<<60)|((zl>>4)&0xfffffffffffffff)
+zh=((zh>>4)&0xfffffffffffffff)^rem[r]
+zh=zh^t[2*nlo]
+zl=zl^t[2*nlo+1]
+}
+(zh,zl)
+}
+// ------------------------------------------------------------------ Big numbers
+// Natural numbers as little-endian limbs of 30 bits, a fixed number of them per modulus.
+const LMASK:Int=0x3fffffff
+// The bytes of hexadecimal digits.
+fn unhex(h:Str)->Bytes{
+var out:List[Int]=List.with_capacity(h.byte_len()/2)
+var i=0
+while i+1<h.byte_len(){
+out.push(crypto.hex_digit(h.byte_at(i))*16+crypto.hex_digit(h.byte_at(i+1)))
+i+=2
+}
+Bytes.of(out)
+}
+fn hex_digit(c:Int)->Int{
+if c<=57{c-48}else if c<=70{c-55}else{c-87}
+}
+// The big-endian number `b` in `l` limbs (bits beyond them are dropped).
+fn nat(b:Bytes,l:Int)->List[Int]{
+var out=[0]*l
+var acc=0
+var bits=0
+var k=0
+var i=b.len()
+while i>0{
+i-=1
+acc=acc|(b[i]<<bits)
+bits+=8
+if bits>=30{
+if k<l{
+out[k]=acc&crypto.LMASK
+}
+k+=1
+acc=acc>>30
+bits-=30
+}
+}
+if k<l{
+out[k]=acc
+}
+out
+}
+// `a` as `size` big-endian bytes.
+fn nat_bytes(a:List[Int],size:Int)->Bytes{
+var out=[0]*size
+var acc=0
+var bits=0
+var i=size
+for x in a{
+acc=acc|(x<<bits)
+bits+=30
+while bits>=8 and i>0{
+i-=1
+out[i]=acc&255
+acc=acc>>8
+bits-=8
+}
+}
+while i>0{
+i-=1
+out[i]=acc&255
+acc=acc>>8
+}
+Bytes.of(out)
+}
+// Whether `a` is zero, in constant time.
+fn nat_zero(a:List[Int])->Bool{
+var d=0
+for x in a{
+d=d|x
+}
+d==0
+}
+// Whether `a < b`, for public values.
+fn nat_less(a:List[Int],b:List[Int])->Bool{
+var i=a.len()
+while i>0{
+i-=1
+if a[i]!=b[i]{
+return a[i]<b[i]
+}
+}
+false
+}
+// The numbers of bits of `a`.
+fn nat_bits(a:List[Int])->Int{
+var i=a.len()
+while i>0{
+i-=1
+if a[i]!=0{
+var x=a[i]
+var n=0
+while x>0{
+x=x>>1
+n+=1
+}
+return 30*i+n
+}
+}
+0
+}
+// `t` (with `high` above its first `l` limbs) minus `n` when that is not negative, else `t`, in
+// constant time; `t < 2n`.
+fn reduce(t:List[Int],high:Int,n:List[Int],l:Int)->List[Int]{
+var d=[0]*l
+var c=0
+for j in 0..l{
+let x=t[j]-n[j]+c
+d[j]=x&crypto.LMASK
+c=x>>30
+}
+let keep=(high+c)>>63
+var out=[0]*l
+for j in 0..l{
+out[j]=(t[j]&keep)|(d[j]&~keep)
+}
+out
+}
+/// Arithmetic modulo an odd number, in Montgomery form (R = 2^(30 limbs)).
+struct Mont{
+n:List[Int]
+l:Int
+ninv:Int
+rr:List[Int]
+one:List[Int]
+}
+// The Montgomery arithmetic of the odd big-endian `modulus`.
+fn mont(modulus:Bytes)->crypto.Mont{
+let l=(modulus.len()*8+29)/30
+let n=crypto.nat(modulus,l)
+// -1/n modulo 2^30 by Newton's iteration.
+var y=1
+for _i in 0..5{
+y=(y*(2-((n[0]*y)&crypto.LMASK)))&crypto.LMASK
+}
+var x=[1]+[0]*(l-1)
+var one=x
+for i in 0..60*l{
+var c=0
+for j in 0..l{
+let v=2*x[j]+c
+x[j]=v&crypto.LMASK
+c=v>>30
+}
+x=crypto.reduce(x,c,n,l)
+if i==30*l-1{
+one=x
+}
+}
+crypto.Mont{n:n,l:l,ninv:(0-y)&crypto.LMASK,rr:x,one:one}
+}
+impl crypto.Mont{
+// a * b / R modulo n, for a, b < n (CIOS), in constant time.
+fn mul(self,a:List[Int],b:List[Int])->List[Int]{
+let l=self.l
+let n=self.n
+var t=[0]*(l+2)
+for i in 0..l{
+let ai=a[i]
+var c=0
+for j in 0..l{
+let x=t[j]+ai*b[j]+c
+t[j]=x&crypto.LMASK
+c=x>>30
+}
+let y=t[l]+c
+t[l]=y&crypto.LMASK
+t[l+1]=y>>30
+let u=(t[0]*self.ninv)&crypto.LMASK
+var c2=(t[0]+u*n[0])>>30
+for j in 1..l{
+let x=t[j]+u*n[j]+c2
+t[j-1]=x&crypto.LMASK
+c2=x>>30
+}
+let z=t[l]+c2
+t[l-1]=z&crypto.LMASK
+t[l]=t[l+1]+(z>>30)
+}
+crypto.reduce(t,t[l],n,l)
+}
+fn add(self,a:List[Int],b:List[Int])->List[Int]{
+let l=self.l
+var s=[0]*l
+var c=0
+for j in 0..l{
+let x=a[j]+b[j]+c
+s[j]=x&crypto.LMASK
+c=x>>30
+}
+crypto.reduce(s,c,self.n,l)
+}
+fn sub(self,a:List[Int],b:List[Int])->List[Int]{
+let l=self.l
+var d=[0]*l
+var c=0
+for j in 0..l{
+let x=a[j]-b[j]+c
+d[j]=x&crypto.LMASK
+c=x>>30
+}
+// Add n back when the difference is negative.
+let back=c>>63
+var out=[0]*l
+var k=0
+for j in 0..l{
+let x=d[j]+(self.n[j]&back)+k
+out[j]=x&crypto.LMASK
+k=x>>30
+}
+out
+}
+// `a` (below n) in Montgomery form, and back.
+fn to(self,a:List[Int])->List[Int]{
+self.mul(a,self.rr)
+}
+fn from(self,a:List[Int])->List[Int]{
+self.mul(a,[1]+[0]*(self.l-1))
+}
+// `a` (in Montgomery form) to the power of the public big-endian `e`.
+fn pow(self,a:List[Int],e:Bytes)->List[Int]{
+var r=self.one
+for i in 0..e.len(){
+for k in 0..8{
+r=self.mul(r,r)
+if((e[i]>>(7-k))&1)==1{
+r=self.mul(r,a)
+}
+}
+}
+r
+}
+// The inverse of `a` (in Montgomery form) for a prime modulus: `a^(n-2)`.
+fn invert(self,a:List[Int])->List[Int]{
+var e=self.n
+e[0]-=2
+self.pow(a,crypto.nat_bytes(e,(30*self.l+7)/8))
+}
+// `a` (any number of `l` limbs below 2^bits(n)) modulo n, assuming it is below 2n.
+fn fold(self,a:List[Int])->List[Int]{
+crypto.reduce(a,0,self.n,self.l)
+}
+}
+// ------------------------------------------------------------------ Elliptic curves
+/// A NIST curve of ECDSA.
+@derive(Eq,Show)
+pub enum Curve{
+P256
+P384
+}
+// A curve y^2 = x^3 - 3x + b with its field, its group order and its base point.
+struct Group{
+p:crypto.Mont
+q:crypto.Mont
+b:List[Int]
+gx:List[Int]
+gy:List[Int]
+size:Int
+}
+fn group(c:crypto.Curve)->crypto.Group{
+let(p,q,b,gx,gy)=match c{
+P256=>("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff","ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551","5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b","6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296","4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5")
+P384=>("fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff","ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973","b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef","aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7","3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f")
+}
+let fp=crypto.mont(crypto.unhex(p))
+let l=fp.l
+crypto.Group{p:fp,q:crypto.mont(crypto.unhex(q)),b:fp.to(crypto.nat(crypto.unhex(b),l)),gx:fp.to(crypto.nat(crypto.unhex(gx),l)),gy:fp.to(crypto.nat(crypto.unhex(gy),l)),size:p.byte_len()/2}
+}
+// A point in projective coordinates (X:Y:Z), Montgomery form; the neutral point is (0:1:0).
+struct Point{
+x:List[Int]
+y:List[Int]
+z:List[Int]
+}
+impl crypto.Group{
+// P + Q by the complete formulas for a = -3 (Renes, Costello and Batina 2015, algorithm 4),
+// which also double and need no branch.
+fn add(self,a:crypto.Point,c:crypto.Point)->crypto.Point{
+let f=self.p
+let xx=f.mul(a.x,c.x)
+let yy=f.mul(a.y,c.y)
+let zz=f.mul(a.z,c.z)
+let xy=f.sub(f.mul(f.add(a.x,a.y),f.add(c.x,c.y)),f.add(xx,yy))
+let yz=f.sub(f.mul(f.add(a.y,a.z),f.add(c.y,c.z)),f.add(yy,zz))
+let xz=f.sub(f.mul(f.add(a.x,a.z),f.add(c.x,c.z)),f.add(xx,zz))
+let bzz=f.sub(xz,f.mul(self.b,zz))
+let bzz3=f.add(f.add(bzz,bzz),bzz)
+let yy_m=f.sub(yy,bzz3)
+let yy_p=f.add(yy,bzz3)
+let zz3=f.add(f.add(zz,zz),zz)
+let bxz=f.sub(f.mul(self.b,xz),f.add(zz3,xx))
+let bxz3=f.add(f.add(bxz,bxz),bxz)
+let xx3=f.sub(f.add(f.add(xx,xx),xx),zz3)
+crypto.Point{x:f.sub(f.mul(yy_p,xy),f.mul(yz,bxz3)),y:f.add(f.mul(yy_p,yy_m),f.mul(xx3,bxz3)),z:f.add(f.mul(yy_m,yz),f.mul(xy,xx3))}
+}
+fn zero(self)->crypto.Point{
+let z=[0]*self.p.l
+crypto.Point{x:z,y:self.p.one,z:z}
+}
+fn base(self)->crypto.Point{
+crypto.Point{x:self.gx,y:self.gy,z:self.p.one}
+}
+// The affine x and y of `a` (not the neutral point), out of Montgomery form.
+fn affine(self,a:crypto.Point)->(List[Int],List[Int]){
+let f=self.p
+let zi=f.invert(a.z)
+(f.from(f.mul(a.x,zi)),f.from(f.mul(a.y,zi)))
+}
+// k times `a` for a secret `k` (limbs below the order): a ladder of fixed length.
+fn times(self,k:List[Int],a:crypto.Point)->crypto.Point{
+var r0=self.zero()
+var r1=a
+var i=30*k.len()
+while i>0{
+i-=1
+let bit=(k[i/30]>>(i%30))&1
+crypto.point_swap(mut r0,mut r1,bit)
+r1=self.add(r0,r1)
+r0=self.add(r0,r0)
+crypto.point_swap(mut r0,mut r1,bit)
+}
+r0
+}
+// The point of the uncompressed encoding `04 x y`, when it is on the curve.
+fn point(self,enc:Bytes)->Opt[crypto.Point]{
+let s=self.size
+if enc.len()!=2*s+1 or enc[0]!=4{
+return none
+}
+let f=self.p
+let l=f.l
+let x=crypto.nat(enc[1..s+1],l)
+let y=crypto.nat(enc[s+1..2*s+1],l)
+if not crypto.nat_less(x,f.n)or not crypto.nat_less(y,f.n){
+return none
+}
+let xm=f.to(x)
+let ym=f.to(y)
+// y^2 = x^3 - 3x + b
+let rhs=f.add(f.sub(f.mul(f.mul(xm,xm),xm),f.add(f.add(xm,xm),xm)),self.b)
+if f.from(f.mul(ym,ym))!=f.from(rhs){
+return none
+}
+some(crypto.Point{x:xm,y:ym,z:f.one})
+}
+// A hash as a number below the order: its leftmost bits, then reduced.
+fn scalar(self,h:Bytes)->List[Int]{
+let take=h.len().min(self.size)
+self.q.fold(crypto.nat(h[0..take],self.q.l))
+}
+}
+fn point_swap(mut p:crypto.Point,mut q:crypto.Point,bit:Int){
+crypto.fe_swap_n(mut p.x,mut q.x,bit)
+crypto.fe_swap_n(mut p.y,mut q.y,bit)
+crypto.fe_swap_n(mut p.z,mut q.z,bit)
+}
+fn fe_swap_n(mut p:List[Int],mut q:List[Int],bit:Int){
+let mask=~(bit-1)
+for i in 0..p.len(){
+let t=mask&(p[i]^q[i])
+p[i]=p[i]^t
+q[i]=q[i]^t
+}
+}
+// The two integers of a DER `SEQUENCE { INTEGER, INTEGER }` (an ECDSA signature), unsigned.
+fn der_pair(sig:Bytes)->Opt[(Bytes,Bytes)]{
+if sig.len()<8 or sig[0]!=48{
+return none
+}
+var at=2
+if sig[1]==129{
+at=3
+}else if sig[1]>127{
+return none
+}
+if sig.len()!=at+(if at==3{sig[2]}else{sig[1]}){
+return none
+}
+let(r,next)=crypto.der_int(sig,at)?
+let(s,end)=crypto.der_int(sig,next)?
+if end!=sig.len(){
+return none
+}
+some((r,s))
+}
+fn der_int(b:Bytes,at:Int)->Opt[(Bytes,Int)]{
+if at+2>b.len()or b[at]!=2{
+return none
+}
+let n=b[at+1]
+if n==0 or n>127 or at+2+n>b.len()or(b[at+2]&128)!=0{
+return none
+}
+var from=at+2
+if n>1 and b[from]==0{
+from+=1
+}
+some((b[from..at+2+n],at+2+n))
+}
+/// Whether `sig` (DER, as in TLS and X.509) is an ECDSA signature of the digest `h` by the
+/// public key `public` (the uncompressed point `04 x y`).
+pub fn ecdsa_verify(curve:crypto.Curve,public:Bytes,h:Bytes,sig:Bytes)->Bool{
+let g=crypto.group(curve)
+let q=g.q
+let l=q.l
+let(rb,sb)=match crypto.der_pair(sig){
+some(rs)=>rs
+none=>return false
+}
+if rb.len()>g.size or sb.len()>g.size{
+return false
+}
+let r=crypto.nat(rb,l)
+let s=crypto.nat(sb,l)
+if crypto.nat_zero(r)or crypto.nat_zero(s)or not crypto.nat_less(r,q.n)or not crypto.nat_less(s,q.n){
+return false
+}
+let pt=match g.point(public){
+some(p)=>p
+none=>return false
+}
+let w=q.invert(q.to(s))
+let u1=q.from(q.mul(q.to(g.scalar(h)),w))
+let u2=q.from(q.mul(q.to(r),w))
+// u1 G + u2 Q, the bits of both at once.
+let both=g.add(g.base(),pt)
+var acc=g.zero()
+var i=30*l
+while i>0{
+i-=1
+acc=g.add(acc,acc)
+let b1=(u1[i/30]>>(i%30))&1
+let b2=(u2[i/30]>>(i%30))&1
+if b1==1 and b2==1{
+acc=g.add(acc,both)
+}else if b1==1{
+acc=g.add(acc,g.base())
+}else if b2==1{
+acc=g.add(acc,pt)
+}
+}
+if crypto.nat_zero(g.p.from(acc.z)){
+return false
+}
+let(x,_y)=g.affine(acc)
+// x mod q (x < p < 2q) must be r.
+q.fold(crypto.nat(crypto.nat_bytes(x,g.size),l))==r
+}
+/// The public key (`04 x y`) of the private key `secret` (big-endian, below the order).
+pub fn ecdsa_public(curve:crypto.Curve,secret:Bytes)->Bytes{
+let g=crypto.group(curve)
+let(x,y)=g.affine(g.times(crypto.nat(secret,g.q.l),g.base()))
+Bytes.join_all([Bytes.of([4]),crypto.nat_bytes(x,g.size),crypto.nat_bytes(y,g.size)])
+}
+/// The ECDH shared secret (the x coordinate) of the private key `secret` and the peer's
+/// uncompressed point `public`; `none` when that point is not on the curve.
+pub fn ecdh(curve:crypto.Curve,secret:Bytes,public:Bytes)->Opt[Bytes]{
+let g=crypto.group(curve)
+let pt=g.point(public)?
+let r=g.times(crypto.nat(secret,g.q.l),pt)
+if crypto.nat_zero(g.p.from(r.z)){
+return none
+}
+let(x,_y)=g.affine(r)
+some(crypto.nat_bytes(x,g.size))
+}
+/// The DER ECDSA signature of the digest `h` (made with `alg`) by the private key `secret`, with
+/// the nonce of RFC 6979 (derived from the key and the digest, so no randomness is needed).
+pub fn ecdsa_sign(curve:crypto.Curve,alg:crypto.Hash,secret:Bytes,h:Bytes)->Bytes{
+let g=crypto.group(curve)
+let q=g.q
+let l=q.l
+let size=g.size
+let d=crypto.nat(secret,l)
+let e=g.scalar(h)
+// RFC 6979 3.2 (the order's bits are a whole number of bytes for both curves).
+let x=crypto.nat_bytes(d,size)
+let h1=crypto.nat_bytes(e,size)
+let hl=alg.size()
+var v=Bytes.of([1]*hl)
+var key=Bytes.of([0]*hl)
+key=crypto.hmac(alg,key,Bytes.join_all([v,Bytes.of([0]),x,h1]))
+v=crypto.hmac(alg,key,v)
+key=crypto.hmac(alg,key,Bytes.join_all([v,Bytes.of([1]),x,h1]))
+v=crypto.hmac(alg,key,v)
+loop{
+var t=Bytes.of([])
+while t.len()<size{
+v=crypto.hmac(alg,key,v)
+t=t.plus(v)
+}
+let k=crypto.nat(t[0..size],l)
+if not crypto.nat_zero(k)and crypto.nat_less(k,q.n){
+let(rx,_ry)=g.affine(g.times(k,g.base()))
+let r=q.fold(crypto.nat(crypto.nat_bytes(rx,size),l))
+if not crypto.nat_zero(r){
+// s = (e + r d) / k
+let km=q.to(k)
+let s=q.from(q.mul(q.add(q.to(e),q.mul(q.to(r),q.to(d))),q.invert(km)))
+if not crypto.nat_zero(s){
+return crypto.der_sig(crypto.nat_bytes(r,size),crypto.nat_bytes(s,size))
+}
+}
+}
+key=crypto.hmac(alg,key,v.plus(Bytes.of([0])))
+v=crypto.hmac(alg,key,v)
+}
+}
+// `SEQUENCE { INTEGER r, INTEGER s }` of two unsigned big-endian numbers.
+fn der_sig(r:Bytes,s:Bytes)->Bytes{
+let a=crypto.der_uint(r)
+let b=crypto.der_uint(s)
+let n=a.len()+b.len()
+let head=if n<128{Bytes.of([48,n])}else{Bytes.of([48,129,n])}
+Bytes.join_all([head,a,b])
+}
+fn der_uint(x:Bytes)->Bytes{
+var i=0
+while i<x.len()-1 and x[i]==0{
+i+=1
+}
+let v=x[i..x.len()]
+let body=if(v[0]&128)!=0{Bytes.of([0]).plus(v)}else{v}
+Bytes.of([2,body.len()]).plus(body)
+}
+// ------------------------------------------------------------------ RSA
+/// Whether `sig` is an RSA signature of the digest `h` (made with `alg`) by the public key with
+/// modulus `n` and exponent `e` (big-endian): RSASSA-PSS (salt of any length, MGF1 with `alg`)
+/// when `pss`, else RSASSA-PKCS1-v1_5.
+pub fn rsa_verify(n:Bytes,e:Bytes,alg:crypto.Hash,pss:Bool,h:Bytes,sig:Bytes)->Bool{
+var from=0
+while from<n.len()and n[from]==0{
+from+=1
+}
+let modulus=n[from..n.len()]
+let k=modulus.len()
+if k<64 or k>2048 or sig.len()!=k or(modulus[k-1]&1)==0 or h.len()!=alg.size(){
+return false
+}
+let m=crypto.mont(modulus)
+let s=crypto.nat(sig,m.l)
+if not crypto.nat_less(s,m.n){
+return false
+}
+let em=crypto.nat_bytes(m.from(m.pow(m.to(s),e)),k)
+if not pss{
+let prefix=match alg{
+Sha256=>"3031300d060960864801650304020105000420"
+Sha384=>"3041300d060960864801650304020205000430"
+Sha512=>"3051300d060960864801650304020305000440"
+}
+let t=crypto.unhex(prefix).plus(h)
+if k<t.len()+11{
+return false
+}
+let want=Bytes.join_all([Bytes.of([0,1]),Bytes.of([255]*(k-t.len()-3)),Bytes.of([0]),t])
+return crypto.equal(em,want)
+}
+// EMSA-PSS-VERIFY with emBits = modBits - 1.
+let bits=crypto.nat_bits(m.n)-1
+let len=(bits+7)/8
+let body=em[k-len..k]
+if len<k and em[0]!=0{
+return false
+}
+let hl=alg.size()
+if len<hl+2 or body[len-1]!=188{
+return false
+}
+let masked=body[0..len-hl-1]
+let hh=body[len-hl-1..len-1]
+let top=8*len-bits
+if(masked[0]>>(8-top))!=0 and top>0{
+return false
+}
+let mask=crypto.mgf1(alg,hh,len-hl-1)
+var db=masked.to_list()
+for i in 0..db.len(){
+db[i]=db[i]^mask[i]
+}
+db[0]=db[0]&(255>>top)
+var i=0
+while i<db.len()and db[i]==0{
+i+=1
+}
+if i==db.len()or db[i]!=1{
+return false
+}
+let salt=Bytes.of(db.drop(i+1))
+crypto.equal(crypto.digest(alg,Bytes.join_all([Bytes.of([0]*8),h,salt])),hh)
+}
+// MGF1 (RFC 8017 B.2.1): `len` bytes from `seed`.
+fn mgf1(alg:crypto.Hash,seed:Bytes,len:Int)->Bytes{
+var parts:List[Bytes]=[]
+var have=0
+var c=0
+while have<len{
+let d=crypto.digest(alg,seed.plus(Bytes.of([(c>>24)&255,(c>>16)&255,(c>>8)&255,c&255])))
+parts.push(d)
+have+=d.len()
+c+=1
+}
+Bytes.join_all(parts)[0..len]
+}

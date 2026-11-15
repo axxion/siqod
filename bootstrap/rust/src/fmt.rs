@@ -181,7 +181,7 @@ mod tests {
 
     #[test]
     fn library_and_examples_are_formatted_and_stable() {
-        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../examples");
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples");
         let mut sources: Vec<(String, String)> = crate::stdlib::MODULES.iter().map(|(n, s)| (n.to_string(), s.replace("\r\n", "\n"))).collect();
         for e in std::fs::read_dir(dir).unwrap() {
             let p = e.unwrap().path();

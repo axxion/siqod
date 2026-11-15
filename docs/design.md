@@ -29,7 +29,7 @@ Markers: **[open]** not yet decided, **[measure]** to be validated by benchmarks
 
 Target: 70–85% of C at first release, 90–100% as the optimizer matures. **[measure]**
 
-**Bootstrap.** The compiler is written in Rust, then rewritten in Siqod once the language can carry it.
+**Bootstrap.** The compiler was first written in Rust, then rewritten in Siqod once the language could carry it. The compiler in Siqod (`selfhost/`) is the compiler of record and builds itself; new features go into it alone. The Rust compiler is frozen in `bootstrap/rust/`: no longer developed, it stays only as a from-scratch seed and for a final verification. Day to day the bootstrap starts from a published seed executable of the Siqod compiler, pinned by its SHA-256 in `bootstrap/seeds.sha256`.
 
 ---
 
@@ -548,6 +548,8 @@ Diagnostics do not cascade: when a file has syntax errors, semantic passes are s
 | License | MIT or Apache-2.0 |
 | Default arguments | None; use an `Options` struct |
 | Contracts in release | `requires` on; `ensures` and `invariant` off |
-| First platforms | Windows x64, Linux x64; then macOS ARM64 (translated x86-64 instruction stream, see `compiler/src/a64.rs`) |
+| First platforms | Windows x64, Linux x64; then macOS ARM64 and Linux ARM64 (translated x86-64 instruction stream, see `selfhost/src/a64.sq`) |
 | Backend | Own code generator and linker; no LLVM, no C |
+| Compiler of record | The compiler in Siqod (`selfhost/`); the Rust compiler is frozen in `bootstrap/rust/` as a fallback seed (R.2f) |
+| Seed executables | Published as GitHub releases (`seed-*` tags), not committed; their SHA-256 in `bootstrap/seeds.sha256` (R.2g) |
 | Primary author of Siqod code | Machines; zero ambiguity, token economy and correctness come first |

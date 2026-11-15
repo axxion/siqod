@@ -3208,7 +3208,7 @@ mod tests {
 
     #[test]
     fn examples_lower_and_verify() {
-        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../examples");
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples");
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
             if path.extension().is_none_or(|e| e != "sq") || path.file_stem().unwrap() == "errors" {

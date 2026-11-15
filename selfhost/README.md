@@ -1,20 +1,23 @@
 # The compiler in Siqod
 
-The long-term plan is a compiler written in Siqod. Each part is first checked against the Rust one:
-on every source file of the repository, and on broken copies of them, the two must agree exactly.
+This is the compiler of record: it builds itself, and new features of the language, the library and the tools
+go into it alone. It was written part by part after the Rust compiler of the project's beginnings and checked
+against it on every source file of the repository and on broken copies of them, until the two agreed exactly on
+every command, program and executable; the Rust compiler is now frozen in `bootstrap/rust/` (R.2f in
+`docs/tasks.md`), a seed of last resort. The table says what each part was made to match.
 
 | Part | Status |
 |---|---|
 | `src/lexer.sq` | Done. Prints what `siq lex` prints for the Rust lexer. |
-| `src/tree.sq`, `src/parser.sq` | Done: the same syntax tree as `compiler/src/parser.rs`, printed like `siq parse`, and the same syntax errors with the same recovery (lexer and parser diagnostics, messages and fixes included). |
-| `src/fmt.sq` | Done: same output as `compiler/src/fmt.rs`, including which texts it refuses. |
+| `src/tree.sq`, `src/parser.sq` | Done: the same syntax tree as `bootstrap/rust/src/parser.rs`, printed like `siq parse`, and the same syntax errors with the same recovery (lexer and parser diagnostics, messages and fixes included). |
+| `src/fmt.sq` | Done: same output as `bootstrap/rust/src/fmt.rs`, including which texts it refuses. |
 | `src/resolver.sq`, `src/stdlink.sq` | Done: name resolution, same output as `siq resolve`. |
 | `src/types.sq`, `src/tyctx.sq` | Done: type collection, same output as `siq types`. |
 | `src/typeck.sq`, `src/exhaust.sq`, `src/consteval.sq` | Done: type inference with exhaustiveness and contracts, same output as `siq typeck`. |
 | `src/effects.sq`, `src/ownership.sq` | Done: same findings as `siq effects` and `siq ownership`. |
 | `src/sir.sq`, `src/lower.sq`, `src/rc.sq` | Done: same SIR as `siq sir --lowered --rc`. |
-| `src/coro.sq` | Done: functions that wait as stackless state machines, after reference counting, as `compiler/src/coro.rs` (`sir FILE STD async` prints the analysis as `siq sir --async`; `sir FILE STD rc comptime` the program after it). |
-| `src/opt.sq` | Done: the SIR optimizer (constant folding, trivial block parameters, branch and CFG simplification, dead code, inlining, scalar replacement of structs, tuples and enums, loop-invariant code motion and bounds-check removal in counted loops), the same program as `compiler/src/opt.rs` leaves, between `comptime` and reference counting; `build --no-opt`, `--opt=LIST`, dump commands `opt`/`noopt`/`opt=LIST`. |
+| `src/coro.sq` | Done: functions that wait as stackless state machines, after reference counting, as `bootstrap/rust/src/coro.rs` (`sir FILE STD async` prints the analysis as `siq sir --async`; `sir FILE STD rc comptime` the program after it). |
+| `src/opt.sq` | Done: the SIR optimizer (constant folding, trivial block parameters, branch and CFG simplification, dead code, inlining, scalar replacement of structs, tuples and enums, loop-invariant code motion and bounds-check removal in counted loops), the same program as `bootstrap/rust/src/opt.rs` leaves, between `comptime` and reference counting; `build --no-opt`, `--opt=LIST`, dump commands `opt`/`noopt`/`opt=LIST`. |
 | `src/x64.sq` | Done: the machine-code assembler, tested against the byte sequences of the Rust one. |
 | `src/codegen.sq` | Done for Linux: the same machine code as `siq code`, byte for byte, with and without the runtime (heap values, closures, library operations, foreign calls). |
 | `src/runtime.sq` | Done for Linux: the allocator, entry point and shared helpers, byte for byte as `runtime.rs`. |
@@ -34,11 +37,11 @@ on every source file of the repository, and on broken copies of them, the two mu
 | `src/tools.sq`, `src/toolcli.sq`, `src/explain.sq`, `src/codes.sq`, `src/scaffold.sq` | Done: `fix`, `ctx`, `api`, `query`, `explain`, `new`. |
 | `src/lsp.sq` | Done: `selfhost lsp`, the language server (the editor queries are in `tools.sq`). |
 | `src/manifest.sq`, `src/lockfile.sq`, `src/sha256.sq`, `src/release.sq` | Done: the manifest reader, dependency resolution, `siq.lock` (SHA-256), `lock`, `semver`; dependency capabilities (`E0214`) and import cycles (`E0213`) are reported by `package.sq`. |
-| `src/main.sq`, `src/toolcli.sq`, `src/stdgen.sq`, `src/stdsrc.sq` | Done: the command line of `siq` (R.2a): every command and option of `compiler/src/main.rs`, with the standard library inside the executable. |
+| `src/main.sq`, `src/toolcli.sq`, `src/stdgen.sq`, `src/stdsrc.sq` | Done: the command line of `siq` (R.2a): every command and option of `bootstrap/rust/src/main.rs`, with the standard library inside the executable. |
 
 ## It is `siq`
 
-The package is named `siq` and builds `target/siq` (`target/siq.exe` on Windows): the command `siq` with every command of `compiler/src/main.rs`, printing the same text on the same streams (diagnostics, traps, `wrote` lines and errors on standard error, what a command is for on standard output) with the same exit statuses. `bootstrap/bootstrap.sh` and `bootstrap/bootstrap.ps1` build it from scratch and install it as `bin/siq` (see the README at the top).
+The package is named `siq` and builds `target/siq` (`target/siq.exe` on Windows): the command `siq`, which prints diagnostics, traps, `wrote` lines and errors on standard error and what a command is for on standard output. `bootstrap/bootstrap.sh` and `bootstrap/bootstrap.ps1` build it from scratch and install it as `bin/siq` (see the README at the top).
 
 | Command | Does |
 |---|---|
@@ -51,26 +54,27 @@ The package is named `siq` and builds `target/siq` (`target/siq.exe` on Windows)
 | `siq explain [CODE]`, `siq new NAME`, `siq version`, `siq help` | diagnostic codes, a new package, the version, the usage |
 | `siq lock [--release]`, `siq semver` | `siq.lock` and the public API check |
 | `siq lsp` | the language server on standard input and output |
-| `siq lex\|parse\|resolve\|types\|typeck\|effects\|ownership FILE`, `siq sir FILE [--lowered [--rc]] [--async]`, `siq code FILE [--rt]` | the developer dumps of the Rust compiler, the same text |
+| `siq lex\|parse\|resolve\|types\|typeck\|effects\|ownership FILE`, `siq sir FILE [--lowered [--rc]] [--async] [--opt-again]`, `siq code FILE [--rt]` | the developer dumps (in the Rust compiler's format) |
 
-Without a file, the commands work on the package around the working directory. The standard library is inside the executable (`src/stdsrc.sq`, generated from `compiler/std` by `siq stdsrc compiler/std src/stdsrc.sq`; `compiler/tests/selfhost_cli.rs` fails while it is not current); every command takes `--std DIR` to use a library directory instead. `build` refuses a program with errors as the Rust compiler does (diagnostics sorted by position, status 1, nothing written), prints the warnings of one it builds, and removes a file before writing it (macOS kills a process whose executable was rewritten in place). `comptime` expressions are evaluated as in the Rust compiler; a failing one is `error[E0444]` with its line. Left: a package found from the working directory is named by a path relative to it (`src/main.sq`), where the Rust compiler shows the absolute path (SH.9b2); the Rust compiler adds the system's words to `cannot read` errors.
+Without a file, the commands work on the package around the working directory. The standard library is inside the executable (`src/stdsrc.sq`, generated from `compiler/std` by `siq stdsrc compiler/std src/stdsrc.sq`; `compiler/tests/cli.rs` fails while it is not current); every command takes `--std DIR` to use a library directory instead. `build` refuses a program with errors (diagnostics sorted by position, status 1, nothing written), prints the warnings of one it builds, and removes a file before writing it (macOS kills a process whose executable was rewritten in place). `comptime` expressions are evaluated at compile time; a failing one is `error[E0444]` with its line. A package found from the working directory is named by a path relative to it (`src/main.sq`), where the Rust compiler showed the absolute path (SH.9b2), and `cannot read` errors lack the system's words the Rust compiler added.
 
-`compiler/tests/selfhost_cli.rs` runs both compilers on the same inputs and compares both streams, the status and the files written; `compiler/tests/selfhost.rs` compares every part with the Rust one on every source file of the repository and on broken copies, and the executables of the test programs byte for byte. The older spellings the tests use name the library directory after the file: `siq sir FILE STD [rc] [comptime] [async] [opt|noopt|opt=LIST]`, `siq code FILE STD [rt]`, `siq types FILE STD` (with the `S` lines of the items checked completely in `typeck`), `siq psir PATH STD [rc]` for packages, `siq fmtdump FILE` (the formatted text, or `!`).
+The tests (`compiler/tests`, run by cargo) drive this compiler through its command line: `cli.rs` compares what each command prints, its status and the files it writes with the recordings in `compiler/tests/expect/cli` (written while the two compilers still agreed; `SIQ_BLESS=1` records new ones), `expect.rs` the diagnostics, the other files what programs do on the interpreter and natively, and `bootstrap.rs` stage 2 against stage 3 for every target. The older spellings of the dumps name the library directory after the file: `siq sir FILE STD [rc] [comptime] [async] [opt|noopt|opt=LIST]`, `siq code FILE STD [rt]`, `siq types FILE STD` (with the `S` lines of the items checked completely in `typeck`), `siq psir PATH STD [rc]` for packages, `siq fmtdump FILE` (the formatted text, or `!`).
 
 ## Bootstrap
 
 ```
-bootstrap/bootstrap.sh                 # Linux, macOS: seed -> stage 1 -> stage 2 -> stage 3, installed as bin/siq
+bootstrap/bootstrap.sh                     # Linux, macOS: seed -> stage 1 -> stage 2 -> stage 3, installed as bin/siq
 powershell -File bootstrap\bootstrap.ps1   # Windows: the same, bin\siq.exe
 ```
 
-The seed is the Rust compiler in `compiler/` (built with cargo), or an executable named by `SIQ_SEED` (checked against `bootstrap/seeds.sha256`). Stage 2 must equal stage 3 byte for byte; while the two compilers are in lockstep stage 1 equals them too (about 7 seconds per pass on a desktop x86-64 machine and on an M1). By hand:
+The seed is, in order: an executable named by `SIQ_SEED` (looked up in `bootstrap/seeds.sha256`); the pinned seed executable of the host, downloaded from its GitHub release and checked against the SHA-256 in `bootstrap/seeds.sha256`; the frozen Rust compiler in `bootstrap/rust/`, built with cargo, when no seed is pinned for the host, the download fails, or `SIQ_SEED=rust`. Stage 2 must equal stage 3 byte for byte, and with a seed made from the same sources stage 1 equals them too (about 7 seconds per pass on a desktop x86-64 machine and on an M1). By hand:
 
 ```
-cd compiler && cargo build --release
-cd ../selfhost && ../compiler/target/release/siq build      # stage 1: target/siq(.exe), built by Rust
-target/siq build . -o stage2                                 # stage 2, built by stage 1
-./stage2 build . -o stage3                                   # stage 3, built by stage 2
+cd selfhost && SEED build -o stage1      # stage 1: built by the seed
+./stage1 build . -o stage2                 # stage 2, built by stage 1
+./stage2 build . -o stage3                 # stage 3, built by stage 2
 ```
 
-`--target linux`, `--target macos` and `--target windows` give the executables for the other systems from any host, equal to the Rust compiler's. `compiler/tests/selfhost.rs` checks the chain for every target and runs the bootstrap script.
+`--target linux`, `--target linux-arm64`, `--target macos` and `--target windows` give the executables for the other systems from any host; the seed executables of a release are stage 3 of one commit for each of them, built on one host and checked to be the bytes each system builds natively. `compiler/tests/bootstrap.rs` checks the chain for every target and runs the bootstrap script.
+
+A new seed: build stage 3 of a commit for the four targets (`siq-windows-x64.exe`, `siq-linux-x64`, `siq-linux-arm64`, `siq-macos-arm64`), create a prerelease `seed-DATE-COMMIT` at that commit with them as assets (`gh release create ... --prerelease`), and add their lines to `bootstrap/seeds.sha256`. The Rust compiler can build the compiler as long as it uses only the language the Rust compiler knows; once it does not, a build from nothing goes through a seed whose commit it can still build.

@@ -59,14 +59,14 @@ See [docs/roadmap.md](docs/roadmap.md) and [docs/tasks.md](docs/tasks.md).
 
 ## Building
 
-The compiler of record is written in Siqod (`selfhost/`) and builds itself. From a fresh clone it is bootstrapped from the Rust compiler in `compiler/` (a recent stable Rust toolchain; no other dependencies):
+The compiler is written in Siqod (`selfhost/`) and builds itself, so a fresh clone needs a seed: a `siq` executable that compiles it the first time. The bootstrap script fetches the pinned seed for the host from the repository's GitHub releases (a `seed-*` prerelease; its SHA-256 is in `bootstrap/seeds.sha256` and is checked before the seed runs) and installs the result:
 
 ```
-bootstrap/bootstrap.sh                       # Linux (x86-64) and macOS (Apple Silicon): installs bin/siq
+bootstrap/bootstrap.sh                       # Linux (x86-64, AArch64) and macOS (Apple Silicon): installs bin/siq
 powershell -File bootstrap\bootstrap.ps1     # Windows (x86-64): installs bin\siq.exe
 ```
 
-The script builds the Rust compiler with cargo, lets it compile the Siqod compiler (stage 1), which compiles itself (stage 2) and again (stage 3); stage 2 and stage 3 must be the same bytes, and their SHA-256 is printed. `SIQ_SEED=path` uses an existing Siqod compiler as the seed instead of cargo (checked against `bootstrap/seeds.sha256`). Then:
+The seed compiles the compiler (stage 1), which compiles itself (stage 2) and again (stage 3); stage 2 and stage 3 must be the same bytes, and the SHA-256 of each stage is printed. The download uses GitHub's command line (`gh`) when it is installed, which has the credentials a private repository needs, else a plain HTTPS request. `SIQ_SEED=path` uses a `siq` you already have as the seed (looked up in `bootstrap/seeds.sha256`). Without network, or with `SIQ_SEED=rust`, the seed is the Rust compiler of the project's beginnings, frozen in `bootstrap/rust/` and built with cargo (a recent stable Rust toolchain; no other dependencies): it is no longer developed and stays for building from nothing and for a final check. Then:
 
 ```
 bin/siq build examples/hello.sq                  # native executable for this host
@@ -77,7 +77,7 @@ bin/siq test examples/shapes.sq
 bin/siq check --json examples/errors.sq
 ```
 
-The test suite (`cd compiler && cargo test --release`) builds the Siqod compiler with the Rust one, runs the language tests against it through its command line (`SIQ=path` names another compiler to test, such as `compiler/target/release/siq`), checks its diagnostics against the recordings in `compiler/tests/expect`, and compares the two compilers on every command, program and executable.
+The test suite (`cd compiler && cargo test --release`; cargo only runs it) builds the compiler from `selfhost/` with `bin/siq` (or the seed named by `SIQ_SEED`), lets that build itself, and drives the result through its command line (`SIQ=path` names another compiler to test); outputs are compared with the recordings in `compiler/tests/expect`, executables with what the interpreter does, and the compiler with itself (stage 2 = stage 3 for every target).
 
 ## Documentation
 

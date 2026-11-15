@@ -1,8 +1,9 @@
 //! The compiler under test, driven through its command line, for the tests that compile and run programs.
 //!
-//! By default it is the Siqod compiler (`selfhost/`, the compiler of record), built once by the Rust one and kept
-//! in `selfhost/target` under a name that changes with its sources. `SIQ=path` runs the same tests against
-//! another executable: `SIQ=compiler/target/release/siq cargo test --release` checks the Rust compiler with them.
+//! `SIQ=path` names it. Without it, it is the Siqod compiler (`selfhost/`, the compiler of record) as it builds
+//! itself: a seed (`SIQ_SEED=path`, else `bin/siq` as `bootstrap/bootstrap.sh` or `bootstrap.ps1` installs it)
+//! compiles the sources into stage 1, and stage 1 compiles them into stage 2, which is tested. It is kept in
+//! `selfhost/target` under a name that changes with the sources and the seed.
 #![allow(dead_code)]
 
 pub mod json;
@@ -36,12 +37,39 @@ fn fnv(mut h: u64, bytes: &[u8]) -> u64 {
     h
 }
 
-/// The Siqod compiler as the Rust one builds it from `selfhost/`: built when its sources (or the Rust compiler)
-/// changed, else the one built before. Written under a temporary name and renamed, so concurrent runs agree.
+const EXT: &str = if cfg!(windows) { ".exe" } else { "" };
+
+/// The seed that builds the compiler under test: `SIQ_SEED`, else the installed `bin/siq`.
+fn seed() -> PathBuf {
+    if let Some(p) = std::env::var_os("SIQ_SEED").filter(|p| !p.is_empty()) {
+        return std::fs::canonicalize(&p).unwrap_or_else(|e| panic!("SIQ_SEED={}: {e}", Path::new(&p).display()));
+    }
+    let installed = root().join("bin").join(format!("siq{EXT}"));
+    assert!(
+        installed.exists(),
+        "no compiler to test: run `bootstrap/bootstrap.sh` (`powershell -File bootstrap\\bootstrap.ps1` on Windows) to install bin/siq, or name a seed with SIQ_SEED=path or the compiler to test with SIQ=path"
+    );
+    installed
+}
+
+/// `compiler build selfhost -o out`, with the execute bit.
+fn compile_selfhost(compiler: &Path, out: &Path) {
+    let dir = root().join("selfhost");
+    let o = Command::new(compiler).current_dir(&dir).arg("build").arg("-o").arg(out).output().unwrap();
+    assert!(o.status.success(), "{} did not build the Siqod compiler:\n{}", compiler.display(), String::from_utf8_lossy(&o.stderr));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(out, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+/// Stage 2 of the Siqod compiler from `selfhost/`: built when its sources (or the seed) changed, else the one built
+/// before. Written under a temporary name and renamed, so concurrent runs agree.
 fn build_siqod() -> PathBuf {
     let dir = root().join("selfhost");
-    let rust = PathBuf::from(env!("CARGO_BIN_EXE_siq"));
-    let mut files = vec![dir.join("siq.toml"), rust.clone()];
+    let seed = seed();
+    let mut files = vec![dir.join("siq.toml"), seed.clone()];
     let mut srcs: Vec<PathBuf> = std::fs::read_dir(dir.join("src")).unwrap().map(|e| e.unwrap().path()).collect();
     srcs.sort();
     files.extend(srcs);
@@ -50,21 +78,17 @@ fn build_siqod() -> PathBuf {
         h = fnv(h, f.file_name().unwrap().to_string_lossy().as_bytes());
         h = fnv(h, &std::fs::read(f).unwrap());
     }
-    let ext = if cfg!(windows) { ".exe" } else { "" };
     let target = dir.join("target");
-    let exe = target.join(format!("siq-test-{h:016x}{ext}"));
+    let exe = target.join(format!("siq-test-{h:016x}{EXT}"));
     if exe.exists() {
         return exe;
     }
     std::fs::create_dir_all(&target).unwrap();
-    let tmp = target.join(format!("siq-test-{h:016x}-{}{ext}", std::process::id()));
-    let out = Command::new(&rust).current_dir(&dir).arg("build").arg("-o").arg(&tmp).output().unwrap();
-    assert!(out.status.success(), "the Rust compiler did not build the Siqod compiler:\n{}", String::from_utf8_lossy(&out.stderr));
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    let stage1 = target.join(format!("siq-test-{h:016x}-{}-stage1{EXT}", std::process::id()));
+    let tmp = target.join(format!("siq-test-{h:016x}-{}{EXT}", std::process::id()));
+    compile_selfhost(&seed, &stage1);
+    compile_selfhost(&stage1, &tmp);
+    let _ = std::fs::remove_file(&stage1);
     if std::fs::rename(&tmp, &exe).is_err() {
         // Another run put it there first.
         let _ = std::fs::remove_file(&tmp);

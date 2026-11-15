@@ -1,7 +1,6 @@
 //! Recorded expectations: what the compiler of record prints for the broken programs of `tests/diag` (`siq check`
-//! with its three renderings) and `tests/comptime_err` (`siq build`), kept in `tests/expect/NAME.txt`. They are the
-//! oracle once the Rust compiler no longer is (R.2e): `selfhost.rs` compares the two compilers on these programs
-//! today, these files keep the comparison when only one compiler is left.
+//! with its three renderings) and `tests/comptime_err` (`siq build`), kept in `tests/expect/NAME.txt`: the oracle
+//! since the Rust compiler is frozen (R.2e). They were recorded while the two compilers still agreed on them.
 //!
 //! `SIQ_BLESS=1 cargo test --release --test expect` writes the files from the compiler under test; review the
 //! difference before committing it.
