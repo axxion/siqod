@@ -860,13 +860,16 @@ boxes:List[Rv]
 free_boxes:List[Int]
 // Failures of tasks, kept for whoever joins them: the task, the message and the functions it passed through.
 failures:List[(Int,Str,List[Str])]
+// The values of `Shared` and `Atomic` handles (`RInt(k)` is cell `k`), and whether a `Shared` one is locked.
+cells:List[Rv]
+locked:List[Bool]
 }
 pub fn new_interp(funcs:List[sir.Func],cx:tyctx.Cx)->Interp{
-Interp{funcs:funcs,cx:cx,depth:0,max_depth:MAX_DEPTH,fuel:MAX_INT_FUEL,mem:[],kills:Map.new(),memo:Map.new(),pure:true,host:|n,a|err("`{n}` is not available"),frames:[],global:0,boxes:[],free_boxes:[],failures:[]}
+Interp{funcs:funcs,cx:cx,depth:0,max_depth:MAX_DEPTH,fuel:MAX_INT_FUEL,mem:[],kills:Map.new(),memo:Map.new(),pure:true,host:|n,a|err("`{n}` is not available"),frames:[],global:0,boxes:[],free_boxes:[],failures:[],cells:[],locked:[]}
 }
 /// An interpreter for running a program: effects go to `host`.
 pub fn new_runner(funcs:List[sir.Func],cx:tyctx.Cx,host:|Str,List[Rv]|->Res[Rv,Str])->Interp{
-Interp{funcs:funcs,cx:cx,depth:0,max_depth:MAX_DEPTH,fuel:MAX_INT_FUEL,mem:[],kills:Map.new(),memo:Map.new(),pure:false,host:host,frames:[],global:0,boxes:[],free_boxes:[],failures:[]}
+Interp{funcs:funcs,cx:cx,depth:0,max_depth:MAX_DEPTH,fuel:MAX_INT_FUEL,mem:[],kills:Map.new(),memo:Map.new(),pure:false,host:host,frames:[],global:0,boxes:[],free_boxes:[],failures:[],cells:[],locked:[]}
 }
 const MAX_INT_FUEL=9223372036854775807
 fn pure_blocked(head:Str)->Bool{
@@ -1533,6 +1536,58 @@ _=>err("a task failed")
 _=>err("`{name}` is not available")
 }
 }
+/// `Shared[T]` and `Atomic[T]`: one thread here, so a lock found held is held by a task that waits.
+fn cell_op(mut self,name:Str,own a:List[Rv])->Res[Rv,Str]{
+if name=="Shared.new"or name=="Atomic.new"{
+self.cells.push(a[0])
+self.locked.push(false)
+return ok(Rv.RInt(self.cells.len()-1))
+}
+let k=int_arg(a[0])?
+if k<0 or k>=self.cells.len(){
+return err("a `Shared` or `Atomic` value that was never made")
+}
+match name{
+"Shared.sys_take"=>{
+if self.locked[k]{
+return err("deadlock: a `Shared` value is locked by a task that waits")
+}
+self.locked.set(k,true)
+let v=self.cells[k]
+self.cells.set(k,Rv.RUnit)
+ok(v)
+}
+"Shared.sys_put"=>{
+self.cells.set(k,a[1])
+self.locked.set(k,false)
+ok(Rv.RUnit)
+}
+"Shared.sys_out"=>ok(a[1])
+"Atomic.load"=>ok(self.cells[k])
+"Atomic.store"=>{
+self.cells.set(k,a[1])
+ok(Rv.RUnit)
+}
+"Atomic.swap"=>{
+let old=self.cells[k]
+self.cells.set(k,a[1])
+ok(old)
+}
+"Atomic.compare_exchange"=>{
+let same=word_of(self.cells[k])==word_of(a[1])
+if same{
+self.cells.set(k,a[2])
+}
+ok(Rv.RBool(same))
+}
+"Atomic.add"=>{
+let old=int_arg(self.cells[k])?
+self.cells.set(k,Rv.RInt(old.wrap_add(int_arg(a[1])?)))
+ok(Rv.RInt(old))
+}
+_=>err("`{name}` is not available")
+}
+}
 pub fn call_closure(mut self,c:Rv,own args:List[Rv])->Res[Rv,Str]{
 match c{
 RClosure(fid,caps)=>{
@@ -2067,6 +2122,9 @@ return self.task_op(raw_name,own given)
 let hook=self.host
 return hook(raw_name,given)
 }
+if raw_name.starts_with("Shared.")or raw_name.starts_with("Atomic."){
+return self.cell_op(raw_name,own given)
+}
 var a=given
 let name=canonical(raw_name)
 match types.lane_by_name(name.split(".")[0]){
@@ -2464,5 +2522,15 @@ pub fn is_alphabetic(c:Int)->Bool{
 match Char.from_code(c){
 some(ch)=>ch.is_alpha()
 none=>false
+}
+}
+// The word of an `Atomic` value (an integer, `Bool` or `Char`).
+fn word_of(v:Rv)->Int{
+match v{
+RInt(n)=>n
+RBig(n)=>n
+RBool(b)=>if b{1}else{0}
+RChar(c)=>c
+_=>-1
 }
 }

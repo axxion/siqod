@@ -146,6 +146,8 @@ TBuiltin(b,_)=>{
 match b{
 List=>some(Class.ClsInt(types.IntTy.U64))
 Ptr=>some(Class.ClsInt(types.IntTy.U64))
+Shared=>some(Class.ClsInt(types.IntTy.U64))
+Atomic=>some(Class.ClsInt(types.IntTy.U64))
 Vec=>{
 match types.vector_lane(t){
 some(l)=>some(Class.ClsVec(l))
@@ -385,6 +387,9 @@ return["net.sys_connect","net.sys_connected","net.sys_listen","net.sys_accept","
 if name=="task.sys_fail"{
 return str0
 }
+if cell_op(name){
+return true
+}
 if name.starts_with("task.sys_"){
 return["task.sys_global","task.sys_set_global","task.sys_box","task.sys_unbox","task.sys_try_step","task.sys_rethrow","task.sys_poll","task.sys_send_box","task.sys_thread","task.sys_thread_join","task.sys_threads","task.sys_worker","task.sys_idle","task.sys_take_word","task.sys_put_word"].contains(name)
 }
@@ -536,7 +541,14 @@ none
 }
 // How a library operation uses the machine: 0 inline, 1 it calls with its operands in place, 2 it
 // calls (to allocate) and reads its operands afterwards.
+// The operations of `Shared[T]` and `Atomic[T]`.
+fn cell_op(name:Str)->Bool{
+["Shared.new","Shared.sys_take","Shared.sys_put","Shared.sys_out","Atomic.new","Atomic.load","Atomic.store","Atomic.swap","Atomic.compare_exchange","Atomic.add"].contains(name)
+}
 fn builtin_kind(cx:tyctx.Cx,f:sir.Func,name:Str,args:List[Int])->Int{
+if cell_op(name){
+return 2
+}
 if vector_op(name).is_some()or name=="Int.trailing_zeros"{
 return 0
 }
@@ -4404,6 +4416,9 @@ self.a.ret()
 fn release_children(mut self,t:types.Ty){
 match t{
 TBuiltin(b,args)=>{
+if b==types.BuiltinTy.Shared{
+self.release(16,args[0])
+}
 if b==types.BuiltinTy.List{
 let et=args[0]
 if self.is_heap(et){
@@ -5870,6 +5885,8 @@ self.call_rt(target,args)
 self.store(v,RAX)
 }else if name.starts_with("task.sys_"){
 self.task_builtin(v,name,args)
+}else if cell_op(name){
+self.cell_builtin(v,name,args)
 }
 }
 }
@@ -6124,6 +6141,127 @@ let off=memo_base()+self.memo_bytes
 self.memo.push((name,off))
 self.memo_bytes+=(bytes+63)/64*64
 off
+}
+// `Shared[T]`: `[count | lock | value]`; `Atomic[T]`: `[count | value]`. Both are made shared (an atomic count)
+// from the start: they are there to cross threads. The lock is a word: 0 free, 1 held.
+fn cell_builtin(mut self,v:Int,name:Str,args:List[Int]){
+if name=="Shared.new"or name=="Atomic.new"{
+let shared=name=="Shared.new"
+let x=args[0]
+if shared and self.threads and self.is_heap(self.f.ty(x)){
+// What the value holds with other owners is shared (it may cross with the cell).
+self.load(RDI,x)
+self.a.mov_ri(RSI,0)
+let l=self.share_label(self.f.ty(x))
+self.a.call(l)
+}
+self.a.mov_ri(RDI,if shared{24}else{16})
+self.a.call(self.rt.alloc)
+self.a.mov_ri(RCX,runtime.SHARED+1)
+self.a.store(B64,x64.mem_base(RAX,0),RCX)
+if shared{
+self.a.store_imm(B64,x64.mem_base(RAX,8),0)
+}
+self.cell_store(RAX,if shared{16}else{8},x)
+// The value is borrowed: the cell holds a new reference to it.
+if shared and self.is_heap(self.f.ty(x)){
+self.a.load(B64,RCX,x64.mem_base(RAX,16))
+self.dup_inline(RCX)
+}
+self.store(v,RAX)
+}else if name=="Shared.sys_take"{
+// What the closure holds may go into the value: shared first. Then the lock, and the value out of the cell.
+if self.threads{
+self.load(RDI,args[1])
+self.a.mov_ri(RSI,0)
+let l=self.share_label(self.f.ty(args[1]))
+self.a.call(l)
+}
+self.load(RDI,args[0])
+self.a.push(RDI)
+self.a.push(RDI)
+self.a.lea(RDI,x64.mem_base(RDI,8))
+self.a.call(self.th.lock)
+self.uses_threads=true
+self.a.pop(RCX)
+self.a.pop(RCX)
+self.cell_load(v,RCX,16)
+}else if name=="Shared.sys_put"{
+self.load(RCX,args[0])
+if self.is_float(args[1]){
+self.fload(0,args[1])
+self.a.movq_rx(RAX,0)
+}else{
+self.load(RAX,args[1])
+}
+self.a.store(B64,x64.mem_base(RCX,16),RAX)
+self.a.mov_ri(RAX,0)
+self.a.store_release(x64.mem_base(RCX,8),RAX)
+}else if name=="Shared.sys_out"{
+let x=args[1]
+let t=self.f.ty(x)
+if self.threads and self.is_heap(t){
+self.load(RDI,x)
+self.a.push(RDI)
+self.a.push(RDI)
+self.a.mov_ri(RSI,0)
+let l=self.share_label(t)
+self.a.call(l)
+self.a.pop(RAX)
+self.a.pop(RAX)
+self.store(v,RAX)
+}else if self.is_float(x){
+self.fload(0,x)
+self.fstore(v,0)
+}else{
+self.load(RAX,x)
+self.store(v,RAX)
+}
+}else if name=="Atomic.load"{
+self.load(RCX,args[0])
+self.a.load_acquire(RAX,x64.mem_base(RCX,8))
+self.store(v,RAX)
+}else if name=="Atomic.store"or name=="Atomic.swap"{
+self.load(RCX,args[0])
+self.load(RAX,args[1])
+self.a.xchg(x64.mem_base(RCX,8),RAX)
+if name=="Atomic.swap"{
+self.store(v,RAX)
+}
+}else if name=="Atomic.compare_exchange"{
+self.load(RCX,args[0])
+self.load(RDX,args[2])
+self.load(RAX,args[1])
+self.a.lock_cmpxchg(x64.mem_base(RCX,8),RDX)
+self.a.setcc(x64.CC_E,RAX)
+self.a.movzx_rr(B8,RAX,RAX)
+self.store(v,RAX)
+}else if name=="Atomic.add"{
+self.load(RCX,args[0])
+self.load(RAX,args[1])
+self.a.lock_xadd(x64.mem_base(RCX,8),RAX)
+self.store(v,RAX)
+}
+}
+// `[r + off] = x` (a float as its bits).
+fn cell_store(mut self,r:Int,off:Int,x:Int){
+if self.is_float(x){
+self.fload(0,x)
+self.a.movq_rx(RCX,0)
+}else{
+self.load(RCX,x)
+}
+self.a.store(B64,x64.mem_base(r,off),RCX)
+}
+// `v = [r + off]`, the value moved out (no new reference).
+fn cell_load(mut self,v:Int,r:Int,off:Int){
+self.a.load(B64,RAX,x64.mem_base(r,off))
+if self.is_float(v){
+self.a.movq_xr(0,RAX)
+self.fstore(v,0)
+}else{
+self.store(v,RAX)
+}
 }
 // What the scheduler of `std.task` (Siqod code) needs from the machine: its word, values moved into words and
 // back, a step of a task (a call: natively a failing task ends the program).

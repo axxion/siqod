@@ -357,6 +357,21 @@ fn threads_share_values_with_atomic_counts() {
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 
+/// `Shared` and `Atomic` under contention: 16 threads add to one atomic word and update one locked list and
+/// number; no update is lost (a race in the lock or the count shows as a wrong total, a leak or a crash).
+#[test]
+fn shared_and_atomic_under_contention() {
+    let src = "use std.io\nuse std.task\n\npub fn main() !io {\n    let hits = Atomic.new(0)\n    let sum = Shared.new(0)\n    let names: Shared[List[Str]] = Shared.new([])\n    var made: List[Int] = []\n    for k in 0..16 {\n        made.push(task.sys_thread(own |_t| {\n            for i in 0..2000 {\n                let _h = hits.add(1)\n                sum.update(|n| n + i % 7)\n                if i % 500 == 0 {\n                    names.update(|xs| {\n                        var w = xs\n                        w.push(\"{k}:{i}\")\n                        w\n                    })\n                }\n            }\n            hits.load()\n        }))\n    }\n    for h in made {\n        let _seen: Int = task.sys_thread_join(h)\n    }\n    io.print(\"{hits.load()} {sum.get()} {names.read(|xs| xs.len())} {names.get().sorted()[0]}\")\n}\n";
+    let want = common::interp(src).unwrap_or_else(|e| panic!("the interpreter trapped: {e}"));
+    let path = exe("shared_atomic", src);
+    for round in 0..10 {
+        let out = common::run_exe(&path, &[]);
+        assert_eq!((out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned()), (Some(0), String::new()), "run {round}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), want, "run {round}");
+    }
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
 /// `SIQ_THREADS` sets how many threads tasks run on; without it, one per processor. A trap on a thread ends the
 /// program like one on the main thread.
 #[test]
