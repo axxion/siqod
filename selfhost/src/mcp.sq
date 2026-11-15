@@ -1,0 +1,580 @@
+// `siq mcp`: the compiler as a tool for agents, a Model Context Protocol server over standard input and output
+// (JSON-RPC 2.0, one message per line). Tools: check, fix, ctx, api, query, explain, topic, run, test, fmt, build.
+//
+// Each tool runs the `siq` command of the same name in a child process (the executable is `--exe PATH`, else
+// `SIQ_EXE`, else `siq` from the path) with its output in temporary files, so what an agent reads is exactly what
+// the command line prints, and a program that traps cannot end the server. Output is sized for a context window:
+// at most `max_chars` characters (default 8,000) from line `offset`, and when there is more the text says so and
+// names the `offset` that continues.
+//
+// Versions: the handshake of 2024-11-05 to 2025-11-25 (`initialize`, `notifications/initialized`) and the
+// per-request form of 2026-07-28 (`server/discover`, `_meta` with the protocol version on every request).
+use std.env
+use std.fs
+use std.json
+use std.net
+use std.io
+use std.time
+use pkg.lsp
+use pkg.proc
+const VERSION="0.0.1"
+/// The protocol versions the server speaks, newest first.
+pub fn versions()->List[Str]{
+["2026-07-28","2025-11-25","2025-06-18","2025-03-26","2024-11-05"]
+}
+const DEFAULT_CHARS=8000
+const INSTRUCTIONS="Siqod compiler tools. Start with `topic` (the language core in about 1,300 tokens), write the program, run `check` (one line per finding with its fix) and `fix`, then `run` and `test`. `explain` takes a diagnostic code; `api` and `ctx` show a library module or a symbol without bodies. Long output is cut: pass the `offset` the text names to continue."
+// ---------------------------------------------------------------- JSON helpers
+fn text(x:Str)->json.Value{
+json.Value.Text(x)
+}
+fn obj(members:List[(Str,json.Value)])->json.Value{
+json.Value.Fields(members)
+}
+fn int_of(n:Int)->json.Value{
+json.Value.Number(n.to[Float]())
+}
+fn str_at(v:json.Value,key:Str)->Opt[Str]{
+match v.get(key){
+some(x)=>x.as_text()
+none=>none
+}
+}
+fn int_at(v:json.Value,key:Str)->Opt[Int]{
+match v.get(key){
+some(x)=>x.as_int()
+none=>none
+}
+}
+fn bool_at(v:json.Value,key:Str)->Opt[Bool]{
+match v.get(key){
+some(x)=>x.as_bool()
+none=>none
+}
+}
+// A property of a tool's input: (name, type, description). The type `strings` is an array of text.
+fn property(p:(Str,Str,Str))->(Str,json.Value){
+var members:List[(Str,json.Value)]=[]
+if p.1=="strings"{
+members.push(("type",text("array")))
+members.push(("items",obj([("type",text("string"))])))
+}else{
+members.push(("type",text(p.1)))
+}
+members.push(("description",text(p.2)))
+(p.0,obj(members))
+}
+fn limits()->List[(Str,Str,Str)]{
+[("max_chars","integer","Most characters to return (default 8000)"),("offset","integer","First line of the output to return, to continue a truncated answer (default 0)")]
+}
+fn schema(props:List[(Str,Str,Str)],required:List[Str])->json.Value{
+var ps:List[(Str,json.Value)]=[]
+for p in props{
+ps.push(property(p))
+}
+for l in limits(){
+ps.push(property(l))
+}
+var members:List[(Str,json.Value)]=[("type",text("object")),("properties",obj(ps))]
+if not required.is_empty(){
+members.push(("required",json.Value.Items(required.map(|r|text(r)))))
+}
+obj(members)
+}
+fn where_props()->List[(Str,Str,Str)]{
+[("path","string","A `.sq` file or a package directory"),("source","string","Program text, instead of `path`")]
+}
+fn tool(name:Str,description:Str,props:List[(Str,Str,Str)],required:List[Str])->json.Value{
+obj([("name",text(name)),("description",text(description)),("inputSchema",schema(props,required))])
+}
+/// The tools, in a fixed order.
+pub fn tools()->List[json.Value]{
+[
+tool("check","Check a program or package. Returns one line per finding: code, place, message and the fix (format `brief`, the default), the full JSON with exact spans and patches (`json`) or the human report (`human`). `ok` when clean.",where_props()+[("format","string","brief (default), json or human")],[]),
+tool("fix","Apply the safe fixes (`all`: also the guesses such as the closest name or a `todo()` placeholder). With `path` the file is changed in place and the summary returned; with `source` the fixed program is returned.",where_props()+[("all","boolean","Also apply guesses")],[]),
+tool("ctx","The signatures and docs needed to use one symbol of a file, without bodies.",[("path","string","A `.sq` file or package"),("symbol","string","A function, type or `Type.method`")],["path","symbol"]),
+tool("api","The public API of a `.sq` file or package, or of a library module (`std.json`): signatures and docs, no bodies.",[("target","string","A path, or `std.NAME`")],["target"]),
+tool("query","`kind` `type`: the type of the expression at `position` (`file.sq:line:col`). `kind` `callers`: where the function `function` (or `Type.method`) of `path` is used.",[("kind","string","type or callers"),("position","string","file.sq:line:col, for `type`"),("path","string","The file, for `callers`"),("function","string","The function, for `callers`")],["kind"]),
+tool("explain","Explain a diagnostic code such as E0430; without a code, list them all.",[("code","string","A code such as E0430")],[]),
+tool("topic","The specification in layers: no name gives the core of the language (read it first), `list` the topic sheets, `full` the whole reference, or a sheet name (collections, text, errors, testing, tasks, net, ffi, simd, targets, packages, ui).",[("name","string","core (default), list, full or a sheet")],[]),
+tool("run","Run `main` of a program on the interpreter and return its output (standard output, then standard error, then the exit status when not 0). The program runs to its end: do not run one that waits for input or serves forever.",where_props()+[("args","strings","Arguments for `args()`")],[]),
+tool("test","Run the `test` and `prop` blocks of a program or package and return the results.",where_props(),[]),
+tool("fmt","Format a program in the compact layout. With `path` the file is rewritten (`check`: only report); with `source` the formatted program is returned.",where_props()+[("check","boolean","Only report files that would change")],[]),
+tool("build","Compile a program or package to an executable (or an app) and return the compiler's report.",[("path","string","A `.sq` file or package"),("target","string","windows, linux, linux-arm64, macos, ios-sim, ios-arm64, android, android-arm64, android-x64, freestanding or wasm"),("output","string","Where to write the result")],["path"])
+]
+}
+// ---------------------------------------------------------------- child processes
+fn windows()->Bool!env{
+env.get("OS").unwrap_or("")=="Windows_NT"
+}
+fn quoted(s:Str)->Str!env{
+if windows(){
+"\"{s.replace("\"","\\\"")}\""
+}else{
+"\"{s.replace("\\","\\\\").replace("\"","\\\"").replace("$","\\$").replace("`","\\`")}\""
+}
+}
+fn temp_dir()->Str!env{
+for name in if windows(){["TEMP","TMP","TMPDIR"]}else{["TMPDIR","TEMP","TMP"]}{
+match env.get(name){
+some(d)=>{
+if not d.is_empty(){
+return d.replace("\\","/")
+}
+}
+none=>{}
+}
+}
+"/tmp"
+}
+/// What a call needs to start children: the executable, the server's own directory and the number of the call.
+struct Cx{
+exe:Str
+base:Str
+n:Int
+}
+/// What a child process did: its exit status and what it wrote to standard output and standard error.
+struct Ran{
+status:Int
+out:Str
+errs:Str
+}
+// A file name in the server's own directory, unique to this call (`n`).
+fn temp_name(base:Str,n:Int,what:Str)->Str{
+"{base}/{n}-{what}"
+}
+// The server's own directory in the temporary one, made at the start. Creating a directory that exists succeeds on
+// some systems, so the name is made unique instead: the time and six random bytes (servers that start at the same
+// moment, as the tests do, never share files).
+fn make_base()->Str!fs!env!time!net{
+let bytes=net.sys_random(6)
+var tag=""
+for i in 0..bytes.len(){
+tag="{tag}{bytes[i].hex()}"
+}
+let dir="{temp_dir()}/siq-mcp-{time.unix_millis()}-{tag}"
+match fs.create_dir(dir){
+ok(_)=>dir
+err(_)=>temp_dir()
+}
+}
+// Run `exe ARGS` (in `dir` when given) with its two streams in files; the files are read and removed.
+fn spawn(c:Cx,args:List[Str],dir:Str)->Ran!fs!env!time!unsafe!ffi{
+let out_file=temp_name(c.base,c.n,"out")
+let err_file=temp_name(c.base,c.n,"err")
+var parts=[quoted(c.exe)]
+for a in args{
+parts.push(quoted(a))
+}
+var command="{parts.join(" ")} < {if windows() { "NUL" } else { "/dev/null" }} > {quoted(out_file)} 2> {quoted(err_file)}"
+if not dir.is_empty(){
+command="cd {if windows() { "/d " } else { "" }}{quoted(dir)} && {command}"
+}
+if windows(){
+command="\"{command}\""
+}
+var status=0
+unsafe{
+let text_c=command.to_c()
+let raw=system(text_c)
+text_c.free()
+status=if windows(){raw.to[Int]()}else if raw>=256{raw.to[Int]()/256}else{raw.to[Int]()}
+}
+let out=fs.read_text(out_file).unwrap_or("")
+let errors=fs.read_text(err_file).unwrap_or("")
+let _a=fs.remove(out_file)
+let _b=fs.remove(err_file)
+Ran{status:status,out:out.replace("\r\n","\n"),errs:errors.replace("\r\n","\n")}
+}
+// ---------------------------------------------------------------- output sized for a context window
+/// At most `max` characters from line `offset`, cut at a line end, with the offset that continues.
+pub fn clip(full:Str,offset:Int,max:Int)->Str{
+let lines=full.split("\n")
+let total=lines.len()
+if offset>=total and offset>0{
+return"[nothing at line {offset}: the output has {total} lines]"
+}
+var used=0
+var at=offset
+var shown:List[Str]=[]
+while at<total{
+let line=lines[at]
+if used+line.len()+1>max{
+if shown.is_empty(){
+// One line longer than the limit: cut it.
+shown.push(line[0..max])
+used=max
+at+=1
+}
+break
+}
+shown.push(line)
+used+=line.len()+1
+at+=1
+}
+var body=shown.join("\n")
+if at<total{
+body="{body}\n[truncated: lines {offset+1}-{at} of {total}; call again with offset={at} for the rest]"
+}else if offset>0{
+body="[lines {offset+1}-{total} of {total}]\n{body}"
+}
+body
+}
+// ---------------------------------------------------------------- tools
+/// The answer of a tool: its text and whether the call itself was wrong (not the program).
+struct Answer{
+body:Str
+failed:Bool
+}
+fn bad(why:Str)->Answer{
+Answer{body:why,failed:true}
+}
+fn good(body:Str)->Answer{
+Answer{body:body,failed:false}
+}
+fn joined(a:Str,b:Str)->Str{
+if a.is_empty()or a.ends_with("\n"){
+"{a}{b}"
+}else{
+"{a}\n{b}"
+}
+}
+/// The report of a command: its output and, when it failed, the status.
+fn report(r:Ran)->Str{
+var s=joined(r.out,r.errs)
+if r.status!=0{
+s=joined(s,"[exit status {r.status}]")
+}
+if s.is_empty(){
+"(no output)"
+}else{
+s
+}
+}
+// A test line without its time (`ok    f.sq "t" (90 us)` is `ok    f.sq "t"`, `(100 cases, 231 us)` is `(100 cases)`): the
+// times differ from run to run and tell an agent nothing.
+fn without_time(line:Str)->Str{
+if not(line.ends_with(" us)")or line.ends_with(" ms)")or line.ends_with(" s)")){
+return line
+}
+let parts=line.split(" (")
+let inner=parts[parts.len()-1]
+let head=parts.take(parts.len()-1).join(" (")
+let cases=inner.split(", ")
+if cases.len()>1{
+"{head} ({cases.take(cases.len()-1).join(", ")})"
+}else{
+head
+}
+}
+fn test_report(r:Ran)->Str{
+let lines=r.out.split("\n").map(|l|without_time(l))
+report(Ran{status:r.status,out:lines.join("\n"),errs:r.errs})
+}
+// A program given as text lives in a directory of its own as `main.sq`, so diagnostics name `main.sq`; `work` gets
+// the directory to run in (empty for a path) and the file.
+fn with_source[e](c:Cx,a:json.Value,work:|Str,Str|->Answer!e)->Answer!e!fs!env!time{
+match str_at(a,"source"){
+some(src)=>{
+let dir=temp_name(c.base,c.n,"src")
+match fs.create_dir(dir){
+ok(_)=>{}
+err(_)=>return bad("cannot make a directory in `{temp_dir()}`")
+}
+let file="{dir}/main.sq"
+match fs.write_text(file,src){
+ok(_)=>{}
+err(_)=>return bad("cannot write `{file}`")
+}
+let answer=work(dir,"main.sq")
+let _r=fs.remove(file)
+let _d=fs.remove(dir)
+answer
+}
+none=>match str_at(a,"path"){
+some(p)=>work("",p)
+none=>bad("give `path` (a file or package) or `source` (program text)")
+}
+}
+}
+fn call(c:Cx,name:Str,a:json.Value)->Answer!fs!env!time!unsafe!ffi{
+if name=="check"{
+let format=str_at(a,"format").unwrap_or("brief")
+let flag=if format=="json"{"--json"}else if format=="human"{""}else{"--brief"}
+with_source(c,a,|dir,file|{
+var args=["check"]
+if not flag.is_empty(){
+args.push(flag)
+}
+args.push(file)
+good(report(spawn(c,args,dir)))
+})
+}else if name=="fix"{
+let all=bool_at(a,"all").unwrap_or(false)
+with_source(c,a,|dir,file|{
+let inplace=dir.is_empty()
+var args=["fix"]
+if all{
+args.push("--all")
+}
+if not inplace{
+args.push("--dry-run")
+}
+args.push(file)
+let r=spawn(c,args,dir)
+if inplace{
+good(report(r))
+}else{
+// The fixed program on standard output, the summary on standard error.
+good(joined(r.out,r.errs))
+}
+})
+}else if name=="ctx"{
+match(str_at(a,"path"),str_at(a,"symbol")){
+(some(p),some(s))=>good(report(spawn(c,["ctx",p,s],"")))
+_=>bad("`ctx` needs `path` and `symbol`")
+}
+}else if name=="api"{
+match str_at(a,"target"){
+some(t)=>good(report(spawn(c,["api",t],"")))
+none=>bad("`api` needs `target` (a path or `std.NAME`)")
+}
+}else if name=="query"{
+let kind=str_at(a,"kind").unwrap_or("")
+if kind=="type"{
+match str_at(a,"position"){
+some(p)=>good(report(spawn(c,["query","type",p],"")))
+none=>bad("`query` of kind `type` needs `position` (`file.sq:line:col`)")
+}
+}else if kind=="callers"{
+match(str_at(a,"path"),str_at(a,"function")){
+(some(p),some(f))=>good(report(spawn(c,["query","callers",p,f],"")))
+_=>bad("`query` of kind `callers` needs `path` and `function`")
+}
+}else{
+bad("`query` needs `kind`: `type` or `callers`")
+}
+}else if name=="explain"{
+let args=match str_at(a,"code"){
+some(code)=>["explain",code]
+none=>["explain"]
+}
+good(report(spawn(c,args,"")))
+}else if name=="topic"{
+let args=match str_at(a,"name"){
+some(t)=>["topic",t]
+none=>["topic"]
+}
+good(report(spawn(c,args,"")))
+}else if name=="run"{
+var extra:List[Str]=[]
+match a.get("args"){
+some(x)=>{
+for item in x.as_items().unwrap_or([]){
+extra.push(item.as_text().unwrap_or(""))
+}
+}
+none=>{}
+}
+with_source(c,a,|dir,file|{
+var args=["run",file]
+if not extra.is_empty(){
+args.push("--")
+for x in extra{
+args.push(x)
+}
+}
+good(report(spawn(c,args,dir)))
+})
+}else if name=="test"{
+with_source(c,a,|dir,file|good(test_report(spawn(c,["test",file],dir))))
+}else if name=="fmt"{
+let check=bool_at(a,"check").unwrap_or(false)
+let given=str_at(a,"source").is_some()
+with_source(c,a,|dir,file|{
+var args=["fmt"]
+if check{
+args.push("--check")
+}
+args.push(file)
+let r=spawn(c,args,dir)
+if given and not check and r.status==0{
+good(fs.read_text("{dir}/{file}").unwrap_or(report(r)))
+}else{
+good(report(r))
+}
+})
+}else if name=="build"{
+match str_at(a,"path"){
+some(p)=>{
+var args=["build",p]
+match str_at(a,"target"){
+some(t)=>{
+args.push("--target")
+args.push(t)
+}
+none=>{}
+}
+match str_at(a,"output"){
+some(o)=>{
+args.push("-o")
+args.push(o)
+}
+none=>{}
+}
+good(report(spawn(c,args,"")))
+}
+none=>bad("`build` needs `path`")
+}
+}else{
+bad("unknown tool `{name}`")
+}
+}
+// ---------------------------------------------------------------- protocol
+fn error_reply(id:json.Value,code:Int,message:Str,data:Opt[json.Value])->Str{
+var members:List[(Str,json.Value)]=[("code",int_of(code)),("message",text(message))]
+match data{
+some(d)=>members.push(("data",d))
+none=>{}
+}
+json.print(obj([("jsonrpc",text("2.0")),("id",id),("error",obj(members))]))
+}
+fn result_reply(id:json.Value,members:List[(Str,json.Value)],modern:Bool)->Str{
+var all=members
+if modern{
+all=[("resultType",text("complete"))]+members
+}
+json.print(obj([("jsonrpc",text("2.0")),("id",id),("result",obj(all))]))
+}
+fn server_info()->json.Value{
+obj([("name",text("siq")),("title",text("Siqod compiler")),("version",text(VERSION))])
+}
+fn capabilities()->json.Value{
+obj([("tools",obj([("listChanged",json.Value.Boolean(false))]))])
+}
+fn version_list()->json.Value{
+json.Value.Items(versions().map(|x|text(x)))
+}
+/// One incoming message: the reply to write, if any.
+fn handle(c:Cx,line:Str)->Opt[Str]!fs!env!time!unsafe!ffi{
+let v=match json.parse(line){
+ok(x)=>x
+err(_)=>return some(error_reply(json.Value.Null,-32700,"parse error",none))
+}
+let id=v.get("id")
+let method=str_at(v,"method")
+let params=v.get("params").unwrap_or(obj([]))
+let asked=match params.get("_meta"){
+some(m)=>str_at(m,"io.modelcontextprotocol/protocolVersion")
+none=>none
+}
+let modern=asked.is_some()
+if method.is_none(){
+// A response, or something that is not a request: nothing to answer unless it has an id and is malformed.
+return match id{
+some(i)=>if v.get("result").is_some()or v.get("error").is_some(){none}else{some(error_reply(i,-32600,"invalid request",none))}
+none=>none
+}
+}
+let m=method.unwrap_or("")
+// A notification (`notifications/initialized`, `notifications/cancelled`) has no id and no answer.
+let reply_to=match id{
+some(i)=>i
+none=>return none
+}
+if modern and not versions().contains(asked.unwrap_or("")){
+return some(error_reply(reply_to,-32022,"Unsupported protocol version",some(obj([("supported",version_list()),("requested",text(asked.unwrap_or("")))]))))
+}
+if m=="initialize"{
+let wanted=str_at(params,"protocolVersion").unwrap_or("")
+let chosen=if versions().contains(wanted)and wanted!="2026-07-28"{wanted}else{"2025-11-25"}
+return some(result_reply(reply_to,[("protocolVersion",text(chosen)),("capabilities",capabilities()),("serverInfo",server_info()),("instructions",text(INSTRUCTIONS))],false))
+}
+if m=="server/discover"{
+return some(result_reply(reply_to,[("supportedVersions",version_list()),("capabilities",capabilities()),("_meta",obj([("io.modelcontextprotocol/serverInfo",server_info())])),("instructions",text(INSTRUCTIONS))],true))
+}
+if m=="ping"{
+return some(result_reply(reply_to,[],modern))
+}
+if m=="tools/list"{
+return some(result_reply(reply_to,[("tools",json.Value.Items(tools()))],modern))
+}
+if m=="tools/call"{
+let name=match str_at(params,"name"){
+some(t)=>t
+none=>return some(error_reply(reply_to,-32602,"missing tool name",none))
+}
+var known=false
+for t in tools(){
+if str_at(t,"name").unwrap_or("")==name{
+known=true
+}
+}
+if not known{
+return some(error_reply(reply_to,-32602,"Unknown tool: {name}",none))
+}
+let a=params.get("arguments").unwrap_or(obj([]))
+let answer=call(c,name,a)
+let max=int_at(a,"max_chars").unwrap_or(DEFAULT_CHARS)
+let offset=int_at(a,"offset").unwrap_or(0)
+let shown=if answer.failed{answer.body}else{clip(answer.body,offset,if max<200{200}else{max})}
+return some(result_reply(reply_to,[("content",json.Value.Items([obj([("type",text("text")),("text",text(shown))])])),("isError",json.Value.Boolean(answer.failed))],modern))
+}
+some(error_reply(reply_to,-32601,"Method not found: {m}",none))
+}
+// One line of input, without its line break; `none` at the end of the input.
+fn read_message()->Opt[Str]!unsafe!ffi{
+var bytes:List[Int]=[]
+unsafe{
+loop{
+let c=getchar()
+if c<0{
+if bytes.is_empty(){
+return none
+}
+break
+}
+if c==10{
+break
+}
+bytes.push(c.to[Int]())
+}
+}
+while not bytes.is_empty()and bytes[bytes.len()-1]==13{
+let _gone=bytes.pop()
+}
+some(lsp.text_of(bytes))
+}
+/// `mcp [--exe PATH]`: serve until the end of the input.
+pub fn cli(args:List[Str])!fs!env!io!time!net!unsafe!ffi{
+var exe=env.get("SIQ_EXE").unwrap_or("siq")
+for k in 0..args.len(){
+if args[k]=="--exe"and k+1<args.len(){
+exe=args[k+1]
+}
+}
+let base=make_base()
+var n=0
+loop{
+let line=match read_message(){
+some(l)=>l
+none=>{
+let _gone=fs.remove(base)
+proc.quit(0)
+return
+}
+}
+if line.trim().is_empty(){
+continue
+}
+n+=1
+match handle(Cx{exe:exe,base:base,n:n},line){
+some(reply)=>lsp.write_text("{reply}\n")
+none=>{}
+}
+unsafe{
+let nothing:Ptr[U8]=Ptr.null()
+let _f=fflush(nothing)
+}
+}
+}

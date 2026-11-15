@@ -82,6 +82,22 @@ bin/siq check --json examples/errors.sq
 
 The test suite (`cd compiler && cargo test --release`; cargo only runs it) builds the compiler from `selfhost/` with `bin/siq` (or the seed named by `SIQ_SEED`), lets that build itself, and drives the result through its command line (`SIQ=path` names another compiler to test); outputs are compared with the recordings in `compiler/tests/expect`, executables with what the interpreter does, and the compiler with itself (stage 2 = stage 3 for every target).
 
+## For agents
+
+Models that have never seen Siqod learn it in layers (`siq topic`: the core in about 1,300 tokens, then topic sheets such as `siq topic collections`; `llms.txt` points at them and at `corpus/`, 142 verified programs with their expected output) and use the compiler as a tool through `siq mcp`, a Model Context Protocol server over standard input and output (protocol versions 2024-11-05 to 2026-07-28). Tools: `check` (one line per finding with its fix, or full JSON), `fix`, `ctx`, `api`, `query`, `explain`, `topic`, `run`, `test`, `fmt`, `build`; long output is cut at `max_chars` (default 8,000) with the `offset` that continues. Programs may be given as `path` or as `source` text.
+
+For Claude Code, put this in `.mcp.json` at the root of a project (or run `claude mcp add siqod -- siq mcp`); other clients take the same command:
+
+```json
+{
+  "mcpServers": {
+    "siqod": { "command": "siq", "args": ["mcp"] }
+  }
+}
+```
+
+`siq` must be on the path of the client; otherwise give its full path as `command`, or pass `"args": ["mcp", "--exe", "/full/path/siq"]` (the server starts `siq` as a child for each call; `SIQ_EXE` names it too). `run` and `test` execute the program given: a program that never ends keeps the call waiting.
+
 ## Documentation
 
 - [Language design](docs/design.md)
