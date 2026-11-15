@@ -123,7 +123,40 @@ pub fn scratch(tag: &str) -> PathBuf {
 
 /// `siq ARGS` in `dir`.
 pub fn siq_in(dir: &Path, args: &[&str]) -> Out {
-    out_of(Command::new(siq()).current_dir(dir).args(args).output().unwrap())
+    out_of(output_within(Command::new(siq()).current_dir(dir).args(args)).unwrap())
+}
+
+/// The seconds a program the tests start may run (`SIQ_TEST_LIMIT`, else 600).
+fn limit() -> u64 {
+    std::env::var("SIQ_TEST_LIMIT").ok().and_then(|s| s.parse().ok()).unwrap_or(600)
+}
+
+/// `cmd.output()`, but the program is killed, and the test fails, once it has run longer than the limit: a
+/// program that hangs fails its test instead of stopping the suite.
+pub fn output_within(cmd: &mut Command) -> std::io::Result<Output> {
+    use std::process::Stdio;
+    let child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let pid = child.id();
+    let (done, wait) = std::sync::mpsc::channel::<()>();
+    let secs = limit();
+    let watch = std::thread::spawn(move || {
+        if wait.recv_timeout(std::time::Duration::from_secs(secs)) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            let _ = if cfg!(windows) {
+                Command::new("taskkill").args(["/F", "/T", "/PID", &pid.to_string()]).output()
+            } else {
+                Command::new("kill").args(["-9", &pid.to_string()]).output()
+            };
+            true
+        } else {
+            false
+        }
+    });
+    let out = child.wait_with_output();
+    let _ = done.send(());
+    if watch.join().unwrap_or(false) {
+        panic!("{:?} was killed after running for {secs} s (SIQ_TEST_LIMIT)", cmd);
+    }
+    out
 }
 
 /// `src` written as `name` in a new directory, which is returned.
@@ -222,7 +255,7 @@ pub fn build_target_with(name: &str, src: &str, target: &str, flags: &[&str]) ->
 pub fn run_exe(path: &Path, args: &[&str]) -> Output {
     let mut tries = 0;
     loop {
-        match Command::new(path).args(args).output() {
+        match output_within(Command::new(path).args(args)) {
             Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 50 => {
                 tries += 1;
                 std::thread::sleep(std::time::Duration::from_millis(20));

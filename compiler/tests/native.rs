@@ -407,7 +407,7 @@ fn on_threads(name: &str, src: &str, want: &str) {
     let path = exe(name, src);
     for threads in ["2", "4", "8"] {
         for round in 0..3 {
-            let out = Command::new(&path).env("SIQ_THREADS", threads).output().unwrap();
+            let out = common::output_within(Command::new(&path).env("SIQ_THREADS", threads)).unwrap();
             let err = String::from_utf8_lossy(&out.stderr).into_owned();
             assert_eq!((out.status.code(), err.as_str()), (Some(0), ""), "{name} on {threads} threads, run {round}");
             assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), want, "{name} on {threads} threads, run {round}");
@@ -425,7 +425,7 @@ fn tasks_run_on_several_threads() {
     // A deadlock is still found, and a failing task still ends the program.
     let path = exe("threads_deadlock", "use std.task\npub fn main() !async {\n    let ch: task.Channel[Int] = task.channel()\n    task.scope(|s| {\n        let _h = s.spawn(|| task.sleep(5))\n    })\n    let _x = ch.recv()\n}\n");
     for threads in ["2", "8"] {
-        let out = Command::new(&path).env("SIQ_THREADS", threads).output().unwrap();
+        let out = common::output_within(Command::new(&path).env("SIQ_THREADS", threads)).unwrap();
         let err = String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n");
         assert_eq!(out.status.code(), Some(101), "{err}");
         assert!(err.starts_with("error: deadlock: every task is waiting\n"), "{err}");
@@ -792,7 +792,52 @@ fn sleeps_and_time_limits_on_sockets() {
 #[test]
 fn http_keep_alive_chunked_bodies_and_a_server_with_a_task_per_connection() {
     let out = same("http-keepalive", include_str!("lib/http_keepalive.sq"));
-    assert_eq!(out, "1 answer 1, answer 2, answer 3\n2 answer 1, answer 2\n2 answers (true true), closed: true\n40 of 40\ntrue\nPUT 5000 chunked, GET 0 -, POST /e go\nNet(Timeout)\n");
+    assert_eq!(out, KEEPALIVE);
+}
+
+const KEEPALIVE: &str = "1 answer 1, answer 2, answer 3\n2 answer 1, answer 2\n2 answers (true true), closed: true\n40 of 40\ntrue\nPUT 5000 chunked, GET 0 -, POST /e go\nNet(Timeout)\n";
+
+/// The keep-alive program does not depend on how fast it runs. Under heavy load it once hung: `serve`, which
+/// stops once no connection came for two seconds, had stopped before the last clients connected, and they
+/// waited for an answer without a limit. Now the whole program stops for 2.5 s while answering the first
+/// request (as a process the system does not run for a while), and copies of it run at once, natively on one
+/// and on four threads and in the interpreter: each prints the same, and none hangs (the tests kill a
+/// program that runs too long).
+#[test]
+fn http_keep_alive_survives_stalls_and_crowds() {
+    let src = include_str!("lib/http_keepalive.sq");
+    let stalled = src.replace("use std.task\n", "use std.task\nuse std.time\n").replace(
+        "fn handle(req:http.Request)->http.Response{\n",
+        "fn handle(req:http.Request)->http.Response!time{\nif req.path==\"/one\"{\ntime.sleep(time.Duration.from_millis(2500))\n}\n",
+    );
+    assert_ne!(stalled, src);
+    let stalled: &'static str = Box::leak(stalled.into_boxed_str());
+    assert_eq!(same("http-stalled", stalled), KEEPALIVE);
+    let path = exe("http-crowd", src);
+    let dir = common::program("t.sq", src);
+    std::thread::scope(|s| {
+        let mut runs = Vec::new();
+        for k in 0..12 {
+            let (path, dir) = (&path, &dir);
+            runs.push(s.spawn(move || {
+                let o = if k < 4 {
+                    common::output_within(Command::new(common::siq()).current_dir(dir).args(["run", "t.sq"]))
+                } else {
+                    common::output_within(Command::new(path).env("SIQ_THREADS", if k < 8 { "1" } else { "4" }))
+                }
+                .unwrap();
+                (k, o)
+            }));
+        }
+        for r in runs {
+            let (k, o) = r.join().unwrap();
+            let err = String::from_utf8_lossy(&o.stderr).into_owned();
+            assert_eq!((o.status.code(), err.as_str()), (Some(0), ""), "copy {k}");
+            assert_eq!(String::from_utf8_lossy(&o.stdout).replace("\r\n", "\n"), KEEPALIVE, "copy {k}");
+        }
+    });
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// IPv6 (R.4b): a listener and a connection on `::1`, HTTP to `http://[::1]:port/`, URLs with

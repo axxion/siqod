@@ -97,7 +97,7 @@ fn the_interpreter_sees_no_difference() {
 }
 
 fn siq(args: &[&str]) -> std::process::Output {
-    std::process::Command::new(common::siq()).args(args).output().unwrap()
+    common::output_within(std::process::Command::new(common::siq()).args(args)).unwrap()
 }
 
 /// Native executables built with and without the optimizer behave the same (with leak checking).
