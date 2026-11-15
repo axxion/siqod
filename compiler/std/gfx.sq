@@ -834,18 +834,923 @@ let a=sa+gfx.div255(((d>>24)&255)*inv)
 px[i]=(r|(g<<8)|(b<<16)|(a<<24)).to[U32]()
 }
 }
-/// Paints on an image: the current transform, a clip box of pixels, and the fill of paths with a colour.
+// ---- Pixels: scaling, source-over, and blending in linear light ----
+// Every channel of the premultiplied pixel `s` multiplied by `c / 255`.
+fn scale_px(s:Int,c:Int)->Int{
+if c>=255{
+return s
+}
+if c<=0{
+return 0
+}
+gfx.div255((s&255)*c)|(gfx.div255(((s>>8)&255)*c)<<8)|(gfx.div255(((s>>16)&255)*c)<<16)|(gfx.div255((s>>24)*c)<<24)
+}
+// The premultiplied pixel `s` over the premultiplied pixel `d`.
+fn over_px(d:Int,s:Int)->Int{
+let sa=s>>24
+if sa==255{
+return s
+}
+if sa==0{
+return d
+}
+let inv=255-sa
+let r=(s&255)+gfx.div255((d&255)*inv)
+let g=((s>>8)&255)+gfx.div255(((d>>8)&255)*inv)
+let b=((s>>16)&255)+gfx.div255(((d>>16)&255)*inv)
+let a=sa+gfx.div255((d>>24)*inv)
+r|(g<<8)|(b<<16)|(a<<24)
+}
+// A colour channel of a premultiplied pixel divided by its alpha again.
+fn unp(c:Int,a:Int)->Int{
+let v=(c*255+a/2)/a
+if v>255{255}else{v}
+}
+// The sRGB byte nearest to the linear value `l` (0..=65535): `dec` holds the linear value of each byte.
+fn enc_of(dec:List[Int],l:Int)->Int{
+var lo=0
+var hi=255
+while lo<hi{
+let mid=(lo+hi+1)/2
+if dec[mid]<=l{
+lo=mid
+}else{
+hi=mid-1
+}
+}
+if lo<255 and l-dec[lo]>dec[lo+1]-l{lo+1}else{lo}
+}
+// The premultiplied pixel `s` over `d` in linear light: the colours are decoded from sRGB, mixed by their
+// alphas, and encoded again (the pixels stay sRGB-encoded and premultiplied).
+fn over_lin(dec:List[Int],d:Int,s:Int)->Int{
+let sa=s>>24
+if sa==255{
+return s
+}
+if sa==0{
+return d
+}
+let da=d>>24
+if da==0{
+return s
+}
+let den=sa*255+da*(255-sa)
+let oa=sa+gfx.div255(da*(255-sa))
+var out=oa<<24
+for k in 0..3{
+let ls=dec[gfx.unp((s>>(8*k))&255,sa)]
+let ld=dec[gfx.unp((d>>(8*k))&255,da)]
+let l=(ls*sa*255+ld*da*(255-sa)+den/2)/den
+out=out|(gfx.div255(gfx.enc_of(dec,l)*oa)<<(8*k))
+}
+out
+}
+/// The linear value (0 to 65535) of each sRGB byte: `65535 * ((c + 0.055) / 1.055) ^ 2.4` for `c = byte / 255`
+/// (`c / 12.92` below 0.04045), rounded. Blending in linear light (`Canvas.linear`) uses it.
+pub fn srgb_to_linear()->List[Int]{
+[0,20,40,60,80,99,119,139,159,179,199,219,241,264,288,313,340,367,396,427,458,491,526,562,599,637,677,718,761,805,851,898,947,997,1048,1101,1156,1212,1270,1330,1391,1453,1517,1583,1651,1720,1790,1863,1937,2013,2090,2170,2250,2333,2418,2504,2592,2681,2773,2866,2961,3058,3157,3258,3360,3464,3570,3678,3788,3900,4014,4129,4247,4366,4488,4611,4736,4864,4993,5124,5257,5392,5530,5669,5810,5953,6099,6246,6395,6547,6700,6856,7014,7174,7335,7500,7666,7834,8004,8177,8352,8528,8708,8889,9072,9258,9445,9635,9828,10022,10219,10417,10619,10822,11028,11235,11446,11658,11873,12090,12309,12530,12754,12980,13209,13440,13673,13909,14146,14387,14629,14874,15122,15371,15623,15878,16135,16394,16656,16920,17187,17456,17727,18001,18277,18556,18837,19121,19407,19696,19987,20281,20577,20876,21177,21481,21787,22096,22407,22721,23038,23357,23678,24002,24329,24658,24990,25325,25662,26001,26344,26688,27036,27386,27739,28094,28452,28813,29176,29542,29911,30282,30656,31033,31412,31794,32179,32567,32957,33350,33745,34143,34544,34948,35355,35764,36176,36591,37008,37429,37852,38278,38706,39138,39572,40009,40449,40891,41337,41785,42236,42690,43147,43606,44069,44534,45002,45473,45947,46423,46903,47385,47871,48359,48850,49344,49841,50341,50844,51349,51858,52369,52884,53401,53921,54445,54971,55500,56032,56567,57105,57646,58190,58737,59287,59840,60396,60955,61517,62082,62650,63221,63795,64372,64952,65535]
+}
+// ---- Paints: gradients and images ----
+/// What a gradient or a pattern does outside its own extent: stay at the last colour (`Pad`), start again (`Repeat`),
+/// or run back and forth (`Reflect`). A pattern may also be `Clear` outside its image.
+@derive(Eq,Show)
+pub enum Spread{
+Pad
+Repeat
+Reflect
+Clear
+}
+/// A colour stop of a gradient: a position from 0 to 1 and the colour there.
+@derive(Eq,Show)
+pub struct Stop{
+pub at:Float
+pub color:gfx.Color
+}
+/// A gradient from colour stops along a line (`Gradient.linear`) or around a point (`Gradient.radial`). The stops are
+/// resolved into 1024 premultiplied colours (the colour of a position is the one of the 1024th part it lies in; the
+/// colours are mixed premultiplied, in encoded sRGB values, each channel `(a * (65536 - w) + b * w + 32768) >> 16`
+/// with `w` the position between the stops in 1/65536).
+pub struct Gradient{
+radial:Bool
+x0:Float
+y0:Float
+x1:Float
+y1:Float
+r0:Float
+r1:Float
+spread:gfx.Spread
+lut:Buf[U32]
+}
+// The ramp of 1024 premultiplied colours for a list of stops (sorted here by position, kept in order when equal).
+fn ramp(stops:List[gfx.Stop])->Buf[U32]{
+var lut:Buf[U32]=Buf.new(1024)
+var s:List[gfx.Stop]=[]
+for st in stops{
+var p=st.at
+if not(p>0.0){
+p=0.0
+}
+if p>1.0{
+p=1.0
+}
+var k=s.len()
+s.push(gfx.Stop{at:p,color:st.color})
+while k>0 and s[k-1].at>p{
+s[k]=s[k-1]
+s[k-1]=gfx.Stop{at:p,color:st.color}
+k-=1
+}
+}
+if s.is_empty(){
+return lut
+}
+for i in 0..1024{
+let t=(i.to[Float]()+0.5)/1024.0
+var k=0
+while k<s.len()and s[k].at<=t{
+k+=1
+}
+if k==0{
+lut[i]=s[0].color.pixel().to[U32]()
+}else if k==s.len(){
+lut[i]=s[k-1].color.pixel().to[U32]()
+}else{
+let a=s[k-1].color.pixel()
+let b=s[k].color.pixel()
+let span=s[k].at-s[k-1].at
+let w=gfx.fx16((t-s[k-1].at)/span)
+var out=0
+for c in 0..4{
+let ca=(a>>(8*c))&255
+let cb=(b>>(8*c))&255
+out=out|((((ca*(65536-w)+cb*w+32768)>>16)&255)<<(8*c))
+}
+lut[i]=out.to[U32]()
+}
+}
+lut
+}
+// `v` (0..=1) in 1/65536, rounded.
+fn fx16(v:Float)->Int{
+if not(v>0.0){
+return 0
+}
+if v>=1.0{
+return 65536
+}
+(v*65536.0+0.5).to[Int]()
+}
+impl gfx.Gradient{
+/// A gradient that runs from `x0`, `y0` (position 0) to `x1`, `y1` (position 1), constant across.
+pub fn linear(x0:Float,y0:Float,x1:Float,y1:Float,stops:List[gfx.Stop])->gfx.Gradient{
+gfx.Gradient{radial:false,x0:x0,y0:y0,x1:x1,y1:y1,r0:0.0,r1:0.0,spread:gfx.Spread.Pad,lut:gfx.ramp(stops)}
+}
+/// A gradient from the circle of radius `r0` (position 0) to the circle of radius `r1` (position 1) around `cx`, `cy`.
+pub fn radial(cx:Float,cy:Float,r0:Float,r1:Float,stops:List[gfx.Stop])->gfx.Gradient{
+gfx.Gradient{radial:true,x0:cx,y0:cy,x1:0.0,y1:0.0,r0:r0,r1:r1,spread:gfx.Spread.Pad,lut:gfx.ramp(stops)}
+}
+/// The same gradient outside its extent as `spread` says (`Clear` is `Pad` here).
+pub fn with_spread(self,spread:gfx.Spread)->gfx.Gradient{
+gfx.Gradient{radial:self.radial,x0:self.x0,y0:self.y0,x1:self.x1,y1:self.y1,r0:self.r0,r1:self.r1,spread:spread,lut:self.lut}
+}
+}
+/// An image as a paint: `image` pixels placed by `transform` (image pixels to canvas units), read nearest or
+/// bilinear (the four pixels around the point, in 1/256 weights), and what lies outside it as `spread` says.
+pub struct Pattern{
+image:gfx.Image
+transform:gfx.Transform
+bilinear:Bool
+spread:gfx.Spread
+alpha:Int
+}
+impl gfx.Pattern{
+/// The image placed at the origin at its own size, read nearest, repeated nowhere (`Clear` outside), opaque.
+pub fn new(image:gfx.Image)->gfx.Pattern{
+gfx.Pattern{image:image,transform:gfx.Transform.identity(),bilinear:false,spread:gfx.Spread.Clear,alpha:255}
+}
+/// The same pattern placed by `t` (image pixels to canvas units).
+pub fn with_transform(self,t:gfx.Transform)->gfx.Pattern{
+gfx.Pattern{image:self.image,transform:t,bilinear:self.bilinear,spread:self.spread,alpha:self.alpha}
+}
+/// The same pattern read bilinear (`true`) or nearest.
+pub fn with_bilinear(self,bilinear:Bool)->gfx.Pattern{
+gfx.Pattern{image:self.image,transform:self.transform,bilinear:bilinear,spread:self.spread,alpha:self.alpha}
+}
+/// The same pattern outside its image as `spread` says.
+pub fn with_spread(self,spread:gfx.Spread)->gfx.Pattern{
+gfx.Pattern{image:self.image,transform:self.transform,bilinear:self.bilinear,spread:spread,alpha:self.alpha}
+}
+/// The same pattern with every pixel multiplied by `alpha` / 255.
+pub fn with_alpha(self,alpha:Int)->gfx.Pattern{
+gfx.Pattern{image:self.image,transform:self.transform,bilinear:self.bilinear,spread:self.spread,alpha:gfx.byte(alpha)}
+}
+}
+/// What a fill puts on the pixels it covers.
+pub enum Paint{
+Solid(gfx.Color)
+Gradient(gfx.Gradient)
+Pattern(gfx.Pattern)
+}
+// A paint made ready for a canvas transform: the source pixel at any pixel, from integers derived once.
+struct Source{
+kind:Int
+solid:Int
+lut:Buf[U32]
+spread:Int
+ta:Int
+tb:Int
+tc:Int
+va:Int
+vb:Int
+vc:Int
+ia:Float
+ib:Float
+ic:Float
+id:Float
+ie:Float
+jf:Float
+cx:Float
+cy:Float
+r0:Float
+inv:Float
+ipx:Buf[U32]
+iw:Int
+ih:Int
+bilinear:Bool
+alpha:Int
+}
+// A coefficient in 1/2^32 (or the given scale) limited to what the pixel arithmetic can hold.
+fn coef(v:Float,scale:Float,limit:Float)->Int{
+if not(v==v)or v>limit or v<-limit{
+return 0
+}
+let s=v*scale
+let t=s.to[Int]()
+if t.to[Float]()>s{t-1}else{t}
+}
+fn spread_code(s:gfx.Spread)->Int{
+if s==gfx.Spread.Pad{0}else if s==gfx.Spread.Repeat{1}else if s==gfx.Spread.Reflect{2}else{3}
+}
+impl gfx.Source{
+// A solid colour.
+fn solid(c:gfx.Color)->gfx.Source{
+gfx.Source{kind:0,solid:c.pixel(),lut:Buf.new(0),spread:0,ta:0,tb:0,tc:0,va:0,vb:0,vc:0,ia:0.0,ib:0.0,ic:0.0,id:0.0,ie:0.0,jf:0.0,cx:0.0,cy:0.0,r0:0.0,inv:0.0,ipx:Buf.new(0),iw:0,ih:0,bilinear:false,alpha:255}
+}
+// A gradient or a pattern under the canvas transform `t`.
+fn make(paint:gfx.Paint,t:gfx.Transform)->gfx.Source{
+match paint{
+Solid(c)=>gfx.Source.solid(c)
+Gradient(g)=>{
+var s=gfx.Source.solid(gfx.Color.rgba(0,0,0,0))
+s.kind=if g.radial{2}else{1}
+s.lut=g.lut
+s.spread=gfx.spread_code(g.spread)
+match t.invert(){
+none=>{
+s.kind=0
+}
+some(v)=>{
+if g.radial{
+s.ia=v.a
+s.ib=v.b
+s.ic=v.c
+s.id=v.d
+s.ie=v.e
+s.jf=v.f
+s.cx=g.x0
+s.cy=g.y0
+s.r0=g.r0
+let w=g.r1-g.r0
+s.inv=if w!=0.0{1.0/w}else{0.0}
+}else{
+let dx=g.x1-g.x0
+let dy=g.y1-g.y0
+let l2=dx*dx+dy*dy
+if l2>0.0{
+let ta=(v.a*dx+v.b*dy)/l2
+let tb=(v.c*dx+v.d*dy)/l2
+let tc=(((v.e-g.x0)*dx+(v.f-g.y0)*dy)/l2)+(ta*0.5+tb*0.5)
+s.ta=gfx.coef(ta,4294967296.0,10000.0)
+s.tb=gfx.coef(tb,4294967296.0,10000.0)
+s.tc=gfx.coef(tc,4294967296.0,1000000.0)
+}else{
+s.tc=4294967296
+}
+}
+}
+}
+s
+}
+Pattern(p)=>{
+var s=gfx.Source.solid(gfx.Color.rgba(0,0,0,0))
+s.kind=3
+s.spread=gfx.spread_code(p.spread)
+s.ipx=p.image.px
+s.iw=p.image.width
+s.ih=p.image.height
+s.bilinear=p.bilinear
+s.alpha=p.alpha
+match p.transform.then(t).invert(){
+none=>{
+s.kind=0
+}
+some(v)=>{
+s.ta=gfx.coef(v.a,16777216.0,1000.0)
+s.tb=gfx.coef(v.c,16777216.0,1000.0)
+s.tc=gfx.coef(v.e+(v.a*0.5+v.c*0.5),16777216.0,10000000.0)
+s.va=gfx.coef(v.b,16777216.0,1000.0)
+s.vb=gfx.coef(v.d,16777216.0,1000.0)
+s.vc=gfx.coef(v.f+(v.b*0.5+v.d*0.5),16777216.0,10000000.0)
+}
+}
+s
+}
+}
+}
+}
+// The index (0..=1023) of a position in 1/2^32 of the ramp, by the spread.
+fn ramp_index(u:Int,spread:Int)->Int{
+if spread==0 or spread==3{
+if u<=0{
+return 0
+}
+if u>=4294967296{
+return 1023
+}
+return u>>22
+}
+if spread==1{
+return(u&4294967295)>>22
+}
+var m=u&8589934591
+if m>=4294967296{
+m=8589934591-m
+}
+m>>22
+}
+// A coordinate of a pattern (in 1/2^24 pixel) as a pixel index in 0..n, by the spread; -1 for outside.
+fn tile(c:Int,n:Int,spread:Int)->Int{
+if c>=0 and c<n{
+return c
+}
+if spread==1{
+let m=c%n
+return if m<0{m+n}else{m}
+}
+if spread==2{
+let m=c%(2*n)
+let q=if m<0{m+2*n}else{m}
+return if q<n{q}else{2*n-1-q}
+}
+if spread==0{
+return if c<0{0}else{n-1}
+}
+-1
+}
+impl gfx.Source{
+// The pattern's pixel at integer coordinates, by the spread (0 outside for `Clear`).
+fn texel(self,ix:Int,iy:Int)->Int{
+let x=gfx.tile(ix,self.iw,self.spread)
+let y=gfx.tile(iy,self.ih,self.spread)
+if x<0 or y<0{
+return 0
+}
+self.ipx[y*self.iw+x].to[Int]()
+}
+// The source pixel (premultiplied) at the pixel `x`, `y`.
+fn at(self,x:Int,y:Int)->Int{
+if self.kind==0{
+return self.solid
+}
+if self.kind==1{
+return self.lut[gfx.ramp_index(self.ta*x+self.tb*y+self.tc,self.spread)].to[Int]()
+}
+if self.kind==2{
+let px=x.to[Float]()+0.5
+let py=y.to[Float]()+0.5
+let ux=(self.ia*px+self.ic*py)+self.ie-self.cx
+let uy=(self.ib*px+self.id*py)+self.jf-self.cy
+let t=(math.sqrt(ux*ux+uy*uy)-self.r0)*self.inv
+if not(t==t)or t<-1000000000000.0{
+return self.lut[0].to[Int]()
+}
+if t>1000000000000.0{
+return self.lut[1023].to[Int]()
+}
+var tt=t
+if self.spread==1{
+tt=t-gfx.floor_f(t)
+}else if self.spread==2{
+let m=t-2.0*gfx.floor_f(t/2.0)
+tt=if m>1.0{2.0-m}else{m}
+}
+if tt<0.0{
+tt=0.0
+}
+if tt>1.0{
+tt=1.0
+}
+let i=(tt*1024.0).to[Int]()
+return self.lut[if i>1023{1023}else{i}].to[Int]()
+}
+// A pattern: the point of the image under the pixel's centre, in 1/2^24 pixel.
+let ux=self.ta*x+self.tb*y+self.tc
+let vy=self.va*x+self.vb*y+self.vc
+var s=0
+if self.bilinear{
+let uu=ux-8388608
+let vv=vy-8388608
+let x0=uu>>24
+let y0=vv>>24
+let fx=(uu>>16)&255
+let fy=(vv>>16)&255
+let p00=self.texel(x0,y0)
+let p10=self.texel(x0+1,y0)
+let p01=self.texel(x0,y0+1)
+let p11=self.texel(x0+1,y0+1)
+let w00=(256-fx)*(256-fy)
+let w10=fx*(256-fy)
+let w01=(256-fx)*fy
+let w11=fx*fy
+for c in 0..4{
+let sh=8*c
+let v=(((p00>>sh)&255)*w00+((p10>>sh)&255)*w10+((p01>>sh)&255)*w01+((p11>>sh)&255)*w11+32768)>>16
+s=s|(v<<sh)
+}
+}else{
+s=self.texel(ux>>24,vy>>24)
+}
+gfx.scale_px(s,self.alpha)
+}
+}
+// The least integer not above `x` (for |x| < 2^52).
+fn floor_f(x:Float)->Float{
+let t=x.to[Int]().to[Float]()
+if t>x{t-1.0}else{t}
+}
+// ---- Strokes ----
+/// How two segments of a stroke meet on the outside of a corner: a point (`Miter`, a bevel past the miter limit),
+/// an arc (`Round`) or a flat cut (`Bevel`).
+@derive(Eq,Show)
+pub enum Join{
+Miter
+Round
+Bevel
+}
+/// How an open end of a stroke finishes: flat at the end (`Butt`), with a half circle (`Round`) or a half square
+/// (`Square`) beyond it.
+@derive(Eq,Show)
+pub enum Cap{
+Butt
+Round
+Square
+}
+/// How to stroke a path: the `width` of the line, the `join`, the `cap`, the `miter_limit` (the longest miter as a
+/// multiple of the width), and a dash pattern: alternating lengths of drawn and skipped parts (`dashes`, repeated
+/// for as long as the path goes, starting `dash_offset` into the pattern; an odd list is used twice, one with a
+/// zero, negative or NaN length or a total of nothing draws a solid line).
+pub struct Stroke{
+pub width:Float
+pub join:gfx.Join
+pub cap:gfx.Cap
+pub miter_limit:Float
+pub dashes:List[Float]
+pub dash_offset:Float
+}
+impl gfx.Stroke{
+/// A solid line of `width` with mitered corners (limit 4) and butt ends.
+pub fn new(width:Float)->gfx.Stroke{
+gfx.Stroke{width:width,join:gfx.Join.Miter,cap:gfx.Cap.Butt,miter_limit:4.0,dashes:[],dash_offset:0.0}
+}
+/// The same stroke with corners of `join`.
+pub fn with_join(self,join:gfx.Join)->gfx.Stroke{
+gfx.Stroke{width:self.width,join:join,cap:self.cap,miter_limit:self.miter_limit,dashes:self.dashes,dash_offset:self.dash_offset}
+}
+/// The same stroke with ends of `cap`.
+pub fn with_cap(self,cap:gfx.Cap)->gfx.Stroke{
+gfx.Stroke{width:self.width,join:self.join,cap:cap,miter_limit:self.miter_limit,dashes:self.dashes,dash_offset:self.dash_offset}
+}
+/// The same stroke with another miter limit.
+pub fn with_miter_limit(self,limit:Float)->gfx.Stroke{
+gfx.Stroke{width:self.width,join:self.join,cap:self.cap,miter_limit:limit,dashes:self.dashes,dash_offset:self.dash_offset}
+}
+/// The same stroke, dashed.
+pub fn with_dashes(self,dashes:List[Float],offset:Float)->gfx.Stroke{
+gfx.Stroke{width:self.width,join:self.join,cap:self.cap,miter_limit:self.miter_limit,dashes:dashes,dash_offset:offset}
+}
+}
+// A run of points of a flattened path, x then y each, and whether it ends where it starts.
+struct Poly{
+pts:List[Float]
+closed:Bool
+}
+// The points of a path as polylines in its own units (curves cut within `tol`), a point equal to the one before it
+// left out.
+fn polylines(path:gfx.Path,tol:Float)->List[gfx.Poly]{
+var out:List[gfx.Poly]=[]
+var cur:List[Float]=[]
+var drawn=false
+var pi=0
+var t2=tol
+if not(t2>0.0){
+t2=0.05
+}
+for v in path.verbs{
+if v==gfx.MOVE{
+if cur.len()>2 or(not cur.is_empty()and drawn){
+out.push(gfx.Poly{pts:cur,closed:false})
+}
+cur=[path.pts[pi],path.pts[pi+1]]
+drawn=false
+pi+=2
+}else if v==gfx.LINE{
+gfx.add_pt(mut cur,path.pts[pi],path.pts[pi+1])
+drawn=true
+pi+=2
+}else if v==gfx.QUAD{
+let n=cur.len()
+let x0=cur[n-2]
+let y0=cur[n-1]
+let x1=path.pts[pi]
+let y1=path.pts[pi+1]
+let x2=path.pts[pi+2]
+let y2=path.pts[pi+3]
+pi+=4
+let ddx=x0-2.0*x1+x2
+let ddy=y0-2.0*y1+y2
+let k=gfx.segments(math.sqrt(math.sqrt(ddx*ddx+ddy*ddy)/(4.0*t2)))
+for i in 1..k{
+let t=i.to[Float]()/k.to[Float]()
+let u=1.0-t
+gfx.add_pt(mut cur,(u*u*x0+2.0*u*t*x1)+t*t*x2,(u*u*y0+2.0*u*t*y1)+t*t*y2)
+}
+gfx.add_pt(mut cur,x2,y2)
+drawn=true
+}else if v==gfx.CUBIC{
+let n=cur.len()
+let x0=cur[n-2]
+let y0=cur[n-1]
+let x1=path.pts[pi]
+let y1=path.pts[pi+1]
+let x2=path.pts[pi+2]
+let y2=path.pts[pi+3]
+let x3=path.pts[pi+4]
+let y3=path.pts[pi+5]
+pi+=6
+let ax=x0-2.0*x1+x2
+let ay=y0-2.0*y1+y2
+let bx=x1-2.0*x2+x3
+let by=y1-2.0*y2+y3
+let da=ax*ax+ay*ay
+let db=bx*bx+by*by
+let k=gfx.segments(math.sqrt(0.75*math.sqrt(if da>db{da}else{db})/t2))
+for i in 1..k{
+let t=i.to[Float]()/k.to[Float]()
+let u=1.0-t
+gfx.add_pt(mut cur,((u*u*u*x0+3.0*u*u*t*x1)+3.0*u*t*t*x2)+t*t*t*x3,((u*u*u*y0+3.0*u*u*t*y1)+3.0*u*t*t*y2)+t*t*t*y3)
+}
+gfx.add_pt(mut cur,x3,y3)
+drawn=true
+}else{
+if not cur.is_empty(){
+out.push(gfx.Poly{pts:cur,closed:true})
+let sx=cur[0]
+let sy=cur[1]
+cur=[sx,sy]
+drawn=false
+}
+}
+}
+if cur.len()>2 or(not cur.is_empty()and drawn){
+out.push(gfx.Poly{pts:cur,closed:false})
+}
+out
+}
+fn add_pt(mut pts:List[Float],x:Float,y:Float){
+let n=pts.len()
+if n>=2 and pts[n-2]==x and pts[n-1]==y{
+return
+}
+pts.push(x)
+pts.push(y)
+}
+// The polylines of a stroke with a dash pattern, as open polylines.
+fn dashed(polys:List[gfx.Poly],dashes:List[Float],offset:Float)->List[gfx.Poly]{
+var pat:List[Float]=[]
+var total=0.0
+for d in dashes{
+if not(d>=0.0)or d>1000000000.0{
+return polys
+}
+total+=d
+pat.push(d)
+}
+if pat.is_empty()or not(total>0.0){
+return polys
+}
+if pat.len()%2==1{
+for d in dashes{
+pat.push(d)
+}
+total*=2.0
+}
+// A pattern that would cut the path into more than 200000 dashes is not applied.
+var length=0.0
+for poly in polys{
+var k=2
+while k<poly.pts.len(){
+let ex=poly.pts[k]-poly.pts[k-2]
+let ey=poly.pts[k+1]-poly.pts[k-1]
+length+=math.sqrt(ex*ex+ey*ey)
+k+=2
+}
+}
+if not(length==length)or length/total*pat.len().to[Float]()>200000.0{
+return polys
+}
+var out:List[gfx.Poly]=[]
+for poly in polys{
+var pts=poly.pts
+if poly.closed and pts.len()>=4{
+pts.push(pts[0])
+pts.push(pts[1])
+}
+// Where in the pattern the start is: `offset` modulo the pattern length.
+var o=offset
+if not(o==o)or o>1000000000000.0 or o<-1000000000000.0{
+o=0.0
+}
+o=o-total*gfx.floor_f(o/total)
+var idx=0
+while o>pat[idx]{
+o-=pat[idx]
+idx=(idx+1)%pat.len()
+}
+var left=pat[idx]-o
+var on=idx%2==0
+var cur:List[Float]=[]
+if on{
+cur=[pts[0],pts[1]]
+}
+var i=2
+while i<pts.len(){
+let x0=pts[i-2]
+let y0=pts[i-1]
+let dx=pts[i]-x0
+let dy=pts[i+1]-y0
+let len=math.sqrt(dx*dx+dy*dy)
+var at=0.0
+while len-at>left{
+at+=left
+let px=x0+dx*(at/len)
+let py=y0+dy*(at/len)
+if on{
+gfx.add_pt(mut cur,px,py)
+out.push(gfx.Poly{pts:cur,closed:false})
+cur=[]
+}else{
+cur=[px,py]
+}
+on=not on
+idx=(idx+1)%pat.len()
+left=pat[idx]
+if out.len()>1000000{
+break
+}
+}
+left-=len-at
+if on{
+gfx.add_pt(mut cur,pts[i],pts[i+1])
+}
+i+=2
+}
+if on and cur.len()>=2{
+out.push(gfx.Poly{pts:cur,closed:false})
+}
+}
+out
+}
+// Adds an arc of radius `hw` around (`cx`, `cy`) from the direction `(ux, uy)` turning counter-clockwise to `(vx, vy)`
+// (a unit vector at most a half turn on) to a path, as one or two cubic curves; the path is at the first point.
+fn arc_turn(mut out:gfx.Path,cx:Float,cy:Float,ux:Float,uy:Float,vx:Float,vy:Float,hw:Float){
+let dot=ux*vx+uy*vy
+var mx=-uy
+var my=ux
+if dot>-0.999999999{
+mx=ux+vx
+my=uy+vy
+let l=math.sqrt(mx*mx+my*my)
+mx=mx/l
+my=my/l
+}
+gfx.arc_quarter(mut out,cx,cy,ux,uy,mx,my,hw)
+gfx.arc_quarter(mut out,cx,cy,mx,my,vx,vy,hw)
+}
+// One cubic for the arc from the direction `u` to `v` (counter-clockwise, at most a quarter turn).
+fn arc_quarter(mut out:gfx.Path,cx:Float,cy:Float,ux:Float,uy:Float,vx:Float,vy:Float,hw:Float){
+let c=ux*vx+uy*vy
+let s=ux*vy-uy*vx
+var t2=0.0
+if c>-0.999999999{
+t2=s/(1.0+c)
+}
+let k=(4.0/3.0)*(t2/(1.0+math.sqrt(1.0+t2*t2)))
+out.cubic_to(cx+hw*(ux-k*uy),cy+hw*(uy+k*ux),cx+hw*(vx+k*vy),cy+hw*(vy-k*vx),cx+hw*vx,cy+hw*vy)
+}
+// The corner at (`vx`, `vy`) for the side of a stroke whose offset runs from the unit vector `a` to `b`: outside
+// the turn (`a` turning counter-clockwise to `b`) a join, inside it a line through the corner.
+fn corner(mut out:gfx.Path,vx:Float,vy:Float,ax:Float,ay:Float,bx:Float,by:Float,hw:Float,join:gfx.Join,limit:Float){
+let cross=ax*by-ay*bx
+let dot=ax*bx+ay*by
+if cross==0.0 and dot>0.0{
+return
+}
+if cross>0.0 or(cross==0.0 and dot<0.0){
+if join==gfx.Join.Round{
+gfx.arc_turn(mut out,vx,vy,ax,ay,bx,by,hw)
+}else{
+if join==gfx.Join.Miter and 1.0+dot>=2.0/(limit*limit)and 1.0+dot>0.0{
+let k=hw/(1.0+dot)
+out.line_to(vx+k*(ax+bx),vy+k*(ay+by))
+}
+out.line_to(vx+hw*bx,vy+hw*by)
+}
+}else{
+out.line_to(vx,vy)
+out.line_to(vx+hw*bx,vy+hw*by)
+}
+}
+// A cap at (`vx`, `vy`), the offset going from `n` round the end (the direction `d`) to `-n`.
+fn cap_end(mut out:gfx.Path,vx:Float,vy:Float,nx:Float,ny:Float,dx:Float,dy:Float,hw:Float,cap:gfx.Cap){
+if cap==gfx.Cap.Round{
+gfx.arc_turn(mut out,vx,vy,nx,ny,-nx,-ny,hw)
+}else if cap==gfx.Cap.Square{
+out.line_to(vx+hw*(nx+dx),vy+hw*(ny+dy))
+out.line_to(vx+hw*(dx-nx),vy+hw*(dy-ny))
+out.line_to(vx-hw*nx,vy-hw*ny)
+}else{
+out.line_to(vx-hw*nx,vy-hw*ny)
+}
+}
+// The outline of one polyline stroked, appended to `out` as closed subpaths (all wound the same way, so that
+// non-zero fill takes their union).
+fn stroke_poly(mut out:gfx.Path,pts:List[Float],closed:Bool,hw:Float,st:gfx.Stroke){
+let n=pts.len()/2
+if n==1{
+if st.cap==gfx.Cap.Round{
+out.circle(pts[0],pts[1],hw)
+}else if st.cap==gfx.Cap.Square{
+out.rect(pts[0]-hw,pts[1]-hw,2.0*hw,2.0*hw)
+}
+return
+}
+let m=if closed{n}else{n-1}
+// The unit directions and left normals (the direction turned a quarter) of the segments.
+var dx:List[Float]=[]
+var dy:List[Float]=[]
+for i in 0..m{
+let j=(i+1)%n
+let ex=pts[2*j]-pts[2*i]
+let ey=pts[2*j+1]-pts[2*i+1]
+let l=math.sqrt(ex*ex+ey*ey)
+dx.push(ex/l)
+dy.push(ey/l)
+}
+if closed{
+// The left loop forward, then the right loop backward, each a closed subpath.
+out.move_to(pts[0]+hw*dy[m-1],pts[1]-hw*dx[m-1])
+gfx.corner(mut out,pts[0],pts[1],dy[m-1],-dx[m-1],dy[0],-dx[0],hw,st.join,st.miter_limit)
+for i in 0..m{
+let j=(i+1)%n
+out.line_to(pts[2*j]+hw*dy[i],pts[2*j+1]-hw*dx[i])
+if i<m-1{
+gfx.corner(mut out,pts[2*j],pts[2*j+1],dy[i],-dx[i],dy[i+1],-dx[i+1],hw,st.join,st.miter_limit)
+}
+}
+out.close()
+out.move_to(pts[0]-hw*dy[0],pts[1]+hw*dx[0])
+gfx.corner(mut out,pts[0],pts[1],-dy[0],dx[0],-dy[m-1],dx[m-1],hw,st.join,st.miter_limit)
+var i=m-1
+while i>=0{
+out.line_to(pts[2*i]-hw*dy[i],pts[2*i+1]+hw*dx[i])
+if i>0{
+gfx.corner(mut out,pts[2*i],pts[2*i+1],-dy[i],dx[i],-dy[i-1],dx[i-1],hw,st.join,st.miter_limit)
+}
+i-=1
+}
+out.close()
+return
+}
+out.move_to(pts[0]+hw*dy[0],pts[1]-hw*dx[0])
+for i in 0..m{
+out.line_to(pts[2*i+2]+hw*dy[i],pts[2*i+3]-hw*dx[i])
+if i<m-1{
+gfx.corner(mut out,pts[2*i+2],pts[2*i+3],dy[i],-dx[i],dy[i+1],-dx[i+1],hw,st.join,st.miter_limit)
+}
+}
+gfx.cap_end(mut out,pts[2*m],pts[2*m+1],dy[m-1],-dx[m-1],dx[m-1],dy[m-1],hw,st.cap)
+var k=m-1
+while k>=0{
+out.line_to(pts[2*k]-hw*dy[k],pts[2*k+1]+hw*dx[k])
+if k>0{
+gfx.corner(mut out,pts[2*k],pts[2*k+1],-dy[k],dx[k],-dy[k-1],dx[k-1],hw,st.join,st.miter_limit)
+}
+k-=1
+}
+gfx.cap_end(mut out,pts[0],pts[1],-dy[0],dx[0],-dx[0],-dy[0],hw,st.cap)
+out.close()
+}
+/// The outline of `path` stroked as `st`, in the path's own units, to be filled with non-zero winding: curves are
+/// cut within `tol` of the path, dashes laid along the lengths of the pieces, corners and ends finished as the
+/// stroke says. Subpaths of one point have round or square ends only.
+pub fn stroke_path(path:gfx.Path,st:gfx.Stroke,tol:Float)->gfx.Path{
+var out=gfx.Path.new()
+let hw=st.width/2.0
+if not(hw>0.0)or hw>1000000000.0{
+return out
+}
+var polys=gfx.polylines(path,tol)
+polys=gfx.dashed(polys,st.dashes,st.dash_offset)
+for p in polys{
+var pts=p.pts
+var closed=p.closed
+if closed and pts.len()>=4 and pts[0]==pts[pts.len()-2]and pts[1]==pts[pts.len()-1]{
+pts=pts[0..pts.len()-2]
+}
+if closed and pts.len()<6{
+closed=false
+}
+if pts.len()>=2{
+gfx.stroke_poly(mut out,pts,closed,hw,st)
+}
+}
+out
+}
+// ---- Canvas ----
+/// A clip made of coverage: a byte per pixel of the box `x0..x1` by `y0..y1` (0 outside the box).
+pub struct Mask{
+pub x0:Int
+pub y0:Int
+pub x1:Int
+pub y1:Int
+pub a:Buf[U8]
+}
+impl gfx.Mask{
+/// The coverage at the pixel `x`, `y` (0 to 255).
+pub fn at(self,x:Int,y:Int)->Int{
+if x<self.x0 or y<self.y0 or x>=self.x1 or y>=self.y1{
+return 0
+}
+self.a[(y-self.y0)*(self.x1-self.x0)+(x-self.x0)].to[Int]()
+}
+}
+// What `save` keeps: the transform, the clip, and (for a layer) the surface the layer was started on.
+struct Frame{
+transform:gfx.Transform
+x0:Int
+y0:Int
+x1:Int
+y1:Int
+mask_on:Bool
+mask:gfx.Mask
+layer:Int
+px:Buf[U32]
+bx:Int
+by:Int
+stride:Int
+}
+/// How the colours of overlapping pixels are mixed: the stored (sRGB-encoded) values as they are (`Encoded`, what
+/// browsers and most toolkits do), or in linear light, which is physically right for coverage and gradients
+/// (`Linear`: decode, mix, encode again, at some cost).
+@derive(Eq,Show)
+pub enum Space{
+Encoded
+Linear
+}
+/// Paints on a surface of `width` by `height` pixels: the current transform and clip (a box of pixels and
+/// optionally a mask of coverage), `save`/`restore` of both, groups with their own opacity (`save_layer`), and
+/// fills and strokes of paths with colours, gradients and images.
 pub struct Canvas{
 pub width:Int
 pub height:Int
 px:Buf[U32]
+bx:Int
+by:Int
+stride:Int
 pub transform:gfx.Transform
 pub tolerance:Float
 clip_x0:Int
 clip_y0:Int
 clip_x1:Int
 clip_y1:Int
-saved:List[(gfx.Transform,Int,Int,Int,Int)]
+mask_on:Bool
+mask:gfx.Mask
+space:Int
+dec:List[Int]
+saved:List[gfx.Frame]
+}
+fn no_mask()->gfx.Mask{
+gfx.Mask{x0:0,y0:0,x1:0,y1:0,a:Buf.new(0)}
 }
 impl gfx.Canvas{
 /// A canvas on a new transparent image of `width` by `height` pixels, no transform, a clip box of the whole image,
@@ -856,35 +1761,87 @@ gfx.Canvas.on(gfx.Image.new(width,height))
 /// A canvas that paints over `image` (the pixels are copied when the canvas first changes them, unless nothing else
 /// holds the image).
 pub fn on(image:gfx.Image)->gfx.Canvas{
-gfx.Canvas{width:image.width,height:image.height,px:image.px,transform:gfx.Transform.identity(),tolerance:0.05,clip_x0:0,clip_y0:0,clip_x1:image.width,clip_y1:image.height,saved:[]}
+gfx.Canvas{width:image.width,height:image.height,px:image.px,bx:0,by:0,stride:image.width,transform:gfx.Transform.identity(),tolerance:0.05,clip_x0:0,clip_y0:0,clip_x1:image.width,clip_y1:image.height,mask_on:false,mask:gfx.no_mask(),space:0,dec:[],saved:[]}
 }
-/// The picture painted so far (the pixels are shared with the canvas, and copied when it paints on).
+/// A canvas for rows `y0` to `y0 + rows` of a surface `width` pixels wide whose pixels the caller keeps in `px`
+/// (`width * rows` of them, the first row of the band first): drawing is in the coordinates of the whole surface and
+/// only the band is painted, to the same pixels as a canvas for the whole surface gives (a band of a picture is the
+/// picture cut out, whatever shapes cross its edges).
+pub fn band(px:Buf[U32],width:Int,height:Int,y0:Int,rows:Int)->gfx.Canvas{
+var c=gfx.Canvas{width:width,height:height,px:px,bx:0,by:y0,stride:width,transform:gfx.Transform.identity(),tolerance:0.05,clip_x0:0,clip_y0:0,clip_x1:width,clip_y1:height,mask_on:false,mask:gfx.no_mask(),space:0,dec:[],saved:[]}
+c.clip_pixels(0,y0,width,rows)
+c
+}
+/// The pixels painted so far (shared with the canvas, copied when it paints on): of the surface, whatever layers are
+/// open.
 pub fn image(self)->gfx.Image{
+for f in self.saved{
+if f.layer>=0{
+return gfx.Image{width:self.width,height:self.height,px:f.px}
+}
+}
 gfx.Image{width:self.width,height:self.height,px:self.px}
 }
-/// Every pixel of the clip box becomes `c` (not blended).
+/// The pixels of the canvas as it is now (of a band or a layer, its own rows).
+pub fn pixels(self)->Buf[U32]{
+self.px
+}
+/// How overlapping colours are mixed from now on.
+pub fn set_space(mut self,space:gfx.Space){
+if space==gfx.Space.Linear{
+self.space=1
+if self.dec.is_empty(){
+self.dec=gfx.srgb_to_linear()
+}
+}else{
+self.space=0
+}
+}
+/// Every pixel of the clip box becomes `c` (not blended, whatever the mask).
 pub fn clear(mut self,c:gfx.Color){
 let p=c.pixel().to[U32]()
 for y in self.clip_y0..self.clip_y1{
+let row=(y-self.by)*self.stride-self.bx
 for x in self.clip_x0..self.clip_x1{
-self.px[y*self.width+x]=p
+self.px[row+x]=p
 }
 }
 }
-/// Keeps the transform and the clip box for `restore`.
+/// Keeps the transform and the clip for `restore`.
 pub fn save(mut self){
-self.saved.push((self.transform,self.clip_x0,self.clip_y0,self.clip_x1,self.clip_y1))
+self.saved.push(gfx.Frame{transform:self.transform,x0:self.clip_x0,y0:self.clip_y0,x1:self.clip_x1,y1:self.clip_y1,mask_on:self.mask_on,mask:self.mask,layer:-1,px:Buf.new(0),bx:0,by:0,stride:0})
 }
-/// Goes back to the transform and the clip box of the last `save` (nothing when none is left).
+/// Like `save`, and what is drawn from now on goes to a new transparent layer the size of the clip box, which
+/// `restore` puts over what was there with `alpha` (0 to 255) as the opacity of the whole group.
+pub fn save_layer(mut self,alpha:Int){
+let w=self.clip_x1-self.clip_x0
+let h=self.clip_y1-self.clip_y0
+self.saved.push(gfx.Frame{transform:self.transform,x0:self.clip_x0,y0:self.clip_y0,x1:self.clip_x1,y1:self.clip_y1,mask_on:self.mask_on,mask:self.mask,layer:gfx.byte(alpha),px:self.px,bx:self.bx,by:self.by,stride:self.stride})
+self.px=Buf.new(w*h)
+self.bx=self.clip_x0
+self.by=self.clip_y0
+self.stride=w
+}
+/// Goes back to the transform and the clip of the last `save` or `save_layer` (nothing when none is left); a layer
+/// is put over its surface.
 pub fn restore(mut self){
 match self.saved.pop(){
-some(s)=>{
-let(t,x0,y0,x1,y1)=s
-self.transform=t
-self.clip_x0=x0
-self.clip_y0=y0
-self.clip_x1=x1
-self.clip_y1=y1
+some(f)=>{
+var g=f
+if g.layer>=0{
+gfx.merge_layer(mut g.px,g.bx,g.by,g.stride,self.px,self.bx,self.by,self.stride,g.layer,self.space,self.dec)
+self.px=g.px
+self.bx=g.bx
+self.by=g.by
+self.stride=g.stride
+}
+self.transform=g.transform
+self.clip_x0=g.x0
+self.clip_y0=g.y0
+self.clip_x1=g.x1
+self.clip_y1=g.y1
+self.mask_on=g.mask_on
+self.mask=g.mask
 }
 none=>{}
 }
@@ -905,41 +1862,301 @@ self.apply(gfx.Transform.scale(sx,sy))
 pub fn rotate(mut self,angle:Float){
 self.apply(gfx.Transform.rotate(angle))
 }
-/// Limits what is drawn to the pixels `x`, `y`, `w`, `h` of the image, inside the clip box so far.
+/// Limits what is drawn to the pixels `x`, `y`, `w`, `h` of the surface, inside the clip so far.
 pub fn clip_pixels(mut self,x:Int,y:Int,w:Int,h:Int){
 self.clip_x1=math.min(self.clip_x1,math.max(self.clip_x0,x+w))
 self.clip_y1=math.min(self.clip_y1,math.max(self.clip_y0,y+h))
 self.clip_x0=math.min(self.clip_x1,math.max(self.clip_x0,x))
 self.clip_y0=math.min(self.clip_y1,math.max(self.clip_y0,y))
 }
-/// The clip box as `(x0, y0, x1, y1)` pixels (`x1`, `y1` excluded).
+/// The clip box as `(x0, y0, x1, y1)` pixels (`x1`, `y1` excluded); a mask may cut more out of it.
 pub fn clip_box(self)->(Int,Int,Int,Int){
 (self.clip_x0,self.clip_y0,self.clip_x1,self.clip_y1)
 }
+/// Limits what is drawn to the inside of `path` (under the current transform) by `rule`, with the coverage of its
+/// edges: what is drawn from now on is multiplied by it, inside the clip so far.
+pub fn clip_path(mut self,path:gfx.Path,rule:gfx.FillRule){
+let sp=gfx.spans(gfx.flatten(path,self.transform,self.tolerance),rule,self.clip_x0,self.clip_y0,self.clip_x1,self.clip_y1)
+if sp.is_empty(){
+self.clip_x1=self.clip_x0
+self.clip_y1=self.clip_y0
+return
+}
+var nx0=self.clip_x1
+var ny0=self.clip_y1
+var nx1=self.clip_x0
+var ny1=self.clip_y0
+var i=0
+while i<sp.len(){
+nx0=math.min(nx0,sp[i+1])
+nx1=math.max(nx1,sp[i+1]+sp[i+2])
+ny0=math.min(ny0,sp[i])
+ny1=math.max(ny1,sp[i]+1)
+i+=4
+}
+let w=nx1-nx0
+var a:Buf[U8]=Buf.new(w*(ny1-ny0))
+i=0
+while i<sp.len(){
+let row=(sp[i]-ny0)*w-nx0
+for x in sp[i+1]..sp[i+1]+sp[i+2]{
+var v=sp[i+3]
+if self.mask_on{
+v=gfx.div255(v*self.mask.at(x,sp[i]))
+}
+a[row+x]=v.to[U8]()
+}
+i+=4
+}
+self.mask=gfx.Mask{x0:nx0,y0:ny0,x1:nx1,y1:ny1,a:a}
+self.mask_on=true
+self.clip_x0=nx0
+self.clip_y0=ny0
+self.clip_x1=nx1
+self.clip_y1=ny1
+}
+/// Limits what is drawn to the rectangle `x`, `y`, `w`, `h` of the current units: a box of pixels when the edges
+/// fall on pixel boundaries (and the transform only scales and moves), else with the coverage of the edges.
+pub fn clip_rect(mut self,x:Float,y:Float,w:Float,h:Float){
+let t=self.transform
+if t.b==0.0 and t.c==0.0 and t.a>0.0 and t.d>0.0{
+let px0=gfx.fx(t.a*x+t.e)
+let py0=gfx.fx(t.d*y+t.f)
+let px1=gfx.fx(t.a*(x+w)+t.e)
+let py1=gfx.fx(t.d*(y+h)+t.f)
+if px0%256==0 and py0%256==0 and px1%256==0 and py1%256==0{
+self.clip_pixels(px0/256,py0/256,(px1-px0)/256,(py1-py0)/256)
+return
+}
+}
+var p=gfx.Path.new()
+p.rect(x,y,w,h)
+self.clip_path(p,gfx.FillRule.NonZero)
+}
+/// Limits what is drawn to a rectangle with rounded corners.
+pub fn clip_round_rect(mut self,x:Float,y:Float,w:Float,h:Float,r:Float){
+var p=gfx.Path.new()
+p.round_rect(x,y,w,h,r)
+self.clip_path(p,gfx.FillRule.NonZero)
+}
 /// Fills the inside of `path` (transformed by the current transform) with `color`, non-zero winding.
 pub fn fill(mut self,path:gfx.Path,color:gfx.Color){
-self.fill_with(path,color,gfx.FillRule.NonZero)
+self.fill_paint(path,gfx.Paint.Solid(color),gfx.FillRule.NonZero)
 }
 /// Fills the inside of `path` with `color` by `rule`.
 pub fn fill_with(mut self,path:gfx.Path,color:gfx.Color,rule:gfx.FillRule){
+self.fill_paint(path,gfx.Paint.Solid(color),rule)
+}
+/// Fills the inside of `path` with a paint (a colour, a gradient or a pattern, in the units of the canvas) by `rule`.
+pub fn fill_paint(mut self,path:gfx.Path,paint:gfx.Paint,rule:gfx.FillRule){
 let e=gfx.flatten(path,self.transform,self.tolerance)
 let sp=gfx.spans(e,rule,self.clip_x0,self.clip_y0,self.clip_x1,self.clip_y1)
+let src=gfx.Source.make(paint,self.transform)
 var i=0
 while i<sp.len(){
-self.blend_span(sp[i],sp[i+1],sp[i+2],sp[i+3],color)
+self.paint_span(sp[i],sp[i+1],sp[i+2],sp[i+3],src)
 i+=4
 }
-}
-/// Blends `color` over `len` pixels of row `y` from `x` at the coverage `alpha` (0..=255): one span of the strips of
-/// a shape, which the caller keeps inside the image.
-pub fn blend_span(mut self,y:Int,x:Int,len:Int,alpha:Int,color:gfx.Color){
-gfx.blend_run(mut self.px,y*self.width+x,len,color.pixel(),alpha)
 }
 /// Fills the rectangle `x`, `y`, `w`, `h` (of the current units) with `color`.
 pub fn fill_rect(mut self,x:Float,y:Float,w:Float,h:Float,color:gfx.Color){
 var p=gfx.Path.new()
 p.rect(x,y,w,h)
 self.fill(p,color)
+}
+/// Draws the line of `stroke` along `path`, with `color`.
+pub fn stroke(mut self,path:gfx.Path,color:gfx.Color,stroke:gfx.Stroke){
+self.stroke_paint(path,gfx.Paint.Solid(color),stroke)
+}
+/// Draws the line of `stroke` along `path`, with a paint. The width is in the units of the canvas (it follows
+/// the transform: a stretched canvas has a line that is wider one way).
+pub fn stroke_paint(mut self,path:gfx.Path,paint:gfx.Paint,stroke:gfx.Stroke){
+var s=math.sqrt(gfx.abs_f(self.transform.det()))
+if not(s>0.0){
+s=1.0
+}
+let outline=gfx.stroke_path(path,stroke,self.tolerance/s)
+self.fill_paint(outline,paint,gfx.FillRule.NonZero)
+}
+/// Draws `image` into the rectangle `x`, `y`, `w`, `h`, read nearest or bilinear (`smooth`), `alpha` (0 to 255) as
+/// its opacity.
+pub fn draw_image(mut self,image:gfx.Image,x:Float,y:Float,w:Float,h:Float,smooth:Bool,alpha:Int){
+if image.width<=0 or image.height<=0{
+return
+}
+let t=gfx.Transform.scale(w/image.width.to[Float](),h/image.height.to[Float]()).then(gfx.Transform.translate(x,y))
+let pat=gfx.Pattern.new(image).with_transform(t).with_bilinear(smooth).with_spread(gfx.Spread.Pad).with_alpha(alpha)
+var p=gfx.Path.new()
+p.rect(x,y,w,h)
+self.fill_paint(p,gfx.Paint.Pattern(pat),gfx.FillRule.NonZero)
+}
+/// Blends one span of the strips of a shape with a colour: `len` pixels of row `y` from `x` at the coverage `alpha`
+/// (0 to 255), which the caller keeps inside the clip box.
+pub fn blend_span(mut self,y:Int,x:Int,len:Int,alpha:Int,color:gfx.Color){
+self.paint_span(y,x,len,alpha,gfx.Source.solid(color))
+}
+fn paint_span(mut self,y:Int,x:Int,len:Int,alpha:Int,src:gfx.Source){
+let base=(y-self.by)*self.stride+(x-self.bx)
+if src.kind==0 and not self.mask_on and self.space==0{
+gfx.blend_run(mut self.px,base,len,src.solid,alpha)
+return
+}
+for k in 0..len{
+var cov=alpha
+if self.mask_on{
+cov=gfx.div255(alpha*self.mask.at(x+k,y))
+}
+if cov>0{
+let s=gfx.scale_px(src.at(x+k,y),cov)
+let d=self.px[base+k].to[Int]()
+self.px[base+k]=(if self.space==1{gfx.over_lin(self.dec,d,s)}else{gfx.over_px(d,s)}).to[U32]()
+}
+}
+}
+/// Draws a soft shadow of a rounded rectangle `x`, `y`, `w`, `h` with corner radius `r`: the rectangle blurred by a
+/// Gaussian of standard deviation `sigma`, in `color` (its alpha scales the shadow). Only the scale and the
+/// translation of the transform count. The blur is computed per pixel in closed form: the error function (a rational
+/// approximation, `+ - * /` only) across a row of the shape and across its straight sides, a sum over
+/// the rounded corners cut into slices no wider than half a `sigma`.
+pub fn shadow(mut self,x:Float,y:Float,w:Float,h:Float,r:Float,sigma:Float,color:gfx.Color){
+let t=self.transform
+let sx=gfx.abs_f(t.a)
+let sy=gfx.abs_f(t.d)
+let cx=t.a*(x+w/2.0)+t.e
+let cy=t.d*(y+h/2.0)+t.f
+let hx=gfx.abs_f(w)*sx/2.0
+let hy=gfx.abs_f(h)*sy/2.0
+var rad=r*(if sx<sy{sx}else{sy})
+if not(rad>0.0){
+rad=0.0
+}
+if rad>hx{
+rad=hx
+}
+if rad>hy{
+rad=hy
+}
+var sg=sigma*(if sx>sy{sx}else{sy})
+if not(sg>0.05){
+sg=0.05
+}
+let reach=3.0*sg+1.0
+let bx0=math.max(self.clip_x0,gfx.floor_int(cx-hx-reach))
+let by0=math.max(self.clip_y0,gfx.floor_int(cy-hy-reach))
+let bx1=math.min(self.clip_x1,gfx.ceil_int(cx+hx+reach))
+let by1=math.min(self.clip_y1,gfx.ceil_int(cy+hy+reach))
+if bx1<=bx0 or by1<=by0{
+return
+}
+let sh=gfx.Shadow.new(hx,hy,rad,sg)
+let src=gfx.Source.solid(color.with_alpha(255))
+var i=0
+var sp:List[Int]=[]
+for py in by0..by1{
+for px in bx0..bx1{
+let v=sh.at(px.to[Float]()+0.5-cx,py.to[Float]()+0.5-cy)
+let a=(v*color.a.to[Float]()+0.5).to[Int]()
+gfx.push_span(mut sp,py,px,1,if a>255{255}else{a})
+}
+}
+while i<sp.len(){
+self.paint_span(sp[i],sp[i+1],sp[i+2],sp[i+3],src)
+i+=4
+}
+}
+}
+// Puts the layer `src` (whose first pixel is at `sbx`, `sby`, `sstride` wide) over `dst` with the opacity `alpha`.
+fn merge_layer(mut dst:Buf[U32],dbx:Int,dby:Int,dstride:Int,src:Buf[U32],sbx:Int,sby:Int,sstride:Int,alpha:Int,space:Int,dec:List[Int]){
+let rows=src.len()/sstride
+for y in 0..rows{
+for x in 0..sstride{
+let s=src[y*sstride+x].to[Int]()
+if s!=0{
+let di=(sby+y-dby)*dstride+(sbx+x-dbx)
+let d=dst[di].to[Int]()
+let v=gfx.scale_px(s,alpha)
+dst[di]=(if space==1{gfx.over_lin(dec,d,v)}else{gfx.over_px(d,v)}).to[U32]()
+}
+}
+}
+}
+// The least integer not below `x` and the greatest not above it, for |x| < 2^52 (as Int).
+fn floor_int(x:Float)->Int{
+let t=x.to[Int]()
+if t.to[Float]()>x{t-1}else{t}
+}
+// ---- Shadows ----
+// The error function by Abramowitz and Stegun 7.1.27 (absolute error 5e-4), from `+ - * /` only.
+fn erf(x:Float)->Float{
+let a=if x<0.0{-x}else{x}
+let p=1.0+a*(0.278393+a*(0.230389+a*(0.000972+a*0.078108)))
+let q=p*p
+let r=1.0-1.0/(q*q)
+if x<0.0{-r}else{r}
+}
+// The standard normal distribution function.
+fn phi(z:Float)->Float{
+0.5*(1.0+gfx.erf(z*0.7071067811865476))
+}
+// A rounded rectangle (half sizes `hx`, `hy`, corner radius `r`) blurred by a Gaussian of deviation `sg`: the
+// slices of the rounded corners (distance from the corner's centre line, half width of the shape there, weight bounds).
+struct Shadow{
+hx:Float
+hy:Float
+r:Float
+sg:Float
+lo:List[Float]
+hi:List[Float]
+ex:List[Float]
+}
+impl gfx.Shadow{
+fn new(hx:Float,hy:Float,r:Float,sg:Float)->gfx.Shadow{
+var lo:List[Float]=[]
+var hi:List[Float]=[]
+var ex:List[Float]=[]
+if r>0.0{
+var n=gfx.ceil_int(2.0*r/sg)
+if n<4{
+n=4
+}
+if n>48{
+n=48
+}
+let step=r/n.to[Float]()
+for j in 0..n{
+let a=(j.to[Float]())*step
+let b=a+step
+let m=a+step/2.0
+// The half width of the shape at the slice's middle, `m` past the start of the corner.
+let e=hx-r+math.sqrt(r*r-m*m)
+lo.push(a)
+hi.push(b)
+ex.push(e)
+}
+}
+gfx.Shadow{hx:hx,hy:hy,r:r,sg:sg,lo:lo,hi:hi,ex:ex}
+}
+// The blurred coverage (0 to 1) at the offset `x`, `y` from the centre.
+fn at(self,x:Float,y:Float)->Float{
+let s=self.sg
+let core=self.hy-self.r
+// The straight part, its full width.
+let wy=gfx.phi((core-y)/s)-gfx.phi((-core-y)/s)
+var v=(gfx.phi((x+self.hx)/s)-gfx.phi((x-self.hx)/s))*wy
+// The two rounded ends (the slices measured from the line `core` out to the edge).
+for j in 0..self.lo.len(){
+let fx=gfx.phi((x+self.ex[j])/s)-gfx.phi((x-self.ex[j])/s)
+let top=gfx.phi((core+self.hi[j]-y)/s)-gfx.phi((core+self.lo[j]-y)/s)
+let bottom=gfx.phi((-core-self.lo[j]-y)/s)-gfx.phi((-core-self.hi[j]-y)/s)
+v+=fx*(top+bottom)
+}
+if v<0.0{
+0.0
+}else if v>1.0{
+1.0
+}else{
+v
+}
 }
 }
 /// The coverage of `path` by `rule` on a surface of `width` by `height` pixels as one byte per pixel (0 to 255), rows
