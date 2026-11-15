@@ -17,6 +17,8 @@ holes:List[List[ast.Ident]]
 hole_live:List[Bool]
 // Bare `_` arguments of the calls of the primary expression being parsed (see `postfix`).
 bare:List[ast.Ident]
+// The files of `comptime embed("path")` the front end read: (where the path's literal starts, the contents).
+embeds:List[(Int,Str)]
 }
 fn is_upper(s:Str)->Bool{
 s.byte_len()>0 and s.byte_at(0)>=65 and s.byte_at(0)<=90
@@ -1356,7 +1358,7 @@ return self.closure()
 }
 if k=="Comptime"{
 let _kw=self.bump()
-let e=self.expr()
+let e=self.embedded(self.expr())
 return self.mk(ast.ExprKind.Comptime(e),lo)
 }
 if k=="Unsafe"{
@@ -1404,6 +1406,29 @@ let leave=ast.expr(ast.ExprKind.Call{callee:callee,args:[]},lo,lo+1)
 let inner=ast.expr(ast.ExprKind.BlockExpr(body),body.span.lo,body.span.hi)
 let stmts=[ast.stmt(ast.StmtKind.Var{name:name,ty:none,init:value},lo,value.span.hi),ast.stmt(ast.StmtKind.Defer(leave),lo,lo+4),ast.stmt(ast.StmtKind.ExprStmt(inner),body.span.lo,body.span.hi)]
 ast.expr(ast.ExprKind.BlockExpr(ast.block(stmts,lo,hi)),lo,hi)
+}
+// `embed("path")` after `comptime`: with the contents of the file as a second argument when the front end
+// read it (`embed_paths`, `parse_embedding`).
+fn embedded(self,e:ast.Expr)->ast.Expr{
+match ast.embed_call(e){
+some((path,_data))=>{
+for en in self.embeds{
+if en.0==path.span.lo{
+match e.kind{
+Call{callee,args}=>{
+if args.len()==1{
+let data=ast.expr(ast.ExprKind.StrLit([ast.StrPart.PartText(en.1)]),e.span.lo,e.span.lo)
+return ast.expr(ast.ExprKind.Call{callee:callee,args:[args[0],ast.Arg{mode:args[0].mode,expr:data}]},e.span.lo,e.span.hi)
+}
+}
+_=>{}
+}
+}
+}
+e
+}
+none=>e
+}
 }
 fn with_rest(mut self)->Res[(ast.Ident,ast.Expr,ast.Block),Str]{
 let name=self.ident()?
@@ -1667,12 +1692,48 @@ ok(ast.pat(kind,lo,self.prev_hi()))
 /// Lex and parse the part `lo..hi` of a text that holds several files; spans are offsets into the text.
 /// The diagnostics found so far are `prior`; the result is the tree and all diagnostics.
 pub fn parse_with(src:Str,lo:Int,hi:Int,prior:List[diag.Diag])->(ast.Module,List[diag.Diag]){
+parse_embedding(src,lo,hi,prior,[])
+}
+/// The paths of `comptime embed("path")` in `lo..hi` of `src`: (where the literal starts, the path), for the
+/// literals without interpolation. The front end reads the files and gives them to `parse_embedding`.
+pub fn embed_paths(src:Str,lo:Int,hi:Int)->List[(Int,Str)]{
+var out:List[(Int,Str)]=[]
+if not src.byte_slice(lo,hi).contains("embed"){
+return out
+}
+let toks=lexer.lex_range(src,lo,hi).toks
+var i=0
+while i+4<toks.len(){
+if toks[i].kind=="Comptime"and toks[i+1].kind=="Ident"and toks[i+1].text=="embed"and toks[i+2].kind=="LParen"and toks[i+3].kind=="Str"and toks[i+4].kind=="RParen"{
+let ps=toks[i+3].pieces
+if ps.is_empty(){
+out.push((toks[i+3].lo,""))
+}else if ps.len()==1 and ps[0].lit{
+out.push((toks[i+3].lo,ps[0].text))
+}
+}
+i+=1
+}
+out
+}
+/// `parse_with` for a text checked without its files (an editor's buffer, a tool's query): every
+/// `comptime embed` counts as read, so that none is reported as missing.
+pub fn parse_text(src:Str,lo:Int,hi:Int,prior:List[diag.Diag])->(ast.Module,List[diag.Diag]){
+var found:List[(Int,Str)]=[]
+for e in embed_paths(src,lo,hi){
+found.push((e.0,""))
+}
+parse_embedding(src,lo,hi,prior,found)
+}
+/// `parse_with`, with the files of `comptime embed` that were read: (where the path's literal starts, the
+/// contents).
+pub fn parse_embedding(src:Str,lo:Int,hi:Int,prior:List[diag.Diag],embeds:List[(Int,Str)])->(ast.Module,List[diag.Diag]){
 let lexed=lexer.lex_range(src,lo,hi)
 var diags=prior
 for d in lexed.diags{
 diags.push(d)
 }
-var p=Parser{toks:lexed.toks,pos:0,no_struct:false,src:src,diags:diags,holes:[],hole_live:[],bare:[]}
+var p=Parser{toks:lexed.toks,pos:0,no_struct:false,src:src,diags:diags,holes:[],hole_live:[],bare:[],embeds:embeds}
 let m=p.module()
 (m,p.diags)
 }

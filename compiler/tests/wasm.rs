@@ -106,6 +106,23 @@ fn the_corpus_builds_or_is_refused_with_e0218() {
     assert!(refused >= 15, "{refused} programs refused");
 }
 
+/// `comptime embed` (5.6c3) in a module: the files are data of the module, which reads no file when it runs.
+#[test]
+fn embedded_files_are_in_the_module() {
+    let dir = common::scratch("embed-wasm");
+    let module = dir.join("embed.wasm");
+    let o = common::siq_in(&common::root(), &["build", "compiler/tests/embed/main.sq", "--target", "wasm", "-o", &module.to_string_lossy()]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    let bytes = std::fs::read(&module).unwrap();
+    let data = std::fs::read(common::root().join("compiler/tests/embed/data/all.bin")).unwrap();
+    assert!(bytes.windows(data.len()).any(|w| w == data.as_slice()), "the file is not in the module");
+    if let Some(cmd) = runtime() {
+        let out = Command::new(&cmd[0]).args(&cmd[1..]).arg(&module).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), include_str!("embed/main.out").replace("\r\n", "\n"), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn what_the_module_cannot_have_is_e0218() {
     let cases = [

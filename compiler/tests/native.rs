@@ -649,6 +649,30 @@ fn scopes_leave_on_every_way_out() {
     assert!(out.contains("<loop1>\n</loop1>\n<loop2>\n</loop2>\n<try>\nparsed 12\n</try>\n<try>\n</try>\nok(12) err(\"not a number: x\")\n"), "{out}");
 }
 
+/// `comptime embed("path")` (5.6c3): the bytes of files next to the source (text, every byte value, an empty
+/// file) are in the program, the same on the interpreter and natively, whatever directory the compiler runs
+/// in. The program is `tests/embed/main.sq`, built where it lies (the paths are relative to it).
+#[test]
+fn embedded_files_are_in_the_program() {
+    let dir = common::root().join("compiler/tests/embed");
+    let want = include_str!("embed/main.out").replace("\r\n", "\n");
+    let o = common::siq_in(&dir, &["run", "main.sq"]);
+    assert_eq!((o.status, o.stdout.replace("\r\n", "\n"), o.stderr.as_str()), (0, want.clone(), ""));
+    let o = common::siq_in(&common::root(), &["run", "compiler/tests/embed/main.sq"]);
+    assert_eq!((o.status, o.stdout.replace("\r\n", "\n")), (0, want.clone()), "{}", o.stderr);
+    let out = common::scratch("embed");
+    let exe = out.join("embed.exe");
+    let o = common::siq_in(&common::root(), &["build", "compiler/tests/embed/main.sq", "-o", &exe.to_string_lossy(), "--check-leaks"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    let ran = common::run_exe(&exe, &[]);
+    assert_eq!((ran.status.code(), String::from_utf8_lossy(&ran.stdout).replace("\r\n", "\n"), String::from_utf8_lossy(&ran.stderr).into_owned()), (Some(0), want, String::new()));
+    // The bytes are in the image as they are in the file.
+    let image = std::fs::read(&exe).unwrap();
+    let data = std::fs::read(dir.join("data/all.bin")).unwrap();
+    assert!(image.windows(data.len()).any(|w| w == data.as_slice()), "the file is not in the executable");
+    let _ = std::fs::remove_dir_all(&out);
+}
+
 /// V.3: sums of lists of `Int`s with SIMD (`List.sum` and the loops the optimizer turns into `List.sum_from`),
 /// where no partial sum can overflow and one at a time otherwise; `find` and `split` sixteen bytes at a time.
 #[test]

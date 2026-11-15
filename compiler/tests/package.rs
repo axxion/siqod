@@ -328,6 +328,39 @@ fn brief_diagnostics_are_one_line_each() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `comptime embed` in a module of a dependency (5.6c3): the path is relative to that module's file, and the
+/// embedded file is part of what the lock pins.
+#[test]
+fn embedded_files_belong_to_their_package() {
+    let lib = "pub fn logo() -> Bytes {\n    comptime embed(\"assets/logo.bin\")\n}\n\npub fn hello(name: Str) -> Str {\n    \"Hello, {name}\"\n}\n";
+    let app = "use std.io\nuse greet\n\npub fn main() !io {\n    let note = comptime embed(\"note.txt\")\n    io.print(\"{greet.hello(\"Ada\")} {greet.logo()} {note.len()}\")\n}\n";
+    let pkg = with_dep("embed-dep", "greet = { path = \"../libs/greet\" }", app, lib, GREET_EXTRA);
+    let asset = pkg.parent().unwrap().join("libs/greet/src/assets/logo.bin");
+    std::fs::create_dir_all(asset.parent().unwrap()).unwrap();
+    std::fs::write(&asset, [1u8, 2, 255, 0, 13, 10]).unwrap();
+    std::fs::write(pkg.join("src/note.txt"), "four").unwrap();
+    let out = siq(&pkg, &["run"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), "Hello, Ada [1, 2, 255, 0, 13, 10] 4\n");
+    let out = siq(&pkg, &["build"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let exe = pkg.join("target").join(if cfg!(windows) { "app.exe" } else { "app" });
+    assert_eq!(text(&Command::new(&exe).output().unwrap().stdout), "Hello, Ada [1, 2, 255, 0, 13, 10] 4\n");
+    // Another logo is another dependency: the lock notices, `siq lock` accepts it.
+    std::fs::write(&asset, [9u8, 9]).unwrap();
+    let out = siq(&pkg, &["run"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(text(&out.stderr).contains("dependency `greet` differs from siq.lock"), "{}", text(&out.stderr));
+    assert!(siq(&pkg, &["lock"]).status.success());
+    let out = siq(&pkg, &["run"]);
+    assert_eq!(text(&out.stdout), "Hello, Ada [9, 9] 4\n", "{}", text(&out.stderr));
+    // A file that is not there is reported at the `embed` that names it.
+    std::fs::remove_file(pkg.join("src/note.txt")).unwrap();
+    let out = siq(&pkg, &["check"]);
+    assert!(text(&out.stderr).contains("error[E0473]: cannot read the file `note.txt` to embed") || text(&out.stdout).contains("error[E0473]: cannot read the file `note.txt` to embed"), "{}{}", text(&out.stdout), text(&out.stderr));
+    let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
+}
+
 #[test]
 fn the_lock_pins_dependencies_by_content() {
     let pkg = with_dep("lock", "greet = { path = \"../libs/greet\" }", GREET_APP, GREET_LIB, GREET_EXTRA);
