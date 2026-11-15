@@ -581,8 +581,10 @@ fn device_apps_embed_the_profile_and_name_their_entitlements() {
 /// identity of `codesign` whose certificate the profile has) and `SIQ_IOS_BUNDLE_ID` (an identifier the profile is
 /// for; the test installs its apps under it, one after the other, and leaves the last one there). Each app is built
 /// with `--sign`, installed (`xcrun devicectl device install app`) and launched with its console
-/// (`device process launch --console`, which waits for the program to end): it prints what the program prints and
-/// ends with the program's status, a trap with 101 after its message and trace. Skipped otherwise.
+/// (`device process launch --console`, which waits for the program to end): the console has what the program
+/// prints, lines ending in `\r\n`, and of a trap the message and the trace. `devicectl` says "exit code 0" of every
+/// app, also of one that trapped and left with 101 (seen with `lldb` on the device), so the status is not asked of
+/// it. Skipped otherwise; `codesign` needs the keychain, which a remote shell does not open.
 #[cfg(target_os = "macos")]
 #[test]
 fn apps_run_on_a_device() {
@@ -610,7 +612,7 @@ fn apps_run_on_a_device() {
         let o = Command::new("xcrun").args(["devicectl", "device", "process", "launch", "--console", "--terminate-existing", "--device", &device, &id]).output().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         let (out, err) = (common::text(&o.stdout), common::text(&o.stderr));
-        assert_eq!(o.status.code(), Some(status), "{name}: {out}{err}");
+        assert!(o.status.success(), "{name}: devicectl launch: {out}{err}");
         // `devicectl` reports the launch in lines of its own around the program's.
         let all = format!("{out}{err}");
         if status == 0 {
@@ -619,7 +621,7 @@ fn apps_run_on_a_device() {
                 assert!(all.lines().any(|l| l == line), "{name}: `{line}` in\n{all}");
             }
         } else {
-            for line in ["before", "error: index out of bounds", "  in pick"] {
+            for line in ["before", "error: index out of bounds", "  in pick", "  in main"] {
                 assert!(all.lines().any(|l| l.starts_with(line)), "{name}: `{line}` in\n{all}");
             }
         }
