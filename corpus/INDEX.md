@@ -1,0 +1,154 @@
+# Corpus of verified programs
+
+Every program is compiled and run by the test suite (`compiler/tests/corpus.rs`) and prints what its header says. A header is `//! task:` (what it does), then `//! run: ARGS` with the `//! out:` lines it prints (each case), or `//! test: NAME` for each test that passes. Written by `SIQ_BLESS=1 cargo test --release --test corpus`.
+
+## tasks
+
+- [001-sum](tasks/001-sum.sq): Print the sum of the integer arguments (0 when there are none).
+- [002-max](tasks/002-max.sq): Print the largest of the integer arguments. There is at least one.
+- [003-reverse-words](tasks/003-reverse-words.sq): Print the arguments in reverse order, separated by single spaces.
+- [004-fizzbuzz](tasks/004-fizzbuzz.sq): For i from 1 to the argument n, print on one line, separated by spaces: `FizzBuzz` if i is divisible by 15, `Fizz` if by 3, `Buzz` if by 5, otherwise i.
+- [005-palindrome](tasks/005-palindrome.sq): Print `true` if the argument reads the same backwards, else `false`.
+- [006-count-vowels](tasks/006-count-vowels.sq): Print how many of the characters of the argument are one of `a e i o u`.
+- [007-fibonacci](tasks/007-fibonacci.sq): Print the n-th Fibonacci number for the argument n, with F(0) = 0 and F(1) = 1.
+- [008-primes](tasks/008-primes.sq): Print the primes less than or equal to the argument n, separated by spaces.
+- [009-gcd](tasks/009-gcd.sq): Print the greatest common divisor of the two integer arguments (non-negative result).
+- [010-word-frequency](tasks/010-word-frequency.sq): Count how often each argument occurs. Print `word:count` pairs sorted by word (byte order), separated by spaces.
+- [011-caesar](tasks/011-caesar.sq): The first argument is a shift k from 0 to 25. Print the second argument with every lowercase ASCII letter moved k places forward in the alphabet, wrapping from `z` to `a`; other characters stay.
+- [012-anagram](tasks/012-anagram.sq): Print `true` if the two arguments contain the same characters with the same counts, else `false`.
+- [013-roman](tasks/013-roman.sq): Print the argument (1 to 3999) as a Roman numeral.
+- [014-binary](tasks/014-binary.sq): Print the non-negative integer argument in base 2, without leading zeros (`0` for zero).
+- [015-median](tasks/015-median.sq): Print the median of the integer arguments (at least one). For an even count, print the lower of the two middle values.
+- [016-run-length](tasks/016-run-length.sq): Print the run-length encoding of the argument: each run of a repeated character as the character followed by the run length, e.g. `aaab` -> `a3b1`.
+- [017-brackets](tasks/017-brackets.sq): The argument consists of `()[]{}`. Print `true` if every bracket is closed by the matching bracket in the right order, else `false`.
+- [018-second-largest](tasks/018-second-largest.sq): Print the second largest distinct value among the integer arguments, or `none` if there is no such value.
+- [019-digital-root](tasks/019-digital-root.sq): Repeatedly replace the non-negative integer argument by the sum of its decimal digits until it has one digit; print it.
+- [020-dedupe](tasks/020-dedupe.sq): Print the arguments without repetitions, keeping the first occurrence of each, separated by spaces.
+- [021-is-prime](tasks/021-is-prime.sq): Print `true` if the integer argument is a prime number, else `false`.
+- [022-factorial](tasks/022-factorial.sq): Print n! for the argument n (0 to 20).
+- [023-power](tasks/023-power.sq): Print a raised to the power b for integer arguments a and b (b is not negative).
+- [024-digit-sum](tasks/024-digit-sum.sq): Print the sum of the decimal digits of the non-negative integer argument.
+- [025-reverse-string](tasks/025-reverse-string.sq): Print the argument with its characters in reverse order.
+- [026-capitalize](tasks/026-capitalize.sq): Print the arguments separated by spaces, each with its first letter in upper case and the rest in lower case.
+- [027-count-words](tasks/027-count-words.sq): Print the number of arguments.
+- [028-longest-word](tasks/028-longest-word.sq): Print the longest argument; on a tie, the first of them. There is at least one.
+- [029-average](tasks/029-average.sq): Print the sum of the integer arguments divided by their count, rounded toward zero. There is at least one argument.
+- [030-min-max](tasks/030-min-max.sq): Print the smallest and the largest of the integer arguments, separated by a space. There is at least one argument.
+- [031-sort-numbers](tasks/031-sort-numbers.sq): Print the integer arguments in ascending order, separated by spaces.
+- [032-sort-descending](tasks/032-sort-descending.sq): Print the integer arguments in descending order, separated by spaces.
+- [033-distinct-count](tasks/033-distinct-count.sq): Print how many distinct values there are among the arguments.
+- [034-remove-vowels](tasks/034-remove-vowels.sq): Print the argument without the characters `a e i o u`.
+- [035-collatz](tasks/035-collatz.sq): Starting from the positive integer argument n, repeatedly replace n by n/2 if it is even or by 3n+1 if it is odd. Print how many steps it takes to reach 1.
+- [036-pascal-row](tasks/036-pascal-row.sq): Print row n of Pascal's triangle for the argument n (row 0 is `1`), separated by spaces.
+- [037-leap-year](tasks/037-leap-year.sq): Print `true` if the argument is a leap year in the Gregorian calendar, else `false`.
+- [038-hamming](tasks/038-hamming.sq): The two arguments have the same length. Print the number of positions at which their characters differ.
+- [039-acronym](tasks/039-acronym.sq): Print the first character of every argument, in upper case, with nothing between them.
+- [040-swap-case](tasks/040-swap-case.sq): Print the argument with upper-case ASCII letters made lower case and lower-case ones made upper case; other characters stay.
+- [041-matrix-sum](tasks/041-matrix-sum.sq): The argument is a matrix: rows separated by `;`, integers in a row by `,` (e.g. `1,2;3,4`). Print the sum of all its entries.
+- [042-transpose](tasks/042-transpose.sq): The argument is a matrix: rows separated by `;`, entries by `,` (e.g. `1,2;3,4`). Print its transpose in the same format.
+- [043-isbn10](tasks/043-isbn10.sq): The argument is ten characters: nine digits and a last digit or `X` (meaning 10). It is valid when the sum of each digit times its position counted from 10 down to 1 is divisible by 11. Print `true` or `false`.
+- [044-luhn](tasks/044-luhn.sq): The argument is a string of digits. Print `true` if it passes the Luhn check, else `false`: from the right, double every second digit, subtract 9 from doubles above 9, and the sum must be divisible by 10.
+- [045-binary-to-decimal](tasks/045-binary-to-decimal.sq): The argument is a non-empty string of `0` and `1`. Print its value in decimal.
+- [046-hex](tasks/046-hex.sq): Print the non-negative integer argument in base 16 with lower-case digits.
+- [047-count-char](tasks/047-count-char.sq): The first argument is a single character, the second a word. Print how many times the character occurs in the word.
+- [048-most-frequent](tasks/048-most-frequent.sq): Print the argument that occurs most often; on a tie, the smallest of them in byte order. There is at least one argument.
+- [049-running-sum](tasks/049-running-sum.sq): Print the running sums of the integer arguments (the first, the first two, ...), separated by spaces.
+- [050-pair-count](tasks/050-pair-count.sq): The first argument is a target t, the rest are integers. Print how many pairs of positions i < j have values adding up to t.
+- [051-rotate](tasks/051-rotate.sq): The first argument is k (not negative), the rest are words. Print the words rotated left by k places, separated by spaces.
+- [052-chunk](tasks/052-chunk.sq): The first argument is a size n (at least 1), the rest are words. Split the words into groups of n (the last may be shorter); print each group with `,` between its words, groups separated by spaces.
+- [053-zip-lists](tasks/053-zip-lists.sq): The two arguments are lists separated by `,`. Pair them position by position, up to the shorter length, and print each pair with nothing between its parts, pairs separated by spaces (`a,b` and `1,2` give `a1 b2`).
+- [054-interleave](tasks/054-interleave.sq): Print the characters of the two arguments alternately, starting with the first; when one runs out, append the rest of the other.
+- [055-is-sorted](tasks/055-is-sorted.sq): Print `true` if the integer arguments never decrease from left to right, else `false`.
+- [056-range-sum](tasks/056-range-sum.sq): Print the sum of the integers from a to b inclusive, for arguments a <= b.
+- [057-count-primes](tasks/057-count-primes.sq): Print how many primes are less than or equal to the argument n.
+- [058-perfect-number](tasks/058-perfect-number.sq): Print `true` if the positive integer argument equals the sum of its divisors smaller than itself, else `false`.
+- [059-armstrong](tasks/059-armstrong.sq): Print `true` if the non-negative integer argument equals the sum of its digits each raised to the number of digits, else `false`.
+- [060-word-lengths](tasks/060-word-lengths.sq): Print the length (in characters) of each argument, separated by spaces.
+- [061-rpn](tasks/061-rpn.sq): Evaluate the arguments as a Reverse Polish Notation expression over integers with the operators `+`, `-`, `*` and `/` (division rounds toward zero) and print the result.
+- [062-bank-account](tasks/062-bank-account.sq): An account starts at 0. Each argument is `d<amount>` (deposit) or `w<amount>` (withdraw); a withdrawal larger than the balance is skipped. Print the final balance.
+- [063-inventory](tasks/063-inventory.sq): Each argument is `item:count`. Add up the counts per item and print `item:total` pairs sorted by item (byte order), separated by spaces.
+- [064-temperature](tasks/064-temperature.sq): The argument is `c<degrees>` (Celsius) or `f<degrees>` (Fahrenheit), an integer. Print the temperature in the other scale, as an integer rounded toward zero.
+- [065-shape-areas](tasks/065-shape-areas.sq): Each argument is `square:<side>` or `rect:<width>:<height>` with integers. Print the total area.
+- [066-grade](tasks/066-grade.sq): Print the letter grade for the score argument (0 to 100): `A` from 90, `B` from 80, `C` from 70, `D` from 60, otherwise `F`.
+- [067-coin-change](tasks/067-coin-change.sq): Give change for the argument (cents) with the fewest coins of 25, 10, 5 and 1. Print the number of each coin, from largest to smallest, separated by spaces.
+- [068-clock](tasks/068-clock.sq): Print the non-negative number of seconds given as the argument as `HH:MM:SS`, with hours not limited to 24.
+- [069-next-day](tasks/069-next-day.sq): The argument is a date `YYYY-MM-DD` in the Gregorian calendar. Print the following day in the same format.
+- [070-day-of-year](tasks/070-day-of-year.sq): The argument is a date `YYYY-MM-DD` in the Gregorian calendar. Print its day number within the year (January 1 is 1).
+- [071-tic-tac-toe](tasks/071-tic-tac-toe.sq): The argument is a board of 9 characters, row by row, each `X`, `O` or `.`. Print `X` or `O` if that player has three in a row (horizontally, vertically or diagonally), otherwise `none`. At most one player has a line.
+- [072-nesting-depth](tasks/072-nesting-depth.sq): The argument consists of `(` and `)` and is balanced. Print the maximum nesting depth.
+- [073-snake-case](tasks/073-snake-case.sq): The argument is in camelCase (ASCII letters). Print it in snake_case: an underscore before each upper-case letter, and all letters in lower case.
+- [074-camel-case](tasks/074-camel-case.sq): The argument is in snake_case. Print it in camelCase: drop each underscore and make the letter after it upper case.
+- [075-number-words](tasks/075-number-words.sq): Print the argument (0 to 99) in English words, lower case, with a hyphen between tens and units (`42` is `forty-two`).
+- [076-look-and-say](tasks/076-look-and-say.sq): The first term of the look-and-say sequence is `1`; each next term reads the previous aloud (`1`, `11`, `21`, `1211`, ...). Print term n for the argument n (at least 1).
+- [077-prime-factors](tasks/077-prime-factors.sq): Print the prime factors of the argument n (at least 2) in increasing order, with repetition, separated by spaces.
+- [078-lcm](tasks/078-lcm.sq): Print the least common multiple of the positive integer arguments (at least one).
+- [079-triangle](tasks/079-triangle.sq): The three arguments are side lengths. Print `invalid` if they cannot form a triangle with positive area, else `equilateral`, `isosceles` or `scalene`.
+- [080-queue](tasks/080-queue.sq): Process the arguments in order: `in:<word>` appends a word to a queue, `out` removes the word at its front (nothing if empty). Print the remaining words from front to back, or `empty`.
+- [081-binary-search](tasks/081-binary-search.sq): The first argument is a target, the rest are integers in ascending order without repeats. Print the position (from 0) of the target among them, or `-1`.
+- [082-inversions](tasks/082-inversions.sq): Print the number of pairs of positions i < j where the i-th integer argument is greater than the j-th.
+- [083-max-subarray](tasks/083-max-subarray.sq): Print the largest sum of a non-empty run of consecutive integer arguments. There is at least one argument.
+- [084-common-prefix](tasks/084-common-prefix.sq): Print the longest common prefix of the arguments (at least one); it may be empty.
+- [085-edit-distance](tasks/085-edit-distance.sq): Print the edit distance between the two arguments: the fewest single-character insertions, deletions and substitutions turning the first into the second.
+- [086-longest-increasing](tasks/086-longest-increasing.sq): Print the length of the longest strictly increasing subsequence of the integer arguments (not necessarily consecutive).
+- [087-knapsack](tasks/087-knapsack.sq): The first argument is a capacity, the rest are items `weight:value`. Print the largest total value of items whose total weight fits the capacity, each item used at most once.
+- [088-coin-ways](tasks/088-coin-ways.sq): The first argument is an amount, the rest are coin values. Print in how many ways the amount can be paid with any number of each coin (order does not matter).
+- [089-grid-paths](tasks/089-grid-paths.sq): Print the number of paths from the top-left to the bottom-right cell of a grid with the given rows and columns (two arguments), moving only right or down.
+- [090-islands](tasks/090-islands.sq): The argument is a grid of `0` and `1`, rows separated by `;`. Print the number of islands: groups of `1` cells connected up, down, left or right.
+- [091-shortest-path](tasks/091-shortest-path.sq): The first two arguments are a start and an end node; each further argument `a-b` is an undirected edge. Print the fewest edges on a path from start to end, or `-1`.
+- [092-topological-order](tasks/092-topological-order.sq): Each argument `a>b` says node `a` comes before node `b`. Print all nodes in an order respecting these, choosing the smallest name (byte order) whenever several are possible, separated by spaces. There are no cycles.
+- [093-has-cycle](tasks/093-has-cycle.sq): Each argument `a>b` is a directed edge. Print `true` if the graph has a cycle, else `false`.
+- [094-catalan](tasks/094-catalan.sq): Print the number of balanced strings of n pairs of parentheses for the argument n (0 to 30).
+- [095-n-queens](tasks/095-n-queens.sq): Print the number of ways to place n queens on an n by n chess board so that no two attack each other, for the argument n (1 to 8).
+- [096-permutations](tasks/096-permutations.sq): The argument has distinct characters. Print all orderings of its characters, sorted (byte order), separated by spaces.
+- [097-subset-sum](tasks/097-subset-sum.sq): The first argument is a target, the rest are positive integers. Print `true` if some of them (each at most once) add up to the target, else `false`.
+- [098-word-break](tasks/098-word-break.sq): The first argument is a word, the rest a dictionary. Print `true` if the word can be split into dictionary words (each usable many times), else `false`.
+- [099-matrix-multiply](tasks/099-matrix-multiply.sq): The two arguments are integer matrices: rows separated by `;`, entries by `,`. The column count of the first equals the row count of the second. Print their product in the same format.
+- [100-sudoku-valid](tasks/100-sudoku-valid.sq): The argument is a 9 by 9 Sudoku grid as 81 characters, row by row, each a digit `1`-`9` or `.` for empty. Print `true` if no digit repeats in any row, column or 3 by 3 box, else `false`.
+
+## examples
+
+- [hello](examples/hello.sq): Print a greeting.
+- [shapes](examples/shapes.sq): Enums, traits, generics and tests: shapes and their areas.
+- [users](examples/users.sq): Read and write JSON users with `@derive(Json)` and handle `Res` errors.
+- [http_server](examples/http_server.sq): An HTTP server with routes, query parameters and JSON bodies, tested without a network.
+- [concurrency](examples/concurrency.sq): Fetch many URLs at once with tasks inside a scope.
+
+## library
+
+- [bytes](library/bytes.sq): Build, index, slice, compare and convert `Bytes` and text.
+- [buf](library/buf.sq): Packed buffers `Buf[T]` of numbers changed in place.
+- [buf_simd](library/buf_simd.sq): SIMD on `Buf[T]`: sixteen bytes loaded as a `U8x16` and stored back.
+- [closures_over_lists](library/closures_over_lists.sq): Closures over lists with `map` and `filter`.
+- [destructuring](library/destructuring.sq): Destructure tuples and structs in `let`, `for` and closure parameters.
+- [effect_fakes](library/effect_fakes.sq): Replace the clock and the file system in a test with `with time=... { }` and `with fs=... { }`.
+- [effect_fakes_net](library/effect_fakes_net.sq): Replace the network in a test with `with net=net.fake(routes) { }`.
+- [effect_fakes_time](library/effect_fakes_time.sq): Replace the clock in a test.
+- [enum_strings](library/enum_strings.sq): Enums that show as text.
+- [hash_maps](library/hash_maps.sq): Maps with text, integer and tuple keys, counting and updating.
+- [list_basics](library/list_basics.sq): Basic `List` methods: push, pop, insert, remove, sort, reverse.
+- [list_of_structs](library/list_of_structs.sq): A list of structs, sorted and searched.
+- [lists_of_strings](library/lists_of_strings.sq): Lists of text: split, join, sort and concatenate.
+- [map_counts](library/map_counts.sq): Count items with a `Map` and `m[k] += 1`.
+- [nested_lists](library/nested_lists.sq): Lists of lists.
+- [opt_res_text](library/opt_res_text.sq): `Opt` and `Res` values, `?` and their text.
+- [ordering](library/ordering.sq): `<`, `sort`, `min`, `max` and the order of `Map` and `Set` keys on tuples, structs, enums and lists.
+- [pair_returns](library/pair_returns.sq): Functions that return tuples and the `(a, b) = ...` assignment.
+- [permutations](library/permutations.sq): Generate permutations recursively.
+- [python_operators](library/python_operators.sq): Operators that behave as in Python: `//`-free integer division, `**`, repeating text and lists.
+- [reflection](library/reflection.sq): `type_info[T]` and `comptime for` over the fields and variants of a type.
+- [set_dedupe](library/set_dedupe.sq): Remove duplicates with a `Set`.
+- [simd](library/simd.sq): SIMD vectors: every operation of every vector type.
+- [simd_find](library/simd_find.sq): `Str.find`, `contains`, `split` and `replace` over long text.
+- [simd_sums](library/simd_sums.sq): Sums of lists of integers.
+- [sort_map_set](library/sort_map_set.sq): Sort lists and iterate `Map` and `Set` in key order.
+- [std_formats](library/std_formats.sq): The pure library modules: base64, hash, csv, date, regex, cli.
+- [str_ops](library/str_ops.sq): Text methods: upper, lower, trim, split, replace, find, starts_with.
+- [str_slice_chars](library/str_slice_chars.sq): Slice text by characters.
+- [string_building](library/string_building.sq): Build text with interpolation and `join`.
+- [struct_with_lists](library/struct_with_lists.sq): A struct that holds lists, changed through a `mut` parameter.
+- [task_channels](library/task_channels.sq): Tasks that talk over channels.
+- [task_scope](library/task_scope.sq): A scope that spawns tasks and joins them.
+- [template](library/template.sq): `std.template`: values, paths, loops, conditions and comments.
+- [underscore_closures](library/underscore_closures.sq): `_` in a call argument makes a closure: `xs.map(_ * 2)`.
+- [with_scope](library/with_scope.sq): `with value { }` runs the value's `exit` on every way out of the block.
+- [wrapping](library/wrapping.sq): Wrapping arithmetic: `wrap_add`, `wrap_sub`, `wrap_mul` and what overflow does.
