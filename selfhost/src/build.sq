@@ -22,6 +22,7 @@ use pkg.stdsrc
 use pkg.apk
 use pkg.ios
 use pkg.srcread
+use pkg.sha256
 // `--target wasm`: a WebAssembly module (`wasm.sq`) instead of a native executable.
 pub const TARGET_WASM=4
 /// `--target android`: an APK with the shared objects of both Android targets.
@@ -131,6 +132,7 @@ ok((n,warnings))
 extern"c"{
 fn fopen(path:Ptr[U8],mode:Ptr[U8])->Ptr[U8]
 fn fwrite(buf:Ptr[U8],size:U64,count:U64,file:Ptr[U8])->U64
+fn fread(buf:Ptr[U8],size:U64,count:U64,file:Ptr[U8])->U64
 fn fclose(file:Ptr[U8])->I32
 fn system(command:Ptr[U8])->I32
 }
@@ -147,6 +149,33 @@ let status=system(command)
 command.free()
 status==0
 }
+}
+/// The bytes of the file `path`, or nothing when it cannot be read.
+pub fn read_bytes(path:Str)->Opt[List[Int]]!unsafe!ffi{
+var out:List[Int]=[]
+unsafe{
+let name=path.to_c()
+let mode="rb".to_c()
+let file=fopen(name,mode)
+name.free()
+mode.free()
+if file.is_null(){
+return none
+}
+let buf:Ptr[U8]=Ptr.alloc(65536)
+loop{
+let n=fread(buf,1,65536,file).to[Int]()
+if n<=0{
+break
+}
+for i in 0..n{
+out.push(buf.offset(i).read().to[Int]())
+}
+}
+buf.free()
+let _closed=fclose(file)
+}
+some(out)
 }
 /// Write `bytes` (values 0 to 255) to the file `path`.
 pub fn write_bytes(path:Str,bytes:List[Int])->Bool!unsafe!ffi!fs{
@@ -356,8 +385,11 @@ proc.quit(1)
 }
 // `build` for an iOS target: the app bundle `NAME.app` (a directory: `Info.plist`, the executable `NAME` and
 // `_CodeSignature/CodeResources`) or, with `exe`, the executable of the program at `main_path`, written to `given`
-// or next to it (a package's in its `target` directory).
-fn ios_cli(main_path:Str,root:Str,name:Str,path:Str,given:Str,stddir:Str,target:Int,exe:Bool,leaks:Bool,debug:Bool,passes:Int)!fs!env!io!unsafe!ffi{
+// or next to it (a package's in its `target` directory). `sign` is the bundle identifier (`--bundle-id`, or empty
+// for `dev.siqod.NAME`), the provisioning profile to embed (`--profile`: the app is for a device, with
+// `embedded.mobileprovision` sealed in it and the entitlements the profile grants written next to the bundle, as
+// `NAME.entitlements`) and the identity `codesign` then signs with (`--sign`, or empty: the command is printed).
+fn ios_cli(main_path:Str,root:Str,name:Str,path:Str,given:Str,stddir:Str,target:Int,exe:Bool,leaks:Bool,debug:Bool,passes:Int,sign:(Str,Str,Str))!fs!env!io!unsafe!ffi{
 let sim=target==TARGET_IOS_SIM
 let stem=if path.ends_with(".sq"){path.byte_slice(0,path.byte_len()-3)}else{path}
 var cut=stem.split("/")
@@ -372,9 +404,27 @@ dir="{dir}{cut[k]}/"
 }
 }
 let out=if not given.is_empty(){given}else if exe{"{dir}{app}"}else{"{dir}{app}.app"}
-let id=ios.bundle_id(app)
+let id=if sign.0.is_empty(){ios.bundle_id(app)}else{sign.0}
 let info=ios.info_plist(app,id,sim)
-let resources=ios.code_resources()
+var profile:List[Int]=[]
+var entitlements=""
+var sealed:List[(Str,List[Int])]=[]
+if not sign.1.is_empty(){
+match read_bytes(sign.1){
+some(b)=>profile=b
+none=>fail("cannot read `{sign.1}`")
+}
+let granted=match ios.profile(profile){
+ok(p)=>ios.entitlements(p,id)
+err(e)=>err(e)
+}
+match granted{
+ok(e)=>entitlements=e
+err(e)=>fail("`{sign.1}`: {e}")
+}
+sealed.push(("embedded.mobileprovision",sha256.hash(profile)))
+}
+let resources=ios.code_resources(sealed)
 let seal=if exe{none}else{some(ios.seal(id,info,resources))}
 match ios_image(main_path,stddir,sim,leaks,debug,passes,seal){
 ok(b)=>{
@@ -392,8 +442,34 @@ let program="{out}/{app}"
 if not(write_bytes(program,b.0)and make_executable(program)and write_bytes("{out}/Info.plist",ios.utf8(info))and write_bytes("{out}/_CodeSignature/CodeResources",ios.utf8(resources))){
 fail("cannot write `{out}`")
 }
+if not sign.1.is_empty() and not write_bytes("{out}/embedded.mobileprovision",profile){
+fail("cannot write `{out}`")
+}
 }
 io.eprint("wrote {out} ({b.0.len()} bytes)")
+if not sign.1.is_empty(){
+// The signature a device accepts is made with the private key of a certificate in the keychain: `codesign`'s work.
+let rights=if out.ends_with(".app"){"{out.byte_slice(0,out.byte_len()-4)}.entitlements"}else{"{out}.entitlements"}
+if not write_bytes(rights,ios.utf8(entitlements)){
+fail("cannot write `{rights}`")
+}
+let identity=if sign.2.is_empty(){"IDENTITY"}else{sign.2}
+let command="codesign -f -s {quote(identity)} --entitlements {quote(rights)} --generate-entitlement-der {quote(out)}"
+if sign.2.is_empty(){
+io.eprint("wrote {rights}; to sign for a device: {command}")
+}else{
+let status=unsafe{
+let c=command.to_c()
+let st=system(c)
+c.free()
+st
+}
+if status!=0{
+fail("`{command}` failed: a device's signature is made on a Mac, with the identity's key in the keychain")
+}
+io.eprint("signed {out} as {sign.2}")
+}
+}
 }
 err(errs)=>{
 for e in errs{
@@ -403,7 +479,11 @@ proc.quit(1)
 }
 }
 }
-/// `selfhost build [PATH] [-o OUT] [--target windows|linux|linux-arm64|macos|ios-arm64|ios-sim|android-arm64|android-x64|android|freestanding|wasm] [--exe|--lib|--apk] [--std DIR] [--check-leaks]`: compile the file
+// `s` as one word of a shell command.
+fn quote(s:Str)->Str{
+"'{s.replace("'","'\\''")}'"
+}
+/// `selfhost build [PATH] [-o OUT] [--target windows|linux|linux-arm64|macos|ios-arm64|ios-sim|android-arm64|android-x64|android|freestanding|wasm] [--exe|--lib|--apk] [--bundle-id ID] [--profile FILE] [--sign IDENTITY] [--std DIR] [--check-leaks]`: compile the file
 /// or package at PATH (a directory with a `siq.toml`, or a file of a package; the working directory when
 /// absent). The output defaults to `target/NAME` of a package, or the file with its extension replaced.
 pub fn cli(args:List[Str])!fs!env!io!unsafe!ffi!net{
@@ -424,10 +504,13 @@ var kind=ANDROID_APK
 var kind_flag=""
 var passes=opt.ALL
 var verify=false
+var bundle=""
+var profile=""
+var identity=""
 var k=1
 while k<args.len(){
 let a=args[k]
-if a=="-o"or a=="--target"or a=="--std"{
+if a=="-o"or a=="--target"or a=="--std"or a=="--bundle-id"or a=="--profile"or a=="--sign"{
 if k+1>=args.len(){
 fail("`{a}` needs a value")
 }
@@ -436,6 +519,12 @@ if a=="-o"{
 out=v
 }else if a=="--std"{
 std_given=v
+}else if a=="--bundle-id"{
+bundle=v
+}else if a=="--profile"{
+profile=v.replace("\\","/")
+}else if a=="--sign"{
+identity=v
 }else if v=="windows"{
 target=codegen.TARGET_WINDOWS
 }else if v=="linux"{
@@ -513,6 +602,19 @@ err(e)=>fail(e)
 err(_)=>fail("cannot read `{root}/siq.toml`")
 }
 }
+let ios_app=(target==TARGET_IOS or target==TARGET_IOS_SIM)and kind!=ANDROID_EXE
+if bundle!="" and not ios_app{
+fail("`--bundle-id` is for the apps of the iOS targets")
+}
+if bundle!="" and not ios.valid_id(bundle){
+fail("`{bundle}` is not a bundle identifier: letters, digits, `-` and `.`")
+}
+if profile!="" and not(ios_app and target==TARGET_IOS){
+fail("`--profile` is for the apps of `--target ios-arm64`: a provisioning profile is what a device asks for")
+}
+if identity!="" and profile==""{
+fail("`--sign` needs `--profile`: a device's signature names the profile's entitlements")
+}
 if is_android(target){
 android_cli(main_path,root,name,path,out,std_dir(std_given),target,kind,leaks,debug,passes)
 return
@@ -521,7 +623,7 @@ if target==TARGET_IOS or target==TARGET_IOS_SIM{
 if kind_flag!=""and kind_flag!="--exe"{
 fail("`{kind_flag}` is for the Android targets; an iOS build writes an app (`NAME.app`) or, with `--exe`, an executable")
 }
-ios_cli(main_path,root,name,path,out,std_dir(std_given),target,kind==ANDROID_EXE,leaks,debug,passes)
+ios_cli(main_path,root,name,path,out,std_dir(std_given),target,kind==ANDROID_EXE,leaks,debug,passes,(bundle,profile,identity))
 return
 }
 if kind_flag!=""{

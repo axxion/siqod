@@ -5,7 +5,10 @@
 //! booted for the tests (`SIQ_IOS_SIMULATOR` names it, by name or UDID, or one named `siq-test`), the programs of the
 //! repository also run in it and print what the interpreter prints, and apps are installed, launched and read back
 //! from their console and the log. The user's own devices are never touched; without one for the tests, those tests
-//! say so and pass.
+//! say so and pass. Apps for a device (`--bundle-id`, `--profile`, `--sign`) are checked with a made-up profile for
+//! what `siq` writes; on a Mac `codesign` signs one ad hoc with the entitlements. A device runs them only where the
+//! environment names it and what signs for it (`SIQ_IOS_DEVICE`, `SIQ_IOS_PROFILE`, `SIQ_IOS_IDENTITY`,
+//! `SIQ_IOS_BUNDLE_ID`): a phone, a profile and a key are the user's.
 
 mod common;
 
@@ -461,6 +464,163 @@ fn apps_print_to_their_console_and_the_log() {
             _ => {
                 assert_eq!(out, "done\n");
                 assert_eq!(lines, ["done", "error: memory leaked: objects are still alive at exit"], "{name}");
+            }
+        }
+    }
+}
+
+/// Base64 with padding.
+fn base64(b: &[u8]) -> String {
+    let abc = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut o = String::new();
+    for c in b.chunks(3) {
+        let w = (c[0] as usize) << 16 | (*c.get(1).unwrap_or(&0) as usize) << 8 | *c.get(2).unwrap_or(&0) as usize;
+        for k in 0..4 {
+            o.push(if k <= c.len() { abc[w >> (18 - 6 * k) & 63] as char } else { '=' });
+        }
+    }
+    o
+}
+
+/// A provisioning profile as far as `siq` reads one: a property list inside other bytes, whose `Entitlements` name
+/// the application identifier `app`.
+fn profile(app: &str) -> Vec<u8> {
+    let mut b = vec![0x30, 0x82, 0x01, 0x00, 0xFF];
+    b.extend(format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\">\n<dict>\n\t<key>AppIDName</key>\n\t<string>Test</string>\n\t<key>Entitlements</key>\n\t<dict>\n\t\t<key>application-identifier</key>\n\t\t<string>{app}</string>\n\t\t<key>keychain-access-groups</key>\n\t\t<array>\n\t\t\t<string>TEAM123456.*</string>\n\t\t</array>\n\t\t<key>get-task-allow</key>\n\t\t<true/>\n\t\t<key>com.apple.developer.team-identifier</key>\n\t\t<string>TEAM123456</string>\n\t</dict>\n\t<key>Name</key>\n\t<string>A profile</string>\n</dict>\n</plist>").bytes());
+    b.extend([0, 0xA0, 0x82]);
+    b
+}
+
+/// An app for a device: `--bundle-id` names it (in `Info.plist` and the signature), `--profile` puts the
+/// provisioning profile in the bundle as `embedded.mobileprovision`, sealed by `CodeResources` with its SHA-256, and
+/// writes next to the bundle the entitlements the profile grants this identifier (`NAME.entitlements`: the
+/// application identifier with the team's prefix, the team, `get-task-allow`), with the `codesign` command that
+/// makes the device's signature. The bundle as written verifies (ad hoc), and `codesign` signs it again with the
+/// entitlements, which are then in the signature. A profile for other identifiers, a file that is no profile, the
+/// options on other targets and kinds, and `--sign` where there is no `codesign` (or no such identity) are errors.
+#[test]
+fn device_apps_embed_the_profile_and_name_their_entitlements() {
+    let dir = common::program("hello_dev.sq", HELLO);
+    let wild = profile("TEAM123456.io.example.*");
+    std::fs::write(dir.join("dev.mobileprovision"), &wild).unwrap();
+    std::fs::write(dir.join("other.mobileprovision"), profile("TEAM123456.io.example.other")).unwrap();
+    let o = common::siq_in(&dir, &["build", "hello_dev.sq", "--target", "ios-arm64", "--bundle-id", "io.example.hello-dev", "--profile", "dev.mobileprovision"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    let size = std::fs::metadata(dir.join("hello_dev.app/hello_dev")).unwrap().len();
+    assert_eq!(o.stderr.trim_end(), format!("wrote hello_dev.app ({size} bytes)\nwrote hello_dev.entitlements; to sign for a device: codesign -f -s 'IDENTITY' --entitlements 'hello_dev.entitlements' --generate-entitlement-der 'hello_dev.app'"));
+    let app = dir.join("hello_dev.app");
+    let mut files = vec![];
+    sources_all(&app, &app, &mut files);
+    files.sort();
+    assert_eq!(files, ["Info.plist", "_CodeSignature/CodeResources", "embedded.mobileprovision", "hello_dev"]);
+    assert!(std::fs::read(app.join("embedded.mobileprovision")).unwrap() == wild);
+    let info = std::fs::read(app.join("Info.plist")).unwrap();
+    let resources = std::fs::read(app.join("_CodeSignature/CodeResources")).unwrap();
+    assert!(common::text(&info).contains("<key>CFBundleIdentifier</key>\n\t<string>io.example.hello-dev</string>"));
+    let sealed = format!("<key>files2</key>\n\t<dict>\n\t\t<key>embedded.mobileprovision</key>\n\t\t<dict>\n\t\t\t<key>hash2</key>\n\t\t\t<data>\n\t\t\t{}\n\t\t\t</data>\n\t\t</dict>\n\t</dict>", base64(&common::sha256::sha256(&wild)));
+    assert!(common::text(&resources).contains(&sealed), "{}", common::text(&resources));
+    let i = check_image("ios-arm64", &std::fs::read(app.join("hello_dev")).unwrap());
+    assert_eq!((i.platform, i.ident.as_str()), (2, "io.example.hello-dev"));
+    assert_eq!(i.specials, [common::sha256::sha256(&info).to_vec(), common::sha256::sha256(&NO_REQUIREMENTS).to_vec(), common::sha256::sha256(&resources).to_vec()]);
+    let rights = read(&dir.join("hello_dev.entitlements"));
+    assert!(rights.ends_with("<plist version=\"1.0\">\n<dict>\n\t<key>application-identifier</key>\n\t<string>TEAM123456.io.example.hello-dev</string>\n\t<key>com.apple.developer.team-identifier</key>\n\t<string>TEAM123456</string>\n\t<key>get-task-allow</key>\n\t<true/>\n</dict>\n</plist>\n"), "{rights}");
+    #[cfg(target_os = "macos")]
+    {
+        let o = Command::new("codesign").args(["--verify", "--deep", "--strict", "-v"]).arg(&app).output().unwrap();
+        assert!(o.status.success(), "{}", common::text(&o.stderr));
+        let o = Command::new("plutil").arg("-lint").arg(dir.join("hello_dev.entitlements")).arg(app.join("_CodeSignature/CodeResources")).output().unwrap();
+        assert!(o.status.success(), "{}", common::text(&o.stdout));
+        // `--sign -`: the signature of `codesign` itself, ad hoc, which needs no key.
+        let o = common::siq_in(&dir, &["build", "hello_dev.sq", "--target", "ios-arm64", "--bundle-id", "io.example.hello-dev", "--profile", "dev.mobileprovision", "--sign", "-"]);
+        assert_eq!(o.status, 0, "{}", o.stderr);
+        assert!(o.stderr.trim_end().ends_with("signed hello_dev.app as -"), "{}", o.stderr);
+        let o = Command::new("codesign").args(["--verify", "--deep", "--strict", "-v"]).arg(&app).output().unwrap();
+        assert!(o.status.success(), "{}", common::text(&o.stderr));
+        let o = Command::new("codesign").args(["-d", "--entitlements", "-", "--xml"]).arg(&app).output().unwrap();
+        let got = common::text(&o.stdout);
+        assert!(got.contains("<key>application-identifier</key><string>TEAM123456.io.example.hello-dev</string>") && got.contains("<key>get-task-allow</key><true/>"), "{got}");
+        let o = common::siq_in(&dir, &["build", "hello_dev.sq", "--target", "ios-arm64", "--bundle-id", "io.example.hello-dev", "--profile", "dev.mobileprovision", "--sign", "No Such Identity of siq's tests"]);
+        assert_eq!(o.status, 1);
+        assert!(o.stderr.contains("error: `codesign -f -s 'No Such Identity of siq'\\''s tests' --entitlements 'hello_dev.entitlements' --generate-entitlement-der 'hello_dev.app'` failed"), "{}", o.stderr);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let o = common::siq_in(&dir, &["build", "hello_dev.sq", "--target", "ios-arm64", "--bundle-id", "io.example.hello-dev", "--profile", "dev.mobileprovision", "--sign", "Some One"]);
+        assert_eq!(o.status, 1);
+        assert!(o.stderr.contains("error: `codesign -f -s 'Some One' --entitlements 'hello_dev.entitlements' --generate-entitlement-der 'hello_dev.app'` failed: a device's signature is made on a Mac, with the identity's key in the keychain"), "{}", o.stderr);
+    }
+    // The simulator's app takes the identifier too.
+    let o = common::siq_in(&dir, &["build", "hello_dev.sq", "--target", "ios-sim", "--bundle-id", "io.example.sim", "-o", "sim.app"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    assert!(read(&dir.join("sim.app/Info.plist")).contains("<string>io.example.sim</string>"));
+    for (args, want) in [
+        (vec!["--target", "ios-arm64", "--bundle-id", "io.sample.hello", "--profile", "dev.mobileprovision"], "error: `dev.mobileprovision`: the profile is for `io.example.*`, not for `io.sample.hello` (`--bundle-id`)"),
+        (vec!["--target", "ios-arm64", "--bundle-id", "io.example.hello", "--profile", "other.mobileprovision"], "error: `other.mobileprovision`: the profile is for `io.example.other`, not for `io.example.hello` (`--bundle-id`)"),
+        (vec!["--target", "ios-arm64", "--profile", "dev.mobileprovision"], "error: `dev.mobileprovision`: the profile is for `io.example.*`, not for `dev.siqod.hello-dev` (`--bundle-id`)"),
+        (vec!["--target", "ios-arm64", "--profile", "hello_dev.sq"], "error: `hello_dev.sq`: no property list in it"),
+        (vec!["--target", "ios-arm64", "--profile", "none.mobileprovision"], "error: cannot read `none.mobileprovision`"),
+        (vec!["--target", "ios-sim", "--profile", "dev.mobileprovision"], "error: `--profile` is for the apps of `--target ios-arm64`: a provisioning profile is what a device asks for"),
+        (vec!["--target", "ios-arm64", "--exe", "--profile", "dev.mobileprovision"], "error: `--profile` is for the apps of `--target ios-arm64`: a provisioning profile is what a device asks for"),
+        (vec!["--target", "ios-arm64", "--exe", "--bundle-id", "io.example.hello"], "error: `--bundle-id` is for the apps of the iOS targets"),
+        (vec!["--target", "linux", "--bundle-id", "io.example.hello"], "error: `--bundle-id` is for the apps of the iOS targets"),
+        (vec!["--target", "ios-sim", "--bundle-id", "io.example_hello"], "error: `io.example_hello` is not a bundle identifier: letters, digits, `-` and `.`"),
+        (vec!["--target", "ios-arm64", "--bundle-id", "io..hello"], "error: `io..hello` is not a bundle identifier: letters, digits, `-` and `.`"),
+        (vec!["--target", "ios-arm64", "--sign", "Some One"], "error: `--sign` needs `--profile`: a device's signature names the profile's entitlements"),
+        (vec!["--target", "ios-arm64", "--profile"], "error: `--profile` needs a value"),
+    ] {
+        let mut all = vec!["build", "hello_dev.sq"];
+        all.extend(args.iter());
+        let o = common::siq_in(&dir, &all);
+        assert_eq!((o.status, o.stderr.trim_end()), (1, want), "{args:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Apps on a device, where the environment gives one: `SIQ_IOS_DEVICE` (the UDID of a connected, unlocked phone in
+/// developer mode), `SIQ_IOS_PROFILE` (a provisioning profile that names the phone), `SIQ_IOS_IDENTITY` (the
+/// identity of `codesign` whose certificate the profile has) and `SIQ_IOS_BUNDLE_ID` (an identifier the profile is
+/// for; the test installs its apps under it, one after the other, and leaves the last one there). Each app is built
+/// with `--sign`, installed (`xcrun devicectl device install app`) and launched with its console
+/// (`device process launch --console`, which waits for the program to end): it prints what the program prints and
+/// ends with the program's status, a trap with 101 after its message and trace. Skipped otherwise.
+#[cfg(target_os = "macos")]
+#[test]
+fn apps_run_on_a_device() {
+    let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+    let (Some(device), Some(profile), Some(identity), Some(id)) = (var("SIQ_IOS_DEVICE"), var("SIQ_IOS_PROFILE"), var("SIQ_IOS_IDENTITY"), var("SIQ_IOS_BUNDLE_ID")) else {
+        eprintln!("skipped: no device for the tests (SIQ_IOS_DEVICE, SIQ_IOS_PROFILE, SIQ_IOS_IDENTITY and SIQ_IOS_BUNDLE_ID)");
+        return;
+    };
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let tasks = read(&root.join("tests/lib/task_select_par.sq"));
+    let net = read(&root.join("tests/lib/net_echo.sq"));
+    let trap = "use std.io\nfn pick(xs: List[Int], i: Int) -> Int {\n    xs[i]\n}\npub fn main() !io {\n    io.print(\"before\")\n    io.print(\"{pick([1, 2], 5)}\")\n}\n";
+    // The app that stays on the device comes last.
+    for (name, text, status) in [("tasks", tasks, 0), ("net", net, 0), ("trap", trap.to_string(), 101), ("hello", HELLO.to_string(), 0)] {
+        let app = format!("siqtest_{name}");
+        let file = format!("{app}.sq");
+        let dir = common::program(&file, &text);
+        let o = common::siq_in(&dir, &["build", &file, "--target", "ios-arm64", "--bundle-id", &id, "--profile", &profile, "--sign", &identity]);
+        assert_eq!(o.status, 0, "{name}: {}", o.stderr);
+        let bundle = dir.join(format!("{app}.app"));
+        let o = Command::new("codesign").args(["--verify", "--deep", "--strict", "-v"]).arg(&bundle).output().unwrap();
+        assert!(o.status.success(), "{name}: {}", common::text(&o.stderr));
+        let o = Command::new("xcrun").args(["devicectl", "device", "install", "app", "--device", &device]).arg(&bundle).output().unwrap();
+        assert!(o.status.success(), "{name}: devicectl install: {}{}", common::text(&o.stdout), common::text(&o.stderr));
+        let o = Command::new("xcrun").args(["devicectl", "device", "process", "launch", "--console", "--terminate-existing", "--device", &device, &id]).output().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let (out, err) = (common::text(&o.stdout), common::text(&o.stderr));
+        assert_eq!(o.status.code(), Some(status), "{name}: {out}{err}");
+        // `devicectl` reports the launch in lines of its own around the program's.
+        let all = format!("{out}{err}");
+        if status == 0 {
+            let (want, _) = common::interp_full(&text, &[]).unwrap();
+            for line in want.lines() {
+                assert!(all.lines().any(|l| l == line), "{name}: `{line}` in\n{all}");
+            }
+        } else {
+            for line in ["before", "error: index out of bounds", "  in pick"] {
+                assert!(all.lines().any(|l| l.starts_with(line)), "{name}: `{line}` in\n{all}");
             }
         }
     }
