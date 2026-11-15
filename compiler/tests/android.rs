@@ -497,6 +497,38 @@ fn programs_run_on_android_like_on_the_interpreter() {
     }
 }
 
+/// Callbacks (5.6c4) on the device: `qsort` and `bsearch` of bionic call comparisons written in Siqod, function pointers
+/// are called (the output of `tests/standalone/callbacks_qsort.out`), and a callback on a thread of the C library
+/// ends the program with its message and status 101.
+#[test]
+fn c_callbacks_run_on_android() {
+    let Some((_one, abis)) = device_abis() else {
+        eprintln!("skipped: no booted Android device or emulator (adb)");
+        return;
+    };
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/standalone");
+    let remote = format!("/data/local/tmp/siqod-callbacks-{}", std::process::id());
+    for abi in abis {
+        let dir = common::scratch(&format!("android-callbacks-{abi}"));
+        for name in ["callbacks_qsort", "callbacks_thread_posix"] {
+            let text = read(&root.join(format!("{name}.sq")));
+            let image = build(&format!("{name}.sq"), &text, target_of(abi), &["--exe", "--check-leaks"]).unwrap().unwrap();
+            std::fs::write(dir.join(name), image).unwrap();
+        }
+        let o = adb(&["push", &dir.to_string_lossy(), &remote]);
+        assert!(o.status.success(), "adb push: {}", common::text(&o.stderr));
+        let _ = adb(&["shell", &format!("chmod 755 {remote}/*")]);
+        let o = adb(&["shell", &format!("cd {remote} && ./callbacks_qsort")]);
+        assert_eq!(o.status.code(), Some(0), "{abi}: {}", common::text(&o.stderr));
+        assert_eq!(common::text(&o.stdout), read(&root.join("callbacks_qsort.out")), "{abi}");
+        let o = adb(&["shell", &format!("cd {remote} && ./callbacks_thread_posix")]);
+        assert_eq!(o.status.code(), Some(101), "{abi}");
+        assert!(common::text(&o.stderr).contains("error: a C callback arrived on a thread that Siqod did not start"), "{abi}: {}", common::text(&o.stderr));
+        let _ = adb(&["shell", &format!("rm -rf {remote}")]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// The lines the app `id` logged under the tag `siq` (`I` for standard output, `E` for standard error) until it
 /// logged its status under `siq-status`, and that status: started with `am start` after the log was cleared.
 fn run_app(id: &str) -> (Vec<String>, Vec<String>, String) {

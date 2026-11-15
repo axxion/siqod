@@ -1325,6 +1325,7 @@ types.Ty.TBuiltin(kind,[elem])
 }
 Call{callee,args}=>{
 let t=self.call(e,callee,args)
+self.check_ptr_of(callee,args)
 // `asm` where no value is wanted: its `rax` is dropped.
 let is_asm=match callee.kind{
 Ident(n)=>n=="asm"and match self.uses.get(callee.span.lo){
@@ -3873,6 +3874,88 @@ _=>ty=self.zonk(ty)
 let _p=self.cx.consts.insert(c.name.name,some(ty))
 }
 }
+// `Ptr.of(f)` takes the name of an `@export(c)` function (`E0475`).
+fn check_ptr_of(mut self,callee:ast.Expr,args:List[ast.Arg]){
+match callee.kind{
+Field{name,..}=>{
+if name.name!="of"{
+return
+}
+match self.method_targets.get(key(callee.span.lo,callee.span.hi)){
+some(mt)=>{
+match mt.origin{
+OImpl(i)=>{
+if type_name(self.cx.show(self.cx.impls[i].target))!="Ptr"{
+return
+}
+}
+_=>return
+}
+}
+none=>return
+}
+if args.len()!=1{
+return
+}
+let a=args[0].expr
+var named=false
+match a.kind{
+Ident(_)=>{
+match self.uses.get(a.span.lo){
+some(Item(i))=>{
+let it=self.cx.items[i]
+match it.kind{
+Fn(_)=>named=it.attrs.any(|x|x.name.name=="export")
+_=>{}
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+if not named{
+var d=diag.error("E0475",a.span.lo,a.span.hi,"`Ptr.of` takes the name of a function declared `@export(c)`")
+d.note("foreign code calls an `@export(c)` function with the C convention of the platform; `Ptr.of(name)` is the address it calls")
+self.cx.findings.push(d)
+}
+}
+_=>{}
+}
+}
+// An `@export(c)` function (`E0476`): its address goes to C code, so it is a plain function of the file whose
+// parameters and result are numbers, `Bool`, `Char` or `Ptr`, passed by value.
+fn check_export(mut self,item:ast.Item,f:ast.FnDecl,sig:tyctx.FnSig){
+var abi_ok=false
+for a in item.attrs{
+if a.name.name=="export"{
+if a.args.len()==1{
+match a.args[0].kind{
+Ident(n)=>abi_ok=n=="c"
+_=>{}
+}
+}
+if not abi_ok{
+self.err("E0476",a.span.lo,a.span.hi,"`@export` names the convention: `@export(c)`")
+}
+}
+}
+if not f.generics.is_empty(){
+self.err("E0476",f.name.span.lo,f.name.span.hi,"`{f.name.name}` is generic: an `@export(c)` function has one signature")
+}
+for k in 0..sig.params.len(){
+let p=sig.params[k]
+if p.mode!=ast.ParamMode.Borrow{
+self.err("E0476",f.name.span.lo,f.name.span.hi,"parameter `{p.name}` of `{f.name.name}` is `mut` or `own`: C passes every argument by value")
+}
+if not c_scalar(p.ty){
+self.err("E0476",f.name.span.lo,f.name.span.hi,"parameter `{p.name}` of `{f.name.name}` is `{self.cx.show(p.ty)}`, which C cannot pass: use a number, `Bool`, `Char` or `Ptr[T]`")
+}
+}
+if sig.ret!=types.Ty.TUnit and not c_scalar(sig.ret){
+self.err("E0476",f.name.span.lo,f.name.span.hi,"`{f.name.name}` returns `{self.cx.show(sig.ret)}`, which C cannot receive: use a number, `Bool`, `Char`, `Ptr[T]` or nothing")
+}
+}
 fn check_fn(mut self,f:ast.FnDecl,sig:tyctx.FnSig,outer:tyctx.Env,self_ty:Opt[types.Ty],outer_bounds:Map[Str,List[Str]]){
 let body=match f.body{
 some(b)=>b
@@ -3948,6 +4031,9 @@ Fn(f)=>{
 match self.cx.fns.get(f.name.name){
 some(sig)=>{
 let snap=self.snapshot()
+if item.attrs.any(|a|a.name.name=="export"){
+self.check_export(item,f,sig)
+}
 self.check_fn(f,sig,self.no_env(),none,Map.new())
 self.commit(snap,item.span)
 }
@@ -4086,6 +4172,17 @@ out.push("X {f.code} {f.lo} {f.hi}")
 }
 out.push("")
 ok(out.join("\n"))
+}
+// A value C passes in a register: numbers, `Bool`, `Char`, `Ptr[T]`.
+fn c_scalar(t:types.Ty)->Bool{
+match t{
+TInt(_)=>true
+TFloat(_)=>true
+TBool=>true
+TChar=>true
+TBuiltin(b,_)=>b==types.BuiltinTy.Ptr
+_=>false
+}
 }
 // `Box[Int]` -> `Box`.
 fn type_name(shown:Str)->Str{

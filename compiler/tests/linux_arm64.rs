@@ -335,6 +335,58 @@ fn c_calls_pass_arguments_like_c() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "285 true 9 -5 true 65000\n", "{}", String::from_utf8_lossy(&out.stderr));
 }
 
+/// Callbacks (5.6c4) on AArch64 Linux: the programs of `tests/standalone/callbacks_*.sq` built for the target and run
+/// where it runs (`qemu-aarch64` with the C library of the cross toolchain): `qsort` and `bsearch` with Siqod
+/// comparisons, a callback on a thread of the C library refused, and a C library built for AArch64 (user data, floats,
+/// the most registers, nesting) loaded with `LD_PRELOAD`.
+#[test]
+fn c_callbacks_on_linux_arm64() {
+    let Some(runner) = runner().filter(|r| runs_c(r)) else {
+        eprintln!("skipped: no AArch64 Linux host and no qemu-aarch64 with an AArch64 C library");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("siqod-arm64-callbacks-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/standalone");
+    let build = |name: &str| {
+        let text = std::fs::read_to_string(root.join(format!("{name}.sq"))).unwrap().replace("\r\n", "\n");
+        let image = executable(&text, &format!("{name}.sq"), "linux-arm64", true, false).unwrap().unwrap();
+        check_image(name, &image);
+        let exe = dir.join(name);
+        write_exe(&exe, &image);
+        exe
+    };
+    let out = output(command(&runner, &build("callbacks_qsort")));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), std::fs::read_to_string(root.join("callbacks_qsort.out")).unwrap().replace("\r\n", "\n"), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = output(command(&runner, &build("callbacks_thread_posix")));
+    assert_eq!(out.status.code(), Some(101));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("a C callback arrived on a thread that Siqod did not start"), "{}", String::from_utf8_lossy(&out.stderr));
+    let cc = if runner.is_empty() { "cc" } else { "aarch64-linux-gnu-gcc" };
+    if Command::new(cc).arg("--version").output().is_ok_and(|o| o.status.success()) {
+        let lib = dir.join("libcbprobe.so");
+        let built = Command::new(cc).args(["-shared", "-fPIC", "-O1", "-o"]).arg(&lib).arg(root.join("callbacks_probe.c")).output().unwrap();
+        assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+        let exe = build("callbacks_probe");
+        let mut c = match runner.split_first() {
+            None => {
+                let mut c = Command::new(&exe);
+                c.env("LD_PRELOAD", &lib);
+                c
+            }
+            Some((q, rest)) => {
+                let mut c = Command::new(q);
+                c.args(rest).arg("-E").arg(format!("LD_PRELOAD={}", lib.display())).arg(&exe);
+                c
+            }
+        };
+        let out = output(c);
+        assert_eq!(String::from_utf8_lossy(&out.stdout), std::fs::read_to_string(root.join("callbacks_probe.out")).unwrap(), "{}", String::from_utf8_lossy(&out.stderr));
+    } else {
+        eprintln!("skipped the C library: no `{cc}`");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The Siqod compiler built for AArch64 Linux (it calls C for `lsp`, so the image is dynamically
 /// linked) compiles itself there into the bytes it was made of (the compiler under test's build of it for
 /// the target). About two minutes under qemu-user.

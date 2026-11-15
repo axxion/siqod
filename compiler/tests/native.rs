@@ -660,6 +660,77 @@ fn nested_buffer_stores() {
     assert_eq!(out.replace("\r\n", "\n"), "3 3 3 2001 5 6 2000\nfalse\n1 6 1\n1 32\n0 23\n0 5 1\n");
 }
 
+/// Callbacks (5.6c4): C calls Siqod back. `qsort` and `bsearch` of the C library with comparisons written in Siqod
+/// (`@export(c)`, the address `Ptr.of(f)`), and calls through function pointers (`@fnptr`) with narrow integers,
+/// floats of both sizes, a `Bool`, pointers and no result: the same output on every system.
+#[test]
+fn c_callbacks_and_function_pointers() {
+    let (code, out, err) = run("callbacks-qsort", include_str!("standalone/callbacks_qsort.sq"));
+    assert_eq!((code, err.as_str()), (0, ""));
+    assert_eq!(out.replace("\r\n", "\n"), include_str!("standalone/callbacks_qsort.out").replace("\r\n", "\n"));
+}
+
+/// A callback on a thread the system started (`CreateThread`, `pthread_create`) ends the program with an error and
+/// status 101: Siqod's allocator and scheduler belong to its own threads. The function never runs.
+#[test]
+fn a_callback_on_a_foreign_thread_is_refused() {
+    let (name, src) = if cfg!(windows) { ("callbacks-thread-win", include_str!("standalone/callbacks_thread_win.sq")) } else { ("callbacks-thread-posix", include_str!("standalone/callbacks_thread_posix.sq")) };
+    let (code, out, err) = run(name, src);
+    assert_eq!(code, 101, "{err}");
+    let out = out.replace("\r\n", "\n");
+    assert!(out.starts_with("starting\n") && !out.contains("worker ran"), "{out}");
+    assert!(err.contains("error: a C callback arrived on a thread that Siqod did not start"), "{err}");
+}
+
+/// Callbacks on the threads of the pool: tasks that sort with `qsort` and a Siqod comparison on up to eight threads
+/// (where the system allows threads beside C calls), and the main thread's callback afterwards.
+#[test]
+fn c_callbacks_on_pool_threads() {
+    let path = exe("callbacks-pool", include_str!("standalone/callbacks_pool.sq"));
+    for threads in ["1", "4", "8"] {
+        let out = common::output_within(Command::new(&path).env("SIQ_THREADS", threads)).unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), "main true pool true 8\nmain again true\n");
+    }
+}
+
+/// Callbacks from a C library built here (Linux; skipped where there is no C compiler): user data, floats and narrow
+/// integers, the most registers a callback may have, a callback that calls C again, a function pointer C hands
+/// back, and the registers C keeps across a callback. The library comes in by `LD_PRELOAD`.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_c_library_calls_siqod_back() {
+    let Some(cc) = ["cc", "gcc", "clang"].into_iter().find(|c| Command::new(c).arg("--version").output().is_ok_and(|o| o.status.success())) else {
+        eprintln!("skipped: no C compiler");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("siqod-callbacks-probe-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let lib = dir.join("libcbprobe.so");
+    let built = Command::new(cc).args(["-shared", "-fPIC", "-O1", "-o"]).arg(&lib).arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/standalone/callbacks_probe.c")).output().unwrap();
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    let path = exe("callbacks-probe", include_str!("standalone/callbacks_probe.sq"));
+    let out = common::output_within(Command::new(&path).env("LD_PRELOAD", &lib)).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), include_str!("standalone/callbacks_probe.out"));
+}
+
+/// A window procedure in Siqod and a COM object's methods through its vtable (Windows).
+#[cfg(windows)]
+#[test]
+fn windows_window_procedure_and_com_vtable() {
+    for (name, src, want) in [
+        ("callbacks-wndproc", include_str!("standalone/callbacks_wndproc.sq"), include_str!("standalone/callbacks_wndproc.out")),
+        ("callbacks-com", include_str!("standalone/callbacks_com.sq"), include_str!("standalone/callbacks_com.out")),
+    ] {
+        let (code, out, err) = run(name, src);
+        assert_eq!((code, err.as_str()), (0, ""), "{name}");
+        assert_eq!(out.replace("\r\n", "\n"), want.replace("\r\n", "\n"), "{name}");
+    }
+}
+
 /// Every way out of a buffer's bounds traps, in the interpreter and natively, on the in-place path and on the
 /// one that copies first (`shared`).
 #[test]

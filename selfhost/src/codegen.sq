@@ -35,6 +35,8 @@ const R10=10
 const R11=11
 const R12=12
 const R13=13
+const R14=14
+const R15=15
 const B8=x64.Size.B8
 const B16=x64.Size.B16
 const B32=x64.Size.B32
@@ -301,6 +303,9 @@ let buf0=buf_size(t0).is_some()
 let list0=is_list_ty(t0)or buf0
 let str0=t0==types.Ty.TStr
 if vector_op(name).is_some(){
+return true
+}
+if ptr_of_fid(name)>=0{
 return true
 }
 if name=="Buf.new"{
@@ -2017,6 +2022,13 @@ th:threads.Threads
 uses_threads:Bool
 thunks:List[(Int,Int,Int,Int)]
 pending_thunks:List[Int]
+// The C entries of `@export(c)` functions whose address `Ptr.of` took (function, label) and those still to emit; whether
+// the program has any (the data area then holds the word of `cb_word`); the function pointer a foreign call goes to
+// (`@fnptr`: a value, or -1).
+cthunks:List[(Int,Int)]
+pending_cthunks:List[Int]
+uses_callbacks:Bool
+ind:Int
 unit_variants:List[(Int,Int)]
 // System-call routines, emitted when the program uses them; whether the scheduler's word is used (the
 // data area grows by it only then).
@@ -3415,7 +3427,7 @@ none=>stack.push(args[i])
 }
 }
 // Stack arguments first: loading them may use scratch registers.
-let frame=self.push_stack_args(0,stack)
+let frame=self.push_stack_args(0,stack,[])
 self.parallel_moves(moves)
 self.a.call_fn(self.labels[fid])
 self.site(frame)
@@ -3430,7 +3442,7 @@ ClsInt(_)=>self.store(v,RAX)
 }
 // Reserve an aligned area of `reserved` bytes plus `stack` arguments and store the arguments above
 // the reserved part. Returns the area's size.
-fn push_stack_args(mut self,reserved:Int,stack:List[Int])->Int{
+fn push_stack_args(mut self,reserved:Int,stack:List[Int],named:List[Bool])->Int{
 let frame=(reserved+8*stack.len()+15)&-16
 if frame>0{
 self.a.alu_ri(x64.ALU_SUB,x64.Size.B64,RSP,frame)
@@ -3439,13 +3451,22 @@ for i in 0..stack.len(){
 let at=x64.mem_base(RSP,reserved+8*i)
 if self.is_float(stack[i]){
 self.fload(FSCRATCH,stack[i])
+if i<named.len()and named[i]and self.is_f32(stack[i]){
+self.a.cvtsd2ss(FSCRATCH,FSCRATCH)
+self.a.movss_store(at,FSCRATCH)
+}else{
 self.a.movsd_store(at,FSCRATCH)
+}
 }else{
 self.load(SCRATCH,stack[i])
 self.a.store(x64.Size.B64,at,SCRATCH)
 }
 }
 frame
+}
+// Is the value an `F32` (held as an F64 in registers; C wants a single)?
+fn is_f32(self,v:Int)->Bool{
+self.f.ty(v)==types.Ty.TFloat(types.FloatTy.F32)
 }
 fn ibin(mut self,v:Int,op:sir.SBin,x:Int,y:Int,t:types.IntTy){
 let signed=int_signed(t)
@@ -4157,6 +4178,12 @@ DInst(inst)=>{
 match inst{
 ICall(g,_)=>stack.push(g)
 IClosure(g,_)=>stack.push(g)
+IBuiltin(n,_)=>{
+let t=ptr_of_fid(n)
+if t>=0{
+stack.push(t)
+}
+}
 _=>{}
 }
 }
@@ -4357,6 +4384,16 @@ l
 // Emit everything requested while compiling the functions (and what that requires).
 fn heap_emit(mut self)->Opt[Str]{
 loop{
+match self.pending_cthunks.pop(){
+some(fid)=>{
+match self.emit_cthunk(fid){
+some(e)=>return some(e)
+none=>{}
+}
+continue
+}
+none=>{}
+}
 match self.pending_shares.pop(){
 some(t)=>{
 self.emit_share(t)
@@ -5421,6 +5458,25 @@ self.store(v,RAX)
 }
 fn builtin(mut self,v:Int,name:Str,args:List[Int]){
 let h=self.h
+let of=ptr_of_fid(name)
+if of>=0{
+// The address of the C entry of an `@export(c)` function; the thread that takes it (when it is not one of the pool's) is
+// the one callbacks may arrive on.
+self.uses_callbacks=true
+let l=self.cthunk_label(of)
+// A thread of the pool is welcome anyway: only another thread's identity needs keeping.
+let skip=self.a.new_label()
+runtime.thread_block(mut self.a,self.threads,self.target==TARGET_WINDOWS)
+self.a.lea(RAX,x64.mem_data(0))
+self.a.alu_rr(x64.ALU_CMP,B64,R8,RAX)
+self.a.jcc(x64.CC_NE,skip)
+self.thread_id()
+self.a.store(B64,x64.mem_data(cb_word()),RAX)
+self.a.bind(skip)
+self.a.lea(RAX,x64.Mem.MLabel(l))
+self.store(v,RAX)
+return
+}
 match vector_op(name){
 some(lo)=>{
 self.vector(v,lo.0,lo.1,args)
@@ -6608,7 +6664,28 @@ self.store(v,RAX)
 }
 }
 // A call to a foreign function through its import slot, with the C convention of the target.
-fn call_foreign(mut self,v:Int,name:Str,args:List[Int]){
+fn call_foreign(mut self,v:Int,name0:Str,args0:List[Int]){
+// `@fnptr`: the first argument is the address to call (the name starts with `*`).
+var name=name0
+var args=args0
+if name0.starts_with("*"){
+name=name0.byte_slice(1,name0.byte_len())
+self.ind=args0[0]
+args=slice(args0,1,args0.len())
+let fixed=args.len()
+if self.target==TARGET_WINDOWS{
+self.call_win64(x64.mem_base(RAX,0),args,fixed)
+}else if self.target==TARGET_MACOS{
+self.call_aapcs64(x64.mem_base(RAX,0),args,fixed,true)
+}else if self.target==TARGET_LINUX_ARM64 or self.target==TARGET_ANDROID_ARM64{
+self.call_aapcs64(x64.mem_base(RAX,0),args,args.len(),false)
+}else{
+self.call_sysv(x64.mem_base(RAX,0),args,fixed)
+}
+self.ind=-1
+self.foreign_result(v)
+return
+}
 var index=-1
 for k in 0..self.imports.len(){
 if self.imports[k]==name{
@@ -6634,7 +6711,7 @@ self.call_aapcs64(slot,args,fixed,true)
 // Linux passes variadic arguments like the others.
 self.call_aapcs64(slot,args,args.len(),false)
 }else{
-self.call_sysv(slot,args)
+self.call_sysv(slot,args,fixed)
 }
 self.foreign_result(v)
 }
@@ -6643,51 +6720,82 @@ self.foreign_result(v)
 fn call_win64(mut self,slot:x64.Mem,args:List[Int],fixed:Int){
 let regs=[RCX,RDX,R8,R9]
 var stack:List[Int]=[]
+var named:List[Bool]=[]
 var moves:List[(Loc,Loc,Bool)]=[]
 for k in 0..args.len(){
 if k>=4{
 stack.push(args[k])
+named.push(k<fixed)
 }
 }
-let frame=self.push_stack_args(32,stack)
+let frame=self.push_stack_args(32,stack,named)
 for k in 0..args.len(){
 if k<4{
 let fl=self.is_float(args[k])
 moves.push((if fl{Loc.LocXmm(k)}else{Loc.LocReg(regs[k])},self.loc[args[k]],fl))
 }
 }
+if self.ind>=0{
+moves.push((Loc.LocReg(RAX),self.loc[self.ind],false))
+}
 self.parallel_move(moves)
+for k in 0..args.len(){
+if k<4 and k<fixed and self.is_f32(args[k]){
+self.a.cvtsd2ss(k,k)
+}
+}
 for k in fixed..args.len(){
 if k<4 and self.is_float(args[k]){
 self.a.movq_rx(regs[k],k)
 }
 }
+if self.ind>=0{
+self.a.call_foreign_r(RAX)
+}else{
 self.a.call_m(slot)
+}
 self.a.alu_ri(x64.ALU_ADD,B64,RSP,frame)
 }
 // System V: six integer and eight float registers, then the stack; `al` holds the number of
 // vector registers used, for variadic callees.
-fn call_sysv(mut self,slot:x64.Mem,args:List[Int]){
+fn call_sysv(mut self,slot:x64.Mem,args:List[Int],fixed:Int){
 var ni=0
 var nf=0
+var narrow:List[Int]=[]
+var named:List[Bool]=[]
 var moves:List[(Loc,Loc,Bool)]=[]
 var stack:List[Int]=[]
-for a in args{
+for k in 0..args.len(){
+let a=args[k]
 let fl=self.is_float(a)
 if fl and nf<8{
 nf+=1
 moves.push((Loc.LocXmm(nf-1),self.loc[a],true))
+if k<fixed and self.is_f32(a){
+narrow.push(nf-1)
+}
 }else if not fl and ni<6{
 ni+=1
 moves.push((Loc.LocReg(int_args()[ni-1]),self.loc[a],false))
 }else{
 stack.push(a)
+named.push(k<fixed)
 }
 }
-let frame=self.push_stack_args(0,stack)
+let frame=self.push_stack_args(0,stack,named)
+if self.ind>=0{
+moves.push((Loc.LocReg(RAX),self.loc[self.ind],false))
+}
 self.parallel_move(moves)
+for x in narrow{
+self.a.cvtsd2ss(x,x)
+}
+if self.ind>=0{
+self.a.call_foreign_r(RAX)
+}else{
 self.a.mov_ri(RAX,nf)
 self.a.call_m(slot)
+}
 if frame>0{
 self.a.alu_ri(x64.ALU_ADD,B64,RSP,frame)
 }
@@ -6700,6 +6808,7 @@ self.a.alu_ri(x64.ALU_ADD,B64,RSP,frame)
 fn call_aapcs64(mut self,slot:x64.Mem,args:List[Int],fixed:Int,darwin:Bool){
 var ni=0
 var nf=0
+var narrow:List[Int]=[]
 var moves:List[(Loc,Loc,Bool)]=[]
 var stack:List[Int]=[]
 var eighth=-1
@@ -6711,6 +6820,9 @@ stack.push(a)
 }else if fl and nf<8{
 nf+=1
 moves.push((Loc.LocXmm(nf-1),self.loc[a],true))
+if self.is_f32(a){
+narrow.push(nf-1)
+}
 }else if not fl and ni<7{
 let r=if ni<6{int_args()[ni]}else{R10}
 moves.push((Loc.LocReg(r),self.loc[a],false))
@@ -6730,6 +6842,7 @@ let size=if i>=named or not darwin{8}else{match self.f.ty(stack[i]){
 TInt(it)=>types.int_bits(it)/8
 TBool=>1
 TChar=>4
+TFloat(fl)=>if fl==types.FloatTy.F32{4}else{8}
 _=>8
 }}
 off=(off+size-1)&(0-size)
@@ -6745,7 +6858,12 @@ for i in 0..stack.len(){
 let m=x64.mem_base(RSP,places[i].0)
 if self.is_float(stack[i]){
 self.fload(FSCRATCH,stack[i])
+if i<named and self.is_f32(stack[i]){
+self.a.cvtsd2ss(FSCRATCH,FSCRATCH)
+self.a.movss_store(m,FSCRATCH)
+}else{
 self.a.movsd_store(m,FSCRATCH)
+}
 }else{
 self.load(SCRATCH,stack[i])
 let size=places[i].1
@@ -6757,19 +6875,221 @@ if eighth>=0{
 self.load(SCRATCH,eighth)
 self.a.store(B64,x64.mem_base(RSP,temp),SCRATCH)
 }
+if self.ind>=0{
+moves.push((Loc.LocReg(RAX),self.loc[self.ind],false))
+}
 self.parallel_move(moves)
+for x in narrow{
+self.a.cvtsd2ss(x,x)
+}
 if eighth>=0{
 self.a.load(B64,R11,x64.mem_base(RSP,temp))
 }
+if self.ind>=0{
+self.a.call_foreign_r(RAX)
+}else{
 self.a.call_m(slot)
+}
 if frame>0{
 self.a.alu_ri(x64.ALU_ADD,B64,RSP,frame)
 }
 }
+// ------------------------------------------------------------ callbacks (5.6c4)
+// The label of the C entry of the `@export(c)` function `fid`, made when it is first asked for.
+fn cthunk_label(mut self,fid:Int)->Int{
+for e in self.cthunks{
+if e.0==fid{
+return e.1
+}
+}
+let l=self.a.new_label()
+self.cthunks.push((fid,l))
+self.pending_cthunks.push(fid)
+l
+}
+// An identity of the running thread in rax: the address of the thread environment block (Windows), the thread pointer
+// register (AArch64), the thread id (Linux, Android on x86-64). Nothing else but the registers the system call takes
+// (rcx, r11) is changed.
+fn thread_id(mut self){
+if self.target==TARGET_WINDOWS{
+self.a.data([0x65,0x48,0x8B,0x04,0x25,0x30,0,0,0])
+}else if self.a.arm{
+self.a.settle()
+let rt=a64.gpr(RAX)
+if self.target==TARGET_MACOS{
+self.a.word(0xD53BD060+rt)
+self.a.alu_ri(x64.ALU_AND,B64,RAX,-8)
+}else{
+self.a.word(0xD53BD040+rt)
+}
+}else{
+self.a.mov_ri(RAX,186)
+self.a.syscall()
+}
+}
+// Where the parameters `tys` arrive from C on this target: registers only.
+fn c_param_locs(self,tys:List[types.Ty])->Opt[List[Loc]]{
+var out:List[Loc]=[]
+var ni=0
+var nf=0
+let win=self.target==TARGET_WINDOWS
+let ints=if self.a.arm{[7,6,2,1,8,9,10,11]}else if win{[1,2,8,9]}else{[7,6,2,1,8,9]}
+for k in 0..tys.len(){
+let fl=is_float_ty(tys[k])
+if win{
+if k>=4{
+return none
+}
+out.push(if fl{Loc.LocXmm(k)}else{Loc.LocReg(ints[k])})
+}else if fl{
+if nf>=8{
+return none
+}
+out.push(Loc.LocXmm(nf))
+nf+=1
+}else{
+if ni>=ints.len(){
+return none
+}
+out.push(Loc.LocReg(ints[ni]))
+ni+=1
+}
+}
+some(out)
+}
+// A narrow parameter from C holds its value in the low bits of the register only: extend it as Siqod keeps it.
+fn extend_narrow(mut self,r:Int,t:types.Ty){
+match t{
+TInt(it)=>{
+let bits=types.int_bits(it)
+if bits<64{
+if int_signed(it){
+self.a.movsx_rr(size_of_bits(bits),r,r)
+}else{
+self.a.movzx_rr(size_of_bits(bits),r,r)
+}
+}
+}
+TBool=>self.a.movzx_rr(x64.Size.B8,r,r)
+TChar=>self.a.movzx_rr(x64.Size.B32,r,r)
+_=>{}
+}
+}
+// A callback arrives on the thread that took the address (`Ptr.of`) or on a thread of the pool; on another thread
+// the allocator and the scheduler are not ours to use: the program ends with a message. Keeps every register but
+// rax.
+fn thread_check(mut self){
+let fine=self.a.new_label()
+let win=self.target==TARGET_WINDOWS
+self.a.push(R8)
+self.a.push(RCX)
+runtime.thread_block(mut self.a,self.threads,win)
+self.a.lea(RAX,x64.mem_data(0))
+self.a.alu_rr(x64.ALU_CMP,B64,R8,RAX)
+self.a.jcc(x64.CC_NE,fine)
+self.thread_id()
+self.a.alu_rm(x64.ALU_CMP,B64,RAX,x64.mem_data(cb_word()))
+self.a.jcc(x64.CC_E,fine)
+let l=self.string_label("a C callback arrived on a thread that Siqod did not start: callbacks run on the thread that took the address with `Ptr.of` or on a thread of the scheduler's pool")
+self.a.lea(RDI,x64.Mem.MLabel(l))
+self.a.call(self.rt.trap)
+self.a.bind(fine)
+self.a.pop(RCX)
+self.a.pop(R8)
+}
+// The C entry of `@export(c)` function `fid`: the callee-saved registers of C are kept (the code of Siqod uses them),
+// the arguments move from where C puts them to where Siqod functions take them, the function runs, and its result
+// is where C looks for it. The stack is the caller's.
+fn emit_cthunk(mut self,fid:Int)->Opt[Str]{
+var label=0
+for e in self.cthunks{
+if e.0==fid{
+label=e.1
+}
+}
+let f=self.funcs[fid]
+let win=self.target==TARGET_WINDOWS
+let arm=self.a.arm
+let internal=match classify_locs(f.params){
+some(x)=>x
+none=>return some("{f.name}: too many parameters for a C callback (at most 6 integers and 8 floats)")
+}
+let from_c=match self.c_param_locs(f.params){
+some(x)=>x
+none=>return some("{f.name}: too many parameters for a C callback on this target (at most {if win{"4"}else if arm{"8 integers and 8 floats"}else{"6 integers and 8 floats"}})")
+}
+self.a.align(16,204)
+self.a.bind(label)
+var saved:List[Int]=[]
+let extra=if win{8+160}else{8}
+if arm{
+runtime.arm_c_save(mut self.a)
+self.a.c_entry()
+self.a.alu_ri(x64.ALU_SUB,B64,RSP,40)
+}else{
+saved=if win{[RBX,RBP,RSI,RDI,R12,R13,R14,R15]}else{[RBX,RBP,R12,R13,R14,R15]}
+for r in saved{
+self.a.push(r)
+}
+self.a.alu_ri(x64.ALU_SUB,B64,RSP,extra)
+if win{
+for k in 0..10{
+self.a.movdqu_store(x64.mem_base(RSP,8+16*k),6+k)
+}
+}
+}
+self.thread_check()
+var moves:List[(Loc,Loc,Bool)]=[]
+for k in 0..f.params.len(){
+moves.push((internal[k],from_c[k],is_float_ty(f.params[k])))
+}
+self.parallel_move(moves)
+for k in 0..f.params.len(){
+match internal[k]{
+LocReg(r)=>self.extend_narrow(r,f.params[k])
+LocXmm(x)=>{
+if f.params[k]==types.Ty.TFloat(types.FloatTy.F32){
+self.a.cvtss2sd(x,x)
+}
+}
+_=>{}
+}
+}
+self.a.call_fn(self.labels[fid])
+if f.ret==types.Ty.TFloat(types.FloatTy.F32){
+self.a.cvtsd2ss(0,0)
+}
+if arm{
+// The result of a function is in rax, which is x8 here; C looks for it in x0 (rdi).
+self.a.mov_rr(B64,RDI,RAX)
+self.a.alu_ri(x64.ALU_ADD,B64,RSP,40)
+runtime.arm_c_restore(mut self.a)
+}else{
+if win{
+for k in 0..10{
+self.a.movdqu_load(6+k,x64.mem_base(RSP,8+16*k))
+}
+}
+self.a.alu_ri(x64.ALU_ADD,B64,RSP,extra)
+var k=saved.len()
+while k>0{
+k-=1
+self.a.pop(saved[k])
+}
+self.a.ret()
+}
+none
+}
 fn foreign_result(mut self,v:Int){
 // C leaves the bits above a narrow result undefined.
 match self.f.ty(v){
-TFloat(_)=>self.fstore(v,0)
+TFloat(fl)=>{
+// C returns a single in the low half of xmm0; Siqod holds it as a double.
+if fl==types.FloatTy.F32{
+self.a.cvtss2sd(0,0)
+}
+self.fstore(v,0)
+}
 TInt(it)=>{
 let bits=types.int_bits(it)
 if bits<64{
@@ -6788,6 +7108,17 @@ self.store(v,RAX)
 _=>self.store(v,RAX)
 }
 }
+}
+// Where `Ptr.of` keeps the identity of the thread that took an address: the word before the memo tables.
+fn cb_word()->Int{
+memo_base()-8
+}
+// The function of the builtin `Ptr.of:N` (-1 for any other).
+fn ptr_of_fid(name:Str)->Int{
+if not name.starts_with("Ptr.of:"){
+return -1
+}
+name.byte_slice(7,name.byte_len()).parse_int().unwrap_or(-1)
 }
 fn slice(bs:List[Int],lo:Int,hi:Int)->List[Int]{
 var out:List[Int]=[]
@@ -6923,7 +7254,7 @@ let hl=runtime.new_helpers(mut a)
 let sy=sys.new_sys(mut a)
 let nt=netsys.new_net(mut a)
 let th=threads.new_threads(mut a)
-var g=Gen{cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],saved_f:[],fsave:0,blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,has_imm:[],imm:[],elided:[],cold:[],use_rt:rt,rt:runtime.Runtime{print:0,eprint:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0},h:hl,funcs:funcs,drops:[],pending_drops:[],shares:[],pending_shares:[],threads:false,th:th,uses_threads:false,thunks:[],pending_thunks:[],unit_variants:[],sy:sy,uses_sys:false,uses_buf:false,uses_fakes:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],files:[],index:0,at:0,no_overflow:[],consts:[],ends:Map.new(),unique:[],lane_base:0,leaf:none}
+var g=Gen{cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],saved_f:[],fsave:0,blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,has_imm:[],imm:[],elided:[],cold:[],use_rt:rt,rt:runtime.Runtime{print:0,eprint:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0},h:hl,funcs:funcs,drops:[],pending_drops:[],shares:[],pending_shares:[],threads:false,th:th,uses_threads:false,thunks:[],pending_thunks:[],cthunks:[],pending_cthunks:[],uses_callbacks:false,ind:-1,unit_variants:[],sy:sy,uses_sys:false,uses_buf:false,uses_fakes:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],files:[],index:0,at:0,no_overflow:[],consts:[],ends:Map.new(),unique:[],lane_base:0,leaf:none}
 return g
 }
 pub const TARGET_LINUX=0
@@ -7149,6 +7480,9 @@ match g.heap_emit(){
 some(e)=>return err([e])
 none=>{}
 }
+if target==TARGET_FREESTANDING and g.uses_callbacks{
+return err(["a `freestanding` program has no C library to call it back: `Ptr.of` is for programs with an operating system"])
+}
 let oob=runtime.str_label(mut g.a,mut g.st,"index out of bounds")
 runtime.emit_helpers(mut g.a,g.rt,g.h,oob,target!=TARGET_WINDOWS and target!=TARGET_FREESTANDING)
 if g.uses_buf{
@@ -7192,7 +7526,10 @@ g.imports=im.names
 g.libs=im.libs
 }
 let opts=runtime.RuntimeOptions{check_leaks:check_leaks,threads:g.threads}
-let base_data=if g.memo_bytes>0{memo_base()+g.memo_bytes}else if g.uses_fakes{fake_word(3)}else if g.uses_tasks{task_word()+8}else{runtime.DATA_SIZE}
+var base_data=if g.memo_bytes>0{memo_base()+g.memo_bytes}else if g.uses_fakes{fake_word(3)}else if g.uses_tasks{task_word()+8}else{runtime.DATA_SIZE}
+if g.uses_callbacks and base_data<memo_base(){
+base_data=memo_base()
+}
 let layout=freestanding_layout(base_data)
 var formats:List[Int]=[]
 if app{
