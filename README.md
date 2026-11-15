@@ -86,6 +86,7 @@ The test suite (`cd compiler && cargo test --release`; cargo only runs it) build
 
 - [Language design](docs/design.md)
 - [Reference for code generation](spec/siqod.llms.md): the language in one page, every example checked by the test suite
+- The reference in layers (`siq topic`): [the core](spec/core.md) (under 1,500 tokens), [topic sheets](spec/topics/) (`siq topic list`), every example checked by the test suite
 - [Roadmap](docs/roadmap.md)
 - [Examples](examples/)
 

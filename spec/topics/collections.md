@@ -1,0 +1,49 @@
+# Topic: collections
+
+`List[T]`, `Map[K,V]`, `Set[T]`, `Bytes`, `Buf[T]`. Maps and sets are ordered by key (`K`, `T` need `Ord`); tuple keys work (grids: `seen.insert((y,x))`).
+
+```siqod run
+var xs=[5,3,8,1]
+xs.push(9)
+let words=["b","a","b","c","b"]
+let counts=words.counts()
+var m:Map[Str,Int]=Map.new()
+m["x"]=1
+m["x"]+=2
+var seen:Set[(Int,Int)]=Set.new()
+seen.insert((1,2))
+print(xs.sorted())
+print(xs.map(_*2).filter(_>8).sum())
+print(counts["b"])
+print(m.get("x"))
+print(m.get("y"))
+print(seen.contains((1,2)))
+print(xs.enumerate().max_by(_.1))
+```
+
+```output
+[1, 3, 5, 8, 9]
+44
+3
+some(3)
+none
+true
+some((4, 9))
+```
+
+List:
+```
+with_capacity(n) len() is_empty() push(x) pop()->Opt get(i)->Opt contains(x) insert(i,x) remove(i)->T set(i,x) reverse() sort() clear()
+map(f) filter(f) any(f) all(f) count(f) fold(init,f) sum() prod() join(sep)->Str xs[i] xs[a..b]
+first() last()->Opt reversed() enumerate()->List[(Int,T)] zip(ys) index_of(x) take(n) drop(n) windows(n) chunks(n) flat_map(f)
+max_by(f) min_by(f)->Opt sort_by(f) (sorted copy) min() max()->Opt sorted() unique() counts()->Map[T,Int] runs()->List[(T,Int)]
+List[Str]: ints() concat()
+```
+`xs.sort()` sorts in place, `sorted()` returns a copy. `a..b` and `a..=b` are lists too.
+
+Map: `Map.new()` `len()` `m[k]` (panics if absent) `m[k]=v` `m[k]+=d` (starts at 0, `""` or `[]`) `get(k)->Opt[V]` `contains(k)` `insert(k,v)->Opt[V]` `remove(k)->Opt[V]` `keys()` `values()` `entries()->List[(K,V)]`.
+Set: `Set.new()` `len()` `contains(x)` `insert(x)->Bool` `remove(x)->Bool` `to_list()`.
+
+`Bytes`: `s.to_bytes()`, `Bytes.of([0,255])`, `b[i]` (an `Int`), `b[a..b]`, `len()`, `plus(c)`, `text()->Opt[Str]`, `comptime embed("f.png")`. `Buf[T]` (packed `U8`, `F32`, ...; mutable): `Buf.new(n)`, `b[i]=x`, `b[a..b]`, `fill(x)`, `to_bytes()`.
+
+`Shared[T]` and `Atomic[T]` hold one value across tasks (see `siq topic tasks`).

@@ -1,0 +1,47 @@
+# Topic: net, http, tls
+
+All need `!net` (a `main` needs no effect list). Errors are `Res[_, net.Err]` / `http.Err`; a time limit fails with `net.Err.Timeout`.
+
+- `std.net`: `connect(host,port)`, `listen(host,port)` -> `Res[_, net.Err]`; `c.read()` (`""` at the end), `read_all()`, `write(s)`, `read_bytes()`, `write_bytes(b)`, `close()`; `l.accept()`, `l.port()` (use port 0 to take a free one); limits `connect_within(host,port,ms)`, `c.with_timeout(ms)`, `l.with_timeout(ms)`.
+- `std.http`: `get(url)`, `post(url,text)`, `send(method,url,headers,bytes)` -> `Res[http.Response,_]` with `status`, `text()`, `body` (bytes), `header(k)`. `var c=http.client()` keeps connections alive: `c.get(url)`. `https` URLs work (TLS 1.3, system roots).
+- Server: `http.listen(host,port)?.serve(|req| http.reply(200,text))` runs forever; `server.next(handler)` answers one exchange. `req.method`, `path`, `query`, `headers`, `text()`, `body`. `url.query(req.query)` gives `List[(Str,Str)]`.
+- `std.tls`: `tls.connect(host,port)` gives a `tls.Conn` used like `net.Conn`; `tls.accept(c,identity)` serves. `std.crypto`: `sha256`, `hmac`, `aead`, `x25519`, `ecdsa_verify`. `std.url`, `std.base64`, `std.hash`, `std.compress` (`gzip`, `gunzip`, `zlib`, `unzlib`, `deflate`, `inflate` on `Bytes`).
+- Tests do not touch the network: `with net=net.fake(routes){...}`.
+
+```siqod
+use std.http
+use std.json
+use std.url
+fn handle(req:http.Request)->http.Response{
+match(req.method,req.path){
+("GET","/")=>http.reply(200,"hello")
+("GET","/hi")=>{
+let name=url.query(req.query).filter(_.0=="name").map(_.1).first().unwrap_or("world")
+http.reply(200,"hi, {name}")
+}
+("POST","/echo")=>match json.parse(req.text()){
+ok(v)=>http.reply(200,json.print(v))
+err(_)=>http.reply(400,"expected JSON")
+}
+_=>http.reply(404,"no {req.method} {req.path}")
+}
+}
+fn main(){
+match http.listen("127.0.0.1",8080){
+ok(server)=>{
+let _=server.serve(handle)
+}
+err(_)=>print("cannot listen")
+}
+}
+```
+
+```siqod
+use std.http
+fn fetch(url:Str)->Str!net{
+match http.get(url){
+ok(r)=>if r.status==200{r.text()}else{"status {r.status}"}
+err(_)=>"failed"
+}
+}
+```

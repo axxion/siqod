@@ -1,0 +1,56 @@
+# Topic: errors and effects
+
+Failure is `Res[T,E]` or `Opt[T]`; there are no exceptions.
+
+```siqod
+use std.fs
+enum LoadErr{
+Io(fs.Err)
+Empty
+}
+fn first_line(path:Str)->Res[Str,LoadErr]!fs{
+let text=fs.read_text(path)?
+let lines=text.split("\n")
+if lines.is_empty()or lines[0].is_empty(){
+return err(LoadErr.Empty)
+}
+ok(lines[0])
+}
+```
+
+- `?` returns early with the error (in a function returning `Res`) or `none` (returning `Opt`). An `fs.Err` converts automatically into an enum with exactly one variant holding it, like `Io(fs.Err)`.
+- `x.unwrap()`, `x.expect("why")` panic on failure and need `!panic` in a `pub` function; `unwrap_or(d)` does not.
+- An unused `Res` is an error: handle it, use `?`, or write `let _ = f()`.
+- `Opt`: `unwrap expect unwrap_or is_some is_none ok_or(e)`. `Res`: `unwrap expect unwrap_or is_ok is_err ok()`.
+- Overflow, division by zero and bad indexes panic. `a.wrap_add(b)`, `wrap_sub`, `wrap_mul` wrap.
+
+## Effects
+
+A function lists its effects after its return type: `fn f() -> Int !io !panic`. Public functions declare theirs; private ones may omit them and have them inferred. A function with no effects is pure.
+
+| Effect | Needed for |
+|---|---|
+| `!io` | all of `!fs !net !env !proc !time !rand`; `io.print` |
+| `!fs` | `std.fs` |
+| `!net` | `std.net`, `std.http`, `std.tls` |
+| `!env` | `std.env` |
+| `!time` | `std.time` |
+| `!async` | waiting for tasks (`std.task`) |
+| `!panic` | `unwrap`, `expect`, `panic(...)`, `assert` |
+| `!unsafe` | `unsafe { }` blocks, raw pointers |
+| `!ffi` | calls to `extern` functions |
+| `!ui` | `std.ui` |
+
+- `main` needs no `pub` and no effect list.
+- `with v{...}` runs the block, then `v.exit()` (trait `Scope`) on any way out.
+- Tests replace effects: `with fs=fs.memory(){...}`, `net.fake(routes)`, `time.fixed(ms)`.
+- Effect variables (lowercase generics) serve pure and effectful callers:
+
+```siqod
+fn apply[e](f:||->Int!e)->Int!e{
+f()
+}
+```
+
+- A package states the effects it may use in `siq.toml` (`[caps]`); a dependency that needs more fails the build (`E0214`).
+- `siq explain E0430` explains any diagnostic code; `siq check --json` gives each with its patch.

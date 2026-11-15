@@ -2,6 +2,8 @@
 
 Everything needed to write correct Siqod; each `siqod` block compiles. A compiler error's fix is usually exact.
 
+Layers: `siq topic` prints the core (about 1,300 tokens, enough for everyday programs), `siq topic NAME` a sheet with the detail (`siq topic list`: collections, text, errors, testing, tasks, net, ffi, simd, targets, packages, ui), `siq topic full` this document.
+
 ## Program
 
 ```siqod
@@ -15,7 +17,7 @@ i+=1
 
 Top-level statements are the body of `main` (then no `fn main`); items may come before or after them.
 
-- A file is a module. `main` is the entry point; it needs no `pub` and no effect list. `siq run file.sq -- args`, `siq build file.sq` (`--target wasm`: WASI, no net/fs/C; `android-arm64`: `.apk`, logcat; `ios-sim`: `.app`).
+- A file is a module. `main` is the entry point; it needs no `pub` and no effect list. `siq run file.sq -- args`, `siq build file.sq` (`--target wasm`, `android`, `ios-sim`, ...: `siq topic targets`).
 - Always in scope: `print(value)` (any `Show` value), `args()`, `arg(i)` (`""` when absent), `min(a,b)`, `max(a,b)`, `abs(n)`, `gcd(a,b)`, `pow(n,e)`; `io.` and `env.` members need no `use`. A local may take these names.
 - `use std.<module>` imports a library module; members are reached as `module.name`. In a package, `use pkg.net.http` imports `src/net/http.sq`; only its `pub` items are visible.
 - No semicolons: a newline ends a statement. Braces delimit blocks. Write code in the compact layout shown in every block (`siq fmt` makes it): no indentation, no blank lines, a space only where two tokens would otherwise merge (`a+b==c`, `f(x,y)`, `if x{`, `}else{`, but `let x`).
@@ -299,10 +301,10 @@ Use these, not loops: `xs.sum()`, `xs.prod()`, `xs.max_by(_.len())`, `xs.sort_by
 | `std.fs` | `read_text`, `write_text`, `append_text`, `read_bytes`, `write_bytes`, `remove`, `create_dir`, `list_dir` (all `Res[_, fs.Err]`), `exists(path) -> Bool`; `fs.Err` is `NotFound(path)`, `Denied(path)`, `Exists(path)`, `Other(path, message)` |
 | `std.time` | `now() -> time.Instant`, `elapsed(start) -> time.Duration`, `unix_millis()`, `sleep(d)` (all `!time`); `time.Duration.from_secs(n)` / `from_millis`, `d.secs()` / `millis()`, `plus`, `minus`; `later.since(earlier)` |
 | `std.json` | `parse(text) -> Res[json.Value, json.Err]`, `print(v) -> Str`; `encode(x) -> Str`, `decode[T](text) -> Res[T, json.Err]` for types with `@derive(Json)`, numbers, `Bool`, `Str`, lists, `Opt`; `json.Value` is `Null`, `Boolean(b)`, `Number(x)`, `Text(s)`, `Items(xs)`, `Fields(members)` with `get(key)`, `at(i)`, `as_int()`, `as_float()`, `as_text()`, `as_bool()` |
-| `std.task` | `task.scope(\|s\| ...)` waits for its tasks; `s.spawn(\|\| ...)`, `h.join()`; `task.channel()` with `send(x)`, `recv()` (`none` once closed), `close()`; `yield_now()`, `sleep(ms)`, `select(channels)`; `par_map`, `par_filter`, `par_reduce`. Tasks use all cores (`SIQ_THREADS=1`: one); `spawn` closures capture only `Send` values. Waiting needs `!async` |
+| `std.task` | `task.scope(\|s\| ...)` waits for its tasks; `s.spawn(\|\| ...)`, `h.join()`; `task.channel()`; `par_map`. Waiting needs `!async`: `siq topic tasks` |
 | `std.math` | `PI`, `E`, `clamp`, `abs_float`, `sqrt` |
-| `std.net` | `connect(host, port)`, `listen(host, port)` -> `Res[_, net.Err]`; `c.read()` (`""` at end), `read_all()`, `write(s)`, `read_bytes()`, `write_bytes(b)`, `close()`; `l.accept()`, `l.port()`; limits: `connect_within(host, port, ms)`, `c.with_timeout(ms)` |
-| `std.http` | `get(url)`, `post(url, text)`, `send(method, url, headers, bytes)` -> `Res[http.Response, _]` (`status`, `text()`, `body` bytes, `header(k)`); `var c=http.client()` keeps connections: `c.get(url)`; `http.listen(host, port)?.serve(\|req\| http.reply(200, text))`; `req.method`, `path`, `query`, `text()` |
+| `std.net` | `connect(host, port)`, `listen(host, port)`; `c.read()`, `write(s)`, `close()`; `l.accept()`: `siq topic net` |
+| `std.http` | `get(url)`, `post(url, text)` -> `Res[http.Response, _]` (`status`, `text()`); `http.listen(host, port)?.serve(\|req\| http.reply(200, text))`: `siq topic net` |
 
 Also `std.url`, `base64`, `hash`, `csv`, `regex` (`compile`, `find`, `replace`), `date` (`parse`, `iso()`), `cli` (`parse(spec, args())`), `log`, `compress` (`gzip`, `gunzip`, `zlib`, `unzlib`, `deflate`, `inflate` on `Bytes`), `png` (`decode`, `encode`), `template` (`render(text, data)`, `html`: `[[x.y]]`, `[[for x in xs]]`, `[[if x]]`, `[[else]]`, `[[end]]`), `crypto` (`sha256`, `hmac`, `aead`, `x25519`, `ecdsa_verify`), `tls` (`connect(host, port)`: a `tls.Conn` used like `net.Conn`; `accept(c, identity)`); `siq api std.x` lists it.
 
@@ -331,8 +333,7 @@ cbrt(x)+sum.to[Float]()
 
 - `extern "c" { }` declares C functions (a trailing `...`: variadic); `@link("name")` picks the library (default: libc). Calls need `unsafe { }` and `!ffi !unsafe`.
 - `Ptr[T]`: `Ptr.null()`, `Ptr.alloc(n)`, `p.read()`, `p.write(v)`, `p.offset(n)`, `p.free()`, `p.is_null()`, `p.addr()`; `"text".to_c()` and `Str.from_c(p)` convert strings. `T` is a number, `Bool`, `Char`, `Ptr` or a `@layout(c)` struct.
-- `unsafe { asm("mov rax, {x}; add rax, 1") }`: x86-64 over `rax rcx rdx` and interpolated scalars; gives `rax` (native only).
-- SIMD: `U8x16 I32x4 I64x2 F32x4 F64x2`, never inside other values. `T.splat(x)`, `T.of(a,b)`, `I64x2.load(xs,i)`, `U8x16.load(bytes,i)`, `v[i]`; lane-wise `+ - * / & | ^`; `a.cmp_eq(b)` (`ne lt le gt ge`) gives a mask: `m.mask()`, `m.select(a,b)`; `sum()`, `to_list()`.
+- `asm("...")` inside `unsafe` (x86-64) and the SIMD types `U8x16 I32x4 I64x2 F32x4 F64x2`: `siq topic simd`. C interop in depth: `siq topic ffi`.
 
 ## Common mistakes
 

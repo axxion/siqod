@@ -1,0 +1,49 @@
+# Topic: tasks (concurrency)
+
+Structured concurrency: tasks live inside a scope that waits for them; there are no detached tasks and no data races (only `Send` values cross task boundaries: plain values, `Shared[T]`, `Atomic[T]`; not `Ref[T]`). Waiting needs `!async`.
+
+```siqod run
+use std.task
+fn work()->Int!async{
+task.scope(|s|{
+let a=s.spawn(||40)
+let b=s.spawn(||2)
+a.join()+b.join()
+})
+}
+fn pipe()->Int!async{
+let ch=task.channel()
+task.scope(|s|{
+s.spawn(||{
+for i in 1..=3{
+ch.send(i)
+}
+ch.close()
+})
+var sum=0
+loop{
+match ch.recv(){
+some(x)=>sum+=x
+none=>break
+}
+}
+sum
+})
+}
+print(work())
+print(pipe())
+```
+
+```output
+42
+6
+```
+
+- `task.scope(|s| ...)` returns its closure's value after waiting for the tasks it spawned (a closure sees copies of outer `var`s: return values instead of assigning); `s.spawn(|| ...)` returns a handle, `h.join()` its result. A failing task fails whoever joins it, or else its scope.
+- `task.channel()`: `send(x)`, `recv() -> Opt` (`none` once closed and empty), `close()`.
+- `task.yield_now()`, `task.sleep(ms)` (waits while other tasks run; `time.sleep` stops everything), `task.select(channels)`.
+- Data parallelism: `xs.par_map(f)`, `par_filter`, `par_reduce`.
+- `spawn` closures capture only `Send` values. A program in which every task waits stops with a deadlock error.
+- Tasks use all cores natively; `SIQ_THREADS=1` runs one thread (deterministic; always so in the interpreter, on `wasm` and `freestanding`).
+- `Shared.new(x)`: `get()`, `set(x)`, `update(|v| new)`, `read(|v| ..)` (no waiting inside). `Atomic.new(0)`: `load`, `store`, `add`, `swap`, `compare_exchange`.
+- Network waits take limits: `net.connect_within(host, port, ms)`, `c.with_timeout(ms)` fail with `net.Err.Timeout`.

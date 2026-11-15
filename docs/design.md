@@ -500,6 +500,7 @@ Tools and agents talk to the compiler directly.
 | `siq query callers <file> <fn>` | Call sites and references of a function or `Type.method`. |
 | `siq api <file \| std.module>` | Compressed public API: signatures and docs, no bodies, no private fields. |
 | `siq expand <item>` | Code after `comptime` and derives. |
+| `siq topic [NAME]` | The specification in layers (6.2a): the core (under 1,500 tokens) without a name, `list` for the topic sheets (collections, text, errors, testing, tasks, net, ffi, simd, targets, packages, ui), `full` for the whole reference. The files are `spec/core.md`, `spec/topics/*.md` and `spec/siqod.llms.md`, carried inside `siq` (`selfhost/src/topicsrc.sq`, made by `siq topicsrc spec selfhost/src/topicsrc.sq`) and checked by `compiler/tests/spec.rs`: every `siqod` block compiles, a `siqod run` block followed by an `output` block must print it. `siq ctx topic [NAME]` and `siq ctx NAME` are the same. |
 | `siq lsp` | Editor support over the Language Server Protocol: diagnostics, hover, go to definition, outline, quick fixes, completion, formatting. |
 
 Rule: every diagnostic carries at least one concrete fix unless none can exist. All fixes of one diagnostic form a single patch. A patch is `safe` unless it is a guess; JSON output says which.
