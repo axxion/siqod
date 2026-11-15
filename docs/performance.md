@@ -401,6 +401,18 @@ Before the fast paths now inlined (a product of two 32-bit values without the ru
 
 The exit criterion of 5.6c2 (within 2x of the `Ptr` loops) holds everywhere; on the M1 the `Buf` loops are the faster ones (the `Ptr` loop computes `p.offset(i)` each turn). A store through a `Buf` is the owner test (`cmp [b], 1`), the bounds test and the store; a read in a counted loop over the buffer's own length loses its bounds test like a list's (so the blit, whose `Ptr` version computes two addresses, is as fast or faster). The fill is where the two tests show: 5.6c2b hoists them out of the loop. `copy_from` moves a word at a time (6-7 GB/s on the desktop, 16 GB/s on the M1): the form to use for rows and frames. Both loops are far from memory speed (1.4 ns per pixel on the desktop): SIMD compositing is 5.6d4.
 
+### 5.6c2e: a buffer stored into through fields
+
+`bench/perf/buf_nested.sq`: a frame of `U32` pixels filled by a loop in a method (`for i in 0..self.px.len() { self.px[i] = c }`), one field deep, two (`self.image.px[i] = c`) and three (`self.layer.image.px[i] = c`), and by `fill_buf(mut self.image.px, c)`; microseconds per frame, the best of the rounds, Windows, x86-64. Before the change every store through two fields copied the frame, so only a small frame (192x108, 83 KB) could be measured on it.
+
+| | one field | two fields | three fields | `mut self.image.px` call |
+|---|---|---|---|---|
+| 192x108, before | 58 | 1 607 650 | 1 580 139 | 104 |
+| 192x108, after | 41 | 89 (2.2x) | 121 (2.9x) | 33 |
+| 1920x1080, after | 3 904 | 8 751 (2.2x) | 11 687 (3.0x) | 3 179 |
+
+The copy is gone (a fill of 20 736 pixels went from 1.6 s to 89 microseconds). What is left is the loop's own cost: each store takes the buffer out of the structs and puts it back (5.6c2f), which is why `std.gfx.Canvas` keeps its pixels one field deep.
+
 ### 5.6d1: the reference renderer, strips and compositing
 
 `bench/perf/gfx.sq`: shapes on a 1920x1080 surface, the strips of each (flatten, cells and the sweep into spans: `gfx.flatten` and `gfx.spans`) and then the compositing of the spans with one colour (`Canvas.blend_span`); microseconds, the best of 7 rounds, two runs on each system (the machines were running test suites). Every system gives the same pixel (4291320360 and 4274411815 at the middle of the surface), as the goldens of `tests/gfx` say for the scenes.

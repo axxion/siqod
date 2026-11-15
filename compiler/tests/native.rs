@@ -647,6 +647,19 @@ fn packed_buffers() {
     assert_eq!(out, include_str!("lib/buf_simd.out").replace("\r\n", "\n"));
 }
 
+/// A buffer or list stored into through two or three fields (5.6c2e): in place when everything on the way is uniquely
+/// owned, copied when another owner exists; the outputs are the recorded ones and the interpreter's. Natively,
+/// two thousand stores into a buffer of two million pixels, through `self.image.px[i]`, `mut self.image.px` and
+/// `self.top.image.px[i]`, finish in three seconds (a copy at every store took twenty).
+#[test]
+fn nested_buffer_stores() {
+    let out = same("buf-nested", include_str!("standalone/buf_nested.sq"));
+    assert_eq!(out, include_str!("standalone/buf_nested.out").replace("\r\n", "\n"));
+    let (code, out, err) = run("buf-nested-speed", include_str!("standalone/buf_nested_speed.sq"));
+    assert_eq!((code, err.as_str()), (0, ""));
+    assert_eq!(out.replace("\r\n", "\n"), "3 3 3 2001 5 6 2000\nfalse\n1 6 1\n1 32\n0 23\n0 5 1\n");
+}
+
 /// Every way out of a buffer's bounds traps, in the interpreter and natively, on the in-place path and on the
 /// one that copies first (`shared`).
 #[test]
