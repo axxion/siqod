@@ -539,7 +539,20 @@ fn device_apps_embed_the_profile_and_name_their_entitlements() {
         let o = Command::new("codesign").args(["-d", "--entitlements", "-", "--xml"]).arg(&app).output().unwrap();
         let got = common::text(&o.stdout);
         assert!(got.contains("<key>application-identifier</key><string>TEAM123456.io.example.hello-dev</string>") && got.contains("<key>get-task-allow</key><true/>"), "{got}");
-        let o = common::siq_in(&dir, &["build", "hello_dev.sq", "--target", "ios-arm64", "--bundle-id", "io.example.hello-dev", "--profile", "dev.mobileprovision", "--sign", "No Such Identity of siq's tests"]);
+        // A `codesign` that always fails stands in for the system's: the real one may wait for the keychain (and for
+        // a person to answer it) when the identity is not there, which a test must not depend on.
+        let stub = dir.join("stub");
+        std::fs::create_dir_all(&stub).unwrap();
+        std::fs::write(stub.join("codesign"), "#!/bin/sh
+echo 'no identity found' >&2
+exit 1
+").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(stub.join("codesign"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = std::env::join_paths(std::iter::once(stub.clone()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()))).unwrap();
+        let o = common::siq_in_env(&dir, &["build", "hello_dev.sq", "--target", "ios-arm64", "--bundle-id", "io.example.hello-dev", "--profile", "dev.mobileprovision", "--sign", "No Such Identity of siq's tests"], "PATH", &path);
         assert_eq!(o.status, 1);
         assert!(o.stderr.contains("error: `codesign -f -s 'No Such Identity of siq'\\''s tests' --entitlements 'hello_dev.entitlements' --generate-entitlement-der 'hello_dev.app'` failed"), "{}", o.stderr);
     }

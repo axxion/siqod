@@ -126,6 +126,11 @@ pub fn siq_in(dir: &Path, args: &[&str]) -> Out {
     out_of(output_within(Command::new(siq()).current_dir(dir).args(args)).unwrap())
 }
 
+/// `siq ARGS` in `dir` with the environment variable `key` set to `value`.
+pub fn siq_in_env(dir: &Path, args: &[&str], key: &str, value: &std::ffi::OsStr) -> Out {
+    out_of(output_within(Command::new(siq()).current_dir(dir).args(args).env(key, value)).unwrap())
+}
+
 /// The seconds a program the tests start may run (`SIQ_TEST_LIMIT`, else 600).
 fn limit() -> u64 {
     std::env::var("SIQ_TEST_LIMIT").ok().and_then(|s| s.parse().ok()).unwrap_or(600)
@@ -135,6 +140,13 @@ fn limit() -> u64 {
 /// program that hangs fails its test instead of stopping the suite.
 pub fn output_within(cmd: &mut Command) -> std::io::Result<Output> {
     use std::process::Stdio;
+    // On Unix the program leads a process group of its own, so that the limit also ends what it started (a
+    // grandchild that holds the pipes open would keep `wait_with_output` waiting after the program was killed).
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     let child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     let pid = child.id();
     let (done, wait) = std::sync::mpsc::channel::<()>();
@@ -144,7 +156,7 @@ pub fn output_within(cmd: &mut Command) -> std::io::Result<Output> {
             let _ = if cfg!(windows) {
                 Command::new("taskkill").args(["/F", "/T", "/PID", &pid.to_string()]).output()
             } else {
-                Command::new("kill").args(["-9", &pid.to_string()]).output()
+                Command::new("kill").args(["-9", &format!("-{pid}")]).output()
             };
             true
         } else {
