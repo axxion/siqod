@@ -179,6 +179,30 @@ The targets `design.md` §11 names but no task covered (audit of 2026-11-15): ev
 - [ ] 5.5 The browser: R.3a3 (a JavaScript host for the wasm imports) and a `web` library (DOM, events, `fetch`, timers) under its own effect, with an example page run in a headless browser
 - [ ] 5.6 A user interface: a design document first (own rendering on a GPU or CPU surface, or the platform's own widgets, or both), decided with the user; then the `gfx` and `ui` layers of §11 on desktop, mobile and the browser
 - [ ] 5.7 The measurable targets of `design.md` §14 that no task tracks: memory against Rust, compile time of 100k lines, binary size; measured and recorded, with tasks for the gaps
+- [ ] 5.8 The desktops still missing: `windows-arm64` (PE for AArch64, from the a64 generator) and `macos-x64` (Mach-O for Intel Macs, from the x86-64 generator)
+- [ ] 5.9 Media for games and apps, under 5.6's design: a GPU layer over Vulkan, Metal, Direct3D 12 and WebGPU (one Siqod API), audio output, keyboard, pointer, touch and controller input
+- [ ] 5.10 Real hardware, as it becomes available: an Android phone (5.2a), an iPhone, an arm64 Linux board, a Cortex-M and a RISC-V board (`[?]` for what the user has at hand)
+- [ ] 5.11 A bootable example for "the machine directly": a small kernel in Siqod on `freestanding` (Multiboot2 or UEFI, interrupts, a timer, the console, tasks), run under qemu on x86-64, then AArch64 and RISC-V
+
+## Phase 6: proof and trust
+
+The vision is a claim to be measured, not asserted (audit of 2026-11-15): that models write Siqod with fewer tokens and fewer mistakes than other languages, that what they write is fast and cannot go wrong in the ways other languages allow, and that the compiler itself can be trusted.
+
+- [ ] 6.1 The benchmark of the claim (extends T.8): the 100 tasks and then 30 larger ones (multi-file packages, a server, a parser, a concurrent program, a program repaired from failing tests), each solved by at least two models in Siqod, Python, Rust, Go and TypeScript under the same protocol. Recorded per language: solved on the first try, solved within three repairs, tokens read and written including the spec and the diagnostics, run time, memory. Re-run after every language change; the table is the project's headline
+- [ ] 6.2 Models that have never seen Siqod: today everything rests on a 16,000-character spec in the context
+  - [ ] 6.2a The spec in layers: a core under 1,500 tokens that is enough for the 100 tasks, and topic sheets (`siq ctx topic`: tasks, net, ffi, simd, targets) fetched when needed; measured by 6.1
+  - [ ] 6.2b A corpus of verified programs (every one compiled and tested by `siq`), generated and kept current by the repository, published with the language so that later models learn it; an `llms.txt`
+  - [ ] 6.2c The compiler as a tool for agents: an MCP server (`siq mcp`) over `check --json`, `fix`, `ctx`, `api`, `query`, `run`, `test`, with outputs sized for a context window
+  - [ ] 6.2d The repair loop measured: for each diagnostic code, how often a model's next attempt compiles; codes that do not converge get better messages or fixes
+- [ ] 6.3 Trust in the compiler, now that no second compiler checks it
+  - [ ] 6.3a The SIR verifier in Siqod (the Rust one went with R.2f), run after every pass in tests
+  - [ ] 6.3b A generator of random well-typed programs; interpreter, native code on every target and wasm must agree (differential), run continuously
+  - [ ] 6.3c Fuzzing of the parser, the checker, `fmt` and the library parsers (JSON, URL, HTTP, DER, DEFLATE, regex) with coverage; no input may crash or hang
+  - [ ] 6.3d Reproducible builds checked across hosts: every host writes the same bytes for every target (true today by construction; a test keeps it)
+- [ ] 6.4 Trust in the cryptography (written here, never audited): the Wycheproof vectors for every primitive, BoGo or tlsfuzzer against `std.tls`, constant-time AES (bitsliced or the CPU's instructions) and a timing test of the secret-dependent code, the speed of V.1d; until then `std.tls` is documented as unaudited
+- [ ] 6.5 Contracts proved, not only tested (`design.md` §5 `[open]`): a decision procedure for linear integer arithmetic and bounds in the compiler itself (no external solver), so that a proved `requires` costs nothing at run time and an index proved in range needs no test
+- [ ] 6.6 The library a real program needs, in Siqod: big integers and decimals, time zones, Unicode (normalization, segmentation, collation), images (PNG, JPEG), SQLite's file format or a binding (R.4b), a PostgreSQL client, WebSocket, HTTP/2, subprocesses (`std.proc`), a C header reader that writes `extern "c"` blocks so existing libraries are usable until they are rewritten
+- [ ] 6.7 Stability: language editions, a version in `siq.toml`, `siq migrate` between editions, a compatibility promise for the spec and the diagnostic codes, so that what a model learned stays true
 
 ## Log
 
