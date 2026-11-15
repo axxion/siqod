@@ -600,6 +600,45 @@ fn simd_vectors() {
     assert_eq!(out, include_str!("lib/simd.out").replace("\r\n", "\n"));
 }
 
+/// `Buf[T]` (5.6c2): packed buffers of every element size, stored and read in place, copied when another owner
+/// exists, sliced, copied from one another, and one memory with `Bytes`; then sixteen bytes at a time as
+/// `U8x16`. The outputs are the recorded ones and the interpreter's.
+#[test]
+fn packed_buffers() {
+    let out = same("buf", include_str!("lib/buf.sq"));
+    assert_eq!(out, include_str!("lib/buf.out").replace("\r\n", "\n"));
+    let out = same("buf-simd", include_str!("lib/buf_simd.sq"));
+    assert_eq!(out, include_str!("lib/buf_simd.out").replace("\r\n", "\n"));
+}
+
+/// Every way out of a buffer's bounds traps, in the interpreter and natively, on the in-place path and on the
+/// one that copies first (`shared`).
+#[test]
+fn packed_buffers_trap_out_of_bounds() {
+    let cases: [(&str, &str, &str); 12] = [
+        ("get", "let b: Buf[U16] = Buf.new(4)\n    let _x = b[at(4)]", "index out of bounds"),
+        ("get-neg", "let b: Buf[U16] = Buf.new(4)\n    let _x = b[at(-1)]", "index out of bounds"),
+        ("set", "var b: Buf[U32] = Buf.new(4)\n    b[at(4)] = 1", "index out of bounds"),
+        ("set-neg", "var b: Buf[F32] = Buf.new(4)\n    b[at(-1)] = 1.5", "index out of bounds"),
+        ("set-shared", "var b: Buf[U8] = Buf.new(4)\n    let c = b\n    b[at(4)] = 1\n    let _x = c[0]", "index out of bounds"),
+        ("set-float-shared", "var b: Buf[Float] = Buf.new(4)\n    let c = b\n    b[at(9)] = 1.5\n    let _x = c[0]", "index out of bounds"),
+        ("new", "let b: Buf[U8] = Buf.new(at(-1))\n    let _x = b.len()", "bad buffer length"),
+        ("slice", "let b: Buf[I32] = Buf.new(4)\n    let _x = b[at(2)..5]", "index out of bounds"),
+        ("slice-back", "let b: Buf[I32] = Buf.new(4)\n    let _x = b[at(3)..2]", "index out of bounds"),
+        ("copy-src", "var b: Buf[U8] = Buf.new(4)\n    let c: Buf[U8] = Buf.new(2)\n    b.copy_from(0, c, 1, at(3))", "index out of bounds"),
+        ("copy-dst", "var b: Buf[U8] = Buf.new(4)\n    let c: Buf[U8] = Buf.new(8)\n    b.copy_from(at(2), c, 0, 3)", "index out of bounds"),
+        ("store16", "var b: Buf[U32] = Buf.new(7)\n    b.store16(at(4), U8x16.splat(1))", "index out of bounds"),
+    ];
+    for (name, body, msg) in cases {
+        let src = format!("fn at(i: Int) -> Int {{\n    i\n}}\npub fn main() {{\n    {body}\n}}\n");
+        let src: &'static str = Box::leak(src.into_boxed_str());
+        let trap = common::interp(src).expect_err(name);
+        assert!(trap.contains(msg) || (msg == "index out of bounds" && trap.contains("out of bounds")), "{name}: the interpreter said {trap}");
+        let (code, _, err) = run(name, src);
+        assert_eq!((code, err.lines().next().unwrap_or("")), (101, format!("error: {msg}").as_str()), "{name}");
+    }
+}
+
 /// V.3: sums of lists of `Int`s with SIMD (`List.sum` and the loops the optimizer turns into `List.sum_from`),
 /// where no partial sum can overflow and one at a time otherwise; `find` and `split` sixteen bytes at a time.
 #[test]

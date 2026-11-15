@@ -142,12 +142,15 @@ test "greet without email" {
 | `F32 F64`, `Float` = `F64` | Floating point. |
 | `Bool`, `Char` | `Char` is a Unicode scalar value. |
 | `Str`, `Bytes` | Immutable UTF-8 text; raw bytes. |
+| `Buf[T]` | A packed buffer of numbers, changed in place (below). |
 | `List[T] Map[K, V] Set[T]` | Collections. `Map` and `Set` keep keys ordered (`K: Ord`); read with `m.get(k)`, iterate with `m.entries()`. |
 | `Array[T, N]` | Fixed size, stored inline. |
 | `Slice[T]` | A view into a sequence; parameters only. |
 | `Opt[T]` | `some(x)` or `none`. Replaces null. |
 | `Res[T, E]` | `ok(x)` or `err(e)`. Replaces exceptions. |
 | `()`, `Never` | Unit; the type of expressions that do not return. |
+
+`Buf[T]` is the mutable packed buffer: `T` is a number type of a fixed size (`U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `Int`, `F32`, `Float`; anything else is `E0470`), and the elements lie side by side at that size (`[count | len | elements]`, the memory rounded up to whole words), where a `List` spends 8 bytes on each. It is a value like a list, with the same copy-on-write: `b[i] = x` stores in place when the buffer has one owner and copies it first when it has another, so a copy never sees a later change. `Buf.new(n)` gives `n` zeros, `b[i]` and `b[lo..hi]` read (an element has type `T`, a slice is a new buffer), `for x in b` iterates, `b.len()`, `b.fill(x)`, `b.copy_from(at, src, lo, hi)` (a word at a time; `src` may be a copy of `b`), `Buf.of(list)` and `b.to_list()` convert, `Eq` and `Show` (the list of elements) are there, and every index or range out of bounds traps like a list's. A `Buf[U8]` and `Bytes` are the same memory: `b.to_bytes()` and `bytes.to_buf()` cost one reference count at any number of owners (the bytes are copied when the buffer is next changed, by copy-on-write). `U8x16.load_buf(b, i)` reads the 16 bytes of the elements from `i` on (16, 8, 4 or 2 of them, the low byte of each first) and `b.store16(i, v)` stores them, natively and in the interpreter (`wasm` has no vectors). Framebuffers, glyph atlases, vertex data and sound are `Buf`s (§11, `docs/ui-design.md`). Loops over a `Buf` cost what the same loops over a `Ptr` cost (`docs/performance.md`, 5.6c2).
 
 `Bytes` is immutable like `Str` and natively laid out the same way (`[rc | len | bytes]`), without the promise of UTF-8, so `s.to_bytes()` and a validated `b.text() -> Opt[Str]` cost one reference count. Its elements are `Int`s from 0 to 255 (`b[i]`, `for x in b`: an `Int` rather than a `U8`, as the library computes on bytes in `Int`), `b[a..b]` slices bytes, `Bytes.of(values)` takes each value modulo 256, `b.plus(c)` and `Bytes.join_all(parts)` join (no `+` yet). It has `Eq` and `Show` (the list of values), no `Ord`. Network reads and writes (`read_bytes`, `write_bytes`), HTTP bodies (`req.body`, `resp.body`; `text()` reads one as text, U+FFFD for bytes that are not UTF-8), Base64 (`encode_bytes`, `decode_bytes`) and `hash.sha256_bytes` take and give `Bytes`; the interpreters hold them as lists of values.
 

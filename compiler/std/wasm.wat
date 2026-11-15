@@ -469,6 +469,179 @@
   call $new_str
 )
 
+;; `Buf[T]`: `[count | len | elements]`, the elements packed at `size` bytes each, the memory rounded up to
+;; whole words (so copies go a word at a time).
+(func $buf_new (param $n i64) (param $size i64) (result i64)
+  (local $b i64) (local $a i32) (local $bytes i32) (local $k i32)
+  local.get $n i64.const 268435456 i64.gt_u
+  if
+    str "bad buffer length" call $trap
+  end
+  local.get $n local.get $size i64.mul i64.const 7 i64.add i64.const 3 i64.shr_u i64.const 3 i64.shl
+  i32.wrap_i64 local.set $bytes
+  local.get $bytes i64.extend_i32_u i64.const 16 i64.add call $alloc_obj local.tee $b
+  i32.wrap_i64 local.tee $a local.get $n i64.store offset=8
+  i32.const 0 local.set $k
+  block $done
+    loop $top
+      local.get $k local.get $bytes i32.ge_u br_if $done
+      local.get $a local.get $k i32.add i64.const 0 i64.store offset=16
+      local.get $k i32.const 8 i32.add local.set $k
+      br $top
+    end
+  end
+  local.get $b
+)
+
+;; The buffer when this is its only owner, else a copy (the old one loses a reference).
+(func $buf_unique (param $b i64) (param $size i64) (result i64)
+  (local $a i32) (local $r i64) (local $c i32) (local $bytes i32) (local $k i32)
+  local.get $b i32.wrap_i64 local.tee $a i64.load i64.const 1 i64.eq
+  if
+    local.get $b return
+  end
+  local.get $a i64.load offset=8 local.get $size i64.mul i64.const 7 i64.add i64.const 3 i64.shr_u i64.const 3 i64.shl
+  i32.wrap_i64 local.set $bytes
+  local.get $bytes i64.extend_i32_u i64.const 16 i64.add call $alloc_obj local.tee $r
+  i32.wrap_i64 local.tee $c local.get $a i64.load offset=8 i64.store offset=8
+  i32.const 0 local.set $k
+  block $done
+    loop $top
+      local.get $k local.get $bytes i32.ge_u br_if $done
+      local.get $c local.get $k i32.add
+      local.get $a local.get $k i32.add i64.load offset=16
+      i64.store offset=16
+      local.get $k i32.const 8 i32.add local.set $k
+      br $top
+    end
+  end
+  local.get $a local.get $a i64.load i64.const 1 i64.sub i64.store
+  local.get $r
+)
+
+;; The element at `i` as 64 bits: `kind` is its size, plus 16 when it is signed.
+(func $buf_get (param $b i64) (param $i i64) (param $kind i64) (result i64)
+  (local $a i32) (local $k i32) (local $at i32)
+  local.get $i local.get $b i32.wrap_i64 local.tee $a i64.load offset=8 i64.ge_u
+  if
+    str "index out of bounds" call $trap
+  end
+  local.get $kind i32.wrap_i64 local.set $k
+  local.get $a local.get $i i32.wrap_i64 local.get $k i32.const 15 i32.and i32.mul i32.add local.set $at
+  local.get $k i32.const 1 i32.eq
+  if
+    local.get $at i64.load8_u offset=16 return
+  end
+  local.get $k i32.const 17 i32.eq
+  if
+    local.get $at i64.load8_s offset=16 return
+  end
+  local.get $k i32.const 2 i32.eq
+  if
+    local.get $at i64.load16_u offset=16 return
+  end
+  local.get $k i32.const 18 i32.eq
+  if
+    local.get $at i64.load16_s offset=16 return
+  end
+  local.get $k i32.const 4 i32.eq
+  if
+    local.get $at i64.load32_u offset=16 return
+  end
+  local.get $k i32.const 20 i32.eq
+  if
+    local.get $at i64.load32_s offset=16 return
+  end
+  local.get $at i64.load offset=16
+)
+
+;; The buffer (made unique) with the low `size` bytes of `x` stored at `i`.
+(func $buf_set (param $b i64) (param $i i64) (param $x i64) (param $size i64) (result i64)
+  (local $a i32) (local $k i32) (local $at i32)
+  local.get $i local.get $b i32.wrap_i64 i64.load offset=8 i64.ge_u
+  if
+    str "index out of bounds" call $trap
+  end
+  local.get $b local.get $size call $buf_unique local.tee $b i32.wrap_i64 local.set $a
+  local.get $size i32.wrap_i64 local.set $k
+  local.get $a local.get $i i32.wrap_i64 local.get $k i32.mul i32.add local.set $at
+  local.get $k i32.const 1 i32.eq
+  if
+    local.get $at local.get $x i64.store8 offset=16
+    local.get $b return
+  end
+  local.get $k i32.const 2 i32.eq
+  if
+    local.get $at local.get $x i64.store16 offset=16
+    local.get $b return
+  end
+  local.get $k i32.const 4 i32.eq
+  if
+    local.get $at local.get $x i64.store32 offset=16
+    local.get $b return
+  end
+  local.get $at local.get $x i64.store offset=16
+  local.get $b
+)
+
+;; The buffer (made unique) with `src[lo..hi]` copied to `at`.
+(func $buf_copy (param $b i64) (param $at i64) (param $src i64) (param $lo i64) (param $hi i64) (param $size i64) (result i64)
+  (local $a i32) (local $s i32) (local $n i32) (local $from i32) (local $to i32)
+  local.get $b i32.wrap_i64 local.set $a
+  local.get $src i32.wrap_i64 local.set $s
+  local.get $lo local.get $hi i64.gt_u
+  local.get $hi local.get $s i64.load offset=8 i64.gt_u
+  i32.or
+  local.get $at local.get $a i64.load offset=8 i64.gt_u
+  i32.or
+  if
+    str "index out of bounds" call $trap
+  end
+  local.get $hi local.get $lo i64.sub local.get $a i64.load offset=8 local.get $at i64.sub i64.gt_u
+  if
+    str "index out of bounds" call $trap
+  end
+  local.get $b local.get $size call $buf_unique local.tee $b i32.wrap_i64 local.set $a
+  local.get $hi local.get $lo i64.sub local.get $size i64.mul i32.wrap_i64 local.set $n
+  local.get $s local.get $lo local.get $size i64.mul i32.wrap_i64 i32.add local.set $from
+  local.get $a local.get $at local.get $size i64.mul i32.wrap_i64 i32.add local.set $to
+  local.get $to local.get $from i32.sub local.get $n i32.lt_u
+  if
+    block $done1
+      loop $top1
+        local.get $n i32.eqz br_if $done1
+        local.get $n i32.const 1 i32.sub local.set $n
+        local.get $to local.get $n i32.add
+        local.get $from local.get $n i32.add i32.load8_u offset=16
+        i32.store8 offset=16
+        br $top1
+      end
+    end
+  else
+    block $done2
+      loop $top2
+        local.get $n i32.const 8 i32.lt_u br_if $done2
+        local.get $to local.get $from i64.load offset=16 i64.store offset=16
+        local.get $to i32.const 8 i32.add local.set $to
+        local.get $from i32.const 8 i32.add local.set $from
+        local.get $n i32.const 8 i32.sub local.set $n
+        br $top2
+      end
+    end
+    block $done3
+      loop $top3
+        local.get $n i32.eqz br_if $done3
+        local.get $to local.get $from i32.load8_u offset=16 i32.store8 offset=16
+        local.get $to i32.const 1 i32.add local.set $to
+        local.get $from i32.const 1 i32.add local.set $from
+        local.get $n i32.const 1 i32.sub local.set $n
+        br $top3
+      end
+    end
+  end
+  local.get $b
+)
+
 ;; Bytes of the low 8 bits of the elements of a `List[Int]`.
 (func $bytes_of (param $l i64) (result i64)
   (local $a i32) (local $n i32) (local $s i64) (local $b i32) (local $k i32)

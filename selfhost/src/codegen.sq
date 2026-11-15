@@ -148,6 +148,7 @@ List=>some(Class.ClsInt(types.IntTy.U64))
 Ptr=>some(Class.ClsInt(types.IntTy.U64))
 Shared=>some(Class.ClsInt(types.IntTy.U64))
 Atomic=>some(Class.ClsInt(types.IntTy.U64))
+Buf=>some(Class.ClsInt(types.IntTy.U64))
 Vec=>{
 match types.vector_lane(t){
 some(l)=>some(Class.ClsVec(l))
@@ -223,6 +224,13 @@ ni+=1
 }
 some(out)
 }
+// The element size of a `Buf[T]` type.
+fn buf_size(t:types.Ty)->Opt[Int]{
+match types.buf_elem(t){
+some(e)=>types.buf_elem_size(e)
+none=>none
+}
+}
 fn is_list_ty(t:types.Ty)->Bool{
 match t{
 TBuiltin(b,_)=>b==types.BuiltinTy.List
@@ -289,9 +297,19 @@ n.ends_with(".wrap_add")or n.ends_with(".wrap_sub")or n.ends_with(".wrap_mul")
 fn builtin_supported(cx:tyctx.Cx,f:sir.Func,name:Str,args:List[Int],ret:types.Ty)->Bool{
 let t0=if args.len()>0{f.ty(args[0])}else{types.Ty.TError}
 let t1=if args.len()>1{f.ty(args[1])}else{types.Ty.TError}
-let list0=is_list_ty(t0)
+let buf0=buf_size(t0).is_some()
+let list0=is_list_ty(t0)or buf0
 let str0=t0==types.Ty.TStr
 if vector_op(name).is_some(){
+return true
+}
+if name=="Buf.new"{
+return buf_size(ret).is_some()
+}
+if name=="Buf.set"or name=="Buf.copy_from"or name=="Buf.to_bytes"or name=="Buf.store16"{
+return buf0
+}
+if name=="Bytes.to_buf"{
 return true
 }
 if name=="Int.trailing_zeros"{
@@ -483,7 +501,7 @@ match v.def{
 DInst(i)=>{
 let vector_args=sir.inst_uses(i).any(|u|is_vector(f,u))
 let fine=match i{
-IBuiltin(n,bargs)=>vector_op(n).is_some()or((n=="index"or n=="index_set")and is_vector(f,bargs[0]))
+IBuiltin(n,bargs)=>vector_op(n).is_some()or n=="Buf.store16"or((n=="index"or n=="index_set")and is_vector(f,bargs[0]))
 ICall(_,cargs)=>in_regs(cargs.map(|a|f.ty(a)))
 _=>false
 }
@@ -546,7 +564,7 @@ fn cell_op(name:Str)->Bool{
 ["Shared.new","Shared.sys_take","Shared.sys_put","Shared.sys_out","Atomic.new","Atomic.load","Atomic.store","Atomic.swap","Atomic.compare_exchange","Atomic.add"].contains(name)
 }
 fn builtin_kind(cx:tyctx.Cx,f:sir.Func,name:Str,args:List[Int])->Int{
-if cell_op(name){
+if cell_op(name)or name=="Buf.store16"{
 return 2
 }
 if vector_op(name).is_some()or name=="Int.trailing_zeros"{
@@ -740,7 +758,7 @@ reuse[v].push(Hint.HReuse(x))
 }
 // A list updated in place stays where it is.
 IBuiltin(name,args)=>{
-if name=="List.push"or name=="List.set"{
+if name=="List.push"or name=="List.set"or name=="Buf.set"{
 reuse[v].push(Hint.HReuse(args[0]))
 }
 }
@@ -2000,6 +2018,8 @@ unit_variants:List[(Int,Int)]
 // data area grows by it only then).
 sy:sys.Sys
 uses_sys:Bool
+// Whether a `Buf` operation was met (its helpers are emitted only then).
+uses_buf:Bool
 nt:netsys.Net
 uses_net:Bool
 // Whether the scheduler polls sockets (`task.sys_poll`): without the network, a stand-in.
@@ -5075,6 +5095,17 @@ self.a.lea(RDX,x64.mem_base(i,types.lane_count(lane)))
 self.a.alu_rm(x64.ALU_CMP,B64,RDX,x64.mem_base(l,8))
 self.trap_if(x64.CC_A,"index out of bounds")
 self.a.movdqu_load(0,x64.mem_indexed(l,i,scale,off))
+}else if op=="load_buf"{
+// The 16 bytes of the elements from the index on: all inside the buffer.
+let size=buf_size(self.f.ty(args[0])).unwrap_or(1)
+let l=self.src(args[0],RCX)
+let i=self.src(args[1],RAX)
+self.a.alu_rm(x64.ALU_CMP,B64,i,x64.mem_base(l,8))
+self.trap_if(x64.CC_AE,"index out of bounds")
+self.a.lea(RDX,x64.mem_base(i,16/size))
+self.a.alu_rm(x64.ALU_CMP,B64,RDX,x64.mem_base(l,8))
+self.trap_if(x64.CC_A,"index out of bounds")
+self.a.movdqu_load(0,x64.mem_indexed(l,i,size,16))
 }else if(op=="add"or op=="sub")and not fl{
 // Lanes that overflow trap, as integers do everywhere.
 self.vload(0,args[0])
@@ -5494,6 +5525,74 @@ self.store(v,RAX)
 }
 "index"=>self.index_list(v,args,true)
 "index_unchecked"=>self.index_list(v,args,false)
+"Buf.new"=>{
+self.uses_buf=true
+self.call_rt_imm(h.buf_new,slice(args,0,1),buf_size(self.f.ty(v)).unwrap_or(8))
+self.store(v,RAX)
+}
+"Buf.set"=>{
+// The element of a buffer with one owner, in range: stored in place; the helper copies or traps.
+self.uses_buf=true
+let et=self.elem_ty(args[0])
+let size=types.buf_elem_size(et).unwrap_or(8)
+let lr=self.src(args[0],RAX)
+let ir=self.src(args[1],RCX)
+let slow=self.a.new_label()
+let back=self.a.new_label()
+let float=is_float_ty(et)
+if float{
+self.cold.push((slow,Cold.CoCall(if size==4{h.buf_set_f32}else{h.buf_set_f64},slice(args,0,3),[],v,back)))
+}else{
+self.cold.push((slow,Cold.CoCall(h.buf_set,slice(args,0,3),[RtArg.RtImm(size)],v,back)))
+}
+self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(lr,0),1)
+self.a.jcc(x64.CC_NE,slow)
+self.a.alu_rm(x64.ALU_CMP,B64,ir,x64.mem_base(lr,8))
+self.a.jcc(x64.CC_AE,slow)
+let at=x64.mem_indexed(lr,ir,size,16)
+if float{
+self.fload(FSCRATCH,args[2])
+if size==4{
+self.a.cvtsd2ss(FSCRATCH,FSCRATCH)
+self.a.movss_store(at,FSCRATCH)
+}else{
+self.a.movsd_store(at,FSCRATCH)
+}
+}else{
+let er=self.src(args[2],RDX)
+self.a.store(byte_size(size),at,er)
+}
+self.store(v,lr)
+self.a.bind(back)
+}
+"Buf.store16"=>{
+// The buffer made its only owner's (out of line when it is not), then the 16 bytes in range stored.
+self.uses_buf=true
+let size=buf_size(self.f.ty(args[0])).unwrap_or(1)
+let slow=self.a.new_label()
+let back=self.a.new_label()
+self.cold.push((slow,Cold.CoCall(h.buf_unique,slice(args,0,1),[RtArg.RtImm(size)],-1,back)))
+self.load(RAX,args[0])
+self.a.alu_mi(x64.ALU_CMP,B64,x64.mem_base(RAX,0),1)
+self.a.jcc(x64.CC_NE,slow)
+self.a.bind(back)
+// The operands are read after the call; the result is written last (it may share a register with one).
+self.a.mov_rr(B64,RCX,RAX)
+let ir=self.src(args[1],RAX)
+self.a.alu_rm(x64.ALU_CMP,B64,ir,x64.mem_base(RCX,8))
+self.trap_if(x64.CC_AE,"index out of bounds")
+self.a.lea(RDX,x64.mem_base(ir,16/size))
+self.a.alu_rm(x64.ALU_CMP,B64,RDX,x64.mem_base(RCX,8))
+self.trap_if(x64.CC_A,"index out of bounds")
+self.vload(0,args[2])
+self.a.movdqu_store(x64.mem_indexed(RCX,ir,size,16),0)
+self.store(v,RCX)
+}
+"Buf.copy_from"=>{
+self.uses_buf=true
+self.call_rt_imm(h.buf_copy,slice(args,0,5),buf_size(self.f.ty(args[0])).unwrap_or(8))
+self.store(v,RAX)
+}
 "List.push"=>{
 let heap=if self.elem_heap(args[0]){1}else{0}
 if self.is_float(args[1]){
@@ -5723,7 +5822,7 @@ self.call_rt(h.bytes_of,slice(args,0,1))
 self.store(v,RAX)
 }
 // The same object, as the other type: one more reference.
-"Str.to_bytes"|"Bytes.text_unchecked"=>{
+"Str.to_bytes"|"Bytes.text_unchecked"|"Buf.to_bytes"|"Bytes.to_buf"=>{
 let w=self.dest(v)
 self.load(w,args[0])
 self.dup_inline(w)
@@ -5898,6 +5997,22 @@ let ir=self.src(args[1],RAX)
 if check{
 self.a.alu_rm(x64.ALU_CMP,B64,ir,x64.mem_base(lr,8))
 self.trap_if(x64.CC_AE,"index out of bounds")
+}
+// An element of a buffer: read at its size.
+match types.buf_elem(self.f.ty(args[0])){
+some(et)=>{
+let at=x64.mem_indexed(lr,ir,types.buf_elem_size(et).unwrap_or(8),16)
+if is_float_ty(et){
+self.load_scalar(et,at,RAX,FSCRATCH)
+self.fstore(v,FSCRATCH)
+}else{
+let w=self.dest(v)
+self.load_scalar(et,at,w,FSCRATCH)
+self.store(v,w)
+}
+return
+}
+none=>{}
 }
 let w=self.dest(v)
 self.a.load(B64,w,x64.mem_indexed(lr,ir,8,24))
@@ -6754,7 +6869,7 @@ let hl=runtime.new_helpers(mut a)
 let sy=sys.new_sys(mut a)
 let nt=netsys.new_net(mut a)
 let th=threads.new_threads(mut a)
-var g=Gen{cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],saved_f:[],fsave:0,blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,has_imm:[],imm:[],elided:[],cold:[],use_rt:rt,rt:runtime.Runtime{print:0,eprint:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0},h:hl,funcs:funcs,drops:[],pending_drops:[],shares:[],pending_shares:[],threads:false,th:th,uses_threads:false,thunks:[],pending_thunks:[],unit_variants:[],sy:sy,uses_sys:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],files:[],index:0,at:0,no_overflow:[],consts:[],ends:Map.new(),unique:[],lane_base:0,leaf:none}
+var g=Gen{cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],saved_f:[],fsave:0,blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,has_imm:[],imm:[],elided:[],cold:[],use_rt:rt,rt:runtime.Runtime{print:0,eprint:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0},h:hl,funcs:funcs,drops:[],pending_drops:[],shares:[],pending_shares:[],threads:false,th:th,uses_threads:false,thunks:[],pending_thunks:[],unit_variants:[],sy:sy,uses_sys:false,uses_buf:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],files:[],index:0,at:0,no_overflow:[],consts:[],ends:Map.new(),unique:[],lane_base:0,leaf:none}
 return g
 }
 pub const TARGET_LINUX=0
@@ -6982,6 +7097,10 @@ none=>{}
 }
 let oob=runtime.str_label(mut g.a,mut g.st,"index out of bounds")
 runtime.emit_helpers(mut g.a,g.rt,g.h,oob,target!=TARGET_WINDOWS and target!=TARGET_FREESTANDING)
+if g.uses_buf{
+let neg=runtime.str_label(mut g.a,mut g.st,"bad buffer length")
+runtime.emit_buf_helpers(mut g.a,g.rt,g.h,oob,neg)
+}
 let windows=target==TARGET_WINDOWS
 if g.uses_sys{
 if windows{

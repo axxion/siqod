@@ -389,6 +389,18 @@ Where the time went, from smaller programs on Windows: a send and a receive in o
 
 Before the fast paths now inlined (a product of two 32-bit values without the runtime's check, `push` and the `set` of a scalar in place), `loops` was 2.6x, `set` 4.3x and `sort` 2.8x; before structured control flow every jump went through the `br_table` of a dispatch loop. `push` stays slowest: a growing list is copied (natively `mremap` moves its pages), and 20 M pushes copy 40 M words. Tasks (`bench/tasks/ring.sq`): a ping-pong switch 95 ns natively, 188 ns in the module; a hop in a ring of 1 000 tasks 95 and 163 ns. Hello world is a 17 KB module (the whole runtime is always included).
 
+### 5.6c2: `Buf[T]` against raw memory
+
+`bench/perf/buf.sq`: a 1920x1080 frame of `U32` pixels (2 073 600 elements, 8.3 MB) filled with one value and copied from another frame by plain loops (`for i in 0..b.len() { b[i] = c }`, `dst[i] = src[i]`), through `Buf[U32]` and through `Ptr[U32]` (`p.offset(i).write(c)`); microseconds per frame, the best of 40 rounds, three runs (the machines were running test suites: the spread is theirs).
+
+| | fill, `Buf` | fill, `Ptr` | `Buf` / `Ptr` | blit, `Buf` | blit, `Ptr` | `Buf` / `Ptr` | `copy_from` |
+|---|---|---|---|---|---|---|---|
+| Windows, x86-64 | 2 073-2 977 | 2 155-3 139 | 0.94-0.97x | 1 935-3 086 | 2 545-3 521 | 0.62-1.10x | 1 207-1 238 |
+| Linux (WSL 2), x86-64 | 2 796-3 145 | 1 637-2 051 | 1.36-1.82x | 3 012-3 158 | 3 196-3 437 | 0.91-0.94x | 1 201-1 361 |
+| macOS, M1 | 1 173-1 253 | 1 927-2 062 | 0.60x | 1 154-1 306 | 2 670-2 853 | 0.43-0.45x | 504-539 |
+
+The exit criterion of 5.6c2 (within 2x of the `Ptr` loops) holds everywhere; on the M1 the `Buf` loops are the faster ones (the `Ptr` loop computes `p.offset(i)` each turn). A store through a `Buf` is the owner test (`cmp [b], 1`), the bounds test and the store; a read in a counted loop over the buffer's own length loses its bounds test like a list's (so the blit, whose `Ptr` version computes two addresses, is as fast or faster). The fill is where the two tests show: 5.6c2b hoists them out of the loop. `copy_from` moves a word at a time (6-7 GB/s on the desktop, 16 GB/s on the M1): the form to use for rows and frames. Both loops are far from memory speed (1.4 ns per pixel on the desktop): SIMD compositing is 5.6d4.
+
 ### 2.7b2: AArch64 code from the code generator
 
 `bench/perf/scaled` on the M1 through `ab.py` (the macOS executables of the compiler before and after each stage alternated with Rust `-O` in one run, medians of 9 with the start of an empty program subtracted, instructions retired from `/usr/bin/time -l`, the least of the runs, millions). The machine was quiet (load average about 2).
