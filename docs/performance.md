@@ -401,6 +401,21 @@ Before the fast paths now inlined (a product of two 32-bit values without the ru
 
 The exit criterion of 5.6c2 (within 2x of the `Ptr` loops) holds everywhere; on the M1 the `Buf` loops are the faster ones (the `Ptr` loop computes `p.offset(i)` each turn). A store through a `Buf` is the owner test (`cmp [b], 1`), the bounds test and the store; a read in a counted loop over the buffer's own length loses its bounds test like a list's (so the blit, whose `Ptr` version computes two addresses, is as fast or faster). The fill is where the two tests show: 5.6c2b hoists them out of the loop. `copy_from` moves a word at a time (6-7 GB/s on the desktop, 16 GB/s on the M1): the form to use for rows and frames. Both loops are far from memory speed (1.4 ns per pixel on the desktop): SIMD compositing is 5.6d4.
 
+### 5.6d1: the reference renderer, strips and compositing
+
+`bench/perf/gfx.sq`: shapes on a 1920x1080 surface, the strips of each (flatten, cells and the sweep into spans: `gfx.flatten` and `gfx.spans`) and then the compositing of the spans with one colour (`Canvas.blend_span`); microseconds, the best of 7 rounds, two runs on each system (the machines were running test suites). Every system gives the same pixel (4291320360 and 4274411815 at the middle of the surface), as the goldens of `tests/gfx` say for the scenes.
+
+| shape | spans | strips, Windows | Linux | M1 | composite, Windows | Linux | M1 |
+|---|---|---|---|---|---|---|---|
+| full screen, opaque | 1 080 | 58 | 69-71 | 52-127 | 1 412 | 1 424-1 437 | 1 138-2 526 |
+| full screen, 50% | 1 080 | 68 | 71-76 | 52 | 6 584 | 6 547-6 663 | 7 228-7 338 |
+| rounded rectangle 1200x800, opaque | 2 555 | 121 | 109-181 | 71-72 | 691 | 692-1 477 | 585-586 |
+| rounded rectangle 1200x800, 50% | 2 555 | 127 | 112-118 | 71 | 3 299 | 3 124-3 177 | 3 353-3 356 |
+| circle r=400, opaque | 3 752 | 215 | 180-181 | 133-134 | 426 | 397-400 | 343-344 |
+| 1 000 circles r=8, opaque | 75 000 | 4 498 | 4 565-4 603 | 4 385-4 393 | 1 103 | 1 050-1 189 | 961-967 |
+
+Against the budgets of `docs/ui-design.md` §10: strips for a big shape are far inside the 3 ms for 10% of the surface (they cover the edges only: 0.1 ms for a rectangle of 46% of the surface); a screen of a thousand small shapes is 4.5 ms (4.5 microseconds a circle of radius 8: the lists of cells and edges are built and dropped for each), over the budget by half, and is a task for 5.6d4. The composite of the damage (10% of the surface, translucent: 0.66 ms) is far inside the 4 ms; a whole translucent frame is 6.6 ms (3.2 ns a pixel against 0.7 ns for the opaque store, which is `Buf` loop speed, `docs/performance.md` 5.6c2), and at 4K four times that: the SIMD of 5.6d4 has to take it to the budget. A first version of the canvas kept its pixels two fields deep (`self.image.px`) and took 3 s for the full-screen fill: see 5.6c2e in `docs/tasks.md`.
+
 ### 2.7b2: AArch64 code from the code generator
 
 `bench/perf/scaled` on the M1 through `ab.py` (the macOS executables of the compiler before and after each stage alternated with Rust `-O` in one run, medians of 9 with the start of an empty program subtracted, instructions retired from `/usr/bin/time -l`, the least of the runs, millions). The machine was quiet (load average about 2).

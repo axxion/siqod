@@ -1,0 +1,960 @@
+// gfx: the CPU reference renderer (`docs/ui-design.md` §4). Every picture is defined here, and the interpreter, native
+// code on every target and `wasm` give the same bytes for it: from a path in `Float` coordinates the arithmetic
+// is fixed. Floats are used for `+ - * /` and `sqrt` only (IEEE 754 binary64, each operation rounded, no fused
+// multiply-add), and everything from the pixel grid on is integers: points become 24.8 fixed point (`fx`),
+// edges are cut into cells of exact integer area and cover (the method of FreeType's smooth rasterizer),
+// a cell's coverage becomes 0..255 by the fill rule, and a pixel is a premultiplied RGBA8 word.
+//
+// A pixel is `r | g << 8 | b << 16 | a << 24` in a `Buf[U32]` (the bytes red, green, blue, alpha in memory), the
+// colour channels multiplied by the alpha and rounded (`div255`). Source-over of a source `s` with coverage
+// `c` on a destination `d`: `s' = div255(s * c)` per channel, `d' = s' + div255(d * (255 - alpha(s')))`.
+/// A colour of four 8-bit channels, the colour channels not multiplied by the alpha (255 is opaque).
+@derive(Eq,Show)
+pub struct Color{
+pub r:Int
+pub g:Int
+pub b:Int
+pub a:Int
+}
+/// How the winding of a path decides what is inside: any non-zero winding number, or an odd one.
+@derive(Eq,Show)
+pub enum FillRule{
+NonZero
+EvenOdd
+}
+// The channel `v` limited to 0..=255.
+fn byte(v:Int)->Int{
+if v<0{0}else if v>255{255}else{v}
+}
+/// `x / 255` rounded to the nearest integer, for `x` in 0..=65025.
+pub fn div255(x:Int)->Int{
+let t=x+128
+(t+(t>>8))>>8
+}
+impl gfx.Color{
+/// A colour from its channels, each limited to 0..=255.
+pub fn rgba(r:Int,g:Int,b:Int,a:Int)->gfx.Color{
+gfx.Color{r:gfx.byte(r),g:gfx.byte(g),b:gfx.byte(b),a:gfx.byte(a)}
+}
+/// An opaque colour.
+pub fn rgb(r:Int,g:Int,b:Int)->gfx.Color{
+gfx.Color.rgba(r,g,b,255)
+}
+/// An opaque colour from `0xRRGGBB`.
+pub fn hex(rgb:Int)->gfx.Color{
+gfx.Color.rgba((rgb>>16)&255,(rgb>>8)&255,rgb&255,255)
+}
+/// A colour from `0xRRGGBBAA`.
+pub fn hexa(rgba:Int)->gfx.Color{
+gfx.Color.rgba((rgba>>24)&255,(rgba>>16)&255,(rgba>>8)&255,rgba&255)
+}
+/// The same colour with another alpha.
+pub fn with_alpha(self,a:Int)->gfx.Color{
+gfx.Color.rgba(self.r,self.g,self.b,a)
+}
+/// The pixel word of the colour: the channels multiplied by the alpha, `r | g << 8 | b << 16 | a << 24`.
+pub fn pixel(self)->Int{
+let a=self.a
+gfx.div255(self.r*a)|(gfx.div255(self.g*a)<<8)|(gfx.div255(self.b*a)<<16)|(a<<24)
+}
+}
+/// The colour of a pixel word (the channels divided by the alpha again, rounded).
+pub fn unpremultiply(p:Int)->gfx.Color{
+let a=(p>>24)&255
+if a==0{
+return gfx.Color{r:0,g:0,b:0,a:0}
+}
+if a==255{
+return gfx.Color{r:p&255,g:(p>>8)&255,b:(p>>16)&255,a:255}
+}
+gfx.Color{r:gfx.byte(((p&255)*255+a/2)/a),g:gfx.byte((((p>>8)&255)*255+a/2)/a),b:gfx.byte((((p>>16)&255)*255+a/2)/a),a:a}
+}
+/// A picture: `width * height` premultiplied pixels (see the top of the file) in rows from the top.
+pub struct Image{
+pub width:Int
+pub height:Int
+pub px:Buf[U32]
+}
+impl gfx.Image{
+/// A transparent image; a negative size is 0.
+pub fn new(width:Int,height:Int)->gfx.Image{
+let w=if width<0{0}else{width}
+let h=if height<0{0}else{height}
+gfx.Image{width:w,height:h,px:Buf.new(w*h)}
+}
+/// The pixel word at `x`, `y`; 0 (transparent) outside the image.
+pub fn pixel(self,x:Int,y:Int)->Int{
+if x<0 or y<0 or x>=self.width or y>=self.height{
+return 0
+}
+self.px[y*self.width+x].to[Int]()
+}
+/// The colour at `x`, `y` (not multiplied by the alpha again).
+pub fn at(self,x:Int,y:Int)->gfx.Color{
+gfx.unpremultiply(self.pixel(x,y))
+}
+/// Every pixel becomes `c` (not blended).
+pub fn clear(mut self,c:gfx.Color){
+let p=c.pixel().to[U32]()
+for i in 0..self.px.len(){
+self.px[i]=p
+}
+}
+/// The image as 8-bit RGBA, the colours not multiplied by the alpha (`png.Image.rgba` is this).
+pub fn to_rgba(self)->Buf[U8]{
+let n=self.width*self.height
+var out:Buf[U8]=Buf.new(n*4)
+for i in 0..n{
+let p=self.px[i].to[Int]()
+let a=(p>>24)&255
+if a==255{
+out[4*i]=(p&255).to[U8]()
+out[4*i+1]=((p>>8)&255).to[U8]()
+out[4*i+2]=((p>>16)&255).to[U8]()
+out[4*i+3]=255.to[U8]()
+}else if a!=0{
+let c=gfx.unpremultiply(p)
+out[4*i]=c.r.to[U8]()
+out[4*i+1]=c.g.to[U8]()
+out[4*i+2]=c.b.to[U8]()
+out[4*i+3]=a.to[U8]()
+}
+}
+out
+}
+/// An image of 8-bit RGBA pixels (colours not multiplied by the alpha), which are multiplied here.
+pub fn from_rgba(width:Int,height:Int,rgba:Buf[U8])->gfx.Image{
+var img=gfx.Image.new(width,height)
+for i in 0..img.width*img.height{
+let c=gfx.Color.rgba(rgba[4*i].to[Int](),rgba[4*i+1].to[Int](),rgba[4*i+2].to[Int](),rgba[4*i+3].to[Int]())
+img.px[i]=c.pixel().to[U32]()
+}
+img
+}
+}
+/// An affine transform of the plane: `x' = a*x + c*y + e`, `y' = b*x + d*y + f`, evaluated as `(a*x + c*y) + e`.
+@derive(Eq,Show)
+pub struct Transform{
+pub a:Float
+pub b:Float
+pub c:Float
+pub d:Float
+pub e:Float
+pub f:Float
+}
+impl gfx.Transform{
+/// Leaves every point where it is.
+pub fn identity()->gfx.Transform{
+gfx.Transform{a:1.0,b:0.0,c:0.0,d:1.0,e:0.0,f:0.0}
+}
+/// Moves every point by `dx`, `dy`.
+pub fn translate(dx:Float,dy:Float)->gfx.Transform{
+gfx.Transform{a:1.0,b:0.0,c:0.0,d:1.0,e:dx,f:dy}
+}
+/// Multiplies the coordinates by `sx` and `sy`.
+pub fn scale(sx:Float,sy:Float)->gfx.Transform{
+gfx.Transform{a:sx,b:0.0,c:0.0,d:sy,e:0.0,f:0.0}
+}
+/// Turns by `angle` radians (clockwise on a screen whose y axis points down).
+pub fn rotate(angle:Float)->gfx.Transform{
+let s=gfx.sin(angle)
+let c=gfx.cos(angle)
+gfx.Transform{a:c,b:s,c:-s,d:c,e:0.0,f:0.0}
+}
+/// Shears: `x' = x + kx*y`, `y' = y + ky*x`.
+pub fn skew(kx:Float,ky:Float)->gfx.Transform{
+gfx.Transform{a:1.0,b:ky,c:kx,d:1.0,e:0.0,f:0.0}
+}
+/// The transform that does `self` first and then `next`.
+pub fn then(self,next:gfx.Transform)->gfx.Transform{
+gfx.Transform{a:next.a*self.a+next.c*self.b,b:next.b*self.a+next.d*self.b,c:next.a*self.c+next.c*self.d,d:next.b*self.c+next.d*self.d,e:(next.a*self.e+next.c*self.f)+next.e,f:(next.b*self.e+next.d*self.f)+next.f}
+}
+/// The image of the point `x`, `y`.
+pub fn apply(self,x:Float,y:Float)->(Float,Float){
+((self.a*x+self.c*y)+self.e,(self.b*x+self.d*y)+self.f)
+}
+/// The determinant `a*d - b*c`: the factor areas are multiplied by, negative when the transform mirrors.
+pub fn det(self)->Float{
+self.a*self.d-self.b*self.c
+}
+/// The transform that undoes this one, or `none` when it flattens the plane (the determinant is 0).
+pub fn invert(self)->Opt[gfx.Transform]{
+let det=self.a*self.d-self.b*self.c
+if det==0.0 or det!=det{
+return none
+}
+let ia=self.d/det
+let ib=-self.b/det
+let ic=-self.c/det
+let id=self.a/det
+some(gfx.Transform{a:ia,b:ib,c:ic,d:id,e:-(ia*self.e+ic*self.f),f:-(ib*self.e+id*self.f)})
+}
+}
+// sine and cosine from `+ - * /` alone, so that every target gives the same bits: the argument is reduced
+// by multiples of pi/2 (to within [-pi/4, pi/4]) and the Taylor series to the 15th power is summed (16th for the cosine).
+fn quarter_turns(x:Float)->(Int,Float){
+let q=x*0.6366197723675814
+let n=if q<0.0{-((-q+0.5).to[Int]())}else{(q+0.5).to[Int]()}
+let r=(x-n.to[Float]()*1.5707963267948966)-n.to[Float]()*6.123233995736766e-17
+(n,r)
+}
+fn sin_series(r:Float)->Float{
+let r2=r*r
+r*(1.0-r2*(1.0/6.0)*(1.0-r2*(1.0/20.0)*(1.0-r2*(1.0/42.0)*(1.0-r2*(1.0/72.0)*(1.0-r2*(1.0/110.0)*(1.0-r2*(1.0/156.0)*(1.0-r2*(1.0/210.0))))))))
+}
+fn cos_series(r:Float)->Float{
+let r2=r*r
+1.0-r2*(1.0/2.0)*(1.0-r2*(1.0/12.0)*(1.0-r2*(1.0/30.0)*(1.0-r2*(1.0/56.0)*(1.0-r2*(1.0/90.0)*(1.0-r2*(1.0/132.0)*(1.0-r2*(1.0/182.0)*(1.0-r2*(1.0/240.0))))))))
+}
+/// The sine of `x` radians, from `+ - * /` only: the same bits on every target (within about 1e-15 of the true value
+/// for arguments up to a few thousand radians).
+pub fn sin(x:Float)->Float{
+let(n,r)=gfx.quarter_turns(x)
+let k=((n%4)+4)%4
+if k==0{gfx.sin_series(r)}else if k==1{gfx.cos_series(r)}else if k==2{-gfx.sin_series(r)}else{-gfx.cos_series(r)}
+}
+/// The cosine of `x` radians (see `sin`).
+pub fn cos(x:Float)->Float{
+let(n,r)=gfx.quarter_turns(x)
+let k=((n%4)+4)%4
+if k==0{gfx.cos_series(r)}else if k==1{-gfx.sin_series(r)}else if k==2{-gfx.cos_series(r)}else{gfx.sin_series(r)}
+}
+// Path verbs.
+const MOVE:Int=0
+const LINE:Int=1
+const QUAD:Int=2
+const CUBIC:Int=3
+const CLOSE:Int=4
+// The control-point distance of a cubic that approximates a quarter circle of radius 1.
+const KAPPA:Float=0.5522847498307936
+/// An outline: subpaths of lines, quadratic and cubic curves, built with `move_to`, `line_to`, `quad_to`,
+/// `cubic_to`, `close` and the shapes (`rect`, `round_rect`, `circle`, `ellipse`, `arc`). A subpath that is not
+/// closed is closed by a line when it is filled. Coordinates are in the units of the canvas (pixels, y down).
+pub struct Path{
+verbs:List[Int]
+pts:List[Float]
+}
+impl gfx.Path{
+/// An empty path.
+pub fn new()->gfx.Path{
+gfx.Path{verbs:[],pts:[]}
+}
+/// Whether there is nothing in the path.
+pub fn is_empty(self)->Bool{
+self.verbs.is_empty()
+}
+/// Starts a subpath at `x`, `y`.
+pub fn move_to(mut self,x:Float,y:Float){
+self.verbs.push(gfx.MOVE)
+self.pts.push(x)
+self.pts.push(y)
+}
+/// A straight line from the current point to `x`, `y` (a `move_to` when the path is empty).
+pub fn line_to(mut self,x:Float,y:Float){
+self.verbs.push(if self.verbs.is_empty(){gfx.MOVE}else{gfx.LINE})
+self.pts.push(x)
+self.pts.push(y)
+}
+/// A quadratic curve with the control point `cx`, `cy` to `x`, `y`.
+pub fn quad_to(mut self,cx:Float,cy:Float,x:Float,y:Float){
+if self.verbs.is_empty(){
+self.move_to(cx,cy)
+}
+self.verbs.push(gfx.QUAD)
+self.pts.push(cx)
+self.pts.push(cy)
+self.pts.push(x)
+self.pts.push(y)
+}
+/// A cubic curve with the control points `c1x`, `c1y` and `c2x`, `c2y` to `x`, `y`.
+pub fn cubic_to(mut self,c1x:Float,c1y:Float,c2x:Float,c2y:Float,x:Float,y:Float){
+if self.verbs.is_empty(){
+self.move_to(c1x,c1y)
+}
+self.verbs.push(gfx.CUBIC)
+self.pts.push(c1x)
+self.pts.push(c1y)
+self.pts.push(c2x)
+self.pts.push(c2y)
+self.pts.push(x)
+self.pts.push(y)
+}
+/// Ends the subpath with a line back to its start; the next `line_to` starts there.
+pub fn close(mut self){
+if not self.verbs.is_empty(){
+self.verbs.push(gfx.CLOSE)
+}
+}
+/// A closed rectangle, clockwise on a screen (y down).
+pub fn rect(mut self,x:Float,y:Float,w:Float,h:Float){
+self.move_to(x,y)
+self.line_to(x+w,y)
+self.line_to(x+w,y+h)
+self.line_to(x,y+h)
+self.close()
+}
+/// A closed rectangle with corners of radius `r` (limited to half of the shorter side), clockwise.
+pub fn round_rect(mut self,x:Float,y:Float,w:Float,h:Float,r:Float){
+var rr=r
+let half=(if w<h{w}else{h})/2.0
+if rr>half{
+rr=half
+}
+if not(rr>0.0){
+self.rect(x,y,w,h)
+return
+}
+let k=rr*gfx.KAPPA
+self.move_to(x+rr,y)
+self.line_to(x+w-rr,y)
+self.cubic_to(x+w-rr+k,y,x+w,y+rr-k,x+w,y+rr)
+self.line_to(x+w,y+h-rr)
+self.cubic_to(x+w,y+h-rr+k,x+w-rr+k,y+h,x+w-rr,y+h)
+self.line_to(x+rr,y+h)
+self.cubic_to(x+rr-k,y+h,x,y+h-rr+k,x,y+h-rr)
+self.line_to(x,y+rr)
+self.cubic_to(x,y+rr-k,x+rr-k,y,x+rr,y)
+self.close()
+}
+/// A closed ellipse of radii `rx`, `ry` around `cx`, `cy`, clockwise from its rightmost point.
+pub fn ellipse(mut self,cx:Float,cy:Float,rx:Float,ry:Float){
+let kx=rx*gfx.KAPPA
+let ky=ry*gfx.KAPPA
+self.move_to(cx+rx,cy)
+self.cubic_to(cx+rx,cy+ky,cx+kx,cy+ry,cx,cy+ry)
+self.cubic_to(cx-kx,cy+ry,cx-rx,cy+ky,cx-rx,cy)
+self.cubic_to(cx-rx,cy-ky,cx-kx,cy-ry,cx,cy-ry)
+self.cubic_to(cx+kx,cy-ry,cx+rx,cy-ky,cx+rx,cy)
+self.close()
+}
+/// A closed circle of radius `r`.
+pub fn circle(mut self,cx:Float,cy:Float,r:Float){
+self.ellipse(cx,cy,r,r)
+}
+/// An arc of the circle of radius `r` around `cx`, `cy` from the angle `a0` to `a1` (radians, 0 pointing right,
+/// increasing clockwise on a screen), as cubic curves of at most a quarter turn each; it starts with a line from
+/// the current point (a `move_to` for an empty path). `a1 < a0` runs the other way round.
+pub fn arc(mut self,cx:Float,cy:Float,r:Float,a0:Float,a1:Float){
+let sweep=a1-a0
+let steps=gfx.ceil_int(gfx.abs_f(sweep)/1.5707963267948966)
+let n=if steps<1{1}else{steps}
+let da=sweep/n.to[Float]()
+let k=(4.0/3.0)*(gfx.sin(da/4.0)/gfx.cos(da/4.0))
+var a=a0
+self.line_to(cx+r*gfx.cos(a),cy+r*gfx.sin(a))
+for i in 0..n{
+let b=if i==n-1{a1}else{a0+da*(i+1).to[Float]()}
+let ca=gfx.cos(a)
+let sa=gfx.sin(a)
+let cb=gfx.cos(b)
+let sb=gfx.sin(b)
+self.cubic_to(cx+r*(ca-k*sa),cy+r*(sa+k*ca),cx+r*(cb+k*sb),cy+r*(sb-k*cb),cx+r*cb,cy+r*sb)
+a=b
+}
+}
+/// A closed polygon through the points (nothing for fewer than one).
+pub fn polygon(mut self,points:List[(Float,Float)]){
+for i in 0..points.len(){
+let(x,y)=points[i]
+if i==0{
+self.move_to(x,y)
+}else{
+self.line_to(x,y)
+}
+}
+self.close()
+}
+/// The same path moved to follow `t`.
+pub fn transformed(self,t:gfx.Transform)->gfx.Path{
+var out=gfx.Path.new()
+out.verbs=self.verbs
+var i=0
+while i<self.pts.len(){
+let(x,y)=t.apply(self.pts[i],self.pts[i+1])
+out.pts.push(x)
+out.pts.push(y)
+i+=2
+}
+out
+}
+}
+fn abs_f(x:Float)->Float{
+if x<0.0{-x}else{x}
+}
+// The least integer not below `x` (for 0 <= x < 2^40).
+fn ceil_int(x:Float)->Int{
+let t=x.to[Int]()
+if t.to[Float]()<x{t+1}else{t}
+}
+// A device coordinate as 24.8 fixed point, `floor(v * 256 + 0.5)`, limited to +-(2^22 - 1) pixels; NaN is 0.
+fn fx(v:Float)->Int{
+let s=v*256.0+0.5
+if s!=s{
+return 0
+}
+if s>1073741823.0{
+return 1073741823
+}
+if s<-1073741823.0{
+return-1073741823
+}
+let t=s.to[Int]()
+if t.to[Float]()>s{t-1}else{t}
+}
+// The quotient rounded down.
+fn fdiv(a:Int,b:Int)->Int{
+if b<0{
+return gfx.fdiv(-a,-b)
+}
+let q=a/b
+if a%b<0{q-1}else{q}
+}
+/// Lines of an outline in device space, 24.8 fixed point: `x0, y0, x1, y1` for each, and the box of their ends.
+pub struct Edges{
+pub lines:List[Int]
+pub min_x:Int
+pub min_y:Int
+pub max_x:Int
+pub max_y:Int
+}
+impl gfx.Edges{
+// A new, empty set.
+fn new()->gfx.Edges{
+gfx.Edges{lines:[],min_x:1073741823,min_y:1073741823,max_x:-1073741823,max_y:-1073741823}
+}
+fn add(mut self,x0:Int,y0:Int,x1:Int,y1:Int){
+self.lines.push(x0)
+self.lines.push(y0)
+self.lines.push(x1)
+self.lines.push(y1)
+if x0<self.min_x{
+self.min_x=x0
+}
+if x1<self.min_x{
+self.min_x=x1
+}
+if x0>self.max_x{
+self.max_x=x0
+}
+if x1>self.max_x{
+self.max_x=x1
+}
+if y0<self.min_y{
+self.min_y=y0
+}
+if y1<self.min_y{
+self.min_y=y1
+}
+if y0>self.max_y{
+self.max_y=y0
+}
+if y1>self.max_y{
+self.max_y=y1
+}
+}
+/// The number of lines.
+pub fn len(self)->Int{
+self.lines.len()/4
+}
+}
+// Points of a curve in device space go into the edges as lines from the last point.
+fn flat_quad(mut e:gfx.Edges,x0:Float,y0:Float,x1:Float,y1:Float,x2:Float,y2:Float,tol:Float){
+let ddx=x0-2.0*x1+x2
+let ddy=y0-2.0*y1+y2
+let d=math.sqrt(ddx*ddx+ddy*ddy)
+let n=gfx.segments(math.sqrt(d/(4.0*tol)))
+var px=gfx.fx(x0)
+var py=gfx.fx(y0)
+for i in 1..n{
+let t=i.to[Float]()/n.to[Float]()
+let u=1.0-t
+let qx=gfx.fx((u*u*x0+2.0*u*t*x1)+t*t*x2)
+let qy=gfx.fx((u*u*y0+2.0*u*t*y1)+t*t*y2)
+e.add(px,py,qx,qy)
+px=qx
+py=qy
+}
+e.add(px,py,gfx.fx(x2),gfx.fx(y2))
+}
+fn flat_cubic(mut e:gfx.Edges,x0:Float,y0:Float,x1:Float,y1:Float,x2:Float,y2:Float,x3:Float,y3:Float,tol:Float){
+let ax=x0-2.0*x1+x2
+let ay=y0-2.0*y1+y2
+let bx=x1-2.0*x2+x3
+let by=y1-2.0*y2+y3
+let da=ax*ax+ay*ay
+let db=bx*bx+by*by
+let m=math.sqrt(if da>db{da}else{db})
+let n=gfx.segments(math.sqrt(0.75*m/tol))
+var px=gfx.fx(x0)
+var py=gfx.fx(y0)
+for i in 1..n{
+let t=i.to[Float]()/n.to[Float]()
+let u=1.0-t
+let qx=gfx.fx(((u*u*u*x0+3.0*u*u*t*x1)+3.0*u*t*t*x2)+t*t*t*x3)
+let qy=gfx.fx(((u*u*u*y0+3.0*u*u*t*y1)+3.0*u*t*t*y2)+t*t*t*y3)
+e.add(px,py,qx,qy)
+px=qx
+py=qy
+}
+e.add(px,py,gfx.fx(x3),gfx.fx(y3))
+}
+// The number of straight pieces for a curve: `x` rounded up, at least 1 and at most 500 (NaN is 1).
+fn segments(x:Float)->Int{
+if not(x>1.0){
+return 1
+}
+if x>500.0{
+return 500
+}
+gfx.ceil_int(x)
+}
+/// The lines of `path` moved by `t`, curves cut into pieces that stay within `tol` pixels of the curve
+/// (`tol` > 0), every subpath closed.
+pub fn flatten(path:gfx.Path,t:gfx.Transform,tol:Float)->gfx.Edges{
+var e=gfx.Edges.new()
+var t2=tol
+if not(t2>0.0){
+t2=0.05
+}
+var sx=0.0
+var sy=0.0
+var cx=0.0
+var cy=0.0
+var open=false
+var pi=0
+for v in path.verbs{
+if v==gfx.MOVE{
+if open{
+e.add(gfx.fx(cx),gfx.fx(cy),gfx.fx(sx),gfx.fx(sy))
+}
+let(x,y)=t.apply(path.pts[pi],path.pts[pi+1])
+pi+=2
+sx=x
+sy=y
+cx=x
+cy=y
+open=true
+}else if v==gfx.LINE{
+let(x,y)=t.apply(path.pts[pi],path.pts[pi+1])
+pi+=2
+e.add(gfx.fx(cx),gfx.fx(cy),gfx.fx(x),gfx.fx(y))
+cx=x
+cy=y
+}else if v==gfx.QUAD{
+let(x1,y1)=t.apply(path.pts[pi],path.pts[pi+1])
+let(x2,y2)=t.apply(path.pts[pi+2],path.pts[pi+3])
+pi+=4
+gfx.flat_quad(mut e,cx,cy,x1,y1,x2,y2,t2)
+cx=x2
+cy=y2
+}else if v==gfx.CUBIC{
+let(x1,y1)=t.apply(path.pts[pi],path.pts[pi+1])
+let(x2,y2)=t.apply(path.pts[pi+2],path.pts[pi+3])
+let(x3,y3)=t.apply(path.pts[pi+4],path.pts[pi+5])
+pi+=6
+gfx.flat_cubic(mut e,cx,cy,x1,y1,x2,y2,x3,y3,t2)
+cx=x3
+cy=y3
+}else{
+e.add(gfx.fx(cx),gfx.fx(cy),gfx.fx(sx),gfx.fx(sy))
+cx=sx
+cy=sy
+open=false
+}
+}
+if open{
+e.add(gfx.fx(cx),gfx.fx(cy),gfx.fx(sx),gfx.fx(sy))
+}
+e
+}
+// Cells of coverage, row by row. A cell is a pixel an edge touches: `cover` is the signed height the edges
+// have inside it (in 1/256 pixel) and `area` twice the signed area to its left within the pixel, in 1/65536
+// pixel squared; rows are lists of cells in the order of x, as indexes into the parallel lists.
+struct Cells{
+x0:Int
+x1:Int
+y0:Int
+y1:Int
+heads:List[Int]
+cx:List[Int]
+area:List[Int]
+cover:List[Int]
+next:List[Int]
+hint_row:Int
+hint:Int
+}
+impl gfx.Cells{
+// Adds `area` and `cover` to the cell at column `ex` of row `ey` (columns outside the box are dropped).
+fn add(mut self,ex:Int,ey:Int,area:Int,cover:Int){
+if ex>=self.x1 or ey>=self.y1 or ey<self.y0{
+return
+}
+let row=ey-self.y0
+var i=self.heads[row]
+var prev=-1
+if self.hint_row==row and self.hint>=0 and self.cx[self.hint]<=ex{
+prev=self.hint
+i=self.next[self.hint]
+if self.cx[prev]==ex{
+self.area[prev]+=area
+self.cover[prev]+=cover
+return
+}
+}
+while i>=0 and self.cx[i]<ex{
+prev=i
+i=self.next[i]
+}
+if i>=0 and self.cx[i]==ex{
+self.area[i]+=area
+self.cover[i]+=cover
+self.hint_row=row
+self.hint=i
+return
+}
+let n=self.cx.len()
+self.cx.push(ex)
+self.area.push(area)
+self.cover.push(cover)
+self.next.push(i)
+if prev<0{
+self.heads[row]=n
+}else{
+self.next[prev]=n
+}
+self.hint_row=row
+self.hint=n
+}
+// The part of a line inside the row `ey`, from the point (`xs`, `ya`) to (`xe`, `yb`) with 0 <= ya < yb <= 256 the
+// heights within the row and the x coordinates absolute; `sign` is 1 for a line that runs down and -1 for one
+// that runs up. A piece crosses columns where its x passes a multiple of 256, at the height the piece itself
+// has there (`ya + floor((X - xs) * (yb - ya) / (xe - xs))`): so the cells of a piece never depend on the box.
+// What lies left of the box adds its cover (not its area) to the first column, what lies right of it is dropped.
+fn row(mut self,ey:Int,xs:Int,ya:Int,xe:Int,yb:Int,sign:Int){
+let bx0=self.x0
+let bx1=self.x1
+let ex_s=xs>>8
+let ex_e=xe>>8
+if ex_s>=bx1 and ex_e>=bx1{
+return
+}
+if ex_s<bx0 and ex_e<bx0{
+self.add(bx0,ey,0,sign*(yb-ya))
+return
+}
+if ex_s==ex_e{
+let dh=yb-ya
+self.add(ex_s,ey,sign*(xs-ex_s*256+xe-ex_s*256)*dh,sign*dh)
+return
+}
+let dxp=xe-xs
+let dyp=yb-ya
+let right=dxp>0
+var c=0
+var last=0
+if right{
+c=if ex_s>bx0{ex_s}else{bx0}
+last=if ex_e<bx1-1{ex_e}else{bx1-1}
+if ex_s<bx0{
+self.add(bx0,ey,0,sign*gfx.fdiv((bx0*256-xs)*dyp,dxp))
+}
+}else{
+c=if ex_s<bx1-1{ex_s}else{bx1-1}
+last=if ex_e>bx0{ex_e}else{bx0}
+if ex_e<bx0{
+self.add(bx0,ey,0,sign*(yb-(ya+gfx.fdiv((bx0*256-xs)*dyp,dxp))))
+}
+}
+loop{
+let in_x=if c==ex_s{xs}else if right{c*256}else{(c+1)*256}
+let out_x=if c==ex_e{xe}else if right{(c+1)*256}else{c*256}
+let in_y=if c==ex_s{ya}else{ya+gfx.fdiv((in_x-xs)*dyp,dxp)}
+let out_y=if c==ex_e{yb}else{ya+gfx.fdiv((out_x-xs)*dyp,dxp)}
+let delta=out_y-in_y
+self.add(c,ey,sign*(in_x+out_x-2*c*256)*delta,sign*delta)
+if c==last{
+break
+}
+if right{
+c+=1
+}else{
+c-=1
+}
+}
+}
+// A line from (`ax`, `ay`) to (`bx`, `by`), 24.8 fixed point, cut into the rows of the box.
+fn line(mut self,ax:Int,ay:Int,bx:Int,by:Int){
+if ay==by{
+return
+}
+var x0=ax
+var y0=ay
+var x1=bx
+var y1=by
+var sign=1
+if y0>y1{
+x0=bx
+y0=by
+x1=ax
+y1=ay
+sign=-1
+}
+let dx=x1-x0
+let dy=y1-y0
+let first=if(y0>>8)>self.y0{y0>>8}else{self.y0}
+let lastrow=if((y1-1)>>8)<self.y1-1{(y1-1)>>8}else{self.y1-1}
+if first>lastrow{
+return
+}
+var xs=x0
+if y0<first*256{
+xs=x0+gfx.fdiv((first*256-y0)*dx,dy)
+}
+var ey=first
+while ey<=lastrow{
+let top=ey*256
+let ys=if y0>top{y0}else{top}
+let ye=if y1<top+256{y1}else{top+256}
+var xe=x1
+if ye<y1{
+xe=x0+gfx.fdiv((ye-y0)*dx,dy)
+}
+self.row(ey,xs,ys-top,xe,ye-top,sign)
+xs=xe
+ey+=1
+}
+}
+}
+// A pixel's coverage, 0..=255, from the cover and the area of its cell (`v = cover * 512 - area`; 131072 is one
+// pixel of winding number 1): the absolute value for non-zero, the distance from the nearest even winding
+// number for even-odd.
+fn alpha(v:Int,even:Bool)->Int{
+if even{
+let m=(if v<0{-v}else{v})%262144
+let c=m>>9
+if c>256{512-c}else if c==256{255}else{c}
+}else{
+let c=(if v<0{-v}else{v})>>9
+if c>255{255}else{c}
+}
+}
+// Appends a span (`y`, `x`, `len`, `alpha`) to a list of them, joined to the last when it continues it.
+fn push_span(mut out:List[Int],y:Int,x:Int,len:Int,a:Int){
+if a==0 or len<=0{
+return
+}
+let n=out.len()
+if n>=4 and out[n-4]==y and out[n-3]+out[n-2]==x and out[n-1]==a{
+out[n-2]+=len
+return
+}
+out.push(y)
+out.push(x)
+out.push(len)
+out.push(a)
+}
+/// The coverage of a set of edges as spans of equal coverage, `y, x, len, alpha` for each (0 < alpha <= 255,
+/// rows from the top, within the box `x0..x1` by `y0..y1` of pixels): the strips of the picture.
+pub fn spans(e:gfx.Edges,rule:gfx.FillRule,x0:Int,y0:Int,x1:Int,y1:Int)->List[Int]{
+var out:List[Int]=[]
+if e.lines.is_empty(){
+return out
+}
+let bx0=if x0>(e.min_x>>8){x0}else{e.min_x>>8}
+let by0=if y0>(e.min_y>>8){y0}else{e.min_y>>8}
+let bx1=if x1<((e.max_x+255)>>8){x1}else{(e.max_x+255)>>8}
+let by1=if y1<((e.max_y+255)>>8){y1}else{(e.max_y+255)>>8}
+if bx1<=bx0 or by1<=by0{
+return out
+}
+var heads:List[Int]=[]
+for _r in by0..by1{
+heads.push(-1)
+}
+var c=gfx.Cells{x0:bx0,x1:bx1,y0:by0,y1:by1,heads:heads,cx:[],area:[],cover:[],next:[],hint_row:-1,hint:-1}
+var i=0
+while i<e.lines.len(){
+c.line(e.lines[i],e.lines[i+1],e.lines[i+2],e.lines[i+3])
+i+=4
+}
+let even=rule==gfx.FillRule.EvenOdd
+for row in 0..by1-by0{
+var k=c.heads[row]
+if k<0{
+continue
+}
+let y=by0+row
+var cover=0
+var x=bx0
+while k>=0{
+let ex=c.cx[k]
+if ex>x and cover!=0{
+gfx.push_span(mut out,y,x,ex-x,gfx.alpha(cover*512,even))
+}
+cover+=c.cover[k]
+gfx.push_span(mut out,y,ex,1,gfx.alpha(cover*512-c.area[k],even))
+x=ex+1
+k=c.next[k]
+}
+if cover!=0 and x<bx1{
+gfx.push_span(mut out,y,x,bx1-x,gfx.alpha(cover*512,even))
+}
+}
+out
+}
+// Blends `len` pixels of a row from `x` with the source pixel `s` (premultiplied) at coverage `cov`.
+fn blend_run(mut px:Buf[U32],at:Int,len:Int,s:Int,cov:Int){
+var sr=s&255
+var sg=(s>>8)&255
+var sb=(s>>16)&255
+var sa=(s>>24)&255
+if cov!=255{
+sr=gfx.div255(sr*cov)
+sg=gfx.div255(sg*cov)
+sb=gfx.div255(sb*cov)
+sa=gfx.div255(sa*cov)
+}
+if sa==0{
+return
+}
+if sa==255{
+let w=(sr|(sg<<8)|(sb<<16)|(255<<24)).to[U32]()
+for i in at..at+len{
+px[i]=w
+}
+return
+}
+let inv=255-sa
+for i in at..at+len{
+let d=px[i].to[Int]()
+let r=sr+gfx.div255((d&255)*inv)
+let g=sg+gfx.div255(((d>>8)&255)*inv)
+let b=sb+gfx.div255(((d>>16)&255)*inv)
+let a=sa+gfx.div255(((d>>24)&255)*inv)
+px[i]=(r|(g<<8)|(b<<16)|(a<<24)).to[U32]()
+}
+}
+/// Paints on an image: the current transform, a clip box of pixels, and the fill of paths with a colour.
+pub struct Canvas{
+pub width:Int
+pub height:Int
+px:Buf[U32]
+pub transform:gfx.Transform
+pub tolerance:Float
+clip_x0:Int
+clip_y0:Int
+clip_x1:Int
+clip_y1:Int
+saved:List[(gfx.Transform,Int,Int,Int,Int)]
+}
+impl gfx.Canvas{
+/// A canvas on a new transparent image of `width` by `height` pixels, no transform, a clip box of the whole image,
+/// curves flattened to 0.05 pixels.
+pub fn new(width:Int,height:Int)->gfx.Canvas{
+gfx.Canvas.on(gfx.Image.new(width,height))
+}
+/// A canvas that paints over `image` (the pixels are copied when the canvas first changes them, unless nothing else
+/// holds the image).
+pub fn on(image:gfx.Image)->gfx.Canvas{
+gfx.Canvas{width:image.width,height:image.height,px:image.px,transform:gfx.Transform.identity(),tolerance:0.05,clip_x0:0,clip_y0:0,clip_x1:image.width,clip_y1:image.height,saved:[]}
+}
+/// The picture painted so far (the pixels are shared with the canvas, and copied when it paints on).
+pub fn image(self)->gfx.Image{
+gfx.Image{width:self.width,height:self.height,px:self.px}
+}
+/// Every pixel of the clip box becomes `c` (not blended).
+pub fn clear(mut self,c:gfx.Color){
+let p=c.pixel().to[U32]()
+for y in self.clip_y0..self.clip_y1{
+for x in self.clip_x0..self.clip_x1{
+self.px[y*self.width+x]=p
+}
+}
+}
+/// Keeps the transform and the clip box for `restore`.
+pub fn save(mut self){
+self.saved.push((self.transform,self.clip_x0,self.clip_y0,self.clip_x1,self.clip_y1))
+}
+/// Goes back to the transform and the clip box of the last `save` (nothing when none is left).
+pub fn restore(mut self){
+match self.saved.pop(){
+some(s)=>{
+let(t,x0,y0,x1,y1)=s
+self.transform=t
+self.clip_x0=x0
+self.clip_y0=y0
+self.clip_x1=x1
+self.clip_y1=y1
+}
+none=>{}
+}
+}
+/// Applies `t` before the current transform (the drawing is moved by `t` first).
+pub fn apply(mut self,t:gfx.Transform){
+self.transform=t.then(self.transform)
+}
+/// Moves what is drawn from now on by `dx`, `dy` (in the current units).
+pub fn translate(mut self,dx:Float,dy:Float){
+self.apply(gfx.Transform.translate(dx,dy))
+}
+/// Scales what is drawn from now on.
+pub fn scale(mut self,sx:Float,sy:Float){
+self.apply(gfx.Transform.scale(sx,sy))
+}
+/// Rotates what is drawn from now on by `angle` radians.
+pub fn rotate(mut self,angle:Float){
+self.apply(gfx.Transform.rotate(angle))
+}
+/// Limits what is drawn to the pixels `x`, `y`, `w`, `h` of the image, inside the clip box so far.
+pub fn clip_pixels(mut self,x:Int,y:Int,w:Int,h:Int){
+self.clip_x1=math.min(self.clip_x1,math.max(self.clip_x0,x+w))
+self.clip_y1=math.min(self.clip_y1,math.max(self.clip_y0,y+h))
+self.clip_x0=math.min(self.clip_x1,math.max(self.clip_x0,x))
+self.clip_y0=math.min(self.clip_y1,math.max(self.clip_y0,y))
+}
+/// The clip box as `(x0, y0, x1, y1)` pixels (`x1`, `y1` excluded).
+pub fn clip_box(self)->(Int,Int,Int,Int){
+(self.clip_x0,self.clip_y0,self.clip_x1,self.clip_y1)
+}
+/// Fills the inside of `path` (transformed by the current transform) with `color`, non-zero winding.
+pub fn fill(mut self,path:gfx.Path,color:gfx.Color){
+self.fill_with(path,color,gfx.FillRule.NonZero)
+}
+/// Fills the inside of `path` with `color` by `rule`.
+pub fn fill_with(mut self,path:gfx.Path,color:gfx.Color,rule:gfx.FillRule){
+let e=gfx.flatten(path,self.transform,self.tolerance)
+let sp=gfx.spans(e,rule,self.clip_x0,self.clip_y0,self.clip_x1,self.clip_y1)
+var i=0
+while i<sp.len(){
+self.blend_span(sp[i],sp[i+1],sp[i+2],sp[i+3],color)
+i+=4
+}
+}
+/// Blends `color` over `len` pixels of row `y` from `x` at the coverage `alpha` (0..=255): one span of the strips of
+/// a shape, which the caller keeps inside the image.
+pub fn blend_span(mut self,y:Int,x:Int,len:Int,alpha:Int,color:gfx.Color){
+gfx.blend_run(mut self.px,y*self.width+x,len,color.pixel(),alpha)
+}
+/// Fills the rectangle `x`, `y`, `w`, `h` (of the current units) with `color`.
+pub fn fill_rect(mut self,x:Float,y:Float,w:Float,h:Float,color:gfx.Color){
+var p=gfx.Path.new()
+p.rect(x,y,w,h)
+self.fill(p,color)
+}
+}
+/// The coverage of `path` by `rule` on a surface of `width` by `height` pixels as one byte per pixel (0 to 255), rows
+/// from the top: the mask clips and shadows are made of.
+pub fn coverage(path:gfx.Path,t:gfx.Transform,tol:Float,rule:gfx.FillRule,width:Int,height:Int)->Buf[U8]{
+var m:Buf[U8]=Buf.new(width*height)
+let sp=gfx.spans(gfx.flatten(path,t,tol),rule,0,0,width,height)
+var i=0
+while i<sp.len(){
+let at=sp[i]*width+sp[i+1]
+let a=sp[i+3].to[U8]()
+for k in at..at+sp[i+2]{
+m[k]=a
+}
+i+=4
+}
+m
+}

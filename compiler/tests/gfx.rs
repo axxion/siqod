@@ -1,0 +1,155 @@
+//! `std.gfx` (5.6d), the CPU reference renderer: its pictures must be the same bytes everywhere. The package
+//! `tests/gfx` draws the golden scenes (`src/scenes.sq`) and prints `name WIDTHxHEIGHT CRC32` for each; with `check`
+//! it also decodes the golden PNG of each scene (embedded in the program, so `wasm` can do it too) and compares
+//! every pixel. `expected.txt` holds the lines the reference gives, so the interpreter, native code on this host,
+//! `wasm` (where a WASI runtime is installed) and AArch64 Linux (under qemu, on a Linux host) are each held to
+//! the same bytes without a comparison between them. The properties (`src/props.sq`) run on the interpreter.
+//! `siq run src/update.sq` in the package rewrites the goldens: an update is a decision to be reviewed as images.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// A copy of the package in a new directory (the build leaves nothing in the repository).
+fn package(tag: &str) -> PathBuf {
+    let dir = common::scratch(tag);
+    let from = common::root().join("compiler/tests/gfx");
+    copy(&from, &dir);
+    dir
+}
+
+fn copy(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let p = e.unwrap().path();
+        let target = to.join(p.file_name().unwrap());
+        if p.is_dir() {
+            copy(&p, &target);
+        } else {
+            std::fs::copy(&p, &target).unwrap();
+        }
+    }
+}
+
+fn expected() -> Vec<String> {
+    let text = std::fs::read_to_string(common::root().join("compiler/tests/gfx/expected.txt")).unwrap().replace("\r\n", "\n");
+    text.lines().map(String::from).collect()
+}
+
+/// The program's output must be the lines of `expected.txt` (those of `only`, when given) and, with `check`, a
+/// line `NAME golden ok` for each of them.
+fn assert_scenes(out: &str, only: &[&str], check: bool, what: &str) {
+    let want: Vec<String> = expected().into_iter().filter(|l| only.is_empty() || only.iter().any(|n| l.starts_with(&format!("{n} ")))).collect();
+    assert!(!want.is_empty(), "{what}: no scenes");
+    let (golden, scenes): (Vec<&str>, Vec<&str>) = out.lines().partition(|l| l.contains(" golden "));
+    assert_eq!(scenes, want.iter().map(String::as_str).collect::<Vec<_>>(), "{what}: the pictures differ from the reference");
+    if check {
+        let names: Vec<String> = want.iter().map(|l| format!("{} golden ok", l.split(' ').next().unwrap())).collect();
+        assert_eq!(golden, names.iter().map(String::as_str).collect::<Vec<_>>(), "{what}: a golden differs");
+    } else {
+        assert!(golden.is_empty(), "{what}");
+    }
+}
+
+#[test]
+fn the_scenes_are_the_same_on_the_interpreter() {
+    let dir = package("gfx-interp");
+    // Every scene by its checksum, and two of them (the interpreter is slow at decoding) against their PNGs.
+    let o = common::siq_in(&dir, &["run", "src/main.sq"]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""));
+    assert_scenes(&o.stdout, &[], false, "interpreter");
+    let o = common::siq_in(&dir, &["run", "src/main.sq", "--", "check", "rect_fractional", "overlap_alpha", "transparent"]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""));
+    assert_scenes(&o.stdout, &["rect_fractional", "overlap_alpha", "transparent"], true, "interpreter, goldens");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_properties_hold() {
+    let dir = package("gfx-props");
+    let o = common::siq_in(&dir, &["test", "src/props.sq"]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
+    assert!(o.stdout.contains(" passed, 0 failed"), "{}", o.stdout);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn the_scenes_are_the_same_natively() {
+    let dir = package("gfx-native");
+    let exe = dir.join(if cfg!(windows) { "scenes.exe" } else { "scenes" });
+    let o = common::siq_in(&dir, &["build", "src/main.sq", "-o", &exe.to_string_lossy(), "--check-leaks"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    let ran = common::run_exe(&exe, &["check"]);
+    assert_eq!((ran.status.code(), String::from_utf8_lossy(&ran.stderr).into_owned()), (Some(0), String::new()));
+    assert_scenes(&common::text(&ran.stdout), &[], true, "native");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The command that runs a `wasm` module (the module's path follows it), if there is one: `SIQOD_WASMTIME`,
+/// `wasmtime`, or node's `wasi`.
+fn runtime() -> Option<Vec<String>> {
+    if let Ok(cmd) = std::env::var("SIQOD_WASMTIME") {
+        return Some(cmd.split_whitespace().map(String::from).collect());
+    }
+    let works = |cmd: &str| Command::new(cmd).arg("--version").output().is_ok_and(|o| o.status.success());
+    if works("wasmtime") {
+        return Some(["wasmtime", "-W", "max-wasm-stack=67108864", "--env", "PATH"].map(String::from).to_vec());
+    }
+    if works("node") {
+        let script = common::root().join("compiler/tests/wasm_node.mjs");
+        return Some(vec!["node".into(), "--no-warnings".into(), script.to_string_lossy().into_owned()]);
+    }
+    None
+}
+
+#[test]
+fn the_scenes_are_the_same_on_wasm() {
+    let dir = package("gfx-wasm");
+    let module = dir.join("scenes.wasm");
+    let o = common::siq_in(&dir, &["build", "src/main.sq", "--target", "wasm", "-o", &module.to_string_lossy(), "--check-leaks"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    match runtime() {
+        None => eprintln!("skipped: no WASI runtime (wasmtime or node)"),
+        Some(cmd) => {
+            let ran = Command::new(&cmd[0]).args(&cmd[1..]).arg(&module).arg("check").output().unwrap();
+            assert_eq!((ran.status.code(), common::text(&ran.stderr)), (Some(0), String::new()));
+            assert_scenes(&common::text(&ran.stdout), &[], true, "wasm");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The AArch64 Linux image, run directly on an AArch64 Linux host or through qemu on a Linux host.
+#[test]
+fn the_scenes_are_the_same_on_linux_arm64() {
+    let dir = package("gfx-arm64");
+    let exe = dir.join("scenes-arm64");
+    let o = common::siq_in(&dir, &["build", "src/main.sq", "--target", "linux-arm64", "-o", &exe.to_string_lossy(), "--check-leaks"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    let runner: Option<Vec<String>> = if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        Some(vec![])
+    } else if cfg!(target_os = "linux") {
+        ["qemu-aarch64-static", "qemu-aarch64"].iter().find(|q| Command::new(q).arg("--version").output().is_ok_and(|o| o.status.success())).map(|q| vec![q.to_string()])
+    } else {
+        None
+    };
+    match runner {
+        None => eprintln!("skipped: no AArch64 Linux host and no qemu-aarch64"),
+        Some(r) => {
+            let mut c = match r.split_first() {
+                Some((q, rest)) => {
+                    let mut c = Command::new(q);
+                    c.args(rest).arg(&exe);
+                    c
+                }
+                None => Command::new(&exe),
+            };
+            let ran = c.arg("check").output().unwrap();
+            assert_eq!((ran.status.code(), common::text(&ran.stderr)), (Some(0), String::new()));
+            assert_scenes(&common::text(&ran.stdout), &[], true, "linux-arm64");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
