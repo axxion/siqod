@@ -421,7 +421,7 @@ fn on_threads(name: &str, src: &str, want: &str) {
 /// several kinds, timed waits, and tasks waiting for sockets.
 #[test]
 fn tasks_run_on_several_threads() {
-    on_threads("threads_tasks", include_str!("lib/threads_tasks.sq"), "3273513\n2,4,6\n0.25\n125500 1000\n14850 200\n60\n");
+    on_threads("threads_tasks", include_str!("lib/threads_tasks.sq"), "3273513\n2,4,6\n0.25\n125500 1000\n14850 200\n60\n1000 998001 332833500\n<a><bb><ccc>\n500 1 999\n499500 abbccc\n0 7\n");
     // A deadlock is still found, and a failing task still ends the program.
     let path = exe("threads_deadlock", "use std.task\npub fn main() !async {\n    let ch: task.Channel[Int] = task.channel()\n    task.scope(|s| {\n        let _h = s.spawn(|| task.sleep(5))\n    })\n    let _x = ch.recv()\n}\n");
     for threads in ["2", "8"] {

@@ -23,6 +23,7 @@ every command, program and executable; the Rust compiler is now frozen in `boots
 | `src/runtime.sq` | Done for Linux: the allocator, entry point and shared helpers, byte for byte as `runtime.rs`. |
 | `src/sys.sq` | Done for Linux: files, environment and clocks, byte for byte as `sys.rs`. Tasks need nothing of the system: their scheduler is `std.task` itself. |
 | `src/runtime.sq`, `src/sys.sq` (Windows parts) | Done: the Windows entry point, allocator on `VirtualAlloc` and `kernel32` system calls, plus `call_win64` in `codegen.sq`. |
+| `src/threads.sq` | Threads of native programs (5.1, written in Siqod only): `task.sys_thread` and `sys_thread_join` over `clone`, `pthread_create` and `CreateThread`, the number of threads, the scheduler's lock and the lock of `Shared`. |
 | `src/netsys.sq` | Done: `std.net` natively (Linux system calls, Windows ws2_32, macOS libSystem), byte for byte as `net.rs`; `host.sq` passes the operations of interpreted programs to it. |
 | `src/runtime.sq` (freestanding part) | Done: `--target freestanding`, an image without system calls (console buffer, static arena, the entry returns the status), byte for byte as `runtime::emit_freestanding`. |
 | `src/elf.sq`, `src/pe.sq`, `src/bytes.sq` | Done: the ELF (static and dynamic) and PE writers; the executable of a program is byte for byte the Rust compiler's. |

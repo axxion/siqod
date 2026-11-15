@@ -446,3 +446,31 @@ A call of `fib` lost the `sub` and `add` of x28 (two of 17 instructions), withou
 Half the calls of `fib` are leaves (`n < 2`): they are `cmp`, `b.ge`, `mov`, `ret` now instead of ten instructions with two pairs saved and loaded, so `fibcalls` runs 13% faster with 20% fewer instructions. No other workload has a leaf exit or a float across a call; their differences are within the noise (the times of `mapget_hash`, `scan` and `push` move by 2-10% between runs of the same binary). From the start of 2.7b2: `fibcalls` 1.27x -> 1.10x of Rust (5 641 M -> 3 985 M instructions).
 
 Tried and dropped: without the 16-byte alignment of loop headers on AArch64 (the `nop`s before a header run whenever the code falls into it), `mapget` and `mapget_hash` retire 2% fewer instructions but take 2-3% longer, `mapbuild` and `scan` too; the alignment stays.
+
+### 5.1: threads
+
+`bench/parallel/run.py`: each workload of `bench/parallel/` compiled once and run with `SIQ_THREADS` at each count, median of five runs, seconds and the speed-up against one thread. `coarse` maps 64 pieces of arithmetic of 3 M steps each (`par_map`); `primes` tests the numbers below 3 M by trial division (`par_filter`, uneven parts); `strings` builds and splits strings for 20 000 words the threads share (allocation and atomic counts); `fine` maps and reduces 4 M integers with a few instructions each (`par_map`, `par_reduce`), so the parts' slices, results and concatenation show. Windows, AMD Ryzen 9 5900X (12 cores, 24 threads), idle:
+
+| workload | 1 thread | 2 | 4 | 8 | 24 |
+|---|---|---|---|---|---|
+| coarse | 0.550 s | 0.286 s (1.92x) | 0.155 s (3.54x) | 0.085 s (6.48x) | 0.037 s (14.9x) |
+| primes | 0.518 s | 0.296 s (1.75x) | 0.170 s (3.04x) | 0.098 s (5.26x) | 0.072 s (7.22x) |
+| strings | 0.121 s | 0.092 s (1.32x) | 0.062 s (1.96x) | 0.047 s (2.57x) | 0.032 s (3.76x) |
+| fine | 0.223 s | 0.194 s (1.15x) | 0.172 s (1.30x) | 0.171 s (1.31x) | 0.177 s (1.26x) |
+
+The M1 (8 cores: 4 performance, 4 efficiency), the same programs built for `macos`, medians of five runs; the machine was shared with other work (load average 14 falling from 45), so the counts above 2 are uneven:
+
+| workload | 1 thread | 2 | 4 | 8 |
+|---|---|---|---|---|
+| coarse | 0.911 s | 0.458 s (1.99x) | 0.253 s (3.60x) | 0.162 s (5.61x) |
+| primes | 0.665 s | 0.266 s (2.50x) | 0.257 s (2.59x) | 0.154 s (4.33x) |
+| strings | 0.131 s | 0.082 s (1.61x) | 0.087 s (1.51x) | 0.071 s (1.86x) |
+| fine | 0.246 s | 0.173 s (1.42x) | 0.178 s (1.38x) | 0.149 s (1.65x) |
+
+On the M1 a task switch on one thread takes 109-140 ns per ping-pong switch against 70-152 ns before 5.1 (a ring hop 111 ns against 65-88 ns), 121-182 ns on 2 threads and 169-183 ns on 8.
+
+`coarse` scales with the cores until the parts (four per thread) get short; `primes` less, as its parts are uneven (the last numbers cost most) and the results are put together on one thread; `strings` pays atomic counts on the shared words and the allocation of every string (per-thread free lists, so no lock); `fine` is the cost of the parts themselves: building the list, the slices and the concatenation of the results run on one thread and take most of the time.
+
+Task switches (`bench/tasks/ring.sq`, the same machine): with one thread a ping-pong switch takes 85 ns against 77 ns before 5.1 (the scheduler's per-thread bookkeeping and the tests of whether threads run), a hop of the ring of 1 000 tasks 75 ns as before. On several threads every step takes the scheduler's lock twice, so fine-grained switching gets slower: 135-140 ns per ping-pong switch on 2 threads and 175-450 ns on 24, a ring hop 90-330 ns on 2 and 400-880 ns on 24. Programs made of many small steps run faster with `SIQ_THREADS=1`; work stealing with per-thread queues (5.1c1) is what would take the lock off their path.
+
+Single-thread code is unchanged in speed (5.1a): the scaled workloads of `bench/perf/scaled` within 0.98-1.03 of before, interleaved medians of seven runs, and the compiler building itself in 8.73 s against 8.86 s (medians of five).
