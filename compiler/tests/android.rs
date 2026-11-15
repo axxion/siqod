@@ -363,7 +363,7 @@ fn apks_are_signed_zip_archives() {
 #[test]
 fn android_options_are_checked() {
     for (args, want) in [
-        (vec!["--target", "linux", "--exe"], "error: `--exe`, `--lib` and `--apk` are for the Android targets"),
+        (vec!["--target", "linux", "--exe"], "error: `--exe`, `--lib` and `--apk` are for the Android and iOS targets"),
         (vec!["--target", "android", "--lib"], "error: `--target android` builds an APK for both architectures; `--exe` and `--lib` need `android-arm64` or `android-x64`"),
     ] {
         let dir = common::program("hello.sq", HELLO);

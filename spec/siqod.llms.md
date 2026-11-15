@@ -1,6 +1,6 @@
 # Siqod reference for code generation
 
-Everything needed to write correct Siqod; every `siqod` block compiles. A compiler error's fix is usually exact: apply it.
+Everything needed to write correct Siqod; each `siqod` block compiles. A compiler error's fix is usually exact: apply it.
 
 ## Program
 
@@ -15,7 +15,7 @@ i+=1
 
 Top-level statements are the body of `main` (the file then cannot define `fn main`); items may come before or after them.
 
-- A file is a module. `main` is the entry point; it needs no `pub` and no effect list. `siq run file.sq -- args`, `siq build file.sq` (`--target wasm`: WASI, no net/fs/C; `android-arm64`: an `.apk`, output in logcat).
+- A file is a module. `main` is the entry point; it needs no `pub` and no effect list. `siq run file.sq -- args`, `siq build file.sq` (`--target wasm`: WASI, no net/fs/C; `android-arm64`: `.apk`, logcat; `ios-sim`: `.app`).
 - Always in scope: `print(value)` (any `Show` value), `args()`, `arg(i)` (`""` when absent), `min(a,b)`, `max(a,b)`, `abs(n)`, `gcd(a,b)`, `pow(n,e)`; `io.` and `env.` members need no `use`. A local may take these names. `s.int()` is `s.parse_int().unwrap_or(0)`.
 - `use std.<module>` imports a library module; members are reached as `module.name`. In a package, `use pkg.net.http` imports `src/net/http.sq`; only its `pub` items are visible.
 - No semicolons: a newline ends a statement. Braces delimit blocks. Write code in the compact layout shown in every block (`siq fmt` makes it): no indentation, no blank lines, a space only where two tokens would otherwise merge (`a+b==c`, `f(x,y)`, `if x{`, `}else{`, but `let x`).

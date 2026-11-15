@@ -73,6 +73,7 @@ bin/siq build examples/hello.sq                  # native executable for this ho
 bin/siq build examples/hello.sq --target linux   # 663-byte static ELF
 bin/siq build examples/hello.sq --target macos   # signed Mach-O for Apple Silicon
 bin/siq build examples/hello.sq --target android # signed .apk (arm64, x86-64), output in logcat
+bin/siq build examples/hello.sq --target ios-sim # signed .app bundle for the iOS simulator
 bin/siq run examples/hello.sq
 bin/siq test examples/shapes.sq
 bin/siq check --json examples/errors.sq

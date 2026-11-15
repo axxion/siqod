@@ -4,7 +4,8 @@
 // `adrp` page offsets computed by the assembler hold; `__DATA` with one import slot per libSystem (or
 // foreign) function, bound by dyld at load through chained fixups, followed by the zero-filled runtime
 // state; and `__LINKEDIT` with the fixups and an ad-hoc code signature (a SHA-256 CodeDirectory over
-// every 4 KiB of the file before it, as `ld` writes it).
+// every 4 KiB of the file before it, as `ld` writes it). iOS executables (devices and the simulator) are the same images
+// with the platform of iOS (`Platform`); an app's also binds its bundle (`Seal`).
 use pkg.x64
 use pkg.a64
 use pkg.bytes
@@ -76,12 +77,35 @@ for k in 0..8{
 o.push((v>>(56-8*k))&255)
 }
 }
+/// The platform an image is built for, as `LC_BUILD_VERSION` names it: the platform number, the minimum version of
+/// the system and the SDK's (each `X.Y.Z` as `X << 16 | Y << 8 | Z`).
+pub struct Platform{
+pub id:Int
+pub minos:Int
+pub sdk:Int
+}
+/// macOS 11.0, the first on Apple Silicon.
+pub fn macos()->Platform{
+Platform{id:1,minos:720896,sdk:720896}
+}
+/// iOS 14.0 on a device (`PLATFORM_IOS`) or in the simulator (`PLATFORM_IOSSIMULATOR`), against the SDK of iOS 18.
+pub fn ios(sim:Bool)->Platform{
+Platform{id:if sim{7}else{2},minos:917504,sdk:1179648}
+}
+/// What the code signature of an app's executable binds of its bundle: the identifier (the bundle's) and the
+/// SHA-256 hashes of `Info.plist` and of `_CodeSignature/CodeResources` (special slots 1 and 3; slot 2 is an empty
+/// requirement set, which the signature carries).
+pub struct Seal{
+pub ident:Str
+pub info:List[Int]
+pub resources:List[Int]
+}
 /// Link code into a Mach-O executable. `imports` are (library, function) per import symbol;
 /// relocations refer to them or to the data section.
 // With `debug`, the image also has the functions of `dbg` as local symbols and the DWARF sections
 // (`dwarf.sections`, with the AArch64 frames over x28) in a `__DWARF` segment before `__LINKEDIT`,
 // which is not loaded.
-pub fn link(code:List[Int],entry:Int,relocs:List[x64.Reloc],data_size:Int,imports:List[(Str,Str)],debug:Bool,dbg:dwarf.Debug)->Res[List[Int],Str]{
+pub fn link(code:List[Int],entry:Int,relocs:List[x64.Reloc],data_size:Int,imports:List[(Str,Str)],debug:Bool,dbg:dwarf.Debug,plat:Platform,seal:Opt[Seal],cstrings:Int)->Res[List[Int],Str]{
 var dylibs:List[Str]=[]
 for im in imports{
 let d=dylib(im.0)
@@ -90,10 +114,15 @@ dylibs.push(d)
 }
 }
 let dwarf_names=[".debug_abbrev",".debug_info",".debug_line",".debug_str",".debug_frame"]
-let ncmds=11+dylibs.len()+(if debug{1}else{0})
-var sizeofcmds=72+152+232+72+16+24+80+32+24+24+16
+let ncmds=12+dylibs.len()+(if debug{1}else{0})
+var sizeofcmds=72+152+232+72+16+24+80+32+24+24+24+16
 if debug{
 sizeofcmds+=72+80*dwarf_names.len()
+}
+// With `cstrings` (not -1), the code from that offset on is a section of C strings (`__TEXT,__cstring`).
+let text_end=if cstrings>=0{cstrings}else{code.len()}
+if cstrings>=0{
+sizeofcmds+=80
 }
 for d in dylibs{
 sizeofcmds+=cmd_size(d)
@@ -244,8 +273,17 @@ let symbols_off=fixups_off+fixups.len()
 let strings_off=symbols_off+nlist.len()
 let sig_off=bytes.next_multiple(strings_off+strings.len(),16)
 let slots=(sig_off+4095)/4096
-let cd_size=88+IDENT.byte_len()+1+32*slots
-let sig_size=bytes.next_multiple(20+cd_size,16)
+// An app's signature binds its bundle: three special slots and an empty requirement set after the CodeDirectory.
+let sealed=seal.is_some()
+let ident=match seal{
+some(s)=>s.ident
+none=>IDENT
+}
+let specials=if sealed{3}else{0}
+let cd_at=if sealed{28}else{20}
+let cd_size=88+ident.byte_len()+1+32*(specials+slots)
+let requirements=[250,222,12,1,0,0,0,12,0,0,0,0]
+let sig_size=bytes.next_multiple(cd_at+cd_size+(if sealed{12}else{0}),16)
 let link_size=sig_off+sig_size-link_off
 var o:List[Int]=[]
 bytes.put32(mut o,4277009103)
@@ -260,8 +298,12 @@ bytes.put32(mut o,sizeofcmds)
 bytes.put32(mut o,2097285)
 bytes.put32(mut o,0)
 segment(mut o,"__PAGEZERO",0,BASE,0,0,0,0)
-segment(mut o,"__TEXT",BASE,text_size,0,text_size,5,1)
-section(mut o,"__text","__TEXT",BASE+code_off,code.len(),code_off,4,2147484672)
+segment(mut o,"__TEXT",BASE,text_size,0,text_size,5,if cstrings>=0{2}else{1})
+section(mut o,"__text","__TEXT",BASE+code_off,text_end,code_off,4,2147484672)
+if cstrings>=0{
+// S_CSTRING_LITERALS
+section(mut o,"__cstring","__TEXT",BASE+code_off+text_end,code.len()-text_end,code_off+text_end,0,2)
+}
 segment(mut o,"__DATA",data_vm,data_vmsize,text_size,data_filesize,3,2)
 section(mut o,"__got","__DATA",data_vm,got_size,text_size,3,0)
 section(mut o,"__bss","__DATA",data_vm+data_off,room,0,6,1)
@@ -302,13 +344,26 @@ bytes.put32(mut o,32)
 bytes.put32(mut o,12)
 bytes.put_str(mut o,"/usr/lib/dyld")
 bytes.resize(mut o,o.len()+7)
-// LC_BUILD_VERSION: macOS 11.0
+// LC_BUILD_VERSION
 bytes.put32(mut o,50)
 bytes.put32(mut o,24)
-bytes.put32(mut o,1)
-bytes.put32(mut o,720896)
-bytes.put32(mut o,720896)
+bytes.put32(mut o,plat.id)
+bytes.put32(mut o,plat.minos)
+bytes.put32(mut o,plat.sdk)
 bytes.put32(mut o,0)
+// LC_UUID: the image's name in crash reports and in the unified log, which shows what a process logged only when
+// its image has one; from the code and the platform (version 4 by its bits, though not random: the same program
+// gives the same image).
+var named=image
+named.push(plat.id)
+var uuid=sha256.hash(named)
+uuid.set(6,(uuid[6]&15)|64)
+uuid.set(8,(uuid[8]&63)|128)
+bytes.put32(mut o,27)
+bytes.put32(mut o,24)
+for k in 0..16{
+o.push(uuid[k])
+}
 // LC_MAIN
 bytes.put32(mut o,2147483688)
 bytes.put32(mut o,24)
@@ -345,20 +400,25 @@ bytes.resize(mut o,sig_off)
 // The signature (big-endian): a SuperBlob holding one CodeDirectory.
 var s:List[Int]=[]
 be32(mut s,4208856256)
-be32(mut s,20+cd_size)
-be32(mut s,1)
+be32(mut s,cd_at+cd_size+(if sealed{12}else{0}))
+be32(mut s,if sealed{2}else{1})
 // CSSLOT_CODEDIRECTORY
 be32(mut s,0)
-be32(mut s,20)
+be32(mut s,cd_at)
+if sealed{
+// CSSLOT_REQUIREMENTS
+be32(mut s,2)
+be32(mut s,cd_at+cd_size)
+}
 be32(mut s,4208856066)
 be32(mut s,cd_size)
 be32(mut s,132096)
-// adhoc | linker-signed
-be32(mut s,131074)
+// adhoc | linker-signed; an app's is not the linker's, since it seals the bundle
+be32(mut s,if sealed{2}else{131074})
 // hash and identifier offsets, special slots, code slots, code limit
-be32(mut s,88+IDENT.byte_len()+1)
+be32(mut s,88+ident.byte_len()+1+32*specials)
 be32(mut s,88)
-be32(mut s,0)
+be32(mut s,specials)
 be32(mut s,slots)
 be32(mut s,sig_off)
 // SHA-256, 4 KiB pages
@@ -370,13 +430,25 @@ bytes.resize(mut s,s.len()+20)
 be64(mut s,0)
 be64(mut s,text_size)
 be64(mut s,1)
-bytes.put_str(mut s,IDENT)
+bytes.put_str(mut s,ident)
 s.push(0)
+match seal{
+// Slots 3, 2 and 1, below the code slots.
+some(x)=>{
+bytes.put_all(mut s,x.resources)
+bytes.put_all(mut s,sha256.hash(requirements))
+bytes.put_all(mut s,x.info)
+}
+none=>{}
+}
 var at=0
 while at<sig_off{
 let stop=if at+4096<sig_off{at+4096}else{sig_off}
 bytes.put_all(mut s,sha256.hash(o[at..stop]))
 at=stop
+}
+if sealed{
+bytes.put_all(mut s,requirements)
 }
 bytes.resize(mut s,sig_size)
 bytes.put_all(mut o,s)

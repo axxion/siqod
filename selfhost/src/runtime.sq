@@ -2163,7 +2163,7 @@ a.lea(R9,x64.mem_data(arena))
 a.alu_rr(x64.ALU_ADD,B64,RAX,R9)
 }
 pub fn macos_imports()->List[Str]{
-["read","write","open","close","fstat","mmap","munmap","access","mkdir","rmdir","unlink","nanosleep","clock_gettime","_exit","dup","fdopendir","readdir","closedir","__error","sigaltstack","sigaction"]
+["read","write","open","close","fstat","mmap","munmap","access","mkdir","rmdir","unlink","nanosleep","clock_gettime","_exit","dup","fdopendir","readdir","closedir","__error","sigaltstack","sigaction","syslog"]
 }
 pub fn mac(name:Str)->x64.Mem{
 let names=macos_imports()
@@ -2182,8 +2182,9 @@ const ALT_STACK=65536
 // macOS has no stable system call interface: programs call libSystem. The runtime is the Linux one,
 // whose `syscall` instruction becomes a call of a shim that performs the Linux system call through
 // libSystem, translating flags, structures and errors (`-errno` results). The entry point and the
-// crash handler are called by C code.
-pub fn emit_macos(mut a:x64.Asm,main:Int,rt:Runtime,mut strings:Strings,opts:RuntimeOptions)->Int{
+// crash handler are called by C code. With `app` (not -1), the data offset of the `IOS_DATA` bytes, it is the
+// runtime of an iOS app (`emit_ios_log`), whose two format strings are at the labels `formats` (`emit_ios_formats`).
+pub fn emit_macos(mut a:x64.Asm,main:Int,rt:Runtime,mut strings:Strings,opts:RuntimeOptions,app:Int,formats:List[Int])->Int{
 let newline=str_label(mut a,mut strings,"\n")
 let prefix=str_label(mut a,mut strings,"error: ")
 let leaked=str_label(mut a,mut strings,"memory leaked: objects are still alive at exit")
@@ -2237,9 +2238,15 @@ a.call(rt.trap_code)
 a.bind(okl)
 }
 a.mov_ri(RDI,0)
+let log=if app>=0{a.new_label()}else{-1}
+let quit=if app>=0{a.new_label()}else{-1}
+if app>=0{
+a.jmp(quit)
+}else{
 a.mov_ri(RAX,SYS_EXIT_GROUP)
 a.syscall()
 a.int3()
+}
 a.bind(no_stack)
 a.lea(RDI,x64.Mem.MLabel(oom))
 a.call(rt.trap)
@@ -2264,7 +2271,10 @@ a.bind(other)
 a.lea(RDI,x64.Mem.MLabel(fault))
 a.jmp(crash)
 emit_shim(mut a,opts.threads)
-emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,-1,-1,opts.threads)
+if app>=0{
+emit_ios_log(mut a,log,quit,app,formats[0],formats[1])
+}
+emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,log,quit,opts.threads)
 entry
 }
 // macOS: `r` bytes fewer taken from the system (atomically when threads run). Clobbers `t`.
@@ -2278,6 +2288,132 @@ a.load(B64,t,x64.mem_data(D_HEAP_BYTES))
 a.alu_rr(x64.ALU_SUB,B64,t,r)
 a.store(B64,x64.mem_data(D_HEAP_BYTES),t)
 }
+}
+/// Bytes of an iOS app's own data after the runtime's: a line buffer (its length, then the bytes) for standard
+/// output and one for standard error.
+pub const IOS_DATA=2*ANDROID_BUF
+// syslog priorities: LOG_NOTICE for standard output, LOG_ERR for standard error.
+const LOG_NOTICE=5
+const LOG_ERR=3
+// `syslog(priority, "%s", text)` for the line buffer at rbx with the priority in r12: the text NUL-terminated,
+// passed on the stack as the variadic argument (rsp is 16-byte aligned with 16 bytes of room), the buffer emptied.
+fn ios_syslog_line(mut a:x64.Asm,fmt:Int){
+a.load(B64,RCX,x64.mem_base(RBX,0))
+a.store_imm(B8,x64.mem_indexed(RBX,RCX,1,8),0)
+a.lea(RAX,x64.mem_base(RBX,8))
+a.store(B64,x64.mem_base(RSP,0),RAX)
+a.mov_rr(B64,RDI,R12)
+a.lea(RSI,x64.Mem.MLabel(fmt))
+a.call_m(mac("syslog"))
+a.store_imm(B64,x64.mem_base(RBX,0),0)
+}
+/// The output of an iOS app (`ios-arm64`, `ios-sim` bundles): the macOS runtime, whose `log(rdi: string object,
+/// rsi: 1 or 2)` writes the bytes to the descriptor (what `simctl launch --console` shows) and also to the unified
+/// log, a line per entry, through `syslog` (`LOG_NOTICE` for standard output, `LOG_ERR` for standard error;
+/// `log show --predicate 'process == "NAME"'`), keeping rbx, rbp and r12-r15. `quit(rdi: status)` is where `main`'s
+/// end and a trap arrive: it logs what is left in the line buffers and `siq-status: exit STATUS` (0, 101 after a
+/// trap, 102 for `--check-leaks`), so that whoever started the app knows that the program is over, and exits.
+/// `area` is the data offset of the `IOS_DATA` bytes; `fmt` and `status_fmt` are the labels of the format strings.
+fn emit_ios_log(mut a:x64.Asm,log:Int,quit:Int,area:Int,fmt:Int,status_fmt:Int){
+let saved=[RBX,RBP,R12,R13,R14,R15]
+a.align(16,0xCC)
+a.bind(log)
+let wtop=a.new_label()
+let wdone=a.new_label()
+let top=a.new_label()
+let flush=a.new_label()
+let done=a.new_label()
+let stdout=a.new_label()
+for r in saved{
+a.push(r)
+}
+a.mov_rr(B64,RBP,RSP)
+a.alu_ri(x64.ALU_AND,B64,RSP,-16)
+a.alu_ri(x64.ALU_SUB,B64,RSP,16)
+a.mov_rr(B64,R15,RSI)
+a.store(B64,x64.mem_base(RSP,8),RDI)
+// The bytes to the descriptor, as `write` takes them.
+a.lea(R13,x64.mem_base(RDI,16))
+a.load(B64,R14,x64.mem_base(RDI,8))
+a.bind(wtop)
+a.test_rr(B64,R14,R14)
+a.jcc(x64.CC_LE,wdone)
+a.mov_ri(RAX,SYS_WRITE)
+a.mov_rr(B64,RDI,R15)
+a.mov_rr(B64,RSI,R13)
+a.mov_rr(B64,RDX,R14)
+a.syscall()
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_LE,wdone)
+a.alu_rr(x64.ALU_ADD,B64,R13,RAX)
+a.alu_rr(x64.ALU_SUB,B64,R14,RAX)
+a.jmp(wtop)
+a.bind(wdone)
+// Then to the line buffer of the stream; a newline, or a full buffer, logs the line.
+a.load(B64,RDI,x64.mem_base(RSP,8))
+a.lea(RBX,x64.mem_data(area))
+a.mov_ri(R12,LOG_NOTICE)
+a.alu_ri(x64.ALU_CMP,B64,R15,2)
+a.jcc(x64.CC_NE,stdout)
+a.lea(RBX,x64.mem_data(area+ANDROID_BUF))
+a.mov_ri(R12,LOG_ERR)
+a.bind(stdout)
+a.lea(R13,x64.mem_base(RDI,16))
+a.load(B64,R14,x64.mem_base(RDI,8))
+a.bind(top)
+a.test_rr(B64,R14,R14)
+a.jcc(x64.CC_LE,done)
+a.load(B8,RAX,x64.mem_base(R13,0))
+a.alu_ri(x64.ALU_ADD,B64,R13,1)
+a.alu_ri(x64.ALU_SUB,B64,R14,1)
+a.alu_ri(x64.ALU_CMP,B64,RAX,10)
+a.jcc(x64.CC_E,flush)
+a.load(B64,RCX,x64.mem_base(RBX,0))
+a.store(B8,x64.mem_indexed(RBX,RCX,1,8),RAX)
+a.alu_ri(x64.ALU_ADD,B64,RCX,1)
+a.store(B64,x64.mem_base(RBX,0),RCX)
+a.alu_ri(x64.ALU_CMP,B64,RCX,ANDROID_LINE)
+a.jcc(x64.CC_B,top)
+a.bind(flush)
+ios_syslog_line(mut a,fmt)
+a.jmp(top)
+a.bind(done)
+a.mov_rr(B64,RSP,RBP)
+for r in saved.reversed(){
+a.pop(r)
+}
+a.ret()
+// quit(rdi: status)
+a.align(16,0xCC)
+a.bind(quit)
+a.alu_ri(x64.ALU_AND,B64,RSP,-16)
+a.alu_ri(x64.ALU_SUB,B64,RSP,16)
+a.mov_rr(B64,R15,RDI)
+for k in 0..2{
+let empty=a.new_label()
+a.lea(RBX,x64.mem_data(area+k*ANDROID_BUF))
+a.mov_ri(R12,if k==0{LOG_NOTICE}else{LOG_ERR})
+a.load(B64,RCX,x64.mem_base(RBX,0))
+a.test_rr(B64,RCX,RCX)
+a.jcc(x64.CC_E,empty)
+ios_syslog_line(mut a,fmt)
+a.bind(empty)
+}
+a.store(B64,x64.mem_base(RSP,0),R15)
+a.mov_ri(RDI,LOG_NOTICE)
+a.lea(RSI,x64.Mem.MLabel(status_fmt))
+a.call_m(mac("syslog"))
+a.mov_rr(B64,RDI,R15)
+a.mov_ri(RAX,SYS_EXIT_GROUP)
+a.syscall()
+a.int3()
+}
+/// The format strings of an iOS app's `syslog` calls, at the labels `formats`. They end the code, in a section of
+/// their own (`__TEXT,__cstring`): the unified log keeps the offset of a format in its image and reads the text from
+/// the image's string sections when the entry is shown.
+pub fn emit_ios_formats(mut a:x64.Asm,formats:List[Int]){
+c_string(mut a,formats[0],"%s")
+c_string(mut a,formats[1],"siq-status: exit %ld")
 }
 // Linux flags of `open` and their macOS values.
 fn open_flags()->List[(Int,Int)]{
