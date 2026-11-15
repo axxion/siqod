@@ -210,14 +210,14 @@ ok(lines[0])
 
 ## Effects
 
-A function lists what it may do after its return type: `fn f() -> Int !io !panic`.
+A function lists its effects after its return type: `fn f() -> Int !io !panic`.
 
 | Effect | Needed for |
 |---|---|
 | `!io` | all of `!fs !net !env !proc !time !rand`; `io.print` |
 | `!fs` | `std.fs` |
 | `!env` | `std.env` |
-| `!time` | `std.time` clocks and `sleep` |
+| `!time` | `std.time` |
 | `!async` | waiting for tasks (`std.task`) |
 | `!panic` | `unwrap`, `expect`, `panic(...)`, `assert` |
 | `!unsafe` | `unsafe { }` blocks, raw pointers |
@@ -225,8 +225,9 @@ A function lists what it may do after its return type: `fn f() -> Int !io !panic
 | `!ui` | `std.ui` |
 
 - `with v{...}` runs the block, then `v.exit()` (trait `Scope`) on any way out.
+- Tests replace effects: `with fs=fs.memory(){...}`, `net.fake(routes)`, `time.fixed(ms)`.
 - A function with no effects is pure. Public functions declare their effects; private ones may omit them and have them inferred.
-- Effect variables (lowercase generics) let one function serve pure and effectful callers: `fn apply[e](f: || -> Int !e) -> Int !e`.
+- Effect variables (lowercase generics) serve pure and effectful callers: `fn apply[e](f: || -> Int !e) -> Int !e`.
 
 ## Contracts and tests
 
@@ -297,9 +298,9 @@ Use these, not loops: `xs.sum()`, `xs.prod()`, `xs.max_by(_.len())`, `xs.sort_by
 | `std.fs` | `read_text`, `write_text`, `append_text`, `read_bytes`, `write_bytes`, `remove`, `create_dir`, `list_dir` (all `Res[_, fs.Err]`), `exists(path) -> Bool`; `fs.Err` is `NotFound(path)`, `Denied(path)`, `Exists(path)`, `Other(path, message)` |
 | `std.time` | `now() -> time.Instant`, `elapsed(start) -> time.Duration`, `unix_millis()`, `sleep(d)` (all `!time`); `time.Duration.from_secs(n)` / `from_millis`, `d.secs()` / `millis()`, `plus`, `minus`; `later.since(earlier)` |
 | `std.json` | `parse(text) -> Res[json.Value, json.Err]`, `print(v) -> Str`; `encode(x) -> Str`, `decode[T](text) -> Res[T, json.Err]` for types with `@derive(Json)`, numbers, `Bool`, `Str`, lists, `Opt`; `json.Value` is `Null`, `Boolean(b)`, `Number(x)`, `Text(s)`, `Items(xs)`, `Fields(members)` with `get(key)`, `at(i)`, `as_int()`, `as_float()`, `as_text()`, `as_bool()` |
-| `std.task` | `task.scope(\|s\| ...)` waits for its tasks; `s.spawn(\|\| ...) -> task.Handle[T]`, `h.join() -> T`; `task.channel() -> task.Channel[T]` with `send(x)`, `recv() -> Opt[T]` (`none` once closed and empty), `close()`; `task.yield_now()`; `task.sleep(ms)`; `task.select(channels) -> Opt[(Int, T)]` (first ready; `none` when all closed); `task.par_map(xs, f)` (in order). Waiting needs `!async` |
+| `std.task` | `task.scope(\|s\| ...)` waits for its tasks; `s.spawn(\|\| ...) -> task.Handle[T]`, `h.join() -> T`; `task.channel() -> task.Channel[T]` with `send(x)`, `recv() -> Opt[T]` (`none` once closed), `close()`; `task.yield_now()`; `task.sleep(ms)`; `task.select(channels) -> Opt[(Int, T)]` (first ready); `task.par_map(xs, f)` (in order). Waiting needs `!async` |
 | `std.math` | `PI`, `E`, `clamp`, `abs_float`, `sqrt` |
-| `std.net` | `connect(host, port)`, `listen(host, port)` -> `Res[_, net.Err]`; `c.read()` (`""` at end), `read_all()`, `write(s)`, `read_bytes()`, `write_bytes(b)`, `close()`; `l.accept()`, `l.port()`; limits: `connect_within(host, port, ms)`, `c.with_timeout(ms)` (also `l.`) |
+| `std.net` | `connect(host, port)`, `listen(host, port)` -> `Res[_, net.Err]`; `c.read()` (`""` at end), `read_all()`, `write(s)`, `read_bytes()`, `write_bytes(b)`, `close()`; `l.accept()`, `l.port()`; limits: `connect_within(host, port, ms)`, `c.with_timeout(ms)` |
 | `std.http` | `get(url)`, `post(url, text)`, `send(method, url, headers, bytes)` -> `Res[http.Response, _]` (`status`, `text()`, `body` bytes, `header(k)`); `var c=http.client()` keeps connections: `c.get(url)`; `http.listen(host, port)?.serve(\|req\| http.reply(200, text))`; `req.method`, `path`, `query`, `text()` |
 
 Also `std.url`, `base64`, `hash`, `csv`, `regex` (`compile`, `find`, `replace`), `date` (`parse`, `iso()`), `cli` (`parse(spec, args())`), `log`, `compress` (`gzip`, `gunzip`, `zlib`, `unzlib`, `deflate`, `inflate` on `Bytes`), `png` (`decode`, `encode`), `template` (`render(text, data)`, `html`: `[[x.y]]`, `[[for x in xs]]`, `[[if x]]`, `[[else]]`, `[[end]]`), `crypto` (`sha256`, `hmac`, `aead`, `x25519`, `ecdsa_verify`), `tls` (`connect(host, port)`: a `tls.Conn` used like `net.Conn`; `accept(c, identity)`); `siq api std.x` lists it.

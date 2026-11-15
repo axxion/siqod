@@ -9,38 +9,116 @@ Other(Str,Str)
 }
 /// The whole file as UTF-8 text.
 pub fn read_text(path:Str)->Res[Str,fs.Err]!fs{
+if fs.sys_fake()!=0{
+let data=fs.read_bytes(path)?
+return match data.text(){
+some(t)=>ok(t)
+none=>err(fs.Err.Other(path,"the file is not UTF-8 text"))
+}
+}
 let(status,text)=fs.sys_read(path)
 if status==0{ok(text)}else{err(fs.failure(status,path))}
 }
 /// The whole file as bytes.
 pub fn read_bytes(path:Str)->Res[Bytes,fs.Err]!fs{
+if fs.sys_fake()!=0{
+let m=fs.taken()
+let found=m.files.get(fs.plain(path))
+fs.put(m)
+return match found{
+some(data)=>ok(data)
+none=>err(fs.Err.NotFound(path))
+}
+}
 let(status,text)=fs.sys_read(path)
 if status==0{ok(text.to_bytes())}else{err(fs.failure(status,path))}
 }
 /// Creates or replaces the file with these bytes.
 pub fn write_bytes(path:Str,data:Bytes)->Res[(),fs.Err]!fs{
+if fs.sys_fake()!=0{
+var m=fs.taken()
+m.files[fs.plain(path)]=data
+fs.put(m)
+return ok(())
+}
 fs.done(fs.sys_write_bytes(path,data,false),path)
 }
 /// Creates or replaces the file.
 pub fn write_text(path:Str,text:Str)->Res[(),fs.Err]!fs{
+if fs.sys_fake()!=0{
+return fs.write_bytes(path,text.to_bytes())
+}
 fs.done(fs.sys_write(path,text,false),path)
 }
 /// Appends to the file, creating it if needed.
 pub fn append_text(path:Str,text:Str)->Res[(),fs.Err]!fs{
+if fs.sys_fake()!=0{
+var m=fs.taken()
+let name=fs.plain(path)
+let before=m.files.get_or(name,Bytes.of([]))
+m.files[name]=before.plus(text.to_bytes())
+fs.put(m)
+return ok(())
+}
 fs.done(fs.sys_write(path,text,true),path)
 }
-@intrinsic
-pub fn exists(path:Str)->Bool!fs
+/// Whether there is a file or a directory at `path`.
+pub fn exists(path:Str)->Bool!fs{
+if fs.sys_fake()!=0{
+let m=fs.taken()
+let name=fs.plain(path)
+let there=m.files.contains(name)or m.has_dir(name)
+fs.put(m)
+return there
+}
+fs.sys_exists(path)
+}
 /// Removes a file or an empty directory.
 pub fn remove(path:Str)->Res[(),fs.Err]!fs{
+if fs.sys_fake()!=0{
+var m=fs.taken()
+let name=fs.plain(path)
+var status=1
+if m.files.contains(name){
+let _old=m.files.remove(name)
+status=0
+}else if m.has_dir(name){
+// A directory goes when nothing is in it.
+if m.entries(name).is_empty(){
+m.dirs=m.dirs.filter(|d|d!=name)
+status=0
+}else{
+status=1039
+}
+}
+fs.put(m)
+return fs.done(status,path)
+}
 fs.done(fs.sys_remove(path),path)
 }
 /// Creates a directory and any missing parents.
 pub fn create_dir(path:Str)->Res[(),fs.Err]!fs{
+if fs.sys_fake()!=0{
+var m=fs.taken()
+let name=fs.plain(path)
+if not m.dirs.contains(name){
+m.dirs.push(name)
+}
+fs.put(m)
+return ok(())
+}
 fs.done(fs.sys_create_dir(path),path)
 }
 /// Names of the entries of a directory, sorted.
 pub fn list_dir(path:Str)->Res[List[Str],fs.Err]!fs{
+if fs.sys_fake()!=0{
+let m=fs.taken()
+let name=fs.plain(path)
+let there=m.has_dir(name)
+let found=m.entries(name)
+fs.put(m)
+return if there{ok(found)}else{err(fs.Err.NotFound(path))}
+}
 let(status,names)=fs.sys_list_dir(path)
 if status!=0{
 return err(fs.failure(status,path))
@@ -59,6 +137,102 @@ i+=1
 }
 ok(sorted)
 }
+/// A file system in memory, for tests: `with fs = fs.memory() { ... }` makes every operation of this module
+/// inside the block (in everything the block calls) work on it, and nothing is read from or written to the disk.
+/// Directories exist once made or once a file lies in them; `""` and `"."` name the top.
+pub struct Memory{
+files:Map[Str,Bytes]
+dirs:List[Str]
+}
+/// An empty file system in memory.
+pub fn memory()->fs.Memory{
+fs.Memory{files:Map.new(),dirs:[]}
+}
+impl fs.Memory{
+/// This file system with the file `path` holding `text` (to prepare what a test reads).
+pub fn file(self,path:Str,text:Str)->fs.Memory{
+var m=self
+m.files[fs.plain(path)]=text.to_bytes()
+m
+}
+// Whether `name` is a directory: the top, one that was made, or one a file or a made directory lies in.
+fn has_dir(self,name:Str)->Bool{
+if name==""or self.dirs.contains(name){
+return true
+}
+let under="{name}/"
+self.files.keys().any(|k|k.starts_with(under))or self.dirs.any(|d|d.starts_with(under))
+}
+// The names directly in the directory `name`, sorted.
+fn entries(self,name:Str)->List[Str]{
+let under=if name==""{""}else{"{name}/"}
+var out:List[Str]=[]
+var all=self.files.keys()
+for d in self.dirs{
+all.push(d)
+}
+for k in all{
+if k!=name and k.starts_with(under){
+let rest=k.byte_slice(under.byte_len(),k.byte_len())
+let first=rest.split("/")[0]
+if first!=""and not out.contains(first){
+out.push(first)
+}
+}
+}
+out.sorted()
+}
+}
+/// What `with fs = files { }` holds while its block runs: what was in the place of the disk before.
+pub struct Installed{
+old:Int
+}
+/// Puts `files` in the place of the disk until the scope it gives is left (`with fs = files { }` calls this).
+pub fn install(files:fs.Memory)->fs.Installed{
+let old=fs.sys_fake()
+fs.sys_set_fake(fs.sys_box(files))
+fs.Installed{old:old}
+}
+impl Scope for fs.Installed{
+fn exit(mut self){
+let w=fs.sys_fake()
+fs.sys_set_fake(self.old)
+if w!=0{
+let _gone:fs.Memory=fs.sys_unbox(w)
+}
+}
+}
+// The file system in memory out of its word (which is empty until `put`).
+fn taken()->fs.Memory{
+let w=fs.sys_fake()
+fs.sys_set_fake(0)
+fs.sys_unbox(w)
+}
+fn put(m:fs.Memory){
+fs.sys_set_fake(fs.sys_box(m))
+}
+// A path as the memory names it: without `./` in front and `/` behind.
+fn plain(path:Str)->Str{
+var p=path
+while p.starts_with("./"){
+p=p.byte_slice(2,p.byte_len())
+}
+while p.ends_with("/"){
+p=p.byte_slice(0,p.byte_len()-1)
+}
+if p=="."{""}else{p}
+}
+// What replaces the disk (0: nothing), and values moved into such a word and back.
+@intrinsic
+fn sys_fake()->Int
+@intrinsic
+fn sys_set_fake(w:Int)
+@intrinsic
+fn sys_box[T](value:T)->Int
+@intrinsic
+fn sys_unbox[T](w:Int)->T
+@intrinsic
+fn sys_exists(path:Str)->Bool!fs
 // System interface. A status is 0 on success, 1 not found, 2 denied,
 // 3 already exists, or 1000 plus the system error code.
 @intrinsic

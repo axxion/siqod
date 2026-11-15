@@ -17,7 +17,7 @@
 ;;   120 chunk pointer        128 chunk end            136 free large blocks (i32)
 ;;   144 the scheduler's word (`task.sys_global`)      152 the element `list_set` replaced
 ;;   160 iovec  168 count  176, 180 sizes  184 a clock  200-232 digits  256 a poll subscription
-;;   320 its event  352 the number of events
+;;   320 its event  352 the number of events  416-439 what replaces the effects of fs, net, time
 ;; A block is `[size class, or 99 for a large block | next free block, or the size of a large block |
 ;; the object]`; a free large block keeps the next one at +16.
 

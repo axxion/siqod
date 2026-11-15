@@ -38,6 +38,24 @@ net.connect_within(host,port,0)
 }
 /// `connect`, failing with `Timeout` when connecting takes more than `ms` milliseconds (0: no limit).
 pub fn connect_within(host:Str,port:Int,ms:Int)->Res[net.Conn,net.Err]!net{
+if net.sys_fake()!=0{
+var f=net.taken()
+let want="{host}:{port}"
+var found=-1
+for ri in 0..f.routes.len(){
+if f.routes[ri].at==want{
+found=ri
+}
+}
+if found<0{
+net.put(f)
+return err(net.Err.NotFound(host))
+}
+f.conns.push(net.Pipe{route:found,sent:Bytes.of([]),ready:Bytes.of([])})
+let made=-1000-(f.conns.len()-1)
+net.put(f)
+return ok(net.Conn{fd:made,limit:0})
+}
 let until=net.deadline(ms)
 var last=net.Err.Unreachable
 for ip in net.resolve(host)?{
@@ -64,6 +82,10 @@ err(last)
 /// Listens on `host` (`""` for every IPv4 interface, `"::"` for every IPv6 one) and `port` (0: any
 /// free port).
 pub fn listen(host:Str,port:Int)->Res[net.Listener,net.Err]!net{
+if net.sys_fake()!=0{
+// A network for tests has no listeners: its routes answer.
+return err(net.Err.Unreachable)
+}
 let ip=if host==""{"0.0.0.0"}else{net.resolve(host)?[0]}
 let fd=net.sys_listen(net.sockaddr(ip,port))
 if fd<0{
@@ -73,6 +95,9 @@ ok(net.Listener{fd:fd,limit:0})
 }
 /// The addresses of `host`, as text (`"127.0.0.1"`, `"::1"`): IPv4 ones first.
 pub fn resolve(host:Str)->Res[List[Str],net.Err]!net{
+if net.sys_fake()!=0{
+return ok([host])
+}
 if net.is_ip(host){
 return ok([host])
 }
@@ -126,6 +151,9 @@ net.Conn{fd:self.fd,limit:ms}
 }
 /// The bytes that arrived next, waiting for some; `""` once the peer has closed its side.
 pub fn read(self)->Res[Str,net.Err]!net{
+if self.fd<=-1000{
+return ok(net.fake_read(self.fd).text().unwrap_or(""))
+}
 let until=net.deadline(self.limit)
 loop{
 let(n,data)=net.sys_read(self.fd,16000)
@@ -151,6 +179,10 @@ parts.push(part)
 }
 /// Sends all of `data`.
 pub fn write(self,data:Str)->Res[(),net.Err]!net{
+if self.fd<=-1000{
+net.fake_write(self.fd,data.to_bytes())
+return ok(())
+}
 let until=net.deadline(self.limit)
 var from=0
 while from<data.byte_len(){
@@ -167,6 +199,9 @@ ok(())
 }
 /// The bytes that arrived next, as they are (`read` gives text); empty once the peer has closed its side.
 pub fn read_bytes(self)->Res[Bytes,net.Err]!net{
+if self.fd<=-1000{
+return ok(net.fake_read(self.fd))
+}
 let until=net.deadline(self.limit)
 loop{
 let(n,data)=net.sys_read_bytes(self.fd,16000)
@@ -181,6 +216,10 @@ net.wait(self.fd,false,until)?
 }
 /// Sends all of `data`.
 pub fn write_bytes(self,data:Bytes)->Res[(),net.Err]!net{
+if self.fd<=-1000{
+net.fake_write(self.fd,data)
+return ok(())
+}
 let until=net.deadline(self.limit)
 var from=0
 while from<data.len(){
@@ -197,11 +236,116 @@ ok(())
 }
 /// No more data will be sent; the peer reads the end.
 pub fn shutdown(self)!net{
+if self.fd>-1000{
 net.sys_shutdown(self.fd)
 }
+}
 pub fn close(self)!net{
+if self.fd>-1000{
 net.sys_close(self.fd)
 }
+}
+/// Whether this is a connection of a network for tests (`net.fake`): no socket, and no TLS over it.
+pub fn faked(self)->Bool{
+self.fd<=-1000
+}
+}
+/// A network for tests: `with net = net.fake(routes) { ... }` makes `connect` inside the block (in everything
+/// the block calls: `std.http` too) reach the routes and nothing else; no socket is opened. A route is
+/// `("host:port", answer)`: `answer` gets what a connection to that host and port wrote since it last read,
+/// and returns what the connection reads next (then the end, until it writes again). Other hosts are not
+/// found, and nothing can listen. `https` URLs of `std.http` go over such connections as plain text.
+pub struct Fake{
+routes:List[net.Route]
+conns:List[net.Pipe]
+}
+struct Route{
+at:Str
+answer:|Str|->Str
+}
+// A connection of a network for tests: its route, what was written since the last read, what is left to read.
+struct Pipe{
+route:Int
+sent:Bytes
+ready:Bytes
+}
+/// A network of the hosts the routes name (see `net.Fake`).
+pub fn fake(routes:List[(Str,|Str|->Str)])->net.Fake{
+var rs:List[net.Route]=[]
+for r in routes{
+rs.push(net.Route{at:r.0,answer:r.1})
+}
+net.Fake{routes:rs,conns:[]}
+}
+/// What `with net = network { }` holds while its block runs: what was in the place of the network before.
+pub struct Installed{
+old:Int
+}
+/// Puts `network` in the place of the system's until the scope it gives is left (`with net = network { }`
+/// calls this).
+pub fn install(network:net.Fake)->net.Installed{
+let old=net.sys_fake()
+net.sys_set_fake(net.sys_box(network))
+net.Installed{old:old}
+}
+impl Scope for net.Installed{
+fn exit(mut self){
+let w=net.sys_fake()
+net.sys_set_fake(self.old)
+if w!=0{
+let _gone:net.Fake=net.sys_unbox(w)
+}
+}
+}
+// The network for tests out of its word (which is empty until `put`).
+fn taken()->net.Fake{
+let w=net.sys_fake()
+net.sys_set_fake(0)
+net.sys_unbox(w)
+}
+fn put(f:net.Fake){
+net.sys_set_fake(net.sys_box(f))
+}
+fn fake_write(fd:Int,data:Bytes){
+if net.sys_fake()==0{
+return
+}
+var f=net.taken()
+let k=-1000-fd
+if k<f.conns.len(){
+var p=f.conns[k]
+p.sent=p.sent.plus(data)
+f.conns[k]=p
+}
+net.put(f)
+}
+// What the connection reads next: the route's answer to what was written, once; then the end.
+fn fake_read(fd:Int)->Bytes{
+if net.sys_fake()==0{
+return Bytes.of([])
+}
+var f=net.taken()
+let k=-1000-fd
+if k>=f.conns.len(){
+net.put(f)
+return Bytes.of([])
+}
+var p=f.conns[k]
+if p.ready.is_empty()and not p.sent.is_empty(){
+let ask=f.routes[p.route].answer
+let said=p.sent.text().unwrap_or("")
+// The answer runs with the network in its place (it may itself connect).
+net.put(f)
+let reply=ask(said)
+f=net.taken()
+p.sent=Bytes.of([])
+p.ready=reply.to_bytes()
+}
+let out=p.ready
+p.ready=Bytes.of([])
+f.conns[k]=p
+net.put(f)
+out
 }
 // Waits until `fd` can be read (or written), or has failed, or the time `until` (0: none) has
 // come: other tasks run meanwhile. `Timeout` once that time has passed.
@@ -463,6 +607,15 @@ at
 // Sockets are non-blocking.
 /// A socket connecting to `addr` (see `sockaddr`), maybe not connected yet: wait until it can be
 /// written, then ask `sys_connected`.
+// What replaces the network (0: nothing), and values moved into such a word and back.
+@intrinsic
+fn sys_fake()->Int
+@intrinsic
+fn sys_set_fake(w:Int)
+@intrinsic
+fn sys_box[T](value:T)->Int
+@intrinsic
+fn sys_unbox[T](w:Int)->T
 @intrinsic
 pub fn sys_connect(addr:Bytes)->Int!net
 /// 0 once the connection of `fd` is made, or the status of its failure.

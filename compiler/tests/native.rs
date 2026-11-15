@@ -673,6 +673,20 @@ fn embedded_files_are_in_the_program() {
     let _ = std::fs::remove_dir_all(&out);
 }
 
+/// Effects replaced in tests (5.6c7): inside `with time = ..`, `with fs = ..` and `with net = ..` the clock, the
+/// files and the network are the test's (nested, ended on leaving, the disk and the clock back afterwards), and
+/// `std.http` runs against routes without a socket; the interpreter and native code agree, without a leak.
+#[test]
+fn effects_are_replaced_in_tests() {
+    let out = same("effect-fakes", include_str!("lib/effect_fakes.sq"));
+    assert_eq!(out, include_str!("lib/effect_fakes.out").replace("\r\n", "\n"));
+    let out = same("effect-fakes-net", include_str!("lib/effect_fakes_net.sq"));
+    assert_eq!(out, include_str!("lib/effect_fakes_net.out").replace("\r\n", "\n"));
+    assert!(out.starts_with("200 Merhaba | 201 400 | 200 Merhaba | failed | 404 not found\n"), "{out}");
+    let out = same("effect-fakes-time", include_str!("lib/effect_fakes_time.sq"));
+    assert_eq!(out, "2500\n5\n77 3 80\n5\n");
+}
+
 /// V.3: sums of lists of `Int`s with SIMD (`List.sum` and the loops the optimizer turns into `List.sum_from`),
 /// where no partial sum can overflow and one at a time otherwise; `find` and `split` sixteen bytes at a time.
 #[test]
