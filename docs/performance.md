@@ -416,6 +416,59 @@ The exit criterion of 5.6c2 (within 2x of the `Ptr` loops) holds everywhere; on 
 
 Against the budgets of `docs/ui-design.md` §10: strips for a big shape are far inside the 3 ms for 10% of the surface (they cover the edges only: 0.1 ms for a rectangle of 46% of the surface); a screen of a thousand small shapes is 4.5 ms (4.5 microseconds a circle of radius 8: the lists of cells and edges are built and dropped for each), over the budget by half, and is a task for 5.6d4. The composite of the damage (10% of the surface, translucent: 0.66 ms) is far inside the 4 ms; a whole translucent frame is 6.6 ms (3.2 ns a pixel against 0.7 ns for the opaque store, which is `Buf` loop speed, `docs/performance.md` 5.6c2), and at 4K four times that: the SIMD of 5.6d4 has to take it to the budget. A first version of the canvas kept its pixels two fields deep (`self.image.px`) and took 3 s for the full-screen fill: see 5.6c2e in `docs/tasks.md`.
 
+### 5.6d4: the reference renderer against the budgets of §10
+
+**Compositing** (`bench/perf/gfx.sq`, 1920x1080, microseconds, the best of 5 rounds, Windows, the machine running two test suites: the numbers of two builds are compared in the same runs). Compositing two channels at a time (a word of four 16-bit lanes holds two pixels) against channel by channel:
+
+| fill of the whole surface or of a shape | channel by channel | two channels at a time |
+|---|---|---|
+| full screen, 50% | 6 544 | 4 016 |
+| rounded rectangle 1200x800, 50% | 3 127 | 1 962 |
+| linear gradient, full screen | 25 866 | 19 872 |
+| layer at 50% (a rounded rectangle and a circle) | 18 802 | 11 915 |
+| round-rect clip mask, 50% over the whole surface | 20 608 | 18 564 |
+| linear light, 50% full screen | 23 190 | 19 830 |
+| full screen, opaque (stores) | 1 430 | 1 446 |
+
+The opaque fill is the `Buf` store loop (0.7 ns a pixel, `docs/performance.md` 5.6c2: the owner test and the bound of every store; 5.6c2b). Shadows: a 400x250 shadow with a blur of sigma 12 from 91 543 to 5 584 us (the sum of the error functions moved out of the pixel loop, and the inside of a large shape one span). Left as they were: the radial gradient (69 ms for 2 M pixels: a square root and the inverse transform per pixel), the pattern read bilinear (90 ms: four reads and sixteen multiplications per pixel), a stroke of a curve of 1 000 segments (34 ms: the outline is built in lists of floats).
+
+**Scenes of the shape of an interface** (`bench/ui/gfx_scenes.sq` by `siq ui bench`; strips = flatten, cells and spans of the fills; composite = the rest of the frame; damage = a rectangle of 10% of the surface drawn as tiles of 64 pixels; cores = `gfx_par.image` in bands of 64 rows; microseconds; the best of 5 rounds and, for the columns that do not depend on the threads, the least of the four runs with 1, 2, 4 and 8 threads; Windows, x86-64, 24 hardware threads, the machine running two test suites, so the numbers with threads are the least that the machine would give):
+
+| scene | commands | spans | strips | composite | frame (1 thread) | 10% damage | all cores: 2 / 4 / 8 threads |
+|---|---|---|---|---|---|---|---|
+| list of 24 cards with shadows, 1080p | 169 | 8 688 | 412 | 76 314 | 76 726 | 12 227 | 62 687 / 40 970 / 26 305 |
+| dashboard of 48 cards, gradients, strokes, 1080p | 430 | 76 600 | 3 870 | 15 622 | 19 492 | 3 563 | 20 396 / 14 182 / 13 273 |
+| 2 000 small shapes, 1080p | 2 000 | 130 000 | 5 386 | 5 198 | 10 584 | 2 113 | 14 307 / 13 767 / 7 937 |
+| list, 4K | 169 | 18 504 | 714 | 255 020 | 255 739 | 41 362 | 169 442 / 100 830 / 99 227 |
+| dashboard, 4K | 430 | 204 830 | 8 985 | 60 620 | 69 605 | 11 016 | 49 332 / 54 284 / 39 211 |
+| 2 000 small shapes, 4K | 2 000 | 265 000 | 9 520 | 22 126 | 31 646 | 6 922 | 36 105 / 31 915 / 24 234 |
+
+**Linux (WSL 2 on the same machine, running a test suite of its own and Windows's: every number is slower than Windows's by what the load took)**, the same programs, `bench/perf/gfx.sq` in microseconds: full screen opaque 2 027, 50% 5 572, rounded rectangle 50% 3 286, linear gradient 28 552, radial gradient 71 956, pattern nearest 44 637, pattern bilinear 132 401, clip mask 19 466, linear light 26 074, layer at 50% 27 497, stroke of a long curve 63 061, shadow 5 629. The scenes:
+
+| scene | strips | composite | frame (1 thread) | 10% damage | all cores: 2 / 4 / 8 threads |
+|---|---|---|---|---|---|
+| list, 1080p | 537 | 113 985 | 114 522 | 17 271 | 81 477 / 52 538 / 42 402 |
+| dashboard, 1080p | 4 231 | 25 320 | 30 353 | 3 763 | 32 847 / 28 161 / 20 116 |
+| 2 000 small shapes, 1080p | 8 269 | 10 673 | 20 325 | 2 591 | 27 270 / 21 073 / 17 771 |
+| list, 4K | 783 | 326 107 | 327 091 | 47 273 | 252 838 / 171 020 / 145 092 |
+| dashboard, 4K | 10 961 | 74 824 | 85 785 | 11 924 | 110 172 / 77 902 / 68 559 |
+| 2 000 small shapes, 4K | 9 467 | 33 669 | 44 229 | 7 690 | 70 803 / 53 567 / 49 166 |
+
+**macOS, M1 (8 cores, a quiet machine: the numbers of the cleanest run)**, `bench/perf/gfx.sq` in microseconds: full screen opaque 3 159, 50% 6 910, rounded rectangle 50% 2 407, linear gradient 14 263, radial gradient 39 261, pattern nearest 25 490, pattern bilinear 68 959, clip mask 11 322, linear light 16 734, layer at 50% 12 081, stroke of a long curve 13 852, shadow 3 018; 1 000 circles of radius 8: strips 4 346, composite 2 700. The scenes (every thread count measured separately; the columns that do not depend on it are the least of the four runs):
+
+| scene | strips | composite | frame (1 thread) | 10% damage | all cores: 2 / 4 / 8 threads |
+|---|---|---|---|---|---|
+| list, 1080p | 387 | 67 096 | 67 483 | 11 678 | 40 596 / 22 284 / 18 914 |
+| dashboard, 1080p | 3 735 | 15 601 | 19 343 | 3 410 | 12 969 / 8 328 / 8 334 |
+| 2 000 small shapes, 1080p | 5 236 | 5 601 | 11 000 | 2 101 | 8 678 / 5 430 / 4 768 |
+| list, 4K | 721 | 249 605 | 250 326 | 40 978 | 155 899 / 93 617 / 68 543 |
+| dashboard, 4K | 8 103 | 61 518 | 69 667 | 11 081 | 46 939 / 28 345 / 23 640 |
+| 2 000 small shapes, 4K | 9 651 | 21 097 | 30 748 | 5 924 | 25 552 / 17 073 / 14 742 |
+
+At 1080p four threads take the dashboard from 19 to 8 ms (2.3 times), eight threads the small shapes from 11 to 4.8 ms (2.3 times) and the list from 67 to 19 ms (3.6 times: the scene with the most work per band scales best); more threads than four give the dashboard nothing.
+
+**Against the budgets**: strips for 10% of a 1080p surface in 3 ms on one core: met (the strips of the whole dashboard, 48 cards with outlines and bars, are 3.9 ms, so a tenth is 0.4 ms; two thousand small shapes 5.4 ms); composite and present at 4 ms for the damage on the CPU: met for the dashboard (3.6 ms, strips included) and the small shapes (2.1 ms), not for the list (12 ms: all of it is the blurred shadows, which cover 24 times 1 900 by 70 pixels at 26 ns a pixel); a frame of 16.6 ms for 1 000 nodes at 60 Hz: met for 2 000 small shapes on one thread (10.6 ms), for the dashboard from two threads (20 ms on one, 14 on four), missed by the list (76 ms; 26 ms on eight threads); at 4K every scene takes three to four times its 1080p time on one thread and meets no frame budget without threads; with eight threads the small shapes (14.7 ms on the M1, 24 ms on the loaded Windows machine) meet it and the dashboard (23.6 ms on the M1) comes near. On the M1 (quiet) the dashboard meets the 60 Hz frame at 1080p from two threads (13 ms) and the small shapes on one (11 ms). Tasks for what misses are in `docs/tasks.md`: 5.6d4a to 5.6d4d.
+
 ### 2.7b2: AArch64 code from the code generator
 
 `bench/perf/scaled` on the M1 through `ab.py` (the macOS executables of the compiler before and after each stage alternated with Rust `-O` in one run, medians of 9 with the start of an empty program subtracted, instructions retired from `/usr/bin/time -l`, the least of the runs, millions). The machine was quiet (load average about 2).

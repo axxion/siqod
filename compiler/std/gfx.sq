@@ -802,39 +802,58 @@ gfx.push_span(mut out,y,x,bx1-x,gfx.alpha(cover*512,even))
 }
 out
 }
-// Blends `len` pixels of a row from `x` with the source pixel `s` (premultiplied) at coverage `cov`.
-fn blend_run(mut px:Buf[U32],at:Int,len:Int,s:Int,cov:Int){
-var sr=s&255
-var sg=(s>>8)&255
-var sb=(s>>16)&255
-var sa=(s>>24)&255
-if cov!=255{
-sr=gfx.div255(sr*cov)
-sg=gfx.div255(sg*cov)
-sb=gfx.div255(sb*cov)
-sa=gfx.div255(sa*cov)
+// A pixel's four 8-bit channels are handled as two words with two 16-bit lanes each (red and blue, green and alpha), so
+// that one multiplication does two channels and no lane ever carries into its neighbour (a product of two bytes plus
+// 128 is below 2^16): the same results as channel by channel, in about half the instructions, on every target.
+const LANES:Int=16711935
+const ROUND:Int=8388736
+// Each 16-bit lane of `x` (a product of two bytes plus 128) divided by 255, rounded.
+fn lanes_div(x:Int)->Int{
+((x+((x>>8)&gfx.LANES))>>8)&gfx.LANES
 }
+// Blends `len` pixels of a row from `at` with the source pixel `s` (premultiplied) at coverage `cov`.
+fn blend_run(mut px:Buf[U32],at:Int,len:Int,s:Int,cov:Int){
+let p=gfx.scale_px(s,cov)
+let sa=p>>24
 if sa==0{
 return
 }
+let end=at+len
 if sa==255{
-let w=(sr|(sg<<8)|(sb<<16)|(255<<24)).to[U32]()
-for i in at..at+len{
+let w=p.to[U32]()
+for i in at..end{
 px[i]=w
 }
 return
 }
 let inv=255-sa
-for i in at..at+len{
+var i=at
+// Two pixels at a time in one word of four lanes.
+let lane64:U64=71777214294589695
+let round64:U64=36029346783166592
+let inv64=inv.to[U64]()
+let srb=(p&gfx.LANES).to[U64]()
+let sga=((p>>8)&gfx.LANES).to[U64]()
+let srb2=srb|(srb<<32)
+let sga2=sga|(sga<<32)
+while i+1<end{
+let d=px[i].to[U64]()|(px[i+1].to[U64]()<<32)
+let x=(d&lane64)*inv64+round64
+let y=((d>>8)&lane64)*inv64+round64
+let r=((x+((x>>8)&lane64))>>8)&lane64
+let g=((y+((y>>8)&lane64))>>8)&lane64
+let o=(srb2+r)|((sga2+g)<<8)
+px[i]=(o&4294967295).to[U32]()
+px[i+1]=(o>>32).to[U32]()
+i+=2
+}
+if i<end{
 let d=px[i].to[Int]()
-let r=sr+gfx.div255((d&255)*inv)
-let g=sg+gfx.div255(((d>>8)&255)*inv)
-let b=sb+gfx.div255(((d>>16)&255)*inv)
-let a=sa+gfx.div255(((d>>24)&255)*inv)
-px[i]=(r|(g<<8)|(b<<16)|(a<<24)).to[U32]()
+let r=gfx.lanes_div((d&gfx.LANES)*inv+gfx.ROUND)
+let g=gfx.lanes_div(((d>>8)&gfx.LANES)*inv+gfx.ROUND)
+px[i]=((srb.to[Int]()+r)|((sga.to[Int]()+g)<<8)).to[U32]()
 }
 }
-// ---- Pixels: scaling, source-over, and blending in linear light ----
 // Every channel of the premultiplied pixel `s` multiplied by `c / 255`.
 fn scale_px(s:Int,c:Int)->Int{
 if c>=255{
@@ -843,7 +862,7 @@ return s
 if c<=0{
 return 0
 }
-gfx.div255((s&255)*c)|(gfx.div255(((s>>8)&255)*c)<<8)|(gfx.div255(((s>>16)&255)*c)<<16)|(gfx.div255((s>>24)*c)<<24)
+gfx.lanes_div((s&gfx.LANES)*c+gfx.ROUND)|(gfx.lanes_div(((s>>8)&gfx.LANES)*c+gfx.ROUND)<<8)
 }
 // The premultiplied pixel `s` over the premultiplied pixel `d`.
 fn over_px(d:Int,s:Int)->Int{
@@ -855,11 +874,7 @@ if sa==0{
 return d
 }
 let inv=255-sa
-let r=(s&255)+gfx.div255((d&255)*inv)
-let g=((s>>8)&255)+gfx.div255(((d>>8)&255)*inv)
-let b=((s>>16)&255)+gfx.div255(((d>>16)&255)*inv)
-let a=sa+gfx.div255((d>>24)*inv)
-r|(g<<8)|(b<<16)|(a<<24)
+((s&gfx.LANES)+gfx.lanes_div((d&gfx.LANES)*inv+gfx.ROUND))|((((s>>8)&gfx.LANES)+gfx.lanes_div(((d>>8)&gfx.LANES)*inv+gfx.ROUND))<<8)
 }
 // A colour channel of a premultiplied pixel divided by its alpha again.
 fn unp(c:Int,a:Int)->Int{
@@ -2058,15 +2073,71 @@ return
 }
 let sh=gfx.Shadow.new(hx,hy,rad,sg)
 let src=gfx.Source.solid(color.with_alpha(255))
-var i=0
+let cols=bx1-bx0
+let n=sh.lo.len()
+let s=sh.sg
+let core=sh.hy-sh.r
+// What depends on the column alone: the factor of the straight sides and the factor of each slice of a corner.
+var colf:List[Float]=[]
+for c in 0..cols{
+let xc=(bx0+c).to[Float]()+0.5-cx
+colf.push(gfx.phi((xc+sh.hx)/s)-gfx.phi((xc-sh.hx)/s))
+}
+var colj:List[Float]=[]
+for j in 0..n{
+for c in 0..cols{
+let xc=(bx0+c).to[Float]()+0.5-cx
+colj.push(gfx.phi((xc+sh.ex[j])/s)-gfx.phi((xc-sh.ex[j])/s))
+}
+}
 var sp:List[Int]=[]
+let ca=color.a.to[Float]()
+// Further than 4.5 sigma inside every side the blurred value is 1 to within a thousandth (the error function is
+// good to 5e-4), which rounds to the colour's own alpha: such a run of a row is one span, not evaluated.
+let edge=4.5*s
+var kin0=cols
+var kin1=0
+for c in 0..cols{
+let xc=(bx0+c).to[Float]()+0.5-cx
+if gfx.abs_f(xc)<=sh.hx-edge{
+if kin0==cols{
+kin0=c
+}
+kin1=c+1
+}
+}
+let full=(1.0*ca+0.5).to[Int]()
 for py in by0..by1{
-for px in bx0..bx1{
-let v=sh.at(px.to[Float]()+0.5-cx,py.to[Float]()+0.5-cy)
-let a=(v*color.a.to[Float]()+0.5).to[Int]()
-gfx.push_span(mut sp,py,px,1,if a>255{255}else{a})
+// What depends on the row alone: the weight of the straight sides and of each slice (top and bottom corners).
+let yc=py.to[Float]()+0.5-cy
+let inner=gfx.abs_f(yc)<=core-edge and kin1>kin0
+let wy=gfx.phi((core-yc)/s)-gfx.phi((-core-yc)/s)
+var rt:List[Float]=[]
+for j in 0..n{
+let top=gfx.phi((core+sh.hi[j]-yc)/s)-gfx.phi((core+sh.lo[j]-yc)/s)
+let bottom=gfx.phi((-core-sh.lo[j]-yc)/s)-gfx.phi((-core-sh.hi[j]-yc)/s)
+rt.push(top+bottom)
+}
+var k=0
+while k<cols{
+if inner and k==kin0{
+gfx.push_span(mut sp,py,bx0+k,kin1-kin0,full)
+k=kin1
+}else{
+var v=colf[k]*wy
+for j in 0..n{
+if rt[j]!=0.0{
+v+=colj[j*cols+k]*rt[j]
 }
 }
+let vv=if v<0.0{0.0}else if v>1.0{1.0}else{v}
+let a=(vv*ca+0.5).to[Int]()
+gfx.push_span(mut sp,py,bx0+k,1,if a>255{255}else{a})
+k+=1
+}
+}
+}
+var i=0
 while i<sp.len(){
 self.paint_span(sp[i],sp[i+1],sp[i+2],sp[i+3],src)
 i+=4
@@ -2075,6 +2146,9 @@ i+=4
 }
 // Puts the layer `src` (whose first pixel is at `sbx`, `sby`, `sstride` wide) over `dst` with the opacity `alpha`.
 fn merge_layer(mut dst:Buf[U32],dbx:Int,dby:Int,dstride:Int,src:Buf[U32],sbx:Int,sby:Int,sstride:Int,alpha:Int,space:Int,dec:List[Int]){
+if sstride<=0{
+return
+}
 let rows=src.len()/sstride
 for y in 0..rows{
 for x in 0..sstride{
