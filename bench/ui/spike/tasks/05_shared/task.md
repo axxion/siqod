@@ -1,0 +1,1 @@
+Two number steppers, `Apples` and `Pears`, each from 0 to 9, starting at 0. Under them the text `Total: N` with the sum of both, and a button `Reset` that sets both to 0; `Reset` is disabled while the total is 0.

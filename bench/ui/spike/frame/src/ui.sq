@@ -1,0 +1,441 @@
+// ui_frame: the stub `ui` library in the shape of a frame loop (docs/ui-design.md D1, recommended).
+//
+//     use pkg.ui as gui
+//     var ui = gui.start()
+//     while ui.frame() {
+//         ui.text("hello")
+//         if ui.button("+") { n += 1 }
+//     }
+//
+// No pixels and no layout: widget calls build a flat list of nodes with a depth (the retained tree); `frame()`
+// is also the headless driver. It runs the script given as the first command-line argument (see
+// `common/src/script.sq`), and after each step prints the dump of the semantic tree. A step is two passes of the
+// loop body, as in the design (3.2): the pass that delivers the event (the widget it belongs to returns it) and a
+// pass without an event that shows the result; a wake without input (`resolve`) is one pass.
+//
+// There is no module-level mutable state in Siqod, so the context the design keeps behind `ui.frame()` is a
+// value, `Ui`, made by `start()`; it holds a `Shared[Ctx]`, and a copy of it is another handle to the same
+// context. That is also what lets the scope value of `with ui.row() { }` reach the context on exit.
+use common.script
+use std.fs
+use std.env
+use std.io
+
+struct Node {
+    depth: Int
+    role: Str
+    label: Str
+    value: Opt[Str]
+    enabled: Bool
+}
+
+struct Req {
+    url: Str
+    attempt: Int
+    state: Int
+    text: Str
+}
+
+struct Ctx {
+    steps: List[script.Step]
+    next: Int
+    phase: Int
+    step_no: Int
+    step_line: Str
+    notes: List[Str]
+    nodes: List[Node]
+    prev: List[Node]
+    depth: Int
+    ev_verb: Str
+    ev_target: Str
+    ev_arg: Str
+    fired: Bool
+    dt: Int
+    now: Int
+    enable_next: Bool
+    last_enabled: Bool
+    reqs: List[Req]
+    asked: List[Str]
+    ret_state: Int
+    ret_text: Str
+    ret_hit: Bool
+    alive: Bool
+    out: List[Str]
+}
+
+/// The context of one program run: made by `start()`, kept in a variable named `ui`.
+pub struct Ui {
+    cx: Shared[Ctx]
+}
+
+/// What `with` closes: a container of the tree.
+pub struct Group {
+    ui: Ui
+    sem: Bool
+}
+
+impl Scope for Group {
+    fn exit(mut self) {
+        if self.sem {
+            self.ui.cx.update(|c| {
+                var d = c
+                d.depth -= 1
+                d
+            })
+        }
+    }
+}
+
+fn new_ctx(steps: List[script.Step]) -> Ctx {
+    Ctx {
+        steps: steps,
+        next: 0,
+        phase: 0,
+        step_no: 0,
+        step_line: "start",
+        notes: [],
+        nodes: [],
+        prev: [],
+        depth: 0,
+        ev_verb: "",
+        ev_target: "",
+        ev_arg: "",
+        fired: false,
+        dt: 0,
+        now: 0,
+        enable_next: true,
+        last_enabled: true,
+        reqs: [],
+        asked: [],
+        ret_state: 0,
+        ret_text: "",
+        ret_hit: false,
+        alive: true,
+        out: [],
+    }
+}
+
+/// Starts a session. The first command-line argument names the script to run (none: the first frame only).
+pub fn start() -> Ui !fs !env !io {
+    var steps: List[script.Step] = []
+    let a = env.args()
+    if a.len() > 0 {
+        match fs.read_text(a[0]) {
+            ok(text) => steps = script.parse(text)
+            err(_) => io.print("cannot read the script {a[0]}")
+        }
+    }
+    Ui { cx: Shared.new(new_ctx(steps)) }
+}
+
+// ---- the driver: one call of `frame` moves from the end of one pass to the start of the next ----
+
+fn begin(mut c: Ctx, verb: Str, target: Str, arg: Str, dt: Int) {
+    c.nodes = []
+    c.depth = 0
+    c.ev_verb = verb
+    c.ev_target = target
+    c.ev_arg = arg
+    c.fired = false
+    c.dt = dt
+    c.enable_next = true
+    c.asked = []
+}
+
+fn dump(mut c: Ctx) {
+    c.out.push(script.header(c.step_no, c.step_line))
+    for n in c.notes {
+        c.out.push(n)
+    }
+    c.notes = []
+    for n in c.nodes {
+        c.out.push(script.node_line(n.depth, n.role, n.label, n.value, n.enabled))
+    }
+}
+
+fn role_of(verb: Str) -> Str {
+    match verb {
+        "click" => "button"
+        "toggle" => "toggle"
+        "type" => "input"
+        "inc" => "stepper"
+        "dec" => "stepper"
+        "back" => "back"
+        _ => ""
+    }
+}
+
+fn advance(c0: Ctx) -> Ctx {
+    var c = c0
+    if c.phase == 2 {
+        begin(mut c, "", "", "", 0)
+        c.phase = 3
+        return c
+    }
+    if c.phase == 0 {
+        begin(mut c, "", "", "", 0)
+        c.phase = 1
+        return c
+    }
+    // a pass without an event ended: the step is complete
+    dump(mut c)
+    c.prev = c.nodes
+    var kept: List[Req] = []
+    for r in c.reqs {
+        if c.asked.contains("{r.url}#{r.attempt}") {
+            kept.push(r)
+        }
+    }
+    c.reqs = kept
+    if c.next >= c.steps.len() {
+        c.alive = false
+        return c
+    }
+    let s = c.steps[c.next]
+    c.next += 1
+    c.step_no += 1
+    c.step_line = s.line
+    c.notes = []
+    let role = role_of(s.verb)
+    if not role.is_empty() {
+        var found = -1
+        var i = 0
+        while i < c.prev.len() {
+            let n = c.prev[i]
+            if found < 0 and n.role == role and (n.label == s.target or role == "back") {
+                found = i
+            }
+            i += 1
+        }
+        if found < 0 {
+            c.notes.push("! no such widget: {role} \"{s.target}\"")
+            begin(mut c, "", "", "", 0)
+            c.phase = 3
+        } else if not c.prev[found].enabled {
+            c.notes.push("! ignored, disabled: {role} \"{s.target}\"")
+            begin(mut c, "", "", "", 0)
+            c.phase = 3
+        } else {
+            begin(mut c, s.verb, c.prev[found].label, s.arg, 0)
+            c.phase = 2
+        }
+    } else if s.verb == "wait" {
+        let ms = s.target.int_or(0)
+        c.now += ms
+        begin(mut c, "", "", "", ms)
+        c.phase = 2
+    } else if s.verb == "resolve" {
+        let ans = script.answer(s.arg)
+        var done = false
+        var k = 0
+        while k < c.reqs.len() {
+            if not done and c.reqs[k].url == s.target and c.reqs[k].state == 0 {
+                c.reqs[k].state = if ans.0 {1} else {2}
+                c.reqs[k].text = ans.1
+                done = true
+            }
+            k += 1
+        }
+        if not done {
+            c.notes.push("! no pending fetch: {s.target}")
+        }
+        begin(mut c, "", "", "", 0)
+        c.phase = 3
+    } else {
+        c.notes.push("! unknown step: {s.line}")
+        begin(mut c, "", "", "", 0)
+        c.phase = 3
+    }
+    c
+}
+
+impl Ui {
+    /// Runs the loop body once more: false when the script has ended. The dump of each finished step is printed.
+    pub fn frame(self) -> Bool !io {
+        let c = advance(self.cx.get())
+        if not c.out.is_empty() {
+            io.print(c.out.join("\n"))
+        }
+        var d = c
+        d.out = []
+        self.cx.set(d)
+        c.alive
+    }
+
+    /// Milliseconds that passed with the pass that carries a `wait` step; 0 in every other pass.
+    pub fn dt(self) -> Int {
+        self.cx.read(|c| c.dt)
+    }
+
+    // ---- widgets ----
+
+    fn put(self, role: Str, label: Str, value: Opt[Str]) {
+        self.cx.update(|c| {
+            var d = c
+            d.last_enabled = d.enable_next
+            d.nodes.push(Node { depth: d.depth, role: role, label: label, value: value, enabled: d.enable_next })
+            d.enable_next = true
+            d
+        })
+    }
+
+    // Whether the event of this pass is `verb` for the widget `label` just put (and takes it).
+    fn hit(self, verb: Str, label: Str) -> Bool {
+        self.cx.update(|c| {
+            var d = c
+            d.ret_hit = false
+            if not d.fired and d.last_enabled and d.ev_verb == verb and d.ev_target == label {
+                d.fired = true
+                d.ret_hit = true
+            }
+            d
+        })
+        self.cx.read(|c| c.ret_hit)
+    }
+
+    fn arg(self) -> Str {
+        self.cx.read(|c| c.ev_arg)
+    }
+
+    /// The next widget is disabled when `on` is false: `ui.enabled(ok).button("Save")`.
+    pub fn enabled(self, on: Bool) -> Ui {
+        self.cx.update(|c| {
+            var d = c
+            d.enable_next = on
+            d
+        })
+        self
+    }
+
+    /// A line of text.
+    pub fn text(self, s: Str) {
+        self.put("text", s, none)
+    }
+
+    /// A button; true in the pass where it was pressed.
+    pub fn button(self, label: Str) -> Bool {
+        self.put("button", label, none)
+        self.hit("click", label)
+    }
+
+    /// A toggle bound to `v`; true in the pass where it was flipped.
+    pub fn check(self, label: Str, mut v: Bool) -> Bool {
+        self.put("toggle", label, some(if v {"on"} else {"off"}))
+        let h = self.hit("toggle", label)
+        if h {
+            v = not v
+        }
+        h
+    }
+
+    /// A text input bound to `s`; true in the pass where its text was replaced.
+    pub fn input(self, label: Str, mut s: Str) -> Bool {
+        self.put("input", label, some(script.quote(s)))
+        let h = self.hit("type", label)
+        if h {
+            s = self.arg()
+        }
+        h
+    }
+
+    /// A number stepper bound to `n`, limited to `lo..=hi`; true in the pass where it was stepped.
+    pub fn stepper(self, label: Str, mut n: Int, lo: Int, hi: Int) -> Bool {
+        self.put("stepper", label, some("{n}"))
+        if self.hit("inc", label) {
+            n = min(n + 1, hi)
+            return true
+        }
+        if self.hit("dec", label) {
+            n = max(n - 1, lo)
+            return true
+        }
+        false
+    }
+
+    /// A picture that is only a name.
+    pub fn image(self, alt: Str) {
+        self.put("image", alt, none)
+    }
+
+    /// Empty space that pushes the next widgets to the end of the row.
+    pub fn spacer(self) {
+        self.put("spacer", "", none)
+        self.cx.update(|c| {
+            var d = c
+            d.nodes.pop()
+            d
+        })
+    }
+
+    /// The back control of a screen's bar; true in the pass where it was pressed.
+    pub fn back(self, title: Str) -> Bool {
+        self.put("back", title, none)
+        self.hit("back", title)
+    }
+
+    /// Children side by side (layout only: not in the dump).
+    pub fn row(self) -> Group {
+        Group { ui: self, sem: false }
+    }
+
+    /// Children one under another (layout only: not in the dump).
+    pub fn col(self) -> Group {
+        Group { ui: self, sem: false }
+    }
+
+    /// A list; its children are `with ui.item(key) { }`.
+    pub fn list(self) -> Group {
+        self.put("list", "", none)
+        self.cx.update(|c| {
+            var d = c
+            d.depth += 1
+            d
+        })
+        Group { ui: self, sem: true }
+    }
+
+    /// An entry of a list that keeps its identity by `key`.
+    pub fn item(self, key: Str) -> Group {
+        self.put("item", key, none)
+        self.cx.update(|c| {
+            var d = c
+            d.depth += 1
+            d
+        })
+        Group { ui: self, sem: true }
+    }
+
+    /// Data that arrives later: `none` until the fetch of `url` is answered, then `some(ok(text))` or
+    /// `some(err(message))` for as long as the frames ask for it. A new `attempt` is a new request; a request the
+    /// frames stop asking for is dropped. The script answers it with `resolve URL | ok | TEXT`.
+    pub fn fetch(self, url: Str, attempt: Int) -> Opt[Res[Str, Str]] {
+        self.cx.update(|c| {
+            var d = c
+            d.asked.push("{url}#{attempt}")
+            var state = -1
+            var text = ""
+            for r in d.reqs {
+                if r.url == url and r.attempt == attempt {
+                    state = r.state
+                    text = r.text
+                }
+            }
+            if state < 0 {
+                d.reqs.push(Req { url: url, attempt: attempt, state: 0, text: "" })
+                state = 0
+            }
+            d.ret_state = state
+            d.ret_text = text
+            d
+        })
+        let st = self.cx.read(|c| c.ret_state)
+        let tx = self.cx.read(|c| c.ret_text)
+        if st == 0 {
+            none
+        } else if st == 1 {
+            some(ok(tx))
+        } else {
+            some(err(tx))
+        }
+    }
+}

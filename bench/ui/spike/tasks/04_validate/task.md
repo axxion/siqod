@@ -1,0 +1,1 @@
+A text input `Username`, empty at the start. Under it one text that validates it live: `Enter a username` when empty; otherwise `Too short` when it has fewer than 3 characters; otherwise `No spaces` when it contains a space; otherwise `OK`.

@@ -1,0 +1,393 @@
+// ui_elm: the stub `ui` library in the shape of the Elm architecture (docs/ui-design.md D1, the alternative).
+//
+//     use pkg.ui as ui
+//     enum Msg { Inc }
+//     fn update(n: Int, m: Msg) -> Int { n + 1 }
+//     fn view(n: Int) -> ui.Node[Msg] { ui.col([ui.text("{n}"), ui.button("+", Msg.Inc)]) }
+//     ui.run(ui.app(0, update, view))
+//
+// A `Node[G]` is a plain value (G is the message type of the program); a widget holds the message it sends or a
+// function from the user's input to one. `run` is also the headless driver: it runs the script given as the first
+// command-line argument (see `common/src/script.sq`) and after each step prints the dump of the semantic tree,
+// the same text the frame-loop shape prints for the same screen. No pixels and no layout.
+use common.script
+use std.fs
+use std.env
+use std.io
+
+/// A screen as a value. `G` is the type of the messages the widgets send.
+pub enum Node[G] {
+    Text(Str)
+    Button { label: Str, on: G, live: Bool }
+    Toggle { label: Str, value: Bool, set: |Bool| -> G, live: Bool }
+    Input { label: Str, value: Str, set: |Str| -> G, live: Bool }
+    Stepper { label: Str, n: Int, lo: Int, hi: Int, set: |Int| -> G, live: Bool }
+    Image(Str)
+    Spacer
+    Back { title: Str, on: G }
+    Row(List[Node[G]])
+    Col(List[Node[G]])
+    Rows(List[Node[G]])
+    Item { key: Str, kids: List[Node[G]] }
+}
+
+/// Work the program asks for after an update; its result comes back as a message.
+pub enum Cmd[G] {
+    Idle
+    Fetch { url: Str, on: |Res[Str, Str]| -> G }
+    Batch(List[Cmd[G]])
+}
+
+/// The program: its first model, the function that changes the model for a message, the function that shows it
+/// as a tree, and (optional) what to ask for after each update and the clock messages the model wants.
+pub struct App[M, G] {
+    pub init: M
+    pub init_cmd: Cmd[G]
+    pub update: |M, G| -> (M, Cmd[G])
+    pub view: |M| -> Node[G]
+    pub ticks: |M| -> Opt[(Int, G)]
+}
+
+// ---- building trees ----
+
+pub fn text[G](s: Str) -> Node[G] {
+    Node.Text(s)
+}
+
+pub fn button[G](label: Str, on: G) -> Node[G] {
+    Node.Button { label: label, on: on, live: true }
+}
+
+pub fn toggle[G](label: Str, value: Bool, set: |Bool| -> G) -> Node[G] {
+    Node.Toggle { label: label, value: value, set: set, live: true }
+}
+
+pub fn input[G](label: Str, value: Str, set: |Str| -> G) -> Node[G] {
+    Node.Input { label: label, value: value, set: set, live: true }
+}
+
+pub fn stepper[G](label: Str, n: Int, lo: Int, hi: Int, set: |Int| -> G) -> Node[G] {
+    Node.Stepper { label: label, n: n, lo: lo, hi: hi, set: set, live: true }
+}
+
+pub fn image[G](alt: Str) -> Node[G] {
+    Node.Image(alt)
+}
+
+pub fn spacer[G]() -> Node[G] {
+    Node.Spacer
+}
+
+pub fn back[G](title: Str, on: G) -> Node[G] {
+    Node.Back { title: title, on: on }
+}
+
+pub fn row[G](kids: List[Node[G]]) -> Node[G] {
+    Node.Row(kids)
+}
+
+pub fn col[G](kids: List[Node[G]]) -> Node[G] {
+    Node.Col(kids)
+}
+
+pub fn list[G](kids: List[Node[G]]) -> Node[G] {
+    Node.Rows(kids)
+}
+
+pub fn item[G](key: Str, kids: List[Node[G]]) -> Node[G] {
+    Node.Item { key: key, kids: kids }
+}
+
+/// The widget `n` as it is when `on` is true and disabled otherwise: `ui.enabled(ok, ui.button("Save", Save))`.
+pub fn enabled[G](on: Bool, n: Node[G]) -> Node[G] {
+    if on {
+        return n
+    }
+    match n {
+        Node.Button { label, on: m, live: _ } => Node.Button { label: label, on: m, live: false }
+        Node.Toggle { label, value, set, live: _ } => Node.Toggle { label: label, value: value, set: set, live: false }
+        Node.Input { label, value, set, live: _ } => Node.Input { label: label, value: value, set: set, live: false }
+        Node.Stepper { label, n: v, lo, hi, set, live: _ } => Node.Stepper { label: label, n: v, lo: lo, hi: hi, set: set, live: false }
+        other => other
+    }
+}
+
+// ---- building programs ----
+
+/// A program whose update only changes the model.
+pub fn app[M, G](init: M, update: |M, G| -> M, view: |M| -> Node[G]) -> App[M, G] {
+    App { init: init, init_cmd: Cmd.Idle, update: |m, g| (update(m, g), Cmd.Idle), view: view, ticks: |_m| none }
+}
+
+/// A program whose update also returns the work to do, and that starts with `first` to do.
+pub fn app_cmd[M, G](init: M, first: Cmd[G], update: |M, G| -> (M, Cmd[G]), view: |M| -> Node[G]) -> App[M, G] {
+    App { init: init, init_cmd: first, update: update, view: view, ticks: |_m| none }
+}
+
+/// The same program with clock messages: while `f(model)` is `some((ms, msg))`, `msg` arrives every `ms`.
+pub fn with_ticks[M, G](a: App[M, G], f: |M| -> Opt[(Int, G)]) -> App[M, G] {
+    App { init: a.init, init_cmd: a.init_cmd, update: a.update, view: a.view, ticks: f }
+}
+
+/// No work.
+pub fn no_cmd[G]() -> Cmd[G] {
+    Cmd.Idle
+}
+
+/// Fetches `url`; `on` turns the answer into a message. `ok(text)` or `err(message)`.
+pub fn fetch[G](url: Str, on: |Res[Str, Str]| -> G) -> Cmd[G] {
+    Cmd.Fetch { url: url, on: on }
+}
+
+/// Several jobs.
+pub fn batch[G](cmds: List[Cmd[G]]) -> Cmd[G] {
+    Cmd.Batch(cmds)
+}
+
+// ---- the driver ----
+
+fn view_of[M, G](a: App[M, G], m: M) -> Node[G] {
+    let f = a.view
+    f(m)
+}
+
+fn ticks_of[M, G](a: App[M, G], m: M) -> Opt[(Int, G)] {
+    let f = a.ticks
+    f(m)
+}
+
+fn update_of[M, G](a: App[M, G], m: M, g: G) -> (M, Cmd[G]) {
+    let f = a.update
+    f(m, g)
+}
+
+fn dump_node[G](n: Node[G], depth: Int, mut out: List[Str]) {
+    match n {
+        Node.Text(s) => out.push(script.node_line(depth, "text", s, none, true))
+        Node.Button { label, on: _, live } => out.push(script.node_line(depth, "button", label, none, live))
+        Node.Toggle { label, value, set: _, live } => out.push(script.node_line(depth, "toggle", label, some(if value {"on"} else {"off"}), live))
+        Node.Input { label, value, set: _, live } => out.push(script.node_line(depth, "input", label, some(script.quote(value)), live))
+        Node.Stepper { label, n: v, lo: _, hi: _, set: _, live } => out.push(script.node_line(depth, "stepper", label, some("{v}"), live))
+        Node.Image(alt) => out.push(script.node_line(depth, "image", alt, none, true))
+        Node.Spacer => {}
+        Node.Back { title, on: _ } => out.push(script.node_line(depth, "back", title, none, true))
+        Node.Row(kids) => {
+            for k in kids {
+                dump_node(k, depth, mut out)
+            }
+        }
+        Node.Col(kids) => {
+            for k in kids {
+                dump_node(k, depth, mut out)
+            }
+        }
+        Node.Rows(kids) => {
+            out.push(script.node_line(depth, "list", "", none, true))
+            for k in kids {
+                dump_node(k, depth + 1, mut out)
+            }
+        }
+        Node.Item { key, kids } => {
+            out.push(script.node_line(depth, "item", key, none, true))
+            for k in kids {
+                dump_node(k, depth + 1, mut out)
+            }
+        }
+    }
+}
+
+// The first widget of the role and label: whether it is enabled, and the message the event sends.
+struct Found[G] {
+    exists: Bool
+    live: Bool
+    msg: Opt[G]
+}
+
+fn find[G](n: Node[G], verb: Str, label: Str, arg: Str) -> Found[G] {
+    var none_found: Found[G] = Found { exists: false, live: true, msg: none }
+    match n {
+        Node.Button { label: l, on, live } => {
+            if verb == "click" and l == label {
+                return Found { exists: true, live: live, msg: some(on) }
+            }
+        }
+        Node.Toggle { label: l, value, set, live } => {
+            if verb == "toggle" and l == label {
+                return Found { exists: true, live: live, msg: some(set(not value)) }
+            }
+        }
+        Node.Input { label: l, value: _, set, live } => {
+            if verb == "type" and l == label {
+                return Found { exists: true, live: live, msg: some(set(arg)) }
+            }
+        }
+        Node.Stepper { label: l, n: v, lo, hi, set, live } => {
+            if verb == "inc" and l == label {
+                return Found { exists: true, live: live, msg: some(set(min(v + 1, hi))) }
+            }
+            if verb == "dec" and l == label {
+                return Found { exists: true, live: live, msg: some(set(max(v - 1, lo))) }
+            }
+        }
+        Node.Back { title: _, on } => {
+            if verb == "back" {
+                return Found { exists: true, live: true, msg: some(on) }
+            }
+        }
+        Node.Row(kids) => {
+            for k in kids {
+                let f = find(k, verb, label, arg)
+                if f.exists {
+                    return f
+                }
+            }
+        }
+        Node.Col(kids) => {
+            for k in kids {
+                let f = find(k, verb, label, arg)
+                if f.exists {
+                    return f
+                }
+            }
+        }
+        Node.Rows(kids) => {
+            for k in kids {
+                let f = find(k, verb, label, arg)
+                if f.exists {
+                    return f
+                }
+            }
+        }
+        Node.Item { key: _, kids } => {
+            for k in kids {
+                let f = find(k, verb, label, arg)
+                if f.exists {
+                    return f
+                }
+            }
+        }
+        Node.Text(_) => {}
+        Node.Image(_) => {}
+        Node.Spacer => {}
+    }
+    none_found
+}
+
+struct Pending[G] {
+    url: Str
+    on: |Res[Str, Str]| -> G
+}
+
+fn role_of(verb: Str) -> Str {
+    match verb {
+        "click" => "button"
+        "toggle" => "toggle"
+        "type" => "input"
+        "inc" => "stepper"
+        "dec" => "stepper"
+        "back" => "back"
+        _ => ""
+    }
+}
+
+fn collect[G](c: Cmd[G], mut pend: List[Pending[G]]) {
+    match c {
+        Cmd.Idle => {}
+        Cmd.Fetch { url, on } => pend.push(Pending { url: url, on: on })
+        Cmd.Batch(cs) => {
+            for x in cs {
+                collect(x, mut pend)
+            }
+        }
+    }
+}
+
+fn show[M, G](a: App[M, G], model: M, n: Int, line: Str, notes: List[Str]) !io {
+    var out: List[Str] = [script.header(n, line)]
+    for x in notes {
+        out.push(x)
+    }
+    dump_node(view_of(a, model), 0, mut out)
+    io.print(out.join("\n"))
+}
+
+/// Runs the program under the script given as the first command-line argument.
+pub fn run[M, G](a: App[M, G]) !fs !env !io {
+    var steps: List[script.Step] = []
+    let args = env.args()
+    if args.len() > 0 {
+        match fs.read_text(args[0]) {
+            ok(src) => steps = script.parse(src)
+            err(_) => io.print("cannot read the script {args[0]}")
+        }
+    }
+    var model = a.init
+    var pend: List[Pending[G]] = []
+    collect(a.init_cmd, mut pend)
+    show(a, model, 0, "start", [])
+    var acc = 0
+    var n = 0
+    for s in steps {
+        n += 1
+        var notes: List[Str] = []
+        let role = role_of(s.verb)
+        var msgs: List[G] = []
+        if not role.is_empty() {
+            let f = find(view_of(a, model), s.verb, s.target, s.arg)
+            if not f.exists {
+                notes.push("! no such widget: {role} \"{s.target}\"")
+            } else if not f.live {
+                notes.push("! ignored, disabled: {role} \"{s.target}\"")
+            } else {
+                match f.msg {
+                    some(m) => msgs.push(m)
+                    none => {}
+                }
+            }
+        } else if s.verb == "wait" {
+            acc += s.target.int_or(0)
+            var go = true
+            while go {
+                go = false
+                match ticks_of(a, model) {
+                    some(t) => {
+                        if t.0 > 0 and acc >= t.0 {
+                            acc -= t.0
+                            let r = update_of(a, model, t.1)
+                            model = r.0
+                            collect(r.1, mut pend)
+                            go = true
+                        }
+                    }
+                    none => acc = 0
+                }
+            }
+        } else if s.verb == "resolve" {
+            let ans = script.answer(s.arg)
+            var at = -1
+            var i = 0
+            while i < pend.len() {
+                if at < 0 and pend[i].url == s.target {
+                    at = i
+                }
+                i += 1
+            }
+            if at < 0 {
+                notes.push("! no pending fetch: {s.target}")
+            } else {
+                let p = pend[at]
+                pend.remove(at)
+                let on = p.on
+                msgs.push(on(if ans.0 {ok(ans.1)} else {err(ans.1)}))
+            }
+        } else {
+            notes.push("! unknown step: {s.line}")
+        }
+        for m in msgs {
+            let r = update_of(a, model, m)
+            model = r.0
+            collect(r.1, mut pend)
+        }
+        show(a, model, n, s.line, notes)
+    }
+}

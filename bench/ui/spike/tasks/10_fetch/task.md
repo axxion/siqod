@@ -1,0 +1,1 @@
+On start, fetch the URL `/greeting`. While waiting show the text `Loading...`. When it succeeds show `Hello: ` followed by the answer text. When it fails show `Failed: ` followed by the error message, and a button `Retry` that fetches the same URL again (and shows `Loading...` again).
