@@ -45,7 +45,7 @@ No shadowing: a name has one meaning per function (`let x` twice is an error). U
 | `Opt[T]` | `some(x)` or `none` |
 | `Res[T, E]` | `ok(x)` or `err(e)` |
 | `(A, B)` | tuples; `()` is unit |
-| `Shared[T]`, `Atomic[T]` | one value across tasks: `Shared.new(x)`: `get()`, `set(x)`, `update(\|v\| new)`, `read(\|v\| ..)` (no waiting inside); `Atomic.new(0)`: `load`, `store`, `add`, `swap`, `compare_exchange` |
+| `Shared[T]`, `Atomic[T]` | one value across tasks: `Shared.new(x)`: `get()`, `set(x)`, `update(\|v\| new)`, `modify(\|v\| (new, r))`, `read(\|v\| ..)` (no waiting inside); `Atomic.new(0)`: `load`, `store`, `add`, `swap`, `compare_exchange` |
 
 - No implicit conversions. Convert numbers with `x.to[Float]()`: floats truncate; a value that does not fit panics.
 - Integer literals never become floats (`2.0`, not `2`). Overflow, division by zero and out-of-bounds indexing panic; `a.wrap_add(b)`, `wrap_sub`, `wrap_mul` wrap instead.
@@ -281,12 +281,11 @@ Str:      len()  is_empty()  contains(s)  upper()  lower()  trim()  trim_start()
           chars() -> List[Char]  rev()  swapcase()  int()  parse_int() -> Opt[Int]  int_or(d)  parse_float()  float_or(d)  parse_radix(b)  pad_left(w)  pad_right(w)  zfill(w)
           starts_with(s)  ends_with(s)  replace(from, to)  repeat(n)  find(s) -> Opt[Int]
 Char:     is_digit()  is_alpha()  is_space()  is_upper()  is_lower()  upper()  lower()  swapcase()  digit() -> Int  code() -> Int  Char.from_code(n) -> Opt[Char]
-Map[K,V]: Map.new()  len()  m[k] (panics if absent)  m[k] = v  m[k] += d (starts at 0, "" or [])  get(k) -> Opt[V]  contains(k)  insert(k, v) -> Opt[V]
+Map[K,V]: (OrdMap: insertion order)  Map.new()  len()  m[k] (panics if absent)  m[k] = v  m[k] += d (starts at 0, "" or [])  get(k) -> Opt[V]  contains(k)  insert(k, v) -> Opt[V]
           remove(k) -> Opt[V]  keys()  values()  entries() -> List[(K, V)]
-OrdMap:   as Map, in insertion order
 Set[T]:   Set.new()  len()  contains(x)  insert(x) -> Bool  remove(x) -> Bool  to_list()
-Opt[T]:   unwrap()  expect(why)  unwrap_or(x)  is_some()  is_none()  ok_or(e)  map(f)  and_then(f)  or_else(f)  unwrap_or_else(f)  filter(f)  is_some_and(f)  ok_or_else(f)
-Res[T,E]: unwrap()  expect(why)  unwrap_or(x)  is_ok()  is_err()  ok() -> Opt[T]  err()  map(f)  map_err(f)  and_then(f)  or_else(f)  unwrap_or_else(f)  is_ok_and(f)
+Opt[T]:   unwrap()  expect(why)  unwrap_or(x)  is_some()  is_none()  ok_or(e)  map(f)  and_then(f)  or_else(f)  unwrap_or_else(f)  filter(f)  is_some_and(f)
+Res[T,E]: unwrap()  expect(why)  unwrap_or(x)  is_ok()  is_err()  ok() -> Opt[T]  err()  map(f)  map_err(f)  and_then(f)  or_else(f)  unwrap_or_else(f)
 numbers:  x.to[T]()   Int: abs()  min(b)  max(b)  pow(e)  gcd(b)  digits() -> List[Int]  radix(base) -> Str (base 2 to 36)  bin()  hex()
           Float: fixed(places) -> Str  floor()  ceil()  round()  abs()  ln()  exp()  powf(y) = x ** y
 ```
@@ -303,7 +302,7 @@ Use these, not loops: `xs.sum()`, `xs.prod()`, `xs.max_by(_.len())`, `xs.sort_by
 | `std.fs` | `read_text`, `write_text`, `append_text`, `read_bytes`, `write_bytes`, `remove`, `create_dir`, `list_dir` (all `Res[_, fs.Err]`), `exists(path) -> Bool`; `fs.Err` is `NotFound(path)`, `Denied(path)`, `Exists(path)`, `Other(path, message)` |
 | `std.time` | `now() -> time.Instant`, `elapsed(start) -> time.Duration`, `unix_millis()`, `sleep(d)` (all `!time`); `time.Duration.from_secs(n)` / `from_millis`, `d.secs()` / `millis()`, `plus`, `minus`; `later.since(earlier)` |
 | `std.json` | `parse(text) -> Res[json.Value, json.Err]`, `print(v) -> Str`; `encode(x) -> Str`, `decode[T](text) -> Res[T, json.Err]` for types with `@derive(Json)`, numbers, `Bool`, `Str`, lists, `Opt`; `json.Value` is `Null`, `Boolean(b)`, `Number(x)`, `Text(s)`, `Items(xs)`, `Fields(members)` with `get(key)`, `at(i)`, `as_int()`, `as_float()`, `as_text()`, `as_bool()` |
-| `std.task` | `task.scope(\|s\| ...)` waits for its tasks; `s.spawn(\|\| ...)`, `h.join()`; `task.channel()`; `par_map`. Waiting needs `!async`: `siq topic tasks` |
+| `std.task` | `task.scope(\|s\| ...)` waits for its tasks; `s.spawn(\|\| ...)`, `h.join()`; `task.channel()`, `task.channel_bounded(n)`; `par_map`. Waiting needs `!async`: `siq topic tasks` |
 | `std.math` | `PI`, `E`, `clamp`, `abs_float`, `sqrt` |
 | `std.net` | `connect(host, port)`, `listen(host, port)`; `c.read()`, `write(s)`, `close()`; `l.accept()`: `siq topic net` |
 | `std.http` | `get(url)`, `post(url, text)` -> `Res[http.Response, _]` (`status`, `text()`); `http.listen(host, port)?.serve(\|req\| http.reply(200, text))`: `siq topic net` |

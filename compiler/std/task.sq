@@ -17,7 +17,7 @@ id:Int
 pub struct Handle[T]{
 id:Int
 }
-/// An unbounded queue between tasks; values arrive in the order sent.
+/// A queue between tasks (unbounded, or bounded by `task.channel_bounded`); values arrive in the order sent.
 pub struct Channel[T]{
 id:Int
 }
@@ -45,11 +45,19 @@ task.sys_join(self.id)
 }
 /// A new channel.
 pub fn channel[T:Send]()->task.Channel[T]{
-task.Channel{id:task.sys_channel()}
+task.Channel{id:task.sys_channel(0)}
+}
+/// A new channel that holds at most `n` values (at least 1): `send` waits while it is full, so a fast producer
+/// cannot run ahead of a slow consumer.
+pub fn channel_bounded[T:Send](n:Int)->task.Channel[T]
+requires n>=1
+{
+task.Channel{id:task.sys_channel(n)}
 }
 impl[T]task.Channel[T]{
-/// Queues `value`. Sending on a closed channel panics.
+/// Queues `value`, first waiting while a bounded channel is full. Sending on a closed channel panics.
 pub fn send(self,value:T)!async{
+task.sys_send_wait(self.id)
 task.sys_send(self.id,task.sys_send_box(value))
 }
 /// The next value, waiting for one; `none` once the channel is closed and empty.
@@ -201,6 +209,9 @@ last:List[Int]
 count:List[Int]
 closed:List[Bool]
 receivers:List[Int]
+// Per channel: its bound (0: none) and the first task waiting to send (the channel is full).
+cap:List[Int]
+senders:List[Int]
 // Queue nodes: a boxed value and the next node; `free` chains the unused ones.
 value:List[Int]
 link:List[Int]
@@ -224,7 +235,7 @@ clock:|task.Turn,Int|->Int
 }
 const DEADLOCK="deadlock: every task is waiting"
 fn sys_fresh()->task.Sched{
-task.Sched{current:task.sys_zeros(65),running:0,deadlock:false,ready:[],head:0,active:[false],frame:[0],step:[|w,_k|w],release:[|_w,_k|{}],result:[0],done:[false],failed:[false],joined:[true],waiting:[false],scope:[-1],next:[-1],joiners:[-1],sibling:[-1],first:[],last:[],count:[],closed:[],receivers:[],value:[],link:[],free:-1,open:[],closers:[],oldest:[],newest:[],activity:-1,io:[],sockets:[],timers:[],until:[],clock:|_k,_ms|0}
+task.Sched{current:task.sys_zeros(65),running:0,deadlock:false,ready:[],head:0,active:[false],frame:[0],step:[|w,_k|w],release:[|_w,_k|{}],result:[0],done:[false],failed:[false],joined:[true],waiting:[false],scope:[-1],next:[-1],joiners:[-1],sibling:[-1],first:[],last:[],count:[],closed:[],receivers:[],cap:[],senders:[],value:[],link:[],free:-1,open:[],closers:[],oldest:[],newest:[],activity:-1,io:[],sockets:[],timers:[],until:[],clock:|_k,_ms|0}
 }
 fn sys_zeros(n:Int)->List[Int]{
 var out:List[Int]=[]
@@ -687,7 +698,7 @@ task.sys_put(own st)
 task.sys_block()
 }
 }
-fn sys_channel()->Int{
+fn sys_channel(cap:Int)->Int{
 var st=task.sys_state()
 let id=st.first.len()
 st.first.push(-1)
@@ -695,8 +706,26 @@ st.last.push(-1)
 st.count.push(0)
 st.closed.push(false)
 st.receivers.push(-1)
+st.cap.push(cap)
+st.senders.push(-1)
 task.sys_put(own st)
 id
+}
+/// Waits while the channel is bounded and full (and open).
+fn sys_send_wait(channel:Int)!async{
+loop{
+var st=task.sys_state()
+if st.cap[channel]==0 or st.count[channel]<st.cap[channel]or st.closed[channel]{
+task.sys_put(own st)
+return
+}
+let me=task.sys_me(st)
+st.next[me]=st.senders[channel]
+st.senders[channel]=me
+st.waiting[me]=true
+task.sys_put(own st)
+task.sys_block()
+}
 }
 fn sys_send(channel:Int,w:Int){
 var st=task.sys_state()
@@ -768,7 +797,9 @@ st.last[channel]=-1
 st.count[channel]-=1
 st.link[node]=st.free
 st.free=node
-task.sys_put(own st)
+let sender=st.senders[channel]
+st.senders[channel]=-1
+task.sys_put(own task.sys_wake(own st,sender))
 task.sys_unbox(w)
 }
 /// 1 when the channel has a value, 2 when it is open and empty, 0 when closed and empty.
@@ -791,6 +822,9 @@ task.sys_block()
 fn sys_close(channel:Int){
 var st=task.sys_state()
 st.closed[channel]=true
+let sender=st.senders[channel]
+st.senders[channel]=-1
+st=task.sys_wake(own st,sender)
 task.sys_put(own task.sys_wake_all(own st,channel))
 }
 fn sys_yield()!async{

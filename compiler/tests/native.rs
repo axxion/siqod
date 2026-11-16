@@ -448,6 +448,18 @@ fn task_failures_natively() {
     assert_eq!(code, 101, "{err}");
 }
 
+/// A bounded channel (`send` waits while it is full) and `Shared.modify`: the same on the interpreter, natively and
+/// on several threads; a sender on a full channel nobody reads is a deadlock.
+#[test]
+fn bounded_channels_and_shared_modify() {
+    let want = "sum 210 ahead at most true\n[100, 101, 102, 103, 104] 105\n2 [\"a\", \"b\"]\n";
+    assert_eq!(same("tasks_bounded", include_str!("lib/task_bounded.sq")), want);
+    on_threads("threads_bounded", include_str!("lib/task_bounded.sq"), want);
+    let (code, out, err) = run("tasks_full", "use std.io\nuse std.task\npub fn main() !io !async {\n    let full: task.Channel[Int] = task.channel_bounded(1)\n    full.send(1)\n    io.print(\"queued\")\n    full.send(2)\n    io.print(\"not reached\")\n}\n");
+    assert_eq!((code, out.replace("\r\n", "\n").as_str()), (101, "queued\n"), "{err}");
+    assert!(err.starts_with("error: deadlock: every task is waiting\n"), "{err}");
+}
+
 /// `select` and `par_map` natively: the interpreter's order, no leaks.
 #[test]
 fn select_natively() {

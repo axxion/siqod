@@ -40,10 +40,10 @@ print(pipe())
 ```
 
 - `task.scope(|s| ...)` returns its closure's value after waiting for the tasks it spawned (a closure sees copies of outer `var`s: return values instead of assigning); `s.spawn(|| ...)` returns a handle, `h.join()` its result. A failing task fails whoever joins it, or else its scope.
-- `task.channel()`: `send(x)`, `recv() -> Opt` (`none` once closed and empty), `close()`.
+- `task.channel()`: `send(x)`, `recv() -> Opt` (`none` once closed and empty), `close()`. `task.channel_bounded(n)` holds at most `n` values: `send` waits while it is full (a producer cannot run ahead of its consumer).
 - `task.yield_now()`, `task.sleep(ms)` (waits while other tasks run; `time.sleep` stops everything), `task.select(channels)`.
 - Data parallelism: `xs.par_map(f)`, `par_filter`, `par_reduce`.
 - `spawn` closures capture only `Send` values. A program in which every task waits stops with a deadlock error.
 - Tasks use all cores natively; `SIQ_THREADS=1` runs one thread (deterministic; always so in the interpreter, on `wasm` and `freestanding`).
-- `Shared.new(x)`: `get()`, `set(x)`, `update(|v| new)`, `read(|v| ..)` (no waiting inside). `Atomic.new(0)`: `load`, `store`, `add`, `swap`, `compare_exchange`.
+- `Shared.new(x)`: `get()`, `set(x)`, `update(|v| new)`, `modify(|v| (new, result)) -> result` (the change and a result in one step: `n.modify(|v| (v+1, v))` is a ticket counter), `read(|v| ..)` (no waiting inside). `Atomic.new(0)`: `load`, `store`, `add`, `swap`, `compare_exchange`.
 - Network waits take limits: `net.connect_within(host, port, ms)`, `c.with_timeout(ms)` fail with `net.Err.Timeout`.
