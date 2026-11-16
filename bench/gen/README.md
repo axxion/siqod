@@ -48,3 +48,7 @@ case and reports:
 
 Siqod solutions run on the interpreter (`siq run`), which checks the same
 semantics as native code. `eval.md` is the protocol for running real models.
+
+## 6.1 harness
+
+`eval61/` is the harness of the big measurement (100 tasks, five languages, up to four checks per run, scored mechanically); `eval61/PROTOCOL.md` is its protocol and `eval61/COST.md` its cost. This directory keeps the pilot.

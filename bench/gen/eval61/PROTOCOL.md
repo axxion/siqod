@@ -1,0 +1,169 @@
+# 6.1 phase A: the protocol of the big measurement
+
+Question: do models write Siqod with fewer tokens and fewer mistakes than Python, Rust, Go and TypeScript, and is the
+result fast and safe? This directory is the harness. It calls no model: the runs are launched by the orchestrator (a
+session with agents) and graded mechanically by the scripts here. `bench/gen/eval.md` and `run.py` are the pilot's
+protocol and stay as they are.
+
+## Layout
+
+| file | what |
+|---|---|
+| `tasks/NNN/task.md`, `cases.json` | the 100 tasks of the pilot, same numbers, same text, same cases, for every language |
+| `check.py` | the check command: one answer file against one task, one language |
+| `harness.py`, `wsl_worker.py` | compile and run, limits, measurements (Go runs in WSL through the worker) |
+| `prepare_run.py`, `finish_run.py`, `plan.py` | set up a run, grade a run, list the runs of a stage |
+| `prompt_<lang>.md` | the first message of a solver, five templates |
+| `score.py` | tables and CSV from a folder of graded runs (`--synthetic` writes fake runs to try it) |
+| `validate_refs.py`, `dry_run.py`, `reference/`, `selftest/` | proof that the runners work: reference answers, failing answers, a stdin task, an end-to-end run without a model |
+| `cost_model.py`, `COST.md` | the size of the matrix in tokens |
+| `build_tasks.py` | regenerates `tasks/` from `../tasks` (the pilot's files) |
+| `tools/package.json` | `npm install` here once for the TypeScript type checker (`node_modules` is not committed) |
+
+## Task format
+
+`tasks/NNN/task.md` is what a solver sees (at most 120 words; the longest is 64): a program that receives its input as
+command-line arguments and prints exactly one line. `cases.json`:
+
+```json
+{"id": "042", "slug": "transpose", "cases": [{"args": ["a", "b"], "stdin": "", "expected": "the line"}]}
+```
+
+`stdin` is given to the program's standard input (empty in the 100 tasks; the 30 larger tasks of 6.1 use it, and
+`selftest/stdin-sum` proves it in every language). The expected line is compared after removing trailing whitespace of
+the whole output (and `\r`); nothing else is normalised, so one wrong space fails. The cases are the pilot's, generated
+by the reference functions of `../make_tasks.py` and never typed by hand (`validate_refs.py --cases`: 100 of 100
+identical). 400 cases, 3 to 6 per task. A solver is never shown the cases, only the first failing one in a check message.
+
+## Runners (this machine, Windows 11 host)
+
+`check.py --task NNN --lang siqod|python|rust|go|ts --answer FILE [--log LOGDIR] [--json] [--out FILE] [--final]`
+
+| language | compile | run | versions (recorded in every graded run) |
+|---|---|---|---|
+| siqod | `siq check --brief` (the message a solver reads), then `siq build -o exe` (native) | the executable | siq 0.0.1 built by `bootstrap\bootstrap.ps1` into `bin\siq.exe`, or `SIQ=path` |
+| python | `py_compile` | `python -X utf8 answer.py ARGS` | Python 3.12.10 (Windows) |
+| rust | `rustc -O --edition 2021` (no cargo, std only) | the executable | rustc 1.99.1 |
+| ts | `tsc --noEmit --strict --erasableSyntaxOnly` (type check) | `node answer.ts ARGS` (Node strips the types) | node v24.22.1, TypeScript 5.9.3, @types/node 24.10.1 |
+| go | `go build` in WSL | the executable in WSL | go1.22.2 (Ubuntu apt `golang-go`, WSL2, python3 3.12.3 runs the worker) |
+
+Per case: a time limit of 10 s (default, `--time`) and a memory limit of 1024 MB (`--mem`). Windows: a job object limits the
+committed memory of the process tree and reports its peak (`peak_mb`, committed, not resident); Linux (Go): `RLIMIT_AS` of 4 GB
+(the Go runtime reserves address space) and the peak resident set from `wait4`. After two timed-out cases the remaining cases
+count as failed without running. Reported per call: compiled or not and the message, per case pass/fail with a one-line diff,
+wall seconds, CPU seconds and peak memory, source bytes, binary bytes, answer tokens, seconds of compile time.
+
+**TypeScript.** Node 24 runs `.ts` files by stripping the types and never checks them. Checking is what the solver would
+get from a compiler in the other statically typed languages, so the runner type-checks first with `tsc --strict` (installed
+by `npm install --prefix bench/gen/eval61/tools`: the npm registry only) and `--erasableSyntaxOnly` (no enums, namespaces or
+parameter properties: they would fail only when Node runs the file, after the check). Modules are `esnext`/`bundler`, so
+`import` and `require` (typed by `@types/node`) both type-check; `lib` is `es2022` without the DOM. If `tsc` is not installed
+the runner still runs and notes that the types were not checked (`--no-typecheck` does the same on purpose). Not checked
+types would make TypeScript look better than a typed language on first try, so the default is checked.
+
+**Performance axis, read with care.** The 100 tasks run for milliseconds, so the times are dominated by process
+start-up: here a Windows process costs 100 to 400 ms of wall clock (Defender), a WSL process 5 ms. Go runs in WSL, the others
+on Windows, so wall times of Go against the rest are not comparable; CPU seconds (user + kernel of the job) are less affected
+but still carry the start-up of a runtime (Python 0.1 s, Node 0.3 s, native 0). The tables give both and say so. A
+meaningful time comparison needs programs that compute: the 30 larger tasks (6.1, `bench/gen/eval61_large`) and a rerun of
+the final answers on one OS (phase B: build Siqod for `--target linux` and run all five in WSL).
+
+## Solver protocol
+
+One fresh agent per (task, language, model). Everything it has is in its scratch directory `RUN/work/`, made by
+`prepare_run.py`, outside the repository (default `%TEMP%\t61runs\MODEL\LANG\TASK\`):
+
+* its instruction, `RUN/prompt.md`: the rules, the language and version, the task text, and for Siqod the core of the
+  specification (`spec/core.md`, 1,286 tokens);
+* `check.py` (no arguments): checks `answer.<ext>` of the current directory for this task and language, logging to `RUN/log/`;
+* for Siqod only `siq.py`: `python siq.py topic list|NAME`, `api std.NAME`, `explain CODE`, `ctx FILE SYMBOL` (any other command is
+  refused). Every call is logged with the size of what it printed.
+
+Rules the prompt states and the orchestrator audits:
+
+1. Only the scratch directory: no reading of the repository, the references, other tasks or other runs' answers, no web.
+   The scratch directory is outside the repository so that a stray relative path does not find them. The wrappers contain the
+   absolute path of the harness (they have to); an agent that opens them has broken the rule. The orchestrator greps the
+   agent's tool calls for paths outside `work/` and records a hit with `finish_run.py --violation TEXT`: such a run is
+   excluded from the tables (`score.py --keep-violations` includes them) and rerun.
+2. One source file `answer.<ext>`. The only way to run it is the check command: no compiler, interpreter or `siq run` of its own.
+3. At most 4 check calls (a 5th is refused by the script and not counted). The first call is the first-try score; calls 2 to 4 are
+   repairs. It stops at the first `PASS` or after the 4th call and replies `DONE`. The final answer is the file as the last check
+   saw it (copied to `RUN/log/answers/NN.<ext>`); an edit after the last check is flagged `unchecked_edit` and not graded.
+4. What a check prints: `PASS: all N cases`, or `COMPILE ERROR` with the compiler's message (Siqod: `siq check --brief`, other
+   languages: the raw compiler or interpreter message, at most 1,800 characters, paths of the scratch directory removed), or `FAIL: p of N cases pass`
+   with the arguments, the expected line, the line printed (and the first difference), the exit code and the end of stderr of the
+   first failing case only. Never the other cases or the expected output of a passing one.
+
+Model settings: the same model id, effort and sampling for every task and language of a model; no extra tools beyond file
+read/write/edit and one shell command pattern (`python check.py`, `python siq.py ...`); no memory, no earlier conversation.
+
+## What is recorded (RUN/result.json, written by `finish_run.py`)
+
+From the logs: `first_pass` (the first check passed every case), `solved` (some check passed: within 3 repairs), `solved_at`,
+`checks`, `first_compiled`, partial credit `first_cases_passed` / `best_cases_passed` / `final_cases_passed` of `cases_total`,
+`answer_tokens_first` and `answer_tokens_final` (tiktoken `cl100k_base` of the answer file), `read_tokens` (the first message
+including the spec and the task, plus every check message, plus every documentation lookup) and `write_tokens` (the answer file
+as written for each check, summed), `harness_tokens` = both, `codes` (what each failing check was: the first line of the compiler
+message, or `wrong-output`).
+
+From the orchestrator, from the agent's own usage record: `--in --out --total --cache-read --turns --seconds`. They are stored
+as given and not interpreted; the tables show the agent total where all runs have it.
+
+From the final grading call (`check.py --final`, the first passing answer, or the last one if none passed; each case run 3 times, the fastest counts;
+not counted among the solver's checks): `perf` = CPU seconds, wall seconds, peak memory, source bytes, binary bytes, valid only if
+every case passed; and the toolchain versions.
+
+## Scoring
+
+* **First-try pass rate**: runs whose first check passed every case, over all runs (an unsolved run counts as a miss; Wilson 95% interval).
+* **Within 3 repairs**: runs with any passing check among the 4.
+* **Partial credit**: for each run the best check's passed cases over its cases, averaged: a program that compiles and gets 3 of 4 cases is
+  better than one that does not compile (reported next to the pass rates, never instead of them). A compile error scores 0 for that check.
+* **Tokens**: the answer's tokens (median and mean over the solved runs); `harness` tokens per run and per solved task (all the tokens of
+  the runs of a group over the number that solved); the agent's total where recorded. Siqod's spec is in `read_tokens` of every Siqod run,
+  and shown separately (`spec`), so the "tokens read" cost of the language is visible, not hidden.
+* **Time and memory**: only for solved runs, per task the best over models of each language, relative to the best language of that task,
+  geometric mean over tasks solved in at least two languages (floors of 5 ms and 1 MB against noise).
+* A task is **solved in a language** only by passing every case; no manual judgement.
+
+## Fairness notes
+
+* Siqod gets its spec in the prompt (1,286 tokens plus the sheets it asks for) and the other languages get nothing, since the models know
+  Python, Rust, Go and TypeScript from training and do not know Siqod. The spec is counted in Siqod's tokens; the table shows answer
+  tokens (what a model writes, spec excluded) and the total per solved task (spec included).
+* Every language gets the same task text, the same cases, the same 4 checks, the same limits and a prompt of the same shape; only the
+  language note differs (version, how the file is built and run). No hints about how to read arguments in any language.
+* Siqod's first language-specific check is `siq check --brief` and then a native build: the same two stages (front end, then back end)
+  that rustc and go have; its messages carry the compiler's own fix suggestions, which is a feature of the language and is part of what is
+  measured. Python's compile check is only a syntax check, so most Python errors appear as failing cases with a traceback.
+* TypeScript is type-checked with `--strict` (see above); Rust is compiled with `-O`, so a borrow-checker error costs a check call, as it would.
+* Siqod is new and the models are not trained on it: the result is a lower bound for what a model that has seen it would do, but
+  the language was designed by the same family of models, a bias that cannot be measured here (state it with the result).
+* The tasks are short and algorithmic, most of them in a few lines of Python; they do not test large-program skills (the 30 larger tasks do).
+* Tokens are counted with one tokenizer (`cl100k_base`) for every language: the models' own tokenizers differ, so absolute counts are
+  approximate and ratios between languages are what is compared. The agent's own usage record is the real cost.
+* A first-try rate and a within-3 rate of runs with a sample of one per cell is noisy: read the intervals; compare languages over 100 tasks and two models,
+  not single tasks.
+
+## Stages and how to launch
+
+```
+python bench/gen/eval61/plan.py --stage 0 --models sonnet --root D:\t61runs --prepare    # 15 runs: the smoke test
+```
+
+prints one JSON line per run with `work` (the agent's working directory) and `prompt` (its whole instruction). For each line:
+start a fresh agent with the text of `prompt` as its prompt and `work` as its working directory (tools: read, write, edit, and the shell
+for `python check.py` / `python siq.py ...` only); when it stops, read its usage record and run
+
+```
+python bench/gen/eval61/finish_run.py RUN --in N --out N --total N --cache-read N --turns N --seconds S [--violation TEXT]
+python bench/gen/eval61/score.py D:\t61runs --csv D:\t61runs\scores --matrix
+```
+
+`plan.py --status` counts prepared, graded and pending runs; a stage skips what is graded, so stages can be resumed and extended.
+The order is in `COST.md`: stage 0 (3 tasks, 15 runs) to prove the launch and the audit, stage 1 (20 tasks, every fifth, 100 runs) to
+calibrate the cost, the time per run and the first-try rates (and to decide whether the prompt needs a fix before the rest), stage 2
+the 100 tasks for every language and model. A change of a prompt, a check message or a limit after stage 1 means the stage is rerun.
+`dry_run.py` plays the whole protocol with canned answers; `score.py --synthetic DIR` shows the tables with fake runs.
+After a language change, rerun only the Siqod column (`--langs siqod`) with the same models and tasks and keep the old folder for comparison.
