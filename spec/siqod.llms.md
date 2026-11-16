@@ -27,7 +27,7 @@ Top-level statements are the body of `main` (then no `fn main`); items may come 
 ## Names
 
 Enforced: types, traits and variants are `PascalCase`; functions, values, fields and modules `snake_case`; constants `SCREAMING_CASE`.
-No shadowing of locals (`let x` twice is an error; a module-level function name may be reused). Unused bindings warn; prefix with `_`.
+No shadowing (`let x` twice is an error; a local may reuse a function's name). Unused bindings warn; prefix with `_`.
 
 ## Values and types
 
@@ -276,16 +276,16 @@ List[T]:  with_capacity(n)  len()  is_empty()  push(x)  pop() -> Opt[T]  get(i) 
           (ordered T) min() max() -> Opt[T]  sorted()  unique()  counts() -> Map[T, Int]
           (equatable T) runs() -> List[(T, Int)]   (Int, Float) sum()  prod()   List[Str]: ints()  concat()
 Str:      len()  is_empty()  contains(s)  upper()  lower()  trim()  trim_start()  trim_end()  strip_prefix(p)  strip_suffix(s) -> Opt[Str]  split(sep) -> List[Str]
-          chars() -> List[Char]  rev()  swapcase()  int()  parse_int() -> Opt[Int]  int_or(d)  parse_float()  float_or(d)  parse_radix(b)  pad_left(w)  pad_right(w)  zfill(w)
+          chars() -> List[Char]  rev()  swapcase()  int()  parse_int() -> Opt[Int]  int_or(d)  parse_float()  float_or(d)  pad_left(w)  pad_right(w)  zfill(w)
           starts_with(s)  ends_with(s)  replace(from, to)  repeat(n)  find(s) -> Opt[Int]
 Char:     is_digit()  is_alpha()  is_space()  is_upper()  is_lower()  upper()  lower()  swapcase()  digit() -> Int  code() -> Int  Char.from_code(n) -> Opt[Char]
-Map[K,V]: (OrdMap: insertion order)  Map.new()  len()  m[k] (panics if absent)  m[k] = v  m[k] += d (starts at 0, "" or [])  get(k) -> Opt[V]  contains(k)  insert(k, v) -> Opt[V]
+Map[K,V]: Map.new()  len()  m[k] (panics if absent)  m[k] = v  m[k] += d (starts at 0, "" or [])  get(k) -> Opt[V]  contains(k)  insert(k, v) -> Opt[V]
           remove(k) -> Opt[V]  keys()  values()  entries() -> List[(K, V)]
 Set[T]:   Set.new()  len()  contains(x)  insert(x) -> Bool  remove(x) -> Bool  to_list()
-Opt[T]:   unwrap()  expect(why)  unwrap_or(x)  is_some()  is_none()  ok_or(e)  map(f)  and_then(f)  or_else(f)  unwrap_or_else(f)  filter(f)  is_some_and(f)
-Res[T,E]: unwrap()  expect(why)  unwrap_or(x)  is_ok()  is_err()  ok() -> Opt[T]  err()  map(f)  map_err(f)  and_then(f)  or_else(f)  unwrap_or_else(f)
-numbers:  x.to[T]()   Int: abs()  min(b)  max(b)  pow(e)  gcd(b)  digits() -> List[Int]  radix(base) -> Str (base 2 to 36)  bin()  hex()
-          Float: fixed(places) -> Str  floor()  ceil()  round()  abs()  ln()  exp()  powf(y) = x ** y
+Opt[T]:   unwrap()  expect(why)  unwrap_or(x)  is_some()  is_none()  ok_or(e)  map(f)  and_then(f)  unwrap_or_else(f)  filter(f)
+Res[T,E]: unwrap()  expect(why)  unwrap_or(x)  is_ok()  is_err()  ok() -> Opt[T]  err()  map(f)  map_err(f)  and_then(f)  unwrap_or_else(f)
+numbers:  x.to[T]()   Int: abs()  min(b)  max(b)  pow(e)  gcd(b)  digits() -> List[Int]  radix(base) -> Str  bin()  hex()
+          Float: fixed(n) -> Str  floor()  ceil()  round()  ln()  exp()  powf(y)
 ```
 
 Use these, not loops: `xs.sum()`, `xs.prod()`, `xs.max_by(_.len())`, `xs.sort_by(_.1)`, `abs(n)`. A `Set` or `Map` may have tuple keys (grids): `seen.insert((y, x))`.
@@ -295,8 +295,8 @@ Use these, not loops: `xs.sum()`, `xs.prod()`, `xs.max_by(_.len())`, `xs.sort_by
 
 | Module | Members |
 |---|---|
-| `std.io` | `print(text)`, `eprint(text)`, `write(text)` (no newline), `read_line() -> Opt[Str]`, `read_all()`, `lines()`; `!io` |
-| `std.proc` | `proc.exit(code)`; `main` may return `Res` (an `err` is printed, status 1) |
+| `std.io` | `print(text)`, `eprint(text)`, `write(text)`, `read_line() -> Opt[Str]`, `read_all()`, `lines()`; `!io` |
+| `std.proc` | `exit(code)`; a `main` returning a `Res` ends with status 1 on `err` |
 | `std.env` | `args() -> List[Str]`, `get(name) -> Opt[Str]` |
 | `std.fs` | `read_text`, `write_text`, `append_text`, `read_bytes`, `write_bytes`, `remove`, `create_dir`, `list_dir` (all `Res[_, fs.Err]`), `exists(path) -> Bool`; `fs.Err` is `NotFound(path)`, `Denied(path)`, `Exists(path)`, `Other(path, message)` |
 | `std.time` | `now() -> time.Instant`, `elapsed(start) -> time.Duration`, `unix_millis()`, `sleep(d)` (all `!time`); `time.Duration.from_secs(n)` / `from_millis`, `d.secs()` / `millis()`, `plus`, `minus`; `later.since(earlier)` |

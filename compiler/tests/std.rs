@@ -723,7 +723,9 @@ fn power_traps_and_misuse_of_the_new_operators() {
     // Misuse is reported with a teaching message.
     assert_eq!(codes("fn f(a: Str, b: Int) -> Str {\n    a + b\n}\n"), vec!["E0401"]);
     assert_eq!(codes("fn f(a: Str) -> Str {\n    a - a\n}\n"), vec!["E0401"]);
-    assert_eq!(codes("fn f(a: Float, b: Float) -> Float {\n    a ** b\n}\n"), vec!["E0400"]);
+    // A `Float` power takes an `Int` or a `Float` exponent (`powi`, `powf`), nothing else.
+    assert!(codes("fn f(a: Float, b: Float) -> Float {\n    a ** b\n}\n").is_empty());
+    assert_eq!(codes("fn f(a: Float, b: Str) -> Float {\n    a ** b\n}\n"), vec!["E0400"]);
     assert_eq!(codes("fn f(a: I32) -> I32 {\n    a ** 2\n}\n"), vec!["E0401"]);
     assert_eq!(codes("fn f(a: List[Int], b: List[Str]) -> List[Int] {\n    a + b\n}\n"), vec!["E0400"]);
     assert_eq!(codes("fn f(a: List[Int], b: List[Int]) -> List[Int] {\n    a * b\n}\n"), vec!["E0400"]);

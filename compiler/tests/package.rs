@@ -224,7 +224,7 @@ fn checking_several_files_of_a_package_prints_each_error_once() {
 #[test]
 fn a_local_may_reuse_the_name_of_a_function() {
     let m = "pub fn total(xs: List[Int]) -> Int {\n    xs.sum()\n}\n\npub fn show(total: Int) -> Str {\n    let count = total + 1\n    \"t={total} c={count}\"\n}\n\npub fn count() -> Int {\n    9\n}\n";
-    let app = "use pkg.m\n\npub fn main() {\n    let total = m.total([1, 2, 3])\n    print(m.show(total))\n    print(m.count())\n}\n";
+    let app = "use pkg.m\n\npub fn main() !io {\n    let total = m.total([1, 2, 3])\n    print(m.show(total))\n    print(m.count())\n}\n";
     let pkg = package("local_names", &[("src/main.sq", app), ("src/m.sq", m)]);
     let out = siq(&pkg, &["run"]);
     assert_eq!(text(&out.stdout).replace("\r\n", "\n"), "t=6 c=7\n9\n", "{}", text(&out.stderr));
