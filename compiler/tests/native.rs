@@ -489,6 +489,13 @@ fn text_and_number_formatting() {
     assert_eq!(out, include_str!("lib/text_numbers.out").replace("\r\n", "\n"));
 }
 
+/// `OrdMap` (insertion order, `m[k]=v`, `m[k]+=d`, removals) and `m[k] += [x]` on a `Map` of lists of structs without `Default`.
+#[test]
+fn ordered_maps_and_list_defaults() {
+    let out = same("ord-map", include_str!("lib/ord_map.sq"));
+    assert_eq!(out, include_str!("lib/ord_map.out").replace("\r\n", "\n"));
+}
+
 #[test]
 fn sorting_maps_and_sets() {
     let out = same("sort-map-set", include_str!("lib/sort_map_set.sq"));
