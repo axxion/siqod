@@ -387,6 +387,52 @@ fn c_callbacks_on_linux_arm64() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `@layout(c)` structs by value (5.6c5d) under AAPCS64 (Linux): the sample of `tests/ffi_abi` (40 shapes, calls into a C
+/// library and callbacks from it, see `ffi_abi.rs`) built for the target, with the C library built for AArch64, and run where
+/// the target runs (`qemu-aarch64` with the C library of the cross toolchain).
+#[test]
+fn structs_by_value_on_linux_arm64() {
+    let Some(runner) = runner().filter(|r| runs_c(r)) else {
+        eprintln!("skipped: no AArch64 Linux host and no qemu-aarch64 with an AArch64 C library");
+        return;
+    };
+    let cc = if runner.is_empty() { "cc" } else { "aarch64-linux-gnu-gcc" };
+    if !Command::new(cc).arg("--version").output().is_ok_and(|o| o.status.success()) {
+        eprintln!("skipped: no `{cc}`");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("siqod-arm64-abi-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ffi_abi");
+    let lib = dir.join("libabi.so");
+    let built = Command::new(cc).args(["-shared", "-fPIC", "-O1", "-w", "-o"]).arg(&lib).arg(root.join("sample_posix.c")).output().unwrap();
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    let text = std::fs::read_to_string(root.join("sample_posix.sq")).unwrap().replace("
+", "
+");
+    let image = executable(&text, "ffi-abi.sq", "linux-arm64", true, false).unwrap().unwrap();
+    check_image("ffi-abi", &image);
+    let exe = dir.join("ffi-abi");
+    write_exe(&exe, &image);
+    let mut c = match runner.split_first() {
+        None => {
+            let mut c = Command::new(&exe);
+            c.env("SIQ_ABI_LIB", &lib);
+            c
+        }
+        Some((q, rest)) => {
+            let mut c = Command::new(q);
+            c.args(rest).arg("-E").arg(format!("SIQ_ABI_LIB={}", lib.display())).arg(&exe);
+            c
+        }
+    };
+    c.current_dir(&dir);
+    let out = output(c);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "ok 40
+", "{}", String::from_utf8_lossy(&out.stderr));
+}
+
 /// The Siqod compiler built for AArch64 Linux (it calls C for `lsp`, so the image is dynamically
 /// linked) compiles itself there into the bytes it was made of (the compiler under test's build of it for
 /// the target). About two minutes under qemu-user.

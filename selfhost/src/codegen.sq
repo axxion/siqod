@@ -9,6 +9,7 @@
 use pkg.asmtext
 use pkg.sir
 use pkg.tyctx
+use pkg.cabi
 use pkg.types
 use pkg.lower
 use pkg.rc
@@ -205,6 +206,31 @@ ni+=1
 true
 }
 // Argument registers for a parameter list, or `none` when it needs the stack.
+// Is `t` a `@layout(c)` struct that is `@packed`, or has one inside?
+fn packed_c(cx:tyctx.Cx,t:types.Ty)->Bool{
+match t{
+TAdt(id,_)=>{
+let def=cx.adts[id]
+if def.c_layout==some(true){
+return true
+}
+match def.kind{
+StructKind(flds)=>{
+if def.c_layout.is_some(){
+for f in flds{
+if packed_c(cx,f.ty){
+return true
+}
+}
+}
+}
+_=>{}
+}
+false
+}
+_=>false
+}
+}
 fn classify_locs(tys:List[types.Ty])->Opt[List[Loc]]{
 var ni=0
 var nf=0
@@ -544,7 +570,28 @@ if not(has_rt and builtin_supported(cx,f,n,args,v.ty)){
 return some("`{inst_name(i)}` is not supported natively yet")
 }
 }
-ICallExtern(n,_)=>{
+ICallExtern(n,xs)=>{
+if cx.c_layout(v.ty).is_some()or xs.any(|x|cx.c_layout(f.ty(x)).is_some()){
+if packed_c(cx,v.ty)or xs.any(|x|packed_c(cx,f.ty(x))){
+return some("a `@packed` struct cannot cross by value: C passes it in memory in ways that differ between compilers")
+}
+var sig=n
+if sig.starts_with("*"){
+sig=sig.byte_slice(1,sig.byte_len())
+}
+match sig.find("="){
+some(at)=>sig=sig.byte_slice(0,at)
+none=>{}
+}
+match cx.fns.get(sig){
+some(sg)=>{
+if sg.variadic{
+return some("`{sig}` is a variadic C function: a `@layout(c)` struct cannot cross by value in or beside its `...`")
+}
+}
+none=>{}
+}
+}
 if n.starts_with("host:"){
 return some("the function of the page `{n.byte_slice(5,n.byte_len())}` (`extern \"host\"`) exists only on `--target wasm`")
 }
@@ -6110,23 +6157,118 @@ self.dup_inline(w)
 }
 self.store(v,w)
 }
-fn ptr_read(mut self,v:Int,args:List[Int]){
-let t=self.f.ty(v)
+// ------------------------------------------------------------ C aggregates (5.6c5d)
+// How many nested objects deep a `@layout(c)` struct goes (the number of spill slots `c_read` needs).
+fn c_depth(self,t:types.Ty)->Int{
+var d=0
 match self.cx.c_layout(t){
-some(layout)=>{
-// Fields go from their C offsets into the object's 8-byte slots.
+some(l)=>{
+for f in l.fields{
+if self.cx.c_layout(f.1).is_some(){
+let n=1+self.c_depth(f.1)
+if n>d{
+d=n
+}
+}
+}
+}
+none=>{}
+}
+d
+}
+// rax = a new object of the `@layout(c)` struct `t`, read from the C memory at `base+disp` (`base`: the value `bv`, or the stack
+// pointer when `bv` is -1). Nested structs are objects of their own: the outer one waits in the slot `depth` of the 16-byte
+// aligned area at `spill` above the stack pointer. Every register but rsp is changed.
+fn c_read(mut self,t:types.Ty,bv:Int,disp:Int,spill:Int,depth:Int){
+let layout=match self.cx.c_layout(t){
+some(l)=>l
+none=>return
+}
 self.alloc_obj(8+8*layout.fields.len())
-self.load(RCX,args[0])
 for k in 0..layout.fields.len(){
 let off=layout.fields[k].0
 let ft=layout.fields[k].1
-self.load_scalar(ft,x64.mem_base(RCX,off),RDX,FSCRATCH)
+if self.cx.c_layout(ft).is_some(){
+self.a.store(B64,x64.mem_base(RSP,spill+8*depth),RAX)
+self.c_read(ft,bv,disp+off,spill,depth+1)
+self.a.load(B64,RCX,x64.mem_base(RSP,spill+8*depth))
+self.a.store(B64,x64.mem_base(RCX,8+8*k),RAX)
+self.a.mov_rr(B64,RAX,RCX)
+}else{
+var at=x64.mem_base(RSP,disp+off)
+if bv>=0{
+self.load(RCX,bv)
+at=x64.mem_base(RCX,disp+off)
+}
+self.load_scalar(ft,at,RDX,FSCRATCH)
 let slot=x64.mem_base(RAX,8+8*k)
 if is_float_ty(ft){
 self.a.movsd_store(slot,FSCRATCH)
 }else{
 self.a.store(B64,slot,RDX)
 }
+}
+}
+}
+// The `@layout(c)` struct `t` held by the value `ov` (the object reached through the slots `path`), written as C memory at
+// `base+disp` (`base`: the value `bv`, or the stack pointer when `bv` is -1). Changes rax, rcx, rdx and the scratch float register.
+fn c_write(mut self,t:types.Ty,ov:Int,oslot:Int,path:List[Int],bv:Int,disp:Int){
+let layout=match self.cx.c_layout(t){
+some(l)=>l
+none=>return
+}
+for k in 0..layout.fields.len(){
+let off=layout.fields[k].0
+let ft=layout.fields[k].1
+if self.cx.c_layout(ft).is_some(){
+var inner=path
+inner.push(k)
+self.c_write(ft,ov,oslot,inner,bv,disp+off)
+}else{
+if ov>=0{
+self.load(RAX,ov)
+}else{
+self.a.load(B64,RAX,x64.mem_base(RSP,oslot))
+}
+for p in path{
+self.a.load(B64,RAX,x64.mem_base(RAX,8+8*p))
+}
+let slot=x64.mem_base(RAX,8+8*k)
+var at=x64.mem_base(RSP,disp+off)
+if bv>=0{
+self.load(RCX,bv)
+at=x64.mem_base(RCX,disp+off)
+}
+match ft{
+TFloat(fl)=>{
+self.a.movsd_load(FSCRATCH,slot)
+if fl==types.FloatTy.F32{
+self.a.cvtsd2ss(FSCRATCH,FSCRATCH)
+self.a.movss_store(at,FSCRATCH)
+}else{
+self.a.movsd_store(at,FSCRATCH)
+}
+}
+_=>{
+self.a.load(B64,RDX,slot)
+self.a.store(byte_size(self.cx.scalar_size(ft).unwrap_or(8)),at,RDX)
+}
+}
+}
+}
+}
+fn ptr_read(mut self,v:Int,args:List[Int]){
+let t=self.f.ty(v)
+match self.cx.c_layout(t){
+some(_)=>{
+// The fields go from their C offsets into the object's 8-byte slots (a nested struct is an object of its own).
+let spill=16*((self.c_depth(t)*8+15)/16)
+if spill>0{
+self.a.alu_ri(x64.ALU_SUB,B64,RSP,spill)
+}
+self.c_read(t,args[0],0,0,0)
+if spill>0{
+self.a.alu_ri(x64.ALU_ADD,B64,RSP,spill)
 }
 self.store(v,RAX)
 return
@@ -6163,30 +6305,8 @@ self.store(v,RAX)
 fn ptr_write(mut self,v:Int,args:List[Int]){
 let t=self.f.ty(args[1])
 match self.cx.c_layout(t){
-some(layout)=>{
-self.load(RAX,args[1])
-self.load(RCX,args[0])
-for k in 0..layout.fields.len(){
-let off=layout.fields[k].0
-let ft=layout.fields[k].1
-let slot=x64.mem_base(RAX,8+8*k)
-let at=x64.mem_base(RCX,off)
-match ft{
-TFloat(fl)=>{
-self.a.movsd_load(FSCRATCH,slot)
-if fl==types.FloatTy.F32{
-self.a.cvtsd2ss(FSCRATCH,FSCRATCH)
-self.a.movss_store(at,FSCRATCH)
-}else{
-self.a.movsd_store(at,FSCRATCH)
-}
-}
-_=>{
-self.a.load(B64,RDX,slot)
-self.a.store(byte_size(self.cx.scalar_size(ft).unwrap_or(8)),at,RDX)
-}
-}
-}
+some(_)=>{
+self.c_write(t,args[1],0,[],args[0],0)
 self.a.mov_ri(RAX,0)
 self.store(v,RAX)
 return
@@ -6676,6 +6796,11 @@ name=name0.byte_slice(1,name0.byte_len())
 self.ind=args0[0]
 args=slice(args0,1,args0.len())
 let fixed=args.len()
+if self.has_agg(v,args){
+self.call_agg(x64.mem_base(RAX,0),v,args)
+self.ind=-1
+return
+}
 if self.target==TARGET_WINDOWS{
 self.call_win64(x64.mem_base(RAX,0),args,fixed)
 }else if self.target==TARGET_MACOS{
@@ -6711,6 +6836,10 @@ index=self.imports.len()-1
 }
 let base=if self.target==TARGET_WINDOWS{runtime.windows_imports().len()}else if self.target==TARGET_MACOS{runtime.macos_imports().len()}else if self.target==TARGET_ANDROID_X64 or self.target==TARGET_ANDROID_ARM64{runtime.android_imports().len()}else{0}
 let slot=x64.Mem.MSym(base+index)
+if self.has_agg(v,args){
+self.call_agg(slot,v,args)
+return
+}
 // The arguments of a variadic function after its parameters (`...`).
 let fixed=match self.cx.fns.get(sig_name){
 some(s)=>if s.variadic{s.params.len()}else{args.len()}
@@ -6727,6 +6856,204 @@ self.call_aapcs64(slot,args,args.len(),false,fixed)
 self.call_sysv(slot,args,fixed)
 }
 self.foreign_result(v)
+}
+// ------------------------------------------------------------ C aggregates by value (5.6c5d)
+// Does the call have a `@layout(c)` struct as an argument or as its result?
+fn has_agg(self,v:Int,args:List[Int])->Bool{
+if self.cx.c_layout(self.f.ty(v)).is_some(){
+return true
+}
+for a in args{
+if self.cx.c_layout(self.f.ty(a)).is_some(){
+return true
+}
+}
+false
+}
+fn agg_abi(self)->Int{
+if self.target==TARGET_WINDOWS{
+cabi.ABI_WIN
+}else if self.target==TARGET_MACOS{
+cabi.ABI_DARWIN
+}else if self.target==TARGET_LINUX_ARM64 or self.target==TARGET_ANDROID_ARM64{
+cabi.ABI_AAPCS
+}else{
+cabi.ABI_SYSV
+}
+}
+// The integer registers of the C convention, by their order.
+fn c_iregs(self,abi:Int)->List[Int]{
+if abi==cabi.ABI_WIN{
+[RCX,RDX,R8,R9]
+}else if abi==cabi.ABI_SYSV{
+int_args()
+}else{
+[7,6,2,1,8,9,10,11]
+}
+}
+// `size` bytes from the image at `from` to the stack at `to` (both above rsp), through rax.
+fn copy_bytes(mut self,from:Int,to:Int,size:Int){
+var done=0
+while done<size{
+let left=size-done
+let n=if left>=8{8}else if left>=4{4}else if left>=2{2}else{1}
+self.a.load(byte_size(n),RAX,x64.mem_base(RSP,from+done))
+self.a.store(byte_size(n),x64.mem_base(RSP,to+done),RAX)
+done+=n
+}
+}
+// A call of C with `@layout(c)` structs by value or as the result, by the plan of `cabi`: the structs are written as C
+// memory in the frame of the call, and the pieces of each go to the registers and the stack the convention names; a
+// result in registers is stored to the frame and read as a new object.
+fn call_agg(mut self,slot:x64.Mem,v:Int,args:List[Int]){
+let abi=self.agg_abi()
+let win=abi==cabi.ABI_WIN
+let arm=self.a.arm
+let dummy=cabi.Param{kind:0,size:8,shape:cabi.empty_shape()}
+var params:List[cabi.Param]=[]
+for a in args{
+params.push(cabi.param_of(self.cx,self.f.ty(a)).unwrap_or(dummy))
+}
+let rt=self.f.ty(v)
+let ret=cabi.shape_of(self.cx,rt)
+let cp=cabi.plan(abi,params,ret)
+let sbase=if win{32}else{0}
+var at=sbase+cp.stack
+var imgs:List[Int]=[]
+for p in params{
+if p.kind==3{
+imgs.push(at)
+at+=(p.size+7)/8*8
+}else{
+imgs.push(-1)
+}
+}
+var resimg=-1
+if ret.is_some(){
+resimg=at
+at+=(ret.unwrap_or(dummy).size+7)/8*8
+}
+let eight=at
+at+=8
+let spill=(at+15)&-16
+let frame=spill+16*((self.c_depth(rt)*8+15)/16)
+self.a.alu_ri(x64.ALU_SUB,B64,RSP,frame)
+for k in 0..args.len(){
+if params[k].kind==3{
+self.c_write(self.f.ty(args[k]),args[k],0,[],-1,imgs[k])
+}
+}
+let iregs=self.c_iregs(abi)
+// The stack: scalars, copies of structs and addresses of the copies.
+for k in 0..args.len(){
+for pc in cp.args[k]{
+let to=x64.mem_base(RSP,sbase+pc.reg)
+if pc.cls==6{
+self.load(SCRATCH,args[k])
+self.a.store(byte_size(pc.size),to,SCRATCH)
+}else if pc.cls==7{
+self.fload(FSCRATCH,args[k])
+if pc.size==4{
+self.a.cvtsd2ss(FSCRATCH,FSCRATCH)
+self.a.movss_store(to,FSCRATCH)
+}else{
+self.a.movsd_store(to,FSCRATCH)
+}
+}else if pc.cls==3{
+self.copy_bytes(imgs[k]+pc.off,sbase+pc.reg,pc.size)
+}else if pc.cls==5{
+self.a.lea(RAX,x64.mem_base(RSP,imgs[k]))
+self.a.store(B64,to,RAX)
+}
+}
+}
+// The scalars in registers.
+var moves:List[(Loc,Loc,Bool)]=[]
+var narrow:List[Int]=[]
+var waits=-1
+for k in 0..args.len(){
+for pc in cp.args[k]{
+if pc.off==-1 and pc.cls<=2{
+if pc.cls==0{
+if pc.reg==7 and arm{
+self.load(SCRATCH,args[k])
+self.a.store(B64,x64.mem_base(RSP,eight),SCRATCH)
+waits=k
+}else{
+moves.push((Loc.LocReg(iregs[pc.reg]),self.loc[args[k]],false))
+}
+}else{
+moves.push((Loc.LocXmm(pc.reg),self.loc[args[k]],true))
+if pc.cls==2{
+narrow.push(pc.reg)
+}
+}
+}
+}
+}
+let indreg=if arm{16}else{RAX}
+if self.ind>=0{
+moves.push((Loc.LocReg(indreg),self.loc[self.ind],false))
+}
+self.parallel_move(moves)
+for x in narrow{
+self.a.cvtsd2ss(x,x)
+}
+// The parts of structs, from their images.
+for k in 0..args.len(){
+for pc in cp.args[k]{
+if pc.off>=0 and pc.cls<=2{
+let m=x64.mem_base(RSP,imgs[k]+pc.off)
+if pc.cls==0{
+self.a.load(if win{byte_size(pc.size)}else{B64},iregs[pc.reg],m)
+}else if pc.cls==1{
+self.a.movsd_load(pc.reg,m)
+}else{
+self.a.movss_load(pc.reg,m)
+}
+}else if pc.cls==4{
+self.a.lea(iregs[pc.reg],x64.mem_base(RSP,imgs[k]))
+}
+}
+}
+if cp.indirect{
+if cp.hidden.cls==8{
+self.a.lea(RAX,x64.mem_base(RSP,resimg))
+}else{
+self.a.lea(iregs[0],x64.mem_base(RSP,resimg))
+}
+}
+if waits>=0{
+self.a.load(B64,R11,x64.mem_base(RSP,eight))
+}
+if self.ind>=0{
+self.a.call_foreign_r(indreg)
+}else{
+if abi==cabi.ABI_SYSV{
+self.a.mov_ri(RAX,0)
+}
+self.a.call_m(slot)
+}
+if ret.is_some(){
+// The result: from the registers to the image, and the image to a new object.
+let rregs=if arm{[RDI,RSI]}else{[RAX,RDX]}
+for pc in cp.ret{
+let m=x64.mem_base(RSP,resimg+pc.off)
+if pc.cls==0{
+self.a.store(if win{byte_size(pc.size)}else{B64},m,rregs[pc.reg])
+}else if pc.cls==1{
+self.a.movsd_store(m,pc.reg)
+}else{
+self.a.movss_store(m,pc.reg)
+}
+}
+self.c_read(rt,-1,resimg,spill,0)
+self.store(v,RAX)
+self.a.alu_ri(x64.ALU_ADD,B64,RSP,frame)
+}else{
+self.a.alu_ri(x64.ALU_ADD,B64,RSP,frame)
+self.foreign_result(v)
+}
 }
 // Windows x64: the first four arguments in rcx/rdx/r8/r9 or xmm0-3 by position, the rest on the stack
 // above 32 bytes of shadow space.
@@ -7026,14 +7353,18 @@ label=e.1
 let f=self.funcs[fid]
 let win=self.target==TARGET_WINDOWS
 let arm=self.a.arm
-let internal=match classify_locs(f.params){
-some(x)=>x
-none=>return some("{f.name}: too many parameters for a C callback (at most 6 integers and 8 floats)")
+var agg=self.cx.c_layout(f.ret).is_some()
+for t in f.params{
+if self.cx.c_layout(t).is_some(){
+agg=true
 }
-let from_c=match self.c_param_locs(f.params){
-some(x)=>x
-none=>return some("{f.name}: too many parameters for a C callback on this target (at most {if win{"4"}else if arm{"8 integers and 8 floats"}else{"6 integers and 8 floats"}})")
 }
+if packed_c(self.cx,f.ret)or f.params.any(|t|packed_c(self.cx,t)){
+return some("{f.name}: a `@packed` struct cannot cross by value: C passes it in memory in ways that differ between compilers")
+}
+let internal=classify_locs(f.params)
+let from_c=self.c_param_locs(f.params)
+let simple=not agg and internal.is_some()and from_c.is_some()
 self.a.align(16,204)
 self.a.bind(label)
 var saved:List[Int]=[]
@@ -7054,14 +7385,17 @@ self.a.movdqu_store(x64.mem_base(RSP,8+16*k),6+k)
 }
 }
 }
+if simple{
 self.thread_check()
 var moves:List[(Loc,Loc,Bool)]=[]
+let ins=internal.unwrap_or([])
+let outs=from_c.unwrap_or([])
 for k in 0..f.params.len(){
-moves.push((internal[k],from_c[k],is_float_ty(f.params[k])))
+moves.push((ins[k],outs[k],is_float_ty(f.params[k])))
 }
 self.parallel_move(moves)
 for k in 0..f.params.len(){
-match internal[k]{
+match ins[k]{
 LocReg(r)=>self.extend_narrow(r,f.params[k])
 LocXmm(x)=>{
 if f.params[k]==types.Ty.TFloat(types.FloatTy.F32){
@@ -7078,6 +7412,12 @@ self.a.cvtsd2ss(0,0)
 if arm{
 // The result of a function is in rax, which is x8 here; C looks for it in x0 (rdi).
 self.a.mov_rr(B64,RDI,RAX)
+}
+}else{
+let in_base=if arm{40+160}else{extra+8*saved.len()+8+(if win{32}else{0})}
+self.cthunk_agg(f,fid,in_base)
+}
+if arm{
 self.a.alu_ri(x64.ALU_ADD,B64,RSP,40)
 runtime.arm_c_restore(mut self.a)
 }else{
@@ -7095,6 +7435,242 @@ self.a.pop(saved[k])
 self.a.ret()
 }
 none
+}
+// The middle of a C entry with `@layout(c)` structs, or more arguments than registers: the registers of the convention
+// go to a home area, the structs are made into objects from where the plan of `cabi` finds them, the function is called
+// with the arguments of Siqod, its result is written as C memory and loaded into the registers of the convention. `inb0` is
+// the distance from the stack pointer to the first argument C left on the stack. The objects made for the call are
+// dropped after it.
+fn cthunk_agg(mut self,f:sir.Func,fid:Int,inb0:Int){
+let abi=self.agg_abi()
+let win=abi==cabi.ABI_WIN
+let arm=self.a.arm
+let dummy=cabi.Param{kind:0,size:8,shape:cabi.empty_shape()}
+var params:List[cabi.Param]=[]
+for t in f.params{
+params.push(cabi.param_of(self.cx,t).unwrap_or(dummy))
+}
+let ret=cabi.shape_of(self.cx,f.ret)
+let cp=cabi.plan(abi,params,ret)
+let iregs=self.c_iregs(abi)
+let internal=plan(f.params)
+var nstack=0
+for p in internal{
+if p.is_none(){
+nstack+=1
+}
+}
+// The frame: the arguments for the call, the home of the registers, the address of the result, the objects, the images,
+// the slot of the object of the result and its image, the spill area.
+var at=8*nstack
+let hi=at
+at+=64
+let hf=at
+at+=64
+let hid=at
+at+=8
+let ob=at
+at+=8*f.params.len()
+var imgs:List[Int]=[]
+for p in params{
+if p.kind==3{
+imgs.push(at)
+at+=(p.size+7)/8*8
+}else{
+imgs.push(-1)
+}
+}
+var resimg=-1
+let ro=at
+at+=16
+if ret.is_some(){
+resimg=at
+at+=(ret.unwrap_or(dummy).size+7)/8*8
+}
+let spill=(at+15)&-16
+var depth=self.c_depth(f.ret)
+for t in f.params{
+let d=self.c_depth(t)
+if d>depth{
+depth=d
+}
+}
+let frame=spill+16*((depth*8+15)/16)
+self.a.alu_ri(x64.ALU_SUB,B64,RSP,frame)
+let inb=inb0+frame
+for k in 0..iregs.len(){
+self.a.store(B64,x64.mem_base(RSP,hi+8*k),iregs[k])
+}
+for k in 0..(if win{4}else{8}){
+self.a.movsd_store(x64.mem_base(RSP,hf+8*k),k)
+}
+if arm{
+self.a.store(B64,x64.mem_base(RSP,hid),RAX)
+}
+self.thread_check()
+// The structs, as C memory in their images.
+for k in 0..f.params.len(){
+if params[k].kind==3{
+for pc in cp.args[k]{
+let img=x64.mem_base(RSP,imgs[k]+(if pc.off>=0{pc.off}else{0}))
+if pc.cls==0{
+self.a.load(B64,RAX,x64.mem_base(RSP,hi+8*pc.reg))
+self.a.store(B64,img,RAX)
+}else if pc.cls==1{
+self.a.movsd_load(FSCRATCH,x64.mem_base(RSP,hf+8*pc.reg))
+self.a.movsd_store(img,FSCRATCH)
+}else if pc.cls==2{
+self.a.movss_load(FSCRATCH,x64.mem_base(RSP,hf+8*pc.reg))
+self.a.movss_store(img,FSCRATCH)
+}else if pc.cls==3{
+self.copy_in(RSP,inb+pc.reg,imgs[k],pc.size)
+}else if pc.cls==4 or pc.cls==5{
+if pc.cls==4{
+self.a.load(B64,RCX,x64.mem_base(RSP,hi+8*pc.reg))
+}else{
+self.a.load(B64,RCX,x64.mem_base(RSP,inb+pc.reg))
+}
+self.copy_in(RCX,0,imgs[k],params[k].size)
+}
+}
+}
+}
+// The objects.
+for k in 0..f.params.len(){
+if params[k].kind==3{
+self.c_read(f.params[k],-1,imgs[k],spill,0)
+self.a.store(B64,x64.mem_base(RSP,ob+8*k),RAX)
+}
+}
+// The arguments of Siqod.
+for k in 0..f.params.len(){
+let t=f.params[k]
+let dst=internal[k]
+var stack_at=-1
+if dst.is_none(){
+stack_at=0
+for j in 0..k{
+if internal[j].is_none(){
+stack_at+=8
+}
+}
+}
+if params[k].kind==3{
+var r=SCRATCH
+match dst{
+some(LocReg(x))=>r=x
+_=>{}
+}
+self.a.load(B64,r,x64.mem_base(RSP,ob+8*k))
+if stack_at>=0{
+self.a.store(B64,x64.mem_base(RSP,stack_at),SCRATCH)
+}
+}else{
+let pc=cp.args[k][0]
+var src=x64.mem_base(RSP,hi+8*pc.reg)
+if pc.cls==1 or pc.cls==2{
+src=x64.mem_base(RSP,hf+8*pc.reg)
+}else if pc.cls==6 or pc.cls==7{
+src=x64.mem_base(RSP,inb+pc.reg)
+}
+if is_float_ty(t){
+var x=FSCRATCH
+match dst{
+some(LocXmm(y))=>x=y
+_=>{}
+}
+self.load_scalar(t,src,RAX,x)
+if stack_at>=0{
+self.a.movsd_store(x64.mem_base(RSP,stack_at),x)
+}
+}else{
+var r=SCRATCH
+match dst{
+some(LocReg(y))=>r=y
+_=>{}
+}
+self.load_scalar(t,src,r,FSCRATCH)
+if stack_at>=0{
+self.a.store(B64,x64.mem_base(RSP,stack_at),SCRATCH)
+}
+}
+}
+}
+self.a.call_fn(self.labels[fid])
+// The result: an object is written as C memory first; the objects of the call are dropped (which changes every register);
+// then the result goes to the registers of the convention.
+self.a.store(B64,x64.mem_base(RSP,ro),RAX)
+self.a.movsd_store(x64.mem_base(RSP,ro+8),0)
+if ret.is_some(){
+self.c_write(f.ret,-1,ro,[],-1,resimg)
+self.drop_slot(f.ret,ro)
+}
+for k in 0..f.params.len(){
+if params[k].kind==3{
+self.drop_slot(f.params[k],ob+8*k)
+}
+}
+if ret.is_some(){
+if cp.indirect{
+let hp=if cp.hidden.cls==8{hid}else{hi}
+self.a.load(B64,RCX,x64.mem_base(RSP,hp))
+self.copy_out(resimg,RCX,ret.unwrap_or(dummy).size)
+self.a.mov_rr(B64,RAX,RCX)
+if arm{
+self.a.mov_rr(B64,RDI,RCX)
+}
+}else{
+let rregs=if arm{[RDI,RSI]}else{[RAX,RDX]}
+for pc in cp.ret{
+let m=x64.mem_base(RSP,resimg+pc.off)
+if pc.cls==0{
+self.a.load(if win{byte_size(pc.size)}else{B64},rregs[pc.reg],m)
+}else if pc.cls==1{
+self.a.movsd_load(pc.reg,m)
+}else{
+self.a.movss_load(pc.reg,m)
+}
+}
+}
+}else{
+self.a.load(B64,RAX,x64.mem_base(RSP,ro))
+self.a.movsd_load(0,x64.mem_base(RSP,ro+8))
+if f.ret==types.Ty.TFloat(types.FloatTy.F32){
+self.a.cvtsd2ss(0,0)
+}
+if arm{
+self.a.mov_rr(B64,RDI,RAX)
+}
+}
+self.a.alu_ri(x64.ALU_ADD,B64,RSP,frame)
+}
+// One reference less to the object in the stack slot `at`, which holds the only one (the drop function frees it).
+fn drop_slot(mut self,t:types.Ty,at:Int){
+let l=self.drop_label(t)
+self.a.load(B64,RDI,x64.mem_base(RSP,at))
+self.a.call(l)
+}
+// `size` bytes from the memory at `base+from` to the stack at `to`, through rax.
+fn copy_in(mut self,base:Int,from:Int,to:Int,size:Int){
+var done=0
+while done<size{
+let left=size-done
+let n=if left>=8{8}else if left>=4{4}else if left>=2{2}else{1}
+self.a.load(byte_size(n),RAX,x64.mem_base(base,from+done))
+self.a.store(byte_size(n),x64.mem_base(RSP,to+done),RAX)
+done+=n
+}
+}
+// `size` bytes from the stack at `from` to the memory `dst` points to, through rax.
+fn copy_out(mut self,from:Int,dst:Int,size:Int){
+var done=0
+while done<size{
+let left=size-done
+let n=if left>=8{8}else if left>=4{4}else if left>=2{2}else{1}
+self.a.load(byte_size(n),RAX,x64.mem_base(RSP,from+done))
+self.a.store(byte_size(n),x64.mem_base(dst,done),RAX)
+done+=n
+}
 }
 fn foreign_result(mut self,v:Int){
 // C leaves the bits above a narrow result undefined.

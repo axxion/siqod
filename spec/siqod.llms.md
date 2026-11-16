@@ -333,6 +333,7 @@ cbrt(x)+sum.to[Float]()
 
 - `extern "c" { }` declares C functions (a trailing `...`: variadic); `@link("name")` picks the library (default: libc). Calls need `unsafe { }` and `!ffi !unsafe`.
 - `Ptr[T]`: `Ptr.null()`, `Ptr.alloc(n)`, `p.read()`, `p.write(v)`, `p.offset(n)`, `p.free()`, `p.is_null()`, `p.addr()`; `"text".to_c()` and `Str.from_c(p)` convert strings. `T` is a number, `Bool`, `Char`, `Ptr` or a `@layout(c)` struct.
+- `@layout(c)` structs (fields: numbers, `Bool`, `Char`, `Ptr`, other `@layout(c)` structs) also cross by value, as arguments and results of C functions, `@fnptr` calls and `@export(c)` functions.
 - `asm("...")` inside `unsafe` (x86-64) and the SIMD types `U8x16 I32x4 I64x2 F32x4 F64x2`: `siq topic simd`. C interop in depth: `siq topic ffi`.
 
 ## Common mistakes

@@ -732,6 +732,17 @@ fn one_symbol_has_several_prototypes() {
     }
 }
 
+/// `@layout(c)` structs nested in `@layout(c)` structs (5.6c5d): written and read through a pointer, the interpreter and
+/// native code agree.
+#[test]
+fn layout_c_structs_nest() {
+    let out = same("layout-nested", include_str!("standalone/layout_nested.sq"));
+    assert_eq!(out, "-5 3 1.5 2.25 -7 -0.5 true
+9 1 0.25 -8.0 2 4.0 false
+-5 -7 200
+");
+}
+
 /// `Str.to_utf16`, `Str.from_utf16` and their C forms (5.6c5): surrogate pairs, a lone surrogate, NUL; the interpreter
 /// and native code agree with the recorded output.
 #[test]
