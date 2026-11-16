@@ -53,6 +53,22 @@ pub fn ok_one() !io {
     assert!(found[0].1.contains("`!io`"), "{found:?}");
 }
 
+/// 5.6b3b: `@performs(ui)` on a library function that stands for an effect: declaring `!ui` on it is not `W0006`, a
+/// caller without `!ui` gets `E0440`, a function that is marked but does not declare the effect gets it too, and a name
+/// that is not an effect is `E0478`.
+#[test]
+fn performs_marks_a_function_that_stands_for_an_effect() {
+    let src = "@performs(ui)\npub fn button(label: Str) -> Bool !ui {\n    label != \"\"\n}\npub fn caller(label: Str) -> Bool !ui {\n    button(label)\n}\npub fn forgetful(label: Str) -> Bool {\n    button(label)\n}\n@performs(ui)\npub fn undeclared() {\n}\n@performs(bogus)\npub fn bad() {\n}\npub fn declared_only() !ui {\n}\n";
+    let mut found = common::findings(src);
+    found.sort();
+    let msgs: Vec<String> = found.iter().map(|f| format!("{} {}", f.0, f.1)).collect();
+    let count = |code: &str| found.iter().filter(|f| f.0 == code).count();
+    assert_eq!((count("E0440"), count("E0478"), count("W0006")), (2, 1, 1), "{msgs:#?}");
+    assert!(msgs.iter().any(|m| m.contains("`forgetful` performs `!ui`")), "{msgs:#?}");
+    assert!(msgs.iter().any(|m| m.contains("`undeclared` performs `!ui`")), "{msgs:#?}");
+    assert!(msgs.iter().any(|m| m.contains("`declared_only` declares `!ui`")), "{msgs:#?}");
+}
+
 /// 5.6b3c: `mut xs[i].f`, `mut xs[i]` and `mut t.items[i - 1]` are `mut` arguments: the same output in the interpreter
 /// and natively.
 #[test]

@@ -316,6 +316,7 @@ A function's signature states everything it can do. Effects double as capabiliti
 
 - `print` is a call of the prelude with `!io` (all six); a function that declares only some of them (`!fs !env`) is told to declare `!io`, once, not the missing members one by one.
 - A function without effects is pure.
+- **Effects that no code of Siqod performs.** A window, a draw call or the page (`!ui`, `!web`) is performed by the host, so no body contains the call that performs it and a declared `!ui` would be `W0006`. A library function that stands for such an effect says so with `@performs(ui)` (on a method of an `impl` too): it counts as performing the named effects at its name, so its own `!ui` is not `W0006`, and a caller declares `!ui` like for any callee (a private caller has it inferred). `@performs` on a function that does not declare the effect is `E0440`; a name that is not an effect, or the group `io`, is `E0478`. The attribute is for libraries (`std.ui`, `std.web`) and their stubs.
 - Public functions declare their effects; private ones may have them inferred.
 - Effect polymorphism: `fn map[T, U, e](xs: List[T], f: |T| -> U !e) -> List[U] !e`. One `map` serves pure, I/O and async callers.
 - The effects of a closure are charged to the function that writes it; calling a function-typed parameter performs the effects of its type, and so does passing it on to a callee that calls it (a parameter whose function type names an effect parameter the callee declares): `fn g[e](f: || -> () !e) !e { apply(f) }` needs its `!e`.

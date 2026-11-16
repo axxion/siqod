@@ -31,4 +31,4 @@ ui.dt()->Int                       milliseconds that passed in a time event, els
 - Labels are what the user and the tests see and press: exact, and unique on a screen. An input's text is the value the variable holds.
 - `mut` takes a variable, a field of one, or an element of a list: `ui.check("Done",mut xs[i].done)`.
 - Do not remove from a list while drawing it: remember the index (`gone=i`) and remove after the loop.
-- A function that draws takes the context: `fn row(ui:gui.Ui,t:Todo)`. Navigation is a variable matched in the body; `ui.back(title)` is the back control.
+- A function that draws takes the context: `fn row(ui:gui.Ui,t:Todo)`; a `pub` one also declares `!ui` (a private one has it inferred). Navigation is a variable matched in the body; `ui.back(title)` is the back control.
