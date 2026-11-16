@@ -27,3 +27,10 @@ fn variant_with_named_fields_is_not_a_value() {
     let src = "enum Shape { Circle(Float), Rect { w: Float, h: Float } }\nfn main() {\n    let f = Shape.Rect\n    print(\"{f}\")\n}\n";
     assert!(common::codes(src).contains(&"E0418".to_string()));
 }
+
+/// 5.6b3e: a closure held in a field is called as `(a.view)(m)` and as `a.view(m)`, in generic structs and nested fields too.
+#[test]
+fn a_function_field_can_be_called_in_place() {
+    let out = same("field-calls", include_str!("standalone/field_calls.sq"));
+    assert_eq!(out, include_str!("standalone/field_calls.out").replace("\r\n", "\n"));
+}
