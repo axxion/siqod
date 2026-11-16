@@ -470,6 +470,17 @@ fn index_assignment_on_lists() {
     assert_eq!(out, "1 2 0\n5 12 0 1 3\n5 1\n5 9 zz 2 b\n7 3 4\nq x\n");
 }
 
+/// The combinators of `Opt` and `Res` (`map`, `and_then`, `or_else`, `unwrap_or_else`, `ok_or_else`, `filter`,
+/// `is_some_and`, `map_err`, `err`, ...), also with closures that have effects.
+#[test]
+fn opt_res_combinators() {
+    let out = same("opt-res-combinators", include_str!("lib/opt_res_combinators.sq"));
+    assert_eq!(
+        out,
+        "some(6) none\nsome(5) none\n7 1 some(9) some(1)\nnone some(15) true false\nerr(\"missing\") ok(2)\nok(13) err(6) ok(5)\nerr(\"small\") ok(50)\n5 7 ok(8)\ntrue false true false\nsome(\"bad q\") none\nsaw 21\nsome(42)\nsaw 4\nok(8)\n"
+    );
+}
+
 #[test]
 fn sorting_maps_and_sets() {
     let out = same("sort-map-set", include_str!("lib/sort_map_set.sq"));

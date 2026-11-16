@@ -68,7 +68,7 @@ List: len is_empty push pop get contains insert remove reverse sort sorted rever
 Str:  len chars split(sep) (""=whitespace) trim upper lower rev swapcase int int_or(d) parse_int parse_float starts_with ends_with replace repeat find contains
 Char: is_digit is_alpha is_upper is_lower upper lower digit code Char.from_code(n)
 Int:  abs min max pow gcd digits radix(b) bin hex   Map: get insert remove contains keys values entries m[k] m[k]+=1   Set: insert contains remove to_list
-Opt/Res: unwrap unwrap_or is_some is_none ok_or ok   List[Str]: ints concat   ranges `a..b` are lists: (1..=n).filter(..).sum()
+Opt/Res: unwrap unwrap_or is_some is_none ok_or ok map and_then or_else unwrap_or_else map_err filter(Opt)   List[Str]: ints concat   ranges `a..b` are lists: (1..=n).filter(..).sum()
 ```
 
 | Wrong | Right |
