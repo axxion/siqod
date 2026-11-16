@@ -242,7 +242,7 @@ Goals: memory safety, no garbage collector, no lifetime annotations, performance
    | `own x: T` | takes ownership | `f(own x)`, `x` is dead afterwards |
 
    The mode is repeated at the call site, so a single line shows what it changes.
-5. **Exclusivity.** A value lent as `mut` cannot be accessed through any other path for the duration of the call (`f(mut a, a)` is rejected). Because references are never stored, the check is local.
+5. **Exclusivity.** A value lent as `mut` cannot be accessed through any other path for the duration of the call (`f(mut a, a)` is rejected). Because references are never stored, the check is local. A `mut` argument may go through list or buffer elements: `f(mut xs[i].done)`, `f(mut t.items[i + 1])`, the index a variable, a literal or arithmetic on them (it is evaluated again to store the result back, so a call is refused, and so is an index the same call changes, `f(mut i, mut xs[i])`). Two elements `xs[i]` and `xs[j]` may be one, so `f(mut xs[i], xs[j])` and `f(mut xs[i], mut xs[j])` are `E0452`; literal indexes that differ (`xs[0]`, `xs[1]`) do not overlap. Reading an element of the value a call changes, `v.set(i, v[j])`, is fine: the element is copied into the argument first.
 6. **Moves.** Only locals and `own` parameters can be moved. A moved local cannot be used again on any path until it is reassigned; a move inside a loop is caught on the next iteration. Parameters taken by borrow or `mut` belong to the caller and must be copied (`own x.clone()`). `own` applied to a field or a temporary passes a copy. A closure never moves a variable it captures.
 
 **Explicit sharing** when a design needs it:

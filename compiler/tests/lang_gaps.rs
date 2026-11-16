@@ -52,3 +52,34 @@ pub fn ok_one() !io {
     assert_eq!(found.len(), 1, "{found:?}");
     assert!(found[0].1.contains("`!io`"), "{found:?}");
 }
+
+/// 5.6b3c: `mut xs[i].f`, `mut xs[i]` and `mut t.items[i - 1]` are `mut` arguments: the same output in the interpreter
+/// and natively.
+#[test]
+fn mut_arguments_go_through_indexes() {
+    let out = same("index-mut", include_str!("standalone/index_mut.sq"));
+    assert_eq!(out, include_str!("standalone/index_mut.out").replace("\r\n", "\n"));
+}
+
+/// The exclusivity of those places (design 4.5): two elements may be the same one, a computed index may not be
+/// read twice, an element of a binding that is not `var` is not mutable.
+#[test]
+fn indexed_mut_places_keep_exclusivity() {
+    let head = "struct Item { n: Int }\nfn bump(mut it: Item) {\n    it.n += 1\n}\nfn pair(mut a: Item, b: Item) {\n    a.n += b.n\n}\nfn two(mut a: Item, mut b: Item) {\n    a.n += b.n\n}\nfn setk(mut a: Int, mut b: Int) {\n    a = b\n}\nfn pick() -> Int {\n    0\n}\nfn main() {\n    var xs = [Item { n: 1 }, Item { n: 2 }]\n    var i = 0\n    var j = 1\n";
+    let code = |body: &str| common::codes(&format!("{head}    {body}\n    print(\"{{i}}{{j}}{{xs.len()}}\")\n}}\n"));
+    for (body, want) in [
+        ("pair(mut xs[i], xs[j])", "E0452"),
+        ("two(mut xs[i], mut xs[j])", "E0452"),
+        ("two(mut xs[0], mut xs[0])", "E0452"),
+        ("setk(mut i, mut xs[i].n)", "E0452"),
+        ("bump(mut xs[pick()])", "E0451"),
+    ] {
+        assert!(code(body).contains(&want.to_string()), "{body}: {:?}", code(body));
+    }
+    for body in ["two(mut xs[0], mut xs[1])", "bump(mut xs[i])", "xs.set(i, xs[j])"] {
+        let got = code(body);
+        assert!(!got.iter().any(|c| c.starts_with("E04")), "{body}: {got:?}");
+    }
+    let src = "struct Item { n: Int }\nfn bump(mut it: Item) {\n    it.n += 1\n}\nfn main() {\n    let ro = [Item { n: 1 }]\n    bump(mut ro[0])\n}\n";
+    assert!(common::codes(src).contains(&"E0451".to_string()));
+}

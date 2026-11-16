@@ -12,11 +12,14 @@ use pkg.tyctx
 use pkg.typeck
 use pkg.types
 // A place: a local (`root` >= 0) or `self` (-1) followed by field accesses (`a.b.c`).
+// An index step of a path is `[3]` for a literal and `[]` for anything computed (two computed ones may be equal);
+// `idx` holds the roots (locals, `self` as -1) that the index expressions read.
 struct Place{
 root:Int
 path:List[Str]
 span:ast.Span
 name:Str
+idx:List[Int]
 }
 struct Checker{
 uses:Map[Int,resolver.Def]
@@ -102,13 +105,20 @@ let _p=merged.insert(e.0,e.1)
 }
 merged
 }
+// Two steps of paths that may name the same part: equal, or two indexes of which one is computed.
+fn same_step(a:Str,b:Str)->Bool{
+a==b or(a.starts_with("[")and b.starts_with("[")and(a=="[]"or b=="[]"))
+}
+fn has_step(p:Place)->Bool{
+p.path.any(|x|x.starts_with("["))
+}
 fn overlaps(a:Place,b:Place)->Bool{
 if a.root!=b.root{
 return false
 }
 let n=if a.path.len()<b.path.len(){a.path.len()}else{b.path.len()}
 for i in 0..n{
-if a.path[i]!=b.path[i]{
+if not same_step(a.path[i],b.path[i]){
 return false
 }
 }
@@ -198,30 +208,115 @@ _=>{}
 }
 }
 fn place(self,e:ast.Expr)->Opt[Place]{
+self.place_in(e,false)
+}
+// The roots read by an index expression that is evaluated twice (to read the element and to store it back): a
+// variable, a literal, a field of one, and arithmetic on them; none for anything else (a call).
+fn has_index(self,e:ast.Expr)->Bool{
 match e.kind{
-Ident(n)=>{
+Index{..}=>true
+Field{base,..}=>self.has_index(base)
+TupleField{base,..}=>self.has_index(base)
+_=>false
+}
+}
+fn index_roots(self,e:ast.Expr)->Opt[List[Int]]{
+match e.kind{
+IntLit(_)=>some([])
+Ident(_)=>{
 match self.local(e.span.lo){
-some(l)=>some(Place{root:l,path:[],span:e.span,name:n})
+some(l)=>some([l])
+none=>some([])
+}
+}
+SelfValue=>some([-1])
+Field{base,..}=>self.index_roots(base)
+TupleField{base,..}=>self.index_roots(base)
+Unary{expr,..}=>self.index_roots(expr)
+Binary{lhs,rhs,..}=>{
+match self.index_roots(lhs){
+some(a)=>{
+match self.index_roots(rhs){
+some(b)=>{
+var out=a
+for x in b{
+out.push(x)
+}
+some(out)
+}
 none=>none
 }
 }
-SelfValue=>some(Place{root:-1,path:[],span:e.span,name:"self"})
+none=>none
+}
+}
+_=>none
+}
+}
+// With `indexes`, a place may also go through an element of a list or a buffer: `xs[i].f`.
+fn place_in(self,e:ast.Expr,indexes:Bool)->Opt[Place]{
+match e.kind{
+Ident(n)=>{
+match self.local(e.span.lo){
+some(l)=>some(Place{root:l,path:[],span:e.span,name:n,idx:[]})
+none=>none
+}
+}
+SelfValue=>some(Place{root:-1,path:[],span:e.span,name:"self",idx:[]})
 Field{base,name}=>{
-match self.place(base){
+match self.place_in(base,indexes){
 some(p)=>{
 var path=p.path
 path.push(name.name)
-some(Place{root:p.root,path:path,span:e.span,name:"{p.name}.{name.name}"})
+some(Place{root:p.root,path:path,span:e.span,name:"{p.name}.{name.name}",idx:p.idx})
 }
 none=>none
 }
 }
 TupleField{base,index}=>{
-match self.place(base){
+match self.place_in(base,indexes){
 some(p)=>{
 var path=p.path
 path.push("{index}")
-some(Place{root:p.root,path:path,span:e.span,name:"{p.name}.{index}"})
+some(Place{root:p.root,path:path,span:e.span,name:"{p.name}.{index}",idx:p.idx})
+}
+none=>none
+}
+}
+Index{base,args}=>{
+if not indexes or args.len()!=1{
+return none
+}
+let on_elements=match self.etypes.get(typeck.key(base.span.lo,base.span.hi)){
+some(TBuiltin(b,_))=>b==types.BuiltinTy.List or b==types.BuiltinTy.Buf
+_=>false
+}
+if not on_elements{
+return none
+}
+match self.index_roots(args[0]){
+some(roots)=>{
+match self.place_in(base,indexes){
+some(p)=>{
+var path=p.path
+let key=match args[0].kind{
+IntLit(t)=>"[{t}]"
+_=>"[]"
+}
+path.push(key)
+var idx=p.idx
+for r in roots{
+idx.push(r)
+}
+let shown=match args[0].kind{
+IntLit(t)=>t
+Ident(n)=>n
+_=>".."
+}
+some(Place{root:p.root,path:path,span:e.span,name:"{p.name}[{shown}]",idx:idx})
+}
+none=>none
+}
 }
 none=>none
 }
@@ -550,7 +645,7 @@ self.next_crossing=false
 // `mut` arguments must be mutable places.
 for a in args{
 if a.mode==ast.ParamMode.Mut{
-match self.place(a.expr){
+match self.place_in(a.expr,true){
 some(p)=>{
 if not self.mutable(p){
 var root=p.name
@@ -564,7 +659,20 @@ d.note(note)
 self.found.push(d)
 }
 }
-none=>self.err("E0451",a.expr.span,"a `mut` argument must be a variable or one of its fields; a temporary would be discarded")
+none=>{
+var through_index=false
+match a.expr.kind{
+Index{..}=>through_index=true
+Field{..}=>through_index=true
+TupleField{..}=>through_index=true
+_=>{}
+}
+if through_index and self.has_index(a.expr){
+self.err("E0451",a.expr.span,"a `mut` argument may go through the index of a list or buffer, written as a variable, a literal or arithmetic on them (`xs[i].done`, `xs[i + 1]`); anything else is evaluated twice")
+}else{
+self.err("E0451",a.expr.span,"a `mut` argument must be a variable, a field of one or an element of a list; a temporary would be discarded")
+}
+}
 }
 }
 }
@@ -577,7 +685,7 @@ none=>{}
 }
 }
 for a in args{
-match self.place(a.expr){
+match self.place_in(a.expr,true){
 some(p)=>places.push((p,a.mode))
 none=>{}
 }
@@ -593,7 +701,10 @@ let am=places[i].1
 let b=places[j].0
 let bm=places[j].1
 let exclusive=am!=ast.ParamMode.Borrow or bm!=ast.ParamMode.Borrow
-if exclusive and overlaps(a,b){
+// Reading an element of what the call changes (`v.set(i, v[j])`) was always accepted: the element is copied
+// into the argument first. Two places through indexes are compared (`f(mut xs[i], xs[j])` can alias).
+let read_of_base=(am==ast.ParamMode.Borrow and has_step(a)and not has_step(b))or(bm==ast.ParamMode.Borrow and has_step(b)and not has_step(a))
+if exclusive and not read_of_base and overlaps(a,b){
 let other=if am!=ast.ParamMode.Borrow{b}else{a}
 let strong=if am!=ast.ParamMode.Borrow{a}else{b}
 let mode=if am!=ast.ParamMode.Borrow{am}else{bm}
@@ -602,6 +713,24 @@ var d=diag.error("E0452",other.span.lo,other.span.hi,"`{other.name}` is also pas
 d.note("a value lent as `mut` or moved with `own` cannot be accessed any other way during the call; pass a copy with `.clone()`")
 self.found.push(d)
 done=true
+}
+}
+}
+// The index of a place that is stored back after the call must not read what the call changes.
+if not done{
+for i in 0..places.len(){
+if places[i].1==ast.ParamMode.Borrow{
+continue
+}
+for j in 0..places.len(){
+if not done and places[j].0.idx.contains(places[i].0.root){
+let a=places[i].0
+let b=places[j].0
+var d=diag.error("E0452",b.span.lo,b.span.hi,"the index of `{b.name}` reads `{a.name}`, which the same call changes")
+d.note("the index is evaluated again to store the result back; copy it first: `let k = i`")
+self.found.push(d)
+done=true
+}
 }
 }
 }

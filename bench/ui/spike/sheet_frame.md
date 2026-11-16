@@ -29,6 +29,6 @@ ui.dt()->Int                       milliseconds that passed in a time event, els
 
 - The body runs twice per input: once with the event (the widget returns `true`), then again to show the result. Change state only in event branches (`if ui.button(..){..}`, `if ui.input(..){..}`) or from `ui.dt()`; anything else runs on both turns. Time: `if running{ms+=ui.dt()}` is right (it is 0 in the second turn); reading a clock or adding a constant per turn is not.
 - Labels are what the user and the tests see and press: exact, and unique on a screen. An input's text is the value the variable holds.
-- `mut` takes a variable or a field of one, not `xs[i].f`: `var t=xs[i]`, `ui.check("Done",mut t.done)`, then `xs[i]=t`.
+- `mut` takes a variable, a field of one, or an element of a list: `ui.check("Done",mut xs[i].done)`.
 - Do not remove from a list while drawing it: remember the index (`gone=i`) and remove after the loop.
 - A function that draws takes the context: `fn row(ui:gui.Ui,t:Todo)`. Navigation is a variable matched in the body; `ui.back(title)` is the back control.
