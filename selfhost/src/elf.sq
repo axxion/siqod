@@ -1,6 +1,7 @@
 // The ELF64 (Linux x86-64) executable writer, as `bootstrap/rust/src/elf.rs`: a static position-independent
 // executable for programs without foreign calls, a dynamically linked one for the others.
 use pkg.a64
+use pkg.rv64
 use pkg.x64
 use pkg.bytes
 use pkg.dwarf
@@ -20,6 +21,10 @@ at
 // them is loaded. `entry` is the entry point's offset in the code, which tells where the code starts
 // (file offsets are addresses). `arm`: the code is AArch64 (its `.debug_frame` too).
 pub fn add_debug(mut o:List[Int],entry:Int,code_len:Int,d:dwarf.Debug,arm:Bool){
+add_debug_for(mut o,entry,code_len,d,arm,false)
+}
+/// `add_debug` for RISC-V code with `rv`.
+pub fn add_debug_for(mut o:List[Int],entry:Int,code_len:Int,d:dwarf.Debug,arm:Bool,rv:Bool){
 var base=0
 for k in 0..8{
 base=base|(o[24+k]<<(8*k))
@@ -29,7 +34,7 @@ var shstr=[0]
 // (name, type, flags, address, offset, size, link, info, alignment, entry size)
 var headers:List[(Int,Int,Int,Int,Int,Int,Int,Int,Int,Int)]=[(0,0,0,0,0,0,0,0,0,0)]
 headers.push((add_str(mut shstr,".text"),1,6,base,base,code_len,0,0,16,0))
-for sec in dwarf.sections(d,base,code_len,arm){
+for sec in if rv{dwarf.sections_rv(d,base,code_len)}else{dwarf.sections(d,base,code_len,arm)}{
 let at=put_at(mut o,sec.1,8)
 let is_str=sec.0==".debug_str"
 let flags=if is_str{0x30}else{0}
@@ -200,6 +205,113 @@ phdr(mut o,1,5,0,total,total,page)
 phdr(mut o,1,6,data_vaddr,0,data_room(data_size),page)
 // PT_GNU_STACK, read + write: the stack is not executable.
 phdr(mut o,1685382481,6,0,0,0,16)
+bytes.resize(mut o,code_off)
+bytes.put_all(mut o,image)
+ok(o)
+}
+/// `e_machine` of RISC-V.
+const EM_RISCV=243
+/// The instruction word `w` at address `p` with the RISC-V relocation (`RV_HI20`: the `auipc`; `RV_LO12_I` and
+/// `RV_LO12_S`: the instruction after it, whose `auipc` is the word before) to `target` filled in.
+pub fn rv_fixup(w:Int,kind:Int,p:Int,target:Int)->Res[Int,Str]{
+if kind==x64.RV_HI20{
+return ok(w|(rv64.hi20(target-p)<<12))
+}
+// The offset is that of the `auipc` before the instruction.
+let lo=rv64.lo12(target-(p-4))&4095
+if kind==x64.RV_LO12_I{
+return ok(w|(lo<<20))
+}
+if kind==x64.RV_LO12_S{
+return ok(w|((lo>>5)<<25)|((lo&31)<<7))
+}
+err("only RISC-V relocations apply to RISC-V images")
+}
+/// Link RISC-V code (`x64.Asm` with `rv`) into a static ELF executable for Linux: the layout of `link`, with the
+/// RISC-V `e_machine` and its relocations, and the floating-point ABI of the double-precision extension in the
+/// flags.
+pub fn link_riscv(code:List[Int],entry:Int,relocs:List[x64.Reloc],data_size:Int)->Res[List[Int],Str]{
+let code_off=bytes.next_multiple(HEADER+3*PHDR,16)
+let total=code_off+code.len()
+let data_vaddr=bytes.next_multiple(total,4096)
+var image=code
+for r in relocs{
+let good=r.sym>=x64.DATA_SYM and r.sym-x64.DATA_SYM<data_room(data_size)
+if not good{
+return err("unsupported relocation to symbol {r.sym}")
+}
+let target=data_vaddr+(r.sym-x64.DATA_SYM)
+let w=image[r.offset]|(image[r.offset+1]<<8)|(image[r.offset+2]<<16)|(image[r.offset+3]<<24)
+let fixed=rv_fixup(w,r.kind,code_off+r.offset,target+r.addend)?
+bytes.patch32(mut image,r.offset,fixed)
+}
+var o:List[Int]=[]
+elf_ident(mut o)
+bytes.put16(mut o,3)
+bytes.put16(mut o,EM_RISCV)
+bytes.put32(mut o,1)
+bytes.put64(mut o,code_off+entry)
+bytes.put64(mut o,HEADER)
+bytes.put64(mut o,0)
+// EF_RISCV_FLOAT_ABI_DOUBLE
+bytes.put32(mut o,4)
+bytes.put16(mut o,HEADER)
+bytes.put16(mut o,PHDR)
+bytes.put16(mut o,3)
+bytes.put16(mut o,64)
+bytes.put16(mut o,0)
+bytes.put16(mut o,0)
+phdr(mut o,1,5,0,total,total,4096)
+phdr(mut o,1,6,data_vaddr,0,data_room(data_size),4096)
+phdr(mut o,1685382481,6,0,0,0,16)
+bytes.resize(mut o,code_off)
+bytes.put_all(mut o,image)
+ok(o)
+}
+/// Where the `virt` machine of QEMU has its RAM, and where a `freestanding-riscv64` image is loaded and starts.
+pub const RV_BOOT=2147483648
+/// The image of a RISC-V program without an operating system: one executable segment at `RV_BOOT` (file offset
+/// `code_off`, so that the first word of the code is the first word of RAM, where the machine starts), then the data,
+/// zero-filled, on the next page.
+pub fn link_riscv_boot(code:List[Int],entry:Int,relocs:List[x64.Reloc],data_size:Int)->Res[List[Int],Str]{
+let code_off=bytes.next_multiple(HEADER+PHDR,16)
+let data_at=bytes.next_multiple(code.len(),4096)
+var image=code
+for r in relocs{
+let good=r.sym>=x64.DATA_SYM and r.sym-x64.DATA_SYM<data_room(data_size)
+if not good{
+return err("unsupported relocation to symbol {r.sym}")
+}
+let target=RV_BOOT+data_at+(r.sym-x64.DATA_SYM)
+let w=image[r.offset]|(image[r.offset+1]<<8)|(image[r.offset+2]<<16)|(image[r.offset+3]<<24)
+let fixed=rv_fixup(w,r.kind,RV_BOOT+r.offset,target+r.addend)?
+bytes.patch32(mut image,r.offset,fixed)
+}
+var o:List[Int]=[]
+elf_ident(mut o)
+// ET_EXEC
+bytes.put16(mut o,2)
+bytes.put16(mut o,EM_RISCV)
+bytes.put32(mut o,1)
+bytes.put64(mut o,RV_BOOT+entry)
+bytes.put64(mut o,HEADER)
+bytes.put64(mut o,0)
+bytes.put32(mut o,4)
+bytes.put16(mut o,HEADER)
+bytes.put16(mut o,PHDR)
+bytes.put16(mut o,1)
+bytes.put16(mut o,64)
+bytes.put16(mut o,0)
+bytes.put16(mut o,0)
+// PT_LOAD, read, write and execute: file offset, virtual and physical address, file size, memory size, alignment.
+bytes.put32(mut o,1)
+bytes.put32(mut o,7)
+bytes.put64(mut o,code_off)
+bytes.put64(mut o,RV_BOOT)
+bytes.put64(mut o,RV_BOOT)
+bytes.put64(mut o,code.len())
+bytes.put64(mut o,data_at+data_room(data_size))
+bytes.put64(mut o,4096)
 bytes.resize(mut o,code_off)
 bytes.put_all(mut o,image)
 ok(o)

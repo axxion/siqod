@@ -28,12 +28,14 @@ fn root() -> PathBuf {
 const PROGRAMS: [&str; 5] = ["hello", "shapes", "tasks", "library", "vectors"];
 
 /// What is built: the target, and the flags.
-const BUILDS: [(&str, &[&str]); 17] = [
+const BUILDS: [(&str, &[&str]); 20] = [
     ("windows", &[]),
     ("windows -g", &["--target", "windows", "-g"]),
     ("linux", &[]),
     ("linux -g", &["--target", "linux", "-g"]),
     ("linux-arm64", &[]),
+    ("linux-riscv64", &[]),
+    ("linux-riscv64 -g", &["--target", "linux-riscv64", "-g"]),
     ("macos", &[]),
     ("macos -g", &["--target", "macos", "-g"]),
     ("ios-arm64", &[]),
@@ -44,6 +46,7 @@ const BUILDS: [(&str, &[&str]); 17] = [
     ("android-x64", &[]),
     ("android", &[]),
     ("freestanding", &[]),
+    ("freestanding-riscv64", &[]),
     ("wasm", &[]),
     ("android-x64 --exe", &["--target", "android-x64", "--exe"]),
 ];

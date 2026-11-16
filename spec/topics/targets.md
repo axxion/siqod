@@ -4,11 +4,12 @@
 
 | Target | Output | Notes |
 |---|---|---|
-| `windows`, `linux`, `linux-arm64`, `macos` | executable | `macos` is a signed Mach-O for Apple Silicon |
+| `windows`, `linux`, `linux-arm64`, `linux-riscv64`, `macos` | executable | `macos` is a signed Mach-O for Apple Silicon; `linux-riscv64` is RV64GC, static, no C library (`E0218`), no SIMD vector unit but `std.simd` works |
 | `android-arm64`, `android-x64`, `android` | `.apk` (`android` holds both) | `NativeActivity`, no Java; output in logcat tag `siq`; `--exe` writes an executable for `adb shell`; `--lib` the shared object |
 | `ios-sim`, `ios-arm64` | `NAME.app` bundle | `--exe` writes the executable alone (`xcrun simctl spawn`) |
 | `wasm` | `NAME.wasm` | WASI preview 1; no sockets, files, C, `Ptr` or `asm` (`E0218`); tasks work |
 | `freestanding` | static ELF (x86-64) | `_start` returns the status in `rax` and the console address in `rdx`; no files, clocks, environment, network or C |
+| `freestanding-riscv64` | ELF kernel for QEMU `virt` | loaded at 0x80000000 (`-bios none -kernel`); output to the UART, the status ends the machine |
 
 ```sh
 siq build app.sq                       # this host
@@ -47,6 +48,8 @@ xcrun devicectl device process launch --console --device UDID dev.me.app
 ## freestanding
 
 `io.print` and traps write to a console buffer in the image (a length word, then 64 KiB); memory comes from a 256 MiB arena. Attributes for kernels: `@interrupt`, `@section`, `@no_mangle`, `@layout(c)`.
+
+`freestanding-riscv64` is a kernel image for `qemu-system-riscv64 -machine virt -bios none -kernel NAME -nographic`: `_start` sets the stack and the trap vector, `io.print` and traps write to the 16550 UART, a 64 MiB arena, and the program's status (0, 101 after a trap) ends the emulator with that exit status. A hardware exception is a trap (`invalid memory access`, with the trace).
 
 ## Reproducible
 

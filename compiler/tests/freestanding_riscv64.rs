@@ -1,0 +1,125 @@
+//! The `freestanding-riscv64` target (5.4a): the programs of `freestanding.rs` run as the image of a kernel on the
+//! `virt` machine of QEMU (`qemu-system-riscv64 -machine virt -bios none -kernel`), writing to its UART and ending it
+//! with their status (the test finisher). Skipped where there is no `qemu-system-riscv64`.
+
+mod common;
+
+use std::path::PathBuf;
+use std::process::Command;
+
+fn qemu() -> Option<&'static str> {
+    static Q: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+    *Q.get_or_init(|| {
+        let name = "qemu-system-riscv64";
+        Command::new(name).arg("--version").output().ok().filter(|o| o.status.success()).map(|_| name)
+    })
+}
+
+fn build(src: &str, leaks: bool) -> Vec<u8> {
+    match common::build_target("t.sq", src, "freestanding-riscv64", leaks) {
+        Some(Ok(image)) => image,
+        other => panic!("not built: {:?}", other.map(|r| r.err())),
+    }
+}
+
+fn interpret(src: &'static str) -> String {
+    common::interp(src).unwrap()
+}
+
+fn word(b: &[u8], at: usize, n: usize) -> u64 {
+    let mut w = [0u8; 8];
+    w[..n].copy_from_slice(&b[at..at + n]);
+    u64::from_le_bytes(w)
+}
+
+/// The image has one loadable segment at the start of the machine's RAM, entered at its first word, and the machine
+/// type of RISC-V.
+fn check_image(image: &[u8]) {
+    assert_eq!(&image[..4], b"\x7fELF");
+    assert_eq!(word(image, 16, 2), 2, "an executable file");
+    assert_eq!(word(image, 18, 2), 243, "RISC-V");
+    assert_eq!(word(image, 56, 2), 1, "one program header");
+    let (off, vaddr, paddr, filesz, memsz) = (word(image, 64 + 8, 8), word(image, 64 + 16, 8), word(image, 64 + 24, 8), word(image, 64 + 32, 8), word(image, 64 + 40, 8));
+    assert_eq!((vaddr, paddr), (0x8000_0000, 0x8000_0000));
+    assert!(memsz > filesz && off as usize + filesz as usize <= image.len());
+    let entry = word(image, 24, 8);
+    assert!(entry >= vaddr && entry < vaddr + filesz, "the entry is in the code");
+    // The first word is a jump: `auipc t6` (0x17 with rd = 31) for the far jump to the entry.
+    assert_eq!(word(image, off as usize, 4) & 0xfff, 0xf97);
+}
+
+/// Boot the image: the standard output of the emulator (the UART) and the status the program ended it with (an
+/// emulator that was stopped has none).
+fn boot(image: &[u8]) -> (i32, String) {
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path: PathBuf = std::env::temp_dir().join(format!("siqod-rv64-boot-{}-{n}.elf", std::process::id()));
+    std::fs::write(&path, image).unwrap();
+    let mut cmd = Command::new(qemu().unwrap());
+    cmd.args(["-machine", "virt", "-bios", "none", "-m", "512M", "-display", "none", "-serial", "stdio", "-monitor", "none", "-no-reboot", "-kernel"]).arg(&path);
+    let out = common::output_within(&mut cmd).unwrap();
+    let _ = std::fs::remove_file(&path);
+    (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"))
+}
+
+#[test]
+fn images_are_loadable_kernels() {
+    for src in ["print(1)\n", include_str!("cli/run/task_order.sq"), include_str!("lib/task_channels.sq")] {
+        check_image(&build(src, false));
+    }
+    // Files, the network and C are refused as on `freestanding`.
+    let errs = common::build_target("t.sq", "use std.fs\nprint(fs.exists(\"x\"))\n", "freestanding-riscv64", false).unwrap().unwrap_err();
+    assert!(errs[0].contains("no operating system"), "{errs:?}");
+}
+
+/// The task programs give the interpreter's output on the UART, without leaks.
+#[test]
+fn task_programs_run_freestanding_on_riscv64() {
+    if qemu().is_none() {
+        eprintln!("skipped: no qemu-system-riscv64");
+        return;
+    }
+    for src in [include_str!("cli/run/task_order.sq"), include_str!("cli/run/task_pingpong.sq"), include_str!("lib/task_channels.sq"), include_str!("lib/task_select_par.sq"), include_str!("lib/task_heap_results.sq"), include_str!("lib/task_float_result.sq")] {
+        let (status, out) = boot(&build(src, true));
+        assert_eq!((status, out), (0, interpret(src)));
+    }
+}
+
+/// A hundred thousand tasks in a ring fit the arena; a trap ends the machine with 101 and the message and the trace on
+/// the UART, a deadlock too, and a wild access is a trap with the trace that starts at the faulting instruction.
+#[test]
+fn freestanding_riscv64_limits_and_failures() {
+    if qemu().is_none() {
+        eprintln!("skipped: no qemu-system-riscv64");
+        return;
+    }
+    // The arena is the program's to choose (`@arena` on `main`): a hundred thousand tasks need more than the 64 MiB of
+    // the default, one that is too small ends in `out of memory`.
+    let ring = "use std.task\n@arena(268435456)\npub fn main() !io !async {\nlet n=100000\nlet first:task.Channel[Int]=task.channel()\nlet total=task.scope(|s|{\nvar link=first\nfor _i in 0..n{\nlet from=link\nlet to:task.Channel[Int]=task.channel()\nlet _h=s.spawn(||{\nmatch from.recv(){\nsome(v)=>to.send(v+1)\nnone=>to.close()\n}\n})\nlink=to\n}\nfirst.send(0)\nlink.recv().unwrap_or(-1)\n})\nprint(total)\n}\n";
+    assert_eq!(boot(&build(ring, true)), (0, "100000\n".to_string()));
+    let small = "@arena(262144)\npub fn main() !io {\nlet xs: List[Int] = List.with_capacity(1000000)\nprint(xs.len())\n}\n";
+    let (status, out) = boot(&build(small, false));
+    assert_eq!((status, out.lines().next()), (101, Some("error: out of memory")));
+    assert_eq!(boot(&build("print(1)\nio.eprint(\"two\")\nprint(3)\n", true)), (0, "1\ntwo\n3\n".to_string()));
+    let (status, out) = boot(&build(include_str!("cli/run/task_scope_error.sq"), false));
+    assert_eq!(status, 101);
+    assert!(out.starts_with("spawned\nerror: index out of bounds\n  in main.closure1.closure2 at t.sq:5\n"), "{out}");
+    let (status, out) = boot(&build(include_str!("cli/run/task_deadlock.sq"), false));
+    assert_eq!((status, out.as_str()), (101, "waiting\nerror: deadlock: every task is waiting\n  in task.Channel.recv[Int]\n  in main at t.sq:4\n"));
+    let wild = "use std.io\nfn peek(n: Int) -> Int !io !unsafe {\n    if n > 0 {\n        return peek(n - 1) + 1\n    }\n    unsafe {\n        let p: Ptr[Int] = Ptr.from_addr(16)\n        p.read()\n    }\n}\npub fn main() !io !unsafe {\n    io.print(\"{peek(3)}\")\n}\n";
+    let (status, out) = boot(&build(wild, false));
+    assert_eq!(status, 101);
+    assert!(out.starts_with("error: invalid memory access\n  in peek\n"), "{out}");
+}
+
+/// A kernel with a timer interrupt (`@interrupt(7)`, the machine timer of the `virt` machine) and tasks: the handler
+/// counts ticks in memory the main program waits on, and every register of the interrupted code comes back.
+#[test]
+fn a_kernel_with_a_timer_interrupt_and_tasks() {
+    if qemu().is_none() {
+        eprintln!("skipped: no qemu-system-riscv64");
+        return;
+    }
+    let src = include_str!("freestanding/rv_timer.sq");
+    assert_eq!(boot(&build(src, false)), (0, "kernel up\ntask a\ntask b\ntasks 3\nticks 3\n".to_string()));
+}

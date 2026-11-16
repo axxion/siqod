@@ -4210,11 +4210,38 @@ DParam(_,_)=>{}
 out
 }
 fn reachable(funcs:List[sir.Func],root:Int)->List[Int]{
+reachable_from(funcs,[root])
+}
+/// The interrupt handlers of the program (`@interrupt(N)`): (function, cause).
+pub fn interrupt_handlers(funcs:List[sir.Func])->List[(Int,Int)]{
+var out:List[(Int,Int)]=[]
+for k in 0..funcs.len(){
+for m in funcs[k].marks{
+if m.0=="interrupt"{
+out.push((k,m.1))
+}
+}
+}
+out
+}
+/// The arena of a `freestanding` program in bytes: what `@arena(bytes)` on `main` says, else the target's.
+fn arena_of(funcs:List[sir.Func],rv:Bool)->Int{
+// `main` may have become the function that runs its frame (a `main` that suspends): look at every function.
+for f in funcs{
+for m in f.marks{
+if m.0=="arena"and m.1>=65536{
+return m.1
+}
+}
+}
+if rv{runtime.RV_ARENA}else{runtime.ARENA}
+}
+fn reachable_from(funcs:List[sir.Func],roots:List[Int])->List[Int]{
 var seen:List[Bool]=[]
 for _k in 0..funcs.len(){
 seen.push(false)
 }
-var stack:List[Int]=[root]
+var stack:List[Int]=roots
 loop{
 match stack.pop(){
 some(i)=>{
@@ -5409,7 +5436,10 @@ self.a.alu_rr(x64.ALU_SUB,B64,R8,RDX)
 self.a.alu_ri(x64.ALU_CMP,B64,R8,9)
 self.a.jcc(x64.CC_L,tail)
 self.a.lea(RDI,x64.mem_indexed(RSI,RDX,8,24))
-if self.a.arm{
+if self.a.rv{
+// No vector unit: one at a time.
+self.a.jmp(slow)
+}else if self.a.arm{
 // Lanes added with unsigned saturation: a negative element (2^63 and up) or a sum past 2^63 leaves a lane
 // at 2^63 or more.
 self.a.mov_rr(B64,R9,R8)
@@ -5486,12 +5516,14 @@ self.a.vhigh(1,0)
 self.a.vop(x64.Vop.VAdd,x64.Pk.PkQ,0,1)
 self.a.movq_rx(R11,0)
 }
+if not self.a.rv{
 self.a.alu_rr(x64.ALU_ADD,B64,RAX,R11)
 self.a.jcc(x64.CC_O,slow)
 self.a.mov_rr(B64,R9,R8)
 self.a.alu_ri(x64.ALU_AND,B64,R9,-8)
 self.a.alu_rr(x64.ALU_ADD,B64,RDX,R9)
 self.a.jmp(tail)
+}
 // From the start, one at a time.
 self.a.bind(slow)
 self.a.mov_rr(B64,RAX,R10)
@@ -5841,7 +5873,7 @@ self.call_rt(tr,slice(args,0,1))
 "fs.sys_read"|"fs.sys_write"|"fs.sys_write_bytes"|"fs.exists"|"fs.sys_remove"|"fs.sys_create_dir"|"fs.sys_list_dir"|"env.args"|"env.sys_get"|"time.sys_monotonic"|"time.sys_wall"|"time.sys_sleep"|"task.sys_now"|"task.sys_pause"=>{
 // Without an operating system there is one thread: the scheduler's pauses between looks for work (which only
 // threads take) are nothing.
-if name=="task.sys_pause"and self.target==TARGET_FREESTANDING{
+if name=="task.sys_pause"and is_freestanding(self.target){
 self.a.mov_ri(RAX,0)
 self.store(v,RAX)
 return
@@ -6590,7 +6622,7 @@ self.store(v,RAX)
 // What the scheduler of `std.task` (Siqod code) needs from the machine: its word, values moved into words and
 // back, a step of a task (a call: natively a failing task ends the program).
 fn task_builtin(mut self,v:Int,name:Str,args:List[Int]){
-let free=self.target==TARGET_FREESTANDING
+let free=is_freestanding(self.target)
 if name=="task.sys_thread"{
 // Natively a thread of its own; without an operating system the closure runs at once and the handle
 // holds its result.
@@ -7842,6 +7874,12 @@ a.shim=a.new_label()
 if target==TARGET_ANDROID_X64{
 a.shim=a.new_label()
 }
+if target==TARGET_LINUX_RISCV64 or target==TARGET_FREESTANDING_RISCV64{
+a.rv=true
+}
+if target==TARGET_LINUX_RISCV64{
+a.shim=a.new_label()
+}
 let hl=runtime.new_helpers(mut a)
 let sy=sys.new_sys(mut a)
 let nt=netsys.new_net(mut a)
@@ -7868,16 +7906,28 @@ pub const TARGET_ANDROID_ARM64=7
 /// An iOS app's executable (`ios-arm64`, `ios-sim` bundles): the macOS program, its output also in the unified log
 /// (`runtime.emit_ios_log`). iOS executables for `simctl spawn` are the macOS ones with the platform of iOS.
 pub const TARGET_IOS_APP=9
+/// Static Linux RISC-V (RV64GC): the x86-64 code translated to RISC-V words (`x64.Asm` with `rv`, `rv64.sq`), the Linux
+/// runtime of the other Linux targets with the system calls of the generic table (`runtime.emit_linux_shim`).
+pub const TARGET_LINUX_RISCV64=10
+/// RV64 without an operating system, for the `virt` machine of QEMU (`-bios none`): an ELF image at 0x80000000 whose
+/// entry sets the stack and runs `main`, output to the 16550 UART, the status to the test finisher
+/// (`runtime.emit_freestanding`).
+pub const TARGET_FREESTANDING_RISCV64=11
+/// Whether `target` is a program without an operating system.
+pub fn is_freestanding(target:Int)->Bool{
+target==TARGET_FREESTANDING or target==TARGET_FREESTANDING_RISCV64
+}
 /// Where the data of an Android app's runtime (`runtime.ANDROID_DATA` bytes) starts after `base` bytes.
 fn android_area(base:Int)->Int{
 (base+15)/16*16
 }
 /// The data area of a `freestanding` program after `base` bytes: the console (its length, then
 /// `runtime.CONSOLE` bytes), then the arena on a page: (console, arena, data size).
-pub fn freestanding_layout(base:Int)->(Int,Int,Int){
+pub fn freestanding_layout(base:Int,rv:Bool,arena_size:Int)->(Int,Int,Int){
 let console=(base+63)/64*64
 let arena=(console+8+runtime.CONSOLE+4095)/4096*4096
-(console,arena,arena+runtime.ARENA)
+// RISC-V: a smaller arena and the stack after it.
+(console,arena,arena+arena_size+(if rv{runtime.RV_STACK+runtime.RV_TRAP_STACK}else{0}))
 }
 fn le32(mut out:List[Int],x:Int){
 for k in 0..4{
@@ -8021,7 +8071,12 @@ pub fn compile_native(cx:tyctx.Cx,funcs:List[sir.Func],m:Int,libs:Map[Str,Str],w
 // An iOS app is the macOS program with the output of `runtime.emit_ios_log`.
 let app=wanted==TARGET_IOS_APP
 let target=if app{TARGET_MACOS}else{wanted}
-let needed=reachable(funcs,m)
+let handlers=if wanted==TARGET_FREESTANDING_RISCV64{interrupt_handlers(funcs)}else{[]}
+var roots=[m]
+for h in handlers{
+roots.push(h.0)
+}
+let needed=reachable_from(funcs,roots)
 let errs=check_errors(cx,funcs,needed,true)
 if not errs.is_empty(){
 return err(errs)
@@ -8033,7 +8088,7 @@ let l=g.a.new_label()
 g.labels.push(l)
 }
 // A program that starts threads (`task.sys_thread`) gets the code that shares values crossing them.
-if target!=TARGET_FREESTANDING{
+if not is_freestanding(target){
 for k in needed{
 for blk in funcs[k].blocks{
 for x in blk.insts{
@@ -8049,8 +8104,15 @@ _=>{}
 }
 }
 }
+// A RISC-V image starts at its first word: a jump to the entry.
+var boot=-1
 g.rt=runtime.new_runtime(mut g.a)
 g.a.bind(g.rt.code)
+if target==TARGET_FREESTANDING_RISCV64{
+// (after `rt.code`, the base of the offsets of the call sites the traces use)
+boot=g.a.new_label()
+g.a.jmp(boot)
+}
 g.files=files
 var starts:List[Int]=[]
 for k in needed{
@@ -8065,18 +8127,21 @@ g.tr_funcs.set(g.tr_funcs.len()-1,(t.0,t.1,start,g.a.pos()))
 }
 let funcs_end=g.a.pos()
 // Without an operating system there are no files, clocks, processes, sockets or C library.
-if target==TARGET_FREESTANDING and(g.uses_sys or g.uses_net or not g.imports.is_empty()){
+if is_freestanding(target)and(g.uses_sys or g.uses_net or not g.imports.is_empty()){
 return err(["a `freestanding` program has no operating system: only `core`, `task` and `io.print` (to the console) are there"])
 }
 match g.heap_emit(){
 some(e)=>return err([e])
 none=>{}
 }
-if target==TARGET_FREESTANDING and g.uses_callbacks{
+if target==TARGET_LINUX_RISCV64 and(not g.imports.is_empty()or g.uses_callbacks){
+return err(["error[E0218]: a RISC-V program is a static image with no C library: `extern \"c\"` functions and `Ptr.of` are not available there (see `siq explain E0218`)"])
+}
+if is_freestanding(target)and g.uses_callbacks{
 return err(["a `freestanding` program has no C library to call it back: `Ptr.of` is for programs with an operating system"])
 }
 let oob=runtime.str_label(mut g.a,mut g.st,"index out of bounds")
-runtime.emit_helpers(mut g.a,g.rt,g.h,oob,target!=TARGET_WINDOWS and target!=TARGET_FREESTANDING)
+runtime.emit_helpers(mut g.a,g.rt,g.h,oob,target!=TARGET_WINDOWS and not is_freestanding(target))
 if g.uses_buf{
 let neg=runtime.str_label(mut g.a,mut g.st,"bad buffer length")
 runtime.emit_buf_helpers(mut g.a,g.rt,g.h,oob,neg)
@@ -8122,13 +8187,18 @@ var base_data=if g.memo_bytes>0{memo_base()+g.memo_bytes}else if g.uses_fakes{fa
 if g.uses_callbacks and base_data<memo_base(){
 base_data=memo_base()
 }
-let layout=freestanding_layout(base_data)
+let arena_size=arena_of(funcs,target==TARGET_FREESTANDING_RISCV64)
+let layout=freestanding_layout(base_data,target==TARGET_FREESTANDING_RISCV64,arena_size)
 var formats:List[Int]=[]
 if app{
 formats=[g.a.new_label(),g.a.new_label()]
 }
-let entry=if target==TARGET_FREESTANDING{
-runtime.emit_freestanding(mut g.a,g.labels[m],g.rt,mut g.st,opts,layout.0,layout.1)
+var handler_labels:List[(Int,Int)]=[]
+for h in handlers{
+handler_labels.push((h.1,g.labels[h.0]))
+}
+let entry=if is_freestanding(target){
+runtime.emit_freestanding(mut g.a,g.labels[m],g.rt,mut g.st,opts,layout.0,layout.1,boot,layout.2-16-runtime.RV_TRAP_STACK,handler_labels,arena_size)
 }else if windows{
 runtime.emit_windows(mut g.a,g.labels[m],g.rt,mut g.st,opts)
 }else if target==TARGET_MACOS{
@@ -8154,7 +8224,7 @@ var imports:List[(Str,Str)]=[]
 for name in g.imports{
 imports.push((g.libs.get(name).unwrap_or("c"),name))
 }
-let data_size=if target==TARGET_FREESTANDING{layout.2}else if target==TARGET_ANDROID_X64 or target==TARGET_ANDROID_ARM64{android_area(base_data)+runtime.ANDROID_DATA}else if app{android_area(base_data)+runtime.IOS_DATA}else{base_data}
+let data_size=if is_freestanding(target){layout.2}else if target==TARGET_ANDROID_X64 or target==TARGET_ANDROID_ARM64{android_area(base_data)+runtime.ANDROID_DATA}else if app{android_area(base_data)+runtime.IOS_DATA}else{base_data}
 var dfuncs:List[dwarf.DFunc]=[]
 for k in 0..g.tr_funcs.len(){
 let t=g.tr_funcs[k]

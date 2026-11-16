@@ -4,6 +4,7 @@
 // into the same assembler as the program, so the code is byte-identical to the Rust compiler's.
 use pkg.x64
 use pkg.a64
+use pkg.rv64
 const RAX=0
 const RCX=1
 const RDX=2
@@ -1847,7 +1848,12 @@ a.syscall()
 a.lea(RAX,x64.Mem.MLabel(handler))
 a.store(B64,x64.mem_base(RSP,24),RAX)
 a.store_imm(B64,x64.mem_base(RSP,32),0x0C000004)
+if a.rv{
+// The kernel's `struct sigaction` of RISC-V has no restorer: the mask follows the flags.
+a.store_imm(B64,x64.mem_base(RSP,40),0)
+}else{
 a.store(B64,x64.mem_base(RSP,40),RAX)
+}
 a.store_imm(B64,x64.mem_base(RSP,48),0)
 for signal in[11,7]{
 a.mov_ri(RDI,signal)
@@ -1883,7 +1889,11 @@ a.call(rt.trap)
 a.align(16,0xCC)
 a.bind(handler)
 let other=a.new_label()
-if a.arm{
+if a.rv{
+// The machine context at 176 starts with pc, ra and sp.
+a.load(B64,R12,x64.mem_base(RDX,176+16))
+a.load(B64,R14,x64.mem_base(RDX,176))
+}else if a.arm{
 a.c_entry()
 a.load(B64,R12,x64.mem_base(RDX,176+8+8*28))
 a.load(B64,R14,x64.mem_base(RDX,176+8+8*33))
@@ -1901,7 +1911,7 @@ a.jmp(crash)
 a.bind(other)
 a.lea(RDI,x64.Mem.MLabel(fault))
 a.jmp(crash)
-if a.arm{
+if a.arm or a.rv{
 emit_linux_shim(mut a)
 }
 emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,-1,-1,opts.threads)
@@ -1964,8 +1974,10 @@ a.mov_rr(B64,RDX,RSI)
 a.mov_rr(B64,RAX,RDX)
 a.alu_ri(x64.ALU_AND,B64,RAX,0x10000)
 a.jcc(x64.CC_E,plain)
-// O_DIRECTORY
+// O_DIRECTORY (the generic value of RISC-V is x86-64's)
+if a.arm{
 a.alu_ri(x64.ALU_XOR,B64,RDX,0x10000|0x4000)
+}
 a.bind(plain)
 a.mov_rr(B64,RSI,RDI)
 a.mov_ri(RDI,AT_FDCWD)
@@ -2200,9 +2212,24 @@ a.ret()
 pub const CONSOLE=65536
 /// Bytes of the arena a freestanding program allocates from.
 pub const ARENA=268435456
+/// The arena and the stack of a `freestanding-riscv64` image (the `virt` machine of QEMU has 128 MiB by default).
+pub const RV_ARENA=67108864
+pub const RV_STACK=65536
+/// The stack a hardware exception runs on, after the program's.
+pub const RV_TRAP_STACK=4096
+/// Where the console of `virt` is (a 16550 UART) and the register the test finisher listens on (a status written there
+/// ends QEMU).
+pub const UART=268435456
+pub const FINISHER=1048576
+/// The console of a program with a UART: `console_write` takes this instead of the console's data offset.
+pub const CONSOLE_UART=-2
 // Append the bytes of the string object at `ptr` to the console at data offset `console` (its length,
 // then the bytes; what does not fit is dropped). Keeps rbx, rbp and r12-r15.
 fn console_write(mut a:x64.Asm,console:Int,ptr:Int){
+if console==CONSOLE_UART{
+uart_write(mut a,ptr)
+return
+}
 a.load(B64,RCX,x64.mem_base(ptr,8))
 a.lea(RSI,x64.mem_base(ptr,16))
 a.load(B64,RDX,x64.mem_data(console))
@@ -2216,10 +2243,35 @@ a.alu_rr(x64.ALU_ADD,B64,RDX,RCX)
 a.store(B64,x64.mem_data(console),RDX)
 copy_bytes(mut a,RDI,RSI,RCX)
 }
+// The bytes of the string object at `ptr` to the UART, each once the transmitter can take it. Keeps rbx, rbp, r12-r15.
+fn uart_write(mut a:x64.Asm,ptr:Int){
+let top=a.new_label()
+let wait=a.new_label()
+let done=a.new_label()
+a.load(B64,RCX,x64.mem_base(ptr,8))
+a.lea(RSI,x64.mem_base(ptr,16))
+a.mov_ri(RDI,UART)
+a.bind(top)
+a.test_rr(B64,RCX,RCX)
+a.jcc(x64.CC_E,done)
+a.bind(wait)
+// The line status register: bit 5, the transmitter holds no byte.
+a.load(B8,RDX,x64.mem_base(RDI,5))
+a.alu_ri(x64.ALU_AND,B64,RDX,32)
+a.jcc(x64.CC_E,wait)
+a.load(B8,RDX,x64.mem_base(RSI,0))
+a.store(B8,x64.mem_base(RDI,0),RDX)
+a.alu_ri(x64.ALU_ADD,B64,RSI,1)
+a.alu_ri(x64.ALU_SUB,B64,RCX,1)
+a.jmp(top)
+a.bind(done)
+}
 /// The runtime of the `freestanding` target, as `runtime::emit_freestanding`: the entry is a function
 /// returning the status (0, or 101 after a trap) and the console's address; output goes to the
 /// console, memory comes from the arena. Returns the entry label.
-pub fn emit_freestanding(mut a:x64.Asm,main:Int,rt:Runtime,mut strings:Strings,opts:RuntimeOptions,console:Int,arena:Int)->Int{
+pub fn emit_freestanding(mut a:x64.Asm,main:Int,rt:Runtime,mut strings:Strings,opts:RuntimeOptions,console:Int,arena:Int,start:Int,stack_top:Int,handlers:List[(Int,Int)],arena_bytes:Int)->Int{
+let rv=a.rv
+let sink=if rv{CONSOLE_UART}else{console}
 let newline=str_label(mut a,mut strings,"\n")
 let prefix=str_label(mut a,mut strings,"error: ")
 let leaked=str_label(mut a,mut strings,"memory leaked: objects are still alive at exit")
@@ -2228,9 +2280,24 @@ let saved=[RBX,RBP,R12,R13,R14,R15]
 // Entry: keep the caller's registers; the stack pointer after them is where traces stop and where a
 // trap returns from.
 a.align(16,0xCC)
-let entry=a.new_label()
+let entry=if start>=0{start}else{a.new_label()}
 let leave=a.new_label()
+let vector=a.new_label()
 a.bind(entry)
+if rv{
+// RISC-V: the machine starts here with no stack. Set the stack, and the trap vector (`csrw mtvec`).
+a.lea(RSP,x64.mem_data(stack_top))
+a.lea(RAX,x64.Mem.MLabel(vector))
+a.word(0x30581073)
+// The floating-point unit is off after a reset: `csrs mstatus` with FS = initial.
+a.mov_ri(RAX,0x2000)
+a.word(0x30082073)
+if not handlers.is_empty(){
+// The software, timer and external interrupts may arrive (`csrw mie`); the program turns them on with `asm("sti")`.
+a.mov_ri(RAX,0x888)
+a.word(0x30481073)
+}
+}
 for r in saved{
 a.push(r)
 }
@@ -2253,17 +2320,35 @@ a.load(B64,RSP,x64.mem_data(D_START))
 for r in saved.reversed(){
 a.pop(r)
 }
+if rv{
+// The status ends the machine: 0x5555 for success, else the status in the upper half with 0x3333 (QEMU's test
+// finisher, which makes it the exit status of the emulator). Then wait.
+let halt=a.new_label()
+a.mov_rr(B64,RCX,RAX)
+a.shift_ri(x64.SH_SHL,B64,RCX,16)
+a.alu_ri(x64.ALU_OR,B64,RCX,0x3333)
+a.test_rr(B64,RAX,RAX)
+a.mov_ri(RDX,0x5555)
+a.cmov(x64.CC_E,B64,RCX,RDX)
+a.mov_ri(RSI,FINISHER)
+a.store(B32,x64.mem_base(RSI,0),RCX)
+a.bind(halt)
+// wfi
+a.word(0x10500073)
+a.jmp(halt)
+}else{
 a.lea(RDX,x64.mem_data(console))
 a.ret()
+}
 // print(rdi: Str) and eprint: both go to the console.
 a.align(16,0xCC)
 a.bind(rt.print)
 a.bind(rt.eprint)
 a.push(RBX)
 a.mov_rr(B64,RBX,RDI)
-console_write(mut a,console,RBX)
+console_write(mut a,sink,RBX)
 a.lea(RBX,x64.Mem.MLabel(newline))
-console_write(mut a,console,RBX)
+console_write(mut a,sink,RBX)
 a.pop(RBX)
 a.ret()
 // trap(rdi: Str) / trap_code(rdi: Str, rsi: status): the message and the trace on the console, then the
@@ -2272,6 +2357,8 @@ a.align(16,0xCC)
 a.bind(rt.trap)
 a.mov_rr(B64,R12,RSP)
 a.mov_ri(R14,0)
+let crash=a.new_label()
+a.bind(crash)
 a.mov_ri(RSI,TRAP_EXIT)
 let common=a.new_label()
 a.jmp(common)
@@ -2283,13 +2370,73 @@ a.alu_ri(x64.ALU_SUB,B64,RSP,128)
 a.mov_rr(B64,RBX,RDI)
 a.mov_rr(B64,RBP,RSI)
 a.lea(R10,x64.Mem.MLabel(prefix))
-console_write(mut a,console,R10)
-console_write(mut a,console,RBX)
+console_write(mut a,sink,R10)
+console_write(mut a,sink,RBX)
 a.lea(R10,x64.Mem.MLabel(newline))
-console_write(mut a,console,R10)
-emit_trace(mut a,rt,mut strings,newline,false,console,-1)
+console_write(mut a,sink,R10)
+emit_trace(mut a,rt,mut strings,newline,false,sink,-1)
 a.mov_rr(B64,RAX,RBP)
 a.jmp(leave)
+if rv{
+// A hardware exception: the faulting instruction (mepc, `csrr r14`) and stack pointer start the trace, as a crash
+// of a Linux program does, under the message of an invalid access.
+let fault=str_label(mut a,mut strings,"invalid memory access")
+a.align(16,0xCC)
+a.bind(vector)
+if handlers.is_empty(){
+a.word(0x34102A73)
+a.mov_rr(B64,R12,RSP)
+a.lea(RSP,x64.mem_data(stack_top+RV_TRAP_STACK))
+a.lea(RDI,x64.Mem.MLabel(fault))
+a.jmp(crash)
+}else{
+// Every register of the interrupted code is saved (the integer registers, then the floating-point ones; the
+// stack pointer's own slot is unused), `mcause` says which interrupt, the handler of the program runs on the
+// interrupted stack, everything comes back and `mret` goes on. An exception is a crash as above.
+let exception=a.new_label()
+let restore=a.new_label()
+a.word(rv64.addi(2,2,-504))
+for i in 1..32{
+if i!=2{
+a.word(rv64.store(3,i,2,8*i))
+}
+}
+for f in 0..32{
+a.word(rv64.fstore(3,f,2,256+8*f))
+}
+// csrr t1, mcause
+a.word(0x34202373)
+a.test_rr(B64,R10,R10)
+a.jcc(x64.CC_NS,exception)
+a.alu_ri(x64.ALU_AND,B64,R10,2047)
+for h in handlers{
+let next=a.new_label()
+a.alu_ri(x64.ALU_CMP,B64,R10,h.0)
+a.jcc(x64.CC_NE,next)
+a.call_fn(h.1)
+a.jmp(restore)
+a.bind(next)
+}
+a.bind(restore)
+for f in 0..32{
+a.word(rv64.fload(3,f,2,256+8*f))
+}
+for i in 1..32{
+if i!=2{
+a.word(rv64.load(3,i,2,8*i))
+}
+}
+a.word(rv64.addi(2,2,504))
+// mret
+a.word(0x30200073)
+a.bind(exception)
+a.word(0x34102A73)
+a.lea(R12,x64.mem_base(RSP,504))
+a.lea(RSP,x64.mem_data(stack_top+RV_TRAP_STACK))
+a.lea(RDI,x64.Mem.MLabel(fault))
+a.jmp(crash)
+}
+}
 // alloc(rdi: size) -> rax: the size classes of the Linux runtime; chunks and large blocks are carved
 // from the arena (`D_HEAP_BYTES` counts what was taken).
 a.align(16,0xCC)
@@ -2332,7 +2479,7 @@ a.store(B64,x64.mem_data(D_CHUNK_PTR),R10)
 a.jmp(have)
 a.bind(refill)
 a.mov_ri(RSI,CHUNK)
-carve(mut a,arena,fail)
+carve(mut a,arena,arena_bytes,fail)
 a.store(B64,x64.mem_data(D_CHUNK_PTR),RAX)
 a.mov_ri(R9,CHUNK)
 a.alu_rr(x64.ALU_ADD,B64,R9,RAX)
@@ -2346,7 +2493,7 @@ a.ret()
 a.bind(large)
 a.lea(RSI,x64.mem_base(RAX,15))
 a.alu_ri(x64.ALU_AND,B64,RSI,-16)
-carve(mut a,arena,fail)
+carve(mut a,arena,arena_bytes,fail)
 a.store_imm(B64,x64.mem_base(RAX,0),LARGE)
 a.store(B64,x64.mem_base(RAX,8),RSI)
 bump_live(mut a,1)
@@ -2375,10 +2522,10 @@ a.ret()
 entry
 }
 // `rax` = the next `rsi` bytes of the arena at data offset `arena`; jumps to `fail` when it is used up.
-fn carve(mut a:x64.Asm,arena:Int,fail:Int){
+fn carve(mut a:x64.Asm,arena:Int,arena_bytes:Int,fail:Int){
 a.load(B64,RAX,x64.mem_data(D_HEAP_BYTES))
 a.lea(R11,x64.mem_indexed(RAX,RSI,1,0))
-a.mov_ri(R9,ARENA)
+a.mov_ri(R9,arena_bytes)
 a.alu_rr(x64.ALU_CMP,B64,R11,R9)
 a.jcc(x64.CC_A,fail)
 a.store(B64,x64.mem_data(D_HEAP_BYTES),R11)
@@ -2945,7 +3092,7 @@ a.jcc(x64.CC_A,fail)
 fn trace_write(mut a:x64.Asm,windows:Bool,console:Int,log:Int){
 if log>=0{
 log_write(mut a,2,RAX,log)
-}else if console>=0{
+}else if console>=0 or console==CONSOLE_UART{
 console_write(mut a,console,RAX)
 }else if windows{
 write_str(mut a,RAX)
