@@ -32,7 +32,9 @@ Char: is_digit() is_alpha() is_space() is_upper() is_lower() upper() lower() swa
 - `split("")` splits on runs of whitespace. `trim`, `upper`, `lower` act on ASCII.
 - Interpolation: `"total: {a+b}"`; strings inside braces need no escaping (`"{xs.join(", ")}"`); `\{` is a literal brace (also in regex counts: `"a\{2,5}"`).
 - `+` joins two `Str`; `s*n` repeats; use interpolation for numbers.
-- `Int`: `n.radix(2)`, `n.bin()`, `n.hex()`, `n.digits()`; `Float` prints shortest, `n.to[Float]()` converts.
+- `Int`: `n.radix(2)` (base 2 to 36), `n.bin()`, `n.hex()`, `n.digits()`, `s.parse_radix(16)`; `Float` prints shortest, `n.to[Float]()` converts.
+- Layout: `s.pad_left(8)`, `s.pad_right(8)` (spaces), `pad_left_with(8,'*')`, `"7".zfill(3)` is `007`; `3.14159.fixed(2)` is `"3.14"` (exact, ties to even); `x.floor() ceil() round()` give a `Float`; `x ** 0.5`, `x.powf(y)`, `x.ln()`, `x.exp()`.
+- Parts: `trim_start() trim_end()`, `s.strip_prefix("v")` and `strip_suffix` give an `Opt[Str]`.
 
 Other text modules (`siq api std.x` lists each): `std.regex` (`compile`, `find`, `replace`), `std.csv`, `std.json` (`parse`, `print`, `encode`, `decode[T]` with `@derive(Json)`; `json.Value` is `Null`, `Boolean(b)`, `Number(x)`, `Text(s)`, `Items(xs)`, `Fields(members)` with `get(key)`, `at(i)`, `as_int()`, `as_float()`, `as_text()`, `as_bool()`), `std.url`, `std.base64`, `std.date` (`parse`, `iso()`), `std.template` (`render(text, data)`; tags `[[x.y]]`, `[[for x in xs]]`, `[[if x]]`, `[[else]]`, `[[end]]`), `std.cli` (`parse(spec, args())`), `std.log`.
 

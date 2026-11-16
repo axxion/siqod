@@ -481,6 +481,14 @@ fn opt_res_combinators() {
     );
 }
 
+/// Text and number formatting: `trim_start`, `strip_prefix`, `pad_left`, `zfill`, radix up to 36, `parse_radix`, `Float.fixed`
+/// (exact rounding), `floor`/`ceil`/`round`, `ln`, `exp`, `powf` and `Float ** Float`; the output is checked against `text_numbers.out`.
+#[test]
+fn text_and_number_formatting() {
+    let out = same("text-numbers", include_str!("lib/text_numbers.sq"));
+    assert_eq!(out, include_str!("lib/text_numbers.out").replace("\r\n", "\n"));
+}
+
 #[test]
 fn sorting_maps_and_sets() {
     let out = same("sort-map-set", include_str!("lib/sort_map_set.sq"));

@@ -277,16 +277,17 @@ List[T]:  with_capacity(n)  len()  is_empty()  push(x)  pop() -> Opt[T]  get(i) 
           take(n)  drop(n)  windows(n)  chunks(n) -> List[List[T]]  flat_map(f)  max_by(f)  min_by(f) -> Opt[T]  sort_by(f) -> sorted copy
           (ordered T) min() max() -> Opt[T]  sorted()  unique()  counts() -> Map[T, Int]
           (equatable T) runs() -> List[(T, Int)]   (Int, Float) sum()  prod()   List[Str]: ints()  concat()
-Str:      len()  is_empty()  contains(s)  upper()  lower()  trim()  split(sep) -> List[Str]
-          chars() -> List[Char]  rev()  swapcase()  int()  parse_int() -> Opt[Int]  int_or(d)  parse_float()  float_or(d)
+Str:      len()  is_empty()  contains(s)  upper()  lower()  trim()  trim_start()  trim_end()  strip_prefix(p)  strip_suffix(s) -> Opt[Str]  split(sep) -> List[Str]
+          chars() -> List[Char]  rev()  swapcase()  int()  parse_int() -> Opt[Int]  int_or(d)  parse_float()  float_or(d)  parse_radix(b)  pad_left(w)  pad_right(w)  zfill(w)
           starts_with(s)  ends_with(s)  replace(from, to)  repeat(n)  find(s) -> Opt[Int]
 Char:     is_digit()  is_alpha()  is_space()  is_upper()  is_lower()  upper()  lower()  swapcase()  digit() -> Int  code() -> Int  Char.from_code(n) -> Opt[Char]
 Map[K,V]: Map.new()  len()  m[k] (panics if absent)  m[k] = v  m[k] += d (starts at 0, "" or [])  get(k) -> Opt[V]  contains(k)  insert(k, v) -> Opt[V]
           remove(k) -> Opt[V]  keys()  values()  entries() -> List[(K, V)]
 Set[T]:   Set.new()  len()  contains(x)  insert(x) -> Bool  remove(x) -> Bool  to_list()
-Opt[T]:   unwrap()  expect(why)  unwrap_or(x)  is_some()  is_none()  ok_or(e)  ok_or_else(f)  map(f)  and_then(f) -> Opt[U]  or_else(f)  unwrap_or_else(f)  filter(f)  is_some_and(f)
-Res[T,E]: unwrap()  expect(why)  unwrap_or(x)  is_ok()  is_err()  ok() -> Opt[T]  err() -> Opt[E]  map(f)  map_err(f)  and_then(f)  or_else(f)  unwrap_or_else(f)  is_ok_and(f)  is_err_and(f)
-numbers:  x.to[T]()   Int: abs()  min(b)  max(b)  pow(e)  gcd(b)  digits() -> List[Int]  radix(base) -> Str  bin()  hex()
+Opt[T]:   unwrap()  expect(why)  unwrap_or(x)  is_some()  is_none()  ok_or(e)  map(f)  and_then(f)  or_else(f)  unwrap_or_else(f)  filter(f)  is_some_and(f)  ok_or_else(f)
+Res[T,E]: unwrap()  expect(why)  unwrap_or(x)  is_ok()  is_err()  ok() -> Opt[T]  err()  map(f)  map_err(f)  and_then(f)  or_else(f)  unwrap_or_else(f)  is_ok_and(f)
+numbers:  x.to[T]()   Int: abs()  min(b)  max(b)  pow(e)  gcd(b)  digits() -> List[Int]  radix(base) -> Str (base 2 to 36)  bin()  hex()
+          Float: fixed(places) -> Str  floor()  ceil()  round()  abs()  ln()  exp()  powf(y) = x ** y
 ```
 
 Use these, not loops: `xs.sum()`, `xs.prod()`, `xs.max_by(_.len())`, `xs.sort_by(_.1)`, `abs(n)`. A `Set` or `Map` may have tuple keys (grids): `seen.insert((y, x))`.
