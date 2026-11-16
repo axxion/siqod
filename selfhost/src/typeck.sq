@@ -27,7 +27,7 @@ pub enum Pending{
 // `?` on `inner` inside a function returning `ret`.
 PTry(types.Ty,types.Ty,ast.Span)
 // An expression statement whose value is discarded.
-PDiscarded(types.Ty,ast.Span,types.Ty)
+PDiscarded(types.Ty,ast.Span,types.Ty,Bool)
 // An argument passed through the `...` of a variadic C function.
 PVariadic(types.Ty,ast.Span)
 // A `match`: the scrutinee type and its arms.
@@ -632,6 +632,23 @@ _=>false
 }
 // ------------------------------------------------------------ statements
 fn check_block(mut self,b:ast.Block,expected:Opt[types.Ty])->types.Ty{
+self.check_block_d(b,expected,0)
+}
+// `mode` 1: the value of the block is thrown away (it is a statement), so its last expression is a statement too.
+// Mode 2: the block must be `()`, as the body of a function that returns nothing is, so a call may end it
+// whatever it returns but any other value is a mistake (`fn f() { x + 1 }`). Mode 0: the block is a value.
+fn check_block_d(mut self,b:ast.Block,expected:Opt[types.Ty],mode0:Int)->types.Ty{
+var mode=mode0
+if mode==0{
+match expected{
+some(x)=>{
+if self.shallow(x)==types.Ty.TUnit{
+mode=2
+}
+}
+none=>{}
+}
+}
 let n=b.stmts.len()
 var ty=types.Ty.TUnit
 var diverges=false
@@ -641,10 +658,9 @@ let last=i+1==n
 match s.kind{
 ExprStmt(e)=>{
 if last{
-ty=self.check_expr(e,expected)
+ty=if mode==0{self.check_expr(e,expected)}else{self.check_discarded(e,mode==2,true)}
 }else{
-let t=self.check_expr(e,none)
-self.pending.push(Pending.PDiscarded(t,e.span,self.cur_ret()))
+let t=self.check_discarded(e,false,true)
 if self.shallow(t)==types.Ty.TNever{
 diverges=true
 }
@@ -677,15 +693,95 @@ self.cx.findings.push(d)
 none=>{}
 }
 }
+if mode!=0 and self.shallow(ty)!=types.Ty.TNever{
+return types.Ty.TUnit
+}
 ty
 }
 // A loop body or an `if` without `else`: its last expression is a statement like the others.
 fn check_loop_body(mut self,b:ast.Block){
-let t=self.check_block(b,none)
-if not b.stmts.is_empty(){
-match b.stmts[b.stmts.len()-1].kind{
-ExprStmt(e)=>self.pending.push(Pending.PDiscarded(t,e.span,self.cur_ret()))
-_=>{}
+let _t=self.check_block_d(b,none,1)
+}
+// An expression whose value is thrown away: a statement, or the last expression of a block that is one. The
+// branches of an `if`/`else` and the arms of a `match` need not agree on a type (`if c{ m[k]+=1 }else{ m.insert(k,1) }`),
+// and a `Res` that is dropped is still reported (E0437), at the branch that drops it. `strict`: the value must be
+// `()` unless it is the result of a call.
+fn check_discarded(mut self,e:ast.Expr,strict:Bool,fixable:Bool)->types.Ty{
+let mode=if strict{2}else{1}
+match e.kind{
+If{cond,then,else_}=>{
+let _c=self.check_expr(cond,some(types.Ty.TBool))
+let tt=self.check_block_d(then,none,mode)
+var t=types.Ty.TUnit
+match else_{
+some(els)=>{
+let et=self.check_discarded(els,strict,fixable)
+if self.shallow(tt)==types.Ty.TNever and self.shallow(et)==types.Ty.TNever{
+t=types.Ty.TNever
+}
+}
+none=>{}
+}
+self.record(e,t)
+}
+Match{scrutinee,arms}=>{
+let st=self.check_expr(scrutinee,none)
+var all_never=not arms.is_empty()
+for arm in arms{
+self.check_pat(arm.pat,st)
+match arm.guard{
+some(g)=>{
+let _t=self.check_expr(g,some(types.Ty.TBool))
+}
+none=>{}
+}
+let at=self.check_discarded(arm.body,strict,false)
+if self.shallow(at)!=types.Ty.TNever{
+all_never=false
+}
+}
+var marms:List[MArm]=[]
+for arm in arms{
+marms.push(MArm{pat:arm.pat,guarded:arm.guard.is_some(),span:arm.span})
+}
+self.pending.push(Pending.PMatch(st,marms))
+self.record(e,if all_never{types.Ty.TNever}else{types.Ty.TUnit})
+}
+BlockExpr(b)=>{
+let bt=self.check_block_d(b,none,mode)
+self.record(e,if self.shallow(bt)==types.Ty.TNever{types.Ty.TNever}else{types.Ty.TUnit})
+}
+Unsafe(b)=>{
+let bt=self.check_block_d(b,none,mode)
+self.record(e,if self.shallow(bt)==types.Ty.TNever{types.Ty.TNever}else{types.Ty.TUnit})
+}
+Call{callee,..}=>{
+// `asm(...)` where no value is wanted drops its `rax`.
+let is_asm=match callee.kind{
+Ident(n)=>n=="asm"and match self.uses.get(callee.span.lo){
+some(Builtin)=>true
+_=>false
+}
+_=>false
+}
+let t=self.check_expr(e,if is_asm{some(types.Ty.TUnit)}else{none})
+self.pending.push(Pending.PDiscarded(t,e.span,self.cur_ret(),fixable))
+t
+}
+_=>{
+let t=self.check_expr(e,none)
+if strict and not self.unify(types.Ty.TUnit,t){
+let ts=self.show(t)
+var d=diag.error("E0400",e.span.lo,e.span.hi,"mismatched types: expected `()`, found `{ts}`")
+if fixable{
+d.fix(e.span.lo,e.span.lo,"let _ = ")
+}
+d.note("this value is not used: drop it, or write `let _ = ...` as a statement to discard it on purpose; to return it, declare the result type")
+self.cx.findings.push(d)
+}else{
+self.pending.push(Pending.PDiscarded(t,e.span,self.cur_ret(),fixable))
+}
+t
 }
 }
 }
@@ -2853,7 +2949,11 @@ d.note("implement it: `impl {o.1} for {self.cx.adts[id].name} \{ ... \}`")
 }
 }
 }
-_=>{}
+_=>{
+if o.1=="From"{
+d.note("a `Char` converts to `Str` (`c.to[Str]()`, or `\"\{c\}\"`) and to `Int` (`c.to[Int]()` is `c.code()`) only; numbers convert with `x.to[F64]()`")
+}
+}
 }
 self.cx.findings.push(d)
 }
@@ -3704,7 +3804,7 @@ self.pending=[]
 for p in pending{
 match p{
 PTry(inner,ret,span)=>self.check_try(inner,ret,span)
-PDiscarded(ty0,span,ret0)=>{
+PDiscarded(ty0,span,ret0,fixable)=>{
 let ty=self.zonk(ty0)
 match ty{
 TAdt(id,_)=>{
@@ -3718,7 +3818,9 @@ if returns_res{
 d.fix(span.hi,span.hi,"?")
 d.note("propagate the error with `?`, or handle it with `match`")
 }else{
+if fixable{
 d.fix(span.lo,span.lo,"let _ = ")
+}
 d.note("handle it with `match`, or discard it explicitly with `let _ = ...`")
 }
 self.cx.findings.push(d)
