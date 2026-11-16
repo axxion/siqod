@@ -60,3 +60,46 @@ Checks are CPU-light and parallel-safe (each call has its own temporary director
    Siqod first within each stage if a budget has to cut the matrix: its column is the headline, the others are the comparison.
 4. After any change to the language, the spec, a check message or a prompt: rerun the Siqod column only (100 runs per model, about 5 M tokens) and
    keep the previous folder; the other languages are rerun only when a prompt, limit or runner of theirs changes.
+
+## The 30 larger tasks (6.1d)
+
+Produced by `python cost_model.py --set large` (offline; same flags; `--overhead` defaults to 24,000 tokens per turn here, calibrated on the real stage 0 and 1: the
+110 small runs came to about 210,000 tokens per run in the agent's record at 1.1 checks, against the 40,000 to 50,000 that the 12,000 of the
+small model gives; that estimate was low by a factor of 4 to 5, and the real runs are the guide).
+
+* The first message: Siqod 2,365 tokens (1,286 of them the core spec), Python 850, Rust, Go and TypeScript 880 to 890 (the rules, the language's file layout and
+  limits, a task text of 462 tokens on average: 255 to 421 words). A repair run adds the failing report (about 400 tokens) and reads the buggy source (700 to
+  1,400 tokens), so its first message and reads come to about 1,100 tokens more.
+* The answer (all files of the program): the references of the 30 are 1,126 tokens in Siqod and 966 in Python on average (`eval61_large/RESULTS.md`; Siqod 1.17 x Python,
+  the first signal against the claim of the small tasks); over the five repair tasks, where all five languages have references: Siqod 1.03, Rust 2.05, Go 1.42,
+  TypeScript 1.39 times Python; a model's answer is 1.15 times its reference. So about 1,300 (Siqod), 1,100 (Python), 2,300 (Rust), 1,600 (Go), 1,500 tokens (TypeScript)
+  of answer per attempt, written over 3 to 5 files.
+* Expected check calls per run (guesses until stage 'smoke' says otherwise: the 100 tasks needed 1.0 to 1.2 and these are 5 to 15 times larger): Siqod 2.2, Python 1.5,
+  Rust 2.0, Go 1.7, TypeScript 1.7; a check message is 450 to 600 tokens (up to three failing tests with diffs, or a compiler message). A run is 8 to 11 turns: a read, the files written
+  one by one, the check calls and two edits per repair.
+
+| language | first message | answer | checks | fresh input | cache reads | output | turns | total (agent record) |
+|---|---|---|---|---|---|---|---|---|
+| siqod | 2,365 | 1,295 | 2.2 | 26,563 | 274,316 | 3,394 | 11 | 304,273 |
+| python | 850 | 1,111 | 1.5 | 25,029 | 200,420 | 2,636 | 9 | 228,086 |
+| rust | 893 | 2,277 | 2.0 | 25,191 | 251,819 | 4,218 | 10 | 281,228 |
+| go | 879 | 1,575 | 1.7 | 25,106 | 220,355 | 3,245 | 9 | 248,705 |
+| ts | 893 | 1,541 | 1.7 | 25,116 | 220,372 | 3,212 | 9 | 248,700 |
+
+(Exact numbers: run the script; the table is the expectation at 24,000 overhead and moves with the flags.) Per task over the five languages about 1.3 M tokens as the agent
+reports them, 2.3 M if every run used all 4 checks; the harness count (what the languages themselves cost a solver) is about 22,000 tokens per task, so as for the small set the
+cost is the agent shell, not the language.
+
+| stage | runs | expected tokens (agent record) | worst case |
+|---|---|---|---|
+| smoke: 3 tasks (a01, b01, f01) x 5 languages x 1 model | 15 | 3.9 M | 6.8 M |
+| full, first model: 30 tasks x 5 languages | 150 | 39 M | 68 M |
+| full, two models: 300 runs | 300 | 79 M | 137 M |
+
+Of the 39 M for 150 runs about 3.8 M are fresh input and 0.5 M output; the rest are cache reads. Time: a run is 3 to 10 minutes of agent time and 10 to 60 s per check
+(large.py: build 1 to 5 s, the driver 1 to 30 s; seconds per check in `PROTOCOL.md`, measured by `validate_large.py`); with 4 agents in parallel (the limit for the timing
+tests) 150 runs are 2 to 5 hours.
+
+Order: smoke first (15 runs: the launch, the audit, the starting report of the repair task, the layout sentences of every language, the time per run); then the 30
+tasks for the first model, Siqod first within each group if a budget has to cut the matrix; then the second model. After any change to the language or its spec, rerun the
+Siqod column only (30 tasks, about 8 M tokens per model).

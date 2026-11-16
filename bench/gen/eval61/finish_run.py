@@ -44,9 +44,24 @@ def read_jsonl(path):
         return [json.loads(x) for x in f if x.strip()]
 
 
+def dir_hash(d):
+    h = hashlib.sha1()
+    for r, ds, fs in os.walk(d):
+        ds.sort()
+        for n in sorted(fs):
+            if n.endswith((".pyc", ".exe")) or n == "prog":
+                continue
+            p = os.path.join(r, n)
+            h.update(os.path.relpath(p, d).replace("\\", "/").encode())
+            h.update(open(p, "rb").read())
+    return h.digest()
+
+
 def run_check(meta, answer, extra):
     cmd = [sys.executable, os.path.join(HERE, "check.py"), "--task", meta["task"], "--lang", meta["lang"], "--answer", answer,
            "--log", meta["log"], "--json"] + extra
+    if meta.get("set") == "large":
+        cmd += ["--set", "large"] + (["--os", meta.get("os", "win")] if "--os" not in extra else [])
     r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
     try:
         return json.loads(r.stdout)
@@ -54,18 +69,20 @@ def run_check(meta, answer, extra):
         return None
 
 
-def finish(run, agent, violation):
+def finish(run, agent, violation, perf_os=None, repeat=2):
     with open(os.path.join(run, "meta.json"), encoding="utf-8") as f:
         meta = json.load(f)
     log = meta["log"]
     work_answer = os.path.join(meta["work"], meta["answer"])
     checks = [r for r in read_jsonl(os.path.join(log, "checks.jsonl")) if r["role"] == "check" and not r.get("refused")]
     implicit = False
-    if not checks and os.path.isfile(work_answer):
+    if not checks and os.path.exists(work_answer):
         run_check(meta, work_answer, [])
         implicit = True
         checks = [r for r in read_jsonl(os.path.join(log, "checks.jsonl")) if r["role"] == "check" and not r.get("refused")]
-    res = {"task": meta["task"], "slug": meta["slug"], "lang": meta["lang"], "model": meta["model"], "checks": len(checks),
+    is_large = meta.get("set") == "large"
+    res = {"set": meta.get("set", "small"), "category": meta.get("category"), "os": meta.get("os"),
+           "task": meta["task"], "slug": meta["slug"], "lang": meta["lang"], "model": meta["model"], "checks": len(checks),
            "implicit_first_check": implicit, "violation": violation, "agent": agent}
     results = [c["result"] for c in checks]
     n = results[0]["cases_total"] if results else 0
@@ -84,26 +101,48 @@ def finish(run, agent, violation):
     docs = read_jsonl(os.path.join(log, "docs.jsonl"))
     msg_tokens = sum(r.get("message_tokens", 0) for r in results)
     doc_tokens = sum(d["tokens"] for d in docs)
-    read_tokens = meta["prompt_tokens"] + msg_tokens + doc_tokens
+    read_tokens = meta["prompt_tokens"] + msg_tokens + doc_tokens + meta.get("buggy_tokens", 0)
     write_tokens = sum(r["answer_tokens"] for r in results)
     res.update({"read_tokens": read_tokens, "read_parts": {"prompt": meta["prompt_tokens"], "spec": meta["spec_tokens"],
                                                             "task": meta["task_tokens"], "check_messages": msg_tokens,
-                                                            "doc_lookups": doc_tokens, "doc_calls": len(docs)},
+                                                            "doc_lookups": doc_tokens, "doc_calls": len(docs),
+                                                            "buggy_source": meta.get("buggy_tokens", 0)},
                 "write_tokens": write_tokens, "harness_tokens": read_tokens + write_tokens})
     # the final answer is the file the last check saw; an edit after it is noted, not graded
-    ext = harness.EXT[meta["lang"]]
+    ext = "" if is_large else harness.EXT[meta["lang"]]
     last = os.path.join(log, "answers", f"{len(checks):02d}{ext}")
-    if checks and os.path.isfile(work_answer) and os.path.isfile(last):
-        res["unchecked_edit"] = hashlib.sha1(open(work_answer, "rb").read()).digest() != hashlib.sha1(open(last, "rb").read()).digest()
-    if checks and os.path.isfile(last):
+    exists = os.path.isdir if is_large else os.path.isfile
+    if checks and exists(work_answer) and exists(last):
+        if is_large:
+            res["unchecked_edit"] = dir_hash(work_answer) != dir_hash(last)
+        else:
+            res["unchecked_edit"] = hashlib.sha1(open(work_answer, "rb").read()).digest() != hashlib.sha1(open(last, "rb").read()).digest()
+    if checks and exists(last):
         pick = os.path.join(log, "answers", f"{solved_at:02d}{ext}") if solved_at else last
-        fin = run_check(meta, pick, ["--final"])
-        if fin:
-            res["toolchain"] = fin.get("toolchain", "")
-            res["final_graded_call"] = solved_at or len(checks)
-            res["perf"] = {"cpu_s": fin["cpu_total_s"], "wall_s": fin["time_total_s"], "peak_mb": fin["peak_mb"],
-                           "source_bytes": fin["source_bytes"], "binary_bytes": fin["binary_bytes"],
-                           "valid": bool(fin["passed"])}
+        if is_large:
+            res["files_final"] = results[-1].get("files")
+            res["category"] = meta["category"]
+            res["tests_total"] = n
+            res["perf_by_os"] = {}
+            for o in (perf_os or [meta.get("os", "win")]):
+                fin = run_check(meta, pick, ["--final", "--os", o, "--repeat", str(repeat)])
+                if not fin:
+                    continue
+                perf = {"cpu_s": fin["cpu_total_s"], "wall_s": fin["time_total_s"], "peak_mb": fin["peak_mb"], "source_bytes": fin["source_bytes"],
+                        "binary_bytes": fin["binary_bytes"], "valid": bool(fin["passed"]), "tests_passed": fin["cases_passed"],
+                        "per_test": fin.get("perf_per_test"), "toolchain": fin.get("toolchain", "")}
+                res["perf_by_os"][fin["os"]] = perf
+                if "perf" not in res:
+                    res["perf"], res["perf_os"], res["toolchain"] = perf, fin["os"], fin.get("toolchain", "")
+                    res["final_graded_call"] = solved_at or len(checks)
+        else:
+            fin = run_check(meta, pick, ["--final"])
+            if fin:
+                res["toolchain"] = fin.get("toolchain", "")
+                res["final_graded_call"] = solved_at or len(checks)
+                res["perf"] = {"cpu_s": fin["cpu_total_s"], "wall_s": fin["time_total_s"], "peak_mb": fin["peak_mb"],
+                               "source_bytes": fin["source_bytes"], "binary_bytes": fin["binary_bytes"],
+                               "valid": bool(fin["passed"])}
     with open(os.path.join(run, "result.json"), "w", encoding="utf-8", newline="\n") as f:
         json.dump(res, f, ensure_ascii=False, indent=1)
     return res
@@ -119,9 +158,11 @@ def main():
     ap.add_argument("--turns", type=int, default=None)
     ap.add_argument("--seconds", type=float, default=None)
     ap.add_argument("--violation", default="")
+    ap.add_argument("--perf-os", default=None, help="large set: comma list of win,wsl for the final performance grading (default: the run's own os)")
+    ap.add_argument("--repeat", type=int, default=2, help="large set: repeats of every test in the final grading (the fastest counts)")
     a = ap.parse_args()
     agent = {"input": a.inp, "output": a.out, "total": a.total, "cache_read": a.cache_read, "turns": a.turns, "seconds": a.seconds}
-    res = finish(os.path.abspath(a.run), agent, a.violation)
+    res = finish(os.path.abspath(a.run), agent, a.violation, a.perf_os.split(",") if a.perf_os else None, a.repeat)
     print(json.dumps({k: res[k] for k in ("task", "lang", "model", "checks", "first_pass", "solved", "answer_tokens_final",
                                           "harness_tokens") if k in res}))
 

@@ -14,6 +14,10 @@ orchestrator's grading of the last answer, repeated --repeat times for the perfo
 
 Limits: --time per case (default 10 s), --mem in MB (default 1024). --no-typecheck skips tsc for ts.
 Exit status: 0 pass, 1 fail or compile error, 3 no checks left.
+
+`--set large --task a01 --answer DIR` checks a DIRECTORY of files against one of the 30 larger tasks (large.py):
+the build, then the task's black-box driver; `--os wsl` runs everything in WSL (default: Windows; Go is always WSL).
+`--time` and `--mem` then mean seconds per test (default 20) and megabytes (default 1024); `--total` the seconds for all tests.
 """
 import argparse
 import datetime
@@ -23,6 +27,7 @@ import shutil
 import sys
 
 import harness
+import large
 
 MAX_CALLS = 4
 
@@ -49,7 +54,15 @@ def main(argv=None):
     ap.add_argument("--time", type=float, default=harness.TIME_LIMIT)
     ap.add_argument("--mem", type=int, default=harness.MEM_LIMIT_MB)
     ap.add_argument("--no-typecheck", action="store_true")
+    ap.add_argument("--set", choices=("small", "large"), default="small")
+    ap.add_argument("--os", choices=("win", "wsl"), default="win", help="large set: where everything runs (default win; Go is always WSL)")
+    ap.add_argument("--total", type=float, default=large.TOTAL_TIMEOUT, help="large set: seconds for all the tests of one check")
     a = ap.parse_args(argv)
+    is_large = a.set == "large"
+    if is_large:
+        if a.time == harness.TIME_LIMIT:
+            a.time = large.TEST_TIMEOUT
+        a.task = large.resolve(a.task)
     for s in (sys.stdout, sys.stderr):
         try:
             s.reconfigure(encoding="utf-8")
@@ -66,15 +79,24 @@ def main(argv=None):
                                 "task": a.task, "lang": a.lang}) + "\n")
         print(msg)
         return 3
-    if not os.path.isfile(a.answer):
+    if is_large and not os.path.isdir(a.answer):
+        print(f"No answer directory at {a.answer}")
+        return 1
+    if not is_large and not os.path.isfile(a.answer):
         print(f"No answer file at {a.answer}")
         return 1
 
     repeat = a.repeat or (3 if a.final else 1)
-    res = harness.evaluate(a.lang, a.task, a.answer, a.time, a.mem, repeat, not a.no_typecheck)
-    if role == "final":
-        res["toolchain"] = harness.toolchain(a.lang)
-    msg = harness.human(res, call_no if role == "check" and a.log else None, a.max_calls)
+    if is_large:
+        res = large.evaluate(a.lang, a.task, a.answer, a.os, a.time, a.total, a.mem, a.final, a.repeat or 2, not a.no_typecheck)
+        if role == "final":
+            res["toolchain"] = large.toolchain(a.lang, a.os)
+        msg = large.human_large(res, call_no if role == "check" and a.log else None, a.max_calls)
+    else:
+        res = harness.evaluate(a.lang, a.task, a.answer, a.time, a.mem, repeat, not a.no_typecheck)
+        if role == "final":
+            res["toolchain"] = harness.toolchain(a.lang)
+        msg = harness.human(res, call_no if role == "check" and a.log else None, a.max_calls)
     res["message"] = msg
     res["message_tokens"] = harness.count_tokens(msg)
     res["role"] = role
@@ -82,12 +104,17 @@ def main(argv=None):
 
     if a.log:
         os.makedirs(os.path.join(a.log, "answers"), exist_ok=True)
-        ext = harness.EXT[a.lang]
+        ext = "" if is_large else harness.EXT[a.lang]
         stem = f"{call_no:02d}" if role == "check" else "final"
-        shutil.copyfile(a.answer, os.path.join(a.log, "answers", stem + ext))
+        if is_large:
+            large.snapshot(a.answer, os.path.join(a.log, "answers", stem))
+        else:
+            shutil.copyfile(a.answer, os.path.join(a.log, "answers", stem + ext))
         slim = dict(res)
         slim["per_case"] = [c if not c["ok"] else {k: v for k, v in c.items() if k not in ("diff", "stderr")}
                             for c in res["per_case"]]
+        if is_large and role == "check":
+            slim["perf_per_test"] = None
         with open(os.path.join(a.log, "checks.jsonl"), "a", encoding="utf-8") as f:
             f.write(json.dumps({"ts": datetime.datetime.now().isoformat(timespec="seconds"), "role": role, "call": res["call"],
                                 "result": slim}, ensure_ascii=False) + "\n")

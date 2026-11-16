@@ -16,6 +16,12 @@ Tables, per language and per model (and per language over all models):
   time, memory       the final passing program, relative to the fastest language on the same task (geometric mean over
                      the tasks solved in at least two languages; the best result over models is used): CPU seconds,
                      wall seconds and peak memory
+For the 30 larger tasks (result.json has `set: large`; `--set large` writes synthetic ones with --synthetic) the same tables are
+printed with `tests` for `cases` (partial credit = tests passed), plus: per category (multifile, server, parser, concurrent,
+data, repair) first-try, within-3, tests and answer tokens per language; run time and memory of the final programs PER OS
+(`perf_by_os`: windows, wsl; Go always runs in WSL), as CPU seconds of the program's own processes summed over the tests
+(start-up of the runtime included) and the same for the heavy tests only (those where the fastest language needs 0.25 s CPU or more),
+and the compute-heaviest tests listed with the CPU seconds of every language. The measurement of record is the wsl column.
 and with --matrix the per-task matrix (1 first try, 2-4 solved at that check, x compiled but wrong, c never compiled,
 . no run). --csv PREFIX writes PREFIX-runs.csv (one row per run) and PREFIX-summary.csv.
 """
@@ -128,6 +134,106 @@ def relative(runs):
     return out
 
 
+CATS = ["multifile", "server", "parser", "concurrent", "data", "repair"]
+HEAVY = 0.25   # seconds of CPU of the fastest language on a test: below it start-up dominates
+
+
+def per_os_perf(runs, osname):
+    """(task, lang) -> best over models of {cpu, wall, mem}, only valid final grades of solved runs on `osname`."""
+    best = collections.defaultdict(dict)
+    for r in runs:
+        p = (r.get("perf_by_os") or {}).get(osname)
+        if not r["solved"] or not p or not p.get("valid"):
+            continue
+        for m, key, floor in (("cpu", "cpu_s", FLOOR), ("wall", "wall_s", FLOOR), ("mem", "peak_mb", 1.0)):
+            v = max(p[key], floor)
+            k = (r["task"], r["lang"])
+            best[m][k] = min(v, best[m].get(k, v))
+    return best
+
+
+def relative_os(runs, osname):
+    out = {}
+    for m, d in per_os_perf(runs, osname).items():
+        by_task = collections.defaultdict(dict)
+        for (t, l), v in d.items():
+            by_task[t][l] = v
+        ratios = collections.defaultdict(list)
+        for t, ls in by_task.items():
+            if len(ls) < 2:
+                continue
+            lo = min(ls.values())
+            for l, v in ls.items():
+                ratios[l].append(v / lo)
+        out[m] = {l: (geomean(v), len(v)) for l, v in ratios.items()}
+    return out
+
+
+def test_cpu(runs, osname):
+    """(task, test) -> lang -> best CPU seconds over models, from the per-test records of the final grading."""
+    t = collections.defaultdict(lambda: collections.defaultdict(lambda: float("inf")))
+    for r in runs:
+        p = (r.get("perf_by_os") or {}).get(osname)
+        if not r["solved"] or not p or not p.get("valid") or not p.get("per_test"):
+            continue
+        for name, m in p["per_test"].items():
+            if m and not m.get("failed"):
+                t[(r["task"], name)][r["lang"]] = min(t[(r["task"], name)][r["lang"]], m["cpu_s"])
+    return t
+
+
+def print_large(runs, P):
+    langs = [l for l in LANGS if any(r["lang"] == l for r in runs)]
+    P("\nPer category (first try % / within 3 % / tests passed %, all models together; runs in brackets)")
+    P(f"{'category':12}" + "".join(f"{l:>26}" for l in langs))
+    for c in CATS:
+        row = f"{c:12}"
+        for l in langs:
+            rs = [r for r in runs if r.get("category") == c and r["lang"] == l]
+            if not rs:
+                row += f"{'-':>26}"
+                continue
+            ft = 100 * sum(1 for r in rs if r["first_pass"]) / len(rs)
+            w3 = 100 * sum(1 for r in rs if r["solved"]) / len(rs)
+            tp = 100 * mean([r["best_cases_passed"] / r["cases_total"] for r in rs if r["cases_total"]])
+            row += f"{ft:6.0f} /{w3:4.0f} /{tp:4.0f}  [{len(rs):3d}]"
+        P(row)
+    P("\nAnswer tokens per category (median over solved runs; all files of the answer; the repair answers are the whole edited program)")
+    P(f"{'category':12}" + "".join(f"{l:>10}" for l in langs))
+    for c in CATS:
+        row = f"{c:12}"
+        for l in langs:
+            v = [r["answer_tokens_final"] for r in runs if r.get("category") == c and r["lang"] == l and r["solved"]]
+            row += f"{f(med(v), 0):>10}"
+        P(row)
+    oss = sorted({o for r in runs for o in (r.get("perf_by_os") or {})})
+    for o in oss:
+        rel = relative_os(runs, o)
+        heavy = test_cpu(runs, o)
+        P(f"\nRun time and memory on {o}: final passing programs, relative to the fastest language per task (1.00 = fastest; geometric mean over tasks solved in two or more languages)")
+        P(f"{'lang':7}{'cpu':>8}{'wall':>8}{'memory':>8}{'tasks':>7}{'heavy-test cpu':>16}{'heavy tests':>13}")
+        ratios = collections.defaultdict(list)
+        for key, d in heavy.items():
+            if len(d) >= 2 and min(d.values()) >= HEAVY:
+                lo = min(d.values())
+                for l, v in d.items():
+                    ratios[l].append(v / lo)
+        for l in langs:
+            v = rel.get("cpu", {}).get(l)
+            w = rel.get("wall", {}).get(l)
+            m = rel.get("mem", {}).get(l)
+            h = ratios.get(l)
+            P(f"{l:7}{f(v[0] if v else float('nan'), 2):>8}{f(w[0] if w else float('nan'), 2):>8}{f(m[0] if m else float('nan'), 2):>8}"
+              f"{(v[1] if v else 0):7d}{f(geomean(h) if h else float('nan'), 2):>16}{(len(h) if h else 0):13d}")
+        top = sorted(((max(v for v in d.values() if v != float('inf')), key, d) for key, d in heavy.items() if len(d) >= 2), reverse=True)[:8]
+        if top:
+            P(f"  heaviest tests on {o} (CPU seconds, best over models; - no solved run): " + ", ".join(langs))
+            for _, (task, name), d in top:
+                P(f"    {task[:3]} {name[:44]:44}" + "".join(f"{(d[l] if d.get(l, float('inf')) != float('inf') else float('nan')):9.2f}" if l in d else f"{'-':>9}" for l in langs))
+    if oss:
+        P("\n(the measurement of record runs every language natively on ONE OS: the wsl column; windows has no Go, which is WSL-only)")
+
+
 def summary_rows(runs):
     g = groups(runs)
     rel = relative(runs)
@@ -180,6 +286,8 @@ def print_tables(runs, matrix, out):
         if r["model"] == "ALL":
             P(f"{r['lang']:7}{f(r.get('rel_cpu', float('nan')), 2):>8}{f(r.get('rel_wall', float('nan')), 2):>8}"
               f"{f(r.get('rel_mem', float('nan')), 2):>8}{r.get('rel_n', 0):7d}")
+    if any(r.get("set") == "large" for r in runs):
+        print_large([r for r in runs if r.get("set") == "large"], P)
     if matrix:
         cols = sorted({(r["lang"], r["model"]) for r in runs}, key=lambda c: (LANGS.index(c[0]), c[1]))
         cell = {}
@@ -194,9 +302,9 @@ def print_tables(runs, matrix, out):
                 c = "c"
             cell[(r["task"], r["lang"], r["model"])] = c
         P("\nPer task: 1 first try, 2-4 solved at that check, x compiled but wrong, c never compiled, . no run")
-        P("task " + " ".join(f"{l[:2]}/{m[:6]:6}" for l, m in cols))
+        P(f"{'task':22}" + " ".join(f"{l[:2]}/{m[:6]:6}" for l, m in cols))
         for t in sorted({r["task"] for r in runs}):
-            P(f"{t}  " + " ".join(f"{cell.get((t, l, m), '.'):^9}" for l, m in cols))
+            P(f"{t:22}" + " ".join(f"{cell.get((t, l, m), '.'):^9}" for l, m in cols))
 
 
 def write_csv(runs, prefix):
@@ -271,6 +379,61 @@ def synthetic(root, ntasks, seed):
     return n
 
 
+def synthetic_large(root, seed):
+    """Fake result.json files of the large set (30 tasks, 5 languages, 2 models, two OSes) to try the tables; not a measurement."""
+    rnd = random.Random(seed)
+    cats = {"a": "multifile", "b": "server", "c": "parser", "d": "concurrent", "e": "data", "f": "repair"}
+    skill = {"siqod": 0.55, "python": 0.75, "rust": 0.6, "go": 0.7, "ts": 0.7}
+    toks = {"siqod": 1100, "python": 900, "rust": 1500, "go": 1600, "ts": 1100}
+    speed = {"siqod": 1.0, "python": 8.0, "rust": 0.8, "go": 1.0, "ts": 5.0}
+    n = 0
+    for model in ("modelA", "modelB"):
+        for lang in LANGS:
+            for ci, c in enumerate("abcdef"):
+                for k in range(1, 6):
+                    task = f"{c}{k:02d}-t{c}{k}"
+                    p1 = skill[lang] - 0.1 * ci / 5
+                    ok_at = None
+                    for call in range(1, 5):
+                        if rnd.random() < (p1 if call == 1 else 0.45):
+                            ok_at = call
+                            break
+                    checks = ok_at or 4
+                    total = rnd.randint(7, 11)
+                    got = total if ok_at else rnd.randint(0, total - 1)
+                    at = int(rnd.gauss(toks[lang], 250))
+                    prompt = 1100 + (1286 if lang == "siqod" else 0)
+                    base = rnd.choice([0.03, 0.03, 0.1, 0.6, 1.5]) if c in "cd" else 0.03
+                    perf = {}
+                    if ok_at:
+                        names = [f"test {i}" for i in range(total)]
+                        for o, o_mem in (("windows", 1.0), ("wsl", 1.0)):
+                            if lang == "go" and o == "windows":
+                                continue
+                            pt = {nm: {"cpu_s": round(base * speed[lang] * rnd.uniform(0.9, 1.2) * (1 if i == 0 else 0.2) + 0.01, 4), "prog_wall_s": 0.1,
+                                       "test_ms": 300, "peak_mb": 5 * speed[lang], "procs": 1, "shared": False} for i, nm in enumerate(names)}
+                            perf[o] = {"cpu_s": sum(x["cpu_s"] for x in pt.values()), "wall_s": 3.0, "peak_mb": 5 * speed[lang] * o_mem,
+                                       "source_bytes": at * 4, "binary_bytes": 0, "valid": True, "tests_passed": total, "per_test": pt}
+                    res = {"set": "large", "category": cats[c], "os": "win", "task": task, "slug": task, "lang": lang, "model": model, "checks": checks,
+                           "implicit_first_check": False, "violation": "", "first_pass": ok_at == 1, "solved": ok_at is not None, "solved_at": ok_at,
+                           "first_compiled": rnd.random() < 0.9, "cases_total": total, "first_cases_passed": total if ok_at == 1 else 0,
+                           "best_cases_passed": got, "final_cases_passed": got, "answer_tokens_first": at, "answer_tokens_final": at,
+                           "codes": ["pass" if ok_at == i + 1 else "wrong-output" for i in range(checks)],
+                           "read_tokens": prompt + 300 * checks, "read_parts": {"prompt": prompt, "spec": 1286 if lang == "siqod" else 0, "task": 400,
+                                                                           "check_messages": 300 * checks, "doc_lookups": 0, "doc_calls": 0},
+                           "write_tokens": at * checks, "harness_tokens": prompt + 300 * checks + at * checks,
+                           "agent": {"input": prompt, "output": at * checks, "total": 200000 + at * checks * 10, "cache_read": None, "turns": 2 * checks + 3,
+                                     "seconds": 60 + 40 * checks},
+                           "perf_by_os": perf, "toolchain": "synthetic"}
+                    res["perf"] = next(iter(perf.values())) if perf else None
+                    d = os.path.join(root, model, lang, task)
+                    os.makedirs(d, exist_ok=True)
+                    with open(os.path.join(d, "result.json"), "w", encoding="utf-8", newline="\n") as fh:
+                        json.dump(res, fh, indent=1)
+                    n += 1
+    return n
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("root", nargs="?")
@@ -280,6 +443,7 @@ def main():
     ap.add_argument("--synthetic", metavar="DIR")
     ap.add_argument("--tasks", default=None, help="with --synthetic: the number of tasks (default 100)")
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--set", choices=("small", "large"), default="small", help="with --synthetic: which kind of fake runs")
     a = ap.parse_args()
     try:
         sys.stdout.reconfigure(encoding="utf-8")
@@ -287,7 +451,7 @@ def main():
         pass
     root = a.root
     if a.synthetic:
-        k = synthetic(a.synthetic, int(a.tasks or 100), a.seed)
+        k = synthetic_large(a.synthetic, a.seed) if a.set == "large" else synthetic(a.synthetic, int(a.tasks or 100), a.seed)
         print(f"{k} synthetic runs in {a.synthetic}")
         root = a.synthetic
     if not root:

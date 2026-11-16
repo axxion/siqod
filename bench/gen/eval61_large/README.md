@@ -50,5 +50,7 @@ every test), that Siqod references are `siq fmt` clean, and counts tokens (tikto
 non-blank lines; `--write` stores `results.json`, `RESULTS.md` and the `failing/` texts. The
 Siqod compiler is `bin/siq.exe` (`bootstrap\bootstrap.ps1`) or `--siq PATH`.
 
-References have no comments or docstrings, so the token counts compare code to code. Rust, Go and
-TypeScript references for a sample are still to be added (6.1 phase B sub-item).
+References have no comments or docstrings, so the token counts compare code to code. The five repair tasks (f01 to f05) also have Rust, Go and TypeScript references and
+buggy programs (`ref/rust|go|ts`, `buggy/rust|go|ts`, translated from the Python ones with the same bugs; checked by
+`../eval61/validate_large.py`); the other 25 tasks have Siqod and Python references only. The solver-facing protocol for these
+tasks (an answer is a directory, `--set large`) is in `../eval61/PROTOCOL.md`, section "The 30 larger tasks".
