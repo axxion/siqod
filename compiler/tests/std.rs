@@ -105,6 +105,24 @@ fn unknown_members_and_effects() {
     assert!(codes("pub fn main() {\n}\n").is_empty());
 }
 
+/// A private `main` takes the effects it performs whatever its list says; a `pub` one declares them all; the failure
+/// of a `unwrap` in a function that does not declare `!panic` says what `!panic` is; `xs.map(_ * _)` says that each
+/// `_` is a parameter.
+#[test]
+fn friction_diagnostics_explain_themselves() {
+    assert!(codes("use std.task\nfn main() !async {\n    print(1)\n}\n").is_empty());
+    assert!(codes("pub fn main() !async {\n    print(1)\n}\n").iter().any(|c| c == "E0440"));
+    let notes = |src: &str| -> String { common::check_json(src).iter().map(|d| d.to_json()).collect::<Vec<_>>().join(" ") };
+    let panic = notes("fn f(x: Opt[Int]) -> Int !io {\n    x.unwrap()\n}\n");
+    assert!(panic.contains("E0440") && panic.contains("`!panic`") && panic.contains("unwrap_or"), "{panic}");
+    let under = notes("pub fn f(xs: List[Int]) -> List[Int] {\n    xs.map(_ * _)\n}\n");
+    assert!(under.contains("E0400") && under.contains("each `_` in a call argument is a new parameter"), "{under}");
+    assert!(codes("pub fn f(xs: List[Int]) -> Int {\n    xs.fold(0, _ + _)\n}\n").is_empty());
+    // A local named like a function of the module.
+    assert!(codes("fn total(xs: List[Int]) -> Int {\n    xs.sum()\n}\npub fn show(total: Int) -> Int {\n    let count = total + 1\n    count\n}\n").is_empty());
+    assert!(codes("pub fn f() -> Int {\n    let a = 1\n    let a = 2\n    a\n}\n").iter().any(|c| c == "E0205"));
+}
+
 #[test]
 fn files_and_environment() {
     let dir = std::env::temp_dir().join(format!("siqod-fs-{}", std::process::id())).display().to_string().replace('\\', "/");

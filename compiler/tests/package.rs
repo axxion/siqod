@@ -196,9 +196,9 @@ fn import_cycles_are_rejected() {
 
 #[test]
 fn names_and_aliases_inside_modules_follow_the_rules() {
-    // Naming is enforced in modules, a local may not take an item's name, and
-    // one alias cannot mean two modules.
-    let m = "pub fn BadName() -> Int {\n    1\n}\n\npub fn count() -> Int {\n    2\n}\n\npub fn f() -> Int {\n    let count = 3\n    count\n}\n";
+    // Naming is enforced in modules, a local may have an item's name (it means the local inside the function) but not
+    // be bound twice, and one alias cannot mean two modules.
+    let m = "pub fn BadName() -> Int {\n    1\n}\n\npub fn count() -> Int {\n    2\n}\n\npub fn f() -> Int {\n    let count = 3\n    count\n}\n\npub fn g() -> Int {\n    let n = 1\n    let n = 2\n    n + count()\n}\n\npub fn h(count: Int) -> Int {\n    count + 1\n}\n";
     let app = "use std.io\nuse std.fs as x\nuse pkg.m as x\n\npub fn main() !io {\n    io.print(\"hi\")\n}\n";
     let pkg = package("rules", &[("src/main.sq", app), ("src/m.sq", m)]);
     let out = siq(&pkg, &["check"]);
@@ -206,6 +206,28 @@ fn names_and_aliases_inside_modules_follow_the_rules() {
     assert!(err.contains("E0210") && err.contains("`bad_name`") || err.contains("must be snake_case"), "{err}");
     assert!(err.contains("E0205"), "{err}");
     assert!(err.contains("E0201"), "{err}");
+    let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
+}
+
+/// Several files of one package on the command line: an error of a module that the files share is printed once.
+#[test]
+fn checking_several_files_of_a_package_prints_each_error_once() {
+    let pkg = package("check_once", &[("src/main.sq", "use pkg.a\n\npub fn main() {\n    print(a.f())\n}\n"), ("src/a.sq", "pub fn f() -> Int {\n    let x: Int = \"s\"\n    x\n}\n")]);
+    let out = siq(&pkg, &["check", "src/a.sq", "src/main.sq"]);
+    let err = text(&out.stderr);
+    assert!(!out.status.success());
+    assert_eq!(err.matches("E0400").count(), 1, "{err}");
+    let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
+}
+
+/// A local (a parameter, a `let`) may have the name of a module-level function; it means the local in its function.
+#[test]
+fn a_local_may_reuse_the_name_of_a_function() {
+    let m = "pub fn total(xs: List[Int]) -> Int {\n    xs.sum()\n}\n\npub fn show(total: Int) -> Str {\n    let count = total + 1\n    \"t={total} c={count}\"\n}\n\npub fn count() -> Int {\n    9\n}\n";
+    let app = "use pkg.m\n\npub fn main() {\n    let total = m.total([1, 2, 3])\n    print(m.show(total))\n    print(m.count())\n}\n";
+    let pkg = package("local_names", &[("src/main.sq", app), ("src/m.sq", m)]);
+    let out = siq(&pkg, &["run"]);
+    assert_eq!(text(&out.stdout).replace("\r\n", "\n"), "t=6 c=7\n9\n", "{}", text(&out.stderr));
     let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
 }
 

@@ -27,7 +27,7 @@ Top-level statements are the body of `main` (then no `fn main`); items may come 
 ## Names
 
 Enforced: types, traits and variants are `PascalCase`; functions, values, fields and modules `snake_case`; constants `SCREAMING_CASE`.
-No shadowing: a name has one meaning per function (`let x` twice is an error). Unused bindings warn; prefix with `_`.
+No shadowing of locals (`let x` twice is an error; a module-level function name may be reused). Unused bindings warn; prefix with `_`.
 
 ## Values and types
 

@@ -19,7 +19,7 @@ print("total: {total}")
 ```
 
 - No semicolons; braces make blocks. Compact layout, as `siq fmt` writes it: no indentation, no blank lines.
-- `let` binds once, `var` can be reassigned; no shadowing. Types `PascalCase`, values and functions `snake_case`, constants `SCREAMING`.
+- `let` binds once, `var` can be reassigned; no shadowing of locals (a local may reuse the name of a module-level function). Types `PascalCase`, values and functions `snake_case`, constants `SCREAMING`.
 - `args()`, `arg(i)` (`""` if absent), `print(x)`, `min(a,b)`, `max(a,b)`, `abs(n)`, `gcd(a,b)`, `pow(n,e)` are always in scope. Other modules: `use std.json`, then `json.parse(s)` (`fs env time math json task net http regex csv date cli log url base64 hash compress crypto tls png template`; `siq api std.NAME` lists one).
 - Types: `Int` (64-bit), `Float`, `Bool`, `Char`, `Str`, `List[T]`, `Map[K,V]`, `Set[T]` (ordered), `Opt[T]` (`some(x)`, `none`), `Res[T,E]` (`ok(x)`, `err(e)`), tuples `(A,B)`.
 - No implicit conversions: `n.to[Float]()`; write `2.0`, not `2`. `"n={n}"` interpolates; `\{` is a literal brace. `**` is the power (`Int**Int`, `Float**Int`, `Float**Float`); `a+b` joins two `Str` or two lists.
