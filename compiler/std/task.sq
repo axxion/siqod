@@ -1,9 +1,10 @@
 // Structured concurrency. Tasks start inside a scope, and a scope ends only
 // after all of its tasks; a failing task fails whoever joins it, or the scope.
 // A task runs until it waits (`join`, `recv`, `yield_now`, the end of a scope);
-// ready tasks run in the order they became ready, on as many threads as
-// `sys_threads` says (one per processor natively, `SIQ_THREADS=1` for one): with
-// one thread they take turns in a fixed order, as in the interpreter.
+// ready tasks run in the order they became ready, on ONE thread, in the fixed order of the interpreter, on every
+// target. Only the data-parallel helpers (`par_map`, `par_filter`, `par_reduce`) use more threads (one per
+// processor, started when one of them first runs), and a program that asks for them (`task.pool(n)`,
+// `SIQ_THREADS=n`) runs every task on a pool of `n` threads. `SIQ_THREADS=1` means no threads at all.
 //
 // Tasks are stackless. The compiler turns every function that may wait into a
 // state machine whose frame holds what it needs across the wait (`docs/design.md`,
@@ -34,7 +35,12 @@ pub fn spawn[T:Send,e](self,f:||->T!e)->task.Handle[T]!e!async{
 // The task's frame holds what `f` captures, out of sight of `sys_send_box` (frames are kept in words): all of
 // it is shared first, as the spawner keeps `f`.
 task.sys_share_all(f)
-task.Handle{id:task.sys_start[T](self.id,task.sys_send_box(task.sys_frame(f)))}
+task.Handle{id:task.sys_start[T](self.id,task.sys_send_box(task.sys_frame(f)),false)}
+}
+/// Starts `f` as a task of a data-parallel helper: it may run on the threads of the pool.
+fn spawn_part[T:Send,e](self,f:||->T!e)->task.Handle[T]!e!async{
+task.sys_share_all(f)
+task.Handle{id:task.sys_start[T](self.id,task.sys_send_box(task.sys_frame(f)),true)}
 }
 }
 impl[T]task.Handle[T]{
@@ -62,7 +68,18 @@ task.sys_send(self.id,task.sys_send_box(value))
 }
 /// The next value, waiting for one; `none` once the channel is closed and empty.
 pub fn recv(self)->Opt[T]!async{
-if task.sys_recv_wait(self.id){some(task.sys_take(self.id))}else{none}
+loop{
+// Looking, taking and registering as a receiver are one hold of the scheduler: with several receivers on
+// several threads, a value seen by one must not be taken by another before it takes it.
+let r=task.sys_recv_step(self.id)
+if r.0==1{
+return some(task.sys_unbox(r.1))
+}
+if r.0==0{
+return none
+}
+task.sys_block()
+}
 }
 /// No more values will be sent.
 pub fn close(self){
@@ -74,31 +91,28 @@ task.sys_close(self.id)
 /// every channel is closed and empty. All channels carry the same type: use an
 /// enum to select over different kinds of messages.
 pub fn select[T:Send](channels:List[task.Channel[T]])->Opt[(Int,T)]!async{
-loop{
-var open=false
-var i=0
+var ids:List[Int]=[]
 for c in channels{
-let state=task.sys_ready(c.id)
-if state==1{
-return some((i,task.sys_take(c.id)))
+ids.push(c.id)
 }
-if state==2{
-open=true
+loop{
+let r=task.sys_select_step(ids)
+if r.0==1{
+return some((r.1,task.sys_unbox(r.2)))
 }
-i+=1
-}
-if not open{
+if r.0==0{
 return none
 }
-task.sys_wait_activity()
+task.sys_block()
 }
 }
 /// `f` applied to every element, on all the threads tasks run on: the list is cut in parts (four per
 /// thread), each mapped by a task; results keep the order of `xs`.
 pub fn par_map[T:Send,U:Send,e](xs:List[T],f:|T|->U!e)->List[U]!e!async{
 let parts=task.sys_parts(xs.len())
+task.sys_grow(task.sys_threads(),false)
 task.scope(|s|{
-let handles=parts.map(|r|s.spawn(||xs[r.0..r.1].map(f)))
+let handles=parts.map(|r|s.spawn_part(||xs[r.0..r.1].map(f)))
 var out:List[U]=List.with_capacity(xs.len())
 for h in handles{
 for y in h.join(){
@@ -111,8 +125,9 @@ out
 /// The elements for which `keep` holds, in order, tested on all the threads tasks run on.
 pub fn par_filter[T:Send,e](xs:List[T],keep:|T|->Bool!e)->List[T]!e!async{
 let parts=task.sys_parts(xs.len())
+task.sys_grow(task.sys_threads(),false)
 task.scope(|s|{
-let handles=parts.map(|r|s.spawn(||xs[r.0..r.1].filter(keep)))
+let handles=parts.map(|r|s.spawn_part(||xs[r.0..r.1].filter(keep)))
 var out:List[T]=[]
 for h in handles{
 for y in h.join(){
@@ -126,8 +141,9 @@ out
 /// the parts in order. `f` must be associative and `init` its identity (`0` for `+`, `1` for `*`).
 pub fn par_reduce[T:Send,e](xs:List[T],init:T,f:|T,T|->T!e)->T!e!async{
 let parts=task.sys_parts(xs.len())
+task.sys_grow(task.sys_threads(),false)
 let partial=task.scope(|s|{
-let handles=parts.map(|r|s.spawn(||xs[r.0..r.1].fold(init,f)))
+let handles=parts.map(|r|s.spawn_part(||xs[r.0..r.1].fold(init,f)))
 handles.map(|h|h.join())
 })
 partial.fold(init,f)
@@ -184,6 +200,12 @@ deadlock:Bool
 /// Tasks ready to run, first come first served, from `head` on.
 ready:List[Int]
 head:Int
+/// Threads asked for and made besides the main one, their handles (joined when the program ends), and
+/// whether every task may run on them (a pool asked for) or only the parts of `par_map` and the like (`pooled`).
+started:Int
+helpers:List[Int]
+everywhere:Bool
+pooled:List[Bool]
 /// Per task: whether a thread runs a step of it now (a wake then only clears `waiting`: the task is
 /// ready again when its step ends).
 active:List[Bool]
@@ -235,7 +257,7 @@ clock:|task.Turn,Int|->Int
 }
 const DEADLOCK="deadlock: every task is waiting"
 fn sys_fresh()->task.Sched{
-task.Sched{current:task.sys_zeros(65),running:0,deadlock:false,ready:[],head:0,active:[false],frame:[0],step:[|w,_k|w],release:[|_w,_k|{}],result:[0],done:[false],failed:[false],joined:[true],waiting:[false],scope:[-1],next:[-1],joiners:[-1],sibling:[-1],first:[],last:[],count:[],closed:[],receivers:[],cap:[],senders:[],value:[],link:[],free:-1,open:[],closers:[],oldest:[],newest:[],activity:-1,io:[],sockets:[],timers:[],until:[],clock:|_k,_ms|0}
+task.Sched{current:task.sys_zeros(65),running:0,deadlock:false,started:0,helpers:[],everywhere:false,pooled:[false],ready:[],head:0,active:[false],frame:[0],step:[|w,_k|w],release:[|_w,_k|{}],result:[0],done:[false],failed:[false],joined:[true],waiting:[false],scope:[-1],next:[-1],joiners:[-1],sibling:[-1],first:[],last:[],count:[],closed:[],receivers:[],cap:[],senders:[],value:[],link:[],free:-1,open:[],closers:[],oldest:[],newest:[],activity:-1,io:[],sockets:[],timers:[],until:[],clock:|_k,_ms|0}
 }
 fn sys_zeros(n:Int)->List[Int]{
 var out:List[Int]=[]
@@ -262,26 +284,69 @@ fn sys_me(st:task.Sched)->Int{
 st.current[task.sys_worker()]
 }
 /// Runs the frame `e` of `main` (or of a test) as task 0, with every task it starts, until it
-/// ends: on this thread and `sys_threads() - 1` more. The compiler calls this from the `main` of a
-/// program whose `main` waits.
+/// ends: on this thread, and on the threads a pool asks for (`SIQ_THREADS=n`, `task.pool(n)`) or `par_map` and
+/// the like start. The compiler calls this from the `main` of a program whose `main` waits.
 fn sys_run_main(e:||->task.Next[()]){
 var st=task.sys_fresh()
 st.frame[0]=task.sys_box(e)
 st.step[0]=|w,_k|task.sys_step[()](w)
 st.ready.push(0)
 task.sys_put(own st)
-var threads:List[Int]=[]
-for _k in 1..task.sys_threads(){
-threads.push(task.sys_thread(own|_t|task.sys_work()))
+// `SIQ_THREADS=n` from 2 on asks for a pool of `n` threads for every task; 1 means no threads at all.
+if task.sys_env_threads()>1{
+task.sys_grow(task.sys_threads(),true)
 }
 task.sys_work()
-for h in threads{
-let _done:()=task.sys_thread_join(h)
+// Every task is done: the threads it started end with it.
+task.sys_shutdown()
 }
-let _end=task.sys_state()
+/// The threads the environment asks for (0 when `SIQ_THREADS` is not set).
+fn sys_env_threads()->Int{
+if task.sys_threads_set()>0{task.sys_threads()}else{0}
+}
+/// Makes threads until `total` run (the main one counted); with `everywhere` any task runs on them, without
+/// only the tasks of the data-parallel helpers. Nothing where threads are not available.
+fn sys_grow(total:Int,everywhere:Bool){
+if task.sys_threads()<2{
+return
+}
+let cap=if total>64{64}else{total}
+var st=task.sys_state()
+if everywhere{
+st.everywhere=true
+}
+let need=cap-1-st.started
+if need>0{
+st.started+=need
+}
+task.sys_put(own st)
+var made:List[Int]=[]
+for _k in 0..need{
+made.push(task.sys_thread(own|_t|task.sys_work()))
+}
+if not made.is_empty(){
+var after=task.sys_state()
+for h in made{
+after.helpers.push(h)
+}
+task.sys_put(own after)
+}
+}
+/// Runs every task on `n` threads (the main one included) instead of one, in no fixed order: a pool for
+/// programs whose tasks do not depend on the order they run in. `SIQ_THREADS=n` in the environment decides
+/// instead when it is set (`SIQ_THREADS=1`: no threads at all). The interpreter, `wasm` and `freestanding`
+/// run on one thread.
+pub fn pool(n:Int){
+let fixed=task.sys_env_threads()
+if fixed==1 or(n<2 and fixed==0){
+return
+}
+task.sys_grow(if fixed>1{fixed}else{n},true)
 }
 /// The loop of each thread: take the first ready task, run a step of it, note what became of it;
-/// until task 0 is done.
+/// until task 0 is done. The main thread (and every thread, when a pool was asked for) takes the first
+/// ready task and waits for the system's sockets and times; the others only take the tasks of the
+/// data-parallel helpers.
 fn sys_work(){
 let me=task.sys_worker()
 var waits=0
@@ -291,10 +356,11 @@ if s.done[0]{
 task.sys_put(own s)
 break
 }
+let whole=me==0 or s.everywhere
 // Tasks waiting for sockets or times: when no task is ready (and none runs) the program waits for
 // the first of them; otherwise it looks at them, without waiting, once per round of the ready queue.
 let none_ready=s.head>=s.ready.len()
-if(s.io.len()>0 or s.timers.len()>0)and(s.head==0 or none_ready){
+if whole and(s.io.len()>0 or s.timers.len()>0)and(s.head==0 or none_ready){
 let block=none_ready and s.running==0
 s=task.sys_wake_io(own s,block)
 // Other threads ran tasks while this one waited: task 0 may be done.
@@ -308,6 +374,7 @@ continue
 }
 }
 var next=-1
+if whole{
 if s.head<s.ready.len(){
 next=s.ready[s.head]
 s.head+=1
@@ -319,6 +386,25 @@ s.head=0
 // Every task waits: task 0 is resumed to fail.
 s.deadlock=true
 next=0
+}
+}else{
+var at=s.head
+while at<s.ready.len(){
+if s.pooled[s.ready[at]]{
+next=s.ready[at]
+if at==s.head{
+s.head+=1
+if s.head==s.ready.len(){
+s.ready.clear()
+s.head=0
+}
+}else{
+let _gone=s.ready.remove(at)
+}
+break
+}
+at+=1
+}
 }
 if next<0{
 // The tasks that can run run on other threads: wait for one of them to make another ready.
@@ -333,6 +419,12 @@ task.sys_pause(if waits<74{(waits-63)*100000}else{1000000})
 continue
 }
 waits=0
+task.sys_run(me,own s,next)
+}
+}
+/// Runs a step of task `next` on thread `me` and notes what became of it.
+fn sys_run(me:Int,own from:task.Sched,next:Int){
+var s=from
 s.current[me]=next
 s.running+=1
 s.active[next]=true
@@ -347,18 +439,7 @@ var t=task.sys_state()
 t.running-=1
 t.active[next]=false
 if r==0 or r==-1{
-t.done[next]=true
-t.failed[next]=r==-1
-let j=t.joiners[next]
-t.joiners[next]=-1
-t=task.sys_wake(own t,j)
-let sc=t.scope[next]
-if sc>=0{
-t.open[sc]-=1
-let c=t.closers[sc]
-t.closers[sc]=-1
-t=task.sys_wake(own t,c)
-}
+t=task.sys_finish(own t,next,r==-1)
 }else{
 t.frame[next]=r
 // A task that stops without waiting for anything (or was woken while its step ran) is ready
@@ -369,6 +450,23 @@ t.ready.push(next)
 }
 task.sys_put(own t)
 }
+/// Notes that task `id` ended (or failed): whoever joins it and whoever waits for its scope
+/// are woken.
+fn sys_finish(own from:task.Sched,id:Int,failed:Bool)->task.Sched{
+var t=from
+t.done[id]=true
+t.failed[id]=failed
+let j=t.joiners[id]
+t.joiners[id]=-1
+t=task.sys_wake(own t,j)
+let sc=t.scope[id]
+if sc>=0{
+t.open[sc]-=1
+let c=t.closers[sc]
+t.closers[sc]=-1
+t=task.sys_wake(own t,c)
+}
+t
 }
 /// Runs a step of a task whose result is a `T`: 0 when it finished (its result is stored),
 /// otherwise its next frame.
@@ -421,13 +519,14 @@ sockets.push(st.sockets[i])
 tasks.push(st.io[i])
 }
 st.running+=1
+let others=st.started>0
 task.sys_put(own st)
 var ready_tasks:List[Int]=[]
 var ready_socks:List[Int]=[]
 if tasks.len()>0{
 // With other threads, which may run the tasks it waits for meanwhile (and end the program), a wait for
 // sockets looks again every 10 ms.
-let limit=if(ms<0 or ms>10)and task.sys_threads()>1{10}else{ms}
+let limit=if(ms<0 or ms>10)and others{10}else{ms}
 for i in task.sys_poll(sockets,limit){
 ready_tasks.push(tasks[i])
 ready_socks.push(sockets[i])
@@ -641,10 +740,10 @@ t=all.sibling[t]
 task.sys_put(own all)
 }
 /// Starts the task whose frame is `frame`, with the steps of its result type.
-fn sys_start[T](scope:Int,frame:Int)->Int{
-task.sys_spawn(scope,frame,|w,_k|task.sys_step[T](w),|w,_k|task.sys_release[T](w))
+fn sys_start[T](scope:Int,frame:Int,pooled:Bool)->Int{
+task.sys_spawn(scope,frame,|w,_k|task.sys_step[T](w),|w,_k|task.sys_release[T](w),pooled)
 }
-fn sys_spawn(scope:Int,frame:Int,step:|Int,task.Turn|->Int,release:|Int,task.Turn|->())->Int{
+fn sys_spawn(scope:Int,frame:Int,step:|Int,task.Turn|->Int,release:|Int,task.Turn|->(),pooled:Bool)->Int{
 var st=task.sys_state()
 let id=st.frame.len()
 st.frame.push(frame)
@@ -660,6 +759,7 @@ st.next.push(-1)
 st.joiners.push(-1)
 st.sibling.push(-1)
 st.active.push(false)
+st.pooled.push(pooled)
 if st.newest[scope]<0{
 st.oldest[scope]=id
 }else{
@@ -763,6 +863,80 @@ let a=st.activity
 st.activity=-1
 task.sys_wake(own st,a)
 }
+/// Under one hold of the scheduler: takes the next value of the channel (`(1, its word)`), or finds it closed and
+/// empty (`(0, 0)`), or makes the running task wait for a send (`(2, 0)`; the caller blocks).
+fn sys_recv_step(channel:Int)->(Int,Int){
+var st=task.sys_state()
+if st.count[channel]>0{
+let w=task.sys_pop(mut st,channel)
+task.sys_put(own st)
+return(1,w)
+}
+if st.closed[channel]{
+task.sys_put(own st)
+return(0,0)
+}
+let me=task.sys_me(st)
+st.next[me]=st.receivers[channel]
+st.receivers[channel]=me
+st.waiting[me]=true
+task.sys_put(own st)
+(2,0)
+}
+/// `select` under one hold of the scheduler: takes from the first channel that has a value (`(1, its place, the
+/// word)`), or finds every channel closed and empty (`(0, 0, 0)`), or makes the running task wait for any activity
+/// (`(2, 0, 0)`; the caller blocks): looking and registering must not let a send slip between them.
+fn sys_select_step(ids:List[Int])->(Int,Int,Int){
+var st=task.sys_state()
+var open=false
+for i in 0..ids.len(){
+let c=ids[i]
+if st.count[c]>0{
+let w=task.sys_pop(mut st,c)
+task.sys_put(own st)
+return(1,i,w)
+}
+if not st.closed[c]{
+open=true
+}
+}
+if not open{
+task.sys_put(own st)
+return(0,0,0)
+}
+let me=task.sys_me(st)
+st.next[me]=st.activity
+st.activity=me
+st.waiting[me]=true
+task.sys_put(own st)
+(2,0,0)
+}
+/// Takes the next value if there is one (`(1, word)`), else `(0, 0)` when the channel is closed and empty, `(2, 0)`
+/// when it is open and empty; one hold of the scheduler.
+fn sys_try_take(channel:Int)->(Int,Int){
+var st=task.sys_state()
+if st.count[channel]>0{
+let w=task.sys_pop(mut st,channel)
+task.sys_put(own st)
+return(1,w)
+}
+let r=if st.closed[channel]{0}else{2}
+task.sys_put(own st)
+(r,0)
+}
+/// The first value of the channel (it has one), its word.
+fn sys_pop(mut st:task.Sched,channel:Int)->Int{
+let node=st.first[channel]
+let w=st.value[node]
+st.first[channel]=st.link[node]
+if st.first[channel]<0{
+st.last[channel]=-1
+}
+st.count[channel]-=1
+st.link[node]=st.free
+st.free=node
+w
+}
 /// Waits until the channel has a value (true) or is closed and empty (false).
 fn sys_recv_wait(channel:Int)->Bool!async{
 loop{
@@ -835,6 +1009,21 @@ if not alone{
 task.sys_suspend()
 }
 }
+/// Ends the program's use of the scheduler: the threads it started end (task 0 is done), its state is released.
+fn sys_shutdown(){
+loop{
+var end=task.sys_state()
+if end.helpers.is_empty(){
+task.sys_put(own end)
+break
+}
+let h=end.helpers[end.helpers.len()-1]
+let _gone=end.helpers.remove(end.helpers.len()-1)
+task.sys_put(own end)
+let _done:()=task.sys_thread_join(h)
+}
+let _st=task.sys_state()
+}
 // Operations the compiler provides.
 /// The word the scheduler is kept in between operations (0 at first).
 @intrinsic
@@ -881,7 +1070,10 @@ pub fn sys_thread[T](own f:|task.Turn|->T)->Int
 /// Waits for the thread of `sys_thread` and gives its result.
 @intrinsic
 pub fn sys_thread_join[T](h:Int)->T
-/// The threads to run tasks on: `SIQ_THREADS`, else one per processor (at most 64); 1 in the interpreter,
+/// 1 when `SIQ_THREADS` named the number of threads (0 in the interpreter, on `wasm` and `freestanding`).
+@intrinsic
+fn sys_threads_set()->Int
+/// The threads a pool may use: `SIQ_THREADS`, else one per processor (at most 64); 1 in the interpreter,
 /// on `wasm`, `freestanding`, and in Linux programs that link C libraries.
 @intrinsic
 pub fn sys_threads()->Int

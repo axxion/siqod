@@ -2,7 +2,8 @@
 
     python run.py [--siq path/to/siq] [--threads 1,2,4,8] [--runs 5]
 
-Each workload is compiled once, then run with SIQ_THREADS set to each count; the median of the runs is
+Each workload is compiled once, then run with SIQ_THREADS set to each count (`d` stands for the variable unset:
+what a program does by default, where only the data-parallel helpers use the cores); the median of the runs is
 reported with the speed-up against one thread. Every run must print the same output.
 """
 
@@ -21,7 +22,7 @@ if os.name == "nt" and not siq.endswith(".exe"):
     siq += ".exe"
 counts = [1, 2, 4, 8]
 if "--threads" in sys.argv:
-    counts = [int(x) for x in sys.argv[sys.argv.index("--threads") + 1].split(",")]
+    counts = [x if x == "d" else int(x) for x in sys.argv[sys.argv.index("--threads") + 1].split(",")]
 runs = 5
 if "--runs" in sys.argv:
     runs = int(sys.argv[sys.argv.index("--runs") + 1])
@@ -39,6 +40,8 @@ for name in sorted(f[:-3] for f in os.listdir(HERE) if f.endswith(".sq")):
     medians, outs = [], set()
     for n in counts:
         env = dict(os.environ, SIQ_THREADS=str(n))
+        if n == "d":
+            env.pop("SIQ_THREADS", None)
         times = []
         for _ in range(runs):
             t = time.perf_counter()

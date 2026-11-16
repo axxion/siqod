@@ -554,3 +554,38 @@ On the M1 a task switch on one thread takes 109-140 ns per ping-pong switch agai
 Task switches (`bench/tasks/ring.sq`, the same machine): with one thread a ping-pong switch takes 85 ns against 77 ns before 5.1 (the scheduler's per-thread bookkeeping and the tests of whether threads run), a hop of the ring of 1 000 tasks 75 ns as before. On several threads every step takes the scheduler's lock twice, so fine-grained switching gets slower: 135-140 ns per ping-pong switch on 2 threads and 175-450 ns on 24, a ring hop 90-330 ns on 2 and 400-880 ns on 24. Programs made of many small steps run faster with `SIQ_THREADS=1`; work stealing with per-thread queues (5.1c1) is what would take the lock off their path.
 
 Single-thread code is unchanged in speed (5.1a): the scaled workloads of `bench/perf/scaled` within 0.98-1.03 of before, interleaved medians of seven runs, and the compiler building itself in 8.73 s against 8.86 s (medians of five).
+
+### 5.1c3: one thread by default
+
+Decision of 2026-11-16 (`docs/design.md` section 7): plain tasks run on one thread in the interpreter's order, and only `par_map`, `par_filter`, `par_reduce` (and `task.pool(n)`, `SIQ_THREADS=n`) use the pool. What had to hold: the speed-ups of the data-parallel helpers did not change, and plain task programs are not slower. Windows (Ryzen 9 5900X, 24 threads), the compiler before the change and after, built in the same run and run interleaved, nine runs per cell, **the minimum** in seconds. The machine was shared with the test suites of three other jobs (Windows, WSL and other agents) all through, so the medians scatter by 30-60% and the speed-ups of the table of 5.1d, taken on a quiet machine, were not reproduced by either compiler: only the comparison between the two columns of one run counts. `bench/parallel/run.py` takes `--threads 1,2,4,8,d` now (`d`: `SIQ_THREADS` not set, what a program does by default: before, every task on 24 threads from the start of the program; after, one thread, and the 24 for the parts of the helpers, started when the first helper runs).
+
+| workload | threads | before | after |
+|---|---|---|---|
+| coarse | 1 | 0.648 | 0.638 |
+| coarse | 4 | 0.233 | 0.225 |
+| coarse | 8 | 0.158 | 0.136 |
+| coarse | default | 0.083 | 0.094 |
+| primes | 1 | 0.882 | 1.006 |
+| primes | 4 | 0.345 | 0.383 |
+| primes | 8 | 0.414 | 0.422 |
+| primes | default | 0.398 | 0.487 |
+| strings | 1 | 0.385 | 0.536 |
+| strings | 4 | 0.291 | 0.150 |
+| strings | 8 | 0.189 | 0.218 |
+| strings | default | 0.169 | 0.206 |
+| fine | 1 | 0.402 | 0.403 |
+| fine | 4 | 0.267 | 0.264 |
+| fine | 8 | 0.265 | 0.274 |
+| fine | default | 0.355 | 0.541 |
+
+The helpers run the same parts on the same threads, so the cells agree to the scatter of the machine (the cells with one thread run the same code before and after and differ by up to 40% between two runs of the same binary here). The default column is where a difference could be real: the 23 threads are made at the first call of a helper instead of at the start of the program, and the main thread takes any task while the others take the parts; an earlier run of the same comparison, when the machine was less loaded, gave 0.090 against 0.074 (`coarse`), 0.339 against 0.382 (`fine`), 0.182 against 0.177 (`primes`) and 0.138 against 0.144 (`strings`).
+
+Task switches (`bench/tasks/ring.sq`, minimum and median of nine interleaved runs, ns per switch or hop; the machine was as loaded as above, so the absolute numbers are twice those of 5.1d):
+
+| case | before, default (24 threads) | before, `SIQ_THREADS=1` | after, default (1 thread) | after, `SIQ_THREADS=1` |
+|---|---|---|---|---|
+| pingpong | 416 / 537 | 311 / 520 | 206 / 294 | 187 / 343 |
+| ring of 1000 | 267 / 792 | 172 / 305 | 176 / 418 | 190 / 382 |
+| ring of 10 | 425 / 616 | 188 / 354 | 208 / 428 | 209 / 468 |
+
+A plain task program is about twice as fast as it was by default (the default was the pool, whose lock costs 150-250 ns per step) and as fast as with `SIQ_THREADS=1` before, to the scatter of the medians.

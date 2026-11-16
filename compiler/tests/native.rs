@@ -471,9 +471,23 @@ fn tasks_run_on_several_threads() {
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
     on_threads("threads_net", include_str!("lib/net_echo.sq"), "true\necho:hello\necho:wörld\n40005\n3\n127.0.0.1\n10.1.2.3\n");
     on_threads("threads_net_wait", include_str!("lib/net_wait.sq"), "12 re:0,re:1,re:2,re:3,re:4,re:5,re:6,re:7,re:8,re:9,re:10,re:11 499500\n");
-    on_threads("threads_timeouts", include_str!("lib/net_timeouts.sq"), "[0, 30, 60, 90]\ntrue\nTimeout true\nTimeout late slept\n");
+    // The timed socket waits (`net_timeouts.sq`) compare a client's limit with a server's delay in wall-clock time: they run in
+    // `sleeps_and_time_limits_on_sockets` on one thread; a stalled machine must not fail this test.
     // A server with a task per connection, serving clients that run at the same time.
     on_threads("threads_http", include_str!("lib/http_keepalive.sq"), "1 answer 1, answer 2, answer 3\n2 answer 1, answer 2\n2 answers (true true), closed: true\n40 of 40\ntrue\nPUT 5000 chunked, GET 0 -, POST /e go\nNet(Timeout)\n");
+}
+
+/// Several receivers on one channel: what one sees it takes (looking and taking were two holds of the scheduler, so on
+/// several threads a value could be taken from under a receiver that had seen it: `take from an empty channel`, found
+/// by the large-task harness on `d03-mapreduce`). Eight consumers, four producers, `select` over two channels: the sum
+/// is the same on one thread (the interpreter's order) and on 2, 4 and 8 threads, run after run, with no leaks.
+#[test]
+fn many_receivers_on_one_channel_take_every_value_once() {
+    let src = "use std.io\nuse std.task\n\npub fn main() !io !async {\n    let work: task.Channel[Int] = task.channel()\n    let other: task.Channel[Int] = task.channel()\n    let done: task.Channel[Int] = task.channel()\n    let total = task.scope(|s| {\n        for _w in 0..8 {\n            let _h = s.spawn(|| {\n                var sum = 0\n                loop {\n                    match task.select([work, other]) {\n                        some((_i, v)) => sum += v\n                        none => break\n                    }\n                }\n                done.send(sum)\n            })\n        }\n        let producers = [0, 1, 2, 3].map(|p| s.spawn(|| {\n            for i in 0..500 {\n                if i % 2 == 0 {\n                    work.send(p * 1000 + i)\n                } else {\n                    other.send(p * 1000 + i)\n                }\n            }\n        }))\n        for h in producers {\n            h.join()\n        }\n        work.close()\n        other.close()\n        var t = 0\n        for _w in 0..8 {\n            t += done.recv().unwrap_or(0)\n        }\n        t\n    })\n    io.print(\"{total}\")\n}\n";
+    assert_eq!(same("stress_one", src), "3499000\n");
+    for _round in 0..4 {
+        on_threads("stress_many", src, "3499000\n");
+    }
 }
 
 /// A deadlock or a failing task stops the program with a trap.
@@ -501,7 +515,75 @@ fn bounded_channels_and_shared_modify() {
 /// `select` and `par_map` natively: the interpreter's order, no leaks.
 #[test]
 fn select_natively() {
-    assert_eq!(same("tasks_select", "use std.io\nuse std.task\n\npub fn main() !io !async {\n    // Two producers; the consumer reads whichever has a value, first channel first.\n    let evens: task.Channel[Int] = task.channel()\n    let odds: task.Channel[Int] = task.channel()\n    let log = task.scope(|s| {\n        let _e = s.spawn(|| {\n            for i in 0..3 {\n                evens.send(i * 2)\n                task.yield_now()\n            }\n            evens.close()\n        })\n        let _o = s.spawn(|| {\n            for i in 0..3 {\n                odds.send(i * 2 + 1)\n                task.yield_now()\n            }\n            odds.close()\n        })\n        var seen: List[Str] = []\n        loop {\n            match task.select([evens, odds]) {\n                some((from, n)) => seen.push(\"{from}:{n}\")\n                none => break\n            }\n        }\n        seen.join(\" \")\n    })\n    io.print(log)\n    let squares = task.par_map([1, 2, 3, 4, 5], |n| n * n)\n    io.print(\"{squares.join(\",\")}\")\n    let words = task.par_map([\"a\", \"bb\", \"ccc\"], |w| w.len())\n    io.print(\"{words.sum()}\")\n}\n"), "0:0 1:1 0:2 1:3 0:4 1:5\n1,4,9,16,25\n6\n");
+    assert_eq!(same("tasks_select", SELECT_PAR), "0:0 1:1 0:2 1:3 0:4 1:5\n1,4,9,16,25\n6\n");
+}
+
+const SELECT_PAR: &str = "use std.io\nuse std.task\n\npub fn main() !io !async {\n    // Two producers; the consumer reads whichever has a value, first channel first.\n    let evens: task.Channel[Int] = task.channel()\n    let odds: task.Channel[Int] = task.channel()\n    let log = task.scope(|s| {\n        let _e = s.spawn(|| {\n            for i in 0..3 {\n                evens.send(i * 2)\n                task.yield_now()\n            }\n            evens.close()\n        })\n        let _o = s.spawn(|| {\n            for i in 0..3 {\n                odds.send(i * 2 + 1)\n                task.yield_now()\n            }\n            odds.close()\n        })\n        var seen: List[Str] = []\n        loop {\n            match task.select([evens, odds]) {\n                some((from, n)) => seen.push(\"{from}:{n}\")\n                none => break\n            }\n        }\n        seen.join(\" \")\n    })\n    io.print(log)\n    let squares = task.par_map([1, 2, 3, 4, 5], |n| n * n)\n    io.print(\"{squares.join(\",\")}\")\n    let words = task.par_map([\"a\", \"bb\", \"ccc\"], |w| w.len())\n    io.print(\"{words.sum()}\")\n}\n";
+
+/// Plain tasks run on ONE thread, in the interpreter's order, when nothing asks for threads (`SIQ_THREADS` unset):
+/// a program with `select`, scopes, sleeps and sockets prints what the interpreter prints, run after run (a
+/// program with `select` on two producers printed the other order now and then on Windows when every task ran on
+/// the pool); `par_map` and the like are the only users of the cores.
+#[test]
+fn plain_tasks_print_what_the_interpreter_prints_without_asking_for_threads() {
+    let path = exe("tasks_det", SELECT_PAR);
+    let want = common::interp(SELECT_PAR).unwrap();
+    for round in 0..60 {
+        let out = common::output_within(Command::new(&path).env_remove("SIQ_THREADS")).unwrap();
+        assert_eq!((out.status.code(), String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n")), (Some(0), want.clone()), "run {round}");
+        assert_eq!(String::from_utf8_lossy(&out.stderr), "", "run {round}");
+    }
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    let threads = include_str!("lib/threads_tasks.sq");
+    let want = common::interp(threads).unwrap();
+    let path = exe("tasks_det_big", threads);
+    for round in 0..4 {
+        let out = common::output_within(Command::new(&path).env_remove("SIQ_THREADS")).unwrap();
+        assert_eq!((out.status.code(), String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n")), (Some(0), want.clone()), "run {round}");
+        assert_eq!(String::from_utf8_lossy(&out.stderr), "", "run {round}");
+    }
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+/// Two tasks that wait for each other by spinning on an atomic until `limit` milliseconds pass: both run beside
+/// each other only on two threads. `pool` is the `task.pool(n)` the program asks for first.
+fn meet_src(limit: u32, pool: Option<u32>) -> String {
+    let start = pool.map_or(String::new(), |n| format!("    task.pool({n})\n"));
+    format!("use std.io\nuse std.task\nuse std.time\n\nfn meet(n: Atomic[Int]) -> Bool !time {{\n    n.add(1)\n    let t0 = time.now()\n    var met = true\n    while n.load() < 2 {{\n        if time.now().since(t0).millis() > {limit} {{\n            met = false\n            break\n        }}\n    }}\n    met\n}}\n\npub fn main() !io !time !async {{\n{start}    let n = Atomic.new(0)\n    let parts = task.par_map([0, 1], |_i| meet(n))\n    io.print(\"par {{parts}}\")\n    let m = Atomic.new(0)\n    let plain = task.scope(|s| {{\n        let a = s.spawn(|| meet(m))\n        let b = s.spawn(|| meet(m))\n        [a.join(), b.join()]\n    }})\n    io.print(\"plain {{plain}}\")\n}}\n")
+}
+
+/// Which tasks use the cores (decision of 2026-11-16, `docs/design.md` section 7): `par_map` and the other
+/// data-parallel helpers start the pool when they run; plain tasks stay on one thread unless the program asks
+/// (`task.pool(n)`, `SIQ_THREADS=n`); `SIQ_THREADS=1` means no threads at all, whatever the program asks.
+#[test]
+fn only_the_data_parallel_helpers_use_the_pool_unless_the_program_asks() {
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    if cores < 2 {
+        return;
+    }
+    let run_with = |src: &str, name: &str, threads: Option<&str>| -> String {
+        let path = exe(name, src);
+        let mut c = Command::new(&path);
+        match threads {
+            Some(t) => c.env("SIQ_THREADS", t),
+            None => c.env_remove("SIQ_THREADS"),
+        };
+        let out = common::output_within(&mut c).unwrap();
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        assert_eq!((out.status.code(), String::from_utf8_lossy(&out.stderr).as_ref()), (Some(0), ""), "{name} {threads:?}");
+        String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n")
+    };
+    // The helpers' parts run beside each other (a long limit: they meet at once), plain tasks do not (a short one).
+    let long = meet_src(60000, None);
+    let short = meet_src(1500, None);
+    assert_eq!(run_with(&short, "pool_default", None), "par [true, true]\nplain [false, true]\n");
+    assert_eq!(run_with(&long, "pool_default_long", None).lines().next(), Some("par [true, true]"));
+    // `SIQ_THREADS=n` asks for the pool for every task; `1` is no threads at all.
+    assert_eq!(run_with(&long, "pool_env", Some("4")), "par [true, true]\nplain [true, true]\n");
+    assert_eq!(run_with(&short, "pool_env_one", Some("1")), "par [false, true]\nplain [false, true]\n");
+    // `task.pool(n)` in the program: the same, and the environment's `1` still wins.
+    assert_eq!(run_with(&meet_src(60000, Some(4)), "pool_call", None), "par [true, true]\nplain [true, true]\n");
+    assert_eq!(run_with(&meet_src(1500, Some(4)), "pool_call_one", Some("1")), "par [false, true]\nplain [false, true]\n");
 }
 
 #[test]

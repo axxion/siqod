@@ -134,7 +134,9 @@ fn frames_are_built_in_place() {
     let body = text.split("\nfn ").find(|f| f.starts_with("count ")).expect("count");
     assert!(body.contains("take_variant_field") && body.contains("reuse v"), "{body}");
     assert!(!body.contains("= variant count$frame"), "{body}");
-    let step = text.split("\nfn ").find(|f| f.starts_with("main.closure1.closure2$step ")).expect("step");
+    // The step of the task's closure inside the first closure of `main` (the numbers count the closures of the library
+    // before it, so they change when the library's do).
+    let step = text.split("\nfn ").find(|f| f.starts_with("main.closure") && f.split_whitespace().next().is_some_and(|n| n.ends_with("$step") && n.matches(".closure").count() == 2)).expect("step");
     assert!(step.contains("variant task.Next.2()"), "{step}");
     assert_eq!(check(Box::leak(src.replace("print(t)", "print(\"{t}\")").into_boxed_str())), "3\n");
 }

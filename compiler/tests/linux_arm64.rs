@@ -179,6 +179,9 @@ fn programs_run_on_linux_arm64_like_on_the_interpreter() {
         write_exe(&exe, &image);
         let mut cmd = command(&runner, &exe);
         cmd.current_dir(&dir);
+        // One thread (what the test configuration of cargo used to say for every test): AArch64 under qemu loses a few runs of
+        // the programs on 24 threads to a race that is older than this test (the pool of 5.1; `docs/tasks.md`, 5.1a3).
+        cmd.env("SIQ_THREADS", "1");
         let native = output(cmd);
         let stdout = String::from_utf8_lossy(&native.stdout).to_string();
         let stderr = String::from_utf8_lossy(&native.stderr).to_string();
