@@ -911,6 +911,14 @@ fn tcp_over_the_loopback_interface() {
     assert_eq!(out, "true\necho:hello\necho:wörld\n40005\n3\n127.0.0.1\n10.1.2.3\n");
 }
 
+/// `read_line` and `write_line`: lines buffered across calls and copies of a connection, CR LF line ends, a last line
+/// without a newline, a long line, a timeout that keeps the part of a line that came, and a network for tests.
+#[test]
+fn line_protocols_over_connections() {
+    let out = same("net-lines", include_str!("lib/net_lines.sq"));
+    assert_eq!(out, include_str!("lib/net_lines.out").replace("\r\n", "\n"));
+}
+
 /// `read_bytes` and `write_bytes`: bytes that are not UTF-8 cross a connection unchanged.
 #[test]
 fn bytes_over_the_loopback_interface() {

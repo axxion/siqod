@@ -25,6 +25,8 @@ pub struct Conn{
 fd:Int
 /// Milliseconds a read or write may wait (0: no limit).
 limit:Int
+/// What `read_line` has read past the last line (shared by the copies of the connection).
+rest:Shared[Bytes]
 }
 /// A listening TCP socket.
 pub struct Listener{
@@ -54,7 +56,7 @@ return err(net.Err.NotFound(host))
 f.conns.push(net.Pipe{route:found,sent:Bytes.of([]),ready:Bytes.of([])})
 let made=-1000-(f.conns.len()-1)
 net.put(f)
-return ok(net.Conn{fd:made,limit:0})
+return ok(net.Conn{fd:made,limit:0,rest:Shared.new(Bytes.of([]))})
 }
 let until=net.deadline(ms)
 var last=net.Err.Unreachable
@@ -73,7 +75,7 @@ writable=net.sys_wait(fd,true,0)!=0
 }
 let status=net.sys_connected(fd)
 if status==0{
-return ok(net.Conn{fd:fd,limit:0})
+return ok(net.Conn{fd:fd,limit:0,rest:Shared.new(Bytes.of([]))})
 }
 net.sys_close(fd)
 last=net.failure(status,host)
@@ -135,7 +137,7 @@ let until=net.deadline(self.limit)
 loop{
 let fd=net.sys_accept(self.fd)
 if fd>=0{
-return ok(net.Conn{fd:fd,limit:0})
+return ok(net.Conn{fd:fd,limit:0,rest:Shared.new(Bytes.of([]))})
 }
 if fd!=-1{
 return err(net.failure(fd,""))
@@ -151,7 +153,7 @@ impl net.Conn{
 /// The connection, a read or a write failing with `Timeout` after waiting `ms` milliseconds
 /// (0: no limit).
 pub fn with_timeout(self,ms:Int)->net.Conn{
-net.Conn{fd:self.fd,limit:ms}
+net.Conn{fd:self.fd,limit:ms,rest:self.rest}
 }
 /// The bytes that arrived next, waiting for some; `""` once the peer has closed its side.
 pub fn read(self)->Res[Str,net.Err]!net{
@@ -218,6 +220,45 @@ return err(net.failure(n,""))
 net.wait(self.fd,false,until)?
 }
 }
+/// The next line without its newline (and a carriage return before it), waiting for it; the last line may lack the newline;
+/// `none` once the peer has closed its side and everything was read. What arrives past the line is kept for the
+/// next call (also by the copies of this connection), so `read_line` and `write_line` are all a line protocol needs.
+/// Honours `with_timeout`: after a `Timeout` the part of the line that came is kept. Mix with `read` only when
+/// nothing is pending.
+pub fn read_line(self)->Res[Opt[Str],net.Err]!net{
+var buf=self.rest.get()
+var from=0
+loop{
+var i=from
+while i<buf.len()and buf[i]!=10{
+i+=1
+}
+if i<buf.len(){
+self.rest.set(buf[i+1..buf.len()])
+return ok(some(net.line_text(buf[0..i])))
+}
+from=buf.len()
+let more=match self.read_bytes(){
+ok(m)=>m
+err(e)=>{
+self.rest.set(buf)
+return err(e)
+}
+}
+if more.len()==0{
+self.rest.set(Bytes.of([]))
+if buf.len()==0{
+return ok(none)
+}
+return ok(some(net.line_text(buf)))
+}
+buf=buf.plus(more)
+}
+}
+/// Sends `text` and a newline.
+pub fn write_line(self,text:Str)->Res[(),net.Err]!net{
+self.write("{text}\n")
+}
 /// Sends all of `data`.
 pub fn write_bytes(self,data:Bytes)->Res[(),net.Err]!net{
 if self.fd<=-1000{
@@ -266,6 +307,24 @@ conns:List[net.Pipe]
 struct Route{
 at:Str
 answer:|Str|->Str
+}
+// A line of bytes as text: a carriage return at the end dropped, bytes that are not UTF-8 read as Latin-1.
+fn line_text(b:Bytes)->Str{
+var n=b.len()
+if n>0 and b[n-1]==13{
+n-=1
+}
+let line=b[0..n]
+match line.text(){
+some(t)=>t
+none=>{
+var parts:List[Str]=[]
+for i in 0..n{
+parts.push("{Char.from_code_unchecked(line[i])}")
+}
+Str.join_all(parts)
+}
+}
 }
 // A connection of a network for tests: its route, what was written since the last read, what is left to read.
 struct Pipe{

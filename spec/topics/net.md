@@ -2,7 +2,7 @@
 
 All need `!net` (a `main` needs no effect list). Errors are `Res[_, net.Err]` / `http.Err`; a time limit fails with `net.Err.Timeout`.
 
-- `std.net`: `connect(host,port)`, `listen(host,port)` -> `Res[_, net.Err]`; `c.read()` (`""` at the end), `read_all()`, `write(s)`, `read_bytes()`, `write_bytes(b)`, `close()`; `l.accept()`, `l.port()` (use port 0 to take a free one); limits `connect_within(host,port,ms)`, `c.with_timeout(ms)`, `l.with_timeout(ms)`.
+- `std.net`: `connect(host,port)`, `listen(host,port)` -> `Res[_, net.Err]`; `c.read()` (`""` at the end), `read_all()`, `write(s)`, `read_line() -> Res[Opt[Str],_]` (without the newline, `none` at the end, buffered per connection, honours the time limit), `write_line(s)`, `read_bytes()`, `write_bytes(b)`, `close()`; `l.accept()`, `l.port()` (use port 0 to take a free one); limits `connect_within(host,port,ms)`, `c.with_timeout(ms)`, `l.with_timeout(ms)`.
 - `std.http`: `get(url)`, `post(url,text)`, `send(method,url,headers,bytes)` -> `Res[http.Response,_]` with `status`, `text()`, `body` (bytes), `header(k)`. `var c=http.client()` keeps connections alive: `c.get(url)`. `https` URLs work (TLS 1.3, system roots).
 - Server: `http.listen(host,port)?.serve(|req| http.reply(200,text))` runs forever; `server.next(handler)` answers one exchange. `req.method`, `path`, `query`, `headers`, `text()`, `body`. `url.query(req.query)` gives `List[(Str,Str)]`.
 - `std.tls`: `tls.connect(host,port)` gives a `tls.Conn` used like `net.Conn`; `tls.accept(c,identity)` serves. `std.crypto`: `sha256`, `hmac`, `aead`, `x25519`, `ecdsa_verify`. `std.url`, `std.base64`, `std.hash`, `std.compress` (`gzip`, `gunzip`, `zlib`, `unzlib`, `deflate`, `inflate` on `Bytes`).
