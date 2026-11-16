@@ -174,6 +174,7 @@ enum Shape {
 - No inheritance. Shared behavior comes from traits.
 - Enums may be recursive (`enum Tree { Leaf, Node(Tree, Tree) }`); the compiler boxes them. A struct may not contain itself by value; put the field behind `Opt`, `List` or `Ref`.
 - Construction: `Point { x: 1.0, y: 2.0 }`, `Shape.Circle(1.0)`, `Shape.Rect { w: 1.0, h: 2.0 }`.
+- A variant with a payload (and `some`, `ok`, `err`) is also a function value: `xs.map(Shape.Circle)`, `ui.input(label, v, Msg.Name)`, of type `|Float| -> Shape`. A variant with named fields is not (E0418).
 
 ### 3.4 Pattern matching
 - `match` must be exhaustive. Missing cases are reported as concrete patterns (`some(false)`, `Rect { .. }`) and the fix inserts the missing arms.
