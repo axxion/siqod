@@ -95,6 +95,8 @@ fn visit(browser: &Path, url: &str, budget: u32) -> String {
     let mut cmd = Command::new(browser);
     cmd.args(["--headless=new", "--disable-gpu", "--no-sandbox", "--no-first-run", "--no-default-browser-check", "--disable-extensions"])
         .args(["--disable-background-networking", "--disable-component-update", "--disable-sync", "--mute-audio"])
+        // No keychain: on macOS Chrome may otherwise wait for a person to answer its keychain prompt.
+        .args(["--use-mock-keychain", "--password-store=basic"])
         .arg(format!("--user-data-dir={}", profile.display()))
         .arg(format!("--virtual-time-budget={budget}"))
         .arg("--dump-dom")
