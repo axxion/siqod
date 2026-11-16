@@ -1,0 +1,119 @@
+use std.http
+use std.json
+struct Db{
+by_url:Map[Str,Str]
+urls:Map[Str,Str]
+hits:Map[Str,Int]
+order:List[Str]
+out:Map[Int,(Str,Bool)]
+}
+fn base36(n:Int)->Str{
+let digits="0123456789abcdefghijklmnopqrstuvwxyz".chars()
+var m=n
+var s=""
+while m>0{
+s="{digits[m%36]}{s}"
+m=m/36
+}
+s
+}
+fn js(s:Str)->Str{
+json.print(json.Value.Text(s))
+}
+fn error(status:Int,msg:Str)->http.Response{
+http.reply(status,"\{\"error\":{js(msg)}}")
+}
+fn shorten(db:Shared[Db],ticket:Int,body:Str)->http.Response{
+let doc=match json.parse(body){
+ok(v)=>v
+err(_)=>return error(400,"invalid json")
+}
+let url=match doc.get("url"){
+some(v)=>match v.as_text(){
+some(t)=>t
+none=>return error(400,"invalid json")
+}
+none=>return error(400,"invalid json")
+}
+let rest=if url.starts_with("https://"){url[8..url.len()]}else if url.starts_with("http://"){url[7..url.len()]}else{""}
+if rest==""or url.contains(" "){
+return error(400,"invalid url")
+}
+db.update(|d|{
+var m=d
+match m.by_url.get(url){
+some(c)=>m.out[ticket]=(c,false)
+none=>{
+let c=base36(m.order.len()+1)
+m.by_url[url]=c
+m.urls[c]=url
+m.hits[c]=0
+m.order.push(c)
+m.out[ticket]=(c,true)
+}
+}
+m
+})
+let(code,fresh)=db.read(|d|d.out[ticket])
+db.update(|d|{
+var m=d
+m.out.remove(ticket)
+m
+})
+http.reply(if fresh{201}else{200},"\{\"code\":{js(code)}}")
+}
+fn handle(db:Shared[Db],ids:Atomic[Int],req:http.Request)->http.Response{
+let parts=req.path.split("/")
+if req.path=="/shorten"{
+if req.method!="POST"{
+return error(405,"method not allowed")
+}
+return shorten(db,ids.add(1),req.text())
+}
+if req.path=="/stats"{
+if req.method!="GET"{
+return error(405,"method not allowed")
+}
+let(n,h,top)=db.read(|d|{
+let rows=d.order.map(|c|(c,d.hits[c]))
+let sorted=rows.enumerate().sort_by(|(i,r)|(0-r.1)*1000000+i)
+(d.order.len(),rows.map(_.1).sum(),sorted.take(3).map(_.1))
+})
+let items=top.map(|r|"\{\"code\":{js(r.0)},\"hits\":{r.1}}").join(",")
+return http.reply(200,"\{\"urls\":{n},\"hits\":{h},\"top\":[{items}]}")
+}
+if parts.len()==3 and(parts[1]=="s"or parts[1]=="info"){
+let code=parts[2]
+match db.read(|d|d.urls.get(code)){
+none=>error(404,"not found")
+some(url)=>{
+if req.method!="GET"{
+return error(405,"method not allowed")
+}
+if parts[1]=="s"{
+db.update(|d|{
+var m=d
+m.hits[code]+=1
+m
+})
+http.Response{status:302,headers:[("Location",url)],body:"".to_bytes()}
+}else{
+let h=db.read(|d|d.hits[code])
+http.reply(200,"\{\"code\":{js(code)},\"url\":{js(url)},\"hits\":{h}}")
+}
+}
+}
+}else{
+error(404,"not found")
+}
+}
+fn main(){
+let db=Shared.new(Db{by_url:Map.new(),urls:Map.new(),hits:Map.new(),order:[],out:Map.new()})
+let ids=Atomic.new(0)
+match http.listen("127.0.0.1",arg(0).int_or(8080)){
+ok(server)=>{
+let _=server.serve(|req|handle(db,ids,req))
+}
+err(e)=>print("cannot listen: {e}")
+}
+}

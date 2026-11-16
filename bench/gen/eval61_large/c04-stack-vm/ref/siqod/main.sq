@@ -1,0 +1,332 @@
+use std.fs
+@derive(Eq)
+enum Op{
+Push
+Pop
+Dup
+Swap
+Over
+Add
+Sub
+Mul
+Div
+Mod
+Neg
+Eq
+Lt
+Gt
+Not
+Jmp
+Jz
+Jnz
+Call
+Ret
+Load
+Store
+Print
+Printc
+Halt
+}
+struct Ins{
+op:Op
+arg:Int
+lab:Str
+ln:Int
+}
+fn op_of(s:Str)->Opt[Op]{
+match s{
+"push"=>some(Op.Push)
+"pop"=>some(Op.Pop)
+"dup"=>some(Op.Dup)
+"swap"=>some(Op.Swap)
+"over"=>some(Op.Over)
+"add"=>some(Op.Add)
+"sub"=>some(Op.Sub)
+"mul"=>some(Op.Mul)
+"div"=>some(Op.Div)
+"mod"=>some(Op.Mod)
+"neg"=>some(Op.Neg)
+"eq"=>some(Op.Eq)
+"lt"=>some(Op.Lt)
+"gt"=>some(Op.Gt)
+"not"=>some(Op.Not)
+"jmp"=>some(Op.Jmp)
+"jz"=>some(Op.Jz)
+"jnz"=>some(Op.Jnz)
+"call"=>some(Op.Call)
+"ret"=>some(Op.Ret)
+"load"=>some(Op.Load)
+"store"=>some(Op.Store)
+"print"=>some(Op.Print)
+"printc"=>some(Op.Printc)
+"halt"=>some(Op.Halt)
+_=>none
+}
+}
+fn wants_int(op:Op)->Bool{
+match op{
+Push=>true
+Load=>true
+Store=>true
+_=>false
+}
+}
+fn wants_label(op:Op)->Bool{
+match op{
+Jmp=>true
+Jz=>true
+Jnz=>true
+Call=>true
+_=>false
+}
+}
+fn is_bin(op:Op)->Bool{
+match op{
+Add=>true
+Sub=>true
+Mul=>true
+Div=>true
+Mod=>true
+Eq=>true
+Lt=>true
+Gt=>true
+_=>false
+}
+}
+fn needs(op:Op)->Int{
+if is_bin(op)or op==Op.Swap or op==Op.Over{
+return 2
+}
+match op{
+Pop=>1
+Dup=>1
+Neg=>1
+Not=>1
+Jz=>1
+Jnz=>1
+Store=>1
+Print=>1
+Printc=>1
+_=>0
+}
+}
+fn is_int(tok:Str)->Bool{
+let body=if tok.starts_with("-"){tok[1..tok.len()]}else{tok}
+body!=""and body.chars().all(|c|c.is_digit()and c.code()<128)and tok.parse_int().is_some()
+}
+fn is_name(tok:Str)->Bool{
+let c=tok.chars()[0]
+c.is_alpha()or c=='_'
+}
+fn assemble(text:Str)->Res[List[Ins],Str]{
+var prog:List[Ins]=[]
+var labels:Map[Str,Int]=Map.new()
+var ln=0
+for raw in text.split("\n"){
+ln+=1
+let toks=raw.split("#")[0].split("")
+if toks.is_empty(){
+continue
+}
+if toks.len()==1 and toks[0].ends_with(":")and toks[0].len()>1{
+let name=toks[0][0..toks[0].len()-1]
+if labels.contains(name){
+return err("line {ln}: duplicate label '{name}'")
+}
+labels[name]=prog.len()
+continue
+}
+let args=toks.drop(1)
+let op=match op_of(toks[0]){
+some(o)=>o
+none=>return err("line {ln}: unknown instruction '{toks[0]}'")
+}
+if not wants_int(op)and not wants_label(op){
+if not args.is_empty(){
+return err("line {ln}: too many operands")
+}
+prog.push(Ins{op:op,arg:0,lab:"",ln:ln})
+continue
+}
+if args.is_empty(){
+return err("line {ln}: missing operand")
+}
+if args.len()>1{
+return err("line {ln}: too many operands")
+}
+if wants_int(op){
+if not is_int(args[0]){
+return err("line {ln}: bad operand '{args[0]}'")
+}
+prog.push(Ins{op:op,arg:args[0].int_or(0),lab:"",ln:ln})
+}else{
+if not is_name(args[0]){
+return err("line {ln}: bad operand '{args[0]}'")
+}
+prog.push(Ins{op:op,arg:0,lab:args[0],ln:ln})
+}
+}
+var out:List[Ins]=[]
+for ins in prog{
+if wants_label(ins.op){
+match labels.get(ins.lab){
+some(t)=>out.push(Ins{op:ins.op,arg:t,lab:ins.lab,ln:ins.ln})
+none=>return err("line {ins.ln}: undefined label '{ins.lab}'")
+}
+}else{
+out.push(ins)
+}
+}
+ok(out)
+}
+fn pop(mut s:List[Int])->Int{
+s.pop().unwrap_or(0)
+}
+fn arith(op:Op,a:Int,b:Int)->Res[Int,Str]{
+match op{
+Add=>ok(a.wrap_add(b))
+Sub=>ok(a.wrap_sub(b))
+Mul=>ok(a.wrap_mul(b))
+Eq=>ok(if a==b{1}else{0})
+Lt=>ok(if a<b{1}else{0})
+Gt=>ok(if a>b{1}else{0})
+_=>{
+if b==0{
+return err("division by zero")
+}
+let zero=0
+if b==0-1{
+return ok(if op==Op.Div{zero.wrap_sub(a)}else{0})
+}
+ok(if op==Op.Div{a/b}else{a%b})
+}
+}
+}
+fn rerr(pc:Int,ln:Int,msg:Str)->Str{
+"pc {pc} (line {ln}): {msg}"
+}
+fn run(prog:List[Ins],mut out:List[Str])->Res[(),Str]{
+var stack:List[Int]=[]
+var calls:List[Int]=[]
+var mem:List[Int]=[]
+for _ in 0..16{
+mem.push(0)
+}
+var pc=0
+var steps=0
+while pc<prog.len(){
+let ins=prog[pc]
+if steps==100000{
+return err(rerr(pc,ins.ln,"step limit exceeded"))
+}
+steps+=1
+if stack.len()<needs(ins.op){
+return err(rerr(pc,ins.ln,"stack underflow"))
+}
+var nxt=pc+1
+if is_bin(ins.op){
+let b=pop(mut stack)
+let a=pop(mut stack)
+match arith(ins.op,a,b){
+ok(r)=>stack.push(r)
+err(m)=>return err(rerr(pc,ins.ln,m))
+}
+}else{
+match ins.op{
+Push=>stack.push(ins.arg)
+Pop=>{
+let _=pop(mut stack)
+}
+Dup=>stack.push(stack[stack.len()-1])
+Swap=>{
+let n=stack.len()
+(stack[n-1],stack[n-2])=(stack[n-2],stack[n-1])
+}
+Over=>stack.push(stack[stack.len()-2])
+Neg=>{
+let zero=0
+let a=pop(mut stack)
+stack.push(zero.wrap_sub(a))
+}
+Not=>{
+let a=pop(mut stack)
+stack.push(if a==0{1}else{0})
+}
+Jmp=>nxt=ins.arg
+Jz=>{
+if pop(mut stack)==0{
+nxt=ins.arg
+}
+}
+Jnz=>{
+if pop(mut stack)!=0{
+nxt=ins.arg
+}
+}
+Call=>{
+if calls.len()>=1000{
+return err(rerr(pc,ins.ln,"call stack overflow"))
+}
+calls.push(pc+1)
+nxt=ins.arg
+}
+Ret=>{
+if calls.is_empty(){
+return err(rerr(pc,ins.ln,"return stack empty"))
+}
+nxt=pop(mut calls)
+}
+Load=>{
+if ins.arg<0 or ins.arg>=16{
+return err(rerr(pc,ins.ln,"bad slot"))
+}
+stack.push(mem[ins.arg])
+}
+Store=>{
+if ins.arg<0 or ins.arg>=16{
+return err(rerr(pc,ins.ln,"bad slot"))
+}
+mem[ins.arg]=pop(mut stack)
+}
+Print=>out.push("{pop(mut stack)}\n")
+Printc=>{
+match Char.from_code(pop(mut stack)){
+some(c)=>out.push("{c}")
+none=>return err(rerr(pc,ins.ln,"bad character"))
+}
+}
+Halt=>return ok(())
+_=>{}
+}
+}
+pc=nxt
+}
+ok(())
+}
+fn emit(out:List[Str]){
+let text=out.join("")
+if text.ends_with("\n"){
+print(text[0..text.len()-1])
+}else if text!=""{
+print(text)
+}
+}
+fn main(){
+match fs.read_text(arg(0)){
+err(_)=>print("error: cannot read {arg(0)}")
+ok(text)=>{
+match assemble(text){
+err(m)=>print("error: {m}")
+ok(prog)=>{
+var out:List[Str]=[]
+let r=run(prog,mut out)
+emit(out)
+match r{
+err(m)=>print("error: {m}")
+ok(_)=>{}
+}
+}
+}
+}
+}
+}

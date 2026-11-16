@@ -1,0 +1,390 @@
+use std.fs
+const OP_CHAR=0
+const OP_ANY=1
+const OP_CLASS=2
+const OP_SPLIT=3
+const OP_JMP=4
+const OP_BOL=5
+const OP_EOL=6
+const OP_MATCH=7
+enum Node{
+Chr(Int)
+Any
+Cls(Int)
+Bol
+Eol
+Seq(List[Node])
+Alt(List[Node])
+Rep(Node,Str,Bool)
+}
+struct Inst{
+op:Int
+a:Int
+b:Int
+}
+struct Cls{
+neg:Bool
+ranges:List[(Int,Int)]
+}
+struct Comp{
+p:List[Char]
+i:Int
+classes:List[Cls]
+prog:List[Inst]
+}
+fn esc_ranges(e:Char)->List[(Int,Int)]{
+if e=='d'or e=='D'{
+[(48,57)]
+}else if e=='w'or e=='W'{
+[(48,57),(65,90),(95,95),(97,122)]
+}else{
+[(9,13),(32,32)]
+}
+}
+fn is_esc_class(e:Char)->Bool{
+"dwsDWS".contains("{e}")
+}
+impl Comp{
+fn more(self)->Bool{
+self.i<self.p.len()
+}
+fn is_quant(self)->Bool{
+self.more()and"*+?".contains("{self.p[self.i]}")
+}
+fn alternation(mut self)->Res[Node,Str]{
+var alts=[self.sequence()?]
+while self.more()and self.p[self.i]=='|'{
+self.i+=1
+alts.push(self.sequence()?)
+}
+ok(Node.Alt(alts))
+}
+fn sequence(mut self)->Res[Node,Str]{
+var items:List[Node]=[]
+while self.more()and self.p[self.i]!='|'and self.p[self.i]!=')'{
+items.push(self.piece()?)
+}
+ok(Node.Seq(items))
+}
+fn piece(mut self)->Res[Node,Str]{
+let c=self.p[self.i]
+if c=='*'or c=='+'or c=='?'{
+return err("nothing to repeat")
+}
+self.i+=1
+var node=Node.Any
+if c=='('{
+node=self.alternation()?
+if not self.more()or self.p[self.i]!=')'{
+return err("unmatched '('")
+}
+self.i+=1
+}else if c=='.'{
+node=Node.Any
+}else if c=='^'or c=='$'{
+if self.is_quant(){
+return err("nothing to repeat")
+}
+return ok(if c=='^'{Node.Bol}else{Node.Eol})
+}else if c=='['{
+node=self.char_class()?
+}else if c=='\\'{
+if not self.more(){
+return err("trailing backslash")
+}
+let e=self.p[self.i]
+self.i+=1
+if is_esc_class(e){
+self.classes.push(Cls{neg:e.is_upper(),ranges:esc_ranges(e)})
+node=Node.Cls(self.classes.len()-1)
+}else{
+node=Node.Chr(e.code())
+}
+}else{
+node=Node.Chr(c.code())
+}
+if self.is_quant(){
+let q="{self.p[self.i]}"
+self.i+=1
+let lazy=self.more()and self.p[self.i]=='?'
+if lazy{
+self.i+=1
+}
+if self.is_quant(){
+return err("nothing to repeat")
+}
+node=Node.Rep(node,q,lazy)
+}
+ok(node)
+}
+fn char_class(mut self)->Res[Node,Str]{
+var neg=false
+if self.more()and self.p[self.i]=='^'{
+neg=true
+self.i+=1
+}
+var ranges:List[(Int,Int)]=[]
+var first=true
+loop{
+if not self.more(){
+return err("unterminated class")
+}
+var c=self.p[self.i]
+if c==']'and not first{
+self.i+=1
+break
+}
+first=false
+self.i+=1
+if c=='\\'{
+if not self.more(){
+return err("unterminated class")
+}
+let e=self.p[self.i]
+self.i+=1
+if e=='d'or e=='w'or e=='s'{
+ranges=ranges+esc_ranges(e)
+continue
+}
+c=e
+}
+let lo=c.code()
+if self.i+1<self.p.len()and self.p[self.i]=='-'and self.p[self.i+1]!=']'{
+var hi_c=self.p[self.i+1]
+self.i+=2
+if hi_c=='\\'{
+if not self.more(){
+return err("unterminated class")
+}
+hi_c=self.p[self.i]
+self.i+=1
+}
+if hi_c.code()<lo{
+return err("bad range")
+}
+ranges.push((lo,hi_c.code()))
+}else{
+ranges.push((lo,lo))
+}
+}
+self.classes.push(Cls{neg:neg,ranges:ranges})
+ok(Node.Cls(self.classes.len()-1))
+}
+fn put(mut self,op:Int,a:Int,b:Int)->Int{
+self.prog.push(Inst{op:op,a:a,b:b})
+self.prog.len()-1
+}
+fn order(mut self,split:Int,more:Int,less:Int,lazy:Bool){
+self.prog[split]=if lazy{
+Inst{op:OP_SPLIT,a:less,b:more}
+}else{
+Inst{op:OP_SPLIT,a:more,b:less}
+}
+}
+fn emit(mut self,node:Node){
+match node{
+Seq(items)=>{
+for item in items{
+self.emit(item)
+}
+}
+Alt(alts)=>{
+var jumps:List[Int]=[]
+for k in 0..alts.len(){
+if k<alts.len()-1{
+let split=self.put(OP_SPLIT,0,0)
+self.prog[split]=Inst{op:OP_SPLIT,a:split+1,b:0}
+self.emit(alts[k])
+jumps.push(self.put(OP_JMP,0,0))
+self.prog[split]=Inst{op:OP_SPLIT,a:split+1,b:self.prog.len()}
+}else{
+self.emit(alts[k])
+}
+}
+for j in jumps{
+self.prog[j]=Inst{op:OP_JMP,a:self.prog.len(),b:0}
+}
+}
+Rep(body,q,lazy)=>{
+if q=="*"{
+let split=self.put(OP_SPLIT,0,0)
+self.emit(body)
+let _=self.put(OP_JMP,split,0)
+self.order(split,split+1,self.prog.len(),lazy)
+}else if q=="+"{
+let start=self.prog.len()
+self.emit(body)
+let split=self.put(OP_SPLIT,0,0)
+self.order(split,start,split+1,lazy)
+}else{
+let split=self.put(OP_SPLIT,0,0)
+self.emit(body)
+self.order(split,split+1,self.prog.len(),lazy)
+}
+}
+Chr(c)=>{
+let _=self.put(OP_CHAR,c,0)
+}
+Any=>{
+let _=self.put(OP_ANY,0,0)
+}
+Cls(k)=>{
+let _=self.put(OP_CLASS,k,0)
+}
+Bol=>{
+let _=self.put(OP_BOL,0,0)
+}
+Eol=>{
+let _=self.put(OP_EOL,0,0)
+}
+}
+}
+}
+fn compile(pattern:Str)->Res[Comp,Str]{
+var c=Comp{p:pattern.chars(),i:0,classes:[],prog:[]}
+let tree=c.alternation()?
+if c.i<c.p.len(){
+return err("unmatched ')'")
+}
+c.emit(tree)
+let _=c.put(OP_MATCH,0,0)
+ok(c)
+}
+fn in_class(cl:Cls,c:Int)->Bool{
+let hit=cl.ranges.any(|r|r.0<=c and c<=r.1)
+hit!=cl.neg
+}
+fn fresh(n:Int)->List[Bool]{
+var xs:List[Bool]=[]
+for _ in 0..n{
+xs.push(false)
+}
+xs
+}
+fn match_at(c:Comp,s:List[Int],start:Int,mut seen:List[Bool])->Int{
+let n=s.len()
+var stack:List[(Int,Int)]=[(0,start)]
+while not stack.is_empty(){
+let(pc0,i0)=stack.pop().unwrap_or((0,0))
+var pc=pc0
+var i=i0
+loop{
+let key=pc*(n+1)+i
+if seen[key]{
+break
+}
+seen[key]=true
+let ins=c.prog[pc]
+if ins.op==OP_MATCH{
+return i
+}
+if ins.op==OP_CHAR{
+if i<n and s[i]==ins.a{
+pc+=1
+i+=1
+continue
+}
+break
+}
+if ins.op==OP_ANY{
+if i<n{
+pc+=1
+i+=1
+continue
+}
+break
+}
+if ins.op==OP_CLASS{
+if i<n and in_class(c.classes[ins.a],s[i]){
+pc+=1
+i+=1
+continue
+}
+break
+}
+if ins.op==OP_SPLIT{
+stack.push((ins.b,i))
+pc=ins.a
+continue
+}
+if ins.op==OP_JMP{
+pc=ins.a
+continue
+}
+if ins.op==OP_BOL{
+if i==0{
+pc+=1
+continue
+}
+break
+}
+if i==n{
+pc+=1
+continue
+}
+break
+}
+}
+0-1
+}
+fn search(c:Comp,s:List[Int],pos:Int,mut seen:List[Bool])->Opt[(Int,Int)]{
+for start in pos..=s.len(){
+let end=match_at(c,s,start,mut seen)
+if end>=0{
+seen=fresh(seen.len())
+return some((start,end))
+}
+}
+none
+}
+fn main(){
+var a=args()
+var only=false
+if not a.is_empty()and a[0]=="-o"{
+only=true
+a=a.drop(1)
+}
+match fs.read_text(a[0]){
+err(_)=>print("error: cannot read {a[0]}")
+ok(text)=>{
+var lines=text.replace("\r\n","\n").split("\n")
+if not lines.is_empty()and lines[lines.len()-1]==""{
+lines.pop()
+}
+for pattern in a.drop(1){
+print("== {pattern}")
+match compile(pattern){
+err(m)=>print("error: invalid pattern: {m}")
+ok(c)=>{
+var no=0
+for line in lines{
+no+=1
+let s=line.chars().map(|ch|ch.code())
+var seen=fresh(c.prog.len()*(s.len()+1))
+if not only{
+if search(c,s,0,mut seen).is_some(){
+print("{no}:{line}")
+}
+continue
+}
+var pos=0
+while pos<=s.len(){
+match search(c,s,pos,mut seen){
+none=>break
+some((x,y))=>{
+if y==x{
+pos=x+1
+}else{
+print("{no}:{line[x..y]}")
+pos=y
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}
+}

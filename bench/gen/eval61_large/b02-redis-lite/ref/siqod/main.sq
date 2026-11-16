@@ -1,0 +1,191 @@
+use std.net
+use std.task
+struct Db{
+strs:Map[Str,Str]
+lists:Map[Str,List[Str]]
+out:Map[Int,List[Str]]
+}
+fn bulk(xs:List[Str])->List[Str]{
+["*{xs.len()}"]+xs.map("$"+_)
+}
+fn exec(d:Db,cmd:List[Str])->(Db,List[Str]){
+let name=cmd[0].upper()
+let a=cmd.drop(1)
+var db=d
+let wrong=["-ERR wrong number of arguments"]
+let bad_type=["-ERR wrong type"]
+match name{
+"SET"=>{
+if a.len()!=2{
+return(db,wrong)
+}
+db.lists.remove(a[0])
+db.strs[a[0]]=a[1]
+(db,["+OK"])
+}
+"GET"=>{
+if a.len()!=1{
+return(db,wrong)
+}
+if db.lists.contains(a[0]){
+return(db,bad_type)
+}
+match db.strs.get(a[0]){
+some(v)=>(db,["${v}"])
+none=>(db,["_"])
+}
+}
+"DEL"=>{
+if a.is_empty(){
+return(db,wrong)
+}
+var n=0
+for k in a{
+let s=db.strs.remove(k).is_some()
+let l=db.lists.remove(k).is_some()
+if s or l{
+n+=1
+}
+}
+(db,[":{n}"])
+}
+"EXISTS"=>{
+if a.len()!=1{
+return(db,wrong)
+}
+let e=db.strs.contains(a[0])or db.lists.contains(a[0])
+(db,[if e{":1"}else{":0"}])
+}
+"INCR"=>{
+if a.len()!=1{
+return(db,wrong)
+}
+if db.lists.contains(a[0]){
+return(db,bad_type)
+}
+let cur=db.strs.get(a[0]).unwrap_or("0")
+match cur.parse_int(){
+some(n)=>{
+db.strs[a[0]]="{n+1}"
+(db,[":{n+1}"])
+}
+none=>(db,["-ERR not an integer"])
+}
+}
+"LPUSH"=>{
+if a.len()<2{
+return(db,wrong)
+}
+if db.strs.contains(a[0]){
+return(db,bad_type)
+}
+var l=db.lists.get(a[0]).unwrap_or([])
+for v in a.drop(1){
+l.insert(0,v)
+}
+db.lists[a[0]]=l
+(db,[":{l.len()}"])
+}
+"LRANGE"=>{
+if a.len()!=3{
+return(db,wrong)
+}
+if db.strs.contains(a[0]){
+return(db,bad_type)
+}
+match(a[1].parse_int(),a[2].parse_int()){
+(some(s),some(e))=>{
+let l=db.lists.get(a[0]).unwrap_or([])
+let n=l.len()
+var lo=if s<0{s+n}else{s}
+var hi=if e<0{e+n}else{e}
+if lo<0{
+lo=0
+}
+if hi>=n{
+hi=n-1
+}
+if lo>hi{
+(db,bulk([]))
+}else{
+(db,bulk(l[lo..hi+1]))
+}
+}
+_=>(db,["-ERR not an integer"])
+}
+}
+"KEYS"=>{
+if not a.is_empty(){
+return(db,wrong)
+}
+(db,bulk((db.strs.keys()+db.lists.keys()).sorted()))
+}
+_=>(db,["-ERR unknown command"])
+}
+}
+fn serve_conn(db:Shared[Db],id:Int,c:net.Conn)!net{
+var buf=""
+loop{
+let chunk=c.read().unwrap_or("")
+if chunk==""{
+break
+}
+buf+=chunk
+var reply=""
+var quit=false
+while buf.contains("\n")and not quit{
+let i=buf.find("\n").unwrap_or(0)
+let line=buf[0..i].trim()
+buf=buf[i+1..buf.len()]
+let cmd=line.split("")
+if cmd.is_empty(){
+continue
+}
+if cmd[0].upper()=="QUIT"{
+reply+="+OK\n"
+quit=true
+continue
+}
+db.update(|d|{
+let(nd,r)=exec(d,cmd)
+var m=nd
+m.out[id]=r
+m
+})
+let r=db.read(|d|d.out[id])
+reply+=r.join("\n")+"\n"
+}
+if reply!=""{
+let _=c.write(reply)
+}
+if quit{
+break
+}
+}
+c.close()
+db.update(|d|{
+var m=d
+m.out.remove(id)
+m
+})
+}
+fn main(){
+let db=Shared.new(Db{strs:Map.new(),lists:Map.new(),out:Map.new()})
+let ids=Atomic.new(0)
+match net.listen("127.0.0.1",arg(0).int_or(6380)){
+ok(l)=>{
+task.scope(|s|{
+loop{
+match l.accept(){
+ok(c)=>{
+let id=ids.add(1)
+s.spawn(||serve_conn(db,id,c))
+}
+err(_)=>break
+}
+}
+})
+}
+err(e)=>print("cannot listen: {e}")
+}
+}
