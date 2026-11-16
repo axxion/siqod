@@ -69,6 +69,17 @@ fn performs_marks_a_function_that_stands_for_an_effect() {
     assert!(msgs.iter().any(|m| m.contains("`declared_only` declares `!ui`")), "{msgs:#?}");
 }
 
+/// 5.6b3a: a constant is evaluated at each use, so one that holds a `Shared` (or `Atomic`, `Ref`, ..., also inside a
+/// struct, tuple or list) is refused: it used to check and then be a new cell at every use.
+#[test]
+fn a_constant_cannot_hold_a_shared_cell() {
+    let src = "struct Holder {\n    c: Shared[Int]\n    n: Int\n}\nconst COUNTER = Shared.new(0)\nconst HOLD = Holder { c: Shared.new(1), n: 2 }\nconst PAIR = (1, Atomic.new(2))\nconst PLAIN = 5\nconst NAMES = [\"a\", \"b\"]\npub fn get() -> Int {\n    PLAIN + HOLD.n + COUNTER.read(|n| n)\n}\n";
+    let found = common::findings(src);
+    let e = found.iter().filter(|f| f.0 == "E0479").count();
+    assert_eq!(e, 3, "{found:?}");
+    assert!(found.iter().all(|f| !f.1.contains("PLAIN") && !f.1.contains("NAMES")), "{found:?}");
+}
+
 /// 5.6b3c: `mut xs[i].f`, `mut xs[i]` and `mut t.items[i - 1]` are `mut` arguments: the same output in the interpreter
 /// and natively.
 #[test]

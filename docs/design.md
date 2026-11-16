@@ -589,7 +589,7 @@ Diagnostics do not cascade: when a file has syntax errors, semantic passes are s
 | Implicit conversions | Silent data loss. |
 | Overloading | Ambiguous call targets; generics and traits instead. |
 | Default arguments | An `Options` struct instead. |
-| Global mutable state | Only through `Shared[T]` or `unsafe`. |
+| Global mutable state | Only through `Shared[T]` or `unsafe`, and the `Shared[T]` is a value that is passed (a handle: a copy of it is the same cell); a module has no variables of its own. A top-level `var` or `let` of a library file is a statement of the script body, which its functions do not see, and a `const` is evaluated again at each use, so one that holds a `Shared`, `Atomic` or `Ref` is `E0479` (it used to check and then be a new cell every time). A library that needs a context creates it in a function the program calls once (`gui.start()`) and its functions take the handle; an ambient context behind `!ui` needs a program-wide cell that is made once (a global slot in every backend, lazily initialised and thread-safe), which is not built (5.6b3a1). |
 | Glob imports | Name origins become invisible. |
 | Significant indentation | Fragile under generated patches. |
 
