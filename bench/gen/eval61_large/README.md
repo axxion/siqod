@@ -35,9 +35,11 @@ exits 0 only when every test passed. Per-test and total timeouts: `--test-timeou
 
 ## Contract limits that come from Siqod today
 
-Siqod has no standard input and no way to set the exit status (`siq api std.io` has `print` and
-`eprint` only), so every task takes files and ports as arguments and reports errors as lines on
-standard output; no task depends on the exit status. `print` always ends a line.
+When the tasks were written Siqod had no standard input and no way to set the exit status, so every task
+takes files and ports as arguments and reports errors as lines on standard output; no task depends on the
+exit status. Since 6.1g the library has `io.read_line`, `io.write`, `proc.exit` and a `main` that returns a `Res`
+(see `docs/tasks.md`), and seven of the Siqod references were rewritten with the new functions (table in
+`RESULTS.md`); the task texts and tests did not change.
 
 ## Running it
 

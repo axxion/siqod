@@ -31,3 +31,19 @@
 | f04-sales-report | repair | 1003 | 961 | 1.04 | 145 | 113 | ok |
 | f05-job-runner | repair | 698 | 708 | 0.99 | 108 | 85 | ok |
 | total | | 33776 | 28980 | 1.17 | | | |
+
+## After 6.1g (the new library)
+
+Seven Siqod references rewritten with `io.write`/`read_line` style functions of 6.1g (the tasks, tests and Python
+references are the same; every rewritten reference passes `validate.py`). Tokens: cl100k_base of the `.sq` and `.py` files.
+
+| task | Siqod before | Siqod after | Python | ratio before | ratio after | lines before | lines after | Python lines |
+|---|---|---|---|---|---|---|---|---|
+| a04-markdown | 1192 | 1143 | 1018 | 1.17 | 1.12 | 192 | 186 | 110 |
+| b02-redis-lite | 1047 | 899 | 799 | 1.31 | 1.13 | 191 | 161 | 93 |
+| c04-stack-vm | 1923 | 1911 | 1599 | 1.20 | 1.20 | 332 | 336 | 171 |
+| d03-mapreduce | 450 | 291 | 235 | 1.91 | 1.24 | 76 | 44 | 28 |
+| d05-bank-transfers | 742 | 629 | 531 | 1.40 | 1.18 | 119 | 91 | 66 |
+| e01-csv-sales | 731 | 673 | 524 | 1.40 | 1.28 | 92 | 85 | 46 |
+| e05-invoice | 899 | 804 | 633 | 1.42 | 1.27 | 114 | 100 | 53 |
+| total | 6984 | 6350 | 5339 | 1.31 | 1.19 | 1116 | 1003 | 567 |
