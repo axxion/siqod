@@ -45,5 +45,6 @@ print(pipe())
 - Data parallelism: `xs.par_map(f)`, `par_filter`, `par_reduce` (they use the cores).
 - `spawn` closures capture only `Send` values. A program in which every task waits stops with a deadlock error.
 - Plain tasks (`scope`, `spawn`, channels, `select`, `sleep`, socket waits) run on ONE thread in a fixed order on every target, so a program prints what the interpreter prints; only `par_map`/`par_filter`/`par_reduce` use the cores. `task.pool(n)` or `SIQ_THREADS=n` runs every task on `n` threads (no fixed order); `SIQ_THREADS=1` means no threads at all.
+- A host loop of your own (a window, a page): `task.start(|| ...)` starts a task outside any scope, `task.sys_drive()` runs the ready tasks and returns what to wait for (`deadline`, `sockets`), `h.poll()` is a join that does not wait, `h.cancel()` (and `s.cancel()` for a scope) stops tasks and releases what they hold, `ch.post(x)` sends from anywhere.
 - `Shared.new(x)`: `get()`, `set(x)`, `update(|v| new)`, `modify(|v| (new, result)) -> result` (the change and a result in one step: `n.modify(|v| (v+1, v))` is a ticket counter), `read(|v| ..)` (no waiting inside). `Atomic.new(0)`: `load`, `store`, `add`, `swap`, `compare_exchange`.
 - Network waits take limits: `net.connect_within(host, port, ms)`, `c.with_timeout(ms)` fail with `net.Err.Timeout`.

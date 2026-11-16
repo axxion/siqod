@@ -129,6 +129,16 @@ callee:Int
 const WAIT=0
 const CALL=1
 const INDIRECT=2
+// What cancelling a suspended frame needs of each of its states: the kind of the point, the callee whose frame
+// the state holds (as field `live` of the variant), that frame's type, and the type a closure frame gives.
+struct Cancel{
+state:Int
+kind:Int
+callee:Int
+live:Int
+child:types.Ty
+next:types.Ty
+}
 // Types the transform builds.
 struct Types{
 unit:types.Ty
@@ -278,6 +288,8 @@ var tests=tests0
 let a=analyze(funcs)
 let n=funcs.len()
 var frames_built=false
+// The program can cancel tasks: frames get a way to release what they hold.
+var cancelling=false
 for f in funcs{
 for b in f.blocks{
 for v in b.insts{
@@ -285,6 +297,9 @@ match inst_of(f,v){
 some(IBuiltin(name,_))=>{
 if name=="task.sys_frame"{
 frames_built=true
+}
+if name=="task.sys_set_cancel_flag"{
+cancelling=true
 }
 }
 _=>{}
@@ -383,6 +398,16 @@ for _r in roots{
 wrappers.push(next_id)
 next_id+=1
 }
+// The functions that release a suspended frame, one per suspending function.
+var cancel_fns=[-1]*n
+if cancelling{
+for i in 0..n{
+if a.suspends[i]{
+cancel_fns[i]=next_id
+next_id+=1
+}
+}
+}
 // Parameters and modes before the functions become resume functions.
 let origs:List[(List[types.Ty],List[Bool])]=funcs.map(|f|(f.params,f.borrowed))
 // Frames: every suspending function becomes its resume function.
@@ -402,12 +427,15 @@ if a.suspends[i]{
 fill_frame(funcs[i],mut cx,ty,i,plans[i])
 }
 }
+var cancel_info:List[List[Cancel]]=[]
 for i in 0..n{
+var info:List[Cancel]=[]
 if a.suspends[i]{
 let old=funcs[i]
 funcs[i]=sir.new_func("",[],types.Ty.TUnit,[])
-funcs[i]=resume(old,origs,cx,ty,i,plans[i])
+funcs[i]=resume(old,origs,cx,ty,i,plans[i],mut info)
 }
+cancel_info.push(info)
 }
 // Closures of frame shapes start frames; the body of a task is a frame.
 for i in 0..n{
@@ -422,14 +450,14 @@ if start[i]>=0{
 funcs.push(start_fn(funcs,cx,ty,origs,i,step[i],lazy[i]))
 }
 if step[i]>=0{
-funcs.push(step_fn(funcs,ty,i,step[i]))
+funcs.push(step_fn(funcs,ty,i,step[i],cancel_fns[i]))
 }
 if lazy[i]>=0{
-funcs.push(lazy_fn(funcs,cx,ty,i))
+funcs.push(lazy_fn(funcs,cx,ty,i,cancelling))
 }
 }
 for k in 0..task_lazies.len(){
-funcs.push(task_lazy_fn(ty,task_lazies[k].0,k))
+funcs.push(task_lazy_fn(ty,task_lazies[k].0,k,cancelling))
 }
 var run_main=-1
 for i in 0..funcs.len(){
@@ -447,6 +475,11 @@ for j in 0..tests.len(){
 if tests[j].1==r{
 tests[j]=(tests[j].0,wrappers[k],tests[j].2)
 }
+}
+}
+for i in 0..n{
+if cancel_fns[i]>=0{
+funcs.push(cancel_fn(ty,i,cancel_info[i],cancel_fns,funcs[i].name,funcs[i].pos))
 }
 }
 (funcs,cx,main,tests)
@@ -525,7 +558,7 @@ _=>t
 }
 }
 // The resume function of suspending function `me` (see `bootstrap/rust/src/coro.rs`).
-fn resume(old:sir.Func,origs:List[(List[types.Ty],List[Bool])],cx:tyctx.Cx,ty:Types,me:Int,points:List[Point])->sir.Func{
+fn resume(old:sir.Func,origs:List[(List[types.Ty],List[Bool])],cx:tyctx.Cx,ty:Types,me:Int,points:List[Point],mut cancels:List[Cancel])->sir.Func{
 let frame=frame_ty(ty,me)
 let adt=ty.frames[me]
 let nb=old.blocks.len()
@@ -586,6 +619,7 @@ base[p.block]=p.index+1
 let term=f.blocks[cb].term
 f.blocks[cb].term=none
 let live_tys=p.live.map(|v|f.values[v].ty)
+cancels.push(Cancel{state:state,kind:p.kind,callee:p.callee,live:p.live.len(),child:types.Ty.TUnit,next:types.Ty.TUnit})
 // The reloading block of the point.
 let case=cases[k]
 var reloaded:List[Int]=[]
@@ -623,10 +657,12 @@ child=push_at(mut f,cb,sir.Inst.IVariant(ty.frames[p.callee],1,args),child_ty,at
 }
 DInst(ICallIndirect(c,args))=>{
 child_ty=erased(ty,result)
+cancels[k].next=next_of(ty,result)
 child=push_at(mut f,cb,sir.Inst.ICallIndirect(c,args),child_ty,at)
 }
 _=>{}
 }
+cancels[k].child=child_ty
 let resumed=f.new_block()
 var jump_args=p.live
 jump_args.push(child)
@@ -1015,7 +1051,7 @@ f.blocks[0].term=some(sir.Term.TReturn(e))
 f
 }
 // `g$step(w: Int) -> task.Next[T]`: resumes the boxed frame `w` of `g` once.
-fn step_fn(funcs:List[sir.Func],ty:Types,g:Int,me:Int)->sir.Func{
+fn step_fn(funcs:List[sir.Func],ty:Types,g:Int,me:Int,cancel:Int)->sir.Func{
 let frame=frame_ty(ty,g)
 let t=ty.results[g]
 let nx=next_of(ty,t)
@@ -1023,11 +1059,21 @@ let e_ty=erased(ty,t)
 var f=helper("{funcs[g].name}$step",[int_ty()],nx,funcs[g].pos)
 let w=f.blocks[0].params[0]
 let fr=push_at(mut f,0,sir.Inst.IBuiltin("task.sys_unbox",[w]),frame,0)
-let fr2=push_at(mut f,0,sir.Inst.ICall(g,[fr]),frame,0)
-let tag=push_at(mut f,0,sir.Inst.ITag(fr2),int_ty(),0)
+// Cancelled by this thread (`task.sys_cancel_flag` is its number plus one): the frame releases what it holds
+// and the step gives `Again`.
+var run=0
+if cancel>=0{
+let br=cancel_branch(mut f,ty)
+run=br.1
+let _c=push_at(mut f,br.0,sir.Inst.ICall(cancel,[fr]),ty.unit,0)
+let n0=push_at(mut f,br.0,sir.Inst.IVariant(ty.next,2,[]),nx,0)
+f.blocks[br.0].term=some(sir.Term.TReturn(n0))
+}
+let fr2=push_at(mut f,run,sir.Inst.ICall(g,[fr]),frame,0)
+let tag=push_at(mut f,run,sir.Inst.ITag(fr2),int_ty(),0)
 let done=f.new_block()
 let more=f.new_block()
-f.blocks[0].term=some(sir.Term.TSwitch(tag,[(0,done)],more))
+f.blocks[run].term=some(sir.Term.TSwitch(tag,[(0,done)],more))
 let v=push_at(mut f,done,sir.Inst.IVariantField(fr2,0,0),t,0)
 let _d=push_at(mut f,done,sir.Inst.IDrop(fr2),ty.unit,0)
 let n1=push_at(mut f,done,sir.Inst.IVariant(ty.next,0,[v]),nx,0)
@@ -1046,25 +1092,90 @@ f.blocks[moved].term=some(sir.Term.TReturn(n2))
 f
 }
 // `g$lazy(params) -> task.Next[T]`: runs `g`, which does not suspend, as one step.
-fn lazy_fn(funcs:List[sir.Func],cx:tyctx.Cx,ty:Types,g:Int)->sir.Func{
+fn lazy_fn(funcs:List[sir.Func],cx:tyctx.Cx,ty:Types,g:Int,cancelling:Bool)->sir.Func{
 let src=funcs[g]
 let t=result_ty(src)
 let nx=next_of(ty,t)
 var f=helper("{src.name}$lazy",src.params,nx,src.pos)
 let ps=f.blocks[0].params
+var run=0
+if cancelling{
+run=cancel_check(mut f,ty,nx)
+}
 for j in 0..ps.len(){
 let borrowed=j>=src.borrowed.len()or src.borrowed[j]
 if not borrowed and heap(cx,f,ps[j]){
-let _d=push_at(mut f,0,sir.Inst.IDup(ps[j]),ty.unit,0)
+let _d=push_at(mut f,run,sir.Inst.IDup(ps[j]),ty.unit,0)
 }
 }
-let v=push_at(mut f,0,sir.Inst.ICall(g,ps),t,0)
-let n1=push_at(mut f,0,sir.Inst.IVariant(ty.next,0,[v]),nx,0)
-f.blocks[0].term=some(sir.Term.TReturn(n1))
+let v=push_at(mut f,run,sir.Inst.ICall(g,ps),t,0)
+let n1=push_at(mut f,run,sir.Inst.IVariant(ty.next,0,[v]),nx,0)
+f.blocks[run].term=some(sir.Term.TReturn(n1))
 f
 }
+// Block 0 of a frame function: when this thread is cancelling (the flag, first tested for 0 alone, is its
+// number plus one) it goes to the returned block `stop`; else to the block `run` that goes on. Returns
+// `(stop, run)`.
+fn cancel_branch(mut f:sir.Func,ty:Types)->(Int,Int){
+let flag=push_at(mut f,0,sir.Inst.IBuiltin("task.sys_cancel_flag",[]),int_ty(),0)
+let zero=push_at(mut f,0,sir.Inst.IConst(sir.Const.KInt(0)),int_ty(),0)
+let busy=push_at(mut f,0,sir.Inst.IBin(sir.SBin.Ne,flag,zero),types.Ty.TBool,0)
+let check=f.new_block()
+let stop=f.new_block()
+let run=f.new_block()
+f.blocks[0].term=some(sir.Term.TBranch(busy,check,[],run,[]))
+let worker=push_at(mut f,check,sir.Inst.IBuiltin("task.sys_worker",[]),int_ty(),0)
+let one=push_at(mut f,check,sir.Inst.IConst(sir.Const.KInt(1)),int_ty(),0)
+let mine=push_at(mut f,check,sir.Inst.IBin(sir.SBin.Add,worker,one),int_ty(),0)
+let is_cancel=push_at(mut f,check,sir.Inst.IBin(sir.SBin.Eq,flag,mine),types.Ty.TBool,0)
+f.blocks[check].term=some(sir.Term.TBranch(is_cancel,stop,[],run,[]))
+(stop,run)
+}
+// A frame that has not started, cancelled, gives `Again` without running anything (the closure's captures
+// are released with the closure); returns the block that goes on.
+fn cancel_check(mut f:sir.Func,ty:Types,nx:types.Ty)->Int{
+let br=cancel_branch(mut f,ty)
+let n0=push_at(mut f,br.0,sir.Inst.IVariant(ty.next,2,[]),nx,0)
+f.blocks[br.0].term=some(sir.Term.TReturn(n0))
+br.1
+}
+// `g$cancel(frame)`: releases a suspended frame of `g` (taking it): the frames it waits for first, a
+// closure frame by calling it while this thread is cancelling.
+fn cancel_fn(ty:Types,g:Int,info:List[Cancel],cancel:List[Int],name:Str,pos:Int)->sir.Func{
+let frame=frame_ty(ty,g)
+var f=helper("{name}$cancel",[frame],ty.unit,pos)
+f.borrowed=[false]
+let fr=f.blocks[0].params[0]
+let tag=push_at(mut f,0,sir.Inst.ITag(fr),int_ty(),0)
+let plain=f.new_block()
+let _d=push_at(mut f,plain,sir.Inst.IDrop(fr),ty.unit,0)
+let u0=push_at(mut f,plain,sir.Inst.IConst(sir.Const.KUnit),ty.unit,0)
+f.blocks[plain].term=some(sir.Term.TReturn(u0))
+var arms:List[(Int,Int)]=[]
+for c in info{
+if c.kind==WAIT{
+continue
+}
+let b=f.new_block()
+arms.push((c.state,b))
+let child=push_at(mut f,b,sir.Inst.IVariantField(fr,c.state,c.live),c.child,0)
+let _d1=push_at(mut f,b,sir.Inst.IDrop(fr),ty.unit,0)
+if c.kind==CALL{
+let _c1=push_at(mut f,b,sir.Inst.ICall(cancel[c.callee],[child]),ty.unit,0)
+}else{
+let r=push_at(mut f,b,sir.Inst.ICallIndirect(child,[]),c.next,0)
+let _d2=push_at(mut f,b,sir.Inst.IDrop(r),ty.unit,0)
+let _d3=push_at(mut f,b,sir.Inst.IDrop(child),ty.unit,0)
+}
+let u=push_at(mut f,b,sir.Inst.IConst(sir.Const.KUnit),ty.unit,0)
+f.blocks[b].term=some(sir.Term.TReturn(u))
+}
+f.blocks[0].term=some(sir.Term.TSwitch(tag,arms,plain))
+f
+}
+// (the lazy frame of a task body follows)
 // `task.sys_lazy$k(f) -> task.Next[T]`: the body `f` of a task, a closure that does not suspend, as one step.
-fn task_lazy_fn(ty:Types,ft:types.Ty,k:Int)->sir.Func{
+fn task_lazy_fn(ty:Types,ft:types.Ty,k:Int,cancelling:Bool)->sir.Func{
 let t=match ft{
 TFn(_,r,_)=>r
 _=>types.Ty.TUnit
@@ -1072,9 +1183,13 @@ _=>types.Ty.TUnit
 let nx=next_of(ty,t)
 var f=helper("task.sys_lazy${k}",[ft],nx,0)
 let body=f.blocks[0].params[0]
-let v=push_at(mut f,0,sir.Inst.ICallIndirect(body,[]),t,0)
-let n1=push_at(mut f,0,sir.Inst.IVariant(ty.next,0,[v]),nx,0)
-f.blocks[0].term=some(sir.Term.TReturn(n1))
+var run=0
+if cancelling{
+run=cancel_check(mut f,ty,nx)
+}
+let v=push_at(mut f,run,sir.Inst.ICallIndirect(body,[]),t,0)
+let n1=push_at(mut f,run,sir.Inst.IVariant(ty.next,0,[v]),nx,0)
+f.blocks[run].term=some(sir.Term.TReturn(n1))
 f
 }
 // `main$run`: runs the frame of a suspending `main` (or test, or property) with the scheduler.

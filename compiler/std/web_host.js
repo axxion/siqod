@@ -7,8 +7,11 @@
 //
 // A program that needs nothing of the page runs in a Worker, so that `time.sleep` and a long computation never
 // block the page. A program with `env` imports runs on the page's own thread (the DOM is there): it runs to the
-// end of `main` and then waits for events, and `time.sleep` blocks the page until the scheduler of `std.task`
-// is a guest of the event loop (`docs/design.md` §11).
+// end of `main` and then waits for events. The scheduler of `std.task` is a guest of this loop: `main` of a program
+// that waits (`task.sleep`, channels, scopes) is a task, `_start` returns after the first run of the ready tasks,
+// and the host calls the module's `host_drive` after `_start` and after every event, timer and answer, setting a
+// timer for the milliseconds it returns (-1: none; 0: call again at once). `time.sleep` is the one thing that still
+// blocks the page (`docs/design.md` §11).
 //
 // The page states (`window.siq`, and `data-siq-status` on the document): `running`, then `exited` (`code`) or
 // `trapped` (the runtime's own traps end with status 101; `trap` has what the engine reported when the module
@@ -211,6 +214,8 @@ function siqWorkerSource() {
     const args = [url.replace(/^.*\//, "").replace(/\.wasm$/, "")].concat(new URLSearchParams(location.search).getAll("arg"));
 
     // ---- the page for `extern "host"` functions (std.web) ----
+    // Runs the scheduler of `std.task` (set by `webImports`).
+    let pageDrive = () => {};
     function webImports(getInstance, memory) {
         const dec = new TextDecoder();
         const enc = new TextEncoder();
@@ -235,9 +240,37 @@ function siqWorkerSource() {
         };
         let event = null;
         let response = { status: 0, body: "" };
+        // The scheduler of `std.task`, when the program has one: run its ready tasks, then wait for its next deadline.
+        let driveTimer = null;
+        const failed = (e) => {
+            const r = core.failure(e);
+            show(2, enc.encode("error: " + (r.trap || "the program ended with status " + r.code) + " (in an event)\n"));
+            ended(r);
+        };
+        const drive = () => {
+            const ex = getInstance().exports;
+            if (!ex.host_drive) return;
+            if (driveTimer !== null) {
+                clearTimeout(driveTimer);
+                driveTimer = null;
+            }
+            const ms = Number(ex.host_drive());
+            if (ms >= 0) {
+                driveTimer = setTimeout(() => {
+                    driveTimer = null;
+                    try {
+                        drive();
+                    } catch (e) {
+                        failed(e);
+                    }
+                }, ms);
+            }
+        };
+        pageDrive = drive;
         const call = (id) => {
             try {
                 getInstance().exports.event(BigInt(id));
+                drive();
             } catch (e) {
                 const r = core.failure(e);
                 show(2, enc.encode("error: " + (r.trap || "the program ended with status " + r.code) + " (in an event)\n"));
@@ -398,6 +431,14 @@ function siqWorkerSource() {
             env: Object.assign(mine, user),
             ready: (i) => void (instance = i),
         });
+        if (r.code === 0 && !r.trap) {
+            try {
+                pageDrive();
+            } catch (x) {
+                r.trap = String((x && x.message) || x);
+                r.code = 134;
+            }
+        }
         for (const d of decoders) d.decode();
         ended(r);
     })();

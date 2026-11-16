@@ -454,3 +454,31 @@ pub fn run_limited(mut cmd: Command, secs: u64) -> Out {
     };
     Out { status, stdout: text(&t1.join().unwrap()), stderr: text(&t2.join().unwrap()) }
 }
+
+/// `src` with its `main` turned into `app_main` and a new `main` that runs it as a task of a host loop written in
+/// Siqod (`task.run_hosted`: `sys_drive`, then a wait for the next time, socket or wake): the same program with the
+/// scheduler as a guest of a loop instead of running its own. `None` when `main` is not a function of the file.
+pub fn hosted(src: &str) -> Option<String> {
+    let mut start = 0;
+    for line in src.split_inclusive('\n') {
+        let public = line.starts_with("pub fn main()");
+        if public || line.starts_with("fn main()") {
+            let open = start + line.find('{')?;
+            let sig_from = start + line.find("()")? + 2;
+            let effects = src[sig_from..open].replace("!async", "");
+            let effects = effects.trim();
+            let mut out = String::new();
+            out.push_str(&src[..start]);
+            out.push_str("fn app_main()");
+            out.push_str(&src[sig_from..]);
+            out.push_str(&format!(
+                "\n{}fn main() {}{{\n    task.run_hosted(|| app_main())\n}}\n",
+                if public { "pub " } else { "" },
+                if effects.is_empty() { String::new() } else { format!("{effects} ") }
+            ));
+            return Some(out);
+        }
+        start += line.len();
+    }
+    None
+}

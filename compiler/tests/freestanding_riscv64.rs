@@ -103,7 +103,9 @@ fn freestanding_riscv64_limits_and_failures() {
     assert_eq!(boot(&build("print(1)\nio.eprint(\"two\")\nprint(3)\n", true)), (0, "1\ntwo\n3\n".to_string()));
     let (status, out) = boot(&build(include_str!("cli/run/task_scope_error.sq"), false));
     assert_eq!(status, 101);
-    assert!(out.starts_with("spawned\nerror: index out of bounds\n  in main.closure1.closure2 at t.sq:5\n"), "{out}");
+    // The numbers of the closures count those of the library before them (they change when the library's do).
+    let named = out.lines().nth(2).unwrap_or("");
+    assert!(out.starts_with("spawned\nerror: index out of bounds\n  in main.closure") && named.starts_with("  in main.closure") && named.ends_with(" at t.sq:5") && named.matches(".closure").count() == 2, "{out}");
     let (status, out) = boot(&build(include_str!("cli/run/task_deadlock.sq"), false));
     assert_eq!((status, out.as_str()), (101, "waiting\nerror: deadlock: every task is waiting\n  in task.Channel.recv[Int]\n  in main at t.sq:4\n"));
     let wild = "use std.io\nfn peek(n: Int) -> Int !io !unsafe {\n    if n > 0 {\n        return peek(n - 1) + 1\n    }\n    unsafe {\n        let p: Ptr[Int] = Ptr.from_addr(16)\n        p.read()\n    }\n}\npub fn main() !io !unsafe {\n    io.print(\"{peek(3)}\")\n}\n";

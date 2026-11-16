@@ -322,6 +322,64 @@ fn the_counter_example_counts_clicks_and_timer_ticks() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The scheduler of `std.task` as a guest of the page's loop (5.5d): `main` waits for a timer and a channel while the
+/// page answers clicks, and the page, not a thread of the program, runs the tasks when a timer or event calls the module's
+/// `host_drive`. In a browser, and, with a loop written for node, through the module's two exports alone.
+#[test]
+fn tasks_are_driven_by_the_pages_event_loop() {
+    let site = common::scratch("web-tasks");
+    let dir = common::program("tasks.sq", &example("tasks.sq"));
+    let built = build_page(&dir, "tasks.sq", &site, "tasks", &[]);
+    assert_eq!(built.status, 0, "{}", built.stderr);
+    // A task body of type `||->()` that waits makes the page's handlers frames too: the build says so.
+    let bad = example("tasks.sq").replace("-> Int !async {\n    for i", "!async {\n    for i").replace("    ch.close()\n    3\n}", "    ch.close()\n}");
+    let bad_dir = common::program("bad_tasks.sq", &bad);
+    let refused = build_page(&bad_dir, "bad_tasks.sq", &site, "bad_tasks", &[]);
+    assert_ne!(refused.status, 0);
+    assert!(refused.stderr.contains("`web.event` is exported with `@export(host)` but waits"), "{}", refused.stderr);
+    let _ = std::fs::remove_dir_all(&bad_dir);
+    if Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/web_drive.mjs");
+        let out = common::run_limited(
+            {
+                let mut c = Command::new("node");
+                c.arg("--no-warnings").arg(script).arg(site.join("tasks.wasm"));
+                c
+            },
+            120,
+        );
+        assert_eq!(out.status, 0, "{}{}", out.stdout, out.stderr);
+        let line = out.stdout.lines().last().unwrap_or("");
+        // What the program wrote, in order: the clicks and the ticks may interleave, each in its own order.
+        let written: Vec<&str> = line.split("\"written\":[").nth(1).and_then(|r| r.split("],").next()).unwrap_or("").split("\",\"").map(|s| s.trim_matches('"')).collect();
+        let ticks: Vec<&&str> = written.iter().filter(|w| w.starts_with("tick")).collect();
+        assert_eq!(ticks, [&"tick 1 of 3, total 1", &"tick 2 of 3, total 3", &"tick 3 of 3, total 6"], "{line}");
+        let clicks: Vec<&&str> = written.iter().filter(|w| w.len() == 1 && w.chars().all(|c| c.is_ascii_digit())).collect();
+        assert_eq!(clicks, [&"0", &"1", &"2", &"3"], "{line}");
+        assert_eq!(written.last(), Some(&"main saw 6 after 3 clicks"), "{line}");
+        assert!(line.contains("\"drives\":true") && line.contains("\"otherWork\":3"), "{line}");
+    } else {
+        eprintln!("node part skipped: no node on the path");
+    }
+    if let Some(browser) = browser() {
+        std::fs::write(
+            site.join("drive.html"),
+            drive(
+                "tasks",
+                "const log = [];\nfor (let i = 0; i < 3; i++) $('inc').click();\nlog.push($('clicks').textContent);\nfor (let i = 0; i < 400 && !$('out').textContent.startsWith('main saw'); i++) await sleep(20);\nlog.push($('out').textContent);\nlog.push(siq.status);\n$('result').textContent = log.join(';');",
+            ),
+        )
+        .unwrap();
+        let port = serve(site.clone());
+        let dom = visit(&browser, &format!("http://127.0.0.1:{port}/drive.html"), 10000);
+        assert_eq!(text_of(&dom, "pre", "result").as_deref(), Some("3;main saw 6 after 3 clicks;exited"), "{dom}");
+    } else {
+        eprintln!("browser part skipped: no Chromium-family browser (SIQOD_BROWSER=path)");
+    }
+    let _ = std::fs::remove_dir_all(&site);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn storage_fetch_history_timers_and_keys_work_in_a_page() {
     let Some(browser) = browser() else {

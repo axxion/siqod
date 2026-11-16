@@ -37,6 +37,10 @@ pub fn spawn[T:Send,e](self,f:||->T!e)->task.Handle[T]!e!async{
 task.sys_share_all(f)
 task.Handle{id:task.sys_start[T](self.id,task.sys_send_box(task.sys_frame(f)),false)}
 }
+/// Stops every task started in this scope (see `Handle.cancel`).
+pub fn cancel(self){
+task.sys_cancel_scope(self.id)
+}
 /// Starts `f` as a task of a data-parallel helper: it may run on the threads of the pool.
 fn spawn_part[T:Send,e](self,f:||->T!e)->task.Handle[T]!e!async{
 task.sys_share_all(f)
@@ -44,9 +48,25 @@ task.Handle{id:task.sys_start[T](self.id,task.sys_send_box(task.sys_frame(f)),tr
 }
 }
 impl[T]task.Handle[T]{
-/// Waits for the task and returns its result.
+/// Waits for the task and returns its result. Joining a cancelled task fails.
 pub fn join(self)->T!async{
 task.sys_join(self.id)
+}
+/// Stops the task where it waits: its frame is released (what it holds with it), the tasks it started in the
+/// scopes it opened are cancelled too, and whoever joins it fails. A task cancelling itself ends at its next
+/// wait. Nothing happens to a task that is done.
+pub fn cancel(self){
+task.sys_cancel(self.id)
+}
+/// The result of a task that is done (`none` while it runs), without waiting: for the host loop of
+/// `sys_drive`, which cannot wait. Fails like `join` when the task failed or was cancelled; the result is
+/// given once.
+pub fn poll(self)->Opt[T]{
+if task.sys_is_done(self.id){
+some(task.sys_join_done[T](self.id))
+}else{
+none
+}
 }
 }
 /// A new channel.
@@ -81,9 +101,16 @@ return none
 task.sys_block()
 }
 }
+/// Queues `value` from outside the tasks: a callback of the system, another thread, the host loop. Unlike
+/// `send` it does not wait and may be called anywhere; the host loop is told that a task may be ready.
+pub fn post(self,value:T){
+task.sys_send(self.id,task.sys_send_box(value))
+task.sys_notify()
+}
 /// No more values will be sent.
 pub fn close(self){
 task.sys_close(self.id)
+task.sys_notify()
 }
 }
 /// Waits for a value on any of `channels` and returns its position with the
@@ -206,6 +233,21 @@ started:Int
 helpers:List[Int]
 everywhere:Bool
 pooled:List[Bool]
+/// Per task: whether it was cancelled, and how to release its frame; per scope the task that opened it
+/// (-1: the host).
+cancelled:List[Bool]
+drop:List[|Int,task.Turn|->()]
+owner:List[Int]
+/// A host loop drives the scheduler (`sys_drive`): whether one does, whether it is inside `sys_drive` now,
+/// whether it has been told to look again (`poked`) and how, the scope of the tasks it started (-1 before
+/// the first), and how many sources of wakes it has besides the tasks (threads, callbacks).
+guest:Bool
+stopping:Bool
+driving:Bool
+poked:Bool
+waker:|task.Turn|->()
+host_scope:Int
+externals:Int
 /// Per task: whether a thread runs a step of it now (a wake then only clears `waiting`: the task is
 /// ready again when its step ends).
 active:List[Bool]
@@ -257,7 +299,7 @@ clock:|task.Turn,Int|->Int
 }
 const DEADLOCK="deadlock: every task is waiting"
 fn sys_fresh()->task.Sched{
-task.Sched{current:task.sys_zeros(65),running:0,deadlock:false,started:0,helpers:[],everywhere:false,pooled:[false],ready:[],head:0,active:[false],frame:[0],step:[|w,_k|w],release:[|_w,_k|{}],result:[0],done:[false],failed:[false],joined:[true],waiting:[false],scope:[-1],next:[-1],joiners:[-1],sibling:[-1],first:[],last:[],count:[],closed:[],receivers:[],cap:[],senders:[],value:[],link:[],free:-1,open:[],closers:[],oldest:[],newest:[],activity:-1,io:[],sockets:[],timers:[],until:[],clock:|_k,_ms|0}
+task.Sched{current:task.sys_zeros(65),running:0,deadlock:false,started:0,helpers:[],everywhere:false,pooled:[false],cancelled:[false],drop:[|_w,_k|{}],owner:[],guest:false,stopping:false,driving:false,poked:false,waker:|_k|{},host_scope:-1,externals:0,ready:[],head:0,active:[false],frame:[0],step:[|w,_k|w],release:[|_w,_k|{}],result:[0],done:[false],failed:[false],joined:[true],waiting:[false],scope:[-1],next:[-1],joiners:[-1],sibling:[-1],first:[],last:[],count:[],closed:[],receivers:[],cap:[],senders:[],value:[],link:[],free:-1,open:[],closers:[],oldest:[],newest:[],activity:-1,io:[],sockets:[],timers:[],until:[],clock:|_k,_ms|0}
 }
 fn sys_zeros(n:Int)->List[Int]{
 var out:List[Int]=[]
@@ -287,6 +329,10 @@ st.current[task.sys_worker()]
 /// ends: on this thread, and on the threads a pool asks for (`SIQ_THREADS=n`, `task.pool(n)`) or `par_map` and
 /// the like start. The compiler calls this from the `main` of a program whose `main` waits.
 fn sys_run_main(e:||->task.Next[()]){
+if task.sys_hosted()>0{
+task.sys_page_run(e)
+return
+}
 var st=task.sys_fresh()
 st.frame[0]=task.sys_box(e)
 st.step[0]=|w,_k|task.sys_step[()](w)
@@ -352,7 +398,7 @@ let me=task.sys_worker()
 var waits=0
 loop{
 var s=task.sys_state()
-if s.done[0]{
+if s.done[0]or s.stopping{
 task.sys_put(own s)
 break
 }
@@ -438,7 +484,22 @@ let r=if next==0{step(w,task.Turn.Step)}else{task.sys_try_step(step,w,task.Turn.
 var t=task.sys_state()
 t.running-=1
 t.active[next]=false
-if r==0 or r==-1{
+if t.cancelled[next]{
+// Cancelled while the step ran: what it left, a frame or a result, is released.
+let drop=t.drop[next]
+let release=t.release[next]
+let result=t.result[next]
+t.result[next]=0
+task.sys_put(own t)
+if r!=0 and r!=-1{
+drop(r,task.Turn.Step)
+}
+if result!=0{
+release(result,task.Turn.Step)
+}
+t=task.sys_state()
+t=task.sys_finish(own t,next,false)
+}else if r==0 or r==-1{
 t=task.sys_finish(own t,next,r==-1)
 }else{
 t.frame[next]=r
@@ -448,9 +509,16 @@ if not t.waiting[next]{
 t.ready.push(next)
 }
 }
+// A helper thread may have made a task of the main thread ready: the host loop, if there is one, is told
+// (with the scheduler held: the waker is one closure that every thread shares, and its count is not atomic).
+if me!=0 and t.guest and not t.poked{
+t.poked=true
+let waker=t.waker
+waker(task.Turn.Step)
+}
 task.sys_put(own t)
 }
-/// Notes that task `id` ended (or failed): whoever joins it and whoever waits for its scope
+/// Notes that task `id` ended (failed, or was cancelled): whoever joins it and whoever waits for its scope
 /// are woken.
 fn sys_finish(own from:task.Sched,id:Int,failed:Bool)->task.Sched{
 var t=from
@@ -458,13 +526,13 @@ t.done[id]=true
 t.failed[id]=failed
 let j=t.joiners[id]
 t.joiners[id]=-1
-t=task.sys_wake(own t,j)
+t=task.sys_wake_tasks(own t,j)
 let sc=t.scope[id]
 if sc>=0{
 t.open[sc]-=1
 let c=t.closers[sc]
 t.closers[sc]=-1
-t=task.sys_wake(own t,c)
+t=task.sys_wake_tasks(own t,c)
 }
 t
 }
@@ -654,7 +722,7 @@ task.sys_now()
 /// Makes the tasks of the list starting at `first` ready, in the order of their numbers. The
 /// helpers that update the scheduler take it and give it back (`own`), as a `mut` parameter
 /// would return it in a new tuple.
-fn sys_wake(own from:task.Sched,first:Int)->task.Sched{
+fn sys_wake_tasks(own from:task.Sched,first:Int)->task.Sched{
 var st=from
 if first<0{
 return st
@@ -697,6 +765,7 @@ task.sys_fail(task.DEADLOCK)
 fn sys_open_scope()->Int{
 var st=task.sys_state()
 let id=st.open.len()
+st.owner.push(task.sys_me(st))
 st.open.push(0)
 st.closers.push(-1)
 st.oldest.push(-1)
@@ -733,7 +802,9 @@ return
 let w=all.result[t]
 all.result[t]=0
 let release=all.release[t]
+if not all.cancelled[t]{
 release(w,task.Turn.Step)
+}
 }
 t=all.sibling[t]
 }
@@ -741,9 +812,17 @@ task.sys_put(own all)
 }
 /// Starts the task whose frame is `frame`, with the steps of its result type.
 fn sys_start[T](scope:Int,frame:Int,pooled:Bool)->Int{
-task.sys_spawn(scope,frame,|w,_k|task.sys_step[T](w),|w,_k|task.sys_release[T](w),pooled)
+task.sys_spawn(scope,frame,|w,_k|task.sys_step[T](w),|w,_k|task.sys_release[T](w),|w,_k|task.sys_release_frame[T](w),pooled)
 }
-fn sys_spawn(scope:Int,frame:Int,step:|Int,task.Turn|->Int,release:|Int,task.Turn|->(),pooled:Bool)->Int{
+/// Releases the frame of a task that did not finish: the frame is stepped while this thread is cancelling,
+/// which makes it (and the frames it waits for) release what it holds and give `Again`.
+fn sys_release_frame[T](w:Int){
+let e:||->task.Next[T]=task.sys_unbox(w)
+task.sys_set_cancel_flag(task.sys_worker()+1)
+let _r=e()
+task.sys_set_cancel_flag(0)
+}
+fn sys_spawn(scope:Int,frame:Int,step:|Int,task.Turn|->Int,release:|Int,task.Turn|->(),drop:|Int,task.Turn|->(),pooled:Bool)->Int{
 var st=task.sys_state()
 let id=st.frame.len()
 st.frame.push(frame)
@@ -760,6 +839,8 @@ st.joiners.push(-1)
 st.sibling.push(-1)
 st.active.push(false)
 st.pooled.push(pooled)
+st.cancelled.push(false)
+st.drop.push(drop)
 if st.newest[scope]<0{
 st.oldest[scope]=id
 }else{
@@ -778,6 +859,12 @@ if st.done[id]{
 if st.joined[id]{
 task.sys_put(own st)
 task.sys_fail("a task was joined twice")
+return task.sys_unbox(0)
+}
+if st.cancelled[id]{
+st.joined[id]=true
+task.sys_put(own st)
+task.sys_fail("a task that was cancelled was joined")
 return task.sys_unbox(0)
 }
 st.joined[id]=true
@@ -858,10 +945,10 @@ fn sys_wake_all(own from:task.Sched,channel:Int)->task.Sched{
 var st=from
 let r=st.receivers[channel]
 st.receivers[channel]=-1
-st=task.sys_wake(own st,r)
+st=task.sys_wake_tasks(own st,r)
 let a=st.activity
 st.activity=-1
-task.sys_wake(own st,a)
+task.sys_wake_tasks(own st,a)
 }
 /// Under one hold of the scheduler: takes the next value of the channel (`(1, its word)`), or finds it closed and
 /// empty (`(0, 0)`), or makes the running task wait for a send (`(2, 0)`; the caller blocks).
@@ -869,6 +956,9 @@ fn sys_recv_step(channel:Int)->(Int,Int){
 var st=task.sys_state()
 if st.count[channel]>0{
 let w=task.sys_pop(mut st,channel)
+let sender=st.senders[channel]
+st.senders[channel]=-1
+st=task.sys_wake_tasks(own st,sender)
 task.sys_put(own st)
 return(1,w)
 }
@@ -893,6 +983,9 @@ for i in 0..ids.len(){
 let c=ids[i]
 if st.count[c]>0{
 let w=task.sys_pop(mut st,c)
+let sender=st.senders[c]
+st.senders[c]=-1
+st=task.sys_wake_tasks(own st,sender)
 task.sys_put(own st)
 return(1,i,w)
 }
@@ -917,6 +1010,9 @@ fn sys_try_take(channel:Int)->(Int,Int){
 var st=task.sys_state()
 if st.count[channel]>0{
 let w=task.sys_pop(mut st,channel)
+let sender=st.senders[channel]
+st.senders[channel]=-1
+st=task.sys_wake_tasks(own st,sender)
 task.sys_put(own st)
 return(1,w)
 }
@@ -973,7 +1069,7 @@ st.link[node]=st.free
 st.free=node
 let sender=st.senders[channel]
 st.senders[channel]=-1
-task.sys_put(own task.sys_wake(own st,sender))
+task.sys_put(own task.sys_wake_tasks(own st,sender))
 task.sys_unbox(w)
 }
 /// 1 when the channel has a value, 2 when it is open and empty, 0 when closed and empty.
@@ -998,7 +1094,7 @@ var st=task.sys_state()
 st.closed[channel]=true
 let sender=st.senders[channel]
 st.senders[channel]=-1
-st=task.sys_wake(own st,sender)
+st=task.sys_wake_tasks(own st,sender)
 task.sys_put(own task.sys_wake_all(own st,channel))
 }
 fn sys_yield()!async{
@@ -1009,8 +1105,337 @@ if not alone{
 task.sys_suspend()
 }
 }
-/// Ends the program's use of the scheduler: the threads it started end (task 0 is done), its state is released.
-fn sys_shutdown(){
+// ---------------------------------------------------------------- cancelling tasks
+fn sys_cancel(id:Int){
+var st=task.sys_state()
+st=task.sys_cancel_task(own st,id)
+task.sys_put(own st)
+task.sys_notify()
+}
+fn sys_cancel_scope(scope:Int){
+var st=task.sys_state()
+var t=st.oldest[scope]
+while t>=0{
+st=task.sys_cancel_task(own st,t)
+t=st.sibling[t]
+}
+task.sys_put(own st)
+task.sys_notify()
+}
+/// Cancels task `id` and what it started: its frame is released where it waits (a task whose step runs now
+/// ends at the end of the step), it is done for whoever joins or waits for its scope.
+fn sys_cancel_task(own from:task.Sched,id:Int)->task.Sched{
+var st=from
+if id==0 or st.done[id]or st.cancelled[id]{
+return st
+}
+st.cancelled[id]=true
+for sc in 0..st.owner.len(){
+if st.owner[sc]==id{
+var t=st.oldest[sc]
+while t>=0{
+st=task.sys_cancel_task(own st,t)
+t=st.sibling[t]
+}
+}
+}
+if st.active[id]{
+return st
+}
+st=task.sys_detach(own st,id)
+let w=st.frame[id]
+st.frame[id]=0
+if w!=0{
+let drop=st.drop[id]
+drop(w,task.Turn.Step)
+}
+task.sys_finish(own st,id,false)
+}
+/// Takes task `id` out of the ready queue and of every list of waiting tasks.
+fn sys_detach(own from:task.Sched,id:Int)->task.Sched{
+var st=from
+if st.head<st.ready.len(){
+var rest:List[Int]=[]
+for i in st.head..st.ready.len(){
+if st.ready[i]!=id{
+rest.push(st.ready[i])
+}
+}
+st.ready=rest
+st.head=0
+}
+for c in 0..st.receivers.len(){
+let first=st.receivers[c]
+let h=task.sys_unlink(mut st,first,id)
+st.receivers[c]=h
+}
+for t in 0..st.joiners.len(){
+let first=st.joiners[t]
+let h=task.sys_unlink(mut st,first,id)
+st.joiners[t]=h
+}
+for sc in 0..st.closers.len(){
+let first=st.closers[sc]
+let h=task.sys_unlink(mut st,first,id)
+st.closers[sc]=h
+}
+let first=st.activity
+let a=task.sys_unlink(mut st,first,id)
+st.activity=a
+var io:List[Int]=[]
+var sockets:List[Int]=[]
+for i in 0..st.io.len(){
+if st.io[i]!=id{
+io.push(st.io[i])
+sockets.push(st.sockets[i])
+}
+}
+st.io=io
+st.sockets=sockets
+var timers:List[Int]=[]
+var until:List[Int]=[]
+for i in 0..st.timers.len(){
+if st.timers[i]!=id{
+timers.push(st.timers[i])
+until.push(st.until[i])
+}
+}
+st.timers=timers
+st.until=until
+st.waiting[id]=false
+st
+}
+/// The list of waiting tasks that starts at `head` (chained through `next`) without `id`: its new first task.
+fn sys_unlink(mut st:task.Sched,head:Int,id:Int)->Int{
+if head==id{
+let n=st.next[id]
+st.next[id]=-1
+return n
+}
+var t=head
+while t>=0{
+let n=st.next[t]
+if n==id{
+st.next[t]=st.next[id]
+st.next[id]=-1
+return head
+}
+t=n
+}
+head
+}
+fn sys_is_done(id:Int)->Bool{
+let st=task.sys_state()
+let d=st.done[id]
+task.sys_put(own st)
+d
+}
+/// The result of task `id`, which is done, without waiting.
+fn sys_join_done[T](id:Int)->T{
+var st=task.sys_state()
+if st.joined[id]{
+task.sys_put(own st)
+task.sys_fail("a task was joined twice")
+return task.sys_unbox(0)
+}
+st.joined[id]=true
+if st.cancelled[id]{
+task.sys_put(own st)
+task.sys_fail("a task that was cancelled was joined")
+return task.sys_unbox(0)
+}
+let failed=st.failed[id]
+let w=st.result[id]
+st.result[id]=0
+task.sys_put(own st)
+if failed{
+task.sys_rethrow(id)
+}
+task.sys_unbox(w)
+}
+// ---------------------------------------------------------------- a host loop drives the scheduler
+// A program that has a loop of its own (a window's, the page's, a test's) does not hand `main` to the scheduler:
+// it starts tasks with `task.start` and calls `sys_drive` whenever something may have happened. `sys_drive` runs
+// the ready tasks and says what the loop has to wait for: the next time, the sockets, or a call of `sys_wake`.
+/// What a host loop learns from `sys_drive`.
+pub struct Drive{
+/// Tasks are still ready (the drive stopped after a number of steps, to give the loop its turn): call
+/// `sys_drive` again without waiting.
+pub ready:Bool
+/// When the first timed wait ends, on the clock of `sys_now`; -1 when no task waits for a time.
+pub deadline:Int
+/// The sockets tasks wait for, each `socket * 2`, plus 1 to wait for writing.
+pub sockets:List[Int]
+/// The tasks of the host that are not done.
+pub live:Int
+/// Tasks run on other threads now (`par_map` and the like): the loop will be told when one ends.
+pub busy:Bool
+}
+/// The steps of one `sys_drive` at most.
+const DRIVE_STEPS=4096
+/// Starts `f` as a task of the host loop, outside any scope: it runs when `sys_drive` is called (the host
+/// is told, see `sys_set_waker`). The effects of `f` are the caller's, except `!async`: it is the
+/// scheduler's to run, not the caller's to wait. Collect the result with `poll`, or `cancel` the task.
+pub fn start[T:Send,e](f:||->T!e!async)->task.Handle[T]!e{
+task.sys_share_all(f)
+let scope=task.sys_host_scope()
+let id=task.sys_start[T](scope,task.sys_send_box(task.sys_frame(f)),false)
+task.sys_notify()
+task.Handle{id:id}
+}
+/// The scope of the tasks of `start`, made at the first.
+fn sys_host_scope()->Int{
+var st=task.sys_state()
+if st.host_scope<0{
+st.host_scope=st.open.len()
+st.owner.push(-1)
+st.open.push(0)
+st.closers.push(-1)
+st.oldest.push(-1)
+st.newest.push(-1)
+}
+st.guest=true
+let id=st.host_scope
+task.sys_put(own st)
+id
+}
+/// Runs the ready tasks (at most `DRIVE_STEPS` steps) on this thread, looking at the sockets and times
+/// without waiting, and returns what the host loop has to wait for. Not for use inside a task.
+pub fn sys_drive()->task.Drive{
+let me=task.sys_worker()
+var first=task.sys_state()
+first.guest=true
+first.driving=true
+first.poked=false
+task.sys_put(own first)
+var steps=0
+loop{
+var s=task.sys_state()
+let none_ready=s.head>=s.ready.len()
+if(s.io.len()>0 or s.timers.len()>0)and(s.head==0 or none_ready){
+s=task.sys_wake_io(own s,false)
+}
+if s.head>=s.ready.len()or steps>=task.DRIVE_STEPS{
+task.sys_put(own s)
+break
+}
+let next=s.ready[s.head]
+s.head+=1
+if s.head==s.ready.len(){
+s.ready.clear()
+s.head=0
+}
+steps+=1
+task.sys_run(me,own s,next)
+}
+var s=task.sys_state()
+s.driving=false
+var deadline=-1
+for u in s.until{
+if deadline<0 or u<deadline{
+deadline=u
+}
+}
+let live=if s.host_scope>=0{s.open[s.host_scope]}else{0}
+let d=task.Drive{ready:s.head<s.ready.len(),deadline:deadline,sockets:s.sockets,live:live,busy:s.running>0}
+task.sys_put(own s)
+d
+}
+/// Tells the host loop that a task may be ready: from any thread, a callback of the system, a handler. The loop
+/// calls `sys_drive` after its waker (`sys_set_waker`) ran; one call per drive is enough, as the loop looks
+/// at everything.
+pub fn sys_wake(){
+task.sys_notify()
+}
+/// What the host loop does when it is told (`sys_wake`, `Channel.post`, `start`, a task made ready by another
+/// thread): it runs with the scheduler held, on any thread, and must not call back into the scheduler; it
+/// makes the loop's wait end (an event object, a pipe, a message), and the loop calls `sys_drive`.
+pub fn sys_set_waker(f:|task.Turn|->()){
+var st=task.sys_state()
+st.waker=f
+st.guest=true
+task.sys_put(own st)
+}
+/// Counts a source of wakes besides the tasks (a thread that will `post`, a callback of the system): while
+/// there is one, a host loop with nothing to wait for is not in a deadlock.
+pub fn sys_external(n:Int){
+var st=task.sys_state()
+st.externals+=n
+task.sys_put(own st)
+}
+fn sys_notify(){
+var st=task.sys_state()
+if st.guest and not st.driving and not st.poked{
+st.poked=true
+let waker=st.waker
+waker(task.Turn.Step)
+}
+task.sys_put(own st)
+}
+/// The time to wait for, in milliseconds: 0 for "call `sys_drive` again", -1 for no time.
+fn sys_wait_ms(d:task.Drive)->Int{
+if d.ready{
+return 0
+}
+if d.deadline<0{
+return -1
+}
+let now=task.sys_now()
+if d.deadline<=now{0}else{(d.deadline-now+999999)/1000000}
+}
+/// The wait of a host loop written in Siqod (the tests', `run_hosted`): until a socket is ready, the time comes
+/// or a thread calls `sys_wake` (looked at every 5 ms: a real host waits in its own loop's call). A loop
+/// with nothing to wait for and no `sys_external` source is a deadlock, which fails as the scheduler's does.
+pub fn sys_host_wait(d:task.Drive){
+loop{
+let st=task.sys_state()
+let told=st.poked
+let others=st.externals
+task.sys_put(own st)
+if told{
+return
+}
+let ms=task.sys_wait_ms(d)
+if ms==0{
+return
+}
+if ms<0 and d.sockets.is_empty()and others==0 and not d.busy{
+task.sys_fail(task.DEADLOCK)
+return
+}
+let slice=if ms<0 or ms>5{5}else{ms}
+if d.sockets.is_empty(){
+task.sys_pause(slice*1000000)
+}else if not task.sys_poll(d.sockets,slice).is_empty(){
+return
+}
+}
+}
+/// Runs `f` as a task of a host loop written here (`sys_drive` and `sys_host_wait`) until it ends: what `main`
+/// of a task program does under the scheduler's own loop, for tests that drive the scheduler as a guest.
+pub fn run_hosted[e](f:||->()!e!async)!e{
+let h=task.start(f)
+loop{
+let d=task.sys_drive()
+match h.poll(){
+some(_)=>{
+task.sys_shutdown()
+return
+}
+none=>{}
+}
+if not d.ready{
+task.sys_host_wait(d)
+}
+}
+}
+/// Ends the use of the scheduler: the threads it started end, its state (task results nobody collected,
+/// frames) is released. The scheduler's own loop does this when `main` ends; a host loop that returns before
+/// the program ends calls it (`run_hosted` does).
+pub fn sys_shutdown(){
+var st=task.sys_state()
+st.stopping=true
+task.sys_put(own st)
 loop{
 var end=task.sys_state()
 if end.helpers.is_empty(){
@@ -1022,7 +1447,39 @@ let _gone=end.helpers.remove(end.helpers.len()-1)
 task.sys_put(own end)
 let _done:()=task.sys_thread_join(h)
 }
-let _st=task.sys_state()
+// Tasks that never finished release their frames, and results nobody collected are released.
+var left=task.sys_state()
+for id in 1..left.frame.len(){
+let w=left.frame[id]
+if w!=0{
+left.frame[id]=0
+let drop=left.drop[id]
+drop(w,task.Turn.Step)
+}
+if left.done[id]and not left.joined[id]and not left.cancelled[id]and left.result[id]!=0{
+let w2=left.result[id]
+left.result[id]=0
+let release=left.release[id]
+release(w2,task.Turn.Step)
+}
+}
+}
+/// The page drives the scheduler (`std.web` is linked): `sys_run_main` starts `main` as a task and returns after
+/// the first drive. The page calls `host_drive` after every call into the module and waits for the time it
+/// returns (-1: nothing to wait for; 0: call again at once).
+fn sys_page_run(e:||->task.Next[()]){
+var st=task.sys_fresh()
+st.frame[0]=task.sys_box(e)
+st.step[0]=|w,_k|task.sys_step[()](w)
+st.ready.push(0)
+st.guest=true
+task.sys_put(own st)
+let _d=task.sys_drive()
+}
+/// The page's call: runs the ready tasks and gives the milliseconds to wait before the next call.
+@export(host)
+pub fn host_drive()->Int{
+task.sys_wait_ms(task.sys_drive())
 }
 // Operations the compiler provides.
 /// The word the scheduler is kept in between operations (0 at first).
@@ -1070,6 +1527,15 @@ pub fn sys_thread[T](own f:|task.Turn|->T)->Int
 /// Waits for the thread of `sys_thread` and gives its result.
 @intrinsic
 pub fn sys_thread_join[T](h:Int)->T
+/// The thread that is making a frame release what it holds, plus one; 0 when none (the compiler makes the
+/// steps of frames look at it, in programs that cancel tasks).
+@intrinsic
+fn sys_cancel_flag()->Int
+@intrinsic
+fn sys_set_cancel_flag(n:Int)
+/// 1 on `wasm` when the page drives the scheduler (`std.web`), else 0.
+@intrinsic
+fn sys_hosted()->Int
 /// 1 when `SIQ_THREADS` named the number of threads (0 in the interpreter, on `wasm` and `freestanding`).
 @intrinsic
 fn sys_threads_set()->Int

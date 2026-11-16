@@ -48,3 +48,52 @@ fn select_deadlock() {
     let src = "use std.task\npub fn main() !async {\n    let a: task.Channel[Int] = task.channel()\n    let b: task.Channel[Int] = task.channel()\n    let _x = task.select([a, b])\n}\n";
     assert_eq!(run(src).unwrap_err(), "deadlock: every task is waiting");
 }
+
+/// The task programs of the library tests, which wait for channels, scopes, times and sockets.
+pub const HOSTED: &[(&str, &str)] = &[
+    ("task_channels", include_str!("lib/task_channels.sq")),
+    ("task_float_result", include_str!("lib/task_float_result.sq")),
+    ("task_heap_results", include_str!("lib/task_heap_results.sq")),
+    ("task_scope", include_str!("lib/task_scope.sq")),
+    ("task_select_par", include_str!("lib/task_select_par.sq")),
+    ("threads_tasks", include_str!("lib/threads_tasks.sq")),
+    ("with_scope", include_str!("lib/with_scope.sq")),
+    ("net_echo", include_str!("lib/net_echo.sq")),
+    ("net_wait", include_str!("lib/net_wait.sq")),
+    ("net_timeouts", include_str!("lib/net_timeouts.sq")),
+    ("http_loopback", include_str!("lib/http_loopback.sq")),
+];
+
+/// The scheduler as a guest of a host loop (5.6c6): every task program prints what it prints under the
+/// scheduler's own loop when a host loop written in Siqod drives it (`task.run_hosted`), failures and deadlocks
+/// included.
+#[test]
+fn programs_give_the_same_output_driven_by_a_host_loop() {
+    for (name, src) in HOSTED {
+        let hosted = common::hosted(src).unwrap_or_else(|| panic!("{name}: no `main` to wrap"));
+        assert_eq!(run_any(&hosted), run_any(src), "{name} driven by a host loop");
+    }
+    for src in [
+        "use std.task\npub fn main() !async {\n    let ch: task.Channel[Int] = task.channel()\n    let _x = ch.recv()\n}\n",
+        "use std.io\nuse std.task\npub fn main() !io !async {\n    let r = task.scope(|s| {\n        let h = s.spawn(|| {\n            let xs: List[Int] = []\n            xs[3]\n        })\n        h.join()\n    })\n    io.print(\"{r}\")\n}\n",
+    ] {
+        let hosted = common::hosted(src).unwrap();
+        let (a, b) = (run_any(&hosted), run_any(src));
+        assert!(a.is_err() && a == b, "{a:?} against {b:?}");
+    }
+}
+
+fn run_any(src: &str) -> Result<String, String> {
+    common::interp(src)
+}
+
+/// A timer and a channel make progress while the host loop does other work; a thread's `post` wakes the loop;
+/// cancelled tasks, the scopes they opened and the functions they were in end, and whoever joins them fails.
+#[test]
+fn a_host_loop_drives_timers_channels_threads_and_cancellation() {
+    assert_eq!(run(include_str!("host/progress.sq")).unwrap(), "sum 30 more than one drive true a deadline was reported true other work true\n");
+    assert_eq!(run(include_str!("host/thread.sq")).unwrap(), "sum 15 posted 5\n");
+    assert_eq!(run(include_str!("host/cancel.sq")).unwrap(), "live 2 deadline true\nlive 0 deadline -1\nlive 0\nscope done 7\ndone\n");
+    let joined = "use std.task\npub fn main() !async {\n    task.scope(|s| {\n        let h = s.spawn(|| task.sleep(100000))\n        task.yield_now()\n        h.cancel()\n        h.join()\n    })\n}\n";
+    assert_eq!(run(joined).unwrap_err(), "a task that was cancelled was joined");
+}

@@ -36,6 +36,8 @@ struct Body{
 sites:List[(Str,ast.Span)]
 // Calls to private functions whose effects are inferred.
 calls:List[(Str,ast.Span)]
+// The same, in a closure the scheduler runs (`task.start`): their `!async` is not charged.
+quiet:List[(Str,ast.Span)]
 }
 struct Walker{
 uses:Map[Int,resolver.Def]
@@ -51,7 +53,7 @@ handled:List[Str]
 found:List[diag.Diag]
 }
 fn new_walker(ck:typeck.Ck,inferred:Map[Str,Bool])->Walker{
-Walker{uses:ck.uses,cx:ck.cx,etypes:ck.expr_types,targets:ck.method_targets,inferred:inferred,body:Body{sites:[],calls:[]},unsafe_depth:0,handled:[],found:[]}
+Walker{uses:ck.uses,cx:ck.cx,etypes:ck.expr_types,targets:ck.method_targets,inferred:inferred,body:Body{sites:[],calls:[],quiet:[]},unsafe_depth:0,handled:[],found:[]}
 }
 impl Walker{
 fn err(mut self,code:Str,span:ast.Span,msg:Str){
@@ -70,7 +72,11 @@ self.uses.get(e.span.lo)
 // The effects of a function item (declared, or charged later if inferred).
 fn fn_item(mut self,name:Str,span:ast.Span){
 if self.inferred.contains(name){
+if self.handled.contains("async"){
+self.body.quiet.push((name,span))
+}else{
 self.body.calls.push((name,span))
+}
 }else{
 match self.cx.fns.get(name){
 some(sig)=>{
@@ -235,8 +241,35 @@ _=>self.expr(callee)
 }
 _=>self.expr(callee)
 }
+// A closure written as the argument of a function that takes a closure declared `!async` and does not wait
+// itself (`task.start`): the closure's waits are the scheduler's, not the caller's.
+let sig=self.callee_sig(callee)
+var at=0
 for a in args{
+var scheduler=false
+match sig{
+some(sg)=>{
+if at<sg.params.len()and not sg.effects.contains("async"){
+match sg.params[at].ty{
+TFn(_,_,effs)=>scheduler=effs.contains("async")
+_=>{}
+}
+}
+}
+none=>{}
+}
+let closure=match a.expr.kind{
+Closure{..}=>true
+_=>false
+}
+if scheduler and closure{
+self.handled.push("async")
 self.expr(a.expr)
+let _p=self.handled.pop()
+}else{
+self.expr(a.expr)
+}
+at+=1
 }
 }
 Ident(n)=>{
@@ -377,6 +410,39 @@ none=>{}
 _=>{}
 }
 }
+// The signature of the function a call names: `name(...)` or `module.name(...)`.
+fn callee_sig(self,callee:ast.Expr)->Opt[tyctx.FnSig]{
+match callee.kind{
+Ident(n)=>{
+match self.def(callee){
+some(Item(_))=>return self.cx.fns.get(n)
+_=>return none
+}
+}
+Field{base,name}=>{
+match base.kind{
+Ident(_)=>{
+match self.def(base){
+some(Import(_))=>{
+match self.uses.get(name.span.lo){
+some(Item(i))=>{
+match self.cx.items[i].kind{
+Fn(f)=>return self.cx.fns.get(f.name.name)
+_=>return none
+}
+}
+_=>return none
+}
+}
+_=>return none
+}
+}
+_=>return none
+}
+}
+_=>return none
+}
+}
 fn call(mut self,e:ast.Expr,callee:ast.Expr,args:List[ast.Arg]){
 var named:Opt[(Str,ast.Expr)]=none
 match callee.kind{
@@ -485,7 +551,7 @@ if locked{
 for a in args{
 match a.expr.kind{
 Closure{..}=>{
-var w=Walker{uses:self.uses,cx:self.cx,etypes:self.etypes,targets:self.targets,inferred:self.inferred,body:Body{sites:[],calls:[]},unsafe_depth:0,handled:[],found:[]}
+var w=Walker{uses:self.uses,cx:self.cx,etypes:self.etypes,targets:self.targets,inferred:self.inferred,body:Body{sites:[],calls:[],quiet:[]},unsafe_depth:0,handled:[],found:[]}
 w.expr(a.expr)
 for site in w.body.sites{
 if site.0=="async"{
@@ -541,8 +607,16 @@ _=>false
 if named and not closure{
 match self.etypes.get(typeck.key(a.expr.span.lo,a.expr.span.hi)){
 some(TFn(_,_,effects))=>{
+// A parameter declared `!async` of a function that does not wait itself (`task.start`) takes
+// the closure's waits.
+let scheduler=match sig.params[i].ty{
+TFn(_,_,declared)=>declared.contains("async")and not sig.effects.contains("async")
+_=>false
+}
 for eff in effects{
+if not(scheduler and eff=="async"){
 self.perform(eff,a.expr.span)
+}
 }
 }
 _=>{}
@@ -691,6 +765,13 @@ for x in effects.get(c.0).unwrap_or([]){
 set.push(x)
 }
 }
+for c in f.body.quiet{
+for x in effects.get(c.0).unwrap_or([]){
+if x!="async"{
+set.push(x)
+}
+}
+}
 // Two functions with one name (an error reported elsewhere) must not undo each other forever.
 for x in effects.get(f.decl.name.name).unwrap_or([]){
 set.push(x)
@@ -718,6 +799,13 @@ performed.push(pe)
 for c in f.body.calls{
 for x in effects.get(c.0).unwrap_or([]){
 performed.push((x,c.1))
+}
+}
+for c in f.body.quiet{
+for x in effects.get(c.0).unwrap_or([]){
+if x!="async"{
+performed.push((x,c.1))
+}
 }
 }
 var missing:List[(Str,ast.Span)]=[]

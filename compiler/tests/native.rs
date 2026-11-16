@@ -586,6 +586,39 @@ fn only_the_data_parallel_helpers_use_the_pool_unless_the_program_asks() {
     assert_eq!(run_with(&meet_src(1500, Some(4)), "pool_call_one", Some("1")), "par [false, true]\nplain [false, true]\n");
 }
 
+/// The task programs driven by a host loop written in Siqod (`task.run_hosted`, 5.6c6) print what they print under
+/// the scheduler's own loop, natively too and without leaks; the guest tests (timers and channels beside the host's
+/// own work, a thread's `post` waking the loop, cancellation releasing frames) run the same on the interpreter.
+#[test]
+fn programs_driven_by_a_host_loop_print_the_same_natively() {
+    let hosted_programs: &[(&str, &str)] = &[
+        ("task_channels", include_str!("lib/task_channels.sq")),
+        ("task_float_result", include_str!("lib/task_float_result.sq")),
+        ("task_heap_results", include_str!("lib/task_heap_results.sq")),
+        ("task_scope", include_str!("lib/task_scope.sq")),
+        ("task_select_par", include_str!("lib/task_select_par.sq")),
+        ("threads_tasks", include_str!("lib/threads_tasks.sq")),
+        ("net_echo", include_str!("lib/net_echo.sq")),
+        ("net_wait", include_str!("lib/net_wait.sq")),
+        ("net_timeouts", include_str!("lib/net_timeouts.sq")),
+    ];
+    for (name, src) in hosted_programs {
+        let hosted = common::hosted(src).unwrap_or_else(|| panic!("{name}: no `main` to wrap"));
+        let plain = run(&format!("hp_{name}"), src);
+        let driven = run(&format!("hh_{name}"), &hosted);
+        assert_eq!((plain.0, plain.1.as_str(), plain.2.as_str()), (0, driven.1.as_str(), ""), "{name}: its own loop");
+        assert_eq!((driven.0, driven.2.as_str()), (0, ""), "{name}: driven by a host loop");
+    }
+    for (name, src, want) in [
+        ("host_progress", include_str!("host/progress.sq"), "sum 30 more than one drive true a deadline was reported true other work true\n"),
+        ("host_thread", include_str!("host/thread.sq"), "sum 15 posted 5\n"),
+        ("host_cancel", include_str!("host/cancel.sq"), "live 2 deadline true\nlive 0 deadline -1\nlive 0\nscope done 7\ndone\n"),
+    ] {
+        let (code, out, err) = run(name, src);
+        assert_eq!((code, out.replace("\r\n", "\n").as_str(), err.as_str()), (0, want, ""), "{name}");
+    }
+}
+
 #[test]
 fn calls_with_more_than_six_arguments_pass_the_rest_on_the_stack() {
     let src = "fn mix(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, x: Float, y: Float) -> Int {\n    a + b * 2 + c * 3 + d * 4 + e * 5 + f * 6 + g * 7 + h * 8 + x.to[Int]() + y.to[Int]()\n}\nfn deep(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, n: Int) -> Int {\n    if n == 0 {\n        mix(a, b, c, d, e, f, g, h, 1.5, 2.5)\n    } else {\n        deep(h, g, f, e, d, c, b, a, n - 1)\n    }\n}\npub fn main() !io {\n    io.print(\"{mix(1, 2, 3, 4, 5, 6, 7, 8, 9.0, 10.0)}\")\n    io.print(\"{deep(1, 2, 3, 4, 5, 6, 7, 8, 5)}\")\n}\n";

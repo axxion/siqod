@@ -589,3 +589,16 @@ Task switches (`bench/tasks/ring.sq`, minimum and median of nine interleaved run
 | ring of 10 | 425 / 616 | 188 / 354 | 208 / 428 | 209 / 468 |
 
 A plain task program is about twice as fast as it was by default (the default was the pool, whose lock costs 150-250 ns per step) and as fast as with `SIQ_THREADS=1` before, to the scatter of the medians.
+
+### 5.6c6: tasks that can be cancelled
+
+A program that starts tasks has a test at the top of each step function of a frame, `g$step` and `g$lazy` (the compiler adds it, with `g$cancel` for each function that waits, to programs that contain `task.sys_set_cancel_flag`, which the spawn of any task refers to through `sys_release_frame`): it loads the thread's cancel flag (a word of the data area) and branches past the cancelling code when it is 0, which it always is when nobody cancels (a second test, of the thread's number, only follows a nonzero flag). Measured with the compilers before and after 5.6c6 in the same run, interleaved, fifteen runs, minimum / median ns per switch or hop (`bench/tasks/ring.sq`, the machine loaded as above):
+
+| case | 5.1c3, default | 5.1c3, `SIQ_THREADS=1` | 5.6c6, default | 5.6c6, `SIQ_THREADS=1` |
+|---|---|---|---|---|
+| pingpong | 178 / 203 | 175 / 195 | 178 / 207 | 178 / 192 |
+| ring of 1000 | 183 / 203 | 181 / 199 | 166 / 187 | 176 / 195 |
+| ring of 10 | 205 / 232 | 201 / 251 | 198 / 216 | 195 / 222 |
+
+No difference beyond the scatter. Programs that start no task have no scheduler and no change.
+
