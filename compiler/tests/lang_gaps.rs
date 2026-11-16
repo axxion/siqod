@@ -34,3 +34,21 @@ fn a_function_field_can_be_called_in_place() {
     let out = same("field-calls", include_str!("standalone/field_calls.sq"));
     assert_eq!(out, include_str!("standalone/field_calls.out").replace("\r\n", "\n"));
 }
+
+/// 5.6b3f: `print` performs the whole `!io` group, so a public function that declares only part of it (`!fs !env`) is
+/// told to declare `!io`, once, and not each missing member (`!net !proc !rand !time`).
+#[test]
+fn print_needs_io_once() {
+    let src = "use std.fs
+use std.env
+pub fn start() !fs !env {
+    print(\"x\")
+}
+pub fn ok_one() !io {
+    print(\"x\")
+}
+";
+    let found: Vec<_> = common::findings(src).into_iter().filter(|f| f.0 == "E0440").collect();
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].1.contains("`!io`"), "{found:?}");
+}

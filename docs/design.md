@@ -314,6 +314,7 @@ A function's signature states everything it can do. Effects double as capabiliti
 | `!ui` | windows, drawing and input (`std.ui`, `docs/ui-design.md`); not part of `!io` |
 | `!web` | the page of a program built with `--target wasm --web`: DOM, events, `fetch`, timers, storage, canvas (`std.web`, §11); not part of `!io` |
 
+- `print` is a call of the prelude with `!io` (all six); a function that declares only some of them (`!fs !env`) is told to declare `!io`, once, not the missing members one by one.
 - A function without effects is pure.
 - Public functions declare their effects; private ones may have them inferred.
 - Effect polymorphism: `fn map[T, U, e](xs: List[T], f: |T| -> U !e) -> List[U] !e`. One `map` serves pure, I/O and async callers.
