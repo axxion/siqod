@@ -139,6 +139,13 @@ fn limit() -> u64 {
 /// `cmd.output()`, but the program is killed, and the test fails, once it has run longer than the limit: a
 /// program that hangs fails its test instead of stopping the suite.
 pub fn output_within(cmd: &mut Command) -> std::io::Result<Output> {
+    output_within_input(cmd, None)
+}
+
+/// `output_within` with `input` as the program's standard input (written from a thread of its own, then closed: the
+/// program sees the end); without input, standard input is empty (`/dev/null`).
+pub fn output_within_input(cmd: &mut Command, input: Option<&[u8]>) -> std::io::Result<Output> {
+    use std::io::Write;
     use std::process::Stdio;
     // On Unix the program leads a process group of its own, so that the limit also ends what it started (a
     // grandchild that holds the pipes open would keep `wait_with_output` waiting after the program was killed).
@@ -147,7 +154,15 @@ pub fn output_within(cmd: &mut Command) -> std::io::Result<Output> {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    let child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let mut child = cmd.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    if let Some(bytes) = input {
+        // From a thread: a program that writes a lot before it reads would otherwise fill its pipes and wait.
+        let mut stdin = child.stdin.take().unwrap();
+        let bytes = bytes.to_vec();
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&bytes);
+        });
+    }
     let pid = child.id();
     let (done, wait) = std::sync::mpsc::channel::<()>();
     let secs = limit();
@@ -260,6 +275,19 @@ pub fn build_target_with(name: &str, src: &str, target: &str, flags: &[&str]) ->
         return None;
     }
     Some(Err(errors.into_iter().map(|e| e.strip_prefix("error: ").map(str::to_string).unwrap_or(e)).collect()))
+}
+
+/// `siq run NAME` on the interpreter with `input` on standard input: the status and both streams.
+pub fn interp_stdin(name: &str, src: &str, input: &[u8]) -> Out {
+    let dir = program(name, src);
+    let o = out_of(output_within_input(Command::new(siq()).current_dir(&dir).args(["run", name]), Some(input)).unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+    o
+}
+
+/// An executable run with `input` on standard input (see `run_exe`): the status and both streams.
+pub fn run_exe_stdin(path: &Path, args: &[&str], input: &[u8]) -> Out {
+    out_of(output_within_input(Command::new(path).args(args), Some(input)).unwrap())
 }
 
 /// Run an executable with arguments. Linux refuses to run a file another test's child still holds open for writing

@@ -277,6 +277,7 @@ Goals: memory safety, no garbage collector, no lifetime annotations, performance
 - A discarded `Res` is a compile error. Propagate it, match on it, or write `let _ = ...` to discard it on purpose.
 - Programmer error (broken contract, out-of-bounds, overflow): `panic`, tracked by the `!panic` effect. A panic ends the current task and can be contained at a task boundary.
 - No exceptions, no `try`/`catch`.
+- The end of a program (6.1g2): `main` may return `Res[T, E]` (`E: Show`): an `err(e)` makes the program write `error: {e}` to standard error and end with status 1; any other result is status 0. A `main` that returns an `Int` is not a status (programs end `main` with a value they mean nothing by: 36 programs of the test corpus do), and the status of a `Res` is 0 or 1; other statuses are `proc.exit`. This is the simplest form that keeps the checks of the end of `main` (the drops and `--check-leaks`) on every path: `main` always returns, and a wrapper the linker adds (`entry_main`, which calls the prelude's `main_exit`) does the ending. `proc.exit(code)` (`!proc`) is the immediate form from any depth: with no unwinding in the language, nothing that is alive is released and the leak check is skipped (as after a trap, but with the status given and no message); to end cleanly, return from `main`.
 
 ```siqod
 fn sqrt(x: Float) -> Float
@@ -440,7 +441,7 @@ The standard library is Siqod source shipped inside `siq`. `core` (methods of `L
 |---|---|---|
 | `core` | types, `Opt`, `Res`, traits, math, `Slice`, `Array` | nothing |
 | `alloc` | `Str`, `List`, `Map`, `Ref` | an allocator |
-| `std` | `fs`, `net`, `task`, `time`, `proc`, `env` | an operating system |
+| `std` | `fs`, `net`, `task`, `time`, `proc`, `env`, `io` | an operating system |
 | `web`, `gfx`, `ui` | platform libraries | the target |
 
 The design of `gfx` and `ui` (not yet implemented) is `docs/ui-design.md`.

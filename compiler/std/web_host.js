@@ -50,6 +50,11 @@ function siqCore() {
                 v.setUint32(written, total, true);
                 return 0;
             },
+            // A page has no standard input: reading it finds the end at once.
+            fd_read(fd, iovs, n, nread) {
+                view().setUint32(nread, 0, true);
+                return 0;
+            },
             proc_exit(code) {
                 throw new Exit(code);
             },

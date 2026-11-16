@@ -174,3 +174,31 @@ fn modules_run_like_the_interpreter() {
     assert!(failures.is_empty(), "{} of {ran} differ:\n{}", failures.len(), failures.join("\n"));
     assert!(ran >= 140, "{ran} modules ran");
 }
+
+/// Standard input in a module (WASI `fd_read`): the lines and the rest of the input, `io.write` without a newline, and
+/// the status 1 of a `main` that returns an `err` (`proc_exit`).
+#[test]
+fn standard_input_in_a_module() {
+    let Some(cmd) = runtime() else {
+        eprintln!("skipped: no WASI runtime (install wasmtime or set SIQOD_WASMTIME)");
+        return;
+    };
+    let src = include_str!("lib/io_stdin.sq").replace("\r\n", "\n");
+    let bytes = module("io_stdin.sq", &src).unwrap().unwrap();
+    let dir = std::env::temp_dir().join(format!("siqod-wasm-stdin-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("io_stdin.wasm");
+    std::fs::write(&file, &bytes).unwrap();
+    for (input, status, out) in [
+        (&b"Ada\r\n3\n1\n2\n4\nx\ny"[..], 1, "name? hello Ada\nsum 7\n2 more: [\"x\", \"y\"]\nend none 0\n"),
+        (&b"Bob\n1\n2"[..], 0, "name? hello Bob\nsum 2\n0 more: []\nend none 0\n"),
+        (&b""[..], 0, "name? hello nobody\nsum 0\n0 more: []\nend none 0\n"),
+    ] {
+        let o = common::output_within_input(Command::new(&cmd[0]).args(&cmd[1..]).arg(&file), Some(input)).unwrap();
+        assert_eq!((o.status.code(), String::from_utf8_lossy(&o.stdout).replace("\r\n", "\n").as_str()), (Some(status), out), "{}", String::from_utf8_lossy(&o.stderr));
+        if status == 1 {
+            assert!(String::from_utf8_lossy(&o.stderr).contains("error: total 7 is too big"));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

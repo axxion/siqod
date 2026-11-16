@@ -179,14 +179,12 @@ xs.map(|x|x.describe())
 
 - Generics use square brackets. Bounds: `[T: Ord]`, `[T: Eq + Show]`.
 - Associated functions are called on the type: `Dog.new("rex")`, `Map.new()`.
-- Methods with `mut self` need a `var` receiver.
-- Operators come from the traits `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `Eq`, `Ord`.
 
 ## Compile-time values
 
 `comptime e` computes `e` while compiling and puts the value (a number, boolean, character or text) into the program: `const FIB_20=comptime fib(20)`. It must be pure and cannot use the locals around it.
 
-Reflection: `comptime for f in type_info[T].fields { s+="{f.name}={f.get(x)}" }` is unrolled per field (`f.index`, `f.ty.name`); `.variants` gives `v.name`, `v.get(x) -> Opt[fields]`, `v.make(fields)`. A body of the field's type builds a `T`.
+Reflection: `comptime for f in type_info[T].fields { s+="{f.name}={f.get(x)}" }` is unrolled per field; `.variants` gives `v.name`, `v.get(x)`, `v.make(fields)`.
 
 ## Errors
 
@@ -297,7 +295,8 @@ Use these, not loops: `xs.sum()`, `xs.prod()`, `xs.max_by(_.len())`, `xs.sort_by
 
 | Module | Members |
 |---|---|
-| `std.io` | `print(text)`, `eprint(text)`, `!io` |
+| `std.io` | `print(text)`, `eprint(text)`, `write(text)` (no newline), `read_line() -> Opt[Str]`, `read_all()`, `lines()`; `!io` |
+| `std.proc` | `proc.exit(code)`; `main` may return `Res` (an `err` is printed, status 1) |
 | `std.env` | `args() -> List[Str]`, `get(name) -> Opt[Str]` |
 | `std.fs` | `read_text`, `write_text`, `append_text`, `read_bytes`, `write_bytes`, `remove`, `create_dir`, `list_dir` (all `Res[_, fs.Err]`), `exists(path) -> Bool`; `fs.Err` is `NotFound(path)`, `Denied(path)`, `Exists(path)`, `Other(path, message)` |
 | `std.time` | `now() -> time.Instant`, `elapsed(start) -> time.Duration`, `unix_millis()`, `sleep(d)` (all `!time`); `time.Duration.from_secs(n)` / `from_millis`, `d.secs()` / `millis()`, `plus`, `minus`; `later.since(earlier)` |

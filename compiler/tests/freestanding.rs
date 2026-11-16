@@ -98,6 +98,10 @@ fn freestanding_limits_and_failures() {
     assert!(out.starts_with("spawned\nerror: index out of bounds\n  in main.closure1.closure2 at t.sq:5\n"), "{out}");
     let (status, out) = boot(&build(include_str!("cli/run/task_deadlock.sq"), false));
     assert_eq!((status, out.as_str()), (101, "waiting\nerror: deadlock: every task is waiting\n  in task.Channel.recv[Int]\n  in main at t.sq:4\n"));
+    // `io.write` has no newline and `proc.exit` ends the entry with its status; standard input is refused.
+    assert_eq!(boot(&build("use std.proc\nio.write(\"a\")\nio.write(\"b\")\nproc.exit(5)\nprint(\"not reached\")\n", true)), (5, "ab".to_string()));
     let errs = common::build_target("t.sq", "use std.fs\nprint(fs.exists(\"x\"))\n", "freestanding", false).unwrap().unwrap_err();
     assert!(errs[0].contains("no operating system"), "{errs:?}");
+    let errs = common::build_target("t.sq", "print(io.read_line())\n", "freestanding", false).unwrap().unwrap_err();
+    assert!(errs[0].contains("no standard input"), "{errs:?}");
 }

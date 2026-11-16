@@ -32,6 +32,44 @@ fn eprint_and_log_write_to_standard_error() {
     assert!(err.starts_with("err 2\n") && err.ends_with(" WARN careful\n") && err.lines().count() == 2, "{err}");
 }
 
+/// Run `src` on the interpreter and as a native executable (with leak checking), both with `input` on standard input:
+/// they must agree on the status and on both streams; returns them.
+fn both_with_input(name: &str, src: &str, input: &[u8]) -> (i32, String, String) {
+    let i = common::interp_stdin(&format!("{name}.sq"), src, input);
+    let path = exe(name, src);
+    let n = common::run_exe_stdin(&path, &[], input);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    assert_eq!((i.status, &i.stdout, &i.stderr), (n.status, &n.stdout, &n.stderr), "the interpreter and the native program differ");
+    (n.status, n.stdout, n.stderr)
+}
+
+/// Standard input (`io.read_line`, `lines`, `read_all`), `io.write` without a newline and `main` returning a `Res`
+/// (an `err` is written to standard error and the status is 1): the same on the interpreter and natively, with the
+/// CR LF of a Windows line, a last line without a newline, and no input at all.
+#[test]
+fn standard_input_and_the_status_of_main() {
+    let src = include_str!("lib/io_stdin.sq");
+    let (code, out, err) = both_with_input("stdin-big", src, b"Ada\r\n3\n1\n2\n4\nx\ny");
+    assert_eq!((code, out.as_str(), err.trim()), (1, "name? hello Ada\nsum 7\n2 more: [\"x\", \"y\"]\nend none 0\n", "error: total 7 is too big"));
+    let (code, out, err) = both_with_input("stdin-small", src, b"Bob\n1\n2");
+    assert_eq!((code, out.as_str(), err.as_str()), (0, "name? hello Bob\nsum 2\n0 more: []\nend none 0\n", ""));
+    let (code, out, _) = both_with_input("stdin-none", src, b"");
+    assert_eq!((code, out.as_str()), (0, "name? hello nobody\nsum 0\n0 more: []\nend none 0\n"));
+    // Many lines and a long one, arriving in several reads.
+    let sum = "use std.io\npub fn main() !io {\n    var total = 0\n    var lines = 0\n    var longest = 0\n    loop {\n        match io.read_line() {\n            some(l) => {\n                total += l.int_or(0)\n                lines += 1\n                longest = max(longest, l.len())\n            }\n            none => break\n        }\n    }\n    io.print(\"{lines} {total} {longest}\")\n}\n";
+    let mut input = String::new();
+    for i in 0..20000 {
+        input.push_str(&format!("{i}\n"));
+    }
+    input.push_str(&"9".repeat(150000));
+    input.push('\n');
+    let (code, out, _) = both_with_input("stdin-many", sum, input.as_bytes());
+    assert_eq!((code, out.as_str()), (0, "20001 199990000 150000\n"));
+    // `proc.exit` from any depth.
+    let (code, out, err) = both_with_input("exit-deep", include_str!("standalone/proc_exit.sq"), b"");
+    assert_eq!((code, out.as_str(), err.as_str()), (7, "start\nbye 4\n", ""));
+}
+
 #[test]
 fn computation_checked_by_assert() {
     let src = "use std.io\nfn fib(n: Int) -> Int {\n    if n < 2 { n } else { fib(n - 1) + fib(n - 2) }\n}\nfn depth(n: Int) -> Int {\n    if n == 0 { 0 } else { 1 + depth(n - 1) }\n}\npub fn main() !io !panic {\n    assert fib(25) == 75025, \"fib\"\n    assert depth(100000) == 100000, \"depth\"\n    io.print(\"ok\")\n}\n";

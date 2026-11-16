@@ -22,6 +22,7 @@
 ;; the object]`; a free large block keeps the next one at +16.
 
 (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+(import "wasi_snapshot_preview1" "fd_read" (func $fd_read (param i32 i32 i32 i32) (result i32)))
 (import "wasi_snapshot_preview1" "proc_exit" (func $proc_exit (param i32)))
 (import "wasi_snapshot_preview1" "args_sizes_get" (func $args_sizes_get (param i32 i32) (result i32)))
 (import "wasi_snapshot_preview1" "args_get" (func $args_get (param i32 i32) (result i32)))
@@ -67,6 +68,32 @@
 (func $eprint (param $s i64)
   i32.const 2 local.get $s call $write_str
   i32.const 2 str "\n" call $write_str
+)
+
+;; `io.write`: the text on standard output, no newline.
+(func $write (param $s i64)
+  i32.const 1 local.get $s call $write_str
+)
+
+;; `proc.exit`: the program ends with the status.
+(func $exit (param $code i64)
+  local.get $code i32.wrap_i64 call $proc_exit
+)
+
+;; `io.sys_read_bytes`: `(count, bytes)` of up to `max` bytes of standard input (0 at the end, and when reading fails).
+(func $stdin (param $max i64) (result i64)
+  (local $s i64) (local $n i32)
+  local.get $max i64.const 16 i64.add call $alloc_obj local.set $s
+  i32.const 160 local.get $s i32.wrap_i64 i32.const 16 i32.add i32.store
+  i32.const 164 local.get $max i32.wrap_i64 i32.store
+  i32.const 168 i32.const 0 i32.store
+  i32.const 0 i32.const 160 i32.const 1 i32.const 168 call $fd_read
+  if
+    i32.const 168 i32.const 0 i32.store
+  end
+  i32.const 168 i32.load local.set $n
+  local.get $s i32.wrap_i64 local.get $n i64.extend_i32_u i64.store offset=8
+  local.get $n i64.extend_i32_u local.get $s call $pair
 )
 
 ;; `error: message` on standard error, then the exit status `code`.

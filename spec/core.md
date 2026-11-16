@@ -68,6 +68,7 @@ List: len is_empty push pop get contains insert remove reverse sort sorted rever
 Str:  len chars split(sep) (""=whitespace) trim trim_start trim_end upper lower rev swapcase int int_or(d) parse_int parse_float starts_with ends_with strip_prefix strip_suffix(->Opt) replace repeat find contains pad_left(w) pad_right(w) zfill(w)
 Char: is_digit is_alpha is_upper is_lower upper lower digit code to_str Char.from_code(n)
 Int:  abs min max pow gcd digits radix(b<=36) bin hex   Float: fixed(n) floor ceil round abs powf(y)=x**y   Map: get insert remove contains keys values entries m[k] m[k]+=1   OrdMap: Map in insertion order   Set: insert contains remove to_list
+IO:   print(x) io.write(s) io.read_line()->Opt[Str] io.read_all() io.lines() proc.exit(n); `main` may return Res (an err is printed, status 1)
 Opt/Res: unwrap unwrap_or is_some is_none ok_or ok map and_then or_else unwrap_or_else map_err filter(Opt)   List[Str]: ints concat   ranges `a..b` are lists: (1..=n).filter(..).sum()
 ```
 
