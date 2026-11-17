@@ -1,6 +1,6 @@
 # Siqod core
 
-Statically typed, expression-based. `siq run f.sq -- args`, `siq check f.sq` (errors carry exact fixes: `siq check --json`, `siq fix`). Reference in layers: `siq topic list`.
+Statically typed, expression-based. `siq run f.sq -- args`, `siq check f.sq` (errors carry exact fixes: `--json`, `siq fix`). Reference in layers: `siq topic list`.
 
 ```siqod
 /// Top-level statements are `main`.
@@ -19,14 +19,14 @@ print("total: {total}")
 ```
 
 - No semicolons; braces make blocks. Compact layout (`siq fmt`): no indentation, no blank lines.
-- `let` binds once, `var` can be reassigned; no shadowing of locals. Types `PascalCase`, values and functions `snake_case`.
+- `let` binds once, `var` can be reassigned; no shadowing of locals. Types `PascalCase`, the rest `snake_case`.
 - `args()`, `arg(i)` (`""` if absent), `print(x)`, `min(a,b)`, `max(a,b)`, `abs(n)`, `gcd(a,b)`, `pow(n,e)` are always in scope. Modules need no `use`: `json.parse(s)`, `fs.read_text(p)` (`fs env time math json task net http regex csv date cli log url base64 hash compress crypto tls png template`; `siq api std.NAME` lists one).
-- Types: `Int` (64-bit), `Float`, `Bool`, `Char`, `Str`, `List[T]`, `Map[K,V]`, `Set[T]` (ordered), `Opt[T]` (`some(x)`, `none`), `Res[T,E]` (`ok(x)`, `err(e)`), tuples `(A,B)`.
+- Types: `Int` (64-bit), `Float`, `Bool`, `Char`, `Str`, `List[T]`, `Map[K,V]`, `Set[T]` (ordered), `Opt[T]` (`some(x)`, `none`), `Res[T,E]` (`ok(x)`, `err(e)`), tuples `(A,B)`, unit `()` or `Unit`.
 - No implicit conversions: `n.to[Float]()`; write `2.0`, not `2`. `"n={n}"` interpolates; `\{` is a literal brace. `**` is the power; `a+b` joins two `Str` or two lists.
 - Overflow, division by zero and bad indexes panic. `var xs=[]`, `Map.new()` take their types from use.
-- Everything is an expression; a block's last expression is its value. `for x in xs`, `for i in 0..n` (`0..=n` includes `n`), `while`, `loop`, `break`, `continue`, `return`. Comparisons do not chain.
-- Tuples: `(a,b)=(b,a+b)`, `for (i,x) in xs.enumerate()`. Slices `s[a..b]`, `xs[a..b]`.
-- Closures `|x| x+1`; `_` in a call argument makes one: `xs.map(_*2)`, `xs.filter(_>3)`, `xs.fold(0,_+_)`.
+- Everything is an expression; a block's last expression is its value. `for x in xs`, `for i in 0..n` (`0..=n` includes `n`), `while`, `loop`, `break`, `continue`, `return`.
+- Tuples: `(a,b)=(b,a+b)`, `for (i,x) in xs.enumerate()`; `|k,v|` or `|(k,v)|` takes a pair apart. Slices `s[a..b]`, `xs[a..b]`.
+- Closures `|x| x+1`; `_` in a call argument makes one: `xs.map(_*2)`, `xs.fold(0,_+_)`.
 - `mut p:T` parameters change the caller's `var`; the call says `f(mut x)`. A closure given as an argument may change an outer `var` (`xs.for_each(|x| n+=x)`); a kept one (stored, returned, spawned) copies it: E0483.
 
 ```siqod

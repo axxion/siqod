@@ -16,6 +16,9 @@
 //!   outside it (`for_each`, `sort_by`, `any`, `fold`, `task.scope`, a function of the program, nested closures, `return` inside,
 //!   `|x| total += x`); a function or closure that gives nothing ends in a value, which is dropped; `pub fn` with `unwrap` and an
 //!   index; `Int.zfill`
+//! - `guesses_6_1l` (6.1l): `Unit` for `()`, a method written without `()` (`c.code`, `s.len`), `test` as a name, a `let` the function
+//!   changes, `|k, v|` for a tuple parameter, a `main` that returns `Res[(), fs.Err]`; `tests` below: handlers that change outer variables,
+//!   the `Show` of every library error, what stays an error
 //! - `model_guesses`: `p: mut T` for `mut p: T`, `Char.from_code(n)` as a `Char`, `s[a..]` on text, fields public without a marker
 
 mod common;
@@ -36,6 +39,7 @@ fn cases() -> Vec<(&'static str, &'static str, &'static str)> {
         ("to_str", include_str!("first_try/to_str.sq"), include_str!("first_try/to_str.out")),
         ("closure_outer_vars", include_str!("first_try/closure_outer_vars.sq"), include_str!("first_try/closure_outer_vars.out")),
         ("discarded_values", include_str!("first_try/discarded_values.sq"), include_str!("first_try/discarded_values.out")),
+        ("guesses_6_1l", include_str!("first_try/guesses_6_1l.sq"), include_str!("first_try/guesses_6_1l.out")),
     ]
 }
 
@@ -43,7 +47,7 @@ fn cases() -> Vec<(&'static str, &'static str, &'static str)> {
 #[test]
 fn the_guesses_check_with_zero_diagnostics() {
     for (name, src, _) in cases() {
-        if ["auto_use", "partial_effects", "bare_variant", "to_str", "closure_outer_vars", "discarded_values"].contains(&name) {
+        if ["auto_use", "partial_effects", "bare_variant", "to_str", "closure_outer_vars", "discarded_values", "guesses_6_1l"].contains(&name) {
             let found = common::findings(&src.replace("
 ", "
 "));
@@ -158,4 +162,162 @@ fn what_stays_an_error_after_6_1k() {
     assert_eq!(res, vec!["E0437".to_string(), "E0437".to_string()], "{res:?}");
     let panics = common::codes("pub fn first(xs: List[Int]) -> Int {\n    xs.max().unwrap()\n}\n\nfn main() {\n    print(first([1]))\n}\n");
     assert!(panics.is_empty(), "{panics:?}");
+}
+
+/// 6.1l: the handler of an HTTP server changes the variables of `main` (the b01 and b05 programs of the large run), a
+/// `let` that its function changes is a `var`, and `main` may return any library error: zero diagnostics.
+#[test]
+fn server_handlers_and_main_results_check_with_zero_diagnostics() {
+    let server = "use std.http
+
+fn main() {
+    var store: Map[Str, Str] = Map.new()
+    var hits = 0
+    match http.listen(\"127.0.0.1\", 0) {
+        ok(server) => {
+            let _ = server.serve(|req| {
+                if req.method == \"PUT\" {
+                    store.insert(req.path, req.text())
+                    http.reply(201, \"ok\")
+                } else {
+                    hits += 1
+                    http.reply(200, \"{store.len()} {hits}\")
+                }
+            })
+        }
+        err(_) => print(\"cannot listen\")
+    }
+}
+";
+    let found = common::findings(server);
+    assert!(found.is_empty(), "{found:?}");
+    for err in ["fs.Err", "net.Err", "http.Err", "json.Err", "tls.Err", "png.Err", "compress.Err", "template.Err"] {
+        let src = format!("fn main() -> Res[(), {err}] {{
+    ok(())
+}}
+");
+        let found = common::findings(&src);
+        assert!(found.is_empty(), "{err}: {found:?}");
+        let out = common::interp(&src).unwrap_or_else(|e| panic!("{err}: {e}"));
+        assert_eq!(out, "", "{err}");
+    }
+    // The error of `main` is shown on standard error with the status 1.
+    let dir = common::program("t.sq", "fn main() -> Res[(), fs.Err] {
+    let t = fs.read_text(\"no/such/file\")?
+    print(t)
+    ok(())
+}
+");
+    let o = common::siq_in(&dir, &["run", "t.sq"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(o.status, 1, "{}{}", o.stdout, o.stderr);
+    assert!(o.stderr.contains("NotFound") && o.stderr.contains("no/such/file"), "{}", o.stderr);
+}
+
+/// 6.1l: what stays an error. A handler that waits while it changes a variable (E0485), a closure the server keeps
+/// itself, a parameter or a captured `let` that is changed, a three-parameter closure for a pair, a method that needs
+/// arguments written without them, and a type of the program named `Unit`.
+#[test]
+fn what_stays_an_error_after_6_1l() {
+    let waits = common::codes("use std.http
+
+fn main() {
+    var n = 0
+    match http.listen(\"127.0.0.1\", 0) {
+        ok(server) => {
+            let _ = server.serve(|_req| {
+                n += 1
+                match http.get(\"http://127.0.0.1:1/\") {
+                    ok(r) => http.reply(200, r.text())
+                    err(_) => http.reply(500, \"x\")
+                }
+            })
+        }
+        err(_) => print(\"cannot listen\")
+    }
+    print(n)
+}
+");
+    assert_eq!(waits, vec!["E0485".to_string()], "{waits:?}");
+    let param = common::codes("fn add(xs: List[Int]) -> List[Int] {
+    xs.push(1)
+    xs
+}
+
+fn main() {
+    print(add([]))
+}
+");
+    assert_eq!(param, vec!["E0426".to_string()], "{param:?}");
+    let assigned = common::codes("fn f(n: Int) -> Int {
+    n = n + 1
+    n
+}
+
+fn main() {
+    print(f(1))
+}
+");
+    assert_eq!(assigned, vec!["E0408".to_string()], "{assigned:?}");
+    let captured = common::codes("fn main() {
+    let n = 0
+    [1, 2].for_each(|x| n += x)
+    print(n)
+}
+");
+    assert_eq!(captured, vec!["E0408".to_string()], "{captured:?}");
+    let arity = common::codes("fn main() {
+    let m: Map[Str, Int] = Map.new()
+    print(m.entries().map(|a, b, c| a))
+}
+");
+    assert!(arity.contains(&"E0400".to_string()), "{arity:?}");
+    let needs_args = common::codes("fn main() {
+    let n = \"a b\".split
+    print(n)
+}
+");
+    assert!(!needs_args.is_empty(), "{needs_args:?}");
+    let own_type = common::interp("struct Unit {
+    hp: Int
+}
+
+fn main() {
+    let u = Unit { hp: 3 }
+    print(u.hp)
+}
+").unwrap();
+    assert_eq!(own_type, "3
+");
+    let unit_args = common::codes("fn f() -> Unit[Int] {
+}
+
+fn main() {
+    f()
+}
+");
+    assert!(!unit_args.is_empty(), "{unit_args:?}");
+}
+
+/// 6.1l: `test` and `prop` are keywords only where a test starts.
+#[test]
+fn test_is_a_name_outside_the_start_of_a_test() {
+    let out = common::interp("fn test(x: Int) -> Int {
+    x + 1
+}
+
+fn main() {
+    let prop = test(1)
+    var test2 = prop
+    test2 += 1
+    print(test2)
+}
+").unwrap();
+    assert_eq!(out, "3
+");
+    let t = common::tests("test \"adds\" {
+    assert 1 + 1 == 2
+}
+");
+    assert_eq!(t.len(), 1);
 }

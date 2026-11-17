@@ -2,7 +2,7 @@
 
 Everything needed to write correct Siqod; each `siqod` block compiles. A compiler error's fix is usually exact.
 
-Layers: `siq topic` prints the core (about 1,300 tokens), `siq topic NAME` a sheet with the detail (`siq topic list`), `siq topic full` this document.
+Layers: `siq topic` prints the core, `siq topic NAME` a sheet (`siq topic list`), `siq topic full` this document.
 
 ## Program
 
@@ -20,13 +20,13 @@ Top-level statements are the body of `main` (then no `fn main`); items may come 
 - A file is a module. `main` is the entry point; it needs no `pub` and no effect list. `siq run file.sq -- args`, `siq build file.sq` (`--target wasm`, ...: `siq topic targets`).
 - Always in scope: `print(value)` (any `Show` value), `args()`, `arg(i)` (`""` when absent), `min(a,b)`, `max(a,b)`, `abs(n)`, `gcd(a,b)`, `pow(n,e)`; library modules need no `use` (`fs.read_text(p)`). A local may take these names.
 - `use std.<module>` imports a library module; members are reached as `module.name`. In a package, `use pkg.net.http` imports `src/net/http.sq`; only its `pub` items are visible.
-- No semicolons: a newline ends a statement. Braces delimit blocks. Write code in the compact layout shown in every block (`siq fmt` makes it): no indentation, no blank lines, a space only where two tokens would merge (`a+b==c`, `f(x,y)`, `if x{`, `}else{`, but `let x`).
+- No semicolons: a newline ends a statement. Braces delimit blocks. Write code in the compact layout shown in every block (`siq fmt` makes it): no indentation, no blank lines, a space only where two tokens would merge (`a+b==c`, `if x{`, `}else{`).
 - A line continues when it ends with an operator, `,`, `=`, `->` or `=>`, or the next starts with `.`.
 
 ## Names
 
 Enforced: types, traits and variants are `PascalCase`; functions, values, fields and modules `snake_case`; constants `SCREAMING_CASE`.
-No shadowing (`let x` twice is an error; a local may reuse a function's name). Unused bindings warn; prefix with `_`.
+No shadowing (`let x` twice is an error; a local may reuse a function's name). Unused bindings warn; prefix with `_`. `test` and `prop` are keywords only before a string at the start of an item.
 
 ## Values and types
 
@@ -43,14 +43,14 @@ No shadowing (`let x` twice is an error; a local may reuse a function's name). U
 | `Map[K, V]`, `Set[T]` | ordered by key; `K` and `T` need `Ord` |
 | `Opt[T]` | `some(x)` or `none` |
 | `Res[T, E]` | `ok(x)` or `err(e)` |
-| `(A, B)` | tuples; `()` is unit |
+| `(A, B)` | tuples; `()` is unit (also `Unit`) |
 | `Shared[T]`, `Atomic[T]` | one value across tasks: `Shared.new(x)`: `get()`, `set(x)`, `update(\|v\| new)`, `modify(\|v\| (new, r))`, `read(\|v\| ..)` (no waiting inside); `Atomic.new(0)`: `load`, `store`, `add`, `swap` |
 
 - No implicit conversions. Convert numbers with `x.to[Float]()`: floats truncate; a value that does not fit panics.
 - Integer literals never become floats (`2.0`, not `2`). Overflow, division by zero and out-of-bounds indexing panic; `a.wrap_add(b)`, `wrap_sub`, `wrap_mul` wrap instead.
 - `a + b` joins two `Str` or two lists, `s * n` and `n * xs` repeat, `a ** n` is the power (`Int ** Int`, `Float ** Int` or `Float`; `-2 ** 2` is `-4`; an `Int` exponent below 0 panics).
 - Strings interpolate: `"total: {a + b}"`; `\{` is a literal brace (`"a\{2,5}"`). Strings inside braces need no escaping: `"{xs.join(", ")}"`.
-- `let` binds once; `var` can be reassigned (`=`, `+=`, `-=`, `*=`, `/=`, `%=`).
+- `let` binds once; `var` can be reassigned (`=`, `+=`, `-=`, `*=`, `/=`, `%=`). A `let` that its own function changes is made a `var`; a parameter needs `mut`.
 - Tuple assignment changes several places at once, the right side first: `(a, b) = (b, a + b)`, `(xs[i], xs[j]) = (xs[j], xs[i])`.
 - `var xs = []`, `Map.new()`, `Set.new()` take their types from later use.
 
@@ -111,8 +111,9 @@ twice(inc,c)+add(1,2)
 - Parameters are read-only by default. `mut p: T` lets the function change the caller's variable; the call says `f(mut x)` and `x` must be a `var`. `own p: T` takes ownership: `f(own x)`.
 - Closures: `|x| x + 1`, `|a, b| { ... }`, `|| 0`. Their type is written `|Int| -> Int`.
 - `_` inside a call argument makes the argument a closure: `xs.map(_ * 2)`, `xs.filter(_ > 3)`, `xs.sort_by(_.len())`, `xs.fold(0, _ + _)` (each `_` is the next parameter). Elsewhere `_` is an error (E0113); in patterns it ignores a value.
-- A closure parameter may destructure a tuple: `pairs.map(|(i, x)| i * x)`.
-- A closure given directly as an argument may change an outer `var` while the call runs (`xs.for_each(|x| total += x)`, `task.scope`), unless the var is the receiver or another argument (E0484). A kept closure (stored, returned, `s.spawn`, in a `let`) copies it: E0483 (`Shared`).
+- A closure may take a tuple apart: `pairs.map(|(i, x)| i * x)`, or `|i, x|` where one pair is given (`m.entries().map(|k, v| ..)`).
+- A method with no parameters and no effects that only reads its receiver may be written without `()` (`s.len`, `c.code`), unless a function is expected.
+- A closure given directly as an argument may change an outer `var` while the call runs (`xs.for_each(|x| total += x)`, `task.scope`), unless the var is the receiver or another argument (E0484). A kept closure (stored, returned, `s.spawn`, in a `let`) copies it: E0483 (`Shared`). A `serve` handler may too, unless it waits (E0485).
 
 ## Structs, enums, matching
 
@@ -217,9 +218,7 @@ A function lists its effects after its return type: `fn f() -> Int !io !panic`.
 |---|---|
 | `!stdio` | `print`, `io.read_line` |
 | `!io` | `!stdio` and `!fs !net !env !proc !time !rand` |
-| `!fs` | `std.fs` |
-| `!env` | `std.env` |
-| `!time` | `std.time` |
+| `!fs` `!env` `!time` | `std.fs`, `std.env`, `std.time` |
 | `!async` | waiting for tasks (`std.task`) |
 | `!panic` | `unwrap`, `expect`, `panic(...)`, `assert` (inferred, never written) |
 | `!unsafe` | `unsafe { }` blocks, raw pointers |
@@ -300,14 +299,14 @@ Use these, not loops: `xs.sum()`, `xs.prod()`, `xs.max_by(_.len())`, `xs.sort_by
 | `std.proc` | `exit(code)`; a `main` returning a `Res` ends with status 1 on `err` |
 | `std.env` | `args() -> List[Str]`, `get(name) -> Opt[Str]` |
 | `std.fs` | `read_text`, `write_text`, `append_text`, `read_bytes`, `write_bytes`, `remove`, `create_dir`, `list_dir` (all `Res[_, fs.Err]`), `exists(path) -> Bool`; `fs.Err` is `NotFound(path)`, `Denied(path)`, `Exists(path)`, `Other(path, message)` |
-| `std.time` | `now() -> time.Instant`, `elapsed(start) -> time.Duration`, `unix_millis()`, `sleep(d)` (all `!time`); `time.Duration.from_secs(n)` / `from_millis`, `d.secs()` / `millis()`, `plus`, `minus` |
-| `std.json` | `parse(text) -> Res[json.Value, json.Err]`, `print(v) -> Str`; `encode(x) -> Str`, `decode[T](text) -> Res[T, json.Err]` for types with `@derive(Json)`, numbers, `Bool`, `Str`, lists, `Opt`; `json.Value` is `Null`, `Boolean(b)`, `Number(x)`, `Text(s)`, `Items(xs)`, `Fields(members)` with `get(key)`, `at(i)`, `as_int()`, `as_float()`, `as_text()`, `as_bool()` |
+| `std.time` | `now() -> time.Instant`, `elapsed(start) -> time.Duration`, `unix_millis()`, `sleep(d)` (all `!time`); `time.Duration.from_secs(n)` / `from_millis`, `d.secs()` / `millis()`, |
+| `std.json` | `parse(text) -> Res[json.Value, json.Err]`, `print(v) -> Str`; `encode(x) -> Str`, `decode[T](text) -> Res[T, json.Err]` for types with `@derive(Json)`, numbers, `Bool`, `Str`, lists, `Opt`; `json.Value` is `Null`, `Boolean(b)`, `Number(x)`, `Text(s)`, `Items(xs)`, `Fields(members)` with `get(key)`, `at(i)`, `as_int()`, `as_text()`, ... |
 | `std.task` | `task.scope(\|s\| ...)` waits for its tasks; `s.spawn(\|\| ...)`, `h.join()`; `task.channel()`, `task.channel_bounded(n)`; `par_map`. Waiting needs `!async`: `siq topic tasks` |
 | `std.math` | `PI`, `E`, `clamp`, `abs_float`, `sqrt` |
 | `std.net` | `connect(host, port)`, `listen(host, port)`; `c.read()`, `c.read_line()`, `write(s)`, `write_line(s)`, `close()`; `l.accept()`: `siq topic net` |
 | `std.http` | `get(url)`, `post(url, text)` -> `Res[http.Response, _]` (`status`, `text()`); `http.listen(host, port)?.serve(\|req\| http.reply(200, text))`: `siq topic net` |
 
-Also `std.url`, `base64`, `hash`, `csv`, `regex` (`compile`, `find`, `replace`), `date` (`parse`, `iso()`), `cli` (`parse(spec, args())`), `log`, `compress` (`gzip`, `zlib`, `deflate` and inverses), `png`, `template` (`render(text, data)`: `[[x.y]]`, `[[for x in xs]]`, `[[if x]]`, `[[end]]`), `crypto` (`sha256`, `hmac`, `aead`), `tls` (`connect(host, port)`, `accept(c, identity)`); `siq api std.x` lists it.
+Also `std.url`, `base64`, `hash`, `csv`, `regex` (`compile`, `find`, `replace`), `date` (`parse`, `iso()`), `cli` (`parse(spec, args())`), `log`, `compress`, `png`, `template` (`render(text, data)`), `crypto`, `tls`; `siq api std.x` lists it.
 
 ## Low level
 
@@ -333,8 +332,8 @@ cbrt(x)+sum.to[Float]()
 ```
 
 - `extern "c" { }` declares C functions (a trailing `...`: variadic); `@link("name")` picks the library (default: libc). Calls need `unsafe { }` and `!ffi !unsafe`.
-- `Ptr[T]`: `Ptr.null()`, `Ptr.alloc(n)`, `p.read()`, `p.write(v)`, `p.offset(n)`, `p.free()`, `p.is_null()`, `p.addr()`; `"text".to_c()` and `Str.from_c(p)` convert strings. `T` is a number, `Bool`, `Char`, `Ptr` or a `@layout(c)` struct.
-- `@layout(c)` structs (fields: numbers, `Bool`, `Char`, `Ptr`, other `@layout(c)` structs) also cross by value, as arguments and results of C functions, `@fnptr` calls and `@export(c)` functions.
+- `Ptr[T]`: `Ptr.null()`, `Ptr.alloc(n)`, `p.read()`, `p.write(v)`, `p.offset(n)`, `p.free()`; `"text".to_c()` and `Str.from_c(p)` convert strings.
+- `@layout(c)` structs also cross by value, as arguments and results of C functions, `@fnptr` calls and `@export(c)` functions.
 - `asm("...")` inside `unsafe` (x86-64) and the SIMD types `U8x16 I32x4 I64x2 F32x4 F64x2`: `siq topic simd`. C interop in depth: `siq topic ffi`.
 
 ## Common mistakes

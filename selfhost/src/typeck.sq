@@ -82,6 +82,8 @@ pub method_modes:Map[Int,List[ast.ParamMode]]
 // `self` mode of each resolved method, keyed by the callee (`recv.method`) span.
 pub self_modes:Map[Int,ast.ParamMode]
 pub method_targets:Map[Int,MTarget]
+// Method names written without `()` that are called (`c.code`; 6.1l), by the span of the expression.
+pub prop_calls:Map[Int,Int]
 // How each `?` converts the error: (0 identity | 1 wrap in variant (adt, index) | 2 through `From`, adt, variant).
 pub try_convs:Map[Int,(Int,Int,Int)]
 // Type of every local binding (indexed by resolver local id), after `finish`.
@@ -120,6 +122,9 @@ pub call_bytes:Bool
 pub cap_changes:List[CapChange]
 pub closure_calls:List[ast.Expr]
 pub byref:Map[Int,List[Int]]
+// The closures (offsets of their bodies) that change an outer variable and are given to a parameter the callee hands to the
+// tasks of a `task.scope` (`http.Server.serve`): they must not wait (E0485, `effects.sq`).
+pub scoped_changes:List[Int]
 }
 pub struct CapChange{
 pub chain:List[Int]
@@ -284,7 +289,7 @@ var locals:List[Opt[types.Ty]]=[]
 for _l in r.locals{
 locals.push(none)
 }
-Ck{cx:cx,uses:r.uses,rlocals:r.locals,vars:[],kinds:[],locals:locals,expr_types:Map.new(),recorded:[],fcx:[],method_modes:Map.new(),self_modes:Map.new(),method_targets:Map.new(),try_convs:Map.new(),local_types:[],method_generics:[],pending:[],callee:none,closures:[],fn_decls:fn_decls,struct_decls:struct_decls,const_decls:const_decls,bail:false,private_seen:[],char_lits:Map.new(),opaque:[],checked:[],origin:none,bare:r.bare,bare_ok:Map.new(),call_want:none,call_bytes:false,cap_changes:[],closure_calls:[],byref:Map.new()}
+Ck{cx:cx,uses:r.uses,rlocals:r.locals,vars:[],kinds:[],locals:locals,expr_types:Map.new(),recorded:[],fcx:[],method_modes:Map.new(),self_modes:Map.new(),method_targets:Map.new(),prop_calls:Map.new(),try_convs:Map.new(),local_types:[],method_generics:[],pending:[],callee:none,closures:[],fn_decls:fn_decls,struct_decls:struct_decls,const_decls:const_decls,bail:false,private_seen:[],char_lits:Map.new(),opaque:[],checked:[],origin:none,bare:r.bare,bare_ok:Map.new(),call_want:none,call_bytes:false,cap_changes:[],closure_calls:[],byref:Map.new(),scoped_changes:[]}
 }
 // Whether a value of the type holds a mutable shared cell (`Shared`, `Atomic`, `Ref`, `Arena`, `Pool`) in it.
 fn holds_cell(cx:tyctx.Cx,t:types.Ty,depth:Int)->Bool{
@@ -1068,7 +1073,7 @@ match root.kind{
 Ident(n)=>{
 match self.uses.get(root.span.lo){
 some(Local(l))=>{
-if not self.rlocals[l].mutable{
+if not self.rlocals[l].mutable and not self.promote_let(l){
 var d=diag.error("E0408",place.span.lo,place.span.hi,"cannot assign to `{n}`: it is immutable")
 d.note("declare it with `var {n} = ...` (or take it as `mut {n}: T` if it is a parameter)")
 d.note("declared at offset {self.rlocals[l].lo}")
@@ -1586,7 +1591,7 @@ none=>t
 }
 }
 Index{base,args}=>self.index(e,base,args)
-Field{base,name}=>self.field(e,base,name)
+Field{base,name}=>self.field(e,base,name,expected)
 TupleField{base,index}=>{
 let bt0=self.check_expr(base,none)
 let bt=self.shallow(bt0)
@@ -2592,7 +2597,7 @@ let _x=self.check_expr(a,none)
 }
 self.fresh()
 }
-fn field(mut self,e:ast.Expr,base:ast.Expr,name:ast.Ident)->types.Ty{
+fn field(mut self,e:ast.Expr,base:ast.Expr,name:ast.Ident,expected:Opt[types.Ty])->types.Ty{
 // Member of an imported standard-library module: `io.print`, `math.PI`.
 match base.kind{
 Ident(_)=>{
@@ -2738,7 +2743,30 @@ self.check_mut_receiver(base,name.name)
 }
 }
 }
-return self.method_type(e,hit)
+let mt=self.method_type(e,hit)
+// A method with no parameters written without `()` (`c.code`, `s.len`) is called when it is pure, only reads its
+// receiver and no function is wanted here (6.1l); a method value of no parameters is of no use.
+if not called and hit.sig.params.is_empty()and hit.sig.self_mode==some(ast.ParamMode.Borrow)and concrete_effects(hit.sig).is_empty(){
+let wants_fn=match expected{
+some(x)=>{
+match self.shallow(x){
+TFn(_,_,_)=>true
+_=>false
+}
+}
+none=>false
+}
+if not wants_fn{
+match mt{
+TFn(_,ret,_)=>{
+let _p=self.prop_calls.insert(key(e.span.lo,e.span.hi),1)
+return ret
+}
+_=>{}
+}
+}
+}
+return mt
 }
 none=>{}
 }
@@ -3771,6 +3799,22 @@ k-=1
 self.cap_changes.push(CapChange{chain:chain,local:l,name:name,span:span,what:what})
 }
 }
+// A local made by `let` that its own function changes is a `var` (6.1l, silently): the declaration needs no rewriting.
+// Parameters (they need `mut`) and variables a closure changes from outside it keep the error.
+fn promote_let(mut self,l:Int)->Bool{
+let r=self.rlocals[l]
+if r.kw<0 or r.param{
+return false
+}
+if not self.fcx.is_empty(){
+let from=self.fcx[self.cur()].cap_from
+if from>=0 and r.lo<from{
+return false
+}
+}
+self.rlocals.set(l,resolver.Local{name:r.name,lo:r.lo,mutable:true,used:r.used,kw:r.kw,param:r.param})
+true
+}
 fn check_mut_receiver(mut self,base:ast.Expr,method:Str){
 var root=base
 loop{
@@ -3785,7 +3829,7 @@ match root.kind{
 Ident(n)=>{
 match self.uses.get(root.span.lo){
 some(Local(l))=>{
-if not self.rlocals[l].mutable{
+if not self.rlocals[l].mutable and not self.promote_let(l){
 var d=diag.error("E0426",base.span.lo,base.span.hi,"`{method}` changes `{n}`, but `{n}` is immutable")
 d.note("declare it with `var {n} = ...` (or take it as `mut {n}: T`)")
 if self.rlocals[l].kw>=0{
@@ -3815,6 +3859,7 @@ var exp_params:List[Opt[types.Ty]]=[]
 var exp_ret:Opt[types.Ty]=none
 var effects:List[Str]=[]
 var typed=false
+var split:Opt[types.Ty]=none
 match expected{
 some(x)=>{
 match self.shallow(x){
@@ -3826,6 +3871,22 @@ exp_params.push(some(p))
 exp_ret=some(r)
 effects=ef
 typed=true
+}else if ps.len()==1 and params.len()>=2{
+// `|k, v| ...` where one tuple `(K, V)` is given: the parameters are its parts (6.1l).
+match self.shallow(ps[0]){
+TTuple(ts)=>{
+if ts.len()==params.len(){
+for t in ts{
+exp_params.push(some(t))
+}
+exp_ret=some(r)
+effects=ef
+typed=true
+split=some(ps[0])
+}
+}
+_=>{}
+}
 }
 }
 _=>{}
@@ -3889,7 +3950,10 @@ let _b=self.check_discarded(body,false,false)
 let _b=self.check_expr(body,some(rt))
 }
 self.pop_fcx()
-types.Ty.TFn(ptys,rt,effects)
+match split{
+some(tup)=>types.Ty.TFn([tup],rt,effects)
+none=>types.Ty.TFn(ptys,rt,effects)
+}
 }
 }
 fn blank_vars(s:Str)->Str{
@@ -4907,6 +4971,85 @@ some(f)=>self.param_not_kept(f,j,visiting)
 none=>false
 }
 }
+// `s.spawn(...)` on a `task.Scope`.
+fn is_scope_spawn(self,callee:ast.Expr)->Bool{
+match callee.kind{
+Field{name,..}=>{
+if name.name!="spawn"{
+return false
+}
+match self.method_targets.get(key(callee.span.lo,callee.span.hi)){
+some(t)=>{
+match t.origin{
+OImpl(i)=>self.cx.show(self.cx.impls[i].target).ends_with("Scope")
+_=>false
+}
+}
+none=>false
+}
+}
+_=>false
+}
+}
+// The local of parameter `j` (counting the ones with a type) of `f`.
+fn param_local(self,f:ast.FnDecl,j:Int)->Opt[Int]{
+var k=0
+for q in f.params{
+match q.ty{
+some(_)=>{
+if k==j{
+return match self.uses.get(q.name.span.lo){
+some(Local(m))=>some(m)
+_=>none
+}
+}
+k+=1
+}
+none=>{}
+}
+}
+none
+}
+// Does the function hand parameter `j` to the tasks of a `task.scope` (directly or through another function that does)?
+fn arg_scoped(self,callee:ast.Expr,j:Int,visiting:List[Int])->Bool{
+let f=match self.callee_fn(callee){
+some(x)=>x
+none=>return false
+}
+let body=match f.body{
+some(b)=>b
+none=>return false
+}
+if visiting.contains(f.name.span.lo){
+return false
+}
+var vis=visiting
+vis.push(f.name.span.lo)
+let l=match self.param_local(f,j){
+some(m)=>m
+none=>return false
+}
+for x in ast.walk_block(body,[]){
+match x.kind{
+Call{callee:c,args}=>{
+if self.is_scope_spawn(c){
+for a in args{
+if self.mentions_local(a.expr,l){
+return true
+}
+}
+}
+for jj in 0..args.len(){
+if self.mentions_local(args[jj].expr,l)and self.arg_scoped(c,jj,vis){
+return true
+}
+}
+}
+_=>{}
+}
+}
+false
+}
 fn is_local_use(self,x:ast.Expr,l:Int)->Bool{
 match x.kind{
 Ident(_)=>{
@@ -4969,6 +5112,15 @@ match x.kind{
 Call{callee,args}=>{
 if self.is_local_use(callee,l){
 fine.push(callee.span.lo)
+}
+if self.is_scope_spawn(callee){
+// A task of a `task.scope` ends before the scope (and so the call) does.
+for a in args{
+match a.expr.kind{
+Closure{..}=>safe.push(a.expr.span)
+_=>{}
+}
+}
 }
 for jj in 0..args.len(){
 let a=args[jj].expr
@@ -5043,6 +5195,7 @@ false
 // (E0484); any other closure is E0483.
 fn resolve_closures(mut self){
 var safe:Map[Int,ast.Expr]=Map.new()
+var scoped:List[Int]=[]
 for e in self.closure_calls{
 match e.kind{
 Call{callee,args}=>{
@@ -5051,6 +5204,9 @@ match args[j].expr.kind{
 Closure{body,..}=>{
 if self.arg_not_kept(callee,j,[]){
 let _p=safe.insert(body.span.lo,e)
+if self.arg_scoped(callee,j,[]){
+scoped.push(body.span.lo)
+}
 }
 }
 _=>{}
@@ -5099,6 +5255,9 @@ self.cx.findings.push(d)
 continue
 }
 for k in ch.chain{
+if scoped.contains(k)and not self.scoped_changes.contains(k){
+self.scoped_changes.push(k)
+}
 var ls=self.byref.get(k).unwrap_or([])
 if not ls.contains(ch.local){
 ls.push(ch.local)

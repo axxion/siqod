@@ -107,6 +107,6 @@ fn indexed_mut_places_keep_exclusivity() {
         let got = code(body);
         assert!(!got.iter().any(|c| c.starts_with("E04")), "{body}: {got:?}");
     }
-    let src = "struct Item { n: Int }\nfn bump(mut it: Item) {\n    it.n += 1\n}\nfn main() {\n    let ro = [Item { n: 1 }]\n    bump(mut ro[0])\n}\n";
+    let src = "struct Item { n: Int }\nfn bump(mut it: Item) {\n    it.n += 1\n}\nfn main() {\n    let ro = [Item { n: 1 }]\n    print(ro.len())\n}\n\nfn run(ro: List[Item]) {\n    bump(mut ro[0])\n}\n";
     assert!(common::codes(src).contains(&"E0451".to_string()));
 }
