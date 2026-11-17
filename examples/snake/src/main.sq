@@ -1,0 +1,294 @@
+// Snake in a browser page: `siq build . --target wasm --web -o dist/snake.wasm` writes snake.wasm, snake.js and
+// snake.html. The game is plain Siqod; the page gives it a canvas, key and pointer events and local storage (`std.web`),
+// and each frame is drawn with `std.gfx` and put on the canvas. Steer with the arrow keys or WASD (or swipe), Space or
+// Enter starts, P pauses.
+use std.web
+use std.gfx
+use pkg.font
+
+const COLS = 32
+const ROWS = 24
+const CELL = 20
+const WIDTH = 640
+const HEIGHT = 480
+const BEST_KEY = "siqod-snake-best"
+
+@derive(Eq)
+enum Phase {
+    Title
+    Play
+    Paused
+    Over
+}
+
+// Directions turn clockwise: 0 up, 1 right, 2 down, 3 left.
+struct Game {
+    phase: Phase
+    snake: List[(Int, Int)]
+    dir: Int
+    queue: List[Int]
+    food: (Int, Int)
+    score: Int
+    best: Int
+    seed: Int
+    wait: Int
+}
+
+impl Game {
+    fn new(best: Int, seed: Int) -> Game {
+        Game { phase: Phase.Title, snake: [(15, 12), (16, 12), (17, 12)], dir: 1, queue: [], food: (24, 12), score: 0, best: best, seed: seed, wait: 0 }
+    }
+
+    fn random(mut self, n: Int) -> Int {
+        self.seed = (self.seed * 1103515245 + 12345) % 2147483648
+        self.seed / 65536 % n
+    }
+
+    fn place_food(mut self) {
+        loop {
+            let cell = (self.random(COLS), self.random(ROWS))
+            if not self.snake.contains(cell) {
+                self.food = cell
+                return
+            }
+        }
+    }
+
+    fn restart(mut self) {
+        self.snake = [(15, 12), (16, 12), (17, 12)]
+        self.dir = 1
+        self.queue = []
+        self.score = 0
+        self.wait = 0
+        self.phase = Phase.Play
+        self.place_food()
+    }
+
+    /// Milliseconds between two moves: 8 a second at first, up to 16 with a long snake.
+    fn interval(self) -> Int {
+        max(60, 125 - 3 * self.score)
+    }
+
+    fn step(mut self) {
+        if not self.queue.is_empty() {
+            let turn = self.queue.remove(0)
+            if turn % 2 != self.dir % 2 {
+                self.dir = turn
+            }
+        }
+        let (hx, hy) = self.snake.last().unwrap()
+        let (dx, dy) = match self.dir {
+            0 => (0, -1)
+            1 => (1, 0)
+            2 => (0, 1)
+            _ => (-1, 0)
+        }
+        let head = (hx + dx, hy + dy)
+        let eats = head == self.food
+        // The tail leaves its cell as the head arrives, unless the snake grows.
+        let body = if eats { self.snake } else { self.snake.drop(1) }
+        if head.0 < 0 or head.0 >= COLS or head.1 < 0 or head.1 >= ROWS or body.contains(head) {
+            self.phase = Phase.Over
+            self.best = max(self.best, self.score)
+            return
+        }
+        self.snake.push(head)
+        if eats {
+            self.score += 1
+            if self.snake.len() == COLS * ROWS {
+                self.phase = Phase.Over
+                self.best = max(self.best, self.score)
+            } else {
+                self.place_food()
+            }
+        } else {
+            self.snake.remove(0)
+        }
+    }
+
+    /// One frame: the keys and taps since the last one, and `dt` milliseconds that passed.
+    fn tick(mut self, turns: List[Int], go: Bool, pause: Bool, dt: Int) {
+        if go and self.phase == Phase.Paused {
+            self.phase = Phase.Play
+        } else if go and self.phase != Phase.Play {
+            self.restart()
+        }
+        if pause and self.phase == Phase.Play {
+            self.phase = Phase.Paused
+        } else if pause and self.phase == Phase.Paused {
+            self.phase = Phase.Play
+        }
+        if self.phase != Phase.Play {
+            return
+        }
+        for t in turns {
+            if self.queue.len() < 2 {
+                self.queue.push(t)
+            }
+        }
+        self.wait += dt
+        while self.wait >= self.interval() and self.phase == Phase.Play {
+            self.wait -= self.interval()
+            self.step()
+        }
+    }
+}
+
+// What the page's events leave for the next frame.
+struct Input {
+    turns: List[Int]
+    go: Bool
+    pause: Bool
+}
+
+fn rect(mut cv: gfx.Canvas, x: Int, y: Int, w: Int, h: Int, c: gfx.Color) {
+    cv.fill_rect(x.to[Float](), y.to[Float](), w.to[Float](), h.to[Float](), c)
+}
+
+fn draw_text(mut cv: gfx.Canvas, s: Str, x: Int, y: Int, size: Int, c: gfx.Color) {
+    var left = x
+    for ch in s.chars() {
+        let rows = font.glyph(ch)
+        for (r, bits) in rows.chars().enumerate() {
+            for col in 0..3 {
+                if bits.digit() / pow(2, 2 - col) % 2 == 1 {
+                    rect(mut cv, left + col * size, y + r * size, size, size, c)
+                }
+            }
+        }
+        left += 4 * size
+    }
+}
+
+fn centered(mut cv: gfx.Canvas, s: Str, y: Int, size: Int, c: gfx.Color) {
+    draw_text(mut cv, s, (WIDTH - (4 * s.len() - 1) * size) / 2, y, size, c)
+}
+
+fn draw(mut cv: gfx.Canvas, g: Game) {
+    let ink = gfx.Color.rgb(230, 232, 240)
+    let dim = gfx.Color.rgb(120, 126, 150)
+    cv.clear(gfx.Color.rgb(16, 18, 28))
+    for i in 1..COLS {
+        rect(mut cv, i * CELL, 0, 1, HEIGHT, gfx.Color.rgb(24, 27, 40))
+    }
+    for i in 1..ROWS {
+        rect(mut cv, 0, i * CELL, WIDTH, 1, gfx.Color.rgb(24, 27, 40))
+    }
+    let (fx, fy) = g.food
+    rect(mut cv, fx * CELL + 3, fy * CELL + 3, CELL - 6, CELL - 6, gfx.Color.rgb(240, 84, 84))
+    let n = g.snake.len()
+    for (i, (x, y)) in g.snake.enumerate() {
+        let shade = 120 + 120 * i / n
+        let c = if i == n - 1 { gfx.Color.rgb(190, 255, 120) } else { gfx.Color.rgb(40, shade, 90) }
+        rect(mut cv, x * CELL + 1, y * CELL + 1, CELL - 2, CELL - 2, c)
+    }
+    draw_text(mut cv, "{g.score}", 8, 8, 3, ink)
+    let best = "BEST {g.best}"
+    draw_text(mut cv, best, WIDTH - 8 - (4 * best.len() - 1) * 3, 8, 3, dim)
+    if g.phase != Phase.Play {
+        rect(mut cv, 0, 0, WIDTH, HEIGHT, gfx.Color.rgba(10, 12, 20, 170))
+    }
+    match g.phase {
+        Phase.Title => {
+            centered(mut cv, "SNAKE", 150, 12, gfx.Color.rgb(190, 255, 120))
+            centered(mut cv, "PRESS SPACE TO START", 270, 4, ink)
+            centered(mut cv, "ARROWS OR WASD STEER", 320, 3, dim)
+            centered(mut cv, "P PAUSES", 350, 3, dim)
+        }
+        Phase.Paused => {
+            centered(mut cv, "PAUSED", 200, 8, ink)
+            centered(mut cv, "PRESS P", 290, 4, dim)
+        }
+        Phase.Over => {
+            centered(mut cv, "GAME OVER", 150, 8, gfx.Color.rgb(240, 84, 84))
+            centered(mut cv, "SCORE {g.score}", 240, 5, ink)
+            centered(mut cv, "PRESS SPACE TO PLAY AGAIN", 320, 3, dim)
+        }
+        Phase.Play => {}
+    }
+}
+
+struct App {
+    game: Game
+    cv: gfx.Canvas
+    el: web.Element
+    last: Int
+}
+
+fn frame(app: App, input: Shared[Input]) !web {
+    var a = app
+    let now = web.now()
+    let (turns, go, pause) = input.modify(|v| (Input { turns: [], go: false, pause: false }, (v.turns, v.go, v.pause)))
+    let before = a.game.best
+    a.game.tick(turns, go, pause, min(now - a.last, 100))
+    a.last = now
+    if a.game.best != before {
+        web.storage_set(BEST_KEY, "{a.game.best}")
+    }
+    draw(mut a.cv, a.game)
+    a.el.put_pixels(a.cv.pixels(), WIDTH, HEIGHT, 0, 0)
+    web.request_frame(|| frame(a, input))
+}
+
+// The turn a key asks for, -1 for none.
+fn key_turn(key: Str) -> Int {
+    match key.lower() {
+        "arrowup" | "w" => 0
+        "arrowright" | "d" => 1
+        "arrowdown" | "s" => 2
+        "arrowleft" | "a" => 3
+        _ => -1
+    }
+}
+
+pub fn main() !web {
+    let body = web.body()
+    body.set_style("margin", "0")
+    body.set_style("max-width", "none")
+    body.set_style("padding", "0")
+    body.set_style("background", "#10121c")
+    body.set_style("touch-action", "none")
+    web.query("#siq-status").unwrap().set_style("display", "none")
+    web.set_title("Siqod Snake")
+    let app = web.query("#app").unwrap()
+    app.set_style("display", "flex")
+    app.set_style("justify-content", "center")
+    app.set_style("align-items", "center")
+    app.set_style("height", "100vh")
+    let canvas = web.canvas(WIDTH, HEIGHT)
+    canvas.set_attr("id", "game")
+    canvas.set_style("width", "min(100vw, 133.33vh)")
+    canvas.set_style("image-rendering", "pixelated")
+    app.append(canvas)
+    let best = web.storage_get(BEST_KEY).unwrap_or("0").int_or(0)
+    let input: Shared[Input] = Shared.new(Input { turns: [], go: false, pause: false })
+    body.on("keydown", || {
+        let key = web.event_str("key")
+        let turn = key_turn(key)
+        if turn >= 0 {
+            web.prevent_default()
+            input.update(|v| Input { turns: v.turns + [turn], go: v.go, pause: v.pause })
+        } else if key == " " or key == "Enter" {
+            web.prevent_default()
+            input.update(|v| Input { turns: v.turns, go: true, pause: v.pause })
+        } else if key.lower() == "p" {
+            input.update(|v| Input { turns: v.turns, go: v.go, pause: true })
+        }
+    })
+    // Touch and mouse: a short tap starts, a swipe turns.
+    let start: Shared[(Int, Int)] = Shared.new((0, 0))
+    body.on("pointerdown", || start.set((web.event_int("clientX"), web.event_int("clientY"))))
+    body.on("pointerup", || {
+        let (x0, y0) = start.get()
+        let dx = web.event_int("clientX") - x0
+        let dy = web.event_int("clientY") - y0
+        if abs(dx) < 24 and abs(dy) < 24 {
+            input.update(|v| Input { turns: v.turns, go: true, pause: v.pause })
+        } else {
+            let turn = if abs(dx) > abs(dy) { if dx > 0 { 1 } else { 3 } } else if dy > 0 { 2 } else { 0 }
+            input.update(|v| Input { turns: v.turns + [turn], go: v.go, pause: v.pause })
+        }
+    })
+    let game = Game.new(best, 20241118 + web.now())
+    web.request_frame(|| frame(App { game: game, cv: gfx.Canvas.new(WIDTH, HEIGHT), el: canvas, last: web.now() }, input))
+}

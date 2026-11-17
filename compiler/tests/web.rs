@@ -461,6 +461,45 @@ fn gfx_scenes_on_canvases_are_the_golden_pictures() {
     let _ = std::fs::remove_dir_all(&pkg);
 }
 
+/// `examples/snake`, a game written for the page (5.5, 5.6): it loads without errors, draws its title screen, starts on
+/// Space, and the head moves, turns when a key is pressed, and a pause shows the overlay.
+#[test]
+fn the_snake_example_draws_and_answers_keys() {
+    let Some(browser) = browser() else {
+        eprintln!("skipped: no Chromium-family browser (SIQOD_BROWSER=path)");
+        return;
+    };
+    let pkg = common::scratch("web-snake-pkg");
+    copy(&common::root().join("examples/snake"), &pkg);
+    let site = common::scratch("web-snake");
+    let built = build_page(&pkg, ".", &site, "snake", &[]);
+    assert_eq!(built.status, 0, "{}", built.stderr);
+    // The head is the one cell of its colour (the overlay of the title and the pause hides it); the time of the page
+    // passes while the server answers `tick`.
+    let script = "const ctx = $('game').getContext('2d');\n\
+        const head = () => { const d = ctx.getImageData(0, 0, 640, 480).data; for (let i = 0; i < d.length; i += 4) if (d[i] == 190 && d[i + 1] == 255 && d[i + 2] == 120) { const p = i / 4; return [Math.floor((p % 640) / 20), Math.floor(p / 640 / 20)]; } return null; };\n\
+        const lit = () => { const d = ctx.getImageData(0, 0, 640, 480).data; let n = 0; for (let i = 0; i < d.length; i += 4) if (d[i] > 100) n++; return n; };\n\
+        const until = async (f) => { for (let i = 0; i < 600; i++) { if (f()) return true; await fetch('tick?' + i); } return false; };\n\
+        const key = (k) => document.body.dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true }));\n\
+        const log = [];\n\
+        log.push('title=' + await until(() => lit() > 1000));\n\
+        key(' ');\n\
+        log.push('start=' + await until(() => head() !== null));\n\
+        log.push('right=' + await until(() => head() && head()[0] > 17 && head()[1] == 12));\n\
+        key('ArrowDown');\n\
+        log.push('down=' + await until(() => head() && head()[1] > 12));\n\
+        key('p');\n\
+        log.push('paused=' + await until(() => head() === null));\n\
+        log.push(siq.status);\n\
+        $('result').textContent = log.join(';');";
+    std::fs::write(site.join("drive.html"), drive("snake", script)).unwrap();
+    let port = serve(site.clone());
+    let dom = visit(&browser, &format!("http://127.0.0.1:{port}/drive.html"), 30000);
+    assert_eq!(text_of(&dom, "pre", "result").as_deref(), Some("title=true;start=true;right=true;down=true;paused=true;exited"), "{dom}");
+    let _ = std::fs::remove_dir_all(&site);
+    let _ = std::fs::remove_dir_all(&pkg);
+}
+
 fn copy(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for e in std::fs::read_dir(from).unwrap() {
