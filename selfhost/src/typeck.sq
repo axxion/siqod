@@ -24,6 +24,9 @@ pub bounds:Map[Str,List[Str]]
 pub obligations:List[(types.Ty,Str,ast.Span)]
 }
 pub enum Pending{
+// A method called on a receiver whose type was not known yet: the callee `e`, the method name, the receiver
+// type and the type given to the callee meanwhile. Resolved when the function is done (E0480 if still unknown).
+PMethod(ast.Expr,ast.Ident,types.Ty,types.Ty,List[(Int,List[types.Ty])])
 // `?` on `inner` inside a function returning `ret`.
 PTry(types.Ty,types.Ty,ast.Span)
 // An expression statement whose value is discarded.
@@ -87,6 +90,13 @@ pub fn_decls:Map[Str,ast.FnDecl]
 pub struct_decls:Map[Str,ast.StructDecl]
 pub const_decls:Map[Str,ast.Expr]
 pub bail:Bool
+// The structs whose private fields were reported (E0216): once each, with the fix for all their fields.
+pub private_seen:List[Int]
+// Literals that are the other kind of one character: the start of a `"x"` or `'x'` -> its end and the spelling of the other.
+pub char_lits:Map[Int,(Int,Str)]
+// Variables made for what the checker does not type (an associated function of a generic type written `Ptr[U16].from_addr(a)`):
+// a method called on one of them is left alone, as it always was.
+pub opaque:List[types.Ty]
 // Spans of the items checked completely.
 pub checked:List[(Int,Int)]
 // The module of the item being checked (`none`: the program's own file), for field privacy.
@@ -248,7 +258,7 @@ var locals:List[Opt[types.Ty]]=[]
 for _l in r.locals{
 locals.push(none)
 }
-Ck{cx:cx,uses:r.uses,rlocals:r.locals,vars:[],kinds:[],locals:locals,expr_types:Map.new(),recorded:[],fcx:[],method_modes:Map.new(),self_modes:Map.new(),method_targets:Map.new(),try_convs:Map.new(),local_types:[],method_generics:[],pending:[],callee:none,closures:[],fn_decls:fn_decls,struct_decls:struct_decls,const_decls:const_decls,bail:false,checked:[],origin:none}
+Ck{cx:cx,uses:r.uses,rlocals:r.locals,vars:[],kinds:[],locals:locals,expr_types:Map.new(),recorded:[],fcx:[],method_modes:Map.new(),self_modes:Map.new(),method_targets:Map.new(),try_convs:Map.new(),local_types:[],method_generics:[],pending:[],callee:none,closures:[],fn_decls:fn_decls,struct_decls:struct_decls,const_decls:const_decls,bail:false,private_seen:[],char_lits:Map.new(),opaque:[],checked:[],origin:none}
 }
 // Whether a value of the type holds a mutable shared cell (`Shared`, `Atomic`, `Ref`, `Arena`, `Pool`) in it.
 fn holds_cell(cx:tyctx.Cx,t:types.Ty,depth:Int)->Bool{
@@ -497,6 +507,18 @@ return params.len()
 _=>0
 }
 }
+// Whether a function of two parameters was given where one of one parameter is wanted.
+fn two_for_one(mut self,expected:types.Ty,found:types.Ty)->Bool{
+match self.shallow(expected){
+TFn(a,_,_)=>{
+match self.shallow(found){
+TFn(b,_,_)=>a.len()==1 and b.len()==2
+_=>false
+}
+}
+_=>false
+}
+}
 // Unify `found` (type of `e`) with `expected`, reporting a mismatch at `e`.
 fn expect(mut self,e:ast.Expr,expected:types.Ty,found:types.Ty){
 if not self.unify(expected,found){
@@ -539,6 +561,18 @@ d.note("wrap the value: `some(...)`")
 d.fix(e.span.lo,e.span.lo,"ok(")
 d.fix(e.span.hi,e.span.hi,")")
 d.note("wrap the value: `ok(...)` (or `err(...)` for a failure)")
+}else if self.two_for_one(expected,found){
+d.note("`sort_by`, `min_by` and `max_by` take a key function of one value, not a comparator of two: `xs.sort_by(|x| x.age)`; for the reverse order `.reversed()` the result")
+}else if(es=="Char"and fsh=="Str")or(es=="Str"and fsh=="Char"){
+match self.char_lits.get(e.span.lo){
+some(l)=>{
+if l.0==e.span.hi{
+d.fix(e.span.lo,e.span.hi,l.1)
+d.note(if es=="Char"{"a character is written 'x', a text \"x\""}else{"a text is written \"x\", a character 'x'"})
+}
+}
+none=>{}
+}
 }
 self.cx.findings.push(d)
 }
@@ -1360,9 +1394,34 @@ let _t=self.check_expr(x,none)
 PartText(_)=>{}
 }
 }
+// A one-character text where a `Char` is wanted: the fix is the character literal.
+if parts.len()==1{
+match parts[0]{
+PartText(t)=>{
+if t.chars().len()==1 and t.byte_len()>=1 and t.byte_at(0)>=32 and t.byte_at(0)!=127{
+let spelled=if t=="'"{"'\\''"}else if t=="\\"{"'\\\\'"}else{"'{t}'"}
+let _p=self.char_lits.insert(e.span.lo,(e.span.hi,spelled))
+}
+}
+_=>{}
+}
+}
 types.Ty.TStr
 }
-CharLit(_)=>types.Ty.TChar
+CharLit(c)=>{
+// A `Char` where a text is wanted: the fix is the string literal of that character.
+match Char.from_code(c){
+some(ch)=>{
+if c>=32 and c!=127{
+let t="{ch}"
+let spelled=if t=="\""{"\"\\\"\""}else if t=="\\"{"\"\\\\\""}else if t=="\{"{"\"\\\{\""}else{"\"{t}\""}
+let _p=self.char_lits.insert(e.span.lo,(e.span.hi,spelled))
+}
+}
+none=>{}
+}
+types.Ty.TChar
+}
 BoolLit(_)=>types.Ty.TBool
 Unit=>types.Ty.TUnit
 Error=>types.Ty.TError
@@ -2067,7 +2126,17 @@ none=>{}
 }
 ret
 }
-TVar(_)=>self.args_open(args)
+TVar(_)=>{
+// A callee not known yet (a method of a receiver whose type is decided later, a parameter that is
+// called): it is a function of these arguments, and what it returns is decided with it.
+var ats:List[types.Ty]=[]
+for a in args{
+ats.push(self.check_expr(a.expr,none))
+}
+let rv=self.fresh()
+let _u=self.unify(ct,types.Ty.TFn(ats,rv,[]))
+rv
+}
 TError=>self.args_open(args)
 _=>{
 let sh=self.show(ct)
@@ -2510,9 +2579,7 @@ some(f)=>{
 if not(called and self.lookup_method(bt,name.name).is_some()){
 if not f.public and self.foreign_adt(id){
 let shown=self.show(bt)
-var d=diag.error("E0216",name.span.lo,name.span.hi,"field `{name.name}` of `{shown}` is private to its module")
-d.note("fields are private to the module of their struct unless marked `pub`")
-self.cx.findings.push(d)
+self.report_private(id,name.span,"field `{name.name}` of `{shown}` is private to its module","")
 }
 return subst_map(f.ty,self.adt_map(id,args))
 }
@@ -2586,7 +2653,33 @@ let cands=self.callable_names(bt)
 self.unknown_member(name,"`{shown}` has no method",cands,none)
 return types.Ty.TError
 }
-self.fresh()
+// A value whose type is decided later; not a type or a module (`Ptr[U16].from_addr(a)`, `Opt.some(x)`).
+let value_like=match base.kind{
+Ident(_)=>self.local_id(base.span.lo).is_some()
+Index{base:ib,..}=>{
+match ib.kind{
+Ident(_)=>self.local_id(ib.span.lo).is_some()
+_=>true
+}
+}
+_=>true
+}
+match bt{
+TVar(_)=>{
+if called and value_like{
+let r=self.fresh()
+let mk=key(e.span.lo,e.span.hi)
+self.pending.push(Pending.PMethod(e,name,bt,r,self.method_generics.filter(|g|g.0==mk)))
+return r
+}
+}
+_=>{}
+}
+let open=self.fresh()
+if not value_like{
+self.opaque.push(open)
+}
+open
 }
 // Whether every method of `t` is declared in the standard library.
 fn closed_builtin(self,t:types.Ty)->Bool{
@@ -2786,9 +2879,7 @@ let id=self.cx.adt_by_name.get(path_name).unwrap_or(0)
 match self.cx.adts[id].kind{
 StructKind(sfs)=>{
 if sfs.any(|f|not f.public)and self.foreign_adt(id){
-var d=diag.error("E0216",ty.span.lo,ty.span.hi,"`{path_name}` has private fields; it can only be built in its own module")
-d.note("fields are private to the module of their struct unless marked `pub`; use the module's functions to make one")
-self.cx.findings.push(d)
+self.report_private(id,ty.span,"`{path_name}` has private fields; it can only be built in its own module","; use the module's functions to make one")
 }
 let fa=self.fresh_adt(id)
 match ty.kind{
@@ -2866,6 +2957,46 @@ none=>return none
 _=>{}
 }
 none
+}
+// E0216: the fields are private to the module of the struct unless they are `pub`. The first report of a struct of the
+// package carries the fix that puts `pub` before every private field of it (the patch lies in the struct's file and
+// names it); the later reports of the same struct carry none, so that applying every fix does not write `pub` twice.
+fn report_private(mut self,id:Int,at:ast.Span,msg:Str,tail:Str){
+var d=diag.error("E0216",at.lo,at.hi,msg)
+var names:List[Str]=[]
+match self.cx.adts[id].item{
+some(i)=>{
+// Only a module of the package can be fixed; the library's structs are not the program's to change.
+let user=match self.cx.items[i].origin{
+some(o)=>o.contains(".")
+none=>false
+}
+match self.cx.items[i].kind{
+Struct(sd)=>{
+if user and not self.private_seen.contains(id){
+self.private_seen.push(id)
+for f in sd.fields{
+match f.vis{
+Private=>{
+d.fix(f.name.span.lo,f.name.span.lo,"pub ")
+names.push(f.name.name)
+}
+_=>{}
+}
+}
+}
+}
+_=>{}
+}
+}
+none=>{}
+}
+if names.is_empty(){
+d.note("fields are private to the module of their struct unless marked `pub`{tail}")
+}else{
+d.note("fields are private to the module of their struct unless marked `pub`: the fix marks {names.join(", ")} `pub` in the struct; or use the module's functions")
+}
+self.cx.findings.push(d)
 }
 // Whether the struct or enum `id` belongs to another module than the item being checked.
 fn foreign_adt(self,id:Int)->Bool{
@@ -3876,6 +4007,51 @@ self.pending=[]
 for p in pending{
 match p{
 PTry(inner,ret,span)=>self.check_try(inner,ret,span)
+PMethod(e,name,bt,r,explicit)=>{
+let t=self.shallow(bt)
+match t{
+TVar(_)=>{
+// After another error the receiver is often unknown only because of it: that one is the report.
+let o=self.opaque
+var untyped=false
+for ov in o{
+match self.shallow(ov){
+TFn(_,rv,_)=>{
+if self.shallow(rv)==t{
+untyped=true
+}
+}
+other=>{
+if other==t{
+untyped=true
+}
+}
+}
+}
+if not untyped and not self.cx.findings.any(|f|not f.warning){
+var d=diag.error("E0480",name.span.lo,name.span.hi,"the type of the value `.{name.name}` is called on is not known here")
+d.note("give the variable or the closure parameter a type: `let xs: List[Str] = ...`, `|k: Str| ...`")
+self.cx.findings.push(d)
+}
+}
+_=>{
+match self.lookup_method(t,name.name){
+some(hit)=>{
+let saved=self.method_generics
+self.method_generics=explicit
+let ft=self.method_type(e,hit)
+self.method_generics=saved
+self.mismatch(name.span,r,ft)
+}
+none=>{
+let shown=self.show(t)
+let cands=self.callable_names(t)
+self.unknown_member(name,"`{shown}` has no method",cands,none)
+}
+}
+}
+}
+}
 PDiscarded(ty0,span,ret0,fixable)=>{
 let ty=self.zonk(ty0)
 match ty{

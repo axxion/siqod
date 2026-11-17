@@ -185,6 +185,58 @@ fn private_fields_stay_in_their_module() {
     let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
 }
 
+/// E0216 carries one patch per struct: `pub` before every private field of it, in the file of the struct (the
+/// patches name that file); applying them makes the program check, and the other uses of the struct carry no patch.
+#[test]
+fn the_fix_of_a_private_field_marks_the_struct_in_its_own_file() {
+    let shape = "pub struct Pt {
+    pub x: Int
+    secret: Int
+    other: Int
+}
+
+pub fn origin() -> Pt {
+    Pt { x: 0, secret: 7, other: 1 }
+}
+";
+    let app = "use pkg.shape
+
+pub fn main() {
+    let p = shape.origin()
+    let _c = p.secret + p.other
+}
+";
+    let pkg = package("fieldfix", &[("src/main.sq", app), ("src/shape.sq", shape)]);
+    let out = siq(&pkg, &["check", "--json"]);
+    assert!(!out.status.success());
+    let json = text(&out.stdout);
+    let v = common::json::parse(&json).unwrap();
+    let diags = v.as_array().unwrap()[0].get("diagnostics").unwrap().as_array().unwrap().to_vec();
+    let private: Vec<_> = diags.iter().filter(|d| d.get("code").and_then(common::json::Value::as_str) == Some("E0216")).collect();
+    assert_eq!(private.len(), 2, "{json}");
+    let fixes = |d: &common::json::Value| d.get("fix").unwrap().as_array().unwrap().to_vec();
+    assert_eq!(fixes(private[0]).len(), 2, "{json}");
+    assert!(fixes(private[1]).is_empty(), "{json}");
+    assert_eq!(private[0].get("safe").map(|b| b.to_json()), Some("true".to_string()), "{json}");
+    // Apply the patches (latest first) to the struct's file.
+    let mut edited = shape.to_string();
+    let mut edits: Vec<(usize, String)> = Vec::new();
+    for f in fixes(private[0]) {
+        assert!(f.get("file").and_then(common::json::Value::as_str).unwrap().ends_with("shape.sq"), "{json}");
+        assert_eq!(f.get("len").and_then(common::json::Value::as_i64), Some(0), "{json}");
+        edits.push((f.get("offset").and_then(common::json::Value::as_i64).unwrap() as usize, f.get("with").and_then(common::json::Value::as_str).unwrap().to_string()));
+    }
+    edits.sort();
+    for (at, with) in edits.into_iter().rev() {
+        edited.insert_str(at, &with);
+    }
+    assert_eq!(edited, shape.replace("    secret", "    pub secret").replace("    other", "    pub other"));
+    std::fs::write(pkg.join("src/shape.sq"), &edited).unwrap();
+    let out = siq(&pkg, &["check"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
+}
+
 #[test]
 fn import_cycles_are_rejected() {
     let pkg = package("cycle", &[("src/main.sq", "use pkg.a\n\npub fn main() {\n    a.f()\n}\n"), ("src/a.sq", "use pkg.b\n\npub fn f() {\n    b.g()\n}\n"), ("src/b.sq", "use pkg.a\n\npub fn g() {\n    a.f()\n}\n")]);
