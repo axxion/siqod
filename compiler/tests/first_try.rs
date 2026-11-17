@@ -50,7 +50,8 @@ fn the_guesses_check_with_zero_diagnostics() {
 #[test]
 fn guesses_without_a_context_are_still_reported() {
     // A bare variant with no expected type, and in the left operand of `==`.
-    let c = common::codes("enum Mode { Fast, Slow }
+    let c = common::codes("@derive(Eq)
+enum Mode { Fast, Slow }
 
 fn main() {
     let m = Fast
@@ -59,7 +60,8 @@ fn main() {
 ");
     // `let m = Fast` has no expected type, so `m` is unknown and `== Slow` has none either.
     assert!(!c.is_empty() && c.iter().all(|x| x == "E0200"), "{c:?}");
-    let c = common::codes("enum Mode { Fast, Slow }
+    let c = common::codes("@derive(Eq)
+enum Mode { Fast, Slow }
 
 fn f(m: Mode) -> Bool {
     Slow == m

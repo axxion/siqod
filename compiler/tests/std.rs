@@ -116,7 +116,7 @@ fn friction_diagnostics_explain_themselves() {
     assert!(codes("use std.task\npub fn main() !async {\n    print(1)\n}\n").is_empty());
     assert!(codes("pub fn f() !async {\n    print(1)\n}\n").iter().any(|c| c == "E0440"));
     let notes = |src: &str| -> String { common::check_json(src).iter().map(|d| d.to_json()).collect::<Vec<_>>().join(" ") };
-    let panic = notes("fn f(x: Opt[Int]) -> Int !io {\n    x.unwrap()\n}\n");
+    let panic = notes("pub fn f(x: Opt[Int]) -> Int !io {\n    x.unwrap()\n}\n");
     assert!(panic.contains("E0440") && panic.contains("`!panic`") && panic.contains("unwrap_or"), "{panic}");
     let under = notes("pub fn f(xs: List[Int]) -> List[Int] {\n    xs.map(_ * _)\n}\n");
     assert!(under.contains("E0400") && under.contains("each `_` in a call argument is a new parameter"), "{under}");
