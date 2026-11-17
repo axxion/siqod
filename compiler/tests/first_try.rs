@@ -9,6 +9,7 @@
 //! - `trait_methods`: `cmp`, `hash` and `default` called on numbers, text, tuples, structs and enums that have no impl of their own
 //! - `char_to`: `c.to[Str]()` and `c.to[Int]()` on a `Char`
 //! - `opt_text`: the explicit ways to show the value of an `Opt` or `Res` (`unwrap`, `unwrap_or`, `map`, `show`), which E0482 and the E0425 fix lead to
+//! - `model_guesses`: `p: mut T` for `mut p: T`, `Char.from_code(n)` as a `Char`, `s[a..]` on text, fields public without a marker
 
 mod common;
 
@@ -21,6 +22,7 @@ fn cases() -> Vec<(&'static str, &'static str, &'static str)> {
         ("trait_methods", include_str!("first_try/trait_methods.sq"), include_str!("first_try/trait_methods.out")),
         ("char_to", include_str!("first_try/char_to.sq"), include_str!("first_try/char_to.out")),
         ("opt_text", include_str!("first_try/opt_text.sq"), include_str!("first_try/opt_text.out")),
+        ("model_guesses", include_str!("first_try/model_guesses.sq"), include_str!("first_try/model_guesses.out")),
     ]
 }
 

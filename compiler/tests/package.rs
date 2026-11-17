@@ -169,11 +169,11 @@ fn module_mistakes_are_reported_in_the_right_file() {
     let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
 }
 
-/// Fields are private to the module of their struct unless `pub` (E0216): reading, setting and
-/// building from another module are refused, the module itself and `pub` fields are fine.
+/// A field marked `priv` is private to the module of its struct (E0216): reading, setting and
+/// building from another module are refused, the module itself and the other fields are fine.
 #[test]
 fn private_fields_stay_in_their_module() {
-    let shape = "pub struct Pt {\n    pub x: Int\n    secret: Int\n}\n\npub fn origin() -> Pt {\n    Pt { x: 0, secret: 7 }\n}\n\npub fn peek(p: Pt) -> Int {\n    p.secret\n}\n";
+    let shape = "pub struct Pt {\n    x: Int\n    priv secret: Int\n}\n\npub fn origin() -> Pt {\n    Pt { x: 0, secret: 7 }\n}\n\npub fn peek(p: Pt) -> Int {\n    p.secret\n}\n";
     let app = "use pkg.shape\n\npub fn main() {\n    var p = shape.origin()\n    p.x = 2\n    let _a = p.secret\n    let _b = shape.Pt { x: 1, secret: 2 }\n    let _c = shape.peek(p) + p.x\n}\n";
     let pkg = package("fields", &[("src/main.sq", app), ("src/shape.sq", shape)]);
     let out = siq(&pkg, &["check", "--brief"]);
@@ -185,14 +185,14 @@ fn private_fields_stay_in_their_module() {
     let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
 }
 
-/// E0216 carries one patch per struct: `pub` before every private field of it, in the file of the struct (the
+/// E0216 carries one patch per struct: `priv` removed from every private field of it, in the file of the struct (the
 /// patches name that file); applying them makes the program check, and the other uses of the struct carry no patch.
 #[test]
 fn the_fix_of_a_private_field_marks_the_struct_in_its_own_file() {
     let shape = "pub struct Pt {
-    pub x: Int
-    secret: Int
-    other: Int
+    x: Int
+    priv secret: Int
+    priv other: Int
 }
 
 pub fn origin() -> Pt {
@@ -223,14 +223,14 @@ pub fn main() {
     let mut edits: Vec<(usize, String)> = Vec::new();
     for f in fixes(private[0]) {
         assert!(f.get("file").and_then(common::json::Value::as_str).unwrap().ends_with("shape.sq"), "{json}");
-        assert_eq!(f.get("len").and_then(common::json::Value::as_i64), Some(0), "{json}");
+        assert_eq!(f.get("len").and_then(common::json::Value::as_i64), Some(5), "{json}");
         edits.push((f.get("offset").and_then(common::json::Value::as_i64).unwrap() as usize, f.get("with").and_then(common::json::Value::as_str).unwrap().to_string()));
     }
     edits.sort();
     for (at, with) in edits.into_iter().rev() {
-        edited.insert_str(at, &with);
+        edited.replace_range(at..at + 5, &with);
     }
-    assert_eq!(edited, shape.replace("    secret", "    pub secret").replace("    other", "    pub other"));
+    assert_eq!(edited, shape.replace("priv ", ""));
     std::fs::write(pkg.join("src/shape.sq"), &edited).unwrap();
     let out = siq(&pkg, &["check"]);
     assert!(out.status.success(), "{}", text(&out.stderr));

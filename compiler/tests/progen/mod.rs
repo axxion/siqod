@@ -644,7 +644,7 @@ impl Gen {
             15 => format!("twice({},{})", self.str_expr(d - 1, sc), self.int_expr(d - 1, sc)),
             16 => {
                 let i = self.int_expr(d - 1, sc);
-                format!("\"{{Char.from_code(65+abs({i})%26).unwrap_or('?')}}\"")
+                format!("\"{{Char.try_from_code(65+abs({i})%26).unwrap_or('?')}}\"")
             }
             _ => self.field_access(&Ty::Str, d, sc).unwrap_or_else(|| self.lit_str()),
         }

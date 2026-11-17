@@ -19,7 +19,7 @@ print("total: {total}")
 ```
 
 - No semicolons; braces make blocks. Compact layout, as `siq fmt` writes it: no indentation, no blank lines.
-- `let` binds once, `var` can be reassigned; no shadowing of locals (a local may reuse the name of a module-level function). Types `PascalCase`, values and functions `snake_case`, constants `SCREAMING`.
+- `let` binds once, `var` can be reassigned; no shadowing of locals. Types `PascalCase`, values and functions `snake_case`.
 - `args()`, `arg(i)` (`""` if absent), `print(x)`, `min(a,b)`, `max(a,b)`, `abs(n)`, `gcd(a,b)`, `pow(n,e)` are always in scope. Other modules: `use std.json`, then `json.parse(s)` (`fs env time math json task net http regex csv date cli log url base64 hash compress crypto tls png template`; `siq api std.NAME` lists one).
 - Types: `Int` (64-bit), `Float`, `Bool`, `Char`, `Str`, `List[T]`, `Map[K,V]`, `Set[T]` (ordered), `Opt[T]` (`some(x)`, `none`), `Res[T,E]` (`ok(x)`, `err(e)`), tuples `(A,B)`.
 - No implicit conversions: `n.to[Float]()`; write `2.0`, not `2`. `"n={n}"` interpolates; `\{` is a literal brace. `**` is the power (`Int**Int`, `Float**Int`, `Float**Float`); `a+b` joins two `Str` or two lists.
@@ -27,7 +27,7 @@ print("total: {total}")
 - Everything is an expression; a block's last expression is its value. `for x in xs`, `for i in 0..n` (`0..=n` includes `n`), `while`, `loop`, `break`, `continue`, `return`. Logic is `and`, `or`, `not`; comparisons do not chain.
 - Tuples: `(a,b)=(b,a+b)`, `for (i,x) in xs.enumerate()`. Slices `s[a..b]`, `xs[a..b]`.
 - Closures `|x| x+1`; `_` in a call argument makes one: `xs.map(_*2)`, `xs.filter(_>3)`, `xs.fold(0,_+_)`.
-- `mut p:T` parameters change the caller's `var`; the call says `f(mut x)`.
+- `mut p:T` parameters change the caller's `var`; the call says `f(mut x)`. A closure copies what it captures: changing an outer `var` in it is E0483 (use `Shared`).
 
 ```siqod
 @derive(Eq,Show)
@@ -58,16 +58,16 @@ area(Shape.Rect{w:q.x,h:q.y})+half("8").unwrap_or(0)
 ```
 
 - `match` covers every case (`_` matches the rest; guards `x if x>0=>`). `?` returns early on `none` or `err`. `impl Point{ fn len(self)->Int{..} }` adds methods.
-- A `pub` function lists its effects after the return type: `fn f()->Str!fs!panic` (`!io !fs !net !env !time !async !panic`; `unwrap`, `expect`, `assert` need `!panic`). `main` needs none.
-- `test"name"{ assert f(1)==2 }` blocks run with `siq test f.sq`. `siq topic list`: collections, text, errors, testing, tasks, net, ffi, simd, targets, packages, ui.
+- A `pub` function lists its effects after the return type: `fn f()->Str!fs!panic` (`!io !fs !net !env !time !async !panic`; `print` is `!io`; `unwrap`, `expect`, `assert` need `!panic`). A list must be complete; `main` needs none.
+- `test"name"{ assert f(1)==2 }` blocks run with `siq test f.sq`. `siq topic list`.
 
 Library (`siq api std.x` and `siq topic collections|text` list the rest):
 
 ```
 List: len is_empty push pop get contains insert remove reverse sort sorted reversed unique counts runs map filter any all count fold sum prod join(sep) first last enumerate zip index_of take drop windows chunks flat_map max_by min_by sort_by min max xs[i]
 Str:  len chars split(sep) (""=whitespace) trim trim_start trim_end upper lower rev swapcase int int_or(d) parse_int parse_float starts_with ends_with strip_prefix strip_suffix(->Opt) replace repeat find contains pad_left(w) pad_right(w) zfill(w)
-Char: is_digit is_alpha is_upper is_lower upper lower digit code to_str Char.from_code(n)
-Int:  abs min max pow gcd digits radix(b<=36) bin hex   Float: fixed(n) floor ceil round abs powf(y)   Map: get insert remove contains keys values entries m[k] m[k]+=1   OrdMap: Map in insertion order   Set: insert contains remove to_list
+Char: is_digit is_alpha is_upper is_lower upper lower digit code to_str Char.from_code(n)->Char
+Int:  abs min max pow gcd digits radix(b<=36) bin hex   Float: fixed(n) floor ceil round abs powf(y)   Map: get insert remove contains keys values entries m[k](panics if absent) m[k]+=1   OrdMap: Map in insertion order   Set: insert contains remove to_list
 IO:   print(x) io.write(s) io.read_line()->Opt[Str] io.read_all() io.lines() proc.exit(n); `main` may return Res (an err is printed, status 1)
 Opt/Res: unwrap unwrap_or is_some is_none ok_or ok map and_then or_else unwrap_or_else map_err filter(Opt)   List[Str]: ints concat   ranges `a..b` are lists: (1..=n).filter(..).sum()
 ```

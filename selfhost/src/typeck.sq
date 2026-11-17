@@ -22,6 +22,8 @@ pub env:tyctx.Env
 pub bounds:Map[Str,List[Str]]
 // Deferred "type implements trait" checks, solved when the context is popped.
 pub obligations:List[(types.Ty,Str,ast.Span)]
+// For a closure: the offset where it starts (a local declared before it is captured, by value), else -1.
+pub cap_from:Int
 }
 pub enum Pending{
 // A method called on a receiver whose type was not known yet: the callee `e`, the method name, the receiver
@@ -1061,6 +1063,8 @@ if self.rlocals[l].kw>=0{
 d.fix(self.rlocals[l].kw,self.rlocals[l].kw+3,"var")
 }
 self.cx.findings.push(d)
+}else{
+self.captured_change(self.rlocals[l].lo,n,place.span,"assigns to")
 }
 }
 some(_)=>self.err("E0408",place.span.lo,place.span.hi,"cannot assign to `{n}`: only local variables can be assigned")
@@ -1413,15 +1417,10 @@ types.Ty.TStr
 }
 CharLit(c)=>{
 // A `Char` where a text is wanted: the fix is the string literal of that character.
-match Char.from_code(c){
-some(ch)=>{
-if c>=32 and c!=127{
-let t="{ch}"
+if c>=32 and c!=127 and c<=1114111 and not(c>=55296 and c<=57343){
+let t="{Char.from_code_unchecked(c)}"
 let spelled=if t=="\""{"\"\\\"\""}else if t=="\\"{"\"\\\\\""}else if t=="\{"{"\"\\\{\""}else{"\"{t}\""}
 let _p=self.char_lits.insert(e.span.lo,(e.span.hi,spelled))
-}
-}
-none=>{}
 }
 types.Ty.TChar
 }
@@ -3031,9 +3030,9 @@ _=>{}
 }
 none
 }
-// E0216: the fields are private to the module of the struct unless they are `pub`. The first report of a struct of the
-// package carries the fix that puts `pub` before every private field of it (the patch lies in the struct's file and
-// names it); the later reports of the same struct carry none, so that applying every fix does not write `pub` twice.
+// E0216: a field marked `priv` is private to the module of the struct. The first report of a struct of the
+// package carries the fix that removes `priv` from every private field of it (the patch lies in the struct's file and
+// names it); the later reports of the same struct carry none, so that applying every fix does not remove it twice.
 fn report_private(mut self,id:Int,at:ast.Span,msg:Str,tail:Str){
 var d=diag.error("E0216",at.lo,at.hi,msg)
 var names:List[Str]=[]
@@ -3051,7 +3050,7 @@ self.private_seen.push(id)
 for f in sd.fields{
 match f.vis{
 Private=>{
-d.fix(f.name.span.lo,f.name.span.lo,"pub ")
+d.fix(f.priv_at,f.name.span.lo,"")
 names.push(f.name.name)
 }
 _=>{}
@@ -3065,9 +3064,9 @@ _=>{}
 none=>{}
 }
 if names.is_empty(){
-d.note("fields are private to the module of their struct unless marked `pub`{tail}")
+d.note("a field marked `priv` is private to the module of its struct{tail}")
 }else{
-d.note("fields are private to the module of their struct unless marked `pub`: the fix marks {names.join(", ")} `pub` in the struct; or use the module's functions")
+d.note("a field marked `priv` is private to the module of its struct: the fix removes `priv` from {names.join(", ")}; or use the module's functions")
 }
 self.cx.findings.push(d)
 }
@@ -3637,6 +3636,18 @@ none=>{}
 }
 out
 }
+// A closure holds a copy of what it captures: a change to a variable declared outside it is lost when it returns.
+fn captured_change(mut self,decl:Int,name:Str,span:ast.Span,what:Str){
+if self.fcx.is_empty(){
+return
+}
+let from=self.fcx[self.cur()].cap_from
+if from>=0 and decl<from{
+var d=diag.error("E0483",span.lo,span.hi,"the closure {what} `{name}`, a variable declared outside it, and closures capture by value: the change is lost")
+d.note("keep the state in a `Shared` (`s.update(|v| ...)`, `s.modify(|v| ...)`), or do the work in a loop instead of a closure")
+self.cx.findings.push(d)
+}
+}
 fn check_mut_receiver(mut self,base:ast.Expr,method:Str){
 var root=base
 loop{
@@ -3656,8 +3667,13 @@ var d=diag.error("E0426",base.span.lo,base.span.hi,"`{method}` changes `{n}`, bu
 d.note("declare it with `var {n} = ...` (or take it as `mut {n}: T`)")
 if self.rlocals[l].kw>=0{
 d.fix(self.rlocals[l].kw,self.rlocals[l].kw+3,"var")
+}else if self.rlocals[l].param{
+d.fix(self.rlocals[l].lo,self.rlocals[l].lo,"mut ")
+d.note("a `mut` parameter is passed as `f(mut x)` with `x` a `var`")
 }
 self.cx.findings.push(d)
+}else{
+self.captured_change(self.rlocals[l].lo,n,base.span,"calls `{method}` on")
 }
 }
 _=>{}
@@ -3738,7 +3754,11 @@ if not self.fcx.is_empty(){
 outer_self=self.fcx[self.cur()].self_ty
 outer_bounds=self.fcx[self.cur()].bounds
 }
-self.fcx.push(FnCtx{ret:rt,loops:[],self_ty:outer_self,self_mutable:false,env:self.cur_env(),bounds:outer_bounds,obligations:[]})
+var cap_from=body.span.lo
+if not params.is_empty()and params[0].name.span.lo<cap_from{
+cap_from=params[0].name.span.lo
+}
+self.fcx.push(FnCtx{ret:rt,loops:[],self_ty:outer_self,self_mutable:false,env:self.cur_env(),bounds:outer_bounds,obligations:[],cap_from:cap_from})
 let _b=self.check_expr(body,some(rt))
 self.pop_fcx()
 types.Ty.TFn(ptys,rt,effects)
@@ -4309,7 +4329,7 @@ fn no_env(self)->tyctx.Env{
 tyctx.Env{generics:[],effect_params:[],self_ty:none}
 }
 fn push_fcx(mut self,ret:types.Ty,self_ty:Opt[types.Ty],self_mutable:Bool,env:tyctx.Env,bounds:Map[Str,List[Str]]){
-self.fcx.push(FnCtx{ret:ret,loops:[],self_ty:self_ty,self_mutable:self_mutable,env:env,bounds:bounds,obligations:[]})
+self.fcx.push(FnCtx{ret:ret,loops:[],self_ty:self_ty,self_mutable:self_mutable,env:env,bounds:bounds,obligations:[],cap_from:-1})
 }
 fn check_const(mut self,c:ast.ConstDecl,env:Opt[tyctx.Env]){
 var declared:Opt[types.Ty]=none
@@ -4835,9 +4855,10 @@ out.push(if quote==34{"\""}else{"'"})
 Str.join_all(out)
 }
 fn char_text(c:Int)->Str{
-match Char.from_code(c){
-some(ch)=>"{ch}"
-none=>""
+if c<0 or c>1114111 or(c>=55296 and c<=57343){
+""
+}else{
+"{Char.from_code_unchecked(c)}"
 }
 }
 fn mentions(e:ast.Expr,n:Str)->Bool{

@@ -2,7 +2,7 @@
 
 Everything needed to write correct Siqod; each `siqod` block compiles. A compiler error's fix is usually exact.
 
-Layers: `siq topic` prints the core (about 1,300 tokens), `siq topic NAME` a sheet with the detail (`siq topic list`: collections, text, errors, testing, tasks, net, ffi, simd, targets, packages, ui), `siq topic full` this document.
+Layers: `siq topic` prints the core (about 1,300 tokens), `siq topic NAME` a sheet with the detail (`siq topic list`), `siq topic full` this document.
 
 ## Program
 
@@ -17,11 +17,10 @@ i+=1
 
 Top-level statements are the body of `main` (then no `fn main`); items may come before or after them.
 
-- A file is a module. `main` is the entry point; it needs no `pub` and no effect list. `siq run file.sq -- args`, `siq build file.sq` (`--target wasm`, `android`, `ios-sim`, ...: `siq topic targets`).
+- A file is a module. `main` is the entry point; it needs no `pub` and no effect list. `siq run file.sq -- args`, `siq build file.sq` (`--target wasm`, ...: `siq topic targets`).
 - Always in scope: `print(value)` (any `Show` value), `args()`, `arg(i)` (`""` when absent), `min(a,b)`, `max(a,b)`, `abs(n)`, `gcd(a,b)`, `pow(n,e)`; `io.` and `env.` members need no `use`. A local may take these names.
 - `use std.<module>` imports a library module; members are reached as `module.name`. In a package, `use pkg.net.http` imports `src/net/http.sq`; only its `pub` items are visible.
 - No semicolons: a newline ends a statement. Braces delimit blocks. Write code in the compact layout shown in every block (`siq fmt` makes it): no indentation, no blank lines, a space only where two tokens would otherwise merge (`a+b==c`, `f(x,y)`, `if x{`, `}else{`, but `let x`).
-- Comments: `//`, `///` (documentation).
 - A line continues when it ends with an operator, `,`, `=`, `->` or `=>`, or the next starts with `.`.
 
 ## Names
@@ -39,7 +38,7 @@ No shadowing (`let x` twice is an error; a local may reuse a function's name). U
 | `Bool`, `Char` | `true`, `'a'` |
 | `Str` | UTF-8 text, immutable |
 | `Bytes` | raw bytes: `s.to_bytes()`, `Bytes.of([0, 255])`, `b[i]` (an `Int`), `b[a..b]`, `len()`, `plus(c)`, `text() -> Opt[Str]`; `comptime embed("f.png")`: a file |
-| `Buf[T]` | packed numbers (`U8`, `F32`, ...), mutable: `Buf.new(n)`, `b[i] = x`, `b[a..b]`, `fill(x)`, `to_bytes()` |
+| `Buf[T]` | packed mutable numbers (`U8`, `F32`): `Buf.new(n)`, `b[i] = x`, `fill(x)`, `to_bytes()` |
 | `List[T]` | `[1, 2, 3]` |
 | `Map[K, V]`, `Set[T]` | ordered by key; `K` and `T` need `Ord` |
 | `Opt[T]` | `some(x)` or `none` |
@@ -50,7 +49,6 @@ No shadowing (`let x` twice is an error; a local may reuse a function's name). U
 - No implicit conversions. Convert numbers with `x.to[Float]()`: floats truncate; a value that does not fit panics.
 - Integer literals never become floats (`2.0`, not `2`). Overflow, division by zero and out-of-bounds indexing panic; `a.wrap_add(b)`, `wrap_sub`, `wrap_mul` wrap instead.
 - `a + b` joins two `Str` or two lists, `s * n` and `n * xs` repeat, `a ** n` is the power (`Int ** Int`, `Float ** Int` or `Float`; `-2 ** 2` is `-4`; an `Int` exponent below 0 panics).
-- Floats print shortest: `0.1`, `1.0`, `1e16`.
 - Strings interpolate: `"total: {a + b}"`; `\{` is a literal brace (`"a\{2,5}"`). Strings inside braces need no escaping: `"{xs.join(", ")}"`.
 - `let` binds once; `var` can be reassigned (`=`, `+=`, `-=`, `*=`, `/=`, `%=`).
 - Tuple assignment changes several places at once, the right side first: `(a, b) = (b, a + b)`, `(xs[i], xs[j]) = (xs[j], xs[i])`.
@@ -114,6 +112,7 @@ twice(inc,c)+add(1,2)
 - Closures: `|x| x + 1`, `|a, b| { ... }`, `|| 0`. Their type is written `|Int| -> Int`.
 - `_` inside a call argument makes the argument a closure: `xs.map(_ * 2)`, `xs.filter(_ > 3)`, `xs.sort_by(_.len())`, `xs.fold(0, _ + _)` (each `_` is the next parameter). Elsewhere `_` is an error (E0113), but in patterns it ignores a value.
 - A closure parameter may destructure a tuple: `pairs.map(|(i, x)| i * x)`.
+- A closure holds a copy of what it captures: changing an outer `var` inside it is E0483. Use a `Shared` for shared state.
 
 ## Structs, enums, matching
 
@@ -147,7 +146,7 @@ total+origin_distance(p)
 
 - Construct variants qualified: `Shape.Circle(1.0)`. Inside `match`, variants may be unqualified.
 - `match` must cover every case; the compiler names missing patterns. Guards: `x if x > 0 => ...`. `_` matches anything.
-- Update a field of a `var`: `p.x = 1.0`. Fields are private to their module unless `pub`.
+- Update a field of a `var`: `p.x = 1.0`. A field is public unless written `priv name: T` (private to its module).
 - `@derive(Eq, Ord, Hash, Show, Clone, Default, Json)` implements standard traits.
 
 ## Traits and generics
@@ -207,7 +206,7 @@ ok(lines[0])
 - Failure is `Res[T, E]` or `Opt[T]`; there are no exceptions.
 - `?` returns early with the error (in a function returning `Res`) or `none` (returning `Opt`).
 - `x.unwrap()`, `x.expect("why")` panic on failure and need `!panic`; `unwrap_or(d)` does not.
-- An `Opt` or `Res` is not put into text or `print`ed (E0482): write `"{x.unwrap_or(0)}"` or `"{x.show()}"` (`some(3)`). A method of the `T` inside (`Opt[Char]`, `.to_str()`) needs `.unwrap()` or `?` first.
+- An `Opt` or `Res` is not put into text or `print`ed (E0482): write `"{x.unwrap_or(0)}"` or `"{x.show()}"` (`some(3)`). A method of the `T` inside needs `.unwrap()` or `?` first.
 - An unused `Res` is an error: handle it, use `?`, or write `let _ = f()`.
 
 ## Effects
@@ -228,7 +227,7 @@ A function lists its effects after its return type: `fn f() -> Int !io !panic`.
 
 - `with v{...}` runs the block, then `v.exit()` (trait `Scope`) on any way out.
 - Tests replace effects: `with fs=fs.memory(){...}`, `net.fake(routes)`, `time.fixed(ms)`.
-- A function with no effects is pure. Public functions declare their effects; private ones may omit them and have them inferred.
+- A function with no effects is pure. Public functions declare all their effects (`print` is `!io`); a private one may omit the list and have it inferred, but a list given must be complete.
 - Effect variables (lowercase generics) serve pure and effectful callers: `fn apply[e](f: || -> Int !e) -> Int !e`.
 
 ## Contracts and tests
@@ -279,8 +278,8 @@ List[T]:  with_capacity(n)  len()  is_empty()  push(x)  pop() -> Opt[T]  get(i) 
 Str:      len()  is_empty()  contains(s)  upper()  lower()  trim()  trim_start()  trim_end()  strip_prefix(p)  strip_suffix(s) -> Opt[Str]  split(sep) -> List[Str]
           chars() -> List[Char]  rev()  swapcase()  int()  parse_int() -> Opt[Int]  int_or(d)  parse_float()  float_or(d)  pad_left(w)  pad_right(w)  zfill(w)
           starts_with(s)  ends_with(s)  replace(from, to)  repeat(n)  find(s) -> Opt[Int]
-Char:     is_digit()  is_alpha()  is_space()  is_upper()  is_lower()  upper()  lower()  swapcase()  digit() -> Int  code() -> Int  Char.from_code(n) -> Opt[Char]
-Map[K,V]: Map.new()  len()  m[k] (panics if absent)  m[k] = v  m[k] += d (starts at 0, "" or [])  get(k) -> Opt[V]  contains(k)  insert(k, v) -> Opt[V]
+Char:     is_digit()  is_alpha()  is_space()  is_upper()  is_lower()  upper()  lower()  swapcase()  digit() -> Int  code() -> Int  Char.from_code(n) -> Char  Char.try_from_code(n) -> Opt[Char]
+Map[K,V]: Map.new()  len()  m[k] read (panics if absent, not 0: `get(k).unwrap_or(0)`)  m[k] = v  m[k] += d (starts at 0, "" or [])  get(k) -> Opt[V]  contains(k)  insert(k, v) -> Opt[V]
           remove(k) -> Opt[V]  keys()  values()  entries() -> List[(K, V)]
 Set[T]:   Set.new()  len()  contains(x)  insert(x) -> Bool  remove(x) -> Bool  to_list()
 Opt[T]:   unwrap()  expect(why)  unwrap_or(x)  is_some()  is_none()  ok_or(e)  map(f)  and_then(f)  unwrap_or_else(f)  filter(f)
@@ -301,7 +300,7 @@ Use these, not loops: `xs.sum()`, `xs.prod()`, `xs.max_by(_.len())`, `xs.sort_by
 | `std.env` | `args() -> List[Str]`, `get(name) -> Opt[Str]` |
 | `std.fs` | `read_text`, `write_text`, `append_text`, `read_bytes`, `write_bytes`, `remove`, `create_dir`, `list_dir` (all `Res[_, fs.Err]`), `exists(path) -> Bool`; `fs.Err` is `NotFound(path)`, `Denied(path)`, `Exists(path)`, `Other(path, message)` |
 | `std.time` | `now() -> time.Instant`, `elapsed(start) -> time.Duration`, `unix_millis()`, `sleep(d)` (all `!time`); `time.Duration.from_secs(n)` / `from_millis`, `d.secs()` / `millis()`, `plus`, `minus`; `later.since(earlier)` |
-| `std.json` | `parse(text) -> Res[json.Value, json.Err]`, `print(v) -> Str`; `encode(x) -> Str`, `decode[T](text) -> Res[T, json.Err]` for types with `@derive(Json)`, numbers, `Bool`, `Str`, lists, `Opt`; `json.Value` is `Null`, `Boolean(b)`, `Number(x)`, `Text(s)`, `Items(xs)`, `Fields(members)` with `get(key)`, `at(i)`, `as_int()`, `as_float()`, `as_text()`, `as_bool()` |
+| `std.json` | `parse(text) -> Res[json.Value, json.Err]`, `print(v) -> Str`; `encode(x) -> Str`, `decode[T](text) -> Res[T, json.Err]` for types with `@derive(Json)`, numbers, `Bool`, `Str`, lists, `Opt`; `json.Value` is `Null`, `Boolean(b)`, `Number(x)`, `Text(s)`, `Items(xs)`, `Fields(members)` (`json.Value.Null` in an expression) with `get(key)`, `at(i)`, `as_int()`, `as_float()`, `as_text()`, `as_bool()` |
 | `std.task` | `task.scope(\|s\| ...)` waits for its tasks; `s.spawn(\|\| ...)`, `h.join()`; `task.channel()`, `task.channel_bounded(n)`; `par_map`. Waiting needs `!async`: `siq topic tasks` |
 | `std.math` | `PI`, `E`, `clamp`, `abs_float`, `sqrt` |
 | `std.net` | `connect(host, port)`, `listen(host, port)`; `c.read()`, `c.read_line()`, `write(s)`, `write_line(s)`, `close()`; `l.accept()`: `siq topic net` |
@@ -346,6 +345,5 @@ cbrt(x)+sum.to[Float]()
 | `let x = 1` then `let x = 2` | `var x = 1` then `x = 2`, or a new name |
 | `let f: Float = n` with `n: Int` | `let f = n.to[Float]()` |
 | `"n=" + n` with `n: Int` | `"n={n}"` (`+` joins only two `Str`) |
-| `a ** 0.5`, `2.0 ** x` with `x: Float` | `**` takes an `Int` exponent; there is no float power |
 | `x.to_string()`, `s.parse::<Int>()`, `n.digits(2)` | `"{x}"`, `s.int()`, `n.radix(2)` |
-| `var ok = true` | another name: `some`, `none`, `ok`, `err`, `panic`, `todo` are built in |
+| `var none = true` | another name: `none`, `panic`, `todo` are built in |
