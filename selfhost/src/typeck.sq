@@ -24,6 +24,8 @@ pub bounds:Map[Str,List[Str]]
 pub obligations:List[(types.Ty,Str,ast.Span)]
 // For a closure: the offset where it starts (a local declared before it is captured, by value), else -1.
 pub cap_from:Int
+// For a closure: the offset of its body (the key of the closure), else -1.
+pub ckey:Int
 }
 pub enum Pending{
 // A method called on a receiver whose type was not known yet: the callee `e`, the method name, the receiver
@@ -112,6 +114,19 @@ pub bare_ok:Map[Int,(Int,Int)]
 pub call_want:Opt[types.Ty]
 // `text.bytes()` where `Bytes` is expected is `text.to_bytes()`: set for the callee being checked.
 pub call_bytes:Bool
+// Changes of variables declared outside a closure (resolved when everything is checked: whether the closure is
+// an argument the callee does not keep decides if it is E0483), the calls that have a closure literal as an
+// argument, and the outer variables each closure changes through a cell (by the key of its body).
+pub cap_changes:List[CapChange]
+pub closure_calls:List[ast.Expr]
+pub byref:Map[Int,List[Int]]
+}
+pub struct CapChange{
+pub chain:List[Int]
+pub local:Int
+pub name:Str
+pub span:ast.Span
+pub what:Str
 }
 pub fn key(lo:Int,hi:Int)->Int{
 lo*4294967296+hi
@@ -269,7 +284,7 @@ var locals:List[Opt[types.Ty]]=[]
 for _l in r.locals{
 locals.push(none)
 }
-Ck{cx:cx,uses:r.uses,rlocals:r.locals,vars:[],kinds:[],locals:locals,expr_types:Map.new(),recorded:[],fcx:[],method_modes:Map.new(),self_modes:Map.new(),method_targets:Map.new(),try_convs:Map.new(),local_types:[],method_generics:[],pending:[],callee:none,closures:[],fn_decls:fn_decls,struct_decls:struct_decls,const_decls:const_decls,bail:false,private_seen:[],char_lits:Map.new(),opaque:[],checked:[],origin:none,bare:r.bare,bare_ok:Map.new(),call_want:none,call_bytes:false}
+Ck{cx:cx,uses:r.uses,rlocals:r.locals,vars:[],kinds:[],locals:locals,expr_types:Map.new(),recorded:[],fcx:[],method_modes:Map.new(),self_modes:Map.new(),method_targets:Map.new(),try_convs:Map.new(),local_types:[],method_generics:[],pending:[],callee:none,closures:[],fn_decls:fn_decls,struct_decls:struct_decls,const_decls:const_decls,bail:false,private_seen:[],char_lits:Map.new(),opaque:[],checked:[],origin:none,bare:r.bare,bare_ok:Map.new(),call_want:none,call_bytes:false,cap_changes:[],closure_calls:[],byref:Map.new()}
 }
 // Whether a value of the type holds a mutable shared cell (`Shared`, `Atomic`, `Ref`, `Arena`, `Pool`) in it.
 fn holds_cell(cx:tyctx.Cx,t:types.Ty,depth:Int)->Bool{
@@ -860,17 +875,8 @@ t
 }
 _=>{
 let t=self.check_expr(e,none)
-if strict and not self.unify(types.Ty.TUnit,t){
-let ts=self.show(t)
-var d=diag.error("E0400",e.span.lo,e.span.hi,"mismatched types: expected `()`, found `{ts}`")
-if fixable{
-d.fix(e.span.lo,e.span.lo,"let _ = ")
-}
-d.note("this value is not used: drop it, or write `let _ = ...` as a statement to discard it on purpose; to return it, declare the result type")
-self.cx.findings.push(d)
-}else{
+// A value that is thrown away is dropped (6.1k); only a `Res` is reported (E0437), by `PDiscarded`.
 self.pending.push(Pending.PDiscarded(t,e.span,self.cur_ret(),fixable))
-}
 t
 }
 }
@@ -1071,7 +1077,7 @@ d.fix(self.rlocals[l].kw,self.rlocals[l].kw+3,"var")
 }
 self.cx.findings.push(d)
 }else{
-self.captured_change(self.rlocals[l].lo,n,place.span,"assigns to")
+self.captured_change(l,n,place.span,"assigns to")
 }
 }
 some(_)=>self.err("E0408",place.span.lo,place.span.hi,"cannot assign to `{n}`: only local variables can be assigned")
@@ -2205,6 +2211,12 @@ let fname=src_text(callee)
 self.err("E0404",e.span.lo,e.span.hi,"`{fname}` takes {params.len()} argument{if params.len()==1{""}else{"s"}}, but {args.len()} were given")
 }
 let modes=self.param_modes(callee)
+if args.any(|a|match a.expr.kind{
+Closure{..}=>true
+_=>false
+}){
+self.closure_calls.push(e)
+}
 for i in 0..args.len(){
 let a=args[i]
 var pt:Opt[types.Ty]=none
@@ -2234,6 +2246,12 @@ ret
 TVar(_)=>{
 // A callee not known yet (a method of a receiver whose type is decided later, a parameter that is
 // called): it is a function of these arguments, and what it returns is decided with it.
+if args.any(|a|match a.expr.kind{
+Closure{..}=>true
+_=>false
+}){
+self.closure_calls.push(e)
+}
 var ats:List[types.Ty]=[]
 for a in args{
 ats.push(self.check_expr(a.expr,none))
@@ -3729,16 +3747,28 @@ none=>{}
 }
 out
 }
-// A closure holds a copy of what it captures: a change to a variable declared outside it is lost when it returns.
-fn captured_change(mut self,decl:Int,name:Str,span:ast.Span,what:Str){
+// A closure holds a copy of what it captures, unless it is an argument the callee does not keep (6.1k): then it changes
+// the variable through a cell for the length of the call. Which one it is is known when the program is checked.
+fn captured_change(mut self,l:Int,name:Str,span:ast.Span,what:Str){
 if self.fcx.is_empty(){
 return
 }
+let decl=self.rlocals[l].lo
 let from=self.fcx[self.cur()].cap_from
 if from>=0 and decl<from{
-var d=diag.error("E0483",span.lo,span.hi,"the closure {what} `{name}`, a variable declared outside it, and closures capture by value: the change is lost")
-d.note("keep the state in a `Shared` (`s.update(|v| ...)`, `s.modify(|v| ...)`), or do the work in a loop instead of a closure")
-self.cx.findings.push(d)
+var chain:List[Int]=[]
+var k=self.cur()
+loop{
+if self.fcx[k].cap_from<0 or decl>=self.fcx[k].cap_from{
+break
+}
+chain.push(self.fcx[k].ckey)
+if k==0{
+break
+}
+k-=1
+}
+self.cap_changes.push(CapChange{chain:chain,local:l,name:name,span:span,what:what})
 }
 }
 fn check_mut_receiver(mut self,base:ast.Expr,method:Str){
@@ -3766,7 +3796,7 @@ d.note("a `mut` parameter is passed as `f(mut x)` with `x` a `var`")
 }
 self.cx.findings.push(d)
 }else{
-self.captured_change(self.rlocals[l].lo,n,base.span,"calls `{method}` on")
+self.captured_change(l,n,base.span,"calls `{method}` on")
 }
 }
 _=>{}
@@ -3851,8 +3881,13 @@ var cap_from=body.span.lo
 if not params.is_empty()and params[0].name.span.lo<cap_from{
 cap_from=params[0].name.span.lo
 }
-self.fcx.push(FnCtx{ret:rt,loops:[],self_ty:outer_self,self_mutable:false,env:self.cur_env(),bounds:outer_bounds,obligations:[],cap_from:cap_from})
+self.fcx.push(FnCtx{ret:rt,loops:[],self_ty:outer_self,self_mutable:false,env:self.cur_env(),bounds:outer_bounds,obligations:[],cap_from:cap_from,ckey:body.span.lo})
+// A closure that must give `()` drops what its body gives (6.1k): `xs.for_each(|x| m.insert(x, 1))`.
+if ret.is_none()and exp_ret.is_some()and self.shallow(rt)==types.Ty.TUnit{
+let _b=self.check_discarded(body,false,false)
+}else{
 let _b=self.check_expr(body,some(rt))
+}
 self.pop_fcx()
 types.Ty.TFn(ptys,rt,effects)
 }
@@ -4345,6 +4380,7 @@ self.vars.set(v,some(t_float()))
 }
 }
 self.check_patterns()
+self.resolve_closures()
 // A bare variant name where no enum was expected is still the unknown name of the resolver.
 for b in self.bare.entries(){
 if not self.bare_ok.contains(b.0){
@@ -4428,7 +4464,7 @@ fn no_env(self)->tyctx.Env{
 tyctx.Env{generics:[],effect_params:[],self_ty:none}
 }
 fn push_fcx(mut self,ret:types.Ty,self_ty:Opt[types.Ty],self_mutable:Bool,env:tyctx.Env,bounds:Map[Str,List[Str]]){
-self.fcx.push(FnCtx{ret:ret,loops:[],self_ty:self_ty,self_mutable:self_mutable,env:env,bounds:bounds,obligations:[],cap_from:-1})
+self.fcx.push(FnCtx{ret:ret,loops:[],self_ty:self_ty,self_mutable:self_mutable,env:env,bounds:bounds,obligations:[],cap_from:-1,ckey:-1})
 }
 fn check_const(mut self,c:ast.ConstDecl,env:Opt[tyctx.Env]){
 var declared:Opt[types.Ty]=none
@@ -4793,6 +4829,285 @@ self.commit(snap,it.span)
 _=>{}
 }
 }
+}
+}
+// ------------------------------------------------------------ closures that change an outer variable (6.1k)
+impl Ck{
+// The function a call goes to, when the checker knows it: a named function, a function of a library module, a method.
+fn callee_fn(self,callee:ast.Expr)->Opt[ast.FnDecl]{
+match callee.kind{
+Ident(_)=>{
+match self.uses.get(callee.span.lo){
+some(Item(i))=>return self.item_fn(i)
+_=>{}
+}
+}
+Index{base,..}=>return self.callee_fn(base)
+Field{base,name}=>{
+match base.kind{
+Ident(_)=>{
+match self.uses.get(base.span.lo){
+some(Import(_))=>{
+match self.uses.get(name.span.lo){
+some(Item(i))=>return self.item_fn(i)
+_=>{}
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+match self.method_targets.get(key(callee.span.lo,callee.span.hi)){
+some(t)=>{
+match t.origin{
+OImpl(i)=>{
+match self.cx.items[self.cx.impls[i].item].kind{
+Impl(im)=>{
+for it in im.items{
+match it.kind{
+Fn(f)=>{
+if f.name.name==t.name{
+// `self` is the first parameter without a type: the call must be written as a method call.
+let has_self=f.params.any(|p|p.ty.is_none())
+if has_self==self.self_modes.contains(key(callee.span.lo,callee.span.hi)){
+return some(f)
+}
+return none
+}
+}
+_=>{}
+}
+}
+}
+_=>{}
+}
+}
+OTrait(_)=>{}
+}
+}
+none=>{}
+}
+}
+_=>{}
+}
+none
+}
+fn item_fn(self,i:Int)->Opt[ast.FnDecl]{
+match self.cx.items[i].kind{
+Fn(f)=>some(f)
+_=>none
+}
+}
+// Does argument `j` of a call to `callee` go to a parameter that the function only calls or passes on to another such
+// parameter (never stores, returns or lets a closure that outlives the call hold)?
+fn arg_not_kept(self,callee:ast.Expr,j:Int,visiting:List[Int])->Bool{
+match self.callee_fn(callee){
+some(f)=>self.param_not_kept(f,j,visiting)
+none=>false
+}
+}
+fn is_local_use(self,x:ast.Expr,l:Int)->Bool{
+match x.kind{
+Ident(_)=>{
+match self.uses.get(x.span.lo){
+some(Local(m))=>m==l
+_=>false
+}
+}
+_=>false
+}
+}
+fn param_not_kept(self,f:ast.FnDecl,j:Int,visiting:List[Int])->Bool{
+var k=0
+var found:Opt[ast.Param]=none
+for q in f.params{
+match q.ty{
+some(_)=>{
+if k==j{
+found=some(q)
+}
+k+=1
+}
+none=>{}
+}
+}
+let param=match found{
+some(x)=>x
+none=>return false
+}
+match param.ty{
+some(t)=>{
+match t.kind{
+Fn{..}=>{}
+_=>return false
+}
+}
+none=>return false
+}
+if param.mode==ast.ParamMode.Own{
+return false
+}
+let body=match f.body{
+some(b)=>b
+none=>return false
+}
+if visiting.contains(f.name.span.lo){
+return true
+}
+var vis=visiting
+vis.push(f.name.span.lo)
+let l=match self.uses.get(param.name.span.lo){
+some(Local(m))=>m
+_=>return false
+}
+let exprs=ast.walk_block(body,[])
+var fine:List[Int]=[]
+var safe:List[ast.Span]=[]
+for x in exprs{
+match x.kind{
+Call{callee,args}=>{
+if self.is_local_use(callee,l){
+fine.push(callee.span.lo)
+}
+for jj in 0..args.len(){
+let a=args[jj].expr
+let direct=self.is_local_use(a,l)
+let lit=match a.kind{
+Closure{..}=>true
+_=>false
+}
+if direct or lit{
+if self.arg_not_kept(callee,jj,vis){
+if direct{
+fine.push(a.span.lo)
+}else{
+safe.push(a.span)
+}
+}
+}
+}
+}
+_=>{}
+}
+}
+for x in exprs{
+match x.kind{
+Ident(_)=>{
+if self.is_local_use(x,l){
+if not fine.contains(x.span.lo){
+return false
+}
+for c in exprs{
+match c.kind{
+Closure{..}=>{
+if c.span.lo<=x.span.lo and x.span.hi<=c.span.hi and not safe.contains(c.span){
+return false
+}
+}
+_=>{}
+}
+}
+}
+}
+StructLit{fields,..}=>{
+for fi in fields{
+if fi.value.is_none(){
+match self.uses.get(fi.name.span.lo){
+some(Local(m))=>{
+if m==l{
+return false
+}
+}
+_=>{}
+}
+}
+}
+}
+_=>{}
+}
+}
+true
+}
+// Is the local `l` named anywhere in `e`?
+fn mentions_local(self,e:ast.Expr,l:Int)->Bool{
+for x in ast.walk(e,[]){
+if self.is_local_use(x,l){
+return true
+}
+}
+false
+}
+// The closures that change an outer variable: those given directly to a parameter the callee does not keep capture
+// it through a cell (`byref`); the receiver and the other arguments of such a call must not be the variable
+// (E0484); any other closure is E0483.
+fn resolve_closures(mut self){
+var safe:Map[Int,ast.Expr]=Map.new()
+for e in self.closure_calls{
+match e.kind{
+Call{callee,args}=>{
+for j in 0..args.len(){
+match args[j].expr.kind{
+Closure{body,..}=>{
+if self.arg_not_kept(callee,j,[]){
+let _p=safe.insert(body.span.lo,e)
+}
+}
+_=>{}
+}
+}
+}
+_=>{}
+}
+}
+for ch in self.cap_changes{
+var ok=ch.chain.all(|k|safe.contains(k))
+if not ok{
+var d=diag.error("E0483",ch.span.lo,ch.span.hi,"the closure {ch.what} `{ch.name}`, a variable declared outside it, and this closure may be kept after the call: it holds a copy, so the change is lost")
+d.note("a closure written directly as an argument to a function that only calls it (`xs.map(|x| ...)`, `task.scope(|s| ...)`) may change an outer `var`; one that is stored, returned or spawned may not: keep the state in a `Shared` (`s.update(|v| ...)`, `s.modify(|v| ...)`), or do the work in a loop instead of a closure")
+self.cx.findings.push(d)
+continue
+}
+for k in ch.chain{
+let call=match safe.get(k){
+some(c)=>c
+none=>continue
+}
+match call.kind{
+Call{callee,args}=>{
+var shared=self.mentions_local(callee,ch.local)
+for a in args{
+let is_lit=match a.expr.kind{
+Closure{body,..}=>body.span.lo==k
+_=>false
+}
+if not is_lit and self.mentions_local(a.expr,ch.local){
+shared=true
+}
+}
+if shared{
+ok=false
+}
+}
+_=>{}
+}
+}
+if not ok{
+var d=diag.error("E0484",ch.span.lo,ch.span.hi,"the closure {ch.what} `{ch.name}`, and `{ch.name}` is also part of the call the closure is given to")
+d.note("the call borrows `{ch.name}` for the closure while it runs, so the receiver and the other arguments must not be `{ch.name}`: copy it first (`let c = {ch.name}`) or do the work in a loop")
+self.cx.findings.push(d)
+continue
+}
+for k in ch.chain{
+var ls=self.byref.get(k).unwrap_or([])
+if not ls.contains(ch.local){
+ls.push(ch.local)
+let _p=self.byref.insert(k,ls)
+}
+}
+}
+self.cap_changes=[]
+self.closure_calls=[]
 }
 }
 /// What the checker infers for a file, in the line format of `siq typeck`, plus `S lo hi` for each

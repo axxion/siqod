@@ -3,7 +3,8 @@
     python score.py RESULTS_ROOT [--csv PREFIX] [--keep-violations] [--matrix] [--tasks 001,002,...]
     python score.py --synthetic DIR [--tasks 100] [--seed 1]      write synthetic result.json files, then score them
 
-RESULTS_ROOT is the folder given to prepare_run.py: every `*/*/*/result.json` below it is one run (model/lang/task).
+RESULTS_ROOT is the folder given to prepare_run.py: every `*/*/*/result.json` below it is one run (model/lang/task, or
+model/lang/task#K for sample K when plan.py --samples N made several runs of a task: the tables count every sample).
 Tables, per language and per model (and per language over all models):
   first-try %        the first check passed every case (Wilson 95% interval)
   within-3 %         some check of the 4 passed every case
@@ -263,9 +264,22 @@ def summary_rows(runs):
     return rows
 
 
+def show_cell(samples):
+    """One sample: its code. Several samples of the task (directories TASK#K): the number that passed on the first try, `2/3`."""
+    if not samples:
+        return "."
+    if len(samples) == 1:
+        return samples[0][0]
+    return f"{sum(1 for _, ft in samples if ft)}/{len(samples)}"
+
+
 def print_tables(runs, matrix, out):
     P = lambda s="": print(s, file=out)
     models = sorted({r["model"] for r in runs})
+    per = collections.Counter((r["task"], r["lang"], r["model"]) for r in runs)
+    if per and max(per.values()) > 1:
+        P(f"{max(per.values())} samples per task at most: the rates below count every sample as a run (Wilson intervals over all of them); "
+          "the per-task matrix shows first-try passes / samples")
     P(f"{len(runs)} runs, {len({r['task'] for r in runs})} tasks, languages {sorted({r['lang'] for r in runs}, key=LANGS.index)}, models {models}")
     rows = summary_rows(runs)
     P("\nSolving (per language and model; ALL = every model together)")
@@ -300,11 +314,11 @@ def print_tables(runs, matrix, out):
                 c = "x"
             else:
                 c = "c"
-            cell[(r["task"], r["lang"], r["model"])] = c
+            cell.setdefault((r["task"], r["lang"], r["model"]), []).append((c, bool(r["first_pass"])))
         P("\nPer task: 1 first try, 2-4 solved at that check, x compiled but wrong, c never compiled, . no run")
         P(f"{'task':22}" + " ".join(f"{l[:2]}/{m[:6]:6}" for l, m in cols))
         for t in sorted({r["task"] for r in runs}):
-            P(f"{t:22}" + " ".join(f"{cell.get((t, l, m), '.'):^9}" for l, m in cols))
+            P(f"{t:22}" + " ".join(f"{show_cell(cell.get((t, l, m), [])):^9}" for l, m in cols))
 
 
 def write_csv(runs, prefix):

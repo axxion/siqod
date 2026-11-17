@@ -12,6 +12,10 @@
 //! - `auto_use`, `partial_effects`, `bare_variant`, `to_str` (6.1j): library modules with no `use`, a partial effect list on a private
 //!   function, `pub fn main` and a private method that print, a bare variant where the enum is known, `x.to_str()` and
 //!   `text.bytes()` for `Bytes`: each must check with no diagnostic at all
+//! - `closure_outer_vars`, `discarded_values` (6.1k): a closure given directly to a function that only calls it changes a `var` declared
+//!   outside it (`for_each`, `sort_by`, `any`, `fold`, `task.scope`, a function of the program, nested closures, `return` inside,
+//!   `|x| total += x`); a function or closure that gives nothing ends in a value, which is dropped; `pub fn` with `unwrap` and an
+//!   index; `Int.zfill`
 //! - `model_guesses`: `p: mut T` for `mut p: T`, `Char.from_code(n)` as a `Char`, `s[a..]` on text, fields public without a marker
 
 mod common;
@@ -30,6 +34,8 @@ fn cases() -> Vec<(&'static str, &'static str, &'static str)> {
         ("partial_effects", include_str!("first_try/partial_effects.sq"), include_str!("first_try/partial_effects.out")),
         ("bare_variant", include_str!("first_try/bare_variant.sq"), include_str!("first_try/bare_variant.out")),
         ("to_str", include_str!("first_try/to_str.sq"), include_str!("first_try/to_str.out")),
+        ("closure_outer_vars", include_str!("first_try/closure_outer_vars.sq"), include_str!("first_try/closure_outer_vars.out")),
+        ("discarded_values", include_str!("first_try/discarded_values.sq"), include_str!("first_try/discarded_values.out")),
     ]
 }
 
@@ -37,7 +43,7 @@ fn cases() -> Vec<(&'static str, &'static str, &'static str)> {
 #[test]
 fn the_guesses_check_with_zero_diagnostics() {
     for (name, src, _) in cases() {
-        if ["auto_use", "partial_effects", "bare_variant", "to_str"].contains(&name) {
+        if ["auto_use", "partial_effects", "bare_variant", "to_str", "closure_outer_vars", "discarded_values"].contains(&name) {
             let found = common::findings(&src.replace("
 ", "
 "));
@@ -133,4 +139,23 @@ fn what_the_native_backend_cannot_compile_has_a_code() {
 ";
     let err = common::build_exe("unknown_index", src, &[]).expect_err("the index of an unknown type is not compiled");
     assert!(err.contains("error[E0481]") && err.contains("siq explain E0481"), "{err}");
+}
+
+/// 6.1k: what stays an error. A closure the callee keeps holds a copy (E0483); the receiver or another argument of the
+/// call must not be the variable the closure changes (E0484); a dropped `Res` is E0437, with `?` as the fix when the
+/// function returns a `Res`; a panic in a `pub fn` needs no `!panic`.
+#[test]
+fn what_stays_an_error_after_6_1k() {
+    let kept = common::codes("fn keep(f: || -> Int) -> List[|| -> Int] {\n    [f]\n}\n\nfn main() {\n    var n = 0\n    let k = keep(|| {\n        n += 1\n        n\n    })\n    print(k.len())\n}\n");
+    assert_eq!(kept, vec!["E0483".to_string()], "{kept:?}");
+    let held = common::codes("fn main() {\n    var n = 0\n    let f = || {\n        n += 1\n        n\n    }\n    print(f())\n}\n");
+    assert_eq!(held, vec!["E0483".to_string()], "{held:?}");
+    let spawned = common::codes("fn main() {\n    var n = 0\n    task.scope(|s| {\n        s.spawn(|| {\n            n += 1\n        })\n    })\n    print(n)\n}\n");
+    assert!(spawned.contains(&"E0483".to_string()), "{spawned:?}");
+    let shared = common::codes("fn main() {\n    var xs = [1, 2]\n    let a = xs.map(|x| {\n        xs.push(x)\n        x\n    })\n    print(a)\n}\n");
+    assert_eq!(shared, vec!["E0484".to_string()], "{shared:?}");
+    let res = common::codes("fn h() -> Res[Int, Str] {\n    ok(1)\n}\n\nfn f() {\n    h()\n}\n\nfn g() -> Res[Int, Str] {\n    h()\n    ok(2)\n}\n\nfn main() {\n    f()\n    print(g().show())\n}\n");
+    assert_eq!(res, vec!["E0437".to_string(), "E0437".to_string()], "{res:?}");
+    let panics = common::codes("pub fn first(xs: List[Int]) -> Int {\n    xs.max().unwrap()\n}\n\nfn main() {\n    print(first([1]))\n}\n");
+    assert!(panics.is_empty(), "{panics:?}");
 }

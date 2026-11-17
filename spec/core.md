@@ -27,7 +27,7 @@ print("total: {total}")
 - Everything is an expression; a block's last expression is its value. `for x in xs`, `for i in 0..n` (`0..=n` includes `n`), `while`, `loop`, `break`, `continue`, `return`. Comparisons do not chain.
 - Tuples: `(a,b)=(b,a+b)`, `for (i,x) in xs.enumerate()`. Slices `s[a..b]`, `xs[a..b]`.
 - Closures `|x| x+1`; `_` in a call argument makes one: `xs.map(_*2)`, `xs.filter(_>3)`, `xs.fold(0,_+_)`.
-- `mut p:T` parameters change the caller's `var`; the call says `f(mut x)`. A closure copies what it captures: changing an outer `var` in it is E0483 (use `Shared`).
+- `mut p:T` parameters change the caller's `var`; the call says `f(mut x)`. A closure given as an argument may change an outer `var` (`xs.for_each(|x| n+=x)`); a kept one (stored, returned, spawned) copies it: E0483.
 
 ```siqod
 @derive(Eq,Show)
@@ -58,7 +58,7 @@ area(Shape.Rect{w:q.x,h:q.y})+half("8").unwrap_or(0)
 ```
 
 - `match` covers every case (`_` matches the rest; guards `x if x>0=>`). `?` returns early on `none` or `err`. `impl Point{ fn len(self)->Int{..} }` adds methods.
-- A `pub` function lists its effects after the return type: `fn f()->Str!fs!panic` (`!stdio !fs !net !env !time !async !panic`; `!io` is the first six; `print` is `!stdio`; `unwrap`, `expect`, `assert` need `!panic`). A `pub` list must be complete; private functions and `main` are inferred (a list there is a minimum).
+- A `pub` function lists its effects after the return type: `fn f()->Str!fs` (`!stdio !fs !net !env !time !async`; `!io` is the first six; `print` is `!stdio`; `!panic` is inferred). A `pub` list must be complete; private functions and `main` are inferred (a list there is a minimum).
 - `test"name"{ assert f(1)==2 }` blocks run with `siq test f.sq`. `siq topic list`.
 
 Library (`siq api std.x` and `siq topic collections|text` list the rest):

@@ -117,7 +117,8 @@ fn friction_diagnostics_explain_themselves() {
     assert!(codes("pub fn f() !async {\n    print(1)\n}\n").iter().any(|c| c == "E0440"));
     let notes = |src: &str| -> String { common::check_json(src).iter().map(|d| d.to_json()).collect::<Vec<_>>().join(" ") };
     let panic = notes("pub fn f(x: Opt[Int]) -> Int !io {\n    x.unwrap()\n}\n");
-    assert!(panic.contains("E0440") && panic.contains("`!panic`") && panic.contains("unwrap_or"), "{panic}");
+    // `!panic` is inferred and never required in a signature (6.1k): a panic is a bug, not a capability.
+    assert!(!panic.contains("E0440"), "{panic}");
     let under = notes("pub fn f(xs: List[Int]) -> List[Int] {\n    xs.map(_ * _)\n}\n");
     assert!(under.contains("E0400") && under.contains("each `_` in a call argument is a new parameter"), "{under}");
     assert!(codes("pub fn f(xs: List[Int]) -> Int {\n    xs.fold(0, _ + _)\n}\n").is_empty());

@@ -82,7 +82,8 @@ def finish(run, agent, violation, perf_os=None, repeat=2):
         checks = [r for r in read_jsonl(os.path.join(log, "checks.jsonl")) if r["role"] == "check" and not r.get("refused")]
     is_large = meta.get("set") == "large"
     res = {"set": meta.get("set", "small"), "category": meta.get("category"), "os": meta.get("os"),
-           "task": meta["task"], "slug": meta["slug"], "lang": meta["lang"], "model": meta["model"], "checks": len(checks),
+           "task": meta["task"], "sample": meta.get("sample"), "slug": meta["slug"], "lang": meta["lang"], "model": meta["model"],
+           "checks": len(checks),
            "implicit_first_check": implicit, "violation": violation, "agent": agent}
     results = [c["result"] for c in checks]
     n = results[0]["cases_total"] if results else 0

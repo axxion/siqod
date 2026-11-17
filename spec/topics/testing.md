@@ -36,7 +36,7 @@ print(isqrt(99))
 ```
 
 - `test "name" { }`; `prop "name" (x: T) { }` gets 100 generated inputs seeded by the name (every run is the same); a failing input is shrunk and reported (`falsified by xs = [0, 0, 0]`).
-- `assert cond` needs `!panic` outside tests.
+- `assert cond` may panic (`!panic` is inferred).
 - `requires` / `ensures` / `invariant` are checked at compile time for constant inputs and at run time otherwise. Contracts must be pure.
 - Replace effects in a test: `with fs=fs.memory(){...}`, `net.fake(routes)`, `time.fixed(ms)`.
 - `siq test --json` reports each test as data; `siq test std.net` runs a library module's tests.

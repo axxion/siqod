@@ -71,6 +71,10 @@ pub preds:List[List[Int]]
 pub loops:List[LoopCtx]
 pub defers:List[List[ast.Expr]]
 pub mut_vars:List[Int]
+// A closure that changes outer variables through cells (6.1k): (variable, cell value) to put back when it returns.
+pub cells:List[(Int,Int)]
+// In the function that makes such closures: (local, cell) to read back into the variable once the call is done.
+pub pcells:List[(Int,Int)]
 pub ens:List[ast.Ensures]
 pub temps:Int
 // The index of the field or variant each `comptime for` binding stands for, by local.
@@ -213,147 +217,15 @@ out
 fn new_fs(f:sir.Func,subst:Map[Str,types.Ty],ret_ty:types.Ty)->Fs{
 var sealed:Map[Int,Bool]=Map.new()
 let _p=sealed.insert(0,true)
-Fs{f:f,cur:0,subst:subst,ret_ty:ret_ty,self_ty:none,fn_name:"",defs:Map.new(),var_ty:Map.new(),sealed:sealed,incomplete:Map.new(),preds:[[]],loops:[],defers:[],mut_vars:[],ens:[],temps:0,reflect_index:Map.new(),pcache:Map.new()}
+Fs{f:f,cur:0,subst:subst,ret_ty:ret_ty,self_ty:none,fn_name:"",defs:Map.new(),var_ty:Map.new(),sealed:sealed,incomplete:Map.new(),preds:[[]],loops:[],defers:[],mut_vars:[],cells:[],pcells:[],ens:[],temps:0,reflect_index:Map.new(),pcache:Map.new()}
 }
 pub fn new_lw(ck:typeck.Ck)->Lw{
 let unit=types.Ty.TUnit
 Lw{ck:ck,contracts:true,funcs:[],main:none,exports:[],marks:[],instances:Map.new(),inst_keys:Map.new(),queue:[],consts:Map.new(),closures:0,eq_fns:Map.new(),hash_fns:Map.new(),cmp_fns:Map.new(),comptimes:[],tests:[],fs:new_fs(sir.new_func("",[],unit,[]),Map.new(),unit),unsupported:false}
 }
-// Expressions nested in `e`, pre-order.
-fn walk_block(b:ast.Block,acc:List[ast.Expr])->List[ast.Expr]{
-var out=acc
-for s in b.stmts{
-match s.kind{
-Let{init,..}=>out=walk(init,out)
-Var{init,..}=>out=walk(init,out)
-Assign{place,value,..}=>{
-out=walk(place,out)
-out=walk(value,out)
-}
-Defer(x)=>out=walk(x,out)
-ExprStmt(x)=>out=walk(x,out)
-Assert{cond,msg}=>{
-out=walk(cond,out)
-match msg{
-some(m)=>out=walk(m,out)
-none=>{}
-}
-}
-}
-}
-out
-}
+// Expressions nested in `e`, pre-order (`ast.walk`).
 fn walk(e:ast.Expr,acc:List[ast.Expr])->List[ast.Expr]{
-var out=acc
-out.push(e)
-match e.kind{
-StrLit(parts)=>{
-for p in parts{
-match p{
-PartExpr(x)=>out=walk(x,out)
-PartText(_)=>{}
-}
-}
-}
-TupleLit(es)=>{
-for x in es{
-out=walk(x,out)
-}
-}
-ListLit(es)=>{
-for x in es{
-out=walk(x,out)
-}
-}
-StructLit{ty,fields}=>{
-out=walk(ty,out)
-for f in fields{
-match f.value{
-some(x)=>out=walk(x,out)
-none=>{}
-}
-}
-}
-Unary{expr,..}=>out=walk(expr,out)
-Try(x)=>out=walk(x,out)
-Comptime(x)=>out=walk(x,out)
-Field{base,..}=>out=walk(base,out)
-TupleField{base,..}=>out=walk(base,out)
-Binary{lhs,rhs,..}=>{
-out=walk(lhs,out)
-out=walk(rhs,out)
-}
-Range{lo,hi,..}=>{
-match lo{
-some(x)=>out=walk(x,out)
-none=>{}
-}
-match hi{
-some(x)=>out=walk(x,out)
-none=>{}
-}
-}
-Call{callee,args}=>{
-out=walk(callee,out)
-for a in args{
-out=walk(a.expr,out)
-}
-}
-Index{base,args}=>{
-out=walk(base,out)
-for a in args{
-out=walk(a,out)
-}
-}
-If{cond,then,else_}=>{
-out=walk(cond,out)
-out=walk_block(then,out)
-match else_{
-some(x)=>out=walk(x,out)
-none=>{}
-}
-}
-Match{scrutinee,arms}=>{
-out=walk(scrutinee,out)
-for a in arms{
-match a.guard{
-some(g)=>out=walk(g,out)
-none=>{}
-}
-out=walk(a.body,out)
-}
-}
-For{iter,body,..}=>{
-out=walk(iter,out)
-out=walk_block(body,out)
-}
-While{cond,body}=>{
-out=walk(cond,out)
-out=walk_block(body,out)
-}
-Loop(b)=>out=walk_block(b,out)
-BlockExpr(b)=>out=walk_block(b,out)
-Unsafe(b)=>out=walk_block(b,out)
-With{value,body,..}=>{
-out=walk(value,out)
-out=walk_block(body,out)
-}
-Closure{body,..}=>out=walk(body,out)
-Return(v)=>{
-match v{
-some(x)=>out=walk(x,out)
-none=>{}
-}
-}
-Break(v)=>{
-match v{
-some(x)=>out=walk(x,out)
-none=>{}
-}
-}
-_=>{}
-}
-out
+ast.walk(e,acc)
 }
 fn mentions_self(e:ast.Expr)->Bool{
 for x in walk(e,[]){
@@ -712,6 +584,10 @@ let c=self.expr(en.cond)
 let msg="ensures #{i + 1} of `{self.fs.fn_name}` failed"
 self.check(c,msg)
 }
+}
+for c in self.fs.cells{
+let x=self.read(c.0)
+let _p=self.emit(sir.Inst.IBuiltin("Shared.sys_put",[c.1,x]),types.Ty.TUnit)
 }
 var out=v
 if not self.fs.mut_vars.is_empty(){
@@ -3204,16 +3080,27 @@ ret=r
 }
 _=>return self.unit()
 }
+let by=self.ck.byref.get(body.span.lo).unwrap_or([])
 var cap_vals:List[Int]=[]
 var cap_tys:List[types.Ty]=[]
+var made:List[(Int,Int)]=[]
 for l in captures{
 let lt=self.local_ty(l)
 if not self.fs.var_ty.contains(var_local(l)){
 let _p=self.fs.var_ty.insert(var_local(l),lt)
 }
 let v=self.read(var_local(l))
+if by.contains(l){
+// A variable the closure changes, for the length of the call it is given to: a cell it takes the value out of
+// when it starts and puts it back in when it returns, and that the variable is read from after the call.
+let cell=self.emit(sir.Inst.IBuiltin("Shared.new",[v]),types.Ty.TBuiltin(types.BuiltinTy.Shared,[lt]))
+cap_tys.push(self.vty(cell))
+cap_vals.push(cell)
+made.push((l,cell))
+}else{
 cap_tys.push(self.vty(v))
 cap_vals.push(v)
+}
 }
 if uses_self{
 let v=self.read(1)
@@ -3237,7 +3124,14 @@ self.fs.fn_name="closure"
 let entry=self.fs.f.blocks[0].params
 var k=0
 for l in captures{
+if by.contains(l){
+let cell=entry[k]
+let v=self.emit(sir.Inst.IBuiltin("Shared.sys_take",[cell,cell]),self.local_ty(l))
+self.write(var_local(l),v)
+self.fs.cells.push((var_local(l),cell))
+}else{
 self.write(var_local(l),entry[k])
+}
 k+=1
 }
 if uses_self{
@@ -3251,12 +3145,20 @@ none=>{}
 }
 k+=1
 }
-let v=self.expr(body)
+var v=self.expr(body)
+// A closure that gives `()` drops what its body gives.
+if ret==types.Ty.TUnit and not self.is_unit(self.vty(v)){
+v=self.unit()
+}
 self.ret(v)
 let f=self.finish_fn()
 self.fs=saved
 self.funcs.set(fid,f)
-self.emit(sir.Inst.IClosure(fid,cap_vals),t)
+let cv=self.emit(sir.Inst.IClosure(fid,cap_vals),t)
+for m in made{
+self.fs.pcells.push(m)
+}
+cv
 }
 // ------------------------------------------------------------ calls
 // Argument values and the places that `mut` arguments are written back to.
@@ -3289,6 +3191,22 @@ self.assign(wb[k],nv)
 out
 }
 fn call(mut self,e:ast.Expr,callee:ast.Expr,args:List[ast.Arg],t:types.Ty)->Int{
+let mark=self.fs.pcells.len()
+let r=self.call_inner(e,callee,args,t)
+// The variables a closure of this call changed take their values back from the cells.
+while self.fs.pcells.len()>mark{
+match self.fs.pcells.pop(){
+some(c)=>{
+let v=self.emit(sir.Inst.IBuiltin("Shared.sys_take",[c.1,c.1]),self.local_ty(c.0))
+let _p=self.emit(sir.Inst.IBuiltin("Shared.sys_put",[c.1,v]),types.Ty.TUnit)
+self.write(var_local(c.0),v)
+}
+none=>{}
+}
+}
+r
+}
+fn call_inner(mut self,e:ast.Expr,callee:ast.Expr,args:List[ast.Arg],t:types.Ty)->Int{
 // A bare variant with a payload the expected type made a variant (`Num(3)`).
 match callee.kind{
 Ident(_)=>{

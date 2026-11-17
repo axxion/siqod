@@ -98,10 +98,15 @@ def build_prompt_large(lang, task_text, repair_block=""):
     return t, spec
 
 
-def prepare_large(task, lang, model, root, os_mode="win"):
+def run_dir(root, model, lang, task, sample=None):
+    """ROOT/MODEL/LANG/TASK, or ROOT/MODEL/LANG/TASK#K for sample K of several (same depth, so the older layout is still read)."""
+    return os.path.join(root, model, lang, task if sample is None else f"{task}#{sample}")
+
+
+def prepare_large(task, lang, model, root, os_mode="win", sample=None):
     tid = large.resolve(task)
     text, meta = large.load_large(tid)
-    run = os.path.join(root, model, lang, tid)
+    run = run_dir(root, model, lang, tid, sample)
     work, log = os.path.join(run, "work"), os.path.join(run, "log")
     ans = os.path.join(work, "answer")
     for d in (ans, log):
@@ -132,17 +137,17 @@ def prepare_large(task, lang, model, root, os_mode="win"):
     info = {"set": "large", "os": os_mode, "task": tid, "slug": tid, "category": meta["category"], "lang": lang, "model": model,
             "answer": "answer", "max_checks": MAX_CHECKS, "prompt_tokens": harness.count_tokens(prompt),
             "spec_tokens": harness.count_tokens(spec) if spec else 0, "task_tokens": harness.count_tokens(text),
-            "buggy_tokens": buggy_tokens, "work": work, "log": log}
+            "buggy_tokens": buggy_tokens, "work": work, "log": log, "sample": sample}
     with open(os.path.join(run, "meta.json"), "w", encoding="utf-8", newline="\n") as f:
         json.dump(info, f, indent=1)
     return run
 
 
-def prepare(task, lang, model, root, set_name="small", os_mode="win"):
+def prepare(task, lang, model, root, set_name="small", os_mode="win", sample=None):
     if set_name == "large":
-        return prepare_large(task, lang, model, root, os_mode)
+        return prepare_large(task, lang, model, root, os_mode, sample)
     text, meta = harness.load_task(task)
-    run = os.path.join(root, model, lang, task)
+    run = run_dir(root, model, lang, task, sample)
     work, log = os.path.join(run, "work"), os.path.join(run, "log")
     for d in (work, log):
         os.makedirs(d, exist_ok=True)
@@ -159,7 +164,7 @@ def prepare(task, lang, model, root, set_name="small", os_mode="win"):
     info = {"task": task, "slug": meta["slug"], "lang": lang, "model": model, "answer": "answer" + ext,
             "max_checks": MAX_CHECKS, "prompt_tokens": harness.count_tokens(prompt),
             "spec_tokens": harness.count_tokens(spec) if spec else 0, "task_tokens": harness.count_tokens(text),
-            "work": work, "log": log}
+            "work": work, "log": log, "sample": sample}
     with open(os.path.join(run, "meta.json"), "w", encoding="utf-8", newline="\n") as f:
         json.dump(info, f, indent=1)
     return run
@@ -171,10 +176,11 @@ def main():
     ap.add_argument("--lang", required=True, choices=harness.LANGS)
     ap.add_argument("--model", required=True)
     ap.add_argument("--root", default=os.path.join(tempfile.gettempdir(), "t61runs"))
+    ap.add_argument("--sample", type=int, default=None, help="sample number of several runs of the same task (directory TASK#K)")
     ap.add_argument("--set", choices=("small", "large"), default="small", help="the 100 tasks (one file) or the 30 larger ones (a directory)")
     ap.add_argument("--os", choices=("win", "wsl"), default="win", help="large set: where the checks run (default win; Go is always WSL)")
     a = ap.parse_args()
-    run = prepare(a.task, a.lang, a.model, os.path.abspath(a.root), a.set, a.os)
+    run = prepare(a.task, a.lang, a.model, os.path.abspath(a.root), a.set, a.os, a.sample)
     print(run)
 
 

@@ -39,7 +39,7 @@ print(pipe())
 6
 ```
 
-- `task.scope(|s| ...)` returns its closure's value after waiting for the tasks it spawned (a closure sees copies of outer `var`s, and changing one is E0483: return values instead); `s.spawn(|| ...)` returns a handle, `h.join()` its result. A failing task fails whoever joins it, or else its scope.
+- `task.scope(|s| ...)` returns its closure's value after waiting for the tasks it spawned (the closure may change outer `var`s while it runs; the closures it spawns hold copies, and changing an outer `var` in one is E0483: return values instead); `s.spawn(|| ...)` returns a handle, `h.join()` its result. A failing task fails whoever joins it, or else its scope.
 - `task.channel()`: `send(x)`, `recv() -> Opt` (`none` once closed and empty), `close()`. `task.channel_bounded(n)` holds at most `n` values: `send` waits while it is full (a producer cannot run ahead of its consumer).
 - `task.yield_now()`, `task.sleep(ms)` (waits while other tasks run; `time.sleep` stops everything), `task.select(channels)`.
 - Data parallelism: `xs.par_map(f)`, `par_filter`, `par_reduce` (they use the cores).

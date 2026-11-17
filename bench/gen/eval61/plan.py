@@ -1,6 +1,8 @@
 """The runs of a stage of the 6.1 matrix: prepare them, list what is pending (see PROTOCOL.md, "Stages").
 
     python plan.py --stage 0|1|2|all --models sonnet,opus --root D:\\t61runs [--langs siqod,python,rust,go,ts] [--tasks 001,002]
+                   [--samples N]    N independent runs of every (model, language, task): directories `TASK#1` ... `TASK#N`
+                                    (one sample, the default, keeps the plain `TASK` directory of the older layout)
                    [--prepare]      create the scratch directories and prompts of every run not yet prepared
                    [--status]       count prepared, graded (result.json) and pending runs
 
@@ -35,6 +37,7 @@ def main():
     ap.add_argument("--langs", default=",".join(harness.LANGS))
     ap.add_argument("--tasks")
     ap.add_argument("--root", default=os.path.join(tempfile.gettempdir(), "t61runs"))
+    ap.add_argument("--samples", type=int, default=1, help="runs per (model, language, task): TASK#1 ... TASK#N when above 1")
     ap.add_argument("--prepare", action="store_true")
     ap.add_argument("--status", action="store_true")
     ap.add_argument("--set", choices=("small", "large"), default="small")
@@ -56,8 +59,8 @@ def main():
     counts = {"prepared": 0, "graded": 0, "pending": 0}
     for t in tasks:
         for lang in a.langs.split(","):
-            for m in models:
-                run = os.path.join(root, m, lang, t)
+            for m, k in ((m, k) for m in models for k in range(1, max(1, a.samples) + 1)):
+                run = os.path.join(root, m, lang, t if a.samples <= 1 else f"{t}#{k}")
                 graded = os.path.exists(os.path.join(run, "result.json"))
                 if graded:
                     counts["graded"] += 1
@@ -67,13 +70,13 @@ def main():
                     counts["pending"] += 1
                 if not os.path.exists(os.path.join(run, "prompt.md")):
                     if a.prepare:
-                        prepare_run.prepare(t, lang, m, root, a.set, a.os)
+                        prepare_run.prepare(t, lang, m, root, a.set, a.os, k if a.samples > 1 else None)
                         counts["prepared"] += 1
                     elif not a.status:
-                        print(json.dumps({"model": m, "lang": lang, "task": t, "run": run, "prepared": False}))
+                        print(json.dumps({"model": m, "lang": lang, "task": t, "sample": k, "run": run, "prepared": False}))
                         continue
                 if not a.status:
-                    print(json.dumps({"model": m, "lang": lang, "task": t, "run": run, "work": os.path.join(run, "work"),
+                    print(json.dumps({"model": m, "lang": lang, "task": t, "sample": k, "run": run, "work": os.path.join(run, "work"),
                                       "prompt": os.path.join(run, "prompt.md"), "graded": graded}))
     if a.status or a.prepare:
         print(json.dumps(counts), file=sys.stderr)

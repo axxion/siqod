@@ -19,7 +19,7 @@ ok(lines[0])
 ```
 
 - `?` returns early with the error (in a function returning `Res`) or `none` (returning `Opt`). An `fs.Err` converts automatically into an enum with exactly one variant holding it, like `Io(fs.Err)`.
-- `x.unwrap()`, `x.expect("why")` panic on failure and need `!panic` in a `pub` function; `unwrap_or(d)` does not.
+- `x.unwrap()`, `x.expect("why")` panic on failure (`!panic` is inferred and never written in a signature); `unwrap_or(d)` does not.
 - `main` may return `Res[(), E]` (`E` has `Show`): an `err(e)` ends the program with `error: {e}` on standard error and status 1. `proc.exit(code)` (`use std.proc`, `!proc`) ends the program at once from anywhere, without releasing what is alive.
 - An unused `Res` is an error: handle it, use `?`, or write `let _ = f()`.
 - `Opt`: `unwrap expect unwrap_or is_some is_none ok_or(e) ok_or_else(f) map(f) and_then(f) or_else(f) unwrap_or_else(f) filter(f) is_some_and(f)`. `Res`: `unwrap expect unwrap_or is_ok is_err ok() err() map(f) map_err(f) and_then(f) or_else(f) unwrap_or_else(f) is_ok_and(f) is_err_and(f)`. The closures may have effects (`!io` ...) and the combinators carry them; `unwrap_or_else` runs its closure only on the failure.
@@ -39,7 +39,7 @@ A function lists its effects after its return type: `fn f() -> Int !io !panic`. 
 | `!env` | `std.env` |
 | `!time` | `std.time` |
 | `!async` | waiting for tasks (`std.task`) |
-| `!panic` | `unwrap`, `expect`, `panic(...)`, `assert` |
+| `!panic` | inferred, never required: `unwrap`, `expect`, `panic(...)`, `assert` |
 | `!unsafe` | `unsafe { }` blocks, raw pointers |
 | `!ffi` | calls to `extern` functions |
 | `!ui` | `std.ui` |

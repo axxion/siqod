@@ -11,6 +11,7 @@ A solver's answer is a directory `answer/` with the files of the program, laid o
     rust    main.rs + NAME.rs (`mod NAME;`)        `rustc -O --edition 2021 main.rs`, no cargo, std only
     go      main.go + other.go (package main)      `go build` of the directory; go.mod is provided by the harness
     siqod   src/main.sq + src/NAME.sq              a package; siq.toml is provided by the harness; native `siq build`
+            (a `main.sq` at the root instead of `src/main.sq` is accepted, as the compiler does since 6.1j)
 
 Provided files (siq.toml, go.mod) are written over the answer's before every check, so a solver never loses a check to
 them and never pays tokens for them. Per check: build (the compiler's message is the repair message), then
@@ -249,7 +250,8 @@ def build(lang, work, ans, job):
     env = tool_env()
     exe = os.path.join(work, "prog.exe" if WIN else "prog")
     entry = ENTRY[lang]
-    if not os.path.isfile(os.path.join(ans, entry)):
+    has_entry = os.path.isfile(os.path.join(ans, entry)) or (lang == "siqod" and os.path.isfile(os.path.join(ans, "main.sq")))
+    if not has_entry:
         res["message"] = f"No `{entry}` in the answer directory: that is the entry point of a {lang} program (see the layout in the instruction)."
         return res
     files = source_files(ans, lang)
