@@ -15,10 +15,10 @@ seen.insert((1,2))
 print(xs.sorted())
 print(xs.map(_*2).filter(_>8).sum())
 print(counts["b"])
-print(m.get("x"))
-print(m.get("y"))
+print(m.get("x").show())
+print(m.get("y").show())
 print(seen.contains((1,2)))
-print(xs.enumerate().max_by(_.1))
+print(xs.enumerate().max_by(_.1).show())
 ```
 
 ```output

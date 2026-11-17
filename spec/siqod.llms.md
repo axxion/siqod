@@ -2,7 +2,7 @@
 
 Everything needed to write correct Siqod; each `siqod` block compiles. A compiler error's fix is usually exact.
 
-Layers: `siq topic` prints the core (about 1,300 tokens, enough for everyday programs), `siq topic NAME` a sheet with the detail (`siq topic list`: collections, text, errors, testing, tasks, net, ffi, simd, targets, packages, ui), `siq topic full` this document.
+Layers: `siq topic` prints the core (about 1,300 tokens), `siq topic NAME` a sheet with the detail (`siq topic list`: collections, text, errors, testing, tasks, net, ffi, simd, targets, packages, ui), `siq topic full` this document.
 
 ## Program
 
@@ -112,7 +112,7 @@ twice(inc,c)+add(1,2)
 
 - Parameters are read-only by default. `mut p: T` lets the function change the caller's variable; the call says `f(mut x)` and `x` must be a `var`. `own p: T` takes ownership; the call says `f(own x)`.
 - Closures: `|x| x + 1`, `|a, b| { ... }`, `|| 0`. Their type is written `|Int| -> Int`.
-- `_` inside a call argument makes the argument a closure: `xs.map(_ * 2)`, `xs.filter(_ > 3)`, `xs.sort_by(_.len())`, `xs.fold(0, _ + _)` (each `_` is the next parameter). `xs.map(add(_, 1))` is `xs.map(|x| add(x, 1))`. Elsewhere `_` is an error (E0113), but in patterns it ignores a value.
+- `_` inside a call argument makes the argument a closure: `xs.map(_ * 2)`, `xs.filter(_ > 3)`, `xs.sort_by(_.len())`, `xs.fold(0, _ + _)` (each `_` is the next parameter). Elsewhere `_` is an error (E0113), but in patterns it ignores a value.
 - A closure parameter may destructure a tuple: `pairs.map(|(i, x)| i * x)`.
 
 ## Structs, enums, matching
@@ -205,8 +205,9 @@ ok(lines[0])
 ```
 
 - Failure is `Res[T, E]` or `Opt[T]`; there are no exceptions.
-- `?` returns early with the error (in a function returning `Res`) or `none` (returning `Opt`). An `fs.Err` converts automatically into an enum with exactly one variant holding it, like `Io(fs.Err)`.
+- `?` returns early with the error (in a function returning `Res`) or `none` (returning `Opt`).
 - `x.unwrap()`, `x.expect("why")` panic on failure and need `!panic`; `unwrap_or(d)` does not.
+- An `Opt` or `Res` is not put into text or `print`ed (E0482): write `"{x.unwrap_or(0)}"` or `"{x.show()}"` (`some(3)`). A method of the `T` inside (`Opt[Char]`, `.to_str()`) needs `.unwrap()` or `?` first.
 - An unused `Res` is an error: handle it, use `?`, or write `let _ = f()`.
 
 ## Effects
@@ -306,7 +307,7 @@ Use these, not loops: `xs.sum()`, `xs.prod()`, `xs.max_by(_.len())`, `xs.sort_by
 | `std.net` | `connect(host, port)`, `listen(host, port)`; `c.read()`, `c.read_line()`, `write(s)`, `write_line(s)`, `close()`; `l.accept()`: `siq topic net` |
 | `std.http` | `get(url)`, `post(url, text)` -> `Res[http.Response, _]` (`status`, `text()`); `http.listen(host, port)?.serve(\|req\| http.reply(200, text))`: `siq topic net` |
 
-Also `std.url`, `base64`, `hash`, `csv`, `regex` (`compile`, `find`, `replace`), `date` (`parse`, `iso()`), `cli` (`parse(spec, args())`), `log`, `compress` (`gzip`, `gunzip`, `zlib`, `unzlib`, `deflate`, `inflate` on `Bytes`), `png` (`decode`, `encode`), `template` (`render(text, data)`, `html`: `[[x.y]]`, `[[for x in xs]]`, `[[if x]]`, `[[else]]`, `[[end]]`), `crypto` (`sha256`, `hmac`, `aead`, `x25519`, `ecdsa_verify`), `tls` (`connect(host, port)`: a `tls.Conn` used like `net.Conn`; `accept(c, identity)`); `siq api std.x` lists it.
+Also `std.url`, `base64`, `hash`, `csv`, `regex` (`compile`, `find`, `replace`), `date` (`parse`, `iso()`), `cli` (`parse(spec, args())`), `log`, `compress` (`gzip`, `zlib`, `deflate` and their inverses, on `Bytes`), `png`, `template` (`render(text, data)`, `html`: `[[x.y]]`, `[[for x in xs]]`, `[[if x]]`, `[[else]]`, `[[end]]`), `crypto` (`sha256`, `hmac`, `aead`, `x25519`, `ecdsa_verify`), `tls` (`connect(host, port)`: a `tls.Conn` used like `net.Conn`; `accept(c, identity)`); `siq api std.x` lists it.
 
 ## Low level
 

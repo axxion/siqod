@@ -37,6 +37,8 @@ PVariadic(types.Ty,ast.Span)
 PMatch(types.Ty,List[MArm])
 // A `let` or `for` pattern, which must match every value.
 PIrrefutable(types.Ty,ast.Pat,Str)
+// A value put into text by `\{x}` or by `print(x)` (the flag): an `Opt` or `Res` there is E0482.
+PInterp(types.Ty,ast.Expr,Bool)
 }
 pub struct MArm{
 pub pat:ast.Pat
@@ -1389,7 +1391,8 @@ StrLit(parts)=>{
 for part in parts{
 match part{
 PartExpr(x)=>{
-let _t=self.check_expr(x,none)
+let xt=self.check_expr(x,none)
+self.pending.push(Pending.PInterp(xt,x,false))
 }
 PartText(_)=>{}
 }
@@ -1529,6 +1532,22 @@ types.Ty.TBuiltin(kind,[elem])
 Call{callee,args}=>{
 let t=self.call(e,callee,args)
 self.check_ptr_of(callee,args)
+match callee.kind{
+Ident(n)=>{
+if n=="print" and args.len()==1{
+match self.uses.get(callee.span.lo){
+some(Item(_))=>{
+match self.expr_types.get(key(args[0].expr.span.lo,args[0].expr.span.hi)){
+some(at)=>self.pending.push(Pending.PInterp(at,args[0].expr,true))
+none=>{}
+}
+}
+_=>{}
+}
+}
+}
+_=>{}
+}
 // `asm` where no value is wanted: its `rax` is dropped.
 let is_asm=match callee.kind{
 Ident(n)=>n=="asm"and match self.uses.get(callee.span.lo){
@@ -2644,6 +2663,9 @@ return types.Ty.TError
 }
 _=>{}
 }
+if self.wrapped_miss(e,name,bt){
+return types.Ty.TError
+}
 // Built-in types get their methods from the standard library. For the ones
 // whose methods are all declared there, an unknown name is an error; the
 // others (pointers, arenas, ...) stay open.
@@ -2680,6 +2702,57 @@ if not value_like{
 self.opaque.push(open)
 }
 open
+}
+// `o.m()` or `o.f` where `o` is an `Opt[T]` or `Res[T,E]` that has no `m` or `f` but `T` has: the fix unwraps `o`.
+fn wrapped_miss(mut self,e:ast.Expr,name:ast.Ident,bt:types.Ty)->Bool{
+match bt{
+TAdt(id,args)=>{
+if(id==0 or id==1)and not args.is_empty(){
+let inner=self.shallow(args[0])
+match inner{
+TVar(_)=>return false
+TError=>return false
+_=>{}
+}
+var has=self.lookup_method(inner,name.name).is_some()
+match inner{
+TAdt(iid,_)=>{
+match self.cx.adts[iid].kind{
+StructKind(sfl)=>{
+if field_named(sfl,name.name).is_some(){
+has=true
+}
+}
+EnumKind(_)=>{}
+}
+}
+_=>{}
+}
+if not has{
+return false
+}
+let base=match e.kind{
+Field{base:b,..}=>b
+_=>return false
+}
+let shown=self.show(bt)
+let inner_s=self.show(inner)
+let what=if id==0{"Opt"}else{"Res"}
+var d=diag.error("E0425",name.span.lo,name.span.hi,"`{shown}` has no field or method `{name.name}`, but the `{inner_s}` in it has")
+d.fix(base.span.hi,base.span.hi,".unwrap()")
+let ret_ok=match self.cur_ret(){
+TAdt(r,_)=>r==id
+_=>false
+}
+let q=if ret_ok{"; this function returns {if id==0{"an"}else{"a"}} `{what}`, so `?` passes the {if id==0{"none"}else{"error"}} on instead"}else{""}
+d.note("`.unwrap()` takes the `{inner_s}` (a panic on `{if id==0{"none"}else{"err"}}`); `.unwrap_or(d)`, `.map(|v| v.{name.name}...)` or a `match` handle that case{q}")
+self.cx.findings.push(d)
+return true
+}
+}
+_=>{}
+}
+false
 }
 // Whether every method of `t` is declared in the standard library.
 fn closed_builtin(self,t:types.Ty)->Bool{
@@ -4044,9 +4117,11 @@ self.method_generics=saved
 self.mismatch(name.span,r,ft)
 }
 none=>{
+if not self.wrapped_miss(e,name,t){
 let shown=self.show(t)
 let cands=self.callable_names(t)
 self.unknown_member(name,"`{shown}` has no method",cands,none)
+}
 }
 }
 }
@@ -4078,6 +4153,40 @@ _=>{}
 }
 }
 PMatch(ty0,arms)=>self.check_match(ty0,arms)
+PInterp(ty0,x,printed)=>{
+let ty=self.zonk(ty0)
+match ty{
+TAdt(id,iargs)=>{
+// An argument still unknown (`none` alone, or after another error) is left alone.
+let known=iargs.is_empty()or match self.zonk(iargs[0]){
+TVar(_)=>false
+TError=>false
+_=>true
+}
+if(id==0 or id==1)and known{
+let shown=self.show(ty)
+let what=if id==0{"Opt"}else{"Res"}
+let at=if printed{"printed by `print`"}else{"put into text"}
+var d=diag.error("E0482",x.span.lo,x.span.hi,"`{shown}` is {at}, and the text would show `{if id==0{"some(..)"}else{"ok(..)"}}`, not the value")
+let postfix=match x.kind{
+Ident(_)=>true
+Call{..}=>true
+Field{..}=>true
+TupleField{..}=>true
+Index{..}=>true
+Try(_)=>true
+_=>false
+}
+if postfix{
+d.fix(x.span.hi,x.span.hi,".unwrap()")
+}
+d.note("`.unwrap()` takes the value (a panic on `{if id==0{"none"}else{"err"}}`); `.unwrap_or(d)` or a `match` handle that case; `.show()` is the explicit way to print the `{what}` itself")
+self.cx.findings.push(d)
+}
+}
+_=>{}
+}
+}
 PVariadic(ty0,span)=>{
 let ty=self.zonk(ty0)
 let good=match ty{

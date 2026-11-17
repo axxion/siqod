@@ -7,7 +7,7 @@ let s="Hello, World"
 print(s.upper())
 print(s.chars().filter(_.is_upper()).len())
 print("a  b c".split("").join("-"))
-print("{s.len()} {s.find("World")}")
+print("{s.len()} {s.find("World").unwrap()}")
 print("x=\{1}")
 print("1,2,3".split(",").ints().sum())
 print("snake_case".replace("_"," ").swapcase())
@@ -17,7 +17,7 @@ print("snake_case".replace("_"," ").swapcase())
 HELLO, WORLD
 2
 a-b-c
-12 some(7)
+12 7
 x={1}
 6
 SNAKE CASE
@@ -32,6 +32,7 @@ Char: is_digit() is_alpha() is_space() is_upper() is_lower() upper() lower() swa
 - `split("")` splits on runs of whitespace. `trim`, `upper`, `lower` act on ASCII.
 - Interpolation: `"total: {a+b}"`; strings inside braces need no escaping (`"{xs.join(", ")}"`); `\{` is a literal brace (also in regex counts: `"a\{2,5}"`).
 - `+` joins two `Str`; `s*n` repeats; use interpolation for numbers.
+- An `Opt` or `Res` is not interpolated (E0482): `"{n.unwrap()}"`, `"{n.unwrap_or(0)}"`, or `"{n.show()}"` for `some(3)`.
 - `Int`: `n.radix(2)` (base 2 to 36), `n.bin()`, `n.hex()`, `n.digits()`, `s.parse_radix(16)`; `Float` prints shortest, `n.to[Float]()` converts.
 - Layout: `s.pad_left(8)`, `s.pad_right(8)` (spaces), `pad_left_with(8,'*')`, `"7".zfill(3)` is `007`; `3.14159.fixed(2)` is `"3.14"` (exact, ties to even); `x.floor() ceil() round()` give a `Float`; `x ** 0.5`, `x.powf(y)`, `x.ln()`, `x.exp()`.
 - Input and output: `io.read_line() -> Opt[Str]` (`none` at the end; without its line end), `io.lines() -> List[Str]` (all that is left), `io.read_all() -> Str`, `io.read_bytes() -> Bytes`; `io.write(s)` prints without a newline (`io.flush()` is there and does nothing: output is not buffered). Needs `!io`; `freestanding` has no input. Input read ahead stays buffered for the next call, so a program built with `--check-leaks` that stops before the end of its input reports it as a leak.

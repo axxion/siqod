@@ -8,6 +8,7 @@
 //! - `closure_methods`: about seventy library methods called on a closure parameter whose type is only known from the call
 //! - `trait_methods`: `cmp`, `hash` and `default` called on numbers, text, tuples, structs and enums that have no impl of their own
 //! - `char_to`: `c.to[Str]()` and `c.to[Int]()` on a `Char`
+//! - `opt_text`: the explicit ways to show the value of an `Opt` or `Res` (`unwrap`, `unwrap_or`, `map`, `show`), which E0482 and the E0425 fix lead to
 
 mod common;
 
@@ -19,6 +20,7 @@ fn cases() -> Vec<(&'static str, &'static str, &'static str)> {
         ("closure_methods", include_str!("first_try/closure_methods.sq"), include_str!("first_try/closure_methods.out")),
         ("trait_methods", include_str!("first_try/trait_methods.sq"), include_str!("first_try/trait_methods.out")),
         ("char_to", include_str!("first_try/char_to.sq"), include_str!("first_try/char_to.out")),
+        ("opt_text", include_str!("first_try/opt_text.sq"), include_str!("first_try/opt_text.out")),
     ]
 }
 

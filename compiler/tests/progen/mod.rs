@@ -1159,6 +1159,8 @@ pub fn generate(seed: u64) -> Program {
         let call = format!("{}({})", f.name, args.join(","));
         if f.ret == Ty::Clo {
             let _ = writeln!(out, "print({call}({}))", g.lit_int());
+        } else if f.ret == Ty::OptInt {
+            let _ = writeln!(out, "print({call}.show())");
         } else {
             let _ = writeln!(out, "print({call})");
         }

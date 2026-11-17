@@ -104,6 +104,6 @@ fn freestanding_limits_and_failures() {
     assert_eq!(boot(&build("use std.proc\nio.write(\"a\")\nio.write(\"b\")\nproc.exit(5)\nprint(\"not reached\")\n", true)), (5, "ab".to_string()));
     let errs = common::build_target("t.sq", "use std.fs\nprint(fs.exists(\"x\"))\n", "freestanding", false).unwrap().unwrap_err();
     assert!(errs[0].contains("no operating system"), "{errs:?}");
-    let errs = common::build_target("t.sq", "print(io.read_line())\n", "freestanding", false).unwrap().unwrap_err();
+    let errs = common::build_target("t.sq", "print(io.read_line().unwrap_or(\"\"))\n", "freestanding", false).unwrap().unwrap_err();
     assert!(errs[0].contains("no standard input"), "{errs:?}");
 }
