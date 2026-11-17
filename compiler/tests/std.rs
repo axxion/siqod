@@ -99,8 +99,9 @@ fn unknown_members_and_effects() {
     // By position: the `!io` that nothing performs now (W0006), then the unknown member.
     let unknown = d.iter().find(|d| d.get("code").and_then(|c| c.as_str()) == Some("E0209")).unwrap_or_else(|| panic!("no E0209"));
     assert_eq!(common::first_fix(unknown), "print");
-    // `io.print` performs `!io`, so `main` must declare it.
-    assert_eq!(codes("use std.io\npub fn main() {\n    io.print(\"x\")\n}\n"), vec!["E0440"]);
+    // `io.print` performs `!stdio`: a `pub fn` declares it, `main` has it inferred whether or not it is `pub`.
+    assert_eq!(codes("use std.io\npub fn f() {\n    io.print(\"x\")\n}\n"), vec!["E0440"]);
+    assert!(codes("use std.io\npub fn main() {\n    io.print(\"x\")\n}\n").is_empty());
     // Library code is checked but never reported against the user's file.
     assert!(codes("pub fn main() {\n}\n").is_empty());
 }
@@ -111,7 +112,9 @@ fn unknown_members_and_effects() {
 #[test]
 fn friction_diagnostics_explain_themselves() {
     assert!(codes("use std.task\nfn main() !async {\n    print(1)\n}\n").is_empty());
-    assert!(codes("pub fn main() !async {\n    print(1)\n}\n").iter().any(|c| c == "E0440"));
+    // `main` is inferred, `pub` or not; another `pub` function declares them all.
+    assert!(codes("use std.task\npub fn main() !async {\n    print(1)\n}\n").is_empty());
+    assert!(codes("pub fn f() !async {\n    print(1)\n}\n").iter().any(|c| c == "E0440"));
     let notes = |src: &str| -> String { common::check_json(src).iter().map(|d| d.to_json()).collect::<Vec<_>>().join(" ") };
     let panic = notes("fn f(x: Opt[Int]) -> Int !io {\n    x.unwrap()\n}\n");
     assert!(panic.contains("E0440") && panic.contains("`!panic`") && panic.contains("unwrap_or"), "{panic}");

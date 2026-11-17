@@ -18,7 +18,7 @@ i+=1
 Top-level statements are the body of `main` (then no `fn main`); items may come before or after them.
 
 - A file is a module. `main` is the entry point; it needs no `pub` and no effect list. `siq run file.sq -- args`, `siq build file.sq` (`--target wasm`, ...: `siq topic targets`).
-- Always in scope: `print(value)` (any `Show` value), `args()`, `arg(i)` (`""` when absent), `min(a,b)`, `max(a,b)`, `abs(n)`, `gcd(a,b)`, `pow(n,e)`; `io.` and `env.` members need no `use`. A local may take these names.
+- Always in scope: `print(value)` (any `Show` value), `args()`, `arg(i)` (`""` when absent), `min(a,b)`, `max(a,b)`, `abs(n)`, `gcd(a,b)`, `pow(n,e)`; library modules need no `use` (`fs.read_text(p)`). A local may take these names.
 - `use std.<module>` imports a library module; members are reached as `module.name`. In a package, `use pkg.net.http` imports `src/net/http.sq`; only its `pub` items are visible.
 - No semicolons: a newline ends a statement. Braces delimit blocks. Write code in the compact layout shown in every block (`siq fmt` makes it): no indentation, no blank lines, a space only where two tokens would otherwise merge (`a+b==c`, `f(x,y)`, `if x{`, `}else{`, but `let x`).
 - A line continues when it ends with an operator, `,`, `=`, `->` or `=>`, or the next starts with `.`.
@@ -144,7 +144,7 @@ total+origin_distance(p)
 }
 ```
 
-- Construct variants qualified: `Shape.Circle(1.0)`. Inside `match`, variants may be unqualified.
+- Construct variants qualified: `Shape.Circle(1.0)`; bare only where the expected type is that enum (`return Empty`). Inside `match`, variants may be unqualified.
 - `match` must cover every case; the compiler names missing patterns. Guards: `x if x > 0 => ...`. `_` matches anything.
 - Update a field of a `var`: `p.x = 1.0`. A field is public unless written `priv name: T` (private to its module).
 - `@derive(Eq, Ord, Hash, Show, Clone, Default, Json)` implements standard traits.
@@ -215,7 +215,8 @@ A function lists its effects after its return type: `fn f() -> Int !io !panic`.
 
 | Effect | Needed for |
 |---|---|
-| `!io` | all of `!fs !net !env !proc !time !rand`; `io.print` |
+| `!stdio` | `print`, `io.read_line` |
+| `!io` | `!stdio` and `!fs !net !env !proc !time !rand` |
 | `!fs` | `std.fs` |
 | `!env` | `std.env` |
 | `!time` | `std.time` |
@@ -227,7 +228,7 @@ A function lists its effects after its return type: `fn f() -> Int !io !panic`.
 
 - `with v{...}` runs the block, then `v.exit()` (trait `Scope`) on any way out.
 - Tests replace effects: `with fs=fs.memory(){...}`, `net.fake(routes)`, `time.fixed(ms)`.
-- A function with no effects is pure. Public functions declare all their effects (`print` is `!io`); a private one may omit the list and have it inferred, but a list given must be complete.
+- A function with no effects is pure. A `pub` function declares all its effects (`print` is `!stdio`); private functions and `main` have them inferred, and a list there is a minimum.
 - Effect variables (lowercase generics) serve pure and effectful callers: `fn apply[e](f: || -> Int !e) -> Int !e`.
 
 ## Contracts and tests
@@ -295,18 +296,18 @@ Use these, not loops: `xs.sum()`, `xs.prod()`, `xs.max_by(_.len())`, `xs.sort_by
 
 | Module | Members |
 |---|---|
-| `std.io` | `print(text)`, `eprint(text)`, `write(text)`, `read_line() -> Opt[Str]`, `read_all()`, `lines()`; `!io` |
+| `std.io` | `print(text)`, `eprint(text)`, `write(text)`, `read_line() -> Opt[Str]`, `read_all()`, `lines()`; `!stdio` |
 | `std.proc` | `exit(code)`; a `main` returning a `Res` ends with status 1 on `err` |
 | `std.env` | `args() -> List[Str]`, `get(name) -> Opt[Str]` |
 | `std.fs` | `read_text`, `write_text`, `append_text`, `read_bytes`, `write_bytes`, `remove`, `create_dir`, `list_dir` (all `Res[_, fs.Err]`), `exists(path) -> Bool`; `fs.Err` is `NotFound(path)`, `Denied(path)`, `Exists(path)`, `Other(path, message)` |
 | `std.time` | `now() -> time.Instant`, `elapsed(start) -> time.Duration`, `unix_millis()`, `sleep(d)` (all `!time`); `time.Duration.from_secs(n)` / `from_millis`, `d.secs()` / `millis()`, `plus`, `minus`; `later.since(earlier)` |
-| `std.json` | `parse(text) -> Res[json.Value, json.Err]`, `print(v) -> Str`; `encode(x) -> Str`, `decode[T](text) -> Res[T, json.Err]` for types with `@derive(Json)`, numbers, `Bool`, `Str`, lists, `Opt`; `json.Value` is `Null`, `Boolean(b)`, `Number(x)`, `Text(s)`, `Items(xs)`, `Fields(members)` (`json.Value.Null` in an expression) with `get(key)`, `at(i)`, `as_int()`, `as_float()`, `as_text()`, `as_bool()` |
+| `std.json` | `parse(text) -> Res[json.Value, json.Err]`, `print(v) -> Str`; `encode(x) -> Str`, `decode[T](text) -> Res[T, json.Err]` for types with `@derive(Json)`, numbers, `Bool`, `Str`, lists, `Opt`; `json.Value` is `Null`, `Boolean(b)`, `Number(x)`, `Text(s)`, `Items(xs)`, `Fields(members)` (`v == Null` too) with `get(key)`, `at(i)`, `as_int()`, `as_float()`, `as_text()`, `as_bool()` |
 | `std.task` | `task.scope(\|s\| ...)` waits for its tasks; `s.spawn(\|\| ...)`, `h.join()`; `task.channel()`, `task.channel_bounded(n)`; `par_map`. Waiting needs `!async`: `siq topic tasks` |
 | `std.math` | `PI`, `E`, `clamp`, `abs_float`, `sqrt` |
 | `std.net` | `connect(host, port)`, `listen(host, port)`; `c.read()`, `c.read_line()`, `write(s)`, `write_line(s)`, `close()`; `l.accept()`: `siq topic net` |
 | `std.http` | `get(url)`, `post(url, text)` -> `Res[http.Response, _]` (`status`, `text()`); `http.listen(host, port)?.serve(\|req\| http.reply(200, text))`: `siq topic net` |
 
-Also `std.url`, `base64`, `hash`, `csv`, `regex` (`compile`, `find`, `replace`), `date` (`parse`, `iso()`), `cli` (`parse(spec, args())`), `log`, `compress` (`gzip`, `zlib`, `deflate` and their inverses, on `Bytes`), `png`, `template` (`render(text, data)`, `html`: `[[x.y]]`, `[[for x in xs]]`, `[[if x]]`, `[[else]]`, `[[end]]`), `crypto` (`sha256`, `hmac`, `aead`, `x25519`, `ecdsa_verify`), `tls` (`connect(host, port)`: a `tls.Conn` used like `net.Conn`; `accept(c, identity)`); `siq api std.x` lists it.
+Also `std.url`, `base64`, `hash`, `csv`, `regex` (`compile`, `find`, `replace`), `date` (`parse`, `iso()`), `cli` (`parse(spec, args())`), `log`, `compress` (`gzip`, `zlib`, `deflate` and inverses), `png`, `template` (`render(text, data)`, `html`: `[[x.y]]`, `[[for x in xs]]`, `[[if x]]`, `[[else]]`, `[[end]]`), `crypto` (`sha256`, `hmac`, `aead`), `tls` (`connect(host, port)`: a `tls.Conn` used like `net.Conn`; `accept(c, identity)`); `siq api std.x` lists it.
 
 ## Low level
 

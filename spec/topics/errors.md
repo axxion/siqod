@@ -28,11 +28,12 @@ ok(lines[0])
 
 ## Effects
 
-A function lists its effects after its return type: `fn f() -> Int !io !panic`. Public functions declare theirs; private ones may omit them and have them inferred. A function with no effects is pure.
+A function lists its effects after its return type: `fn f() -> Int !io !panic`. A `pub` function declares all of them; private functions and `main` have theirs inferred, and a list written on one is a minimum (what the body performs is added). Methods of a trait `impl` are checked as written. A function with no effects is pure.
 
 | Effect | Needed for |
 |---|---|
-| `!io` | all of `!fs !net !env !proc !time !rand`; `io.print` |
+| `!stdio` | the console: `print`, `eprint`, `io.write`, `io.read_line`, `io.read_all`, `io.lines` |
+| `!io` | `!stdio` and `!fs !net !env !proc !time !rand` (a grant of `io` in `[caps]` covers each of them, one of them does not cover `io`; a dependency gets `stdio` only if granted) |
 | `!fs` | `std.fs` |
 | `!net` | `std.net`, `std.http`, `std.tls` |
 | `!env` | `std.env` |

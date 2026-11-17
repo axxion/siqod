@@ -9,6 +9,9 @@
 //! - `trait_methods`: `cmp`, `hash` and `default` called on numbers, text, tuples, structs and enums that have no impl of their own
 //! - `char_to`: `c.to[Str]()` and `c.to[Int]()` on a `Char`
 //! - `opt_text`: the explicit ways to show the value of an `Opt` or `Res` (`unwrap`, `unwrap_or`, `map`, `show`), which E0482 and the E0425 fix lead to
+//! - `auto_use`, `partial_effects`, `bare_variant`, `to_str` (6.1j): library modules with no `use`, a partial effect list on a private
+//!   function, `pub fn main` and a private method that print, a bare variant where the enum is known, `x.to_str()` and
+//!   `text.bytes()` for `Bytes`: each must check with no diagnostic at all
 //! - `model_guesses`: `p: mut T` for `mut p: T`, `Char.from_code(n)` as a `Char`, `s[a..]` on text, fields public without a marker
 
 mod common;
@@ -23,7 +26,78 @@ fn cases() -> Vec<(&'static str, &'static str, &'static str)> {
         ("char_to", include_str!("first_try/char_to.sq"), include_str!("first_try/char_to.out")),
         ("opt_text", include_str!("first_try/opt_text.sq"), include_str!("first_try/opt_text.out")),
         ("model_guesses", include_str!("first_try/model_guesses.sq"), include_str!("first_try/model_guesses.out")),
+        ("auto_use", include_str!("first_try/auto_use.sq"), include_str!("first_try/auto_use.out")),
+        ("partial_effects", include_str!("first_try/partial_effects.sq"), include_str!("first_try/partial_effects.out")),
+        ("bare_variant", include_str!("first_try/bare_variant.sq"), include_str!("first_try/bare_variant.out")),
+        ("to_str", include_str!("first_try/to_str.sq"), include_str!("first_try/to_str.out")),
     ]
+}
+
+/// The programs written the way a model guesses are valid as written: no error and no warning.
+#[test]
+fn the_guesses_check_with_zero_diagnostics() {
+    for (name, src, _) in cases() {
+        if ["auto_use", "partial_effects", "bare_variant", "to_str"].contains(&name) {
+            let found = common::findings(&src.replace("
+", "
+"));
+            assert!(found.is_empty(), "{name}: {found:?}");
+        }
+    }
+}
+
+/// A guess is accepted only where the context says what it means; elsewhere the old report stays.
+#[test]
+fn guesses_without_a_context_are_still_reported() {
+    // A bare variant with no expected type, and in the left operand of `==`.
+    let c = common::codes("enum Mode { Fast, Slow }
+
+fn main() {
+    let m = Fast
+    print(m == Slow)
+}
+");
+    // `let m = Fast` has no expected type, so `m` is unknown and `== Slow` has none either.
+    assert!(!c.is_empty() && c.iter().all(|x| x == "E0200"), "{c:?}");
+    let c = common::codes("enum Mode { Fast, Slow }
+
+fn f(m: Mode) -> Bool {
+    Slow == m
+}
+
+fn main() {
+    print(f(Fast))
+}
+");
+    assert_eq!(c, vec!["E0200".to_string()], "{c:?}");
+    // A name of another enum's variant where a different enum is expected.
+    let c = common::codes("enum A { X, Y }
+enum B { Z }
+
+fn f() -> B {
+    X
+}
+
+fn main() {
+    print(f() == Z)
+}
+");
+    assert!(c.contains(&"E0200".to_string()), "{c:?}");
+    // `to_str` of an `Opt` is as wrong as an `Opt` in text.
+    let c = common::codes("fn main() {
+    let o: Opt[Int] = some(1)
+    print(o.to_str())
+}
+");
+    assert_eq!(c, vec!["E0482".to_string()], "{c:?}");
+    // A library module named only as a local keeps the local; no import is needed or added for it to work.
+    let ok = common::interp("fn main() {
+    let time = [1, 2]
+    print(time.len())
+}
+").unwrap();
+    assert_eq!(ok, "2
+");
 }
 
 #[test]

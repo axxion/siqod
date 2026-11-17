@@ -105,6 +105,13 @@ pub opaque:List[types.Ty]
 pub checked:List[(Int,Int)]
 // The module of the item being checked (`none`: the program's own file), for field privacy.
 pub origin:Opt[Str]
+// Bare variant names the resolver did not find (an E0200 each, by where it is written), those that the expected
+// type made a variant (where -> enum, variant), and the type a call is expected to give, for its callee.
+pub bare:Map[Int,diag.Diag]
+pub bare_ok:Map[Int,(Int,Int)]
+pub call_want:Opt[types.Ty]
+// `text.bytes()` where `Bytes` is expected is `text.to_bytes()`: set for the callee being checked.
+pub call_bytes:Bool
 }
 pub fn key(lo:Int,hi:Int)->Int{
 lo*4294967296+hi
@@ -262,7 +269,7 @@ var locals:List[Opt[types.Ty]]=[]
 for _l in r.locals{
 locals.push(none)
 }
-Ck{cx:cx,uses:r.uses,rlocals:r.locals,vars:[],kinds:[],locals:locals,expr_types:Map.new(),recorded:[],fcx:[],method_modes:Map.new(),self_modes:Map.new(),method_targets:Map.new(),try_convs:Map.new(),local_types:[],method_generics:[],pending:[],callee:none,closures:[],fn_decls:fn_decls,struct_decls:struct_decls,const_decls:const_decls,bail:false,private_seen:[],char_lits:Map.new(),opaque:[],checked:[],origin:none}
+Ck{cx:cx,uses:r.uses,rlocals:r.locals,vars:[],kinds:[],locals:locals,expr_types:Map.new(),recorded:[],fcx:[],method_modes:Map.new(),self_modes:Map.new(),method_targets:Map.new(),try_convs:Map.new(),local_types:[],method_generics:[],pending:[],callee:none,closures:[],fn_decls:fn_decls,struct_decls:struct_decls,const_decls:const_decls,bail:false,private_seen:[],char_lits:Map.new(),opaque:[],checked:[],origin:none,bare:r.bare,bare_ok:Map.new(),call_want:none,call_bytes:false}
 }
 // Whether a value of the type holds a mutable shared cell (`Shared`, `Atomic`, `Ref`, `Arena`, `Pool`) in it.
 fn holds_cell(cx:tyctx.Cx,t:types.Ty,depth:Int)->Bool{
@@ -1427,7 +1434,7 @@ types.Ty.TChar
 BoolLit(_)=>types.Ty.TBool
 Unit=>types.Ty.TUnit
 Error=>types.Ty.TError
-Ident(name)=>self.ident(name,e.span)
+Ident(name)=>self.ident_or_variant(name,e.span,expected)
 SelfValue=>self.cur_self().unwrap_or(types.Ty.TError)
 SelfType=>self.fresh()
 TupleLit(es)=>{
@@ -1529,6 +1536,18 @@ let kind=if lo.is_some()and hi.is_some(){types.BuiltinTy.List}else{types.Builtin
 types.Ty.TBuiltin(kind,[elem])
 }
 Call{callee,args}=>{
+match callee.kind{
+Ident(_)=>self.call_want=expected
+Field{name,..}=>{
+if name.name=="bytes"and args.is_empty(){
+match expected{
+some(x)=>self.call_bytes=self.shallow(x)==types.Ty.TBytes
+none=>{}
+}
+}
+}
+_=>{}
+}
 let t=self.call(e,callee,args)
 self.check_ptr_of(callee,args)
 match callee.kind{
@@ -1784,6 +1803,46 @@ let _t=self.check_expr(value,none)
 self.check_block(body,expected)
 }
 }
+}
+// A name the resolver did not find that is a variant of the enum the context expects (`v == Null`, `return Empty`,
+// `let x:E = V`, an argument of that enum type; with arguments, `Num(3)` where the enum is wanted). With no known
+// expected type the E0200 stays: nothing is guessed from the enums in scope.
+fn ident_or_variant(mut self,name:Str,span:ast.Span,expected:Opt[types.Ty])->types.Ty{
+if self.bare.contains(span.lo){
+let called=self.call_want.is_some()
+let want=if called{self.call_want}else{expected}
+self.call_want=none
+match want{
+some(w)=>{
+match self.shallow(w){
+TAdt(id,_)=>{
+match variant_of(self.cx.adts[id],name){
+some(vi)=>{
+match self.cx.adts[id].kind{
+EnumKind(vs)=>{
+let v=vs[vi]
+if not v.named and v.fields.is_empty()!=called{
+let fa=self.fresh_adt(id)
+let _p=self.bare_ok.insert(span.lo,(id,vi))
+if v.fields.is_empty(){
+return fa.0
+}
+return types.Ty.TFn(v.fields.map(|f|subst_map(f.ty,fa.1)),fa.0,[])
+}
+}
+StructKind(_)=>{}
+}
+}
+none=>{}
+}
+}
+_=>{}
+}
+}
+none=>{}
+}
+}
+self.ident(name,span)
 }
 fn ident(mut self,name:Str,span:ast.Span)->types.Ty{
 match self.uses.get(span.lo){
@@ -2096,6 +2155,34 @@ _=>{}
 // Enum variant constructor through a path: `Shape.Circle(1.0)`.
 self.callee=some(key(callee.span.lo,callee.span.hi))
 let ct0=self.check_expr(callee,none)
+self.call_want=none
+self.call_bytes=false
+// `x.to_str()` is the text `"{x}"` writes: an `Opt` or `Res` is as wrong there as in text (E0482).
+match callee.kind{
+Field{base,name}=>{
+if name.name=="to_str"and args.is_empty(){
+match self.method_targets.get(key(callee.span.lo,callee.span.hi)){
+some(mt)=>{
+match mt.origin{
+OTrait(tr)=>{
+match self.expr_types.get(key(base.span.lo,base.span.hi)){
+some(bt)=>{
+if tr=="Show"{
+self.pending.push(Pending.PInterp(bt,base,false))
+}
+}
+none=>{}
+}
+}
+_=>{}
+}
+}
+none=>{}
+}
+}
+}
+_=>{}
+}
 let ct=self.shallow(ct0)
 match ct{
 TFn(params,ret,_)=>{
@@ -2585,6 +2672,8 @@ return types.Ty.TError
 none=>{}
 }
 let called=self.callee==some(key(e.span.lo,e.span.hi))
+let want_bytes=self.call_bytes
+self.call_bytes=false
 let bt0=self.check_expr(base,none)
 let bt=self.shallow(bt0)
 // Struct field, unless this is a call and a method of that name exists.
@@ -2610,8 +2699,12 @@ EnumKind(_)=>{}
 }
 _=>{}
 }
-// Method.
-match self.lookup_method(bt,name.name){
+// Method. `text.bytes()` where `Bytes` is expected is the `Bytes` of the text: `text.to_bytes()`.
+var method_name=name.name
+if called and want_bytes and method_name=="bytes"and bt==types.Ty.TStr{
+method_name="to_bytes"
+}
+match self.lookup_method(bt,method_name){
 some(hit)=>{
 match hit.sig.self_mode{
 none=>{
@@ -4252,6 +4345,12 @@ self.vars.set(v,some(t_float()))
 }
 }
 self.check_patterns()
+// A bare variant name where no enum was expected is still the unknown name of the resolver.
+for b in self.bare.entries(){
+if not self.bare_ok.contains(b.0){
+self.cx.findings.push(b.1)
+}
+}
 var reported:List[types.Ty]=[]
 for en in self.expr_types.entries(){
 let z=self.zonk(en.1)

@@ -6,6 +6,7 @@ use pkg.asmtext
 use pkg.ast
 use pkg.diag
 use pkg.lexer
+use pkg.manifest
 use pkg.parser
 use pkg.resolver
 use pkg.stdlink
@@ -14,21 +15,11 @@ use pkg.typeck
 use pkg.types
 // Effects covered by the `!io` shorthand.
 fn io_group()->List[Str]{
-["fs","net","env","proc","time","rand"]
+manifest.io_group()
 }
 // Expand `io` and drop `alloc` (only enforced on `freestanding` targets); sorted, no repeats.
 fn expand(es:List[Str])->List[Str]{
-var out:List[Str]=[]
-for e in es{
-if e=="io"{
-for x in io_group(){
-out.push(x)
-}
-}else if e!="alloc"{
-out.push(e)
-}
-}
-out.sorted().unique()
+manifest.expand_effects(es)
 }
 // Effects performed by one function body.
 struct Body{
@@ -38,6 +29,8 @@ sites:List[(Str,ast.Span)]
 calls:List[(Str,ast.Span)]
 // The same, in a closure the scheduler runs (`task.start`): their `!async` is not charged.
 quiet:List[(Str,ast.Span)]
+// Calls inside `comptime`, whose inferred effects are known only when the fixpoint is done: they must be none.
+pure_calls:List[(Str,ast.Span)]
 }
 struct Walker{
 uses:Map[Int,resolver.Def]
@@ -53,7 +46,7 @@ handled:List[Str]
 found:List[diag.Diag]
 }
 fn new_walker(ck:typeck.Ck,inferred:Map[Str,Bool])->Walker{
-Walker{uses:ck.uses,cx:ck.cx,etypes:ck.expr_types,targets:ck.method_targets,inferred:inferred,body:Body{sites:[],calls:[],quiet:[]},unsafe_depth:0,handled:[],found:[]}
+Walker{uses:ck.uses,cx:ck.cx,etypes:ck.expr_types,targets:ck.method_targets,inferred:inferred,body:Body{sites:[],calls:[],quiet:[],pure_calls:[]},unsafe_depth:0,handled:[],found:[]}
 }
 impl Walker{
 fn err(mut self,code:Str,span:ast.Span,msg:Str){
@@ -327,7 +320,14 @@ return
 }
 // Compile-time code must be pure, so builds stay reproducible.
 let before=self.body.sites.len()
+let before_calls=self.body.calls.len()
 self.expr(inner)
+while self.body.calls.len()>before_calls{
+match self.body.calls.pop(){
+some(c)=>self.body.pure_calls.push(c)
+none=>{}
+}
+}
 var fresh:List[(Str,ast.Span)]=[]
 while self.body.sites.len()>before{
 match self.body.sites.pop(){
@@ -542,6 +542,15 @@ if sig.is_none()and m.name==t.name{
 sig=some(m)
 }
 }
+// A private method of the program: its effects are inferred and charged to the caller.
+let key=member_key(self.cx.impls[i].item,t.name)
+if self.inferred.contains(key){
+if self.handled.contains("async"){
+self.body.quiet.push((key,e.span))
+}else{
+self.body.calls.push((key,e.span))
+}
+}
 // The closure of `Shared.read`/`update` runs under the value's lock: it must not wait.
 let locked=match self.cx.impls[i].target{
 TBuiltin(b,_)=>b==types.BuiltinTy.Shared and(t.name=="read"or t.name=="update")
@@ -551,7 +560,7 @@ if locked{
 for a in args{
 match a.expr.kind{
 Closure{..}=>{
-var w=Walker{uses:self.uses,cx:self.cx,etypes:self.etypes,targets:self.targets,inferred:self.inferred,body:Body{sites:[],calls:[],quiet:[]},unsafe_depth:0,handled:[],found:[]}
+var w=Walker{uses:self.uses,cx:self.cx,etypes:self.etypes,targets:self.targets,inferred:self.inferred,body:Body{sites:[],calls:[],quiet:[],pure_calls:[]},unsafe_depth:0,handled:[],found:[]}
 w.expr(a.expr)
 for site in w.body.sites{
 if site.0=="async"{
@@ -633,9 +642,11 @@ is_member:Bool
 body:Body
 // Effects the function stands for by `@performs`, at its name.
 performs:List[(Str,ast.Span)]
+// Its key in the inferred effects, or "" for a function whose list is checked as written.
+key:Str
 }
 fn known_effects()->List[Str]{
-["fs","net","env","proc","time","rand","io","alloc","async","panic","unsafe","ffi","ui","web"]
+["fs","net","env","proc","time","rand","stdio","io","alloc","async","panic","unsafe","ffi","ui","web"]
 }
 fn walk_expr(ck:typeck.Ck,inferred:Map[Str,Bool],e:ast.Expr,found:List[diag.Diag])->(Body,List[diag.Diag]){
 var w=new_walker(ck,inferred)
@@ -661,17 +672,46 @@ return some(("the effects of `{b.calls[0].0}`",b.calls[0].1))
 }
 none
 }
+// The key of an inherent method in the inferred effects: its impl's item and its name.
+fn member_key(item:Int,name:Str)->Str{
+"{item}.{name}"
+}
+// Whether a private function's effects are inferred: it has no effect parameter (`![e]`).
+fn inferable(ck:typeck.Ck,name:Str,f:ast.FnDecl)->Bool{
+if f.effects.is_empty(){
+return true
+}
+match ck.cx.fns.get(name){
+some(sig)=>sig.effect_params.is_empty()
+none=>false
+}
+}
 /// The findings of effect checking over the first `nuser` items of the program.
 pub fn check(ck:typeck.Ck,nuser:Int)->List[diag.Diag]{
 var found:List[diag.Diag]=[]
-// Private top-level functions without declared effects are inferred.
+// Private functions and private inherent methods are inferred: an effect list written on one is a lower bound
+// (what it performs is the union of the list and what the body does). One with an effect parameter keeps its list.
 var inferred:Map[Str,Bool]=Map.new()
 for i in 0..nuser{
 let item=ck.cx.items[i]
 match item.kind{
 Fn(f)=>{
-if item.vis==ast.Vis.Private and f.effects.is_empty(){
+if item.vis==ast.Vis.Private and inferable(ck,f.name.name,f){
 let _p=inferred.insert(f.name.name,true)
+}
+}
+Impl(im)=>{
+if im.trait_.is_none(){
+for it in im.items{
+match it.kind{
+Fn(f)=>{
+if it.vis==ast.Vis.Private and f.effects.is_empty(){
+let _p=inferred.insert(member_key(i,f.name.name),true)
+}
+}
+_=>{}
+}
+}
 }
 }
 _=>{}
@@ -681,13 +721,13 @@ _=>{}
 var fns:List[FnInfo]=[]
 for i in 0..nuser{
 let item=ck.cx.items[i]
-var members:List[(ast.FnDecl,Bool,Bool,List[ast.Attr])]=[]
+var members:List[(ast.FnDecl,Bool,Bool,List[ast.Attr],Str)]=[]
 match item.kind{
-Fn(f)=>members.push((f,item.vis!=ast.Vis.Private,false,item.attrs))
+Fn(f)=>members.push((f,item.vis!=ast.Vis.Private,false,item.attrs,f.name.name))
 Impl(im)=>{
 for it in im.items{
 match it.kind{
-Fn(f)=>members.push((f,true,true,it.attrs))
+Fn(f)=>members.push((f,it.vis!=ast.Vis.Private or im.trait_.is_some(),true,it.attrs,member_key(i,f.name.name)))
 _=>{}
 }
 }
@@ -695,7 +735,7 @@ _=>{}
 Trait(t)=>{
 for it in t.items{
 match it.kind{
-Fn(f)=>members.push((f,true,true,it.attrs))
+Fn(f)=>members.push((f,true,true,it.attrs,""))
 _=>{}
 }
 }
@@ -745,7 +785,7 @@ _=>found.push(diag.error("E0478",arg.span.lo,arg.span.hi,"`@performs` takes effe
 }
 }
 }
-fns.push(FnInfo{decl:decl,public:m.1,is_member:m.2,body:r.0,performs:performs})
+fns.push(FnInfo{decl:decl,public:m.1,is_member:m.2,body:r.0,performs:performs,key:if inferred.contains(m.4){m.4}else{""}})
 }
 }
 // Fixpoint over inferred private functions.
@@ -753,10 +793,13 @@ var effects:Map[Str,List[Str]]=Map.new()
 loop{
 var changed=false
 for f in fns{
-if f.is_member or not inferred.contains(f.decl.name.name){
+if f.key==""{
 continue
 }
-var set:List[Str]=f.body.sites.map(|s|s.0)
+var set:List[Str]=expand(f.decl.effects.map(|e|e.name))
+for s in f.body.sites{
+set.push(s.0)
+}
 for pe in f.performs{
 set.push(pe.0)
 }
@@ -773,12 +816,12 @@ set.push(x)
 }
 }
 // Two functions with one name (an error reported elsewhere) must not undo each other forever.
-for x in effects.get(f.decl.name.name).unwrap_or([]){
+for x in effects.get(f.key).unwrap_or([]){
 set.push(x)
 }
 let sorted_set=set.sorted().unique()
-if effects.get(f.decl.name.name).unwrap_or([])!=sorted_set or not effects.contains(f.decl.name.name){
-let _p=effects.insert(f.decl.name.name,sorted_set)
+if effects.get(f.key).unwrap_or([])!=sorted_set or not effects.contains(f.key){
+let _p=effects.insert(f.key,sorted_set)
 changed=true
 }
 }
@@ -786,9 +829,28 @@ if not changed{
 break
 }
 }
+// A function called inside `comptime` must be pure: the effects of the private ones are known now.
+for f in fns{
+for c in f.body.pure_calls{
+for x in effects.get(c.0).unwrap_or([]){
+if x!="panic"{
+var d=diag.error("E0443",c.1.lo,c.1.hi,"`comptime` code must be pure, but it performs `!{x}`")
+d.note("move the effect out of the `comptime` expression")
+found.push(d)
+break
+}
+}
+}
+}
 // Declared functions: performed is a subset of declared.
 for f in fns{
-if not f.is_member and(inferred.contains(f.decl.name.name)or(not f.public and f.decl.name.name=="main")){
+// `main` has its effects inferred, `pub` or not.
+if f.key==""and not f.is_member and f.decl.name.name=="main"{
+continue
+}
+// An inferred function keeps only the warning for a listed effect it never performs.
+let lower_bound=f.key!=""
+if lower_bound and f.decl.effects.is_empty(){
 continue
 }
 let declared=expand(f.decl.effects.map(|e|e.name))
@@ -810,7 +872,7 @@ performed.push((x,c.1))
 }
 var missing:List[(Str,ast.Span)]=[]
 for p in performed{
-if not declared.contains(p.0)and not missing.any(|m|m.0==p.0){
+if not lower_bound and not declared.contains(p.0)and not missing.any(|m|m.0==p.0){
 missing.push(p)
 }
 }

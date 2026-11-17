@@ -337,6 +337,77 @@ fn a_dependency_gets_only_the_capabilities_it_is_granted() {
     let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
 }
 
+/// `io` is the group of `fs net env proc time rand stdio` on both sides of a capability check (6.1j): a grant of `io`
+/// covers `!fs`, a grant of `fs` does not cover `!io`, and the console (`stdio`) is a capability of its own that a
+/// dependency does not get by default.
+#[test]
+fn capabilities_expand_io_in_both_directions() {
+    // (what the library declares, what it is granted, whether the check passes)
+    let cases: [(&str, &str, bool); 7] = [
+        ("!fs", "[\"io\"]", true),
+        ("!stdio", "[\"io\"]", true),
+        ("!io", "[\"fs\"]", false),
+        ("!fs", "[\"stdio\"]", false),
+        ("!stdio", "[\"fs\"]", false),
+        ("!stdio", "[\"stdio\"]", true),
+        ("!stdio", "[]", false),
+    ];
+    for (k, (effect, grant, passes)) in cases.iter().enumerate() {
+        let body = match *effect {
+            "!fs" => "let _ = fs.exists(\"x\")",
+            "!stdio" => "print(\"hi\")",
+            _ => "print(\"hi\")
+    let _ = fs.exists(\"x\")",
+        };
+        let lib = format!("pub fn hello() {effect} {{
+    {body}
+}}
+");
+        let app = "use greet
+
+fn main() {
+    greet.hello()
+}
+";
+        let pkg = with_dep(&format!("dep-expand-{k}"), &format!("greet = {{ path = \"../libs/greet\", caps = {grant} }}"), app, &lib, "");
+        let out = siq(&pkg, &["check"]);
+        let err = text(&out.stderr);
+        if *passes {
+            assert!(out.status.success(), "{effect} granted {grant}: {err}");
+        } else {
+            assert!(err.contains("E0214"), "{effect} granted {grant}: {err}");
+        }
+        let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
+    }
+}
+
+/// A package with `main.sq` at its root and no `src/main.sq` starts there.
+#[test]
+fn main_sq_at_the_root_of_a_package_is_the_start() {
+    let dir = scratch("root-main");
+    assert!(siq(&dir, &["new", "demo"]).status.success());
+    let pkg = dir.join("demo");
+    std::fs::remove_file(pkg.join("src/main.sq")).unwrap();
+    std::fs::write(pkg.join("main.sq"), "fn main() {
+    print(json.parse(\"1\").is_ok())
+}
+").unwrap();
+    for cmd in [vec!["check"], vec!["run"]] {
+        let out = siq(&pkg, &cmd);
+        assert!(out.status.success(), "{cmd:?}: {}", text(&out.stderr));
+    }
+    assert_eq!(text(&siq(&pkg, &["run"]).stdout), "true
+");
+    // `src/main.sq` wins when both exist.
+    std::fs::write(pkg.join("src/main.sq"), "fn main() {
+    print(\"src\")
+}
+").unwrap();
+    assert_eq!(text(&siq(&pkg, &["run"]).stdout), "src
+");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn foreign_functions_need_the_ffi_capability() {
     let lib = "extern \"c\" {\n    fn getpid() -> Int\n}\n\npub fn pid() -> Int !ffi !unsafe {\n    getpid()\n}\n";
@@ -368,7 +439,7 @@ fn dependency_declarations_are_checked() {
 
 #[test]
 fn a_dependency_cannot_grant_what_it_does_not_hold() {
-    let pkg = with_dep("dep-chain", "greet = { path = \"../libs/greet\", caps = [\"io\"] }", GREET_APP, GREET_LIB, GREET_EXTRA);
+    let pkg = with_dep("dep-chain", "greet = { path = \"../libs/greet\", caps = [\"fs\"] }", GREET_APP, GREET_LIB, GREET_EXTRA);
     // greet depends on `deep`, asking for `net` that the app never gave greet.
     let greet = pkg.parent().unwrap().join("libs/greet");
     let mut manifest = std::fs::read_to_string(greet.join("siq.toml")).unwrap();

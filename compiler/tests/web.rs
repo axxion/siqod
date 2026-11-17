@@ -221,7 +221,7 @@ fn page_functions_are_for_wasm_only() {
     let declared = "use std.web\nfn show() !web {\nweb.log(\"hi\")\n}\nfn main() !web {\nshow()\n}\n";
     let ok = common::siq_in(&common::program("declared.sq", declared), &["check", "declared.sq"]);
     assert_eq!(ok.status, 0, "{}", ok.stderr);
-    let pure = "use std.web\nfn show() !fs {\nweb.log(\"hi\")\n}\nfn main() !fs {\nshow()\n}\n";
+    let pure = "use std.web\npub fn show() !fs {\nweb.log(\"hi\")\n}\nfn main() !fs {\nshow()\n}\n";
     let dir2 = common::program("undeclared.sq", pure);
     let bad = common::siq_in(&dir2, &["check", "undeclared.sq"]);
     assert_ne!(bad.status, 0);

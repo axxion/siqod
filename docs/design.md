@@ -53,7 +53,7 @@ mut own test prop requires ensures invariant assert
 comptime unsafe extern defer with dyn self Self
 and or not true false
 ```
-`print` and `args` are prelude functions, `io.` and `env.` members need no `use`, and `main` is a private function with inferred effects. `some`, `none`, `ok`, `err` are prelude names, not keywords. `asm(...)` is a built-in function. All keywords are common English words that tokenize as a single token.
+`print` and `args` are prelude functions, every library module is reachable by its name with no `use` (`io.write`, `fs.read_text`, `json.parse`, `time.now`: the compiler adds the `use std.X` the file left out, §2.5), and `main` is a function with inferred effects, `pub` or not. `some`, `none`, `ok`, `err` are prelude names, not keywords. `asm(...)` is a built-in function. All keywords are common English words that tokenize as a single token.
 
 ### 2.3 Line rules
 - Newlines inside `( )` and `[ ]` are ignored.
@@ -94,6 +94,14 @@ Writing `&&`, `||`, `!`, `;` or `a < b < c` is an error that carries the correct
 - An `Opt` or `Res` is never turned into text by accident (6.1g, the last two first-try failures of the re-run: `print("{xs.min()} {xs.max()}")` printed `some(1) some(3)`, and `c.to_str()` on an `Opt[Char]` was an unknown method with no hint). Rule: a value of type `Opt[T]` or `Res[T, E]` put into text, by interpolation `"{x}"` or as the argument of `print`, is E0482 with the safe fix `.unwrap()` inserted after it (not offered where the expression is not a call, a name, a field, an index or a `?`, which would need parentheses). Not an error: a nested one (`List[Opt[Int]]`, a field of a derived `Show`), a value whose type is still unknown (`print(none)`), and the explicit form `x.show()` (`Show.show`, an ordinary `Str`: `"{x.show()}"` writes `some(3)`, `ok(7)`, `err("bad")`), also `unwrap_or(d)`, `map(f)`, `match`. There is no format specifier and no new syntax (`{x?}` would read as the `?` operator). A method or a field that `Opt[T]` or `Res[T, E]` lacks and `T` has (`c.to_str()` with `c: Opt[Char]`, `xs.first().name`) is E0425 as before, but the message says the `T` in it has the method, the safe fix inserts `.unwrap()` after the receiver, and the note names `unwrap_or`, `map` and `match`, and `?` when the enclosing function returns an `Opt` (for an `Opt`) or a `Res` (for a `Res`). Library, tests and corpus that printed an `Opt` for debugging write `.show()` now.
 - E0216 (a field private to the module of its struct) is reported once per struct, with one patch that removes `priv` from every private field of the struct (the patch may lie in another file of the package: `check --brief` names the file).
 - Unused local bindings warn; prefix with `_` to silence.
+- **The natural first guesses are valid (6.1j).** A fix-patch does not raise the first-try rate, only accepting the guess does, so these are accepted without weakening a check:
+  - *Library modules need no `use`.* Written `fs.read_text(p)`, `json.parse(s)` or `time.now()` with no import, a module of the library (every name of `std.*`, `core` and `prelude` aside) gets its `use std.X` from the compiler (`stdlink.link_text`), as `io`, `env` and `math` always had. The prefix stays written at every call; there is no import of a single name. Not added when the file already imports the module (any alias), or the package has an item, an import alias or a module of that name; a local, a parameter or a pattern binding of that name still wins where it is in scope (the module is linked and unused). Caps and effects are checked as before: `fs.read_text` still performs `!fs`. A module of a package that mentions a library module without importing it still gets `E0200` with the fix `use std.X` (the injected import belongs to the root file).
+  - *A bare variant where the enum is known.* `v == Null` with `v: json.Value`, `return Empty` in a function that returns the enum, `let m: Mode = Fast`, an argument of a parameter of the enum's type, and with a payload `Num(3)` where the enum is wanted. Only where the expected type is a known enum with a variant of that name (`ident_or_variant` in `typeck.sq`; the lowering reads the choice from `Ck.bare_ok`): no guess from the enums in scope, no unique-variant search. Anywhere else (`Null == v`, `let x = Null`) the unknown name is `E0200` with the guessed fix `Enum.Variant`, as before (the resolver keeps the report and the type checker drops it when it accepted the name, `Ck.bare`).
+  - *`x.to_str()` on anything that has `Show`* (`Int`, `Float`, `Bool`, `Char`, `Str`, derived or written `Show`): the text `"{x}"` writes (a default method of the prelude's `Show`, lowered like `show`). On an `Opt` or a `Res` it is E0482 as in text.
+  - *`text.bytes()` where `Bytes` is expected* (`http.reply_bytes(200, k, s.bytes())`) is `text.to_bytes()`; elsewhere `bytes()` is still the `List[Int]` of the UTF-8 bytes.
+  - *A package with `main.sq` at its root* (a `siq.toml` next to it and no `src/main.sq`) starts there (`front.main_file`).
+  - Effects: see §6 (a written effect list on a private function is a lower bound; `main` and private inherent methods are inferred; `!stdio`).
+  - `check --brief` lists errors before warnings (the first line is what stops the build; a warning alone never does).
 
 ### 2.6 Example
 ```siqod
@@ -309,7 +317,8 @@ A function's signature states everything it can do. Effects double as capabiliti
 | `!proc` | processes |
 | `!time` | clocks |
 | `!rand` | randomness |
-| `!io` | shorthand for all of the above |
+| `!stdio` | console: standard input, output and error (`print`, `eprint`, `io.write`, `io.read_line`, `io.read_all`, `io.lines`) |
+| `!io` | shorthand for all of the above (`fs net env proc time rand stdio`) |
 | `!alloc` | heap allocation (enforced on `freestanding`) |
 | `!async` | may suspend |
 | `!panic` | may panic (arithmetic panics excluded) |
@@ -318,14 +327,14 @@ A function's signature states everything it can do. Effects double as capabiliti
 | `!ui` | windows, drawing and input (`std.ui`, `docs/ui-design.md`); not part of `!io` |
 | `!web` | the page of a program built with `--target wasm --web`: DOM, events, `fetch`, timers, storage, canvas (`std.web`, §11); not part of `!io` |
 
-- `print` is a call of the prelude with `!io` (all six); a function that declares only some of them (`!fs !env`) is told to declare `!io`, once, not the missing members one by one.
+- `print` is a call of the prelude with `!stdio` (6.1j; it was `!io`, all six, before): a function that declares `!fs` and prints is told to add `!stdio`. `!io` still covers it and the others, so old code compiles. A function that performs the whole group at one place (a call of a function declared `!io`) is told to declare `!io`, once, not the members one by one.
 - A function without effects is pure.
 - **Effects that no code of Siqod performs.** A window, a draw call or the page (`!ui`, `!web`) is performed by the host, so no body contains the call that performs it and a declared `!ui` would be `W0006`. A library function that stands for such an effect says so with `@performs(ui)` (on a method of an `impl` too): it counts as performing the named effects at its name, so its own `!ui` is not `W0006`, and a caller declares `!ui` like for any callee (a private caller has it inferred). `@performs` on a function that does not declare the effect is `E0440`; a name that is not an effect, or the group `io`, is `E0478`. The attribute is for libraries (`std.ui`, `std.web`) and their stubs.
-- Public functions declare their effects; private ones may have them inferred.
+- Public functions declare their effects; private ones may have them inferred. A trait method and a method of a trait `impl` are checked as written, like `pub` ones.
 - Effect polymorphism: `fn map[T, U, e](xs: List[T], f: |T| -> U !e) -> List[U] !e`. One `map` serves pure, I/O and async callers.
 - The effects of a closure are charged to the function that writes it; calling a function-typed parameter performs the effects of its type, and so does passing it on to a callee that calls it (a parameter whose function type names an effect parameter the callee declares): `fn g[e](f: || -> () !e) !e { apply(f) }` needs its `!e`.
 - A failing `assert` panics, so `assert` performs `!panic`.
-- Private functions without an effect list have their effects inferred, transitively and through recursion. Writing a list turns inference off and makes the list binding.
+- Private functions have their effects inferred, transitively and through recursion; a list written on one is a **lower bound** (6.1j): its effects are the written ones and what the body performs, so a model that writes `fn load() !fs { ... print(..) }` is not corrected (a listed effect it never performs is still `W0006`). A private function with an effect parameter (`![e]`) keeps its list. `pub fn` and trait methods are strict: the list must cover what the body performs (`E0440`). `main` is inferred whether or not it is `pub`. The methods of an inherent `impl` that are private (no `pub`) are inferred like private functions, and a caller is charged their inferred effects; the methods of a trait `impl` stay strict.
 - A declared effect that is never performed is a warning: signatures stay exact.
 - Contracts and constant initializers must be pure.
 - `asm` and foreign calls must appear inside `unsafe { }`, and `unsafe { }` performs `!unsafe`.
@@ -394,7 +403,7 @@ allow = ["fs", "net", "async"]
 httpx = "1.2"
 postgres = { version = "0.9", caps = ["net"] }
 ```
-- **Capabilities.** A dependency using an effect it was not granted fails the build (E0214). Supply-chain attacks need a capability they do not get. A dependency is `name = { path = "../name", caps = [..] }`; its modules are `use name.x` and `use name` (its `src/lib.sq`). A package cannot grant a dependency more than it holds itself.
+- **Capabilities.** A dependency using an effect it was not granted fails the build (E0214). Supply-chain attacks need a capability they do not get. A dependency is `name = { path = "../name", caps = [..] }`; its modules are `use name.x` and `use name` (its `src/lib.sq`). A package cannot grant a dependency more than it holds itself. `io` is the group on both sides (6.1j): a grant of `io` covers a declared `!fs`, `!stdio` and so on, and a grant of `fs` does not cover a declared `!io` (it names the whole group). `stdio` (the console) is a capability like the others and is not granted to a dependency by default: a library that prints needs `caps = ["stdio"]` in its `[deps]` entry, and a root package needs nothing (its own effects are not checked against `[caps]`). A dependency that prints from a private function without declaring an effect is not stopped: only declared effects (the signatures a dependent can see) are checked.
 - `siq.lock` pins every dependency by a SHA-256 of its manifest and sources, and a changed dependency fails the build until `siq lock` accepts it; builds are reproducible bit for bit.
 - Semantic versioning is checked: `siq lock --release` records the public API, and `siq semver` demands a major version for a removed or changed item (a minor one before 1.0) and a minor one for a new item.
 - Editions let the language evolve without breaking old code; `siq migrate` upgrades it.

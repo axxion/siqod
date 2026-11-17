@@ -50,7 +50,7 @@ pub fn ok_one() !io {
 ";
     let found: Vec<_> = common::findings(src).into_iter().filter(|f| f.0 == "E0440").collect();
     assert_eq!(found.len(), 1, "{found:?}");
-    assert!(found[0].1.contains("`!io`"), "{found:?}");
+    assert!(found[0].1.contains("`!stdio`"), "{found:?}");
 }
 
 /// 5.6b3b: `@performs(ui)` on a library function that stands for an effect: declaring `!ui` on it is not `W0006`, a
