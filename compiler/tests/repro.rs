@@ -7,6 +7,7 @@
 //!   everything it wrote is compared with `tests/expect/builds.txt`. The file is the same on Windows, Linux and macOS,
 //!   so a host whose builds differ fails here and names the program and the target. The compiler under test is not
 //!   involved, so the file changes only with a new seed (`SIQ_BLESS=1 cargo test --test repro` writes it).
+//! - `the_pinned_seed_builds_the_tree`: the same seed builds `selfhost/` (stage 1), so a seed that the sources outgrew is noticed.
 //! - `the_compiler_under_test_builds_the_same_bytes_every_time`: the compiler under test builds the programs twice, in
 //!   directories of different names: nothing may depend on the place, the time or the order of a hash table.
 //!
@@ -203,6 +204,26 @@ fn the_pinned_seed_writes_the_recorded_bytes() {
         }
     }
     assert!(diffs.is_empty(), "this host writes other bytes than the recorded ones ({} of {}):\n{}", diffs.len(), got.len(), diffs.join("\n"));
+}
+
+/// A seed that cannot build the tree makes a fresh clone unbuildable (the sources started to use something the pinned
+/// compiler refuses): the rule in `docs/tasks.md` (R.2g) is a new seed whenever that happens, and this test is where it
+/// shows. Stage 1 only; stage 2 = stage 3 is `bootstrap.rs`.
+#[test]
+fn the_pinned_seed_builds_the_tree() {
+    let Some((seed, tag)) = find_seed() else {
+        eprintln!("no pinned seed of this host is at hand: skipped");
+        return;
+    };
+    let dir = scratch("repro-seed-tree");
+    let mut cmd = Command::new(&seed);
+    cmd.current_dir(root().join("selfhost")).arg("build").arg("-o").arg(dir.join("stage1"));
+    let o = run_limited(cmd, 600);
+    let _ = std::fs::remove_dir_all(&dir);
+    let errors: Vec<&str> = o.stderr.lines().filter(|l| l.starts_with("error")).take(5).collect();
+    assert_eq!(o.status, 0, "the pinned seed {tag} cannot build selfhost/ any more: pin a new seed (docs/tasks.md R.2g)
+{}", errors.join("
+"));
 }
 
 #[test]
