@@ -132,6 +132,14 @@ pub byref:Map[Int,List[Int]]
 // The closures (offsets of their bodies) that change an outer variable and are given to a parameter the callee hands to the
 // tasks of a `task.scope` (`http.Server.serve`): they must not wait (E0485, `effects.sq`).
 pub scoped_changes:List[Int]
+// Whether the program has an operator impl whose right operand or result is not the type itself (`impl Mul[Float] for Vec3`).
+pub mixed_ops:Bool
+}
+// One operator impl of a type: what it takes on the right, what it gives, and whether it is the form of the type with itself.
+struct OpImpl{
+rhs:types.Ty
+out:types.Ty
+same:Bool
 }
 pub struct CapChange{
 pub chain:List[Int]
@@ -272,6 +280,13 @@ Unsafe(b)=>contains_break(b)
 _=>false
 }
 }
+/// An operator impl that takes another type on the right or gives another type (`impl Mul[Float] for Vec3`).
+pub fn mixed_impl(im:tyctx.ImplDef)->Bool{
+match im.trait_{
+some(n)=>tyctx.is_operator_trait(n)and im.trait_args.len()==2 and(im.trait_args[0]!=im.target or im.trait_args[1]!=im.target)
+none=>false
+}
+}
 pub fn new_ck(cx:tyctx.Cx,r:resolver.Resolver)->Ck{
 var fn_decls:Map[Str,ast.FnDecl]=Map.new()
 var struct_decls:Map[Str,ast.StructDecl]=Map.new()
@@ -296,7 +311,7 @@ var locals:List[Opt[types.Ty]]=[]
 for _l in r.locals{
 locals.push(none)
 }
-Ck{cx:cx,uses:r.uses,rlocals:r.locals,vars:[],kinds:[],locals:locals,expr_types:Map.new(),recorded:[],fcx:[],method_modes:Map.new(),self_modes:Map.new(),method_targets:Map.new(),prop_calls:Map.new(),split_locals:[],promoted:[],try_convs:Map.new(),local_types:[],method_generics:[],pending:[],callee:none,closures:[],fn_decls:fn_decls,struct_decls:struct_decls,const_decls:const_decls,bail:false,private_seen:[],char_lits:Map.new(),opaque:[],checked:[],origin:none,bare:r.bare,bare_ok:Map.new(),never_vars:[],call_want:none,call_bytes:false,call_cmp:none,cap_changes:[],closure_calls:[],byref:Map.new(),scoped_changes:[]}
+Ck{cx:cx,uses:r.uses,rlocals:r.locals,vars:[],kinds:[],locals:locals,expr_types:Map.new(),recorded:[],fcx:[],method_modes:Map.new(),self_modes:Map.new(),method_targets:Map.new(),prop_calls:Map.new(),split_locals:[],promoted:[],try_convs:Map.new(),local_types:[],method_generics:[],pending:[],callee:none,closures:[],fn_decls:fn_decls,struct_decls:struct_decls,const_decls:const_decls,bail:false,private_seen:[],char_lits:Map.new(),opaque:[],checked:[],origin:none,bare:r.bare,bare_ok:Map.new(),never_vars:[],call_want:none,call_bytes:false,call_cmp:none,cap_changes:[],closure_calls:[],byref:Map.new(),scoped_changes:[],mixed_ops:cx.impls.any(|im|mixed_impl(im))}
 }
 // Whether a value of the type holds a mutable shared cell (`Shared`, `Atomic`, `Ref`, `Arena`, `Pool`) in it.
 fn holds_cell(cx:tyctx.Cx,t:types.Ty,depth:Int)->Bool{
@@ -1027,9 +1042,39 @@ var hint=pt
 if seq and is_mul{
 hint=types.Ty.TInt(types.IntTy.I64)
 }
+// `p += v`, `v *= 2.0`: the operator of a type of the program, whose result is the type of the place.
+var done=false
+if not plain and not seq and not self.is_numeric(pt)and not self.vector_assign(op,pt){
+let trn=match op{
+Add=>"Add"
+Sub=>"Sub"
+Mul=>"Mul"
+Div=>"Div"
+_=>"Rem"
+}
+let cands=self.op_impls(self.shallow(pt),trn)
+if not cands.is_empty(){
+done=true
+let opt=match op{
+Add=>"+="
+Sub=>"-="
+Mul=>"*="
+Div=>"/="
+_=>"%="
+}
+let out=self.operands_of(trn,opt,pt,cands,value)
+if not self.unify(pt,out){
+let ps=self.show(pt)
+let os=self.show(out)
+self.err("E0401",place.span.lo,place.span.hi,"`{opt}` needs the result of `{trn}` to be `{ps}`, it is `{os}`")
+}
+}
+}
+if not done{
 let _vt=self.check_expr(value,some(hint))
+}
 var bad_type=false
-if not plain and not(seq and(is_add or is_mul))and not self.is_numeric(pt)and not self.vector_assign(op,pt){
+if not done and not plain and not(seq and(is_add or is_mul))and not self.is_numeric(pt)and not self.vector_assign(op,pt){
 let sh=self.show(pt)
 self.err("E0401",place.span.lo,place.span.hi,"compound assignment needs a numeric type, found `{sh}`")
 bad_type=true
@@ -1592,6 +1637,8 @@ match op{
 Neg=>{
 match self.shallow(t){
 TInt(i)=>good=is_signed(i)
+TAdt(_,_)=>good=self.implements(t,"Neg")==some(true)
+TTuple(_)=>good=self.implements(t,"Neg")==some(true)
 _=>good=self.is_numeric(t)
 }
 }
@@ -2149,11 +2196,26 @@ _=>{}
 }
 none=>{}
 }
+// With operators of mixed types in the program (`m * v` gives a `Vec4`, `2.0 * v` a `Vec3`), the expected type of the
+// whole is not the type of the left operand when it is a type of the program.
+var lhs_expected=expected
+if self.mixed_ops{
+match expected{
+some(x)=>{
+match self.shallow(x){
+TAdt(_,_)=>lhs_expected=none
+TTuple(_)=>lhs_expected=none
+_=>{}
+}
+}
+none=>{}
+}
+}
 var lt=types.Ty.TError
 if mul and seq_expected{
 lt=self.check_expr(lhs,none)
 }else{
-lt=self.check_expr(lhs,expected)
+lt=self.check_expr(lhs,lhs_expected)
 }
 let slt=self.shallow(lt)
 if self.is_seq(slt)and(tr=="Add"or mul){
@@ -2176,6 +2238,12 @@ let _t=self.check_expr(rhs,some(lt))
 }
 }
 return lt
+}
+if self.mixed_ops{
+match self.mixed_operands(tr,op_text(op),lt,lhs,rhs){
+some(out)=>return out
+none=>{}
+}
 }
 var numeric_mul=false
 if mul{
@@ -2206,6 +2274,165 @@ TNever=>{}
 _=>self.arith_impl(e,tr,lt,op_text(op))
 }
 lt
+}
+// The impls of operator trait `tr` for the head of `t`, each as the right operand and the result it takes.
+fn op_impls(mut self,t:types.Ty,tr:Str)->List[OpImpl]{
+var out:List[OpImpl]=[]
+let head=match self.cx.head(t){
+some(h)=>h
+none=>return out
+}
+for i in 0..self.cx.impls.len(){
+let im=self.cx.impls[i]
+if im.trait_!=some(tr)or im.trait_args.len()!=2 or self.cx.head(im.target)!=some(head){
+continue
+}
+var map:Map[Str,types.Ty]=Map.new()
+for g in im.generics{
+let v=self.fresh()
+let _p=map.insert(g.name,v)
+}
+if not self.unify(subst_map(im.target,map),t){
+continue
+}
+out.push(OpImpl{rhs:subst_map(im.trait_args[0],map),out:subst_map(im.trait_args[1],map),same:not mixed_impl(im)})
+}
+out
+}
+// Can a right operand of type `rt` be what an impl takes (`want`)? Only the head decides; `expect` unifies after.
+fn rhs_fits(mut self,rt:types.Ty,want:types.Ty)->Bool{
+let s=self.shallow(rt)
+let c=self.shallow(want)
+match c{
+TVar(_)=>return true
+TError=>return true
+_=>{}
+}
+match s{
+TVar(v)=>{
+let k=self.kinds[v]
+if k==1{
+return match c{
+TInt(_)=>true
+_=>false
+}
+}
+if k==2{
+return match c{
+TFloat(_)=>true
+_=>false
+}
+}
+true
+}
+TError=>true
+TNever=>true
+_=>{
+match self.cx.head(s){
+some(h)=>self.cx.head(c)==some(h)
+none=>s==c
+}
+}
+}
+}
+// The right operand of an operator on a type that has impls (`cands`): checked against the only impl, or the one
+// it fits. The type of the result; a mismatch is reported.
+fn operands_of(mut self,tr:Str,opt:Str,lt:types.Ty,cands:List[OpImpl],rhs:ast.Expr)->types.Ty{
+if cands.len()==1{
+let _t=self.check_expr(rhs,some(cands[0].rhs))
+return cands[0].out
+}
+let rt=self.check_expr(rhs,none)
+for c in cands{
+if self.rhs_fits(rt,c.rhs){
+self.expect(rhs,c.rhs,rt)
+return c.out
+}
+}
+let ls=self.show(lt)
+let rs=self.show(rt)
+var d=diag.error("E0401",rhs.span.lo,rhs.span.hi,"`{opt}` is not defined for `{ls}` and `{rs}`")
+let shown=cands.map(|c|"`{self.show(c.rhs)}`")
+d.note("`{ls}` has `{opt}` with a right operand of: {shown.join(", ")}")
+let lit_int=match rhs.kind{
+IntLit(_)=>true
+_=>false
+}
+if lit_int and cands.any(|c|self.shallow(c.rhs)==t_float()){
+d.fix(rhs.span.hi,rhs.span.hi,".0")
+}
+self.cx.findings.push(d)
+types.Ty.TError
+}
+// `a OP b` where the program has operators of mixed types (`mixed_ops`) and `a` has impls of the trait: the type of
+// the result, or `none` when the operands are the numbers (or the type with itself) and the usual rules decide.
+fn mixed_operands(mut self,tr:Str,opt:Str,lt:types.Ty,lhs:ast.Expr,rhs:ast.Expr)->Opt[types.Ty]{
+let slt=self.shallow(lt)
+var key=slt
+match slt{
+TVar(v)=>{
+let k=self.kinds[v]
+if k==1{
+key=t_int()
+}else if k==2{
+key=t_float()
+}else{
+return none
+}
+}
+TError=>return none
+TNever=>return none
+TParam(_)=>return none
+_=>{}
+}
+if self.is_seq(slt)or types.vector_lane(slt).is_some(){
+return none
+}
+let cands=self.op_impls(key,tr)
+if cands.is_empty()or cands.all(|c|c.same){
+return none
+}
+let numeric=match key{
+TInt(_)=>true
+TFloat(_)=>true
+_=>false
+}
+if not numeric{
+return some(self.operands_of(tr,opt,lt,cands,rhs))
+}
+// A number on the left: the number rules unless the right operand is a type of the program.
+let rt=self.check_expr(rhs,none)
+let srt=self.shallow(rt)
+let number=match srt{
+TInt(_)=>true
+TFloat(_)=>true
+TVar(_)=>true
+TError=>true
+TNever=>true
+_=>false
+}
+if number or self.is_seq(srt){
+if self.is_seq(srt)and tr=="Mul"{
+self.expect(lhs,types.Ty.TInt(types.IntTy.I64),lt)
+return some(rt)
+}
+self.expect(rhs,lt,rt)
+return some(lt)
+}
+let _u=self.unify(lt,key)
+for c in cands{
+if self.rhs_fits(rt,c.rhs){
+self.expect(rhs,c.rhs,rt)
+return some(c.out)
+}
+}
+let ls=self.show(lt)
+let rs=self.show(rt)
+var d=diag.error("E0401",rhs.span.lo,rhs.span.hi,"`{opt}` is not defined for `{ls}` and `{rs}`")
+let shown=cands.map(|c|"`{self.show(c.rhs)}`")
+d.note("`{ls}` has `{opt}` with a right operand of: {shown.join(", ")}")
+self.cx.findings.push(d)
+some(types.Ty.TError)
 }
 fn arith_impl(mut self,e:ast.Expr,tr:Str,lt:types.Ty,op:Str){
 match self.implements(lt,tr){
@@ -3568,7 +3795,7 @@ let head=some("adt{id}")
 for im in self.cx.impls{
 match im.trait_{
 some(n)=>{
-if self.trait_implies(n,tr)and self.cx.head(im.target)==head{
+if self.trait_implies(n,tr)and self.cx.head(im.target)==head and not mixed_impl(im){
 return some(true)
 }
 }
@@ -3595,7 +3822,7 @@ if head.is_some(){
 for im in self.cx.impls{
 match im.trait_{
 some(n)=>{
-if self.trait_implies(n,tr)and self.cx.head(im.target)==head{
+if self.trait_implies(n,tr)and self.cx.head(im.target)==head and not mixed_impl(im){
 return some(true)
 }
 }

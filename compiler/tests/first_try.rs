@@ -24,6 +24,8 @@
 //! - `guesses_6_1n` (6.1n): types named like library types (`Order`, `Map`), bare variants inside `ok(..)`, `err(..)` and `some(..)`,
 //!   closures with more than six captured integers or eight floats, a `let` that a closure changes, a closure that never ends,
 //!   `\xHH`, `\u{..}`, `\/` and `\a` in text and chars; also built and run for `--target wasm` (`wasm.rs`)
+//! - `mixed_operators` (5.11a2): `pos += vel * dt`, `-dir`, `2.0 * v`, `v / 2.0`, `m * v`, `a * b` on matrices, `q * v`, and `Mul[Float]`,
+//!   `Mul[Money, Money] for Int`, `Neg` on types of the program
 //! - `model_guesses`: `p: mut T` for `mut p: T`, `Char.from_code(n)` as a `Char`, `s[a..]` on text, fields public without a marker
 
 mod common;
@@ -47,6 +49,7 @@ fn cases() -> Vec<(&'static str, &'static str, &'static str)> {
         ("guesses_6_1l", include_str!("first_try/guesses_6_1l.sq"), include_str!("first_try/guesses_6_1l.out")),
         ("comparators_6_1m", include_str!("first_try/comparators_6_1m.sq"), include_str!("first_try/comparators_6_1m.out")),
         ("guesses_6_1n", include_str!("first_try/guesses_6_1n.sq"), include_str!("first_try/guesses_6_1n.out")),
+        ("mixed_operators", include_str!("first_try/mixed_operators.sq"), include_str!("first_try/mixed_operators.out")),
     ]
 }
 
@@ -54,7 +57,7 @@ fn cases() -> Vec<(&'static str, &'static str, &'static str)> {
 #[test]
 fn the_guesses_check_with_zero_diagnostics() {
     for (name, src, _) in cases() {
-        if ["auto_use", "partial_effects", "bare_variant", "to_str", "closure_outer_vars", "discarded_values", "guesses_6_1l", "comparators_6_1m", "guesses_6_1n"].contains(&name) {
+        if ["auto_use", "partial_effects", "bare_variant", "to_str", "closure_outer_vars", "discarded_values", "guesses_6_1l", "comparators_6_1m", "guesses_6_1n", "mixed_operators", "fixed_arrays"].contains(&name) {
             let found = common::findings(&src.replace("
 ", "
 "));
@@ -513,4 +516,31 @@ fn main() {
     assert!(c.is_empty(), "{c:?}");
     let c = ws("fn keep(f: || -> Int) -> List[|| -> Int] {\n    [f]\n}\n\nfn main() {\n    let n = 0\n    let k = keep(|| {\n        n += 1\n        n\n    })\n    print(k.len())\n}\n");
     assert_eq!(c, vec!["E0483".to_string()], "{c:?}");
+}
+
+/// What stays an error with operators of mixed types (5.11a2): the right operand an impl does not take, an integer
+/// literal where the impl takes a `Float` (the fix is `.0`), a result that is not the type of the place of `+=`, a type
+/// that has no `Neg`, and the bound `[T: Mul]` that only the form of a type with itself satisfies.
+#[test]
+fn what_stays_an_error_with_mixed_operators() {
+    let head = "use std.vec\nstruct Money { cents: Int }\nimpl Mul[Int] for Money {\n    fn mul(self, n: Int) -> Money {\n        Money { cents: self.cents * n }\n    }\n}\nimpl Mul[Money, Int] for Money {\n    fn mul(self, m: Money) -> Int {\n        self.cents * m.cents\n    }\n}\n";
+    let case = |body: &str| common::codes(&format!("{head}fn main() {{\n    let v = vec.Vec3.new(1.0, 2.0, 3.0)\n    let m = Money {{ cents: 3 }}\n{body}\n}}\n")).into_iter().filter(|c| c.starts_with('E')).collect::<Vec<_>>();
+    // An integer literal for a `Float`: the fix is `.0`.
+    let d = common::check_json(&format!("{head}fn main() {{\n    let v = vec.Vec3.new(1.0, 2.0, 3.0)\n    let w = v * 2\n    print(w.x)\n}}\n"));
+    assert_eq!(d.len(), 1, "{d:?}");
+    assert_eq!(common::first_fix(&d[0]), ".0");
+    // No impl for a text on the right, or a vector for a `Money`.
+    assert_eq!(case("    let w = v * \"a\"\n    print(w.x)"), ["E0401"]);
+    assert_eq!(case("    let k = m * v\n    print(k)"), ["E0401"]);
+    // The result of `m * m` is an `Int`: it cannot be put back into a `Money` with `*=`.
+    assert_eq!(case("    var s = m\n    s *= m\n    print(s.cents)"), ["E0401"]);
+    // `Money` has no `Neg`; a matrix has no `+`.
+    assert_eq!(case("    print((-m).cents)"), ["E0401"]);
+    assert_eq!(case("    let a = vec.Mat4.identity()\n    let b = a + a\n    print(b.at(0, 0))"), ["E0401"]);
+    // `[T: Mul]` means `T * T -> T`: a type that only takes a number does not satisfy it.
+    let src = format!("{head}fn square[T: Mul](x: T) -> T {{\n    x * x\n}}\nfn main() {{\n    let m = Money {{ cents: 3 }}\n    let s = square(m)\n    print(s.cents)\n}}\n");
+    assert!(common::codes(&src).contains(&"E0428".to_string()), "{:?}", common::codes(&src));
+    // Two impls of the same operator for the same right operand.
+    let dup = "struct A { n: Int }\nimpl Mul[Int] for A {\n    fn mul(self, n: Int) -> A {\n        A { n: self.n * n }\n    }\n}\nimpl Mul[Int] for A {\n    fn mul(self, n: Int) -> A {\n        A { n: self.n + n }\n    }\n}\nfn main() {\n    print(1)\n}\n";
+    assert_eq!(common::codes(dup), ["E0424"]);
 }

@@ -8,9 +8,10 @@ import sys
 HEAD = '''// Vectors, matrices and quaternions of `Float` for graphics and games (5.11a), deterministic: only `+ - * /`, `sqrt` and
 // the functions of `std.math`, so every target gives the same bits. Column-major matrices, right-handed axes
 // (x right, y up, the camera looks down -z), angles in radians, depth 0..1 (WebGPU, Metal, Direct3D; the `_gl`
-// forms are -1..1). Operators: `+ - * /` on two vectors (per component), `*` on two matrices or two quaternions;
-// there are no operators for a vector and a number or a matrix and a vector (a method takes them: `v.scale(2.0)`,
-// `m.transform(v)`), nor a prefix `-` (`v.neg()`).
+// forms are -1..1). Operators: `+ - * /` on two vectors (per component), `v * 2.0`, `2.0 * v` and `v / 2.0`, the prefix
+// `-v` (and `+=`, `-=`, `*=`, `/=`), `*` on two matrices or two quaternions, `m * v` (a matrix and a vector of its
+// size) and `q * v` (a quaternion turns a 3-vector); the named forms `scale`, `neg`, `transform` and `rotate` are the
+// same operations.
 /// 0 below `edge`, else 1.
 pub fn step(edge:Float,x:Float)->Float{
 if x<edge{0.0}else{1.0}
@@ -102,10 +103,6 @@ vec.@T@.zero()
 pub fn scale(self,s:Float)->vec.@T@{
 vec.@T@{@SCALE@}
 }
-/// The vector with every component negated (there is no prefix `-` for it).
-pub fn neg(self)->vec.@T@{
-vec.@T@{@NEG@}
-}
 /// Per component absolute values.
 pub fn abs(self)->vec.@T@{
 vec.@T@{@ABS@}
@@ -177,6 +174,30 @@ fn div(self,o:vec.@T@)->vec.@T@{
 vec.@T@{@DIV@}
 }
 }
+// `v * 2.0`: every component times the number (the same as `scale`).
+impl Mul[Float] for vec.@T@{
+fn mul(self,s:Float)->vec.@T@{
+vec.@T@{@SCALE@}
+}
+}
+// `2.0 * v`.
+impl Mul[vec.@T@,vec.@T@] for Float{
+fn mul(self,v:vec.@T@)->vec.@T@{
+vec.@T@{@SCALEL@}
+}
+}
+// `v / 2.0`: every component divided by the number.
+impl Div[Float] for vec.@T@{
+fn div(self,s:Float)->vec.@T@{
+vec.@T@{@DIVS@}
+}
+}
+// `-v`: every component negated (the same as `v.neg()`).
+impl Neg for vec.@T@{
+fn neg(self)->vec.@T@{
+vec.@T@{@NEG@}
+}
+}
 '''
 
 EXTRA = {
@@ -242,6 +263,8 @@ def gen_vec(n):
         'DOT': "+".join(f"self.{c}*o.{c}" for c in cs),
         'DIVL': ",".join(f"{c}:self.{c}/l" for c in cs),
         'SCALE': ",".join(f"{c}:self.{c}*s" for c in cs),
+        'SCALEL': ",".join(f"{c}:self*v.{c}" for c in cs),
+        'DIVS': ",".join(f"{c}:self.{c}/s" for c in cs),
         'NEG': ",".join(f"{c}:-self.{c}" for c in cs),
         'ABS': ",".join(f"{c}:self.{c}.abs()" for c in cs),
         'FLOOR': ",".join(f"{c}:self.{c}.floor()" for c in cs),
