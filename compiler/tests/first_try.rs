@@ -21,6 +21,9 @@
 //!   the `Show` of every library error, what stays an error
 //! - `comparators_6_1m` (6.1m): `sort_by`, `min_by` and `max_by` with a comparator of two parameters (a number or an `Order`), next to the key
 //!   function of one; `tests` below: what stays an error
+//! - `guesses_6_1n` (6.1n): types named like library types (`Order`, `Map`), bare variants inside `ok(..)`, `err(..)` and `some(..)`,
+//!   closures with more than six captured integers or eight floats, a `let` that a closure changes, a closure that never ends,
+//!   `\xHH`, `\u{..}`, `\/` and `\a` in text and chars; also built and run for `--target wasm` (`wasm.rs`)
 //! - `model_guesses`: `p: mut T` for `mut p: T`, `Char.from_code(n)` as a `Char`, `s[a..]` on text, fields public without a marker
 
 mod common;
@@ -43,6 +46,7 @@ fn cases() -> Vec<(&'static str, &'static str, &'static str)> {
         ("discarded_values", include_str!("first_try/discarded_values.sq"), include_str!("first_try/discarded_values.out")),
         ("guesses_6_1l", include_str!("first_try/guesses_6_1l.sq"), include_str!("first_try/guesses_6_1l.out")),
         ("comparators_6_1m", include_str!("first_try/comparators_6_1m.sq"), include_str!("first_try/comparators_6_1m.out")),
+        ("guesses_6_1n", include_str!("first_try/guesses_6_1n.sq"), include_str!("first_try/guesses_6_1n.out")),
     ]
 }
 
@@ -50,7 +54,7 @@ fn cases() -> Vec<(&'static str, &'static str, &'static str)> {
 #[test]
 fn the_guesses_check_with_zero_diagnostics() {
     for (name, src, _) in cases() {
-        if ["auto_use", "partial_effects", "bare_variant", "to_str", "closure_outer_vars", "discarded_values", "guesses_6_1l", "comparators_6_1m"].contains(&name) {
+        if ["auto_use", "partial_effects", "bare_variant", "to_str", "closure_outer_vars", "discarded_values", "guesses_6_1l", "comparators_6_1m", "guesses_6_1n"].contains(&name) {
             let found = common::findings(&src.replace("
 ", "
 "));
@@ -426,4 +430,87 @@ fn main() {
 }
 "#);
     assert!(!note.0 && note.1.contains("does not implement `CmpResult`") && note.1.contains("a comparator returns a number"), "{note:?}");
+}
+
+/// 6.1n: the guesses of the large run that are only warned about, and what stays an error. A char literal written `'\'` is
+/// the backslash (W0008), a stray backslash in text is kept (W0010), a camelCase local or parameter is W0009; the escapes
+/// of C, Rust and JSON are valid; a type may be named like a library type except the names the language is made of.
+#[test]
+fn what_6_1n_warns_about_and_what_stays_an_error() {
+    let ws = |src: &str| common::codes(src);
+    // c03 and c05: `'\'` for the backslash.
+    let c = ws(r#"fn main() {
+    let d = 'x'
+    if d == '\' {
+        print("backslash")
+    }
+    print("done")
+}
+"#);
+    assert_eq!(c, vec!["W0008".to_string()], "{c:?}");
+    let ran = common::interp(r#"fn main() {
+    let b = '\'
+    print(b.code())
+    print('\''.code())
+}
+"#)
+    .unwrap();
+    assert_eq!(ran, "92\n39\n");
+    // c02: `\u00` in text, `\d` for a regular expression, a path.
+    let ran = common::interp(r#"fn main() {
+    let h = "1f"
+    print("\u00{h}")
+    print("\d+")
+    print("C:\path")
+}
+"#)
+    .unwrap();
+    assert_eq!(ran, "\\u001f\n\\d+\nC:\\path\n");
+    let c = ws("fn main() {\n    print(\"\\d+\")\n}\n");
+    assert_eq!(c, vec!["W0010".to_string()], "{c:?}");
+    // The escapes models know from C, Rust and JSON.
+    let ran = common::interp(r#"fn main() {
+    print("\x41\u{42}\/\b\f\v\a".len())
+    print('\x41')
+    print("\x41")
+}
+"#)
+    .unwrap();
+    assert_eq!(ran, "7\nA\nA\n");
+    // What stays an error: a byte above 127 as `\x`, an escape that is no scalar value.
+    let c = ws(r#"fn main() {
+    print("\x80")
+}
+"#);
+    assert_eq!(c, vec!["E0003".to_string()], "{c:?}");
+    let c = ws(r#"fn main() {
+    print("\u{110000}")
+}
+"#);
+    assert_eq!(c, vec!["E0003".to_string()], "{c:?}");
+    // e03: a camelCase local and parameter are warnings with a guessed rename; types and functions keep their errors.
+    let c = ws(r#"fn count(inList: List[Int]) -> Int {
+    let byLen = inList.len()
+    byLen
+}
+
+fn main() {
+    print(count([1, 2]))
+}
+"#);
+    assert_eq!(c, vec!["W0009".to_string(), "W0009".to_string()], "{c:?}");
+    let c = ws("struct my_type {\n    n: Int,\n}\n\nfn main() {\n    print(my_type { n: 1 }.n)\n}\n");
+    assert_eq!(c, vec!["E0210".to_string()], "{c:?}");
+    let c = ws("fn badName() -> Int {\n    1\n}\n\nfn main() {\n    print(badName())\n}\n");
+    assert_eq!(c, vec!["E0210".to_string()], "{c:?}");
+    // e05: `Order` for an order; the names the language is made of stay reserved.
+    let ran = common::interp("@derive(Show)\nstruct Order {\n    id: Int,\n}\n\nfn main() {\n    let o = Order { id: 1 }\n    print(o)\n    print([2, 1].sort_by(|a, b| a.cmp(b)))\n}\n").unwrap();
+    assert_eq!(ran, "Order { id: 1 }\n[1, 2]\n");
+    let c = ws("struct Int {\n    n: Int,\n}\n\nfn main() {\n}\n");
+    assert_eq!(c, vec!["E0201".to_string()], "{c:?}");
+    // d04#3: a `let` that a closure given to `for_each` changes is a `var`; a closure the callee keeps may not change it.
+    let c = ws("fn main() {\n    let rem = 0\n    [1, 2].for_each(|x| rem += x)\n    print(rem)\n}\n");
+    assert!(c.is_empty(), "{c:?}");
+    let c = ws("fn keep(f: || -> Int) -> List[|| -> Int] {\n    [f]\n}\n\nfn main() {\n    let n = 0\n    let k = keep(|| {\n        n += 1\n        n\n    })\n    print(k.len())\n}\n");
+    assert_eq!(c, vec!["E0483".to_string()], "{c:?}");
 }

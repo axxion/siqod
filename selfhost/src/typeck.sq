@@ -1137,7 +1137,7 @@ match root.kind{
 Ident(n)=>{
 match self.uses.get(root.span.lo){
 some(Local(l))=>{
-if(not self.rlocals[l].mutable and not self.promote_let(l))or self.let_in_closure(l){
+if not self.rlocals[l].mutable and not self.promote_let(l){
 var d=diag.error("E0408",place.span.lo,place.span.hi,"cannot assign to `{n}`: it is immutable")
 d.note("declare it with `var {n} = ...` (or take it as `mut {n}: T` if it is a parameter)")
 d.note("declared at offset {self.rlocals[l].lo}")
@@ -1633,7 +1633,7 @@ let t=self.call(e,callee,args)
 self.check_ptr_of(callee,args)
 match callee.kind{
 Ident(n)=>{
-if n=="print" and args.len()==1{
+if n=="print"and args.len()==1{
 match self.uses.get(callee.span.lo){
 some(Item(_))=>{
 match self.expr_types.get(key(args[0].expr.span.lo,args[0].expr.span.hi)){
@@ -2248,6 +2248,7 @@ _=>{}
 _=>{}
 }
 // Enum variant constructor through a path: `Shape.Circle(1.0)`.
+let outer_want=self.call_want
 self.callee=some(key(callee.span.lo,callee.span.hi))
 let ct0=self.check_expr(callee,none)
 self.call_want=none
@@ -2282,6 +2283,18 @@ _=>{}
 let ct=self.shallow(ct0)
 match ct{
 TFn(params,ret,_)=>{
+// `ok(VI(1))` where a `Res[Val, E]` is wanted: the argument is expected to be a `Val` (so the bare `VI` is a variant).
+match callee.kind{
+Ident(n)=>{
+if n=="ok"or n=="err"or n=="some"{
+match self.uses.get(callee.span.lo){
+some(Builtin)=>self.wrap_expected(ret,outer_want)
+_=>{}
+}
+}
+}
+_=>{}
+}
 // A variadic C function takes any number of arguments after its parameters.
 let variadic=match callee.kind{
 Ident(n)=>match self.uses.get(callee.span.lo){
@@ -2362,6 +2375,24 @@ let _t=self.check_expr(a.expr,none)
 }
 types.Ty.TError
 }
+}
+}
+// The `Opt` or `Res` that `some`, `ok` or `err` make takes the parts of the type that is wanted of the call.
+fn wrap_expected(mut self,ret:types.Ty,want:Opt[types.Ty]){
+match want{
+some(w)=>{
+match(self.shallow(w),self.shallow(ret)){
+(TAdt(wid,wa),TAdt(rid,ra))=>{
+if wid==rid and wa.len()==ra.len()and wid<2{
+for k in 0..ra.len(){
+let _u=self.unify(ra[k],wa[k])
+}
+}
+}
+_=>{}
+}
+}
+none=>{}
 }
 }
 fn args_open(mut self,args:List[ast.Arg])->types.Ty{
@@ -3902,30 +3933,16 @@ self.cap_changes.push(CapChange{chain:chain,local:l,name:name,span:span,what:wha
 }
 }
 // A local made by `let` that its own function changes is a `var` (6.1l, silently): the declaration needs no rewriting.
-// Parameters (they need `mut`) and variables a closure changes from outside it keep the error.
+// A closure that changes it from outside is the same (6.1n); the rules of closures (6.1k) then decide whether it may.
+// Parameters need `mut` and keep the error.
 fn promote_let(mut self,l:Int)->Bool{
 let r=self.rlocals[l]
 if r.kw<0 or r.param{
 return false
 }
-if not self.fcx.is_empty(){
-let from=self.fcx[self.cur()].cap_from
-if from>=0 and r.lo<from{
-return false
-}
-}
 self.rlocals.set(l,resolver.Local{name:r.name,lo:r.lo,mutable:true,used:r.used,kw:r.kw,param:r.param})
 self.promoted.push(l)
 true
-}
-// A `let` made a `var` that a closure written inside the function changes from outside it keeps the error, whichever
-// change came first.
-fn let_in_closure(self,l:Int)->Bool{
-if not self.promoted.contains(l)or self.fcx.is_empty(){
-return false
-}
-let from=self.fcx[self.cur()].cap_from
-from>=0 and self.rlocals[l].lo<from
 }
 // A `mut` argument changes the variable it names: a `let` of this function becomes a `var` (6.1l), and a closure that
 // passes an outer variable on as `mut` changes it from outside (the cell rules of 6.1k).
@@ -3946,10 +3963,8 @@ some(Local(l))=>{
 if not self.rlocals[l].mutable{
 let _p=self.promote_let(l)
 }
-if self.let_in_closure(l){
-// Not a `var` after all: ownership reports the `mut` argument (E0451) with the fix.
-let r=self.rlocals[l]
-self.rlocals.set(l,resolver.Local{name:r.name,lo:r.lo,mutable:false,used:r.used,kw:r.kw,param:r.param})
+if not self.rlocals[l].mutable{
+// Not a `var`: ownership reports the `mut` argument (E0451) with the fix.
 }else if self.rlocals[l].mutable{
 self.captured_change(l,n,x.span,"passes along as `mut`")
 }
@@ -3974,7 +3989,7 @@ match root.kind{
 Ident(n)=>{
 match self.uses.get(root.span.lo){
 some(Local(l))=>{
-if(not self.rlocals[l].mutable and not self.promote_let(l))or self.let_in_closure(l){
+if not self.rlocals[l].mutable and not self.promote_let(l){
 var d=diag.error("E0426",base.span.lo,base.span.hi,"`{method}` changes `{n}`, but `{n}` is immutable")
 d.note("declare it with `var {n} = ...` (or take it as `mut {n}: T`)")
 if self.rlocals[l].kw>=0{
@@ -4600,6 +4615,13 @@ self.resolve_closures()
 for b in self.bare.entries(){
 if not self.bare_ok.contains(b.0){
 self.cx.findings.push(b.1)
+}
+}
+// What nothing decided is `()` (6.1n): the result of `task.scope(|s| loop { .. })` whose body never ends, a `none` no
+// one reads. Without it a native build refuses the value of a type it does not know.
+for v in 0..self.vars.len(){
+if self.vars[v].is_none(){
+self.vars.set(v,some(types.Ty.TUnit))
 }
 }
 var reported:List[types.Ty]=[]

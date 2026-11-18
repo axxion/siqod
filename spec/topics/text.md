@@ -31,6 +31,7 @@ Char: is_digit() is_alpha() is_space() is_upper() is_lower() upper() lower() swa
 
 - `split("")` splits on runs of whitespace. `trim`, `upper`, `lower` act on ASCII.
 - Interpolation: `"total: {a+b}"`; strings inside braces need no escaping (`"{xs.join(", ")}"`); `\{` is a literal brace (also in regex counts: `"a\{2,5}"`).
+- Escapes: `\n \r \t \0 \a \b \f \v \\ \" \' \/ \{ \}`, `\xHH` (below 128) and `\u{1F600}`. A backslash that starts no escape in a text (`"\d+"`, `"C:\path"`) stays a character with a warning (W0010, fix `\\`); the backslash char is `'\\'` (`'\'` is read as it with W0008).
 - `+` joins two `Str`; `s*n` repeats; use interpolation for numbers.
 - An `Opt` or `Res` is not interpolated (E0482): `"{n.unwrap()}"`, `"{n.unwrap_or(0)}"`, or `"{n.show()}"` for `some(3)`.
 - `Int`: `n.radix(2)` (base 2 to 36), `n.bin()`, `n.hex()`, `n.digits()`, `s.parse_radix(16)`; `Float` prints shortest, `n.to[Float]()` converts.
