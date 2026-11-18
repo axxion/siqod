@@ -1,0 +1,139 @@
+# Art in Siqod: code-made pictures
+
+What Siqod must be able to do for the pictures of a game to be made and drawn in Siqod, with no model files and no painted images. The motivating client is the game Ergenekon; everything below is stated in Siqod's terms, with Siqod-owned tests. It rests on `docs/design.md`, `docs/ui-design.md` (§4) and `docs/tasks.md` (5.6, 5.9); the GPU half is `docs/gpu-design.md`. The tasks are 5.11a to 5.11k.
+
+Markers as in `docs/design.md`: **[open]**, **[measure]**. Planned, not built; it does not preempt the language and measurement work of 6.1.
+
+## 0. What the art is
+
+Every picture is made by code:
+
+1. **Shape.** Each object is a signed distance field (SDF): primitives joined with smooth unions, cut, displaced by noise. A hut, an anvil and a face are each a few dozen lines.
+2. **Paint.** A material function gives each surface point a colour from its position, normal and curvature: worn edges, grime in creases, soot, rust, moss.
+3. **Surface.** The field becomes either surfels (small discs lying on the surface) or a triangle mesh (surface nets).
+4. **Light.** Openness to the sky, openness straight up (for snow) and visibility of nearby fires are baked per element. Sun, shadow, cloud, rain and snow are computed when the picture is drawn.
+5. **Look.** Either pixel art (render at 2x, a 2x2 block votes for one palette colour chosen in OKLab with a hue penalty, a rim pixel takes a darker shade of its own colour), or gouache (a five-tone ramp per material leaning violet in shadow and warm in light, band edges broken by brush strokes laid in world space, three edge rules, paper and a chalky finish).
+6. **Detail.** Each object carries layers of detail: form, surface, wear, story, true form, structure and light.
+
+Both methods were measured by the client as browser demos at 2 to 9 ms per frame on a GTX 1050 Ti with 64 animated characters, snow and shadows. They need a GPU, which Siqod has not yet (5.9g*). Hence two tracks.
+
+## 1. The two tracks
+
+| | Track A: baked 2.5D on the CPU (first) | Track B: real time on the GPU (after 5.9g) |
+|---|---|---|
+| Camera | Fixed angle, 8 directions | Free |
+| Shapes at run time | Pre-rendered sprite planes | The baked splats or meshes |
+| Light | Deferred on the CPU from normal, depth and height planes | Shadow maps and per-fragment light on the GPU |
+| Needs from Siqod | Maths, noise, SDF, an offline renderer, typed image planes, a compositor, a frame loop | Everything in A, plus the GPU layer and the shader subset |
+
+Both tracks share everything up to the baked data. Track A is the first deliverable, and its CPU code is also the reference against which Track B's GPU code is checked (the same functions, as shaders, run on `gpu.soft`).
+
+## 2. How the vision shapes the capabilities
+
+- **One reference, the same bytes everywhere.** `gfx`'s rule (`docs/ui-design.md` §4) extends to art. The baker and the CPU lighting produce identical pixels on the interpreter, natively on every host and on wasm. Art is tested with golden PNGs, like `compiler/tests/gfx/`, under `compiler/tests/art/`, and every multiplayer client builds the same world from the same seed.
+- **No foreign toolchain.** No Blender, no image editor, no shader compiler from outside. Shaders are a subset of Siqod (`docs/gpu-design.md` §3).
+- **The author is a model.** Every capability comes with a headless way to see its result (`siq ui shot` is the precedent) and a numeric check, so a model can tell whether a change helped. The API of the SDF library is itself measured on first-try writing (§5).
+- **Effects are visible.** Loading assets is `!fs` (or `fetch` under `!web`), drawing is `!ui`, the GPU is `!gpu`, and everything in between is pure, so the optimizer may parallelize it (design §1).
+- **Measure first.** Each item has a budget and an exit test, as in `docs/tasks.md`.
+
+## 3. Already present (no work)
+
+`Buf[T]` packed buffers with copy-on-write; SIMD vectors (`F32x4`, `F64x2`, `I32x4`, `I64x2`, `U8x16`); `std.task` with `par_map` and threads; `std.gfx` (CPU reference renderer, premultiplied RGBA8, banded output, `gfx_par`); `std.png` (encode and decode); `std.compress`; `std.hash`; `comptime embed`; `std.web` canvas output; golden-image testing; `wasm`, Windows, Linux, macOS and Android targets.
+
+## 4. Track A: capabilities in dependency order
+
+The scenes the exits use are Siqod's own, in `compiler/tests/art/`: a **forge-like scene** (about a dozen SDF objects: a hut, a hearth, an anvil, bellows, a bearded head, props; about 240,000 surfels) and a **reference character** (a skeleton of SDF primitives with a few clothing layers). The client's own objects are an external check against a Siqod release, never a Siqod test.
+
+### A1. Float vectors and deterministic float functions — `std.vec`, `std.math` (5.11a)
+- `Vec2`, `Vec3` and `Vec4` over `F32` and `Float`; `Mat3` and `Mat4` in column-major order; `Quat`. Operations: dot, cross, normalize, length, lerp, `smoothstep`, clamp, min and max, mix, transform, inverse, orthographic and look-at matrices. The `F32` forms run on `F32x4`. This is P8 of `docs/gpu-design.md`.
+- `sin`, `cos`, `atan2`, `exp`, `log`, `pow`, `cbrt`, `sqrt` and `floor`/`fract`, written in Siqod with fixed algorithms. No libm and no fused multiply-add, so every target gives the same bits, as `gfx` already does for `+ - * / sqrt`.
+- **Scope.** First the `F64` forms (`Float`, deterministic today). The `F32` forms (and `Vec` over `F32`) wait for P7, the language question of whether `F32` arithmetic stays single precision (`docs/design.md` §3.1, `[?]`): while floats are held as doubles, `F32` results would not be bit-reproducible against a GPU. Until then, art that must match a GPU uses `F64` on the CPU.
+- Why: the SDF, the noise, OKLab (`cbrt`, `pow`) and the light all depend on them; equal bits on every target is what makes art goldens and the shared world possible.
+- Exit: a table of 10,000 inputs per function gives identical bits on the interpreter, natively on Windows and Linux, and on wasm. Errors stay within 2 ulp of a correctly rounded result, so the functions are both accurate and reproducible.
+
+### A2. Deterministic noise and hashing — `std.noise` (5.11b)
+- An integer hash of 2 and 3 coordinates (PCG or xxhash style; never a `sin` hash). Value noise and gradient noise in 2D and 3D, fBm, Voronoi (cell distance, edge distance, cell id), and a seeded random stream.
+- Why: the shape of every rock, flagstone, crack and fur tuft comes from it; two players must see the same rock.
+- Exit: golden values; the same world fingerprint (a hash of a generated region) on every target.
+
+### A3. An SDF modelling library — `std.sdf` (5.11c)
+- Primitives: sphere, ellipsoid, box and rounded box, capsule with two radii, cylinder, cone, torus, hexagonal prism.
+- Operations: union, intersection, subtraction, smooth min and max with `k`, onion, displacement, repetition, and transforms (translate, rotate, scale with a corrected distance).
+- Evaluation: a result that carries a material id; a bounding box per object; the gradient (normal); the Laplacian (curvature, which drives wear and grime); and block-skipping evaluation of a field on a grid, where one sample per empty 4x4x4 block decides whether the block is skipped.
+- Exit: the forge-like scene's objects written in Siqod give distances equal to a reference table within float tolerance; evaluation of the scene fits its budget on one core. The first-try measurement of §5 is run.
+
+### A4. Surface extraction and the light bake — `std.sdf.surf` (5.11d)
+- A surfel sampler: candidate points on a grid, Newton steps onto the surface, de-duplication by a spatial hash, normal and curvature per surfel. A surface-nets mesher.
+- The bake: ambient occlusion by probes along the normal, openness to the sky straight up by marching upward, and soft visibility of point lights by marching toward them. Every element is the same 20-float record for surfels and mesh vertices.
+- Work is split by object and by block with `task.par_map`, in a fixed order, so the output is identical whatever the thread count.
+- Budget **[measure]**: the forge-like scene (about 240,000 elements) bakes in under 5 s on 8 cores.
+- Exit: the hash of the baked buffers matches across targets and thread counts.
+
+### A5. The offline renderer, the baker — `std.art.bake` (5.11e)
+- Orthographic camera at a fixed pitch (50° for the first client), 8 directions. Hard discs (surfels) or triangles with a z-buffer, rendered at twice the art resolution. The raster code can be the same as `gpu.soft`'s (`docs/gpu-design.md` G1).
+- Output per pixel, as separate planes: albedo after the palette or ramp; a normal (octahedral, 2 x 8 bits); depth or height (16 bits); AO and sky openness (8 bits each); emissive; material id; coverage.
+- The two looks (pixel and gouache, §0) as library functions. The gouache brush is laid on the object in world space, so a sprite rendered from another direction keeps the same strokes.
+- Animation: for each character pose (bones and angles), render the frames of each direction.
+- Exit: the 8-direction sheets of the reference character and of the forge-like scene are byte-identical PNGs on every target, golden under `compiler/tests/art/`; any change to the baker fails the test.
+
+### A6. Typed image planes, atlases and the asset container — `std.gfx` additions (5.11f)
+- `gfx.Plane[T]` for `U8`, `U16` and `F32`, sharing the strips and banding of `gfx`.
+- A rectangle packer for atlases. A container that holds the planes, the frame table (direction, clip, frame, pivot, bone anchors for attachments) and a content hash, compressed with `std.compress`.
+- Loading through `comptime embed` for small sets, and `!fs` or `fetch` for streamed regions.
+- Exit: a round-trip test; a region of 300 objects loads in under 50 ms natively **[measure]**.
+
+### A7. The runtime compositor — `std.art.sprite` (5.11g)
+- Draws sprite planes into frame planes with a per-pixel depth test, so that a character walking behind a hut is cut correctly. That is not possible with layer order alone.
+- Layered characters for clothing and equipment: each body part is a separate sprite on the same skeleton, recoloured through a lookup table. Frame selection by direction and animation clock. Visibility culling.
+- Budget **[measure]**: an art frame of 320x180 (pixel look) or 640x360 (gouache), 400 sprites, under 3 ms on one core.
+
+### A8. CPU deferred lighting and post — `std.art.light` (5.11h)
+- From the frame planes:
+  - The sun's direction and colour by time of day.
+  - Shadows marched over the height plane in screen space.
+  - Point lights such as forge, torch and campfire, with flicker.
+  - AO and sky light.
+  - Snow where the normal faces up and the sky is open; wetness and puddles; cloud shadows.
+- Then the look pass (palette by vote with outline, or the gouache edge rules and paper) and a nearest-neighbour upscale to the surface.
+- Runs in bands on all cores (`gfx_par`), with the inner loops on `F32x4` (or `F64x2` until P7).
+- Budget **[measure]**: 4 ms at 640x360 on 8 cores. If that misses, the art resolution drops before the look changes.
+- Exit: golden frames for noon, dusk, night, rain and snow; identical bytes across targets.
+
+### A9. Window, frame loop and input — already planned (5.11i)
+No new work: 5.6h (window, surface, event loop at the display's rate; open), 5.9a (audio; open), 5.9b (gamepad; open). None of these is done today. Track A only adds a target: a `gfx.Surface` that receives the upscaled frame every vsync, and frame timing readable by the program for its own budget display. 5.11i is this line's check: a frame loop of A7 and A8 on the first window of 5.6h1.
+
+### A10. Animation runtime — library or game code (5.11j)
+- A skeleton with parent indices, offsets and per-bone rotations; world matrices from a pose; blending between poses; clips with keys and easing; a small state machine.
+- Analytic two-bone IK, plus a search-based placement for landing a tool on a target (a hammer on an anvil).
+- Exit: a scripted walk and a scripted strike of the reference character give the same bone matrices as the golden on every target.
+
+### A11. Tools for a model working on art — `siq` (5.11k)
+- `siq art shot FILE --object NAME --dir N --level L --look gouache`: render one object, scene or frame to a PNG headlessly. The art counterpart of `siq ui shot`.
+- `siq art diff A.png B.png`: pixel difference, a perceptual measure (SSIM), and a heat map, so a model can tell whether a change moved what it meant to move.
+- `siq art bench`: time per stage (field, surfels, bake, raster, light, look), written to `docs/performance.md`.
+- A content-hashed asset cache, so a change to one object re-bakes only that object. Watch mode with hot reload of asset scripts (roadmap, phase 5).
+
+## 5. The AI-first exit: first try, measured
+
+A3's API is judged by what a model writes, as 5.6b judged `std.ui` and 6.1 the language:
+
+- **Object tasks.** 12 tasks, each a short text (at most 64 words) such as "a four-legged table with a round top", "an anvil: a block, a horn, a waist", "a mug with a handle", "a hut with a conical roof and a door cut out". A model writes the SDF function from the topic sheet alone. Score, per task: it compiles; sampled distances at 200 probe points agree with a reference object's within a tolerance (sign agreement on at least 95% of them, and mean absolute error below a stated fraction of the object's size); the silhouette from three directions has an intersection-over-union above a threshold **[measure]**. Report first-try rate, the rate after one round of diagnostics, tokens, and the library functions models misspell or misuse; those become better names, better messages or aliases.
+- The harness is the 6.1 one (`bench/gen/eval61/` protocol: 3 samples per task, a table), with its own task directory; results go to `docs/token-economy.md`.
+- The shader-side measurement (G2) is in `docs/gpu-design.md` §5.
+
+## 6. Order
+
+Language and measurement first (6.1 is not preempted). Then:
+
+1. A1, A2 (the numeric ground; A1 on `F64` first).
+2. A3, A4, A5 (the baker), together with G0 and G1 of the GPU plan (`gpu.soft` can share the baker's raster). **First milestone:** the forge-like scene and the reference character's 8-direction sheets rendered by Siqod, byte-identical to their goldens.
+3. A6, A7, A8 with 5.6h. **Second milestone:** a playable region at the fixed pitch with day, night, snow and a forge's light, at 60 Hz on the development machine.
+4. A10, A11: production speed for a catalogue of hundreds of objects.
+5. G2 onward (shaders, Vulkan, browser) when the GPU stages open: the free camera, on the same art source, with the `F32` forms of A1 after P7.
+
+## 7. Risks
+
+- **CPU speed of A8.** At 640x360 it is a few million operations per frame, which needs `F32x4` loops and threads. If the budget misses, the pixel look at 320x180 stays well inside it. The gouache look at full screen is the heaviest part and is not planned for the CPU.
+- **Determinism of floats** is a library discipline (A1), not a compiler guarantee, until P7. Any use of a platform function breaks the goldens.
+- **Size of the baked data.** 8 directions, many clips and many layers multiply. Layered characters and atlases with shared parts keep it bounded; it must be measured on the first real region.
+- **Track B depends on the GPU stages**, which `ui-design.md` already marks as the place where shaders stop being foreign text.

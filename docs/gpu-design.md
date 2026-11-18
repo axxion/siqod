@@ -1,0 +1,166 @@
+# The GPU in Siqod: `std.gpu`
+
+The design of the general GPU layer that the roadmap's phase 5 names ("WebGPU, Vulkan and Metal bindings") and that `docs/tasks.md` 5.9 describes ("one Siqod API, with a shader subset of Siqod compiled to SPIR-V, MSL, HLSL and WGSL"). It sits under `docs/ui-design.md` (§4, §12.1) and the FFI work of 5.6c, 5.6h and 5.6s. Its first client is a game, Ergenekon, whose art draws hundreds of thousands of instanced surfels or triangles with shadow maps, several render targets and a full-screen look pass every frame: more than a CPU can do at the needed rate. The art side (the baker, the SDF library, the CPU lighting) is `docs/art-design.md`; this document is the GPU side. Neither is for games only: the compositor of 5.6s moves onto the same layer (5.6s7).
+
+Markers as in `docs/design.md`: **[open]** for decisions not yet taken, **[measure]** for figures to be measured. Nothing here preempts the language and measurement work of phase 6 (6.1); it is planned, not built.
+
+## 0. Decisions
+
+Taken with the user's recommendations (G1 to G6); the open parts are marked.
+
+| | Decision | Chosen | Alternative | Cost of the choice | Cost of the alternative |
+|---|---|---|---|---|---|
+| G1 | Shape of the API | **WebGPU's model**: device, queue, buffers, textures, samplers, bind groups, render and compute pipelines, command encoders, barriers inferred from declared usage. It maps onto Vulkan, Metal and D3D12; wgpu and Dawn prove it. | Vulkan's model with explicit barriers and memory. | Some control is given up: memory aliasing, manual barriers, bindless at first. | Several times the code a model must write per frame, and every synchronisation mistake becomes a model's mistake, which the compiler cannot catch. |
+| G2 | First native backend | **Vulkan** (Windows and Linux on the development machine; Android later). Its shaders are SPIR-V, a documented binary that `siq` writes itself: no foreign compiler and no validator in the shipped pipeline. | Direct3D 12 first. | Windows users without a Vulkan driver are not covered until G6 or the fallback tier. | D3D12 wants DXIL, which drivers accept only with a validator hash (the algorithm is not documented by Microsoft), or HLSL text through the system's compiler. **[open]** whether unsigned DXIL is accepted on current Windows. |
+| G3 | Shader text for the other backends | **Text where the system compiles it**: WGSL for the browser and MSL for Metal (`newLibraryWithSource:`), both written by `siq`. This is the exception `ui-design.md` §12.1, item 3, already accepts. | Bytecode for every backend. | Shader text is foreign at run time, though generated, never hand-written. | Not possible for the browser; on Apple, `.metallib` needs Apple's tools. |
+| G4 | What is true | **The CPU is the reference.** A software device (`gpu.soft`) runs the same pipelines with the same Siqod shader functions compiled to native code. Hardware frames are checked against it within a tolerance, never byte for byte. | Trust each driver. | A second implementation of rasterisation, depth, blending and sampling to maintain, about 4,000 to 6,000 lines **[measure]**. | No tests without a GPU, no golden images, no debugging of shaders by printing or stepping. Neither fits the vision. |
+| G5 | An effect | **`!gpu`**: creating and submitting GPU work is a capability, as `!net` is (`docs/design.md` §6; planned, not implemented). Shader functions themselves are pure. | No new effect. | One more name in the effect table. | A dependency could reach the GPU unseen. |
+| G6 | The fallback tier | **Feature level 0**: what WebGL2 and GLES 3.0 give (no compute, no storage buffers, at most 4 colour targets, 16 textures per stage). The art of the first client fits it. Shared with the compositor's GLES and WebGL2 path (5.6s4, 5.6s5). | Modern APIs only. | A second, smaller backend family. | Older Android phones and browsers without WebGPU (about 9% of browsers, `ui-design.md` §4) are left out. |
+| | D3D12 and DXIL | **[open]**, decided by G2's DXIL question; stage G8. | | | |
+| P7 | `F32` that stays `F32` | **[open], a language change**, recorded in `docs/design.md` §3.1, not decided here (§2 below). | | | |
+
+## 1. Principles that follow from the vision
+
+- **One source, many backends, one reference.** A shader is an ordinary Siqod function, checked by the ordinary checker. The compiler lowers it to native code (for `gpu.soft` and for tests), to SPIR-V, WGSL and MSL, and later to HLSL or DXIL.
+- **Resources are values.** `gpu.Buffer`, `gpu.Texture` and `gpu.Pipeline` are reference-counted handles, like `Shared[T]`: copying one gives the same object. A resource dropped while the GPU still uses it is freed after the frames in flight finish; the program never sees that. No lifetimes, no manual destruction.
+- **Synchronisation is inferred.** Each pass declares what it reads and writes, and the encoder inserts barriers, as WebGPU does. Explicit barriers are not in the API.
+- **Errors are values.** Device creation, pipeline creation and submission give `Res`, and a lost device is an error the program handles. A shader that breaks a rule is a compile-time diagnostic with a code and a fix.
+- **Everything can be seen headless.** `siq gpu shot` renders a frame on `gpu.soft` or on an offscreen real device, to a PNG. A frame's command stream can be recorded and replayed on `gpu.soft` to locate where a hardware frame differs. A model debugs GPU code the way it debugs UI code (`siq ui shot`).
+- **AI-first, measured.** The shader subset and the API are written by models; G2 and G3 carry a first-try measurement (§5) like 5.6b and 6.1, and the diagnostics are tuned by it.
+
+## 2. Prerequisites in the language and the FFI (extending 5.6c)
+
+| | Need | For | Task | State |
+|---|---|---|---|---|
+| P1 | Callbacks arriving on threads Siqod did not start, queued to the scheduler | Vulkan's debug messenger, Metal's completion handlers, D3D12's device-removed callback | 5.6c4d | Open; today the program ends |
+| P2 | `Array[T, N]` values and arrays as fields of `@layout(c)` structs | `VkClearColorValue` (`float[4]`), `VkPhysicalDeviceProperties` (`char[256]`, `uint32_t[3]`), `MTLClearColor`, blend state arrays | 5.6c5f | Open |
+| P3 | Unions in `@layout(c)` (`@layout(c, union)`), or a declared byte image with typed views | `VkClearValue`, `VkClearColorValue`, `VkPerformanceCounterResultKHR` | 5.9g0 | Missing |
+| P4 | Loading a library and finding symbols at run time (`ffi.open(name) -> Res[Lib]`, `lib.symbol(name) -> Opt[Ptr]`), so that a missing `vulkan-1.dll` is an error and not a failed start | Vulkan's loader, an optional D3D12 Agility SDK, fallbacks | 5.9g0 | `@link` is static only |
+| P5 | `extern "host"` imports with `Buf` views shared with JavaScript | WebGPU in the browser (`device.queue.writeBuffer` from a `Buf`) | 5.6c5e (with 5.5) | Open |
+| P6 | Window surfaces: `HWND`, a Wayland `wl_surface`, a `CAMetalLayer`, an `ANativeWindow`, a canvas | Every swap chain | 5.6h (5.6h1 first) | Open |
+| P7 | `F32` arithmetic that stays `F32` | Shader semantics on `gpu.soft` that match the GPU's single precision; `F32` determinism | 5.9g0a `[?]` | **[open]**, a language change |
+| P8 | Fixed-size vector and matrix types usable both in shaders and on the CPU (`Vec2`, `Vec3`, `Vec4`, `Mat4` over `F32`, `I32`, `U32`), on `F32x4` | Shaders, and A1 of `docs/art-design.md` | 5.11a | Part of A1 |
+
+As of this writing none of 5.6c4d, 5.6c5e, 5.6c5f, 5.6h (its parts 5.6h1 to 5.6h7) or 5.6s4 and 5.6s5 is done; 5.6c5d (structs by value) is.
+
+**P7 in detail.** Siqod holds floats as doubles in SIR: an `F32` is stored as an `F64` and narrowed at the FFI (`docs/design.md` §11), so `a * b` on two `F32` rounds once in double, not in single precision. A GPU rounds every operation to single precision (and in practice may fuse), so a shader run on `gpu.soft` as ordinary Siqod would give different low bits than the same shader on hardware, and `F32` programs are not bit-reproducible as `F64` ones are. The recommendation is a real `F32` type: its own operations (`+ - * /`, `sqrt`, comparisons, conversions) lowered to single-precision instructions (`addss` and friends, `fadd.s`, the wasm `f32` ops), no fused multiply-add unless written as `fma`, in the interpreter, the native backends and wasm alike. That makes `F32` deterministic across targets, and makes `gpu.soft` a faithful reference within the rounding rules the GPU documents. The alternative, lowering only the shader subset to single precision, keeps the language unchanged but leaves `F32` outside shaders inexact and makes the shader subset a second arithmetic. Until it is decided, A1 is scoped to `F64` (deterministic today) and the `F32` forms follow P7.
+
+## 3. The shader subset
+
+Shaders are plain Siqod functions in modules marked `@shader`. The checker enforces the subset and each rule has an error code and a fix.
+
+- **Allowed:** `F32`, `I32`, `U32`, `Bool`; the vector and matrix types; fixed-size arrays; `@layout(gpu)` structs; `let`, `var`, `if`, `match` on enums without payloads, `for` over ranges, `while`, `break`, `continue`, `return`; calls of other shader functions (inlined, no recursion); `math` functions in their shader form.
+- **Not allowed:** heap allocation, `Str`, `List`, closures, traits with dynamic dispatch, effects, recursion, `Res` or `Opt` as values (an `Opt` may be used inside a function when it lowers to a flag and a value).
+- **Entry points:** `@vertex`, `@fragment` and `@compute(workgroup: [x, y, z])`. Inputs and outputs are structs whose fields carry `@location(n)` or `@builtin(position | instance_index | vertex_index | frag_coord | front_facing | global_id)`. A fragment shader may write several `@location` outputs (several render targets).
+- **Resources:** `@group(g) @binding(b)` on parameters of type `gpu.Uniform[T]`, `gpu.Storage[T]` (read-only at feature level 0), `gpu.Texture2D[F32 | I32 | U32]`, `gpu.TextureDepth`, `gpu.Sampler` and `gpu.SamplerCompare`.
+- **Operations:** `sample`, `sample_level`, `sample_compare` (the shadow test), `load` (texel fetch, in vertex shaders too: bone matrices and character surfels are read this way), `dimensions`; `discard` in fragment shaders; derivatives (`dpdx`, `dpdy`) in fragment shaders.
+- **Lowering**, through one shader IR derived from SIR (structured control flow; no `goto`):
+  1. Native code, for `gpu.soft` and for unit tests that call a shader like any function.
+  2. SPIR-V 1.3 binary, for Vulkan.
+  3. WGSL text, for WebGPU, respecting WGSL's uniformity rules (derivatives and texture sampling only in uniform control flow, checked by Siqod's own pass with a fix).
+  4. MSL text, for Metal.
+  5. GLSL ES 3.00 text, for feature level 0.
+  6. HLSL text, or DXIL, for D3D12 **[open]** (G2).
+- **Verification:**
+  - Every corpus shader runs natively and on `gpu.soft` with identical results.
+  - Its SPIR-V passes `spirv-val`, as a test oracle only, outside the shipped pipeline.
+  - Its WGSL compiles in a headless browser.
+  - The same pixels come back from each device within tolerance.
+
+## 4. Stages
+
+Each stage is one or more sessions, in dependency order. Its exit is a test that a model can run. The tasks are 5.9g0 to 5.9g9 in `docs/tasks.md`.
+
+The golden scenes below are owned by Siqod, under `compiler/tests/gpu/` (PNGs and the scene programs). Two are named:
+
+- **the forge-like scene:** about a dozen SDF objects baked to roughly 240,000 instanced surfels, one directional light with a shadow map, snow, and 64 instanced characters, at 1920x1080 (and 320x180 for `gpu.soft` tests);
+- **the character crowd:** 64 instanced characters of one skinned character (a skeleton of SDF primitives, bone matrices in a buffer) in several poses.
+
+The game's own scenes are an external check (the game's repository runs them against a Siqod release); they are never a Siqod test.
+
+**G0. Prerequisites** P1 to P5 and P7 to P8, with tests in the corpus on every target. P6 arrives with 5.6h1 (Windows) first. P7 waits for the decision (§2).
+
+**G1. `std.gpu` and the software device.**
+- The API of §0 (G1), with `gpu.null` (records commands; for unit tests) and `gpu.soft`.
+- `gpu.soft` covers:
+  - Rasterisation of triangles and instanced quads with exact top-left fill rules.
+  - Depth test and write, blending, several colour targets.
+  - Nearest and bilinear sampling with comparison samplers.
+  - Formats R8, RGBA8, R16F, RGBA16F, R32F, RGBA32F and depth.
+  - Running in bands on all cores (`gfx_par`).
+- Exit: 30 golden scenes drawn by `gpu.soft` are byte-identical on the interpreter, natively on every host and on wasm. The forge-like scene renders on `gpu.soft` as a golden.
+
+**G2. The shader compiler: native and SPIR-V.**
+- The subset checker with its error codes, the shader IR, lowering to native code and to SPIR-V 1.3.
+- Exit: every corpus shader gives the same results natively and on `gpu.soft`; `spirv-val` accepts all of them. The first-try measurement of §5 is run and recorded.
+
+**G3. Vulkan on Windows and Linux.** On the development machine's GTX 1050 Ti; `lavapipe` as a software device in CI, a test oracle.
+- Instance and device selection with feature checks; queues.
+- Swap chain on a `HWND` (5.6h1) and on Wayland (5.6h2), resized and recreated when out of date.
+- Its own memory sub-allocator; staging uploads.
+- Pipelines with their cache saved to disk; descriptor sets behind bind groups.
+- Command buffers with frames in flight, barriers from declared usage, timestamp queries, readback.
+- Exit:
+  - The forge-like scene at 1920x1080 with 64 characters, snow and shadows runs under 8 ms on the GTX 1050 Ti **[measure]**.
+  - Readback matches `gpu.soft` within 2/255 per channel.
+  - No validation-layer errors during the test run (an oracle again).
+
+**G4. WebGPU in the browser.** The host script that `siq` writes gains the WebGPU calls; `Buf`s are shared with JavaScript (P5); shaders are WGSL.
+- Exit: the same scene in headless Chromium; frames checked against `gpu.soft`.
+
+**G5. Metal on macOS and iOS.** Through the Objective-C runtime (5.6c5: `objc_msgSend` under `@symbol`, frameworks under `@link`); `CAMetalLayer` from 5.6h4 and 5.6h7; shaders as MSL text.
+- Exit: the scene on the Mac and in the iOS simulator; frames checked.
+
+**G6. Feature level 0: GLES 3.0 and WebGL2.** Shared with the GPU compositor (5.6s4, 5.6s5); shaders as GLSL ES 3.00.
+- Exit: the scene in a WebGL2 page and on the Android emulator.
+
+**G7. Android on Vulkan** (5.6h5, 5.2d), with the GLES fallback chosen at run time.
+- Exit: the scene on the emulator and on a phone.
+
+**G8. D3D12** **[open]**, decided by G2's DXIL question.
+- Exit: the scene with WARP in CI and on the development machine.
+
+**G9. What a game needs on top.**
+- **A light render graph:** passes with declared inputs and outputs (shadow, main pass with several targets, characters, particles, look pass).
+- **Streaming:** asynchronous uploads under `!async`, a residency budget, region loading.
+- **Tools:**
+  - `siq gpu shot` (a scene or a recorded frame to PNG, on `gpu.soft` or a real device).
+  - `siq gpu replay` (a recorded frame replayed on `gpu.soft`; the first draw whose output differs, with its pipeline and inputs).
+  - `siq gpu bench` (time per pass from timestamp queries, written to `docs/performance.md`).
+- Exit: a generated region of the forge-like scene's kind streams in without a frame over budget; `siq gpu replay` locates an injected shader bug in a test.
+
+## 5. The AI-first exit: first try, measured
+
+G2's subset and API are judged by what a model writes, as 5.6b judged `std.ui` and 6.1 judged the language:
+
+- **Shader tasks (G2).** 12 tasks, each a short text (at most 64 words) and a scene: a gradient, a lit sphere with a normal map, a shadow lookup with PCF, a skinned vertex shader, a full-screen look pass, a compute-free blur by taps, and so on. A model writes the `@shader` module from the topic sheet alone. Score, per task, on `gpu.soft`: it compiles; it passes the subset checker; its image is within tolerance of the reference image. Report first-try rate, the rate after one round of diagnostics, tokens, and which error codes were hit most. The codes and fixes are tuned from the result; a rule that models break in more than 20% of first tries is a candidate for a better message or a wider subset **[measure]**.
+- **API tasks (G1).** 6 frame programs (clear and triangle, instancing, render to texture, a two-pass shadow) scored the same way.
+- The harness is the 6.1 one (`bench/gen/eval61/`: tasks as text and cases, 3 samples per task, a table of results), with its own task directory; results go to `docs/token-economy.md`.
+- The art-side measurement (A3) is in `docs/art-design.md` §5.
+
+## 6. Budgets **[measure]**
+
+| | Budget |
+|---|---|
+| The forge-like scene, 1080p, 64 characters, snow, shadows, on the GTX 1050 Ti | under 8 ms GPU, under 2 ms CPU |
+| Submitting a frame (encoding and submit) | under 0.5 ms CPU for 50 passes and draws |
+| Pipeline creation with a warm cache | under 1 ms each |
+| `gpu.soft`, the forge-like scene at 320x180 | under 50 ms on 8 cores (for tests, not for play) |
+| Shader compilation (all backends) for 100 shaders | under 1 s, as part of the build |
+
+## 7. Risks
+
+1. **The shader compiler is the largest part.** SPIR-V needs structured control flow and exact decorations; WGSL has uniformity rules. Mitigation: a small subset first (the first client's shaders are about 300 lines in total) and the validator and browser as oracles.
+2. **`gpu.soft` drifts from hardware** on rasterisation edges, derivatives and sampling, and on single precision until P7 is decided. Mitigation: the tolerance is stated per test, and rules follow the Vulkan specification's (top-left fill, sampling coordinates).
+3. **Synchronisation.** Inferred barriers can be wrong or slow. Mitigation: validation layers in CI as an oracle; usage declared per pass so that inference stays local.
+4. **CI without GPUs.** `lavapipe`, WARP and headless Chromium's SwiftShader are software devices outside Siqod, used only as test oracles; `gpu.soft` is Siqod's own.
+5. **Platform rules.** DXIL signing on Windows **[open]**; Apple's toolchain requirements for App Store submission (`ui-design.md` §12.1, item 2) apply to games too.
+6. **Drivers differ.** A device that loses itself or rejects a pipeline must be a `Res` error, with the fallback tier chosen at run time.
+
+## 8. Order
+
+Language and measurement first: none of this preempts the 6.1 work. Then, with `docs/art-design.md`:
+
+1. A1 and A2 (pure `std`) → G0 → A3, A4, A5 (the baker) and, in parallel, G1 (`gpu.soft`). The baker's raster code and `gpu.soft` can be one implementation. G2's measurement can start once the subset checker exists.
+2. G2 (shaders) → G3 (Vulkan on the development machine). From here a game draws on the GPU, with the baked sprites of art track A as the fallback.
+3. G4 (browser) → G6 (feature level 0) → G5 and G7 (Apple, Android) → G8 (D3D12).

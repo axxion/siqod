@@ -36,7 +36,7 @@ WASM backend, DOM and Web API bindings, a reactive UI library, HTTP server frame
 `freestanding` target on x86-64, ARM64 and RISC-V: boot code, memory manager, interrupt handling, and a prototype kernel that boots in QEMU. SIMD and profile-guided optimization.
 
 ## Phase 5: Mobile and games
-iOS and Android targets, native UI bindings. Game engine core: WebGPU, Vulkan and Metal bindings, ECS, audio, physics, hot reload.
+iOS and Android targets, native UI bindings. Game engine core: WebGPU, Vulkan and Metal bindings, ECS, audio, physics, hot reload. The GPU layer (`std.gpu`, a software reference device, a shader subset of Siqod) is designed in `docs/gpu-design.md`; code-made game art (SDF modelling, a baker, CPU lighting, tools for a model) in `docs/art-design.md`.
 
 ## Phase 6: Ecosystem
 Translators from C, Rust, Python and TypeScript; ports of widely used libraries with their known defects fixed; the compiler rewritten in Siqod; a public package registry.
