@@ -797,7 +797,7 @@ fn destructuring_natively() {
 fn destructuring_mistakes_are_reported() {
     // Targets must be places, assignable, and the shapes must agree.
     assert_eq!(codes("fn f() {\n    var a = 0\n    (a, 1) = (1, 2)\n}\n"), vec!["E0408"]);
-    assert_eq!(codes("fn f() {\n    let a = 0\n    var b = 0\n    (a, b) = (1, 2)\n}\n"), vec!["E0408"]);
+    assert_eq!(codes("fn f(a: Int) {\n    var b = 0\n    (a, b) = (1, 2)\n    print(b)\n}\n"), vec!["E0408"]);
     assert_eq!(codes("fn f() {\n    var a = 0\n    var b = 0\n    (a, b) = (1, 2, 3)\n}\n"), vec!["E0400"]);
     assert_eq!(codes("fn f() {\n    var a = 0\n    var b = 0\n    (a, b) = 5\n}\n"), vec!["E0400"]);
     assert_eq!(codes("fn f() {\n    var a = 0\n    var b = 0\n    (a, b) += (1, 2)\n}\n"), vec!["E0401"]);

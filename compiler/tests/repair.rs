@@ -13,21 +13,25 @@ fn fixed(src: &str, all: bool) -> (String, String) {
     (text, o.stderr)
 }
 
-/// A `let` that is assigned or changed through a method gets the `var` it needs: a safe patch, since the
-/// program says it wants to change the value.
+/// A `let` that a closure written in the function changes (the function itself changing a `let` makes it a `var`,
+/// 6.1l) gets the `var` it needs: a safe patch, since the program says it wants to change the value.
 #[test]
 fn an_immutable_binding_that_is_changed_becomes_a_var() {
-    let src = "fn f(xs:List[Int])->Int{\nlet total=0\nlet seen=[]\nfor x in xs{\ntotal+=x\nseen.push(x)\n}\ntotal+seen.len()\n}\nprint(f([1,2]))\n";
+    let plain = "fn f(xs:List[Int])->Int{\nlet total=0\nlet seen=[]\nfor x in xs{\ntotal+=x\nseen.push(x)\n}\ntotal+seen.len()\n}\nprint(f([1,2]))\n";
+    assert!(common::codes(plain).is_empty(), "{:?}", common::codes(plain));
+    assert_eq!(common::interp(plain).unwrap(), "5\n");
+    let src = "fn f(xs:List[Int])->Int{\nlet total=0\nlet seen=[]\nxs.for_each(|x|{\ntotal+=x\nseen.push(x)\n})\ntotal+seen.len()\n}\nprint(f([1,2]))\n";
     let codes = common::codes(src);
     assert!(codes.contains(&"E0408".to_string()) && codes.contains(&"E0426".to_string()), "{codes:?}");
     let (text, said) = fixed(src, false);
-    assert!(text.contains("var total=0") && text.contains("var seen=[]"), "{text}\n{said}");
+    assert!(text.contains("var total=0") && text.contains("var seen=[]"), "{text}
+{said}");
     assert!(said.contains("0 errors left"), "{said}");
     assert_eq!(common::interp(&text).unwrap(), "5\n");
-    // A parameter has no `let` to change: no patch, the note says what to do.
+    // A parameter has no `let` to change: the patch is `mut` before its name.
     let param = "fn bump(n:Int)->Int{\nn+=1\nn\n}\nprint(bump(1))\n";
     let d = common::check_json(param);
-    assert!(d.iter().any(|d| d.get("code").and_then(|c| c.as_str()) == Some("E0408") && d.get("fix").and_then(|f| f.as_array()).is_none_or(|f| f.is_empty())), "{d:?}");
+    assert!(d.iter().any(|d| d.get("code").and_then(|c| c.as_str()) == Some("E0408") && d.get("fix").and_then(|f| f.as_array()).is_some_and(|f| !f.is_empty())), "{d:?}");
 }
 
 /// `elif` is `else if`, safely.
