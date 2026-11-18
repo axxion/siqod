@@ -272,7 +272,7 @@ fn main() {
     print(n)
 }
 ");
-    assert_eq!(captured, vec!["E0408".to_string()], "{captured:?}");
+    assert!(captured.is_empty(), "6.1n: a `let` a closure changes is a `var`: {captured:?}");
     let arity = common::codes("fn main() {
     let m: Map[Str, Int] = Map.new()
     print(m.entries().map(|a, b, c| a))
@@ -387,7 +387,7 @@ fn main() {
     print(n)
 }
 "#);
-    assert_eq!(order, vec!["E0408".to_string()], "{order:?}");
+    assert!(order.is_empty(), "6.1n: {order:?}");
     let on_mut = common::codes(r#"fn fill(mut xs: List[Int]) {
     xs.push(2)
 }
@@ -398,7 +398,7 @@ fn main() {
     print(xs.len())
 }
 "#);
-    assert_eq!(on_mut, vec!["E0451".to_string()], "{on_mut:?}");
+    assert!(on_mut.is_empty(), "6.1n: {on_mut:?}");
     let ran = common::interp(r#"fn fill(mut xs: List[Int]) {
     xs.push(2)
 }
@@ -499,7 +499,7 @@ fn main() {
 }
 "#);
     assert_eq!(c, vec!["W0009".to_string(), "W0009".to_string()], "{c:?}");
-    let c = ws("struct my_type {\n    n: Int,\n}\n\nfn main() {\n    print(my_type { n: 1 }.n)\n}\n");
+    let c = ws("struct Bad_type {\n    n: Int,\n}\n\nfn get(v: Bad_type) -> Int {\n    v.n\n}\n\nfn main() {\n    print(get(Bad_type { n: 1 }))\n}\n");
     assert_eq!(c, vec!["E0210".to_string()], "{c:?}");
     let c = ws("fn badName() -> Int {\n    1\n}\n\nfn main() {\n    print(badName())\n}\n");
     assert_eq!(c, vec!["E0210".to_string()], "{c:?}");

@@ -22,12 +22,9 @@ fn an_immutable_binding_that_is_changed_becomes_a_var() {
     assert_eq!(common::interp(plain).unwrap(), "5\n");
     let src = "fn f(xs:List[Int])->Int{\nlet total=0\nlet seen=[]\nxs.for_each(|x|{\ntotal+=x\nseen.push(x)\n})\ntotal+seen.len()\n}\nprint(f([1,2]))\n";
     let codes = common::codes(src);
-    assert!(codes.contains(&"E0408".to_string()) && codes.contains(&"E0426".to_string()), "{codes:?}");
-    let (text, said) = fixed(src, false);
-    assert!(text.contains("var total=0") && text.contains("var seen=[]"), "{text}
-{said}");
-    assert!(said.contains("0 errors left"), "{said}");
-    assert_eq!(common::interp(&text).unwrap(), "5\n");
+    assert!(codes.is_empty(), "6.1n: a `let` a closure changes is a `var` with no report: {codes:?}");
+    assert_eq!(common::interp(src).unwrap(), "5
+");
     // A parameter has no `let` to change: the patch is `mut` before its name.
     let param = "fn bump(n:Int)->Int{\nn+=1\nn\n}\nprint(bump(1))\n";
     let d = common::check_json(param);
