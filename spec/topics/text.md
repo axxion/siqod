@@ -34,7 +34,7 @@ Char: is_digit() is_alpha() is_space() is_upper() is_lower() upper() lower() swa
 - `+` joins two `Str`; `s*n` repeats; use interpolation for numbers.
 - An `Opt` or `Res` is not interpolated (E0482): `"{n.unwrap()}"`, `"{n.unwrap_or(0)}"`, or `"{n.show()}"` for `some(3)`.
 - `Int`: `n.radix(2)` (base 2 to 36), `n.bin()`, `n.hex()`, `n.digits()`, `s.parse_radix(16)`; `Float` prints shortest, `n.to[Float]()` converts.
-- Layout: `s.pad_left(8)`, `s.pad_right(8)` (spaces), `pad_left_with(8,'*')`, `"7".zfill(3)` is `007`; `3.14159.fixed(2)` is `"3.14"` (exact, ties to even); `x.floor() ceil() round()` give a `Float`; `x ** 0.5`, `x.powf(y)`, `x.ln()`, `x.exp()`.
+- Layout: `s.pad_left(8)`, `s.pad_right(8)` (spaces), `pad_left_with(8,'*')`, `"7".zfill(3)` is `007`; `3.14159.fixed(2)` is `"3.14"` (exact, ties to even); `x.floor() ceil() round()` give a `Float`; `x ** 0.5`, `x.powf(y)`, `x.ln()`, `x.exp()`, `x.sqrt()`, `x.sin()` (`siq topic math`).
 - Input and output: `io.read_line() -> Opt[Str]` (`none` at the end; without its line end), `io.lines() -> List[Str]` (all that is left), `io.read_all() -> Str`, `io.read_bytes() -> Bytes`; `io.write(s)` prints without a newline (`io.flush()` is there and does nothing: output is not buffered). Needs `!io`; `freestanding` has no input. Input read ahead stays buffered for the next call, so a program built with `--check-leaks` that stops before the end of its input reports it as a leak.
 - Parts: `trim_start() trim_end()`, `s.strip_prefix("v")` and `strip_suffix` give an `Opt[Str]`.
 

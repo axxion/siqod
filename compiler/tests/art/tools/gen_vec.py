@@ -1,0 +1,275 @@
+"""Writes `compiler/std/vec.sq` (then `siq fmt` lays it out): the three vector types are one template over their
+components, the matrices and the quaternion are written out. Run from the repository root:
+
+    python -I compiler/tests/art/tools/gen_vec.py > compiler/std/vec.sq && siq fmt compiler/std/vec.sq
+"""
+import sys
+
+HEAD = '''// Vectors, matrices and quaternions of `Float` for graphics and games (5.11a), deterministic: only `+ - * /`, `sqrt` and
+// the functions of `std.math`, so every target gives the same bits. Column-major matrices, right-handed axes
+// (x right, y up, the camera looks down -z), angles in radians, depth 0..1 (WebGPU, Metal, Direct3D; the `_gl`
+// forms are -1..1). Operators: `+ - * /` on two vectors (per component), `*` on two matrices or two quaternions;
+// there are no operators for a vector and a number or a matrix and a vector (a method takes them: `v.scale(2.0)`,
+// `m.transform(v)`), nor a prefix `-` (`v.neg()`).
+/// 0 below `edge`, else 1.
+pub fn step(edge:Float,x:Float)->Float{
+if x<edge{0.0}else{1.0}
+}
+/// `x` limited to `lo..=hi` (no contract: `lo` above `hi` gives `hi`).
+pub fn clamp(x:Float,lo:Float,hi:Float)->Float{
+if x<lo{lo}else if x>hi{hi}else{x}
+}
+/// `x` limited to `0..=1`.
+pub fn saturate(x:Float)->Float{
+if x<0.0{0.0}else if x>1.0{1.0}else{x}
+}
+/// `a (1 - t) + b t`, exact at `t` = 0 and 1 (`mix` in shaders).
+pub fn lerp(a:Float,b:Float,t:Float)->Float{
+a*(1.0-t)+b*t
+}
+/// The same as `lerp`, under the name shaders give it.
+pub fn mix(a:Float,b:Float,t:Float)->Float{
+a*(1.0-t)+b*t
+}
+/// 0 at or below `e0`, 1 at or above `e1`, between them the smooth cubic `3t^2 - 2t^3`.
+pub fn smoothstep(e0:Float,e1:Float,x:Float)->Float{
+let t=vec.saturate((x-e0)/(e1-e0))
+t*t*(3.0-2.0*t)
+}
+/// As `smoothstep` with the quintic `6t^5 - 15t^4 + 10t^3`.
+pub fn smootherstep(e0:Float,e1:Float,x:Float)->Float{
+let t=vec.saturate((x-e0)/(e1-e0))
+t*t*t*(t*(t*6.0-15.0)+10.0)
+}
+// The square root, `NaN` for what has none (`math.sqrt` has a contract).
+fn root(x:Float)->Float{
+if x>=0.0{math.sqrt(x)}else{math.nan()}
+}
+'''
+
+TPL = '''/// A point or direction of @N@ components.
+@derive(Eq,Show,Default)
+pub struct @T@{
+@FIELDS@
+}
+impl vec.@T@{
+/// The vector with these components.
+pub fn new(@PARAMS@)->vec.@T@{
+vec.@T@{@INIT@}
+}
+/// All components `s`.
+pub fn splat(s:Float)->vec.@T@{
+vec.@T@{@SPLAT@}
+}
+/// All components 0.
+pub fn zero()->vec.@T@{
+vec.@T@.splat(0.0)
+}
+/// All components 1.
+pub fn one()->vec.@T@{
+vec.@T@.splat(1.0)
+}
+/// The components as a list.
+pub fn to_list(self)->List[Float]{
+[@LIST@]
+}
+/// The sum of the products of the components.
+pub fn dot(self,o:vec.@T@)->Float{
+@DOT@
+}
+/// The square of the length.
+pub fn length_sq(self)->Float{
+self.dot(self)
+}
+/// The length (`NaN` if a component is).
+pub fn length(self)->Float{
+vec.root(self.dot(self))
+}
+/// The distance to `o`.
+pub fn distance(self,o:vec.@T@)->Float{
+self.sub(o).length()
+}
+/// The vector of length 1 in the same direction; the zero vector for one whose length is 0 or not a number.
+pub fn normalize(self)->vec.@T@{
+let l=self.length()
+if l>0.0 and l-l==0.0{
+vec.@T@{@DIVL@}
+}else{
+vec.@T@.zero()
+}
+}
+/// Every component times `s`.
+pub fn scale(self,s:Float)->vec.@T@{
+vec.@T@{@SCALE@}
+}
+/// The vector with every component negated (there is no prefix `-` for it).
+pub fn neg(self)->vec.@T@{
+vec.@T@{@NEG@}
+}
+/// Per component absolute values.
+pub fn abs(self)->vec.@T@{
+vec.@T@{@ABS@}
+}
+/// Per component floor.
+pub fn floor(self)->vec.@T@{
+vec.@T@{@FLOOR@}
+}
+/// Per component `x - floor(x)`.
+pub fn fract(self)->vec.@T@{
+vec.@T@{@FRACT@}
+}
+/// Per component smaller.
+pub fn min(self,o:vec.@T@)->vec.@T@{
+vec.@T@{@MIN@}
+}
+/// Per component larger.
+pub fn max(self,o:vec.@T@)->vec.@T@{
+vec.@T@{@MAX@}
+}
+/// Per component limited to `lo..=hi`.
+pub fn clamp(self,lo:vec.@T@,hi:vec.@T@)->vec.@T@{
+vec.@T@{@CLAMP@}
+}
+/// `self` at `t` = 0, `o` at `t` = 1, per component.
+pub fn lerp(self,o:vec.@T@,t:Float)->vec.@T@{
+vec.@T@{@LERP@}
+}
+/// The same as `lerp`.
+pub fn mix(self,o:vec.@T@,t:Float)->vec.@T@{
+self.lerp(o,t)
+}
+/// The direction `self` bounces off a surface of normal `n` (of length 1).
+pub fn reflect(self,n:vec.@T@)->vec.@T@{
+self.sub(n.scale(2.0*self.dot(n)))
+}
+/// The angle between two vectors, in `0..=pi` (0 when one has no length).
+pub fn angle_to(self,o:vec.@T@)->Float{
+let d=self.length()*o.length()
+if d>0.0{math.acos(vec.clamp(self.dot(o)/d,-1.0,1.0))}else{0.0}
+}
+/// Whether every component is within `eps` of `o`'s.
+pub fn approx_eq(self,o:vec.@T@,eps:Float)->Bool{
+@APPROX@
+}
+/// Whether no component is infinite or not a number.
+pub fn is_finite(self)->Bool{
+@FINITE@
+}
+@EXTRA@
+}
+impl Add for vec.@T@{
+fn add(self,o:vec.@T@)->vec.@T@{
+vec.@T@{@ADD@}
+}
+}
+impl Sub for vec.@T@{
+fn sub(self,o:vec.@T@)->vec.@T@{
+vec.@T@{@SUB@}
+}
+}
+impl Mul for vec.@T@{
+fn mul(self,o:vec.@T@)->vec.@T@{
+vec.@T@{@MUL@}
+}
+}
+impl Div for vec.@T@{
+fn div(self,o:vec.@T@)->vec.@T@{
+vec.@T@{@DIV@}
+}
+}
+'''
+
+EXTRA = {
+    2: '''/// The vector turned a quarter turn left (x right, y up).
+pub fn perp(self)->vec.Vec2{
+vec.Vec2{x:-self.y,y:self.x}
+}
+/// The z of the cross product of the two as 3D vectors.
+pub fn cross(self,o:vec.Vec2)->Float{
+self.x*o.y-self.y*o.x
+}
+/// The vector turned left by `angle` radians.
+pub fn rotate(self,angle:Float)->vec.Vec2{
+let c=math.cos(angle)
+let s=math.sin(angle)
+vec.Vec2{x:self.x*c-self.y*s,y:self.x*s+self.y*c}
+}
+/// The unit vector at `angle` radians from the x axis.
+pub fn from_angle(angle:Float)->vec.Vec2{
+vec.Vec2{x:math.cos(angle),y:math.sin(angle)}
+}
+/// The angle of the vector from the x axis, in `-pi..=pi`.
+pub fn angle(self)->Float{
+math.atan2(self.y,self.x)
+}
+/// With a z component.
+pub fn extend(self,z:Float)->vec.Vec3{
+vec.Vec3{x:self.x,y:self.y,z:z}
+}''',
+    3: '''/// The cross product (right-handed: x cross y is z).
+pub fn cross(self,o:vec.Vec3)->vec.Vec3{
+vec.Vec3{x:self.y*o.z-self.z*o.y,y:self.z*o.x-self.x*o.z,z:self.x*o.y-self.y*o.x}
+}
+/// With a w component.
+pub fn extend(self,w:Float)->vec.Vec4{
+vec.Vec4{x:self.x,y:self.y,z:self.z,w:w}
+}
+/// The x and y.
+pub fn xy(self)->vec.Vec2{
+vec.Vec2{x:self.x,y:self.y}
+}''',
+    4: '''/// The x, y and z.
+pub fn xyz(self)->vec.Vec3{
+vec.Vec3{x:self.x,y:self.y,z:self.z}
+}
+/// The x and y.
+pub fn xy(self)->vec.Vec2{
+vec.Vec2{x:self.x,y:self.y}
+}''',
+}
+
+
+def gen_vec(n):
+    cs = ['x', 'y', 'z', 'w'][:n]
+    T = f"Vec{n}"
+    r = {
+        'N': str(n), 'T': T,
+        'FIELDS': "\n".join(f"pub {c}:Float" for c in cs),
+        'PARAMS': ",".join(f"{c}:Float" for c in cs),
+        'INIT': ",".join(f"{c}:{c}" for c in cs),
+        'SPLAT': ",".join(f"{c}:s" for c in cs),
+        'LIST': ",".join(f"self.{c}" for c in cs),
+        'DOT': "+".join(f"self.{c}*o.{c}" for c in cs),
+        'DIVL': ",".join(f"{c}:self.{c}/l" for c in cs),
+        'SCALE': ",".join(f"{c}:self.{c}*s" for c in cs),
+        'NEG': ",".join(f"{c}:-self.{c}" for c in cs),
+        'ABS': ",".join(f"{c}:self.{c}.abs()" for c in cs),
+        'FLOOR': ",".join(f"{c}:self.{c}.floor()" for c in cs),
+        'FRACT': ",".join(f"{c}:vec.fract1(self.{c})" for c in cs),
+        'MIN': ",".join(f"{c}:if o.{c}<self.{c}{{o.{c}}}else{{self.{c}}}" for c in cs),
+        'MAX': ",".join(f"{c}:if o.{c}>self.{c}{{o.{c}}}else{{self.{c}}}" for c in cs),
+        'CLAMP': ",".join(f"{c}:vec.clamp(self.{c},lo.{c},hi.{c})" for c in cs),
+        'LERP': ",".join(f"{c}:vec.lerp(self.{c},o.{c},t)" for c in cs),
+        'APPROX': " and ".join(f"(self.{c}-o.{c}).abs()<=eps" for c in cs),
+        'FINITE': " and ".join(f"self.{c}-self.{c}==0.0" for c in cs),
+        'ADD': ",".join(f"{c}:self.{c}+o.{c}" for c in cs),
+        'SUB': ",".join(f"{c}:self.{c}-o.{c}" for c in cs),
+        'MUL': ",".join(f"{c}:self.{c}*o.{c}" for c in cs),
+        'DIV': ",".join(f"{c}:self.{c}/o.{c}" for c in cs),
+        'EXTRA': EXTRA[n],
+    }
+    t = TPL
+    for k, v in r.items():
+        t = t.replace(f"@{k}@", v)
+    return t
+
+
+MATS = open(__file__.replace("gen_vec.py", "vec_mats.sq.in")).read()
+
+if __name__ == '__main__':
+    out = HEAD
+    out += "fn fract1(x:Float)->Float{\nx-x.floor()\n}\n"
+    for n in (2, 3, 4):
+        out += gen_vec(n)
+    out += MATS
+    sys.stdout.write(out)
