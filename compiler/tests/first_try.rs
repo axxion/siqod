@@ -24,6 +24,8 @@
 //! - `guesses_6_1n` (6.1n): types named like library types (`Order`, `Map`), bare variants inside `ok(..)`, `err(..)` and `some(..)`,
 //!   closures with more than six captured integers or eight floats, a `let` that a closure changes, a closure that never ends,
 //!   `\xHH`, `\u{..}`, `\/` and `\a` in text and chars; also built and run for `--target wasm` (`wasm.rs`)
+//! - `guesses_6_1o` (6.1o): `c == "-"` for a `Char`, a name bound again (`let path` twice, in a block, in a closure), `xs.par_map(f)` and its two
+//!   siblings, `Map[Str, T]` and `OrdMap[Str, T]` in a `Json` struct, a `Bool` comparator (also built and run for `--target wasm`, `wasm.rs`); `tests` below: what warns and what stays an error
 //! - `mixed_operators` (5.11a2): `pos += vel * dt`, `-dir`, `2.0 * v`, `v / 2.0`, `m * v`, `a * b` on matrices, `q * v`, and `Mul[Float]`,
 //!   `Mul[Money, Money] for Int`, `Neg` on types of the program
 //! - `fixed_arrays` (5.6c5f): `Array[T, N]` as a struct field and a parameter, `[a, b, c]` and `Array.fill(x)` where one is wanted, `a[i] = x`,
@@ -51,6 +53,7 @@ fn cases() -> Vec<(&'static str, &'static str, &'static str)> {
         ("guesses_6_1l", include_str!("first_try/guesses_6_1l.sq"), include_str!("first_try/guesses_6_1l.out")),
         ("comparators_6_1m", include_str!("first_try/comparators_6_1m.sq"), include_str!("first_try/comparators_6_1m.out")),
         ("guesses_6_1n", include_str!("first_try/guesses_6_1n.sq"), include_str!("first_try/guesses_6_1n.out")),
+        ("guesses_6_1o", include_str!("first_try/guesses_6_1o.sq"), include_str!("first_try/guesses_6_1o.out")),
         ("mixed_operators", include_str!("first_try/mixed_operators.sq"), include_str!("first_try/mixed_operators.out")),
         ("fixed_arrays", include_str!("first_try/fixed_arrays.sq"), include_str!("first_try/fixed_arrays.out")),
     ]
@@ -60,7 +63,7 @@ fn cases() -> Vec<(&'static str, &'static str, &'static str)> {
 #[test]
 fn the_guesses_check_with_zero_diagnostics() {
     for (name, src, _) in cases() {
-        if ["auto_use", "partial_effects", "bare_variant", "to_str", "closure_outer_vars", "discarded_values", "guesses_6_1l", "comparators_6_1m", "guesses_6_1n", "mixed_operators", "fixed_arrays"].contains(&name) {
+        if ["auto_use", "partial_effects", "bare_variant", "to_str", "closure_outer_vars", "discarded_values", "guesses_6_1l", "comparators_6_1m", "guesses_6_1n", "guesses_6_1o", "mixed_operators", "fixed_arrays"].contains(&name) {
             let found = common::findings(&src.replace("
 ", "
 "));
@@ -430,9 +433,9 @@ fn main() {
     assert_eq!(ran, "[(\"b\", 1), (\"a\", 2)]
 [(\"b\", 1), (\"a\", 2)]
 ");
-    // A comparator that does not return a number or an `Order` says what it must return.
+    // A comparator that does not return a number, an `Order` or a `Bool` says what it must return.
     let note = common::check(r#"fn main() {
-    print([3, 1, 2].sort_by(|a, b| a > b))
+    print([3, 1, 2].sort_by(|a, b| "{a}"))
 }
 "#);
     assert!(!note.0 && note.1.contains("does not implement `CmpResult`") && note.1.contains("a comparator returns a number"), "{note:?}");
@@ -519,6 +522,50 @@ fn main() {
     assert!(c.is_empty(), "{c:?}");
     let c = ws("fn keep(f: || -> Int) -> List[|| -> Int] {\n    [f]\n}\n\nfn main() {\n    let n = 0\n    let k = keep(|| {\n        n += 1\n        n\n    })\n    print(k.len())\n}\n");
     assert_eq!(c, vec!["E0483".to_string()], "{c:?}");
+}
+
+/// 6.1o: what the guesses of the last large run are read as, what warns and what stays an error. A quote written `\"` inside
+/// the braces of an interpolation is a quote (W0011); a `{` that no `}` closes on its line, or that starts a JSON member, is
+/// the character (W0012); a literal takes the type that is wanted of it but a value does not; names may be bound again; a
+/// missing last `}` is reported at the `{` that stays open, with the fix at the end of the file.
+#[test]
+fn what_6_1o_warns_about_and_what_stays_an_error() {
+    let ws = |src: &str| common::codes(src);
+    // a02#3, e03#2: `\"` inside the braces.
+    let src = "fn main() {\n    let xs = [\"a\", \"b\"]\n    print(\"cycle: {xs.join(\\\" -> \\\")} {xs.len()}\")\n}\n";
+    assert_eq!(ws(src), vec!["W0011".to_string()], "{:?}", ws(src));
+    assert_eq!(common::interp(src).unwrap(), "cycle: a -> b 2\n");
+    let d = common::check_json(src);
+    assert_eq!(d.len(), 1, "{d:?}");
+    // `{` meant as the character: `"{"`, an open brace in a text, the text of a JSON object.
+    let src = "fn main() {\n    let c = '{'\n    print(c == \"{\")\n    print(\"open {\")\n    print(\"{\\\"a\\\":1}\")\n    print(\"{\\\"k\\\": [1, {2 + 3}]}\")\n}\n";
+    assert_eq!(ws(src), vec!["W0012".to_string(); 4], "{:?}", ws(src));
+    assert_eq!(common::interp(src).unwrap(), "true\nopen {\n{\"a\":1}\n{\"k\": [1, 5]}\n");
+    // An empty `{}` stays an error; `{{` is not an escape and its first brace is the character.
+    assert_eq!(ws("fn main() {\n    print(\"a {} b\")\n}\n"), vec!["E0006".to_string()]);
+    // A literal takes the wanted type; a value does not.
+    let ran = common::interp("fn main() {\n    let c = 'x'\n    let s = \"x\"\n    print(c == \"x\")\n    print(\"x\" == c)\n    print(s == 'x')\n    print(s != 'y')\n}\n").unwrap();
+    assert_eq!(ran, "true\ntrue\ntrue\ntrue\n");
+    let c = ws("fn f(c: Char, s: Str) -> Bool {\n    c == s\n}\n\nfn main() {\n    print(f('a', \"a\"))\n}\n");
+    assert_eq!(c, vec!["E0400".to_string()], "{c:?}");
+    let c = ws("fn main() {\n    let c = 'x'\n    print(c == \"xy\")\n}\n");
+    assert_eq!(c, vec!["E0400".to_string()], "{c:?}");
+    // A name bound again, in the block and in a nested one, is new (and a `let` the function changes is a `var`).
+    let ran = common::interp("fn main() {\n    let a = 1\n    let a = a + 1\n    if a > 0 {\n        let a = \"inner\"\n        print(a)\n    }\n    let a = a * 10\n    a += 1\n    print(a)\n}\n").unwrap();
+    assert_eq!(ran, "inner\n21\n");
+    // e04#3, b04#1: the missing last `}` is reported where the block opened; the fix closes it at the end of the file.
+    let d = common::check_json("fn main() {\n    let n = 1\n    if n > 0 {\n        print(\"positive\")\n    }\n");
+    assert_eq!(common::first_fix(&d[0]), "}", "{d:?}");
+    assert_eq!(ws("fn main() {\n    let n = 1\n    if n > 0 {\n        print(\"positive\")\n    }\n"), vec!["E0005".to_string(), "E0100".to_string()]);
+    // c04#3: a type of another language is E0202 with a guessed fix.
+    let d = common::check_json("fn f(a: List[str_t]) {\n}\n\nfn main() {\n}\n");
+    assert_eq!(d.len(), 1, "{d:?}");
+    assert_eq!(common::first_fix(&d[0]), "Str");
+    // e05#3: only a text key makes a JSON object; e05#2: a struct with no derive has no JSON form.
+    let c = ws("@derive(Json)\nstruct D {\n    m: Map[Int, Int],\n}\n\nfn main() {\n    print(1)\n}\n");
+    assert_eq!(c, vec!["E0428".to_string()], "{c:?}");
+    let c = ws("struct D {\n    n: Int,\n}\n\nfn main() {\n    let d: D = json.decode(\"1\").unwrap()\n    print(d.n)\n}\n");
+    assert!(c.contains(&"E0428".to_string()), "{c:?}");
 }
 
 /// What stays an error with operators of mixed types (5.11a2): the right operand an impl does not take, an integer

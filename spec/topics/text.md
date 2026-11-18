@@ -30,16 +30,16 @@ Char: is_digit() is_alpha() is_space() is_upper() is_lower() upper() lower() swa
 ```
 
 - `split("")` splits on runs of whitespace. `trim`, `upper`, `lower` act on ASCII.
-- Interpolation: `"total: {a+b}"`; strings inside braces need no escaping (`"{xs.join(", ")}"`); `\{` is a literal brace (also in regex counts: `"a\{2,5}"`).
+- Interpolation: `"total: {a+b}"`; strings inside braces need no escaping (`"{xs.join(", ")}"`; a written `\"` there is read as `"` with the warning W0011, fix: remove the backslashes); `\{` is a literal brace (also in regex counts: `"a\{2,5}"`; `{{` is not an escape). A `{` that opens an expression ends at its `}` on the same line; an empty `{}` and a count like `{2,5}` are E0006. A `{` that no `}` closes on its line (`c == "{"`), or that is only followed by a text and `}` (`"{" + x + "}"`), or that starts a JSON member (`"{\"a\":1}"`), is the character, with the warning W0012 (fix `\{`).
 - Escapes: `\n \r \t \0 \a \b \f \v \\ \" \' \/ \{ \}`, `\xHH` (below 128) and `\u{1F600}`. A backslash that starts no escape in a text (`"\d+"`, `"C:\path"`) stays a character with a warning (W0010, fix `\\`); the backslash char is `'\\'` (`'\'` is read as it with W0008).
-- `+` joins two `Str`; `s*n` repeats; use interpolation for numbers.
+- `+` joins two `Str`; `s*n` repeats; use interpolation for numbers. A literal takes the type that is wanted: `c == "-"` with `c: Char` compares characters, `s == '-'` with `s: Str` compares texts (also `let c: Char = "x"`; not for values: `c == other_text` is E0400).
 - An `Opt` or `Res` is not interpolated (E0482): `"{n.unwrap()}"`, `"{n.unwrap_or(0)}"`, or `"{n.show()}"` for `some(3)`.
 - `Int`: `n.radix(2)` (base 2 to 36), `n.bin()`, `n.hex()`, `n.digits()`, `s.parse_radix(16)`; `Float` prints shortest, `n.to[Float]()` converts.
 - Layout: `s.pad_left(8)`, `s.pad_right(8)` (spaces), `pad_left_with(8,'*')`, `"7".zfill(3)` is `007`; `3.14159.fixed(2)` is `"3.14"` (exact, ties to even); `x.floor() ceil() round()` give a `Float`; `x ** 0.5`, `x.powf(y)`, `x.ln()`, `x.exp()`, `x.sqrt()`, `x.sin()` (`siq topic math`).
 - Input and output: `io.read_line() -> Opt[Str]` (`none` at the end; without its line end), `io.lines() -> List[Str]` (all that is left), `io.read_all() -> Str`, `io.read_bytes() -> Bytes`; `io.write(s)` prints without a newline (`io.flush()` is there and does nothing: output is not buffered). Needs `!io`; `freestanding` has no input. Input read ahead stays buffered for the next call, so a program built with `--check-leaks` that stops before the end of its input reports it as a leak.
 - Parts: `trim_start() trim_end()`, `s.strip_prefix("v")` and `strip_suffix` give an `Opt[Str]`.
 
-Other text modules (`siq api std.x` lists each): `std.regex` (`compile`, `find`, `replace`), `std.csv`, `std.json` (`parse`, `print`, `encode`, `decode[T]` with `@derive(Json)`; `json.Value` is `Null`, `Boolean(b)`, `Number(x)`, `Text(s)`, `Items(xs)`, `Fields(members)` with `get(key)`, `at(i)`, `as_int()`, `as_float()`, `as_text()`, `as_bool()`), `std.url`, `std.base64`, `std.date` (`parse`, `iso()`), `std.template` (`render(text, data)`; tags `[[x.y]]`, `[[for x in xs]]`, `[[if x]]`, `[[else]]`, `[[end]]`), `std.cli` (`parse(spec, args())`), `std.log`.
+Other text modules (`siq api std.x` lists each): `std.regex` (`compile`, `find`, `replace`), `std.csv`, `std.json` (`parse`, `print`, `encode`, `decode[T]` with `@derive(Json)`: fields of numbers, `Bool`, `Str`, `Opt`, `List`, tuples, other derived types, and `Map[Str, T]`/`OrdMap[Str, T]` as objects; `json.Value` is `Null`, `Boolean(b)`, `Number(x)`, `Text(s)`, `Items(xs)`, `Fields(members)` with `get(key)`, `at(i)`, `as_int()`, `as_float()`, `as_text()`, `as_bool()`), `std.url`, `std.base64`, `std.date` (`parse`, `iso()`), `std.template` (`render(text, data)`; tags `[[x.y]]`, `[[for x in xs]]`, `[[if x]]`, `[[else]]`, `[[end]]`), `std.cli` (`parse(spec, args())`), `std.log`.
 
 ```siqod
 use std.json

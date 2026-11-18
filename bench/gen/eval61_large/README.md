@@ -39,7 +39,7 @@ When the tasks were written Siqod had no standard input and no way to set the ex
 takes files and ports as arguments and reports errors as lines on standard output; no task depends on the
 exit status. Since 6.1g the library has `io.read_line`, `io.write`, `proc.exit` and a `main` that returns a `Res`
 (see `docs/tasks.md`), and seven of the Siqod references were rewritten with the new functions (table in
-`RESULTS.md`); the task texts and tests did not change.
+`RESULTS.md`); the task texts and tests did not change, except (6.1o) c03 (the error kinds, and that an `error:` line still ends with exit status 0: `run_ok` treats any other status as a crash, as in every task that does not say otherwise) and c04 (the `pc` of an error counts from 0).
 
 ## Running it
 

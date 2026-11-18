@@ -124,7 +124,8 @@ fn friction_diagnostics_explain_themselves() {
     assert!(codes("pub fn f(xs: List[Int]) -> Int {\n    xs.fold(0, _ + _)\n}\n").is_empty());
     // A local named like a function of the module.
     assert!(codes("fn total(xs: List[Int]) -> Int {\n    xs.sum()\n}\npub fn show(total: Int) -> Int {\n    let count = total + 1\n    count\n}\n").is_empty());
-    assert!(codes("pub fn f() -> Int {\n    let a = 1\n    let a = 2\n    a\n}\n").iter().any(|c| c == "E0205"));
+    // A name bound again is a new local (6.1o).
+    assert!(codes("pub fn f() -> Int {\n    let a = 1\n    let a = a + 2\n    a\n}\n").is_empty());
 }
 
 #[test]

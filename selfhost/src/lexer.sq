@@ -585,6 +585,57 @@ cp=cp*64+(self.src.byte_at(at+k)-128)
 }
 cp
 }
+// A `{` of a text that opens no interpolation: kept as the character, with a warning and the fix `\{`.
+fn literal_brace(mut self,open:Int){
+var d=diag.warning("W0012",open,open+1,"`\{` here opens no interpolation, so it is the character; write `\\\{`")
+d.fix(open,open,"\\")
+self.diags.push(d)
+}
+// Whether the text from `at` (just after a `{` in a string) cannot be an expression: only a text between the braces (`"{"
+// or c == "}"`: the quote after the brace ended the text, and an interpolation of a text alone means nothing) or a quoted
+// JSON name written `\"name\"` and `:` (`"{\"a\":1}"`). Where no quote closes on the line, the `{` has no `}` either.
+fn json_object_at(self,at:Int)->Bool{
+var i=at
+while i<self.end and(self.src.byte_at(i)==32 or self.src.byte_at(i)==9){
+i+=1
+}
+if i>=self.end{
+return false
+}
+if self.src.byte_at(i)==34{
+// A text and then the end of the braces: `{" or c == "}`, the braces and the text between two quotes.
+var j=i+1
+while j<self.end and self.src.byte_at(j)!=10 and self.src.byte_at(j)!=34{
+if self.src.byte_at(j)==92{
+j+=1
+}
+j+=1
+}
+if j>=self.end or self.src.byte_at(j)!=34{
+return false
+}
+j+=1
+while j<self.end and(self.src.byte_at(j)==32 or self.src.byte_at(j)==9){
+j+=1
+}
+return j<self.end and self.src.byte_at(j)==125
+}
+if not(self.src.byte_at(i)==92 and i+1<self.end and self.src.byte_at(i+1)==34){
+return false
+}
+i+=2
+while i<self.end and self.src.byte_at(i)!=10{
+if self.src.byte_at(i)==92 and i+1<self.end and self.src.byte_at(i+1)==34{
+i+=2
+break
+}
+i+=1
+}
+while i<self.end and(self.src.byte_at(i)==32 or self.src.byte_at(i)==9){
+i+=1
+}
+i<self.end and self.src.byte_at(i)==58
+}
 fn string(mut self){
 let lo=self.pos
 self.pos+=1
@@ -620,18 +671,38 @@ none=>cur=cur
 let open=self.pos
 self.pos+=1
 let start=self.pos
+if self.json_object_at(start){
+// `"{\"a\":1}"`: the text of a JSON object, the brace is meant as it is (the closing one needs nothing).
+self.literal_brace(open)
+cur="{cur}\{"
+continue
+}
 var depth=1
-var in_str=false
+// 0 outside a text, 1 in a text of the expression, 2 in one written with `\"` (a model's habit).
+var in_str=0
+var quotes:List[Int]=[]
 while self.pos<self.end and self.peek()!=10{
 let d=self.peek()
-if in_str{
+if in_str==1{
 if d==92{
 self.pos+=1
 }else if d==34{
-in_str=false
+in_str=0
 }
+}else if in_str==2{
+if d==92 and self.pos+1<self.end and self.src.byte_at(self.pos+1)==34{
+quotes.push(self.pos)
+self.pos+=1
+in_str=0
+}else if d==92{
+self.pos+=1
+}
+}else if d==92 and self.pos+1<self.end and self.src.byte_at(self.pos+1)==34{
+quotes.push(self.pos)
+self.pos+=1
+in_str=2
 }else if d==34{
-in_str=true
+in_str=1
 }else if d==123{
 depth+=1
 }else if d==125{
@@ -643,11 +714,22 @@ break
 self.pos+=1
 }
 if depth!=0{
-self.err_here("E0006",open,"unterminated `\{` interpolation; use `\\\{` for a literal brace")
+// `c == "{"`, `"open {"`: no `}` closes it on the line, so it can only be the character (6.1o).
+self.pos=open+1
+self.literal_brace(open)
+cur="{cur}\{"
 continue
 }
 let stop=self.pos
 self.pos+=1
+if not quotes.is_empty(){
+// `"{xs.join(\", \")}"`: a quote inside the braces needs no backslash; the expression is read as if it had none.
+var d=diag.warning("W0011",quotes[0],quotes[0]+2,"a quote inside `\{...\}` is written plainly: `\\\"` is read as `\"`")
+for q in quotes{
+d.fix(q,q+1,"")
+}
+self.diags.push(d)
+}
 if self.src.byte_slice(start,stop).trim()==""{
 self.err_here("E0006",open,"empty interpolation `\{\}`; use `\\\{\\\}` for literal braces")
 continue
@@ -922,6 +1004,55 @@ return
 self.pos+=len
 self.push(kind,lo,"")
 }
+}
+/// `src` with the backslash of each `\"` that starts or ends a text inside `src[lo..hi]` (an interpolated expression)
+/// made a space, so the expression reads as written plainly; the same length, so positions stay.
+pub fn plain_quotes(src:Str,lo:Int,hi:Int)->Str{
+if not src.byte_slice(lo,hi).contains("\\\""){
+return src
+}
+// (where the backslash is, whether it closes a text)
+var cuts:List[(Int,Bool)]=[]
+var mode=0
+var i=lo
+while i<hi{
+let d=src.byte_at(i)
+if mode==1{
+if d==92{
+i+=1
+}else if d==34{
+mode=0
+}
+}else if mode==2{
+if d==92 and i+1<hi and src.byte_at(i+1)==34{
+cuts.push((i,true))
+i+=1
+mode=0
+}else if d==92{
+i+=1
+}
+}else if d==92 and i+1<hi and src.byte_at(i+1)==34{
+cuts.push((i,false))
+i+=1
+mode=2
+}else if d==34{
+mode=1
+}
+i+=1
+}
+var out=""
+var from=0
+for c in cuts{
+// An opening `\"` becomes ` "`, a closing one `" `: no space lands inside the text.
+if c.1{
+out="{out}{src.byte_slice(from, c.0)}\" "
+from=c.0+2
+}else{
+out="{out}{src.byte_slice(from, c.0)} "
+from=c.0+1
+}
+}
+"{out}{src.byte_slice(from, src.byte_len())}"
 }
 /// Lex `src[lo..hi]`; positions stay relative to the whole text.
 pub fn lex_range(src:Str,lo:Int,hi:Int)->Lexed{

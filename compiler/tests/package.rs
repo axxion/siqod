@@ -248,15 +248,15 @@ fn import_cycles_are_rejected() {
 
 #[test]
 fn names_and_aliases_inside_modules_follow_the_rules() {
-    // Naming is enforced in modules, a local may have an item's name (it means the local inside the function) but not
-    // be bound twice, and one alias cannot mean two modules.
+    // Naming is enforced in modules, a local may have an item's name (it means the local inside the function) and be bound
+    // twice (6.1o), and one alias cannot mean two modules.
     let m = "pub fn BadName() -> Int {\n    1\n}\n\npub fn count() -> Int {\n    2\n}\n\npub fn f() -> Int {\n    let count = 3\n    count\n}\n\npub fn g() -> Int {\n    let n = 1\n    let n = 2\n    n + count()\n}\n\npub fn h(count: Int) -> Int {\n    count + 1\n}\n";
     let app = "use std.io\nuse std.fs as x\nuse pkg.m as x\n\npub fn main() !io {\n    io.print(\"hi\")\n}\n";
     let pkg = package("rules", &[("src/main.sq", app), ("src/m.sq", m)]);
     let out = siq(&pkg, &["check"]);
     let err = text(&out.stderr);
     assert!(err.contains("E0210") && err.contains("`bad_name`") || err.contains("must be snake_case"), "{err}");
-    assert!(err.contains("E0205"), "{err}");
+    assert!(!err.contains("E0205"), "{err}");
     assert!(err.contains("E0201"), "{err}");
     let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
 }
