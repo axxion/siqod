@@ -1,0 +1,526 @@
+// The rules of Breakout, with no page in it: a field of 640 by 480 pixels, time in seconds. The page (`main.sq`) feeds `tick` the
+// keys and pointer of each frame and draws what `Game` holds; `siq test src/game.sq` plays it headless.
+use std.math
+
+pub const W = 640.0
+pub const H = 480.0
+pub const PADDLE_Y = 448.0
+pub const PADDLE_H = 12.0
+pub const BALL_R = 6.0
+const PADDLE_SPEED = 560.0
+const COLS = 10
+
+@derive(Eq, Show)
+pub enum Phase {
+    Title
+    Serve
+    Play
+    Paused
+    Over
+}
+
+pub struct Brick {
+    pub x: Float
+    pub y: Float
+    pub w: Float
+    pub h: Float
+    pub hits: Int
+    pub row: Int
+    pub points: Int
+}
+
+/// What the player did since the last frame.
+pub struct Controls {
+    pub left: Bool
+    pub right: Bool
+    /// Where the pointer wants the middle of the paddle (pixels of the field), or -1.0 when it did not move.
+    pub target: Float
+    pub launch: Bool
+    pub pause: Bool
+    pub blur: Bool
+}
+
+pub struct Game {
+    pub phase: Phase
+    pub paddle_x: Float
+    pub paddle_w: Float
+    pub bx: Float
+    pub by: Float
+    pub vx: Float
+    pub vy: Float
+    pub bricks: List[Brick]
+    pub score: Int
+    pub lives: Int
+    pub level: Int
+    pub best: Int
+    pub cleared: Int
+    pub seed: Int
+    /// Seconds since the level began or the game ended: for the banner.
+    pub age: Float
+    /// Bricks broken in the last frame and where (for the page's effects).
+    pub broken: List[(Float, Float, Int)]
+}
+
+fn clampf(v: Float, lo: Float, hi: Float) -> Float {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+/// The bricks of a level: more rows each level (5 to 8), three layouts in turn (full, gapped columns, a pyramid), the upper rows
+/// take two hits from level 2 and the top row three from level 4.
+pub fn layout(level: Int) -> List[Brick] {
+    let rows = min(4 + level, 8)
+    let shape = (level - 1) % 3
+    var out: List[Brick] = []
+    for r in 0..rows {
+        for c in 0..COLS {
+            let skip = if shape == 1 {
+                c % 3 == 2
+            } else if shape == 2 {
+                r < 5 and (c < r or c > COLS - 1 - r)
+            } else {
+                false
+            }
+            if skip {
+                continue
+            }
+            var hits = 1
+            if level >= 2 and r < 2 {
+                hits += 1
+            }
+            if level >= 4 and r == 0 {
+                hits += 1
+            }
+            out.push(Brick { x: 12.0 + (c * 62).to[Float](), y: 56.0 + (r * 24).to[Float](), w: 58.0, h: 20.0, hits: hits, row: r, points: (rows - r) * 10 })
+        }
+    }
+    out
+}
+
+impl Game {
+    pub fn new(best: Int, seed: Int) -> Game {
+        Game { phase: Phase.Title, paddle_x: W / 2.0, paddle_w: 96.0, bx: W / 2.0, by: PADDLE_Y - BALL_R, vx: 0.0, vy: 0.0, bricks: layout(1), score: 0, lives: 3, level: 1, best: best, cleared: 0, seed: seed, age: 0.0, broken: [] }
+    }
+
+    /// The phase as text: `"Title"`, `"Serve"`, `"Play"`, `"Paused"` or `"Over"`.
+    pub fn phase_name(self) -> Str {
+        self.phase.show()
+    }
+
+    /// Whether the phase is `"title"`, `"serve"`, `"play"`, `"paused"` or `"over"`.
+    pub fn phase_is(self, name: Str) -> Bool {
+        self.phase.show().lower() == name
+    }
+
+    /// The ball's speed now: faster with each level and each brick broken in it, up to a limit.
+    pub fn base_speed(self) -> Float {
+        let v = 300.0 + 26.0 * (self.level - 1).to[Float]() + 2.5 * self.cleared.to[Float]()
+        if v > 560.0 {
+            560.0
+        } else {
+            v
+        }
+    }
+
+    /// The paddle gets narrower with the level, to 60 pixels.
+    fn width_for(level: Int) -> Float {
+        let w = 96.0 - 6.0 * (level - 1).to[Float]()
+        if w < 60.0 {
+            60.0
+        } else {
+            w
+        }
+    }
+
+    fn random(mut self) -> Int {
+        self.seed = (self.seed * 1103515245 + 12345) % 2147483648
+        self.seed / 65536
+    }
+
+    fn serve(mut self) {
+        self.phase = Phase.Serve
+        self.vx = 0.0
+        self.vy = 0.0
+        self.bx = self.paddle_x
+        self.by = PADDLE_Y - BALL_R
+        self.age = 0.0
+    }
+
+    pub fn new_game(mut self) {
+        self.score = 0
+        self.lives = 3
+        self.level = 1
+        self.cleared = 0
+        self.paddle_w = 96.0
+        self.bricks = layout(1)
+        self.serve()
+    }
+
+    fn launch(mut self) {
+        let sp = self.base_speed()
+        let dir = if self.random() % 2 == 0 { 1.0 } else { -1.0 }
+        self.vx = dir * sp * 0.35
+        self.vy = -math.sqrt(sp * sp - self.vx * self.vx)
+        self.phase = Phase.Play
+    }
+
+    fn lose_ball(mut self) {
+        self.lives -= 1
+        if self.lives <= 0 {
+            self.phase = Phase.Over
+            self.best = max(self.best, self.score)
+            self.age = 0.0
+        } else {
+            self.serve()
+        }
+    }
+
+    fn next_level(mut self) {
+        self.level += 1
+        self.cleared = 0
+        self.paddle_w = Game.width_for(self.level)
+        self.bricks = layout(self.level)
+        self.serve()
+    }
+
+    /// A press of the launch key, a click or a tap.
+    fn press(mut self) {
+        match self.phase {
+            Phase.Title => self.new_game()
+            Phase.Serve => self.launch()
+            Phase.Paused => self.phase = Phase.Play
+            Phase.Over => self.new_game()
+            Phase.Play => {}
+        }
+    }
+
+    /// The ball moved by `h` seconds (a few pixels at most): walls, the paddle, one brick, the bottom.
+    fn substep(mut self, h: Float) {
+        self.bx += self.vx * h
+        self.by += self.vy * h
+        if self.bx < BALL_R {
+            self.bx = BALL_R
+            self.vx = math.abs_float(self.vx)
+        }
+        if self.bx > W - BALL_R {
+            self.bx = W - BALL_R
+            self.vx = -math.abs_float(self.vx)
+        }
+        if self.by < BALL_R {
+            self.by = BALL_R
+            self.vy = math.abs_float(self.vy)
+        }
+        let reach = self.paddle_w / 2.0 + BALL_R * 0.6
+        if self.vy > 0.0 and self.by + BALL_R >= PADDLE_Y and self.by + BALL_R <= PADDLE_Y + PADDLE_H + 4.0 and math.abs_float(self.bx - self.paddle_x) <= reach {
+            let off = clampf((self.bx - self.paddle_x) / reach, -1.0, 1.0)
+            let sp = self.base_speed()
+            self.vx = sp * off * 0.9
+            // Never straight up: a ball that only goes up and down would miss every brick but the ones in its column.
+            if math.abs_float(self.vx) < sp * 0.12 {
+                self.vx = if off < 0.0 or off == 0.0 and self.random() % 2 == 0 { -sp * 0.12 } else { sp * 0.12 }
+            }
+            self.vy = -math.sqrt(sp * sp - self.vx * self.vx)
+            self.by = PADDLE_Y - BALL_R
+        }
+        var i = 0
+        while i < self.bricks.len() {
+            let b = self.bricks[i]
+            let nx = clampf(self.bx, b.x, b.x + b.w)
+            let ny = clampf(self.by, b.y, b.y + b.h)
+            let dx = self.bx - nx
+            let dy = self.by - ny
+            if dx * dx + dy * dy < BALL_R * BALL_R {
+                let mx = b.x + b.w / 2.0
+                let my = b.y + b.h / 2.0
+                let rx = math.abs_float(self.bx - mx) / (b.w / 2.0 + BALL_R)
+                let ry = math.abs_float(self.by - my) / (b.h / 2.0 + BALL_R)
+                if rx > ry {
+                    self.vx = if self.bx < mx { -math.abs_float(self.vx) } else { math.abs_float(self.vx) }
+                } else {
+                    self.vy = if self.by < my { -math.abs_float(self.vy) } else { math.abs_float(self.vy) }
+                }
+                var hit = b
+                hit.hits -= 1
+                if hit.hits <= 0 {
+                    self.bricks.remove(i)
+                    self.score += b.points
+                    self.cleared += 1
+                    self.broken.push((mx, my, b.row))
+                } else {
+                    self.bricks.set(i, hit)
+                }
+                break
+            }
+            i += 1
+        }
+        if self.bricks.is_empty() {
+            self.next_level()
+        } else if self.by > H + BALL_R * 2.0 {
+            self.lose_ball()
+        }
+    }
+
+    fn move_ball(mut self, dt: Float) {
+        let speed = math.sqrt(self.vx * self.vx + self.vy * self.vy)
+        var steps = (speed * dt / 3.0).ceil().to[Int]()
+        if steps < 1 {
+            steps = 1
+        }
+        let h = dt / steps.to[Float]()
+        for _s in 0..steps {
+            self.substep(h)
+            if self.phase != Phase.Play {
+                return
+            }
+        }
+    }
+
+    /// One frame of `dt` seconds with the player's `c`.
+    pub fn tick(mut self, c: Controls, dt: Float) {
+        self.broken = []
+        if c.blur and self.phase == Phase.Play {
+            self.phase = Phase.Paused
+        }
+        if c.pause {
+            if self.phase == Phase.Play {
+                self.phase = Phase.Paused
+            } else if self.phase == Phase.Paused {
+                self.phase = Phase.Play
+            }
+        }
+        if c.launch {
+            self.press()
+        }
+        self.age += dt
+        if self.phase == Phase.Paused or self.phase == Phase.Over {
+            return
+        }
+        var dir = 0.0
+        if c.left {
+            dir -= 1.0
+        }
+        if c.right {
+            dir += 1.0
+        }
+        if dir != 0.0 {
+            self.paddle_x += dir * PADDLE_SPEED * dt
+        } else if c.target >= 0.0 {
+            self.paddle_x = c.target
+        }
+        self.paddle_x = clampf(self.paddle_x, self.paddle_w / 2.0, W - self.paddle_w / 2.0)
+        if self.phase == Phase.Serve or self.phase == Phase.Title {
+            self.bx = self.paddle_x
+            self.by = PADDLE_Y - BALL_R
+        } else {
+            self.move_ball(dt)
+        }
+    }
+}
+
+/// The controls of one frame (a function, so that a page need not build the struct by name).
+pub fn controls(left: Bool, right: Bool, target: Float, launch: Bool, pause: Bool, blur: Bool) -> Controls {
+    Controls { left: left, right: right, target: target, launch: launch, pause: pause, blur: blur }
+}
+
+pub fn idle() -> Controls {
+    Controls { left: false, right: false, target: -1.0, launch: false, pause: false, blur: false }
+}
+
+fn press() -> Controls {
+    Controls { left: false, right: false, target: -1.0, launch: true, pause: false, blur: false }
+}
+
+fn started(seed: Int) -> Game {
+    var g = Game.new(0, seed)
+    g.tick(press(), 0.016)
+    g.tick(press(), 0.016)
+    g
+}
+
+// The paddle follows the ball, a little off its middle so that the ball does not only go up and down: a player that never
+// misses, for the long runs below.
+fn bot(g: Game) -> Controls {
+    Controls { left: false, right: false, target: g.bx + ((g.cleared * 37 + g.score) % 61 - 30).to[Float](), launch: g.phase != Phase.Play, pause: false, blur: false }
+}
+
+test "a level has 5 to 8 rows of bricks in three layouts" {
+    assert layout(1).len() == 50
+    assert layout(2).len() == 42
+    assert layout(3).len() == 50
+    assert layout(4).len() == 80
+    assert layout(5).len() == 56
+    for lv in 1..12 {
+        for b in layout(lv) {
+            assert b.x >= 0.0 and b.x + b.w <= W and b.y > 40.0 and b.hits >= 1 and b.points >= 10
+        }
+    }
+}
+
+test "the title waits for a press, the ball sits on the paddle until launched" {
+    var g = Game.new(7, 1)
+    g.tick(idle(), 0.016)
+    assert g.phase == Phase.Title
+    g.tick(press(), 0.016)
+    assert g.phase == Phase.Serve and g.lives == 3 and g.score == 0 and g.best == 7
+    g.tick(Controls { left: false, right: true, target: -1.0, launch: false, pause: false, blur: false }, 0.1)
+    assert g.paddle_x > W / 2.0 + 50.0
+    assert g.bx == g.paddle_x and g.by == PADDLE_Y - BALL_R
+    g.tick(press(), 0.016)
+    assert g.phase == Phase.Play and g.vy < 0.0 and math.abs_float(g.vx) > 50.0
+}
+
+test "the paddle stays in the field and the pointer moves it, keys win over it" {
+    var g = started(2)
+    for _i in 0..100 {
+        g.tick(Controls { left: true, right: false, target: -1.0, launch: false, pause: false, blur: false }, 0.05)
+    }
+    assert g.paddle_x == g.paddle_w / 2.0
+    g.tick(Controls { left: false, right: false, target: 1000.0, launch: false, pause: false, blur: false }, 0.016)
+    assert g.paddle_x == W - g.paddle_w / 2.0
+    g.tick(Controls { left: false, right: false, target: 300.0, launch: false, pause: false, blur: false }, 0.016)
+    assert g.paddle_x == 300.0
+    g.tick(Controls { left: false, right: true, target: 100.0, launch: false, pause: false, blur: false }, 0.1)
+    assert g.paddle_x > 300.0
+}
+
+test "the ball bounces off the walls and the paddle, which sends it by where it hits" {
+    var g = started(3)
+    g.bricks = [Brick { x: 600.0, y: 60.0, w: 20.0, h: 20.0, hits: 1, row: 0, points: 10 }]
+    g.paddle_x = 300.0
+    g.bx = 300.0
+    g.by = 400.0
+    g.vx = 0.0
+    g.vy = 300.0
+    for _i in 0..30 {
+        g.tick(Controls { left: false, right: false, target: 300.0, launch: false, pause: false, blur: false }, 0.016)
+    }
+    assert g.phase == Phase.Play and g.vy < 0.0 and math.abs_float(g.vx) < 60.0
+    // At the right end of the paddle it flies right, at the left end left.
+    g.bx = 300.0 + g.paddle_w / 2.0
+    g.by = PADDLE_Y - BALL_R - 1.0
+    g.vx = 0.0
+    g.vy = 300.0
+    g.tick(Controls { left: false, right: false, target: 300.0, launch: false, pause: false, blur: false }, 0.016)
+    assert g.vx > 100.0 and g.vy < 0.0
+    g.bx = 3.0
+    g.by = 200.0
+    g.vx = -400.0
+    g.vy = -10.0
+    g.tick(idle(), 0.016)
+    assert g.vx > 0.0 and g.bx >= BALL_R
+    g.bx = 300.0
+    g.by = 8.0
+    g.vx = 0.0
+    g.vy = -400.0
+    g.tick(idle(), 0.016)
+    assert g.vy > 0.0
+}
+
+test "a brick breaks after its hits, scores its points and turns the ball" {
+    var g = started(4)
+    g.bricks = [Brick { x: 100.0, y: 100.0, w: 60.0, h: 20.0, hits: 2, row: 1, points: 40 }, Brick { x: 400.0, y: 60.0, w: 60.0, h: 20.0, hits: 1, row: 0, points: 50 }]
+    g.bx = 130.0
+    g.by = 150.0
+    g.vx = 0.0
+    g.vy = -300.0
+    for _i in 0..12 {
+        g.tick(Controls { left: false, right: false, target: g.bx, launch: false, pause: false, blur: false }, 0.016)
+    }
+    assert g.bricks.len() == 2 and g.bricks[0].hits == 1 and g.score == 0
+    assert g.vy > 0.0
+    g.bx = 130.0
+    g.by = 150.0
+    g.vy = -300.0
+    for _i in 0..12 {
+        g.tick(Controls { left: false, right: false, target: g.bx, launch: false, pause: false, blur: false }, 0.016)
+    }
+    assert g.bricks.len() == 1 and g.score == 40 and g.cleared == 1
+}
+
+test "a fast ball does not pass through a brick" {
+    var g = started(5)
+    g.bricks = [Brick { x: 100.0, y: 100.0, w: 60.0, h: 20.0, hits: 1, row: 0, points: 10 }, Brick { x: 500.0, y: 60.0, w: 20.0, h: 20.0, hits: 1, row: 0, points: 10 }]
+    g.bx = 130.0
+    g.by = 300.0
+    g.vx = 0.0
+    g.vy = -4000.0
+    g.tick(Controls { left: false, right: false, target: g.bx, launch: false, pause: false, blur: false }, 0.1)
+    assert g.score == 10
+}
+
+test "missing the ball costs a life and the third one ends the game" {
+    var g = started(6)
+    g.paddle_x = 60.0
+    for round in 0..3 {
+        assert g.lives == 3 - round
+        g.bx = 500.0
+        g.by = 300.0
+        g.vx = 0.0
+        g.vy = 400.0
+        g.bricks = [Brick { x: 20.0, y: 60.0, w: 20.0, h: 20.0, hits: 1, row: 0, points: 10 }]
+        for _i in 0..80 {
+            g.tick(Controls { left: false, right: false, target: 60.0, launch: false, pause: false, blur: false }, 0.016)
+        }
+        if round < 2 {
+            assert g.phase == Phase.Serve
+            g.tick(press(), 0.016)
+            assert g.phase == Phase.Play
+        }
+    }
+    assert g.phase == Phase.Over and g.lives == 0
+    g.tick(idle(), 1.0)
+    assert g.phase == Phase.Over
+    g.tick(press(), 0.016)
+    assert g.phase == Phase.Serve and g.lives == 3 and g.score == 0
+}
+
+test "clearing the bricks starts the next level: narrower paddle, new layout, faster ball" {
+    var g = started(7)
+    let before = g.base_speed()
+    g.bricks = [Brick { x: 100.0, y: 100.0, w: 60.0, h: 20.0, hits: 1, row: 0, points: 10 }]
+    g.bx = 130.0
+    g.by = 150.0
+    g.vx = 0.0
+    g.vy = -300.0
+    for _i in 0..12 {
+        g.tick(Controls { left: false, right: false, target: g.bx, launch: false, pause: false, blur: false }, 0.016)
+    }
+    assert g.level == 2 and g.phase == Phase.Serve and g.bricks.len() == layout(2).len() and g.paddle_w < 96.0
+    assert g.base_speed() > before - 1.0
+    assert g.score == 10 and g.lives == 3
+}
+
+test "pause stops the ball and a blur pauses by itself" {
+    var g = started(8)
+    g.tick(press(), 0.016)
+    assert g.phase == Phase.Play
+    g.tick(Controls { left: false, right: false, target: -1.0, launch: false, pause: true, blur: false }, 0.016)
+    assert g.phase == Phase.Paused
+    let (x, y) = (g.bx, g.by)
+    g.tick(idle(), 1.0)
+    assert g.bx == x and g.by == y
+    g.tick(Controls { left: false, right: false, target: -1.0, launch: true, pause: false, blur: false }, 0.016)
+    assert g.phase == Phase.Play
+    g.tick(Controls { left: false, right: false, target: -1.0, launch: false, pause: false, blur: true }, 0.016)
+    assert g.phase == Phase.Paused
+}
+
+test "a player who follows the ball clears levels, and the ball always stays in the field" {
+    var g = Game.new(0, 99)
+    var t = 0.0
+    var frames = 0
+    while t < 400.0 and g.level < 4 {
+        g.tick(bot(g), 0.016)
+        t += 0.016
+        frames += 1
+        assert g.bx >= 0.0 and g.bx <= W and g.by >= 0.0 and g.by <= H + 20.0
+        assert g.paddle_x >= g.paddle_w / 2.0 and g.paddle_x <= W - g.paddle_w / 2.0
+        assert g.lives >= 1
+    }
+    assert g.level >= 2 or g.score > 1000
+}

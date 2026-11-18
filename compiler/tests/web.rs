@@ -290,8 +290,13 @@ fn programs_print_in_a_browser_what_the_interpreter_prints() {
 /// A page of the test that loads the generated host, waits for the end of `main` and runs `script` (which writes into
 /// `#result`).
 fn drive(name: &str, script: &str) -> String {
+    drive_with(name, "", script)
+}
+
+/// `drive` with `pre` run before the host starts (a page that replaces `requestAnimationFrame` by one the test pumps).
+fn drive_with(name: &str, pre: &str, script: &str) -> String {
     format!(
-        "<!doctype html>\n<html><head><meta charset=\"utf-8\"><title>drive</title></head><body>\n<main id=\"app\"></main><pre id=\"siq-out\"></pre><p id=\"siq-status\">loading</p><pre id=\"result\"></pre>\n<script src=\"{name}.js\" data-wasm=\"{name}.wasm\"></script>\n<script>\nconst sleep = (ms) => new Promise((r) => setTimeout(r, ms));\nconst $ = (id) => document.getElementById(id);\n(async () => {{\n// The host runs in a worker or waits for answers: time in the page passes only while the server answers.\nfor (let i = 0; siq.status === 'running' && i < 4000; i++) await fetch('tick?' + i);\n{script}\n}})().catch((e) => ($(\"result\").textContent = \"script failed: \" + e));\n</script></body></html>\n"
+        "<!doctype html>\n<html><head><meta charset=\"utf-8\"><title>drive</title></head><body>\n<main id=\"app\"></main><pre id=\"siq-out\"></pre><p id=\"siq-status\">loading</p><pre id=\"result\"></pre>\n<script>{pre}</script>\n<script src=\"{name}.js\" data-wasm=\"{name}.wasm\"></script>\n<script>\nconst sleep = (ms) => new Promise((r) => setTimeout(r, ms));\nconst $ = (id) => document.getElementById(id);\n(async () => {{\n// The host runs in a worker or waits for answers: time in the page passes only while the server answers.\nfor (let i = 0; siq.status === 'running' && i < 4000; i++) await fetch('tick?' + i);\n{script}\n}})().catch((e) => ($(\"result\").textContent = \"script failed: \" + e));\n</script></body></html>\n"
     )
 }
 
@@ -318,6 +323,60 @@ fn the_counter_example_counts_clicks_and_timer_ticks() {
     assert_eq!(text_of(&dom, "pre", "result").as_deref(), Some("0;3;true;exited"), "{dom}");
     // The page also shows the page's own start: a program that does nothing visible ended with status 0.
     assert!(text_of(&dom, "p", "siq-status").unwrap().starts_with("exited with status 0"), "{dom}");
+    let _ = std::fs::remove_dir_all(&site);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Input and timing for games (5.9c, `tests/web/input.sq`): keys on the window and the document, the place of a pointer in the
+/// pixels of a canvas the page scales to twice its size, touches with their numbers, the wheel, a frame loop that stops itself.
+#[test]
+fn games_get_keys_places_touches_wheel_and_frames() {
+    let Some(browser) = browser() else {
+        eprintln!("skipped: no Chromium-family browser (SIQOD_BROWSER=path)");
+        return;
+    };
+    let site = common::scratch("web-input");
+    let dir = common::program("input.sq", &example("input.sq"));
+    let built = build_page(&dir, "input.sq", &site, "input", &[]);
+    assert_eq!(built.status, 0, "{}", built.stderr);
+    let script = "const cv = $('cv');\n\
+        const until = async (f) => { for (let i = 0; i < 400; i++) { if (f()) return true; await fetch('tick?' + i); } return false; };\n\
+        const pump = (ms) => window.pumpFrame(ms);\n\
+        await until(() => $('log').textContent.includes('ready'));\n\
+        pump(16); pump(17); pump(500); pump(33); pump(16); pump(16);\n\
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', code: 'KeyA', repeat: true, shiftKey: true }));\n\
+        document.dispatchEvent(new KeyboardEvent('keyup', { key: 'b', bubbles: true }));\n\
+        const r = cv.getBoundingClientRect();\n\
+        cv.dispatchEvent(new PointerEvent('pointerdown', { clientX: r.left + 100, clientY: r.top + 50, button: 2, pointerId: 7, bubbles: true }));\n\
+        cv.dispatchEvent(new WheelEvent('wheel', { deltaX: 1.5, deltaY: -40, cancelable: true }));\n\
+        const t = (id, x, y) => new Touch({ identifier: id, target: cv, clientX: r.left + x, clientY: r.top + y });\n\
+        cv.dispatchEvent(new TouchEvent('touchstart', { touches: [t(3, 40, 20), t(5, 120, 60)], changedTouches: [t(5, 120, 60)], bubbles: true }));\n\
+        await until(() => $('log').textContent.includes('touches'));\n\
+        $('result').textContent = $('log').textContent + siq.status;";
+    let queue = "const q = []; let now = 1000; window.requestAnimationFrame = (f) => { q.push(f); return q.length; }; window.cancelAnimationFrame = () => {}; window.pumpFrame = (ms) => { now += ms; for (const f of q.splice(0)) f(now); };";
+    std::fs::write(site.join("drive.html"), drive_with("input", queue, script)).unwrap();
+    let port = serve(site.clone());
+    let dom = visit(&browser, &format!("http://127.0.0.1:{port}/drive.html"), 30000);
+    let log = text_of(&dom, "pre", "result").unwrap_or_default();
+    let want = [
+        "key a KeyA repeat true shift true",
+        "document keyup b",
+        // The canvas is 200 by 100 pixels shown at 400 by 200: the middle of it is (100, 50) in its own pixels.
+        "down 50.0 25.0 button 2 pointer 7 kind pointerdown",
+        "wheel 1.5 -40.0",
+        "touches 2 3:20.0,10.0 5:60.0,30.0 changed 1 first 60.0",
+    ];
+    for line in want {
+        assert!(log.contains(line), "missing {line:?} in\n{log}\n{dom}");
+    }
+    // The frames the test pumps (the page's `requestAnimationFrame` is a queue): the first has no time before it, a long pause is cut
+    // to a quarter of a second, and the loop that cleared itself in frame 4 gets no frame 5.
+    for line in ["frame 1 dt 0.000 time 1016", "frame 2 dt 0.017 time 1033", "frame 3 dt 0.250 time 1533", "frame 4 dt 0.033 time 1566"] {
+        assert!(log.contains(line), "missing {line:?} in\n{log}");
+    }
+    assert!(!log.contains("frame 5"), "{log}");
+    assert!(log.contains("ratio ok true window ok true fullscreen false locked false"), "{log}");
+    assert!(log.contains("ready") && log.trim_end().ends_with("exited"), "{log}");
     let _ = std::fs::remove_dir_all(&site);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -496,6 +555,55 @@ fn the_snake_example_draws_and_answers_keys() {
     let port = serve(site.clone());
     let dom = visit(&browser, &format!("http://127.0.0.1:{port}/drive.html"), 30000);
     assert_eq!(text_of(&dom, "pre", "result").as_deref(), Some("title=true;start=true;right=true;down=true;paused=true;exited"), "{dom}");
+    let _ = std::fs::remove_dir_all(&site);
+    let _ = std::fs::remove_dir_all(&pkg);
+}
+
+/// `examples/breakout`, the second game for the page: the rules (`src/game.sq`) pass their own tests, and in the browser the title
+/// waits for Space, a touch pointer steers the paddle in the pixels of the (scaled) canvas, the arrow keys move it, a launched ball
+/// breaks bricks (the canvas keeps the state in `data-state`), and `p` pauses and resumes.
+#[test]
+fn the_breakout_example_plays_in_a_browser() {
+    let Some(browser) = browser() else {
+        eprintln!("skipped: no Chromium-family browser (SIQOD_BROWSER=path)");
+        return;
+    };
+    let pkg = common::scratch("web-breakout-pkg");
+    copy(&common::root().join("examples/breakout"), &pkg);
+    let rules = common::siq_in(&pkg, &["test", "src/game.sq"]);
+    assert_eq!(rules.status, 0, "{}{}", rules.stdout, rules.stderr);
+    assert!(rules.stdout.contains(" passed, 0 failed"), "{}", rules.stdout);
+    let site = common::scratch("web-breakout");
+    let built = build_page(&pkg, ".", &site, "breakout", &[]);
+    assert_eq!(built.status, 0, "{}", built.stderr);
+    let script = "const cv = $('game');\n\
+        const state = () => cv.getAttribute('data-state') || '';\n\
+        const num = (name) => { const m = state().match(new RegExp(name + ' (-?\\\\d+)')); return m ? Number(m[1]) : -1; };\n\
+        const until = async (f) => { for (let i = 0; i < 800; i++) { if (f()) return true; await fetch('tick?' + i); } return false; };\n\
+        const key = (type, k) => window.dispatchEvent(new KeyboardEvent(type, { key: k, cancelable: true }));\n\
+        const log = [];\n\
+        log.push('title=' + await until(() => state().startsWith('Title')));\n\
+        key('keydown', ' ');\n\
+        log.push('serve=' + await until(() => state().startsWith('Serve')));\n\
+        const r = cv.getBoundingClientRect();\n\
+        cv.dispatchEvent(new PointerEvent('pointermove', { clientX: r.left + r.width * 0.25, clientY: r.top + 50, pointerType: 'touch', pointerId: 4 }));\n\
+        log.push('touch=' + await until(() => Math.abs(num('paddle') - 160) <= 2));\n\
+        key('keydown', 'ArrowRight');\n\
+        log.push('right=' + await until(() => num('paddle') > 260));\n\
+        key('keyup', 'ArrowRight');\n\
+        key('keydown', ' ');\n\
+        log.push('play=' + await until(() => state().startsWith('Play')));\n\
+        log.push('score=' + await until(() => num('score') > 0 && num('bricks') < 50));\n\
+        key('keydown', 'p');\n\
+        log.push('paused=' + await until(() => state().startsWith('Paused')));\n\
+        key('keydown', 'p');\n\
+        log.push('resumed=' + await until(() => state().startsWith('Play') || state().startsWith('Serve')));\n\
+        log.push(siq.status);\n\
+        $('result').textContent = log.join(';');";
+    std::fs::write(site.join("drive.html"), drive("breakout", script)).unwrap();
+    let port = serve(site.clone());
+    let dom = visit(&browser, &format!("http://127.0.0.1:{port}/drive.html"), 60000);
+    assert_eq!(text_of(&dom, "pre", "result").as_deref(), Some("title=true;serve=true;touch=true;right=true;play=true;score=true;paused=true;resumed=true;exited"), "{dom}");
     let _ = std::fs::remove_dir_all(&site);
     let _ = std::fs::remove_dir_all(&pkg);
 }

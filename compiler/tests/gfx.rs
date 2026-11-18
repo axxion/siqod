@@ -83,6 +83,40 @@ fn the_properties_hold() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Text (5.6e1): every character's advance and every kerning pair of the bundled font equal the tables as fontTools reads them,
+/// measuring and carets agree, wrapped lines fit, and damaged fonts are errors or draw without a trap.
+#[test]
+fn the_text_tests_hold() {
+    // The test embeds the font file from `../../../fonts`: the same places in the copy.
+    let base = common::scratch("gfx-text");
+    let dir = base.join("compiler/tests/gfx");
+    copy(&common::root().join("compiler/tests/gfx"), &dir);
+    copy(&common::root().join("compiler/fonts"), &base.join("compiler/fonts"));
+    let o = common::siq_in(&dir, &["test", "src/props_text.sq"]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
+    assert!(o.stdout.contains(" passed, 0 failed"), "{}", o.stdout);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// The font inside the library (`gfx_font.sq`, Base64) is the font file next to its license (`compiler/fonts`).
+#[test]
+fn the_bundled_font_is_the_font_file() {
+    let ttf = std::fs::read(common::root().join("compiler/fonts/NotoSans-Regular-subset.ttf")).unwrap();
+    let text = std::fs::read_to_string(common::root().join("compiler/std/gfx_font.sq")).unwrap();
+    let quoted = text.split('"').nth(1).unwrap();
+    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut want = String::new();
+    for chunk in ttf.chunks(3) {
+        let n = chunk.iter().enumerate().fold(0u32, |a, (i, b)| a | (*b as u32) << (16 - 8 * i));
+        for i in 0..4 {
+            want.push(if i <= chunk.len() { alphabet[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+        }
+    }
+    assert!(quoted == want, "compiler/std/gfx_font.sq is not compiler/fonts/NotoSans-Regular-subset.ttf; run `python -I compiler/fonts/subset.py FONT.ttf`");
+    assert!(std::fs::read_to_string(common::root().join("compiler/fonts/OFL.txt")).unwrap().contains("SIL OPEN FONT LICENSE Version 1.1"));
+    assert!(ttf.len() < 60_000, "{}", ttf.len());
+}
+
 #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
 #[test]
 fn the_scenes_are_the_same_natively() {

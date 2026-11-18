@@ -239,7 +239,18 @@ function siqWorkerSource() {
             return result.length;
         };
         let event = null;
+        let touchList = [];
+        let frameNow = 0;
+        let frameDt = 0;
         let response = { status: 0, body: "" };
+        // A point of the page (client coordinates) in `target`: pixels of its own for a canvas, else CSS pixels from its corner.
+        const place = (target, x, y) => {
+            if (!target || !target.getBoundingClientRect) return [x, y];
+            const r = target.getBoundingClientRect();
+            const sx = target.tagName === "CANVAS" && target.width && r.width ? target.width / r.width : 1;
+            const sy = target.tagName === "CANVAS" && target.height && r.height ? target.height / r.height : 1;
+            return [(x - r.left) * sx, (y - r.top) * sy];
+        };
         // The scheduler of `std.task`, when the program has one: run its ready tasks, then wait for its next deadline.
         let driveTimer = null;
         const failed = (e) => {
@@ -267,16 +278,29 @@ function siqWorkerSource() {
             }
         };
         pageDrive = drive;
+        // Runs handler `id`; false when the program failed in it.
         const call = (id) => {
             try {
                 getInstance().exports.event(BigInt(id));
                 drive();
+                return true;
             } catch (e) {
                 const r = core.failure(e);
                 show(2, enc.encode("error: " + (r.trap || "the program ended with status " + r.code) + " (in an event)\n"));
                 ended(r);
+                return false;
             }
         };
+        const listen = (target, type, id) =>
+            target.addEventListener(
+                type,
+                (ev) => {
+                    event = ev;
+                    call(id);
+                    event = null;
+                },
+                { passive: false },
+            );
         const timers = new Map();
         let nextTimer = 1;
         const timer = (set, ms, id) => {
@@ -306,24 +330,91 @@ function siqWorkerSource() {
             web_remove: (n) => void e(n).remove(),
             web_clear: (n) => void e(n).replaceChildren(),
             web_focus: (n) => void e(n).focus(),
-            web_on: (n, type, id) => void e(n).addEventListener(str(type), (ev) => {
-                event = ev;
-                call(id);
-                event = null;
-            }),
+            // Not passive: a game handler may stop the page from scrolling on a touch or a wheel turn.
+            web_on: (n, type, id) => void listen(e(n), str(type), id),
+            web_on_target: (kind, type, id) => void listen(kind === 1 ? window : document, str(type), id),
             web_event_int: (k) => {
                 const v = event ? event[str(k)] : 0;
                 return typeof v === "boolean" ? +v : Math.trunc(Number(v) || 0);
             },
+            // A number of the event with three decimals, as an integer (1234 is 1.234).
+            web_event_milli: (k) => {
+                const v = event ? event[str(k)] : 0;
+                return Math.round((typeof v === "boolean" ? +v : Number(v) || 0) * 1000);
+            },
+            // The place of the event (axis 0: x, 1: y) in the target the handler was set on: pixels of a canvas (its own
+            // width and height, however the page scales it), CSS pixels of any other element, the window's for `window` and
+            // `document`; with three decimals.
+            web_event_pos: (axis) => {
+                if (!event) return 0;
+                const t = event.clientX === undefined && event.changedTouches && event.changedTouches.length ? event.changedTouches[0] : event;
+                const p = place(event.currentTarget, t.clientX || 0, t.clientY || 0);
+                return Math.round(p[axis] * 1000);
+            },
+            // The touches of the event (kind 0: all that touch the screen, 1: those that changed), kept for `web_touch_field`;
+            // the number of them.
+            web_event_touches: (kind) => {
+                const list = event ? (kind === 0 ? event.touches : event.changedTouches) : null;
+                touchList = [];
+                for (let i = 0; list && i < list.length; i++) {
+                    const t = list[i];
+                    const p = place(event.currentTarget, t.clientX, t.clientY);
+                    touchList.push([t.identifier, Math.round(p[0] * 1000), Math.round(p[1] * 1000)]);
+                }
+                return touchList.length;
+            },
+            web_touch_field: (i, f) => (touchList[i] ? touchList[i][f] : 0),
             web_event_str: (k) => text(event && event[str(k)] !== undefined ? String(event[str(k)]) : ""),
             web_event_prevent: () => void (event && event.preventDefault()),
             web_timeout: (ms, id) => timer(setTimeout, ms, id),
             web_interval: (ms, id) => timer(setInterval, ms, id),
             web_frame: (id) => {
                 const t = nextTimer++;
-                timers.set(t, requestAnimationFrame(() => call(id)));
+                timers.set(t, requestAnimationFrame((now) => {
+                    frameNow = now;
+                    call(id);
+                }));
                 return t;
             },
+            // A loop of frames: `id` runs once per frame until the timer is cleared (or the program fails).
+            web_frame_loop: (id) => {
+                const t = nextTimer++;
+                let last = null;
+                const tick = (now) => {
+                    frameDt = last === null ? 0 : now - last;
+                    last = now;
+                    frameNow = now;
+                    if (call(id) && timers.has(t)) timers.set(t, requestAnimationFrame(tick));
+                };
+                timers.set(t, requestAnimationFrame(tick));
+                return t;
+            },
+            // The time of the frame being drawn and the time since the one before (0 in the first), in microseconds.
+            web_frame_info: (field) => Math.round((field === 0 ? frameNow : frameDt) * 1000),
+            // A method of an element (`requestFullscreen`, `requestPointerLock`, `setPointerCapture` with a number as its
+            // argument, none for a negative one), which may be refused (the page answers a gesture only): 1 when it ran.
+            web_el_call: (n, name, arg) => {
+                try {
+                    const r = arg < 0 ? e(n)[str(name)]() : e(n)[str(name)](arg);
+                    if (r && r.catch) r.catch(() => {});
+                    return 1;
+                } catch (x) {
+                    return 0;
+                }
+            },
+            web_doc_call: (name) => {
+                try {
+                    const r = document[str(name)]();
+                    if (r && r.catch) r.catch(() => {});
+                    return 1;
+                } catch (x) {
+                    return 0;
+                }
+            },
+            // Whether the page is in fullscreen (0) or has the pointer locked (1).
+            web_doc_state: (k) => (k === 0 ? +!!document.fullscreenElement : +!!document.pointerLockElement),
+            // The window: 0 inner width, 1 inner height, 2 device pixel ratio (three decimals), 3 screen width, 4 screen height.
+            web_window_info: (k) => (k === 0 ? innerWidth : k === 1 ? innerHeight : k === 2 ? Math.round(devicePixelRatio * 1000) : k === 3 ? screen.width : screen.height),
             web_clear_timer: (t) => {
                 const h = timers.get(t);
                 if (h !== undefined) {

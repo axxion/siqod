@@ -2703,3 +2703,1056 @@ i+=4
 }
 m
 }
+// Text (5.6e, stage T1 of `docs/ui-design.md` §6): a TrueType reader in Siqod, outlines as `Path`s, anti-aliased by the same
+// rasterizer as every other shape, a cache of glyph strips, and `Canvas.text`. `Font.parse` reads an sfnt with `glyf` outlines (`cmap` formats 4
+// and 12, `loca`, `head`, `hhea`, `maxp`, `hmtx`, simple and composite glyphs, `OS/2` heights, pair kerning from `GPOS` lookups of the
+// `kern` feature (PairPos formats 1 and 2, also through extension lookups) or from a format 0 `kern` table); a font that breaks the format is
+// an `err`, never a trap (every read is checked against the length of the data, every loop is bounded by it). `Font.default()` is the bundled
+// font (Noto Sans Regular, SIL OFL 1.1, `compiler/fonts`). No hinting; the baseline is on the pixel grid and a glyph sits at a quarter of a pixel
+// horizontally, so the pictures are the same bytes on every target.
+const FT_TTCF:Int=1953784678
+const FT_OTTO:Int=1330926671
+const FT_HEAD:Int=1751474532
+const FT_HHEA:Int=1751672161
+const FT_MAXP:Int=1835104368
+const FT_LOCA:Int=1819239265
+const FT_GLYF:Int=1735162214
+const FT_HMTX:Int=1752003704
+const FT_CMAP:Int=1668112752
+const FT_KERN:Int=1801810542
+const FT_GPOS:Int=1196445523
+const FT_OS2:Int=1330851634
+fn ft_u8(d:Bytes,i:Int)->Int{
+if i<0 or i>=d.len(){
+return 0
+}
+d[i]
+}
+fn ft_u16(d:Bytes,i:Int)->Int{
+gfx.ft_u8(d,i)*256+gfx.ft_u8(d,i+1)
+}
+fn ft_i16(d:Bytes,i:Int)->Int{
+let v=gfx.ft_u16(d,i)
+if v>=32768{v-65536}else{v}
+}
+fn ft_i8(d:Bytes,i:Int)->Int{
+let v=gfx.ft_u8(d,i)
+if v>=128{v-256}else{v}
+}
+fn ft_u32(d:Bytes,i:Int)->Int{
+gfx.ft_u16(d,i)*65536+gfx.ft_u16(d,i+2)
+}
+// The offset and length of a table of the font whose directory is at `base` (-1 when there is none).
+fn ft_table(d:Bytes,base:Int,tag:Int)->(Int,Int){
+let n=gfx.ft_u16(d,base+4)
+for i in 0..n{
+let r=base+12+16*i
+if r+16>d.len(){
+break
+}
+if gfx.ft_u32(d,r)==tag{
+let off=gfx.ft_u32(d,r+8)
+if off>d.len(){
+return(-1,0)
+}
+let len=gfx.ft_u32(d,r+12)
+return(off,if off+len>d.len(){d.len()-off}else{len})
+}
+}
+(-1,0)
+}
+// The number of bits set in `v` (a 16-bit value).
+fn ft_bits(v:Int)->Int{
+var n=0
+var x=v
+while x>0{
+n+=x&1
+x=x>>1
+}
+n
+}
+// The index of the coverage table at `off` that holds glyph `g`, or -1.
+fn ft_coverage(d:Bytes,off:Int,g:Int)->Int{
+let fmt=gfx.ft_u16(d,off)
+let n=gfx.ft_u16(d,off+2)
+var lo=0
+var hi=n
+if fmt==1{
+while lo<hi{
+let mid=(lo+hi)/2
+if gfx.ft_u16(d,off+4+2*mid)<g{
+lo=mid+1
+}else{
+hi=mid
+}
+}
+if lo<n and gfx.ft_u16(d,off+4+2*lo)==g{
+return lo
+}
+return-1
+}
+if fmt==2{
+while lo<hi{
+let mid=(lo+hi)/2
+if gfx.ft_u16(d,off+6+6*mid)<g{
+lo=mid+1
+}else{
+hi=mid
+}
+}
+if lo<n{
+let r=off+4+6*lo
+if gfx.ft_u16(d,r)<=g{
+return gfx.ft_u16(d,r+4)+g-gfx.ft_u16(d,r)
+}
+}
+}
+-1
+}
+// The class of glyph `g` in the class definition at `off` (0 when it has none).
+fn ft_class(d:Bytes,off:Int,g:Int)->Int{
+let fmt=gfx.ft_u16(d,off)
+if fmt==1{
+let first=gfx.ft_u16(d,off+2)
+let n=gfx.ft_u16(d,off+4)
+if g>=first and g<first+n{
+return gfx.ft_u16(d,off+6+2*(g-first))
+}
+return 0
+}
+if fmt==2{
+let n=gfx.ft_u16(d,off+2)
+var lo=0
+var hi=n
+while lo<hi{
+let mid=(lo+hi)/2
+if gfx.ft_u16(d,off+6+6*mid)<g{
+lo=mid+1
+}else{
+hi=mid
+}
+}
+if lo<n{
+let r=off+4+6*lo
+if gfx.ft_u16(d,r)<=g{
+return gfx.ft_u16(d,r+4)
+}
+}
+}
+0
+}
+// The advance adjustment of the pair `a`, `b` by the PairPos subtable at `sub` (`none` when the subtable says nothing about it).
+fn ft_pair_pos(d:Bytes,sub:Int,a:Int,b:Int)->Opt[Int]{
+let fmt=gfx.ft_u16(d,sub)
+let cov=gfx.ft_coverage(d,sub+gfx.ft_u16(d,sub+2),a)
+if cov<0{
+return none
+}
+let vf1=gfx.ft_u16(d,sub+4)
+let vf2=gfx.ft_u16(d,sub+6)
+let s1=gfx.ft_bits(vf1)
+let s2=gfx.ft_bits(vf2)
+let xi=gfx.ft_bits(vf1&3)
+if fmt==1{
+if cov>=gfx.ft_u16(d,sub+8){
+return none
+}
+let ps=sub+gfx.ft_u16(d,sub+10+2*cov)
+let n=gfx.ft_u16(d,ps)
+let rec=2+2*(s1+s2)
+var lo=0
+var hi=n
+while lo<hi{
+let mid=(lo+hi)/2
+if gfx.ft_u16(d,ps+2+rec*mid)<b{
+lo=mid+1
+}else{
+hi=mid
+}
+}
+if lo<n and gfx.ft_u16(d,ps+2+rec*lo)==b{
+return some(if vf1&4!=0{gfx.ft_i16(d,ps+4+rec*lo+2*xi)}else{0})
+}
+return none
+}
+if fmt==2{
+let c1=gfx.ft_class(d,sub+gfx.ft_u16(d,sub+8),a)
+let c2=gfx.ft_class(d,sub+gfx.ft_u16(d,sub+10),b)
+let n1=gfx.ft_u16(d,sub+12)
+let n2=gfx.ft_u16(d,sub+14)
+if c1>=n1 or c2>=n2{
+return none
+}
+let at=sub+16+2*(s1+s2)*(c1*n2+c2)
+return some(if vf1&4!=0{gfx.ft_i16(d,at+2*xi)}else{0})
+}
+none
+}
+// The offsets of the PairPos subtables of the lookups the `kern` feature names, in lookup order.
+fn ft_gpos_pairs(d:Bytes,gpos:Int)->List[Int]{
+var out:List[Int]=[]
+if gfx.ft_u32(d,gpos)<65536{
+return out
+}
+let features=gpos+gfx.ft_u16(d,gpos+6)
+let lookups=gpos+gfx.ft_u16(d,gpos+8)
+var wanted:List[Int]=[]
+let nf=gfx.ft_u16(d,features)
+for i in 0..nf{
+let r=features+2+6*i
+if gfx.ft_u32(d,r)==gfx.FT_KERN{
+let f=features+gfx.ft_u16(d,r+4)
+let nl=gfx.ft_u16(d,f+2)
+for k in 0..nl{
+let li=gfx.ft_u16(d,f+4+2*k)
+if not wanted.contains(li){
+wanted.push(li)
+}
+}
+}
+}
+let total=gfx.ft_u16(d,lookups)
+for li in wanted.sorted(){
+if li>=total{
+continue
+}
+let lk=lookups+gfx.ft_u16(d,lookups+2+2*li)
+let kind=gfx.ft_u16(d,lk)
+let ns=gfx.ft_u16(d,lk+4)
+for k in 0..ns{
+var sub=lk+gfx.ft_u16(d,lk+6+2*k)
+var t=kind
+if kind==9{
+if gfx.ft_u16(d,sub)!=1{
+continue
+}
+t=gfx.ft_u16(d,sub+2)
+sub=sub+gfx.ft_u32(d,sub+4)
+}
+if t==2{
+out.push(sub)
+}
+}
+}
+out
+}
+// A glyph of the font code `c` (0 when the font has none), by the `cmap` subtable at `sub` of format `fmt`.
+fn ft_cmap_lookup(d:Bytes,sub:Int,fmt:Int,c:Int)->Int{
+if fmt==4{
+if c>65535{
+return 0
+}
+let n2=gfx.ft_u16(d,sub+6)
+let segs=n2/2
+var lo=0
+var hi=segs
+while lo<hi{
+let mid=(lo+hi)/2
+if gfx.ft_u16(d,sub+14+2*mid)<c{
+lo=mid+1
+}else{
+hi=mid
+}
+}
+if lo>=segs{
+return 0
+}
+let start=gfx.ft_u16(d,sub+16+n2+2*lo)
+if start>c{
+return 0
+}
+let delta=gfx.ft_u16(d,sub+16+2*n2+2*lo)
+let ro=gfx.ft_u16(d,sub+16+3*n2+2*lo)
+if ro==0{
+return(c+delta)&65535
+}
+let g=gfx.ft_u16(d,sub+16+3*n2+2*lo+ro+2*(c-start))
+if g==0{
+return 0
+}
+return(g+delta)&65535
+}
+let n=gfx.ft_u32(d,sub+12)
+var lo=0
+var hi=n
+while lo<hi{
+let mid=(lo+hi)/2
+if gfx.ft_u32(d,sub+20+12*mid)<c{
+lo=mid+1
+}else{
+hi=mid
+}
+}
+if lo>=n{
+return 0
+}
+let r=sub+16+12*lo
+let start=gfx.ft_u32(d,r)
+if c<start{
+return 0
+}
+gfx.ft_u32(d,r+8)+c-start
+}
+/// What a font keeps between calls: glyphs by character, kerning by pair, outlines and the strips of glyphs by size and position.
+pub struct FontCache{
+priv cmap:Map[Int,Int]
+priv kerns:Map[Int,Int]
+priv paths:Map[Int,gfx.Path]
+priv spans:Map[Int,List[Int]]
+}
+/// A TrueType font: its tables, and a cache of what was computed from them (glyph strips, outlines, kerning). A copy is another
+/// handle to the same font and cache. `Font.default()` is the bundled one, `Font.parse` reads a file (`comptime embed("f.ttf")`,
+/// `fs.read_bytes`).
+pub struct Font{
+priv data:Bytes
+priv upem:Int
+priv asc:Int
+priv desc:Int
+priv gap:Int
+priv cap:Int
+priv xh:Int
+priv nglyphs:Int
+priv nmetrics:Int
+priv loca:Int
+priv wide:Bool
+priv glyf:Int
+priv glyf_len:Int
+priv hmtx:Int
+priv cmap:Int
+priv cmap_fmt:Int
+priv kern0:Int
+priv kern0_n:Int
+priv pairs:List[Int]
+priv cache:Shared[gfx.FontCache]
+}
+/// Where a string's glyphs go: device pixel `x` of each glyph's origin and its strips (`y, x, len, alpha` each, relative to the origin).
+struct Placed{
+x:Int
+spans:List[Int]
+}
+fn ft_cache()->gfx.FontCache{
+gfx.FontCache{cmap:Map.new(),kerns:Map.new(),paths:Map.new(),spans:Map.new()}
+}
+// F2Dot14 as a float.
+fn ft_f2(d:Bytes,i:Int)->Float{
+gfx.ft_i16(d,i).to[Float]()/16384.0
+}
+// The contour of points `lo..=hi` (already in the font's units, moved by the glyph's transform) as quadratic curves.
+fn ft_contour(mut path:gfx.Path,px:List[Float],py:List[Float],on:List[Int],lo:Int,hi:Int){
+if hi-lo<1{
+return
+}
+var sx=0.0
+var sy=0.0
+var from=lo
+var to=hi
+if on[lo]==1{
+sx=px[lo]
+sy=py[lo]
+from=lo+1
+}else if on[hi]==1{
+sx=px[hi]
+sy=py[hi]
+to=hi-1
+}else{
+sx=(px[lo]+px[hi])*0.5
+sy=(py[lo]+py[hi])*0.5
+}
+path.move_to(sx,sy)
+var pend=false
+var cx=0.0
+var cy=0.0
+for i in from..=to{
+if on[i]==1{
+if pend{
+path.quad_to(cx,cy,px[i],py[i])
+pend=false
+}else{
+path.line_to(px[i],py[i])
+}
+}else{
+if pend{
+path.quad_to(cx,cy,(cx+px[i])*0.5,(cy+py[i])*0.5)
+}
+cx=px[i]
+cy=py[i]
+pend=true
+}
+}
+if pend{
+path.quad_to(cx,cy,sx,sy)
+}
+path.close()
+}
+// Adds the outline of glyph `g`, moved by `m`, to `path`; composites recurse (at most 6 deep, 64 parts in all).
+fn ft_outline(font:gfx.Font,g:Int,m:gfx.Transform,mut path:gfx.Path,depth:Int,mut budget:Int){
+if depth>6 or g<0 or g>=font.nglyphs or budget<=0{
+return
+}
+let d=font.data
+var o0=0
+var o1=0
+if font.wide{
+o0=gfx.ft_u32(d,font.loca+4*g)
+o1=gfx.ft_u32(d,font.loca+4*g+4)
+}else{
+o0=2*gfx.ft_u16(d,font.loca+2*g)
+o1=2*gfx.ft_u16(d,font.loca+2*g+2)
+}
+if o1<=o0 or o1>font.glyf_len{
+return
+}
+let p=font.glyf+o0
+let nc=gfx.ft_i16(d,p)
+if nc>=0{
+var ends:List[Int]=[]
+var last=-1
+for i in 0..nc{
+let e=gfx.ft_u16(d,p+10+2*i)
+if e<last{
+return
+}
+last=e
+ends.push(e)
+}
+let npts=last+1
+if npts<=0{
+return
+}
+let ilen=gfx.ft_u16(d,p+10+2*nc)
+var q=p+12+2*nc+ilen
+var flags:List[Int]=[]
+while flags.len()<npts{
+if q>=d.len(){
+return
+}
+let f=gfx.ft_u8(d,q)
+q+=1
+flags.push(f)
+if f&8!=0{
+let r=gfx.ft_u8(d,q)
+q+=1
+for _k in 0..r{
+if flags.len()<npts{
+flags.push(f)
+}
+}
+}
+}
+var xs:List[Int]=[]
+var v=0
+for f in flags{
+if f&2!=0{
+let dv=gfx.ft_u8(d,q)
+q+=1
+v+=if f&16!=0{dv}else{-dv}
+}else if f&16==0{
+v+=gfx.ft_i16(d,q)
+q+=2
+}
+xs.push(v)
+}
+var ys:List[Int]=[]
+v=0
+for f in flags{
+if f&4!=0{
+let dv=gfx.ft_u8(d,q)
+q+=1
+v+=if f&32!=0{dv}else{-dv}
+}else if f&32==0{
+v+=gfx.ft_i16(d,q)
+q+=2
+}
+ys.push(v)
+}
+var px:List[Float]=[]
+var py:List[Float]=[]
+var on:List[Int]=[]
+for i in 0..npts{
+let(x,y)=m.apply(xs[i].to[Float](),ys[i].to[Float]())
+px.push(x)
+py.push(y)
+on.push(flags[i]&1)
+}
+var lo=0
+for e in ends{
+gfx.ft_contour(mut path,px,py,on,lo,e)
+lo=e+1
+}
+return
+}
+var q=p+10
+loop{
+if budget<=0{
+return
+}
+budget-=1
+let flags=gfx.ft_u16(d,q)
+let gi=gfx.ft_u16(d,q+2)
+q+=4
+var dx=0
+var dy=0
+if flags&1!=0{
+if flags&2!=0{
+dx=gfx.ft_i16(d,q)
+dy=gfx.ft_i16(d,q+2)
+}
+q+=4
+}else{
+if flags&2!=0{
+dx=gfx.ft_i8(d,q)
+dy=gfx.ft_i8(d,q+1)
+}
+q+=2
+}
+var a=1.0
+var b=0.0
+var c=0.0
+var e=1.0
+if flags&8!=0{
+a=gfx.ft_f2(d,q)
+e=a
+q+=2
+}else if flags&64!=0{
+a=gfx.ft_f2(d,q)
+e=gfx.ft_f2(d,q+2)
+q+=4
+}else if flags&128!=0{
+a=gfx.ft_f2(d,q)
+b=gfx.ft_f2(d,q+2)
+c=gfx.ft_f2(d,q+4)
+e=gfx.ft_f2(d,q+6)
+q+=8
+}
+let child=gfx.Transform{a:a,b:b,c:c,d:e,e:dx.to[Float](),f:dy.to[Float]()}
+gfx.ft_outline(font,gi,child.then(m),mut path,depth+1,mut budget)
+if flags&32==0{
+break
+}
+}
+}
+// The glyph for a character, remembered in the cache.
+fn ft_glyph(font:gfx.Font,mut c:gfx.FontCache,code:Int)->Int{
+match c.cmap.get(code){
+some(g)=>g
+none=>{
+var g=gfx.ft_cmap_lookup(font.data,font.cmap,font.cmap_fmt,code)
+if g>=font.nglyphs{
+g=0
+}
+if c.cmap.len()>4096{
+c.cmap=Map.new()
+}
+c.cmap[code]=g
+g
+}
+}
+}
+// The kerning between glyphs `a` and `b` in font units.
+fn ft_kern(font:gfx.Font,mut c:gfx.FontCache,a:Int,b:Int)->Int{
+if font.pairs.is_empty() and font.kern0<0{
+return 0
+}
+let key=a*65536+b
+match c.kerns.get(key){
+some(v)=>v
+none=>{
+var v=0
+var found=false
+for sub in font.pairs{
+match gfx.ft_pair_pos(font.data,sub,a,b){
+some(x)=>{
+v=x
+found=true
+}
+none=>{}
+}
+if found{
+break
+}
+}
+if not found and font.kern0>=0{
+var lo=0
+var hi=font.kern0_n
+let want=key
+while lo<hi{
+let mid=(lo+hi)/2
+if gfx.ft_u32(font.data,font.kern0+6*mid)<want{
+lo=mid+1
+}else{
+hi=mid
+}
+}
+if lo<font.kern0_n and gfx.ft_u32(font.data,font.kern0+6*lo)==want{
+v=gfx.ft_i16(font.data,font.kern0+6*lo+4)
+}
+}
+if c.kerns.len()>8192{
+c.kerns=Map.new()
+}
+c.kerns[key]=v
+v
+}
+}
+}
+// The advance of glyph `g` in font units.
+fn ft_advance(font:gfx.Font,g:Int)->Int{
+if font.nmetrics<=0{
+return 0
+}
+let i=if g<font.nmetrics{g}else{font.nmetrics-1}
+gfx.ft_u16(font.data,font.hmtx+4*i)
+}
+// The glyphs of `s` and the pen before each character and after the last, in font units: a glyph is -1 for a character that draws
+// nothing and has no advance (line breaks), a tab is four spaces wide.
+fn ft_layout(font:gfx.Font,mut c:gfx.FontCache,s:Str)->(List[Int],List[Int]){
+var gl:List[Int]=[]
+var pens:List[Int]=[]
+var pen=0
+var prev=-1
+for ch in s.chars(){
+pens.push(pen)
+let code=ch.code()
+if code==10 or code==13 or code==0x200b or code==0xad{
+gl.push(-1)
+if code==10{
+prev=-1
+}
+continue
+}
+if code==9{
+gl.push(-1)
+pen+=4*gfx.ft_advance(font,gfx.ft_glyph(font,mut c,32))
+prev=-1
+continue
+}
+if code<32{
+gl.push(-1)
+continue
+}
+let g=gfx.ft_glyph(font,mut c,code)
+if prev>=0{
+pen+=gfx.ft_kern(font,mut c,prev,g)
+pens[pens.len()-1]=pen
+}
+gl.push(g)
+pen+=gfx.ft_advance(font,g)
+prev=g
+}
+pens.push(pen)
+(gl,pens)
+}
+// The outline of glyph `g` in font units, remembered.
+fn ft_path(font:gfx.Font,mut c:gfx.FontCache,g:Int)->gfx.Path{
+match c.paths.get(g){
+some(p)=>p
+none=>{
+var p=gfx.Path.new()
+var budget=64
+gfx.ft_outline(font,g,gfx.Transform.identity(),mut p,0,mut budget)
+if c.paths.len()>2048{
+c.paths=Map.new()
+}
+c.paths[g]=p
+p
+}
+}
+}
+// The strips of glyph `g` at `size` pixels, a quarter of a pixel (`phase` 0 to 3) right of its pixel, remembered.
+fn ft_spans(font:gfx.Font,mut c:gfx.FontCache,g:Int,size:Float,phase:Int)->List[Int]{
+let sq=(size*16.0+0.5).to[Int]()
+let key=((sq*4+phase)*65536)+g
+match c.spans.get(key){
+some(s)=>s
+none=>{
+let p=gfx.ft_path(font,mut c,g)
+var s:List[Int]=[]
+if not p.is_empty(){
+let k=size/font.upem.to[Float]()
+let t=gfx.Transform{a:k,b:0.0,c:0.0,d:-k,e:phase.to[Float]()*0.25,f:0.0}
+s=gfx.spans(gfx.flatten(p,t,0.05),gfx.FillRule.NonZero,-4096,-4096,4096,4096)
+}
+if c.spans.len()>6000{
+c.spans=Map.new()
+}
+c.spans[key]=s
+s
+}
+}
+}
+// `s` cut at every `sep` (`Str.split` wants SIMD, which `--target wasm` lacks): always at least one piece.
+fn ft_split(s:Str,sep:Char)->List[Str]{
+var out:List[Str]=[]
+var cur=""
+for ch in s.chars(){
+if ch==sep{
+out.push(cur)
+cur=""
+}else{
+cur+="{ch}"
+}
+}
+out.push(cur)
+out
+}
+// A size the renderer accepts: 1 to 1000 pixels.
+fn ft_size(size:Float)->Float{
+if not(size>=1.0){
+return 1.0
+}
+if size>1000.0{
+return 1000.0
+}
+size
+}
+impl gfx.Font{
+/// Reads the font in `data` (a TrueType file, or the first font of a collection; `glyf` outlines only). `err` says what is wrong
+/// with a file that is not one.
+pub fn parse(data:Bytes)->Res[gfx.Font,Str]{
+let d=data
+if d.len()<12{
+return err("not a font: the data is too short")
+}
+var base=0
+if gfx.ft_u32(d,0)==gfx.FT_TTCF{
+base=gfx.ft_u32(d,12)
+if base+12>d.len(){
+return err("not a font: the collection is cut off")
+}
+}
+let ver=gfx.ft_u32(d,base)
+if ver==gfx.FT_OTTO{
+return err("CFF outlines (an OpenType font with `OTTO`) are not supported, only `glyf`")
+}
+if ver!=65536 and ver!=1953658213{
+return err("not a TrueType font")
+}
+let(head,hl)=gfx.ft_table(d,base,gfx.FT_HEAD)
+let(hhea,hhl)=gfx.ft_table(d,base,gfx.FT_HHEA)
+let(maxp,ml)=gfx.ft_table(d,base,gfx.FT_MAXP)
+let(loca,ll)=gfx.ft_table(d,base,gfx.FT_LOCA)
+let(glyf,gl)=gfx.ft_table(d,base,gfx.FT_GLYF)
+let(hmtx,_xl)=gfx.ft_table(d,base,gfx.FT_HMTX)
+let(cmap,cl)=gfx.ft_table(d,base,gfx.FT_CMAP)
+if head<0 or hl<54{
+return err("the `head` table is missing or short")
+}
+if hhea<0 or hhl<36{
+return err("the `hhea` table is missing or short")
+}
+if maxp<0 or ml<6{
+return err("the `maxp` table is missing or short")
+}
+if loca<0 or glyf<0{
+return err("no `glyf` outlines (`loca` and `glyf` are missing)")
+}
+if hmtx<0{
+return err("the `hmtx` table is missing")
+}
+if cmap<0 or cl<4{
+return err("the `cmap` table is missing")
+}
+let upem=gfx.ft_u16(d,head+18)
+if upem<16 or upem>16384{
+return err("unitsPerEm {upem} is out of range")
+}
+let wide=gfx.ft_i16(d,head+50)!=0
+let nglyphs=gfx.ft_u16(d,maxp+4)
+if nglyphs==0{
+return err("the font has no glyphs")
+}
+if ll<(nglyphs+1)*(if wide{4}else{2}){
+return err("the `loca` table is too short for the glyphs")
+}
+var best=-1
+var best_fmt=0
+var score=0
+let nt=gfx.ft_u16(d,cmap+2)
+for i in 0..nt{
+let r=cmap+4+8*i
+let plat=gfx.ft_u16(d,r)
+let enc=gfx.ft_u16(d,r+2)
+let off=gfx.ft_u32(d,r+4)
+if off>=cl{
+continue
+}
+let fmt=gfx.ft_u16(d,cmap+off)
+var sc=0
+if fmt==12 and(plat==0 or(plat==3 and enc==10)){
+sc=3
+}else if fmt==4 and plat==3 and enc==1{
+sc=2
+}else if(fmt==4 or fmt==12)and plat==0{
+sc=1
+}
+if sc>score{
+score=sc
+best=cmap+off
+best_fmt=fmt
+}
+}
+if best<0{
+return err("no usable `cmap` (a Unicode subtable of format 4 or 12)")
+}
+var cap=0
+var xh=0
+let(os2,ol)=gfx.ft_table(d,base,gfx.FT_OS2)
+if os2>=0 and ol>=90 and gfx.ft_u16(d,os2)>=2{
+xh=gfx.ft_i16(d,os2+86)
+cap=gfx.ft_i16(d,os2+88)
+}
+var kern0=-1
+var kern0_n=0
+let(kern,kl)=gfx.ft_table(d,base,gfx.FT_KERN)
+if kern>=0 and kl>=18 and gfx.ft_u16(d,kern)==0 and gfx.ft_u16(d,kern+2)>=1{
+if gfx.ft_u16(d,kern+8)<256{
+kern0=kern+18
+kern0_n=gfx.ft_u16(d,kern+10)
+}
+}
+var pairs:List[Int]=[]
+let(gpos,gpl)=gfx.ft_table(d,base,gfx.FT_GPOS)
+if gpos>=0 and gpl>=10{
+pairs=gfx.ft_gpos_pairs(d,gpos)
+}
+ok(gfx.Font{data:d,upem:upem,asc:gfx.ft_i16(d,hhea+4),desc:-gfx.ft_i16(d,hhea+6),gap:gfx.ft_i16(d,hhea+8),cap:cap,xh:xh,nglyphs:nglyphs,nmetrics:gfx.ft_u16(d,hhea+34),loca:loca,wide:wide,glyf:glyf,glyf_len:gl,hmtx:hmtx,cmap:best,cmap_fmt:best_fmt,kern0:kern0,kern0_n:kern0_n,pairs:pairs,cache:Shared.new(gfx.ft_cache())})
+}
+/// The number of glyphs in the font.
+pub fn glyph_count(self)->Int{
+self.nglyphs
+}
+/// The font's units to the em.
+pub fn units_per_em(self)->Int{
+self.upem
+}
+/// Whether the font has a glyph of its own for `ch`.
+pub fn has(self,ch:Char)->Bool{
+self.cache.modify(|c|{
+var w=c
+let g=gfx.ft_glyph(self,mut w,ch.code())
+(w,g!=0)
+})
+}
+/// The advance of `ch` in font units (the width of `.notdef` for a character the font lacks).
+pub fn advance_units(self,ch:Char)->Int{
+self.cache.modify(|c|{
+var w=c
+let g=gfx.ft_glyph(self,mut w,ch.code())
+(w,gfx.ft_advance(self,g))
+})
+}
+/// The adjustment in font units to the advance of `a` when `b` follows it (negative: closer), from the font's kerning.
+pub fn kerning(self,a:Char,b:Char)->Int{
+self.cache.modify(|c|{
+var w=c
+let ga=gfx.ft_glyph(self,mut w,a.code())
+let gb=gfx.ft_glyph(self,mut w,b.code())
+let k=gfx.ft_kern(self,mut w,ga,gb)
+(w,k)
+})
+}
+/// The distance from the baseline up to the top of the line, at `size` pixels per em.
+pub fn ascent(self,size:Float)->Float{
+self.asc.to[Float]()*size/self.upem.to[Float]()
+}
+/// The distance from the baseline down to the bottom of the line (positive).
+pub fn descent(self,size:Float)->Float{
+self.desc.to[Float]()*size/self.upem.to[Float]()
+}
+/// The distance between the baselines of two lines.
+pub fn line_height(self,size:Float)->Float{
+(self.asc+self.desc+self.gap).to[Float]()*size/self.upem.to[Float]()
+}
+/// The height of capital letters (the font's own figure, or 0.7 em without one).
+pub fn cap_height(self,size:Float)->Float{
+(if self.cap>0{self.cap}else{self.upem*7/10}).to[Float]()*size/self.upem.to[Float]()
+}
+/// The height of small letters without ascenders (0.5 em without the font's figure).
+pub fn x_height(self,size:Float)->Float{
+(if self.xh>0{self.xh}else{self.upem/2}).to[Float]()*size/self.upem.to[Float]()
+}
+// The pen before each character of `s` and after the last, in pixels at `size`.
+fn pens(self,s:Str,size:Float)->List[Float]{
+let sz=gfx.ft_size(size)
+let units=self.cache.modify(|c|{
+var w=c
+let r=gfx.ft_layout(self,mut w,s)
+(w,r.1)
+})
+let k=sz/self.upem.to[Float]()
+units.map(|u|u.to[Float]()*k)
+}
+/// The width of `s` in one line at `size` pixels per em (kerning included; line breaks have no width).
+pub fn measure(self,s:Str,size:Float)->Float{
+let p=self.pens(s,size)
+p[p.len()-1]
+}
+/// The distance from the start of `s` to the start of its character `index` (the width of the whole of it for `index` at or
+/// past the end): where a caret goes.
+pub fn x_at(self,s:Str,size:Float,index:Int)->Float{
+let p=self.pens(s,size)
+if index<=0{
+return 0.0
+}
+if index>=p.len()-1{
+return p[p.len()-1]
+}
+p[index]
+}
+/// The index of the character boundary of `s` nearest to `x` pixels from its start: where a click lands.
+pub fn index_at(self,s:Str,size:Float,x:Float)->Int{
+let p=self.pens(s,size)
+var best=0
+var dist=-1.0
+for i in 0..p.len(){
+let dd=gfx.abs_f(p[i]-x)
+if dist<0.0 or dd<dist{
+dist=dd
+best=i
+}
+}
+best
+}
+/// `s` cut into lines no wider than `width` pixels: at line breaks, then at spaces (a word wider than a line is cut where it
+/// overflows). The spaces at a cut are dropped.
+pub fn wrap(self,s:Str,size:Float,width:Float)->List[Str]{
+var lines:List[Str]=[]
+for para in gfx.ft_split(s,'\n'){
+var line=""
+for word in gfx.ft_split(para,' '){
+var cand=if line.is_empty(){word}else{line+" "+word}
+if self.measure(cand,size)<=width or line.is_empty() and word.is_empty(){
+line=cand
+continue
+}
+if not line.is_empty(){
+lines.push(line)
+line=word
+if self.measure(line,size)<=width{
+continue
+}
+}else{
+line=word
+}
+// A word that does not fit alone: as many characters as fit on each line.
+var cur=""
+for ch in line.chars(){
+let next=cur+"{ch}"
+if self.measure(next,size)>width and not cur.is_empty(){
+lines.push(cur)
+cur="{ch}"
+}else{
+cur=next
+}
+}
+line=cur
+}
+lines.push(line)
+}
+lines
+}
+// What `Canvas.text` draws: the origin of each glyph in device pixels and its strips.
+fn place(self,s:Str,size:Float,x:Float)->(List[gfx.Placed],Float){
+let sz=gfx.ft_size(size)
+let k=sz/self.upem.to[Float]()
+self.cache.modify(|c|{
+var w=c
+let r=gfx.ft_layout(self,mut w,s)
+var out:List[gfx.Placed]=[]
+for i in 0..r.0.len(){
+let g=r.0[i]
+if g<0{
+continue
+}
+let xf=x+r.1[i].to[Float]()*k
+let q=(xf*4.0).floor().to[Int]()
+let ix=gfx.fdiv(q,4)
+let sp=gfx.ft_spans(self,mut w,g,sz,q-4*ix)
+if not sp.is_empty(){
+out.push(gfx.Placed{x:ix,spans:sp})
+}
+}
+(w,(out,r.1[r.1.len()-1].to[Float]()*k))
+})
+}
+// The outline of each glyph of `s` at `size`, moved to `x`, `y` (the baseline), for a canvas that is stretched or turned.
+fn outlines(self,s:Str,size:Float,x:Float,y:Float)->List[gfx.Path]{
+let sz=gfx.ft_size(size)
+let k=sz/self.upem.to[Float]()
+self.cache.modify(|c|{
+var w=c
+let r=gfx.ft_layout(self,mut w,s)
+var out:List[gfx.Path]=[]
+for i in 0..r.0.len(){
+let g=r.0[i]
+if g<0{
+continue
+}
+let p=gfx.ft_path(self,mut w,g)
+if not p.is_empty(){
+out.push(p.transformed(gfx.Transform{a:k,b:0.0,c:0.0,d:-k,e:x+r.1[i].to[Float]()*k,f:y}))
+}
+}
+(w,out)
+})
+}
+}
+impl gfx.Canvas{
+/// Draws `s` in one line in `font` at `size` pixels per em with its baseline at `y` and its left edge at `x` (the units of the
+/// canvas), in `color`; gives the width of the line. Line breaks are not drawn, `font.wrap` cuts a paragraph. On a canvas that is
+/// only moved (the usual one) the glyphs come from a cache of strips: the baseline is rounded to a pixel and a glyph sits at
+/// a quarter of a pixel horizontally; on a stretched or turned canvas each glyph is filled as a path.
+pub fn text(mut self,font:gfx.Font,size:Float,x:Float,y:Float,s:Str,color:gfx.Color)->Float{
+let t=self.transform
+if t.a==1.0 and t.d==1.0 and t.b==0.0 and t.c==0.0{
+let(ox,oy)=t.apply(x,y)
+if not(ox>-1000000.0 and ox<1000000.0 and oy>-1000000.0 and oy<1000000.0){
+return 0.0
+}
+let r=font.place(s,size,ox)
+let iy=(oy+0.5).floor().to[Int]()
+let src=gfx.Source.solid(color)
+for p in r.0{
+var i=0
+while i<p.spans.len(){
+let yy=iy+p.spans[i]
+if yy>=self.clip_y0 and yy<self.clip_y1{
+var xx=p.x+p.spans[i+1]
+var len=p.spans[i+2]
+if xx<self.clip_x0{
+len-=self.clip_x0-xx
+xx=self.clip_x0
+}
+if xx+len>self.clip_x1{
+len=self.clip_x1-xx
+}
+if len>0{
+self.paint_span(yy,xx,len,p.spans[i+3],src)
+}
+}
+i+=4
+}
+}
+return r.1
+}
+for p in font.outlines(s,size,x,y){
+self.fill(p,color)
+}
+font.measure(s,size)
+}
+/// Like `text`, with `y` the top of the line (the baseline is `font.ascent(size)` below it).
+pub fn text_top(mut self,font:gfx.Font,size:Float,x:Float,y:Float,s:Str,color:gfx.Color)->Float{
+self.text(font,size,x,y+font.ascent(size),s,color)
+}
+/// Draws `s` cut into lines no wider than `width` (`font.wrap`) from `x`, `y` (the top of the first line) downwards, each line a
+/// `line_height` below the last; gives the height of the block.
+pub fn paragraph(mut self,font:gfx.Font,size:Float,x:Float,y:Float,width:Float,s:Str,color:gfx.Color)->Float{
+let lh=font.line_height(size)
+var top=y
+for line in font.wrap(s,size,width){
+let _w=self.text_top(font,size,x,top,line,color)
+top+=lh
+}
+top-y
+}
+}

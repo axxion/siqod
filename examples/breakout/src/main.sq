@@ -1,0 +1,290 @@
+// Breakout in a browser page: `siq build . --target wasm --web -o dist/breakout.wasm` writes breakout.wasm, breakout.js and
+// breakout.html. The rules are in `game.sq` (plain Siqod, tested headless with `siq test src/game.sq`); this file is the page:
+// keys on the window, the pointer and touches on the canvas (pixels of the field, whatever size the page shows it), a frame
+// loop with the seconds since the last frame, and every picture drawn with `std.gfx` and `Canvas.text`.
+// Move: mouse, finger, or arrows / A and D. Launch: Space, Enter, a click or a tap. P pauses, F is fullscreen.
+use std.web
+use std.gfx
+use pkg.game
+
+const PX_W = 640
+const PX_H = 480
+const BEST_KEY = "siqod-breakout-best"
+
+struct Input {
+    left: Bool
+    right: Bool
+    target: Float
+    launch: Bool
+    pause: Bool
+    blur: Bool
+}
+
+// A spark of a broken brick.
+struct Spark {
+    x: Float
+    y: Float
+    vx: Float
+    vy: Float
+    life: Float
+    row: Int
+}
+
+struct App {
+    game: game.Game
+    cv: gfx.Canvas
+    el: web.Element
+    font: gfx.Font
+    sparks: List[Spark]
+    shown: Str
+}
+
+fn row_color(row: Int) -> gfx.Color {
+    match row % 8 {
+        0 => gfx.Color.rgb(239, 83, 80)
+        1 => gfx.Color.rgb(255, 138, 76)
+        2 => gfx.Color.rgb(255, 202, 79)
+        3 => gfx.Color.rgb(130, 214, 98)
+        4 => gfx.Color.rgb(64, 208, 190)
+        5 => gfx.Color.rgb(84, 160, 255)
+        6 => gfx.Color.rgb(140, 124, 250)
+        _ => gfx.Color.rgb(226, 114, 202)
+    }
+}
+
+fn round_box(mut cv: gfx.Canvas, x: Float, y: Float, w: Float, h: Float, r: Float, c: gfx.Color) {
+    var p = gfx.Path.new()
+    p.round_rect(x, y, w, h, r)
+    cv.fill(p, c)
+}
+
+fn centered(mut cv: gfx.Canvas, font: gfx.Font, s: Str, y: Float, size: Float, c: gfx.Color) {
+    let w = font.measure(s, size)
+    let _w = cv.text_top(font, size, (game.W - w) / 2.0, y, s, c)
+}
+
+fn draw(mut cv: gfx.Canvas, font: gfx.Font, g: game.Game, sparks: List[Spark]) {
+    let ink = gfx.Color.rgb(232, 235, 245)
+    let dim = gfx.Color.rgb(132, 140, 168)
+    cv.clear(gfx.Color.rgb(14, 16, 27))
+    for b in g.bricks {
+        let c = row_color(b.row)
+        round_box(mut cv, b.x, b.y, b.w, b.h, 4.0, c)
+        // A lighter top edge, and a dark frame on a brick that takes more than one hit.
+        round_box(mut cv, b.x + 2.0, b.y + 2.0, b.w - 4.0, 4.0, 2.0, gfx.Color.rgba(255, 255, 255, 70))
+        if b.hits > 1 {
+            var p = gfx.Path.new()
+            p.round_rect(b.x + 1.5, b.y + 1.5, b.w - 3.0, b.h - 3.0, 3.0)
+            cv.stroke(p, gfx.Color.rgba(10, 12, 20, 200), gfx.Stroke.new(2.0 + (b.hits - 2).to[Float]() * 1.5))
+        }
+    }
+    for s in sparks {
+        let a = (s.life * 255.0 * 2.0).to[Int]()
+        let c = row_color(s.row)
+        cv.fill_rect(s.x - 1.5, s.y - 1.5, 3.0, 3.0, gfx.Color.rgba(c.r, c.g, c.b, if a > 255 { 255 } else { a }))
+    }
+    // The paddle, and the ball with a halo.
+    round_box(mut cv, g.paddle_x - g.paddle_w / 2.0, game.PADDLE_Y, g.paddle_w, game.PADDLE_H, 6.0, ink)
+    round_box(mut cv, g.paddle_x - g.paddle_w / 2.0 + 4.0, game.PADDLE_Y + 2.0, g.paddle_w - 8.0, 3.0, 1.5, gfx.Color.rgba(120, 130, 170, 120))
+    var halo = gfx.Path.new()
+    halo.circle(g.bx, g.by, game.BALL_R * 2.2)
+    cv.fill(halo, gfx.Color.rgba(255, 255, 255, 28))
+    var ball = gfx.Path.new()
+    ball.circle(g.bx, g.by, game.BALL_R)
+    cv.fill(ball, gfx.Color.rgb(255, 255, 255))
+    // The bar: score, level, lives.
+    let _s = cv.text_top(font, 20.0, 12.0, 14.0, "Score {g.score}", ink)
+    let level = "Level {g.level}"
+    let _l = cv.text_top(font, 20.0, (game.W - font.measure(level, 20.0)) / 2.0, 14.0, level, dim)
+    for i in 0..g.lives {
+        var p = gfx.Path.new()
+        p.circle(game.W - 22.0 - (i * 22).to[Float](), 25.0, 6.0)
+        cv.fill(p, ink)
+    }
+    if g.phase_is("serve") and g.age > 0.4 {
+        centered(mut cv, font, "Click, tap or press Space to launch", 330.0, 20.0, dim)
+    }
+    if not g.phase_is("play") and not g.phase_is("serve") {
+        cv.fill_rect(0.0, 0.0, game.W, game.H, gfx.Color.rgba(10, 12, 20, 190))
+    }
+    match g.phase_name() {
+        "Title" => {
+            centered(mut cv, font, "BREAKOUT", 200.0, 76.0, gfx.Color.rgb(255, 202, 79))
+            centered(mut cv, font, "Click, tap or press Space to start", 306.0, 26.0, ink)
+            centered(mut cv, font, "Move with the mouse, a finger, or the arrow keys", 356.0, 20.0, dim)
+            centered(mut cv, font, "P pauses, F is fullscreen", 384.0, 20.0, dim)
+        }
+        "Paused" => {
+            centered(mut cv, font, "Paused", 170.0, 64.0, ink)
+            centered(mut cv, font, "Press P or click to go on", 260.0, 24.0, dim)
+        }
+        "Over" => {
+            centered(mut cv, font, "Game over", 120.0, 64.0, gfx.Color.rgb(239, 83, 80))
+            centered(mut cv, font, "Score {g.score}   Best {g.best}", 216.0, 32.0, ink)
+            centered(mut cv, font, "Click, tap or press Space to play again", 290.0, 22.0, dim)
+        }
+        _ => {}
+    }
+    if g.phase_is("serve") and g.level > 1 and g.age < 1.6 {
+        centered(mut cv, font, "Level {g.level}", 240.0, 56.0, gfx.Color.rgba(255, 255, 255, 220))
+    }
+}
+
+// The sparks of the bricks broken in this frame, and the sparks that already fly.
+fn spark_step(sparks: List[Spark], broken: List[(Float, Float, Int)], dt: Float) -> List[Spark] {
+    var out: List[Spark] = []
+    for s in sparks {
+        if s.life > dt {
+            out.push(Spark { x: s.x + s.vx * dt, y: s.y + s.vy * dt, vx: s.vx, vy: s.vy + 600.0 * dt, life: s.life - dt, row: s.row })
+        }
+    }
+    let dirs = [(1.0, 0.0), (0.7, 0.7), (0.0, 1.0), (-0.7, 0.7), (-1.0, 0.0), (-0.7, -0.7), (0.0, -1.0), (0.7, -0.7)]
+    for (x, y, row) in broken {
+        for (i, d) in dirs.enumerate() {
+            let sp = 90.0 + (i % 3).to[Float]() * 50.0
+            out.push(Spark { x: x, y: y, vx: d.0 * sp, vy: d.1 * sp - 60.0, life: 0.45, row: row })
+        }
+    }
+    out
+}
+
+// One frame: what the keys and pointer left, the game, the sparks, the picture on the canvas.
+fn frame(app: Shared[App], input: Shared[Input], dt: Float) !web {
+    let c = input.modify(|v| {
+        var w = v
+        let ctl = game.controls(w.left, w.right, w.target, w.launch, w.pause, w.blur)
+        w.target = -1.0
+        w.launch = false
+        w.pause = false
+        w.blur = false
+        (w, ctl)
+    })
+    app.update(|v| {
+        var a = v
+        let before = a.game.best
+        a.game.tick(c, dt)
+        a.sparks = spark_step(a.sparks, a.game.broken, dt)
+        if a.game.best != before {
+            web.storage_set(BEST_KEY, "{a.game.best}")
+        }
+        draw(mut a.cv, a.font, a.game, a.sparks)
+        a.el.put_pixels(a.cv.pixels(), PX_W, PX_H, 0, 0)
+        // The state, for tests and for tools that read the page: the canvas has no text of its own.
+        let g = a.game
+        let state = "{g.phase_name()} score {g.score} lives {g.lives} level {g.level} bricks {g.bricks.len()} paddle {g.paddle_x.to[Int]()} ball {g.bx.to[Int]()},{g.by.to[Int]()}"
+        if state != a.shown {
+            a.el.set_attr("data-state", state)
+            a.el.set_attr("aria-label", "Breakout. Score {g.score}, lives {g.lives}, level {g.level}")
+            a.shown = state
+        }
+        a
+    })
+}
+
+pub fn main() !web {
+    let body = web.body()
+    body.set_style("margin", "0")
+    body.set_style("max-width", "none")
+    body.set_style("padding", "0")
+    body.set_style("background", "#0e101b")
+    body.set_style("overflow", "hidden")
+    web.query("#siq-status").unwrap().set_style("display", "none")
+    web.set_title("Siqod Breakout")
+    let page = web.query("#app").unwrap()
+    page.set_style("display", "flex")
+    page.set_style("justify-content", "center")
+    page.set_style("align-items", "center")
+    page.set_style("height", "100vh")
+    let canvas = web.canvas(PX_W, PX_H)
+    canvas.set_attr("id", "game")
+    canvas.set_attr("role", "img")
+    canvas.set_style("width", "min(100vw, 133.33vh)")
+    canvas.set_style("touch-action", "none")
+    canvas.set_style("cursor", "none")
+    page.append(canvas)
+    let best = web.storage_get(BEST_KEY).unwrap_or("0").int_or(0)
+    let input: Shared[Input] = Shared.new(Input { left: false, right: false, target: -1.0, launch: false, pause: false, blur: false })
+    web.window_on("keydown", || {
+        let key = web.event_key().lower()
+        if key == "arrowleft" or key == "a" {
+            web.prevent_default()
+            input.update(|v| {
+                var w = v
+                w.left = true
+                w
+            })
+        } else if key == "arrowright" or key == "d" {
+            web.prevent_default()
+            input.update(|v| {
+                var w = v
+                w.right = true
+                w
+            })
+        } else if key == " " or key == "enter" {
+            web.prevent_default()
+            input.update(|v| {
+                var w = v
+                w.launch = true
+                w
+            })
+        } else if key == "p" or key == "escape" {
+            input.update(|v| {
+                var w = v
+                w.pause = true
+                w
+            })
+        } else if key == "f" and not web.event_repeat() {
+            if web.is_fullscreen() {
+                web.exit_fullscreen()
+            } else {
+                canvas.request_fullscreen()
+            }
+        }
+    })
+    web.window_on("keyup", || {
+        let key = web.event_key().lower()
+        if key == "arrowleft" or key == "a" {
+            input.update(|v| {
+                var w = v
+                w.left = false
+                w
+            })
+        } else if key == "arrowright" or key == "d" {
+            input.update(|v| {
+                var w = v
+                w.right = false
+                w
+            })
+        }
+    })
+    web.window_on("blur", || {
+        input.update(|v| {
+            var w = v
+            w.left = false
+            w.right = false
+            w.blur = true
+            w
+        })
+    })
+    // Mouse, pen and finger are pointers: a move steers (x is in the pixels of the field), a press launches.
+    canvas.on("pointermove", || {
+        let x = web.event_x()
+        input.update(|v| {
+            var w = v
+            w.target = x
+            w
+        })
+    })
+    canvas.on("pointerdown", || {
+        let x = web.event_x()
+        canvas.capture_pointer(web.event_pointer_id())
+        input.update(|v| {
+            var w = v
+            w.target = x
+            w.launch = true
+            w
+        })
+    })
+    let state: Shared[App] = Shared.new(App { game: game.Game.new(best, 20241118 + web.now()), cv: gfx.Canvas.new(PX_W, PX_H), el: canvas, font: gfx.Font.default(), sparks: [], shown: "" })
+    let _loop = web.frame_loop(|dt| frame(state, input, min(dt, 0.05)))
+}

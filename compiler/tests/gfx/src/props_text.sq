@@ -1,0 +1,151 @@
+// Text (5.6e1): the reader of the bundled font against the tables as fontTools reads them (`compiler/fonts/reference.py`), lines,
+// carets, wrapping, clipping, and damaged fonts that must never trap. `siq test` in this directory.
+use std.gfx
+use std.math
+
+fn font_file() -> Bytes {
+    comptime embed("../../../fonts/NotoSans-Regular-subset.ttf")
+}
+
+fn table(bytes: Bytes) -> List[List[Int]] {
+    var rows: List[List[Int]] = []
+    for line in bytes.text().unwrap().split("\n") {
+        if not line.is_empty() {
+            rows.push(line.split(" ").map(|w| w.int()))
+        }
+    }
+    rows
+}
+
+test "every character of the bundled font has the advance its tables give" {
+    let font = gfx.Font.default()
+    let rows = table(comptime embed("../font_metrics.txt"))
+    assert rows.len() == 515
+    assert font.glyph_count() == 528
+    assert font.units_per_em() == 1000
+    for r in rows {
+        let ch = Char.from_code(r[0])
+        assert font.has(ch)
+        assert font.advance_units(ch) == r[1]
+    }
+    assert not font.has(Char.from_code(0x4e2d))
+}
+
+test "the kerning of the bundled font is what its GPOS tables give" {
+    let font = gfx.Font.default()
+    let rows = table(comptime embed("../font_kerns.txt"))
+    assert rows.len() == 2025
+    var kerned = 0
+    for r in rows {
+        let k = font.kerning(Char.from_code(r[0]), Char.from_code(r[1]))
+        assert k == r[2]
+        if k != 0 {
+            kerned += 1
+        }
+    }
+    assert kerned == 262
+}
+
+test "a line is as wide as its advances and kerning say, and carets and clicks agree" {
+    let font = gfx.Font.default()
+    let s = "AVATAR To Wa, Äb"
+    var units = 0
+    var prev = ' '
+    var first = true
+    for ch in s.chars() {
+        if not first {
+            units += font.kerning(prev, ch)
+        }
+        units += font.advance_units(ch)
+        prev = ch
+        first = false
+    }
+    let w = font.measure(s, 20.0)
+    assert math.abs_float(w - units.to[Float]() * 20.0 / 1000.0) < 0.000001
+    assert font.measure("", 20.0) == 0.0
+    assert font.measure("AV", 20.0) < font.measure("A", 20.0) + font.measure("V", 20.0)
+    for i in 0..s.chars().len() + 1 {
+        let x = font.x_at(s, 20.0, i)
+        assert font.index_at(s, 20.0, x) == i
+        assert font.index_at(s, 20.0, x + 0.01) == i
+    }
+    assert font.x_at(s, 20.0, 1000) == w
+    assert font.index_at(s, 20.0, 10000.0) == s.chars().len()
+    assert font.index_at(s, 20.0, -5.0) == 0
+}
+
+test "wrapped lines fit, and break at spaces and line breaks" {
+    let font = gfx.Font.default()
+    let lines = font.wrap("one two three four\nfive  six seven", 16.0, 90.0)
+    for l in lines {
+        assert font.measure(l, 16.0) <= 90.0
+    }
+    assert lines.join(" ").contains("one two")
+    assert font.wrap("", 16.0, 90.0) == [""]
+    assert font.wrap("a\nb", 16.0, 90.0) == ["a", "b"]
+    let cut = font.wrap("Supercalifragilisticexpialidocious", 16.0, 60.0)
+    assert cut.len() > 2
+    assert cut.join("") == "Supercalifragilisticexpialidocious"
+    for l in cut {
+        assert font.measure(l, 16.0) <= 60.0
+    }
+}
+
+test "text draws only inside the clip, and odd sizes and places do not trap" {
+    let font = gfx.Font.default()
+    var cv = gfx.Canvas.new(40, 30)
+    cv.clip_pixels(10, 5, 20, 20)
+    let black = gfx.Color.rgb(0, 0, 0)
+    let _a = cv.text(font, 24.0, -30.0, 20.0, "Clipped text running far outside", black)
+    for y in 0..30 {
+        for x in 0..40 {
+            if x < 10 or x >= 30 or y < 5 or y >= 25 {
+                assert cv.image().pixel(x, y) == 0
+            }
+        }
+    }
+    let _b = cv.text(font, 0.0, 5.0, 5.0, "tiny", black)
+    let _c = cv.text(font, -5.0, 5.0, 5.0, "negative", black)
+    let _d = cv.text(font, 100000.0, 5.0, 5.0, "H", black)
+    let _e = cv.text(font, 12.0, 1.0e30, -1.0e30, "far", black)
+    let _f = cv.text(font, 12.0, 5.0, 5.0, "tab\there\nbreak \u{0}\u{7f} \u{10ffff} \u{4e2d}", black)
+    assert font.measure("a\nb", 12.0) == font.measure("ab", 12.0)
+}
+
+test "a damaged font is an error or draws without trapping" {
+    let good = font_file()
+    assert gfx.Font.parse(good).is_ok()
+    for cut in [0, 5, 11, 12, 20, 100, 300, 1000, 5000, 20000, 40000, 52000] {
+        let r = gfx.Font.parse(good[0..cut])
+        if cut < 300 {
+            assert r.is_err()
+        }
+    }
+    assert gfx.Font.parse(Bytes.of([0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])).is_err()
+    assert gfx.Font.parse("OTTO\u{0}\u{0}\u{0}\u{0}\u{0}\u{0}\u{0}\u{0}".to_bytes()).is_err()
+    assert gfx.Font.parse("hello, this is not a font at all".to_bytes()).is_err()
+    var seed = 20241118
+    var parsed = 0
+    for round in 0..160 {
+        var b = good
+        for _h in 0..1 + round % 3 {
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            // Mostly the directory and the small tables at the start, the rest anywhere (outlines, cmap, GPOS).
+            let at = if seed / 7 % 3 == 0 { seed / 11 % 1500 } else { seed / 11 % good.len() }
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            let v = if round % 2 == 0 { 255 } else { seed / 13 % 256 }
+            b = b[0..at].plus(Bytes.of([v])).plus(b[at + 1..b.len()])
+        }
+        match gfx.Font.parse(b) {
+            ok(f) => {
+                parsed += 1
+                var cv = gfx.Canvas.new(96, 32)
+                let _w = cv.text(f, 18.0, 2.0, 22.0, "Hello Wörld ÀÉ AV", gfx.Color.rgb(0, 0, 0))
+                let _p = f.wrap("a b c d", 12.0, 30.0)
+                let _m = f.measure("Hello", 12.0)
+            }
+            err(_) => {}
+        }
+    }
+    assert parsed > 40
+}
