@@ -1,0 +1,325 @@
+// What `std.audio` promises (5.9a): WAV decoding in every format it names and errors (never a trap) for the rest, the voices of a
+// mixer, the synthesizer. `siq test` in this directory.
+use std.audio
+
+fn le(v: Int, n: Int) -> List[Int] {
+    var out: List[Int] = []
+    for i in 0..n {
+        out.push((v >> (8 * i)) & 255)
+    }
+    out
+}
+
+fn tag(s: Str) -> List[Int] {
+    var out: List[Int] = []
+    for i in 0..4 {
+        out.push(s.byte_at(i))
+    }
+    out
+}
+
+// A WAV file of format `fmt` with `channels` at `rate` and `bits`, holding `data`; `extra` goes between `fmt ` and `data`.
+fn wav(fmt: Int, channels: Int, rate: Int, bits: Int, data: List[Int], extra: List[Int]) -> Bytes {
+    var out: List[Int] = tag("RIFF")
+    for b in le(0, 4) {
+        out.push(b)
+    }
+    for b in tag("WAVE") {
+        out.push(b)
+    }
+    for b in tag("fmt ") {
+        out.push(b)
+    }
+    let size = if fmt == 65534 { 40 } else { 16 }
+    for b in le(size, 4) {
+        out.push(b)
+    }
+    for b in le(if fmt == 65534 { 65534 } else { fmt }, 2) {
+        out.push(b)
+    }
+    for b in le(channels, 2) {
+        out.push(b)
+    }
+    for b in le(rate, 4) {
+        out.push(b)
+    }
+    for b in le(rate * channels * bits / 8, 4) {
+        out.push(b)
+    }
+    for b in le(channels * bits / 8, 2) {
+        out.push(b)
+    }
+    for b in le(bits, 2) {
+        out.push(b)
+    }
+    if fmt == 65534 {
+        // cbSize, valid bits, channel mask, the sub-format GUID (its first two bytes are the format).
+        for b in le(22, 2) {
+            out.push(b)
+        }
+        for b in le(bits, 2) {
+            out.push(b)
+        }
+        for b in le(3, 4) {
+            out.push(b)
+        }
+        for b in le(if bits == 32 and data.len() == 8 { 3 } else { 1 }, 2) {
+            out.push(b)
+        }
+        for b in [0, 0, 0, 0, 16, 0, 128, 0, 0, 170, 0, 56, 155, 113] {
+            out.push(b)
+        }
+    }
+    for b in extra {
+        out.push(b)
+    }
+    for b in tag("data") {
+        out.push(b)
+    }
+    for b in le(data.len(), 4) {
+        out.push(b)
+    }
+    for b in data {
+        out.push(b)
+    }
+    Bytes.of(out)
+}
+
+fn samples_of(r: Res[audio.Sound, audio.Err]) -> List[Int] {
+    match r {
+        ok(s) => s.samples().to_list().map(|x| x.to[Int]())
+        err(_) => [99999]
+    }
+}
+
+test "8-bit PCM is unsigned and keeps its extremes" {
+    let s = samples_of(audio.Sound.from_wav(wav(1, 1, 8000, 8, [0, 128, 255, 129], [])))
+    assert s == [-32768, 0, 32512, 256]
+}
+
+test "16-bit PCM is read as it is, stereo stays interleaved" {
+    let r = audio.Sound.from_wav(wav(1, 2, 44100, 16, [0, 0x80, 0xff, 0x7f, 1, 0, 0xff, 0xff], []))
+    match r {
+        ok(s) => {
+            assert s.channels == 2 and s.rate == 44100 and s.frames() == 2
+            assert s.samples().to_list().map(|x| x.to[Int]()) == [-32768, 32767, 1, -1]
+        }
+        err(e) => { assert false, "{e}" }
+    }
+}
+
+test "24 and 32-bit PCM keep the top 16 bits, rounded" {
+    assert samples_of(audio.Sound.from_wav(wav(1, 1, 8000, 24, [0xff, 0xff, 0x7f, 0, 0, 0x80, 0x7f, 0, 0], []))) == [32767, -32768, 0]
+    assert samples_of(audio.Sound.from_wav(wav(1, 1, 8000, 32, [0, 0, 0, 0x40, 0, 0, 0, 0xc0], []))) == [16384, -16384]
+}
+
+test "float samples of 32 and 64 bits" {
+    // 0.5, -1.0, 1.0 and 2.0 (cut to full scale) as binary32
+    let f32 = [0, 0, 0, 0x3f, 0, 0, 0x80, 0xbf, 0, 0, 0x80, 0x3f, 0, 0, 0, 0x40]
+    assert samples_of(audio.Sound.from_wav(wav(3, 1, 8000, 32, f32, []))) == [16384, -32767, 32767, 32767]
+    // 0.5 and -0.25 as binary64
+    let f64 = [0, 0, 0, 0, 0, 0, 0xe0, 0x3f, 0, 0, 0, 0, 0, 0, 0xd0, 0xbf]
+    assert samples_of(audio.Sound.from_wav(wav(3, 1, 8000, 64, f64, []))) == [16384, -8192]
+}
+
+test "the extensible format names its real format in the sub-format" {
+    let pcm = wav(65534, 1, 8000, 16, [1, 0, 2, 0], [])
+    assert samples_of(audio.Sound.from_wav(pcm)) == [1, 2]
+    let flt = wav(65534, 1, 8000, 32, [0, 0, 0, 0x3f, 0, 0, 0x80, 0x3f], [])
+    assert samples_of(audio.Sound.from_wav(flt)) == [32767 / 2 + 1, 32767]
+}
+
+test "chunks it does not know are skipped, odd ones are padded" {
+    // `LIST` with 3 bytes and 1 pad byte before the data
+    let extra = tag("LIST") + le(3, 4) + [7, 7, 7, 0]
+    assert samples_of(audio.Sound.from_wav(wav(1, 1, 8000, 16, [5, 0, 6, 0], extra))) == [5, 6]
+}
+
+test "a data chunk longer than the file is read as far as it goes, and a half frame is dropped" {
+    let w = wav(1, 2, 8000, 16, [1, 0, 2, 0, 3, 0, 4, 0], [])
+    let cut = w.slice(0, w.len() - 3)
+    assert samples_of(audio.Sound.from_wav(cut)) == [1, 2]
+}
+
+test "files that are not readable are errors, not traps" {
+    assert audio.Sound.from_wav(Bytes.of([])) == err(audio.Err.Truncated)
+    assert audio.Sound.from_wav(Bytes.of([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13])) == err(audio.Err.Bad("not a WAV file: the RIFF header is missing"))
+    match audio.Sound.from_wav(wav(1, 3, 8000, 16, [0, 0], [])) {
+        err(audio.Err.Unsupported(_)) => {}
+        _ => { assert false, "three channels" }
+    }
+    match audio.Sound.from_wav(wav(2, 1, 8000, 4, [0, 0], [])) {
+        err(audio.Err.Unsupported(_)) => {}
+        _ => { assert false, "ADPCM" }
+    }
+    match audio.Sound.from_wav(wav(1, 1, 0, 16, [0, 0], [])) {
+        err(audio.Err.Bad(_)) => {}
+        _ => { assert false, "rate 0" }
+    }
+    // no data chunk: the header alone
+    let w = wav(1, 1, 8000, 16, [0, 0], [])
+    match audio.Sound.from_wav(w.slice(0, 36)) {
+        err(_) => {}
+        ok(_) => { assert false, "no data" }
+    }
+}
+
+test "every prefix and every changed byte of a file is read or refused without a trap" {
+    let w = wav(1, 2, 8000, 16, [1, 0, 2, 0, 3, 0, 4, 0], [])
+    var seen = 0
+    for n in 0..w.len() {
+        match audio.Sound.from_wav(w.slice(0, n)) {
+            ok(_) => seen += 1
+            err(_) => seen += 1
+        }
+    }
+    assert seen == w.len()
+    for i in 0..w.len() {
+        var l = w.to_list()
+        l[i] = 255 - l[i]
+        match audio.Sound.from_wav(Bytes.of(l)) {
+            ok(_) => seen += 1
+            err(_) => seen += 1
+        }
+    }
+    assert seen == 2 * w.len()
+}
+
+test "a sound written as WAV reads back the same" {
+    let s = audio.blip(300.0, 900.0, 0.05)
+    match audio.Sound.from_wav(s.to_wav()) {
+        ok(b) => { assert b.samples() == s.samples() and b.rate == s.rate and b.channels == 1 }
+        err(e) => { assert false, "{e}" }
+    }
+}
+
+fn peak(b: Buf[I16], from: Int, to: Int) -> Int {
+    var p = 0
+    for i in from..to {
+        let v = b[i].to[Int]()
+        let a = if v < 0 { -v } else { v }
+        if a > p {
+            p = a
+        }
+    }
+    p
+}
+
+test "a voice plays to its end and is removed" {
+    let m = audio.Mixer.new(8000)
+    let v = m.play(audio.tone(440.0, 0.1))
+    assert m.playing() == 1 and v.is_playing()
+    let b = m.render(400)
+    assert peak(b, 0, 800) > 1000
+    assert m.playing() == 1
+    let c = m.render(420)
+    assert m.playing() == 0 and not v.is_playing()
+    // the part after the end is silence, and a block of nothing is empty
+    assert peak(c, 800, 840) == 0
+    assert m.render(0).len() == 0
+    assert m.render(-5).len() == 0
+}
+
+test "pan puts the sound on one side and stop ends it" {
+    let m = audio.Mixer.new(8000)
+    let left = m.play_with(audio.tone(440.0, 0.1), 1.0, -1.0, false)
+    var b = m.render(200)
+    var l = 0
+    var r = 0
+    for i in 0..200 {
+        l += (b[2 * i].to[Int]() * b[2 * i].to[Int]()) / 1000
+        r += (b[2 * i + 1].to[Int]() * b[2 * i + 1].to[Int]()) / 1000
+    }
+    assert l > 1000 and r == 0
+    left.stop()
+    assert m.playing() == 0
+    left.stop()
+    b = m.render(100)
+    assert peak(b, 0, 200) == 0
+    let v = m.play_with(audio.tone(440.0, 0.1), 1.0, 0.0, false)
+    v.set_pan(1.0)
+    b = m.render(200)
+    var l2 = 0
+    for i in 0..200 {
+        l2 += b[2 * i].to[Int]() * b[2 * i].to[Int]()
+    }
+    assert l2 == 0
+}
+
+test "volume, master volume and clipping" {
+    let loud = audio.Mixer.new(8000)
+    let _a = loud.play_with(audio.tone(200.0, 0.1), 1.0, 0.0, false)
+    let full = peak(loud.render(300), 0, 600)
+    let half = audio.Mixer.new(8000)
+    let _b = half.play_with(audio.tone(200.0, 0.1), 0.5, 0.0, false)
+    let h = peak(half.render(300), 0, 600)
+    assert h * 2 >= full - 6 and h * 2 <= full + 6
+    let master = audio.Mixer.new(8000)
+    master.set_volume(0.5)
+    let _c = master.play(audio.tone(200.0, 0.1))
+    let mm = peak(master.render(300), 0, 600)
+    assert mm == h
+    // eight loud voices of the same wave do not wrap around: the mix is cut at full scale
+    let many = audio.Mixer.new(8000)
+    for _i in 0..8 {
+        let _v = many.play_with(audio.Synth.new(audio.Wave.Square, 100.0, 0.1).with_volume(1.0).sound(), 1.0, 0.0, false)
+    }
+    assert peak(many.render(400), 0, 800) == 32767
+}
+
+test "a sound plays at its own rate and loops" {
+    let low = audio.Synth.new(audio.Wave.Saw, 100.0, 0.1).render(4000)
+    assert low.frames() == 400
+    let m = audio.Mixer.new(8000)
+    let v = m.play(low)
+    let _b = m.render(790)
+    assert v.is_playing()
+    let _c = m.render(20)
+    assert not v.is_playing()
+    let looper = audio.Mixer.new(8000)
+    let lv = looper.play_loop(low)
+    let _d = looper.render(5000)
+    assert lv.is_playing()
+    lv.stop()
+    assert looper.playing() == 0
+}
+
+test "at most 32 voices play, the oldest give way" {
+    let m = audio.Mixer.new(8000)
+    let short = audio.tone(100.0, 0.01)
+    let first = m.play_loop(short)
+    for _i in 0..40 {
+        let _v = m.play_loop(short)
+    }
+    assert m.playing() == 32 and not first.is_playing()
+}
+
+test "the synthesizer: lengths, envelopes, slides, noise" {
+    assert audio.tone(440.0, 0.0).frames() == 0
+    assert audio.tone(440.0, -1.0).frames() == 0
+    let t = audio.Synth.new(audio.Wave.Square, 440.0, 0.1).adsr(0.02, 0.0, 1.0, 0.02).sound()
+    assert t.frames() == 4410
+    let s = t.samples()
+    // it starts and ends at silence and is at full level (0.5 of full scale) in the middle
+    assert s[0].to[Int]() == 0 and peak(s, 4400, 4410) < 600 and peak(s, 1000, 3000) == 16384
+    let up = audio.Synth.new(audio.Wave.Square, 200.0, 0.2).slide_to(800.0).sound().samples()
+    var low = 0
+    var high = 0
+    for i in 1..1000 {
+        if (up[i].to[Int]() >= 0) != (up[i - 1].to[Int]() >= 0) {
+            low += 1
+        }
+    }
+    for i in 7800..8800 {
+        if (up[i].to[Int]() >= 0) != (up[i - 1].to[Int]() >= 0) {
+            high += 1
+        }
+    }
+    assert high > 2 * low
+    let n1 = audio.noise(2000.0, 0.05).samples()
+    let n2 = audio.noise(2000.0, 0.05).samples()
+    assert n1 == n2
+    assert peak(n1, 0, 200) > 500
+    let sine = audio.tone(441.0, 0.1).samples()
+    assert peak(sine, 0, 4410) >= 16000 and peak(sine, 0, 4410) <= 16384
+}

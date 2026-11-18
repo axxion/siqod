@@ -91,12 +91,18 @@ fn answer(mut stream: TcpStream, dir: &Path) {
 
 /// The document of `url` after its scripts ran, `budget` ms of the page's own time later.
 fn visit(browser: &Path, url: &str, budget: u32) -> String {
+    visit_with(browser, url, budget, &[])
+}
+
+/// `visit` with more switches for the browser.
+fn visit_with(browser: &Path, url: &str, budget: u32, extra: &[&str]) -> String {
     let profile = common::scratch("web-profile");
     let mut cmd = Command::new(browser);
     cmd.args(["--headless=new", "--disable-gpu", "--no-sandbox", "--no-first-run", "--no-default-browser-check", "--disable-extensions"])
         .args(["--disable-background-networking", "--disable-component-update", "--disable-sync", "--mute-audio"])
         // No keychain: on macOS Chrome may otherwise wait for a person to answer its keychain prompt.
         .args(["--use-mock-keychain", "--password-store=basic"])
+        .args(extra)
         .arg(format!("--user-data-dir={}", profile.display()))
         .arg(format!("--virtual-time-budget={budget}"))
         .arg("--dump-dom")
@@ -606,6 +612,49 @@ fn the_breakout_example_plays_in_a_browser() {
     assert_eq!(text_of(&dom, "pre", "result").as_deref(), Some("title=true;serve=true;touch=true;right=true;play=true;score=true;paused=true;resumed=true;exited"), "{dom}");
     let _ = std::fs::remove_dir_all(&site);
     let _ = std::fs::remove_dir_all(&pkg);
+}
+
+/// Sound in a page (5.9a, `tests/web/audio.sq`, `std.audio_web`): the page makes its `AudioContext` at the first key, runs an
+/// AudioWorklet that asks the module for blocks, and the module's mixer answers: the context's clock advances, blocks are pulled
+/// and they hold sound, and nothing is reported as an error. (The test's keys are not a person's gestures: the browser is let to
+/// play without one, `--autoplay-policy`.)
+#[test]
+fn sound_runs_in_a_browser_and_blocks_are_pulled() {
+    let Some(browser) = browser() else {
+        eprintln!("skipped: no Chromium-family browser (SIQOD_BROWSER=path)");
+        return;
+    };
+    let site = common::scratch("web-audio");
+    let dir = common::program("audio.sq", &example("audio.sq"));
+    let built = build_page(&dir, "audio.sq", &site, "audio", &[]);
+    assert_eq!(built.status, 0, "{}", built.stderr);
+    let pre = "window.__errs = []; const oe = console.error; console.error = (...a) => { window.__errs.push(a.join(' ')); oe.apply(console, a); }; window.addEventListener('error', (e) => window.__errs.push(String(e.message)));";
+    let script = "const until = async (f) => { for (let i = 0; i < 600; i++) { if (f()) return true; await fetch('tick?' + i); } return false; };
+        const key = (k) => window.dispatchEvent(new KeyboardEvent('keydown', { key: k, cancelable: true }));
+        const log = [];
+        log.push('ready=' + await until(() => $('log').textContent.includes('ready')));
+        key('a');
+        log.push('state=' + (await until(() => siq.audio.state === 'running') ? 'running' : siq.audio.state));
+        log.push('mode=' + (await until(() => siq.audio.mode !== '') ? siq.audio.mode : 'none'));
+        log.push('played=' + await until(() => { key('b'); return /play [0-9]+ b/.test($('log').textContent); }));
+        log.push('pulls=' + await until(() => siq.audio.pulls > 3 && siq.audio.frames >= 3072));
+        log.push('peak=' + await until(() => siq.audio.peak > 0.1));
+        const t1 = siq.audio.time;
+        log.push('time=' + await until(() => siq.audio.time > t1 + 0.05));
+        log.push('errors=' + window.__errs.length + (window.__errs.length ? ' ' + window.__errs.join('|') : ''));
+        log.push(siq.status);
+        $('result').textContent = log.join(';');";
+    // Once with the AudioWorklet, once on a page that has none (the ScriptProcessor does the same).
+    let no_worklet = "Object.defineProperty(AudioContext.prototype, 'audioWorklet', { get() { return undefined; } });";
+    for (mode, extra) in [("worklet", ""), ("script", no_worklet)] {
+        std::fs::write(site.join("drive.html"), drive_with("audio", &format!("{pre}{extra}"), script)).unwrap();
+        let port = serve(site.clone());
+        let dom = visit_with(&browser, &format!("http://127.0.0.1:{port}/drive.html"), 60000, &["--autoplay-policy=no-user-gesture-required"]);
+        let want = format!("ready=true;state=running;mode={mode};played=true;pulls=true;peak=true;time=true;errors=0;exited");
+        assert_eq!(text_of(&dom, "pre", "result").as_deref(), Some(want.as_str()), "{dom}");
+    }
+    let _ = std::fs::remove_dir_all(&site);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn copy(from: &Path, to: &Path) {

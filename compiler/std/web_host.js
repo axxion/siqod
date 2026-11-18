@@ -308,8 +308,130 @@ function siqWorkerSource() {
             timers.set(t, set(() => call(id), ms));
             return t;
         };
+        // ---- sound (std.audio_web): an AudioContext made at the first gesture, an AudioWorklet that asks for blocks (a
+        // ScriptProcessor where there is none), and the module's mixer that renders them (`audio_want`, `audio_push`).
+        const sound = { ctx: null, node: null, id: -1, unlocked: false, want: 0, block: null, listening: false };
+        const stats = (window.siq.audio = {
+            state: "none",
+            mode: "",
+            pulls: 0,
+            frames: 0,
+            peak: 0,
+            error: "",
+            get time() {
+                return sound.ctx ? sound.ctx.currentTime : 0;
+            },
+        });
+        const AUDIO_EVENTS = ["pointerdown", "pointerup", "mousedown", "mouseup", "touchend", "click", "keydown"];
+        const soundPull = (n) => {
+            sound.want = n;
+            sound.block = null;
+            call(sound.id);
+            const b = sound.block;
+            sound.block = null;
+            if (b) {
+                stats.pulls++;
+                stats.frames += n;
+            }
+            return b;
+        };
+        const soundWorklet =
+            "class P extends AudioWorkletProcessor{constructor(){super();this.q=[];this.pos=0;this.have=0;this.out=0;" +
+            "this.port.onmessage=(e)=>{this.q.push(e.data);this.have+=e.data.length/2;this.out=Math.max(0,this.out-1)}}" +
+            "process(i,o){const L=o[0][0],R=o[0][1]||o[0][0];const n=L.length;let k=0;" +
+            "while(k<n&&this.q.length){const b=this.q[0],f=b.length/2;while(k<n&&this.pos<f){L[k]=b[2*this.pos];R[k]=b[2*this.pos+1];k++;this.pos++;this.have--}" +
+            "if(this.pos>=f){this.q.shift();this.pos=0}}" +
+            "while(this.have+this.out*1024<3072&&this.out<4){this.out++;this.port.postMessage(1024)}return true}}" +
+            "registerProcessor('siq-audio',P)";
+        const soundScript = (ctx) => {
+            const node = ctx.createScriptProcessor(1024, 0, 2);
+            node.onaudioprocess = (ev) => {
+                const L = ev.outputBuffer.getChannelData(0);
+                const R = ev.outputBuffer.getChannelData(1);
+                const b = soundPull(L.length);
+                for (let k = 0; k < L.length; k++) {
+                    L[k] = b ? b[2 * k] : 0;
+                    R[k] = b ? b[2 * k + 1] : 0;
+                }
+            };
+            node.connect(ctx.destination);
+            sound.node = node;
+            stats.mode = "script";
+        };
+        const soundStart = (ctx) => {
+            if (!ctx.audioWorklet || typeof AudioWorkletNode === "undefined") return soundScript(ctx);
+            const url = URL.createObjectURL(new Blob([soundWorklet], { type: "text/javascript" }));
+            ctx.audioWorklet
+                .addModule(url)
+                .then(() => {
+                    const node = new AudioWorkletNode(ctx, "siq-audio", { numberOfInputs: 0, outputChannelCount: [2] });
+                    node.port.onmessage = (ev) => {
+                        const b = soundPull(ev.data);
+                        if (b) node.port.postMessage(b, [b.buffer]);
+                    };
+                    node.connect(ctx.destination);
+                    sound.node = node;
+                    stats.mode = "worklet";
+                })
+                .catch((x) => {
+                    stats.error = String(x);
+                    soundScript(ctx);
+                });
+        };
+        const soundUnlock = (ev) => {
+            try {
+                if (!sound.ctx) {
+                    const C = window.AudioContext || window.webkitAudioContext;
+                    try {
+                        sound.ctx = new C({ sampleRate: 44100, latencyHint: "interactive" });
+                    } catch (x) {
+                        sound.ctx = new C();
+                    }
+                    sound.ctx.onstatechange = () => {
+                        stats.state = sound.ctx.state;
+                        if (sound.ctx.state === "running") sound.unlocked = true;
+                    };
+                    stats.state = sound.ctx.state;
+                    soundStart(sound.ctx);
+                }
+                if (sound.ctx.state !== "running") {
+                    const r = sound.ctx.resume();
+                    if (r && r.catch) r.catch(() => {});
+                }
+                if (ev && ev.isTrusted) sound.unlocked = true;
+                if (sound.ctx.state === "running") sound.unlocked = true;
+            } catch (x) {
+                stats.error = String(x);
+            }
+        };
         const e = (n) => els[n];
         return {
+            // Starts listening for the first gesture; 1 when the page has WebAudio, else 0.
+            audio_attach: (id) => {
+                if (!(window.AudioContext || window.webkitAudioContext)) return 0;
+                sound.id = id;
+                if (!sound.listening) {
+                    sound.listening = true;
+                    for (const t of AUDIO_EVENTS) window.addEventListener(t, soundUnlock, { capture: true, passive: true });
+                }
+                return 1;
+            },
+            audio_state: () => (sound.unlocked ? 1 : 0),
+            audio_want: () => sound.want,
+            // A block of `frames` stereo frames of 16-bit samples, read from the module's memory at once.
+            audio_push: (buf, frames) => {
+                const src = new Int16Array(memory().buffer, buf + 16, frames * 2);
+                const out = new Float32Array(frames * 2);
+                let peak = 0;
+                for (let k = 0; k < out.length; k++) {
+                    const v = src[k] / 32768;
+                    out[k] = v;
+                    const a = v < 0 ? -v : v;
+                    if (a > peak) peak = a;
+                }
+                if (peak > stats.peak) stats.peak = peak;
+                sound.block = out;
+            },
             web_log: (m) => console.log(str(m)),
             web_error: (m) => console.error(str(m)),
             web_result_read: (buf) => {

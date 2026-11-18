@@ -1,0 +1,53 @@
+# Topic: audio
+
+`std.audio`: sounds made in code or read from WAV, and a mixer that gives the mix in blocks. Pure Siqod on `Float`, the same samples on every target (the tests compare them byte for byte on the interpreter, natively and on wasm). Samples are 16 bits. A browser plays the mix through `std.audio_web` under `!audio`; there is no native backend yet (WASAPI, CoreAudio, ALSA, AAudio, AVAudioEngine are planned), so a native program takes blocks with `render` and writes them somewhere (a WAV file).
+
+```siqod run
+let m = audio.Mixer.new(8000)
+let coin = audio.blip(600.0, 1200.0, 0.1)
+print(coin.frames())
+let v = m.play_with(coin, 0.8, -0.5, false)
+let block = m.render(4)
+print(block.to_list())
+print(m.playing())
+v.stop()
+print(m.playing())
+let wav = audio.tone(440.0, 0.01).to_wav()
+print(wav.len())
+match audio.Sound.from_wav(wav) {
+    ok(s) => print("{s.rate} Hz, {s.channels} channel, {s.frames()} frames")
+    err(e) => print("{e}")
+}
+match audio.Sound.from_wav(Bytes.of([1, 2, 3])) {
+    ok(_) => print("read")
+    err(e) => print("{e}")
+}
+```
+
+```output
+4410
+[0, 0, 248, 143, 496, 287, 745, 430]
+1
+0
+926
+44100 Hz, 1 channel, 441 frames
+Truncated
+```
+
+```
+sounds    audio.tone(freq,secs) sine | square(freq,secs) | noise(freq,secs) fading | blip(from,to,secs) square that slides -> Sound (44100 Hz mono)
+synth     audio.Synth.new(audio.Wave.Square|Sine|Triangle|Saw|Noise, freq, secs) .slide_to(freq_end) .with_volume(0.0..1.0) .with_duty(0.0..1.0)
+          .adsr(attack,decay,sustain,release) (seconds, a level) .sound() | .render(rate) -> Sound; secs includes the release
+files     audio.Sound.from_wav(bytes) -> Res[Sound, audio.Err{Bad(Str) Unsupported(Str) Truncated}]   sound.to_wav() -> Bytes (16 bits)
+          reads PCM 8 (unsigned), 16, 24, 32, float 32 and 64, mono or stereo, extensible, odd chunks; sound.rate .channels .frames() .seconds() .scaled(gain)
+mixer     m = audio.Mixer.new(rate)   v = m.play(sound) | m.play_with(sound, volume, pan -1.0..1.0, looped) | m.play_loop(sound) | m.tone(freq,secs)
+          v.stop() v.is_playing() v.set_volume(x) v.set_pan(x)   m.set_volume(x) m.stop_all() m.playing()   at most 32 voices, the oldest give way
+          m.render(frames) -> Buf[I16] interleaved left,right (a voice that ends is removed); audio.wav_bytes(rate, 2, buf) / audio.pcm_bytes(buf)
+browser   use std.audio_web   au = audio_web.start() !audio   au.play(sound) au.play_with(..) au.play_loop(..) au.tone(f,s) au.set_volume(x) au.stop_all() au.ready() au.playing()
+```
+
+- A `Mixer` is a handle: a copy is the same mixer. `render` is the only thing a backend needs; blocks of any size give the same samples (a sound that starts between two blocks starts at the next one).
+- Browser: the page keeps silent until the person's first key press, click or tap (browsers require it); `au.play` before then drops the sound. Start sounds from handlers (`web.window_on("keydown", ...)`, `web.frame_loop`), never wait for the sound to end. The package lists `audio` (and `web`) in `[caps]`, and `main` is `!web !audio`. `M` muting is `au.set_volume(0.0)`. In the page `window.siq.audio` has `state`, `mode` (`worklet` or `script`), `pulls`, `frames`, `peak`, `time` for tools that look. It is `--target wasm --web` only: on the interpreter or natively the call is refused.
+- Sounds for games need no files: `audio.Synth.new(audio.Wave.Square, 440.0, 0.1).slide_to(880.0).with_volume(0.3).sound()` is a coin; `audio.noise(900.0, 0.3)` a thud (low `freq`) or hiss (high); a falling `Saw` slide a lost life. Make each `Sound` once (at start) and `play` it many times (a `Sound` is cheap to copy).
+- Volume is a factor, 1.0 is the sound as it is; several loud voices add up and the mix is cut at full scale (keep voices at 0.2 to 0.5). Pan -1.0 is all left, 1.0 all right (equal power). A sound is resampled by linear interpolation when its rate is not the mixer's.
+- The tests never touch a sound card; hearing is the user's check. `siq test`-style tests of a game's sounds look at the events of the rules (breakout's `g.sfx`), not at the mixer.
