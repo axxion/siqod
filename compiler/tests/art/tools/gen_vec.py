@@ -288,6 +288,12 @@ def gen_vec(n):
 
 
 MATS = open(__file__.replace("gen_vec.py", "vec_mats.sq.in")).read()
+# The products of the matrices, one entry at a time in the order of the column-major list (the same operations, in the
+# same order, as the loops they replace: the bits are the same).
+MATS = MATS.replace("@MAT3LOADS@", chr(10).join([f"let a{i}=self.m[{i}]" for i in range(9)] + [f"let b{i}=o.m[{i}]" for i in range(9)]))
+MATS = MATS.replace("@MAT3MUL@", ",".join(f"a{r}*b{c * 3}+a{3 + r}*b{c * 3 + 1}+a{6 + r}*b{c * 3 + 2}" for c in range(3) for r in range(3)))
+MATS = MATS.replace("@MAT4LOADS@", chr(10).join([f"let a{i}=self.m[{i}]" for i in range(16)] + [f"let b{i}=o.m[{i}]" for i in range(16)]))
+MATS = MATS.replace("@MAT4MUL@", ",".join(f"a{r}*b{c * 4}+a{4 + r}*b{c * 4 + 1}+a{8 + r}*b{c * 4 + 2}+a{12 + r}*b{c * 4 + 3}" for c in range(4) for r in range(4)))
 
 if __name__ == '__main__':
     out = HEAD

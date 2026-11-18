@@ -26,6 +26,8 @@
 //!   `\xHH`, `\u{..}`, `\/` and `\a` in text and chars; also built and run for `--target wasm` (`wasm.rs`)
 //! - `mixed_operators` (5.11a2): `pos += vel * dt`, `-dir`, `2.0 * v`, `v / 2.0`, `m * v`, `a * b` on matrices, `q * v`, and `Mul[Float]`,
 //!   `Mul[Money, Money] for Int`, `Neg` on types of the program
+//! - `fixed_arrays` (5.6c5f): `Array[T, N]` as a struct field and a parameter, `[a, b, c]` and `Array.fill(x)` where one is wanted, `a[i] = x`,
+//!   `a[i] *= x`, `for x in a`, `==`, copies, and the matrices of `std.vec` that are arrays
 //! - `model_guesses`: `p: mut T` for `mut p: T`, `Char.from_code(n)` as a `Char`, `s[a..]` on text, fields public without a marker
 
 mod common;
@@ -50,6 +52,7 @@ fn cases() -> Vec<(&'static str, &'static str, &'static str)> {
         ("comparators_6_1m", include_str!("first_try/comparators_6_1m.sq"), include_str!("first_try/comparators_6_1m.out")),
         ("guesses_6_1n", include_str!("first_try/guesses_6_1n.sq"), include_str!("first_try/guesses_6_1n.out")),
         ("mixed_operators", include_str!("first_try/mixed_operators.sq"), include_str!("first_try/mixed_operators.out")),
+        ("fixed_arrays", include_str!("first_try/fixed_arrays.sq"), include_str!("first_try/fixed_arrays.out")),
     ]
 }
 

@@ -47,4 +47,6 @@ Set: `Set.new()` `len()` `contains(x)` `insert(x)->Bool` `remove(x)->Bool` `to_l
 
 `Bytes`: `s.to_bytes()`, `Bytes.of([0,255])`, `b[i]` (an `Int`), `b[a..b]`, `len()`, `plus(c)`, `text()->Opt[Str]`, `comptime embed("f.png")`. `Buf[T]` (packed `U8`, `F32`, ...; mutable): `Buf.new(n)`, `b[i]=x`, `b[a..b]`, `fill(x)`, `to_bytes()`.
 
+`Array[T, N]`: exactly `N` values, a value that copies (a struct field too; `N` is a literal). `let a: Array[Float, 3] = [1.0, 2.0, 3.0]`, `let z: Array[Float, 16] = Array.fill(0.0)` (the length comes from the type), `a[i]` and `a[i] = x` (a constant index outside `0..N` is `E0487`, a variable one traps), `a.len()` `a.get(i)->Opt` `a.to_list()` `Array.from_list(xs)`, `for x in a`, `==` `<` `Show` `Default` `Hash`. In an `@layout(c)` struct it is the C array `T a[N]`.
+
 `Shared[T]` and `Atomic[T]` hold one value across tasks (see `siq topic tasks`).

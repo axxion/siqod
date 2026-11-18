@@ -33,7 +33,7 @@ Taken with the user's recommendations (G1 to G6); the open parts are marked.
 | | Need | For | Task | State |
 |---|---|---|---|---|
 | P1 | Callbacks arriving on threads Siqod did not start, queued to the scheduler | Vulkan's debug messenger, Metal's completion handlers, D3D12's device-removed callback | 5.6c4d | Open; today the program ends |
-| P2 | `Array[T, N]` values and arrays as fields of `@layout(c)` structs | `VkClearColorValue` (`float[4]`), `VkPhysicalDeviceProperties` (`char[256]`, `uint32_t[3]`), `MTLClearColor`, blend state arrays | 5.6c5f | Open |
+| P2 | `Array[T, N]` values and arrays as fields of `@layout(c)` structs | `VkClearColorValue` (`float[4]`), `VkPhysicalDeviceProperties` (`char[256]`, `uint32_t[3]`), `MTLClearColor`, blend state arrays | 5.6c5f | Done (2026-11-18): `Array[T, N]` values, and `Array[T, N]` fields of `@layout(c)` structs as C arrays, by value across the C convention |
 | P3 | Unions in `@layout(c)` (`@layout(c, union)`), or a declared byte image with typed views | `VkClearValue`, `VkClearColorValue`, `VkPerformanceCounterResultKHR` | 5.9g0 | Missing |
 | P4 | Loading a library and finding symbols at run time (`ffi.open(name) -> Res[Lib]`, `lib.symbol(name) -> Opt[Ptr]`), so that a missing `vulkan-1.dll` is an error and not a failed start | Vulkan's loader, an optional D3D12 Agility SDK, fallbacks | 5.9g0 | `@link` is static only |
 | P5 | `extern "host"` imports with `Buf` views shared with JavaScript | WebGPU in the browser (`device.queue.writeBuffer` from a `Buf`) | 5.6c5e (with 5.5) | Open |

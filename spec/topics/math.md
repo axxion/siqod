@@ -39,7 +39,7 @@ as methods  x.sin() cos() tan() asin() acos() atan() y.atan2(x) exp() ln() powf(
 
 ## `std.vec`
 
-Types `vec.Vec2 Vec3 Vec4` (fields `x y z w`), `vec.Quat` (`x y z w`), `vec.Mat3`, `vec.Mat4` (column-major, field `m: List[Float]`). Right-handed (x right, y up, the camera looks down -z), angles in radians, depth 0..1 (WebGPU, Metal, Direct3D; `_gl` forms give -1..1). `use std.vec` is optional.
+Types `vec.Vec2 Vec3 Vec4` (fields `x y z w`), `vec.Quat` (`x y z w`), `vec.Mat3`, `vec.Mat4` (column-major, field `m: Array[Float, 9]` or `Array[Float, 16]`). Right-handed (x right, y up, the camera looks down -z), angles in radians, depth 0..1 (WebGPU, Metal, Direct3D; `_gl` forms give -1..1). `use std.vec` is optional.
 
 ```siqod run
 let a = vec.Vec3.new(1.0, 2.0, 3.0)
@@ -47,7 +47,8 @@ let b = vec.Vec3.new(0.0, 1.0, 0.0)
 print(a + b)
 print(a.cross(b))
 print(a.dot(b))
-print(a.scale(2.0).length())
+print(-a * 2.0 + b)
+print((a * 2.0).length())
 let q = vec.Quat.from_axis_angle(vec.Vec3.new(0.0, 0.0, 1.0), math.PI / 2.0)
 print(q.rotate(vec.Vec3.new(1.0, 0.0, 0.0)).approx_eq(vec.Vec3.new(0.0, 1.0, 0.0), 1e-12))
 let view = vec.Mat4.look_at(vec.Vec3.new(0.0, 0.0, 5.0), vec.Vec3.zero(), vec.Vec3.new(0.0, 1.0, 0.0))
@@ -62,6 +63,7 @@ print(vec.smoothstep(0.0, 1.0, 0.25))
 vec.Vec3 { x: 1.0, y: 3.0, z: 3.0 }
 vec.Vec3 { x: -3.0, y: 0.0, z: 1.0 }
 2.0
+vec.Vec3 { x: -2.0, y: -3.0, z: -6.0 }
 7.483314773547883
 true
 vec.Vec3 { x: 0.0, y: 0.0, z: 0.9809809809809809 }
@@ -73,16 +75,16 @@ true
 Vec2/3/4  new splat zero one to_list | dot length length_sq distance normalize angle_to reflect | scale neg abs floor fract
           min max clamp(lo,hi) lerp(o,t) mix | approx_eq(o,eps) is_finite | Vec2: perp cross rotate angle from_angle extend
           Vec3: cross extend xy | Vec4: xyz xy
-operators + - * / between two vectors (per component); there is no prefix `-`, and no `v * 2.0`: `v.neg()`, `v.scale(2.0)`
+operators + - * / between two vectors (per component), `v * 2.0` `2.0 * v` `v / 2.0` `-v` and `v += w` `v *= 2.0` (= `scale`, `neg`)
 scalars   vec.step vec.clamp vec.saturate vec.lerp vec.mix vec.smoothstep vec.smootherstep   (no contract: clamp with lo > hi gives hi)
 Quat      new identity from_axis_angle(axis,angle) from_to(a,b) | normalize conjugate inverse dot length | rotate(v) slerp nlerp
-          to_axis_angle() -> (axis, angle) | q * p applies p first
+          to_axis_angle() -> (axis, angle) | q * p applies p first | q * v turns a Vec3 (= rotate)
 Mat3      from_cols from_list identity from_quat rotation(axis,angle) | at(col,row) col row to_list transpose determinant
-          inverse() -> Opt | transform(v) | m * m
+          inverse() -> Opt | transform(v) | m * v (Vec3) | m * m
 Mat4      from_cols from_list identity translation(v) scaling(v) rotation(axis,angle) rotation_x/y/z from_quat from_mat3 from_trs(t,q,s)
           look_at(eye,target,up) perspective(fov_y,aspect,near,far) orthographic(l,r,b,t,near,far) + _gl forms
           at col row to_list to_mat3 transpose determinant inverse() -> Opt | transform(Vec4) transform_point transform_dir
-          project_point (divides by w) | m * m applies the right one first
+          project_point (divides by w) | m * v (Vec4) | m * m applies the right one first
 ```
 
 - `normalize` of a zero or non-finite vector is the zero vector; `inverse()` is `none` when the determinant is 0 or not a number. `Mat4.to_list()` is the layout a GPU uniform buffer wants.

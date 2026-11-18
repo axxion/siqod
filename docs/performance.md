@@ -602,3 +602,17 @@ A program that starts tasks has a test at the top of each step function of a fra
 
 No difference beyond the scatter. Programs that start no task have no scheduler and no change.
 
+### 5.6c5f: `Mat4 * Mat4` on fixed arrays
+
+`std.vec`'s `Mat3` and `Mat4` hold `Array[Float, 9]` and `Array[Float, 16]` instead of a list, and their products are written entry by entry from 32 locals (`compiler/tests/art/tools/gen_vec.py`; the same operations in the same order, so the goldens are identical). `bench/perf/art.sq`, native Windows, ns per call through a closure (about 9 ns of loop), best of 5 rounds of 200,000; the same source built with the compiler before (lists, a loop with `push`) and after, interleaved runs:
+
+| line | before | after |
+|---|---|---|
+| `mat4 translation` (building the left matrix) | 20.5 | 20.5 |
+| `mat4 translation * mat4` | 132 | 68 |
+| product alone (difference) | about 112 | about 48 |
+| `rotation_y(x) * m * v` (two products and a sin and cos) | 333 | 195 |
+| `mat4 * vec4` | 26 | 28 |
+| `mat4 inverse` | 191 | 178 |
+
+A product allocates one object (its result) where the list version grew a list by `push` per entry; the 430 ns of the first measurement was not reproduced on this machine (the same line measured 333 ns here). A constant index is a field read, so the 32 locals cost nothing; with the indexes written inside the sums (`a[r] * b[c*4] + ...`) the product was about 82 ns, loads from the object being the difference. A variable index (`m.at(c, r)`, a loop over the elements) calls a small function of the array type that switches on the index.

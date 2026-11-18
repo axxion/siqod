@@ -16,7 +16,8 @@ is the reference of the other. The fold is  acc = (acc * 31 + x + 2^42) % 100000
 float is x * 4: all floats are multiples of a quarter). The Siqod program prints one line per failure and `ok N` at
 the end (N cases, both directions).
 
-C arrays (`T a[n]`) are written as n fields in Siqod: the layout and the classification are the same.
+C arrays (`T a[n]`) are written as n fields in Siqod (the layout and the classification are the same), or with
+`--arrays` as `Array[T, n]` fields (5.6c5f): the same C library, the same numbers.
 """
 
 import argparse
@@ -25,6 +26,7 @@ import random
 
 P = 1000000007
 OFF = 1 << 42
+ARRAYS = False  # --arrays: a C array is an `Array[T, n]` field in Siqod
 
 
 class Sc:
@@ -103,7 +105,7 @@ class Struct:
                 out.append((f[2], f[1], f[1]))
             elif f[0] == 'a':
                 for k in range(f[3]):
-                    out.append((f[2], "%s[%d]" % (f[1], k), "%s_%d" % (f[1], k)))
+                    out.append((f[2], "%s[%d]" % (f[1], k), ("%s[%d]" if ARRAYS else "%s_%d") % (f[1], k)))
             else:
                 for sc, c, s in f[2].leaves():
                     out.append((sc, f[1] + "." + c, f[1] + "." + s))
@@ -438,6 +440,9 @@ def sq_struct_decl(st):
         if f[0] == 's':
             lines.append("    %s: %s" % (f[1], f[2].sq))
         elif f[0] == 'a':
+            if ARRAYS:
+                lines.append("    %s: Array[%s, %d]" % (f[1], f[2].sq, f[3]))
+                continue
             for k in range(f[3]):
                 lines.append("    %s_%d: %s" % (f[1], k, f[2].sq))
         else:
@@ -456,6 +461,13 @@ def sq_init(st, vals):
                 parts.append("%s: %s" % (f[1], lit_sq(f[2], vals[idx[0]])))
                 idx[0] += 1
             elif f[0] == 'a':
+                if ARRAYS:
+                    items = []
+                    for k in range(f[3]):
+                        items.append(lit_sq(f[2], vals[idx[0]]))
+                        idx[0] += 1
+                    parts.append("%s: [%s]" % (f[1], ", ".join(items)))
+                    continue
                 for k in range(f[3]):
                     parts.append("%s_%d: %s" % (f[1], k, lit_sq(f[2], vals[idx[0]])))
                     idx[0] += 1
@@ -536,6 +548,13 @@ def sq_impl(c):
                         ps.append("%s: %s" % (f[1], add_sq(f[2], lit_sq(f[2], c.make_vals[idx[0]]), "d")))
                         idx[0] += 1
                     elif f[0] == 'a':
+                        if ARRAYS:
+                            items = []
+                            for k in range(f[3]):
+                                items.append(add_sq(f[2], lit_sq(f[2], c.make_vals[idx[0]]), "d"))
+                                idx[0] += 1
+                            ps.append("%s: [%s]" % (f[1], ", ".join(items)))
+                            continue
                         for k in range(f[3]):
                             ps.append("%s_%d: %s" % (f[1], k, add_sq(f[2], lit_sq(f[2], c.make_vals[idx[0]]), "d")))
                             idx[0] += 1
@@ -551,6 +570,9 @@ def sq_impl(c):
                     if f[0] == 's':
                         ps.append("%s: %s" % (f[1], add_sq(f[2], "s0.%s%s" % (path, f[1]), "d")))
                     elif f[0] == 'a':
+                        if ARRAYS:
+                            ps.append("%s: [%s]" % (f[1], ", ".join(add_sq(f[2], "s0.%s%s[%d]" % (path, f[1], k), "d") for k in range(f[3]))))
+                            continue
                         for k in range(f[3]):
                             ps.append("%s_%d: %s" % (f[1], k, add_sq(f[2], "s0.%s%s_%d" % (path, f[1], k), "d")))
                     else:
@@ -689,8 +711,11 @@ def main():
     ap.add_argument("--os", default="posix", choices=["win", "posix"])
     ap.add_argument("--out", required=True)
     ap.add_argument("--libpath", default=None, help="the path of the library as a literal (the program then reads no environment variable)")
+    ap.add_argument("--arrays", action="store_true", help="C arrays are Array[T, n] fields in Siqod (5.6c5f), not n fields")
     ap.add_argument("--direct", action="store_true", help="also declare the functions as plain extern functions (Windows: @link, Linux: LD_PRELOAD)")
     a = ap.parse_args()
+    global ARRAYS
+    ARRAYS = a.arrays
     g = Gen(a.seed, a.direct, a.os)
     cases = []
     for i in range(a.count):

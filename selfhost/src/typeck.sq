@@ -43,6 +43,8 @@ PMatch(types.Ty,List[MArm])
 PIrrefutable(types.Ty,ast.Pat,Str)
 // A value put into text by `\{x}` or by `print(x)` (the flag): an `Opt` or `Res` there is E0482.
 PInterp(types.Ty,ast.Expr,Bool)
+// A call that gave an array whose length was not known yet (`Array.fill(x)`): it must be by the end (E0486).
+PLength(types.Ty,ast.Span)
 }
 pub struct MArm{
 pub pat:ast.Pat
@@ -1508,6 +1510,22 @@ some(PV{id:id,v:vi,map:fa.1})
 // ------------------------------------------------------------ expressions
 pub fn check_expr(mut self,e:ast.Expr,expected:Opt[types.Ty])->types.Ty{
 let t=self.infer(e,expected)
+match e.kind{
+Call{..}=>{
+match self.shallow(t){
+TBuiltin(b,a)=>{
+if b==types.BuiltinTy.Array and a.len()==2{
+match self.shallow(a[1]){
+TVar(_)=>self.pending.push(Pending.PLength(t,e.span))
+_=>{}
+}
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
 match expected{
 some(exp)=>{
 // Control-flow expressions push the expected type into their branches,
@@ -1615,6 +1633,24 @@ if is_list(b){
 elem=a[0]
 known=true
 }
+// `[a, b, c]` where an `Array[T, 3]` is wanted is that array.
+if b==types.BuiltinTy.Array and a.len()==2{
+for x2 in es{
+let _t=self.check_expr(x2,some(a[0]))
+}
+match self.shallow(a[1]){
+TConst(n)=>{
+if n!=es.len(){
+self.err("E0486",e.span.lo,e.span.hi,"an `{self.show(x)}` has {n} element{if n==1{""}else{"s"}}, this literal has {es.len()}")
+}
+}
+TVar(_)=>{
+let _u=self.unify(a[1],types.Ty.TConst(es.len()))
+}
+_=>{}
+}
+return self.shallow(x)
+}
 }
 _=>{}
 }
@@ -1647,11 +1683,23 @@ Not=>self.mismatch(expr.span,types.Ty.TBool,t)
 }
 if not good{
 let sh=self.show(t)
+let program_type=match self.shallow(t){
+TAdt(_,_)=>true
+TTuple(_)=>true
+_=>false
+}
 let what=match op{
-Neg=>"negation needs a signed number"
+Neg=>if program_type{"negation needs a signed number or a type implementing `Neg`"}else{"negation needs a signed number"}
 _=>"`~` needs an integer"
 }
-self.err("E0401",e.span.lo,e.span.hi,"{what}, found `{sh}`")
+var d=diag.error("E0401",e.span.lo,e.span.hi,"{what}, found `{sh}`")
+if program_type and match op{
+Neg=>true
+_=>false
+}{
+d.note("implement it: `impl Neg for {sh} \{ fn neg(self) -> {sh} \{ ... \} \}`")
+}
+self.cx.findings.push(d)
 }
 t
 }
@@ -2930,6 +2978,25 @@ return bt
 _=>{}
 }
 let _t=self.check_expr(args[0],some(pair.0))
+match types.array_of(bt){
+some(ar)=>{
+match consteval.eval(args[0],|x|self.const_val(x)){
+some(v)=>{
+match v{
+VInt(k)=>{
+if k<0 or k>=ar.1{
+let sh=self.show(bt)
+self.err("E0487",args[0].span.lo,args[0].span.hi,"index {k} is outside `{sh}`, which has the indexes 0..{ar.1}")
+}
+}
+_=>{}
+}
+}
+none=>{}
+}
+}
+none=>{}
+}
 }
 pair.1
 }
@@ -3875,7 +3942,7 @@ if is_value and(tr!="Default"or is_opt){self.all_impl(args,tr)}else{some(false)}
 TBuiltin(b,args)=>{
 match b{
 List=>self.coll_impl(b,args,tr,coll)
-Array=>self.coll_impl(b,args,tr,coll)
+Array=>self.coll_impl(b,args,tr,coll.filter(|x|x!="Json"))
 Slice=>self.coll_impl(b,args,tr,coll)
 // SIMD vectors: lane-wise arithmetic (`*` and `/` of floats), equality of all lanes, shown as a list.
 Vec=>{
@@ -4775,6 +4842,23 @@ _=>{}
 }
 }
 PMatch(ty0,arms)=>self.check_match(ty0,arms)
+PLength(t0,span)=>{
+match self.zonk(t0){
+TBuiltin(b,a)=>{
+if b==types.BuiltinTy.Array and a.len()==2{
+match a[1]{
+TVar(_)=>{
+var d=diag.error("E0486",span.lo,span.hi,"the length of this array is not known")
+d.note("a type gives it: `let a: Array[Float, 16] = Array.fill(0.0)`")
+self.cx.findings.push(d)
+}
+_=>{}
+}
+}
+}
+_=>{}
+}
+}
 PInterp(ty0,x,printed)=>{
 let ty=self.zonk(ty0)
 match ty{
@@ -5123,11 +5207,11 @@ let p=sig.params[k]
 if p.mode!=ast.ParamMode.Borrow{
 self.err("E0476",f.name.span.lo,f.name.span.hi,"parameter `{p.name}` of `{f.name.name}` is `mut` or `own`: C passes every argument by value")
 }
-if not c_scalar(p.ty)and self.cx.c_layout(p.ty).is_none(){
+if not c_scalar(p.ty)and(self.cx.c_layout(p.ty).is_none()or types.array_of(p.ty).is_some()){
 self.err("E0476",f.name.span.lo,f.name.span.hi,"parameter `{p.name}` of `{f.name.name}` is `{self.cx.show(p.ty)}`, which C cannot pass: use a number, `Bool`, `Char`, `Ptr[T]` or a `@layout(c)` struct")
 }
 }
-if sig.ret!=types.Ty.TUnit and not c_scalar(sig.ret)and self.cx.c_layout(sig.ret).is_none(){
+if sig.ret!=types.Ty.TUnit and not c_scalar(sig.ret)and(self.cx.c_layout(sig.ret).is_none()or types.array_of(sig.ret).is_some()){
 self.err("E0476",f.name.span.lo,f.name.span.hi,"`{f.name.name}` returns `{self.cx.show(sig.ret)}`, which C cannot receive: use a number, `Bool`, `Char`, `Ptr[T]`, a `@layout(c)` struct or nothing")
 }
 }
