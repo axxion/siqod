@@ -31,6 +31,10 @@ calls:List[(Str,ast.Span)]
 quiet:List[(Str,ast.Span)]
 // Calls inside `comptime`, whose inferred effects are known only when the fixpoint is done: they must be none.
 pure_calls:List[(Str,ast.Span)]
+// What the closures that change an outer variable for the tasks of a scope perform (E0485): directly, and through
+// private functions (their effects are known after the fixpoint).
+held_sites:List[(Str,ast.Span)]
+held_calls:List[(Str,ast.Span)]
 }
 struct Walker{
 // Bodies of closures that change an outer variable for the tasks of a scope: they must not wait.
@@ -48,7 +52,7 @@ handled:List[Str]
 found:List[diag.Diag]
 }
 fn new_walker(ck:typeck.Ck,inferred:Map[Str,Bool])->Walker{
-Walker{scoped:ck.scoped_changes,uses:ck.uses,cx:ck.cx,etypes:ck.expr_types,targets:ck.method_targets,inferred:inferred,body:Body{sites:[],calls:[],quiet:[],pure_calls:[]},unsafe_depth:0,handled:[],found:[]}
+Walker{scoped:ck.scoped_changes,uses:ck.uses,cx:ck.cx,etypes:ck.expr_types,targets:ck.method_targets,inferred:inferred,body:Body{sites:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[]},unsafe_depth:0,handled:[],found:[]}
 }
 impl Walker{
 fn err(mut self,code:Str,span:ast.Span,msg:Str){
@@ -451,15 +455,18 @@ for a in args{
 match a.expr.kind{
 Closure{body,..}=>{
 if self.scoped.contains(body.span.lo){
-var w=Walker{scoped:self.scoped,uses:self.uses,cx:self.cx,etypes:self.etypes,targets:self.targets,inferred:self.inferred,body:Body{sites:[],calls:[],quiet:[],pure_calls:[]},unsafe_depth:0,handled:[],found:[]}
+var w=Walker{scoped:self.scoped,uses:self.uses,cx:self.cx,etypes:self.etypes,targets:self.targets,inferred:self.inferred,body:Body{sites:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[]},unsafe_depth:0,handled:[],found:[]}
 w.expr(a.expr)
 for site in w.body.sites{
 if site.0=="async"or site.0=="net"{
-var d=diag.error("E0485",site.1.lo,site.1.hi,"this waits inside a closure that changes a variable of the function around it for the tasks of a scope")
-d.note("while the closure waits, the next task that calls it would find the variable taken: take what it needs out, wait outside the closure, or keep the state in a `Shared` (`s.update(|v| ...)`)")
-self.found.push(d)
-break
+self.body.held_sites.push(site)
 }
+}
+for c in w.body.calls{
+self.body.held_calls.push(c)
+}
+for c in w.body.quiet{
+self.body.held_calls.push(c)
 }
 }
 }
@@ -582,7 +589,7 @@ if locked{
 for a in args{
 match a.expr.kind{
 Closure{..}=>{
-var w=Walker{scoped:self.scoped,uses:self.uses,cx:self.cx,etypes:self.etypes,targets:self.targets,inferred:self.inferred,body:Body{sites:[],calls:[],quiet:[],pure_calls:[]},unsafe_depth:0,handled:[],found:[]}
+var w=Walker{scoped:self.scoped,uses:self.uses,cx:self.cx,etypes:self.etypes,targets:self.targets,inferred:self.inferred,body:Body{sites:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[]},unsafe_depth:0,handled:[],found:[]}
 w.expr(a.expr)
 for site in w.body.sites{
 if site.0=="async"{
@@ -849,6 +856,26 @@ changed=true
 }
 if not changed{
 break
+}
+}
+// A closure that changes a variable for the tasks of a scope must not wait, directly or through a private function.
+for f in fns{
+var held:List[(Str,ast.Span)]=[]
+for site in f.body.held_sites{
+held.push(site)
+}
+for c in f.body.held_calls{
+let performed=effects.get(c.0).unwrap_or([])
+if performed.contains("async"){
+held.push(("async",c.1))
+}else if performed.contains("net"){
+held.push(("net",c.1))
+}
+}
+for site in held{
+var d=diag.error("E0485",site.1.lo,site.1.hi,"this waits inside a closure that changes a variable of the function around it for the tasks of a scope")
+d.note("while the closure waits, the next task that calls it would find the variable taken: take what it needs out, wait outside the closure, or keep the state in a `Shared` (`s.update(|v| ...)`)")
+found.push(d)
 }
 }
 // A function called inside `comptime` must be pure: the effects of the private ones are known now.

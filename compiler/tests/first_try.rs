@@ -321,3 +321,95 @@ fn main() {
 ");
     assert_eq!(t.len(), 1);
 }
+
+/// 6.1l: the scope of the handler rule and of the `let` rule. A method named `spawn` of the program's own keeps its
+/// closure (E0483); a handler that waits through a private function holds the variable while it waits (E0485); a `let`
+/// that a closure changes from outside stays an error whichever change came first; a closure that passes an outer `var`
+/// on as `mut` changes it for real.
+#[test]
+fn scopes_and_lets_after_6_1l() {
+    let own = common::codes(r#"struct MyScope {
+    id: Int
+}
+
+impl MyScope {
+    fn spawn(self, f: || -> Int) -> List[|| -> Int] {
+        [f]
+    }
+}
+
+fn main() {
+    var n = 0
+    let s = MyScope { id: 1 }
+    let h = s.spawn(|| {
+        n += 1
+        n
+    })
+    print(h.len())
+}
+"#);
+    assert_eq!(own, vec!["E0483".to_string()], "{own:?}");
+    let helper = common::codes(r#"use std.http
+
+fn fetch() -> Str {
+    match http.get("http://127.0.0.1:1/") {
+        ok(r) => r.text()
+        err(_) => "x"
+    }
+}
+
+fn main() {
+    var n = 0
+    match http.listen("127.0.0.1", 0) {
+        ok(server) => {
+            let _ = server.serve(|_req| {
+                n += 1
+                http.reply(200, fetch())
+            })
+        }
+        err(_) => print("cannot listen")
+    }
+    print(n)
+}
+"#);
+    assert_eq!(helper, vec!["E0485".to_string()], "{helper:?}");
+    let order = common::codes(r#"fn main() {
+    let n = 0
+    n += 1
+    [1].for_each(|x| n += x)
+    print(n)
+}
+"#);
+    assert_eq!(order, vec!["E0408".to_string()], "{order:?}");
+    let on_mut = common::codes(r#"fn fill(mut xs: List[Int]) {
+    xs.push(2)
+}
+
+fn main() {
+    let xs = [1]
+    [1].for_each(|_x| fill(mut xs))
+    print(xs.len())
+}
+"#);
+    assert_eq!(on_mut, vec!["E0451".to_string()], "{on_mut:?}");
+    let ran = common::interp(r#"fn fill(mut xs: List[Int]) {
+    xs.push(2)
+}
+
+fn main() {
+    var xs = [1]
+    [1].for_each(|_x| fill(mut xs))
+    let ys = []
+    fill(mut ys)
+    print("{xs.len()} {ys.len()}")
+}
+"#).unwrap();
+    assert_eq!(ran, "2 1\n");
+    // The comparator of two pairs is not a way to take a pair apart: the note says what to write.
+    let note = common::check(r#"fn main() {
+    let m: Map[Str, Int] = Map.new()
+    print(m.entries().sort_by(|a, b| a.1 - b.1))
+}
+"#);
+    assert!(!note.0 && note.1.contains("takes a key function of one value"), "{note:?}");
+}

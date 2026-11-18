@@ -84,6 +84,10 @@ pub self_modes:Map[Int,ast.ParamMode]
 pub method_targets:Map[Int,MTarget]
 // Method names written without `()` that are called (`c.code`; 6.1l), by the span of the expression.
 pub prop_calls:Map[Int,Int]
+// The parameters of closures that take a tuple apart (`|k, v|`; 6.1l), by local id, for the note of E0406.
+pub split_locals:List[Int]
+// The `let` locals that were made `var`s (6.1l), by local id.
+pub promoted:List[Int]
 // How each `?` converts the error: (0 identity | 1 wrap in variant (adt, index) | 2 through `From`, adt, variant).
 pub try_convs:Map[Int,(Int,Int,Int)]
 // Type of every local binding (indexed by resolver local id), after `finish`.
@@ -289,7 +293,7 @@ var locals:List[Opt[types.Ty]]=[]
 for _l in r.locals{
 locals.push(none)
 }
-Ck{cx:cx,uses:r.uses,rlocals:r.locals,vars:[],kinds:[],locals:locals,expr_types:Map.new(),recorded:[],fcx:[],method_modes:Map.new(),self_modes:Map.new(),method_targets:Map.new(),prop_calls:Map.new(),try_convs:Map.new(),local_types:[],method_generics:[],pending:[],callee:none,closures:[],fn_decls:fn_decls,struct_decls:struct_decls,const_decls:const_decls,bail:false,private_seen:[],char_lits:Map.new(),opaque:[],checked:[],origin:none,bare:r.bare,bare_ok:Map.new(),call_want:none,call_bytes:false,cap_changes:[],closure_calls:[],byref:Map.new(),scoped_changes:[]}
+Ck{cx:cx,uses:r.uses,rlocals:r.locals,vars:[],kinds:[],locals:locals,expr_types:Map.new(),recorded:[],fcx:[],method_modes:Map.new(),self_modes:Map.new(),method_targets:Map.new(),prop_calls:Map.new(),split_locals:[],promoted:[],try_convs:Map.new(),local_types:[],method_generics:[],pending:[],callee:none,closures:[],fn_decls:fn_decls,struct_decls:struct_decls,const_decls:const_decls,bail:false,private_seen:[],char_lits:Map.new(),opaque:[],checked:[],origin:none,bare:r.bare,bare_ok:Map.new(),call_want:none,call_bytes:false,cap_changes:[],closure_calls:[],byref:Map.new(),scoped_changes:[]}
 }
 // Whether a value of the type holds a mutable shared cell (`Shared`, `Atomic`, `Ref`, `Arena`, `Pool`) in it.
 fn holds_cell(cx:tyctx.Cx,t:types.Ty,depth:Int)->Bool{
@@ -1073,12 +1077,15 @@ match root.kind{
 Ident(n)=>{
 match self.uses.get(root.span.lo){
 some(Local(l))=>{
-if not self.rlocals[l].mutable and not self.promote_let(l){
+if(not self.rlocals[l].mutable and not self.promote_let(l))or self.let_in_closure(l){
 var d=diag.error("E0408",place.span.lo,place.span.hi,"cannot assign to `{n}`: it is immutable")
 d.note("declare it with `var {n} = ...` (or take it as `mut {n}: T` if it is a parameter)")
 d.note("declared at offset {self.rlocals[l].lo}")
 if self.rlocals[l].kw>=0{
 d.fix(self.rlocals[l].kw,self.rlocals[l].kw+3,"var")
+}else if self.rlocals[l].param{
+d.fix(self.rlocals[l].lo,self.rlocals[l].lo,"mut ")
+d.note("a `mut` parameter is passed as `f(mut x)` with `x` a `var`")
 }
 self.cx.findings.push(d)
 }else{
@@ -1609,7 +1616,21 @@ TVar(_)=>self.fresh()
 TError=>self.fresh()
 _=>{
 let sh=self.show(bt)
-self.err("E0406",e.span.lo,e.span.hi,"`{sh}` has no field `{index}`")
+var d=diag.error("E0406",e.span.lo,e.span.hi,"`{sh}` has no field `{index}`")
+match base.kind{
+Ident(_)=>{
+match self.local_id(base.span.lo){
+some(l)=>{
+if self.split_locals.contains(l){
+d.note("a closure with two parameters where one pair is given takes the pair apart (`|k, v|`); it is not a comparator of two pairs: `xs.sort_by(|p| p.1)` takes a key function of one value, for the reverse order `.reversed()` the result")
+}
+}
+none=>{}
+}
+}
+_=>{}
+}
+self.cx.findings.push(d)
 types.Ty.TError
 }
 }
@@ -2229,6 +2250,9 @@ if i<params.len(){
 pt=some(params[i])
 }
 let at0=self.check_expr(a.expr,pt)
+if a.mode==ast.ParamMode.Mut{
+self.note_mut_arg(a.expr)
+}
 if variadic and i>=params.len(){
 self.pending.push(Pending.PVariadic(at0,a.expr.span))
 }
@@ -3813,7 +3837,50 @@ return false
 }
 }
 self.rlocals.set(l,resolver.Local{name:r.name,lo:r.lo,mutable:true,used:r.used,kw:r.kw,param:r.param})
+self.promoted.push(l)
 true
+}
+// A `let` made a `var` that a closure written inside the function changes from outside it keeps the error, whichever
+// change came first.
+fn let_in_closure(self,l:Int)->Bool{
+if not self.promoted.contains(l)or self.fcx.is_empty(){
+return false
+}
+let from=self.fcx[self.cur()].cap_from
+from>=0 and self.rlocals[l].lo<from
+}
+// A `mut` argument changes the variable it names: a `let` of this function becomes a `var` (6.1l), and a closure that
+// passes an outer variable on as `mut` changes it from outside (the cell rules of 6.1k).
+fn note_mut_arg(mut self,x:ast.Expr){
+var root=x
+loop{
+match root.kind{
+Field{base:b,..}=>root=b
+TupleField{base:b,..}=>root=b
+Index{base:b,..}=>root=b
+_=>break
+}
+}
+match root.kind{
+Ident(n)=>{
+match self.uses.get(root.span.lo){
+some(Local(l))=>{
+if not self.rlocals[l].mutable{
+let _p=self.promote_let(l)
+}
+if self.let_in_closure(l){
+// Not a `var` after all: ownership reports the `mut` argument (E0451) with the fix.
+let r=self.rlocals[l]
+self.rlocals.set(l,resolver.Local{name:r.name,lo:r.lo,mutable:false,used:r.used,kw:r.kw,param:r.param})
+}else if self.rlocals[l].mutable{
+self.captured_change(l,n,x.span,"passes along as `mut`")
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
 }
 fn check_mut_receiver(mut self,base:ast.Expr,method:Str){
 var root=base
@@ -3829,7 +3896,7 @@ match root.kind{
 Ident(n)=>{
 match self.uses.get(root.span.lo){
 some(Local(l))=>{
-if not self.rlocals[l].mutable and not self.promote_let(l){
+if(not self.rlocals[l].mutable and not self.promote_let(l))or self.let_in_closure(l){
 var d=diag.error("E0426",base.span.lo,base.span.hi,"`{method}` changes `{n}`, but `{n}` is immutable")
 d.note("declare it with `var {n} = ...` (or take it as `mut {n}: T`)")
 if self.rlocals[l].kw>=0{
@@ -3920,6 +3987,12 @@ none=>t=self.fresh()
 }
 }
 self.set_local(p.name,t)
+if split.is_some(){
+match self.local_id(p.name.span.lo){
+some(l)=>self.split_locals.push(l)
+none=>{}
+}
+}
 ptys.push(t)
 }
 var rt=types.Ty.TError
@@ -4981,7 +5054,7 @@ return false
 match self.method_targets.get(key(callee.span.lo,callee.span.hi)){
 some(t)=>{
 match t.origin{
-OImpl(i)=>self.cx.show(self.cx.impls[i].target).ends_with("Scope")
+OImpl(i)=>self.cx.show(self.cx.impls[i].target)=="task.Scope"
 _=>false
 }
 }
