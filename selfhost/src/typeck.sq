@@ -120,6 +120,8 @@ pub bare_ok:Map[Int,(Int,Int)]
 pub call_want:Opt[types.Ty]
 // `text.bytes()` where `Bytes` is expected is `text.to_bytes()`: set for the callee being checked.
 pub call_bytes:Bool
+// The argument of `xs.sort_by(f)`, `min_by` or `max_by` when it takes two parameters: a comparator, not a key function (6.1m).
+pub call_cmp:Opt[ast.Expr]
 // Changes of variables declared outside a closure (resolved when everything is checked: whether the closure is
 // an argument the callee does not keep decides if it is E0483), the calls that have a closure literal as an
 // argument, and the outer variables each closure changes through a cell (by the key of its body).
@@ -293,7 +295,7 @@ var locals:List[Opt[types.Ty]]=[]
 for _l in r.locals{
 locals.push(none)
 }
-Ck{cx:cx,uses:r.uses,rlocals:r.locals,vars:[],kinds:[],locals:locals,expr_types:Map.new(),recorded:[],fcx:[],method_modes:Map.new(),self_modes:Map.new(),method_targets:Map.new(),prop_calls:Map.new(),split_locals:[],promoted:[],try_convs:Map.new(),local_types:[],method_generics:[],pending:[],callee:none,closures:[],fn_decls:fn_decls,struct_decls:struct_decls,const_decls:const_decls,bail:false,private_seen:[],char_lits:Map.new(),opaque:[],checked:[],origin:none,bare:r.bare,bare_ok:Map.new(),call_want:none,call_bytes:false,cap_changes:[],closure_calls:[],byref:Map.new(),scoped_changes:[]}
+Ck{cx:cx,uses:r.uses,rlocals:r.locals,vars:[],kinds:[],locals:locals,expr_types:Map.new(),recorded:[],fcx:[],method_modes:Map.new(),self_modes:Map.new(),method_targets:Map.new(),prop_calls:Map.new(),split_locals:[],promoted:[],try_convs:Map.new(),local_types:[],method_generics:[],pending:[],callee:none,closures:[],fn_decls:fn_decls,struct_decls:struct_decls,const_decls:const_decls,bail:false,private_seen:[],char_lits:Map.new(),opaque:[],checked:[],origin:none,bare:r.bare,bare_ok:Map.new(),call_want:none,call_bytes:false,call_cmp:none,cap_changes:[],closure_calls:[],byref:Map.new(),scoped_changes:[]}
 }
 // Whether a value of the type holds a mutable shared cell (`Shared`, `Atomic`, `Ref`, `Arena`, `Pool`) in it.
 fn holds_cell(cx:tyctx.Cx,t:types.Ty,depth:Int)->Bool{
@@ -542,6 +544,64 @@ return params.len()
 _=>0
 }
 }
+// Whether `e` is a closure of two parameters or a function (by name) of two parameters.
+fn takes_two(mut self,e:ast.Expr)->Bool{
+match e.kind{
+Closure{params,..}=>params.len()==2
+Ident(n)=>{
+match self.uses.get(e.span.lo){
+some(Item(_))=>{
+match self.fn_decls.get(n){
+some(f)=>f.params.len()==2
+none=>false
+}
+}
+some(Local(l))=>{
+match self.locals[l]{
+some(t)=>{
+match self.shallow(t){
+TFn(ps,_,_)=>ps.len()==2
+_=>false
+}
+}
+none=>false
+}
+}
+_=>false
+}
+}
+_=>false
+}
+}
+// Is the two-parameter argument `a` of `sort_by` (and `min_by`, `max_by`) on `bt` a comparator of two elements? It
+// is, unless the elements are pairs and a closure does not use both parameters: `pairs.sort_by(|k, v| v)` is a key
+// function that takes the pair apart (6.1l), `pairs.sort_by(|a, b| a.1 - b.1)` a comparator.
+fn is_comparator(mut self,a:ast.Expr,bt:types.Ty)->Bool{
+var elem=types.Ty.TError
+match bt{
+TBuiltin(types.BuiltinTy.List,ts)=>{
+if ts.len()==1{
+elem=self.shallow(ts[0])
+}
+}
+_=>return false
+}
+let pair=match elem{
+TTuple(ts)=>ts.len()==2
+_=>false
+}
+if not pair{
+return true
+}
+match a.kind{
+Closure{params,body,..}=>{
+let n0=params[0].name.name
+let n1=params[1].name.name
+return mentions_name(body,n0)and mentions_name(body,n1)
+}
+_=>true
+}
+}
 // Whether a function of two parameters was given where one of one parameter is wanted.
 fn two_for_one(mut self,expected:types.Ty,found:types.Ty)->Bool{
 match self.shallow(expected){
@@ -597,7 +657,7 @@ d.fix(e.span.lo,e.span.lo,"ok(")
 d.fix(e.span.hi,e.span.hi,")")
 d.note("wrap the value: `ok(...)` (or `err(...)` for a failure)")
 }else if self.two_for_one(expected,found){
-d.note("`sort_by`, `min_by` and `max_by` take a key function of one value, not a comparator of two: `xs.sort_by(|x| x.age)`; for the reverse order `.reversed()` the result")
+d.note("`sort_by`, `min_by` and `max_by` take a key function of one value (`xs.sort_by(|x| x.age)`) or a comparator of two (`xs.sort_by(|a, b| a.age - b.age)`, which returns a number or an `Order`)")
 }else if(es=="Char"and fsh=="Str")or(es=="Str"and fsh=="Char"){
 match self.char_lits.get(e.span.lo){
 some(l)=>{
@@ -1557,6 +1617,9 @@ Call{callee,args}=>{
 match callee.kind{
 Ident(_)=>self.call_want=expected
 Field{name,..}=>{
+if args.len()==1 and cmp_method(name.name)!=""and self.takes_two(args[0].expr){
+self.call_cmp=some(args[0].expr)
+}
 if name.name=="bytes"and args.is_empty(){
 match expected{
 some(x)=>self.call_bytes=self.shallow(x)==types.Ty.TBytes
@@ -1622,7 +1685,7 @@ Ident(_)=>{
 match self.local_id(base.span.lo){
 some(l)=>{
 if self.split_locals.contains(l){
-d.note("a closure with two parameters where one pair is given takes the pair apart (`|k, v|`); it is not a comparator of two pairs: `xs.sort_by(|p| p.1)` takes a key function of one value, for the reverse order `.reversed()` the result")
+d.note("a closure with two parameters where one pair is given takes the pair apart (`|k, v|`); it is not a comparator of two pairs (a comparator uses both parameters: `|a, b| a.1 - b.1`); a key function of one value is `xs.sort_by(|p| p.1)`")
 }
 }
 none=>{}
@@ -2189,6 +2252,7 @@ self.callee=some(key(callee.span.lo,callee.span.hi))
 let ct0=self.check_expr(callee,none)
 self.call_want=none
 self.call_bytes=false
+self.call_cmp=none
 // `x.to_str()` is the text `"{x}"` writes: an `Opt` or `Res` is as wrong there as in text (E0482).
 match callee.kind{
 Field{base,name}=>{
@@ -2721,6 +2785,8 @@ none=>{}
 let called=self.callee==some(key(e.span.lo,e.span.hi))
 let want_bytes=self.call_bytes
 self.call_bytes=false
+let cmp_arg=self.call_cmp
+self.call_cmp=none
 let bt0=self.check_expr(base,none)
 let bt=self.shallow(bt0)
 // Struct field, unless this is a call and a method of that name exists.
@@ -2750,6 +2816,15 @@ _=>{}
 var method_name=name.name
 if called and want_bytes and method_name=="bytes"and bt==types.Ty.TStr{
 method_name="to_bytes"
+}
+// `sort_by`, `min_by` and `max_by` with a comparator of two parameters are `sort_cmp`, `min_cmp` and `max_cmp` (6.1m).
+match cmp_arg{
+some(a)=>{
+if called and cmp_method(method_name)!=""and self.is_comparator(a,bt){
+method_name=cmp_method(method_name)
+}
+}
+none=>{}
 }
 match self.lookup_method(bt,method_name){
 some(hit)=>{
@@ -3384,6 +3459,9 @@ d.note("implement it: `impl {o.1} for {self.cx.adts[id].name} \{ ... \}`")
 }
 }
 _=>{
+if o.1=="CmpResult"{
+d.note("a comparator returns a number (negative, zero, positive: `a.age - b.age`) or an `Order` (`a.age.cmp(b.age)`), not `{sh}`")
+}
 if o.1=="From"{
 d.note("a `Char` converts to `Str` (`c.to[Str]()`, or `\"\{c\}\"`) and to `Int` (`c.to[Int]()` is `c.code()`) only; numbers convert with `x.to[F64]()`")
 }
@@ -5506,6 +5584,32 @@ if c<0 or c>1114111 or(c>=55296 and c<=57343){
 }else{
 "{Char.from_code_unchecked(c)}"
 }
+}
+// The comparator method that stands for `sort_by`, `min_by` or `max_by` given a function of two parameters, else "".
+fn cmp_method(name:Str)->Str{
+if name=="sort_by"{
+"sort_cmp"
+}else if name=="min_by"{
+"min_cmp"
+}else if name=="max_by"{
+"max_cmp"
+}else{
+""
+}
+}
+// Whether `e` has an identifier `n`.
+fn mentions_name(e:ast.Expr,n:Str)->Bool{
+for x in ast.walk(e,[]){
+match x.kind{
+Ident(m)=>{
+if m==n{
+return true
+}
+}
+_=>{}
+}
+}
+false
 }
 fn mentions(e:ast.Expr,n:Str)->Bool{
 match e.kind{

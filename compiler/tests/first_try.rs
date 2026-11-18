@@ -19,6 +19,8 @@
 //! - `guesses_6_1l` (6.1l): `Unit` for `()`, a method written without `()` (`c.code`, `s.len`), `test` as a name, a `let` the function
 //!   changes, `|k, v|` for a tuple parameter, a `main` that returns `Res[(), fs.Err]`; `tests` below: handlers that change outer variables,
 //!   the `Show` of every library error, what stays an error
+//! - `comparators_6_1m` (6.1m): `sort_by`, `min_by` and `max_by` with a comparator of two parameters (a number or an `Order`), next to the key
+//!   function of one; `tests` below: what stays an error
 //! - `model_guesses`: `p: mut T` for `mut p: T`, `Char.from_code(n)` as a `Char`, `s[a..]` on text, fields public without a marker
 
 mod common;
@@ -40,6 +42,7 @@ fn cases() -> Vec<(&'static str, &'static str, &'static str)> {
         ("closure_outer_vars", include_str!("first_try/closure_outer_vars.sq"), include_str!("first_try/closure_outer_vars.out")),
         ("discarded_values", include_str!("first_try/discarded_values.sq"), include_str!("first_try/discarded_values.out")),
         ("guesses_6_1l", include_str!("first_try/guesses_6_1l.sq"), include_str!("first_try/guesses_6_1l.out")),
+        ("comparators_6_1m", include_str!("first_try/comparators_6_1m.sq"), include_str!("first_try/comparators_6_1m.out")),
     ]
 }
 
@@ -47,7 +50,7 @@ fn cases() -> Vec<(&'static str, &'static str, &'static str)> {
 #[test]
 fn the_guesses_check_with_zero_diagnostics() {
     for (name, src, _) in cases() {
-        if ["auto_use", "partial_effects", "bare_variant", "to_str", "closure_outer_vars", "discarded_values", "guesses_6_1l"].contains(&name) {
+        if ["auto_use", "partial_effects", "bare_variant", "to_str", "closure_outer_vars", "discarded_values", "guesses_6_1l", "comparators_6_1m"].contains(&name) {
             let found = common::findings(&src.replace("
 ", "
 "));
@@ -405,11 +408,22 @@ fn main() {
 }
 "#).unwrap();
     assert_eq!(ran, "2 1\n");
-    // The comparator of two pairs is not a way to take a pair apart: the note says what to write.
-    let note = common::check(r#"fn main() {
+    // The comparator of two pairs is a comparator (6.1m); a closure that uses one parameter takes the pair apart (6.1l).
+    let ran = common::interp(r#"fn main() {
     let m: Map[Str, Int] = Map.new()
+    m.insert("a", 2)
+    m.insert("b", 1)
     print(m.entries().sort_by(|a, b| a.1 - b.1))
+    print(m.entries().sort_by(|_k, v| v))
+}
+"#).unwrap();
+    assert_eq!(ran, "[(\"b\", 1), (\"a\", 2)]
+[(\"b\", 1), (\"a\", 2)]
+");
+    // A comparator that does not return a number or an `Order` says what it must return.
+    let note = common::check(r#"fn main() {
+    print([3, 1, 2].sort_by(|a, b| a > b))
 }
 "#);
-    assert!(!note.0 && note.1.contains("takes a key function of one value"), "{note:?}");
+    assert!(!note.0 && note.1.contains("does not implement `CmpResult`") && note.1.contains("a comparator returns a number"), "{note:?}");
 }
