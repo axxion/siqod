@@ -119,6 +119,8 @@ pub origin:Opt[Str]
 // type made a variant (where -> enum, variant), and the type a call is expected to give, for its callee.
 pub bare:Map[Int,diag.Diag]
 pub bare_ok:Map[Int,(Int,Int)]
+// The resolver found an error (an unknown name): the open types after it are its consequence (E0489 is not reported).
+pub resolve_errors:Bool
 never_vars:List[Int]
 pub call_want:Opt[types.Ty]
 // `text.bytes()` where `Bytes` is expected is `text.to_bytes()`: set for the callee being checked.
@@ -313,7 +315,7 @@ var locals:List[Opt[types.Ty]]=[]
 for _l in r.locals{
 locals.push(none)
 }
-Ck{cx:cx,uses:r.uses,rlocals:r.locals,vars:[],kinds:[],locals:locals,expr_types:Map.new(),recorded:[],fcx:[],method_modes:Map.new(),self_modes:Map.new(),method_targets:Map.new(),prop_calls:Map.new(),split_locals:[],promoted:[],try_convs:Map.new(),local_types:[],method_generics:[],pending:[],callee:none,closures:[],fn_decls:fn_decls,struct_decls:struct_decls,const_decls:const_decls,bail:false,private_seen:[],char_lits:Map.new(),opaque:[],checked:[],origin:none,bare:r.bare,bare_ok:Map.new(),never_vars:[],call_want:none,call_bytes:false,call_cmp:none,cap_changes:[],closure_calls:[],byref:Map.new(),scoped_changes:[],mixed_ops:cx.impls.any(|im|mixed_impl(im))}
+Ck{cx:cx,uses:r.uses,rlocals:r.locals,vars:[],kinds:[],locals:locals,expr_types:Map.new(),recorded:[],fcx:[],method_modes:Map.new(),self_modes:Map.new(),method_targets:Map.new(),prop_calls:Map.new(),split_locals:[],promoted:[],try_convs:Map.new(),local_types:[],method_generics:[],pending:[],callee:none,closures:[],fn_decls:fn_decls,struct_decls:struct_decls,const_decls:const_decls,bail:false,private_seen:[],char_lits:Map.new(),opaque:[],checked:[],origin:none,bare:r.bare,bare_ok:Map.new(),never_vars:[],call_want:none,call_bytes:false,call_cmp:none,cap_changes:[],closure_calls:[],byref:Map.new(),scoped_changes:[],mixed_ops:cx.impls.any(|im|mixed_impl(im)),resolve_errors:r.findings.any(|f|not f.warning)}
 }
 // Whether a value of the type holds a mutable shared cell (`Shared`, `Atomic`, `Ref`, `Arena`, `Pool`) in it.
 fn holds_cell(cx:tyctx.Cx,t:types.Ty,depth:Int)->Bool{
@@ -5003,6 +5005,40 @@ self.cx.findings.push(d)
 }
 }
 }
+// The first variable that no binding reached inside a zonked type that has a shape (`Opt[_]`, `List[_]`, `|_| -> Int`). A
+// bare variable is not reported: the name of a type used as the base of a path (`Order.Less`) has one, and so does a result
+// that is simply unused.
+fn open_var_inside(self,t:types.Ty)->Opt[Int]{
+match t{
+TVar(_)=>none
+_=>self.open_var(t)
+}
+}
+// The first inference variable that no binding reached, in a zonked type.
+fn open_var(self,t:types.Ty)->Opt[Int]{
+match t{
+TVar(v)=>some(v)
+TTuple(ts)=>self.open_var_any(ts)
+TAdt(_,ts)=>self.open_var_any(ts)
+TBuiltin(_,ts)=>self.open_var_any(ts)
+TFn(ps,r,_)=>{
+match self.open_var_any(ps){
+some(v)=>some(v)
+none=>self.open_var(r)
+}
+}
+_=>none
+}
+}
+fn open_var_any(self,ts:List[types.Ty])->Opt[Int]{
+for t in ts{
+match self.open_var(t){
+some(v)=>return some(v)
+none=>{}
+}
+}
+none
+}
 pub fn finish(mut self){
 // Default literal variables.
 for v in 0..self.vars.len(){
@@ -5030,9 +5066,26 @@ self.vars.set(v,some(types.Ty.TUnit))
 }
 }
 var reported:List[types.Ty]=[]
+// Variables that are still open now (6.3b1): each is reported once, at the first expression in the source that has it.
+var open_seen:List[Int]=[]
+// After another error, or a name the checker cannot type (a module that is not there), the open variables are its consequence.
+let had_errors=self.resolve_errors or not self.opaque.is_empty()or self.cx.findings.any(|f|not f.warning)
 for en in self.expr_types.entries(){
 let z=self.zonk(en.1)
 let _p=self.expr_types.insert(en.0,z)
+let open=if had_errors{none}else{self.open_var_inside(z)}
+match open{
+some(v)=>{
+if not open_seen.contains(v){
+open_seen.push(v)
+let lo=en.0/4294967296
+var d=diag.error("E0489",lo,en.0-lo*4294967296,"cannot infer the type of this expression: `{self.show(z)}`")
+d.note("give the type where it is made (`let x: Opt[Int] = none`, `var xs: List[Str] = []`, `|x: Int| ...`) or use the value so that its type follows")
+self.cx.findings.push(d)
+}
+}
+none=>{}
+}
 // A SIMD vector inside a value's type (a list of vectors, a closure taking one); functions named in
 // calls may take and return vectors.
 let is_fn=match z{

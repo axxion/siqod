@@ -9,7 +9,7 @@
 //! `compiler/tests/fuzz/corpus/KIND/` and is replayed on every run, first.
 //!
 //! `SIQ_FUZZ_ITERS=N` is how many mutated inputs each kind gets (default 120), `SIQ_FUZZ_SEED=S` the seed (default 1).
-//! `SIQ_FUZZ_BIG=1` adds the stress inputs of 20,000 levels, which the compiler does not survive yet (6.3c1, 6.3c2).
+//! `SIQ_FUZZ_BIG=1` adds the stress inputs of 20,000 levels (6.3c1 is fixed: E0114; 6.3c2, the time, is not).
 //! Everything is bounded: a process that runs longer than its limit is killed and reported as a hang.
 #![allow(dead_code)]
 

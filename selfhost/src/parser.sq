@@ -19,6 +19,15 @@ hole_live:List[Bool]
 bare:List[ast.Ident]
 // The files of `comptime embed("path")` the front end read: (where the path's literal starts, the contents).
 embeds:List[(Int,Str)]
+// How deep the parts being parsed are inside each other, a chain (`a+b+c`, `x.f().g()`) counting each link: past `max_depth()` the
+// later passes would run out of stack (6.3c1), so it is an error (E0114).
+depth:Int
+deep_said:Bool
+}
+// The deepest nesting a program may have, in steps of the parser (about three for a parenthesis or a block, one for a term of a
+// long sum or a link of a method chain). Real code stays under 100.
+pub fn max_depth()->Int{
+1500
 }
 fn is_upper(s:Str)->Bool{
 s.byte_len()>0 and s.byte_at(0)>=65 and s.byte_at(0)<=90
@@ -87,6 +96,22 @@ kept="{kept}{lexeme.byte_slice(k, k + 1)}"
 kept.float_or(0.0)
 }
 impl Parser{
+// One level deeper; false (and the error, once) when that is too deep, and then the caller gives up on this part.
+fn deeper(mut self)->Bool{
+self.depth+=1
+if self.depth<=max_depth(){
+return true
+}
+if not self.deep_said{
+self.deep_said=true
+let lo=self.lo()
+let hi=self.hi()
+var d=diag.error("E0114",lo,hi,"this is nested too deeply: the limit is about {max_depth()/3} levels of parentheses, blocks or calls, or a chain of {max_depth()} terms")
+d.note("split the expression into `let` bindings or functions; a chain longer than that is written as a loop or a list")
+self.diags.push(d)
+}
+false
+}
 // ------------------------------------------------------------ helpers
 fn kind(self)->Str{
 self.toks[self.pos].kind
@@ -823,6 +848,15 @@ ok(ast.ItemKind.Extern(ast.ExternBlock{abi:abi,items:items}))
 }
 // ------------------------------------------------------------ types
 fn ty(mut self)->Res[ast.Type,Str]{
+if not self.deeper(){
+self.depth-=1
+return err("")
+}
+let t=self.ty_at()
+self.depth-=1
+t
+}
+fn ty_at(mut self)->Res[ast.Type,Str]{
 let lo=self.lo()
 let k=self.kind()
 var kind=ast.TypeKind.Unit
@@ -980,7 +1014,13 @@ ok(ast.stmt(kind,lo,self.prev_hi()))
 }
 // ------------------------------------------------------------ expressions
 pub fn expr(mut self)->ast.Expr{
-self.range()
+if not self.deeper(){
+self.depth-=1
+return self.err_expr()
+}
+let e=self.range()
+self.depth-=1
+e
 }
 fn starts_expr(self)->Bool{
 let k=self.kind()
@@ -1012,6 +1052,16 @@ lhs
 // Precedence climbing. Levels: or 1, and 2, not 3, comparison 4 (non-associative),
 // | 5, ^ 6, & 7, shifts 8, + - 9, * / % 10.
 fn binary(mut self,min:Int)->ast.Expr{
+if not self.deeper(){
+self.depth-=1
+return self.err_expr()
+}
+let before=self.depth
+let e=self.binary_at(min)
+self.depth=before-1
+e
+}
+fn binary_at(mut self,min:Int)->ast.Expr{
 let lo=self.lo()
 var lhs=ast.expr(ast.ExprKind.Unit,lo,lo)
 if min<=3 and self.at("Not"){
@@ -1030,6 +1080,9 @@ if prec<min{
 break
 }
 let op_span=self.bump()
+if not self.deeper(){
+break
+}
 let rhs=self.binary(prec+1)
 lhs=ast.expr(ast.ExprKind.Binary{op:op,lhs:lhs,rhs:rhs},lhs.span.lo,rhs.span.hi)
 if prec==4{
@@ -1055,6 +1108,15 @@ none=>break
 lhs
 }
 fn unary(mut self)->ast.Expr{
+if not self.deeper(){
+self.depth-=1
+return self.err_expr()
+}
+let e=self.unary_at()
+self.depth-=1
+e
+}
+fn unary_at(mut self)->ast.Expr{
 let lo=self.lo()
 var op=ast.UnOp.Neg
 if self.at("Minus"){
@@ -1097,10 +1159,21 @@ params.push(ast.ClosureParam{name:n,ty:none})
 ast.expr(ast.ExprKind.Closure{params:params,ret:none,body:e},at,at)
 }
 fn postfix_chain(mut self)->ast.Expr{
+let before=self.depth
+let e=self.postfix_links()
+self.depth=before
+e
+}
+fn postfix_links(mut self)->ast.Expr{
 let lo=self.lo()
 var e=self.primary()
 while true{
 let k=self.kind()
+if k=="LParen"or k=="LBracket"or k=="Dot"or k=="Question"{
+if not self.deeper(){
+return e
+}
+}
 if k=="LParen"{
 let _open=self.bump()
 let saved=self.no_struct
@@ -1666,6 +1739,15 @@ self.expect("RBrace")?
 ok((fields,rest))
 }
 fn pat_single(mut self)->Res[ast.Pat,Str]{
+if not self.deeper(){
+self.depth-=1
+return err("")
+}
+let p=self.pat_one()
+self.depth-=1
+p
+}
+fn pat_one(mut self)->Res[ast.Pat,Str]{
 let lo=self.lo()
 let tk=self.toks[self.pos]
 let k=tk.kind
@@ -1775,7 +1857,7 @@ var diags=prior
 for d in lexed.diags{
 diags.push(d)
 }
-var p=Parser{toks:lexed.toks,pos:0,no_struct:false,src:src,diags:diags,holes:[],hole_live:[],bare:[],embeds:embeds}
+var p=Parser{toks:lexed.toks,pos:0,no_struct:false,src:src,diags:diags,holes:[],hole_live:[],bare:[],embeds:embeds,depth:0,deep_said:false}
 let m=p.module()
 (m,p.diags)
 }
