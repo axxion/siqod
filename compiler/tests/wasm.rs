@@ -281,3 +281,44 @@ fn the_6_1q_first_try_program_runs_on_wasm() {
         assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), want, "{}", String::from_utf8_lossy(&out.stderr));
     }
 }
+
+/// 6.8d: `split`, `find`, `contains` and `replace` (and `Bytes.find`) use SIMD vectors of 16 bytes natively; a module has
+/// none, so the library's loop of bytes is compiled for it. Both give the same results, on texts longer than 16 bytes with
+/// the part at the start, in the middle, across a block of 16 and at the very end, and on what is absent.
+#[test]
+fn text_search_builds_for_wasm_and_agrees_with_the_interpreter() {
+    let src = r#"fn main() {
+    let text = "the quick brown fox jumps over the lazy dog; the end of the line, the end"
+    print("{text.find("the").unwrap_or(-1)} {text.find("end").unwrap_or(-1)} {text.find("dog").unwrap_or(-1)} {text.find("cat").unwrap_or(-1)}")
+    print("{text.find("end of the line").unwrap_or(-1)} {text.find("the end").unwrap_or(-1)} {text.find("e").unwrap_or(-1)} {text.find("").unwrap_or(-1)}")
+    print("{text.contains("lazy")} {text.contains("lazy cat")} {text.contains("t")} {text.contains("end")}")
+    print("{text.split("the").len()} {text.split("; ").len()} {text.split("zzz").len()} {text.split(" ").len()}")
+    print("{text.split("the").join("|")}")
+    print(text.replace("the", "THE"))
+    print(text.replace("o", "00"))
+    print("{"".find("a").is_none()} {"a".find("a").unwrap_or(-1)} {"ab".split("b").len()} {"aaaa".replace("aa", "b")}")
+    let long = "0123456789".repeat(40) + "needle" + "0123456789".repeat(3)
+    print("{long.find("needle").unwrap_or(-1)} {long.find("9012").unwrap_or(-1)} {long.contains("89needle01")} {long.split("needle").len()}")
+    let bytes = long.to_bytes()
+    print("{bytes.find(Bytes.of([110, 101, 101]), 0).unwrap_or(-1)} {bytes.find(Bytes.of([57, 48]), 100).unwrap_or(-1)} {bytes.find(Bytes.of([1, 2]), 0).is_none()}")
+    print("{text.find("é").is_none()} {"héllo wörld, héllo again, wörld".split("wörld").len()} {"héllo wörld, héllo again".replace("héllo", "x")}")
+}
+"#;
+    let bytes = module("search.sq", src).expect("it has a main").unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(well_formed(&bytes));
+    let (want, failed) = interpret("search.sq".to_string(), src.to_string());
+    assert!(failed.is_none(), "{failed:?}");
+    assert!(want.lines().count() >= 10, "{want}");
+    // natively as well: the same text
+    let exe = common::build_exe("search_native", src, &[]).unwrap();
+    let native = common::run_exe(&exe, &[]);
+    assert_eq!(String::from_utf8_lossy(&native.stdout).replace("\r\n", "\n"), want, "native differs from the interpreter");
+    if let Some(cmd) = runtime() {
+        let dir = common::scratch("search-wasm");
+        let path = dir.join("search.wasm");
+        std::fs::write(&path, &bytes).unwrap();
+        let out = Command::new(&cmd[0]).args(&cmd[1..]).arg(&path).output().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), want, "{}", String::from_utf8_lossy(&out.stderr));
+    }
+}
