@@ -1,8 +1,6 @@
 # Siqod reference for code generation
 
-Everything to write correct Siqod; each `siqod` block compiles. A compiler error's fix is usually exact.
-
-Layers: `siq topic` prints the core, `siq topic NAME` a sheet, `siq topic full` this document.
+Everything to write correct Siqod; each `siqod` block compiles. A compiler error's fix is usually exact. `siq topic` prints the core, `siq topic NAME` a sheet, `siq topic full` this document.
 
 ## Program
 
@@ -18,14 +16,12 @@ i+=1
 Top-level statements are the body of `main` (then no `fn main`); items may come before or after them.
 
 - A file is a module. `main` is the entry point; it needs no `pub` and no effect list. `siq run file.sq -- args`, `siq build file.sq` (`--target wasm`, ...: `siq topic targets`).
-- Always in scope: `print(value)` (any `Show` value), `args()`, `arg(i)` (`""` when absent), `min(a,b)`, `max(a,b)`, `abs(n)`, `gcd(a,b)`, `pow(n,e)`; library modules need no `use` (`fs.read_text(p)`). A local may take these names.
-- `use std.<module>` imports a library module; members are reached as `module.name`. In a package, `use pkg.net.http` imports `src/net/http.sq`; only its `pub` items are visible.
-- No semicolons: a newline ends a statement. Braces delimit blocks. Write code in the compact layout shown in every block (`siq fmt` makes it): no indentation, no blank lines, a space only where two tokens would merge (`a+b==c`, `if x{`, `}else{`).
-- A line continues when it ends with an operator, `,`, `=`, `->` or `=>`, or the next starts with `.`.
+- Always in scope: `print(value)` (any `Show` value), `args()`, `arg(i)` (`""` when absent), `min(a,b)`, `max(a,b)`, `abs(n)`, `gcd(a,b)`, `pow(n,e)`; a local may take these names. Library modules need no `use` (`fs.read_text(p)`); `use std.<module>` also imports one (`module.name`). In a package, `use pkg.net.http` imports `src/net/http.sq`; only its `pub` items are visible.
+- No semicolons: a newline ends a statement; a line continues when it ends with an operator, `,`, `=`, `->` or `=>`, or the next starts with `.`. Braces delimit blocks. Write the compact layout of every block (`siq fmt` makes it): no indentation, no blank lines, a space only where two tokens would merge (`a+b==c`, `if x{`, `}else{`).
 
 ## Names
 
-Enforced: types, traits and variants are `PascalCase`; functions, values, fields and modules `snake_case`; constants `SCREAMING_CASE`.
+Types, traits and variants are `PascalCase`; functions, values, fields and modules `snake_case`; constants `SCREAMING_CASE`.
 Shadowing is allowed (a new `let x` hides the old one in its block). Unused bindings warn; prefix with `_`. `test` and `prop` are keywords only before a string at the start of an item.
 
 ## Values and types
@@ -46,26 +42,16 @@ Shadowing is allowed (a new `let x` hides the old one in its block). Unused bind
 | `(A, B)` | tuples; `()` is unit (also `Unit`) |
 | `Shared[T]`, `Atomic[T]` | one value across tasks: `Shared.new(x)`: `get()`, `set(x)`, `update(\|v\| new)`, `modify(\|v\| (new, r))`, `read(\|v\| ..)` (no waiting inside); `Atomic.new(0)`: `load`, `store`, `add`, `swap` |
 
-- No implicit conversions. Convert numbers with `x.to[Float]()`: floats truncate; a value that does not fit panics.
-- Integer literals never become floats (`2.0`, not `2`). Overflow, division by zero and out-of-bounds indexing panic; `a.wrap_add(b)`, `wrap_sub`, `wrap_mul` wrap instead.
+- No implicit conversions: `x.to[Float]()` (floats truncate; a value that does not fit panics). Integer literals never become floats (`2.0`, not `2`). Overflow, division by zero and out-of-bounds indexing panic; `a.wrap_add(b)`, `wrap_sub`, `wrap_mul` wrap instead.
 - `a + b` joins two `Str` or two lists, `s * n` and `n * xs` repeat, `a ** n` is the power (`Int ** Int`, `Float ** Int` or `Float`; `-2 ** 2` is `-4`; an `Int` exponent below 0 panics).
-- Strings interpolate: `"total: {a + b}"`; `\{` is a literal brace (`"a\{2,5}"`). Strings inside braces need no escaping: `"{xs.join(", ")}"`.
-- `let` binds once; `var` can be reassigned (`=`, `+=`, `-=`, `*=`, `/=`, `%=`). A `let` that its own function changes is made a `var`; a parameter needs `mut`.
+- Strings interpolate: `"total: {a + b}"`; `\{` is a literal brace (`"a\{2,5}"`). Strings inside braces need no escaping: `"{xs.join(", ")}"`. Escapes `\n \r \t \0 \\ \" \'`; `"\\n"` is a backslash and an `n`.
+- `let` binds (a new `let` of a name shadows); `var` can be reassigned (`=`, `+=`, `-=`, `*=`, `/=`, `%=`). A `let` that its own function changes is made a `var`; a parameter needs `mut`.
 - Tuple assignment changes several places at once, the right side first: `(a, b) = (b, a + b)`, `(xs[i], xs[j]) = (xs[j], xs[i])`.
 - `var xs = []`, `Map.new()`, `Set.new()` take their types from later use.
 
 ## Control flow
 
 ```siqod
-fn classify(n:Int)->Str{
-if n<0{
-"negative"
-}else if n==0{
-"zero"
-}else{
-"positive"
-}
-}
 fn sum_to(n:Int)->Int{
 var total=0
 for i in 0..n+1{
@@ -145,7 +131,7 @@ total+origin_distance(p)
 }
 ```
 
-- Construct variants qualified: `Shape.Circle(1.0)`; bare only where the expected type is that enum (`return Empty`). Inside `match`, variants may be unqualified.
+- Variants are written qualified, `Shape.Circle(1.0)`; bare where the expected type is that enum (`return Empty`) and in `match`.
 - `match` must cover every case; the compiler names missing patterns. Guards: `x if x > 0 => ...`. `_` matches anything.
 - Update a field of a `var`: `p.x = 1.0`. A field is public unless written `priv name: T` (private to its module).
 - `@derive(Eq, Ord, Hash, Show, Clone, Default, Json)` implements standard traits.
@@ -184,7 +170,7 @@ xs.map(|x|x.describe())
 
 `comptime e` computes `e` while compiling and puts the value (number, boolean, character or text) into the program: `const FIB_20=comptime fib(20)`. It must be pure and cannot use locals.
 
-Reflection: `comptime for f in type_info[T].fields { s+="{f.name}={f.get(x)}" }` is unrolled per field; `.variants` gives `v.name`, `v.get(x)`, `v.make(fields)`.
+Reflection: `comptime for f in type_info[T].fields { s+="{f.name}={f.get(x)}" }` unrolls per field; `.variants`: `v.name`, `v.get(x)`, `v.make(fields)`.
 
 ## Errors
 
@@ -196,7 +182,7 @@ Empty
 }
 fn first_line(path:Str)->Res[Str,LoadErr]!fs{
 let text=fs.read_text(path)?
-let lines=text.split("\n")
+let lines=text.lines()
 if lines.is_empty()or lines[0].is_empty(){
 return err(LoadErr.Empty)
 }
@@ -227,7 +213,7 @@ A function lists its effects after its return type: `fn f() -> Int !io !panic`.
 
 - `with v{...}` runs the block, then `v.exit()` (trait `Scope`) on any way out.
 - Tests replace effects: `with fs=fs.memory(){...}`, `net.fake(routes)`, `time.fixed(ms)`.
-- A function with no effects is pure. A `pub` function declares all its effects (`print` is `!stdio`); private functions and `main` have them inferred, and a list there is a minimum.
+- A function with no effects is pure. A `pub` function declares all its effects (`print` is `!stdio`); private functions and `main` have them inferred (a list there is a minimum).
 - Effect variables (lowercase generics) serve pure and effectful callers: `fn apply[e](f: || -> Int !e) -> Int !e`.
 
 ## Contracts and tests
@@ -260,7 +246,7 @@ assert r*r<=n and(r+1)*(r+1)>n
 }
 ```
 
-- `requires` / `ensures` / `invariant` are checked at compile time for constant inputs and at run time otherwise. Contracts must be pure.
+- `requires` / `ensures` / `invariant` (pure) are checked at compile time for constant inputs and at run time otherwise.
 - `test "name" { }` and `prop "name" (x: T) { }` run with `siq test file.sq`; properties get 100 generated, shrunk inputs.
 
 ## Standard library
@@ -272,18 +258,18 @@ List[T]:  with_capacity(n)  len()  is_empty()  push(x)  pop() -> Opt[T]  get(i) 
           contains(x)  insert(i, x)  remove(i) -> T  set(i, x)  reverse()  sort()  clear()
           map(f)  filter(f)  any(f)  all(f)  count(f)  fold(init, f)  sum()  join(sep) -> Str  xs[i]
           first() last() -> Opt[T]  reversed()  enumerate() -> List[(Int, T)]  zip(ys) -> List[(T, U)]  index_of(x)
-          take(n)  drop(n)  chunks(n) -> List[List[T]]  flat_map(f)  for_each(f)  max_by(f)  min_by(f) -> Opt[T]  sort_by(f) -> sorted copy
+          take(n)  drop(n)  chunks(n) -> List[List[T]]  flat_map(f)  for_each(f)  max_by(f)  min_by(f) -> Opt[T]  sort_by(f) = sorted_by(f) -> sorted copy (f: a key `|x| x.age` or a comparator `|a, b| a.age - b.age`)
           (ordered T) min() max() -> Opt[T]  sorted()  unique()  counts() -> Map[T, Int]
           (equatable T) runs() -> List[(T, Int)]   (Int, Float) sum()  prod()   List[Str]: ints()  concat()
-Str:      len()  is_empty()  contains(s)  upper()  lower()  trim()  trim_start()  trim_end()  strip_prefix(p)  strip_suffix(s) -> Opt[Str]  split(sep) -> List[Str]
+Str:      len()  is_empty()  contains(s)  upper()  lower()  trim()  trim_start()  trim_end()  strip_prefix(p)  strip_suffix(s) -> Opt[Str]  split(sep) -> List[Str]  lines() (no `\r`, no empty last one)
           chars() -> List[Char]  rev()  int()  parse_int() -> Opt[Int]  int_or(d)  parse_float()  float_or(d)  pad_left(w)  pad_right(w)  zfill(w)
           starts_with(s)  ends_with(s)  replace(from, to)  repeat(n)  find(s) -> Opt[Int]
 Char:     is_digit()  is_alpha()  is_space()  is_upper()  is_lower()  upper()  lower()  swapcase()  digit() -> Int  code() -> Int  Char.from_code(n) -> Char  Char.try_from_code(n) -> Opt[Char]
 Map[K,V]: Map.new()  len()  m[k] read (panics if absent, not 0: `get(k).unwrap_or(0)`)  m[k] = v  m[k] += d (starts at 0, "" or [])  get(k) -> Opt[V]  contains(k)  insert(k, v) -> Opt[V]
           remove(k) -> Opt[V]  keys()  values()  entries() -> List[(K, V)]
 Set[T]:   Set.new()  len()  contains(x)  insert(x) -> Bool  remove(x) -> Bool  to_list()
-Opt[T]:   unwrap()  expect(why)  unwrap_or(x)  is_some()  is_none()  ok_or(e)  map(f)  and_then(f)  unwrap_or_else(f)  filter(f)
-Res[T,E]: unwrap()  expect(why)  unwrap_or(x)  is_ok()  is_err()  ok() -> Opt[T]  err()  map(f)  map_err(f)  and_then(f)  unwrap_or_else(f)
+Opt[T]:   unwrap()  expect(why)  unwrap_or(x)  unwrap_or_default()  is_some()  is_none()  ok_or(e)  map(f)  map_or(d, f)  and_then(f)  unwrap_or_else(f)  filter(f)  zip(o)
+Res[T,E]: unwrap()  expect(why)  unwrap_or(x)  unwrap_err()  is_ok()  is_err()  ok() -> Opt[T]  err()  map(f)  map_or(d, f)  map_err(f)  and_then(f)  unwrap_or_else(f)
 numbers:  x.to[T]()   Int: abs()  min(b)  max(b)  pow(e)  gcd(b)  digits() -> List[Int]  radix(base) -> Str  bin()  hex()
           Float: fixed(n) -> Str  floor()  ceil()  round()  ln()  exp()  powf(y)
 ```
@@ -299,7 +285,7 @@ Use these, not loops: `xs.sum()`, `xs.prod()`, `xs.max_by(_.len())`, `xs.sort_by
 | `std.proc` | `exit(code)`; a `main` returning a `Res` ends with status 1 on `err` |
 | `std.env` | `args() -> List[Str]`, `get(name) -> Opt[Str]` |
 | `std.fs` | `read_text`, `write_text`, `append_text`, `read_bytes`, `write_bytes`, `remove`, `create_dir`, `list_dir` (all `Res[_, fs.Err]`), `exists(path) -> Bool`; `fs.Err` is `NotFound(path)`, `Denied(path)`, `Exists(path)`, `Other(path, message)` |
-| `std.time` | `now() -> time.Instant`, `elapsed(start) -> time.Duration`, `unix_millis()`, `sleep(d)` (all `!time`); `time.Duration.from_secs(n)` / `from_millis`, `d.secs()` / `millis()`, |
+| `std.time` | `now() -> time.Instant`, `elapsed(start) -> time.Duration`, `unix_millis()`, `sleep(d)` (all `!time`); `time.Duration.from_secs(n)` / `from_millis`, `d.secs()` / `millis()` |
 | `std.json` | `parse(text) -> Res[json.Value, json.Err]`, `print(v) -> Str`; `encode(x) -> Str`, `decode[T](text) -> Res[T, json.Err]` for types with `@derive(Json)`, numbers, `Bool`, `Str`, lists, `Opt`; `json.Value` is `Null`, `Boolean(b)`, `Number(x)`, `Text(s)`, `Items(xs)`, `Fields(members)` with `get(key)`, `at(i)`, `as_int()`, `as_text()`, ... |
 | `std.task` | `task.scope(\|s\| ...)` waits for its tasks; `s.spawn(\|\| ...)`, `h.join()`; `task.channel()`, `task.channel_bounded(n)`; `par_map`. Waiting needs `!async`: `siq topic tasks` |
 | `std.math` | `PI`, `E`, `clamp`, `sqrt`; `sin`, `vec`, `noise`: `siq topic math` |
@@ -333,8 +319,8 @@ cbrt(x)+sum.to[Float]()
 
 - `extern "c" { }` declares C functions (a trailing `...`: variadic); `@link("name")` picks the library (default: libc). Calls need `unsafe { }` and `!ffi !unsafe`.
 - `Ptr[T]`: `Ptr.null()`, `Ptr.alloc(n)`, `p.read()`, `p.write(v)`, `p.offset(n)`, `p.free()`; `"text".to_c()` and `Str.from_c(p)` convert strings.
-- `@layout(c)` structs also cross by value, as arguments and results of C functions, `@fnptr` calls and `@export(c)` functions.
-- `asm("...")` inside `unsafe` (x86-64) and the SIMD types `U8x16 I32x4 I64x2 F32x4 F64x2`: `siq topic simd`. C interop in depth: `siq topic ffi`.
+- `@layout(c)` structs also cross by value (C calls, `@fnptr`, `@export(c)`).
+- `asm("...")` inside `unsafe` (x86-64) and the SIMD types `U8x16 I32x4 I64x2 F32x4 F64x2`: `siq topic simd`; C interop: `siq topic ffi`.
 
 ## Common mistakes
 

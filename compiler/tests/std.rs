@@ -971,6 +971,17 @@ fn tests_inside_library_modules() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 6.1q: `Str.lines()` splits at line feeds, drops one `\r` before each, and has no empty piece after the last feed; a
+/// lone `\r` (not before a feed) stays, `split("\n")` keeps both.
+#[test]
+fn str_lines_drops_carriage_returns_and_the_last_empty_piece() {
+    let out = interp(
+        "fn show(xs: List[Str]) -> Str {\n    \"{xs.len()}:{xs.map(|x| x.len().show()).join(\",\")}\"\n}\nfn main() {\n    print(show(\"a\\nb\\n\".lines()))\n    print(show(\"a\\r\\nb\\r\\n\".lines()))\n    print(show(\"\".lines()))\n    print(show(\"\\n\".lines()))\n    print(show(\"\\r\\n\".lines()))\n    print(show(\"a\\n\\nb\".lines()))\n    print(show(\"a\\r\\r\\nb\".lines()))\n    print(show(\"x\\ry\".lines()))\n    print(show(\"é\\r\\nü\".lines()))\n    print(show(\"a\\n\".split(\"\\n\")))\n}\n",
+    )
+    .unwrap();
+    assert_eq!(out.replace("\r\n", "\n"), "2:1,1\n2:1,1\n0:\n1:0\n1:0\n3:1,0,1\n2:2,1\n1:3\n2:1,1\n2:1,0\n");
+}
+
 /// Runs a freshly written executable. On Linux another test forking at the moment the file
 /// was written can hold it open for writing, so the start retries on "Text file busy".
 #[allow(dead_code)]

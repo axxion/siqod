@@ -24,14 +24,15 @@ SNAKE CASE
 ```
 
 ```
-Str:  len() is_empty() contains(s) upper() lower() trim() split(sep)->List[Str] chars()->List[Char] rev() swapcase() int() parse_int()->Opt
+Str:  len() is_empty() contains(s) upper() lower() trim() split(sep)->List[Str] lines()->List[Str] chars()->List[Char] rev() swapcase() int() parse_int()->Opt
       int_or(d) parse_float()->Opt float_or(d) starts_with(s) ends_with(s) replace(from,to) repeat(n) find(s)->Opt[Int] s[a..b] to_bytes()
 Char: is_digit() is_alpha() is_space() is_upper() is_lower() upper() lower() swapcase() digit()->Int code()->Int Char.from_code(n)->Char Char.try_from_code(n)->Opt[Char]
 ```
 
 - `split("")` splits on runs of whitespace. `trim`, `upper`, `lower` act on ASCII.
+- `lines()` splits at line feeds, drops a `\r` before each (Windows files) and the empty piece after the last one (`"a\r\nb\n".lines()` is `["a", "b"]`; `"".lines()` is `[]`). `split("\n")` keeps both, and `fs.read_text` returns the file as it is, so a column, a length or a comparison counts the `\r` unless the text went through `lines()` or `replace("\r", "")`.
 - Interpolation: `"total: {a+b}"`; strings inside braces need no escaping (`"{xs.join(", ")}"`; a written `\"` there is read as `"` with the warning W0011, fix: remove the backslashes); `\{` is a literal brace (also in regex counts: `"a\{2,5}"`; `{{` is not an escape). A `{` that opens an expression ends at its `}` on the same line; an empty `{}` and a count like `{2,5}` are E0006. A `{` that no `}` closes on its line (`c == "{"`), or that starts a JSON member (`"{\"a\":1}"`), is the character, with the warning W0012 (fix `\{`).
-- Escapes: `\n \r \t \0 \a \b \f \v \\ \" \' \/ \{ \}`, `\xHH` (below 128) and `\u{1F600}`. A backslash that starts no escape in a text (`"\d+"`, `"C:\path"`) stays a character with a warning (W0010, fix `\\`); the backslash char is `'\\'` (`'\'` is read as it with W0008).
+- Escapes: `\n \r \t \0 \a \b \f \v \\ \" \' \/ \{ \}`, `\xHH` (below 128) and `\u{1F600}`. A backslash that starts no escape in a text (`"\d+"`, `"C:\path"`) stays a character with a warning (W0010, fix `\\`); the backslash char is `'\\'` (`'\'` is read as it with W0008). A writer that prints escapes as text (JSON, TOML) needs the backslash itself: `"\\n"` is two characters, a backslash and `n`; `"\n"` is the line feed. A text cannot span lines: a line feed inside the quotes is E0002 (fix: `\n`).
 - `+` joins two `Str`; `s*n` repeats; use interpolation for numbers. A literal takes the type that is wanted: `c == "-"` with `c: Char` compares characters, `s == '-'` with `s: Str` compares texts (also `let c: Char = "x"`; not for values: `c == other_text` is E0400).
 - An `Opt` or `Res` is not interpolated (E0482): `"{n.unwrap()}"`, `"{n.unwrap_or(0)}"`, or `"{n.show()}"` for `some(3)`.
 - `Int`: `n.radix(2)` (base 2 to 36), `n.bin()`, `n.hex()`, `n.digits()`, `s.parse_radix(16)`; `Float` prints shortest, `n.to[Float]()` converts.

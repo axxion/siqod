@@ -28,6 +28,8 @@
 //!   siblings, `Map[Str, T]` and `OrdMap[Str, T]` in a `Json` struct, a `Bool` comparator (also built and run for `--target wasm`, `wasm.rs`); `tests` below: what warns and what stays an error
 //! - `guesses_6_1p` (6.1p): `unwrap_err`, `map_or`, `unwrap_or_default` and the other combinators of `Opt` and `Res`, `sorted_by`, `sorted_by_key`,
 //!   `sort_by_key`, a function named `asm`, types named `Ord`, `Show` and `Eq` (also built and run for `--target wasm`, `wasm.rs`)
+//! - `guesses_6_1q` (6.1q): `text.lines()` (no `\r`, no empty last piece) and the escapes of a writer of its own (`"\\n"`; also built and run
+//!   for `--target wasm`, `wasm.rs`); `tests` below: a line feed inside a text is one E0002 with the fix `\n`
 //! - `mixed_operators` (5.11a2): `pos += vel * dt`, `-dir`, `2.0 * v`, `v / 2.0`, `m * v`, `a * b` on matrices, `q * v`, and `Mul[Float]`,
 //!   `Mul[Money, Money] for Int`, `Neg` on types of the program
 //! - `fixed_arrays` (5.6c5f): `Array[T, N]` as a struct field and a parameter, `[a, b, c]` and `Array.fill(x)` where one is wanted, `a[i] = x`,
@@ -57,6 +59,7 @@ fn cases() -> Vec<(&'static str, &'static str, &'static str)> {
         ("guesses_6_1n", include_str!("first_try/guesses_6_1n.sq"), include_str!("first_try/guesses_6_1n.out")),
         ("guesses_6_1o", include_str!("first_try/guesses_6_1o.sq"), include_str!("first_try/guesses_6_1o.out")),
         ("guesses_6_1p", include_str!("first_try/guesses_6_1p.sq"), include_str!("first_try/guesses_6_1p.out")),
+        ("guesses_6_1q", include_str!("first_try/guesses_6_1q.sq"), include_str!("first_try/guesses_6_1q.out")),
         ("mixed_operators", include_str!("first_try/mixed_operators.sq"), include_str!("first_try/mixed_operators.out")),
         ("fixed_arrays", include_str!("first_try/fixed_arrays.sq"), include_str!("first_try/fixed_arrays.out")),
     ]
@@ -66,7 +69,7 @@ fn cases() -> Vec<(&'static str, &'static str, &'static str)> {
 #[test]
 fn the_guesses_check_with_zero_diagnostics() {
     for (name, src, _) in cases() {
-        if ["auto_use", "partial_effects", "bare_variant", "to_str", "closure_outer_vars", "discarded_values", "guesses_6_1l", "comparators_6_1m", "guesses_6_1n", "guesses_6_1o", "guesses_6_1p", "mixed_operators", "fixed_arrays"].contains(&name) {
+        if ["auto_use", "partial_effects", "bare_variant", "to_str", "closure_outer_vars", "discarded_values", "guesses_6_1l", "comparators_6_1m", "guesses_6_1n", "guesses_6_1o", "guesses_6_1p", "guesses_6_1q", "mixed_operators", "fixed_arrays"].contains(&name) {
             let found = common::findings(&src.replace("
 ", "
 "));
@@ -601,6 +604,25 @@ fn what_6_1p_fixes_and_what_stays_an_error() {
     assert!(ws("trait Show {\n    fn say(self) -> Str\n}\n\nfn main() {\n    print(1)\n}\n").contains(&"E0201".to_string()));
     // The types of values stay reserved.
     assert_eq!(ws("struct Str {\n    id: Int,\n}\n\nfn main() {\n    print(1)\n}\n"), vec!["E0201".to_string()]);
+}
+
+/// 6.1q: a line feed written inside the quotes (c04#2 wrote `"` and `"` on two lines where `"\n"` was meant) is one E0002
+/// with the guessed fix `\n` and a note, not the run of E0005 and E0002 that followed; a text that is only not closed keeps
+/// the fix that inserts the quote.
+#[test]
+fn a_line_feed_inside_a_text_is_one_error_with_its_fix() {
+    let src = "fn main() {\n    let s = \"one\n\"\n    print(s.len())\n}\n";
+    let d = common::check_json(src);
+    assert_eq!(d.len(), 1, "{d:?}");
+    assert_eq!(common::first_fix(&d[0]), "\\n");
+    assert_eq!(common::codes(src), vec!["E0002".to_string()]);
+    let fixed = "fn main() {\n    let s = \"one\\n\"\n    print(s.len())\n}\n";
+    assert_eq!(common::interp(fixed).unwrap().trim_end(), "4");
+    // The next line does not start a quote: the text was not closed, the fix is the quote.
+    let src = "fn main() {\n    let s = \"one\n    print(s.len())\n}\n";
+    let d = common::check_json(src);
+    assert_eq!(common::first_fix(&d[0]), "\"");
+    assert!(common::codes(src).contains(&"E0002".to_string()));
 }
 
 /// What stays an error with operators of mixed types (5.11a2): the right operand an impl does not take, an integer
