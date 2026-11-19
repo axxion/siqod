@@ -41,3 +41,4 @@ print(isqrt(99))
 - Replace effects in a test: `with fs=fs.memory(){...}`, `net.fake(routes)`, `time.fixed(ms)`.
 - `siq test --json` reports each test as data; `siq test std.net` runs a library module's tests.
 - Code blocks in `///` comments run as tests.
+- A `test` or `prop` is a keyword only before a string at the start of an item.

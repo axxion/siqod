@@ -1,28 +1,26 @@
 # Siqod reference for code generation
 
-Everything to write correct Siqod; each `siqod` block compiles. A compiler error's fix is usually exact. `siq topic` prints the core, `siq topic NAME` a sheet, `siq topic full` this document.
+Each `siqod` block compiles. A compiler error's fix is usually exact. `siq topic` prints the core, `siq topic NAME` a sheet, `siq topic full` this document.
 
 ## Program
 
 ```siqod
-/// Prints the arguments, numbered.
-var i=1
-for arg in args(){
-print("{i}: {arg}")
-i+=1
+/// Prints the arguments.
+for a in args(){
+print(a)
 }
 ```
 
 Top-level statements are the body of `main` (then no `fn main`); items may come before or after them.
 
 - A file is a module. `main` is the entry point; it needs no `pub` and no effect list. `siq run file.sq -- args`, `siq build file.sq` (`--target wasm`, ...: `siq topic targets`).
-- Always in scope: `print(value)` (any `Show` value), `args()`, `arg(i)` (`""` when absent), `min(a,b)`, `max(a,b)`, `abs(n)`, `gcd(a,b)`, `pow(n,e)`; a local may take these names. Library modules need no `use` (`fs.read_text(p)`); `use std.<module>` also imports one (`module.name`). In a package, `use pkg.net.http` imports `src/net/http.sq`; only its `pub` items are visible.
+- Always in scope: `print(value)` (any `Show` value), `args()`, `arg(i)` (`""` when absent), `min(a,b)`, `max(a,b)`, `abs(n)`, `gcd(a,b)`, `pow(n,e)`; a local may take these names. Library modules need no `use` (`fs.read_text(p)`); `use std.<module>` also imports one (`module.name`). Packages: `siq topic packages`.
 - No semicolons: a newline ends a statement; a line continues when it ends with an operator, `,`, `=`, `->` or `=>`, or the next starts with `.`. Braces delimit blocks. Write the compact layout of every block (`siq fmt` makes it): no indentation, no blank lines, a space only where two tokens would merge (`a+b==c`, `if x{`, `}else{`).
 
 ## Names
 
 Types, traits and variants are `PascalCase`; functions, values, fields and modules `snake_case`; constants `SCREAMING_CASE`.
-Shadowing is allowed (a new `let x` hides the old one in its block). Unused bindings warn; prefix with `_`. `test` and `prop` are keywords only before a string at the start of an item.
+Shadowing is allowed (a new `let x` hides the old one in its block). Unused bindings warn; prefix with `_`.
 
 ## Values and types
 
@@ -33,14 +31,14 @@ Shadowing is allowed (a new `let x` hides the old one in its block). Unused bind
 | `Float` (`F64`), `F32` | floating point |
 | `Bool`, `Char` | `true`, `'a'` |
 | `Str` | UTF-8 text, immutable |
-| `Bytes` | raw bytes: `s.to_bytes()`, `Bytes.of([0, 255])`, `b[i]` (an `Int`), `b[a..b]`, `len()`, `plus(c)`, `text() -> Opt[Str]`; `comptime embed("f.png")`: a file |
-| `Buf[T]` | packed mutable numbers (`U8`, `F32`): `Buf.new(n)`, `b[i] = x`, `fill(x)`, `to_bytes()` |
+| `Bytes` | raw bytes: `s.to_bytes()`, `Bytes.of([0, 255])`, `b[i]` (an `Int`), `text() -> Opt[Str]`; `comptime embed("f.png")`: a file |
+| `Buf[T]` | packed mutable numbers (`U8`, `F32`): `Buf.new(n)`, `b[i] = x`; `siq topic collections` |
 | `List[T]` | `[1, 2, 3]` |
 | `Map[K, V]`, `Set[T]` | ordered by key; `K` and `T` need `Ord` |
 | `Opt[T]` | `some(x)` or `none` |
 | `Res[T, E]` | `ok(x)` or `err(e)` |
 | `(A, B)` | tuples; `()` is unit (also `Unit`) |
-| `Shared[T]`, `Atomic[T]` | one value across tasks: `Shared.new(x)`: `get()`, `set(x)`, `update(\|v\| new)`, `modify(\|v\| (new, r))`, `read(\|v\| ..)` (no waiting inside); `Atomic.new(0)`: `load`, `store`, `add`, `swap` |
+| `Shared[T]`, `Atomic[T]` | one value across tasks: `Shared.new(x)`: `get()`, `set(x)`, `update(\|v\| new)`; `siq topic tasks` |
 
 - No implicit conversions: `x.to[Float]()` (floats truncate; a value that does not fit panics). Integer literals never become floats (`2.0`, not `2`). Overflow, division by zero and out-of-bounds indexing panic; `a.wrap_add(b)`, `wrap_sub`, `wrap_mul` wrap instead.
 - `a + b` joins two `Str` or two lists, `s * n` and `n * xs` repeat, `a ** n` is the power (`Int ** Int`, `Float ** Int` or `Float`; `-2 ** 2` is `-4`; an `Int` exponent below 0 panics).
@@ -170,7 +168,7 @@ xs.map(|x|x.describe())
 
 `comptime e` computes `e` while compiling and puts the value (number, boolean, character or text) into the program: `const FIB_20=comptime fib(20)`. It must be pure and cannot use locals.
 
-Reflection: `comptime for f in type_info[T].fields { s+="{f.name}={f.get(x)}" }` unrolls per field; `.variants`: `v.name`, `v.get(x)`, `v.make(fields)`.
+Reflection: `comptime for f in type_info[T].fields { s+="{f.name}={f.get(x)}" }` unrolls per field (`.variants`: `v.name`, `v.get(x)`).
 
 ## Errors
 
@@ -212,7 +210,7 @@ A function lists its effects after its return type: `fn f() -> Int !io !panic`.
 | `!ui` | `std.ui` |
 
 - `with v{...}` runs the block, then `v.exit()` (trait `Scope`) on any way out.
-- Tests replace effects: `with fs=fs.memory(){...}`, `net.fake(routes)`, `time.fixed(ms)`.
+- Tests replace effects: `with fs=fs.memory(){...}` (`siq topic testing`).
 - A function with no effects is pure. A `pub` function declares all its effects (`print` is `!stdio`); private functions and `main` have them inferred (a list there is a minimum).
 - Effect variables (lowercase generics) serve pure and effectful callers: `fn apply[e](f: || -> Int !e) -> Int !e`.
 
@@ -268,7 +266,7 @@ Char:     is_digit()  is_alpha()  is_space()  is_upper()  is_lower()  upper()  l
 Map[K,V]: Map.new()  len()  m[k] read (panics if absent, not 0: `get(k).unwrap_or(0)`)  m[k] = v  m[k] += d (starts at 0, "" or [])  get(k) -> Opt[V]  contains(k)  insert(k, v) -> Opt[V]
           remove(k) -> Opt[V]  keys()  values()  entries() -> List[(K, V)]
 Set[T]:   Set.new()  len()  contains(x)  insert(x) -> Bool  remove(x) -> Bool  to_list()
-Opt[T]:   unwrap()  expect(why)  unwrap_or(x)  unwrap_or_default()  is_some()  is_none()  ok_or(e)  map(f)  map_or(d, f)  and_then(f)  unwrap_or_else(f)  filter(f)  zip(o)
+Opt[T]:   unwrap()  expect(why)  unwrap_or(x)  unwrap_or_default()  is_some()  is_none()  ok_or(e)  map(f)  map_or(d, f)  and_then(f)  unwrap_or_else(f)  filter(f)
 Res[T,E]: unwrap()  expect(why)  unwrap_or(x)  unwrap_err()  is_ok()  is_err()  ok() -> Opt[T]  err()  map(f)  map_or(d, f)  map_err(f)  and_then(f)  unwrap_or_else(f)
 numbers:  x.to[T]()   Int: abs()  min(b)  max(b)  pow(e)  gcd(b)  digits() -> List[Int]  radix(base) -> Str  bin()  hex()
           Float: fixed(n) -> Str  floor()  ceil()  round()  ln()  exp()  powf(y)
@@ -285,14 +283,14 @@ Use these, not loops: `xs.sum()`, `xs.prod()`, `xs.max_by(_.len())`, `xs.sort_by
 | `std.proc` | `exit(code)`; a `main` returning a `Res` ends with status 1 on `err` |
 | `std.env` | `args() -> List[Str]`, `get(name) -> Opt[Str]` |
 | `std.fs` | `read_text`, `write_text`, `append_text`, `read_bytes`, `write_bytes`, `remove`, `create_dir`, `list_dir` (all `Res[_, fs.Err]`), `exists(path) -> Bool`; `fs.Err` is `NotFound(path)`, `Denied(path)`, `Exists(path)`, `Other(path, message)` |
-| `std.time` | `now() -> time.Instant`, `elapsed(start) -> time.Duration`, `unix_millis()`, `sleep(d)` (all `!time`); `time.Duration.from_secs(n)` / `from_millis`, `d.secs()` / `millis()` |
-| `std.json` | `parse(text) -> Res[json.Value, json.Err]`, `print(v) -> Str`; `encode(x) -> Str`, `decode[T](text) -> Res[T, json.Err]` for types with `@derive(Json)`, numbers, `Bool`, `Str`, lists, `Opt`; `json.Value` is `Null`, `Boolean(b)`, `Number(x)`, `Text(s)`, `Items(xs)`, `Fields(members)` with `get(key)`, `at(i)`, `as_int()`, `as_text()`, ... |
-| `std.task` | `task.scope(\|s\| ...)` waits for its tasks; `s.spawn(\|\| ...)`, `h.join()`; `task.channel()`, `task.channel_bounded(n)`; `par_map`. Waiting needs `!async`: `siq topic tasks` |
+| `std.time` | `now() -> time.Instant`, `elapsed(start) -> time.Duration`, `unix_millis()`, `sleep(d)` (`!time`); `time.Duration.from_secs(n)`, `d.millis()` |
+| `std.json` | `parse(text) -> Res[json.Value, json.Err]`, `print(v) -> Str`; `encode(x) -> Str`, `decode[T](text) -> Res[T, json.Err]` for types with `@derive(Json)`; `json.Value` (`Null`, `Boolean`, `Number`, `Text`, `Items`, `Fields`): `siq topic text` |
+| `std.task` | `task.scope(\|s\| ...)`, `s.spawn(\|\| ...)`, `h.join()`, `task.channel()`, `xs.par_map(f)`; waiting needs `!async`: `siq topic tasks` |
 | `std.math` | `PI`, `E`, `clamp`, `sqrt`; `sin`, `vec`, `noise`: `siq topic math` |
-| `std.net` | `connect(host, port)`, `listen(host, port)`; `c.read()`, `c.read_line()`, `write(s)`, `write_line(s)`, `close()`; `l.accept()`: `siq topic net` |
-| `std.http` | `get(url)`, `post(url, text)` -> `Res[http.Response, _]` (`status`, `text()`); `http.listen(host, port)?.serve(\|req\| http.reply(200, text))`: `siq topic net` |
+| `std.net` | `connect(host, port)`, `listen(host, port)`, `c.read_line()`, `write_line(s)`, `l.accept()`: `siq topic net` |
+| `std.http` | `get(url)`, `post(url, text)` -> `Res[http.Response, _]` (`status`, `text()`); `http.listen(host, port)?.serve(\|req\| http.reply(200, text))` |
 
-Also `std.url`, `base64`, `hash`, `csv`, `regex` (`compile`, `find`, `replace`), `date` (`parse`, `iso()`), `cli` (`parse(spec, args())`), `log`, `compress`, `png`, `template` (`render(text, data)`), `crypto`, `tls`; `siq api std.x` lists it.
+Also `std.url`, `base64`, `hash`, `csv`, `regex`, `date`, `cli`, `log`, `compress`, `png`, `template`, `crypto`, `tls` (`siq topic text`); `siq api std.x` lists a module.
 
 ## Low level
 
@@ -317,10 +315,9 @@ cbrt(x)+sum.to[Float]()
 }
 ```
 
-- `extern "c" { }` declares C functions (a trailing `...`: variadic); `@link("name")` picks the library (default: libc). Calls need `unsafe { }` and `!ffi !unsafe`.
-- `Ptr[T]`: `Ptr.null()`, `Ptr.alloc(n)`, `p.read()`, `p.write(v)`, `p.offset(n)`, `p.free()`; `"text".to_c()` and `Str.from_c(p)` convert strings.
-- `@layout(c)` structs also cross by value (C calls, `@fnptr`, `@export(c)`).
-- `asm("...")` inside `unsafe` (x86-64) and the SIMD types `U8x16 I32x4 I64x2 F32x4 F64x2`: `siq topic simd`; C interop: `siq topic ffi`.
+- `extern "c" { }` declares C functions (a trailing `...`: variadic); `@link("name")` picks the library. Calls need `unsafe { }`, `!ffi !unsafe`.
+- `Ptr[T]`: `Ptr.null()`, `Ptr.alloc(n)`, `p.read()`, `p.write(v)`, `p.offset(n)`, `p.free()`; `"text".to_c()`, `Str.from_c(p)`. `@layout(c)` structs cross by value.
+- `asm("...")` in `unsafe` (x86-64), the SIMD types `U8x16 F32x4 ...`: `siq topic simd`; C interop: `siq topic ffi`.
 
 ## Common mistakes
 

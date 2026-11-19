@@ -1,9 +1,9 @@
 # Siqod core
 
-Statically typed, expression-based. `siq run f.sq -- args`, `siq check f.sq` (errors carry exact fixes: `siq fix`). More: `siq topic list`.
+Typed, expression-based. `siq run f.sq -- args`, `siq check f.sq` (errors carry fixes: `siq fix`). More: `siq topic list`.
 
 ```siqod
-/// Top-level statements are `main`.
+/// Top level is `main`.
 fn fib(n:Int)->Int{
 if n<2{
 n
@@ -19,15 +19,15 @@ print("total: {total}")
 ```
 
 - No semicolons; braces make blocks. Compact layout (`siq fmt`): no indentation, no blank lines.
-- `let` binds (a new `let` shadows; a `let` the function changes becomes a `var`), `var` can be reassigned. Types `PascalCase`, the rest `snake_case`.
-- In scope: `args()`, `arg(i)` (`""` if absent), `print(x)`, `min(a,b)`, `max(a,b)`, `abs(n)`, `gcd(a,b)`, `pow(n,e)`. Modules need no `use`: `json.parse(s)`, `fs.read_text(p)` (`fs env time math json task net http regex csv date cli log url base64 hash compress crypto tls png template`).
-- Types: `Int` (64-bit), `Float`, `Bool`, `Char`, `Str`, `List[T]`, `Map[K,V]`, `Set[T]` (ordered), `Opt[T]` (`some(x)`, `none`), `Res[T,E]` (`ok(x)`, `err(e)`), tuples `(A,B)`, unit `()` or `Unit`.
-- No implicit conversions: `n.to[Float]()`; write `2.0`, not `2`. `"n={n}"` interpolates; escapes `\n \t \\ \"`; `\{` is a brace. `**` is the power; `a+b` joins two `Str` or two lists.
+- `let` binds (a new `let` shadows; a `let` the function changes becomes a `var`), `var` can be reassigned.
+- In scope: `args()`, `arg(i)` (`""` if absent), `print(x)`, `min(a,b)`, `max(a,b)`, `abs(n)`, `gcd(a,b)`, `pow(n,e)`. Modules need no `use` (`json.parse(s)`, `fs.read_text(p)`; `fs env time math json task net http regex csv date cli log url base64 hash compress crypto tls png template`).
+- Types: `Int` (64-bit), `Float`, `Bool`, `Char`, `Str`, `List[T]`, `Map[K,V]`, `Set[T]` (ordered), `Opt[T]` (`some(x)`, `none`), `Res[T,E]` (`ok(x)`, `err(e)`), tuples `(A,B)`, unit `()`.
+- No implicit conversions: `n.to[Float]()`; write `2.0`, not `2`. `"n={n}"` interpolates (not `"n="+n`); escapes `\n \t \\ \"`; `\{` is a brace. `**` is the power; `a+b` joins two `Str` or lists.
 - Overflow, division by zero and bad indexes panic. `var xs=[]`, `Map.new()` take their types from use.
-- A block's last expression is its value. `for x in xs`, `for i in 0..n` (`0..=n` includes `n`), `while`, `loop`, `break`, `continue`, `return`.
-- Tuples: `(a,b)=(b,a+b)`, `for (i,x) in xs.enumerate()`; `|k,v|` or `|(k,v)|` takes a pair apart. Slices `s[a..b]`, `xs[a..b]`.
+- A block's last expression is its value. `for x in xs`, `for i in 0..n` (`0..=n` inclusive), `while`, `loop`, `break`, `continue`, `return`.
+- Tuples: `(a,b)=(b,a+b)`, `for (i,x) in xs.enumerate()`; `|k,v|` or `|(k,v)|` takes a pair apart. Slices `s[a..b]`.
 - Closures `|x| x+1`; `_` in an argument makes one: `xs.map(_*2)`, `xs.fold(0,_+_)`. `sort_by`, `min_by`, `max_by` take a key `|x| x.age` or a comparator `|a,b| a.age-b.age`.
-- `mut p:T` parameters change the caller's `var`: `f(mut x)`. A closure passed as an argument may change an outer `var` (`xs.for_each(|x| n+=x)`); a kept one (stored, returned, spawned) copies it (E0483).
+- `mut p:T` parameters change the caller's `var`: `f(mut x)`. A closure passed as an argument may change an outer `var` (`xs.for_each(|x| n+=x)`); a kept one (stored, spawned) copies it (E0483).
 
 ```siqod
 @derive(Eq,Show)
@@ -52,23 +52,22 @@ let n=s.parse_int()?
 if n%2==0{some(n/2)}else{none}
 }
 fn use_it(p:Point)->Int{
-let q=Point{x:p.x+1,y:2}
-area(Shape.Rect{w:q.x,h:q.y})+half("8").unwrap_or(0)
+area(Shape.Rect{w:p.x,h:2})+half("8").unwrap_or(0)
 }
 ```
 
-- `match` covers every case (`_` matches the rest; guards `x if x>0=>`). `?` returns early on `none` or `err`. `impl Point{ fn len(self)->Int{..} }` adds methods.
-- A `pub` function lists all its effects after the return type: `fn f()->Str!fs` (`!stdio !fs !net !env !time !async`; `!io` is the first six; `print` is `!stdio`; `!panic` is inferred). Private functions and `main` are inferred.
-- `test"name"{ assert f(1)==2 }` runs with `siq test f.sq`.
+- `match` covers every case (`_` matches the rest; guards `x if x>0=>`). `?` returns early on `none`/`err`. `impl Point{ fn len(self)->Int{..} }` adds methods.
+- A `pub` function lists all its effects after the return type: `fn f()->Str!fs` (`!stdio !fs !net !env !time !async`; `!io` is the first six; `!panic` is inferred).
+- `test"name"{ assert f(1)==2 }` (`siq test f.sq`).
 
 Library (more: `siq api std.x`, `siq topic collections|text`):
 
 ```
-List: len is_empty push pop get contains insert remove reverse sort sorted reversed unique counts runs map filter any all count fold sum prod join(sep) first last enumerate zip index_of take drop windows chunks flat_map max_by min_by sort_by sorted_by min max xs[i]
+List: len is_empty push pop get contains insert remove reverse sort sorted reversed unique counts runs map filter any all count fold sum prod join(sep) first last enumerate zip index_of take drop chunks flat_map max_by min_by sort_by min max xs[i]
 Str:  len chars split(sep) (""=whitespace) lines(drops `\r`) trim trim_start trim_end upper lower rev swapcase int int_or(d) parse_int parse_float starts_with ends_with strip_prefix strip_suffix(->Opt) replace repeat find contains pad_left(w) pad_right(w) zfill(w)
 Char: is_digit is_alpha is_upper is_lower upper lower digit->Int code to_str Char.from_code(n)->Char try_from_code(n)->Opt[Char]
-Int:  abs min max pow gcd digits radix(b<=36) bin hex   Float: fixed(n) floor ceil round abs powf(y)   Map: get insert remove contains keys values entries m[k] m[k]+=1   Set: insert contains remove to_list
-IO:   print(x) io.write(s) io.read_line()->Opt[Str] io.read_all() io.lines() proc.exit(n); `main` may return Res (an err is printed, status 1)
+Int:  digits radix(b<=36) bin hex   Float: fixed(n) floor ceil round powf(y)   Map: get insert remove contains keys values entries m[k] m[k]+=1   Set: insert contains remove to_list
+IO:   io.write(s) io.read_line()->Opt[Str] io.read_all() io.lines() proc.exit(n); `main` may return Res (an err is printed, status 1)
 Opt/Res: unwrap unwrap_or is_some is_none ok_or ok map map_or and_then or_else unwrap_or_else map_err filter(Opt)   List[Str]: ints concat   `a..b` is a list: (1..=n).filter(..).sum()
 ```
 
@@ -76,6 +75,5 @@ Opt/Res: unwrap unwrap_or is_some is_none ok_or ok map map_or and_then or_else u
 |---|---|
 | `a && b`, `!a` | `a and b`, `not a` |
 | `a, b = b, a`, `for i, x in xs` | `(a,b)=(b,a)`, `for (i,x) in xs.enumerate()` |
-| `"n=" + n` | `"n={n}"` |
 | `x.to_string()` | `"{x}"` |
 | `"{xs.max()}"` | `"{xs.max().unwrap()}"` |
