@@ -35,6 +35,8 @@ pure_calls:List[(Str,ast.Span)]
 // private functions (their effects are known after the fixpoint).
 held_sites:List[(Str,ast.Span)]
 held_calls:List[(Str,ast.Span)]
+// Calls of private functions inside a closure written for a parameter whose function type lists its effects (E0488): the effects the type allows, the function, the place; checked once the effects of private functions are known.
+bounded:List[(List[Str],Str,ast.Span)]
 }
 struct Walker{
 // Bodies of closures that change an outer variable for the tasks of a scope: they must not wait.
@@ -52,7 +54,7 @@ handled:List[Str]
 found:List[diag.Diag]
 }
 fn new_walker(ck:typeck.Ck,inferred:Map[Str,Bool])->Walker{
-Walker{scoped:ck.scoped_changes,uses:ck.uses,cx:ck.cx,etypes:ck.expr_types,targets:ck.method_targets,inferred:inferred,body:Body{sites:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[]},unsafe_depth:0,handled:[],found:[]}
+Walker{scoped:ck.scoped_changes,uses:ck.uses,cx:ck.cx,etypes:ck.expr_types,targets:ck.method_targets,inferred:inferred,body:Body{sites:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[]},unsafe_depth:0,handled:[],found:[]}
 }
 impl Walker{
 fn err(mut self,code:Str,span:ast.Span,msg:Str){
@@ -455,7 +457,7 @@ for a in args{
 match a.expr.kind{
 Closure{body,..}=>{
 if self.scoped.contains(body.span.lo){
-var w=Walker{scoped:self.scoped,uses:self.uses,cx:self.cx,etypes:self.etypes,targets:self.targets,inferred:self.inferred,body:Body{sites:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[]},unsafe_depth:0,handled:[],found:[]}
+var w=Walker{scoped:self.scoped,uses:self.uses,cx:self.cx,etypes:self.etypes,targets:self.targets,inferred:self.inferred,body:Body{sites:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[]},unsafe_depth:0,handled:[],found:[]}
 w.expr(a.expr)
 for site in w.body.sites{
 if site.0=="async"or site.0=="net"{
@@ -589,7 +591,7 @@ if locked{
 for a in args{
 match a.expr.kind{
 Closure{..}=>{
-var w=Walker{scoped:self.scoped,uses:self.uses,cx:self.cx,etypes:self.etypes,targets:self.targets,inferred:self.inferred,body:Body{sites:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[]},unsafe_depth:0,handled:[],found:[]}
+var w=Walker{scoped:self.scoped,uses:self.uses,cx:self.cx,etypes:self.etypes,targets:self.targets,inferred:self.inferred,body:Body{sites:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[]},unsafe_depth:0,handled:[],found:[]}
 w.expr(a.expr)
 for site in w.body.sites{
 if site.0=="async"{
@@ -627,6 +629,27 @@ none=>{}
 }
 self.module_effect(callee,e.span)
 }
+// A closure written as the argument of a parameter whose function type lists its effects (`||->()!web`, no effect variable among them)
+// may perform those and `!panic`, no more (E0488): the callee, and the page that calls a handler, rely on the list. A call of a private
+// function is judged when its effects are known. A function type with no list takes any closure; the closure's effects are charged to
+// the function that writes it either way.
+fn limit_closure(mut self,f:ast.Expr,allowed:List[Str]){
+var w=Walker{scoped:self.scoped,uses:self.uses,cx:self.cx,etypes:self.etypes,targets:self.targets,inferred:self.inferred,body:Body{sites:[],calls:[],quiet:[],pure_calls:[],held_sites:[],held_calls:[],bounded:[]},unsafe_depth:self.unsafe_depth,handled:self.handled,found:[]}
+w.expr(f)
+var shown:List[Str]=[]
+for site in w.body.sites{
+if site.0!="panic"and known_effects().contains(site.0)and not allowed.contains(site.0)and not shown.contains(site.0){
+shown.push(site.0)
+self.found.push(over_limit(site.1,"this performs `!{site.0}`",allowed))
+}
+}
+for c in w.body.calls{
+self.body.bounded.push((allowed,c.0,c.1))
+}
+for c in w.body.quiet{
+self.body.bounded.push((allowed+["async"],c.0,c.1))
+}
+}
 // A function value passed on to a callee that calls it (a parameter whose function type names an effect
 // parameter the callee performs): the call performs the effects of the value's type there. Closures written
 // at the call are charged where they are written.
@@ -641,6 +664,16 @@ _=>false
 let closure=match a.expr.kind{
 Closure{..}=>true
 _=>false
+}
+if closure{
+match sig.params[i].ty{
+TFn(_,_,listed)=>{
+if not listed.is_empty()and not listed.any(|x|sig.effect_params.contains(x)){
+self.limit_closure(a.expr,expand(listed))
+}
+}
+_=>{}
+}
 }
 if named and not closure{
 match self.etypes.get(typeck.key(a.expr.span.lo,a.expr.span.hi)){
@@ -673,6 +706,12 @@ body:Body
 performs:List[(Str,ast.Span)]
 // Its key in the inferred effects, or "" for a function whose list is checked as written.
 key:Str
+}
+fn over_limit(span:ast.Span,what:Str,allowed:List[Str])->diag.Diag{
+let shown=allowed.map(|e|"`!{e}`").join(" ")
+var d=diag.error("E0488",span.lo,span.hi,"{what}, but the closure is passed where the function type allows only {shown}")
+d.note("add the effect to the function type that takes the closure (`||->() !web !audio`), or call it outside the closure")
+d
 }
 fn known_effects()->List[Str]{
 ["fs","net","env","proc","time","rand","stdio","io","alloc","async","panic","unsafe","ffi","ui","web","audio"]
@@ -876,6 +915,17 @@ for site in held{
 var d=diag.error("E0485",site.1.lo,site.1.hi,"this waits inside a closure that changes a variable of the function around it for the tasks of a scope")
 d.note("while the closure waits, the next task that calls it would find the variable taken: take what it needs out, wait outside the closure, or keep the state in a `Shared` (`s.update(|v| ...)`)")
 found.push(d)
+}
+}
+// A private function called in a closure written for a function type that lists its effects must stay inside the list.
+for f in fns{
+for b in f.body.bounded{
+for x in effects.get(b.1).unwrap_or([]){
+if x!="panic"and not b.0.contains(x){
+found.push(over_limit(b.2,"`{b.1}` performs `!{x}`",b.0))
+break
+}
+}
 }
 }
 // A function called inside `comptime` must be pure: the effects of the private ones are known now.
