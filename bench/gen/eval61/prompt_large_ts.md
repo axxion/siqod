@@ -5,6 +5,7 @@ Rules (they are part of the measurement):
 - The program is a DIRECTORY of files: `{{ANSWER}}/` in the current directory. The entry point is `main.ts`; every other module is a file `NAME.ts` next to it, imported WITH its extension: `import { f } from "./NAME.ts"` (ES module syntax).
 - It is run from inside that directory as `node main.ts ARGS` (Node 24 strips the types; no build step, no npm packages; Node's built-in modules as `node:fs`, `node:http`, ...).
 - Your only way to run anything is the check command `{{CHECK}}`. It type-checks every `.ts` file with `tsc --strict --erasableSyntaxOnly` (so no enums, namespaces or constructor parameter properties; `@types/node` is available), runs the hidden tests on it and prints a short message (the compiler's message, or the failing tests with what was expected and what the program printed). Do not run the compiler, the interpreter or the program yourself.
+- Write every file with your file-writing tool, not with a shell heredoc, `echo` or a redirection: a shell can change backslashes and quotes in the text.
 - You may call the check command at most {{MAX_CHECKS}} times. The first call is your first-try score. If it fails, read the message, fix the files and call it again (up to {{MAX_REPAIRS}} repairs). Stop at the first `PASS`, or after the last call. Edit the files in place: the directory as the last check saw it is your answer.
 - When you stop, reply with the single word `DONE`.
 

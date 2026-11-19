@@ -5,6 +5,7 @@ Rules (they are part of the measurement):
 - The program is a DIRECTORY of files: `{{ANSWER}}/` in the current directory. The crate root is `main.rs`; every other module is a file `NAME.rs` next to it, declared in `main.rs` with `mod NAME;` (use `pub` for what other modules use). There is no cargo: one directory, no `Cargo.toml`, no external crates, no subdirectories of modules.
 - It is built with `rustc -O --edition 2021 main.rs` in that directory and the executable is run as `./prog ARGS`.
 - Your only way to run anything is the check command `{{CHECK}}`. It builds it with `rustc -O --edition 2021 main.rs`, runs the hidden tests on it and prints a short message (the compiler's message, or the failing tests with what was expected and what the program printed). Do not run the compiler, the interpreter or the program yourself.
+- Write every file with your file-writing tool, not with a shell heredoc, `echo` or a redirection: a shell can change backslashes and quotes in the text.
 - You may call the check command at most {{MAX_CHECKS}} times. The first call is your first-try score. If it fails, read the message, fix the files and call it again (up to {{MAX_REPAIRS}} repairs). Stop at the first `PASS`, or after the last call. Edit the files in place: the directory as the last check saw it is your answer.
 - When you stop, reply with the single word `DONE`.
 
