@@ -245,3 +245,21 @@ fn the_6_1o_first_try_program_runs_on_wasm() {
 "), want, "{}", String::from_utf8_lossy(&out.stderr));
     }
 }
+
+/// 6.1p: the combinators of `Opt` and `Res`, `sorted_by`, a function named `asm` and types named like traits of the
+/// prelude: the first-try program of the item builds as a module and, with a runtime, prints what the interpreter prints.
+#[test]
+fn the_6_1p_first_try_program_runs_on_wasm() {
+    let src = include_str!("first_try/guesses_6_1p.sq").replace("\r\n", "\n");
+    let want = include_str!("first_try/guesses_6_1p.out").replace("\r\n", "\n");
+    let bytes = module("guesses_6_1p.sq", &src).expect("it has a main").unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(well_formed(&bytes));
+    if let Some(cmd) = runtime() {
+        let dir = common::scratch("first-try-6-1p-wasm");
+        let path = dir.join("guesses_6_1p.wasm");
+        std::fs::write(&path, &bytes).unwrap();
+        let out = Command::new(&cmd[0]).args(&cmd[1..]).arg(&path).output().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), want, "{}", String::from_utf8_lossy(&out.stderr));
+    }
+}

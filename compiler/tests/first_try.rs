@@ -26,6 +26,8 @@
 //!   `\xHH`, `\u{..}`, `\/` and `\a` in text and chars; also built and run for `--target wasm` (`wasm.rs`)
 //! - `guesses_6_1o` (6.1o): `c == "-"` for a `Char`, a name bound again (`let path` twice, in a block, in a closure), `xs.par_map(f)` and its two
 //!   siblings, `Map[Str, T]` and `OrdMap[Str, T]` in a `Json` struct, a `Bool` comparator (also built and run for `--target wasm`, `wasm.rs`); `tests` below: what warns and what stays an error
+//! - `guesses_6_1p` (6.1p): `unwrap_err`, `map_or`, `unwrap_or_default` and the other combinators of `Opt` and `Res`, `sorted_by`, `sorted_by_key`,
+//!   `sort_by_key`, a function named `asm`, types named `Ord`, `Show` and `Eq` (also built and run for `--target wasm`, `wasm.rs`)
 //! - `mixed_operators` (5.11a2): `pos += vel * dt`, `-dir`, `2.0 * v`, `v / 2.0`, `m * v`, `a * b` on matrices, `q * v`, and `Mul[Float]`,
 //!   `Mul[Money, Money] for Int`, `Neg` on types of the program
 //! - `fixed_arrays` (5.6c5f): `Array[T, N]` as a struct field and a parameter, `[a, b, c]` and `Array.fill(x)` where one is wanted, `a[i] = x`,
@@ -54,6 +56,7 @@ fn cases() -> Vec<(&'static str, &'static str, &'static str)> {
         ("comparators_6_1m", include_str!("first_try/comparators_6_1m.sq"), include_str!("first_try/comparators_6_1m.out")),
         ("guesses_6_1n", include_str!("first_try/guesses_6_1n.sq"), include_str!("first_try/guesses_6_1n.out")),
         ("guesses_6_1o", include_str!("first_try/guesses_6_1o.sq"), include_str!("first_try/guesses_6_1o.out")),
+        ("guesses_6_1p", include_str!("first_try/guesses_6_1p.sq"), include_str!("first_try/guesses_6_1p.out")),
         ("mixed_operators", include_str!("first_try/mixed_operators.sq"), include_str!("first_try/mixed_operators.out")),
         ("fixed_arrays", include_str!("first_try/fixed_arrays.sq"), include_str!("first_try/fixed_arrays.out")),
     ]
@@ -63,7 +66,7 @@ fn cases() -> Vec<(&'static str, &'static str, &'static str)> {
 #[test]
 fn the_guesses_check_with_zero_diagnostics() {
     for (name, src, _) in cases() {
-        if ["auto_use", "partial_effects", "bare_variant", "to_str", "closure_outer_vars", "discarded_values", "guesses_6_1l", "comparators_6_1m", "guesses_6_1n", "guesses_6_1o", "mixed_operators", "fixed_arrays"].contains(&name) {
+        if ["auto_use", "partial_effects", "bare_variant", "to_str", "closure_outer_vars", "discarded_values", "guesses_6_1l", "comparators_6_1m", "guesses_6_1n", "guesses_6_1o", "guesses_6_1p", "mixed_operators", "fixed_arrays"].contains(&name) {
             let found = common::findings(&src.replace("
 ", "
 "));
@@ -566,6 +569,38 @@ fn what_6_1o_warns_about_and_what_stays_an_error() {
     assert_eq!(c, vec!["E0428".to_string()], "{c:?}");
     let c = ws("struct D {\n    n: Int,\n}\n\nfn main() {\n    let d: D = json.decode(\"1\").unwrap()\n    print(d.n)\n}\n");
     assert!(c.contains(&"E0428".to_string()), "{c:?}");
+}
+
+/// 6.1p: a struct without `@derive(Json)` given to `json.encode` is E0428 with the safe fix that derives it (b05#2: a new
+/// `@derive(Json)` line, or `, Json` in the derive the struct has); `asm` and the names of the traits of the prelude may name
+/// the program's own items, and what stays reserved is still E0201.
+#[test]
+fn what_6_1p_fixes_and_what_stays_an_error() {
+    let ws = |src: &str| common::codes(src);
+    // The fix is safe (it applies without `--all`) and inserts the derive above the struct.
+    let src = "use std.json\n\nstruct Out {\n    error: Str,\n}\n\nfn main() {\n    print(json.encode(Out { error: \"x\" }))\n}\n";
+    let d = common::check_json(src);
+    assert_eq!(d.len(), 1, "{d:?}");
+    assert_eq!(common::first_fix(&d[0]), "@derive(Json)\n");
+    // A struct that has a derive gets `, Json` inside it.
+    let src = "use std.json\n\n@derive(Eq)\nstruct Out {\n    error: Str,\n}\n\nfn main() {\n    print(json.encode(Out { error: \"x\" }))\n}\n";
+    let d = common::check_json(src);
+    assert_eq!(d.len(), 1, "{d:?}");
+    assert_eq!(common::first_fix(&d[0]), ", Json");
+    // A field whose type is a struct of the program that lacks the derive: the fix is on that struct.
+    let src = "use std.json\n\nstruct In {\n    n: Int,\n}\n\n@derive(Json)\nstruct Out {\n    inner: In,\n}\n\nfn main() {\n    print(json.encode(Out { inner: In { n: 1 } }))\n}\n";
+    let d = common::check_json(src);
+    assert_eq!(d.len(), 1, "{d:?}");
+    assert_eq!(common::first_fix(&d[0]), "@derive(Json)\n");
+    // `asm`: a function, a struct and a local of the program; the inline-asm call is still the built-in one.
+    assert_eq!(ws("fn asm(a: Int) -> Int {\n    a + 1\n}\n\nfn main() {\n    print(asm(1))\n}\n"), Vec::<String>::new());
+    assert_eq!(ws("fn main() {\n    var asm = 2\n    asm += 1\n    print(asm)\n}\n"), Vec::<String>::new());
+    // Names of the prelude's traits: a struct or an enum of the program may have one, a trait may not.
+    assert_eq!(ws("struct Ord {\n    id: Int,\n}\n\nfn main() {\n    print(Ord { id: 1 }.id)\n}\n"), Vec::<String>::new());
+    assert_eq!(ws("enum Hash {\n    A,\n}\n\nfn main() {\n    let h = Hash.A\n    match h {\n        A => print(1)\n    }\n}\n"), Vec::<String>::new());
+    assert!(ws("trait Show {\n    fn say(self) -> Str\n}\n\nfn main() {\n    print(1)\n}\n").contains(&"E0201".to_string()));
+    // The types of values stay reserved.
+    assert_eq!(ws("struct Str {\n    id: Int,\n}\n\nfn main() {\n    print(1)\n}\n"), vec!["E0201".to_string()]);
 }
 
 /// What stays an error with operators of mixed types (5.11a2): the right operand an impl does not take, an integer
