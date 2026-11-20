@@ -90,6 +90,8 @@ pub name:Str
 pub fid:Int
 pub is_prop:Bool
 pub params:List[Str]
+// Where the test starts, in the program text.
+pub pos:Int
 }
 pub struct Lw{
 pub ck:typeck.Ck
@@ -121,6 +123,12 @@ pub unsupported:Bool
 pub no_simd:Bool
 pub os_windows:Bool
 pub os_macos:Bool
+// The text of the program and the files it is made of: where an `assert` failed is told as `file:line:col`.
+pub src:Str
+pub parts:List[diag.Part]
+// The operands of the comparison an `assert` is lowering (the comparison starts at `cap_at`).
+cap_at:Int
+cap:List[Int]
 }
 pub fn ty_key(t:types.Ty)->Str{
 match t{
@@ -231,7 +239,7 @@ Fs{f:f,cur:0,subst:subst,ret_ty:ret_ty,self_ty:none,fn_name:"",defs:Map.new(),va
 }
 pub fn new_lw(ck:typeck.Ck)->Lw{
 let unit=types.Ty.TUnit
-Lw{ck:ck,contracts:true,funcs:[],main:none,exports:[],marks:[],instances:Map.new(),inst_keys:Map.new(),queue:[],consts:Map.new(),closures:0,eq_fns:Map.new(),hash_fns:Map.new(),cmp_fns:Map.new(),comptimes:[],tests:[],fs:new_fs(sir.new_func("",[],unit,[]),Map.new(),unit),unsupported:false,no_simd:false,os_windows:false,os_macos:false}
+Lw{ck:ck,contracts:true,funcs:[],main:none,exports:[],marks:[],instances:Map.new(),inst_keys:Map.new(),queue:[],consts:Map.new(),closures:0,eq_fns:Map.new(),hash_fns:Map.new(),cmp_fns:Map.new(),comptimes:[],tests:[],fs:new_fs(sir.new_func("",[],unit,[]),Map.new(),unit),unsupported:false,no_simd:false,os_windows:false,os_macos:false,src:"",parts:[],cap_at:-1,cap:[]}
 }
 // Expressions nested in `e`, pre-order (`ast.walk`).
 fn walk(e:ast.Expr,acc:List[ast.Expr])->List[ast.Expr]{
@@ -723,38 +731,7 @@ self.fs.defers[d].push(e)
 none
 }
 Assert{cond,msg}=>{
-let c=self.expr(cond)
-var text="assertion failed"
-match msg{
-some(m)=>{
-match m.kind{
-StrLit(parts)=>{
-var all_lit=true
-var acc=""
-for p in parts{
-match p{
-PartText(t)=>acc="{acc}{t}"
-PartExpr(_)=>all_lit=false
-}
-}
-if all_lit{
-text=acc
-}
-}
-_=>{}
-}
-var is_str=false
-match m.kind{
-StrLit(_)=>is_str=true
-_=>{}
-}
-if not is_str{
-let _v=self.expr(m)
-}
-}
-none=>{}
-}
-self.check(c,text)
+self.assert_stmt(cond,msg,s.span.lo)
 none
 }
 ExprStmt(e)=>some(self.expr(e))
@@ -2185,6 +2162,10 @@ fn compare(mut self,op:ast.BinOp,lhs:ast.Expr,rhs:ast.Expr)->Int{
 let bool_t=types.Ty.TBool
 let a=self.expr(lhs)
 let b=self.expr(rhs)
+if self.cap_at==lhs.span.lo{
+self.cap=[a,b]
+self.cap_at=-1
+}
 let at=self.vty(a)
 var prim=false
 match at{
@@ -5034,7 +5015,7 @@ _=>{}
 }
 for i in 0..n{
 match self.ck.cx.items[i].kind{
-Test(t)=>self.lower_test(t)
+Test(t)=>self.lower_test(t,self.ck.cx.items[i].span.lo)
 _=>{}
 }
 }
@@ -5053,7 +5034,7 @@ for i in 0..self.funcs.len(){
 self.funcs[i].remove_unreachable()
 }
 }
-fn lower_test(mut self,t:ast.TestDecl){
+fn lower_test(mut self,t:ast.TestDecl,pos:Int){
 // A property takes its generated inputs as parameters.
 var tys:List[types.Ty]=[]
 var bind:List[(Int,Int)]=[]
@@ -5079,7 +5060,7 @@ self.body(t.body,bind,[])
 let f=self.finish_fn()
 self.fs=saved
 self.funcs.set(id,f)
-self.tests.push(TestInfo{name:t.name,fid:id,is_prop:t.is_prop,params:names})
+self.tests.push(TestInfo{name:t.name,fid:id,is_prop:t.is_prop,params:names,pos:pos})
 }
 }
 /// The lowered program of a file, with reference counting when asked, and the type context it uses.
@@ -5163,11 +5144,11 @@ let parsed=parser.parse_with(src,0,src.byte_len(),[])
 if diag.has_syntax_errors(parsed.1){
 return err(diag.sorted(parsed.1))
 }
-program_items_diag(parsed.0.items,src,stddir,with_rc,with_comptime,passes,parsed.1)
+program_items_diag(parsed.0.items,src,[],stddir,with_rc,with_comptime,passes,parsed.1)
 }
 /// The program made of `user` items (a file's, or a package's modules joined), parsed from `src`.
 pub fn program_items(user:List[ast.Item],src:Str,stddir:Str,with_rc:Bool,with_comptime:Bool,passes:Int)->Res[Lowered,Str]!fs{
-match program_items_diag(user,src,stddir,with_rc,with_comptime,passes,[]){
+match program_items_diag(user,src,[],stddir,with_rc,with_comptime,passes,[]){
 ok(p)=>ok(p.0)
 err(ds)=>err(heads(ds))
 }
@@ -5249,8 +5230,8 @@ ok(Checked{ck:ck,items:items,found:mine,combined:linked.text})
 }
 /// Check the program made of `user` items and lower it. `prior` are the diagnostics found while parsing.
 /// With reference counts and `comptime` evaluated, functions that wait become state machines (`coro.sq`).
-pub fn program_items_diag(user:List[ast.Item],src:Str,stddir:Str,with_rc:Bool,with_comptime:Bool,passes:Int,prior:List[diag.Diag])->Res[(Lowered,List[diag.Diag]),List[diag.Diag]]!fs{
-let p=program_items_counted(user,src,stddir,with_rc,with_comptime,passes,prior)?
+pub fn program_items_diag(user:List[ast.Item],src:Str,parts:List[diag.Part],stddir:Str,with_rc:Bool,with_comptime:Bool,passes:Int,prior:List[diag.Diag])->Res[(Lowered,List[diag.Diag]),List[diag.Diag]]!fs{
+let p=program_items_counted(user,src,parts,stddir,with_rc,with_comptime,passes,prior)?
 if not(with_rc and with_comptime){
 return ok(p)
 }
@@ -5284,7 +5265,7 @@ out.push(diag.error("E0900",0,0,"SIR verifier: {p}"))
 diag.sorted(out)
 }
 /// `program_items_diag` before functions that wait become state machines.
-pub fn program_items_counted(user:List[ast.Item],src:Str,stddir:Str,with_rc:Bool,with_comptime:Bool,passes:Int,prior:List[diag.Diag])->Res[(Lowered,List[diag.Diag]),List[diag.Diag]]!fs{
+pub fn program_items_counted(user:List[ast.Item],src:Str,parts:List[diag.Part],stddir:Str,with_rc:Bool,with_comptime:Bool,passes:Int,prior:List[diag.Diag])->Res[(Lowered,List[diag.Diag]),List[diag.Diag]]!fs{
 let c=match check_items(user,src,stddir,prior){
 ok(x)=>x
 err(msg)=>return err([diag.error("E0209",0,0,msg)])
@@ -5294,6 +5275,8 @@ if diag.has_errors(mine){
 return err(diag.sorted(mine))
 }
 var lw=new_lw(c.ck)
+lw.src=src
+lw.parts=parts
 lw.no_simd=passes&opt.WASM!=0
 lw.os_windows=passes&opt.OS_WINDOWS!=0
 lw.os_macos=passes&opt.OS_MACOS!=0
@@ -5359,7 +5342,7 @@ let parsed=parser.parse_with(src,0,src.byte_len(),[])
 if diag.has_syntax_errors(parsed.1){
 return err(heads(parsed.1))
 }
-match program_items_counted(parsed.0.items,src,stddir,true,true,passes,parsed.1){
+match program_items_counted(parsed.0.items,src,[],stddir,true,true,passes,parsed.1){
 ok(p)=>{
 let l=p.0
 // `print` ends the last line.
@@ -5373,4 +5356,265 @@ err(ds)=>err(heads(ds))
 pub fn dump(src:Str,stddir:Str,with_rc:Bool,with_comptime:Bool,passes:Int)->Res[Str,Str]!fs{
 let p=program(src,stddir,with_rc,with_comptime,passes)?
 ok(sir.print_program(p.1,p.0))
+}
+// `assert` (6.10b): a failing one says the expression, the values of the operands of a comparison (and of the receiver of
+// `is_some`, `is_none`, `is_ok`, `is_err`, `is_empty` when it is a plain name or field) and where it is.
+//     assertion failed: a == [1, 3]
+//       left: [1, 2]
+//       right: [1, 3]
+//       at main.sq:12:5
+// `assert cond, "why"` puts the text first (`assertion failed: why`, then `  expression: cond` and the rest).
+impl Lw{
+fn assert_stmt(mut self,cond:ast.Expr,msg:Opt[ast.Expr],at:Int){
+let str_t=types.Ty.TStr
+var why=""
+match msg{
+some(m)=>{
+match m.kind{
+StrLit(parts)=>{
+var all_lit=true
+var acc=""
+for p in parts{
+match p{
+PartText(t)=>acc="{acc}{t}"
+PartExpr(_)=>all_lit=false
+}
+}
+if all_lit{
+why=acc
+}
+}
+_=>{
+let _v=self.expr(m)
+}
+}
+}
+none=>{}
+}
+// The comparison, and the receiver of a predicate that is a plain place.
+var compare_at=-1
+var receiver:Opt[ast.Expr]=none
+match cond.kind{
+Binary{op,lhs,..}=>{
+match op{
+Eq=>compare_at=lhs.span.lo
+Ne=>compare_at=lhs.span.lo
+Lt=>compare_at=lhs.span.lo
+Le=>compare_at=lhs.span.lo
+Gt=>compare_at=lhs.span.lo
+Ge=>compare_at=lhs.span.lo
+_=>{}
+}
+}
+Call{callee,args}=>{
+match callee.kind{
+Field{base,name}=>{
+if args.is_empty()and["is_some","is_none","is_ok","is_err","is_empty"].contains(name.name)and plain_place(base){
+receiver=some(base)
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+self.cap_at=compare_at
+self.cap=[]
+let c=self.expr(cond)
+self.cap_at=-1
+let captured=self.cap
+self.cap=[]
+let ok_b=self.new_block()
+let fail=self.new_block()
+self.term(sir.Term.TBranch(c,ok_b,[],fail,[]))
+self.seal(ok_b)
+self.seal(fail)
+self.switch_to(fail)
+let source=expr_src(cond,0)
+var head="assertion failed"
+var tail=""
+if why!=""{
+head="assertion failed: {why}"
+tail="\n  expression: {source}"
+}else{
+head="assertion failed: {source}"
+}
+var vals:List[Int]=[]
+vals.push(self.emit(sir.Inst.IConst(sir.Const.KStr("{head}{tail}")),str_t))
+if captured.len()==2{
+vals.push(self.emit(sir.Inst.IConst(sir.Const.KStr("\n  left: ")),str_t))
+vals.push(self.shown(captured[0],str_t))
+vals.push(self.emit(sir.Inst.IConst(sir.Const.KStr("\n  right: ")),str_t))
+vals.push(self.shown(captured[1],str_t))
+}
+match receiver{
+some(base)=>{
+vals.push(self.emit(sir.Inst.IConst(sir.Const.KStr("\n  value: ")),str_t))
+let bv=self.expr(base)
+vals.push(self.shown(bv,str_t))
+}
+none=>{}
+}
+vals.push(self.emit(sir.Inst.IConst(sir.Const.KStr("\n  at {self.locate_at(at)}")),str_t))
+let text=self.emit(sir.Inst.IBuiltin("concat",vals),str_t)
+let _b=self.emit(sir.Inst.IBuiltin("panic",[text]),types.Ty.TUnit)
+self.term(sir.Term.TTrap("panic",at+1))
+self.switch_to(ok_b)
+}
+// `show` of a value as it is written inside another one: text is quoted.
+fn shown(mut self,v:Int,str_t:types.Ty)->Int{
+let vt=self.vty(v)
+if vt==types.Ty.TStr{
+return self.call_inherent(types.Ty.TStr,"quoted",[v],str_t)
+}
+if vt==types.Ty.TChar{
+let q=self.emit(sir.Inst.IConst(sir.Const.KStr("'")),str_t)
+let c=self.show(v,vt,str_t)
+return self.emit(sir.Inst.IBuiltin("concat",[q,c,q]),str_t)
+}
+self.show(v,vt,str_t)
+}
+// `file:line:col` of a position (`line:col` for a program that is one file).
+fn locate_at(mut self,pos:Int)->Str{
+var name=""
+var lo=0
+for p in self.parts{
+if pos>=p.lo and pos<p.hi{
+name=p.name
+lo=p.lo
+}
+}
+let text=self.src
+if pos>text.byte_len(){
+return name
+}
+var line=1
+var start=lo
+var i=lo
+while i<pos{
+if text.byte_at(i)==10{
+line+=1
+start=i+1
+}
+i+=1
+}
+let col=text.byte_slice(start,pos).chars().len()+1
+if name==""{"{line}:{col}"}else{"{name}:{line}:{col}"}
+}
+}
+// Whether `e` is a name, a field or a tuple field of one: evaluating it again changes nothing.
+fn plain_place(e:ast.Expr)->Bool{
+match e.kind{
+Ident(_)=>true
+SelfValue=>true
+Field{base,..}=>plain_place(base)
+TupleField{base,..}=>plain_place(base)
+_=>false
+}
+}
+fn bin_rank(op:ast.BinOp)->Int{
+match op{
+Or=>1
+And=>2
+Eq=>3
+Ne=>3
+Lt=>3
+Le=>3
+Gt=>3
+Ge=>3
+BitOr=>4
+BitXor=>5
+BitAnd=>6
+Shl=>7
+Shr=>7
+Add=>8
+Sub=>8
+Mul=>9
+Div=>9
+Rem=>9
+Pow=>10
+}
+}
+fn bin_text(op:ast.BinOp)->Str{
+match op{
+Or=>"or"
+And=>"and"
+Eq=>"=="
+Ne=>"!="
+Lt=>"<"
+Le=>"<="
+Gt=>">"
+Ge=>">="
+BitOr=>"|"
+BitXor=>"^"
+BitAnd=>"&"
+Shl=>"<<"
+Shr=>">>"
+Add=>"+"
+Sub=>"-"
+Mul=>"*"
+Div=>"/"
+Rem=>"%"
+Pow=>"**"
+}
+}
+// An expression as the program writes it, formatted: for the message of a failing `assert`. What has no short form is `..`.
+fn expr_src(e:ast.Expr,outer:Int)->Str{
+match e.kind{
+IntLit(t)=>t
+FloatLit(f)=>"{f}"
+BoolLit(b)=>"{b}"
+CharLit(c)=>"'{Char.from_code_unchecked(c)}'"
+Unit=>"()"
+Ident(n)=>n
+SelfValue=>"self"
+SelfType=>"Self"
+StrLit(parts)=>{
+var out="\""
+for p in parts{
+match p{
+PartText(t)=>{
+let esc=t.replace("\\","\\\\").replace("\"","\\\"").replace("\n","\\n")
+out="{out}{esc}"
+}
+PartExpr(x)=>out="{out}\{{expr_src(x,0)}\}"
+}
+}
+"{out}\""
+}
+TupleLit(es)=>"({es.map(|x|expr_src(x,0)).join(", ")})"
+ListLit(es)=>"[{es.map(|x|expr_src(x,0)).join(", ")}]"
+Unary{op,expr}=>{
+let o=match op{
+Neg=>"-"
+Not=>"not "
+BitNot=>"~"
+}
+"{o}{expr_src(expr,11)}"
+}
+Binary{op,lhs,rhs}=>{
+let r=bin_rank(op)
+let body="{expr_src(lhs,r)} {bin_text(op)} {expr_src(rhs,r+1)}"
+if r<outer{"({body})"}else{body}
+}
+Range{lo,hi,inclusive}=>{
+let a=match lo{
+some(x)=>expr_src(x,0)
+none=>""
+}
+let b=match hi{
+some(x)=>expr_src(x,0)
+none=>""
+}
+"{a}{if inclusive{"..="}else{".."}}{b}"
+}
+Call{callee,args}=>"{expr_src(callee,12)}({args.map(|a|expr_src(a.expr,0)).join(", ")})"
+Index{base,args}=>"{expr_src(base,12)}[{args.map(|x|expr_src(x,0)).join(", ")}]"
+Field{base,name}=>"{expr_src(base,12)}.{name.name}"
+TupleField{base,index}=>"{expr_src(base,12)}.{index}"
+Try(x)=>"{expr_src(x,12)}?"
+StructLit{ty,..}=>"{expr_src(ty,12)} \{ .. \}"
+Closure{..}=>"|..| .."
+_=>".."
+}
 }

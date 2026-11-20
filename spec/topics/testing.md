@@ -39,6 +39,8 @@ print(isqrt(99))
 - `assert cond` may panic (`!panic` is inferred).
 - `requires` / `ensures` / `invariant` are checked at compile time for constant inputs and at run time otherwise. Contracts must be pure.
 - Replace effects in a test: `with fs=fs.memory(){...}`, `net.fake(routes)`, `time.fixed(ms)`.
+- `siq test --filter NAME` runs the tests whose name has the text (or matches a glob with `*` and `?` over the whole name); repeat it to keep what any filter keeps. `siq test --list` prints each test and property (`file:line: test "name"`, none run; `--json`: `{"tests":[{"file","line","col","kind","name"}]}`). Both work for a file and for a package or directory (a directory runs the tests of every module in `src/`, imported by `main` or not).
+- A failing `assert` says what was compared and where: `assert a == [1, 3]` prints `assertion failed: a == [1, 3]`, then `left: [1, 2]`, `right: [1, 3]` and `at file.sq:12:5`; the same for `!=`, `<`, `<=`, `>`, `>=` (the operands are shown as the program writes values: text and characters quoted); `m.is_some()`, `is_none`, `is_ok`, `is_err`, `is_empty` on a name or field show `value:`; any other condition shows the expression and the place. `assert cond, "why"` puts the text first (`assertion failed: why`, then `expression: cond` and the rest). The same message is the trap of a program on the interpreter, natively and in wasm.
 - `siq test --json` reports each test as data; `siq test std.net` runs a library module's tests.
 - Code blocks in `///` comments run as tests.
 - A `test` or `prop` is a keyword only before a string at the start of an item.

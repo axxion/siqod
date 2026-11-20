@@ -157,3 +157,76 @@ fn user_directories_are_made_where_the_system_keeps_them() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// `siq test` of `src` (a file named `name`) with `args`: status, standard output, standard error.
+fn siq_test(name: &str, src: &str, args: &[&str]) -> (i32, String, String) {
+    let dir = common::program(name, &lf(src));
+    let mut all = vec!["test", name];
+    all.extend_from_slice(args);
+    let o = common::siq_in(&dir, &all);
+    let _ = std::fs::remove_dir_all(&dir);
+    (o.status, lf(&o.stdout), lf(&o.stderr))
+}
+
+/// 6.10a: `siq test --filter NAME` runs the tests whose name has the text or matches the glob, `--filter` repeats, and `--list` names the
+/// tests (kind, name, file, line; `--json` for tools) and runs none.
+#[test]
+fn test_filter_and_list_select_tests() {
+    let src = include_str!("shipped/test_filter.sq");
+    let (status, out, _) = siq_test("test_filter.sq", src, &["--filter", "parse"]);
+    assert_eq!(status, 0, "{out}");
+    assert!(out.contains("\"parse one\"") && out.contains("\"parse two\"") && out.contains("\"parse is stable\""), "{out}");
+    assert!(!out.contains("format number") && !out.contains("failing on purpose"), "{out}");
+    assert!(out.ends_with("3 passed, 0 failed\n"), "{out}");
+    // A glob (the whole name), the `=` spelling, and several filters together.
+    let (_, out, _) = siq_test("test_filter.sq", src, &["--filter", "parse*", "--filter=format"]);
+    assert!(out.ends_with("4 passed, 0 failed\n"), "{out}");
+    let (_, out, _) = siq_test("test_filter.sq", src, &["--filter", "*number"]);
+    assert!(out.contains("format number") && out.ends_with("1 passed, 0 failed\n"), "{out}");
+    let (_, out, _) = siq_test("test_filter.sq", src, &["--filter", "arse"]);
+    assert!(out.ends_with("3 passed, 0 failed\n"), "{out}");
+    // A filter that matches nothing runs nothing; the failing test is skipped, so the status is 0.
+    let (status, out, _) = siq_test("test_filter.sq", src, &["--filter", "no such test"]);
+    assert_eq!((status, out.as_str()), (0, "\n0 passed, 0 failed\n"));
+    let (status, _, _) = siq_test("test_filter.sq", src, &[]);
+    assert_eq!(status, 1);
+    // The list.
+    let (status, out, _) = siq_test("test_filter.sq", src, &["--list"]);
+    assert_eq!(status, 0);
+    assert_eq!(out, "test_filter.sq:2: test \"parse one\"\ntest_filter.sq:6: test \"parse two\"\ntest_filter.sq:10: test \"format number\"\ntest_filter.sq:14: test \"failing on purpose\"\ntest_filter.sq:18: prop \"parse is stable\"\n");
+    let (_, out, _) = siq_test("test_filter.sq", src, &["--list", "--filter", "stable", "--json"]);
+    assert_eq!(out, "{\"tests\":[{\"file\":\"test_filter.sq\",\"line\":18,\"col\":1,\"kind\":\"prop\",\"name\":\"parse is stable\"}]}\n");
+}
+
+/// 6.10b: a failing `assert` says the expression, the values of both sides, and where it is: in `siq test`, and in a program on the
+/// interpreter, as a native executable and as a wasm module.
+#[test]
+fn a_failing_assert_says_what_was_compared() {
+    let (status, out, _) = siq_test("assert_detail.sq", include_str!("shipped/assert_detail.sq"), &[]);
+    assert_eq!(status, 1);
+    assert_eq!(out, lf(include_str!("shipped/assert_detail.out")));
+    let src = lf(include_str!("shipped/assert_main.sq"));
+    let want = "error: assertion failed: f(1) should be 3\n  expression: f(1) == 3\n  left: 2\n  right: 3\n  at assert_main.sq:9:5\n";
+    let dir = common::program("assert_main.sq", &src);
+    let o = common::siq_in(&dir, &["run", "assert_main.sq"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!((o.status, lf(&o.stdout).as_str()), (101, "before\n"));
+    assert!(lf(&o.stderr).starts_with(want), "{}", o.stderr);
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    {
+        let exe = common::build_exe("assert_main", &src, &["--check-leaks"]).unwrap();
+        let out = common::run_exe(&exe, &[]);
+        let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+        assert_eq!((out.status.code(), lf(&String::from_utf8_lossy(&out.stdout)).as_str()), (Some(101), "before\n"));
+        assert!(lf(&String::from_utf8_lossy(&out.stderr)).starts_with(want), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+    if let Some(cmd) = wasm_runtime() {
+        let bytes = common::build_target("assert_main.sq", &src, "wasm", true).expect("it has a main").unwrap();
+        let dir = common::scratch("shipped-assert-wasm");
+        let path = dir.join("assert_main.wasm");
+        std::fs::write(&path, &bytes).unwrap();
+        let out = Command::new(&cmd[0]).args(&cmd[1..]).arg(&path).output().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(lf(&String::from_utf8_lossy(&out.stderr)).contains(want), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+}

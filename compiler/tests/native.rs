@@ -85,7 +85,11 @@ fn traps_report_and_exit_101() {
     // The call trace names each function with the line; `add` is inlined into `main` and keeps its frame.
     assert_eq!(err.trim().replace("\r\n", "\n"), trap_text("error: integer overflow", &["add at overflow.sq:2", "main at overflow.sq:5"]));
     let (code, _, err) = run("assert", "pub fn main() !panic {\n    assert 1 + 1 == 3, \"math is broken\"\n}\n");
-    assert_eq!((code, err.trim().replace("\r\n", "\n").as_str()), (101, trap_text("error: math is broken", &["main at assert.sq:2"]).as_str()));
+    assert_eq!((code, err.trim().replace("\r\n", "\n").as_str()), (101, trap_text("error: assertion failed: math is broken
+  expression: 1 + 1 == 3
+  left: 2
+  right: 3
+  at assert.sq:2:5", &["main at assert.sq:2"]).as_str()));
     let (code, _, err) = run("contract", "fn half(n: Int) -> Int\n    requires n % 2 == 0\n{\n    n / 2\n}\npub fn main() {\n    var k = 7\n    let _h = half(k)\n}\n");
     assert_eq!((code, err.trim().replace("\r\n", "\n").as_str()), (101, trap_text("error: requires #1 of `half` failed", &["half at contract.sq:2", "main at contract.sq:8"]).as_str()));
 }

@@ -2260,11 +2260,11 @@ use pkg.game
 use pkg.play
 use pkg.sfx
 // One frame: what the keys and pointer left, the game, the sparks, the picture on the canvas.
-fn frame(app:Shared[play.App],input:Shared[play.Input],el:web.Element,shown:Shared[Str],au:audio_web.Audio,fx:sfx.Sfx,dt:Float)!web!audio{
+fn frame(app:Shared[play.App],input:Shared[play.Input],el:web.Element,shown:Shared[Str],au:audio_web.Audio,fx:sfx.Sfx,steps:Int)!web!audio{
 let c=play.take(input)
 app.update(|v|{
 var a=v
-let ev=a.advance(c,dt)
+let ev=a.advance_steps(c,1.0/play.RULES_HZ,steps)
 sfx.play_events(fx,ev.sfx,ev.rows,|s|{let _v=au.play(s)})
 if ev.best>=0{
 web.storage_set(play.BEST_KEY,"{ev.best}")
@@ -2332,7 +2332,13 @@ play.on_pointer_down(input,x)
 })
 let state:Shared[play.App]=Shared.new(play.App.new(best,20241118+web.now()))
 let shown:Shared[Str]=Shared.new("")
-let _loop=web.frame_loop(|dt|frame(state,input,canvas,shown,au,fx,min(dt,0.05)))
+// The rules step at `play.RULES_HZ` whatever the display does (`web.fixed_step`); the picture is drawn once a frame from the
+// state after the steps (not interpolated between the last two: the ball moves under 2 pixels a step at this rate).
+let pending:Shared[Int]=Shared.new(0)
+let _loop=web.fixed_step(play.RULES_HZ,|_step|pending.update(|n|n+1),|_alpha|{
+let steps=pending.modify(|n|(0,n))
+frame(state,input,canvas,shown,au,fx,steps)
+})
 }
 @@ examples/breakout/src/main.sq (spoiled) fmt --check case.sq
 status 1
@@ -2358,11 +2364,11 @@ use pkg.game
 use pkg.play
 use pkg.sfx
 // One frame: what the keys and pointer left,the game,the sparks,the picture on the canvas.
-fn frame(app:Shared[play.App],input:Shared[play.Input],el:web.Element,shown:Shared[Str],au:audio_web.Audio,fx:sfx.Sfx,dt:Float)!web!audio{
+fn frame(app:Shared[play.App],input:Shared[play.Input],el:web.Element,shown:Shared[Str],au:audio_web.Audio,fx:sfx.Sfx,steps:Int)!web!audio{
 let c=play.take(input)
 app.update(|v|{
 var a=v
-let ev=a.advance(c,dt)
+let ev=a.advance_steps(c,1.0/play.RULES_HZ,steps)
 sfx.play_events(fx,ev.sfx,ev.rows,|s|{let _v=au.play(s)})
 if ev.best>=0{
 web.storage_set(play.BEST_KEY,"{ev.best}")
@@ -2430,7 +2436,13 @@ play.on_pointer_down(input,x)
 })
 let state:Shared[play.App]=Shared.new(play.App.new(best,20241118+web.now()))
 let shown:Shared[Str]=Shared.new("")
-let _loop=web.frame_loop(|dt|frame(state,input,canvas,shown,au,fx,min(dt,0.05)))
+// The rules step at `play.RULES_HZ` whatever the display does (`web.fixed_step`); the picture is drawn once a frame from the
+// state after the steps (not interpolated between the last two: the ball moves under 2 pixels a step at this rate).
+let pending:Shared[Int]=Shared.new(0)
+let _loop=web.fixed_step(play.RULES_HZ,|_step|pending.update(|n|n+1),|_alpha|{
+let steps=pending.modify(|n|(0,n))
+frame(state,input,canvas,shown,au,fx,steps)
+})
 }
 @@ examples/breakout/src/play.sq (as is) fmt --check case.sq
 status 1
@@ -2450,6 +2462,8 @@ use pkg.game
 pub const PX_W=640
 pub const PX_H=480
 pub const BEST_KEY="siqod-breakout-best"
+/// The rules run at this many steps a second in the page (`web.fixed_step`), whatever the display's frame rate.
+pub const RULES_HZ=120.0
 /// What `on_key_down` tells the program that called it about the key.
 pub const KEY_IGNORED=0
 pub const KEY_USED=1
@@ -2610,6 +2624,39 @@ rows.push(b.2)
 }
 Events{sfx:self.game.sfx,rows:rows,best:if self.game.best!=before{self.game.best}else{-1}}
 }
+/// One frame of a fixed-step loop: `steps` steps of the rules, each `step` seconds, then the sparks for the whole frame and the
+/// picture once. The one-shot controls (launch, pause, losing focus) count in the first step only and the held ones in all of them,
+/// so a click is one click at any frame rate; a frame with no step still takes them (a step of no time). What the steps made
+/// happen (sounds, bricks) is gathered over the frame.
+pub fn advance_steps(mut self,c:game.Controls,step:Float,steps:Int)->Events{
+let before=self.game.best
+var held=c
+held.launch=false
+held.pause=false
+held.blur=false
+var sounds:List[Int]=[]
+var broken:List[(Float,Float,Int)]=[]
+let n=if steps>0{steps}else{1}
+let dt=if steps>0{step}else{0.0}
+for i in 0..n{
+self.game.tick(if i==0{c}else{held},dt)
+for s in self.game.sfx{
+sounds.push(s)
+}
+for b in self.game.broken{
+broken.push(b)
+}
+}
+self.game.sfx=sounds
+self.game.broken=broken
+self.sparks=spark_step(self.sparks,broken,step*steps.to[Float]())
+draw(mut self.cv,self.font,self.game,self.sparks)
+var rows:List[Int]=[]
+for b in broken{
+rows.push(b.2)
+}
+Events{sfx:sounds,rows:rows,best:if self.game.best!=before{self.game.best}else{-1}}
+}
 /// The state in words, for tests and for tools that read the page (the canvas has no text of its own).
 pub fn state_text(self)->Str{
 let g=self.game
@@ -2734,6 +2781,29 @@ w.launch=true
 w
 })
 }
+test"a frame of many steps takes the one-shot controls once"{
+// A pause that came with a frame of four rule steps pauses once (applied at every step it would pause and resume).
+var a=App.new(0,1)
+a.game.phase=game.Phase.Play
+let ev=a.advance_steps(game.controls(false,false,-1.0,false,true,false),1.0/RULES_HZ,4)
+assert a.game.phase==game.Phase.Paused
+assert ev.sfx.is_empty()
+// A frame shorter than a step has no step, and still takes the click.
+var b=App.new(0,1)
+b.game.phase=game.Phase.Play
+let _e=b.advance_steps(game.controls(false,false,-1.0,false,true,false),1.0/RULES_HZ,0)
+assert b.game.phase==game.Phase.Paused
+// Held controls move the paddle in every step: more steps, further.
+var c=App.new(0,1)
+c.game.phase=game.Phase.Play
+let x0=c.game.paddle_x
+let _f=c.advance_steps(game.controls(false,true,-1.0,false,false,false),1.0/RULES_HZ,6)
+var d=App.new(0,1)
+d.game.phase=game.Phase.Play
+let _g=d.advance_steps(game.controls(false,true,-1.0,false,false,false),1.0/RULES_HZ,3)
+assert c.game.paddle_x>d.game.paddle_x
+assert d.game.paddle_x>x0
+}
 @@ examples/breakout/src/play.sq (spoiled) fmt --check case.sq
 status 1
 -- standard output
@@ -2752,6 +2822,8 @@ use pkg.game
 pub const PX_W=640
 pub const PX_H=480
 pub const BEST_KEY="siqod-breakout-best"
+/// The rules run at this many steps a second in the page (`web.fixed_step`),whatever the display's frame rate.
+pub const RULES_HZ=120.0
 /// What `on_key_down` tells the program that called it about the key.
 pub const KEY_IGNORED=0
 pub const KEY_USED=1
@@ -2912,6 +2984,39 @@ rows.push(b.2)
 }
 Events{sfx:self.game.sfx,rows:rows,best:if self.game.best!=before{self.game.best}else{-1}}
 }
+/// One frame of a fixed-step loop: `steps` steps of the rules,each `step` seconds,then the sparks for the whole frame and the
+/// picture once. The one-shot controls (launch,pause,losing focus) count in the first step only and the held ones in all of them,
+/// so a click is one click at any frame rate; a frame with no step still takes them (a step of no time). What the steps made
+/// happen (sounds,bricks) is gathered over the frame.
+pub fn advance_steps(mut self,c:game.Controls,step:Float,steps:Int)->Events{
+let before=self.game.best
+var held=c
+held.launch=false
+held.pause=false
+held.blur=false
+var sounds:List[Int]=[]
+var broken:List[(Float,Float,Int)]=[]
+let n=if steps>0{steps}else{1}
+let dt=if steps>0{step}else{0.0}
+for i in 0..n{
+self.game.tick(if i==0{c}else{held},dt)
+for s in self.game.sfx{
+sounds.push(s)
+}
+for b in self.game.broken{
+broken.push(b)
+}
+}
+self.game.sfx=sounds
+self.game.broken=broken
+self.sparks=spark_step(self.sparks,broken,step*steps.to[Float]())
+draw(mut self.cv,self.font,self.game,self.sparks)
+var rows:List[Int]=[]
+for b in broken{
+rows.push(b.2)
+}
+Events{sfx:sounds,rows:rows,best:if self.game.best!=before{self.game.best}else{-1}}
+}
 /// The state in words,for tests and for tools that read the page (the canvas has no text of its own).
 pub fn state_text(self)->Str{
 let g=self.game
@@ -3035,6 +3140,29 @@ w.target=x
 w.launch=true
 w
 })
+}
+test"a frame of many steps takes the one-shot controls once"{
+// A pause that came with a frame of four rule steps pauses once (applied at every step it would pause and resume).
+var a=App.new(0,1)
+a.game.phase=game.Phase.Play
+let ev=a.advance_steps(game.controls(false,false,-1.0,false,true,false),1.0/RULES_HZ,4)
+assert a.game.phase==game.Phase.Paused
+assert ev.sfx.is_empty()
+// A frame shorter than a step has no step,and still takes the click.
+var b=App.new(0,1)
+b.game.phase=game.Phase.Play
+let _e=b.advance_steps(game.controls(false,false,-1.0,false,true,false),1.0/RULES_HZ,0)
+assert b.game.phase==game.Phase.Paused
+// Held controls move the paddle in every step: more steps,further.
+var c=App.new(0,1)
+c.game.phase=game.Phase.Play
+let x0=c.game.paddle_x
+let _f=c.advance_steps(game.controls(false,true,-1.0,false,false,false),1.0/RULES_HZ,6)
+var d=App.new(0,1)
+d.game.phase=game.Phase.Play
+let _g=d.advance_steps(game.controls(false,true,-1.0,false,false,false),1.0/RULES_HZ,3)
+assert c.game.paddle_x>d.game.paddle_x
+assert d.game.paddle_x>x0
 }
 @@ examples/breakout/src/sfx.sq (as is) fmt --check case.sq
 status 0

@@ -33,7 +33,10 @@ fn failures_shrink_to_a_minimal_input() {
     assert!(error(&out[0]).starts_with("falsified by x = 100 "), "{}", error(&out[0]));
     assert!(error(&out[1]).starts_with("falsified by xs = [0, 0, 0] "), "{}", error(&out[1]));
     assert!(error(&out[2]).starts_with("falsified by s = \"z\" "), "{}", error(&out[2]));
-    assert!(error(&out[0]).ends_with("assertion failed"));
+    assert!(error(&out[0]).contains("assertion failed: x < 100
+  left: 100
+  right: 100
+  at "), "{}", error(&out[0]));
 }
 
 #[test]
