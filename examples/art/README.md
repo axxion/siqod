@@ -6,8 +6,8 @@ Pictures made by Siqod code alone (`docs/art-design.md`): no model files, no pai
 |---|---|
 | `forge_surfels` | The forge scene of signed distance fields (`std.sdf`) sampled as surfels with the light baked in (`std.surf`), drawn as a picture. |
 | `bake_sheet` | The baker (`std.art`): the forge scene and a reference character seen from 8 directions in the pixel and gouache looks, as contact sheets; the planes of a sprite; the `.sqa` container (`std.asset`). |
-| `village_frame` | The runtime compositor (`std.sprite`): a yurt, an anvil and a hearth baked once, a walker of two layers recoloured per villager, composed into art frames with a per-pixel depth test (she is cut by the yurt where it is nearer) and written as contact sheets; `bench` times 400 sprites; `asset FILE` composes the same frame from a container. |
-| `village_win` | The same village in a window (Windows): you walk in it. |
+| `village_frame` | The runtime compositor (`std.sprite`): a yurt, an anvil and a hearth baked once, a walker of two layers recoloured per villager, composed into art frames with a per-pixel depth test (she is cut by the yurt where it is nearer) and written as contact sheets; `bench` times 400 sprites; `asset FILE` composes the same frame from a container; `light DIR` lights the village (`std.light`) in six variants and both looks as contact sheets; `lightbench` times the lighting. |
+| `village_win` | The same village in a window (Windows): you walk in it, lit by `std.light` (`[` `]` the hour, `N`, `R`, `S`, `L`, `G`). |
 
 ## Walk in the village (Windows)
 
@@ -17,8 +17,20 @@ siq build src/win_main.sq -o village.exe
 village.exe
 ```
 
-(`siq run` is the interpreter, which has no windows: build the program and run the executable.) The village bakes for a few seconds, then a window of 960 x 540 opens (`village.exe --gouache` is the gouache look at 640 x 360 art pixels, 1280 x 720 on the screen). The arrow keys or W A S D walk the villager in the blue tunic (up is away from you); she walks behind the yurt, the hearth and the anvil and in front of them, cut pixel by pixel where they are nearer than she is. F is fullscreen, Escape closes the window. The title shows the milliseconds the frame took to compose and to compose and put on the window.
+(`siq run` is the interpreter, which has no windows: build the program and run the executable.) The village bakes for a few seconds (no light in its colours), then a window of 960 x 540 opens: the village of 320 x 180 art pixels, three screen pixels each, lit every frame by `std.light` on all cores. The arrow keys or W A D walk the villager in the blue tunic (up is away from you); she walks behind the yurt, the hearth and the anvil and in front of them, cut pixel by pixel where they are nearer than she is. The light is yours:
 
-`village.exe --hidden --auto --frames 120` runs a scripted walk in a window that is not shown and prints the frame times.
+| key | |
+|---|---|
+| `[` `]` | the hour of the day, a quarter of an hour a press (hold to run through the day: dawn, noon, dusk, the moon) |
+| `N` | night or day at once |
+| `R` | rain on or off (both with `S` is sleet) |
+| `S` | snow on or off |
+| `L` | the forge's light on or off |
+| `G` | gouache or the palette look (`village.exe --gouache` starts in gouache) |
+| `F`, `Escape` | fullscreen, quit |
+
+The title shows the hour and the milliseconds the frame took to light, to compose and in all.
+
+`village.exe --hidden --auto --frames 120` runs a scripted walk through the hours and the weather in a window that is not shown and prints the frame times. `village_frame light DIR` (`siq run src/village_frame.sq light DIR` in that directory) writes the contact sheets of six lightings of the village, `village_light_pixel.png` and `village_light_gouache.png` (golden copies: `compiler/tests/art/golden/light_*.png`), and `village_frame lightbench` times the lighting.
 
 `village_win/src/village.sq` and `walker.sq` are the files of `village_frame/src` and of `compiler/tests/art/src` (a test keeps them equal): change the master in the tests' directory and copy it.

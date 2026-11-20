@@ -1,0 +1,1220 @@
+// CPU deferred lighting and the look pass of code-made art (5.11h, A8 of `docs/art-design.md`): lights the planes of one art frame
+// (`std.sprite`'s `Frame`: albedo, normal, depth, AO, sky openness, emissive, id) with the sun of an hour of the day, shadows marched over the
+// depth plane in screen space, point lights (a forge, a torch) with flicker, snow, wet ground, cloud shadows and fog, gives the colour the look
+// of the frame (the palette vote with an outline for the pixel look, the five-tone ramp, the edge rules and the paper for gouache; the albedo
+// is the surface's own colour, `art.flat()`), rains on it, and upscales it with nearest neighbours into pixels for `window.put_pixels`.
+// A frame is cut in bands of rows made by tasks (`task.par_map`) and joined in order, so the bytes are the same for any number of threads.
+// Only `+ - * /`, `sqrt`, `floor`, the fixed functions of `std.math` and `std.noise`, and integers: the same bytes on every target.
+/// The rows of a band: the unit of work of a thread.
+const BAND:Int=8
+fn clampf(v:Float,lo:Float,hi:Float)->Float{
+if v<lo{lo}else if v>hi{hi}else{v}
+}
+fn mix(a:Float,b:Float,t:Float)->Float{
+a+(b-a)*t
+}
+fn v3(x:Float,y:Float,z:Float)->vec.Vec3{
+vec.Vec3{x:x,y:y,z:z}
+}
+fn mix3(a:vec.Vec3,b:vec.Vec3,t:Float)->vec.Vec3{
+light.v3(a.x+(b.x-a.x)*t,a.y+(b.y-a.y)*t,a.z+(b.z-a.z)*t)
+}
+fn luma(r:Float,g:Float,b:Float)->Float{
+0.3*r+0.59*g+0.11*b
+}
+// ---- the sun and the sky by the hour
+/// The light of an hour of the day: where the sun (by night the moon) is, its colour with its strength, the colour of the sky that lights the
+/// shade, the colour of the horizon (the fog) and how high the sun is (0 to 1).
+pub struct Sun{
+pub dir:vec.Vec3
+pub color:vec.Vec3
+pub sky:vec.Vec3
+pub horizon:vec.Vec3
+pub elevation:Float
+pub moon:Bool
+}
+// The sky and the horizon at the hours of a day: (hour, sky rgb, horizon rgb), the last equal to the first.
+fn keys()->List[(Float,vec.Vec3,vec.Vec3)]{
+[(0.0,light.v3(0.09,0.12,0.25),light.v3(0.11,0.13,0.25)),(4.5,light.v3(0.09,0.12,0.25),light.v3(0.11,0.13,0.25)),(5.5,light.v3(0.30,0.28,0.44),light.v3(0.62,0.45,0.46)),(6.5,light.v3(0.50,0.50,0.66),light.v3(0.95,0.66,0.46)),(8.5,light.v3(0.40,0.52,0.74),light.v3(0.75,0.80,0.86)),(12.0,light.v3(0.42,0.55,0.78),light.v3(0.78,0.85,0.92)),(15.5,light.v3(0.42,0.54,0.76),light.v3(0.80,0.82,0.86)),(17.5,light.v3(0.50,0.45,0.60),light.v3(0.98,0.62,0.38)),(18.5,light.v3(0.36,0.30,0.48),light.v3(0.85,0.42,0.36)),(19.5,light.v3(0.17,0.16,0.31),light.v3(0.30,0.20,0.34)),(21.0,light.v3(0.09,0.12,0.25),light.v3(0.11,0.13,0.25)),(24.0,light.v3(0.09,0.12,0.25),light.v3(0.11,0.13,0.25))]
+}
+/// The sun at `hour` (0 to 24, any hour is taken modulo 24): rises at 5.5 in the east (+x), is highest at 12 and sets at 18.5 in the west (-x),
+/// always a little toward the viewer (+z, so that faces seen from the camera are lit); from 18.5 to 5.5 the moon takes its place, a cool dim
+/// light. Dawn and dusk are warm and low, noon is white; the sky and horizon colours come from a table of keyframes by the hour.
+pub fn sun(hour:Float)->light.Sun{
+var h=hour-(hour/24.0).floor()*24.0
+if h<0.0{
+h=0.0
+}
+let day=h>=5.5 and h<18.5
+let a=if day{(h-5.5)/13.0*math.PI}else{(if h>=18.5{h-18.5}else{h+5.5})/11.0*math.PI}
+let e=math.sin(a)
+let x=math.cos(a)*0.92
+let y=e*0.7+0.1
+let n=math.sqrt(x*x+y*y+0.42*0.42)
+let dir=light.v3(x/n,y/n,0.42/n)
+var color=light.v3(0.0,0.0,0.0)
+if day{
+let warm=vec.smoothstep(0.0,0.45,e)
+let k=0.7*vec.smoothstep(0.0,0.18,e)
+let c=light.mix3(light.v3(1.0,0.52,0.26),light.v3(1.0,0.93,0.82),warm)
+color=light.v3(c.x*k,c.y*k,c.z*k)
+}else{
+let k=0.4*vec.smoothstep(0.0,0.25,e)
+color=light.v3(0.45*k,0.55*k,0.9*k)
+}
+var sky=light.v3(0.0,0.0,0.0)
+var hor=light.v3(0.0,0.0,0.0)
+let ks=light.keys()
+for i in 0..ks.len()-1{
+if h>=ks[i].0 and h<=ks[i+1].0{
+let t=(h-ks[i].0)/(ks[i+1].0-ks[i].0)
+sky=light.mix3(ks[i].1,ks[i+1].1,t)
+hor=light.mix3(ks[i].2,ks[i+1].2,t)
+}
+}
+light.Sun{dir:dir,color:color,sky:sky,horizon:hor,elevation:if day{e}else{0.0},moon:not day}
+}
+impl light.Sun{
+/// No sun at all, a dim even sky (the scene a point light is tested in).
+pub fn none()->light.Sun{
+light.Sun{dir:light.v3(0.0,1.0,0.0),color:light.v3(0.0,0.0,0.0),sky:light.v3(0.1,0.1,0.1),horizon:light.v3(0.1,0.1,0.1),elevation:0.0,moon:false}
+}
+}
+// ---- point lights
+/// A point light: a place in the world (metres), a colour, the radius in metres where it ends, the falloff (how fast it fades before the
+/// radius: 0 is the plain window), a flicker (how much the strength wanders, 0 to 1, at `rate` changes a second, from the noise `seed`) and
+/// an intensity. `Point.fire(x, y, z)` is a forge or a campfire, `Point.torch` a steadier one.
+pub struct Point{
+pub x:Float
+pub y:Float
+pub z:Float
+pub color:vec.Vec3
+pub radius:Float
+pub falloff:Float
+pub flicker:Float
+pub rate:Float
+pub seed:Int
+pub intensity:Float
+}
+impl light.Point{
+/// A steady light of `color` that ends `radius` metres away.
+pub fn new(x:Float,y:Float,z:Float,color:vec.Vec3,radius:Float)->light.Point{
+light.Point{x:x,y:y,z:z,color:color,radius:radius,falloff:0.5,flicker:0.0,rate:7.0,seed:1,intensity:1.0}
+}
+/// A fire: orange, 7 metres, flickering.
+pub fn fire(x:Float,y:Float,z:Float)->light.Point{
+light.Point{x:x,y:y,z:z,color:light.v3(1.0,0.55,0.22),radius:7.0,falloff:0.12,flicker:0.3,rate:7.0,seed:1,intensity:2.4}
+}
+/// A torch: paler orange, 4 metres, a little flicker.
+pub fn torch(x:Float,y:Float,z:Float)->light.Point{
+light.Point{x:x,y:y,z:z,color:light.v3(1.0,0.66,0.34),radius:4.0,falloff:0.6,flicker:0.18,rate:5.0,seed:2,intensity:1.2}
+}
+/// The same light with another colour.
+pub fn with_color(self,c:vec.Vec3)->light.Point{
+var p=self
+p.color=c
+p
+}
+/// The same light with another radius and falloff.
+pub fn with_radius(self,radius:Float,falloff:Float)->light.Point{
+var p=self
+p.radius=radius
+p.falloff=falloff
+p
+}
+/// The same light with a flicker of `amount` (0 to 1) at `rate` a second from `seed`.
+pub fn with_flicker(self,amount:Float,rate:Float,seed:Int)->light.Point{
+var p=self
+p.flicker=amount
+p.rate=rate
+p.seed=seed
+p
+}
+/// The same light with another intensity.
+pub fn with_intensity(self,k:Float)->light.Point{
+var p=self
+p.intensity=k
+p
+}
+/// The factor of its strength at `time` seconds: 1 plus the flicker, two noises of different speeds (never below 0).
+pub fn level(self,time:Float)->Float{
+if self.flicker<=0.0{
+return 1.0
+}
+let a=noise.value2(time*self.rate,0.37,self.seed)*2.0-1.0
+let b=noise.value2(time*self.rate*2.7+11.3,5.1,self.seed+1)*2.0-1.0
+let f=1.0+self.flicker*(0.65*a+0.35*b)
+if f<0.0{0.0}else{f}
+}
+}
+// ---- weather
+/// The weather: `rain` and `snow` (0 to 1: how much falls and how much has settled), `wet` (0 to 1: wet ground, puddles, gloss), `cloud` (0 to 1:
+/// how much of the sky is cloud; its shadows slide over the ground and the sun dims), `fog` (0 to 1) and the wind (metres a second, the way the
+/// clouds drift).
+pub struct Weather{
+pub rain:Float
+pub snow:Float
+pub wet:Float
+pub cloud:Float
+pub fog:Float
+pub wind:Float
+}
+impl light.Weather{
+/// Clear: nothing.
+pub fn clear()->light.Weather{
+light.Weather{rain:0.0,snow:0.0,wet:0.0,cloud:0.0,fog:0.0,wind:1.5}
+}
+/// Rain of strength `k`: streaks, wet ground, an overcast sky, a little fog.
+pub fn raining(k:Float)->light.Weather{
+light.Weather{rain:k,snow:0.0,wet:light.clampf(k*1.3,0.0,1.0),cloud:light.clampf(k*0.9,0.0,1.0),fog:k*0.25,wind:2.5}
+}
+/// Snow lying on the ground of strength `k` (covers what faces up under an open sky), a pale sky.
+pub fn snowing(k:Float)->light.Weather{
+light.Weather{rain:0.0,snow:k,wet:0.0,cloud:light.clampf(k*0.6,0.0,1.0),fog:k*0.2,wind:1.0}
+}
+/// The same weather with `k` of the sky in cloud.
+pub fn with_cloud(self,k:Float)->light.Weather{
+var w=self
+w.cloud=k
+w
+}
+/// The same weather with `k` of fog.
+pub fn with_fog(self,k:Float)->light.Weather{
+var w=self
+w.fog=k
+w
+}
+/// The same weather with wet ground of `k`.
+pub fn with_wet(self,k:Float)->light.Weather{
+var w=self
+w.wet=k
+w
+}
+}
+// ---- the scene
+/// What lights a frame: the hour (the sun, the sky), the seconds (flicker, clouds, rain and sparkle move with them), the point lights, the weather,
+/// the look, the shadows (`steps` samples along the ray to the sun, `soft` how fast the shadow's edge softens with distance, `bias` metres of
+/// room against self shadow, `dist` the longest shadow in metres, `thick` how thick things are taken to be), the ids of the ground materials,
+/// the zoom of the upscale and a seed. `Scene.new(hour)` is a clear day with the pixel look and the default palette.
+pub struct Scene{
+pub hour:Float
+pub time:Float
+pub sun:light.Sun
+pub points:List[light.Point]
+pub weather:light.Weather
+pub look:art.Look
+pub steps:Int
+pub soft:Float
+pub bias:Float
+pub dist:Float
+pub thick:Float
+pub point_steps:Int
+pub ground:List[Int]
+pub zoom:Int
+pub seed:Int
+pub exposure:Float
+priv mt:light.Maths
+priv pt:light.Pal
+}
+impl light.Scene{
+/// A clear day at `hour`: no point lights, the pixel look with the default palette, no zoom.
+pub fn new(hour:Float)->light.Scene{
+light.Scene{hour:hour,time:0.0,sun:light.sun(hour),points:[],weather:light.Weather.clear(),look:art.pixel(art.palette_default()),steps:14,soft:0.12,bias:0.05,dist:12.0,thick:2.2,point_steps:5,ground:[],zoom:1,seed:7,exposure:1.0,mt:light.maths(),pt:light.pal_of(art.palette_default())}
+}
+/// The same scene at another hour.
+pub fn at_hour(self,hour:Float)->light.Scene{
+var s=self
+s.hour=hour
+s.sun=light.sun(hour)
+s
+}
+/// The same scene lit by `sun` (a made-up sun, or `Sun.none()`) whatever the hour.
+pub fn with_sun(self,sun:light.Sun)->light.Scene{
+var s=self
+s.sun=sun
+s
+}
+/// The same scene at `time` seconds.
+pub fn at_time(self,time:Float)->light.Scene{
+var s=self
+s.time=time
+s
+}
+/// The same scene with another weather.
+pub fn with_weather(self,w:light.Weather)->light.Scene{
+var s=self
+s.weather=w
+s
+}
+/// The same scene with a point light more (at most 16 are lit).
+pub fn add(self,p:light.Point)->light.Scene{
+var s=self
+s.points.push(p)
+s
+}
+/// The same scene without point lights.
+pub fn clear_points(self)->light.Scene{
+var s=self
+s.points=[]
+s
+}
+/// The same scene in another look (`art.pixel(palette)`, `art.gouache()`; `art.flat()` gives the lit colour with no look at all).
+pub fn with_look(self,look:art.Look)->light.Scene{
+var s=self
+s.look=look
+s.pt=light.pal_of(look.palette)
+s
+}
+/// The same scene with another shadow: `steps` samples toward the sun, `soft` the widening of the edge, `bias` metres.
+pub fn with_shadows(self,steps:Int,soft:Float,bias:Float)->light.Scene{
+var s=self
+s.steps=steps
+s.soft=soft
+s.bias=bias
+s
+}
+/// The same scene with the ids of the materials that are ground (wet puddles and the dark seams of the gouache look).
+pub fn with_ground(self,ids:List[Int])->light.Scene{
+var s=self
+s.ground=ids
+s
+}
+/// The same scene with the output `zoom` pixels wide for every art pixel (nearest).
+pub fn with_zoom(self,zoom:Int)->light.Scene{
+var s=self
+s.zoom=if zoom<1{1}else{zoom}
+s
+}
+/// The same scene with another seed (noise of snow, puddles, clouds and rain).
+pub fn with_seed(self,seed:Int)->light.Scene{
+var s=self
+s.seed=seed
+s
+}
+/// The same scene with a different exposure: the light is multiplied by `k`.
+pub fn with_exposure(self,k:Float)->light.Scene{
+var s=self
+s.exposure=k
+s
+}
+}
+// ---- tables: what is computed once so that a pixel costs little
+// Tables of numbers shared by every frame: the sRGB bytes as linear light, the cube root (two tables, a coarse one over 0 to 1 and a fine one over
+// 0 to 0.01), and a lattice of random numbers (64 by 64, repeating) for the noise of strokes, clouds and puddles.
+struct Maths{
+lin:Buf[F64]
+cb1:Buf[F64]
+cb2:Buf[F64]
+lat:Buf[F64]
+}
+// A 31-bit hash of two integers (the same on every target).
+fn ihash(x:Int,y:Int)->Int{
+let h=(x*374761393+y*668265263)&2147483647
+let g=((h^(h>>13))*1274126177)&2147483647
+g^(g>>16)
+}
+fn maths()->light.Maths{
+var lin:Buf[F64]=Buf.new(256)
+for i in 0..256{
+let c=i.to[Float]()/255.0
+lin[i]=if c<=0.04045{c/12.92}else{math.powf((c+0.055)/1.055,2.4)}
+}
+var cb1:Buf[F64]=Buf.new(1026)
+var cb2:Buf[F64]=Buf.new(1026)
+for i in 0..1026{
+cb1[i]=math.cbrt(i.to[Float]()/1024.0)
+cb2[i]=math.cbrt(i.to[Float]()/1024.0*0.01)
+}
+var lat:Buf[F64]=Buf.new(4096)
+for i in 0..4096{
+lat[i]=(light.ihash(i&63,i>>6)&1023).to[Float]()*0.0009765625
+}
+light.Maths{lin:lin,cb1:cb1,cb2:cb2,lat:lat}
+}
+// The cube root of a linear light value (0 to 1) from the tables: within 1e-4.
+fn cbrt(m:light.Maths,x:Float)->Float{
+if x<=0.0{
+return 0.0
+}
+if x<0.01{
+let k=x*102400.0
+let i=k.to[Int]()
+let f=k-i.to[Float]()
+return m.cb2[i]+(m.cb2[i+1]-m.cb2[i])*f
+}
+let y=if x>1.0{1.0}else{x}
+let k=y*1024.0
+let i=k.to[Int]()
+let f=k-i.to[Float]()
+m.cb1[i]+(m.cb1[i+1]-m.cb1[i])*f
+}
+// Value noise of the lattice at `(x, y)`, 0 to 1, repeating every 64 cells.
+fn vnoise(m:light.Maths,x:Float,y:Float)->Float{
+let fx=x.floor()
+let fy=y.floor()
+let ix=fx.to[Int]()&63
+let iy=fy.to[Int]()&63
+let tx=x-fx
+let ty=y-fy
+let u=tx*tx*(3.0-2.0*tx)
+let v=ty*ty*(3.0-2.0*ty)
+let jx=(ix+1)&63
+let jy=(iy+1)&63
+let a=m.lat[iy*64+ix]
+let b=m.lat[iy*64+jx]
+let c=m.lat[jy*64+ix]
+let d=m.lat[jy*64+jx]
+let top=a+(b-a)*u
+top+((c+(d-c)*u)-top)*v
+}
+// The palette in the order of lightness, with the hue directions: what the fast vote runs over.
+struct Pal{
+n:Int
+lidx:Buf[Int]
+ord:List[Int]
+pl:Buf[F64]
+pa:Buf[F64]
+pb:Buf[F64]
+ph0:Buf[F64]
+ph1:Buf[F64]
+}
+fn pal_of(pal:art.Palette)->light.Pal{
+let n=pal.len()
+var keyed:List[Int]=[]
+for i in 0..n{
+keyed.push((pal.lab[i].x*1000000.0).round().to[Int]()*1024+i)
+}
+keyed.sort()
+var ord:List[Int]=[]
+var pl:Buf[F64]=Buf.new(n)
+var pa:Buf[F64]=Buf.new(n)
+var pb:Buf[F64]=Buf.new(n)
+var ph0:Buf[F64]=Buf.new(n)
+var ph1:Buf[F64]=Buf.new(n)
+for k in 0..n{
+let i=keyed[k]&1023
+ord.push(i)
+let l=pal.lab[i]
+pl[k]=l.x
+pa[k]=l.y
+pb[k]=l.z
+let hn=math.sqrt(l.y*l.y+l.z*l.z)+0.035
+ph0[k]=l.y/hn
+ph1[k]=l.z/hn
+}
+var lidx:Buf[Int]=Buf.new(66)
+for i in 0..66{
+var c=0
+while c<n and pl[c]<=i.to[Float]()*0.015625{
+c+=1
+}
+lidx[i]=if c>0{c-1}else{0}
+}
+light.Pal{n:n,lidx:lidx,ord:ord,pl:pl,pa:pa,pb:pb,ph0:ph0,ph1:ph1}
+}
+// ---- what a frame needs before its bands are lit
+// A point light placed in the frame: its place on the screen, its world place, its colour with flicker and intensity, its radius in pixels.
+struct Lamp{
+sx:Float
+sy:Float
+wx:Float
+wy:Float
+wz:Float
+cr:Float
+cg:Float
+cb:Float
+rad:Float
+r2:Float
+fall:Float
+}
+struct Prep{
+w:Int
+h:Int
+zoom:Int
+scale:Float
+tx:Float
+ty:Float
+tz:Float
+rx:Float
+ry:Float
+rz:Float
+ux:Float
+uy:Float
+uz:Float
+vx:Float
+vy:Float
+vz:Float
+sun_on:Bool
+lx:Float
+ly:Float
+lz:Float
+sr:Float
+sg:Float
+sb:Float
+ssx:Float
+ssy:Float
+ssz:Float
+sdist:Float
+steps:Int
+soft:Float
+bias:Float
+thick:Float
+ar:Float
+ag:Float
+ab:Float
+hr:Float
+hg:Float
+hb:Float
+lamps:List[light.Lamp]
+psteps:Int
+fs:Buf[F64]
+fp:Buf[F64]
+snow:Float
+wet:Float
+rain:Float
+cloud:Float
+fog:Float
+wind:Float
+time:Float
+seed:Int
+exposure:Float
+ground:Buf[U8]
+kind:Int
+paper:Bool
+rgb:List[vec.Vec3]
+edge:Int
+m:light.Maths
+pal:light.Pal
+}
+fn prepare(fr:sprite.Frame,cam:art.Camera,sc:light.Scene)->light.Prep{
+var ground:Buf[U8]=Buf.new(256)
+for id in sc.ground{
+ground[id&255]=1.to[U8]()
+}
+let s=sc.sun
+let sun_on=s.color.x+s.color.y+s.color.z>0.001
+let sx=s.dir.x*cam.right.x+s.dir.y*cam.right.y+s.dir.z*cam.right.z
+let sy=s.dir.x*cam.up.x+s.dir.y*cam.up.y+s.dir.z*cam.up.z
+let sz=s.dir.x*cam.toward.x+s.dir.y*cam.toward.y+s.dir.z*cam.toward.z
+let ly=if s.dir.y<0.08{0.08}else{s.dir.y}
+var sdist=4.6/ly
+if sdist>sc.dist{
+sdist=sc.dist
+}
+let ex=sc.exposure
+var lamps:List[light.Lamp]=[]
+for p in sc.points{
+if lamps.len()>=16{
+break
+}
+let d=light.v3(p.x-cam.target.x,p.y-cam.target.y,p.z-cam.target.z)
+let px=fr.w.to[Float]()*0.5+(d.x*cam.right.x+d.y*cam.right.y+d.z*cam.right.z)*cam.scale
+let py=fr.h.to[Float]()*0.5-(d.x*cam.up.x+d.y*cam.up.y+d.z*cam.up.z)*cam.scale
+let k=p.intensity*p.level(sc.time)*ex
+lamps.push(light.Lamp{sx:px,sy:py,wx:p.x,wy:p.y,wz:p.z,cr:p.color.x*k,cg:p.color.y*k,cb:p.color.z*k,rad:p.radius*cam.scale,r2:p.radius*p.radius,fall:p.falloff})
+}
+let wth=sc.weather
+let ovc=vec.smoothstep(0.45,0.9,wth.cloud)
+let over=1.0-0.85*ovc
+let dayk=vec.smoothstep(0.0,0.3,s.elevation)
+let dark=(1.0-0.3*wth.cloud)*(1.0+0.9*ovc*dayk)
+light.Prep{w:fr.w,h:fr.h,zoom:sc.zoom,scale:cam.scale,tx:cam.target.x,ty:cam.target.y,tz:cam.target.z,rx:cam.right.x,ry:cam.right.y,rz:cam.right.z,ux:cam.up.x,uy:cam.up.y,uz:cam.up.z,vx:cam.toward.x,vy:cam.toward.y,vz:cam.toward.z,sun_on:sun_on,lx:s.dir.x,ly:s.dir.y,lz:s.dir.z,sr:s.color.x*ex*over,sg:s.color.y*ex*over,sb:s.color.z*ex*over,ssx:sx*cam.scale,ssy:-sy*cam.scale,ssz:sz,sdist:sdist,steps:sc.steps,fs:light.ftable(sc.steps),fp:light.ftable(sc.point_steps),soft:sc.soft,bias:sc.bias,thick:sc.thick,ar:s.sky.x*ex*dark,ag:s.sky.y*ex*dark,ab:s.sky.z*ex*dark,hr:s.horizon.x,hg:s.horizon.y,hb:s.horizon.z,lamps:lamps,psteps:sc.point_steps,snow:wth.snow,wet:wth.wet,rain:wth.rain,cloud:wth.cloud,fog:wth.fog,wind:wth.wind,time:sc.time,seed:sc.seed,exposure:ex,ground:ground,kind:sc.look.kind,paper:sc.look.paper,rgb:sc.look.palette.rgb,edge:(1.5/cam.scale*2048.0).round().to[Int]()+1,m:sc.mt,pal:sc.pt}
+}
+// OKLab (L, a, b) of the sRGB colour of three bytes, from the tables.
+fn oklab(m:light.Maths,r:Int,g:Int,b:Int)->(Float,Float,Float){
+let lr=m.lin[r]
+let lg=m.lin[g]
+let lb=m.lin[b]
+let l=light.cbrt(m,0.4122214708*lr+0.5363325363*lg+0.0514459929*lb)
+let mm=light.cbrt(m,0.2119034982*lr+0.6806995451*lg+0.1073969566*lb)
+let s=light.cbrt(m,0.0883024619*lr+0.2817188376*lg+0.6299787005*lb)
+(0.2104542553*l+0.793617785*mm-0.0040720468*s,1.9779984951*l-2.428592205*mm+0.4505937099*s,0.0259040371*l+0.7827717662*mm-0.808675766*s)
+}
+// The vote of `art.pick` for one lit colour `target` (bytes) of a surface of colour `base` (bytes) and a lamp's `pull`, from the tables: the
+// nearest palette colour in OKLab (lightness counts 1.4 times) with the penalty for leaving the surface's hue, searched from the lightest
+// close colour outward and stopped where lightness alone is farther than the best (the palette in the order of lightness).
+fn vote(m:light.Maths,pal:light.Pal,tr:Int,tg:Int,tb:Int,br:Int,bg:Int,bb:Int,pull:Float)->Int{
+let t=light.oklab(m,tr,tg,tb)
+let bl=light.oklab(m,br,bg,bb)
+let hn=math.sqrt(bl.1*bl.1+bl.2*bl.2)+0.035
+let hb0=bl.1/hn
+let hb1=bl.2/hn
+let sat=vec.smoothstep(0.025,0.07,hn-0.035)
+let lit=vec.smoothstep(0.06,0.3,t.0)
+let pen=0.12*(1.0-pull)*sat*lit
+let gray=8.0*(1.0-sat)
+let n=pal.n
+var li=(t.0*64.0).floor().to[Int]()
+if li<0{
+li=0
+}else if li>65{
+li=65
+}
+var j=pal.lidx[li]
+while j+1<n and pal.pl[j+1]<=t.0{
+j+=1
+}
+var best=j
+var bd=1.0e30
+var i=j
+while i<n{
+let ex=t.0-pal.pl[i]
+let lb=1.4*ex*ex
+if lb>=bd{
+break
+}
+let ey=t.1-pal.pa[i]
+let ez=t.2-pal.pb[i]
+let d0=pal.ph0[i]-hb0
+let d1=pal.ph1[i]-hb1
+let d=lb+ey*ey+ez*ez+pen*(d0*d0+d1*d1)+gray*(pal.pa[i]*pal.pa[i]+pal.pb[i]*pal.pb[i])
+if d<bd{
+bd=d
+best=i
+}
+i+=1
+}
+i=j-1
+while i>=0{
+let ex=t.0-pal.pl[i]
+let lb=1.4*ex*ex
+if lb>=bd{
+break
+}
+let ey=t.1-pal.pa[i]
+let ez=t.2-pal.pb[i]
+let d0=pal.ph0[i]-hb0
+let d1=pal.ph1[i]-hb1
+let d=lb+ey*ey+ez*ez+pen*(d0*d0+d1*d1)+gray*(pal.pa[i]*pal.pa[i]+pal.pb[i]*pal.pb[i])
+if d<bd{
+bd=d
+best=i
+}
+i-=1
+}
+pal.ord[best]
+}
+// The places along a shadow ray (fractions of its length) of `n` samples: closer together near the receiver.
+fn ftable(n:Int)->Buf[F64]{
+var t:Buf[F64]=Buf.new(if n>0{n}else{1})
+for i in 0..n{
+let u=(i.to[Float]()+0.5)/n.to[Float]()
+t[i]=u*(0.55+0.45*u)
+}
+t
+}
+// A cheap hash of a pixel to 0..1, to start the shadow rays at different places along the ray (no banding).
+fn jit(x:Int,y:Int)->Float{
+(light.ihash(x,y)&1023).to[Float]()*0.0009765625
+}
+// The share of the light that reaches the point at pixel `(fx, fy)` and depth `z` (metres) along the ray whose whole length on the screen is
+// `(dx, dy)` pixels and `dz` metres of depth, sampled at `n` places (the first one started `j` of a step in): the ray is blocked where the depth
+// plane has a surface nearer to the camera than the ray, by less than `thick` metres; the edge of the shadow is `soft` per metre of ray
+// (`len` is the ray's length in metres). The samples lie closer together near the receiver.
+fn shadow(dep:Buf[U16],w:Int,h:Int,fx:Float,fy:Float,z:Float,dx:Float,dy:Float,dz:Float,len:Float,ft:Buf[F64],n:Int,j:Float,soft:Float,bias:Float,thick:Float)->Float{
+var occ=0.0
+let jm=0.8+0.4*j
+for i in 0..n{
+let f=ft[i]*jm
+let px=fx+dx*f
+let py=fy+dy*f
+if px<0.0 or py<0.0{
+break
+}
+let ix=px.to[Int]()
+let iy=py.to[Int]()
+if ix>=w or iy>=h{
+break
+}
+let d=dep[iy*w+ix].to[Int]()
+if d==0{
+continue
+}
+let diff=(d-32768).to[Float]()*0.00048828125-(z+dz*f)-bias
+if diff>0.0 and diff<thick{
+let o=diff/(soft*len*f+0.06)
+if o>occ{
+occ=if o>1.0{1.0}else{o}
+if occ>=1.0{
+break
+}
+}
+}
+}
+1.0-occ
+}
+// The cloud cover at the world place (x, z): 0 to 1.
+fn cloud_cover(p:light.Prep,wx:Float,wz:Float)->Float{
+let t=1.0-p.cloud
+let s=p.seed.to[Float]()*1.7
+let xx=wx-p.wind*p.time
+let n=light.vnoise(p.m,xx*0.11+s,wz*0.11)*0.65+light.vnoise(p.m,xx*0.27+7.0,wz*0.27+s)*0.35
+vec.smoothstep(t-0.12,t+0.12,n)
+}
+// The rain streaks: how much of a streak is at the art pixel `(x, y)` (0 to 1).
+fn streak(p:light.Prep,x:Int,y:Int)->Float{
+let a=x+y/5
+let hc=light.ihash(a,p.seed+31)
+let u=(hc&1023).to[Float]()*0.0009765625
+let dens=p.rain*0.16
+if u>=dens{
+return 0.0
+}
+let period=26+((hc>>10)&15)
+let speed=70+((hc>>14)&31)*2
+let off=(hc>>19)&63
+let len=5+((hc>>5)&3)
+var yy=(y+off-(p.time*speed.to[Float]()).floor().to[Int]())%period
+if yy<0{
+yy+=period
+}
+if yy>=len{
+return 0.0
+}
+1.0-yy.to[Float]()/len.to[Float]()*0.7
+}
+// The packed pixel (red in the low byte, alpha 255) of colour parts 0 to 1.
+fn pack(r:Float,g:Float,b:Float)->Int{
+art.byte(r)|(art.byte(g)<<8)|(art.byte(b)<<16)|4278190080
+}
+// The brush of the gouache look: strokes laid on the surface at the world point `(wx, wy, wz)` of normal `(nx, ny, nz)`, a number about -0.2
+// to 1.2 (the point is flattened along the axis the normal points most along, as `art.brush` does), from the lattice noise.
+fn brush(p:light.Prep,wx:Float,wy:Float,wz:Float,nx:Float,ny:Float,nz:Float)->Float{
+let ax=if nx<0.0{-nx}else{nx}
+let ay=if ny<0.0{-ny}else{ny}
+let az=if nz<0.0{-nz}else{nz}
+var u=wx
+var v=wz
+if not(ay>=ax and ay>=az){
+if ax>=az{
+u=wz
+v=wy
+}else{
+u=wx
+v=wy
+}
+}
+let a=(u*0.84+v*0.54)*p.scale
+let b=(-u*0.54+v*0.84)*p.scale
+let t=light.vnoise(p.m,a/14.0,b/3.5)*0.7+light.vnoise(p.m,a/6.0+3.0,b/1.5+7.0)*0.3
+(t-0.5)*2.4+0.5
+}
+// The lit and looked pixel at `(x, y)` of the frame; `act` are the lamps that reach this row.
+fn pixel(p:light.Prep,bd:light.Strip,x:Int,y:Int,ly:Int,act:List[Int],mut cache:Buf[Int])->Int{
+let w=p.w
+let qd=y*w+x
+let q=ly*w+x
+let a4=q*4
+let dz=bd.dep[qd].to[Int]()
+if bd.alb[a4+3].to[Int]()==0 or dz==0{
+return light.pack(p.hr*0.55*p.exposure,p.hg*0.55*p.exposure,p.hb*0.55*p.exposure)
+}
+let z=(dz-32768).to[Float]()*0.00048828125
+let rb=bd.alb[a4].to[Int]()
+let gb=bd.alb[a4+1].to[Int]()
+let bb=bd.alb[a4+2].to[Int]()
+var ar=rb.to[Float]()*0.00392156862745098
+var ag=gb.to[Float]()*0.00392156862745098
+var ab=bb.to[Float]()*0.00392156862745098
+// the normal: two bytes, octahedral
+var nx=bd.nrm[q*2].to[Float]()*0.00784313725490196-1.0
+var ny=bd.nrm[q*2+1].to[Float]()*0.00784313725490196-1.0
+var nz=1.0-(if nx<0.0{-nx}else{nx})-(if ny<0.0{-ny}else{ny})
+let ot=if nz<0.0{-nz}else{0.0}
+if nx>=0.0{
+nx-=ot
+}else{
+nx+=ot
+}
+if ny>=0.0{
+ny-=ot
+}else{
+ny+=ot
+}
+let nl=math.sqrt(nx*nx+ny*ny+nz*nz)
+if nl>1.0e-12{
+let il=1.0/nl
+nx*=il
+ny*=il
+nz*=il
+}else{
+nx=0.0
+ny=1.0
+nz=0.0
+}
+let ao=bd.ao[q].to[Float]()*0.00392156862745098
+let sky=bd.sky[q].to[Float]()*0.00392156862745098
+let em=bd.em[q].to[Float]()*0.00392156862745098
+let id=bd.id[q].to[Int]()
+let is_ground=p.ground[id].to[Int]()==1
+let fx=x.to[Float]()+0.5
+let fy=y.to[Float]()+0.5
+let u=(fx-p.w.to[Float]()*0.5)/p.scale
+let v=(p.h.to[Float]()*0.5-fy)/p.scale
+let wx=p.tx+p.rx*u+p.ux*v+p.vx*z
+let wy=p.ty+p.ry*u+p.uy*v+p.vy*z
+let wz=p.tz+p.rz*u+p.uz*v+p.vz*z
+// snow settles on what faces up under an open sky, with a ragged edge
+var snow=0.0
+if p.snow>0.0{
+let rag=((light.ihash(x,y+p.seed*131)&1023).to[Float]()*0.0009765625-0.5)*0.3
+snow=p.snow*vec.smoothstep(0.5,0.8,ny+rag*0.5)*vec.smoothstep(0.35,0.75,sky+rag)
+if snow>0.0{
+ar=light.mix(ar,0.93,snow)
+ag=light.mix(ag,0.95,snow)
+ab=light.mix(ab,1.0,snow)
+}
+}
+// wet ground and puddles
+var puddle=0.0
+var gloss=0.0
+if p.wet>0.0{
+gloss=p.wet*(1.0-snow)
+let k=1.0-0.35*gloss
+ar=ar*k
+ag=ag*k
+ab=ab*k
+if ny>0.9 and is_ground{
+let s=p.seed.to[Float]()*1.3
+let m=light.vnoise(p.m,wx*0.8+s,wz*0.8)*0.7+light.vnoise(p.m,wx*2.1+3.0,wz*2.1+s)*0.3
+puddle=p.wet*vec.smoothstep(0.74-0.12*p.wet,0.82-0.12*p.wet,m)*(1.0-snow)
+ar=ar*(1.0-0.45*puddle)
+ag=ag*(1.0-0.45*puddle)
+ab=ab*(1.0-0.45*puddle)
+}
+}
+// the sun, its shadow and the cloud's
+var ir=0.0
+var ig=0.0
+var ib=0.0
+var spec=0.0
+var sun_k=0.0
+if p.sun_on{
+let ndl=nx*p.lx+ny*p.ly+nz*p.lz
+if ndl>0.0{
+sun_k=ndl
+if p.steps>0{
+sun_k=sun_k*light.shadow(bd.dep,w,p.h,fx,fy,z,p.ssx*p.sdist,p.ssy*p.sdist,p.ssz*p.sdist,p.sdist,p.fs,p.steps,light.jit(x,y),p.soft,p.bias,p.thick)
+}
+if p.cloud>0.0{
+sun_k=sun_k*(1.0-0.55*light.cloud_cover(p,wx,wz))
+}
+ir=p.sr*sun_k
+ig=p.sg*sun_k
+ib=p.sb*sun_k
+if gloss>0.0 and sun_k>0.0{
+// the highlight on wet things: the half vector of the sun and the camera
+var hx=p.lx+p.vx
+var hy=p.ly+p.vy
+var hz=p.lz+p.vz
+let hl=math.sqrt(hx*hx+hy*hy+hz*hz)
+hx=hx/hl
+hy=hy/hl
+hz=hz/hl
+var c=nx*hx+ny*hy+nz*hz
+if c<0.0{
+c=0.0
+}
+c=c*c
+c=c*c
+c=c*c
+c=c*c
+c=c*c
+spec=gloss*c*sun_k*(0.6+puddle)
+}
+}
+}
+// the sky in the shade
+let amb=(0.3+0.7*sky)*ao*(0.65+0.35*(ny*0.5+0.5))
+ir+=p.ar*amb
+ig+=p.ag*amb
+ib+=p.ab*amb
+// the points
+var pr=0.0
+var pg=0.0
+var pb=0.0
+for k in act{
+let l=p.lamps[k]
+let dx=l.wx-wx
+let dy=l.wy-wy
+let dzz=l.wz-wz
+let d2=dx*dx+dy*dy+dzz*dzz
+if d2>=l.r2{
+continue
+}
+let d=math.sqrt(d2)
+if d<0.001{
+continue
+}
+let ndl=(nx*dx+ny*dy+nz*dzz)/d
+if ndl<=0.0{
+continue
+}
+let f=1.0-d2/l.r2
+var att=f*f/(1.0+l.fall*d2)*ndl
+if p.psteps>0 and att>0.004{
+let sx=(dx*p.rx+dy*p.ry+dzz*p.rz)*p.scale
+let sy=-(dx*p.ux+dy*p.uy+dzz*p.uz)*p.scale
+let sz=dx*p.vx+dy*p.vy+dzz*p.vz
+att=att*light.shadow(bd.dep,w,p.h,fx,fy,z,sx,sy,sz,d,p.fp,p.psteps,light.jit(x+k*17,y),0.1,0.07,1.4)
+}
+pr+=l.cr*att
+pg+=l.cg*att
+pb+=l.cb*att
+}
+ir+=pr
+ig+=pg
+ib+=pb
+// the colour lit
+var cr=ar*ir
+var cg=ag*ig
+var cb=ab*ib
+if em>0.0{
+cr=cr*(1.0-em)+ar*em*1.3
+cg=cg*(1.0-em)+ag*em*1.3
+cb=cb*(1.0-em)+ab*em*1.3
+}
+// gloss: the sky mirrored in puddles and a sheen on wet ground, the sun's highlight
+if gloss>0.0{
+let nv=nx*p.vx+ny*p.vy+nz*p.vz
+let mir=0.7*puddle+0.12*gloss*(1.0-nv*0.5)
+cr=light.mix(cr,(p.ar+p.hr*p.exposure)*0.6,mir)+p.sr*spec
+cg=light.mix(cg,(p.ag+p.hg*p.exposure)*0.6,mir)+p.sg*spec
+cb=light.mix(cb,(p.ab+p.hb*p.exposure)*0.6,mir)+p.sb*spec
+}
+// sparkle of snow in the sun
+if snow>0.5 and sun_k>0.0 and p.sun_on{
+if (light.ihash(x*3+(p.time*3.0).floor().to[Int](),y*5+9)&1023)>1008{
+cr+=0.5*p.sr
+cg+=0.5*p.sg
+cb+=0.5*p.sb
+}
+}
+// fog toward the colour of the horizon, more with distance up the screen
+if p.fog>0.0{
+let f=p.fog*(0.3+0.7*light.clampf((6.0-z)/12.0,0.0,1.0))
+cr=light.mix(cr,p.hr*p.exposure,f)
+cg=light.mix(cg,p.hg*p.exposure,f)
+cb=light.mix(cb,p.hb*p.exposure,f)
+}
+// the look
+let dl=light.luma(ir,ig,ib)
+var oc=light.v3(0.0,0.0,0.0)
+if p.kind==2{
+oc=light.v3(cr,cg,cb)
+}else if p.kind==0{
+let plu=light.luma(pr,pg,pb)
+var pull=em+(if dl>0.0{plu/dl}else{0.0})
+if pull>1.0{
+pull=1.0
+}
+// the surface's hue is kept against changes of brightness, not of the light's colour: coloured light (the moon, a low sun) frees the vote
+// from it, and so does the dark
+var free=1.0-vec.smoothstep(0.08,0.4,dl)
+if dl>0.0001{
+let dr=ir/dl-1.0
+let db=ib/dl-1.0
+let dev=(if dr<0.0{-dr}else{dr})+(if db<0.0{-db}else{db})
+free=light.clampf(free+dev*1.6,0.0,1.0)
+}
+if free>pull{
+pull=free
+}
+let pq=(pull*15.0+0.5).floor().to[Int]()
+let tr=art.byte(cr)
+let tg=art.byte(cg)
+let tb=art.byte(cb)
+let sr=art.byte(ar)
+let sg=art.byte(ag)
+let sb=art.byte(ab)
+let key=(((((tr*256+tg)*256+tb)*256+sr)*256+sg)*256+sb)*16+pq+1
+let slot=((tr*31+tg*17+tb*7+sr*5+sg*3+sb+pq*11)&1023)*2
+var pick=0
+if cache[slot]==key{
+pick=cache[slot+1]
+}else{
+pick=light.vote(p.m,p.pal,tr,tg,tb,sr,sg,sb,pq.to[Float]()*0.06666666666666667)
+cache[slot]=key
+cache[slot+1]=pick
+}
+oc=p.rgb[pick]
+// the outline: a pixel with a much farther neighbour is on a silhouette
+if not is_ground{
+let e=p.edge
+var rim=false
+if y>0 and dz>bd.dep[qd-w].to[Int]()+e{
+rim=true
+}else if y+1<p.h and dz>bd.dep[qd+w].to[Int]()+e{
+rim=true
+}else if x>0 and dz>bd.dep[qd-1].to[Int]()+e{
+rim=true
+}else if x+1<w and dz>bd.dep[qd+1].to[Int]()+e{
+rim=true
+}
+if rim{
+oc=p.rgb[light.nearest_rgb(p,art.ink(oc))]
+}
+}
+}else{
+// gouache: the tone of the light, broken by brush strokes laid in the world, the ramp of the colour, tinted by the light's colour
+let tone=light.clampf(dl/1.35,0.0,1.0)
+let br=light.brush(p,wx,wy,wz,nx,ny,nz)
+let band=light.clampf((tone*4.4+0.2+(br-0.5)*0.55).floor(),0.0,4.0).to[Int]()
+let base=light.v3(light.clampf(ar,0.0,1.0),light.clampf(ag,0.0,1.0),light.clampf(ab,0.0,1.0))
+var g=art.ramp(base,band)
+let lum=if dl>0.0001{dl}else{0.0001}
+let tr=light.clampf(ir/lum,0.55,1.8)
+let tg=light.clampf(ig/lum,0.55,1.8)
+let tb=light.clampf(ib/lum,0.55,1.8)
+let exposure=0.2+0.8*vec.smoothstep(0.0,0.6,dl)
+g=light.v3(g.x*(1.0+0.7*(tr-1.0))*exposure,g.y*(1.0+0.7*(tg-1.0))*exposure,g.z*(1.0+0.7*(tb-1.0))*exposure)
+var c=light.v3(g.x*(1.0-em)+ar*em*1.3,g.y*(1.0-em)+ag*em*1.3,g.z*(1.0-em)+ab*em*1.3)
+if not is_ground{
+let e1=p.edge
+let zu=if y>0{bd.dep[qd-w].to[Int]()}else{0}
+let zd=if y+1<p.h{bd.dep[qd+w].to[Int]()}else{0}
+let zl=if x>0{bd.dep[qd-1].to[Int]()}else{0}
+let zr=if x+1<w{bd.dep[qd+1].to[Int]()}else{0}
+let gu=y>0 and p.ground[bd.id[q-w].to[Int]()].to[Int]()==1
+let gd=y+1<p.h and p.ground[bd.id[q+w].to[Int]()].to[Int]()==1
+let gl=x>0 and p.ground[bd.id[q-1].to[Int]()].to[Int]()==1
+let gr=x+1<w and p.ground[bd.id[q+1].to[Int]()].to[Int]()==1
+if gu or gd or gl or gr{
+c=light.v3(c.x*0.7,c.y*0.68,c.z*0.78)
+}else if dz>zu+e1 or dz>zl+e1{
+c=light.v3(c.x+(1.0-c.x)*0.26,c.y+(0.88-c.y)*0.26,c.z+(0.68-c.z)*0.2)
+}else if zr>dz+e1 or zd>dz+e1{
+c=light.v3(c.x*0.76,c.y*0.74,c.z*0.84)
+}
+}
+if p.paper{
+let lu=light.luma(c.x,c.y,c.z)
+let nz2=((light.ihash(x,y+977)&1023).to[Float]()*0.0009765625-0.5)*10.0/255.0
+let spark=if (light.ihash(x*7+3,y*7+3)&1023)>1020{1.04}else{1.0}
+c=light.v3((c.x+(lu-c.x)*0.1+nz2*1.4*lu)*spark,(c.y+(lu-c.y)*0.1+nz2*1.4*lu)*spark,(c.z+(lu-c.z)*0.1+nz2*1.4*lu)*spark)
+}
+oc=c
+}
+// rain streaks on top, in the light of the sky
+if p.rain>0.0{
+let s=light.streak(p,x,y)
+if s>0.0{
+let lv=light.clampf(light.luma(p.ar,p.ag,p.ab)*2.2+0.15,0.0,1.0)
+var rc=light.v3(light.mix(oc.x,0.78*lv+0.1,0.4*s),light.mix(oc.y,0.84*lv+0.1,0.4*s),light.mix(oc.z,0.96*lv+0.12,0.4*s))
+if p.kind==0{
+rc=p.rgb[light.nearest_rgb(p,rc)]
+}
+oc=rc
+}
+}
+light.pack(oc.x,oc.y,oc.z)
+}
+// The palette colour nearest to `c` by plain OKLab distance (the rim and the rain on the pixel look).
+fn nearest_rgb(p:light.Prep,c:vec.Vec3)->Int{
+let t=light.oklab(p.m,art.byte(c.x),art.byte(c.y),art.byte(c.z))
+let pal=p.pal
+var best=0
+var bd=1.0e30
+for i in 0..pal.n{
+let d=(t.0-pal.pl[i])*(t.0-pal.pl[i])+(t.1-pal.pa[i])*(t.1-pal.pa[i])+(t.2-pal.pb[i])*(t.2-pal.pb[i])
+if d<bd{
+bd=d
+best=i
+}
+}
+pal.ord[best]
+}
+// The lamps that reach rows `y0` to `y1` of the frame.
+fn lamps_of_band(p:light.Prep,y0:Int,y1:Int)->List[Int]{
+var out:List[Int]=[]
+for k in 0..p.lamps.len(){
+let l=p.lamps[k]
+if l.sy+l.rad>=y0.to[Float]() and l.sy-l.rad<=y1.to[Float](){
+out.push(k)
+}
+}
+out
+}
+// The planes a band reads, copied for its own use: the rows it lights and the row above and below (`skip` is how many rows of the strip come before the
+// band's first), and the whole depth plane (the shadows look anywhere). Nothing in them is shared with the other bands, so reading them, passing them to
+// a function and letting them go costs no atomic count: a task that touched the frame's own planes (shared with every other task) for every pixel got no faster
+// on 8 threads than on one.
+struct Strip{
+alb:Buf[U8]
+nrm:Buf[U8]
+ao:Buf[U8]
+sky:Buf[U8]
+em:Buf[U8]
+id:Buf[U8]
+dep:Buf[U16]
+skip:Int
+}
+fn strip(fr:sprite.Frame,y0:Int,rows:Int)->light.Strip{
+let w=fr.w
+let ya=if y0>0{y0-1}else{0}
+let yb=if y0+rows<fr.h{y0+rows+1}else{fr.h}
+let n=(yb-ya)*w
+var alb:Buf[U8]=Buf.new(n*4)
+var nrm:Buf[U8]=Buf.new(n*2)
+var ao:Buf[U8]=Buf.new(n)
+var sky:Buf[U8]=Buf.new(n)
+var em:Buf[U8]=Buf.new(n)
+var id:Buf[U8]=Buf.new(n)
+var dep:Buf[U16]=Buf.new(fr.w*fr.h)
+alb.copy_from(0,fr.albedo.px,fr.albedo.off+ya*fr.albedo.stride,fr.albedo.off+ya*fr.albedo.stride+n*4)
+nrm.copy_from(0,fr.normal.px,fr.normal.off+ya*fr.normal.stride,fr.normal.off+ya*fr.normal.stride+n*2)
+ao.copy_from(0,fr.ao.px,fr.ao.off+ya*fr.ao.stride,fr.ao.off+ya*fr.ao.stride+n)
+sky.copy_from(0,fr.sky.px,fr.sky.off+ya*fr.sky.stride,fr.sky.off+ya*fr.sky.stride+n)
+em.copy_from(0,fr.emissive.px,fr.emissive.off+ya*fr.emissive.stride,fr.emissive.off+ya*fr.emissive.stride+n)
+id.copy_from(0,fr.id.px,fr.id.off+ya*fr.id.stride,fr.id.off+ya*fr.id.stride+n)
+dep.copy_from(0,fr.depth.px,fr.depth.off,fr.depth.off+fr.w*fr.h)
+light.Strip{alb:alb,nrm:nrm,ao:ao,sky:sky,em:em,id:id,dep:dep,skip:y0-ya}
+}
+fn copyf(b:Buf[F64])->Buf[F64]{
+var c:Buf[F64]=Buf.new(b.len())
+c.copy_from(0,b,0,b.len())
+c
+}
+fn copyi(b:Buf[Int])->Buf[Int]{
+var c:Buf[Int]=Buf.new(b.len())
+c.copy_from(0,b,0,b.len())
+c
+}
+fn copyu(b:Buf[U8])->Buf[U8]{
+var c:Buf[U8]=Buf.new(b.len())
+c.copy_from(0,b,0,b.len())
+c
+}
+// A copy of the tables and lists of the frame for one band's own use (see `Strip`).
+fn solo(p:light.Prep)->light.Prep{
+var q=p
+q.m=light.Maths{lin:light.copyf(p.m.lin),cb1:light.copyf(p.m.cb1),cb2:light.copyf(p.m.cb2),lat:light.copyf(p.m.lat)}
+var ord:List[Int]=[]
+for i in p.pal.ord{
+ord.push(i)
+}
+q.pal=light.Pal{n:p.pal.n,lidx:light.copyi(p.pal.lidx),ord:ord,pl:light.copyf(p.pal.pl),pa:light.copyf(p.pal.pa),pb:light.copyf(p.pal.pb),ph0:light.copyf(p.pal.ph0),ph1:light.copyf(p.pal.ph1)}
+var lamps:List[light.Lamp]=[]
+for l in p.lamps{
+lamps.push(l)
+}
+q.lamps=lamps
+var rgb:List[vec.Vec3]=[]
+for c in p.rgb{
+rgb.push(c)
+}
+q.rgb=rgb
+q.ground=light.copyu(p.ground)
+q.fs=light.copyf(p.fs)
+q.fp=light.copyf(p.fp)
+q
+}
+// One band: the rows of art pixels `b * BAND` on, lit, given the look and upscaled by the zoom, as pixels.
+fn band(p0:light.Prep,fr:sprite.Frame,b:Int)->Buf[U32]{
+let p=light.solo(p0)
+let w=p.w
+let z=p.zoom
+let y0=b*light.BAND
+let rows=if y0+light.BAND<p.h{light.BAND}else{p.h-y0}
+let zw=w*z
+var out:Buf[U32]=Buf.new(rows*z*zw)
+var line:Buf[U32]=Buf.new(zw)
+var cache:Buf[Int]=Buf.new(2048)
+let bd=light.strip(fr,y0,rows)
+let near=light.lamps_of_band(p,y0,y0+rows)
+for ry in 0..rows{
+let y=y0+ry
+var act:List[Int]=[]
+for k in near{
+let l=p.lamps[k]
+let dy=(y.to[Float]()+0.5)-l.sy
+if dy*dy<l.rad*l.rad{
+act.push(k)
+}
+}
+for x in 0..w{
+let c=light.pixel(p,bd,x,y,ry+bd.skip,act,mut cache).to[U32]()
+for dx in 0..z{
+line[x*z+dx]=c
+}
+}
+for dy in 0..z{
+out.copy_from((ry*z+dy)*zw,line,0,zw)
+}
+}
+out
+}
+// The frame with every plane compact (rows follow each other), which the bands copy from; a frame made by `Frame.new` or `copy` is, and is not copied.
+fn compact(fr:sprite.Frame)->sprite.Frame{
+if fr.albedo.is_compact() and fr.normal.is_compact() and fr.depth.is_compact() and fr.ao.is_compact() and fr.sky.is_compact() and fr.emissive.is_compact() and fr.id.is_compact(){
+fr
+}else{
+fr.copy()
+}
+}
+fn indices(n:Int)->List[Int]{
+var ids:List[Int]=[]
+for i in 0..n{
+ids.push(i)
+}
+ids
+}
+fn join(p:light.Prep,parts:List[Buf[U32]])->Buf[U32]{
+let zw=p.w*p.zoom
+var out:Buf[U32]=Buf.new(zw*p.h*p.zoom)
+var at=0
+for part in parts{
+out.copy_from(at,part,0,part.len())
+at+=part.len()
+}
+out
+}
+/// The frame `fr` seen by the camera `cam` that made it, lit by the scene `sc`, in the scene's look, `zoom` pixels wide for each art pixel, as
+/// pixels for `window.put_pixels` (red in the low byte, alpha 255; `w * zoom` by `h * zoom`). Cut in bands of rows on all cores; the pixels do
+/// not depend on the number of threads.
+pub fn render(fr0:sprite.Frame,cam:art.Camera,sc:light.Scene)->Buf[U32]!async{
+let fr=light.compact(fr0)
+let p=light.prepare(fr,cam,sc)
+let nb=(fr.h+light.BAND-1)/light.BAND
+light.join(p,light.indices(nb).par_map(|b|light.band(p,fr,b)))
+}
+/// `render` on one thread, the same pixels.
+pub fn render_serial(fr0:sprite.Frame,cam:art.Camera,sc:light.Scene)->Buf[U32]{
+let fr=light.compact(fr0)
+let p=light.prepare(fr,cam,sc)
+let nb=(fr.h+light.BAND-1)/light.BAND
+light.join(p,light.indices(nb).map(|b|light.band(p,fr,b)))
+}
+/// The index in the look's palette of the colour `art.pick` would choose for a lit colour `target` of a surface of colour `base` (0 to 1 each) and
+/// a lamp's `pull`, from the scene's tables (the cube roots come from a table, so a near tie can go the other way; for the rest the same vote).
+pub fn pick(sc:light.Scene,target:vec.Vec3,base:vec.Vec3,pull:Float)->Int{
+light.vote(sc.mt,sc.pt,art.byte(target.x),art.byte(target.y),art.byte(target.z),art.byte(base.x),art.byte(base.y),art.byte(base.z),pull)
+}
+/// The size of the pixels `render` gives for a frame: `(w * zoom, h * zoom)`.
+pub fn size(fr:sprite.Frame,sc:light.Scene)->(Int,Int){
+(fr.w*sc.zoom,fr.h*sc.zoom)
+}
+/// The pixels as a plane of 4 channels (red, green, blue, alpha), for `art.contact_planes` and the like.
+pub fn to_plane(pixels:Buf[U32],w:Int,h:Int)->plane.Plane[U8]{
+var p:plane.Plane[U8]=plane.Plane.new(w,h,4)
+for i in 0..w*h{
+let c=pixels[i].to[Int]()
+p.px[i*4]=(c&255).to[U8]()
+p.px[i*4+1]=((c>>8)&255).to[U8]()
+p.px[i*4+2]=((c>>16)&255).to[U8]()
+p.px[i*4+3]=255.to[U8]()
+}
+p
+}
+/// The pixels as a picture (for `png.encode`): `pixels` as bytes red, green, blue, alpha.
+pub fn to_image(pixels:Buf[U32],w:Int,h:Int)->png.Image{
+var img=png.Image.new(w,h)
+for i in 0..w*h{
+let c=pixels[i].to[Int]()
+img.rgba[i*4]=(c&255).to[U8]()
+img.rgba[i*4+1]=((c>>8)&255).to[U8]()
+img.rgba[i*4+2]=((c>>16)&255).to[U8]()
+img.rgba[i*4+3]=255.to[U8]()
+}
+img
+}

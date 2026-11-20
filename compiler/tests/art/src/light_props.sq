@@ -1,0 +1,264 @@
+// Properties of `std.light` (5.11h): the shadow falls away from the sun, a point light fades with distance and ends at its radius, an occluder
+// blocks a light and never brightens a pixel, snow settles only on what faces up, a frame is the same in bands on all cores and on one, the
+// pixel look gives only palette colours, the hours of the day are continuous, flicker is a function of the time, and the vote from tables is the
+// vote of `art.pick`. `siq test src/light_props.sq` in this directory; they run on the interpreter.
+use std.math
+use std.vec
+use std.art
+use std.plane
+use std.sprite
+use std.noise
+use pkg.light_frames as lf
+
+fn raw() -> light.Scene {
+    light.Scene.new(12.0).with_look(art.flat()).with_ground([9])
+}
+
+fn scene_frame() -> (art.Camera, sprite.Frame) {
+    let c = lf.cam(96, 64, 8.0)
+    var f = lf.ground(c)
+    lf.wall(mut f, c, -2.0, 2.0, 3.0, 0.0)
+    (c, f)
+}
+
+test "the shadow of a wall falls away from the sun" {
+    let s = scene_frame()
+    let c = s.0
+    let f = s.1
+    let morning = light.render_serial(f, c, raw().at_hour(8.0))
+    let evening = light.render_serial(f, c, raw().at_hour(16.0))
+    let left = lf.at(c, -2.6, 0.0, -0.6)
+    let right = lf.at(c, 2.6, 0.0, -0.6)
+    // in the morning the sun is in the east (+x, the right): the wall's shadow lies to the left
+    assert lf.lum(morning, 96, left.0, left.1) + 30 < lf.lum(morning, 96, right.0, right.1)
+    assert lf.lum(evening, 96, right.0, right.1) + 30 < lf.lum(evening, 96, left.0, left.1)
+}
+
+test "an occluder never brightens a pixel, and darkens some" {
+    let c = lf.cam(96, 64, 8.0)
+    let open = lf.ground(c)
+    var walled = lf.ground(c)
+    lf.wall(mut walled, c, -2.0, 2.0, 3.0, 0.0)
+    let fire = light.Point.new(0.0, 1.2, -1.5, vec.Vec3.new(1.0, 0.6, 0.3), 6.0)
+    let day = raw().at_hour(9.0)
+    let night = raw().with_sun(light.Sun.none()).add(fire)
+    for sc in [day, night] {
+        let a = light.render_serial(open, c, sc)
+        let b = light.render_serial(walled, c, sc)
+        var darker = 0
+        for y in 0..64 {
+            for x in 0..96 {
+                if walled.id.at(x, y, 0) == 9 {
+                    let la = lf.lum(a, 96, x, y)
+                    let lb = lf.lum(b, 96, x, y)
+                    assert lb <= la + 2
+                    if lb + 10 < la {
+                        darker += 1
+                    }
+                }
+            }
+        }
+        assert darker > 40
+    }
+}
+
+test "a point light fades with distance and ends at its radius" {
+    let c = lf.cam(96, 64, 8.0)
+    let f = lf.ground(c)
+    let lamp = light.Point.new(0.0, 1.5, 0.0, vec.Vec3.new(1.0, 0.6, 0.3), 5.0).with_radius(5.0, 0.3)
+    let sc = raw().with_sun(light.Sun.none()).add(lamp)
+    let a = light.render_serial(f, c, sc)
+    var last = 100000
+    for k in 0..13 {
+        let x = 0.4 * k.to[Float]()
+        let p = lf.at(c, x, 0.0, 0.0)
+        let l = lf.lum(a, 96, p.0, p.1)
+        assert l <= last + 1
+        last = l
+    }
+    // beyond the radius only the sky lights it: a plain even floor, and the same without the lamp
+    let dark = light.render_serial(f, c, raw().with_sun(light.Sun.none()))
+    let far = lf.at(c, 5.6, 0.0, 0.0)
+    assert lf.lum(a, 96, far.0, far.1) == lf.lum(dark, 96, far.0, far.1)
+    let near = lf.at(c, 0.3, 0.0, 0.0)
+    assert lf.lum(a, 96, near.0, near.1) > lf.lum(dark, 96, near.0, near.1) + 60
+    // an orange lamp: more red than blue where it shines
+    let rgb = lf.rgb(a, 96, near.0, near.1)
+    assert rgb.0 > rgb.2
+}
+
+test "lamps out of the frame and out of reach change nothing" {
+    let s = scene_frame()
+    let c = s.0
+    let f = s.1
+    let sc = raw().at_hour(11.0)
+    let base = light.render_serial(f, c, sc)
+    let away = sc.add(light.Point.fire(60.0, 1.0, 0.0)).add(light.Point.new(0.0, 1.0, -40.0, vec.Vec3.new(1.0, 1.0, 1.0), 3.0))
+    assert lf.same(base, light.render_serial(f, c, away))
+    let near = sc.add(light.Point.new(-4.0, 1.0, 3.0, vec.Vec3.new(1.0, 0.5, 0.2), 1.5))
+    let b = light.render_serial(f, c, near)
+    let farp = lf.at(c, 4.0, 0.0, 3.0)
+    assert lf.rgb(b, 96, farp.0, farp.1) == lf.rgb(base, 96, farp.0, farp.1)
+    let nearp = lf.at(c, -4.0, 0.0, 3.0)
+    assert lf.lum(b, 96, nearp.0, nearp.1) > lf.lum(base, 96, nearp.0, nearp.1)
+}
+
+test "snow settles only on what faces up" {
+    let s = scene_frame()
+    let c = s.0
+    let f = s.1
+    var bare = light.Weather.snowing(1.0)
+    bare.snow = 0.0
+    let clear = light.render_serial(f, c, raw().at_hour(12.0).with_weather(bare))
+    let snowy = light.render_serial(f, c, raw().at_hour(12.0).with_weather(light.Weather.snowing(1.0)))
+    var wall_same = 0
+    var wall_n = 0
+    var ground_brighter = 0
+    var ground_n = 0
+    for y in 0..64 {
+        for x in 0..96 {
+            let id = f.id.at(x, y, 0)
+            if id == 3 {
+                wall_n += 1
+                if lf.rgb(clear, 96, x, y) == lf.rgb(snowy, 96, x, y) {
+                    wall_same += 1
+                }
+            } else {
+                ground_n += 1
+                if lf.lum(snowy, 96, x, y) > lf.lum(clear, 96, x, y) {
+                    ground_brighter += 1
+                }
+            }
+        }
+    }
+    assert wall_n > 100
+    // the wall (it faces the camera) takes no snow at all; the ground, mostly
+    assert wall_same == wall_n
+    assert ground_brighter * 10 > ground_n * 6
+}
+
+test "the same frame in bands on all cores, on one, and at any zoom" {
+    let s = scene_frame()
+    let c = s.0
+    let f = s.1
+    let sc = light.Scene.new(17.0).with_ground([9]).add(light.Point.fire(1.0, 1.0, 1.0)).with_weather(light.Weather.raining(0.6)).at_time(1.7)
+    let a = light.render_serial(f, c, sc)
+    let b = light.render(f, c, sc)
+    assert lf.same(a, b)
+    let z = light.render_serial(f, c, sc.with_zoom(3))
+    for y in 0..64 {
+        for x in 0..96 {
+            let want = a[y * 96 + x]
+            assert z[(y * 3 + 1) * 288 + x * 3 + 2] == want
+            assert z[(y * 3) * 288 + x * 3] == want
+        }
+    }
+    let g = sc.with_look(art.gouache())
+    assert lf.same(light.render_serial(f, c, g), light.render(f, c, g))
+}
+
+test "the pixel look gives only colours of its palette" {
+    let s = scene_frame()
+    let c = s.0
+    let f = s.1
+    let pal = art.palette_default()
+    var ok: Set[Int] = Set.new()
+    for col in pal.rgb {
+        ok.insert(art.byte(col.x) | (art.byte(col.y) << 8) | (art.byte(col.z) << 16) | 4278190080)
+    }
+    for h in [7.0, 12.0, 18.0, 23.0] {
+        let sc = light.Scene.new(h).with_ground([9]).add(light.Point.fire(0.0, 1.0, 1.5)).with_weather(light.Weather.raining(0.7)).at_time(0.4)
+        let a = light.render_serial(f, c, sc)
+        for i in 0..a.len() {
+            assert ok.contains(a[i].to[Int]())
+        }
+    }
+}
+
+test "the hours of the day: the sun is highest at noon, the day is continuous, the night is the moon's" {
+    let noon = light.sun(12.0)
+    let dawn = light.sun(6.0)
+    let dusk = light.sun(18.0)
+    let night = light.sun(0.0)
+    assert noon.elevation > dawn.elevation and noon.elevation > dusk.elevation
+    assert noon.dir.y > dawn.dir.y and noon.dir.y > dusk.dir.y
+    assert dawn.dir.x > 0.5 and dusk.dir.x < -0.5
+    assert noon.color.x > 0.6 and noon.color.z > 0.5
+    // dusk is warm: red above blue; the moon is cool: blue above red, and dim
+    assert dusk.color.x > dusk.color.z * 1.3
+    assert night.moon and not noon.moon
+    assert night.color.z > night.color.x and night.color.z < 0.5
+    assert light.sun(36.0).dir == light.sun(12.0).dir
+    // continuous: a short step changes the colours little (the moon takes over from the sun where both are dark)
+    var h = 0.0
+    while h < 24.0 {
+        let a = light.sun(h)
+        let b = light.sun(h + 0.05)
+        assert math.abs_float(a.sky.x - b.sky.x) < 0.04
+        assert math.abs_float(a.color.x - b.color.x) < 0.12
+        assert math.abs_float(a.color.z - b.color.z) < 0.12
+        h += 0.05
+    }
+}
+
+test "flicker is a function of the time, a steady lamp does not move" {
+    let fire = light.Point.fire(0.0, 1.0, 0.0)
+    let steady = light.Point.new(0.0, 1.0, 0.0, vec.Vec3.new(1.0, 1.0, 1.0), 3.0)
+    var lo = 10.0
+    var hi = 0.0
+    for k in 0..200 {
+        let t = k.to[Float]() * 0.043
+        let a = fire.level(t)
+        assert a == fire.level(t)
+        assert a >= 0.0 and a < 2.0
+        if a < lo {
+            lo = a
+        }
+        if a > hi {
+            hi = a
+        }
+        assert steady.level(t) == 1.0
+    }
+    assert hi - lo > 0.2
+    assert fire.with_flicker(0.3, 7.0, 99).level(0.5) != fire.with_flicker(0.3, 7.0, 3).level(0.5)
+}
+
+test "rain falls over the picture and moves with the time; the time moves nothing else" {
+    let s = scene_frame()
+    let c = s.0
+    let f = s.1
+    let dry = raw().at_hour(12.0)
+    assert lf.same(light.render_serial(f, c, dry.at_time(0.0)), light.render_serial(f, c, dry.at_time(9.5)))
+    let wet = dry.with_weather(light.Weather.raining(0.9))
+    let a = light.render_serial(f, c, wet.at_time(0.0))
+    let b = light.render_serial(f, c, wet.at_time(0.5))
+    assert not lf.same(a, b)
+    assert not lf.same(a, light.render_serial(f, c, dry))
+    assert lf.same(a, light.render_serial(f, c, wet.at_time(0.0)))
+}
+
+test "the vote from tables is the vote of art.pick" {
+    let sc = light.Scene.new(12.0)
+    let pal = art.palette_default()
+    var rng = noise.Mulberry32.new(5)
+    var same = 0
+    let n = 400
+    for i in 0..n {
+        let dim = if i % 2 == 0 { 1.0 } else { 0.25 }
+        let t = vec.Vec3.new(rng.next_float() * dim, rng.next_float() * dim, rng.next_float() * dim)
+        let b = vec.Vec3.new(rng.next_float(), rng.next_float(), rng.next_float())
+        let pull = rng.next_float() * 0.6
+        if art.pick(pal, t, b, pull) == light.pick(sc, t, b, pull) {
+            same += 1
+        }
+    }
+    assert same * 100 >= n * 97
+}
+
+test "an empty pixel shows the sky's horizon, not black, and a frame of nothing renders" {
+    let c = lf.cam(16, 8, 8.0)
+    let f = sprite.Frame.new(16, 8)
+    let a = light.render_serial(f, c, raw().at_hour(12.0))
+    assert a.len() == 128
+    assert lf.lum(a, 16, 3, 3) > 150
+}

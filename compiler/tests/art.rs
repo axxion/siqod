@@ -680,6 +680,98 @@ fn the_village_frames_are_the_golden_pngs() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// ---- `std.light` (5.11h): deferred lighting and the look pass. `src/light_main.sq` prints the lines of `src/light_lines.sq`: hashes of the pixels lit
+// from hand-made frames (`expected_light.txt`), from the coarse flat village in six variants and both looks (`tiny`: `expected_light_tiny.txt`) and with
+// `full` from the flat village of 320 by 180 (`expected_light_full.txt`); recorded from the native run and held equal on the interpreter (the hand-made
+// frames and the coarse village), on `wasm` and for every number of threads (the lighting is cut in bands on all cores). The properties are in
+// `src/light_props.sq`.
+
+fn assert_light(out: &str, level: u8, what: &str) {
+    let mut want = lines_of("expected_light.txt");
+    if level >= 1 {
+        want.extend(lines_of("expected_light_tiny.txt"));
+    }
+    if level >= 2 {
+        want.extend(lines_of("expected_light_full.txt"));
+    }
+    assert_eq!(out.lines().collect::<Vec<_>>(), want.iter().map(String::as_str).collect::<Vec<_>>(), "{what}: the lit frames differ from the reference");
+}
+
+#[test]
+fn the_light_properties_hold() {
+    let dir = package("art-light-props");
+    let o = common::siq_in(&dir, &["test", "src/light_props.sq"]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
+    assert!(o.stdout.contains(" passed, 0 failed"), "{}", o.stdout);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_lit_frames_are_the_same_on_the_interpreter() {
+    let dir = package("art-light-interp");
+    let o = common::siq_in(&dir, &["run", "src/light_main.sq", "--", "tiny"]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""));
+    assert_light(&o.stdout, 1, "interpreter");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn the_lit_frames_are_the_same_natively_for_every_number_of_threads() {
+    let dir = package("art-light-native");
+    let exe = dir.join(if cfg!(windows) { "lightm.exe" } else { "lightm" });
+    let o = common::siq_in(&dir, &["build", "src/light_main.sq", "-o", &exe.to_string_lossy(), "--check-leaks"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    for threads in ["1", "2", "8"] {
+        let ran = common::output_within(Command::new(&exe).arg("full").env("SIQ_THREADS", threads)).unwrap();
+        assert_eq!((ran.status.code(), String::from_utf8_lossy(&ran.stderr).into_owned()), (Some(0), String::new()), "{threads} threads");
+        assert_light(&common::text(&ran.stdout), 2, &format!("native, {threads} threads"));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_lit_frames_are_the_same_on_wasm() {
+    let dir = package("art-light-wasm");
+    let module = dir.join("lightm.wasm");
+    let o = common::siq_in(&dir, &["build", "src/light_main.sq", "--target", "wasm", "-o", &module.to_string_lossy(), "--check-leaks"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    match runtime() {
+        None => eprintln!("skipped: no WASI runtime (wasmtime or node)"),
+        Some(cmd) => {
+            let ran = Command::new(&cmd[0]).args(&cmd[1..]).arg(&module).arg("full").output().unwrap();
+            assert_eq!((ran.status.code(), common::text(&ran.stderr)), (Some(0), String::new()));
+            assert_light(&common::text(&ran.stdout), 2, "wasm");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The demo `examples/art/village_frame` lights the flat village (`light`): the six variants, noon, dusk and night with the forge, rain, snow and a snowy
+/// night, as contact sheets in the pixel look and in gouache, which are the golden PNGs `tests/art/golden/light_*.png`, byte for byte, whatever the number
+/// of threads. `siq run src/village_frame.sq light DIR` in the demo's directory writes `village_light_pixel.png` and `village_light_gouache.png`; an
+/// update is a decision, reviewed as an image.
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn the_lit_village_sheets_are_the_golden_pngs() {
+    let dir = common::scratch("art-village-light");
+    copy(&common::root().join("examples/art/village_frame"), &dir);
+    let exe = dir.join(if cfg!(windows) { "villagel.exe" } else { "villagel" });
+    let o = common::siq_in(&dir, &["build", "src/village_frame.sq", "-o", &exe.to_string_lossy(), "--check-leaks"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    for threads in ["1", "8"] {
+        let out = dir.join(format!("out-{threads}"));
+        std::fs::create_dir_all(&out).unwrap();
+        let ran = common::output_within(Command::new(&exe).arg("light").arg(format!("{}/", out.to_string_lossy())).env("SIQ_THREADS", threads)).unwrap();
+        assert_eq!((ran.status.code(), String::from_utf8_lossy(&ran.stderr).into_owned()), (Some(0), String::new()), "{threads} threads");
+        for name in ["pixel", "gouache"] {
+            let want = std::fs::read(common::root().join(format!("compiler/tests/art/golden/light_{name}.png"))).unwrap();
+            assert!(std::fs::read(out.join(format!("village_light_{name}.png"))).unwrap() == want, "village_light_{name}.png of {threads} threads is not the golden PNG");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The window demo `examples/art/village_win` checks everywhere and, on Windows, builds and runs in a hidden window for 40 frames on a scripted walk:
 /// it prints the frame times, or says that no desktop is there.
 #[test]
