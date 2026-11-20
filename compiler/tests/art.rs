@@ -1,8 +1,9 @@
-//! `std.math`, `std.vec` and `std.noise` (5.11a, 5.11b), the deterministic numbers of code-made art: the same bits on the
+//! `std.math`, `std.vec`, `std.noise` and `std.sdf` (5.11a to 5.11c), the deterministic numbers of code-made art: the same bits on the
 //! interpreter, native code on this host, `wasm` (where a WASI runtime is installed) and AArch64 Linux (under qemu, on a
 //! Linux host). The package `tests/art` prints one line for each function of `std.math` (the hash of its results over
 //! edge cases and generated inputs, bit for bit), one for each noise function and stream and a "world fingerprint" of
-//! generated terrain and rock. `expected_math.txt`, `expected_noise.txt` and `expected_noise_small.txt` are computed by
+//! generated terrain and rock, and for `std.sdf` the distances of every primitive and operation and four objects of its own (a
+//! yurt, an anvil, a bellows, a head) with their grids and silhouettes. `expected_math.txt`, `expected_noise.txt` and `expected_noise_small.txt` are computed by
 //! the Python mirrors in `tests/art/tools` (`golden.py`, `golden_noise.py`), not by the library: two implementations of
 //! the same algorithms agree to the bit. The check against correctly rounded values (`ref/math.bin`, from mpmath) is
 //! in the program too (`NAME ref COUNT MAXULP`). The properties (`src/props.sq`) run on the interpreter.
@@ -44,6 +45,7 @@ fn lines_of(name: &str) -> Vec<String> {
 fn assert_lines(out: &str, full: bool, what: &str) {
     let mut want: Vec<String> = lines_of("expected_math.txt");
     want.extend(lines_of(if full { "expected_noise.txt" } else { "expected_noise_small.txt" }));
+    want.extend(lines_of(if full { "expected_sdf.txt" } else { "expected_sdf_small.txt" }));
     let (refs, lines): (Vec<&str>, Vec<&str>) = out.lines().partition(|l| l.contains(" ref "));
     assert_eq!(lines, want.iter().map(String::as_str).collect::<Vec<_>>(), "{what}: the numbers differ from the reference");
     assert_eq!(refs.len(), 11, "{what}: {refs:?}");
@@ -68,6 +70,15 @@ fn the_numbers_are_the_same_on_the_interpreter() {
 fn the_properties_hold() {
     let dir = package("art-props");
     let o = common::siq_in(&dir, &["test", "src/props.sq"]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
+    assert!(o.stdout.contains(" passed, 0 failed"), "{}", o.stdout);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_sdf_properties_hold() {
+    let dir = package("art-sdf-props");
+    let o = common::siq_in(&dir, &["test", "src/sdf_props.sq"]);
     assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
     assert!(o.stdout.contains(" passed, 0 failed"), "{}", o.stdout);
     let _ = std::fs::remove_dir_all(&dir);
@@ -176,4 +187,33 @@ fn the_goldens_are_what_the_python_mirrors_write() {
     };
     assert_eq!(run("golden.py", Some("lines")).lines().map(String::from).collect::<Vec<_>>(), lines_of("expected_math.txt"));
     assert_eq!(run("golden_noise.py", Some("small")).lines().map(String::from).collect::<Vec<_>>(), lines_of("expected_noise_small.txt"));
+    assert_eq!(run("golden_sdf.py", Some("small")).lines().map(String::from).collect::<Vec<_>>(), lines_of("expected_sdf_small.txt"));
+    assert_eq!(run("golden_sdf.py", None).lines().map(String::from).collect::<Vec<_>>(), lines_of("expected_sdf.txt"));
+}
+
+/// The object tasks of the first-try measurement of `std.sdf` (`bench/art/sdf_tasks`): `tasks.json` is what `make_tasks.py`
+/// writes from the Python mirror (so nobody edits a probe by hand), and the answer key of two tasks passes the checker
+/// built around this compiler while a wrong answer fails it (the self-test of all twelve takes half a minute: run
+/// `python bench/art/sdf_tasks/check.py --self-test`).
+#[test]
+fn the_sdf_object_tasks_are_current_and_gradable() {
+    let python = ["python", "python3"].iter().find(|p| Command::new(p).arg("-c").arg("pass").output().is_ok_and(|o| o.status.success()));
+    let Some(python) = python else {
+        eprintln!("skipped: no Python");
+        return;
+    };
+    let dir = common::root().join("bench/art/sdf_tasks");
+    let make = Command::new(python).arg("-I").arg(dir.join("make_tasks.py")).arg("--print").output().unwrap();
+    assert!(make.status.success(), "{}", String::from_utf8_lossy(&make.stderr));
+    let want = std::fs::read_to_string(dir.join("tasks.json")).unwrap().replace("\r\n", "\n");
+    assert_eq!(common::text(&make.stdout), want, "bench/art/sdf_tasks/tasks.json is not what make_tasks.py writes: run it");
+    let o = Command::new(python)
+        .arg("-I")
+        .arg(dir.join("check.py"))
+        .args(["--self-test", "--only", "02,09", "--siq"])
+        .arg(common::siq())
+        .output()
+        .unwrap();
+    let out = common::text(&o.stdout);
+    assert!(o.status.success() && out.contains("self-test: ok"), "{out}\n{}", String::from_utf8_lossy(&o.stderr));
 }

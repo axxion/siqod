@@ -616,3 +616,30 @@ No difference beyond the scatter. Programs that start no task have no scheduler 
 | `mat4 inverse` | 191 | 178 |
 
 A product allocates one object (its result) where the list version grew a list by `push` per entry; the 430 ns of the first measurement was not reproduced on this machine (the same line measured 333 ns here). A constant index is a field read, so the 32 locals cost nothing; with the indexes written inside the sums (`a[r] * b[c*4] + ...`) the product was about 82 ns, loads from the object being the difference. A variable index (`m.at(c, r)`, a loop over the elements) calls a small function of the array type that switches on the index.
+
+### 5.11c: `std.sdf`
+
+`bench/perf/sdf.sq` (`siq build bench/perf/sdf.sq -o sdf`): evaluations of the distance per microsecond at 200,000 varying points, best of 5 rounds, native Windows, one thread, the loop that makes the point (about 11 to 22 ns of every figure) included. The machine was busy with other builds, so the two runs below differ by up to 40%: the second run is the quieter.
+
+| object | evaluations per us (run 1 / run 2) | ns |
+|---|---|---|
+| point only (the loop) | 44 / 93 | 22 / 11 |
+| sphere | 34 / 57 | 30 / 18 |
+| ellipsoid | 22 / 32 | 45 / 31 |
+| box | 21 / 40 | 48 / 25 |
+| rounded box | 25 / 40 | 40 / 25 |
+| capsule with two radii | 21 / 28 | 48 / 35 |
+| cylinder | 26 / 40 | 38 / 25 |
+| cone | 19 / 27 | 52 / 37 |
+| torus | 28 / 40 | 35 / 25 |
+| hexagonal prism | 18 / 24 | 54 / 42 |
+| plane | 41 / 68 | 25 / 15 |
+| sphere, translated and rotated | 19 / 29 | 54 / 34 |
+| smooth union of a sphere and a box | 12 / 18 | 83 / 55 |
+| 20 primitives, a smooth-union chain (spheres, rounded boxes, capsules, ellipsoids, each moved) | 0.88 / 1.24 | 1136 / 807 |
+| the same, `hit` (distance and material) | 0.58 / 0.73 | 1730 / 1362 |
+| the same, `normal` (6 distances) | 0.17 / 0.21 | 5836 / 4777 |
+| the same, `grad` (analytic) | 0.28 / 0.28 | 3622 / 3620 |
+| sphere with noise displacement (`perlin3`) | 5.2 / 6.1 | 191 / 163 |
+
+A node of the tree costs about 20 ns (the recursion, the field reads and the call). The first version passed a `Vec3` down the recursion and took 1282 ns for the 20 primitives; the same recursion on three floats (no point built on the way down) took 1045 and 952 ns in two runs, the translate-and-rotate case went from 82 to 44 ns. A 96 by 96 by 96 grid of the 20-primitive object (cell 0.05, blocks of 4x4x4 with one sample deciding) takes 85 to 150 ms on one thread and 23 to 43 ms on all cores of this machine (`task.par_map` over the layers of blocks; the same bytes). A flat compiled program, with no pointer to chase per node, would be faster still; it is not written because the tree is also what bounds, gradients and materials walk.
