@@ -293,7 +293,7 @@ fn the_forge_demo_has_the_scene_of_the_tests() {
 
 /// The demo `examples/art/forge_surfels` draws the baked forge scene (surfels, orthographic splat into a `gfx.Canvas`, a PNG by
 /// `std.png`): its small picture is the golden `tests/art/golden/forge_surfels_small.png`, byte for byte, whatever the number
-/// of threads. `siq run src/main.sq small ../../../compiler/tests/art/golden/forge_surfels_small.png` in the demo's directory
+/// of threads. `siq run src/forge_surfels.sq small ../../../compiler/tests/art/golden/forge_surfels_small.png` in the demo's directory
 /// rewrites the golden: an update is a decision, reviewed as an image.
 #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
 #[test]
@@ -301,7 +301,7 @@ fn the_forge_picture_is_the_golden_png() {
     let dir = common::scratch("art-forge-demo");
     copy(&common::root().join("examples/art/forge_surfels"), &dir);
     let exe = dir.join(if cfg!(windows) { "forge.exe" } else { "forge" });
-    let o = common::siq_in(&dir, &["build", "src/main.sq", "-o", &exe.to_string_lossy(), "--check-leaks"]);
+    let o = common::siq_in(&dir, &["build", "src/forge_surfels.sq", "-o", &exe.to_string_lossy(), "--check-leaks"]);
     assert_eq!(o.status, 0, "{}", o.stderr);
     let want = std::fs::read(common::root().join("compiler/tests/art/golden/forge_surfels_small.png")).unwrap();
     for threads in ["1", "8"] {

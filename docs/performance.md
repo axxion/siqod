@@ -647,7 +647,7 @@ A node of the tree costs about 20 ns (the recursion, the field reads and the cal
 
 ### 5.11d: `std.surf`
 
-The budget of `docs/art-design.md` A4: the forge-like scene (twelve objects of `compiler/tests/art/src/forge.sq`, two lights) at about 240,000 elements bakes in under 5 s on 8 cores `[measure]`. `examples/art/forge_surfels` has the measurement (`siq build src/main.sq -o forge`, then `SIQ_THREADS=n forge bench [CELL]`); native Windows, a 12-core 24-thread Ryzen 9 5900X that other builds shared, cell 0.05, medians of the runs made:
+The budget of `docs/art-design.md` A4: the forge-like scene (twelve objects of `compiler/tests/art/src/forge.sq`, two lights) at about 240,000 elements bakes in under 5 s on 8 cores `[measure]`. `examples/art/forge_surfels` has the measurement (`siq build src/forge_surfels.sq -o forge`, then `SIQ_THREADS=n forge bench [CELL]`); native Windows, a 12-core 24-thread Ryzen 9 5900X that other builds shared, cell 0.05, medians of the runs made:
 
 | work | elements | 1 thread | 8 threads | all (24) |
 |---|---|---|---|---|
