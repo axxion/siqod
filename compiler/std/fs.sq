@@ -116,6 +116,123 @@ return ok(())
 }
 fs.done(fs.sys_create_dir(path),path)
 }
+/// Moves a file or directory to `to`, replacing a file that is there. On one volume it is a single step of the
+/// system (`rename(2)`, `MoveFileExW` with write-through): a reader sees the old file or the new one, never half of one.
+pub fn rename(from:Str,to:Str)->Res[(),fs.Err]!fs{
+if fs.sys_fake()!=0{
+var m=fs.taken()
+let a=fs.plain(from)
+let b=fs.plain(to)
+var status=1
+if m.files.contains(a){
+let data=m.files.get_or(a,Bytes.of([]))
+let _old=m.files.remove(a)
+m.files[b]=data
+status=0
+}else if m.has_dir(a){
+let under="{a}/"
+for k in m.files.keys(){
+if k.starts_with(under){
+let data=m.files.get_or(k,Bytes.of([]))
+let _old=m.files.remove(k)
+m.files["{b}/{k.byte_slice(under.byte_len(),k.byte_len())}"]=data
+}
+}
+m.dirs=m.dirs.map(|d|if d==a{b}else if d.starts_with(under){"{b}/{d.byte_slice(under.byte_len(),d.byte_len())}"}else{d})
+status=0
+}
+fs.put(m)
+return fs.done(status,from)
+}
+fs.done(fs.sys_rename(from,to),from)
+}
+/// Writes the file so that it is never seen half written: the bytes go to a temporary file beside `path` (`path.tmp`),
+/// which is flushed to the disk (`fsync`) and then renamed over `path`. A program that stops before the rename leaves the old file whole (and a stray
+/// `path.tmp`, which the next call overwrites). Where the target has no rename (a few embedded systems) the bytes are
+/// written to `path` directly.
+pub fn write_atomic(path:Str,data:Bytes)->Res[(),fs.Err]!fs{
+let tmp="{path}.tmp"
+fs.write_bytes(tmp,data)?
+if fs.sys_fake()==0{
+let st=fs.sys_sync(tmp)
+if st!=0{
+let _gone=fs.remove(tmp)
+return err(fs.failure(st,tmp))
+}
+}
+match fs.rename(tmp,path){
+ok(_)=>ok(())
+err(e)=>{
+let unsupported=match e{
+Other(_,why)=>why=="system error 38"
+_=>false
+}
+if unsupported{
+let _h=fs.remove(tmp)
+return fs.write_bytes(path,data)
+}
+let _gone=fs.remove(tmp)
+err(e)
+}
+}
+}
+/// `write_atomic` of a text.
+pub fn write_text_atomic(path:Str,text:Str)->Res[(),fs.Err]!fs{
+fs.write_atomic(path,text.to_bytes())
+}
+/// Copies a file (a directory is not copied); `to` is replaced.
+pub fn copy(from:Str,to:Str)->Res[(),fs.Err]!fs{
+let data=fs.read_bytes(from)?
+fs.write_bytes(to,data)
+}
+/// What `metadata` says about a file or directory.
+@derive(Eq,Show)
+pub struct Meta{
+/// Bytes (0 for a directory).
+pub size:Int
+pub is_dir:Bool
+/// The last write, in milliseconds since 1970-01-01 UTC; `none` where the system call is missing (the interpreter,
+/// some embedded targets). In a memory file system (`fs.memory()`) it is `some(0)`.
+pub modified:Opt[Int]
+}
+/// The size, kind and modification time of `path`.
+pub fn metadata(path:Str)->Res[fs.Meta,fs.Err]!fs{
+if fs.sys_fake()!=0{
+let m=fs.taken()
+let name=fs.plain(path)
+let found=m.files.get(name)
+let dir=m.has_dir(name)
+fs.put(m)
+return match found{
+some(data)=>ok(fs.Meta{size:data.len(),is_dir:false,modified:some(0)})
+none=>if dir{ok(fs.Meta{size:0,is_dir:true,modified:some(0)})}else{err(fs.Err.NotFound(path))}
+}
+}
+let size=fs.sys_stat(path,0)
+if size<0{
+return err(fs.failure(-size,path))
+}
+let(listed,_names)=fs.sys_list_dir(path)
+let when=fs.sys_stat(path,1)
+ok(fs.Meta{size:if listed==0{0}else{size},is_dir:listed==0,modified:if when>=0{some(when)}else{none}})
+}
+/// Removes a directory and everything in it. A link to a directory is followed, so its target's files go too: do not
+/// call it on a tree you did not make.
+pub fn remove_dir(path:Str)->Res[(),fs.Err]!fs{
+let base=if path.ends_with("/"){path.byte_slice(0,path.byte_len()-1)}else{path}
+for name in fs.list_dir(path)?{
+let child="{base}/{name}"
+match fs.list_dir(child){
+ok(_)=>fs.remove_dir(child)?
+err(_)=>fs.remove(child)?
+}
+}
+match fs.remove(path){
+ok(_)=>ok(())
+err(fs.Err.NotFound(_))=>ok(())
+err(e)=>err(e)
+}
+}
 /// Names of the entries of a directory, sorted.
 pub fn list_dir(path:Str)->Res[List[Str],fs.Err]!fs{
 if fs.sys_fake()!=0{
@@ -250,6 +367,14 @@ fn sys_write(path:Str,text:Str,append:Bool)->Int!fs
 fn sys_write_bytes(path:Str,data:Bytes,append:Bool)->Int!fs
 @intrinsic
 fn sys_remove(path:Str)->Int!fs
+@intrinsic
+fn sys_rename(from:Str,to:Str)->Int!fs
+// Puts the data of the file on the disk (`fsync`, `FlushFileBuffers`); 0 in the interpreter.
+@intrinsic
+fn sys_sync(path:Str)->Int!fs
+// The size (`what` 0) or the modification time in milliseconds (`what` 1) of a file, or the negated status.
+@intrinsic
+fn sys_stat(path:Str,what:Int)->Int!fs
 @intrinsic
 fn sys_create_dir(path:Str)->Int!fs
 @intrinsic
