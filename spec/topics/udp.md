@@ -1,0 +1,27 @@
+# Topic: udp (public UDP in std.net)
+
+Datagrams to and from any address: unreliable (lost, duplicated, reordered), unconnected, `!net`. For games over them, with channels, acknowledgements and encryption, see `siq topic netplay`.
+
+```siqod
+fn ping(to:Str)->Res[Str,net.Err]!net{
+let sock=net.udp_bind("0.0.0.0:0")?
+let peer=net.addr(to).ok_or(net.Err.BadAddr(to))?
+sock.send_to(peer,"ping".to_bytes())?
+let(data,from)=sock.recv_from_within(500)?
+sock.close()
+ok("{data.text().unwrap_or("?")} from {from.text()}")
+}
+fn serve_once(port:Int)->Res[(),net.Err]!net{
+let sock=net.udp_bind(":{port}")?
+let(data,from)=sock.recv_from()?
+sock.send_to(from,data)
+}
+```
+
+- `net.udp_bind(addr)` binds `"0.0.0.0:7777"`, `":7777"` (every IPv4 interface), `"[::]:7777"` (IPv6; whether it also takes IPv4 is the system's choice, Windows: no) or port 0 for any free port; `Err(InUse)` when taken, `BadAddr(text)` when the text is not an address. The socket's family is its address's. `net.udp_bind_shared(addr)` lets other sockets bind the same port (LAN discovery: every program listens on one port).
+- `net.addr("1.2.3.4:80")` and `"[::1]:80"` give `Opt[net.Addr]` (`host`, `port`, `text()`; digits only: `net.resolve(name)` first); the host is written in its plain form, so equal addresses are `==`.
+- `sock.send_to(addr, bytes)` waits only while the system's buffer is full. `sock.recv_from() -> Res[(Bytes, net.Addr), net.Err]` waits for a datagram and lets the other tasks run; `try_recv_from() -> Res[Opt[(Bytes, Addr)], _]` never waits; `recv_from_within(ms)` and `with_timeout(ms)` fail with `Err(Timeout)`. A datagram bigger than `with_max_size(n)` (2048 at first) is dropped.
+- `sock.local_addr()` (the port chosen for port 0), `close()`.
+- LAN: `set_broadcast(true)` then send to `"255.255.255.255:port"`; `join_multicast("239.255.42.99")` (`"ff02::1234"` on an IPv6 socket), `leave_multicast`, `set_multicast_loop(on)`, `set_multicast_ttl(n)` use the default interface. What the network lets through (and whether a socket hears its own host's broadcast) depends on the system; nothing here fails the program.
+- Windows, Linux (also Android) and macOS (also iOS) natively. Not on `--target wasm` (E0218; browsers get WebRTC data channels later), and the interpreter (`siq run`) has no UDP until its next release (`Err(Unsupported)`): build with `siq build`.
+- Tests that must not touch the network use `std.netplay`'s simulator, or bind `127.0.0.1:0`.

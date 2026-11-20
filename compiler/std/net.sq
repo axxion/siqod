@@ -19,6 +19,10 @@ Unreachable
 Other(Int)
 /// Waiting took longer than the time limit (`connect_within`, `with_timeout`).
 Timeout
+/// The text is not an address (`udp_bind`, `join_multicast`).
+BadAddr(Str)
+/// This way of running the program has no such operation (UDP in the interpreter until its next release; wasm refuses it when built).
+Unsupported
 }
 /// A TCP connection.
 pub struct Conn{
@@ -430,7 +434,248 @@ match status{
 -4=>net.Err.InUse
 -5=>net.Err.NotFound(host)
 -6=>net.Err.Unreachable
+-8=>net.Err.Unsupported
 _=>net.Err.Other(-status-1000)
+}
+}
+/// An IP address as text (`"10.0.0.2"`, `"::1"`) and a port: where datagrams come from and go to.
+@derive(Eq,Show,Hash,Clone)
+pub struct Addr{
+pub host:Str
+pub port:Int
+}
+/// The address in `text`: `"1.2.3.4:80"` or `"[::1]:80"` (digits and a port: names are for `resolve`). The host is
+/// written back in its plain form (`[0:0::1]` gives `::1`), so equal addresses are `==`.
+pub fn addr(text:Str)->Opt[net.Addr]{
+if text.starts_with("["){
+let close=text.find("]")?
+let rest=text[close+1..text.len()]
+if not rest.starts_with(":"){
+return none
+}
+let port=net.port_of(rest[1..rest.len()])?
+let(b,zone)=net.ip6_bytes(text[1..close])?
+let host=net.ip6_text(b)
+return some(net.Addr{host:if zone==0{host}else{"{host}%{zone}"},port:port})
+}
+let parts=text.split(":")
+if parts.len()!=2 or not net.is_ip4(parts[0]){
+return none
+}
+let port=net.port_of(parts[1])?
+some(net.Addr{host:parts[0].split(".").ints().map(|x|"{x}").join("."),port:port})
+}
+// A port in decimal digits.
+fn port_of(s:Str)->Opt[Int]{
+if s==""or s.len()>5 or not s.chars().all(_.is_digit()){
+return none
+}
+let p=s.int()
+if p>65535{none}else{some(p)}
+}
+impl net.Addr{
+/// `"1.2.3.4:80"`, `"[::1]:80"`.
+pub fn text(self)->Str{
+if self.host.contains(":"){"[{self.host}]:{self.port}"}else{"{self.host}:{self.port}"}
+}
+/// Whether the host is an IPv6 address.
+pub fn is_ipv6(self)->Bool{
+self.host.contains(":")
+}
+}
+/// A UDP socket: datagrams to and from any address, none guaranteed to arrive, in order or once. Operations that
+/// wait let the other tasks run meanwhile, like TCP's.
+pub struct Udp{
+priv fd:Int
+/// Milliseconds a `recv_from` or `send_to` may wait (0: no limit).
+priv limit:Int
+/// The largest datagram `recv_from` hands out; bigger ones are dropped.
+priv size:Int
+priv bound:net.Addr
+}
+/// A UDP socket bound to `addr` (`"0.0.0.0:7777"`, `"[::]:7777"`, `":7777"` for every IPv4 interface; port 0: any free
+/// port). Its family is the address's: an IPv4 socket sends to IPv4 addresses. `Err(InUse)` when the port is taken.
+pub fn udp_bind(addr:Str)->Res[net.Udp,net.Err]!net{
+net.udp_open(addr,false)
+}
+/// `udp_bind` for a port other sockets may share (LAN discovery: every program on the network listens on the same
+/// port; with broadcast and multicast each gets a copy, a datagram to one address goes to one of them).
+pub fn udp_bind_shared(addr:Str)->Res[net.Udp,net.Err]!net{
+net.udp_open(addr,true)
+}
+fn udp_open(text:Str,shared:Bool)->Res[net.Udp,net.Err]!net{
+if net.sys_fake()!=0{
+return err(net.Err.Unreachable)
+}
+let a=match net.addr(if text.starts_with(":"){"0.0.0.0{text}"}else{text}){
+some(a)=>a
+none=>return err(net.Err.BadAddr(text))
+}
+let fd=net.sys_udp_open(net.sockaddr(a.host,a.port),if shared{1}else{0})
+if fd<0{
+return err(net.failure(fd,text))
+}
+let w=net.sys_port(fd)
+let port=if w<0{a.port}else{((w>>16)&255)*256+((w>>24)&255)}
+ok(net.Udp{fd:fd,limit:0,size:2048,bound:net.Addr{host:a.host,port:port}})
+}
+impl net.Udp{
+/// Where the socket is bound: the address it was given and its port (the one chosen for port 0).
+pub fn local_addr(self)->net.Addr{
+self.bound
+}
+/// The socket, its `recv_from` and `send_to` failing with `Timeout` after waiting `ms` milliseconds (0: no limit).
+pub fn with_timeout(self,ms:Int)->net.Udp{
+net.Udp{fd:self.fd,limit:ms,size:self.size,bound:self.bound}
+}
+/// The socket handing out datagrams of up to `n` bytes (2048 at first; bigger ones are dropped).
+pub fn with_max_size(self,n:Int)->net.Udp{
+net.Udp{fd:self.fd,limit:self.limit,size:n,bound:self.bound}
+}
+/// Sends one datagram to `to`, waiting while the system's buffer is full.
+pub fn send_to(self,to:net.Addr,data:Bytes)->Res[(),net.Err]!net{
+let until=net.deadline(self.limit)
+let at=net.sockaddr(to.host,to.port)
+loop{
+let n=net.sys_sendto(self.fd,at,data)
+if n>=0{
+return ok(())
+}
+if n!=-1{
+return err(net.failure(n,to.host))
+}
+net.wait(self.fd,true,until)?
+}
+}
+/// The next datagram and the address it came from, or `none` when none is waiting.
+pub fn try_recv_from(self)->Res[Opt[(Bytes,net.Addr)],net.Err]!net{
+loop{
+let(n,raw)=net.sys_recvfrom(self.fd,self.size+1)
+if n>=0{
+// A datagram that did not fit is dropped.
+if n<=self.size{
+return ok(some((raw[28..raw.len()],net.addr_of(raw))))
+}
+}else if n==-1{
+return ok(none)
+}else if n!=-3 and n!=-11040{
+// Windows reports an earlier send that was refused (-3), and a datagram larger than the buffer (-11040): neither is this one.
+return err(net.failure(n,""))
+}
+}
+}
+/// The next datagram and the address it came from, waiting for one (`Timeout` after the time of `with_timeout`).
+pub fn recv_from(self)->Res[(Bytes,net.Addr),net.Err]!net{
+let until=net.deadline(self.limit)
+loop{
+match self.try_recv_from()?{
+some(got)=>return ok(got)
+none=>{}
+}
+net.wait(self.fd,false,until)?
+}
+}
+/// `recv_from`, failing with `Timeout` after `ms` milliseconds.
+pub fn recv_from_within(self,ms:Int)->Res[(Bytes,net.Addr),net.Err]!net{
+self.with_timeout(ms).recv_from()
+}
+/// Allows (or forbids) sending to broadcast addresses (`"255.255.255.255:port"`, the network's own).
+pub fn set_broadcast(self,on:Bool)->Res[(),net.Err]!net{
+self.option(net.level_socket(),net.name_broadcast(),net.int_bytes(if on{1}else{0}))
+}
+/// Receives the datagrams sent to the multicast `group` (`"239.255.42.99"`, `"ff02::1234"`; the socket's family) on the
+/// system's default interface.
+pub fn join_multicast(self,group:Str)->Res[(),net.Err]!net{
+self.membership(group,true)
+}
+/// Stops receiving what is sent to `group`.
+pub fn leave_multicast(self,group:Str)->Res[(),net.Err]!net{
+self.membership(group,false)
+}
+/// Whether what this socket sends to a multicast group also comes back to the sockets of this host (on at first).
+pub fn set_multicast_loop(self,on:Bool)->Res[(),net.Err]!net{
+let v=if on{1}else{0}
+if self.bound.is_ipv6(){
+self.option(41,if net.bsd_numbers(){11}else{19},net.int_bytes(v))
+}else{
+self.option(0,if net.bsd_numbers(){11}else{34},net.small_bytes(v))
+}
+}
+/// How many routers a multicast datagram may cross (1 at first: the local network).
+pub fn set_multicast_ttl(self,hops:Int)->Res[(),net.Err]!net{
+if self.bound.is_ipv6(){
+self.option(41,if net.bsd_numbers(){10}else{18},net.int_bytes(hops))
+}else{
+self.option(0,if net.bsd_numbers(){10}else{33},net.small_bytes(hops))
+}
+}
+fn membership(self,group:Str,join:Bool)->Res[(),net.Err]!net{
+if self.bound.is_ipv6(){
+let(b,_zone)=match net.ip6_bytes(group){
+some(x)=>x
+none=>return err(net.Err.BadAddr(group))
+}
+let name=if net.bsd_numbers(){if join{12}else{13}}else{if join{20}else{21}}
+self.option(41,name,Bytes.of(b+[0,0,0,0]))
+}else{
+if not net.is_ip4(group){
+return err(net.Err.BadAddr(group))
+}
+let name=if net.bsd_numbers(){if join{12}else{13}}else{if join{35}else{36}}
+self.option(0,name,Bytes.of(group.split(".").ints()+[0,0,0,0]))
+}
+}
+fn option(self,level:Int,name:Int,value:Bytes)->Res[(),net.Err]!net{
+let r=net.sys_opt(self.fd,level,name,value)
+if r<0{
+err(net.failure(r,""))
+}else{
+ok(())
+}
+}
+/// Closes the socket.
+pub fn close(self)!net{
+net.sys_close(self.fd)
+}
+}
+// The socket option numbers of Windows and macOS (which agree here), or Linux's.
+fn bsd_numbers()->Bool{
+if Int.os_windows(){
+true
+}else if Int.os_macos(){
+true
+}else{
+false
+}
+}
+fn level_socket()->Int{
+if net.bsd_numbers(){65535}else{1}
+}
+fn name_broadcast()->Int{
+if net.bsd_numbers(){32}else{6}
+}
+// An `int` option value.
+fn int_bytes(v:Int)->Bytes{
+Bytes.of([v&255,(v>>8)&255,(v>>16)&255,(v>>24)&255])
+}
+// The value of the IPv4 multicast options: an `int` on Windows, a byte elsewhere (BSD systems insist on it).
+fn small_bytes(v:Int)->Bytes{
+if Int.os_windows(){
+net.int_bytes(v)
+}else{
+Bytes.of([v&255])
+}
+}
+// The sender in the 28 bytes `sys_recvfrom` puts before a datagram: the system's own `sockaddr_in` or `sockaddr_in6` (family 2 or 10 on Linux,
+// 2 or 23 on Windows, a length and 2 or 30 on macOS; the port, address and zone are in the same place in all of them).
+fn addr_of(raw:Bytes)->net.Addr{
+let port=raw[2]*256+raw[3]
+if raw[0]==10 or raw[0]==23 or raw[1]==30{
+let host=net.ip6_text(raw[8..24].to_list())
+let zone=raw[24]+raw[25]*256+raw[26]*65536+raw[27]*16777216
+net.Addr{host:if zone==0{host}else{"{host}%{zone}"},port:port}
+}else{
+net.Addr{host:"{raw[4]}.{raw[5]}.{raw[6]}.{raw[7]}",port:port}
 }
 }
 /// Whether `host` is an IPv4 address in dotted text or an IPv6 one.
@@ -577,21 +822,66 @@ servers.push(words[1])
 }
 }
 }
-// A and AAAA queries at once, each on its own socket.
+// The A and AAAA queries (the identifier of a query is 4660 plus its kind).
 let qs=[net.dns_query(host,1),net.dns_query(host,28)]
 for server in servers{
 if net.is_ip(server){
-let fds=qs.map(|q|net.sys_udp(net.sockaddr(server,53),q))
-// The first reply may take two seconds; the other, 200 ms more.
-let first=net.ask(fds[0],qs[0],net.deadline(2000))
-let second=net.ask(fds[1],qs[1],net.deadline(if first.is_empty(){2000}else{200}))
-let ips=net.dns_answers(first)+net.dns_answers(second)
+let ips=net.dns_ask(server,qs)
 if not ips.is_empty(){
 return ips
 }
 }
 }
 []
+}
+// The addresses `server` answers for the two queries, both sent from one UDP socket: the first reply may take two
+// seconds, the other 200 ms more once the A reply came.
+fn dns_ask(server:Str,qs:List[Bytes])->List[Str]!net{
+let any=if server.contains(":"){"[::]:0"}else{"0.0.0.0:0"}
+let sock=match net.udp_bind(any){
+ok(s)=>s
+err(net.Err.Unsupported)=>return net.dns_ask_legacy(server,qs)
+err(_)=>return[]
+}
+let to=net.Addr{host:server,port:53}
+for q in qs{
+let _sent=sock.send_to(to,q)
+}
+var replies=[Bytes.of([]),Bytes.of([])]
+var until=net.deadline(2000)
+loop{
+match sock.try_recv_from(){
+ok(some(got))=>{
+let r=got.0
+for k in 0..2{
+if r.len()>=12 and r[0..2]==qs[k][0..2]and replies[k].is_empty(){
+replies[k]=r
+if k==0 and replies[1].is_empty()and not net.dns_answers(r).is_empty(){
+until=net.deadline(200)
+}
+}
+}
+if not replies[0].is_empty()and not replies[1].is_empty(){
+break
+}
+}
+ok(none)=>{
+if net.wait(sock.fd,false,until).is_err(){
+break
+}
+}
+err(_)=>break
+}
+}
+sock.close()
+net.dns_answers(replies[0])+net.dns_answers(replies[1])
+}
+// The same on sockets that sent their query when they opened (`sys_udp`), for the interpreter, whose host has no UDP of its own yet.
+fn dns_ask_legacy(server:Str,qs:List[Bytes])->List[Str]!net{
+let fds=qs.map(|q|net.sys_udp(net.sockaddr(server,53),q))
+let first=net.ask(fds[0],qs[0],net.deadline(2000))
+let second=net.ask(fds[1],qs[1],net.deadline(if first.is_empty(){2000}else{200}))
+net.dns_answers(first)+net.dns_answers(second)
 }
 // The reply on the UDP socket `fd` (closed then) to the query `q`, or nothing by the time `until`.
 fn ask(fd:Int,q:Bytes,until:Int)->Bytes!net{
@@ -612,7 +902,7 @@ return Bytes.of([])
 }
 // A DNS query for the records of `host` of type `kind` (1: A, 28: AAAA), with recursion desired.
 fn dns_query(host:Str,kind:Int)->Bytes{
-var parts=[Bytes.of([18,52,1,0,0,1,0,0,0,0,0,0])]
+var parts=[Bytes.of([18,52+kind/28,1,0,0,1,0,0,0,0,0,0])]
 for label in host.split("."){
 parts.push(Bytes.of([label.byte_len()]))
 parts.push(label.to_bytes())
@@ -719,6 +1009,20 @@ pub fn sys_dns()->(Int,List[Str])!net
 /// A non-blocking UDP socket that has sent `data` to `addr`; replies are read with `sys_read_bytes`.
 @intrinsic
 pub fn sys_udp(addr:Bytes,data:Bytes)->Int!net
+/// A non-blocking UDP socket bound to `addr` (see `sockaddr`), its address shared with other sockets when `reuse` is not 0:
+/// the socket, or a status.
+@intrinsic
+pub fn sys_udp_open(addr:Bytes,reuse:Int)->Int!net
+/// `setsockopt(fd, level, name, value)` with the system's numbers: 0 or a status.
+@intrinsic
+pub fn sys_opt(fd:Int,level:Int,name:Int,value:Bytes)->Int!net
+/// One datagram from `fd` to `addr`: its size or a status.
+@intrinsic
+pub fn sys_sendto(fd:Int,addr:Bytes,data:Bytes)->Int!net
+/// The next datagram of up to `max` bytes: its size and 28 bytes of the sender's address in the system's layout before the
+/// datagram, or a status and no bytes (-1: none waiting).
+@intrinsic
+pub fn sys_recvfrom(fd:Int,max:Int)->(Int,Bytes)!net
 /// `fs.sys_read`, for the resolver's configuration files.
 @intrinsic
 pub fn sys_file(path:Str)->(Int,Str)!net
@@ -774,4 +1078,30 @@ assert net.ip6_text(b)==shown
 for bad in["1:2","1::2::3",":::","12345::","1:2:3:4:5:6:7:8:9","::g","1.2.3.4","fe80::1%x"]{
 assert net.ip6_bytes(bad).is_none()
 }
+}
+test"socket addresses in text"{
+assert net.addr("10.1.2.3:80")==some(net.Addr{host:"10.1.2.3",port:80})
+assert net.addr("010.001.2.3:0")==some(net.Addr{host:"10.1.2.3",port:0})
+assert net.addr("[::1]:65535")==some(net.Addr{host:"::1",port:65535})
+assert net.addr("[2001:DB8:0:0:0:0:0:1]:9")==some(net.Addr{host:"2001:db8::1",port:9})
+assert net.addr("[fe80::1%3]:9")==some(net.Addr{host:"fe80::1%3",port:9})
+assert net.addr("10.1.2.3:80").unwrap_or(net.Addr{host:"",port:0}).text()=="10.1.2.3:80"
+assert net.addr("[::1]:80").unwrap_or(net.Addr{host:"",port:0}).text()=="[::1]:80"
+for bad in["10.1.2.3","10.1.2.3:","10.1.2.3:65536","10.1.2.3:8a","10.1.2:80","::1:80","[::1]","[::1]80","[::1:80","example.com:80","1.2.3.4:5:6",""]{
+assert net.addr(bad).is_none()
+}
+}
+test"the sender of a datagram in each system's layout"{
+let rest=[0]*20
+let linux=Bytes.of([2,0,31,64,10,1,2,3]+rest)
+let mac=Bytes.of([16,2,31,64,10,1,2,3]+rest)
+assert net.addr_of(linux)==net.Addr{host:"10.1.2.3",port:8000}
+assert net.addr_of(mac)==net.Addr{host:"10.1.2.3",port:8000}
+let six=[1]+[0]*14+[1]
+let l6=Bytes.of([10,0,31,64,0,0,0,0]+six+[0,0,0,0])
+let w6=Bytes.of([23,0,31,64,0,0,0,0]+six+[2,0,0,0])
+let m6=Bytes.of([28,30,31,64,0,0,0,0]+six+[0,0,0,0])
+assert net.addr_of(l6)==net.Addr{host:"100::1",port:8000}
+assert net.addr_of(m6)==net.Addr{host:"100::1",port:8000}
+assert net.addr_of(w6)==net.Addr{host:"100::1%2",port:8000}
 }

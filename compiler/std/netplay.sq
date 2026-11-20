@@ -1,0 +1,1764 @@
+// Real-time networking for games over datagrams: a connection with a handshake that resists spoofing, channels
+// (reliable ordered, reliable unordered, unreliable sequenced) with acknowledgements, retransmission, fragmentation
+// and a bandwidth budget, optionally encrypted. The protocol is a value (`Link`: datagrams in, datagrams out, a clock
+// passed in), so it runs the same over a real socket (`UdpTransport`) and over the simulator (`SimTransport`).
+/// What a channel promises.
+@derive(Eq,Show,Clone)
+pub enum Kind{
+/// Every message arrives, in the order it was sent.
+Ordered
+/// Every message arrives, each as soon as it is whole.
+Unordered
+/// Messages may be lost; one older than a message already delivered is never delivered.
+Sequenced
+}
+/// The channels of the default configuration: reliable ordered, reliable unordered, unreliable sequenced.
+pub const RELIABLE=0
+pub const UNORDERED=1
+pub const SEQUENCED=2
+/// How a connection behaves. `netplay.config()` has the defaults; change the fields you need.
+@derive(Clone)
+pub struct Config{
+/// Packets of another protocol (another game, another version) are dropped: any number below 2^32.
+pub protocol:Int
+/// The kind of each channel, by number (at most 8).
+pub channels:List[netplay.Kind]
+/// The largest datagram, in bytes.
+pub mtu:Int
+/// A client asks for an encrypted connection (X25519 and ChaCha20-Poly1305). A server accepts either unless `require_encrypt`.
+pub encrypt:Bool
+/// A server refuses clients that do not ask for encryption.
+pub require_encrypt:Bool
+/// A secret both sides know, mixed into the keys: a man in the middle without it gets no key that works (empty: none).
+pub psk:Bytes
+/// Milliseconds of silence after which a connection is lost.
+pub timeout_ms:Int
+/// Milliseconds without sending after which an empty packet keeps the connection alive.
+pub keepalive_ms:Int
+/// Milliseconds a client tries to connect.
+pub connect_timeout_ms:Int
+/// Milliseconds between the packets of a handshake that gets no answer.
+pub retry_ms:Int
+/// The number of clients a server accepts.
+pub max_clients:Int
+/// The bandwidth a connection may use, in bytes a second.
+pub send_rate:Int
+/// The largest message (bigger ones are refused).
+pub max_message:Int
+/// The bytes of reliable messages that may wait to be sent and acknowledged.
+pub max_queue:Int
+/// Milliseconds a server remembers the token of a client that left, for it to come back as the same player.
+pub reconnect_ms:Int
+/// The token a client got from an earlier connection (0: none): the server gives it the same number again.
+pub token:Int
+}
+/// The defaults: three channels, 1200-byte datagrams, no encryption, 5 s timeout, 4 MB/s, 32 clients.
+pub fn config()->netplay.Config{
+netplay.Config{protocol:1397509714,channels:[netplay.Kind.Ordered,netplay.Kind.Unordered,netplay.Kind.Sequenced],mtu:1200,encrypt:false,require_encrypt:false,psk:Bytes.of([]),timeout_ms:5000,keepalive_ms:250,connect_timeout_ms:5000,retry_ms:200,max_clients:32,send_rate:4000000,max_message:1048576,max_queue:8388608,reconnect_ms:30000,token:0}
+}
+/// Why a message was not queued.
+@derive(Eq,Show)
+pub enum SendErr{
+/// The connection is not up.
+NotConnected
+/// No such channel.
+BadChannel
+/// The message is bigger than the limit, or an unreliable one does not fit in a datagram.
+TooBig
+/// Too many bytes wait to be sent.
+QueueFull
+}
+/// Why a connection ended.
+@derive(Eq,Show)
+pub enum Reason{
+/// The other side said goodbye.
+Closed
+/// Nothing was heard for `timeout_ms`.
+Timeout
+/// The server is full.
+Full
+/// The server refused the connection (it wants encryption, or does not).
+Refused
+/// The handshake got no answer in `connect_timeout_ms`.
+ConnectFailed
+/// This side ended it.
+Local
+/// The same player connected again.
+Replaced
+}
+/// What a peer reports from `poll`. The number is the client's number on a server and ours on a client.
+@derive(Eq,Show)
+pub enum Event{
+Connected(Int)
+/// A client came back with its token (the number is the one it had).
+Reconnected(Int)
+Disconnected(Int,netplay.Reason)
+/// A message: from, channel, data.
+Message(Int,Int,Bytes)
+}
+/// Counters of one connection.
+@derive(Show)
+pub struct Stats{
+/// The smoothed round trip time and its variation, in milliseconds.
+pub rtt_ms:Int
+pub rttvar_ms:Int
+/// Packets declared lost, as a percentage of those sent.
+pub loss_pct:Int
+pub packets_sent:Int
+pub packets_received:Int
+pub packets_lost:Int
+pub bytes_sent:Int
+pub bytes_received:Int
+pub messages_sent:Int
+pub messages_received:Int
+/// Bytes of packets in the air, and the window the congestion control allows.
+pub in_flight:Int
+pub cwnd:Int
+/// Bytes of reliable messages waiting.
+pub queued:Int
+}
+// ------------------------------------------------------------------ bytes
+fn put32(mut out:List[Int],v:Int){
+out.push(v&255)
+out.push((v>>8)&255)
+out.push((v>>16)&255)
+out.push((v>>24)&255)
+}
+fn get32(b:Bytes,at:Int)->Int{
+b[at]|(b[at+1]<<8)|(b[at+2]<<16)|(b[at+3]<<24)
+}
+// A 56-bit number in 8 bytes (the last is 0).
+fn put56(mut out:List[Int],v:Int){
+for k in 0..7{
+out.push((v>>(8*k))&255)
+}
+out.push(0)
+}
+fn get56(b:Bytes,at:Int)->Int{
+var v=0
+for k in 0..7{
+v=v|(b[at+k]<<(8*k))
+}
+v
+}
+fn le32(v:Int)->Bytes{
+Bytes.of([v&255,(v>>8)&255,(v>>16)&255,(v>>24)&255])
+}
+fn le56(v:Int)->Bytes{
+var o:List[Int]=[]
+netplay.put56(mut o,v)
+Bytes.of(o)
+}
+fn varint(mut out:List[Int],v:Int){
+var x=v
+while x>=128{
+out.push((x&127)|128)
+x=x>>7
+}
+out.push(x)
+}
+fn varint_len(v:Int)->Int{
+var n=1
+var x=v
+while x>=128{
+n+=1
+x=x>>7
+}
+n
+}
+// The number at `at` and the position after it, or -1 when it is cut short.
+fn read_varint(b:Bytes,at:Int)->(Int,Int){
+var v=0
+var shift=0
+var p=at
+while p<b.len()and shift<35{
+let x=b[p]
+v=v|((x&127)<<shift)
+p+=1
+if x<128{
+return(v,p)
+}
+shift+=7
+}
+(-1,p)
+}
+// The table of CRC-32 (IEEE), built once per connection.
+fn crc_table()->List[Int]{
+var table:List[Int]=List.with_capacity(256)
+for n in 0..256{
+var c=n
+for _k in 0..8{
+c=if(c&1)==1{3988292384^(c>>1)}else{c>>1}
+}
+table.push(c)
+}
+table
+}
+fn crc32(table:List[Int],b:Bytes)->Int{
+var c=4294967295
+for i in 0..b.len(){
+c=table[(c^b[i])&255]^(c>>8)
+}
+c^4294967295
+}
+// The first `n` bytes of a digest as a number (`n` at most 7).
+fn trunc(b:Bytes,n:Int)->Int{
+var v=0
+for k in 0..n{
+v=v|(b[k]<<(8*k))
+}
+v
+}
+// ------------------------------------------------------------------ the connection's protocol
+struct Unit{
+chan:Int
+id:Int
+idx:Int
+count:Int
+data:Bytes
+queued:Bool
+}
+struct Sent{
+at:Int
+size:Int
+keys:List[Int]
+reliable:Bool
+}
+struct Asm{
+count:Int
+parts:Map[Int,Bytes]
+}
+struct Chan{
+kind:netplay.Kind
+next_id:Int
+expect:Int
+held:Map[Int,Bytes]
+seen:Set[Int]
+asm:Map[Int,netplay.Asm]
+}
+// One connection's protocol state. The wire overhead of a datagram is budgeted at 37 bytes (the encrypted frame).
+struct Link{
+crc:List[Int]
+mtu:Int
+frag:Int
+chans:List[netplay.Chan]
+seq:Int
+unacked:Map[Int,netplay.Unit]
+pending:List[Int]
+phead:Int
+resend:List[Int]
+loose:List[(Int,Int,Bytes)]
+sent:Map[Int,netplay.Sent]
+hi_ack:Int
+rmax:Int
+rbits:Int
+dirty:Bool
+last_send:Int
+last_recv:Int
+srtt8:Int
+rttvar4:Int
+rto:Int
+rtt_valid:Bool
+cwnd:Int
+ssthresh:Int
+flight:Int
+milli:Int
+credit_at:Int
+recovery:Int
+rate:Int
+queued_bytes:Int
+max_queue:Int
+max_message:Int
+packets_sent:Int
+packets_received:Int
+packets_lost:Int
+bytes_sent:Int
+bytes_received:Int
+messages_sent:Int
+messages_received:Int
+}
+fn link_new(cfg:netplay.Config,crc:List[Int],now:Int)->netplay.Link{
+var chans:List[netplay.Chan]=[]
+for k in cfg.channels{
+chans.push(netplay.Chan{kind:k,next_id:0,expect:0,held:Map.new(),seen:Set.new(),asm:Map.new()})
+}
+netplay.Link{crc:crc,mtu:cfg.mtu,frag:cfg.mtu-37-12-16,chans:chans,seq:0,unacked:Map.new(),pending:[],phead:0,resend:[],loose:[],sent:Map.new(),hi_ack:0,rmax:0,rbits:0,dirty:false,last_send:now,last_recv:now,srtt8:0,rttvar4:0,rto:300,rtt_valid:false,cwnd:cfg.mtu*10,ssthresh:1000000000,flight:0,milli:cfg.send_rate*50,credit_at:now,recovery:0,rate:cfg.send_rate,queued_bytes:0,max_queue:cfg.max_queue,max_message:cfg.max_message,packets_sent:0,packets_received:0,packets_lost:0,bytes_sent:0,bytes_received:0,messages_sent:0,messages_received:0}
+}
+impl netplay.Link{
+// Queues `data` on channel `ch`.
+fn queue(mut self,ch:Int,data:Bytes)->Res[(),netplay.SendErr]{
+if ch<0 or ch>=self.chans.len(){
+return err(netplay.SendErr.BadChannel)
+}
+if data.len()>self.max_message{
+return err(netplay.SendErr.TooBig)
+}
+let id=self.chans[ch].next_id
+if self.chans[ch].kind==netplay.Kind.Sequenced{
+if data.len()>self.frag{
+return err(netplay.SendErr.TooBig)
+}
+self.chans[ch].next_id=id+1
+self.loose.push((ch,id,data))
+if self.loose.len()>256{
+self.loose.remove(0)
+}
+self.messages_sent+=1
+return ok(())
+}
+if self.queued_bytes+data.len()>self.max_queue{
+return err(netplay.SendErr.QueueFull)
+}
+let count=if data.len()==0{1}else{(data.len()+self.frag-1)/self.frag}
+self.chans[ch].next_id=id+1
+for i in 0..count{
+let piece=if count==1{data}else{data[i*self.frag..data.len().min((i+1)*self.frag)]}
+let key=netplay.unit_key(ch,id,i)
+self.unacked.insert(key,netplay.Unit{chan:ch,id:id,idx:i,count:count,data:piece,queued:true})
+self.pending.push(key)
+}
+self.queued_bytes+=data.len()
+self.messages_sent+=1
+ok(())
+}
+fn peek_key(self)->Opt[Int]{
+if not self.resend.is_empty(){
+return some(self.resend[0])
+}
+if self.phead<self.pending.len(){
+return some(self.pending[self.phead])
+}
+none
+}
+fn pop_key(mut self){
+if not self.resend.is_empty(){
+self.resend.remove(0)
+return
+}
+self.phead+=1
+if self.phead>=1024 and self.phead*2>self.pending.len(){
+self.pending=self.pending.drop(self.phead)
+self.phead=0
+}
+}
+fn has_data(self)->Bool{
+not self.resend.is_empty()or self.phead<self.pending.len()or not self.loose.is_empty()
+}
+fn refill(mut self,now:Int){
+if now>self.credit_at{
+self.milli+=self.rate*(now-self.credit_at)
+self.credit_at=now
+let cap=self.rate*50+self.mtu*4000
+if self.milli>cap{
+self.milli=cap
+}
+}
+}
+// The datagrams to send now: data while the window and the bandwidth allow, else an acknowledgement or a keep-alive.
+fn flush(mut self,now:Int,keepalive:Int)->List[Bytes]{
+self.refill(now)
+var out:List[Bytes]=[]
+var n=0
+while n<64 and self.has_data()and self.milli>0 and self.flight<self.cwnd{
+match self.build(now){
+some(p)=>{
+out.push(p)
+n+=1
+}
+none=>break
+}
+}
+if out.is_empty()and(self.dirty or now-self.last_send>=keepalive){
+out.push(self.header(now,[],false,[]))
+}
+out
+}
+// One datagram of records from the queues; `none` when nothing fit.
+fn build(mut self,now:Int)->Opt[Bytes]{
+let room=self.mtu-37-12
+var size=0
+var parts:List[Bytes]=[]
+var keys:List[Int]=[]
+var reliable=false
+while size<room{
+match self.peek_key(){
+some(key)=>{
+match self.unacked.get(key){
+some(u)=>{
+let need=netplay.record_len(u.id,u.idx,u.count,u.data.len())
+if size+need>room{
+break
+}
+self.pop_key()
+var u2=u
+u2.queued=false
+self.unacked.insert(key,u2)
+parts.push(netplay.record(u.chan,u.id,u.idx,u.count,u.data))
+keys.push(key)
+size+=need
+reliable=true
+}
+none=>self.pop_key()
+}
+}
+none=>break
+}
+}
+var taken=0
+for m in self.loose{
+let(ch,id,data)=m
+let need=netplay.record_len(id,0,1,data.len())
+if size+need>room{
+break
+}
+parts.push(netplay.record(ch,id,0,1,data))
+size+=need
+taken+=1
+}
+if taken>0{
+self.loose=self.loose.drop(taken)
+}
+if parts.is_empty(){
+return none
+}
+let wire=size+12+37
+self.milli-=wire*1000
+if reliable{
+self.flight+=wire
+}
+some(self.header_with(now,keys,reliable,wire,parts))
+}
+// A datagram with no records.
+fn header(mut self,now:Int,keys:List[Int],reliable:Bool,parts:List[Bytes])->Bytes{
+self.header_with(now,keys,reliable,12+37,parts)
+}
+fn header_with(mut self,now:Int,keys:List[Int],reliable:Bool,wire:Int,parts:List[Bytes])->Bytes{
+self.seq+=1
+var h:List[Int]=[]
+netplay.put32(mut h,self.seq)
+netplay.put32(mut h,self.rmax)
+netplay.put32(mut h,self.rbits)
+if not parts.is_empty(){
+self.sent.insert(self.seq,netplay.Sent{at:now,size:wire,keys:keys,reliable:reliable})
+}
+self.dirty=false
+self.last_send=now
+self.packets_sent+=1
+self.bytes_sent+=wire
+Bytes.join_all([Bytes.of(h)]+parts)
+}
+// A datagram arrived: the messages it delivered, as (channel, data).
+fn receive(mut self,p:Bytes,now:Int)->List[(Int,Bytes)]{
+var out:List[(Int,Bytes)]=[]
+if p.len()<12{
+return out
+}
+let seq=netplay.get32(p,0)
+if seq<=0{
+return out
+}
+// Its place among the packets heard.
+if seq>self.rmax{
+let d=seq-self.rmax
+let moved=if self.rmax==0 or d>32{0}else{((self.rbits<<1)|1)<<(d-1)}
+self.rbits=moved&4294967295
+self.rmax=seq
+}else{
+let dist=self.rmax-seq
+if dist==0 or dist>32{
+return out
+}
+if((self.rbits>>(dist-1))&1)==1{
+return out
+}
+self.rbits=self.rbits|(1<<(dist-1))
+}
+self.dirty=self.dirty or p.len()>12
+self.last_recv=now
+self.packets_received+=1
+self.bytes_received+=p.len()+37-12
+self.on_ack(netplay.get32(p,4),netplay.get32(p,8),now)
+var at=12
+while at<p.len(){
+let hdr=p[at]
+at+=1
+let ch=hdr&7
+let(id,a1)=netplay.read_varint(p,at)
+if id<0{
+break
+}
+at=a1
+var idx=0
+var count=1
+if(hdr&8)!=0{
+let(i,a2)=netplay.read_varint(p,at)
+let(c,a3)=netplay.read_varint(p,a2)
+if i<0 or c<1 or i>=c or c>65535{
+break
+}
+idx=i
+count=c
+at=a3
+}
+let(len,a4)=netplay.read_varint(p,at)
+if len<0 or a4+len>p.len(){
+break
+}
+let data=p[a4..a4+len]
+at=a4+len
+if ch<self.chans.len(){
+self.accept(ch,id,idx,count,data,mut out)
+}
+}
+self.messages_received+=out.len()
+out
+}
+// A record of channel `ch`: delivers the message when it is whole and its turn.
+fn accept(mut self,ch:Int,id:Int,idx:Int,count:Int,data:Bytes,mut out:List[(Int,Bytes)]){
+let kind=self.chans[ch].kind
+if kind==netplay.Kind.Sequenced{
+if id>=self.chans[ch].expect{
+self.chans[ch].expect=id+1
+out.push((ch,data))
+}
+return
+}
+let expect=self.chans[ch].expect
+if id<expect or id>expect+65536{
+return
+}
+if self.chans[ch].held.contains(id)or self.chans[ch].seen.contains(id){
+return
+}
+var whole=data
+if count>1{
+var a=match self.chans[ch].asm.get(id){
+some(x)=>x
+none=>netplay.Asm{count:count,parts:Map.new()}
+}
+if a.count!=count or a.parts.contains(idx){
+return
+}
+a.parts.insert(idx,data)
+if a.parts.len()<count{
+self.chans[ch].asm.insert(id,a)
+return
+}
+var pieces:List[Bytes]=[]
+for i in 0..count{
+pieces.push(a.parts[i])
+}
+whole=Bytes.join_all(pieces)
+self.chans[ch].asm.remove(id)
+}
+if kind==netplay.Kind.Ordered{
+self.chans[ch].held.insert(id,whole)
+loop{
+let e=self.chans[ch].expect
+match self.chans[ch].held.get(e){
+some(m)=>{
+self.chans[ch].held.remove(e)
+self.chans[ch].expect=e+1
+out.push((ch,m))
+}
+none=>break
+}
+}
+}else{
+self.chans[ch].seen.insert(id)
+out.push((ch,whole))
+loop{
+let e=self.chans[ch].expect
+if self.chans[ch].seen.contains(e){
+self.chans[ch].seen.remove(e)
+self.chans[ch].expect=e+1
+}else{
+break
+}
+}
+}
+}
+// The acknowledgements of the other side: `ack` is the newest packet it heard, `bits` the 32 before it.
+fn on_ack(mut self,ack:Int,bits:Int,now:Int){
+if ack<=0 or ack>self.seq{
+return
+}
+var done:List[Int]=[]
+for s in self.sent.keys(){
+if s==ack or(ack>s and ack-s<=32 and((bits>>(ack-s-1))&1)==1){
+done.push(s)
+}
+}
+for s in done{
+match self.sent.get(s){
+some(sp)=>{
+self.sent.remove(s)
+for key in sp.keys{
+match self.unacked.get(key){
+some(u)=>{
+self.queued_bytes-=if u.idx==0{u.data.len()}else{0}
+self.unacked.remove(key)
+}
+none=>{}
+}
+}
+if sp.reliable{
+self.flight-=sp.size
+if self.flight<0{
+self.flight=0
+}
+if self.cwnd<self.ssthresh{
+self.cwnd+=sp.size
+}else{
+self.cwnd+=self.mtu*sp.size/self.cwnd
+}
+}
+if s==ack{
+self.rtt_sample(now-sp.at)
+}
+}
+none=>{}
+}
+}
+if ack>self.hi_ack{
+self.hi_ack=ack
+}
+self.detect_loss(now)
+}
+// RFC 6298 in whole milliseconds (the smoothed time kept times 8, the variation times 4).
+fn rtt_sample(mut self,r:Int){
+let m=if r<1{1}else{r}
+if not self.rtt_valid{
+self.srtt8=m*8
+self.rttvar4=m*2
+self.rtt_valid=true
+}else{
+let e=m-(self.srtt8>>3)
+self.srtt8+=e
+self.rttvar4+=(if e<0{-e}else{e})-(self.rttvar4>>2)
+}
+var rto=(self.srtt8>>3)+self.rttvar4.max(10)
+if rto<50{
+rto=50
+}
+if rto>3000{
+rto=3000
+}
+self.rto=rto
+}
+// Packets that cannot be acknowledged any more (three newer ones were, or too long ago) are lost: their messages go
+// back in the queue, and the window shrinks once per round trip.
+fn detect_loss(mut self,now:Int){
+var lost:List[Int]=[]
+for s in self.sent.keys(){
+let sp=self.sent[s]
+if self.hi_ack-s>=3 or now-sp.at>=self.rto{
+lost.push(s)
+}
+}
+if lost.is_empty(){
+return
+}
+var timed_out=false
+for s in lost{
+let sp=self.sent[s]
+self.sent.remove(s)
+self.packets_lost+=1
+if now-sp.at>=self.rto{
+timed_out=true
+}
+if sp.reliable{
+self.flight-=sp.size
+if self.flight<0{
+self.flight=0
+}
+}
+var back:List[Int]=[]
+for key in sp.keys{
+match self.unacked.get(key){
+some(u)=>{
+if not u.queued{
+var u2=u
+u2.queued=true
+self.unacked.insert(key,u2)
+back.push(key)
+}
+}
+none=>{}
+}
+}
+self.resend=back+self.resend
+}
+if now>=self.recovery{
+let half=self.cwnd/2
+self.ssthresh=half.max(2*self.mtu)
+self.cwnd=self.ssthresh
+self.recovery=now+(self.srtt8>>3)
+}
+if timed_out{
+// Back off while the other side is silent; an acknowledgement resets the timer.
+self.rto=(self.rto*2).min(3000)
+}
+}
+fn stats(self)->netplay.Stats{
+netplay.Stats{rtt_ms:self.srtt8>>3,rttvar_ms:self.rttvar4>>2,loss_pct:if self.packets_sent==0{0}else{self.packets_lost*100/self.packets_sent},packets_sent:self.packets_sent,packets_received:self.packets_received,packets_lost:self.packets_lost,bytes_sent:self.bytes_sent,bytes_received:self.bytes_received,messages_sent:self.messages_sent,messages_received:self.messages_received,in_flight:self.flight,cwnd:self.cwnd,queued:self.queued_bytes}
+}
+}
+// The identity of a unit of a reliable message: channel, message number and piece.
+fn unit_key(ch:Int,id:Int,idx:Int)->Int{
+(id*65536+idx)*8+ch
+}
+// A record: the channel (and whether it is a piece), the message number, the piece, the data.
+fn record(ch:Int,id:Int,idx:Int,count:Int,data:Bytes)->Bytes{
+var h:List[Int]=[ch|(if count>1{8}else{0})]
+netplay.varint(mut h,id)
+if count>1{
+netplay.varint(mut h,idx)
+netplay.varint(mut h,count)
+}
+netplay.varint(mut h,data.len())
+Bytes.join_all([Bytes.of(h),data])
+}
+fn record_len(id:Int,idx:Int,count:Int,len:Int)->Int{
+let frag=if count>1{netplay.varint_len(idx)+netplay.varint_len(count)}else{0}
+1+netplay.varint_len(id)+frag+netplay.varint_len(len)+len
+}
+// ------------------------------------------------------------------ frames and encryption
+const DATA=5
+const DISCONNECT=6
+const REQUEST=1
+const CHALLENGE=2
+const RESPONSE=3
+const CONNECTED=4
+const DENIED=7
+// A connection that is up: the protocol state, the identity in every datagram and, when encrypted, the keys.
+struct Session{
+link:netplay.Link
+proto:Int
+conn:Int
+secure:Bool
+send:crypto.Aead
+recv:crypto.Aead
+ctr:Int
+top:Int
+seen:Set[Int]
+}
+fn session_new(cfg:netplay.Config,crc:List[Int],conn:Int,keys:Opt[(Bytes,Bytes)],now:Int)->netplay.Session{
+let none_key=Bytes.of([0]*32)
+let(send_key,recv_key)=match keys{
+some(k)=>k
+none=>(none_key,none_key)
+}
+netplay.Session{link:netplay.link_new(cfg,crc,now),proto:cfg.protocol,conn:conn,secure:keys.is_some(),send:crypto.aead(crypto.Cipher.ChaCha20Poly1305,send_key),recv:crypto.aead(crypto.Cipher.ChaCha20Poly1305,recv_key),ctr:0,top:0,seen:Set.new()}
+}
+fn nonce(c:Int)->Bytes{
+Bytes.join_all([Bytes.of([0,0,0,0]),netplay.le56(c),Bytes.of([0])])
+}
+// The keys of a connection from the shared secret, as (send, receive) for a client or a server.
+fn derive(shared:Bytes,psk:Bytes,client_salt:Int,cookie:Int,client:Bool)->(Bytes,Bytes){
+let salt=Bytes.join_all([psk,netplay.le56(client_salt),netplay.le56(cookie)])
+let prk=crypto.hkdf_extract(crypto.Hash.Sha256,salt,shared)
+let c2s=crypto.hkdf_expand(crypto.Hash.Sha256,prk,"siqod netplay client to server".to_bytes(),32)
+let s2c=crypto.hkdf_expand(crypto.Hash.Sha256,prk,"siqod netplay server to client".to_bytes(),32)
+if client{(c2s,s2c)}else{(s2c,c2s)}
+}
+// What the server proves to the client: it can use the keys.
+fn confirm(key:Bytes)->Int{
+netplay.trunc(crypto.hmac(crypto.Hash.Sha256,key,"confirm".to_bytes()),7)
+}
+impl netplay.Session{
+// A datagram of kind `kind` (data or goodbye) for the other side.
+fn frame(mut self,kind:Int,payload:Bytes)->Bytes{
+var h:List[Int]=[]
+netplay.put32(mut h,self.proto)
+h.push(kind)
+netplay.put56(mut h,self.conn)
+let head=Bytes.of(h)
+if not self.secure{
+let b=head.plus(payload)
+return b.plus(netplay.le32(netplay.crc32(self.link.crc,b)))
+}
+self.ctr+=1
+let c=self.ctr
+Bytes.join_all([head,netplay.le56(c),self.send.seal(netplay.nonce(c),head,payload)])
+}
+// The kind and the payload of a datagram of this connection, or `none` when it is damaged, forged, of another connection or a replay.
+fn open(mut self,b:Bytes)->Opt[(Int,Bytes)]{
+if b.len()<17 or netplay.get32(b,0)!=self.proto or netplay.get56(b,5)!=self.conn{
+return none
+}
+if not self.secure{
+let n=b.len()-4
+if netplay.crc32(self.link.crc,b[0..n])!=netplay.get32(b,n){
+return none
+}
+return some((b[4],b[13..n]))
+}
+if b.len()<13+8+16{
+return none
+}
+let c=netplay.get56(b,13)
+if c<=0 or c+256<=self.top or self.seen.contains(c){
+return none
+}
+match self.recv.open(netplay.nonce(c),b[0..13],b[21..b.len()]){
+some(plain)=>{
+self.seen.insert(c)
+if c>self.top{
+self.top=c
+}
+if self.seen.len()>512{
+var keep:Set[Int]=Set.new()
+for x in self.seen.to_list(){
+if x+256>self.top{
+keep.insert(x)
+}
+}
+self.seen=keep
+}
+some((b[4],plain))
+}
+none=>none
+}
+}
+}
+// A handshake datagram (always plain): protocol, kind, body, CRC.
+fn plain_frame(crc:List[Int],proto:Int,kind:Int,body:Bytes)->Bytes{
+var h:List[Int]=[]
+netplay.put32(mut h,proto)
+h.push(kind)
+let b=Bytes.of(h).plus(body)
+b.plus(netplay.le32(netplay.crc32(crc,b)))
+}
+// The kind and body of a handshake datagram, or `none` when it is of another protocol or damaged.
+fn plain_open(crc:List[Int],proto:Int,b:Bytes)->Opt[(Int,Bytes)]{
+if b.len()<9 or netplay.get32(b,0)!=proto{
+return none
+}
+let n=b.len()-4
+if netplay.crc32(crc,b[0..n])!=netplay.get32(b,n){
+return none
+}
+some((b[4],b[5..n]))
+}
+// ------------------------------------------------------------------ transports
+/// What a connection sends datagrams over: a UDP socket (`netplay.udp`), the simulator (`netplay.sim`), or a platform's own
+/// (Steam's networking sockets). Nothing here may wait.
+pub trait Transport{
+/// Sends one datagram (best effort: it may be lost, and nobody is told).
+fn send_to(mut self,to:net.Addr,data:Bytes)!net
+/// The next datagram that arrived and who sent it, or `none`.
+fn recv_from(mut self)->Opt[(Bytes,net.Addr)]!net
+/// The clock in milliseconds: only differences mean something.
+fn now(self)->Int!net
+/// `n` random bytes (secrets, challenges, keys); the simulator's are from its seed.
+fn random(mut self,n:Int)->Bytes!net
+}
+/// Datagrams over a UDP socket.
+pub struct UdpTransport{
+priv sock:net.Udp
+}
+/// A transport on a UDP socket bound to `addr` (`"0.0.0.0:7777"`, `"0.0.0.0:0"` for a client).
+pub fn udp(addr:Str)->Res[netplay.UdpTransport,net.Err]!net{
+let s=net.udp_bind(addr)?
+ok(netplay.UdpTransport{sock:s})
+}
+impl netplay.UdpTransport{
+/// Where the socket is bound (the port that was chosen for port 0).
+pub fn local_addr(self)->net.Addr{
+self.sock.local_addr()
+}
+pub fn close(self)!net{
+self.sock.close()
+}
+}
+impl Transport for netplay.UdpTransport{
+fn send_to(mut self,to:net.Addr,data:Bytes)!net{
+let _sent=self.sock.send_to(to,data)
+}
+fn recv_from(mut self)->Opt[(Bytes,net.Addr)]!net{
+match self.sock.try_recv_from(){
+ok(got)=>got
+err(_)=>none
+}
+}
+fn now(self)->Int!net{
+task.sys_now()/1000000
+}
+fn random(mut self,n:Int)->Bytes!net{
+net.sys_random(n)
+}
+}
+/// What the simulated network does to datagrams. `netplay.sim_config()` has a clean network with 20 ms of latency.
+@derive(Clone)
+pub struct SimConfig{
+/// Milliseconds every datagram takes, and up to this much more, at random.
+pub latency_ms:Int
+pub jitter_ms:Int
+/// Of every 1000 datagrams, how many are dropped, duplicated, or delayed by up to `reorder_ms` more.
+pub loss_permille:Int
+pub dup_permille:Int
+pub reorder_permille:Int
+pub reorder_ms:Int
+/// Bytes a second each sender can put on the wire (0: no limit); a datagram waits for the one before it.
+pub bandwidth:Int
+/// Datagrams bigger than this are dropped (a real network's MTU).
+pub mtu:Int
+/// A sender whose datagrams would wait longer than this many milliseconds loses them.
+pub queue_ms:Int
+/// The seed of every random choice: the same seed gives the same network.
+pub seed:Int
+}
+pub fn sim_config()->netplay.SimConfig{
+netplay.SimConfig{latency_ms:20,jitter_ms:0,loss_permille:0,dup_permille:0,reorder_permille:0,reorder_ms:0,bandwidth:0,mtu:1500,queue_ms:1000,seed:1}
+}
+struct SimPkt{
+at:Int
+n:Int
+from:net.Addr
+data:Bytes
+}
+struct SimState{
+cfg:netplay.SimConfig
+now:Int
+rng:Int
+count:Int
+inbox:Map[Str,List[netplay.SimPkt]]
+free_at:Map[Str,Int]
+sent:Int
+dropped:Int
+delivered:Int
+trace:Int
+recording:Bool
+log:List[(net.Addr,net.Addr,Bytes)]
+}
+/// A deterministic network in memory: datagrams between the addresses of its endpoints, delayed, lost, duplicated and
+/// reordered by the seeded random choices of its `SimConfig`, on a virtual clock that only `advance` moves. Copies are
+/// handles to the same network.
+pub struct SimNet{
+priv st:Shared[netplay.SimState]
+}
+/// A network with these settings.
+pub fn sim(cfg:netplay.SimConfig)->netplay.SimNet{
+netplay.SimNet{st:Shared.new(netplay.SimState{cfg:cfg,now:0,rng:cfg.seed*2+1,count:0,inbox:Map.new(),free_at:Map.new(),sent:0,dropped:0,delivered:0,trace:1469598103934665603,recording:false,log:[]})}
+}
+// The next random number below `n` (the generator is a 64-bit linear congruential one: the same on every target).
+fn sim_draw(mut s:netplay.SimState,n:Int)->Int{
+s.rng=s.rng.wrap_mul(6364136223846793005).wrap_add(1442695040888963407)
+((s.rng>>33)&2147483647)%n
+}
+fn sim_mix(mut s:netplay.SimState,v:Int){
+s.trace=(s.trace^v).wrap_mul(1099511628211)
+}
+impl netplay.SimNet{
+/// The virtual time in milliseconds.
+pub fn now(self)->Int{
+self.st.read(|s|s.now)
+}
+/// Moves the clock forward.
+pub fn advance(self,ms:Int){
+self.st.update(|s|{
+var t=s
+t.now+=ms
+t
+})
+}
+/// An endpoint with this address: datagrams sent to the address arrive at it.
+pub fn endpoint(self,addr:net.Addr)->netplay.SimTransport{
+netplay.SimTransport{net:self,addr:addr}
+}
+/// A number that summarizes everything the network did (what was sent, dropped, delayed and delivered, in order): equal on every target.
+pub fn trace(self)->Int{
+self.st.read(|s|s.trace)
+}
+/// Datagrams sent, dropped (by loss, the queue or the MTU) and delivered.
+pub fn counts(self)->(Int,Int,Int){
+self.st.read(|s|(s.sent,s.dropped,s.delivered))
+}
+/// Changes the settings from now on (a bad connection that gets worse).
+pub fn set_config(self,cfg:netplay.SimConfig){
+self.st.update(|s|{
+var t=s
+t.cfg=cfg
+t
+})
+}
+/// Puts a datagram on the network as if `from` sent it (a forged source address, a captured datagram sent again).
+pub fn inject(self,from:net.Addr,to:net.Addr,data:Bytes){
+self.put(from,to,data)
+}
+/// Starts or stops keeping the datagrams sent (a test's wiretap).
+pub fn record(self,on:Bool){
+self.st.update(|s|{
+var t=s
+t.recording=on
+t
+})
+}
+/// The datagrams sent while recording: from, to, data (before the network lost any of them).
+pub fn recorded(self)->List[(net.Addr,net.Addr,Bytes)]{
+self.st.read(|s|s.log)
+}
+fn put(self,from:net.Addr,to:net.Addr,data:Bytes){
+self.st.update(|s|{
+var t=s
+netplay.sim_put(mut t,from,to,data)
+t
+})
+}
+fn take(self,at:net.Addr)->Opt[(Bytes,net.Addr)]{
+self.st.modify(|s|{
+var t=s
+let key=at.text()
+let q=t.inbox.get(key).unwrap_or([])
+if q.is_empty()or q[0].at>t.now{
+return(t,none)
+}
+let p=q[0]
+t.inbox.insert(key,q.drop(1))
+t.delivered+=1
+netplay.sim_mix(mut t,p.at*7+p.data.len())
+(t,some((p.data,p.from)))
+})
+}
+fn draw(self,n:Int)->Int{
+self.st.modify(|s|{
+var t=s
+let v=netplay.sim_draw(mut t,n)
+(t,v)
+})
+}
+}
+// A datagram enters the network: it may be dropped, delayed, duplicated.
+fn sim_put(mut s:netplay.SimState,from:net.Addr,to:net.Addr,data:Bytes){
+s.sent+=1
+if s.recording{
+s.log.push((from,to,data))
+}
+netplay.sim_mix(mut s,s.now*3+data.len())
+if data.len()>s.cfg.mtu or netplay.sim_draw(mut s,1000)<s.cfg.loss_permille{
+s.dropped+=1
+return
+}
+var start=s.now
+if s.cfg.bandwidth>0{
+let key=from.text()
+let free=s.free_at.get(key).unwrap_or(0)
+if free>start{
+start=free
+}
+if start-s.now>s.cfg.queue_ms{
+s.dropped+=1
+return
+}
+s.free_at.insert(key,start+(data.len()*1000+s.cfg.bandwidth-1)/s.cfg.bandwidth)
+start=start+(data.len()*1000+s.cfg.bandwidth-1)/s.cfg.bandwidth
+}
+let copies=if netplay.sim_draw(mut s,1000)<s.cfg.dup_permille{2}else{1}
+for _c in 0..copies{
+var at=start+s.cfg.latency_ms
+if s.cfg.jitter_ms>0{
+at+=netplay.sim_draw(mut s,s.cfg.jitter_ms+1)
+}
+if s.cfg.reorder_permille>0 and netplay.sim_draw(mut s,1000)<s.cfg.reorder_permille{
+at+=netplay.sim_draw(mut s,s.cfg.reorder_ms+1)
+}
+s.count+=1
+let p=netplay.SimPkt{at:at,n:s.count,from:from,data:data}
+let key=to.text()
+var q=s.inbox.get(key).unwrap_or([])
+var i=q.len()
+while i>0 and(q[i-1].at>at or(q[i-1].at==at and q[i-1].n>p.n)){
+i-=1
+}
+q.insert(i,p)
+s.inbox.insert(key,q)
+}
+}
+/// One address on a `SimNet`.
+pub struct SimTransport{
+priv net:netplay.SimNet
+priv addr:net.Addr
+}
+impl netplay.SimTransport{
+pub fn local_addr(self)->net.Addr{
+self.addr
+}
+}
+impl Transport for netplay.SimTransport{
+@performs(net)
+fn send_to(mut self,to:net.Addr,data:Bytes)!net{
+self.net.put(self.addr,to,data)
+}
+@performs(net)
+fn recv_from(mut self)->Opt[(Bytes,net.Addr)]!net{
+self.net.take(self.addr)
+}
+@performs(net)
+fn now(self)->Int!net{
+self.net.now()
+}
+@performs(net)
+fn random(mut self,n:Int)->Bytes!net{
+var o:List[Int]=[]
+for _k in 0..n{
+o.push(self.net.draw(256))
+}
+Bytes.of(o)
+}
+}
+// ------------------------------------------------------------------ the client
+/// The client end of a connection to one server. Call `poll(now)` every frame; it reads what arrived, runs the timers,
+/// sends what is queued and returns the events. `T` is the transport.
+pub struct Client[T]{
+priv t:T
+priv cfg:netplay.Config
+priv server:net.Addr
+priv state:Int
+priv started:Int
+priv last_try:Int
+priv salt:Int
+priv cookie:Int
+priv priv_key:Bytes
+priv pub_key:Bytes
+priv shared:Bytes
+priv sess:netplay.Session
+priv me:Int
+priv token:Int
+priv events:List[netplay.Event]
+}
+/// A client that connects to `server` over `t` (the handshake runs in `poll`).
+pub fn connect[T:Transport](t:T,server:net.Addr,cfg:netplay.Config)->netplay.Client[T]!net{
+var tt=t
+let crc=netplay.crc_table()
+let salt=netplay.trunc(tt.random(7),7)
+var pk=Bytes.of([0]*32)
+var pubk=pk
+if cfg.encrypt{
+pk=tt.random(32)
+pubk=crypto.x25519_base(pk)
+}
+let now=tt.now()
+netplay.Client{t:tt,cfg:cfg,server:server,state:0,started:-1,last_try:0,salt:salt,cookie:0,priv_key:pk,pub_key:pubk,shared:Bytes.of([]),sess:netplay.session_new(cfg,crc,0,none,now),me:0,token:cfg.token,events:[]}
+}
+impl[T:Transport]netplay.Client[T]{
+/// Whether the handshake is done and the connection is up.
+pub fn is_connected(self)->Bool{
+self.state==2
+}
+/// The number the server gave this client (0 until connected).
+pub fn id(self)->Int{
+self.me
+}
+/// The token to connect again as the same player (0 until connected): put it in `Config.token`.
+pub fn token(self)->Int{
+self.token
+}
+/// Queues a message on a channel (see `Kind`); it goes out in the next `poll`.
+pub fn send(mut self,ch:Int,data:Bytes)->Res[(),netplay.SendErr]{
+if self.state!=2{
+return err(netplay.SendErr.NotConnected)
+}
+self.sess.link.queue(ch,data)
+}
+/// The counters of the connection.
+pub fn stats(self)->netplay.Stats{
+self.sess.link.stats()
+}
+/// Ends the connection: the server is told (three times, in case one is lost).
+pub fn disconnect(mut self)!net{
+if self.state==2{
+let g=self.sess.frame(netplay.DISCONNECT,Bytes.of([]))
+for _k in 0..3{
+self.t.send_to(self.server,g)
+}
+self.events.push(netplay.Event.Disconnected(self.me,netplay.Reason.Local))
+}
+self.state=3
+}
+/// `poll` at the transport's own clock.
+pub fn poll_now(mut self)->List[netplay.Event]!net{
+let now=self.t.now()
+self.poll(now)
+}
+/// One step of the connection at time `now` (milliseconds on a clock that never goes back): reads every datagram that
+/// arrived, answers, retransmits, sends what is queued and returns what happened.
+pub fn poll(mut self,now:Int)->List[netplay.Event]!net{
+if self.started<0{
+self.started=now
+self.last_try=now-self.cfg.retry_ms
+}
+loop{
+match self.t.recv_from(){
+some(got)=>{
+let(data,from)=got
+if from==self.server{
+self.datagram(data,now)
+}
+}
+none=>break
+}
+}
+if self.state<2{
+if now-self.started>=self.cfg.connect_timeout_ms{
+self.state=3
+self.events.push(netplay.Event.Disconnected(0,netplay.Reason.ConnectFailed))
+}else if now-self.last_try>=self.cfg.retry_ms{
+self.last_try=now
+self.handshake()
+}
+}else if self.state==2{
+self.sess.link.detect_loss(now)
+if now-self.sess.link.last_recv>=self.cfg.timeout_ms{
+self.state=3
+self.events.push(netplay.Event.Disconnected(self.me,netplay.Reason.Timeout))
+}else{
+for p in self.sess.link.flush(now,self.cfg.keepalive_ms){
+let g=self.sess.frame(netplay.DATA,p)
+self.t.send_to(self.server,g)
+}
+}
+}
+let out=self.events
+self.events=[]
+out
+}
+// The datagram of the current handshake step.
+fn handshake(mut self){
+let crc=self.sess.link.crc
+var b:List[Int]=[]
+netplay.put56(mut b,self.salt)
+if self.state==0{
+// The request is as big as the answers it could get several times over: an address that is not the sender's gains nothing.
+b.push(if self.cfg.encrypt{1}else{0})
+let body=Bytes.join_all([Bytes.of(b),Bytes.of([0]*399)])
+self.t.send_to(self.server,netplay.plain_frame(crc,self.cfg.protocol,netplay.REQUEST,body))
+}else{
+netplay.put56(mut b,self.cookie)
+b.push(if self.cfg.encrypt{1}else{0})
+let body=Bytes.join_all([Bytes.of(b),self.pub_key,netplay.le56(self.token)])
+self.t.send_to(self.server,netplay.plain_frame(crc,self.cfg.protocol,netplay.RESPONSE,body))
+}
+}
+fn datagram(mut self,data:Bytes,now:Int){
+if self.state==2 or self.state==3{
+if self.state==2{
+match self.sess.open(data){
+some(got)=>{
+let(kind,payload)=got
+if kind==netplay.DATA{
+for m in self.sess.link.receive(payload,now){
+self.events.push(netplay.Event.Message(self.me,m.0,m.1))
+}
+}else if kind==netplay.DISCONNECT{
+self.state=3
+self.events.push(netplay.Event.Disconnected(self.me,netplay.Reason.Closed))
+}
+}
+none=>{}
+}
+}
+return
+}
+let crc=self.sess.link.crc
+match netplay.plain_open(crc,self.cfg.protocol,data){
+some(got)=>{
+let(kind,body)=got
+if kind==netplay.CHALLENGE and self.state==0 and body.len()>=49 and netplay.get56(body,0)==self.salt{
+self.cookie=netplay.get56(body,8)
+if self.cfg.encrypt{
+if body[16]!=1{
+self.state=3
+self.events.push(netplay.Event.Disconnected(0,netplay.Reason.Refused))
+return
+}
+self.shared=crypto.x25519(self.priv_key,body[17..49])
+}
+self.state=1
+self.last_try=now
+self.handshake()
+}else if kind==netplay.CONNECTED and self.state==1 and body.len()>=28 and netplay.get56(body,0)==(self.salt^self.cookie){
+var keys:Opt[(Bytes,Bytes)]=none
+if self.cfg.encrypt{
+let k=netplay.derive(self.shared,self.cfg.psk,self.salt,self.cookie,true)
+if netplay.confirm(k.1)!=netplay.get56(body,20){
+return
+}
+keys=some(k)
+}
+self.me=netplay.get32(body,8)
+self.token=netplay.get56(body,12)
+self.sess=netplay.session_new(self.cfg,crc,self.salt^self.cookie,keys,now)
+self.state=2
+self.events.push(netplay.Event.Connected(self.me))
+}else if kind==netplay.DENIED and body.len()>=9 and netplay.get56(body,0)==self.salt{
+self.state=3
+self.events.push(netplay.Event.Disconnected(0,if body[8]==1{netplay.Reason.Full}else{netplay.Reason.Refused}))
+}
+}
+none=>{}
+}
+}
+}
+// ------------------------------------------------------------------ the server
+struct Slot{
+active:Bool
+addr:net.Addr
+sess:netplay.Session
+token:Int
+proof:Int
+}
+/// A server: many clients over one transport. Call `poll(now)` every frame.
+pub struct Server[T]{
+priv t:T
+priv cfg:netplay.Config
+priv crc:List[Int]
+priv slots:List[netplay.Slot]
+priv by_addr:Map[Str,Int]
+priv tokens:Map[Int,Int]
+priv left:Map[Int,Int]
+priv secret:Bytes
+priv priv_key:Bytes
+priv pub_key:Bytes
+priv events:List[netplay.Event]
+}
+/// A server on the transport `t` (a UDP socket bound to the port clients connect to).
+pub fn listen[T:Transport](t:T,cfg:netplay.Config)->netplay.Server[T]!net{
+var tt=t
+let secret=tt.random(32)
+let pk=tt.random(32)
+netplay.Server{t:tt,cfg:cfg,crc:netplay.crc_table(),slots:[],by_addr:Map.new(),tokens:Map.new(),left:Map.new(),secret:secret,priv_key:pk,pub_key:Bytes.of([]),events:[]}
+}
+impl[T:Transport]netplay.Server[T]{
+/// The numbers of the clients that are connected.
+pub fn clients(self)->List[Int]{
+var out:List[Int]=[]
+for(i,s)in self.slots.enumerate(){
+if s.active{
+out.push(i)
+}
+}
+out
+}
+/// Where client `id` is.
+pub fn addr_of(self,id:Int)->Opt[net.Addr]{
+if id>=0 and id<self.slots.len()and self.slots[id].active{
+some(self.slots[id].addr)
+}else{
+none
+}
+}
+/// The counters of client `id`'s connection.
+pub fn stats(self,id:Int)->Opt[netplay.Stats]{
+if id>=0 and id<self.slots.len()and self.slots[id].active{
+some(self.slots[id].sess.link.stats())
+}else{
+none
+}
+}
+/// Queues a message for client `id`.
+pub fn send(mut self,id:Int,ch:Int,data:Bytes)->Res[(),netplay.SendErr]{
+if id<0 or id>=self.slots.len()or not self.slots[id].active{
+return err(netplay.SendErr.NotConnected)
+}
+self.slots[id].sess.link.queue(ch,data)
+}
+/// Queues a message for every client; how many took it.
+pub fn broadcast(mut self,ch:Int,data:Bytes)->Int{
+var n=0
+for i in 0..self.slots.len(){
+if self.slots[i].active and self.slots[i].sess.link.queue(ch,data).is_ok(){
+n+=1
+}
+}
+n
+}
+/// Ends client `id`'s connection: it is told (three times, in case one is lost).
+pub fn disconnect(mut self,id:Int)!net{
+if id>=0 and id<self.slots.len()and self.slots[id].active{
+let g=self.slots[id].sess.frame(netplay.DISCONNECT,Bytes.of([]))
+let to=self.slots[id].addr
+for _k in 0..3{
+self.t.send_to(to,g)
+}
+self.drop_slot(id,netplay.Reason.Local,self.slots[id].sess.link.last_recv)
+}
+}
+/// `poll` at the transport's own clock.
+pub fn poll_now(mut self)->List[netplay.Event]!net{
+let now=self.t.now()
+self.poll(now)
+}
+/// One step at time `now` (milliseconds on a clock that never goes back): reads every datagram that arrived, answers,
+/// retransmits, sends what is queued and returns what happened.
+pub fn poll(mut self,now:Int)->List[netplay.Event]!net{
+loop{
+match self.t.recv_from(){
+some(got)=>{
+let(data,from)=got
+self.datagram(data,from,now)
+}
+none=>break
+}
+}
+for id in 0..self.slots.len(){
+if self.slots[id].active{
+self.slots[id].sess.link.detect_loss(now)
+if now-self.slots[id].sess.link.last_recv>=self.cfg.timeout_ms{
+self.drop_slot(id,netplay.Reason.Timeout,now)
+}else{
+for p in self.slots[id].sess.link.flush(now,self.cfg.keepalive_ms){
+let g=self.slots[id].sess.frame(netplay.DATA,p)
+self.t.send_to(self.slots[id].addr,g)
+}
+}
+}
+}
+// A player that left is remembered for a while, so that it can come back with its token.
+for e in self.left.entries(){
+if now-e.1>=self.cfg.reconnect_ms{
+self.left.remove(e.0)
+self.tokens.remove(self.slots[e.0].token)
+}
+}
+let out=self.events
+self.events=[]
+out
+}
+fn drop_slot(mut self,id:Int,why:netplay.Reason,now:Int){
+self.slots[id].active=false
+self.by_addr.remove(self.slots[id].addr.text())
+self.left.insert(id,now)
+self.events.push(netplay.Event.Disconnected(id,why))
+}
+fn cookie(self,from:net.Addr,salt:Int,bucket:Int)->Int{
+let data=Bytes.join_all([from.text().to_bytes(),netplay.le56(salt),netplay.le56(bucket)])
+netplay.trunc(crypto.hmac(crypto.Hash.Sha256,self.secret,data),7)
+}
+fn deny(mut self,to:net.Addr,salt:Int,why:Int)!net{
+var b:List[Int]=[]
+netplay.put56(mut b,salt)
+b.push(why)
+self.t.send_to(to,netplay.plain_frame(self.crc,self.cfg.protocol,netplay.DENIED,Bytes.of(b)))
+}
+fn connected(mut self,to:net.Addr,id:Int,conn:Int)!net{
+var b:List[Int]=[]
+netplay.put56(mut b,conn)
+netplay.put32(mut b,id)
+netplay.put56(mut b,self.slots[id].token)
+netplay.put56(mut b,self.slots[id].proof)
+self.t.send_to(to,netplay.plain_frame(self.crc,self.cfg.protocol,netplay.CONNECTED,Bytes.of(b)))
+}
+fn datagram(mut self,data:Bytes,from:net.Addr,now:Int){
+if data.len()<9 or netplay.get32(data,0)!=self.cfg.protocol{
+return
+}
+let kind=data[4]
+if kind==netplay.DATA or kind==netplay.DISCONNECT{
+match self.by_addr.get(from.text()){
+some(id)=>{
+match self.slots[id].sess.open(data){
+some(got)=>{
+let(k,payload)=got
+if k==netplay.DATA{
+for m in self.slots[id].sess.link.receive(payload,now){
+self.events.push(netplay.Event.Message(id,m.0,m.1))
+}
+}else{
+self.drop_slot(id,netplay.Reason.Closed,now)
+}
+}
+none=>{}
+}
+}
+none=>{}
+}
+return
+}
+match netplay.plain_open(self.crc,self.cfg.protocol,data){
+some(got)=>{
+let(k,body)=got
+if k==netplay.REQUEST and body.len()>=408{
+let salt=netplay.get56(body,0)
+if self.active_count()>=self.cfg.max_clients and not self.by_addr.contains(from.text()){
+self.deny(from,salt,1)
+return
+}
+var b:List[Int]=[]
+netplay.put56(mut b,salt)
+netplay.put56(mut b,self.cookie(from,salt,now/10000))
+let wants=body[8]==1
+if wants and self.pub_key.is_empty(){
+self.pub_key=crypto.x25519_base(self.priv_key)
+}
+b.push(if wants{1}else{0})
+self.t.send_to(from,netplay.plain_frame(self.crc,self.cfg.protocol,netplay.CHALLENGE,Bytes.join_all([Bytes.of(b),if wants{self.pub_key}else{Bytes.of([0]*32)}])))
+}else if k==netplay.RESPONSE and body.len()>=56{
+self.respond(from,body,now)
+}
+}
+none=>{}
+}
+}
+fn active_count(self)->Int{
+self.slots.count(|s|s.active)
+}
+// A response to a challenge: the cookie proves the sender can hear this server, so the client is admitted.
+fn respond(mut self,from:net.Addr,body:Bytes,now:Int){
+let salt=netplay.get56(body,0)
+let cookie=netplay.get56(body,8)
+if cookie!=self.cookie(from,salt,now/10000)and cookie!=self.cookie(from,salt,now/10000-1){
+return
+}
+let enc=body[16]==1
+if self.cfg.require_encrypt and not enc{
+self.deny(from,salt,2)
+return
+}
+let conn=salt^cookie
+let key=from.text()
+// The same client asking again (its answer was lost).
+match self.by_addr.get(key){
+some(id)=>{
+if self.slots[id].sess.conn==conn{
+self.connected(from,id,conn)
+return
+}
+self.drop_slot(id,netplay.Reason.Replaced,now)
+}
+none=>{}
+}
+let token=netplay.get56(body,49)
+var id=-1
+if token!=0{
+match self.tokens.get(token){
+some(old)=>{
+id=old
+if self.slots[old].active{
+self.by_addr.remove(self.slots[old].addr.text())
+self.slots[old].active=false
+}
+}
+none=>{}
+}
+}
+if id<0 and self.active_count()>=self.cfg.max_clients{
+self.deny(from,salt,1)
+return
+}
+let again=id>=0
+var keys:Opt[(Bytes,Bytes)]=none
+var proof=0
+if enc{
+let shared=crypto.x25519(self.priv_key,body[17..49])
+let k=netplay.derive(shared,self.cfg.psk,salt,cookie,false)
+proof=netplay.confirm(k.0)
+keys=some(k)
+}
+let session=netplay.session_new(self.cfg,self.crc,conn,keys,now)
+if again{
+self.left.remove(id)
+self.slots[id]=netplay.Slot{active:true,addr:from,sess:session,token:token,proof:proof}
+}else{
+let tok=netplay.trunc(self.t.random(7),7)
+id=self.slots.len()
+self.slots.push(netplay.Slot{active:true,addr:from,sess:session,token:tok,proof:proof})
+self.tokens.insert(tok,id)
+}
+self.by_addr.insert(key,id)
+self.connected(from,id,conn)
+self.events.push(if again{netplay.Event.Reconnected(id)}else{netplay.Event.Connected(id)})
+}
+}
+// Tests of the protocol without a transport (`siq test std.netplay`); the exchanges over a network are in `tests/shipped/netplay_sim.sq`.
+test"numbers on the wire"{
+var h:List[Int]=[]
+netplay.put32(mut h,4294967295)
+netplay.put56(mut h,72057594037927935)
+netplay.varint(mut h,300)
+netplay.varint(mut h,0)
+let b=Bytes.of(h)
+assert netplay.get32(b,0)==4294967295
+assert netplay.get56(b,4)==72057594037927935
+assert netplay.read_varint(b,12)==(300,14)
+assert netplay.read_varint(b,14)==(0,15)
+assert netplay.read_varint(Bytes.of([128,128]),0).0==-1
+assert netplay.varint_len(127)==1 and netplay.varint_len(128)==2
+}
+test"the checksum is CRC-32"{
+let t=netplay.crc_table()
+assert netplay.crc32(t,"123456789".to_bytes())==3421780262
+assert netplay.crc32(t,Bytes.of([]))==0
+}
+test"the round trip time follows RFC 6298"{
+var l=netplay.link_new(netplay.config(),netplay.crc_table(),0)
+l.rtt_sample(100)
+assert l.srtt8>>3==100 and l.rttvar4>>2==50 and l.rto==300
+l.rtt_sample(120)
+assert l.srtt8>>3==102 and l.rttvar4>>2==42 and l.rto==272
+for _i in 0..30{
+l.rtt_sample(10)
+}
+assert l.rto>=50 and l.rto<80
+}
+// Takes every datagram `from` has to send at `now`, and gives them to `to`.
+fn carry(mut from:netplay.Link,mut to:netplay.Link,now:Int)->List[(Int,Bytes)]{
+var out:List[(Int,Bytes)]=[]
+for p in from.flush(now,250){
+for m in to.receive(p,now){
+out.push(m)
+}
+}
+out
+}
+test"an ordered channel delivers in order whatever the arrival order"{
+var a=netplay.link_new(netplay.config(),netplay.crc_table(),0)
+var b=netplay.link_new(netplay.config(),netplay.crc_table(),0)
+var packets:List[Bytes]=[]
+for i in 0..6{
+assert a.queue(0,Bytes.of([i])).is_ok()
+packets=packets+a.flush(i,250)
+}
+assert packets.len()==6
+var got:List[Int]=[]
+for k in[3,1,0,5,2,4,2]{
+for m in b.receive(packets[k],10){
+got.push(m.1[0])
+}
+}
+assert got==[0,1,2,3,4,5]
+}
+test"an unordered channel delivers each message once, at once"{
+var a=netplay.link_new(netplay.config(),netplay.crc_table(),0)
+var b=netplay.link_new(netplay.config(),netplay.crc_table(),0)
+var packets:List[Bytes]=[]
+for i in 0..4{
+assert a.queue(1,Bytes.of([i])).is_ok()
+packets=packets+a.flush(i,250)
+}
+var got:List[Int]=[]
+for k in[2,0,2,3,1]{
+for m in b.receive(packets[k],10){
+got.push(m.1[0])
+}
+}
+assert got==[2,0,3,1]
+}
+test"a sequenced channel never delivers an older message after a newer one"{
+var a=netplay.link_new(netplay.config(),netplay.crc_table(),0)
+var b=netplay.link_new(netplay.config(),netplay.crc_table(),0)
+var packets:List[Bytes]=[]
+for i in 0..5{
+assert a.queue(2,Bytes.of([i])).is_ok()
+packets=packets+a.flush(i,250)
+}
+var got:List[Int]=[]
+for k in[1,0,3,2,4,3]{
+for m in b.receive(packets[k],10){
+got.push(m.1[0])
+}
+}
+assert got==[1,3,4]
+}
+test"a message of 100 KB is cut into pieces and put together in any order"{
+var a=netplay.link_new(netplay.config(),netplay.crc_table(),0)
+var b=netplay.link_new(netplay.config(),netplay.crc_table(),0)
+var v:List[Int]=[]
+for i in 0..100000{
+v.push((i*13+i/7)%256)
+}
+let big=Bytes.of(v)
+assert a.queue(0,big).is_ok()
+var packets:List[Bytes]=[]
+var t=0
+// The window opens as acknowledgements come back: carry them in both directions.
+var done:List[(Int,Bytes)]=[]
+var rounds=0
+while done.is_empty()and rounds<200{
+let ps=a.flush(t,250)
+for p in ps.reversed(){
+for m in b.receive(p,t){
+done.push(m)
+}
+}
+for p in b.flush(t,250){
+let _x=a.receive(p,t)
+}
+t+=10
+rounds+=1
+}
+assert done.len()==1 and done[0].0==0 and done[0].1==big
+assert a.packets_sent>80
+}
+test"a lost packet is sent again and the window shrinks"{
+var a=netplay.link_new(netplay.config(),netplay.crc_table(),0)
+var b=netplay.link_new(netplay.config(),netplay.crc_table(),0)
+assert a.queue(0,"important".to_bytes()).is_ok()
+let lost=a.flush(0,250)
+assert lost.len()==1
+let before=a.cwnd
+// The first datagram never arrives. Later ones do, and are acknowledged: after three of them it counts as lost.
+var important:List[Bytes]=[]
+var t=1
+for i in 0..8{
+assert a.queue(1,Bytes.of([i])).is_ok()
+for p in a.flush(t,250){
+for m in b.receive(p,t){
+if m.0==0{
+important.push(m.1)
+}
+}
+}
+for p in b.flush(t,250){
+let _x=a.receive(p,t)
+}
+t+=1
+}
+assert a.packets_lost>=1 and a.cwnd<before
+assert important==["important".to_bytes()]
+}
+test"a datagram of the connection is sealed, opened once, and refused when damaged or old"{
+let cfg=netplay.config()
+let crc=netplay.crc_table()
+let ka=Bytes.of([1]*32)
+let kb=Bytes.of([2]*32)
+var a=netplay.session_new(cfg,crc,77,some((ka,kb)),0)
+var b=netplay.session_new(cfg,crc,77,some((kb,ka)),0)
+let d1=a.frame(netplay.DATA,"first".to_bytes())
+let d2=a.frame(netplay.DATA,"second".to_bytes())
+assert b.open(d1)==some((5,"first".to_bytes()))
+assert b.open(d1).is_none()
+var bad=d2.to_list()
+bad[bad.len()-1]=(bad[bad.len()-1]+1)%256
+assert b.open(Bytes.of(bad)).is_none()
+assert b.open(d2)==some((5,"second".to_bytes()))
+assert d1.find("first".to_bytes(),0).is_none()
+var other=netplay.session_new(cfg,crc,78,some((kb,ka)),0)
+assert other.open(a.frame(netplay.DATA,"x".to_bytes())).is_none()
+// Counters far behind the newest are refused too.
+for _i in 0..300{
+let _d=a.frame(netplay.DATA,Bytes.of([]))
+}
+let newest=a.frame(netplay.DATA,"new".to_bytes())
+assert b.open(newest).is_some()
+let mut_old=netplay.session_new(cfg,crc,77,some((ka,kb)),0)
+var sender=mut_old
+let old=sender.frame(netplay.DATA,"old".to_bytes())
+assert b.open(old).is_none()
+}
+test"an unencrypted datagram has a checksum and the connection's number"{
+let cfg=netplay.config()
+let crc=netplay.crc_table()
+var a=netplay.session_new(cfg,crc,5,none,0)
+var b=netplay.session_new(cfg,crc,5,none,0)
+let d=a.frame(netplay.DATA,"hello".to_bytes())
+assert b.open(d)==some((5,"hello".to_bytes()))
+var flipped=d.to_list()
+flipped[14]=(flipped[14]+1)%256
+assert b.open(Bytes.of(flipped)).is_none()
+var c=netplay.session_new(cfg,crc,6,none,0)
+assert c.open(d).is_none()
+let bye=a.frame(netplay.DISCONNECT,Bytes.of([]))
+assert b.open(bye)==some((6,Bytes.of([])))
+assert netplay.plain_open(crc,cfg.protocol,Bytes.of([1,2,3])).is_none()
+}

@@ -1,0 +1,107 @@
+// A lockstep game over `std.netplay`, headless: the host (left paddle) and a guest (right paddle) run the same rules on
+// their own machines and send only their inputs, tagged with the frame they are for, 4 frames ahead (the input delay).
+// A frame runs when both inputs for it are there; a lost packet makes the side wait for the retransmission, which is why the
+// channel is reliable and ordered. Over a network that loses 10% of the datagrams and jitters by 60 ms both end with the same state.
+use pkg.game
+struct Side{
+frame:Int
+next:Int
+state:game.Pong
+mine:Map[Int,Int]
+theirs:Map[Int,Int]
+stalls:Int
+}
+// What a player does at `frame`: a stand-in for the keys (`who` 0 is the left paddle).
+fn script(who:Int,frame:Int)->Int{
+let phase=(frame/40+who)%3
+if phase==0{-1}else if phase==1{1}else{0}
+}
+fn input_message(frame:Int,input:Int)->Bytes{
+Bytes.of([frame&255,(frame>>8)&255,(frame>>16)&255,input+1])
+}
+impl Side{
+// Sends the inputs up to `delay` frames ahead of the frame and runs as many frames as the inputs allow.
+fn advance(mut self,who:Int,delay:Int,send:|Bytes|->()){
+while self.next<=self.frame+delay{
+let mine=script(who,self.next)
+self.mine.insert(self.next,mine)
+send(input_message(self.next,mine))
+self.next+=1
+}
+var ran=false
+while self.mine.contains(self.frame)and self.theirs.contains(self.frame){
+let a=self.mine[self.frame]
+let b=self.theirs[self.frame]
+self.state=if who==0{game.step(self.state,a,b)}else{game.step(self.state,b,a)}
+self.mine.remove(self.frame)
+self.theirs.remove(self.frame)
+self.frame+=1
+ran=true
+}
+if not ran{
+self.stalls+=1
+}
+}
+fn hear(mut self,data:Bytes){
+self.theirs.insert(data[0]|(data[1]<<8)|(data[2]<<16),data[3]-1)
+}
+}
+fn side(delay:Int)->Side{
+var s=Side{frame:0,next:delay,state:game.start(),mine:Map.new(),theirs:Map.new(),stalls:0}
+for f in 0..delay{
+s.mine.insert(f,0)
+s.theirs.insert(f,0)
+}
+s
+}
+pub fn main()!net!io{
+var cfg=netplay.sim_config()
+cfg.latency_ms=40
+cfg.jitter_ms=60
+cfg.loss_permille=100
+cfg.seed=5
+let sim=netplay.sim(cfg)
+let host_at=net.addr("10.0.0.2:7777").unwrap()
+var host=netplay.listen(sim.endpoint(host_at),netplay.config())
+var guest=netplay.connect(sim.endpoint(net.addr("10.0.0.1:5000").unwrap()),host_at,netplay.config())
+let delay=4
+var h=side(delay)
+var g=side(delay)
+var guest_id=-1
+let frames=600
+var tick=0
+// 60 frames a second: one step of the loop is 16 ms of the simulated clock.
+while(h.frame<frames or g.frame<frames)and tick<4000{
+let now=sim.now()
+for e in host.poll(now){
+match e{
+Connected(id)=>guest_id=id
+Message(_,_,data)=>h.hear(data)
+Reconnected(_)|Disconnected(_,_)=>{}
+}
+}
+for e in guest.poll(now){
+match e{
+Message(_,_,data)=>g.hear(data)
+Connected(_)|Reconnected(_)|Disconnected(_,_)=>{}
+}
+}
+if guest_id>=0 and guest.is_connected(){
+if h.frame<frames{
+h.advance(0,delay,|m|{
+let _s=host.send(guest_id,netplay.RELIABLE,m)
+})
+}
+if g.frame<frames{
+g.advance(1,delay,|m|{
+let _s=guest.send(netplay.RELIABLE,m)
+})
+}
+}
+sim.advance(16)
+tick+=1
+}
+print("host reached frame {h.frame}, guest reached frame {g.frame}")
+print("same state: {h.state==g.state}; score {h.state.score_left}:{h.state.score_right}; digest {game.digest(h.state)}")
+print("waited for the other side in {h.stalls} and {g.stalls} of {tick} ticks; {guest.stats().packets_lost} packets lost on the way")
+}

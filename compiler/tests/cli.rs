@@ -208,7 +208,7 @@ fn tests_of_library_modules_run() {
     let mut rec = Recording::open("cli/test_std");
     let dir = scratch("test-std");
     let o = siq(&dir, &["test", "std.net", "std.regex"]);
-    assert!(o.status == 0 && o.stdout.contains("std.net \"a DNS query") && o.stdout.contains("6 passed, 0 failed"), "{}", o.stdout);
+    assert!(o.status == 0 && o.stdout.contains("std.net \"a DNS query") && o.stdout.contains("8 passed, 0 failed"), "{}", o.stdout);
     rec.check("test std.net std.regex", &shown_test(&o, &dir));
     std::fs::write(dir.join("u.sq"), "use std.net\nuse std.regex\ntest \"mine\" {\n    assert net.resolve(\"1.2.3.4\").is_ok()\n}\n").unwrap();
     let o = siq(&dir, &["test", "u.sq"]);

@@ -304,3 +304,53 @@ fn check_reports_unknown_names_in_tests_of_every_kind_of_file() {
     let _ = std::fs::remove_dir_all(&one);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The native executable only (a program that needs sockets of the system: the interpreter has none yet, and the wasm module none ever).
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+fn on_native(name: &str, src: &str, want: &str) {
+    let src = lf(src);
+    let exe = common::build_exe(name, &src, &["--check-leaks"]).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let out = common::run_exe(&exe, &[]);
+    let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+    assert_eq!((out.status.code(), String::from_utf8_lossy(&out.stderr).as_ref()), (Some(0), ""), "{name}: native");
+    let got = lf(&String::from_utf8_lossy(&out.stdout));
+    if got.contains(": skipped") {
+        eprintln!("{name}: skipped: no sockets here ({})", got.trim());
+        return;
+    }
+    assert_eq!(got, lf(want), "{name}: native");
+}
+
+/// 5.12e: `std.netplay` over the simulated network, 10,000 messages at 10% loss and 100 ms of jitter, fragments of 100 KB, spoofed and
+/// damaged datagrams, timeouts, encryption, tokens, bad networks: the same lines on the interpreter, natively and in wasm.
+#[test]
+fn netplay_over_the_simulator_is_the_same_on_every_target() {
+    on_all("netplay_sim", include_str!("shipped/netplay_sim.sq"), include_str!("shipped/netplay_sim.out"));
+}
+
+/// 5.12e: public UDP: echo, timeouts, many datagrams, addresses, broadcast and multicast where the system lets them through, under tasks.
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn udp_sockets_on_the_loopback_interface() {
+    on_native("udp_loopback", include_str!("shipped/udp_loopback.sq"), include_str!("shipped/udp_loopback.out"));
+}
+
+/// 5.12e: the same netplay exchange over real UDP sockets, plain and encrypted.
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn netplay_over_real_udp_on_the_loopback_interface() {
+    on_native("netplay_udp", include_str!("shipped/netplay_udp.sq"), include_str!("shipped/netplay_udp.out"));
+}
+
+/// 5.12e: sockets are not on `--target wasm` (E0218), also for UDP; a program that only simulates builds.
+#[test]
+fn udp_is_refused_on_wasm_with_e0218() {
+    let src = "pub fn main() {\n    let _r = net.udp_bind(\"0.0.0.0:0\")\n}\n";
+    let out = common::build_target("t.sq", src, "wasm", false).expect("it has a main");
+    let errors = out.expect_err("wasm has no sockets");
+    assert!(errors.iter().any(|e| e.contains("E0218") && e.contains("std.net")), "{errors:?}");
+    let src = "pub fn main() {\n    let _t = netplay.udp(\"0.0.0.0:0\")\n}\n";
+    let out = common::build_target("t.sq", src, "wasm", false).expect("it has a main");
+    let errors = out.expect_err("wasm has no sockets");
+    assert!(errors.iter().any(|e| e.contains("E0218")), "{errors:?}");
+}

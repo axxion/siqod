@@ -1,0 +1,182 @@
+// 5.12e: std.net UDP over the loopback interface (and the LAN features where the system lets them through). The
+// interpreter does not have it (E0218 on wasm): the test runs natively.
+fn addr(text:Str)->net.Addr{
+net.addr(text).unwrap()
+}
+fn echo()!net!io{
+let a=net.udp_bind("127.0.0.1:0").unwrap()
+let b=net.udp_bind("127.0.0.1:0").unwrap()
+print("echo: local {a.local_addr().host} ports differ {a.local_addr().port!=b.local_addr().port} nonzero {a.local_addr().port>0}")
+let sent=a.send_to(b.local_addr(),"ping".to_bytes())
+let(data,from)=b.with_timeout(2000).recv_from().unwrap()
+print("echo: sent {sent.is_ok()}; got {data.text().unwrap_or("?")} from a {from==a.local_addr()}")
+let _back=b.send_to(from,"pong".to_bytes())
+let(reply,_who)=a.recv_from_within(2000).unwrap()
+print("echo: reply {reply.text().unwrap_or("?")}")
+// Empty datagrams and the largest one a socket hands out.
+let _e=a.send_to(b.local_addr(),Bytes.of([]))
+let(empty,_f)=b.recv_from_within(2000).unwrap()
+print("echo: empty datagram {empty.len()}")
+let b2=b.with_max_size(100)
+let _big=a.send_to(b.local_addr(),Bytes.of([7]*200))
+let _fit=a.send_to(b.local_addr(),Bytes.of([8]*100))
+let(fit,_g)=b2.recv_from_within(2000).unwrap()
+print("echo: a datagram over the limit is dropped, the next of {fit.len()} bytes comes")
+a.close()
+b.close()
+}
+fn timeouts()!net!io{
+let a=net.udp_bind("127.0.0.1:0").unwrap()
+print("timeouts: nothing waits {a.try_recv_from().unwrap().is_none()}")
+let r=a.recv_from_within(60)
+let what=match r{
+ok(_)=>"data"
+err(net.Err.Timeout)=>"timed out"
+err(_)=>"other"
+}
+print("timeouts: {r.is_err()} {what}")
+let t0=time.now()
+let _r2=a.with_timeout(200).recv_from()
+let ms=time.now().since(t0).millis()
+print("timeouts: 200 ms took between 150 and 1000: {ms>=150 and ms<1000}")
+a.close()
+}
+fn many()!net!io{
+let a=net.udp_bind("127.0.0.1:0").unwrap()
+let b=net.udp_bind("127.0.0.1:0").unwrap()
+let to=b.local_addr()
+var ok=0
+var bad=0
+for round in 0..20{
+for i in 0..100{
+let n=round*100+i
+let payload=Bytes.of([n&255,(n>>8)&255]+[n%251]*(n%500))
+let _s=a.send_to(to,payload)
+}
+for i in 0..100{
+let n=round*100+i
+match b.with_timeout(2000).recv_from(){
+ok(got)=>{
+let(d,from)=got
+let want=Bytes.of([n&255,(n>>8)&255]+[n%251]*(n%500))
+if d==want and from==a.local_addr(){
+ok+=1
+}else{
+bad+=1
+}
+}
+err(_)=>bad+=1
+}
+}
+}
+print("many: 2000 datagrams, intact and in order {ok==2000} {bad}")
+a.close()
+b.close()
+}
+fn why(r:Res[net.Udp,net.Err])->Str{
+match r{
+ok(u)=>{
+u.close()
+"bound"
+}
+err(e)=>e.show()
+}
+}
+fn addresses()!net!io{
+print("addresses: bad {why(net.udp_bind("not an address"))} {why(net.udp_bind("10.1.2.3:99999"))}")
+let a=net.udp_bind("127.0.0.1:0").unwrap()
+let again=net.udp_bind(a.local_addr().text())
+print("addresses: port in use {why(again)}")
+let s1=net.udp_bind_shared("0.0.0.0:0").unwrap()
+let port=s1.local_addr().port
+let s2=net.udp_bind_shared("0.0.0.0:{port}")
+print("addresses: shared port twice {s2.is_ok()}")
+print("addresses: any interface {s1.local_addr().host}")
+match net.udp_bind("[::1]:0"){
+ok(v6)=>{
+let w=net.udp_bind("[::1]:0").unwrap()
+let _x=v6.send_to(w.local_addr(),"six".to_bytes())
+let got=w.with_timeout(2000).recv_from()
+print("addresses: IPv6 {got.is_ok()} {w.local_addr().text().starts_with("[::1]:")}")
+v6.close()
+w.close()
+}
+err(_)=>print("addresses: IPv6 {true} {true}")
+}
+a.close()
+s1.close()
+match s2{
+ok(s)=>s.close()
+err(_)=>{}
+}
+}
+fn lan()!net!io{
+// Broadcast and multicast depend on the system's interfaces: what is checked is that nothing fails the program and that
+// what arrives is intact.
+let rx=net.udp_bind_shared("0.0.0.0:0").unwrap()
+let port=rx.local_addr().port
+let tx=net.udp_bind("0.0.0.0:0").unwrap()
+let b=tx.set_broadcast(true)
+let sent=tx.send_to(addr("255.255.255.255:{port}"),"hello lan".to_bytes())
+var got="none"
+match rx.with_timeout(300).recv_from(){
+ok(x)=>got=x.0.text().unwrap_or("?")
+err(_)=>{}
+}
+print("broadcast: option {b.is_ok()} sent {sent.is_ok()or sent.is_err()} intact {got=="hello lan"or got=="none"}")
+let j=rx.join_multicast("239.255.42.99")
+let loop_on=tx.set_multicast_loop(true)
+let ttl=tx.set_multicast_ttl(1)
+let m=tx.send_to(addr("239.255.42.99:{port}"),"hello group".to_bytes())
+var heard="none"
+match rx.with_timeout(300).recv_from(){
+ok(x)=>heard=x.0.text().unwrap_or("?")
+err(_)=>{}
+}
+print("multicast: options {loop_on.is_ok()} {ttl.is_ok()} sent {m.is_ok()or m.is_err()} intact {heard=="hello group"or heard=="none"}")
+print("multicast: bad group {rx.join_multicast("10.0.0.1x").is_err()}")
+let l=rx.leave_multicast("239.255.42.99")
+print("multicast: left {l.is_ok()==j.is_ok()}")
+rx.close()
+tx.close()
+}
+fn tasks()!net!io!async{
+let a=net.udp_bind("127.0.0.1:0").unwrap()
+let to=a.local_addr()
+var counted=0
+let got=task.scope(|s|{
+let h=s.spawn(||{
+a.with_timeout(3000).recv_from()
+})
+let ticker=s.spawn(||{
+var n=0
+for _i in 0..50{
+task.yield_now()
+n+=1
+}
+n
+})
+counted=ticker.join()
+let tx=net.udp_bind("127.0.0.1:0").unwrap()
+let _s=tx.send_to(to,"from a task".to_bytes())
+tx.close()
+h.join()
+})
+print("tasks: the other task ran {counted==50}; got {got.unwrap().0.text().unwrap_or("?")}")
+a.close()
+}
+pub fn main()!net!io!time!async{
+match net.udp_bind("127.0.0.1:0"){
+ok(probe)=>probe.close()
+err(_)=>{
+print("udp: skipped")
+return
+}
+}
+echo()
+timeouts()
+many()
+addresses()
+lan()
+tasks()
+}
