@@ -284,7 +284,7 @@ Use these, not loops: `xs.sum()`, `xs.prod()`, `xs.max_by(_.len())`, `xs.sort_by
 | `std.env` | `args() -> List[Str]`, `get(name) -> Opt[Str]` |
 | `std.fs` | `read_text`, `write_text`, `append_text`, `read_bytes`, `write_bytes`, `remove`, `create_dir`, `list_dir` (all `Res[_, fs.Err]`), `exists(path) -> Bool`; `read_text` fails on a file that is not valid UTF-8 (`read_bytes` reads any); `fs.Err` is `NotFound(path)`, `Denied(path)`, `Exists(path)`, `Other(path, message)` |
 | `std.time` | `now() -> time.Instant`, `elapsed(start) -> time.Duration`, `unix_millis()`, `sleep(d)` (`!time`); `time.Duration.from_secs(n)`, `d.millis()` |
-| `std.json` | `parse(text) -> Res[json.Value, json.Err]`, `print(v) -> Str`; `encode(x) -> Str`, `decode[T](text) -> Res[T, json.Err]` for types with `@derive(Json)`; `json.Value` (`Null`, `Boolean`, `Number`, `Text`, `Items`, `Fields`): `siq topic text` |
+| `std.json` | `parse(text) -> Res[json.Value, json.Err]`, `print(v) -> Str`; `encode(x) -> Str`, `decode[T](text) -> Res[T, json.Err]` for types with `@derive(Json)`; `json.Value` (`Null`, `Boolean`, `Integer`, `Number`, `Text`, `Items`, `Fields`): `siq topic text` |
 | `std.task` | `task.scope(\|s\| ...)`, `s.spawn(\|\| ...)`, `h.join()`, `task.channel()`, `xs.par_map(f)`; waiting needs `!async`: `siq topic tasks` |
 | `std.math` | `PI`, `E`, `clamp`, `sqrt`; `sin`, `vec`, `noise`: `siq topic math`; `sdf`: `siq topic sdf`; `surf`: `siq topic surf`; `art`: `siq topic art`; `plane`, `atlas`: `siq topic plane`; `asset`: `siq topic asset`; `sprite`: `siq topic sprite`; `light`: `siq topic light` |
 | `std.net` | `connect(host, port)`, `listen(host, port)`, `c.read_line()`, `write_line(s)`, `l.accept()`: `siq topic net` |
