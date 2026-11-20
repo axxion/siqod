@@ -208,11 +208,11 @@ fn the_examples_check_for_the_page_and_the_window() {
 fn the_audio_test_example_checks_and_builds() {
     let dir = common::scratch("window-audio-test");
     copy(&common::root().join("examples/audio_test"), &dir);
-    let o = common::siq_in(&dir, &["check", "src/main.sq"]);
+    let o = common::siq_in(&dir, &["check", "src/win_main.sq"]);
     assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
     if cfg!(windows) {
         let exe = dir.join("audio_test.exe");
-        let o = common::siq_in(&dir, &["build", "src/main.sq", "-o", exe.to_str().unwrap()]);
+        let o = common::siq_in(&dir, &["build", "src/win_main.sq", "-o", exe.to_str().unwrap()]);
         assert_eq!(o.status, 0, "{}", o.stderr);
     }
     let _ = std::fs::remove_dir_all(&dir);

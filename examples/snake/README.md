@@ -6,7 +6,8 @@ One game source, two programs: a browser page and a window on Windows.
 |---|---|
 | `src/game.sq` | The rules, the drawing and the key handling: plain Siqod, no page and no window in it. |
 | `src/main.sq` | The page (`std.web`, `std.audio_web`): events, local storage for the best score, sound. |
-| `src/win_app.sq`, `src/win_main.sq` | The window (`std.window`): events, a frame loop paced by the display, the picture on the window's surface. No sound yet. |
+| `src/sfx.sq` | The sounds (synthesized by `std.audio`, no asset files) and which one a frame plays; the page and the window both use it. |
+| `src/win_app.sq`, `src/win_main.sq` | The window (`std.window`): events, a frame loop paced by the display, the picture on the window's surface; sound through WASAPI (`std.audio_win`), a game controller through XInput (`std.input_win`). |
 
 ## Play it in a window (Windows)
 
@@ -16,7 +17,7 @@ snake.exe
 ```
 
 (`siq run` is the interpreter, which has no windows: build the program and run the executable.) Arrows or WASD steer, Space, Enter or a click starts,
-P pauses, F toggles fullscreen, Escape closes. The window scales its 640 by 480 picture to fit and follows the monitor's DPI.
+P pauses, F toggles fullscreen, Escape closes. With a game controller (an Xbox pad or any XInput pad): the d-pad or the left stick steers, A starts, Start starts and pauses. The sounds play through the default audio output; `snake.exe --mute` plays without sound (and a machine with no audio device is silent by itself). The window scales its 640 by 480 picture to fit and follows the monitor's DPI.
 
 ## Play it in a browser
 

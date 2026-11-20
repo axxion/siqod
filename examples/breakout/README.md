@@ -7,7 +7,8 @@ One game source, two programs: a browser page and a window on Windows.
 | `src/game.sq` | The rules (plain Siqod, with its own tests: `siq test src/game.sq`). |
 | `src/play.sq` | The drawing, the sparks and the controls: what the keys and pointer leave for a frame, and one frame of it all. Plain Siqod. |
 | `src/main.sq` | The page (`std.web`, `std.audio_web`): events, local storage for the best score, sound. |
-| `src/win_app.sq`, `src/win_main.sq` | The window (`std.window`): events, a frame loop paced by the display, the picture on the window's surface. No sound yet. |
+| `src/sfx.sq` | The sounds (synthesized by `std.audio`, no asset files) and which one an event plays; the page and the window both use it. |
+| `src/win_app.sq`, `src/win_main.sq` | The window (`std.window`): events, a frame loop paced by the display, the picture on the window's surface; sound through WASAPI (`std.audio_win`), a game controller through XInput (`std.input_win`). |
 
 ## Play it in a window (Windows)
 
@@ -17,7 +18,7 @@ breakout.exe
 ```
 
 (`siq run` is the interpreter, which has no windows: build the program and run the executable.) The mouse moves the paddle and a click launches the ball;
-the arrows or A and D move it, Space or Enter launch, P or Escape pauses, F toggles fullscreen. Close the window to quit.
+the arrows or A and D move it, Space or Enter launch, P or Escape pauses, F toggles fullscreen, M mutes. With a game controller (an Xbox pad or any XInput pad): the d-pad or the left stick moves, A launches, Start starts and pauses, and the pad rumbles when a life is lost. The sounds play through the default audio output; `breakout.exe --mute` plays without sound (and a machine with no audio device is silent by itself). Close the window to quit.
 
 ## Play it in a browser
 
