@@ -28,7 +28,8 @@ fn programs() -> Vec<PathBuf> {
     for dir in ["../examples", "tests/opt", "tests/opt_traps", "tests/heap", "tests/lib", "tests/comptime"] {
         sources(&root().join(dir), &mut files);
     }
-    files.retain(|p| !p.ends_with("errors.sq") && !p.ends_with("concurrency.sq") && !p.ends_with("http_server.sq"));
+    // `win_main.sq` of the games opens a window and plays until a person closes it.
+    files.retain(|p| !p.ends_with("errors.sq") && !p.ends_with("concurrency.sq") && !p.ends_with("http_server.sq") && !p.ends_with("win_main.sq"));
     files
 }
 
