@@ -284,6 +284,7 @@ r
 // A standalone expression from the text `lo..hi` (string interpolation).
 fn sub_expr(mut self,lo:Int,hi:Int)->ast.Expr{
 let lexed=lexer.lex_range(lexer.plain_quotes(self.src,lo,hi),lo,hi)
+let before=self.diags.len()
 for d in lexed.diags{
 self.diags.push(d)
 }
@@ -295,7 +296,40 @@ self.pos=0
 self.no_struct=false
 let e=self.expr()
 self.skip_nl()
-if not self.at("Eof"){
+let is_text=match e.kind{
+StrLit(_)=>true
+_=>false
+}
+if self.at("Colon")and not is_text{
+// `{x:.2f}`, `{x:>8}`, `{x:05}`: the format spec of other languages (6.1r). The layout is written with methods.
+let at=self.lo()
+let spec=self.src.byte_slice(self.hi(),hi)
+// The spec is not Siqod (`.2f` lexes as a number with a suffix): what the lexer said about it is dropped.
+var kept:List[diag.Diag]=[]
+for k in 0..self.diags.len(){
+if k<before or self.diags[k].lo<at{
+kept.push(self.diags[k])
+}
+}
+self.diags=kept
+var d=diag.error("E0100",at,hi,"a format spec (`:{spec}`) is not part of an interpolation: the text is laid out with methods")
+d.note("`\{x.fixed(2)\}` for `\{x:.2f\}`, `\{s.pad_left(8)\}` and `\{s.pad_right(8)\}` for `\{s:>8\}` and `\{s:<8\}` (`n.to_str()` first for a number), `\{n.to_str().zfill(3)\}` for `\{n:03\}`")
+let postfix=match e.kind{
+Ident(_)=>true
+Field{..}=>true
+TupleField{..}=>true
+Call{..}=>true
+Index{..}=>true
+_=>false
+}
+if postfix{
+match self.spec_methods(spec){
+some(methods)=>d.fix(at,hi,methods)
+none=>{}
+}
+}
+self.diags.push(d)
+}else if not self.at("Eof"){
 let found=self.describe()
 self.error_here("E0100","unexpected {found} in string interpolation")
 }
@@ -303,6 +337,80 @@ self.toks=saved_toks
 self.pos=saved_pos
 self.no_struct=saved_struct
 e
+}
+// The method calls that lay a value out as the format spec of another language does (`.2f`, `>8`, `05`, `*^7`, `?`),
+// for the fix of `{x:spec}`: none when the spec is something else.
+fn spec_methods(self,spec:Str)->Opt[Str]{
+if spec=="?"{
+return some(".show()")
+}
+let cs=spec.chars()
+var i=0
+var fill=""
+var align=""
+if cs.len()>=2 and(cs[1]=='<'or cs[1]=='>'or cs[1]=='^'){
+fill=cs[0].to_str()
+align=cs[1].to_str()
+i=2
+}else if cs.len()>=1 and(cs[0]=='<'or cs[0]=='>'or cs[0]=='^'){
+align=cs[0].to_str()
+i=1
+}
+var zero=false
+if i<cs.len()and cs[i]=='0'{
+zero=true
+i+=1
+}
+var width=-1
+while i<cs.len()and cs[i].is_digit(){
+width=(if width<0{0}else{width})*10+cs[i].digit()
+i+=1
+}
+var prec=-1
+if i<cs.len()and cs[i]=='.'{
+i+=1
+while i<cs.len()and cs[i].is_digit(){
+prec=(if prec<0{0}else{prec})*10+cs[i].digit()
+i+=1
+}
+if prec<0{
+return none
+}
+}
+var ty=""
+if i<cs.len(){
+ty=cs[i].to_str()
+i+=1
+}
+if i<cs.len()or not(ty==""or ty=="f"or ty=="d"or ty=="s")or(prec>=0 and ty=="d")or(prec>=0 and ty=="s"){
+return none
+}
+if fill=="'"or fill=="\\"or align=="^"{
+return none
+}
+var out=""
+if prec>=0{
+out=".fixed({prec})"
+}
+if width>=0{
+if prec<0{
+out=".to_str()"
+}
+if zero{
+out="{out}.zfill({width})"
+}else if fill!=""{
+let which=if align=="<"{"pad_right_with"}else{"pad_left_with"}
+out="{out}.{which}({width},'{fill}')"
+}else if align=="<"{
+out="{out}.pad_right({width})"
+}else{
+out="{out}.pad_left({width})"
+}
+}
+if out==""{
+return none
+}
+some(out)
 }
 // ------------------------------------------------------------ items
 fn starts_script_statement(self)->Bool{

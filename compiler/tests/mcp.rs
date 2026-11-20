@@ -86,7 +86,7 @@ impl Client {
 }
 
 const BROKEN: &str = "fn f()->Int{\n\"a\"\n}\nprint(f())";
-const FIXABLE: &str = "fn f(x:Int)->Float{\nx.to[Float]()+1\n}\nprint(f(2))";
+const FIXABLE: &str = "fn f()->Opt[Int]{\n5\n}\nprint(f().unwrap())";
 
 #[test]
 fn the_mcp_server_answers_what_was_recorded() {
@@ -108,7 +108,7 @@ fn the_mcp_server_answers_what_was_recorded() {
     assert!(text.contains("\"code\":\"E0400\"") && text.contains("\"fix\""), "{text}");
     // fix returns the program with the safe patches applied
     let (text, _) = c.tool("fix", &format!("{{\"source\":{}}}", json::str(FIXABLE)));
-    assert!(text.contains("1.0"), "{text}");
+    assert!(text.contains("some(5)"), "{text}");
     c.tool("fmt", &format!("{{\"source\":{}}}", json::str("fn  f( x : Int )->Int{\n    x+1\n}\nprint( f(1) )")));
     c.tool("fmt", &format!("{{\"source\":{},\"check\":true}}", json::str("fn  f( x : Int )->Int{\n    x+1\n}\nprint( f(1) )")));
     // run: output, arguments, the status of a trap with its message
@@ -221,7 +221,7 @@ fn tools_work_on_files() {
     let bp = broken.to_string_lossy().replace('\\', "/");
     let (text, _) = c.tool("fix", &format!("{{\"path\":{}}}", json::str(&bp)));
     assert!(text.contains("1 fix applied"), "{text}");
-    assert!(std::fs::read_to_string(&broken).unwrap().contains("+1.0"));
+    assert!(std::fs::read_to_string(&broken).unwrap().contains("some(5)"));
     // build writes where asked
     let out = dir.join(if cfg!(windows) { "shapes.exe" } else { "shapes_out" });
     std::fs::write(dir.join("hello.sq"), "print(\"hi\")\n").unwrap();

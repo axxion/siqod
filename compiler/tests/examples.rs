@@ -30,3 +30,29 @@ fn examples_check() {
     }
     assert!(count >= 6);
 }
+
+/// 6.1r: every example that is a program of its own (a `fn main`, not `errors.sq`) builds natively, not only checks.
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn examples_build_natively() {
+    let dir = common::root().join("examples");
+    let work = common::scratch("examples-native");
+    let mut count = 0;
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|e| e != "sq") || path.file_stem().unwrap() == "errors" {
+            continue;
+        }
+        let src = std::fs::read_to_string(&path).unwrap();
+        if !src.contains("fn main") {
+            continue;
+        }
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        let exe = work.join(format!("{}{}", path.file_stem().unwrap().to_string_lossy(), if cfg!(windows) { ".exe" } else { "" }));
+        let o = common::siq_in(&dir, &["build", &name, "-o", &exe.to_string_lossy()]);
+        assert!(o.status == 0 && exe.is_file(), "{name}: {}{}", o.stdout, o.stderr);
+        count += 1;
+    }
+    assert!(count >= 3, "{count}");
+    let _ = std::fs::remove_dir_all(&work);
+}

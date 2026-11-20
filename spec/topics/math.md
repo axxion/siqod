@@ -32,6 +32,7 @@ as methods  x.sin() cos() tan() asin() acos() atan() y.atan2(x) exp() ln() powf(
 ```
 
 - Each is within 2 units of the last place of the correctly rounded result (measured: at most 1, for `asin` and `acos` 2); `x.ln()`, `x.exp()` and `x.powf(y)` are `math.log`, `exp` and `powf`. `sqrt`, `+ - * /` are exact (IEEE).
+- An integer literal is a float where a float is wanted (`let a: Float = 3`, `x * 2`, `total += 1` on a `var total = 0` that gets floats); a value of type `Int` is not: `n.to[Float]()`.
 - `log` is the natural logarithm. `math.pow(a, b)` is for `Int`s; `Float` powers are `math.powf(x, y)` or `x.powf(y)` (`x ** y` too). `exp(x)` is `inf` above 709.78; `log(0.0)` is `-inf`, `log(-1.0)` `NaN`; nothing traps except `sqrt` of a negative number (`requires x>=0.0`).
 - `powf` follows C99: `powf(x, 0)` and `powf(1, y)` are 1; a negative `x` with a whole `y` has the sign of an odd power, with another `y` it is `NaN`.
 - `sin`, `cos`, `tan` reduce exactly for any finite argument (`sin(1e22)` is right). `fract(x)` is `x - floor(x)`, so `fract(-0.25)` is `0.75`.

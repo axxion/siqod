@@ -74,3 +74,33 @@ fn token_model_reports_both_languages() {
     let text = String::from_utf8_lossy(&out.stdout);
     assert_eq!(text.matches("tokens per task over 25 tasks").count(), 2, "{text}");
 }
+
+/// 6.1r: the reference solutions of the large set (`bench/gen/eval61_large/*/ref/siqod`, packages of several modules) check with no
+/// diagnostic and build natively: what the checker accepts, the compiler builds.
+#[test]
+fn large_references_check_and_build_natively() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../bench/gen/eval61_large");
+    // A package (`siq.toml`, `src/`) or one `main.sq`.
+    let mut tasks: Vec<_> = std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().path().join("ref/siqod")).filter(|p| p.join("siq.toml").is_file() || p.join("main.sq").is_file()).collect();
+    tasks.sort();
+    assert!(tasks.len() >= 30, "{}", tasks.len());
+    let work = common::scratch("large-refs");
+    for dir in tasks {
+        let name = dir.parent().unwrap().parent().unwrap().file_name().unwrap().to_string_lossy().to_string();
+        let file = if dir.join("siq.toml").is_file() { None } else { Some("main.sq") };
+        let with = |mut args: Vec<String>| {
+            args.extend(file.map(str::to_string));
+            args
+        };
+        let o = common::siq_in(&dir, &with(vec!["check".to_string()]).iter().map(String::as_str).collect::<Vec<_>>());
+        assert!(o.status == 0 && !o.stderr.contains("warning"), "{name}: {}{}", o.stdout, o.stderr);
+        #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+        {
+            let exe = work.join(format!("{name}{}", if cfg!(windows) { ".exe" } else { "" }));
+            let o = common::siq_in(&dir, &with(vec!["build".to_string()]).iter().map(String::as_str).chain(["-o", &exe.to_string_lossy()]).collect::<Vec<_>>());
+            assert!(o.status == 0, "{name}: {}{}", o.stdout, o.stderr);
+            assert!(exe.is_file(), "{name}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&work);
+}

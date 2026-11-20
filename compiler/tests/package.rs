@@ -598,3 +598,158 @@ fn a_module_cannot_define_a_built_in_name() {
     assert!(text(&out.stderr).contains("E0201") && text(&out.stderr).contains("`none` is a built-in name") && text(&out.stderr).contains("src/m.sq:1:"), "{}", text(&out.stderr));
     let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
 }
+
+/// 6.1r: a package's own modules are `use pkg.x`, and `use app.x` (the package's own name, which a model writes: ten of the Haiku runs of the large
+/// set) is the same import. It checked and then built as a call of a function nothing defines (E0481 natively, "not available" on the
+/// interpreter); now it is the module. A path that names no package (`use zzz.x`) is E0212 where it is written.
+#[test]
+fn the_package_name_imports_its_own_modules() {
+    let parse = "pub struct Cmd {\n    pub op: Str\n    pub a: Str\n    pub n: Int\n}\n\npub fn parse_line(line: Str) -> Res[Cmd, Str] {\n    let ws = line.split(\"\")\n    if ws.len() == 0 {\n        return err(\"empty\")\n    }\n    if ws[0] != \"open\" and ws[0] != \"close\" {\n        return err(\"unknown command\")\n    }\n    if ws.len() < 2 {\n        return err(\"bad syntax\")\n    }\n    let n = if ws.len() > 2 { ws[2].parse_int().unwrap_or(0) } else { 0 }\n    ok(Cmd { op: ws[0], a: ws[1], n: n })\n}\n\npub fn size(s: Str) -> Int {\n    s.len()\n}\n";
+    let ledger = "use app.parse\n\npub fn apply(mut accts: Map[Str, Int], c: parse.Cmd) -> Res[Unit, Str] {\n    if c.op == \"open\" {\n        if accts.contains(c.a) {\n            return err(\"account exists\")\n        }\n        accts.insert(c.a, c.n)\n        return ok(())\n    }\n    if not accts.contains(c.a) {\n        return err(\"no such account\")\n    }\n    accts.remove(c.a)\n    ok(())\n}\n";
+    let rules = "use app.parse\nuse app.ledger as l\n\npub fn fact(n: Int) -> Int {\n    if n <= 1 {\n        return parse.size(\"a\")\n    }\n    n * fact(n - 1)\n}\n\npub fn open(name: Str) -> Bool {\n    var accts: Map[Str, Int] = Map.new()\n    match parse.parse_line(\"open {name} 3\") {\n        ok(c) => l.apply(mut accts, c).is_ok()\n        err(_) => false\n    }\n}\n";
+    let main = "use app.parse\nuse app.ledger\nuse app.deep.rules as r\n\nfn run(text: Str) {\n    var accts: Map[Str, Int] = Map.new()\n    for line in text.lines() {\n        match parse.parse_line(line.trim()) {\n            ok(c) => match ledger.apply(mut accts, c) {\n                ok(_) => {}\n                err(m) => print(\"rejected: {m}\")\n            }\n            err(m) => print(\"bad: {m}\")\n        }\n    }\n    for n in accts.keys().sorted() {\n        print(\"{n} {accts[n]}\")\n    }\n    let sizes = [\"a\", \"bb\", \"ccc\"].map(parse.size)\n    print(\"{sizes} {r.fact(5)} {r.open(\"z\")}\")\n}\n\nfn main() {\n    run(\"open a 5\\nopen b 7\\nopen a 1\\nbogus\\nclose a\")\n}\n";
+    let want = "rejected: account exists\nbad: unknown command\nb 7\n[1, 2, 3] 120 true\n";
+    let pkg = package("own_name", &[("src/main.sq", main), ("src/parse.sq", parse), ("src/ledger.sq", ledger), ("src/deep/rules.sq", rules)]);
+    let out = siq(&pkg, &["check"]);
+    assert!(out.status.success() && !text(&out.stderr).contains("warning"), "{}", text(&out.stderr));
+    let out = siq(&pkg, &["run"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), want);
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    {
+        let out = siq(&pkg, &["build", "--check-leaks"]);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        let exe = pkg.join("target").join(if cfg!(windows) { "app.exe" } else { "app" });
+        let out = Command::new(&exe).output().unwrap();
+        assert_eq!(text(&out.stdout), want);
+    }
+    // The same package written with `pkg` gives the same program.
+    for f in ["src/main.sq", "src/ledger.sq", "src/deep/rules.sq"] {
+        let body = std::fs::read_to_string(pkg.join(f)).unwrap().replace("use app.", "use pkg.");
+        std::fs::write(pkg.join(f), body).unwrap();
+    }
+    let out = siq(&pkg, &["run"]);
+    assert_eq!(text(&out.stdout), want, "{}", text(&out.stderr));
+    let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
+
+    // And for wasm (no `split`: it is not there).
+    let parse = "pub fn size(s: Str) -> Int {\n    s.len()\n}\n\npub fn twice(n: Int) -> Int {\n    n * 2\n}\n";
+    let main = "use app.parse\n\nfn main() {\n    print(parse.twice(parse.size(\"abc\")))\n}\n";
+    let pkg = package("own_name_wasm", &[("src/main.sq", main), ("src/parse.sq", parse)]);
+    let out = siq(&pkg, &["build", "--target", "wasm"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(pkg.join("target").join("app.wasm").is_file(), "{}", text(&out.stdout));
+    let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
+
+    // A path that names no package: not `pkg`, not the package's own name, not a dependency, not `std`.
+    let app = "use zzz.other\nuse pkg.parse\nuse app\n\nfn main() {\n    print(parse.size(\"ab\"))\n}\n";
+    let pkg = package("no_package", &[("src/main.sq", app), ("src/parse.sq", parse)]);
+    let out = siq(&pkg, &["check", "--json"]);
+    let v = common::json::parse(&text(&out.stdout)).unwrap();
+    let found: Vec<(String, String)> = v.as_array().unwrap()[0]
+        .get("diagnostics")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| (d.get("code").and_then(common::json::Value::as_str).unwrap().to_string(), d.get("msg").and_then(common::json::Value::as_str).unwrap().to_string()))
+        .collect();
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert!(found.iter().all(|(c, _)| c == "E0212"), "{found:?}");
+    assert!(found[0].1.contains("`zzz` is neither `pkg`, `std` nor a dependency"), "{found:?}");
+    assert!(found[1].1.contains("`use app` names no module"), "{found:?}");
+    let out = siq(&pkg, &["build"]);
+    assert!(!out.status.success() && !text(&out.stderr).contains("E0481"), "{}", text(&out.stderr));
+    let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
+}
+
+/// 6.1r: a function of a module used as a value (`xs.map(parse.size)`, passed, stored, generic, through an alias) is the function: the
+/// interpreter said "not available yet" and the native backend refused it (E0481), after a clean check. Interpreter, native and wasm agree.
+#[test]
+fn module_functions_are_values() {
+    let parse = r#"pub fn size(s: Str) -> Int {
+    s.len()
+}
+
+pub fn twice(n: Int) -> Int {
+    n * 2
+}
+
+pub fn ident[T](x: T) -> T {
+    x
+}
+
+pub struct Op {
+    pub name: Str
+    pub run: |Int| -> Int
+}
+
+pub fn ops() -> List[Op] {
+    [Op { name: "twice", run: twice }, Op { name: "inc", run: |n| n + 1 }]
+}
+
+pub fn fold_with(xs: List[Int], f: |Int, Int| -> Int) -> Int {
+    var t = 0
+    for x in xs {
+        t = f(t, x)
+    }
+    t
+}
+
+fn plus(a: Int, b: Int) -> Int {
+    a + b
+}
+
+pub fn sum(xs: List[Int]) -> Int {
+    fold_with(xs, plus)
+}
+
+pub fn product(a: Int, b: Int) -> Int {
+    a * b
+}
+"#;
+    let main = r#"use pkg.parse
+use app.parse as p2
+
+fn apply(f: |Int| -> Int, n: Int) -> Int {
+    f(n)
+}
+
+fn parse_value(s: Str) -> Int {
+    s.int_or(0)
+}
+
+fn main() {
+    let sizes = ["a", "bb", "ccc"].map(parse.size)
+    print("{sizes}")
+    print("{[1, 2, 3].map(p2.twice)}")
+    print("{apply(parse.twice, 21)}")
+    let f = parse.twice
+    print("{f(4)}")
+    let g: |Str| -> Str = parse.ident
+    print("{g("x")} {[1, 2].map(parse.ident)}")
+    for op in parse.ops() {
+        print("{op.name} {(op.run)(10)}")
+    }
+    print("{parse.fold_with([1, 2, 3, 4], parse.product)} {parse.sum([1, 2, 3, 4])}")
+    print("{["1", "2"].map(parse_value)}")
+}
+"#;
+    let want = "[1, 2, 3]\n[2, 4, 6]\n42\n8\nx [1, 2]\ntwice 20\ninc 11\n0 10\n[1, 2]\n";
+    let pkg = package("module_values", &[("src/main.sq", main), ("src/parse.sq", parse)]);
+    let out = siq(&pkg, &["check"]);
+    assert!(out.status.success() && !text(&out.stderr).contains("warning"), "{}", text(&out.stderr));
+    let out = siq(&pkg, &["run"]);
+    assert_eq!(text(&out.stdout), want, "{}", text(&out.stderr));
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    {
+        let out = siq(&pkg, &["build", "--check-leaks"]);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        let exe = pkg.join("target").join(if cfg!(windows) { "app.exe" } else { "app" });
+        let out = Command::new(&exe).output().unwrap();
+        assert_eq!(text(&out.stdout), want);
+    }
+    let out = siq(&pkg, &["build", "--target", "wasm"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
+}

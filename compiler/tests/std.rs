@@ -299,7 +299,9 @@ fn foreign_declarations_and_pointers() {
     assert_eq!(codes(ok), Vec::<&str>::new());
     assert_eq!(codes("extern \"c\" {\n    fn labs(x: I32) -> I32\n}\npub fn f() -> I32 !ffi !unsafe {\n    labs(-1)\n}\n"), vec!["E0441"]);
     // Built-in names cannot be rebound.
-    assert!(codes("pub fn f() -> Int {\n    let todo = 1\n    todo\n}\n").iter().any(|c| c == "E0201"));
+    assert!(codes("pub fn f() -> Int {\n    let none = 1\n    none\n}\n").iter().any(|c| c == "E0201"));
+    // ... but `todo`, `unreachable`, `size_of` and `type_info` may name a local (6.1r: a02#3 kept its work list in `var todo`).
+    assert_eq!(codes("pub fn f() -> Int {\n    let todo = 1\n    let unreachable = 2\n    todo + unreachable\n}\n"), Vec::<&str>::new());
     // Pointers: associated functions of a built-in type.
     let out = interp("use std.io\npub fn main() !io {\n    let p: Ptr[U8] = Ptr.null()\n    io.print(\"{p.is_null()} {p.addr()}\")\n}\n").unwrap();
     assert_eq!(out, "true 0\n");

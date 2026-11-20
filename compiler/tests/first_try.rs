@@ -30,6 +30,10 @@
 //!   `sort_by_key`, a function named `asm`, types named `Ord`, `Show` and `Eq` (also built and run for `--target wasm`, `wasm.rs`)
 //! - `guesses_6_1q` (6.1q): `text.lines()` (no `\r`, no empty last piece) and the escapes of a writer of its own (`"\\n"`; also built and run
 //!   for `--target wasm`, `wasm.rs`); `tests` below: a line feed inside a text is one E0002 with the fix `\n`
+//! - `guesses_6_1r` (6.1r): an integer literal where a float is meant (`let a: Float = 3`, `a * 2`, `total += 1`), a local named `todo`,
+//!   `unreachable` or `size_of`, functions named like the private helpers of the library (`float_text`, `big_add`; also built and run for
+//!   `--target wasm`, `wasm.rs`); `tests` below: `"{}"`, a format spec (`{x:.2f}`), and what stays an error
+//! - `floats_6_1r` (6.1r): an integer literal as a float in a constant, a `requires`, a literal pattern, `comptime`, `some(1)`, a `Map` value (also on wasm)
 //! - `mixed_operators` (5.11a2): `pos += vel * dt`, `-dir`, `2.0 * v`, `v / 2.0`, `m * v`, `a * b` on matrices, `q * v`, and `Mul[Float]`,
 //!   `Mul[Money, Money] for Int`, `Neg` on types of the program
 //! - `fixed_arrays` (5.6c5f): `Array[T, N]` as a struct field and a parameter, `[a, b, c]` and `Array.fill(x)` where one is wanted, `a[i] = x`,
@@ -60,6 +64,8 @@ fn cases() -> Vec<(&'static str, &'static str, &'static str)> {
         ("guesses_6_1o", include_str!("first_try/guesses_6_1o.sq"), include_str!("first_try/guesses_6_1o.out")),
         ("guesses_6_1p", include_str!("first_try/guesses_6_1p.sq"), include_str!("first_try/guesses_6_1p.out")),
         ("guesses_6_1q", include_str!("first_try/guesses_6_1q.sq"), include_str!("first_try/guesses_6_1q.out")),
+        ("guesses_6_1r", include_str!("first_try/guesses_6_1r.sq"), include_str!("first_try/guesses_6_1r.out")),
+        ("floats_6_1r", include_str!("first_try/floats_6_1r.sq"), include_str!("first_try/floats_6_1r.out")),
         ("mixed_operators", include_str!("first_try/mixed_operators.sq"), include_str!("first_try/mixed_operators.out")),
         ("fixed_arrays", include_str!("first_try/fixed_arrays.sq"), include_str!("first_try/fixed_arrays.out")),
     ]
@@ -69,7 +75,7 @@ fn cases() -> Vec<(&'static str, &'static str, &'static str)> {
 #[test]
 fn the_guesses_check_with_zero_diagnostics() {
     for (name, src, _) in cases() {
-        if ["auto_use", "partial_effects", "bare_variant", "to_str", "closure_outer_vars", "discarded_values", "guesses_6_1l", "comparators_6_1m", "guesses_6_1n", "guesses_6_1o", "guesses_6_1p", "guesses_6_1q", "mixed_operators", "fixed_arrays"].contains(&name) {
+        if ["auto_use", "partial_effects", "bare_variant", "to_str", "closure_outer_vars", "discarded_values", "guesses_6_1l", "comparators_6_1m", "guesses_6_1n", "guesses_6_1o", "guesses_6_1p", "guesses_6_1q", "guesses_6_1r", "floats_6_1r", "mixed_operators", "fixed_arrays"].contains(&name) {
             let found = common::findings(&src.replace("
 ", "
 "));
@@ -548,8 +554,9 @@ fn what_6_1o_warns_about_and_what_stays_an_error() {
     let src = "fn main() {\n    let c = '{'\n    print(c == \"{\")\n    print(\"open {\")\n    print(\"{\\\"a\\\":1}\")\n    print(\"{\\\"k\\\": [1, {2 + 3}]}\")\n}\n";
     assert_eq!(ws(src), vec!["W0012".to_string(); 4], "{:?}", ws(src));
     assert_eq!(common::interp(src).unwrap(), "true\nopen {\n{\"a\":1}\n{\"k\": [1, 5]}\n");
-    // An empty `{}` stays an error; `{{` is not an escape and its first brace is the character.
-    assert_eq!(ws("fn main() {\n    print(\"a {} b\")\n}\n"), vec!["E0006".to_string()]);
+    // An empty `{}` is the two characters with a warning (6.1r); a count stays an error; `{{` is not an escape.
+    assert_eq!(ws("fn main() {\n    print(\"a {} b\")\n}\n"), vec!["W0013".to_string()]);
+    assert_eq!(ws("fn main() {\n    print(\"a{2,5}\")\n}\n"), vec!["E0006".to_string()]);
     // A literal takes the wanted type; a value does not.
     let ran = common::interp("fn main() {\n    let c = 'x'\n    let s = \"x\"\n    print(c == \"x\")\n    print(\"x\" == c)\n    print(s == 'x')\n    print(s != 'y')\n}\n").unwrap();
     assert_eq!(ran, "true\ntrue\ntrue\ntrue\n");
@@ -633,10 +640,12 @@ fn a_line_feed_inside_a_text_is_one_error_with_its_fix() {
 fn what_stays_an_error_with_mixed_operators() {
     let head = "use std.vec\nstruct Money { cents: Int }\nimpl Mul[Int] for Money {\n    fn mul(self, n: Int) -> Money {\n        Money { cents: self.cents * n }\n    }\n}\nimpl Mul[Money, Int] for Money {\n    fn mul(self, m: Money) -> Int {\n        self.cents * m.cents\n    }\n}\n";
     let case = |body: &str| common::codes(&format!("{head}fn main() {{\n    let v = vec.Vec3.new(1.0, 2.0, 3.0)\n    let m = Money {{ cents: 3 }}\n{body}\n}}\n")).into_iter().filter(|c| c.starts_with('E')).collect::<Vec<_>>();
-    // An integer literal for a `Float`: the fix is `.0`.
-    let d = common::check_json(&format!("{head}fn main() {{\n    let v = vec.Vec3.new(1.0, 2.0, 3.0)\n    let w = v * 2\n    print(w.x)\n}}\n"));
+    // An integer literal is the `Float` the impl takes (6.1r: it was an error whose fix was `.0`); an `Int` value is not.
+    let src = format!("{head}fn main() {{\n    let v = vec.Vec3.new(1.0, 2.0, 3.0)\n    let w = v * 2\n    print(w.x)\n}}\n");
+    assert_eq!(common::codes(&src), Vec::<String>::new());
+    assert_eq!(common::interp(&src).unwrap().trim(), "2.0");
+    let d = common::check_json(&format!("{head}fn main() {{\n    let v = vec.Vec3.new(1.0, 2.0, 3.0)\n    let n: Int = 2\n    let w = v * n\n    print(w.x)\n}}\n"));
     assert_eq!(d.len(), 1, "{d:?}");
-    assert_eq!(common::first_fix(&d[0]), ".0");
     // No impl for a text on the right, or a vector for a `Money`.
     assert_eq!(case("    let w = v * \"a\"\n    print(w.x)"), ["E0401"]);
     assert_eq!(case("    let k = m * v\n    print(k)"), ["E0401"]);
@@ -651,4 +660,124 @@ fn what_stays_an_error_with_mixed_operators() {
     // Two impls of the same operator for the same right operand.
     let dup = "struct A { n: Int }\nimpl Mul[Int] for A {\n    fn mul(self, n: Int) -> A {\n        A { n: self.n * n }\n    }\n}\nimpl Mul[Int] for A {\n    fn mul(self, n: Int) -> A {\n        A { n: self.n + n }\n    }\n}\nfn main() {\n    print(1)\n}\n";
     assert_eq!(common::codes(dup), ["E0424"]);
+}
+
+/// 6.1r: an integer literal is a float where a float is wanted (`let a: Float = 3`, `a * 2`, `total += 1`; Haiku runs wrote them), `"{}"` is
+/// the two characters (an empty JSON object, c02#2 and #3) with W0013, and a format spec of another language (`{x:.2f}`, `{n:>5}`, `{n:03}`)
+/// is E0100 with the fix that writes the layout with methods. What stays an error: an `Int` value for a `Float`.
+#[test]
+fn what_6_1r_warns_fixes_and_what_stays_an_error() {
+    let ws = |src: &str| common::codes(src);
+    // The empty braces, in a text and as a JSON object.
+    let src = "fn main() {\n    print(\"a {} b {  } c\")\n    print(\"{}\")\n}\n";
+    assert_eq!(ws(src), vec!["W0013".to_string(); 3], "{:?}", ws(src));
+    assert_eq!(common::interp(src).unwrap(), "a {} b {  } c\n{}\n");
+    let d = common::check_json(src);
+    assert_eq!(common::first_fix(&d[0]), "\\", "{d:?}");
+    // The specs: one error each, the fix is the methods; the lexer's remarks on the spec (`.2f` is a number with a suffix) are gone.
+    for (spec, fixed, want) in [
+        ("x:.2f", "x.fixed(2)", "3.14"),
+        ("n:5", "n.to_str().pad_left(5)", "    7"),
+        ("n:>5", "n.to_str().pad_left(5)", "    7"),
+        ("s:<4", "s.to_str().pad_right(4)", "ab  "),
+        ("n:03", "n.to_str().zfill(3)", "007"),
+        ("x:8.3f", "x.fixed(3).pad_left(8)", "   3.142"),
+        ("n:*>4", "n.to_str().pad_left_with(4,'*')", "***7"),
+        ("n:?", "n.show()", "7"),
+    ] {
+        let prog = |inner: &str| format!("fn main() {{\n    let x = 3.14159\n    let n = 7\n    let s = \"ab\"\n    print(\"[{{{inner}}}]\")\n}}\n");
+        let src = prog(spec);
+        assert_eq!(ws(&src), vec!["E0100".to_string()], "{spec}: {:?}", ws(&src));
+        let d = common::check_json(&src);
+        assert_eq!(d.len(), 1, "{spec}: {d:?}");
+        let (name, methods) = fixed.split_at(1);
+        assert!(spec.starts_with(name), "{spec}");
+        assert_eq!(common::first_fix(&d[0]), methods, "{spec}: {d:?}");
+        let ran = common::interp(&prog(fixed)).unwrap();
+        assert_eq!(ran, format!("[{want}]\n"), "{spec}");
+    }
+    // A spec with no fix (`*^7`) and an expression that is not a postfix one (`n + 1:.2f`): the one error, no fix.
+    for inner in ["n:*^7", "n + 1:.2f"] {
+        let src = format!("fn main() {{\n    let n = 7\n    print(\"{{{inner}}}\")\n}}\n");
+        let d = common::check_json(&src);
+        assert_eq!(d.len(), 1, "{inner}: {d:?}");
+        assert!(d[0].get("fix").and_then(|f| f.as_array()).is_some_and(|f| f.is_empty()), "{inner}: {d:?}");
+    }
+    // An integer literal is a float where a float is wanted, in every place a float can be.
+    let src = "struct P {\n    x: Float,\n}\n\nfn half(v: Float) -> Float {\n    v / 2\n}\n\nfn main() {\n    let a: Float = 3\n    var t = 0\n    t += 1.5\n    let p = P { x: 1 }\n    let l: List[Float] = [1, 2.5]\n    print(\"{a * 2} {1 + a} {t} {p.x} {l} {half(5)} {a > 2} {-4 + a}\")\n}\n";
+    assert_eq!(ws(src), Vec::<String>::new());
+    assert_eq!(common::interp(src).unwrap(), "6.0 4.0 1.5 1.0 [1.0, 2.5] 2.5 true -1.0\n");
+    // An integer literal stays an integer where nothing wants a float.
+    assert_eq!(common::interp("fn main() {\n    let n = 7\n    print(\"{n / 2} {n * 2}\")\n}\n").unwrap(), "3 14\n");
+    // A value of type `Int` is not a literal: a `Float` is not made of it (`.to[Float]()` is the conversion), and the other way round.
+    let c = ws("fn main() {\n    let n: Int = 3\n    let f: Float = n\n    print(f)\n}\n");
+    assert_eq!(c, vec!["E0400".to_string()], "{c:?}");
+    let c = ws("fn main() {\n    let x = 2.5\n    let n: Int = x\n    print(n)\n}\n");
+    assert_eq!(c, vec!["E0400".to_string()], "{c:?}");
+    let c = ws("fn main() {\n    let xs = [1, 2, 3]\n    let a = 2.5\n    print(xs[a])\n}\n");
+    assert!(!c.is_empty(), "{c:?}");
+}
+
+/// 6.1r: a program's own function or constant named like any top-level function of `core` or `prelude` (their private helpers too:
+/// `float_text`, `big_mul`) is the program's own, and the other library modules' names change nothing. One generated program defines a
+/// function for every top-level function name in `compiler/std/*.sq` and a constant for every constant, calls each, and prints the sum.
+#[test]
+fn functions_named_like_the_helpers_of_the_library_build_and_run() {
+    let dir = common::root().join("compiler/std");
+    let mut names: Vec<String> = Vec::new();
+    let mut consts: Vec<String> = Vec::new();
+    let mut files: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
+    files.sort();
+    for f in files {
+        if f.extension().is_none_or(|e| e != "sq") {
+            continue;
+        }
+        for line in std::fs::read_to_string(&f).unwrap().lines() {
+            let line = line.strip_prefix("pub(pkg) ").or_else(|| line.strip_prefix("pub ")).unwrap_or(line);
+            let ident = |rest: &str| rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect::<String>();
+            if let Some(rest) = line.strip_prefix("fn ") {
+                let n = ident(rest);
+                // The name the program prints with and the built-in ones, which cannot be redefined.
+                let reserved = ["main", "print", "ok", "err", "some", "none", "panic", "todo", "unreachable", "asm", "embed", "size_of", "type_info"];
+                if !n.is_empty() && !names.contains(&n) && !reserved.contains(&n.as_str()) {
+                    names.push(n);
+                }
+            } else if let Some(rest) = line.strip_prefix("const ") {
+                let n = ident(rest);
+                if !n.is_empty() && n.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_') && !consts.contains(&n) {
+                    consts.push(n);
+                }
+            }
+        }
+    }
+    assert!(names.len() > 500, "{}", names.len());
+    let mut src = String::new();
+    let mut want: u64 = 0;
+    for (i, n) in names.iter().enumerate() {
+        src += &format!("fn {n}(x: Int) -> Int {{\n    x + {i}\n}}\n\n");
+        want += 1 + i as u64;
+    }
+    for (i, n) in consts.iter().enumerate() {
+        src += &format!("const {n}: Int = {i}\n\n");
+        want += i as u64;
+    }
+    src += "fn main() {\n    var t = 0\n";
+    for n in &names {
+        src += &format!("    t += {n}(1)\n");
+    }
+    for n in &consts {
+        src += &format!("    t += {n}\n");
+    }
+    src += "    print(\"{t}\")\n}\n";
+    let found = common::findings(&src);
+    assert!(found.is_empty(), "{found:?}");
+    let ran = common::interp(&src).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(ran.trim(), want.to_string());
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    {
+        let exe = common::build_exe("library_names", &src, &["--check-leaks"]).unwrap_or_else(|e| panic!("{e}"));
+        let out = common::run_exe(&exe, &[]);
+        let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), want.to_string(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
 }
