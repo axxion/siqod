@@ -258,6 +258,7 @@ fn the_examples_build_for_every_desktop_target_with_their_own_backend() {
             assert_eq!(contains(&bytes, "objc_msgSend") && contains(&bytes, "AppKit"), mac, "{example} {target}: the macOS backend");
             assert!(windows || !contains(&bytes, "user32"), "{example} {target}: user32");
             assert!(mac || !contains(&bytes, "objc_msgSend"), "{example} {target}: objc");
+            assert!(windows || !(contains(&bytes, "ole32") || contains(&bytes, "xinput1_4") || contains(&bytes, "avrt")), "{example} {target}: the Windows sound and pad backends");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
