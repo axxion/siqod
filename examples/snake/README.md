@@ -1,6 +1,6 @@
 # Snake
 
-One game source, two programs: a browser page and a window on Windows.
+One game source, two programs: a browser page and a window on the desktop (Windows, macOS).
 
 | File | What it is |
 |---|---|
@@ -9,12 +9,21 @@ One game source, two programs: a browser page and a window on Windows.
 | `src/sfx.sq` | The sounds (synthesized by `std.audio`, no asset files) and which one a frame plays; the page and the window both use it. |
 | `src/win_app.sq`, `src/win_main.sq` | The window (`std.window`): events, a frame loop paced by the display, the picture on the window's surface; sound through WASAPI (`std.audio_win`), a game controller through XInput (`std.input_win`). |
 
-## Play it in a window (Windows)
+## Play it in a window (Windows, macOS)
 
 ```
 siq build src/win_main.sq -o snake.exe
 snake.exe
 ```
+
+On a Mac (Apple Silicon) the same entry builds with `--target macos` (cross-built from any host, the Mac only runs it; `siq build` on the Mac needs no flag):
+
+```
+siq build src/win_main.sq --target macos -o snake
+./snake            # from Terminal, in the logged-in desktop session
+```
+
+The window is AppKit through the Objective-C runtime (the macOS backend of `std.window`): the picture is a layer of the view, a Retina screen gives the 2x ratio, and Command-Q or the close button closes it.
 
 (`siq run` is the interpreter, which has no windows: build the program and run the executable.) Arrows or WASD steer, Space, Enter or a click starts,
 P pauses, F toggles fullscreen, Escape closes. With a game controller (an Xbox pad or any XInput pad): the d-pad or the left stick steers, A starts, Start starts and pauses. The sounds play through the default audio output; `snake.exe --mute` plays without sound (and a machine with no audio device is silent by itself). The window scales its 640 by 480 picture to fit and follows the monitor's DPI.

@@ -28,6 +28,23 @@ fn copy(from: &Path, to: &Path) {
     }
 }
 
+/// Whether this host has a backend of `std.window` to run (the examples and the library build for the others from any host).
+///
+/// On macOS a program started over ssh has no window server session (a window cannot be made there, and AppKit may abort instead of
+/// answering), so the tests that make windows skip with a note when `SSH_CONNECTION` is set, unless `SIQ_WINDOW_TESTS=1`; run them from a
+/// Terminal window in the logged-in session (`tests/window/mac_verify.sh`).
+fn desktop() -> bool {
+    if cfg!(target_os = "macos") {
+        return std::env::var_os("SIQ_WINDOW_TESTS").is_some() || std::env::var_os("SSH_CONNECTION").is_none();
+    }
+    cfg!(windows)
+}
+
+/// The file that posts keys and mouse events to the window on this host, as `src/post.sq` of a driver's package.
+fn post_file() -> String {
+    window_file(if cfg!(windows) { "post_windows.sq" } else { "post_mac.sq" })
+}
+
 fn window_file(name: &str) -> String {
     std::fs::read_to_string(common::root().join("compiler/tests/window").join(name)).unwrap().replace("\r\n", "\n")
 }
@@ -43,7 +60,7 @@ fn package(tag: &str, main: &str) -> std::path::PathBuf {
 
 /// Builds `file` of `dir` natively and runs it; the output, or `None` (and a note) when the program found no desktop.
 fn build_and_run(dir: &Path, file: &str) -> Option<String> {
-    let exe = dir.join("window_test.exe");
+    let exe = dir.join(if cfg!(windows) { "window_test.exe" } else { "window_test" });
     let built = common::siq_in(dir, &["build", file, "-o", exe.to_str().unwrap()]);
     assert_eq!(built.status, 0, "{}", built.stderr);
     let ran = common::output_within(&mut std::process::Command::new(&exe).current_dir(dir)).unwrap();
@@ -58,13 +75,14 @@ fn build_and_run(dir: &Path, file: &str) -> Option<String> {
 
 #[test]
 fn a_window_shows_its_surface_and_answers_events() {
-    if !cfg!(windows) {
-        eprintln!("skipped: std.window has a Windows backend only so far (5.6h1)");
+    if !desktop() {
+        eprintln!("skipped: no desktop session here (std.window has Windows and macOS backends so far; on a Mac run tests/window/mac_verify.sh in Terminal)");
         return;
     }
-    let dir = package("window-surface", &window_file("surface.sq"));
+    let dir = package("window-surface", &window_file(if cfg!(windows) { "surface.sq" } else { "mac_surface.sq" }));
+    std::fs::write(dir.join("src/post.sq"), post_file()).unwrap();
     let Some(out) = build_and_run(&dir, "src/main.sq") else { return };
-    assert_eq!(out, window_file("expected.txt"));
+    assert_eq!(out, window_file(if cfg!(windows) { "expected.txt" } else { "expected_mac.txt" }));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -72,8 +90,8 @@ fn a_window_shows_its_surface_and_answers_events() {
 /// still replaces it (the word was `time`'s once, and the clock read the window's address).
 #[test]
 fn a_window_and_the_clock_do_not_share_a_word() {
-    if !cfg!(windows) {
-        eprintln!("skipped: std.window has a Windows backend only so far (5.6h1)");
+    if !desktop() {
+        eprintln!("skipped: no desktop session here (std.window has Windows and macOS backends so far; on a Mac run tests/window/mac_verify.sh in Terminal)");
         return;
     }
     let dir = package("window-time", &window_file("with_time.sq"));
@@ -86,6 +104,7 @@ fn play(example: &str, driver: &str, want: &[&str]) {
     let dir = common::scratch(&format!("window-{example}"));
     copy(&common::root().join("examples").join(example), &dir);
     std::fs::write(dir.join("src/drive.sq"), window_file(driver)).unwrap();
+    std::fs::write(dir.join("src/post.sq"), post_file()).unwrap();
     let Some(out) = build_and_run(&dir, "src/drive.sq") else { return };
     let got: Vec<&str> = out.lines().collect();
     assert_eq!(got, want, "{out}");
@@ -94,8 +113,8 @@ fn play(example: &str, driver: &str, want: &[&str]) {
 
 #[test]
 fn snake_plays_in_a_window() {
-    if !cfg!(windows) {
-        eprintln!("skipped: std.window has a Windows backend only so far (5.6h1)");
+    if !desktop() {
+        eprintln!("skipped: no desktop session here (std.window has Windows and macOS backends so far; on a Mac run tests/window/mac_verify.sh in Terminal)");
         return;
     }
     play("snake", "snake_drive.sq", &["ok title", "ok start", "ok right", "ok down", "ok paused", "done"]);
@@ -103,8 +122,8 @@ fn snake_plays_in_a_window() {
 
 #[test]
 fn breakout_plays_in_a_window() {
-    if !cfg!(windows) {
-        eprintln!("skipped: std.window has a Windows backend only so far (5.6h1)");
+    if !desktop() {
+        eprintln!("skipped: no desktop session here (std.window has Windows and macOS backends so far; on a Mac run tests/window/mac_verify.sh in Terminal)");
         return;
     }
     play("breakout", "breakout_drive.sq", &["ok title", "ok serve", "ok mouse", "ok arrow", "ok launch", "ok brick", "ok paused", "ok resumed", "picture true", "done"]);
@@ -216,4 +235,30 @@ fn the_audio_test_example_checks_and_builds() {
         assert_eq!(o.status, 0, "{}", o.stderr);
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn contains(haystack: &[u8], needle: &str) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle.as_bytes())
+}
+
+/// One entry file for every desktop system (5.6h4): the library picks the backend of the build's target when the program is lowered, so the
+/// examples build for Windows, macOS and Linux from any host, each output has the calls of its own system's backend and none of the other's
+/// (a Linux program has no window code: `open` answers `err`).
+#[test]
+fn the_examples_build_for_every_desktop_target_with_their_own_backend() {
+    for example in ["snake", "breakout"] {
+        let dir = common::scratch(&format!("window-targets-{example}"));
+        copy(&common::root().join("examples").join(example), &dir);
+        for (target, windows, mac) in [("windows", true, false), ("macos", false, true), ("linux", false, false), ("linux-arm64", false, false)] {
+            let out = dir.join(format!("out-{target}"));
+            let o = common::siq_in(&dir, &["build", "src/win_main.sq", "--target", target, "-o", out.to_str().unwrap()]);
+            assert_eq!(o.status, 0, "{example} {target}: {}{}", o.stdout, o.stderr);
+            let bytes = std::fs::read(&out).unwrap();
+            assert_eq!(contains(&bytes, "user32") && contains(&bytes, "CreateWindowExW"), windows, "{example} {target}: the Windows backend");
+            assert_eq!(contains(&bytes, "objc_msgSend") && contains(&bytes, "AppKit"), mac, "{example} {target}: the macOS backend");
+            assert!(windows || !contains(&bytes, "user32"), "{example} {target}: user32");
+            assert!(mac || !contains(&bytes, "objc_msgSend"), "{example} {target}: objc");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

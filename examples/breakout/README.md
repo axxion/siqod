@@ -1,6 +1,6 @@
 # Breakout
 
-One game source, two programs: a browser page and a window on Windows.
+One game source, two programs: a browser page and a window on the desktop (Windows, macOS).
 
 | File | What it is |
 |---|---|
@@ -10,12 +10,21 @@ One game source, two programs: a browser page and a window on Windows.
 | `src/sfx.sq` | The sounds (synthesized by `std.audio`, no asset files) and which one an event plays; the page and the window both use it. |
 | `src/win_app.sq`, `src/win_main.sq` | The window (`std.window`): events, a frame loop paced by the display, the picture on the window's surface; sound through WASAPI (`std.audio_win`), a game controller through XInput (`std.input_win`). |
 
-## Play it in a window (Windows)
+## Play it in a window (Windows, macOS)
 
 ```
 siq build src/win_main.sq -o breakout.exe
 breakout.exe
 ```
+
+On a Mac (Apple Silicon) the same entry builds with `--target macos` (cross-built from any host, the Mac only runs it; `siq build` on the Mac needs no flag):
+
+```
+siq build src/win_main.sq --target macos -o breakout
+./breakout            # from Terminal, in the logged-in desktop session
+```
+
+The window is AppKit through the Objective-C runtime (the macOS backend of `std.window`): the picture is a layer of the view, a Retina screen gives the 2x ratio, and Command-Q or the close button closes it.
 
 (`siq run` is the interpreter, which has no windows: build the program and run the executable.) The mouse moves the paddle and a click launches the ball;
 the arrows or A and D move it, Space or Enter launch, P or Escape pauses, F toggles fullscreen, M mutes. With a game controller (an Xbox pad or any XInput pad): the d-pad or the left stick moves, A launches, Start starts and pauses, and the pad rumbles when a life is lost. The sounds play through the default audio output; `breakout.exe --mute` plays without sound (and a machine with no audio device is silent by itself). Close the window to quit.
