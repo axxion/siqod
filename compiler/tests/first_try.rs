@@ -164,7 +164,8 @@ fn what_the_native_backend_cannot_compile_has_a_code() {
 }
 ";
     let err = common::build_exe("unknown_index", src, &[]).expect_err("the index of an unknown type is not compiled");
-    assert!(err.contains("error[E0481]") && err.contains("siq explain E0481"), "{err}");
+    // Since 6.8c the checker refuses it first, as a type nothing decides (E0489); before, the backend said E0481.
+    assert!(err.contains("error[E0489]") || (err.contains("error[E0481]") && err.contains("siq explain E0481")), "{err}");
 }
 
 /// 6.1k: what stays an error. A closure the callee keeps holds a copy (E0483); the receiver or another argument of the
