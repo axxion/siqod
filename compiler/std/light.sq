@@ -480,6 +480,8 @@ lamps:List[light.Lamp]
 psteps:Int
 fs:Buf[F64]
 fp:Buf[F64]
+fsi:Buf[Int]
+fpi:Buf[Int]
 snow:Float
 wet:Float
 rain:Float
@@ -512,6 +514,8 @@ var sdist=4.6/ly
 if sdist>sc.dist{
 sdist=sc.dist
 }
+let fs=light.ftable(sc.steps)
+let fp=light.ftable(sc.point_steps)
 let ex=sc.exposure
 var lamps:List[light.Lamp]=[]
 for p in sc.points{
@@ -529,7 +533,7 @@ let ovc=vec.smoothstep(0.45,0.9,wth.cloud)
 let over=1.0-0.85*ovc
 let dayk=vec.smoothstep(0.0,0.3,s.elevation)
 let dark=(1.0-0.3*wth.cloud)*(1.0+0.9*ovc*dayk)
-light.Prep{w:fr.w,h:fr.h,zoom:sc.zoom,scale:cam.scale,tx:cam.target.x,ty:cam.target.y,tz:cam.target.z,rx:cam.right.x,ry:cam.right.y,rz:cam.right.z,ux:cam.up.x,uy:cam.up.y,uz:cam.up.z,vx:cam.toward.x,vy:cam.toward.y,vz:cam.toward.z,sun_on:sun_on,lx:s.dir.x,ly:s.dir.y,lz:s.dir.z,sr:s.color.x*ex*over,sg:s.color.y*ex*over,sb:s.color.z*ex*over,ssx:sx*cam.scale,ssy:-sy*cam.scale,ssz:sz,sdist:sdist,steps:sc.steps,fs:light.ftable(sc.steps),fp:light.ftable(sc.point_steps),soft:sc.soft,bias:sc.bias,thick:sc.thick,ar:s.sky.x*ex*dark,ag:s.sky.y*ex*dark,ab:s.sky.z*ex*dark,hr:s.horizon.x,hg:s.horizon.y,hb:s.horizon.z,lamps:lamps,psteps:sc.point_steps,snow:wth.snow,wet:wth.wet,rain:wth.rain,cloud:wth.cloud,fog:wth.fog,wind:wth.wind,time:sc.time,seed:sc.seed,exposure:ex,ground:ground,kind:sc.look.kind,paper:sc.look.paper,rgb:sc.look.palette.rgb,edge:(1.5/cam.scale*2048.0).round().to[Int]()+1,m:sc.mt,pal:sc.pt}
+light.Prep{w:fr.w,h:fr.h,zoom:sc.zoom,scale:cam.scale,tx:cam.target.x,ty:cam.target.y,tz:cam.target.z,rx:cam.right.x,ry:cam.right.y,rz:cam.right.z,ux:cam.up.x,uy:cam.up.y,uz:cam.up.z,vx:cam.toward.x,vy:cam.toward.y,vz:cam.toward.z,sun_on:sun_on,lx:s.dir.x,ly:s.dir.y,lz:s.dir.z,sr:s.color.x*ex*over,sg:s.color.y*ex*over,sb:s.color.z*ex*over,ssx:sx*cam.scale,ssy:-sy*cam.scale,ssz:sz,sdist:sdist,steps:sc.steps,fs:fs,fp:fp,fsi:light.fixtable(fs),fpi:light.fixtable(fp),soft:sc.soft,bias:sc.bias,thick:sc.thick,ar:s.sky.x*ex*dark,ag:s.sky.y*ex*dark,ab:s.sky.z*ex*dark,hr:s.horizon.x,hg:s.horizon.y,hb:s.horizon.z,lamps:lamps,psteps:sc.point_steps,snow:wth.snow,wet:wth.wet,rain:wth.rain,cloud:wth.cloud,fog:wth.fog,wind:wth.wind,time:sc.time,seed:sc.seed,exposure:ex,ground:ground,kind:sc.look.kind,paper:sc.look.paper,rgb:sc.look.palette.rgb,edge:(1.5/cam.scale*2048.0).round().to[Int]()+1,m:sc.mt,pal:sc.pt}
 }
 // OKLab (L, a, b) of the sRGB colour of three bytes, from the tables.
 fn oklab(m:light.Maths,r:Int,g:Int,b:Int)->(Float,Float,Float){
@@ -614,36 +618,48 @@ t[i]=u*(0.55+0.45*u)
 }
 t
 }
+// The same places in 16.16 fixed point, which the march of `shadow` steps with.
+fn fixtable(ft:Buf[F64])->Buf[Int]{
+var t:Buf[Int]=Buf.new(ft.len())
+for i in 0..ft.len(){
+t[i]=(ft[i]*65536.0).round().to[Int]()
+}
+t
+}
 // A cheap hash of a pixel to 0..1, to start the shadow rays at different places along the ray (no banding).
 fn jit(x:Int,y:Int)->Float{
 (light.ihash(x,y)&1023).to[Float]()*0.0009765625
 }
-// The share of the light that reaches the point at pixel `(fx, fy)` and depth `z` (metres) along the ray whose whole length on the screen is
-// `(dx, dy)` pixels and `dz` metres of depth, sampled at `n` places (the first one started `j` of a step in): the ray is blocked where the depth
-// plane has a surface nearer to the camera than the ray, by less than `thick` metres; the edge of the shadow is `soft` per metre of ray
-// (`len` is the ray's length in metres). The samples lie closer together near the receiver.
-fn shadow(dep:Buf[U16],w:Int,h:Int,fx:Float,fy:Float,z:Float,dx:Float,dy:Float,dz:Float,len:Float,ft:Buf[F64],n:Int,j:Float,soft:Float,bias:Float,thick:Float)->Float{
+// The share of the light that reaches the point at pixel `(x, y)` (its centre) and depth `zi` (in 1/65536 metres) along the ray whose whole length on the
+// screen is `(dx, dy)` pixels and `dz` metres of depth, sampled at `n` places (`ft`, and `fi` the same in 16.16 fixed point; the first one started `j`
+// of a step in): the ray is blocked where the depth plane has a surface nearer to the camera than the ray, by less than `thick` metres; the edge of the
+// shadow is `soft` per metre of ray (`len` is the ray's length in metres). The samples lie closer together near the receiver. The march is in integers:
+// a position is in 1/65536 pixel and a depth in 1/65536 metre, so a step is three multiplications and shifts and no conversion from a `Float`; only the
+// share of a sample that does block is worked out in floats.
+fn shadow(dep:Buf[U16],w:Int,h:Int,x:Int,y:Int,zi:Int,dx:Float,dy:Float,dz:Float,len:Float,ft:Buf[F64],fi:Buf[Int],n:Int,j:Float,soft:Float,bias:Float,thick:Float)->Float{
 var occ=0.0
 let jm=0.8+0.4*j
+let px0=(x*2+1)<<15
+let py0=(y*2+1)<<15
+let dxi=(dx*jm*65536.0).to[Int]()
+let dyi=(dy*jm*65536.0).to[Int]()
+let dzi=(dz*jm*65536.0).to[Int]()
+let bi=(bias*65536.0).to[Int]()
+let ti=(thick*65536.0).to[Int]()
 for i in 0..n{
-let f=ft[i]*jm
-let px=fx+dx*f
-let py=fy+dy*f
-if px<0.0 or py<0.0{
-break
-}
-let ix=px.to[Int]()
-let iy=py.to[Int]()
-if ix>=w or iy>=h{
+let f=fi[i]
+let ix=(px0+((dxi*f)>>16))>>16
+let iy=(py0+((dyi*f)>>16))>>16
+if ix<0 or iy<0 or ix>=w or iy>=h{
 break
 }
 let d=dep[iy*w+ix].to[Int]()
 if d==0{
 continue
 }
-let diff=(d-32768).to[Float]()*0.00048828125-(z+dz*f)-bias
-if diff>0.0 and diff<thick{
-let o=diff/(soft*len*f+0.06)
+let diff=((d-32768)<<5)-(zi+((dzi*f)>>16))-bi
+if diff>0 and diff<ti{
+let o=diff.to[Float]()*0.0000152587890625/(soft*len*(ft[i]*jm)+0.06)
 if o>occ{
 occ=if o>1.0{1.0}else{o}
 if occ>=1.0{
@@ -805,7 +821,7 @@ let ndl=nx*p.lx+ny*p.ly+nz*p.lz
 if ndl>0.0{
 sun_k=ndl
 if p.steps>0{
-sun_k=sun_k*light.shadow(bd.dep,w,p.h,fx,fy,z,p.ssx*p.sdist,p.ssy*p.sdist,p.ssz*p.sdist,p.sdist,p.fs,p.steps,light.jit(x,y),p.soft,p.bias,p.thick)
+sun_k=sun_k*light.shadow(bd.dep,w,p.h,x,y,(dz-32768)*32,p.ssx*p.sdist,p.ssy*p.sdist,p.ssz*p.sdist,p.sdist,p.fs,p.fsi,p.steps,light.jit(x,y),p.soft,p.bias,p.thick)
 }
 if p.cloud>0.0{
 sun_k=sun_k*(1.0-0.55*light.cloud_cover(p,wx,wz))
@@ -867,7 +883,7 @@ if p.psteps>0 and att>0.004{
 let sx=(dx*p.rx+dy*p.ry+dzz*p.rz)*p.scale
 let sy=-(dx*p.ux+dy*p.uy+dzz*p.uz)*p.scale
 let sz=dx*p.vx+dy*p.vy+dzz*p.vz
-att=att*light.shadow(bd.dep,w,p.h,fx,fy,z,sx,sy,sz,d,p.fp,p.psteps,light.jit(x+k*17,y),0.1,0.07,1.4)
+att=att*light.shadow(bd.dep,w,p.h,x,y,(dz-32768)*32,sx,sy,sz,d,p.fp,p.fpi,p.psteps,light.jit(x+k*17,y),0.1,0.07,1.4)
 }
 pr+=l.cr*att
 pg+=l.cg*att
@@ -1162,6 +1178,8 @@ q.rgb=rgb
 q.ground=light.copyu(p.ground)
 q.fs=light.copyf(p.fs)
 q.fp=light.copyf(p.fp)
+q.fsi=light.copyi(p.fsi)
+q.fpi=light.copyi(p.fpi)
 q
 }
 // One band: the rows of art pixels `b * BAND` on, lit, given the look and upscaled by the zoom, as pixels.
