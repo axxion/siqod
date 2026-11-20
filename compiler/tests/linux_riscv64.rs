@@ -188,8 +188,8 @@ fn programs_run_on_linux_riscv64_like_on_the_interpreter() {
     for path in programs() {
         let text = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
         let name = path.file_stem().unwrap().to_string_lossy().to_string();
-        // The HTTP server example serves until it is stopped; C needs a library.
-        if name == "http_server" || text.contains("extern \"c\"") {
+        // The servers (`http_server`, `netplay_echo/src/server`) serve until they are stopped; C needs a library.
+        if name == "http_server" || name == "server" || text.contains("extern \"c\"") {
             continue;
         }
         let Some(Ok(image)) = executable(&text, &format!("{name}.sq"), "linux-riscv64", true, false) else { continue };
