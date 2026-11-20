@@ -1,0 +1,231 @@
+//! 6.10d: `bench "name" { ... }` blocks and `siq bench`: the block is checked like a `test`, `siq test` leaves it alone and lists it, `siq bench`
+//! builds the program natively and prints the median, the minimum, the 95th percentile and the deviation of the time of one iteration and the
+//! allocations and bytes of one, `--save` and `--compare` tell a slowdown from noise, and `black_box` keeps a computation from being removed.
+//! The timings are of a machine that runs other tests: the checks have wide margins.
+
+#![cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+
+mod common;
+
+use common::json::{self, Value};
+
+fn json_of(out: &common::Out) -> Value {
+    json::parse(out.stdout.trim()).unwrap_or_else(|| panic!("not JSON:\n{}\n{}", out.stdout, out.stderr))
+}
+
+fn num(v: &Value, key: &str) -> f64 {
+    match v.get(key) {
+        Some(Value::Num(x)) => *x,
+        other => panic!("{key}: {other:?} in {v:?}"),
+    }
+}
+
+fn bench_named<'a>(doc: &'a Value, name: &str) -> &'a Value {
+    doc.get("benches").and_then(|b| b.as_array()).unwrap().iter().find(|b| b.get("name").and_then(|n| n.as_str()) == Some(name)).unwrap_or_else(|| panic!("no bench {name} in {doc:?}"))
+}
+
+const LOOPS: &str = r#"fn sum_to(n: Int) -> Int {
+    var s = 0
+    for i in 0..n {
+        s += i * i % 7
+    }
+    s
+}
+
+fn make(n: Int) -> List[Int] {
+    var xs: List[Int] = []
+    for i in 0..n {
+        xs.push(i)
+    }
+    xs
+}
+
+fn main() {
+    print("main is not run by siq bench")
+}
+
+bench "sum 1000" {
+    bench.black_box(sum_to(bench.black_box(SIZE)))
+}
+
+bench "make 100" {
+    bench.black_box(make(100))
+}
+
+test "a test beside the benchmarks" {
+    assert sum_to(10) == 19
+}
+"#;
+
+fn loops(size: u32) -> String {
+    LOOPS.replace("SIZE", &size.to_string())
+}
+
+/// The time of one iteration of the benchmark `name` in the document `siq bench --json` prints, in nanoseconds.
+fn median_of(doc: &Value, name: &str) -> f64 {
+    num(bench_named(doc, name), "median_ns")
+}
+
+#[test]
+fn a_bench_of_a_known_loop_matches_the_same_loop_timed_directly() {
+    // The same loop, timed by a program of its own: the time of `sum_to(1000)` over many calls.
+    let direct_src = r#"use std.time
+
+fn sum_to(n: Int) -> Int {
+    var s = 0
+    for i in 0..n {
+        s += i * i % 7
+    }
+    s
+}
+
+fn main() {
+    var total = 0
+    let t0 = time.now()
+    for k in 0..400000 {
+        total += sum_to(1000 + k % 2)
+    }
+    let ns = time.elapsed(t0).nanos()
+    print("{ns / 400000} {total}")
+}
+"#;
+    let exe = common::build_exe("direct_loop", direct_src, &[]).unwrap();
+    let mut best_direct = f64::MAX;
+    for _ in 0..3 {
+        let o = common::run_exe(&exe, &[]);
+        let text = String::from_utf8_lossy(&o.stdout).to_string();
+        let ns: f64 = text.split_whitespace().next().unwrap().parse().unwrap();
+        best_direct = best_direct.min(ns);
+    }
+    let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+    let dir = common::program("bench_loop.sq", &loops(1000));
+    let mut best_bench = f64::MAX;
+    for _ in 0..3 {
+        let o = common::siq_in(&dir, &["bench", "bench_loop.sq", "--json", "--millis", "150", "--filter", "sum 1000"]);
+        assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+        let doc = json_of(&o);
+        let b = bench_named(&doc, "sum 1000");
+        assert!(num(b, "samples") >= 10.0 && num(b, "iters") >= 1.0, "{b:?}");
+        let (min, med, p95) = (num(b, "min_ns"), num(b, "median_ns"), num(b, "p95_ns"));
+        assert!(min <= med && med <= p95 && num(b, "mad_ns") >= 0.0, "{b:?}");
+        best_bench = best_bench.min(med);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    let ratio = best_bench / best_direct;
+    assert!(ratio > 0.6 && ratio < 1.6, "bench {best_bench:.1} ns/op, timed directly {best_direct:.1} ns/op: ratio {ratio:.2}");
+}
+
+#[test]
+fn compare_tells_a_deliberate_slowdown_from_the_same_program() {
+    // The machine runs other tests, so its speed changes from one run to the next by a factor of two or three: the slowdown is a loop eight
+    // times as long, which no load hides; a program against its own baseline is only checked to say something.
+    let dir = common::program("bench_compare.sq", &loops(1000));
+    let o = common::siq_in(&dir, &["bench", "bench_compare.sq", "--save", "before", "--filter", "sum", "--millis", "150"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("saved") && dir.join("target/bench/before.json").exists(), "{}", o.stdout);
+    let o = common::siq_in(&dir, &["bench", "bench_compare.sq", "--compare", "before", "--json", "--filter", "sum", "--millis", "150"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    let doc = json_of(&o);
+    let again = bench_named(&doc, "sum 1000");
+    assert!(["same", "regression", "improvement"].contains(&again.get("verdict").and_then(|v| v.as_str()).unwrap()), "{again:?}");
+    assert!(num(again, "baseline_ns") > 0.0, "{again:?}");
+    // A loop eight times as long: a regression the intervals tell, with a change of hundreds of percent.
+    std::fs::write(dir.join("bench_compare.sq"), loops(8000)).unwrap();
+    let o = common::siq_in(&dir, &["bench", "bench_compare.sq", "--compare", "before", "--json", "--filter", "sum", "--millis", "150"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    let doc = json_of(&o);
+    let slow = bench_named(&doc, "sum 1000");
+    assert_eq!(slow.get("verdict").and_then(|v| v.as_str()), Some("regression"), "{slow:?}");
+    assert!(num(slow, "change_pct") > 200.0, "{slow:?}");
+    assert_eq!(num(&doc, "regressions"), 1.0, "{doc:?}");
+    // `--fail` makes it the status; the text form says it too.
+    let o = common::siq_in(&dir, &["bench", "bench_compare.sq", "--compare", "before", "--fail", "--filter", "sum", "--millis", "150"]);
+    assert_eq!(o.status, 1, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("regression") && o.stdout.contains("1 regressions against before"), "{}", o.stdout);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn allocations_and_bytes_per_operation_are_counted() {
+    let dir = common::program("bench_alloc.sq", &loops(100));
+    let o = common::siq_in(&dir, &["bench", "bench_alloc.sq", "--json", "--millis", "100"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    let doc = json_of(&o);
+    let make = bench_named(&doc, "make 100");
+    // A list grown by `push` from empty to 100: 7 allocations of doubling sizes.
+    assert!((num(make, "allocs_per_op") - 7.0).abs() < 0.5, "{make:?}");
+    assert!(num(make, "bytes_per_op") > 1000.0, "{make:?}");
+    let sum = bench_named(&doc, "sum 1000");
+    assert!(num(sum, "allocs_per_op") < 0.5, "{sum:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn black_box_keeps_a_computation_from_being_removed() {
+    let src = r#"fn sum_to(n: Int) -> Int {
+    var s = 0
+    for i in 0..n {
+        s += i * i % 7
+    }
+    s
+}
+
+bench "dropped" {
+    sum_to(5000)
+}
+
+bench "kept" {
+    bench.black_box(sum_to(bench.black_box(5000)))
+}
+"#;
+    let dir = common::program("bench_box.sq", src);
+    let o = common::siq_in(&dir, &["bench", "bench_box.sq", "--json", "--millis", "100"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    let doc = json_of(&o);
+    let dropped = median_of(&doc, "dropped");
+    let kept = median_of(&doc, "kept");
+    assert!(kept > 20.0 * dropped.max(0.1), "dropped {dropped} ns, kept {kept} ns");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn siq_test_lists_but_does_not_run_benchmarks_and_siq_bench_filters_and_lists() {
+    let dir = common::program("bench_list.sq", &loops(10));
+    let o = common::siq_in(&dir, &["test", "bench_list.sq"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("\"a test beside the benchmarks\"") && !o.stdout.contains("sum 1000") && o.stdout.ends_with("1 passed, 0 failed\n"), "{}", o.stdout);
+    let o = common::siq_in(&dir, &["test", "bench_list.sq", "--list"]);
+    assert!(o.stdout.contains("bench \"sum 1000\"") && o.stdout.contains("bench \"make 100\"") && o.stdout.contains("test \"a test beside"), "{}", o.stdout);
+    // `bench --list` names what would run; a filter keeps some.
+    let o = common::siq_in(&dir, &["bench", "bench_list.sq", "--list", "--filter", "make"]);
+    assert_eq!((o.status, o.stdout.as_str()), (0, "make 100\n"), "{}", o.stderr);
+    let o = common::siq_in(&dir, &["bench", "bench_list.sq", "--filter", "no such bench"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(!o.stdout.contains("ns/op"), "{}", o.stdout);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_bench_body_is_checked_like_a_test_in_every_kind_of_file() {
+    // A single file, and a package whose bench is in a module that `main` does not import.
+    let bad = "bench \"x\" {\n    nosuchname(3)\n}\nfn main() {\n}\n";
+    let dir = common::program("bench_bad.sq", bad);
+    let o = common::siq_in(&dir, &["check", "bench_bad.sq"]);
+    assert_eq!(o.status, 1, "{}{}", o.stdout, o.stderr);
+    assert!(o.stderr.contains("E0200") && o.stderr.contains("nosuchname"), "{}", o.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+    let pkg = common::scratch("bench_pkg");
+    std::fs::create_dir_all(pkg.join("src")).unwrap();
+    std::fs::write(pkg.join("siq.toml"), "[package]\nname = \"benchpkg\"\nversion = \"0.1.0\"\nedition = \"2027\"\n").unwrap();
+    std::fs::write(pkg.join("src/main.sq"), "fn main() {\n    print(\"hi\")\n}\n").unwrap();
+    std::fs::write(pkg.join("src/speed.sq"), "pub fn double(x: Int) -> Int {\n    x * 2\n}\n\nbench \"double\" {\n    bench.black_box(double(bench.black_box(21)))\n}\n").unwrap();
+    let o = common::siq_in(&pkg, &["bench", "--json", "--millis", "50"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    let doc = json_of(&o);
+    assert!(median_of(&doc, "double") >= 0.0);
+    // The baseline of a package is under its own `target/bench`.
+    let o = common::siq_in(&pkg, &["bench", "--save", "one", "--millis", "50"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(pkg.join("target/bench/one.json").exists());
+    let _ = std::fs::remove_dir_all(&pkg);
+}

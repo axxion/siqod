@@ -77,6 +77,8 @@ pub struct RuntimeOptions{
 pub check_leaks:Bool
 // The program starts threads: allocation finds the block of the thread, output takes a lock.
 pub threads:Bool
+// Where in the data the allocator counts its allocations and the bytes (two words), or -1: `siq bench` and `siq profile` read them.
+pub count_at:Int
 }
 // r8 = the allocator block of the running thread: the runtime's data, or, once threads run, the block of the
 // slot whose stack holds rsp (Linux, macOS) or the thread's TLS value (Windows; 0 for the main thread).
@@ -260,6 +262,22 @@ a.shift_ri(x64.SH_SHR,B64,RDX,shift)
 a.alu_ri(x64.ALU_AND,B64,RDX,0x3F)
 a.alu_ri(x64.ALU_OR,B64,RDX,0x80)
 a.store(B8,x64.mem_base(RAX,off),RDX)
+}
+// Counts an allocation of `size` bytes (in a register) in the words at `count_at`, when the program asks for them. Clobbers r11.
+fn count_alloc(mut a:x64.Asm,count_at:Int,size:Int,threads:Bool){
+if count_at<0{
+return
+}
+if threads{
+a.mov_rr(B64,R11,size)
+a.lock_add(x64.mem_data(count_at),1)
+a.lock_xadd(x64.mem_data(count_at+8),R11)
+}else{
+a.alu_mi(x64.ALU_ADD,B64,x64.mem_data(count_at),1)
+a.load(B64,R11,x64.mem_data(count_at+8))
+a.alu_rr(x64.ALU_ADD,B64,R11,size)
+a.store(B64,x64.mem_data(count_at+8),R11)
+}
 }
 fn bump_live(mut a:x64.Asm,delta:Int){
 a.load(B64,R11,x64.mem_data(D_LIVE))
@@ -1808,7 +1826,7 @@ emit_linux_shim(mut a)
 }else{
 emit_x64_shim(mut a)
 }
-emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,log,quit,opts.threads)
+emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,log,quit,opts.threads,opts.count_at)
 entry
 }
 // Emit the Linux entry point and runtime routines; returns the entry label.
@@ -1918,7 +1936,7 @@ a.jmp(crash)
 if a.arm or a.rv{
 emit_linux_shim(mut a)
 }
-emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,-1,-1,opts.threads)
+emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,-1,-1,opts.threads,opts.count_at)
 entry
 }
 // x86-64 system calls the Linux runtime makes that keep their arguments on AArch64 Linux: (x86-64 number,
@@ -2075,7 +2093,7 @@ a.ret()
 // `print`, `trap`, `alloc` and `free` over Linux system calls.
 // With `log` (not -1) output goes to the Android log routine at that label and a trap ends at `quit` (rdi: the
 // status) instead of the process.
-fn emit_linux_routines(mut a:x64.Asm,rt:Runtime,mut strings:Strings,newline:Int,prefix:Int,oom:Int,crash:Int,log:Int,quit:Int,threads:Bool){
+fn emit_linux_routines(mut a:x64.Asm,rt:Runtime,mut strings:Strings,newline:Int,prefix:Int,oom:Int,crash:Int,log:Int,quit:Int,threads:Bool,count_at:Int){
 // print(rdi: Str)
 a.align(16,0xCC)
 a.bind(rt.print)
@@ -2207,6 +2225,7 @@ a.jmp(bump)
 a.bind(have)
 a.store(B64,x64.mem_base(RAX,0),RCX)
 bump_block_live(mut a,1)
+count_alloc(mut a,count_at,RDX,threads)
 a.lea(RAX,x64.mem_base(RAX,16))
 a.ret()
 // Large block: its own mapping.
@@ -2221,6 +2240,7 @@ a.store_imm(B64,x64.mem_base(RAX,0),LARGE)
 a.store(B64,x64.mem_base(RAX,8),RSI)
 thread_block(mut a,threads,false)
 bump_block_live(mut a,1)
+count_alloc(mut a,count_at,RSI,threads)
 a.lea(RAX,x64.mem_base(RAX,16))
 a.ret()
 a.bind(fail)
@@ -2704,7 +2724,7 @@ emit_shim(mut a,opts.threads)
 if app>=0{
 emit_ios_log(mut a,log,quit,app,formats[0],formats[1])
 }
-emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,log,quit,opts.threads)
+emit_linux_routines(mut a,rt,mut strings,newline,prefix,oom,crash,log,quit,opts.threads,opts.count_at)
 entry
 }
 // macOS: `r` bytes fewer taken from the system (atomically when threads run). Clobbers `t`.
@@ -3634,6 +3654,7 @@ a.jmp(bump)
 a.bind(have)
 a.store(B64,x64.mem_base(RAX,0),RCX)
 bump_block_live(mut a,1)
+count_alloc(mut a,opts.count_at,RDX,opts.threads)
 a.lea(RAX,x64.mem_base(RAX,16))
 a.ret()
 // Large block: its own allocation, the size kept in the header.
@@ -3655,6 +3676,7 @@ a.store_imm(B64,x64.mem_base(RAX,0),LARGE)
 a.store(B64,x64.mem_base(RAX,8),RDX)
 thread_block(mut a,opts.threads,true)
 bump_block_live(mut a,1)
+count_alloc(mut a,opts.count_at,RDX,opts.threads)
 a.lea(RAX,x64.mem_base(RAX,16))
 a.ret()
 a.bind(fail)

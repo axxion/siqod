@@ -426,6 +426,22 @@ _=>return false
 "time.sys_sleep"=>return true
 "task.sys_now"=>return true
 "task.sys_pause"=>return true
+"bench.sys_opaque"=>return types.vector_lane(t0).is_none()
+"bench.sys_allocs"=>return true
+"bench.sys_alloc_bytes"=>return true
+"prof.sys_allocs"=>return true
+"prof.sys_count"=>return true
+"prof.sys_poll"=>return true
+"prof.sys_alloc_bytes"=>return true
+"prof.sys_due"=>return true
+"prof.sys_arm"=>return true
+"prof.sys_stripe"=>return true
+"prof.sys_area"=>return true
+"prof.sys_trace"=>return true
+"prof.sys_lock"=>return true
+"prof.sys_frame"=>return true
+"prof.sys_clock"=>return true
+"prof.frame"=>return true
 "panic"=>return str0
 _=>{}
 }
@@ -658,7 +674,7 @@ return 2
 if name.ends_with(".to")or is_wrap(name){
 return 0
 }
-if name.starts_with("memo.")or name.starts_with("pair.")or name.starts_with("sys.fake")or name.starts_with("sys.set_fake"){
+if name.starts_with("bench.sys_")or name.starts_with("prof.sys_")or name=="prof.frame"or name.starts_with("memo.")or name.starts_with("pair.")or name.starts_with("sys.fake")or name.starts_with("sys.set_fake"){
 return 0
 }
 for n in["Str.byte_len","Str.byte_at","Char.code","Char.from_code_unchecked","List.sum","Float.bits","F32.bits","Float.from_bits","Bytes.len","Bytes.byte_at"]{
@@ -1810,6 +1826,12 @@ ClsVec(_)=>{}
 }
 }
 }
+// The poll of a profiled program branches on the counter's flags (`block`).
+IBuiltin(n,_)=>{
+if n=="prof.sys_due"{
+elided.set(c,true)
+}
+}
 _=>{}
 }
 }
@@ -2054,6 +2076,11 @@ frame:Int
 rets:Map[Int,Int]
 // No frame pointer: nothing lives in the frame (no spills, no `concat` parts, no stack arguments).
 frameless:Bool
+// A program built by `siq profile` (it calls `prof.sys_due`): every function has a frame, so that the frame pointers chain the
+// callers of a sample, and the entry of the program ends the chain with a zero frame pointer.
+profiling:Bool
+// The label of the stub the polls of a profiled program call (`emit_prof_stub`), or -1.
+stub:Int
 // Integer constants (see `analyze`), values that need no code, and the out-of-line paths emitted
 // after the function.
 has_imm:List[Bool]
@@ -2323,6 +2350,15 @@ v
 }
 // The word of the data area where the scheduler of `std.task` keeps its state (`task.sys_global`), after
 // the runtime's data.
+// The bytes of the profiler's area of the data: control words (below), the samples waiting to be written and the frame times.
+const PROF_AREA=262144
+// The control words come first: 64 stripes of 64 bytes (the counter, the polls it was armed with, the time of the last look and of
+// the last sample of a thread), then the lock, then (from `PROF_HEAD`) the words `prof.sys_area` gives.
+const PROF_STRIPES=64
+const PROF_HEAD=4160
+// The word (of the area `prof.sys_area` gives) where the ring of frame times starts, and how many it holds.
+const PROF_RING=16448
+const PROF_FRAMES=2048
 fn task_word()->Int{
 runtime.DATA_SIZE
 }
@@ -2569,7 +2605,7 @@ stack_params=true
 }
 }
 self.fsave=al.slots+concat_parts+lane_slots
-self.frameless=self.fsave+al.saved_f.len()==0 and not stack_params
+self.frameless=self.fsave+al.saved_f.len()==0 and not stack_params and not self.profiling
 // A function of plain arithmetic never calls anything, so it needs no aligned stack.
 var simple=true
 for b in self.order{
@@ -2612,6 +2648,10 @@ let arm=self.a.arm
 self.a.fn_entry()
 if arm{
 steps.push((self.a.pos(),dwarf.Step.SRet(8)))
+}
+if self.profiling and self.f.name=="entry_main"{
+// The root of the frame pointers' chain.
+self.a.mov_ri(RBP,0)
 }
 if not self.frameless{
 self.a.push(RBP)
@@ -3174,6 +3214,13 @@ cond=self.compare(op,x,y,int_signed(it))
 }
 ClsFloat=>{}
 ClsVec(_)=>{}
+}
+}
+IBuiltin(n,_)=>{
+if n=="prof.sys_due"{
+let at=self.memo_table("prof.area",PROF_AREA)
+self.poll_count(at)
+cond=x64.CC_LE
 }
 }
 _=>{}
@@ -5136,6 +5183,124 @@ self.a.jcc(x64.CC_L,shared)
 self.a.alu_mi(x64.ALU_ADD,B64,x64.mem_base(r,0),1)
 self.a.bind(back)
 }
+// One poll's look at the counter: one less, the flags say whether it has run out (is zero or below: threads share the
+// counter and write it without a lock, so a count may be missed, and a stale write may put it below zero).
+fn poll_count(mut self,at:Int){
+if self.threads{
+self.stripe_of(at,RCX)
+self.a.alu_mi(x64.ALU_SUB,B64,x64.mem_base(RCX,0),1)
+}else{
+self.a.alu_mi(x64.ALU_SUB,B64,x64.mem_data(at),1)
+}
+}
+// The address (in `r`) of the words of the running thread: one of 64 lines of 64 bytes, chosen by where its stack is (the stacks
+// of threads are 8 MiB slots on Linux and macOS, and elsewhere apart by at least 128 KiB), so that threads do not write the
+// same line. A collision only shares a count. Clobbers rdx and the flags.
+fn stripe_of(mut self,at:Int,r:Int){
+self.a.mov_rr(B64,r,RSP)
+self.a.mov_rr(B64,RDX,RSP)
+self.a.shift_ri(x64.SH_SHR,B64,r,17)
+self.a.shift_ri(x64.SH_SHR,B64,RDX,23)
+self.a.alu_rr(x64.ALU_XOR,B64,r,RDX)
+self.a.alu_ri(x64.ALU_AND,B64,r,PROF_STRIPES-1)
+self.a.shift_ri(x64.SH_SHL,B64,r,6)
+self.a.lea(RDX,x64.mem_data(at))
+self.a.alu_rr(x64.ALU_ADD,B64,r,RDX)
+}
+// The stub of the polls (`prof.sys_poll`): it is called like a function, saves what the code of a function may hold in registers
+// (the integer registers a function does not preserve, and all the vector ones), calls `prof.sample` with the offset of the
+// poll in the code, and gives the registers back; so the poll's slow path does not make the values around it live across a call.
+fn emit_prof_stub(mut self,sample:Int){
+self.a.align(16,204)
+self.a.bind(self.stub)
+self.a.fn_entry()
+self.a.push(RBX)
+self.a.push(RAX)
+// The return address into the function that polled is above the two pushes.
+self.a.load(B64,RAX,x64.mem_base(RSP,16))
+self.a.mov_rr(B64,RBX,RSP)
+self.a.alu_ri(x64.ALU_AND,B64,RSP,-16)
+var saved:List[Int]=[RCX,RDX,RSI,RDI,R8,R9,R10,R11]
+if self.a.arm{
+for r in[16,17,18,19,20,21]{
+saved.push(r)
+}
+}
+for r in saved{
+self.a.push(r)
+}
+self.a.alu_ri(x64.ALU_SUB,B64,RSP,256)
+for i in 0..16{
+self.a.movdqu_store(x64.mem_base(RSP,16*i),i)
+}
+self.a.mov_rr(B64,RDI,RAX)
+self.a.lea(RDX,x64.Mem.MLabel(self.rt.code))
+self.a.alu_rr(x64.ALU_SUB,B64,RDI,RDX)
+self.a.call_fn(self.labels[sample])
+for i in 0..16{
+self.a.movdqu_load(i,x64.mem_base(RSP,16*i))
+}
+self.a.alu_ri(x64.ALU_ADD,B64,RSP,256)
+for r in saved.reversed(){
+self.a.pop(r)
+}
+self.a.mov_rr(B64,RSP,RBX)
+self.a.pop(RAX)
+self.a.pop(RBX)
+self.a.ret()
+}
+// `prof.sys_frame(d)`: the offset from the start of the code of the return address of the frame `d` levels above the one the
+// profiler's `sample` runs in (0: the poll's own site, 1: its function's call, ...), or 0 when the chain of frame pointers ends
+// sooner (a link that does not go up, or by more than 16 MiB, ends it too). With a negative `d`: the frame pointer where the
+// chain ends, which tells the threads apart.
+fn prof_frame(mut self,v:Int,d:Int){
+let walk=self.a.new_label()
+let up=self.a.new_label()
+let root=self.a.new_label()
+let here=self.a.new_label()
+let zero=self.a.new_label()
+let done=self.a.new_label()
+self.load(RCX,d)
+self.a.mov_rr(B64,RAX,RBP)
+self.a.test_rr(B64,RCX,RCX)
+self.a.jcc(x64.CC_S,root)
+self.a.bind(walk)
+self.a.test_rr(B64,RCX,RCX)
+self.a.jcc(x64.CC_E,here)
+self.a.load(B64,RDX,x64.mem_base(RAX,0))
+self.a.alu_rr(x64.ALU_CMP,B64,RDX,RAX)
+self.a.jcc(x64.CC_BE,zero)
+self.a.mov_rr(B64,R10,RDX)
+self.a.alu_rr(x64.ALU_SUB,B64,R10,RAX)
+self.a.alu_ri(x64.ALU_CMP,B64,R10,1<<24)
+self.a.jcc(x64.CC_A,zero)
+self.a.mov_rr(B64,RAX,RDX)
+self.a.alu_ri(x64.ALU_SUB,B64,RCX,1)
+self.a.jmp(walk)
+self.a.bind(here)
+self.a.load(B64,RAX,x64.mem_base(RAX,8))
+self.a.lea(RDX,x64.Mem.MLabel(self.rt.code))
+self.a.alu_rr(x64.ALU_SUB,B64,RAX,RDX)
+// An address below the code (the system's thread start) is no frame of the program.
+self.a.test_rr(B64,RAX,RAX)
+self.a.jcc(x64.CC_NS,done)
+self.a.jmp(zero)
+self.a.bind(root)
+self.a.bind(up)
+self.a.load(B64,RDX,x64.mem_base(RAX,0))
+self.a.alu_rr(x64.ALU_CMP,B64,RDX,RAX)
+self.a.jcc(x64.CC_BE,done)
+self.a.mov_rr(B64,R10,RDX)
+self.a.alu_rr(x64.ALU_SUB,B64,R10,RAX)
+self.a.alu_ri(x64.ALU_CMP,B64,R10,1<<24)
+self.a.jcc(x64.CC_A,done)
+self.a.mov_rr(B64,RAX,RDX)
+self.a.jmp(up)
+self.a.bind(zero)
+self.a.mov_ri(RAX,0)
+self.a.bind(done)
+self.store(v,RAX)
+}
 // A library operation of the native backend.
 // Inline `asm`, as `inline_asm` of `codegen.rs`: the operands in r8, r9, r10, r11, rsi, rdi (in order), the
 // instructions through the encoder (so the AArch64 translation takes them too), the result in rax.
@@ -5915,7 +6080,7 @@ self.call_rt(tr,slice(args,0,1))
 // The trace of the call (like the static traps have), so that a failing `assert` names its function and line.
 self.site(0)
 }
-"fs.sys_read"|"fs.sys_write"|"fs.sys_write_bytes"|"fs.exists"|"fs.sys_remove"|"fs.sys_rename"|"fs.sys_sync"|"fs.sys_stat"|"fs.sys_create_dir"|"fs.sys_list_dir"|"env.sys_args"|"env.sys_get"|"time.sys_monotonic"|"time.sys_wall"|"time.sys_sleep"|"task.sys_now"|"task.sys_pause"=>{
+"fs.sys_read"|"fs.sys_write"|"fs.sys_write_bytes"|"fs.exists"|"fs.sys_remove"|"fs.sys_rename"|"fs.sys_sync"|"fs.sys_stat"|"fs.sys_create_dir"|"fs.sys_list_dir"|"env.sys_args"|"env.sys_get"|"time.sys_monotonic"|"time.sys_wall"|"time.sys_sleep"|"task.sys_now"|"task.sys_pause"|"prof.sys_clock"=>{
 // Without an operating system there is one thread: the scheduler's pauses between looks for work (which only
 // threads take) are nothing.
 if name=="task.sys_pause"and is_freestanding(self.target){
@@ -5925,7 +6090,7 @@ return
 }
 let s=self.sy
 var target=s.env_get
-if name=="time.sys_monotonic"or name=="task.sys_now"{
+if name=="time.sys_monotonic"or name=="task.sys_now"or name=="prof.sys_clock"{
 target=s.monotonic
 }else if name=="time.sys_wall"{
 target=s.wall
@@ -5955,6 +6120,103 @@ target=s.args
 self.uses_sys=true
 self.call_rt(target,args)
 self.store(v,RAX)
+}
+"bench.sys_opaque"=>{
+// `black_box`: the value as it is, which the optimizer does not know. A heap value gets the reference the copy is.
+let x=args[0]
+match self.class(x){
+ClsFloat=>{
+self.fload(FSCRATCH,x)
+self.fstore(v,FSCRATCH)
+}
+_=>{
+self.load(RAX,x)
+if self.is_heap(self.f.ty(x)){
+self.dup_inline(RAX)
+}
+self.store(v,RAX)
+}
+}
+}
+"bench.sys_allocs"|"bench.sys_alloc_bytes"|"prof.sys_allocs"|"prof.sys_alloc_bytes"=>{
+let at=self.memo_table("alloc.counts",16)
+self.a.load(B64,RAX,x64.mem_data(at+if name.ends_with("sys_allocs"){0}else{8}))
+self.store(v,RAX)
+}
+"prof.sys_count"=>{}
+"prof.sys_poll"=>{
+// The slow path of a poll: the stub keeps every register and calls `prof.sample` with this place.
+if self.stub<0{
+self.stub=self.a.new_label()
+}
+self.a.call_fn(self.stub)
+self.site(0)
+}
+"prof.sys_due"=>{
+// The poll of a profiled program: one more look, and true when the count armed by `prof.sys_arm` has run out. The
+// counter is the first word of the area; a program that never armed it sees it go below zero and stay there.
+let at=self.memo_table("prof.area",PROF_AREA)
+self.poll_count(at)
+self.a.setcc(x64.CC_LE,RAX)
+self.a.movzx_rr(x64.Size.B8,RAX,RAX)
+self.store(v,RAX)
+}
+"prof.sys_arm"=>{
+let at=self.memo_table("prof.area",PROF_AREA)
+self.load(RAX,args[0])
+if self.threads{
+self.stripe_of(at,RCX)
+self.a.store(B64,x64.mem_base(RCX,0),RAX)
+}else{
+self.a.store(B64,x64.mem_data(at),RAX)
+}
+}
+"prof.sys_stripe"=>{
+let at=self.memo_table("prof.area",PROF_AREA)
+if self.threads{
+self.stripe_of(at,RAX)
+}else{
+self.a.lea(RAX,x64.mem_data(at))
+}
+self.store(v,RAX)
+}
+"prof.sys_area"=>{
+// The words after the control words (counter, lock): the profiler's own.
+let at=self.memo_table("prof.area",PROF_AREA)
+self.a.lea(RAX,x64.mem_data(at+PROF_HEAD))
+self.store(v,RAX)
+}
+"prof.sys_trace"=>{
+self.a.lea(RAX,x64.Mem.MLabel(self.rt.trace))
+self.store(v,RAX)
+}
+"prof.sys_lock"=>{
+// 1: take the lock (true when it was free), 0: let it go.
+let at=self.memo_table("prof.area",PROF_AREA)
+self.load(RAX,args[0])
+self.a.xchg(x64.mem_data(at+PROF_HEAD-64),RAX)
+self.a.test_rr(B64,RAX,RAX)
+self.a.setcc(x64.CC_E,RAX)
+self.a.movzx_rr(x64.Size.B8,RAX,RAX)
+self.store(v,RAX)
+}
+"prof.sys_frame"=>self.prof_frame(v,args[0])
+"prof.frame"=>{
+// A frame of `window.frame_loop` started at the microsecond in the argument: noted in the ring of the profiler's area (the
+// word count is word 7, the ring starts at word `PROF_RING`), when the program is profiled and the ring is not full.
+if self.profiling{
+let at=self.memo_table("prof.area",PROF_AREA)
+let skip=self.a.new_label()
+self.load(RAX,args[0])
+self.a.load(B64,RCX,x64.mem_data(at+PROF_HEAD+8*7))
+self.a.alu_ri(x64.ALU_CMP,B64,RCX,PROF_FRAMES)
+self.a.jcc(x64.CC_AE,skip)
+self.a.lea(RDX,x64.mem_data(at+PROF_HEAD+8*PROF_RING))
+self.a.store(B64,x64.mem_indexed(RDX,RCX,8,0),RAX)
+self.a.alu_ri(x64.ALU_ADD,B64,RCX,1)
+self.a.store(B64,x64.mem_data(at+PROF_HEAD+8*7),RCX)
+self.a.bind(skip)
+}
 }
 "Ptr.null"=>{
 self.a.mov_ri(RAX,0)
@@ -7953,7 +8215,7 @@ let hl=runtime.new_helpers(mut a)
 let sy=sys.new_sys(mut a)
 let nt=netsys.new_net(mut a)
 let th=threads.new_threads(mut a)
-var g=Gen{cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],saved_f:[],fsave:0,blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,has_imm:[],imm:[],elided:[],cold:[],use_rt:rt,rt:runtime.Runtime{print:0,eprint:0,write:0,exit:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0},h:hl,funcs:funcs,drops:[],pending_drops:[],shares:[],pending_shares:[],threads:false,th:th,uses_threads:false,thunks:[],pending_thunks:[],cthunks:[],pending_cthunks:[],uses_callbacks:false,ind:-1,unit_variants:[],sy:sy,uses_sys:false,uses_buf:false,uses_fakes:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],files:[],index:0,at:0,no_overflow:[],consts:[],ends:Map.new(),unique:[],lane_base:0,leaf:none}
+var g=Gen{cx:cx,a:a,traps:[],labels:[],st:runtime.new_strings(),f:funcs[0],loc:[],saved:[],saved_f:[],fsave:0,blocks:Map.new(),order:[],frame:0,rets:Map.new(),frameless:false,profiling:false,stub:-1,has_imm:[],imm:[],elided:[],cold:[],use_rt:rt,rt:runtime.Runtime{print:0,eprint:0,write:0,exit:0,trap:0,trap_code:0,alloc:0,free:0,trace:0,code:0},h:hl,funcs:funcs,drops:[],pending_drops:[],shares:[],pending_shares:[],threads:false,th:th,uses_threads:false,thunks:[],pending_thunks:[],cthunks:[],pending_cthunks:[],uses_callbacks:false,ind:-1,unit_variants:[],sy:sy,uses_sys:false,uses_buf:false,uses_fakes:false,nt:nt,uses_net:false,uses_poll:false,uses_tasks:false,memo:[],memo_bytes:0,imports:[],libs:libs,target:target,concat_base:0,tr_funcs:[],tr_sites:[],tr_inlines:[],tr_known:Map.new(),tr_frames:[],tr_lines:[],files:[],index:0,at:0,no_overflow:[],consts:[],ends:Map.new(),unique:[],lane_base:0,leaf:none}
 return g
 }
 pub const TARGET_LINUX=0
@@ -8162,6 +8424,33 @@ for _k in 0..funcs.len(){
 let l=g.a.new_label()
 g.labels.push(l)
 }
+// A program that reads the allocation counters (`std.bench`) has the allocator count in the first memo table.
+var counting=false
+for k in needed{
+for blk in funcs[k].blocks{
+for x in blk.insts{
+match funcs[k].values[x].def{
+DInst(IBuiltin(n,_))=>{
+// The program asks for the counters (`std.bench`, `siq profile --allocs`); a profiled program is one that has polls.
+if n=="bench.sys_allocs"or n=="bench.sys_alloc_bytes"or n=="prof.sys_count"{
+counting=true
+}
+if n.starts_with("prof.sys_")and n!="prof.sys_allocs"and n!="prof.sys_alloc_bytes"and n!="prof.sys_count"{
+g.profiling=true
+}
+}
+_=>{}
+}
+}
+}
+}
+var count_at=-1
+if counting and not is_freestanding(target){
+count_at=g.memo_table("alloc.counts",16)
+if g.profiling{
+let _area=g.memo_table("prof.area",PROF_AREA)
+}
+}
 // A program that starts threads (`task.sys_thread`) gets the code that shares values crossing them.
 if not is_freestanding(target){
 for k in needed{
@@ -8201,6 +8490,18 @@ let t=g.tr_funcs[g.tr_funcs.len()-1]
 g.tr_funcs.set(g.tr_funcs.len()-1,(t.0,t.1,start,g.a.pos()))
 }
 let funcs_end=g.a.pos()
+if g.stub>=0{
+var sample=-1
+for k in needed{
+if funcs[k].name=="prof.sample"{
+sample=k
+}
+}
+if sample<0{
+return err(["the profiler's `prof.sample` is not in the program"])
+}
+g.emit_prof_stub(sample)
+}
 // Without an operating system there are no files, clocks, processes, sockets or C library.
 if is_freestanding(target)and(g.uses_sys or g.uses_net or not g.imports.is_empty()){
 return err(["a `freestanding` program has no operating system: only `core`, `task`, `io.print` and `io.write` (to the console) and `proc.exit` are there, with no standard input"])
@@ -8253,11 +8554,11 @@ let os=if windows{threads.OS_WINDOWS}else if target==TARGET_MACOS{threads.OS_MAC
 let android=target==TARGET_ANDROID_X64 or target==TARGET_ANDROID_ARM64
 let allow=windows or target==TARGET_MACOS or g.imports.is_empty()and not android
 var im=netsys.Imports{names:g.imports,libs:g.libs}
-threads.emit(mut g.a,g.rt,g.th,os,allow,mut g.st,mut im)
+threads.emit(mut g.a,g.rt,g.th,os,allow,mut g.st,mut im,g.profiling)
 g.imports=im.names
 g.libs=im.libs
 }
-let opts=runtime.RuntimeOptions{check_leaks:check_leaks,threads:g.threads}
+let opts=runtime.RuntimeOptions{check_leaks:check_leaks,threads:g.threads,count_at:count_at}
 var base_data=if g.memo_bytes>0{memo_base()+g.memo_bytes}else if g.uses_fakes{fake_word(6)}else if g.uses_tasks{cancel_word()+8}else{runtime.DATA_SIZE}
 if g.uses_callbacks and base_data<memo_base(){
 base_data=memo_base()

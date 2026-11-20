@@ -1,0 +1,338 @@
+// The sampling profiler's runtime (`siq profile`, see `siq topic profile`). A program built by `siq profile` has a poll at the entry of
+// its functions and at the head of its loops that costs one decrement of a counter; when the count runs out `sample` looks at the
+// clock, and once a millisecond has passed it records where the program is: the return addresses of the frames pointer chain. The
+// samples are written, symbolized with the table the executable carries for the traces of its traps, to the file named by the
+// environment variable `SIQ_PROFILE_OUT` as the program runs (every twenty samples), so a program that traps still leaves its profile.
+// Nothing here is for a program to call; `start` and `stop` are what the entry `siq profile` adds calls.
+const WORDS=16384
+const RING=16448
+const W_USED=3
+const W_COUNT=4
+const W_START=5
+const W_LAST_FRAME=6
+const W_FRAMES=7
+const W_OWN_ALLOCS=8
+const W_OWN_BYTES=9
+const W_TOTAL=10
+const W_ALLOCS0=11
+const W_BYTES0=12
+const W_ON=13
+const W_LIMIT=14
+const W_COUNTING=15
+// The nanoseconds of a sample interval, and of the time between two looks at the clock.
+const INTERVAL=1000000
+const LOOK=100000
+// The frames a sample holds at most.
+const DEPTH=48
+@intrinsic
+fn sys_due()->Bool
+@intrinsic
+fn sys_arm(n:Int)
+@intrinsic
+fn sys_area()->Int
+@intrinsic
+fn sys_stripe()->Int
+@intrinsic
+fn sys_trace()->Int
+@intrinsic
+fn sys_lock(take:Int)->Bool
+@intrinsic
+fn sys_frame(depth:Int)->Int
+@intrinsic
+fn sys_clock()->Int
+@intrinsic
+fn sys_count()
+@intrinsic
+fn sys_allocs()->Int
+@intrinsic
+fn sys_alloc_bytes()->Int
+/// Called by `window.frame_loop` with the microsecond a frame starts at; the profiler keeps the times (the compiler makes it nothing
+/// in a program that is not profiled).
+@intrinsic
+pub fn frame(micros:Int)
+fn unlock(){
+let _r=prof.sys_lock(0)
+}
+fn words()->Ptr[U64]!unsafe{
+Ptr.from_addr(prof.sys_area().to[U64]())
+}
+fn get(a:Ptr[U64],i:Int)->Int!unsafe{
+a.offset(i).read().to[Int]()
+}
+fn put(a:Ptr[U64],i:Int,x:Int)!unsafe{
+a.offset(i).write(x.to[U64]())
+}
+/// Makes the allocator count (`siq profile --allocs`): the end of the profile has the program's allocations and bytes.
+pub fn count_allocs()!unsafe{
+prof.sys_count()
+prof.put(prof.words(),prof.W_COUNTING,1)
+}
+/// Starts profiling when `SIQ_PROFILE_OUT` names the file to write: the first look at the clock comes after a thousand polls.
+pub fn start()!env!fs!proc!unsafe{
+match env.get("SIQ_PROFILE_OUT"){
+some(path)=>{
+let _r=fs.write_text(path,"# siq-profile 1\n")
+let a=prof.words()
+let me=prof.stripe()
+let now=prof.sys_clock()
+prof.put(me,2,now)
+prof.put(me,3,now)
+prof.put(me,1,1000)
+prof.put(a,prof.W_START,now)
+prof.put(a,prof.W_ALLOCS0,prof.sys_allocs())
+prof.put(a,prof.W_BYTES0,prof.sys_alloc_bytes())
+prof.put(a,prof.W_ON,1)
+// `SIQ_PROFILE_SECONDS`: the program is ended (after writing the profile) when it has run that long.
+match env.get("SIQ_PROFILE_SECONDS"){
+some(s)=>prof.put(a,prof.W_LIMIT,s.int()*1000000000)
+none=>{}
+}
+prof.sys_arm(1000)
+}
+none=>{
+// Not asked for: a counter that does not run out in this lifetime, and `sample` is still part of the program.
+prof.sys_arm(1<<60)
+if prof.sys_clock()<0{
+prof.sample(0)
+}
+}
+}
+}
+fn stripe()->Ptr[U64]!unsafe{
+Ptr.from_addr(prof.sys_stripe().to[U64]())
+}
+/// The poll's slow path: the count of the running thread has run out. Each thread keeps its own count and its own time of the last
+/// sample, so every thread is looked at about once a millisecond of its own running; `site` is the offset in the code of the poll
+/// (the stub the polls call passes it), 0 for none.
+pub fn sample(site:Int)!env!fs!proc!unsafe{
+// Nothing nested: the functions called from here poll too.
+prof.sys_arm(1<<60)
+let a=prof.words()
+if prof.get(a,prof.W_ON)==0{
+return
+}
+let me=prof.stripe()
+let now=prof.sys_clock()
+let polls=prof.get(me,1)
+let last=prof.get(me,2)
+prof.put(me,2,now)
+if last==0{
+// The first look of a thread that started after `start`.
+prof.put(me,3,now)
+prof.put(me,1,1000)
+prof.sys_arm(1000)
+return
+}
+if now-prof.get(me,3)>=prof.INTERVAL{
+prof.put(me,3,now)
+if prof.sys_lock(1){
+let a0=prof.sys_allocs()
+let b0=prof.sys_alloc_bytes()
+prof.record(a,site)
+prof.put(a,prof.W_OWN_ALLOCS,prof.get(a,prof.W_OWN_ALLOCS)+prof.sys_allocs()-a0)
+prof.put(a,prof.W_OWN_BYTES,prof.get(a,prof.W_OWN_BYTES)+prof.sys_alloc_bytes()-b0)
+prof.unlock()
+}
+}
+// The next look comes after as many polls as took LOOK nanoseconds last time.
+let since=now-last
+var next=polls*2
+if since>0{
+next=polls*prof.LOOK/since
+}
+if next<1{
+next=1
+}
+if next>4194304{
+next=4194304
+}
+prof.put(me,1,next)
+prof.sys_arm(next)
+let limit=prof.get(a,prof.W_LIMIT)
+if limit>0 and now-prof.get(a,prof.W_START)>=limit{
+prof.stop()
+proc.exit(0)
+}
+}
+// Keeps the frames of the place `sample` was called from (the poll site, its function's callers) and the thread (where the chain ends).
+fn record(a:Ptr[U64],site:Int)!env!fs!unsafe{
+var used=prof.get(a,prof.W_USED)
+if used+prof.DEPTH+2>prof.WORDS{
+prof.flush(a)
+used=0
+}
+let base=64+used
+var n=0
+if site>0{
+prof.put(a,base+2,site)
+n=1
+}
+// Two frames up from here is the function that polled: its caller's call is the next place (the stub is between).
+var d=2
+while d<=prof.DEPTH{
+let off=prof.sys_frame(d)
+if off==0{
+break
+}
+prof.put(a,base+2+n,off)
+n+=1
+d+=1
+}
+prof.put(a,base,n)
+prof.put(a,base+1,prof.sys_frame(-1))
+prof.put(a,prof.W_USED,used+2+n)
+let count=prof.get(a,prof.W_COUNT)+1
+prof.put(a,prof.W_COUNT,count)
+prof.put(a,prof.W_TOTAL,prof.get(a,prof.W_TOTAL)+1)
+if count>=20{
+prof.flush(a)
+}
+}
+/// Writes what is waiting, and the end of the profile: the program's allocations (the profiler's own left out) and the time.
+pub fn stop()!env!fs!proc!unsafe{
+let a=prof.words()
+if prof.get(a,prof.W_ON)==0{
+return
+}
+var spins=0
+while not prof.sys_lock(1)and spins<10000000{
+spins+=1
+}
+prof.sys_arm(1<<60)
+let allocs=prof.sys_allocs()-prof.get(a,prof.W_ALLOCS0)-prof.get(a,prof.W_OWN_ALLOCS)
+let bytes=prof.sys_alloc_bytes()-prof.get(a,prof.W_BYTES0)-prof.get(a,prof.W_OWN_BYTES)
+let ns=prof.sys_clock()-prof.get(a,prof.W_START)
+prof.flush(a)
+prof.put(a,prof.W_ON,0)
+match env.get("SIQ_PROFILE_OUT"){
+some(path)=>{
+let counts=if prof.get(a,prof.W_COUNTING)!=0{"allocs {allocs} bytes {bytes} "}else{""}
+let _r=fs.append_text(path,"M\t{counts}samples {prof.get(a,prof.W_TOTAL)} ns {ns} interval {prof.INTERVAL}\n")
+}
+none=>{}
+}
+prof.unlock()
+}
+fn text_at(tp:Ptr[U8],off:Int)->Str!unsafe{
+if off==0{
+return"?"
+}
+let len=tp.offset(off+8).read().to[Int]()+tp.offset(off+9).read().to[Int]()*256
+var s=""
+for i in 0..len{
+let b=tp.offset(off+16+i).read().to[Int]()
+s="{s}{if b==59 or b<32{" "}else{Char.from_code(b).to_str()}}"
+}
+s
+}
+// The frames for the code offset `off` (a return address), innermost first, as `name@file:line`: the table has the site (found by
+// binary search: the sites are in the order of the code), its function and, for code inlined there, the inlined calls.
+fn frames_of(tp:Ptr[U8],tw:Ptr[U32],off:Int)->List[Str]!unsafe{
+let n=tw.offset(0).read().to[Int]()
+var lo=0
+var hi=n-1
+var hit=-1
+while lo<=hi{
+let mid=(lo+hi)/2
+let pos=tw.offset(4+6*mid).read().to[Int]()
+if pos==off{
+hit=mid
+break
+}else if pos<off{
+lo=mid+1
+}else{
+hi=mid-1
+}
+}
+if hit<0{
+return["?@?:0"]
+}
+let at=4+6*hit
+let func_at=tw.offset(at+1).read().to[Int]()
+let file=prof.text_at(tp,tw.offset(at+2).read().to[Int]())
+var line=tw.offset(at+3).read().to[Int]()
+var inl=tw.offset(at+5).read().to[Int]()
+var out:List[Str]=[]
+var name=prof.text_at(tp,tw.offset(func_at/4).read().to[Int]())
+var where_file=file
+while inl!=0{
+let k=inl/4
+// An inlined call: the callee's name, the place of the call in the code around it, and that code's call.
+let callee=prof.text_at(tp,tw.offset(k).read().to[Int]())
+out.push("{callee}@{where_file}:{line}")
+where_file=prof.text_at(tp,tw.offset(k+2).read().to[Int]())
+line=tw.offset(k+3).read().to[Int]()
+inl=tw.offset(k+1).read().to[Int]()
+}
+out.push("{name}@{where_file}:{line}")
+out
+}
+// Writes the waiting samples and frame times, symbolized, to the file.
+fn flush(a:Ptr[U64])!env!fs!unsafe{
+let used=prof.get(a,prof.W_USED)
+let frames=prof.get(a,prof.W_FRAMES)
+if used==0 and frames==0{
+return
+}
+let path=env.get("SIQ_PROFILE_OUT").unwrap_or("")
+let tp:Ptr[U8]=Ptr.from_addr(prof.sys_trace().to[U64]())
+let tw:Ptr[U32]=Ptr.from_addr(prof.sys_trace().to[U64]())
+var known:Map[Int,List[Str]]=Map.new()
+var counts:Map[Str,Int]=Map.new()
+var order:List[Str]=[]
+var i=0
+while i<used{
+let n=prof.get(a,64+i)
+let root=prof.get(a,64+i+1)
+// Root first: the outermost frame of each call comes first, and an inlined call comes after the function it is inlined into.
+var path_frames:List[Str]=[]
+var k=n-1
+while k>=0{
+let off=prof.get(a,64+i+2+k)
+var f=known.get(off)
+if f.is_none(){
+known[off]=prof.frames_of(tp,tw,off)
+f=known.get(off)
+}
+let known_frames=f.unwrap_or([])
+var j=known_frames.len()-1
+while j>=0{
+// A call of a function by itself (recursion) is one frame.
+if not known_frames[j].starts_with("?@")and(path_frames.is_empty()or path_frames[path_frames.len()-1]!=known_frames[j]){
+path_frames.push(known_frames[j])
+}
+j-=1
+}
+k-=1
+}
+let key="{root.radix(16)}\t{path_frames.join(";")}"
+if counts.contains(key){
+counts[key]+=1
+}else{
+counts[key]=1
+order.push(key)
+}
+i+=2+n
+}
+var text=""
+for key in order{
+text="{text}S\t{counts[key]}\t{key}\n"
+}
+// The time of the last frame before this write, plus one (0: none yet).
+let last=prof.get(a,prof.W_LAST_FRAME)
+var prev=last-1
+for j in 0..frames{
+let t=prof.get(a,prof.RING+j)
+if prev>=0 and t>prev{
+text="{text}F\t{t-prev}\n"
+}
+prev=t
+}
+prof.put(a,prof.W_LAST_FRAME,prev+1)
+prof.put(a,prof.W_FRAMES,0)
+prof.put(a,prof.W_USED,0)
+prof.put(a,prof.W_COUNT,0)
+if path!=""and text!=""{
+let _r=fs.append_text(path,text)
+}
+}

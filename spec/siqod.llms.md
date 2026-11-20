@@ -245,7 +245,7 @@ assert r*r<=n and(r+1)*(r+1)>n
 ```
 
 - `requires` / `ensures` / `invariant` (pure) are checked at compile time for constant inputs and at run time otherwise.
-- `test "name" { }` and `prop "name" (x: T) { }` run with `siq test file.sq` (`--filter NAME`, `--list`: `siq topic testing`); properties get 100 generated, shrunk inputs.
+- `test "name" { }` and `prop "name" (x: T) { }` run with `siq test file.sq` (`--filter NAME`, `--list`: `siq topic testing`); props get 100 shrunk inputs. `siq bench`, `siq profile`: `siq topic profile`.
 
 ## Standard library
 

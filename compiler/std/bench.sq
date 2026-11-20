@@ -1,0 +1,394 @@
+// Benchmarks: the `bench "name" { ... }` blocks of a program, run by `siq bench` (see `siq topic bench`). The compiler
+// turns each block into a function that runs its body `n` times and appends an `entry_main` that calls `Config.run` for
+// each of them; this module is that harness: warm-up, a batch size that takes about two milliseconds, then batches until the
+// time budget is spent, and the statistics per iteration. `black_box` is for the bodies.
+/// The value of `x`, which the optimizer cannot see through: a computation whose result goes into `black_box` is done, not
+/// removed, folded or hoisted out of the loop. Put the input of a benchmark through it too, so it is not a constant.
+pub fn black_box[T](x:T)->T{
+bench.sys_opaque(x)
+}
+@intrinsic
+fn sys_opaque[T](x:T)->T
+// The allocations and the bytes the program asked the allocator for so far (0 in a program the compiler did not build
+// with the counters: `siq bench` does).
+@intrinsic
+fn sys_allocs()->Int
+@intrinsic
+fn sys_alloc_bytes()->Int
+/// What was measured for one benchmark, in picoseconds per iteration (the median, the minimum, the 95th percentile, the
+/// median absolute deviation, the mean), the iterations of a batch and the batches, and the allocations and bytes per
+/// iteration times 1000.
+pub struct Stat{
+pub name:Str
+pub median:Int
+pub min:Int
+pub p95:Int
+pub mad:Int
+pub mean:Int
+pub iters:Int
+pub samples:Int
+pub allocs:Int
+pub bytes:Int
+}
+/// What a saved baseline says of one benchmark.
+pub struct Base{
+pub name:Str
+pub median:Int
+pub min:Int
+pub mad:Int
+}
+/// The settings from the command line: `--filter NAME` (a part of the name, or a glob with `*` and `?`; repeatable),
+/// `--list`, `--json`, `--save NAME`, `--compare NAME`, `--dir DIR` (where baselines live, `target/bench`), `--millis N`
+/// (the time spent on each benchmark, 400), `--fail` (status 1 when `--compare` finds a regression), and the results so far.
+pub struct Config{
+pub filters:List[Str]
+pub list:Bool
+pub json:Bool
+pub save:Str
+pub compare:Str
+pub dir:Str
+pub millis:Int
+pub fail:Bool
+pub base:List[bench.Base]
+pub results:List[bench.Stat]
+}
+fn num(s:Str,fallback:Int)->Int{
+let t=s.trim()
+if t.is_empty(){
+return fallback
+}
+for c in t.chars(){
+if c<'0' or c>'9'{
+return fallback
+}
+}
+t.int()
+}
+/// The settings in the command line arguments, and the baseline named by `--compare`.
+pub fn config()->bench.Config!env!fs{
+var c=bench.Config{filters:[],list:false,json:false,save:"",compare:"",dir:"target/bench",millis:400,fail:false,base:[],results:[]}
+let args=env.args()
+var k=0
+while k<args.len(){
+let a=args[k]
+if a=="--list"{
+c.list=true
+}else if a=="--json"{
+c.json=true
+}else if a=="--fail"{
+c.fail=true
+}else if k+1<args.len() and(a=="--filter" or a=="--save" or a=="--compare" or a=="--dir" or a=="--millis"){
+let v=args[k+1]
+k+=1
+if a=="--filter"{
+c.filters.push(v)
+}else if a=="--save"{
+c.save=v
+}else if a=="--compare"{
+c.compare=v
+}else if a=="--dir"{
+c.dir=v
+}else{
+c.millis=bench.num(v,400)
+}
+}
+k+=1
+}
+if c.compare!=""{
+c.base=bench.load_base(c.dir,c.compare)
+}
+c
+}
+fn file_of(dir:Str,name:Str)->Str{
+var clean=""
+for ch in name.chars(){
+let ok=(ch>='a' and ch<='z')or(ch>='A' and ch<='Z')or(ch>='0' and ch<='9')or ch=='-' or ch=='_' or ch=='.'
+clean="{clean}{if ok{ch.to_str()}else{"_"}}"
+}
+"{dir}/{clean}.json"
+}
+// The baseline `name` in `dir`: the median and the deviation of each benchmark it holds (none when it cannot be read).
+fn load_base(dir:Str,name:Str)->List[bench.Base]!fs{
+var out:List[bench.Base]=[]
+match fs.read_text(bench.file_of(dir,name)){
+ok(text)=>{
+match json.parse(text){
+ok(v)=>{
+for b in v.get("benches").unwrap_or(json.Value.Null).as_items().unwrap_or([]){
+let nm=b.get("name").unwrap_or(json.Value.Null).as_text().unwrap_or("")
+let med=b.get("median_ns").unwrap_or(json.Value.Null).as_float().unwrap_or(0.0)
+let mad=b.get("mad_ns").unwrap_or(json.Value.Null).as_float().unwrap_or(0.0)
+let least=b.get("min_ns").unwrap_or(json.Value.Null).as_float().unwrap_or(med)
+out.push(bench.Base{name:nm,median:(med*1000.0).round().to[Int](),min:(least*1000.0).round().to[Int](),mad:(mad*1000.0).round().to[Int]()})
+}
+}
+err(_)=>{}
+}
+}
+err(_)=>{}
+}
+out
+}
+// Whether the filters ask for `name`: none asks for all; one with `*` or `?` is a glob over the whole name, any other a part of it.
+fn wanted(filters:List[Str],name:Str)->Bool{
+if filters.is_empty(){
+return true
+}
+for f in filters{
+if f.contains("*")or f.contains("?"){
+if bench.glob(name.chars(),f.chars()){
+return true
+}
+}else if name.contains(f){
+return true
+}
+}
+false
+}
+fn glob(n:List[Char],p:List[Char])->Bool{
+var i=0
+var j=0
+var star=-1
+var mark=0
+while i<n.len(){
+if j<p.len()and p[j]=='*'{
+star=j
+mark=i
+j+=1
+}else if j<p.len()and(p[j]=='?' or p[j]==n[i]){
+i+=1
+j+=1
+}else if star>=0{
+j=star+1
+mark+=1
+i=mark
+}else{
+return false
+}
+}
+while j<p.len()and p[j]=='*'{
+j+=1
+}
+j==p.len()
+}
+fn batch[e](f:|Int|->()!e,n:Int)->Int!e!time{
+let t0=time.now()
+f(n)
+time.elapsed(t0).nanos()
+}
+fn median(sorted:List[Int])->Int{
+let n=sorted.len()
+if n==0{
+return 0
+}
+if n%2==1{
+sorted[n/2]
+}else{
+(sorted[n/2-1]+sorted[n/2])/2
+}
+}
+// The statistics of the per-iteration times `v` (picoseconds).
+fn stat(name:Str,v:List[Int],n:Int,allocs:Int,bytes:Int)->bench.Stat{
+var s=v
+s.sort_ints()
+let med=bench.median(s)
+var dev:List[Int]=[]
+var sum=0
+for x in s{
+dev.push((x-med).abs())
+sum+=x
+}
+dev.sort_ints()
+let rank=((s.len()*95+99)/100).max(1)-1
+bench.Stat{name:name,median:med,min:s[0],p95:s[rank.min(s.len()-1)],mad:bench.median(dev),mean:sum/s.len(),iters:n,samples:s.len(),allocs:allocs,bytes:bytes}
+}
+// The interval a measurement stands for: from the fastest batch (noise on a machine only ever adds time, so the minimum is the
+// best estimate of what the code costs) to the median plus three scaled deviations, at least 2% of it.
+fn interval(least:Int,median:Int,mad:Int)->(Int,Int){
+let w=(mad*4448/1000).max(median/50)
+(least.min(median),median+w)
+}
+/// What `--compare` says of `s` against the baseline `b`: "regression" (the intervals do not overlap and it is slower),
+/// "improvement" (they do not overlap and it is faster) or "same" (they overlap: the change is within the noise). An interval runs from
+/// the fastest batch to the median plus three scaled deviations.
+pub fn verdict(s:bench.Stat,b:bench.Base)->Str{
+let cur=bench.interval(s.min,s.median,s.mad)
+let old=bench.interval(b.min,b.median,b.mad)
+if cur.0>old.1{
+"regression"
+}else if cur.1<old.0{
+"improvement"
+}else{
+"same"
+}
+}
+// The percent change of `s` from `b`, in tenths of a percent.
+fn change(s:bench.Stat,b:bench.Base)->Int{
+if b.median<=0{
+return 0
+}
+(s.median-b.median)*1000/b.median
+}
+fn ns(ps:Int)->Str{
+(ps.to[Float]()/1000.0).fixed(3)
+}
+fn per(x:Int)->Str{
+(x.to[Float]()/1000.0).fixed(2)
+}
+fn pct(tenths:Int)->Str{
+let sign=if tenths>=0{"+"}else{"-"}
+"{sign}{(tenths.abs().to[Float]()/10.0).fixed(1)}%"
+}
+fn base_of(base:List[bench.Base],name:Str)->Opt[bench.Base]{
+for b in base{
+if b.name==name{
+return some(b)
+}
+}
+none
+}
+fn json_of(s:bench.Stat,b:Opt[bench.Base])->Str{
+var line="\{\"name\":{json.encode(s.name)},\"median_ns\":{bench.ns(s.median)},\"min_ns\":{bench.ns(s.min)},\"p95_ns\":{bench.ns(s.p95)},\"mad_ns\":{bench.ns(s.mad)},\"mean_ns\":{bench.ns(s.mean)},\"iters\":{s.iters},\"samples\":{s.samples},\"allocs_per_op\":{bench.per(s.allocs)},\"bytes_per_op\":{bench.per(s.bytes)}"
+match b{
+some(x)=>{
+line="{line},\"baseline_ns\":{bench.ns(x.median)},\"change_pct\":{(bench.change(s,x).to[Float]()/10.0).fixed(1)},\"verdict\":\"{bench.verdict(s,x)}\""
+}
+none=>{}
+}
+"{line}\}"
+}
+fn text_of(s:bench.Stat,b:Opt[bench.Base])->Str{
+var line="{s.name}: {bench.ns(s.median)} ns/op (min {bench.ns(s.min)}, p95 {bench.ns(s.p95)}, mad {bench.ns(s.mad)}; {s.iters} x {s.samples}); {bench.per(s.allocs)} allocs/op, {bench.per(s.bytes)} bytes/op"
+match b{
+some(x)=>{
+line="{line}; vs baseline {bench.ns(x.median)} ns/op: {bench.pct(bench.change(s,x))} {bench.verdict(s,x)}"
+}
+none=>{}
+}
+line
+}
+impl bench.Config{
+/// Measures the iterations of `f` (`f(n)` runs the body `n` times) as the benchmark `name`, unless a filter leaves it out,
+/// and prints the line (or, with `--json`, keeps the result for `finish`).
+pub fn run[e](mut self,name:Str,f:|Int|->()!e)!e!time!stdio{
+if not bench.wanted(self.filters,name){
+return
+}
+if self.list{
+io.print(name)
+return
+}
+// The batch size: grown until a batch takes a millisecond, then set for about two.
+var n=1
+var t=bench.batch(f,n)
+while t<1000000 and n<(1<<40){
+n=(n*2).max(n*2000000/t.max(1)).min(n*100)
+t=bench.batch(f,n)
+}
+n=(n*2000000/t.max(1)).max(1)
+// Warm-up: batches for 30 ms.
+let warm=time.now()
+t=bench.batch(f,n)
+while time.elapsed(warm).nanos()<30000000{
+t=bench.batch(f,n)
+}
+n=(n*2000000/t.max(1)).max(1)
+let budget=self.millis*1000000
+let least=if t>100000000{5}else{11}
+var v:List[Int]=[]
+let a0=bench.sys_allocs()
+let b0=bench.sys_alloc_bytes()
+let start=time.now()
+while v.len()<2000 and(v.len()<least or time.elapsed(start).nanos()<budget){
+let d=bench.batch(f,n)
+v.push(d*1000/n)
+}
+let total=(n*v.len()).max(1)
+let s=bench.stat(name,v,n,(bench.sys_allocs()-a0)*1000/total,(bench.sys_alloc_bytes()-b0)*1000/total)
+self.results.push(s)
+if not self.json{
+io.print(bench.text_of(s,bench.base_of(self.base,name)))
+}
+}
+/// Writes the baseline for `--save`, prints the JSON document for `--json`, and ends with status 1 on a regression when `--fail`.
+pub fn finish(self)!stdio!fs!proc{
+var items:List[Str]=[]
+var saved:List[Str]=[]
+var regressions=0
+for s in self.results{
+let b=bench.base_of(self.base,s.name)
+items.push(bench.json_of(s,b))
+saved.push(bench.json_of(s,none))
+match b{
+some(x)=>{
+if bench.verdict(s,x)=="regression"{
+regressions+=1
+}
+}
+none=>{}
+}
+}
+if self.save!=""{
+bench.make_dirs(self.dir)
+let path=bench.file_of(self.dir,self.save)
+match fs.write_text(path,"\{\"benches\":[{saved.join(",")}]\}\n"){
+ok(_)=>{
+if not self.json{
+io.print("saved {path}")
+}
+}
+err(e)=>io.eprint("cannot write {path}: {e}")
+}
+}
+if self.json{
+io.print("\{\"benches\":[{items.join(",")}],\"regressions\":{regressions}\}")
+}else if self.compare!=""{
+io.print("{regressions} regressions against {self.compare}")
+}
+if self.fail and regressions>0{
+proc.exit(1)
+}
+}
+}
+fn make_dirs(path:Str)!fs{
+var at=""
+for part in path.replace("\\","/").split("/"){
+if part.is_empty(){
+at="{at}/"
+continue
+}
+at=if at.is_empty() or at.ends_with("/"){"{at}{part}"}else{"{at}/{part}"}
+if not fs.exists(at){
+let _r=fs.create_dir(at)
+}
+}
+}
+test"the statistics of a list of times"{
+let s=bench.stat("t",[5000,1000,3000,2000,4000],10,2000,128000)
+assert s.median==3000
+assert s.min==1000
+assert s.p95==5000
+assert s.mad==1000
+assert s.mean==3000
+assert s.samples==5
+assert bench.median([1,3])==2
+}
+test"a verdict needs intervals that do not overlap"{
+let base=bench.Base{name:"b",median:1000,min:990,mad:10}
+let same=bench.Stat{name:"b",median:1010,min:995,p95:1100,mad:12,mean:1020,iters:1,samples:1,allocs:0,bytes:0}
+let slow=bench.Stat{name:"b",median:2000,min:1990,p95:2100,mad:15,mean:2020,iters:1,samples:1,allocs:0,bytes:0}
+let fast=bench.Stat{name:"b",median:500,min:490,p95:520,mad:5,mean:505,iters:1,samples:1,allocs:0,bytes:0}
+// A noisy run of the same code only adds time: its minimum is still the baseline's.
+let noisy=bench.Stat{name:"b",median:1500,min:992,p95:3000,mad:200,mean:1600,iters:1,samples:1,allocs:0,bytes:0}
+assert bench.verdict(same,base)=="same"
+assert bench.verdict(slow,base)=="regression"
+assert bench.verdict(fast,base)=="improvement"
+assert bench.verdict(noisy,base)=="same"
+}
+test"filters are parts of names or globs"{
+assert bench.wanted([],"anything")
+assert bench.wanted(["sum"],"sum of 1000")
+assert not bench.wanted(["make"],"sum of 1000")
+assert bench.wanted(["s*0"],"sum of 1000")
+assert bench.wanted(["no","?um*"],"sum of 1000")
+}

@@ -1,0 +1,720 @@
+// `siq profile`: build a program natively with the sampling profiler (`profmode.sq` makes the entry and the polls, `std/prof.sq`
+// is the runtime that writes the samples), run it, read the file it wrote and report: functions by self and total time, the
+// hottest lines, callers and callees of a function, the collapsed stacks, a flame graph as SVG, a JSON, and the frame times of a
+// program with a `frame_loop`.
+use std.env
+use std.fs
+use std.io
+use pkg.build
+use pkg.codegen
+use pkg.diag
+use pkg.opt
+use pkg.package
+use pkg.proc
+use pkg.runner
+// One kind of stack and how often it was seen: the thread (1 for the first seen), the frames from the outermost, each
+// `name@file:line`.
+struct Stack{
+thread:Int
+frames:List[Str]
+count:Int
+}
+// What the program wrote.
+struct Prof{
+stacks:List[Stack]
+frame_us:List[Int]
+allocs:Int
+bytes:Int
+have_allocs:Bool
+ns:Int
+interval:Int
+threads:Int
+}
+fn name_of(frame:Str)->Str{
+let at=frame.byte_len()
+var k=at-1
+while k>=0{
+if frame.byte_at(k)==64{
+return frame.byte_slice(0,k)
+}
+k-=1
+}
+frame
+}
+// The place of a frame (`file:line`), or "".
+fn place_of(frame:Str)->Str{
+var k=frame.byte_len()-1
+while k>=0{
+if frame.byte_at(k)==64{
+return frame.byte_slice(k+1,frame.byte_len())
+}
+k-=1
+}
+""
+}
+fn line_of(place:Str)->Int{
+var k=place.byte_len()-1
+while k>=0{
+if place.byte_at(k)==58{
+return place.byte_slice(k+1,place.byte_len()).int()
+}
+k-=1
+}
+0
+}
+fn file_of(place:Str)->Str{
+var k=place.byte_len()-1
+while k>=0{
+if place.byte_at(k)==58{
+return place.byte_slice(0,k)
+}
+k-=1
+}
+place
+}
+fn parse(text:Str)->Prof{
+var p=Prof{stacks:[],frame_us:[],allocs:0,bytes:0,have_allocs:false,ns:0,interval:1000000,threads:0}
+var roots:List[Str]=[]
+for line in text.split("\n"){
+let parts=line.split("\t")
+if parts.is_empty(){
+continue
+}
+if parts[0]=="S"and parts.len()>=4{
+var th=-1
+for k in 0..roots.len(){
+if roots[k]==parts[2]{
+th=k
+}
+}
+if th<0{
+roots.push(parts[2])
+th=roots.len()-1
+}
+var frames:List[Str]=[]
+for f in parts[3].split(";"){
+// The entry the profiler adds is not the program's.
+if not(frames.is_empty()and name_of(f)=="entry_main"){
+frames.push(f)
+}
+}
+p.stacks.push(Stack{thread:th+1,frames:frames,count:parts[1].int()})
+}else if parts[0]=="F"and parts.len()>=2{
+p.frame_us.push(parts[1].int())
+}else if parts[0]=="M"and parts.len()>=2{
+let kv=parts[1].split(" ")
+var k=0
+while k+1<kv.len(){
+let v=kv[k+1].int()
+if kv[k]=="allocs"{
+p.allocs=v
+p.have_allocs=true
+}else if kv[k]=="bytes"{
+p.bytes=v
+}else if kv[k]=="ns"{
+p.ns=v
+}else if kv[k]=="interval"{
+p.interval=v
+}
+k+=2
+}
+}
+}
+p.threads=roots.len()
+p
+}
+// A count as a share of `total` in tenths of a percent.
+fn tenths(n:Int,total:Int)->Int{
+if total==0{
+0
+}else{
+n*1000/total
+}
+}
+fn pct(n:Int,total:Int)->Str{
+let t=tenths(n,total)
+"{t/10}.{t%10}"
+}
+fn pad_left(s:Str,w:Int)->Str{
+var out=s
+while out.byte_len()<w{
+out=" {out}"
+}
+out
+}
+// Counts by name, most first (ties by name).
+struct Counts{
+names:List[Str]
+counts:List[Int]
+}
+fn counts_new()->Counts{
+Counts{names:[],counts:[]}
+}
+fn add_to(mut c:Counts,index:Map[Str,Int],name:Str,n:Int)->Map[Str,Int]{
+var ix=index
+match ix.get(name){
+some(i)=>c.counts.set(i,c.counts[i]+n)
+none=>{
+ix[name]=c.names.len()
+c.names.push(name)
+c.counts.push(n)
+}
+}
+ix
+}
+fn sorted_of(c:Counts)->List[(Str,Int)]{
+var rows:List[(Str,Int)]=[]
+for k in 0..c.names.len(){
+rows.push((c.names[k],c.counts[k]))
+}
+// Insertion sort: most first, ties by name.
+var i=1
+while i<rows.len(){
+let x=rows[i]
+var j=i-1
+while j>=0 and(rows[j].1<x.1 or(rows[j].1==x.1 and rows[j].0>x.0)){
+rows.set(j+1,rows[j])
+j-=1
+}
+rows.set(j+1,x)
+i+=1
+}
+rows
+}
+struct Report{
+total:Int
+self_by:List[(Str,Int)]
+total_by:List[(Str,Int)]
+lines:List[(Str,Int)]
+edges:List[(Str,Int)]
+per_thread:List[Int]
+}
+fn analyze(p:Prof)->Report{
+var total=0
+var selfs=counts_new()
+var si:Map[Str,Int]=Map.new()
+var totals=counts_new()
+var ti:Map[Str,Int]=Map.new()
+var lines=counts_new()
+var li:Map[Str,Int]=Map.new()
+var edges=counts_new()
+var ei:Map[Str,Int]=Map.new()
+var per_thread:List[Int]=[]
+for _t in 0..p.threads{
+per_thread.push(0)
+}
+for s in p.stacks{
+total+=s.count
+if s.frames.is_empty(){
+continue
+}
+per_thread.set(s.thread-1,per_thread[s.thread-1]+s.count)
+let leaf=s.frames[s.frames.len()-1]
+si=add_to(mut selfs,si,name_of(leaf),s.count)
+li=add_to(mut lines,li,leaf,s.count)
+var seen:List[Str]=[]
+for k in 0..s.frames.len(){
+let n=name_of(s.frames[k])
+if not seen.contains(n){
+seen.push(n)
+ti=add_to(mut totals,ti,n,s.count)
+}
+if k>0{
+let caller=name_of(s.frames[k-1])
+if caller!=n{
+ei=add_to(mut edges,ei,"{caller}\t{n}",s.count)
+}
+}
+}
+}
+Report{total:total,self_by:sorted_of(selfs),total_by:sorted_of(totals),lines:sorted_of(lines),edges:sorted_of(edges),per_thread:per_thread}
+}
+fn lookup(rows:List[(Str,Int)],name:Str)->Int{
+for r in rows{
+if r.0==name{
+return r.1
+}
+}
+0
+}
+// The place of the first frame of the function seen in the stacks (the line it is mostly at: the hottest line of it).
+fn home_of(r:Report,name:Str)->Str{
+for row in r.lines{
+if name_of(row.0)==name{
+return place_of(row.0)
+}
+}
+""
+}
+fn sorted_frames(p:Prof)->List[Int]{
+var v=p.frame_us
+v.sort_ints()
+v
+}
+fn rank(v:List[Int],q:Int)->Int{
+if v.is_empty(){
+return 0
+}
+let k=((v.len()*q+99)/100).max(1)-1
+v[k.min(v.len()-1)]
+}
+// The samples a second the profile has (all threads together).
+fn rate_of(p:Prof,total:Int)->Int{
+if p.ns>0{
+total*1000000000/p.ns
+}else{
+0
+}
+}
+fn ms(us:Int)->Str{
+"{us/1000}.{(us%1000)/100}{(us%100)/10}"
+}
+fn over_budget(v:List[Int],budget_us:Int)->Int{
+var n=0
+for x in v{
+if x>budget_us{
+n+=1
+}
+}
+n
+}
+// ---------------------------------------------------------------- text
+fn text_report(program:Str,p:Prof,r:Report,top:Int,lines_of:Int,focus:Str,budget_us:Int)->Str{
+var out:List[Str]=[]
+let secs=if p.ns>0{"{p.ns/1000000000}.{(p.ns/100000000)%10}"}else{"?"}
+out.push("profile of {program}: {r.total} samples in {secs} s (about {rate_of(p,r.total)} a second), {p.threads} thread(s)")
+if p.have_allocs{
+out.push("allocations: {p.allocs} ({p.bytes} bytes)")
+}
+if r.total==0{
+out.push("no samples: the program ran too briefly (under a few milliseconds), or never reached a function entry or loop")
+}
+out.push("")
+out.push("   self  total  function")
+var shown=0
+for row in r.self_by{
+if shown>=top{
+break
+}
+let t=lookup(r.total_by,row.0)
+let home=home_of(r,row.0)
+out.push("{pad_left(pct(row.1,r.total),6)}% {pad_left(pct(t,r.total),5)}%  {row.0}{if home==""or home.starts_with("?"){""}else{"  ({home})"}}")
+shown+=1
+}
+// The functions with the most total time that do not have the most self time.
+var extra:List[Str]=[]
+for row in r.total_by{
+if extra.len()>=5{
+break
+}
+if lookup(r.self_by,row.0)*2<row.1{
+extra.push("{pad_left("",6)} {pad_left(pct(row.1,r.total),5)}%  {row.0}")
+}
+}
+if not extra.is_empty(){
+out.push("")
+out.push("   (mostly in what they call)")
+for e in extra{
+out.push(e)
+}
+}
+if lines_of>0{
+out.push("")
+out.push("hottest lines (a sample is taken where a function starts and where a loop begins again):")
+var n=0
+for row in r.lines{
+if n>=lines_of{
+break
+}
+let place=place_of(row.0)
+out.push("{pad_left(pct(row.1,r.total),6)}%  {if place.starts_with("?"){"(library)"}else{place}}  {name_of(row.0)}")
+n+=1
+}
+}
+if focus!=""{
+out.push("")
+out.push("callers of {focus}:")
+var any=false
+for e in r.edges{
+let cut=e.0.split("\t")
+if cut[1]==focus{
+out.push("{pad_left(pct(e.1,r.total),6)}%  {cut[0]}")
+any=true
+}
+}
+if not any{
+out.push("      (none)")
+}
+out.push("callees of {focus}:")
+any=false
+for e in r.edges{
+let cut=e.0.split("\t")
+if cut[0]==focus{
+out.push("{pad_left(pct(e.1,r.total),6)}%  {cut[1]}")
+any=true
+}
+}
+if not any{
+out.push("      (none)")
+}
+}
+if p.threads>1{
+out.push("")
+var parts:List[Str]=[]
+for k in 0..r.per_thread.len(){
+parts.push("thread {k+1}: {pct(r.per_thread[k],r.total)}%")
+}
+out.push("threads: {parts.join(", ")}")
+}
+if not p.frame_us.is_empty(){
+let v=sorted_frames(p)
+out.push("")
+out.push("frames: {v.len()}, p50 {ms(rank(v,50))} ms, p95 {ms(rank(v,95))} ms, p99 {ms(rank(v,99))} ms, max {ms(v[v.len()-1])} ms; {over_budget(v,budget_us)} over the {ms(budget_us)} ms budget")
+}
+out.join("\n")
+}
+// ---------------------------------------------------------------- json
+fn json_rows(r:Report,p:Prof,limit:Int)->Str{
+var fns:List[Str]=[]
+var n=0
+for row in r.self_by{
+if n>=limit{
+break
+}
+let t=lookup(r.total_by,row.0)
+let place0=home_of(r,row.0)
+let place=if place0.starts_with("?"){""}else{place0}
+fns.push("\{\"name\":{diag.json_str(row.0)},\"self\":{row.1},\"self_pct\":{pct(row.1,r.total)},\"total\":{t},\"total_pct\":{pct(t,r.total)},\"file\":{diag.json_str(file_of(place))},\"line\":{line_of(place)}\}")
+n+=1
+}
+// A function that is only in the middle of stacks has no self time: list those with total time too.
+for row in r.total_by{
+if n>=limit{
+break
+}
+if lookup(r.self_by,row.0)==0{
+fns.push("\{\"name\":{diag.json_str(row.0)},\"self\":0,\"self_pct\":0.0,\"total\":{row.1},\"total_pct\":{pct(row.1,r.total)},\"file\":\"\",\"line\":0\}")
+n+=1
+}
+}
+fns.join(",")
+}
+fn json_report(program:Str,p:Prof,r:Report,budget_us:Int)->Str{
+var lines:List[Str]=[]
+var n=0
+for row in r.lines{
+if n>=100{
+break
+}
+let place0=place_of(row.0)
+let place=if place0.starts_with("?"){""}else{place0}
+lines.push("\{\"function\":{diag.json_str(name_of(row.0))},\"file\":{diag.json_str(file_of(place))},\"line\":{line_of(place)},\"self\":{row.1},\"self_pct\":{pct(row.1,r.total)}\}")
+n+=1
+}
+var edges:List[Str]=[]
+n=0
+for e in r.edges{
+if n>=200{
+break
+}
+let cut=e.0.split("\t")
+edges.push("\{\"caller\":{diag.json_str(cut[0])},\"callee\":{diag.json_str(cut[1])},\"count\":{e.1}\}")
+n+=1
+}
+var threads:List[Str]=[]
+for k in 0..r.per_thread.len(){
+threads.push("\{\"thread\":{k+1},\"samples\":{r.per_thread[k]}\}")
+}
+let allocs=if p.have_allocs{"\{\"count\":{p.allocs},\"bytes\":{p.bytes}\}"}else{"null"}
+var frames="null"
+if not p.frame_us.is_empty(){
+let v=sorted_frames(p)
+frames="\{\"count\":{v.len()},\"p50_ms\":{ms(rank(v,50))},\"p95_ms\":{ms(rank(v,95))},\"p99_ms\":{ms(rank(v,99))},\"max_ms\":{ms(v[v.len()-1])},\"budget_ms\":{ms(budget_us)},\"over_budget\":{over_budget(v,budget_us)}\}"
+}
+"\{\"program\":{diag.json_str(program)},\"samples\":{r.total},\"duration_ms\":{p.ns/1000000},\"interval_us\":{p.interval/1000},\"rate_hz\":{rate_of(p,r.total)},\"threads\":[{threads.join(",")}],\"allocations\":{allocs},\"functions\":[{json_rows(r,p,100)}],\"lines\":[{lines.join(",")}],\"edges\":[{edges.join(",")}],\"frames\":{frames}\}"
+}
+// ---------------------------------------------------------------- folded stacks and the flame graph
+// The stacks as `flamegraph.pl` reads them: frames joined by `;`, a space and the count. Functions only (no places), the same
+// stack summed; with several threads each starts with `thread N`.
+fn folded(p:Prof)->Str{
+var order:List[Str]=[]
+var counts:Map[Str,Int]=Map.new()
+for s in p.stacks{
+var names:List[Str]=[]
+if p.threads>1{
+names.push("thread {s.thread}")
+}
+for f in s.frames{
+names.push(name_of(f))
+}
+let key=names.join(";")
+if counts.contains(key){
+counts[key]+=s.count
+}else{
+counts[key]=s.count
+order.push(key)
+}
+}
+var lines:List[Str]=[]
+for k in order{
+lines.push("{k} {counts[k]}")
+}
+lines.join("\n")
+}
+// A node of the tree of stacks.
+struct Node{
+name:Str
+count:Int
+children:List[Int]
+}
+fn xml(s:Str)->Str{
+s.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;").replace("\"","&quot;")
+}
+fn hue_of(name:Str)->Int{
+var h=7
+for k in 0..name.byte_len(){
+h=(h*31+name.byte_at(k))%1000003
+}
+h
+}
+fn flame_svg(program:Str,p:Prof)->Str{
+// The tree: node 0 is the root (all the samples), a child per distinct function below its parent.
+var nodes:List[Node]=[Node{name:"all",count:0,children:[]}]
+for s in p.stacks{
+var cur=0
+nodes[0].count+=s.count
+var names:List[Str]=[]
+if p.threads>1{
+names.push("thread {s.thread}")
+}
+for f in s.frames{
+names.push(name_of(f))
+}
+for n in names{
+var next=-1
+for c in nodes[cur].children{
+if nodes[c].name==n{
+next=c
+}
+}
+if next<0{
+nodes.push(Node{name:n,count:0,children:[]})
+next=nodes.len()-1
+nodes[cur].children.push(next)
+}
+nodes[next].count+=s.count
+cur=next
+}
+}
+let total=nodes[0].count
+let width=1200
+let row=17
+// The depth of the tree.
+var depth=0
+var stack:List[(Int,Int)]=[(0,1)]
+while not stack.is_empty(){
+let top=stack.pop().unwrap_or((0,1))
+if top.1>depth{
+depth=top.1
+}
+for c in nodes[top.0].children{
+stack.push((c,top.1+1))
+}
+}
+let height=(depth+2)*row+24
+var out:List[Str]=[]
+out.push("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width}\" height=\"{height}\" viewBox=\"0 0 {width} {height}\" font-family=\"monospace\" font-size=\"11\">")
+out.push("<title>{xml(program)}: {total} samples</title>")
+out.push("<rect width=\"{width}\" height=\"{height}\" fill=\"#f8f8f8\"/>")
+out.push("<text x=\"6\" y=\"14\" font-size=\"12\">{xml(program)}: {total} samples (width is the share of samples, the bottom is the outermost call)</text>")
+if total>0{
+// Rectangles from the root up: (node, depth, x in the unit of 1/total of the width, as a rational with the sample counts).
+var work:List[(Int,Int,Int)]=[(0,0,0)]
+while not work.is_empty(){
+let w=work.pop().unwrap_or((0,0,0))
+let node=nodes[w.0]
+let x=w.2*width/total
+let pw=node.count*width/total
+if pw>=1{
+let y=height-(w.1+1)*row-6
+let h=hue_of(node.name)
+let fill="hsl({h%50+(if h%7==0{300}else{0})},{70+h%25}%,{58+h%12}%)"
+out.push("<g><title>{xml(node.name)}: {node.count} samples ({pct(node.count,total)}%)</title><rect x=\"{x}\" y=\"{y}\" width=\"{pw}\" height=\"{row-1}\" fill=\"{fill}\" stroke=\"#fff\" stroke-width=\"0.5\"/>")
+if pw>=40{
+var label=node.name
+let room=(pw-6)/7
+if label.byte_len()>room{
+label="{label.byte_slice(0,(room-2).max(1))}.."
+}
+out.push("<text x=\"{x+3}\" y=\"{y+12}\">{xml(label)}</text>")
+}
+out.push("</g>")
+var off=w.2
+for c in node.children{
+work.push((c,w.1+1,off))
+off+=nodes[c].count
+}
+}
+}
+}
+out.push("</svg>")
+out.join("\n")
+}
+// ---------------------------------------------------------------- the command
+fn bad(message:Str)!io!unsafe!ffi{
+io.eprint("error: {message}")
+proc.quit(2)
+}
+fn run_native(exe:Str,out_file:Str,secs:Int,rest:List[Str],windows:Bool)->Int!unsafe!ffi{
+var line="\"{exe}\""
+for a in rest{
+line="{line} \"{a}\""
+}
+// The program's own output goes to standard error: standard output is the report.
+if windows{
+let pre=if secs>0{"set \"SIQ_PROFILE_SECONDS={secs}\" && "}else{""}
+// `cmd /c` takes off the first and the last quote of a line that starts with one.
+return build.shell("\"set \"SIQ_PROFILE_OUT={out_file}\" && {pre}{line} 1>&2\"")
+}
+let pre=if secs>0{"SIQ_PROFILE_SECONDS={secs} "}else{""}
+build.shell("SIQ_PROFILE_OUT='{out_file}' {pre}{line} >&2")
+}
+/// `profile [--json|--svg|--text|--folded] [-o FILE] [--top N] [--lines N] [--callers FUNCTION] [--budget MS] [--seconds N] [--allocs] [--opt=LIST] [--std DIR] PROGRAM [ARGS...]`:
+/// build PROGRAM (a file, or a package) natively with the sampling profiler, run it with ARGS (its output goes to standard error),
+/// and report on standard output. `--seconds N` ends a program that does not end by itself after N seconds of running time. The
+/// status is the program's when it failed, else 0.
+pub fn cli(args:List[Str])!fs!env!io!unsafe!ffi!net{
+var format="text"
+var out=""
+var top=15
+var lines_of=10
+var focus=""
+var budget="16.7"
+var secs=0
+var allocs=false
+var std_given=""
+var passes=opt.ALL
+var path=""
+var rest:List[Str]=[]
+var k=1
+while k<args.len(){
+let a=args[k]
+if path!=""{
+rest.push(a)
+k+=1
+}else if a=="--json"or a=="--svg"or a=="--text"or a=="--folded"{
+format=a.byte_slice(2,a.byte_len())
+k+=1
+}else if a=="-o"or a=="--top"or a=="--lines"or a=="--callers"or a=="--budget"or a=="--seconds"or a=="--std"{
+if k+1>=args.len(){
+bad("`{a}` needs a value")
+}
+let v=args[k+1]
+if a=="-o"{
+out=v
+}else if a=="--top"{
+top=v.int()
+}else if a=="--lines"{
+lines_of=v.int()
+}else if a=="--callers"{
+focus=v
+}else if a=="--budget"{
+budget=v
+}else if a=="--seconds"{
+secs=v.int()
+}else{
+std_given=v
+}
+k+=2
+}else if a=="--allocs"{
+allocs=true
+k+=1
+}else if a=="--no-opt"{
+passes=0
+k+=1
+}else if a.starts_with("--opt="){
+match opt.from_args([a],opt.ALL){
+ok(x)=>passes=x
+err(e)=>bad(e)
+}
+k+=1
+}else if a.starts_with("-")and a!="-"{
+bad("unknown option `{a}`; see `siq help`")
+}else{
+path=a.replace("\\","/")
+k+=1
+}
+}
+let main_path=match runner.input_of(path){
+ok(p)=>p
+err(e)=>{
+bad(e)
+return
+}
+}
+let base=match package.root_of(main_path){
+some(r)=>r
+none=>{
+let cut=main_path.replace("\\","/").split("/")
+if cut.len()<=1{"."}else{cut.take(cut.len()-1).join("/")}
+}
+}
+let target=build.host_target()
+let windows=target==codegen.TARGET_WINDOWS
+match build.executable(main_path,build.std_dir(std_given),target,false,false,"",passes|opt.PROFILE|(if allocs{opt.ALLOCS}else{0})){
+ok(built)=>{
+if built.1!=""{
+io.eprint(built.1.trim())
+}
+let _a=fs.create_dir("{base}/target")
+let _b=fs.create_dir("{base}/target/profile")
+let exe="{base}/target/profile/siq-profile{build.exe_extension(target)}"
+let file="{base}/target/profile/last.profile"
+if not build.write_bytes(exe,built.0)or not build.make_executable(exe){
+bad("cannot write `{exe}`")
+}
+let _gone=fs.remove(file)
+let status=run_native(exe,file,secs,rest,windows)
+let code=if windows{status}else{status/256}
+let text=match fs.read_text(file){
+ok(t)=>t
+err(_)=>{
+io.eprint("error: the program wrote no profile (it ended with status {code} before the profiler started?)")
+proc.quit(if code!=0{code}else{1})
+return
+}
+}
+let p=parse(text)
+let r=analyze(p)
+let budget_us=(budget.float_or(16.7)*1000.0).round().to[Int]()
+var report=""
+if format=="json"{
+report=json_report(main_path,p,r,budget_us)
+}else if format=="svg"{
+report=flame_svg(main_path,p)
+}else if format=="folded"{
+report=folded(p)
+}else{
+report=text_report(main_path,p,r,top,lines_of,focus,budget_us)
+}
+if out!=""{
+match fs.write_text(out,"{report}\n"){
+ok(_)=>io.eprint("wrote {out}")
+err(_)=>bad("cannot write `{out}`")
+}
+}else{
+print(report)
+}
+if code!=0{
+io.eprint("the program ended with status {code}")
+}
+proc.quit(code)
+}
+err(errs)=>{
+for e in errs{
+io.eprint(build.error_text(e))
+}
+proc.quit(1)
+}
+}
+}

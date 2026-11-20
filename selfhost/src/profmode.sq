@@ -1,0 +1,204 @@
+// `siq profile`: the program is built with an entry that starts and ends the profiler (`entry_main`, which the compiler prefers to
+// `main`; `std/prof.sq`), and with polls: at the entry of every function that is more than a few instructions long or calls
+// something, and on every edge that goes back to the head of a loop, `if prof.sys_due() { prof.sample() }`. The check is one
+// decrement of a counter; the sample (a clock reading, and every millisecond the frames of the stack) is out of line.
+use pkg.ast
+use pkg.parser
+use pkg.sir
+use pkg.types
+/// The items of the program with the entry that runs `main` between the start and the end of the profiler, and the text they
+/// index (the program's text and the entry). A program without `main` is left as it is.
+pub fn apply(user:List[ast.Item],src:Str,allocs:Bool)->(List[ast.Item],Str){
+var has_main=false
+var returns_res=false
+for item in user{
+match item.kind{
+Fn(f)=>{
+if f.name.name=="main"and f.params.is_empty(){
+has_main=true
+match f.ret{
+some(t)=>{
+match t.kind{
+Path{path,..}=>{
+if path.len()==1 and path[0].name=="Res"{
+returns_res=true
+}
+}
+_=>{}
+}
+}
+none=>{}
+}
+}
+}
+_=>{}
+}
+}
+if not has_main{
+return(user,src)
+}
+let counting=if allocs{"prof.count_allocs()\n"}else{""}
+let body=if returns_res{"{counting}prof.start()\nlet r=main()\nprof.stop()\nmain_exit(r)\n"}else{"{counting}prof.start()\nmain()\nprof.stop()\n"}
+let gen="\nfn entry_main()\{\n{body}}\n"
+let all="{src}{gen}"
+let parsed=parser.parse_with(all,src.byte_len(),all.byte_len(),[])
+var out=user
+for item in parsed.0.items{
+out.push(item)
+}
+(out,all)
+}
+fn is_call(i:sir.Inst)->Bool{
+match i{
+ICall(_,_)=>true
+ICallIndirect(_,_)=>true
+ICallExtern(_,_)=>true
+_=>false
+}
+}
+// The block `p` that takes the arguments of an edge to `target`, calls `sample` when the count has run out and goes on to `target`.
+fn poll_block(mut f:sir.Func,target:Int,sample:Int,at:Int)->Int{
+let saved=f.pos
+f.pos=at
+let p=f.new_block()
+let s=f.new_block()
+var ps:List[Int]=[]
+var ss:List[Int]=[]
+for prm in f.blocks[target].params{
+let ty=f.ty(prm)
+ps.push(f.add_param(p,ty))
+ss.push(f.add_param(s,ty))
+}
+let due=f.push(p,sir.Inst.IBuiltin("prof.sys_due",[]),types.Ty.TBool)
+f.blocks[p].term=some(sir.Term.TBranch(due,s,ps,target,ps))
+let _call=f.push(s,sir.Inst.IBuiltin("prof.sys_poll",[]),types.Ty.TUnit)
+f.blocks[s].term=some(sir.Term.TJump(target,ss))
+f.pos=saved
+p
+}
+// `t` with the successors `from` made `to` (the branches keep their arguments).
+fn retarget(t:sir.Term,from:Int,to:Int)->sir.Term{
+match t{
+TJump(b,args)=>sir.Term.TJump(if b==from{to}else{b},args)
+TBranch(c,a,aa,b,ba)=>sir.Term.TBranch(c,if a==from{to}else{a},aa,if b==from{to}else{b},ba)
+TSwitch(v,cases,d)=>{
+var cs:List[(Int,Int)]=[]
+for k in cases{
+cs.push((k.0,if k.1==from{to}else{k.1}))
+}
+sir.Term.TSwitch(v,cs,if d==from{to}else{d})
+}
+_=>t
+}
+}
+fn instrument(f0:sir.Func,sample:Int)->sir.Func{
+var f=f0
+var size=0
+var calls=false
+for b in f.blocks{
+for v in b.insts{
+size+=1
+match f.values[v].def{
+DInst(i)=>{
+if is_call(i){
+calls=true
+}
+}
+DParam(_,_)=>{}
+}
+}
+}
+// The edges that go back to the head of a loop (to a block that comes no later in the reverse postorder).
+let order=f.rpo()
+var place:Map[Int,Int]=Map.new()
+for k in 0..order.len(){
+place[order[k]]=k
+}
+var polls:Map[Int,Int]=Map.new()
+for b in order{
+match f.blocks[b].term{
+some(t)=>{
+var nt=t
+for s in sir.term_successors(t){
+if place.get(s).unwrap_or(-1)<=place.get(b).unwrap_or(0)and place.contains(s){
+var p=polls.get(s).unwrap_or(-1)
+if p<0{
+var at=f.pos
+if not f.blocks[s].insts.is_empty(){
+at=f.values[f.blocks[s].insts[0]].at
+}
+p=poll_block(mut f,s,sample,at)
+polls[s]=p
+}
+nt=retarget(nt,s,p)
+}
+}
+f.blocks[b].term=some(nt)
+}
+none=>{}
+}
+}
+// The entry: a block of its own, where the old one (moved to the end) used to be.
+if calls or size>=12{
+let m=f.blocks.len()
+let old=f.blocks[0]
+f.blocks.push(old)
+for k in 0..old.params.len(){
+let v=old.params[k]
+f.values.set(v,sir.ValueData{ty:f.values[v].ty,def:sir.ValueDef.DParam(m,k),at:f.values[v].at})
+}
+for b in 1..m+1{
+match f.blocks[b].term{
+some(t)=>f.blocks[b].term=some(retarget(t,0,m))
+none=>{}
+}
+}
+var tys:List[types.Ty]=[]
+for v in old.params{
+tys.push(f.ty(v))
+}
+f.blocks.set(0,sir.Blk{params:[],insts:[],term:none})
+let saved=f.pos
+let s=f.new_block()
+var qs:List[Int]=[]
+var ss:List[Int]=[]
+for ty in tys{
+qs.push(f.add_param(0,ty))
+ss.push(f.add_param(s,ty))
+}
+let due=f.push(0,sir.Inst.IBuiltin("prof.sys_due",[]),types.Ty.TBool)
+f.blocks[0].term=some(sir.Term.TBranch(due,s,qs,m,qs))
+let _call=f.push(s,sir.Inst.IBuiltin("prof.sys_poll",[]),types.Ty.TUnit)
+f.blocks[s].term=some(sir.Term.TJump(m,ss))
+f.pos=saved
+}
+// The loads the reference counting leaves without a reference are told per value: the new ones are none.
+if not f.borrowed_loads.is_empty(){
+while f.borrowed_loads.len()<f.values.len(){
+f.borrowed_loads.push(false)
+}
+}
+f
+}
+/// The functions with the polls, or the message when the profiler's `sample` is not among them.
+pub fn polls(funcs:List[sir.Func])->Res[List[sir.Func],Str]{
+var sample=-1
+for k in 0..funcs.len(){
+if funcs[k].name=="prof.sample"{
+sample=k
+}
+}
+if sample<0{
+return err("the profiler's `prof.sample` was inlined away or is missing: build with the inliner off (`--opt=fold,params,branch,cfg,dce,sroa,loop,pure,memo`)")
+}
+var out:List[sir.Func]=[]
+for k in 0..funcs.len(){
+let f=funcs[k]
+if f.name.starts_with("prof.")or f.blocks.is_empty()or k==sample{
+out.push(f)
+}else{
+out.push(instrument(f,sample))
+}
+}
+ok(out)
+}
