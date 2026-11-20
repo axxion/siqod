@@ -448,3 +448,124 @@ pub fn main() !io !async {
     assert_eq!((o.status, o.stdout.trim(), o.stderr.as_str()), (0, "[5, 7, 9]", ""));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---- `std.plane`, `std.atlas` and `std.asset` (5.11f): typed planes, the rectangle packer and the `.sqa` container. `src/asset_main.sq` prints
+// the lines of `src/asset_lines.sq`: a small container written without compression, whose bytes the Python writer
+// `tools/golden_asset.py` makes independently from the byte layout (`expected_asset.txt`), the zlib bytes, the packer's layout, the
+// plane operations and the round trips (`expected_asset_frames.txt`), and with `full` the container of the forge scene and the
+// reference character in both looks and a large damaged-input fuzz (`expected_asset_full.txt`); the last two are recorded from the
+// native run and held equal on the interpreter (the small ones), on `wasm` and for every number of threads.
+
+fn assert_asset(out: &str, full: bool, what: &str) {
+    let mut want = lines_of("expected_asset.txt");
+    want.extend(lines_of("expected_asset_frames.txt"));
+    if full {
+        want.extend(lines_of("expected_asset_full.txt"));
+    }
+    assert_eq!(out.lines().collect::<Vec<_>>(), want.iter().map(String::as_str).collect::<Vec<_>>(), "{what}: the containers differ from the reference");
+}
+
+#[test]
+fn the_plane_atlas_and_asset_properties_hold() {
+    let dir = package("art-asset-props");
+    let o = common::siq_in(&dir, &["test", "src/asset_props.sq"]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
+    assert!(o.stdout.contains(" passed, 0 failed"), "{}", o.stdout);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_asset_bytes_are_the_python_writers_in_the_interpreter() {
+    let dir = package("art-asset-interp");
+    let o = common::siq_in(&dir, &["run", "src/asset_main.sq"]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""));
+    assert_asset(&o.stdout, false, "interpreter");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn the_asset_bytes_are_the_same_natively_for_every_number_of_threads() {
+    let dir = package("art-asset-native");
+    let exe = dir.join(if cfg!(windows) { "asm.exe" } else { "asm" });
+    let o = common::siq_in(&dir, &["build", "src/asset_main.sq", "-o", &exe.to_string_lossy(), "--check-leaks"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    for threads in ["1", "2", "8"] {
+        let ran = common::output_within(Command::new(&exe).arg("full").env("SIQ_THREADS", threads)).unwrap();
+        assert_eq!((ran.status.code(), String::from_utf8_lossy(&ran.stderr).into_owned()), (Some(0), String::new()), "{threads} threads");
+        assert_asset(&common::text(&ran.stdout), true, &format!("native, {threads} threads"));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_asset_bytes_are_the_same_on_wasm() {
+    let dir = package("art-asset-wasm");
+    let module = dir.join("asm.wasm");
+    let o = common::siq_in(&dir, &["build", "src/asset_main.sq", "--target", "wasm", "-o", &module.to_string_lossy(), "--check-leaks"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    match runtime() {
+        None => eprintln!("skipped: no WASI runtime (wasmtime or node)"),
+        Some(cmd) => {
+            let ran = Command::new(&cmd[0]).args(&cmd[1..]).arg(&module).arg("full").output().unwrap();
+            assert_eq!((ran.status.code(), common::text(&ran.stderr)), (Some(0), String::new()));
+            assert_asset(&common::text(&ran.stdout), true, "wasm");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The Python writer makes the container's bytes again (the six uncompressed forms of `expected_asset.txt`), and Python's own zlib,
+/// SHA-256 and CRC-32 read a container the library wrote with compression, every filter decoded again in Python.
+#[test]
+fn the_container_is_written_and_read_by_the_python_mirror() {
+    let python = ["python", "python3"].iter().find(|p| Command::new(p).arg("-c").arg("import zlib, hashlib").output().is_ok_and(|o| o.status.success()));
+    let Some(python) = python else {
+        eprintln!("skipped: no Python");
+        return;
+    };
+    let tools = common::root().join("compiler/tests/art/tools");
+    let o = Command::new(python).arg("-I").arg(tools.join("golden_asset.py")).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(common::text(&o.stdout).lines().map(String::from).collect::<Vec<_>>(), lines_of("expected_asset.txt"));
+    let dir = package("art-asset-python");
+    let file = dir.join("small.sqa");
+    let w = common::siq_in(&dir, &["run", "src/asset_write.sq", "--", &file.to_string_lossy()]);
+    assert_eq!((w.status, w.stderr.as_str()), (0, ""), "{}", w.stdout);
+    let c = Command::new(python).arg("-I").arg(tools.join("golden_asset.py")).arg("check").arg(&file).output().unwrap();
+    assert!(c.status.success(), "{}{}", String::from_utf8_lossy(&c.stdout), String::from_utf8_lossy(&c.stderr));
+    assert!(common::text(&c.stdout).contains("check ok: 4 planes, 3 zlib"), "{}", common::text(&c.stdout));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The demo `examples/art/bake_sheet` writes the planes and the frame table of the forge scene and the reference character, both looks,
+/// into one container (`asset-small FILE`): its length and SHA-256 are the "asset sheets" line of `expected_asset_full.txt`, whatever the
+/// number of threads; `unpack FILE DIR` reads it back and writes the four contact sheets from its planes, which are the golden PNGs
+/// of the baker, byte for byte (so every plane came back as it went in).
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn the_container_of_the_sheets_is_golden_and_reads_back_as_the_golden_pngs() {
+    let dir = common::scratch("art-asset-sheets");
+    copy(&common::root().join("examples/art/bake_sheet"), &dir);
+    let exe = dir.join(if cfg!(windows) { "bake.exe" } else { "bake" });
+    let o = common::siq_in(&dir, &["build", "src/bake_sheet.sq", "-o", &exe.to_string_lossy(), "--check-leaks"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    let line = lines_of("expected_asset_full.txt").into_iter().find(|l| l.starts_with("asset sheets ") && l.split(' ').count() == 4).unwrap();
+    let f: Vec<&str> = line.split(' ').collect();
+    for threads in ["1", "8"] {
+        let file = dir.join(format!("sheets-{threads}.sqa"));
+        let ran = common::output_within(Command::new(&exe).args(["asset-small", &file.to_string_lossy()]).env("SIQ_THREADS", threads)).unwrap();
+        assert_eq!((ran.status.code(), String::from_utf8_lossy(&ran.stderr).into_owned()), (Some(0), String::new()), "{threads} threads");
+        let bytes = std::fs::read(&file).unwrap();
+        assert_eq!((bytes.len().to_string(), common::sha256::hex(&common::sha256::sha256(&bytes))), (f[2].to_string(), f[3].to_string()), "the container of {threads} threads");
+        let out = dir.join(format!("out-{threads}"));
+        std::fs::create_dir_all(&out).unwrap();
+        let un = common::output_within(Command::new(&exe).args(["unpack", &file.to_string_lossy(), &out.to_string_lossy()]).env("SIQ_THREADS", threads)).unwrap();
+        assert_eq!((un.status.code(), String::from_utf8_lossy(&un.stderr).into_owned()), (Some(0), String::new()), "{threads} threads");
+        for name in ["forge_pixel", "forge_gouache", "figure_pixel", "figure_gouache"] {
+            let want = std::fs::read(common::root().join(format!("compiler/tests/art/golden/bake_{name}.png"))).unwrap();
+            assert!(std::fs::read(out.join(format!("{name}.png"))).unwrap() == want, "{name}.png from the container of {threads} threads is not the golden PNG");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

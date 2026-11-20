@@ -8,6 +8,10 @@
 //     siq run src/bake_sheet.sq planes [FILE]   the planes of one forge sprite side by side (albedo, normal, depth, ao, sky,
 //                                               emissive, id, coverage)
 //     siq run src/bake_sheet.sq bench           milliseconds per frame (build it with `siq build`; SIQ_THREADS=n chooses the cores)
+//     siq run src/bake_sheet.sq asset FILE      the planes and frames of both scenes in both looks in one .sqa container (std.asset)
+//     siq run src/bake_sheet.sq asset-small FILE   the same for the small pictures of the goldens (the container's SHA-256 is golden)
+//     siq run src/bake_sheet.sq unpack FILE [DIR]  reads a container back and writes the four contact sheets from its planes
+//     siq run src/bake_sheet.sq asset-bench     a synthetic container of 300 objects in 8 directions: write, read and region load times
 //
 // Nothing here but the standard library: the program is the whole renderer.
 use std.io
@@ -16,6 +20,9 @@ use std.env
 use std.time
 use std.art
 use std.png
+use std.math
+use std.asset
+use std.plane
 use std.vec
 use pkg.sheets
 fn write(path:Str,img:png.Image)!fs{
@@ -33,6 +40,105 @@ write("{dir}figure_pixel.png",sheets.contact(fp.frames,8,figure.zoom,false))
 let fg=sheets.figure_sheet(figure,art.gouache())
 write("{dir}figure_gouache.png",sheets.contact(fg.frames,8,figure.zoom,true))
 io.print("{pixel[0].w}x{pixel[0].h} forge frames, {fp.w}x{fp.h} figure frames, written to {dir}")
+}
+fn write_asset(path:Str,forge:sheets.Cfg,figure:sheets.Cfg)!io!fs!async{
+let w=sheets.sheet_writer(forge,figure)
+match asset_fs.write(path,w,asset.Opts.new()){
+ok(_)=>io.print("{w.plane_count()} planes, {w.frames.len()} frames written to {path}")
+err(e)=>io.print("cannot write {path}: {e}")
+}
+}
+// The four contact sheets of the pictures in a container, as the PNGs `small` and the default run write.
+fn unpack(path:Str,dir:Str)!io!fs{
+match asset_fs.read(path){
+err(e)=>io.print("cannot read {path}: {e}")
+ok(a)=>{
+for look in["pixel","gouache"]{
+let clip=if look=="pixel"{0}else{1}
+let gouache=look=="gouache"
+let forge=sheets.albedos(a,"forge/{look}/",8)
+write("{dir}forge_{look}.png",sheets.contact_planes(forge,4,1,gouache))
+let n=a.region(1,1).filter(|f|f.clip==clip).len()
+let figure=sheets.albedos(a,"figure/{look}/",n)
+write("{dir}figure_{look}.png",sheets.contact_planes(figure,8,1,gouache))
+}
+io.print("{a.plane_count()} planes, {a.frames().len()} frames read from {path}, sheets written to {dir}")
+}
+}
+}
+// A synthetic region: 300 objects in 8 directions, each frame a 32 x 32 albedo (RGBA) and a 16-bit depth plane, shapes that
+// compress like a sprite does (flat areas, a gradient, a rim).
+fn synthetic(objects:Int)->asset.Writer{
+var w=asset.Writer.new()
+for o in 0..objects{
+for d in 0..8{
+var alb:plane.Plane[U8]=plane.Plane.new(32,32,4)
+var dep:plane.Plane[U16]=plane.Plane.new(32,32,1)
+for y in 0..32{
+for x in 0..32{
+let dx=x-16+(d%3)
+let dy=y-18
+let r=dx*dx+dy*dy
+if r<(100+o%40)*4{
+alb.seti(x,y,0,(60+(x*3+o)%90))
+alb.seti(x,y,1,(40+(y*4+d*9)%80))
+alb.seti(x,y,2,(30+o%120))
+alb.seti(x,y,3,255)
+dep.seti(x,y,0,32768+400-r)
+}
+}
+}
+let a=w.add("o{o}/d{d}.albedo",alb)
+let b=w.add("o{o}/d{d}.depth",dep)
+w.add_frame(asset.Frame{object:o,clip:0,dir:d,frame:0,pivot_x:16.0,pivot_y:28.0,planes:[a,-1,b],anchors:[]})
+}
+}
+w
+}
+fn asset_bench()!io!time!async{
+let objects=300
+let w=synthetic(objects)
+for compress in[false,true]{
+let o=if compress{asset.Opts.new()}else{asset.Opts.raw().with_hash(true)}
+let t0=time.now()
+let bytes=w.write(o).unwrap()
+let tw=ms(t0)
+var raw=0
+for i in 0..w.plane_count(){
+raw+=w.raw(i).len()
+}
+io.print("{if compress{"zlib+filter"}else{"raw"}}: {w.plane_count()} planes, {raw} bytes of samples in a file of {bytes.len()} bytes, written in {tw} ms ({raw / 1024 / (if tw<1{1}else{tw})} MB/s of samples)")
+let t1=time.now()
+let loaded=asset.load(bytes).unwrap()
+let tl=ms(t1)
+io.print("  load (index, SHA-256 and every CRC-32): {tl} ms")
+var best_open=1000000
+var best_albedo=1000000
+var best_all=1000000
+var best_par=1000000
+var sum=0
+for _ in 0..3{
+let t2=time.now()
+let opened=asset.open(bytes).unwrap()
+best_open=math.min(best_open,ms(t2))
+let t3=time.now()
+let frames=opened.region(0,objects)
+for f in frames{
+sum+=opened.plane_u8(f.planes[0]).unwrap().at(16,18,3)
+}
+best_albedo=math.min(best_albedo,ms(t3))
+let t4=time.now()
+for f in frames{
+sum+=opened.plane_u8(f.planes[0]).unwrap().at(16,18,3)+opened.plane_u16(f.planes[2]).unwrap().at(16,18,0)%7
+}
+best_all=math.min(best_all,ms(t4))
+let t5=time.now()
+let par=opened.load_u8(frames.map(|f|f.planes[0])).unwrap()
+best_par=math.min(best_par,ms(t5))
+sum+=par[0].at(16,18,3)
+}
+io.print("  open (header and index only): {best_open} ms; region of {objects} objects x 8 directions = 2400 frames: albedo planes {best_albedo} ms, albedo and depth planes {best_all} ms, albedo planes on all cores (load_u8) {best_par} ms (best of 3; check {sum}, {loaded.plane_count()} planes)")
+}
 }
 fn ms(t:time.Instant)->Int!time{
 time.elapsed(t).millis()
@@ -67,15 +173,26 @@ io.print("figure walk, pixel look: {sp.frames.len()} frames in {ms(t4)} ms, {ms(
 pub fn main()!io!fs!env!async!time{
 var mode=""
 var arg=""
+var arg2=""
 for a in env.args(){
 if mode==""{
 mode=a
-}else{
+}else if arg==""{
 arg=a
+}else{
+arg2=a
 }
 }
 if mode=="bench"{
 bench()
+}else if mode=="asset"{
+write_asset(if arg==""{"sheets.sqa"}else{arg},sheets.fine_forge(),sheets.fine_figure())
+}else if mode=="asset-small"{
+write_asset(if arg==""{"sheets.sqa"}else{arg},sheets.small_forge(),sheets.small_figure())
+}else if mode=="unpack"{
+unpack(if arg==""{"sheets.sqa"}else{arg},if arg2==""{""}else{"{arg2}/"})
+}else if mode=="asset-bench"{
+asset_bench()
 }else if mode=="planes"{
 let cfg=sheets.small_forge()
 let s=sheets.forge_baked(cfg.cell)

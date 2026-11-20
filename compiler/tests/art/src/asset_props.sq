@@ -1,0 +1,487 @@
+// Properties of `std.plane`, `std.atlas` and `std.asset` (5.11f): what holds for every plane, packing and container, checked in the
+// interpreter, and the damaged-input fuzz of the container reader (it must answer `err` and never trap). `siq test src/asset_props.sq`
+// in this directory.
+use std.hash
+use std.png
+use std.sdf
+use std.surf
+use std.art
+use std.plane
+use std.atlas
+use std.asset
+use pkg.gen
+use pkg.asset_lines
+
+fn rnd(mut r: gen.Split, n: Int) -> Int {
+    (r.next() >> 11).to[Int]() % n
+}
+
+fn noise8(w: Int, h: Int, n: Int, seed: Int) -> plane.Plane[U8] {
+    var r = gen.Split.new(seed)
+    var p: plane.Plane[U8] = plane.Plane.new(w, h, n)
+    for k in 0..p.px.len() {
+        p.px[k] = rnd(mut r, 256).to[U8]()
+    }
+    p
+}
+
+fn smooth16(w: Int, h: Int, seed: Int) -> plane.Plane[U16] {
+    var r = gen.Split.new(seed)
+    var p: plane.Plane[U16] = plane.Plane.new(w, h, 1)
+    for y in 0..h {
+        for x in 0..w {
+            p.seti(x, y, 0, 20000 + x * 37 + y * 11 + rnd(mut r, 5))
+        }
+    }
+    p
+}
+
+fn floats(w: Int, h: Int, seed: Int) -> plane.Plane[F32] {
+    var r = gen.Split.new(seed)
+    var p: plane.Plane[F32] = plane.Plane.new(w, h, 1)
+    for y in 0..h {
+        for x in 0..w {
+            p.setf(x, y, 0, (rnd(mut r, 2001) - 1000).to[Float]() / 8.0)
+        }
+    }
+    p
+}
+
+test "get and set take a sample back, outside is get_or's default, rects are cut to the plane" {
+    var p: plane.Plane[U8] = plane.Plane.new(6, 5, 3)
+    p.set(2, 3, 1, 77.to[U8]())
+    assert p.get(2, 3, 1) == 77.to[U8]() and p.at(2, 3, 1) == 77 and p.getf(2, 3, 1) == 77.0
+    assert p.get_or(9, 0, 0, 5.to[U8]()) == 5.to[U8]() and p.get_or(-1, 0, 0, 6.to[U8]()) == 6.to[U8]()
+    assert p.get_clamped(99, 99, 1) == p.get(5, 4, 1)
+    p.fill_rect(-3, -3, 5, 5, 9.to[U8]())
+    assert p.at(1, 1, 0) == 9 and p.at(2, 2, 0) == 0 and p.at(0, 0, 2) == 9
+    p.fill(4.to[U8]())
+    assert p.at(5, 4, 2) == 4 and p.len() == 90 and p.is_compact()
+    p.setf(0, 0, 0, 300.7)
+    p.setf(1, 0, 0, -4.0)
+    p.setf(2, 0, 0, 12.5)
+    assert p.at(0, 0, 0) == 255 and p.at(1, 0, 0) == 0 and p.at(2, 0, 0) == 13
+    p.seti(3, 0, 0, 258)
+    assert p.at(3, 0, 0) == 2
+}
+
+test "a view shares what it shows, a crop is a copy, and changing one does not change the other" {
+    let a = noise8(9, 7, 2, 1)
+    let v = a.view(2, 1, 5, 4)
+    assert not v.is_compact() and v.at(0, 0, 1) == a.at(2, 1, 1) and v.at(4, 3, 0) == a.at(6, 4, 0)
+    let c = a.crop(2, 1, 5, 4)
+    assert c.is_compact() and c.same(v) and c.same(v.compact())
+    let before = a.at(1, 1, 0)
+    var m = a.view(1, 1, 3, 3)
+    m.set(0, 0, 0, ((before + 1) % 256).to[U8]())
+    assert m.at(0, 0, 0) == (before + 1) % 256 and a.at(1, 1, 0) == before
+}
+
+test "flips and transpose undo themselves, blit and paste copy exactly, scaling by one changes nothing" {
+    let a = noise8(11, 8, 4, 2)
+    assert a.flip_x().flip_x().same(a) and a.flip_y().flip_y().same(a) and a.transpose().transpose().same(a)
+    assert a.flip_x().at(0, 3, 2) == a.at(10, 3, 2) and a.flip_y().at(4, 0, 1) == a.at(4, 7, 1)
+    assert a.transpose().w == 8 and a.transpose().at(3, 9, 2) == a.at(9, 3, 2)
+    var b: plane.Plane[U8] = plane.Plane.new(11, 8, 4)
+    b.paste(a, 0, 0)
+    assert b.same(a)
+    var c: plane.Plane[U8] = plane.Plane.new(20, 20, 4)
+    c.blit(a, 2, 1, 6, 5, 15, 17)
+    assert c.at(15, 17, 0) == a.at(2, 1, 0) and c.at(19, 19, 3) == a.at(6, 3, 3) and c.at(14, 17, 0) == 0
+    c.blit(a, 0, 0, 11, 8, -4, -3)
+    assert c.at(0, 0, 1) == a.at(4, 3, 1)
+    assert a.scaled(11, 8, false).same(a) and a.scaled(11, 8, true).same(a)
+    assert a.map(|v| v).same(a)
+}
+
+test "samples at the middle of a pixel are the pixel, between them the average, outside the edge" {
+    let a = noise8(6, 6, 1, 3)
+    for y in 0..6 {
+        for x in 0..6 {
+            assert a.nearest(x.to[Float]() + 0.5, y.to[Float]() + 0.5, 0) == a.get(x, y, 0)
+            assert a.bilinear(x.to[Float]() + 0.5, y.to[Float]() + 0.5, 0) == a.getf(x, y, 0)
+        }
+    }
+    let m = (a.getf(2, 2, 0) + a.getf(3, 2, 0)) / 2.0
+    assert (a.bilinear(3.0, 2.5, 0) - m).abs() < 0.000001
+    assert a.bilinear(-5.0, -5.0, 0) == a.getf(0, 0, 0) and a.nearest(50.0, 2.5, 0) == a.get(5, 2, 0)
+}
+
+test "map and par_map give the same plane for every size, the bands are a fixed cut" {
+    for h in [0, 1, 15, 16, 17, 40] {
+        let a = noise8(13, h, 3, h + 5)
+        assert a.map(|v| (v.to[Int]() ^ 85).to[U8]()).same(a.par_map(|v| (v.to[Int]() ^ 85).to[U8]()))
+    }
+    let cuts = plane.bands(40, 16)
+    assert cuts == [(0, 16), (16, 32), (32, 40)] and plane.bands(0, 16) == []
+}
+
+test "F32 planes keep every bit pattern, and bytes and PNG round trip" {
+    var f: plane.Plane[F32] = plane.Plane.new(4, 4, 1)
+    var r = gen.Split.new(8)
+    for k in 0..16 {
+        let bits = (r.next() & 0xFFFFFFFF).to[Int]()
+        // skip the NaN patterns: their payload is the machine's
+        let exp = (bits >> 23) & 255
+        f.px[k] = 0.0.to[F32]().with_raw(if exp == 255 { bits & 0x7FFFFF | 0x3F800000 } else { bits })
+    }
+    let b = f.to_bytes()
+    let g: plane.Plane[F32] = plane.from_bytes(4, 4, 1, b, 0.0.to[F32]()).unwrap()
+    assert g.same(f) and g.to_bytes() == b and b.len() == 64
+    assert plane.from_bytes(4, 4, 1, b.slice(0, 63), 0.0.to[F32]()).is_err()
+    for n in [1, 2, 3, 4] {
+        let a = noise8(7, 5, n, 20 + n)
+        let png = a.to_png().unwrap()
+        let back = plane.from_png(png, n).unwrap()
+        assert back.same(a)
+        assert plane.from_image(a.to_image(), n).same(a)
+    }
+}
+
+test "the packer: no overlap, inside the atlas, every rectangle placed, the same layout every time" {
+    var r = gen.Split.new(5)
+    for round in 0..6 {
+        var sizes: List[(Int, Int)] = []
+        let count = 5 + rnd(mut r, 30)
+        for _ in 0..count {
+            sizes.push((1 + rnd(mut r, 30), 1 + rnd(mut r, 24)))
+        }
+        let pad = round % 3
+        let ext = if round % 2 == 0 { 0 } else { 1 }
+        let o = atlas.Opts.new().with_pad(pad).with_extrude(ext).with_pow2(round == 5)
+        let l = atlas.pack(sizes, o).unwrap()
+        assert l.placed.len() == count
+        for i in 0..count {
+            let a = l.placed[i]
+            assert a.index == i and a.w == sizes[i].0 and a.h == sizes[i].1
+            assert a.x - ext >= 0 and a.y - ext >= 0 and a.x + a.w + ext <= l.w and a.y + a.h + ext <= l.h
+            for j in 0..i {
+                let b = l.placed[j]
+                let gap = pad + 2 * ext
+                let apart = a.x + a.w + gap <= b.x or b.x + b.w + gap <= a.x or a.y + a.h + gap <= b.y or b.y + b.h + gap <= a.y
+                assert apart
+            }
+        }
+        if round == 5 {
+            assert l.w & (l.w - 1) == 0 and l.h & (l.h - 1) == 0
+        }
+        let l2 = atlas.pack(sizes, o).unwrap()
+        assert l2.w == l.w and l2.h == l.h
+        for i in 0..count {
+            assert l2.placed[i].x == l.placed[i].x and l2.placed[i].y == l.placed[i].y
+        }
+    }
+}
+
+fn pack_err(sizes: List[(Int, Int)], o: atlas.Opts) -> Opt[atlas.Err] {
+    match atlas.pack(sizes, o) {
+        ok(_) => none
+        err(e) => some(e)
+    }
+}
+
+test "the packer says why it cannot: a rectangle too large, nothing to pack, a full atlas" {
+    assert pack_err([(5000, 3)], atlas.Opts.new()) == some(atlas.Err.TooBig(0))
+    assert pack_err([(3, 3), (0, 4)], atlas.Opts.new()) == some(atlas.Err.TooBig(1))
+    assert atlas.pack([], atlas.Opts.new()).unwrap().placed.len() == 0
+    var many: List[(Int, Int)] = []
+    for _ in 0..40 {
+        many.push((30, 30))
+    }
+    assert pack_err(many, atlas.Opts.new().with_max(64, 64)) == some(atlas.Err.Full)
+    assert atlas.pack(many, atlas.Opts.new().with_max(256, 256)).is_ok()
+}
+
+test "an atlas of planes keeps names, extrudes the edges and round trips as text" {
+    var items: List[plane.Plane[U8]] = []
+    var names: List[Str] = []
+    for i in 0..7 {
+        items.push(noise8(3 + i, 4 + i % 3, 4, 40 + i))
+        names.push("tile{i}")
+    }
+    let o = atlas.Opts.new().with_extrude(2).with_pad(1)
+    let built = atlas.build(names, items, o).unwrap()
+    for i in 0..7 {
+        let r = built.atlas.region("tile{i}").unwrap()
+        assert r.w == items[i].w and r.h == items[i].h
+        assert built.plane.crop(r.x, r.y, r.w, r.h).same(items[i])
+        // the extruded ring is the nearest edge pixel
+        for c in 0..4 {
+            assert built.plane.get(r.x - 2, r.y - 1, c) == items[i].get(0, 0, c)
+            assert built.plane.get(r.x + r.w + 1, r.y + r.h - 1, c) == items[i].get(r.w - 1, r.h - 1, c)
+        }
+    }
+    assert built.atlas.region("nope").is_none() and built.atlas.len() == 7
+    let t = atlas.Atlas.parse(built.atlas.to_text()).unwrap()
+    assert t.to_text() == built.atlas.to_text() and t.region("tile3").unwrap().x == built.atlas.region("tile3").unwrap().x
+    assert atlas.Atlas.parse("4 4\na 0 0 5 1\n").is_err() and atlas.Atlas.parse("").is_err() and atlas.Atlas.parse("x y").is_err()
+    names.push("tile0")
+    items.push(noise8(2, 2, 4, 1))
+    assert atlas.build(names, items, o).is_err()
+    let uv = built.atlas.uv("tile0").unwrap()
+    assert uv.0 >= 0.0 and uv.2 <= 1.0 and uv.0 < uv.2
+}
+
+fn writer_of(seed: Int) -> asset.Writer {
+    var w = asset.Writer.new()
+    let a = w.add("a", noise8(6, 5, 4, seed))
+    let b = w.add("b", smooth16(8, 6, seed + 1))
+    let c = w.add("c", floats(4, 4, seed + 2))
+    let d = w.add("d/zero", noise8(0, 0, 1, seed))
+    w.add_frame(asset.Frame { object: 1, clip: 2, dir: 3, frame: 4, pivot_x: 4.5, pivot_y: -2.25, planes: [a, b, c, d], anchors: [asset.Anchor { name: "a", x: 0.5, y: 1.0 }, asset.Anchor { name: "b", x: -3.0, y: 2.0 }] })
+    w.set_meta("k", "v")
+    w.set_meta("", "empty key")
+    w
+}
+
+test "a container reads back what was written, for every way of writing" {
+    for seed in [1, 2] {
+        let w = writer_of(seed)
+        for o in [asset.Opts.new(), asset.Opts.raw(), asset.Opts.new().with_filter(1), asset.Opts.new().with_filter(2), asset.Opts.new().with_filter(3), asset.Opts.new().with_compress(false).with_filter(-1), asset.Opts.new().with_hash(false)] {
+            let bytes = w.write(o).unwrap()
+            let a = asset.load(bytes).unwrap()
+            assert a.plane_count() == 4 and a.plane_u8(0).unwrap().same(noise8(6, 5, 4, seed)) and a.plane_u16(1).unwrap().same(smooth16(8, 6, seed + 1))
+            assert a.plane_f32(2).unwrap().same(floats(4, 4, seed + 2)) and a.plane_u8(3).unwrap().w == 0
+            assert a.find("c").unwrap() == 2 and a.find("zzz").is_err() and a.meta("k") == some("v") and a.meta("") == some("empty key") and a.meta("x").is_none()
+            let f = a.frames()[0]
+            assert f.object == 1 and f.clip == 2 and f.dir == 3 and f.frame == 4 and f.pivot_x == 4.5 and f.pivot_y == -2.25 and f.planes == [0, 1, 2, 3]
+            assert f.anchors.len() == 2 and f.anchors[1].name == "b" and f.anchors[1].x == -3.0
+            assert a.hash_hex() == "" or a.hash_hex().len() == 64
+            assert a.plane_u16(0).is_err() and a.plane_u8(9).is_err()
+        }
+        // the same input, the same bytes
+        assert w.write(asset.Opts.new()).unwrap() == w.write(asset.Opts.new()).unwrap()
+    }
+    // smooth data gets smaller by compression with a filter
+    let w = writer_of(1)
+    assert w.write(asset.Opts.new()).unwrap().len() < w.write(asset.Opts.raw()).unwrap().len()
+}
+
+test "a writer refuses what it cannot write" {
+    var w = asset.Writer.new()
+    w.add("x", noise8(2, 2, 1, 1))
+    w.add("x", noise8(2, 2, 1, 2))
+    assert w.write(asset.Opts.new()).is_err()
+    var v = asset.Writer.new()
+    v.add("x", noise8(2, 2, 1, 1))
+    v.add_frame(asset.Frame { object: 0, clip: 0, dir: 0, frame: 0, pivot_x: 0.0, pivot_y: 0.0, planes: [3], anchors: [] })
+    assert v.write(asset.Opts.new()).is_err()
+}
+
+test "the index and one plane can be read without the rest of the file" {
+    let w = writer_of(4)
+    let bytes = w.write(asset.Opts.new()).unwrap()
+    let head = asset.parse_head(bytes.slice(0, 64)).unwrap()
+    assert head.hashed() and head.total_len == bytes.len() and head.major == 1
+    let range = head.index_range()
+    let index = asset.parse_index(head, bytes.slice(range.0, range.1)).unwrap()
+    assert index.entries.len() == 4 and index.frames.len() == 1
+    let e = index.entry_range(1)
+    let p = index.plane_u16(1, bytes.slice(e.0, e.0 + e.1)).unwrap()
+    assert p.same(smooth16(8, 6, 5))
+    assert index.plane_u8(1, bytes.slice(e.0, e.0 + e.1)).is_err()
+    assert index.find("c") == some(2) and index.frames_in(1, 1).len() == 1 and index.frames_in(2, 5).len() == 0 and index.planes_of(index.frames) == [0, 1, 2, 3]
+    var kind = ""
+    match asset.parse_head(bytes.slice(0, 63)) {
+        ok(_) => {
+            kind = "ok"
+        }
+        err(e) => {
+            kind = "{e}"
+        }
+    }
+    assert kind == "Truncated"
+}
+
+fn patched(b: Bytes, at: Int, v: Int) -> Bytes {
+    var buf = b.to_buf()
+    buf[at] = v.to[U8]()
+    buf.to_bytes()
+}
+
+fn put32(b: Bytes, at: Int, v: Int) -> Bytes {
+    var buf = b.to_buf()
+    for k in 0..4 {
+        buf[at + k] = ((v >> (8 * k)) & 255).to[U8]()
+    }
+    buf.to_bytes()
+}
+
+// What a damaged container may do with every plane: read it or say why not.
+fn touch(a: asset.Asset) -> Int {
+    var n = 0
+    for i in 0..a.plane_count() {
+        if a.raw(i).is_ok() {
+            n += 1
+        }
+    }
+    for f in a.frames() {
+        n += f.planes.len()
+    }
+    n
+}
+
+test "every truncation and every flipped bit of a container is an error, never a trap" {
+    let bytes = writer_of(2).write(asset.Opts.new()).unwrap()
+    for k in 0..bytes.len() {
+        assert asset.load(bytes.slice(0, k)).is_err()
+    }
+    assert asset.load(bytes.plus(Bytes.of([0]))).is_err()
+    var accepted = 0
+    for k in 0..bytes.len() {
+        for bit in [1, 6] {
+            let bad = patched(bytes, k, bytes[k] ^ (1 << bit))
+            match asset.load(bad) {
+                ok(a) => {
+                    touch(a)
+                    // only the version and the flags of the header can be damaged unseen (a cleared flag turns the SHA-256 off)
+                    assert k >= 6 and k < 12
+                    accepted += 1
+                }
+                err(_) => {}
+            }
+        }
+    }
+    assert accepted < 20
+}
+
+test "damage that keeps the checksums valid is still an error or a plane, never a trap" {
+    // the index with its CRC-32 mended after the damage, and no SHA-256: every field of every record gets odd values
+    let raw = writer_of(3).write(asset.Opts.raw().with_filter(2)).unwrap()
+    let head = asset.parse_head(raw).unwrap()
+    let range = head.index_range()
+    var taken = 0
+    var tried = 0
+    for k in range.0..range.1 {
+        for v in [0, 255] {
+            let b1 = patched(raw, k, v)
+            let crc = hash.crc32_bytes(b1.slice(range.0, range.1))
+            let b2 = put32(b1, 20, crc)
+            tried += 1
+            match asset.load(b2) {
+                ok(a) => {
+                    taken += 1
+                    touch(a)
+                }
+                err(_) => {}
+            }
+        }
+    }
+    assert tried > 200 and taken > 0
+    // damage in the data keeps no CRC-32 valid: planes are refused one by one
+    for k in range.1..raw.len() {
+        let bad = patched(raw, k, raw[k] ^ 255)
+        let a = asset.open(bad).unwrap()
+        assert a.verify().is_err()
+        touch(a)
+    }
+    // the header's own fields
+    for k in 4..32 {
+        for v in [0, 1, 255] {
+            match asset.open(patched(raw, k, v)) {
+                ok(a) => {
+                    touch(a)
+                }
+                err(_) => {}
+            }
+        }
+    }
+    // lengths that lie: a huge count of planes in a short section, a plane of 2^24 by 2^24
+    let bomb = put32(raw, range.0 + 8, 4294967295)
+    let bm = put32(bomb, 20, hash.crc32_bytes(bomb.slice(range.0, range.1)))
+    assert asset.load(bm).is_err()
+}
+
+test "garbage is never a container, whatever its beginning" {
+    var r = gen.Split.new(77)
+    for round in 0..300 {
+        let n = rnd(mut r, 300)
+        var b: List[Int] = []
+        for _ in 0..n {
+            b.push(rnd(mut r, 256))
+        }
+        if round % 2 == 0 and n >= 64 {
+            b[0] = 83
+            b[1] = 81
+            b[2] = 65
+            b[3] = 83
+            b[4] = 1
+            b[5] = 0
+        }
+        assert asset.load(Bytes.of(b)).is_err() or round % 2 == 0
+        match asset.open(Bytes.of(b)) {
+            ok(a) => {
+                touch(a)
+            }
+            err(_) => {}
+        }
+    }
+}
+
+// A container made by hand: a header, an index with a section this reader does not know, a plane record with bytes this version
+// does not define, a frame record longer than it needs, and the version 1.7.
+fn handmade(minor: Int, flags: Int) -> Bytes {
+    let name = [112, 120]
+    let rec = 36 + name.len() + 3
+    let index_len = 13 + (12 + rec) + 12
+    let data_start = 64 + index_len
+    let data = [10, 20, 30, 40]
+    let crc = hash.crc32_bytes(Bytes.of(data))
+    var index: List[Int] = [99, 0, 0, 0, 5, 0, 0, 0, 1, 2, 3, 4, 5]
+    for v in [1, 0, 0, 0, (rec + 4) & 255, 0, 0, 0, 1, 0, 0, 0] {
+        index.push(v)
+    }
+    for v in [rec & 255, rec >> 8, 1, 0, 0, 9, 2, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0] {
+        index.push(v)
+    }
+    for v in [data_start & 255, (data_start >> 8) & 255, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0] {
+        index.push(v)
+    }
+    for v in [crc & 255, (crc >> 8) & 255, (crc >> 16) & 255, (crc >> 24) & 255, name.len(), 0, 112, 120, 7, 7, 7] {
+        index.push(v)
+    }
+    for v in [3, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0] {
+        index.push(v)
+    }
+    let ib = Bytes.of(index)
+    assert ib.len() == index_len
+    let total = 64 + ib.len() + 4
+    var head: List[Int] = [83, 81, 65, 83, 1, 0, minor, 0, flags & 255, (flags >> 8) & 255, (flags >> 16) & 255, (flags >> 24) & 255, 64, 0, 0, 0, ib.len() & 255, 0, 0, 0]
+    let ic = hash.crc32_bytes(ib)
+    for v in [ic & 255, (ic >> 8) & 255, (ic >> 16) & 255, (ic >> 24) & 255, total & 255, (total >> 8) & 255, 0, 0, 0, 0, 0, 0] {
+        head.push(v)
+    }
+    for _ in 0..32 {
+        head.push(0)
+    }
+    Bytes.join_all([Bytes.of(head), ib, Bytes.of(data)])
+}
+
+test "a reader skips what a later version adds: unknown sections, longer records, a newer minor version" {
+    let a = asset.load(handmade(7, 0)).unwrap()
+    assert a.plane_count() == 1 and a.index.entries[0].name == "px" and a.index.head.minor == 7
+    let p = a.plane_u8(0).unwrap()
+    assert p.w == 2 and p.h == 2 and p.n == 1 and p.at(1, 1, 0) == 40 and p.at(0, 1, 0) == 30
+    assert asset.load(handmade(0, 0)).is_ok()
+    // a required feature this reader does not know is refused, an optional one is ignored
+    assert asset.load(handmade(0, 65536)).is_err()
+    assert asset.load(handmade(0, 2)).is_ok()
+    assert asset.load(put32(handmade(0, 0), 4, 2)).is_err()
+}
+
+test "the sprites of the baker go into a container and come back" {
+    let ball = sdf.sphere(1.0).material(1)
+    let sc = surf.Scene.new().add(ball)
+    let s = sc.surfels_serial(0.15, 3).bake_serial(sc)
+    let cam = art.fit(art.camera(50.0, 0, 8, 12.0), ball.bounds(), 2).facing(3)
+    let sp = art.bake_serial(cam, s, art.Materials.new().set(1, 0.8, 0.4, 0.3), art.pixel(art.palette_default()))
+    var w = asset.Writer.new()
+    let i = art.add_sprite(mut w, sp, "ball", 5, 1, 2, [asset.Anchor { name: "top", x: 3.0, y: 1.5 }])
+    assert i == 0 and w.plane_count() == 8
+    let a = asset.load(w.write(asset.Opts.new()).unwrap()).unwrap()
+    let back = a.plane_u8(a.find("ball.albedo").unwrap()).unwrap()
+    assert back.same(sp.albedo) and a.plane_u16(a.find("ball.depth").unwrap()).unwrap().same(sp.depth)
+    let f = a.frames()[0]
+    assert f.object == 5 and f.clip == 1 and f.frame == 2 and f.dir == sp.cam.dir and f.planes.len() == 8 and f.anchors[0].name == "top"
+    assert (f.pivot_x - art.pivot(sp).0).abs() <= 1.0 / 512.0 and (f.pivot_y - art.pivot(sp).1).abs() <= 1.0 / 512.0
+}

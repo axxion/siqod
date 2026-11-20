@@ -1,0 +1,297 @@
+// The lines of `std.plane`, `std.atlas` and `std.asset` the art tests compare (5.11f). `small_lines` is a small container written without
+// compression, whose bytes the Python writer `tools/golden_asset.py` makes independently (the layout of `siq topic asset`):
+// `expected_asset.txt`. `frame_lines` hashes what only this library computes (the zlib bytes, the packer's layout, plane operations)
+// and checks the round trips: `expected_asset_frames.txt`, recorded from the native run and equal on the interpreter, `wasm` and
+// for every number of threads. `sheet_lines` is the container of the forge scene and the reference character, both looks:
+// `expected_asset_full.txt`.
+use std.hash
+use std.plane
+use std.atlas
+use std.asset
+use std.art
+use pkg.sheets
+
+fn hex(b: Bytes) -> Str {
+    hash.hex(b.to_list())
+}
+
+fn sha(b: Bytes) -> Str {
+    hex(hash.sha256_bytes(b))
+}
+
+/// The planes of the small container; `golden_asset.py` makes the same ones.
+pub fn small_albedo() -> plane.Plane[U8] {
+    var p: plane.Plane[U8] = plane.Plane.new(5, 4, 4)
+    for y in 0..4 {
+        for x in 0..5 {
+            for c in 0..4 {
+                p.seti(x, y, c, x * 37 + y * 91 + c * 53 + x * y * 7)
+            }
+        }
+    }
+    p
+}
+
+pub fn small_depth() -> plane.Plane[U16] {
+    var p: plane.Plane[U16] = plane.Plane.new(5, 4, 1)
+    for y in 0..4 {
+        for x in 0..5 {
+            p.seti(x, y, 0, x * 1031 + y * 4093 + 32768 + x * y * 13)
+        }
+    }
+    p
+}
+
+pub fn small_height() -> plane.Plane[F32] {
+    var p: plane.Plane[F32] = plane.Plane.new(3, 3, 2)
+    for y in 0..3 {
+        for x in 0..3 {
+            for c in 0..2 {
+                p.setf(x, y, c, ((x * 3 + y * 5 + c * 7) % 17 - 8).to[Float]() / 16.0)
+            }
+        }
+    }
+    p
+}
+
+fn empty() -> plane.Plane[U8] {
+    plane.Plane.new(4, 0, 1)
+}
+
+pub fn small_writer() -> asset.Writer {
+    var w = asset.Writer.new()
+    let a = w.add("albedo", small_albedo())
+    let d = w.add("depth", small_depth())
+    let h = w.add("height", small_height())
+    let e = w.add("empty", empty())
+    w.add_frame(asset.Frame { object: 3, clip: 1, dir: 2, frame: 5, pivot_x: 2.5, pivot_y: 3.75, planes: [a, -1, d], anchors: [asset.Anchor { name: "hand", x: 1.5, y: 2.25 }] })
+    w.add_frame(asset.Frame { object: 4, clip: 0, dir: 0, frame: 0, pivot_x: 0.0, pivot_y: 0.0, planes: [], anchors: [] })
+    w.add_frame(asset.Frame { object: 4, clip: 0, dir: 1, frame: 0, pivot_x: -1.0, pivot_y: 7.0, planes: [h, e], anchors: [] })
+    w.set_meta("name", "small")
+    w.set_meta("pitch", "50")
+    w.set_meta("note", "é ü")
+    w
+}
+
+fn line(name: Str, b: Bytes) -> Str {
+    "asset {name} {b.len()} {sha(b)}"
+}
+
+pub fn small_lines() -> List[Str] {
+    var out: List[Str] = []
+    let w = small_writer()
+    for f in [0, 1, 2, 3] {
+        out.push(line("raw filter {f}", w.write(asset.Opts.raw().with_filter(f).with_hash(true)).unwrap()))
+    }
+    out.push(line("raw auto", w.write(asset.Opts.raw().with_filter(-1).with_hash(true)).unwrap()))
+    out.push(line("raw nohash", w.write(asset.Opts.raw()).unwrap()))
+    out
+}
+
+fn same_planes(a: asset.Asset, w: asset.Writer) -> Bool {
+    let r8 = a.plane_u8(0).unwrap()
+    let r16 = a.plane_u16(1).unwrap()
+    let rf = a.plane_f32(2).unwrap()
+    r8.same(small_albedo()) and r16.same(small_depth()) and rf.same(small_height()) and a.plane_u8(3).unwrap().same(empty()) and a.frames().len() == w.frames.len()
+}
+
+fn tall() -> plane.Plane[U8] {
+    var p: plane.Plane[U8] = plane.Plane.new(9, 40, 2)
+    for y in 0..40 {
+        for x in 0..9 {
+            for c in 0..2 {
+                p.seti(x, y, c, x * 13 + y * 7 + c * 101)
+            }
+        }
+    }
+    p
+}
+
+fn plane_ops_line() -> Str !async {
+    var parts: List[Str] = []
+    let a = small_albedo()
+    parts.push("{a.crc()}")
+    parts.push("{a.view(1, 1, 3, 2).compact().crc()}")
+    parts.push("{a.flip_x().crc()} {a.flip_y().crc()} {a.transpose().crc()}")
+    parts.push("{a.scaled(9, 7, false).crc()} {a.scaled(9, 7, true).crc()} {a.scaled(3, 2, true).crc()}")
+    var b = a.crop(0, 0, 5, 4)
+    b.fill_rect(-2, 1, 4, 2, 7.to[U8]())
+    b.blit(a, 1, 1, 3, 3, 3, 2)
+    parts.push("{b.crc()}")
+    parts.push("{a.bilinear(1.25, 2.75, 1)} {a.bilinear(-3.0, 9.0, 3)}")
+    let m = a.map(|v| (v.to[Int]() * 3 % 256).to[U8]())
+    parts.push("{m.crc()}")
+    let h = small_height()
+    parts.push("{h.crc()} {h.bilinear(0.9, 1.1, 1)}")
+    // what the interpreter, native code and wasm must agree on: the banded map, the atlas, PNG, sampling at the edge
+    let t = tall()
+    parts.push("{t.par_map(|v| (v.to[Int]() * 5 % 256).to[U8]()).crc()} {t.map(|v| (v.to[Int]() * 5 % 256).to[U8]()).crc()} {t.view(2, 3, 5, 30).par_map(|v| v).crc()}")
+    var items: List[plane.Plane[U8]] = []
+    var names: List[Str] = []
+    for i in 0..9 {
+        items.push(t.crop(i % 3, i, 3 + i % 5, 4 + i % 4))
+        names.push("t{i}")
+    }
+    let built = atlas.build(names, items, atlas.Opts.new().with_pad(1).with_extrude(2)).unwrap()
+    parts.push("{built.plane.crc()} {built.atlas.to_text()}")
+    for n in [1, 2, 3, 4] {
+        let q = plane.from_image(a.to_image(), n)
+        let png = q.to_png().unwrap()
+        parts.push("{n} {hash.crc32_bytes(png)} {plane.from_png(png, n).unwrap().same(q)}")
+    }
+    parts.push("{a.bounds_of(0).unwrap()} {a.get_clamped(-3, 9, 2)} {a.get_or(7, 0, 0, 5.to[U8]())} {a.nearest(-1.5, 3.9, 3)} {a.bilinear(4.5, 3.5, 2)}")
+    "plane ops {hash.sha256(parts.join("|"))}"
+}
+
+fn atlas_line() -> Str {
+    var sizes: List[(Int, Int)] = []
+    for i in 0..60 {
+        sizes.push((6 + (i * 7) % 23, 5 + (i * 11) % 19))
+    }
+    var parts: List[Str] = []
+    for o in [atlas.Opts.new(), atlas.Opts.new().with_pad(2).with_extrude(1), atlas.Opts.new().with_pow2(true).with_max(256, 256)] {
+        let l = atlas.pack(sizes, o).unwrap()
+        var s = "{l.w}x{l.h}"
+        for p in l.placed {
+            s = s + " {p.x},{p.y}"
+        }
+        parts.push(s)
+    }
+    "atlas pack {hash.sha256(parts.join("|"))} {parts[0].split(" ")[0]} {parts[1].split(" ")[0]} {parts[2].split(" ")[0]}"
+}
+
+fn f32_line() -> Str {
+    var p: plane.Plane[F32] = plane.Plane.new(8, 1, 1)
+    let vs = [0.1, 1.0 / 3.0, 1.0e-40, 1.0e39, -0.0, 16777217.0, 3.4028235e38, -2.5e-45]
+    for i in 0..8 {
+        p.setf(i, 0, 0, vs[i])
+    }
+    var bits: List[Str] = []
+    for i in 0..8 {
+        bits.push("{p.px[i].raw()}")
+    }
+    let s = p.scaled(13, 3, true)
+    let b = p.scaled(5, 1, false)
+    for i in 0..13 {
+        bits.push("{s.px[i].raw()}")
+    }
+    for i in 0..5 {
+        bits.push("{b.px[i].raw()}")
+    }
+    bits.push("{p.bilinear(2.2, 0.3, 0).bits()} {p.get(1, 0, 0).as_int()} {p.get(3, 0, 0).as_int()}")
+    "plane f32 {hash.sha256(bits.join(" "))} {bits[0]} {bits[2]} {bits[3]}"
+}
+
+fn embed_line() -> Str {
+    let bytes = comptime embed("../golden/small.sqa")
+    let a = asset.load(bytes).unwrap()
+    "asset embed {same_planes(a, small_writer())} {bytes == small_writer().write(asset.Opts.new()).unwrap()} {a.plane_count()}"
+}
+
+pub fn frame_lines() -> List[Str] !async {
+    var out: List[Str] = []
+    let w = small_writer()
+    let z = w.write(asset.Opts.new()).unwrap()
+    out.push(line("zlib auto", z))
+    out.push(line("zlib filter 1", w.write(asset.Opts.new().with_filter(1)).unwrap()))
+    var ok = true
+    for o in [asset.Opts.new(), asset.Opts.raw(), asset.Opts.new().with_filter(2), asset.Opts.new().with_filter(3).with_hash(false)] {
+        let a = asset.load(w.write(o).unwrap()).unwrap()
+        ok = ok and same_planes(a, w)
+    }
+    out.push("asset round trips {ok}")
+    out.push(plane_ops_line())
+    out.push(f32_line())
+    out.push(atlas_line())
+    out.push(embed_line())
+    out
+}
+
+/// The container of the forge scene (8 directions) and the reference character (2 poses, 8 directions) in both looks, the way
+/// `examples/art/bake_sheet` writes it, and whether every plane reads back as it was.
+pub fn sheet_lines() -> List[Str] !async {
+    var out: List[Str] = []
+    let w = sheets.sheet_writer(sheets.small_forge(), sheets.small_figure())
+    let bytes = w.write(asset.Opts.new()).unwrap()
+    out.push(line("sheets", bytes))
+    let a = asset.load(bytes).unwrap()
+    out.push("asset sheets {a.plane_count()} planes, {a.frames().len()} frames, round trip {sheets.round_trip(a, w)}")
+    for l in fuzz_lines() {
+        out.push(l)
+    }
+    out
+}
+
+fn touch(a: asset.Asset) -> Int {
+    var n = 0
+    for i in 0..a.plane_count() {
+        if a.raw(i).is_ok() {
+            n += 1
+        }
+    }
+    n
+}
+
+fn put32(b: Bytes, at: Int, v: Int) -> Bytes {
+    var buf = b.to_buf()
+    for k in 0..4 {
+        buf[at + k] = ((v >> (8 * k)) & 255).to[U8]()
+    }
+    buf.to_bytes()
+}
+
+/// The damaged-input fuzz of the reader, much bigger than the interpreter's: every bit of the container flipped (taken: only a
+/// header field), every byte of the index set to each of the 256 values with the CRC-32 mended (taken: how many still read, and how
+/// many of their planes), every truncation. Nothing may trap; the counts are the same on every target.
+pub fn fuzz_lines() -> List[Str] {
+    let w = small_writer()
+    let hashed = w.write(asset.Opts.new()).unwrap()
+    var flips = 0
+    var taken = 0
+    for k in 0..hashed.len() {
+        for bit in 0..8 {
+            var buf = hashed.to_buf()
+            buf[k] = (buf[k].to[Int]() ^ (1 << bit)).to[U8]()
+            flips += 1
+            match asset.load(buf.to_bytes()) {
+                ok(a) => {
+                    taken += 1 + touch(a)
+                }
+                err(_) => {}
+            }
+        }
+    }
+    var cut = 0
+    for k in 0..hashed.len() {
+        if asset.load(hashed.slice(0, k)).is_err() {
+            cut += 1
+        }
+    }
+    let raw = w.write(asset.Opts.raw().with_filter(2)).unwrap()
+    let head = asset.parse_head(raw).unwrap()
+    let range = head.index_range()
+    var mended = 0
+    var readable = 0
+    var planes = 0
+    for k in range.0..range.1 {
+        for v in 0..256 {
+            var buf = raw.to_buf()
+            buf[k] = v.to[U8]()
+            let b1 = buf.to_bytes()
+            let b2 = put32(b1, 20, hash.crc32_bytes(b1.slice(range.0, range.1)))
+            mended += 1
+            match asset.load(b2) {
+                ok(a) => {
+                    readable += 1
+                    planes += touch(a)
+                }
+                err(_) => {}
+            }
+        }
+    }
+    [
+        "asset fuzz flips {flips} taken {taken}",
+        "asset fuzz cuts {cut} of {hashed.len()}",
+        "asset fuzz mended {mended} readable {readable} planes {planes}",
+    ]
+}

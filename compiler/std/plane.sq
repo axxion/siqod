@@ -1,0 +1,632 @@
+// plane: typed image planes (5.11f, A6 of `docs/art-design.md`). A `Plane[T]` is `w` by `h` pixels of `n` interleaved channels of one
+// number type `T` (`U8`, `U16` or `F32`), rows from the top, in one `Buf[T]` with a row stride and an offset, so that a sub-rectangle
+// is a view of the same storage. Only `+ - * /`, `floor`, comparisons and integers: the same bytes on every target. The parallel
+// stage (`par_map`) cuts the rows into bands of a fixed height, as `gfx` does, and puts the bands together in order: the same
+// bytes for any number of threads. Rows run from the top, x to the right; a sample point `(x, y)` of `nearest` and `bilinear` is in
+// pixels with the pixel `i` centred at `i + 0.5`, outside the plane the edge pixel is taken (clamp to the edge).
+
+/// The number types a plane holds: `U8`, `U16` and `F32`. `from_float` rounds to the nearest whole number and saturates for the
+/// integer types (NaN is 0); `from_int` wraps; `raw` is the unsigned bit pattern (`F32` bits) and `kind` the code stored in files
+/// (1, 2, 3).
+pub trait PlaneSample{
+fn as_float(self)->Float
+fn from_float(v:Float)->Self
+fn as_int(self)->Int
+fn from_int(v:Int)->Self
+fn raw(self)->Int
+fn from_raw(r:Int)->Self
+fn zero()->Self
+fn kind()->Int
+fn width()->Int
+fn size(self)->Int
+fn with_raw(self,r:Int)->Self
+}
+fn round_clamp(v:Float,hi:Float)->Float{
+if v!=v{
+return 0.0
+}
+if v<=0.0{
+return 0.0
+}
+if v>=hi{
+return hi
+}
+(v+0.5).floor()
+}
+impl PlaneSample for U8{
+fn as_float(self)->Float{
+self.to[Float]()
+}
+fn from_float(v:Float)->U8{
+plane.round_clamp(v,255.0).to[Int]().to[U8]()
+}
+fn as_int(self)->Int{
+self.to[Int]()
+}
+fn from_int(v:Int)->U8{
+(v&255).to[U8]()
+}
+fn raw(self)->Int{
+self.to[Int]()
+}
+fn from_raw(r:Int)->U8{
+(r&255).to[U8]()
+}
+fn zero()->U8{
+0.to[U8]()
+}
+fn kind()->Int{
+1
+}
+fn width()->Int{
+1
+}
+fn size(self)->Int{
+1
+}
+fn with_raw(self,r:Int)->U8{
+(r&255).to[U8]()
+}
+}
+impl PlaneSample for U16{
+fn as_float(self)->Float{
+self.to[Float]()
+}
+fn from_float(v:Float)->U16{
+plane.round_clamp(v,65535.0).to[Int]().to[U16]()
+}
+fn as_int(self)->Int{
+self.to[Int]()
+}
+fn from_int(v:Int)->U16{
+(v&65535).to[U16]()
+}
+fn raw(self)->Int{
+self.to[Int]()
+}
+fn from_raw(r:Int)->U16{
+(r&65535).to[U16]()
+}
+fn zero()->U16{
+0.to[U16]()
+}
+fn kind()->Int{
+2
+}
+fn width()->Int{
+2
+}
+fn size(self)->Int{
+2
+}
+fn with_raw(self,r:Int)->U16{
+(r&65535).to[U16]()
+}
+}
+// The float with the 32-bit IEEE 754 pattern `r`, exactly (as a double, then `F32`).
+fn f32_of_bits(r:Int)->F32{
+let sign=(r>>31)&1
+let e=(r>>23)&255
+let m=r&8388607
+var d=0.0
+if e==255{
+d=Float.from_bits((2047<<52)|(m<<29))
+}else if e==0{
+var scale=1.0
+for _ in 0..149{
+scale=scale*0.5
+}
+d=m.to[Float]()*scale
+}else{
+d=Float.from_bits(((e+896)<<52)|(m<<29))
+}
+if sign==1{
+d=-d
+}
+d.to[F32]()
+}
+impl PlaneSample for F32{
+fn as_float(self)->Float{
+self.to[Float]()
+}
+fn from_float(v:Float)->F32{
+v.to[F32]()
+}
+fn as_int(self)->Int{
+let f=self.to[Float]()
+if f!=f{
+return 0
+}
+if f>=4611686018427387904.0{
+return 4611686018427387904
+}
+if f<=-4611686018427387904.0{
+return -4611686018427387904
+}
+f.to[Int]()
+}
+fn from_int(v:Int)->F32{
+v.to[Float]().to[F32]()
+}
+fn raw(self)->Int{
+self.bits()&4294967295
+}
+fn from_raw(r:Int)->F32{
+plane.f32_of_bits(r&4294967295)
+}
+fn zero()->F32{
+0.0.to[F32]()
+}
+fn kind()->Int{
+3
+}
+fn width()->Int{
+4
+}
+fn size(self)->Int{
+4
+}
+fn with_raw(self,r:Int)->F32{
+plane.f32_of_bits(r&4294967295)
+}
+}
+/// The rows of a picture that one parallel task takes (`par_map` cuts into bands of this height, whatever the number of threads).
+pub const BAND_ROWS:Int=16
+/// A picture of `w` by `h` pixels of `n` channels of `T`. The sample `c` of pixel `x`, `y` is `px[off + y * stride + x * n + c]`.
+/// A plane made by `new`, `crop` or `map` is compact: `off` is 0 and `stride` is `w * n`. `view` shares the storage of its
+/// parent (a read costs nothing; the first change to either copies the buffer, as every `Buf` does).
+pub struct Plane[T]{
+pub w:Int
+pub h:Int
+pub n:Int
+pub stride:Int
+pub off:Int
+pub px:Buf[T]
+}
+fn clampi(v:Int,lo:Int,hi:Int)->Int{
+if v<lo{
+lo
+}else if v>hi{
+hi
+}else{
+v
+}
+}
+/// The bands of `rows` rows each that cut `h` rows: `(first row, end row)` of each, in order.
+pub fn bands(h:Int,rows:Int)->List[(Int,Int)]{
+var out:List[(Int,Int)]=[]
+let step=if rows<1{1}else{rows}
+var y=0
+while y<h{
+out.push((y,if y+step<h{y+step}else{h}))
+y+=step
+}
+out
+}
+// The samples of rows `y0` to `y1` of a plane after `f`, row by row (compact).
+fn map_band[T:PlaneSample](p:plane.Plane[T],f:|T|->T,y0:Int,y1:Int)->Buf[T]{
+let rl=p.w*p.n
+var out:Buf[T]=Buf.new((y1-y0)*rl)
+for y in y0..y1{
+let base=p.off+y*p.stride
+let o=(y-y0)*rl
+for i in 0..rl{
+out[o+i]=f(p.px[base+i])
+}
+}
+out
+}
+impl[T:PlaneSample]plane.Plane[T]{
+/// A plane of zeros, `w` by `h` pixels of `n` channels (`n` at least 1; negative sizes trap).
+pub fn new(w:Int,h:Int,n:Int)->plane.Plane[T]{
+if w<0 or h<0 or n<1{
+panic("plane: the size must not be negative and the channels at least 1")
+}
+plane.Plane{w:w,h:h,n:n,stride:w*n,off:0,px:Buf.new(w*h*n)}
+}
+/// The number of samples (`w * h * n`).
+pub fn len(self)->Int{
+self.w*self.h*self.n
+}
+/// The code of the sample type in files: 1 `U8`, 2 `U16`, 3 `F32`.
+pub fn kind(self)->Int{
+T.kind()
+}
+/// Whether the samples are one run of `w * h * n` in `px` (not a view of something larger).
+pub fn is_compact(self)->Bool{
+self.off==0 and self.stride==self.w*self.n and self.px.len()==self.w*self.h*self.n
+}
+/// Whether pixel `x`, `y` is in the plane.
+pub fn contains(self,x:Int,y:Int)->Bool{
+x>=0 and y>=0 and x<self.w and y<self.h
+}
+/// The place in `px` of sample `c` of pixel `x`, `y` (not checked).
+pub fn index(self,x:Int,y:Int,c:Int)->Int{
+self.off+y*self.stride+x*self.n+c
+}
+fn check(self,x:Int,y:Int,c:Int){
+if x<0 or y<0 or x>=self.w or y>=self.h or c<0 or c>=self.n{
+panic("plane: pixel {x}, {y} channel {c} is outside {self.w} x {self.h} x {self.n}")
+}
+}
+/// Sample `c` of pixel `x`, `y`; outside the plane traps.
+pub fn get(self,x:Int,y:Int,c:Int)->T{
+self.check(x,y,c)
+self.px[self.off+y*self.stride+x*self.n+c]
+}
+/// The same as a whole number (`F32` truncates toward zero).
+pub fn at(self,x:Int,y:Int,c:Int)->Int{
+self.get(x,y,c).as_int()
+}
+/// The same as a `Float`.
+pub fn getf(self,x:Int,y:Int,c:Int)->Float{
+self.get(x,y,c).as_float()
+}
+/// The sample, or `d` where the pixel is outside the plane.
+pub fn get_or(self,x:Int,y:Int,c:Int,d:T)->T{
+if self.contains(x,y)and c>=0 and c<self.n{
+self.px[self.off+y*self.stride+x*self.n+c]
+}else{
+d
+}
+}
+/// The sample of the nearest pixel inside the plane (clamp to the edge); an empty plane traps.
+pub fn get_clamped(self,x:Int,y:Int,c:Int)->T{
+self.get(plane.clampi(x,0,self.w-1),plane.clampi(y,0,self.h-1),c)
+}
+/// Sets a sample; outside the plane traps.
+pub fn set(mut self,x:Int,y:Int,c:Int,v:T){
+self.check(x,y,c)
+self.px[self.off+y*self.stride+x*self.n+c]=v
+}
+/// Sets a sample to a whole number (wrapping).
+pub fn seti(mut self,x:Int,y:Int,c:Int,v:Int){
+self.set(x,y,c,T.from_int(v))
+}
+/// Sets a sample to a `Float` (rounded and saturated for the integer types).
+pub fn setf(mut self,x:Int,y:Int,c:Int,v:Float){
+self.set(x,y,c,T.from_float(v))
+}
+/// Every sample becomes `v`.
+pub fn fill(mut self,v:T){
+if self.is_compact(){
+self.px.fill(v)
+}else{
+let w=self.w
+let h=self.h
+self.fill_rect(0,0,w,h,v)
+}
+}
+/// The samples of the rectangle `x`, `y`, `w`, `h` (cut to the plane) become `v`.
+pub fn fill_rect(mut self,x:Int,y:Int,w:Int,h:Int,v:T){
+let x0=plane.clampi(x,0,self.w)
+let y0=plane.clampi(y,0,self.h)
+let x1=plane.clampi(x+w,0,self.w)
+let y1=plane.clampi(y+h,0,self.h)
+for yy in y0..y1{
+let base=self.off+yy*self.stride
+for i in x0*self.n..x1*self.n{
+self.px[base+i]=v
+}
+}
+}
+/// Copies the rectangle `sx`, `sy`, `w`, `h` of `src` to `dx`, `dy` here; the part outside either plane is left out. Both must
+/// have the same channels.
+pub fn blit(mut self,src:plane.Plane[T],sx:Int,sy:Int,w:Int,h:Int,dx:Int,dy:Int){
+if src.n!=self.n{
+panic("plane: blit between {src.n} and {self.n} channels")
+}
+var x0=sx
+var y0=sy
+var x1=sx+w
+var y1=sy+h
+var ox=dx-sx
+var oy=dy-sy
+x0=math.max(x0,math.max(0,-ox))
+y0=math.max(y0,math.max(0,-oy))
+x1=math.min(x1,math.min(src.w,self.w-ox))
+y1=math.min(y1,math.min(src.h,self.h-oy))
+if x1<=x0 or y1<=y0{
+return
+}
+let n=self.n
+for y in y0..y1{
+let s=src.off+y*src.stride+x0*n
+let d=self.off+(y+oy)*self.stride+(x0+ox)*n
+self.px.copy_from(d,src.px,s,s+(x1-x0)*n)
+}
+}
+/// Copies the whole of `src` to `dx`, `dy` here (cut to this plane).
+pub fn paste(mut self,src:plane.Plane[T],dx:Int,dy:Int){
+self.blit(src,0,0,src.w,src.h,dx,dy)
+}
+/// The rectangle `x`, `y`, `w`, `h` as a plane over the same storage; the rectangle must lie inside (else traps).
+pub fn view(self,x:Int,y:Int,w:Int,h:Int)->plane.Plane[T]{
+if x<0 or y<0 or w<0 or h<0 or x+w>self.w or y+h>self.h{
+panic("plane: the view {x}, {y}, {w} x {h} is outside {self.w} x {self.h}")
+}
+plane.Plane{w:w,h:h,n:self.n,stride:self.stride,off:self.off+y*self.stride+x*self.n,px:self.px}
+}
+/// The same samples in a compact plane of their own (itself, if it is compact already).
+pub fn compact(self)->plane.Plane[T]{
+if self.is_compact(){
+return self
+}
+let rl=self.w*self.n
+var out:Buf[T]=Buf.new(self.h*rl)
+for y in 0..self.h{
+let s=self.off+y*self.stride
+out.copy_from(y*rl,self.px,s,s+rl)
+}
+plane.Plane{w:self.w,h:self.h,n:self.n,stride:rl,off:0,px:out}
+}
+/// The rectangle `x`, `y`, `w`, `h` as a new compact plane; it must lie inside (else traps).
+pub fn crop(self,x:Int,y:Int,w:Int,h:Int)->plane.Plane[T]{
+self.view(x,y,w,h).compact()
+}
+/// The smallest rectangle `(x, y, w, h)` holding the pixels whose channel `c` is not zero, or `none`.
+pub fn bounds_of(self,c:Int)->Opt[(Int,Int,Int,Int)]{
+var x0=self.w
+var y0=self.h
+var x1=-1
+var y1=-1
+for y in 0..self.h{
+let base=self.off+y*self.stride+c
+for x in 0..self.w{
+if self.px[base+x*self.n].raw()!=0{
+x0=math.min(x0,x)
+x1=math.max(x1,x)
+y0=math.min(y0,y)
+y1=math.max(y1,y)
+}
+}
+}
+if x1<0{
+none
+}else{
+some((x0,y0,x1-x0+1,y1-y0+1))
+}
+}
+/// Left and right exchanged.
+pub fn flip_x(self)->plane.Plane[T]{
+var out:plane.Plane[T]=plane.Plane.new(self.w,self.h,self.n)
+let n=self.n
+for y in 0..self.h{
+let s=self.off+y*self.stride
+let d=y*out.stride
+for x in 0..self.w{
+for c in 0..n{
+out.px[d+(self.w-1-x)*n+c]=self.px[s+x*n+c]
+}
+}
+}
+out
+}
+/// Top and bottom exchanged.
+pub fn flip_y(self)->plane.Plane[T]{
+var out:plane.Plane[T]=plane.Plane.new(self.w,self.h,self.n)
+let rl=self.w*self.n
+for y in 0..self.h{
+let s=self.off+y*self.stride
+out.px.copy_from((self.h-1-y)*rl,self.px,s,s+rl)
+}
+out
+}
+/// Rows and columns exchanged (a mirror along the main diagonal).
+pub fn transpose(self)->plane.Plane[T]{
+var out:plane.Plane[T]=plane.Plane.new(self.h,self.w,self.n)
+let n=self.n
+for y in 0..self.h{
+for x in 0..self.w{
+for c in 0..n{
+out.px[(x*self.h+y)*n+c]=self.px[self.off+y*self.stride+x*n+c]
+}
+}
+}
+out
+}
+/// The sample of the pixel the point `x`, `y` (pixel `i` centred at `i + 0.5`) lies in, the edge pixel outside.
+pub fn nearest(self,x:Float,y:Float,c:Int)->T{
+self.get(plane.clampi(x.floor().to[Int](),0,self.w-1),plane.clampi(y.floor().to[Int](),0,self.h-1),c)
+}
+/// The four pixels around the point `x`, `y` (centres at `i + 0.5`) weighted by distance; the edge pixel outside. The arithmetic is
+/// `+ - *` on `Float` in a fixed order, so the same on every target.
+pub fn bilinear(self,x:Float,y:Float,c:Int)->Float{
+let fx=x-0.5
+let fy=y-0.5
+let ix=fx.floor()
+let iy=fy.floor()
+let tx=fx-ix
+let ty=fy-iy
+let x0=plane.clampi(ix.to[Int](),0,self.w-1)
+let x1=plane.clampi(ix.to[Int]()+1,0,self.w-1)
+let y0=plane.clampi(iy.to[Int](),0,self.h-1)
+let y1=plane.clampi(iy.to[Int]()+1,0,self.h-1)
+let a=self.getf(x0,y0,c)
+let b=self.getf(x1,y0,c)
+let cc=self.getf(x0,y1,c)
+let d=self.getf(x1,y1,c)
+let top=a+(b-a)*tx
+let bot=cc+(d-cc)*tx
+top+(bot-top)*ty
+}
+/// The plane at `nw` by `nh` pixels: each new pixel takes the point at its centre (`nearest`, or `bilinear` rounded for the integer
+/// types and kept for `F32`).
+pub fn scaled(self,nw:Int,nh:Int,smooth:Bool)->plane.Plane[T]{
+var out:plane.Plane[T]=plane.Plane.new(nw,nh,self.n)
+if self.w==0 or self.h==0{
+return out
+}
+let sx=self.w.to[Float]()/nw.to[Float]()
+let sy=self.h.to[Float]()/nh.to[Float]()
+for y in 0..nh{
+let py=(y.to[Float]()+0.5)*sy
+for x in 0..nw{
+let px=(x.to[Float]()+0.5)*sx
+for c in 0..self.n{
+if smooth{
+out.px[(y*nw+x)*self.n+c]=T.from_float(self.bilinear(px,py,c))
+}else{
+out.px[(y*nw+x)*self.n+c]=self.nearest(px,py,c)
+}
+}
+}
+}
+out
+}
+/// Every sample through `f`, in a compact plane.
+pub fn map(self,f:|T|->T)->plane.Plane[T]{
+plane.Plane{w:self.w,h:self.h,n:self.n,stride:self.w*self.n,off:0,px:plane.map_band(self,f,0,self.h)}
+}
+/// The same as `map`, the bands of `plane.BAND_ROWS` rows on all cores and put together in order: the same bytes as `map` for any
+/// number of threads (`f` must not depend on anything but its argument).
+pub fn par_map(self,f:|T|->T)->plane.Plane[T]!async{
+let cuts=plane.bands(self.h,plane.BAND_ROWS)
+let parts=cuts.par_map(|b|plane.map_band(self,f,b.0,b.1))
+var out:Buf[T]=Buf.new(self.w*self.h*self.n)
+var o=0
+for part in parts{
+out.copy_from(o,part,0,part.len())
+o+=part.len()
+}
+plane.Plane{w:self.w,h:self.h,n:self.n,stride:self.w*self.n,off:0,px:out}
+}
+/// Whether the two planes have the same size, channels and samples (the `F32` compared by bits); strides do not matter.
+pub fn same(self,other:plane.Plane[T])->Bool{
+if self.w!=other.w or self.h!=other.h or self.n!=other.n{
+return false
+}
+let rl=self.w*self.n
+for y in 0..self.h{
+let a=self.off+y*self.stride
+let b=other.off+y*other.stride
+for i in 0..rl{
+if self.px[a+i].raw()!=other.px[b+i].raw(){
+return false
+}
+}
+}
+true
+}
+/// The samples row by row, channels interleaved, each in its size little-endian (`F32` as its bits).
+pub fn to_bytes(self)->Bytes{
+let sw=T.width()
+let rl=self.w*self.n
+var out:Buf[U8]=Buf.new(self.h*rl*sw)
+var o=0
+for y in 0..self.h{
+let s=self.off+y*self.stride
+for i in 0..rl{
+let r=self.px[s+i].raw()
+for k in 0..sw{
+out[o]=((r>>(8*k))&255).to[U8]()
+o+=1
+}
+}
+}
+out.to_bytes()
+}
+/// The CRC-32 of `to_bytes`: a quick fingerprint of the content.
+pub fn crc(self)->Int{
+hash.crc32_bytes(self.to_bytes())
+}
+}
+/// A plane from `w * h * n` samples as `to_bytes` writes them; `err` when the length is wrong. `like` is any value of the sample type
+/// wanted (`0.to[U16]()`): only its type counts.
+pub fn from_bytes[T:PlaneSample](w:Int,h:Int,n:Int,data:Bytes,like:T)->Res[plane.Plane[T],Str]{
+let sw=like.size()
+if w<0 or h<0 or n<1{
+return err("plane: negative size")
+}
+if data.len()!=w*h*n*sw{
+return err("plane: {data.len()} bytes for {w} x {h} x {n} samples of {sw} bytes")
+}
+var px:Buf[T]=Buf.new(w*h*n)
+var o=0
+for i in 0..w*h*n{
+var r=0
+for k in 0..sw{
+r=r|(data[o]<<(8*k))
+o+=1
+}
+px[i]=like.with_raw(r)
+}
+ok(plane.Plane{w:w,h:h,n:n,stride:w*n,off:0,px:px})
+}
+/// A plane with every sample `v`.
+pub fn filled[T:PlaneSample](w:Int,h:Int,n:Int,v:T)->plane.Plane[T]{
+var p:plane.Plane[T]=plane.Plane.new(w,h,n)
+p.px.fill(v)
+p
+}
+/// A plane over the samples of `px` (`w * h * n` of them, row by row, channels interleaved); `err` when the count is wrong.
+pub fn from_buf[T:PlaneSample](w:Int,h:Int,n:Int,px:Buf[T])->Res[plane.Plane[T],Str]{
+if w<0 or h<0 or n<1{
+return err("plane: negative size")
+}
+if px.len()!=w*h*n{
+return err("plane: {px.len()} samples for {w} x {h} x {n}")
+}
+ok(plane.Plane{w:w,h:h,n:n,stride:w*n,off:0,px:px})
+}
+impl plane.Plane[U8]{
+/// The plane as a PNG image: one channel is gray (stored in all three colours), two are red and green, three red, green and blue,
+/// four red, green, blue and alpha. More than four channels trap.
+pub fn to_image(self)->png.Image{
+if self.n>4{
+panic("plane: a PNG holds at most 4 channels")
+}
+var img=png.Image.new(self.w,self.h)
+for y in 0..self.h{
+for x in 0..self.w{
+let s=self.off+y*self.stride+x*self.n
+let o=(y*self.w+x)*4
+if self.n==1{
+let g=self.px[s]
+img.rgba[o]=g
+img.rgba[o+1]=g
+img.rgba[o+2]=g
+img.rgba[o+3]=255.to[U8]()
+}else{
+for c in 0..self.n{
+img.rgba[o+c]=self.px[s+c]
+}
+img.rgba[o+3]=if self.n==4{self.px[s+3]}else{255.to[U8]()}
+}
+}
+}
+img
+}
+/// The PNG file: `Gray` for one channel, `Rgb` for two and three (two with a zero blue), `Rgba` for four.
+pub fn to_png(self)->Res[Bytes,png.Err]{
+if self.n>4{
+return err(png.Err.Bad("plane: a PNG holds at most 4 channels"))
+}
+let kind=if self.n==1{png.Kind.Gray}else if self.n==4{png.Kind.Rgba}else{png.Kind.Rgb}
+var img=self.to_image()
+if self.n==2{
+var i=0
+while i<img.rgba.len(){
+img.rgba[i+2]=0.to[U8]()
+i+=4
+}
+}
+png.encode_as(img,kind)
+}
+}
+/// The first `n` channels (1 to 4) of a PNG image as a plane: one is the red channel (a gray image), two red and green, and so on.
+pub fn from_image(img:png.Image,n:Int)->plane.Plane[U8]{
+let k=plane.clampi(n,1,4)
+var out:plane.Plane[U8]=plane.Plane.new(img.width,img.height,k)
+for i in 0..img.width*img.height{
+for c in 0..k{
+out.px[i*k+c]=img.rgba[i*4+c]
+}
+}
+out
+}
+/// A PNG file as a plane of `n` channels (as `from_image`).
+pub fn from_png(data:Bytes,n:Int)->Res[plane.Plane[U8],png.Err]{
+let img=png.decode(data)?
+ok(plane.from_image(img,n))
+}

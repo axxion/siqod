@@ -1,5 +1,5 @@
 //! Fuzzing (6.3c): mutated inputs, deterministic from a seed, for the compiler's front end (`siq check`, `siq fmt`) and for
-//! the library parsers (JSON, URL, DEFLATE/gzip/zlib, regex, template, PNG, CSV, base64, dates, PEM and X.509). The rule:
+//! the library parsers (JSON, URL, DEFLATE/gzip/zlib, regex, template, PNG, the `.sqa` asset container, CSV, base64, dates, PEM and X.509). The rule:
 //! no input may crash the program that reads it, trap, or hang, and the inverses of the parsers must hold (what
 //! `json.print` writes parses back, what `compress.gzip` writes is read back, what `fmt` writes is stable).
 //!
@@ -455,6 +455,7 @@ fn kinds(seed_dir: &Path) -> Vec<Kind> {
             dict: &["[[", "]]", "[[if ", "[[for ", " in ", "[[end]]", "[[else]]", "[[#", "[[raw ", "not ", ".", "title", "items", "n", "user", "[['", "'"],
         },
         Kind { name: "png", seeds: png, dict: &[] },
+        Kind { name: "asset", seeds: from_gen(&["asset"]), dict: &[] },
         Kind {
             name: "csv",
             seeds: text_seeds(&["a,b,c\n1,2,3\n", "\"q,1\",\"x\"\"y\",z\r\n", "a;b\n\n", "\"unterminated", ",,,\n,\n"]),

@@ -679,3 +679,20 @@ The 8 directions of the forge scene in one look therefore take about 0.8 s (goua
 Where the time goes, and the places to look: the pixel look calls `pick` four times for every art pixel, and each call converts the lit colour and the surface's colour to OKLab (`powf` and `cbrt` of `std.math`, three of each, twice) and walks 32 palette colours, which is why it is five times the gouache look; the surface's OKLab colour could be kept per material, and the lit colour's could come from a table; `render` projects and bins the surfels on one thread before the tasks start; the fragments and band buffers are `Buf[F64]` (`F32` records, after 5.9g0a, would halve the memory traffic). The scaling on 8 threads is 3.3 to 4.2 times, for the reason of 5.11d (shared values and their reference counts) and the serial stages.
 
 Found on the way: the checker loop of 5.11d (`task.par_map(xs, |x| f(sdf, x))` with a closure that captures an `sdf.Sdf`) was the `Send` check of the captured values (`ownership.sq`, `is_send`): an enum whose variants hold the enum again (`sdf.Sdf` has about thirty variants, most with two or three `Sdf` fields) was walked in every order down to its depth limit of 8. A type met again on the way down is now taken as being checked (`seen`), so the walk is linear; the method form had skipped the check only because it is not a `task.par_map` item. Regression test: `a_closure_capturing_a_recursive_enum_checks_in_task_par_map` in `compiler/tests/art.rs`.
+
+
+### 5.11f: `std.plane`, `std.atlas`, `std.asset`
+
+The planes, the packer and the `.sqa` container of `docs/art-design.md` A6. `examples/art/bake_sheet` has the measurement (`siq build src/bake_sheet.sq -o bake`, then `bake asset-bench`): a synthetic container of 300 objects in 8 directions, 2,400 frames, each an RGBA albedo plane and a 16-bit depth plane of 32 x 32 (4,800 planes, 14.7 MB of samples; flat areas, a gradient, a rim, as a sprite is), native Windows, one thread, the 12-core Ryzen 9 5900X that other builds shared (so a run varies by a third).
+
+| work | raw (no zlib, no filter) | zlib with the best filter |
+|---|---|---|
+| file size | 15.07 MB | 1.37 MB (11 times smaller) |
+| write (samples to bytes, filter, deflate, CRC-32, index) | 270 ms (54 MB/s of samples) | 2.7 to 4.3 s (3 to 5 MB/s: the deflate of `std.compress` and four filter passes over the first rows of each plane) |
+| `asset.load`: index, SHA-256 of the file and every CRC-32 | 255 to 280 ms | 57 to 62 ms |
+| `asset.open`: header and index of 2,400 frames and 4,800 planes | 1 ms | 2 ms |
+| region of the 300 objects, the 2,400 albedo planes decoded, one thread | 27 to 37 ms | 127 to 250 ms |
+| the same on all cores (`Asset.load_u8`, 8 threads) | 9 to 22 ms | 49 ms |
+| the same with the 2,400 depth planes too (4,800 planes), one thread | 48 to 65 ms | 280 to 555 ms |
+
+The exit "a region of 300 objects loads in under 50 ms" is met as follows: the index of the region (2,400 frames) opens in 1 to 4 ms, and the 2,400 albedo planes read in under 50 ms stored raw on one thread (27 to 37 ms, 9 to 22 ms on 8) and in 49 ms zlib-compressed on 8 threads. It is not met for every plane of a compressed region on one thread (130 to 250 ms for the albedo planes, 280 to 555 ms with the depth planes), and 50 ms is only just met for all 4,800 raw planes on one thread. A zlib container is 11 times smaller and each 32 x 32 plane costs 50 to 100 us to read (the inflate is 150 MB/s of output, then the unfilter 3 ns a sample); the intended use is to decode the planes a frame needs when it needs them (a plane at a time, the index stays in memory), or `load_u8` on all cores. The SHA-256 is 80 MB/s (13 ms a MB) and makes `load` of a raw 15 MB file 260 ms; `open` skips it and each plane is still checked by its CRC-32 (1 ms a MB). Plane operations: `Plane.par_map` cuts the rows into bands of 16 and puts them together in order, the same bytes as `map` for any thread count. Not optimized: the unfilter and the `U16` and `F32` conversions are loops of one sample at a time (the `U8` forms are specialized), and the deflate is the one of `std.compress` (R.4q: twice zlib's time).

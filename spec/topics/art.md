@@ -31,10 +31,11 @@ picture   art.bake(cam, surfels, mats, look) -> Sprite !async   (= art.look(art.
           hi = the picture at twice the art resolution, FRAG = 12 numbers a sample (F_Z F_NRM F_RGB F_AO F_SKY F_EMIT F_MAT F_FLAG): hi.get(x, y, art.F_AO)
 looks     art.pixel(palette)  art.palette_default()  art.Palette.hex(["#1c1a22", ..])  art.Palette.new(colors)   art.gouache()  l.with_light(art.light())  l.with_paper(false)  l.with_seed(n)
 sheet     art.sheet(|pose| obj, poses, cam, look, mats, cell) -> Sheet !async   (also sheet_serial)   sh.frame(pose, dir) -> Sprite   sh.frames[pose * dirs + dir]   sh.w sh.h
-planes    sprite.albedo (RGBA, alpha 255 on the object)  .normal (octahedral, 2 bytes)  .depth (16 bits)  .ao  .sky  .emissive  .id  .coverage   each a PlaneU8 / PlaneU16
-          p.at(x, y, channel) (U16: p.at(x, y))   sprite.solid(x, y)  solid_count()  depth_m(x, y)  normal_at(x, y) -> Vec3
+planes    sprite.albedo (RGBA, alpha 255 on the object)  .normal (octahedral, 2 bytes)  .depth (16 bits)  .ao  .sky  .emissive  .id  .coverage   each a `plane.Plane[U8]` / `[U16]` (`siq topic plane`)
+          p.at(x, y, channel) (also for the U16 depth: p.at(x, y, 0))   sprite.solid(x, y)  solid_count()  depth_m(x, y)  normal_at(x, y) -> Vec3
 colour    art.oklab(rgb) -> Vec3 (L, a, b)  art.from_oklab(lab)  art.pick(palette, target, base, pull) -> index  art.oct_encode(n) -> (Int, Int)  art.oct_decode(bx, by)  art.brush(world, normal, scale, seed)
 picture   art.contact(sprites, cols, zoom, pad, bg) -> png.Image (albedo over bg)   art.view(sprite, "normal", zoom) -> png.Image   art.paper()
+container  art.add_sprite(mut w, sprite, name, object, clip, frame, anchors)   art.sheet_to_asset(mut w, sheet, name, object, clip)   art.pivot(sprite)   art.contact_planes(albedo planes, cols, zoom, pad, bg)   (`siq topic asset`)
 ```
 
 - A sprite is `cam.w` by `cam.h` art pixels; the picture it comes from is `2 x` that, and each art pixel is the vote of its 2 x 2 samples.

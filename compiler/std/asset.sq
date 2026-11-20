@@ -1,0 +1,1081 @@
+// asset: the `.sqa` container of baked art (5.11f, A6 of `docs/art-design.md`). It holds typed planes (`U8`, `U16`, `F32`, each optionally
+// filtered and zlib-compressed), the frame table of sprites (object, clip, direction, frame, pivot, which planes, anchors for
+// attachments), named text metadata and a SHA-256 of the whole file. The layout is written out in `siq topic asset`; all numbers are
+// little-endian. The directory sits before the data, so a program can read the header, then the index, then only the planes it needs
+// (`parse_head`, `parse_index`, `Index.entry_range`, `Index.plane_u8` ... take the bytes of one plane): a region of a big file loads
+// without reading the rest. Nothing here traps on a damaged file: every read is checked and the answer is `err`.
+
+/// Why a container could not be read or written.
+@derive(Eq,Show)
+pub enum Err{
+/// Not a container, or one that breaks the format: what was wrong.
+Bad(Str)
+/// The data ends before the container does.
+Truncated
+/// A checksum does not match (the index, a plane, or the file's SHA-256): which.
+Checksum(Str)
+/// A newer version, or something this reader does not know (a plane type, a filter): what.
+Unsupported(Str)
+/// The plane is of another type than asked for: what.
+Type(Str)
+/// There is no such plane or name: what.
+Missing(Str)
+/// The file could not be read or written: why.
+Io(Str)
+}
+/// The roles of the planes of a baked sprite in `Frame.planes` (as `art.Sprite` has them).
+pub const ALBEDO:Int=0
+pub const NORMAL:Int=1
+pub const DEPTH:Int=2
+pub const AO:Int=3
+pub const SKY:Int=4
+pub const EMISSIVE:Int=5
+pub const ID:Int=6
+pub const COVERAGE:Int=7
+/// The first and only version this library writes.
+pub const MAJOR:Int=1
+pub const MINOR:Int=0
+const HEAD_LEN:Int=64
+const REC_PLANE:Int=36
+const REC_FRAME:Int=24
+const NONE:Int=4294967295
+const MAX_SIDE:Int=16777216
+const MAX_RAW:Int=2147483648
+/// A point on a frame (a hand, a head, a hitbox corner): a name and its place in pixels from the frame's top left.
+pub struct Anchor{
+pub name:Str
+pub x:Float
+pub y:Float
+}
+/// One picture of an object: `object` (an id of yours), `clip` (an animation), `dir` (the direction of the camera), `frame`
+/// (the step of the clip), the `pivot` (where the object's origin falls, in pixels from the top left; stored in 1/256 pixel) and the
+/// plane (by index in the container) of each role, `-1` for none; the roles of `asset.ALBEDO` and the rest are the usual order.
+pub struct Frame{
+pub object:Int
+pub clip:Int
+pub dir:Int
+pub frame:Int
+pub pivot_x:Float
+pub pivot_y:Float
+pub planes:List[Int]
+pub anchors:List[asset.Anchor]
+}
+/// How to write: `compress` (zlib each plane that it makes smaller), `filter` (-1 chooses the best of the four for each plane,
+/// else 0 none, 1 sub, 2 up, 3 paeth) and `hash` (the SHA-256 of the file in the header).
+pub struct Opts{
+pub compress:Bool
+pub filter:Int
+pub hash:Bool
+}
+impl asset.Opts{
+/// Compressed, the best filter per plane, hashed.
+pub fn new()->asset.Opts{
+asset.Opts{compress:true,filter:-1,hash:true}
+}
+/// Raw planes with no filter and no hash: the fastest to write and read.
+pub fn raw()->asset.Opts{
+asset.Opts{compress:false,filter:0,hash:false}
+}
+pub fn with_compress(self,c:Bool)->asset.Opts{
+asset.Opts{compress:c,filter:self.filter,hash:self.hash}
+}
+pub fn with_filter(self,f:Int)->asset.Opts{
+asset.Opts{compress:self.compress,filter:f,hash:self.hash}
+}
+pub fn with_hash(self,h:Bool)->asset.Opts{
+asset.Opts{compress:self.compress,filter:self.filter,hash:h}
+}
+}
+// ---- writing bytes
+fn put16(mut out:List[Int],v:Int){
+out.push(v&255)
+out.push((v>>8)&255)
+}
+fn put32(mut out:List[Int],v:Int){
+out.push(v&255)
+out.push((v>>8)&255)
+out.push((v>>16)&255)
+out.push((v>>24)&255)
+}
+fn put_text(mut out:List[Int],s:Str){
+for b in s.to_bytes().to_list(){
+out.push(b)
+}
+}
+fn fixed(x:Float)->Int{
+let v=(x*256.0+0.5).floor()
+if v!=v{
+return 0
+}
+if v>2147483647.0{
+return 2147483647
+}
+if v<-2147483648.0{
+return -2147483648
+}
+v.to[Int]()
+}
+// ---- filters
+fn rd_b(b:Bytes,k:Int,sw:Int)->Int{
+if sw==1{
+b[k]
+}else if sw==2{
+b[k]|(b[k+1]<<8)
+}else{
+b[k]|(b[k+1]<<8)|(b[k+2]<<16)|(b[k+3]<<24)
+}
+}
+fn rd_u(b:Buf[U8],k:Int,sw:Int)->Int{
+if sw==1{
+b[k].to[Int]()
+}else if sw==2{
+b[k].to[Int]()|(b[k+1].to[Int]()<<8)
+}else{
+b[k].to[Int]()|(b[k+1].to[Int]()<<8)|(b[k+2].to[Int]()<<16)|(b[k+3].to[Int]()<<24)
+}
+}
+fn wr_u(mut out:Buf[U8],k:Int,sw:Int,v:Int){
+for j in 0..sw{
+out[k+j]=((v>>(8*j))&255).to[U8]()
+}
+}
+fn paeth(a:Int,b:Int,c:Int)->Int{
+let p=a+b-c
+let pa=if p>a{p-a}else{a-p}
+let pb=if p>b{p-b}else{b-p}
+let pc=if p>c{p-c}else{c-p}
+if pa<=pb and pa<=pc{
+a
+}else if pb<=pc{
+b
+}else{
+c
+}
+}
+fn predict(f:Int,a:Int,b:Int,c:Int)->Int{
+if f==1{
+a
+}else if f==2{
+b
+}else if f==3{
+asset.paeth(a,b,c)
+}else{
+0
+}
+}
+// The one-byte case of `filter_fwd` (the same residuals, read from a buffer: most planes are bytes). The first row of every filter
+// and the first pixel of a row of paeth reduce to sub and up, which is how the loops are cut.
+fn fwd8(raw:Bytes,w:Int,h:Int,n:Int,f:Int)->Bytes{
+let src=raw.to_buf()
+let rl=w*n
+let head=if n<rl{n}else{rl}
+var out:Buf[U8]=Buf.new(raw.len())
+for y in 0..h{
+let base=y*rl
+if f==1 or(f==3 and y==0){
+for k in base..base+head{
+out[k]=src[k]
+}
+for k in base+head..base+rl{
+out[k]=((src[k].to[Int]()-src[k-n].to[Int]())&255).to[U8]()
+}
+}else if f==2{
+for k in base..base+rl{
+out[k]=if y>0{((src[k].to[Int]()-src[k-rl].to[Int]())&255).to[U8]()}else{src[k]}
+}
+}else{
+for k in base..base+head{
+out[k]=((src[k].to[Int]()-src[k-rl].to[Int]())&255).to[U8]()
+}
+for k in base+head..base+rl{
+let a=src[k-n].to[Int]()
+let b=src[k-rl].to[Int]()
+let c=src[k-rl-n].to[Int]()
+out[k]=((src[k].to[Int]()-asset.paeth(a,b,c))&255).to[U8]()
+}
+}
+}
+out.to_bytes()
+}
+// The one-byte case of `filter_inv`.
+fn inv8(res:Bytes,w:Int,h:Int,n:Int,f:Int)->Bytes{
+let src=res.to_buf()
+let rl=w*n
+let head=if n<rl{n}else{rl}
+var out:Buf[U8]=Buf.new(res.len())
+for y in 0..h{
+let base=y*rl
+if f==1 or(f==3 and y==0){
+for k in base..base+head{
+out[k]=src[k]
+}
+for k in base+head..base+rl{
+out[k]=((src[k].to[Int]()+out[k-n].to[Int]())&255).to[U8]()
+}
+}else if f==2{
+for k in base..base+rl{
+out[k]=if y>0{((src[k].to[Int]()+out[k-rl].to[Int]())&255).to[U8]()}else{src[k]}
+}
+}else{
+for k in base..base+head{
+out[k]=((src[k].to[Int]()+out[k-rl].to[Int]())&255).to[U8]()
+}
+for k in base+head..base+rl{
+let a=out[k-n].to[Int]()
+let b=out[k-rl].to[Int]()
+let c=out[k-rl-n].to[Int]()
+out[k]=((src[k].to[Int]()+asset.paeth(a,b,c))&255).to[U8]()
+}
+}
+}
+out.to_bytes()
+}
+// The residuals of filter `f` over the samples of `raw` (`w * n` per row, `sw` bytes each), as bytes.
+fn filter_fwd(raw:Bytes,w:Int,h:Int,n:Int,sw:Int,f:Int)->Bytes{
+if f==0{
+return raw
+}
+if sw==1{
+return asset.fwd8(raw,w,h,n,f)
+}
+let mask=(1<<(8*sw))-1
+let rl=w*n
+var out:Buf[U8]=Buf.new(raw.len())
+for y in 0..h{
+for i in 0..rl{
+let k=(y*rl+i)*sw
+let v=asset.rd_b(raw,k,sw)
+let a=if i>=n{asset.rd_b(raw,k-n*sw,sw)}else{0}
+let b=if y>0{asset.rd_b(raw,k-rl*sw,sw)}else{0}
+let c=if i>=n and y>0{asset.rd_b(raw,k-rl*sw-n*sw,sw)}else{0}
+asset.wr_u(mut out,k,sw,(v-asset.predict(f,a,b,c))&mask)
+}
+}
+out.to_bytes()
+}
+// The samples back from the residuals.
+fn filter_inv(res:Bytes,w:Int,h:Int,n:Int,sw:Int,f:Int)->Bytes{
+if f==0{
+return res
+}
+if sw==1{
+return asset.inv8(res,w,h,n,f)
+}
+let mask=(1<<(8*sw))-1
+let rl=w*n
+var out:Buf[U8]=Buf.new(res.len())
+for y in 0..h{
+for i in 0..rl{
+let k=(y*rl+i)*sw
+let v=asset.rd_b(res,k,sw)
+let a=if i>=n{asset.rd_u(out,k-n*sw,sw)}else{0}
+let b=if y>0{asset.rd_u(out,k-rl*sw,sw)}else{0}
+let c=if i>=n and y>0{asset.rd_u(out,k-rl*sw-n*sw,sw)}else{0}
+asset.wr_u(mut out,k,sw,(v+asset.predict(f,a,b,c))&mask)
+}
+}
+out.to_bytes()
+}
+// The PNG heuristic: the sum of the residuals read as signed numbers; the smaller the better. Only the first rows count (at least 2
+// and about 16384 samples), so a big plane costs no more to choose for than a small one.
+fn cost(raw:Bytes,w:Int,h:Int,n:Int,sw:Int,f:Int)->Int{
+let rl=w*n
+var rows=if rl==0{h}else{16384/rl}
+if rows<2{
+rows=2
+}
+if rows>h{
+rows=h
+}
+let res=asset.filter_fwd(raw.slice(0,rows*rl*sw),w,rows,n,sw,f)
+let mask=(1<<(8*sw))-1
+var total=0
+for k in 0..rows*rl{
+let r=asset.rd_b(res,k*sw,sw)
+total+=if r>mask+1-r{mask+1-r}else{r}
+}
+total
+}
+// ---- the writer
+struct Pending{
+name:Str
+kind:Int
+w:Int
+h:Int
+n:Int
+raw:Bytes
+}
+struct Stored{
+pack:Int
+filter:Int
+data:Bytes
+crc:Int
+}
+/// The planes, frames and metadata of a container being made; `write` turns it into bytes.
+pub struct Writer{
+planes:List[asset.Pending]
+pub frames:List[asset.Frame]
+pub meta:Map[Str,Str]
+}
+impl asset.Writer{
+pub fn new()->asset.Writer{
+asset.Writer{planes:[],frames:[],meta:Map.new()}
+}
+/// Adds a plane under `name` (a name of at most 65535 bytes, different from the others) and gives its index.
+pub fn add[T:PlaneSample](mut self,name:Str,p:plane.Plane[T])->Int{
+self.planes.push(asset.Pending{name:name,kind:p.kind(),w:p.w,h:p.h,n:p.n,raw:p.to_bytes()})
+self.planes.len()-1
+}
+/// How many planes there are.
+pub fn plane_count(self)->Int{
+self.planes.len()
+}
+/// The samples of plane `i` as `Plane.to_bytes` gives them.
+pub fn raw(self,i:Int)->Bytes{
+self.planes[i].raw
+}
+/// Adds a frame (its plane indices must be those `add` gave).
+pub fn add_frame(mut self,f:asset.Frame){
+self.frames.push(f)
+}
+/// Sets a metadata entry (a key of at most 65535 bytes).
+pub fn set_meta(mut self,key:Str,value:Str){
+self.meta.insert(key,value)
+}
+fn store(self,p:asset.Pending,o:asset.Opts)->asset.Stored{
+let sw=if p.kind==1{1}else if p.kind==2{2}else{4}
+var f=o.filter
+if f<0 or f>3{
+f=0
+if o.filter<0 and p.raw.len()>0{
+var best=asset.cost(p.raw,p.w,p.h,p.n,sw,0)
+for g in 1..4{
+let c=asset.cost(p.raw,p.w,p.h,p.n,sw,g)
+if c<best{
+best=c
+f=g
+}
+}
+}
+}
+let res=asset.filter_fwd(p.raw,p.w,p.h,p.n,sw,f)
+var data=res
+var pack=0
+if o.compress and res.len()>0{
+let z=compress.zlib(res)
+if z.len()<res.len(){
+data=z
+pack=1
+}
+}
+asset.Stored{pack:pack,filter:f,data:data,crc:hash.crc32_bytes(data)}
+}
+/// The container as bytes: the same bytes for the same input on every target.
+pub fn write(self,o:asset.Opts)->Res[Bytes,asset.Err]{
+var seen:Set[Str]=Set.new()
+for p in self.planes{
+if p.name.byte_len()>65535{
+return err(asset.Err.Bad("asset: the name of a plane is longer than 65535 bytes"))
+}
+if not seen.insert(p.name){
+return err(asset.Err.Bad("asset: the plane name `{p.name}` is used twice"))
+}
+}
+for fr in self.frames{
+if fr.planes.len()>255 or fr.anchors.len()>255{
+return err(asset.Err.Bad("asset: a frame has more than 255 planes or anchors"))
+}
+for q in fr.planes{
+if q<-1 or q>=self.planes.len(){
+return err(asset.Err.Bad("asset: a frame names plane {q}, there are {self.planes.len()}"))
+}
+}
+for a in fr.anchors{
+if a.name.byte_len()>65535{
+return err(asset.Err.Bad("asset: an anchor name is too long"))
+}
+}
+}
+for k in self.meta.keys(){
+if k.byte_len()>65535{
+return err(asset.Err.Bad("asset: a metadata key is too long"))
+}
+}
+var stored:List[asset.Stored]=[]
+for p in self.planes{
+stored.push(self.store(p,o))
+}
+// the planes section, the frames section, the metadata section
+var pl:List[Int]=[]
+var fr:List[Int]=[]
+var me:List[Int]=[]
+// offsets are known only after the index size, which does not depend on them: write them in a second pass
+var plane_size=4
+for p in self.planes{
+plane_size+=asset.REC_PLANE+p.name.byte_len()
+}
+var frame_size=4
+for f in self.frames{
+frame_size+=asset.REC_FRAME+4*f.planes.len()
+for a in f.anchors{
+frame_size+=2+a.name.byte_len()+8
+}
+}
+var meta_size=4
+for k in self.meta.keys(){
+meta_size+=2+k.byte_len()+4+self.meta.get(k).unwrap().byte_len()
+}
+let index_len=24+plane_size+frame_size+meta_size
+var at=asset.HEAD_LEN+index_len
+for s in stored{
+at+=s.data.len()
+}
+if at>=4294967296{
+return err(asset.Err.Bad("asset: the container would be 4 GiB or more"))
+}
+at=asset.HEAD_LEN+index_len
+asset.put32(mut pl,self.planes.len())
+for i in 0..self.planes.len(){
+let p=self.planes[i]
+let s=stored[i]
+asset.put16(mut pl,asset.REC_PLANE+p.name.byte_len())
+pl.push(p.kind)
+pl.push(s.pack)
+pl.push(s.filter)
+pl.push(0)
+asset.put32(mut pl,p.w)
+asset.put32(mut pl,p.h)
+asset.put32(mut pl,p.n)
+asset.put32(mut pl,at)
+asset.put32(mut pl,s.data.len())
+asset.put32(mut pl,p.raw.len())
+asset.put32(mut pl,s.crc)
+asset.put16(mut pl,p.name.byte_len())
+asset.put_text(mut pl,p.name)
+at+=s.data.len()
+}
+asset.put32(mut fr,self.frames.len())
+for f in self.frames{
+var rec=asset.REC_FRAME+4*f.planes.len()
+for a in f.anchors{
+rec+=2+a.name.byte_len()+8
+}
+asset.put16(mut fr,rec)
+asset.put32(mut fr,f.object)
+asset.put16(mut fr,f.clip)
+asset.put16(mut fr,f.dir)
+asset.put16(mut fr,f.frame)
+asset.put16(mut fr,0)
+asset.put32(mut fr,asset.fixed(f.pivot_x))
+asset.put32(mut fr,asset.fixed(f.pivot_y))
+fr.push(f.planes.len())
+fr.push(f.anchors.len())
+for q in f.planes{
+asset.put32(mut fr,if q<0{asset.NONE}else{q})
+}
+for a in f.anchors{
+asset.put16(mut fr,a.name.byte_len())
+asset.put_text(mut fr,a.name)
+asset.put32(mut fr,asset.fixed(a.x))
+asset.put32(mut fr,asset.fixed(a.y))
+}
+}
+asset.put32(mut me,self.meta.len())
+for k in self.meta.keys(){
+let v=self.meta.get(k).unwrap()
+asset.put16(mut me,k.byte_len())
+asset.put_text(mut me,k)
+asset.put32(mut me,v.byte_len())
+asset.put_text(mut me,v)
+}
+var index:List[Int]=[]
+asset.put32(mut index,1)
+asset.put32(mut index,pl.len())
+for b in pl{
+index.push(b)
+}
+asset.put32(mut index,2)
+asset.put32(mut index,fr.len())
+for b in fr{
+index.push(b)
+}
+asset.put32(mut index,3)
+asset.put32(mut index,me.len())
+for b in me{
+index.push(b)
+}
+let index_bytes=Bytes.of(index)
+let total=asset.HEAD_LEN+index_bytes.len()+(at-asset.HEAD_LEN-index_len)
+var head:List[Int]=[83,81,65,83]
+asset.put16(mut head,asset.MAJOR)
+asset.put16(mut head,asset.MINOR)
+asset.put32(mut head,if o.hash{1}else{0})
+asset.put32(mut head,asset.HEAD_LEN)
+asset.put32(mut head,index_bytes.len())
+asset.put32(mut head,hash.crc32_bytes(index_bytes))
+asset.put32(mut head,total)
+asset.put32(mut head,0)
+for _ in 0..32{
+head.push(0)
+}
+var parts:List[Bytes]=[Bytes.of(head),index_bytes]
+for s in stored{
+parts.push(s.data)
+}
+let whole=Bytes.join_all(parts)
+if not o.hash{
+return ok(whole)
+}
+let digest=hash.sha256_bytes(whole)
+var buf=whole.to_buf()
+for i in 0..32{
+buf[32+i]=digest[i].to[U8]()
+}
+ok(buf.to_bytes())
+}
+}
+// ---- reading bytes
+struct Rd{
+b:Bytes
+pos:Int
+end:Int
+bad:Bool
+}
+impl asset.Rd{
+fn u8(mut self)->Int{
+if self.pos+1>self.end{
+self.bad=true
+return 0
+}
+let v=self.b[self.pos]
+self.pos+=1
+v
+}
+fn u16(mut self)->Int{
+if self.pos+2>self.end{
+self.bad=true
+return 0
+}
+let v=self.b[self.pos]|(self.b[self.pos+1]<<8)
+self.pos+=2
+v
+}
+fn u32(mut self)->Int{
+if self.pos+4>self.end{
+self.bad=true
+return 0
+}
+let p=self.pos
+let v=self.b[p]|(self.b[p+1]<<8)|(self.b[p+2]<<16)|(self.b[p+3]<<24)
+self.pos+=4
+v
+}
+fn i32(mut self)->Int{
+let v=self.u32()
+if v>=2147483648{
+v-4294967296
+}else{
+v
+}
+}
+fn text(mut self,n:Int)->Str{
+if n<0 or self.pos+n>self.end{
+self.bad=true
+return ""
+}
+let s=self.b.slice(self.pos,self.pos+n)
+self.pos+=n
+match s.text(){
+some(t)=>t
+none=>{
+self.bad=true
+""
+}
+}
+}
+}
+fn sub(b:Bytes,pos:Int,end:Int)->asset.Rd{
+asset.Rd{b:b,pos:pos,end:end,bad:false}
+}
+/// The fixed part of the file: what `parse_head` reads from the first 64 bytes.
+pub struct Head{
+pub major:Int
+pub minor:Int
+pub flags:Int
+pub header_len:Int
+pub index_len:Int
+pub index_crc:Int
+pub total_len:Int
+/// The SHA-256 of the file (32 bytes; all zeros when `hashed` is false).
+pub hash:Bytes
+}
+impl asset.Head{
+/// Whether the header carries a SHA-256 of the file.
+pub fn hashed(self)->Bool{
+(self.flags&1)!=0
+}
+/// Where the index is: from the end of the header (`header_len`) for `index_len` bytes.
+pub fn index_range(self)->(Int,Int){
+(self.header_len,self.header_len+self.index_len)
+}
+}
+/// Reads the header from the first bytes of a file (at least 64; more are ignored). Checks the magic, the version, the flags and that
+/// the lengths are consistent; `Truncated` when fewer than 64 bytes are given.
+pub fn parse_head(data:Bytes)->Res[asset.Head,asset.Err]{
+if data.len()<asset.HEAD_LEN{
+return err(asset.Err.Truncated)
+}
+if data[0]!=83 or data[1]!=81 or data[2]!=65 or data[3]!=83{
+return err(asset.Err.Bad("asset: not a .sqa container (the first bytes are not SQAS)"))
+}
+var r=asset.sub(data,4,asset.HEAD_LEN)
+let major=r.u16()
+let minor=r.u16()
+let flags=r.u32()
+let header_len=r.u32()
+let index_len=r.u32()
+let index_crc=r.u32()
+let total=r.u32()
+let hi=r.u32()
+if major!=asset.MAJOR{
+return err(asset.Err.Unsupported("asset: version {major}.{minor}, this reader knows {asset.MAJOR}"))
+}
+if(flags>>16)!=0{
+return err(asset.Err.Unsupported("asset: required features {flags>>16} are not known"))
+}
+if hi!=0 or header_len<asset.HEAD_LEN or total<header_len or index_len>total or header_len+index_len>total{
+return err(asset.Err.Bad("asset: the lengths in the header do not fit"))
+}
+ok(asset.Head{major:major,minor:minor,flags:flags,header_len:header_len,index_len:index_len,index_crc:index_crc,total_len:total,hash:data.slice(32,64)})
+}
+/// What the index says of one plane.
+pub struct Entry{
+pub name:Str
+/// 1 `U8`, 2 `U16`, 3 `F32` (others are kept but cannot be read).
+pub kind:Int
+pub pack:Int
+pub filter:Int
+pub w:Int
+pub h:Int
+pub n:Int
+pub off:Int
+pub stored:Int
+pub raw:Int
+pub crc:Int
+}
+fn sample_width(kind:Int)->Int{
+if kind==1{
+1
+}else if kind==2{
+2
+}else{
+4
+}
+}
+fn parse_planes(b:Bytes,pos:Int,end:Int,data_start:Int,total:Int)->Res[List[asset.Entry],asset.Err]{
+var r=asset.sub(b,pos,end)
+let count=r.u32()
+if r.bad or count*asset.REC_PLANE>end-r.pos{
+return err(asset.Err.Truncated)
+}
+var out:List[asset.Entry]=[]
+for _ in 0..count{
+let start=r.pos
+let rec=r.u16()
+if r.bad or rec<asset.REC_PLANE or start+rec>end{
+return err(asset.Err.Bad("asset: a plane record does not fit"))
+}
+var q=asset.sub(b,start+2,start+rec)
+let kind=q.u8()
+let pack=q.u8()
+let filter=q.u8()
+let _res=q.u8()
+let w=q.u32()
+let h=q.u32()
+let n=q.u32()
+let off=q.u32()
+let stored=q.u32()
+let raw=q.u32()
+let crc=q.u32()
+let nl=q.u16()
+let name=q.text(nl)
+if q.bad{
+return err(asset.Err.Bad("asset: a plane record is damaged"))
+}
+if off<data_start or off+stored>total{
+return err(asset.Err.Bad("asset: plane `{name}` lies outside the file"))
+}
+if kind>=1 and kind<=3{
+if w>asset.MAX_SIDE or h>asset.MAX_SIDE or n<1 or n>64{
+return err(asset.Err.Bad("asset: plane `{name}` has a size that is not allowed"))
+}
+if raw!=w*h*n*asset.sample_width(kind) or raw>asset.MAX_RAW{
+return err(asset.Err.Bad("asset: plane `{name}` has a length that is not its size"))
+}
+if pack==0 and stored!=raw{
+return err(asset.Err.Bad("asset: plane `{name}` is raw and its stored length is not its length"))
+}
+if pack==1 and raw>stored*1100+4096{
+return err(asset.Err.Bad("asset: plane `{name}` would inflate to more than a zlib stream can"))
+}
+}
+out.push(asset.Entry{name:name,kind:kind,pack:pack,filter:filter,w:w,h:h,n:n,off:off,stored:stored,raw:raw,crc:crc})
+r.pos=start+rec
+}
+ok(out)
+}
+fn parse_frames(b:Bytes,pos:Int,end:Int,planes:Int)->Res[List[asset.Frame],asset.Err]{
+var r=asset.sub(b,pos,end)
+let count=r.u32()
+if r.bad or count*asset.REC_FRAME>end-r.pos{
+return err(asset.Err.Truncated)
+}
+var out:List[asset.Frame]=[]
+for _ in 0..count{
+let start=r.pos
+let rec=r.u16()
+if r.bad or rec<asset.REC_FRAME or start+rec>end{
+return err(asset.Err.Bad("asset: a frame record does not fit"))
+}
+var q=asset.sub(b,start+2,start+rec)
+let object=q.u32()
+let clip=q.u16()
+let dir=q.u16()
+let frame=q.u16()
+let _flags=q.u16()
+let px=q.i32()
+let py=q.i32()
+let np=q.u8()
+let na=q.u8()
+var ids:List[Int]=[]
+for _ in 0..np{
+let v=q.u32()
+if v==asset.NONE{
+ids.push(-1)
+}else if v>=planes{
+return err(asset.Err.Bad("asset: a frame names plane {v}, there are {planes}"))
+}else{
+ids.push(v)
+}
+}
+var anchors:List[asset.Anchor]=[]
+for _ in 0..na{
+let nl=q.u16()
+let name=q.text(nl)
+let x=q.i32()
+let y=q.i32()
+anchors.push(asset.Anchor{name:name,x:x.to[Float]()/256.0,y:y.to[Float]()/256.0})
+}
+if q.bad{
+return err(asset.Err.Bad("asset: a frame record is damaged"))
+}
+out.push(asset.Frame{object:object,clip:clip,dir:dir,frame:frame,pivot_x:px.to[Float]()/256.0,pivot_y:py.to[Float]()/256.0,planes:ids,anchors:anchors})
+r.pos=start+rec
+}
+ok(out)
+}
+fn parse_meta(b:Bytes,pos:Int,end:Int)->Res[Map[Str,Str],asset.Err]{
+var r=asset.sub(b,pos,end)
+let count=r.u32()
+if r.bad or count*6>end-r.pos{
+return err(asset.Err.Truncated)
+}
+var out:Map[Str,Str]=Map.new()
+for _ in 0..count{
+let kl=r.u16()
+let k=r.text(kl)
+let vl=r.u32()
+let v=r.text(vl)
+if r.bad{
+return err(asset.Err.Bad("asset: a metadata entry is damaged"))
+}
+out.insert(k,v)
+}
+ok(out)
+}
+/// The directory of a container: the planes (where they are, how they are stored), the frame table and the metadata. Holds no plane
+/// data. With the bytes of a plane (`entry_range`), `plane_u8`, `plane_u16` and `plane_f32` read it.
+pub struct Index{
+pub head:asset.Head
+pub entries:List[asset.Entry]
+pub frames:List[asset.Frame]
+pub meta:Map[Str,Str]
+}
+/// Reads the index from its bytes (`head.index_range()` of the file): checks its CRC-32 and every record (offsets and lengths inside
+/// the file, sizes that agree, plane indices of the frames that exist). Sections it does not know are skipped.
+pub fn parse_index(head:asset.Head,b:Bytes)->Res[asset.Index,asset.Err]{
+if b.len()!=head.index_len{
+return err(asset.Err.Truncated)
+}
+if hash.crc32_bytes(b)!=head.index_crc{
+return err(asset.Err.Checksum("index"))
+}
+let data_start=head.header_len+head.index_len
+var r=asset.sub(b,0,b.len())
+var entries:List[asset.Entry]=[]
+var have_planes=false
+var frames_at=(-1,-1)
+var meta_at=(-1,-1)
+while r.pos<b.len(){
+let kind=r.u32()
+let len=r.u32()
+if r.bad or len>b.len()-r.pos{
+return err(asset.Err.Bad("asset: a section of the index does not fit"))
+}
+let from=r.pos
+if kind==1{
+if have_planes{
+return err(asset.Err.Bad("asset: two plane sections"))
+}
+have_planes=true
+entries=asset.parse_planes(b,from,from+len,data_start,head.total_len)?
+}else if kind==2{
+frames_at=(from,from+len)
+}else if kind==3{
+meta_at=(from,from+len)
+}
+r.pos=from+len
+}
+var frames:List[asset.Frame]=[]
+if frames_at.0>=0{
+frames=asset.parse_frames(b,frames_at.0,frames_at.1,entries.len())?
+}
+var meta:Map[Str,Str]=Map.new()
+if meta_at.0>=0{
+meta=asset.parse_meta(b,meta_at.0,meta_at.1)?
+}
+ok(asset.Index{head:head,entries:entries,frames:frames,meta:meta})
+}
+impl asset.Index{
+/// Where plane `i` is in the file: `(offset, length)` of its stored bytes.
+pub fn entry_range(self,i:Int)->(Int,Int){
+let e=self.entries[i]
+(e.off,e.stored)
+}
+/// The index of the plane called `name`.
+pub fn find(self,name:Str)->Opt[Int]{
+for i in 0..self.entries.len(){
+if self.entries[i].name==name{
+return some(i)
+}
+}
+none
+}
+// The bytes of plane `i`, checked, inflated and unfiltered, from its stored bytes.
+fn decode(self,i:Int,stored:Bytes)->Res[Bytes,asset.Err]{
+if i<0 or i>=self.entries.len(){
+return err(asset.Err.Missing("plane {i}"))
+}
+let e=self.entries[i]
+if e.kind<1 or e.kind>3{
+return err(asset.Err.Unsupported("plane `{e.name}` is of type {e.kind}"))
+}
+if e.pack>1 or e.filter>3{
+return err(asset.Err.Unsupported("plane `{e.name}` is packed or filtered in a way this reader does not know"))
+}
+if stored.len()!=e.stored{
+return err(asset.Err.Truncated)
+}
+if hash.crc32_bytes(stored)!=e.crc{
+return err(asset.Err.Checksum("plane `{e.name}`"))
+}
+var raw=stored
+if e.pack==1{
+match compress.unzlib(stored){
+ok(v)=>raw=v
+err(_)=>return err(asset.Err.Bad("asset: plane `{e.name}` does not inflate"))
+}
+}
+if raw.len()!=e.raw{
+return err(asset.Err.Bad("asset: plane `{e.name}` inflates to {raw.len()} bytes, not {e.raw}"))
+}
+ok(asset.filter_inv(raw,e.w,e.h,e.n,asset.sample_width(e.kind),e.filter))
+}
+fn kind_check(self,i:Int,kind:Int)->Res[(),asset.Err]{
+if i<0 or i>=self.entries.len(){
+return err(asset.Err.Missing("plane {i}"))
+}
+if self.entries[i].kind!=kind{
+return err(asset.Err.Type("plane `{self.entries[i].name}` is of type {self.entries[i].kind}, not {kind}"))
+}
+ok(())
+}
+/// Plane `i` as `U8`, from its stored bytes (the `entry_range` of the file).
+pub fn plane_u8(self,i:Int,stored:Bytes)->Res[plane.Plane[U8],asset.Err]{
+self.kind_check(i,1)?
+let raw=self.decode(i,stored)?
+let e=self.entries[i]
+match plane.from_buf(e.w,e.h,e.n,raw.to_buf()){
+ok(p)=>ok(p)
+err(m)=>err(asset.Err.Bad(m))
+}
+}
+pub fn plane_u16(self,i:Int,stored:Bytes)->Res[plane.Plane[U16],asset.Err]{
+self.kind_check(i,2)?
+let raw=self.decode(i,stored)?
+let e=self.entries[i]
+var px:Buf[U16]=Buf.new(e.w*e.h*e.n)
+let src=raw.to_buf()
+for k in 0..px.len(){
+px[k]=(src[2*k].to[Int]()|(src[2*k+1].to[Int]()<<8)).to[U16]()
+}
+match plane.from_buf(e.w,e.h,e.n,px){
+ok(p)=>ok(p)
+err(m)=>err(asset.Err.Bad(m))
+}
+}
+pub fn plane_f32(self,i:Int,stored:Bytes)->Res[plane.Plane[F32],asset.Err]{
+self.kind_check(i,3)?
+let raw=self.decode(i,stored)?
+let e=self.entries[i]
+match plane.from_bytes(e.w,e.h,e.n,raw,0.0.to[F32]()){
+ok(p)=>ok(p)
+err(m)=>err(asset.Err.Bad(m))
+}
+}
+/// The frames of the objects `first` to `first + count - 1`, in table order.
+pub fn frames_in(self,first:Int,count:Int)->List[asset.Frame]{
+self.frames.filter(|f|f.object>=first and f.object<first+count)
+}
+/// The planes (indices, ascending, each once) that `frames` use.
+pub fn planes_of(self,frames:List[asset.Frame])->List[Int]{
+var seen:Set[Int]=Set.new()
+for f in frames{
+for q in f.planes{
+if q>=0{
+seen.insert(q)
+}
+}
+}
+seen.to_list()
+}
+}
+/// A container held in memory: the index and the whole file's bytes. Planes are read from it on demand.
+pub struct Asset{
+pub index:asset.Index
+data:Bytes
+}
+/// Opens a container from its bytes: the header and the index are read and checked (the CRC-32 of the index, every record); the planes
+/// are checked when read (each has a CRC-32), and `verify` checks all of them and the SHA-256 of the file.
+pub fn open(data:Bytes)->Res[asset.Asset,asset.Err]{
+let head=asset.parse_head(data)?
+if data.len()<head.total_len{
+return err(asset.Err.Truncated)
+}
+if data.len()>head.total_len{
+return err(asset.Err.Bad("asset: bytes after the end of the container"))
+}
+let range=head.index_range()
+let index=asset.parse_index(head,data.slice(range.0,range.1))?
+ok(asset.Asset{index:index,data:data})
+}
+/// `open` and `verify`: the whole file is read and every checksum is checked.
+pub fn load(data:Bytes)->Res[asset.Asset,asset.Err]{
+let a=asset.open(data)?
+a.verify()?
+ok(a)
+}
+impl asset.Asset{
+/// Checks the SHA-256 of the file (if it has one) and the CRC-32 of every plane.
+pub fn verify(self)->Res[(),asset.Err]{
+let h=self.index.head
+if h.hashed(){
+var buf=self.data.to_buf()
+for i in 0..32{
+buf[32+i]=0.to[U8]()
+}
+let digest=hash.sha256_bytes(buf.to_bytes())
+for i in 0..32{
+if digest[i]!=h.hash[i]{
+return err(asset.Err.Checksum("file"))
+}
+}
+}
+for i in 0..self.index.entries.len(){
+let e=self.index.entries[i]
+if hash.crc32_bytes(self.data.slice(e.off,e.off+e.stored))!=e.crc{
+return err(asset.Err.Checksum("plane `{e.name}`"))
+}
+}
+ok(())
+}
+/// The SHA-256 of the file as 64 hexadecimal digits, or "" when it has none.
+pub fn hash_hex(self)->Str{
+if self.index.head.hashed(){
+hash.hex(self.index.head.hash.to_list())
+}else{
+""
+}
+}
+fn stored(self,i:Int)->Res[Bytes,asset.Err]{
+if i<0 or i>=self.index.entries.len(){
+return err(asset.Err.Missing("plane {i}"))
+}
+let e=self.index.entries[i]
+ok(self.data.slice(e.off,e.off+e.stored))
+}
+pub fn plane_count(self)->Int{
+self.index.entries.len()
+}
+/// The samples of plane `i` after the filter and the compression are undone: what `Plane.to_bytes` gave when it was added.
+pub fn raw(self,i:Int)->Res[Bytes,asset.Err]{
+self.index.decode(i,self.stored(i)?)
+}
+/// The index of the plane called `name`.
+pub fn find(self,name:Str)->Res[Int,asset.Err]{
+match self.index.find(name){
+some(i)=>ok(i)
+none=>err(asset.Err.Missing("plane `{name}`"))
+}
+}
+pub fn plane_u8(self,i:Int)->Res[plane.Plane[U8],asset.Err]{
+self.index.plane_u8(i,self.stored(i)?)
+}
+pub fn plane_u16(self,i:Int)->Res[plane.Plane[U16],asset.Err]{
+self.index.plane_u16(i,self.stored(i)?)
+}
+pub fn plane_f32(self,i:Int)->Res[plane.Plane[F32],asset.Err]{
+self.index.plane_f32(i,self.stored(i)?)
+}
+/// The planes `ids` as `U8`, read on all cores (each plane alone; the answers in the order of `ids`, the same as reading them one by
+/// one); the first error if any fails.
+pub fn load_u8(self,ids:List[Int])->Res[List[plane.Plane[U8]],asset.Err]!async{
+let parts=ids.par_map(|i|self.plane_u8(i))
+var out:List[plane.Plane[U8]]=[]
+for p in parts{
+match p{
+ok(v)=>out.push(v)
+err(e)=>return err(e)
+}
+}
+ok(out)
+}
+/// The planes `ids` as `U16`, read on all cores (as `load_u8`).
+pub fn load_u16(self,ids:List[Int])->Res[List[plane.Plane[U16]],asset.Err]!async{
+let parts=ids.par_map(|i|self.plane_u16(i))
+var out:List[plane.Plane[U16]]=[]
+for p in parts{
+match p{
+ok(v)=>out.push(v)
+err(e)=>return err(e)
+}
+}
+ok(out)
+}
+/// The frames, in table order.
+pub fn frames(self)->List[asset.Frame]{
+self.index.frames
+}
+/// The frames of the objects `first` to `first + count - 1`.
+pub fn region(self,first:Int,count:Int)->List[asset.Frame]{
+self.index.frames_in(first,count)
+}
+/// The metadata value under `key`.
+pub fn meta(self,key:Str)->Opt[Str]{
+self.index.meta.get(key)
+}
+/// The metadata keys, ascending.
+pub fn meta_keys(self)->List[Str]{
+self.index.meta.keys()
+}
+}

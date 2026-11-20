@@ -1,0 +1,396 @@
+// atlas: a rectangle packer and atlases with named regions (5.11f, A6 of `docs/art-design.md`). `pack` places rectangles in one
+// atlas with MaxRects (best short side fit); everything is integers and the tie-breaks are fixed (largest side first, the lower
+// index first among equals, then the free rectangle with the least waste on the short side, then on the long side, then the
+// topmost, then the leftmost, then the first), so the same rectangles give the same layout on every target. Rectangles have no
+// rotation. `build` packs planes into one plane and keeps the names.
+
+/// Why rectangles could not be packed.
+@derive(Eq,Show)
+pub enum Err{
+/// Rectangle `i` (counting from 0) has a side that is not in `1..1048575`, or is larger than the atlas may be: its index.
+TooBig(Int)
+/// The rectangles do not fit in an atlas of the largest size allowed.
+Full
+/// Something else was wrong (a name given twice, planes of different channels, ...): what.
+Bad(Str)
+}
+/// How to pack: the largest atlas allowed (`max_w`, `max_h`), `pad` empty pixels between rectangles (and between a rectangle and its
+/// neighbours' extruded borders), `extrude` pixels around each rectangle filled with its own edge pixels (so that a smoothed sample at
+/// the edge of a region does not take a neighbour), and `pow2` to round the atlas up to powers of two.
+pub struct Opts{
+pub max_w:Int
+pub max_h:Int
+pub pad:Int
+pub extrude:Int
+pub pow2:Bool
+}
+impl atlas.Opts{
+/// At most 4096 by 4096, no padding, no extrusion, any size.
+pub fn new()->atlas.Opts{
+atlas.Opts{max_w:4096,max_h:4096,pad:0,extrude:0,pow2:false}
+}
+/// The largest atlas allowed.
+pub fn with_max(self,w:Int,h:Int)->atlas.Opts{
+atlas.Opts{max_w:w,max_h:h,pad:self.pad,extrude:self.extrude,pow2:self.pow2}
+}
+pub fn with_pad(self,pad:Int)->atlas.Opts{
+atlas.Opts{max_w:self.max_w,max_h:self.max_h,pad:pad,extrude:self.extrude,pow2:self.pow2}
+}
+pub fn with_extrude(self,extrude:Int)->atlas.Opts{
+atlas.Opts{max_w:self.max_w,max_h:self.max_h,pad:self.pad,extrude:extrude,pow2:self.pow2}
+}
+pub fn with_pow2(self,pow2:Bool)->atlas.Opts{
+atlas.Opts{max_w:self.max_w,max_h:self.max_h,pad:self.pad,extrude:self.extrude,pow2:pow2}
+}
+}
+/// Where rectangle `index` goes: its pixels are `x`, `y`, `w`, `h` (inside any padding and extrusion).
+pub struct Placed{
+pub index:Int
+pub x:Int
+pub y:Int
+pub w:Int
+pub h:Int
+}
+/// The atlas size and the place of every rectangle, `placed[i]` for rectangle `i` (the order of the input).
+pub struct Layout{
+pub w:Int
+pub h:Int
+pub placed:List[atlas.Placed]
+}
+struct Fr{
+x:Int
+y:Int
+w:Int
+h:Int
+}
+const LIMIT:Int=1048576
+fn is_inside(a:atlas.Fr,b:atlas.Fr)->Bool{
+a.x>=b.x and a.y>=b.y and a.x+a.w<=b.x+b.w and a.y+a.h<=b.y+b.h
+}
+// Packs the footprints `(w, h)` (in the order given) into a bin of `bw` by `bh`: where each goes, or none when one does not fit.
+fn try_pack(sizes:List[(Int,Int)],bw:Int,bh:Int)->Opt[List[(Int,Int)]]{
+var free:List[atlas.Fr]=[atlas.Fr{x:0,y:0,w:bw,h:bh}]
+var out:List[(Int,Int)]=[]
+for s in sizes{
+var best=-1
+var best_short=0
+var best_long=0
+for i in 0..free.len(){
+let f=free[i]
+if f.w>=s.0 and f.h>=s.1{
+let dw=f.w-s.0
+let dh=f.h-s.1
+let short=math.min(dw,dh)
+let long=math.max(dw,dh)
+var better=best<0
+if not better{
+let b=free[best]
+better=short<best_short or(short==best_short and(long<best_long or(long==best_long and(f.y<b.y or(f.y==b.y and f.x<b.x)))))
+}
+if better{
+best=i
+best_short=short
+best_long=long
+}
+}
+}
+if best<0{
+return none
+}
+let at=free[best]
+out.push((at.x,at.y))
+let px=at.x
+let py=at.y
+let pw=s.0
+let ph=s.1
+var next:List[atlas.Fr]=[]
+for f in free{
+if px>=f.x+f.w or px+pw<=f.x or py>=f.y+f.h or py+ph<=f.y{
+next.push(f)
+}else{
+if px>f.x{
+next.push(atlas.Fr{x:f.x,y:f.y,w:px-f.x,h:f.h})
+}
+if px+pw<f.x+f.w{
+next.push(atlas.Fr{x:px+pw,y:f.y,w:f.x+f.w-px-pw,h:f.h})
+}
+if py>f.y{
+next.push(atlas.Fr{x:f.x,y:f.y,w:f.w,h:py-f.y})
+}
+if py+ph<f.y+f.h{
+next.push(atlas.Fr{x:f.x,y:py+ph,w:f.w,h:f.y+f.h-py-ph})
+}
+}
+}
+// drop the rectangles that lie inside another (of two equal ones the later goes)
+var keep:List[atlas.Fr]=[]
+for i in 0..next.len(){
+var gone=false
+for j in 0..next.len(){
+if i!=j and atlas.is_inside(next[i],next[j])and(j<i or not atlas.is_inside(next[j],next[i])){
+gone=true
+break
+}
+}
+if not gone{
+keep.push(next[i])
+}
+}
+free=keep
+}
+some(out)
+}
+fn round_pow2(v:Int)->Int{
+var p=1
+while p<v{
+p=p*2
+}
+p
+}
+/// Packs rectangles of the sizes `(w, h)` into one atlas of the smallest size it finds (halving and doubling powers of two within the
+/// largest allowed, then the largest), and says where each goes. `err` when a rectangle is too large or they do not all fit.
+pub fn pack(sizes:List[(Int,Int)],o:atlas.Opts)->Res[atlas.Layout,atlas.Err]{
+let e=if o.extrude<0{0}else{o.extrude}
+let pad=if o.pad<0{0}else{o.pad}
+var foot:List[(Int,Int)]=[]
+var keys:List[(Int,Int,Int)]=[]
+var total=0
+var wide=0
+var tall=0
+if sizes.len()>=atlas.LIMIT{
+return err(atlas.Err.Bad("atlas: too many rectangles"))
+}
+for i in 0..sizes.len(){
+let s=sizes[i]
+if s.0<1 or s.1<1 or s.0>=atlas.LIMIT or s.1>=atlas.LIMIT or s.0+2*e>o.max_w or s.1+2*e>o.max_h{
+return err(atlas.Err.TooBig(i))
+}
+let fw=s.0+2*e+pad
+let fh=s.1+2*e+pad
+foot.push((fw,fh))
+total+=fw*fh
+wide=math.max(wide,fw)
+tall=math.max(tall,fh)
+// largest side first, then the smaller side, then the lower index
+keys.push((-math.max(fw,fh),-math.min(fw,fh),i))
+}
+if sizes.len()==0{
+return ok(atlas.Layout{w:0,h:0,placed:[]})
+}
+let order=keys.sorted()
+var sorted_foot:List[(Int,Int)]=[]
+for k in order{
+sorted_foot.push(foot[k.2])
+}
+// candidate bins: powers of two from 16 up to the largest, by area, then by width; the largest itself last
+var cands:List[(Int,Int)]=[]
+var cw=16
+while cw<o.max_w{
+var ch=16
+while ch<o.max_h{
+cands.push((cw,ch))
+ch*=2
+}
+cands.push((cw,o.max_h))
+cw*=2
+}
+var ch2=16
+while ch2<o.max_h{
+cands.push((o.max_w,ch2))
+ch2*=2
+}
+cands.push((o.max_w,o.max_h))
+var ranked:List[(Int,Int,Int)]=[]
+for i in 0..cands.len(){
+let c=cands[i]
+if(c.0+pad)*(c.1+pad)>=total and c.0+pad>=wide and c.1+pad>=tall{
+ranked.push(((c.0+pad)*(c.1+pad),math.max(c.0,c.1),i))
+}
+}
+for t in ranked.sorted(){
+let c=cands[t.2]
+match atlas.try_pack(sorted_foot,c.0+pad,c.1+pad){
+some(at)=>{
+var placed:List[atlas.Placed]=[]
+var slot:List[(Int,Int)]=[]
+for i in 0..sizes.len(){
+slot.push((0,0))
+}
+for k in 0..order.len(){
+slot[order[k].2]=at[k]
+}
+var used_w=0
+var used_h=0
+for i in 0..sizes.len(){
+let s=sizes[i]
+let p=slot[i]
+placed.push(atlas.Placed{index:i,x:p.0+e,y:p.1+e,w:s.0,h:s.1})
+used_w=math.max(used_w,p.0+s.0+2*e)
+used_h=math.max(used_h,p.1+s.1+2*e)
+}
+var lw=used_w
+var lh=used_h
+if o.pow2{
+lw=math.min(atlas.round_pow2(lw),math.max(o.max_w,lw))
+lh=math.min(atlas.round_pow2(lh),math.max(o.max_h,lh))
+}
+return ok(atlas.Layout{w:lw,h:lh,placed:placed})
+}
+none=>{}
+}
+}
+err(atlas.Err.Full)
+}
+/// A named rectangle of an atlas.
+pub struct Region{
+pub name:Str
+pub x:Int
+pub y:Int
+pub w:Int
+pub h:Int
+}
+/// The regions of an atlas by name, in the order they were given, and the atlas size.
+pub struct Atlas{
+pub w:Int
+pub h:Int
+pub regions:List[atlas.Region]
+pub index:Map[Str,Int]
+}
+impl atlas.Atlas{
+/// The atlas of a layout with a name for each rectangle (the names must be different and as many as the rectangles).
+pub fn new(layout:atlas.Layout,names:List[Str])->Res[atlas.Atlas,atlas.Err]{
+if names.len()!=layout.placed.len(){
+return err(atlas.Err.Bad("atlas: {names.len()} names for {layout.placed.len()} rectangles"))
+}
+var regions:List[atlas.Region]=[]
+var index:Map[Str,Int]=Map.new()
+for i in 0..names.len(){
+if index.contains(names[i]){
+return err(atlas.Err.Bad("atlas: the name `{names[i]}` is given twice"))
+}
+index.insert(names[i],i)
+let p=layout.placed[i]
+regions.push(atlas.Region{name:names[i],x:p.x,y:p.y,w:p.w,h:p.h})
+}
+ok(atlas.Atlas{w:layout.w,h:layout.h,regions:regions,index:index})
+}
+/// The region called `name`.
+pub fn region(self,name:Str)->Opt[atlas.Region]{
+match self.index.get(name){
+some(i)=>some(self.regions[i])
+none=>none
+}
+}
+/// The region `i`, in the order of the names.
+pub fn at(self,i:Int)->atlas.Region{
+self.regions[i]
+}
+pub fn len(self)->Int{
+self.regions.len()
+}
+/// The corners of a region in texture coordinates `(u0, v0, u1, v1)`, 0 to 1 over the atlas (v down).
+pub fn uv(self,name:Str)->Opt[(Float,Float,Float,Float)]{
+match self.region(name){
+some(r)=>{
+let w=self.w.to[Float]()
+let h=self.h.to[Float]()
+some((r.x.to[Float]()/w,r.y.to[Float]()/h,(r.x+r.w).to[Float]()/w,(r.y+r.h).to[Float]()/h))
+}
+none=>none
+}
+}
+/// The atlas as text: a line `W H`, then a line `name x y w h` for each region (a name has no spaces or line feeds).
+pub fn to_text(self)->Str{
+var lines:List[Str]=["{self.w} {self.h}"]
+for r in self.regions{
+lines.push("{r.name} {r.x} {r.y} {r.w} {r.h}")
+}
+"{lines.join("\n")}\n"
+}
+/// An atlas from `to_text`'s text; `err` says what is wrong.
+pub fn parse(text:Str)->Res[atlas.Atlas,Str]{
+let lines=text.split("\n").filter(|l|l!="")
+if lines.len()==0{
+return err("atlas: no size line")
+}
+let head=lines[0].split(" ")
+if head.len()!=2{
+return err("atlas: the first line is `W H`")
+}
+let w=match head[0].parse_int(){
+some(v)=>v
+none=>return err("atlas: bad width")
+}
+let h=match head[1].parse_int(){
+some(v)=>v
+none=>return err("atlas: bad height")
+}
+var regions:List[atlas.Region]=[]
+var index:Map[Str,Int]=Map.new()
+for i in 1..lines.len(){
+let f=lines[i].split(" ")
+if f.len()!=5{
+return err("atlas: line {i + 1} is `name x y w h`")
+}
+var v:List[Int]=[]
+for k in 1..5{
+match f[k].parse_int(){
+some(x)=>v.push(x)
+none=>return err("atlas: line {i + 1} has a bad number")
+}
+}
+if v[0]<0 or v[1]<0 or v[2]<0 or v[3]<0 or v[0]+v[2]>w or v[1]+v[3]>h{
+return err("atlas: line {i + 1} lies outside the atlas")
+}
+if index.contains(f[0]){
+return err("atlas: the name `{f[0]}` is given twice")
+}
+index.insert(f[0],regions.len())
+regions.push(atlas.Region{name:f[0],x:v[0],y:v[1],w:v[2],h:v[3]})
+}
+ok(atlas.Atlas{w:w,h:h,regions:regions,index:index})
+}
+}
+/// An atlas and the plane its regions are in.
+pub struct Built[T]{
+pub atlas:atlas.Atlas
+pub plane:plane.Plane[T]
+}
+/// Packs planes of one channel count into a plane (zeros between them), each with its edge pixels extruded by `o.extrude`, and names
+/// the regions (names the same as planes, different from each other).
+pub fn build[T:PlaneSample](names:List[Str],items:List[plane.Plane[T]],o:atlas.Opts)->Res[atlas.Built[T],atlas.Err]{
+if names.len()!=items.len(){
+return err(atlas.Err.Bad("atlas: {names.len()} names for {items.len()} planes"))
+}
+var sizes:List[(Int,Int)]=[]
+var n=1
+for i in 0..items.len(){
+if i==0{
+n=items[0].n
+}else if items[i].n!=n{
+return err(atlas.Err.Bad("atlas: plane {i} has {items[i].n} channels, the first has {n}"))
+}
+sizes.push((items[i].w,items[i].h))
+}
+let layout=atlas.pack(sizes,o)?
+let at=atlas.Atlas.new(layout,names)?
+var out:plane.Plane[T]=plane.Plane.new(layout.w,layout.h,n)
+let e=if o.extrude<0{0}else{o.extrude}
+for i in 0..items.len(){
+let p=layout.placed[i]
+let src=items[i]
+out.blit(src,0,0,src.w,src.h,p.x,p.y)
+if e>0{
+for y in -e..src.h+e{
+for x in -e..src.w+e{
+if x<0 or y<0 or x>=src.w or y>=src.h{
+for c in 0..n{
+out.set(p.x+x,p.y+y,c,src.get_clamped(x,y,c))
+}
+}
+}
+}
+}
+}
+ok(atlas.Built{atlas:at,plane:out})
+}
