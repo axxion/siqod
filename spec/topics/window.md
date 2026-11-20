@@ -43,5 +43,6 @@ tests     window.capture() -> Buf[U32] reads the client area back; native_handle
 - Handlers are closures `|| ->() !ui` (no other effect in them: E0488); keep state in `Shared[T]` and let the frame closure act on it, as in a page. Handlers of an event run in the order registered, on the program's thread between frames.
 - The process is per-monitor DPI aware: the client area is `w * device_pixel_ratio()` device pixels; events and `put_pixels` use surface pixels, so nothing else changes on a dense display.
 - One window per program; a second `open` is `err`. A Windows session with no desktop (a service) answers `err`: handle it, do not unwrap in a test.
-- Not yet: sound (`std.audio` has no native output), touch and pen, the clipboard, IME composition, several windows, the other systems. `!ui` is the effect of the whole stack; widgets (`std.ui`) come later on this window.
+- Sound is `std.audio_win` (`siq topic audio`), game controllers `std.input` (`siq topic input`); a window's handlers may not play sounds (`!ui` only): play in the frame closure.
+- Not yet: touch and pen, the clipboard, IME composition, several windows, the other systems. `!ui` is the effect of the whole stack; widgets (`std.ui`) come later on this window.
 - Worked games on one source: `examples/snake` and `examples/breakout` (`game.sq`/`play.sq` shared, `main.sq` the page, `win_main.sq` the window).

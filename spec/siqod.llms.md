@@ -290,7 +290,7 @@ Use these, not loops: `xs.sum()`, `xs.prod()`, `xs.max_by(_.len())`, `xs.sort_by
 | `std.net` | `connect(host, port)`, `listen(host, port)`, `c.read_line()`, `write_line(s)`, `l.accept()`: `siq topic net` |
 | `std.http` | `get(url)`, `post(url, text)` -> `Res[http.Response, _]` (`status`, `text()`); `http.listen(host, port)?.serve(\|req\| http.reply(200, text))` |
 
-A window with a picture, keys and a mouse (`!ui`, Windows): `std.window`, `siq topic window`. Also `std.url`, `base64`, `hash`, `csv`, `regex`, `date`, `cli`, `log`, `compress`, `png`, `template`, `crypto`, `tls` (`siq topic text`); `siq api std.x` lists a module.
+A window with a picture, keys and a mouse (`!ui`, Windows): `std.window`, `siq topic window`. Sound (`!audio`: `siq topic audio`) and gamepads (`siq topic input`). Also `std.url`, `base64`, `hash`, `csv`, `regex`, `date`, `cli`, `log`, `compress`, `png`, `template`, `crypto`, `tls` (`siq topic text`); `siq api std.x` lists a module.
 
 ## Low level
 

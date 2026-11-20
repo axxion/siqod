@@ -1,48 +1,114 @@
 // Breakout in a window on Windows: `siq build src/win_main.sq -o breakout.exe` makes an executable that opens a window and plays the same
-// game as the page (`game.sq` and `play.sq`; `main.sq` is the page). The window is `std.window` over the system's own libraries: keys,
-// the mouse (the paddle follows it, a click launches), a frame loop paced by the display, the picture put on the window's surface.
-// Mouse or arrows / A and D move, Space, Enter or a click launch, P pauses, F is fullscreen, Escape pauses. No sound yet (the page has it).
+// game as the page (`game.sq`, `play.sq` and `sfx.sq`; `main.sq` is the page). The window is `std.window` over the system's own libraries: keys,
+// the mouse (the paddle follows it, a click launches), a frame loop paced by the display, the picture put on the window's surface; the sounds go
+// through WASAPI (`std.audio_win`, the same synthesized sounds as the page) and game controllers are read through XInput (`std.input_win`).
+// Mouse or arrows / A and D move, Space, Enter or a click launch, P pauses, F is fullscreen, M mutes, Escape pauses. On a pad: the d-pad or
+// the left stick moves, A launches, Start starts and pauses, and a pad rumbles when a life is lost.
 use std.window
+use std.audio_win
+use std.input
+use std.input_win
 use pkg.game
 use pkg.play
+use pkg.sfx
 
-// The window with the game in it, until it is closed. `visible` false keeps the window hidden (a test), and `hook` is called with the
-// number of every frame and the state of the game in words (`App.state_text`) before the frame runs (a test posts keys there and reads the state; the game passes a function that does nothing). The answer is
-// false when no window could be made.
-pub fn run[e](visible: Bool, hook: |Int, Str| -> () !ui !e) -> Bool !ui !e {
+// What the pads ask for in this frame, given to the game's input. The stick counts past 0.3.
+fn pad_input(pads: input.Pads, keys: Shared[play.Input], phase: game.Phase) {
+    var left = false
+    var right = false
+    var launch = false
+    var pause = false
+    for i in 0..input.MAX_PADS {
+        let p = pads.pad(i)
+        if not p.connected {
+            continue
+        }
+        let (sx, _sy) = p.left()
+        if p.down(input.LEFT) or sx < -0.3 {
+            left = true
+        }
+        if p.down(input.RIGHT) or sx > 0.3 {
+            right = true
+        }
+        if p.pressed(input.A) {
+            launch = true
+        }
+        if p.pressed(input.START) {
+            if phase == game.Phase.Play or phase == game.Phase.Paused {
+                pause = true
+            } else {
+                launch = true
+            }
+        }
+    }
+    play.on_pad(keys, left, right, launch, pause)
+}
+
+// The window with the game in it, until it is closed, with no sound and no pads. `visible` false keeps the window hidden (a test), and `hook`
+// is called with the number of every frame and the state of the game in words (`App.state_text`) before the frame runs (a test posts keys
+// there and reads the state; the game passes a function that does nothing). The answer is false when no window could be made.
+pub fn run[e](visible: Bool, hook: |Int, Str| -> () !ui !e) -> Bool !ui !audio !e {
+    run_with(visible, audio_win.silent("no sound"), false, hook)
+}
+
+// The same with the sound of `au` (`audio_win.start()`) and, with `pads_on`, the game controllers.
+pub fn run_with[e](visible: Bool, au: audio_win.Audio, pads_on: Bool, hook: |Int, Str| -> () !ui !e) -> Bool !ui !audio !e {
     let opened = window.open_with("Siqod Breakout", play.PX_W, play.PX_H, visible)
     match opened {
         err(_) => return false
         ok(_) => {}
     }
     window.set_cursor_visible(false)
-    let input = play.new_input()
+    let keys = play.new_input()
+    let muted: Shared[Bool] = Shared.new(false)
     window.on("keydown", || {
-        let act = play.on_key_down(input, window.event_key(), window.event_repeat())
+        let act = play.on_key_down(keys, window.event_key(), window.event_repeat())
         if act == play.KEY_FULLSCREEN {
             window.toggle_fullscreen()
+        } else if act == play.KEY_MUTE {
+            let now = muted.modify(|v| (not v, not v))
+            au.set_volume(if now { 0.0 } else { 1.0 })
         }
     })
-    window.on("keyup", || play.on_key_up(input, window.event_key()))
-    window.on("blur", || play.on_blur(input))
-    window.on("pointermove", || play.on_pointer_move(input, window.event_x()))
+    window.on("keyup", || play.on_key_up(keys, window.event_key()))
+    window.on("blur", || play.on_blur(keys))
+    window.on("pointermove", || play.on_pointer_move(keys, window.event_x()))
     window.on("pointerdown", || {
         if window.event_button() == 0 {
-            play.on_pointer_down(input, window.event_x())
+            play.on_pointer_down(keys, window.event_x())
         }
     })
+    let fx = sfx.make()
+    var pads = input.pads()
     let state: Shared[play.App] = Shared.new(play.App.new(0, 20241118 + window.now()))
     let frames: Shared[Int] = Shared.new(0)
+    let lost: Shared[Bool] = Shared.new(false)
     let _loop = window.frame_loop(|dt| {
         let n = frames.modify(|v| (v + 1, v + 1))
         hook(n, state.get().state_text())
-        let c = play.take(input)
+        if pads_on {
+            input_win.poll(mut pads)
+            pad_input(pads, keys, state.get().game.phase)
+        }
+        let c = play.take(keys)
         state.update(|v| {
             var a = v
-            let _ev = a.advance(c, min(dt, 0.05))
+            let ev = a.advance(c, min(dt, 0.05))
+            sfx.play_events(fx, ev.sfx, ev.rows, |s| { let _v = au.play(s) })
+            lost.set(ev.sfx.contains(game.SFX_LOSE))
             window.put_pixels(a.cv.pixels(), play.PX_W, play.PX_H, 0, 0)
             a
         })
+        // A life lost shakes the pads for a moment; the next frames let go.
+        if lost.get() {
+            for i in 0..input.MAX_PADS {
+                pads.rumble(i, 0.8, 0.4)
+            }
+        } else if frames.get() % 20 == 0 {
+            for i in 0..input.MAX_PADS {
+                pads.rumble(i, 0.0, 0.0)
+            }
+        }
     })
     true
 }

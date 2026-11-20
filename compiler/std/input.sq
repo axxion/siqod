@@ -1,0 +1,376 @@
+// Game controllers (5.9b): one model on every system, pure Siqod, the same on the interpreter and natively. A pad has the standard layout
+// (A B X Y, the shoulders, two triggers 0.0 to 1.0, two sticks -1.0 to 1.0, the d-pad, back and start, the stick clicks), a dead zone
+// (radial by default, axial on request) and hot-plug events (connected, disconnected); several pads are told apart by their number, 0 to 3.
+// Stick axes follow the browser's Gamepad API: x is positive to the right and y positive DOWN (screen coordinates).
+//
+// A backend reads the system's pads and hands each one's raw state to `Pads.feed`: `input_win.poll(mut pads)` (XInput) on Windows,
+// `fake.poll(mut pads)` for tests (`input.fake()`: a program scripts plugs, presses and axes, the same on the interpreter and natively).
+// A game calls the backend once a frame and then asks the `Pads`: `pads.pad(0).down(input.A)`, `pressed`, `left()`, the events of this
+// poll in `pads.events()`. Rumble is a request (`pads.rumble(i, low, high)`) that a backend with motors applies on its next poll.
+//
+//     var pads = input.pads()
+//     input_win.poll(mut pads)
+//     if pads.pad(0).pressed(input.START) { pause() }
+//     let (dx, _dy) = pads.pad(0).left()
+// The buttons, as bit numbers of `Pad.buttons`.
+pub const A:Int=0
+pub const B:Int=1
+pub const X:Int=2
+pub const Y:Int=3
+pub const LB:Int=4
+pub const RB:Int=5
+pub const BACK:Int=6
+pub const START:Int=7
+pub const GUIDE:Int=8
+pub const LS:Int=9
+pub const RS:Int=10
+pub const UP:Int=11
+pub const DOWN:Int=12
+pub const LEFT:Int=13
+pub const RIGHT:Int=14
+pub const BUTTONS:Int=15
+/// The pads a `Pads` holds.
+pub const MAX_PADS:Int=4
+// The kinds of events.
+pub const CONNECTED:Int=1
+pub const DISCONNECTED:Int=2
+pub const PRESSED:Int=3
+pub const RELEASED:Int=4
+// The axes, for `Fake.axis`.
+pub const LX:Int=0
+pub const LY:Int=1
+pub const RX:Int=2
+pub const RY:Int=3
+pub const LT:Int=4
+pub const RT:Int=5
+/// What a backend reads from one pad: `buttons` has bit `input.A` and so on, the sticks are -1.0 to 1.0 (y down), the triggers 0.0 to 1.0.
+pub struct Raw{
+connected:Bool
+buttons:Int
+lx:Float
+ly:Float
+rx:Float
+ry:Float
+lt:Float
+rt:Float
+}
+/// One pad after the dead zone.
+pub struct Pad{
+index:Int
+connected:Bool
+buttons:Int
+prev:Int
+lx:Float
+ly:Float
+rx:Float
+ry:Float
+lt:Float
+rt:Float
+}
+/// Something that happened in a poll: `kind` is `input.CONNECTED`, `DISCONNECTED`, `PRESSED` or `RELEASED`; `button` is the button (-1 for a plug).
+pub struct Event{
+pad:Int
+kind:Int
+button:Int
+}
+/// The pads of a program. A value: keep it in a `var` (or a `Shared`) and pass `mut pads` to a backend.
+pub struct Pads{
+pads:List[input.Pad]
+events:List[input.Event]
+zone:Float
+trigger_zone:Float
+radial:Bool
+asked:List[(Float,Float)]
+applied:List[(Float,Float)]
+polls:Int
+}
+/// A pad that is not there.
+pub fn gone()->input.Raw{
+input.Raw{connected:false,buttons:0,lx:0.0,ly:0.0,rx:0.0,ry:0.0,lt:0.0,rt:0.0}
+}
+/// The name of a button ("A", "LB", "Start", "Up", ...).
+pub fn button_name(b:Int)->Str{
+match b{
+0=>"A"
+1=>"B"
+2=>"X"
+3=>"Y"
+4=>"LB"
+5=>"RB"
+6=>"Back"
+7=>"Start"
+8=>"Guide"
+9=>"LS"
+10=>"RS"
+11=>"Up"
+12=>"Down"
+13=>"Left"
+14=>"Right"
+_=>"?"
+}
+}
+/// A stick through its dead zone: inside `zone` (0.0 to 1.0) it is (0.0, 0.0), outside the rest of the range is spread over 0.0 to 1.0, so there is no jump at the edge. `radial` judges the stick's distance from the middle (a round zone: a diagonal is as sensitive as a straight push), else each axis alone (a square zone).
+pub fn dead_zone(x:Float,y:Float,zone:Float,radial:Bool)->(Float,Float){
+if radial{
+let m=math.sqrt(x*x+y*y)
+if m<=zone{
+return (0.0,0.0)
+}
+let top=if m>1.0{1.0}else{m}
+let k=(top-zone)/(1.0-zone)/m
+return (x*k,y*k)
+}
+(input.axis_zone(x,zone),input.axis_zone(y,zone))
+}
+// One axis through its zone.
+fn axis_zone(v:Float,zone:Float)->Float{
+let a=if v<0.0{-v}else{v}
+if a<=zone{
+return 0.0
+}
+let top=if a>1.0{1.0}else{a}
+let r=(top-zone)/(1.0-zone)
+if v<0.0{-r}else{r}
+}
+/// The pads: four, none connected, a radial dead zone of 0.2 for the sticks and 0.05 for the triggers.
+pub fn pads()->input.Pads{
+var list:List[input.Pad]=[]
+var asked:List[(Float,Float)]=[]
+for i in 0..input.MAX_PADS{
+list.push(input.empty(i))
+asked.push((0.0,0.0))
+}
+input.Pads{pads:list,events:[],zone:0.2,trigger_zone:0.05,radial:true,asked:asked,applied:asked,polls:0}
+}
+fn empty(i:Int)->input.Pad{
+input.Pad{index:i,connected:false,buttons:0,prev:0,lx:0.0,ly:0.0,rx:0.0,ry:0.0,lt:0.0,rt:0.0}
+}
+fn bit(mask:Int,b:Int)->Bool{
+((mask>>b)&1)==1
+}
+impl input.Pad{
+/// Whether button `b` (`input.A`, ...) is held.
+pub fn down(self,b:Int)->Bool{
+input.bit(self.buttons,b)
+}
+/// Whether `b` went down in the last poll.
+pub fn pressed(self,b:Int)->Bool{
+input.bit(self.buttons,b)and not input.bit(self.prev,b)
+}
+/// Whether `b` was let go in the last poll.
+pub fn released(self,b:Int)->Bool{
+not input.bit(self.buttons,b)and input.bit(self.prev,b)
+}
+/// The left stick (x right, y down), each -1.0 to 1.0, past the dead zone.
+pub fn left(self)->(Float,Float){
+(self.lx,self.ly)
+}
+/// The right stick.
+pub fn right(self)->(Float,Float){
+(self.rx,self.ry)
+}
+/// The d-pad as -1, 0 or 1 across (right is 1).
+pub fn dpad_x(self)->Int{
+(if self.down(input.RIGHT){1}else{0})-(if self.down(input.LEFT){1}else{0})
+}
+/// The d-pad as -1, 0 or 1 down (down is 1).
+pub fn dpad_y(self)->Int{
+(if self.down(input.DOWN){1}else{0})-(if self.down(input.UP){1}else{0})
+}
+/// Whether any button is held.
+pub fn any_down(self)->Bool{
+self.buttons!=0
+}
+}
+impl input.Pads{
+/// Starts a poll: forgets the events of the one before. A backend calls it before `feed`.
+pub fn begin(mut self){
+self.events=[]
+self.polls+=1
+}
+/// The raw state of pad `i`, from a backend: runs the dead zones, notes the events (a plug, a button that changed) and keeps the buttons of the poll before for `pressed`.
+pub fn feed(mut self,i:Int,raw:input.Raw){
+if i<0 or i>=self.pads.len(){
+return
+}
+let old=self.pads[i]
+if not raw.connected{
+if old.connected{
+self.events.push(input.Event{pad:i,kind:input.DISCONNECTED,button:-1})
+self.pads[i]=input.empty(i)
+}
+return
+}
+var p=old
+if not old.connected{
+self.events.push(input.Event{pad:i,kind:input.CONNECTED,button:-1})
+p.prev=0
+}else{
+p.prev=old.buttons
+}
+p.connected=true
+p.buttons=raw.buttons
+for b in 0..input.BUTTONS{
+let was=input.bit(p.prev,b)
+let now=input.bit(p.buttons,b)
+if now and not was{
+self.events.push(input.Event{pad:i,kind:input.PRESSED,button:b})
+}else if was and not now{
+self.events.push(input.Event{pad:i,kind:input.RELEASED,button:b})
+}
+}
+let l=input.dead_zone(raw.lx,raw.ly,self.zone,self.radial)
+let r=input.dead_zone(raw.rx,raw.ry,self.zone,self.radial)
+p.lx=l.0
+p.ly=l.1
+p.rx=r.0
+p.ry=r.1
+p.lt=input.axis_zone(raw.lt,self.trigger_zone)
+p.rt=input.axis_zone(raw.rt,self.trigger_zone)
+self.pads[i]=p
+}
+/// Pad `i` (an empty, disconnected one for a number out of range).
+pub fn pad(self,i:Int)->input.Pad{
+if i<0 or i>=self.pads.len(){
+return input.empty(i)
+}
+self.pads[i]
+}
+/// The events of the last poll, in the order they were found.
+pub fn events(self)->List[input.Event]{
+self.events
+}
+/// How many pads are connected.
+pub fn connected(self)->Int{
+var n=0
+for p in self.pads{
+if p.connected{
+n+=1
+}
+}
+n
+}
+/// The number of the first connected pad, or -1.
+pub fn first(self)->Int{
+for p in self.pads{
+if p.connected{
+return p.index
+}
+}
+-1
+}
+/// Whether any connected pad holds `b`.
+pub fn any_down(self,b:Int)->Bool{
+self.pads.any(|p|p.connected and p.down(b))
+}
+/// Whether any pad pressed `b` in the last poll.
+pub fn any_pressed(self,b:Int)->Bool{
+self.pads.any(|p|p.connected and p.pressed(b))
+}
+/// The dead zone of the sticks (0.0 to 0.95), round (`radial`) or per axis.
+pub fn set_dead_zone(mut self,zone:Float,radial:Bool){
+self.zone=if zone<0.0{0.0}else if zone>0.95{0.95}else{zone}
+self.radial=radial
+}
+/// The dead zone of the triggers.
+pub fn set_trigger_zone(mut self,zone:Float){
+self.trigger_zone=if zone<0.0{0.0}else if zone>0.95{0.95}else{zone}
+}
+/// Asks pad `i` to rumble: `low` is the heavy motor, `high` the light one, each 0.0 to 1.0 (0.0, 0.0 stops it). A backend with motors applies it
+/// at its next poll; the others ignore it.
+pub fn rumble(mut self,i:Int,low:Float,high:Float){
+if i>=0 and i<self.asked.len(){
+let l=if low<0.0{0.0}else if low>1.0{1.0}else{low}
+let h=if high<0.0{0.0}else if high>1.0{1.0}else{high}
+self.asked[i]=(l,h)
+}
+}
+/// For a backend: the rumble of pad `i` if it changed since the last time it was taken (the motors are told only then).
+pub fn take_rumble(mut self,i:Int)->Opt[(Float,Float)]{
+if i<0 or i>=self.asked.len(){
+return none
+}
+let a=self.asked[i]
+let b=self.applied[i]
+if a.0==b.0 and a.1==b.1{
+return none
+}
+self.applied[i]=a
+some(a)
+}
+/// For a backend: whether a pad that is not connected should be looked for in this poll (once every 60 polls, pads staggered): asking the
+/// system for a pad that is not there can be slow.
+pub fn due(self,i:Int)->Bool{
+(self.polls+i*15)%60==0
+}
+}
+/// A test backend: a program scripts what the pads do and polls it as it would poll a system's.
+///
+///     var fake = input.fake()
+///     fake.plug(0)
+///     fake.press(0, input.A)
+///     fake.poll(mut pads)
+pub struct Fake{
+raws:List[input.Raw]
+rumbled:List[(Float,Float)]
+}
+/// A fake backend: four pads, none plugged in.
+pub fn fake()->input.Fake{
+var raws:List[input.Raw]=[]
+var rumbled:List[(Float,Float)]=[]
+for _i in 0..input.MAX_PADS{
+raws.push(input.gone())
+rumbled.push((0.0,0.0))
+}
+input.Fake{raws:raws,rumbled:rumbled}
+}
+impl input.Fake{
+/// Plugs pad `i` in, centered, nothing pressed.
+pub fn plug(mut self,i:Int){
+self.raws[i]=input.Raw{connected:true,buttons:0,lx:0.0,ly:0.0,rx:0.0,ry:0.0,lt:0.0,rt:0.0}
+}
+/// Unplugs pad `i`.
+pub fn unplug(mut self,i:Int){
+self.raws[i]=input.gone()
+}
+/// Presses button `b` of pad `i`.
+pub fn press(mut self,i:Int,b:Int){
+var r=self.raws[i]
+r.buttons=r.buttons|(1<<b)
+self.raws[i]=r
+}
+/// Lets go of button `b` of pad `i`.
+pub fn release(mut self,i:Int,b:Int){
+var r=self.raws[i]
+r.buttons=r.buttons&(0-1-(1<<b))
+self.raws[i]=r
+}
+/// Sets an axis (`input.LX`, `LY`, `RX`, `RY`, `LT`, `RT`) of pad `i`.
+pub fn axis(mut self,i:Int,which:Int,v:Float){
+var r=self.raws[i]
+match which{
+0=>r.lx=v
+1=>r.ly=v
+2=>r.rx=v
+3=>r.ry=v
+4=>r.lt=v
+_=>r.rt=v
+}
+self.raws[i]=r
+}
+/// What the program asked pads to do with their motors, as the fake saw it at the last poll (low, high).
+pub fn rumbled(self,i:Int)->(Float,Float){
+self.rumbled[i]
+}
+/// One poll, as a system's backend does it: `begin`, every pad's state, the rumble requests.
+pub fn poll(mut self,mut pads:input.Pads){
+pads.begin()
+for i in 0..input.MAX_PADS{
+pads.feed(i,self.raws[i])
+match pads.take_rumble(i){
+some(r)=>self.rumbled[i]=r
+none=>{}
+}
+}
+}
+}

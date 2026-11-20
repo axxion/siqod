@@ -192,7 +192,7 @@ fn the_examples_check_for_the_page_and_the_window() {
     for example in ["snake", "breakout"] {
         let dir = common::scratch(&format!("window-check-{example}"));
         copy(&common::root().join("examples").join(example), &dir);
-        for file in ["src/game.sq", "src/main.sq", "src/win_app.sq", "src/win_main.sq"] {
+        for file in ["src/game.sq", "src/sfx.sq", "src/main.sq", "src/win_app.sq", "src/win_main.sq"] {
             let o = common::siq_in(&dir, &["check", file]);
             assert_eq!(o.status, 0, "{example} {file}: {}{}", o.stdout, o.stderr);
         }
@@ -201,4 +201,19 @@ fn the_examples_check_for_the_page_and_the_window() {
         assert_eq!(o.status, 0, "{example}: {}", o.stderr);
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// `examples/audio_test` (sound and a pad, by ear and by hand) checks everywhere and builds natively on Windows.
+#[test]
+fn the_audio_test_example_checks_and_builds() {
+    let dir = common::scratch("window-audio-test");
+    copy(&common::root().join("examples/audio_test"), &dir);
+    let o = common::siq_in(&dir, &["check", "src/main.sq"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    if cfg!(windows) {
+        let exe = dir.join("audio_test.exe");
+        let o = common::siq_in(&dir, &["build", "src/main.sq", "-o", exe.to_str().unwrap()]);
+        assert_eq!(o.status, 0, "{}", o.stderr);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
