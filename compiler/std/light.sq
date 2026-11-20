@@ -1107,9 +1107,10 @@ out.push(k)
 out
 }
 // The planes a band reads, copied for its own use: the rows it lights and the row above and below (`skip` is how many rows of the strip come before the
-// band's first), and the whole depth plane (the shadows look anywhere). Nothing in them is shared with the other bands, so reading them, passing them to
-// a function and letting them go costs no atomic count: a task that touched the frame's own planes (shared with every other task) for every pixel got no faster
-// on 8 threads than on one.
+// band's first). Nothing in them is shared with the other bands, so reading them, passing them to a function and letting them go costs no atomic count: a
+// task that touched the frame's own planes (shared with every other task) for every pixel got no faster on 8 threads than on one. The depth plane, which the
+// shadows read anywhere in the frame, is the exception: nobody writes it and a band hands it on as one `Buf`, not a struct of them, which is measured as no
+// slower on 8 threads than a copy (and the copies were 460 KB for each of the 45 bands of a frame of 640 by 360).
 struct Strip{
 alb:Buf[U8]
 nrm:Buf[U8]
@@ -1131,14 +1132,20 @@ var ao:Buf[U8]=Buf.new(n)
 var sky:Buf[U8]=Buf.new(n)
 var em:Buf[U8]=Buf.new(n)
 var id:Buf[U8]=Buf.new(n)
-var dep:Buf[U16]=Buf.new(fr.w*fr.h)
 alb.copy_from(0,fr.albedo.px,fr.albedo.off+ya*fr.albedo.stride,fr.albedo.off+ya*fr.albedo.stride+n*4)
 nrm.copy_from(0,fr.normal.px,fr.normal.off+ya*fr.normal.stride,fr.normal.off+ya*fr.normal.stride+n*2)
 ao.copy_from(0,fr.ao.px,fr.ao.off+ya*fr.ao.stride,fr.ao.off+ya*fr.ao.stride+n)
 sky.copy_from(0,fr.sky.px,fr.sky.off+ya*fr.sky.stride,fr.sky.off+ya*fr.sky.stride+n)
 em.copy_from(0,fr.emissive.px,fr.emissive.off+ya*fr.emissive.stride,fr.emissive.off+ya*fr.emissive.stride+n)
 id.copy_from(0,fr.id.px,fr.id.off+ya*fr.id.stride,fr.id.off+ya*fr.id.stride+n)
-dep.copy_from(0,fr.depth.px,fr.depth.off,fr.depth.off+fr.w*fr.h)
+// the depth plane is read by every band and written by none, so a band reads the frame's own (a copy of it for each band was 460 KB of memory to
+// get and fill 45 times a frame at 640 by 360); only a view that does not start at the plane's first sample is copied
+var dep=fr.depth.px
+if fr.depth.off!=0{
+var mine:Buf[U16]=Buf.new(fr.w*fr.h)
+mine.copy_from(0,fr.depth.px,fr.depth.off,fr.depth.off+fr.w*fr.h)
+dep=mine
+}
 light.Strip{alb:alb,nrm:nrm,ao:ao,sky:sky,em:em,id:id,dep:dep,skip:y0-ya}
 }
 fn copyf(b:Buf[F64])->Buf[F64]{
@@ -1182,16 +1189,13 @@ q.fsi=light.copyi(p.fsi)
 q.fpi=light.copyi(p.fpi)
 q
 }
-// One band: the rows of art pixels `b * BAND` on, lit, given the look and upscaled by the zoom, as pixels.
+// One band: the rows of art pixels `b * BAND` on, lit and given the look, as pixels (the join upscales them by the zoom).
 fn band(p0:light.Prep,fr:sprite.Frame,b:Int)->Buf[U32]{
 let p=light.solo(p0)
 let w=p.w
-let z=p.zoom
 let y0=b*light.BAND
 let rows=if y0+light.BAND<p.h{light.BAND}else{p.h-y0}
-let zw=w*z
-var out:Buf[U32]=Buf.new(rows*z*zw)
-var line:Buf[U32]=Buf.new(zw)
+var out:Buf[U32]=Buf.new(rows*w)
 var cache:Buf[Int]=Buf.new(2048)
 let bd=light.strip(fr,y0,rows)
 let near=light.lamps_of_band(p,y0,y0+rows)
@@ -1205,14 +1209,9 @@ if dy*dy<l.rad*l.rad{
 act.push(k)
 }
 }
+let row=ry*w
 for x in 0..w{
-let c=light.pixel(p,bd,x,y,ry+bd.skip,act,mut cache).to[U32]()
-for dx in 0..z{
-line[x*z+dx]=c
-}
-}
-for dy in 0..z{
-out.copy_from((ry*z+dy)*zw,line,0,zw)
+out[row+x]=light.pixel(p,bd,x,y,ry+bd.skip,act,mut cache).to[U32]()
 }
 }
 out
@@ -1247,22 +1246,35 @@ b+=s
 }
 out
 }
-// The pixels of the bands `order` (the bands as `band` made them, in that order) put together by band.
+// The pixels of the bands `order` (the bands as `band` made them, at the art's size and in that order) put together by band and upscaled by the zoom: the
+// tasks do not upscale their bands (a band of 8 rows at zoom 3 is 92 KB to allocate and to hand over), the whole output is written once here.
 fn join_spread(p:light.Prep,order:List[Int],parts:List[Buf[U32]])->Buf[U32]{
-let zw=p.w*p.zoom
-var out:Buf[U32]=Buf.new(zw*p.h*p.zoom)
+let w=p.w
+let z=p.zoom
+let zw=w*z
+var out:Buf[U32]=Buf.new(zw*p.h*z)
+if z==1{
 for k in 0..order.len(){
-out.copy_from(order[k]*light.BAND*p.zoom*zw,parts[k],0,parts[k].len())
+out.copy_from(order[k]*light.BAND*w,parts[k],0,parts[k].len())
 }
-out
+return out
 }
-fn join(p:light.Prep,parts:List[Buf[U32]])->Buf[U32]{
-let zw=p.w*p.zoom
-var out:Buf[U32]=Buf.new(zw*p.h*p.zoom)
-var at=0
-for part in parts{
-out.copy_from(at,part,0,part.len())
-at+=part.len()
+var line:Buf[U32]=Buf.new(zw)
+for k in 0..order.len(){
+let part=parts[k]
+let y0=order[k]*light.BAND
+for ry in 0..part.len()/w{
+let row=ry*w
+for x in 0..w{
+let c=part[row+x]
+for dx in 0..z{
+line[x*z+dx]=c
+}
+}
+for dy in 0..z{
+out.copy_from(((y0+ry)*z+dy)*zw,line,0,zw)
+}
+}
 }
 out
 }
@@ -1281,7 +1293,8 @@ pub fn render_serial(fr0:sprite.Frame,cam:art.Camera,sc:light.Scene)->Buf[U32]{
 let fr=light.compact(fr0)
 let p=light.prepare(fr,cam,sc)
 let nb=(fr.h+light.BAND-1)/light.BAND
-light.join(p,light.indices(nb).map(|b|light.band(p,fr,b)))
+let order=light.indices(nb)
+light.join_spread(p,order,order.map(|b|light.band(p,fr,b)))
 }
 /// The index in the look's palette of the colour `art.pick` would choose for a lit colour `target` of a surface of colour `base` (0 to 1 each) and
 /// a lamp's `pull`, from the scene's tables (the cube roots come from a table, so a near tie can go the other way; for the rest the same vote).
