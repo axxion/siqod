@@ -569,3 +569,135 @@ fn the_container_of_the_sheets_is_golden_and_reads_back_as_the_golden_pngs() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---- `std.sprite` (5.11g): the runtime compositor. `src/sprite_main.sq` prints the lines of `src/sprite_lines.sq`: frames composed from hand-made
+// cels through every way of drawing (`expected_sprite.txt`), the coarse village (`tiny`: `expected_sprite_tiny.txt`) and with `full` the village at
+// 320 by 180 (`expected_sprite_full.txt`); recorded from the native run and held equal on the interpreter (the hand-made cels and the coarse village),
+// on `wasm` and for every number of threads. The compositor is checked against a per-pixel reference in `src/sprite_props.sq`.
+
+fn assert_sprite(out: &str, level: u8, what: &str) {
+    let mut want = lines_of("expected_sprite.txt");
+    if level >= 1 {
+        want.extend(lines_of("expected_sprite_tiny.txt"));
+    }
+    if level >= 2 {
+        want.extend(lines_of("expected_sprite_full.txt"));
+    }
+    assert_eq!(out.lines().collect::<Vec<_>>(), want.iter().map(String::as_str).collect::<Vec<_>>(), "{what}: the frames differ from the reference");
+}
+
+#[test]
+fn the_sprite_properties_hold() {
+    let dir = package("art-sprite-props");
+    let o = common::siq_in(&dir, &["test", "src/sprite_props.sq"]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
+    assert!(o.stdout.contains(" passed, 0 failed"), "{}", o.stdout);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_sprite_frames_are_the_same_on_the_interpreter() {
+    let dir = package("art-sprite-interp");
+    let o = common::siq_in(&dir, &["run", "src/sprite_main.sq", "--", "tiny"]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""));
+    assert_sprite(&o.stdout, 1, "interpreter");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn the_sprite_frames_are_the_same_natively_for_every_number_of_threads() {
+    let dir = package("art-sprite-native");
+    let exe = dir.join(if cfg!(windows) { "sprm.exe" } else { "sprm" });
+    let o = common::siq_in(&dir, &["build", "src/sprite_main.sq", "-o", &exe.to_string_lossy(), "--check-leaks"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    for threads in ["1", "2", "8"] {
+        let ran = common::output_within(Command::new(&exe).arg("full").env("SIQ_THREADS", threads)).unwrap();
+        assert_eq!((ran.status.code(), String::from_utf8_lossy(&ran.stderr).into_owned()), (Some(0), String::new()), "{threads} threads");
+        assert_sprite(&common::text(&ran.stdout), 2, &format!("native, {threads} threads"));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_sprite_frames_are_the_same_on_wasm() {
+    let dir = package("art-sprite-wasm");
+    let module = dir.join("sprm.wasm");
+    let o = common::siq_in(&dir, &["build", "src/sprite_main.sq", "--target", "wasm", "-o", &module.to_string_lossy(), "--check-leaks"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    match runtime() {
+        None => eprintln!("skipped: no WASI runtime (wasmtime or node)"),
+        Some(cmd) => {
+            let ran = Command::new(&cmd[0]).args(&cmd[1..]).arg(&module).arg("tiny").output().unwrap();
+            assert_eq!((ran.status.code(), common::text(&ran.stderr)), (Some(0), String::new()));
+            assert_sprite(&common::text(&ran.stdout), 1, "wasm");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The scenes of the demos `examples/art/village_frame` and `examples/art/village_win` are the ones of the tests, file for file.
+#[test]
+fn the_village_demos_have_the_scenes_of_the_tests() {
+    let root = common::root();
+    for demo in ["village_frame", "village_win"] {
+        for f in ["village.sq", "walker.sq"] {
+            let a = std::fs::read(root.join("compiler/tests/art/src").join(f)).unwrap();
+            let b = std::fs::read(root.join("examples/art").join(demo).join("src").join(f)).unwrap();
+            assert!(a == b, "examples/art/{demo}/src/{f} is not compiler/tests/art/src/{f}: copy it");
+        }
+    }
+}
+
+/// The demo `examples/art/village_frame` composes the village (baked yurt, anvil and hearth, a walker of two layers behind and in front of them) and
+/// writes its frames as contact sheets: the pixel look at 320 by 180 and the gouache look at 640 by 360 are the golden PNGs
+/// `tests/art/golden/village_*.png`, byte for byte, whatever the number of threads. `siq run src/village_frame.sq DIR` in the demo's directory
+/// writes `village_pixel.png` and `village_gouache.png`; an update is a decision, reviewed as an image. The `asset FILE` command bakes the walker,
+/// writes it to a container, reads the sets back lazily and composes the same frame from them: it must say so.
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn the_village_frames_are_the_golden_pngs() {
+    let dir = common::scratch("art-village");
+    copy(&common::root().join("examples/art/village_frame"), &dir);
+    let exe = dir.join(if cfg!(windows) { "village.exe" } else { "village" });
+    let o = common::siq_in(&dir, &["build", "src/village_frame.sq", "-o", &exe.to_string_lossy(), "--check-leaks"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    for threads in ["1", "8"] {
+        let out = dir.join(format!("out-{threads}"));
+        std::fs::create_dir_all(&out).unwrap();
+        let ran = common::output_within(Command::new(&exe).arg(format!("{}/", out.to_string_lossy())).env("SIQ_THREADS", threads)).unwrap();
+        assert_eq!((ran.status.code(), String::from_utf8_lossy(&ran.stderr).into_owned()), (Some(0), String::new()), "{threads} threads");
+        for name in ["pixel", "gouache"] {
+            let want = std::fs::read(common::root().join(format!("compiler/tests/art/golden/village_{name}.png"))).unwrap();
+            assert!(std::fs::read(out.join(format!("village_{name}.png"))).unwrap() == want, "village_{name}.png of {threads} threads is not the golden PNG");
+        }
+    }
+    let file = dir.join("village.sqa");
+    let ran = common::output_within(Command::new(&exe).args(["asset", &file.to_string_lossy()]).env("SIQ_THREADS", "8")).unwrap();
+    assert_eq!((ran.status.code(), String::from_utf8_lossy(&ran.stderr).into_owned()), (Some(0), String::new()));
+    let text = common::text(&ran.stdout);
+    assert!(text.contains("the frame from the container is the same as the frame from the bake"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The window demo `examples/art/village_win` checks everywhere and, on Windows, builds and runs in a hidden window for 40 frames on a scripted walk:
+/// it prints the frame times, or says that no desktop is there.
+#[test]
+fn the_village_window_demo_checks_and_runs_hidden() {
+    let dir = common::scratch("art-village-win");
+    copy(&common::root().join("examples/art/village_win"), &dir);
+    for file in ["src/village.sq", "src/win_app.sq", "src/win_main.sq"] {
+        let o = common::siq_in(&dir, &["check", file]);
+        assert_eq!(o.status, 0, "{file}: {}{}", o.stdout, o.stderr);
+    }
+    if cfg!(windows) {
+        let exe = dir.join("village.exe");
+        let o = common::siq_in(&dir, &["build", "src/win_main.sq", "-o", &exe.to_string_lossy()]);
+        assert_eq!(o.status, 0, "{}", o.stderr);
+        let ran = common::output_within(Command::new(&exe).args(["--hidden", "--auto", "--frames", "40"])).unwrap();
+        let text = common::text(&ran.stdout);
+        assert_eq!(ran.status.code(), Some(0), "{text}{}", String::from_utf8_lossy(&ran.stderr));
+        assert!(text.starts_with("40 frames, ") || text.starts_with("no window"), "{text}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1,0 +1,451 @@
+// Properties of `std.sprite` (5.11g): the compositor against a plain per-pixel reference (clipping, the depth test, ties, the colour lookup),
+// the behind and in front cut with real baked sprites, order independence for depths that do not overlap, flipping, batches, clips, sets,
+// characters and the sprite container. `siq test src/sprite_props.sq` in this directory.
+use std.math
+use std.vec
+use std.sdf
+use std.surf
+use std.art
+use std.plane
+use std.asset
+use std.sprite
+use pkg.gen
+use pkg.sprite_gen as sg
+
+fn rnd(mut r: gen.Split, n: Int) -> Int {
+    (r.next() >> 11).to[Int]() % n
+}
+
+fn clamp(v: Int, lo: Int, hi: Int) -> Int {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// What `sprite.draw_lut` must do, written pixel by pixel with the checked accessors: the pixel is written where the cel's depth is not 0
+/// and its depth in the frame (`sd - dbase + dz`, 1 to 65535) is at least the frame's.
+fn reference(mut f: sprite.Frame, c: sprite.Cel, x: Int, y: Int, dz: Int, lut: sprite.Lut) -> Int {
+    var n = 0
+    for j in 0..c.h {
+        for i in 0..c.w {
+            let fx = x - c.px + i
+            let fy = y - c.py + j
+            let sd = c.depth.at(i, j, 0)
+            if sd == 0 or fx < 0 or fy < 0 or fx >= f.w or fy >= f.h or c.albedo.at(i, j, 3) == 0 {
+                continue
+            }
+            let nd = clamp(sd - c.dbase + dz, 1, 65535)
+            if nd >= f.depth.at(fx, fy, 0) {
+                f.depth.seti(fx, fy, 0, nd)
+                let m = lut.get(c.id.at(i, j, 0))
+                f.albedo.seti(fx, fy, 0, if lut.active { clamp((c.albedo.at(i, j, 0) * m.0 + 32) / 64, 0, 255) } else { c.albedo.at(i, j, 0) })
+                f.albedo.seti(fx, fy, 1, if lut.active { clamp((c.albedo.at(i, j, 1) * m.1 + 32) / 64, 0, 255) } else { c.albedo.at(i, j, 1) })
+                f.albedo.seti(fx, fy, 2, if lut.active { clamp((c.albedo.at(i, j, 2) * m.2 + 32) / 64, 0, 255) } else { c.albedo.at(i, j, 2) })
+                f.albedo.seti(fx, fy, 3, c.albedo.at(i, j, 3))
+                f.normal.seti(fx, fy, 0, c.normal.at(i, j, 0))
+                f.normal.seti(fx, fy, 1, c.normal.at(i, j, 1))
+                f.ao.seti(fx, fy, 0, c.ao.at(i, j, 0))
+                f.sky.seti(fx, fy, 0, c.sky.at(i, j, 0))
+                f.emissive.seti(fx, fy, 0, c.emissive.at(i, j, 0))
+                f.id.seti(fx, fy, 0, c.id.at(i, j, 0))
+                f.coverage.seti(fx, fy, 0, c.coverage.at(i, j, 0))
+                n += 1
+            }
+        }
+    }
+    n
+}
+
+fn lut_of(seed: Int) -> sprite.Lut {
+    var r = gen.Split.new(seed)
+    var l = sprite.Lut.identity()
+    for id in 0..6 {
+        l.set(id, rnd(mut r, 200), rnd(mut r, 200), 20 + rnd(mut r, 235))
+    }
+    l
+}
+
+test "the compositor is the per-pixel reference: clipping on every side, the depth test, ties, the offset, the lookup" {
+    var r = gen.Split.new(5)
+    for k in 0..24 {
+        let c = sg_cel(k)
+        var fast = sg.busy(40, 34, 18000 + rnd(mut r, 8000), 7 + k)
+        var slow = fast.copy()
+        let lut = if k % 3 == 0 { sprite.Lut.identity() } else { lut_of(k) }
+        for _t in 0..3 {
+            let x = rnd(mut r, 70) - 15
+            let y = rnd(mut r, 64) - 15
+            let dz = (rnd(mut r, 12000) - 6000)
+            let a = sprite.draw_lut(mut fast, c, x, y, dz.to[Float]() / 2048.0, lut)
+            let b = reference(mut slow, c, x, y, dz, lut)
+            assert a == b
+            assert fast.same(slow)
+        }
+    }
+}
+
+fn sg_cel(k: Int) -> sprite.Cel {
+    sg.cel(8 + k % 11, 6 + (k * 5) % 13, 15000 + (k * 997) % 9000, 21000 + (k * 1313) % 12000, 6, (k * 311) % 3000 - 1000, k % 8, 100 + k)
+}
+
+test "a pixel is written where the cel is nearer or as near, never blended, and a later draw wins a tie" {
+    let a = sg.cel(12, 12, 30000, 30000, 6, 0, 0, 1)
+    let b = sg.cel(12, 12, 30000, 30000, 6, 0, 0, 2)
+    var f = sprite.Frame.new(20, 20)
+    let n1 = sprite.draw(mut f, a, 10, 15, 0.0)
+    assert n1 == a.solid_count()
+    let n2 = sprite.draw(mut f, b, 10, 15, 0.0)
+    assert n2 == b.solid_count()
+    var g = sprite.Frame.new(20, 20)
+    sprite.draw(mut g, b, 10, 15, 0.0)
+    assert f.same(g)
+    // behind: nothing is written
+    let n3 = sprite.draw(mut f, a, 10, 15, -0.5)
+    assert n3 == 0 and f.same(g)
+    // in front: the cel everywhere it is solid
+    sprite.draw(mut f, a, 10, 15, 0.5)
+    for j in 0..12 {
+        for i in 0..12 {
+            if a.depth.at(i, j, 0) != 0 {
+                let q = (j + 15 - a.py) * 20 + i + 10 - a.px
+                assert f.albedo.px[q * 4] == a.albedo.px[(j * 12 + i) * 4] and f.depth.px[q] == (30000 + 1024).to[U16]()
+            }
+        }
+    }
+}
+
+test "order does not matter where the depths do not overlap, and a character is cut where the hut is nearer" {
+    let a = sg.cel(18, 14, 20000, 22000, 6, 0, 0, 1)
+    let b = sg.cel(16, 16, 30000, 31000, 6, 3, 3, 2)
+    var f1 = sprite.Frame.new(48, 40)
+    sprite.draw(mut f1, a, 20, 30, 0.0)
+    sprite.draw(mut f1, b, 24, 32, 0.0)
+    var f2 = sprite.Frame.new(48, 40)
+    sprite.draw(mut f2, b, 24, 32, 0.0)
+    sprite.draw(mut f2, a, 20, 30, 0.0)
+    assert f1.same(f2)
+    // the hut is a wall at one depth, the character's depth slants across it: the character shows exactly where it is nearer
+    let wall = sg.cel(30, 30, 33000, 33000, 6, 0, 0, 3)
+    let walker = sg.cel(20, 24, 31000, 35000, 6, 0, 0, 4)
+    var f = sprite.Frame.new(60, 40)
+    sprite.draw(mut f, wall, 30, 38, 0.0)
+    sprite.draw(mut f, walker, 30, 38, 0.0)
+    var shown = 0
+    var cut = 0
+    for j in 0..24 {
+        for i in 0..20 {
+            if walker.depth.at(i, j, 0) == 0 {
+                continue
+            }
+            let fx = 30 - walker.px + i
+            let fy = 38 - walker.py + j
+            let wi = fx - (30 - wall.px)
+            let wj = fy - (38 - wall.py)
+            let wall_here = wi >= 0 and wj >= 0 and wi < 30 and wj < 30 and wall.depth.at(wi, wj, 0) != 0
+            let nearer = walker.depth.at(i, j, 0) >= 33000
+            let ours = f.albedo.px[(fy * 60 + fx) * 4] == walker.albedo.px[(j * 20 + i) * 4] and f.albedo.px[(fy * 60 + fx) * 4 + 1] == walker.albedo.px[(j * 20 + i) * 4 + 1]
+            if wall_here {
+                assert ours == nearer
+                if nearer { shown += 1 } else { cut += 1 }
+            } else {
+                assert ours
+            }
+        }
+    }
+    assert shown > 10 and cut > 10
+}
+
+/// An object baked from camera direction 0 at 8 pixels a metre: a sphere sitting on the ground.
+fn ball_cel(seed: Int) -> sprite.Cel {
+    let ball = sdf.sphere(1.0).at(0.0, 1.0, 0.0).material(1)
+    let sc = surf.Scene.new().add(ball)
+    let s = sc.surfels_serial(0.12, seed).bake_serial(sc)
+    let cam = art.fit(art.camera(50.0, 0, 8, 8.0), ball.bounds(), 2)
+    sprite.Cel.from_art(art.bake_serial(cam, s, art.Materials.new().set(1, 0.8, 0.3, 0.2), art.pixel(art.palette_default())))
+}
+
+fn wall_cel() -> sprite.Cel {
+    let w = sdf.cube(1.5, 1.0, 0.15).at(0.0, 1.0, 0.0).material(2)
+    let sc = surf.Scene.new().add(w)
+    let s = sc.surfels_serial(0.12, 2).bake_serial(sc)
+    let cam = art.fit(art.camera(50.0, 0, 8, 8.0), w.bounds(), 2)
+    sprite.Cel.from_art(art.bake_serial(cam, s, art.Materials.new().set(2, 0.4, 0.5, 0.7), art.pixel(art.palette_default())))
+}
+
+test "a baked ball in front of a baked wall hides it, behind it is cut by it, wherever the sprites' own cameras aim" {
+    let ball = ball_cel(1)
+    let wall = wall_cel()
+    let cam = art.camera(50.0, 0, 8, 8.0).size(96, 72).look_at(0.0, 1.0, 0.0)
+    // the same pixel on the screen, the ball three metres nearer or farther along the line of sight
+    let pitch = math.radians(50.0)
+    let tz = math.cos(pitch)
+    let ty = math.sin(pitch)
+    for side in 0..2 {
+        let s = if side == 0 { 3.0 } else { -3.0 }
+        var f = sprite.Frame.new(96, 72)
+        let wp = sprite.place(cam, 0.0, 0.0, 0.0)
+        let bp = sprite.place(cam, 0.0, s * ty, s * tz)
+        assert bp.0 == wp.0 and bp.1 == wp.1
+        sprite.draw(mut f, wall, wp.0, wp.1, wp.2)
+        sprite.draw(mut f, ball, bp.0, bp.1, bp.2)
+        // the pixel where the ball's centre is: the ball's albedo if it is in front, the wall's if it is behind
+        let cx = bp.0
+        let cy = bp.1 - (8.0 * math.cos(pitch)).to[Int]()
+        let q = (cy * 96 + cx) * 4
+        let bi = cx - bp.0 + ball.px
+        let bj = cy - bp.1 + ball.py
+        let wi = cx - wp.0 + wall.px
+        let wj = cy - wp.1 + wall.py
+        assert ball.depth.at(bi, bj, 0) != 0 and wall.depth.at(wi, wj, 0) != 0
+        let ball_px = ball.albedo.at(bi, bj, 0) * 65536 + ball.albedo.at(bi, bj, 1) * 256 + ball.albedo.at(bi, bj, 2)
+        let wall_px = wall.albedo.at(wi, wj, 0) * 65536 + wall.albedo.at(wi, wj, 1) * 256 + wall.albedo.at(wi, wj, 2)
+        let got = f.albedo.px[q].to[Int]() * 65536 + f.albedo.px[q + 1].to[Int]() * 256 + f.albedo.px[q + 2].to[Int]()
+        assert ball_px != wall_px
+        assert got == (if side == 0 { ball_px } else { wall_px })
+    }
+}
+
+test "flipping mirrors every plane about the pivot, twice is the cel again, and a flipped draw is the mirror of the draw" {
+    for k in 0..6 {
+        let c = sg_cel(k)
+        let f = c.flip()
+        assert f.px == c.w - c.px and f.w == c.w and f.dbase == c.dbase
+        let ff = f.flip()
+        assert ff.albedo.same(c.albedo) and ff.depth.same(c.depth) and ff.ao.same(c.ao) and ff.id.same(c.id) and ff.coverage.same(c.coverage) and ff.px == c.px
+        // normals are reflected: twice returns the same direction within the error of the octahedral code (a degree)
+        for q in 0..c.w * c.h {
+            if c.depth.px[q] != 0.to[U16]() {
+                let n0 = art.oct_decode(c.normal.at(q % c.w, q / c.w, 0), c.normal.at(q % c.w, q / c.w, 1))
+                let n2 = art.oct_decode(ff.normal.at(q % c.w, q / c.w, 0), ff.normal.at(q % c.w, q / c.w, 1))
+                assert (n0.x - n2.x).abs() < 0.03 and (n0.y - n2.y).abs() < 0.03 and (n0.z - n2.z).abs() < 0.03
+            }
+        }
+        // the drawn mirror: a frame 40 wide, the cel at x = 20 and the flipped cel at x = 20, the second is the first turned about the line x = 20
+        var a = sprite.Frame.new(40, 30)
+        var b = sprite.Frame.new(40, 30)
+        sprite.draw(mut a, c, 20, 25, 0.0)
+        sprite.draw(mut b, f, 20, 25, 0.0)
+        assert a.albedo.flip_x().same(b.albedo) and a.depth.flip_x().same(b.depth) and a.ao.flip_x().same(b.ao) and a.id.flip_x().same(b.id)
+    }
+}
+
+test "the normals of a flipped cel are the reflection across the camera's right axis, exactly for the direction that faces the camera" {
+    var nrm: plane.Plane[U8] = plane.Plane.new(2, 1, 2)
+    var alb: plane.Plane[U8] = plane.Plane.new(2, 1, 4)
+    var dep: plane.Plane[U16] = plane.Plane.new(2, 1, 1)
+    let n0 = art.oct_encode(vec.Vec3.new(0.6, 0.64, 0.48))
+    nrm.px[0] = n0.0.to[U8]()
+    nrm.px[1] = n0.1.to[U8]()
+    alb.px[3] = 255.to[U8]()
+    dep.px[0] = 100.to[U16]()
+    let one: plane.Plane[U8] = plane.Plane.new(2, 1, 1)
+    let c = sprite.Cel.make(alb, nrm, dep, one, one, one, one, one, 1.0, 1.0, 0, 0, 8, [])
+    let f = c.flip()
+    let n1 = art.oct_decode(f.normal.at(1, 0, 0), f.normal.at(1, 0, 1))
+    assert (n1.x + 0.6).abs() < 0.02 and (n1.y - 0.64).abs() < 0.02 and (n1.z - 0.48).abs() < 0.02
+}
+
+test "the colour lookup changes the albedo of the ids it names and nothing else" {
+    let c = sg.cel(20, 20, 30000, 31000, 6, 0, 0, 9)
+    var plain = sprite.Frame.new(30, 30)
+    sprite.draw(mut plain, c, 15, 25, 0.0)
+    var ident = sprite.Frame.new(30, 30)
+    sprite.draw_lut(mut ident, c, 15, 25, 0.0, sprite.Lut.identity())
+    assert ident.same(plain)
+    var l = sprite.Lut.identity()
+    l.tint(3, 0.5, 2.0, 1.0)
+    var tinted = sprite.Frame.new(30, 30)
+    sprite.draw_lut(mut tinted, c, 15, 25, 0.0, l)
+    assert tinted.normal.same(plain.normal) and tinted.depth.same(plain.depth) and tinted.id.same(plain.id) and tinted.ao.same(plain.ao) and tinted.coverage.same(plain.coverage)
+    var changed = 0
+    for q in 0..30 * 30 {
+        let id = plain.id.px[q].to[Int]()
+        if plain.albedo.px[q * 4 + 3] == 0.to[U8]() {
+            continue
+        }
+        if id == 3 {
+            let r = plain.albedo.px[q * 4].to[Int]()
+            let g = plain.albedo.px[q * 4 + 1].to[Int]()
+            assert tinted.albedo.px[q * 4].to[Int]() == (r * 32 + 32) / 64 and tinted.albedo.px[q * 4 + 1].to[Int]() == clamp((g * 128 + 32) / 64, 0, 255)
+            assert tinted.albedo.px[q * 4 + 3] == 255.to[U8]()
+            changed += 1
+        } else {
+            assert tinted.albedo.px[q * 4] == plain.albedo.px[q * 4] and tinted.albedo.px[q * 4 + 1] == plain.albedo.px[q * 4 + 1] and tinted.albedo.px[q * 4 + 2] == plain.albedo.px[q * 4 + 2]
+        }
+    }
+    assert changed > 20
+    // recolour: from a colour to another through the ratios
+    var m = sprite.Lut.identity()
+    m.recolour(2, vec.Vec3.new(0.5, 0.25, 0.5), vec.Vec3.new(0.25, 0.5, 0.5))
+    assert m.get(2) == (32, 128, 64) and m.get(1) == (64, 64, 64) and m.active
+}
+
+test "a batch is the sorted draws: nearest first, equal depths in order, what is outside the frame is culled" {
+    var r = gen.Split.new(77)
+    var items: List[sprite.Item] = []
+    for k in 0..14 {
+        let c = sg_cel(k)
+        items.push(sprite.Item.new(c, rnd(mut r, 90) - 25, rnd(mut r, 80) - 25, (rnd(mut r, 5) - 2).to[Float]() * 0.5))
+    }
+    var a = sprite.Frame.new(48, 36)
+    let got = sprite.draw_many(mut a, items)
+    var inside: List[sprite.Item] = []
+    for it in items {
+        if it.cel.visible(it.x, it.y, 48, 36) {
+            inside.push(it)
+        }
+    }
+    assert got.0 == inside.len() and inside.len() < items.len() and inside.len() > 3
+    // the same frame by hand: depths from near to far, ties in the order given
+    var b = sprite.Frame.new(48, 36)
+    var n = 0
+    var order: List[Int] = []
+    for d in 0..5 {
+        for i in 0..inside.len() {
+            if inside[i].depth == 1.0 - d.to[Float]() * 0.5 {
+                order.push(i)
+            }
+        }
+    }
+    assert order.len() == inside.len()
+    for i in order {
+        n += reference(mut b, inside[i].cel, inside[i].x, inside[i].y, (inside[i].depth * 2048.0).to[Int](), sprite.Lut.identity())
+    }
+    assert a.same(b) and got.1 == n
+    // nothing visible, nothing drawn
+    var e = sprite.Frame.new(48, 36)
+    let nothing = sprite.draw_many(mut e, [sprite.Item.new(sg_cel(2), -200, 5, 0.0), sprite.Item.new(sg_cel(3), 5, 400, 0.0)])
+    assert nothing == (0, 0) and e.same(sprite.Frame.new(48, 36))
+}
+
+test "a clip's step follows the clock: looping, once and back and forth" {
+    let lo = sprite.Clip { name: "walk", fps: 4.0, mode: sprite.LOOP, frames: 4, first: 0 }
+    let on = sprite.Clip { name: "swing", fps: 4.0, mode: sprite.ONCE, frames: 4, first: 0 }
+    let pp = sprite.Clip { name: "breathe", fps: 4.0, mode: sprite.PINGPONG, frames: 4, first: 0 }
+    var a: List[Int] = []
+    var b: List[Int] = []
+    var c: List[Int] = []
+    for k in 0..12 {
+        let t = k.to[Float]() * 0.25 + 0.01
+        a.push(lo.step(t))
+        b.push(on.step(t))
+        c.push(pp.step(t))
+    }
+    assert a == [0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3]
+    assert b == [0, 1, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3]
+    assert c == [0, 1, 2, 3, 2, 1, 0, 1, 2, 3, 2, 1]
+    assert lo.step(-3.0) == 0 and lo.length() == 1.0
+    let single = sprite.Clip { name: "idle", fps: 8.0, mode: sprite.PINGPONG, frames: 1, first: 0 }
+    assert single.step(5.0) == 0
+}
+
+test "the heading of a walk picks the direction of the sheet: a figure facing +z turned to the heading" {
+    assert sprite.heading(0.0, 1.0, 8) == 0
+    assert sprite.heading(1.0, 0.0, 8) == 6
+    assert sprite.heading(-1.0, 0.0, 8) == 2
+    assert sprite.heading(0.0, -1.0, 8) == 4
+    assert sprite.heading(1.0, 1.0, 8) == 7
+    assert sprite.heading(-1.0, 1.0, 8) == 1
+}
+
+fn clip_set(seed: Int, steps: Int) -> sprite.SpriteSet {
+    var s = sprite.SpriteSet.new(8)
+    var cels: List[sprite.Cel] = []
+    for k in 0..steps * 8 {
+        cels.push(sg.cel(10 + k % 3, 12 + k % 5, 20000 + k * 50, 24000, 6, 40 * k, k % 8, seed + k))
+    }
+    s.add_clip("walk", 6.0, sprite.LOOP, cels)
+    s
+}
+
+test "a character draws its layers in order, each with its own lookup, and selects its frame by direction and time" {
+    var body = clip_set(1, 3)
+    var gear = clip_set(50, 3)
+    var ch = sprite.Character.new()
+    ch.add("body", body, sprite.Lut.identity())
+    ch.add("gear", gear, lut_of(4))
+    var f = sprite.Frame.new(64, 48)
+    let n = ch.draw(mut f, "walk", 0.4, 5, false, 30, 40, 0.0)
+    // by hand: step 2 (0.4 * 6 = 2.4), direction 5, the layers in order
+    var g = sprite.Frame.new(64, 48)
+    let b2 = body.cel(0, 2, 5, false)
+    let g2 = gear.cel(0, 2, 5, false)
+    var m = reference(mut g, b2, 30, 40, 0, sprite.Lut.identity())
+    m += reference(mut g, g2, 30, 40, 0, lut_of(4))
+    assert n == m and f.same(g)
+    // an unknown clip draws nothing, a layer far away is culled, a direction outside the set wraps
+    var e = sprite.Frame.new(64, 48)
+    assert ch.draw(mut e, "run", 0.0, 0, false, 30, 40, 0.0) == 0 and ch.draw(mut e, "walk", 0.0, 0, false, 500, 40, 0.0) == 0
+    var h = sprite.Frame.new(64, 48)
+    assert ch.draw(mut h, "walk", 0.4, 5 + 8, false, 30, 40, 0.0) == n and h.same(f)
+    // a lookup set on a layer changes its colours only
+    ch.set_lut("gear", sprite.Lut.identity())
+    var k = sprite.Frame.new(64, 48)
+    ch.draw(mut k, "walk", 0.4, 5, false, 30, 40, 0.0)
+    assert k.depth.same(f.depth) and k.id.same(f.id) and not k.albedo.same(f.albedo)
+    // mirrored: the mirror cel is made once
+    var fl = body.cel(0, 1, 2, true)
+    assert fl.px == body.cel(0, 1, 2, false).w - body.cel(0, 1, 2, false).px and body.resident() == 3 * 8
+}
+
+fn ball_sheet() -> art.Sheet {
+    let cam = art.camera(50.0, 0, 8, 7.0)
+    art.sheet_serial(|p| sdf.sphere(0.5 + p[0]).at(0.0, 0.5 + p[0], 0.0).material(1), [[0.0], [0.25]], cam, art.pixel(art.palette_default()), art.Materials.new().set(1, 0.8, 0.3, 0.2), 0.12)
+}
+
+fn same_cel(a: sprite.Cel, b: sprite.Cel) -> Bool {
+    a.w == b.w and a.h == b.h and a.px == b.px and a.py == b.py and a.dbase == b.dbase and a.dir == b.dir and a.albedo.same(b.albedo) and a.normal.same(b.normal) and a.depth.same(b.depth) and a.ao.same(b.ao) and a.sky.same(b.sky) and a.emissive.same(b.emissive) and a.id.same(b.id) and a.coverage.same(b.coverage) and a.lo.len() == b.lo.len()
+}
+
+test "a sprite set read from a container is the set of the sheet: lazily or all at once, and cels that are let go come back" {
+    let sh = ball_sheet()
+    var w = asset.Writer.new()
+    for p in 0..2 {
+        for d in 0..8 {
+            sprite.add_sprite(mut w, sh.frame(p, d), "ball/{p * 8 + d}", 4, 1, p)
+        }
+    }
+    sprite.describe_clip(mut w, 4, 1, "grow", 5.0, sprite.PINGPONG)
+    var mirror = sprite.SpriteSet.new(8)
+    mirror.add_sheet("grow", 5.0, sprite.PINGPONG, sh)
+    let a = asset.load(w.write(asset.Opts.raw()).unwrap()).unwrap()
+    var lazy = sprite.from_asset(a, 4, 8, true).unwrap()
+    assert lazy.clips.len() == 1 and lazy.clips[0].name == "grow" and lazy.clips[0].fps == 5.0 and lazy.clips[0].mode == sprite.PINGPONG and lazy.clips[0].frames == 2
+    assert lazy.resident() == 0
+    let c = lazy.cel(0, 1, 3, false)
+    assert lazy.resident() == 1 and lazy.loads == 1 and same_cel(c, mirror.cel(0, 1, 3, false))
+    var eager = sprite.from_asset(a, 4, 8, false).unwrap()
+    assert eager.resident() == 16
+    for p in 0..2 {
+        for d in 0..8 {
+            assert same_cel(eager.cel(0, p, d, false), mirror.cel(0, p, d, false))
+        }
+    }
+    assert lazy.evict(0) == 1 and lazy.resident() == 0
+    assert same_cel(lazy.cel_at(0, 0.0, 6, false), mirror.cel(0, 0, 6, false))
+    // the same through a lazy set drawn: the frames are the same
+    var f1 = sprite.Frame.new(60, 50)
+    var f2 = sprite.Frame.new(60, 50)
+    sprite.draw(mut f1, lazy.cel(0, 1, 2, false), 30, 40, 0.3)
+    sprite.draw(mut f2, mirror.cel(0, 1, 2, false), 30, 40, 0.3)
+    assert f1.same(f2)
+    assert sprite.from_asset(a, 9, 8, true).is_err() and sprite.from_asset(a, 4, 4, true).is_err()
+}
+
+test "a frame is shown as a picture and as window pixels" {
+    var f = sprite.Frame.new(3, 2)
+    let c = sg.cel(2, 2, 100, 100, 1, 0, 0, 3)
+    sprite.draw(mut f, c, 2, 2, 0.0)
+    let img = f.image(2, vec.Vec3.new(0.0, 0.0, 1.0))
+    assert img.width == 6 and img.height == 4
+    let px = f.pixels(2, vec.Vec3.new(0.0, 0.0, 1.0))
+    assert px.len() == 24
+    // the background shows where nothing was drawn, the albedo where something was
+    assert px[0] == (255 * 65536 + 4278190080).to[U32]()
+    var hit = 0
+    for k in 0..24 {
+        if px[k] != (255 * 65536 + 4278190080).to[U32]() {
+            hit += 1
+        }
+    }
+    assert hit == 4 * c.solid_count()
+    assert f.crcs().len() == 8
+}

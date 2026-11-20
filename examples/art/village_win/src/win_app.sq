@@ -1,0 +1,151 @@
+// The village in a window on Windows: the villagers of `village.sq` (baked once at the start: a few seconds), drawn by the runtime compositor of
+// `std.sprite` into an art frame of 320 by 180 (the pixel look; `--gouache` is the gouache look at 640 by 360) at the display's rate, and the frame put
+// on the window's surface, every art pixel three screen pixels wide (two with `--gouache`). Arrow keys or W A S D walk the villager in blue
+// (the screen's up is away from you); she is cut by the yurt, the hearth and the anvil where they are nearer than she is, and she hides them where she is
+// nearer, pixel by pixel. Escape closes the window, F is fullscreen. The title shows the milliseconds the frame took to compose (the compositor alone)
+// and to compose and put on the window.
+use std.window
+use std.time
+use std.vec
+use std.math
+use std.sprite
+use pkg.village
+
+// The keys held.
+struct Keys {
+    left: Bool
+    right: Bool
+    up: Bool
+    down: Bool
+}
+
+// What is not walkable: the yurt, the anvil and the hearth, as circles (x, z, radius in metres); she is 0.3 m wide.
+fn blocked() -> List[(Float, Float, Float)] {
+    [(-5.0, -0.5, 3.4), (2.4, 1.6, 1.0), (5.2, -2.4, 1.2)]
+}
+
+fn clampf(v: Float, lo: Float, hi: Float) -> Float {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+// The place after moving by (dx, dz): inside the ground, and out of the buildings (pushed to the edge of the circle).
+fn settle(x: Float, z: Float) -> (Float, Float) {
+    var px = clampf(x, -9.4, 9.4)
+    var pz = clampf(z, -6.0, 6.2)
+    for c in blocked() {
+        let dx = px - c.0
+        let dz = pz - c.1
+        let d = math.sqrt(dx * dx + dz * dz)
+        if d < c.2 + 0.3 {
+            if d < 0.0001 {
+                px = c.0 + c.2 + 0.3
+            } else {
+                px = c.0 + dx / d * (c.2 + 0.3)
+                pz = c.1 + dz / d * (c.2 + 0.3)
+            }
+        }
+    }
+    (px, pz)
+}
+
+fn ms_of(t0: time.Instant) -> Float !time {
+    time.elapsed(t0).nanos().to[Float]() / 1000000.0
+}
+
+// Opens the window and plays until it is closed: `frames` above 0 closes it after that many frames, and `auto` walks the villager along a script
+// in place of the keys (a test does both), `visible` false keeps the window hidden. Gives what the run took, as a line, or `none` when no window
+// could be made.
+pub fn run(visible: Bool, frames: Int, auto: Bool, gouache: Bool) -> Opt[Str] !ui !time !async {
+    let cfg = if gouache { village.gouache_cfg() } else { village.pixel_cfg() }
+    let zoom = if gouache { 2 } else { 3 }
+    let opened = window.open_with("Siqod village: baking", cfg.w * zoom, cfg.h * zoom, visible)
+    match opened {
+        err(_) => return none
+        ok(_) => {}
+    }
+    var v = village.build(cfg)
+    let keys: Shared[Keys] = Shared.new(Keys { left: false, right: false, up: false, down: false })
+    window.on("keydown", || {
+        let c = window.event_code()
+        if c == "Escape" {
+            window.close()
+        } else if c == "KeyF" {
+            window.toggle_fullscreen()
+        } else {
+            keys.update(|k| Keys {
+                left: k.left or c == "ArrowLeft" or c == "KeyA",
+                right: k.right or c == "ArrowRight" or c == "KeyD",
+                up: k.up or c == "ArrowUp" or c == "KeyW",
+                down: k.down or c == "ArrowDown" or c == "KeyS"
+            })
+        }
+    })
+    window.on("keyup", || {
+        let c = window.event_code()
+        keys.update(|k| Keys {
+            left: k.left and not (c == "ArrowLeft" or c == "KeyA"),
+            right: k.right and not (c == "ArrowRight" or c == "KeyD"),
+            up: k.up and not (c == "ArrowUp" or c == "KeyW"),
+            down: k.down and not (c == "ArrowDown" or c == "KeyS")
+        })
+    })
+    window.on("blur", || keys.set(Keys { left: false, right: false, up: false, down: false }))
+    var x = 0.5
+    var z = 3.6
+    var dir = 0
+    var clock = 0.0
+    var moving = false
+    var n = 0
+    var compose_ms = 0.0
+    var frame_ms = 0.0
+    var worst = 0.0
+    let bg = vec.Vec3.new(0.0, 0.0, 0.0)
+    let _loop = window.frame_loop(|dt| {
+        let t0 = time.now()
+        var k = keys.get()
+        if auto {
+            // right for a second, then down, then left, then up, again and again
+            let phase = (n / 45) % 4
+            k = Keys { right: phase == 0, down: phase == 1, left: phase == 2, up: phase == 3 }
+        }
+        let ax = (if k.right { 1.0 } else { 0.0 }) - (if k.left { 1.0 } else { 0.0 })
+        let az = (if k.down { 1.0 } else { 0.0 }) - (if k.up { 1.0 } else { 0.0 })
+        moving = ax != 0.0 or az != 0.0
+        if moving {
+            let len = math.sqrt(ax * ax + az * az)
+            let s = settle(x + ax / len * 3.0 * dt, z + az / len * 3.0 * dt)
+            x = s.0
+            z = s.1
+            dir = sprite.heading(ax, az, 8)
+            clock += dt
+        } else {
+            clock = 0.0
+        }
+        let actors = [
+            village.Actor { x: x, z: z, dir: dir, clip: if moving { "walk" } else { "idle" }, t: clock, clothes: 0 },
+            village.Actor { x: 2.4, z: 3.2, dir: 5, clip: "idle", t: 0.0, clothes: 1 },
+            village.Actor { x: 6.5, z: -0.4, dir: 2, clip: "idle", t: 0.0, clothes: 3 }
+        ]
+        let f = v.frame(actors)
+        let c = ms_of(t0)
+        window.put_pixels(f.pixels(zoom, bg), cfg.w * zoom, cfg.h * zoom, 0, 0)
+        let all = ms_of(t0)
+        n += 1
+        compose_ms += c
+        frame_ms += all
+        if all > worst {
+            worst = all
+        }
+        if n % 20 == 1 {
+            window.set_title("Siqod village: compose {(c * 100.0).round() / 100.0} ms, frame {(all * 100.0).round() / 100.0} ms  (arrows or WASD, Esc quits)")
+        }
+        if frames > 0 and n >= frames {
+            window.close()
+        }
+    })
+    if n == 0 {
+        return some("no frames")
+    }
+    let nf = n.to[Float]()
+    some("{n} frames, {(compose_ms / nf * 100.0).round() / 100.0} ms to compose and {(frame_ms / nf * 100.0).round() / 100.0} ms to compose and show on average, worst {(worst * 100.0).round() / 100.0} ms; the villager ended at {(x * 100.0).round() / 100.0}, {(z * 100.0).round() / 100.0}")
+}

@@ -1,0 +1,255 @@
+// The village scene of `std.sprite` (5.11g), shared by the tests and the demos `examples/art/village_frame` and `examples/art/village_win`:
+// a yurt, an anvil and a hearth of signed distance fields baked once from the fixed camera, the ground filled by rule (a depth for each row,
+// as far as the ground plane is), and a walker of two layers (`walker.sq`, 8 directions, an idle and a walk clip) that is recoloured per villager.
+// `Village.frame` draws the walkers into a copy of the background with the per-pixel depth test: a walker behind the yurt is cut by it,
+// in front of it she hides it.
+use std.math
+use std.vec
+use std.sdf
+use std.surf
+use std.noise
+use std.art
+use std.plane
+use std.sprite
+use pkg.walker
+/// How fine the village is: the frame in art pixels, art pixels per metre, the spacing of the surfels of the buildings and of the walker (metres),
+/// and the look.
+pub struct Cfg{
+pub w:Int
+pub h:Int
+pub scale:Float
+pub cell:Float
+pub fcell:Float
+pub gouache:Bool
+}
+/// A frame of 320 by 180 in the pixel look (16 pixels a metre: a walker is 28 pixels tall).
+pub fn pixel_cfg()->Cfg{
+Cfg{w:320,h:180,scale:16.0,cell:0.06,fcell:0.03,gouache:false}
+}
+/// A frame of 640 by 360 in the gouache look (32 pixels a metre).
+pub fn gouache_cfg()->Cfg{
+Cfg{w:640,h:360,scale:32.0,cell:0.04,fcell:0.02,gouache:true}
+}
+/// A coarse village for the tests that run on the interpreter and on `wasm` (5 pixels a metre).
+pub fn tiny_cfg()->Cfg{
+Cfg{w:96,h:54,scale:5.0,cell:0.3,fcell:0.12,gouache:false}
+}
+fn v3(x:Float,y:Float,z:Float)->vec.Vec3{
+vec.Vec3.new(x,y,z)
+}
+/// The yurt, the anvil and the hearth, each on the ground at its own origin (materials 16 to 21).
+pub fn yurt()->sdf.Sdf{
+let wall=sdf.cylinder(3.0,1.2).subtract(sdf.cylinder(2.8,1.3)).material(16)
+let roof=sdf.cone(3.6,0.9).at(0.0,2.1,0.0).subtract(sdf.cone(3.4,0.85).at(0.0,2.05,0.0)).material(17)
+let door=sdf.cube(0.6,0.95,0.8).at(0.0,-0.25,3.0)
+wall.union(roof).smooth_subtract(door,0.05).at(0.0,1.2,0.0)
+}
+pub fn anvil()->sdf.Sdf{
+let base=sdf.round_box(1.0,0.35,0.6,0.08).at(0.0,-1.0,0.0).material(18)
+let waist=sdf.round_box(0.55,0.5,0.4,0.05).at(0.0,-0.2,0.0).material(18)
+let top=sdf.round_box(1.3,0.25,0.65,0.05).at(0.0,0.55,0.0).material(18)
+let horn=sdf.cone(0.6,0.9).rotate_z(-1.5707963267948966).at(2.0,0.55,0.0).material(19)
+base.smooth_union(waist,0.15).smooth_union(top,0.12).smooth_union(horn,0.1).scale(0.7).at(0.0,0.945,0.0)
+}
+pub fn hearth()->sdf.Sdf{
+let body=sdf.round_box(0.9,0.5,0.7,0.06).at(0.0,0.5,0.0).material(20)
+let pit=sdf.cube(0.55,0.3,0.45).at(0.0,0.85,0.1)
+let chimney=sdf.cylinder(0.3,1.1).at(0.0,1.9,-0.35).material(20)
+let embers=sdf.sphere(0.22).at(0.0,0.66,0.1).material(21)
+body.subtract(pit).union(chimney).union(embers)
+}
+/// The materials of the buildings (ids 16 to 21).
+pub fn materials()->art.Materials{
+art.Materials.new().set(16,0.55,0.38,0.22).set(17,0.78,0.72,0.62).set(18,0.34,0.35,0.4).set(19,0.52,0.5,0.5).set(20,0.56,0.52,0.47).set(21,1.0,0.45,0.12).glow(21,0.9).set(9,0.42,0.34,0.26).ground(9)
+}
+/// Where the buildings stand on the ground (x, z in metres).
+pub fn yurt_at()->(Float,Float){
+(-5.0,-0.5)
+}
+pub fn anvil_at()->(Float,Float){
+(2.4,1.6)
+}
+pub fn hearth_at()->(Float,Float){
+(5.2,-2.4)
+}
+fn look_of(cfg:Cfg)->art.Look{
+if cfg.gouache{art.gouache()}else{art.pixel(art.palette_default())}
+}
+/// The camera of the frame: 50 degrees, direction 0, looking at the middle of the village.
+pub fn camera(cfg:Cfg)->art.Camera{
+art.camera(50.0,0,8,cfg.scale).size(cfg.w,cfg.h).look_at(0.0,0.0,-0.5)
+}
+// A building baked alone from direction 0 of a camera that holds it.
+fn bake_cel(obj:sdf.Sdf,cfg:Cfg)->sprite.Cel!async{
+let sc=surf.Scene.new().add(obj)
+let s=sc.surfels(cfg.cell,1).bake(sc)
+let cam=art.fit(art.camera(50.0,0,8,cfg.scale),obj.bounds(),2)
+sprite.Cel.from_art(art.bake(cam,s,materials(),look_of(cfg)))
+}
+/// The frame holding only the ground, every row at the depth of the plane `y = 0` (a hair behind it, so that what stands on it wins).
+pub fn ground(cfg:Cfg)->sprite.Frame{
+let cam=camera(cfg)
+var f=sprite.Frame.new(cfg.w,cfg.h)
+let pal=art.palette_default()
+let up=art.oct_encode(v3(0.0,1.0,0.0))
+let base=v3(0.46,0.37,0.27)
+for y in 0..cfg.h{
+let v=(cfg.h.to[Float]()*0.5-(y.to[Float]()+0.5))/cfg.scale
+let z=-(cam.target.y+cam.up.y*v)/cam.toward.y-0.05
+let d=(32768.0+z*2048.0).round().to[Int]()
+for x in 0..cfg.w{
+let n=noise.unit2(x/2,y/2,11)
+let m=noise.unit2(x/5,y/3,12)
+let k=0.86+0.2*n+(if m>0.8{0.12}else if m<0.15{-0.1}else{0.0})
+var c=v3(base.x*k,base.y*k,base.z*k)
+if not cfg.gouache{
+c=pal.rgb[art.pick(pal,c,base,0.0)]
+}
+let q=y*cfg.w+x
+f.albedo.px[q*4]=art.byte(c.x).to[U8]()
+f.albedo.px[q*4+1]=art.byte(c.y).to[U8]()
+f.albedo.px[q*4+2]=art.byte(c.z).to[U8]()
+f.albedo.px[q*4+3]=255.to[U8]()
+f.normal.px[q*2]=up.0.to[U8]()
+f.normal.px[q*2+1]=up.1.to[U8]()
+f.depth.px[q]=d.to[U16]()
+f.ao.px[q]=255.to[U8]()
+f.sky.px[q]=255.to[U8]()
+f.id.px[q]=9.to[U8]()
+f.coverage.px[q]=255.to[U8]()
+}
+}
+f
+}
+/// A villager: where she stands (metres), the direction of her sprite (0 to 7), the clip (`"idle"` or `"walk"`) and its clock in seconds, and her
+/// clothes (0 to 3).
+pub struct Actor{
+pub x:Float
+pub z:Float
+pub dir:Int
+pub clip:Str
+pub t:Float
+pub clothes:Int
+}
+// The recolouring of a villager's layers: the tunic of the body and the cap and the pack of the gear.
+fn clothes_luts(k:Int)->(sprite.Lut,sprite.Lut){
+let tunic=[v3(0.32,0.42,0.6),v3(0.62,0.22,0.2),v3(0.3,0.5,0.28),v3(0.72,0.55,0.2)]
+let cap=[v3(0.3,0.2,0.14),v3(0.15,0.15,0.2),v3(0.7,0.6,0.35),v3(0.55,0.15,0.15)]
+var body=sprite.Lut.identity()
+body.recolour(2,v3(0.32,0.42,0.6),tunic[k%4])
+var gear=sprite.Lut.identity()
+gear.recolour(4,v3(0.3,0.2,0.14),cap[k%4])
+(body,gear)
+}
+/// The village: the camera, the background (ground and buildings, drawn), four villagers' characters (the same cels, other colours) and the
+/// cels of the buildings (yurt, anvil, hearth).
+pub struct Village{
+pub cfg:Cfg
+pub cam:art.Camera
+pub bg:sprite.Frame
+pub walkers:List[sprite.Character]
+pub props:List[sprite.Cel]
+}
+/// The two layers of the walker as sets of cels (idle and walk clips), every pose of both layers seen by one camera.
+pub fn walker_sets(cfg:Cfg)->List[sprite.SpriteSet]!async{
+let look=look_of(cfg)
+let poses=walker.idle()+walker.walk()
+var bb=walker.whole(poses[0]).bounds()
+for p in poses{
+bb=bb.merge(walker.whole(p).bounds())
+}
+let fc=art.fit(art.camera(50.0,0,8,cfg.scale),bb,2)
+var sets:List[sprite.SpriteSet]=[]
+for which in 0..2{
+var cels:List[sprite.Cel]=[]
+for p in poses{
+let sc=surf.Scene.new().add(walker.layer(p,which))
+let s=sc.surfels(cfg.fcell,1).bake(sc)
+for d in 0..8{
+cels.push(sprite.Cel.from_art(art.bake(fc.facing(d),s,walker.materials(),look)))
+}
+}
+var set=sprite.SpriteSet.new(8)
+set.add_clip("idle",1.0,sprite.LOOP,cels[0..8])
+set.add_clip("walk",10.0,sprite.LOOP,cels[8..72])
+sets.push(set)
+}
+sets
+}
+/// The village of a configuration: bakes the buildings and the walker.
+pub fn build(cfg:Cfg)->Village!async{
+let cam=camera(cfg)
+var bg=ground(cfg)
+var props:List[sprite.Cel]=[]
+for k in 0..3{
+let obj=if k==0{yurt()}else if k==1{anvil()}else{hearth()}
+let at=if k==0{yurt_at()}else if k==1{anvil_at()}else{hearth_at()}
+let cel=bake_cel(obj,cfg)
+props.push(cel)
+let p=sprite.place(cam,at.0,0.0,at.1)
+sprite.draw(mut bg,cel,p.0,p.1,p.2)
+}
+let sets=walker_sets(cfg)
+var walkers:List[sprite.Character]=[]
+for k in 0..4{
+var c=sprite.Character.new()
+let l=clothes_luts(k)
+c.add("body",sets[0],l.0)
+c.add("gear",sets[1],l.1)
+walkers.push(c)
+}
+Village{cfg:cfg,cam:cam,bg:bg,walkers:walkers,props:props}
+}
+impl Village{
+/// The items of the villagers (for `sprite.draw_many`, or counting).
+pub fn items(mut self,actors:List[Actor])->List[sprite.Item]{
+var items:List[sprite.Item]=[]
+for a in actors{
+let p=sprite.place(self.cam,a.x,0.0,a.z)
+for it in self.walkers[a.clothes%4].items(a.clip,a.t,a.dir,false,p.0,p.1,p.2,self.cfg.w,self.cfg.h){
+items.push(it)
+}
+}
+items
+}
+/// One frame: the background and the villagers over it.
+pub fn frame(mut self,actors:List[Actor])->sprite.Frame{
+var f=self.bg.copy()
+let its=self.items(actors)
+sprite.draw_many(mut f,its)
+f
+}
+}
+// ---- a walk
+/// The corners of the villagers' round, in metres: behind the yurt, past the hearth, in front of the anvil and the yurt and back.
+pub fn round_path()->List[(Float,Float)]{
+[(-9.5,-5.3),(8.5,-5.3),(8.5,4.5),(-9.5,4.5)]
+}
+/// The place after walking `s` metres along the round of `round_path` and the direction (dx, dz) of the leg she is on.
+pub fn along(s:Float)->(Float,Float,Float,Float){
+let pts=round_path()
+var total=0.0
+for i in 0..pts.len(){
+let n=pts[(i+1)%pts.len()]
+total+=math.sqrt((n.0-pts[i].0)*(n.0-pts[i].0)+(n.1-pts[i].1)*(n.1-pts[i].1))
+}
+var r=s-(s/total).floor()*total
+for i in 0..pts.len(){
+let a=pts[i]
+let n=pts[(i+1)%pts.len()]
+let len=math.sqrt((n.0-a.0)*(n.0-a.0)+(n.1-a.1)*(n.1-a.1))
+if r<=len{
+let dx=(n.0-a.0)/len
+let dz=(n.1-a.1)/len
+return(a.0+dx*r,a.1+dz*r,dx,dz)
+}
+r-=len
+}
+(pts[0].0,pts[0].1,1.0,0.0)
+}
+/// The walker of the round at the distance `s` metres (she walks 3 metres a second, so the clock of her walk clip is `s / 3`), and a villager
+/// standing by the anvil and one by the hearth.
+pub fn scene_at(s:Float)->List[Actor]{
+let p=along(s)
+[Actor{x:p.0,z:p.1,dir:sprite.heading(p.2,p.3,8),clip:"walk",t:s/3.0,clothes:0},Actor{x:2.4,z:3.2,dir:5,clip:"idle",t:0.0,clothes:1},Actor{x:6.5,z:-0.4,dir:2,clip:"idle",t:0.0,clothes:3}]
+}

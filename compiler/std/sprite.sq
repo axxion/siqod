@@ -1,0 +1,880 @@
+// The runtime compositor of code-made art (5.11g, A7 of `docs/art-design.md`): draws the planes of baked sprites (`std.art`, or read from a
+// `.sqa` container, `std.asset`) into the planes of one art frame with a per-pixel depth test, so that a character walking behind a hut is cut
+// where the hut is nearer and not by layer order. Only integers and `+ - * /`: the same bytes on every target, and a frame is made by one
+// thread (the budget is one core), so the number of threads does not matter either.
+//
+// A `Cel` is one drawable picture (the planes of an `art.Sprite` with its pivot and the depth of its pivot); a `Frame` is the planes of one
+// art frame (320 by 180 in the pixel look, 640 by 360 in the gouache look); `draw` puts a cel in the frame at a pixel and a depth. A pixel
+// of the cel is written (every plane, no blending: the edges are hard) where it holds the object (its depth is not 0) and its depth,
+// placed in the frame, is not behind what is there already: the nearer one wins and a later draw wins a tie (so layers drawn in a fixed order
+// stack). Pixels are never blended and the depth is never averaged. A `Lut` recolours the albedo through the material id (256 entries per
+// layer); `SpriteSet`, `Character` and `draw_many` select frames by direction and clock and batch them.
+// Depth (`art.Sprite.depth`): 16 bits, 32768 + z * 2048 for z metres toward the camera from the sprite camera's focus, 0 where empty. A cel
+// remembers the depth of its own origin (`dbase`, in the same units), so a sprite whose origin is placed at a point whose depth in the frame's
+// camera is `depth` metres (`cam.project(point).2`) lands at `sd - dbase + round(depth * 2048)` in the frame's depth plane (clamped to 1..65535).
+/// The units of the depth planes per metre (`art.DEPTH_PER_M`).
+pub const UNITS_PER_M:Int=2048
+/// Clip modes: the frames repeat, stop at the last, or go forth and back.
+pub const LOOP:Int=0
+pub const ONCE:Int=1
+pub const PINGPONG:Int=2
+fn clampi(v:Int,lo:Int,hi:Int)->Int{
+if v<lo{
+lo
+}else if v>hi{
+hi
+}else{
+v
+}
+}
+fn round_i(x:Float)->Int{
+(x+0.5).floor().to[Int]()
+}
+// A place in pixels as the container keeps it (a multiple of 1/256).
+fn quant(v:Float)->Float{
+(v*256.0+0.5).floor()/256.0
+}
+// ---- the frame
+/// The planes of one art frame, `w` by `h` pixels, the types of the planes of `art.Sprite`: `albedo` (RGBA, alpha 255 where something was
+/// drawn), `normal` (octahedral, 2 bytes), `depth` (16 bits, 0 where empty), `ao`, `sky`, `emissive`, `id` (the material) and `coverage`.
+/// A8 lights them.
+pub struct Frame{
+pub w:Int
+pub h:Int
+pub albedo:plane.Plane[U8]
+pub normal:plane.Plane[U8]
+pub depth:plane.Plane[U16]
+pub ao:plane.Plane[U8]
+pub sky:plane.Plane[U8]
+pub emissive:plane.Plane[U8]
+pub id:plane.Plane[U8]
+pub coverage:plane.Plane[U8]
+}
+impl sprite.Frame{
+/// An empty frame (every plane 0: nothing drawn, depth 0 is behind everything).
+pub fn new(w:Int,h:Int)->sprite.Frame{
+sprite.Frame{w:w,h:h,albedo:plane.Plane.new(w,h,4),normal:plane.Plane.new(w,h,2),depth:plane.Plane.new(w,h,1),ao:plane.Plane.new(w,h,1),sky:plane.Plane.new(w,h,1),emissive:plane.Plane.new(w,h,1),id:plane.Plane.new(w,h,1),coverage:plane.Plane.new(w,h,1)}
+}
+/// Every plane back to 0.
+pub fn clear(mut self){
+self.albedo.px.fill(0.to[U8]())
+self.normal.px.fill(0.to[U8]())
+self.depth.px.fill(0.to[U16]())
+self.ao.px.fill(0.to[U8]())
+self.sky.px.fill(0.to[U8]())
+self.emissive.px.fill(0.to[U8]())
+self.id.px.fill(0.to[U8]())
+self.coverage.px.fill(0.to[U8]())
+}
+/// The CRC-32 of every plane in the order albedo, normal, depth, ao, sky, emissive, id, coverage.
+pub fn crcs(self)->List[Int]{
+[self.albedo.crc(),self.normal.crc(),self.depth.crc(),self.ao.crc(),self.sky.crc(),self.emissive.crc(),self.id.crc(),self.coverage.crc()]
+}
+/// The same frame with a copy of every plane (a frame is a value: this is for keeping one).
+pub fn copy(self)->sprite.Frame{
+sprite.Frame{w:self.w,h:self.h,albedo:self.albedo.compact(),normal:self.normal.compact(),depth:self.depth.compact(),ao:self.ao.compact(),sky:self.sky.compact(),emissive:self.emissive.compact(),id:self.id.compact(),coverage:self.coverage.compact()}
+}
+/// Whether two frames hold the same samples in every plane.
+pub fn same(self,o:sprite.Frame)->Bool{
+self.w==o.w and self.h==o.h and self.albedo.same(o.albedo)and self.normal.same(o.normal)and self.depth.same(o.depth)and self.ao.same(o.ao)and self.sky.same(o.sky)and self.emissive.same(o.emissive)and self.id.same(o.id)and self.coverage.same(o.coverage)
+}
+/// The albedo as a picture, nothing drawn shows `bg` (0 to 1 each), every pixel `zoom` pixels wide.
+pub fn image(self,zoom:Int,bg:vec.Vec3)->png.Image
+requires zoom>0
+{
+var img=png.Image.new(self.w*zoom,self.h*zoom)
+let br=art.byte(bg.x).to[U8]()
+let bgn=art.byte(bg.y).to[U8]()
+let bb=art.byte(bg.z).to[U8]()
+for y in 0..self.h{
+for x in 0..self.w{
+let q=(y*self.w+x)*4
+let on=self.albedo.px[q+3].to[Int]()>0
+for dy in 0..zoom{
+for dx in 0..zoom{
+let k=((y*zoom+dy)*self.w*zoom+x*zoom+dx)*4
+img.rgba[k]=if on{self.albedo.px[q]}else{br}
+img.rgba[k+1]=if on{self.albedo.px[q+1]}else{bgn}
+img.rgba[k+2]=if on{self.albedo.px[q+2]}else{bb}
+img.rgba[k+3]=255.to[U8]()
+}
+}
+}
+}
+img
+}
+/// One plane as a picture (`zoom` pixels per pixel, empty pixels black): `"albedo"`, `"normal"` (the world normal as colour), `"depth"` (near is
+/// light), `"ao"`, `"sky"`, `"emissive"`, `"id"` (a colour for each id) or `"coverage"`.
+pub fn view(self,which:Str,zoom:Int)->png.Image
+requires zoom>0
+{
+var img=png.Image.new(self.w*zoom,self.h*zoom)
+var dmin=65535
+var dmax=0
+for k in 0..self.w*self.h{
+let d=self.depth.px[k].to[Int]()
+if d>0{
+dmin=if d<dmin{d}else{dmin}
+dmax=if d>dmax{d}else{dmax}
+}
+}
+for y in 0..self.h{
+for x in 0..self.w{
+let q=y*self.w+x
+var r=0
+var g=0
+var b=0
+if self.depth.px[q].to[Int]()>0{
+if which=="albedo"{
+r=self.albedo.px[q*4].to[Int]()
+g=self.albedo.px[q*4+1].to[Int]()
+b=self.albedo.px[q*4+2].to[Int]()
+}else if which=="normal"{
+let n=art.oct_decode(self.normal.px[q*2].to[Int](),self.normal.px[q*2+1].to[Int]())
+r=art.byte(n.x*0.5+0.5)
+g=art.byte(n.y*0.5+0.5)
+b=art.byte(n.z*0.5+0.5)
+}else if which=="depth"{
+let t=(self.depth.px[q].to[Int]()-dmin)*220/(if dmax>dmin{dmax-dmin}else{1})+30
+r=t
+g=t
+b=t
+}else if which=="id"{
+let m=self.id.px[q].to[Int]()
+r=(m*97)%256
+g=(m*57+80)%256
+b=(m*37+160)%256
+}else{
+let t=if which=="ao"{self.ao.px[q]}else if which=="sky"{self.sky.px[q]}else if which=="emissive"{self.emissive.px[q]}else{self.coverage.px[q]}
+r=t.to[Int]()
+g=r
+b=r
+}
+}
+for dy in 0..zoom{
+for dx in 0..zoom{
+let k=((y*zoom+dy)*self.w*zoom+x*zoom+dx)*4
+img.rgba[k]=r.to[U8]()
+img.rgba[k+1]=g.to[U8]()
+img.rgba[k+2]=b.to[U8]()
+img.rgba[k+3]=255.to[U8]()
+}
+}
+}
+}
+img
+}
+/// The albedo as pixels for `window.put_pixels` (red in the low byte, alpha 255), `zoom` pixels wide and high (nearest), nothing drawn
+/// shows `bg`. Rows are made once and copied.
+pub fn pixels(self,zoom:Int,bg:vec.Vec3)->Buf[U32]
+requires zoom>0
+{
+let zw=self.w*zoom
+var out:Buf[U32]=Buf.new(zw*self.h*zoom)
+var line:Buf[U32]=Buf.new(zw)
+let bgp=(art.byte(bg.x)|(art.byte(bg.y)<<8)|(art.byte(bg.z)<<16)|4278190080).to[U32]()
+for y in 0..self.h{
+for x in 0..self.w{
+let q=(y*self.w+x)*4
+var p=bgp
+if self.albedo.px[q+3].to[Int]()>0{
+p=(self.albedo.px[q].to[Int]()|(self.albedo.px[q+1].to[Int]()<<8)|(self.albedo.px[q+2].to[Int]()<<16)|4278190080).to[U32]()
+}
+for dx in 0..zoom{
+line[x*zoom+dx]=p
+}
+}
+for dy in 0..zoom{
+out.copy_from((y*zoom+dy)*zw,line,0,zw)
+}
+}
+out
+}
+}
+// ---- cels
+/// One drawable picture: the planes of a baked sprite (all `w` by `h`, compact) with its pivot (where its origin falls, in pixels from its
+/// top left: `px`, `py` rounded, `pivot_x`, `pivot_y` as baked), `dbase` (the depth of the origin in the depth units), the direction of its
+/// camera (`dir` of `dirs`, which says where its normals are mirrored by `flip`), the anchors of its frame and, per row, the first solid
+/// column (`lo`) and the end of the last (`hi`) so that empty edges are never looked at.
+pub struct Cel{
+pub w:Int
+pub h:Int
+pub px:Int
+pub py:Int
+pub pivot_x:Float
+pub pivot_y:Float
+pub dbase:Int
+pub dir:Int
+pub dirs:Int
+pub albedo:plane.Plane[U8]
+pub normal:plane.Plane[U8]
+pub depth:plane.Plane[U16]
+pub ao:plane.Plane[U8]
+pub sky:plane.Plane[U8]
+pub emissive:plane.Plane[U8]
+pub id:plane.Plane[U8]
+pub coverage:plane.Plane[U8]
+pub lo:Buf[U16]
+pub hi:Buf[U16]
+pub anchors:List[asset.Anchor]
+}
+fn spans(depth:plane.Plane[U16])->(Buf[U16],Buf[U16]){
+var lo:Buf[U16]=Buf.new(depth.h)
+var hi:Buf[U16]=Buf.new(depth.h)
+for y in 0..depth.h{
+var a=depth.w
+var b=0
+for x in 0..depth.w{
+if depth.px[y*depth.w+x].to[Int]()!=0{
+if x<a{
+a=x
+}
+b=x+1
+}
+}
+if b==0{
+a=0
+}
+lo[y]=a.to[U16]()
+hi[y]=b.to[U16]()
+}
+(lo,hi)
+}
+impl sprite.Cel{
+/// A cel with no pixels: it draws nothing (a frame of a set that is not loaded yet).
+pub fn empty()->sprite.Cel{
+sprite.Cel{w:0,h:0,px:0,py:0,pivot_x:0.0,pivot_y:0.0,dbase:0,dir:0,dirs:1,albedo:plane.Plane.new(0,0,4),normal:plane.Plane.new(0,0,2),depth:plane.Plane.new(0,0,1),ao:plane.Plane.new(0,0,1),sky:plane.Plane.new(0,0,1),emissive:plane.Plane.new(0,0,1),id:plane.Plane.new(0,0,1),coverage:plane.Plane.new(0,0,1),lo:Buf.new(0),hi:Buf.new(0),anchors:[]}
+}
+/// A cel of the planes of one picture: they must all be `w` by `h`. A pixel holds the object where its depth is not 0 and its albedo's
+/// alpha is not 0 (the depth of any other pixel is made 0). The pivot is the origin's place in pixels (from the top left, kept to 1/256 as a
+/// container keeps it), `dbase` its depth
+/// in the depth units, `dir` of `dirs` the direction of the camera.
+pub fn make(albedo:plane.Plane[U8],normal:plane.Plane[U8],depth:plane.Plane[U16],ao:plane.Plane[U8],sky:plane.Plane[U8],emissive:plane.Plane[U8],id:plane.Plane[U8],coverage:plane.Plane[U8],pivot_x:Float,pivot_y:Float,dbase:Int,dir:Int,dirs:Int,anchors:List[asset.Anchor])->sprite.Cel{
+let w=albedo.w
+let h=albedo.h
+var dep=depth.compact()
+let alb=albedo.compact()
+for k in 0..w*h{
+if dep.px[k]!=0.to[U16]()and alb.px[k*4+3]==0.to[U8](){
+dep.px[k]=0.to[U16]()
+}
+}
+let sp=sprite.spans(dep)
+let qx=sprite.quant(pivot_x)
+let qy=sprite.quant(pivot_y)
+sprite.Cel{w:w,h:h,px:sprite.round_i(qx),py:sprite.round_i(qy),pivot_x:qx,pivot_y:qy,dbase:dbase,dir:dir,dirs:dirs,albedo:alb,normal:normal.compact(),depth:dep,ao:ao.compact(),sky:sky.compact(),emissive:emissive.compact(),id:id.compact(),coverage:coverage.compact(),lo:sp.0,hi:sp.1,anchors:anchors}
+}
+/// The cel of a baked sprite: its pivot is where its camera puts the origin, its `dbase` the origin's depth.
+pub fn from_art(sp:art.Sprite)->sprite.Cel{
+let pv=art.pivot(sp)
+let z=sp.cam.project(vec.Vec3.new(0.0,0.0,0.0)).2
+sprite.Cel.make(sp.albedo,sp.normal,sp.depth,sp.ao,sp.sky,sp.emissive,sp.id,sp.coverage,pv.0,pv.1,sprite.round_i(z*2048.0),sp.cam.dir,sp.cam.dirs,[])
+}
+/// How many pixels hold the object.
+pub fn solid_count(self)->Int{
+var n=0
+for k in 0..self.w*self.h{
+if self.depth.px[k].to[Int]()!=0{
+n+=1
+}
+}
+n
+}
+/// Whether drawing the cel with its pivot at `x`, `y` in a frame of `fw` by `fh` pixels would touch the frame (a cheap test of the
+/// rectangle, for culling).
+pub fn visible(self,x:Int,y:Int,fw:Int,fh:Int)->Bool{
+let x0=x-self.px
+let y0=y-self.py
+self.w>0 and x0<fw and y0<fh and x0+self.w>0 and y0+self.h>0
+}
+/// The anchor called `name` (a hand, a head, a hitbox corner) as a place in the frame when the pivot is at `x`, `y`.
+pub fn anchor(self,name:Str,x:Int,y:Int)->Opt[(Int,Int)]{
+for a in self.anchors{
+if a.name==name{
+return some((x-self.px+sprite.round_i(a.x),y-self.py+sprite.round_i(a.y)))
+}
+}
+none
+}
+/// The cel mirrored left to right about its pivot (pixel `i` becomes `w - 1 - i`, the pivot `w - px`); the normals are reflected across the
+/// plane of the camera's right axis (a world normal stays a world normal of the mirrored object). Flipping twice gives the planes back,
+/// but for the normals of a diagonal direction, which come back within the error of the octahedral code (under a degree).
+pub fn flip(self)->sprite.Cel{
+let w=self.w
+var nrm=self.normal.flip_x()
+if self.dirs>0 and w>0{
+let a=math.TAU*self.dir.to[Float]()/self.dirs.to[Float]()
+let rx=math.cos(a)
+let rz=-math.sin(a)
+for k in 0..w*self.h{
+if self.depth.px[k].to[Int]()!=0{
+let q=(k/w)*w+(w-1-k%w)
+let n=art.oct_decode(self.normal.px[k*2].to[Int](),self.normal.px[k*2+1].to[Int]())
+let d=n.x*rx+n.z*rz
+let m=art.oct_encode(vec.Vec3.new(n.x-2.0*d*rx,n.y,n.z-2.0*d*rz))
+nrm.px[q*2]=m.0.to[U8]()
+nrm.px[q*2+1]=m.1.to[U8]()
+}
+}
+}
+let sp=sprite.spans(self.depth.flip_x())
+sprite.Cel{w:w,h:self.h,px:w-self.px,py:self.py,pivot_x:w.to[Float]()-self.pivot_x,pivot_y:self.pivot_y,dbase:self.dbase,dir:self.dir,dirs:self.dirs,albedo:self.albedo.flip_x(),normal:nrm,depth:self.depth.flip_x(),ao:self.ao.flip_x(),sky:self.sky.flip_x(),emissive:self.emissive.flip_x(),id:self.id.flip_x(),coverage:self.coverage.flip_x(),lo:sp.0,hi:sp.1,anchors:self.anchors.map(|a|asset.Anchor{name:a.name,x:self.w.to[Float]()-a.x,y:a.y})}
+}
+}
+// ---- colour lookup
+/// A recolouring by material: for each of the 256 ids three multipliers (64 is 1.0, up to 255, almost 4.0) of the red, green and blue of
+/// the albedo; the colour becomes `min(255, (c * m + 32) / 64)`. The id plane is not changed.
+pub struct Lut{
+pub mul:Buf[U8]
+pub active:Bool
+}
+impl sprite.Lut{
+/// Every colour as it is.
+pub fn identity()->sprite.Lut{
+var m:Buf[U8]=Buf.new(768)
+m.fill(64.to[U8]())
+sprite.Lut{mul:m,active:false}
+}
+/// The multipliers of material `id` (whole numbers 0 to 255, 64 is 1.0).
+pub fn set(mut self,id:Int,r:Int,g:Int,b:Int){
+let k=(id&255)*3
+self.mul[k]=sprite.clampi(r,0,255).to[U8]()
+self.mul[k+1]=sprite.clampi(g,0,255).to[U8]()
+self.mul[k+2]=sprite.clampi(b,0,255).to[U8]()
+self.active=true
+}
+/// Material `id` takes the multipliers `r`, `g`, `b` (1.0 is the colour as baked).
+pub fn tint(mut self,id:Int,r:Float,g:Float,b:Float){
+self.set(id,sprite.round_i(r*64.0),sprite.round_i(g*64.0),sprite.round_i(b*64.0))
+}
+/// Material `id`, baked in the colour `from` (0 to 1 each), shows as `to`: the multipliers are the ratios of the two (a part with no red in
+/// it takes the new red as it is).
+pub fn recolour(mut self,id:Int,from:vec.Vec3,to:vec.Vec3){
+let r=if from.x>0.04{to.x/from.x}else{to.x/0.04}
+let g=if from.y>0.04{to.y/from.y}else{to.y/0.04}
+let b=if from.z>0.04{to.z/from.z}else{to.z/0.04}
+self.tint(id,r,g,b)
+}
+/// The multipliers of material `id`.
+pub fn get(self,id:Int)->(Int,Int,Int){
+let k=(id&255)*3
+(self.mul[k].to[Int](),self.mul[k+1].to[Int](),self.mul[k+2].to[Int]())
+}
+}
+// ---- drawing
+// Puts the pixels `a` to `b` of the row at `sb` (in the cel) in the frame at `db` (the same row's start, in the frame) in every plane but
+// the depth, which the caller wrote: a run of pixels is copied plane by plane.
+fn flush(mut frame:sprite.Frame,cel:sprite.Cel,lut:sprite.Lut,sb:Int,db:Int,a:Int,b:Int){
+let s0=sb+a
+let s1=sb+b
+let d0=db+a
+if lut.active{
+// a recolouring: pixel by pixel (measured: for a plain run a copy of each plane is faster than pixel stores, even for runs of 8)
+for i in 0..b-a{
+let s=s0+i
+let d=d0+i
+if lut.active{
+let m=cel.id.px[s].to[Int]()*3
+let r=(cel.albedo.px[s*4].to[Int]()*lut.mul[m].to[Int]()+32)>>6
+let g=(cel.albedo.px[s*4+1].to[Int]()*lut.mul[m+1].to[Int]()+32)>>6
+let bl=(cel.albedo.px[s*4+2].to[Int]()*lut.mul[m+2].to[Int]()+32)>>6
+frame.albedo.px[d*4]=(if r>255{255}else{r}).to[U8]()
+frame.albedo.px[d*4+1]=(if g>255{255}else{g}).to[U8]()
+frame.albedo.px[d*4+2]=(if bl>255{255}else{bl}).to[U8]()
+}else{
+frame.albedo.px[d*4]=cel.albedo.px[s*4]
+frame.albedo.px[d*4+1]=cel.albedo.px[s*4+1]
+frame.albedo.px[d*4+2]=cel.albedo.px[s*4+2]
+}
+frame.albedo.px[d*4+3]=cel.albedo.px[s*4+3]
+frame.normal.px[d*2]=cel.normal.px[s*2]
+frame.normal.px[d*2+1]=cel.normal.px[s*2+1]
+frame.ao.px[d]=cel.ao.px[s]
+frame.sky.px[d]=cel.sky.px[s]
+frame.emissive.px[d]=cel.emissive.px[s]
+frame.id.px[d]=cel.id.px[s]
+frame.coverage.px[d]=cel.coverage.px[s]
+}
+return
+}
+frame.albedo.px.copy_from(d0*4,cel.albedo.px,s0*4,s1*4)
+frame.normal.px.copy_from(d0*2,cel.normal.px,s0*2,s1*2)
+frame.ao.px.copy_from(d0,cel.ao.px,s0,s1)
+frame.sky.px.copy_from(d0,cel.sky.px,s0,s1)
+frame.emissive.px.copy_from(d0,cel.emissive.px,s0,s1)
+frame.id.px.copy_from(d0,cel.id.px,s0,s1)
+frame.coverage.px.copy_from(d0,cel.coverage.px,s0,s1)
+}
+// The depth units of `depth` metres.
+fn units(depth:Float)->Int{
+sprite.round_i(depth*2048.0)
+}
+// The draw: `dz` is the frame depth of the cel's origin in the depth units. Gives the number of pixels written.
+fn blit(mut frame:sprite.Frame,cel:sprite.Cel,x:Int,y:Int,dz:Int,lut:sprite.Lut)->Int{
+let x0=x-cel.px
+let y0=y-cel.py
+if cel.w==0 or x0>=frame.w or y0>=frame.h or x0+cel.w<=0 or y0+cel.h<=0{
+return 0
+}
+let r0=if y0<0{-y0}else{0}
+let r1=if cel.h>frame.h-y0{frame.h-y0}else{cel.h}
+let c0=if x0<0{-x0}else{0}
+let c1=if cel.w>frame.w-x0{frame.w-x0}else{cel.w}
+let k=dz-cel.dbase
+var n=0
+for r in r0..r1{
+var sx=cel.lo[r].to[Int]()
+if sx<c0{
+sx=c0
+}
+var ex=cel.hi[r].to[Int]()
+if ex>c1{
+ex=c1
+}
+if sx>=ex{
+continue
+}
+let sb=r*cel.w
+let db=(y0+r)*frame.w+x0
+var run=-1
+while sx<ex{
+let sd=cel.depth.px[sb+sx].to[Int]()
+var pass=false
+if sd!=0{
+var nd=sd+k
+if nd<1{
+nd=1
+}else if nd>65535{
+nd=65535
+}
+if nd>=frame.depth.px[db+sx].to[Int](){
+frame.depth.px[db+sx]=nd.to[U16]()
+pass=true
+}
+}
+if pass{
+if run<0{
+run=sx
+}
+}else if run>=0{
+sprite.flush(mut frame,cel,lut,sb,db,run,sx)
+n+=sx-run
+run=-1
+}
+sx+=1
+}
+if run>=0{
+sprite.flush(mut frame,cel,lut,sb,db,run,ex)
+n+=ex-run
+}
+}
+n
+}
+/// Draws `cel` into `frame` with its pivot at the pixel `x`, `y` and its origin at `depth` metres in the frame's camera (`cam.project(point).2`:
+/// metres from the frame's focus, larger is nearer). Only pixels where the cel is nearer than (or as near as) what the frame holds are written;
+/// the part outside the frame is cut. Gives the number of pixels written.
+pub fn draw(mut frame:sprite.Frame,cel:sprite.Cel,x:Int,y:Int,depth:Float)->Int{
+sprite.blit(mut frame,cel,x,y,sprite.units(depth),sprite.Lut.identity())
+}
+/// `draw`, the albedo recoloured through `lut`.
+pub fn draw_lut(mut frame:sprite.Frame,cel:sprite.Cel,x:Int,y:Int,depth:Float,lut:sprite.Lut)->Int{
+sprite.blit(mut frame,cel,x,y,sprite.units(depth),lut)
+}
+/// The pixel `x`, `y` of a frame and the depth in metres of a world point `(wx, wy, wz)` seen by the camera `cam` (the pivot lands on the
+/// pixel nearest the projected point).
+pub fn place(cam:art.Camera,wx:Float,wy:Float,wz:Float)->(Int,Int,Float){
+let p=cam.project(vec.Vec3.new(wx,wy,wz))
+(sprite.round_i(p.0),sprite.round_i(p.1),p.2)
+}
+// ---- batches
+/// One sprite to draw: the cel, the pixel of its pivot, its depth in metres and its recolouring.
+pub struct Item{
+pub cel:sprite.Cel
+pub x:Int
+pub y:Int
+pub depth:Float
+pub lut:sprite.Lut
+}
+impl sprite.Item{
+pub fn new(cel:sprite.Cel,x:Int,y:Int,depth:Float)->sprite.Item{
+sprite.Item{cel:cel,x:x,y:y,depth:depth,lut:sprite.Lut.identity()}
+}
+pub fn with_lut(self,lut:sprite.Lut)->sprite.Item{
+sprite.Item{cel:self.cel,x:self.x,y:self.y,depth:self.depth,lut:lut}
+}
+}
+/// Draws the items that touch the frame, the nearest first (a stable sort on the depth, nearest first: items of the same depth keep their
+/// order, and the pixels of what is behind are skipped by one comparison). Gives the number of items drawn and the number of pixels written.
+pub fn draw_many(mut frame:sprite.Frame,items:List[sprite.Item])->(Int,Int){
+var keep:List[sprite.Item]=[]
+for it in items{
+if it.cel.visible(it.x,it.y,frame.w,frame.h){
+keep.push(it)
+}
+}
+let order=keep.sort_by(|it|-sprite.units(it.depth))
+var n=0
+for it in order{
+n+=sprite.blit(mut frame,it.cel,it.x,it.y,sprite.units(it.depth),it.lut)
+}
+(order.len(),n)
+}
+// ---- clips and sets
+/// A clip: `frames` steps at `fps` a second, in `mode`; its cel of step `f` and direction `d` is the slot `first + f * dirs + d` of its set.
+pub struct Clip{
+pub name:Str
+pub fps:Float
+pub mode:Int
+pub frames:Int
+pub first:Int
+}
+impl sprite.Clip{
+/// The step shown `t` seconds after the clip started (`LOOP` repeats, `ONCE` stays on the last, `PINGPONG` goes forth and back without
+/// showing the ends twice).
+pub fn step(self,t:Float)->Int{
+if self.frames<=1 or t<=0.0{
+return 0
+}
+let k=(t*self.fps).floor().to[Int]()
+if self.mode==sprite.ONCE{
+return if k>=self.frames{self.frames-1}else{k}
+}
+if self.mode==sprite.PINGPONG{
+let period=2*self.frames-2
+let m=k%period
+return if m>=self.frames{period-m}else{m}
+}
+k%self.frames
+}
+/// The seconds of one pass of the clip.
+pub fn length(self)->Float{
+self.frames.to[Float]()/self.fps
+}
+}
+/// The cels of one kind of thing (a body, a tunic): `dirs` directions, clips, the cels of each. Made from sheets baked by `art.sheet`
+/// (`add_sheet`) or read from a container (`from_asset`), whose cels may be read when first used (`lazy`).
+pub struct SpriteSet{
+pub dirs:Int
+pub clips:List[sprite.Clip]
+pub cels:List[sprite.Cel]
+pub flips:List[sprite.Cel]
+pub frames:List[asset.Frame]
+pub src:Opt[asset.Asset]
+pub loads:Int
+pub failures:Int
+}
+impl sprite.SpriteSet{
+pub fn new(dirs:Int)->sprite.SpriteSet{
+sprite.SpriteSet{dirs:dirs,clips:[],cels:[],flips:[],frames:[],src:none,loads:0,failures:0}
+}
+/// Adds a clip of `cels` (step-major: `cels[f * dirs + d]`).
+pub fn add_clip(mut self,name:Str,fps:Float,mode:Int,cels:List[sprite.Cel])
+requires self.dirs>0 and cels.len()%self.dirs==0 and fps>0.0
+{
+let first=self.cels.len()
+for c in cels{
+self.cels.push(c)
+self.flips.push(sprite.Cel.empty())
+}
+self.clips.push(sprite.Clip{name:name,fps:fps,mode:mode,frames:cels.len()/self.dirs,first:first})
+}
+/// Adds the frames of a sheet baked by `art.sheet` as a clip (pose `p`, direction `d` is step `p`, direction `d`).
+pub fn add_sheet(mut self,name:Str,fps:Float,mode:Int,sh:art.Sheet){
+var cels:List[sprite.Cel]=[]
+for sp in sh.frames{
+cels.push(sprite.Cel.from_art(sp))
+}
+self.add_clip(name,fps,mode,cels)
+}
+/// The index of the clip called `name`, -1 if there is none.
+pub fn clip(self,name:Str)->Int{
+for i in 0..self.clips.len(){
+if self.clips[i].name==name{
+return i
+}
+}
+-1
+}
+/// The slot of the cel of step `f` and direction `d` of clip `c`.
+pub fn slot(self,c:Int,f:Int,d:Int)->Int{
+self.clips[c].first+f*self.dirs+d
+}
+/// The cel of step `f`, direction `d` of clip `c`, mirrored if `flip`. A cel that was not read yet is read now (a failure is counted in
+/// `failures` and the cel draws nothing); a mirrored cel is made once.
+pub fn cel(mut self,c:Int,f:Int,d:Int,flip:Bool)->sprite.Cel{
+let s=self.slot(c,f,d)
+if self.cels[s].w==0 and not self.frames.is_empty(){
+match self.src{
+some(a)=>{
+match sprite.cel_from_asset(a,self.frames[s],self.dirs){
+ok(cel)=>{
+self.cels[s]=cel
+self.loads+=1
+}
+err(_)=>{
+self.failures+=1
+}
+}
+}
+none=>{}
+}
+}
+if not flip{
+return self.cels[s]
+}
+if self.flips[s].w==0 and self.cels[s].w>0{
+self.flips[s]=self.cels[s].flip()
+}
+self.flips[s]
+}
+/// The cel of clip `c` `t` seconds after it started, as seen in direction `d`.
+pub fn cel_at(mut self,c:Int,t:Float,d:Int,flip:Bool)->sprite.Cel{
+let f=self.clips[c].step(t)
+self.cel(c,f,d,flip)
+}
+/// Reads every cel of clip `c` on all cores (the same cels as reading them one by one).
+pub fn preload(mut self,c:Int)->Res[(),Str]!async{
+let a=match self.src{
+some(a)=>a
+none=>return ok(())
+}
+var slots:List[Int]=[]
+let frames=self.frames
+let dirs=self.dirs
+let cl=self.clips[c]
+for s in cl.first..cl.first+cl.frames*self.dirs{
+if self.cels[s].w==0{
+slots.push(s)
+}
+}
+let parts=slots.par_map(|s|sprite.cel_from_asset(a,frames[s],dirs))
+for i in 0..slots.len(){
+match parts[i]{
+ok(cel)=>{
+self.cels[slots[i]]=cel
+self.loads+=1
+}
+err(e)=>return err(e)
+}
+}
+ok(())
+}
+/// Lets go of the cels of clip `c` (and their mirrors) that can be read again from the container; gives how many.
+pub fn evict(mut self,c:Int)->Int{
+if self.frames.is_empty(){
+return 0
+}
+var n=0
+let cl=self.clips[c]
+for s in cl.first..cl.first+cl.frames*self.dirs{
+if self.cels[s].w>0{
+self.cels[s]=sprite.Cel.empty()
+n+=1
+}
+self.flips[s]=sprite.Cel.empty()
+}
+n
+}
+/// How many cels are in memory.
+pub fn resident(self)->Int{
+var n=0
+for c in self.cels{
+if c.w>0{
+n+=1
+}
+}
+n
+}
+}
+// ---- containers
+/// The anchor that carries the depth of a cel's origin (`Cel.dbase`) in the container's frame table, in `x`.
+pub const DEPTH_ANCHOR:Str="depth"
+/// Puts the eight planes of a cel in a container as `name.albedo`, `name.normal`, `name.depth`, `name.ao`, `name.sky`, `name.emissive`, `name.id`,
+/// `name.coverage` and a frame of `object`, `clip` and `frame` (the cel's direction, pivot and anchors) with the anchor `depth` that holds the depth
+/// of its origin (without it a cel read back has `dbase` 0, which is right only for sprites whose focus is their origin). Gives the index of the frame.
+pub fn add_cel(mut w:asset.Writer,c:sprite.Cel,name:Str,object:Int,clip:Int,frame:Int)->Int{
+let ids=[w.add("{name}.albedo",c.albedo),w.add("{name}.normal",c.normal),w.add("{name}.depth",c.depth),w.add("{name}.ao",c.ao),w.add("{name}.sky",c.sky),w.add("{name}.emissive",c.emissive),w.add("{name}.id",c.id),w.add("{name}.coverage",c.coverage)]
+var anchors:List[asset.Anchor]=[]
+for a in c.anchors{
+if a.name!=sprite.DEPTH_ANCHOR{
+anchors.push(a)
+}
+}
+anchors.push(asset.Anchor{name:sprite.DEPTH_ANCHOR,x:c.dbase.to[Float](),y:0.0})
+w.add_frame(asset.Frame{object:object,clip:clip,dir:c.dir,frame:frame,pivot_x:c.pivot_x,pivot_y:c.pivot_y,planes:ids,anchors:anchors})
+w.frames.len()-1
+}
+/// `add_cel` of a baked sprite.
+pub fn add_sprite(mut w:asset.Writer,sp:art.Sprite,name:Str,object:Int,clip:Int,frame:Int)->Int{
+sprite.add_cel(mut w,sprite.Cel.from_art(sp),name,object,clip,frame)
+}
+/// Describes clip `clip` of `object` in the container's metadata: its name, speed (steps a second) and mode (`LOOP`, `ONCE`, `PINGPONG`).
+pub fn describe_clip(mut w:asset.Writer,object:Int,clip:Int,name:Str,fps:Float,mode:Int){
+w.set_meta("sprite.{object}.{clip}.name",name)
+w.set_meta("sprite.{object}.{clip}.fps","{(fps*100.0).round().to[Int]()}")
+w.set_meta("sprite.{object}.{clip}.mode",if mode==sprite.ONCE{"once"}else if mode==sprite.PINGPONG{"pingpong"}else{"loop"})
+}
+fn load8(a:asset.Asset,i:Int)->Res[plane.Plane[U8],Str]{
+if i<0{
+return err("a plane of the frame is missing")
+}
+match a.plane_u8(i){
+ok(p)=>ok(p)
+err(e)=>err("{e}")
+}
+}
+/// The cel of one frame of the container's table, taken with a camera of `dirs` directions (its eight planes are read now).
+pub fn cel_from_asset(a:asset.Asset,f:asset.Frame,dirs:Int)->Res[sprite.Cel,Str]{
+if f.planes.len()<8{
+return err("the frame has {f.planes.len()} planes, not 8")
+}
+let alb=sprite.load8(a,f.planes[asset.ALBEDO])?
+let nrm=sprite.load8(a,f.planes[asset.NORMAL])?
+let dep=match a.plane_u16(f.planes[asset.DEPTH]){
+ok(p)=>p
+err(e)=>return err("{e}")
+}
+let ao=sprite.load8(a,f.planes[asset.AO])?
+let sky=sprite.load8(a,f.planes[asset.SKY])?
+let em=sprite.load8(a,f.planes[asset.EMISSIVE])?
+let id=sprite.load8(a,f.planes[asset.ID])?
+let cov=sprite.load8(a,f.planes[asset.COVERAGE])?
+if alb.w!=dep.w or alb.h!=dep.h or nrm.w!=dep.w or ao.w!=dep.w or sky.w!=dep.w or em.w!=dep.w or id.w!=dep.w or cov.w!=dep.w or nrm.h!=dep.h or ao.h!=dep.h or sky.h!=dep.h or em.h!=dep.h or id.h!=dep.h or cov.h!=dep.h or alb.n!=4 or nrm.n!=2 or dep.n!=1{
+return err("the planes of the frame differ in size")
+}
+var dbase=0
+for an in f.anchors{
+if an.name==sprite.DEPTH_ANCHOR{
+dbase=sprite.round_i(an.x)
+}
+}
+ok(sprite.Cel.make(alb,nrm,dep,ao,sky,em,id,cov,f.pivot_x,f.pivot_y,dbase,f.dir,dirs,f.anchors))
+}
+fn mode_of(s:Str)->Int{
+if s=="once"{
+sprite.ONCE
+}else if s=="pingpong"{
+sprite.PINGPONG
+}else{
+sprite.LOOP
+}
+}
+/// The sprite set of `object` of a container: its frames, grouped in clips by `Frame.clip` (named, with a speed and a mode, by
+/// `describe_clip`, else `clipN` at 8 steps a second looping) and ordered by step and direction. With `lazy` no plane is read until its cel
+/// is first drawn (`SpriteSet.cel`, `preload`), else all are. `dirs` is the number of directions of the camera (8 for the first client).
+pub fn from_asset(a:asset.Asset,object:Int,dirs:Int,lazy:Bool)->Res[sprite.SpriteSet,Str]!async{
+let fr=a.region(object,1)
+if fr.is_empty(){
+return err("the container has no frame of object {object}")
+}
+var maxc=0
+for f in fr{
+if f.dir<0 or f.dir>=dirs{
+return err("a frame has the direction {f.dir}, not 0 to {dirs-1}")
+}
+maxc=math.max(maxc,f.clip)
+}
+var set=sprite.SpriteSet.new(dirs)
+for c in 0..maxc+1{
+var steps=0
+for f in fr{
+if f.clip==c{
+steps=math.max(steps,f.frame+1)
+}
+}
+if steps==0{
+continue
+}
+var table:List[Int]=[]
+for _ in 0..steps*dirs{
+table.push(-1)
+}
+for i in 0..fr.len(){
+if fr[i].clip==c{
+table[fr[i].frame*dirs+fr[i].dir]=i
+}
+}
+let first=set.cels.len()
+for k in 0..table.len(){
+if table[k]<0{
+return err("clip {c} of object {object} has no frame {k/dirs} in direction {k%dirs}")
+}
+set.frames.push(fr[table[k]])
+set.cels.push(sprite.Cel.empty())
+set.flips.push(sprite.Cel.empty())
+}
+let key="sprite.{object}.{c}"
+let name=a.meta("{key}.name").unwrap_or("clip{c}")
+let fps=a.meta("{key}.fps").unwrap_or("800").parse_int().unwrap_or(800).to[Float]()/100.0
+set.clips.push(sprite.Clip{name:name,fps:if fps>0.0{fps}else{8.0},mode:sprite.mode_of(a.meta("{key}.mode").unwrap_or("loop")),frames:steps,first:first})
+}
+set.src=some(a)
+if not lazy{
+for c in 0..set.clips.len(){
+match set.preload(c){
+ok(_)=>{}
+err(e)=>return err(e)
+}
+}
+}
+ok(set)
+}
+// ---- characters
+/// One layer of a character: a set of cels on the shared skeleton frame, its recolouring and a nudge of depth in metres.
+pub struct Part{
+pub name:Str
+pub set:sprite.SpriteSet
+pub lut:sprite.Lut
+pub bias:Float
+}
+/// A character: layers drawn in a fixed order (the first is the lowest layer; a later layer wins where the depths tie).
+pub struct Character{
+pub parts:List[sprite.Part]
+}
+impl sprite.Character{
+pub fn new()->sprite.Character{
+sprite.Character{parts:[]}
+}
+/// Adds a layer on top.
+pub fn add(mut self,name:Str,set:sprite.SpriteSet,lut:sprite.Lut){
+self.parts.push(sprite.Part{name:name,set:set,lut:lut,bias:0.0})
+}
+/// Sets the recolouring of the layer `name`.
+pub fn set_lut(mut self,name:Str,lut:sprite.Lut){
+for i in 0..self.parts.len(){
+if self.parts[i].name==name{
+self.parts[i].lut=lut
+}
+}
+}
+/// The items of the layers for clip `clip`, `t` seconds in, seen in direction `dir` (mirrored if `flip`), with the pivot at `x`, `y` and
+/// the origin `depth` metres deep: one for each layer that has the clip and touches a frame of `fw` by `fh` pixels (the others are
+/// culled), in layer order. Cels not read yet are read.
+pub fn items(mut self,clip:Str,t:Float,dir:Int,flip:Bool,x:Int,y:Int,depth:Float,fw:Int,fh:Int)->List[sprite.Item]{
+var out:List[sprite.Item]=[]
+for i in 0..self.parts.len(){
+let c=self.parts[i].set.clip(clip)
+if c<0{
+continue
+}
+let d=((dir%self.parts[i].set.dirs)+self.parts[i].set.dirs)%self.parts[i].set.dirs
+let cel=self.parts[i].set.cel_at(c,t,d,flip)
+if cel.visible(x,y,fw,fh){
+out.push(sprite.Item{cel:cel,x:x,y:y,depth:depth+self.parts[i].bias,lut:self.parts[i].lut})
+}
+}
+out
+}
+/// Draws the character into `frame` (`items`, then `draw_many`): gives the number of pixels written.
+pub fn draw(mut self,mut frame:sprite.Frame,clip:Str,t:Float,dir:Int,flip:Bool,x:Int,y:Int,depth:Float)->Int{
+let its=self.items(clip,t,dir,flip,x,y,depth,frame.w,frame.h)
+sprite.draw_many(mut frame,its).1
+}
+}
+/// The direction (0 to `dirs - 1`) of a sheet baked by `art.sheet` (a figure that faces +z, seen from the camera turned `dir * 360 / dirs`
+/// degrees clockwise from above) that shows a figure walking along `(dx, dz)` in the world as seen by the frame's camera in direction 0.
+pub fn heading(dx:Float,dz:Float,dirs:Int)->Int{
+let a=math.atan2(dx,dz)
+let k=sprite.round_i(-a/(math.TAU/dirs.to[Float]()))
+((k%dirs)+dirs)%dirs
+}

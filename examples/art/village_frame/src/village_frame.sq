@@ -1,0 +1,174 @@
+// A village drawn by the runtime compositor of `std.sprite`: a yurt, an anvil and a hearth of signed distance fields, baked once, a ground
+// filled by rule, and a walker (two layers, 8 directions, recoloured per villager) composed into art frames with a per-pixel depth test, so
+// that she is cut by the yurt where it is nearer and hides it where she is nearer. The frames are written as contact sheets.
+//
+//     siq run src/village_frame.sq [DIR]        the frames of the pixel look (320 x 180) and of the gouache look (640 x 360) at several
+//                                               places of the round, as village_pixel.png and village_gouache.png in DIR (default: here)
+//     siq run src/village_frame.sq depth [DIR]  the depth plane and the id plane of one frame, as village_depth.png and village_ids.png
+//     siq run src/village_frame.sq asset FILE   bakes the walker, writes it to a .sqa container, reads the sets back lazily and checks that
+//                                               the frame composed from the container is the frame composed from the bake
+//     siq run src/village_frame.sq bench        milliseconds per frame for 400 sprites (build it with `siq build`; the compositor is one core)
+//
+// Nothing here but the standard library.
+use std.io
+use std.fs
+use std.env
+use std.time
+use std.art
+use std.png
+use std.vec
+use std.asset
+use std.plane
+use std.sprite
+use pkg.village
+fn write(path:Str,img:png.Image)!fs{
+fs.write_bytes(path,png.encode(img).unwrap()).unwrap()
+}
+fn dir_arg(k:Int)->Str{
+let a=env.args()
+if a.len()>k{
+let d=a[k]
+if d.ends_with("/")or d.ends_with("\\"){d}else{"{d}/"}
+}else{
+""
+}
+}
+/// Distances along the round (metres) of the frames of the contact sheet: behind the yurt, past its right edge, behind the hearth, by the
+/// villager at the hearth, in front of the anvil, in front of the yurt.
+fn stops()->List[Float]{
+[3.0,5.5,8.5,14.0,22.0,40.0]
+}
+fn sheet(cfg:village.Cfg,cols:Int,take:Int,dir:Str)!io!fs!async{
+let v=village.build(cfg)
+var frames:List[sprite.Frame]=[]
+var vv=v
+for k in 0..take{
+frames.push(vv.frame(village.scene_at(stops()[k])))
+}
+let bg=if cfg.gouache{art.paper()}else{vec.Vec3.new(0.16,0.17,0.22)}
+write(dir+"village_{if cfg.gouache{"gouache"}else{"pixel"}}.png",art.contact_planes(frames.map(|f|f.albedo),cols,1,2,bg))
+for k in 0..frames.len(){
+io.print("frame {k}: {frames[k].crcs()}")
+}
+}
+fn run_frames()!io!fs!async{
+sheet(village.pixel_cfg(),2,6,dir_arg(0))
+sheet(village.gouache_cfg(),1,2,dir_arg(0))
+io.print("written to {dir_arg(0)}")
+}
+fn run_depth()!io!fs!async{
+var v=village.build(village.pixel_cfg())
+let f=v.frame(village.scene_at(7.5))
+write(dir_arg(1)+"village_depth.png",f.view("depth",2))
+write(dir_arg(1)+"village_ids.png",f.view("id",2))
+io.print("depth and id planes written to {dir_arg(1)}")
+}
+// The walker through a container: both layers' frames are written with `sprite.add_sprite` and read back lazily; the villager's frame composed from
+// the container is the one composed from the bake.
+fn run_asset(path:Str)!io!fs!async{
+let cfg=village.pixel_cfg()
+let sets=village.walker_sets(cfg)
+var w=asset.Writer.new()
+for layer in 0..2{
+for c in 0..sets[layer].clips.len(){
+let cl=sets[layer].clips[c]
+sprite.describe_clip(mut w,layer,c,cl.name,cl.fps,cl.mode)
+for f in 0..cl.frames{
+for d in 0..8{
+let cel=sets[layer].cels[cl.first+f*8+d]
+sprite.add_cel(mut w,cel,"layer{layer}/{cl.name}/{f}/{d}",layer,c,f)
+}
+}
+}
+}
+match asset_fs.write(path,w,asset.Opts.new()){
+ok(_)=>io.print("{w.plane_count()} planes, {w.frames.len()} frames written to {path}")
+err(e)=>{
+io.print("cannot write {path}: {e}")
+return
+}
+}
+match asset_fs.read(path){
+err(e)=>io.print("cannot read {path}: {e}")
+ok(a)=>{
+let back0=sprite.from_asset(a,0,8,true).unwrap()
+let back1=sprite.from_asset(a,1,8,true).unwrap()
+var v=village.build(cfg)
+let want=v.frame(village.scene_at(7.5))
+var c=sprite.Character.new()
+c.add("body",back0,v.walkers[0].parts[0].lut)
+c.add("gear",back1,v.walkers[0].parts[1].lut)
+v.walkers[0]=c
+let got=v.frame(village.scene_at(7.5))
+io.print("read back lazily: {v.walkers[0].parts[0].set.resident()} of {back0.cels.len()} cels of the body and {v.walkers[0].parts[1].set.resident()} of {back1.cels.len()} of the gear were needed for the frame; the frame from the container is {if got.same(want){"the same as"}else{"DIFFERENT from"}} the frame from the bake")
+}
+}
+}
+// Microseconds per frame of `items` over an empty frame: the best and the median of 101, with `draw_many` and with `draw` in the order given.
+fn measure(label:Str,w:Int,h:Int,items:List[sprite.Item])!io!time{
+var solid=0
+for it in items{
+solid+=it.cel.solid_count()
+}
+var f=sprite.Frame.new(w,h)
+var many:List[Int]=[]
+var each:List[Int]=[]
+var written=0
+for _r in 0..101{
+f.clear()
+let t0=time.now()
+let got=sprite.draw_many(mut f,items)
+many.push(time.elapsed(t0).nanos())
+written=got.1
+}
+for _r in 0..101{
+f.clear()
+let t0=time.now()
+for it in items{
+sprite.draw(mut f,it.cel,it.x,it.y,it.depth)
+}
+each.push(time.elapsed(t0).nanos())
+}
+let a=many.sorted()
+let b=each.sorted()
+io.print("{label} {w}x{h}: {items.len()} sprites, {solid} solid pixels, {written} written; draw_many best {a[0]/1000} us, median {a[50]/1000} us; draw in the given order best {b[0]/1000} us, median {b[50]/1000} us")
+}
+// 400 sprites: the cels of the walker (both layers, every direction and step) at places that run over the frame; and a mixed village of 360
+// walker layers, 30 anvils and 10 hearths. The depths run from -2.5 to 2.5 metres in no order.
+fn bench()!io!time!async{
+for g in 0..2{
+let cfg=if g==0{village.pixel_cfg()}else{village.gouache_cfg()}
+var v=village.build(cfg)
+var seed=12345
+var walkers:List[sprite.Item]=[]
+var mixed:List[sprite.Item]=[]
+for k in 0..400{
+seed=(seed*1103515245+12345)%2147483648
+let x=(seed/65536)%(cfg.w+40)-20
+seed=(seed*1103515245+12345)%2147483648
+let y=(seed/65536)%(cfg.h+40)
+let depth=((seed/7)%1000).to[Float]()/200.0-2.5
+let cel=v.walkers[0].parts[k%2].set.cel_at(1,(k%8).to[Float]()*0.1,k%8,false)
+walkers.push(sprite.Item.new(cel,x,y,depth))
+if k<360{
+mixed.push(sprite.Item.new(cel,x,y,depth))
+}else{
+mixed.push(sprite.Item.new(v.props[1+k%2],x,y,depth))
+}
+}
+measure("walkers",cfg.w,cfg.h,walkers)
+measure("mixed",cfg.w,cfg.h,mixed)
+}
+}
+pub fn main()!io!fs!env!time!async{
+let a=env.args()
+if a.len()>0 and a[0]=="depth"{
+run_depth()
+}else if a.len()>1 and a[0]=="asset"{
+run_asset(a[1])
+}else if a.len()>0 and a[0]=="bench"{
+bench()
+}else{
+run_frames()
+}
+}
