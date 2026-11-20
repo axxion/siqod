@@ -628,9 +628,9 @@ fn the_sprite_frames_are_the_same_on_wasm() {
     match runtime() {
         None => eprintln!("skipped: no WASI runtime (wasmtime or node)"),
         Some(cmd) => {
-            let ran = Command::new(&cmd[0]).args(&cmd[1..]).arg(&module).arg("tiny").output().unwrap();
+            let ran = Command::new(&cmd[0]).args(&cmd[1..]).arg(&module).arg("full").output().unwrap();
             assert_eq!((ran.status.code(), common::text(&ran.stderr)), (Some(0), String::new()));
-            assert_sprite(&common::text(&ran.stdout), 1, "wasm");
+            assert_sprite(&common::text(&ran.stdout), 2, "wasm");
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
