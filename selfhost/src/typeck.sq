@@ -127,6 +127,12 @@ pub call_want:Opt[types.Ty]
 pub call_bytes:Bool
 // The argument of `xs.sort_by(f)`, `min_by` or `max_by` when it takes two parameters: a comparator, not a key function (6.1m).
 pub call_cmp:Opt[ast.Expr]
+// The callee (by key) of a call statement whose value is thrown away: `xs.sort_by(f)` then sorts the list itself (6.1s).
+pub discard_call:Int
+// The values (by key) that unused variables are made from: their open types are not E0489 (W0001 says to remove them).
+pub unused_inits:List[Int]
+// The types of the program whose JSON form is being decided (a type may hold itself).
+pub json_seen:List[Int]
 // Changes of variables declared outside a closure (resolved when everything is checked: whether the closure is
 // an argument the callee does not keep decides if it is E0483), the calls that have a closure literal as an
 // argument, and the outer variables each closure changes through a cell (by the key of its body).
@@ -315,7 +321,7 @@ var locals:List[Opt[types.Ty]]=[]
 for _l in r.locals{
 locals.push(none)
 }
-Ck{cx:cx,uses:r.uses,rlocals:r.locals,vars:[],kinds:[],locals:locals,expr_types:Map.new(),recorded:[],fcx:[],method_modes:Map.new(),self_modes:Map.new(),method_targets:Map.new(),prop_calls:Map.new(),split_locals:[],promoted:[],try_convs:Map.new(),local_types:[],method_generics:[],pending:[],callee:none,closures:[],fn_decls:fn_decls,struct_decls:struct_decls,const_decls:const_decls,bail:false,private_seen:[],char_lits:Map.new(),opaque:[],checked:[],origin:none,bare:r.bare,bare_ok:Map.new(),never_vars:[],call_want:none,call_bytes:false,call_cmp:none,cap_changes:[],closure_calls:[],byref:Map.new(),scoped_changes:[],mixed_ops:cx.impls.any(|im|mixed_impl(im)),resolve_errors:r.findings.any(|f|not f.warning)}
+Ck{cx:cx,uses:r.uses,rlocals:r.locals,vars:[],kinds:[],locals:locals,expr_types:Map.new(),recorded:[],fcx:[],method_modes:Map.new(),self_modes:Map.new(),method_targets:Map.new(),prop_calls:Map.new(),split_locals:[],promoted:[],try_convs:Map.new(),local_types:[],method_generics:[],pending:[],callee:none,closures:[],fn_decls:fn_decls,struct_decls:struct_decls,const_decls:const_decls,bail:false,private_seen:[],char_lits:Map.new(),opaque:[],checked:[],origin:none,bare:r.bare,bare_ok:Map.new(),never_vars:[],call_want:none,call_bytes:false,call_cmp:none,discard_call:-1,unused_inits:[],json_seen:[],cap_changes:[],closure_calls:[],byref:Map.new(),scoped_changes:[],mixed_ops:cx.impls.any(|im|mixed_impl(im)),resolve_errors:r.findings.any(|f|not f.warning)}
 }
 // Whether a value of the type holds a mutable shared cell (`Shared`, `Atomic`, `Ref`, `Arena`, `Pool`) in it.
 fn holds_cell(cx:tyctx.Cx,t:types.Ty,depth:Int)->Bool{
@@ -761,6 +767,17 @@ _=>none
 none=>none
 }
 }
+// A variable nothing reads: the type of what it is made from may stay open (`var users = Map.new()`).
+fn note_unused_init(mut self,id:ast.Ident,init:ast.Expr){
+match self.local_id(id.span.lo){
+some(l)=>{
+if not self.rlocals[l].used{
+self.unused_inits.push(key(init.span.lo,init.span.hi))
+}
+}
+none=>{}
+}
+}
 fn set_local(mut self,id:ast.Ident,t:types.Ty){
 match self.local_id(id.span.lo){
 some(l)=>self.locals.set(l,some(t))
@@ -987,7 +1004,12 @@ _=>false
 }
 _=>false
 }
+match callee.kind{
+Field{..}=>self.discard_call=key(callee.span.lo,callee.span.hi)
+_=>{}
+}
 let t=self.check_expr(e,if is_asm{some(types.Ty.TUnit)}else{none})
+self.discard_call=-1
 self.pending.push(Pending.PDiscarded(t,e.span,self.cur_ret(),fixable))
 t
 }
@@ -1013,6 +1035,10 @@ some(d)=>t=d
 none=>{}
 }
 self.check_pat(pat,t)
+match pat.kind{
+Bind(id)=>self.note_unused_init(id,init)
+_=>{}
+}
 let simple=match pat.kind{
 Bind(_)=>true
 Wild=>true
@@ -1038,6 +1064,7 @@ self.cx.findings.push(d)
 self.set_local(name,types.Ty.TError)
 }else{
 self.set_local(name,declared.unwrap_or(t))
+self.note_unused_init(name,init)
 }
 }
 Assign{op,place,value}=>{
@@ -1494,7 +1521,20 @@ let id=match adt{
 some(x)=>x
 none=>{
 if exp!=types.Ty.TError{
+var known=false
+for k in 0..self.cx.adts.len(){
+if variant_of(self.cx.adts[k],vname).is_some(){
+known=true
+}
+}
+if known{
 self.err("E0409",span.lo,span.hi,"cannot tell which enum variant `{vname}` belongs to; qualify it: `Enum.{vname}`")
+}else{
+// `for L in 0..n`, `let N = 5`: a capital letter makes the name a variant, and none is called so.
+var d=diag.error("E0409",span.lo,span.hi,"`{vname}` is not a variable: a name that starts with a capital letter in a pattern is an enum variant, and no enum has `{vname}`")
+d.note("names of variables start with a lower case letter (`{vname.lower()}`); rename it where it is declared and everywhere it is used")
+self.cx.findings.push(d)
+}
 }
 return none
 }
@@ -3183,6 +3223,8 @@ let want_bytes=self.call_bytes
 self.call_bytes=false
 let cmp_arg=self.call_cmp
 self.call_cmp=none
+let discarded=self.discard_call==key(e.span.lo,e.span.hi)
+self.discard_call=-1
 let bt0=self.check_expr(base,none)
 let bt=self.shallow(bt0)
 // Struct field, unless this is a call and a method of that name exists.
@@ -3221,6 +3263,27 @@ method_name=cmp_method(method_name)
 }
 }
 none=>{}
+}
+// A copy-making method of a list called as a statement, on a variable: the list is what the writer means to
+// change (`out.sort_by(|a, b| ...)`, `xs.sorted()`), as `sort()` does (6.1s).
+if called and discarded and is_place(base){
+match bt{
+TBuiltin(List,_)=>{
+let m=in_place_twin(method_name)
+if m!=""{
+method_name=m
+}
+}
+_=>{}
+}
+}
+// `sort()` and `reverse()` of a value that is no variable (`m.keys().sort()`) would change a temporary: the list sorted
+// or reversed is the value (`sorted()`, `reversed()`), as models and other languages' habits have it (6.1s).
+if called and not discarded and not is_place(base)and(method_name=="sort"or method_name=="reverse"){
+match bt{
+TBuiltin(List,_)=>method_name=if method_name=="sort"{"sorted"}else{"reversed"}
+_=>{}
+}
 }
 match self.lookup_method(bt,method_name){
 some(hit)=>{
@@ -3831,7 +3894,25 @@ none=>{}
 }
 }
 let sh=self.show(t)
-self.err("E0419",iter.span.lo,iter.span.hi,"`{sh}` cannot be iterated with `for`")
+var d=diag.error("E0419",iter.span.lo,iter.span.hi,"`{sh}` cannot be iterated with `for`")
+// `for x in xs.sort()`: `sort()` and `reverse()` change a variable and give `()`; the copies are `sorted()` and `reversed()`.
+if t==types.Ty.TUnit{
+match iter.kind{
+Call{callee,..}=>{
+match callee.kind{
+Field{name,..}=>{
+if name.name=="sort"or name.name=="reverse"{
+d.note("`{name.name}()` changes the list in place and gives `()`; `{name.name}ed()` is the changed copy")
+d.fix(name.span.lo,name.span.hi,"{name.name}ed")
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
+self.cx.findings.push(d)
 types.Ty.TError
 }
 // ------------------------------------------------------------ traits & methods
@@ -3961,6 +4042,10 @@ return some(true)
 none=>{}
 }
 }
+// `@derive(Json)` is not needed: a struct or enum of the program whose parts have a JSON form has it (6.1s).
+if tr=="Json"and self.json_fields(id,args){
+return some(true)
+}
 some(false)
 }else{
 self.builtin_or_user_impl(t,tr)
@@ -3968,6 +4053,35 @@ self.builtin_or_user_impl(t,tr)
 }
 _=>self.builtin_or_user_impl(t,tr)
 }
+}
+// Whether every field of the struct or enum `id` of the program has a JSON form.
+fn json_fields(mut self,id:Int,args:List[types.Ty])->Bool{
+if self.json_seen.contains(id){
+return true
+}
+self.json_seen.push(id)
+let map=self.adt_map(id,args)
+var good=true
+match self.cx.adts[id].kind{
+StructKind(fs)=>{
+for f in fs{
+if self.implements(subst_map(f.ty,map),"Json")==some(false){
+good=false
+}
+}
+}
+EnumKind(vs)=>{
+for v in vs{
+for f in v.fields{
+if self.implements(subst_map(f.ty,map),"Json")==some(false){
+good=false
+}
+}
+}
+}
+}
+let _p=self.json_seen.pop()
+good
 }
 // What the language gives a built-in type, or an `impl` of the program (a trait of its own for `Int`, `Str`, a
 // list, a tuple: it is found by the head of the type, as for a struct).
@@ -4646,6 +4760,11 @@ return
 }
 none=>{}
 }
+// A `Str` error takes the text of any error that can be shown (`let text = fs.read_text(p)?` in `main() -> Res[(), Str]`).
+if e2==types.Ty.TStr and self.implements(e1,"Show")==some(true){
+let _c=self.try_convs.insert(key(span.lo,span.hi),(3,0,0))
+return
+}
 let a=self.cx.show(e1)
 let b=self.cx.show(e2)
 var d=diag.error("E0432",span.lo,span.hi,"`?` cannot convert error `{a}` into `{b}`")
@@ -5100,7 +5219,7 @@ let had_errors=self.resolve_errors or self.cx.findings.any(|f|not f.warning)
 for en in self.expr_types.entries(){
 let z=self.zonk(en.1)
 let _p=self.expr_types.insert(en.0,z)
-let open=if had_errors{none}else{self.open_var_inside(z,self.closures.contains(en.0))}
+let open=if had_errors or self.unused_inits.contains(en.0){none}else{self.open_var_inside(z,self.closures.contains(en.0))}
 match open{
 some(v)=>{
 if not open_seen.contains(v){
@@ -6114,6 +6233,37 @@ if name=="sort_by"or name=="sorted_by"{
 "max_cmp"
 }else{
 ""
+}
+}
+// The method that changes a list where `name` makes a changed copy, else "": the statement `xs.sort_by(f)` (6.1s).
+fn in_place_twin(name:Str)->Str{
+if name=="sort_by"or name=="sorted_by"or name=="sort_by_key"or name=="sorted_by_key"{
+"sort_by_mut"
+}else if name=="sort_cmp"{
+"sort_cmp_mut"
+}else if name=="sorted"{
+"sort"
+}else if name=="reversed"{
+"reverse"
+}else{
+""
+}
+}
+// Whether `e` names a place: a variable, `self`, or a field or an element of one.
+fn is_place(e:ast.Expr)->Bool{
+var root=e
+loop{
+match root.kind{
+Field{base:b,..}=>root=b
+TupleField{base:b,..}=>root=b
+Index{base:b,..}=>root=b
+_=>break
+}
+}
+match root.kind{
+Ident(_)=>true
+SelfValue=>true
+_=>false
 }
 }
 // Whether `e` has an identifier `n`.

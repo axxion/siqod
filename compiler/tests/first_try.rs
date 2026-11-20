@@ -33,6 +33,9 @@
 //! - `guesses_6_1r` (6.1r): an integer literal where a float is meant (`let a: Float = 3`, `a * 2`, `total += 1`), a local named `todo`,
 //!   `unreachable` or `size_of`, functions named like the private helpers of the library (`float_text`, `big_add`; also built and run for
 //!   `--target wasm`, `wasm.rs`); `tests` below: `"{}"`, a format spec (`{x:.2f}`), and what stays an error
+//! - `guesses_6_1s` (6.1s): `out.sort_by(..)`, `xs.sorted()` and `xs.reversed()` as statements change the variable, `m.keys().sort()` in a `for`,
+//!   a variant named `Neg`, `Show` or `Add`, `?` turning a `fs.Err`/`json.Err` into a `Str` error, `Json` without `@derive`, `n.to[Str]()` (also
+//!   built and run for `--target wasm`, `wasm.rs`); `tests` below: an unused `Map.new()`, a capital letter in `for L in ..`, `for x in xs.sort()`
 //! - `floats_6_1r` (6.1r): an integer literal as a float in a constant, a `requires`, a literal pattern, `comptime`, `some(1)`, a `Map` value (also on wasm)
 //! - `mixed_operators` (5.11a2): `pos += vel * dt`, `-dir`, `2.0 * v`, `v / 2.0`, `m * v`, `a * b` on matrices, `q * v`, and `Mul[Float]`,
 //!   `Mul[Money, Money] for Int`, `Neg` on types of the program
@@ -66,6 +69,7 @@ fn cases() -> Vec<(&'static str, &'static str, &'static str)> {
         ("guesses_6_1q", include_str!("first_try/guesses_6_1q.sq"), include_str!("first_try/guesses_6_1q.out")),
         ("guesses_6_1r", include_str!("first_try/guesses_6_1r.sq"), include_str!("first_try/guesses_6_1r.out")),
         ("floats_6_1r", include_str!("first_try/floats_6_1r.sq"), include_str!("first_try/floats_6_1r.out")),
+        ("guesses_6_1s", include_str!("first_try/guesses_6_1s.sq"), include_str!("first_try/guesses_6_1s.out")),
         ("mixed_operators", include_str!("first_try/mixed_operators.sq"), include_str!("first_try/mixed_operators.out")),
         ("fixed_arrays", include_str!("first_try/fixed_arrays.sq"), include_str!("first_try/fixed_arrays.out")),
     ]
@@ -75,7 +79,7 @@ fn cases() -> Vec<(&'static str, &'static str, &'static str)> {
 #[test]
 fn the_guesses_check_with_zero_diagnostics() {
     for (name, src, _) in cases() {
-        if ["auto_use", "partial_effects", "bare_variant", "to_str", "closure_outer_vars", "discarded_values", "guesses_6_1l", "comparators_6_1m", "guesses_6_1n", "guesses_6_1o", "guesses_6_1p", "guesses_6_1q", "guesses_6_1r", "floats_6_1r", "mixed_operators", "fixed_arrays"].contains(&name) {
+        if ["auto_use", "partial_effects", "bare_variant", "to_str", "closure_outer_vars", "discarded_values", "guesses_6_1l", "comparators_6_1m", "guesses_6_1n", "guesses_6_1o", "guesses_6_1p", "guesses_6_1q", "guesses_6_1r", "floats_6_1r", "guesses_6_1s", "mixed_operators", "fixed_arrays"].contains(&name) {
             let found = common::findings(&src.replace("
 ", "
 "));
@@ -578,7 +582,10 @@ fn what_6_1o_warns_about_and_what_stays_an_error() {
     // e05#3: only a text key makes a JSON object; e05#2: a struct with no derive has no JSON form.
     let c = ws("@derive(Json)\nstruct D {\n    m: Map[Int, Int],\n}\n\nfn main() {\n    print(1)\n}\n");
     assert_eq!(c, vec!["E0428".to_string()], "{c:?}");
+    // (6.1s: a struct whose fields all have a JSON form has it without the derive.)
     let c = ws("struct D {\n    n: Int,\n}\n\nfn main() {\n    let d: D = json.decode(\"1\").unwrap()\n    print(d.n)\n}\n");
+    assert!(c.is_empty(), "{c:?}");
+    let c = ws("struct D {\n    m: Map[Int, Int],\n}\n\nfn main() {\n    let d: D = json.decode(\"1\").unwrap()\n    print(d.m.len())\n}\n");
     assert!(c.contains(&"E0428".to_string()), "{c:?}");
 }
 
@@ -588,21 +595,23 @@ fn what_6_1o_warns_about_and_what_stays_an_error() {
 #[test]
 fn what_6_1p_fixes_and_what_stays_an_error() {
     let ws = |src: &str| common::codes(src);
-    // The fix is safe (it applies without `--all`) and inserts the derive above the struct.
-    let src = "use std.json\n\nstruct Out {\n    error: Str,\n}\n\nfn main() {\n    print(json.encode(Out { error: \"x\" }))\n}\n";
+    // 6.1s: the derive is not needed for `Json`: no diagnostic, and the text is the same as with it. The fix of 6.1p stays for the other traits.
+    for src in [
+        "use std.json\n\nstruct Out {\n    error: Str,\n}\n\nfn main() {\n    print(json.encode(Out { error: \"x\" }))\n}\n",
+        "use std.json\n\n@derive(Eq)\nstruct Out {\n    error: Str,\n}\n\nfn main() {\n    print(json.encode(Out { error: \"x\" }))\n}\n",
+        "use std.json\n\nstruct In {\n    n: Int,\n}\n\n@derive(Json)\nstruct Out {\n    inner: In,\n}\n\nfn main() {\n    print(json.encode(Out { inner: In { n: 1 } }))\n}\n",
+        "use std.json\n\nenum Kind {\n    A,\n    B(Int),\n}\n\nstruct Out {\n    k: List[Kind],\n    next: Opt[Str],\n}\n\nfn main() {\n    print(json.encode(Out { k: [Kind.A, Kind.B(2)], next: none }))\n}\n",
+    ] {
+        assert!(common::codes(src).is_empty(), "{src}");
+        assert!(common::interp(src).unwrap().contains('"'), "{src}");
+    }
+    // A type that has no JSON form is still E0428, and no derive is offered.
+    let src = "use std.json\n\nstruct Out {\n    m: Map[Int, Int],\n}\n\nfn main() {\n    print(json.encode(Out { m: Map.new() }))\n}\n";
+    assert_eq!(common::codes(src), vec!["E0428".to_string()]);
+    // The fix on a struct that lacks another derive: `Eq`.
+    let src = "struct Out {\n    error: Str,\n}\n\nfn main() {\n    let a = Out { error: \"x\" }\n    print(a == a)\n}\n";
     let d = common::check_json(src);
-    assert_eq!(d.len(), 1, "{d:?}");
-    assert_eq!(common::first_fix(&d[0]), "@derive(Json)\n");
-    // A struct that has a derive gets `, Json` inside it.
-    let src = "use std.json\n\n@derive(Eq)\nstruct Out {\n    error: Str,\n}\n\nfn main() {\n    print(json.encode(Out { error: \"x\" }))\n}\n";
-    let d = common::check_json(src);
-    assert_eq!(d.len(), 1, "{d:?}");
-    assert_eq!(common::first_fix(&d[0]), ", Json");
-    // A field whose type is a struct of the program that lacks the derive: the fix is on that struct.
-    let src = "use std.json\n\nstruct In {\n    n: Int,\n}\n\n@derive(Json)\nstruct Out {\n    inner: In,\n}\n\nfn main() {\n    print(json.encode(Out { inner: In { n: 1 } }))\n}\n";
-    let d = common::check_json(src);
-    assert_eq!(d.len(), 1, "{d:?}");
-    assert_eq!(common::first_fix(&d[0]), "@derive(Json)\n");
+    assert!(!d.is_empty(), "{d:?}");
     // `asm`: a function, a struct and a local of the program; the inline-asm call is still the built-in one.
     assert_eq!(ws("fn asm(a: Int) -> Int {\n    a + 1\n}\n\nfn main() {\n    print(asm(1))\n}\n"), Vec::<String>::new());
     assert_eq!(ws("fn main() {\n    var asm = 2\n    asm += 1\n    print(asm)\n}\n"), Vec::<String>::new());
@@ -780,4 +789,28 @@ fn functions_named_like_the_helpers_of_the_library_build_and_run() {
         let _ = std::fs::remove_dir_all(exe.parent().unwrap());
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), want.to_string(), "{}", String::from_utf8_lossy(&out.stderr));
     }
+}
+
+/// 6.1s: a variable nothing reads needs no type (the warning says to remove it), a capital letter makes a name a variant (E0409 says so),
+/// and `for x in xs.sort()` on a variable gives the fix `sorted`.
+#[test]
+fn what_6_1s_accepts_and_explains() {
+    let c = common::codes("fn main() {\n    var users = Map.new()\n    print(1)\n}\n");
+    assert_eq!(c, vec!["W0001".to_string()], "{c:?}");
+    // Filled later in a closure: the type follows from the use.
+    let c = common::codes("fn main() {\n    var users = Map.new()\n    [1, 2].for_each(|n| users.insert(n, \"x\"))\n    print(users.len())\n}\n");
+    assert!(c.is_empty(), "{c:?}");
+    let (ok, msg) = common::check("fn main() {\n    for L in 0..3 {\n        print(L)\n    }\n}\n");
+    assert!(!ok);
+    assert!(msg.contains("E0409") && msg.contains("is not a variable") && msg.contains("(`l`)"), "{msg}");
+    let (ok, msg) = common::check("fn main() {\n    var xs = [3, 1, 2]\n    for x in xs.sort() {\n        print(x)\n    }\n}\n");
+    assert!(!ok);
+    assert!(msg.contains("E0419") && msg.contains("sorted"), "{msg}");
+    // A statement on something that is no variable stays a call whose copy is dropped; a user type's own `sort_by` is not touched.
+    let c = common::codes("struct Q {\n    n: Int,\n}\n\nimpl Q {\n    fn sort_by(self, k: |Int| -> Int) -> Int {\n        k(self.n)\n    }\n}\n\nfn main() {\n    let q = Q { n: 3 }\n    q.sort_by(|x| x)\n    print(q.n)\n}\n");
+    assert!(c.is_empty(), "{c:?}");
+    // A parameter that is not `mut` is still reported, with the name of the method the writer used.
+    let (ok, msg) = common::check("fn f(xs: List[Int]) -> List[Int] {\n    xs.sort_by(|a| a)\n    xs\n}\n\nfn main() {\n    print(f([2, 1]))\n}\n");
+    assert!(!ok);
+    assert!(msg.contains("E0426") && msg.contains("`sort_by` changes `xs`"), "{msg}");
 }

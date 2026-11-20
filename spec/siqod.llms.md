@@ -189,7 +189,7 @@ ok(lines[0])
 ```
 
 - Failure is `Res[T, E]` or `Opt[T]`; there are no exceptions.
-- `?` returns early with the error (in a function returning `Res`) or `none` (returning `Opt`).
+- `?` returns early with the error (in a function returning `Res`) or `none` (returning `Opt`); where the error type is `Str`, any error that can be shown becomes its text. `@derive(Json)` is not needed: a type whose parts have a JSON form has one.
 - `x.unwrap()`, `x.expect("why")` panic on failure (`!panic` is inferred); `unwrap_or(d)` does not.
 - An `Opt` or `Res` is not put into text or `print`ed (E0482): write `"{x.unwrap_or(0)}"` or `"{x.show()}"` (`some(3)`). A method of the `T` inside needs `.unwrap()` or `?` first.
 - An unused `Res` is an error: handle it, use `?`, or write `let _ = f()`.

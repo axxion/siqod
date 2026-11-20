@@ -300,6 +300,24 @@ fn the_6_1r_first_try_program_runs_on_wasm() {
     }
 }
 
+/// 6.1s: statements that sort the variable, `keys().sort()`, variants named `Neg` and `Show`, `?` into a `Str`, `Json` without `@derive` and `n.to[Str]()`: the first-try
+/// program of the item builds as a module and, with a runtime, prints what the interpreter prints.
+#[test]
+fn the_6_1s_first_try_program_runs_on_wasm() {
+    let src = include_str!("first_try/guesses_6_1s.sq").replace("\r\n", "\n");
+    let want = include_str!("first_try/guesses_6_1s.out").replace("\r\n", "\n");
+    let bytes = module("guesses_6_1s.sq", &src).expect("it has a main").unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(well_formed(&bytes));
+    if let Some(cmd) = runtime() {
+        let dir = common::scratch("first-try-6-1s-wasm");
+        let path = dir.join("guesses_6_1s.wasm");
+        std::fs::write(&path, &bytes).unwrap();
+        let out = Command::new(&cmd[0]).args(&cmd[1..]).arg(&path).output().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), want, "{}", String::from_utf8_lossy(&out.stderr));
+    }
+}
+
 /// 6.1r: integer literals as floats in constants, `requires`, patterns and `comptime`: the first-try program of the item builds as a module and, with a
 /// runtime, prints what the interpreter prints.
 #[test]
