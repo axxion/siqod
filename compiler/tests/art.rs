@@ -189,6 +189,7 @@ fn the_goldens_are_what_the_python_mirrors_write() {
     assert_eq!(run("golden_noise.py", Some("small")).lines().map(String::from).collect::<Vec<_>>(), lines_of("expected_noise_small.txt"));
     assert_eq!(run("golden_sdf.py", Some("small")).lines().map(String::from).collect::<Vec<_>>(), lines_of("expected_sdf_small.txt"));
     assert_eq!(run("golden_sdf.py", None).lines().map(String::from).collect::<Vec<_>>(), lines_of("expected_sdf.txt"));
+    assert_eq!(run("golden_surf.py", None).lines().map(String::from).collect::<Vec<_>>(), lines_of("expected_surf.txt"));
 }
 
 /// The object tasks of the first-try measurement of `std.sdf` (`bench/art/sdf_tasks`): `tasks.json` is what `make_tasks.py`
@@ -216,4 +217,98 @@ fn the_sdf_object_tasks_are_current_and_gradable() {
         .unwrap();
     let out = common::text(&o.stdout);
     assert!(o.status.success() && out.contains("self-test: ok"), "{out}\n{}", String::from_utf8_lossy(&o.stderr));
+}
+
+// ---- `std.surf` (5.11d): surfels, meshes and the light bake. `src/surf_main.sq` prints the lines of `src/surf_lines.sq`:
+// the first twelve are what the Python mirror computes (`expected_surf.txt`, checked above against `golden_surf.py`), the
+// rest, with `full`, a finer forge scene (`expected_surf_full.txt`, recorded from the native run and equal on `wasm` and for
+// every number of threads).
+
+fn assert_surf(out: &str, full: bool, what: &str) {
+    let mut want = lines_of("expected_surf.txt");
+    if full {
+        want.extend(lines_of("expected_surf_full.txt"));
+    }
+    assert_eq!(out.lines().collect::<Vec<_>>(), want.iter().map(String::as_str).collect::<Vec<_>>(), "{what}: the surfaces differ from the reference");
+}
+
+#[test]
+fn the_surf_properties_hold() {
+    let dir = package("art-surf-props");
+    let o = common::siq_in(&dir, &["test", "src/surf_props.sq"]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
+    assert!(o.stdout.contains(" passed, 0 failed"), "{}", o.stdout);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_surf_numbers_are_the_python_mirrors_in_the_interpreter() {
+    let dir = package("art-surf-interp");
+    let o = common::siq_in(&dir, &["run", "src/surf_main.sq"]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""));
+    assert_surf(&o.stdout, false, "interpreter");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn the_surf_numbers_are_the_same_natively_for_every_number_of_threads() {
+    let dir = package("art-surf-native");
+    let exe = dir.join(if cfg!(windows) { "surf.exe" } else { "surf" });
+    let o = common::siq_in(&dir, &["build", "src/surf_main.sq", "-o", &exe.to_string_lossy(), "--check-leaks"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    for threads in ["1", "2", "8"] {
+        let ran = common::output_within(Command::new(&exe).arg("full").env("SIQ_THREADS", threads)).unwrap();
+        assert_eq!((ran.status.code(), String::from_utf8_lossy(&ran.stderr).into_owned()), (Some(0), String::new()), "{threads} threads");
+        assert_surf(&common::text(&ran.stdout), true, &format!("native, {threads} threads"));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_surf_numbers_are_the_same_on_wasm() {
+    let dir = package("art-surf-wasm");
+    let module = dir.join("surf.wasm");
+    let o = common::siq_in(&dir, &["build", "src/surf_main.sq", "--target", "wasm", "-o", &module.to_string_lossy(), "--check-leaks"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    match runtime() {
+        None => eprintln!("skipped: no WASI runtime (wasmtime or node)"),
+        Some(cmd) => {
+            let ran = Command::new(&cmd[0]).args(&cmd[1..]).arg(&module).arg("full").output().unwrap();
+            assert_eq!((ran.status.code(), common::text(&ran.stderr)), (Some(0), String::new()));
+            assert_surf(&common::text(&ran.stdout), true, "wasm");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The forge-like scene of the demo `examples/art/forge_surfels` is the one of the tests, file for file.
+#[test]
+fn the_forge_demo_has_the_scene_of_the_tests() {
+    let root = common::root();
+    let a = std::fs::read(root.join("compiler/tests/art/src/forge.sq")).unwrap();
+    let b = std::fs::read(root.join("examples/art/forge_surfels/src/forge.sq")).unwrap();
+    assert!(a == b, "examples/art/forge_surfels/src/forge.sq is not compiler/tests/art/src/forge.sq: copy it");
+}
+
+/// The demo `examples/art/forge_surfels` draws the baked forge scene (surfels, orthographic splat into a `gfx.Canvas`, a PNG by
+/// `std.png`): its small picture is the golden `tests/art/golden/forge_surfels_small.png`, byte for byte, whatever the number
+/// of threads. `siq run src/main.sq small ../../../compiler/tests/art/golden/forge_surfels_small.png` in the demo's directory
+/// rewrites the golden: an update is a decision, reviewed as an image.
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn the_forge_picture_is_the_golden_png() {
+    let dir = common::scratch("art-forge-demo");
+    copy(&common::root().join("examples/art/forge_surfels"), &dir);
+    let exe = dir.join(if cfg!(windows) { "forge.exe" } else { "forge" });
+    let o = common::siq_in(&dir, &["build", "src/main.sq", "-o", &exe.to_string_lossy(), "--check-leaks"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    let want = std::fs::read(common::root().join("compiler/tests/art/golden/forge_surfels_small.png")).unwrap();
+    for threads in ["1", "8"] {
+        let png = dir.join(format!("small-{threads}.png"));
+        let ran = common::output_within(Command::new(&exe).args(["small", &png.to_string_lossy()]).env("SIQ_THREADS", threads)).unwrap();
+        assert_eq!((ran.status.code(), String::from_utf8_lossy(&ran.stderr).into_owned()), (Some(0), String::new()), "{threads} threads");
+        assert!(std::fs::read(&png).unwrap() == want, "the picture of {threads} threads is not the golden PNG");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

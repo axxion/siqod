@@ -1,0 +1,359 @@
+// Properties of `std.surf` (5.11d): what holds for every surfel, mesh and bake, checked on balls, a ball over a slab and the
+// forge-like scene. `siq test src/surf_props.sq` in this directory (the interpreter).
+use std.math
+use std.vec
+use std.sdf
+use std.surf
+use pkg.gen
+use pkg.forge
+
+fn near(a: Float, b: Float, eps: Float) -> Bool {
+    (a - b).abs() <= eps
+}
+
+fn v3(x: Float, y: Float, z: Float) -> vec.Vec3 {
+    vec.Vec3.new(x, y, z)
+}
+
+fn same(a: Buf[F64], b: Buf[F64]) -> Bool {
+    if a.len() != b.len() {
+        return false
+    }
+    var ok = true
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            ok = false
+        }
+    }
+    ok
+}
+
+test "a record has 20 numbers and the offsets name them without overlap" {
+    assert surf.STRIDE == 20
+    let offsets = [surf.POS, surf.NRM, surf.CURV, surf.RADIUS, surf.MAT, surf.OTHER, surf.BLEND, surf.OBJ, surf.AO, surf.SKY, surf.UP, surf.LIGHT, surf.KIND]
+    var seen: List[Int] = []
+    for o in offsets {
+        assert o >= 0 and o < 20
+        assert not seen.contains(o)
+        seen.push(o)
+    }
+    assert surf.LIGHT + 4 == surf.KIND
+}
+
+test "surfels lie on the surface, face outward, curve like a sphere and keep their distance" {
+    let r = 1.3
+    let cell = 0.15
+    let s = surf.surfels(sdf.sphere(r), cell, 11)
+    let area = 4.0 * math.PI * r * r
+    let per_cell = s.n.to[Float]() * cell * cell / area
+    assert per_cell > 0.7 and per_cell < 1.4
+    var min2 = 1.0e9
+    for i in 0..s.n {
+        let p = s.pos(i)
+        assert near(p.length(), r, 0.05 * cell)
+        let n = s.normal(i)
+        assert near(n.length(), 1.0, 1e-9)
+        assert n.dot(p) / p.length() > 0.9999
+        assert near(s.get(i, surf.CURV), 1.0 / r, 0.03)
+        assert s.get(i, surf.KIND) == 0.0
+        assert near(s.get(i, surf.RADIUS), 0.75 * cell, 1e-15)
+        assert s.get(i, surf.AO) == 1.0 and s.get(i, surf.LIGHT) == 0.0
+    }
+    // no two closer than the spacing (every pair, on a part of the sphere)
+    for i in 0..s.n {
+        let p = s.pos(i)
+        if p.y > 0.9 {
+            for j in (i + 1)..s.n {
+                let q = s.pos(j)
+                if q.y > 0.9 {
+                    let d = p.distance(q)
+                    if d < min2 {
+                        min2 = d
+                    }
+                }
+            }
+        }
+    }
+    assert min2 >= 0.6 * cell
+    // no holes: every direction has a surfel within a cell and a quarter
+    var rng = gen.Split.new(5)
+    for _ in 0..200 {
+        let a = ((rng.next() >> 11).to[Float]() * 1.1102230246251565e-16) * 2.0 - 1.0
+        let b = ((rng.next() >> 11).to[Float]() * 1.1102230246251565e-16) * 2.0 * math.PI
+        let rr = math.sqrt(1.0 - a * a)
+        let target = v3(r * rr * math.cos(b), r * a, r * rr * math.sin(b))
+        var best = 1.0e9
+        for i in 0..s.n {
+            let d = s.pos(i).distance(target)
+            if d < best {
+                best = d
+            }
+        }
+        assert best < 1.25 * cell
+    }
+}
+
+test "the seed moves the points, the same seed gives the same bytes, threads change nothing" {
+    let ball = forge.statue()
+    let a = surf.surfels(ball, 0.15, 4)
+    let b = surf.surfels_serial(ball, 0.15, 4)
+    let c = surf.surfels(ball, 0.15, 5)
+    assert a.n == b.n and a.n > 150
+    assert same(a.data, b.data)
+    assert not same(a.data, c.data)
+    assert near(c.n.to[Float](), a.n.to[Float](), 0.1 * a.n.to[Float]())
+    let m = surf.mesh(ball, 0.15)
+    let n = surf.mesh_serial(ball, 0.15)
+    assert m.n == n.n and m.tris == n.tris and same(m.data, n.data)
+    let sc = forge.scene()
+    let x = sc.surfels(0.8, 1).bake(sc)
+    let y = sc.surfels_serial(0.8, 1).bake_serial(sc)
+    assert x.n == y.n and same(x.data, y.data)
+}
+
+test "an object with two materials gives surfels with both, and the blend on the seam" {
+    let a = sdf.sphere(0.8).at(-0.5, 0.0, 0.0).material(1)
+    let b = sdf.sphere(0.8).at(0.5, 0.0, 0.0).material(2)
+    let s = surf.surfels(a.smooth_union(b, 0.5), 0.1, 2)
+    var ones = 0
+    var twos = 0
+    var seam = 0
+    for i in 0..s.n {
+        let m = s.get(i, surf.MAT)
+        if m == 1.0 {
+            ones += 1
+        }
+        if m == 2.0 {
+            twos += 1
+        }
+        let w = s.get(i, surf.BLEND)
+        assert w >= 0.0 and w <= 0.5
+        if w > 0.05 {
+            seam += 1
+            assert s.get(i, surf.OTHER) != s.get(i, surf.MAT)
+        }
+    }
+    assert ones > 100 and twos > 100 and seam > 10
+    assert near(ones.to[Float](), twos.to[Float](), 0.2 * ones.to[Float]())
+}
+
+test "the scene distance is the nearest object's, and its objects are marked in order" {
+    // exact shapes: a box not nearer than the best distance holds no nearer object, so skipping it changes nothing
+    let parts = [sdf.cube(2.0, 0.2, 2.0), sdf.sphere(0.5).at(0.0, 1.0, 0.0), sdf.cylinder(0.3, 0.8).at(3.0, 0.8, 1.0), sdf.cube(0.4, 0.4, 0.4).at(-3.0, 0.4, -1.0), sdf.sphere(0.3).at(2.0, 3.0, -2.0)]
+    var sc = surf.Scene.new()
+    for o in parts {
+        sc = sc.add(o)
+    }
+    var rng = gen.Split.new(3)
+    for _ in 0..500 {
+        let x = ((rng.next() >> 11).to[Float]() * 1.1102230246251565e-16) * 10.0 - 5.0
+        let y = ((rng.next() >> 11).to[Float]() * 1.1102230246251565e-16) * 5.0 - 1.0
+        let z = ((rng.next() >> 11).to[Float]() * 1.1102230246251565e-16) * 10.0 - 5.0
+        let p = v3(x, y, z)
+        var best = 1.0e30
+        for o in parts {
+            let d = o.dist(p)
+            if d < best {
+                best = d
+            }
+        }
+        assert sc.dist(p) == best
+    }
+    assert surf.Scene.new().dist(v3(0.0, 0.0, 0.0)) > 1.0e20
+    // the elements come object by object, each marked with its index
+    let f = forge.scene()
+    let s = f.surfels(0.35, 9)
+    var last = -1.0
+    for i in 0..s.n {
+        let o = s.get(i, surf.OBJ)
+        assert o >= last
+        last = o
+    }
+    assert last >= 9.0 and last <= 11.0
+}
+
+test "ambient occlusion has the closed form of its probes: a point under a ball over a slab" {
+    // slab: the plane y = 0 (|x|, |z| < 3); ball: radius 0.5 at (0, 1.5, 0); a probe at height h over (x, 0, 0) sees the
+    // distance min(h, |(x, h - 1.5)| - 0.5)
+    let slab = sdf.cube(3.0, 0.5, 3.0).at(0.0, -0.5, 0.0)
+    let sc = surf.Scene.new().add(slab).add(sdf.sphere(0.5).at(0.0, 1.5, 0.0))
+    let xs = [0.0, 0.3, 0.8, 1.5, 2.5]
+    var d: Buf[F64] = Buf.new(xs.len() * 20)
+    for i in 0..xs.len() {
+        d[i * 20] = xs[i]
+        d[i * 20 + 4] = 1.0
+        d[i * 20 + 7] = 0.05
+    }
+    let b = surf.Surfels { n: xs.len(), cell: 0.1, data: d }.bake(sc)
+    for i in 0..xs.len() {
+        var occ = 0.0
+        for k in 1..6 {
+            let h = 0.6 * k.to[Float]() / 5.0
+            let ball = math.sqrt(xs[i] * xs[i] + (h - 1.5) * (h - 1.5)) - 0.5
+            let dd = if ball < h { ball } else { h }
+            let t = (h - dd) / h
+            occ += if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+        }
+        assert near(b.get(i, surf.AO), 1.0 - occ / 5.0, 1e-12)
+    }
+    // far from the ball nothing shuts the probes, under it some do
+    assert b.get(4, surf.AO) == 1.0
+    assert b.get(0, surf.AO) < 0.95
+    // a point in a groove: the corner of two slabs, both walls at 0.2 from the point, is occluded by the probes that pass them
+    let wall = sdf.cube(0.5, 1.0, 3.0).at(-0.7, 1.0, 0.0)
+    let gsc = surf.Scene.new().add(slab).add(wall)
+    var g: Buf[F64] = Buf.new(20)
+    g[0] = -0.2
+    g[4] = 1.0
+    g[7] = 0.05
+    let gb = surf.Surfels { n: 1, cell: 0.1, data: g }.bake(gsc)
+    // wall face at x = -0.2: the point touches it; probes at h see min(h, 0.0 ...) = distance to the wall = 0
+    assert gb.get(0, surf.AO) < 0.01
+}
+
+test "a lone ball is open everywhere, but its underside cannot see up and the light only reaches its upper half" {
+    let ball = sdf.sphere(1.0)
+    let sc = surf.Scene.new().add(ball).light(0.0, 6.0, 0.0, 8.0)
+    let s = surf.surfels(ball, 0.15, 1).bake(sc)
+    var up_seen = 0
+    var up_blind = 0
+    var lit = 0
+    var shaded = 0
+    for i in 0..s.n {
+        assert s.get(i, surf.AO) > 1.0 - 1e-9
+        let ny = s.normal(i).y
+        let up = s.get(i, surf.UP)
+        let l = s.get(i, surf.LIGHT)
+        assert up >= 0.0 and up <= 1.0 and l >= 0.0 and l <= 1.0
+        assert s.get(i, surf.LIGHT + 1) == 0.0
+        if ny < -0.6 {
+            assert up == 0.0
+            up_blind += 1
+        }
+        if ny > 0.3 {
+            assert up == 1.0
+            up_seen += 1
+        }
+        // the light at 6 above the centre touches the ball at the circle where the normal's y is 1/6: above it, in the light
+        if ny > 0.25 {
+            assert l == 1.0
+            lit += 1
+        }
+        if ny < -0.6 {
+            assert l == 0.0
+            shaded += 1
+        }
+        // an element facing the sky is as open to it as to the zenith: the sky is up
+        assert s.get(i, surf.SKY) == up
+    }
+    assert up_seen > 100 and up_blind > 100 and lit > 100 and shaded > 100
+}
+
+test "a ball over a slab shades the slab and a lamp beside it does not" {
+    let slab = sdf.cube(4.0, 0.5, 4.0).at(0.0, -0.5, 0.0)
+    let sc = surf.Scene.new().add(slab).add(sdf.sphere(0.5).at(0.0, 1.5, 0.0)).light(0.0, 5.0, 0.0, 8.0).light(6.0, 0.5, 0.0, 8.0).sky_dir(0.0, 1.0, 0.0)
+    var d: Buf[F64] = Buf.new(3 * 20)
+    let xs = [0.0, 0.2, 3.0]
+    for i in 0..3 {
+        d[i * 20] = xs[i]
+        d[i * 20 + 4] = 1.0
+        d[i * 20 + 7] = 0.05
+    }
+    let b = surf.Surfels { n: 3, cell: 0.1, data: d }.bake(sc)
+    assert b.get(0, surf.LIGHT) == 0.0 and b.get(0, surf.UP) == 0.0
+    assert b.get(1, surf.LIGHT) == 0.0
+    assert b.get(2, surf.LIGHT) == 1.0 and b.get(2, surf.UP) == 1.0
+    // the lamp beside the slab, at the height of its top, grazes it: lit, the shadow of the ball does not reach
+    assert b.get(2, surf.LIGHT + 1) > 0.0
+    // a point in the penumbra is between 0 and 1: the soft edge
+    var seen_soft = false
+    for i in 0..30 {
+        var e: Buf[F64] = Buf.new(20)
+        e[0] = 0.25 + 0.05 * i.to[Float]()
+        e[4] = 1.0
+        e[7] = 0.05
+        let r = surf.Surfels { n: 1, cell: 0.1, data: e }.bake(sc)
+        let l = r.get(0, surf.LIGHT)
+        if l > 0.02 and l < 0.98 {
+            seen_soft = true
+        }
+    }
+    assert seen_soft
+}
+
+test "a mesh is a closed, consistently turned surface with outward normals and the volume of the solid" {
+    let r = 1.2
+    let m = surf.mesh(sdf.sphere(r), 0.15)
+    assert m.n > 500 and m.tri_count() == 2 * m.n - 4
+    // every directed edge occurs once and its reverse once: closed, orientable, turned the same way everywhere
+    var edges: Set[(Int, Int)] = Set.new()
+    var listed: List[(Int, Int)] = []
+    var volume = 0.0
+    var area = 0.0
+    for t in 0..m.tri_count() {
+        let a = m.tris[3 * t]
+        let b = m.tris[3 * t + 1]
+        let c = m.tris[3 * t + 2]
+        for e in [(a, b), (b, c), (c, a)] {
+            assert not edges.contains(e)
+            edges.insert(e)
+            listed.push(e)
+        }
+        let pa = m.pos(a)
+        let pb = m.pos(b)
+        let pc = m.pos(c)
+        let n = (pb - pa).cross(pc - pa)
+        // the face turns the way its vertices' normals do
+        assert n.dot((m.normal(a) + m.normal(b) + m.normal(c))) > 0.0
+        volume += pa.dot(pb.cross(pc)) / 6.0
+        area += n.length() * 0.5
+    }
+    for e in listed {
+        assert edges.contains((e.1, e.0))
+    }
+    assert edges.len() == 3 * m.tri_count()
+    assert near(volume, 4.0 / 3.0 * math.PI * r * r * r, 0.03 * 4.0 / 3.0 * math.PI * r * r * r)
+    assert near(area, 4.0 * math.PI * r * r, 0.03 * 4.0 * math.PI * r * r)
+    for i in 0..m.n {
+        assert near(m.pos(i).length(), r, 0.1 * 0.15)
+        assert m.get(i, surf.KIND) == 1.0
+    }
+    // a hollow object (a sphere in a sphere) has two surfaces, the inner one turned inward
+    let shell = sdf.sphere(1.0).subtract(sdf.sphere(0.6))
+    let h = surf.mesh(shell, 0.12)
+    var inward = 0
+    var outward = 0
+    for i in 0..h.n {
+        let p = h.pos(i)
+        if h.normal(i).dot(p) > 0.0 {
+            outward += 1
+        } else {
+            inward += 1
+        }
+    }
+    assert inward > 200 and outward > 600
+}
+
+test "meshes of objects with holes keep them, and objects far apart stay apart" {
+    let torus = surf.mesh(sdf.torus(1.0, 0.3), 0.1)
+    // V - E + F = 0 for a torus
+    assert torus.n - (3 * torus.tri_count() / 2) + torus.tri_count() == 0
+    let two = sdf.sphere(0.5).at(-1.5, 0.0, 0.0).union(sdf.sphere(0.5).at(1.5, 0.0, 0.0))
+    let m = surf.mesh(two, 0.1)
+    assert m.n - (3 * m.tri_count() / 2) + m.tri_count() == 4
+}
+
+test "a baked mesh is the mesh with the light in it" {
+    let sc = surf.Scene.new().add(sdf.sphere(1.0)).light(0.0, 5.0, 0.0, 8.0)
+    let m = surf.mesh(sc.objects[0], 0.2)
+    let b = m.bake(sc)
+    assert b.tris == m.tris and b.n == m.n
+    var lit = 0
+    for i in 0..b.n {
+        assert b.get(i, surf.POS) == m.get(i, surf.POS)
+        if b.get(i, surf.LIGHT) == 1.0 {
+            lit += 1
+        }
+    }
+    assert lit > b.n / 4 and lit < b.n / 2 + b.n / 8
+}

@@ -643,3 +643,20 @@ A product allocates one object (its result) where the list version grew a list b
 | sphere with noise displacement (`perlin3`) | 5.2 / 6.1 | 191 / 163 |
 
 A node of the tree costs about 20 ns (the recursion, the field reads and the call). The first version passed a `Vec3` down the recursion and took 1282 ns for the 20 primitives; the same recursion on three floats (no point built on the way down) took 1045 and 952 ns in two runs, the translate-and-rotate case went from 82 to 44 ns. A 96 by 96 by 96 grid of the 20-primitive object (cell 0.05, blocks of 4x4x4 with one sample deciding) takes 85 to 150 ms on one thread and 23 to 43 ms on all cores of this machine (`task.par_map` over the layers of blocks; the same bytes). A flat compiled program, with no pointer to chase per node, would be faster still; it is not written because the tree is also what bounds, gradients and materials walk.
+
+
+### 5.11d: `std.surf`
+
+The budget of `docs/art-design.md` A4: the forge-like scene (twelve objects of `compiler/tests/art/src/forge.sq`, two lights) at about 240,000 elements bakes in under 5 s on 8 cores `[measure]`. `examples/art/forge_surfels` has the measurement (`siq build src/main.sq -o forge`, then `SIQ_THREADS=n forge bench [CELL]`); native Windows, a 12-core 24-thread Ryzen 9 5900X that other builds shared, cell 0.05, medians of the runs made:
+
+| work | elements | 1 thread | 8 threads | all (24) |
+|---|---|---|---|---|
+| surfels: sample, de-duplicate, attributes | 257,404 | 1.0 to 1.4 s | 0.51 s | 0.57 s |
+| surfels: bake (AO, sky, up, two lights) | 257,404 | 2.9 s | 0.75 to 0.9 s | 0.67 to 0.74 s |
+| mesh: grid, vertices, triangles | 278,602 vertices, 557,172 triangles | 1.2 s | 0.5 to 0.6 s | 0.64 to 0.74 s |
+| mesh: bake | 278,602 | 3.3 s | 0.9 to 1.1 s | 0.8 s |
+| surfels, sample and bake together | 257,404 | 4.3 s | 1.3 s (200,000 elements/s) | 1.2 to 1.5 s |
+
+So the whole scene is under 5 s even on one core, and about 1.3 s on 8; the scaling is 3.3 times on 8 threads, not 8: the objects are shared by every task, and the atomic reference counts of the shared values are a cache line each core fights for (see 5.1: "strings pays atomic counts on the shared words"). The first version kept the objects' boxes as a list of `Aabb` structs and took one count per box and per distance: the bake of the yurt's 81,000 surfels took 1.2 s on one thread and 3.6 s on eight; the boxes as a flat list of numbers (no count to take) made it 1.2 s and 0.33 s. The rest of the bake is the cost of the distances: about 60 scene distances per element (5 probes, two shadow marches and one for each light, up to 32 steps each), most of them pruned to one or two objects by the boxes. A bake per element is 10 us on one thread, the sampler 4 to 5 us. Not done, and the places to look: `F32x4` lanes for the marches (four rays at once), a cheaper gradient for the projection (three central differences of the nearest leaf instead of the whole tree walked seven times), and the shared counts (a per-task copy of the scene).
+
+Found on the way: `task.par_map(xs, |x| f(sdf, x))` written as the free function with a closure that captures an `sdf.Sdf` makes the checker of this compiler loop without end (the method form `xs.par_map(|x| ...)` is fine, and `std.sdf` itself uses the free form in a method with `self`); `std.surf` uses the method form.
