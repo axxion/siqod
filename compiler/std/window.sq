@@ -1,0 +1,1428 @@
+// A window on the desktop (5.6h1, Windows), under the effect `!ui`: a title, a software surface that a `gfx` picture is put on, a frame
+// loop, and the keys, mouse, wheel and text the person gives it, in the shape of `std.web`: the same accessors (`event_key`,
+// `event_code`, `event_x`, `event_wheel`, `current_event`), the same `frame_loop(|dt| ...)`, the same `put_pixels`, so the logic of a
+// game runs in a page and in a window. It is written in Siqod over the system's own libraries (`user32`, `gdi32`, `dwmapi`,
+// `kernel32`: no C compiler, no runtime of ours) and runs natively on Windows only so far: a program that uses it does not build for the other systems until their backends land (`check` works everywhere).
+//
+// One window per program. `open` makes it (and shows it), `on("keydown", || { ... })` registers a handler for an event, and
+// `frame_loop` runs until the window is closed: it asks the system for its messages, runs the handlers of the events they
+// made, calls `f` with the seconds since the last frame, and waits for the display. (A page returns from `frame_loop` at once and
+// the browser goes on; a window returns when it is closed: the call is the last thing a `main` does in both.) The window
+// procedure the system calls does no more than note an event in a queue; the handlers run on the program's own turn, so
+// they may do whatever a function may.
+//
+// The surface is `width` by `height` pixels as the program counts them ("surface pixels"): the window shows it scaled to
+// fit its client area, in the middle with black bars, with nearest-neighbour sampling, and every place an event holds (`event_x`,
+// `event_y`) is in surface pixels, as a canvas gives them in a page. The picture is a `Buf[U32]` of `gfx.Image` pixels
+// (bytes red, green, blue, alpha; `put_pixels(canvas.pixels(), w, h, 0, 0)`). The process is per-monitor DPI aware (v2): the
+// client area of a new window is `width` by `height` times `device_pixel_ratio()` device pixels.
+//
+// Events (`on`): `keydown`, `keyup` (`event_key`, `event_code`, `event_repeat`), `input` (text typed, `event_text`), `pointermove`,
+// `pointerdown`, `pointerup` (`event_x`, `event_y`, `event_button`, `event_buttons`), `wheel` (`event_wheel`), `resize`,
+// `focus`, `blur`, `close`, `dpichange`. A mouse button held keeps the pointer: its move and release arrive outside the window too.
+//
+//     let w = window.open("Snake", 640, 480).unwrap()
+//     window.on("keydown", || { if window.event_key() == " " { start = true } })
+//     window.frame_loop(|dt| { draw(mut canvas); window.put_pixels(canvas.pixels(), 640, 480, 0, 0) })
+//
+// How it works: the state lives in a block of raw memory that the window procedure and the program both reach (the module's one
+// word holds its address): slot numbers `S_*`, a ring of events from `Q_BASE`. The procedure is an `@export(c)` function whose
+// address is the window class's; the system calls it on this thread from inside `DispatchMessageW`.
+@link("user32")
+extern "c" {
+@symbol("RegisterClassExW")
+fn w32_register_class(class:Ptr[window.WndClass])->U16
+@symbol("CreateWindowExW")
+fn w32_create_window(ex_style:U32,class:Ptr[U16],title:Ptr[U16],style:U32,x:I32,y:I32,w:I32,h:I32,parent:Ptr[U8],menu:Ptr[U8],instance:Ptr[U8],param:Ptr[U8])->Ptr[U8]
+@symbol("DefWindowProcW")
+fn w32_def_proc(hwnd:Ptr[U8],msg:U32,wparam:I64,lparam:I64)->I64
+@symbol("PeekMessageW")
+fn w32_peek(msg:Ptr[U8],hwnd:Ptr[U8],min:U32,max:U32,remove:U32)->I32
+@symbol("TranslateMessage")
+fn w32_translate(msg:Ptr[U8])->I32
+@symbol("DispatchMessageW")
+fn w32_dispatch(msg:Ptr[U8])->I64
+@symbol("DestroyWindow")
+fn w32_destroy(hwnd:Ptr[U8])->I32
+@symbol("ShowWindow")
+fn w32_show(hwnd:Ptr[U8],cmd:I32)->I32
+@symbol("SetWindowTextW")
+fn w32_set_title(hwnd:Ptr[U8],text:Ptr[U16])->I32
+@symbol("GetClientRect")
+fn w32_client_rect(hwnd:Ptr[U8],rect:Ptr[I32])->I32
+@symbol("GetWindowRect")
+fn w32_window_rect(hwnd:Ptr[U8],rect:Ptr[I32])->I32
+@symbol("AdjustWindowRectExForDpi")
+fn w32_adjust_rect(rect:Ptr[I32],style:U32,menu:I32,ex_style:U32,dpi:U32)->I32
+@symbol("SetProcessDpiAwarenessContext")
+fn w32_dpi_aware(context:Ptr[U8])->I32
+@symbol("GetDpiForWindow")
+fn w32_dpi_window(hwnd:Ptr[U8])->U32
+@symbol("GetDpiForSystem")
+fn w32_dpi_system()->U32
+@symbol("GetDC")
+fn w32_get_dc(hwnd:Ptr[U8])->Ptr[U8]
+@symbol("ReleaseDC")
+fn w32_release_dc(hwnd:Ptr[U8],dc:Ptr[U8])->I32
+@symbol("BeginPaint")
+fn w32_begin_paint(hwnd:Ptr[U8],paint:Ptr[U8])->Ptr[U8]
+@symbol("EndPaint")
+fn w32_end_paint(hwnd:Ptr[U8],paint:Ptr[U8])->I32
+@symbol("InvalidateRect")
+fn w32_invalidate(hwnd:Ptr[U8],rect:Ptr[I32],erase:I32)->I32
+@symbol("SetCapture")
+fn w32_set_capture(hwnd:Ptr[U8])->Ptr[U8]
+@symbol("ReleaseCapture")
+fn w32_release_capture()->I32
+@symbol("LoadCursorW")
+fn w32_load_cursor(instance:Ptr[U8],name:Ptr[U8])->Ptr[U8]
+@symbol("SetCursor")
+fn w32_set_cursor(cursor:Ptr[U8])->Ptr[U8]
+@symbol("GetKeyState")
+fn w32_key_state(vk:I32)->I16
+@symbol("GetKeyboardState")
+fn w32_keyboard_state(state:Ptr[U8])->I32
+@symbol("ToUnicode")
+fn w32_to_unicode(vk:U32,scan:U32,state:Ptr[U8],out:Ptr[U16],size:I32,flags:U32)->I32
+@symbol("GetWindowLongPtrW")
+fn w32_get_long(hwnd:Ptr[U8],index:I32)->I64
+@symbol("SetWindowLongPtrW")
+fn w32_set_long(hwnd:Ptr[U8],index:I32,value:I64)->I64
+@symbol("SetWindowPos")
+fn w32_set_pos(hwnd:Ptr[U8],after:Ptr[U8],x:I32,y:I32,w:I32,h:I32,flags:U32)->I32
+@symbol("MonitorFromWindow")
+fn w32_monitor(hwnd:Ptr[U8],flags:U32)->Ptr[U8]
+@symbol("GetMonitorInfoW")
+fn w32_monitor_info(monitor:Ptr[U8],info:Ptr[I32])->I32
+@symbol("ScreenToClient")
+fn w32_to_client(hwnd:Ptr[U8],point:Ptr[I32])->I32
+@symbol("GetSystemMetrics")
+fn w32_metric(index:I32)->I32
+@symbol("PrintWindow")
+fn w32_print(hwnd:Ptr[U8],dc:Ptr[U8],flags:U32)->I32
+@symbol("SendMessageW")
+fn w32_send(hwnd:Ptr[U8],msg:U32,wparam:U64,lparam:I64)->I64
+@symbol("PostMessageW")
+fn w32_post(hwnd:Ptr[U8],msg:U32,wparam:U64,lparam:I64)->I32
+@symbol("IsWindow")
+fn w32_is_window(hwnd:Ptr[U8])->I32
+@symbol("SetForegroundWindow")
+fn w32_foreground(hwnd:Ptr[U8])->I32
+}
+@link("gdi32")
+extern "c" {
+@symbol("CreateCompatibleDC")
+fn w32_compatible_dc(dc:Ptr[U8])->Ptr[U8]
+@symbol("CreateDIBSection")
+fn w32_dib_section(dc:Ptr[U8],info:Ptr[window.BitmapHeader],usage:U32,bits:Ptr[Ptr[U8]],section:Ptr[U8],offset:U32)->Ptr[U8]
+@symbol("SelectObject")
+fn w32_select(dc:Ptr[U8],object:Ptr[U8])->Ptr[U8]
+@symbol("DeleteObject")
+fn w32_delete_object(object:Ptr[U8])->I32
+@symbol("DeleteDC")
+fn w32_delete_dc(dc:Ptr[U8])->I32
+@symbol("StretchBlt")
+fn w32_stretch(dst:Ptr[U8],dx:I32,dy:I32,dw:I32,dh:I32,src:Ptr[U8],sx:I32,sy:I32,sw:I32,sh:I32,op:U32)->I32
+@symbol("SetStretchBltMode")
+fn w32_stretch_mode(dc:Ptr[U8],mode:I32)->I32
+@symbol("PatBlt")
+fn w32_pat(dc:Ptr[U8],x:I32,y:I32,w:I32,h:I32,op:U32)->I32
+@symbol("GdiFlush")
+fn w32_gdi_flush()->I32
+}
+@link("dwmapi")
+extern "c" {
+@symbol("DwmFlush")
+fn w32_dwm_flush()->I32
+}
+@link("kernel32")
+extern "c" {
+@symbol("QueryPerformanceCounter")
+fn w32_counter(out:Ptr[Int])->I32
+@symbol("QueryPerformanceFrequency")
+fn w32_frequency(out:Ptr[Int])->I32
+@symbol("Sleep")
+fn w32_sleep(ms:U32)
+@symbol("GetModuleHandleW")
+fn w32_module(name:Ptr[U16])->Ptr[U8]
+}
+@link("winmm")
+extern "c" {
+@symbol("timeBeginPeriod")
+fn w32_period_begin(ms:U32)->U32
+@symbol("timeEndPeriod")
+fn w32_period_end(ms:U32)->U32
+}
+@layout(c)
+struct WndClass{
+size:U32
+style:U32
+proc:Ptr[U8]
+class_extra:I32
+window_extra:I32
+instance:Ptr[U8]
+icon:Ptr[U8]
+cursor:Ptr[U8]
+background:Ptr[U8]
+menu:Ptr[U16]
+class_name:Ptr[U16]
+icon_small:Ptr[U8]
+}
+@layout(c)
+struct BitmapHeader{
+size:U32
+width:I32
+height:I32
+planes:U16
+bits:U16
+compression:U32
+image_size:U32
+x_ppm:I32
+y_ppm:I32
+colors:U32
+important:U32
+}
+// The slots of the state block (`Ptr[Int]`).
+const S_HANDLERS:Int=0
+const S_HEAD:Int=1
+const S_TAIL:Int=2
+const S_HWND:Int=3
+const S_CLOSED:Int=4
+const S_SURF_W:Int=5
+const S_SURF_H:Int=6
+const S_CLIENT_W:Int=7
+const S_CLIENT_H:Int=8
+const S_DPI:Int=9
+const S_DC:Int=10
+const S_BITMAP:Int=11
+const S_BITS:Int=12
+const S_OLD:Int=13
+const S_CURSOR_HIDDEN:Int=14
+const S_FULL:Int=15
+const S_SAVED:Int=16
+const S_SAVED_STYLE:Int=20
+const S_SURROGATE:Int=21
+const S_CAPTURE:Int=22
+const S_SCRATCH:Int=23
+const S_FREQ:Int=24
+const S_START:Int=25
+const S_FRAME_US:Int=26
+const S_ARROW:Int=27
+const S_LAST_X:Int=28
+const S_LAST_Y:Int=29
+const S_SYSTEM_DPI:Int=30
+const S_PERIOD:Int=31
+const E_KIND:Int=32
+const E_A:Int=33
+const E_B:Int=34
+const E_C:Int=35
+const E_D:Int=36
+const E_MODS:Int=37
+const E_BUTTONS:Int=38
+const E_REPEAT:Int=39
+const Q_BASE:Int=64
+const Q_RECORD:Int=8
+const Q_CAPACITY:Int=1024
+// The kinds of events in the queue.
+const K_KEYDOWN:Int=1
+const K_KEYUP:Int=2
+const K_INPUT:Int=3
+const K_MOVE:Int=4
+const K_DOWN:Int=5
+const K_UP:Int=6
+const K_WHEEL:Int=7
+const K_RESIZE:Int=8
+const K_CLOSE:Int=9
+const K_FOCUS:Int=10
+const K_BLUR:Int=11
+const K_DPI:Int=12
+// Addresses and handles are 64-bit words; the system sign-extends some (GDI handles), so they cross to `Int` bit for bit.
+fn as_int(u:U64)->Int{
+if u<9223372036854775808{
+u.to[Int]()
+}else{
+(u-9223372036854775808).to[Int]()-9223372036854775807-1
+}
+}
+fn as_u64(i:Int)->U64{
+if i>=0{
+i.to[U64]()
+}else{
+(i+9223372036854775807+1).to[U64]()+9223372036854775808
+}
+}
+fn st()->Ptr[Int]{
+unsafe{
+Ptr.from_addr(window.as_u64(window.sys_fake()))
+}
+}
+fn get(i:Int)->Int{
+unsafe{
+window.st().offset(i).read()
+}
+}
+fn set(i:Int,v:Int){
+unsafe{
+window.st().offset(i).write(v)
+}
+}
+// The word the state's address lives in (0 until `open`), and values moved into a word and back.
+@intrinsic
+fn sys_fake()->Int
+@intrinsic
+fn sys_set_fake(w:Int)
+@intrinsic
+fn sys_box[T](value:T)->Int
+@intrinsic
+fn sys_unbox[T](w:Int)->T
+fn is_open()->Bool{
+window.sys_fake()!=0
+}
+fn hwnd()->Ptr[U8]{
+unsafe{
+Ptr.from_addr(window.as_u64(window.get(window.S_HWND)))
+}
+}
+fn handle_of(addr:Int)->Ptr[U8]{
+unsafe{
+Ptr.from_addr(window.as_u64(addr))
+}
+}
+// A NUL-terminated UTF-16 copy of `text` (free it).
+fn wide(text:Str)->Ptr[U16]{
+unsafe{
+text.to_utf16_c()
+}
+}
+// The registered handlers `(event, handler)`, taken out of their slot (put back with `put_handlers`).
+fn take_handlers()->List[(Str,||->()!ui)]{
+let w=window.get(window.S_HANDLERS)
+window.set(window.S_HANDLERS,0)
+if w==0{
+let empty:List[(Str,||->()!ui)]=[]
+return empty
+}
+window.sys_unbox(w)
+}
+fn put_handlers(hs:List[(Str,||->()!ui)]){
+window.set(window.S_HANDLERS,window.sys_box(hs))
+}
+fn handlers_for(name:Str)->List[||->()!ui]{
+let hs=window.take_handlers()
+var out:List[||->()!ui]=[]
+for h in hs{
+if h.0==name{
+out.push(h.1)
+}
+}
+window.put_handlers(hs)
+out
+}
+/// Runs `handler` whenever `event` (`"keydown"`, `"keyup"`, `"input"`, `"pointermove"`, `"pointerdown"`, `"pointerup"`, `"wheel"`,
+/// `"resize"`, `"focus"`, `"blur"`, `"close"`, `"dpichange"`) happens to the window. Handlers of one event run in the order they were
+/// registered; a window that is not open yet takes them too.
+pub fn on(event:Str,handler:||->()!ui)!ui{
+window.ensure_state()
+var hs=window.take_handlers()
+hs.push((event,handler))
+window.put_handlers(hs)
+}
+// The block of state, made on first use.
+fn ensure_state(){
+if window.sys_fake()==0{
+unsafe{
+let n=window.Q_BASE+window.Q_RECORD*window.Q_CAPACITY
+let p:Ptr[Int]=Ptr.alloc(n)
+for i in 0..n{
+p.offset(i).write(0)
+}
+window.sys_set_fake(window.as_int(p.addr()))
+}
+}
+}
+fn lo16(v:Int)->Int{
+v&65535
+}
+// A signed 16-bit field of a message (the coordinates of a mouse message).
+fn signed16(v:Int)->Int{
+let x=v&65535
+if x>=32768{x-65536}else{x}
+}
+fn hi16(v:Int)->Int{
+(v>>16)&65535
+}
+fn now_us()->Int{
+unsafe{
+let p:Ptr[Int]=window.st().offset(window.S_SCRATCH)
+let _ok=w32_counter(p)
+let c=p.read()
+let f=window.get(window.S_FREQ)
+c/f*1000000+c%f*1000000/f
+}
+}
+/// Milliseconds since the window was opened (`web.now` counts from the start of the page).
+pub fn now()->Int!ui{
+if not window.is_open(){
+return 0
+}
+(window.now_us()-window.get(window.S_START))/1000
+}
+/// The time of the frame being run, in milliseconds since the window was opened, as a float.
+pub fn frame_time()->Float!ui{
+if not window.is_open(){
+return 0.0
+}
+(window.get(window.S_FRAME_US)-window.get(window.S_START)).to[Float]()/1000.0
+}
+// Puts an event in the queue (the window procedure's one job); two moves in a row are one.
+fn push(kind:Int,a:Int,b:Int,c:Int,d:Int,mods:Int,buttons:Int){
+let head=window.get(window.S_HEAD)
+let tail=window.get(window.S_TAIL)
+if kind==window.K_MOVE and tail>head{
+let last=window.Q_BASE+window.Q_RECORD*((tail-1)%window.Q_CAPACITY)
+if window.get(last)==window.K_MOVE{
+window.set(last+1,a)
+window.set(last+2,b)
+window.set(last+3,c)
+window.set(last+5,mods)
+window.set(last+6,buttons)
+return
+}
+}
+if tail-head>=window.Q_CAPACITY{
+return
+}
+let at=window.Q_BASE+window.Q_RECORD*(tail%window.Q_CAPACITY)
+window.set(at,kind)
+window.set(at+1,a)
+window.set(at+2,b)
+window.set(at+3,c)
+window.set(at+4,d)
+window.set(at+5,mods)
+window.set(at+6,buttons)
+window.set(window.S_TAIL,tail+1)
+}
+// The modifier keys held now: 1 control, 2 shift, 4 alt, 8 meta.
+fn modifiers()->Int{
+var m=0
+unsafe{
+if w32_key_state(17)<0{
+m=m|1
+}
+if w32_key_state(16)<0{
+m=m|2
+}
+if w32_key_state(18)<0{
+m=m|4
+}
+if w32_key_state(91)<0 or w32_key_state(92)<0{
+m=m|8
+}
+}
+m
+}
+// The buttons held, as the browser counts them (1 main, 2 secondary, 4 middle, 8 back, 16 forward), from the flags of a mouse message.
+fn buttons_of(wparam:Int)->Int{
+var b=0
+if wparam&1!=0{
+b=b|1
+}
+if wparam&2!=0{
+b=b|2
+}
+if wparam&16!=0{
+b=b|4
+}
+if wparam&32!=0{
+b=b|8
+}
+if wparam&64!=0{
+b=b|16
+}
+b
+}
+// The surface laid out in the client area: `(x, y, width, height)` of the picture in device pixels.
+fn fit()->(Int,Int,Int,Int){
+let sw=window.get(window.S_SURF_W)
+let sh=window.get(window.S_SURF_H)
+let cw=window.get(window.S_CLIENT_W)
+let ch=window.get(window.S_CLIENT_H)
+if sw<=0 or sh<=0 or cw<=0 or ch<=0{
+return (0,0,0,0)
+}
+var dw=cw
+var dh=cw*sh/sw
+if dh>ch{
+dh=ch
+dw=ch*sw/sh
+}
+((cw-dw)/2,(ch-dh)/2,dw,dh)
+}
+// Draws the surface on `dc` (the window's, or the one `WM_PRINTCLIENT` gives).
+fn paint(dc:Ptr[U8]){
+unsafe{
+let cw=window.get(window.S_CLIENT_W)
+let ch=window.get(window.S_CLIENT_H)
+let mem=window.handle_of(window.get(window.S_DC))
+let (x,y,w,h)=window.fit()
+if w<=0 or mem.is_null(){
+let _b=w32_pat(dc,0,0,cw.to[I32](),ch.to[I32](),66)
+return
+}
+if x>0{
+let _l=w32_pat(dc,0,0,x.to[I32](),ch.to[I32](),66)
+let _r=w32_pat(dc,(x+w).to[I32](),0,(cw-x-w).to[I32](),ch.to[I32](),66)
+}
+if y>0{
+let _t=w32_pat(dc,0,0,cw.to[I32](),y.to[I32](),66)
+let _u=w32_pat(dc,0,(y+h).to[I32](),cw.to[I32](),(ch-y-h).to[I32](),66)
+}
+let _m=w32_stretch_mode(dc,3)
+let sw=window.get(window.S_SURF_W)
+let sh=window.get(window.S_SURF_H)
+let _s=w32_stretch(dc,x.to[I32](),y.to[I32](),w.to[I32](),h.to[I32](),mem,0,0,sw.to[I32](),sh.to[I32](),13369376)
+}
+}
+// The window procedure: notes what happened and answers the system. It runs on this thread, called from inside `DispatchMessageW`.
+@export(c)
+fn proc(hwnd:Ptr[U8],msg:U32,wparam:I64,lparam:I64)->I64!ui{
+if not window.is_open(){
+return unsafe{
+w32_def_proc(hwnd,msg,wparam,lparam)
+}
+}
+let m=msg.to[Int]()
+let wp=wparam.to[Int]()
+let lp=lparam.to[Int]()
+if m==16{
+window.push(window.K_CLOSE,0,0,0,0,0,0)
+return 0
+}
+if m==5{
+if wp!=1{
+let w=window.lo16(lp)
+let h=window.hi16(lp)
+window.set(window.S_CLIENT_W,w)
+window.set(window.S_CLIENT_H,h)
+window.push(window.K_RESIZE,w,h,0,0,0,0)
+}
+return 0
+}
+if m==15{
+unsafe{
+let ps:Ptr[U8]=Ptr.alloc(128)
+let dc=w32_begin_paint(hwnd,ps)
+window.paint(dc)
+let _e=w32_end_paint(hwnd,ps)
+ps.free()
+}
+return 0
+}
+if m==792{
+window.paint(window.handle_of(wp))
+return 0
+}
+if m==20{
+return 1
+}
+if m==256 or m==257 or m==260 or m==261{
+let down=m==256 or m==260
+let scan=window.hi16(lp)&511
+let repeat=if down and (lp>>30)&1!=0{1}else{0}
+window.push(if down{window.K_KEYDOWN}else{window.K_KEYUP},wp,scan,repeat,0,window.modifiers(),0)
+if m==256 or m==257{
+return 0
+}
+}
+if m==258{
+var unit=wp
+if unit>=55296 and unit<56320{
+window.set(window.S_SURROGATE,unit)
+return 0
+}
+if unit>=56320 and unit<57344{
+let high=window.get(window.S_SURROGATE)
+window.set(window.S_SURROGATE,0)
+if high==0{
+return 0
+}
+unit=65536+(high-55296)*1024+(unit-56320)
+}
+if unit>=32 and unit!=127{
+window.push(window.K_INPUT,unit,0,0,0,window.modifiers(),0)
+}
+return 0
+}
+if m==262{
+return 0
+}
+if m==274{
+if wp&65520==61696{
+return 0
+}
+}
+if m==512{
+window.push(window.K_MOVE,0,window.signed16(lp),window.signed16(lp>>16),0,window.modifiers(),window.buttons_of(wp))
+return 0
+}
+if m==513 or m==514 or m==516 or m==517 or m==519 or m==520 or m==523 or m==524{
+let down=m==513 or m==516 or m==519 or m==523
+let button=if m==513 or m==514{0}else if m==516 or m==517{2}else if m==519 or m==520{1}else if window.hi16(wp)==1{3}else{4}
+unsafe{
+if down{
+window.set(window.S_CAPTURE,window.get(window.S_CAPTURE)+1)
+let _c=w32_set_capture(hwnd)
+}else{
+let n=window.get(window.S_CAPTURE)-1
+window.set(window.S_CAPTURE,if n<0{0}else{n})
+if wp&(1|2|16|32|64)==0{
+window.set(window.S_CAPTURE,0)
+let _r=w32_release_capture()
+}
+}
+}
+window.push(if down{window.K_DOWN}else{window.K_UP},button,window.signed16(lp),window.signed16(lp>>16),0,window.modifiers(),window.buttons_of(wp))
+return if m==523 or m==524{1}else{0}
+}
+if m==522 or m==526{
+unsafe{
+let point:Ptr[I32]=Ptr.alloc(2)
+point.write(window.signed16(lp).to[I32]())
+point.offset(1).write(window.signed16(lp>>16).to[I32]())
+let _p=w32_to_client(hwnd,point)
+let x=point.read().to[Int]()
+let y=point.offset(1).read().to[Int]()
+point.free()
+let notches=window.signed16(wp>>16)
+if m==522{
+window.push(window.K_WHEEL,0,x,y,-notches*100/120,window.modifiers(),window.buttons_of(wp))
+}else{
+window.push(window.K_WHEEL,notches*100/120,x,y,0,window.modifiers(),window.buttons_of(wp))
+}
+}
+return 0
+}
+if m==7{
+window.push(window.K_FOCUS,0,0,0,0,0,0)
+return 0
+}
+if m==8{
+unsafe{
+window.set(window.S_CAPTURE,0)
+let _r=w32_release_capture()
+}
+window.push(window.K_BLUR,0,0,0,0,0,0)
+return 0
+}
+if m==32{
+if window.lo16(lp)==1{
+unsafe{
+let _c=w32_set_cursor(if window.get(window.S_CURSOR_HIDDEN)!=0{Ptr.null()}else{window.handle_of(window.get(window.S_ARROW))})
+}
+return 1
+}
+}
+if m==736{
+let dpi=window.lo16(wp)
+window.set(window.S_DPI,dpi)
+unsafe{
+let r:Ptr[I32]=Ptr.from_addr(window.as_u64(lparam))
+let l=r.read()
+let t=r.offset(1).read()
+let _p=w32_set_pos(hwnd,Ptr.null(),l,t,r.offset(2).read()-l,r.offset(3).read()-t,4|16|512)
+}
+window.push(window.K_DPI,dpi,0,0,0,0,0)
+return 0
+}
+unsafe{
+w32_def_proc(hwnd,msg,wparam,lparam)
+}
+}
+// Makes the window and the memory its picture lives in (`width` by `height` surface pixels).
+fn make_surface(width:Int,height:Int){
+unsafe{
+let screen=w32_get_dc(Ptr.null())
+let mem=w32_compatible_dc(screen)
+let _r=w32_release_dc(Ptr.null(),screen)
+let header=window.BitmapHeader{size:40,width:width.to[I32](),height:(-height).to[I32](),planes:1,bits:32,compression:0,image_size:0,x_ppm:0,y_ppm:0,colors:0,important:0}
+let hp:Ptr[window.BitmapHeader]=Ptr.alloc(1)
+hp.write(header)
+let bits:Ptr[Ptr[U8]]=Ptr.alloc(1)
+bits.write(Ptr.null())
+let bitmap=w32_dib_section(mem,hp,0,bits,Ptr.null(),0)
+let old=w32_select(mem,bitmap)
+window.set(window.S_DC,window.as_int(mem.addr()))
+window.set(window.S_BITMAP,window.as_int(bitmap.addr()))
+window.set(window.S_BITS,window.as_int(bits.read().addr()))
+window.set(window.S_OLD,window.as_int(old.addr()))
+window.set(window.S_SURF_W,width)
+window.set(window.S_SURF_H,height)
+hp.free()
+bits.free()
+}
+}
+fn drop_surface(){
+unsafe{
+let mem=window.handle_of(window.get(window.S_DC))
+if not mem.is_null(){
+let _o=w32_select(mem,window.handle_of(window.get(window.S_OLD)))
+let _b=w32_delete_object(window.handle_of(window.get(window.S_BITMAP)))
+let _d=w32_delete_dc(mem)
+}
+window.set(window.S_DC,0)
+window.set(window.S_BITMAP,0)
+window.set(window.S_BITS,0)
+}
+}
+/// Opens the window (`width` by `height` surface pixels, shown, in front of nothing in particular) or says why it could not: no
+/// desktop to make it on, or one is open already. The answer is the window's handle (`HWND`) as a number, for a program that
+/// talks to the system itself (a test posts messages to it).
+pub fn open(title:Str,width:Int,height:Int)->Res[Int,Str]!ui{
+window.open_with(title,width,height,true)
+}
+/// As `open`, with the window shown or not. A hidden window works in every other way: it gets messages, it keeps a surface, and
+/// `capture` reads it back.
+pub fn open_with(title:Str,width:Int,height:Int,visible:Bool)->Res[Int,Str]!ui{
+if width<=0 or height<=0{
+return err("the surface needs a size")
+}
+if window.is_open() and window.get(window.S_HWND)!=0{
+return err("a window is open already")
+}
+window.ensure_state()
+window.set(window.S_CLOSED,0)
+window.set(window.S_HEAD,0)
+window.set(window.S_TAIL,0)
+window.set(window.S_FULL,0)
+window.set(window.S_CAPTURE,0)
+window.set(window.S_SURROGATE,0)
+unsafe{
+let _aware=w32_dpi_aware(Ptr.from_addr(18446744073709551612))
+let instance=w32_module(Ptr.null())
+let name=window.wide("SiqodWindow")
+let class=window.WndClass{size:80,style:3,proc:Ptr.of(window.proc),class_extra:0,window_extra:0,instance:instance,icon:Ptr.null(),cursor:Ptr.null(),background:Ptr.null(),menu:Ptr.null(),class_name:name,icon_small:Ptr.null()}
+let cp:Ptr[window.WndClass]=Ptr.alloc(1)
+cp.write(class)
+let _atom=w32_register_class(cp)
+cp.free()
+let dpi=w32_dpi_system().to[Int]()
+window.set(window.S_SYSTEM_DPI,dpi)
+window.set(window.S_DPI,if dpi<=0{96}else{dpi})
+let scale=window.get(window.S_DPI)
+let rect:Ptr[I32]=Ptr.alloc(4)
+rect.write(0)
+rect.offset(1).write(0)
+rect.offset(2).write((width*scale/96).to[I32]())
+rect.offset(3).write((height*scale/96).to[I32]())
+let _adj=w32_adjust_rect(rect,13565952,0,0,scale.to[U32]())
+let ow=(rect.offset(2).read()-rect.read()).to[Int]()
+let oh=(rect.offset(3).read()-rect.offset(1).read()).to[Int]()
+rect.free()
+let text=window.wide(title)
+let h=w32_create_window(0,name,text,13565952,-2147483648,-2147483648,ow.to[I32](),oh.to[I32](),Ptr.null(),Ptr.null(),instance,Ptr.null())
+text.free()
+name.free()
+if h.is_null(){
+return err("the system gave no window (no desktop to make one on?)")
+}
+window.set(window.S_HWND,window.as_int(h.addr()))
+window.set(window.S_ARROW,window.as_int(w32_load_cursor(Ptr.null(),Ptr.from_addr(32512)).addr()))
+let f:Ptr[Int]=window.st().offset(window.S_SCRATCH)
+let _q=w32_frequency(f)
+window.set(window.S_FREQ,f.read())
+window.set(window.S_START,window.now_us())
+window.set(window.S_FRAME_US,window.get(window.S_START))
+let _p=w32_period_begin(1)
+window.set(window.S_PERIOD,1)
+window.make_surface(width,height)
+let real=w32_dpi_window(h).to[Int]()
+if real>0{
+window.set(window.S_DPI,real)
+}
+window.set_client_size(width*window.get(window.S_DPI)/96,height*window.get(window.S_DPI)/96)
+let c:Ptr[I32]=Ptr.alloc(4)
+let _c=w32_client_rect(h,c)
+window.set(window.S_CLIENT_W,c.offset(2).read().to[Int]())
+window.set(window.S_CLIENT_H,c.offset(3).read().to[Int]())
+c.free()
+if visible{
+let _s=w32_show(h,5)
+}
+window.paint_now()
+ok(window.as_int(h.addr()))
+}
+}
+/// Whether a window is open.
+pub fn is_window_open()->Bool!ui{
+window.is_open() and window.get(window.S_HWND)!=0 and window.get(window.S_CLOSED)==0
+}
+/// The handle of the window (`HWND`) as a number, 0 when none is open.
+pub fn native_handle()->Int!ui{
+if window.is_open(){
+window.get(window.S_HWND)
+}else{
+0
+}
+}
+/// Shows or hides the window.
+pub fn set_visible(visible:Bool)!ui{
+if window.is_open(){
+unsafe{
+let _s=w32_show(window.hwnd(),if visible{5}else{0})
+}
+}
+}
+/// Asks the window to close: `frame_loop` ends after this frame.
+pub fn close()!ui{
+if window.is_open(){
+window.set(window.S_CLOSED,1)
+}
+}
+/// Sets the title of the window.
+pub fn set_title(title:Str)!ui{
+if window.is_open(){
+unsafe{
+let t=window.wide(title)
+let _r=w32_set_title(window.hwnd(),t)
+t.free()
+}
+}
+}
+/// Sizes the window so that its client area is `width` by `height` device pixels (the surface is shown scaled to it).
+pub fn set_client_size(width:Int,height:Int)!ui{
+if not window.is_open(){
+return
+}
+unsafe{
+let h=window.hwnd()
+let style=w32_get_long(h,-16).to[Int]()
+let rect:Ptr[I32]=Ptr.alloc(4)
+rect.write(0)
+rect.offset(1).write(0)
+rect.offset(2).write(width.to[I32]())
+rect.offset(3).write(height.to[I32]())
+let _a=w32_adjust_rect(rect,style.to[U32](),0,0,window.get(window.S_DPI).to[U32]())
+let ow=(rect.offset(2).read()-rect.read()).to[Int]()
+let oh=(rect.offset(3).read()-rect.offset(1).read()).to[Int]()
+rect.free()
+let _p=w32_set_pos(h,Ptr.null(),0,0,ow.to[I32](),oh.to[I32](),2|4|16)
+window.set(window.S_CLIENT_W,width)
+window.set(window.S_CLIENT_H,height)
+}
+}
+/// The client area in device pixels.
+pub fn client_size()->(Int,Int)!ui{
+(window.get(window.S_CLIENT_W),window.get(window.S_CLIENT_H))
+}
+/// The size of the surface in surface pixels, as `open` was given.
+pub fn surface_size()->(Int,Int)!ui{
+(window.get(window.S_SURF_W),window.get(window.S_SURF_H))
+}
+/// The size of the client area in CSS-like pixels (device pixels over `device_pixel_ratio`; `web.window_size`).
+pub fn window_size()->(Int,Int)!ui{
+let r=window.device_pixel_ratio()
+((window.get(window.S_CLIENT_W).to[Float]()/r).to[Int](),(window.get(window.S_CLIENT_H).to[Float]()/r).to[Int]())
+}
+/// The size of the primary screen in the same pixels.
+pub fn screen_size()->(Int,Int)!ui{
+let r=window.device_pixel_ratio()
+unsafe{
+((w32_metric(0).to[Int]().to[Float]()/r).to[Int](),(w32_metric(1).to[Int]().to[Float]()/r).to[Int]())
+}
+}
+/// Device pixels to a pixel of 96 per inch (2.0 at 200%): the window follows the monitor it is on (`dpichange`).
+pub fn device_pixel_ratio()->Float!ui{
+let d=window.get(window.S_DPI)
+if d<=0{
+1.0
+}else{
+d.to[Float]()/96.0
+}
+}
+/// Whether the window covers its whole monitor without a frame.
+pub fn is_fullscreen()->Bool!ui{
+window.get(window.S_FULL)!=0
+}
+/// Covers the monitor the window is on with the window, without a frame, or gives it back its size and frame.
+pub fn set_fullscreen(on:Bool)!ui{
+if not window.is_open() or window.get(window.S_HWND)==0{
+return
+}
+if on==(window.get(window.S_FULL)!=0){
+return
+}
+unsafe{
+let h=window.hwnd()
+let r:Ptr[I32]=Ptr.alloc(16)
+if on{
+let _g=w32_window_rect(h,r)
+for i in 0..4{
+window.set(window.S_SAVED+i,r.offset(i).read().to[Int]())
+}
+let style=w32_get_long(h,-16).to[Int]()
+window.set(window.S_SAVED_STYLE,style)
+let _s=w32_set_long(h,-16,((style&(-13565953))|2147483648).to[I64]())
+r.write(40)
+let _i=w32_monitor_info(w32_monitor(h,2),r)
+let l=r.offset(1).read()
+let t=r.offset(2).read()
+let _p=w32_set_pos(h,Ptr.null(),l,t,r.offset(3).read()-l,r.offset(4).read()-t,4|32|512)
+window.set(window.S_FULL,1)
+}else{
+let _s=w32_set_long(h,-16,window.get(window.S_SAVED_STYLE).to[I64]())
+let l=window.get(window.S_SAVED).to[I32]()
+let t=window.get(window.S_SAVED+1).to[I32]()
+let _p=w32_set_pos(h,Ptr.null(),l,t,(window.get(window.S_SAVED+2)-window.get(window.S_SAVED)).to[I32](),(window.get(window.S_SAVED+3)-window.get(window.S_SAVED+1)).to[I32](),4|32|512)
+window.set(window.S_FULL,0)
+}
+r.free()
+}
+}
+/// Fullscreen when the window is not, windowed when it is.
+pub fn toggle_fullscreen()!ui{
+window.set_fullscreen(window.get(window.S_FULL)==0)
+}
+/// As `Element.request_fullscreen` of a page.
+pub fn request_fullscreen()!ui{
+window.set_fullscreen(true)
+}
+/// As `web.exit_fullscreen`.
+pub fn exit_fullscreen()!ui{
+window.set_fullscreen(false)
+}
+/// Shows or hides the mouse cursor over the window (the cursor of a game that draws its own).
+pub fn set_cursor_visible(visible:Bool)!ui{
+window.set(window.S_CURSOR_HIDDEN,if visible{0}else{1})
+}
+/// Gives every mouse event to the window until the buttons are let go (this happens by itself while a button is held; the `id` is the pointer's, 1 for the mouse).
+pub fn capture_pointer(id:Int)!ui{
+if window.is_open() and window.get(window.S_HWND)!=0{
+unsafe{
+let _c=w32_set_capture(window.hwnd())
+}
+}
+}
+// Copies the pixels into the surface (red and blue swapped: the system wants blue, green, red) and shows it.
+/// Draws the pixels of a `gfx.Image` (`image.px`, `width` by `height`) with their top left corner at `x`, `y` of the surface and shows
+/// the surface (`Element.put_pixels` of a page). What falls outside the surface is dropped.
+pub fn put_pixels(pixels:Buf[U32],width:Int,height:Int,x:Int,y:Int)!ui{
+if not window.is_open() or window.get(window.S_BITS)==0{
+return
+}
+let sw=window.get(window.S_SURF_W)
+let sh=window.get(window.S_SURF_H)
+let x0=if x<0{0}else{x}
+let y0=if y<0{0}else{y}
+let x1=if x+width>sw{sw}else{x+width}
+let y1=if y+height>sh{sh}else{y+height}
+if x1<=x0 or y1<=y0 or pixels.len()<width*height{
+return
+}
+unsafe{
+let bits:Ptr[U32]=Ptr.from_addr(window.as_u64(window.get(window.S_BITS)))
+for row in y0..y1{
+var src=(row-y)*width+(x0-x)
+var dst=row*sw+x0
+for _c in x0..x1{
+let p=pixels[src]
+bits.offset(dst).write(((p&4278255360)|((p>>16)&255)|((p&255)<<16)))
+src+=1
+dst+=1
+}
+}
+}
+window.paint_now()
+}
+// Draws the surface on the window now.
+fn paint_now(){
+if not window.is_open() or window.get(window.S_HWND)==0{
+return
+}
+unsafe{
+let h=window.hwnd()
+let dc=w32_get_dc(h)
+window.paint(dc)
+let _r=w32_release_dc(h,dc)
+}
+}
+/// What the window draws in its client area, read back as pixels like `put_pixels` takes them: `client_size()` wide and high, bytes
+/// red, green, blue, alpha. The window is asked to draw on a memory device context (`WM_PRINTCLIENT`, the same code as its
+/// `WM_PAINT`: the stretch, the bars, the pixel format), so it works with the window hidden or covered; `capture_system` is the
+/// system's own `PrintWindow`.
+pub fn capture()->Buf[U32]!ui{
+window.capture_with(false)
+}
+/// As `capture`, by `PrintWindow` (the compositor's idea of the window; a hidden window gives nothing). Empty when the system does not give it.
+pub fn capture_system()->Buf[U32]!ui{
+window.capture_with(true)
+}
+fn capture_with(system:Bool)->Buf[U32]{
+let empty:Buf[U32]=Buf.new(0)
+if not window.is_open() or window.get(window.S_HWND)==0{
+return empty
+}
+let w=window.get(window.S_CLIENT_W)
+let h=window.get(window.S_CLIENT_H)
+if w<=0 or h<=0{
+return empty
+}
+unsafe{
+let screen=w32_get_dc(Ptr.null())
+let mem=w32_compatible_dc(screen)
+let _r=w32_release_dc(Ptr.null(),screen)
+let header=window.BitmapHeader{size:40,width:w.to[I32](),height:(-h).to[I32](),planes:1,bits:32,compression:0,image_size:0,x_ppm:0,y_ppm:0,colors:0,important:0}
+let hp:Ptr[window.BitmapHeader]=Ptr.alloc(1)
+hp.write(header)
+let bits:Ptr[Ptr[U8]]=Ptr.alloc(1)
+bits.write(Ptr.null())
+let bitmap=w32_dib_section(mem,hp,0,bits,Ptr.null(),0)
+hp.free()
+let data:Ptr[U32]=Ptr.from_addr(bits.read().addr())
+bits.free()
+if bitmap.is_null() or data.is_null(){
+let _d=w32_delete_dc(mem)
+return empty
+}
+let old=w32_select(mem,bitmap)
+for i in 0..w*h{
+data.offset(i).write(0)
+}
+let done=if system{
+w32_print(window.hwnd(),mem,3)
+}else{
+let _p=w32_send(window.hwnd(),792,mem.addr(),12)
+1
+}
+let _f=w32_gdi_flush()
+var out:Buf[U32]=Buf.new(w*h)
+if done!=0{
+for i in 0..w*h{
+let p=data.offset(i).read()
+out[i]=(p&4278255360)|((p>>16)&255)|((p&255)<<16)|4278190080
+}
+}else{
+out=Buf.new(0)
+}
+let _o=w32_select(mem,old)
+let _b=w32_delete_object(bitmap)
+let _d=w32_delete_dc(mem)
+out
+}
+}
+/// What the window shows on the surface now, as pixels like `put_pixels` takes them (`surface_size()` wide and high): a copy of the memory the system draws from.
+pub fn surface()->Buf[U32]!ui{
+let sw=window.get(window.S_SURF_W)
+let sh=window.get(window.S_SURF_H)
+var out:Buf[U32]=Buf.new(if window.get(window.S_BITS)==0{0}else{sw*sh})
+if window.get(window.S_BITS)==0{
+return out
+}
+unsafe{
+let bits:Ptr[U32]=Ptr.from_addr(window.as_u64(window.get(window.S_BITS)))
+for i in 0..sw*sh{
+let p=bits.offset(i).read()
+out[i]=(p&4278255360)|((p>>16)&255)|((p&255)<<16)|4278190080
+}
+}
+out
+}
+// The name of the key as the page names it (`KeyboardEvent.key`): the character the layout gives, or a word.
+fn key_name(vk:Int,scan:Int)->Str{
+let named=match vk{
+8=>"Backspace"
+9=>"Tab"
+13=>"Enter"
+16=>"Shift"
+17=>"Control"
+18=>"Alt"
+19=>"Pause"
+20=>"CapsLock"
+27=>"Escape"
+32=>" "
+33=>"PageUp"
+34=>"PageDown"
+35=>"End"
+36=>"Home"
+37=>"ArrowLeft"
+38=>"ArrowUp"
+39=>"ArrowRight"
+40=>"ArrowDown"
+44=>"PrintScreen"
+45=>"Insert"
+46=>"Delete"
+91=>"Meta"
+92=>"Meta"
+93=>"ContextMenu"
+144=>"NumLock"
+145=>"ScrollLock"
+_=>""
+}
+if named!=""{
+return named
+}
+if vk>=112 and vk<=135{
+return "F{vk-111}"
+}
+unsafe{
+let state:Ptr[U8]=Ptr.alloc(256)
+let _g=w32_keyboard_state(state)
+let out:Ptr[U16]=Ptr.alloc(8)
+let n=w32_to_unicode(vk.to[U32](),scan.to[U32](),state,out,8,4).to[Int]()
+var text="Unidentified"
+if n>0{
+var units:Buf[U16]=Buf.new(n)
+for i in 0..n{
+units[i]=out.offset(i).read()
+}
+text=Str.from_utf16(units)
+}
+state.free()
+out.free()
+text
+}
+}
+// The physical key as the page names it (`KeyboardEvent.code`), from the scan code and the extended flag.
+fn code_name(vk:Int,scan:Int)->Str{
+let ext=scan>=256
+let s=scan&255
+if vk==19{
+return "Pause"
+}
+if vk==144{
+return "NumLock"
+}
+if ext{
+let named=match s{
+28=>"NumpadEnter"
+29=>"ControlRight"
+53=>"NumpadDivide"
+55=>"PrintScreen"
+56=>"AltRight"
+71=>"Home"
+72=>"ArrowUp"
+73=>"PageUp"
+75=>"ArrowLeft"
+77=>"ArrowRight"
+79=>"End"
+80=>"ArrowDown"
+81=>"PageDown"
+82=>"Insert"
+83=>"Delete"
+91=>"MetaLeft"
+92=>"MetaRight"
+93=>"ContextMenu"
+_=>""
+}
+if named!=""{
+return named
+}
+}
+let letters="QWERTYUIOP"
+if s>=16 and s<=25{
+return "Key{letters.byte_slice(s-16,s-15)}"
+}
+if s>=30 and s<=38{
+return "Key{"ASDFGHJKL".byte_slice(s-30,s-29)}"
+}
+if s>=44 and s<=50{
+return "Key{"ZXCVBNM".byte_slice(s-44,s-43)}"
+}
+if s>=2 and s<=10{
+return "Digit{s-1}"
+}
+if s>=59 and s<=68{
+return "F{s-58}"
+}
+match s{
+1=>"Escape"
+11=>"Digit0"
+12=>"Minus"
+13=>"Equal"
+14=>"Backspace"
+15=>"Tab"
+26=>"BracketLeft"
+27=>"BracketRight"
+28=>"Enter"
+29=>"ControlLeft"
+39=>"Semicolon"
+40=>"Quote"
+41=>"Backquote"
+42=>"ShiftLeft"
+43=>"Backslash"
+51=>"Comma"
+52=>"Period"
+53=>"Slash"
+54=>"ShiftRight"
+55=>"NumpadMultiply"
+56=>"AltLeft"
+57=>"Space"
+58=>"CapsLock"
+70=>"ScrollLock"
+71=>"Numpad7"
+72=>"Numpad8"
+73=>"Numpad9"
+74=>"NumpadSubtract"
+75=>"Numpad4"
+76=>"Numpad5"
+77=>"Numpad6"
+78=>"NumpadAdd"
+79=>"Numpad1"
+80=>"Numpad2"
+81=>"Numpad3"
+82=>"Numpad0"
+83=>"NumpadDecimal"
+86=>"IntlBackslash"
+87=>"F11"
+88=>"F12"
+_=>"Unidentified"
+}
+}
+// A place in the client area as a place on the surface.
+fn to_surface(cx:Int,cy:Int)->(Float,Float){
+let (x,y,w,h)=window.fit()
+if w<=0 or h<=0{
+return (0.0,0.0)
+}
+let sw=window.get(window.S_SURF_W).to[Float]()
+let sh=window.get(window.S_SURF_H).to[Float]()
+((cx-x).to[Float]()*sw/w.to[Float](),(cy-y).to[Float]()*sh/h.to[Float]())
+}
+/// The key of a keyboard event as the layout names it (`"a"`, `"A"`, `" "`, `"Enter"`, `"ArrowLeft"`).
+pub fn event_key()->Str!ui{
+window.key_name(window.get(window.E_A),window.get(window.E_B))
+}
+/// The physical key of a keyboard event (`"KeyA"`, `"Space"`, `"ArrowLeft"`: the same on every layout).
+pub fn event_code()->Str!ui{
+window.code_name(window.get(window.E_A),window.get(window.E_B))
+}
+/// Whether the key is held and repeating.
+pub fn event_repeat()->Bool!ui{
+window.get(window.E_REPEAT)!=0
+}
+/// The text of an `input` event (what the person typed: a character).
+pub fn event_text()->Str!ui{
+let c=window.get(window.E_A)
+if window.get(window.E_KIND)!=window.K_INPUT or c<=0{
+return ""
+}
+var units:Buf[U16]=Buf.new(if c>=65536{2}else{1})
+if c>=65536{
+units[0]=(55296+((c-65536)>>10)).to[U16]()
+units[1]=(56320+((c-65536)&1023)).to[U16]()
+}else{
+units[0]=c.to[U16]()
+}
+Str.from_utf16(units)
+}
+/// The button of a pointer event (0 main, 1 middle, 2 secondary, 3 back, 4 forward).
+pub fn event_button()->Int!ui{
+if window.get(window.E_KIND)==window.K_DOWN or window.get(window.E_KIND)==window.K_UP{
+window.get(window.E_A)
+}else{
+0
+}
+}
+/// The pointer of a pointer event: the mouse is 1.
+pub fn event_pointer_id()->Int!ui{
+1
+}
+/// The horizontal place of a pointer or wheel event on the surface, in surface pixels (a window is one surface, as a canvas is one).
+pub fn event_x()->Float!ui{
+let (x,_y)=window.to_surface(window.get(window.E_B),window.get(window.E_C))
+x
+}
+/// The vertical place of the event, as `event_x`.
+pub fn event_y()->Float!ui{
+let (_x,y)=window.to_surface(window.get(window.E_B),window.get(window.E_C))
+y
+}
+/// How far the wheel turned in the current `wheel` event: `(across, down)`, a notch of the wheel 100, `down` positive for scrolling down.
+pub fn event_wheel()->(Float,Float)!ui{
+if window.get(window.E_KIND)!=window.K_WHEEL{
+return (0.0,0.0)
+}
+(window.get(window.E_A).to[Float](),window.get(window.E_D).to[Float]())
+}
+/// How far a pointer moved since the last pointer event, in surface pixels.
+pub fn event_movement()->(Float,Float)!ui{
+let (x,y)=window.to_surface(window.get(window.E_B),window.get(window.E_C))
+let (px,py)=window.to_surface(window.get(window.S_LAST_X),window.get(window.S_LAST_Y))
+(x-px,y-py)
+}
+/// The buttons held during a pointer event as bits (1 main, 2 secondary, 4 middle).
+pub fn event_buttons()->Int!ui{
+window.get(window.E_BUTTONS)
+}
+/// Stops the system's own action for the current event: nothing to stop in a window (a page has links and forms); here for the same source.
+pub fn prevent_default()!ui{
+}
+/// A finger on the screen (touch is not read by this stage: `event_touches` is empty).
+pub struct Touch{
+pub id:Int
+pub x:Float
+pub y:Float
+}
+pub fn event_touches()->List[window.Touch]!ui{
+let empty:List[window.Touch]=[]
+empty
+}
+pub fn event_changed_touches()->List[window.Touch]!ui{
+let empty:List[window.Touch]=[]
+empty
+}
+/// What the current event holds, in one value (the fields of `web.Event`).
+pub struct Event{
+pub kind:Str
+pub key:Str
+pub code:Str
+pub repeat:Bool
+pub button:Int
+pub buttons:Int
+pub pointer_id:Int
+pub x:Float
+pub y:Float
+pub dx:Float
+pub dy:Float
+pub wheel_x:Float
+pub wheel_y:Float
+pub ctrl:Bool
+pub shift:Bool
+pub alt:Bool
+pub meta:Bool
+pub touches:List[window.Touch]
+}
+fn kind_name(k:Int)->Str{
+match k{
+1=>"keydown"
+2=>"keyup"
+3=>"input"
+4=>"pointermove"
+5=>"pointerdown"
+6=>"pointerup"
+7=>"wheel"
+8=>"resize"
+9=>"close"
+10=>"focus"
+11=>"blur"
+12=>"dpichange"
+_=>""
+}
+}
+/// A copy of the current event (outside a handler: empty and zero).
+pub fn current_event()->window.Event!ui{
+let k=window.get(window.E_KIND)
+let key=k==window.K_KEYDOWN or k==window.K_KEYUP
+let (mx,my)=window.event_movement()
+let (wx,wy)=window.event_wheel()
+let mods=window.get(window.E_MODS)
+window.Event{kind:window.kind_name(k),key:if key{window.event_key()}else{window.event_text()},code:if key{window.event_code()}else{""},repeat:window.event_repeat(),button:window.event_button(),buttons:window.event_buttons(),pointer_id:1,x:window.event_x(),y:window.event_y(),dx:mx,dy:my,wheel_x:wx,wheel_y:wy,ctrl:mods&1!=0,shift:mods&2!=0,alt:mods&4!=0,meta:mods&8!=0,touches:[]}
+}
+// Runs the handlers of the queued events, in order.
+fn drain(){
+loop{
+let head=window.get(window.S_HEAD)
+let tail=window.get(window.S_TAIL)
+if head>=tail{
+break
+}
+let at=window.Q_BASE+window.Q_RECORD*(head%window.Q_CAPACITY)
+let kind=window.get(at)
+window.set(window.E_KIND,kind)
+window.set(window.E_A,window.get(at+1))
+window.set(window.E_B,window.get(at+2))
+window.set(window.E_C,window.get(at+3))
+window.set(window.E_D,window.get(at+4))
+window.set(window.E_MODS,window.get(at+5))
+window.set(window.E_BUTTONS,window.get(at+6))
+window.set(window.E_REPEAT,if kind==window.K_KEYDOWN{window.get(at+3)}else{0})
+window.set(window.S_HEAD,head+1)
+if kind==window.K_CLOSE{
+window.set(window.S_CLOSED,1)
+}
+for f in window.handlers_for(window.kind_name(kind)){
+f()
+}
+if kind==window.K_MOVE or kind==window.K_DOWN or kind==window.K_UP{
+window.set(window.S_LAST_X,window.get(window.E_B))
+window.set(window.S_LAST_Y,window.get(window.E_C))
+}
+}
+window.set(window.E_KIND,0)
+}
+// The system's messages for this thread, delivered (the window procedure queues the events).
+fn pump(){
+unsafe{
+let msg:Ptr[U8]=Ptr.alloc(64)
+loop{
+if w32_peek(msg,Ptr.null(),0,0,1)==0{
+break
+}
+let _t=w32_translate(msg)
+let _d=w32_dispatch(msg)
+}
+msg.free()
+}
+}
+// Waits until `until` microseconds on the counter.
+fn wait_until(until:Int){
+loop{
+let left=until-window.now_us()
+if left<=0{
+break
+}
+unsafe{
+w32_sleep(if left>2000{(left/1000-1).to[U32]()}else{0})
+}
+}
+}
+// Gives the memory back and closes the window.
+fn teardown(){
+unsafe{
+let h=window.hwnd()
+if not h.is_null(){
+let _d=w32_destroy(h)
+}
+window.drop_surface()
+if window.get(window.S_PERIOD)!=0{
+let _e=w32_period_end(1)
+}
+window.set(window.S_HWND,0)
+}
+}
+/// Runs the window: until it is closed, asks the system for its messages, runs the handlers of the events they made, calls `f` with
+/// the seconds since the frame before (0.0 the first time, at most 0.25 after a pause), and waits for the display (`DwmFlush`; a
+/// timer at 60 a second where the compositor does not pace it). Then it closes the window and returns 0. A page returns at once
+/// from `web.frame_loop` and runs on; a window returns when it is done, so this is the last call of a `main`. State lives in a
+/// `Shared`, as the handlers of a page keep it.
+pub fn frame_loop[e](f:|Float|->()!ui!e)->Int!ui!e{
+if not window.is_open() or window.get(window.S_HWND)==0{
+return -1
+}
+var last=window.now_us()
+var first=true
+loop{
+window.pump()
+window.drain()
+if window.get(window.S_CLOSED)!=0{
+break
+}
+let t=window.now_us()
+let dt=if first{0.0}else{(t-last).to[Float]()/1000000.0}
+first=false
+last=t
+window.set(window.S_FRAME_US,t)
+f(if dt>0.25{0.25}else{dt})
+if window.get(window.S_CLOSED)!=0{
+break
+}
+unsafe{
+let _f=w32_gdi_flush()
+let hr=w32_dwm_flush()
+if hr!=0 or window.now_us()-t<2000{
+window.wait_until(t+16666)
+}
+}
+}
+window.teardown()
+0
+}

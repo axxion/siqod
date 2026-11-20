@@ -5,6 +5,7 @@ The user-interface stack (`std.gfx`, `std.ui`, effect `!ui`) is being built (doc
 - `!ui` is the effect `std.ui` needs; a package must allow it in `[caps]`.
 - `siq api std.gfx` lists what exists today (software rendering, images, paths); `siq api std.ui` lists the widgets when they exist.
 - Build UI programs for a target with `siq topic targets`.
+- A native window with a picture, keys and a mouse exists on Windows: `siq topic window` (`std.window`, the first stage of 5.6h).
 
 ## Text and games today (`std.gfx`, `std.web`)
 

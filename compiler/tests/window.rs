@@ -1,0 +1,204 @@
+//! `std.window` (5.6h1): a window on the desktop under the effect `!ui`, written in Siqod over the system's own libraries. Windows is the first
+//! system; the tests that make a window run on Windows only and say so elsewhere. They need a desktop to make a window on (a logged-in session
+//! or a runner's desktop): a program that is told by the system there is none prints `skipped: ...` and the test passes with a note, as the
+//! browser tests do without a browser. Nothing is shown on the screen: the windows are hidden (`open_with(.., false)`), input is posted to them
+//! (`PostMessageW`, so the messages take the window procedure's path like the keyboard's) and the pictures are read back from the window.
+//!   - `surface.sq` puts a picture on a window and reads it back at 1:1, at 2x and letterboxed, posts keys (scan codes, the extended flag, a
+//!     repeat), text with a surrogate pair, the mouse with its buttons, the wheel, a resize, a close, switches fullscreen, sets the title,
+//!     and prints one line per fact (`window/expected.txt`);
+//!   - `examples/snake` and `examples/breakout`, the same game source as the browser's, are played in a hidden window by a driver
+//!     (`window/snake_drive.sq`, `window/breakout_drive.sq`, copied into the package as `src/drive.sq`).
+//! Also here, on every system: the module is linked only for a program that writes `window.open(` or imports it (prose about "the window."
+//! does not link its C calls into a page), and the examples still check.
+
+mod common;
+
+use std::path::Path;
+
+fn copy(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let p = e.unwrap().path();
+        let target = to.join(p.file_name().unwrap());
+        if p.is_dir() {
+            copy(&p, &target);
+        } else {
+            std::fs::copy(&p, &target).unwrap();
+        }
+    }
+}
+
+fn window_file(name: &str) -> String {
+    std::fs::read_to_string(common::root().join("compiler/tests/window").join(name)).unwrap().replace("\r\n", "\n")
+}
+
+/// A package around one program with the capabilities a window test needs.
+fn package(tag: &str, main: &str) -> std::path::PathBuf {
+    let dir = common::scratch(tag);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("siq.toml"), format!("[package]\nname = \"{}\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[caps]\nallow = [\"ui\", \"io\", \"ffi\", \"unsafe\", \"time\"]\n", tag.replace('-', "_"))).unwrap();
+    std::fs::write(dir.join("src/main.sq"), main).unwrap();
+    dir
+}
+
+/// Builds `file` of `dir` natively and runs it; the output, or `None` (and a note) when the program found no desktop.
+fn build_and_run(dir: &Path, file: &str) -> Option<String> {
+    let exe = dir.join("window_test.exe");
+    let built = common::siq_in(dir, &["build", file, "-o", exe.to_str().unwrap()]);
+    assert_eq!(built.status, 0, "{}", built.stderr);
+    let ran = common::output_within(&mut std::process::Command::new(&exe).current_dir(dir)).unwrap();
+    let out = common::text(&ran.stdout);
+    assert_eq!((ran.status.code(), common::text(&ran.stderr)), (Some(0), String::new()), "{out}");
+    if out.starts_with("skipped") {
+        eprintln!("{}", out.trim());
+        return None;
+    }
+    Some(out)
+}
+
+#[test]
+fn a_window_shows_its_surface_and_answers_events() {
+    if !cfg!(windows) {
+        eprintln!("skipped: std.window has a Windows backend only so far (5.6h1)");
+        return;
+    }
+    let dir = package("window-surface", &window_file("surface.sq"));
+    let Some(out) = build_and_run(&dir, "src/main.sq") else { return };
+    assert_eq!(out, window_file("expected.txt"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The window's state is in a word of the running program of its own: `time.now()` after `open` reads the clock, and `with time = time.fixed(..)`
+/// still replaces it (the word was `time`'s once, and the clock read the window's address).
+#[test]
+fn a_window_and_the_clock_do_not_share_a_word() {
+    if !cfg!(windows) {
+        eprintln!("skipped: std.window has a Windows backend only so far (5.6h1)");
+        return;
+    }
+    let dir = package("window-time", &window_file("with_time.sq"));
+    let Some(out) = build_and_run(&dir, "src/main.sq") else { return };
+    assert_eq!(out, "real clock moves true\nreplaced clock true\nreal clock again true\nwindow open true handle true\nwindow closed true\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn play(example: &str, driver: &str, want: &[&str]) {
+    let dir = common::scratch(&format!("window-{example}"));
+    copy(&common::root().join("examples").join(example), &dir);
+    std::fs::write(dir.join("src/drive.sq"), window_file(driver)).unwrap();
+    let Some(out) = build_and_run(&dir, "src/drive.sq") else { return };
+    let got: Vec<&str> = out.lines().collect();
+    assert_eq!(got, want, "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn snake_plays_in_a_window() {
+    if !cfg!(windows) {
+        eprintln!("skipped: std.window has a Windows backend only so far (5.6h1)");
+        return;
+    }
+    play("snake", "snake_drive.sq", &["ok title", "ok start", "ok right", "ok down", "ok paused", "done"]);
+}
+
+#[test]
+fn breakout_plays_in_a_window() {
+    if !cfg!(windows) {
+        eprintln!("skipped: std.window has a Windows backend only so far (5.6h1)");
+        return;
+    }
+    play("breakout", "breakout_drive.sq", &["ok title", "ok serve", "ok mouse", "ok arrow", "ok launch", "ok brick", "ok paused", "ok resumed", "picture true", "done"]);
+}
+
+/// The window's calls into the system are linked for a program that names the module, not for a page that mentions "the window.".
+#[test]
+fn the_module_is_linked_when_named_and_not_for_prose() {
+    // Written as `window.open(` with no import: the compiler brings `std.window` (and the program checks under `!ui`).
+    let src = "fn main() !ui {\n    let _w = window.open(\"t\", 10, 10)\n}\n";
+    let dir = common::program("window-auto.sq", src);
+    let o = common::siq_in(&dir, &["check", "window-auto.sq"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    // A comment that ends a sentence with the word does not: a wasm module has no C calls and would refuse them.
+    let prose = "// Close the window.\nfn main() {\n    print(\"the window.\")\n}\n";
+    let dir = common::program("window-prose.sq", prose);
+    let out = dir.join("prose.wasm");
+    let o = common::siq_in(&dir, &["build", "window-prose.sq", "--target", "wasm", "-o", out.to_str().unwrap()]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+}
+
+/// A dependency cannot open a window unless its entry in `[deps]` grants `ui`.
+#[test]
+fn a_dependency_needs_the_ui_capability_to_open_a_window() {
+    let root = common::scratch("window-caps");
+    std::fs::create_dir_all(root.join("app/src")).unwrap();
+    std::fs::create_dir_all(root.join("lib/src")).unwrap();
+    std::fs::write(root.join("lib/siq.toml"), "[package]
+name = \"lib\"
+version = \"0.1.0\"
+edition = \"2027\"
+").unwrap();
+    std::fs::write(root.join("lib/src/lib.sq"), "use std.window
+
+pub fn show() !ui {
+    let _w = window.open(\"t\", 10, 10)
+}
+").unwrap();
+    std::fs::write(root.join("app/src/main.sq"), "use lib
+
+fn main() !ui {
+    lib.show()
+}
+").unwrap();
+    let manifest = |caps: &str| format!("[package]
+name = \"app\"
+version = \"0.1.0\"
+edition = \"2027\"
+
+[deps]
+lib = {{ path = \"../lib\", caps = [{caps}] }}
+");
+    let app = root.join("app");
+    std::fs::write(app.join("siq.toml"), manifest("")).unwrap();
+    let denied = common::siq_in(&app, &["check"]);
+    assert_ne!(denied.status, 0, "{}{}", denied.stdout, denied.stderr);
+    assert!(denied.stderr.contains("E0214") || denied.stdout.contains("E0214"), "{}{}", denied.stdout, denied.stderr);
+    std::fs::write(app.join("siq.toml"), manifest("\"ui\"")).unwrap();
+    let granted = common::siq_in(&app, &["check"]);
+    assert_eq!(granted.status, 0, "{}{}", granted.stdout, granted.stderr);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The rule that makes a foreign call in `std.window` count as `!ui` is the library module's alone: a package module that happens to be called
+/// `window` still needs `!ffi` and `!unsafe` for its own C calls (and its package the capabilities).
+#[test]
+fn a_package_module_called_window_gets_no_special_effects() {
+    let root = common::scratch("window-name");
+    std::fs::create_dir_all(root.join("app/src")).unwrap();
+    std::fs::create_dir_all(root.join("lib/src")).unwrap();
+    std::fs::write(root.join("lib/siq.toml"), "[package]\nname = \"lib\"\nversion = \"0.1.0\"\nedition = \"2027\"\n").unwrap();
+    std::fs::write(root.join("lib/src/window.sq"), "@link(\"user32\")\nextern \"c\" {\n    fn GetDC(h: Ptr[U8]) -> Ptr[U8]\n}\n\npub fn f() !ui {\n    unsafe {\n        let _d = GetDC(Ptr.null())\n    }\n}\n").unwrap();
+    std::fs::write(root.join("lib/src/lib.sq"), "pub use window\n").unwrap();
+    std::fs::write(root.join("app/src/main.sq"), "use lib.window\n\nfn main() !ui {\n    window.f()\n}\n").unwrap();
+    std::fs::write(root.join("app/siq.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[deps]\nlib = { path = \"../lib\", caps = [\"ui\"] }\n").unwrap();
+    let o = common::siq_in(&root.join("app"), &["check"]);
+    assert_ne!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(o.stderr.contains("E0214") && o.stderr.contains("E0440"), "{}{}", o.stdout, o.stderr);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The examples are one game source for the page and the window: every file checks, and the page's program builds for wasm.
+#[test]
+fn the_examples_check_for_the_page_and_the_window() {
+    for example in ["snake", "breakout"] {
+        let dir = common::scratch(&format!("window-check-{example}"));
+        copy(&common::root().join("examples").join(example), &dir);
+        for file in ["src/game.sq", "src/main.sq", "src/win_app.sq", "src/win_main.sq"] {
+            let o = common::siq_in(&dir, &["check", file]);
+            assert_eq!(o.status, 0, "{example} {file}: {}{}", o.stdout, o.stderr);
+        }
+        let out = dir.join("page.wasm");
+        let o = common::siq_in(&dir, &["build", "src/main.sq", "--target", "wasm", "--web", "-o", out.to_str().unwrap()]);
+        assert_eq!(o.status, 0, "{example}: {}", o.stderr);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

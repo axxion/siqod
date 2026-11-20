@@ -1109,9 +1109,10 @@ status 0
 formatted case.sq
 -- the file
 // Breakout in a browser page: `siq build . --target wasm --web -o dist/breakout.wasm` writes breakout.wasm, breakout.js and
-// breakout.html. The rules are in `game.sq` (plain Siqod, tested headless with `siq test src/game.sq`); this file is the page:
+// breakout.html. The rules are in `game.sq` (plain Siqod, tested headless with `siq test src/game.sq`), the drawing and the controls in
+// `play.sq` (also plain Siqod, shared with `win_main.sq`, which plays the same game in a window on Windows); this file is the page:
 // keys on the window, the pointer and touches on the canvas (pixels of the field, whatever size the page shows it), a frame
-// loop with the seconds since the last frame, and every picture drawn with `std.gfx` and `Canvas.text`.
+// loop with the seconds since the last frame, the sounds and the best score.
 // Move: mouse, finger, or arrows / A and D. Launch: Space, Enter, a click or a tap. P pauses, F is fullscreen, M mutes. The sounds are
 // synthesized (`std.audio`, no asset files) and start with the first key or click (a browser keeps a page silent until then).
 use std.web
@@ -1119,34 +1120,7 @@ use std.gfx
 use std.audio
 use std.audio_web
 use pkg.game
-const PX_W=640
-const PX_H=480
-const BEST_KEY="siqod-breakout-best"
-struct Input{
-left:Bool
-right:Bool
-target:Float
-launch:Bool
-pause:Bool
-blur:Bool
-}
-// A spark of a broken brick.
-struct Spark{
-x:Float
-y:Float
-vx:Float
-vy:Float
-life:Float
-row:Int
-}
-struct App{
-game:game.Game
-cv:gfx.Canvas
-el:web.Element
-font:gfx.Font
-sparks:List[Spark]
-shown:Str
-}
+use pkg.play
 // The sounds of the game, made once.
 struct Sfx{
 wall:audio.Sound
@@ -1175,8 +1149,8 @@ launch:audio.Synth.new(audio.Wave.Triangle,400.0,0.1).slide_to(800.0).with_volum
 over:audio.Synth.new(audio.Wave.Square,220.0,1.0).slide_to(40.0).with_volume(0.3).adsr(0.01,0.2,0.6,0.4).sound(),
 }
 }
-// Plays what a frame of the game made happen; `broken` says which rows the bricks that broke were in.
-fn play_sfx(au:audio_web.Audio,fx:Sfx,events:List[Int],broken:List[(Float,Float,Int)])!audio{
+// Plays what a frame of the game made happen; `rows` says which rows the bricks that broke were in.
+fn play_sfx(au:audio_web.Audio,fx:Sfx,events:List[Int],rows:List[Int])!audio{
 var nb=0
 for e in events{
 if e==game.SFX_WALL{
@@ -1186,7 +1160,7 @@ au.play(fx.paddle)
 }else if e==game.SFX_HIT{
 au.play(fx.hit)
 }else if e==game.SFX_BREAK{
-let row=if nb<broken.len(){broken[nb].2}else{0}
+let row=if nb<rows.len(){rows[nb]}else{0}
 nb+=1
 au.play(fx.breaks[row%8])
 }else if e==game.SFX_LOSE{
@@ -1199,6 +1173,272 @@ au.play(fx.launch)
 au.play(fx.over)
 }
 }
+}
+// One frame: what the keys and pointer left, the game, the sparks, the picture on the canvas.
+fn frame(app:Shared[play.App],input:Shared[play.Input],el:web.Element,shown:Shared[Str],au:audio_web.Audio,fx:Sfx,dt:Float)!web!audio{
+let c=play.take(input)
+app.update(|v|{
+var a=v
+let ev=a.advance(c,dt)
+play_sfx(au,fx,ev.sfx,ev.rows)
+if ev.best>=0{
+web.storage_set(play.BEST_KEY,"{ev.best}")
+}
+el.put_pixels(a.cv.pixels(),play.PX_W,play.PX_H,0,0)
+// The state, for tests and for tools that read the page: the canvas has no text of its own.
+let state=a.state_text()
+if state!=shown.get(){
+el.set_attr("data-state",state)
+el.set_attr("aria-label","Breakout. Score {a.game.score}, lives {a.game.lives}, level {a.game.level}")
+shown.set(state)
+}
+a
+})
+}
+pub fn main()!web!audio{
+let body=web.body()
+body.set_style("margin","0")
+body.set_style("max-width","none")
+body.set_style("padding","0")
+body.set_style("background","#0e101b")
+body.set_style("overflow","hidden")
+web.query("#siq-status").unwrap().set_style("display","none")
+web.set_title("Siqod Breakout")
+let page=web.query("#app").unwrap()
+page.set_style("display","flex")
+page.set_style("justify-content","center")
+page.set_style("align-items","center")
+page.set_style("height","100vh")
+let canvas=web.canvas(play.PX_W,play.PX_H)
+canvas.set_attr("id","game")
+canvas.set_attr("role","img")
+canvas.set_style("width","min(100vw, 133.33vh)")
+canvas.set_style("touch-action","none")
+canvas.set_style("cursor","none")
+page.append(canvas)
+let best=web.storage_get(play.BEST_KEY).unwrap_or("0").int_or(0)
+let au=audio_web.start()
+let fx=make_sfx()
+let muted:Shared[Bool]=Shared.new(false)
+let input=play.new_input()
+web.window_on("keydown",||{
+let act=play.on_key_down(input,web.event_key(),web.event_repeat())
+if act==play.KEY_USED{
+web.prevent_default()
+}else if act==play.KEY_MUTE{
+let now=muted.modify(|v|(not v,not v))
+au.set_volume(if now{0.0}else{1.0})
+}else if act==play.KEY_FULLSCREEN{
+if web.is_fullscreen(){
+web.exit_fullscreen()
+}else{
+canvas.request_fullscreen()
+}
+}
+})
+web.window_on("keyup",||play.on_key_up(input,web.event_key()))
+web.window_on("blur",||play.on_blur(input))
+// Mouse, pen and finger are pointers: a move steers (x is in the pixels of the field), a press launches.
+canvas.on("pointermove",||play.on_pointer_move(input,web.event_x()))
+canvas.on("pointerdown",||{
+let x=web.event_x()
+canvas.capture_pointer(web.event_pointer_id())
+play.on_pointer_down(input,x)
+})
+let state:Shared[play.App]=Shared.new(play.App.new(best,20241118+web.now()))
+let shown:Shared[Str]=Shared.new("")
+let _loop=web.frame_loop(|dt|frame(state,input,canvas,shown,au,fx,min(dt,0.05)))
+}
+@@ examples/breakout/src/main.sq (spoiled) fmt --check case.sq
+status 1
+-- standard output
+would reformat case.sq
+-- the file is unchanged
+@@ examples/breakout/src/main.sq (spoiled) fmt case.sq
+status 0
+-- standard output
+formatted case.sq
+-- the file
+// Breakout in a browser page: `siq build . --target wasm --web -o dist/breakout.wasm` writes breakout.wasm,breakout.js and
+// breakout.html. The rules are in `game.sq` (plain Siqod,tested headless with `siq test src/game.sq`),the drawing and the controls in
+// `play.sq` (also plain Siqod,shared with `win_main.sq`,which plays the same game in a window on Windows); this file is the page:
+// keys on the window,the pointer and touches on the canvas (pixels of the field,whatever size the page shows it),a frame
+// loop with the seconds since the last frame,the sounds and the best score.
+// Move: mouse,finger,or arrows / A and D. Launch: Space,Enter,a click or a tap. P pauses,F is fullscreen,M mutes. The sounds are
+// synthesized (`std.audio`,no asset files) and start with the first key or click (a browser keeps a page silent until then).
+use std.web
+use std.gfx
+use std.audio
+use std.audio_web
+use pkg.game
+use pkg.play
+// The sounds of the game,made once.
+struct Sfx{
+wall:audio.Sound
+paddle:audio.Sound
+hit:audio.Sound
+breaks:List[audio.Sound]
+lose:audio.Sound
+level:audio.Sound
+launch:audio.Sound
+over:audio.Sound
+}
+fn make_sfx()->Sfx{
+var breaks:List[audio.Sound]=[]
+for row in 0..8{
+let f=880.0-(row*70).to[Float]()
+breaks.push(audio.Synth.new(audio.Wave.Square,f,0.09).slide_to(f*1.5).with_volume(0.22).with_duty(0.25).adsr(0.002,0.03,0.6,0.04).sound())
+}
+Sfx{
+wall:audio.Synth.new(audio.Wave.Triangle,180.0,0.05).with_volume(0.5).sound(),
+paddle:audio.Synth.new(audio.Wave.Square,330.0,0.07).slide_to(440.0).with_volume(0.25).sound(),
+hit:audio.Synth.new(audio.Wave.Square,220.0,0.05).with_volume(0.2).with_duty(0.125).sound(),
+breaks:breaks,
+lose:audio.Synth.new(audio.Wave.Saw,330.0,0.6).slide_to(55.0).with_volume(0.3).adsr(0.005,0.1,0.7,0.2).sound(),
+level:audio.Synth.new(audio.Wave.Square,440.0,0.4).slide_to(1320.0).with_volume(0.22).with_duty(0.5).adsr(0.01,0.05,0.8,0.1).sound(),
+launch:audio.Synth.new(audio.Wave.Triangle,400.0,0.1).slide_to(800.0).with_volume(0.4).sound(),
+over:audio.Synth.new(audio.Wave.Square,220.0,1.0).slide_to(40.0).with_volume(0.3).adsr(0.01,0.2,0.6,0.4).sound(),
+}
+}
+// Plays what a frame of the game made happen; `rows` says which rows the bricks that broke were in.
+fn play_sfx(au:audio_web.Audio,fx:Sfx,events:List[Int],rows:List[Int])!audio{
+var nb=0
+for e in events{
+if e==game.SFX_WALL{
+au.play_with(fx.wall,1.0,0.0,false)
+}else if e==game.SFX_PADDLE{
+au.play(fx.paddle)
+}else if e==game.SFX_HIT{
+au.play(fx.hit)
+}else if e==game.SFX_BREAK{
+let row=if nb<rows.len(){rows[nb]}else{0}
+nb+=1
+au.play(fx.breaks[row%8])
+}else if e==game.SFX_LOSE{
+au.play(fx.lose)
+}else if e==game.SFX_LEVEL{
+au.play(fx.level)
+}else if e==game.SFX_LAUNCH{
+au.play(fx.launch)
+}else if e==game.SFX_OVER{
+au.play(fx.over)
+}
+}
+}
+// One frame: what the keys and pointer left,the game,the sparks,the picture on the canvas.
+fn frame(app:Shared[play.App],input:Shared[play.Input],el:web.Element,shown:Shared[Str],au:audio_web.Audio,fx:Sfx,dt:Float)!web!audio{
+let c=play.take(input)
+app.update(|v|{
+var a=v
+let ev=a.advance(c,dt)
+play_sfx(au,fx,ev.sfx,ev.rows)
+if ev.best>=0{
+web.storage_set(play.BEST_KEY,"{ev.best}")
+}
+el.put_pixels(a.cv.pixels(),play.PX_W,play.PX_H,0,0)
+// The state,for tests and for tools that read the page: the canvas has no text of its own.
+let state=a.state_text()
+if state!=shown.get(){
+el.set_attr("data-state",state)
+el.set_attr("aria-label","Breakout. Score {a.game.score},lives {a.game.lives},level {a.game.level}")
+shown.set(state)
+}
+a
+})
+}
+pub fn main()!web!audio{
+let body=web.body()
+body.set_style("margin","0")
+body.set_style("max-width","none")
+body.set_style("padding","0")
+body.set_style("background","#0e101b")
+body.set_style("overflow","hidden")
+web.query("#siq-status").unwrap().set_style("display","none")
+web.set_title("Siqod Breakout")
+let page=web.query("#app").unwrap()
+page.set_style("display","flex")
+page.set_style("justify-content","center")
+page.set_style("align-items","center")
+page.set_style("height","100vh")
+let canvas=web.canvas(play.PX_W,play.PX_H)
+canvas.set_attr("id","game")
+canvas.set_attr("role","img")
+canvas.set_style("width","min(100vw,133.33vh)")
+canvas.set_style("touch-action","none")
+canvas.set_style("cursor","none")
+page.append(canvas)
+let best=web.storage_get(play.BEST_KEY).unwrap_or("0").int_or(0)
+let au=audio_web.start()
+let fx=make_sfx()
+let muted:Shared[Bool]=Shared.new(false)
+let input=play.new_input()
+web.window_on("keydown",||{
+let act=play.on_key_down(input,web.event_key(),web.event_repeat())
+if act==play.KEY_USED{
+web.prevent_default()
+}else if act==play.KEY_MUTE{
+let now=muted.modify(|v|(not v,not v))
+au.set_volume(if now{0.0}else{1.0})
+}else if act==play.KEY_FULLSCREEN{
+if web.is_fullscreen(){
+web.exit_fullscreen()
+}else{
+canvas.request_fullscreen()
+}
+}
+})
+web.window_on("keyup",||play.on_key_up(input,web.event_key()))
+web.window_on("blur",||play.on_blur(input))
+// Mouse,pen and finger are pointers: a move steers (x is in the pixels of the field),a press launches.
+canvas.on("pointermove",||play.on_pointer_move(input,web.event_x()))
+canvas.on("pointerdown",||{
+let x=web.event_x()
+canvas.capture_pointer(web.event_pointer_id())
+play.on_pointer_down(input,x)
+})
+let state:Shared[play.App]=Shared.new(play.App.new(best,20241118+web.now()))
+let shown:Shared[Str]=Shared.new("")
+let _loop=web.frame_loop(|dt|frame(state,input,canvas,shown,au,fx,min(dt,0.05)))
+}
+@@ examples/breakout/src/play.sq (as is) fmt --check case.sq
+status 1
+-- standard output
+would reformat case.sq
+-- the file is unchanged
+@@ examples/breakout/src/play.sq (as is) fmt case.sq
+status 0
+-- standard output
+formatted case.sq
+-- the file
+// Breakout, the presentation: what the keys and the pointer leave for a frame, the sparks, the drawing, and one frame of all of it (`App.advance`).
+// Plain Siqod with no page or window in it, on top of the rules in `game.sq`; `main.sq` plays it in a browser page (`siq build . --target wasm --web`)
+// and `win_main.sq` in a window on Windows (`siq build src/win_main.sq`), each bringing its events, its frame loop, its picture and its sounds.
+use std.gfx
+use pkg.game
+pub const PX_W=640
+pub const PX_H=480
+pub const BEST_KEY="siqod-breakout-best"
+/// What `on_key_down` tells the program that called it about the key.
+pub const KEY_IGNORED=0
+pub const KEY_USED=1
+pub const KEY_MUTE=2
+pub const KEY_FULLSCREEN=3
+pub struct Input{
+left:Bool
+right:Bool
+target:Float
+launch:Bool
+pause:Bool
+blur:Bool
+}
+// A spark of a broken brick.
+pub struct Spark{
+x:Float
+y:Float
+vx:Float
+vy:Float
+life:Float
+row:Int
 }
 fn row_color(row:Int)->gfx.Color{
 match row%8{
@@ -1221,7 +1461,7 @@ fn centered(mut cv:gfx.Canvas,font:gfx.Font,s:Str,y:Float,size:Float,c:gfx.Color
 let w=font.measure(s,size)
 let _w=cv.text_top(font,size,(game.W-w)/2.0,y,s,c)
 }
-fn draw(mut cv:gfx.Canvas,font:gfx.Font,g:game.Game,sparks:List[Spark]){
+pub fn draw(mut cv:gfx.Canvas,font:gfx.Font,g:game.Game,sparks:List[Spark]){
 let ink=gfx.Color.rgb(232,235,245)
 let dim=gfx.Color.rgb(132,140,168)
 cv.clear(gfx.Color.rgb(14,16,27))
@@ -1304,9 +1544,50 @@ out.push(Spark{x:x,y:y,vx:d.0*sp,vy:d.1*sp-60.0,life:0.45,row:row})
 }
 out
 }
-// One frame: what the keys and pointer left, the game, the sparks, the picture on the canvas.
-fn frame(app:Shared[App],input:Shared[Input],au:audio_web.Audio,fx:Sfx,dt:Float)!web!audio{
-let c=input.modify(|v|{
+/// What one frame made happen, for the program that plays sounds and keeps the best score.
+pub struct Events{
+/// The sound events of the rules (`game.SFX_*`), in order.
+pub sfx:List[Int]
+/// The row of each brick that broke in this frame, in order.
+pub rows:List[Int]
+/// The new best score when this frame raised it, else -1.
+pub best:Int
+}
+pub struct App{
+pub game:game.Game
+pub cv:gfx.Canvas
+pub font:gfx.Font
+sparks:List[Spark]
+}
+impl App{
+pub fn new(best:Int,seed:Int)->App{
+App{game:game.Game.new(best,seed),cv:gfx.Canvas.new(PX_W,PX_H),font:gfx.Font.default(),sparks:[]}
+}
+/// One frame: what the keys and pointer left (`input`, which is emptied of what a frame takes), the rules for `dt` seconds, the
+/// sparks, and the picture drawn on `cv`.
+pub fn advance(mut self,c:game.Controls,dt:Float)->Events{
+let before=self.game.best
+self.game.tick(c,dt)
+self.sparks=spark_step(self.sparks,self.game.broken,dt)
+draw(mut self.cv,self.font,self.game,self.sparks)
+var rows:List[Int]=[]
+for b in self.game.broken{
+rows.push(b.2)
+}
+Events{sfx:self.game.sfx,rows:rows,best:if self.game.best!=before{self.game.best}else{-1}}
+}
+/// The state in words, for tests and for tools that read the page (the canvas has no text of its own).
+pub fn state_text(self)->Str{
+let g=self.game
+"{g.phase_name()} score {g.score} lives {g.lives} level {g.level} bricks {g.bricks.len()} paddle {g.paddle_x.to[Int]()} ball {g.bx.to[Int]()},{g.by.to[Int]()}"
+}
+}
+pub fn new_input()->Shared[Input]{
+Shared.new(Input{left:false,right:false,target:-1.0,launch:false,pause:false,blur:false})
+}
+/// Takes what the keys and pointer left for a frame as the rules' controls, and leaves nothing but what is held.
+pub fn take(input:Shared[Input])->game.Controls{
+input.modify(|v|{
 var w=v
 let ctl=game.controls(w.left,w.right,w.target,w.launch,w.pause,w.blur)
 w.target=-1.0
@@ -1315,111 +1596,69 @@ w.pause=false
 w.blur=false
 (w,ctl)
 })
-app.update(|v|{
-var a=v
-let before=a.game.best
-a.game.tick(c,dt)
-play_sfx(au,fx,a.game.sfx,a.game.broken)
-a.sparks=spark_step(a.sparks,a.game.broken,dt)
-if a.game.best!=before{
-web.storage_set(BEST_KEY,"{a.game.best}")
 }
-draw(mut a.cv,a.font,a.game,a.sparks)
-a.el.put_pixels(a.cv.pixels(),PX_W,PX_H,0,0)
-// The state, for tests and for tools that read the page: the canvas has no text of its own.
-let g=a.game
-let state="{g.phase_name()} score {g.score} lives {g.lives} level {g.level} bricks {g.bricks.len()} paddle {g.paddle_x.to[Int]()} ball {g.bx.to[Int]()},{g.by.to[Int]()}"
-if state!=a.shown{
-a.el.set_attr("data-state",state)
-a.el.set_attr("aria-label","Breakout. Score {g.score}, lives {g.lives}, level {g.level}")
-a.shown=state
-}
-a
-})
-}
-pub fn main()!web!audio{
-let body=web.body()
-body.set_style("margin","0")
-body.set_style("max-width","none")
-body.set_style("padding","0")
-body.set_style("background","#0e101b")
-body.set_style("overflow","hidden")
-web.query("#siq-status").unwrap().set_style("display","none")
-web.set_title("Siqod Breakout")
-let page=web.query("#app").unwrap()
-page.set_style("display","flex")
-page.set_style("justify-content","center")
-page.set_style("align-items","center")
-page.set_style("height","100vh")
-let canvas=web.canvas(PX_W,PX_H)
-canvas.set_attr("id","game")
-canvas.set_attr("role","img")
-canvas.set_style("width","min(100vw, 133.33vh)")
-canvas.set_style("touch-action","none")
-canvas.set_style("cursor","none")
-page.append(canvas)
-let best=web.storage_get(BEST_KEY).unwrap_or("0").int_or(0)
-let au=audio_web.start()
-let fx=make_sfx()
-let muted:Shared[Bool]=Shared.new(false)
-let input:Shared[Input]=Shared.new(Input{left:false,right:false,target:-1.0,launch:false,pause:false,blur:false})
-web.window_on("keydown",||{
-let key=web.event_key().lower()
-if key=="arrowleft"or key=="a"{
-web.prevent_default()
+/// A key goes down (`key` as the page or window names it: `"ArrowLeft"`, `" "`, `"a"`). Answers `KEY_USED` when the game took it
+/// (a page then keeps it from scrolling), `KEY_MUTE` or `KEY_FULLSCREEN` for the keys the program itself acts on.
+pub fn on_key_down(input:Shared[Input],key:Str,repeat:Bool)->Int{
+let k=key.lower()
+if k=="arrowleft"or k=="a"{
 input.update(|v|{
 var w=v
 w.left=true
 w
 })
-}else if key=="arrowright"or key=="d"{
-web.prevent_default()
+return KEY_USED
+}
+if k=="arrowright"or k=="d"{
 input.update(|v|{
 var w=v
 w.right=true
 w
 })
-}else if key==" "or key=="enter"{
-web.prevent_default()
+return KEY_USED
+}
+if k==" "or k=="enter"{
 input.update(|v|{
 var w=v
 w.launch=true
 w
 })
-}else if key=="p"or key=="escape"{
+return KEY_USED
+}
+if k=="p"or k=="escape"{
 input.update(|v|{
 var w=v
 w.pause=true
 w
 })
-}else if key=="m"and not web.event_repeat(){
-let now=muted.modify(|v|(not v,not v))
-au.set_volume(if now{0.0}else{1.0})
-}else if key=="f"and not web.event_repeat(){
-if web.is_fullscreen(){
-web.exit_fullscreen()
-}else{
-canvas.request_fullscreen()
+return KEY_IGNORED
 }
+if k=="m"and not repeat{
+return KEY_MUTE
 }
-})
-web.window_on("keyup",||{
-let key=web.event_key().lower()
-if key=="arrowleft"or key=="a"{
+if k=="f"and not repeat{
+return KEY_FULLSCREEN
+}
+KEY_IGNORED
+}
+pub fn on_key_up(input:Shared[Input],key:Str){
+let k=key.lower()
+if k=="arrowleft"or k=="a"{
 input.update(|v|{
 var w=v
 w.left=false
 w
 })
-}else if key=="arrowright"or key=="d"{
+}else if k=="arrowright"or k=="d"{
 input.update(|v|{
 var w=v
 w.right=false
 w
 })
 }
-})
-web.window_on("blur",||{
+}
+/// The window or page loses the focus: nothing is held any more.
+pub fn on_blur(input:Shared[Input]){
 input.update(|v|{
 var w=v
 w.left=false
@@ -1427,54 +1666,48 @@ w.right=false
 w.blur=true
 w
 })
-})
-// Mouse, pen and finger are pointers: a move steers (x is in the pixels of the field), a press launches.
-canvas.on("pointermove",||{
-let x=web.event_x()
+}
+/// The pointer moved to `x` (pixels of the field): the paddle follows.
+pub fn on_pointer_move(input:Shared[Input],x:Float){
 input.update(|v|{
 var w=v
 w.target=x
 w
 })
-})
-canvas.on("pointerdown",||{
-let x=web.event_x()
-canvas.capture_pointer(web.event_pointer_id())
+}
+/// A press at `x`: the paddle goes there and the ball is launched.
+pub fn on_pointer_down(input:Shared[Input],x:Float){
 input.update(|v|{
 var w=v
 w.target=x
 w.launch=true
 w
 })
-})
-let state:Shared[App]=Shared.new(App{game:game.Game.new(best,20241118+web.now()),cv:gfx.Canvas.new(PX_W,PX_H),el:canvas,font:gfx.Font.default(),sparks:[],shown:""})
-let _loop=web.frame_loop(|dt|frame(state,input,au,fx,min(dt,0.05)))
 }
-@@ examples/breakout/src/main.sq (spoiled) fmt --check case.sq
+@@ examples/breakout/src/play.sq (spoiled) fmt --check case.sq
 status 1
 -- standard output
 would reformat case.sq
 -- the file is unchanged
-@@ examples/breakout/src/main.sq (spoiled) fmt case.sq
+@@ examples/breakout/src/play.sq (spoiled) fmt case.sq
 status 0
 -- standard output
 formatted case.sq
 -- the file
-// Breakout in a browser page: `siq build . --target wasm --web -o dist/breakout.wasm` writes breakout.wasm,breakout.js and
-// breakout.html. The rules are in `game.sq` (plain Siqod,tested headless with `siq test src/game.sq`); this file is the page:
-// keys on the window,the pointer and touches on the canvas (pixels of the field,whatever size the page shows it),a frame
-// loop with the seconds since the last frame,and every picture drawn with `std.gfx` and `Canvas.text`.
-// Move: mouse,finger,or arrows / A and D. Launch: Space,Enter,a click or a tap. P pauses,F is fullscreen,M mutes. The sounds are
-// synthesized (`std.audio`,no asset files) and start with the first key or click (a browser keeps a page silent until then).
-use std.web
+// Breakout,the presentation: what the keys and the pointer leave for a frame,the sparks,the drawing,and one frame of all of it (`App.advance`).
+// Plain Siqod with no page or window in it,on top of the rules in `game.sq`; `main.sq` plays it in a browser page (`siq build . --target wasm --web`)
+// and `win_main.sq` in a window on Windows (`siq build src/win_main.sq`),each bringing its events,its frame loop,its picture and its sounds.
 use std.gfx
-use std.audio
-use std.audio_web
 use pkg.game
-const PX_W=640
-const PX_H=480
-const BEST_KEY="siqod-breakout-best"
-struct Input{
+pub const PX_W=640
+pub const PX_H=480
+pub const BEST_KEY="siqod-breakout-best"
+/// What `on_key_down` tells the program that called it about the key.
+pub const KEY_IGNORED=0
+pub const KEY_USED=1
+pub const KEY_MUTE=2
+pub const KEY_FULLSCREEN=3
+pub struct Input{
 left:Bool
 right:Bool
 target:Float
@@ -1483,74 +1716,13 @@ pause:Bool
 blur:Bool
 }
 // A spark of a broken brick.
-struct Spark{
+pub struct Spark{
 x:Float
 y:Float
 vx:Float
 vy:Float
 life:Float
 row:Int
-}
-struct App{
-game:game.Game
-cv:gfx.Canvas
-el:web.Element
-font:gfx.Font
-sparks:List[Spark]
-shown:Str
-}
-// The sounds of the game,made once.
-struct Sfx{
-wall:audio.Sound
-paddle:audio.Sound
-hit:audio.Sound
-breaks:List[audio.Sound]
-lose:audio.Sound
-level:audio.Sound
-launch:audio.Sound
-over:audio.Sound
-}
-fn make_sfx()->Sfx{
-var breaks:List[audio.Sound]=[]
-for row in 0..8{
-let f=880.0-(row*70).to[Float]()
-breaks.push(audio.Synth.new(audio.Wave.Square,f,0.09).slide_to(f*1.5).with_volume(0.22).with_duty(0.25).adsr(0.002,0.03,0.6,0.04).sound())
-}
-Sfx{
-wall:audio.Synth.new(audio.Wave.Triangle,180.0,0.05).with_volume(0.5).sound(),
-paddle:audio.Synth.new(audio.Wave.Square,330.0,0.07).slide_to(440.0).with_volume(0.25).sound(),
-hit:audio.Synth.new(audio.Wave.Square,220.0,0.05).with_volume(0.2).with_duty(0.125).sound(),
-breaks:breaks,
-lose:audio.Synth.new(audio.Wave.Saw,330.0,0.6).slide_to(55.0).with_volume(0.3).adsr(0.005,0.1,0.7,0.2).sound(),
-level:audio.Synth.new(audio.Wave.Square,440.0,0.4).slide_to(1320.0).with_volume(0.22).with_duty(0.5).adsr(0.01,0.05,0.8,0.1).sound(),
-launch:audio.Synth.new(audio.Wave.Triangle,400.0,0.1).slide_to(800.0).with_volume(0.4).sound(),
-over:audio.Synth.new(audio.Wave.Square,220.0,1.0).slide_to(40.0).with_volume(0.3).adsr(0.01,0.2,0.6,0.4).sound(),
-}
-}
-// Plays what a frame of the game made happen; `broken` says which rows the bricks that broke were in.
-fn play_sfx(au:audio_web.Audio,fx:Sfx,events:List[Int],broken:List[(Float,Float,Int)])!audio{
-var nb=0
-for e in events{
-if e==game.SFX_WALL{
-au.play_with(fx.wall,1.0,0.0,false)
-}else if e==game.SFX_PADDLE{
-au.play(fx.paddle)
-}else if e==game.SFX_HIT{
-au.play(fx.hit)
-}else if e==game.SFX_BREAK{
-let row=if nb<broken.len(){broken[nb].2}else{0}
-nb+=1
-au.play(fx.breaks[row%8])
-}else if e==game.SFX_LOSE{
-au.play(fx.lose)
-}else if e==game.SFX_LEVEL{
-au.play(fx.level)
-}else if e==game.SFX_LAUNCH{
-au.play(fx.launch)
-}else if e==game.SFX_OVER{
-au.play(fx.over)
-}
-}
 }
 fn row_color(row:Int)->gfx.Color{
 match row%8{
@@ -1573,7 +1745,7 @@ fn centered(mut cv:gfx.Canvas,font:gfx.Font,s:Str,y:Float,size:Float,c:gfx.Color
 let w=font.measure(s,size)
 let _w=cv.text_top(font,size,(game.W-w)/2.0,y,s,c)
 }
-fn draw(mut cv:gfx.Canvas,font:gfx.Font,g:game.Game,sparks:List[Spark]){
+pub fn draw(mut cv:gfx.Canvas,font:gfx.Font,g:game.Game,sparks:List[Spark]){
 let ink=gfx.Color.rgb(232,235,245)
 let dim=gfx.Color.rgb(132,140,168)
 cv.clear(gfx.Color.rgb(14,16,27))
@@ -1656,9 +1828,50 @@ out.push(Spark{x:x,y:y,vx:d.0*sp,vy:d.1*sp-60.0,life:0.45,row:row})
 }
 out
 }
-// One frame: what the keys and pointer left,the game,the sparks,the picture on the canvas.
-fn frame(app:Shared[App],input:Shared[Input],au:audio_web.Audio,fx:Sfx,dt:Float)!web!audio{
-let c=input.modify(|v|{
+/// What one frame made happen,for the program that plays sounds and keeps the best score.
+pub struct Events{
+/// The sound events of the rules (`game.SFX_*`),in order.
+pub sfx:List[Int]
+/// The row of each brick that broke in this frame,in order.
+pub rows:List[Int]
+/// The new best score when this frame raised it,else -1.
+pub best:Int
+}
+pub struct App{
+pub game:game.Game
+pub cv:gfx.Canvas
+pub font:gfx.Font
+sparks:List[Spark]
+}
+impl App{
+pub fn new(best:Int,seed:Int)->App{
+App{game:game.Game.new(best,seed),cv:gfx.Canvas.new(PX_W,PX_H),font:gfx.Font.default(),sparks:[]}
+}
+/// One frame: what the keys and pointer left (`input`,which is emptied of what a frame takes),the rules for `dt` seconds,the
+/// sparks,and the picture drawn on `cv`.
+pub fn advance(mut self,c:game.Controls,dt:Float)->Events{
+let before=self.game.best
+self.game.tick(c,dt)
+self.sparks=spark_step(self.sparks,self.game.broken,dt)
+draw(mut self.cv,self.font,self.game,self.sparks)
+var rows:List[Int]=[]
+for b in self.game.broken{
+rows.push(b.2)
+}
+Events{sfx:self.game.sfx,rows:rows,best:if self.game.best!=before{self.game.best}else{-1}}
+}
+/// The state in words,for tests and for tools that read the page (the canvas has no text of its own).
+pub fn state_text(self)->Str{
+let g=self.game
+"{g.phase_name()} score {g.score} lives {g.lives} level {g.level} bricks {g.bricks.len()} paddle {g.paddle_x.to[Int]()} ball {g.bx.to[Int]()},{g.by.to[Int]()}"
+}
+}
+pub fn new_input()->Shared[Input]{
+Shared.new(Input{left:false,right:false,target:-1.0,launch:false,pause:false,blur:false})
+}
+/// Takes what the keys and pointer left for a frame as the rules' controls,and leaves nothing but what is held.
+pub fn take(input:Shared[Input])->game.Controls{
+input.modify(|v|{
 var w=v
 let ctl=game.controls(w.left,w.right,w.target,w.launch,w.pause,w.blur)
 w.target=-1.0
@@ -1667,111 +1880,69 @@ w.pause=false
 w.blur=false
 (w,ctl)
 })
-app.update(|v|{
-var a=v
-let before=a.game.best
-a.game.tick(c,dt)
-play_sfx(au,fx,a.game.sfx,a.game.broken)
-a.sparks=spark_step(a.sparks,a.game.broken,dt)
-if a.game.best!=before{
-web.storage_set(BEST_KEY,"{a.game.best}")
 }
-draw(mut a.cv,a.font,a.game,a.sparks)
-a.el.put_pixels(a.cv.pixels(),PX_W,PX_H,0,0)
-// The state,for tests and for tools that read the page: the canvas has no text of its own.
-let g=a.game
-let state="{g.phase_name()} score {g.score} lives {g.lives} level {g.level} bricks {g.bricks.len()} paddle {g.paddle_x.to[Int]()} ball {g.bx.to[Int]()},{g.by.to[Int]()}"
-if state!=a.shown{
-a.el.set_attr("data-state",state)
-a.el.set_attr("aria-label","Breakout. Score {g.score},lives {g.lives},level {g.level}")
-a.shown=state
-}
-a
-})
-}
-pub fn main()!web!audio{
-let body=web.body()
-body.set_style("margin","0")
-body.set_style("max-width","none")
-body.set_style("padding","0")
-body.set_style("background","#0e101b")
-body.set_style("overflow","hidden")
-web.query("#siq-status").unwrap().set_style("display","none")
-web.set_title("Siqod Breakout")
-let page=web.query("#app").unwrap()
-page.set_style("display","flex")
-page.set_style("justify-content","center")
-page.set_style("align-items","center")
-page.set_style("height","100vh")
-let canvas=web.canvas(PX_W,PX_H)
-canvas.set_attr("id","game")
-canvas.set_attr("role","img")
-canvas.set_style("width","min(100vw,133.33vh)")
-canvas.set_style("touch-action","none")
-canvas.set_style("cursor","none")
-page.append(canvas)
-let best=web.storage_get(BEST_KEY).unwrap_or("0").int_or(0)
-let au=audio_web.start()
-let fx=make_sfx()
-let muted:Shared[Bool]=Shared.new(false)
-let input:Shared[Input]=Shared.new(Input{left:false,right:false,target:-1.0,launch:false,pause:false,blur:false})
-web.window_on("keydown",||{
-let key=web.event_key().lower()
-if key=="arrowleft"or key=="a"{
-web.prevent_default()
+/// A key goes down (`key` as the page or window names it: `"ArrowLeft"`,`" "`,`"a"`). Answers `KEY_USED` when the game took it
+/// (a page then keeps it from scrolling),`KEY_MUTE` or `KEY_FULLSCREEN` for the keys the program itself acts on.
+pub fn on_key_down(input:Shared[Input],key:Str,repeat:Bool)->Int{
+let k=key.lower()
+if k=="arrowleft"or k=="a"{
 input.update(|v|{
 var w=v
 w.left=true
 w
 })
-}else if key=="arrowright"or key=="d"{
-web.prevent_default()
+return KEY_USED
+}
+if k=="arrowright"or k=="d"{
 input.update(|v|{
 var w=v
 w.right=true
 w
 })
-}else if key==" "or key=="enter"{
-web.prevent_default()
+return KEY_USED
+}
+if k==" "or k=="enter"{
 input.update(|v|{
 var w=v
 w.launch=true
 w
 })
-}else if key=="p"or key=="escape"{
+return KEY_USED
+}
+if k=="p"or k=="escape"{
 input.update(|v|{
 var w=v
 w.pause=true
 w
 })
-}else if key=="m"and not web.event_repeat(){
-let now=muted.modify(|v|(not v,not v))
-au.set_volume(if now{0.0}else{1.0})
-}else if key=="f"and not web.event_repeat(){
-if web.is_fullscreen(){
-web.exit_fullscreen()
-}else{
-canvas.request_fullscreen()
+return KEY_IGNORED
 }
+if k=="m"and not repeat{
+return KEY_MUTE
 }
-})
-web.window_on("keyup",||{
-let key=web.event_key().lower()
-if key=="arrowleft"or key=="a"{
+if k=="f"and not repeat{
+return KEY_FULLSCREEN
+}
+KEY_IGNORED
+}
+pub fn on_key_up(input:Shared[Input],key:Str){
+let k=key.lower()
+if k=="arrowleft"or k=="a"{
 input.update(|v|{
 var w=v
 w.left=false
 w
 })
-}else if key=="arrowright"or key=="d"{
+}else if k=="arrowright"or k=="d"{
 input.update(|v|{
 var w=v
 w.right=false
 w
 })
 }
-})
-web.window_on("blur",||{
+}
+/// The window or page loses the focus: nothing is held any more.
+pub fn on_blur(input:Shared[Input]){
 input.update(|v|{
 var w=v
 w.left=false
@@ -1779,28 +1950,173 @@ w.right=false
 w.blur=true
 w
 })
-})
-// Mouse,pen and finger are pointers: a move steers (x is in the pixels of the field),a press launches.
-canvas.on("pointermove",||{
-let x=web.event_x()
+}
+/// The pointer moved to `x` (pixels of the field): the paddle follows.
+pub fn on_pointer_move(input:Shared[Input],x:Float){
 input.update(|v|{
 var w=v
 w.target=x
 w
 })
-})
-canvas.on("pointerdown",||{
-let x=web.event_x()
-canvas.capture_pointer(web.event_pointer_id())
+}
+/// A press at `x`: the paddle goes there and the ball is launched.
+pub fn on_pointer_down(input:Shared[Input],x:Float){
 input.update(|v|{
 var w=v
 w.target=x
 w.launch=true
 w
 })
+}
+@@ examples/breakout/src/win_app.sq (as is) fmt --check case.sq
+status 1
+-- standard output
+would reformat case.sq
+-- the file is unchanged
+@@ examples/breakout/src/win_app.sq (as is) fmt case.sq
+status 0
+-- standard output
+formatted case.sq
+-- the file
+// Breakout in a window on Windows: `siq build src/win_main.sq -o breakout.exe` makes an executable that opens a window and plays the same
+// game as the page (`game.sq` and `play.sq`; `main.sq` is the page). The window is `std.window` over the system's own libraries: keys,
+// the mouse (the paddle follows it, a click launches), a frame loop paced by the display, the picture put on the window's surface.
+// Mouse or arrows / A and D move, Space, Enter or a click launch, P pauses, F is fullscreen, Escape pauses. No sound yet (the page has it).
+use std.window
+use pkg.game
+use pkg.play
+// The window with the game in it, until it is closed. `visible` false keeps the window hidden (a test), and `hook` is called with the
+// number of every frame and the state of the game in words (`App.state_text`) before the frame runs (a test posts keys there and reads the state; the game passes a function that does nothing). The answer is
+// false when no window could be made.
+pub fn run[e](visible:Bool,hook:|Int,Str|->()!ui!e)->Bool!ui!e{
+let opened=window.open_with("Siqod Breakout",play.PX_W,play.PX_H,visible)
+match opened{
+err(_)=>return false
+ok(_)=>{}
+}
+window.set_cursor_visible(false)
+let input=play.new_input()
+window.on("keydown",||{
+let act=play.on_key_down(input,window.event_key(),window.event_repeat())
+if act==play.KEY_FULLSCREEN{
+window.toggle_fullscreen()
+}
 })
-let state:Shared[App]=Shared.new(App{game:game.Game.new(best,20241118+web.now()),cv:gfx.Canvas.new(PX_W,PX_H),el:canvas,font:gfx.Font.default(),sparks:[],shown:""})
-let _loop=web.frame_loop(|dt|frame(state,input,au,fx,min(dt,0.05)))
+window.on("keyup",||play.on_key_up(input,window.event_key()))
+window.on("blur",||play.on_blur(input))
+window.on("pointermove",||play.on_pointer_move(input,window.event_x()))
+window.on("pointerdown",||{
+if window.event_button()==0{
+play.on_pointer_down(input,window.event_x())
+}
+})
+let state:Shared[play.App]=Shared.new(play.App.new(0,20241118+window.now()))
+let frames:Shared[Int]=Shared.new(0)
+let _loop=window.frame_loop(|dt|{
+let n=frames.modify(|v|(v+1,v+1))
+hook(n,state.get().state_text())
+let c=play.take(input)
+state.update(|v|{
+var a=v
+let _ev=a.advance(c,min(dt,0.05))
+window.put_pixels(a.cv.pixels(),play.PX_W,play.PX_H,0,0)
+a
+})
+})
+true
+}
+@@ examples/breakout/src/win_app.sq (spoiled) fmt --check case.sq
+status 1
+-- standard output
+would reformat case.sq
+-- the file is unchanged
+@@ examples/breakout/src/win_app.sq (spoiled) fmt case.sq
+status 0
+-- standard output
+formatted case.sq
+-- the file
+// Breakout in a window on Windows: `siq build src/win_main.sq -o breakout.exe` makes an executable that opens a window and plays the same
+// game as the page (`game.sq` and `play.sq`; `main.sq` is the page). The window is `std.window` over the system's own libraries: keys,
+// the mouse (the paddle follows it,a click launches),a frame loop paced by the display,the picture put on the window's surface.
+// Mouse or arrows / A and D move,Space,Enter or a click launch,P pauses,F is fullscreen,Escape pauses. No sound yet (the page has it).
+use std.window
+use pkg.game
+use pkg.play
+// The window with the game in it,until it is closed. `visible` false keeps the window hidden (a test),and `hook` is called with the
+// number of every frame and the state of the game in words (`App.state_text`) before the frame runs (a test posts keys there and reads the state; the game passes a function that does nothing). The answer is
+// false when no window could be made.
+pub fn run[e](visible:Bool,hook:|Int,Str|->()!ui!e)->Bool!ui!e{
+let opened=window.open_with("Siqod Breakout",play.PX_W,play.PX_H,visible)
+match opened{
+err(_)=>return false
+ok(_)=>{}
+}
+window.set_cursor_visible(false)
+let input=play.new_input()
+window.on("keydown",||{
+let act=play.on_key_down(input,window.event_key(),window.event_repeat())
+if act==play.KEY_FULLSCREEN{
+window.toggle_fullscreen()
+}
+})
+window.on("keyup",||play.on_key_up(input,window.event_key()))
+window.on("blur",||play.on_blur(input))
+window.on("pointermove",||play.on_pointer_move(input,window.event_x()))
+window.on("pointerdown",||{
+if window.event_button()==0{
+play.on_pointer_down(input,window.event_x())
+}
+})
+let state:Shared[play.App]=Shared.new(play.App.new(0,20241118+window.now()))
+let frames:Shared[Int]=Shared.new(0)
+let _loop=window.frame_loop(|dt|{
+let n=frames.modify(|v|(v+1,v+1))
+hook(n,state.get().state_text())
+let c=play.take(input)
+state.update(|v|{
+var a=v
+let _ev=a.advance(c,min(dt,0.05))
+window.put_pixels(a.cv.pixels(),play.PX_W,play.PX_H,0,0)
+a
+})
+})
+true
+}
+@@ examples/breakout/src/win_main.sq (as is) fmt --check case.sq
+status 1
+-- standard output
+would reformat case.sq
+-- the file is unchanged
+@@ examples/breakout/src/win_main.sq (as is) fmt case.sq
+status 0
+-- standard output
+formatted case.sq
+-- the file
+// The Windows program: see `win_app.sq`.
+use std.io
+use pkg.win_app
+pub fn main()!ui!io{
+if not win_app.run(true,|_n,_s|{}){
+io.print("no window: this needs a Windows desktop")
+}
+}
+@@ examples/breakout/src/win_main.sq (spoiled) fmt --check case.sq
+status 1
+-- standard output
+would reformat case.sq
+-- the file is unchanged
+@@ examples/breakout/src/win_main.sq (spoiled) fmt case.sq
+status 0
+-- standard output
+formatted case.sq
+-- the file
+// The Windows program: see `win_app.sq`.
+use std.io
+use pkg.win_app
+pub fn main()!ui!io{
+if not win_app.run(true,|_n,_s|{}){
+io.print("no window: this needs a Windows desktop")
+}
 }
 @@ examples/concurrency.sq (as is) fmt --check case.sq
 status 0
@@ -1882,52 +2198,47 @@ status 0
 @@ examples/shapes.sq (spoiled) fmt case.sq
 status 0
 -- the file is unchanged
-@@ examples/snake/src/main.sq (as is) fmt --check case.sq
+@@ examples/snake/src/game.sq (as is) fmt --check case.sq
 status 1
 -- standard output
 would reformat case.sq
 -- the file is unchanged
-@@ examples/snake/src/main.sq (as is) fmt case.sq
+@@ examples/snake/src/game.sq (as is) fmt case.sq
 status 0
 -- standard output
 formatted case.sq
 -- the file
-// Snake in a browser page: `siq build . --target wasm --web -o dist/snake.wasm` writes snake.wasm, snake.js and
-// snake.html. The game is plain Siqod; the page gives it a canvas, key and pointer events and local storage (`std.web`),
-// and each frame is drawn with `std.gfx` and put on the canvas. Steer with the arrow keys or WASD (or swipe), Space or
-// Enter starts, P pauses. The blips (eating, dying, starting) are synthesized by `std.audio`, no asset files, and sound from the
-// first key or tap on (a browser keeps a page silent until then).
-use std.web
+// Snake, the game itself: the rules, the drawing and the keys, plain Siqod with no window or page in it. Two programs play it:
+// `main.sq` in a browser page (`siq build . --target wasm --web`) and `win_main.sq` in a window on Windows (`siq build src/win_main.sq`);
+// each brings its events, its frame loop and its way to show a picture, and calls what is here.
 use std.gfx
-use std.audio
-use std.audio_web
-const COLS=32
-const ROWS=24
-const CELL=20
-const WIDTH=640
-const HEIGHT=480
-const BEST_KEY="siqod-snake-best"
+pub const COLS=32
+pub const ROWS=24
+pub const CELL=20
+pub const WIDTH=640
+pub const HEIGHT=480
+pub const BEST_KEY="siqod-snake-best"
 @derive(Eq)
-enum Phase{
+pub enum Phase{
 Title
 Play
 Paused
 Over
 }
 // Directions turn clockwise: 0 up, 1 right, 2 down, 3 left.
-struct Game{
-phase:Phase
+pub struct Game{
+pub phase:Phase
 snake:List[(Int,Int)]
 dir:Int
 queue:List[Int]
 food:(Int,Int)
 score:Int
-best:Int
+pub best:Int
 seed:Int
 wait:Int
 }
 impl Game{
-fn new(best:Int,seed:Int)->Game{
+pub fn new(best:Int,seed:Int)->Game{
 Game{phase:Phase.Title,snake:[(15,12),(16,12),(17,12)],dir:1,queue:[],food:(24,12),score:0,best:best,seed:seed,wait:0}
 }
 fn random(mut self,n:Int)->Int{
@@ -1993,7 +2304,7 @@ self.snake.remove(0)
 }
 }
 /// One frame: the keys and taps since the last one, and `dt` milliseconds that passed.
-fn tick(mut self,turns:List[Int],go:Bool,pause:Bool,dt:Int){
+pub fn tick(mut self,turns:List[Int],go:Bool,pause:Bool,dt:Int){
 if go and self.phase==Phase.Paused{
 self.phase=Phase.Play
 }else if go and self.phase!=Phase.Play{
@@ -2020,10 +2331,10 @@ self.step()
 }
 }
 // What the page's events leave for the next frame.
-struct Input{
-turns:List[Int]
-go:Bool
-pause:Bool
+pub struct Input{
+pub turns:List[Int]
+pub go:Bool
+pub pause:Bool
 }
 fn rect(mut cv:gfx.Canvas,x:Int,y:Int,w:Int,h:Int,c:gfx.Color){
 cv.fill_rect(x.to[Float](),y.to[Float](),w.to[Float](),h.to[Float](),c)
@@ -2036,7 +2347,7 @@ fn centered(mut cv:gfx.Canvas,font:gfx.Font,s:Str,y:Int,size:Int,c:gfx.Color){
 let w=font.measure(s,size.to[Float]())
 let _w=cv.text_top(font,size.to[Float](),(WIDTH.to[Float]()-w)/2.0,y.to[Float](),s,c)
 }
-fn draw(mut cv:gfx.Canvas,font:gfx.Font,g:Game){
+pub fn draw(mut cv:gfx.Canvas,font:gfx.Font,g:Game){
 let ink=gfx.Color.rgb(230,232,240)
 let dim=gfx.Color.rgb(120,126,150)
 cv.clear(gfx.Color.rgb(16,18,28))
@@ -2079,48 +2390,37 @@ centered(mut cv,font,"Press Space to play again",310,28,dim)
 Phase.Play=>{}
 }
 }
-struct App{
-game:Game
-cv:gfx.Canvas
-el:web.Element
-font:gfx.Font
+// What one frame of the game did, for the program that plays sounds and keeps the best score.
+pub struct Events{
+pub ate:Bool
+pub died:Bool
+pub started:Bool
+/// The new best score when this frame raised it, else -1.
+pub best:Int
 }
-// The sounds of the game, made once.
-struct Sfx{
-eat:audio.Sound
-die:audio.Sound
-start:audio.Sound
+pub struct App{
+pub game:Game
+pub cv:gfx.Canvas
+pub font:gfx.Font
 }
-fn make_sfx()->Sfx{
-Sfx{
-eat:audio.blip(520.0,1040.0,0.08),
-die:audio.Synth.new(audio.Wave.Saw,260.0,0.5).slide_to(50.0).with_volume(0.3).adsr(0.005,0.1,0.7,0.15).sound(),
-start:audio.blip(330.0,660.0,0.1),
+impl App{
+pub fn new(best:Int,seed:Int)->App{
+App{game:Game.new(best,seed),cv:gfx.Canvas.new(WIDTH,HEIGHT),font:gfx.Font.default()}
+}
+/// One frame: what the keys and taps left (`turns`, `go`, `pause`), `dt` seconds of game time, and the picture drawn on `cv`.
+pub fn advance(mut self,turns:List[Int],go:Bool,pause:Bool,dt:Float)->Events{
+let before=self.game.best
+let was=self.game.phase
+let score=self.game.score
+self.game.tick(turns,go,pause,(dt*1000.0).to[Int]())
+draw(mut self.cv,self.font,self.game)
+Events{
+ate:self.game.score>score,
+died:self.game.phase==Phase.Over and was==Phase.Play,
+started:self.game.phase==Phase.Play and(was==Phase.Title or was==Phase.Over),
+best:if self.game.best!=before{self.game.best}else{-1},
 }
 }
-// One frame: what the keys and taps left, the time that passed (`dt` seconds), the game, the picture put on the canvas.
-fn frame(app:Shared[App],input:Shared[Input],au:audio_web.Audio,fx:Sfx,dt:Float)!web!audio{
-let(turns,go,pause)=input.modify(|v|(Input{turns:[],go:false,pause:false},(v.turns,v.go,v.pause)))
-app.update(|v|{
-var a=v
-let before=a.game.best
-let was=a.game.phase
-let score=a.game.score
-a.game.tick(turns,go,pause,(dt*1000.0).to[Int]())
-if a.game.phase==Phase.Over and was==Phase.Play{
-au.play(fx.die)
-}else if a.game.score>score{
-au.play(fx.eat)
-}else if a.game.phase==Phase.Play and(was==Phase.Title or was==Phase.Over){
-au.play(fx.start)
-}
-if a.game.best!=before{
-web.storage_set(BEST_KEY,"{a.game.best}")
-}
-draw(mut a.cv,a.font,a.game)
-a.el.put_pixels(a.cv.pixels(),WIDTH,HEIGHT,0,0)
-a
-})
 }
 // The turn a key asks for, -1 for none.
 fn key_turn(key:Str)->Int{
@@ -2132,126 +2432,99 @@ match key.lower(){
 _=>-1
 }
 }
-pub fn main()!web!audio{
-let body=web.body()
-body.set_style("margin","0")
-body.set_style("max-width","none")
-body.set_style("padding","0")
-body.set_style("background","#10121c")
-body.set_style("touch-action","none")
-web.query("#siq-status").unwrap().set_style("display","none")
-web.set_title("Siqod Snake")
-let app=web.query("#app").unwrap()
-app.set_style("display","flex")
-app.set_style("justify-content","center")
-app.set_style("align-items","center")
-app.set_style("height","100vh")
-let canvas=web.canvas(WIDTH,HEIGHT)
-canvas.set_attr("id","game")
-canvas.set_style("width","min(100vw, 133.33vh)")
-canvas.set_style("image-rendering","pixelated")
-app.append(canvas)
-let best=web.storage_get(BEST_KEY).unwrap_or("0").int_or(0)
-let au=audio_web.start()
-let fx=make_sfx()
-let input:Shared[Input]=Shared.new(Input{turns:[],go:false,pause:false})
-body.on("keydown",||{
-let key=web.event_key()
+/// What the keys leave for the next frame: the turn a key asks for, Space or Enter to start, P to pause. The answer is true when the
+/// game used the key (a page then keeps it from scrolling).
+pub fn on_key(input:Shared[Input],key:Str)->Bool{
 let turn=key_turn(key)
 if turn>=0{
-web.prevent_default()
 input.update(|v|{
 var w=v
 w.turns.push(turn)
 w
 })
-}else if key==" "or key=="Enter"{
-web.prevent_default()
+return true
+}
+if key==" "or key=="Enter"{
 input.update(|v|{
 var w=v
 w.go=true
 w
 })
-}else if key.lower()=="p"{
+return true
+}
+if key.lower()=="p"{
 input.update(|v|{
 var w=v
 w.pause=true
 w
 })
 }
-})
-// Touch and mouse: a short tap starts, a swipe turns.
-let start:Shared[(Int,Int)]=Shared.new((0,0))
-body.on("pointerdown",||start.set((web.event_int("clientX"),web.event_int("clientY"))))
-body.on("pointerup",||{
-let(x0,y0)=start.get()
-let dx=web.event_int("clientX")-x0
-let dy=web.event_int("clientY")-y0
-if abs(dx)<24 and abs(dy)<24{
+false
+}
+/// A press or a tap that starts the game (a click in a window).
+pub fn on_go(input:Shared[Input]){
 input.update(|v|{
 var w=v
 w.go=true
 w
 })
-}else{
-let turn=if abs(dx)>abs(dy){if dx>0{1}else{3}}else if dy>0{2}else{0}
+}
+/// A swipe or a drag in a direction: 0 up, 1 right, 2 down, 3 left.
+pub fn on_turn(input:Shared[Input],turn:Int){
 input.update(|v|{
 var w=v
 w.turns.push(turn)
 w
 })
 }
-})
-let game=Game.new(best,20241118+web.now())
-let state:Shared[App]=Shared.new(App{game:game,cv:gfx.Canvas.new(WIDTH,HEIGHT),el:canvas,font:gfx.Font.default()})
-let _loop=web.frame_loop(|dt|frame(state,input,au,fx,min(dt,0.1)))
+/// Takes what the keys left and leaves nothing: `(turns, go, pause)`.
+pub fn take(input:Shared[Input])->(List[Int],Bool,Bool){
+input.modify(|v|(Input{turns:[],go:false,pause:false},(v.turns,v.go,v.pause)))
 }
-@@ examples/snake/src/main.sq (spoiled) fmt --check case.sq
+pub fn new_input()->Shared[Input]{
+Shared.new(Input{turns:[],go:false,pause:false})
+}
+@@ examples/snake/src/game.sq (spoiled) fmt --check case.sq
 status 1
 -- standard output
 would reformat case.sq
 -- the file is unchanged
-@@ examples/snake/src/main.sq (spoiled) fmt case.sq
+@@ examples/snake/src/game.sq (spoiled) fmt case.sq
 status 0
 -- standard output
 formatted case.sq
 -- the file
-// Snake in a browser page: `siq build . --target wasm --web -o dist/snake.wasm` writes snake.wasm,snake.js and
-// snake.html. The game is plain Siqod; the page gives it a canvas,key and pointer events and local storage (`std.web`),
-// and each frame is drawn with `std.gfx` and put on the canvas. Steer with the arrow keys or WASD (or swipe),Space or
-// Enter starts,P pauses. The blips (eating,dying,starting) are synthesized by `std.audio`,no asset files,and sound from the
-// first key or tap on (a browser keeps a page silent until then).
-use std.web
+// Snake,the game itself: the rules,the drawing and the keys,plain Siqod with no window or page in it. Two programs play it:
+// `main.sq` in a browser page (`siq build . --target wasm --web`) and `win_main.sq` in a window on Windows (`siq build src/win_main.sq`);
+// each brings its events,its frame loop and its way to show a picture,and calls what is here.
 use std.gfx
-use std.audio
-use std.audio_web
-const COLS=32
-const ROWS=24
-const CELL=20
-const WIDTH=640
-const HEIGHT=480
-const BEST_KEY="siqod-snake-best"
+pub const COLS=32
+pub const ROWS=24
+pub const CELL=20
+pub const WIDTH=640
+pub const HEIGHT=480
+pub const BEST_KEY="siqod-snake-best"
 @derive(Eq)
-enum Phase{
+pub enum Phase{
 Title
 Play
 Paused
 Over
 }
 // Directions turn clockwise: 0 up,1 right,2 down,3 left.
-struct Game{
-phase:Phase
+pub struct Game{
+pub phase:Phase
 snake:List[(Int,Int)]
 dir:Int
 queue:List[Int]
 food:(Int,Int)
 score:Int
-best:Int
+pub best:Int
 seed:Int
 wait:Int
 }
 impl Game{
-fn new(best:Int,seed:Int)->Game{
+pub fn new(best:Int,seed:Int)->Game{
 Game{phase:Phase.Title,snake:[(15,12),(16,12),(17,12)],dir:1,queue:[],food:(24,12),score:0,best:best,seed:seed,wait:0}
 }
 fn random(mut self,n:Int)->Int{
@@ -2317,7 +2590,7 @@ self.snake.remove(0)
 }
 }
 /// One frame: the keys and taps since the last one,and `dt` milliseconds that passed.
-fn tick(mut self,turns:List[Int],go:Bool,pause:Bool,dt:Int){
+pub fn tick(mut self,turns:List[Int],go:Bool,pause:Bool,dt:Int){
 if go and self.phase==Phase.Paused{
 self.phase=Phase.Play
 }else if go and self.phase!=Phase.Play{
@@ -2344,10 +2617,10 @@ self.step()
 }
 }
 // What the page's events leave for the next frame.
-struct Input{
-turns:List[Int]
-go:Bool
-pause:Bool
+pub struct Input{
+pub turns:List[Int]
+pub go:Bool
+pub pause:Bool
 }
 fn rect(mut cv:gfx.Canvas,x:Int,y:Int,w:Int,h:Int,c:gfx.Color){
 cv.fill_rect(x.to[Float](),y.to[Float](),w.to[Float](),h.to[Float](),c)
@@ -2360,7 +2633,7 @@ fn centered(mut cv:gfx.Canvas,font:gfx.Font,s:Str,y:Int,size:Int,c:gfx.Color){
 let w=font.measure(s,size.to[Float]())
 let _w=cv.text_top(font,size.to[Float](),(WIDTH.to[Float]()-w)/2.0,y.to[Float](),s,c)
 }
-fn draw(mut cv:gfx.Canvas,font:gfx.Font,g:Game){
+pub fn draw(mut cv:gfx.Canvas,font:gfx.Font,g:Game){
 let ink=gfx.Color.rgb(230,232,240)
 let dim=gfx.Color.rgb(120,126,150)
 cv.clear(gfx.Color.rgb(16,18,28))
@@ -2403,13 +2676,121 @@ centered(mut cv,font,"Press Space to play again",310,28,dim)
 Phase.Play=>{}
 }
 }
-struct App{
-game:Game
-cv:gfx.Canvas
-el:web.Element
-font:gfx.Font
+// What one frame of the game did,for the program that plays sounds and keeps the best score.
+pub struct Events{
+pub ate:Bool
+pub died:Bool
+pub started:Bool
+/// The new best score when this frame raised it,else -1.
+pub best:Int
 }
-// The sounds of the game,made once.
+pub struct App{
+pub game:Game
+pub cv:gfx.Canvas
+pub font:gfx.Font
+}
+impl App{
+pub fn new(best:Int,seed:Int)->App{
+App{game:Game.new(best,seed),cv:gfx.Canvas.new(WIDTH,HEIGHT),font:gfx.Font.default()}
+}
+/// One frame: what the keys and taps left (`turns`,`go`,`pause`),`dt` seconds of game time,and the picture drawn on `cv`.
+pub fn advance(mut self,turns:List[Int],go:Bool,pause:Bool,dt:Float)->Events{
+let before=self.game.best
+let was=self.game.phase
+let score=self.game.score
+self.game.tick(turns,go,pause,(dt*1000.0).to[Int]())
+draw(mut self.cv,self.font,self.game)
+Events{
+ate:self.game.score>score,
+died:self.game.phase==Phase.Over and was==Phase.Play,
+started:self.game.phase==Phase.Play and(was==Phase.Title or was==Phase.Over),
+best:if self.game.best!=before{self.game.best}else{-1},
+}
+}
+}
+// The turn a key asks for,-1 for none.
+fn key_turn(key:Str)->Int{
+match key.lower(){
+"arrowup"|"w"=>0
+"arrowright"|"d"=>1
+"arrowdown"|"s"=>2
+"arrowleft"|"a"=>3
+_=>-1
+}
+}
+/// What the keys leave for the next frame: the turn a key asks for,Space or Enter to start,P to pause. The answer is true when the
+/// game used the key (a page then keeps it from scrolling).
+pub fn on_key(input:Shared[Input],key:Str)->Bool{
+let turn=key_turn(key)
+if turn>=0{
+input.update(|v|{
+var w=v
+w.turns.push(turn)
+w
+})
+return true
+}
+if key==" "or key=="Enter"{
+input.update(|v|{
+var w=v
+w.go=true
+w
+})
+return true
+}
+if key.lower()=="p"{
+input.update(|v|{
+var w=v
+w.pause=true
+w
+})
+}
+false
+}
+/// A press or a tap that starts the game (a click in a window).
+pub fn on_go(input:Shared[Input]){
+input.update(|v|{
+var w=v
+w.go=true
+w
+})
+}
+/// A swipe or a drag in a direction: 0 up,1 right,2 down,3 left.
+pub fn on_turn(input:Shared[Input],turn:Int){
+input.update(|v|{
+var w=v
+w.turns.push(turn)
+w
+})
+}
+/// Takes what the keys left and leaves nothing: `(turns,go,pause)`.
+pub fn take(input:Shared[Input])->(List[Int],Bool,Bool){
+input.modify(|v|(Input{turns:[],go:false,pause:false},(v.turns,v.go,v.pause)))
+}
+pub fn new_input()->Shared[Input]{
+Shared.new(Input{turns:[],go:false,pause:false})
+}
+@@ examples/snake/src/main.sq (as is) fmt --check case.sq
+status 1
+-- standard output
+would reformat case.sq
+-- the file is unchanged
+@@ examples/snake/src/main.sq (as is) fmt case.sq
+status 0
+-- standard output
+formatted case.sq
+-- the file
+// Snake in a browser page: `siq build . --target wasm --web -o dist/snake.wasm` writes snake.wasm, snake.js and
+// snake.html. The game is plain Siqod (`game.sq`, the same that `win_main.sq` plays in a window on Windows); the page gives it
+// a canvas, key and pointer events and local storage (`std.web`), and each frame is drawn with `std.gfx` and put on the canvas. Steer
+// with the arrow keys or WASD (or swipe), Space or Enter starts, P pauses. The blips (eating, dying, starting) are synthesized by
+// `std.audio`, no asset files, and sound from the first key or tap on (a browser keeps a page silent until then).
+use std.web
+use std.gfx
+use std.audio
+use std.audio_web
+use pkg.game
+// The sounds of the game, made once.
 struct Sfx{
 eat:audio.Sound
 die:audio.Sound
@@ -2422,39 +2803,25 @@ die:audio.Synth.new(audio.Wave.Saw,260.0,0.5).slide_to(50.0).with_volume(0.3).ad
 start:audio.blip(330.0,660.0,0.1),
 }
 }
-// One frame: what the keys and taps left,the time that passed (`dt` seconds),the game,the picture put on the canvas.
-fn frame(app:Shared[App],input:Shared[Input],au:audio_web.Audio,fx:Sfx,dt:Float)!web!audio{
-let(turns,go,pause)=input.modify(|v|(Input{turns:[],go:false,pause:false},(v.turns,v.go,v.pause)))
+// One frame: what the keys and taps left, the time that passed (`dt` seconds), the game, the picture put on the canvas.
+fn frame(app:Shared[game.App],input:Shared[game.Input],el:web.Element,au:audio_web.Audio,fx:Sfx,dt:Float)!web!audio{
+let(turns,go,pause)=game.take(input)
 app.update(|v|{
 var a=v
-let before=a.game.best
-let was=a.game.phase
-let score=a.game.score
-a.game.tick(turns,go,pause,(dt*1000.0).to[Int]())
-if a.game.phase==Phase.Over and was==Phase.Play{
+let ev=a.advance(turns,go,pause,dt)
+if ev.died{
 au.play(fx.die)
-}else if a.game.score>score{
+}else if ev.ate{
 au.play(fx.eat)
-}else if a.game.phase==Phase.Play and(was==Phase.Title or was==Phase.Over){
+}else if ev.started{
 au.play(fx.start)
 }
-if a.game.best!=before{
-web.storage_set(BEST_KEY,"{a.game.best}")
+if ev.best>=0{
+web.storage_set(game.BEST_KEY,"{ev.best}")
 }
-draw(mut a.cv,a.font,a.game)
-a.el.put_pixels(a.cv.pixels(),WIDTH,HEIGHT,0,0)
+el.put_pixels(a.cv.pixels(),game.WIDTH,game.HEIGHT,0,0)
 a
 })
-}
-// The turn a key asks for,-1 for none.
-fn key_turn(key:Str)->Int{
-match key.lower(){
-"arrowup"|"w"=>0
-"arrowright"|"d"=>1
-"arrowdown"|"s"=>2
-"arrowleft"|"a"=>3
-_=>-1
-}
 }
 pub fn main()!web!audio{
 let body=web.body()
@@ -2470,38 +2837,115 @@ app.set_style("display","flex")
 app.set_style("justify-content","center")
 app.set_style("align-items","center")
 app.set_style("height","100vh")
-let canvas=web.canvas(WIDTH,HEIGHT)
+let canvas=web.canvas(game.WIDTH,game.HEIGHT)
+canvas.set_attr("id","game")
+canvas.set_style("width","min(100vw, 133.33vh)")
+canvas.set_style("image-rendering","pixelated")
+app.append(canvas)
+let best=web.storage_get(game.BEST_KEY).unwrap_or("0").int_or(0)
+let au=audio_web.start()
+let fx=make_sfx()
+let input=game.new_input()
+body.on("keydown",||{
+if game.on_key(input,web.event_key()){
+web.prevent_default()
+}
+})
+// Touch and mouse: a short tap starts, a swipe turns.
+let start:Shared[(Int,Int)]=Shared.new((0,0))
+body.on("pointerdown",||start.set((web.event_int("clientX"),web.event_int("clientY"))))
+body.on("pointerup",||{
+let(x0,y0)=start.get()
+let dx=web.event_int("clientX")-x0
+let dy=web.event_int("clientY")-y0
+if abs(dx)<24 and abs(dy)<24{
+game.on_go(input)
+}else{
+game.on_turn(input,if abs(dx)>abs(dy){if dx>0{1}else{3}}else if dy>0{2}else{0})
+}
+})
+let state:Shared[game.App]=Shared.new(game.App.new(best,20241118+web.now()))
+let _loop=web.frame_loop(|dt|frame(state,input,canvas,au,fx,min(dt,0.1)))
+}
+@@ examples/snake/src/main.sq (spoiled) fmt --check case.sq
+status 1
+-- standard output
+would reformat case.sq
+-- the file is unchanged
+@@ examples/snake/src/main.sq (spoiled) fmt case.sq
+status 0
+-- standard output
+formatted case.sq
+-- the file
+// Snake in a browser page: `siq build . --target wasm --web -o dist/snake.wasm` writes snake.wasm,snake.js and
+// snake.html. The game is plain Siqod (`game.sq`,the same that `win_main.sq` plays in a window on Windows); the page gives it
+// a canvas,key and pointer events and local storage (`std.web`),and each frame is drawn with `std.gfx` and put on the canvas. Steer
+// with the arrow keys or WASD (or swipe),Space or Enter starts,P pauses. The blips (eating,dying,starting) are synthesized by
+// `std.audio`,no asset files,and sound from the first key or tap on (a browser keeps a page silent until then).
+use std.web
+use std.gfx
+use std.audio
+use std.audio_web
+use pkg.game
+// The sounds of the game,made once.
+struct Sfx{
+eat:audio.Sound
+die:audio.Sound
+start:audio.Sound
+}
+fn make_sfx()->Sfx{
+Sfx{
+eat:audio.blip(520.0,1040.0,0.08),
+die:audio.Synth.new(audio.Wave.Saw,260.0,0.5).slide_to(50.0).with_volume(0.3).adsr(0.005,0.1,0.7,0.15).sound(),
+start:audio.blip(330.0,660.0,0.1),
+}
+}
+// One frame: what the keys and taps left,the time that passed (`dt` seconds),the game,the picture put on the canvas.
+fn frame(app:Shared[game.App],input:Shared[game.Input],el:web.Element,au:audio_web.Audio,fx:Sfx,dt:Float)!web!audio{
+let(turns,go,pause)=game.take(input)
+app.update(|v|{
+var a=v
+let ev=a.advance(turns,go,pause,dt)
+if ev.died{
+au.play(fx.die)
+}else if ev.ate{
+au.play(fx.eat)
+}else if ev.started{
+au.play(fx.start)
+}
+if ev.best>=0{
+web.storage_set(game.BEST_KEY,"{ev.best}")
+}
+el.put_pixels(a.cv.pixels(),game.WIDTH,game.HEIGHT,0,0)
+a
+})
+}
+pub fn main()!web!audio{
+let body=web.body()
+body.set_style("margin","0")
+body.set_style("max-width","none")
+body.set_style("padding","0")
+body.set_style("background","#10121c")
+body.set_style("touch-action","none")
+web.query("#siq-status").unwrap().set_style("display","none")
+web.set_title("Siqod Snake")
+let app=web.query("#app").unwrap()
+app.set_style("display","flex")
+app.set_style("justify-content","center")
+app.set_style("align-items","center")
+app.set_style("height","100vh")
+let canvas=web.canvas(game.WIDTH,game.HEIGHT)
 canvas.set_attr("id","game")
 canvas.set_style("width","min(100vw,133.33vh)")
 canvas.set_style("image-rendering","pixelated")
 app.append(canvas)
-let best=web.storage_get(BEST_KEY).unwrap_or("0").int_or(0)
+let best=web.storage_get(game.BEST_KEY).unwrap_or("0").int_or(0)
 let au=audio_web.start()
 let fx=make_sfx()
-let input:Shared[Input]=Shared.new(Input{turns:[],go:false,pause:false})
+let input=game.new_input()
 body.on("keydown",||{
-let key=web.event_key()
-let turn=key_turn(key)
-if turn>=0{
+if game.on_key(input,web.event_key()){
 web.prevent_default()
-input.update(|v|{
-var w=v
-w.turns.push(turn)
-w
-})
-}else if key==" "or key=="Enter"{
-web.prevent_default()
-input.update(|v|{
-var w=v
-w.go=true
-w
-})
-}else if key.lower()=="p"{
-input.update(|v|{
-var w=v
-w.pause=true
-w
-})
 }
 })
 // Touch and mouse: a short tap starts,a swipe turns.
@@ -2512,23 +2956,161 @@ let(x0,y0)=start.get()
 let dx=web.event_int("clientX")-x0
 let dy=web.event_int("clientY")-y0
 if abs(dx)<24 and abs(dy)<24{
-input.update(|v|{
-var w=v
-w.go=true
-w
-})
+game.on_go(input)
 }else{
-let turn=if abs(dx)>abs(dy){if dx>0{1}else{3}}else if dy>0{2}else{0}
-input.update(|v|{
-var w=v
-w.turns.push(turn)
-w
-})
+game.on_turn(input,if abs(dx)>abs(dy){if dx>0{1}else{3}}else if dy>0{2}else{0})
 }
 })
-let game=Game.new(best,20241118+web.now())
-let state:Shared[App]=Shared.new(App{game:game,cv:gfx.Canvas.new(WIDTH,HEIGHT),el:canvas,font:gfx.Font.default()})
-let _loop=web.frame_loop(|dt|frame(state,input,au,fx,min(dt,0.1)))
+let state:Shared[game.App]=Shared.new(game.App.new(best,20241118+web.now()))
+let _loop=web.frame_loop(|dt|frame(state,input,canvas,au,fx,min(dt,0.1)))
+}
+@@ examples/snake/src/win_app.sq (as is) fmt --check case.sq
+status 1
+-- standard output
+would reformat case.sq
+-- the file is unchanged
+@@ examples/snake/src/win_app.sq (as is) fmt case.sq
+status 0
+-- standard output
+formatted case.sq
+-- the file
+// Snake in a window on Windows: `siq build src/win_main.sq -o snake.exe` makes an executable that opens a window and plays the same
+// game as the page (`game.sq`; `main.sq` is the page). The window is `std.window` over the system's own libraries: keys, the
+// mouse, a frame loop paced by the display, the picture put on the window's surface. Arrows or WASD steer, Space or Enter starts
+// (a click too), P pauses, F toggles fullscreen, Escape closes. No sound yet (the page has it: `std.audio_web`).
+use std.window
+use std.gfx
+use pkg.game
+// The window with the game in it, until it is closed. `visible` false keeps the window hidden (a test), and `hook` is called with the
+// number of every frame before the frame runs (a test posts keys there; the game passes a function that does nothing).
+pub fn run[e](visible:Bool,hook:|Int|->()!ui!e)->Bool!ui!e{
+let opened=window.open_with("Siqod Snake",game.WIDTH,game.HEIGHT,visible)
+match opened{
+err(_)=>return false
+ok(_)=>{}
+}
+let input=game.new_input()
+window.on("keydown",||{
+let key=window.event_key()
+if key=="Escape"{
+window.close()
+}else if(key=="f"or key=="F")and not window.event_repeat(){
+window.toggle_fullscreen()
+}else{
+let _used=game.on_key(input,key)
+}
+})
+window.on("pointerdown",||{
+if window.event_button()==0{
+game.on_go(input)
+}
+})
+let state:Shared[game.App]=Shared.new(game.App.new(0,20241118+window.now()))
+let frames:Shared[Int]=Shared.new(0)
+let _loop=window.frame_loop(|dt|{
+let n=frames.modify(|v|(v+1,v+1))
+hook(n)
+let(turns,go,pause)=game.take(input)
+state.update(|v|{
+var a=v
+let _ev=a.advance(turns,go,pause,min(dt,0.1))
+window.put_pixels(a.cv.pixels(),game.WIDTH,game.HEIGHT,0,0)
+a
+})
+})
+true
+}
+@@ examples/snake/src/win_app.sq (spoiled) fmt --check case.sq
+status 1
+-- standard output
+would reformat case.sq
+-- the file is unchanged
+@@ examples/snake/src/win_app.sq (spoiled) fmt case.sq
+status 0
+-- standard output
+formatted case.sq
+-- the file
+// Snake in a window on Windows: `siq build src/win_main.sq -o snake.exe` makes an executable that opens a window and plays the same
+// game as the page (`game.sq`; `main.sq` is the page). The window is `std.window` over the system's own libraries: keys,the
+// mouse,a frame loop paced by the display,the picture put on the window's surface. Arrows or WASD steer,Space or Enter starts
+// (a click too),P pauses,F toggles fullscreen,Escape closes. No sound yet (the page has it: `std.audio_web`).
+use std.window
+use std.gfx
+use pkg.game
+// The window with the game in it,until it is closed. `visible` false keeps the window hidden (a test),and `hook` is called with the
+// number of every frame before the frame runs (a test posts keys there; the game passes a function that does nothing).
+pub fn run[e](visible:Bool,hook:|Int|->()!ui!e)->Bool!ui!e{
+let opened=window.open_with("Siqod Snake",game.WIDTH,game.HEIGHT,visible)
+match opened{
+err(_)=>return false
+ok(_)=>{}
+}
+let input=game.new_input()
+window.on("keydown",||{
+let key=window.event_key()
+if key=="Escape"{
+window.close()
+}else if(key=="f"or key=="F")and not window.event_repeat(){
+window.toggle_fullscreen()
+}else{
+let _used=game.on_key(input,key)
+}
+})
+window.on("pointerdown",||{
+if window.event_button()==0{
+game.on_go(input)
+}
+})
+let state:Shared[game.App]=Shared.new(game.App.new(0,20241118+window.now()))
+let frames:Shared[Int]=Shared.new(0)
+let _loop=window.frame_loop(|dt|{
+let n=frames.modify(|v|(v+1,v+1))
+hook(n)
+let(turns,go,pause)=game.take(input)
+state.update(|v|{
+var a=v
+let _ev=a.advance(turns,go,pause,min(dt,0.1))
+window.put_pixels(a.cv.pixels(),game.WIDTH,game.HEIGHT,0,0)
+a
+})
+})
+true
+}
+@@ examples/snake/src/win_main.sq (as is) fmt --check case.sq
+status 1
+-- standard output
+would reformat case.sq
+-- the file is unchanged
+@@ examples/snake/src/win_main.sq (as is) fmt case.sq
+status 0
+-- standard output
+formatted case.sq
+-- the file
+// The Windows program: see `win_app.sq`.
+use std.io
+use pkg.win_app
+pub fn main()!ui!io{
+if not win_app.run(true,|_n|{}){
+io.print("no window: this needs a Windows desktop")
+}
+}
+@@ examples/snake/src/win_main.sq (spoiled) fmt --check case.sq
+status 1
+-- standard output
+would reformat case.sq
+-- the file is unchanged
+@@ examples/snake/src/win_main.sq (spoiled) fmt case.sq
+status 0
+-- standard output
+formatted case.sq
+-- the file
+// The Windows program: see `win_app.sq`.
+use std.io
+use pkg.win_app
+pub fn main()!ui!io{
+if not win_app.run(true,|_n|{}){
+io.print("no window: this needs a Windows desktop")
+}
 }
 @@ examples/sqlite.sq (as is) fmt --check case.sq
 status 0

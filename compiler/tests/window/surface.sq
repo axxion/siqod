@@ -1,0 +1,247 @@
+// `std.window` on Windows, with no person (5.6h1): a hidden window of 320 by 240 surface pixels, a picture put on it, the picture read back
+// from the window (`capture`: the window draws on a memory device context, its own `WM_PAINT` code) at 1:1, at 2x and letterboxed in a wider
+// client area (the stretch, the bars, the pixel order red-blue), the events the system would send (`PostMessageW`: keys with scan codes and
+// the extended flag, a repeat, text with a surrogate pair, the mouse with its buttons at places that map back to surface pixels, the
+// wheel, a resize, focus, a close), the codes and key names the page would give, fullscreen, the title, and the frame loop's time. One
+// line per fact, in the order they happen; `tests/window.rs` compares them with `expected.txt`. A machine with no desktop to make a window
+// on prints `skipped: ...` and nothing else.
+use std.window
+use std.gfx
+use std.io
+
+@link("user32")
+extern "c" {
+    fn PostMessageW(hwnd: Ptr[U8], msg: U32, wparam: U64, lparam: I64) -> I32
+    fn ClientToScreen(hwnd: Ptr[U8], point: Ptr[I32]) -> I32
+    fn GetWindowTextW(hwnd: Ptr[U8], text: Ptr[U16], max: I32) -> I32
+    fn GetSystemMetrics(index: I32) -> I32
+}
+
+fn post(msg: Int, wparam: Int, lparam: Int) !ui !unsafe !ffi {
+    let h: Ptr[U8] = Ptr.from_addr(window.native_handle().to[U64]())
+    unsafe {
+        let _p = PostMessageW(h, msg.to[U32](), wparam.to[U64](), lparam.to[I64]())
+    }
+}
+
+fn xy(x: Int, y: Int) -> Int {
+    x + y * 65536
+}
+
+// A key as the keyboard driver sends it: scan code in bits 16 to 23, the extended flag in 24, the repeat flag in 30.
+fn key_down(vk: Int, scan: Int, repeat: Bool) !ui !unsafe !ffi {
+    post(256, vk, 1 + (scan & 255) * 65536 + (if scan >= 256 { 16777216 } else { 0 }) + (if repeat { 1073741824 } else { 0 }))
+}
+
+fn key_up(vk: Int, scan: Int) !ui !unsafe !ffi {
+    post(257, vk, 1 + (scan & 255) * 65536 + (if scan >= 256 { 16777216 } else { 0 }) + 3221225472)
+}
+
+// The screen place of a client place (a wheel message carries screen coordinates).
+fn screen_of(x: Int, y: Int) -> Int !ui !unsafe !ffi {
+    let h: Ptr[U8] = Ptr.from_addr(window.native_handle().to[U64]())
+    unsafe {
+        let p: Ptr[I32] = Ptr.alloc(2)
+        p.write(x.to[I32]())
+        p.offset(1).write(y.to[I32]())
+        let _c = ClientToScreen(h, p)
+        let sx = p.read().to[Int]()
+        let sy = p.offset(1).read().to[Int]()
+        p.free()
+        sx + sy * 65536
+    }
+}
+
+fn title_of() -> Str !ui !unsafe !ffi {
+    let h: Ptr[U8] = Ptr.from_addr(window.native_handle().to[U64]())
+    unsafe {
+        let t: Ptr[U16] = Ptr.alloc(64)
+        let n = GetWindowTextW(h, t, 64).to[Int]()
+        var units: Buf[U16] = Buf.new(n)
+        for i in 0..n {
+            units[i] = t.offset(i).read()
+        }
+        t.free()
+        Str.from_utf16(units)
+    }
+}
+
+fn picture() -> gfx.Canvas {
+    var cv = gfx.Canvas.new(320, 240)
+    for y in 0..240 {
+        for x in 0..320 {
+            cv.fill_rect(x.to[Float](), y.to[Float](), 1.0, 1.0, gfx.Color.rgb(x % 256, y % 256, (x * 3 + y * 5) % 256))
+        }
+    }
+    cv.fill_rect(0.0, 0.0, 40.0, 30.0, gfx.Color.rgb(250, 10, 10))
+    cv
+}
+
+// Whether the capture is the picture drawn `k` times as large in its top left corner (the rest black), the picture starting at `(ox, oy)`.
+fn scaled_equal(shot: Buf[U32], sw: Int, px: Buf[U32], k: Int, ox: Int, oy: Int) -> Bool {
+    for y in 0..240 * k {
+        for x in 0..320 * k {
+            if shot[(y + oy) * sw + x + ox] != px[(y / k) * 320 + x / k] {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn add(log: Shared[List[Str]], line: Str) {
+    log.update(|v| {
+        var w = v
+        w.push(line)
+        w
+    })
+}
+
+fn flag(b: Bool) -> Str {
+    if b { "yes" } else { "no" }
+}
+
+pub fn main() !ui !io !unsafe !ffi {
+    let opened = window.open_with("Surface test", 320, 240, false)
+    match opened {
+        err(e) => {
+            io.print("skipped: {e}")
+            return
+        }
+        ok(_) => {}
+    }
+    let log: Shared[List[Str]] = Shared.new([])
+    window.on("keydown", || add(log, "keydown {window.event_key().lower()} {window.event_code()} repeat {flag(window.event_repeat())}"))
+    window.on("keyup", || add(log, "keyup {window.event_code()}"))
+    // (A posted key is translated into a character as a typed one is, by the layout of the machine: only text that no key of the test makes is logged.)
+    window.on("input", || {
+        if window.event_text().byte_len() > 1 {
+            add(log, "input {window.event_text()}")
+        }
+    })
+    window.on("pointermove", || add(log, "move {window.event_x().to[Int]()},{window.event_y().to[Int]()}"))
+    window.on("pointerdown", || add(log, "down button {window.event_button()} buttons {window.event_buttons()} at {window.event_x().to[Int]()},{window.event_y().to[Int]()}"))
+    window.on("pointerup", || add(log, "up button {window.event_button()} buttons {window.event_buttons()}"))
+    window.on("wheel", || {
+        let (dx, dy) = window.event_wheel()
+        add(log, "wheel {dx.to[Int]()},{dy.to[Int]()} at {window.event_x().to[Int]()},{window.event_y().to[Int]()}")
+    })
+    // The system sends resizes and focus changes of its own too, so these are counted, not listed.
+    let seen: Shared[(Int, Int, Int)] = Shared.new((0, 0, 0))
+    window.on("resize", || seen.update(|v| (v.0 + 1, v.1, v.2)))
+    window.on("focus", || seen.update(|v| (v.0, v.1 + 1, v.2)))
+    window.on("blur", || seen.update(|v| (v.0, v.1, v.2 + 1)))
+    window.on("close", || add(log, "close"))
+    window.on("keydown", || add(log, "second handler"))
+    let cv = picture()
+    let px = cv.pixels()
+    let again = window.open("Again", 10, 10)
+    let ratio = window.device_pixel_ratio()
+    let times: Shared[List[Float]] = Shared.new([])
+    let started = window.now()
+    let frames: Shared[Int] = Shared.new(0)
+    let _loop = window.frame_loop(|dt| {
+        let n = frames.modify(|v| (v + 1, v + 1))
+        times.update(|v| {
+            var w = v
+            w.push(dt)
+            w
+        })
+        if n == 1 {
+            add(log, "second open fails {flag(again.is_err())}")
+            add(log, "ratio sane {flag(ratio >= 1.0 and ratio <= 8.0)}")
+            let (sw, sh) = window.surface_size()
+            add(log, "surface {sw}x{sh}")
+            window.set_client_size(320, 240)
+            window.put_pixels(px, 320, 240, 0, 0)
+        } else if n == 2 {
+            let (cw, ch) = window.client_size()
+            add(log, "client {cw}x{ch}")
+            let shot = window.capture()
+            add(log, "capture 1:1 {flag(shot.len() == 320 * 240 and scaled_equal(shot, 320, px, 1, 0, 0))}")
+            add(log, "surface copy {flag(window.surface() == px)}")
+            // Keys.
+            key_down(65, 30, false)
+            key_up(65, 30)
+            key_down(65, 30, true)
+            key_down(37, 331, false)
+            key_down(38, 328, false)
+            key_down(13, 28, false)
+            key_down(13, 284, false)
+            key_down(32, 57, false)
+            key_down(16, 42, false)
+            key_down(17, 285, false)
+            key_down(49, 2, false)
+            key_down(112 + 4, 63, false)
+            key_down(27, 1, false)
+            key_down(96, 82, false)
+            key_down(19, 69, false)
+            // Text: a letter with an accent and a pair of surrogates (an emoji).
+            post(258, 233, 1)
+            post(258, 55357, 1)
+            post(258, 56832, 1)
+            post(258, 13, 1)
+            // The mouse, at 1:1 client pixels are surface pixels.
+            post(512, 0, xy(100, 50))
+            post(513, 1, xy(10, 20))
+            post(512, 1, xy(11, 21))
+            post(514, 0, xy(11, 21))
+            post(516, 2, xy(5, 6))
+            post(517, 0, xy(5, 6))
+            post(519, 16, xy(7, 8))
+            post(520, 0, xy(7, 8))
+            post(523, 32 + 65536, xy(9, 9))
+            post(524, 65536, xy(9, 9))
+            post(522, 4287102976, screen_of(160, 120))
+            post(522, 7864320, screen_of(160, 120))
+            post(526, 7864320, screen_of(0, 0))
+            post(7, 0, 0)
+            post(8, 0, 0)
+        } else if n == 3 {
+            window.set_client_size(640, 480)
+        } else if n == 4 {
+            let (cw, ch) = window.client_size()
+            add(log, "client {cw}x{ch}")
+            let shot = window.capture()
+            add(log, "capture 2x {flag(shot.len() == 640 * 480 and scaled_equal(shot, 640, px, 2, 0, 0))}")
+            post(512, 0, xy(200, 100))
+            post(512, 0, xy(639, 479))
+        } else if n == 5 {
+            window.set_client_size(800, 480)
+        } else if n == 6 {
+            let shot = window.capture()
+            add(log, "bars {flag(shot.len() == 800 * 480 and shot[0] == 4278190080 and shot[479 * 800 + 79] == 4278190080 and shot[479 * 800 + 720] == 4278190080)}")
+            add(log, "letterboxed {flag(shot.len() == 800 * 480 and scaled_equal(shot, 800, px, 2, 80, 0))}")
+            post(512, 0, xy(80 + 320, 240))
+        } else if n == 7 {
+            window.request_fullscreen()
+            window.set_cursor_visible(false)
+        } else if n == 8 {
+            let (cw, ch) = window.client_size()
+            unsafe {
+                add(log, "fullscreen {flag(window.is_fullscreen())} covers screen {flag(cw == GetSystemMetrics(0).to[Int]() and ch == GetSystemMetrics(1).to[Int]())}")
+            }
+            window.exit_fullscreen()
+            window.set_title("Siqod: ünï")
+        } else if n == 10 {
+            add(log, "windowed {flag(not window.is_fullscreen())}")
+            add(log, "title {title_of()}")
+            post(16, 0, 0)
+        }
+    })
+    for l in log.get() {
+        io.print(l)
+    }
+    let all = times.get()
+    var sane = all.len() > 5 and all[0] == 0.0
+    for i in 1..all.len() {
+        if all[i] <= 0.0 or all[i] > 0.25 {
+            sane = false
+        }
+    }
+    let elapsed = window.now() - started
+    io.print("frames {flag(frames.get() >= 10)}, dt in range {flag(sane)}, paced {flag(elapsed >= 100 and elapsed < 3000)}")
+    let (resizes, focuses, blurs) = seen.get()
+    io.print("resize seen {flag(resizes >= 4)}, focus seen {flag(focuses >= 1)}, blur seen {flag(blurs >= 1)}")
+    io.print("closed {flag(not window.is_window_open())}")
+}
