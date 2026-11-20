@@ -4,7 +4,7 @@
 //! edge cases and generated inputs, bit for bit), one for each noise function and stream and a "world fingerprint" of
 //! generated terrain and rock, and for `std.sdf` the distances of every primitive and operation and four objects of its own (a
 //! yurt, an anvil, a bellows, a head) with their grids and silhouettes. `expected_math.txt`, `expected_noise.txt` and `expected_noise_small.txt` are computed by
-//! the Python mirrors in `tests/art/tools` (`golden.py`, `golden_noise.py`), not by the library: two implementations of
+//! the Python mirrors in `tests/art/tools` (`golden.py`, `golden_noise.py`, `golden_sdf.py`), not by the library: two implementations of
 //! the same algorithms agree to the bit. The check against correctly rounded values (`ref/math.bin`, from mpmath) is
 //! in the program too (`NAME ref COUNT MAXULP`). The properties (`src/props.sq`) run on the interpreter.
 
