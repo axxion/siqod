@@ -580,12 +580,12 @@ fn what_6_1o_warns_about_and_what_stays_an_error() {
     assert_eq!(d.len(), 1, "{d:?}");
     assert_eq!(common::first_fix(&d[0]), "Str");
     // e05#3: only a text key makes a JSON object; e05#2: a struct with no derive has no JSON form.
-    let c = ws("@derive(Json)\nstruct D {\n    m: Map[Int, Int],\n}\n\nfn main() {\n    print(1)\n}\n");
+    let c = ws("@derive(Json)\nstruct D {\n    m: Map[Int, Ptr[Int]],\n}\n\nfn main() {\n    print(1)\n}\n");
     assert_eq!(c, vec!["E0428".to_string()], "{c:?}");
     // (6.1s: a struct whose fields all have a JSON form has it without the derive.)
     let c = ws("struct D {\n    n: Int,\n}\n\nfn main() {\n    let d: D = json.decode(\"1\").unwrap()\n    print(d.n)\n}\n");
     assert!(c.is_empty(), "{c:?}");
-    let c = ws("struct D {\n    m: Map[Int, Int],\n}\n\nfn main() {\n    let d: D = json.decode(\"1\").unwrap()\n    print(d.m.len())\n}\n");
+    let c = ws("struct D {\n    m: Map[Int, Ptr[Int]],\n}\n\nfn main() {\n    let d: D = json.decode(\"1\").unwrap()\n    print(d.m.len())\n}\n");
     assert!(c.contains(&"E0428".to_string()), "{c:?}");
 }
 
@@ -606,7 +606,7 @@ fn what_6_1p_fixes_and_what_stays_an_error() {
         assert!(common::interp(src).unwrap().contains('"'), "{src}");
     }
     // A type that has no JSON form is still E0428, and no derive is offered.
-    let src = "use std.json\n\nstruct Out {\n    m: Map[Int, Int],\n}\n\nfn main() {\n    print(json.encode(Out { m: Map.new() }))\n}\n";
+    let src = "use std.json\n\nstruct Out {\n    m: Map[Int, Ptr[Int]],\n}\n\nfn main() {\n    print(json.encode(Out { m: Map.new() }))\n}\n";
     assert_eq!(common::codes(src), vec!["E0428".to_string()]);
     // The fix on a struct that lacks another derive: `Eq`.
     let src = "struct Out {\n    error: Str,\n}\n\nfn main() {\n    let a = Out { error: \"x\" }\n    print(a == a)\n}\n";

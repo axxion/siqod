@@ -29,6 +29,7 @@ fn wasm_runtime() -> Option<Vec<String>> {
 
 /// Run `src` on every target of this host; each must print `want`.
 fn on_all(name: &str, src: &str, want: &str) {
+    
     let src = lf(src);
     let want = lf(want);
     let interp = common::interp_named(&format!("{name}.sq"), &src, &[], &[]).unwrap_or_else(|e| panic!("{name}: the interpreter trapped: {e}"));
@@ -56,4 +57,21 @@ fn on_all(name: &str, src: &str, want: &str) {
 #[test]
 fn json_keeps_integers_exact_on_every_target() {
     on_all("json_ints", include_str!("shipped/json_ints.sq"), include_str!("shipped/json_ints.out"));
+}
+
+/// 5.12b: a struct with `Map`, `OrdMap`, `Set` and `List` fields derives `Eq`, `Show`, `Json`, `Clone` (and `Hash`) and round-trips through JSON.
+#[test]
+fn collections_derive_and_round_trip_through_json_on_every_target() {
+    on_all("collections_derive", include_str!("shipped/collections_derive.sq"), include_str!("shipped/collections_derive.out"));
+}
+
+/// 5.12b: a part that really lacks the trait is still E0428.
+#[test]
+fn a_collection_of_a_part_without_the_trait_stays_e0428() {
+    let src = "@derive(Eq)\nstruct S {\n    m: Map[Str, |Int| -> Int],\n}\n\nfn main() {\n    print(1)\n}\n";
+    assert_eq!(common::codes(src), vec!["E0428".to_string()]);
+    let src = "@derive(Show)\nstruct S {\n    s: Set[Ptr[Int]],\n}\n\nfn main() {\n    print(1)\n}\n";
+    assert_eq!(common::codes(src), vec!["E0428".to_string()]);
+    let src = "@derive(Eq, Show, Clone, Hash, Json)\nstruct S {\n    m: Map[Str, Int],\n    o: OrdMap[Int, Str],\n    s: Set[Int],\n}\n\nfn main() {\n    print(1)\n}\n";
+    assert!(common::codes(src).is_empty());
 }
