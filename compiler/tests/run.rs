@@ -72,7 +72,11 @@ fn traps() {
 fn test_blocks() {
     let src = "fn sq(x: Int) -> Int {\n    x * x\n}\ntest \"squares\" {\n    assert sq(3) == 9\n}\ntest \"fails\" {\n    assert sq(2) == 5, \"two squared\"\n}\n";
     let results: Vec<(String, Result<(), String>)> = common::tests(src).into_iter().map(|t| (t.name, if t.ok { Ok(()) } else { Err(t.error.unwrap_or_default()) })).collect();
-    assert_eq!(results, vec![("squares".to_string(), Ok(())), ("fails".to_string(), Err("two squared".to_string()))]);
+    assert_eq!(results, vec![("squares".to_string(), Ok(())), ("fails".to_string(), Err("assertion failed: two squared
+  expression: sq(2) == 5
+  left: 4
+  right: 5
+  at t.sq:8:5".to_string()))]);
 }
 
 #[test]
