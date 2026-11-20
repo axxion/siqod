@@ -83,17 +83,497 @@ status 0
 status 0
 -- the file is unchanged
 @@ examples/art/village_frame/src/village_frame.sq (as is) fmt --check case.sq
-status 0
+status 1
+-- standard output
+would reformat case.sq
 -- the file is unchanged
 @@ examples/art/village_frame/src/village_frame.sq (as is) fmt case.sq
 status 0
--- the file is unchanged
+-- standard output
+formatted case.sq
+-- the file
+// A village drawn by the runtime compositor of `std.sprite`: a yurt, an anvil and a hearth of signed distance fields, baked once, a ground
+// filled by rule, and a walker (two layers, 8 directions, recoloured per villager) composed into art frames with a per-pixel depth test, so
+// that she is cut by the yurt where it is nearer and hides it where she is nearer. The frames are written as contact sheets.
+//
+//     siq run src/village_frame.sq [DIR]        the frames of the pixel look (320 x 180) and of the gouache look (640 x 360) at several
+//                                               places of the round, as village_pixel.png and village_gouache.png in DIR (default: here)
+//     siq run src/village_frame.sq depth [DIR]  the depth plane and the id plane of one frame, as village_depth.png and village_ids.png
+//     siq run src/village_frame.sq asset FILE   bakes the walker, writes it to a .sqa container, reads the sets back lazily and checks that
+//                                               the frame composed from the container is the frame composed from the bake
+//     siq run src/village_frame.sq bench        milliseconds per frame for 400 sprites (build it with `siq build`; the compositor is one core)
+//
+// Nothing here but the standard library.
+use std.io
+use std.fs
+use std.env
+use std.time
+use std.art
+use std.png
+use std.vec
+use std.asset
+use std.plane
+use std.sprite
+use std.light
+use pkg.village
+fn write(path:Str,img:png.Image)!fs{
+fs.write_bytes(path,png.encode(img).unwrap()).unwrap()
+}
+fn dir_arg(k:Int)->Str{
+let a=env.args()
+if a.len()>k{
+let d=a[k]
+if d.ends_with("/")or d.ends_with("\\"){d}else{"{d}/"}
+}else{
+""
+}
+}
+/// Distances along the round (metres) of the frames of the contact sheet: one on each leg, so every one of the 8 directions of the walker shows
+/// (east behind the yurt, then round to the north-east).
+fn stops()->List[Float]{
+[5.0,13.0,18.8,21.7,29.0,37.0,42.0,46.0]
+}
+fn sheet(cfg:village.Cfg,cols:Int,take:Int,dir:Str)!io!fs!async{
+let v=village.build(cfg)
+var frames:List[sprite.Frame]=[]
+var vv=v
+for k in 0..take{
+frames.push(vv.frame(village.scene_at(stops()[k])))
+}
+let bg=if cfg.gouache{art.paper()}else{vec.Vec3.new(0.16,0.17,0.22)}
+write(dir+"village_{if cfg.gouache{"gouache"}else{"pixel"}}.png",art.contact_planes(frames.map(|f|f.albedo),cols,1,2,bg))
+for k in 0..frames.len(){
+io.print("frame {k}: {frames[k].crcs()}")
+}
+}
+fn run_frames()!io!fs!async{
+sheet(village.pixel_cfg(),2,8,dir_arg(0))
+sheet(village.gouache_cfg(),1,2,dir_arg(0))
+io.print("written to {dir_arg(0)}")
+}
+fn run_depth()!io!fs!async{
+var v=village.build(village.pixel_cfg())
+let f=v.frame(village.scene_at(7.5))
+write(dir_arg(1)+"village_depth.png",f.view("depth",2))
+write(dir_arg(1)+"village_ids.png",f.view("id",2))
+io.print("depth and id planes written to {dir_arg(1)}")
+}
+// The walker through a container: both layers' frames are written with `sprite.add_sprite` and read back lazily; the villager's frame composed from
+// the container is the one composed from the bake.
+fn run_asset(path:Str)!io!fs!async{
+let cfg=village.pixel_cfg()
+let sets=village.walker_sets(cfg)
+var w=asset.Writer.new()
+for layer in 0..2{
+for c in 0..sets[layer].clips.len(){
+let cl=sets[layer].clips[c]
+sprite.describe_clip(mut w,layer,c,cl.name,cl.fps,cl.mode)
+for f in 0..cl.frames{
+for d in 0..8{
+let cel=sets[layer].cels[cl.first+f*8+d]
+sprite.add_cel(mut w,cel,"layer{layer}/{cl.name}/{f}/{d}",layer,c,f)
+}
+}
+}
+}
+match asset_fs.write(path,w,asset.Opts.new()){
+ok(_)=>io.print("{w.plane_count()} planes, {w.frames.len()} frames written to {path}")
+err(e)=>{
+io.print("cannot write {path}: {e}")
+return
+}
+}
+match asset_fs.read(path){
+err(e)=>io.print("cannot read {path}: {e}")
+ok(a)=>{
+let back0=sprite.from_asset(a,0,8,true).unwrap()
+let back1=sprite.from_asset(a,1,8,true).unwrap()
+var v=village.build(cfg)
+let want=v.frame(village.scene_at(7.5))
+var c=sprite.Character.new()
+c.add("body",back0,v.walkers[0].parts[0].lut)
+c.add("gear",back1,v.walkers[0].parts[1].lut)
+v.walkers[0]=c
+let got=v.frame(village.scene_at(7.5))
+io.print("read back lazily: {v.walkers[0].parts[0].set.resident()} of {back0.cels.len()} cels of the body and {v.walkers[0].parts[1].set.resident()} of {back1.cels.len()} of the gear were needed for the frame; the frame from the container is {if got.same(want){"the same as"}else{"DIFFERENT from"}} the frame from the bake")
+}
+}
+}
+// Microseconds per frame of `items` over an empty frame: the best and the median of 101, with `draw_many` and with `draw` in the order given.
+fn measure(label:Str,w:Int,h:Int,items:List[sprite.Item])!io!time{
+var solid=0
+for it in items{
+solid+=it.cel.solid_count()
+}
+var f=sprite.Frame.new(w,h)
+var many:List[Int]=[]
+var each:List[Int]=[]
+var written=0
+for _r in 0..101{
+f.clear()
+let t0=time.now()
+let got=sprite.draw_many(mut f,items)
+many.push(time.elapsed(t0).nanos())
+written=got.1
+}
+for _r in 0..101{
+f.clear()
+let t0=time.now()
+for it in items{
+sprite.draw(mut f,it.cel,it.x,it.y,it.depth)
+}
+each.push(time.elapsed(t0).nanos())
+}
+let a=many.sorted()
+let b=each.sorted()
+io.print("{label} {w}x{h}: {items.len()} sprites, {solid} solid pixels, {written} written; draw_many best {a[0]/1000} us, median {a[50]/1000} us; draw in the given order best {b[0]/1000} us, median {b[50]/1000} us")
+}
+// 400 sprites: the cels of the walker (both layers, every direction and step) at places that run over the frame; and a mixed village of 360
+// walker layers, 30 anvils and 10 hearths. The depths run from -2.5 to 2.5 metres in no order.
+fn bench()!io!time!async{
+for g in 0..2{
+let cfg=if g==0{village.pixel_cfg()}else{village.gouache_cfg()}
+var v=village.build(cfg)
+var seed=12345
+var walkers:List[sprite.Item]=[]
+var mixed:List[sprite.Item]=[]
+for k in 0..400{
+seed=(seed*1103515245+12345)%2147483648
+let x=(seed/65536)%(cfg.w+40)-20
+seed=(seed*1103515245+12345)%2147483648
+let y=(seed/65536)%(cfg.h+40)
+let depth=((seed/7)%1000).to[Float]()/200.0-2.5
+let cel=v.walkers[0].parts[k%2].set.cel_at(1,(k%8).to[Float]()*0.1,k%8,false)
+walkers.push(sprite.Item.new(cel,x,y,depth))
+if k<360{
+mixed.push(sprite.Item.new(cel,x,y,depth))
+}else{
+mixed.push(sprite.Item.new(v.props[1+k%2],x,y,depth))
+}
+}
+measure("walkers",cfg.w,cfg.h,walkers)
+measure("mixed",cfg.w,cfg.h,mixed)
+}
+}
+// The village lit by `std.light` (5.11h): the flat frame of the village at 320 by 180 (the albedo has no light in it) lit in six variants (noon,
+// dusk and night with the forge, rain, snow, a snowy night), in the pixel look and in gouache, as contact sheets of 3 by 2 at `DIR`.
+fn run_light()!io!fs!async{
+let cfg=village.flat_of(village.pixel_cfg())
+var v=village.build(cfg)
+let f=v.frame(village.scene_at(13.0))
+for g in 0..2{
+let base=village.light_base(cfg).with_look(if g==0{art.pixel(art.palette_default())}else{art.gouache()})
+var planes:List[plane.Plane[U8]]=[]
+for it in village.variants(base){
+let px=light.render(f,v.cam,it.1)
+planes.push(light.to_plane(px,f.w,f.h))
+}
+write(dir_arg(1)+"village_light_{if g==0{"pixel"}else{"gouache"}}.png",art.contact_planes(planes,3,1,2,vec.Vec3.new(0.0,0.0,0.0)))
+}
+io.print("written to {dir_arg(1)}")
+}
+// Milliseconds per lit frame: the village at 320 by 180 in the pixel look and in gouache and at 640 by 360 in gouache, the noon, dusk, rain and eight-lamp
+// variants, on one thread and on all cores (set `SIQ_THREADS=n` to measure n): the best of 30 runs. Build it with `siq build`.
+fn run_lightbench()!io!time!async{
+for g in 0..3{
+let cfg=village.flat_of(if g==2{village.gouache_cfg()}else{village.pixel_cfg()})
+var v=village.build(cfg)
+let f=v.frame(village.scene_at(13.0))
+let base=if g==0{village.light_base(cfg).with_look(art.pixel(art.palette_default()))}else{village.light_base(cfg).with_look(art.gouache())}
+var vs=village.variants(base)
+// dusk with the forge and seven torches more: eight lamps
+var eight=vs[1].1
+for t in[(-8.0,-4.0),(-5.0,4.0),(0.0,-3.0),(3.0,5.0),(8.0,4.0),(9.0,-5.0),(-2.0,0.5)]{
+eight=eight.add(light.Point.torch(t.0,1.2,t.1))
+}
+vs.push(("dusk, 8 lamps",eight))
+for k in[0,1,3,6]{
+let sc=vs[k].1
+var one=1.0e12
+var all=1.0e12
+for _r in 0..30{
+let t0=time.now()
+let a=light.render_serial(f,v.cam,sc)
+let t1=time.elapsed(t0).nanos().to[Float]()/1000000.0
+if t1<one{
+one=t1
+}
+let t2=time.now()
+let b=light.render(f,v.cam,sc)
+let t3=time.elapsed(t2).nanos().to[Float]()/1000000.0
+if t3<all{
+all=t3
+}
+if a.len()!=b.len(){
+io.print("size mismatch")
+}
+}
+io.print("{cfg.w}x{cfg.h} {if g==0{"pixel"}else{"gouache"}} look, {vs[k].0}: {(one*100.0).round()/100.0} ms on one thread, {(all*100.0).round()/100.0} ms on all cores")
+}
+}
+}
+pub fn main()!io!fs!env!time!async{
+let a=env.args()
+if a.len()>0 and a[0]=="light"{
+run_light()
+}else if a.len()>0 and a[0]=="lightbench"{
+run_lightbench()
+}else if a.len()>0 and a[0]=="depth"{
+run_depth()
+}else if a.len()>1 and a[0]=="asset"{
+run_asset(a[1])
+}else if a.len()>0 and a[0]=="bench"{
+bench()
+}else{
+run_frames()
+}
+}
 @@ examples/art/village_frame/src/village_frame.sq (spoiled) fmt --check case.sq
-status 0
+status 1
+-- standard output
+would reformat case.sq
 -- the file is unchanged
 @@ examples/art/village_frame/src/village_frame.sq (spoiled) fmt case.sq
 status 0
--- the file is unchanged
+-- standard output
+formatted case.sq
+-- the file
+// A village drawn by the runtime compositor of `std.sprite`: a yurt,an anvil and a hearth of signed distance fields,baked once,a ground
+// filled by rule,and a walker (two layers,8 directions,recoloured per villager) composed into art frames with a per-pixel depth test,so
+// that she is cut by the yurt where it is nearer and hides it where she is nearer. The frames are written as contact sheets.
+//
+//     siq run src/village_frame.sq [DIR]        the frames of the pixel look (320 x 180) and of the gouache look (640 x 360) at several
+//                                               places of the round,as village_pixel.png and village_gouache.png in DIR (default: here)
+//     siq run src/village_frame.sq depth [DIR]  the depth plane and the id plane of one frame,as village_depth.png and village_ids.png
+//     siq run src/village_frame.sq asset FILE   bakes the walker,writes it to a .sqa container,reads the sets back lazily and checks that
+//                                               the frame composed from the container is the frame composed from the bake
+//     siq run src/village_frame.sq bench        milliseconds per frame for 400 sprites (build it with `siq build`; the compositor is one core)
+//
+// Nothing here but the standard library.
+use std.io
+use std.fs
+use std.env
+use std.time
+use std.art
+use std.png
+use std.vec
+use std.asset
+use std.plane
+use std.sprite
+use std.light
+use pkg.village
+fn write(path:Str,img:png.Image)!fs{
+fs.write_bytes(path,png.encode(img).unwrap()).unwrap()
+}
+fn dir_arg(k:Int)->Str{
+let a=env.args()
+if a.len()>k{
+let d=a[k]
+if d.ends_with("/")or d.ends_with("\\"){d}else{"{d}/"}
+}else{
+""
+}
+}
+/// Distances along the round (metres) of the frames of the contact sheet: one on each leg,so every one of the 8 directions of the walker shows
+/// (east behind the yurt,then round to the north-east).
+fn stops()->List[Float]{
+[5.0,13.0,18.8,21.7,29.0,37.0,42.0,46.0]
+}
+fn sheet(cfg:village.Cfg,cols:Int,take:Int,dir:Str)!io!fs!async{
+let v=village.build(cfg)
+var frames:List[sprite.Frame]=[]
+var vv=v
+for k in 0..take{
+frames.push(vv.frame(village.scene_at(stops()[k])))
+}
+let bg=if cfg.gouache{art.paper()}else{vec.Vec3.new(0.16,0.17,0.22)}
+write(dir+"village_{if cfg.gouache{"gouache"}else{"pixel"}}.png",art.contact_planes(frames.map(|f|f.albedo),cols,1,2,bg))
+for k in 0..frames.len(){
+io.print("frame {k}: {frames[k].crcs()}")
+}
+}
+fn run_frames()!io!fs!async{
+sheet(village.pixel_cfg(),2,8,dir_arg(0))
+sheet(village.gouache_cfg(),1,2,dir_arg(0))
+io.print("written to {dir_arg(0)}")
+}
+fn run_depth()!io!fs!async{
+var v=village.build(village.pixel_cfg())
+let f=v.frame(village.scene_at(7.5))
+write(dir_arg(1)+"village_depth.png",f.view("depth",2))
+write(dir_arg(1)+"village_ids.png",f.view("id",2))
+io.print("depth and id planes written to {dir_arg(1)}")
+}
+// The walker through a container: both layers' frames are written with `sprite.add_sprite` and read back lazily; the villager's frame composed from
+// the container is the one composed from the bake.
+fn run_asset(path:Str)!io!fs!async{
+let cfg=village.pixel_cfg()
+let sets=village.walker_sets(cfg)
+var w=asset.Writer.new()
+for layer in 0..2{
+for c in 0..sets[layer].clips.len(){
+let cl=sets[layer].clips[c]
+sprite.describe_clip(mut w,layer,c,cl.name,cl.fps,cl.mode)
+for f in 0..cl.frames{
+for d in 0..8{
+let cel=sets[layer].cels[cl.first+f*8+d]
+sprite.add_cel(mut w,cel,"layer{layer}/{cl.name}/{f}/{d}",layer,c,f)
+}
+}
+}
+}
+match asset_fs.write(path,w,asset.Opts.new()){
+ok(_)=>io.print("{w.plane_count()} planes,{w.frames.len()} frames written to {path}")
+err(e)=>{
+io.print("cannot write {path}: {e}")
+return
+}
+}
+match asset_fs.read(path){
+err(e)=>io.print("cannot read {path}: {e}")
+ok(a)=>{
+let back0=sprite.from_asset(a,0,8,true).unwrap()
+let back1=sprite.from_asset(a,1,8,true).unwrap()
+var v=village.build(cfg)
+let want=v.frame(village.scene_at(7.5))
+var c=sprite.Character.new()
+c.add("body",back0,v.walkers[0].parts[0].lut)
+c.add("gear",back1,v.walkers[0].parts[1].lut)
+v.walkers[0]=c
+let got=v.frame(village.scene_at(7.5))
+io.print("read back lazily: {v.walkers[0].parts[0].set.resident()} of {back0.cels.len()} cels of the body and {v.walkers[0].parts[1].set.resident()} of {back1.cels.len()} of the gear were needed for the frame; the frame from the container is {if got.same(want){"the same as"}else{"DIFFERENT from"}} the frame from the bake")
+}
+}
+}
+// Microseconds per frame of `items` over an empty frame: the best and the median of 101,with `draw_many` and with `draw` in the order given.
+fn measure(label:Str,w:Int,h:Int,items:List[sprite.Item])!io!time{
+var solid=0
+for it in items{
+solid+=it.cel.solid_count()
+}
+var f=sprite.Frame.new(w,h)
+var many:List[Int]=[]
+var each:List[Int]=[]
+var written=0
+for _r in 0..101{
+f.clear()
+let t0=time.now()
+let got=sprite.draw_many(mut f,items)
+many.push(time.elapsed(t0).nanos())
+written=got.1
+}
+for _r in 0..101{
+f.clear()
+let t0=time.now()
+for it in items{
+sprite.draw(mut f,it.cel,it.x,it.y,it.depth)
+}
+each.push(time.elapsed(t0).nanos())
+}
+let a=many.sorted()
+let b=each.sorted()
+io.print("{label} {w}x{h}: {items.len()} sprites,{solid} solid pixels,{written} written; draw_many best {a[0]/1000} us,median {a[50]/1000} us; draw in the given order best {b[0]/1000} us,median {b[50]/1000} us")
+}
+// 400 sprites: the cels of the walker (both layers,every direction and step) at places that run over the frame; and a mixed village of 360
+// walker layers,30 anvils and 10 hearths. The depths run from -2.5 to 2.5 metres in no order.
+fn bench()!io!time!async{
+for g in 0..2{
+let cfg=if g==0{village.pixel_cfg()}else{village.gouache_cfg()}
+var v=village.build(cfg)
+var seed=12345
+var walkers:List[sprite.Item]=[]
+var mixed:List[sprite.Item]=[]
+for k in 0..400{
+seed=(seed*1103515245+12345)%2147483648
+let x=(seed/65536)%(cfg.w+40)-20
+seed=(seed*1103515245+12345)%2147483648
+let y=(seed/65536)%(cfg.h+40)
+let depth=((seed/7)%1000).to[Float]()/200.0-2.5
+let cel=v.walkers[0].parts[k%2].set.cel_at(1,(k%8).to[Float]()*0.1,k%8,false)
+walkers.push(sprite.Item.new(cel,x,y,depth))
+if k<360{
+mixed.push(sprite.Item.new(cel,x,y,depth))
+}else{
+mixed.push(sprite.Item.new(v.props[1+k%2],x,y,depth))
+}
+}
+measure("walkers",cfg.w,cfg.h,walkers)
+measure("mixed",cfg.w,cfg.h,mixed)
+}
+}
+// The village lit by `std.light` (5.11h): the flat frame of the village at 320 by 180 (the albedo has no light in it) lit in six variants (noon,
+// dusk and night with the forge,rain,snow,a snowy night),in the pixel look and in gouache,as contact sheets of 3 by 2 at `DIR`.
+fn run_light()!io!fs!async{
+let cfg=village.flat_of(village.pixel_cfg())
+var v=village.build(cfg)
+let f=v.frame(village.scene_at(13.0))
+for g in 0..2{
+let base=village.light_base(cfg).with_look(if g==0{art.pixel(art.palette_default())}else{art.gouache()})
+var planes:List[plane.Plane[U8]]=[]
+for it in village.variants(base){
+let px=light.render(f,v.cam,it.1)
+planes.push(light.to_plane(px,f.w,f.h))
+}
+write(dir_arg(1)+"village_light_{if g==0{"pixel"}else{"gouache"}}.png",art.contact_planes(planes,3,1,2,vec.Vec3.new(0.0,0.0,0.0)))
+}
+io.print("written to {dir_arg(1)}")
+}
+// Milliseconds per lit frame: the village at 320 by 180 in the pixel look and in gouache and at 640 by 360 in gouache,the noon,dusk,rain and eight-lamp
+// variants,on one thread and on all cores (set `SIQ_THREADS=n` to measure n): the best of 30 runs. Build it with `siq build`.
+fn run_lightbench()!io!time!async{
+for g in 0..3{
+let cfg=village.flat_of(if g==2{village.gouache_cfg()}else{village.pixel_cfg()})
+var v=village.build(cfg)
+let f=v.frame(village.scene_at(13.0))
+let base=if g==0{village.light_base(cfg).with_look(art.pixel(art.palette_default()))}else{village.light_base(cfg).with_look(art.gouache())}
+var vs=village.variants(base)
+// dusk with the forge and seven torches more: eight lamps
+var eight=vs[1].1
+for t in[(-8.0,-4.0),(-5.0,4.0),(0.0,-3.0),(3.0,5.0),(8.0,4.0),(9.0,-5.0),(-2.0,0.5)]{
+eight=eight.add(light.Point.torch(t.0,1.2,t.1))
+}
+vs.push(("dusk,8 lamps",eight))
+for k in[0,1,3,6]{
+let sc=vs[k].1
+var one=1.0e12
+var all=1.0e12
+for _r in 0..30{
+let t0=time.now()
+let a=light.render_serial(f,v.cam,sc)
+let t1=time.elapsed(t0).nanos().to[Float]()/1000000.0
+if t1<one{
+one=t1
+}
+let t2=time.now()
+let b=light.render(f,v.cam,sc)
+let t3=time.elapsed(t2).nanos().to[Float]()/1000000.0
+if t3<all{
+all=t3
+}
+if a.len()!=b.len(){
+io.print("size mismatch")
+}
+}
+io.print("{cfg.w}x{cfg.h} {if g==0{"pixel"}else{"gouache"}} look,{vs[k].0}: {(one*100.0).round()/100.0} ms on one thread,{(all*100.0).round()/100.0} ms on all cores")
+}
+}
+}
+pub fn main()!io!fs!env!time!async{
+let a=env.args()
+if a.len()>0 and a[0]=="light"{
+run_light()
+}else if a.len()>0 and a[0]=="lightbench"{
+run_lightbench()
+}else if a.len()>0 and a[0]=="depth"{
+run_depth()
+}else if a.len()>1 and a[0]=="asset"{
+run_asset(a[1])
+}else if a.len()>0 and a[0]=="bench"{
+bench()
+}else{
+run_frames()
+}
+}
 @@ examples/art/village_frame/src/walker.sq (as is) fmt --check case.sq
 status 0
 -- the file is unchanged
@@ -140,17 +620,24 @@ status 0
 -- standard output
 formatted case.sq
 -- the file
-// The village in a window on Windows: the villagers of `village.sq` (baked once at the start: a few seconds), drawn by the runtime compositor of
-// `std.sprite` into an art frame of 320 by 180 (the pixel look; `--gouache` is the gouache look at 640 by 360) at the display's rate, and the frame put
-// on the window's surface, every art pixel three screen pixels wide (two with `--gouache`). Arrow keys or W A S D walk the villager in blue
-// (the screen's up is away from you); she is cut by the yurt, the hearth and the anvil where they are nearer than she is, and she hides them where she is
-// nearer, pixel by pixel. Escape closes the window, F is fullscreen. The title shows the milliseconds the frame took to compose (the compositor alone)
-// and to compose and put on the window.
+// The village in a window on Windows: the villagers of `village.sq` (baked once at the start: a few seconds, with no light in their albedo), drawn by the
+// runtime compositor of `std.sprite` into an art frame of 320 by 180 at the display's rate, lit by `std.light` (the sun of the hour, shadows, the forge's
+// fire, rain, snow, the look) and put on the window's surface, every art pixel three screen pixels wide. Arrow keys, or W A D and the down arrow, walk the
+// villager in blue (the screen's up is away from you); she is cut by the yurt, the hearth and the anvil where they are nearer than she is, and she hides them
+// where she is nearer, pixel by pixel.
+//
+//     [ and ]   the hour of the day, a quarter of an hour at a time (hold to run through the day)
+//     N         night or day at once      R   rain on or off      S   snow on or off
+//     L         the forge's light on or off      G   gouache or pixel look      F   fullscreen      Escape   quit
+//
+// The title shows the hour, the milliseconds the frame took to light (`std.light`, on all cores), to compose (`std.sprite`) and in all, and the keys.
 use std.window
 use std.time
 use std.vec
 use std.math
+use std.art
 use std.sprite
+use std.light
 use pkg.village
 // The keys held.
 struct Keys{
@@ -158,6 +645,14 @@ left:Bool
 right:Bool
 up:Bool
 down:Bool
+}
+// What the keys of the light have set.
+struct Sky{
+hour:Float
+rain:Bool
+snow:Bool
+forge:Bool
+gouache:Bool
 }
 // What is not walkable: the yurt, the anvil and the hearth, as circles (x, z, radius in metres); she is 0.3 m wide.
 fn blocked()->List[(Float,Float,Float)]{
@@ -188,31 +683,74 @@ pz=c.1+dz/d*(c.2+0.3)
 fn ms_of(t0:time.Instant)->Float!time{
 time.elapsed(t0).nanos().to[Float]()/1000000.0
 }
+fn round2(x:Float)->Float{
+(x*100.0).round()/100.0
+}
+// The weather the keys ask for: both together are sleet.
+fn weather_of(s:Sky)->light.Weather{
+if s.rain and s.snow{
+light.Weather.raining(0.6).with_wet(0.5)
+}else if s.rain{
+light.Weather.raining(0.8)
+}else if s.snow{
+light.Weather.snowing(0.9)
+}else{
+light.Weather.clear()
+}
+}
+// The hour as text: 14.5 is 14:30.
+fn clock_of(hour:Float)->Str{
+var h=hour-(hour/24.0).floor()*24.0
+let whole=h.floor().to[Int]()
+let minutes=((h-whole.to[Float]())*60.0).floor().to[Int]()
+"{whole}:{if minutes < 10 { "0" } else { "" }}{minutes}"
+}
 // Opens the window and plays until it is closed: `frames` above 0 closes it after that many frames, and `auto` walks the villager along a script
-// in place of the keys (a test does both), `visible` false keeps the window hidden. Gives what the run took, as a line, or `none` when no window
-// could be made.
+// in place of the keys and runs through the hours and the weather (a test does both), `visible` false keeps the window hidden. Gives what the run took,
+// as a line, or `none` when no window could be made.
 pub fn run(visible:Bool,frames:Int,auto:Bool,gouache:Bool)->Opt[Str]!ui!time!async{
-let cfg=if gouache{village.gouache_cfg()}else{village.pixel_cfg()}
-let zoom=if gouache{2}else{3}
+let cfg=village.flat_of(village.pixel_cfg())
+let zoom=3
 let opened=window.open_with("Siqod village: baking",cfg.w*zoom,cfg.h*zoom,visible)
 match opened{
 err(_)=>return none
 ok(_)=>{}
 }
 var v=village.build(cfg)
+let pixel_scene=village.light_base(cfg).with_zoom(zoom)
+let gouache_scene=pixel_scene.with_look(art.gouache())
+let fire=village.fire()
 let keys:Shared[Keys]=Shared.new(Keys{left:false,right:false,up:false,down:false})
+let sky:Shared[Sky]=Shared.new(Sky{hour:12.0,rain:false,snow:false,forge:true,gouache:gouache})
 window.on("keydown",||{
 let c=window.event_code()
 if c=="Escape"{
 window.close()
 }else if c=="KeyF"{
 window.toggle_fullscreen()
+}else if c=="BracketLeft"{
+sky.update(|s|Sky{hour:s.hour-0.25,rain:s.rain,snow:s.snow,forge:s.forge,gouache:s.gouache})
+}else if c=="BracketRight"{
+sky.update(|s|Sky{hour:s.hour+0.25,rain:s.rain,snow:s.snow,forge:s.forge,gouache:s.gouache})
+}else if c=="KeyN"{
+sky.update(|s|{
+let h=s.hour-(s.hour/24.0).floor()*24.0
+Sky{hour:if h>=6.0 and h<18.0{23.0}else{12.0},rain:s.rain,snow:s.snow,forge:s.forge,gouache:s.gouache}
+})
+}else if c=="KeyR"{
+sky.update(|s|Sky{hour:s.hour,rain:not s.rain,snow:s.snow,forge:s.forge,gouache:s.gouache})
+}else if c=="KeyS"{
+sky.update(|s|Sky{hour:s.hour,rain:s.rain,snow:not s.snow,forge:s.forge,gouache:s.gouache})
+}else if c=="KeyL"{
+sky.update(|s|Sky{hour:s.hour,rain:s.rain,snow:s.snow,forge:not s.forge,gouache:s.gouache})
+}else if c=="KeyG"{
+sky.update(|s|Sky{hour:s.hour,rain:s.rain,snow:s.snow,forge:s.forge,gouache:not s.gouache})
 }else{
 keys.update(|k|Keys{
 left:k.left or c=="ArrowLeft"or c=="KeyA",
 right:k.right or c=="ArrowRight"or c=="KeyD",
 up:k.up or c=="ArrowUp"or c=="KeyW",
-down:k.down or c=="ArrowDown"or c=="KeyS"
+down:k.down or c=="ArrowDown"
 })
 }
 })
@@ -222,7 +760,7 @@ keys.update(|k|Keys{
 left:k.left and not(c=="ArrowLeft"or c=="KeyA"),
 right:k.right and not(c=="ArrowRight"or c=="KeyD"),
 up:k.up and not(c=="ArrowUp"or c=="KeyW"),
-down:k.down and not(c=="ArrowDown"or c=="KeyS")
+down:k.down and not(c=="ArrowDown")
 })
 })
 window.on("blur",||keys.set(Keys{left:false,right:false,up:false,down:false}))
@@ -230,20 +768,23 @@ var x=0.5
 var z=3.6
 var dir=0
 var clock=0.0
+var seconds=0.0
 var moving=false
 var n=0
 var compose_ms=0.0
+var light_ms=0.0
 var frame_ms=0.0
 var worst=0.0
-let bg=vec.Vec3.new(0.0,0.0,0.0)
 let _loop=window.frame_loop(|dt|{
 let t0=time.now()
 var k=keys.get()
 if auto{
-// right for a second, then down, then left, then up, again and again
+// right for a second, then down, then left, then up, again and again; the hours run, the weather changes, the forge goes out
 let phase=(n/45)%4
 k=Keys{right:phase==0,down:phase==1,left:phase==2,up:phase==3}
+sky.set(Sky{hour:8.0+n.to[Float]()*0.2,rain:(n/20)%4==1,snow:(n/20)%4==2,forge:(n/30)%3!=2,gouache:(n/25)%2==1})
 }
+let st=sky.get()
 let ax=(if k.right{1.0}else{0.0})-(if k.left{1.0}else{0.0})
 let az=(if k.down{1.0}else{0.0})-(if k.up{1.0}else{0.0})
 moving=ax!=0.0 or az!=0.0
@@ -257,6 +798,7 @@ clock+=dt
 }else{
 clock=0.0
 }
+seconds+=dt
 let actors=[
 village.Actor{x:x,z:z,dir:dir,clip:if moving{"walk"}else{"idle"},t:clock,clothes:0},
 village.Actor{x:2.4,z:3.2,dir:5,clip:"idle",t:0.0,clothes:1},
@@ -264,16 +806,24 @@ village.Actor{x:6.5,z:-0.4,dir:2,clip:"idle",t:0.0,clothes:3}
 ]
 let f=v.frame(actors)
 let c=ms_of(t0)
-window.put_pixels(f.pixels(zoom,bg),cfg.w*zoom,cfg.h*zoom,0,0)
+var sc=(if st.gouache{gouache_scene}else{pixel_scene}).at_hour(st.hour).at_time(seconds).with_weather(weather_of(st))
+if st.forge{
+sc=sc.add(fire)
+}
+let t1=time.now()
+let px=light.render(f,v.cam,sc)
+let l=ms_of(t1)
+window.put_pixels(px,cfg.w*zoom,cfg.h*zoom,0,0)
 let all=ms_of(t0)
 n+=1
 compose_ms+=c
+light_ms+=l
 frame_ms+=all
 if all>worst{
 worst=all
 }
 if n%20==1{
-window.set_title("Siqod village: compose {(c * 100.0).round() / 100.0} ms, frame {(all * 100.0).round() / 100.0} ms  (arrows or WASD, Esc quits)")
+window.set_title("Siqod village {clock_of(st.hour)}: light {round2(l)} ms, compose {round2(c)} ms, frame {round2(all)} ms  ([ ] hour, N night, R rain, S snow, L forge, G gouache, arrows walk, Esc quits)")
 }
 if frames>0 and n>=frames{
 window.close()
@@ -283,7 +833,7 @@ if n==0{
 return some("no frames")
 }
 let nf=n.to[Float]()
-some("{n} frames, {(compose_ms / nf * 100.0).round() / 100.0} ms to compose and {(frame_ms / nf * 100.0).round() / 100.0} ms to compose and show on average, worst {(worst * 100.0).round() / 100.0} ms; the villager ended at {(x * 100.0).round() / 100.0}, {(z * 100.0).round() / 100.0}")
+some("{n} frames, {round2(light_ms / nf)} ms to light, {round2(compose_ms / nf)} ms to compose and {round2(frame_ms / nf)} ms to compose, light and show on average, worst {round2(worst)} ms; the villager ended at {round2(x)}, {round2(z)}")
 }
 @@ examples/art/village_win/src/win_app.sq (spoiled) fmt --check case.sq
 status 1
@@ -295,17 +845,24 @@ status 0
 -- standard output
 formatted case.sq
 -- the file
-// The village in a window on Windows: the villagers of `village.sq` (baked once at the start: a few seconds),drawn by the runtime compositor of
-// `std.sprite` into an art frame of 320 by 180 (the pixel look; `--gouache` is the gouache look at 640 by 360) at the display's rate,and the frame put
-// on the window's surface,every art pixel three screen pixels wide (two with `--gouache`). Arrow keys or W A S D walk the villager in blue
-// (the screen's up is away from you); she is cut by the yurt,the hearth and the anvil where they are nearer than she is,and she hides them where she is
-// nearer,pixel by pixel. Escape closes the window,F is fullscreen. The title shows the milliseconds the frame took to compose (the compositor alone)
-// and to compose and put on the window.
+// The village in a window on Windows: the villagers of `village.sq` (baked once at the start: a few seconds,with no light in their albedo),drawn by the
+// runtime compositor of `std.sprite` into an art frame of 320 by 180 at the display's rate,lit by `std.light` (the sun of the hour,shadows,the forge's
+// fire,rain,snow,the look) and put on the window's surface,every art pixel three screen pixels wide. Arrow keys,or W A D and the down arrow,walk the
+// villager in blue (the screen's up is away from you); she is cut by the yurt,the hearth and the anvil where they are nearer than she is,and she hides them
+// where she is nearer,pixel by pixel.
+//
+//     [ and ]   the hour of the day,a quarter of an hour at a time (hold to run through the day)
+//     N         night or day at once      R   rain on or off      S   snow on or off
+//     L         the forge's light on or off      G   gouache or pixel look      F   fullscreen      Escape   quit
+//
+// The title shows the hour,the milliseconds the frame took to light (`std.light`,on all cores),to compose (`std.sprite`) and in all,and the keys.
 use std.window
 use std.time
 use std.vec
 use std.math
+use std.art
 use std.sprite
+use std.light
 use pkg.village
 // The keys held.
 struct Keys{
@@ -313,6 +870,14 @@ left:Bool
 right:Bool
 up:Bool
 down:Bool
+}
+// What the keys of the light have set.
+struct Sky{
+hour:Float
+rain:Bool
+snow:Bool
+forge:Bool
+gouache:Bool
 }
 // What is not walkable: the yurt,the anvil and the hearth,as circles (x,z,radius in metres); she is 0.3 m wide.
 fn blocked()->List[(Float,Float,Float)]{
@@ -343,31 +908,74 @@ pz=c.1+dz/d*(c.2+0.3)
 fn ms_of(t0:time.Instant)->Float!time{
 time.elapsed(t0).nanos().to[Float]()/1000000.0
 }
+fn round2(x:Float)->Float{
+(x*100.0).round()/100.0
+}
+// The weather the keys ask for: both together are sleet.
+fn weather_of(s:Sky)->light.Weather{
+if s.rain and s.snow{
+light.Weather.raining(0.6).with_wet(0.5)
+}else if s.rain{
+light.Weather.raining(0.8)
+}else if s.snow{
+light.Weather.snowing(0.9)
+}else{
+light.Weather.clear()
+}
+}
+// The hour as text: 14.5 is 14:30.
+fn clock_of(hour:Float)->Str{
+var h=hour-(hour/24.0).floor()*24.0
+let whole=h.floor().to[Int]()
+let minutes=((h-whole.to[Float]())*60.0).floor().to[Int]()
+"{whole}:{if minutes < 10 { "0" } else { "" }}{minutes}"
+}
 // Opens the window and plays until it is closed: `frames` above 0 closes it after that many frames,and `auto` walks the villager along a script
-// in place of the keys (a test does both),`visible` false keeps the window hidden. Gives what the run took,as a line,or `none` when no window
-// could be made.
+// in place of the keys and runs through the hours and the weather (a test does both),`visible` false keeps the window hidden. Gives what the run took,
+// as a line,or `none` when no window could be made.
 pub fn run(visible:Bool,frames:Int,auto:Bool,gouache:Bool)->Opt[Str]!ui!time!async{
-let cfg=if gouache{village.gouache_cfg()}else{village.pixel_cfg()}
-let zoom=if gouache{2}else{3}
+let cfg=village.flat_of(village.pixel_cfg())
+let zoom=3
 let opened=window.open_with("Siqod village: baking",cfg.w*zoom,cfg.h*zoom,visible)
 match opened{
 err(_)=>return none
 ok(_)=>{}
 }
 var v=village.build(cfg)
+let pixel_scene=village.light_base(cfg).with_zoom(zoom)
+let gouache_scene=pixel_scene.with_look(art.gouache())
+let fire=village.fire()
 let keys:Shared[Keys]=Shared.new(Keys{left:false,right:false,up:false,down:false})
+let sky:Shared[Sky]=Shared.new(Sky{hour:12.0,rain:false,snow:false,forge:true,gouache:gouache})
 window.on("keydown",||{
 let c=window.event_code()
 if c=="Escape"{
 window.close()
 }else if c=="KeyF"{
 window.toggle_fullscreen()
+}else if c=="BracketLeft"{
+sky.update(|s|Sky{hour:s.hour-0.25,rain:s.rain,snow:s.snow,forge:s.forge,gouache:s.gouache})
+}else if c=="BracketRight"{
+sky.update(|s|Sky{hour:s.hour+0.25,rain:s.rain,snow:s.snow,forge:s.forge,gouache:s.gouache})
+}else if c=="KeyN"{
+sky.update(|s|{
+let h=s.hour-(s.hour/24.0).floor()*24.0
+Sky{hour:if h>=6.0 and h<18.0{23.0}else{12.0},rain:s.rain,snow:s.snow,forge:s.forge,gouache:s.gouache}
+})
+}else if c=="KeyR"{
+sky.update(|s|Sky{hour:s.hour,rain:not s.rain,snow:s.snow,forge:s.forge,gouache:s.gouache})
+}else if c=="KeyS"{
+sky.update(|s|Sky{hour:s.hour,rain:s.rain,snow:not s.snow,forge:s.forge,gouache:s.gouache})
+}else if c=="KeyL"{
+sky.update(|s|Sky{hour:s.hour,rain:s.rain,snow:s.snow,forge:not s.forge,gouache:s.gouache})
+}else if c=="KeyG"{
+sky.update(|s|Sky{hour:s.hour,rain:s.rain,snow:s.snow,forge:s.forge,gouache:not s.gouache})
 }else{
 keys.update(|k|Keys{
 left:k.left or c=="ArrowLeft"or c=="KeyA",
 right:k.right or c=="ArrowRight"or c=="KeyD",
 up:k.up or c=="ArrowUp"or c=="KeyW",
-down:k.down or c=="ArrowDown"or c=="KeyS"
+down:k.down or c=="ArrowDown"
 })
 }
 })
@@ -377,7 +985,7 @@ keys.update(|k|Keys{
 left:k.left and not(c=="ArrowLeft"or c=="KeyA"),
 right:k.right and not(c=="ArrowRight"or c=="KeyD"),
 up:k.up and not(c=="ArrowUp"or c=="KeyW"),
-down:k.down and not(c=="ArrowDown"or c=="KeyS")
+down:k.down and not(c=="ArrowDown")
 })
 })
 window.on("blur",||keys.set(Keys{left:false,right:false,up:false,down:false}))
@@ -385,20 +993,23 @@ var x=0.5
 var z=3.6
 var dir=0
 var clock=0.0
+var seconds=0.0
 var moving=false
 var n=0
 var compose_ms=0.0
+var light_ms=0.0
 var frame_ms=0.0
 var worst=0.0
-let bg=vec.Vec3.new(0.0,0.0,0.0)
 let _loop=window.frame_loop(|dt|{
 let t0=time.now()
 var k=keys.get()
 if auto{
-// right for a second,then down,then left,then up,again and again
+// right for a second,then down,then left,then up,again and again; the hours run,the weather changes,the forge goes out
 let phase=(n/45)%4
 k=Keys{right:phase==0,down:phase==1,left:phase==2,up:phase==3}
+sky.set(Sky{hour:8.0+n.to[Float]()*0.2,rain:(n/20)%4==1,snow:(n/20)%4==2,forge:(n/30)%3!=2,gouache:(n/25)%2==1})
 }
+let st=sky.get()
 let ax=(if k.right{1.0}else{0.0})-(if k.left{1.0}else{0.0})
 let az=(if k.down{1.0}else{0.0})-(if k.up{1.0}else{0.0})
 moving=ax!=0.0 or az!=0.0
@@ -412,6 +1023,7 @@ clock+=dt
 }else{
 clock=0.0
 }
+seconds+=dt
 let actors=[
 village.Actor{x:x,z:z,dir:dir,clip:if moving{"walk"}else{"idle"},t:clock,clothes:0},
 village.Actor{x:2.4,z:3.2,dir:5,clip:"idle",t:0.0,clothes:1},
@@ -419,16 +1031,24 @@ village.Actor{x:6.5,z:-0.4,dir:2,clip:"idle",t:0.0,clothes:3}
 ]
 let f=v.frame(actors)
 let c=ms_of(t0)
-window.put_pixels(f.pixels(zoom,bg),cfg.w*zoom,cfg.h*zoom,0,0)
+var sc=(if st.gouache{gouache_scene}else{pixel_scene}).at_hour(st.hour).at_time(seconds).with_weather(weather_of(st))
+if st.forge{
+sc=sc.add(fire)
+}
+let t1=time.now()
+let px=light.render(f,v.cam,sc)
+let l=ms_of(t1)
+window.put_pixels(px,cfg.w*zoom,cfg.h*zoom,0,0)
 let all=ms_of(t0)
 n+=1
 compose_ms+=c
+light_ms+=l
 frame_ms+=all
 if all>worst{
 worst=all
 }
 if n%20==1{
-window.set_title("Siqod village: compose {(c * 100.0).round() / 100.0} ms,frame {(all * 100.0).round() / 100.0} ms  (arrows or WASD,Esc quits)")
+window.set_title("Siqod village {clock_of(st.hour)}: light {round2(l)} ms,compose {round2(c)} ms,frame {round2(all)} ms  ([ ] hour,N night,R rain,S snow,L forge,G gouache,arrows walk,Esc quits)")
 }
 if frames>0 and n>=frames{
 window.close()
@@ -438,7 +1058,7 @@ if n==0{
 return some("no frames")
 }
 let nf=n.to[Float]()
-some("{n} frames,{(compose_ms / nf * 100.0).round() / 100.0} ms to compose and {(frame_ms / nf * 100.0).round() / 100.0} ms to compose and show on average,worst {(worst * 100.0).round() / 100.0} ms; the villager ended at {(x * 100.0).round() / 100.0},{(z * 100.0).round() / 100.0}")
+some("{n} frames,{round2(light_ms / nf)} ms to light,{round2(compose_ms / nf)} ms to compose and {round2(frame_ms / nf)} ms to compose,light and show on average,worst {round2(worst)} ms; the villager ended at {round2(x)},{round2(z)}")
 }
 @@ examples/art/village_win/src/win_main.sq (as is) fmt --check case.sq
 status 1
