@@ -91,6 +91,26 @@ fn atomic_writes_rename_copy_metadata_and_remove_dir() {
     on_host("fs_atomic", include_str!("shipped/fs_atomic.sq"), include_str!("shipped/fs_atomic.out"));
 }
 
+/// 5.12d: the accumulator behind `window.fixed_step` and `web.fixed_step`, driven with scripted frame times on every target:
+/// steps and alpha per frame, the spiral-of-death cap, the order of updates and draws.
+#[test]
+fn the_fixed_step_accumulator_follows_scripted_frame_times() {
+    on_all("fixed_step", include_str!("shipped/fixed_step.sq"), include_str!("shipped/fixed_step.out"));
+}
+
+/// 5.12d: `window.fixed_step` and `web.fixed_step` check (same name and shape); a window needs Windows to run, a page a browser.
+#[test]
+fn fixed_step_checks_in_the_window_and_web_libraries() {
+    let win = "use std.window
+
+pub fn main() {\n    let _id = window.fixed_step(120.0, |step| {\n        let _s = step\n    }, |alpha| {\n        let _a = alpha\n    })\n}\n";
+    let web = "use std.web
+
+pub fn main() {\n    let _id = web.fixed_step(120.0, |step| {\n        let _s = step\n    }, |alpha| {\n        let _a = alpha\n    })\n}\n";
+    assert!(common::codes(win).is_empty(), "{:?}", common::codes(win));
+    assert!(common::codes(web).is_empty(), "{:?}", common::codes(web));
+}
+
 /// 5.12c: the file functions are not on `--target wasm` (E0218), and say so.
 #[test]
 fn files_are_refused_on_wasm_with_e0218() {

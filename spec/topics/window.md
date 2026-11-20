@@ -32,6 +32,7 @@ fn main() !ui {
 ```
 open      window.open(title, w, h) -> Res[Int, Str] (the HWND, on a Mac the NSWindow) | open_with(title, w, h, visible) | set_title(s) | close() | set_visible(b)
 loop      window.frame_loop(|dt| ...) -> Int: runs until the window is closed (a page returns at once: make it the last call); dt seconds, 0.0 first, at most 0.25
+fixed     window.fixed_step(hz, |step| update, |alpha| draw) -> Int: the rules run `hz` times a second (`step` = 1/hz s, at most 5 a frame, a longer frame is cut), `draw` once a frame with `alpha` 0.0..1.0 to interpolate; the same name in `std.web`; `time.Stepper` is the accumulator (`stepper(hz).frame(dt, update, draw)`)
 surface   w x h surface pixels, shown scaled to fit the client area, centered, black bars, nearest neighbour; window.put_pixels(cv.pixels(), w, h, 0, 0) shows a gfx.Image
 events    window.on("keydown"|"keyup"|"input"|"pointermove"|"pointerdown"|"pointerup"|"wheel"|"resize"|"focus"|"blur"|"close"|"dpichange", || ...)
 read      in a handler: event_key() ("a", " ", "Enter", "ArrowLeft") event_code() ("KeyA", "Space", "ArrowLeft") event_repeat() event_text() ("input")
