@@ -87,6 +87,8 @@ fn build_siqod() -> PathBuf {
     let stage1 = target.join(format!("siq-test-{h:016x}-{}-stage1{EXT}", std::process::id()));
     let tmp = target.join(format!("siq-test-{h:016x}-{}{EXT}", std::process::id()));
     compile_selfhost(&seed, &stage1);
+    // The seed built the tree (stage 1): written down for `seed_built_the_tree`, so that no test builds it again.
+    let _ = std::fs::write(exe.with_extension("seed"), fnv(0xcbf2_9ce4_8422_2325, &std::fs::read(&seed).unwrap()).to_string());
     compile_selfhost(&stage1, &tmp);
     let _ = std::fs::remove_file(&stage1);
     if std::fs::rename(&tmp, &exe).is_err() {
@@ -94,6 +96,15 @@ fn build_siqod() -> PathBuf {
         let _ = std::fs::remove_file(&tmp);
     }
     exe
+}
+
+/// Whether `seed` (the executable at that path) is the one that built the compiler under test from `selfhost/` in this tree:
+/// stage 1 was then compiled by it without a refusal, and a test that wants to know whether the seed can build the tree has its
+/// answer (the compiler is named by `SIQ`: no answer, `false`).
+pub fn seed_built_the_tree(seed: &Path) -> bool {
+    let exe = siq();
+    let Ok(note) = std::fs::read_to_string(exe.with_extension("seed")) else { return false };
+    std::fs::read(seed).is_ok_and(|b| note.trim() == fnv(0xcbf2_9ce4_8422_2325, &b).to_string())
 }
 
 /// What a command printed, with `\r\n` as `\n`.

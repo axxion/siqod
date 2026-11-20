@@ -215,6 +215,10 @@ fn the_pinned_seed_builds_the_tree() {
         eprintln!("no pinned seed of this host is at hand: skipped");
         return;
     };
+    // When this seed built the compiler under test from the tree (stage 1, the first step of that build), it is known: no second build.
+    if common::seed_built_the_tree(&seed) {
+        return;
+    }
     let dir = scratch("repro-seed-tree");
     let mut cmd = Command::new(&seed);
     cmd.current_dir(root().join("selfhost")).arg("build").arg("-o").arg(dir.join("stage1"));
