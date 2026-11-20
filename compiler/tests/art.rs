@@ -69,7 +69,7 @@ fn the_numbers_are_the_same_on_the_interpreter() {
 #[test]
 fn the_properties_hold() {
     let dir = package("art-props");
-    let o = common::siq_in(&dir, &["test", "src/props.sq"]);
+    let o = common::siq_in(&dir, &["test", "src/props.sq", "--jobs", "4"]);
     assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
     assert!(o.stdout.contains(" passed, 0 failed"), "{}", o.stdout);
     let _ = std::fs::remove_dir_all(&dir);
@@ -78,7 +78,7 @@ fn the_properties_hold() {
 #[test]
 fn the_sdf_properties_hold() {
     let dir = package("art-sdf-props");
-    let o = common::siq_in(&dir, &["test", "src/sdf_props.sq"]);
+    let o = common::siq_in(&dir, &["test", "src/sdf_props.sq", "--jobs", "4"]);
     assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
     assert!(o.stdout.contains(" passed, 0 failed"), "{}", o.stdout);
     let _ = std::fs::remove_dir_all(&dir);
@@ -236,7 +236,7 @@ fn assert_surf(out: &str, full: bool, what: &str) {
 #[test]
 fn the_surf_properties_hold() {
     let dir = package("art-surf-props");
-    let o = common::siq_in(&dir, &["test", "src/surf_props.sq"]);
+    let o = common::siq_in(&dir, &["test", "src/surf_props.sq", "--jobs", "4"]);
     assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
     assert!(o.stdout.contains(" passed, 0 failed"), "{}", o.stdout);
     let _ = std::fs::remove_dir_all(&dir);
@@ -332,7 +332,7 @@ fn assert_art(out: &str, full: bool, what: &str) {
 #[test]
 fn the_art_properties_hold() {
     let dir = package("art-props2");
-    let o = common::siq_in(&dir, &["test", "src/art_props.sq"]);
+    let o = common::siq_in(&dir, &["test", "src/art_props.sq", "--jobs", "4"]);
     assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
     assert!(o.stdout.contains(" passed, 0 failed"), "{}", o.stdout);
     let _ = std::fs::remove_dir_all(&dir);
@@ -468,7 +468,7 @@ fn assert_asset(out: &str, full: bool, what: &str) {
 #[test]
 fn the_plane_atlas_and_asset_properties_hold() {
     let dir = package("art-asset-props");
-    let o = common::siq_in(&dir, &["test", "src/asset_props.sq"]);
+    let o = common::siq_in(&dir, &["test", "src/asset_props.sq", "--jobs", "4"]);
     assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
     assert!(o.stdout.contains(" passed, 0 failed"), "{}", o.stdout);
     let _ = std::fs::remove_dir_all(&dir);
@@ -589,7 +589,7 @@ fn assert_sprite(out: &str, level: u8, what: &str) {
 #[test]
 fn the_sprite_properties_hold() {
     let dir = package("art-sprite-props");
-    let o = common::siq_in(&dir, &["test", "src/sprite_props.sq"]);
+    let o = common::siq_in(&dir, &["test", "src/sprite_props.sq", "--jobs", "4"]);
     assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
     assert!(o.stdout.contains(" passed, 0 failed"), "{}", o.stdout);
     let _ = std::fs::remove_dir_all(&dir);
@@ -700,7 +700,7 @@ fn assert_light(out: &str, level: u8, what: &str) {
 #[test]
 fn the_light_properties_hold() {
     let dir = package("art-light-props");
-    let o = common::siq_in(&dir, &["test", "src/light_props.sq"]);
+    let o = common::siq_in(&dir, &["test", "src/light_props.sq", "--jobs", "4"]);
     assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
     assert!(o.stdout.contains(" passed, 0 failed"), "{}", o.stdout);
     let _ = std::fs::remove_dir_all(&dir);

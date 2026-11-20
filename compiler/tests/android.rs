@@ -158,11 +158,11 @@ fn check_image(name: &str, b: &[u8], arm: bool) -> Image {
 /// rejects is rejected with the same errors.
 #[test]
 fn programs_build_for_android_where_they_build_for_linux() {
-    let mut built = 0;
-    for path in programs() {
-        let text = read(&path);
+    // The programs are independent: eight at a time (a serial pass was 125 s).
+    let built: usize = common::parallel(&programs(), |path| {
+        let text = read(path);
         let name = path.file_name().unwrap().to_string_lossy().to_string();
-        let Some(linux) = build("t.sq", &text, "linux", &[]) else { continue };
+        let Some(linux) = build("t.sq", &text, "linux", &[]) else { return 0 };
         for (target, arm) in [("android-x64", false), ("android-arm64", true)] {
             let exe = build("t.sq", &text, target, &["--exe"]).unwrap();
             match (&linux, exe) {
@@ -182,7 +182,7 @@ fn programs_build_for_android_where_they_build_for_linux() {
                 // A library of its own, which an app cannot load.
                 Err(e) => {
                     assert!(text.contains("@link") && e.len() == 1 && e[0].starts_with("error[E0218]: "), "{name}: {e:?}");
-                    continue;
+                    return 0;
                 }
             };
             let i = check_image(&name, &image, true);
@@ -193,9 +193,12 @@ fn programs_build_for_android_where_they_build_for_linux() {
             for s in [".dynsym", ".dynstr", ".text", ".dynamic"] {
                 assert!(i.sections.iter().any(|x| x == s), "{name}: {s} in {:?}", i.sections);
             }
-            built += 1;
+            return 1;
         }
-    }
+        0
+    })
+    .into_iter()
+    .sum();
     assert!(built >= 100, "{built} programs built");
 }
 

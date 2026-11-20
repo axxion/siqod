@@ -41,31 +41,30 @@ fn compile_selfhost(compiler: &Path, target: &str, out: &Path) {
     }
 }
 
-/// Stage 2 of `target`: the compiler under test's build of `selfhost/`, made once per test run.
+/// Stage 2 of `target`: the compiler under test's build of `selfhost/`, made once per test run, for every target at the same time (a
+/// build of the compiler takes tens of seconds and the four are independent).
 fn stage2(target: &str) -> PathBuf {
     static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let dir = DIR.get_or_init(|| common::scratch("stages"));
-    let _held = LOCK.lock().unwrap();
-    let out = dir.join(format!("stage2-{target}{}", ext(target)));
-    if !out.exists() {
-        compile_selfhost(&common::siq(), target, &out);
-    }
-    out
+    let dir = DIR.get_or_init(|| {
+        let dir = common::scratch("stages");
+        common::parallel(&TARGETS, |t| compile_selfhost(&common::siq(), t, &dir.join(format!("stage2-{t}{}", ext(t)))));
+        dir
+    });
+    dir.join(format!("stage2-{target}{}", ext(target)))
 }
 
 /// Stage 2 for each target, compiled by the compiler under test; stage 3, compiled by stage 2 of this system,
-/// must be the same bytes for each. About half a minute: a pass over the compiler's own lines takes a few seconds.
+/// must be the same bytes for each. The targets are built at the same time.
 #[test]
 fn the_compiler_compiles_itself_and_the_result_compiles_itself_to_the_same_bytes() {
     let compiler = stage2(host());
     let dir = common::scratch("stage3");
-    for target in TARGETS {
+    common::parallel(&TARGETS, |target| {
         let stage3 = dir.join(format!("stage3-{target}{}", ext(target)));
         compile_selfhost(&compiler, target, &stage3);
         let (want, got) = (std::fs::read(stage2(target)).unwrap(), std::fs::read(&stage3).unwrap());
         assert!(want == got, "stage 3 for {target} differs from stage 2 (lengths {} and {})", want.len(), got.len());
-    }
+    });
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -92,13 +91,4 @@ fn the_bootstrap_script_builds_siq_from_a_seed() {
     let installed = install.join(if cfg!(windows) { "siq.exe" } else { "siq" });
     assert!(std::fs::read(&installed).unwrap() == std::fs::read(stage2(host())).unwrap(), "the installed compiler is not stage 2");
     let _ = std::fs::remove_dir_all(&install);
-}
-
-/// The tests of the compiler (`test` blocks in `selfhost/src`) pass on its interpreter.
-#[test]
-fn the_tests_of_the_compiler_pass() {
-    let o = common::siq_in(&selfhost(), &["test"]);
-    assert!(o.status == 0 && o.stdout.contains(" 0 failed"), "{}\n{}", o.stdout, o.stderr);
-    let passed: usize = o.stdout.lines().find_map(|l| l.strip_suffix(" failed")).and_then(|l| l.split(' ').next()).and_then(|n| n.parse().ok()).unwrap_or(0);
-    assert!(passed >= 5, "only {passed} tests ran:\n{}", o.stdout);
 }

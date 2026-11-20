@@ -1,0 +1,186 @@
+// `siq test --changed`: which modules of a package changed since the last green run. Every source file of the package
+// has a fingerprint: a SHA-256 over what the file can see (the file, the modules of the package it imports, and so on,
+// the dependencies' hashes, the library modules it imports, `siq.toml` and the optimizer's passes). A run that passed
+// writes the fingerprints of the files it ran to `target/test-cache`, one `file<TAB>fingerprint` per line; the next
+// run skips the tests of a file whose fingerprint is the one written. Written with what the pinned seed's library has.
+use std.fs
+use pkg.lockfile
+use pkg.manifest
+use pkg.package
+use pkg.parser
+use pkg.sha256
+use pkg.srcread
+use pkg.stdsrc
+/// The cache file of the package at `root`.
+pub fn cache_path(root:Str)->Str{
+"{root}/target/test-cache"
+}
+/// `path` as the cache names it: `/` for separators, without `./` in front and without the package root.
+pub fn key(path:Str,root:Str)->Str{
+var p=path.replace("\\","/")
+var r=root.replace("\\","/")
+while p.starts_with("./"){
+p=p.byte_slice(2,p.byte_len())
+}
+while r.starts_with("./"){
+r=r.byte_slice(2,r.byte_len())
+}
+if r!="."and r!=""and p.starts_with("{r}/"){
+p=p.byte_slice(r.byte_len()+1,p.byte_len())
+}
+p
+}
+// The `.sq` files below `dir`.
+fn collect(dir:Str,mut out:List[Str])!fs{
+match fs.list_dir(dir){
+ok(names)=>{
+for n in names{
+let at="{dir}/{n}"
+if n.ends_with(".sq"){
+out.push(at)
+}else if fs.list_dir(at).is_ok(){
+collect(at,mut out)
+}
+}
+}
+err(_)=>{}
+}
+}
+// The digest of a file: its text with line breaks normalized and the files it embeds (`comptime embed`).
+fn digest(path:Str)->Str!fs!net{
+let raw=match fs.read_text(path){
+ok(t)=>t
+err(_)=>""
+}
+let body=raw.replace("\r\n","\n")
+var data=sha256.bytes_of(body)
+for e in parser.embed_paths(raw,0,raw.byte_len()){
+if e.1==""{
+continue
+}
+match srcread.raw("{manifest.dir_of(path)}{e.1}"){
+ok(t)=>{
+for b in sha256.bytes_of("\0embed {e.1}\0"){
+data.push(b)
+}
+for b in sha256.bytes_of(t){
+data.push(b)
+}
+}
+err(_)=>{}
+}
+}
+sha256.hex(sha256.hash(data))
+}
+/// The fingerprint of every source file of the package at `root` (`main_path` included), keyed as `key` gives it.
+/// `stddir` is the library directory given with `--std` (empty: the library inside the compiler) and `passes` the
+/// optimizer's passes: a run with others is another run. The message when the package cannot be read.
+pub fn fingerprints(root:Str,main_path:Str,stddir:Str,passes:Int)->Res[Map[Str,Str],Str]!fs!net{
+let pk=manifest.read_package(root)?
+let resolved=manifest.resolve_deps(pk)?
+let owner=pk.manifest.name
+let dep_names=pk.manifest.deps.map(|d|d.name)
+var common=sha256.bytes_of("siq-test-cache 1\0{passes}\0{stddir}\0{digest(manifest.join(root,"siq.toml"))}\0")
+for r in resolved{
+for b in sha256.bytes_of("{r.package.manifest.name}={lockfile.package_hash(r.package)}\0"){
+common.push(b)
+}
+}
+var files:List[Str]=[]
+collect("{root}/src",mut files)
+if not files.contains(main_path){
+files.push(main_path)
+}
+files.sort()
+var digests:Map[Str,Str]=Map.new()
+var edges:Map[Str,List[Str]]=Map.new()
+var std_digests:Map[Str,Str]=Map.new()
+for f in files{
+let k=key(f,root)
+let _d=digests.insert(k,digest(f))
+var next:List[Str]=[]
+let text=match fs.read_text(f){
+ok(t)=>t
+err(_)=>""
+}
+for path in package.imports(text){
+if path.len()>1 and path[0]=="std"{
+let file="{path[1]}.sq"
+if not std_digests.contains(file){
+let t=match stdsrc.read(stddir,file){
+ok(s)=>s
+err(_)=>""
+}
+let _s=std_digests.insert(file,sha256.hex(sha256.hash(sha256.bytes_of(t))))
+}
+next.push("std:{file}")
+}else{
+match package.target(owner,dep_names,path){
+some(t)=>{
+if t.0==owner{
+next.push(key(package.module_file(root,t.1),root))
+}
+}
+none=>{}
+}
+}
+}
+let _e=edges.insert(k,next)
+}
+var out:Map[Str,Str]=Map.new()
+for f in files{
+let k=key(f,root)
+// The files it can reach, by name.
+var seen:List[Str]=[k]
+var head=0
+while head<seen.len(){
+for n in edges.get(seen[head]).unwrap_or([]){
+if not seen.contains(n){
+seen.push(n)
+}
+}
+head+=1
+}
+seen.sort()
+var data=common
+for n in seen{
+let d=if n.starts_with("std:"){
+std_digests.get(n.byte_slice(4,n.byte_len())).unwrap_or("")
+}else{
+digests.get(n).unwrap_or("")
+}
+for b in sha256.bytes_of("{n}={d}\0"){
+data.push(b)
+}
+}
+let _o=out.insert(k,sha256.hex(sha256.hash(data)))
+}
+ok(out)
+}
+/// The cache of the package at `root`: file to the fingerprint of the last green run.
+pub fn load(root:Str)->Map[Str,Str]!fs{
+var out:Map[Str,Str]=Map.new()
+match fs.read_text(cache_path(root)){
+ok(text)=>{
+for line in text.split("\n"){
+let cut=line.split("\t")
+if cut.len()==2{
+let _i=out.insert(cut[0],cut[1])
+}
+}
+}
+err(_)=>{}
+}
+out
+}
+/// Writes the cache (sorted, so the file is the same for the same state).
+pub fn store(root:Str,cache:Map[Str,Str])!fs{
+let _made=fs.create_dir("{root}/target")
+var names=cache.keys()
+names.sort()
+var lines:List[Str]=[]
+for n in names{
+lines.push("{n}\t{cache.get(n).unwrap_or("")}")
+}
+let _written=fs.write_text(cache_path(root),"{lines.join("\n")}\n")
+}

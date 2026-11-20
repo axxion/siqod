@@ -77,7 +77,7 @@ fn the_scenes_are_the_same_on_the_interpreter() {
 #[test]
 fn the_properties_hold() {
     let dir = package("gfx-props");
-    let o = common::siq_in(&dir, &["test", "src/props.sq"]);
+    let o = common::siq_in(&dir, &["test", "src/props.sq", "--jobs", "4"]);
     assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
     assert!(o.stdout.contains(" passed, 0 failed"), "{}", o.stdout);
     let _ = std::fs::remove_dir_all(&dir);
@@ -92,7 +92,7 @@ fn the_text_tests_hold() {
     let dir = base.join("compiler/tests/gfx");
     copy(&common::root().join("compiler/tests/gfx"), &dir);
     copy(&common::root().join("compiler/fonts"), &base.join("compiler/fonts"));
-    let o = common::siq_in(&dir, &["test", "src/props_text.sq"]);
+    let o = common::siq_in(&dir, &["test", "src/props_text.sq", "--jobs", "4"]);
     assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
     assert!(o.stdout.contains(" passed, 0 failed"), "{}", o.stdout);
     let _ = std::fs::remove_dir_all(&base);

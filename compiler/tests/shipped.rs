@@ -354,3 +354,122 @@ fn udp_is_refused_on_wasm_with_e0218() {
     let errors = out.expect_err("wasm has no sockets");
     assert!(errors.iter().any(|e| e.contains("E0218")), "{errors:?}");
 }
+
+/// The lines of a `siq test` report without the times (`(12 us)`), which differ from run to run.
+fn untimed(out: &str) -> String {
+    out.lines()
+        .map(|l| match (l.rfind(" ("), l.ends_with(" us)")) {
+            (Some(at), true) => &l[..at],
+            _ => l,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// 6.10c: `siq test --jobs N` runs the tests on N threads and reports them in the order of the program, the same lines as one thread
+/// (the times apart), for a package and for a file; a number below 1 or a word is an error.
+#[test]
+fn jobs_run_the_tests_in_parallel_and_report_in_order() {
+    let dir = common::scratch("shipped-jobs");
+    write_file(&dir, "app/siq.toml", &manifest("app", ""));
+    let mut main = String::from("pub fn main() {\n    print(\"hi\")\n}\n\n");
+    let mut other = String::new();
+    for i in 0..12 {
+        let spin = if i % 3 == 0 { 40_000 } else { 100 };
+        let body = format!("test \"t{i:02}\" {{\n    var n = 0\n    for k in 0..{spin} {{\n        n += k % 7\n    }}\n    assert n > 0\n}}\n\n");
+        if i % 2 == 0 {
+            main.push_str(&body)
+        } else {
+            other.push_str(&body)
+        }
+    }
+    other.push_str("test \"fails\" {\n    assert 1 == 2\n}\n\nprop \"sum commutes\" (a: Int, b: Int) {\n    assert a % 100 + b % 100 == b % 100 + a % 100\n}\n");
+    write_file(&dir, "app/src/main.sq", &main);
+    write_file(&dir, "app/src/other.sq", &other);
+    let app = dir.join("app");
+    let one = common::siq_in(&app, &["test"]);
+    assert_eq!(one.status, 1, "{}", one.stdout);
+    assert!(one.stdout.ends_with("13 passed, 1 failed\n"), "{}", one.stdout);
+    let want = untimed(&one.stdout);
+    for jobs in [vec!["--jobs", "2"], vec!["--jobs=4"], vec!["-j", "16"]] {
+        let many = common::siq_in(&app, &[&["test"][..], &jobs].concat());
+        assert_eq!(many.status, 1, "{jobs:?}: {}", many.stdout);
+        assert_eq!(untimed(&many.stdout), want, "{jobs:?}");
+    }
+    // A filter and the JSON report come out the same way.
+    let many = common::siq_in(&app, &["test", "--jobs", "3", "--filter", "t0", "--json"]);
+    let json = common::siq_in(&app, &["test", "--filter", "t0", "--json"]);
+    assert_eq!(many.status, 0, "{}", many.stdout);
+    let names = |s: &str| s.split("\"test\":\"").skip(1).map(|t| t.split('"').next().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(names(&many.stdout), names(&json.stdout));
+    assert_eq!(names(&many.stdout), ["t00", "t02", "t04", "t06", "t08", "t01", "t03", "t05", "t07", "t09"]);
+    for bad in ["0", "-2", "many"] {
+        let o = common::siq_in(&app, &["test", "--jobs", bad]);
+        assert_eq!(o.status, 2, "{bad}: {}", o.stderr);
+        assert!(o.stderr.contains("--jobs needs a number"), "{bad}: {}", o.stderr);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 6.10c: `siq test --changed` runs the tests of the files whose fingerprint differs from the last green run's (the file, the modules it
+/// imports, the dependencies, `siq.toml`), records the files that passed in `target/test-cache`, and compiles nothing when none changed.
+#[test]
+fn changed_runs_only_the_tests_of_files_that_changed() {
+    let dir = common::scratch("shipped-changed");
+    write_file(&dir, "app/siq.toml", &manifest("app", ""));
+    write_file(&dir, "app/src/main.sq", "use pkg.top\n\npub fn main() {\n    print(\"{top.value()}\")\n}\n\ntest \"main\" {\n    assert top.value() == 3\n}\n");
+    write_file(&dir, "app/src/top.sq", "use pkg.base\n\npub fn value() -> Int {\n    base.one() + 2\n}\n\ntest \"top\" {\n    assert value() == 3\n}\n");
+    write_file(&dir, "app/src/base.sq", "pub fn one() -> Int {\n    1\n}\n\ntest \"base\" {\n    assert one() == 1\n}\n");
+    write_file(&dir, "app/src/alone.sq", "pub fn zero() -> Int {\n    0\n}\n\ntest \"alone\" {\n    assert zero() == 0\n}\n");
+    let app = dir.join("app");
+    let run = |args: &[&str]| {
+        let o = common::siq_in(&app, &[&["test", "--changed"][..], args].concat());
+        (o.status, untimed(&o.stdout))
+    };
+    let ran = |out: &str| ["main", "top", "base", "alone"].into_iter().filter(|n| out.contains(&format!("\"{n}\""))).collect::<Vec<_>>();
+    // The first run runs everything and writes the cache; the second finds nothing to do.
+    let (status, out) = run(&[]);
+    assert_eq!((status, ran(&out)), (0, vec!["main", "top", "base", "alone"]), "{out}");
+    assert!(out.ends_with("4 passed, 0 failed, 0 unchanged"), "{out}");
+    let cache = std::fs::read_to_string(app.join("target/test-cache")).unwrap();
+    assert_eq!(cache.lines().count(), 4, "{cache}");
+    let (status, out) = run(&[]);
+    assert_eq!((status, out.trim()), (0, "0 passed, 0 failed, nothing changed since the last green run (4 files)"));
+    // An edit of a file is a change; the files that import it run too, one that does not is left alone.
+    write_file(&app, "src/base.sq", "pub fn one() -> Int {\n    1\n}\n\ntest \"base\" {\n    assert one() == 1\n}\n// edited\n");
+    let (status, out) = run(&[]);
+    assert_eq!((status, ran(&out)), (0, vec!["main", "top", "base"]), "{out}");
+    assert!(out.ends_with("3 passed, 0 failed, 1 unchanged"), "{out}");
+    // A failure is not recorded: the file runs again until it passes, and the files that import it do not need to.
+    write_file(&app, "src/alone.sq", "pub fn zero() -> Int {\n    0\n}\n\ntest \"alone\" {\n    assert zero() == 1\n}\n");
+    let (status, out) = run(&[]);
+    assert_eq!((status, ran(&out)), (1, vec!["alone"]), "{out}");
+    let (status, out) = run(&[]);
+    assert_eq!((status, ran(&out)), (1, vec!["alone"]), "{out}");
+    write_file(&app, "src/alone.sq", "pub fn zero() -> Int {\n    0\n}\n\ntest \"alone\" {\n    assert zero() == 0\n}\n");
+    let (status, out) = run(&[]);
+    assert_eq!((status, ran(&out)), (0, vec!["alone"]), "{out}");
+    // A filter runs what it names and records nothing; `--jobs` and `--json` go with it.
+    write_file(&app, "src/top.sq", "use pkg.base\n\npub fn value() -> Int {\n    base.one() + 2\n}\n\ntest \"top\" {\n    assert value() == 3\n}\n// edited\n");
+    let (status, out) = run(&["--filter", "top"]);
+    assert_eq!((status, ran(&out)), (0, vec!["top"]), "{out}");
+    let (status, out) = run(&["--jobs", "2", "--json"]);
+    assert_eq!(status, 0);
+    assert!(out.contains("\"skipped\":2") && out.contains("\"passed\":2,") && ran(&out) == ["main", "top"], "{out}");
+    // A file of the package is as good as the package; of a file only the tests that it runs are recorded.
+    let (status, out) = run(&["src/top.sq"]);
+    assert_eq!((status, out.trim()), (0, "0 passed, 0 failed, nothing changed since the last green run (4 files)"));
+    write_file(&app, "src/alone.sq", "pub fn zero() -> Int {\n    0\n}\n\ntest \"alone\" {\n    assert zero() == 0\n}\n// edited\n");
+    write_file(&app, "src/base.sq", "pub fn one() -> Int {\n    1\n}\n\ntest \"base\" {\n    assert one() == 1\n}\n// edited again\n");
+    let (status, out) = run(&["src/top.sq"]);
+    assert_eq!((status, ran(&out)), (0, vec!["top", "base"]), "{out}");
+    let (status, out) = run(&[]);
+    assert_eq!((status, ran(&out)), (0, vec!["main", "alone"]), "{out}");
+    // A file that is not in a package has no cache to keep.
+    let one = common::program("lone.sq", "test \"x\" {\n    assert 1 == 1\n}\n");
+    let o = common::siq_in(&one, &["test", "--changed", "lone.sq"]);
+    assert_eq!(o.status, 2, "{}", o.stderr);
+    assert!(o.stderr.contains("`--changed` needs a package"), "{}", o.stderr);
+    let _ = std::fs::remove_dir_all(&one);
+    let _ = std::fs::remove_dir_all(&dir);
+}

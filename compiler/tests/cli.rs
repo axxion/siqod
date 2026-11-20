@@ -98,33 +98,39 @@ fn rel(file: &Path) -> String {
     f.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/")
 }
 
-/// `run` of `file` (copied into `dir`) with the options and the program's arguments: output and status.
-fn record_run(rec: &mut Recording, dir: &Path, file: &Path, extra: &[&str], program_args: &[&str]) {
-    let name = name_of(file);
-    std::fs::copy(file, dir.join(&name)).unwrap();
-    let mut args = vec!["run", name.as_str()];
-    args.extend_from_slice(extra);
-    if !program_args.is_empty() {
-        args.push("--");
-        args.extend_from_slice(program_args);
+/// `run` of each file (copied into a directory of its own) with each variant of options and program arguments: output and status. The
+/// programs are independent, so they run in parallel; the answers are compared in the order of the files.
+fn record_runs(rec: &mut Recording, tag: &str, files: &[PathBuf], variants: &[(&[&str], &[&str])]) {
+    let answers = common::parallel(files, |file| {
+        let dir = scratch(tag);
+        let name = name_of(file);
+        std::fs::copy(file, dir.join(&name)).unwrap();
+        let mut out = vec![];
+        for (extra, program_args) in variants {
+            let mut args = vec!["run", name.as_str()];
+            args.extend_from_slice(extra);
+            if !program_args.is_empty() {
+                args.push("--");
+                args.extend_from_slice(program_args);
+            }
+            let o = siq(&dir, &args);
+            out.push((format!("{} {}", rel(file), args[2..].join(" ")).trim_end().to_string(), shown_in(&o, &dir)));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        out
+    });
+    for (label, shown) in answers.into_iter().flatten() {
+        rec.check(&label, &shown);
     }
-    let o = siq(dir, &args);
-    rec.check(format!("{} {}", rel(file), args[2..].join(" ")).trim_end(), &shown_in(&o, dir));
-    let _ = std::fs::remove_file(dir.join(&name));
 }
 
 #[test]
 fn run_prints_what_was_recorded_on_hand_written_programs() {
     let mut rec = Recording::open("cli/run_hand");
-    let dir = scratch("run-hand");
     let files = programs_in(&["tests/cli/run"]);
-    for f in &files {
-        record_run(&mut rec, &dir, f, &[], &["x", "y z"]);
-        record_run(&mut rec, &dir, f, &["--no-opt"], &[]);
-    }
+    record_runs(&mut rec, "run-hand", &files, &[(&[], &["x", "y z"]), (&["--no-opt"], &[])]);
     assert!(files.len() >= 19, "{} programs", files.len());
     rec.finish();
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `io.eprint` goes to standard error.
@@ -141,14 +147,10 @@ fn run_writes_eprint_to_standard_error() {
 #[test]
 fn run_prints_what_was_recorded_on_the_programs_of_the_repository() {
     let mut rec = Recording::open("cli/run_repo");
-    let dir = scratch("run-repo");
     let files = programs_in(&["tests/heap", "tests/lib", "tests/opt", "tests/opt_traps", "tests/comptime", "tests/comptime_err"]);
-    for f in &files {
-        record_run(&mut rec, &dir, f, &[], &[]);
-    }
+    record_runs(&mut rec, "run-repo", &files, &[(&[], &[])]);
     assert!(files.len() >= 105, "{} programs", files.len());
     rec.finish();
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -223,16 +225,23 @@ fn test_prints_what_was_recorded() {
     let dir = scratch("test-hand");
     let mut files = programs_in(&["tests/cli/test", "../examples"]);
     files.sort_by_key(|f| rel(f));
-    for f in &files {
+    // The programs are independent: each in a directory of its own, eight at a time, the answers compared in the order of the files.
+    let answers = common::parallel(&files, |f| {
+        let own = scratch("test-hand");
         let name = name_of(f);
-        std::fs::copy(f, dir.join(&name)).unwrap();
+        std::fs::copy(f, own.join(&name)).unwrap();
+        let mut out = vec![];
         for extra in [&[][..], &["--json"], &["--no-opt"]] {
             let mut args = vec!["test", name.as_str()];
             args.extend_from_slice(extra);
-            let o = siq(&dir, &args);
-            rec.check(&format!("{} {}", rel(f), extra.join(" ")).trim_end().to_string(), &shown_test(&o, &dir));
+            let o = siq(&own, &args);
+            out.push((format!("{} {}", rel(f), extra.join(" ")).trim_end().to_string(), shown_test(&o, &own)));
         }
-        let _ = std::fs::remove_file(dir.join(&name));
+        let _ = std::fs::remove_dir_all(&own);
+        out
+    });
+    for (label, shown) in answers.into_iter().flatten() {
+        rec.check(&label, &shown);
     }
     assert!(files.len() >= 12, "{} programs", files.len());
     // Several files in one run.
@@ -315,24 +324,28 @@ fn fix_repairs_what_was_recorded() {
     let mut rec = Recording::open("cli/fix");
     let dir = scratch("fix");
     let files = programs_in(&["tests/diag", "tests/cli/tools"]);
-    let mut changed = 0;
-    for f in &files {
+    // The programs are independent: each in a directory of its own, eight at a time, the answers compared in the order of the files.
+    let answers = common::parallel(&files, |f| {
+        let own = scratch("fix");
         let text = std::fs::read_to_string(f).unwrap().replace("\r\n", "\n");
+        let mut out = vec![];
         for flags in [vec![], vec!["--all"], vec!["--dry-run"], vec!["--all", "--dry-run"]] {
-            std::fs::write(dir.join("case.sq"), &text).unwrap();
+            std::fs::write(own.join("case.sq"), &text).unwrap();
             let mut args = vec!["fix"];
             args.extend(flags.iter());
             args.push("case.sq");
-            let o = siq(&dir, &args);
-            let after = std::fs::read_to_string(dir.join("case.sq")).unwrap();
-            let file = if after == text {
-                "-- the file is unchanged\n".to_string()
-            } else {
-                changed += 1;
-                format!("-- the file\n{after}")
-            };
-            rec.check(&format!("{} {}", rel(f), args.join(" ")), &format!("{}{file}", shown_in(&o, &dir)));
+            let o = siq(&own, &args);
+            let after = std::fs::read_to_string(own.join("case.sq")).unwrap();
+            let (file, was_changed) = if after == text { ("-- the file is unchanged\n".to_string(), false) } else { (format!("-- the file\n{after}"), true) };
+            out.push((format!("{} {}", rel(f), args.join(" ")), format!("{}{file}", shown_in(&o, &own)), was_changed));
         }
+        let _ = std::fs::remove_dir_all(&own);
+        out
+    });
+    let mut changed = 0;
+    for (label, shown, was_changed) in answers.into_iter().flatten() {
+        changed += was_changed as usize;
+        rec.check(&label, &shown);
     }
     assert!(files.len() >= 90 && changed >= 40, "{} programs, {changed} rewritten", files.len());
     rec.finish();
@@ -387,27 +400,53 @@ fn api_ctx_and_query_answer_what_was_recorded() {
         rec.check(&args.join(" "), &shown_in(&o, &dir));
         o
     };
-    for f in files.iter().take(48) {
+    // The 48 files are independent: `api` of each (in a directory of its own) in parallel, then the questions drawn from the one
+    // generator in the order of the files (as when they were asked one by one, so the recording is the same), asked in parallel, and
+    // the answers compared in that order.
+    let files: Vec<&PathBuf> = files.iter().take(48).collect();
+    let prepared = common::parallel(&files, |f| {
         let name = name_of(f);
         let text = std::fs::read_to_string(f).unwrap().replace("\r\n", "\n");
-        std::fs::write(dir.join(&name), &text).unwrap();
-        let api = ask(&mut rec, &["api", &name]);
+        let own = scratch("queries");
+        std::fs::write(own.join(&name), &text).unwrap();
+        let api = siq(&own, &["api", &name]);
+        (name, text, own, api)
+    });
+    let mut plans: Vec<Vec<Vec<String>>> = vec![];
+    for (name, text, _, api) in &prepared {
         let names = api_names(&api.stdout);
+        let mut qs: Vec<Vec<String>> = vec![];
         for _ in 0..5.min(names.len()) {
-            let n = &names[next(names.len())];
-            ask(&mut rec, &["ctx", &name, n]);
-            ask(&mut rec, &["query", "callers", &name, n]);
+            let n = names[next(names.len())].clone();
+            qs.push(vec!["ctx".into(), name.clone(), n.clone()]);
+            qs.push(vec!["query".into(), "callers".into(), name.clone(), n]);
             asked += 2;
         }
-        ask(&mut rec, &["ctx", &name, "nothing_like_this"]);
+        qs.push(vec!["ctx".into(), name.clone(), "nothing_like_this".into()]);
         let lines: Vec<&str> = text.lines().collect();
         for _ in 0..12 {
             let l = next(lines.len().max(1));
             let c = 1 + next(lines.get(l).map_or(1, |s| s.chars().count().max(1)));
-            ask(&mut rec, &["query", "type", &format!("{name}:{}:{c}", l + 1)]);
+            qs.push(vec!["query".into(), "type".into(), format!("{name}:{}:{c}", l + 1)]);
             asked += 1;
         }
-        let _ = std::fs::remove_file(dir.join(&name));
+        plans.push(qs);
+    }
+    let jobs: Vec<_> = plans.iter().zip(&prepared).collect();
+    let answers = common::parallel(&jobs, |(qs, (_, _, own, _))| {
+        qs.iter()
+            .map(|q| {
+                let args: Vec<&str> = q.iter().map(String::as_str).collect();
+                (args.join(" "), shown_in(&siq(own, &args), own))
+            })
+            .collect::<Vec<_>>()
+    });
+    for ((name, _, own, api), answered) in prepared.iter().zip(answers) {
+        rec.check(&format!("api {name}"), &shown_in(api, own));
+        for (label, shown) in answered {
+            rec.check(&label, &shown);
+        }
+        let _ = std::fs::remove_dir_all(own);
     }
     // Library modules.
     for m in ["core", "io", "math", "fs", "env", "time", "json", "task", "prelude", "nothing"] {
@@ -869,8 +908,9 @@ fn the_dumps_work() {
     let mut files = programs_in(&["../examples", "tests/heap"]);
     files.extend(programs_in(&["tests/lib"]).into_iter().filter(|f| f.file_name().unwrap().to_string_lossy().starts_with("task")).take(4));
     let commands: &[&[&str]] = &[&["sir"], &["sir", "--lowered"], &["sir", "--lowered", "--rc"], &["sir", "--async"], &["sir", "--no-opt"], &["code"], &["code", "--rt"], &["lex"], &["parse"], &["resolve"], &["types"], &["typeck"], &["effects"], &["ownership"]];
-    let mut ran = 0;
-    for f in &files {
+    // One program per task (the files are independent): hundreds of compiler runs, eight programs at a time.
+    let ran: usize = common::parallel(&files, |f| {
+        let mut ran = 0;
         let path = f.to_string_lossy().replace('\\', "/");
         // The programs with errors have none of the later dumps.
         let checks = siq(&manifest(), &["check", &path]).status == 0;
@@ -894,7 +934,10 @@ fn the_dumps_work() {
             }
             ran += 1;
         }
-    }
+        ran
+    })
+    .into_iter()
+    .sum();
     assert!(ran >= 300, "{ran} dumps");
 }
 

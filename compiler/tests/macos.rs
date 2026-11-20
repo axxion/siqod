@@ -79,20 +79,25 @@ fn check_image(name: &str, b: &[u8]) {
 
 #[test]
 fn programs_build_for_macos_where_they_build_for_linux() {
-    let mut built = 0;
-    for path in programs() {
-        let text = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
+    // The programs are independent: eight at a time.
+    let built: usize = common::parallel(&programs(), |path| {
+        let text = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
         let name = path.file_name().unwrap().to_string_lossy().to_string();
-        let (Some(linux), Some(macos)) = (executable(&text, Target::Linux, false), executable(&text, Target::MacOS, false)) else { continue };
+        let (Some(linux), Some(macos)) = (executable(&text, Target::Linux, false), executable(&text, Target::MacOS, false)) else { return 0 };
         match (linux, macos) {
             (Ok(_), Ok(image)) => {
                 check_image(&name, &image);
-                built += 1;
+                1
             }
-            (Err(a), Err(b)) => assert_eq!(a, b, "{name}: the errors differ"),
+            (Err(a), Err(b)) => {
+                assert_eq!(a, b, "{name}: the errors differ");
+                0
+            }
             (a, b) => panic!("{name}: linux {:?}, macos {:?}", a.err(), b.err()),
         }
-    }
+    })
+    .into_iter()
+    .sum();
     assert!(built >= 100, "{built} programs built");
 }
 

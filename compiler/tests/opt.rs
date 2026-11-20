@@ -82,18 +82,32 @@ fn in_parallel<T: Sync>(items: &[T], f: impl Fn(&T) + Sync) {
 
 #[test]
 fn the_interpreter_sees_no_difference() {
-    let compared = std::sync::atomic::AtomicUsize::new(0);
-    in_parallel(&programs(), |path| {
-        let text = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
-        let Some(want) = interpret(&text, 0) else { return };
-        let name = path.file_name().unwrap().to_string_lossy().to_string();
-        assert_eq!(interpret(&text, opt::ALL).as_ref(), Some(&want), "{name}: all passes");
-        for (pass, mask) in SINGLE {
-            assert_eq!(interpret(&text, mask).as_ref(), Some(&want), "{name}: only {pass}");
-        }
-        compared.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // Each run is a task of its own: a few programs take half a minute on the interpreter, and with the twelve runs of one program
+    // one after the other they were the whole test (6 minutes). The runs with no pass come first, and the slowest programs start first.
+    let programs = programs();
+    let texts: Vec<String> = programs.iter().map(|p| std::fs::read_to_string(p).unwrap().replace("\r\n", "\n")).collect();
+    let indices: Vec<usize> = (0..texts.len()).collect();
+    let wants = std::sync::Mutex::new(vec![None; texts.len()]);
+    in_parallel(&indices, |&i| {
+        let started = std::time::Instant::now();
+        let want = interpret(&texts[i], 0);
+        wants.lock().unwrap()[i] = Some((want, started.elapsed()));
     });
-    let compared = compared.into_inner();
+    let wants: Vec<(Option<(String, Option<String>)>, std::time::Duration)> = wants.into_inner().unwrap().into_iter().map(Option::unwrap).collect();
+    let mut tasks: Vec<(usize, &str, u32)> = vec![];
+    for i in 0..texts.len() {
+        if wants[i].0.is_some() {
+            tasks.push((i, "all passes", opt::ALL));
+            tasks.extend(SINGLE.iter().map(|&(pass, mask)| (i, pass, mask)));
+        }
+    }
+    tasks.sort_by_key(|&(i, _, _)| std::cmp::Reverse(wants[i].1));
+    in_parallel(&tasks, |&(i, what, mask)| {
+        let name = programs[i].file_name().unwrap().to_string_lossy().to_string();
+        let label = if mask == opt::ALL { what.to_string() } else { format!("only {what}") };
+        assert_eq!(interpret(&texts[i], mask).as_ref(), wants[i].0.as_ref(), "{name}: {label}");
+    });
+    let compared = wants.iter().filter(|w| w.0.is_some()).count();
     assert!(compared >= 100, "{compared} programs compared");
 }
 
@@ -105,9 +119,9 @@ fn siq(args: &[&str]) -> std::process::Output {
 #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
 #[test]
 fn native_executables_see_no_difference() {
-    let dir = common::scratch("opt-native");
-    let mut compared = 0;
-    for path in programs() {
+    let compared = std::sync::atomic::AtomicUsize::new(0);
+    in_parallel(&programs(), |path| {
+        let dir = common::scratch("opt-native");
         let src = path.to_str().unwrap();
         let (a, b) = (dir.join(if cfg!(windows) { "a.exe" } else { "a" }), dir.join(if cfg!(windows) { "b.exe" } else { "b" }));
         let linux = if cfg!(windows) { "windows" } else if cfg!(target_os = "macos") { "macos" } else { "linux" };
@@ -115,7 +129,8 @@ fn native_executables_see_no_difference() {
         let fast = siq(&["build", src, "-o", b.to_str().unwrap(), "--target", linux, "--check-leaks"]);
         assert_eq!(plain.status.success(), fast.status.success(), "{src}: only one of the builds succeeds");
         if !plain.status.success() {
-            continue;
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
         }
         let (x, y) = (common::run_exe(&a, &[]), common::run_exe(&b, &[]));
         assert_eq!(x.status.code(), y.status.code(), "{src}: exit status");
@@ -127,9 +142,10 @@ fn native_executables_see_no_difference() {
             let first = |e: &[u8], exe: &Path| String::from_utf8_lossy(e).lines().next().map(|l| l.replace(exe.to_str().unwrap(), "EXE"));
             assert_eq!(first(&x.stderr, &a), first(&y.stderr, &b), "{src}: error output");
         }
-        compared += 1;
-    }
-    let _ = std::fs::remove_dir_all(&dir);
+        compared.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+    let compared = compared.into_inner();
     assert!(compared >= 60, "{compared} executables compared");
 }
 

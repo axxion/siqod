@@ -148,26 +148,29 @@ fn output(mut c: Command) -> std::process::Output {
 
 #[test]
 fn programs_build_for_linux_riscv64_where_they_build_for_linux() {
-    let mut built = 0;
-    let mut refused = 0;
-    for path in programs() {
-        let text = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
+    // The programs are independent: eight at a time. Each gives (built, refused).
+    let counts = common::parallel(&programs(), |path| {
+        let text = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
         let name = path.file_name().unwrap().to_string_lossy().to_string();
-        let (Some(linux), Some(rv)) = (executable(&text, "t.sq", "linux", false, false), executable(&text, "t.sq", "linux-riscv64", false, false)) else { continue };
+        let (Some(linux), Some(rv)) = (executable(&text, "t.sq", "linux", false, false), executable(&text, "t.sq", "linux-riscv64", false, false)) else { return (0, 0) };
         match (linux, rv) {
             (Ok(_), Ok(image)) => {
                 check_image(&name, &image);
-                built += 1;
+                (1, 0)
             }
-            (Err(a), Err(b)) => assert_eq!(a, b, "{name}: the errors differ"),
+            (Err(a), Err(b)) => {
+                assert_eq!(a, b, "{name}: the errors differ");
+                (0, 0)
+            }
             // A static image has no C library: `extern "c"` is E0218.
             (Ok(_), Err(e)) if e.iter().any(|m| m.contains("E0218")) => {
                 assert!(text.contains("extern \"c\"") || text.contains("Ptr.of"), "{name}: E0218 without C: {e:?}");
-                refused += 1;
+                (0, 1)
             }
             (a, b) => panic!("{name}: linux {:?}, linux-riscv64 {:?}", a.err(), b.err()),
         }
-    }
+    });
+    let (built, refused): (usize, usize) = counts.iter().fold((0, 0), |a, c| (a.0 + c.0, a.1 + c.1));
     assert!(built >= 100, "{built} programs built");
     assert!(refused >= 1, "no program was refused for calling C");
 }

@@ -129,11 +129,13 @@ fn check_image(name: &str, b: &[u8]) -> Image {
 /// macOS backend rejects is rejected with the same errors.
 #[test]
 fn programs_build_for_ios_where_they_build_for_macos() {
-    let mut built = 0;
-    for (k, path) in programs(false).into_iter().enumerate() {
-        let text = read(&path);
+    // The programs are independent: eight at a time.
+    let all: Vec<(usize, PathBuf)> = programs(false).into_iter().enumerate().collect();
+    let built: usize = common::parallel(&all, |(k, path)| {
+        let mut built = 0;
+        let text = read(path);
         let name = path.file_name().unwrap().to_string_lossy().to_string();
-        let Some(macos) = common::build_target("t.sq", &text, "macos", false) else { continue };
+        let Some(macos) = common::build_target("t.sq", &text, "macos", false) else { return 0 };
         // The device's executables for some of them only: they differ from the simulator's in one number.
         let targets: &[(&str, usize)] = if k % 8 == 0 { &[("ios-sim", 7), ("ios-arm64", 2)] } else { &[("ios-sim", 7)] };
         for &(target, platform) in targets {
@@ -155,7 +157,10 @@ fn programs_build_for_ios_where_they_build_for_macos() {
                 (a, b) => panic!("{name} {target}: macos {:?}, ios {:?}", a.as_ref().err(), b.err()),
             }
         }
-    }
+        built
+    })
+    .into_iter()
+    .sum();
     assert!(built >= 100, "{built} programs built");
 }
 

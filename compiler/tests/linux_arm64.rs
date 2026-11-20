@@ -133,20 +133,25 @@ fn output(mut c: Command) -> std::process::Output {
 
 #[test]
 fn programs_build_for_linux_arm64_where_they_build_for_linux() {
-    let mut built = 0;
-    for path in programs() {
-        let text = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
+    // The programs are independent: eight at a time.
+    let built: usize = common::parallel(&programs(), |path| {
+        let text = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
         let name = path.file_name().unwrap().to_string_lossy().to_string();
-        let (Some(linux), Some(arm)) = (executable(&text, "t.sq", "linux", false, false), executable(&text, "t.sq", "linux-arm64", false, false)) else { continue };
+        let (Some(linux), Some(arm)) = (executable(&text, "t.sq", "linux", false, false), executable(&text, "t.sq", "linux-arm64", false, false)) else { return 0 };
         match (linux, arm) {
             (Ok(_), Ok(image)) => {
                 check_image(&name, &image);
-                built += 1;
+                1
             }
-            (Err(a), Err(b)) => assert_eq!(a, b, "{name}: the errors differ"),
+            (Err(a), Err(b)) => {
+                assert_eq!(a, b, "{name}: the errors differ");
+                0
+            }
             (a, b) => panic!("{name}: linux {:?}, linux-arm64 {:?}", a.err(), b.err()),
         }
-    }
+    })
+    .into_iter()
+    .sum();
     assert!(built >= 100, "{built} programs built");
 }
 

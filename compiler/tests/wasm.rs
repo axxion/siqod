@@ -147,18 +147,16 @@ fn modules_run_like_the_interpreter() {
     };
     let dir = std::env::temp_dir().join(format!("siqod-wasm-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let mut ran = 0;
-    let mut failures = vec![];
-    for path in corpus() {
-        let src = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
+    // The programs are independent (a file each): eight at a time, the failures reported in the order of the programs.
+    let results = common::parallel(&corpus(), |path| {
+        let src = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
         let name = path.file_name().unwrap().to_string_lossy().to_string();
-        let Some(Ok(bytes)) = module(&name, &src) else { continue };
+        let Some(Ok(bytes)) = module(&name, &src) else { return None };
         let file = dir.join(name.replace(".sq", ".wasm"));
         std::fs::write(&file, &bytes).unwrap();
         let (want, failed) = interpret(name.clone(), src.clone());
         let out = Command::new(&cmd[0]).args(&cmd[1..]).arg(&file).output().unwrap();
         let (code, got, err) = (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), String::from_utf8_lossy(&out.stderr).into_owned());
-        ran += 1;
         let ok = match &failed {
             None => code == 0 && got == want,
             // The runtime stops a recursion that is too deep with its own trap.
@@ -166,10 +164,10 @@ fn modules_run_like_the_interpreter() {
             // Natively and here a failing task ends the program, where the interpreter may print more.
             Some(_) => code == 101 && want.starts_with(&got) && err.starts_with("error: "),
         };
-        if !ok {
-            failures.push(format!("{name}: status {code}, interpreter {failed:?}\n--- want\n{want}--- got\n{got}--- stderr\n{err}"));
-        }
-    }
+        Some(if ok { None } else { Some(format!("{name}: status {code}, interpreter {failed:?}\n--- want\n{want}--- got\n{got}--- stderr\n{err}")) })
+    });
+    let ran = results.iter().flatten().count();
+    let failures: Vec<String> = results.into_iter().flatten().flatten().collect();
     let _ = std::fs::remove_dir_all(&dir);
     assert!(failures.is_empty(), "{} of {ran} differ:\n{}", failures.len(), failures.join("\n"));
     assert!(ran >= 140, "{ran} modules ran");

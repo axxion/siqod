@@ -23,7 +23,8 @@ fn reference_solutions_pass_every_case() {
     let mut tasks: Vec<_> = std::fs::read_dir(format!("{root}/tasks")).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
     tasks.sort();
     assert!(tasks.len() >= 20);
-    for task in tasks {
+    // The tasks are independent: eight at a time.
+    common::parallel(&tasks, |task| {
         let cases = std::fs::read_to_string(format!("{root}/tasks/{task}/cases.txt")).unwrap();
         assert!(std::fs::metadata(format!("{root}/tasks/{task}/task.md")).is_ok(), "{task}: no task.md");
         let src = std::fs::read_to_string(format!("{root}/reference/siqod/{task}.sq")).unwrap_or_else(|_| panic!("{task}: no reference solution"));
@@ -35,7 +36,7 @@ fn reference_solutions_pass_every_case() {
             let got = run(src.clone(), args.clone()).unwrap_or_else(|e| panic!("{task} {args:?}: {e}"));
             assert_eq!(got.trim_end(), want.trim_end(), "{task} {args:?}");
         }
-    }
+    });
 }
 
 /// The same references compiled to native executables (with leak checks)
@@ -46,9 +47,10 @@ fn reference_solutions_run_natively() {
     let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../bench/gen");
     let mut tasks: Vec<_> = std::fs::read_dir(format!("{root}/tasks")).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
     tasks.sort();
-    for task in tasks {
+    // The tasks are independent (each builds in a directory of its own): eight at a time.
+    common::parallel(&tasks, |task| {
         let src = std::fs::read_to_string(format!("{root}/reference/siqod/{task}.sq")).unwrap();
-        let exe = common::build_exe(&task, &src, &["--check-leaks"]).unwrap_or_else(|e| panic!("{task}: {e}"));
+        let exe = common::build_exe(task, &src, &["--check-leaks"]).unwrap_or_else(|e| panic!("{task}: {e}"));
         let cases = std::fs::read_to_string(format!("{root}/tasks/{task}/cases.txt")).unwrap();
         for line in cases.lines() {
             let (args, want) = line.split_once("=>").unwrap();
@@ -59,7 +61,7 @@ fn reference_solutions_run_natively() {
             assert_eq!(got.trim_end(), want.trim(), "{task} {args:?}");
         }
         let _ = std::fs::remove_dir_all(exe.parent().unwrap());
-    }
+    });
 }
 
 #[test]

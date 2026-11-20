@@ -2,15 +2,20 @@
 use std.io
 use std.fs
 use std.time
+use std.task
 use pkg.build
+use pkg.changed
 use pkg.diag
 use pkg.front
 use pkg.host
 use pkg.interp
 use pkg.lower
+use pkg.package
 use pkg.proc
 use pkg.props
 use pkg.runner
+use pkg.sir
+use pkg.tyctx
 // A test that ran: its file, name, the message when it failed, how long it took in microseconds and, for a
 // property, the cases generated (-1 for a test).
 struct Ran{
@@ -82,13 +87,101 @@ j+=1
 }
 j==p.len()
 }
-/// `test [FILE...] [--filter NAME]... [--list] [--json] [--no-opt|--opt=LIST] [--std DIR]`: run the tests of each file (of
-/// the package around the working directory when none is named). `--filter` keeps the tests whose name has the text
-/// (or matches the glob with `*` and `?`); several filters keep what any of them keeps. `--list` prints the tests (kind, name,
-/// file, line) and runs none. Status 1 when one fails.
-pub fn cli(args0:List[Str])!fs!env!io!unsafe!ffi!time{
+// Runs one test or property of the program on `it`.
+fn run_one(mut it:interp.Interp,file:Str,t:lower.TestInfo)->Ran!time{
+let start=time.now()
+if t.is_prop{
+let r=props.run(mut it,t.name,t.fid,t.params)
+return Ran{file:file,name:t.name,failure:r.failure,micros:time.elapsed(start).nanos()/1000,cases:r.cases}
+}
+it.reset()
+var failure:Opt[Str]=none
+match it.call(t.fid,own[]){
+ok(_)=>{}
+err(m)=>failure=some(m)
+}
+Ran{file:file,name:t.name,failure:failure,micros:time.elapsed(start).nanos()/1000,cases:-1}
+}
+// What a worker needs to run its share of the tests: how to build the program (each worker builds its own, so that no two
+// threads count references to the same values: on a program shared between threads every read costs an atomic add, which
+// made four workers four times slower than one), which tests of it (indices into the program's list, in the order to run
+// them) and the counter the workers take the next one from.
+struct Job{
+main:Str
+stddir:Str
+passes:Int
+whole:Bool
+ids:List[Int]
+file:Str
+next:Atomic[Int]
+}
+// One worker: builds the program, then takes the next test from the shared counter until there are none.
+fn work(j:Job)->List[(Int,Ran)]!io!fs!env!time!net!unsafe!ffi{
+var out:List[(Int,Ran)]=[]
+let built=front.program_diag_in(j.main,build.std_dir(j.stddir),true,true,j.passes,j.whole)
+match built{
+ok(checked)=>{
+let p=checked.0
+var it=interp.new_runner(p.0,p.1,host.make([],false))
+loop{
+let k=j.next.add(1)
+if k>=j.ids.len(){
+break
+}
+out.push((k,run_one(mut it,j.file,p.5[j.ids[k]])))
+}
+}
+err(_)=>{}
+}
+out
+}
+// Runs the tests `ids` of the program `p` (indices of `p.5`) on `jobs` workers; the results come back in the order of `ids`,
+// whatever the order they finished in.
+fn run_all(p:lower.Lowered,ids:List[Int],main_path:Str,stddir:Str,passes:Int,whole:Bool,jobs:Int)->List[Ran]!io!fs!env!time!net!unsafe!ffi!async{
+if jobs<=1 or ids.len()<2{
+var it=interp.new_runner(p.0,p.1,host.make([],false))
+var out:List[Ran]=[]
+for id in ids{
+out.push(run_one(mut it,main_path,p.5[id]))
+}
+return out
+}
+let job=Job{main:main_path,stddir:stddir,passes:passes,whole:whole,ids:ids,file:main_path,next:Atomic.new(0)}
+let n=if jobs<ids.len(){jobs}else{ids.len()}
+task.pool(n)
+let parts=task.scope(|s|{
+var handles:List[task.Handle[List[(Int,Ran)]]]=[]
+for _w in 0..n{
+handles.push(s.spawn(||work(job)))
+}
+handles.map(|h|h.join())
+})
+var by:Map[Int,Ran]=Map.new()
+for part in parts{
+for r in part{
+let _old=by.insert(r.0,r.1)
+}
+}
+var out:List[Ran]=[]
+for k in 0..ids.len(){
+match by.get(k){
+some(r)=>out.push(r)
+none=>out.push(Ran{file:main_path,name:p.5[ids[k]].name,failure:some("the test did not run: a worker could not build the program"),micros:0,cases:-1})
+}
+}
+out
+}
+/// `test [FILE...] [--filter NAME]... [--list] [--json] [--jobs N] [--changed] [--no-opt|--opt=LIST] [--std DIR]`: run the tests
+/// of each file (of the package around the working directory when none is named). `--filter` keeps the tests whose name has
+/// the text (or matches the glob with `*` and `?`); several filters keep what any of them keeps. `--list` prints the tests
+/// (kind, name, file, line) and runs none. `--jobs N` runs them on N threads (an interpreter each; the report keeps the order of
+/// the program). `--changed` runs only the tests of the files whose fingerprint (`changed.sq`) differs from the last green
+/// run's, and records the files that passed. Status 1 when one fails.
+pub fn cli(args0:List[Str])!fs!env!io!unsafe!ffi!time!net!async{
 var filters:List[Str]=[]
 var listing=false
+var only_changed=false
+var jobs=1
 var args:List[Str]=[]
 var k0=0
 while k0<args0.len(){
@@ -103,6 +196,29 @@ filters.push(args0[k0+1])
 k0+=1
 }else if a.starts_with("--filter="){
 filters.push(a.byte_slice(9,a.byte_len()))
+}else if a=="--jobs"or a=="-j"or a.starts_with("--jobs="){
+var text=""
+if a.starts_with("--jobs="){
+text=a.byte_slice(7,a.byte_len())
+}else if k0+1<args0.len(){
+text=args0[k0+1]
+k0+=1
+}
+match text.parse_int(){
+some(n)=>{
+if n<1{
+io.eprint("error: --jobs needs a number of at least 1")
+proc.quit(2)
+}
+jobs=n
+}
+none=>{
+io.eprint("error: --jobs needs a number, found `{text}`")
+proc.quit(2)
+}
+}
+}else if a=="--changed"{
+only_changed=true
 }else if a=="--list"{
 listing=true
 }else{
@@ -114,11 +230,14 @@ let o=runner.parse_opts(args)
 var mains:List[Str]=[]
 // The packages named, or found around the working directory, run the tests of all their modules.
 var whole:List[Bool]=[]
+// The root of the package of each (for `--changed`).
+var roots:List[Opt[Str]]=[]
 if o.paths.is_empty(){
 match runner.input_of(""){
 ok(p)=>{
 mains.push(p)
 whole.push(true)
+roots.push(runner.find_package())
 }
 err(e)=>{
 io.eprint("error: {e}")
@@ -127,16 +246,53 @@ proc.quit(2)
 }
 }else{
 for p in o.paths{
-mains.push(front.main_file(p))
-whole.push(fs.exists("{p}/siq.toml"))
+let m=front.main_file(p)
+mains.push(m)
+let is_package=fs.exists("{p}/siq.toml")
+whole.push(is_package)
+roots.push(if is_package{some(p)}else{package.root_of(m)})
 }
 }
 var passed=0
 var failed=0
+var skipped=0
+var same_files=0
 var json_out:List[Str]=[]
 var listed:List[Str]=[]
 for mi in 0..mains.len(){
 let main_path=mains[mi]
+// With `--changed`: the fingerprints of the package's files, and what the last green run recorded.
+var prints:Map[Str,Str]=Map.new()
+var cache:Map[Str,Str]=Map.new()
+var root=""
+if only_changed and not listing{
+match roots[mi]{
+some(r)=>root=r
+none=>{
+io.eprint("error: `--changed` needs a package: `{main_path}` has no `siq.toml` around it")
+proc.quit(2)
+}
+}
+match changed.fingerprints(root,main_path,o.stddir,o.passes){
+ok(f)=>prints=f
+err(e)=>{
+io.eprint("error: {e}")
+proc.quit(2)
+}
+}
+cache=changed.load(root)
+var all_same=true
+for f in prints.keys(){
+if cache.get(f)!=prints.get(f){
+all_same=false
+}
+}
+if all_same{
+// Nothing to run, and nothing to compile.
+same_files+=prints.len()
+continue
+}
+}
 let built=front.program_diag_in(main_path,build.std_dir(o.stddir),true,true,o.passes,whole[mi])
 let checked=match built{
 ok(r)=>r
@@ -155,8 +311,8 @@ if not checked.1.is_empty(){
 io.eprint(diag.render_human(checked.1,checked.2).trim())
 }
 let p=checked.0
-if listing{
 var places=checked.2
+if listing{
 for t in p.5{
 if wanted(t.name,filters){
 let at=places.locate(t.pos)
@@ -170,39 +326,61 @@ print("{at.0}:{at.1}: {kind} \"{t.name}\"")
 }
 continue
 }
-var it=interp.new_runner(p.0,p.1,host.make([],false))
-var ran:List[Ran]=[]
-// Tests first, then properties, each in the order of the program.
-for t in p.5{
-if not t.is_prop and not t.is_bench and wanted(t.name,filters){
-it.reset()
-let start=time.now()
-var failure:Opt[Str]=none
-match it.call(t.fid,own[]){
-ok(_)=>{}
-err(m)=>failure=some(m)
+// Tests first, then properties, each in the order of the program; with `--changed` not those of a file that is as the
+// last green run had it.
+var ids:List[Int]=[]
+// The files with tests in the program: of a single file, only these (and the file itself) are known to have passed.
+var seen:List[Str]=[changed.key(main_path,root)]
+var files:List[Str]=[]
+for pass in 0..2{
+for ti in 0..p.5.len(){
+let t=p.5[ti]
+if t.is_bench or(t.is_prop!=(pass==1))or not wanted(t.name,filters){
+continue
 }
-ran.push(Ran{file:main_path,name:t.name,failure:failure,micros:time.elapsed(start).nanos()/1000,cases:-1})
+let file=changed.key(places.locate(t.pos).0,root)
+if not seen.contains(file){
+seen.push(file)
+}
+if only_changed and prints.contains(file)and cache.get(file)==prints.get(file){
+skipped+=1
+continue
+}
+ids.push(ti)
+files.push(file)
 }
 }
-for t in p.5{
-if t.is_prop and wanted(t.name,filters){
-let start=time.now()
-let r=props.run(mut it,t.name,t.fid,t.params)
-ran.push(Ran{file:main_path,name:t.name,failure:r.failure,micros:time.elapsed(start).nanos()/1000,cases:r.cases})
-}
-}
-for r in ran{
+let ran=run_all(p,ids,main_path,o.stddir,o.passes,whole[mi],jobs)
+var broken:List[Str]=[]
+for k in 0..ran.len(){
+let r=ran[k]
 if r.failure.is_none(){
 passed+=1
 }else{
 failed+=1
+if not broken.contains(files[k]){
+broken.push(files[k])
+}
 }
 if o.json{
 json_out.push(json_line(r))
 }else{
 print(text_line(r))
 }
+}
+if only_changed and filters.is_empty(){
+// The files that passed are as they are now; the ones with a failure are run again next time.
+for f in prints.keys(){
+if not whole[mi]and not seen.contains(f){
+continue
+}
+if broken.contains(f){
+let _gone=cache.remove(f)
+}else{
+let _now=cache.insert(f,prints.get(f).unwrap_or(""))
+}
+}
+changed.store(root,cache)
 }
 }
 if listing{
@@ -211,10 +389,12 @@ print("\{\"tests\":[{listed.join(",")}]\}")
 }
 proc.quit(0)
 }
+let note=if not only_changed{""}else if same_files>0 and skipped==0{", nothing changed since the last green run ({same_files} files)"}else{", {skipped} unchanged"}
 if o.json{
-print("\{\"passed\":{passed},\"failed\":{failed},\"tests\":[{json_out.join(",")}]\}")
+let extra=if only_changed{",\"skipped\":{skipped}"}else{""}
+print("\{\"passed\":{passed},\"failed\":{failed}{extra},\"tests\":[{json_out.join(",")}]\}")
 }else{
-print("\n{passed} passed, {failed} failed")
+print("\n{passed} passed, {failed} failed{note}")
 }
 proc.quit(if failed>0{1}else{0})
 }
