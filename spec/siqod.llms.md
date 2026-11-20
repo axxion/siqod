@@ -282,7 +282,7 @@ Use these, not loops: `xs.sum()`, `xs.prod()`, `xs.max_by(_.len())`, `xs.sort_by
 | `std.io` | `print(text)`, `eprint(text)`, `write(text)`, `read_line() -> Opt[Str]`, `read_all()`, `lines()`; `!stdio` |
 | `std.proc` | `exit(code)`; a `main` returning a `Res` ends with status 1 on `err` |
 | `std.env` | `args() -> List[Str]`, `get(name) -> Opt[Str]` |
-| `std.fs` | `read_text`, `write_text`, `append_text`, `read_bytes`, `write_bytes`, `remove`, `create_dir`, `list_dir` (all `Res[_, fs.Err]`), `exists(path) -> Bool`; `fs.Err` is `NotFound(path)`, `Denied(path)`, `Exists(path)`, `Other(path, message)` |
+| `std.fs` | `read_text`, `write_text`, `append_text`, `read_bytes`, `write_bytes`, `remove`, `create_dir`, `list_dir` (all `Res[_, fs.Err]`), `exists(path) -> Bool`; `read_text` fails on a file that is not valid UTF-8 (`read_bytes` reads any); `fs.Err` is `NotFound(path)`, `Denied(path)`, `Exists(path)`, `Other(path, message)` |
 | `std.time` | `now() -> time.Instant`, `elapsed(start) -> time.Duration`, `unix_millis()`, `sleep(d)` (`!time`); `time.Duration.from_secs(n)`, `d.millis()` |
 | `std.json` | `parse(text) -> Res[json.Value, json.Err]`, `print(v) -> Str`; `encode(x) -> Str`, `decode[T](text) -> Res[T, json.Err]` for types with `@derive(Json)`; `json.Value` (`Null`, `Boolean`, `Number`, `Text`, `Items`, `Fields`): `siq topic text` |
 | `std.task` | `task.scope(\|s\| ...)`, `s.spawn(\|\| ...)`, `h.join()`, `task.channel()`, `xs.par_map(f)`; waiting needs `!async`: `siq topic tasks` |
