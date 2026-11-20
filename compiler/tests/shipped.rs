@@ -230,3 +230,77 @@ fn a_failing_assert_says_what_was_compared() {
         assert!(lf(&String::from_utf8_lossy(&out.stderr)).contains(want), "{}", String::from_utf8_lossy(&out.stderr));
     }
 }
+
+fn write_file(root: &Path, rel: &str, text: &str) {
+    let path = root.join(rel);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+fn manifest(name: &str, deps: &str) -> String {
+    format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2027\"\n{deps}")
+}
+
+/// 6.10e: `siq check` reports an unknown name in a `test` or `prop` body in every kind of file: a single file, `main`, a package module
+/// `main` imports, one nothing imports (it used to be skipped: the check passed there and failed where another package imported the
+/// module), one in a directory below `src/`, a library with `src/lib.sq` and no `main`, and a library as a dependency; and a clean
+/// package still checks. `siq test` of the package takes the same modules.
+#[test]
+fn check_reports_unknown_names_in_tests_of_every_kind_of_file() {
+    let dir = common::scratch("shipped-check-tests");
+    write_file(&dir, "app/siq.toml", &manifest("app", ""));
+    write_file(&dir, "app/src/main.sq", "use pkg.used\n\npub fn main() {\n    print(\"{used.one()}\")\n}\n\ntest \"in main\" {\n    assert missing_in_main(1) == 2\n}\n");
+    write_file(&dir, "app/src/used.sq", "pub fn one() -> Int {\n    1\n}\n\ntest \"in used\" {\n    assert missing_in_used(1) == 2\n}\n\nprop \"prop in used\" (n: Int) {\n    assert missing_in_prop(n) == n\n}\n");
+    write_file(&dir, "app/src/unused.sq", "pub fn two() -> Int {\n    2\n}\n\ntest \"in a module nothing imports\" {\n    assert missing_in_unused(1) == 2\n}\n");
+    write_file(&dir, "app/src/sub/deep.sq", "test \"in a directory below src\" {\n    assert missing_in_deep(1) == 2\n}\n");
+    let o = common::siq_in(&dir.join("app"), &["check"]);
+    let all = format!("{}{}", o.stdout, o.stderr);
+    assert_eq!(o.status, 1, "{all}");
+    for name in ["missing_in_main", "missing_in_used", "missing_in_prop", "missing_in_unused", "missing_in_deep"] {
+        assert!(all.contains(&format!("unknown name `{name}`")), "{name} not reported:\n{all}");
+    }
+    assert!(all.contains("src/unused.sq:") && all.contains("src/sub/deep.sq:"), "{all}");
+    // Naming the directory, and `.` from inside it, are the same; naming one file checks that file and what it imports.
+    let o = common::siq_in(&dir, &["check", "app"]);
+    assert!(o.stderr.contains("missing_in_unused") && o.stderr.contains("missing_in_deep"), "{}", o.stderr);
+    let o = common::siq_in(&dir.join("app"), &["check", "src/main.sq"]);
+    assert!(o.stderr.contains("missing_in_used") && !o.stderr.contains("missing_in_unused"), "{}", o.stderr);
+    // The tests of the package: the same modules.
+    let o = common::siq_in(&dir.join("app"), &["test"]);
+    assert_eq!(o.status, 1);
+    assert!(format!("{}{}", o.stdout, o.stderr).contains("missing_in_unused"), "{}{}", o.stdout, o.stderr);
+    // A library: `src/lib.sq`, no `main`; a bad test there, and the same package as a dependency of an application.
+    write_file(&dir, "lib/siq.toml", &manifest("lib2", ""));
+    write_file(&dir, "lib/src/lib.sq", "use pkg.helper\n\npub fn answer() -> Int {\n    helper.base() + 2\n}\n\ntest \"bare name\" {\n    assert base() == 40\n}\n\nprop \"prop\" (n: Int) {\n    assert missing_in_lib_prop(n) == n\n}\n");
+    write_file(&dir, "lib/src/helper.sq", "pub fn base() -> Int {\n    40\n}\n\ntest \"helper\" {\n    assert missing_in_helper(1) == 1\n}\n");
+    for target in [vec!["check"], vec!["check", "src/lib.sq"]] {
+        let o = common::siq_in(&dir.join("lib"), &target);
+        let all = format!("{}{}", o.stdout, o.stderr);
+        assert_eq!(o.status, 1, "{target:?}: {all}");
+        for name in ["base", "missing_in_lib_prop", "missing_in_helper"] {
+            assert!(all.contains(&format!("unknown name `{name}`")), "{target:?}: {name} not reported:\n{all}");
+        }
+    }
+    write_file(&dir, "app2/siq.toml", &manifest("app2", "\n[deps]\nlib2 = { path = \"../lib\" }\n"));
+    write_file(&dir, "app2/src/main.sq", "use lib2\n\npub fn main() {\n    print(\"{lib2.answer()}\")\n}\n");
+    assert_eq!(common::siq_in(&dir.join("app2"), &["lock"]).status, 0);
+    let o = common::siq_in(&dir.join("app2"), &["check"]);
+    assert_eq!(o.status, 1, "{}{}", o.stdout, o.stderr);
+    assert!(o.stderr.contains("unknown name `base`") && o.stderr.contains("lib/src/lib.sq"), "{}", o.stderr);
+    // Clean modules: nothing reported, tests run.
+    write_file(&dir, "good/siq.toml", &manifest("good", ""));
+    write_file(&dir, "good/src/main.sq", "pub fn main() {\n    print(\"hi\")\n}\n");
+    write_file(&dir, "good/src/extra.sq", "pub fn two() -> Int {\n    2\n}\n\ntest \"two\" {\n    assert two() == 2\n}\n");
+    let o = common::siq_in(&dir.join("good"), &["check"]);
+    assert_eq!((o.status, format!("{}{}", o.stdout, o.stderr).trim()), (0, "ok"));
+    let o = common::siq_in(&dir.join("good"), &["test"]);
+    assert!(o.stdout.contains("\"two\"") && o.stdout.contains("1 passed, 0 failed"), "{}", o.stdout);
+    // A single file, and a library module of the compiler.
+    let one = common::program("single.sq", "test \"x\" {\n    assert nosuchname(1) == 2\n}\n\nprop \"p\" (n: Int) {\n    assert nosuchprop(n) == n\n}\n");
+    let o = common::siq_in(&one, &["check", "single.sq"]);
+    assert!(o.stderr.contains("unknown name `nosuchname`") && o.stderr.contains("unknown name `nosuchprop`"), "{}", o.stderr);
+    let o = common::siq_in(&dir, &["check", "std.env"]);
+    assert_eq!((o.status, format!("{}{}", o.stdout, o.stderr).trim()), (0, "ok"));
+    let _ = std::fs::remove_dir_all(&one);
+    let _ = std::fs::remove_dir_all(&dir);
+}
