@@ -1,4 +1,4 @@
-//! `std.math`, `std.vec`, `std.noise` and `std.sdf` (5.11a to 5.11c), the deterministic numbers of code-made art: the same bits on the
+//! `std.math`, `std.vec`, `std.noise`, `std.sdf`, `std.surf` and `std.art` (5.11a to 5.11e), the deterministic numbers of code-made art: the same bits on the
 //! interpreter, native code on this host, `wasm` (where a WASI runtime is installed) and AArch64 Linux (under qemu, on a
 //! Linux host). The package `tests/art` prints one line for each function of `std.math` (the hash of its results over
 //! edge cases and generated inputs, bit for bit), one for each noise function and stream and a "world fingerprint" of
@@ -190,6 +190,7 @@ fn the_goldens_are_what_the_python_mirrors_write() {
     assert_eq!(run("golden_sdf.py", Some("small")).lines().map(String::from).collect::<Vec<_>>(), lines_of("expected_sdf_small.txt"));
     assert_eq!(run("golden_sdf.py", None).lines().map(String::from).collect::<Vec<_>>(), lines_of("expected_sdf.txt"));
     assert_eq!(run("golden_surf.py", None).lines().map(String::from).collect::<Vec<_>>(), lines_of("expected_surf.txt"));
+    assert_eq!(run("golden_art.py", None).lines().map(String::from).collect::<Vec<_>>(), lines_of("expected_art.txt"));
 }
 
 /// The object tasks of the first-try measurement of `std.sdf` (`bench/art/sdf_tasks`): `tasks.json` is what `make_tasks.py`
@@ -310,5 +311,140 @@ fn the_forge_picture_is_the_golden_png() {
         assert_eq!((ran.status.code(), String::from_utf8_lossy(&ran.stderr).into_owned()), (Some(0), String::new()), "{threads} threads");
         assert!(std::fs::read(&png).unwrap() == want, "the picture of {threads} threads is not the golden PNG");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---- `std.art` (5.11e): the baker. `src/art_main.sq` prints the lines of `src/art_lines.sq`: the colour arithmetic (OKLab, its round
+// trip, the palette vote, the octahedral normal), which the Python mirror `tools/golden_art.py` computes independently
+// (`expected_art.txt`), the hashes of the planes of small pictures (`expected_art_frames.txt`), and with `full` those of the forge
+// scene and the reference character in both looks (`expected_art_full.txt`); the last two are recorded from the native run and
+// held equal on the interpreter (the small ones), on `wasm` and for every number of threads.
+
+fn assert_art(out: &str, full: bool, what: &str) {
+    let mut want = lines_of("expected_art.txt");
+    want.extend(lines_of("expected_art_frames.txt"));
+    if full {
+        want.extend(lines_of("expected_art_full.txt"));
+    }
+    assert_eq!(out.lines().collect::<Vec<_>>(), want.iter().map(String::as_str).collect::<Vec<_>>(), "{what}: the pictures differ from the reference");
+}
+
+#[test]
+fn the_art_properties_hold() {
+    let dir = package("art-props2");
+    let o = common::siq_in(&dir, &["test", "src/art_props.sq"]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
+    assert!(o.stdout.contains(" passed, 0 failed"), "{}", o.stdout);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_art_numbers_are_the_python_mirrors_in_the_interpreter() {
+    let dir = package("art-interp");
+    let o = common::siq_in(&dir, &["run", "src/art_main.sq"]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""));
+    assert_art(&o.stdout, false, "interpreter");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn the_art_pictures_are_the_same_natively_for_every_number_of_threads() {
+    let dir = package("art-native");
+    let exe = dir.join(if cfg!(windows) { "artm.exe" } else { "artm" });
+    let o = common::siq_in(&dir, &["build", "src/art_main.sq", "-o", &exe.to_string_lossy(), "--check-leaks"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    for threads in ["1", "2", "8"] {
+        let ran = common::output_within(Command::new(&exe).arg("full").env("SIQ_THREADS", threads)).unwrap();
+        assert_eq!((ran.status.code(), String::from_utf8_lossy(&ran.stderr).into_owned()), (Some(0), String::new()), "{threads} threads");
+        assert_art(&common::text(&ran.stdout), true, &format!("native, {threads} threads"));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_art_pictures_are_the_same_on_wasm() {
+    let dir = package("art-wasm2");
+    let module = dir.join("artm.wasm");
+    let o = common::siq_in(&dir, &["build", "src/art_main.sq", "--target", "wasm", "-o", &module.to_string_lossy(), "--check-leaks"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    match runtime() {
+        None => eprintln!("skipped: no WASI runtime (wasmtime or node)"),
+        Some(cmd) => {
+            let ran = Command::new(&cmd[0]).args(&cmd[1..]).arg(&module).arg("full").output().unwrap();
+            assert_eq!((ran.status.code(), common::text(&ran.stderr)), (Some(0), String::new()));
+            assert_art(&common::text(&ran.stdout), true, "wasm");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The scenes of the demo `examples/art/bake_sheet` are the ones of the tests, file for file.
+#[test]
+fn the_bake_sheet_demo_has_the_scenes_of_the_tests() {
+    let root = common::root();
+    for f in ["forge.sq", "figure.sq", "sheets.sq"] {
+        let a = std::fs::read(root.join("compiler/tests/art/src").join(f)).unwrap();
+        let b = std::fs::read(root.join("examples/art/bake_sheet/src").join(f)).unwrap();
+        assert!(a == b, "examples/art/bake_sheet/src/{f} is not compiler/tests/art/src/{f}: copy it");
+    }
+}
+
+/// The demo `examples/art/bake_sheet` bakes the forge scene (8 directions) and the reference character (2 poses, 8 directions) and
+/// writes the contact sheets in both looks: with `small DIR` they are the golden PNGs `tests/art/golden/bake_*.png`, byte for byte,
+/// whatever the number of threads. `siq run src/bake_sheet.sq small DIR` in the demo's directory writes `forge_pixel.png` and the
+/// other three: rename them `bake_NAME.png` in the golden directory; an update is a decision, reviewed as an image.
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn the_contact_sheets_are_the_golden_pngs() {
+    let dir = common::scratch("art-sheets");
+    copy(&common::root().join("examples/art/bake_sheet"), &dir);
+    let exe = dir.join(if cfg!(windows) { "bake.exe" } else { "bake" });
+    let o = common::siq_in(&dir, &["build", "src/bake_sheet.sq", "-o", &exe.to_string_lossy(), "--check-leaks"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    for threads in ["1", "8"] {
+        let out = dir.join(format!("out-{threads}"));
+        std::fs::create_dir_all(&out).unwrap();
+        let ran = common::output_within(Command::new(&exe).args(["small", &out.to_string_lossy()]).env("SIQ_THREADS", threads)).unwrap();
+        assert_eq!((ran.status.code(), String::from_utf8_lossy(&ran.stderr).into_owned()), (Some(0), String::new()), "{threads} threads");
+        for name in ["forge_pixel", "forge_gouache", "figure_pixel", "figure_gouache"] {
+            let want = std::fs::read(common::root().join(format!("compiler/tests/art/golden/bake_{name}.png"))).unwrap();
+            assert!(std::fs::read(out.join(format!("{name}.png"))).unwrap() == want, "{name}.png of {threads} threads is not the golden PNG");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 5.11e: the checker looped without end on a closure that captures a recursive enum of many variants and is given to the free
+/// function `task.par_map` (the `Send` check walked the type in every order down to a depth limit). It must check and run.
+#[test]
+fn a_closure_capturing_a_recursive_enum_checks_in_task_par_map() {
+    let src = "use std.task
+enum T { A(T, T), B(T, T), C(T, T), D(T, T), E(T, T), F(T, T), G(T, T), H(T, T), Leaf(Int) }
+fn eval(t: T, i: Int) -> Int {
+    match t {
+        A(a, b) => eval(a, i) + eval(b, i)
+        B(a, b) => eval(a, i) - eval(b, i)
+        C(a, _b) => eval(a, i)
+        D(_a, b) => eval(b, i)
+        E(a, _b) => eval(a, i)
+        F(_a, b) => eval(b, i)
+        G(a, _b) => eval(a, i)
+        H(_a, b) => eval(b, i)
+        Leaf(n) => n + i
+    }
+}
+pub fn main() !io !async {
+    let t = T.A(T.Leaf(1), T.Leaf(2))
+    let r = task.par_map([1, 2, 3], |i| eval(t, i))
+    print(\"{r}\")
+}
+";
+    let dir = common::program("par_enum.sq", src);
+    let mut cmd = Command::new(common::siq());
+    cmd.current_dir(&dir).args(["run", "par_enum.sq"]);
+    let o = common::run_limited(cmd, 120);
+    assert_ne!(o.status, common::TIMED_OUT, "the checker does not end");
+    assert_eq!((o.status, o.stdout.trim(), o.stderr.as_str()), (0, "[5, 7, 9]", ""));
     let _ = std::fs::remove_dir_all(&dir);
 }

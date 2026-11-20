@@ -1,0 +1,203 @@
+// The lines of `std.art` the art tests compare (5.11e). The first block, `colour`, is the arithmetic that is easy to mirror and
+// that `tools/golden_art.py` computes independently from the Python mirror of `std.math`: OKLab, its round trip, the palette vote
+// on gradients and the octahedral normal. The second block, `frames`, hashes the planes of pictures of small scenes (a ball and
+// a box, a mesh of a ball); and with `full` the third hashes the planes of the forge scene and of the reference character in the
+// 8 directions and both looks. Those two are recorded from the native run and held equal on the interpreter (small), on `wasm`
+// and for every number of threads.
+use std.math
+use std.vec
+use std.sdf
+use std.surf
+use std.art
+use pkg.gen
+use pkg.forge
+use pkg.figure
+use pkg.sheets
+
+fn v3(x: Float, y: Float, z: Float) -> vec.Vec3 {
+    vec.Vec3.new(x, y, z)
+}
+
+fn unit_float(mut r: gen.Split) -> Float {
+    (r.next() >> 11).to[Float]() / 9007199254740992.0
+}
+
+fn mixf(h: U64, v: Float) -> U64 {
+    gen.mix_float(h, v)
+}
+
+fn mixi(h: U64, v: Int) -> U64 {
+    gen.mix(h, v.to[U64]())
+}
+
+fn line(name: Str, h: U64) -> Str {
+    "art {name} {gen.hex16(h)}"
+}
+
+/// The lines of the arithmetic of the looks, which the Python mirror writes too.
+pub fn colour_lines() -> List[Str] {
+    var out: List[Str] = []
+    var r = gen.Split.new(11)
+    var h = gen.H0
+    var back = gen.H0
+    var worst = 0
+    for _ in 0..2000 {
+        let rr = unit_float(mut r)
+        let gg = unit_float(mut r)
+        let bb = unit_float(mut r)
+        let c = v3(rr, gg, bb)
+        let lab = art.oklab(c)
+        h = mixf(mixf(mixf(h, lab.x), lab.y), lab.z)
+        let q = v3(art.byte(rr).to[Float]() / 255.0, art.byte(gg).to[Float]() / 255.0, art.byte(bb).to[Float]() / 255.0)
+        let rt = art.from_oklab(art.oklab(q))
+        let da = art.byte(rt.x) - art.byte(q.x)
+        let db = art.byte(rt.y) - art.byte(q.y)
+        let dc = art.byte(rt.z) - art.byte(q.z)
+        let d = math.max(math.abs(da), math.max(math.abs(db), math.abs(dc)))
+        worst = math.max(worst, d)
+        back = mixi(mixi(mixi(back, art.byte(rt.x)), art.byte(rt.y)), art.byte(rt.z))
+    }
+    out.push(line("oklab 2000", h))
+    out.push(line("oklab back 2000 {worst}", back))
+    let pal = art.palette_default()
+    out.push("art palette {pal.len()} {gen.hex16(mixf(mixf(mixf(gen.H0, pal.lab[5].x), pal.lab[17].y), pal.lab[30].z))}")
+    var ph = gen.H0
+    var distinct: Set[Int] = Set.new()
+    for g in 0..3 {
+        for t in 0..64 {
+            let x = t.to[Float]() / 63.0
+            var target = v3(x, 0.1 + 0.6 * x, 0.3)
+            var base = v3(0.8, 0.4, 0.2)
+            var pull = 0.0
+            if g == 1 {
+                target = v3(0.2 + 0.7 * x, 0.25 + 0.6 * x, 0.3 + 0.5 * x)
+                base = v3(0.5, 0.5, 0.5)
+            } else if g == 2 {
+                target = v3(0.1 * x, 0.2 + 0.5 * x, 0.3 + 0.4 * x)
+                base = v3(0.2, 0.5, 0.7)
+                pull = 0.5
+            }
+            let i = art.pick(pal, target, base, pull)
+            distinct.insert(i)
+            ph = mixi(ph, i)
+        }
+    }
+    out.push(line("pick 192 {distinct.to_list().len()}", ph))
+    var oh = gen.H0
+    var bad = 0
+    var ok = true
+    for _ in 0..2000 {
+        let n0 = v3(unit_float(mut r) * 2.0 - 1.0, unit_float(mut r) * 2.0 - 1.0, unit_float(mut r) * 2.0 - 1.0)
+        let l = math.sqrt(n0.x * n0.x + n0.y * n0.y + n0.z * n0.z)
+        let n = if l < 0.001 { v3(0.0, 0.0, 1.0) } else { v3(n0.x / l, n0.y / l, n0.z / l) }
+        let e = art.oct_encode(n)
+        let d = art.oct_decode(e.0, e.1)
+        oh = mixi(mixi(oh, e.0), e.1)
+        if n.x * d.x + n.y * d.y + n.z * d.z < 0.99985 {
+            bad += 1
+        }
+    }
+    ok = bad == 0
+    out.push(line("oct 2000 {bad}", oh))
+    if not ok {
+        out.push("art oct decoding is off")
+    }
+    out
+}
+
+fn hash_u8(h: U64, p: art.PlaneU8) -> U64 {
+    var x = mixi(mixi(h, p.w), p.h)
+    for k in 0..p.px.len() {
+        x = gen.mix(x, p.px[k].to[U64]())
+    }
+    x
+}
+
+/// A hash of every plane of a sprite.
+pub fn hash_sprite(h: U64, s: art.Sprite) -> U64 {
+    var x = hash_u8(h, s.albedo)
+    x = hash_u8(x, s.normal)
+    for k in 0..s.depth.px.len() {
+        x = gen.mix(x, s.depth.px[k].to[U64]())
+    }
+    x = hash_u8(x, s.ao)
+    x = hash_u8(x, s.sky)
+    x = hash_u8(x, s.emissive)
+    x = hash_u8(x, s.id)
+    hash_u8(x, s.coverage)
+}
+
+fn hash_hi(h: U64, hi: art.Hi) -> U64 {
+    var x = mixi(mixi(h, hi.w), hi.h)
+    for k in 0..hi.w * hi.h * art.FRAG {
+        x = mixf(x, hi.data[k])
+    }
+    x
+}
+
+fn small_mats() -> art.Materials {
+    art.Materials.new().set(1, 0.8, 0.4, 0.3).set(2, 0.3, 0.5, 0.8).glow(2, 0.2)
+}
+
+/// The scene of the small pictures: a ball with a box beside it, two materials.
+pub fn small_scene() -> sdf.Sdf {
+    sdf.sphere(1.0).material(1).union(sdf.cube(0.5, 0.5, 0.5).at(1.2, -0.5, 0.0).material(2))
+}
+
+/// The hashes of the planes of small pictures: of a ball and a box from 3 directions in both looks, and of the mesh of a ball.
+pub fn frame_lines() -> List[Str] !async {
+    var out: List[Str] = []
+    let o = small_scene()
+    let sc = surf.Scene.new().add(o).light(2.0, 3.0, 2.0, 6.0)
+    let s = sc.surfels(0.15, 3).bake(sc)
+    let cam = art.fit(art.camera(50.0, 0, 8, 12.0), o.bounds(), 2)
+    out.push("art small {s.n} surfels, frame {cam.w}x{cam.h}")
+    var hp = gen.H0
+    var hg = gen.H0
+    var hh = gen.H0
+    for d in [0, 1, 5] {
+        let hi = art.render(cam.facing(d), s, small_mats())
+        hh = hash_hi(hh, hi)
+        hp = hash_sprite(hp, art.look(hi, art.pixel(art.palette_default())))
+        hg = hash_sprite(hg, art.look(hi, art.gouache()))
+    }
+    out.push(line("small fragments", hh))
+    out.push(line("small pixel", hp))
+    out.push(line("small gouache", hg))
+    let m = surf.mesh(sdf.sphere(1.0).material(1), 0.2).bake(surf.Scene.new().add(sdf.sphere(1.0).material(1)))
+    let mc = art.camera(50.0, 2, 8, 12.0).size(40, 40)
+    let mh = art.render_mesh(mc, m, small_mats())
+    out.push(line("mesh fragments", hash_hi(gen.H0, mh)))
+    out.push(line("mesh pixel", hash_sprite(gen.H0, art.look(mh, art.pixel(art.palette_default())))))
+    out
+}
+
+/// The hashes of the planes of the forge scene (8 directions) and the reference character (2 poses, 8 directions) in both looks.
+pub fn full_lines() -> List[Str] !async {
+    var out: List[Str] = []
+    let fc = sheets.small_forge()
+    let s = sheets.forge_baked(fc.cell)
+    out.push("art forge {s.n} surfels, frame {sheets.forge_camera(fc).w}x{sheets.forge_camera(fc).h}")
+    var hp = gen.H0
+    for sp in sheets.forge_sprites(s, fc, sheets.pixel_look()) {
+        hp = hash_sprite(hp, sp)
+    }
+    out.push(line("forge pixel", hp))
+    var hg = gen.H0
+    for sp in sheets.forge_sprites(s, fc, art.gouache()) {
+        hg = hash_sprite(hg, sp)
+    }
+    out.push(line("forge gouache", hg))
+    let gc = sheets.small_figure()
+    var fp = gen.H0
+    for sp in sheets.figure_sheet(gc, sheets.pixel_look()).frames {
+        fp = hash_sprite(fp, sp)
+    }
+    out.push(line("figure pixel", fp))
+    var fg = gen.H0
+    for sp in sheets.figure_sheet(gc, art.gouache()).frames {
+        fg = hash_sprite(fg, sp)
+    }
+    out.push(line("figure gouache", fg))
+    out
+}

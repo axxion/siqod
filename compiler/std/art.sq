@@ -1,0 +1,1364 @@
+// The baker of code-made game art (5.11e, A5 of `docs/art-design.md`): from the surfels or the mesh of `std.surf` pictures
+// of an object seen from a fixed pitch in N directions, as separate planes (albedo, normal, depth, ambient occlusion, sky
+// openness, emissive, material id, coverage), in two looks: pixel art (a palette chosen in OKLab by a vote of 2x2 samples,
+// a darker shade on the rim) and gouache (a five-tone ramp per material, band edges broken by brush strokes laid in world
+// space, three edge rules, paper). Only `+ - * /`, `sqrt`, comparisons, integers and `std.math` / `std.noise`: the same bytes on
+// every target and for any number of threads (every parallel stage is a `task.par_map` over a fixed cut into bands of rows,
+// put together in order). Y is up; the camera is orthographic.
+//
+// The picture is rendered at twice the art resolution ("fragments", `FRAG` numbers per sample), the look turns each 2x2 block
+// into one art pixel. A `PlaneU8` and a `PlaneU16` are the typed planes of this module until `gfx.Plane[T]` (5.11f) replaces them.
+// ---- constants
+/// Samples per art pixel along one axis.
+pub const SS:Int=2
+/// The numbers of a fragment (a sample of the picture at twice the art resolution).
+pub const FRAG:Int=12
+/// Offsets in a fragment: the depth toward the camera (metres from the focus; larger is nearer).
+pub const F_Z:Int=0
+/// The world normal (3 numbers).
+pub const F_NRM:Int=1
+/// The material's colour (3 numbers, 0 to 1).
+pub const F_RGB:Int=4
+pub const F_AO:Int=7
+pub const F_SKY:Int=8
+pub const F_EMIT:Int=9
+pub const F_MAT:Int=10
+/// 0 empty, 1 solid, 2 ground (solid and a ground material).
+pub const F_FLAG:Int=11
+/// 16-bit depth: `32768 + z * DEPTH_PER_M`; 0 is empty.
+pub const DEPTH_PER_M:Float=2048.0
+const BAND:Int=16
+const ART_BAND:Int=8
+const EMPTY:Float=-1.0e30
+// ---- scalars and points
+fn mn(a:Float,b:Float)->Float{
+if a<b{a}else{b}
+}
+fn mx(a:Float,b:Float)->Float{
+if a>b{a}else{b}
+}
+fn ab(x:Float)->Float{
+if x<0.0{-x}else{x}
+}
+fn cl(x:Float,lo:Float,hi:Float)->Float{
+if x<lo{lo}else if x>hi{hi}else{x}
+}
+fn cl01(x:Float)->Float{
+art.cl(x,0.0,1.0)
+}
+fn smooth(e0:Float,e1:Float,x:Float)->Float{
+let t=art.cl01((x-e0)/(e1-e0))
+t*t*(3.0-2.0*t)
+}
+fn v3(x:Float,y:Float,z:Float)->vec.Vec3{
+vec.Vec3{x:x,y:y,z:z}
+}
+fn dot(a:vec.Vec3,b:vec.Vec3)->Float{
+a.x*b.x+a.y*b.y+a.z*b.z
+}
+fn lerp3(a:vec.Vec3,b:vec.Vec3,t:Float)->vec.Vec3{
+art.v3(a.x+(b.x-a.x)*t,a.y+(b.y-a.y)*t,a.z+(b.z-a.z)*t)
+}
+fn luma(c:vec.Vec3)->Float{
+0.3*c.x+0.59*c.y+0.11*c.z
+}
+fn unit(v:vec.Vec3)->vec.Vec3{
+let l=math.sqrt(v.x*v.x+v.y*v.y+v.z*v.z)
+if l>1.0e-12{art.v3(v.x/l,v.y/l,v.z/l)}else{art.v3(0.0,1.0,0.0)}
+}
+fn flo(x:Float)->Int{
+x.floor().to[Int]()
+}
+/// A colour part 0 to 1 as a byte, rounded and clamped.
+pub fn byte(x:Float)->Int{
+let v=(x*255.0+0.5).floor().to[Int]()
+if v<0{0}else if v>255{255}else{v}
+}
+fn indices(n:Int)->List[Int]{
+var ids:List[Int]=[]
+for i in 0..n{
+ids.push(i)
+}
+ids
+}
+// ---- the camera
+/// An orthographic camera at a fixed pitch looking at `target` from one of `dirs` evenly spaced directions. Direction 0 looks
+/// from +z toward -z (x to the right on screen), and `dir` turns the camera clockwise seen from above. `scale` is art pixels per
+/// metre; the frame is `w` by `h` art pixels with `target` in its middle.
+pub struct Camera{
+pub pitch:Float
+pub dir:Int
+pub dirs:Int
+pub scale:Float
+pub target:vec.Vec3
+pub w:Int
+pub h:Int
+pub right:vec.Vec3
+pub up:vec.Vec3
+pub toward:vec.Vec3
+}
+/// The camera: `pitch` in degrees above the horizon (50 for the first client), direction `dir` of `dirs` (8), `scale` art
+/// pixels per metre. It looks at the origin in a 64 by 64 frame until `look_at` and `size` (or `fit`) say otherwise.
+pub fn camera(pitch:Float,dir:Int,dirs:Int,scale:Float)->art.Camera
+requires dirs>0 and scale>0.0
+{
+let a=math.TAU*dir.to[Float]()/dirs.to[Float]()
+let p=math.radians(pitch)
+let sa=math.sin(a)
+let ca=math.cos(a)
+let sp=math.sin(p)
+let cp=math.cos(p)
+art.Camera{pitch:pitch,dir:dir,dirs:dirs,scale:scale,target:art.v3(0.0,0.0,0.0),w:64,h:64,right:art.v3(ca,0.0,-sa),up:art.v3(-sp*sa,cp,-sp*ca),toward:art.v3(cp*sa,sp,cp*ca)}
+}
+impl art.Camera{
+/// The same camera looking at `(x, y, z)`.
+pub fn look_at(self,x:Float,y:Float,z:Float)->art.Camera{
+var c=self
+c.target=art.v3(x,y,z)
+c
+}
+/// The same camera with a frame of `w` by `h` art pixels.
+pub fn size(self,w:Int,h:Int)->art.Camera{
+var c=self
+c.w=w
+c.h=h
+c
+}
+/// The same camera turned to direction `dir`.
+pub fn facing(self,dir:Int)->art.Camera{
+var c=art.camera(self.pitch,dir,self.dirs,self.scale)
+c.target=self.target
+c.w=self.w
+c.h=self.h
+c
+}
+/// `(x, y, z)` of a world point: art pixels from the left and from the top of the frame, and the depth toward the camera
+/// in metres from the focus.
+pub fn project(self,p:vec.Vec3)->(Float,Float,Float){
+let d=art.v3(p.x-self.target.x,p.y-self.target.y,p.z-self.target.z)
+(self.w.to[Float]()*0.5+art.dot(d,self.right)*self.scale,self.h.to[Float]()*0.5-art.dot(d,self.up)*self.scale,art.dot(d,self.toward))
+}
+/// The world point of the art pixel position `(x, y)` (a pixel's middle is at +0.5) at depth `z`.
+pub fn unproject(self,x:Float,y:Float,z:Float)->vec.Vec3{
+let u=(x-self.w.to[Float]()*0.5)/self.scale
+let v=(self.h.to[Float]()*0.5-y)/self.scale
+art.v3(self.target.x+self.right.x*u+self.up.x*v+self.toward.x*z,self.target.y+self.right.y*u+self.up.y*v+self.toward.y*z,self.target.z+self.right.z*u+self.up.z*v+self.toward.z*z)
+}
+}
+/// The camera aimed at the middle of `b` with a frame that holds `b` from every one of its directions, `margin` pixels to spare.
+pub fn fit(cam:art.Camera,b:sdf.Aabb,margin:Int)->art.Camera{
+let c=b.center()
+var wx=0.0
+var wy=0.0
+for k in 0..cam.dirs{
+let ck=cam.facing(k)
+for i in 0..8{
+let p=art.v3(if i&1==0{b.lo.x}else{b.hi.x},if i&2==0{b.lo.y}else{b.hi.y},if i&4==0{b.lo.z}else{b.hi.z})
+let d=art.v3(p.x-c.x,p.y-c.y,p.z-c.z)
+wx=art.mx(wx,art.ab(art.dot(d,ck.right))*cam.scale)
+wy=art.mx(wy,art.ab(art.dot(d,ck.up))*cam.scale)
+}
+}
+cam.look_at(c.x,c.y,c.z).size(2*wx.ceil().to[Int]()+2*margin,2*wy.ceil().to[Int]()+2*margin)
+}
+// ---- materials
+/// What the baker needs of a material: its colour (0 to 1), how much it glows (0 to 1) and whether it is ground (the gouache look
+/// draws a seam where a thing meets it).
+pub struct Mat{
+pub rgb:vec.Vec3
+pub glow:Float
+pub ground:Bool
+}
+/// Materials by the ids of `Sdf.material`; an id that was not set is a mid grey.
+pub struct Materials{
+pub list:List[art.Mat]
+}
+impl art.Materials{
+/// No material set yet.
+pub fn new()->art.Materials{
+art.Materials{list:[]}
+}
+fn grow(self,id:Int)->List[art.Mat]{
+var l=self.list
+while l.len()<=id{
+l.push(art.Mat{rgb:art.v3(0.5,0.5,0.5),glow:0.0,ground:false})
+}
+l
+}
+/// The colour of material `id`, 0 to 1 each.
+pub fn set(self,id:Int,r:Float,g:Float,b:Float)->art.Materials
+requires id>=0
+{
+var l=self.grow(id)
+let m=l[id]
+l.set(id,art.Mat{rgb:art.v3(r,g,b),glow:m.glow,ground:m.ground})
+art.Materials{list:l}
+}
+/// Material `id` glows by `k` (0 to 1): embers, a lamp; it shows its own colour whatever the light.
+pub fn glow(self,id:Int,k:Float)->art.Materials
+requires id>=0
+{
+var l=self.grow(id)
+let m=l[id]
+l.set(id,art.Mat{rgb:m.rgb,glow:k,ground:m.ground})
+art.Materials{list:l}
+}
+/// Material `id` is ground.
+pub fn ground(self,id:Int)->art.Materials
+requires id>=0
+{
+var l=self.grow(id)
+let m=l[id]
+l.set(id,art.Mat{rgb:m.rgb,glow:m.glow,ground:true})
+art.Materials{list:l}
+}
+/// Material `id` (a grey one when it was not set).
+pub fn get(self,id:Int)->art.Mat{
+if id>=0 and id<self.list.len(){
+self.list[id]
+}else{
+art.Mat{rgb:art.v3(0.5,0.5,0.5),glow:0.0,ground:false}
+}
+}
+}
+// ---- colour: OKLab
+fn to_linear(c:Float)->Float{
+if c<=0.04045{c/12.92}else{math.powf((c+0.055)/1.055,2.4)}
+}
+fn from_linear(c:Float)->Float{
+if c<=0.0031308{c*12.92}else{1.055*math.powf(c,1.0/2.4)-0.055}
+}
+/// The OKLab colour `(L, a, b)` of an sRGB colour (0 to 1 each).
+pub fn oklab(c:vec.Vec3)->vec.Vec3{
+let r=art.to_linear(c.x)
+let g=art.to_linear(c.y)
+let b=art.to_linear(c.z)
+let l=math.cbrt(0.4122214708*r+0.5363325363*g+0.0514459929*b)
+let m=math.cbrt(0.2119034982*r+0.6806995451*g+0.1073969566*b)
+let s=math.cbrt(0.0883024619*r+0.2817188376*g+0.6299787005*b)
+art.v3(0.2104542553*l+0.793617785*m-0.0040720468*s,1.9779984951*l-2.428592205*m+0.4505937099*s,0.0259040371*l+0.7827717662*m-0.808675766*s)
+}
+/// The sRGB colour (0 to 1 each, clamped) of an OKLab colour.
+pub fn from_oklab(c:vec.Vec3)->vec.Vec3{
+let l1=c.x+0.3963377774*c.y+0.2158037573*c.z
+let m1=c.x-0.1055613458*c.y-0.0638541728*c.z
+let s1=c.x-0.0894841775*c.y-1.291485548*c.z
+let l=l1*l1*l1
+let m=m1*m1*m1
+let s=s1*s1*s1
+let r=4.0767416621*l-3.3077115913*m+0.2309699292*s
+let g=-1.2684380046*l+2.6097574011*m-0.3413193965*s
+let b=-0.0041960863*l-0.7034186147*m+1.707614701*s
+art.v3(art.from_linear(art.cl01(r)),art.from_linear(art.cl01(g)),art.from_linear(art.cl01(b)))
+}
+// ---- the palette
+/// A palette: sRGB colours (0 to 1 each) and the same in OKLab.
+pub struct Palette{
+pub rgb:List[vec.Vec3]
+pub lab:List[vec.Vec3]
+priv hue:List[Float]
+}
+fn hex_digit(c:Char)->Int{
+let k=c.code()
+if k>=48 and k<=57{k-48}else if k>=97 and k<=102{k-87}else if k>=65 and k<=70{k-55}else{0}
+}
+impl art.Palette{
+/// The palette of these colours (0 to 1 each).
+pub fn new(colors:List[vec.Vec3])->art.Palette
+requires not colors.is_empty()
+{
+var lab:List[vec.Vec3]=[]
+var hue:List[Float]=[]
+for c in colors{
+let l=art.oklab(c)
+lab.push(l)
+let h=art.hdir(l)
+hue.push(h.0)
+hue.push(h.1)
+}
+art.Palette{rgb:colors,lab:lab,hue:hue}
+}
+/// The palette of colours written `"#rrggbb"`.
+pub fn hex(colors:List[Str])->art.Palette
+requires not colors.is_empty()
+{
+var out:List[vec.Vec3]=[]
+for s in colors{
+let cs=s.strip_prefix("#").unwrap_or(s).chars()
+var v:List[Float]=[]
+for k in 0..3{
+let hi=if 2*k+1<cs.len(){art.hex_digit(cs[2*k])}else{0}
+let lo=if 2*k+1<cs.len(){art.hex_digit(cs[2*k+1])}else{0}
+v.push((16*hi+lo).to[Float]()/255.0)
+}
+out.push(art.v3(v[0],v[1],v[2]))
+}
+art.Palette.new(out)
+}
+/// The number of colours.
+pub fn len(self)->Int{
+self.rgb.len()
+}
+}
+/// A palette of 32 colours of our own: violet-grey darks, stone, wood, ember reds and oranges, greens, blues, iron greys and a
+/// warm white.
+pub fn palette_default()->art.Palette{
+art.Palette.hex(["#1c1a22","#2a2433","#43384a","#5e5063","#7b6c68","#a09084","#c7b8a2","#e8dcc4","#3a2418","#5a3a24","#7c5232","#a37444","#c99a5c","#6f2a22","#a0392a","#c9502f","#e8793a","#f4a94e","#fbd783","#2b3a2a","#3e5a33","#5e8040","#8fa84e","#27384f","#3b5f87","#5f8fb5","#9cc3da","#4a4f5c","#6d7480","#9aa1aa","#6a4a73","#f6f1e6"])
+}
+fn hdir(l:vec.Vec3)->(Float,Float){
+let n=math.sqrt(l.y*l.y+l.z*l.z)+0.035
+(l.y/n,l.z/n)
+}
+/// The index of the palette colour for a lit colour `target` of a surface whose own colour is `base` (both sRGB, 0 to 1):
+/// the nearest in OKLab (lightness counts 1.4 times), with a penalty for leaving the surface's hue (a shaded orange stays orange)
+/// that `pull` (0 to 1, a lamp's pull) lifts, and for a grey surface a pull toward the neutral colours.
+pub fn pick(pal:art.Palette,target:vec.Vec3,base:vec.Vec3,pull:Float)->Int{
+let t=art.oklab(art.v3(art.cl01(target.x),art.cl01(target.y),art.cl01(target.z)))
+let bl=art.oklab(base)
+let hb=art.hdir(bl)
+let sat=art.smooth(0.025,0.07,math.sqrt(bl.y*bl.y+bl.z*bl.z))
+let lit=art.smooth(0.06,0.3,t.x)
+let pen=0.12*(1.0-pull)*sat*lit
+var best=0
+var bd=1.0e30
+for i in 0..pal.lab.len(){
+let l=pal.lab[i]
+let ex=t.x-l.x
+let ey=t.y-l.y
+let ez=t.z-l.z
+let dh0=pal.hue[2*i]-hb.0
+let dh1=pal.hue[2*i+1]-hb.1
+let d=1.4*ex*ex+ey*ey+ez*ez+pen*(dh0*dh0+dh1*dh1)+8.0*(1.0-sat)*(l.y*l.y+l.z*l.z)
+if d<bd{
+bd=d
+best=i
+}
+}
+best
+}
+// The nearest palette colour to `c` by plain OKLab distance.
+fn nearest(pal:art.Palette,c:vec.Vec3)->Int{
+let t=art.oklab(c)
+var best=0
+var bd=1.0e30
+for i in 0..pal.lab.len(){
+let l=pal.lab[i]
+let d=(t.x-l.x)*(t.x-l.x)+(t.y-l.y)*(t.y-l.y)+(t.z-l.z)*(t.z-l.z)
+if d<bd{
+bd=d
+best=i
+}
+}
+best
+}
+// The colour of a rim pixel: the body colour darkened by 0.6, lifted to a floor so that blacks keep a trace of colour, and
+// mixed 70/30 with the body.
+fn ink(body:vec.Vec3)->vec.Vec3{
+let t=art.v3(body.x*0.6,body.y*0.6,body.z*0.6)
+let k=art.mx(1.0,0.1/art.mx(art.luma(t),0.001))
+let d=art.v3(art.mn(1.0,t.x*k),art.mn(1.0,t.y*k),art.mn(1.0,t.z*k))
+art.lerp3(body,d,0.7)
+}
+// ---- the normal, octahedral
+fn sgn(x:Float)->Float{
+if x>=0.0{1.0}else{-1.0}
+}
+/// A unit normal as two bytes (octahedral: the sphere folded onto a square; the error is under half a degree).
+pub fn oct_encode(n:vec.Vec3)->(Int,Int){
+let l=art.ab(n.x)+art.ab(n.y)+art.ab(n.z)
+if l<1.0e-12{
+return(128,128)
+}
+var x=n.x/l
+var y=n.y/l
+if n.z<0.0{
+let ox=x
+x=(1.0-art.ab(y))*art.sgn(ox)
+y=(1.0-art.ab(ox))*art.sgn(y)
+}
+(art.byte(x*0.5+0.5),art.byte(y*0.5+0.5))
+}
+/// The unit normal of two octahedral bytes.
+pub fn oct_decode(bx:Int,by:Int)->vec.Vec3{
+var x=bx.to[Float]()/255.0*2.0-1.0
+var y=by.to[Float]()/255.0*2.0-1.0
+let z=1.0-art.ab(x)-art.ab(y)
+let t=art.cl01(-z)
+x=x+(if x>=0.0{-t}else{t})
+y=y+(if y>=0.0{-t}else{t})
+art.unit(art.v3(x,y,z))
+}
+// ---- the light of the looks
+/// The preview light of the looks: the sun's direction (toward the sun, world axes) and colour, and the colour of the sky. The
+/// planes keep the surface's own data; the looks bake this light into the albedo plane (A8 lights the planes itself).
+pub struct Light{
+pub dir:vec.Vec3
+pub sun:vec.Vec3
+pub sky:vec.Vec3
+}
+/// A warm sun high at the upper left and in front, and a cool sky.
+pub fn light()->art.Light{
+art.Light{dir:art.unit(art.v3(-0.5,0.75,0.45)),sun:art.v3(0.74,0.66,0.52),sky:art.v3(0.4,0.47,0.66)}
+}
+impl art.Light{
+/// The same light with the sun toward `(x, y, z)`.
+pub fn sun_dir(self,x:Float,y:Float,z:Float)->art.Light{
+art.Light{dir:art.unit(art.v3(x,y,z)),sun:self.sun,sky:self.sky}
+}
+}
+fn ambient(n:vec.Vec3,ao:Float,sky:Float)->Float{
+(0.3+0.7*sky)*ao*(0.65+0.35*(n.y*0.5+0.5))
+}
+// The lit colour of a fragment (sRGB, 0 to 1).
+fn lit(l:art.Light,n:vec.Vec3,ao:Float,sky:Float,alb:vec.Vec3,emit:Float)->vec.Vec3{
+let ndl=art.mx(0.0,art.dot(n,l.dir))
+let am=art.ambient(n,ao,sky)
+let r=alb.x*(l.sun.x*ndl+l.sky.x*am)
+let g=alb.y*(l.sun.y*ndl+l.sky.y*am)
+let b=alb.z*(l.sun.z*ndl+l.sky.z*am)
+art.v3(art.cl01(r*(1.0-emit)+alb.x*emit*1.3),art.cl01(g*(1.0-emit)+alb.y*emit*1.3),art.cl01(b*(1.0-emit)+alb.z*emit*1.3))
+}
+// ---- the fragments (the picture at twice the art resolution)
+/// The picture of a camera at twice the art resolution: `FRAG` numbers per sample (`w` by `h` samples, rows from the top).
+pub struct Hi{
+pub cam:art.Camera
+pub w:Int
+pub h:Int
+pub data:Buf[F64]
+}
+impl art.Hi{
+/// The number `f` (an offset such as `F_AO`) of the sample at `x`, `y`.
+pub fn get(self,x:Int,y:Int,f:Int)->Float{
+self.data[(y*self.w+x)*12+f]
+}
+/// The share of the samples that hold the object (0 to 1).
+pub fn covered(self)->Float{
+var n=0
+for k in 0..self.w*self.h{
+if self.data[k*12+11]>0.0{
+n+=1
+}
+}
+n.to[Float]()/(self.w*self.h).to[Float]()
+}
+}
+fn bands_of(rows:Int)->Int{
+(rows+art.BAND-1)/art.BAND
+}
+// The bands each primitive touches, as a counting sort: `ord` holds the primitive numbers band after band (in the order of the
+// primitives within a band) and `offs` where each band starts. `lo` and `hi` are the first and last sample row of each primitive
+// (`hi < lo` for one that is not drawn).
+fn bin(lo:List[Int],hi:List[Int],rows:Int)->(Buf[I32],List[Int]){
+let nb=art.bands_of(rows)
+var cnt:List[Int]=[]
+for _ in 0..nb+1{
+cnt.push(0)
+}
+for i in 0..lo.len(){
+if hi[i]>=lo[i]{
+for b in lo[i]/art.BAND..hi[i]/art.BAND+1{
+cnt.set(b+1,cnt[b+1]+1)
+}
+}
+}
+for b in 0..nb{
+cnt.set(b+1,cnt[b+1]+cnt[b])
+}
+let offs=cnt
+var fill:List[Int]=[]
+for b in 0..nb{
+fill.push(offs[b])
+}
+var ord:Buf[I32]=Buf.new(offs[nb])
+for i in 0..lo.len(){
+if hi[i]>=lo[i]{
+for b in lo[i]/art.BAND..hi[i]/art.BAND+1{
+ord.set(fill[b],i.to[I32]())
+fill.set(b,fill[b]+1)
+}
+}
+}
+(ord,offs)
+}
+fn gather(parts:List[Buf[F64]],n:Int)->Buf[F64]{
+var out:Buf[F64]=Buf.new(n)
+var o=0
+for part in parts{
+out.copy_from(o,part,0,part.len())
+o+=part.len()
+}
+out
+}
+// A fragment: the numbers in `b` at sample `q`.
+fn put(mut b:Buf[F64],q:Int,z:Float,n:vec.Vec3,rgb:vec.Vec3,ao:Float,sky:Float,emit:Float,mat:Int,ground:Bool){
+let o=q*12
+b[o]=z
+b[o+1]=n.x
+b[o+2]=n.y
+b[o+3]=n.z
+b[o+4]=rgb.x
+b[o+5]=rgb.y
+b[o+6]=rgb.z
+b[o+7]=ao
+b[o+8]=sky
+b[o+9]=emit
+b[o+10]=mat.to[Float]()
+b[o+11]=if ground{2.0}else{1.0}
+}
+fn empty_band(n:Int)->Buf[F64]{
+var b:Buf[F64]=Buf.new(n*12)
+for q in 0..n{
+b[q*12]=art.EMPTY
+}
+b
+}
+// ---- hard discs: the surfels
+// The projected surfels, 12 numbers each: the sample position and the depth at the middle, the larger radius in samples, the depth
+// slope along x and y in metres per sample (the disc is tilted like the surface), 1 if the disc is drawn (facing the camera), the
+// direction on the screen the disc is foreshortened along, and 1 over the squares of the two radii of the ellipse the disc
+// makes (the small one along that direction), so that a disc seen at an angle covers what the surface covers and no more.
+struct Disc{
+cam:art.Camera
+w:Int
+h:Int
+proj:Buf[F64]
+ord:Buf[I32]
+offs:List[Int]
+data:Buf[F64]
+mats:art.Materials
+}
+fn project_discs(cam:art.Camera,s:surf.Surfels)->Buf[F64]{
+var out:Buf[F64]=Buf.new(s.n*12)
+let hs=(art.SS).to[Float]()
+let ss=cam.scale*hs
+for i in 0..s.n{
+let p=s.pos(i)
+let n=s.normal(i)
+let q=cam.project(p)
+let nt=art.dot(n,cam.toward)
+if nt>0.0{
+let t=art.mx(nt,0.25)
+let o=i*12
+let nr=art.dot(n,cam.right)
+let nu=art.dot(n,cam.up)
+let tl=math.sqrt(nr*nr+nu*nu)
+let big=art.mx(s.get(i,surf.RADIUS)*ss*1.3,0.8)
+let small=art.mx(big*nt,0.8)
+out[o]=q.0*hs
+out[o+1]=q.1*hs
+out[o+2]=q.2
+out[o+3]=big
+out[o+4]=-nr/(t*ss)
+out[o+5]=nu/(t*ss)
+out[o+6]=1.0
+out[o+7]=if tl>1.0e-9{nr/tl}else{1.0}
+out[o+8]=if tl>1.0e-9{-nu/tl}else{0.0}
+out[o+9]=1.0/(small*small)
+out[o+10]=1.0/(big*big)
+}
+}
+out
+}
+fn band_discs(c:art.Disc,b:Int)->Buf[F64]{
+let w=c.w
+let y0=b*art.BAND
+let rows=if y0+art.BAND<c.h{art.BAND}else{c.h-y0}
+var zb:Buf[F64]=Buf.new(rows*w)
+zb.fill(art.EMPTY)
+var pb:Buf[I32]=Buf.new(rows*w)
+pb.fill((-1).to[I32]())
+for k in c.offs[b]..c.offs[b+1]{
+let i=c.ord[k].to[Int]()
+let o=i*12
+let sx=c.proj[o]
+let sy=c.proj[o+1]
+let z=c.proj[o+2]
+let r=c.proj[o+3]
+let slx=c.proj[o+4]
+let sly=c.proj[o+5]
+let tx=c.proj[o+7]
+let ty=c.proj[o+8]
+let ia=c.proj[o+9]
+let ib=c.proj[o+10]
+let xa=art.flo(sx-r)
+let xb=art.flo(sx+r)
+let ya=art.flo(sy-r)
+let yb=art.flo(sy+r)
+for py in (if ya>y0{ya}else{y0})..(if yb<y0+rows-1{yb}else{y0+rows-1})+1{
+let dy=py.to[Float]()+0.5-sy
+for px in (if xa>0{xa}else{0})..(if xb<w-1{xb}else{w-1})+1{
+let dx=px.to[Float]()+0.5-sx
+let u=dx*tx+dy*ty
+let v=dy*tx-dx*ty
+if u*u*ia+v*v*ib<=1.0{
+let zz=z+slx*dx+sly*dy
+let q=(py-y0)*w+px
+if zz>zb[q]{
+zb.set(q,zz)
+pb.set(q,i.to[I32]())
+}
+}
+}
+}
+}
+var out=art.empty_band(rows*w)
+for q in 0..rows*w{
+let i=pb[q].to[Int]()
+if i>=0{
+let m=c.data[i*20+8].to[Int]()
+let o=c.data[i*20+9].to[Int]()
+let bl=c.data[i*20+10]
+let mm=c.mats.get(m)
+let mo=c.mats.get(o)
+art.put(mut out,q,zb[q],art.v3(c.data[i*20+3],c.data[i*20+4],c.data[i*20+5]),art.lerp3(mm.rgb,mo.rgb,bl),c.data[i*20+12],c.data[i*20+13],mm.glow+(mo.glow-mm.glow)*bl,m,mm.ground)
+}
+}
+out
+}
+fn disc_job(cam:art.Camera,s:surf.Surfels,mats:art.Materials)->art.Disc{
+let w=cam.w*art.SS
+let h=cam.h*art.SS
+let proj=art.project_discs(cam,s)
+var lo:List[Int]=[]
+var hi:List[Int]=[]
+for i in 0..s.n{
+if proj[i*12+6]>0.0{
+let sy=proj[i*12+1]
+let r=proj[i*12+3]
+let sx=proj[i*12]
+let ya=art.flo(sy-r)
+let yb=art.flo(sy+r)
+if art.flo(sx+r)>=0 and art.flo(sx-r)<=w-1 and yb>=0 and ya<=h-1{
+lo.push(if ya<0{0}else{ya})
+hi.push(if yb>h-1{h-1}else{yb})
+}else{
+lo.push(1)
+hi.push(0)
+}
+}else{
+lo.push(1)
+hi.push(0)
+}
+}
+let sorted=art.bin(lo,hi,h)
+art.Disc{cam:cam,w:w,h:h,proj:proj,ord:sorted.0,offs:sorted.1,data:s.data,mats:mats}
+}
+/// The picture of surfels (`std.surf`) from `cam` at twice the art resolution: hard discs, a depth test, on all cores; the bytes
+/// do not depend on the number of threads. Surfels facing away are not drawn.
+pub fn render(cam:art.Camera,s:surf.Surfels,mats:art.Materials)->art.Hi!async{
+let c=art.disc_job(cam,s,mats)
+let parts=art.indices(art.bands_of(c.h)).par_map(|b|art.band_discs(c,b))
+art.Hi{cam:cam,w:c.w,h:c.h,data:art.gather(parts,c.w*c.h*12)}
+}
+/// `render` on one thread, the same bytes.
+pub fn render_serial(cam:art.Camera,s:surf.Surfels,mats:art.Materials)->art.Hi{
+let c=art.disc_job(cam,s,mats)
+let parts=art.indices(art.bands_of(c.h)).map(|b|art.band_discs(c,b))
+art.Hi{cam:cam,w:c.w,h:c.h,data:art.gather(parts,c.w*c.h*12)}
+}
+// ---- triangles: the mesh
+struct Tris{
+cam:art.Camera
+w:Int
+h:Int
+proj:Buf[F64]
+ord:Buf[I32]
+offs:List[Int]
+m:surf.Mesh
+mats:art.Materials
+}
+// The barycentric weights of the sample middle `(px, py)` in the triangle of vertices 3 numbers each in `v` (x, y, depth) at
+// `a`, `b`, `c`; `none` for a triangle with no area.
+fn bary(v:Buf[F64],a:Int,b:Int,c:Int,px:Float,py:Float)->Opt[(Float,Float,Float)]{
+let x0=v[a*3]
+let y0=v[a*3+1]
+let det=(v[b*3]-x0)*(v[c*3+1]-y0)-(v[c*3]-x0)*(v[b*3+1]-y0)
+if art.ab(det)<1.0e-12{
+return none
+}
+let l1=((px-x0)*(v[c*3+1]-y0)-(v[c*3]-x0)*(py-y0))/det
+let l2=((v[b*3]-x0)*(py-y0)-(px-x0)*(v[b*3+1]-y0))/det
+some((1.0-l1-l2,l1,l2))
+}
+fn band_tris(c:art.Tris,b:Int)->Buf[F64]{
+let w=c.w
+let y0=b*art.BAND
+let rows=if y0+art.BAND<c.h{art.BAND}else{c.h-y0}
+var zb:Buf[F64]=Buf.new(rows*w)
+zb.fill(art.EMPTY)
+var pb:Buf[I32]=Buf.new(rows*w)
+pb.fill((-1).to[I32]())
+let eps=-1.0e-9
+for k in c.offs[b]..c.offs[b+1]{
+let t=c.ord[k].to[Int]()
+let a=c.m.tris[3*t]
+let bb=c.m.tris[3*t+1]
+let cc=c.m.tris[3*t+2]
+let xs=[c.proj[a*3],c.proj[bb*3],c.proj[cc*3]]
+let ys=[c.proj[a*3+1],c.proj[bb*3+1],c.proj[cc*3+1]]
+let xa=art.flo(art.mn(xs[0],art.mn(xs[1],xs[2])))
+let xb=art.flo(art.mx(xs[0],art.mx(xs[1],xs[2])))
+let ya=art.flo(art.mn(ys[0],art.mn(ys[1],ys[2])))
+let yb=art.flo(art.mx(ys[0],art.mx(ys[1],ys[2])))
+for py in (if ya>y0{ya}else{y0})..(if yb<y0+rows-1{yb}else{y0+rows-1})+1{
+for px in (if xa>0{xa}else{0})..(if xb<w-1{xb}else{w-1})+1{
+match art.bary(c.proj,a,bb,cc,px.to[Float]()+0.5,py.to[Float]()+0.5){
+some(l)=>{
+if l.0>=eps and l.1>=eps and l.2>=eps{
+let zz=l.0*c.proj[a*3+2]+l.1*c.proj[bb*3+2]+l.2*c.proj[cc*3+2]
+let q=(py-y0)*w+px
+if zz>zb[q]{
+zb.set(q,zz)
+pb.set(q,t.to[I32]())
+}
+}
+}
+none=>{}
+}
+}
+}
+}
+var out=art.empty_band(rows*w)
+for q in 0..rows*w{
+let t=pb[q].to[Int]()
+if t>=0{
+let a=c.m.tris[3*t]
+let bb=c.m.tris[3*t+1]
+let cc=c.m.tris[3*t+2]
+let px=q%w
+let py=y0+q/w
+match art.bary(c.proj,a,bb,cc,px.to[Float]()+0.5,py.to[Float]()+0.5){
+some(l)=>{
+let d=c.m.data
+let nrm=art.unit(art.v3(l.0*d[a*20+3]+l.1*d[bb*20+3]+l.2*d[cc*20+3],l.0*d[a*20+4]+l.1*d[bb*20+4]+l.2*d[cc*20+4],l.0*d[a*20+5]+l.1*d[bb*20+5]+l.2*d[cc*20+5]))
+let ao=l.0*d[a*20+12]+l.1*d[bb*20+12]+l.2*d[cc*20+12]
+let sky=l.0*d[a*20+13]+l.1*d[bb*20+13]+l.2*d[cc*20+13]
+var near=a
+if l.1>l.0 and l.1>=l.2{
+near=bb
+}else if l.2>l.0 and l.2>l.1{
+near=cc
+}
+let m=d[near*20+8].to[Int]()
+let o=d[near*20+9].to[Int]()
+let bl=d[near*20+10]
+let mm=c.mats.get(m)
+let mo=c.mats.get(o)
+art.put(mut out,q,zb[q],nrm,art.lerp3(mm.rgb,mo.rgb,bl),ao,sky,mm.glow+(mo.glow-mm.glow)*bl,m,mm.ground)
+}
+none=>{}
+}
+}
+}
+out
+}
+fn tris_job(cam:art.Camera,m:surf.Mesh,mats:art.Materials)->art.Tris{
+let w=cam.w*art.SS
+let h=cam.h*art.SS
+let hs=(art.SS).to[Float]()
+var proj:Buf[F64]=Buf.new(m.n*3)
+for i in 0..m.n{
+let q=cam.project(m.pos(i))
+proj[i*3]=q.0*hs
+proj[i*3+1]=q.1*hs
+proj[i*3+2]=q.2
+}
+var lo:List[Int]=[]
+var hi:List[Int]=[]
+for t in 0..m.tri_count(){
+let a=m.tris[3*t]
+let b=m.tris[3*t+1]
+let c=m.tris[3*t+2]
+let pa=m.pos(a)
+let e1=art.v3(m.pos(b).x-pa.x,m.pos(b).y-pa.y,m.pos(b).z-pa.z)
+let e2=art.v3(m.pos(c).x-pa.x,m.pos(c).y-pa.y,m.pos(c).z-pa.z)
+let ng=art.v3(e1.y*e2.z-e1.z*e2.y,e1.z*e2.x-e1.x*e2.z,e1.x*e2.y-e1.y*e2.x)
+let ys=[proj[a*3+1],proj[b*3+1],proj[c*3+1]]
+let xs=[proj[a*3],proj[b*3],proj[c*3]]
+let ya=art.flo(art.mn(ys[0],art.mn(ys[1],ys[2])))
+let yb=art.flo(art.mx(ys[0],art.mx(ys[1],ys[2])))
+let xa=art.flo(art.mn(xs[0],art.mn(xs[1],xs[2])))
+let xb=art.flo(art.mx(xs[0],art.mx(xs[1],xs[2])))
+if art.dot(ng,cam.toward)>0.0 and yb>=0 and ya<=h-1 and xb>=0 and xa<=w-1{
+lo.push(if ya<0{0}else{ya})
+hi.push(if yb>h-1{h-1}else{yb})
+}else{
+lo.push(1)
+hi.push(0)
+}
+}
+let sorted=art.bin(lo,hi,h)
+art.Tris{cam:cam,w:w,h:h,proj:proj,ord:sorted.0,offs:sorted.1,m:m,mats:mats}
+}
+/// The picture of a triangle mesh from `cam` at twice the art resolution: triangles with a z-buffer (the triangles facing away
+/// are not drawn; normals, occlusion and sky are interpolated, the material is the nearest vertex's), on all cores.
+pub fn render_mesh(cam:art.Camera,m:surf.Mesh,mats:art.Materials)->art.Hi!async{
+let c=art.tris_job(cam,m,mats)
+let parts=art.indices(art.bands_of(c.h)).par_map(|b|art.band_tris(c,b))
+art.Hi{cam:cam,w:c.w,h:c.h,data:art.gather(parts,c.w*c.h*12)}
+}
+/// `render_mesh` on one thread, the same bytes.
+pub fn render_mesh_serial(cam:art.Camera,m:surf.Mesh,mats:art.Materials)->art.Hi{
+let c=art.tris_job(cam,m,mats)
+let parts=art.indices(art.bands_of(c.h)).map(|b|art.band_tris(c,b))
+art.Hi{cam:cam,w:c.w,h:c.h,data:art.gather(parts,c.w*c.h*12)}
+}
+// ---- the planes
+/// A plane of bytes, `n` interleaved per pixel, rows from the top (the private stand-in of `gfx.Plane[U8]`).
+pub struct PlaneU8{
+pub w:Int
+pub h:Int
+pub n:Int
+pub px:Buf[U8]
+}
+/// A plane of 16-bit numbers (the stand-in of `gfx.Plane[U16]`).
+pub struct PlaneU16{
+pub w:Int
+pub h:Int
+pub px:Buf[U16]
+}
+impl art.PlaneU8{
+/// A plane of zeros.
+pub fn new(w:Int,h:Int,n:Int)->art.PlaneU8{
+art.PlaneU8{w:w,h:h,n:n,px:Buf.new(w*h*n)}
+}
+/// Channel `c` of the pixel `x`, `y`.
+pub fn at(self,x:Int,y:Int,c:Int)->Int{
+self.px[(y*self.w+x)*self.n+c].to[Int]()
+}
+}
+impl art.PlaneU16{
+/// A plane of zeros.
+pub fn new(w:Int,h:Int)->art.PlaneU16{
+art.PlaneU16{w:w,h:h,px:Buf.new(w*h)}
+}
+/// The pixel `x`, `y`.
+pub fn at(self,x:Int,y:Int)->Int{
+self.px[y*self.w+x].to[Int]()
+}
+}
+/// The planes of one picture, all `w` by `h` art pixels: `albedo` (RGBA after the look, alpha 255 where the object is), `normal`
+/// (octahedral, 2 bytes), `depth` (16 bits, `DEPTH_PER_M` per metre around the focus, 0 where empty), `ao` and `sky` (255 open),
+/// `emissive`, `id` (the material, modulo 256) and `coverage` (the share of the four samples that hold the object, 0 to 255).
+pub struct Sprite{
+pub cam:art.Camera
+pub w:Int
+pub h:Int
+pub albedo:art.PlaneU8
+pub normal:art.PlaneU8
+pub depth:art.PlaneU16
+pub ao:art.PlaneU8
+pub sky:art.PlaneU8
+pub emissive:art.PlaneU8
+pub id:art.PlaneU8
+pub coverage:art.PlaneU8
+}
+impl art.Sprite{
+/// The depth toward the camera of pixel `x`, `y` in metres from the focus (a large negative number where empty).
+pub fn depth_m(self,x:Int,y:Int)->Float{
+let d=self.depth.at(x,y)
+if d==0{art.EMPTY}else{(d-32768).to[Float]()/art.DEPTH_PER_M}
+}
+/// The unit normal of pixel `x`, `y` (the world axes).
+pub fn normal_at(self,x:Int,y:Int)->vec.Vec3{
+art.oct_decode(self.normal.at(x,y,0),self.normal.at(x,y,1))
+}
+/// Whether the pixel holds the object.
+pub fn solid(self,x:Int,y:Int)->Bool{
+self.albedo.at(x,y,3)>0
+}
+/// How many pixels hold the object.
+pub fn solid_count(self)->Int{
+var n=0
+for k in 0..self.w*self.h{
+if self.albedo.px[k*4+3].to[Int]()>0{
+n+=1
+}
+}
+n
+}
+}
+// ---- what the looks share: the samples of an art pixel
+// The 4 samples of art pixel `(x, y)`, as indices of fragments, in the order top left, top right, bottom left, bottom right.
+fn samp(hi:art.Hi,x:Int,y:Int,k:Int)->Int{
+((y*art.SS+k/art.SS)*hi.w+x*art.SS+k%art.SS)*12
+}
+// How many samples of art pixel `(x, y)` hold the object, the greatest depth among them and whether that sample is ground; a
+// pixel outside the frame is empty.
+fn cell(hi:art.Hi,x:Int,y:Int)->(Int,Float,Bool){
+if x<0 or y<0 or x>=hi.cam.w or y>=hi.cam.h{
+return(0,art.EMPTY,false)
+}
+var n=0
+var z=art.EMPTY
+var g=false
+for k in 0..4{
+let o=art.samp(hi,x,y,k)
+if hi.data[o+11]>0.0{
+n+=1
+if hi.data[o]>z{
+z=hi.data[o]
+g=hi.data[o+11]>1.5
+}
+}
+}
+(n,z,g)
+}
+fn frag_n(hi:art.Hi,o:Int)->vec.Vec3{
+art.v3(hi.data[o+1],hi.data[o+2],hi.data[o+3])
+}
+fn frag_rgb(hi:art.Hi,o:Int)->vec.Vec3{
+art.v3(hi.data[o+4],hi.data[o+5],hi.data[o+6])
+}
+const ROW:Int=13
+// Writes the planes' bytes of one pixel into the row buffer `b` at `q`: the colour `c` (alpha `a`) and the data of the sample at
+// fragment `o`, the coverage count `n` (of 4).
+fn write_px(mut b:Buf[U8],q:Int,hi:art.Hi,o:Int,c:vec.Vec3,a:Int,n:Int){
+let k=q*art.ROW
+b[k]=art.byte(c.x).to[U8]()
+b[k+1]=art.byte(c.y).to[U8]()
+b[k+2]=art.byte(c.z).to[U8]()
+b[k+3]=a.to[U8]()
+let e=art.oct_encode(art.frag_n(hi,o))
+b[k+4]=e.0.to[U8]()
+b[k+5]=e.1.to[U8]()
+var d=(32768.0+hi.data[o]*art.DEPTH_PER_M).round().to[Int]()
+if d<1{
+d=1
+}else if d>65535{
+d=65535
+}
+b[k+6]=(d&255).to[U8]()
+b[k+7]=(d>>8).to[U8]()
+b[k+8]=art.byte(hi.data[o+7]).to[U8]()
+b[k+9]=art.byte(hi.data[o+8]).to[U8]()
+b[k+10]=art.byte(hi.data[o+9]).to[U8]()
+b[k+11]=(hi.data[o+10].to[Int]()&255).to[U8]()
+b[k+12]=(n*255/4).to[U8]()
+}
+// Rows of 13 bytes per pixel (see `write_px`) to the planes of a sprite.
+fn unpack(cam:art.Camera,rows:List[Buf[U8]])->art.Sprite{
+let w=cam.w
+let h=cam.h
+var alb=art.PlaneU8.new(w,h,4)
+var nrm=art.PlaneU8.new(w,h,2)
+var dep=art.PlaneU16.new(w,h)
+var ao=art.PlaneU8.new(w,h,1)
+var sky=art.PlaneU8.new(w,h,1)
+var em=art.PlaneU8.new(w,h,1)
+var id=art.PlaneU8.new(w,h,1)
+var cov=art.PlaneU8.new(w,h,1)
+var q=0
+for part in rows{
+for k in 0..part.len()/art.ROW{
+let o=k*art.ROW
+for c in 0..4{
+alb.px[q*4+c]=part[o+c]
+}
+nrm.px[q*2]=part[o+4]
+nrm.px[q*2+1]=part[o+5]
+dep.px[q]=(part[o+6].to[Int]()+256*part[o+7].to[Int]()).to[U16]()
+ao.px[q]=part[o+8]
+sky.px[q]=part[o+9]
+em.px[q]=part[o+10]
+id.px[q]=part[o+11]
+cov.px[q]=part[o+12]
+q+=1
+}
+}
+art.Sprite{cam:cam,w:w,h:h,albedo:alb,normal:nrm,depth:dep,ao:ao,sky:sky,emissive:em,id:id,coverage:cov}
+}
+// ---- the looks
+/// A look: what turns the picture's samples into art pixels. Make one with `art.pixel(palette)` or `art.gouache()`.
+pub struct Look{
+pub kind:Int
+pub palette:art.Palette
+pub light:art.Light
+pub paper:Bool
+pub seed:Int
+}
+/// Pixel art: for each art pixel, each solid sample of the 2x2 block picks a palette colour by `pick`, the colour most samples
+/// agree on wins (the first on a tie), and a pixel on the silhouette takes the palette colour nearest a darker shade of its own.
+/// A pixel with fewer than 2 solid samples is empty.
+pub fn pixel(palette:art.Palette)->art.Look{
+art.Look{kind:0,palette:palette,light:art.light(),paper:false,seed:1}
+}
+/// Gouache: a five-tone ramp per material (shadows lean violet, light leans warm), the tone chosen by the light with its edges
+/// broken by brush strokes laid in world space, a dark seam on the silhouette and where a thing meets the ground, a warm
+/// edge where a surface is nearer than the one up or to the left of it and a cool one where it is behind; `with_paper` adds
+/// the chalky finish.
+pub fn gouache()->art.Look{
+art.Look{kind:1,palette:art.palette_default(),light:art.light(),paper:true,seed:1}
+}
+impl art.Look{
+/// The same look lit by `l`.
+pub fn with_light(self,l:art.Light)->art.Look{
+var k=self
+k.light=l
+k
+}
+/// The same look with the paper finish (gouache) on or off.
+pub fn with_paper(self,on:Bool)->art.Look{
+var k=self
+k.paper=on
+k
+}
+/// The same look with another seed for the brush strokes and the paper.
+pub fn with_seed(self,seed:Int)->art.Look{
+var k=self
+k.seed=seed
+k
+}
+}
+fn pixel_band(hi:art.Hi,look:art.Look,b:Int)->Buf[U8]{
+let w=hi.cam.w
+let y0=b*art.ART_BAND
+let rows=if y0+art.ART_BAND<hi.cam.h{art.ART_BAND}else{hi.cam.h-y0}
+var out:Buf[U8]=Buf.new(rows*w*art.ROW)
+for ry in 0..rows{
+let y=y0+ry
+for x in 0..w{
+let q=ry*w+x
+let cn=art.cell(hi,x,y)
+if cn.0>=2{
+var picks:List[Int]=[]
+var at:List[Int]=[]
+for k in 0..4{
+let o=art.samp(hi,x,y,k)
+if hi.data[o+11]>0.0{
+let n=art.frag_n(hi,o)
+let base=art.frag_rgb(hi,o)
+let target=art.lit(look.light,n,hi.data[o+7],hi.data[o+8],base,hi.data[o+9])
+picks.push(art.pick(look.palette,target,base,hi.data[o+9]))
+at.push(o)
+}
+}
+var best=0
+var score=0
+for j in 0..picks.len(){
+var c=0
+for k in 0..picks.len(){
+if picks[k]==picks[j]{
+c+=1
+}
+}
+if c>score{
+score=c
+best=picks[j]
+}
+}
+var rep=-1
+for j in 0..picks.len(){
+if picks[j]==best and(rep<0 or hi.data[at[j]]>hi.data[rep]){
+rep=at[j]
+}
+}
+var col=look.palette.rgb[best]
+if art.cell(hi,x-1,y).0<2 or art.cell(hi,x+1,y).0<2 or art.cell(hi,x,y-1).0<2 or art.cell(hi,x,y+1).0<2{
+col=look.palette.rgb[art.nearest(look.palette,art.ink(col))]
+}
+art.write_px(mut out,q,hi,rep,col,255,cn.0)
+}else if cn.0>0{
+out[q*art.ROW+12]=(cn.0*255/4).to[U8]()
+}
+}
+}
+out
+}
+// The lighting of a fragment as a single number 0 to 1: what decides the tone of a gouache ramp.
+fn tone_light(l:art.Light,n:vec.Vec3,ao:Float,sky:Float)->Float{
+let ndl=art.mx(0.0,art.dot(n,l.dir))
+let am=art.ambient(n,ao,sky)
+art.cl01((art.luma(l.sun)*ndl+art.luma(l.sky)*am)/(art.luma(l.sun)+art.luma(l.sky)))
+}
+const COOL:vec.Vec3=vec.Vec3{x:0.17,y:0.15,z:0.34}
+const WARM:vec.Vec3=vec.Vec3{x:1.0,y:0.88,z:0.68}
+// The tone `i` (0 darkest, 4 lightest) of the ramp of colour `c`.
+fn ramp(c:vec.Vec3,i:Int)->vec.Vec3{
+if i<=0{
+art.lerp3(art.v3(c.x*0.4,c.y*0.4,c.z*0.4),art.COOL,0.36)
+}else if i==1{
+art.lerp3(art.v3(c.x*0.62,c.y*0.62,c.z*0.62),art.COOL,0.22)
+}else if i==2{
+art.lerp3(art.v3(c.x*0.86,c.y*0.86,c.z*0.86),art.COOL,0.04)
+}else if i==3{
+c
+}else{
+art.lerp3(art.v3(c.x*1.12,c.y*1.12,c.z*1.12),art.WARM,0.24)
+}
+}
+/// The brush: a number about -0.2 to 1.2 that varies in strokes (long and thin, slanted) laid on a surface at world point `w`
+/// with normal `n`: the point is flattened along the axis the normal points most along, so a stroke stays where it is when the
+/// camera turns. `scale` (art pixels per metre) sets the size of a stroke to about 14 by 3.5 pixels.
+pub fn brush(w:vec.Vec3,n:vec.Vec3,scale:Float,seed:Int)->Float{
+let ax=art.ab(n.x)
+let ay=art.ab(n.y)
+let az=art.ab(n.z)
+var u=w.x
+var v=w.z
+if not(ay>=ax and ay>=az){
+if ax>=az{
+u=w.z
+v=w.y
+}else{
+u=w.x
+v=w.y
+}
+}
+let a=(u*0.84+v*0.54)*scale
+let b=(-u*0.54+v*0.84)*scale
+let t=noise.value2(a/14.0,b/3.5,seed)*0.7+noise.value2(a/6.0+3.0,b/1.5+7.0,seed+1)*0.3
+(t-0.5)*2.4+0.5
+}
+fn gouache_band(hi:art.Hi,look:art.Look,b:Int)->Buf[U8]{
+let w=hi.cam.w
+let y0=b*art.ART_BAND
+let rows=if y0+art.ART_BAND<hi.cam.h{art.ART_BAND}else{hi.cam.h-y0}
+var out:Buf[U8]=Buf.new(rows*w*art.ROW)
+let edge=1.5/hi.cam.scale
+for ry in 0..rows{
+let y=y0+ry
+for x in 0..w{
+let q=ry*w+x
+let me=art.cell(hi,x,y)
+if me.0>=2{
+var sum=art.v3(0.0,0.0,0.0)
+var rep=-1
+for k in 0..4{
+let o=art.samp(hi,x,y,k)
+if hi.data[o+11]>0.0{
+let n=art.frag_n(hi,o)
+let base=art.frag_rgb(hi,o)
+let p=hi.cam.unproject((x*art.SS+k%art.SS).to[Float]()/2.0+0.25,(y*art.SS+k/art.SS).to[Float]()/2.0+0.25,hi.data[o])
+let l=art.tone_light(look.light,n,hi.data[o+7],hi.data[o+8])
+let band=art.cl(((l*4.4+0.2+(art.brush(p,n,hi.cam.scale,look.seed)-0.5)*0.55)).floor(),0.0,4.0).to[Int]()
+let g=art.ramp(base,band)
+let e=hi.data[o+9]
+let c=art.v3(g.x*(1.0-e)+base.x*e*1.3,g.y*(1.0-e)+base.y*e*1.3,g.z*(1.0-e)+base.z*e*1.3)
+sum=art.v3(sum.x+c.x,sum.y+c.y,sum.z+c.z)
+if rep<0 or hi.data[o]>hi.data[rep]{
+rep=o
+}
+}
+}
+let inv=1.0/me.0.to[Float]()
+var c=art.v3(sum.x*inv,sum.y*inv,sum.z*inv)
+if not me.2{
+let u=art.cell(hi,x,y-1)
+let d=art.cell(hi,x,y+1)
+let l=art.cell(hi,x-1,y)
+let r=art.cell(hi,x+1,y)
+if u.2 or d.2 or l.2 or r.2 or u.0<2 or d.0<2 or l.0<2 or r.0<2{
+c=art.v3(c.x*0.7,c.y*0.68,c.z*0.78)
+}else if me.1>u.1+edge or me.1>l.1+edge{
+c=art.v3(c.x+(art.WARM.x-c.x)*0.26,c.y+(art.WARM.y-c.y)*0.26,c.z+(art.WARM.z-c.z)*0.2)
+}else if r.1>me.1+edge or d.1>me.1+edge{
+c=art.v3(c.x*0.76,c.y*0.74,c.z*0.84)
+}
+}
+if look.paper{
+let lu=art.luma(c)
+let n=(noise.unit2(x,y,look.seed)-0.5)*10.0/255.0
+let spark=if noise.unit2(x*7+3,y*7+3,look.seed+1)>0.997{1.04}else{1.0}
+c=art.v3((c.x+(lu-c.x)*0.1+n*1.4*lu)*spark,(c.y+(lu-c.y)*0.1+n*1.4*lu)*spark,(c.z+(lu-c.z)*0.1+n*1.4*lu)*spark)
+}
+art.write_px(mut out,q,hi,rep,c,255,me.0)
+}else if me.0>0{
+out[q*art.ROW+12]=(me.0*255/4).to[U8]()
+}
+}
+}
+out
+}
+/// The sprite of a picture in a look, on all cores (the same bytes for any number of threads).
+pub fn look(hi:art.Hi,look:art.Look)->art.Sprite!async{
+let nb=(hi.cam.h+art.ART_BAND-1)/art.ART_BAND
+if look.kind==0{
+art.unpack(hi.cam,art.indices(nb).par_map(|b|art.pixel_band(hi,look,b)))
+}else{
+art.unpack(hi.cam,art.indices(nb).par_map(|b|art.gouache_band(hi,look,b)))
+}
+}
+/// `look` on one thread, the same bytes.
+pub fn look_serial(hi:art.Hi,look:art.Look)->art.Sprite{
+let nb=(hi.cam.h+art.ART_BAND-1)/art.ART_BAND
+if look.kind==0{
+art.unpack(hi.cam,art.indices(nb).map(|b|art.pixel_band(hi,look,b)))
+}else{
+art.unpack(hi.cam,art.indices(nb).map(|b|art.gouache_band(hi,look,b)))
+}
+}
+/// The sprite of baked surfels from `cam`: `render` and `look`.
+pub fn bake(cam:art.Camera,s:surf.Surfels,mats:art.Materials,look:art.Look)->art.Sprite!async{
+art.look(art.render(cam,s,mats),look)
+}
+/// `bake` on one thread, the same bytes.
+pub fn bake_serial(cam:art.Camera,s:surf.Surfels,mats:art.Materials,look:art.Look)->art.Sprite{
+art.look_serial(art.render_serial(cam,s,mats),look)
+}
+// ---- sheets: every direction of every pose
+/// The frames of an animated object: `frames[pose * dirs + dir]`, each `w` by `h` art pixels.
+pub struct Sheet{
+pub dirs:Int
+pub poses:Int
+pub w:Int
+pub h:Int
+pub frames:List[art.Sprite]
+}
+impl art.Sheet{
+/// The frame of `pose` seen from direction `dir`.
+pub fn frame(self,pose:Int,dir:Int)->art.Sprite{
+self.frames[pose*self.dirs+dir]
+}
+}
+/// The frames of the object `obj_fn(pose)` for every pose (a list of numbers: angles, a phase; whatever `obj_fn` reads) from
+/// every direction of `cam`: surfels of spacing `cell` baked alone (no ground, a sky straight up), drawn with `mats` in `look`.
+/// All the frames have the size of the frame that holds every pose from every direction, the middle of their bounds at its
+/// centre. Bones are not here: `obj_fn` builds the posed solid (`Sdf` transforms of the parts) itself.
+pub fn sheet(obj_fn:|List[Float]|->sdf.Sdf,poses:List[List[Float]],cam:art.Camera,look:art.Look,mats:art.Materials,cell:Float)->art.Sheet!async
+requires not poses.is_empty()
+{
+var objs:List[sdf.Sdf]=[]
+var bb=obj_fn(poses[0]).bounds()
+for p in poses{
+let o=obj_fn(p)
+bb=bb.merge(o.bounds())
+objs.push(o)
+}
+let fc=art.fit(cam,bb,2)
+var frames:List[art.Sprite]=[]
+for o in objs{
+let sc=surf.Scene.new().add(o)
+let s=sc.surfels(cell,1).bake(sc)
+for d in 0..cam.dirs{
+frames.push(art.bake(fc.facing(d),s,mats,look))
+}
+}
+art.Sheet{dirs:cam.dirs,poses:poses.len(),w:fc.w,h:fc.h,frames:frames}
+}
+/// `sheet` on one thread, the same bytes.
+pub fn sheet_serial(obj_fn:|List[Float]|->sdf.Sdf,poses:List[List[Float]],cam:art.Camera,look:art.Look,mats:art.Materials,cell:Float)->art.Sheet
+requires not poses.is_empty()
+{
+var objs:List[sdf.Sdf]=[]
+var bb=obj_fn(poses[0]).bounds()
+for p in poses{
+let o=obj_fn(p)
+bb=bb.merge(o.bounds())
+objs.push(o)
+}
+let fc=art.fit(cam,bb,2)
+var frames:List[art.Sprite]=[]
+for o in objs{
+let sc=surf.Scene.new().add(o)
+let s=sc.surfels_serial(cell,1).bake_serial(sc)
+for d in 0..cam.dirs{
+frames.push(art.bake_serial(fc.facing(d),s,mats,look))
+}
+}
+art.Sheet{dirs:cam.dirs,poses:poses.len(),w:fc.w,h:fc.h,frames:frames}
+}
+// ---- pictures to look at
+/// The paper colour of the gouache look (a warm off-white).
+pub fn paper()->vec.Vec3{
+art.v3(0.94,0.906,0.83)
+}
+/// The albedo planes of the sprites laid out `cols` to a row over `bg`, each pixel `zoom` pixels wide, `pad` pixels between.
+pub fn contact(sprites:List[art.Sprite],cols:Int,zoom:Int,pad:Int,bg:vec.Vec3)->png.Image
+requires not sprites.is_empty() and cols>0 and zoom>0
+{
+let sw=sprites[0].w
+let sh=sprites[0].h
+let rows=(sprites.len()+cols-1)/cols
+let w=cols*(sw*zoom+pad)+pad
+let h=rows*(sh*zoom+pad)+pad
+var img=png.Image.new(w,h)
+for k in 0..w*h{
+img.rgba[k*4]=art.byte(bg.x).to[U8]()
+img.rgba[k*4+1]=art.byte(bg.y).to[U8]()
+img.rgba[k*4+2]=art.byte(bg.z).to[U8]()
+img.rgba[k*4+3]=255.to[U8]()
+}
+for i in 0..sprites.len(){
+let s=sprites[i]
+let ox=pad+(i%cols)*(sw*zoom+pad)
+let oy=pad+(i/cols)*(sh*zoom+pad)
+for y in 0..s.h{
+for x in 0..s.w{
+let a=s.albedo.at(x,y,3)
+if a>0{
+for dy in 0..zoom{
+for dx in 0..zoom{
+let k=((oy+y*zoom+dy)*w+ox+x*zoom+dx)*4
+img.rgba[k]=s.albedo.px[(y*s.w+x)*4]
+img.rgba[k+1]=s.albedo.px[(y*s.w+x)*4+1]
+img.rgba[k+2]=s.albedo.px[(y*s.w+x)*4+2]
+}
+}
+}
+}
+}
+}
+img
+}
+/// One plane of a sprite as a picture (`zoom` pixels per pixel, empty pixels black): `"albedo"`, `"normal"` (the world normal as
+/// colour), `"depth"` (near is light), `"ao"`, `"sky"`, `"emissive"`, `"id"` or `"coverage"`.
+pub fn view(s:art.Sprite,plane:Str,zoom:Int)->png.Image
+requires zoom>0
+{
+var img=png.Image.new(s.w*zoom,s.h*zoom)
+var dmin=65535
+var dmax=0
+for k in 0..s.w*s.h{
+let d=s.depth.px[k].to[Int]()
+if d>0{
+dmin=if d<dmin{d}else{dmin}
+dmax=if d>dmax{d}else{dmax}
+}
+}
+for y in 0..s.h{
+for x in 0..s.w{
+var c=art.v3(0.0,0.0,0.0)
+let q=y*s.w+x
+if s.albedo.at(x,y,3)>0{
+if plane=="albedo"{
+c=art.v3(s.albedo.at(x,y,0).to[Float]()/255.0,s.albedo.at(x,y,1).to[Float]()/255.0,s.albedo.at(x,y,2).to[Float]()/255.0)
+}else if plane=="normal"{
+let n=s.normal_at(x,y)
+c=art.v3(n.x*0.5+0.5,n.y*0.5+0.5,n.z*0.5+0.5)
+}else if plane=="depth"{
+let t=(s.depth.at(x,y)-dmin).to[Float]()/(art.mx((dmax-dmin).to[Float](),1.0))
+c=art.v3(0.1+0.9*t,0.1+0.9*t,0.1+0.9*t)
+}else if plane=="ao"{
+let t=s.ao.px[q].to[Float]()/255.0
+c=art.v3(t,t,t)
+}else if plane=="sky"{
+let t=s.sky.px[q].to[Float]()/255.0
+c=art.v3(t,t,t)
+}else if plane=="emissive"{
+let t=s.emissive.px[q].to[Float]()/255.0
+c=art.v3(t,t,t)
+}else if plane=="id"{
+let m=s.id.px[q].to[Int]()
+c=art.v3(((m*97)%256).to[Float]()/255.0,((m*57+80)%256).to[Float]()/255.0,((m*37+160)%256).to[Float]()/255.0)
+}else{
+let t=s.coverage.px[q].to[Float]()/255.0
+c=art.v3(t,t,t)
+}
+}else if plane=="coverage"{
+let t=s.coverage.px[q].to[Float]()/255.0
+c=art.v3(t,t,t)
+}
+for dy in 0..zoom{
+for dx in 0..zoom{
+let k=((y*zoom+dy)*s.w*zoom+x*zoom+dx)*4
+img.rgba[k]=art.byte(c.x).to[U8]()
+img.rgba[k+1]=art.byte(c.y).to[U8]()
+img.rgba[k+2]=art.byte(c.z).to[U8]()
+img.rgba[k+3]=255.to[U8]()
+}
+}
+}
+}
+img
+}
