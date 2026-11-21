@@ -393,7 +393,7 @@ fn jobs_run_the_tests_in_parallel_and_report_in_order() {
     let want = untimed(&one.stdout);
     for jobs in [vec!["--jobs", "2"], vec!["--jobs=4"], vec!["-j", "16"]] {
         let many = common::siq_in(&app, &[&["test"][..], &jobs].concat());
-        assert_eq!(many.status, 1, "{jobs:?}: {}", many.stdout);
+        assert_eq!(many.status, 1, "{jobs:?}: {}{}", many.stdout, many.stderr);
         assert_eq!(untimed(&many.stdout), want, "{jobs:?}");
     }
     // A filter and the JSON report come out the same way.

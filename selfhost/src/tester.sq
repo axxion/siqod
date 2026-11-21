@@ -5,6 +5,7 @@ use std.time
 use std.task
 use pkg.build
 use pkg.changed
+use pkg.codegen
 use pkg.diag
 use pkg.front
 use pkg.host
@@ -114,11 +115,21 @@ whole:Bool
 ids:List[Int]
 file:Str
 next:Atomic[Int]
+gate:Shared[Int]
+// Whether the workers build one at a time (see `work`).
+one_at_a_time:Bool
 }
 // One worker: builds the program, then takes the next test from the shared counter until there are none.
 fn work(j:Job)->List[(Int,Ran)]!io!fs!env!time!net!unsafe!ffi{
 var out:List[(Int,Ran)]=[]
-let built=front.program_diag_in(j.main,build.std_dir(j.stddir),true,true,j.passes,j.whole)
+// Two threads building at the same time corrupt each other on macOS (AArch64: `invalid memory access` and `index out of
+// bounds` in the lowering, in a third of the runs of two workers; x86-64 Windows and Linux never showed it), so there the builds
+// go through a lock one after the other: the tests still run side by side.
+let built=if j.one_at_a_time{
+j.gate.read(|_n|front.program_diag_in(j.main,build.std_dir(j.stddir),true,true,j.passes,j.whole))
+}else{
+front.program_diag_in(j.main,build.std_dir(j.stddir),true,true,j.passes,j.whole)
+}
 match built{
 ok(checked)=>{
 let p=checked.0
@@ -146,7 +157,7 @@ out.push(run_one(mut it,main_path,p.5[id]))
 }
 return out
 }
-let job=Job{main:main_path,stddir:stddir,passes:passes,whole:whole,ids:ids,file:main_path,next:Atomic.new(0)}
+let job=Job{main:main_path,stddir:stddir,passes:passes,whole:whole,ids:ids,file:main_path,next:Atomic.new(0),gate:Shared.new(0),one_at_a_time:build.host_target()==codegen.TARGET_MACOS}
 let n=if jobs<ids.len(){jobs}else{ids.len()}
 task.pool(n)
 let parts=task.scope(|s|{
