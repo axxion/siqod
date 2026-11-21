@@ -481,10 +481,10 @@ fn tasks_run_on_several_threads() {
     on_threads("threads_http", include_str!("lib/http_keepalive.sq"), "1 answer 1, answer 2, answer 3\n2 answer 1, answer 2\n2 answers (true true), closed: true\n40 of 40\ntrue\nPUT 5000 chunked, GET 0 -, POST /e go\nNet(Timeout)\n");
 }
 
-/// The `main` task stays on the thread that began `main` on a pool (`SIQ_THREADS`): a window belongs to its thread (on Windows a call
+/// The `main` task stays on the thread that began `main` on a pool (`SIQ_THREADS`) once `task.sys_pin_main()` was called, as `window.open` does: a window belongs to its thread (on Windows a call
 /// such as `SetWindowTextW` from another thread waits for the owner to pump messages, so `examples/art/village_win` hung in about one
 /// run in five on 2 or more threads, with no frame at all some times). The program joins tasks and sleeps 300 times and asks the system
-/// for its thread's id (`GetCurrentThreadId`, `pthread_self`, `/proc/thread-self/stat`) each time.
+/// for its thread's id (`GetCurrentThreadId`, `pthread_self`) each time; Windows and macOS only.
 #[test]
 fn the_main_task_stays_on_its_thread_on_a_pool() {
     let (head, ask, caps) = if cfg!(windows) {
@@ -492,10 +492,11 @@ fn the_main_task_stays_on_its_thread_on_a_pool() {
     } else if cfg!(target_os = "macos") {
         ("extern \"c\" {\n    fn pthread_self() -> I64\n}\n", "unsafe { pthread_self().to[Int]() }", "!io !async !ffi !unsafe")
     } else {
-        ("use std.fs\n", "fs.read_text(\"/proc/thread-self/stat\").unwrap_or(\"0\").split(\" \")[0].parse_int().unwrap_or(0)", "!io !async !fs")
+        // Linux: the runtime reads a file by its size (zero for `/proc`), and a program that links C (`gettid`) runs on one thread: no way to ask.
+        return;
     };
     let src = format!(
-        "use std.io\nuse std.task\n{head}\nfn work(n: Int) -> Int {{\n    var t = 0\n    for i in 0..n {{\n        t = (t + i * i) % 1000003\n    }}\n    t\n}}\n\nfn thread() -> Int {caps} {{\n    {ask}\n}}\n\npub fn main() {caps} {{\n    let me = thread()\n    var moved = 0\n    var sum = 0\n    for _round in 0..300 {{\n        sum += task.scope(|s| [1, 2, 3, 4].map(|n| s.spawn(|| work(n * 3000))).map(|h| h.join()).sum())\n        task.sleep(1)\n        if thread() != me {{\n            moved += 1\n        }}\n    }}\n    io.print(\"moved {{moved}} {{me > 0}} {{sum > 0}}\")\n}}\n"
+        "use std.io\nuse std.task\n{head}\nfn work(n: Int) -> Int {{\n    var t = 0\n    for i in 0..n {{\n        t = (t + i * i) % 1000003\n    }}\n    t\n}}\n\nfn thread() -> Int {caps} {{\n    {ask}\n}}\n\npub fn main() {caps} {{\n    task.sys_pin_main()\n    let me = thread()\n    var moved = 0\n    var sum = 0\n    for _round in 0..300 {{\n        sum += task.scope(|s| [1, 2, 3, 4].map(|n| s.spawn(|| work(n * 3000))).map(|h| h.join()).sum())\n        task.sleep(1)\n        if thread() != me {{\n            moved += 1\n        }}\n    }}\n    io.print(\"moved {{moved}} {{me > 0}} {{sum > 0}}\")\n}}\n"
     );
     let path = exe("threads_main_pinned", &src);
     for threads in ["2", "8"] {

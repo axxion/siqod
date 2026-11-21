@@ -244,6 +244,12 @@ head:Int
 started:Int
 helpers:List[Int]
 everywhere:Bool
+/// The thread (`sys_worker`) task 0 may run on, -1: any. 0 at first (the main one runs `main` to its first wait); `hard` once a program
+/// pinned it (`sys_pin_main`: a window belongs to the thread that made it), else the first end of a step of task 0 lets it go.
+pin:Int
+hard:Bool
+/// The idle thread that looks at the sockets every few milliseconds while others sleep (-1: none).
+watcher:Int
 pooled:List[Bool]
 /// Per task: whether it was cancelled, and how to release its frame; per scope the task that opened it
 /// (-1: the host).
@@ -311,7 +317,7 @@ clock:|task.Turn,Int|->Int
 }
 const DEADLOCK="deadlock: every task is waiting"
 fn sys_fresh()->task.Sched{
-task.Sched{current:task.sys_zeros(65),running:0,deadlock:false,started:0,helpers:[],everywhere:false,pooled:[false],cancelled:[false],drop:[|_w,_k|{}],owner:[],guest:false,stopping:false,driving:false,poked:false,waker:|_k|{},host_scope:-1,externals:0,ready:[],head:0,active:[false],frame:[0],step:[|w,_k|w],release:[|_w,_k|{}],result:[0],done:[false],failed:[false],joined:[true],waiting:[false],scope:[-1],next:[-1],joiners:[-1],sibling:[-1],first:[],last:[],count:[],closed:[],receivers:[],cap:[],senders:[],value:[],link:[],free:-1,open:[],closers:[],oldest:[],newest:[],activity:-1,io:[],sockets:[],timers:[],until:[],clock:|_k,_ms|0}
+task.Sched{current:task.sys_zeros(65),running:0,deadlock:false,started:0,helpers:[],everywhere:false,pin:0,hard:false,watcher:-1,pooled:[false],cancelled:[false],drop:[|_w,_k|{}],owner:[],guest:false,stopping:false,driving:false,poked:false,waker:|_k|{},host_scope:-1,externals:0,ready:[],head:0,active:[false],frame:[0],step:[|w,_k|w],release:[|_w,_k|{}],result:[0],done:[false],failed:[false],joined:[true],waiting:[false],scope:[-1],next:[-1],joiners:[-1],sibling:[-1],first:[],last:[],count:[],closed:[],receivers:[],cap:[],senders:[],value:[],link:[],free:-1,open:[],closers:[],oldest:[],newest:[],activity:-1,io:[],sockets:[],timers:[],until:[],clock:|_k,_ms|0}
 }
 fn sys_zeros(n:Int)->List[Int]{
 var out:List[Int]=[]
@@ -399,6 +405,18 @@ after.helpers.push(h)
 task.sys_put(own after)
 }
 }
+/// Keeps task 0 (the `main` of the program) on the thread it runs on now, whatever pool is asked for (`SIQ_THREADS=n`, `task.pool(n)`): `window.open`
+/// does, as a window belongs to its thread (a call from another thread, `SetWindowTextW` for one, waits for the owner to pump its messages, which it
+/// does not while it is idle in the scheduler, and AppKit wants the main thread). Nothing without threads.
+pub fn sys_pin_main(){
+if task.sys_threads()<2{
+return
+}
+var st=task.sys_state()
+st.pin=task.sys_worker()
+st.hard=true
+task.sys_put_idle(own st)
+}
 /// Runs every task on `n` threads (the main one included) instead of one, in no fixed order: a pool for
 /// programs whose tasks do not depend on the order they run in. `SIQ_THREADS=n` in the environment decides
 /// instead when it is set (`SIQ_THREADS=1`: no threads at all). The interpreter, `wasm` and `freestanding`
@@ -441,26 +459,16 @@ continue
 }
 }
 var next=-1
-if me==0{
-if s.head<s.ready.len(){
-next=s.ready[s.head]
-s.head+=1
-if s.head==s.ready.len(){
-s.ready.clear()
-s.head=0
-}
-}else if s.running==0{
-// Every task waits: task 0 is resumed to fail.
-s.deadlock=true
-next=0
-}
-}else{
+// A thread of a pool takes any task, the others only the tasks of the helpers; task 0 (the `main` of the program) only on the thread
+// it is pinned to: the main thread for its first step (the others of a pool would take it at once), then the thread that made a
+// window (`sys_pin_main`) or any, as a window belongs to its thread.
+let any=me==0 or s.everywhere
+let mine=s.pin<0 or s.pin==me
 var at=s.head
 while at<s.ready.len(){
-// Task 0 (the `main` of the program) runs on the main thread only, whatever pool was asked for: the system's windows, and
-// the program's own thread-bound state, belong to the thread that began `main`.
-if s.pooled[s.ready[at]]or(s.everywhere and s.ready[at]!=0){
-next=s.ready[at]
+let t=s.ready[at]
+if(if t==0{any and mine}else{any or s.pooled[t]}){
+next=t
 if at==s.head{
 s.head+=1
 if s.head==s.ready.len(){
@@ -474,12 +482,37 @@ break
 }
 at+=1
 }
+if next<0 and any and mine and s.head>=s.ready.len()and s.running==0{
+// Every task waits: task 0 is resumed to fail.
+s.deadlock=true
+next=0
 }
 if next<0{
 // The tasks that can run run on other threads: wait for one of them to make another ready. The wake count is read while the scheduler
 // is held, so a wake that comes after the word is let go is not missed (`sys_wait` returns at once when the count moved).
 let gen=task.sys_wake_gen()
-let timed=whole and(s.io.len()>0 or s.timers.len()>0)
+// How long to sleep at most. Nothing to watch: a second, for safety only (no wake is known to be lost). Times only: until the first
+// one, when this thread wakes the task. Sockets cannot be waited for with the wake count: one idle thread looks every 4 ms, the others
+// every 16 (a thread that runs a long step does not look, and they must not wait for it).
+var nanos=1000000000
+if whole and s.io.len()>0{
+if s.watcher<0 or s.watcher==me{
+s.watcher=me
+nanos=4000000
+}else{
+nanos=16000000
+}
+}else if whole and s.timers.len()>0{
+let clock=s.clock
+let now=clock(task.Turn.Step,0)
+var first=s.until[0]
+for u in s.until{
+if u<first{
+first=u
+}
+}
+nanos=if first-now<1000000{1000000}else if first-now>nanos{nanos}else{first-now}
+}
 task.sys_put_idle(own s)
 waits+=1
 if waits<64{
@@ -488,13 +521,15 @@ task.sys_idle()
 // Up to a millisecond between looks at first.
 task.sys_pause((waits-63)*100000)
 }else{
-// Idle for a few milliseconds: sleep until whoever makes a task ready wakes every idle thread (`sys_put`), a futex or its like. A thread
-// that watches times and sockets also looks every 4 ms; any other waits a second at most, for safety only (no wake is known to be lost).
-task.sys_wait(gen,if timed{4000000}else{1000000000})
+// Idle for a few milliseconds: sleep until whoever makes a task ready wakes every idle thread (`sys_put`), a futex or its like.
+task.sys_wait(gen,nanos)
 }
 continue
 }
 waits=0
+if s.watcher==me{
+s.watcher=-1
+}
 task.sys_run(me,own s,next)
 }
 }
@@ -514,6 +549,9 @@ let r=if next==0{step(w,task.Turn.Step)}else{task.sys_try_step(step,w,task.Turn.
 var t=task.sys_state()
 t.running-=1
 t.active[next]=false
+if next==0 and not t.hard{
+t.pin=-1
+}
 if t.cancelled[next]{
 // Cancelled while the step ran: what it left, a frame or a result, is released.
 let drop=t.drop[next]
