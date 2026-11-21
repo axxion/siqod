@@ -1,0 +1,1065 @@
+// i18n: localization without ICU (5.12g). Message catalogs in the syntax of ICU MessageFormat's everyday subset (`{name}`, `{n, number}`,
+// `{n, plural, =0 {none} one {# item} other {# items}}`, `selectordinal`, `select`, `#`, `offset:`, apostrophe quoting), the plural rules of
+// CLDR for 47 languages (Turkish: `one` for 1, `other` for the rest), decimal and thousands separators of the language, upper and
+// lower case with the Turkish and Azeri dotted and dotless i, locale negotiation (`tr-TR` finds `tr`, the default language is the last
+// resort) and `Accept-Language`. Locales are language tags (`tr`, `pt-BR`, `zh_Hans`); the language is the part before `-` or `_`, in lower case; regions
+// and scripts only matter to the catalog lookup. Arguments are texts (a number is written `"{n}"`), so `1.0` and `1` stay different for the
+// plural rules of the languages that look at the fraction digits.
+
+/// Why a catalog could not be read.
+@derive(Eq,Show)
+pub enum Err{
+/// A message that does not parse: (its key, what was wrong).
+Syntax(Str,Str)
+/// The JSON of a catalog is not valid or has a value that is not text or an object: why.
+Json(Str)
+}
+/// The plural categories of CLDR.
+@derive(Eq,Show)
+pub enum Category{
+Zero
+One
+Two
+Few
+Many
+Other
+}
+impl i18n.Category{
+/// `zero`, `one`, `two`, `few`, `many` or `other`: the names the selectors of a message use.
+pub fn name(self)->Str{
+match self{
+Zero=>"zero"
+One=>"one"
+Two=>"two"
+Few=>"few"
+Many=>"many"
+Other=>"other"
+}
+}
+}
+// ---------------------------------------------------------------- locales
+/// The language of a locale tag: `tr` of `tr-TR`, `pt` of `pt_BR`, in lower case.
+pub fn lang(locale:Str)->Str{
+let l=locale.trim().lower()
+var end=l.len()
+let cs=l.chars()
+for i in 0..cs.len(){
+if cs[i]=='-' or cs[i]=='_'{
+end=i
+break
+}
+}
+l[0..end]
+}
+fn norm(locale:Str)->Str{
+locale.trim().lower().replace("_","-")
+}
+/// The locale of `available` that suits a person who asks for `wanted` (best first): the first wish that is there (`tr-tr` is `tr-TR`) or whose
+/// language is (`tr-TR` finds `tr`; `pt` finds `pt-BR`), else `default`.
+pub fn negotiate(wanted:List[Str],available:List[Str],default:Str)->Str{
+for w in wanted{
+let n=i18n.norm(w)
+for a in available{
+if i18n.norm(a)==n{
+return a
+}
+}
+let l=i18n.lang(w)
+for a in available{
+if i18n.norm(a)==l{
+return a
+}
+}
+for a in available{
+if i18n.lang(a)==l{
+return a
+}
+}
+}
+default
+}
+/// The tags of an `Accept-Language` header, the most wanted first (`q` weights; `q=0` and `*` are dropped): `"tr-TR,tr;q=0.9,en;q=0.8"`.
+pub fn parse_accept_language(header:Str)->List[Str]{
+var items:List[(Int,Int,Str)]=[]
+var k=0
+for part in header.split(","){
+let bits=part.split(";")
+let tag=bits[0].trim()
+if tag==""or tag=="*"{
+continue
+}
+var q=1.0
+for b in bits.drop(1){
+let t=b.trim()
+match t.strip_prefix("q="){
+some(v)=>{
+q=v.trim().parse_float().unwrap_or(0.0)
+}
+none=>{}
+}
+}
+if q>0.0{
+items.push((-(q*1000.0).round().to[Int](),k,tag))
+}
+k+=1
+}
+items.sort()
+items.map(|x|x.2)
+}
+// ---------------------------------------------------------------- plural rules
+// The operands of CLDR for a number written as text: `i` the integer digits, `v` the number of fraction digits written, `f` the fraction
+// digits as a number, `t` the same without trailing zeros; `ni` is the value when it has no fraction (all zeros), else -1.
+struct Ops{
+i:Int
+v:Int
+f:Int
+t:Int
+ni:Int
+}
+fn ops_of(x:Str)->Opt[i18n.Ops]{
+var s=x.trim()
+if s.starts_with("-")or s.starts_with("+"){
+s=s[1..s.len()]
+}
+let parts=s.split(".")
+if parts.len()>2 or parts[0]==""and(parts.len()==1 or parts[1]==""){
+return none
+}
+let ip=parts[0]
+let fp=if parts.len()==2{parts[1]}else{""}
+for c in ip.chars(){
+if not c.is_digit(){
+return none
+}
+}
+for c in fp.chars(){
+if not c.is_digit(){
+return none
+}
+}
+let ilen=ip.len()
+let ii=if ilen==0{0}else if ilen>18{ip[ilen-18..ilen].parse_int().unwrap_or(0)}else{ip.parse_int().unwrap_or(0)}
+let flen=fp.len()
+let ff=if flen==0{0}else if flen>18{fp[0..18].parse_int().unwrap_or(0)}else{fp.parse_int().unwrap_or(0)}
+var tt=fp
+while tt.ends_with("0"){
+tt=tt[0..tt.len()-1]
+}
+let tn=if tt.len()==0{0}else if tt.len()>18{tt[0..18].parse_int().unwrap_or(0)}else{tt.parse_int().unwrap_or(0)}
+some(i18n.Ops{i:ii,v:flen,f:ff,t:tn,ni:if ff==0{ii}else{-1}})
+}
+fn has(xs:List[Str],x:Str)->Bool{
+xs.contains(x)
+}
+// `x` is one of the values of `lo..=hi`.
+fn within(x:Int,lo:Int,hi:Int)->Bool{
+x>=lo and x<=hi
+}
+fn plural_ops(l:Str,o:i18n.Ops)->i18n.Category{
+let i=o.i
+let v=o.v
+let ni=o.ni
+let one_i=i==1 and v==0
+if i18n.has(["ja","zh","ko","vi","th","id","ms"],l){
+return i18n.Category.Other
+}
+if i18n.has(["en","de","nl","sv","fi","et","gl","ur"],l){
+return if one_i{i18n.Category.One}else{i18n.Category.Other}
+}
+let million=v==0 and i!=0 and i%1000000==0
+if i18n.has(["it","ca"],l){
+if one_i{
+return i18n.Category.One
+}
+return if million{i18n.Category.Many}else{i18n.Category.Other}
+}
+if l=="es"{
+if ni==1{
+return i18n.Category.One
+}
+return if million{i18n.Category.Many}else{i18n.Category.Other}
+}
+if l=="fr"{
+if i==0 or i==1{
+return i18n.Category.One
+}
+return if million{i18n.Category.Many}else{i18n.Category.Other}
+}
+if l=="pt"{
+if i==0 or i==1{
+return i18n.Category.One
+}
+return if million{i18n.Category.Many}else{i18n.Category.Other}
+}
+if i18n.has(["tr","hu","el","bg","az","nb","no","nn"],l){
+return if ni==1{i18n.Category.One}else{i18n.Category.Other}
+}
+if l=="da"{
+return if ni==1 or(o.t!=0 and(i==0 or i==1)){i18n.Category.One}else{i18n.Category.Other}
+}
+if l=="is"{
+return if(o.t==0 and i%10==1 and i%100!=11)or(o.t%10==1 and o.t%100!=11){i18n.Category.One}else{i18n.Category.Other}
+}
+if i18n.has(["hi","bn","fa"],l){
+return if i==0 or ni==1{i18n.Category.One}else{i18n.Category.Other}
+}
+if i18n.has(["ru","uk"],l){
+if v==0 and i%10==1 and i%100!=11{
+return i18n.Category.One
+}
+if v==0 and i18n.within(i%10,2,4)and not i18n.within(i%100,12,14){
+return i18n.Category.Few
+}
+if v==0{
+return i18n.Category.Many
+}
+return i18n.Category.Other
+}
+if l=="pl"{
+if one_i{
+return i18n.Category.One
+}
+if v==0 and i18n.within(i%10,2,4)and not i18n.within(i%100,12,14){
+return i18n.Category.Few
+}
+if v==0{
+return i18n.Category.Many
+}
+return i18n.Category.Other
+}
+if i18n.has(["cs","sk"],l){
+if one_i{
+return i18n.Category.One
+}
+if v==0 and i18n.within(i,2,4){
+return i18n.Category.Few
+}
+return if v!=0{i18n.Category.Many}else{i18n.Category.Other}
+}
+if l=="ro"{
+if one_i{
+return i18n.Category.One
+}
+if v!=0 or ni==0 or(ni!=1 and ni>=0 and i18n.within(ni%100,1,19)){
+return i18n.Category.Few
+}
+return i18n.Category.Other
+}
+if l=="ar"{
+if ni==0{
+return i18n.Category.Zero
+}
+if ni==1{
+return i18n.Category.One
+}
+if ni==2{
+return i18n.Category.Two
+}
+if ni>=0 and i18n.within(ni%100,3,10){
+return i18n.Category.Few
+}
+if ni>=0 and i18n.within(ni%100,11,99){
+return i18n.Category.Many
+}
+return i18n.Category.Other
+}
+if l=="he"{
+if one_i or(i==0 and v!=0){
+return i18n.Category.One
+}
+return if i==2 and v==0{i18n.Category.Two}else{i18n.Category.Other}
+}
+if l=="lt"{
+if ni>=0 and ni%10==1 and not i18n.within(ni%100,11,19){
+return i18n.Category.One
+}
+if ni>=0 and i18n.within(ni%10,2,9)and not i18n.within(ni%100,11,19){
+return i18n.Category.Few
+}
+return if o.f!=0{i18n.Category.Many}else{i18n.Category.Other}
+}
+if l=="lv"{
+if(ni>=0 and(ni%10==0 or i18n.within(ni%100,11,19)))or(v==2 and i18n.within(o.f%100,11,19)){
+return i18n.Category.Zero
+}
+if(ni>=0 and ni%10==1 and ni%100!=11)or(v==2 and o.f%10==1 and o.f%100!=11)or(v!=2 and o.f%10==1){
+return i18n.Category.One
+}
+return i18n.Category.Other
+}
+if l=="sl"{
+if v==0 and i%100==1{
+return i18n.Category.One
+}
+if v==0 and i%100==2{
+return i18n.Category.Two
+}
+if(v==0 and i18n.within(i%100,3,4))or v!=0{
+return i18n.Category.Few
+}
+return i18n.Category.Other
+}
+if i18n.has(["hr","sr","bs"],l){
+if(v==0 and i%10==1 and i%100!=11)or(o.f%10==1 and o.f%100!=11){
+return i18n.Category.One
+}
+if(v==0 and i18n.within(i%10,2,4)and not i18n.within(i%100,12,14))or(i18n.within(o.f%10,2,4)and not i18n.within(o.f%100,12,14)){
+return i18n.Category.Few
+}
+return i18n.Category.Other
+}
+i18n.Category.Other
+}
+/// The plural category of the number `n` in the language of `locale`.
+pub fn plural(locale:Str,n:Int)->i18n.Category{
+i18n.plural_text(locale,"{math.abs(n)}")
+}
+/// The plural category of a number written as text (`"1"`, `"1.5"`, `"1.0"`: the fraction digits count in some languages); `Other` for a text that is not a number.
+pub fn plural_text(locale:Str,x:Str)->i18n.Category{
+match i18n.ops_of(x){
+some(o)=>i18n.plural_ops(i18n.lang(locale),o)
+none=>i18n.Category.Other
+}
+}
+/// The ordinal category (`1st`, `2nd`, `3rd`) of the whole number `n`. English, Swedish, Italian, Catalan, French, Hungarian, Romanian,
+/// Vietnamese, Malay and Ukrainian have forms; every other language is `Other`.
+pub fn ordinal(locale:Str,n:Int)->i18n.Category{
+let l=i18n.lang(locale)
+let k=math.abs(n)
+let m10=k%10
+let m100=k%100
+if l=="en"{
+if m10==1 and m100!=11{
+return i18n.Category.One
+}
+if m10==2 and m100!=12{
+return i18n.Category.Two
+}
+if m10==3 and m100!=13{
+return i18n.Category.Few
+}
+}else if l=="sv"{
+if(m10==1 or m10==2)and m100!=11 and m100!=12{
+return i18n.Category.One
+}
+}else if l=="it"{
+if k==11 or k==8 or k==80 or k==800{
+return i18n.Category.Many
+}
+}else if l=="ca"{
+if k==1 or k==3{
+return i18n.Category.One
+}
+if k==2{
+return i18n.Category.Two
+}
+if k==4{
+return i18n.Category.Few
+}
+}else if i18n.has(["fr","ro","vi","ms"],l){
+if k==1{
+return i18n.Category.One
+}
+}else if l=="hu"{
+if k==1 or k==5{
+return i18n.Category.One
+}
+}else if l=="uk"{
+if m10==3 and m100!=13{
+return i18n.Category.Few
+}
+}
+i18n.Category.Other
+}
+// ---------------------------------------------------------------- numbers
+// (thousands separator, decimal separator, the fewest digits before a thousands separator is used, minus sign, Indian grouping)
+fn chr(code:Int)->Str{
+"{Char.from_code(code)}"
+}
+fn number_style(l:Str)->(Str,Str,Int,Str,Bool){
+let nbsp=" "
+if i18n.has(["de","nl","ca","gl","pt","tr","el","az","da","ro","is","hr","sr","bs","vi","id"],l){
+return (".",",",4,if l=="hr"{"−"}else{"-"},false)
+}
+if i18n.has(["it","es"],l){
+return (".",",",5,"-",false)
+}
+if l=="sl"{
+return (".",",",5,"−",false)
+}
+if i18n.has(["sv","fi","nb","no","nn","lt"],l){
+return (nbsp,",",4,"−",false)
+}
+if i18n.has(["ru","uk","cs","sk"],l){
+return (nbsp,",",4,"-",false)
+}
+if i18n.has(["et"],l){
+return (nbsp,",",5,"−",false)
+}
+if i18n.has(["hu","bg","pl","lv"],l){
+return (nbsp,",",5,"-",false)
+}
+if l=="fr"{
+return (" ",",",4,"-",false)
+}
+if l=="hi"{
+return (",",".",4,"-",true)
+}
+(",",".",4,"-",false)
+}
+// The digits grouped.
+fn group(digits:Str,sep:Str,least:Int,indian:Bool)->Str{
+let n=digits.len()
+if n<least{
+return digits
+}
+var parts:List[Str]=[]
+var end=n
+var size=3
+while end>0{
+let start=if end-size<0{0}else{end-size}
+parts.push(digits[start..end])
+end=start
+if indian{
+size=2
+}
+}
+parts.reverse()
+parts.join(sep)
+}
+/// A number written as text (`"1234.50"`, `"-7"`) in the way of the language: `1.234,50` in Turkish, `1,234.50` in English, `1 234,50` in French. Digits stay
+/// as written (no rounding); a text that is not a number is returned as it is.
+pub fn format_text(locale:Str,x:Str)->Str{
+let o=i18n.ops_of(x)
+if o.is_none(){
+return x
+}
+let s=x.trim()
+let neg=s.starts_with("-")
+var body=if neg or s.starts_with("+"){s[1..s.len()]}else{s}
+let parts=body.split(".")
+var ip=parts[0]
+if ip==""{
+ip="0"
+}
+while ip.len()>1 and ip.starts_with("0"){
+ip=ip[1..ip.len()]
+}
+let(sep,dec,least,minus,indian)=i18n.number_style(i18n.lang(locale))
+var out=i18n.group(ip,sep,least,indian)
+if parts.len()==2 and parts[1]!=""{
+out="{out}{dec}{parts[1]}"
+}
+if neg and(ip!="0" or(parts.len()==2 and parts[1].chars().any(|c|c!='0'))){
+out="{minus}{out}"
+}
+out
+}
+/// A whole number in the way of the language.
+pub fn format_int(locale:Str,n:Int)->Str{
+i18n.format_text(locale,"{n}")
+}
+/// A real number with `decimals` digits after the separator, in the way of the language (`format_float("tr", 1234.5, 2)` is `1.234,50`).
+pub fn format_float(locale:Str,x:Float,decimals:Int)->Str{
+i18n.format_text(locale,x.fixed(if decimals<0{0}else{decimals}))
+}
+// ---------------------------------------------------------------- case
+// The upper case of a code point as code points, else itself. `tr` is for Turkish and Azeri.
+fn upper_code(c:Int,tr:Bool)->List[Int]{
+if c>=97 and c<=122{
+if tr and c==105{
+return [304]
+}
+return [c-32]
+}
+if c<128{
+return [c]
+}
+if c==223{
+return [83,83]
+}
+if c==255{
+return [376]
+}
+if c==181{
+return [924]
+}
+if(c>=224 and c<=254)and c!=247{
+return [c-32]
+}
+if c==305{
+return [73]
+}
+if c==383{
+return [83]
+}
+if c>=256 and c<=311 and c%2==1 and c!=305{
+return [c-1]
+}
+if c>=314 and c<=328 and c%2==0{
+return [c-1]
+}
+if c>=330 and c<=375 and c%2==1{
+return [c-1]
+}
+if c>=378 and c<=382 and c%2==0{
+return [c-1]
+}
+if c==940{
+return [902]
+}
+if c>=941 and c<=943{
+return [c-37]
+}
+if c==972{
+return [908]
+}
+if c==973 or c==974{
+return [c-63]
+}
+if c==962{
+return [931]
+}
+if c>=945 and c<=961{
+return [c-32]
+}
+if c>=963 and c<=971{
+return [c-32]
+}
+if c>=1072 and c<=1103{
+return [c-32]
+}
+if c>=1104 and c<=1119{
+return [c-80]
+}
+if(c>=1120 and c<=1153 and c%2==1)or(c>=1162 and c<=1215 and c%2==1 and c!=1175){
+return [c-1]
+}
+if c==1175{
+return [1174]
+}
+[c]
+}
+fn lower_code(c:Int,tr:Bool)->List[Int]{
+if c>=65 and c<=90{
+if tr and c==73{
+return [305]
+}
+return [c+32]
+}
+if c<128{
+return [c]
+}
+if c==304{
+return if tr{[105]}else{[105,775]}
+}
+if(c>=192 and c<=222)and c!=215{
+return [c+32]
+}
+if c==376{
+return [255]
+}
+if c>=256 and c<=311 and c%2==0 and c!=304{
+return [c+1]
+}
+if c>=313 and c<=327 and c%2==1{
+return [c+1]
+}
+if c>=330 and c<=375 and c%2==0{
+return [c+1]
+}
+if c>=377 and c<=381 and c%2==1{
+return [c+1]
+}
+if c==902{
+return [940]
+}
+if c>=904 and c<=906{
+return [c+37]
+}
+if c==908{
+return [972]
+}
+if c==910 or c==911{
+return [c+63]
+}
+if(c>=913 and c<=929)or(c>=931 and c<=939){
+return [c+32]
+}
+if c>=1040 and c<=1071{
+return [c+32]
+}
+if c>=1024 and c<=1039{
+return [c+80]
+}
+if(c>=1120 and c<=1153 and c%2==0)or(c>=1162 and c<=1215 and c%2==0 and c!=1174){
+return [c+1]
+}
+if c==1174{
+return [1175]
+}
+[c]
+}
+fn map_case(locale:Str,s:Str,up:Bool)->Str{
+let l=i18n.lang(locale)
+let tr=l=="tr" or l=="az"
+var out:List[Str]=[]
+for ch in s.chars(){
+let cs=if up{i18n.upper_code(ch.code(),tr)}else{i18n.lower_code(ch.code(),tr)}
+for k in cs{
+out.push("{Char.from_code(k)}")
+}
+}
+Str.join_all(out)
+}
+/// `s` in upper case for the language of `locale`: ASCII, Latin-1 and Latin Extended-A, Greek and Cyrillic letters; `i` is `İ` in Turkish and Azeri
+/// (`ı` is `I` everywhere), `ß` is `SS`. Other characters stay.
+pub fn upper(locale:Str,s:Str)->Str{
+i18n.map_case(locale,s,true)
+}
+/// `s` in lower case for the language of `locale`: the same letters; `I` is `ı` in Turkish and Azeri, `İ` is `i`. (A capital sigma is `σ`, never the final `ς`.)
+pub fn lower(locale:Str,s:Str)->Str{
+i18n.map_case(locale,s,false)
+}
+// ---------------------------------------------------------------- messages
+// A message is a list of nodes.
+enum Node{
+Text(Str)
+Arg(Str,Str)
+Plural(Str,Int,Bool,List[(Str,List[i18n.Node])])
+Select(Str,List[(Str,List[i18n.Node])])
+Hash
+}
+struct Parser{
+cs:List[Char]
+pos:Int
+}
+impl i18n.Parser{
+fn peek(self)->Opt[Char]{
+self.cs.get(self.pos)
+}
+fn skip_space(mut self){
+while self.pos<self.cs.len()and self.cs[self.pos].is_space(){
+self.pos+=1
+}
+}
+// A word: letters, digits, `_`, `-`, `.`, `=` (for the selector `=0`).
+fn word(mut self)->Str{
+var out:List[Str]=[]
+while self.pos<self.cs.len(){
+let c=self.cs[self.pos]
+if c.is_alpha()or c.is_digit()or c=='_'or c=='-'or c=='.'or c=='='or c==':'{
+out.push("{c}")
+self.pos+=1
+}else{
+break
+}
+}
+Str.join_all(out)
+}
+}
+// The nodes up to the `}` that closes them (`nested`, which is not consumed) or the end of the text.
+fn parse_nodes(mut p:i18n.Parser,nested:Bool,plural:Bool)->Res[List[i18n.Node],Str]{
+var nodes:List[i18n.Node]=[]
+var text:List[Str]=[]
+loop{
+let c=match p.peek(){
+some(c)=>c
+none=>{
+if nested{
+return err("a { is never closed")
+}
+break
+}
+}
+if c=='}'{
+if nested{
+break
+}
+return err("a } without a {")
+}
+if c=='{'{
+if text.len()>0{
+nodes.push(i18n.Node.Text(Str.join_all(text)))
+text=[]
+}
+p.pos+=1
+nodes.push(i18n.parse_arg(mut p)?)
+continue
+}
+if c=='#' and plural{
+if text.len()>0{
+nodes.push(i18n.Node.Text(Str.join_all(text)))
+text=[]
+}
+nodes.push(i18n.Node.Hash)
+p.pos+=1
+continue
+}
+if c=='\''{
+let next=p.cs.get(p.pos+1)
+if next==some('\''){
+text.push("'")
+p.pos+=2
+continue
+}
+if next==some('{')or next==some('}')or(next==some('#')and plural){
+p.pos+=1
+loop{
+let q=match p.peek(){
+some(q)=>q
+none=>break
+}
+p.pos+=1
+if q=='\''{
+if p.peek()==some('\''){
+text.push("'")
+p.pos+=1
+}else{
+break
+}
+}else{
+text.push("{q}")
+}
+}
+continue
+}
+}
+text.push("{c}")
+p.pos+=1
+}
+if text.len()>0{
+nodes.push(i18n.Node.Text(Str.join_all(text)))
+}
+ok(nodes)
+}
+// After the `{`: a name, then `}`, or `, number`, `, plural, cases`, `, select, cases`.
+fn parse_arg(mut p:i18n.Parser)->Res[i18n.Node,Str]{
+p.skip_space()
+let name=p.word()
+if name==""{
+return err("a { has no name")
+}
+p.skip_space()
+match p.peek(){
+some('}')=>{
+p.pos+=1
+return ok(i18n.Node.Arg(name,""))
+}
+some(',')=>{
+p.pos+=1
+}
+_=>return err("the argument {name} has something other than , or } after it")
+}
+p.skip_space()
+let kind=p.word()
+p.skip_space()
+if kind=="number" or kind=="integer"{
+var style=kind
+if p.peek()==some(','){
+p.pos+=1
+p.skip_space()
+style=p.word()
+p.skip_space()
+}
+if p.peek()!=some('}'){
+return err("the argument {name} is not closed")
+}
+p.pos+=1
+return ok(i18n.Node.Arg(name,if style=="integer"{"integer"}else{"number"}))
+}
+if kind!="plural" and kind!="selectordinal" and kind!="select"{
+return err("the argument {name} has the type {kind}, which is not one of number, plural, selectordinal, select")
+}
+if p.peek()!=some(','){
+return err("the argument {name} has no cases")
+}
+p.pos+=1
+p.skip_space()
+var offset=0
+if kind!="select"{
+let save=p.pos
+let w=p.word()
+match w.strip_prefix("offset:"){
+some(n)=>{
+match n.parse_int(){
+some(k)=>{
+offset=k
+}
+none=>return err("the offset of {name} is not a number")
+}
+p.skip_space()
+}
+none=>{
+p.pos=save
+}
+}
+}
+var cases:List[(Str,List[i18n.Node])]=[]
+loop{
+p.skip_space()
+if p.peek()==some('}'){
+p.pos+=1
+break
+}
+let sel=p.word()
+if sel==""{
+return err("a case of {name} has no selector")
+}
+p.skip_space()
+if p.peek()!=some('{'){
+return err("the case {sel} of {name} has no message in braces")
+}
+p.pos+=1
+let body=i18n.parse_nodes(mut p,true,kind!="select")?
+p.pos+=1
+cases.push((sel,body))
+}
+if not cases.any(|c|c.0=="other"){
+return err("{name} has no `other` case")
+}
+if kind=="select"{
+ok(i18n.Node.Select(name,cases))
+}else{
+ok(i18n.Node.Plural(name,offset,kind=="selectordinal",cases))
+}
+}
+fn parse_message(s:Str)->Res[List[i18n.Node],Str]{
+var p=i18n.Parser{cs:s.chars(),pos:0}
+i18n.parse_nodes(mut p,false,false)
+}
+fn arg_value(args:List[(Str,Str)],name:Str)->Opt[Str]{
+for (k,v) in args{
+if k==name{
+return some(v)
+}
+}
+none
+}
+// The number `x` (text) less `offset`, as text with the same fraction digits.
+fn minus_offset(x:Str,offset:Int)->Str{
+if offset==0{
+return x
+}
+match x.trim().parse_int(){
+some(k)=>"{k-offset}"
+none=>match x.trim().parse_float(){
+some(f)=>{
+let digits=match x.trim().find("."){
+some(d)=>x.trim().len()-d-1
+none=>0
+}
+(f-offset.to[Float]()).fixed(digits)
+}
+none=>x
+}
+}
+}
+// Whether the number text `x` equals the whole number `k`.
+fn equals_int(x:Str,k:Int)->Bool{
+match i18n.ops_of(x){
+some(o)=>o.ni==k and not x.trim().starts_with("-")
+none=>false
+}
+}
+fn render(nodes:List[i18n.Node],args:List[(Str,Str)],l:Str,hash:Str)->Str{
+var out:List[Str]=[]
+for n in nodes{
+match n{
+Text(t)=>out.push(t)
+Hash=>out.push(i18n.format_text(l,hash))
+Arg(name,style)=>match i18n.arg_value(args,name){
+some(v)=>{
+if style=="number"{
+out.push(i18n.format_text(l,v))
+}else if style=="integer"{
+out.push(i18n.format_text(l,match v.trim().find("."){
+some(d)=>v.trim()[0..d]
+none=>v.trim()
+}))
+}else{
+out.push(v)
+}
+}
+none=>out.push("\{{name}}")
+}
+Select(name,cases)=>match i18n.arg_value(args,name){
+some(v)=>out.push(i18n.render(i18n.pick(cases,v),args,l,hash))
+none=>out.push("\{{name}}")
+}
+Plural(name,offset,ordinal,cases)=>match i18n.arg_value(args,name){
+some(v)=>{
+let shown=i18n.minus_offset(v,offset)
+var chosen:Opt[List[i18n.Node]]=none
+for (sel,body)in cases{
+match sel.strip_prefix("="){
+some(k)=>{
+if chosen.is_none()and k.parse_int().is_some()and i18n.equals_int(v,k.parse_int().unwrap()){
+chosen=some(body)
+}
+}
+none=>{}
+}
+}
+if chosen.is_none(){
+let cat=if ordinal{
+match i18n.ops_of(shown){
+some(o)=>i18n.ordinal(l,if o.ni>=0{o.ni}else{o.i})
+none=>i18n.Category.Other
+}
+}else{
+i18n.plural_text(l,shown)
+}
+chosen=some(i18n.pick(cases,cat.name()))
+}
+out.push(i18n.render(chosen.unwrap(),args,l,shown))
+}
+none=>out.push("\{{name}}")
+}
+}
+}
+Str.join_all(out)
+}
+// The body of the case `sel`, else of `other`.
+fn pick(cases:List[(Str,List[i18n.Node])],sel:Str)->List[i18n.Node]{
+for (s,body)in cases{
+if s==sel{
+return body
+}
+}
+for (s,body)in cases{
+if s=="other"{
+return body
+}
+}
+[]
+}
+/// Formats one message in the language of `locale` (`args` are `(name, text)` pairs): `format("tr", "{n, plural, one {# elma} other {# elma}}", [("n", "3")])`.
+pub fn format(locale:Str,message:Str,args:List[(Str,Str)])->Res[Str,i18n.Err]{
+match i18n.parse_message(message){
+ok(nodes)=>ok(i18n.render(nodes,args,i18n.lang(locale),""))
+err(why)=>err(i18n.Err.Syntax("",why))
+}
+}
+// ---------------------------------------------------------------- catalogs
+/// The messages of one or more languages, with the language to fall back on. A value: `with_messages` gives a new bundle.
+pub struct Bundle{
+priv fallback:Str
+priv cats:Map[Str,Map[Str,List[i18n.Node]]]
+}
+/// The messages of a bundle read for the people of one locale.
+pub struct Translator{
+priv bundle:i18n.Bundle
+priv chain:List[Str]
+}
+impl i18n.Bundle{
+/// An empty bundle; `default` is the locale whose messages are used for a key a language lacks.
+pub fn new(default:Str)->i18n.Bundle{
+i18n.Bundle{fallback:default,cats:Map.new()}
+}
+/// The bundle with the messages `(key, message)` of `locale` added (a key already there is replaced). A message that does not parse is `Syntax(key, why)`.
+pub fn with_messages(self,locale:Str,messages:List[(Str,Str)])->Res[i18n.Bundle,i18n.Err]{
+var cats=self.cats
+var m=cats.get(locale).unwrap_or(Map.new())
+for (k,v) in messages{
+match i18n.parse_message(v){
+ok(nodes)=>{
+m[k]=nodes
+}
+err(why)=>return err(i18n.Err.Syntax(k,why))
+}
+}
+cats[locale]=m
+ok(i18n.Bundle{fallback:self.fallback,cats:cats})
+}
+/// `with_messages` of a JSON object: `{"play": "Play", "menu": {"quit": "Quit {name}"}}` gives the keys `play` and `menu.quit`.
+pub fn with_json(self,locale:Str,text:Str)->Res[i18n.Bundle,i18n.Err]{
+match json.parse(text){
+ok(v)=>{
+var out:List[(Str,Str)]=[]
+i18n.flatten("",v,mut out)?
+self.with_messages(locale,out)
+}
+err(e)=>err(i18n.Err.Json("{e}"))
+}
+}
+/// The locales that have messages.
+pub fn locales(self)->List[Str]{
+self.cats.keys()
+}
+/// The translator for what a person asks for (`negotiate`): the best locale, then its language, then the default.
+pub fn translator(self,wanted:Str)->i18n.Translator{
+self.translator_for([wanted])
+}
+/// `translator` for several wishes (from `parse_accept_language`).
+pub fn translator_for(self,wanted:List[Str])->i18n.Translator{
+let have=self.cats.keys()
+let best=i18n.negotiate(wanted,have,self.fallback)
+var chain:List[Str]=[best]
+let l=i18n.lang(best)
+if have.contains(l)and not chain.contains(l){
+chain.push(l)
+}
+if not chain.contains(self.fallback){
+chain.push(self.fallback)
+}
+let dl=i18n.lang(self.fallback)
+if have.contains(dl)and not chain.contains(dl){
+chain.push(dl)
+}
+i18n.Translator{bundle:self,chain:chain}
+}
+}
+fn flatten(prefix:Str,v:json.Value,mut out:List[(Str,Str)])->Res[(),i18n.Err]{
+match v{
+json.Value.Text(t)=>{
+out.push((prefix,t))
+ok(())
+}
+json.Value.Fields(fs)=>{
+for (k,x) in fs{
+i18n.flatten(if prefix==""{k}else{"{prefix}.{k}"},x,mut out)?
+}
+ok(())
+}
+_=>err(i18n.Err.Json("`{prefix}` is not text or an object"))
+}
+}
+impl i18n.Translator{
+/// The locale whose messages come first.
+pub fn locale(self)->Str{
+self.chain[0]
+}
+/// Whether a message for `key` is there in any language of the chain.
+pub fn has(self,key:Str)->Bool{
+for loc in self.chain{
+match self.bundle.cats.get(loc){
+some(m)=>{
+if m.contains(key){
+return true
+}
+}
+none=>{}
+}
+}
+false
+}
+/// The message `key` with `args` (`(name, text)` pairs): from the first language of the chain that has it, with the plural rules and the
+/// separators of that language. A key nobody has is returned as it is (the screen shows what to translate).
+pub fn tr(self,key:Str,args:List[(Str,Str)])->Str{
+for loc in self.chain{
+match self.bundle.cats.get(loc){
+some(m)=>match m.get(key){
+some(nodes)=>return i18n.render(nodes,args,i18n.lang(loc),"")
+none=>{}
+}
+none=>{}
+}
+}
+key
+}
+/// `tr` of a message without arguments.
+pub fn text(self,key:Str)->Str{
+self.tr(key,[])
+}
+}
