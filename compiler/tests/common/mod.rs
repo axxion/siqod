@@ -482,3 +482,68 @@ pub fn hosted(src: &str) -> Option<String> {
     }
     None
 }
+
+/// A private X server for the Linux tests (`Xvfb`, started with a free display number it reports itself, killed when dropped), or the display
+/// `SIQ_WINDOW_DISPLAY` names (`:0` is WSLg's, a developer's own screen: the windows are then shown there). `None` where there is neither.
+pub struct XServer {
+    pub child: Option<std::process::Child>,
+    pub display: String,
+}
+
+impl Drop for XServer {
+    fn drop(&mut self) {
+        if let Some(c) = self.child.as_mut() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+/// Whether something listens on display `n` (the socket file, or the same name in the abstract namespace where a server could not make the file:
+/// WSL mounts `/tmp/.X11-unix` read-only).
+#[cfg(target_os = "linux")]
+fn x_listening(n: u32) -> bool {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::{SocketAddr, UnixStream};
+    let name = format!("/tmp/.X11-unix/X{n}");
+    if UnixStream::connect(&name).is_ok() {
+        return true;
+    }
+    SocketAddr::from_abstract_name(name.as_bytes()).and_then(|a| UnixStream::connect_addr(&a)).is_ok()
+}
+
+/// A display to run the window tests on: `SIQ_WINDOW_DISPLAY` when it is set, else a private `Xvfb` on a number of its own (it has no access
+/// control, listens on no port, and dies with the guard), `None` without one (no `Xvfb` installed, or the system is not Linux).
+pub fn x_server() -> Option<XServer> {
+    if let Some(d) = std::env::var_os("SIQ_WINDOW_DISPLAY").filter(|d| !d.is_empty()) {
+        return Some(XServer { child: None, display: d.to_string_lossy().into_owned() });
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        for _attempt in 0..8 {
+            let n = 100 + (std::process::id().wrapping_mul(7).wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed).wrapping_mul(13))) % 800;
+            let Ok(child) = Command::new("Xvfb")
+                .args([&format!(":{n}"), "-screen", "0", "1280x720x24", "-nolisten", "tcp"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            else {
+                return None;
+            };
+            let mut server = XServer { child: Some(child), display: format!(":{n}") };
+            for _wait in 0..100 {
+                if x_listening(n) {
+                    return Some(server);
+                }
+                if server.child.as_mut().and_then(|c| c.try_wait().ok()).flatten().is_some() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+    }
+    None
+}

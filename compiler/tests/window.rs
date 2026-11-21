@@ -1,5 +1,6 @@
 //! `std.window` (5.6h1): a window on the desktop under the effect `!ui`, written in Siqod over the system's own libraries. Windows is the first
-//! system; the tests that make a window run on Windows only and say so elsewhere. They need a desktop to make a window on (a logged-in session
+//! system, then macOS (5.6h4) and Linux (5.6h3, X11 by protocol: the tests start a private `Xvfb`, or use the display `SIQ_WINDOW_DISPLAY` names, and
+//! skip with a note where there is none); the tests that make a window say so where they cannot. They need a desktop to make a window on (a logged-in session
 //! or a runner's desktop): a program that is told by the system there is none prints `skipped: ...` and the test passes with a note, as the
 //! browser tests do without a browser. Nothing is shown on the screen: the windows are hidden (`open_with(.., false)`), input is posted to them
 //! (`PostMessageW`, so the messages take the window procedure's path like the keyboard's) and the pictures are read back from the window.
@@ -37,12 +38,18 @@ fn desktop() -> bool {
     if cfg!(target_os = "macos") {
         return std::env::var_os("SIQ_WINDOW_TESTS").is_some() || std::env::var_os("SSH_CONNECTION").is_none();
     }
-    cfg!(windows)
+    cfg!(windows) || cfg!(target_os = "linux")
 }
 
 /// The file that posts keys and mouse events to the window on this host, as `src/post.sq` of a driver's package.
 fn post_file() -> String {
-    window_file(if cfg!(windows) { "post_windows.sq" } else { "post_mac.sq" })
+    window_file(if cfg!(windows) {
+        "post_windows.sq"
+    } else if cfg!(target_os = "linux") {
+        "post_linux.sq"
+    } else {
+        "post_mac.sq"
+    })
 }
 
 fn window_file(name: &str) -> String {
@@ -63,7 +70,23 @@ fn build_and_run(dir: &Path, file: &str) -> Option<String> {
     let exe = dir.join(if cfg!(windows) { "window_test.exe" } else { "window_test" });
     let built = common::siq_in(dir, &["build", file, "-o", exe.to_str().unwrap()]);
     assert_eq!(built.status, 0, "{}", built.stderr);
-    let ran = common::output_within(&mut std::process::Command::new(&exe).current_dir(dir)).unwrap();
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.current_dir(dir);
+    // Kept until the program is done: the server dies with its guard.
+    let _server = if cfg!(target_os = "linux") {
+        let Some(server) = common::x_server() else {
+            eprintln!("skipped: no X server here (install Xvfb, or name a display in SIQ_WINDOW_DISPLAY)");
+            return None;
+        };
+        cmd.env("DISPLAY", &server.display);
+        if server.child.is_some() {
+            cmd.env_remove("XAUTHORITY");
+        }
+        Some(server)
+    } else {
+        None
+    };
+    let ran = common::output_within(&mut cmd).unwrap();
     let out = common::text(&ran.stdout);
     assert_eq!((ran.status.code(), common::text(&ran.stderr)), (Some(0), String::new()), "{out}");
     if out.starts_with("skipped") {
@@ -76,13 +99,20 @@ fn build_and_run(dir: &Path, file: &str) -> Option<String> {
 #[test]
 fn a_window_shows_its_surface_and_answers_events() {
     if !desktop() {
-        eprintln!("skipped: no desktop session here (std.window has Windows and macOS backends so far; on a Mac run tests/window/mac_verify.sh in Terminal)");
+        eprintln!("skipped: no desktop session here (std.window has Windows, macOS and Linux (X11) backends so far; on a Mac run tests/window/mac_verify.sh in Terminal)");
         return;
     }
-    let dir = package("window-surface", &window_file(if cfg!(windows) { "surface.sq" } else { "mac_surface.sq" }));
+    let (surface, expected) = if cfg!(windows) {
+        ("surface.sq", "expected.txt")
+    } else if cfg!(target_os = "linux") {
+        ("linux_surface.sq", "expected_linux.txt")
+    } else {
+        ("mac_surface.sq", "expected_mac.txt")
+    };
+    let dir = package("window-surface", &window_file(surface));
     std::fs::write(dir.join("src/post.sq"), post_file()).unwrap();
     let Some(out) = build_and_run(&dir, "src/main.sq") else { return };
-    assert_eq!(out, window_file(if cfg!(windows) { "expected.txt" } else { "expected_mac.txt" }));
+    assert_eq!(out, window_file(expected));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -91,7 +121,7 @@ fn a_window_shows_its_surface_and_answers_events() {
 #[test]
 fn a_window_and_the_clock_do_not_share_a_word() {
     if !desktop() {
-        eprintln!("skipped: no desktop session here (std.window has Windows and macOS backends so far; on a Mac run tests/window/mac_verify.sh in Terminal)");
+        eprintln!("skipped: no desktop session here (std.window has Windows, macOS and Linux (X11) backends so far; on a Mac run tests/window/mac_verify.sh in Terminal)");
         return;
     }
     let dir = package("window-time", &window_file("with_time.sq"));
@@ -114,7 +144,7 @@ fn play(example: &str, driver: &str, want: &[&str]) {
 #[test]
 fn snake_plays_in_a_window() {
     if !desktop() {
-        eprintln!("skipped: no desktop session here (std.window has Windows and macOS backends so far; on a Mac run tests/window/mac_verify.sh in Terminal)");
+        eprintln!("skipped: no desktop session here (std.window has Windows, macOS and Linux (X11) backends so far; on a Mac run tests/window/mac_verify.sh in Terminal)");
         return;
     }
     play("snake", "snake_drive.sq", &["ok title", "ok start", "ok right", "ok down", "ok paused", "done"]);
@@ -123,7 +153,7 @@ fn snake_plays_in_a_window() {
 #[test]
 fn breakout_plays_in_a_window() {
     if !desktop() {
-        eprintln!("skipped: no desktop session here (std.window has Windows and macOS backends so far; on a Mac run tests/window/mac_verify.sh in Terminal)");
+        eprintln!("skipped: no desktop session here (std.window has Windows, macOS and Linux (X11) backends so far; on a Mac run tests/window/mac_verify.sh in Terminal)");
         return;
     }
     play("breakout", "breakout_drive.sq", &["ok title", "ok serve", "ok mouse", "ok arrow", "ok launch", "ok brick", "ok paused", "ok resumed", "picture true", "done"]);
@@ -249,16 +279,17 @@ fn the_examples_build_for_every_desktop_target_with_their_own_backend() {
     for example in ["snake", "breakout"] {
         let dir = common::scratch(&format!("window-targets-{example}"));
         copy(&common::root().join("examples").join(example), &dir);
-        for (target, windows, mac) in [("windows", true, false), ("macos", false, true), ("linux", false, false), ("linux-arm64", false, false)] {
+        for (target, windows, mac, linux) in [("windows", true, false, false), ("macos", false, true, false), ("linux", false, false, true), ("linux-arm64", false, false, true)] {
             let out = dir.join(format!("out-{target}"));
             let o = common::siq_in(&dir, &["build", "src/win_main.sq", "--target", target, "-o", out.to_str().unwrap()]);
             assert_eq!(o.status, 0, "{example} {target}: {}{}", o.stdout, o.stderr);
             let bytes = std::fs::read(&out).unwrap();
             assert_eq!(contains(&bytes, "user32") && contains(&bytes, "CreateWindowExW"), windows, "{example} {target}: the Windows backend");
             assert_eq!(contains(&bytes, "objc_msgSend") && contains(&bytes, "AppKit"), mac, "{example} {target}: the macOS backend");
+            assert_eq!(contains(&bytes, "MIT-MAGIC-COOKIE-1") && contains(&bytes, "WM_DELETE_WINDOW"), linux, "{example} {target}: the X11 backend");
             assert!(windows || !contains(&bytes, "user32"), "{example} {target}: user32");
             assert!(mac || !contains(&bytes, "objc_msgSend"), "{example} {target}: objc");
-            assert!(windows || !(contains(&bytes, "ole32") || contains(&bytes, "xinput1_4") || contains(&bytes, "avrt")), "{example} {target}: the Windows sound and pad backends");
+            assert!(windows || !(contains(&bytes, "ole32") || contains(&bytes, "xinput1_4") || contains(&bytes, "avrt") || contains(&bytes, "kernel32")), "{example} {target}: the Windows sound and pad backends");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

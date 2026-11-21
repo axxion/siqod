@@ -791,5 +791,25 @@ fn the_village_window_demo_checks_and_runs_hidden() {
         assert_eq!(ran.status.code(), Some(0), "{text}{}", String::from_utf8_lossy(&ran.stderr));
         assert!(text.starts_with("40 frames, ") || text.starts_with("no window"), "{text}");
     }
+    // On Linux the window is on a private X server, shown (the server holds a window's picture only while it is mapped), and the picture the
+    // server keeps is read back and compared with the one put on it.
+    if cfg!(target_os = "linux") {
+        if let Some(server) = common::x_server() {
+            let exe = dir.join("village");
+            let o = common::siq_in(&dir, &["build", "src/win_main.sq", "-o", &exe.to_string_lossy()]);
+            assert_eq!(o.status, 0, "{}", o.stderr);
+            let mut cmd = Command::new(&exe);
+            cmd.args(["--auto", "--frames", "40", "--verify"]).env("DISPLAY", &server.display);
+            if server.child.is_some() {
+                cmd.env_remove("XAUTHORITY");
+            }
+            let ran = common::output_within(&mut cmd).unwrap();
+            let text = common::text(&ran.stdout);
+            assert_eq!(ran.status.code(), Some(0), "{text}{}", String::from_utf8_lossy(&ran.stderr));
+            assert!(text.starts_with("40 frames, ") && text.contains("; the system's picture matches the surface"), "{text}");
+        } else {
+            eprintln!("skipped: no X server here (install Xvfb, or name a display in SIQ_WINDOW_DISPLAY)");
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
