@@ -56,3 +56,5 @@ container  art.add_sprite(mut w, sprite, name, object, clip, frame, anchors)   a
 | `art.pick(pal, rgb)` | `art.pick(pal, target, base, pull)` |
 | `art.sheet(obj, ...)` with a built `Sdf` | `art.sheet(\|pose\| build(pose), poses, cam, look, mats, cell)` |
 | `art.render(..)` in a function without `!async` | declare `!async`, or use `art.render_serial` |
+
+To look at what a bake made without a window, and to cache it, see `siq topic arttools` (`siq art shot`, `diff`, `bench`, the cache).

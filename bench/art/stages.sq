@@ -1,0 +1,114 @@
+// The stages of the art pipeline (A11, 5.11k), each timed with `std.bench` as `siq bench` times a `bench` block: the field (a signed distance
+// function of the forge's anvil evaluated at 4,096 points), the surfels (sampling), the light bake (ambient occlusion, sky openness, light
+// visibility), the raster (the orthographic baker's planes), the look (the pixel and gouache passes), the sprite compositor (100 sprites at
+// 320 x 180) and the light pass (`std.light` at 320 x 180), each on one thread, then the parallel forms of the bake and the raster (they use as many threads as `SIQ_THREADS=n`
+// says: one by default, so set it to see the gain). The scene is small (the anvil at a spacing of 0.04 m, 16 art pixels a metre) so that a stage takes milliseconds; the
+// forge-sized numbers are in `docs/performance.md`.
+//
+//     siq art bench bench/art/stages.sq [--filter NAME] [--millis N] [--json] [--save NAME] [--compare NAME]
+//
+// The report is `siq bench`'s: ns/op (a stage is one op), allocations and bytes per op.
+use std.bench
+use std.vec
+use std.sdf
+use std.surf
+use std.art
+use std.sprite
+use std.light
+fn v3(x:Float,y:Float,z:Float)->vec.Vec3{
+vec.Vec3.new(x,y,z)
+}
+// The anvil of the forge scene (`examples/art/bake_sheet/src/forge.sq`).
+fn anvil()->sdf.Sdf{
+let base=sdf.round_box(1.0,0.35,0.6,0.08).at(0.0,-1.0,0.0).material(3)
+let waist=sdf.round_box(0.55,0.5,0.4,0.05).at(0.0,-0.2,0.0).material(3)
+let top=sdf.round_box(1.3,0.25,0.65,0.05).at(0.0,0.55,0.0).material(3)
+let horn=sdf.cone(0.6,0.9).rotate_z(-1.5707963267948966).at(2.0,0.55,0.0).material(4)
+base.smooth_union(waist,0.15).smooth_union(top,0.12).smooth_union(horn,0.1).scale(0.5).at(0.0,0.675,0.0)
+}
+fn materials()->art.Materials{
+art.Materials.new().set(3,0.34,0.35,0.4).set(4,0.52,0.5,0.5)
+}
+const CELL=0.04
+// Sums the first pixels of a frame so that the optimizer cannot drop it.
+fn touch(f:sprite.Frame)->Int{
+f.crcs()[0]
+}
+pub fn main()!env!fs!time!stdio!proc!async{
+var cfg=bench.config()
+let o=anvil()
+let sc=surf.Scene.new().add(o).light(1.5,1.5,1.5,4.0).sky_dir(0.3,1.0,0.2)
+let surfels=sc.surfels(CELL,1)
+let baked=surfels.bake(sc)
+let cam=art.fit(art.camera(50.0,0,8,16.0),o.bounds().grow(0.1),2)
+let mats=materials()
+let hi=art.render(cam,baked,mats)
+let look=art.pixel(art.palette_default())
+let sp=art.look(hi,look)
+let cel=sprite.Cel.from_art(sp)
+let lit=light.Scene.new(15.0).with_look(art.gouache())
+var frame=sprite.Frame.new(320,180)
+for k in 0..100{
+sprite.draw(mut frame,cel,(k*37)%300,20+(k*53)%150,(k%7).to[Float]()*0.1)
+}
+cfg.run("field: 4096 distances",|n|{
+for _ in 0..n{
+var s=0.0
+for i in 0..4096{
+s+=o.dist(v3((i%16).to[Float]()*0.2-1.6,((i/16)%16).to[Float]()*0.15-0.4,(i/256).to[Float]()*0.2-1.6))
+}
+bench.black_box(s)
+}
+})
+cfg.run("surfels: sample the anvil (1 thread)",|n|{
+for _ in 0..n{
+bench.black_box(sc.surfels_serial(CELL,1).n)
+}
+})
+cfg.run("light bake (1 thread)",|n|{
+for _ in 0..n{
+bench.black_box(surfels.bake_serial(sc).n)
+}
+})
+cfg.run("light bake (parallel form)",|n|{
+for _ in 0..n{
+bench.black_box(surfels.bake(sc).n)
+}
+})
+cfg.run("raster: planes of one direction (1 thread)",|n|{
+for _ in 0..n{
+bench.black_box(art.render_serial(cam,baked,mats).covered())
+}
+})
+cfg.run("raster: planes of one direction (parallel form)",|n|{
+for _ in 0..n{
+bench.black_box(art.render(cam,baked,mats).covered())
+}
+})
+cfg.run("look: pixel (1 thread)",|n|{
+for _ in 0..n{
+bench.black_box(art.look_serial(hi,look).w)
+}
+})
+cfg.run("look: gouache (1 thread)",|n|{
+for _ in 0..n{
+bench.black_box(art.look_serial(hi,art.gouache()).w)
+}
+})
+cfg.run("sprite: 100 sprites at 320x180",|n|{
+for _ in 0..n{
+var f=frame.copy()
+f.clear()
+for k in 0..100{
+sprite.draw(mut f,cel,(k*37)%300,20+(k*53)%150,(k%7).to[Float]()*0.1)
+}
+bench.black_box(touch(f))
+}
+})
+cfg.run("light pass: 320x180 (1 thread)",|n|{
+for _ in 0..n{
+bench.black_box(light.render_serial(frame,cam,lit).len())
+}
+})
+cfg.finish()
+}

@@ -9,6 +9,8 @@ Pictures made by Siqod code alone (`docs/art-design.md`): no model files, no pai
 | `village_frame` | The runtime compositor (`std.sprite`): a yurt, an anvil and a hearth baked once, a walker of two layers recoloured per villager, composed into art frames with a per-pixel depth test (she is cut by the yurt where it is nearer) and written as contact sheets; `bench` times 400 sprites; `asset FILE` composes the same frame from a container; `light DIR` lights the village (`std.light`) in six variants and both looks as contact sheets; `lightbench` times the lighting. |
 | `walk_sheet` | The animation runtime (`std.anim`): a rigged character of 20 bones, its parts sampled into surfels once and carried by the bones of a walk cycle, baked from 8 directions into contact sheets (`walk_pixel.png`, `walk_gouache.png`); `strike` writes a hammer strike. |
 | `village_win` | The same village in a window (Windows, macOS, Linux): you walk in it, lit by `std.light` (`[` `]` the hour, `N`, `R`, `S`, `L`, `G`), the hour written on the picture with `std.glyph`. |
+| `shot_scene` | `siq art shot src/shot_scene.sq --object anvil --dir 2 --level 1 --look gouache --out anvil.png`: one object of the forge scene rendered headless to a PNG through the content-hashed cache of baked containers (`asset_fs.Cache`); `siq art diff A.png B.png --heat heat.png` compares two shots (`siq topic arttools`). |
+| `village_win` | The same village in a window (Windows, macOS, Linux): you walk in it, lit by `std.light` (`[` `]` the hour, `N`, `R`, `S`, `L`, `G`). |
 
 ## Walk in the village (Windows)
 

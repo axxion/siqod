@@ -729,6 +729,33 @@ Scaling of the 320 x 180 pixel look at noon, one run, threads 1, 2, 4, 8: 18.5, 
 
 What was found on the way, and is in the code: (1) the vote of the palette. `art.pick` takes 3.3 us a call (six `powf`, six `cbrt`, 32 palette entries); `light.vote` takes the sRGB to linear from a table of 256 and the cube root from two tables of 1,025, walks the palette in the order of lightness from the nearest outward and stops where the lightness alone is farther than the best so far (the same vote: 2,981 of 3,000 random colours agree, the rest are ties at the table's precision), and a per-band cache keyed by the lit colour, the surface colour and the pull answers a repeated colour: 320 ns a call without the cache, a pixel look 2 times faster with it. (2) **Reading shared values by every task.** A band that reads the frame's own planes, the tables and the palette (all shared with every other task) for every pixel got no speed from 8 threads (the pure arithmetic of the same loop scaled 5 times and a loop that read the planes and nothing else 7 times; the passing of the shared structs to the per-pixel functions was the difference). Each band now copies what it reads, the rows it lights and the row above and below of each plane, the whole depth plane (the shadows look anywhere: 115 KB at 320 x 180; since 2026-11-21 the plane is read in place, see below) and the tables and lists (60 KB), and works on its own copies: 1.0 times became 4.9 times on 8 threads (the measurements are noisy: the same code on the same machine gave 1.0 to 2.3 times in a run made while the machine was saturated). (3) The same pixels on every thread count and every target: hashes of the lit frames in both looks are equal on the interpreter (hand-made frames and the coarse village), native code at 1, 2 and 8 threads and `wasm`; the golden contact sheets `compiler/tests/art/golden/light_pixel.png` and `light_gouache.png` are equal on 1 and 8 threads.
 
+### 5.11k: `siq art` and the asset cache
+
+`siq art bench bench/art/stages.sq` times the stages of the art pipeline with `std.bench`'s `Config` (the program makes its set-up, the anvil of the forge scene sampled and baked, once; each stage is one op). The numbers are one thread on the development machine (Windows, x86-64, native, optimized), `SIQ_THREADS` unset, the anvil at a spacing of 0.04 m and 16 art pixels a metre, the camera of one direction (a sprite of about 40 by 45 art pixels):
+
+| stage | median | allocations per op |
+|---|---|---|
+| field: 4,096 distances of the anvil | 0.78 ms | 3 |
+| surfels: sample the anvil (`surfels_serial`) | 23.7 ms | 551,000 |
+| light bake (AO, sky, lamp visibility, `bake_serial`) | 18.8 ms | 86,600 |
+| raster: the planes of one direction (`render_serial`) | 0.97 ms | 10,600 |
+| look: pixel (`look_serial`, palette vote) | 3.9 ms | 111,900 |
+| look: gouache | 0.62 ms | 16,300 |
+| sprite: 100 sprites composed at 320 x 180 (`sprite.draw`) | 4.2 ms | 241 |
+| light pass: 320 x 180 (`light.render_serial`) | 10.6 ms | 1,100 |
+
+The two stages that dominate an object (surfel sampling and the light bake, 42 ms of the 80 ms that one object and its 8 directions add up to in the pixel look) are what the content-hashed cache saves; sampling makes 551,000 allocations an op, the first place to look for speed. The spread (`mad`) of every line is under 3% of the median except the parallel forms, which on this small scene are not faster than their serial forms (one thread by default, and a stage of 1 ms has nothing to split; a forge-sized scene is in the sections above). The pixel look takes six times the gouache look here, and the compositor's 4.2 ms includes the copy and clear of a 320 x 180 frame in each op; neither was investigated.
+
+**The cache.** `examples/art/shot_scene` renders a yurt (the largest object of the forge scene) through `asset_fs.Cache`; the program, built once, run twice (the file of the first run is the whole bake from 8 directions: surfels, light, 8 sprites with 8 planes each, zlib-compressed and hashed):
+
+| level (spacing, art pixels per metre) | baked | from the cache | container |
+|---|---|---|---|
+| 1 (0.05 m, 12) | 890 ms | 52 ms | 104 KB |
+| 2 (0.03 m, 20) | 1,670 ms | 60 ms | 196 KB |
+| 3 (0.02 m, 32) | 3,360 ms | 80 ms | 686 KB |
+
+A hit reads the file and checks its SHA-256 and every plane's CRC-32 (the 50 to 80 ms is that, the start of the process and the PNG written; the bake is 17 to 42 times that). The key is the SHA-256 of the format, the salt (the hash of the whole library, so a new compiler invalidates it) and the parts the program names (object, level, look, size and the source of `forge.sq`), so changing one object's parameters bakes that object alone.
+
 ### 6.10d: `siq bench` and `siq profile`
 
 `siq bench` times the `bench "name" { ... }` blocks of a program; `siq profile` samples a whole program. How to read their output is in `spec/topics/bench.md` and `spec/topics/profile.md`; this is what they cost and what they found.

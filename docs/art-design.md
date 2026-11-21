@@ -121,6 +121,7 @@ No new work: 5.6h (window, surface, event loop at the display's rate; open), 5.9
 - `siq art diff A.png B.png`: pixel difference, a perceptual measure (SSIM), and a heat map, so a model can tell whether a change moved what it meant to move.
 - `siq art bench`: time per stage (field, surfels, bake, raster, light, look), written to `docs/performance.md`.
 - A content-hashed asset cache, so a change to one object re-bakes only that object. Watch mode with hot reload of asset scripts (roadmap, phase 5).
+- **Status (2026-11-21): done except hot reload (5.11k1)** (5.11k). `siq art shot|diff|hash|bench|cache` (`selfhost/src/arttool.sq`), `art.shot_args` (`art.Shot`) and `asset_fs.Cache` (the cache of baked `.sqa` containers keyed by the parts of a bake and the hash of the library); the pattern is `examples/art/shot_scene`, the stage benchmark `bench/art/stages.sq` and its numbers `docs/performance.md`. See `siq topic arttools` and the Log of `docs/tasks.md`. The watch mode stays on the roadmap.
 
 ## 5. The AI-first exit: first try, measured
 
