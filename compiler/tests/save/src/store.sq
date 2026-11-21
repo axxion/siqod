@@ -1,0 +1,103 @@
+// The life of a store of `std.save` (saves, backups, damage, migrations, keys, JSON): in a file system in memory (no argument) or in a
+// directory of the disk (`disk`); the lines are `expected_store.txt` for both, on the interpreter and natively (wasm has no files).
+use std.io
+use std.fs
+use std.env
+use std.hash
+use std.save
+
+fn show_load(label: Str, r: Res[save.Loaded, save.Err]) !io {
+    match r {
+        ok(l) => io.print("{label}: {l.payload.text().unwrap_or("?")} from {l.from} migrated {l.migrated} backup {l.backup} problem [{l.problem}]")
+        err(e) => io.print("{label}: {e.show()}")
+    }
+}
+
+fn append(tag: Str) -> |Bytes| -> Res[Bytes, Str] {
+    |b: Bytes| ok(b.plus(tag.to_bytes()))
+}
+
+fn store_life(d: Str) !io !fs {
+    let s1 = save.Store.at(d, 1)
+    s1.save("slot1", "first".to_bytes()).unwrap()
+    show_load("v1 load", s1.load("slot1"))
+    s1.save("slot1", "second".to_bytes()).unwrap()
+    show_load("v1 second", s1.load("slot1"))
+    io.print("files {fs.list_dir(d).unwrap()}, slots {s1.slots().unwrap()}")
+    // Damage the main file: the backup (the first save) is read.
+    let main = fs.read_bytes("{d}/slot1.sav").unwrap()
+    var l = main.to_list()
+    l.set(30, (l[30] + 1) % 256)
+    fs.write_bytes("{d}/slot1.sav", Bytes.of(l)).unwrap()
+    show_load("main damaged", s1.load("slot1"))
+    // A damaged main file does not replace the good backup.
+    s1.save("slot1", "third".to_bytes()).unwrap()
+    show_load("after third", s1.load("slot1"))
+    let bak = fs.read_bytes("{d}/slot1.bak").unwrap()
+    io.print("backup is the first: {save.decode(save.Format.new(), bak).unwrap().payload.text().unwrap()}")
+    // Both damaged.
+    fs.write_bytes("{d}/slot1.sav", Bytes.of([1, 2, 3])).unwrap()
+    fs.write_bytes("{d}/slot1.bak", Bytes.of([])).unwrap()
+    show_load("both damaged", s1.load("slot1"))
+    fs.remove("{d}/slot1.bak").unwrap()
+    show_load("main only damaged", s1.load("slot1"))
+    show_load("missing", s1.load("nothing"))
+    show_load("bad slot", s1.load("../x"))
+    // Migrations.
+    s1.save("old", "v1:".to_bytes()).unwrap()
+    let s3 = save.Store.at(d, 3).with_migration(1, append("+2")).with_migration(2, append("+3"))
+    show_load("v1 to v3", s3.load("old"))
+    show_load("v1 to v3 no steps", save.Store.at(d, 3).load("old"))
+    show_load("v1 to v3 one step", save.Store.at(d, 3).with_migration(1, append("+2")).load("old"))
+    show_load("refused", save.Store.at(d, 2).with_migration(1, |_b: Bytes| err("no way")).load("old"))
+    s3.save("new", "v3:".to_bytes()).unwrap()
+    show_load("newer", s1.load("new"))
+    show_load("same", s3.load("new"))
+    // Keys and compression.
+    let k = save.Store.at(d, 1).with_key(save.key("pw", "g")).with_compress(true)
+    k.save("sealed", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz".to_bytes()).unwrap()
+    show_load("sealed", k.load("sealed"))
+    show_load("sealed no key", s1.load("sealed"))
+    show_load("sealed wrong key", save.Store.at(d, 1).with_key(save.key("no", "g")).load("sealed"))
+    // JSON with a migration of the value.
+    let j1 = save.Store.at(d, 1)
+    j1.save_json("j", [1, 2, 3]).unwrap()
+    let j2 = save.Store.at(d, 2).with_json_migration(1, |v: json.Value| match v {
+        json.Value.Items(xs) => ok(json.Value.Fields([("items", json.Value.Items(xs))]))
+        _ => err("not a list")
+    })
+    show_load("json", j2.load("j"))
+    // Info, listing, delete.
+    for name in s3.slots().unwrap() {
+        let i = s3.info(name).unwrap()
+        io.print("info {i.slot} v{i.version} {i.size} bytes ok {i.ok} backup {i.backup}")
+    }
+    s3.delete("old").unwrap()
+    s3.delete("old").unwrap()
+    io.print("exists {s3.exists("old")} {s3.exists("new")} slots {s3.slots().unwrap()}")
+    io.print("empty dir {save.Store.at("nowhere", 1).slots().unwrap()}")
+}
+
+fn temp_root() -> Str !env {
+    let t = env.get("TMPDIR").unwrap_or(env.get("TEMP").unwrap_or(env.get("TMP").unwrap_or("/tmp")))
+    t.replace("\\", "/")
+}
+
+pub fn main() !io !fs !env {
+    var disk = false
+    for a in env.args() {
+        if a == "disk" {
+            disk = true
+        }
+    }
+    if disk {
+        let d = "{temp_root()}/siq-save-store-{hash.crc32(temp_root())}"
+        let _gone = fs.remove_dir(d)
+        store_life(d)
+        fs.remove_dir(d).unwrap()
+    } else {
+        with fs = fs.memory() {
+            store_life("saves")
+        }
+    }
+}

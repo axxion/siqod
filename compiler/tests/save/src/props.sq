@@ -1,0 +1,120 @@
+// What `std.save` promises (5.12g): a save reads back as written, a damaged file is refused (never a trap) and the backup answers,
+// versions migrate in order, a key is needed and checked, slots have plain names. `siq test` in this directory.
+use std.fs
+use std.save
+
+fn bytes_of(xs: List[Int]) -> Bytes {
+    Bytes.of(xs.map(|x| x % 256))
+}
+
+prop "any payload round-trips in every format" (xs: List[Int], v: Int, z: Bool, k: Bool) {
+    let version = abs(v % 1000000)
+    var f = save.Format.new().with_compress(z)
+    if k {
+        f = f.with_key(save.key("pw", "t"))
+    }
+    let p = bytes_of(xs)
+    let b = save.encode(f, version, p).unwrap()
+    let d = save.decode(f, b).unwrap()
+    assert d.version == version
+    assert d.payload == p
+    assert save.encode(f, version, p).unwrap() == b
+    assert save.verify(b).unwrap() == version
+}
+
+prop "a changed byte is refused" (xs: List[Int], at: Int) {
+    let f = save.Format.new().with_compress(true)
+    let b = save.encode(f, 2, bytes_of(xs)).unwrap()
+    var l = b.to_list()
+    let i = abs(at % 100000) % l.len()
+    l.set(i, (l[i] + 1 + abs(at % 100000) % 255) % 256)
+    assert save.decode(f, Bytes.of(l)).is_err()
+}
+
+prop "garbage and cuts are errors, not traps" (xs: List[Int]) {
+    assert save.decode(save.Format.new(), bytes_of(xs)).is_err()
+    let b = save.encode(save.Format.new(), 1, bytes_of(xs)).unwrap()
+    for i in 0..b.len() {
+        assert save.verify(b[0..i]).is_err()
+    }
+}
+
+test "the backup is the previous intact file" {
+    with fs = fs.memory() {
+        let s = save.Store.at("d", 1)
+        s.save("a", "one".to_bytes()).unwrap()
+        assert not fs.exists("d/a.bak")
+        s.save("a", "two".to_bytes()).unwrap()
+        assert s.load("a").unwrap().payload == "two".to_bytes()
+        fs.write_bytes("d/a.sav", "junk".to_bytes()).unwrap()
+        let l = s.load("a").unwrap()
+        assert l.backup and l.payload == "one".to_bytes()
+        s.save("a", "three".to_bytes()).unwrap()
+        let b = save.decode(save.Format.new(), fs.read_bytes("d/a.bak").unwrap()).unwrap()
+        assert b.payload == "one".to_bytes()
+    }
+}
+
+test "a missing main file falls back to the backup" {
+    with fs = fs.memory() {
+        let s = save.Store.at("d", 1)
+        s.save("a", "one".to_bytes()).unwrap()
+        s.save("a", "two".to_bytes()).unwrap()
+        fs.remove("d/a.sav").unwrap()
+        let l = s.load("a").unwrap()
+        assert l.backup and l.payload == "one".to_bytes()
+        assert l.problem == "the file is missing"
+    }
+}
+
+test "migrations run in order and a gap is an error" {
+    with fs = fs.memory() {
+        let w = |t: Str| -> |Bytes| -> Res[Bytes, Str] { |b: Bytes| ok(b.plus(t.to_bytes())) }
+        save.Store.at("d", 1).save("a", "x".to_bytes()).unwrap()
+        let s = save.Store.at("d", 4).with_migration(2, w("c")).with_migration(1, w("b")).with_migration(3, w("d"))
+        let l = s.load("a").unwrap()
+        assert l.payload == "xbcd".to_bytes() and l.migrated and l.from == 1
+        assert save.Store.at("d", 4).with_migration(1, w("b")).load("a").err().unwrap() == save.Err.NoMigration(2)
+        assert save.Store.at("d", 0).load("a").err().unwrap() == save.Err.Newer(1, 0)
+    }
+}
+
+test "typed JSON saves" {
+    with fs = fs.memory() {
+        let s = save.Store.at("d", 1)
+        s.save_json("p", [("hero", 12), ("gold", 7)]).unwrap()
+        let back: List[(Str, Int)] = s.load_json("p").unwrap()
+        assert back == [("hero", 12), ("gold", 7)]
+        let wrong: Res[Int, save.Err] = s.load_json("p")
+        assert wrong.is_err()
+    }
+}
+
+test "slot names are plain" {
+    with fs = fs.memory() {
+        let s = save.Store.at("d", 1)
+        for bad in ["", "a/b", "..", "a.b", "x y", "é", "a".repeat(65)] {
+            assert s.save(bad, Bytes.of([])).err().unwrap() == save.Err.BadSlot(bad)
+        }
+        s.save("A-1_z", Bytes.of([])).unwrap()
+        s.save("a".repeat(64), Bytes.of([])).unwrap()
+        assert s.slots().unwrap().len() == 2
+    }
+}
+
+test "info, delete and a stray temporary file" {
+    with fs = fs.memory() {
+        let s = save.Store.at("d", 2)
+        assert s.info("a").err().unwrap() == save.Err.NotFound("a")
+        s.save("a", "x".to_bytes()).unwrap()
+        s.save("a", "y".to_bytes()).unwrap()
+        fs.write_text("d/a.sav.tmp", "half").unwrap()
+        fs.write_text("d/b.txt", "other").unwrap()
+        let i = s.info("a").unwrap()
+        assert i.ok and i.backup and i.version == 2
+        assert s.slots().unwrap() == ["a"]
+        s.delete("a").unwrap()
+        assert not s.exists("a") and not fs.exists("d/a.sav.tmp")
+        assert s.slots().unwrap().is_empty()
+    }
+}

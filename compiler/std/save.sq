@@ -1,0 +1,455 @@
+// save: save files for games (5.12g). A save is a record of bytes (or of JSON, `save_json`) kept in a slot of a directory: a versioned
+// container with a SHA-256 over all of it, written so that it is never seen half written (`fs.write_atomic`), with the previous good file
+// kept as a backup that `load` falls back to when the main file is damaged, and migrations that carry an older save to the version of the
+// program. The bytes are a function of the version, the payload and the format (`Format`: zlib, a key): the same save is the same file on
+// every target, so tests can compare hashes. Layout (little-endian), written out in `siq topic save`:
+// `"SQSV" | format 1 | flags | 0 0 | schema u32 | raw length u32 | body length u32 | body | SHA-256 of all before`; flags bit 0: the payload
+// is zlib-compressed, bit 1: sealed with ChaCha20-Poly1305 (the body is `nonce 12 | ciphertext | tag 16`, the first 20 bytes are the
+// authenticated header; the nonce is HMAC-SHA-256 of the header and the plain body, so equal saves are equal files). Nothing here traps
+// on a damaged file: every read is checked and the answer is `err`.
+
+/// Why a save could not be written or read.
+@derive(Eq,Show)
+pub enum Err{
+/// The slot has no file (and no backup).
+NotFound(Str)
+/// The name of a slot is not 1 to 64 letters, digits, `_` and `-`: the name.
+BadSlot(Str)
+/// The file is not a save or is damaged, and so is the backup (if there is one): what was wrong.
+Corrupt(Str)
+/// The save is of a newer version than the program: (the file's, the program's).
+Newer(Int,Int)
+/// There is no migration from this version to the next.
+NoMigration(Int)
+/// A migration refused the data: (the version it was to leave, why).
+Migration(Int,Str)
+/// The file is sealed and no key was given.
+NeedKey
+/// The file is sealed and the key does not open it (or the file was changed).
+WrongKey
+/// The key is not 32 bytes, the version is not in 0 to 2^32-1 or the payload is larger than 1 GiB: what.
+Bad(Str)
+/// The payload is not what `load_json` was asked for: why.
+Decode(Str)
+/// The file system refused: why.
+Io(Str)
+}
+/// How a save is written: `compress` (zlib, kept only when it makes the file smaller) and `key` (32 bytes: seal the payload).
+/// A file is read whatever its flags say (a key is only needed for a sealed one).
+pub struct Format{
+pub compress:Bool
+pub key:Opt[Bytes]
+}
+impl save.Format{
+/// Plain, uncompressed.
+pub fn new()->save.Format{
+save.Format{compress:false,key:none}
+}
+pub fn with_compress(self,c:Bool)->save.Format{
+save.Format{compress:c,key:self.key}
+}
+/// Sealed with this 32-byte key (`save.key` makes one from a text).
+pub fn with_key(self,key:Bytes)->save.Format{
+save.Format{compress:self.compress,key:some(key)}
+}
+}
+/// A key of 32 bytes from a secret text and the name of the game (HKDF-SHA-256). A key kept in the program keeps a save from being
+/// edited by accident and by a curious player; it is no protection against one who reads the program.
+pub fn key(secret:Str,app:Str)->Bytes{
+let prk=crypto.hkdf_extract(crypto.Hash.Sha256,app.to_bytes(),secret.to_bytes())
+crypto.hkdf_expand(crypto.Hash.Sha256,prk,"siqod save v1".to_bytes(),32)
+}
+const HEAD:Int=20
+const TAIL:Int=32
+const MAX_RAW:Int=1073741824
+fn put32(mut out:List[Int],v:Int){
+out.push(v&255)
+out.push((v>>8)&255)
+out.push((v>>16)&255)
+out.push((v>>24)&255)
+}
+fn get32(b:Bytes,k:Int)->Int{
+b[k]|(b[k+1]<<8)|(b[k+2]<<16)|(b[k+3]<<24)
+}
+/// The bytes of a save holding `payload` at `version`.
+pub fn encode(f:save.Format,version:Int,payload:Bytes)->Res[Bytes,save.Err]{
+if version<0 or version>4294967295{
+return err(save.Err.Bad("the version {version} is not in 0 to 4294967295"))
+}
+if payload.len()>save.MAX_RAW{
+return err(save.Err.Bad("the payload is larger than 1 GiB"))
+}
+match f.key{
+some(k)=>{
+if k.len()!=32{
+return err(save.Err.Bad("the key is {k.len()} bytes, not 32"))
+}
+}
+none=>{}
+}
+var body=payload
+var flags=0
+if f.compress{
+let z=compress.zlib(payload)
+if z.len()<payload.len(){
+body=z
+flags=1
+}
+}
+var stored=body.len()
+if f.key.is_some(){
+flags=flags|2
+stored=body.len()+28
+}
+var head:List[Int]=[83,81,83,86,1,flags,0,0]
+save.put32(mut head,version)
+save.put32(mut head,payload.len())
+save.put32(mut head,stored)
+let hb=Bytes.of(head)
+var inner=body
+match f.key{
+some(k)=>{
+let nonce=crypto.hmac(crypto.Hash.Sha256,k,hb.plus(body))[0..12]
+let sealed=crypto.aead(crypto.Cipher.ChaCha20Poly1305,k).seal(nonce,hb,body)
+inner=nonce.plus(sealed)
+}
+none=>{}
+}
+let all=hb.plus(inner)
+ok(all.plus(crypto.sha256(all)))
+}
+/// A save read back: the version it was written at and its payload.
+pub struct Decoded{
+pub version:Int
+pub payload:Bytes
+}
+/// The version of the save `b`, after the structure and the SHA-256 are checked (no key needed).
+pub fn verify(b:Bytes)->Res[Int,save.Err]{
+let n=b.len()
+if n<save.HEAD+save.TAIL{
+return err(save.Err.Corrupt("{n} bytes is too short for a save"))
+}
+if b[0]!=83 or b[1]!=81 or b[2]!=83 or b[3]!=86{
+return err(save.Err.Corrupt("not a save file"))
+}
+if b[4]!=1{
+return err(save.Err.Corrupt("format {b[4]} is not known"))
+}
+if (b[5]&252)!=0 or b[6]!=0 or b[7]!=0{
+return err(save.Err.Corrupt("unknown flags"))
+}
+if save.get32(b,16)!=n-save.HEAD-save.TAIL{
+return err(save.Err.Corrupt("the length does not match the file"))
+}
+if not crypto.equal(crypto.sha256(b[0..n-save.TAIL]),b[n-save.TAIL..n]){
+return err(save.Err.Corrupt("the checksum does not match"))
+}
+ok(save.get32(b,8))
+}
+/// The payload and version of the save `b`.
+pub fn decode(f:save.Format,b:Bytes)->Res[save.Decoded,save.Err]{
+let version=save.verify(b)?
+let flags=b[5]
+let n=b.len()
+let raw=save.get32(b,12)
+var body=b[save.HEAD..n-save.TAIL]
+if (flags&2)!=0{
+let k=match f.key{
+some(k)=>k
+none=>return err(save.Err.NeedKey)
+}
+if k.len()!=32{
+return err(save.Err.Bad("the key is {k.len()} bytes, not 32"))
+}
+if body.len()<28{
+return err(save.Err.Corrupt("a sealed body is shorter than its nonce and tag"))
+}
+match crypto.aead(crypto.Cipher.ChaCha20Poly1305,k).open(body[0..12],b[0..save.HEAD],body[12..body.len()]){
+some(plain)=>{
+body=plain
+}
+none=>return err(save.Err.WrongKey)
+}
+}
+if (flags&1)!=0{
+match compress.unzlib(body){
+ok(plain)=>{
+body=plain
+}
+err(e)=>return err(save.Err.Corrupt("compressed data: {e}"))
+}
+}
+if body.len()!=raw{
+return err(save.Err.Corrupt("the payload is {body.len()} bytes, the header says {raw}"))
+}
+ok(save.Decoded{version:version,payload:body})
+}
+fn io(e:fs.Err)->save.Err{
+save.Err.Io("{e}")
+}
+fn slot_ok(name:Str)->Bool{
+let n=name.len()
+if n<1 or n>64{
+return false
+}
+for c in name.chars(){
+let k=c.code()
+let good=(k>=48 and k<=57)or(k>=65 and k<=90)or(k>=97 and k<=122)or k==95 or k==45
+if not good{
+return false
+}
+}
+true
+}
+fn check_slot(name:Str)->Res[(),save.Err]{
+if save.slot_ok(name){
+ok(())
+}else{
+err(save.Err.BadSlot(name))
+}
+}
+/// A save as `load` returns it: the `payload` (migrated to the program's version), `from` (the version in the file), `migrated`
+/// (some migration ran: the file is old, `save` it again), `backup` (the main file was damaged and the backup was read) and `problem`
+/// (what was wrong with the main file then, else an empty text).
+pub struct Loaded{
+pub payload:Bytes
+pub from:Int
+pub migrated:Bool
+pub backup:Bool
+pub problem:Str
+}
+/// What a slot holds, for a menu: `version` (0 when the main file is damaged or missing), `size` of the main file, `ok` (the main file
+/// is intact), `backup` (there is a backup file) and `modified` (the time of the main file, as `fs.metadata` gives it).
+pub struct Info{
+pub slot:Str
+pub version:Int
+pub size:Int
+pub ok:Bool
+pub backup:Bool
+pub modified:Opt[Int]
+}
+/// The saves of one game in one directory, for one version of the program.
+pub struct Store{
+pub dir:Str
+pub version:Int
+pub format:save.Format
+priv migs:List[(Int,|Bytes|->Res[Bytes,Str])]
+}
+impl save.Store{
+/// The saves in directory `dir` (made at the first `save`), written as `version`.
+pub fn at(dir:Str,version:Int)->save.Store{
+save.Store{dir:dir,version:version,format:save.Format.new(),migs:[]}
+}
+/// The saves in the data directory of the game `app` (`env.data_dir`, made when it is not there).
+pub fn open(app:Str,version:Int)->Res[save.Store,save.Err]!env!fs{
+match env.data_dir(app){
+ok(d)=>ok(save.Store.at(d,version))
+err(e)=>err(save.io(e))
+}
+}
+pub fn with_format(self,f:save.Format)->save.Store{
+save.Store{dir:self.dir,version:self.version,format:f,migs:self.migs}
+}
+pub fn with_compress(self,c:Bool)->save.Store{
+self.with_format(self.format.with_compress(c))
+}
+pub fn with_key(self,key:Bytes)->save.Store{
+self.with_format(self.format.with_key(key))
+}
+/// A step that carries a payload of version `from` to `from + 1`: `load` runs the steps from the file's version up to the program's.
+pub fn with_migration(self,from:Int,f:|Bytes|->Res[Bytes,Str])->save.Store{
+var m=self.migs
+m.push((from,f))
+save.Store{dir:self.dir,version:self.version,format:self.format,migs:m}
+}
+/// `with_migration` for a payload of JSON (as `save_json` writes it): `f` gets the parsed value and gives the new one.
+pub fn with_json_migration(self,from:Int,f:|json.Value|->Res[json.Value,Str])->save.Store{
+let step=|b:Bytes|->Res[Bytes,Str]{
+match b.text(){
+none=>err("the payload is not text")
+some(t)=>match json.parse(t){
+ok(v)=>match f(v){
+ok(r)=>ok(json.print(r).to_bytes())
+err(why)=>err(why)
+}
+err(e)=>err("{e}")
+}
+}
+}
+self.with_migration(from,step)
+}
+/// The file of a slot.
+pub fn path(self,slot:Str)->Str{
+"{self.dir}/{slot}.sav"
+}
+/// The backup of a slot: the main file as it was before the last `save` (when it was intact).
+pub fn backup_path(self,slot:Str)->Str{
+"{self.dir}/{slot}.bak"
+}
+/// Writes `payload` to the slot. The previous main file, if it is intact, becomes the backup first (a damaged one never replaces a
+/// good backup); then the new file is written atomically.
+pub fn save(self,slot:Str,payload:Bytes)->Res[(),save.Err]!fs{
+save.check_slot(slot)?
+let bytes=save.encode(self.format,self.version,payload)?
+fs.create_dir(self.dir).map_err(|e|save.io(e))?
+let main=self.path(slot)
+if fs.exists(main){
+match fs.read_bytes(main){
+ok(old)=>{
+if save.verify(old).is_ok(){
+fs.write_atomic(self.backup_path(slot),old).map_err(|e|save.io(e))?
+}
+}
+err(_)=>{}
+}
+}
+fs.write_atomic(main,bytes).map_err(|e|save.io(e))
+}
+// The file `path` read and decoded: a problem of the file (not of the key) is `err(Corrupt)`.
+fn read_file(self,path:Str)->Res[save.Decoded,save.Err]!fs{
+match fs.read_bytes(path){
+ok(b)=>save.decode(self.format,b)
+err(e)=>err(save.Err.Corrupt("{e}"))
+}
+}
+// The payload carried from the version of the file to the program's.
+fn finish(self,d:save.Decoded,backup:Bool,problem:Str)->Res[save.Loaded,save.Err]{
+if d.version>self.version{
+return err(save.Err.Newer(d.version,self.version))
+}
+var v=d.version
+var p=d.payload
+while v<self.version{
+var found=false
+for (from,step) in self.migs{
+if not found and from==v{
+found=true
+match step(p){
+ok(q)=>{
+p=q
+}
+err(why)=>return err(save.Err.Migration(v,why))
+}
+}
+}
+if not found{
+return err(save.Err.NoMigration(v))
+}
+v+=1
+}
+ok(save.Loaded{payload:p,from:d.version,migrated:d.version<self.version,backup:backup,problem:problem})
+}
+/// Reads the slot, migrated to this version. A main file that is missing or damaged is replaced by the backup (`Loaded.backup`, with
+/// `problem` saying what was wrong); both gone is `NotFound` when neither file exists, else `Corrupt`. A wrong key, a newer version or a
+/// failed migration is an error at once: the backup would not do better.
+pub fn load(self,slot:Str)->Res[save.Loaded,save.Err]!fs{
+save.check_slot(slot)?
+let main=self.path(slot)
+let bak=self.backup_path(slot)
+var problem=""
+let has_main=fs.exists(main)
+let has_bak=fs.exists(bak)
+if not has_main and not has_bak{
+return err(save.Err.NotFound(slot))
+}
+if has_main{
+match self.read_file(main){
+ok(d)=>return self.finish(d,false,"")
+err(save.Err.Corrupt(why))=>{
+problem=why
+}
+err(e)=>return err(e)
+}
+}else{
+problem="the file is missing"
+}
+if not has_bak{
+return err(save.Err.Corrupt(problem))
+}
+match self.read_file(bak){
+ok(d)=>self.finish(d,true,problem)
+err(save.Err.Corrupt(why))=>err(save.Err.Corrupt("{problem}; backup: {why}"))
+err(e)=>err(e)
+}
+}
+/// `save` of the JSON text of `x` (any type with a JSON form).
+pub fn save_json[T:Json](self,slot:Str,x:T)->Res[(),save.Err]!fs{
+self.save(slot,json.encode(x).to_bytes())
+}
+/// `load` of a payload written by `save_json`.
+pub fn load_json[T:Json](self,slot:Str)->Res[T,save.Err]!fs{
+let l=self.load(slot)?
+match l.payload.text(){
+none=>err(save.Err.Decode("the payload is not text"))
+some(t)=>match json.decode[T](t){
+ok(v)=>ok(v)
+err(e)=>err(save.Err.Decode("{e}"))
+}
+}
+}
+/// Whether the slot has a main file or a backup.
+pub fn exists(self,slot:Str)->Bool!fs{
+save.slot_ok(slot)and(fs.exists(self.path(slot))or fs.exists(self.backup_path(slot)))
+}
+/// What the slot holds (the headers are read and the checksum is checked; no key and no migration is needed).
+pub fn info(self,slot:Str)->Res[save.Info,save.Err]!fs{
+save.check_slot(slot)?
+let main=self.path(slot)
+let has_bak=fs.exists(self.backup_path(slot))
+if not fs.exists(main){
+if has_bak{
+return ok(save.Info{slot:slot,version:0,size:0,ok:false,backup:true,modified:none})
+}
+return err(save.Err.NotFound(slot))
+}
+let b=fs.read_bytes(main).map_err(|e|save.io(e))?
+let modified=match fs.metadata(main){
+ok(m)=>m.modified
+err(_)=>none
+}
+match save.verify(b){
+ok(v)=>ok(save.Info{slot:slot,version:v,size:b.len(),ok:true,backup:has_bak,modified:modified})
+err(_)=>ok(save.Info{slot:slot,version:0,size:b.len(),ok:false,backup:has_bak,modified:modified})
+}
+}
+/// The slots that have a file or a backup, by name.
+pub fn slots(self)->Res[List[Str],save.Err]!fs{
+match fs.list_dir(self.dir){
+ok(names)=>{
+var out:List[Str]=[]
+for n in names{
+var base=""
+match n.strip_suffix(".sav"){
+some(b)=>{
+base=b
+}
+none=>match n.strip_suffix(".bak"){
+some(b)=>{
+base=b
+}
+none=>{}
+}
+}
+if base!=""and save.slot_ok(base)and not out.contains(base){
+out.push(base)
+}
+}
+ok(out.sorted())
+}
+err(fs.Err.NotFound(_))=>ok([])
+err(e)=>err(save.io(e))
+}
+}
+/// Removes the file, the backup and a stray temporary file of the slot (none of them there is not an error).
+pub fn delete(self,slot:Str)->Res[(),save.Err]!fs{
+save.check_slot(slot)?
+for p in [self.path(slot),self.backup_path(slot),"{self.path(slot)}.tmp"]{
+match fs.remove(p){
+ok(_)=>{}
+err(fs.Err.NotFound(_))=>{}
+err(e)=>return err(save.io(e))
+}
+}
+ok(())
+}
+}
