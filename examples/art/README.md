@@ -7,7 +7,7 @@ Pictures made by Siqod code alone (`docs/art-design.md`): no model files, no pai
 | `forge_surfels` | The forge scene of signed distance fields (`std.sdf`) sampled as surfels with the light baked in (`std.surf`), drawn as a picture. |
 | `bake_sheet` | The baker (`std.art`): the forge scene and a reference character seen from 8 directions in the pixel and gouache looks, as contact sheets; the planes of a sprite; the `.sqa` container (`std.asset`). |
 | `village_frame` | The runtime compositor (`std.sprite`): a yurt, an anvil and a hearth baked once, a walker of two layers recoloured per villager, composed into art frames with a per-pixel depth test (she is cut by the yurt where it is nearer) and written as contact sheets; `bench` times 400 sprites; `asset FILE` composes the same frame from a container; `light DIR` lights the village (`std.light`) in six variants and both looks as contact sheets; `lightbench` times the lighting. |
-| `village_win` | The same village in a window (Windows): you walk in it, lit by `std.light` (`[` `]` the hour, `N`, `R`, `S`, `L`, `G`). |
+| `village_win` | The same village in a window (Windows, macOS, Linux): you walk in it, lit by `std.light` (`[` `]` the hour, `N`, `R`, `S`, `L`, `G`). |
 
 ## Walk in the village (Windows)
 
@@ -31,6 +31,6 @@ village.exe
 
 The title shows the hour and the milliseconds the frame took to light, to compose and in all.
 
-`village.exe --hidden --auto --frames 120` runs a scripted walk through the hours and the weather in a window that is not shown and prints the frame times. `village_frame light DIR` (`siq run src/village_frame.sq light DIR` in that directory) writes the contact sheets of six lightings of the village, `village_light_pixel.png` and `village_light_gouache.png` (golden copies: `compiler/tests/art/golden/light_*.png`), and `village_frame lightbench` times the lighting.
+On Linux the window is an X11 one (`std.window`'s backend of 5.6h3; `$DISPLAY` needed): `./village --auto --frames 40 --verify` runs a scripted walk in a shown window and, at the end, compares the picture the X server holds of it (`GetImage`) with the one put on it (`compiler/tests/art.rs` does this under a private `Xvfb`). `village.exe --hidden --auto --frames 120` runs a scripted walk through the hours and the weather in a window that is not shown and prints the frame times. `village_frame light DIR` (`siq run src/village_frame.sq light DIR` in that directory) writes the contact sheets of six lightings of the village, `village_light_pixel.png` and `village_light_gouache.png` (golden copies: `compiler/tests/art/golden/light_*.png`), and `village_frame lightbench` times the lighting.
 
 `village_win/src/village.sq` and `walker.sq` are the files of `village_frame/src` and of `compiler/tests/art/src` (a test keeps them equal): change the master in the tests' directory and copy it.

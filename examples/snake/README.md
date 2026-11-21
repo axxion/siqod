@@ -1,6 +1,6 @@
 # Snake
 
-One game source, two programs: a browser page and a window on the desktop (Windows, macOS).
+One game source, two programs: a browser page and a window on the desktop (Windows, macOS, Linux).
 
 | File | What it is |
 |---|---|
@@ -9,7 +9,7 @@ One game source, two programs: a browser page and a window on the desktop (Windo
 | `src/sfx.sq` | The sounds (synthesized by `std.audio`, no asset files) and which one a frame plays; the page and the window both use it. |
 | `src/win_app.sq`, `src/win_main.sq` | The window (`std.window`): events, a frame loop paced by the display, the picture on the window's surface; sound through WASAPI (`std.audio_win`), a game controller through XInput (`std.input_win`). |
 
-## Play it in a window (Windows, macOS)
+## Play it in a window (Windows, macOS, Linux)
 
 ```
 siq build src/win_main.sq -o snake.exe
@@ -24,6 +24,8 @@ siq build src/win_main.sq --target macos -o snake
 ```
 
 The window is AppKit through the Objective-C runtime (the macOS backend of `std.window`): the picture is a layer of the view, a Retina screen gives the 2x ratio, and Command-Q or the close button closes it.
+
+On Linux the same entry builds with `--target linux` (or `linux-arm64`; `siq build` on Linux needs no flag) and opens an X11 window (Xorg, XWayland under Wayland and WSLg, `Xvfb`): `./snake` needs `$DISPLAY`, and answers `no window` without one. The protocol is spoken by `std.window` itself over the display's socket; the executable links the C library for the socket, `poll` and the clock only.
 
 (`siq run` is the interpreter, which has no windows: build the program and run the executable.) Arrows or WASD steer, Space, Enter or a click starts,
 P pauses, F toggles fullscreen, Escape closes. With a game controller (an Xbox pad or any XInput pad): the d-pad or the left stick steers, A starts, Start starts and pauses. The sounds play through the default audio output; `snake.exe --mute` plays without sound (and a machine with no audio device is silent by itself). The window scales its 640 by 480 picture to fit and follows the monitor's DPI.
