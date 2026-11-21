@@ -4,7 +4,7 @@ One game source, two programs: a browser page and a window on the desktop (Windo
 
 | File | What it is |
 |---|---|
-| `src/game.sq` | The rules, the drawing and the key handling: plain Siqod, no page and no window in it. |
+| `src/game.sq` | The rules, the drawing and the key handling: plain Siqod, no page and no window in it. The score and the best score are set from a glyph atlas (`std.glyph`, `siq topic glyph`): pixel-grid text with an outline, built once; the titles are vector text. |
 | `src/main.sq` | The page (`std.web`, `std.audio_web`): events, local storage for the best score, sound. |
 | `src/sfx.sq` | The sounds (synthesized by `std.audio`, no asset files) and which one a frame plays; the page and the window both use it. |
 | `src/win_app.sq`, `src/win_main.sq` | The window (`std.window`): events, a frame loop paced by the display, the picture on the window's surface; sound through WASAPI (`std.audio_win`), a game controller through XInput (`std.input_win`). |

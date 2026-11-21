@@ -49,3 +49,4 @@ tests     window.capture() -> Buf[U32] reads the client area back (capture_syste
 - Sound is `std.audio_win` (`siq topic audio`), game controllers `std.input` (`siq topic input`); a window's handlers may not play sounds (`!ui` only): play in the frame closure.
 - Not yet: touch and pen, the clipboard, IME composition, several windows, Wayland, Android. `!ui` is the effect of the whole stack; widgets (`std.ui`) come later on this window.
 - Worked games on one source: `examples/snake` and `examples/breakout` (`game.sq`/`play.sq` shared, `main.sq` the page, `win_main.sq` the window).
+- Text on the picture (a score, a menu, a clock): `std.glyph`, `siq topic glyph`; `examples/snake` sets its score with it, `examples/art/village_win` the hour.
