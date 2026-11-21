@@ -1,6 +1,6 @@
 # Topic: math
 
-`std.math` (floats), `std.vec` (vectors, matrices, quaternions) and `std.noise` (`siq topic noise`). Deterministic: only `+ - * /`, `sqrt` and fixed algorithms, never a C library, so every result is the same bits on the interpreter, every native target and `wasm` (a world generated from a seed is the same world everywhere). `Float` only; `NaN` has no fixed sign or payload.
+`std.math` (floats), `std.vec` (vectors, matrices, quaternions) and `std.noise` (`siq topic noise`). Deterministic: only `+ - * /`, `sqrt` and fixed algorithms, never a C library, so every result is the same bits on the interpreter, every native target and `wasm` (a world generated from a seed is the same world everywhere). `Float`, and `F32` (below); `NaN` has no fixed sign or payload.
 
 ```siqod run
 print(math.sin(1.0))
@@ -37,6 +37,35 @@ as methods  x.sin() cos() tan() asin() acos() atan() y.atan2(x) exp() ln() powf(
 - `powf` follows C99: `powf(x, 0)` and `powf(1, y)` are 1; a negative `x` with a whole `y` has the sign of an odd power, with another `y` it is `NaN`.
 - `sin`, `cos`, `tan` reduce exactly for any finite argument (`sin(1e22)` is right). `fract(x)` is `x - floor(x)`, so `fract(-0.25)` is `0.75`.
 - Not here: `sinh cosh tanh hypot log2 log10 exp2 expm1`.
+
+## `F32`
+
+Single precision. Every `F32` is a single: `+ - * /` and `sqrt` round once to single, as the machine's single instructions do (no fused multiply-add is ever made), so the bits are the same on every target and as on a GPU. `Float` and `F32` never mix (`x.to[F32]()`, `f.to[Float]()`); a literal takes the type it meets and is rounded (`let a: F32 = 0.1`).
+
+```siqod run
+let a: F32 = 0.1
+let b: F32 = 0.2
+print(a + b)
+print((a + b).to[Float]())
+print(0.1 + 0.2)
+print((16777216.0).to[F32]() + 1.0)
+print(F32.from_bits(1078530011).sin())
+```
+
+```output
+0.3
+0.30000001192092896
+0.30000000000000004
+16777216.0
+-8.742278e-8
+```
+
+```
+methods  abs sqrt powi(n) powf(y) floor ceil round trunc fract fixed(places) sin cos tan asin acos atan atan2(x) exp ln cbrt   bits() F32.from_bits(n)   math.min max clamp
+```
+
+- `x ** n` is for `Int` and `Float` only: `x.powi(n)`, `x.powf(y)`. `sin`, `exp` and the rest are the `Float` function rounded to single (the same bits everywhere, not those of a GPU's own `sin`); `sqrt` is correctly rounded; `xs.sum()` rounds every partial sum.
+- An `Int` above 2^53 becomes a double first, then a single. `F32x4` lanes, `Buf[F32]` and C `float` hold the same singles.
 
 ## `std.vec`
 

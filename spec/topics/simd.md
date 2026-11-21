@@ -25,6 +25,7 @@ print(U8x16.load(bytes,0)[2])
 - Make: `T.splat(x)`, `T.of(a,b,...)`, `I64x2.load(xs,i)` / `F64x2.load(xs,i)` (two elements of a list), `U8x16.load(bytes,i)` (sixteen bytes). `v[i]` reads a lane, `v[i]=x` sets one (bounds-checked).
 - Lane-wise `+ - * /` (`*` and `/` for floats) and `& | ^` (integers); integer `+` and `-` trap on overflow in any lane (`wrap_add`, `wrap_sub` wrap).
 - Comparisons are methods giving a mask: `cmp_eq cmp_ne cmp_lt cmp_le cmp_gt cmp_ge`; `m.select(a,b)` picks lanes; `v.mask()` is the top bit of each lane as an `Int` (lane 0 in bit 0). Also `any all min max sum min_lane max_lane to_list`; `==` compares all lanes.
+- An `F32x4` lane is an `F32` (`siq topic math`): `v + w` has the bits of the four scalar `F32` sums, on every target.
 - A vector lives in a register: a local, parameter or result, never inside another value (a list of vectors, a field, a tuple part, an `Opt`, a closure capture: `E0456`).
 - There are no 256-bit types. The library already uses vectors in `Str.find`, `contains`, `split`, `replace` and `xs.sum()`.
 

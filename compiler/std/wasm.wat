@@ -1036,6 +1036,21 @@
   local.get $s
 )
 
+;; The sum of a list of singles (each held as a double): every partial sum is rounded to single.
+(func $sum_f32 (param $l i64) (result f64)
+  (local $a i32) (local $end i32) (local $s f64)
+  local.get $l i32.wrap_i64 local.tee $a i32.load offset=8 i32.const 3 i32.shl local.get $a i32.add local.set $end
+  block $done
+    loop $top
+      local.get $a local.get $end i32.ge_u br_if $done
+      local.get $s local.get $a f64.load offset=24 f64.add f32.demote_f64 f64.promote_f32 local.set $s
+      local.get $a i32.const 8 i32.add local.set $a
+      br $top
+    end
+  end
+  local.get $s
+)
+
 (func $sum_float (param $l i64) (result f64)
   (local $a i32) (local $end i32) (local $s f64)
   local.get $l i32.wrap_i64 local.tee $a i32.load offset=8 i32.const 3 i32.shl local.get $a i32.add local.set $end

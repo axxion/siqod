@@ -1,0 +1,249 @@
+// What the `F32` tests share: the SplitMix64 stream that makes their inputs (integer operations only, so the Python
+// mirror in `tools/golden_f32.py` makes the same ones), the singles built from it, and the hash of results.
+use std.math
+
+pub struct Split {
+    pub s: U64
+}
+
+impl Split {
+    pub fn new(seed: Int) -> Split {
+        Split { s: seed.to[U64]() }
+    }
+
+    pub fn next(mut self) -> U64 {
+        self.s = self.s.wrap_add(0x9E3779B97F4A7C15)
+        var z = self.s
+        z = (z ^ (z >> 30)).wrap_mul(0xBF58476D1CE4E5B9)
+        z = (z ^ (z >> 27)).wrap_mul(0x94D049BB133111EB)
+        z ^ (z >> 31)
+    }
+}
+
+pub const H0: U64 = 0xCBF29CE484222325
+
+/// The running hash `h` with the value `v` mixed in.
+pub fn mix(h: U64, v: U64) -> U64 {
+    let x = (h ^ v).wrap_mul(0x100000001B3)
+    x ^ (x >> 29)
+}
+
+/// The bits of a single, every `NaN` the same (its sign and payload are the machine's).
+pub fn bits(x: F32) -> U64 {
+    if x != x { 2143289344 } else { x.bits().to[U64]() }
+}
+
+/// The bits of a double, every `NaN` the same.
+pub fn bits64(x: Float) -> U64 {
+    if x != x {
+        return 9221120237041090560
+    }
+    let b = x.bits()
+    (((b >> 32) & 0xFFFFFFFF).to[U64]() << 32) | (b & 0xFFFFFFFF).to[U64]()
+}
+
+pub fn mix_f(h: U64, x: F32) -> U64 {
+    mix(h, bits(x))
+}
+
+/// The single with the low 32 bits of `u` as its pattern: every kind of value, `inf`, `NaN` and subnormals among them.
+pub fn raw(u: U64) -> F32 {
+    F32.from_bits((u & 0xFFFFFFFF).to[Int]())
+}
+
+/// A single with its exponent field in `lo..=hi` (127 is 2^0), its fraction from `u` and a sign from `u`.
+pub fn make(u: U64, lo: Int, hi: Int) -> F32 {
+    let frac = (u & 0x7FFFFF).to[Int]()
+    let field = lo + ((u >> 23) & 0xFF).to[Int]() % (hi - lo + 1)
+    var b = (field << 23) | frac
+    if (u >> 63) == 1 {
+        b = b | 2147483648
+    }
+    F32.from_bits(b)
+}
+
+/// The double with the 64 bits of `u`.
+pub fn double(u: U64) -> Float {
+    let hi = (u >> 32).to[Int]()
+    let lo = (u & 0xFFFFFFFF).to[Int]()
+    let signed_hi = if hi >= 2147483648 { hi - 4294967296 } else { hi }
+    Float.from_bits(signed_hi * 4294967296 + lo)
+}
+
+pub fn hex16(h: U64) -> Str {
+    let digits = "0123456789abcdef"
+    var s = ""
+    var i = 60
+    while i >= 0 {
+        let d = ((h >> i) & 15).to[Int]()
+        s = s + digits[d..d + 1]
+        i -= 4
+    }
+    s
+}
+
+/// Values every operation meets: zeros, ones, the ends of the range, values next to 2^24, `inf`, `NaN`.
+pub fn edge() -> List[F32] {
+    let patterns = [0, 2147483648, 1065353216, 3212836864, 1056964608, 1077936128, 1036831949, 1266679808, 1266679809,
+                    2139095039, 8388608, 1, 2139095040, 4286578688, 2143289344, 1063675494, 1078530011, 3221225472]
+    var out: List[F32] = []
+    for p in patterns {
+        out.push(F32.from_bits(p))
+    }
+    out
+}
+
+/// Every operation of the tests by number: its name, and how many inputs it takes.
+pub fn names() -> List[Str] {
+    ["add", "sub", "mul", "div", "neg", "abs", "min", "max", "lt", "le", "eq", "sqrt", "floor", "ceil", "round", "trunc",
+     "fract", "from_f64", "from_i64", "widen", "to_i64", "powi", "sin", "cos", "exp", "ln", "sum", "dot", "horner"]
+}
+
+pub fn nargs(fi: Int) -> Int {
+    if fi <= 3 or (fi >= 6 and fi <= 10) { 2 } else { 1 }
+}
+
+/// A pair of inputs of operation `fi` for input number `i`: all patterns for the first of every four, the whole
+/// exponent range for the second, a narrow range (so that sums cancel and products stay finite) for the rest.
+pub fn pair(i: Int, mut rng: Split) -> (F32, F32) {
+    let u = rng.next()
+    let v = rng.next()
+    if i % 4 == 0 {
+        return (raw(u), raw(v))
+    }
+    if i % 4 == 1 {
+        return (make(u, 1, 254), make(v, 1, 254))
+    }
+    (make(u, 118, 136), make(v, 118, 136))
+}
+
+/// The hash `h` with the result of operation `fi` on inputs number `i` mixed in.
+pub fn step(fi: Int, i: Int, mut rng: Split, h: U64) -> U64 {
+    var out = h
+    if nargs(fi) == 2 {
+        let p = pair(i, mut rng)
+        out = apply2(fi, p.0, p.1, out)
+    } else {
+        out = apply1(fi, i, mut rng, out)
+    }
+    out
+}
+
+/// The hash `h` with the result of the two-input operation `fi` on `a` and `b` mixed in.
+pub fn apply2(fi: Int, a: F32, b: F32, h: U64) -> U64 {
+    match fi {
+        0 => mix_f(h, a + b)
+        1 => mix_f(h, a - b)
+        2 => mix_f(h, a * b)
+        3 => mix_f(h, a / b)
+        6 => mix_f(h, math.min(a, b))
+        7 => mix_f(h, math.max(a, b))
+        8 => mix(h, if a < b { 1 } else { 0 })
+        9 => mix(h, if a <= b { 1 } else { 0 })
+        _ => mix(h, if a == b { 1 } else { 0 })
+    }
+}
+
+fn narrow(u: U64) -> F32 {
+    make(u, 1, 254).abs()
+}
+
+/// The hash `h` with the result of the one-input operation `fi` on input number `i` of the stream mixed in.
+pub fn apply1(fi: Int, i: Int, mut rng: Split, h: U64) -> U64 {
+    let u = rng.next()
+    let x = if i % 3 == 0 { raw(u) } else { make(u, 90, 160) }
+    match fi {
+        4 => mix_f(h, -x)
+        5 => mix_f(h, x.abs())
+        11 => {
+            // The square root of what is not negative, nor `NaN`.
+            let y = if i % 3 == 0 { raw(u & 0x7FFFFFFF) } else { narrow(u) }
+            if y != y { h } else { mix_f(h, y.sqrt()) }
+        }
+        12 => mix_f(h, x.floor())
+        13 => mix_f(h, x.ceil())
+        14 => mix_f(h, x.round())
+        15 => mix_f(h, x.trunc())
+        16 => mix_f(h, x.fract())
+        17 => mix_f(h, double(u).to[F32]())
+        18 => {
+            // A whole number of any size: shifted down by up to 63 places.
+            let sh = ((u >> 58) & 63).to[Int]()
+            let m = (u & 0x7FFFFFFFFFFFFFFF).to[Int]() >> sh
+            let n = if (u >> 57) & 1 == 1 { -m } else { m }
+            mix_f(h, n.to[F32]())
+        }
+        19 => {
+            let d = x.to[Float]()
+            mix(mix_f(h, d.to[F32]()), bits64(d))
+        }
+        20 => {
+            let y = make(u, 100, 160)
+            mix(h, (y.to[I64]() + 4611686018427387904).to[U64]())
+        }
+        21 => {
+            let n = ((u >> 40) & 15).to[Int]() - 7
+            mix_f(h, make(u, 120, 134).powi(n))
+        }
+        22 => mix_f(h, make(u, 100, 135).sin())
+        23 => mix_f(h, make(u, 100, 135).cos())
+        24 => mix_f(h, make(u, 100, 133).exp())
+        25 => mix_f(h, narrow(u).ln())
+        26 => {
+            // Sequential sums: `sum` and a loop agree.
+            var xs: List[F32] = []
+            var t: F32 = 0.0
+            var r = Split.new((u >> 2).to[Int]())
+            for _k in 0..40 {
+                let y = make(r.next(), 118, 138)
+                xs.push(y)
+                t += y
+            }
+            mix_f(mix_f(h, xs.sum()), t)
+        }
+        27 => {
+            // A dot product: every product and every sum rounds.
+            var t: F32 = 0.0
+            var r = Split.new((u >> 2).to[Int]())
+            for _k in 0..40 {
+                let a = make(r.next(), 118, 136)
+                let b = make(r.next(), 118, 136)
+                t += a * b
+            }
+            mix_f(h, t)
+        }
+        _ => {
+            // Horner's rule with a polynomial of degree 7.
+            var t: F32 = make(u, 120, 126)
+            let z = make(u >> 3, 120, 126)
+            var r = Split.new((u >> 2).to[Int]())
+            for _k in 0..8 {
+                t = t * z + make(r.next(), 120, 130)
+            }
+            mix_f(h, t)
+        }
+    }
+}
+
+/// The hash `h` with operation `fi` on the edge values `a` and `b` mixed in (the operations that need no particular
+/// range of input; the others leave `h` as it is).
+pub fn edge_step(fi: Int, a: F32, b: F32, h: U64) -> U64 {
+    if nargs(fi) == 2 {
+        return apply2(fi, a, b, h)
+    }
+    match fi {
+        4 => mix_f(h, -a)
+        5 => mix_f(h, a.abs())
+        11 => if a != a { h } else { mix_f(h, a.abs().sqrt()) }
+        12 => mix_f(h, a.floor())
+        13 => mix_f(h, a.ceil())
+        14 => mix_f(h, a.round())
+        15 => mix_f(h, a.trunc())
+        16 => mix_f(h, a.fract())
+        22 => mix_f(h, a.sin())
+        23 => mix_f(h, a.cos())
+        24 => mix_f(h, a.exp())
+        25 => mix_f(h, a.ln())
+        _ => h
+    }
+}
