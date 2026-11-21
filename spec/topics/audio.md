@@ -42,6 +42,7 @@ files     audio.Sound.from_wav(bytes) -> Res[Sound, audio.Err{Bad(Str) Unsupport
           reads PCM 8 (unsigned), 16, 24, 32, float 32 and 64, mono or stereo, extensible, odd chunks; sound.rate .channels .frames() .seconds() .scaled(gain)
 mixer     m = audio.Mixer.new(rate)   v = m.play(sound) | m.play_with(sound, volume, pan -1.0..1.0, looped) | m.play_loop(sound) | m.tone(freq,secs)
           v.stop() v.is_playing() v.set_volume(x) v.set_pan(x)   m.set_volume(x) m.stop_all() m.playing()   at most 32 voices, the oldest give way
+          m.play_pull(rate, channels, volume, pan, |n| -> Buf[I16]) -> Voice: a voice fed by a source (n frames wanted, an empty buffer ends it); music files: `siq topic ogg` (`ogg.play`)
           m.render(frames) -> Buf[I16] interleaved left,right (a voice that ends is removed); audio.wav_bytes(rate, 2, buf) / audio.pcm_bytes(buf)
 browser   use std.audio_web   au = audio_web.start() !audio   au.play(sound) au.play_with(..) au.play_loop(..) au.tone(f,s) au.set_volume(x) au.stop_all() au.ready() au.playing()
 windows   use std.audio_win   au = audio_win.start() !audio (never fails: no device = silent handle)  audio_win.open() -> Res[Audio, Str]  audio_win.silent(why)

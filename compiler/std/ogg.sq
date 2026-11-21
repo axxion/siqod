@@ -1,0 +1,1728 @@
+// ogg: Ogg Vorbis decoding (5.12g), pure Siqod, Vorbis I (floor type 1, residue types 0, 1 and 2, any number of channels up to 255, both
+// block sizes, channel coupling). `ogg.open(bytes)` reads the three header packets and gives a `Stream` that decodes in blocks of
+// any size (`read`, interleaved 16-bit samples; `read_float`), with loop points (`with_loop`, the comment tags `LOOPSTART`,
+// `LOOPLENGTH`, `LOOPEND`) and a rewind; `ogg.play` feeds a stream to an `audio.Mixer` voice, a block at a time; `ogg.decode` reads a
+// whole file into an `audio.Sound`. All arithmetic is IEEE binary64 with the fixed operation order of this file and `std.math`'s
+// deterministic `sin` and `cos`, so the samples are the same on every target. Nothing here traps on a damaged file: `err`. A page whose
+// CRC-32 does not match is an error (`Stream.with_crc(false)` skips the check). Not supported: floor type 0 (no encoder in use writes
+// it), chained streams (decoding ends at the first end of stream), several logical streams (the first one is read).
+
+/// Why a file could not be read.
+@derive(Eq,Show)
+pub enum Err{
+/// Not an Ogg file, or one that breaks the container format: what was wrong.
+Bad(Str)
+/// An Ogg file that does not hold Vorbis (Opus, FLAC, Theora, ...).
+NotVorbis
+/// A feature of Vorbis this decoder does not have: what.
+Unsupported(Str)
+/// The file ends inside the headers.
+Truncated
+/// The CRC-32 of a page does not match: the number of the page.
+Checksum(Int)
+/// The setup header is not valid: what was wrong.
+Setup(Str)
+/// An audio packet is not valid: what was wrong.
+Audio(Str)
+}
+/// What a file says about itself: the `channels`, the `rate`, the `vendor` and the `comments` (`NAME`, `value`; names in upper case),
+/// the number of `frames` (from the granule position of the last page; -1 when it is not known) and the loop points of the tags
+/// (-1 when there are none).
+pub struct Info{
+pub channels:Int
+pub rate:Int
+pub bitrate:Int
+pub vendor:Str
+pub comments:List[(Str,Str)]
+pub frames:Int
+pub loop_start:Int
+pub loop_end:Int
+}
+// ---------------------------------------------------------------- bits
+// The bits of a packet, least significant first. Reading past the end sets `eof` and gives zeros.
+struct Br{
+b:Bytes
+pos:Int
+end:Int
+eof:Bool
+}
+impl ogg.Br{
+fn bits(mut self,n:Int)->Int{
+var v=0
+var got=0
+while got<n{
+if self.pos>=self.end{
+self.eof=true
+return v
+}
+let byte=self.b[self.pos>>3]
+let off=self.pos&7
+var take=8-off
+if take>n-got{
+take=n-got
+}
+v=v|(((byte>>off)&((1<<take)-1))<<got)
+self.pos+=take
+got+=take
+}
+v
+}
+fn bit(mut self)->Int{
+if self.pos>=self.end{
+self.eof=true
+return 0
+}
+let v=(self.b[self.pos>>3]>>(self.pos&7))&1
+self.pos+=1
+v
+}
+}
+fn ilog(x:Int)->Int{
+var n=0
+var v=x
+while v>0{
+n+=1
+v=v>>1
+}
+n
+}
+// m * 2^e, exactly.
+fn ldexp(m:Float,e:Int)->Float{
+var r=m
+var k=e
+while k>0{
+r=r*2.0
+k-=1
+}
+while k<0{
+r=r*0.5
+k+=1
+}
+r
+}
+fn unpack_float(x:Int)->Float{
+let mant=(x&2097151).to[Float]()
+let e=(x&2145386496)>>21
+let m=if (x&2147483648)!=0{-mant}else{mant}
+ogg.ldexp(m,e-788)
+}
+// ---------------------------------------------------------------- codebooks
+// A codebook: `kid[2*node+bit]` is the next node (positive), a leaf (`-(entry+1)`) or 0 (nothing: not a code); `vq` the vectors of the
+// entries, `dims` numbers each (empty for a book without a lookup table).
+struct Book{
+dims:Int
+entries:Int
+kid:List[Int]
+vq:Buf[F64]
+}
+fn tree_of(lens:List[Int])->Res[List[Int],Str]{
+let n=lens.len()
+var kid:List[Int]=[0,0]
+var avail:List[Int]=[0]*33
+var first=-1
+for i in 0..n{
+if first<0 and lens[i]>0{
+first=i
+}
+}
+if first<0{
+return ok(kid)
+}
+var codes:List[Int]=[0]*n
+for i in 1..=lens[first]{
+avail[i]=1<<(32-i)
+}
+for i in first+1..n{
+let z=lens[i]
+if z==0{
+continue
+}
+var y=z
+while y>0 and avail[y]==0{
+y-=1
+}
+if y==0{
+return err("a codebook has more codes than its lengths allow")
+}
+let res=avail[y]
+avail[y]=0
+codes[i]=res
+var yy=z
+while yy>y{
+avail[yy]=res+(1<<(32-yy))
+yy-=1
+}
+}
+var nodes=1
+for i in 0..n{
+let z=lens[i]
+if z==0{
+continue
+}
+var node=0
+for d in 1..=z{
+let bit=(codes[i]>>(32-d))&1
+if d==z{
+kid[2*node+bit]=-(i+1)
+}else{
+var nx=kid[2*node+bit]
+if nx<=0{
+nx=nodes
+nodes+=1
+kid.push(0)
+kid.push(0)
+kid[2*node+bit]=nx
+}
+node=nx
+}
+}
+}
+ok(kid)
+}
+fn lookup1_values(entries:Int,dims:Int)->Int{
+var r=1
+loop{
+var p=1
+var over=false
+for _i in 0..dims{
+p=p*(r+1)
+if p>entries{
+over=true
+break
+}
+}
+if over{
+return r
+}
+r+=1
+}
+r
+}
+fn read_book(mut br:ogg.Br)->Res[ogg.Book,ogg.Err]{
+if br.bits(24)!=5653314{
+return err(ogg.Err.Setup("a codebook has no sync pattern"))
+}
+let dims=br.bits(16)
+let entries=br.bits(24)
+if dims<1{
+return err(ogg.Err.Setup("a codebook has no dimensions"))
+}
+if entries>1048576 or entries*dims>16777216{
+return err(ogg.Err.Unsupported("a codebook of {entries} entries and {dims} dimensions"))
+}
+var lens:List[Int]=[0]*entries
+if br.bit()==0{
+let sparse=br.bit()==1
+for i in 0..entries{
+if sparse{
+if br.bit()==1{
+lens[i]=br.bits(5)+1
+}
+}else{
+lens[i]=br.bits(5)+1
+}
+if br.eof{
+return err(ogg.Err.Truncated)
+}
+}
+}else{
+var len=br.bits(5)+1
+var at=0
+while at<entries{
+let num=br.bits(ogg.ilog(entries-at))
+if len>32 or at+num>entries{
+return err(ogg.Err.Setup("a codebook has bad ordered lengths"))
+}
+for i in at..at+num{
+lens[i]=len
+}
+at+=num
+len+=1
+}
+}
+if br.eof{
+return err(ogg.Err.Truncated)
+}
+let kid=match ogg.tree_of(lens){
+ok(k)=>k
+err(why)=>return err(ogg.Err.Setup(why))
+}
+let lt=br.bits(4)
+var vq:Buf[F64]=Buf.new(0)
+if lt==1 or lt==2{
+let minv=ogg.unpack_float(br.bits(32))
+let delta=ogg.unpack_float(br.bits(32))
+let vbits=br.bits(4)
+let valbits=vbits+1
+let seq=br.bit()==1
+let nvals=if lt==1{ogg.lookup1_values(entries,dims)}else{entries*dims}
+var mult:List[Int]=[]
+for _i in 0..nvals{
+mult.push(br.bits(valbits))
+if br.eof{
+break
+}
+}
+if br.eof{
+return err(ogg.Err.Truncated)
+}
+vq=Buf.new(entries*dims)
+for e in 0..entries{
+var last=0.0
+var div=1
+for j in 0..dims{
+var idx=0
+if lt==1{
+idx=(e/div)%nvals
+div=div*nvals
+}else{
+idx=e*dims+j
+}
+let v=mult[idx].to[Float]()*delta+minv+last
+if seq{
+last=v
+}
+vq[e*dims+j]=v
+}
+}
+}else if lt!=0{
+return err(ogg.Err.Setup("a codebook has lookup type {lt}"))
+}
+ok(ogg.Book{dims:dims,entries:entries,kid:kid,vq:vq})
+}
+// The entry the next code of `br` stands for, or -1 (no such code, or the packet ended).
+fn scalar(b:ogg.Book,mut br:ogg.Br)->Int{
+var node=0
+loop{
+let bit=br.bit()
+if br.eof{
+return -1
+}
+let nx=b.kid[2*node+bit]
+if nx==0{
+return -1
+}
+if nx<0{
+return -nx-1
+}
+node=nx
+}
+-1
+}
+// ---------------------------------------------------------------- setup
+struct Floor{
+partitions:Int
+class_list:List[Int]
+class_dim:List[Int]
+class_sub:List[Int]
+master:List[Int]
+sub_books:List[List[Int]]
+mult:Int
+xs:List[Int]
+order:List[Int]
+lo:List[Int]
+hi:List[Int]
+}
+struct Residue{
+kind:Int
+begin:Int
+end:Int
+psize:Int
+classes:Int
+classbook:Int
+books:List[List[Int]]
+}
+struct Mapping{
+submaps:Int
+cm:List[Int]
+ca:List[Int]
+mux:List[Int]
+sub_floor:List[Int]
+sub_res:List[Int]
+}
+struct Mode{
+long:Bool
+mapping:Int
+}
+struct Setup{
+books:List[ogg.Book]
+floors:List[ogg.Floor]
+residues:List[ogg.Residue]
+mappings:List[ogg.Mapping]
+modes:List[ogg.Mode]
+}
+fn bad(why:Str)->ogg.Err{
+ogg.Err.Setup(why)
+}
+fn read_floor(mut br:ogg.Br,nbooks:Int)->Res[ogg.Floor,ogg.Err]{
+let kind=br.bits(16)
+if kind!=1{
+return err(ogg.Err.Unsupported("floor type {kind}"))
+}
+let parts=br.bits(5)
+var cl:List[Int]=[]
+var maxc=-1
+for _i in 0..parts{
+let c=br.bits(4)
+cl.push(c)
+if c>maxc{
+maxc=c
+}
+}
+var cdim:List[Int]=[]
+var csub:List[Int]=[]
+var master:List[Int]=[]
+var sb:List[List[Int]]=[]
+for _c in 0..=maxc{
+cdim.push(br.bits(3)+1)
+let s=br.bits(2)
+csub.push(s)
+var m=0
+if s!=0{
+m=br.bits(8)
+if m>=nbooks{
+return err(ogg.bad("a floor names the codebook {m}"))
+}
+}
+master.push(m)
+var books:List[Int]=[]
+for _j in 0..(1<<s){
+let b=br.bits(8)-1
+if b>=nbooks{
+return err(ogg.bad("a floor names the codebook {b}"))
+}
+books.push(b)
+}
+sb.push(books)
+}
+let mult=br.bits(2)+1
+let rb=br.bits(4)
+var xs:List[Int]=[0,1<<rb]
+for i in 0..parts{
+for _j in 0..cdim[cl[i]]{
+xs.push(br.bits(rb))
+}
+}
+if br.eof{
+return err(ogg.Err.Truncated)
+}
+let cnt=xs.len()
+if cnt>65{
+return err(ogg.bad("a floor has {cnt} points"))
+}
+var lo:List[Int]=[0]*cnt
+var hi:List[Int]=[0]*cnt
+for i in 0..cnt{
+for j in 0..i{
+if xs[j]==xs[i]{
+return err(ogg.bad("a floor has two equal points"))
+}
+}
+}
+for i in 2..cnt{
+var l=-1
+var h=-1
+for j in 0..i{
+if xs[j]<xs[i] and (l<0 or xs[j]>xs[l]){
+l=j
+}
+if xs[j]>xs[i] and (h<0 or xs[j]<xs[h]){
+h=j
+}
+}
+lo[i]=l
+hi[i]=h
+}
+let order=(0..cnt).sorted_by(|i|xs[i])
+ok(ogg.Floor{partitions:parts,class_list:cl,class_dim:cdim,class_sub:csub,master:master,sub_books:sb,mult:mult,xs:xs,order:order,lo:lo,hi:hi})
+}
+fn read_residue(mut br:ogg.Br,kind:Int,nbooks:Int)->Res[ogg.Residue,ogg.Err]{
+let begin=br.bits(24)
+let end=br.bits(24)
+let psize=br.bits(24)+1
+let classes=br.bits(6)+1
+let cb=br.bits(8)
+if cb>=nbooks{
+return err(ogg.bad("a residue names the codebook {cb}"))
+}
+var cascade:List[Int]=[]
+for _i in 0..classes{
+let low=br.bits(3)
+var high=0
+if br.bit()==1{
+high=br.bits(5)
+}
+cascade.push(high*8+low)
+}
+var books:List[List[Int]]=[]
+for i in 0..classes{
+var row:List[Int]=[]
+for j in 0..8{
+if (cascade[i]&(1<<j))!=0{
+let b=br.bits(8)
+if b>=nbooks{
+return err(ogg.bad("a residue names the codebook {b}"))
+}
+row.push(b)
+}else{
+row.push(-1)
+}
+}
+books.push(row)
+}
+if br.eof{
+return err(ogg.Err.Truncated)
+}
+ok(ogg.Residue{kind:kind,begin:begin,end:end,psize:psize,classes:classes,classbook:cb,books:books})
+}
+fn read_mapping(mut br:ogg.Br,channels:Int,nfloors:Int,nres:Int)->Res[ogg.Mapping,ogg.Err]{
+if br.bits(16)!=0{
+return err(ogg.Err.Unsupported("a mapping type other than 0"))
+}
+var submaps=1
+if br.bit()==1{
+submaps=br.bits(4)+1
+}
+var cm:List[Int]=[]
+var ca:List[Int]=[]
+if br.bit()==1{
+let steps=br.bits(8)+1
+let w=ogg.ilog(channels-1)
+for _i in 0..steps{
+let m=br.bits(w)
+let a=br.bits(w)
+if m==a or m>=channels or a>=channels{
+return err(ogg.bad("a mapping couples channels {m} and {a}"))
+}
+cm.push(m)
+ca.push(a)
+}
+}
+if br.bits(2)!=0{
+return err(ogg.bad("a mapping has reserved bits"))
+}
+var mux:List[Int]=[0]*channels
+if submaps>1{
+for c in 0..channels{
+mux[c]=br.bits(4)
+if mux[c]>=submaps{
+return err(ogg.bad("a mapping assigns a channel to a submap that is not there"))
+}
+}
+}
+var sf:List[Int]=[]
+var sr:List[Int]=[]
+for _s in 0..submaps{
+let _t=br.bits(8)
+let f=br.bits(8)
+let r=br.bits(8)
+if f>=nfloors or r>=nres{
+return err(ogg.bad("a mapping names a floor or residue that is not there"))
+}
+sf.push(f)
+sr.push(r)
+}
+ok(ogg.Mapping{submaps:submaps,cm:cm,ca:ca,mux:mux,sub_floor:sf,sub_res:sr})
+}
+fn parse_setup(pkt:Bytes,channels:Int)->Res[ogg.Setup,ogg.Err]{
+var br=ogg.Br{b:pkt,pos:56,end:pkt.len()*8,eof:false}
+let nbooks=br.bits(8)+1
+var books:List[ogg.Book]=[]
+for _i in 0..nbooks{
+books.push(ogg.read_book(mut br)?)
+}
+let ntime=br.bits(6)+1
+for _i in 0..ntime{
+if br.bits(16)!=0{
+return err(ogg.bad("a time transform is not 0"))
+}
+}
+let nfloors=br.bits(6)+1
+var floors:List[ogg.Floor]=[]
+for _i in 0..nfloors{
+floors.push(ogg.read_floor(mut br,nbooks)?)
+}
+let nres=br.bits(6)+1
+var residues:List[ogg.Residue]=[]
+for _i in 0..nres{
+let kind=br.bits(16)
+if kind>2{
+return err(ogg.Err.Unsupported("residue type {kind}"))
+}
+let r=ogg.read_residue(mut br,kind,nbooks)?
+if books[r.classbook].dims<1 or books[r.classbook].entries<1{
+return err(ogg.bad("a residue has an empty class book"))
+}
+residues.push(r)
+}
+let nmaps=br.bits(6)+1
+var maps:List[ogg.Mapping]=[]
+for _i in 0..nmaps{
+maps.push(ogg.read_mapping(mut br,channels,nfloors,nres)?)
+}
+let nmodes=br.bits(6)+1
+var modes:List[ogg.Mode]=[]
+for _i in 0..nmodes{
+let long=br.bit()==1
+if br.bits(16)!=0 or br.bits(16)!=0{
+return err(ogg.bad("a mode has a window or transform type other than 0"))
+}
+let m=br.bits(8)
+if m>=nmaps{
+return err(ogg.bad("a mode names a mapping that is not there"))
+}
+modes.push(ogg.Mode{long:long,mapping:m})
+}
+if br.bit()!=1 or br.eof{
+return err(ogg.bad("the setup header has no framing bit"))
+}
+ok(ogg.Setup{books:books,floors:floors,residues:residues,mappings:maps,modes:modes})
+}
+// ---------------------------------------------------------------- the transform
+// The tables of the inverse MDCT of blocks of `n` samples (`n/2` coefficients), by a complex FFT of `n/8` points: the twiddles before and
+// after (`pc`, `ps`) and of the FFT (`fc`, `fs`).
+struct Mdct{
+n:Int
+pc:Buf[F64]
+ps:Buf[F64]
+fc:Buf[F64]
+fs:Buf[F64]
+}
+fn make_mdct(n:Int)->ogg.Mdct{
+let m=n/2
+let h=m/2
+var pc:Buf[F64]=Buf.new(h)
+var ps:Buf[F64]=Buf.new(h)
+for j in 0..h{
+let th=math.PI*(8*j+1).to[Float]()/(8*m).to[Float]()
+pc[j]=math.cos(th)
+ps[j]=math.sin(th)
+}
+var fc:Buf[F64]=Buf.new(h/2)
+var fs:Buf[F64]=Buf.new(h/2)
+for k in 0..h/2{
+let th=2.0*math.PI*k.to[Float]()/h.to[Float]()
+fc[k]=math.cos(th)
+fs[k]=-math.sin(th)
+}
+ogg.Mdct{n:n,pc:pc,ps:ps,fc:fc,fs:fs}
+}
+// The inverse MDCT of the `n/2` coefficients `x`: `n` samples, `y[i] = sum x[k] cos(2 pi / n (i + 1/2 + n/4)(k + 1/2))`.
+fn imdct(t:ogg.Mdct,x:Buf[F64])->Buf[F64]{
+let n=t.n
+let m=n/2
+let h=m/2
+var re:Buf[F64]=Buf.new(h)
+var im:Buf[F64]=Buf.new(h)
+for j in 0..h{
+let a=x[2*j]
+let b=x[m-1-2*j]
+re[j]=a*t.pc[j]+b*t.ps[j]
+im[j]=b*t.pc[j]-a*t.ps[j]
+}
+// bit reversal
+var j=0
+for i in 1..h{
+var bit=h>>1
+while (j&bit)!=0{
+j=j^bit
+bit=bit>>1
+}
+j=j^bit
+if i<j{
+let tr=re[i]
+let ti=im[i]
+re[i]=re[j]
+im[i]=im[j]
+re[j]=tr
+im[j]=ti
+}
+}
+var len=2
+while len<=h{
+let half=len/2
+let step=h/len
+var i=0
+while i<h{
+for k in 0..half{
+let wr=t.fc[k*step]
+let wi=t.fs[k*step]
+let a=i+k
+let b=a+half
+let tr=re[b]*wr-im[b]*wi
+let ti=re[b]*wi+im[b]*wr
+re[b]=re[a]-tr
+im[b]=im[a]-ti
+re[a]=re[a]+tr
+im[a]=im[a]+ti
+}
+i+=len
+}
+len=len*2
+}
+var c:Buf[F64]=Buf.new(m)
+for p in 0..h{
+let ur=re[p]*t.pc[p]+im[p]*t.ps[p]
+let ui=im[p]*t.pc[p]-re[p]*t.ps[p]
+c[2*p]=ur
+c[m-1-2*p]=-ui
+}
+var y:Buf[F64]=Buf.new(n)
+let q=m/2
+for i in 0..n{
+if i<q{
+y[i]=c[i+q]
+}else if i<3*q{
+y[i]=-c[3*q-1-i]
+}else{
+y[i]=-c[i-3*q]
+}
+}
+y
+}
+// The rising half of a window of `n` samples: `n/2` values.
+fn slope_of(n:Int)->Buf[F64]{
+let h=n/2
+var w:Buf[F64]=Buf.new(h)
+for i in 0..h{
+let s=math.sin(math.PI*(i.to[Float]()+0.5)/n.to[Float]())
+w[i]=math.sin(0.5*math.PI*s*s)
+}
+w
+}
+// ---------------------------------------------------------------- the decoder
+// Everything that does not change while decoding.
+struct Cfg{
+data:Bytes
+crc:Bool
+table:List[Int]
+channels:Int
+rate:Int
+bitrate:Int
+bs0:Int
+bs1:Int
+setup:ogg.Setup
+m0:ogg.Mdct
+m1:ogg.Mdct
+w0:Buf[F64]
+w1:Buf[F64]
+db:Buf[F64]
+serial:Int
+vendor:Str
+comments:List[(Str,Str)]
+frames:Int
+}
+struct Pkt{
+data:Bytes
+granule:Int
+eos:Bool
+}
+// What changes: where the next page is, the packets read and not yet decoded, the overlap, the samples decoded and not yet read.
+struct Cur{
+at:Int
+part:Bytes
+queue:List[ogg.Pkt]
+qi:Int
+prev:List[Buf[F64]]
+pn:Int
+primed:Bool
+pend:Buf[F64]
+pend_at:Int
+produced:Int
+pos:Int
+page_no:Int
+over:Bool
+}
+fn crc_table()->List[Int]{
+var t:List[Int]=[]
+for i in 0..256{
+var r=i<<24
+for _k in 0..8{
+if (r&2147483648)!=0{
+r=((r<<1)&4294967295)^79764919
+}else{
+r=(r<<1)&4294967295
+}
+}
+t.push(r)
+}
+t
+}
+fn le32(b:Bytes,k:Int)->Int{
+b[k]|(b[k+1]<<8)|(b[k+2]<<16)|(b[k+3]<<24)
+}
+// A page at `at`: (header type, granule, serial, sequence, the lacing values, the offset of the body, the offset after the page), or `none`
+// when the data ends inside it.
+fn page_at(b:Bytes,at:Int)->Res[Opt[(Int,Int,Int,Int,List[Int],Int,Int)],ogg.Err]{
+if at+27>b.len(){
+return ok(none)
+}
+if b[at]!=79 or b[at+1]!=103 or b[at+2]!=103 or b[at+3]!=83{
+return err(ogg.Err.Bad("no page at byte {at}"))
+}
+if b[at+4]!=0{
+return err(ogg.Err.Bad("page version {b[at+4]}"))
+}
+let kind=b[at+5]
+var g=-1
+var allff=true
+for i in 0..8{
+if b[at+6+i]!=255{
+allff=false
+}
+}
+if not allff{
+if b[at+13]>=128{
+g=-1
+}else{
+g=ogg.le32(b,at+6)|(ogg.le32(b,at+10)<<32)
+}
+}
+let serial=ogg.le32(b,at+14)
+let seq=ogg.le32(b,at+18)
+let nseg=b[at+26]
+if at+27+nseg>b.len(){
+return ok(none)
+}
+var segs:List[Int]=[]
+var total=0
+for i in 0..nseg{
+segs.push(b[at+27+i])
+total+=b[at+27+i]
+}
+let body=at+27+nseg
+if body+total>b.len(){
+return ok(none)
+}
+ok(some((kind,g,serial,seq,segs,body,body+total)))
+}
+fn page_crc(table:List[Int],b:Bytes,at:Int,end:Int)->Int{
+var crc=0
+for i in at..end{
+var v=b[i]
+if i>=at+22 and i<at+26{
+v=0
+}
+crc=((crc<<8)&4294967295)^table[((crc>>24)&255)^v]
+}
+crc
+}
+// Reads the next page of the logical stream `serial` into the queue of packets. `false` at the end of the data (or of the stream).
+fn read_page(data:Bytes,crc:Bool,table:List[Int],serial:Int,mut c:ogg.Cur)->Res[Bool,ogg.Err]{
+loop{
+if c.over or c.at>=data.len(){
+return ok(false)
+}
+let p=match ogg.page_at(data,c.at){
+ok(some(p))=>p
+ok(none)=>{
+c.over=true
+return ok(false)
+}
+err(e)=>return err(e)
+}
+let(kind,g,ser,_seq,segs,body,next)=p
+let here=c.at
+c.at=next
+if serial>=0 and ser!=serial{
+continue
+}
+if crc and ogg.page_crc(table,data,here,next)!=ogg.le32(data,here+22){
+return err(ogg.Err.Checksum(c.page_no))
+}
+c.page_no+=1
+var off=body
+var made:List[ogg.Pkt]=[]
+for s in segs{
+c.part=c.part.plus(data[off..off+s])
+off+=s
+if s<255{
+made.push(ogg.Pkt{data:c.part,granule:-1,eos:false})
+c.part=Bytes.of([])
+}
+}
+let eos=(kind&4)!=0
+if made.len()>0{
+var last=made[made.len()-1]
+last.granule=g
+last.eos=eos
+made[made.len()-1]=last
+}
+for m in made{
+c.queue.push(m)
+}
+if eos{
+c.over=true
+}
+if made.len()>0 or eos{
+return ok(true)
+}
+}
+ok(false)
+}
+// The next packet, or `none` at the end.
+fn next_packet(cfg:ogg.Cfg,mut c:ogg.Cur)->Res[Opt[ogg.Pkt],ogg.Err]{
+loop{
+if c.qi<c.queue.len(){
+let p=c.queue[c.qi]
+c.qi+=1
+if c.qi>=64{
+c.queue=c.queue.drop(c.qi)
+c.qi=0
+}
+return ok(some(p))
+}
+if not ogg.read_page(cfg.data,cfg.crc,cfg.table,cfg.serial,mut c)?{
+return ok(none)
+}
+}
+ok(none)
+}
+fn render_point(x0:Int,y0:Int,x1:Int,y1:Int,x:Int)->Int{
+let dy=y1-y0
+let adx=x1-x0
+let ady=math.abs(dy)
+let err=ady*(x-x0)
+let off=err/adx
+if dy<0{
+y0-off
+}else{
+y0+off
+}
+}
+fn render_line(x0:Int,y0:Int,x1:Int,y1:Int,mut out:Buf[F64],m:Int,db:Buf[F64]){
+let dy=y1-y0
+let adx=x1-x0
+if adx<=0{
+return
+}
+var ady=math.abs(dy)
+let base=dy/adx
+var x=x0
+var y=y0
+var e=0
+let sy=if dy<0{base-1}else{base+1}
+ady=ady-math.abs(base)*adx
+if x<m{
+out[x]=db[ogg.clamp255(y)]
+}
+x+=1
+while x<x1{
+e+=ady
+if e>=adx{
+e-=adx
+y+=sy
+}else{
+y+=base
+}
+if x<m{
+out[x]=db[ogg.clamp255(y)]
+}
+x+=1
+}
+}
+fn clamp255(y:Int)->Int{
+if y<0{0}else if y>255{255}else{y}
+}
+// The floor curve of one channel (`m` values), or `none` when the channel has no floor (nothing to decode) or the packet ended.
+fn floor_curve(cfg:ogg.Cfg,fl:ogg.Floor,mut br:ogg.Br,m:Int)->Opt[Buf[F64]]{
+if br.bit()==0{
+return none
+}
+let range=[256,128,86,64][fl.mult-1]
+let rb=ogg.ilog(range-1)
+let cnt=fl.xs.len()
+var y:List[Int]=[0]*cnt
+y[0]=br.bits(rb)
+y[1]=br.bits(rb)
+var off=2
+for i in 0..fl.partitions{
+let cls=fl.class_list[i]
+let cdim=fl.class_dim[cls]
+let cbits=fl.class_sub[cls]
+let csub=(1<<cbits)-1
+var cval=0
+if cbits>0{
+cval=ogg.scalar(cfg.setup.books[fl.master[cls]],mut br)
+if cval<0{
+return none
+}
+}
+for j in 0..cdim{
+let book=fl.sub_books[cls][cval&csub]
+cval=cval>>cbits
+if book>=0{
+let v=ogg.scalar(cfg.setup.books[book],mut br)
+if v<0{
+return none
+}
+y[off+j]=v
+}else{
+y[off+j]=0
+}
+}
+off+=cdim
+}
+if br.eof{
+return none
+}
+var fy:List[Int]=[0]*cnt
+var step2:List[Bool]=[false]*cnt
+fy[0]=y[0]
+fy[1]=y[1]
+step2[0]=true
+step2[1]=true
+for i in 2..cnt{
+let lo=fl.lo[i]
+let hi=fl.hi[i]
+let pred=ogg.render_point(fl.xs[lo],fy[lo],fl.xs[hi],fy[hi],fl.xs[i])
+let val=y[i]
+let highroom=range-pred
+let lowroom=pred
+let room=if highroom<lowroom{highroom*2}else{lowroom*2}
+if val!=0{
+step2[lo]=true
+step2[hi]=true
+step2[i]=true
+if val>=room{
+fy[i]=if highroom>lowroom{val-lowroom+pred}else{pred-val+highroom-1}
+}else{
+fy[i]=if val%2==1{pred-((val+1)/2)}else{pred+(val/2)}
+}
+}else{
+step2[i]=false
+fy[i]=pred
+}
+}
+var out:Buf[F64]=Buf.new(m)
+let first=fl.order[0]
+var lx=0
+var ly=fy[first]*fl.mult
+var hx=0
+var hy=ly
+for k in 1..cnt{
+let i=fl.order[k]
+if step2[i]{
+hy=fy[i]*fl.mult
+hx=fl.xs[i]
+ogg.render_line(lx,ly,hx,hy,mut out,m,cfg.db)
+lx=hx
+ly=hy
+}
+}
+if hx<m{
+ogg.render_line(hx,hy,m,hy,mut out,m,cfg.db)
+}
+some(out)
+}
+// Adds the vector of `entry` of `b` to `v` at `at`, `step` apart, for `dims` numbers (as many as fit before `lim`).
+fn add_vec(b:ogg.Book,entry:Int,mut v:Buf[F64],at:Int,step:Int,lim:Int){
+for j in 0..b.dims{
+let k=at+j*step
+if k<lim{
+v[k]=v[k]+b.vq[entry*b.dims+j]
+}
+}
+}
+// The residue vectors of the channels of one submap: `n` vectors of `size` numbers (type 2: one vector of `n * size`, shared out), zeros
+// for a channel that is not decoded (`skip`).
+fn residue_decode(cfg:ogg.Cfg,res:ogg.Residue,mut br:ogg.Br,n:Int,skip:List[Bool],size:Int)->List[Buf[F64]]{
+let books=cfg.setup.books
+let nv=if res.kind==2{1}else{n}
+let vsize=if res.kind==2{n*size}else{size}
+var vs:List[Buf[F64]]=[]
+for _i in 0..nv{
+vs.push(Buf.new(vsize))
+}
+var sk:List[Bool]=[]
+if res.kind==2{
+sk.push(skip.all(|s|s))
+}else{
+sk=skip
+}
+let begin=if res.begin>vsize{vsize}else{res.begin}
+let end=if res.end>vsize{vsize}else{res.end}
+let toread=end-begin
+let parts=if toread>0{toread/res.psize}else{0}
+if parts>0 and sk.any(|s|not s){
+let cb=books[res.classbook]
+let cw=cb.dims
+var cls:List[List[Int]]=[]
+for _i in 0..nv{
+cls.push([0]*(parts+cw))
+}
+var stop=false
+for pass in 0..8{
+if stop{
+break
+}
+var pc=0
+while pc<parts and not stop{
+if pass==0{
+for j in 0..nv{
+if not sk[j]{
+var temp=ogg.scalar(cb,mut br)
+if temp<0{
+stop=true
+break
+}
+var row=cls[j]
+var i=cw-1
+while i>=0{
+row[i+pc]=temp%res.classes
+temp=temp/res.classes
+i-=1
+}
+cls.set(j,row)
+}
+}
+}
+if stop{
+break
+}
+var i=0
+while i<cw and pc<parts{
+for j in 0..nv{
+if not sk[j]{
+let vc=cls[j][pc]
+let vb=res.books[vc][pass]
+if vb>=0{
+let bk=books[vb]
+if bk.vq.len()==0{
+stop=true
+break
+}
+let off=begin+pc*res.psize
+var v=vs[j]
+if res.kind==0{
+let step=res.psize/bk.dims
+for k in 0..step{
+let e=ogg.scalar(bk,mut br)
+if e<0{
+stop=true
+break
+}
+ogg.add_vec(bk,e,mut v,off+k,step,vsize)
+}
+}else{
+var k=0
+while k<res.psize{
+let e=ogg.scalar(bk,mut br)
+if e<0{
+stop=true
+break
+}
+ogg.add_vec(bk,e,mut v,off+k,1,off+res.psize)
+k+=bk.dims
+}
+}
+vs.set(j,v)
+if stop{
+break
+}
+}
+}
+}
+if stop{
+break
+}
+pc+=1
+i+=1
+}
+}
+}
+}
+if res.kind==2{
+var out:List[Buf[F64]]=[]
+let v=vs[0]
+for c in 0..n{
+var o:Buf[F64]=Buf.new(size)
+for i in 0..size{
+o[i]=v[i*n+c]
+}
+out.push(o)
+}
+return out
+}
+vs
+}
+// Decodes one packet: the samples it completes are put after the pending ones.
+fn decode_packet(cfg:ogg.Cfg,mut c:ogg.Cur,pkt:ogg.Pkt)->Res[(),ogg.Err]{
+var br=ogg.Br{b:pkt.data,pos:0,end:pkt.data.len()*8,eof:false}
+if br.bit()!=0{
+return err(ogg.Err.Audio("not an audio packet"))
+}
+let st=cfg.setup
+let mi=br.bits(ogg.ilog(st.modes.len()-1))
+if mi>=st.modes.len(){
+return err(ogg.Err.Audio("mode {mi} is not there"))
+}
+let mode=st.modes[mi]
+let n=if mode.long{cfg.bs1}else{cfg.bs0}
+var prev_long=false
+var next_long=false
+if mode.long{
+prev_long=br.bit()==1
+next_long=br.bit()==1
+}
+let m=n/2
+let map=st.mappings[mode.mapping]
+let chn=cfg.channels
+var curves:List[Buf[F64]]=[]
+var no_res:List[Bool]=[]
+for ch in 0..chn{
+let sub=if map.submaps>1{map.mux[ch]}else{0}
+match ogg.floor_curve(cfg,st.floors[map.sub_floor[sub]],mut br,m){
+some(cv)=>{
+curves.push(cv)
+no_res.push(false)
+}
+none=>{
+curves.push(Buf.new(0))
+no_res.push(true)
+}
+}
+}
+for k in 0..map.cm.len(){
+if no_res[map.cm[k]]!=no_res[map.ca[k]]{
+no_res[map.cm[k]]=false
+no_res[map.ca[k]]=false
+}
+}
+var spec:List[Buf[F64]]=[]
+for _ch in 0..chn{
+spec.push(Buf.new(m))
+}
+for s in 0..map.submaps{
+var idx:List[Int]=[]
+for ch in 0..chn{
+if (if map.submaps>1{map.mux[ch]}else{0})==s{
+idx.push(ch)
+}
+}
+if idx.len()==0{
+continue
+}
+let skip=idx.map(|ch|no_res[ch])
+let vecs=ogg.residue_decode(cfg,st.residues[map.sub_res[s]],mut br,idx.len(),skip,m)
+for j in 0..idx.len(){
+spec.set(idx[j],vecs[j])
+}
+}
+var k=map.cm.len()-1
+while k>=0{
+var mv=spec[map.cm[k]]
+var av=spec[map.ca[k]]
+for i in 0..m{
+let mm=mv[i]
+let aa=av[i]
+if mm>0.0{
+if aa>0.0{
+av[i]=mm-aa
+}else{
+av[i]=mm
+mv[i]=mm+aa
+}
+}else{
+if aa>0.0{
+av[i]=mm+aa
+}else{
+av[i]=mm
+mv[i]=mm-aa
+}
+}
+}
+spec.set(map.cm[k],mv)
+spec.set(map.ca[k],av)
+k-=1
+}
+let tab=if mode.long{cfg.m1}else{cfg.m0}
+let left_n=if mode.long and not prev_long{cfg.bs0}else{n}
+let right_n=if mode.long and not next_long{cfg.bs0}else{n}
+let lslope=if left_n==cfg.bs1{cfg.w1}else{cfg.w0}
+let rslope=if right_n==cfg.bs1{cfg.w1}else{cfg.w0}
+let ls=n/4-left_n/4
+let le=n/4+left_n/4
+let rs=3*n/4-right_n/4
+let re=3*n/4+right_n/4
+var wins:List[Buf[F64]]=[]
+for ch in 0..chn{
+var sp=spec[ch]
+if no_res[ch]{
+sp=Buf.new(m)
+}else{
+let cv=curves[ch]
+for i in 0..m{
+sp[i]=sp[i]*cv[i]
+}
+}
+var y=ogg.imdct(tab,sp)
+for i in 0..n{
+var w=1.0
+if i<ls{
+w=0.0
+}else if i<le{
+w=lslope[i-ls]
+}else if i>=re{
+w=0.0
+}else if i>=rs{
+w=rslope[right_n/2-1-(i-rs)]
+}
+y[i]=y[i]*w
+}
+wins.push(y)
+}
+if c.primed{
+let cnt=c.pn/4+n/4
+var out:Buf[F64]=Buf.new(cnt*chn)
+for ch in 0..chn{
+let pv=c.prev[ch]
+let cv=wins[ch]
+for t in 0..cnt{
+let p=c.pn/2+t
+let q=n/4-c.pn/4+t
+var v=0.0
+if p<c.pn{
+v=pv[p]
+}
+if q>=0{
+v=v+cv[q]
+}
+out[t*chn+ch]=v
+}
+}
+var len=cnt
+if pkt.eos and pkt.granule>=0{
+let allowed=pkt.granule-c.produced
+if allowed<len{
+len=if allowed<0{0}else{allowed}
+}
+}
+let have=c.pend.len()-c.pend_at
+var np:Buf[F64]=Buf.new(have+len*chn)
+for i in 0..have{
+np[i]=c.pend[c.pend_at+i]
+}
+for i in 0..len*chn{
+np[have+i]=out[i]
+}
+c.pend=np
+c.pend_at=0
+c.produced+=len
+}
+c.prev=wins
+c.pn=n
+c.primed=true
+ok(())
+}
+// Decodes packets until `frames` frames are pending or the stream ends.
+fn fill(cfg:ogg.Cfg,mut c:ogg.Cur,frames:Int)->Res[(),ogg.Err]{
+while (c.pend.len()-c.pend_at)/cfg.channels<frames{
+match ogg.next_packet(cfg,mut c)?{
+some(p)=>ogg.decode_packet(cfg,mut c,p)?
+none=>break
+}
+}
+ok(())
+}
+// Takes up to `frames` frames from the pending samples.
+fn take(cfg:ogg.Cfg,mut c:ogg.Cur,frames:Int)->Res[Buf[F64],ogg.Err]{
+ogg.fill(cfg,mut c,frames)?
+let have=(c.pend.len()-c.pend_at)/cfg.channels
+let n=if frames<0{0}else if have<frames{have}else{frames}
+var out:Buf[F64]=Buf.new(n*cfg.channels)
+for i in 0..n*cfg.channels{
+out[i]=c.pend[c.pend_at+i]
+}
+c.pend_at+=n*cfg.channels
+c.pos+=n
+ok(out)
+}
+fn to_i16(x:Float)->Int{
+let v=x*32768.0
+if v>=32767.0{
+return 32767
+}
+if v<=-32768.0{
+return -32768
+}
+if v>=0.0{
+(v+0.5).to[Int]()
+}else{
+-((0.5-v).to[Int]())
+}
+}
+// ---------------------------------------------------------------- the stream
+/// A file being decoded. A value: a copy continues from where the stream was (a loop restarts from a copy).
+pub struct Stream{
+priv cfg:ogg.Cfg
+priv cur:ogg.Cur
+priv snap:Opt[ogg.Cur]
+priv loop_start:Int
+priv loop_end:Int
+}
+fn comment_value(cs:List[(Str,Str)],name:Str)->Opt[Int]{
+for (k,v) in cs{
+if k==name{
+return v.parse_int()
+}
+}
+none
+}
+fn parse_comments(p:Bytes)->Res[(Str,List[(Str,Str)]),ogg.Err]{
+var at=7
+let n=p.len()
+if n<11{
+return err(ogg.Err.Setup("the comment header is too short"))
+}
+let vl=ogg.le32(p,at)
+at+=4
+if at+vl+4>n{
+return err(ogg.Err.Truncated)
+}
+let vendor=p[at..at+vl].text().unwrap_or("")
+at+=vl
+let cnt=ogg.le32(p,at)
+at+=4
+var out:List[(Str,Str)]=[]
+for _i in 0..cnt{
+if at+4>n{
+return err(ogg.Err.Truncated)
+}
+let l=ogg.le32(p,at)
+at+=4
+if at+l>n{
+return err(ogg.Err.Truncated)
+}
+let t=p[at..at+l].text().unwrap_or("")
+at+=l
+let parts=t.split("=")
+if parts.len()>=2{
+out.push((parts[0].upper(),parts.drop(1).join("=")))
+}
+}
+ok((vendor,out))
+}
+/// Reads the headers of the Ogg Vorbis file `data` and gives the stream, at its first sample.
+pub fn open(data:Bytes)->Res[ogg.Stream,ogg.Err]{
+ogg.open_with(data,true)
+}
+/// `open` with the page checksums checked (`true`, the default) or not: for a file whose pages are known to be good, or damaged ones to
+/// play as far as they decode.
+pub fn open_with(data:Bytes,crc:Bool)->Res[ogg.Stream,ogg.Err]{
+let table=ogg.crc_table()
+var c=ogg.Cur{at:0,part:Bytes.of([]),queue:[],qi:0,prev:[],pn:0,primed:false,pend:Buf.new(0),pend_at:0,produced:0,pos:0,page_no:0,over:false}
+var packets:List[Bytes]=[]
+var serial=-1
+while packets.len()<3{
+if c.qi>=c.queue.len(){
+if serial<0{
+match ogg.page_at(data,0){
+ok(some(p))=>{
+let(kind,_g,ser,_s,_sg,_b,_n)=p
+if (kind&2)==0{
+return err(ogg.Err.Bad("the first page is not the start of a stream"))
+}
+serial=ser
+}
+ok(none)=>return err(ogg.Err.Truncated)
+err(e)=>return err(e)
+}
+}
+if not ogg.read_page(data,crc,table,serial,mut c)?{
+return err(ogg.Err.Truncated)
+}
+}
+while c.qi<c.queue.len() and packets.len()<3{
+packets.push(c.queue[c.qi].data)
+c.qi+=1
+}
+}
+c.queue=c.queue.drop(c.qi)
+c.qi=0
+let id=packets[0]
+let magic=[118,111,114,98,105,115]
+var vorbis=id.len()>=7
+if vorbis{
+for i in 0..6{
+if id[1+i]!=magic[i]{
+vorbis=false
+}
+}
+}
+if not vorbis or id[0]!=1{
+return err(ogg.Err.NotVorbis)
+}
+if id.len()<30{
+return err(ogg.Err.Truncated)
+}
+if ogg.le32(id,7)!=0{
+return err(ogg.Err.Unsupported("Vorbis version {ogg.le32(id,7)}"))
+}
+let channels=id[11]
+let rate=ogg.le32(id,12)
+let bitrate=ogg.le32(id,20)
+let b0=id[28]&15
+let b1=(id[28]>>4)&15
+if channels<1 or rate<1 or b0<6 or b0>13 or b1<6 or b1>13 or b0>b1 or (id[29]&1)==0{
+return err(ogg.Err.Bad("the identification header is not valid"))
+}
+for k in 1..3{
+let pk=packets[k]
+if pk.len()<7 or pk[0]!=(if k==1{3}else{5}) or pk[1]!=118{
+return err(ogg.Err.Bad("the second and third packets are not the comment and setup headers"))
+}
+}
+let(vendor,comments)=ogg.parse_comments(packets[1])?
+let setup=ogg.parse_setup(packets[2],channels)?
+var db:Buf[F64]=Buf.new(256)
+for i in 0..256{
+db[i]=math.powf(10.0,-(255-i).to[Float]()*7.0/256.0)
+}
+let bs0=1<<b0
+let bs1=1<<b1
+// The length: the granule position of the last page of the stream.
+var frames=-1
+var at=0
+loop{
+match ogg.page_at(data,at){
+ok(some(p))=>{
+let(_k,g,ser,_s,_sg,_b,next)=p
+if ser==serial and g>=0{
+frames=g
+}
+at=next
+}
+_=>break
+}
+}
+let cfg=ogg.Cfg{data:data,crc:crc,table:table,channels:channels,rate:rate,bitrate:bitrate,bs0:bs0,bs1:bs1,setup:setup,m0:ogg.make_mdct(bs0),m1:ogg.make_mdct(bs1),w0:ogg.slope_of(bs0),w1:ogg.slope_of(bs1),db:db,serial:serial,vendor:vendor,comments:comments,frames:frames}
+ok(ogg.Stream{cfg:cfg,cur:c,snap:none,loop_start:-1,loop_end:-1})
+}
+impl ogg.Stream{
+/// What the file says about itself.
+pub fn info(self)->ogg.Info{
+let cs=self.cfg.comments
+let ls=ogg.comment_value(cs,"LOOPSTART").unwrap_or(-1)
+var le=-1
+match ogg.comment_value(cs,"LOOPEND"){
+some(e)=>{
+le=e
+}
+none=>match ogg.comment_value(cs,"LOOPLENGTH"){
+some(l)=>{
+if ls>=0{
+le=ls+l
+}
+}
+none=>{}
+}
+}
+ogg.Info{channels:self.cfg.channels,rate:self.cfg.rate,bitrate:self.cfg.bitrate,vendor:self.cfg.vendor,comments:cs,frames:self.cfg.frames,loop_start:ls,loop_end:le}
+}
+/// The number of channels of `read`'s blocks.
+pub fn channels(self)->Int{
+self.cfg.channels
+}
+/// Samples a second.
+pub fn rate(self)->Int{
+self.cfg.rate
+}
+/// The frames given so far (after a loop it goes back to the start of the loop).
+pub fn position(self)->Int{
+self.cur.pos
+}
+/// The same stream with the page checksums checked (the default) or not.
+pub fn with_crc(self,on:Bool)->ogg.Stream{
+var s=self
+s.cfg.crc=on
+s
+}
+/// The same stream looping: after the frame `end` it goes on at the frame `start` (`0 <= start < end`; the frames before `start` play once).
+pub fn with_loop(self,start:Int,end:Int)->ogg.Stream{
+var s=self
+if start>=0 and end>start{
+s.loop_start=start
+s.loop_end=end
+}else{
+s.loop_start=-1
+s.loop_end=-1
+}
+s.snap=none
+s
+}
+/// The loop of the tags `LOOPSTART` with `LOOPEND` or `LOOPLENGTH` (no loop when the file has none).
+pub fn with_loop_tags(self)->ogg.Stream{
+let i=self.info()
+self.with_loop(i.loop_start,i.loop_end)
+}
+/// Starts again at the first sample (the loop points stay).
+pub fn rewind(mut self)->Res[(),ogg.Err]{
+let s=ogg.open_with(self.cfg.data,self.cfg.crc)?
+let crc=self.cfg.crc
+self=s.with_crc(crc).with_loop(self.loop_start,self.loop_end)
+ok(())
+}
+/// Whether every frame has been given (never true while a loop is set).
+pub fn finished(self)->Bool{
+self.loop_start<0 and self.cur.over and self.cur.qi>=self.cur.queue.len() and self.cur.pend_at>=self.cur.pend.len()
+}
+/// Up to `frames` frames as `frames * channels` interleaved numbers (1.0 is full scale); fewer (none at the end) when the stream ends.
+pub fn read_float(mut self,frames:Int)->Res[Buf[F64],ogg.Err]{
+let ch=self.cfg.channels
+let want=if frames<0{0}else{frames}
+var out:List[Buf[F64]]=[]
+var got=0
+while got<want{
+var lim=want-got
+let looping=self.loop_start>=0 and (self.cur.pos<self.loop_end or self.snap.is_some())
+if looping{
+if self.cur.pos==self.loop_start and self.snap.is_none(){
+self.snap=some(self.cur)
+}
+let boundary=if self.cur.pos<self.loop_start{self.loop_start}else{self.loop_end}
+if boundary-self.cur.pos<lim{
+lim=boundary-self.cur.pos
+}
+}
+let part=ogg.take(self.cfg,mut self.cur,lim)?
+let n=part.len()/ch
+if n>0{
+out.push(part)
+got+=n
+}
+if looping and self.cur.pos>=self.loop_end{
+match self.snap{
+some(s)=>{
+self.cur=s
+}
+none=>{}
+}
+}else if n<lim{
+if looping and self.snap.is_some() and self.cur.pos>self.loop_start{
+match self.snap{
+some(s)=>{
+self.cur=s
+}
+none=>{}
+}
+}else{
+break
+}
+}
+}
+var all:Buf[F64]=Buf.new(got*ch)
+var at=0
+for p in out{
+for i in 0..p.len(){
+all[at+i]=p[i]
+}
+at+=p.len()
+}
+ok(all)
+}
+/// `read_float` as 16-bit samples, rounded and cut at full scale.
+pub fn read(mut self,frames:Int)->Res[Buf[I16],ogg.Err]{
+let f=self.read_float(frames)?
+var out:Buf[I16]=Buf.new(f.len())
+for i in 0..f.len(){
+out[i]=ogg.to_i16(f[i]).to[I16]()
+}
+ok(out)
+}
+}
+/// A whole file as PCM: `samples` holds `frames * channels` interleaved 16-bit numbers.
+pub struct Pcm{
+pub channels:Int
+pub rate:Int
+pub samples:Buf[I16]
+}
+/// Decodes the whole file (the loop points are not used).
+pub fn decode_pcm(data:Bytes)->Res[ogg.Pcm,ogg.Err]{
+var s=ogg.open(data)?
+var parts:List[Buf[I16]]=[]
+var total=0
+loop{
+let b=s.read(4096)?
+if b.len()==0{
+break
+}
+total+=b.len()
+parts.push(b)
+}
+var all:Buf[I16]=Buf.new(total)
+var at=0
+for p in parts{
+for i in 0..p.len(){
+all[at+i]=p[i]
+}
+at+=p.len()
+}
+ok(ogg.Pcm{channels:s.channels(),rate:s.rate(),samples:all})
+}
+/// The sound of a whole file for `audio.Mixer` (mono and stereo as they are; more channels are mixed down to two: the first two, with the
+/// centre of a 3 or more channel file added at -3 dB to both, and the rear pair of 4 or more at -3 dB).
+pub fn decode(data:Bytes)->Res[audio.Sound,ogg.Err]{
+let p=ogg.decode_pcm(data)?
+ok(ogg.sound_of(p))
+}
+fn sound_of(p:ogg.Pcm)->audio.Sound{
+if p.channels<=2{
+return audio.Sound.from_samples(p.rate,p.channels,p.samples)
+}
+audio.Sound.from_samples(p.rate,2,ogg.downmix(p.samples,p.channels))
+}
+// Interleaved samples of `ch` (3 or more) channels as stereo.
+fn downmix(x:Buf[I16],ch:Int)->Buf[I16]{
+let frames=x.len()/ch
+var out:Buf[I16]=Buf.new(frames*2)
+let g=0.7071067811865476
+for f in 0..frames{
+let b=f*ch
+var l=x[b].to[Int]().to[Float]()
+var r=x[b+1].to[Int]().to[Float]()
+if ch==3{
+// left, centre, right
+let c=g*x[b+1].to[Int]().to[Float]()
+l=x[b].to[Int]().to[Float]()+c
+r=x[b+2].to[Int]().to[Float]()+c
+}else if ch==4{
+l=l+g*x[b+2].to[Int]().to[Float]()
+r=r+g*x[b+3].to[Int]().to[Float]()
+}else{
+// front left, centre, front right, then the rest of the layout
+let c=g*x[b+1].to[Int]().to[Float]()
+l=x[b].to[Int]().to[Float]()+c
+r=x[b+2].to[Int]().to[Float]()+c
+if ch>=5{
+l=l+g*x[b+3].to[Int]().to[Float]()
+r=r+g*x[b+4].to[Int]().to[Float]()
+}
+}
+out[2*f]=ogg.to_i16(l/32768.0).to[I16]()
+out[2*f+1]=ogg.to_i16(r/32768.0).to[I16]()
+}
+out
+}
+/// Plays the stream on `mixer`, decoding as the mixer asks for samples (`volume` and `pan` as `Mixer.play_with`). More than two channels are
+/// mixed down as `decode` does. The voice ends with the stream; with loop points (`with_loop`, `with_loop_tags`) it plays until stopped.
+/// An error in the file ends the voice. Decoding happens inside `Mixer.render`: on a slow device decode ahead of time (`decode`).
+pub fn play(mixer:audio.Mixer,s:ogg.Stream,volume:Float,pan:Float)->audio.Voice{
+let sh=Shared.new(s)
+let ch=s.channels()
+let pull=|n:Int|->Buf[I16]{
+sh.modify(|st|{
+var t=st
+let b=match t.read(n){
+ok(x)=>x
+err(_)=>Buf.new(0)
+}
+if ch>2{
+(t,ogg.downmix(b,ch))
+}else{
+(t,b)
+}
+})
+}
+mixer.play_pull(s.rate(),if ch>2{2}else{ch},volume,pan,pull)
+}

@@ -365,6 +365,9 @@ pos:Float
 vol:Float
 pan:Float
 looped:Bool
+// A voice that pulls its samples (`Mixer.play_pull`): the source and whether it has ended; `snd` is then the window of frames not yet used.
+pull:Opt[|Int|->Buf[I16]]
+ended:Bool
 }
 struct State{
 rate:Int
@@ -407,7 +410,26 @@ var voices=t.voices
 if voices.len()>=audio.MAX_VOICES{
 voices=voices.drop(1)
 }
-voices.push(audio.Slot{id:id,snd:sound,pos:0.0,vol:if volume<0.0{0.0}else{volume},pan:audio.clamp_pan(pan),looped:looped})
+voices.push(audio.Slot{id:id,snd:sound,pos:0.0,vol:if volume<0.0{0.0}else{volume},pan:audio.clamp_pan(pan),looped:looped,pull:none,ended:false})
+t.voices=voices
+(t,id)
+})
+audio.Voice{id:id,st:self.st}
+}
+/// Starts a voice that takes its samples from `pull` as the mixer needs them (a streamed file: `ogg.play`). `pull(n)` gives up to `n`
+/// frames, `n * channels` interleaved 16-bit samples (`channels` is 1 or 2), at `rate` samples a second, and an empty buffer when the
+/// source has ended. The mixer calls it from `render`, in blocks of at least 1024 frames, so it should be quick; it is called under the mixer's lock.
+pub fn play_pull(self,rate:Int,channels:Int,volume:Float,pan:Float,pull:|Int|->Buf[I16])->audio.Voice{
+let snd=audio.Sound.from_samples(rate,channels,Buf.new(0))
+let id=self.st.modify(|s|{
+var t=s
+let id=t.next
+t.next+=1
+var voices=t.voices
+if voices.len()>=audio.MAX_VOICES{
+voices=voices.drop(1)
+}
+voices.push(audio.Slot{id:id,snd:snd,pos:0.0,vol:if volume<0.0{0.0}else{volume},pan:audio.clamp_pan(pan),looped:false,pull:some(pull),ended:false})
 t.voices=voices
 (t,id)
 })
@@ -498,6 +520,44 @@ t
 })
 }
 }
+// The voice `v` with its window refilled so that `n` output frames can be read: the frames from the one `pos` is in, and what `pull` gives.
+fn refill(v:audio.Slot,n:Int,out_rate:Float)->audio.Slot{
+var w=v
+match w.pull{
+none=>{}
+some(pull)=>{
+let ch=w.snd.channels
+let step=w.snd.rate.to[Float]()/out_rate
+let need=(n.to[Float]()*step).ceil().to[Int]()+3
+let i0=w.pos.to[Int]()
+var have=w.snd.frames()-i0
+var parts:List[Buf[I16]]=[w.snd.samples().slice(i0*ch,w.snd.frames()*ch)]
+while have<need and not w.ended{
+let chunk=pull(if need>1024{need}else{1024})
+if chunk.len()<ch{
+w.ended=true
+}else{
+let used=chunk.len()/ch*ch
+parts.push(chunk.slice(0,used))
+have+=used/ch
+}
+}
+var total=0
+for p in parts{
+total+=p.len()
+}
+var all:Buf[I16]=Buf.new(total)
+var at=0
+for p in parts{
+all.copy_from(at,p,0,p.len())
+at+=p.len()
+}
+w.snd=audio.Sound.from_samples(w.snd.rate,ch,all)
+w.pos=w.pos-i0.to[Float]()
+}
+}
+w
+}
 // The next `frames` frames of the voices of `s`, mixed (a sound is read with linear interpolation, at its own rate).
 fn mix(mut s:audio.State,frames:Int)->Buf[I16]{
 let n=if frames<0{0}else{frames}
@@ -506,6 +566,9 @@ var keep:List[audio.Slot]=[]
 let out_rate=s.rate.to[Float]()
 for slot in s.voices{
 var v=slot
+if v.pull.is_some(){
+v=audio.refill(v,n,out_rate)
+}
 let snd=v.snd
 let data=snd.samples()
 let ch=snd.channels
@@ -547,7 +610,7 @@ v.pos=p+step
 f+=1
 }
 }
-if alive and (v.looped or v.pos<total){
+if alive and (v.looped or v.pos<total or (v.pull.is_some() and not v.ended)){
 keep.push(v)
 }
 }
