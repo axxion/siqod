@@ -813,3 +813,103 @@ fn the_village_window_demo_checks_and_runs_hidden() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---- `std.anim` (5.11j): the animation runtime. `src/anim_main.sq` prints the lines of `src/anim_lines.sq`: the arithmetic of skeletons, clips, blends,
+// root motion, the two solvers, the search and the state machine (`expected_anim.txt`, computed by the Python transcription `tools/golden_anim.py`, not by
+// the library), with `tiny` the coarse skinned character baked into planes (`expected_anim_tiny.txt`) and with `full` the sheet of the golden PNGs
+// (`expected_anim_full.txt`); the baked lines are recorded from the native run and held equal on the interpreter (`tiny`), on `wasm` and for every number
+// of threads. The properties are in `src/anim_props.sq`.
+
+fn assert_anim(out: &str, level: u8, what: &str) {
+    let mut want = lines_of("expected_anim.txt");
+    if level >= 1 {
+        want.extend(lines_of("expected_anim_tiny.txt"));
+    }
+    if level >= 2 {
+        want.extend(lines_of("expected_anim_full.txt"));
+    }
+    assert_eq!(out.lines().collect::<Vec<_>>(), want.iter().map(String::as_str).collect::<Vec<_>>(), "{what}: the animation lines differ from the reference");
+}
+
+#[test]
+fn the_anim_properties_hold() {
+    let dir = package("art-anim-props");
+    let o = common::siq_in(&dir, &["test", "src/anim_props.sq", "--jobs", "4"]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
+    assert!(o.stdout.contains(" passed, 0 failed"), "{}", o.stdout);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_anim_lines_are_the_same_on_the_interpreter() {
+    let dir = package("art-anim-interp");
+    let o = common::siq_in(&dir, &["run", "src/anim_main.sq", "--", "tiny"]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""));
+    assert_anim(&o.stdout, 1, "interpreter");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn the_anim_lines_are_the_same_natively_for_every_number_of_threads() {
+    let dir = package("art-anim-native");
+    let exe = dir.join(if cfg!(windows) { "animm.exe" } else { "animm" });
+    let o = common::siq_in(&dir, &["build", "src/anim_main.sq", "-o", &exe.to_string_lossy(), "--check-leaks"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    for threads in ["1", "2", "8"] {
+        let ran = common::output_within(Command::new(&exe).arg("full").env("SIQ_THREADS", threads)).unwrap();
+        assert_eq!((ran.status.code(), String::from_utf8_lossy(&ran.stderr).into_owned()), (Some(0), String::new()), "{threads} threads");
+        assert_anim(&common::text(&ran.stdout), 2, &format!("native, {threads} threads"));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_anim_lines_are_the_same_on_wasm() {
+    let dir = package("art-anim-wasm");
+    let module = dir.join("animm.wasm");
+    let o = common::siq_in(&dir, &["build", "src/anim_main.sq", "--target", "wasm", "-o", &module.to_string_lossy(), "--check-leaks"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    match runtime() {
+        None => eprintln!("skipped: no WASI runtime (wasmtime or node)"),
+        Some(cmd) => {
+            let ran = Command::new(&cmd[0]).args(&cmd[1..]).arg(&module).arg("tiny").output().unwrap();
+            assert_eq!((ran.status.code(), common::text(&ran.stderr)), (Some(0), String::new()));
+            assert_anim(&common::text(&ran.stdout), 1, "wasm");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The rigged character of the demo `examples/art/walk_sheet` is the one of the tests, file for file.
+#[test]
+fn the_walk_demo_has_the_rig_of_the_tests() {
+    let root = common::root();
+    let a = std::fs::read(root.join("compiler/tests/art/src/rig.sq")).unwrap();
+    let b = std::fs::read(root.join("examples/art/walk_sheet/src/rig.sq")).unwrap();
+    assert!(a == b, "examples/art/walk_sheet/src/rig.sq is not compiler/tests/art/src/rig.sq: copy it");
+}
+
+/// The demo `examples/art/walk_sheet` bakes the skinned walk of the rigged character (8 poses by 8 directions) and writes it as contact sheets: the pixel
+/// look and the gouache look are the golden PNGs `tests/art/golden/walk_*.png`, byte for byte, whatever the number of threads. An update is a decision,
+/// reviewed as an image (`siq run src/walk_sheet.sq DIR` in the demo's directory writes `walk_pixel.png` and `walk_gouache.png`).
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn the_walk_sheets_are_the_golden_pngs() {
+    let dir = common::scratch("art-walk");
+    copy(&common::root().join("examples/art/walk_sheet"), &dir);
+    let exe = dir.join(if cfg!(windows) { "walk.exe" } else { "walk" });
+    let o = common::siq_in(&dir, &["build", "src/walk_sheet.sq", "-o", &exe.to_string_lossy(), "--check-leaks"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    for threads in ["1", "8"] {
+        let out = dir.join(format!("out-{threads}"));
+        std::fs::create_dir_all(&out).unwrap();
+        let ran = common::output_within(Command::new(&exe).arg(format!("{}/", out.to_string_lossy())).env("SIQ_THREADS", threads)).unwrap();
+        assert_eq!((ran.status.code(), String::from_utf8_lossy(&ran.stderr).into_owned()), (Some(0), String::new()), "{threads} threads");
+        for name in ["pixel", "gouache"] {
+            let want = std::fs::read(common::root().join(format!("compiler/tests/art/golden/walk_{name}.png"))).unwrap();
+            assert!(std::fs::read(out.join(format!("walk_{name}.png"))).unwrap() == want, "walk_{name}.png of {threads} threads is not the golden PNG");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

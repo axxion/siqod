@@ -7,6 +7,7 @@ Pictures made by Siqod code alone (`docs/art-design.md`): no model files, no pai
 | `forge_surfels` | The forge scene of signed distance fields (`std.sdf`) sampled as surfels with the light baked in (`std.surf`), drawn as a picture. |
 | `bake_sheet` | The baker (`std.art`): the forge scene and a reference character seen from 8 directions in the pixel and gouache looks, as contact sheets; the planes of a sprite; the `.sqa` container (`std.asset`). |
 | `village_frame` | The runtime compositor (`std.sprite`): a yurt, an anvil and a hearth baked once, a walker of two layers recoloured per villager, composed into art frames with a per-pixel depth test (she is cut by the yurt where it is nearer) and written as contact sheets; `bench` times 400 sprites; `asset FILE` composes the same frame from a container; `light DIR` lights the village (`std.light`) in six variants and both looks as contact sheets; `lightbench` times the lighting. |
+| `walk_sheet` | The animation runtime (`std.anim`): a rigged character of 20 bones, its parts sampled into surfels once and carried by the bones of a walk cycle, baked from 8 directions into contact sheets (`walk_pixel.png`, `walk_gouache.png`); `strike` writes a hammer strike. |
 | `village_win` | The same village in a window (Windows, macOS, Linux): you walk in it, lit by `std.light` (`[` `]` the hour, `N`, `R`, `S`, `L`, `G`). |
 
 ## Walk in the village (Windows)

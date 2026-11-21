@@ -1,0 +1,551 @@
+// Properties of `std.anim` (5.11j): forward kinematics and the matrices, clips (keys, eases, loops), blends, layers, root motion, the two solvers and
+// the search, the state machine, and skinning (a rest pose changes nothing, a rigid motion moves every point rigidly, weights are a partition of
+// one, a sheet is the same on one thread and on all). `siq test src/anim_props.sq` in this directory.
+use std.math
+use std.vec
+use std.sdf
+use std.surf
+use std.art
+use std.anim
+use pkg.gen
+use pkg.rig
+
+fn v3(x: Float, y: Float, z: Float) -> vec.Vec3 {
+    vec.Vec3.new(x, y, z)
+}
+
+fn near(a: Float, b: Float, eps: Float) -> Bool {
+    math.abs_float(a - b) <= eps
+}
+
+fn near3(a: vec.Vec3, b: vec.Vec3, eps: Float) -> Bool {
+    near(a.x, b.x, eps) and near(a.y, b.y, eps) and near(a.z, b.z, eps)
+}
+
+fn dist(a: vec.Vec3, b: vec.Vec3) -> Float {
+    math.sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y) + (a.z - b.z) * (a.z - b.z))
+}
+
+fn unit_float(mut r: gen.Split) -> Float {
+    (r.next() >> 11).to[Float]() / 9007199254740992.0
+}
+
+fn quat_len(q: vec.Quat) -> Float {
+    math.sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w)
+}
+
+fn random_xf(mut r: gen.Split, q: Float) -> anim.Xf {
+    let x = unit_float(mut r) * q
+    let y = unit_float(mut r) * q
+    let z = unit_float(mut r) * q
+    let a = unit_float(mut r)
+    let b = unit_float(mut r)
+    let c = unit_float(mut r)
+    anim.Xf { pos: v3(x, y, z), rot: anim.euler(a, b, c) }
+}
+
+fn sub3(a: vec.Vec3, b: vec.Vec3) -> vec.Vec3 {
+    v3(a.x - b.x, a.y - b.y, a.z - b.z)
+}
+
+fn dot3(a: vec.Vec3, b: vec.Vec3) -> Float {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+/// `v` without its part along `axis`.
+fn perp(v: vec.Vec3, axis: vec.Vec3) -> vec.Vec3 {
+    let k = dot3(v, axis) / dot3(axis, axis)
+    v3(v.x - axis.x * k, v.y - axis.y * k, v.z - axis.z * k)
+}
+
+/// A pose of the rig with every bone turned by a random rotation of up to about a radian.
+fn random_pose(sk: anim.Skeleton, mut r: gen.Split) -> anim.Pose {
+    var p = sk.pose()
+    for i in 0..sk.len() {
+        let a = (unit_float(mut r) - 0.5) * 2.0
+        let b = (unit_float(mut r) - 0.5) * 2.0
+        let c = (unit_float(mut r) - 0.5) * 2.0
+        p = p.with_rot(i, anim.qmul(p.rot[i], anim.euler(a, b, c)))
+    }
+    p
+}
+
+test "forward kinematics of the rest pose is the rest transforms, and the skin matrices of it are the identity" {
+    let sk = rig.skeleton()
+    let w = anim.fk(sk, sk.pose())
+    let m = anim.skin_mats(sk, w)
+    for i in 0..sk.len() {
+        assert near3(w[i].pos, sk.rest[i].pos, 0.0)
+        assert near3(m[i].pos, v3(0.0, 0.0, 0.0), 1.0e-12)
+        assert near(m[i].rot.w, 1.0, 1.0e-12)
+    }
+    // the head is 1.85 m up, the toes 3 cm up and 14 cm forward of the ground under the hip
+    assert near3(w[5].pos, v3(0.0, 1.85, 0.0), 1.0e-12)
+    assert near3(w[15].pos, v3(0.1, 0.03, 0.14), 1.0e-12)
+}
+
+test "a skin matrix carries the rest position of a bone to its place in the pose, and every rotation stays a unit" {
+    let sk = rig.skeleton()
+    var r = gen.Split.new(5)
+    for _ in 0..20 {
+        let p = random_pose(sk, mut r)
+        let w = anim.fk(sk, p)
+        let m = anim.skin_mats(sk, w)
+        for i in 0..sk.len() {
+            assert near3(m[i].apply(sk.rest[i].pos), w[i].pos, 1.0e-9)
+            assert near(quat_len(w[i].rot), 1.0, 1.0e-9)
+            // the matrix is the transform: the 3 by 4 list holds the rotation's columns and the position
+            let l = w[i].to_list()
+            assert near(l[3], w[i].pos.x, 0.0) and near(l[7], w[i].pos.y, 0.0) and near(l[11], w[i].pos.z, 0.0)
+            let turned = w[i].turn(v3(1.0, 2.0, 3.0))
+            assert near(l[0] + 2.0 * l[1] + 3.0 * l[2], turned.x, 1.0e-9)
+            assert near(l[4] + 2.0 * l[5] + 3.0 * l[6], turned.y, 1.0e-9)
+            assert near(l[8] + 2.0 * l[9] + 3.0 * l[10], turned.z, 1.0e-9)
+        }
+    }
+}
+
+test "transforms: the inverse undoes, the product is associative, the product applies the right one first" {
+    var r = gen.Split.new(8)
+    for _ in 0..50 {
+        let a = random_xf(mut r, 2.0)
+        let b = random_xf(mut r, 3.0)
+        let c = random_xf(mut r, 1.0)
+        let p = v3(unit_float(mut r), unit_float(mut r), unit_float(mut r))
+        assert near3(a.mul(b).apply(p), a.apply(b.apply(p)), 1.0e-12)
+        assert near3(a.mul(b).mul(c).apply(p), a.mul(b.mul(c)).apply(p), 1.0e-12)
+        assert near3(a.inverse().apply(a.apply(p)), p, 1.0e-12)
+        assert near3(a.mul(a.inverse()).pos, v3(0.0, 0.0, 0.0), 1.0e-12)
+    }
+}
+
+test "a clip gives its keys at their times, the three eases, and wraps a loop" {
+    let sk = anim.Skeleton.new().bone("root", -1, 0.0, 1.0, 0.0).bone("tip", 0, 0.0, 1.0, 0.0)
+    var c = anim.Clip.new("c", 2.0, true)
+    c = c.pos_key(0, 0.0, 0.0, 1.0, 0.0, anim.LINEAR)
+    c = c.pos_key(0, 1.0, 4.0, 1.0, 0.0, anim.LINEAR)
+    c = c.pos_key(0, 2.0, 0.0, 1.0, 0.0, anim.LINEAR)
+    c = c.rot_key(1, 0.0, anim.rot_z(0.0), anim.STEP)
+    c = c.rot_key(1, 1.0, anim.rot_z(1.0), anim.SMOOTH)
+    c = c.rot_key(1, 2.0, anim.rot_z(0.0), anim.LINEAR)
+    assert near(c.sample(sk, 1.0).pos[0].x, 4.0, 0.0)
+    assert near(c.sample(sk, 0.5).pos[0].x, 2.0, 1.0e-12)
+    assert near(c.sample(sk, 1.5).pos[0].x, 2.0, 1.0e-12)
+    // the step holds the first key until the second is reached
+    let held = c.sample(sk, 0.999)
+    assert near(held.rot[1].z, 0.0, 0.0) and near(held.rot[1].w, 1.0, 0.0)
+    let reached = c.sample(sk, 1.0)
+    assert near(reached.rot[1].z, math.sin(0.5), 1.0e-12)
+    // the segment from the second key is smooth: a quarter in it is 0.15625 of the way from 1 radian to 0, three quarters 0.84375
+    let s = c.sample(sk, 1.25)
+    let lin = c.sample(sk, 1.75)
+    assert near(2.0 * math.atan2(s.rot[1].z, s.rot[1].w), 0.84375, 0.01)
+    assert near(2.0 * math.atan2(lin.rot[1].z, lin.rot[1].w), 0.15625, 0.01)
+    // wrapping
+    assert near(c.sample(sk, 2.5).pos[0].x, c.sample(sk, 0.5).pos[0].x, 1.0e-12)
+    assert near(c.sample(sk, -0.5).pos[0].x, c.sample(sk, 1.5).pos[0].x, 1.0e-12)
+    assert near(c.sample(sk, 7.0).pos[0].x, c.sample(sk, 1.0).pos[0].x, 1.0e-12)
+    // an unkeyed bone stays in the rest pose
+    let un = anim.Clip.new("u", 1.0, false).pos_key(0, 0.0, 1.0, 1.0, 0.0, anim.LINEAR)
+    assert near3(un.sample(sk, 0.3).pos[1], sk.bones[1].pos, 0.0)
+    // a clip that does not loop holds its last key
+    let st = rig.strike(rig.skeleton())
+    let sk2 = rig.skeleton()
+    assert st.sample(sk2, 5.0).rot[9].x == st.sample(sk2, 0.9).rot[9].x
+    assert st.sample(sk2, -3.0).rot[9].x == st.sample(sk2, 0.0).rot[9].x
+}
+
+test "the walk is periodic: the pose after a cycle is the pose before it, except that the root has moved on" {
+    let sk = rig.skeleton()
+    let w = rig.walk(sk)
+    var r = gen.Split.new(13)
+    for _ in 0..40 {
+        let t = unit_float(mut r) * 3.0
+        let a = w.sample(sk, t)
+        let b = w.sample(sk, t + 1.0)
+        for i in 1..sk.len() {
+            assert near(a.rot[i].x, b.rot[i].x, 1.0e-9) and near(a.rot[i].w, b.rot[i].w, 1.0e-9)
+        }
+        assert near(a.pos[0].y, b.pos[0].y, 1.0e-9)
+        assert near(w.travel(sk, t, t + 1.0).z, 0.9, 1.0e-9)
+        assert near(w.travel(sk, t, t + 1.0).x, 0.0, 1.0e-12)
+    }
+}
+
+test "root motion adds up, and an in-place pose has no travel" {
+    let sk = rig.skeleton()
+    let w = rig.walk(sk)
+    var r = gen.Split.new(21)
+    for _ in 0..40 {
+        let a = unit_float(mut r) * 4.0
+        let b = a + unit_float(mut r) * 3.0
+        let c = b + unit_float(mut r) * 2.0
+        let whole = w.travel(sk, a, c)
+        let parts = w.travel(sk, a, b)
+        let rest = w.travel(sk, b, c)
+        assert near3(whole, v3(parts.x + rest.x, 0.0, parts.z + rest.z), 1.0e-9)
+        assert near(whole.y, 0.0, 0.0)
+        let p = anim.in_place(sk, w.sample(sk, a), 0)
+        assert near(p.pos[0].x, sk.bones[0].pos.x, 0.0) and near(p.pos[0].z, sk.bones[0].pos.z, 0.0)
+    }
+    // a clip that does not loop moves the root only while it plays
+    let st = rig.strike(sk)
+    assert near3(st.travel(sk, 0.0, 5.0), v3(0.0, 0.0, 0.0), 0.0)
+}
+
+test "blends: the ends are the poses, a layer touches only the bones under its mask, an additive layer of no change changes nothing" {
+    let sk = rig.skeleton()
+    var r = gen.Split.new(34)
+    for _ in 0..10 {
+        let a = random_pose(sk, mut r)
+        let b = random_pose(sk, mut r)
+        let w0 = anim.blend(a, b, 0.0)
+        let w1 = anim.blend(a, b, 1.0)
+        let mask = sk.mask(9)
+        let l = anim.layer(a, b, mask, 1.0)
+        let z = anim.layer(a, b, mask, 0.0)
+        let add = anim.additive(a, b, b, 0.7)
+        for i in 0..sk.len() {
+            assert near3(w0.pos[i], a.pos[i], 1.0e-12) and near3(w1.pos[i], b.pos[i], 1.0e-12)
+            assert near(math.abs_float(w0.rot[i].x * a.rot[i].x + w0.rot[i].y * a.rot[i].y + w0.rot[i].z * a.rot[i].z + w0.rot[i].w * a.rot[i].w), 1.0, 1.0e-9)
+            assert near(math.abs_float(w1.rot[i].x * b.rot[i].x + w1.rot[i].y * b.rot[i].y + w1.rot[i].z * b.rot[i].z + w1.rot[i].w * b.rot[i].w), 1.0, 1.0e-9)
+            let under = mask[i] > 0.0
+            let from = if under { b } else { a }
+            assert near3(l.pos[i], from.pos[i], 1.0e-12)
+            assert near3(z.pos[i], a.pos[i], 1.0e-12)
+            assert near(quat_len(l.rot[i]), 1.0, 1.0e-9) and near(quat_len(add.rot[i]), 1.0, 1.0e-9)
+            assert near3(add.pos[i], a.pos[i], 1.0e-12)
+            assert near(math.abs_float(add.rot[i].x * a.rot[i].x + add.rot[i].y * a.rot[i].y + add.rot[i].z * a.rot[i].z + add.rot[i].w * a.rot[i].w), 1.0, 1.0e-9)
+        }
+    }
+    // the mask of the right arm is the arm, the forearm and the hand
+    let m = sk.mask(9)
+    var ones = 0
+    for v in m {
+        if v > 0.0 {
+            ones += 1
+        }
+    }
+    assert ones == 3 and m[9] > 0.0 and m[10] > 0.0 and m[11] > 0.0 and m[6] == 0.0
+    // a blend takes the shorter way round: q and -q are one rotation
+    let q = anim.rot_z(0.4)
+    let nq = vec.Quat.new(-q.x, -q.y, -q.z, -q.w)
+    let pa = sk.pose().with_rot(2, q)
+    let pb = sk.pose().with_rot(2, nq)
+    let mid = anim.blend(pa, pb, 0.5)
+    assert near(quat_len(mid.rot[2]), 1.0, 1.0e-9) and math.abs_float(mid.rot[2].z) > 0.19
+}
+
+test "two-bone IK puts the foot on every reachable target, keeps the lengths and bends toward the pole" {
+    let sk = rig.skeleton()
+    let base = rig.walk(sk).sample(sk, 0.3)
+    var r = gen.Split.new(55)
+    let w0 = anim.fk(sk, base)
+    let l1 = dist(w0[12].pos, w0[13].pos)
+    let l2 = dist(w0[13].pos, w0[14].pos)
+    var reached = 0
+    for _ in 0..60 {
+        let hip = w0[12].pos
+        let dir = v3(unit_float(mut r) - 0.5, unit_float(mut r) - 1.0, unit_float(mut r) - 0.5)
+        let len = math.sqrt(dir.x * dir.x + dir.y * dir.y + dir.z * dir.z)
+        let reach = (l1 + l2) * (0.3 + 0.65 * unit_float(mut r))
+        let target = v3(hip.x + dir.x / len * reach, hip.y + dir.y / len * reach, hip.z + dir.z / len * reach)
+        let pole = v3(0.1, 0.6, if unit_float(mut r) < 0.5 { 2.0 } else { -2.0 })
+        let q = anim.two_bone(sk, base, 12, 13, 14, target, pole)
+        let w = anim.fk(sk, q)
+        assert near3(w[14].pos, target, 1.0e-6)
+        assert near(dist(w[12].pos, w[13].pos), l1, 1.0e-9) and near(dist(w[13].pos, w[14].pos), l2, 1.0e-9)
+        // the knee is on the pole's side of the line from the hip to the foot
+        let axis = sub3(target, hip)
+        let kp = perp(sub3(w[13].pos, hip), axis)
+        let pp = perp(sub3(pole, hip), axis)
+        assert dot3(kp, pp) > 0.0
+        // the other bones are where they were
+        assert near3(w[0].pos, w0[0].pos, 1.0e-12) and near3(w[16].pos, w0[16].pos, 1.0e-12)
+        reached += 1
+    }
+    assert reached == 60
+    // out of reach: straight, toward the target
+    let far = v3(w0[12].pos.x, w0[12].pos.y - 0.2, w0[12].pos.z + 3.0)
+    let q = anim.two_bone(sk, base, 12, 13, 14, far, v3(0.1, 0.6, 2.0))
+    let w = anim.fk(sk, q)
+    assert near(dist(w[12].pos, w[14].pos), l1 + l2, 1.0e-5)
+    let along = v3((w[14].pos.x - w[12].pos.x) / (l1 + l2), (w[14].pos.y - w[12].pos.y) / (l1 + l2), (w[14].pos.z - w[12].pos.z) / (l1 + l2))
+    let want = v3((far.x - w0[12].pos.x) / dist(far, w0[12].pos), (far.y - w0[12].pos.y) / dist(far, w0[12].pos), (far.z - w0[12].pos.z) / dist(far, w0[12].pos))
+    assert near3(along, want, 1.0e-5)
+}
+
+test "FABRIK keeps the base and the lengths, reaches what can be reached and stretches toward what cannot" {
+    var r = gen.Split.new(89)
+    for _ in 0..40 {
+        var pts: List[vec.Vec3] = [v3(0.0, 0.0, 0.0)]
+        for i in 1..6 {
+            let prev = pts[i - 1]
+            pts.push(v3(prev.x + (unit_float(mut r) - 0.5) * 0.4, prev.y + 0.3 + unit_float(mut r) * 0.3, prev.z + (unit_float(mut r) - 0.5) * 0.4))
+        }
+        var total = 0.0
+        for i in 0..5 {
+            total = total + dist(pts[i], pts[i + 1])
+        }
+        let reach = total * (0.2 + 0.9 * unit_float(mut r))
+        let target = v3((unit_float(mut r) - 0.5) * 2.0 * reach, (unit_float(mut r) - 0.2) * reach, (unit_float(mut r) - 0.5) * 2.0 * reach)
+        let out = anim.fabrik(pts, target, 300, 1.0e-9)
+        assert near3(out[0], pts[0], 0.0)
+        for i in 0..5 {
+            assert near(dist(out[i], out[i + 1]), dist(pts[i], pts[i + 1]), 1.0e-9)
+        }
+        let d = dist(pts[0], target)
+        if d < total {
+            assert dist(out[5], target) < 1.0e-4
+        } else {
+            assert near(dist(out[5], pts[0]), total, 1.0e-9)
+            assert near(dist(out[5], target), d - total, 1.0e-9)
+        }
+    }
+    // no iterations: the chain as it was
+    let two = [v3(0.0, 0.0, 0.0), v3(0.0, 1.0, 0.0), v3(0.0, 2.0, 0.0)]
+    let same = anim.fabrik(two, v3(1.0, 1.0, 0.0), 0, 0.001)
+    assert near3(same[1], two[1], 0.0) and near3(same[2], two[2], 0.0)
+}
+
+test "FABRIK on the bones of the rig reaches the target with the head" {
+    let sk = rig.skeleton()
+    let base = sk.pose()
+    var r = gen.Split.new(144)
+    for _ in 0..20 {
+        let target = v3((unit_float(mut r) - 0.5) * 0.8, 1.55 + unit_float(mut r) * 0.5, unit_float(mut r) * 0.6)
+        let q = anim.ik_chain(sk, base, [1, 2, 3, 4, 5], target, 300, 1.0e-9)
+        let w = anim.fk(sk, q)
+        let w0 = anim.fk(sk, base)
+        let want = dist(w[1].pos, target)
+        let len = dist(w0[1].pos, w0[5].pos)
+        if want < len * 0.9 {
+            assert dist(w[5].pos, target) < 1.0e-3
+        }
+        for i in 1..5 {
+            assert near(dist(w[i].pos, w[i + 1].pos), dist(w0[i].pos, w0[i + 1].pos), 1.0e-9)
+        }
+        assert near3(w[1].pos, w0[1].pos, 1.0e-12)
+    }
+}
+
+test "the search lands the hammer: the miss falls with the rounds, never grows, and the angles stay within their limits" {
+    let sk = rig.skeleton()
+    let strike = rig.strike(sk)
+    let raised = strike.sample(sk, 0.45)
+    let off = v3(0.0, -0.1, 0.06)
+    let dofs = [
+        anim.Dof { bone: 9, axis: v3(1.0, 0.0, 0.0), lo: -1.0, hi: 2.5 },
+        anim.Dof { bone: 10, axis: v3(1.0, 0.0, 0.0), lo: -1.5, hi: 1.0 },
+        anim.Dof { bone: 2, axis: v3(1.0, 0.0, 0.0), lo: -0.5, hi: 0.5 },
+        anim.Dof { bone: 2, axis: v3(0.0, 1.0, 0.0), lo: -0.5, hi: 0.5 },
+    ]
+    // where the hammer is a moment later in the strike: a target the body can reach
+    let target = anim.fk(sk, strike.sample(sk, 0.6))[11].apply(off)
+    var last = 1.0e9
+    for rounds in [0, 1, 2, 4, 8, 12] {
+        let placed = anim.place(sk, raised, dofs, 11, off, target, rounds)
+        assert placed.1 <= last + 1.0e-12
+        last = placed.1
+        let tip = anim.fk(sk, placed.0)[11].apply(off)
+        assert near(dist(tip, target), placed.1, 1.0e-9)
+    }
+    assert last < 0.05
+    // the limits hold: with the arm allowed 0.1 radian the arm turns at most that, and the target stays far
+    let tight = [anim.Dof { bone: 9, axis: v3(1.0, 0.0, 0.0), lo: -0.1, hi: 0.1 }]
+    let held = anim.place(sk, raised, tight, 11, off, target, 12)
+    let r9 = raised.rot[9]
+    let turn = anim.qmul(vec.Quat.new(-r9.x, -r9.y, -r9.z, r9.w), held.0.rot[9])
+    assert math.abs_float(2.0 * math.atan2(turn.x, turn.w)) <= 0.1 + 1.0e-9
+    assert held.1 > 0.3
+    // a target no joint can reach: the search stops at the nearest and says how far it is
+    let out = anim.place(sk, raised, dofs, 11, off, v3(3.0, 1.0, 3.0), 10)
+    assert out.1 > 2.0
+}
+
+test "the state machine: a cut is immediate, a fade ends on the new clip, a name that is not a state does nothing" {
+    let sk = rig.skeleton()
+    let walk = rig.walk(sk)
+    let idle = rig.idle(sk)
+    var m = anim.Machine.new(sk).state("idle", idle, 1.0).state("walk", walk, 1.0)
+    assert m.current() == "idle" and not m.fading()
+    m.update(0.3)
+    m.go("walk", 0.0)
+    assert m.current() == "walk" and not m.fading()
+    let a = m.pose()
+    let b = walk.sample(sk, 0.0)
+    for i in 0..sk.len() {
+        assert near3(a.pos[i], b.pos[i], 0.0)
+    }
+    m.go("nowhere", 1.0)
+    m.go("walk", 1.0)
+    assert m.current() == "walk" and not m.fading()
+    m.go("idle", 0.5)
+    assert m.fading() and m.current() == "idle"
+    m.update(0.25)
+    assert m.fading()
+    // halfway through the fade the pose is between the two clips
+    let mid = m.pose()
+    let from = walk.sample(sk, 0.25)
+    let to = idle.sample(sk, 0.25)
+    assert near3(mid.pos[0], anim.blend(from, to, 0.5).pos[0], 1.0e-12)
+    assert near(mid.rot[6].x, anim.blend(from, to, 0.5).rot[6].x, 1.0e-12)
+    m.update(0.3)
+    assert not m.fading()
+    let end = m.pose()
+    let want = idle.sample(sk, 0.55)
+    for i in 0..sk.len() {
+        assert near3(end.pos[i], want.pos[i], 1.0e-9) and near(end.rot[i].x, want.rot[i].x, 1.0e-9)
+    }
+    // a clip that does not loop is done at its end
+    var s = anim.Machine.new(sk).state("strike", rig.strike(sk), 2.0)
+    assert not s.done()
+    s.update(0.5)
+    assert s.done()
+}
+
+/// A fixed set of 300 surfel records around the rest pose of the rig (no sampler).
+fn cloud() -> surf.Surfels {
+    var r = gen.Split.new(77)
+    var d: Buf[F64] = Buf.new(300 * 20)
+    for e in 0..300 {
+        d[e * 20] = (unit_float(mut r) - 0.5) * 1.2
+        d[e * 20 + 1] = unit_float(mut r) * 1.9
+        d[e * 20 + 2] = (unit_float(mut r) - 0.5) * 0.5
+        let nx = unit_float(mut r) - 0.5
+        let ny = unit_float(mut r) - 0.5
+        let nz = unit_float(mut r) + 0.1
+        let l = math.sqrt(nx * nx + ny * ny + nz * nz)
+        d[e * 20 + 3] = nx / l
+        d[e * 20 + 4] = ny / l
+        d[e * 20 + 5] = nz / l
+        d[e * 20 + 7] = 0.04
+        d[e * 20 + 8] = (e % 5 + 1).to[Float]()
+        d[e * 20 + 12] = unit_float(mut r)
+        d[e * 20 + 13] = unit_float(mut r)
+    }
+    surf.Surfels { n: 300, cell: 0.1, data: d }
+}
+
+test "binding: weights are a partition of one over at most four bones, the nearest bone rules far from joints, ties go to the lower bone" {
+    let sk = rig.skeleton()
+    let s = cloud()
+    let b = anim.bind(sk, s, 0.07)
+    assert b.n == 300 and b.idx.len() == 1200 and b.w.len() == 1200
+    var rigid = 0
+    for e in 0..300 {
+        var sum = 0.0
+        var seen: List[Int] = []
+        for k in 0..4 {
+            let bone = b.idx[e * 4 + k]
+            let w = b.w[e * 4 + k]
+            assert w >= 0.0 and w <= 1.0
+            if bone >= 0 {
+                assert not seen.contains(bone)
+                seen.push(bone)
+            } else {
+                assert w == 0.0
+            }
+            sum = sum + w
+            if k > 0 {
+                assert w <= b.w[e * 4 + k - 1] + 1.0e-12
+            }
+        }
+        assert near(sum, 1.0, 1.0e-12)
+        if b.w[e * 4] > 0.999999 {
+            rigid += 1
+        }
+    }
+    // far from every joint a point belongs to one bone, near a joint it is shared: both happen
+    assert rigid > 20 and rigid < 280
+    // the same call again, and a point on a bone's own segment belongs to it
+    let again = anim.bind(sk, s, 0.07)
+    assert again.idx == b.idx and again.w == b.w
+    var d: Buf[F64] = Buf.new(20)
+    d[0] = 0.1
+    d[1] = 0.7
+    d[2] = 0.0
+    let on_thigh = anim.bind_data(sk, d, 1, 0.01)
+    assert on_thigh.idx[0] == 12 and on_thigh.w[0] == 1.0
+}
+
+test "skinning: the rest pose changes nothing, a rigid motion moves every point rigidly, normals stay units, the rest of the record is kept" {
+    let sk = rig.skeleton()
+    let s = cloud()
+    let b = anim.bind(sk, s, 0.07)
+    let rest = anim.skin(s, b, anim.skin_mats(sk, anim.fk(sk, sk.pose())))
+    for e in 0..300 {
+        for f in 0..20 {
+            assert near(rest.get(e, f), s.get(e, f), 1.0e-12)
+        }
+    }
+    // every bone carried by the same transform
+    let t = anim.Xf { pos: v3(0.3, -0.2, 1.5), rot: anim.euler(0.4, -0.7, 0.2) }
+    var all: List[anim.Xf] = []
+    for _ in 0..sk.len() {
+        all.push(t)
+    }
+    let moved = anim.skin(s, b, all)
+    for e in 0..300 {
+        assert near3(moved.pos(e), t.apply(s.pos(e)), 1.0e-12)
+        assert near3(moved.normal(e), t.turn(s.normal(e)), 1.0e-12)
+        for f in [7, 8, 12, 13] {
+            assert moved.get(e, f) == s.get(e, f)
+        }
+    }
+    // a walking pose: normals are units, nothing flies off
+    let walk = rig.walk(sk)
+    let posed = anim.skin(s, b, anim.skin_mats(sk, anim.fk(sk, walk.sample(sk, 0.3))))
+    for e in 0..300 {
+        let n = posed.normal(e)
+        assert near(math.sqrt(n.x * n.x + n.y * n.y + n.z * n.z), 1.0, 1.0e-12)
+        assert dist(posed.pos(e), s.pos(e)) < 1.0
+    }
+    // a mesh is skinned with its triangles kept
+    let m = surf.Mesh { n: s.n, cell: s.cell, data: s.data, tris: [0, 1, 2, 3, 4, 5] }
+    let mk = anim.skin_mesh(m, b, anim.skin_mats(sk, anim.fk(sk, walk.sample(sk, 0.3))))
+    assert mk.tris == m.tris and mk.n == 300
+    for e in 0..300 {
+        assert near3(mk.pos(e), posed.pos(e), 0.0)
+    }
+}
+
+test "a sheet of skinned frames is the same on every thread count and on one thread, and every frame has the size of the shared frame" {
+    let sk = rig.skeleton()
+    let sc = rig.scene()
+    let rest = sc.surfels_serial(0.2, 5).bake_serial(sc)
+    let b = anim.bind(sk, rest, 0.06)
+    let poses = anim.clip_mats(sk, rig.walk(sk), 3, true)
+    assert poses.len() == 3
+    let cam = art.camera(50.0, 0, 8, 6.0)
+    let a = anim.sheet(rest, b, poses, cam, art.pixel(art.palette_default()), rig.materials())
+    let c = anim.sheet_serial(rest, b, poses, cam, art.pixel(art.palette_default()), rig.materials())
+    assert a.poses == 3 and a.dirs == 8 and a.frames.len() == 24
+    for i in 0..24 {
+        assert a.frames[i].w == a.w and a.frames[i].h == a.h
+        assert a.frames[i].albedo.same(c.frames[i].albedo) and a.frames[i].depth.same(c.frames[i].depth) and a.frames[i].normal.same(c.frames[i].normal)
+        assert a.frames[i].solid_count() > 20
+    }
+    // the poses differ, the directions differ
+    assert not a.frame(0, 0).albedo.same(a.frame(1, 0).albedo)
+    assert not a.frame(0, 0).albedo.same(a.frame(0, 2).albedo)
+}
+
+test "clip_mats spreads frames over one run, without repeating the first at the end, and takes the root's travel out when asked" {
+    let sk = rig.skeleton()
+    let w = rig.walk(sk)
+    let stay = anim.clip_mats(sk, w, 8, true)
+    let go = anim.clip_mats(sk, w, 8, false)
+    assert stay.len() == 8 and go.len() == 8
+    for k in 0..8 {
+        let p = w.sample(sk, k.to[Float]() / 8.0)
+        let direct = anim.skin_mats(sk, anim.fk(sk, anim.in_place(sk, p, 0)))
+        let travelled = anim.skin_mats(sk, anim.fk(sk, p))
+        for i in 0..sk.len() {
+            assert near3(stay[k][i].pos, direct[i].pos, 0.0)
+            assert near3(go[k][i].pos, travelled[i].pos, 0.0)
+        }
+        // the hips of the travelling pose are k/8 of the stride forward of the first
+        assert near(go[k][0].pos.z - go[0][0].pos.z, 0.9 * k.to[Float]() / 8.0, 1.0e-9)
+    }
+}

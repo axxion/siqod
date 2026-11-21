@@ -114,6 +114,7 @@ No new work: 5.6h (window, surface, event loop at the display's rate; open), 5.9
 - A skeleton with parent indices, offsets and per-bone rotations; world matrices from a pose; blending between poses; clips with keys and easing; a small state machine.
 - Analytic two-bone IK, plus a search-based placement for landing a tool on a target (a hammer on an anvil).
 - Exit: a scripted walk and a scripted strike of the reference character give the same bone matrices as the golden on every target.
+- **Status (2026-11-21): done** (5.11j). `std.anim` (flat std layout): skeleton, poses, clips with step, linear and smooth keys, forward kinematics, blends, layers and an additive layer, root motion, a state machine with cross fades, `two_bone` and FABRIK IK, `place` (a pattern search that lands a tool on a target), and the skinning of surfels and meshes (`anim.bind`, `anim.skin`) into the baker (`anim.sheet`: a sprite sheet of a clip). `F64` with `+ - * /`, `sqrt`, `sin` and `cos` in a fixed order, so the matrices and the skinned points are the same bits on every target; the goldens are hash records checked against an independent Python transcription and golden PNG contact sheets of a skinned walk. See `siq topic anim` and the Log of `docs/tasks.md`.
 
 ### A11. Tools for a model working on art — `siq` (5.11k)
 - `siq art shot FILE --object NAME --dir N --level L --look gouache`: render one object, scene or frame to a PNG headlessly. The art counterpart of `siq ui shot`.
