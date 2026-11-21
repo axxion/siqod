@@ -29,7 +29,7 @@ def granule(path):
 
 def ref(path, dec):
     out = os.path.join(tmp, "ref.f32")
-    subprocess.run(["ffmpeg", "-v", "error", "-y", "-c:a", dec, "-i", path, "-f", "f32le", out], check=True)
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-flags2", "+skip_manual", "-c:a", dec, "-i", path, "-f", "f32le", out], check=True)
     return np.fromfile(out, "<f4").astype(np.float64)
 
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Makes the fixtures of compiler/tests/ogg: short Ogg Vorbis files (made by ffmpeg's libvorbis and by its native Vorbis encoder from
-signals made here) and the reference samples, decoded by libvorbis (`ffmpeg -c:a libvorbis -i FILE -f f32le`: the reference decoder)
+signals made here) and the reference samples, decoded by libvorbis (`ffmpeg -flags2 +skip_manual -c:a libvorbis -i FILE -f f32le`: the reference decoder, which then gives the last block whole)
 and rounded to 16 bits, cut to the length the last page's granule position says. Usage: `make_fixtures.py DIR` (needs ffmpeg with
 libvorbis and numpy). The test compares `std.ogg`'s samples with `DIR/ref/NAME.pcm`: within 1 LSB, as libvorbis computes in single
 precision and `std.ogg` in double. The files are committed; run this only to change them."""
@@ -90,7 +90,7 @@ for name, opts in fixtures:
     src = f"{out}/wav/{name.split('_')[0]}.wav"
     dst = f"{out}/{name}.ogg"
     ffmpeg("-i", src, *opts, dst)
-    ffmpeg("-c:a", "libvorbis", "-i", dst, "-f", "f32le", f"{out}/ref/{name}.f32")
+    ffmpeg("-flags2", "+skip_manual", "-c:a", "libvorbis", "-i", dst, "-f", "f32le", f"{out}/ref/{name}.f32")
     ref = np.fromfile(f"{out}/ref/{name}.f32", "<f4").astype(np.float64)
     ch = 6 if name == "six" else (1 if name in ("mono", "loop") else 2)
     g = granule(dst)
