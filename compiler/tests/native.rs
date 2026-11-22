@@ -510,6 +510,25 @@ fn the_main_task_stays_on_its_thread_on_a_pool() {
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 
+/// The scheduler's closures (`step`, `release`, `drop` of every task) were kept by the spawner after the scheduler was let go: its drop of its
+/// own reference (a plain count, outside the lock) raced with the thread that had taken the new task and dup'd and dropped the same
+/// closures, a lost update either way: `memory leaked at exit` in about one run in four on 8 threads (and, on a weaker memory model, a closure
+/// freed while the scheduler still held it). 400 scopes of tasks nobody joins (and four that are joined), 40 runs on 8 and on 24 threads.
+#[test]
+fn spawning_tasks_on_a_pool_leaves_no_leak() {
+    let src = "use std.io\nuse std.task\n\npub fn main() !io !async {\n    var total = 0\n    for round in 0..400 {\n        task.scope(|s| {\n            let _a = s.spawn(|| 3)\n            let _b = s.spawn(|| 4)\n        })\n        if round % 100 == 0 {\n            total += task.scope(|s| [1, 2, 3, 4].map(|n| s.spawn(|| n * 3)).map(|h| h.join()).sum())\n        }\n    }\n    io.print(\"{total}\")\n}\n";
+    let path = exe("threads_spawn_leak", src);
+    for threads in ["8", "24"] {
+        for round in 0..40 {
+            let out = common::output_within(Command::new(&path).env("SIQ_THREADS", threads)).unwrap();
+            let err = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert_eq!((out.status.code(), err.as_str()), (Some(0), ""), "{threads} threads, run {round}");
+            assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), "120\n", "{threads} threads, run {round}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
 /// Several receivers on one channel: what one sees it takes (looking and taking were two holds of the scheduler, so on
 /// several threads a value could be taken from under a receiver that had seen it: `take from an empty channel`, found
 /// by the large-task harness on `d03-mapreduce`). Eight consumers, four producers, `select` over two channels: the sum
