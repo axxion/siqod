@@ -99,3 +99,282 @@ n
 pub fn digest(data:Bytes)->Str{
 hash.hex(hash.sha256_bytes(data).to_list())
 }
+/// The SHA-256 (hex) of a file, for a part of a cache key that follows a file read at run time (a palette, a table of materials): the key of
+/// the objects built from it changes when the file does and no other object is baked again. `Io` when the file cannot be read.
+pub fn digest_file(path:Str)->Res[Str,asset.Err]!fs{
+match fs.read_bytes(path){
+ok(b)=>ok(asset_fs.digest(b))
+err(_)=>err(asset.Err.Io("asset: cannot read `{path}`"))
+}
+}
+// ---- hot reload (5.11k1)
+/// A watcher of the files an art program is made from: it says which named assets have a file that changed, so that a running window loop (or a
+/// tool) bakes those again and no other. It is a polling loop over `fs.metadata`, and it is cheap when nothing happens: `poll(now_ms)` does nothing
+/// until `every_ms` have passed on the clock the caller keeps (a frame loop adds its `dt`; a test passes numbers, a fake clock), then looks at the size
+/// and the modification time of each file and reads and hashes (SHA-256) only the ones whose size or time moved, so that a file saved with the same bytes
+/// (a touch, an editor's rewrite) is no change. `with_deep(true)` hashes every file at every look, for a file system whose times are coarse or a
+/// file system in memory (`fs.memory()`, whose times are all 0). A file that appears, disappears or comes back is a change. Nothing runs in the background and
+/// there is no loop in here: the caller polls.
+///
+///     var w = asset_fs.Watcher.new(250).watch("palette", "palette.txt").watch_dir("scripts", "src", ".sq")
+///     w.prime()
+///     // every frame:  for name in w.poll(now_ms) { bake_again(name) }
+pub struct Watcher{
+/// The time between two looks, in milliseconds of the caller's clock.
+pub every_ms:Int
+/// Whether every file is hashed at every look.
+pub deep:Bool
+priv names:List[Str]
+priv paths:List[Str]
+priv exts:List[Str]
+priv marks:Map[Str,Str]
+priv armed:Bool
+priv next_ms:Int
+priv last:List[Str]
+}
+impl asset_fs.Watcher{
+/// A watcher of nothing yet that looks every `every_ms` milliseconds (0: at every poll).
+pub fn new(every_ms:Int)->asset_fs.Watcher{
+asset_fs.Watcher{every_ms:every_ms,deep:false,names:[],paths:[],exts:[],marks:Map.new(),armed:false,next_ms:0,last:[]}
+}
+/// This watcher, also watching the file `path` for the asset `name` (the same name for several files is one asset; a file that is not there yet is watched
+/// for its appearing).
+pub fn watch(self,name:Str,path:Str)->asset_fs.Watcher{
+self.watch_dir(name,path,"")
+}
+/// This watcher, also watching `path` for the asset `name`: a directory is every file under it (not the hidden ones) whose name ends with `ext` (`""`: all), a file is that file.
+pub fn watch_dir(self,name:Str,path:Str,ext:Str)->asset_fs.Watcher{
+var w=self
+w.names.push(name)
+w.paths.push(path)
+w.exts.push(ext)
+w
+}
+/// This watcher hashing every file at every look (`true`) or only the files whose size or time moved (the default).
+pub fn with_deep(self,deep:Bool)->asset_fs.Watcher{
+var w=self
+w.deep=deep
+w
+}
+// The files of one entry, in order: a file is itself; a directory is what is under it with the extension.
+fn walk(path:Str,ext:Str,top:Bool)->List[Str]!fs{
+var out:List[Str]=[]
+match fs.metadata(path){
+ok(m)=>{
+if m.is_dir{
+let base=if path.ends_with("/"){path.byte_slice(0,path.byte_len()-1)}else{path}
+match fs.list_dir(path){
+ok(names)=>{
+for n in names{
+if not n.starts_with("."){
+for f in asset_fs.Watcher.walk("{base}/{n}",ext,false){
+out.push(f)
+}
+}
+}
+}
+err(_)=>{}
+}
+}else if top or ext.is_empty() or path.ends_with(ext){
+out.push(path)
+}
+}
+err(_)=>{
+if top{
+out.push(path)
+}
+}
+}
+out
+}
+// What a file looks like: `size:time|sha256`, or `gone`. The old mark is kept when size and time did not move (unless `deep`, or the system gives no time).
+fn mark_of(path:Str,old:Opt[Str],deep:Bool)->Str!fs{
+match fs.metadata(path){
+err(_)=>"gone"
+ok(m)=>{
+let when=match m.modified{
+some(t)=>"{t}"
+none=>"?"
+}
+let sm="{m.size}:{when}"
+if not deep and when!="?"{
+match old{
+some(o)=>{
+if o.starts_with("{sm}|"){
+return o
+}
+}
+none=>{}
+}
+}
+match fs.read_bytes(path){
+ok(b)=>"{sm}|{asset_fs.digest(b)}"
+err(_)=>"gone"
+}
+}
+}
+}
+// The content part of a mark (what decides whether a file changed).
+fn content_of(mark:Str)->Str{
+if mark=="gone"{
+"gone"
+}else{
+mark.byte_slice(mark.byte_len()-64,mark.byte_len())
+}
+}
+// The marks of every file now, by `INDEX:PATH`.
+fn scan(self)->Map[Str,Str]!fs{
+var out:Map[Str,Str]=Map.new()
+for i in 0..self.paths.len(){
+for f in asset_fs.Watcher.walk(self.paths[i],self.exts[i],true){
+let key="{i}:{f}"
+out[key]=asset_fs.Watcher.mark_of(f,self.marks.get(key),self.deep)
+}
+}
+out
+}
+/// Takes the state of the files as the one changes are measured against (call it once, before the first poll; the first poll looks at once, so an edit
+/// made after `prime` is not lost).
+pub fn prime(mut self)!fs{
+self.marks=self.scan()
+self.armed=false
+self.last=[]
+}
+/// The names of the assets with a changed file since the last look, sorted, each once; `[]` when the interval has not passed (nothing is read then) or nothing
+/// changed. `now_ms` is the caller's clock in milliseconds: a frame loop adds up its `dt`, a test passes numbers; a clock that goes backwards by more than
+/// the interval makes the next call look at once.
+pub fn poll(mut self,now_ms:Int)->List[Str]!fs{
+if self.armed and now_ms<self.next_ms and now_ms>=self.next_ms-self.every_ms{
+return []
+}
+self.armed=true
+self.next_ms=now_ms+self.every_ms
+let fresh=self.scan()
+var out:List[Str]=[]
+var files:List[Str]=[]
+for k in fresh.keys().sorted(){
+let now=fresh.get(k).unwrap()
+let changed=match self.marks.get(k){
+some(was)=>asset_fs.Watcher.content_of(was)!=asset_fs.Watcher.content_of(now)
+none=>true
+}
+if changed{
+files.push(asset_fs.Watcher.path_of(k))
+let name=self.names[asset_fs.Watcher.index_of(k)]
+if not out.contains(name){
+out.push(name)
+}
+}
+}
+for k in self.marks.keys().sorted(){
+if fresh.get(k).is_none(){
+files.push(asset_fs.Watcher.path_of(k))
+let name=self.names[asset_fs.Watcher.index_of(k)]
+if not out.contains(name){
+out.push(name)
+}
+}
+}
+self.marks=fresh
+if not files.is_empty(){
+self.last=files
+}
+out.sorted()
+}
+/// `poll` on the wall clock (`time.unix_millis()`, which `with time = time.fixed(ms) { }` fakes in a test).
+pub fn poll_now(mut self)->List[Str]!fs!time{
+self.poll(time.unix_millis())
+}
+/// The files that changed at the last look that found a change, in order (a look that finds nothing leaves it as it was).
+pub fn changed_files(self)->List[Str]{
+self.last
+}
+fn index_of(key:Str)->Int{
+key.split(":")[0].parse_int().unwrap_or(0)
+}
+fn path_of(key:Str)->Str{
+let n=key.split(":")[0].byte_len()
+key.byte_slice(n+1,key.byte_len())
+}
+}
+test"a watcher names the assets whose files changed, once, at its interval"{
+with fs=fs.memory(){
+let _a=fs.write_bytes("art/anvil.sq","one".to_bytes())
+let _b=fs.write_bytes("art/hut.sq","two".to_bytes())
+let _c=fs.write_bytes("art/notes.txt","n".to_bytes())
+var w=asset_fs.Watcher.new(100).with_deep(true).watch("anvil","art/anvil.sq").watch("hut","art/hut.sq")
+w.prime()
+assert w.poll(0)==[]
+// nothing changed: nothing is named; an edit before the interval is seen at the next look
+let _e=fs.write_bytes("art/anvil.sq","uno".to_bytes())
+assert w.poll(50)==[]
+assert w.poll(99)==[]
+assert w.poll(100)==["anvil"]
+assert w.changed_files()==["art/anvil.sq"]
+assert w.poll(200)==[]
+// both at once, sorted, each asset once; the same bytes written again are no change
+let _f=fs.write_bytes("art/hut.sq","deux".to_bytes())
+let _g=fs.write_bytes("art/anvil.sq","tres".to_bytes())
+assert w.poll(300)==["anvil","hut"]
+let _h=fs.write_bytes("art/anvil.sq","tres".to_bytes())
+assert w.poll(400)==[]
+assert w.changed_files()==["art/anvil.sq","art/hut.sq"]
+// a file that goes and comes back, and one that is not there yet
+let _i=fs.remove("art/hut.sq")
+assert w.poll(500)==["hut"]
+assert w.poll(600)==[]
+let _j=fs.write_bytes("art/hut.sq","two".to_bytes())
+assert w.poll(700)==["hut"]
+var late=asset_fs.Watcher.new(0).watch("moon","art/moon.sq")
+late.prime()
+assert late.poll(0)==[]
+let _k=fs.write_bytes("art/moon.sq","m".to_bytes())
+assert late.poll(0)==["moon"]
+// a clock that goes back looks at once
+assert w.poll(10)==[]
+let _l=fs.write_bytes("art/hut.sq","three".to_bytes())
+assert w.poll(110)==["hut"]
+}
+}
+test"a watcher of a directory follows the files with an extension under it"{
+with fs=fs.memory(){
+let _a=fs.write_bytes("src/a.sq","a".to_bytes())
+let _b=fs.write_bytes("src/deep/b.sq","b".to_bytes())
+let _c=fs.write_bytes("src/readme.txt","r".to_bytes())
+var w=asset_fs.Watcher.new(10).watch_dir("scripts","src",".sq")
+w.prime()
+// the size moves, so a watcher that does not hash every look sees it
+let _d=fs.write_bytes("src/deep/b.sq","bb".to_bytes())
+let _e=fs.write_bytes("src/readme.txt","rr".to_bytes())
+assert w.poll(0)==["scripts"]
+assert w.changed_files()==["src/deep/b.sq"]
+let _f=fs.write_bytes("src/c.sq","c".to_bytes())
+assert w.poll(10)==["scripts"]
+assert w.changed_files()==["src/c.sq"]
+let _g=fs.remove("src/a.sq")
+assert w.poll(20)==["scripts"]
+assert w.changed_files()==["src/a.sq"]
+assert w.poll(30)==[]
+}
+}
+test"a watcher on the wall clock follows a fixed clock"{
+with fs=fs.memory(){
+let _a=fs.write_bytes("p.txt","1".to_bytes())
+with time=time.fixed(1000){
+var w=asset_fs.Watcher.new(500).with_deep(true).watch("p","p.txt")
+w.prime()
+assert w.poll_now()==[]
+let _b=fs.write_bytes("p.txt","2".to_bytes())
+assert w.poll_now()==[]
+time.sleep(time.Duration.from_millis(500))
+assert w.poll_now()==["p"]
+}
+}
+}
+test"the digest of a file is the digest of its bytes"{
+with fs=fs.memory(){
+let _a=fs.write_bytes("x","abc".to_bytes())
+assert asset_fs.digest_file("x")==ok(asset_fs.digest("abc".to_bytes()))
+assert asset_fs.digest_file("y").is_err()
+}
+}

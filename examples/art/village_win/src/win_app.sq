@@ -9,8 +9,15 @@
 //     L         the forge's light on or off      G   gouache or pixel look      P   pause (no frames are made, the window waits)
 //     F         fullscreen      Escape   quit
 //
+// Hot reload: `palette.txt` (the colours of the buildings, see `palette.sq`) is watched with `asset_fs.Watcher` four times a second; save it while the window runs and
+// only the building whose colour changed is baked again (the yurt, the anvil or the hearth), the villagers and the other buildings stay. A bad file is named in the title and
+// the old colours stay. `--palette FILE` names another file, `--palette none` turns the watching off.
+//
 // The title shows the hour, the milliseconds the frame took to light (`std.light`, on all cores), to compose (`std.sprite`) and in all, and the keys.
 use std.window
+use std.fs
+use std.asset_fs
+use std.io
 use std.gfx
 use std.glyph
 use std.time
@@ -20,6 +27,7 @@ use std.art
 use std.sprite
 use std.light
 use pkg.village
+use pkg.palette
 
 // The keys held.
 struct Keys {
@@ -117,7 +125,7 @@ fn server_check() -> Str !ui {
 // many frames made (a test of what the window costs while it waits), and `auto` walks the villager along a script
 // in place of the keys and runs through the hours and the weather (a test does both), `visible` false keeps the window hidden. Gives what the run took,
 // as a line, or `none` when no window could be made.
-pub fn run(visible: Bool, frames: Int, auto: Bool, gouache: Bool, pause_after: Int, verify: Bool) -> Opt[Str] !ui !time !async {
+pub fn run(visible: Bool, frames: Int, auto: Bool, gouache: Bool, pause_after: Int, verify: Bool, palette_path: Str, edit_test: Bool) -> Opt[Str] !ui !time !async !fs !io {
     let cfg = village.flat_of(village.pixel_cfg())
     let zoom = 3
     let opened = window.open_with("Siqod village: baking", cfg.w * zoom, cfg.h * zoom, visible)
@@ -125,7 +133,24 @@ pub fn run(visible: Bool, frames: Int, auto: Bool, gouache: Bool, pause_after: I
         err(_) => return none
         ok(_) => {}
     }
-    var v = village.build(cfg)
+    var colours = match palette.load(palette_path) {
+        ok(c) => c
+        err(e) => {
+            io.eprint("palette `{palette_path}`: {e}; the built-in colours are used")
+            palette.defaults()
+        }
+    }
+    var v = village.build_with(cfg, palette.materials(colours))
+    // The hot reload: the palette file is looked at every 250 ms of frame time (every frame in the test, which edits the file itself at frame 10).
+    var watcher = asset_fs.Watcher.new(if edit_test { 0 } else { 250 }).with_deep(true)
+    if palette_path != "none" {
+        watcher = watcher.watch("palette", palette_path)
+    }
+    watcher.prime()
+    var watch_ms = 0.0
+    var reloads: List[Str] = []
+    var rebaked = 0
+    var note = ""
     // The clock in the corner: a glyph atlas of the digits, built once (`std.glyph`), drawn on the lit pixels before they are shown.
     let hud = glyph.Atlas.build(gfx.Font.default(), glyph.Opts.new(24).with_outline(2).with_chars(glyph.chars_of("0123456789: "))).unwrap()
     let hud_style = glyph.Style.new(gfx.Color.rgb(255, 244, 214)).with_outline(gfx.Color.rgba(20, 16, 12, 255)).with_shadow(2, 2, gfx.Color.rgba(0, 0, 0, 90))
@@ -203,6 +228,35 @@ pub fn run(visible: Bool, frames: Int, auto: Bool, gouache: Bool, pause_after: I
         }
         made += 1
         let t0 = time.now()
+        // hot reload: the test edits the anvil's colour in the file once; the watcher sees any change of the file
+        if edit_test and made == 10 {
+            let edited = palette.parse(fs.read_text(palette_path).unwrap_or("")).unwrap_or(palette.defaults())
+            var text = ""
+            for e in edited {
+                text = "{text}{e.id} {if e.id == 18 { "0.8 0.2 0.2" } else { "{e.r} {e.g} {e.b}" }}\n"
+            }
+            let _w = fs.write_text_atomic(palette_path, text)
+        }
+        watch_ms += dt * 1000.0
+        if not watcher.poll(watch_ms.round().to[Int]()).is_empty() {
+            match palette.load(palette_path) {
+                err(e) => {
+                    note = " (palette: {e})"
+                    window.set_title("Siqod village: palette: {e}")
+                }
+                ok(next) => {
+                    let which = palette.changed(colours, next)
+                    let mats = palette.materials(next)
+                    for k in which {
+                        v.rebake_prop(k, mats)
+                        reloads.push(palette.name_of(k))
+                        rebaked += 1
+                    }
+                    colours = next
+                    note = ""
+                }
+            }
+        }
         var k = keys.get()
         if auto {
             // right for a second, then down, then left, then up, again and again; the hours run, the weather changes, the forge goes out
@@ -264,5 +318,6 @@ pub fn run(visible: Bool, frames: Int, auto: Bool, gouache: Bool, pause_after: I
         return some("no frames")
     }
     let nf = n.to[Float]()
-    some("{n} frames, {round2(light_ms / nf)} ms to light, {round2(compose_ms / nf)} ms to compose and {round2(frame_ms / nf)} ms to compose, light and show on average, worst {round2(worst)} ms; the villager ended at {round2(x)}, {round2(z)}{shown}")
+    let reloaded = if reloads.is_empty() { "" } else { "; palette reloaded {rebaked} building(s): {reloads.join(", ")}" }
+    some("{n} frames, {round2(light_ms / nf)} ms to light, {round2(compose_ms / nf)} ms to compose and {round2(frame_ms / nf)} ms to compose, light and show on average, worst {round2(worst)} ms; the villager ended at {round2(x)}, {round2(z)}{shown}{reloaded}{note}")
 }

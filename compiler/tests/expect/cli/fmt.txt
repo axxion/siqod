@@ -83,17 +83,325 @@ status 0
 status 0
 -- the file is unchanged
 @@ examples/art/shot_scene/src/shot_scene.sq (as is) fmt --check case.sq
-status 0
+status 1
+-- standard output
+would reformat case.sq
 -- the file is unchanged
 @@ examples/art/shot_scene/src/shot_scene.sq (as is) fmt case.sq
 status 0
--- the file is unchanged
+-- standard output
+formatted case.sq
+-- the file
+// One object of the forge scene (`forge.sq`) rendered headless to a PNG: the program `siq art shot` builds and runs. It reads the settings of
+// `art.shot_args` (object, direction, level, look, size, zoom, output) and bakes through the content-hashed cache of `asset_fs.Cache`: the
+// object is baked once from all 8 directions into a container under `target/art-cache`, keyed by its name, level, look, size and the source of
+// `forge.sq` (and, through the salt `siq art shot` passes, the library), so the next shot of it, from any direction, reads the file.
+//
+//     siq art shot --object anvil --dir 2 --level 1 --look gouache --out anvil.png
+//     siq art shot --object hearth --size 48x48 --zoom 4 --out hearth.png
+//     siq art shot --no-cache --object yurt            bake every time
+//
+// Hot reload (`siq topic arttools`): `siq art shot --watch --watch-file mats.txt --object anvil --out anvil.png -- --materials mats.txt` builds and runs this once, then looks at
+// the source of the package and at `mats.txt` and runs again when one changes, rewriting `anvil.png`. A line of the materials file is `ID RED GREEN BLUE` (ids 1 to 9, 0 to 1,
+// `#` comments) over the colours of `materials()`; the digest of the file is a part of the key, so a change to it bakes the object again and a run for any other
+// key reads its container. `--max-runs N` ends the watch after N runs.
+//
+// The objects: yurt anvil hearth bellows statue barrels crate stool hammer trough lamp. Levels 0 to 3 are the spacing of the surfels and the
+// art pixels per metre: 0.1 m and 8, 0.05 and 12, 0.03 and 20, 0.02 and 32.
+use std.io
+use std.fs
+use std.env
+use std.proc
+use std.art
+use std.png
+use std.vec
+use std.sdf
+use std.surf
+use std.asset
+use std.asset_fs
+use pkg.forge
+fn names()->List[Str]{
+["yurt","anvil","hearth","bellows","statue","barrels","crate","stool","hammer","trough","lamp"]
+}
+fn object_of(name:Str)->Opt[sdf.Sdf]{
+let objs=forge.objects()
+for i in 0..names().len(){
+if names()[i]==name{
+return some(objs[i+1])
+}
+}
+none
+}
+// The colours of the materials file over the built-in ones: `ID RED GREEN BLUE` lines, `#` comments.
+fn tinted(m:art.Materials,text:Str)->Res[art.Materials,Str]{
+var out=m
+var n=0
+for raw in text.lines(){
+n+=1
+let line=raw.trim()
+if line.is_empty()or line.starts_with("#"){
+continue
+}
+let p=line.split(" ").filter(|x|not x.is_empty())
+let id=if p.len()==4{p[0].parse_int()}else{none}
+let r=if p.len()==4{p[1].parse_float()}else{none}
+let g=if p.len()==4{p[2].parse_float()}else{none}
+let b=if p.len()==4{p[3].parse_float()}else{none}
+if id==none or id.unwrap()<1 or id.unwrap()>9 or r==none or g==none or b==none{
+return err("line {n}: `ID RED GREEN BLUE` with an id from 1 to 9 expected, not `{line}`")
+}
+out=out.set(id.unwrap(),r.unwrap(),g.unwrap(),b.unwrap())
+}
+ok(out)
+}
+fn materials()->art.Materials{
+art.Materials.new().set(1,0.55,0.38,0.22).set(2,0.78,0.72,0.62).set(3,0.34,0.35,0.4).set(4,0.52,0.5,0.5).set(5,0.56,0.52,0.47).set(6,1.0,0.45,0.12).glow(6,0.9).set(7,0.46,0.3,0.18).set(8,0.8,0.78,0.72).set(9,0.42,0.34,0.26).ground(9)
+}
+fn level_cell(level:Int)->Float{
+[0.1,0.05,0.03,0.02][if level>3{3}else{level}]
+}
+fn level_scale(level:Int)->Float{
+[8.0,12.0,20.0,32.0][if level>3{3}else{level}]
+}
+// The object from the 8 directions, every plane of every sprite, in a container (the sprite of direction d is `d/albedo` and so on).
+fn bake(o:sdf.Sdf,s:art.Shot,mats:art.Materials)->asset.Writer!async{
+var cam=art.fit(art.camera(50.0,0,8,level_scale(s.level)),o.bounds().grow(0.1),2)
+if s.w>0{
+cam=cam.size(s.w,s.h)
+}
+let sc=surf.Scene.new().add(o)
+let surfels=sc.surfels(level_cell(s.level),1).bake(sc)
+var w=asset.Writer.new()
+for d in 0..8{
+art.add_sprite(mut w,art.bake(cam.facing(d),surfels,mats,s.art_look()),"{d}",0,0,0,[])
+}
+w
+}
+pub fn main()!io!fs!env!async{
+let s=match art.shot_args(env.args()){
+ok(s)=>s
+err(e)=>{
+io.eprint("error: {e}")
+proc.exit(2)
+return
+}
+}
+let name=if s.object==""{"anvil"}else{s.object}
+let o=match object_of(name){
+some(o)=>o
+none=>{
+io.eprint("error: no object `{name}`; the objects are {names().join(" ")}")
+proc.exit(2)
+return
+}
+}
+var mats=materials()
+var mats_digest="none"
+let rest=s.rest
+for i in 0..rest.len(){
+if rest[i]=="--materials"and i+1<rest.len(){
+match fs.read_text(rest[i+1]){
+err(_)=>{
+io.eprint("error: cannot read `{rest[i+1]}`")
+proc.exit(2)
+return
+}
+ok(text)=>match tinted(mats,text){
+ok(m)=>{
+mats=m
+mats_digest=asset_fs.digest(text.to_bytes())
+}
+err(e)=>{
+io.eprint("error: `{rest[i+1]}`: {e}")
+proc.exit(2)
+return
+}
+}
+}
+}
+}
+let cache=asset_fs.Cache.new(s.cache_dir,s.salt)
+let parts=["shot_scene",name,"{s.level}",s.look,"{s.w}x{s.h}",asset_fs.digest(comptime embed("forge.sq")),mats_digest]
+match cache.fetch(parts,asset.Opts.new(),||bake(o,s,mats)){
+err(e)=>{
+io.eprint("error: {e}")
+proc.exit(1)
+}
+ok(got)=>{
+let a=got.0
+let albedo=a.plane_u8(a.find("{s.dir}.albedo").unwrap()).unwrap()
+let bg=if s.look=="gouache"{art.paper()}else{vec.Vec3.new(0.16,0.17,0.22)}
+let img=art.contact_planes([albedo],1,s.zoom,0,bg)
+match fs.write_bytes(s.out,png.encode(img).unwrap()){
+ok(_)=>io.print("shot {name} dir {s.dir} level {s.level} {s.look} {albedo.w}x{albedo.h} ({if got.1{"cache hit"}else{"baked"}}) -> {s.out}")
+err(_)=>{
+io.eprint("error: cannot write `{s.out}`")
+proc.exit(1)
+}
+}
+}
+}
+}
 @@ examples/art/shot_scene/src/shot_scene.sq (spoiled) fmt --check case.sq
-status 0
+status 1
+-- standard output
+would reformat case.sq
 -- the file is unchanged
 @@ examples/art/shot_scene/src/shot_scene.sq (spoiled) fmt case.sq
 status 0
--- the file is unchanged
+-- standard output
+formatted case.sq
+-- the file
+// One object of the forge scene (`forge.sq`) rendered headless to a PNG: the program `siq art shot` builds and runs. It reads the settings of
+// `art.shot_args` (object,direction,level,look,size,zoom,output) and bakes through the content-hashed cache of `asset_fs.Cache`: the
+// object is baked once from all 8 directions into a container under `target/art-cache`,keyed by its name,level,look,size and the source of
+// `forge.sq` (and,through the salt `siq art shot` passes,the library),so the next shot of it,from any direction,reads the file.
+//
+//     siq art shot --object anvil --dir 2 --level 1 --look gouache --out anvil.png
+//     siq art shot --object hearth --size 48x48 --zoom 4 --out hearth.png
+//     siq art shot --no-cache --object yurt            bake every time
+//
+// Hot reload (`siq topic arttools`): `siq art shot --watch --watch-file mats.txt --object anvil --out anvil.png -- --materials mats.txt` builds and runs this once,then looks at
+// the source of the package and at `mats.txt` and runs again when one changes,rewriting `anvil.png`. A line of the materials file is `ID RED GREEN BLUE` (ids 1 to 9,0 to 1,
+// `#` comments) over the colours of `materials()`; the digest of the file is a part of the key,so a change to it bakes the object again and a run for any other
+// key reads its container. `--max-runs N` ends the watch after N runs.
+//
+// The objects: yurt anvil hearth bellows statue barrels crate stool hammer trough lamp. Levels 0 to 3 are the spacing of the surfels and the
+// art pixels per metre: 0.1 m and 8,0.05 and 12,0.03 and 20,0.02 and 32.
+use std.io
+use std.fs
+use std.env
+use std.proc
+use std.art
+use std.png
+use std.vec
+use std.sdf
+use std.surf
+use std.asset
+use std.asset_fs
+use pkg.forge
+fn names()->List[Str]{
+["yurt","anvil","hearth","bellows","statue","barrels","crate","stool","hammer","trough","lamp"]
+}
+fn object_of(name:Str)->Opt[sdf.Sdf]{
+let objs=forge.objects()
+for i in 0..names().len(){
+if names()[i]==name{
+return some(objs[i+1])
+}
+}
+none
+}
+// The colours of the materials file over the built-in ones: `ID RED GREEN BLUE` lines,`#` comments.
+fn tinted(m:art.Materials,text:Str)->Res[art.Materials,Str]{
+var out=m
+var n=0
+for raw in text.lines(){
+n+=1
+let line=raw.trim()
+if line.is_empty()or line.starts_with("#"){
+continue
+}
+let p=line.split(" ").filter(|x|not x.is_empty())
+let id=if p.len()==4{p[0].parse_int()}else{none}
+let r=if p.len()==4{p[1].parse_float()}else{none}
+let g=if p.len()==4{p[2].parse_float()}else{none}
+let b=if p.len()==4{p[3].parse_float()}else{none}
+if id==none or id.unwrap()<1 or id.unwrap()>9 or r==none or g==none or b==none{
+return err("line {n}: `ID RED GREEN BLUE` with an id from 1 to 9 expected,not `{line}`")
+}
+out=out.set(id.unwrap(),r.unwrap(),g.unwrap(),b.unwrap())
+}
+ok(out)
+}
+fn materials()->art.Materials{
+art.Materials.new().set(1,0.55,0.38,0.22).set(2,0.78,0.72,0.62).set(3,0.34,0.35,0.4).set(4,0.52,0.5,0.5).set(5,0.56,0.52,0.47).set(6,1.0,0.45,0.12).glow(6,0.9).set(7,0.46,0.3,0.18).set(8,0.8,0.78,0.72).set(9,0.42,0.34,0.26).ground(9)
+}
+fn level_cell(level:Int)->Float{
+[0.1,0.05,0.03,0.02][if level>3{3}else{level}]
+}
+fn level_scale(level:Int)->Float{
+[8.0,12.0,20.0,32.0][if level>3{3}else{level}]
+}
+// The object from the 8 directions,every plane of every sprite,in a container (the sprite of direction d is `d/albedo` and so on).
+fn bake(o:sdf.Sdf,s:art.Shot,mats:art.Materials)->asset.Writer!async{
+var cam=art.fit(art.camera(50.0,0,8,level_scale(s.level)),o.bounds().grow(0.1),2)
+if s.w>0{
+cam=cam.size(s.w,s.h)
+}
+let sc=surf.Scene.new().add(o)
+let surfels=sc.surfels(level_cell(s.level),1).bake(sc)
+var w=asset.Writer.new()
+for d in 0..8{
+art.add_sprite(mut w,art.bake(cam.facing(d),surfels,mats,s.art_look()),"{d}",0,0,0,[])
+}
+w
+}
+pub fn main()!io!fs!env!async{
+let s=match art.shot_args(env.args()){
+ok(s)=>s
+err(e)=>{
+io.eprint("error: {e}")
+proc.exit(2)
+return
+}
+}
+let name=if s.object==""{"anvil"}else{s.object}
+let o=match object_of(name){
+some(o)=>o
+none=>{
+io.eprint("error: no object `{name}`; the objects are {names().join(" ")}")
+proc.exit(2)
+return
+}
+}
+var mats=materials()
+var mats_digest="none"
+let rest=s.rest
+for i in 0..rest.len(){
+if rest[i]=="--materials"and i+1<rest.len(){
+match fs.read_text(rest[i+1]){
+err(_)=>{
+io.eprint("error: cannot read `{rest[i+1]}`")
+proc.exit(2)
+return
+}
+ok(text)=>match tinted(mats,text){
+ok(m)=>{
+mats=m
+mats_digest=asset_fs.digest(text.to_bytes())
+}
+err(e)=>{
+io.eprint("error: `{rest[i+1]}`: {e}")
+proc.exit(2)
+return
+}
+}
+}
+}
+}
+let cache=asset_fs.Cache.new(s.cache_dir,s.salt)
+let parts=["shot_scene",name,"{s.level}",s.look,"{s.w}x{s.h}",asset_fs.digest(comptime embed("forge.sq")),mats_digest]
+match cache.fetch(parts,asset.Opts.new(),||bake(o,s,mats)){
+err(e)=>{
+io.eprint("error: {e}")
+proc.exit(1)
+}
+ok(got)=>{
+let a=got.0
+let albedo=a.plane_u8(a.find("{s.dir}.albedo").unwrap()).unwrap()
+let bg=if s.look=="gouache"{art.paper()}else{vec.Vec3.new(0.16,0.17,0.22)}
+let img=art.contact_planes([albedo],1,s.zoom,0,bg)
+match fs.write_bytes(s.out,png.encode(img).unwrap()){
+ok(_)=>io.print("shot {name} dir {s.dir} level {s.level} {s.look} {albedo.w}x{albedo.h} ({if got.1{"cache hit"}else{"baked"}}) -> {s.out}")
+err(_)=>{
+io.eprint("error: cannot write `{s.out}`")
+proc.exit(1)
+}
+}
+}
+}
+}
 @@ examples/art/village_frame/src/village.sq (as is) fmt --check case.sq
 status 0
 -- the file is unchanged
@@ -750,6 +1058,332 @@ status 0
 @@ examples/art/village_frame/src/walker.sq (spoiled) fmt case.sq
 status 0
 -- the file is unchanged
+@@ examples/art/village_win/src/palette.sq (as is) fmt --check case.sq
+status 1
+-- standard output
+would reformat case.sq
+-- the file is unchanged
+@@ examples/art/village_win/src/palette.sq (as is) fmt case.sq
+status 0
+-- standard output
+formatted case.sq
+-- the file
+// The palette file of the window demo (`palette.txt`): the colour of each material of the buildings, read when the window opens and again whenever the
+// file changes (`win_app.sq` watches it with `asset_fs.Watcher`). A line is `ID RED GREEN BLUE` (0 to 1) for an id from 16 to 21, `#` starts a comment;
+// an id the file does not name keeps its colour from `village.materials()`. The yurt uses 16 and 17, the anvil 18 and 19, the hearth 20 and 21, so a
+// change to 18 bakes the anvil again and leaves the yurt and the hearth as they are.
+use std.art
+use std.fs
+use pkg.village
+/// One material of the palette.
+pub struct Entry{
+pub id:Int
+pub r:Float
+pub g:Float
+pub b:Float
+}
+/// The colours of `village.materials()`, ids 16 to 21.
+pub fn defaults()->List[Entry]{
+[
+Entry{id:16,r:0.55,g:0.38,b:0.22},
+Entry{id:17,r:0.78,g:0.72,b:0.62},
+Entry{id:18,r:0.34,g:0.35,b:0.4},
+Entry{id:19,r:0.52,g:0.5,b:0.5},
+Entry{id:20,r:0.56,g:0.52,b:0.47},
+Entry{id:21,r:1.0,g:0.45,b:0.12}
+]
+}
+fn unit(text:Str)->Opt[Float]{
+match text.parse_float(){
+some(v)=>if v>=0.0 and v<=1.0{some(v)}else{none}
+none=>none
+}
+}
+/// The palette a text describes, over the defaults; `err` names the first bad line (nothing is half applied).
+pub fn parse(text:Str)->Res[List[Entry],Str]{
+var out=defaults()
+var n=0
+for raw in text.lines(){
+n+=1
+let line=raw.trim()
+if line.is_empty()or line.starts_with("#"){
+continue
+}
+let parts=line.split(" ").filter(|p|not p.is_empty())
+if parts.len()!=4{
+return err("line {n}: `ID RED GREEN BLUE` expected, not `{line}`")
+}
+let id=parts[0].parse_int()
+let r=unit(parts[1])
+let g=unit(parts[2])
+let b=unit(parts[3])
+if id.is_none()or id.unwrap()<16 or id.unwrap()>21{
+return err("line {n}: the id is 16 to 21, not `{parts[0]}`")
+}
+if r.is_none()or g.is_none()or b.is_none(){
+return err("line {n}: red, green and blue are numbers from 0 to 1, not `{line}`")
+}
+for i in 0..out.len(){
+if out[i].id==id.unwrap(){
+out.set(i,Entry{id:id.unwrap(),r:r.unwrap(),g:g.unwrap(),b:b.unwrap()})
+}
+}
+}
+ok(out)
+}
+/// The palette file at `path`: the defaults when it is not there, `err` when it is there and bad.
+pub fn load(path:Str)->Res[List[Entry],Str]!fs{
+match fs.read_text(path){
+ok(text)=>parse(text)
+err(_)=>ok(defaults())
+}
+}
+/// The materials of the buildings with the colours of the palette (the ground and the glow of the embers are `village.materials()`).
+pub fn materials(entries:List[Entry])->art.Materials{
+var m=village.materials()
+for e in entries{
+m=m.set(e.id,e.r,e.g,e.b)
+}
+m
+}
+/// The materials building `k` is made of (0 the yurt, 1 the anvil, 2 the hearth).
+pub fn ids_of(k:Int)->List[Int]{
+if k==0{[16,17]}else if k==1{[18,19]}else{[20,21]}
+}
+/// Whether building `k` looks different with `b` than with `a`.
+pub fn differs(a:List[Entry],b:List[Entry],k:Int)->Bool{
+for i in 0..a.len(){
+if ids_of(k).contains(a[i].id)and(a[i].r!=b[i].r or a[i].g!=b[i].g or a[i].b!=b[i].b){
+return true
+}
+}
+false
+}
+/// The buildings (0 to 2) whose colours differ between two palettes.
+pub fn changed(a:List[Entry],b:List[Entry])->List[Int]{
+var out:List[Int]=[]
+for k in 0..3{
+if differs(a,b,k){
+out.push(k)
+}
+}
+out
+}
+/// The name of building `k`.
+pub fn name_of(k:Int)->Str{
+if k==0{"yurt"}else if k==1{"anvil"}else{"hearth"}
+}
+test"a palette is the defaults with the lines of the file over them"{
+let p=parse("# a comment\n\n18 0.8 0.2 0.1\n  20   0 0 0  \n").unwrap()
+assert p.len()==6
+assert p[2].r==0.8 and p[2].g==0.2 and p[2].b==0.1
+assert p[4].r==0.0
+assert p[0].r==0.55
+assert changed(defaults(),p)==[1,2]
+assert changed(p,p).is_empty()
+}
+test"a bad line is named and nothing is applied"{
+assert parse("16 0.5 0.5").is_err()
+assert parse("15 0.5 0.5 0.5").unwrap_err()=="line 1: the id is 16 to 21, not `15`"
+assert parse("16 0.5 0.5 0.5\n17 2 0 0").unwrap_err()=="line 2: red, green and blue are numbers from 0 to 1, not `17 2 0 0`"
+}
+test"the shipped palette is the colours of the village"{
+let text="16 0.55 0.38 0.22\n17 0.78 0.72 0.62\n18 0.34 0.35 0.40\n19 0.52 0.50 0.50\n20 0.56 0.52 0.47\n21 1.00 0.45 0.12\n"
+assert changed(defaults(),parse(text).unwrap()).is_empty()
+}
+@@ examples/art/village_win/src/palette.sq (spoiled) fmt --check case.sq
+status 1
+-- standard output
+would reformat case.sq
+-- the file is unchanged
+@@ examples/art/village_win/src/palette.sq (spoiled) fmt case.sq
+status 0
+-- standard output
+formatted case.sq
+-- the file
+// The palette file of the window demo (`palette.txt`): the colour of each material of the buildings,read when the window opens and again whenever the
+// file changes (`win_app.sq` watches it with `asset_fs.Watcher`). A line is `ID RED GREEN BLUE` (0 to 1) for an id from 16 to 21,`#` starts a comment;
+// an id the file does not name keeps its colour from `village.materials()`. The yurt uses 16 and 17,the anvil 18 and 19,the hearth 20 and 21,so a
+// change to 18 bakes the anvil again and leaves the yurt and the hearth as they are.
+use std.art
+use std.fs
+use pkg.village
+/// One material of the palette.
+pub struct Entry{
+pub id:Int
+pub r:Float
+pub g:Float
+pub b:Float
+}
+/// The colours of `village.materials()`,ids 16 to 21.
+pub fn defaults()->List[Entry]{
+[
+Entry{id:16,r:0.55,g:0.38,b:0.22},
+Entry{id:17,r:0.78,g:0.72,b:0.62},
+Entry{id:18,r:0.34,g:0.35,b:0.4},
+Entry{id:19,r:0.52,g:0.5,b:0.5},
+Entry{id:20,r:0.56,g:0.52,b:0.47},
+Entry{id:21,r:1.0,g:0.45,b:0.12}
+]
+}
+fn unit(text:Str)->Opt[Float]{
+match text.parse_float(){
+some(v)=>if v>=0.0 and v<=1.0{some(v)}else{none}
+none=>none
+}
+}
+/// The palette a text describes,over the defaults; `err` names the first bad line (nothing is half applied).
+pub fn parse(text:Str)->Res[List[Entry],Str]{
+var out=defaults()
+var n=0
+for raw in text.lines(){
+n+=1
+let line=raw.trim()
+if line.is_empty()or line.starts_with("#"){
+continue
+}
+let parts=line.split(" ").filter(|p|not p.is_empty())
+if parts.len()!=4{
+return err("line {n}: `ID RED GREEN BLUE` expected,not `{line}`")
+}
+let id=parts[0].parse_int()
+let r=unit(parts[1])
+let g=unit(parts[2])
+let b=unit(parts[3])
+if id.is_none()or id.unwrap()<16 or id.unwrap()>21{
+return err("line {n}: the id is 16 to 21,not `{parts[0]}`")
+}
+if r.is_none()or g.is_none()or b.is_none(){
+return err("line {n}: red,green and blue are numbers from 0 to 1,not `{line}`")
+}
+for i in 0..out.len(){
+if out[i].id==id.unwrap(){
+out.set(i,Entry{id:id.unwrap(),r:r.unwrap(),g:g.unwrap(),b:b.unwrap()})
+}
+}
+}
+ok(out)
+}
+/// The palette file at `path`: the defaults when it is not there,`err` when it is there and bad.
+pub fn load(path:Str)->Res[List[Entry],Str]!fs{
+match fs.read_text(path){
+ok(text)=>parse(text)
+err(_)=>ok(defaults())
+}
+}
+/// The materials of the buildings with the colours of the palette (the ground and the glow of the embers are `village.materials()`).
+pub fn materials(entries:List[Entry])->art.Materials{
+var m=village.materials()
+for e in entries{
+m=m.set(e.id,e.r,e.g,e.b)
+}
+m
+}
+/// The materials building `k` is made of (0 the yurt,1 the anvil,2 the hearth).
+pub fn ids_of(k:Int)->List[Int]{
+if k==0{[16,17]}else if k==1{[18,19]}else{[20,21]}
+}
+/// Whether building `k` looks different with `b` than with `a`.
+pub fn differs(a:List[Entry],b:List[Entry],k:Int)->Bool{
+for i in 0..a.len(){
+if ids_of(k).contains(a[i].id)and(a[i].r!=b[i].r or a[i].g!=b[i].g or a[i].b!=b[i].b){
+return true
+}
+}
+false
+}
+/// The buildings (0 to 2) whose colours differ between two palettes.
+pub fn changed(a:List[Entry],b:List[Entry])->List[Int]{
+var out:List[Int]=[]
+for k in 0..3{
+if differs(a,b,k){
+out.push(k)
+}
+}
+out
+}
+/// The name of building `k`.
+pub fn name_of(k:Int)->Str{
+if k==0{"yurt"}else if k==1{"anvil"}else{"hearth"}
+}
+test"a palette is the defaults with the lines of the file over them"{
+let p=parse("# a comment\n\n18 0.8 0.2 0.1\n  20   0 0 0  \n").unwrap()
+assert p.len()==6
+assert p[2].r==0.8 and p[2].g==0.2 and p[2].b==0.1
+assert p[4].r==0.0
+assert p[0].r==0.55
+assert changed(defaults(),p)==[1,2]
+assert changed(p,p).is_empty()
+}
+test"a bad line is named and nothing is applied"{
+assert parse("16 0.5 0.5").is_err()
+assert parse("15 0.5 0.5 0.5").unwrap_err()=="line 1: the id is 16 to 21,not `15`"
+assert parse("16 0.5 0.5 0.5\n17 2 0 0").unwrap_err()=="line 2: red,green and blue are numbers from 0 to 1,not `17 2 0 0`"
+}
+test"the shipped palette is the colours of the village"{
+let text="16 0.55 0.38 0.22\n17 0.78 0.72 0.62\n18 0.34 0.35 0.40\n19 0.52 0.50 0.50\n20 0.56 0.52 0.47\n21 1.00 0.45 0.12\n"
+assert changed(defaults(),parse(text).unwrap()).is_empty()
+}
+@@ examples/art/village_win/src/reload_main.sq (as is) fmt --check case.sq
+status 1
+-- standard output
+would reformat case.sq
+-- the file is unchanged
+@@ examples/art/village_win/src/reload_main.sq (as is) fmt case.sq
+status 0
+-- standard output
+formatted case.sq
+-- the file
+// What the hot reload of `win_app.sq` does to the picture, with no window (built natively: a bake is slow in the interpreter): baking one building again with the
+// colours it already has changes nothing; with other colours it changes the background and no other building; and the village built with the new colours from the start
+// is the same picture. Prints one line each.
+use std.io
+use pkg.village
+use pkg.palette
+pub fn main()!io!async{
+let cfg=village.flat_of(village.tiny_cfg())
+var v=village.build_with(cfg,palette.materials(palette.defaults()))
+let before=v.bg.albedo.px
+let yurt=v.props[0].albedo.px
+v.rebake_prop(1,palette.materials(palette.defaults()))
+io.print("same colours: background {if v.bg.albedo.px == before { "unchanged" } else { "CHANGED" }}")
+let other=palette.parse("18 0.9 0.1 0.1").unwrap()
+io.print("buildings that differ: {palette.changed(palette.defaults(), other)}")
+v.rebake_prop(1,palette.materials(other))
+io.print("other colours: background {if v.bg.albedo.px == before { "UNCHANGED" } else { "changed" }}, yurt {if v.props[0].albedo.px == yurt { "unchanged" } else { "CHANGED" }}")
+let fresh=village.build_with(cfg,palette.materials(other))
+io.print("built with them from the start: {if fresh.bg.albedo.px == v.bg.albedo.px { "the same picture" } else { "a DIFFERENT picture" }}")
+}
+@@ examples/art/village_win/src/reload_main.sq (spoiled) fmt --check case.sq
+status 1
+-- standard output
+would reformat case.sq
+-- the file is unchanged
+@@ examples/art/village_win/src/reload_main.sq (spoiled) fmt case.sq
+status 0
+-- standard output
+formatted case.sq
+-- the file
+// What the hot reload of `win_app.sq` does to the picture,with no window (built natively: a bake is slow in the interpreter): baking one building again with the
+// colours it already has changes nothing; with other colours it changes the background and no other building; and the village built with the new colours from the start
+// is the same picture. Prints one line each.
+use std.io
+use pkg.village
+use pkg.palette
+pub fn main()!io!async{
+let cfg=village.flat_of(village.tiny_cfg())
+var v=village.build_with(cfg,palette.materials(palette.defaults()))
+let before=v.bg.albedo.px
+let yurt=v.props[0].albedo.px
+v.rebake_prop(1,palette.materials(palette.defaults()))
+io.print("same colours: background {if v.bg.albedo.px == before { "unchanged" } else { "CHANGED" }}")
+let other=palette.parse("18 0.9 0.1 0.1").unwrap()
+io.print("buildings that differ: {palette.changed(palette.defaults(),other)}")
+v.rebake_prop(1,palette.materials(other))
+io.print("other colours: background {if v.bg.albedo.px == before { "UNCHANGED" } else { "changed" }},yurt {if v.props[0].albedo.px == yurt { "unchanged" } else { "CHANGED" }}")
+let fresh=village.build_with(cfg,palette.materials(other))
+io.print("built with them from the start: {if fresh.bg.albedo.px == v.bg.albedo.px { "the same picture" } else { "a DIFFERENT picture" }}")
+}
 @@ examples/art/village_win/src/village.sq (as is) fmt --check case.sq
 status 0
 -- the file is unchanged
@@ -795,8 +1429,15 @@ formatted case.sq
 //     L         the forge's light on or off      G   gouache or pixel look      P   pause (no frames are made, the window waits)
 //     F         fullscreen      Escape   quit
 //
+// Hot reload: `palette.txt` (the colours of the buildings, see `palette.sq`) is watched with `asset_fs.Watcher` four times a second; save it while the window runs and
+// only the building whose colour changed is baked again (the yurt, the anvil or the hearth), the villagers and the other buildings stay. A bad file is named in the title and
+// the old colours stay. `--palette FILE` names another file, `--palette none` turns the watching off.
+//
 // The title shows the hour, the milliseconds the frame took to light (`std.light`, on all cores), to compose (`std.sprite`) and in all, and the keys.
 use std.window
+use std.fs
+use std.asset_fs
+use std.io
 use std.gfx
 use std.glyph
 use std.time
@@ -806,6 +1447,7 @@ use std.art
 use std.sprite
 use std.light
 use pkg.village
+use pkg.palette
 // The keys held.
 struct Keys{
 left:Bool
@@ -892,7 +1534,7 @@ if held.len()==0{
 // many frames made (a test of what the window costs while it waits), and `auto` walks the villager along a script
 // in place of the keys and runs through the hours and the weather (a test does both), `visible` false keeps the window hidden. Gives what the run took,
 // as a line, or `none` when no window could be made.
-pub fn run(visible:Bool,frames:Int,auto:Bool,gouache:Bool,pause_after:Int,verify:Bool)->Opt[Str]!ui!time!async{
+pub fn run(visible:Bool,frames:Int,auto:Bool,gouache:Bool,pause_after:Int,verify:Bool,palette_path:Str,edit_test:Bool)->Opt[Str]!ui!time!async!fs!io{
 let cfg=village.flat_of(village.pixel_cfg())
 let zoom=3
 let opened=window.open_with("Siqod village: baking",cfg.w*zoom,cfg.h*zoom,visible)
@@ -900,7 +1542,24 @@ match opened{
 err(_)=>return none
 ok(_)=>{}
 }
-var v=village.build(cfg)
+var colours=match palette.load(palette_path){
+ok(c)=>c
+err(e)=>{
+io.eprint("palette `{palette_path}`: {e}; the built-in colours are used")
+palette.defaults()
+}
+}
+var v=village.build_with(cfg,palette.materials(colours))
+// The hot reload: the palette file is looked at every 250 ms of frame time (every frame in the test, which edits the file itself at frame 10).
+var watcher=asset_fs.Watcher.new(if edit_test{0}else{250}).with_deep(true)
+if palette_path!="none"{
+watcher=watcher.watch("palette",palette_path)
+}
+watcher.prime()
+var watch_ms=0.0
+var reloads:List[Str]=[]
+var rebaked=0
+var note=""
 // The clock in the corner: a glyph atlas of the digits, built once (`std.glyph`), drawn on the lit pixels before they are shown.
 let hud=glyph.Atlas.build(gfx.Font.default(),glyph.Opts.new(24).with_outline(2).with_chars(glyph.chars_of("0123456789: "))).unwrap()
 let hud_style=glyph.Style.new(gfx.Color.rgb(255,244,214)).with_outline(gfx.Color.rgba(20,16,12,255)).with_shadow(2,2,gfx.Color.rgba(0,0,0,90))
@@ -978,6 +1637,35 @@ return
 }
 made+=1
 let t0=time.now()
+// hot reload: the test edits the anvil's colour in the file once; the watcher sees any change of the file
+if edit_test and made==10{
+let edited=palette.parse(fs.read_text(palette_path).unwrap_or("")).unwrap_or(palette.defaults())
+var text=""
+for e in edited{
+text="{text}{e.id} {if e.id == 18 { "0.8 0.2 0.2" } else { "{e.r} {e.g} {e.b}" }}\n"
+}
+let _w=fs.write_text_atomic(palette_path,text)
+}
+watch_ms+=dt*1000.0
+if not watcher.poll(watch_ms.round().to[Int]()).is_empty(){
+match palette.load(palette_path){
+err(e)=>{
+note=" (palette: {e})"
+window.set_title("Siqod village: palette: {e}")
+}
+ok(next)=>{
+let which=palette.changed(colours,next)
+let mats=palette.materials(next)
+for k in which{
+v.rebake_prop(k,mats)
+reloads.push(palette.name_of(k))
+rebaked+=1
+}
+colours=next
+note=""
+}
+}
+}
 var k=keys.get()
 if auto{
 // right for a second, then down, then left, then up, again and again; the hours run, the weather changes, the forge goes out
@@ -1039,7 +1727,8 @@ if n==0{
 return some("no frames")
 }
 let nf=n.to[Float]()
-some("{n} frames, {round2(light_ms / nf)} ms to light, {round2(compose_ms / nf)} ms to compose and {round2(frame_ms / nf)} ms to compose, light and show on average, worst {round2(worst)} ms; the villager ended at {round2(x)}, {round2(z)}{shown}")
+let reloaded=if reloads.is_empty(){""}else{"; palette reloaded {rebaked} building(s): {reloads.join(", ")}"}
+some("{n} frames, {round2(light_ms / nf)} ms to light, {round2(compose_ms / nf)} ms to compose and {round2(frame_ms / nf)} ms to compose, light and show on average, worst {round2(worst)} ms; the villager ended at {round2(x)}, {round2(z)}{shown}{reloaded}{note}")
 }
 @@ examples/art/village_win/src/win_app.sq (spoiled) fmt --check case.sq
 status 1
@@ -1062,8 +1751,15 @@ formatted case.sq
 //     L         the forge's light on or off      G   gouache or pixel look      P   pause (no frames are made,the window waits)
 //     F         fullscreen      Escape   quit
 //
+// Hot reload: `palette.txt` (the colours of the buildings,see `palette.sq`) is watched with `asset_fs.Watcher` four times a second; save it while the window runs and
+// only the building whose colour changed is baked again (the yurt,the anvil or the hearth),the villagers and the other buildings stay. A bad file is named in the title and
+// the old colours stay. `--palette FILE` names another file,`--palette none` turns the watching off.
+//
 // The title shows the hour,the milliseconds the frame took to light (`std.light`,on all cores),to compose (`std.sprite`) and in all,and the keys.
 use std.window
+use std.fs
+use std.asset_fs
+use std.io
 use std.gfx
 use std.glyph
 use std.time
@@ -1073,6 +1769,7 @@ use std.art
 use std.sprite
 use std.light
 use pkg.village
+use pkg.palette
 // The keys held.
 struct Keys{
 left:Bool
@@ -1159,7 +1856,7 @@ if held.len()==0{
 // many frames made (a test of what the window costs while it waits),and `auto` walks the villager along a script
 // in place of the keys and runs through the hours and the weather (a test does both),`visible` false keeps the window hidden. Gives what the run took,
 // as a line,or `none` when no window could be made.
-pub fn run(visible:Bool,frames:Int,auto:Bool,gouache:Bool,pause_after:Int,verify:Bool)->Opt[Str]!ui!time!async{
+pub fn run(visible:Bool,frames:Int,auto:Bool,gouache:Bool,pause_after:Int,verify:Bool,palette_path:Str,edit_test:Bool)->Opt[Str]!ui!time!async!fs!io{
 let cfg=village.flat_of(village.pixel_cfg())
 let zoom=3
 let opened=window.open_with("Siqod village: baking",cfg.w*zoom,cfg.h*zoom,visible)
@@ -1167,7 +1864,24 @@ match opened{
 err(_)=>return none
 ok(_)=>{}
 }
-var v=village.build(cfg)
+var colours=match palette.load(palette_path){
+ok(c)=>c
+err(e)=>{
+io.eprint("palette `{palette_path}`: {e}; the built-in colours are used")
+palette.defaults()
+}
+}
+var v=village.build_with(cfg,palette.materials(colours))
+// The hot reload: the palette file is looked at every 250 ms of frame time (every frame in the test,which edits the file itself at frame 10).
+var watcher=asset_fs.Watcher.new(if edit_test{0}else{250}).with_deep(true)
+if palette_path!="none"{
+watcher=watcher.watch("palette",palette_path)
+}
+watcher.prime()
+var watch_ms=0.0
+var reloads:List[Str]=[]
+var rebaked=0
+var note=""
 // The clock in the corner: a glyph atlas of the digits,built once (`std.glyph`),drawn on the lit pixels before they are shown.
 let hud=glyph.Atlas.build(gfx.Font.default(),glyph.Opts.new(24).with_outline(2).with_chars(glyph.chars_of("0123456789: "))).unwrap()
 let hud_style=glyph.Style.new(gfx.Color.rgb(255,244,214)).with_outline(gfx.Color.rgba(20,16,12,255)).with_shadow(2,2,gfx.Color.rgba(0,0,0,90))
@@ -1245,6 +1959,35 @@ return
 }
 made+=1
 let t0=time.now()
+// hot reload: the test edits the anvil's colour in the file once; the watcher sees any change of the file
+if edit_test and made==10{
+let edited=palette.parse(fs.read_text(palette_path).unwrap_or("")).unwrap_or(palette.defaults())
+var text=""
+for e in edited{
+text="{text}{e.id} {if e.id == 18 { "0.8 0.2 0.2" } else { "{e.r} {e.g} {e.b}" }}\n"
+}
+let _w=fs.write_text_atomic(palette_path,text)
+}
+watch_ms+=dt*1000.0
+if not watcher.poll(watch_ms.round().to[Int]()).is_empty(){
+match palette.load(palette_path){
+err(e)=>{
+note=" (palette: {e})"
+window.set_title("Siqod village: palette: {e}")
+}
+ok(next)=>{
+let which=palette.changed(colours,next)
+let mats=palette.materials(next)
+for k in which{
+v.rebake_prop(k,mats)
+reloads.push(palette.name_of(k))
+rebaked+=1
+}
+colours=next
+note=""
+}
+}
+}
 var k=keys.get()
 if auto{
 // right for a second,then down,then left,then up,again and again; the hours run,the weather changes,the forge goes out
@@ -1306,7 +2049,8 @@ if n==0{
 return some("no frames")
 }
 let nf=n.to[Float]()
-some("{n} frames,{round2(light_ms / nf)} ms to light,{round2(compose_ms / nf)} ms to compose and {round2(frame_ms / nf)} ms to compose,light and show on average,worst {round2(worst)} ms; the villager ended at {round2(x)},{round2(z)}{shown}")
+let reloaded=if reloads.is_empty(){""}else{"; palette reloaded {rebaked} building(s): {reloads.join(",")}"}
+some("{n} frames,{round2(light_ms / nf)} ms to light,{round2(compose_ms / nf)} ms to compose and {round2(frame_ms / nf)} ms to compose,light and show on average,worst {round2(worst)} ms; the villager ended at {round2(x)},{round2(z)}{shown}{reloaded}{note}")
 }
 @@ examples/art/village_win/src/win_main.sq (as is) fmt --check case.sq
 status 1
@@ -1319,12 +2063,14 @@ status 0
 formatted case.sq
 -- the file
 // The window program: see `win_app.sq`. `siq build src/win_main.sq -o village.exe`, then `village.exe` (`--gouache` for the gouache look).
+// `--palette FILE` is the file of the colours of the buildings (default `palette.txt`, watched while the window runs; `none`: no file, no watching);
+// `--edit-palette` makes the program rewrite that file at frame 10 (the anvil's colour) and say what the watcher did: a test of the hot reload.
 // For a test: `--hidden` keeps the window out of sight, `--frames N` closes it after N frames, `--auto` walks the villager by a script, `--verify` compares the system's picture of the window with what was put on it at the end, `--pause-after N`
 // stops making frames after N (the window waits, as when P is pressed).
 use std.io
 use std.env
 use pkg.win_app
-pub fn main()!ui!time!async!io!env{
+pub fn main()!ui!time!async!io!env!fs{
 let a=env.args()
 var frames=0
 var pause_after=0
@@ -1336,7 +2082,13 @@ if a[i]=="--frames"and i+1<a.len(){
 frames=a[i+1].parse_int().unwrap_or(0)
 }
 }
-match win_app.run(not a.contains("--hidden"),frames,a.contains("--auto"),a.contains("--gouache"),pause_after,a.contains("--verify")){
+var palette_path="palette.txt"
+for i in 0..a.len(){
+if a[i]=="--palette"and i+1<a.len(){
+palette_path=a[i+1]
+}
+}
+match win_app.run(not a.contains("--hidden"),frames,a.contains("--auto"),a.contains("--gouache"),pause_after,a.contains("--verify"),palette_path,a.contains("--edit-palette")){
 some(line)=>io.print(line)
 none=>io.print("no window: this needs a desktop (Windows, macOS, or Linux with X11)")
 }
@@ -1352,12 +2104,14 @@ status 0
 formatted case.sq
 -- the file
 // The window program: see `win_app.sq`. `siq build src/win_main.sq -o village.exe`,then `village.exe` (`--gouache` for the gouache look).
+// `--palette FILE` is the file of the colours of the buildings (default `palette.txt`,watched while the window runs; `none`: no file,no watching);
+// `--edit-palette` makes the program rewrite that file at frame 10 (the anvil's colour) and say what the watcher did: a test of the hot reload.
 // For a test: `--hidden` keeps the window out of sight,`--frames N` closes it after N frames,`--auto` walks the villager by a script,`--verify` compares the system's picture of the window with what was put on it at the end,`--pause-after N`
 // stops making frames after N (the window waits,as when P is pressed).
 use std.io
 use std.env
 use pkg.win_app
-pub fn main()!ui!time!async!io!env{
+pub fn main()!ui!time!async!io!env!fs{
 let a=env.args()
 var frames=0
 var pause_after=0
@@ -1369,7 +2123,13 @@ if a[i]=="--frames"and i+1<a.len(){
 frames=a[i+1].parse_int().unwrap_or(0)
 }
 }
-match win_app.run(not a.contains("--hidden"),frames,a.contains("--auto"),a.contains("--gouache"),pause_after,a.contains("--verify")){
+var palette_path="palette.txt"
+for i in 0..a.len(){
+if a[i]=="--palette"and i+1<a.len(){
+palette_path=a[i+1]
+}
+}
+match win_app.run(not a.contains("--hidden"),frames,a.contains("--auto"),a.contains("--gouache"),pause_after,a.contains("--verify"),palette_path,a.contains("--edit-palette")){
 some(line)=>io.print(line)
 none=>io.print("no window: this needs a desktop (Windows,macOS,or Linux with X11)")
 }

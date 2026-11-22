@@ -86,6 +86,10 @@ siq art cache [stats|clear] [--dir DIR]
 - The cache is `target/art-cache` of the package (`siq art shot` passes `--cache`; `art.Shot.cache_dir` is empty, the cache off, unless given). A container is the same bytes for the same bake on every target, so a cache filled on one machine is right on another and can be shared or committed. `siq art cache` counts the files and their bytes; `clear` removes them.
 - `fetch` bakes in the closure's effects (`!async` for the baker). It is for programs with `std.fs` (not `--target wasm`).
 
+## hot reload
+
+`siq art shot ... --watch [--interval MS] [--max-runs N] [--for SECONDS] [--watch-file FILE]...` builds and runs the program, then runs it again when its source or a watched file changes; `asset_fs.Watcher` is the library half and `examples/art/village_win` reloads its `palette.txt` in a running window. See `siq topic hotreload`.
+
 ## What is not here
 
-Hot reload (a watch mode that re-bakes a script when it changes) is on the roadmap, not in this release. `siq art diff` compares two pictures; a model that wants to know whether a frame is still the golden keeps the frame hash and compares the hash.
+A running **compiled** program does not change its own code: what reloads while a window runs is data it reads (a palette, a table), and a script change goes through `siq art shot --watch`, which rebuilds. `siq art diff` compares two pictures; a model that wants to know whether a frame is still the golden keeps the frame hash and compares the hash.

@@ -1,6 +1,7 @@
 // `siq art`: the tools for a model (or a person) working on code-made art (5.11k, A11 of `docs/art-design.md`).
 //   `shot`   build a program natively and run it with the fixed settings of `art.Shot` (object, direction, level, look, size, output, cache),
-//            headless: the program writes the PNG (the example is `examples/art/shot_scene`).
+//            headless: the program writes the PNG (the example is `examples/art/shot_scene`). `--watch` keeps looking at the program's source (and at
+//            `--watch-file` files) and builds and runs it again when one changes (5.11k1, hot reload).
 //   `diff`   two PNGs (or frame hashes): the pixels that differ, the largest step, SSIM, a heat map; the status says whether they match.
 //   `hash`   the frame hash of a PNG (SHA-256 of its size and RGBA bytes), what a golden can be compared by.
 //   `bench`  build a program that times the stages of the art pipeline with `std.bench` (`bench/art/stages.sq`) and run it.
@@ -10,6 +11,7 @@ use std.env
 use std.io
 use std.png
 use std.hash
+use std.time
 use pkg.build
 use pkg.benchcli
 use pkg.codegen
@@ -24,7 +26,7 @@ io.eprint("error: {message}")
 proc.quit(2)
 }
 /// `siq art shot|diff|hash|bench|cache ...`.
-pub fn cli(args:List[Str])!fs!env!io!unsafe!ffi!net{
+pub fn cli(args:List[Str])!fs!env!io!unsafe!ffi!net!time{
 let sub=if args.len()>1{args[1]}else{""}
 if sub=="shot"{
 shot(args)
@@ -98,16 +100,22 @@ err(_)=>parts.push("{name}:none")
 hash.sha256(parts.join("\n"))
 }
 /// `siq art shot [FILE|DIR] [--object NAME] [--dir N] [--level L] [--look pixel|gouache|flat] [--size WxH] [--zoom Z] [--out FILE.png]
-/// [--no-cache|--cache DIR] [--std DIR] [-- ARGS...]`: builds the program for this system and runs it with the settings (`art.shot_args` reads
-/// them), the cache `target/art-cache` of the package and as the salt the hash of the library, of the program's source (`src` of its package) and a `--salt TEXT`
-/// of the caller's; the status of the program is the status of the command.
-fn shot(args:List[Str])!fs!env!io!unsafe!ffi!net{
+/// [--no-cache|--cache DIR] [--std DIR] [--watch [--interval MS] [--max-runs N] [--for SECONDS] [--watch-file FILE]...] [-- ARGS...]`: builds the program for this
+/// system and runs it with the settings (`art.shot_args` reads them), the cache `target/art-cache` of the package and as the salt the hash of the library, of the
+/// program's source (`src` of its package) and a `--salt TEXT` of the caller's; the status of the program is the status of the command. With `--watch` it then
+/// keeps looking (`watch`) instead of ending.
+fn shot(args:List[Str])!fs!env!io!unsafe!ffi!net!time{
 var path=""
 var std_given=""
 var fwd:List[Str]=[]
 var extra:List[Str]=[]
 var has_cache=false
 var user_salt=""
+var watching=false
+var interval=300
+var max_runs=0
+var for_seconds=0
+var data_files:List[Str]=[]
 var k=2
 while k<args.len(){
 let a=args[k]
@@ -126,6 +134,29 @@ k+=2
 has_cache=true
 fwd.push(a)
 k+=1
+}else if a=="--watch"{
+watching=true
+k+=1
+}else if a=="--interval"or a=="--max-runs"or a=="--for"or a=="--watch-file"{
+if k+1>=args.len(){
+bad("`{a}` needs a value")
+}
+if a=="--watch-file"{
+data_files.push(args[k+1].replace("\\","/"))
+}else{
+let n=args[k+1].parse_int().unwrap_or(-1)
+if n<0 or (a=="--interval"and n<10){
+bad("`{a}` is a number of {if a=="--interval"{"milliseconds (10 or more)"}else if a=="--for"{"seconds"}else{"runs"}}, not `{args[k+1]}`")
+}
+if a=="--interval"{
+interval=n
+}else if a=="--max-runs"{
+max_runs=n
+}else{
+for_seconds=n
+}
+}
+k+=2
 }else if a=="--object"or a=="--dir"or a=="--level"or a=="--look"or a=="--size"or a=="--zoom"or a=="--out"or a=="--cache"or a=="--salt"{
 if k+1>=args.len(){
 bad("`{a}` needs a value")
@@ -161,18 +192,151 @@ if not has_cache{
 fwd.push("--cache")
 fwd.push("{base}/target/art-cache")
 }
+let std_part=std_salt(std_given)
+if watching{
+watch(main_path,base,std_given,std_part,user_salt,fwd,extra,data_files,interval,max_runs,for_seconds)
+return
+}
+if not data_files.is_empty()or max_runs>0 or for_seconds>0{
+bad("`--watch-file`, `--max-runs` and `--for` are for `--watch`")
+}
 fwd.push("--salt")
-fwd.push(hash.sha256("{std_salt(std_given)}\n{source_salt(main_path,base)}\n{user_salt}"))
+fwd.push(hash.sha256("{std_part}\n{source_salt(main_path,base)}\n{user_salt}"))
 for x in extra{
 fwd.push(x)
 }
 run_program(main_path,base,std_given,fwd,"siq-art-shot")
 }
-/// Builds the program for this system, writes the executable in `target` of the package at `base`, runs it with `fwd` as its arguments, removes it
-/// and ends with its status.
-fn run_program(main_path:Str,base:Str,std_given:Str,fwd:List[Str],stem:Str)!fs!env!io!unsafe!ffi!net{
+// ---- watch (5.11k1: hot reload)
+// What a file looks like to the watch: the SHA-256 of its text, or `gone`. The library's `asset_fs.Watcher` looks at the size and the modification time first and hashes
+// only a file that moved; the compiler is built by a pinned older library that has no `fs.metadata`, so here every look reads and hashes every file (a package's sources are
+// some hundreds of kilobytes: a millisecond or two every `--interval`, and a file saved with the same bytes is still no change).
+fn stamp(path:Str)->Str!fs{
+match fs.read_text(path){
+ok(t)=>hash.sha256(t)
+err(_)=>"gone"
+}
+}
+// The stamps of the files now (`P:` the program's files, which make a build; `D:` the data files, which only make a run), .
+fn stamps(main_path:Str,data_files:List[Str])->Map[Str,Str]!fs{
+var out:Map[Str,Str]=Map.new()
+var files:List[Str]=[]
+match package.root_of(main_path){
+some(root)=>{
+files=sources_in("{root}/src")
+files.push("{root}/siq.toml")
+}
+none=>files.push(main_path)
+}
+for f in files{
+out["P:{f}"]=stamp(f)
+}
+for f in data_files{
+out["D:{f}"]=stamp(f)
+}
+out
+}
+// The files (with their `P:` or `D:` mark) whose content is not what it was, in order.
+fn differing(a:Map[Str,Str],b:Map[Str,Str])->List[Str]{
+var out:List[Str]=[]
+var keys=b.keys()
+for k in a.keys(){
+if not keys.contains(k){
+keys.push(k)
+}
+}
+for k in keys.sorted(){
+let x=match a.get(k){
+some(v)=>v
+none=>"new"
+}
+let y=match b.get(k){
+some(v)=>v
+none=>"gone"
+}
+if x!=y{
+out.push(k)
+}
+}
+out
+}
+/// `siq art shot --watch`: builds the program, runs it, then polls the program's source files (the `.sq` files under `src` of its package and `siq.toml`, the new
+/// ones too) and the `--watch-file` files every `interval` milliseconds (`time.sleep` between two looks: nothing busy) and, when the
+/// content of one changed, runs the program again: a change to the program's source builds it first (a build that fails is printed and the old executable is
+/// not run; the next change tries again), a change to a data file (a palette, a table of materials the program reads) only runs it. The library does the baking:
+/// the cache (`asset_fs.Cache`, `target/art-cache`) keeps every object whose key did not change (the parts name a data file by `asset_fs.digest_file`; the salt is
+/// of the program's source, so a build re-bakes what that source made), and the program rewrites its PNG. It ends after `max_runs` runs (builds and runs; 0: no
+/// bound) or `for_seconds` seconds (0: no bound) with the status of the last run, and removes the executable; a Ctrl-C leaves `target/siq-art-shot` behind, which the
+/// next command overwrites. The watching is a smaller copy of `asset_fs.Watcher` (see `stamp`).
+fn watch(main_path:Str,base:Str,std_given:Str,std_part:Str,user_salt:Str,fwd0:List[Str],extra:List[Str],data_files:List[Str],interval:Int,max_runs:Int,for_seconds:Int)!fs!env!io!unsafe!ffi!net!time{
+let started=time.now()
+let windows=build.host_target()==codegen.TARGET_WINDOWS
+var seen=stamps(main_path,data_files)
+var runs=0
+var status=0
+var exe=""
+var last_fwd:List[Str]=fwd0
+var rebuild=true
+var stop=false
+while not stop{
+runs+=1
+if rebuild{
+var fwd=fwd0
+fwd.push("--salt")
+fwd.push(hash.sha256("{std_part}\n{source_salt(main_path,base)}\n{user_salt}"))
+for x in extra{
+fwd.push(x)
+}
+let fresh=build_exe(main_path,base,std_given,"siq-art-shot")
+if fresh==""{
+status=1
+io.print("watch: run {runs}: the build failed; fix the source and save it")
+}else{
+exe=fresh
+last_fwd=fwd
+rebuild=false
+status=run_exe(exe,last_fwd,windows)
+io.print("watch: run {runs}: status {status}")
+}
+}else{
+status=run_exe(exe,last_fwd,windows)
+io.print("watch: run {runs}: status {status}")
+}
+if max_runs>0 and runs>=max_runs{
+stop=true
+}
+var again=stop
+while not again{
+if for_seconds>0 and time.elapsed(started).nanos()>=for_seconds*1000000000{
+io.print("watch: stopped after {for_seconds} seconds")
+stop=true
+again=true
+}else{
+time.sleep(time.Duration.from_millis(interval))
+let now=stamps(main_path,data_files)
+let changed=differing(seen,now)
+if not changed.is_empty(){
+seen=now
+for c in changed{
+if c.starts_with("P:"){
+rebuild=true
+}
+}
+io.print("watch: changed {changed.map(|c|c.byte_slice(2,c.byte_len())).join(", ")}")
+again=true
+}
+}
+}
+}
+if exe!=""{
+remove_exe(base,"siq-art-shot",windows)
+}
+proc.quit(status)
+}
+/// Builds the program for this system and writes the executable `target/STEM` of the package at `base`; gives its path, or the empty text after printing the errors
+/// (the build of a program that does not compile).
+fn build_exe(main_path:Str,base:Str,std_given:Str,stem:Str)->Str!fs!env!io!unsafe!ffi!net{
 let target=build.host_target()
-let windows=target==codegen.TARGET_WINDOWS
 match build.executable(main_path,build.std_dir(std_given),target,false,false,"",opt.ALL){
 ok(built)=>{
 if built.1!=""{
@@ -180,23 +344,44 @@ io.eprint(built.1.trim())
 }
 let _a=fs.create_dir("{base}/target")
 let exe="{base}/target/{stem}{build.exe_extension(target)}"
+let _gone=fs.remove(exe)
 if not build.write_bytes(exe,built.0)or not build.make_executable(exe){
 bad("cannot write `{exe}`")
 }
-let status=benchcli.run_native(if windows{exe.replace("/","\\")}else{if exe.starts_with("/"){exe}else{"./{exe}"}},fwd,windows)
-let _gone=fs.remove(exe)
-if windows{
-let _pdb=fs.remove("{base}/target/{stem}.pdb")
-}
-proc.quit(if windows{status}else{status/256})
+exe
 }
 err(errs)=>{
 for e in errs{
 io.eprint(build.error_text(e))
 }
+""
+}
+}
+}
+/// Runs the executable `exe` with `fwd` as its arguments and gives its status.
+fn run_exe(exe:Str,fwd:List[Str],windows:Bool)->Int!fs!env!io!unsafe!ffi!net{
+let status=benchcli.run_native(if windows{exe.replace("/","\\")}else{if exe.starts_with("/"){exe}else{"./{exe}"}},fwd,windows)
+if windows{status}else{status/256}
+}
+/// Removes the executable `target/STEM` of the package at `base` (and the debug file beside it on Windows).
+fn remove_exe(base:Str,stem:Str,windows:Bool)!fs{
+let _gone=fs.remove("{base}/target/{stem}{if windows{".exe"}else{""}}")
+if windows{
+let _pdb=fs.remove("{base}/target/{stem}.pdb")
+}
+}
+/// Builds the program for this system, writes the executable in `target` of the package at `base`, runs it with `fwd` as its arguments, removes it
+/// and ends with its status.
+fn run_program(main_path:Str,base:Str,std_given:Str,fwd:List[Str],stem:Str)!fs!env!io!unsafe!ffi!net{
+let windows=build.host_target()==codegen.TARGET_WINDOWS
+let exe=build_exe(main_path,base,std_given,stem)
+if exe==""{
 proc.quit(1)
+return
 }
-}
+let status=run_exe(exe,fwd,windows)
+remove_exe(base,stem,windows)
+proc.quit(status)
 }
 /// `siq art bench [FILE|DIR] [--filter NAME]... [--list] [--json] [--save NAME] [--compare NAME] [--fail] [--millis N] [--dir DIR] [--std DIR]`: builds the
 /// program natively and runs it with those options. The program times its stages with the `Config` of `std.bench` (`bench/art/stages.sq`: `bench.config()`,
