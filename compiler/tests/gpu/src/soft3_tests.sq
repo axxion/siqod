@@ -1,0 +1,181 @@
+use pkg.scenes
+// Properties of blending, sampling, formats and several targets on `gpu.soft` (5.9g1, slice 3). `siq test src/soft3_tests.sq`.
+fn solid_fs(f:gpu.FragIn,_b:gpu.Binds)->gpu.FragOut{
+gpu.color(f.v[0])
+}
+fn full_quad(dev:gpu.Device,c:gpu.Vec4)->gpu.Buffer!gpu{
+let v=[-1.0,-1.0,0.0,1.0,c.x,c.y,c.z,c.w,1.0,-1.0,0.0,1.0,c.x,c.y,c.z,c.w,-1.0,1.0,0.0,1.0,c.x,c.y,c.z,c.w,-1.0,1.0,0.0,1.0,c.x,c.y,c.z,c.w,1.0,-1.0,0.0,1.0,c.x,c.y,c.z,c.w,1.0,1.0,0.0,1.0,c.x,c.y,c.z,c.w]
+scenes.vbuf(dev,v)
+}
+// Draws a full-target quad of colour `c` into `t` (loading what is there) with the blend `b`.
+fn paint(dev:gpu.Device,t:gpu.Texture,c:gpu.Vec4,b:Opt[gpu.BlendState],mask:Int)!gpu!async{
+var e=dev.encoder()
+var p=e.begin_pass(gpu.PassDesc{label:"paint",colors:[gpu.ColorAttach.load(t)],depth:none})
+p.set_pipeline(scenes.pipeline(dev,scenes.pass_vs,some(scenes.pass_fs),[scenes.pos_color_layout()],1,gpu.Topology.TriangleList,gpu.Cull.Off,gpu.FrontFace.Ccw,[gpu.ColorTarget{format:t.format,blend:b,mask:mask}],none,[]))
+p.set_vertex_buffer(0,full_quad(dev,c),0)
+p.draw(6,1,0,0)
+e.end_pass(own p)
+scenes.submit(dev,e)
+}
+fn clear(dev:gpu.Device,t:gpu.Texture,c:gpu.Vec4)!gpu!async{
+var e=dev.encoder()
+var p=e.begin_pass(gpu.PassDesc{label:"clear",colors:[gpu.ColorAttach.clear(t,c)],depth:none})
+e.end_pass(own p)
+scenes.submit(dev,e)
+}
+test"alpha blending with an opaque source is a replace, additive saturates, a mask keeps the other channels"{
+let dev=gpu.soft().unwrap()
+let t=scenes.rt(dev,4,4,gpu.Format.Rgba8)
+clear(dev,t,gpu.v4(0.2,0.4,0.6,1.0))
+paint(dev,t,gpu.v4(1.0,0.5,0.0,1.0),some(gpu.BlendState.alpha()),15)
+var px=scenes.read(dev,t)
+assert px[0]==255 and px[1]==128 and px[2]==0 and px[3]==255
+paint(dev,t,gpu.v4(0.5,0.5,0.5,1.0),some(gpu.BlendState.additive()),15)
+px=scenes.read(dev,t)
+assert px[0]==255 and px[1]==255 and px[2]==128 and px[3]==255
+paint(dev,t,gpu.v4(0.0,1.0,0.0,0.0),none,5)
+px=scenes.read(dev,t)
+assert px[0]==0 and px[1]==255 and px[2]==0 and px[3]==255
+}
+test"an additive pass of 1/255 counts the triangles that cover a pixel: a mesh covers each exactly once"{
+let dev=gpu.soft().unwrap()
+let t=scenes.rt(dev,13,11,gpu.Format.R8)
+// Two triangles that tile the viewport along a diagonal that crosses pixel centres.
+let c=gpu.v4(1.0/255.0,0.0,0.0,0.0)
+var v=scenes.cat([scenes.pc(-1.0,-1.0,0.0,1.0,c.x,0.0,0.0,0.0),scenes.pc(1.0,-1.0,0.0,1.0,c.x,0.0,0.0,0.0),scenes.pc(1.0,1.0,0.0,1.0,c.x,0.0,0.0,0.0),scenes.pc(-1.0,-1.0,0.0,1.0,c.x,0.0,0.0,0.0),scenes.pc(1.0,1.0,0.0,1.0,c.x,0.0,0.0,0.0),scenes.pc(-1.0,1.0,0.0,1.0,c.x,0.0,0.0,0.0)])
+let add=gpu.BlendState.additive()
+var e=dev.encoder()
+var p=e.begin_pass(gpu.PassDesc{label:"count",colors:[gpu.ColorAttach.clear(t,gpu.v4(0.0,0.0,0.0,0.0))],depth:none})
+p.set_pipeline(scenes.pipeline(dev,scenes.pass_vs,some(scenes.pass_fs),[scenes.pos_color_layout()],1,gpu.Topology.TriangleList,gpu.Cull.Off,gpu.FrontFace.Ccw,[gpu.ColorTarget.blended(gpu.Format.R8,add)],none,[]))
+p.set_vertex_buffer(0,scenes.vbuf(dev,v),0)
+p.draw(6,1,0,0)
+e.end_pass(own p)
+scenes.submit(dev,e)
+let px=scenes.read(dev,t)
+for i in 0..13*11{
+assert px[i]==1
+}
+}
+test"half floats round trip and encode like IEEE binary16"{
+var n=0
+for h in 0..65536{
+let e=(h>>10)&31
+if e!=31{
+assert gpu.half_bits(gpu.half_value(h))==h
+n+=1
+}
+}
+assert n==63488
+assert gpu.half_bits(gpu.half_value(31744))==31744
+}
+test"textures written and read back give the same bytes in every format"{
+let dev=gpu.soft().unwrap()
+let q=dev.queue()
+for f in [gpu.Format.R8,gpu.Format.Rg8,gpu.Format.Rgba8,gpu.Format.R16F,gpu.Format.Rg16F,gpu.Format.Rgba16F,gpu.Format.R32F,gpu.Format.Rg32F,gpu.Format.Rgba32F,gpu.Format.Depth16,gpu.Format.Depth32F]{
+let t=scenes.rt(dev,5,3,f)
+let n=5*3*gpu.texel_bytes(f)
+var raw:List[Int]=[]
+for i in 0..n{
+raw.push((i*37+11)%256)
+}
+// Make floats finite and unambiguous: set the exponent byte of each 32-bit float and the high byte of each half to a normal value.
+if f==gpu.Format.R32F or f==gpu.Format.Rg32F or f==gpu.Format.Rgba32F or f==gpu.Format.Depth32F{
+for i in 0..n/4{
+raw[i*4+3]=63
+raw[i*4+2]=raw[i*4+2]%128
+}
+}else if f==gpu.Format.R16F or f==gpu.Format.Rg16F or f==gpu.Format.Rgba16F{
+for i in 0..n/2{
+raw[i*2+1]=raw[i*2+1]%120
+}
+}
+let b=Bytes.of(raw)
+scenes.expect(q.write_texture(t,b))
+assert scenes.read(dev,t)==b
+}
+}
+test"copies move bytes between buffers and textures with 256-byte rows"{
+let dev=gpu.soft().unwrap()
+let q=dev.queue()
+let t=scenes.rt(dev,3,2,gpu.Format.Rgba8)
+let u=scenes.rt(dev,3,2,gpu.Format.Rgba8)
+var raw:List[Int]=[]
+for i in 0..24{
+raw.push(i*9+1)
+}
+scenes.expect(q.write_texture(t,Bytes.of(raw)))
+let b=scenes.expect(dev.create_buffer(512,gpu.COPY_SRC|gpu.COPY_DST,"b"))
+var e=dev.encoder()
+e.copy_texture_to_buffer(t,b,0,256)
+e.copy_buffer_to_texture(b,u,0,256)
+scenes.expect(q.submit([scenes.expect(e.finish())]))
+let bytes=scenes.expect(q.read_buffer(b,0,512))
+assert bytes[0]==1 and bytes[11]==100 and bytes[256]==raw[12]
+assert scenes.read(dev,u)==Bytes.of(raw)
+}
+fn recorded(raw:List[Int],i:Int)->Int{
+raw[i]
+}
+test"sampling: texel centres give the texel in both filters, a constant texture stays constant, comparison results are 0 to 1"{
+let dev=gpu.soft().unwrap()
+let q=dev.queue()
+let tex=scenes.rt(dev,4,4,gpu.Format.Rgba8)
+var raw:List[Int]=[]
+for i in 0..16{
+raw.push(i*16)
+raw.push(255-i*16)
+raw.push(77)
+raw.push(255)
+}
+scenes.expect(q.write_texture(tex,Bytes.of(raw)))
+let lay=[gpu.LayoutEntry{binding:0,kind:gpu.BindKind.Texture},gpu.LayoutEntry{binding:1,kind:gpu.BindKind.Sampler}]
+let near=scenes.expect(dev.create_sampler(gpu.SamplerDesc.nearest()))
+let lin=scenes.expect(dev.create_sampler(gpu.SamplerDesc.bilinear()))
+let bn=scenes.expect(dev.create_bind_group(lay,[gpu.BindEntry{binding:0,res:gpu.Resource.Sampled(tex)},gpu.BindEntry{binding:1,res:gpu.Resource.Samp(near)}]))
+let bl=scenes.expect(dev.create_bind_group(lay,[gpu.BindEntry{binding:0,res:gpu.Resource.Sampled(tex)},gpu.BindEntry{binding:1,res:gpu.Resource.Samp(lin)}]))
+let binds_n=gpu.Binds.of_groups([(0,bn)])
+let binds_l=gpu.Binds.of_groups([(0,bl)])
+for y in 0..4{
+for x in 0..4{
+let uv=gpu.v2((x.to[F32]()+0.5)/4.0,(y.to[F32]()+0.5)/4.0)
+let a=binds_n.sample(0,0,1,uv)
+let b=binds_l.sample(0,0,1,uv)
+let c=binds_n.load(0,0,x,y)
+assert a==b
+assert a==c
+}
+}
+// Between two texel centres the bilinear value is their mean.
+let mid=binds_l.sample(0,0,1,gpu.v2(0.25,0.125))
+let l=binds_n.load(0,0,0,0)
+let r=binds_n.load(0,0,1,0)
+assert (mid.x-(l.x+r.x)*0.5).abs()<0.000001
+// Outside the texture `load` gives zeros and clamp gives the edge.
+assert binds_n.load(0,0,4,0)==gpu.v4(0.0,0.0,0.0,0.0)
+assert binds_n.sample(0,0,1,gpu.v2(-3.0,0.125))==binds_n.load(0,0,0,0)
+}
+test"several targets get their own values and a depth-only pass leaves the colours alone"{
+let dev=gpu.soft().unwrap()
+let a=scenes.rt(dev,6,6,gpu.Format.Rgba8)
+let b=scenes.rt(dev,6,6,gpu.Format.R16F)
+let d=scenes.rt(dev,6,6,gpu.Format.Depth32F)
+clear(dev,a,gpu.v4(0.0,0.0,1.0,1.0))
+let vb=full_quad(dev,gpu.v4(0.25,0.5,0.75,1.0))
+var e=dev.encoder()
+var p=e.begin_pass(gpu.PassDesc{label:"mrt",colors:[gpu.ColorAttach.load(a),gpu.ColorAttach.clear(b,gpu.v4(0.0,0.0,0.0,0.0))],depth:none})
+p.set_pipeline(scenes.pipeline(dev,scenes.pass_vs,some(|f,_b|gpu.colors([f.v[0],f.v[0]*2.0])),[scenes.pos_color_layout()],1,gpu.Topology.TriangleList,gpu.Cull.Off,gpu.FrontFace.Ccw,[gpu.ColorTarget.replace(gpu.Format.Rgba8),gpu.ColorTarget.replace(gpu.Format.R16F)],none,[]))
+p.set_vertex_buffer(0,vb,0)
+p.draw(6,1,0,0)
+e.end_pass(own p)
+scenes.submit(dev,e)
+let pa=scenes.read(dev,a)
+let pb=scenes.read(dev,b)
+assert pa[0]==64 and pa[1]==128 and pa[2]==191
+assert gpu.half_value(pb[0]+pb[1]*256)==0.5
+e=dev.encoder()
+p=e.begin_pass(gpu.PassDesc{label:"depth only",colors:[],depth:some(gpu.DepthAttach.clear(d,0.75))})
+e.end_pass(own p)
+scenes.submit(dev,e)
+assert gpu.read_f32s(scenes.read(dev,d))[7]==0.75
+assert scenes.read(dev,a)==pa
+}

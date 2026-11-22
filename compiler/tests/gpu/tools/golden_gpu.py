@@ -557,12 +557,291 @@ def scene_instances():
     return 'instances', [to_bytes('Rgba8', t.d)]
 
 
+# ---------------------------------------------------------------- binds and sampling (slice 3)
+def addr(mode, i, n):
+    if mode == 'Clamp':
+        return 0 if i < 0 else (n - 1 if i >= n else i)
+    if mode == 'Repeat':
+        return i % n
+    r = i % (2 * n)
+    return 2 * n - 1 - r if r >= n else r
+
+
+def ftoi(f):
+    return int(f) if (f > F(-1000000000.0) and f < F(1000000000.0)) else 0
+
+
+class Binds:
+    """`g[group][binding]` is `('tex', Tex)` or `('samp', dict(u, v, filter, compare))` or `('buf', float32 words)`."""
+    def __init__(self, g):
+        self.g = g
+
+    def find(self, g, b):
+        return self.g.get(g, {}).get(b)
+
+    def f32(self, g, b, i):
+        e = self.find(g, b)
+        return e[1][i] if e and e[0] == 'buf' and 0 <= i < len(e[1]) else F(0)
+
+    def vec4(self, g, b, i):
+        e = self.find(g, b)
+        k = i * 4
+        if e and e[0] == 'buf' and i >= 0 and k + 4 <= len(e[1]):
+            return tuple(e[1][k:k + 4])
+        return (F(0),) * 4
+
+    def mat4(self, g, b, i):
+        e = self.find(g, b)
+        k = i * 16
+        if e and e[0] == 'buf' and i >= 0 and k + 16 <= len(e[1]):
+            return list(e[1][k:k + 16])
+        return [F(0)] * 16
+
+    def load(self, g, b, x, y):
+        e = self.find(g, b)
+        if not e or e[0] != 'tex' or x < 0 or y < 0 or x >= e[1].w or y >= e[1].h:
+            return (F(0),) * 4
+        return texel(e[1], x, y)
+
+    def sample(self, g, t, s, uv):
+        te, se = self.find(g, t), self.find(g, s)
+        if not te or not se:
+            return (F(0),) * 4
+        tex, sd = te[1], se[1]
+        fw, fh = F(tex.w), F(tex.h)
+        if sd['filter'] == 'Nearest':
+            x = addr(sd['u'], ftoi(np.floor(uv[0] * fw)), tex.w)
+            y = addr(sd['v'], ftoi(np.floor(uv[1] * fh)), tex.h)
+            return texel(tex, x, y)
+        px, py = uv[0] * fw - F(0.5), uv[1] * fh - F(0.5)
+        flx, fly = np.floor(px), np.floor(py)
+        fx, fy = px - flx, py - fly
+        ix, iy = ftoi(flx), ftoi(fly)
+        x0, x1 = addr(sd['u'], ix, tex.w), addr(sd['u'], ix + 1, tex.w)
+        y0, y1 = addr(sd['v'], iy, tex.h), addr(sd['v'], iy + 1, tex.h)
+        r0 = vadd(vmul(texel(tex, x0, y0), F(1) - fx), vmul(texel(tex, x1, y0), fx))
+        r1 = vadd(vmul(texel(tex, x0, y1), F(1) - fx), vmul(texel(tex, x1, y1), fx))
+        return vadd(vmul(r0, F(1) - fy), vmul(r1, fy))
+
+    def sample_compare(self, g, t, s, uv, ref):
+        te, se = self.find(g, t), self.find(g, s)
+        if not te or not se:
+            return F(0)
+        tex, sd = te[1], se[1]
+        c = sd['compare']
+        fw, fh = F(tex.w), F(tex.h)
+
+        def cv(x, y):
+            return F(1) if cmp_pass(c, ref, tex.d[y, x, 0]) else F(0)
+        if sd['filter'] == 'Nearest':
+            x = addr(sd['u'], ftoi(np.floor(uv[0] * fw)), tex.w)
+            y = addr(sd['v'], ftoi(np.floor(uv[1] * fh)), tex.h)
+            return cv(x, y)
+        px, py = uv[0] * fw - F(0.5), uv[1] * fh - F(0.5)
+        flx, fly = np.floor(px), np.floor(py)
+        fx, fy = px - flx, py - fly
+        ix, iy = ftoi(flx), ftoi(fly)
+        x0, x1 = addr(sd['u'], ix, tex.w), addr(sd['u'], ix + 1, tex.w)
+        y0, y1 = addr(sd['v'], iy, tex.h), addr(sd['v'], iy + 1, tex.h)
+        r0 = cv(x0, y0) * (F(1) - fx) + cv(x1, y0) * fx
+        r1 = cv(x0, y1) * (F(1) - fx) + cv(x1, y1) * fx
+        return r0 * (F(1) - fy) + r1 * fy
+
+
+def quad(x0, y0, x1, y1, bl, br, tl, tr):
+    out = []
+    for (x, y), c in (((x0, y0), bl), ((x1, y0), br), ((x0, y1), tl), ((x0, y1), tl), ((x1, y0), br), ((x1, y1), tr)):
+        out += [x, y, F(0), F(1), c[0], c[1], c[2], c[3]]
+    return f32s(out)
+
+
+def flat(x0, y0, x1, y1, c):
+    return quad(x0, y0, x1, y1, c, c, c, c)
+
+
+def scene_blend(fmt):
+    t = Tex(60, 24, fmt)
+
+    def bs(sc, dc, oc, sa, da, oa):
+        return ((sc, dc, oc), (sa, da, oa))
+    O, Z = 'One', 'Zero'
+    blends = [bs('SrcAlpha', 'OneMinusSrcAlpha', 'Add', 'One', 'OneMinusSrcAlpha', 'Add'), bs(O, O, 'Add', O, O, 'Add'),
+              bs(O, 'OneMinusSrcAlpha', 'Add', O, 'OneMinusSrcAlpha', 'Add'), bs(O, O, 'Min', O, O, 'Max'),
+              bs(O, O, 'Subtract', O, O, 'Subtract'), bs(O, O, 'ReverseSubtract', O, O, 'ReverseSubtract'),
+              bs('Constant', 'OneMinusConstant', 'Add', 'Constant', 'OneMinusConstant', 'Add'),
+              bs('SrcAlphaSaturated', Z, 'Add', O, Z, 'Add'), bs('Dst', 'OneMinusDstAlpha', 'Add', 'DstAlpha', 'OneMinusSrcAlpha', 'Add')]
+    targets = [{'blend': b, 'mask': 15} for b in blends] + [{'blend': None, 'mask': 5}]
+    base = flat(F(-1), F(-1), F(1), F(1), v4(0.8, 0.3, 0.2, 0.6))
+    draws = [Draw(pipeline(pass_vs, pass_fs, [POS_COLOR], 1, targets=[replace_target()]), {0: (base, 0)}, count=6, target_wh=(60, 24))]
+    cc = v4(0.25, 0.5, 0.75, 0.5)
+    for i, tg in enumerate(targets):
+        x0 = F(-1) + F(2) * F(i) / F(10)
+        x1 = F(-1) + F(2) * F(i + 1) / F(10)
+        vb = flat(x0, F(-0.8), x1, F(0.8), v4(0.3, 0.7, 0.9, 0.5))
+        draws.append(Draw(pipeline(pass_vs, pass_fs, [POS_COLOR], 1, targets=[tg]), {0: (vb, 0)}, count=6, cc=cc, target_wh=(60, 24)))
+    run([(t, 'Clear', c4(0.1, 0.1, 0.1, 1.0), True)], None, draws)
+    return ('blend8' if fmt == 'Rgba8' else 'blend16f'), [to_bytes(fmt, t.d)]
+
+
+def unorm_tex(w, h, raw):
+    t = Tex(w, h, 'Rgba8')
+    for i in range(w * h):
+        for c in range(4):
+            t.d[i // w, i % w, c] = F(raw[i * 4 + c]) / F(255)
+    return t
+
+
+def scene_sampling():
+    t = Tex(64, 32, 'Rgba8')
+    raw = []
+    for i in range(16):
+        raw += [(i * 16) % 256, (255 - i * 16) % 256, (i * i * 7) % 256, 128 + (i % 2) * 127]
+    tex = unorm_tex(4, 4, raw)
+    tex2 = Tex(3, 2, 'Rg16F')
+    vals = [0.25, -1.5, 2.0, 0.1, 0.75, 0.5, -0.25, 1.0, 0.0, 3.0, 1.5, 0.625]
+    for i in range(6):
+        for c in range(2):
+            tex2.d[i // 3, i % 3, c] = F(np.float16(F(vals[i * 2 + c])))
+    cl, rp, mr, nr, li = 'Clamp', 'Repeat', 'Mirror', 'Nearest', 'Linear'
+    configs = [(cl, cl, nr), (rp, rp, nr), (mr, mr, nr), (cl, cl, li), (rp, rp, li), (mr, mr, li), (mr, rp, li), (cl, cl, nr)]
+
+    def samp_fs(f, b):
+        return False, [b.sample(0, 0, 1, (f['v'][0][0], f['v'][0][1]))]
+
+    def load_fs(f, b):
+        x = int(f['frag_coord'][0]) % 4
+        y = int(f['frag_coord'][1]) % 4
+        return False, [b.load(0, 0, x, y)]
+    sp = pipeline(pass_vs, samp_fs, [POS_COLOR], 1, targets=[replace_target()])
+    lp = pipeline(pass_vs, load_fs, [POS_COLOR], 1, targets=[replace_target()])
+    draws = []
+    for i, c in enumerate(configs):
+        col, row = i % 4, i // 4
+        x0 = F(-1) + F(0.5) * F(col)
+        y0 = F(0) - F(1) * F(row)
+        vb = quad(x0, y0, x0 + F(0.5), y0 + F(1), v4(-0.5, 1.5, 0, 0), v4(1.5, 1.5, 0, 0), v4(-0.5, -0.5, 0, 0), v4(1.5, -0.5, 0, 0))
+        tx = tex2 if i == 6 else tex
+        b = Binds({0: {0: ('tex', tx), 1: ('samp', {'u': c[0], 'v': c[1], 'filter': c[2], 'compare': None})}})
+        draws.append(Draw(lp if i == 7 else sp, {0: (vb, 0)}, binds=b, count=6, target_wh=(64, 32)))
+    run([(t, 'Clear', c4(0, 0, 0, 1), True)], None, draws)
+    return 'sampling', [to_bytes('Rgba8', t.d)]
+
+
+def scene_formats():
+    lists = [['R8', 'Rg8', 'Rgba8', 'R16F'], ['Rg16F', 'Rgba16F', 'R32F', 'Rgba32F'], ['Rg32F']]
+    vb = quad(F(-1), F(-1), F(1), F(1), v4(0, 1, 0, 0), v4(1, 1, 0, 0), v4(0, 0, 0, 0), v4(1, 0, 0, 0))
+
+    def fs(f, b):
+        u, v = f['v'][0][0], f['v'][0][1]
+        c = (u * F(1.5) - F(0.25), v * F(2.0) - F(0.5), u * v, F(1.25) - u)
+        return False, [c, c, vmul(c, F(0.5)), c]
+    outs = []
+    texs = []
+    for pi, fl in enumerate(lists):
+        cs, tgs = [], []
+        for i, f in enumerate(fl):
+            t = Tex(12, 8, f)
+            texs.append(t)
+            cs.append((t, 'Clear', v4(0.5, 0.25, 0.125, 0.75), True))
+            tgs.append({'blend': None, 'mask': 3 if (pi == 0 and i == 2) else 15})
+        run(cs, None, [Draw(pipeline(pass_vs, fs, [POS_COLOR], 1, targets=tgs), {0: (vb, 0)}, count=6, target_wh=(12, 8))])
+    return 'formats', [to_bytes(t.fmt, t.d) for t in texs]
+
+
+def scene_shadow():
+    sm = Tex(32, 32, 'Depth32F')
+    t = Tex(48, 48, 'Rgba8')
+    lay4 = layout(16, 'PerVertex', [(0, 0, 'Float32x4')])
+
+    def zquad(x0, y0, x1, y1, z):
+        return f32s([x0, y0, z, 1.0, x1, y0, z, 1.0, x0, y1, z, 1.0, x0, y1, z, 1.0, x1, y0, z, 1.0, x1, y1, z, 1.0])
+    floor_ = zquad(-1.0, -1.0, 1.0, 1.0, 0.8)
+    boxq = zquad(-0.4, -0.3, 0.3, 0.5, 0.4)
+    dp = pipeline(lambda v, b: (v['attrs'][0], []), None, [lay4], 0, depth=(True, 'Less'))
+    run([], (sm, 'Clear', F(1.0), True), [Draw(dp, {0: (floor_, 0)}, count=6, target_wh=(32, 32)), Draw(dp, {0: (boxq, 0)}, count=6, target_wh=(32, 32))])
+
+    def vs(v, b):
+        p = v['attrs'][0]
+        return v4(p[0] * F(0.8) + F(0.1), p[1] * F(0.8) - F(0.1), p[2], 1.0), [v4(p[0] * F(0.5) + F(0.5), F(0.5) - p[1] * F(0.5), p[2], 0.0)]
+
+    def fs(f, b):
+        v0 = f['v'][0]
+        s = b.sample_compare(0, 0, 1, (v0[0], v0[1]), v0[2] - F(0.01))
+        return False, [(F(0.2) + F(0.8) * s, F(0.2) + F(0.8) * s, F(0.25) + F(0.75) * s, F(1.0))]
+    pl = pipeline(vs, fs, [lay4], 1, targets=[replace_target()])
+    bd = lambda lin: Binds({0: {0: ('tex', sm), 1: ('samp', {'u': 'Clamp', 'v': 'Clamp', 'filter': 'Linear' if lin else 'Nearest', 'compare': 'LessEqual'})}})
+    run([(t, 'Clear', c4(0, 0, 0, 1), True)], None,
+        [Draw(pl, {0: (floor_, 0)}, binds=bd(True), count=6, scissor=(0, 0, 24, 48), target_wh=(48, 48)),
+         Draw(pl, {0: (floor_, 0)}, binds=bd(False), count=6, scissor=(24, 0, 24, 48), target_wh=(48, 48))])
+    return 'shadow', [to_bytes('Rgba8', t.d), to_bytes('Depth32F', sm.d)]
+
+
 def all_scenes():
-    return [scene_gradient(), scene_perspective(), scene_depth('Depth32F'), scene_depth('Depth16'), scene_culling(), scene_instances()]
+    return [scene_gradient(), scene_perspective(), scene_depth('Depth32F'), scene_depth('Depth16'), scene_culling(), scene_instances(),
+            scene_blend('Rgba8'), scene_blend('Rgba16F'), scene_sampling(), scene_formats(), scene_shadow()]
+
+
+def png_bytes(w, h, rgba):
+    """A PNG of 8-bit RGBA pixels (rows from the top), filter 0, one IDAT."""
+    def chunk(tag, data):
+        c = struct.pack('>I', len(data)) + tag + data
+        return c + struct.pack('>I', zlib.crc32(tag + data) & 0xffffffff)
+    raw = b''.join(b'\x00' + rgba[y * w * 4:(y + 1) * w * 4] for y in range(h))
+    return b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 6, 0, 0, 0)) + chunk(b'IDAT', zlib.compress(raw, 9)) + chunk(b'IEND', b'')
+
+
+def png_decode(data):
+    """The (width, height, RGBA bytes) of a non-interlaced 8-bit RGB or RGBA PNG (what `std.png` writes)."""
+    assert data[:8] == b'\x89PNG\r\n\x1a\n'
+    pos, idat, w, h, ctype = 8, b'', 0, 0, 6
+    while pos < len(data):
+        n, tag = struct.unpack('>I4s', data[pos:pos + 8])
+        body = data[pos + 8:pos + 8 + n]
+        if tag == b'IHDR':
+            w, h, depth, ctype, _, _, il = struct.unpack('>IIBBBBB', body)
+            assert depth == 8 and il == 0 and ctype in (2, 6)
+        elif tag == b'IDAT':
+            idat += body
+        pos += 12 + n
+    bpp = 4 if ctype == 6 else 3
+    raw = zlib.decompress(idat)
+    stride = w * bpp
+    rows, prev = [], bytearray(stride)
+    for y in range(h):
+        ft = raw[y * (stride + 1)]
+        line = bytearray(raw[y * (stride + 1) + 1:(y + 1) * (stride + 1)])
+        for i in range(stride):
+            a = line[i - bpp] if i >= bpp else 0
+            b = prev[i]
+            c = prev[i - bpp] if i >= bpp else 0
+            if ft == 1:
+                line[i] = (line[i] + a) & 255
+            elif ft == 2:
+                line[i] = (line[i] + b) & 255
+            elif ft == 3:
+                line[i] = (line[i] + (a + b) // 2) & 255
+            elif ft == 4:
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                line[i] = (line[i] + pr) & 255
+        rows.append(bytes(line))
+        prev = line
+    rgba = b''.join(rows) if bpp == 4 else b''.join(bytes(v for p in range(w) for v in (r[p * 3], r[p * 3 + 1], r[p * 3 + 2], 255)) for r in rows)
+    return w, h, rgba
 
 
 def main():
     args = sys.argv[1:]
+    if args[:1] == ['png']:
+        import os
+        for name, outs in all_scenes():
+            if name.startswith(('cube', 'crowd')) or name in ('gradient', 'sampling', 'shadow', 'blend8', 'depth32'):
+                t = outs[0]
+                w = {'gradient': 32, 'sampling': 64, 'shadow': 48, 'blend8': 60, 'depth32': 40}.get(name)
+                if w:
+                    open(os.path.join(args[1], name + '.png'), 'wb').write(png_bytes(w, len(t) // 4 // w, t))
+        return
     for name, outs in all_scenes():
         for i, b in enumerate(outs):
             print(line(name, i, b))

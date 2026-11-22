@@ -1,0 +1,203 @@
+// Scenes of `std.gpu` on `gpu.soft` (5.9g1, slice 3): blending, sampling, several render targets and formats, a shadow lookup. Same contract as `scenes.sq`.
+use pkg.scenes
+
+// The two triangles of the rectangle `x0, y0` to `x1, y1` (clip space, y up) with a colour or a vertex value `a, b, c, d` at each corner (bottom left, bottom right,
+// top left, top right), as position and value, 8 floats per vertex.
+fn quad(x0:F32,y0:F32,x1:F32,y1:F32,bl:gpu.Vec4,br:gpu.Vec4,tl:gpu.Vec4,tr:gpu.Vec4)->List[F32]{
+scenes.cat([scenes.pc(x0,y0,0.0,1.0,bl.x,bl.y,bl.z,bl.w),scenes.pc(x1,y0,0.0,1.0,br.x,br.y,br.z,br.w),scenes.pc(x0,y1,0.0,1.0,tl.x,tl.y,tl.z,tl.w),scenes.pc(x0,y1,0.0,1.0,tl.x,tl.y,tl.z,tl.w),scenes.pc(x1,y0,0.0,1.0,br.x,br.y,br.z,br.w),scenes.pc(x1,y1,0.0,1.0,tr.x,tr.y,tr.z,tr.w)])
+}
+fn flat(x0:F32,y0:F32,x1:F32,y1:F32,c:gpu.Vec4)->List[F32]{
+scenes3.quad(x0,y0,x1,y1,c,c,c,c)
+}
+fn bs(sc:gpu.Factor,dc:gpu.Factor,oc:gpu.BlendOp,sa:gpu.Factor,da:gpu.Factor,oa:gpu.BlendOp)->gpu.BlendState{
+gpu.BlendState{color:gpu.BlendComp{src:sc,dst:dc,op:oc},alpha:gpu.BlendComp{src:sa,dst:da,op:oa}}
+}
+fn blend_targets(f:gpu.Format)->List[gpu.ColorTarget]{
+[
+gpu.ColorTarget.blended(f,gpu.BlendState.alpha()),
+gpu.ColorTarget.blended(f,gpu.BlendState.additive()),
+gpu.ColorTarget.blended(f,gpu.BlendState.premultiplied()),
+gpu.ColorTarget.blended(f,scenes3.bs(gpu.Factor.One,gpu.Factor.One,gpu.BlendOp.Min,gpu.Factor.One,gpu.Factor.One,gpu.BlendOp.Max)),
+gpu.ColorTarget.blended(f,scenes3.bs(gpu.Factor.One,gpu.Factor.One,gpu.BlendOp.Subtract,gpu.Factor.One,gpu.Factor.One,gpu.BlendOp.Subtract)),
+gpu.ColorTarget.blended(f,scenes3.bs(gpu.Factor.One,gpu.Factor.One,gpu.BlendOp.ReverseSubtract,gpu.Factor.One,gpu.Factor.One,gpu.BlendOp.ReverseSubtract)),
+gpu.ColorTarget.blended(f,scenes3.bs(gpu.Factor.Constant,gpu.Factor.OneMinusConstant,gpu.BlendOp.Add,gpu.Factor.Constant,gpu.Factor.OneMinusConstant,gpu.BlendOp.Add)),
+gpu.ColorTarget.blended(f,scenes3.bs(gpu.Factor.SrcAlphaSaturated,gpu.Factor.Zero,gpu.BlendOp.Add,gpu.Factor.One,gpu.Factor.Zero,gpu.BlendOp.Add)),
+gpu.ColorTarget.blended(f,scenes3.bs(gpu.Factor.Dst,gpu.Factor.OneMinusDstAlpha,gpu.BlendOp.Add,gpu.Factor.DstAlpha,gpu.Factor.OneMinusSrcAlpha,gpu.BlendOp.Add)),
+gpu.ColorTarget{format:f,blend:none,mask:5}
+]
+}
+/// A base quad and ten strips over it, each with another blend equation (alpha, additive, premultiplied, min and max, subtract, reverse subtract, a blend
+/// constant, saturated source alpha, destination factors) and the last with a write mask of red and blue only.
+pub fn blend(dev:gpu.Device,f:gpu.Format)->scenes.Scene!gpu!async{
+let t=scenes.rt(dev,60,24,f)
+let base=scenes.vbuf(dev,scenes3.flat(-1.0,-1.0,1.0,1.0,gpu.v4(0.8,0.3,0.2,0.6)))
+var e=dev.encoder()
+var p=e.begin_pass(gpu.PassDesc{label:"blend",colors:[gpu.ColorAttach.clear(t,gpu.v4(0.1,0.1,0.1,1.0))],depth:none})
+p.set_pipeline(scenes.simple_pipeline(dev,f))
+p.set_vertex_buffer(0,base,0)
+p.draw(6,1,0,0)
+p.set_blend_constant(gpu.v4(0.25,0.5,0.75,0.5))
+for(i,tg) in scenes3.blend_targets(f).enumerate(){
+let x0=-1.0+2.0*i.to[F32]()/10.0
+let x1=-1.0+2.0*(i+1).to[F32]()/10.0
+let vb=scenes.vbuf(dev,scenes3.flat(x0,-0.8,x1,0.8,gpu.v4(0.3,0.7,0.9,0.5)))
+p.set_pipeline(scenes.pipeline(dev,scenes.pass_vs,some(scenes.pass_fs),[scenes.pos_color_layout()],1,gpu.Topology.TriangleList,gpu.Cull.Off,gpu.FrontFace.Ccw,[tg],none,[]))
+p.set_vertex_buffer(0,vb,0)
+p.draw(6,1,0,0)
+}
+e.end_pass(own p)
+scenes.submit(dev,e)
+scenes.Scene{name:if f==gpu.Format.Rgba8{"blend8"}else{"blend16f"},outs:[scenes.read(dev,t)]}
+}
+fn samp_fs(f:gpu.FragIn,b:gpu.Binds)->gpu.FragOut{
+gpu.color(b.sample(0,0,1,f.v[0].xy()))
+}
+fn load_fs(f:gpu.FragIn,b:gpu.Binds)->gpu.FragOut{
+let x=f.frag_coord.x.to[Int]()%4
+let y=f.frag_coord.y.to[Int]()%4
+gpu.color(b.load(0,0,x,y))
+}
+fn half_bytes(xs:List[F32])->Bytes{
+var hs:List[Int]=[]
+for x in xs{
+hs.push(gpu.half_bits(x))
+}
+gpu.u16s(hs)
+}
+fn tex_layout()->List[List[gpu.LayoutEntry]]{
+[[gpu.LayoutEntry{binding:0,kind:gpu.BindKind.Texture},gpu.LayoutEntry{binding:1,kind:gpu.BindKind.Sampler}]]
+}
+fn sdesc(u:gpu.Address,v:gpu.Address,f:gpu.Filter)->gpu.SamplerDesc{
+gpu.SamplerDesc{address_u:u,address_v:v,mag:f,min:f,compare:none,label:""}
+}
+/// A 4 by 4 texture and a 3 by 2 two-channel half-float one, sampled with nearest and bilinear filters and the three address modes over uv from -0.5 to 1.5
+/// (eight cells of a grid), and read by `load`.
+pub fn sampling(dev:gpu.Device)->scenes.Scene!gpu!async{
+let q=dev.queue()
+let t=scenes.rt(dev,64,32,gpu.Format.Rgba8)
+let tex=scenes.rt(dev,4,4,gpu.Format.Rgba8)
+var raw:List[Int]=[]
+for i in 0..16{
+raw.push((i*16)%256)
+raw.push((255-i*16)%256)
+raw.push((i*i*7)%256)
+raw.push(128+(i%2)*127)
+}
+scenes.expect(q.write_texture(tex,Bytes.of(raw)))
+let tex2=scenes.rt(dev,3,2,gpu.Format.Rg16F)
+scenes.expect(q.write_texture(tex2,scenes3.half_bytes([0.25,-1.5,2.0,0.1,0.75,0.5,-0.25,1.0,0.0,3.0,1.5,0.625])))
+let lay=scenes3.tex_layout()[0]
+let cl=gpu.Address.Clamp
+let rp=gpu.Address.Repeat
+let mr=gpu.Address.Mirror
+let nr=gpu.Filter.Nearest
+let li=gpu.Filter.Linear
+let configs=[(cl,cl,nr),(rp,rp,nr),(mr,mr,nr),(cl,cl,li),(rp,rp,li),(mr,mr,li),(mr,rp,li),(cl,cl,nr)]
+let sample_pl=scenes.pipeline(dev,scenes.pass_vs,some(scenes3.samp_fs),[scenes.pos_color_layout()],1,gpu.Topology.TriangleList,gpu.Cull.Off,gpu.FrontFace.Ccw,[gpu.ColorTarget.replace(gpu.Format.Rgba8)],none,scenes3.tex_layout())
+let load_pl=scenes.pipeline(dev,scenes.pass_vs,some(scenes3.load_fs),[scenes.pos_color_layout()],1,gpu.Topology.TriangleList,gpu.Cull.Off,gpu.FrontFace.Ccw,[gpu.ColorTarget.replace(gpu.Format.Rgba8)],none,scenes3.tex_layout())
+var e=dev.encoder()
+var p=e.begin_pass(gpu.PassDesc{label:"sampling",colors:[gpu.ColorAttach.clear(t,gpu.v4(0.0,0.0,0.0,1.0))],depth:none})
+for(i,c) in configs.enumerate(){
+let col=i%4
+let row=i/4
+let x0=-1.0+0.5*col.to[F32]()
+let y0=0.0-1.0*row.to[F32]()
+let vb=scenes.vbuf(dev,scenes3.quad(x0,y0,x0+0.5,y0+1.0,gpu.v4(-0.5,1.5,0.0,0.0),gpu.v4(1.5,1.5,0.0,0.0),gpu.v4(-0.5,-0.5,0.0,0.0),gpu.v4(1.5,-0.5,0.0,0.0)))
+let s=scenes.expect(dev.create_sampler(scenes3.sdesc(c.0,c.1,c.2)))
+let tx=if i==6{tex2}else{tex}
+let bg=scenes.expect(dev.create_bind_group(lay,[gpu.BindEntry{binding:0,res:gpu.Resource.Sampled(tx)},gpu.BindEntry{binding:1,res:gpu.Resource.Samp(s)}]))
+p.set_pipeline(if i==7{load_pl}else{sample_pl})
+p.set_vertex_buffer(0,vb,0)
+p.set_bind_group(0,bg)
+p.draw(6,1,0,0)
+}
+e.end_pass(own p)
+scenes.submit(dev,e)
+scenes.Scene{name:"sampling",outs:[scenes.read(dev,t)]}
+}
+fn mrt_fs(f:gpu.FragIn,b:gpu.Binds)->gpu.FragOut{
+let u=f.v[0].x
+let v=f.v[0].y
+let c=gpu.v4(u*1.5-0.25,v*2.0-0.5,u*v,1.25-u)
+gpu.colors([c,c,c*0.5,c])
+}
+/// One quad written to four colour targets at once, in three passes over all the colour formats; values beyond 0 to 1 and half-float rounding show in the
+/// bytes read back. The third target of the first pass has a write mask of red and green.
+pub fn formats(dev:gpu.Device)->scenes.Scene!gpu!async{
+let lists=[[gpu.Format.R8,gpu.Format.Rg8,gpu.Format.Rgba8,gpu.Format.R16F],[gpu.Format.Rg16F,gpu.Format.Rgba16F,gpu.Format.R32F,gpu.Format.Rgba32F],[gpu.Format.Rg32F]]
+let vb=scenes.vbuf(dev,scenes3.quad(-1.0,-1.0,1.0,1.0,gpu.v4(0.0,1.0,0.0,0.0),gpu.v4(1.0,1.0,0.0,0.0),gpu.v4(0.0,0.0,0.0,0.0),gpu.v4(1.0,0.0,0.0,0.0)))
+var outs:List[Bytes]=[]
+var e=dev.encoder()
+var texs:List[gpu.Texture]=[]
+for(pi,fs) in lists.enumerate(){
+var cs:List[gpu.ColorAttach]=[]
+var tgs:List[gpu.ColorTarget]=[]
+for(i,f) in fs.enumerate(){
+let t=scenes.rt(dev,12,8,f)
+texs.push(t)
+cs.push(gpu.ColorAttach.clear(t,gpu.v4(0.5,0.25,0.125,0.75)))
+tgs.push(gpu.ColorTarget{format:f,blend:none,mask:if pi==0 and i==2{3}else{15}})
+}
+var p=e.begin_pass(gpu.PassDesc{label:"formats",colors:cs,depth:none})
+p.set_pipeline(scenes.pipeline(dev,scenes.pass_vs,some(scenes3.mrt_fs),[scenes.pos_color_layout()],1,gpu.Topology.TriangleList,gpu.Cull.Off,gpu.FrontFace.Ccw,tgs,none,[]))
+p.set_vertex_buffer(0,vb,0)
+p.draw(6,1,0,0)
+e.end_pass(own p)
+}
+scenes.submit(dev,e)
+for t in texs{
+outs.push(scenes.read(dev,t))
+}
+scenes.Scene{name:"formats",outs:outs}
+}
+fn shadow_vs(v:gpu.VertexIn,b:gpu.Binds)->gpu.VertexOut{
+let p=v.attrs[0]
+gpu.VertexOut{pos:gpu.v4(p.x*0.8+0.1,p.y*0.8-0.1,p.z,1.0),v:[gpu.v4(p.x*0.5+0.5,0.5-p.y*0.5,p.z,0.0)]}
+}
+fn shadow_fs(f:gpu.FragIn,b:gpu.Binds)->gpu.FragOut{
+let s=b.sample_compare(0,0,1,f.v[0].xy(),f.v[0].z-0.01)
+gpu.color(gpu.v4(0.2+0.8*s,0.2+0.8*s,0.25+0.75*s,1.0))
+}
+fn depth_only_vs(v:gpu.VertexIn,b:gpu.Binds)->gpu.VertexOut{
+gpu.VertexOut{pos:v.attrs[0],v:[]}
+}
+fn zquad(x0:F32,y0:F32,x1:F32,y1:F32,z:F32)->List[F32]{
+[x0,y0,z,1.0,x1,y0,z,1.0,x0,y1,z,1.0,x0,y1,z,1.0,x1,y0,z,1.0,x1,y1,z,1.0]
+}
+/// A shadow map (a depth-only pass over two quads) looked up with a comparison sampler: nearest on the right half of the picture, a 2 by 2 percentage-closer
+/// filter on the left; the picture and the shadow map are read back.
+pub fn shadow(dev:gpu.Device)->scenes.Scene!gpu!async{
+let sm=scenes.expect(dev.create_texture(32,32,gpu.Format.Depth32F,gpu.TARGET|gpu.SAMPLE|gpu.COPY_SRC,"shadow map"))
+let t=scenes.rt(dev,48,48,gpu.Format.Rgba8)
+let lay4=gpu.VertexLayout{stride:16,step:gpu.Step.PerVertex,attrs:[scenes.vattr(0,0,gpu.VFormat.Float32x4)]}
+let floor=scenes.vbuf(dev,scenes3.zquad(-1.0,-1.0,1.0,1.0,0.8))
+let boxq=scenes.vbuf(dev,scenes3.zquad(-0.4,-0.3,0.3,0.5,0.4))
+let dp=scenes.pipeline(dev,scenes3.depth_only_vs,none,[lay4],0,gpu.Topology.TriangleList,gpu.Cull.Off,gpu.FrontFace.Ccw,[],some(gpu.DepthState{format:gpu.Format.Depth32F,write:true,compare:gpu.Compare.Less}),[])
+var e=dev.encoder()
+var p=e.begin_pass(gpu.PassDesc{label:"shadow",colors:[],depth:some(gpu.DepthAttach.clear(sm,1.0))})
+p.set_pipeline(dp)
+p.set_vertex_buffer(0,floor,0)
+p.draw(6,1,0,0)
+p.set_vertex_buffer(0,boxq,0)
+p.draw(6,1,0,0)
+e.end_pass(own p)
+let lay=[gpu.LayoutEntry{binding:0,kind:gpu.BindKind.DepthTexture},gpu.LayoutEntry{binding:1,kind:gpu.BindKind.Comparison}]
+let mk=|linear:Bool|scenes.expect(dev.create_bind_group(lay,[gpu.BindEntry{binding:0,res:gpu.Resource.Depth(sm)},gpu.BindEntry{binding:1,res:gpu.Resource.Samp(scenes.expect(dev.create_sampler(gpu.SamplerDesc.comparison(gpu.Compare.LessEqual,linear))))}]))
+let pl=scenes.pipeline(dev,scenes3.shadow_vs,some(scenes3.shadow_fs),[lay4],1,gpu.Topology.TriangleList,gpu.Cull.Off,gpu.FrontFace.Ccw,[gpu.ColorTarget.replace(gpu.Format.Rgba8)],none,[lay])
+var q=e.begin_pass(gpu.PassDesc{label:"lit",colors:[gpu.ColorAttach.clear(t,gpu.v4(0.0,0.0,0.0,1.0))],depth:none})
+q.set_pipeline(pl)
+q.set_vertex_buffer(0,floor,0)
+q.set_bind_group(0,mk(true))
+q.set_scissor(0,0,24,48)
+q.draw(6,1,0,0)
+q.set_bind_group(0,mk(false))
+q.set_scissor(24,0,24,48)
+q.draw(6,1,0,0)
+e.end_pass(own q)
+scenes.submit(dev,e)
+scenes.Scene{name:"shadow",outs:[scenes.read(dev,t),scenes.read(dev,sm)]}
+}
+/// All the scenes of this stage.
+pub fn all(dev:gpu.Device)->List[scenes.Scene]!gpu!async{
+[scenes3.blend(dev,gpu.Format.Rgba8),scenes3.blend(dev,gpu.Format.Rgba16F),scenes3.sampling(dev),scenes3.formats(dev),scenes3.shadow(dev)]
+}

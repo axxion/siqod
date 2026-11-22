@@ -46,6 +46,11 @@ fn the_soft_device_obeys_its_rules() {
     run_tests("src/soft_tests.sq", "gpu-soft");
 }
 
+#[test]
+fn blending_sampling_formats_and_targets_obey_their_rules() {
+    run_tests("src/soft3_tests.sq", "gpu-soft3");
+}
+
 fn lines_of(name: &str) -> Vec<String> {
     let text = std::fs::read_to_string(common::root().join("compiler/tests/gpu").join(name)).unwrap().replace("\r\n", "\n");
     text.lines().map(String::from).collect()
