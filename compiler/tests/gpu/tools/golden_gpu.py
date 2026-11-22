@@ -776,9 +776,177 @@ def scene_shadow():
     return 'shadow', [to_bytes('Rgba8', t.d), to_bytes('Depth32F', sm.d)]
 
 
+# ---------------------------------------------------------------- the cube and the crowd (slice 4)
+def mat_mul(a, b):
+    out = [F(0)] * 16
+    for r in range(4):
+        for c in range(4):
+            out[r * 4 + c] = ((a[r * 4] * b[c] + a[r * 4 + 1] * b[4 + c]) + a[r * 4 + 2] * b[8 + c]) + a[r * 4 + 3] * b[12 + c]
+    return out
+
+
+def mat_vec(m, v):
+    return (((m[0] * v[0] + m[1] * v[1]) + m[2] * v[2]) + m[3] * v[3], ((m[4] * v[0] + m[5] * v[1]) + m[6] * v[2]) + m[7] * v[3],
+            ((m[8] * v[0] + m[9] * v[1]) + m[10] * v[2]) + m[11] * v[3], ((m[12] * v[0] + m[13] * v[1]) + m[14] * v[2]) + m[15] * v[3])
+
+
+def rotate_y(c, s):
+    c, s = F(c), F(s)
+    return [c, F(0), s, F(0), F(0), F(1), F(0), F(0), -s, F(0), c, F(0), F(0), F(0), F(0), F(1)]
+
+
+def rotate_x(c, s):
+    c, s = F(c), F(s)
+    return [F(1), F(0), F(0), F(0), F(0), c, -s, F(0), F(0), s, c, F(0), F(0), F(0), F(0), F(1)]
+
+
+def translate(x, y, z):
+    return [F(1), F(0), F(0), F(x), F(0), F(1), F(0), F(y), F(0), F(0), F(1), F(z), F(0), F(0), F(0), F(1)]
+
+
+def scale(x, y, z):
+    return [F(x), F(0), F(0), F(0), F(0), F(y), F(0), F(0), F(0), F(0), F(z), F(0), F(0), F(0), F(0), F(1)]
+
+
+def perspective(f, aspect, near, far):
+    f, aspect, near, far = F(f), F(aspect), F(near), F(far)
+    r = far / (near - far)
+    return [f / aspect, F(0), F(0), F(0), F(0), f, F(0), F(0), F(0), F(0), r, near * r, F(0), F(0), F(-1), F(0)]
+
+
+def normalize3(v):
+    ln = np.sqrt((v[0] * v[0] + v[1] * v[1]) + v[2] * v[2])
+    k = F(1) / ln
+    return (v[0] * k, v[1] * k, v[2] * k)
+
+
+def saturate(x):
+    return (x if x < F(1) else F(1)) if x > F(0) else F(0)
+
+
+FACES = [[1, 0, 0, 0, 0, -1, 0, 1, 0], [-1, 0, 0, 0, 0, 1, 0, 1, 0], [0, 1, 0, 1, 0, 0, 0, 0, -1], [0, -1, 0, 1, 0, 0, 0, 0, 1], [0, 0, 1, 1, 0, 0, 0, 1, 0], [0, 0, -1, -1, 0, 0, 0, 1, 0]]
+
+
+def cube_vertices():
+    out = []
+    for f in FACES:
+        for k in range(4):
+            su = -1 if k % 2 == 0 else 1
+            sv = -1 if k < 2 else 1
+            out += [F(f[c] + su * f[3 + c] + sv * f[6 + c]) * F(0.8) for c in range(3)]
+            out += [F(f[c]) for c in range(3)]
+            out += [F(su + 1) * F(0.5), F(1 - sv) * F(0.5)]
+    return f32s(out)
+
+
+def cube_indices():
+    out = []
+    for f in range(6):
+        out += [f * 4 + i for i in (0, 1, 2, 2, 1, 3)]
+    return struct.pack('<36H', *out)
+
+
+def checker_raw():
+    raw = []
+    for y in range(8):
+        for x in range(8):
+            if (x // 2 + y // 2) % 2 == 0:
+                raw += [200 + x * 7, 170 + x * 5, 40]
+            else:
+                raw += [50, 80 + x * 6, 190 - y * 8]
+            raw.append(255)
+    return raw
+
+
+CUBE_LAYOUT = layout(32, 'PerVertex', [(0, 0, 'Float32x3'), (1, 12, 'Float32x3'), (2, 24, 'Float32x2')])
+PROJ = perspective(2.4142137, 1.0, 0.5, 10.0)
+
+
+def scene_cube():
+    tex = unorm_tex(8, 8, checker_raw())
+    samp = {'u': 'Repeat', 'v': 'Repeat', 'filter': 'Linear', 'compare': None}
+    light = normalize3((F(0.5), F(0.8), F(0.33)))
+
+    def vs(v, b):
+        p, n = v['attrs'][0], v['attrs'][1]
+        mvp, model = b.mat4(0, 0, 0), b.mat4(0, 0, 1)
+        return mat_vec(mvp, (p[0], p[1], p[2], F(1))), [v['attrs'][2], mat_vec(model, (n[0], n[1], n[2], F(0)))]
+
+    def fs(f, b):
+        uv, nn = f['v'][0], f['v'][1]
+        t = b.sample(0, 1, 2, (uv[0], uv[1]))
+        n = normalize3((nn[0], nn[1], nn[2]))
+        l = b.vec4(0, 0, 8)
+        k = F(0.25) + F(0.75) * saturate((n[0] * l[0] + n[1] * l[1]) + n[2] * l[2])
+        tint = b.vec4(0, 0, 9)
+        return False, [(t[0] * k * tint[0], t[1] * k * tint[1], t[2] * k * tint[2], F(1.0))]
+    pl = pipeline(vs, fs, [CUBE_LAYOUT], 2, cull='Back', targets=[replace_target()], depth=(True, 'Less'))
+    rx = rotate_x(0.9063078, 0.42261827)
+    view = translate(0.0, 0.0, -3.2)
+    outs = []
+    for c, s in ((1.0, 0.0), (0.8660254, 0.5), (0.5, 0.8660254)):
+        model = mat_mul(rotate_y(c, s), rx)
+        mvp = mat_mul(PROJ, mat_mul(view, model))
+        words = list(mvp) + list(model) + [light[0], light[1], light[2], F(0), F(1.0), F(0.9), F(0.8), F(1.0)]
+        binds = Binds({0: {0: ('buf', np.array(words, dtype=np.float32)), 1: ('tex', tex), 2: ('samp', samp)}})
+        t, dt = Tex(64, 64, 'Rgba8'), Tex(64, 64, 'Depth32F')
+        run([(t, 'Clear', c4(0.05, 0.07, 0.12, 1.0), True)], (dt, 'Clear', F(1.0), True),
+            [Draw(pl, {0: (cube_vertices(), 0)}, binds=binds, ibuf=(cube_indices(), 'U16', 0), indexed=True, count=36, target_wh=(64, 64))])
+        outs.append(to_bytes('Rgba8', t.d))
+    return 'cube', outs
+
+
+def scene_crowd():
+    tex = unorm_tex(8, 8, checker_raw())
+    samp = {'u': 'Clamp', 'v': 'Clamp', 'filter': 'Linear', 'compare': None}
+    vp = mat_mul(PROJ, mat_mul(translate(0.0, 0.0, -9.0), rotate_x(0.9659258, -0.25881904)))
+    headings = [(1.0, 0.0), (0.8660254, 0.5), (0.5, 0.8660254), (0.0, 1.0)]
+    mvps, models, tints = [], [], []
+    for i in range(64):
+        gx = F(i % 8) - F(3.5)
+        gy = F(i // 8) - F(3.5)
+        h = headings[i % 4]
+        model = mat_mul(translate(gx * F(0.9), gy * F(0.9), 0.0), mat_mul(rotate_y(h[0], h[1]), scale(0.35, 0.35, 0.35)))
+        mvps += mat_mul(vp, model)
+        models += model
+        tints += [F(0.6) + F(0.4) * F((i * 5) % 7) / F(6), F(0.6) + F(0.4) * F((i * 3) % 5) / F(4), F(0.6) + F(0.4) * F((i * 2) % 3) / F(2), F(1)]
+    arr = lambda xs: ('buf', np.array(xs, dtype=np.float32))
+    binds = Binds({0: {0: arr(mvps), 1: arr(models), 2: arr(tints), 3: ('tex', tex), 4: ('samp', samp)}})
+    light = normalize3((F(0.3), F(0.8), F(0.5)))
+
+    def vs(v, b):
+        p, n = v['attrs'][0], v['attrs'][1]
+        i = v['instance_index']
+        return mat_vec(b.mat4(0, 0, i), (p[0], p[1], p[2], F(1))), [v['attrs'][2], mat_vec(b.mat4(0, 1, i), (n[0], n[1], n[2], F(0))), b.vec4(0, 2, i)]
+
+    def fs(f, b):
+        uv, nn, tt = f['v'][0], f['v'][1], f['v'][2]
+        t = b.sample(0, 3, 4, (uv[0], uv[1]))
+        n = normalize3((nn[0], nn[1], nn[2]))
+        k = F(0.25) + F(0.75) * saturate((n[0] * light[0] + n[1] * light[1]) + n[2] * light[2])
+        return False, [(t[0] * k * tt[0], t[1] * k * tt[1], t[2] * k * tt[2], F(1.0))]
+    pl = pipeline(vs, fs, [CUBE_LAYOUT], 3, cull='Back', targets=[replace_target()], depth=(True, 'Less'))
+    t, dt = Tex(96, 96, 'Rgba8'), Tex(96, 96, 'Depth32F')
+    run([(t, 'Clear', c4(0.05, 0.07, 0.12, 1.0), True)], (dt, 'Clear', F(1.0), True),
+        [Draw(pl, {0: (cube_vertices(), 0)}, binds=binds, ibuf=(cube_indices(), 'U16', 0), indexed=True, count=36, instances=64, target_wh=(96, 96))])
+    return 'crowd', [to_bytes('Rgba8', t.d)]
+
+
 def all_scenes():
     return [scene_gradient(), scene_perspective(), scene_depth('Depth32F'), scene_depth('Depth16'), scene_culling(), scene_instances(),
-            scene_blend('Rgba8'), scene_blend('Rgba16F'), scene_sampling(), scene_formats(), scene_shadow()]
+            scene_blend('Rgba8'), scene_blend('Rgba16F'), scene_sampling(), scene_formats(), scene_shadow(), scene_cube(), scene_crowd()]
+
+
+def sheets(scenes):
+    """The pictures `main.sq png` writes, as name -> (width, height, RGBA bytes): the three cube frames side by side and the crowd."""
+    out = {}
+    for name, outs in scenes:
+        if name == 'cube':
+            rows = [b''.join(o[y * 256:(y + 1) * 256] for o in outs) for y in range(64)]
+            out['cube'] = (192, 64, b''.join(rows))
+        elif name == 'crowd':
+            out['crowd'] = (96, 96, outs[0])
+    return out
 
 
 def png_bytes(w, h, rgba):
@@ -835,13 +1003,18 @@ def main():
     args = sys.argv[1:]
     if args[:1] == ['png']:
         import os
-        for name, outs in all_scenes():
-            if name.startswith(('cube', 'crowd')) or name in ('gradient', 'sampling', 'shadow', 'blend8', 'depth32'):
-                t = outs[0]
-                w = {'gradient': 32, 'sampling': 64, 'shadow': 48, 'blend8': 60, 'depth32': 40}.get(name)
-                if w:
-                    open(os.path.join(args[1], name + '.png'), 'wb').write(png_bytes(w, len(t) // 4 // w, t))
+        for name, (w, h, rgba) in sheets(all_scenes()).items():
+            open(os.path.join(args[1], name + '.png'), 'wb').write(png_bytes(w, h, rgba))
         return
+    if args[:1] == ['verify']:
+        import os
+        bad = 0
+        for name, (w, h, rgba) in sheets(all_scenes()).items():
+            gw, gh, grgba = png_decode(open(os.path.join(args[1], name + '.png'), 'rb').read())
+            same = (gw, gh) == (w, h) and grgba == rgba
+            print('golden %s %dx%d %s' % (name, w, h, 'matches the mirror' if same else 'DIFFERS from the mirror'))
+            bad += 0 if same else 1
+        sys.exit(1 if bad else 0)
     for name, outs in all_scenes():
         for i, b in enumerate(outs):
             print(line(name, i, b))

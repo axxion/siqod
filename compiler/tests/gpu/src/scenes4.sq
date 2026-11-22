@@ -1,0 +1,191 @@
+// The golden scenes of `std.gpu` on `gpu.soft` that carry the stage's exit picture (5.9g1, slice 4): a lit, textured cube at three angles (uniform buffer,
+// index buffer, bilinear sampled texture, depth test, back-face culling) and a crowd of 64 cubes drawn in one instanced call whose matrices and tints are in
+// storage buffers (the way the character crowd of `docs/gpu-design.md` reads its bone matrices). Angles come as literal cosine and sine pairs: the scenes use
+// `+ - * / sqrt` only, so the Python mirror (numpy `float32`) is exact. `main.sq png DIR` writes the pictures as PNG files, the goldens in `golden/`.
+use pkg.scenes
+
+// The six faces of a cube: normal, u axis, v axis (u x v = normal), so that corners (-1,-1), (1,-1), (-1,1), (1,1) of a face are counter-clockwise seen from outside.
+fn faces()->List[List[Int]]{
+[[1,0,0,0,0,-1,0,1,0],[-1,0,0,0,0,1,0,1,0],[0,1,0,1,0,0,0,0,-1],[0,-1,0,1,0,0,0,0,1],[0,0,1,1,0,0,0,1,0],[0,0,-1,-1,0,0,0,1,0]]
+}
+/// A cube of half size 0.8: 24 vertices of position (3 floats), normal (3) and uv (2), and 36 `U16` indices.
+pub fn cube_vertices()->List[F32]{
+var out:List[F32]=[]
+for f in scenes4.faces(){
+for k in 0..4{
+let su=if k%2==0{-1}else{1}
+let sv=if k<2{-1}else{1}
+for c in 0..3{
+out.push((f[c]+su*f[3+c]+sv*f[6+c]).to[F32]()*0.8)
+}
+for c in 0..3{
+out.push(f[c].to[F32]())
+}
+out.push((su+1).to[F32]()*0.5)
+out.push((1-sv).to[F32]()*0.5)
+}
+}
+out
+}
+pub fn cube_indices()->List[Int]{
+var out:List[Int]=[]
+for f in 0..6{
+let b=f*4
+for i in [0,1,2,2,1,3]{
+out.push(b+i)
+}
+}
+out
+}
+/// An 8 by 8 texture: a checker of 2-texel squares in two colours, brightened along x.
+pub fn checker_bytes()->Bytes{
+var raw:List[Int]=[]
+for y in 0..8{
+for x in 0..8{
+if(x/2+y/2)%2==0{
+raw.push(200+x*7)
+raw.push(170+x*5)
+raw.push(40)
+}else{
+raw.push(50)
+raw.push(80+x*6)
+raw.push(190-y*8)
+}
+raw.push(255)
+}
+}
+Bytes.of(raw)
+}
+fn cube_vs(v:gpu.VertexIn,b:gpu.Binds)->gpu.VertexOut{
+let p=v.attrs[0]
+let n=v.attrs[1]
+let mvp=b.mat4(0,0,0)
+let model=b.mat4(0,0,1)
+gpu.VertexOut{pos:mvp.mul_vec(gpu.v4(p.x,p.y,p.z,1.0)),v:[v.attrs[2],model.mul_vec(gpu.v4(n.x,n.y,n.z,0.0))]}
+}
+fn cube_fs(f:gpu.FragIn,b:gpu.Binds)->gpu.FragOut{
+let tex=b.sample(0,1,2,f.v[0].xy())
+let n=f.v[1].xyz().normalize()
+let l=b.vec4(0,0,8).xyz()
+let k=0.25+0.75*gpu.saturate(n.dot(l))
+let tint=b.vec4(0,0,9)
+gpu.color(gpu.v4(tex.x*k*tint.x,tex.y*k*tint.y,tex.z*k*tint.z,1.0))
+}
+fn cube_layout()->gpu.VertexLayout{
+gpu.VertexLayout{stride:32,step:gpu.Step.PerVertex,attrs:[scenes.vattr(0,0,gpu.VFormat.Float32x3),scenes.vattr(1,12,gpu.VFormat.Float32x3),scenes.vattr(2,24,gpu.VFormat.Float32x2)]}
+}
+fn proj()->gpu.Mat4{
+gpu.Mat4.perspective(2.4142137,1.0,0.5,10.0)
+}
+/// The cube at three angles (30 degree steps about y, 25 degrees about x), 64 by 64, one command buffer per frame; each frame's colour is read back.
+pub fn cube(dev:gpu.Device)->scenes.Scene!gpu!async{
+let q=dev.queue()
+let tex=scenes.rt(dev,8,8,gpu.Format.Rgba8)
+scenes.expect(q.write_texture(tex,scenes4.checker_bytes()))
+let samp=scenes.expect(dev.create_sampler(gpu.SamplerDesc{address_u:gpu.Address.Repeat,address_v:gpu.Address.Repeat,mag:gpu.Filter.Linear,min:gpu.Filter.Linear,compare:none,label:""}))
+let ub=scenes.expect(dev.create_buffer(160,gpu.UNIFORM|gpu.COPY_DST,"uniforms"))
+let lay=[gpu.LayoutEntry{binding:0,kind:gpu.BindKind.Uniform},gpu.LayoutEntry{binding:1,kind:gpu.BindKind.Texture},gpu.LayoutEntry{binding:2,kind:gpu.BindKind.Sampler}]
+let bg=scenes.expect(dev.create_bind_group(lay,[gpu.BindEntry{binding:0,res:gpu.Resource.Uniform(ub)},gpu.BindEntry{binding:1,res:gpu.Resource.Sampled(tex)},gpu.BindEntry{binding:2,res:gpu.Resource.Samp(samp)}]))
+let vb=scenes.vbuf(dev,scenes4.cube_vertices())
+let ib=scenes.expect(dev.create_buffer_with(gpu.INDEX,gpu.u16s(scenes4.cube_indices()),"cube indices"))
+let pl=scenes.pipeline(dev,scenes4.cube_vs,some(scenes4.cube_fs),[scenes4.cube_layout()],2,gpu.Topology.TriangleList,gpu.Cull.Back,gpu.FrontFace.Ccw,[gpu.ColorTarget.replace(gpu.Format.Rgba8)],some(gpu.DepthState{format:gpu.Format.Depth32F,write:true,compare:gpu.Compare.Less}),[lay])
+let light=gpu.v3(0.5,0.8,0.33).normalize()
+let rx=gpu.Mat4.rotate_x(0.9063078,0.42261827)
+let view=gpu.Mat4.translate(0.0,0.0,-3.2)
+var outs:List[Bytes]=[]
+let angles=[(1.0,0.0),(0.8660254,0.5),(0.5,0.8660254)]
+for a in angles{
+let model=gpu.Mat4.rotate_y(a.0,a.1).mul_mat(rx)
+let mvp=scenes4.proj().mul_mat(view.mul_mat(model))
+var words=mvp.to_list()
+for w in model.to_list(){
+words.push(w)
+}
+words.push(light.x)
+words.push(light.y)
+words.push(light.z)
+words.push(0.0)
+words.push(1.0)
+words.push(0.9)
+words.push(0.8)
+words.push(1.0)
+scenes.expect(q.write_buffer(ub,0,gpu.f32s(words)))
+let t=scenes.rt(dev,64,64,gpu.Format.Rgba8)
+let dt=scenes.rt(dev,64,64,gpu.Format.Depth32F)
+var e=dev.encoder()
+var p=e.begin_pass(gpu.PassDesc{label:"cube",colors:[gpu.ColorAttach.clear(t,gpu.v4(0.05,0.07,0.12,1.0))],depth:some(gpu.DepthAttach.clear(dt,1.0))})
+p.set_pipeline(pl)
+p.set_vertex_buffer(0,vb,0)
+p.set_index_buffer(ib,gpu.IndexFormat.U16,0)
+p.set_bind_group(0,bg)
+p.draw_indexed(36,1,0,0,0)
+e.end_pass(own p)
+scenes.submit(dev,e)
+outs.push(scenes.read(dev,t))
+}
+scenes.Scene{name:"cube",outs:outs}
+}
+fn crowd_vs(v:gpu.VertexIn,b:gpu.Binds)->gpu.VertexOut{
+let p=v.attrs[0]
+let n=v.attrs[1]
+let i=v.instance_index
+gpu.VertexOut{pos:b.mat4(0,0,i).mul_vec(gpu.v4(p.x,p.y,p.z,1.0)),v:[v.attrs[2],b.mat4(0,1,i).mul_vec(gpu.v4(n.x,n.y,n.z,0.0)),b.vec4(0,2,i)]}
+}
+fn crowd_fs(f:gpu.FragIn,b:gpu.Binds)->gpu.FragOut{
+let tex=b.sample(0,3,4,f.v[0].xy())
+let n=f.v[1].xyz().normalize()
+let k=0.25+0.75*gpu.saturate(n.dot(gpu.v3(0.3,0.8,0.5).normalize()))
+let t=f.v[2]
+gpu.color(gpu.v4(tex.x*k*t.x,tex.y*k*t.y,tex.z*k*t.z,1.0))
+}
+/// 64 cubes (an 8 by 8 grid, four heading angles) in one instanced draw: a matrix, a normal matrix and a tint per instance in storage buffers read by the
+/// vertex stage through `instance_index`; 96 by 96 with a depth test.
+pub fn crowd(dev:gpu.Device)->scenes.Scene!gpu!async{
+let q=dev.queue()
+let tex=scenes.rt(dev,8,8,gpu.Format.Rgba8)
+scenes.expect(q.write_texture(tex,scenes4.checker_bytes()))
+let samp=scenes.expect(dev.create_sampler(gpu.SamplerDesc.bilinear()))
+let vp=scenes4.proj().mul_mat(gpu.Mat4.translate(0.0,0.0,-9.0).mul_mat(gpu.Mat4.rotate_x(0.9659258,-0.25881904)))
+let headings=[(1.0,0.0),(0.8660254,0.5),(0.5,0.8660254),(0.0,1.0)]
+var mvps:List[F32]=[]
+var models:List[F32]=[]
+var tints:List[F32]=[]
+for i in 0..64{
+let gx=(i%8).to[F32]()-3.5
+let gy=(i/8).to[F32]()-3.5
+let h=headings[i%4]
+let model=gpu.Mat4.translate(gx*0.9,gy*0.9,0.0).mul_mat(gpu.Mat4.rotate_y(h.0,h.1).mul_mat(gpu.Mat4.scale(0.35,0.35,0.35)))
+for w in vp.mul_mat(model).to_list(){
+mvps.push(w)
+}
+for w in model.to_list(){
+models.push(w)
+}
+tints.push(0.6+0.4*((i*5)%7).to[F32]()/6.0)
+tints.push(0.6+0.4*((i*3)%5).to[F32]()/4.0)
+tints.push(0.6+0.4*((i*2)%3).to[F32]()/2.0)
+tints.push(1.0)
+}
+let sb=|xs:List[F32]|scenes.expect(dev.create_buffer_with(gpu.STORAGE,gpu.f32s(xs),"instances"))
+let lay=[gpu.LayoutEntry{binding:0,kind:gpu.BindKind.Storage},gpu.LayoutEntry{binding:1,kind:gpu.BindKind.Storage},gpu.LayoutEntry{binding:2,kind:gpu.BindKind.Storage},gpu.LayoutEntry{binding:3,kind:gpu.BindKind.Texture},gpu.LayoutEntry{binding:4,kind:gpu.BindKind.Sampler}]
+let bg=scenes.expect(dev.create_bind_group(lay,[gpu.BindEntry{binding:0,res:gpu.Resource.Storage(sb(mvps))},gpu.BindEntry{binding:1,res:gpu.Resource.Storage(sb(models))},gpu.BindEntry{binding:2,res:gpu.Resource.Storage(sb(tints))},gpu.BindEntry{binding:3,res:gpu.Resource.Sampled(tex)},gpu.BindEntry{binding:4,res:gpu.Resource.Samp(samp)}]))
+let vb=scenes.vbuf(dev,scenes4.cube_vertices())
+let ib=scenes.expect(dev.create_buffer_with(gpu.INDEX,gpu.u16s(scenes4.cube_indices()),"cube indices"))
+let pl=scenes.pipeline(dev,scenes4.crowd_vs,some(scenes4.crowd_fs),[scenes4.cube_layout()],3,gpu.Topology.TriangleList,gpu.Cull.Back,gpu.FrontFace.Ccw,[gpu.ColorTarget.replace(gpu.Format.Rgba8)],some(gpu.DepthState{format:gpu.Format.Depth32F,write:true,compare:gpu.Compare.Less}),[lay])
+let t=scenes.rt(dev,96,96,gpu.Format.Rgba8)
+let dt=scenes.rt(dev,96,96,gpu.Format.Depth32F)
+var e=dev.encoder()
+var p=e.begin_pass(gpu.PassDesc{label:"crowd",colors:[gpu.ColorAttach.clear(t,gpu.v4(0.05,0.07,0.12,1.0))],depth:some(gpu.DepthAttach.clear(dt,1.0))})
+p.set_pipeline(pl)
+p.set_vertex_buffer(0,vb,0)
+p.set_index_buffer(ib,gpu.IndexFormat.U16,0)
+p.set_bind_group(0,bg)
+p.draw_indexed(36,64,0,0,0)
+e.end_pass(own p)
+scenes.submit(dev,e)
+scenes.Scene{name:"crowd",outs:[scenes.read(dev,t)]}
+}
+/// All the scenes of this stage.
+pub fn all(dev:gpu.Device)->List[scenes.Scene]!gpu!async{
+[scenes4.cube(dev),scenes4.crowd(dev)]
+}

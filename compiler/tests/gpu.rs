@@ -93,12 +93,37 @@ fn the_scenes_are_the_same_natively_for_every_number_of_threads() {
     let exe = dir.join(if cfg!(windows) { "gpu.exe" } else { "gpu" });
     let o = common::siq_in(&dir, &["build", "src/main.sq", "-o", &exe.to_string_lossy(), "--check-leaks"]);
     assert_eq!(o.status, 0, "{}", o.stderr);
+    let png_exe = dir.join(if cfg!(windows) { "gpu_png.exe" } else { "gpu_png" });
+    let o = common::siq_in(&dir, &["build", "src/png_main.sq", "-o", &png_exe.to_string_lossy(), "--check-leaks"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
     for threads in ["1", "2", "8"] {
         let ran = common::output_within(Command::new(&exe).env("SIQ_THREADS", threads)).unwrap();
         assert_eq!((ran.status.code(), String::from_utf8_lossy(&ran.stderr).into_owned()), (Some(0), String::new()), "{threads} threads");
         assert_lines(&common::text(&ran.stdout), &format!("native, {threads} threads"));
+        // The pictures are the golden PNG files, byte for byte, whatever the number of threads.
+        let out = dir.join(format!("png{threads}"));
+        std::fs::create_dir_all(&out).unwrap();
+        let ran = common::output_within(Command::new(&png_exe).arg(&out).env("SIQ_THREADS", threads)).unwrap();
+        assert_eq!((ran.status.code(), String::from_utf8_lossy(&ran.stderr).into_owned()), (Some(0), String::new()), "{threads} threads");
+        for name in ["cube.png", "crowd.png"] {
+            let want = std::fs::read(common::root().join("compiler/tests/gpu/golden").join(name)).unwrap();
+            assert!(std::fs::read(out.join(name)).unwrap() == want, "{name} of {threads} threads is not the golden PNG (an update is a decision, reviewed as an image)");
+        }
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The golden PNG files are what the Python mirror draws, pixel for pixel (the mirror decodes them itself).
+#[test]
+fn the_golden_pictures_are_the_mirrors() {
+    let root = common::root().join("compiler/tests/gpu");
+    let python = ["python", "python3"].iter().find(|p| Command::new(p).arg("-c").arg("import numpy").output().is_ok_and(|o| o.status.success()));
+    let Some(python) = python else {
+        eprintln!("skipped: no Python with numpy");
+        return;
+    };
+    let o = Command::new(python).arg("-I").arg(root.join("tools/golden_gpu.py")).arg("verify").arg(root.join("golden")).output().unwrap();
+    assert!(o.status.success(), "{}{}", common::text(&o.stdout), String::from_utf8_lossy(&o.stderr));
 }
 
 /// The command that runs a `wasm` module (the module's path follows it), if there is one: `SIQOD_WASMTIME`, `wasmtime`, or node's `wasi`.
