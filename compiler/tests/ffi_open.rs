@@ -34,3 +34,28 @@ fn an_access_outside_the_image_traps() {
     assert_eq!(common::text(&ran.stdout), "1.0\n");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn contains(haystack: &[u8], needle: &str) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle.as_bytes())
+}
+
+/// Each target links the library of its own loader and no other: `libdl.so.2` on Linux, libSystem on a Mac, `kernel32` on Windows
+/// (an import is named by its symbol, so a second `dlopen` block once gave the Linux program libSystem, and a Mac one libdl).
+#[test]
+fn each_target_imports_only_its_own_loader() {
+    let dir = common::scratch("ffi-imports");
+    std::fs::write(dir.join("t.sq"), "use std.io\nuse std.ffi\npub fn main() !io !ffi !unsafe {\n    match ffi.open(\"m\") {\n        ok(l) => {\n            io.print(\"{l.symbol(\"cos\").is_some()}\")\n            l.close()\n        }\n        err(e) => io.print(e)\n    }\n}\n").unwrap();
+    for (target, kernel32, libdl, libsystem) in [("windows", true, false, false), ("linux", false, true, false), ("linux-arm64", false, true, false), ("macos", false, false, true)] {
+        let out = dir.join(format!("out-{target}"));
+        let o = common::siq_in(&dir, &["build", "t.sq", "--target", target, "-o", out.to_str().unwrap()]);
+        assert_eq!(o.status, 0, "{target}: {}{}", o.stdout, o.stderr);
+        let bytes = std::fs::read(&out).unwrap();
+        assert_eq!(contains(&bytes, "kernel32") && contains(&bytes, "LoadLibraryA"), kernel32, "{target}: kernel32");
+        assert_eq!(contains(&bytes, "libdl.so.2") && contains(&bytes, "dlopen"), libdl, "{target}: libdl");
+        assert_eq!(contains(&bytes, "libSystem.B.dylib") && contains(&bytes, "dlopen"), libsystem, "{target}: libSystem");
+        assert!(libdl || !contains(&bytes, "libdl"), "{target}: libdl");
+        assert!(libsystem || !contains(&bytes, "libSystem"), "{target}: libSystem");
+        assert!(kernel32 || !contains(&bytes, "kernel32"), "{target}: kernel32");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
