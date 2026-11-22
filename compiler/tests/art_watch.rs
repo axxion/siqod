@@ -64,6 +64,7 @@ pub fn main() !io !fs !time {
     io.print("idle again: {w.poll(6)}")
     var s = asset_fs.Watcher.new(1000).watch("a", "art/a.txt")
     s.prime()
+    pause()
     fs.write_text("art/a.txt", "four!").unwrap()
     io.print("first look is at once: {s.poll(10)}")
     fs.write_text("art/a.txt", "five!!").unwrap()
