@@ -67,7 +67,7 @@ fn submitting_needs_the_gpu_effect_and_no_other() {
 ";
     std::fs::write(dir.join("src/ok_effect.sq"), ok).unwrap();
     let o = common::siq_in(&dir, &["check", "src/ok_effect.sq"]);
-    assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
+    assert_eq!((o.status, o.stderr.trim()), (0, "ok"), "{}", o.stdout);
     let bad = "pub fn go(q: gpu.Queue, cbs: List[gpu.CommandBuffer]) -> Res[Unit, gpu.Err] !io {
     q.submit(cbs)
 }
