@@ -43,51 +43,46 @@ GPU002: buffer `odd`: size 10 must be a multiple of 4; round it up
 
 ## Model
 
-- `gpu.soft()` and `gpu.null()` give a `gpu.Device` (`Res`, `!gpu`). A resource is a handle (`gpu.Buffer`, `gpu.Texture`, `gpu.Sampler`, `gpu.BindGroup`, `gpu.RenderPipeline`, `gpu.QuerySet`): copies share the object; `destroy()` on a buffer or texture makes a later submit that uses it fail with GPU040. Resources of another device are refused (GPU010).
-- Every creation returns `Res[_, gpu.Err]`; `err.code` is `GPUnnn`, `err.text()` names what to change. Recording never fails at the call: `enc.finish()` (and `end_pass`) gives the first error recorded, as in WebGPU.
-- `dev.create_buffer(size, usage, label)`, `create_buffer_with(usage, bytes, label)`, `create_texture(w, h, format, usage, label)`, `create_sampler(desc)`, `create_bind_group(layout, entries)`, `create_render_pipeline(desc)`, `create_compute_pipeline(desc)`, `create_query_set(n)`. Usage bits: `VERTEX INDEX UNIFORM STORAGE COPY_SRC COPY_DST` (buffers), `SAMPLE TARGET COPY_SRC COPY_DST` (textures). Textures have one mip level, one layer, one sample.
-- Bytes in and out: `gpu.f32s`, `u32s`, `u16s` make `Bytes`; `gpu.read_f32s`, `read_u64s` read them. `q = dev.queue()`: `write_buffer(buf, offset, bytes)`, `write_texture(tex, bytes)` (tight rows), `read_buffer(buf, offset, size)`, `read_texture(tex)` (the bytes of the format, top row first), `submit([command buffers])` (each once: GPU041).
-- Commands: `var enc = dev.encoder()`; `var pass = enc.begin_pass(gpu.PassDesc { label, colors: [gpu.ColorAttach.clear(tex, colour)], depth: some(gpu.DepthAttach.clear(tex, 1.0)) })`; `pass.set_pipeline`, `set_vertex_buffer(slot, buf, offset)`, `set_index_buffer(buf, fmt, offset)`, `set_bind_group(i, group)`, `set_viewport`, `set_scissor`, `set_blend_constant`, `draw(vertices, instances, first_vertex, first_instance)`, `draw_indexed(indices, instances, first_index, base_vertex, first_instance)`; `enc.end_pass(own pass)`; `copy_buffer_to_buffer`, `copy_texture_to_buffer` and `copy_buffer_to_texture` (rows a multiple of 256 bytes), `write_timestamp(qs, i)`, `resolve_query_set(qs, first, count, buf, offset)`; compute passes `begin_compute_pass`, `dispatch(x, y, z)`.
-- `gpu.soft` timestamps count work (vertex stage runs plus fragment stage runs, cumulative), not time, so they are the same on every run; `gpu.null` writes zeros.
+- `gpu.soft()` and `gpu.null()` give a `gpu.Device` (`Res`, `!gpu`). Resources (`Buffer`, `Texture`, `Sampler`, `BindGroup`, `RenderPipeline`, `QuerySet`) are handles: copies share the object; `destroy()` makes a later submit that uses it fail (GPU040).
+- Creation and queue calls give `Res[_, gpu.Err]` (`err.code` is `GPUnnn`, `err.text()` says what to change). Recording never fails at the call: `enc.finish()` and `end_pass` give the first error recorded, as in WebGPU.
+- `dev.create_buffer(size, usage, label)`, `create_buffer_with(usage, bytes, label)`, `create_texture(w, h, format, usage, label)`, `create_sampler(desc)`, `create_bind_group(layout, entries)`, `create_render_pipeline(desc)`, `create_compute_pipeline(desc)`, `create_query_set(n)`. Usage bits: `VERTEX INDEX UNIFORM STORAGE COPY_SRC COPY_DST` (buffers), `SAMPLE TARGET COPY_SRC COPY_DST` (textures; one mip level, one layer, one sample).
+- Bytes: `gpu.f32s`, `u32s`, `u16s` make them, `read_f32s`, `read_u64s` read them. `q = dev.queue()`: `write_buffer`, `write_texture` (tight rows), `read_buffer`, `read_texture`, `submit([command buffers])` (each once; `!gpu !async`).
+- Commands: `var enc = dev.encoder()`; `var pass = enc.begin_pass(gpu.PassDesc { label, colors: [gpu.ColorAttach.clear(tex, c)], depth: some(gpu.DepthAttach.clear(tex, 1.0)) })`; `pass.set_pipeline`, `set_vertex_buffer`, `set_index_buffer`, `set_bind_group`, `set_viewport`, `set_scissor`, `set_blend_constant`, `draw`, `draw_indexed`; `enc.end_pass(own pass)`; copies (rows a multiple of 256 bytes), `write_timestamp`, `resolve_query_set`; `begin_compute_pass`, `dispatch`. `gpu.soft` timestamps count work (vertex plus fragment stage runs), `gpu.null` writes zeros.
 
-## Formats
+## Formats and pipelines
 
-`R8 Rg8 Rgba8` (unsigned normalised), `R16F Rg16F Rgba16F` (half), `R32F Rg32F Rgba32F`, and the depth formats `Depth16` (normalised) and `Depth32F`. A texel is stored as exactly what the format holds (a half is the nearest half, round to nearest even; a normalised value is `floor(clamp(v, 0, 1) * 255 + 0.5)`); the bytes of `read_texture` are WebGPU's, little endian. The 32-bit float formats are not blendable (GPU034).
+`R8 Rg8 Rgba8` (normalised), `R16F Rg16F Rgba16F`, `R32F Rg32F Rgba32F`, `Depth16`, `Depth32F`; a texel is stored as exactly what the format holds (half: nearest even; normalised: `floor(clamp(v, 0, 1) * 255 + 0.5)`), bytes are WebGPU's; 32-bit float formats are not blendable.
 
-## Pipelines as data
-
-`gpu.RenderPipelineDesc { label, vertex, fragment: Opt, buffers: [gpu.VertexLayout], varyings, topology, cull, front, targets: [gpu.ColorTarget], depth: Opt[gpu.DepthState], layouts }`. A `VertexLayout { stride, step, attrs }` feeds shader locations from a buffer (`Float32`, `Float32x2/x3/x4`, `Unorm8x4`, `Uint32`, `Sint32`; per vertex or per instance). A `ColorTarget` has a format, an optional `gpu.BlendState` (`gpu.BlendState.alpha()`, `additive()`, `premultiplied()` or your own factors and operations) and a write mask. `layouts` are the bind group layouts by group index (`gpu.LayoutEntry { binding, kind }`, kinds `Uniform Storage Texture DepthTexture Sampler Comparison`); a draw needs a bind group of that layout for each. A depth-only pipeline has `fragment: none` and no targets.
+`gpu.RenderPipelineDesc { label, vertex, fragment: Opt, buffers, varyings, topology, cull, front, targets, depth, layouts }`. A `VertexLayout { stride, step, attrs }` feeds locations (`Float32`, `Float32x2/x3/x4`, `Unorm8x4`, `Uint32`, `Sint32`; per vertex or instance). A `ColorTarget` has a format, an optional `gpu.BlendState` (`alpha()`, `additive()`, `premultiplied()` or your own) and a write mask. `layouts` are bind group layouts by group (`gpu.LayoutEntry { binding, kind }`). Depth-only: `fragment: none`, no targets.
 
 ## The shader subset (what 5.9g2 will compile)
 
-A stage is a pure function (no effects, nothing mutable captured) from its input struct and `gpu.Binds` to its output struct:
+A stage is a pure function (no effects, nothing mutable captured):
 
-- **Vertex**: `fn(gpu.VertexIn, gpu.Binds) -> gpu.VertexOut`. `VertexIn { vertex_index, instance_index, attrs: List[Vec4] }` (`attrs[l]` is location `l`; missing components are 0, 0, 0, 1); `VertexOut { pos: Vec4, v: List[Vec4] }` (clip space: x and y in `-w` to `w`, z in `0` to `w`; `v` the varyings).
-- **Fragment**: `fn(gpu.FragIn, gpu.Binds) -> gpu.FragOut`. `FragIn { frag_coord: Vec4 (pixel centre x, y, depth, 1/w), front_facing, v }` (perspective-correct varyings); results `gpu.color(c)`, `gpu.colors([c0, c1, ..])` (one per target) or `gpu.discard()`.
-- **Compute**: `fn(gpu.ComputeIn, gpu.Binds) -> List[gpu.Store]`; a `Store { group, binding, index, value }` writes four words of a storage buffer after the dispatch (the stage reads the buffers as they were when it started).
-- **Values**: `F32`, `Int` (shader `I32`/`U32`), `Bool`, `gpu.Vec2/Vec3/Vec4` (`F32` fields, `+ - *`, `dot`, `cross`, `normalize`, `mix`, `xyz`), `gpu.Mat4` (row-major, `m * v`, `m * n`, `translate scale rotate_x rotate_y perspective ortho`; trigonometry is not in the subset, pass cosine and sine). Lists of a fixed literal length for varyings and colours. Control flow: `let`, `var`, `if`, `match` on enums without payloads, `for` over ranges, `while`, `return`. Not allowed: heap data that grows, `Str`, `Map`, recursion, effects, unbounded loops on data.
-- **Binds** (`b`): `b.f32(group, binding, word)`, `b.vec4(group, binding, i)`, `b.mat4(group, binding, i)`, `b.u32(...)` read uniform and storage buffers (0 outside); `b.sample(group, tex, sampler, uv)`, `b.sample_compare(group, tex, sampler, uv, reference)`, `b.load(group, tex, x, y)`, `b.dimensions(group, tex)` read textures.
-- **Limits in G1**: no derivatives (`dpdx`), so no mip levels (a sampler uses its `mag` filter and level 0); no multisampling; no stencil; no depth bias; no line or point topology; a triangle with a snapped coordinate beyond 2^26 (in 1/256 pixels) is dropped (guard band); triangles are clipped against `z >= 0` and `w >= 2^-16`, the far plane is a per-pixel depth range test.
+- **Vertex** `fn(gpu.VertexIn, gpu.Binds) -> gpu.VertexOut`: `VertexIn { vertex_index, instance_index, attrs }` (`attrs[l]` is location `l`, missing components 0, 0, 0, 1); `VertexOut { pos, v }` (clip space, z in 0 to w; `v` the varyings).
+- **Fragment** `fn(gpu.FragIn, gpu.Binds) -> gpu.FragOut`: `FragIn { frag_coord, front_facing, v }`; results `gpu.color(c)`, `gpu.colors([..])`, `gpu.discard()`.
+- **Compute** `fn(gpu.ComputeIn, gpu.Binds) -> List[gpu.Store]`: a `Store` writes four words of a storage buffer after the dispatch.
+- **Values**: `F32`, `Int`, `Bool`, `gpu.Vec2/3/4` (`+ - *`, `dot`, `cross`, `normalize`, `mix`), `gpu.Mat4` (row-major, `m * v`, `translate scale rotate_x rotate_y perspective ortho`; no trigonometry: pass cosine and sine), lists of a literal length; `let var if match for while return`. Not allowed: growing heap data, `Str`, `Map`, recursion, effects.
+- **Binds** `b`: `f32 vec4 mat4 u32` read uniform and storage buffers (0 outside), `sample`, `sample_compare`, `load`, `dimensions` read textures.
+- **Not in G1**: derivatives and mip levels (level 0, the `mag` filter), multisampling, stencil, depth bias, lines and points.
 
-## What gpu.soft computes (the reference)
+## What gpu.soft computes
 
-- Screen position `sx = x + (cx / w * 0.5 + 0.5) * width`, `sy = y + (0.5 - cy / w * 0.5) * height`, snapped to 1/256 pixel; edge functions in integers at pixel centres; **top-left fill rule** (a pixel centre on a shared edge belongs to exactly one triangle: the edge `a -> b` is top or left when `dy < 0` or `dy == 0 and dx > 0` in y-down pixels, with the triangle ordered so that its area is positive).
-- Weights `float32(edge) / float32(area)`, depth `(l0 z0 + l1 z1) + l2 z2`, varyings `(q0 a + q1 b) + q2 c` with `q_i = p_i / (p0 + p1 + p2)`, `p_i = l_i / w_i`. Front face: counter-clockwise as seen with y up (`FrontFace.Ccw`). The depth test happens before the fragment stage, the depth write after it (a `discard` writes nothing).
-- Blend: per channel `src * sf OP dst * df` with the factors of WebGPU, in `F32`, then the format's rounding; `Min` and `Max` ignore the factors.
-- Sampling: pixel `i` covers `[i / n, (i + 1) / n)`; nearest takes `floor(u * w)`, linear `a * (1 - f) + b * f` along x then y with `f = fract(u * w - 0.5)`; address modes clamp, repeat, mirror. A comparison sampler (`gpu.SamplerDesc.comparison(cmp, linear)`) gives `reference OP stored depth` as 1 or 0, filtered over 2 by 2 texels when linear.
-- Bands: a pass is cut into bands of 16 rows, each drawn by a task of `std.task` over all the draws in order (`SIQ_THREADS`); a pixel's value does not depend on other pixels, so the bytes are the same for 1, 2 or 8 threads. The Python mirror `compiler/tests/gpu/tools/golden_gpu.py` draws the same scenes with `numpy.float32` and agrees to the bit with the interpreter, native code (1, 2, 8 threads) and wasm.
+- Screen position `x + (cx / w * 0.5 + 0.5) * width`, y flipped, snapped to 1/256 pixel; integer edge functions at pixel centres; top-left fill rule (edge `a -> b` is top or left when `dy < 0` or `dy == 0 and dx > 0` in y-down pixels); clipping against `z >= 0` and `w >= 2^-16`, a guard band of 2^26.
+- Weights `float32(edge) / float32(area)`, perspective-correct varyings, `FrontFace.Ccw` as seen with y up; depth test before the fragment stage, write after it.
+- Blend `src * sf OP dst * df` per channel in `F32`, then the format's rounding. Sampling: nearest `floor(u * w)`, linear along x then y with `f = fract(u * w - 0.5)`; clamp, repeat, mirror; a comparison sampler gives `reference OP depth` as 1 or 0 (2 by 2 filtered when linear).
+- Bands: a pass is cut into bands of 16 rows drawn by tasks (`SIQ_THREADS`), so the bytes are the same for 1, 2 or 8 threads. `compiler/tests/gpu/tools/golden_gpu.py` (numpy `float32`) draws the same scenes and agrees to the bit on every target.
 
 ## Error codes
 
 | Code | Meaning |
 |---|---|
-| GPU001 to GPU003 | size outside the limits (buffer up to 256 MiB, texture up to 8192, queries 1 to 64), size not a multiple of 4, usage bits not allowed |
-| GPU010 | a resource of another device (null is 1, soft is 2) |
-| GPU020 to GPU022 | bind group: kind differs from the layout, entry missing or extra, resource lacks the usage |
-| GPU030 to GPU038 | pipeline: layouts (too many groups, a binding twice), stage and target mismatch, too many targets, wrong format kind, not blendable, mask, depth state, varyings, vertex layouts, compute workgroup |
-| GPU040, GPU041, GPU042 | a destroyed resource used, a command buffer submitted twice, the device is lost |
-| GPU050 to GPU053 | pass: no attachment or too many, attachment lacks TARGET or has the wrong format kind, a texture twice, sizes differ |
-| GPU060 to GPU062 | copy and write: usage, range, row bytes |
-| GPU070, GPU071 | timestamp slot or resolve range |
+| GPU001 to 003 | size or usage not allowed (buffer 256 MiB, texture 8192, size a multiple of 4) |
+| GPU010 | resource of another device |
+| GPU020 to 022 | bind group differs from its layout or lacks a usage |
+| GPU030 to 038 | pipeline: layouts, stage and target mismatch, formats, blend, mask, varyings, vertex layouts, workgroup |
+| GPU040 to 042 | destroyed resource, command buffer submitted twice, device lost |
+| GPU050 to 053 | pass attachments |
+| GPU060 to 062, 070, 071 | copies, writes, timestamps |
 | GPU080 | `finish` with a pass not ended |
-| GPU090 to GPU098 | draw: pipeline and attachments differ, vertex or index buffer usage or range, bind group index, viewport or scissor, counts, vertex buffer too small, bind group missing or not of the layout, no pipeline, no index buffer |
+| GPU090 to 098 | draw: state, buffers, bind groups, viewport, counts |
