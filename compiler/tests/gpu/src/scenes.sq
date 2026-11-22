@@ -1,0 +1,189 @@
+// The scenes of the golden tests of `std.gpu` on `gpu.soft` (5.9g1). Each returns the bytes the scene reads back (colour and depth); `main.sq` prints a
+// checksum of each, and `tools/golden_gpu.py` (an independent rasteriser in Python with numpy `float32`) computes the same lines. Every scene is small
+// (up to 64 by 64) so that the interpreter draws it quickly; the shaders are the closures a pipeline takes (`siq topic gpu`).
+pub fn expect[T](r:Res[T,gpu.Err])->T{
+match r{
+ok(v)=>v
+err(e)=>panic(e.text())
+}
+}
+pub fn vattr(loc:Int,off:Int,f:gpu.VFormat)->gpu.VertexAttr{
+gpu.VertexAttr{loc:loc,offset:off,fmt:f}
+}
+pub fn pos_color_layout()->gpu.VertexLayout{
+gpu.VertexLayout{stride:32,step:gpu.Step.PerVertex,attrs:[scenes.vattr(0,0,gpu.VFormat.Float32x4),scenes.vattr(1,16,gpu.VFormat.Float32x4)]}
+}
+pub fn pass_vs(v:gpu.VertexIn,b:gpu.Binds)->gpu.VertexOut{
+gpu.VertexOut{pos:v.attrs[0],v:[v.attrs[1]]}
+}
+pub fn pass_fs(f:gpu.FragIn,b:gpu.Binds)->gpu.FragOut{
+gpu.color(f.v[0])
+}
+pub fn pipeline(dev:gpu.Device,vs:|gpu.VertexIn,gpu.Binds|->gpu.VertexOut,fs:Opt[|gpu.FragIn,gpu.Binds|->gpu.FragOut],bufs:List[gpu.VertexLayout],nvary:Int,topo:gpu.Topology,cull:gpu.Cull,front:gpu.FrontFace,targets:List[gpu.ColorTarget],depth:Opt[gpu.DepthState],layouts:List[List[gpu.LayoutEntry]])->gpu.RenderPipeline!gpu{
+scenes.expect(dev.create_render_pipeline(gpu.RenderPipelineDesc{label:"scene",vertex:vs,fragment:fs,buffers:bufs,varyings:nvary,topology:topo,cull:cull,front:front,targets:targets,depth:depth,layouts:layouts}))
+}
+pub fn simple_pipeline(dev:gpu.Device,fmt:gpu.Format)->gpu.RenderPipeline!gpu{
+scenes.pipeline(dev,scenes.pass_vs,some(scenes.pass_fs),[scenes.pos_color_layout()],1,gpu.Topology.TriangleList,gpu.Cull.Off,gpu.FrontFace.Ccw,[gpu.ColorTarget.replace(fmt)],none,[])
+}
+pub fn vbuf(dev:gpu.Device,xs:List[F32])->gpu.Buffer!gpu{
+scenes.expect(dev.create_buffer_with(gpu.VERTEX|gpu.COPY_DST,gpu.f32s(xs),"vb"))
+}
+pub fn rt(dev:gpu.Device,w:Int,h:Int,f:gpu.Format)->gpu.Texture!gpu{
+scenes.expect(dev.create_texture(w,h,f,gpu.TARGET|gpu.SAMPLE|gpu.COPY_SRC|gpu.COPY_DST,"rt"))
+}
+pub fn submit(dev:gpu.Device,enc:gpu.Encoder)!gpu!async{
+scenes.expect(dev.queue().submit([scenes.expect(enc.finish())]))
+}
+pub fn read(dev:gpu.Device,t:gpu.Texture)->Bytes!gpu{
+scenes.expect(dev.queue().read_texture(t))
+}
+/// A scene: its name and the byte arrays it read back.
+pub struct Scene{
+pub name:Str
+pub outs:List[Bytes]
+}
+pub fn c4(r:F32,g:F32,b:F32,a:F32)->gpu.Vec4{
+gpu.v4(r,g,b,a)
+}
+// A vertex of position and colour: 8 floats.
+pub fn pc(x:F32,y:F32,z:F32,w:F32,r:F32,g:F32,b:F32,a:F32)->List[F32]{
+[x,y,z,w,r,g,b,a]
+}
+pub fn cat(xs:List[List[F32]])->List[F32]{
+var out:List[F32]=[]
+for x in xs{
+for v in x{
+out.push(v)
+}
+}
+out
+}
+/// One triangle with a colour at each corner, 32 by 32.
+pub fn gradient(dev:gpu.Device)->scenes.Scene!gpu!async{
+let t=scenes.rt(dev,32,32,gpu.Format.Rgba8)
+let vb=scenes.vbuf(dev,scenes.cat([scenes.pc(-0.8,-0.7,0.0,1.0,1.0,0.0,0.0,1.0),scenes.pc(0.9,-0.5,0.0,1.0,0.0,1.0,0.0,1.0),scenes.pc(-0.1,0.9,0.0,1.0,0.0,0.0,1.0,1.0)]))
+var e=dev.encoder()
+var p=e.begin_pass(gpu.PassDesc{label:"g",colors:[gpu.ColorAttach.clear(t,scenes.c4(0.1,0.2,0.3,1.0))],depth:none})
+p.set_pipeline(scenes.simple_pipeline(dev,gpu.Format.Rgba8))
+p.set_vertex_buffer(0,vb,0)
+p.draw(3,1,0,0)
+e.end_pass(own p)
+scenes.submit(dev,e)
+scenes.Scene{name:"gradient",outs:[scenes.read(dev,t)]}
+}
+/// The same colours with different `w` at the corners (clip space positions premultiplied by `w`): perspective-correct interpolation.
+pub fn perspective(dev:gpu.Device)->scenes.Scene!gpu!async{
+let t=scenes.rt(dev,32,32,gpu.Format.Rgba8)
+let vb=scenes.vbuf(dev,scenes.cat([scenes.pc(-0.8,-0.7,0.0,1.0,1.0,0.0,0.0,1.0),scenes.pc(1.8,-1.0,0.0,2.0,0.0,1.0,0.0,1.0),scenes.pc(-0.05,0.45,0.0,0.5,0.0,0.0,1.0,1.0)]))
+var e=dev.encoder()
+var p=e.begin_pass(gpu.PassDesc{label:"p",colors:[gpu.ColorAttach.clear(t,scenes.c4(0.0,0.0,0.0,1.0))],depth:none})
+p.set_pipeline(scenes.simple_pipeline(dev,gpu.Format.Rgba8))
+p.set_vertex_buffer(0,vb,0)
+p.draw(3,1,0,0)
+e.end_pass(own p)
+scenes.submit(dev,e)
+scenes.Scene{name:"perspective",outs:[scenes.read(dev,t)]}
+}
+/// Three triangles that cross in depth, with the depth test `Less`, in a 16-bit and a 32-bit float depth buffer: colour and depth are read back.
+pub fn depth(dev:gpu.Device,fmt:gpu.Format)->scenes.Scene!gpu!async{
+let t=scenes.rt(dev,40,40,gpu.Format.Rgba8)
+let dt=scenes.rt(dev,40,40,fmt)
+let vb=scenes.vbuf(dev,scenes.cat([
+scenes.pc(-0.9,-0.8,0.5,1.0,1.0,0.0,0.0,1.0),scenes.pc(0.9,-0.8,0.5,1.0,1.0,0.0,0.0,1.0),scenes.pc(0.0,0.9,0.5,1.0,1.0,0.0,0.0,1.0),
+scenes.pc(-0.7,-0.9,0.2,1.0,0.0,1.0,0.0,1.0),scenes.pc(0.8,-0.2,0.8,1.0,0.0,1.0,0.0,1.0),scenes.pc(-0.6,0.8,0.6,1.0,0.0,1.0,0.0,1.0),
+scenes.pc(-0.3,-0.3,0.9,1.0,0.0,0.0,1.0,1.0),scenes.pc(0.95,-0.9,0.9,1.0,0.0,0.0,1.0,1.0),scenes.pc(0.2,0.95,0.9,1.0,0.0,0.0,1.0,1.0)]))
+let pl=scenes.pipeline(dev,scenes.pass_vs,some(scenes.pass_fs),[scenes.pos_color_layout()],1,gpu.Topology.TriangleList,gpu.Cull.Off,gpu.FrontFace.Ccw,[gpu.ColorTarget.replace(gpu.Format.Rgba8)],some(gpu.DepthState{format:fmt,write:true,compare:gpu.Compare.Less}),[])
+var e=dev.encoder()
+var p=e.begin_pass(gpu.PassDesc{label:"d",colors:[gpu.ColorAttach.clear(t,scenes.c4(0.0,0.0,0.0,1.0))],depth:some(gpu.DepthAttach.clear(dt,1.0))})
+p.set_pipeline(pl)
+p.set_vertex_buffer(0,vb,0)
+p.draw(9,1,0,0)
+e.end_pass(own p)
+scenes.submit(dev,e)
+scenes.Scene{name:if fmt==gpu.Format.Depth16{"depth16"}else{"depth32"},outs:[scenes.read(dev,t),scenes.read(dev,dt)]}
+}
+fn facing_fs(f:gpu.FragIn,b:gpu.Binds)->gpu.FragOut{
+if f.front_facing{
+gpu.color(scenes.c4(0.0,1.0,0.0,1.0))
+}else{
+gpu.color(scenes.c4(1.0,0.0,1.0,1.0))
+}
+}
+/// A triangle strip and triangles of both windings under the three culling modes and both front faces; the fragment stage shows `front_facing`.
+pub fn culling(dev:gpu.Device)->scenes.Scene!gpu!async{
+let t=scenes.rt(dev,48,32,gpu.Format.Rgba8)
+let lay=gpu.VertexLayout{stride:16,step:gpu.Step.PerVertex,attrs:[scenes.vattr(0,0,gpu.VFormat.Float32x4)]}
+let strip=scenes.vbuf(dev,[-0.95,0.1,0.0,1.0,-0.95,0.9,0.0,1.0,-0.6,0.1,0.0,1.0,-0.5,0.9,0.0,1.0,-0.25,0.1,0.0,1.0,-0.15,0.9,0.0,1.0])
+let ccw=scenes.vbuf(dev,[0.0,0.1,0.0,1.0,0.35,0.1,0.0,1.0,0.0,0.9,0.0,1.0])
+let cw=scenes.vbuf(dev,[0.5,0.1,0.0,1.0,0.5,0.9,0.0,1.0,0.9,0.1,0.0,1.0])
+let low_ccw=scenes.vbuf(dev,[-0.95,-0.9,0.0,1.0,-0.6,-0.9,0.0,1.0,-0.95,-0.2,0.0,1.0])
+let low_cw=scenes.vbuf(dev,[-0.5,-0.9,0.0,1.0,-0.5,-0.2,0.0,1.0,-0.15,-0.9,0.0,1.0])
+var e=dev.encoder()
+var p=e.begin_pass(gpu.PassDesc{label:"c",colors:[gpu.ColorAttach.clear(t,scenes.c4(0.0,0.0,0.0,1.0))],depth:none})
+let strip_pl=scenes.pipeline(dev,|v,_b|gpu.VertexOut{pos:v.attrs[0],v:[]},some(scenes.facing_fs),[lay],0,gpu.Topology.TriangleStrip,gpu.Cull.Back,gpu.FrontFace.Cw,[gpu.ColorTarget.replace(gpu.Format.Rgba8)],none,[])
+p.set_pipeline(strip_pl)
+p.set_vertex_buffer(0,strip,0)
+p.draw(6,1,0,0)
+for cull in [gpu.Cull.Back,gpu.Cull.Front,gpu.Cull.Off]{
+let pl=scenes.pipeline(dev,|v,_b|gpu.VertexOut{pos:v.attrs[0],v:[]},some(scenes.facing_fs),[lay],0,gpu.Topology.TriangleList,cull,gpu.FrontFace.Ccw,[gpu.ColorTarget.replace(gpu.Format.Rgba8)],none,[])
+p.set_pipeline(pl)
+p.set_vertex_buffer(0,if cull==gpu.Cull.Back{ccw}else if cull==gpu.Cull.Front{cw}else{ccw},0)
+p.draw(3,1,0,0)
+}
+let plcw=scenes.pipeline(dev,|v,_b|gpu.VertexOut{pos:v.attrs[0],v:[]},some(scenes.facing_fs),[lay],0,gpu.Topology.TriangleList,gpu.Cull.Back,gpu.FrontFace.Cw,[gpu.ColorTarget.replace(gpu.Format.Rgba8)],none,[])
+p.set_pipeline(plcw)
+p.set_vertex_buffer(0,low_ccw,0)
+p.draw(3,1,0,0)
+p.set_vertex_buffer(0,low_cw,0)
+p.draw(3,1,0,0)
+e.end_pass(own p)
+scenes.submit(dev,e)
+scenes.Scene{name:"culling",outs:[scenes.read(dev,t)]}
+}
+fn inst_vs(v:gpu.VertexIn,b:gpu.Binds)->gpu.VertexOut{
+let p=v.attrs[0]
+let o=v.attrs[1]
+gpu.VertexOut{pos:gpu.v4(p.x+o.x,p.y+o.y,0.0,1.0),v:[v.attrs[2]]}
+}
+/// Indexed instanced quads: 9 instances with a per-instance offset and an `Unorm8x4` colour, then two more with a base vertex and a first instance.
+pub fn instances(dev:gpu.Device)->scenes.Scene!gpu!async{
+let t=scenes.rt(dev,48,48,gpu.Format.Rgba8)
+let quads=scenes.vbuf(dev,[-0.12,-0.12,0.12,-0.12,-0.12,0.12,0.12,0.12,-0.2,-0.2,0.2,-0.2,-0.2,0.2,0.2,0.2])
+var ib=gpu.u16s([0,1,2,2,1,3])
+let ibuf=scenes.expect(dev.create_buffer_with(gpu.INDEX,ib,"ib"))
+var raw:List[Int]=[]
+var k=0
+for yy in 0..3{
+for xx in 0..3{
+let ox=-0.6+0.6*xx.to[F32]()
+let oy=-0.6+0.6*yy.to[F32]()
+for b in gpu.f32s([ox,oy]){
+raw.push(b)
+}
+raw.push(30+k*25)
+raw.push(255-k*25)
+raw.push(80+(k%3)*60)
+raw.push(255)
+k+=1
+}
+}
+let inst=scenes.expect(dev.create_buffer_with(gpu.VERTEX,Bytes.of(raw),"inst"))
+let l0=gpu.VertexLayout{stride:8,step:gpu.Step.PerVertex,attrs:[scenes.vattr(0,0,gpu.VFormat.Float32x2)]}
+let l1=gpu.VertexLayout{stride:12,step:gpu.Step.PerInstance,attrs:[scenes.vattr(1,0,gpu.VFormat.Float32x2),scenes.vattr(2,8,gpu.VFormat.Unorm8x4)]}
+let pl=scenes.pipeline(dev,scenes.inst_vs,some(scenes.pass_fs),[l0,l1],1,gpu.Topology.TriangleList,gpu.Cull.Off,gpu.FrontFace.Ccw,[gpu.ColorTarget.replace(gpu.Format.Rgba8)],none,[])
+var e=dev.encoder()
+var p=e.begin_pass(gpu.PassDesc{label:"i",colors:[gpu.ColorAttach.clear(t,scenes.c4(0.05,0.05,0.1,1.0))],depth:none})
+p.set_pipeline(pl)
+p.set_vertex_buffer(0,quads,0)
+p.set_vertex_buffer(1,inst,0)
+p.set_index_buffer(ibuf,gpu.IndexFormat.U16,0)
+p.draw_indexed(6,9,0,0,0)
+p.draw_indexed(6,2,0,4,4)
+e.end_pass(own p)
+scenes.submit(dev,e)
+scenes.Scene{name:"instances",outs:[scenes.read(dev,t)]}
+}
+/// All the scenes of this stage, in order.
+pub fn all(dev:gpu.Device)->List[scenes.Scene]!gpu!async{
+[scenes.gradient(dev),scenes.perspective(dev),scenes.depth(dev,gpu.Format.Depth32F),scenes.depth(dev,gpu.Format.Depth16),scenes.culling(dev),scenes.instances(dev)]
+}

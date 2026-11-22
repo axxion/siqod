@@ -1,0 +1,301 @@
+use pkg.scenes
+// Properties of the software device `gpu.soft` (5.9g1): the fill rule, orientation, clipping, depth tests, culling, discard, viewport and scissor, load
+// and store. `siq test src/sq`. The pictures are read back as bytes; the exact bytes of larger scenes are the goldens of `main.sq`.
+fn rt(dev:gpu.Device,w:Int,h:Int,f:gpu.Format)->gpu.Texture!gpu{
+scenes.expect(dev.create_texture(w,h,f,gpu.TARGET|gpu.SAMPLE|gpu.COPY_SRC|gpu.COPY_DST,"rt"))
+}
+fn id_vs(v:gpu.VertexIn,_b:gpu.Binds)->gpu.VertexOut{
+gpu.VertexOut{pos:v.attrs[0],v:[v.attrs[1]]}
+}
+fn id_fs(f:gpu.FragIn,_b:gpu.Binds)->gpu.FragOut{
+gpu.color(f.v[0])
+}
+// Vertices as position and an id colour (the red channel), 8 floats each.
+fn mesh(tris:List[(F32,F32,F32,F32,F32,F32)])->List[F32]{
+var out:List[F32]=[]
+for(i,t) in tris.enumerate(){
+let id=(i+1).to[F32]()/255.0
+out.push(t.0)
+out.push(t.1)
+out.push(0.0)
+out.push(1.0)
+out.push(id)
+out.push(0.0)
+out.push(0.0)
+out.push(1.0)
+out.push(t.2)
+out.push(t.3)
+out.push(0.0)
+out.push(1.0)
+out.push(id)
+out.push(0.0)
+out.push(0.0)
+out.push(1.0)
+out.push(t.4)
+out.push(t.5)
+out.push(0.0)
+out.push(1.0)
+out.push(id)
+out.push(0.0)
+out.push(0.0)
+out.push(1.0)
+}
+out
+}
+// Draws the triangles into a fresh `w` by `h` target (red channel = id + 1) with the pipeline made by `scenes.simple_pipeline` (no cull); the red bytes.
+fn draw_ids(dev:gpu.Device,w:Int,h:Int,tris:List[(F32,F32,F32,F32,F32,F32)])->List[Int]!gpu!async{
+let t=rt(dev,w,h,gpu.Format.Rgba8)
+let vb=scenes.vbuf(dev,mesh(tris))
+var e=dev.encoder()
+var p=e.begin_pass(gpu.PassDesc{label:"ids",colors:[gpu.ColorAttach.clear(t,gpu.v4(0.0,0.0,0.0,0.0))],depth:none})
+p.set_pipeline(scenes.simple_pipeline(dev,gpu.Format.Rgba8))
+p.set_vertex_buffer(0,vb,0)
+p.draw(tris.len()*3,1,0,0)
+e.end_pass(own p)
+scenes.submit(dev,e)
+let px=scenes.read(dev,t)
+var out:List[Int]=[]
+for i in 0..w*h{
+out.push(px[i*4])
+}
+out
+}
+// A deterministic stream of integers.
+fn next(s:Int)->Int{
+(s*1103515245+12345)%2147483648
+}
+test"a right triangle on pixel corners covers the pixel centres inside it, the diagonal belongs to one side"{
+let dev=gpu.soft().unwrap()
+// Pixel coordinates 0..8 on an 8 by 8 target: x = px / 4 - 1, y = 1 - py / 4 are exact.
+let a=draw_ids(dev,8,8,[(-1.0,1.0,1.0,1.0,-1.0,-1.0)])
+let b=draw_ids(dev,8,8,[(1.0,1.0,1.0,-1.0,-1.0,-1.0)])
+var na=0
+var nb=0
+for i in 0..64{
+if a[i]!=0{
+na+=1
+}
+if b[i]!=0{
+nb+=1
+}
+assert not(a[i]!=0 and b[i]!=0)
+assert a[i]!=0 or b[i]!=0
+}
+assert na+nb==64
+assert na==28 or na==36
+}
+test"a jittered mesh covers every pixel exactly once whatever the order"{
+let dev=gpu.soft().unwrap()
+var seed=12345
+for round in 0..4{
+let n=3+round
+var xs:List[F32]=[]
+// Grid vertices; the border stays on the viewport, the inside is moved by up to a third of a cell.
+for j in 0..n+1{
+for i in 0..n+1{
+var x=-1.0+2.0*i.to[F32]()/n.to[F32]()
+var y=-1.0+2.0*j.to[F32]()/n.to[F32]()
+seed=next(seed)
+if i>0 and i<n{
+x=x+(((seed/65536)%1000).to[F32]()/1000.0-0.5)*0.6/n.to[F32]()
+}
+seed=next(seed)
+if j>0 and j<n{
+y=y+(((seed/65536)%1000).to[F32]()/1000.0-0.5)*0.6/n.to[F32]()
+}
+xs.push(x)
+xs.push(y)
+}
+}
+var tris:List[(F32,F32,F32,F32,F32,F32)]=[]
+for j in 0..n{
+for i in 0..n{
+let a=(j*(n+1)+i)*2
+let b=a+2
+let c=a+(n+1)*2
+let d=c+2
+tris.push((xs[a],xs[a+1],xs[b],xs[b+1],xs[c],xs[c+1]))
+tris.push((xs[b],xs[b+1],xs[d],xs[d+1],xs[c],xs[c+1]))
+}
+}
+let fwd=draw_ids(dev,27,19,tris)
+var rev:List[(F32,F32,F32,F32,F32,F32)]=[]
+var k=tris.len()
+while k>0{
+k-=1
+rev.push(tris[k])
+}
+let back=draw_ids(dev,27,19,rev)
+// Ids differ between the two orders, so compare which triangle covers each pixel through the id's position.
+for i in 0..27*19{
+assert fwd[i]!=0
+assert back[i]!=0
+assert fwd[i]+back[i]==tris.len()+1
+}
+}
+}
+test"the order of the vertices does not change the pixels drawn"{
+let dev=gpu.soft().unwrap()
+let a=draw_ids(dev,16,16,[(-0.8,-0.6,0.7,-0.3,0.1,0.9)])
+let b=draw_ids(dev,16,16,[(0.7,-0.3,0.1,0.9,-0.8,-0.6)])
+let c=draw_ids(dev,16,16,[(-0.8,-0.6,0.1,0.9,0.7,-0.3)])
+assert a==b
+assert a==c
+}
+test"moving a triangle by whole pixels moves its pixels"{
+let dev=gpu.soft().unwrap()
+// 4 pixels are 0.25 of the 16 pixel wide clip space.
+let a=draw_ids(dev,16,16,[(-0.8,-0.2,-0.1,-0.3,-0.5,0.4)])
+let b=draw_ids(dev,16,16,[(-0.3,-0.2,0.4,-0.3,0.0,0.4)])
+var same=true
+for y in 0..16{
+for x in 0..16{
+if x>=4 and a[y*16+x-4]!=b[y*16+x]{
+same=false
+}
+}
+}
+assert same
+}
+test"triangles outside the viewport or behind the eye draw nothing, a partly clipped one draws its visible part"{
+let dev=gpu.soft().unwrap()
+let out=draw_ids(dev,16,16,[(2.0,2.0,3.0,2.0,2.5,3.0),(-3.0,-1.5,-2.0,-3.0,-4.0,-2.0)])
+assert out.sum()==0
+// A triangle with a vertex of w < 0 (behind the eye) and a z < 0: clipped, not dropped and not garbage.
+let t=rt(dev,16,16,gpu.Format.Rgba8)
+let vb=scenes.vbuf(dev,[-0.5,-0.5,0.5,1.0,1.0,0.0,0.0,1.0,0.5,-0.5,0.5,1.0,1.0,0.0,0.0,1.0,0.0,0.5,-0.5,-0.5,1.0,0.0,0.0,1.0])
+var e=dev.encoder()
+var p=e.begin_pass(gpu.PassDesc{label:"clip",colors:[gpu.ColorAttach.clear(t,gpu.v4(0.0,0.0,0.0,0.0))],depth:none})
+p.set_pipeline(scenes.simple_pipeline(dev,gpu.Format.Rgba8))
+p.set_vertex_buffer(0,vb,0)
+p.draw(3,1,0,0)
+e.end_pass(own p)
+scenes.submit(dev,e)
+let px=scenes.read(dev,t)
+var n=0
+for i in 0..256{
+if px[i*4]!=0{
+n+=1
+}
+}
+assert n>0 and n<256
+}
+test"depth tests: less, greater, equal, always, never and no write"{
+let dev=gpu.soft().unwrap()
+let cmps=[gpu.Compare.Less,gpu.Compare.LessEqual,gpu.Compare.Greater,gpu.Compare.GreaterEqual,gpu.Compare.Equal,gpu.Compare.NotEqual,gpu.Compare.Always,gpu.Compare.Never]
+// Winners (1 = the second, nearer-or-farther triangle) when the first is at depth 0.5 and the second at 0.25, 0.5 and 0.75.
+let want=[[1,0,0],[1,1,0],[0,0,1],[0,1,1],[0,1,0],[1,0,1],[1,1,1],[0,0,0]]
+for(ci,cmp) in cmps.enumerate(){
+for(zi,z2) in [0.25,0.5,0.75].enumerate(){
+let t=rt(dev,8,8,gpu.Format.Rgba8)
+let dt=rt(dev,8,8,gpu.Format.Depth32F)
+let vb=scenes.vbuf(dev,[-1.0,-1.0,0.5,1.0,1.0,0.0,0.0,1.0,3.0,-1.0,0.5,1.0,1.0,0.0,0.0,1.0,-1.0,3.0,0.5,1.0,1.0,0.0,0.0,1.0])
+let vb2=scenes.vbuf(dev,[-1.0,-1.0,z2,1.0,0.0,1.0,0.0,1.0,3.0,-1.0,z2,1.0,0.0,1.0,0.0,1.0,-1.0,3.0,z2,1.0,0.0,1.0,0.0,1.0])
+let first=scenes.pipeline(dev,id_vs,some(id_fs),[scenes.pos_color_layout()],1,gpu.Topology.TriangleList,gpu.Cull.Off,gpu.FrontFace.Ccw,[gpu.ColorTarget.replace(gpu.Format.Rgba8)],some(gpu.DepthState{format:gpu.Format.Depth32F,write:true,compare:gpu.Compare.Always}),[])
+let second=scenes.pipeline(dev,id_vs,some(id_fs),[scenes.pos_color_layout()],1,gpu.Topology.TriangleList,gpu.Cull.Off,gpu.FrontFace.Ccw,[gpu.ColorTarget.replace(gpu.Format.Rgba8)],some(gpu.DepthState{format:gpu.Format.Depth32F,write:false,compare:cmp}),[])
+var e=dev.encoder()
+var p=e.begin_pass(gpu.PassDesc{label:"z",colors:[gpu.ColorAttach.clear(t,gpu.v4(0.0,0.0,0.0,1.0))],depth:some(gpu.DepthAttach.clear(dt,1.0))})
+p.set_pipeline(first)
+p.set_vertex_buffer(0,vb,0)
+p.draw(3,1,0,0)
+p.set_pipeline(second)
+p.set_vertex_buffer(0,vb2,0)
+p.draw(3,1,0,0)
+e.end_pass(own p)
+scenes.submit(dev,e)
+let px=scenes.read(dev,t)
+let d=scenes.read(dev,dt)
+// The second triangle is green (id colour 0 in red, 1 in green).
+let green=px[2*4+1]>128
+assert (if green{1}else{0})==want[ci][zi]
+// No depth write: the depth buffer still holds the first triangle's 0.5.
+assert gpu.read_f32s(d)[10]==0.5
+}
+}
+}
+test"culling and front faces, discard, scissor and viewport"{
+let dev=gpu.soft().unwrap()
+let t=rt(dev,16,16,gpu.Format.Rgba8)
+let ccw=scenes.vbuf(dev,[-0.9,-0.9,0.0,1.0,1.0,0.0,0.0,1.0,0.9,-0.9,0.0,1.0,1.0,0.0,0.0,1.0,0.0,0.9,0.0,1.0,1.0,0.0,0.0,1.0])
+func_check(dev,t,ccw,gpu.Cull.Back,gpu.FrontFace.Ccw,true)
+func_check(dev,t,ccw,gpu.Cull.Back,gpu.FrontFace.Cw,false)
+func_check(dev,t,ccw,gpu.Cull.Front,gpu.FrontFace.Ccw,false)
+func_check(dev,t,ccw,gpu.Cull.Front,gpu.FrontFace.Cw,true)
+func_check(dev,t,ccw,gpu.Cull.Off,gpu.FrontFace.Cw,true)
+}
+fn func_check(dev:gpu.Device,t:gpu.Texture,vb:gpu.Buffer,cull:gpu.Cull,front:gpu.FrontFace,drawn:Bool)!gpu!async{
+let pl=scenes.pipeline(dev,id_vs,some(id_fs),[scenes.pos_color_layout()],1,gpu.Topology.TriangleList,cull,front,[gpu.ColorTarget.replace(gpu.Format.Rgba8)],none,[])
+var e=dev.encoder()
+var p=e.begin_pass(gpu.PassDesc{label:"cull",colors:[gpu.ColorAttach.clear(t,gpu.v4(0.0,0.0,0.0,0.0))],depth:none})
+p.set_pipeline(pl)
+p.set_vertex_buffer(0,vb,0)
+p.draw(3,1,0,0)
+e.end_pass(own p)
+scenes.submit(dev,e)
+let px=scenes.read(dev,t)
+assert (px[(12*16+8)*4]!=0)==drawn
+}
+test"discard leaves the pixel, scissor and viewport limit the draw, Load keeps and Clear clears"{
+let dev=gpu.soft().unwrap()
+let t=rt(dev,16,16,gpu.Format.Rgba8)
+let vb=scenes.vbuf(dev,[-1.0,-1.0,0.0,1.0,1.0,0.0,0.0,1.0,3.0,-1.0,0.0,1.0,1.0,0.0,0.0,1.0,-1.0,3.0,0.0,1.0,1.0,0.0,0.0,1.0])
+let evens=scenes.pipeline(dev,id_vs,some(|f,_b|if(f.frag_coord.x.to[Int]()%2)==0{gpu.discard()}else{gpu.color(f.v[0])}),[scenes.pos_color_layout()],1,gpu.Topology.TriangleList,gpu.Cull.Off,gpu.FrontFace.Ccw,[gpu.ColorTarget.replace(gpu.Format.Rgba8)],none,[])
+var e=dev.encoder()
+var p=e.begin_pass(gpu.PassDesc{label:"a",colors:[gpu.ColorAttach.clear(t,gpu.v4(0.0,0.0,1.0,1.0))],depth:none})
+p.set_pipeline(evens)
+p.set_vertex_buffer(0,vb,0)
+p.set_scissor(4,2,8,5)
+p.draw(3,1,0,0)
+e.end_pass(own p)
+scenes.submit(dev,e)
+var px=scenes.read(dev,t)
+for y in 0..16{
+for x in 0..16{
+let inside=x>=4 and x<12 and y>=2 and y<7
+let red=px[(y*16+x)*4]>128
+assert red==(inside and x%2==1)
+assert px[(y*16+x)*4+2]==(if red{0}else{255})
+}
+}
+// Load keeps the picture, a second draw with the full target and Load adds the other columns.
+e=dev.encoder()
+p=e.begin_pass(gpu.PassDesc{label:"b",colors:[gpu.ColorAttach.load(t)],depth:none})
+p.set_pipeline(scenes.simple_pipeline(dev,gpu.Format.Rgba8))
+p.set_vertex_buffer(0,vb,0)
+p.set_viewport(0.0,0.0,8.0,8.0,0.0,1.0)
+p.draw(3,1,0,0)
+e.end_pass(own p)
+scenes.submit(dev,e)
+px=scenes.read(dev,t)
+// The viewport maps clip space to the top left 8 by 8: its triangle covers all of that square, the rest keeps what was drawn before.
+assert px[(3*16+3)*4]>128 and px[(3*16+3)*4+2]==0
+assert px[(12*16+12)*4]==0 and px[(12*16+12)*4+2]==255
+// A pass with store off leaves the texture as it was.
+e=dev.encoder()
+p=e.begin_pass(gpu.PassDesc{label:"c",colors:[gpu.ColorAttach{tex:t,load:gpu.LoadOp.Clear,clear:gpu.v4(0.0,1.0,0.0,1.0),store:false}],depth:none})
+e.end_pass(own p)
+scenes.submit(dev,e)
+let px2=scenes.read(dev,t)
+assert px2==px
+}
+test"timestamps count the work and are the same on every run"{
+let dev=gpu.soft().unwrap()
+let q=dev.queue()
+let qs=scenes.expect(dev.create_query_set(2))
+let res=scenes.expect(dev.create_buffer(16,gpu.COPY_DST|gpu.COPY_SRC,"res"))
+let t=rt(dev,8,8,gpu.Format.Rgba8)
+let vb=scenes.vbuf(dev,[-1.0,-1.0,0.0,1.0,1.0,0.0,0.0,1.0,3.0,-1.0,0.0,1.0,1.0,0.0,0.0,1.0,-1.0,3.0,0.0,1.0,1.0,0.0,0.0,1.0])
+var e=dev.encoder()
+e.write_timestamp(qs,0)
+var p=e.begin_pass(gpu.PassDesc{label:"t",colors:[gpu.ColorAttach.clear(t,gpu.v4(0.0,0.0,0.0,1.0))],depth:none})
+p.set_pipeline(scenes.simple_pipeline(dev,gpu.Format.Rgba8))
+p.set_vertex_buffer(0,vb,0)
+p.draw(3,1,0,0)
+e.end_pass(own p)
+e.write_timestamp(qs,1)
+e.resolve_query_set(qs,0,2,res,0)
+scenes.expect(q.submit([scenes.expect(e.finish())]))
+let v=gpu.read_u64s(scenes.expect(q.read_buffer(res,0,16)))
+// 3 vertices shaded and 64 fragments.
+assert v==[0,67]
+}
