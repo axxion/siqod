@@ -1,0 +1,380 @@
+use pkg.scenes
+// Properties of `gpu.soft` that 5.9g1b added: mip levels and the level of detail, derivatives, the stencil test, depth bias, lines and points, validation of
+// the new state. `siq test src/soft4_tests.sq`. Expected values are worked out from the rules in `spec/topics/gpu.md`, not taken from the library.
+fn code[T](r:Res[T,gpu.Err])->Str{
+match r{
+ok(_)=>"ok"
+err(e)=>e.code
+}
+}
+fn rt(dev:gpu.Device,w:Int,h:Int,f:gpu.Format)->gpu.Texture!gpu{
+scenes.expect(dev.create_texture(w,h,f,gpu.TARGET|gpu.SAMPLE|gpu.COPY_SRC|gpu.COPY_DST,"rt"))
+}
+fn near(a:F32,b:F32)->Bool{
+let d=if a>b{a-b}else{b-a}
+d<0.00001
+}
+fn bytes_of(xs:List[Int])->Bytes{
+Bytes.of(xs)
+}
+fn flat_bytes(n:Int,v:Int)->Bytes{
+var xs:List[Int]=[]
+for _ in 0..n{
+xs.push(v)
+}
+Bytes.of(xs)
+}
+test"a full chain has 1 + floor(log2(size)) levels, each max(1, n >> l) texels"{
+assert gpu.mip_count(8,6)==4
+assert gpu.mip_count(1,1)==1
+assert gpu.mip_count(256,16)==9
+assert gpu.mip_count(3,3)==2
+assert gpu.level_size(6,2)==1
+assert gpu.level_size(5,1)==2
+assert gpu.level_size(1,3)==1
+assert gpu.level_size(8,3)==1
+let dev=gpu.null().unwrap()
+let u=gpu.SAMPLE|gpu.COPY_DST|gpu.COPY_SRC
+assert code(dev.create_texture_mips(8,6,gpu.Format.Rgba8,u,4,"t"))=="ok"
+assert code(dev.create_texture_mips(8,6,gpu.Format.Rgba8,u,5,"t"))=="GPU004"
+assert code(dev.create_texture_mips(8,6,gpu.Format.Rgba8,u,0,"t"))=="GPU004"
+let t=dev.create_texture_mips(8,6,gpu.Format.Rgba8,u,4,"t").unwrap()
+let q=dev.queue()
+assert code(q.write_texture_level(t,3,flat_bytes(4,1)))=="ok"
+assert code(q.write_texture_level(t,3,flat_bytes(8,1)))=="GPU061"
+assert code(q.write_texture_level(t,4,flat_bytes(4,1)))=="GPU062"
+assert code(q.read_texture_level(t,-1))=="GPU062"
+assert scenes.expect(q.read_texture_level(t,2)).len()==8
+assert code(q.generate_mips(t))=="ok"
+}
+test"generate_mips takes the mean of 2 by 2 texels and repeats the last row or column of an odd level"{
+let dev=gpu.soft().unwrap()
+let q=dev.queue()
+let t=scenes.expect(dev.create_texture_mips(4,3,gpu.Format.R8,gpu.SAMPLE|gpu.COPY_DST|gpu.COPY_SRC,3,"t"))
+scenes.expect(q.write_texture(t,bytes_of([0,100,200,40,20,64,80,120,255,255,0,0])))
+scenes.expect(q.generate_mips(t))
+let l1=scenes.expect(q.read_texture_level(t,1))
+assert l1.len()==2
+assert l1[0]==46 and l1[1]==110
+let l2=scenes.expect(q.read_texture_level(t,2))
+assert l2.len()==1
+assert l2[0]==78
+let l0=scenes.expect(q.read_texture(t))
+assert l0[0]==0 and l0[11]==0 and l0[8]==255
+}
+fn mip_binds(dev:gpu.Device,vals:List[Int],s:gpu.SamplerDesc)->gpu.Binds!gpu{
+// A 4 by 4 R8 texture with three levels, each one value: `vals` for levels 0, 1, 2.
+let q=dev.queue()
+let t=scenes.expect(dev.create_texture_mips(4,4,gpu.Format.R8,gpu.SAMPLE|gpu.COPY_DST,3,"t"))
+scenes.expect(q.write_texture_level(t,0,flat_bytes(16,vals[0])))
+scenes.expect(q.write_texture_level(t,1,flat_bytes(4,vals[1])))
+scenes.expect(q.write_texture_level(t,2,flat_bytes(1,vals[2])))
+let sm=scenes.expect(dev.create_sampler(s))
+let lay=[gpu.LayoutEntry{binding:0,kind:gpu.BindKind.Texture},gpu.LayoutEntry{binding:1,kind:gpu.BindKind.Sampler}]
+let bg=scenes.expect(dev.create_bind_group(lay,[gpu.BindEntry{binding:0,res:gpu.Resource.Sampled(t)},gpu.BindEntry{binding:1,res:gpu.Resource.Samp(sm)}]))
+gpu.Binds.of_groups([(0,bg)])
+}
+fn sdesc(mag:gpu.Filter,mip:gpu.Filter,lo:F32,hi:F32)->gpu.SamplerDesc{
+gpu.SamplerDesc{address_u:gpu.Address.Clamp,address_v:gpu.Address.Clamp,mag:mag,min:mag,mip:mip,lod_min:lo,lod_max:hi,compare:none,label:""}
+}
+test"sample_level picks the level floor(lod + 0.5) with a nearest mip filter and blends two levels with a linear one"{
+let dev=gpu.soft().unwrap()
+let uv=gpu.v2(0.3,0.6)
+let n=mip_binds(dev,[0,128,255],sdesc(gpu.Filter.Nearest,gpu.Filter.Nearest,0.0,32.0))
+let a=128.0/255.0
+assert n.sample_level(0,0,1,uv,0.4).x==0.0
+assert near(n.sample_level(0,0,1,uv,0.6).x,a)
+assert near(n.sample_level(0,0,1,uv,1.4).x,a)
+assert n.sample_level(0,0,1,uv,1.6).x==1.0
+assert n.sample_level(0,0,1,uv,50.0).x==1.0
+assert n.sample_level(0,0,1,uv,-3.0).x==0.0
+let l=mip_binds(dev,[0,128,255],sdesc(gpu.Filter.Linear,gpu.Filter.Linear,0.0,32.0))
+assert near(l.sample_level(0,0,1,uv,0.5).x,a*0.5)
+assert near(l.sample_level(0,0,1,uv,1.5).x,a*0.5+0.5)
+assert near(l.sample_level(0,0,1,uv,1.0).x,a)
+assert l.sample_level(0,0,1,uv,2.0).x==1.0
+// The sampler's range of levels limits the detail.
+let hi=mip_binds(dev,[0,128,255],sdesc(gpu.Filter.Nearest,gpu.Filter.Nearest,0.0,1.0))
+assert near(hi.sample_level(0,0,1,uv,2.0).x,a)
+let lo=mip_binds(dev,[0,128,255],sdesc(gpu.Filter.Nearest,gpu.Filter.Nearest,2.0,32.0))
+assert lo.sample_level(0,0,1,uv,0.0).x==1.0
+// `sample` is level 0.
+assert n.sample(0,0,1,uv).x==0.0
+}
+test"sample_grad takes the level of detail from the larger of the two footprints, log2 read from the exponent and a quadratic of the mantissa"{
+let dev=gpu.soft().unwrap()
+let n=mip_binds(dev,[20,60,100],sdesc(gpu.Filter.Nearest,gpu.Filter.Nearest,0.0,32.0))
+let uv=gpu.v2(0.4,0.4)
+let q=0.25
+// A footprint of one texel in each direction: level 0; two: level 1; four: level 2; three: lod about 1.59, level 2; 1.2: lod about 0.26, level 0.
+assert near(n.sample_grad(0,0,1,uv,gpu.v2(q,0.0),gpu.v2(0.0,q)).x,20.0/255.0)
+assert near(n.sample_grad(0,0,1,uv,gpu.v2(2.0*q,0.0),gpu.v2(0.0,q)).x,60.0/255.0)
+assert near(n.sample_grad(0,0,1,uv,gpu.v2(4.0*q,0.0),gpu.v2(0.0,q)).x,100.0/255.0)
+assert near(n.sample_grad(0,0,1,uv,gpu.v2(q,0.0),gpu.v2(0.0,4.0*q)).x,100.0/255.0)
+assert near(n.sample_grad(0,0,1,uv,gpu.v2(3.0*q,0.0),gpu.v2(0.0,q)).x,100.0/255.0)
+assert near(n.sample_grad(0,0,1,uv,gpu.v2(1.2*q,0.0),gpu.v2(0.0,q)).x,20.0/255.0)
+// The footprint is measured along each gradient (its length), so a diagonal gradient of length two counts as two.
+assert near(n.sample_grad(0,0,1,uv,gpu.v2(1.5*q,1.5*q),gpu.v2(0.0,0.0)).x,60.0/255.0)
+}
+fn quad_vb(dev:gpu.Device,x0:F32,y0:F32,x1:F32,y1:F32,z:F32,c0:gpu.Vec4,c1:gpu.Vec4,c2:gpu.Vec4,c3:gpu.Vec4)->gpu.Buffer!gpu{
+// Two triangles: corners bottom left (c0), bottom right (c1), top left (c2), top right (c3).
+scenes.vbuf(dev,scenes.cat([scenes.pc(x0,y0,z,1.0,c0.x,c0.y,c0.z,c0.w),scenes.pc(x1,y0,z,1.0,c1.x,c1.y,c1.z,c1.w),scenes.pc(x0,y1,z,1.0,c2.x,c2.y,c2.z,c2.w),scenes.pc(x0,y1,z,1.0,c2.x,c2.y,c2.z,c2.w),scenes.pc(x1,y0,z,1.0,c1.x,c1.y,c1.z,c1.w),scenes.pc(x1,y1,z,1.0,c3.x,c3.y,c3.z,c3.w)]))
+}
+fn deriv_fs(f:gpu.FragIn,b:gpu.Binds)->gpu.FragOut{
+gpu.color(gpu.v4(f.dpdx(0).x,f.dpdy(0).y,f.dpdx(0).y+f.dpdy(0).x,f.dx.len().to[F32]()))
+}
+fn deriv_run(dev:gpu.Device,on:Bool)->List[F32]!gpu{
+let t=rt(dev,8,8,gpu.Format.Rgba32F)
+let z=gpu.v4(0.0,0.0,0.0,0.0)
+// u runs from 0 at the left to 1 at the right, v from 0 at the top to 1 at the bottom: one pixel changes them by 1/8.
+let vb=quad_vb(dev,-1.0,-1.0,1.0,1.0,0.0,gpu.v4(0.0,1.0,0.0,0.0),gpu.v4(1.0,1.0,0.0,0.0),gpu.v4(0.0,0.0,0.0,0.0),gpu.v4(1.0,0.0,0.0,0.0))
+let pl=scenes.pipeline_d(dev,scenes.pass_vs,some(deriv_fs),[scenes.pos_color_layout()],1,gpu.Topology.TriangleList,gpu.Cull.Off,[gpu.ColorTarget.replace(gpu.Format.Rgba32F)],none,[],on)
+var e=dev.encoder()
+var p=e.begin_pass(gpu.PassDesc{label:"d",colors:[gpu.ColorAttach.clear(t,z)],depth:none})
+p.set_pipeline(pl)
+p.set_vertex_buffer(0,vb,0)
+p.draw(6,1,0,0)
+e.end_pass(own p)
+scenes.submit(dev,e)
+gpu.read_f32s(scenes.read(dev,t))
+}
+test"derivatives are the change of a varying to the next pixel, and zeros (empty lists) unless the pipeline asks for them"{
+let dev=gpu.soft().unwrap()
+let a=deriv_run(dev,true)
+assert a.len()==8*8*4
+for i in 0..64{
+assert near(a[i*4],0.125)
+assert near(a[i*4+1],0.125)
+assert near(a[i*4+2],0.0)
+assert a[i*4+3]==1.0
+}
+let b=deriv_run(dev,false)
+for i in 0..64{
+assert b[i*4]==0.0 and b[i*4+1]==0.0 and b[i*4+2]==0.0 and b[i*4+3]==0.0
+}
+}
+fn ds(write:Bool,cmp:gpu.Compare,st:Opt[gpu.StencilState])->gpu.DepthState{
+gpu.DepthState{format:gpu.Format.Depth32F,write:write,compare:cmp,stencil:st,bias:0,bias_slope:0.0,bias_clamp:0.0}
+}
+fn pipe(dev:gpu.Device,depth:gpu.DepthState,topo:gpu.Topology)->gpu.RenderPipeline!gpu{
+scenes.pipeline(dev,scenes.pass_vs,none,[scenes.pos_color_layout()],0,topo,gpu.Cull.Off,gpu.FrontFace.Ccw,[],some(depth),[])
+}
+fn both(f:gpu.StencilFace)->Opt[gpu.StencilState]{
+some(gpu.StencilState.both(f))
+}
+test"the stencil test: fail and depth-fail operations, the reference"{
+let dev=gpu.soft().unwrap()
+let dt=rt(dev,8,8,gpu.Format.Depth32F)
+let st=rt(dev,8,8,gpu.Format.Stencil8)
+let z=gpu.v4(0.0,0.0,0.0,1.0)
+// Draw 1 (no stencil state) puts depth 0.2 in the left half. Draw 2 covers the picture at depth 0.5 with `Less` and the reference 5: where the depth test
+// fails (the left half) the stencil is incremented, where it passes it is replaced by 5. Draw 3 compares the stencil with the reference 7 (it never equals it)
+// and inverts the stored value on failure: 1 becomes 254, 5 becomes 250.
+let left=quad_vb(dev,-1.0,-1.0,0.0,1.0,0.2,z,z,z,z)
+let full=quad_vb(dev,-1.0,-1.0,1.0,1.0,0.5,z,z,z,z)
+let f2=gpu.StencilFace{compare:gpu.Compare.Always,fail:gpu.StencilOp.Zero,depth_fail:gpu.StencilOp.IncClamp,pass:gpu.StencilOp.Replace}
+let f3=gpu.StencilFace{compare:gpu.Compare.Equal,fail:gpu.StencilOp.Invert,depth_fail:gpu.StencilOp.Keep,pass:gpu.StencilOp.Keep}
+var e=dev.encoder()
+var p=e.begin_pass(gpu.PassDesc{label:"s",colors:[],depth:some(gpu.DepthAttach.with_stencil(dt,1.0,st,0))})
+p.set_vertex_buffer(0,left,0)
+p.set_pipeline(pipe(dev,ds(true,gpu.Compare.Always,none),gpu.Topology.TriangleList))
+p.draw(6,1,0,0)
+p.set_vertex_buffer(0,full,0)
+p.set_pipeline(pipe(dev,ds(false,gpu.Compare.Less,both(f2)),gpu.Topology.TriangleList))
+p.set_stencil_reference(5)
+p.draw(6,1,0,0)
+p.set_pipeline(pipe(dev,ds(false,gpu.Compare.Less,both(f3)),gpu.Topology.TriangleList))
+p.set_stencil_reference(7)
+p.draw(6,1,0,0)
+e.end_pass(own p)
+scenes.submit(dev,e)
+let b=scenes.read(dev,st)
+assert b.len()==64
+for y in 0..8{
+for x in 0..8{
+assert b[y*8+x]==(if x<4{254}else{250})
+}
+}
+}
+test"front and back faces use their own stencil operations, the masks limit what is read and written"{
+let dev=gpu.soft().unwrap()
+let dt=rt(dev,8,8,gpu.Format.Depth32F)
+let st=rt(dev,8,8,gpu.Format.Stencil8)
+let z=gpu.v4(0.0,0.0,0.0,1.0)
+let fr=gpu.StencilFace.on_pass(gpu.Compare.Always,gpu.StencilOp.Replace)
+let bk=gpu.StencilFace.on_pass(gpu.Compare.Always,gpu.StencilOp.IncWrap)
+let both_faces=some(gpu.StencilState{front:fr,back:bk,read_mask:255,write_mask:255})
+// Counter-clockwise (front) in the lower left, clockwise (back) in the upper right.
+let tris=scenes.vbuf(dev,scenes.cat([scenes.pc(-1.0,-1.0,0.0,1.0,0.0,0.0,0.0,1.0),scenes.pc(0.0,-1.0,0.0,1.0,0.0,0.0,0.0,1.0),scenes.pc(-1.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0),scenes.pc(0.2,0.2,0.0,1.0,0.0,0.0,0.0,1.0),scenes.pc(0.2,1.0,0.0,1.0,0.0,0.0,0.0,1.0),scenes.pc(1.0,0.2,0.0,1.0,0.0,0.0,0.0,1.0)]))
+// Then a full quad that writes only the low nibble (replace by 171 = 0xAB: 0x0B) where the stored value has bit 3 set under the read mask 8.
+let full=quad_vb(dev,-1.0,-1.0,1.0,1.0,0.0,z,z,z,z)
+let masked=gpu.StencilFace.on_pass(gpu.Compare.Equal,gpu.StencilOp.Replace)
+let ms=some(gpu.StencilState{front:masked,back:masked,read_mask:8,write_mask:15})
+var e=dev.encoder()
+var p=e.begin_pass(gpu.PassDesc{label:"s",colors:[],depth:some(gpu.DepthAttach.with_stencil(dt,1.0,st,0))})
+p.set_vertex_buffer(0,tris,0)
+p.set_pipeline(pipe(dev,ds(false,gpu.Compare.Always,both_faces),gpu.Topology.TriangleList))
+p.set_stencil_reference(9)
+p.draw(6,1,0,0)
+p.set_vertex_buffer(0,full,0)
+p.set_pipeline(pipe(dev,ds(false,gpu.Compare.Always,ms),gpu.Topology.TriangleList))
+p.set_stencil_reference(171)
+p.draw(6,1,0,0)
+e.end_pass(own p)
+scenes.submit(dev,e)
+let b=scenes.read(dev,st)
+// Before the second draw: 9 in the lower left, 1 in the upper right, 0 elsewhere. The test compares (171 & 8) = 8 with (stored & 8): only 9 (0b1001) has bit 3,
+// so only the lower left is replaced, and only its low nibble: (171 & 15) | (9 & 240) = 11.
+assert b[6*8+1]==11
+assert b[2*8+5]==1
+assert b[0]==0
+assert b[7*8+7]==0
+}
+fn depth_run(dev:gpu.Device,bias:Int,slope:F32,clamp:F32)->List[F32]!gpu{
+let dt=rt(dev,8,8,gpu.Format.Depth32F)
+// The depth runs from 0.2 at the left to 0.8 at the right: 0.075 a pixel.
+let vb=scenes.vbuf(dev,scenes.cat([scenes.pc(-1.0,-1.0,0.2,1.0,0.0,0.0,0.0,1.0),scenes.pc(1.0,-1.0,0.8,1.0,0.0,0.0,0.0,1.0),scenes.pc(-1.0,1.0,0.2,1.0,0.0,0.0,0.0,1.0),scenes.pc(-1.0,1.0,0.2,1.0,0.0,0.0,0.0,1.0),scenes.pc(1.0,-1.0,0.8,1.0,0.0,0.0,0.0,1.0),scenes.pc(1.0,1.0,0.8,1.0,0.0,0.0,0.0,1.0)]))
+let d=gpu.DepthState{format:gpu.Format.Depth32F,write:true,compare:gpu.Compare.Always,stencil:none,bias:bias,bias_slope:slope,bias_clamp:clamp}
+var e=dev.encoder()
+var p=e.begin_pass(gpu.PassDesc{label:"b",colors:[],depth:some(gpu.DepthAttach.clear(dt,1.0))})
+p.set_pipeline(pipe(dev,d,gpu.Topology.TriangleList))
+p.set_vertex_buffer(0,vb,0)
+p.draw(6,1,0,0)
+e.end_pass(own p)
+scenes.submit(dev,e)
+gpu.read_f32s(scenes.read(dev,dt))
+}
+test"depth bias adds a constant in units of 2^-23 and a multiple of the slope, limited by the clamp"{
+let dev=gpu.soft().unwrap()
+let base=depth_run(dev,0,0.0,0.0)
+let c=depth_run(dev,8,0.0,0.0)
+let s=depth_run(dev,0,2.0,0.0)
+let k=depth_run(dev,0,2.0,0.01)
+let n=depth_run(dev,-8,0.0,0.0)
+for i in 0..64{
+assert c[i]-base[i]==0.00000095367431640625
+assert s[i]-base[i]>0.149 and s[i]-base[i]<0.151
+assert near(k[i]-base[i],0.01)
+assert base[i]-n[i]==0.00000095367431640625
+}
+}
+// A picture of the red channel: 255 where drawn, with a topology of vertices at the given clip positions.
+fn red_of(dev:gpu.Device,w:Int,h:Int,topo:gpu.Topology,xys:List[(F32,F32)])->List[Int]!gpu{
+let t=rt(dev,w,h,gpu.Format.Rgba8)
+var vs:List[List[F32]]=[]
+for p in xys{
+vs.push(scenes.pc(p.0,p.1,0.0,1.0,1.0,0.0,0.0,1.0))
+}
+let vb=scenes.vbuf(dev,scenes.cat(vs))
+var e=dev.encoder()
+var p=e.begin_pass(gpu.PassDesc{label:"l",colors:[gpu.ColorAttach.clear(t,gpu.v4(0.0,0.0,0.0,0.0))],depth:none})
+p.set_pipeline(scenes.pipeline(dev,scenes.pass_vs,some(scenes.pass_fs),[scenes.pos_color_layout()],1,topo,gpu.Cull.Off,gpu.FrontFace.Ccw,[gpu.ColorTarget.replace(gpu.Format.Rgba8)],none,[]))
+p.set_vertex_buffer(0,vb,0)
+p.draw(xys.len(),1,0,0)
+e.end_pass(own p)
+scenes.submit(dev,e)
+let px=scenes.read(dev,t)
+var out:List[Int]=[]
+for i in 0..w*h{
+out.push(px[i*4])
+}
+out
+}
+fn lit(r:List[Int])->List[Int]{
+var out:List[Int]=[]
+for(i,v)in r.enumerate(){
+if v!=0{
+out.push(i)
+}
+}
+out
+}
+test"a line covers the pixels whose centres lie along its major axis, from the first to the last, whichever way it is given"{
+let dev=gpu.soft().unwrap()
+// 16 by 16: the horizontal line at y = 0 (the boundary of rows 7 and 8) is in row 8, columns 1 to 14.
+let h=lit(red_of(dev,16,16,gpu.Topology.LineList,[(-0.9,0.0),(0.9,0.0)]))
+assert h.len()==14
+for(k,i)in h.enumerate(){
+assert i==8*16+1+k
+}
+assert lit(red_of(dev,16,16,gpu.Topology.LineList,[(0.9,0.0),(-0.9,0.0)]))==h
+// The vertical line at x = 0 is in column 8, rows 1 to 14.
+let v=lit(red_of(dev,16,16,gpu.Topology.LineList,[(0.0,-0.9),(0.0,0.9)]))
+assert v.len()==14
+for(k,i)in v.enumerate(){
+assert i==(1+k)*16+8
+}
+// A diagonal and a shallow line: one pixel in each column of the range, either way round.
+let d=lit(red_of(dev,16,16,gpu.Topology.LineList,[(-0.9,-0.9),(0.9,0.9)]))
+assert d.len()==14
+assert lit(red_of(dev,16,16,gpu.Topology.LineList,[(0.9,0.9),(-0.9,-0.9)]))==d
+let sh=lit(red_of(dev,16,16,gpu.Topology.LineList,[(-0.9,-0.3),(0.9,0.5)]))
+var cols:Set[Int]=Set.new()
+for i in sh{
+assert cols.insert(i%16)
+}
+assert sh.len()==14
+// A line strip is its segments; a zero-length line and one outside the picture draw nothing.
+let two=lit(red_of(dev,16,16,gpu.Topology.LineList,[(-0.9,0.0),(0.0,0.0),(0.0,0.0),(0.9,0.0)]))
+let strip=lit(red_of(dev,16,16,gpu.Topology.LineStrip,[(-0.9,0.0),(0.0,0.0),(0.9,0.0)]))
+assert two==strip
+assert lit(red_of(dev,16,16,gpu.Topology.LineList,[(0.3,0.3),(0.3,0.3)])).len()==0
+assert lit(red_of(dev,16,16,gpu.Topology.LineList,[(2.0,2.0),(3.0,5.0)])).len()==0
+}
+test"a point is the pixel that contains it, a point outside the clip volume is dropped"{
+let dev=gpu.soft().unwrap()
+// 8 by 8: (-0.125, -0.375) is the centre of pixel (3, 5); (0.25, 0.5) is the corner of pixel (5, 2); (1.5, 0) and (1.0, 1.0) are outside.
+let r=lit(red_of(dev,8,8,gpu.Topology.PointList,[(-0.125,-0.375),(0.25,0.5),(1.5,0.0),(1.0,1.0)]))
+assert r==[2*8+5,5*8+3]
+}
+fn desc_of(depth:Opt[gpu.DepthState],targets:List[gpu.ColorTarget])->gpu.RenderPipelineDesc{
+gpu.RenderPipelineDesc{label:"p",vertex:scenes.pass_vs,fragment:if targets.is_empty(){none}else{some(scenes.pass_fs)},buffers:[scenes.pos_color_layout()],varyings:if targets.is_empty(){0}else{1},topology:gpu.Topology.TriangleList,cull:gpu.Cull.Off,front:gpu.FrontFace.Ccw,targets:targets,depth:depth,layouts:[],derivs:false}
+}
+test"the new state is validated"{
+let dev=gpu.null().unwrap()
+let u=gpu.TARGET|gpu.SAMPLE
+let st=scenes.expect(dev.create_texture(8,8,gpu.Format.Stencil8,u,"st"))
+let dt=scenes.expect(dev.create_texture(8,8,gpu.Format.Depth32F,u,"dt"))
+let rgba=scenes.expect(dev.create_texture(8,8,gpu.Format.Rgba8,u,"c"))
+let face=gpu.StencilFace.on_pass(gpu.Compare.Always,gpu.StencilOp.Keep)
+let bad=gpu.StencilState{front:face,back:face,read_mask:300,write_mask:255}
+assert code(dev.create_render_pipeline(desc_of(some(ds(true,gpu.Compare.Less,some(bad))),[])))=="GPU039"
+assert code(dev.create_render_pipeline(desc_of(none,[gpu.ColorTarget.replace(gpu.Format.Stencil8)])))=="GPU033"
+assert code(dev.create_render_pipeline(desc_of(some(gpu.DepthState.test(gpu.Format.Stencil8,true,gpu.Compare.Less)),[])))=="GPU033"
+// Pass descriptions: a stencil format as the colour or the depth attachment, a stencil texture that is not Stencil8, a clear value out of range.
+var e=dev.encoder()
+var p=e.begin_pass(gpu.PassDesc{label:"a",colors:[gpu.ColorAttach.clear(st,gpu.v4(0.0,0.0,0.0,1.0))],depth:none})
+e.end_pass(own p)
+assert code(e.finish())=="GPU051"
+var e2=dev.encoder()
+var p2=e2.begin_pass(gpu.PassDesc{label:"b",colors:[],depth:some(gpu.DepthAttach.clear(st,1.0))})
+e2.end_pass(own p2)
+assert code(e2.finish())=="GPU051"
+var e3=dev.encoder()
+var p3=e3.begin_pass(gpu.PassDesc{label:"c",colors:[],depth:some(gpu.DepthAttach.with_stencil(dt,1.0,rgba,0))})
+e3.end_pass(own p3)
+assert code(e3.finish())=="GPU051"
+var e4=dev.encoder()
+var p4=e4.begin_pass(gpu.PassDesc{label:"d",colors:[],depth:some(gpu.DepthAttach.with_stencil(dt,1.0,st,300))})
+e4.end_pass(own p4)
+assert code(e4.finish())=="GPU051"
+// A pipeline with a stencil state needs a stencil texture on the pass; the reference is 0 to 255.
+let pl=scenes.expect(dev.create_render_pipeline(desc_of(some(ds(true,gpu.Compare.Less,some(gpu.StencilState.both(face)))),[])))
+var e5=dev.encoder()
+var p5=e5.begin_pass(gpu.PassDesc{label:"e",colors:[],depth:some(gpu.DepthAttach.clear(dt,1.0))})
+p5.set_pipeline(pl)
+e5.end_pass(own p5)
+assert code(e5.finish())=="GPU090"
+var e6=dev.encoder()
+var p6=e6.begin_pass(gpu.PassDesc{label:"f",colors:[],depth:some(gpu.DepthAttach.with_stencil(dt,1.0,st,0))})
+p6.set_pipeline(pl)
+p6.set_stencil_reference(256)
+e6.end_pass(own p6)
+assert code(e6.finish())=="GPU093"
+var e7=dev.encoder()
+var p7=e7.begin_pass(gpu.PassDesc{label:"g",colors:[],depth:some(gpu.DepthAttach.with_stencil(dt,1.0,st,0))})
+p7.set_pipeline(pl)
+p7.set_stencil_reference(255)
+e7.end_pass(own p7)
+assert code(e7.finish())=="ok"
+}

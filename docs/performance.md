@@ -831,3 +831,18 @@ The profile of the sampler is not a guide at the level of a function (it takes a
 | UDP loopback, messages of 1,000 bytes | 3,900 | 3.9 MB | 5,000 |
 
 The simulator numbers are the protocol alone (coalescing 8 to 20 messages in a datagram, a CRC-32 each way, the queues, the acknowledgements); on the loopback interface the large messages are held at the 4 MB/s of `send_rate` and the small ones by the system's calls and the polling of two peers (the loop does not sleep). The interpreter runs the 10,000-message exchange at 10% loss in about 15 seconds (`tests/shipped/netplay_sim.sq`: 40 seconds for all ten scenarios, one second natively); the encryption scenario takes 17 seconds of it in the interpreter (ChaCha20 and Poly1305 in Siqod); an X25519 takes 0.4 s there.
+
+### 5.9g1b: the forge-like scene on `gpu.soft`
+
+`compiler/tests/gpu/src/time_main.sq` (`siq build src/time_main.sq -o forge_time`, then `SIQ_THREADS=n forge_time [RUNS]`) draws the scene of `docs/gpu-design.md` section 4 as the golden test does: 5,992 surfels (a ground of 1,120 and 4,872 baked from twelve distance-field objects), 64 instanced characters, a 128 by 128 shadow map, a lit picture of 320 by 180 (about 12,700 triangles and 25,500 vertex stage runs in each of the two passes, 74,000 runs of the fragment stage in the main pass); it prints the bake of the surfels on one thread (3 ms) and the rest: buffers, both passes, and the read back of both pictures. The budget of `docs/gpu-design.md` section 6 is **under 50 ms at 320 by 180 on 8 cores**.
+
+Native Windows, the 12-core 24-thread Ryzen 9 5900X **that other sessions kept at 94 to 100% load all through** (so the runs scatter by a factor of three and 8 threads were not faster than 2: the figures are the minimum of 20 to 30 runs, which is the least wrong estimate and not an idle machine's):
+
+| threads | draw and read back (best of 30) |
+|---|---|
+| 1 | 85 ms |
+| 2 | 88 ms |
+| 4 | 107 ms |
+| 8 | 93 ms |
+
+**The budget is not shown to be met.** At one thread the scene is 85 ms at best, 1.7 times the budget of 50 ms for 8 cores; with the 8 threads of this loaded machine it was not faster. What is known: the passes are parallel (the vertex stage in chunks of 32 instances, the fragment stage in bands of 16 rows; before the vertex stage was made parallel it was a serial 35 ms in each pass and 8 threads gave 150 ms against 200 ms for one), so on an idle machine the 8 threads should take the scene under the budget (the parallel part would need to scale by 1.7 for that), but this was not measured. Why it is slow at all: a stage is a closure that gets a `FragIn` with a list of `Vec4` and gives a list, so each of the 74,000 fragments of the main pass builds a handful of small lists and vectors, and the vertex stage runs 51,000 times in all with a `Vec3` frame built each time; nothing was profiled finer than the two passes. Not tried: binning primitives by band (each band now walks all of a pass's primitives), caching the 32-bit words of storage buffers between draws, and the compiled shaders of 5.9g2, which remove the allocations (the shaders become native code on `gpu.soft` too).

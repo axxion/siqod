@@ -51,6 +51,34 @@ fn blending_sampling_formats_and_targets_obey_their_rules() {
     run_tests("src/soft3_tests.sq", "gpu-soft3");
 }
 
+#[test]
+fn mip_levels_derivatives_stencil_depth_bias_lines_and_points_obey_their_rules() {
+    run_tests("src/soft4_tests.sq", "gpu-soft4");
+}
+
+/// `queue.submit` says `!gpu` and nothing else: the wait for the bands of a pass (`!async`) is absorbed into `!gpu` in the library module `gpu` as `!ui` absorbs
+/// the foreign calls of `window` (`effects.ui_owned`). A caller that declares only `!io` still cannot submit.
+#[test]
+fn submitting_needs_the_gpu_effect_and_no_other() {
+    let dir = package("gpu-effect");
+    let ok = "pub fn go(q: gpu.Queue, cbs: List[gpu.CommandBuffer]) -> Res[Unit, gpu.Err] !gpu {
+    q.submit(cbs)
+}
+";
+    std::fs::write(dir.join("src/ok_effect.sq"), ok).unwrap();
+    let o = common::siq_in(&dir, &["check", "src/ok_effect.sq"]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
+    let bad = "pub fn go(q: gpu.Queue, cbs: List[gpu.CommandBuffer]) -> Res[Unit, gpu.Err] !io {
+    q.submit(cbs)
+}
+";
+    std::fs::write(dir.join("src/bad_effect.sq"), bad).unwrap();
+    let o = common::siq_in(&dir, &["check", "src/bad_effect.sq"]);
+    let text = format!("{}{}", o.stdout, o.stderr);
+    assert!(o.status != 0 && text.contains("E0440") && text.contains("!gpu") && !text.contains("async"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn lines_of(name: &str) -> Vec<String> {
     let text = std::fs::read_to_string(common::root().join("compiler/tests/gpu").join(name)).unwrap().replace("\r\n", "\n");
     text.lines().map(String::from).collect()
@@ -105,11 +133,25 @@ fn the_scenes_are_the_same_natively_for_every_number_of_threads() {
         std::fs::create_dir_all(&out).unwrap();
         let ran = common::output_within(Command::new(&png_exe).arg(&out).env("SIQ_THREADS", threads)).unwrap();
         assert_eq!((ran.status.code(), String::from_utf8_lossy(&ran.stderr).into_owned()), (Some(0), String::new()), "{threads} threads");
-        for name in ["cube.png", "crowd.png"] {
+        for name in ["cube.png", "crowd.png", "forge.png"] {
             let want = std::fs::read(common::root().join("compiler/tests/gpu/golden").join(name)).unwrap();
             assert!(std::fs::read(out.join(name)).unwrap() == want, "{name} of {threads} threads is not the golden PNG (an update is a decision, reviewed as an image)");
         }
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The program that times the forge-like scene (`docs/performance.md`) builds and runs (the milliseconds are not checked: a budget in a test would fail under load).
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn the_forge_timing_program_runs() {
+    let dir = package("gpu-time");
+    let exe = dir.join(if cfg!(windows) { "forge_time.exe" } else { "forge_time" });
+    let o = common::siq_in(&dir, &["build", "src/time_main.sq", "-o", &exe.to_string_lossy()]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    let ran = common::output_within(Command::new(&exe).arg("1").env("SIQ_THREADS", "8")).unwrap();
+    let out = common::text(&ran.stdout);
+    assert!(out.contains("surfels 5992") && out.contains("median:"), "{out}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

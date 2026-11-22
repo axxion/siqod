@@ -1,0 +1,202 @@
+// Scenes of `std.gpu` on `gpu.soft` (5.9g1b): mip levels (a chain made by `generate_mips`, explicit levels of detail, trilinear filtering, levels chosen by the
+// derivatives of the varyings) and derivatives. Same contract as `scenes.sq`; `tools/golden_gpu.py` draws the same scenes independently.
+use pkg.scenes
+use pkg.scenes3
+fn fabs(x:F32)->F32{
+if x<0.0{-x}else{x}
+}
+fn mips_usage()->Int{
+gpu.SAMPLE|gpu.COPY_SRC|gpu.COPY_DST
+}
+fn mip_tex(dev:gpu.Device,w:Int,h:Int,f:gpu.Format,levels:Int)->gpu.Texture!gpu{
+scenes.expect(dev.create_texture_mips(w,h,f,scenes5.mips_usage(),levels,"mips"))
+}
+fn sampler(dev:gpu.Device,u:gpu.Address,mag:gpu.Filter,mn:gpu.Filter,mip:gpu.Filter)->gpu.Sampler!gpu{
+scenes.expect(dev.create_sampler(gpu.SamplerDesc{address_u:u,address_v:u,mag:mag,min:mn,mip:mip,lod_min:0.0,lod_max:32.0,compare:none,label:""}))
+}
+fn quad_vb(dev:gpu.Device)->gpu.Buffer!gpu{
+scenes.vbuf(dev,scenes3.quad(-1.0,-1.0,1.0,1.0,gpu.v4(0.0,0.0,0.0,0.0),gpu.v4(0.0,0.0,0.0,0.0),gpu.v4(0.0,0.0,0.0,0.0),gpu.v4(0.0,0.0,0.0,0.0)))
+}
+/// A texture of 8 by 6 texels with all four levels made by `generate_mips` (odd sizes included: 8x6, 4x3, 2x1, 1x1); the bytes of every level are read back.
+pub fn mip_chain(dev:gpu.Device)->scenes.Scene!gpu{
+let q=dev.queue()
+let tex=scenes5.mip_tex(dev,8,6,gpu.Format.Rgba8,4)
+var raw:List[Int]=[]
+for i in 0..48{
+raw.push((i*37+11)%256)
+raw.push((i*91+5)%256)
+raw.push((i*i*3)%256)
+raw.push(255-(i*5)%200)
+}
+scenes.expect(q.write_texture(tex,Bytes.of(raw)))
+scenes.expect(q.generate_mips(tex))
+var outs:List[Bytes]=[]
+for l in 0..4{
+outs.push(scenes.expect(q.read_texture_level(tex,l)))
+}
+scenes.Scene{name:"mip_chain",outs:outs}
+}
+fn explicit_fs(f:gpu.FragIn,b:gpu.Binds)->gpu.FragOut{
+let x=f.frag_coord.x.to[Int]()
+let y=f.frag_coord.y.to[Int]()
+let cell=x/16+4*(y/16)
+let u=((x%16).to[F32]()+0.5)*0.0625
+let v=((y%16).to[F32]()+0.5)*0.0625
+let smp=if cell<4{1}else{2}
+gpu.color(b.sample_level(0,0,smp,gpu.v2(u,v),b.f32(0,3,cell)))
+}
+fn tex3_layout()->List[gpu.LayoutEntry]{
+[gpu.LayoutEntry{binding:0,kind:gpu.BindKind.Texture},gpu.LayoutEntry{binding:1,kind:gpu.BindKind.Sampler},gpu.LayoutEntry{binding:2,kind:gpu.BindKind.Sampler},gpu.LayoutEntry{binding:3,kind:gpu.BindKind.Storage}]
+}
+fn tex2_layout()->List[gpu.LayoutEntry]{
+[gpu.LayoutEntry{binding:0,kind:gpu.BindKind.Texture},gpu.LayoutEntry{binding:1,kind:gpu.BindKind.Sampler}]
+}
+/// A 16 by 16 texture with five levels sampled in eight cells of a 64 by 32 picture at levels of detail read from a storage buffer: the top row with nearest
+/// filters and nearest mip selection (0.4, 1.1, 1.6, 2.6), the bottom with linear filters and linear blending between levels (0, 0.5, 1.25, 3.5).
+pub fn mip_explicit(dev:gpu.Device)->scenes.Scene!gpu{
+let q=dev.queue()
+let t=scenes.rt(dev,64,32,gpu.Format.Rgba8)
+let tex=scenes5.mip_tex(dev,16,16,gpu.Format.Rgba8,5)
+var raw:List[Int]=[]
+for y in 0..16{
+for x in 0..16{
+raw.push((x*16)%256)
+raw.push((y*16)%256)
+raw.push(((x+y)%2)*255)
+raw.push(255)
+}
+}
+scenes.expect(q.write_texture(tex,Bytes.of(raw)))
+scenes.expect(q.generate_mips(tex))
+let lods=scenes.expect(dev.create_buffer_with(gpu.STORAGE,gpu.f32s([0.4,1.1,1.6,2.6,0.0,0.5,1.25,3.5]),"lods"))
+let s1=scenes5.sampler(dev,gpu.Address.Clamp,gpu.Filter.Nearest,gpu.Filter.Nearest,gpu.Filter.Nearest)
+let s2=scenes5.sampler(dev,gpu.Address.Clamp,gpu.Filter.Linear,gpu.Filter.Linear,gpu.Filter.Linear)
+let lay=scenes5.tex3_layout()
+let bg=scenes.expect(dev.create_bind_group(lay,[gpu.BindEntry{binding:0,res:gpu.Resource.Sampled(tex)},gpu.BindEntry{binding:1,res:gpu.Resource.Samp(s1)},gpu.BindEntry{binding:2,res:gpu.Resource.Samp(s2)},gpu.BindEntry{binding:3,res:gpu.Resource.Storage(lods)}]))
+let pl=scenes.pipeline(dev,scenes.pass_vs,some(scenes5.explicit_fs),[scenes.pos_color_layout()],1,gpu.Topology.TriangleList,gpu.Cull.Off,gpu.FrontFace.Ccw,[gpu.ColorTarget.replace(gpu.Format.Rgba8)],none,[lay])
+var e=dev.encoder()
+var p=e.begin_pass(gpu.PassDesc{label:"mip_explicit",colors:[gpu.ColorAttach.clear(t,gpu.v4(0.0,0.0,0.0,1.0))],depth:none})
+p.set_pipeline(pl)
+p.set_vertex_buffer(0,scenes5.quad_vb(dev),0)
+p.set_bind_group(0,bg)
+p.draw(6,1,0,0)
+e.end_pass(own p)
+scenes.submit(dev,e)
+scenes.Scene{name:"mip_explicit",outs:[scenes.read(dev,t)]}
+}
+// A ground plane receding from `Z = 1` (bottom) to `Z = zfar` (top), as clip space positions (x, -1, 0.1 Z, Z) with the texture coordinates (2 X, 2 Z).
+fn ground(dev:gpu.Device,zfar:F32)->gpu.Buffer!gpu{
+let bl=scenes.pc(-1.5,-1.0,0.1,1.0,-3.0,2.0,0.0,0.0)
+let br=scenes.pc(1.5,-1.0,0.1,1.0,3.0,2.0,0.0,0.0)
+let tl=scenes.pc(-1.5,-1.0,0.1*zfar,zfar,-3.0,2.0*zfar,0.0,0.0)
+let tr=scenes.pc(1.5,-1.0,0.1*zfar,zfar,3.0,2.0*zfar,0.0,0.0)
+scenes.vbuf(dev,scenes.cat([bl,br,tl,tl,br,tr]))
+}
+fn tri_fs(f:gpu.FragIn,b:gpu.Binds)->gpu.FragOut{
+let a=f.dpdx(0)
+let c=f.dpdy(0)
+gpu.color(b.sample_grad(0,0,1,f.v[0].xy(),gpu.v2(a.x,a.y),gpu.v2(c.x,c.y)))
+}
+/// A checker texture of 32 by 32 texels with six levels on a ground plane that recedes in perspective, the level taken from the derivatives of the texture
+/// coordinates: trilinear on the left half of the picture, nearest mip selection with linear filtering within a level on the right.
+pub fn mip_trilinear(dev:gpu.Device)->scenes.Scene!gpu{
+let q=dev.queue()
+let t=scenes.rt(dev,64,48,gpu.Format.Rgba8)
+let tex=scenes5.mip_tex(dev,32,32,gpu.Format.Rgba8,6)
+var raw:List[Int]=[]
+for y in 0..32{
+for x in 0..32{
+let on=(x/4+y/4)%2
+raw.push(30+on*200)
+raw.push(x*8)
+raw.push(y*8)
+raw.push(255)
+}
+}
+scenes.expect(q.write_texture(tex,Bytes.of(raw)))
+scenes.expect(q.generate_mips(tex))
+let lay=scenes5.tex2_layout()
+let sa=scenes5.sampler(dev,gpu.Address.Repeat,gpu.Filter.Linear,gpu.Filter.Linear,gpu.Filter.Linear)
+let sb=scenes5.sampler(dev,gpu.Address.Repeat,gpu.Filter.Linear,gpu.Filter.Linear,gpu.Filter.Nearest)
+let mk=|s:gpu.Sampler|scenes.expect(dev.create_bind_group(lay,[gpu.BindEntry{binding:0,res:gpu.Resource.Sampled(tex)},gpu.BindEntry{binding:1,res:gpu.Resource.Samp(s)}]))
+let pl=scenes.pipeline_d(dev,scenes.pass_vs,some(scenes5.tri_fs),[scenes.pos_color_layout()],1,gpu.Topology.TriangleList,gpu.Cull.Off,[gpu.ColorTarget.replace(gpu.Format.Rgba8)],none,[lay],true)
+let vb=scenes5.ground(dev,6.0)
+var e=dev.encoder()
+var p=e.begin_pass(gpu.PassDesc{label:"mip_trilinear",colors:[gpu.ColorAttach.clear(t,gpu.v4(0.1,0.1,0.2,1.0))],depth:none})
+p.set_pipeline(pl)
+p.set_vertex_buffer(0,vb,0)
+p.set_bind_group(0,mk(sa))
+p.set_scissor(0,0,32,48)
+p.draw(6,1,0,0)
+p.set_bind_group(0,mk(sb))
+p.set_scissor(32,0,32,48)
+p.draw(6,1,0,0)
+e.end_pass(own p)
+scenes.submit(dev,e)
+scenes.Scene{name:"mip_trilinear",outs:[scenes.read(dev,t)]}
+}
+fn deriv_fs(f:gpu.FragIn,b:gpu.Binds)->gpu.FragOut{
+let a=f.dpdx(0)
+let c=f.dpdy(0)
+gpu.color(gpu.v4(scenes5.fabs(a.x)*40.0,scenes5.fabs(c.y)*40.0,scenes5.fabs(a.y)*40.0+scenes5.fabs(c.x)*40.0,1.0))
+}
+/// The derivatives of a varying as colours on the same plane: asked for (`derivs`) on the left half, not asked for (zeros, so black) on the right.
+pub fn deriv(dev:gpu.Device)->scenes.Scene!gpu{
+let t=scenes.rt(dev,48,32,gpu.Format.Rgba8)
+let vb=scenes5.ground(dev,4.0)
+let on=scenes.pipeline_d(dev,scenes.pass_vs,some(scenes5.deriv_fs),[scenes.pos_color_layout()],1,gpu.Topology.TriangleList,gpu.Cull.Off,[gpu.ColorTarget.replace(gpu.Format.Rgba8)],none,[],true)
+let off=scenes.pipeline_d(dev,scenes.pass_vs,some(scenes5.deriv_fs),[scenes.pos_color_layout()],1,gpu.Topology.TriangleList,gpu.Cull.Off,[gpu.ColorTarget.replace(gpu.Format.Rgba8)],none,[],false)
+var e=dev.encoder()
+var p=e.begin_pass(gpu.PassDesc{label:"deriv",colors:[gpu.ColorAttach.clear(t,gpu.v4(0.0,0.0,0.0,1.0))],depth:none})
+p.set_vertex_buffer(0,vb,0)
+p.set_pipeline(on)
+p.set_scissor(0,0,24,32)
+p.draw(6,1,0,0)
+p.set_pipeline(off)
+p.set_scissor(24,0,24,32)
+p.draw(6,1,0,0)
+e.end_pass(own p)
+scenes.submit(dev,e)
+scenes.Scene{name:"deriv",outs:[scenes.read(dev,t)]}
+}
+fn formats_fs(f:gpu.FragIn,b:gpu.Binds)->gpu.FragOut{
+let x=f.frag_coord.x.to[Int]()
+let y=f.frag_coord.y.to[Int]()
+let cell=x/16+2*(y/16)
+let u=((x%16).to[F32]()+0.5)*0.09375-0.25
+let v=((y%16).to[F32]()+0.5)*0.09375-0.25
+gpu.color(b.sample_level(0,0,1,gpu.v2(u,v),b.f32(0,2,cell)))
+}
+/// A two-channel half-float texture of 8 by 8 texels with four levels (the levels are rounded to half floats), repeated and filtered linearly between levels,
+/// in four cells at levels 0.5, 1.5, 2.5 and 1.
+pub fn mip_formats(dev:gpu.Device)->scenes.Scene!gpu{
+let q=dev.queue()
+let t=scenes.rt(dev,32,32,gpu.Format.Rgba8)
+let tex=scenes5.mip_tex(dev,8,8,gpu.Format.Rg16F,4)
+var vals:List[F32]=[]
+for i in 0..64{
+for c in 0..2{
+vals.push(((i*5+c*3)%13).to[F32]()/8.0)
+}
+}
+scenes.expect(q.write_texture(tex,scenes3.half_bytes(vals)))
+scenes.expect(q.generate_mips(tex))
+let lods=scenes.expect(dev.create_buffer_with(gpu.STORAGE,gpu.f32s([0.5,1.5,2.5,1.0]),"lods"))
+let s=scenes5.sampler(dev,gpu.Address.Repeat,gpu.Filter.Linear,gpu.Filter.Linear,gpu.Filter.Linear)
+let lay=[gpu.LayoutEntry{binding:0,kind:gpu.BindKind.Texture},gpu.LayoutEntry{binding:1,kind:gpu.BindKind.Sampler},gpu.LayoutEntry{binding:2,kind:gpu.BindKind.Storage}]
+let bg=scenes.expect(dev.create_bind_group(lay,[gpu.BindEntry{binding:0,res:gpu.Resource.Sampled(tex)},gpu.BindEntry{binding:1,res:gpu.Resource.Samp(s)},gpu.BindEntry{binding:2,res:gpu.Resource.Storage(lods)}]))
+let pl=scenes.pipeline(dev,scenes.pass_vs,some(scenes5.formats_fs),[scenes.pos_color_layout()],1,gpu.Topology.TriangleList,gpu.Cull.Off,gpu.FrontFace.Ccw,[gpu.ColorTarget.replace(gpu.Format.Rgba8)],none,[lay])
+var e=dev.encoder()
+var p=e.begin_pass(gpu.PassDesc{label:"mip_formats",colors:[gpu.ColorAttach.clear(t,gpu.v4(0.0,0.0,0.0,1.0))],depth:none})
+p.set_pipeline(pl)
+p.set_vertex_buffer(0,scenes5.quad_vb(dev),0)
+p.set_bind_group(0,bg)
+p.draw(6,1,0,0)
+e.end_pass(own p)
+scenes.submit(dev,e)
+scenes.Scene{name:"mip_formats",outs:[scenes.read(dev,t)]}
+}
+/// All the scenes of this stage.
+pub fn all(dev:gpu.Device)->List[scenes.Scene]!gpu{
+[scenes5.mip_chain(dev),scenes5.mip_explicit(dev),scenes5.mip_trilinear(dev),scenes5.deriv(dev),scenes5.mip_formats(dev)]
+}

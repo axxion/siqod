@@ -1,0 +1,379 @@
+// Scenes of `std.gpu` on `gpu.soft` (5.9g1b): compute stages that write storage buffers, and the forge-like scene of `docs/gpu-design.md` section 4: a dozen
+// objects given as signed distance functions baked to surfels, a ground, 64 instanced characters, one directional light with a shadow map, 320 by 180.
+// Same contract as `scenes.sq`; `tools/golden_gpu.py` draws the same scenes independently.
+use pkg.scenes
+use pkg.scenes3
+use pkg.scenes4
+fn len2(x:F32,y:F32)->F32{
+(x*x+y*y).sqrt()
+}
+fn len3(x:F32,y:F32,z:F32)->F32{
+((x*x+y*y)+z*z).sqrt()
+}
+fn fmax(a:F32,b:F32)->F32{
+if a>b{a}else{b}
+}
+fn fmin(a:F32,b:F32)->F32{
+if a<b{a}else{b}
+}
+fn fabs(x:F32)->F32{
+if x<0.0{-x}else{x}
+}
+fn gen_cs(inv:gpu.ComputeIn,b:gpu.Binds)->List[gpu.Store]{
+let g=inv.global_id.0.to[F32]()
+[gpu.Store{group:0,binding:0,index:inv.global_id.0,value:gpu.v4(g,g*g*0.5,g.sqrt(),inv.local_id.0.to[F32]())}]
+}
+fn mix_cs(inv:gpu.ComputeIn,b:gpu.Binds)->List[gpu.Store]{
+let i=inv.global_id.0
+let a=b.vec4(0,0,i)
+let c=b.vec4(0,0,(i+1)%64)
+[gpu.Store{group:0,binding:1,index:i,value:gpu.v4(a.x+c.x,a.y*c.y,a.z-c.z,a.w+c.w*0.25)}]
+}
+fn grid_cs(inv:gpu.ComputeIn,b:gpu.Binds)->List[gpu.Store]{
+let x=inv.global_id.0
+let y=inv.global_id.1
+let a=b.vec4(0,0,(x+y*16)%64)
+[gpu.Store{group:0,binding:2,index:x+y*16,value:gpu.v4(x.to[F32](),y.to[F32](),(x*y).to[F32](),a.y)}]
+}
+/// Three dispatches over storage buffers: 64 invocations write a vector each (with a square root), 64 more read the first buffer (at their place and the next)
+/// and write a second, and 256 invocations in a 2D grid of 4 by 4 workgroups of 4 by 4 write a third from the first. The three buffers are read back.
+pub fn compute_buffer(dev:gpu.Device)->scenes.Scene!gpu{
+let q=dev.queue()
+let usage=gpu.STORAGE|gpu.COPY_SRC
+let a=scenes.expect(dev.create_buffer(1024,usage,"a"))
+let b=scenes.expect(dev.create_buffer(1024,usage,"b"))
+let c=scenes.expect(dev.create_buffer(4096,usage,"c"))
+let lay=[gpu.LayoutEntry{binding:0,kind:gpu.BindKind.Storage},gpu.LayoutEntry{binding:1,kind:gpu.BindKind.Storage},gpu.LayoutEntry{binding:2,kind:gpu.BindKind.Storage}]
+let bg=scenes.expect(dev.create_bind_group(lay,[gpu.BindEntry{binding:0,res:gpu.Resource.Storage(a)},gpu.BindEntry{binding:1,res:gpu.Resource.Storage(b)},gpu.BindEntry{binding:2,res:gpu.Resource.Storage(c)}]))
+let p1=scenes.expect(dev.create_compute_pipeline(gpu.ComputePipelineDesc{label:"gen",shader:scenes7.gen_cs,workgroup:(8,1,1),layouts:[lay]}))
+let p2=scenes.expect(dev.create_compute_pipeline(gpu.ComputePipelineDesc{label:"mix",shader:scenes7.mix_cs,workgroup:(8,1,1),layouts:[lay]}))
+let p3=scenes.expect(dev.create_compute_pipeline(gpu.ComputePipelineDesc{label:"grid",shader:scenes7.grid_cs,workgroup:(4,4,1),layouts:[lay]}))
+var e=dev.encoder()
+var p=e.begin_compute_pass()
+p.set_bind_group(0,bg)
+p.set_pipeline(p1)
+p.dispatch(8,1,1)
+p.set_pipeline(p2)
+p.dispatch(8,1,1)
+p.set_pipeline(p3)
+p.dispatch(4,4,1)
+e.end_compute_pass(own p)
+scenes.submit(dev,e)
+scenes.Scene{name:"compute_buffer",outs:[scenes.expect(q.read_buffer(a,0,1024)),scenes.expect(q.read_buffer(b,0,1024)),scenes.expect(q.read_buffer(c,0,4096))]}
+}
+fn inst_cs(inv:gpu.ComputeIn,b:gpu.Binds)->List[gpu.Store]{
+let i=inv.global_id.0
+let x=((i%4).to[F32]()-1.5)*0.4
+let y=((i/4).to[F32]()-1.5)*0.4
+let f=i.to[F32]()/15.0
+[gpu.Store{group:0,binding:0,index:2*i,value:gpu.v4(x,y,0.05+0.12*f,0.0)},gpu.Store{group:0,binding:0,index:2*i+1,value:gpu.v4(f.sqrt(),1.0-f,0.3+0.5*f*f,1.0)}]
+}
+fn inst_vs(v:gpu.VertexIn,b:gpu.Binds)->gpu.VertexOut{
+let p=v.attrs[0]
+let d=b.vec4(0,0,2*v.instance_index)
+let c=b.vec4(0,0,2*v.instance_index+1)
+gpu.VertexOut{pos:gpu.v4(p.x*d.z+d.x,p.y*d.z+d.y,0.0,1.0),v:[c]}
+}
+/// A compute dispatch makes the data of 16 instances (position, size and colour, with square roots) in a storage buffer that a render pass then reads in its
+/// vertex stage: the colour picture and the buffer are read back.
+pub fn compute_draw(dev:gpu.Device)->scenes.Scene!gpu{
+let q=dev.queue()
+let t=scenes.rt(dev,48,48,gpu.Format.Rgba8)
+let inst=scenes.expect(dev.create_buffer(512,gpu.STORAGE|gpu.COPY_SRC,"instances"))
+let lay=[gpu.LayoutEntry{binding:0,kind:gpu.BindKind.Storage}]
+let bg=scenes.expect(dev.create_bind_group(lay,[gpu.BindEntry{binding:0,res:gpu.Resource.Storage(inst)}]))
+let cp=scenes.expect(dev.create_compute_pipeline(gpu.ComputePipelineDesc{label:"inst",shader:scenes7.inst_cs,workgroup:(4,1,1),layouts:[lay]}))
+let corners=scenes.vbuf(dev,[-1.0,-1.0,1.0,-1.0,-1.0,1.0,-1.0,1.0,1.0,-1.0,1.0,1.0])
+let l2=gpu.VertexLayout{stride:8,step:gpu.Step.PerVertex,attrs:[scenes.vattr(0,0,gpu.VFormat.Float32x2)]}
+let pl=scenes.pipeline(dev,scenes7.inst_vs,some(scenes.pass_fs),[l2],1,gpu.Topology.TriangleList,gpu.Cull.Off,gpu.FrontFace.Ccw,[gpu.ColorTarget.replace(gpu.Format.Rgba8)],none,[lay])
+var e=dev.encoder()
+var c=e.begin_compute_pass()
+c.set_pipeline(cp)
+c.set_bind_group(0,bg)
+c.dispatch(4,1,1)
+e.end_compute_pass(own c)
+var p=e.begin_pass(gpu.PassDesc{label:"compute_draw",colors:[gpu.ColorAttach.clear(t,gpu.v4(0.05,0.05,0.1,1.0))],depth:none})
+p.set_pipeline(pl)
+p.set_vertex_buffer(0,corners,0)
+p.set_bind_group(0,bg)
+p.draw(6,16,0,0)
+e.end_pass(own p)
+scenes.submit(dev,e)
+scenes.Scene{name:"compute_draw",outs:[scenes.read(dev,t),scenes.expect(q.read_buffer(inst,0,512))]}
+}
+// ---- the forge-like scene ----
+// A signed-distance object: its kind (0 sphere, 1 box, 2 torus about y, 3 capsule about y), centre, three parameters and colour.
+struct Obj{
+kind:Int
+cx:F32
+cy:F32
+cz:F32
+a:F32
+b:F32
+c:F32
+r:F32
+g:F32
+bl:F32
+}
+fn obj(kind:Int,cx:F32,cy:F32,cz:F32,a:F32,b:F32,c:F32,r:F32,g:F32,bl:F32)->scenes7.Obj{
+scenes7.Obj{kind:kind,cx:cx,cy:cy,cz:cz,a:a,b:b,c:c,r:r,g:g,bl:bl}
+}
+fn objects()->List[scenes7.Obj]{
+[
+scenes7.obj(0,-5.2,0.9,-1.0,0.9,0.0,0.0,0.85,0.35,0.30),
+scenes7.obj(1,-3.4,0.7,-2.2,0.7,0.7,0.7,0.30,0.55,0.85),
+scenes7.obj(2,-1.6,0.5,-0.6,0.7,0.3,0.0,0.90,0.80,0.30),
+scenes7.obj(3,0.0,0.9,-2.4,0.5,0.4,0.0,0.35,0.80,0.45),
+scenes7.obj(0,1.6,0.6,-0.7,0.6,0.0,0.0,0.80,0.50,0.85),
+scenes7.obj(1,3.2,0.5,-2.0,0.5,0.5,0.9,0.85,0.65,0.40),
+scenes7.obj(2,5.0,0.45,-0.8,0.6,0.25,0.0,0.40,0.75,0.80),
+scenes7.obj(3,-4.4,0.8,1.2,0.4,0.4,0.0,0.75,0.75,0.40),
+scenes7.obj(0,-2.2,0.45,1.6,0.45,0.0,0.0,0.55,0.60,0.90),
+scenes7.obj(1,-0.2,0.4,1.4,0.6,0.4,0.4,0.90,0.45,0.55),
+scenes7.obj(3,2.0,0.7,1.5,0.3,0.4,0.0,0.45,0.85,0.60),
+scenes7.obj(0,4.0,1.0,1.4,1.0,0.0,0.0,0.85,0.85,0.85)
+]
+}
+fn sdf(o:scenes7.Obj,px:F32,py:F32,pz:F32)->F32{
+if o.kind==0{
+scenes7.len3(px-o.cx,py-o.cy,pz-o.cz)-o.a
+}else if o.kind==1{
+let qx=scenes7.fabs(px-o.cx)-o.a
+let qy=scenes7.fabs(py-o.cy)-o.b
+let qz=scenes7.fabs(pz-o.cz)-o.c
+let outer=scenes7.len3(scenes7.fmax(qx,0.0),scenes7.fmax(qy,0.0),scenes7.fmax(qz,0.0))
+let inner=scenes7.fmin(scenes7.fmax(scenes7.fmax(qx,qy),qz),0.0)
+outer+inner
+}else if o.kind==2{
+let qx=scenes7.len2(px-o.cx,pz-o.cz)-o.a
+let qy=py-o.cy
+scenes7.len2(qx,qy)-o.b
+}else{
+let dy=py-o.cy
+let cl=if dy<-o.a{-o.a}else if dy>o.a{o.a}else{dy}
+scenes7.len3(px-o.cx,dy-cl,pz-o.cz)-o.b
+}
+}
+// The surfels of an object: the points of a 10 by 10 by 10 grid over its box that lie within 0.6 cells of its surface, moved onto the surface along the
+// gradient of the distance. Each is twelve floats: centre and size, normal, colour.
+fn bake(o:scenes7.Obj)->List[F32]{
+var ex=o.a
+var ey=o.a
+var ez=o.a
+if o.kind==1{
+ey=o.b
+ez=o.c
+}else if o.kind==2{
+ex=o.a+o.b
+ey=o.b
+ez=o.a+o.b
+}else if o.kind==3{
+ex=o.b
+ey=o.a+o.b
+ez=o.b
+}
+ex=ex+0.15
+ey=ey+0.15
+ez=ez+0.15
+let cmax=(2.0*scenes7.fmax(scenes7.fmax(ex,ey),ez))/10.0
+var out:List[F32]=[]
+for i in 0..10{
+let px=o.cx+(((i.to[F32]()+0.5)*2.0)/10.0-1.0)*ex
+for j in 0..10{
+let py=o.cy+(((j.to[F32]()+0.5)*2.0)/10.0-1.0)*ey
+for k in 0..10{
+let pz=o.cz+(((k.to[F32]()+0.5)*2.0)/10.0-1.0)*ez
+let d=scenes7.sdf(o,px,py,pz)
+if scenes7.fabs(d)<0.6*cmax{
+let e:F32=0.01
+let gx=scenes7.sdf(o,px+e,py,pz)-scenes7.sdf(o,px-e,py,pz)
+let gy=scenes7.sdf(o,px,py+e,pz)-scenes7.sdf(o,px,py-e,pz)
+let gz=scenes7.sdf(o,px,py,pz+e)-scenes7.sdf(o,px,py,pz-e)
+let kk=1.0/scenes7.len3(gx,gy,gz)
+let nx=gx*kk
+let ny=gy*kk
+let nz=gz*kk
+for v in[px-d*nx,py-d*ny,pz-d*nz,0.65*cmax,nx,ny,nz,0.0,o.r,o.g,o.bl,1.0]{
+out.push(v)
+}
+}
+}
+}
+}
+out
+}
+/// All the surfels: a ground of 40 by 28 (in two shades of a checker) and the twelve objects.
+pub fn surfels()->List[F32]{
+var out:List[F32]=[]
+for i in 0..40{
+for j in 0..28{
+let x=-7.0+0.35*(i.to[F32]()+0.5)
+let z=-5.0+0.4*(j.to[F32]()+0.5)
+let s:F32=if((i/4)+(j/4))%2==0{1.0}else{0.8}
+for v in[x,0.0,z,0.3,0.0,1.0,0.0,0.0,0.55*s,0.52*s,0.45*s,1.0]{
+out.push(v)
+}
+}
+}
+for o in scenes7.objects(){
+for v in scenes7.bake(o){
+out.push(v)
+}
+}
+out
+}
+fn corner(v:gpu.VertexIn,b:gpu.Binds)->gpu.Vec3{
+let i=v.instance_index
+let d0=b.vec4(0,0,3*i)
+let d1=b.vec4(0,0,3*i+1)
+let n=d1.xyz()
+let up=if scenes7.fabs(n.y)<0.9{gpu.v3(0.0,1.0,0.0)}else{gpu.v3(1.0,0.0,0.0)}
+let t=up.cross(n).normalize()
+let bb=n.cross(t)
+let sx=((v.vertex_index%2)*2-1).to[F32]()
+let sy=((v.vertex_index/2)*2-1).to[F32]()
+d0.xyz()+(t*sx+bb*sy)*d0.w
+}
+fn surfel_shadow_vs(v:gpu.VertexIn,b:gpu.Binds)->gpu.VertexOut{
+let w=scenes7.corner(v,b)
+gpu.VertexOut{pos:b.mat4(0,3,1).mul_vec(w.extend(1.0)),v:[]}
+}
+fn shade_vs(w:gpu.Vec3,n:gpu.Vec4,c:gpu.Vec4,b:gpu.Binds)->gpu.VertexOut{
+let lp=b.mat4(0,3,1).mul_vec(w.extend(1.0))
+gpu.VertexOut{pos:b.mat4(0,3,0).mul_vec(w.extend(1.0)),v:[n,c,gpu.v4(lp.x*0.5+0.5,0.5-lp.y*0.5,lp.z,0.0)]}
+}
+fn surfel_vs(v:gpu.VertexIn,b:gpu.Binds)->gpu.VertexOut{
+let w=scenes7.corner(v,b)
+let i=v.instance_index
+scenes7.shade_vs(w,b.vec4(0,0,3*i+1),b.vec4(0,0,3*i+2),b)
+}
+fn char_world(v:gpu.VertexIn,b:gpu.Binds)->gpu.Vec4{
+let p=v.attrs[0]
+b.mat4(0,0,v.instance_index).mul_vec(gpu.v4(p.x,p.y,p.z,1.0))
+}
+fn char_shadow_vs(v:gpu.VertexIn,b:gpu.Binds)->gpu.VertexOut{
+gpu.VertexOut{pos:b.mat4(0,3,1).mul_vec(scenes7.char_world(v,b)),v:[]}
+}
+fn char_vs(v:gpu.VertexIn,b:gpu.Binds)->gpu.VertexOut{
+let n=v.attrs[1]
+let w=scenes7.char_world(v,b)
+scenes7.shade_vs(w.xyz(),b.mat4(0,0,v.instance_index).mul_vec(gpu.v4(n.x,n.y,n.z,0.0)),b.vec4(0,4,v.instance_index),b)
+}
+fn main_fs(f:gpu.FragIn,b:gpu.Binds)->gpu.FragOut{
+let n=f.v[0].xyz().normalize()
+let l=b.vec4(0,3,8).xyz()
+let ndl=gpu.saturate(n.dot(l))
+let sc=f.v[2]
+let sh=b.sample_compare(0,1,2,sc.xy(),sc.z-0.004)
+let k=0.25+0.15*n.y+0.75*ndl*sh
+let c=f.v[1]
+gpu.color(gpu.v4(c.x*k,c.y*k,c.z*k,1.0))
+}
+fn shadow_layout()->List[gpu.LayoutEntry]{
+[gpu.LayoutEntry{binding:0,kind:gpu.BindKind.Storage},gpu.LayoutEntry{binding:3,kind:gpu.BindKind.Uniform}]
+}
+fn main_layout()->List[gpu.LayoutEntry]{
+[gpu.LayoutEntry{binding:0,kind:gpu.BindKind.Storage},gpu.LayoutEntry{binding:1,kind:gpu.BindKind.DepthTexture},gpu.LayoutEntry{binding:2,kind:gpu.BindKind.Comparison},gpu.LayoutEntry{binding:3,kind:gpu.BindKind.Uniform}]
+}
+fn char_layout()->List[gpu.LayoutEntry]{
+[gpu.LayoutEntry{binding:0,kind:gpu.BindKind.Storage},gpu.LayoutEntry{binding:1,kind:gpu.BindKind.DepthTexture},gpu.LayoutEntry{binding:2,kind:gpu.BindKind.Comparison},gpu.LayoutEntry{binding:3,kind:gpu.BindKind.Uniform},gpu.LayoutEntry{binding:4,kind:gpu.BindKind.Storage}]
+}
+// The model matrices (16 floats each) and tints (4) of the 64 characters: a grid of 16 by 4 standing on the ground, four headings.
+fn characters()->(List[F32],List[F32]){
+var models:List[F32]=[]
+var tints:List[F32]=[]
+let headings=[(1.0,0.0),(0.8660254,0.5),(0.5,0.8660254),(0.0,1.0)]
+for i in 0..64{
+let gx=-6.0+0.8*(i%16).to[F32]()
+let gz=2.6+0.9*(i/16).to[F32]()
+let h=headings[i%4]
+let model=gpu.Mat4.translate(gx,0.36,gz).mul_mat(gpu.Mat4.rotate_y(h.0,h.1).mul_mat(gpu.Mat4.scale(0.22,0.45,0.22)))
+for w in model.to_list(){
+models.push(w)
+}
+tints.push(0.6+0.4*((i*5)%7).to[F32]()/6.0)
+tints.push(0.6+0.4*((i*3)%5).to[F32]()/4.0)
+tints.push(0.6+0.4*((i*2)%3).to[F32]()/2.0)
+tints.push(1.0)
+}
+(models,tints)
+}
+/// The matrices of the scene: the camera (a perspective view at 30 degrees above the ground) and the light (an orthographic view along the light's direction,
+/// 20 by 20 units), as 32 floats, then the direction to the light.
+pub fn uniforms()->List[F32]{
+let proj=gpu.Mat4.perspective(2.4142137,320.0/180.0,0.5,60.0)
+let view=gpu.Mat4.translate(0.0,-0.5,-13.0).mul_mat(gpu.Mat4.rotate_x(0.8660254,0.5))
+let cam=proj.mul_mat(view)
+let l=gpu.v3(0.5,0.8,0.33).normalize()
+let right=gpu.v3(0.0,1.0,0.0).cross(l).normalize()
+let up=l.cross(right)
+let lv=gpu.Mat4.from_rows([right.x,right.y,right.z,0.0,up.x,up.y,up.z,0.0,l.x,l.y,l.z,0.0,0.0,0.0,0.0,1.0])
+let lo=gpu.Mat4.from_rows([0.1,0.0,0.0,0.0,0.0,0.1,0.0,0.0,0.0,0.0,-0.05,0.5,0.0,0.0,0.0,1.0])
+let lvp=lo.mul_mat(lv)
+var out=cam.to_list()
+for w in lvp.to_list(){
+out.push(w)
+}
+out.push(l.x)
+out.push(l.y)
+out.push(l.z)
+out.push(0.0)
+out
+}
+/// The forge-like scene: about two thousand surfels of twelve distance-field objects and a ground, 64 characters (instanced cubes), a 128 by 128 shadow map from
+/// one directional light (compared with a 2 by 2 filter) and the lit picture at 320 by 180; the picture and the shadow map are read back.
+pub fn forge(dev:gpu.Device)->scenes.Scene!gpu{
+let t=scenes.rt(dev,320,180,gpu.Format.Rgba8)
+let dt=scenes.rt(dev,320,180,gpu.Format.Depth32F)
+let sm=scenes.expect(dev.create_texture(128,128,gpu.Format.Depth32F,gpu.TARGET|gpu.SAMPLE|gpu.COPY_SRC,"shadow map"))
+let sf=scenes7.surfels()
+let nsurf=sf.len()/12
+let surf=scenes.expect(dev.create_buffer_with(gpu.STORAGE,gpu.f32s(sf),"surfels"))
+let ch=scenes7.characters()
+let models=scenes.expect(dev.create_buffer_with(gpu.STORAGE,gpu.f32s(ch.0),"models"))
+let tints=scenes.expect(dev.create_buffer_with(gpu.STORAGE,gpu.f32s(ch.1),"tints"))
+let un=scenes.expect(dev.create_buffer_with(gpu.UNIFORM,gpu.f32s(scenes7.uniforms()),"uniforms"))
+let samp=scenes.expect(dev.create_sampler(gpu.SamplerDesc.comparison(gpu.Compare.LessEqual,true)))
+let sl=scenes7.shadow_layout()
+let ml=scenes7.main_layout()
+let cl=scenes7.char_layout()
+let bg_ss=scenes.expect(dev.create_bind_group(sl,[gpu.BindEntry{binding:0,res:gpu.Resource.Storage(surf)},gpu.BindEntry{binding:3,res:gpu.Resource.Uniform(un)}]))
+let bg_cs=scenes.expect(dev.create_bind_group(sl,[gpu.BindEntry{binding:0,res:gpu.Resource.Storage(models)},gpu.BindEntry{binding:3,res:gpu.Resource.Uniform(un)}]))
+let bg_sm=scenes.expect(dev.create_bind_group(ml,[gpu.BindEntry{binding:0,res:gpu.Resource.Storage(surf)},gpu.BindEntry{binding:1,res:gpu.Resource.Depth(sm)},gpu.BindEntry{binding:2,res:gpu.Resource.Samp(samp)},gpu.BindEntry{binding:3,res:gpu.Resource.Uniform(un)}]))
+let bg_cm=scenes.expect(dev.create_bind_group(cl,[gpu.BindEntry{binding:0,res:gpu.Resource.Storage(models)},gpu.BindEntry{binding:1,res:gpu.Resource.Depth(sm)},gpu.BindEntry{binding:2,res:gpu.Resource.Samp(samp)},gpu.BindEntry{binding:3,res:gpu.Resource.Uniform(un)},gpu.BindEntry{binding:4,res:gpu.Resource.Storage(tints)}]))
+let ds=some(gpu.DepthState.test(gpu.Format.Depth32F,true,gpu.Compare.Less))
+let tg=[gpu.ColorTarget.replace(gpu.Format.Rgba8)]
+let cube_vb=scenes.vbuf(dev,scenes4.cube_vertices())
+let cube_ib=scenes.expect(dev.create_buffer_with(gpu.INDEX,gpu.u16s(scenes4.cube_indices()),"cube indices"))
+let p_ss=scenes.pipeline(dev,scenes7.surfel_shadow_vs,none,[],0,gpu.Topology.TriangleStrip,gpu.Cull.Off,gpu.FrontFace.Ccw,[],ds,[sl])
+let p_cs=scenes.pipeline(dev,scenes7.char_shadow_vs,none,[scenes4.cube_layout()],0,gpu.Topology.TriangleList,gpu.Cull.Off,gpu.FrontFace.Ccw,[],ds,[sl])
+let p_sm=scenes.pipeline(dev,scenes7.surfel_vs,some(scenes7.main_fs),[],3,gpu.Topology.TriangleStrip,gpu.Cull.Off,gpu.FrontFace.Ccw,tg,ds,[ml])
+let p_cm=scenes.pipeline(dev,scenes7.char_vs,some(scenes7.main_fs),[scenes4.cube_layout()],3,gpu.Topology.TriangleList,gpu.Cull.Back,gpu.FrontFace.Ccw,tg,ds,[cl])
+var e=dev.encoder()
+var s=e.begin_pass(gpu.PassDesc{label:"shadow",colors:[],depth:some(gpu.DepthAttach.clear(sm,1.0))})
+s.set_pipeline(p_ss)
+s.set_bind_group(0,bg_ss)
+s.draw(4,nsurf,0,0)
+s.set_pipeline(p_cs)
+s.set_bind_group(0,bg_cs)
+s.set_vertex_buffer(0,cube_vb,0)
+s.set_index_buffer(cube_ib,gpu.IndexFormat.U16,0)
+s.draw_indexed(36,64,0,0,0)
+e.end_pass(own s)
+var p=e.begin_pass(gpu.PassDesc{label:"forge",colors:[gpu.ColorAttach.clear(t,gpu.v4(0.45,0.6,0.8,1.0))],depth:some(gpu.DepthAttach.clear(dt,1.0))})
+p.set_pipeline(p_sm)
+p.set_bind_group(0,bg_sm)
+p.draw(4,nsurf,0,0)
+p.set_pipeline(p_cm)
+p.set_bind_group(0,bg_cm)
+p.set_vertex_buffer(0,cube_vb,0)
+p.set_index_buffer(cube_ib,gpu.IndexFormat.U16,0)
+p.draw_indexed(36,64,0,0,0)
+e.end_pass(own p)
+scenes.submit(dev,e)
+scenes.Scene{name:"forge",outs:[scenes.read(dev,t),scenes.read(dev,sm)]}
+}
+/// All the scenes of this stage.
+pub fn all(dev:gpu.Device)->List[scenes.Scene]!gpu{
+[scenes7.compute_buffer(dev),scenes7.compute_draw(dev),scenes7.forge(dev)]
+}

@@ -4,8 +4,8 @@
 // several colour targets, nearest and bilinear sampling, comparison sampling, bands of rows on all the cores with the same bytes for any number of
 // threads). Shaders are not compiled in this stage: a pipeline takes its vertex and fragment stages as Siqod closures that `gpu.soft` calls per vertex and per
 // fragment, written in the subset that 5.9g2 will compile (`siq topic gpu`). All the shader arithmetic is `F32` (`docs/design.md` 3.1: single precision on
-// every target). Creating and submitting GPU work is the effect `!gpu` (`docs/design.md` 6); submitting also says `!async` because the soft device runs its bands
-// as tasks (`task.par_map`). Errors are values: `Res[T, gpu.Err]` with a code `GPUnnn` that `siq topic gpu` lists.
+// every target). Creating and submitting GPU work is the effect `!gpu` (`docs/design.md` 6); submitting says `!gpu` only: the wait of the soft device for the bands of a pass,
+// which it runs as tasks (`task.par_map`), is part of `!gpu` (`effects.ui_owned`). Errors are values: `Res[T, gpu.Err]` with a code `GPUnnn` that `siq topic gpu` lists.
 /// An error of the GPU layer: a code `GPUnnn` and a message that names what to change.
 @derive(Eq,Show)
 pub struct Err{
@@ -275,6 +275,7 @@ Rg32F
 Rgba32F
 Depth16
 Depth32F
+Stencil8
 }
 /// How a value `a` is compared with a value `b` (depth tests and comparison samplers pass when `a OP b`).
 @derive(Eq,Show)
@@ -332,6 +333,21 @@ Mirror
 pub enum Topology{
 TriangleList
 TriangleStrip
+LineList
+LineStrip
+PointList
+}
+/// What a stencil test does with the stored value.
+@derive(Eq,Show)
+pub enum StencilOp{
+Keep
+Zero
+Replace
+Invert
+IncClamp
+DecClamp
+IncWrap
+DecWrap
 }
 @derive(Eq,Show)
 pub enum Cull{
@@ -408,7 +424,12 @@ pub max_instances:Int
 fn limits_default()->gpu.Limits{
 gpu.Limits{max_texture_size:8192,max_buffer_size:268435456,max_color_targets:4,max_bind_groups:4,max_vertex_buffers:8,max_varyings:8,max_instances:65536}
 }
+// Not a colour format: a depth format or the stencil format.
 fn is_depth(f:gpu.Format)->Bool{
+f==gpu.Format.Depth16 or f==gpu.Format.Depth32F or f==gpu.Format.Stencil8
+}
+// A format of the depth attachment.
+fn is_zfmt(f:gpu.Format)->Bool{
 f==gpu.Format.Depth16 or f==gpu.Format.Depth32F
 }
 /// The number of channels of a format (1 for depth).
@@ -425,6 +446,7 @@ Rg32F=>2
 Rgba32F=>4
 Depth16=>1
 Depth32F=>1
+Stencil8=>1
 }
 }
 /// The bytes of one texel of a format.
@@ -441,6 +463,7 @@ Rg32F=>8
 Rgba32F=>16
 Depth16=>2
 Depth32F=>4
+Stencil8=>1
 }
 }
 // Whether a format can be blended (the 32-bit float formats cannot, as in WebGPU) and used as a colour target (depth formats cannot).
@@ -462,6 +485,7 @@ Rg32F=>4
 Rgba32F=>4
 Depth16=>2
 Depth32F=>4
+Stencil8=>1
 }
 }
 /// The half-float bits (IEEE 754 binary16) of `v`, rounded to nearest even; overflow gives infinity, a NaN gives 0x7E00.
@@ -540,6 +564,7 @@ Rg32F=>v
 Rgba32F=>v
 Depth16=>gpu.unorm_byte(v,65535).to[F32]()/65535.0
 Depth32F=>v
+Stencil8=>v
 }
 }
 // Writes the channel `v` of a texel at `at` (little endian) and gives the bytes written.
@@ -550,6 +575,8 @@ if f==gpu.Format.R8 or f==gpu.Format.Rg8 or f==gpu.Format.Rgba8{
 bits=gpu.unorm_byte(v,255)
 }else if f==gpu.Format.Depth16{
 bits=gpu.unorm_byte(v,65535)
+}else if f==gpu.Format.Stencil8{
+bits=gpu.ftoi(v)&255
 }else if n==2{
 bits=gpu.half_bits(v)
 }else{
@@ -571,6 +598,8 @@ if f==gpu.Format.R8 or f==gpu.Format.Rg8 or f==gpu.Format.Rgba8{
 bits.to[F32]()/255.0
 }else if f==gpu.Format.Depth16{
 bits.to[F32]()/65535.0
+}else if f==gpu.Format.Stencil8{
+bits.to[F32]()
 }else if n==2{
 gpu.half_value(bits)
 }else{
@@ -626,6 +655,21 @@ i+=4
 }
 out
 }
+/// The number of mip levels of a full chain for a texture of this size: 1 + floor(log2(max(width, height))).
+pub fn mip_count(width:Int,height:Int)->Int{
+var n=1
+var m=if width>height{width}else{height}
+while m>1{
+m=m/2
+n+=1
+}
+n
+}
+/// The size of level `l` of a dimension of `n` texels: `max(1, n >> l)`.
+pub fn level_size(n:Int,l:Int)->Int{
+let v=n>>l
+if v<1{1}else{v}
+}
 // ---- devices and resources ----
 /// A GPU device: `gpu.null()` validates and records but draws nothing, `gpu.soft()` draws on the CPU. Resources made by a device work with its queue only.
 pub struct Device{
@@ -647,7 +691,8 @@ pub label:Str
 priv data:Shared[Buf[U8]]
 priv alive:Shared[Bool]
 }
-/// A 2D texture (one mip level, one layer, one sample) of `width` by `height` texels.
+/// A 2D texture (one layer, one sample) of `width` by `height` texels with `mips` levels: level `l` is `max(1, width >> l)` by `max(1, height >> l)`.
+/// A render pass draws into level 0.
 pub struct Texture{
 pub id:Int
 pub dev:Int
@@ -656,32 +701,42 @@ pub height:Int
 pub format:gpu.Format
 pub usage:Int
 pub label:Str
+pub mips:Int
 priv data:Shared[Buf[F32]]
+priv lv:Shared[List[Buf[F32]]]
 priv alive:Shared[Bool]
 }
-/// How a sampler reads a texture: the address mode on each axis, the magnification and minification filters and, for a comparison sampler, the function.
+/// How a sampler reads a texture: the address mode on each axis, the magnification and minification filters, the filter between mip levels (`mip`: nearest takes
+/// the level `floor(lod + 0.5)`, linear blends the two levels around `lod`), the range of levels `lod_min` to `lod_max` and, for a comparison sampler, the function.
 @derive(Eq,Show)
 pub struct SamplerDesc{
 pub address_u:gpu.Address
 pub address_v:gpu.Address
 pub mag:gpu.Filter
 pub min:gpu.Filter
+pub mip:gpu.Filter
+pub lod_min:F32
+pub lod_max:F32
 pub compare:Opt[gpu.Compare]
 pub label:Str
 }
 impl gpu.SamplerDesc{
 /// Clamp to the edge, nearest.
 pub fn nearest()->gpu.SamplerDesc{
-gpu.SamplerDesc{address_u:gpu.Address.Clamp,address_v:gpu.Address.Clamp,mag:gpu.Filter.Nearest,min:gpu.Filter.Nearest,compare:none,label:""}
+gpu.SamplerDesc{address_u:gpu.Address.Clamp,address_v:gpu.Address.Clamp,mag:gpu.Filter.Nearest,min:gpu.Filter.Nearest,mip:gpu.Filter.Nearest,lod_min:0.0,lod_max:32.0,compare:none,label:""}
+}
+/// Clamp to the edge, trilinear: linear within a level and between levels.
+pub fn trilinear()->gpu.SamplerDesc{
+gpu.SamplerDesc{address_u:gpu.Address.Clamp,address_v:gpu.Address.Clamp,mag:gpu.Filter.Linear,min:gpu.Filter.Linear,mip:gpu.Filter.Linear,lod_min:0.0,lod_max:32.0,compare:none,label:""}
 }
 /// Clamp to the edge, bilinear.
 pub fn bilinear()->gpu.SamplerDesc{
-gpu.SamplerDesc{address_u:gpu.Address.Clamp,address_v:gpu.Address.Clamp,mag:gpu.Filter.Linear,min:gpu.Filter.Linear,compare:none,label:""}
+gpu.SamplerDesc{address_u:gpu.Address.Clamp,address_v:gpu.Address.Clamp,mag:gpu.Filter.Linear,min:gpu.Filter.Linear,mip:gpu.Filter.Nearest,lod_min:0.0,lod_max:32.0,compare:none,label:""}
 }
 /// A comparison sampler (shadow lookups): `cmp` is applied as `ref OP stored depth`; `linear` makes it a 2 by 2 percentage-closer filter.
 pub fn comparison(cmp:gpu.Compare,linear:Bool)->gpu.SamplerDesc{
 let f=if linear{gpu.Filter.Linear}else{gpu.Filter.Nearest}
-gpu.SamplerDesc{address_u:gpu.Address.Clamp,address_v:gpu.Address.Clamp,mag:f,min:f,compare:some(cmp),label:""}
+gpu.SamplerDesc{address_u:gpu.Address.Clamp,address_v:gpu.Address.Clamp,mag:f,min:f,mip:gpu.Filter.Nearest,lod_min:0.0,lod_max:32.0,compare:some(cmp),label:""}
 }
 }
 pub struct Sampler{
@@ -752,11 +807,25 @@ pub pos:gpu.Vec4
 pub v:List[gpu.Vec4]
 }
 /// What a fragment stage gets: `frag_coord` (x, y of the pixel centre in pixels from the top left, z the depth, w the interpolated `1 / w`), `front_facing`
-/// and the varyings, interpolated with perspective correction.
+/// and the varyings, interpolated with perspective correction. For a pipeline made with `derivs: true` (and a triangle) `dx` and `dy` hold, for each varying,
+/// the change of its value from this pixel centre to the centre of the next pixel to the right and the next one down (the plane of the triangle carried
+/// on, also outside it); otherwise they are empty and `dpdx`, `dpdy` give zeros.
 pub struct FragIn{
 pub frag_coord:gpu.Vec4
 pub front_facing:Bool
 pub v:List[gpu.Vec4]
+pub dx:List[gpu.Vec4]
+pub dy:List[gpu.Vec4]
+}
+impl gpu.FragIn{
+/// The change of varying `k` along x over one pixel (zero without `derivs`).
+pub fn dpdx(self,k:Int)->gpu.Vec4{
+if k>=0 and k<self.dx.len(){self.dx[k]}else{gpu.Vec4{x:0.0,y:0.0,z:0.0,w:0.0}}
+}
+/// The change of varying `k` along y over one pixel (zero without `derivs`).
+pub fn dpdy(self,k:Int)->gpu.Vec4{
+if k>=0 and k<self.dy.len(){self.dy[k]}else{gpu.Vec4{x:0.0,y:0.0,z:0.0,w:0.0}}
+}
 }
 /// What a fragment stage gives: one colour per colour target (a pipeline of one target gives one), or `discard`.
 pub struct FragOut{
@@ -844,15 +913,59 @@ pub fn blended(f:gpu.Format,b:gpu.BlendState)->gpu.ColorTarget{
 gpu.ColorTarget{format:f,blend:some(b),mask:15}
 }
 }
-/// The depth test of a pipeline: the depth format, whether passing fragments write their depth, and the comparison `fragment depth OP stored depth`.
+/// The stencil test and operations for one facing: `(reference & read_mask) OP (stored & read_mask)`; what happens to the stored value when the stencil
+/// test fails (`fail`), when it passes and the depth test fails (`depth_fail`) and when both pass (`pass`).
+@derive(Eq,Show)
+pub struct StencilFace{
+pub compare:gpu.Compare
+pub fail:gpu.StencilOp
+pub depth_fail:gpu.StencilOp
+pub pass:gpu.StencilOp
+}
+impl gpu.StencilFace{
+/// Compares with `cmp` and changes nothing but on a pass, by `op`.
+pub fn on_pass(cmp:gpu.Compare,op:gpu.StencilOp)->gpu.StencilFace{
+gpu.StencilFace{compare:cmp,fail:gpu.StencilOp.Keep,depth_fail:gpu.StencilOp.Keep,pass:op}
+}
+}
+/// The stencil state of a pipeline: one face for front-facing triangles (lines and points are front-facing) and one for back-facing ones, the masks the
+/// test reads and the writes use. The reference value is set on the pass (`set_stencil_reference`).
+@derive(Eq,Show)
+pub struct StencilState{
+pub front:gpu.StencilFace
+pub back:gpu.StencilFace
+pub read_mask:Int
+pub write_mask:Int
+}
+impl gpu.StencilState{
+/// The same face on both sides, all bits read and written.
+pub fn both(f:gpu.StencilFace)->gpu.StencilState{
+gpu.StencilState{front:f,back:f,read_mask:255,write_mask:255}
+}
+}
+/// The depth test of a pipeline: the depth format, whether passing fragments write their depth, and the comparison `fragment depth OP stored depth`. With a
+/// `stencil` state the pass's depth attachment must carry a stencil texture. The depth bias adds `bias * r + bias_slope * m` to the fragment depth before
+/// the test and the write (`r` is 1/65535 for `Depth16` and 2^-23 for `Depth32F`, `m` the larger change of the triangle depth over one pixel in x or y, 0 for a line or a point), the sum limited
+/// by `bias_clamp` when that is not 0 (at most it if positive, at least it if negative).
 @derive(Eq,Show)
 pub struct DepthState{
 pub format:gpu.Format
 pub write:Bool
 pub compare:gpu.Compare
+pub stencil:Opt[gpu.StencilState]
+pub bias:Int
+pub bias_slope:F32
+pub bias_clamp:F32
+}
+impl gpu.DepthState{
+/// A depth test without stencil and bias.
+pub fn test(f:gpu.Format,write:Bool,cmp:gpu.Compare)->gpu.DepthState{
+gpu.DepthState{format:f,write:write,compare:cmp,stencil:none,bias:0,bias_slope:0.0,bias_clamp:0.0}
+}
 }
 /// A pipeline as data. `vertex` and `fragment` are the shader stages (pure closures: no effects, nothing captured that changes), `fragment` is `none` for a
-/// depth-only pass; `varyings` is the number of `Vec4` the vertex stage hands the fragment stage; `layouts` are the bind group layouts by group index.
+/// depth-only pass; `varyings` is the number of `Vec4` the vertex stage hands the fragment stage; `layouts` are the bind group layouts by group index;
+/// `derivs` asks for the derivatives of the varyings (`FragIn.dx`, `dy`), which cost two more interpolations per fragment.
 pub struct RenderPipelineDesc{
 pub label:Str
 pub vertex:|gpu.VertexIn,gpu.Binds|->gpu.VertexOut
@@ -865,6 +978,7 @@ pub front:gpu.FrontFace
 pub targets:List[gpu.ColorTarget]
 pub depth:Opt[gpu.DepthState]
 pub layouts:List[List[gpu.LayoutEntry]]
+pub derivs:Bool
 }
 pub struct RenderPipeline{
 pub id:Int
@@ -893,7 +1007,7 @@ priv data:Shared[List[Int]]
 // ---- the shader's view of its bind groups ----
 enum Bound{
 BufferB(Buf[U8],Buf[F32])
-TextureB(Buf[F32],Int,Int,gpu.Format)
+TextureB(Buf[F32],Int,Int,gpu.Format,List[Buf[F32]])
 SamplerB(gpu.SamplerDesc)
 Unbound
 }
@@ -939,6 +1053,11 @@ ok(b)
 }
 /// A 2D texture, cleared to zero. Its size is 1 to `limits.max_texture_size`; usage is some of `gpu.SAMPLE`, `gpu.TARGET`, `gpu.COPY_SRC`, `gpu.COPY_DST`.
 pub fn create_texture(self,width:Int,height:Int,format:gpu.Format,usage:Int,label:Str)->Res[gpu.Texture,gpu.Err]!gpu{
+self.create_texture_mips(width,height,format,usage,1,label)
+}
+/// A texture with `levels` mip levels (1 to `gpu.mip_count(width, height)`), all zero. `queue.write_texture_level` fills a level and `queue.generate_mips`
+/// derives the levels from level 0.
+pub fn create_texture_mips(self,width:Int,height:Int,format:gpu.Format,usage:Int,levels:Int,label:Str)->Res[gpu.Texture,gpu.Err]!gpu{
 let m=self.limits.max_texture_size
 if width<1 or height<1 or width>m or height>m{
 return err(gpu.fail("GPU001","texture `{label}`: size {width} by {height} must be 1 to {m} on each side"))
@@ -946,9 +1065,17 @@ return err(gpu.fail("GPU001","texture `{label}`: size {width} by {height} must b
 if usage<=0 or(usage&-241)!=0{
 return err(gpu.fail("GPU003","texture `{label}`: usage {usage} must be some of SAMPLE 64, TARGET 128, COPY_SRC 16, COPY_DST 32"))
 }
+if levels<1 or levels>gpu.mip_count(width,height){
+return err(gpu.fail("GPU004","texture `{label}`: {levels} mip levels, 1 to {gpu.mip_count(width,height)} for {width} by {height}"))
+}
 let d:Shared[Buf[F32]]=Shared.new(Buf.new(width*height*gpu.channels(format)))
+var rest:List[Buf[F32]]=[]
+for l in 1..levels{
+rest.push(Buf.new(gpu.level_size(width,l)*gpu.level_size(height,l)*gpu.channels(format)))
+}
+let lv:Shared[List[Buf[F32]]]=Shared.new(rest)
 let a:Shared[Bool]=Shared.new(true)
-ok(gpu.Texture{id:self.next_id(),dev:self.id,width:width,height:height,format:format,usage:usage,label:label,data:d,alive:a})
+ok(gpu.Texture{id:self.next_id(),dev:self.id,width:width,height:height,format:format,usage:usage,label:label,mips:levels,data:d,lv:lv,alive:a})
 }
 pub fn create_sampler(self,desc:gpu.SamplerDesc)->Res[gpu.Sampler,gpu.Err]!gpu{
 ok(gpu.Sampler{id:self.next_id(),dev:self.id,desc:desc})
@@ -1003,7 +1130,7 @@ return err(gpu.fail("GPU022","bind group: texture `{t.label}` must have SAMPLE a
 }
 }
 Depth(t)=>{
-if(t.usage&gpu.SAMPLE)==0 or not gpu.is_depth(t.format){
+if(t.usage&gpu.SAMPLE)==0 or not gpu.is_zfmt(t.format){
 return err(gpu.fail("GPU022","bind group: texture `{t.label}` must have SAMPLE and a depth format"))
 }
 }
@@ -1055,8 +1182,16 @@ return err(gpu.fail("GPU035","pipeline `{lb}`: write mask {t.mask} must be 0 to 
 }
 match d.depth{
 some(s)=>{
-if not gpu.is_depth(s.format){
+if not gpu.is_zfmt(s.format){
 return err(gpu.fail("GPU033","pipeline `{lb}`: depth state format {s.format.show()} is not a depth format (Depth16, Depth32F)"))
+}
+match s.stencil{
+some(st)=>{
+if st.read_mask<0 or st.read_mask>255 or st.write_mask<0 or st.write_mask>255{
+return err(gpu.fail("GPU039","pipeline `{lb}`: stencil masks {st.read_mask} and {st.write_mask} must be 0 to 255"))
+}
+}
+none=>{}
 }
 }
 none=>{}
@@ -1139,16 +1274,22 @@ pub fn load(t:gpu.Texture)->gpu.ColorAttach{
 gpu.ColorAttach{tex:t,load:gpu.LoadOp.Load,clear:gpu.Vec4{x:0.0,y:0.0,z:0.0,w:0.0},store:true}
 }
 }
-/// The depth attachment of a pass: the texture, cleared to `clear` (usually 1) or loaded, stored or not.
+/// The depth attachment of a pass: the texture, cleared to `clear` (usually 1) or loaded, stored or not; optionally with a stencil texture.
 pub struct DepthAttach{
 pub tex:gpu.Texture
 pub load:gpu.LoadOp
 pub clear:F32
 pub store:Bool
+pub stencil:Opt[gpu.Texture]
+pub clear_stencil:Int
 }
 impl gpu.DepthAttach{
 pub fn clear(t:gpu.Texture,d:F32)->gpu.DepthAttach{
-gpu.DepthAttach{tex:t,load:gpu.LoadOp.Clear,clear:d,store:true}
+gpu.DepthAttach{tex:t,load:gpu.LoadOp.Clear,clear:d,store:true,stencil:none,clear_stencil:0}
+}
+/// A depth attachment cleared to `d` with a stencil texture (format `Stencil8`, usage `TARGET`) cleared to `s` (0 to 255); `load` and `store` apply to both.
+pub fn with_stencil(t:gpu.Texture,d:F32,st:gpu.Texture,s:Int)->gpu.DepthAttach{
+gpu.DepthAttach{tex:t,load:gpu.LoadOp.Clear,clear:d,store:true,stencil:some(st),clear_stencil:s}
 }
 }
 pub struct PassDesc{
@@ -1181,6 +1322,7 @@ pub instances:Int
 pub first:Int
 pub base_vertex:Int
 pub first_instance:Int
+pub stencil_ref:Int
 }
 /// A recorded render pass.
 pub struct PassRec{
@@ -1235,6 +1377,7 @@ priv groups:List[(Int,gpu.BindGroup)]
 priv viewport:gpu.Viewport
 priv scissor:(Int,Int,Int,Int)
 priv blend_const:gpu.Vec4
+priv stencil_ref:Int
 }
 /// A compute pass being recorded.
 pub struct ComputePass{
@@ -1291,8 +1434,20 @@ bad=gpu.first_err(bad,gpu.fail("GPU051","pass `{d.label}`: texture `{c.tex.label
 match d.depth{
 some(a)=>{
 texs.push(a.tex)
-if not gpu.is_depth(a.tex.format){
-bad=gpu.first_err(bad,gpu.fail("GPU051","pass `{d.label}`: depth attachment `{a.tex.label}` has a colour format"))
+if not gpu.is_zfmt(a.tex.format){
+bad=gpu.first_err(bad,gpu.fail("GPU051","pass `{d.label}`: depth attachment `{a.tex.label}` is {a.tex.format.show()}, not Depth16 or Depth32F"))
+}
+match a.stencil{
+some(st)=>{
+texs.push(st)
+if st.format!=gpu.Format.Stencil8{
+bad=gpu.first_err(bad,gpu.fail("GPU051","pass `{d.label}`: stencil attachment `{st.label}` is {st.format.show()}, not Stencil8"))
+}
+if a.clear_stencil<0 or a.clear_stencil>255{
+bad=gpu.first_err(bad,gpu.fail("GPU051","pass `{d.label}`: stencil clear value {a.clear_stencil} must be 0 to 255"))
+}
+}
+none=>{}
 }
 }
 none=>{}
@@ -1316,7 +1471,7 @@ bad=gpu.first_err(bad,gpu.fail("GPU053","pass `{d.label}`: attachments differ in
 }
 let vp=gpu.Viewport{x:0.0,y:0.0,width:w.to[F32](),height:h.to[F32](),min_depth:0.0,max_depth:1.0}
 let rec=gpu.PassRec{label:d.label,colors:d.colors,depth:d.depth,draws:[],width:w,height:h}
-gpu.RenderPass{dev:self.dev,rec:rec,failed:bad,pipeline:none,vbufs:[],ibuf:none,groups:[],viewport:vp,scissor:(0,0,w,h),blend_const:gpu.Vec4{x:0.0,y:0.0,z:0.0,w:0.0}}
+gpu.RenderPass{dev:self.dev,rec:rec,failed:bad,pipeline:none,vbufs:[],ibuf:none,groups:[],viewport:vp,scissor:(0,0,w,h),blend_const:gpu.Vec4{x:0.0,y:0.0,z:0.0,w:0.0},stencil_ref:0}
 }
 /// Ends a pass and adds it to the commands.
 pub fn end_pass(mut self,own p:gpu.RenderPass){
@@ -1445,6 +1600,15 @@ return
 }
 _=>{}
 }
+match(p.desc.depth,self.rec.depth){
+(some(s),some(a))=>{
+if s.stencil.is_some()and a.stencil.is_none(){
+self.fail(gpu.fail("GPU090","pipeline `{p.desc.label}` has a stencil state and the depth attachment of pass `{self.rec.label}` no stencil texture; use `DepthAttach.with_stencil`"))
+return
+}
+}
+_=>{}
+}
 self.pipeline=some(p)
 }
 /// Binds `buf` (VERTEX, from byte `offset`, a multiple of 4) to vertex buffer slot `slot`.
@@ -1508,6 +1672,14 @@ self.scissor=(x,y,w,h)
 /// The constant of the blend factors `Constant` and `OneMinusConstant`.
 pub fn set_blend_constant(mut self,c:gpu.Vec4){
 self.blend_const=c
+}
+/// The reference value of the stencil test and of `Replace` (0 to 255, 0 at the start of a pass).
+pub fn set_stencil_reference(mut self,r:Int){
+if r<0 or r>255{
+self.fail(gpu.fail("GPU093","stencil reference {r} must be 0 to 255"))
+}else{
+self.stencil_ref=r
+}
 }
 // The state a draw needs: a pipeline, its vertex buffers (large enough for the range drawn), its bind groups (matching the layouts).
 fn check_draw(mut self,indexed:Bool,count:Int,instances:Int,first:Int,base:Int,first_instance:Int){
@@ -1586,7 +1758,7 @@ if self.failed.is_some(){
 return
 }
 let p=self.pipeline.unwrap()
-self.rec.draws.push(gpu.DrawRec{pipeline:p,vbufs:self.vbufs,ibuf:self.ibuf,groups:self.groups,viewport:self.viewport,scissor:self.scissor,blend_const:self.blend_const,indexed:indexed,count:count,instances:instances,first:first,base_vertex:base,first_instance:first_instance})
+self.rec.draws.push(gpu.DrawRec{pipeline:p,vbufs:self.vbufs,ibuf:self.ibuf,groups:self.groups,viewport:self.viewport,scissor:self.scissor,blend_const:self.blend_const,indexed:indexed,count:count,instances:instances,first:first,base_vertex:base,first_instance:first_instance,stencil_ref:self.stencil_ref})
 }
 /// Draws `vertex_count` vertices (from `first_vertex`) of `instance_count` instances (from `first_instance`).
 pub fn draw(mut self,vertex_count:Int,instance_count:Int,first_vertex:Int,first_instance:Int){
@@ -1679,8 +1851,12 @@ nb
 })
 ok(())
 }
-/// Writes a whole texture from tightly packed rows (`width * texel bytes` each, top row first): the texture has COPY_DST and `data` the exact size.
+/// Writes a whole texture (level 0) from tightly packed rows (`width * texel bytes` each, top row first): the texture has COPY_DST and `data` the exact size.
 pub fn write_texture(self,tex:gpu.Texture,data:Bytes)->Res[Unit,gpu.Err]!gpu{
+self.write_texture_level(tex,0,data)
+}
+/// Writes level `level` (0 to `tex.mips - 1`) from tightly packed rows of that level's size.
+pub fn write_texture_level(self,tex:gpu.Texture,level:Int,data:Bytes)->Res[Unit,gpu.Err]!gpu{
 if tex.dev!=self.dev.id{
 return err(gpu.fail("GPU010","texture `{tex.label}` belongs to another device"))
 }
@@ -1690,15 +1866,59 @@ return err(gpu.dead(tex.label,"texture"))
 if(tex.usage&gpu.COPY_DST)==0{
 return err(gpu.fail("GPU060","write_texture: texture `{tex.label}` lacks COPY_DST; create it with `gpu.COPY_DST`"))
 }
-let need=tex.width*tex.height*gpu.texel_bytes(tex.format)
+if level<0 or level>=tex.mips{
+return err(gpu.fail("GPU062","texture `{tex.label}` has {tex.mips} mip levels; level {level} does not exist"))
+}
+let lw=gpu.level_size(tex.width,level)
+let lh=gpu.level_size(tex.height,level)
+let need=lw*lh*gpu.texel_bytes(tex.format)
 if data.len()!=need{
-return err(gpu.fail("GPU061","write_texture: {data.len()} bytes for `{tex.label}`, which needs {need} ({tex.width} by {tex.height} of {tex.format.show()})"))
+return err(gpu.fail("GPU061","write_texture: {data.len()} bytes for level {level} of `{tex.label}`, which needs {need} ({lw} by {lh} of {tex.format.show()})"))
 }
 let raw=gpu.bytes_of(data)
 let f=tex.format
-let n=tex.width*tex.height*gpu.channels(f)
+let n=lw*lh*gpu.channels(f)
 let cb=gpu.chan_bytes(f)
-tex.data.set(gpu.decode_all(f,raw,n,cb))
+gpu.set_level(tex,level,gpu.decode_all(f,raw,n,cb))
+ok(())
+}
+/// Fills levels 1 and up from level 0 (the texture has COPY_DST): each texel is the mean of the 2 by 2 texels of the level above, `((a + b) + (c + d)) * 0.25`
+/// (the last row or column is used twice where a level above is odd), rounded to what the format holds. Level 0 is not changed.
+pub fn generate_mips(self,tex:gpu.Texture)->Res[Unit,gpu.Err]!gpu{
+if tex.dev!=self.dev.id{
+return err(gpu.fail("GPU010","texture `{tex.label}` belongs to another device"))
+}
+if not tex.alive.get(){
+return err(gpu.dead(tex.label,"texture"))
+}
+if(tex.usage&gpu.COPY_DST)==0 or gpu.is_depth(tex.format){
+return err(gpu.fail("GPU060","generate_mips: texture `{tex.label}` needs COPY_DST and a colour format"))
+}
+let nch=gpu.channels(tex.format)
+for l in 1..tex.mips{
+let sw=gpu.level_size(tex.width,l-1)
+let sh=gpu.level_size(tex.height,l-1)
+let dw=gpu.level_size(tex.width,l)
+let dh=gpu.level_size(tex.height,l)
+let src=gpu.get_level(tex,l-1)
+var out:Buf[F32]=Buf.new(dw*dh*nch)
+for y in 0..dh{
+let y0=math.min(2*y,sh-1)
+let y1=math.min(2*y+1,sh-1)
+for x in 0..dw{
+let x0=math.min(2*x,sw-1)
+let x1=math.min(2*x+1,sw-1)
+for c in 0..nch{
+let a=src[(y0*sw+x0)*nch+c]
+let b=src[(y0*sw+x1)*nch+c]
+let cc=src[(y1*sw+x0)*nch+c]
+let d=src[(y1*sw+x1)*nch+c]
+out[(y*dw+x)*nch+c]=gpu.quantize(tex.format,((a+b)+(cc+d))*0.25)
+}
+}
+}
+gpu.set_level(tex,l,out)
+}
 ok(())
 }
 /// The bytes `[offset, offset + size)` of `buf` (it has COPY_SRC). On a null device they are zeros.
@@ -1724,6 +1944,10 @@ ok(Bytes.of(out))
 }
 /// The texels of `tex` as the bytes of its format, rows tightly packed, top row first (it has COPY_SRC).
 pub fn read_texture(self,tex:gpu.Texture)->Res[Bytes,gpu.Err]!gpu{
+self.read_texture_level(tex,0)
+}
+/// The texels of level `level` as the bytes of the format.
+pub fn read_texture_level(self,tex:gpu.Texture,level:Int)->Res[Bytes,gpu.Err]!gpu{
 if tex.dev!=self.dev.id{
 return err(gpu.fail("GPU010","texture `{tex.label}` belongs to another device"))
 }
@@ -1733,12 +1957,34 @@ return err(gpu.dead(tex.label,"texture"))
 if(tex.usage&gpu.COPY_SRC)==0{
 return err(gpu.fail("GPU060","read_texture: texture `{tex.label}` lacks COPY_SRC; create it with `gpu.COPY_SRC`"))
 }
-let raw=gpu.encode_all(tex.format,tex.data.get())
+if level<0 or level>=tex.mips{
+return err(gpu.fail("GPU062","texture `{tex.label}` has {tex.mips} mip levels; level {level} does not exist"))
+}
+let raw=gpu.encode_all(tex.format,gpu.get_level(tex,level))
 ok(raw.to_bytes())
 }
 /// The timestamps of `qs` (work counted on `gpu.soft`, zeros on `gpu.null`).
 pub fn read_query_set(self,qs:gpu.QuerySet)->List[Int]{
 qs.data.get()
+}
+}
+// The stored values of level `l` of a texture, and replacing them.
+fn get_level(tex:gpu.Texture,l:Int)->Buf[F32]{
+if l==0{
+tex.data.get()
+}else{
+tex.lv.get()[l-1]
+}
+}
+fn set_level(tex:gpu.Texture,l:Int,b:Buf[F32]){
+if l==0{
+tex.data.set(b)
+}else{
+tex.lv.update(|old|{
+var nl=old
+nl[l-1]=b
+nl
+})
 }
 }
 // All the texels of a texture's stored values as bytes, and back.
@@ -1799,6 +2045,15 @@ some(a)=>{
 let r=gpu.tex_alive(a.tex)
 if r.is_some(){
 return r
+}
+match a.stencil{
+some(st)=>{
+let r2=gpu.tex_alive(st)
+if r2.is_some(){
+return r2
+}
+}
+none=>{}
 }
 }
 none=>{}
@@ -1865,8 +2120,8 @@ Resolve{qs,first,count,buf,offset}=>gpu.buf_alive(buf)
 }
 impl gpu.Queue{
 /// Runs the command buffers in order. Each can be submitted once (GPU041 otherwise) and must use only live resources (GPU040). `gpu.null` checks and does
-/// nothing else; `gpu.soft` executes: copies, passes, dispatches and timestamps. Says `!async` because the soft device runs the bands of a pass as tasks.
-pub fn submit(self,cmds:List[gpu.CommandBuffer])->Res[Unit,gpu.Err]!gpu!async{
+/// nothing else; `gpu.soft` executes: copies, passes, dispatches and timestamps. The soft device runs the bands of a pass as tasks; that wait is `!gpu`.
+pub fn submit(self,cmds:List[gpu.CommandBuffer])->Res[Unit,gpu.Err]!gpu{
 if self.dev.lost.get(){
 return err(gpu.fail("GPU042","the device is lost"))
 }
@@ -1960,6 +2215,51 @@ Always=>true
 fn cmp_val(c:gpu.Compare,a:F32,b:F32)->F32{
 if gpu.cmp_pass(c,a,b){1.0}else{0.0}
 }
+// log2 from the exponent and a quadratic of the mantissa (see `sample_grad`).
+fn log2_approx(x:F32)->F32{
+if not(x>0.0){
+return-1000.0
+}
+let b=x.bits()&4294967295
+let e=((b>>23)&255)-127
+let m=F32.from_bits((b&8388607)|1065353216)
+let t=m-1.0
+e.to[F32]()+t*(1.3465552-0.3465552*t)
+}
+// A lookup in one level of `w` by `h` texels: nearest or bilinear.
+fn sample_one(d:Buf[F32],w:Int,h:Int,nch:Int,s:gpu.SamplerDesc,uv:gpu.Vec2,linear:Bool)->gpu.Vec4{
+let fw=w.to[F32]()
+let fh=h.to[F32]()
+if not linear{
+let x=gpu.addr(s.address_u,gpu.ftoi((uv.x*fw).floor()),w)
+let y=gpu.addr(s.address_v,gpu.ftoi((uv.y*fh).floor()),h)
+gpu.texel(d,w,nch,x,y)
+}else{
+let px=uv.x*fw-0.5
+let py=uv.y*fh-0.5
+let flx=px.floor()
+let fly=py.floor()
+let fx=px-flx
+let fy=py-fly
+let ix=gpu.ftoi(flx)
+let iy=gpu.ftoi(fly)
+let x0=gpu.addr(s.address_u,ix,w)
+let x1=gpu.addr(s.address_u,ix+1,w)
+let y0=gpu.addr(s.address_v,iy,h)
+let y1=gpu.addr(s.address_v,iy+1,h)
+let r0=gpu.texel(d,w,nch,x0,y0)*(1.0-fx)+gpu.texel(d,w,nch,x1,y0)*fx
+let r1=gpu.texel(d,w,nch,x0,y1)*(1.0-fx)+gpu.texel(d,w,nch,x1,y1)*fx
+r0*(1.0-fy)+r1*fy
+}
+}
+// A lookup in level `k` (0: `d`, else `lv[k - 1]`).
+fn sample_at(d:Buf[F32],w:Int,h:Int,nch:Int,lv:List[Buf[F32]],s:gpu.SamplerDesc,uv:gpu.Vec2,linear:Bool,k:Int)->gpu.Vec4{
+if k==0{
+gpu.sample_one(d,w,h,nch,s,uv,linear)
+}else{
+gpu.sample_one(lv[k-1],gpu.level_size(w,k),gpu.level_size(h,k),nch,s,uv,linear)
+}
+}
 impl gpu.Binds{
 fn find(self,g:Int,b:Int)->gpu.Bound{
 if g<0 or g>=self.groups.len(){
@@ -2026,14 +2326,14 @@ _=>0
 /// The size of the texture at `group` and `binding`.
 pub fn dimensions(self,group:Int,binding:Int)->(Int,Int){
 match self.find(group,binding){
-TextureB(_,w,h,_)=>(w,h)
+TextureB(_,w,h,_,_)=>(w,h)
 _=>(0,0)
 }
 }
 /// The texel at integer coordinates (no filter, no address mode): zeros outside the texture.
 pub fn load(self,group:Int,binding:Int,x:Int,y:Int)->gpu.Vec4{
 match self.find(group,binding){
-TextureB(d,w,h,f)=>{
+TextureB(d,w,h,f,_)=>{
 if x<0 or y<0 or x>=w or y>=h{
 gpu.Vec4{x:0.0,y:0.0,z:0.0,w:0.0}
 }else{
@@ -2043,35 +2343,75 @@ gpu.texel(d,w,gpu.channels(f),x,y)
 _=>gpu.Vec4{x:0.0,y:0.0,z:0.0,w:0.0}
 }
 }
-/// Samples the texture at `tex` with the sampler at `smp` (both in `group`) at `uv` (0 to 1 over the texture, y down). Nearest takes the texel containing the point;
-/// linear takes the 2 by 2 texels around it, `a * (1 - f) + b * f` along x then along y. Level 0 only: the minification filter is not used (no mipmaps yet).
+/// `sample_level` at level 0 (`lod` 0): nearest or bilinear by the sampler's `mag` filter.
 pub fn sample(self,group:Int,tex:Int,smp:Int,uv:gpu.Vec2)->gpu.Vec4{
+self.sample_level(group,tex,smp,uv,0.0)
+}
+/// Samples the texture at `tex` with the sampler at `smp` (both in `group`) at `uv` (0 to 1 over the texture, y down) at the level of detail `lod`
+/// (level `l` is `lod = l`). The detail is limited to the sampler's `lod_min` to `lod_max` and to the last level; at 0 or less the `mag` filter reads level 0, above
+/// it the `min` filter reads the level(s) the `mip` filter picks (nearest: level `floor(lod + 0.5)`; linear: levels `floor(lod)` and the next, blended
+/// as `a * (1 - f) + b * f`). Within a level nearest takes the texel containing the point; linear takes the 2 by 2 texels around it, `a * (1 - f) + b * f`
+/// along x then along y.
+pub fn sample_level(self,group:Int,tex:Int,smp:Int,uv:gpu.Vec2,lod:F32)->gpu.Vec4{
 match(self.find(group,tex),self.find(group,smp)){
-(TextureB(d,w,h,f),SamplerB(s))=>{
+(TextureB(d,w,h,f,lv),SamplerB(s))=>{
 let nch=gpu.channels(f)
+let maxl=lv.len()
+var l=lod
+if l<s.lod_min{
+l=s.lod_min
+}
+if l>s.lod_max{
+l=s.lod_max
+}
+let top=maxl.to[F32]()
+if l>top{
+l=top
+}
+if not(l>0.0){
+l=0.0
+}
+let linear=if l<=0.0{s.mag==gpu.Filter.Linear}else{s.min==gpu.Filter.Linear}
+if maxl==0{
+gpu.sample_one(d,w,h,nch,s,uv,linear)
+}else if s.mip==gpu.Filter.Nearest{
+var k=gpu.ftoi((l+0.5).floor())
+if k>maxl{
+k=maxl
+}
+gpu.sample_at(d,w,h,nch,lv,s,uv,linear,k)
+}else{
+let l0=gpu.ftoi(l.floor())
+let fr=l-l0.to[F32]()
+let l1=if l0+1<maxl{l0+1}else{maxl}
+let a=gpu.sample_at(d,w,h,nch,lv,s,uv,linear,l0)
+if fr==0.0 or l1==l0{
+a
+}else{
+let b=gpu.sample_at(d,w,h,nch,lv,s,uv,linear,l1)
+a*(1.0-fr)+b*fr
+}
+}
+}
+_=>gpu.Vec4{x:0.0,y:0.0,z:0.0,w:0.0}
+}
+}
+/// Samples like `sample_level` with the level of detail taken from the change of `uv` over one pixel in x (`ddx`) and in y (`ddy`), as in `FragIn.dpdx`:
+/// `lod = log2(max(|ddx * size|, |ddy * size|))` with the size of level 0 in texels and `log2` read from the float's exponent and a quadratic in its mantissa
+/// (`e + t * (1.3465552 - 0.3465552 * t)`, `t` the mantissa minus 1; 0 or less gives a very small detail), so that every target gives the same bits.
+pub fn sample_grad(self,group:Int,tex:Int,smp:Int,uv:gpu.Vec2,ddx:gpu.Vec2,ddy:gpu.Vec2)->gpu.Vec4{
+match self.find(group,tex){
+TextureB(_,w,h,_,_)=>{
 let fw=w.to[F32]()
 let fh=h.to[F32]()
-if s.mag==gpu.Filter.Nearest{
-let x=gpu.addr(s.address_u,gpu.ftoi((uv.x*fw).floor()),w)
-let y=gpu.addr(s.address_v,gpu.ftoi((uv.y*fh).floor()),h)
-gpu.texel(d,w,nch,x,y)
-}else{
-let px=uv.x*fw-0.5
-let py=uv.y*fh-0.5
-let flx=px.floor()
-let fly=py.floor()
-let fx=px-flx
-let fy=py-fly
-let ix=gpu.ftoi(flx)
-let iy=gpu.ftoi(fly)
-let x0=gpu.addr(s.address_u,ix,w)
-let x1=gpu.addr(s.address_u,ix+1,w)
-let y0=gpu.addr(s.address_v,iy,h)
-let y1=gpu.addr(s.address_v,iy+1,h)
-let r0=gpu.texel(d,w,nch,x0,y0)*(1.0-fx)+gpu.texel(d,w,nch,x1,y0)*fx
-let r1=gpu.texel(d,w,nch,x0,y1)*(1.0-fx)+gpu.texel(d,w,nch,x1,y1)*fx
-r0*(1.0-fy)+r1*fy
-}
+let ax=ddx.x*fw
+let ay=ddx.y*fh
+let bx=ddy.x*fw
+let by=ddy.y*fh
+let rx=((ax*ax)+(ay*ay)).sqrt()
+let ry=((bx*bx)+(by*by)).sqrt()
+let rho=if rx>ry{rx}else{ry}
+self.sample_level(group,tex,smp,uv,gpu.log2_approx(rho))
 }
 _=>gpu.Vec4{x:0.0,y:0.0,z:0.0,w:0.0}
 }
@@ -2080,7 +2420,7 @@ _=>gpu.Vec4{x:0.0,y:0.0,z:0.0,w:0.0}
 /// a linear sampler compares the 2 by 2 texels around `uv` and filters the results (a percentage-closer filter).
 pub fn sample_compare(self,group:Int,tex:Int,smp:Int,uv:gpu.Vec2,reference:F32)->F32{
 match(self.find(group,tex),self.find(group,smp)){
-(TextureB(d,w,h,_),SamplerB(s))=>{
+(TextureB(d,w,h,_,_),SamplerB(s))=>{
 let c=match s.compare{
 some(c)=>c
 none=>gpu.Compare.Always
@@ -2136,8 +2476,8 @@ Storage(b)=>{
 let raw=b.data.get()
 es.push((e.binding,gpu.Bound.BufferB(raw,gpu.words_of(raw))))
 }
-Sampled(t)=>es.push((e.binding,gpu.Bound.TextureB(t.data.get(),t.width,t.height,t.format)))
-Depth(t)=>es.push((e.binding,gpu.Bound.TextureB(t.data.get(),t.width,t.height,t.format)))
+Sampled(t)=>es.push((e.binding,gpu.Bound.TextureB(t.data.get(),t.width,t.height,t.format,t.lv.get())))
+Depth(t)=>es.push((e.binding,gpu.Bound.TextureB(t.data.get(),t.width,t.height,t.format,t.lv.get())))
 Samp(s)=>es.push((e.binding,gpu.Bound.SamplerB(s.desc)))
 }
 }
@@ -2289,6 +2629,16 @@ front:Bool
 tl0:Bool
 tl1:Bool
 tl2:Bool
+kind:Int
+lo:Int
+hi:Int
+dzm:F32
+gx0:F32
+gx1:F32
+gx2:F32
+gy0:F32
+gy1:F32
+gy2:F32
 }
 fn snap(v:F32)->Int{
 (v*256.0+0.5).floor().to[Int]()
@@ -2363,7 +2713,132 @@ if minx>maxx or miny>maxy{
 return none
 }
 let area=if cross<0{-cross}else{cross}
-some(gpu.Prim{x0:x0,y0:y0,x1:x1,y1:y1,x2:x2,y2:y2,area:area,minx:minx,maxx:maxx,miny:miny,maxy:maxy,z0:z0,z1:z1,z2:z2,iw0:iw0,iw1:iw1,iw2:iw2,a:va,b:vb,c:vc,front:front,tl0:gpu.is_tl(x1,y1,x2,y2),tl1:gpu.is_tl(x2,y2,x0,y0),tl2:gpu.is_tl(x0,y0,x1,y1)})
+// The change of the weights over one pixel (256 units) in x and y, and the larger change of depth (for the depth bias and the derivatives).
+let af=area.to[F32]()
+let gx0=((y1-y2)*256).to[F32]()/af
+let gx1=((y2-y0)*256).to[F32]()/af
+let gx2=((y0-y1)*256).to[F32]()/af
+let gy0=((x2-x1)*256).to[F32]()/af
+let gy1=((x0-x2)*256).to[F32]()/af
+let gy2=((x1-x0)*256).to[F32]()/af
+let dzx=(gx0*z0+gx1*z1)+gx2*z2
+let dzy=(gy0*z0+gy1*z1)+gy2*z2
+let adx=if dzx<0.0{-dzx}else{dzx}
+let ady=if dzy<0.0{-dzy}else{dzy}
+let dzm=if adx>ady{adx}else{ady}
+some(gpu.Prim{x0:x0,y0:y0,x1:x1,y1:y1,x2:x2,y2:y2,area:area,minx:minx,maxx:maxx,miny:miny,maxy:maxy,z0:z0,z1:z1,z2:z2,iw0:iw0,iw1:iw1,iw2:iw2,a:va,b:vb,c:vc,front:front,tl0:gpu.is_tl(x1,y1,x2,y2),tl1:gpu.is_tl(x2,y2,x0,y0),tl2:gpu.is_tl(x0,y0,x1,y1),kind:0,lo:0,hi:0,dzm:dzm,gx0:gx0,gx1:gx1,gx2:gx2,gy0:gy0,gy1:gy1,gy2:gy2})
+}
+fn ceil_div(a:Int,b:Int)->Int{
+-gpu.floor_div(-a,b)
+}
+// The screen position of a vertex (pixels, from the top left).
+fn screen(d:gpu.DrawRec,v:gpu.SV)->(F32,F32){
+let vp=d.viewport
+(vp.x+(v.clip.x/v.clip.w*0.5+0.5)*vp.width,vp.y+(0.5-v.clip.y/v.clip.w*0.5)*vp.height)
+}
+fn in_guard(p:(F32,F32))->Bool{
+let lim=67108864.0
+p.0*256.0>-lim and p.0*256.0<lim and p.1*256.0>-lim and p.1*256.0<lim
+}
+// The line `a` to `b` cut by the plane `z >= 0` (kind 0) or `w >= W_EPS` (kind 1): the part inside, if any.
+fn clip_line(a:gpu.SV,b:gpu.SV,kind:Int)->Opt[(gpu.SV,gpu.SV)]{
+let da=gpu.dist(a,kind)
+let db=gpu.dist(b,kind)
+if da>=0.0 and db>=0.0{
+return some((a,b))
+}
+if not(da>=0.0)and not(db>=0.0){
+return none
+}
+let p=gpu.lerp_sv(a,b,da/(da-db))
+if da>=0.0{
+some((a,p))
+}else{
+some((p,b))
+}
+}
+// A clipped line to screen space. The pixels are those whose centre column (x-major: `|dx| >= |dy|`) or row (y-major) lies in `[start, end)` of the major axis,
+// with the other coordinate taken where the line crosses that centre line, exact in 1/256 pixels and floored; `area` holds the length of the major axis,
+// `x2` is 1 for x-major, `lo` and `hi` the first and last pixel along the major axis.
+fn setup_line(d:gpu.DrawRec,a:gpu.SV,b:gpu.SV)->Opt[gpu.Prim]{
+let sa=gpu.screen(d,a)
+let sb=gpu.screen(d,b)
+if not(gpu.in_guard(sa)and gpu.in_guard(sb)){
+return none
+}
+var x0=gpu.snap(sa.0)
+var y0=gpu.snap(sa.1)
+var x1=gpu.snap(sb.0)
+var y1=gpu.snap(sb.1)
+if x0==x1 and y0==y1{
+return none
+}
+let adx=if x1>x0{x1-x0}else{x0-x1}
+let ady=if y1>y0{y1-y0}else{y0-y1}
+let xmaj=adx>=ady
+let flip=if xmaj{x1<x0}else{y1<y0}
+let vp=d.viewport
+let dz=vp.max_depth-vp.min_depth
+var z0=vp.min_depth+a.clip.z/a.clip.w*dz
+var z1=vp.min_depth+b.clip.z/b.clip.w*dz
+var iw0=1.0/a.clip.w
+var iw1=1.0/b.clip.w
+var va=a.v
+var vb=b.v
+if flip{
+(x0,x1)=(x1,x0)
+(y0,y1)=(y1,y0)
+(z0,z1)=(z1,z0)
+(iw0,iw1)=(iw1,iw0)
+(va,vb)=(vb,va)
+}
+let sc=d.scissor
+var lo=0
+var hi=0
+var minx=0
+var maxx=0
+var miny=0
+var maxy=0
+if xmaj{
+lo=math.max(gpu.ceil_div(x0-128,256),sc.0)
+hi=math.min(gpu.ceil_div(x1-128,256)-1,sc.0+sc.2-1)
+minx=lo
+maxx=hi
+miny=math.max(gpu.floor_div(math.min(y0,y1),256),sc.1)
+maxy=math.min(gpu.floor_div(math.max(y0,y1),256),sc.1+sc.3-1)
+}else{
+lo=math.max(gpu.ceil_div(y0-128,256),sc.1)
+hi=math.min(gpu.ceil_div(y1-128,256)-1,sc.1+sc.3-1)
+miny=lo
+maxy=hi
+minx=math.max(gpu.floor_div(math.min(x0,x1),256),sc.0)
+maxx=math.min(gpu.floor_div(math.max(x0,x1),256),sc.0+sc.2-1)
+}
+if lo>hi or minx>maxx or miny>maxy{
+return none
+}
+let major=if xmaj{x1-x0}else{y1-y0}
+let xm=if xmaj{1}else{0}
+some(gpu.Prim{x0:x0,y0:y0,x1:x1,y1:y1,x2:xm,y2:0,area:major,minx:minx,maxx:maxx,miny:miny,maxy:maxy,z0:z0,z1:z1,z2:z1,iw0:iw0,iw1:iw1,iw2:iw1,a:va,b:vb,c:vb,front:true,tl0:false,tl1:false,tl2:false,kind:1,lo:lo,hi:hi,dzm:0.0,gx0:0.0,gx1:0.0,gx2:0.0,gy0:0.0,gy1:0.0,gy2:0.0})
+}
+// A point to screen space: the pixel that contains it, if inside the scissor.
+fn setup_point(d:gpu.DrawRec,a:gpu.SV)->Opt[gpu.Prim]{
+let sa=gpu.screen(d,a)
+if not gpu.in_guard(sa){
+return none
+}
+let x0=gpu.snap(sa.0)
+let y0=gpu.snap(sa.1)
+let px=gpu.floor_div(x0,256)
+let py=gpu.floor_div(y0,256)
+let sc=d.scissor
+if px<sc.0 or px>=sc.0+sc.2 or py<sc.1 or py>=sc.1+sc.3{
+return none
+}
+let vp=d.viewport
+let z=vp.min_depth+a.clip.z/a.clip.w*(vp.max_depth-vp.min_depth)
+let iw=1.0/a.clip.w
+some(gpu.Prim{x0:x0,y0:y0,x1:x0,y1:y0,x2:x0,y2:y0,area:1,minx:px,maxx:px,miny:py,maxy:py,z0:z,z1:z,z2:z,iw0:iw,iw1:iw,iw2:iw,a:a.v,b:a.v,c:a.v,front:true,tl0:false,tl1:false,tl2:false,kind:2,lo:0,hi:0,dzm:0.0,gx0:0.0,gx1:0.0,gx2:0.0,gy0:0.0,gy1:0.0,gy2:0.0})
 }
 // ---- gpu.soft: draws, bands, blending, passes ----
 struct PDraw{
@@ -2376,6 +2851,8 @@ cc:gpu.Vec4
 nvary:Int
 zmin:F32
 zmax:F32
+derivs:Bool
+sref:Int
 }
 struct PassCtx{
 w:Int
@@ -2389,11 +2866,16 @@ dfmt:gpu.Format
 has_depth:Bool
 dinit:Opt[Buf[F32]]
 dclear:F32
+zunit:F32
+has_stencil:Bool
+sinit:Opt[Buf[F32]]
+sclear:Int
 draws:List[gpu.PDraw]
 }
 struct BandOut{
 colors:List[Buf[F32]]
 depth:Buf[F32]
+stencil:Buf[F32]
 frags:Int
 }
 /// The rows of a band: a pass is cut into bands of this height whatever the number of threads, so the bytes do not depend on it.
@@ -2498,35 +2980,62 @@ let vb=gpu.comp(b.clip,axis)*sign.to[F32]()
 let vc=gpu.comp(c.clip,axis)*sign.to[F32]()
 va>a.clip.w and vb>b.clip.w and vc>c.clip.w
 }
-// The prims and the number of vertex stage runs of a draw.
-fn prepare(d:gpu.DrawRec,w:Int,h:Int)->(gpu.PDraw,Int){
+// The prims and the number of vertex stage runs of the instances `i0` to `i1 - 1` of a draw.
+fn prep_range(d:gpu.DrawRec,srcs:List[gpu.VSrc],nloc:Int,binds:gpu.Binds,w:Int,h:Int,i0:Int,i1:Int)->(List[gpu.Prim],Int){
 let desc=d.pipeline.desc
-let binds=gpu.binds_of(d.groups)
-var srcs:List[gpu.VSrc]=[]
-var nloc=0
-for(slot,lay)in desc.buffers.enumerate(){
-for v in d.vbufs{
-if v.0==slot{
-srcs.push(gpu.VSrc{stride:lay.stride,step:lay.step,attrs:lay.attrs,raw:v.1.data.get(),offset:v.2})
-}
-}
-for a in lay.attrs{
-if a.loc+1>nloc{
-nloc=a.loc+1
-}
-}
-}
 var prims:List[gpu.Prim]=[]
 var runs=0
-let ntri=if desc.topology==gpu.Topology.TriangleList{d.count/3}else if d.count>=3{d.count-2}else{0}
-for inst in 0..d.instances{
+let topo=desc.topology
+let is_tri=topo==gpu.Topology.TriangleList or topo==gpu.Topology.TriangleStrip
+let ntri=if topo==gpu.Topology.TriangleList{d.count/3}else if d.count>=3{d.count-2}else{0}
+let nseg=if topo==gpu.Topology.LineList{d.count/2}else if d.count>=2{d.count-1}else{0}
+for inst in i0..i1{
 let instance=d.first_instance+inst
 var cache:Map[Int,gpu.SV]=Map.new()
+if topo==gpu.Topology.PointList{
+for k in 0..d.count{
+let a=gpu.shade(d,srcs,nloc,binds,instance,k,mut cache)
+if gpu.outside(a,a,a,0,1)or gpu.outside(a,a,a,0,-1)or gpu.outside(a,a,a,1,1)or gpu.outside(a,a,a,1,-1)or gpu.outside(a,a,a,2,1){
+continue
+}
+if not(gpu.dist(a,0)>=0.0 and gpu.dist(a,1)>=0.0){
+continue
+}
+match gpu.setup_point(d,a){
+some(p)=>prims.push(p)
+none=>{}
+}
+}
+}else if not is_tri{
+for t in 0..nseg{
+let k0=if topo==gpu.Topology.LineList{t*2}else{t}
+let k1=if topo==gpu.Topology.LineList{t*2+1}else{t+1}
+let a=gpu.shade(d,srcs,nloc,binds,instance,k0,mut cache)
+let b=gpu.shade(d,srcs,nloc,binds,instance,k1,mut cache)
+if gpu.outside(a,b,b,0,1)or gpu.outside(a,b,b,0,-1)or gpu.outside(a,b,b,1,1)or gpu.outside(a,b,b,1,-1)or gpu.outside(a,b,b,2,1){
+continue
+}
+match gpu.clip_line(a,b,0){
+some(s0)=>{
+match gpu.clip_line(s0.0,s0.1,1){
+some(s1)=>{
+match gpu.setup_line(d,s1.0,s1.1){
+some(p)=>prims.push(p)
+none=>{}
+}
+}
+none=>{}
+}
+}
+none=>{}
+}
+}
+}else{
 for t in 0..ntri{
 var k0=t*3
 var k1=t*3+1
 var k2=t*3+2
-if desc.topology==gpu.Topology.TriangleStrip{
+if topo==gpu.Topology.TriangleStrip{
 k0=t
 k1=if t%2==0{t+1}else{t+2}
 k2=if t%2==0{t+2}else{t+1}
@@ -2549,11 +3058,182 @@ none=>{}
 }
 }
 }
+}
 runs+=cache.len()
 }
+(prims,runs)
+}
+/// The instances of a draw are prepared in chunks of this many, as tasks; the chunks are joined in order, so the prims and the counts do not depend on the
+/// number of threads.
+pub const PREP_CHUNK:Int=32
+// The prims and the number of vertex stage runs of a draw.
+fn prepare(d:gpu.DrawRec,w:Int,h:Int)->(gpu.PDraw,Int){
+let desc=d.pipeline.desc
+let binds=gpu.binds_of(d.groups)
+var srcs:List[gpu.VSrc]=[]
+var nloc=0
+for(slot,lay)in desc.buffers.enumerate(){
+for v in d.vbufs{
+if v.0==slot{
+srcs.push(gpu.VSrc{stride:lay.stride,step:lay.step,attrs:lay.attrs,raw:v.1.data.get(),offset:v.2})
+}
+}
+for a in lay.attrs{
+if a.loc+1>nloc{
+nloc=a.loc+1
+}
+}
+}
+var starts:List[Int]=[]
+var k=0
+while k<d.instances{
+starts.push(k)
+k+=gpu.PREP_CHUNK
+}
+let parts=task.par_map(starts,|s|gpu.prep_range(d,srcs,nloc,binds,w,h,s,if s+gpu.PREP_CHUNK<d.instances{s+gpu.PREP_CHUNK}else{d.instances}))
+var prims:List[gpu.Prim]=[]
+var runs=0
+for pt in parts{
+for pr in pt.0{
+prims.push(pr)
+}
+runs+=pt.1
+}
 let none_frag:Opt[|gpu.FragIn,gpu.Binds|->gpu.FragOut]=desc.fragment
-let pd=gpu.PDraw{fragment:none_frag,binds:binds,targets:desc.targets,depth:desc.depth,prims:prims,cc:d.blend_const,nvary:desc.varyings,zmin:d.viewport.min_depth,zmax:d.viewport.max_depth}
+let pd=gpu.PDraw{fragment:none_frag,binds:binds,targets:desc.targets,depth:desc.depth,prims:prims,cc:d.blend_const,nvary:desc.varyings,zmin:d.viewport.min_depth,zmax:d.viewport.max_depth,derivs:desc.derivs,sref:d.stencil_ref}
 (pd,runs)
+}
+// The interpolated varyings of a primitive for weights `l0`, `l1`, `l2` (perspective-correct) and the interpolated `1 / w`.
+fn interp(pr:gpu.Prim,n:Int,l0:F32,l1:F32,l2:F32)->(List[gpu.Vec4],F32){
+let p0=l0*pr.iw0
+let p1=l1*pr.iw1
+let p2=l2*pr.iw2
+let s=(p0+p1)+p2
+let q0=p0/s
+let q1=p1/s
+let q2=p2/s
+var vary:List[gpu.Vec4]=[]
+for k in 0..n{
+vary.push((pr.a[k]*q0+pr.b[k]*q1)+pr.c[k]*q2)
+}
+(vary,s)
+}
+// The stored stencil value after `op`, with the bits of `wm` written.
+fn stencil_apply(op:gpu.StencilOp,sv:Int,rf:Int,wm:Int)->F32{
+let nv=match op{
+Keep=>sv
+Zero=>0
+Replace=>rf
+Invert=>255-sv
+IncClamp=>if sv<255{sv+1}else{255}
+DecClamp=>if sv>0{sv-1}else{0}
+IncWrap=>(sv+1)&255
+DecWrap=>(sv+255)&255
+}
+((nv&wm)|(sv&(255-wm))).to[F32]()
+}
+// One fragment of a primitive at the pixel (px, py) of the band that starts at row `y0`, with the weights `l0`, `l1`, `l2` (the barycentric weights of a
+// triangle, `1 - t` and `t` along a line, 1 0 0 for a point): the depth (with the bias), the early depth test (when there is no stencil), the fragment stage,
+// the stencil test and operations, the depth test, the depth write and the colour writes. Gives 1 when the fragment stage ran.
+fn frag_px(pc:gpu.PassCtx,pd:gpu.PDraw,f:|gpu.FragIn,gpu.Binds|->gpu.FragOut,has_frag:Bool,pr:gpu.Prim,px:Int,py:Int,y0:Int,l0:F32,l1:F32,l2:F32,b0:mut Buf[F32],b1:mut Buf[F32],b2:mut Buf[F32],b3:mut Buf[F32],db:mut Buf[F32],sb:mut Buf[F32])->Int{
+let w=pc.w
+let r=py-y0
+let at=r*w+px
+let z=(l0*pr.z0+l1*pr.z1)+l2*pr.z2
+if z<pd.zmin or z>pd.zmax{
+return 0
+}
+var zq=z
+var st:Opt[gpu.StencilState]=none
+var dcmp=gpu.Compare.Always
+var dwrite=false
+var has_depth=false
+match pd.depth{
+some(ds)=>{
+has_depth=true
+dcmp=ds.compare
+dwrite=ds.write
+st=ds.stencil
+if ds.bias!=0 or ds.bias_slope!=0.0{
+var bsum=ds.bias.to[F32]()*pc.zunit+ds.bias_slope*pr.dzm
+if ds.bias_clamp>0.0{
+if bsum>ds.bias_clamp{
+bsum=ds.bias_clamp
+}
+}else if ds.bias_clamp<0.0{
+if bsum<ds.bias_clamp{
+bsum=ds.bias_clamp
+}
+}
+zq=z+bsum
+}
+if pc.dfmt==gpu.Format.Depth16{
+zq=gpu.quantize(pc.dfmt,zq)
+}
+}
+none=>{}
+}
+if has_depth and st.is_none(){
+if not gpu.cmp_pass(dcmp,zq,db[at]){
+return 0
+}
+}
+var colors:List[gpu.Vec4]=[]
+var ran=0
+if has_frag{
+let it=gpu.interp(pr,pd.nvary,l0,l1,l2)
+var dxs:List[gpu.Vec4]=[]
+var dys:List[gpu.Vec4]=[]
+if pd.derivs and pr.kind==0{
+let rx=gpu.interp(pr,pd.nvary,l0+pr.gx0,l1+pr.gx1,l2+pr.gx2)
+let ry=gpu.interp(pr,pd.nvary,l0+pr.gy0,l1+pr.gy1,l2+pr.gy2)
+for k in 0..pd.nvary{
+dxs.push(if rx.1>0.0{rx.0[k]-it.0[k]}else{gpu.zero4()})
+dys.push(if ry.1>0.0{ry.0[k]-it.0[k]}else{gpu.zero4()})
+}
+}
+let fo=f(gpu.FragIn{frag_coord:gpu.Vec4{x:px.to[F32]()+0.5,y:py.to[F32]()+0.5,z:z,w:it.1},front_facing:pr.front,v:it.0,dx:dxs,dy:dys},pd.binds)
+ran=1
+if fo.discard{
+return 1
+}
+colors=fo.colors
+}
+match st{
+some(s2)=>{
+let face=if pr.front{s2.front}else{s2.back}
+let sv=gpu.ftoi(sb[at])
+let rf=pd.sref
+if not gpu.cmp_pass(face.compare,(rf&s2.read_mask).to[F32](),(sv&s2.read_mask).to[F32]()){
+sb[at]=gpu.stencil_apply(face.fail,sv,rf,s2.write_mask)
+return ran
+}
+if not gpu.cmp_pass(dcmp,zq,db[at]){
+sb[at]=gpu.stencil_apply(face.depth_fail,sv,rf,s2.write_mask)
+return ran
+}
+sb[at]=gpu.stencil_apply(face.pass,sv,rf,s2.write_mask)
+}
+none=>{}
+}
+if has_depth and dwrite{
+db[at]=zq
+}
+for i in 0..pd.targets.len(){
+if i<colors.len(){
+let n=pc.nch[i]
+if i==0{
+gpu.write_px(mut b0,w,n,px,r,colors[i],pd.targets[i],pd.cc)
+}else if i==1{
+gpu.write_px(mut b1,w,n,px,r,colors[i],pd.targets[i],pd.cc)
+}else if i==2{
+gpu.write_px(mut b2,w,n,px,r,colors[i],pd.targets[i],pd.cc)
+}else{
+gpu.write_px(mut b3,w,n,px,r,colors[i],pd.targets[i],pd.cc)
+}
+}
+}
+ran
 }
 fn render_band(pc:gpu.PassCtx,y0:Int)->gpu.BandOut{
 let w=pc.w
@@ -2592,8 +3272,14 @@ some(orig)=>db.copy_from(0,orig,y0*w,rows*w)
 none=>db.fill(pc.dclear)
 }
 }
+var sb:Buf[F32]=Buf.new(if pc.has_stencil{rows*w}else{0})
+if pc.has_stencil{
+match pc.sinit{
+some(orig)=>sb.copy_from(0,orig,y0*w,rows*w)
+none=>sb.fill(pc.sclear.to[F32]())
+}
+}
 var frags=0
-let dq=pc.dfmt==gpu.Format.Depth16
 for pd in pc.draws{
 let has_frag=pd.fragment.is_some()
 let f:|gpu.FragIn,gpu.Binds|->gpu.FragOut=match pd.fragment{
@@ -2606,6 +3292,7 @@ continue
 }
 let ys=math.max(pr.miny,y0)
 let ye=math.min(pr.maxy,y1-1)
+if pr.kind==0{
 let area_f=pr.area.to[F32]()
 for py in ys..ye+1{
 let cy=py*256+128
@@ -2626,73 +3313,35 @@ continue
 let l0=e0.to[F32]()/area_f
 let l1=e1.to[F32]()/area_f
 let l2=e2.to[F32]()/area_f
-let z=(l0*pr.z0+l1*pr.z1)+l2*pr.z2
-if z<pd.zmin or z>pd.zmax{
-continue
-}
-let r=py-y0
-var zq=z
-match pd.depth{
-some(ds)=>{
-if dq{
-zq=gpu.quantize(pc.dfmt,z)
-}
-if not gpu.cmp_pass(ds.compare,zq,db[r*w+px]){
-continue
+frags+=gpu.frag_px(pc,pd,f,has_frag,pr,px,py,y0,l0,l1,l2,mut b0,mut b1,mut b2,mut b3,mut db,mut sb)
 }
 }
-none=>{}
-}
-if has_frag{
-let p0=l0*pr.iw0
-let p1=l1*pr.iw1
-let p2=l2*pr.iw2
-let s=(p0+p1)+p2
-let q0=p0/s
-let q1=p1/s
-let q2=p2/s
-var vary:List[gpu.Vec4]=[]
-for k in 0..pd.nvary{
-vary.push((pr.a[k]*q0+pr.b[k]*q1)+pr.c[k]*q2)
-}
-let fo=f(gpu.FragIn{frag_coord:gpu.Vec4{x:px.to[F32]()+0.5,y:py.to[F32]()+0.5,z:z,w:s},front_facing:pr.front,v:vary},pd.binds)
-frags+=1
-if fo.discard{
-continue
-}
-match pd.depth{
-some(ds)=>if ds.write{
-db[r*w+px]=zq
-}
-none=>{}
-}
-for i in 0..pd.targets.len(){
-if i<fo.colors.len(){
-let n=pc.nch[i]
-if i==0{
-gpu.write_px(mut b0,w,n,px,r,fo.colors[i],pd.targets[i],pd.cc)
-}else if i==1{
-gpu.write_px(mut b1,w,n,px,r,fo.colors[i],pd.targets[i],pd.cc)
-}else if i==2{
-gpu.write_px(mut b2,w,n,px,r,fo.colors[i],pd.targets[i],pd.cc)
+}else if pr.kind==1{
+let den=pr.area
+let den_f=den.to[F32]()
+for k in pr.lo..pr.hi+1{
+let c=k*256+128
+var px=k
+var py=k
+var t:F32=0.0
+if pr.x2==1{
+py=gpu.floor_div(pr.y0*den+(pr.y1-pr.y0)*(c-pr.x0),den*256)
+t=(c-pr.x0).to[F32]()/den_f
 }else{
-gpu.write_px(mut b3,w,n,px,r,fo.colors[i],pd.targets[i],pd.cc)
+px=gpu.floor_div(pr.x0*den+(pr.x1-pr.x0)*(c-pr.y0),den*256)
+t=(c-pr.y0).to[F32]()/den_f
 }
+if px<pr.minx or px>pr.maxx or py<ys or py>ye{
+continue
 }
+frags+=gpu.frag_px(pc,pd,f,has_frag,pr,px,py,y0,1.0-t,t,0.0,mut b0,mut b1,mut b2,mut b3,mut db,mut sb)
 }
 }else{
-match pd.depth{
-some(ds)=>if ds.write{
-db[r*w+px]=zq
-}
-none=>{}
+frags+=gpu.frag_px(pc,pd,f,has_frag,pr,pr.minx,pr.miny,y0,1.0,0.0,0.0,mut b0,mut b1,mut b2,mut b3,mut db,mut sb)
 }
 }
 }
-}
-}
-}
-gpu.BandOut{colors:[b0,b1,b2,b3],depth:db,frags:frags}
+gpu.BandOut{colors:[b0,b1,b2,b3],depth:db,stencil:sb,frags:frags}
 }
 fn exec_pass(dev:gpu.Device,p:gpu.PassRec){
 let w=p.width
@@ -2719,6 +3368,9 @@ var dfmt=gpu.Format.Depth32F
 var dinit:Opt[Buf[F32]]=none
 var dclear=1.0
 var has_depth=false
+var has_stencil=false
+var sinit:Opt[Buf[F32]]=none
+var sclear=0
 match p.depth{
 some(a)=>{
 has_depth=true
@@ -2727,10 +3379,21 @@ dclear=gpu.quantize(dfmt,a.clear)
 if a.load==gpu.LoadOp.Load{
 dinit=some(a.tex.data.get())
 }
+match a.stencil{
+some(st)=>{
+has_stencil=true
+sclear=a.clear_stencil
+if a.load==gpu.LoadOp.Load{
+sinit=some(st.data.get())
+}
 }
 none=>{}
 }
-let pc=gpu.PassCtx{w:w,h:h,ncol:p.colors.len(),fmts:fmts,nch:nch,init:init,clear:clear,dfmt:dfmt,has_depth:has_depth,dinit:dinit,dclear:dclear,draws:draws}
+}
+none=>{}
+}
+let zunit:F32=if dfmt==gpu.Format.Depth16{1.0/65535.0}else{1.0/8388608.0}
+let pc=gpu.PassCtx{w:w,h:h,ncol:p.colors.len(),fmts:fmts,nch:nch,init:init,clear:clear,dfmt:dfmt,has_depth:has_depth,dinit:dinit,dclear:dclear,zunit:zunit,has_stencil:has_stencil,sinit:sinit,sclear:sclear,draws:draws}
 var starts:List[Int]=[]
 var y=0
 while y<h{
@@ -2761,6 +3424,16 @@ for k in 0..starts.len(){
 nb.copy_from(starts[k]*w,outs[k].depth,0,outs[k].depth.len())
 }
 a.tex.data.set(nb)
+match a.stencil{
+some(st)=>{
+var sbuf:Buf[F32]=Buf.new(w*h)
+for k in 0..starts.len(){
+sbuf.copy_from(starts[k]*w,outs[k].stencil,0,outs[k].stencil.len())
+}
+st.data.set(sbuf)
+}
+none=>{}
+}
 }
 }
 none=>{}
