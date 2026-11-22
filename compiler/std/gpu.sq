@@ -1,0 +1,1900 @@
+// gpu: `std.gpu` (5.9g1, G1 of `docs/gpu-design.md`): WebGPU's model (device, queue, buffers, textures, samplers, bind groups, render and compute
+// pipelines as data, command encoders, passes, timestamps, readback) over two software devices: `gpu.null` (validates and records, draws nothing) and
+// `gpu.soft` (a deterministic CPU rasteriser in pure Siqod, in `gpu_soft` parts below: top-left fill rule on 1/256 pixel coordinates, depth test, blending,
+// several colour targets, nearest and bilinear sampling, comparison sampling, bands of rows on all the cores with the same bytes for any number of
+// threads). Shaders are not compiled in this stage: a pipeline takes its vertex and fragment stages as Siqod closures that `gpu.soft` calls per vertex and per
+// fragment, written in the subset that 5.9g2 will compile (`siq topic gpu`). All the shader arithmetic is `F32` (`docs/design.md` 3.1: single precision on
+// every target). Creating and submitting GPU work is the effect `!gpu` (`docs/design.md` 6); submitting also says `!async` because the soft device runs its bands
+// as tasks (`task.par_map`). Errors are values: `Res[T, gpu.Err]` with a code `GPUnnn` that `siq topic gpu` lists.
+
+/// An error of the GPU layer: a code `GPUnnn` and a message that names what to change.
+@derive(Eq,Show)
+pub struct Err{
+pub code:Str
+pub msg:Str
+}
+impl gpu.Err{
+/// The code and the message as one line.
+pub fn text(self)->Str{
+"{self.code}: {self.msg}"
+}
+}
+fn fail(code:Str,msg:Str)->gpu.Err{
+gpu.Err{code:code,msg:msg}
+}
+/// A 2-component vector of `F32` (shader arithmetic).
+@derive(Eq,Show,Default)
+pub struct Vec2{
+pub x:F32
+pub y:F32
+}
+/// A 3-component vector of `F32`.
+@derive(Eq,Show,Default)
+pub struct Vec3{
+pub x:F32
+pub y:F32
+pub z:F32
+}
+/// A 4-component vector of `F32`: positions in clip space, colours, every value that crosses a stage.
+@derive(Eq,Show,Default)
+pub struct Vec4{
+pub x:F32
+pub y:F32
+pub z:F32
+pub w:F32
+}
+/// `gpu.Vec2` with these components.
+pub fn v2(x:F32,y:F32)->gpu.Vec2{
+gpu.Vec2{x:x,y:y}
+}
+/// `gpu.Vec3` with these components.
+pub fn v3(x:F32,y:F32,z:F32)->gpu.Vec3{
+gpu.Vec3{x:x,y:y,z:z}
+}
+/// `gpu.Vec4` with these components.
+pub fn v4(x:F32,y:F32,z:F32,w:F32)->gpu.Vec4{
+gpu.Vec4{x:x,y:y,z:z,w:w}
+}
+/// `x` limited to 0 to 1 (NaN becomes 0).
+pub fn saturate(x:F32)->F32{
+if x>0.0{
+if x<1.0{
+x
+}else{
+1.0
+}
+}else{
+0.0
+}
+}
+/// `a * (1 - t) + b * t`.
+pub fn mix(a:F32,b:F32,t:F32)->F32{
+a*(1.0-t)+b*t
+}
+impl gpu.Vec2{
+pub fn dot(self,o:gpu.Vec2)->F32{
+self.x*o.x+self.y*o.y
+}
+}
+impl gpu.Vec3{
+/// The dot product, summed left to right.
+pub fn dot(self,o:gpu.Vec3)->F32{
+(self.x*o.x+self.y*o.y)+self.z*o.z
+}
+pub fn cross(self,o:gpu.Vec3)->gpu.Vec3{
+gpu.Vec3{x:self.y*o.z-self.z*o.y,y:self.z*o.x-self.x*o.z,z:self.x*o.y-self.y*o.x}
+}
+pub fn length(self)->F32{
+self.dot(self).sqrt()
+}
+/// The vector times `1 / length` (a vector of length 0 gives NaN).
+pub fn normalize(self)->gpu.Vec3{
+let k=1.0/self.length()
+gpu.Vec3{x:self.x*k,y:self.y*k,z:self.z*k}
+}
+/// With a w component.
+pub fn extend(self,w:F32)->gpu.Vec4{
+gpu.Vec4{x:self.x,y:self.y,z:self.z,w:w}
+}
+pub fn mix(self,o:gpu.Vec3,t:F32)->gpu.Vec3{
+let s=1.0-t
+gpu.Vec3{x:self.x*s+o.x*t,y:self.y*s+o.y*t,z:self.z*s+o.z*t}
+}
+}
+impl gpu.Vec4{
+pub fn dot(self,o:gpu.Vec4)->F32{
+((self.x*o.x+self.y*o.y)+self.z*o.z)+self.w*o.w
+}
+pub fn xyz(self)->gpu.Vec3{
+gpu.Vec3{x:self.x,y:self.y,z:self.z}
+}
+pub fn xy(self)->gpu.Vec2{
+gpu.Vec2{x:self.x,y:self.y}
+}
+pub fn mix(self,o:gpu.Vec4,t:F32)->gpu.Vec4{
+let s=1.0-t
+gpu.Vec4{x:self.x*s+o.x*t,y:self.y*s+o.y*t,z:self.z*s+o.z*t,w:self.w*s+o.w*t}
+}
+}
+impl Add for gpu.Vec2{
+fn add(self,o:gpu.Vec2)->gpu.Vec2{
+gpu.Vec2{x:self.x+o.x,y:self.y+o.y}
+}
+}
+impl Sub for gpu.Vec2{
+fn sub(self,o:gpu.Vec2)->gpu.Vec2{
+gpu.Vec2{x:self.x-o.x,y:self.y-o.y}
+}
+}
+impl Mul[F32]for gpu.Vec2{
+fn mul(self,s:F32)->gpu.Vec2{
+gpu.Vec2{x:self.x*s,y:self.y*s}
+}
+}
+impl Add for gpu.Vec3{
+fn add(self,o:gpu.Vec3)->gpu.Vec3{
+gpu.Vec3{x:self.x+o.x,y:self.y+o.y,z:self.z+o.z}
+}
+}
+impl Sub for gpu.Vec3{
+fn sub(self,o:gpu.Vec3)->gpu.Vec3{
+gpu.Vec3{x:self.x-o.x,y:self.y-o.y,z:self.z-o.z}
+}
+}
+impl Mul for gpu.Vec3{
+fn mul(self,o:gpu.Vec3)->gpu.Vec3{
+gpu.Vec3{x:self.x*o.x,y:self.y*o.y,z:self.z*o.z}
+}
+}
+impl Mul[F32]for gpu.Vec3{
+fn mul(self,s:F32)->gpu.Vec3{
+gpu.Vec3{x:self.x*s,y:self.y*s,z:self.z*s}
+}
+}
+impl Mul[gpu.Vec3,gpu.Vec3]for F32{
+fn mul(self,v:gpu.Vec3)->gpu.Vec3{
+gpu.Vec3{x:self*v.x,y:self*v.y,z:self*v.z}
+}
+}
+impl Add for gpu.Vec4{
+fn add(self,o:gpu.Vec4)->gpu.Vec4{
+gpu.Vec4{x:self.x+o.x,y:self.y+o.y,z:self.z+o.z,w:self.w+o.w}
+}
+}
+impl Sub for gpu.Vec4{
+fn sub(self,o:gpu.Vec4)->gpu.Vec4{
+gpu.Vec4{x:self.x-o.x,y:self.y-o.y,z:self.z-o.z,w:self.w-o.w}
+}
+}
+impl Mul for gpu.Vec4{
+fn mul(self,o:gpu.Vec4)->gpu.Vec4{
+gpu.Vec4{x:self.x*o.x,y:self.y*o.y,z:self.z*o.z,w:self.w*o.w}
+}
+}
+impl Mul[F32]for gpu.Vec4{
+fn mul(self,s:F32)->gpu.Vec4{
+gpu.Vec4{x:self.x*s,y:self.y*s,z:self.z*s,w:self.w*s}
+}
+}
+impl Mul[gpu.Vec4,gpu.Vec4]for F32{
+fn mul(self,v:gpu.Vec4)->gpu.Vec4{
+gpu.Vec4{x:self*v.x,y:self*v.y,z:self*v.z,w:self*v.w}
+}
+}
+/// A 4 by 4 matrix of `F32`, row-major (`m[row * 4 + column]`), for column vectors: `m * v`.
+@derive(Eq,Show)
+pub struct Mat4{
+pub m:Array[F32,16]
+}
+impl gpu.Mat4{
+pub fn identity()->gpu.Mat4{
+gpu.Mat4{m:[1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0]}
+}
+/// A matrix from its 16 entries, row by row.
+pub fn from_rows(xs:List[F32])->gpu.Mat4{
+if xs.len()!=16{
+panic("gpu: a Mat4 has 16 entries")
+}
+var m:Array[F32,16]=Array.fill(0.0)
+for i in 0..16{
+m[i]=xs[i]
+}
+gpu.Mat4{m:m}
+}
+pub fn translate(x:F32,y:F32,z:F32)->gpu.Mat4{
+gpu.Mat4{m:[1.0,0.0,0.0,x,0.0,1.0,0.0,y,0.0,0.0,1.0,z,0.0,0.0,0.0,1.0]}
+}
+pub fn scale(x:F32,y:F32,z:F32)->gpu.Mat4{
+gpu.Mat4{m:[x,0.0,0.0,0.0,0.0,y,0.0,0.0,0.0,0.0,z,0.0,0.0,0.0,0.0,1.0]}
+}
+/// The rotation about y whose cosine and sine are given (the caller passes literals or `sin` and `cos` of its own; a shader subset has no trigonometry that is bit-exact on every GPU).
+pub fn rotate_y(c:F32,s:F32)->gpu.Mat4{
+gpu.Mat4{m:[c,0.0,s,0.0,0.0,1.0,0.0,0.0,-s,0.0,c,0.0,0.0,0.0,0.0,1.0]}
+}
+pub fn rotate_x(c:F32,s:F32)->gpu.Mat4{
+gpu.Mat4{m:[1.0,0.0,0.0,0.0,0.0,c,-s,0.0,0.0,s,c,0.0,0.0,0.0,0.0,1.0]}
+}
+/// A perspective projection looking down -z into the clip volume x, y in -w to w and z in 0 to w (WebGPU's): `f` is `1 / tan(fovy / 2)`.
+pub fn perspective(f:F32,aspect:F32,near:F32,far:F32)->gpu.Mat4{
+let r=far/(near-far)
+gpu.Mat4{m:[f/aspect,0.0,0.0,0.0,0.0,f,0.0,0.0,0.0,0.0,r,near*r,0.0,0.0,-1.0,0.0]}
+}
+/// A projection that keeps x, y and depth as they are scaled: x, y in `l` to `r` and `b` to `t`, z in `-near` to `-far` mapped to 0 to 1.
+pub fn ortho(l:F32,r:F32,b:F32,t:F32,near:F32,far:F32)->gpu.Mat4{
+let k=1.0/(near-far)
+gpu.Mat4{m:[2.0/(r-l),0.0,0.0,-(r+l)/(r-l),0.0,2.0/(t-b),0.0,-(t+b)/(t-b),0.0,0.0,k,near*k,0.0,0.0,0.0,1.0]}
+}
+pub fn at(self,row:Int,col:Int)->F32{
+self.m[row*4+col]
+}
+/// The matrix product `self * o`: each entry a sum of four products added left to right.
+pub fn mul_mat(self,o:gpu.Mat4)->gpu.Mat4{
+var m:Array[F32,16]=Array.fill(0.0)
+for r in 0..4{
+for c in 0..4{
+m[r*4+c]=((self.m[r*4]*o.m[c]+self.m[r*4+1]*o.m[4+c])+self.m[r*4+2]*o.m[8+c])+self.m[r*4+3]*o.m[12+c]
+}
+}
+gpu.Mat4{m:m}
+}
+/// `self * v`.
+pub fn mul_vec(self,v:gpu.Vec4)->gpu.Vec4{
+let m=self.m
+gpu.Vec4{x:((m[0]*v.x+m[1]*v.y)+m[2]*v.z)+m[3]*v.w,y:((m[4]*v.x+m[5]*v.y)+m[6]*v.z)+m[7]*v.w,z:((m[8]*v.x+m[9]*v.y)+m[10]*v.z)+m[11]*v.w,w:((m[12]*v.x+m[13]*v.y)+m[14]*v.z)+m[15]*v.w}
+}
+/// The 16 entries row by row.
+pub fn to_list(self)->List[F32]{
+var out:List[F32]=[]
+for i in 0..16{
+out.push(self.m[i])
+}
+out
+}
+}
+impl Mul[gpu.Vec4,gpu.Vec4]for gpu.Mat4{
+fn mul(self,v:gpu.Vec4)->gpu.Vec4{
+self.mul_vec(v)
+}
+}
+impl Mul[gpu.Mat4,gpu.Mat4]for gpu.Mat4{
+fn mul(self,o:gpu.Mat4)->gpu.Mat4{
+self.mul_mat(o)
+}
+}
+/// The pixel and depth formats of textures (single sample, one mip level, one layer). The colour formats are unsigned normalised (`R8`, `Rg8`, `Rgba8`),
+/// half float (`*16F`) and float (`*32F`); `Depth16` is a 16-bit normalised depth and `Depth32F` a float one.
+@derive(Eq,Show)
+pub enum Format{
+R8
+Rg8
+Rgba8
+R16F
+Rg16F
+Rgba16F
+R32F
+Rg32F
+Rgba32F
+Depth16
+Depth32F
+}
+/// How a value `a` is compared with a value `b` (depth tests and comparison samplers pass when `a OP b`).
+@derive(Eq,Show)
+pub enum Compare{
+Never
+Less
+Equal
+LessEqual
+Greater
+NotEqual
+GreaterEqual
+Always
+}
+@derive(Eq,Show)
+pub enum Factor{
+Zero
+One
+Src
+OneMinusSrc
+SrcAlpha
+OneMinusSrcAlpha
+Dst
+OneMinusDst
+DstAlpha
+OneMinusDstAlpha
+SrcAlphaSaturated
+Constant
+OneMinusConstant
+}
+@derive(Eq,Show)
+pub enum BlendOp{
+Add
+Subtract
+ReverseSubtract
+Min
+Max
+}
+@derive(Eq,Show)
+pub enum LoadOp{
+Clear
+Load
+}
+@derive(Eq,Show)
+pub enum Filter{
+Nearest
+Linear
+}
+@derive(Eq,Show)
+pub enum Address{
+Clamp
+Repeat
+Mirror
+}
+@derive(Eq,Show)
+pub enum Topology{
+TriangleList
+TriangleStrip
+}
+@derive(Eq,Show)
+pub enum Cull{
+Off
+Front
+Back
+}
+/// Which winding is the front: counter-clockwise or clockwise as seen with y up in clip space (WebGPU's convention).
+@derive(Eq,Show)
+pub enum FrontFace{
+Ccw
+Cw
+}
+@derive(Eq,Show)
+pub enum IndexFormat{
+U16
+U32
+}
+/// How a vertex attribute is read from its buffer; a shader gets `Vec4` whatever the format (integers converted, missing components 0, 0, 0, 1).
+@derive(Eq,Show)
+pub enum VFormat{
+Float32
+Float32x2
+Float32x3
+Float32x4
+Unorm8x4
+Uint32
+Sint32
+}
+@derive(Eq,Show)
+pub enum Step{
+PerVertex
+PerInstance
+}
+/// What a bind group layout entry holds.
+@derive(Eq,Show)
+pub enum BindKind{
+Uniform
+Storage
+Texture
+DepthTexture
+Sampler
+Comparison
+}
+/// Which device a `gpu.Device` is.
+@derive(Eq,Show)
+pub enum Kind{
+Null
+Soft
+}
+/// Buffer usage bits (add them with `|`).
+pub const VERTEX:Int=1
+pub const INDEX:Int=2
+pub const UNIFORM:Int=4
+pub const STORAGE:Int=8
+pub const COPY_SRC:Int=16
+pub const COPY_DST:Int=32
+/// Texture usage bits: `SAMPLE` (read by shaders), `TARGET` (render attachment); `COPY_SRC` and `COPY_DST` as for buffers.
+pub const SAMPLE:Int=64
+pub const TARGET:Int=128
+/// The write mask of a colour target: all four channels.
+pub const MASK_ALL:Int=15
+/// The limits every device has (WebGPU's defaults where they exist).
+@derive(Eq,Show)
+pub struct Limits{
+pub max_texture_size:Int
+pub max_buffer_size:Int
+pub max_color_targets:Int
+pub max_bind_groups:Int
+pub max_vertex_buffers:Int
+pub max_varyings:Int
+pub max_instances:Int
+}
+fn limits_default()->gpu.Limits{
+gpu.Limits{max_texture_size:8192,max_buffer_size:268435456,max_color_targets:4,max_bind_groups:4,max_vertex_buffers:8,max_varyings:8,max_instances:65536}
+}
+fn is_depth(f:gpu.Format)->Bool{
+f==gpu.Format.Depth16 or f==gpu.Format.Depth32F
+}
+/// The number of channels of a format (1 for depth).
+pub fn channels(f:gpu.Format)->Int{
+match f{
+R8=>1
+Rg8=>2
+Rgba8=>4
+R16F=>1
+Rg16F=>2
+Rgba16F=>4
+R32F=>1
+Rg32F=>2
+Rgba32F=>4
+Depth16=>1
+Depth32F=>1
+}
+}
+/// The bytes of one texel of a format.
+pub fn texel_bytes(f:gpu.Format)->Int{
+match f{
+R8=>1
+Rg8=>2
+Rgba8=>4
+R16F=>2
+Rg16F=>4
+Rgba16F=>8
+R32F=>4
+Rg32F=>8
+Rgba32F=>16
+Depth16=>2
+Depth32F=>4
+}
+}
+// Whether a format can be blended (the 32-bit float formats cannot, as in WebGPU) and used as a colour target (depth formats cannot).
+fn blendable(f:gpu.Format)->Bool{
+not gpu.is_depth(f)and f!=gpu.Format.R32F and f!=gpu.Format.Rg32F and f!=gpu.Format.Rgba32F
+}
+// ---- texel codecs: the stored value of a texel is an `F32` that is exactly what the format can hold (so a read gives what a GPU would), the bytes are WebGPU's ----
+// The bytes of one channel: 1 for the 8-bit formats, 2 for half floats and 16-bit depth, 4 for floats.
+fn chan_bytes(f:gpu.Format)->Int{
+match f{
+R8=>1
+Rg8=>1
+Rgba8=>1
+R16F=>2
+Rg16F=>2
+Rgba16F=>2
+R32F=>4
+Rg32F=>4
+Rgba32F=>4
+Depth16=>2
+Depth32F=>4
+}
+}
+/// The half-float bits (IEEE 754 binary16) of `v`, rounded to nearest even; overflow gives infinity, a NaN gives 0x7E00.
+pub fn half_bits(v:F32)->Int{
+let b=v.bits()&4294967295
+let sign=(b>>16)&32768
+let e=(b>>23)&255
+let m=b&8388607
+if e==255{
+if m!=0{
+return sign|32256
+}
+return sign|31744
+}
+let ex=e-112
+if ex>=31{
+return sign|31744
+}
+if ex<=0{
+if ex<-10{
+return sign
+}
+let mm=m|8388608
+let shift=14-ex
+var h=mm>>shift
+let rem=mm&((1<<shift)-1)
+let mid=1<<(shift-1)
+if rem>mid or(rem==mid and(h&1)==1){
+h+=1
+}
+return sign|h
+}
+var h=(ex<<10)|(m>>13)
+let rem=m&8191
+if rem>4096 or(rem==4096 and(h&1)==1){
+h+=1
+}
+sign|h
+}
+/// The `F32` of half-float bits (exact).
+pub fn half_value(h:Int)->F32{
+let e=(h>>10)&31
+let m=h&1023
+var d=0.0
+if e==0{
+d=m.to[Float]()*5.960464477539063e-8
+}else if e==31{
+d=Float.from_bits((2047<<52)|(m<<42))
+}else{
+d=Float.from_bits((1008+e)<<52)*(1.0+m.to[Float]()/1024.0)
+}
+if(h&32768)!=0{
+d=-d
+}
+d.to[F32]()
+}
+fn unorm_byte(v:F32,n:Int)->Int{
+let c=if v>0.0{
+if v<1.0{v}else{1.0}
+}else{
+0.0
+}
+(c*n.to[F32]()+0.5).floor().to[Int]()
+}
+// The value a format stores for `v`: 8-bit and 16-bit normalised values are rounded to the nearest step, halves to the nearest half, floats are kept.
+fn quantize(f:gpu.Format,v:F32)->F32{
+match f{
+R8=>gpu.unorm_byte(v,255).to[F32]()/255.0
+Rg8=>gpu.unorm_byte(v,255).to[F32]()/255.0
+Rgba8=>gpu.unorm_byte(v,255).to[F32]()/255.0
+R16F=>gpu.half_value(gpu.half_bits(v))
+Rg16F=>gpu.half_value(gpu.half_bits(v))
+Rgba16F=>gpu.half_value(gpu.half_bits(v))
+R32F=>v
+Rg32F=>v
+Rgba32F=>v
+Depth16=>gpu.unorm_byte(v,65535).to[F32]()/65535.0
+Depth32F=>v
+}
+}
+// Writes the channel `v` of a texel at `at` (little endian) and gives the bytes written.
+fn put_channel(f:gpu.Format,v:F32,out:mut Buf[U8],at:Int)->Int{
+let n=gpu.chan_bytes(f)
+var bits=0
+if f==gpu.Format.R8 or f==gpu.Format.Rg8 or f==gpu.Format.Rgba8{
+bits=gpu.unorm_byte(v,255)
+}else if f==gpu.Format.Depth16{
+bits=gpu.unorm_byte(v,65535)
+}else if n==2{
+bits=gpu.half_bits(v)
+}else{
+bits=v.bits()&4294967295
+}
+for i in 0..n{
+out[at+i]=((bits>>(8*i))&255).to[U8]()
+}
+n
+}
+// The channel at `at` of the bytes.
+fn get_channel(f:gpu.Format,b:Buf[U8],at:Int)->F32{
+let n=gpu.chan_bytes(f)
+var bits=0
+for i in 0..n{
+bits=bits|(b[at+i].to[Int]()<<(8*i))
+}
+if f==gpu.Format.R8 or f==gpu.Format.Rg8 or f==gpu.Format.Rgba8{
+bits.to[F32]()/255.0
+}else if f==gpu.Format.Depth16{
+bits.to[F32]()/65535.0
+}else if n==2{
+gpu.half_value(bits)
+}else{
+F32.from_bits(bits)
+}
+}
+fn bytes_of(b:Bytes)->Buf[U8]{
+var out:Buf[U8]=Buf.new(b.len())
+for i in 0..b.len(){
+out[i]=b[i].to[U8]()
+}
+out
+}
+/// `xs` as the little-endian bytes of 32-bit floats (what a vertex or uniform buffer holds).
+pub fn f32s(xs:List[F32])->Bytes{
+var out:List[Int]=[]
+for x in xs{
+let b=x.bits()&4294967295
+out.push(b&255)
+out.push((b>>8)&255)
+out.push((b>>16)&255)
+out.push((b>>24)&255)
+}
+Bytes.of(out)
+}
+/// `xs` as the little-endian bytes of unsigned 32-bit integers.
+pub fn u32s(xs:List[Int])->Bytes{
+var out:List[Int]=[]
+for x in xs{
+out.push(x&255)
+out.push((x>>8)&255)
+out.push((x>>16)&255)
+out.push((x>>24)&255)
+}
+Bytes.of(out)
+}
+/// `xs` as the little-endian bytes of unsigned 16-bit integers (an index buffer of `U16`).
+pub fn u16s(xs:List[Int])->Bytes{
+var out:List[Int]=[]
+for x in xs{
+out.push(x&255)
+out.push((x>>8)&255)
+}
+Bytes.of(out)
+}
+/// The `F32` values of little-endian 32-bit floats in `b`.
+pub fn read_f32s(b:Bytes)->List[F32]{
+var out:List[F32]=[]
+var i=0
+while i+4<=b.len(){
+out.push(F32.from_bits(b[i]|(b[i+1]<<8)|(b[i+2]<<16)|(b[i+3]<<24)))
+i+=4
+}
+out
+}
+// ---- devices and resources ----
+/// A GPU device: `gpu.null()` validates and records but draws nothing, `gpu.soft()` draws on the CPU. Resources made by a device work with its queue only.
+pub struct Device{
+pub kind:gpu.Kind
+pub id:Int
+pub limits:gpu.Limits
+pub label:Str
+priv counter:Shared[Int]
+priv ticks:Shared[Int]
+priv lost:Shared[Bool]
+}
+/// A buffer: bytes with a usage (`gpu.VERTEX | gpu.COPY_DST`).
+pub struct Buffer{
+pub id:Int
+pub dev:Int
+pub size:Int
+pub usage:Int
+pub label:Str
+priv data:Shared[Buf[U8]]
+priv alive:Shared[Bool]
+}
+/// A 2D texture (one mip level, one layer, one sample) of `width` by `height` texels.
+pub struct Texture{
+pub id:Int
+pub dev:Int
+pub width:Int
+pub height:Int
+pub format:gpu.Format
+pub usage:Int
+pub label:Str
+priv data:Shared[Buf[F32]]
+priv alive:Shared[Bool]
+}
+/// How a sampler reads a texture: the address mode on each axis, the magnification and minification filters and, for a comparison sampler, the function.
+@derive(Eq,Show)
+pub struct SamplerDesc{
+pub address_u:gpu.Address
+pub address_v:gpu.Address
+pub mag:gpu.Filter
+pub min:gpu.Filter
+pub compare:Opt[gpu.Compare]
+pub label:Str
+}
+impl gpu.SamplerDesc{
+/// Clamp to the edge, nearest.
+pub fn nearest()->gpu.SamplerDesc{
+gpu.SamplerDesc{address_u:gpu.Address.Clamp,address_v:gpu.Address.Clamp,mag:gpu.Filter.Nearest,min:gpu.Filter.Nearest,compare:none,label:""}
+}
+/// Clamp to the edge, bilinear.
+pub fn bilinear()->gpu.SamplerDesc{
+gpu.SamplerDesc{address_u:gpu.Address.Clamp,address_v:gpu.Address.Clamp,mag:gpu.Filter.Linear,min:gpu.Filter.Linear,compare:none,label:""}
+}
+/// A comparison sampler (shadow lookups): `cmp` is applied as `ref OP stored depth`; `linear` makes it a 2 by 2 percentage-closer filter.
+pub fn comparison(cmp:gpu.Compare,linear:Bool)->gpu.SamplerDesc{
+let f=if linear{gpu.Filter.Linear}else{gpu.Filter.Nearest}
+gpu.SamplerDesc{address_u:gpu.Address.Clamp,address_v:gpu.Address.Clamp,mag:f,min:f,compare:some(cmp),label:""}
+}
+}
+pub struct Sampler{
+pub id:Int
+pub dev:Int
+pub desc:gpu.SamplerDesc
+}
+/// What a bind group binds at a binding.
+pub enum Resource{
+Uniform(gpu.Buffer)
+Storage(gpu.Buffer)
+Sampled(gpu.Texture)
+Depth(gpu.Texture)
+Samp(gpu.Sampler)
+}
+/// One entry of a bind group layout: `binding` and what it holds.
+@derive(Eq,Show)
+pub struct LayoutEntry{
+pub binding:Int
+pub kind:gpu.BindKind
+}
+/// One entry of a bind group: `binding` and the resource.
+pub struct BindEntry{
+pub binding:Int
+pub res:gpu.Resource
+}
+/// A set of resources that matches a layout.
+pub struct BindGroup{
+pub id:Int
+pub dev:Int
+pub layout:List[gpu.LayoutEntry]
+priv entries:List[gpu.BindEntry]
+}
+fn kind_of(r:gpu.Resource)->gpu.BindKind{
+match r{
+Uniform(_)=>gpu.BindKind.Uniform
+Storage(_)=>gpu.BindKind.Storage
+Sampled(_)=>gpu.BindKind.Texture
+Depth(_)=>gpu.BindKind.DepthTexture
+Samp(s)=>if s.desc.compare.is_some(){gpu.BindKind.Comparison}else{gpu.BindKind.Sampler}
+}
+}
+/// A null device (validation and recording only).
+pub fn null()->Res[gpu.Device,gpu.Err]!gpu{
+gpu.make_device(gpu.Kind.Null)
+}
+/// A software device: it draws on the CPU, in bands on all the cores.
+pub fn soft()->Res[gpu.Device,gpu.Err]!gpu{
+gpu.make_device(gpu.Kind.Soft)
+}
+fn make_device(k:gpu.Kind)->Res[gpu.Device,gpu.Err]{
+let c:Shared[Int]=Shared.new(1)
+let t:Shared[Int]=Shared.new(0)
+let l:Shared[Bool]=Shared.new(false)
+ok(gpu.Device{kind:k,id:if k==gpu.Kind.Null{1}else{2},limits:gpu.limits_default(),label:if k==gpu.Kind.Null{"gpu.null"}else{"gpu.soft"},counter:c,ticks:t,lost:l})
+}
+// ---- shader interface (the subset 5.9g2 will compile: `siq topic gpu`) ----
+/// What a vertex stage gets: the index of the vertex (in the index buffer's values plus the base vertex) and of the instance, and its attributes by
+/// shader location (`attrs[l]`, a `Vec4` whatever the format; a location nothing feeds is zero).
+pub struct VertexIn{
+pub vertex_index:Int
+pub instance_index:Int
+pub attrs:List[gpu.Vec4]
+}
+/// What a vertex stage gives: the clip-space position (x, y in -w to w, z in 0 to w) and the varyings `v[0]`, `v[1]`, ... (as many as the pipeline says).
+pub struct VertexOut{
+pub pos:gpu.Vec4
+pub v:List[gpu.Vec4]
+}
+/// What a fragment stage gets: `frag_coord` (x, y of the pixel centre in pixels from the top left, z the depth, w the interpolated `1 / w`), `front_facing`
+/// and the varyings, interpolated with perspective correction.
+pub struct FragIn{
+pub frag_coord:gpu.Vec4
+pub front_facing:Bool
+pub v:List[gpu.Vec4]
+}
+/// What a fragment stage gives: one colour per colour target (a pipeline of one target gives one), or `discard`.
+pub struct FragOut{
+pub colors:List[gpu.Vec4]
+pub discard:Bool
+}
+/// The output of a fragment stage that writes one colour target.
+pub fn color(c:gpu.Vec4)->gpu.FragOut{
+gpu.FragOut{colors:[c],discard:false}
+}
+/// The output of a fragment stage that writes several colour targets.
+pub fn colors(cs:List[gpu.Vec4])->gpu.FragOut{
+gpu.FragOut{colors:cs,discard:false}
+}
+/// The output of a fragment stage that leaves the pixel as it is.
+pub fn discard()->gpu.FragOut{
+gpu.FragOut{colors:[],discard:true}
+}
+/// What a compute stage gets: its place in the dispatch (`global_id`, x y z) and in its workgroup.
+pub struct ComputeIn{
+pub global_id:(Int,Int,Int)
+pub local_id:(Int,Int,Int)
+pub workgroup_id:(Int,Int,Int)
+}
+/// One write of a compute stage: the four words `index * 4` to `index * 4 + 3` of the storage buffer at `group` and `binding` become `value`.
+pub struct Store{
+pub group:Int
+pub binding:Int
+pub index:Int
+pub value:gpu.Vec4
+}
+// ---- pipelines ----
+@derive(Eq,Show)
+pub struct VertexAttr{
+pub loc:Int
+pub offset:Int
+pub fmt:gpu.VFormat
+}
+/// A vertex buffer's layout: the bytes between elements, whether it steps per vertex or per instance, and its attributes.
+@derive(Eq,Show)
+pub struct VertexLayout{
+pub stride:Int
+pub step:gpu.Step
+pub attrs:List[gpu.VertexAttr]
+}
+/// One half of a blend equation: `src * src_factor OP dst * dst_factor`.
+@derive(Eq,Show)
+pub struct BlendComp{
+pub src:gpu.Factor
+pub dst:gpu.Factor
+pub op:gpu.BlendOp
+}
+@derive(Eq,Show)
+pub struct BlendState{
+pub color:gpu.BlendComp
+pub alpha:gpu.BlendComp
+}
+impl gpu.BlendState{
+/// `src * src.a + dst * (1 - src.a)` for colour and alpha: straight alpha.
+pub fn alpha()->gpu.BlendState{
+gpu.BlendState{color:gpu.BlendComp{src:gpu.Factor.SrcAlpha,dst:gpu.Factor.OneMinusSrcAlpha,op:gpu.BlendOp.Add},alpha:gpu.BlendComp{src:gpu.Factor.One,dst:gpu.Factor.OneMinusSrcAlpha,op:gpu.BlendOp.Add}}
+}
+/// `src + dst`.
+pub fn additive()->gpu.BlendState{
+gpu.BlendState{color:gpu.BlendComp{src:gpu.Factor.One,dst:gpu.Factor.One,op:gpu.BlendOp.Add},alpha:gpu.BlendComp{src:gpu.Factor.One,dst:gpu.Factor.One,op:gpu.BlendOp.Add}}
+}
+/// `src + dst * (1 - src.a)`: premultiplied alpha.
+pub fn premultiplied()->gpu.BlendState{
+gpu.BlendState{color:gpu.BlendComp{src:gpu.Factor.One,dst:gpu.Factor.OneMinusSrcAlpha,op:gpu.BlendOp.Add},alpha:gpu.BlendComp{src:gpu.Factor.One,dst:gpu.Factor.OneMinusSrcAlpha,op:gpu.BlendOp.Add}}
+}
+}
+/// A colour target of a pipeline: its format, the blend (none: the colour replaces the pixel) and the channels written (bits 1 red, 2 green, 4 blue, 8 alpha).
+@derive(Eq,Show)
+pub struct ColorTarget{
+pub format:gpu.Format
+pub blend:Opt[gpu.BlendState]
+pub mask:Int
+}
+impl gpu.ColorTarget{
+/// A target that replaces the pixel.
+pub fn replace(f:gpu.Format)->gpu.ColorTarget{
+gpu.ColorTarget{format:f,blend:none,mask:15}
+}
+pub fn blended(f:gpu.Format,b:gpu.BlendState)->gpu.ColorTarget{
+gpu.ColorTarget{format:f,blend:some(b),mask:15}
+}
+}
+/// The depth test of a pipeline: the depth format, whether passing fragments write their depth, and the comparison `fragment depth OP stored depth`.
+@derive(Eq,Show)
+pub struct DepthState{
+pub format:gpu.Format
+pub write:Bool
+pub compare:gpu.Compare
+}
+/// A pipeline as data. `vertex` and `fragment` are the shader stages (pure closures: no effects, nothing captured that changes), `fragment` is `none` for a
+/// depth-only pass; `varyings` is the number of `Vec4` the vertex stage hands the fragment stage; `layouts` are the bind group layouts by group index.
+pub struct RenderPipelineDesc{
+pub label:Str
+pub vertex:|gpu.VertexIn,gpu.Binds|->gpu.VertexOut
+pub fragment:Opt[|gpu.FragIn,gpu.Binds|->gpu.FragOut]
+pub buffers:List[gpu.VertexLayout]
+pub varyings:Int
+pub topology:gpu.Topology
+pub cull:gpu.Cull
+pub front:gpu.FrontFace
+pub targets:List[gpu.ColorTarget]
+pub depth:Opt[gpu.DepthState]
+pub layouts:List[List[gpu.LayoutEntry]]
+}
+pub struct RenderPipeline{
+pub id:Int
+pub dev:Int
+pub desc:gpu.RenderPipelineDesc
+}
+/// A compute pipeline as data: the stage runs for every invocation of a dispatch and returns its writes to storage buffers.
+pub struct ComputePipelineDesc{
+pub label:Str
+pub shader:|gpu.ComputeIn,gpu.Binds|->List[gpu.Store]
+pub workgroup:(Int,Int,Int)
+pub layouts:List[List[gpu.LayoutEntry]]
+}
+pub struct ComputePipeline{
+pub id:Int
+pub dev:Int
+pub desc:gpu.ComputePipelineDesc
+}
+/// A set of timestamp slots; `gpu.soft` counts work (vertices and fragments shaded) instead of time, so that the values are the same on every run.
+pub struct QuerySet{
+pub id:Int
+pub dev:Int
+pub count:Int
+priv data:Shared[List[Int]]
+}
+// ---- the shader's view of its bind groups ----
+enum Bound{
+BufferB(Buf[U8],Buf[F32])
+TextureB(Buf[F32],Int,Int,gpu.Format)
+SamplerB(gpu.SamplerDesc)
+Unbound
+}
+/// The resources of the bind groups of a draw, read by a shader: `uniform` and `storage` words, `sample`, `sample_compare`, `load`.
+pub struct Binds{
+priv groups:List[List[(Int,gpu.Bound)]]
+}
+// ---- creation ----
+fn size_of_format(f:gpu.Format)->Int{
+gpu.texel_bytes(f)
+}
+impl gpu.Device{
+fn next_id(self)->Int{
+self.counter.modify(|v|(v+1,v))
+}
+/// A buffer of `size` bytes (a multiple of 4, at most `limits.max_buffer_size`) with a usage (bits `gpu.VERTEX` ... `gpu.COPY_DST`).
+pub fn create_buffer(self,size:Int,usage:Int,label:Str)->Res[gpu.Buffer,gpu.Err]!gpu{
+if size<=0 or size>self.limits.max_buffer_size{
+return err(gpu.fail("GPU001","buffer `{label}`: size {size} must be 1 to {self.limits.max_buffer_size}"))
+}
+if size%4!=0{
+return err(gpu.fail("GPU002","buffer `{label}`: size {size} must be a multiple of 4; round it up"))
+}
+if usage<=0 or usage>=64{
+return err(gpu.fail("GPU003","buffer `{label}`: usage {usage} must be some of VERTEX 1, INDEX 2, UNIFORM 4, STORAGE 8, COPY_SRC 16, COPY_DST 32"))
+}
+let d:Shared[Buf[U8]]=Shared.new(Buf.new(size))
+let a:Shared[Bool]=Shared.new(true)
+ok(gpu.Buffer{id:self.next_id(),dev:self.id,size:size,usage:usage,label:label,data:d,alive:a})
+}
+/// A buffer holding `data` (padded with zeros to a multiple of 4 bytes) that already has its contents; `usage` must not be 0.
+pub fn create_buffer_with(self,usage:Int,data:Bytes,label:Str)->Res[gpu.Buffer,gpu.Err]!gpu{
+let size=if data.len()==0{4}else{(data.len()+3)/4*4}
+let b=self.create_buffer(size,usage,label)?
+b.data.update(|old|{
+var nb=old
+for i in 0..data.len(){
+nb[i]=data[i].to[U8]()
+}
+nb
+})
+ok(b)
+}
+/// A 2D texture, cleared to zero. Its size is 1 to `limits.max_texture_size`; usage is some of `gpu.SAMPLE`, `gpu.TARGET`, `gpu.COPY_SRC`, `gpu.COPY_DST`.
+pub fn create_texture(self,width:Int,height:Int,format:gpu.Format,usage:Int,label:Str)->Res[gpu.Texture,gpu.Err]!gpu{
+let m=self.limits.max_texture_size
+if width<1 or height<1 or width>m or height>m{
+return err(gpu.fail("GPU001","texture `{label}`: size {width} by {height} must be 1 to {m} on each side"))
+}
+if usage<=0 or(usage&-241)!=0{
+return err(gpu.fail("GPU003","texture `{label}`: usage {usage} must be some of SAMPLE 64, TARGET 128, COPY_SRC 16, COPY_DST 32"))
+}
+let d:Shared[Buf[F32]]=Shared.new(Buf.new(width*height*gpu.channels(format)))
+let a:Shared[Bool]=Shared.new(true)
+ok(gpu.Texture{id:self.next_id(),dev:self.id,width:width,height:height,format:format,usage:usage,label:label,data:d,alive:a})
+}
+pub fn create_sampler(self,desc:gpu.SamplerDesc)->Res[gpu.Sampler,gpu.Err]!gpu{
+ok(gpu.Sampler{id:self.next_id(),dev:self.id,desc:desc})
+}
+/// A set of `count` timestamp slots (1 to 64).
+pub fn create_query_set(self,count:Int)->Res[gpu.QuerySet,gpu.Err]!gpu{
+if count<1 or count>64{
+return err(gpu.fail("GPU001","query set: count {count} must be 1 to 64"))
+}
+var z:List[Int]=[]
+for _ in 0..count{
+z.push(0)
+}
+let d:Shared[List[Int]]=Shared.new(z)
+ok(gpu.QuerySet{id:self.next_id(),dev:self.id,count:count,data:d})
+}
+/// A bind group of `entries` that must match `layout` entry by entry (same binding, same kind). The resources are checked for usage: a uniform buffer has
+/// `gpu.UNIFORM`, a storage buffer `gpu.STORAGE`, a sampled texture `gpu.SAMPLE`, a comparison sampler pairs with a depth texture.
+pub fn create_bind_group(self,layout:List[gpu.LayoutEntry],entries:List[gpu.BindEntry])->Res[gpu.BindGroup,gpu.Err]!gpu{
+for l in layout{
+var found=false
+for e in entries{
+if e.binding==l.binding{
+found=true
+if gpu.kind_of(e.res)!=l.kind{
+return err(gpu.fail("GPU020","bind group: binding {l.binding} is a {gpu.kind_of(e.res).show()} but the layout says {l.kind.show()}"))
+}
+}
+}
+if not found{
+return err(gpu.fail("GPU021","bind group: the layout has binding {l.binding} and no entry gives it; add `gpu.BindEntry`"))
+}
+}
+if entries.len()!=layout.len(){
+return err(gpu.fail("GPU021","bind group: {entries.len()} entries for a layout of {layout.len()}; every entry needs its layout binding, once"))
+}
+for e in entries{
+match e.res{
+Uniform(b)=>{
+if(b.usage&gpu.UNIFORM)==0{
+return err(gpu.fail("GPU022","bind group: buffer `{b.label}` is not UNIFORM; create it with `gpu.UNIFORM`"))
+}
+}
+Storage(b)=>{
+if(b.usage&gpu.STORAGE)==0{
+return err(gpu.fail("GPU022","bind group: buffer `{b.label}` is not STORAGE; create it with `gpu.STORAGE`"))
+}
+}
+Sampled(t)=>{
+if(t.usage&gpu.SAMPLE)==0 or gpu.is_depth(t.format){
+return err(gpu.fail("GPU022","bind group: texture `{t.label}` must have SAMPLE and a colour format (a depth texture is `gpu.Resource.Depth`)"))
+}
+}
+Depth(t)=>{
+if(t.usage&gpu.SAMPLE)==0 or not gpu.is_depth(t.format){
+return err(gpu.fail("GPU022","bind group: texture `{t.label}` must have SAMPLE and a depth format"))
+}
+}
+Samp(_)=>{}
+}
+}
+ok(gpu.BindGroup{id:self.next_id(),dev:self.id,layout:layout,entries:entries})
+}
+fn check_layouts(self,layouts:List[List[gpu.LayoutEntry]],label:Str)->Opt[gpu.Err]{
+if layouts.len()>self.limits.max_bind_groups{
+return some(gpu.fail("GPU030","pipeline `{label}`: {layouts.len()} bind groups, at most {self.limits.max_bind_groups}"))
+}
+for g in layouts{
+var seen:Set[Int]=Set.new()
+for e in g{
+if not seen.insert(e.binding){
+return some(gpu.fail("GPU030","pipeline `{label}`: binding {e.binding} twice in one group"))
+}
+}
+}
+none
+}
+/// A render pipeline, validated: stages and targets agree (a fragment stage writes colour targets, a depth-only pipeline has none), formats are colour or
+/// depth as they should be and blendable, vertex layouts fit their stride and locations are not used twice, the varyings fit the limit.
+pub fn create_render_pipeline(self,d:gpu.RenderPipelineDesc)->Res[gpu.RenderPipeline,gpu.Err]!gpu{
+let lb=d.label
+if d.fragment.is_none()and not d.targets.is_empty(){
+return err(gpu.fail("GPU031","pipeline `{lb}`: colour targets need a fragment stage; give `fragment: some(..)` or remove the targets"))
+}
+if d.fragment.is_some()and d.targets.is_empty(){
+return err(gpu.fail("GPU031","pipeline `{lb}`: a fragment stage needs at least one colour target"))
+}
+if d.targets.is_empty()and d.depth.is_none(){
+return err(gpu.fail("GPU031","pipeline `{lb}`: no colour target and no depth state: it would write nothing"))
+}
+if d.targets.len()>self.limits.max_color_targets{
+return err(gpu.fail("GPU032","pipeline `{lb}`: {d.targets.len()} colour targets, at most {self.limits.max_color_targets}"))
+}
+for t in d.targets{
+if gpu.is_depth(t.format){
+return err(gpu.fail("GPU033","pipeline `{lb}`: {t.format.show()} is a depth format; use it in `depth`, not in `targets`"))
+}
+if t.blend.is_some()and not gpu.blendable(t.format){
+return err(gpu.fail("GPU034","pipeline `{lb}`: {t.format.show()} cannot be blended (32-bit float formats); use a 16F or 8-bit format or no blend"))
+}
+if t.mask<0 or t.mask>15{
+return err(gpu.fail("GPU035","pipeline `{lb}`: write mask {t.mask} must be 0 to 15"))
+}
+}
+match d.depth{
+some(s)=>{
+if not gpu.is_depth(s.format){
+return err(gpu.fail("GPU033","pipeline `{lb}`: depth state format {s.format.show()} is not a depth format (Depth16, Depth32F)"))
+}
+}
+none=>{}
+}
+if d.varyings<0 or d.varyings>self.limits.max_varyings{
+return err(gpu.fail("GPU036","pipeline `{lb}`: {d.varyings} varyings, 0 to {self.limits.max_varyings}"))
+}
+if d.buffers.len()>self.limits.max_vertex_buffers{
+return err(gpu.fail("GPU037","pipeline `{lb}`: {d.buffers.len()} vertex buffers, at most {self.limits.max_vertex_buffers}"))
+}
+var locs:Set[Int]=Set.new()
+for b in d.buffers{
+if b.stride<=0 or b.stride%4!=0{
+return err(gpu.fail("GPU037","pipeline `{lb}`: vertex stride {b.stride} must be a positive multiple of 4"))
+}
+for a in b.attrs{
+if a.offset<0 or a.offset+gpu.vformat_bytes(a.fmt)>b.stride{
+return err(gpu.fail("GPU037","pipeline `{lb}`: attribute at location {a.loc} ends beyond the stride {b.stride}"))
+}
+if a.loc<0 or a.loc>=16 or not locs.insert(a.loc){
+return err(gpu.fail("GPU037","pipeline `{lb}`: attribute location {a.loc} must be 0 to 15 and used once"))
+}
+}
+}
+match self.check_layouts(d.layouts,lb){
+some(e)=>return err(e)
+none=>{}
+}
+ok(gpu.RenderPipeline{id:self.next_id(),dev:self.id,desc:d})
+}
+pub fn create_compute_pipeline(self,d:gpu.ComputePipelineDesc)->Res[gpu.ComputePipeline,gpu.Err]!gpu{
+let w=d.workgroup
+if w.0<1 or w.1<1 or w.2<1 or w.0*w.1*w.2>256{
+return err(gpu.fail("GPU038","compute pipeline `{d.label}`: workgroup {w.0}, {w.1}, {w.2} must have a product of 1 to 256"))
+}
+match self.check_layouts(d.layouts,d.label){
+some(e)=>return err(e)
+none=>{}
+}
+ok(gpu.ComputePipeline{id:self.next_id(),dev:self.id,desc:d})
+}
+}
+fn vformat_bytes(f:gpu.VFormat)->Int{
+match f{
+Float32=>4
+Float32x2=>8
+Float32x3=>12
+Float32x4=>16
+Unorm8x4=>4
+Uint32=>4
+Sint32=>4
+}
+}
+impl gpu.Buffer{
+/// Releases the buffer: a later use of it (or of a bind group holding it) is the error GPU040 when it is submitted. The storage is freed when the last handle goes.
+pub fn destroy(self){
+self.alive.set(false)
+}
+}
+impl gpu.Texture{
+pub fn destroy(self){
+self.alive.set(false)
+}
+}
+// ---- commands ----
+/// A colour attachment of a pass: the texture, whether it is cleared (to `clear`) or loaded, and whether the result is stored.
+pub struct ColorAttach{
+pub tex:gpu.Texture
+pub load:gpu.LoadOp
+pub clear:gpu.Vec4
+pub store:Bool
+}
+impl gpu.ColorAttach{
+/// An attachment cleared to `c` and stored.
+pub fn clear(t:gpu.Texture,c:gpu.Vec4)->gpu.ColorAttach{
+gpu.ColorAttach{tex:t,load:gpu.LoadOp.Clear,clear:c,store:true}
+}
+/// An attachment that keeps what is there and is stored.
+pub fn load(t:gpu.Texture)->gpu.ColorAttach{
+gpu.ColorAttach{tex:t,load:gpu.LoadOp.Load,clear:gpu.Vec4{x:0.0,y:0.0,z:0.0,w:0.0},store:true}
+}
+}
+/// The depth attachment of a pass: the texture, cleared to `clear` (usually 1) or loaded, stored or not.
+pub struct DepthAttach{
+pub tex:gpu.Texture
+pub load:gpu.LoadOp
+pub clear:F32
+pub store:Bool
+}
+impl gpu.DepthAttach{
+pub fn clear(t:gpu.Texture,d:F32)->gpu.DepthAttach{
+gpu.DepthAttach{tex:t,load:gpu.LoadOp.Clear,clear:d,store:true}
+}
+}
+pub struct PassDesc{
+pub label:Str
+pub colors:List[gpu.ColorAttach]
+pub depth:Opt[gpu.DepthAttach]
+}
+/// The viewport of a draw: a rectangle in pixels from the top left and the depth range `min_depth` to `max_depth` that clip depth 0 to 1 maps to.
+@derive(Eq,Show)
+pub struct Viewport{
+pub x:F32
+pub y:F32
+pub width:F32
+pub height:F32
+pub min_depth:F32
+pub max_depth:F32
+}
+/// A draw as recorded: the pipeline and every piece of state it used.
+pub struct DrawRec{
+pub pipeline:gpu.RenderPipeline
+pub vbufs:List[(Int,gpu.Buffer,Int)]
+pub ibuf:Opt[(gpu.Buffer,gpu.IndexFormat,Int)]
+pub groups:List[(Int,gpu.BindGroup)]
+pub viewport:gpu.Viewport
+pub scissor:(Int,Int,Int,Int)
+pub blend_const:gpu.Vec4
+pub indexed:Bool
+pub count:Int
+pub instances:Int
+pub first:Int
+pub base_vertex:Int
+pub first_instance:Int
+}
+/// A recorded render pass.
+pub struct PassRec{
+pub label:Str
+pub colors:List[gpu.ColorAttach]
+pub depth:Opt[gpu.DepthAttach]
+pub draws:List[gpu.DrawRec]
+pub width:Int
+pub height:Int
+}
+pub struct DispatchRec{
+pub pipeline:gpu.ComputePipeline
+pub groups:List[(Int,gpu.BindGroup)]
+pub x:Int
+pub y:Int
+pub z:Int
+}
+enum Cmd{
+Pass(gpu.PassRec)
+Compute(List[gpu.DispatchRec])
+CopyBB{src:gpu.Buffer,so:Int,dst:gpu.Buffer,dofs:Int,size:Int}
+CopyTB{tex:gpu.Texture,buf:gpu.Buffer,offset:Int,row_bytes:Int}
+CopyBT{buf:gpu.Buffer,tex:gpu.Texture,offset:Int,row_bytes:Int}
+Stamp(gpu.QuerySet,Int)
+Resolve{qs:gpu.QuerySet,first:Int,count:Int,buf:gpu.Buffer,offset:Int}
+}
+/// A finished list of commands, to submit once.
+pub struct CommandBuffer{
+pub id:Int
+pub dev:Int
+pub label:Str
+priv cmds:List[gpu.Cmd]
+priv used:Shared[Bool]
+}
+/// Records commands. A pass is made with `begin_pass`, filled and given back to `end_pass`; `finish` checks that nothing went wrong and gives the command buffer.
+/// An error while recording is kept (the first one) and comes out of `finish`, as in WebGPU.
+pub struct Encoder{
+priv dev:gpu.Device
+priv cmds:List[gpu.Cmd]
+priv failed:Opt[gpu.Err]
+priv open:Int
+}
+/// A render pass being recorded.
+pub struct RenderPass{
+priv dev:gpu.Device
+priv rec:gpu.PassRec
+priv failed:Opt[gpu.Err]
+priv pipeline:Opt[gpu.RenderPipeline]
+priv vbufs:List[(Int,gpu.Buffer,Int)]
+priv ibuf:Opt[(gpu.Buffer,gpu.IndexFormat,Int)]
+priv groups:List[(Int,gpu.BindGroup)]
+priv viewport:gpu.Viewport
+priv scissor:(Int,Int,Int,Int)
+priv blend_const:gpu.Vec4
+}
+/// A compute pass being recorded.
+pub struct ComputePass{
+priv dev:gpu.Device
+priv pipeline:Opt[gpu.ComputePipeline]
+priv groups:List[(Int,gpu.BindGroup)]
+priv dispatches:List[gpu.DispatchRec]
+priv failed:Opt[gpu.Err]
+}
+impl gpu.Device{
+/// A new command encoder.
+pub fn encoder(self)->gpu.Encoder!gpu{
+gpu.Encoder{dev:self,cmds:[],failed:none,open:0}
+}
+/// The queue that runs this device's work.
+pub fn queue(self)->gpu.Queue{
+gpu.Queue{dev:self}
+}
+}
+fn first_err(a:Opt[gpu.Err],b:gpu.Err)->Opt[gpu.Err]{
+if a.is_some(){
+a
+}else{
+some(b)
+}
+}
+impl gpu.Encoder{
+fn fail(mut self,e:gpu.Err){
+if self.failed.is_none(){
+self.failed=some(e)
+}
+}
+/// Starts a render pass. Colour attachments are 0 to 4 textures with `gpu.TARGET` and a colour format, the depth one has `gpu.TARGET` and a depth
+/// format; all are alive, of one device and of one size, and no texture is used twice.
+pub fn begin_pass(mut self,d:gpu.PassDesc)->gpu.RenderPass!gpu{
+self.open+=1
+var w=0
+var h=0
+var bad:Opt[gpu.Err]=none
+if d.colors.is_empty()and d.depth.is_none(){
+bad=some(gpu.fail("GPU050","pass `{d.label}`: no attachment; give a colour or a depth attachment"))
+}
+if d.colors.len()>self.dev.limits.max_color_targets{
+bad=gpu.first_err(bad,gpu.fail("GPU050","pass `{d.label}`: {d.colors.len()} colour attachments, at most {self.dev.limits.max_color_targets}"))
+}
+var ids:Set[Int]=Set.new()
+var texs:List[gpu.Texture]=[]
+for c in d.colors{
+texs.push(c.tex)
+if gpu.is_depth(c.tex.format){
+bad=gpu.first_err(bad,gpu.fail("GPU051","pass `{d.label}`: texture `{c.tex.label}` is a depth texture used as a colour attachment"))
+}
+}
+match d.depth{
+some(a)=>{
+texs.push(a.tex)
+if not gpu.is_depth(a.tex.format){
+bad=gpu.first_err(bad,gpu.fail("GPU051","pass `{d.label}`: depth attachment `{a.tex.label}` has a colour format"))
+}
+}
+none=>{}
+}
+for t in texs{
+if(t.usage&gpu.TARGET)==0{
+bad=gpu.first_err(bad,gpu.fail("GPU051","pass `{d.label}`: texture `{t.label}` lacks TARGET; create it with `gpu.TARGET`"))
+}
+if t.dev!=self.dev.id{
+bad=gpu.first_err(bad,gpu.fail("GPU010","pass `{d.label}`: texture `{t.label}` belongs to another device"))
+}
+if not ids.insert(t.id){
+bad=gpu.first_err(bad,gpu.fail("GPU052","pass `{d.label}`: texture `{t.label}` is attached twice"))
+}
+if w==0{
+w=t.width
+h=t.height
+}else if w!=t.width or h!=t.height{
+bad=gpu.first_err(bad,gpu.fail("GPU053","pass `{d.label}`: attachments differ in size ({w} by {h} and {t.width} by {t.height})"))
+}
+}
+let vp=gpu.Viewport{x:0.0,y:0.0,width:w.to[F32](),height:h.to[F32](),min_depth:0.0,max_depth:1.0}
+let rec=gpu.PassRec{label:d.label,colors:d.colors,depth:d.depth,draws:[],width:w,height:h}
+gpu.RenderPass{dev:self.dev,rec:rec,failed:bad,pipeline:none,vbufs:[],ibuf:none,groups:[],viewport:vp,scissor:(0,0,w,h),blend_const:gpu.Vec4{x:0.0,y:0.0,z:0.0,w:0.0}}
+}
+/// Ends a pass and adds it to the commands.
+pub fn end_pass(mut self,own p:gpu.RenderPass){
+self.open-=1
+match p.failed{
+some(e)=>self.fail(e)
+none=>self.cmds.push(gpu.Cmd.Pass(p.rec))
+}
+}
+pub fn begin_compute_pass(mut self)->gpu.ComputePass!gpu{
+self.open+=1
+gpu.ComputePass{dev:self.dev,pipeline:none,groups:[],dispatches:[],failed:none}
+}
+pub fn end_compute_pass(mut self,own p:gpu.ComputePass){
+self.open-=1
+match p.failed{
+some(e)=>self.fail(e)
+none=>self.cmds.push(gpu.Cmd.Compute(p.dispatches))
+}
+}
+/// Copies `size` bytes (a multiple of 4) between buffers; `src` has COPY_SRC, `dst` COPY_DST, the offsets are multiples of 4 and the ranges fit.
+pub fn copy_buffer_to_buffer(mut self,src:gpu.Buffer,so:Int,dst:gpu.Buffer,dofs:Int,size:Int){
+if(src.usage&gpu.COPY_SRC)==0 or(dst.usage&gpu.COPY_DST)==0{
+self.fail(gpu.fail("GPU060","copy: `{src.label}` needs COPY_SRC and `{dst.label}` COPY_DST"))
+}else if so<0 or dofs<0 or size<0 or so%4!=0 or dofs%4!=0 or size%4!=0 or so+size>src.size or dofs+size>dst.size{
+self.fail(gpu.fail("GPU061","copy: offsets {so} and {dofs} and size {size} must be multiples of 4 and inside both buffers ({src.size} and {dst.size} bytes)"))
+}else if src.dev!=self.dev.id or dst.dev!=self.dev.id{
+self.fail(gpu.fail("GPU010","copy: a buffer belongs to another device"))
+}else{
+self.cmds.push(gpu.Cmd.CopyBB{src:src,so:so,dst:dst,dofs:dofs,size:size})
+}
+}
+/// Copies a whole texture into a buffer, row `y` at `offset + y * row_bytes`: `row_bytes` is a multiple of 256 and at least `width * texel bytes` (WebGPU's rule).
+pub fn copy_texture_to_buffer(mut self,tex:gpu.Texture,buf:gpu.Buffer,offset:Int,row_bytes:Int){
+let need=tex.width*gpu.texel_bytes(tex.format)
+if(tex.usage&gpu.COPY_SRC)==0 or(buf.usage&gpu.COPY_DST)==0{
+self.fail(gpu.fail("GPU060","copy: texture `{tex.label}` needs COPY_SRC and buffer `{buf.label}` COPY_DST"))
+}else if row_bytes%256!=0 or row_bytes<need{
+self.fail(gpu.fail("GPU062","copy: row_bytes {row_bytes} must be a multiple of 256 and at least {need} (one row of `{tex.label}`)"))
+}else if offset<0 or offset%4!=0 or offset+row_bytes*(tex.height-1)+need>buf.size{
+self.fail(gpu.fail("GPU061","copy: the texture does not fit buffer `{buf.label}` at offset {offset} ({buf.size} bytes, needs {offset+row_bytes*(tex.height-1)+need})"))
+}else if tex.dev!=self.dev.id or buf.dev!=self.dev.id{
+self.fail(gpu.fail("GPU010","copy: a resource belongs to another device"))
+}else{
+self.cmds.push(gpu.Cmd.CopyTB{tex:tex,buf:buf,offset:offset,row_bytes:row_bytes})
+}
+}
+/// Copies a buffer into a whole texture (the reverse of `copy_texture_to_buffer`, same rules; the texture has COPY_DST, the buffer COPY_SRC).
+pub fn copy_buffer_to_texture(mut self,buf:gpu.Buffer,tex:gpu.Texture,offset:Int,row_bytes:Int){
+let need=tex.width*gpu.texel_bytes(tex.format)
+if(tex.usage&gpu.COPY_DST)==0 or(buf.usage&gpu.COPY_SRC)==0{
+self.fail(gpu.fail("GPU060","copy: texture `{tex.label}` needs COPY_DST and buffer `{buf.label}` COPY_SRC"))
+}else if row_bytes%256!=0 or row_bytes<need{
+self.fail(gpu.fail("GPU062","copy: row_bytes {row_bytes} must be a multiple of 256 and at least {need} (one row of `{tex.label}`)"))
+}else if offset<0 or offset%4!=0 or offset+row_bytes*(tex.height-1)+need>buf.size{
+self.fail(gpu.fail("GPU061","copy: the texture does not fit buffer `{buf.label}` at offset {offset} ({buf.size} bytes)"))
+}else if tex.dev!=self.dev.id or buf.dev!=self.dev.id{
+self.fail(gpu.fail("GPU010","copy: a resource belongs to another device"))
+}else{
+self.cmds.push(gpu.Cmd.CopyBT{buf:buf,tex:tex,offset:offset,row_bytes:row_bytes})
+}
+}
+/// Writes a timestamp into slot `index` of `qs`.
+pub fn write_timestamp(mut self,qs:gpu.QuerySet,index:Int){
+if index<0 or index>=qs.count{
+self.fail(gpu.fail("GPU070","timestamp: slot {index} is outside the query set of {qs.count}"))
+}else{
+self.cmds.push(gpu.Cmd.Stamp(qs,index))
+}
+}
+/// Copies `count` timestamps from slot `first` as 64-bit little-endian integers into `buf` at `offset` (a multiple of 256; the buffer has COPY_DST).
+pub fn resolve_query_set(mut self,qs:gpu.QuerySet,first:Int,count:Int,buf:gpu.Buffer,offset:Int){
+if first<0 or count<0 or first+count>qs.count{
+self.fail(gpu.fail("GPU070","resolve: slots {first} to {first+count} are outside the query set of {qs.count}"))
+}else if(buf.usage&gpu.COPY_DST)==0 or offset<0 or offset%256!=0 or offset+count*8>buf.size{
+self.fail(gpu.fail("GPU071","resolve: buffer `{buf.label}` needs COPY_DST and room for {count} times 8 bytes at an offset that is a multiple of 256"))
+}else{
+self.cmds.push(gpu.Cmd.Resolve{qs:qs,first:first,count:count,buf:buf,offset:offset})
+}
+}
+/// Finishes recording: the command buffer, or the first error recorded (including a pass that was begun and not ended).
+pub fn finish(self)->Res[gpu.CommandBuffer,gpu.Err]!gpu{
+match self.failed{
+some(e)=>return err(e)
+none=>{}
+}
+if self.open!=0{
+return err(gpu.fail("GPU080","finish: {self.open} pass(es) begun and not ended; give each to `end_pass`"))
+}
+let u:Shared[Bool]=Shared.new(false)
+ok(gpu.CommandBuffer{id:self.dev.next_id(),dev:self.dev.id,label:"",cmds:self.cmds,used:u})
+}
+}
+impl gpu.RenderPass{
+fn fail(mut self,e:gpu.Err){
+self.failed=gpu.first_err(self.failed,e)
+}
+pub fn set_pipeline(mut self,p:gpu.RenderPipeline){
+if p.dev!=self.dev.id{
+self.fail(gpu.fail("GPU010","pipeline `{p.desc.label}` belongs to another device"))
+return
+}
+// The pipeline's targets must be the pass's attachments, in order.
+let cs=self.rec.colors
+let ts=p.desc.targets
+if cs.len()!=ts.len(){
+self.fail(gpu.fail("GPU090","pipeline `{p.desc.label}` has {ts.len()} colour targets, the pass `{self.rec.label}` {cs.len()} colour attachments"))
+return
+}
+for i in 0..cs.len(){
+if cs[i].tex.format!=ts[i].format{
+self.fail(gpu.fail("GPU090","pipeline `{p.desc.label}`: target {i} is {ts[i].format.show()}, the attachment `{cs[i].tex.label}` is {cs[i].tex.format.show()}"))
+return
+}
+}
+match(p.desc.depth,self.rec.depth){
+(some(s),some(a))=>{
+if s.format!=a.tex.format{
+self.fail(gpu.fail("GPU090","pipeline `{p.desc.label}`: depth state is {s.format.show()}, the depth attachment is {a.tex.format.show()}"))
+return
+}
+}
+(some(_),none)=>{
+self.fail(gpu.fail("GPU090","pipeline `{p.desc.label}` has a depth state and pass `{self.rec.label}` no depth attachment"))
+return
+}
+_=>{}
+}
+self.pipeline=some(p)
+}
+/// Binds `buf` (VERTEX, from byte `offset`, a multiple of 4) to vertex buffer slot `slot`.
+pub fn set_vertex_buffer(mut self,slot:Int,buf:gpu.Buffer,offset:Int){
+if(buf.usage&gpu.VERTEX)==0{
+self.fail(gpu.fail("GPU091","buffer `{buf.label}` is not VERTEX; create it with `gpu.VERTEX`"))
+}else if slot<0 or slot>=self.dev.limits.max_vertex_buffers or offset<0 or offset%4!=0 or offset>buf.size{
+self.fail(gpu.fail("GPU091","vertex buffer slot {slot} offset {offset}: slot 0 to {self.dev.limits.max_vertex_buffers-1}, offset a multiple of 4 inside the buffer"))
+}else{
+var keep:List[(Int,gpu.Buffer,Int)]=[]
+for v in self.vbufs{
+if v.0!=slot{
+keep.push(v)
+}
+}
+keep.push((slot,buf,offset))
+self.vbufs=keep
+}
+}
+/// Binds `buf` (INDEX) as the index buffer, `fmt` the width of its indices, from byte `offset` (a multiple of 4).
+pub fn set_index_buffer(mut self,buf:gpu.Buffer,fmt:gpu.IndexFormat,offset:Int){
+if(buf.usage&gpu.INDEX)==0{
+self.fail(gpu.fail("GPU091","buffer `{buf.label}` is not INDEX; create it with `gpu.INDEX`"))
+}else if offset<0 or offset%4!=0 or offset>buf.size{
+self.fail(gpu.fail("GPU091","index buffer offset {offset} must be a multiple of 4 inside the buffer"))
+}else{
+self.ibuf=some((buf,fmt,offset))
+}
+}
+/// Binds `bg` as bind group `index`.
+pub fn set_bind_group(mut self,index:Int,bg:gpu.BindGroup){
+if index<0 or index>=self.dev.limits.max_bind_groups{
+self.fail(gpu.fail("GPU092","bind group index {index} must be 0 to {self.dev.limits.max_bind_groups-1}"))
+return
+}
+var keep:List[(Int,gpu.BindGroup)]=[]
+for g in self.groups{
+if g.0!=index{
+keep.push(g)
+}
+}
+keep.push((index,bg))
+self.groups=keep
+}
+/// The viewport (pixels from the top left; the depth range 0 to 1 by default). It must lie inside the attachments.
+pub fn set_viewport(mut self,x:F32,y:F32,w:F32,h:F32,min_depth:F32,max_depth:F32){
+if w<0.0 or h<0.0 or x<0.0 or y<0.0 or x+w>self.rec.width.to[F32]() or y+h>self.rec.height.to[F32]() or min_depth<0.0 or max_depth>1.0 or min_depth>max_depth{
+self.fail(gpu.fail("GPU093","viewport {x}, {y}, {w}, {h}, depth {min_depth} to {max_depth} must lie inside the {self.rec.width} by {self.rec.height} attachments and 0 to 1"))
+}else{
+self.viewport=gpu.Viewport{x:x,y:y,width:w,height:h,min_depth:min_depth,max_depth:max_depth}
+}
+}
+/// Only pixels inside the rectangle are drawn; it must lie inside the attachments.
+pub fn set_scissor(mut self,x:Int,y:Int,w:Int,h:Int){
+if x<0 or y<0 or w<0 or h<0 or x+w>self.rec.width or y+h>self.rec.height{
+self.fail(gpu.fail("GPU093","scissor {x}, {y}, {w}, {h} must lie inside the {self.rec.width} by {self.rec.height} attachments"))
+}else{
+self.scissor=(x,y,w,h)
+}
+}
+/// The constant of the blend factors `Constant` and `OneMinusConstant`.
+pub fn set_blend_constant(mut self,c:gpu.Vec4){
+self.blend_const=c
+}
+// The state a draw needs: a pipeline, its vertex buffers (large enough for the range drawn), its bind groups (matching the layouts).
+fn check_draw(mut self,indexed:Bool,count:Int,instances:Int,first:Int,base:Int,first_instance:Int){
+match self.pipeline{
+none=>self.fail(gpu.fail("GPU094","draw: no pipeline; call `set_pipeline` first"))
+some(p)=>{
+if count<0 or instances<0 or first<0 or first_instance<0{
+self.fail(gpu.fail("GPU095","draw: counts and first indices must not be negative"))
+return
+}
+if instances>self.dev.limits.max_instances{
+self.fail(gpu.fail("GPU095","draw: {instances} instances, at most {self.dev.limits.max_instances}"))
+return
+}
+for (slot,lay) in p.desc.buffers.enumerate(){
+var have:Opt[(Int,gpu.Buffer,Int)]=none
+for v in self.vbufs{
+if v.0==slot{
+have=some(v)
+}
+}
+match have{
+none=>{
+self.fail(gpu.fail("GPU096","draw: pipeline `{p.desc.label}` reads vertex buffer slot {slot} and none is set; call `set_vertex_buffer({slot}, ..)`"))
+return
+}
+some(v)=>{
+var n=count
+var f=first
+if lay.step==gpu.Step.PerInstance{
+n=instances
+f=first_instance
+}else if indexed{
+// Indexed vertices are fetched by index values: robust access, not checked here.
+n=0
+}
+if n>0 and v.2+lay.stride*(f+n)>v.1.size{
+self.fail(gpu.fail("GPU096","draw: vertex buffer `{v.1.label}` holds {(v.1.size-v.2)/lay.stride} elements from its offset, the draw reads up to {f+n}"))
+return
+}
+}
+}
+}
+for (gi,lay) in p.desc.layouts.enumerate(){
+if lay.is_empty(){
+continue
+}
+var found=false
+for g in self.groups{
+if g.0==gi{
+found=true
+if g.1.layout!=lay{
+self.fail(gpu.fail("GPU097","draw: bind group {gi} does not match the layout of pipeline `{p.desc.label}`; create it with the same layout"))
+return
+}
+}
+}
+if not found{
+self.fail(gpu.fail("GPU097","draw: pipeline `{p.desc.label}` has bind group {gi} and none is set; call `set_bind_group({gi}, ..)`"))
+return
+}
+}
+if indexed and self.ibuf.is_none(){
+self.fail(gpu.fail("GPU098","draw_indexed: no index buffer; call `set_index_buffer` first"))
+return
+}
+}
+}
+}
+fn record(mut self,indexed:Bool,count:Int,instances:Int,first:Int,base:Int,first_instance:Int){
+if self.failed.is_some(){
+return
+}
+self.check_draw(indexed,count,instances,first,base,first_instance)
+if self.failed.is_some(){
+return
+}
+let p=self.pipeline.unwrap()
+self.rec.draws.push(gpu.DrawRec{pipeline:p,vbufs:self.vbufs,ibuf:self.ibuf,groups:self.groups,viewport:self.viewport,scissor:self.scissor,blend_const:self.blend_const,indexed:indexed,count:count,instances:instances,first:first,base_vertex:base,first_instance:first_instance})
+}
+/// Draws `vertex_count` vertices (from `first_vertex`) of `instance_count` instances (from `first_instance`).
+pub fn draw(mut self,vertex_count:Int,instance_count:Int,first_vertex:Int,first_instance:Int){
+self.record(false,vertex_count,instance_count,first_vertex,0,first_instance)
+}
+/// Draws `index_count` indices of the index buffer (from index `first_index`, each plus `base_vertex`) of `instance_count` instances.
+pub fn draw_indexed(mut self,index_count:Int,instance_count:Int,first_index:Int,base_vertex:Int,first_instance:Int){
+self.record(true,index_count,instance_count,first_index,base_vertex,first_instance)
+}
+}
+impl gpu.ComputePass{
+fn fail(mut self,e:gpu.Err){
+self.failed=gpu.first_err(self.failed,e)
+}
+pub fn set_pipeline(mut self,p:gpu.ComputePipeline){
+if p.dev!=self.dev.id{
+self.fail(gpu.fail("GPU010","pipeline `{p.desc.label}` belongs to another device"))
+}else{
+self.pipeline=some(p)
+}
+}
+pub fn set_bind_group(mut self,index:Int,bg:gpu.BindGroup){
+var keep:List[(Int,gpu.BindGroup)]=[]
+for g in self.groups{
+if g.0!=index{
+keep.push(g)
+}
+}
+keep.push((index,bg))
+self.groups=keep
+}
+/// Runs the pipeline's stage for `x * y * z` workgroups.
+pub fn dispatch(mut self,x:Int,y:Int,z:Int){
+match self.pipeline{
+none=>self.fail(gpu.fail("GPU094","dispatch: no pipeline; call `set_pipeline` first"))
+some(p)=>{
+if x<0 or y<0 or z<0 or x>65535 or y>65535 or z>65535{
+self.fail(gpu.fail("GPU095","dispatch: {x}, {y}, {z} workgroups must each be 0 to 65535"))
+return
+}
+for (gi,lay) in p.desc.layouts.enumerate(){
+var found=false
+for g in self.groups{
+if g.0==gi{
+found=true
+if g.1.layout!=lay{
+self.fail(gpu.fail("GPU097","dispatch: bind group {gi} does not match the layout of pipeline `{p.desc.label}`"))
+return
+}
+}
+}
+if not found and not lay.is_empty(){
+self.fail(gpu.fail("GPU097","dispatch: pipeline `{p.desc.label}` has bind group {gi} and none is set"))
+return
+}
+}
+self.dispatches.push(gpu.DispatchRec{pipeline:p,groups:self.groups,x:x,y:y,z:z})
+}
+}
+}
+}
+/// The queue of a device: buffer and texture writes, submission, readback.
+pub struct Queue{
+priv dev:gpu.Device
+}
+fn dead(label:Str,what:Str)->gpu.Err{
+gpu.fail("GPU040","{what} `{label}` was destroyed and is used again")
+}
+impl gpu.Queue{
+/// Writes `data` into `buf` at `offset` (the buffer has COPY_DST; offset and length are multiples of 4; the range fits).
+pub fn write_buffer(self,buf:gpu.Buffer,offset:Int,data:Bytes)->Res[Unit,gpu.Err]!gpu{
+if buf.dev!=self.dev.id{
+return err(gpu.fail("GPU010","buffer `{buf.label}` belongs to another device"))
+}
+if not buf.alive.get(){
+return err(gpu.dead(buf.label,"buffer"))
+}
+if(buf.usage&gpu.COPY_DST)==0{
+return err(gpu.fail("GPU060","write_buffer: buffer `{buf.label}` lacks COPY_DST; create it with `gpu.COPY_DST`"))
+}
+if offset<0 or offset%4!=0 or data.len()%4!=0 or offset+data.len()>buf.size{
+return err(gpu.fail("GPU061","write_buffer: {data.len()} bytes at offset {offset} must be multiples of 4 and fit the {buf.size} bytes of `{buf.label}`"))
+}
+buf.data.update(|old|{
+var nb=old
+for i in 0..data.len(){
+nb[offset+i]=data[i].to[U8]()
+}
+nb
+})
+ok(())
+}
+/// Writes a whole texture from tightly packed rows (`width * texel bytes` each, top row first): the texture has COPY_DST and `data` the exact size.
+pub fn write_texture(self,tex:gpu.Texture,data:Bytes)->Res[Unit,gpu.Err]!gpu{
+if tex.dev!=self.dev.id{
+return err(gpu.fail("GPU010","texture `{tex.label}` belongs to another device"))
+}
+if not tex.alive.get(){
+return err(gpu.dead(tex.label,"texture"))
+}
+if(tex.usage&gpu.COPY_DST)==0{
+return err(gpu.fail("GPU060","write_texture: texture `{tex.label}` lacks COPY_DST; create it with `gpu.COPY_DST`"))
+}
+let need=tex.width*tex.height*gpu.texel_bytes(tex.format)
+if data.len()!=need{
+return err(gpu.fail("GPU061","write_texture: {data.len()} bytes for `{tex.label}`, which needs {need} ({tex.width} by {tex.height} of {tex.format.show()})"))
+}
+let raw=gpu.bytes_of(data)
+let f=tex.format
+let n=tex.width*tex.height*gpu.channels(f)
+let cb=gpu.chan_bytes(f)
+tex.data.set(gpu.decode_all(f,raw,n,cb))
+ok(())
+}
+/// The bytes `[offset, offset + size)` of `buf` (it has COPY_SRC). On a null device they are zeros.
+pub fn read_buffer(self,buf:gpu.Buffer,offset:Int,size:Int)->Res[Bytes,gpu.Err]!gpu{
+if buf.dev!=self.dev.id{
+return err(gpu.fail("GPU010","buffer `{buf.label}` belongs to another device"))
+}
+if not buf.alive.get(){
+return err(gpu.dead(buf.label,"buffer"))
+}
+if(buf.usage&gpu.COPY_SRC)==0{
+return err(gpu.fail("GPU060","read_buffer: buffer `{buf.label}` lacks COPY_SRC; create it with `gpu.COPY_SRC`"))
+}
+if offset<0 or size<0 or offset+size>buf.size{
+return err(gpu.fail("GPU061","read_buffer: {size} bytes at {offset} do not fit the {buf.size} bytes of `{buf.label}`"))
+}
+let d=buf.data.get()
+var out:List[Int]=[]
+for i in 0..size{
+out.push(d[offset+i].to[Int]())
+}
+ok(Bytes.of(out))
+}
+/// The texels of `tex` as the bytes of its format, rows tightly packed, top row first (it has COPY_SRC).
+pub fn read_texture(self,tex:gpu.Texture)->Res[Bytes,gpu.Err]!gpu{
+if tex.dev!=self.dev.id{
+return err(gpu.fail("GPU010","texture `{tex.label}` belongs to another device"))
+}
+if not tex.alive.get(){
+return err(gpu.dead(tex.label,"texture"))
+}
+if(tex.usage&gpu.COPY_SRC)==0{
+return err(gpu.fail("GPU060","read_texture: texture `{tex.label}` lacks COPY_SRC; create it with `gpu.COPY_SRC`"))
+}
+let raw=gpu.encode_all(tex.format,tex.data.get())
+ok(raw.to_bytes())
+}
+/// The timestamps of `qs` (work counted on `gpu.soft`, zeros on `gpu.null`).
+pub fn read_query_set(self,qs:gpu.QuerySet)->List[Int]{
+qs.data.get()
+}
+}
+// All the texels of a texture's stored values as bytes, and back.
+fn encode_all(f:gpu.Format,vals:Buf[F32])->Buf[U8]{
+let cb=gpu.chan_bytes(f)
+var out:Buf[U8]=Buf.new(vals.len()*cb)
+for i in 0..vals.len(){
+let _n=gpu.put_channel(f,vals[i],mut out,i*cb)
+}
+out
+}
+fn decode_all(f:gpu.Format,raw:Buf[U8],n:Int,cb:Int)->Buf[F32]{
+var out:Buf[F32]=Buf.new(n)
+for i in 0..n{
+out[i]=gpu.get_channel(f,raw,i*cb)
+}
+out
+}
+// ---- submission ----
+fn res_alive(r:gpu.Resource)->Opt[gpu.Err]{
+match r{
+Uniform(b)=>if b.alive.get(){none}else{some(gpu.dead(b.label,"buffer"))}
+Storage(b)=>if b.alive.get(){none}else{some(gpu.dead(b.label,"buffer"))}
+Sampled(t)=>if t.alive.get(){none}else{some(gpu.dead(t.label,"texture"))}
+Depth(t)=>if t.alive.get(){none}else{some(gpu.dead(t.label,"texture"))}
+Samp(_)=>none
+}
+}
+fn groups_alive(gs:List[(Int,gpu.BindGroup)])->Opt[gpu.Err]{
+for g in gs{
+for e in g.1.entries{
+let a=gpu.res_alive(e.res)
+if a.is_some(){
+return a
+}
+}
+}
+none
+}
+fn buf_alive(b:gpu.Buffer)->Opt[gpu.Err]{
+if b.alive.get(){none}else{some(gpu.dead(b.label,"buffer"))}
+}
+fn tex_alive(t:gpu.Texture)->Opt[gpu.Err]{
+if t.alive.get(){none}else{some(gpu.dead(t.label,"texture"))}
+}
+// Whether every resource a command uses is still alive.
+fn cmd_alive(c:gpu.Cmd)->Opt[gpu.Err]{
+match c{
+Pass(p)=>{
+for a in p.colors{
+let r=gpu.tex_alive(a.tex)
+if r.is_some(){
+return r
+}
+}
+match p.depth{
+some(a)=>{
+let r=gpu.tex_alive(a.tex)
+if r.is_some(){
+return r
+}
+}
+none=>{}
+}
+for d in p.draws{
+for v in d.vbufs{
+let r=gpu.buf_alive(v.1)
+if r.is_some(){
+return r
+}
+}
+match d.ibuf{
+some(i)=>{
+let r=gpu.buf_alive(i.0)
+if r.is_some(){
+return r
+}
+}
+none=>{}
+}
+let r=gpu.groups_alive(d.groups)
+if r.is_some(){
+return r
+}
+}
+none
+}
+Compute(ds)=>{
+for d in ds{
+let r=gpu.groups_alive(d.groups)
+if r.is_some(){
+return r
+}
+}
+none
+}
+CopyBB{src,so,dst,dofs,size}=>{
+let r=gpu.buf_alive(src)
+if r.is_some(){
+r
+}else{
+gpu.buf_alive(dst)
+}
+}
+CopyTB{tex,buf,offset,row_bytes}=>{
+let r=gpu.tex_alive(tex)
+if r.is_some(){
+r
+}else{
+gpu.buf_alive(buf)
+}
+}
+CopyBT{buf,tex,offset,row_bytes}=>{
+let r=gpu.tex_alive(tex)
+if r.is_some(){
+r
+}else{
+gpu.buf_alive(buf)
+}
+}
+Stamp(_,_)=>none
+Resolve{qs,first,count,buf,offset}=>gpu.buf_alive(buf)
+}
+}
+impl gpu.Queue{
+/// Runs the command buffers in order. Each can be submitted once (GPU041 otherwise) and must use only live resources (GPU040). `gpu.null` checks and does
+/// nothing else; `gpu.soft` executes: copies, passes, dispatches and timestamps. Says `!async` because the soft device runs the bands of a pass as tasks.
+pub fn submit(self,cmds:List[gpu.CommandBuffer])->Res[Unit,gpu.Err]!gpu!async{
+if self.dev.lost.get(){
+return err(gpu.fail("GPU042","the device is lost"))
+}
+for cb in cmds{
+if cb.dev!=self.dev.id{
+return err(gpu.fail("GPU010","a command buffer belongs to another device"))
+}
+if cb.used.get(){
+return err(gpu.fail("GPU041","a command buffer is submitted twice; finish a new one from an encoder"))
+}
+for c in cb.cmds{
+match gpu.cmd_alive(c){
+some(e)=>return err(e)
+none=>{}
+}
+}
+}
+for cb in cmds{
+cb.used.set(true)
+if self.dev.kind==gpu.Kind.Soft{
+for c in cb.cmds{
+gpu.soft_exec(self.dev,c)
+}
+}
+}
+ok(())
+}
+}
+fn soft_exec(dev:gpu.Device,c:gpu.Cmd){
+}
