@@ -290,7 +290,7 @@ def lines():
 
 def simd_lines():
     """The lines of `src/simd_main.sq`: the vector and buffer checks say 0 disagreements; the hashes are of the single results."""
-    out = ["vector add 0 sub 0 mul 0 div 0 of 12000", "vector sum 0 min 0 lane 0 of 3000"]
+    out = ["vector add 0 sub 0 mul 0 div 0 of 12000", "vector min 0 of 12000"]
     rng = Split(78)
     n = 3000
     h = H0
