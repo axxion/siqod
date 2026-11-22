@@ -858,6 +858,10 @@ fn power_of_two_and_negative_divisors_agree_with_the_interpreter() {
 fn simd_vectors() {
     let out = same("simd", include_str!("lib/simd.sq"));
     assert_eq!(out, include_str!("lib/simd.out").replace("\r\n", "\n"));
+    // Lanes at a variable index and `sum` in functions with many live values (the AArch64 translation of an indexed address
+    // with a large offset used its scratch register twice: a fault on macOS arm64, where this test runs natively).
+    let out = same("simd-big-frame", include_str!("lib/simd_big_frame.sq"));
+    assert_eq!(out, include_str!("lib/simd_big_frame.out").replace("\r\n", "\n"));
 }
 
 /// `Buf[T]` (5.6c2): packed buffers of every element size, stored and read in place, copied when another owner
