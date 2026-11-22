@@ -89,6 +89,7 @@ The game's own scenes are an external check (the game's repository runs them aga
   - Formats R8, RGBA8, R16F, RGBA16F, R32F, RGBA32F and depth.
   - Running in bands on all cores (`gfx_par`).
 - Exit: 30 golden scenes drawn by `gpu.soft` are byte-identical on the interpreter, natively on every host and on wasm. The forge-like scene renders on `gpu.soft` as a golden.
+- State 2026-11-22 (5.9g1a): the API, `gpu.null`, `gpu.soft` (without derivatives, mip levels, multisampling, stencil) and 13 golden scenes are done, checked against an independent Python mirror (`compiler/tests/gpu/tools/golden_gpu.py`); 17 more scenes and the forge-like scene are 5.9g1b. In G1 a pipeline's stages are Siqod closures (`siq topic gpu` states the subset that 5.9g2 compiles); `!gpu` is implemented, with `submit` also `!async` (an open question: absorb `async` into `!gpu`).
 
 **G2. The shader compiler: native and SPIR-V.**
 - The subset checker with its error codes, the shader IR, lowering to native code and to SPIR-V 1.3.
