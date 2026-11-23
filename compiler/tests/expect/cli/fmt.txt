@@ -4634,6 +4634,1308 @@ status 0
 @@ examples/netplay_pong/src/main.sq (spoiled) fmt case.sq
 status 0
 -- the file is unchanged
+@@ examples/platformer/src/game.sq (as is) fmt --check case.sq
+status 1
+-- standard output
+would reformat case.sq
+-- the file is unchanged
+@@ examples/platformer/src/game.sq (as is) fmt case.sq
+status 0
+-- standard output
+formatted case.sq
+-- the file
+// The rules of the platformer, with no page or window in it: a tile map, gravity, a jump with a coyote time and a buffered press, coins,
+// spikes, an exit flag and a scrolling camera. All of it is whole numbers (positions in 1/256 pixel, one `tick` is 1/60 s), so the
+// interpreter, a native program and a page play the same run to the last bit. `siq test src/game.sq` plays it headless.
+pub const FP=256
+pub const TILE=16
+pub const COLS=96
+pub const ROWS=12
+/// The size of the view and of the player's box, in pixels.
+pub const VIEW_W=320
+pub const VIEW_H=192
+pub const PW=10
+pub const PH=14
+pub const EMPTY=0
+pub const SOLID=1
+pub const COIN=2
+pub const SPIKE=3
+pub const EXIT=4
+const ACCEL=28
+const FRICTION=36
+const MAX_RUN=420
+const GRAVITY=64
+const MAX_FALL=1536
+const JUMP=1130
+const JUMP_CUT=384
+const COYOTE=6
+const BUFFER=6
+const START_X=3
+const START_ROW=9
+/// What the player holds in a frame (a key or a pad: `play.controls`).
+pub struct Controls{
+pub left:Bool
+pub right:Bool
+pub jump:Bool
+}
+pub struct Game{
+pub tiles:List[Int]
+/// The top left of the player's box, in 1/256 pixel.
+pub x:Int
+pub y:Int
+pub vx:Int
+pub vy:Int
+pub on_ground:Bool
+pub facing:Int
+pub coyote:Int
+pub buffer:Int
+pub prev_jump:Bool
+/// The camera's left edge, in 1/256 pixel.
+pub cam:Int
+pub coins:Int
+pub deaths:Int
+pub jumps:Int
+pub won:Bool
+pub frame:Int
+/// What happened in the last tick, for sounds: `EV_JUMP`, `EV_COIN`, `EV_DIE`, `EV_WIN`, in order.
+pub events:List[Int]
+}
+pub const EV_JUMP=1
+pub const EV_COIN=2
+pub const EV_DIE=3
+pub const EV_WIN=4
+fn put(mut t:List[Int],col:Int,row:Int,v:Int){
+if col>=0 and col<COLS and row>=0 and row<ROWS{
+t[row*COLS+col]=v
+}
+}
+fn platform(mut t:List[Int],col:Int,row:Int,len:Int){
+for i in 0..len{
+put(mut t,col+i,row,SOLID)
+}
+}
+/// The level: two rows of ground with gaps, walls of one and two tiles, floating platforms, spikes, coins on the way and the flag at the end.
+pub fn level()->List[Int]{
+var t:List[Int]=[]
+for _i in 0..COLS*ROWS{
+t.push(EMPTY)
+}
+for c in 0..COLS{
+put(mut t,c,10,SOLID)
+put(mut t,c,11,SOLID)
+}
+for gap in[20,21,40,41,70,71]{
+put(mut t,gap,10,EMPTY)
+put(mut t,gap,11,EMPTY)
+}
+put(mut t,32,9,SOLID)
+put(mut t,52,9,SOLID)
+put(mut t,52,8,SOLID)
+put(mut t,60,9,SPIKE)
+put(mut t,82,9,SOLID)
+put(mut t,83,9,SOLID)
+put(mut t,83,8,SOLID)
+platform(mut t,24,7,4)
+platform(mut t,64,7,3)
+platform(mut t,86,6,3)
+for c in[10,12,14,36,38,46,48,74,76]{
+put(mut t,c,9,COIN)
+}
+for c in[25,26,65,66]{
+put(mut t,c,6,COIN)
+}
+for c in[88,89]{
+put(mut t,c,5,COIN)
+}
+put(mut t,92,9,EXIT)
+t
+}
+/// The tile a pixel is in (`>> 4` floors, also below zero).
+fn floor_tile(px:Int)->Int{
+px>>4
+}
+impl Game{
+pub fn new()->Game{
+var g=Game{tiles:level(),x:0,y:0,vx:0,vy:0,on_ground:false,facing:1,coyote:0,buffer:0,prev_jump:false,cam:0,coins:0,deaths:0,jumps:0,won:false,frame:0,events:[]}
+g.respawn()
+g.cam=g.cam_target()
+g
+}
+/// The tile at a column and a row: the sides are walls, above is empty and below is the pit.
+pub fn tile(self,col:Int,row:Int)->Int{
+if col<0 or col>=COLS{
+SOLID
+}else if row<0 or row>=ROWS{
+EMPTY
+}else{
+self.tiles[row*COLS+col]
+}
+}
+fn respawn(mut self){
+self.x=START_X*TILE*FP
+self.y=(START_ROW*TILE+TILE-PH)*FP
+self.vx=0
+self.vy=0
+self.on_ground=true
+self.coyote=0
+self.buffer=0
+}
+/// Whether the box at (x, y) (1/256 pixel) is in a solid tile.
+pub fn blocked(self,x:Int,y:Int)->Bool{
+let c0=floor_tile(x>>8)
+let c1=floor_tile((x+PW*FP-1)>>8)
+let r0=floor_tile(y>>8)
+let r1=floor_tile((y+PH*FP-1)>>8)
+var hit=false
+for r in r0..r1+1{
+for c in c0..c1+1{
+if self.tile(c,r)==SOLID{
+hit=true
+}
+}
+}
+hit
+}
+fn move_x(mut self){
+let nx=self.x+self.vx
+if self.blocked(nx,self.y){
+// Up to the wall, a 1/256 pixel at a time.
+let step=if self.vx>0{1}else{-1}
+var x=self.x
+while not self.blocked(x+step,self.y){
+x+=step
+}
+self.x=x
+self.vx=0
+}else{
+self.x=nx
+}
+}
+fn move_y(mut self){
+self.on_ground=false
+let ny=self.y+self.vy
+if self.blocked(self.x,ny){
+let step=if self.vy>0{1}else{-1}
+var y=self.y
+while not self.blocked(self.x,y+step){
+y+=step
+}
+self.y=y
+if self.vy>0{
+self.on_ground=true
+}
+self.vy=0
+}else{
+self.y=ny
+}
+}
+fn cam_target(self)->Int{
+let want=(self.x>>8)+PW/2-VIEW_W/2+self.facing*24
+let hi=COLS*TILE-VIEW_W
+let t=if want<0{0}else if want>hi{hi}else{want}
+t*FP
+}
+/// A tile of a kind the box touches: its column and row, or (-1, -1).
+fn touching(self,kind:Int)->(Int,Int){
+let c0=floor_tile(self.x>>8)
+let c1=floor_tile((self.x+PW*FP-1)>>8)
+let r0=floor_tile(self.y>>8)
+let r1=floor_tile((self.y+PH*FP-1)>>8)
+var found=(-1,-1)
+for r in r0..r1+1{
+for c in c0..c1+1{
+if self.tile(c,r)==kind{
+// Spikes fill the lower half of their tile.
+if kind!=SPIKE or(self.y+PH*FP)>(r*TILE+8)*FP{
+found=(c,r)
+}
+}
+}
+}
+found
+}
+/// One 1/60 s of play.
+pub fn tick(mut self,c:Controls){
+self.events=[]
+if self.won{
+return
+}
+self.frame+=1
+let dir=(if c.right{1}else{0})-(if c.left{1}else{0})
+if dir!=0{
+self.facing=dir
+let a=if self.on_ground{ACCEL}else{ACCEL*3/4}
+// Turning round is quicker than speeding up.
+let turn=if(dir>0 and self.vx<0)or(dir<0 and self.vx>0){2}else{1}
+self.vx+=dir*a*turn
+if self.vx>MAX_RUN{
+self.vx=MAX_RUN
+}else if self.vx<-MAX_RUN{
+self.vx=-MAX_RUN
+}
+}else if self.vx>0{
+self.vx=max(0,self.vx-FRICTION)
+}else if self.vx<0{
+self.vx=min(0,self.vx+FRICTION)
+}
+if c.jump and not self.prev_jump{
+self.buffer=BUFFER
+}else if self.buffer>0{
+self.buffer-=1
+}
+self.prev_jump=c.jump
+if self.on_ground{
+self.coyote=COYOTE
+}else if self.coyote>0{
+self.coyote-=1
+}
+if self.buffer>0 and self.coyote>0{
+self.vy=-JUMP
+self.buffer=0
+self.coyote=0
+self.on_ground=false
+self.jumps+=1
+self.events.push(EV_JUMP)
+}
+// Letting go early cuts the jump short.
+if not c.jump and self.vy<-JUMP_CUT{
+self.vy=-JUMP_CUT
+}
+self.vy=min(self.vy+GRAVITY,MAX_FALL)
+self.move_x()
+self.move_y()
+let coin=self.touching(COIN)
+if coin.0>=0{
+self.tiles[coin.1*COLS+coin.0]=EMPTY
+self.coins+=1
+self.events.push(EV_COIN)
+}
+let spike=self.touching(SPIKE)
+if spike.0>=0 or(self.y>>8)>ROWS*TILE+32{
+self.deaths+=1
+self.events.push(EV_DIE)
+self.respawn()
+self.cam=self.cam_target()
+return
+}
+if self.touching(EXIT).0>=0{
+self.won=true
+self.events.push(EV_WIN)
+}
+let target=self.cam_target()
+self.cam+=(target-self.cam)/8
+}
+/// A line of what matters, for logs.
+pub fn summary(self)->Str{
+"frame {self.frame} x {self.x} y {self.y} vx {self.vx} vy {self.vy} ground {self.on_ground} cam {self.cam} coins {self.coins} deaths {self.deaths} jumps {self.jumps} won {self.won}"
+}
+}
+/// A player who runs right and jumps at walls, spikes and gaps, holding the jump while it rises. It is the test that the level can be
+/// finished, and the script of the headless run.
+pub fn bot(g:Game)->Controls{
+let right=(g.x>>8)+PW
+let feet=floor_tile((g.y>>8)+PH-1)
+var jump=false
+if g.on_ground{
+let near=g.tile(floor_tile(right+20),feet)
+let step=g.tile(floor_tile(right+20),feet-1)
+if near==SOLID or g.tile(floor_tile(right+10),feet)==SPIKE or step==SOLID or g.tile(floor_tile(right+6),feet+1)!=SOLID{
+jump=true
+}
+}else if g.vy<0{
+jump=true
+}
+Controls{left:false,right:true,jump:jump}
+}
+fn idle()->Controls{
+Controls{left:false,right:false,jump:false}
+}
+test"the level has its ground, coins, spikes and one flag"{
+let g=Game.new()
+var counts=[0,0,0,0,0]
+for t in g.tiles{
+counts[t]+=1
+}
+assert g.tiles.len()==COLS*ROWS
+assert counts[COIN]==15 and counts[SPIKE]==1 and counts[EXIT]==1
+assert g.tile(-1,5)==SOLID and g.tile(COLS,5)==SOLID and g.tile(5,-1)==EMPTY and g.tile(5,ROWS)==EMPTY
+}
+test"the player stands on the ground and stays there"{
+var g=Game.new()
+let y=g.y
+for _i in 0..30{
+g.tick(idle())
+}
+assert g.on_ground and g.y==y and g.vy==0 and g.vx==0
+}
+test"running speeds up to a limit, stops with friction and stops at a wall"{
+var g=Game.new()
+for _i in 0..30{
+g.tick(Controls{left:false,right:true,jump:false})
+}
+assert g.vx==420 and g.facing==1
+for _i in 0..20{
+g.tick(idle())
+}
+assert g.vx==0
+var h=Game.new()
+for _i in 0..60{
+h.tick(Controls{left:true,right:false,jump:false})
+}
+// The left wall of the map: the box rests against it and never goes inside.
+assert h.x==0 and h.vx==0
+}
+test"a jump rises about two and a half tiles, a short press less, and it lands"{
+var g=Game.new()
+let y0=g.y
+var top=y0
+for _i in 0..60{
+g.tick(Controls{left:false,right:false,jump:true})
+top=min(top,g.y)
+}
+let high=(y0-top)/FP
+assert high>=36 and high<=40
+assert g.on_ground and g.y==y0
+var s=Game.new()
+var low=s.y
+s.tick(Controls{left:false,right:false,jump:true})
+for _i in 0..60{
+s.tick(idle())
+low=min(low,s.y)
+}
+assert(y0-low)/FP<high-12 and(y0-low)/FP>4
+}
+test"a jump pressed just before landing, and just after leaving an edge, still happens"{
+var g=Game.new()
+g.tick(Controls{left:false,right:false,jump:true})
+g.tick(idle())
+var pressed=false
+var n=0
+while n<100 and not pressed{
+// Press a few ticks before the landing: the buffer holds it.
+if g.vy>0 and g.y+3*g.vy+1>=(START_ROW*TILE+TILE-PH)*FP{
+g.tick(Controls{left:false,right:false,jump:true})
+pressed=true
+}else{
+g.tick(idle())
+}
+n+=1
+}
+for _i in 0..8{
+g.tick(idle())
+}
+assert pressed and g.jumps==2
+// Run off the edge of the first gap and jump 3 ticks later: the coyote time lets it.
+var e=Game.new()
+e.x=19*TILE*FP+6*FP
+e.vx=420
+while e.on_ground{
+e.tick(Controls{left:false,right:true,jump:false})
+}
+for _i in 0..3{
+e.tick(Controls{left:false,right:true,jump:false})
+}
+e.tick(Controls{left:false,right:true,jump:true})
+assert e.jumps==1 and e.vy<0
+}
+test"coins are taken once, spikes send the player back and a pit too"{
+var g=Game.new()
+g.x=10*TILE*FP
+g.tick(idle())
+assert g.coins==1 and g.events==[EV_COIN]
+g.tick(idle())
+assert g.coins==1
+var s=Game.new()
+s.x=60*TILE*FP
+s.y=(9*TILE+2)*FP
+s.tick(idle())
+assert s.deaths==1 and s.events==[EV_DIE]and s.x==START_X*TILE*FP and s.on_ground
+var p=Game.new()
+p.x=20*TILE*FP
+for _i in 0..120{
+p.tick(idle())
+}
+assert p.deaths==1 and p.x==START_X*TILE*FP
+}
+test"the camera follows, looks ahead and stays inside the map"{
+var g=Game.new()
+assert g.cam==0
+for _i in 0..200{
+g.tick(bot(g))
+assert g.cam>=0 and g.cam<=(COLS*TILE-VIEW_W)*FP
+let px=(g.x>>8)-(g.cam>>8)
+assert px>=0 and px<VIEW_W
+}
+assert g.cam>0
+}
+test"the bot finishes the level, never goes through a wall and takes coins on the way"{
+var g=Game.new()
+var n=0
+while not g.won and n<3000{
+g.tick(bot(g))
+n+=1
+assert g.x>=0 and g.x<=(COLS*TILE-PW)*FP
+assert not g.blocked(g.x,g.y)
+}
+assert g.won and g.deaths==0
+assert n>700 and n<1400
+assert g.coins>=8
+// A finished game takes no more input.
+let f=g.frame
+g.tick(bot(g))
+assert g.frame==f and g.events.is_empty()
+}
+@@ examples/platformer/src/game.sq (spoiled) fmt --check case.sq
+status 1
+-- standard output
+would reformat case.sq
+-- the file is unchanged
+@@ examples/platformer/src/game.sq (spoiled) fmt case.sq
+status 0
+-- standard output
+formatted case.sq
+-- the file
+// The rules of the platformer,with no page or window in it: a tile map,gravity,a jump with a coyote time and a buffered press,coins,
+// spikes,an exit flag and a scrolling camera. All of it is whole numbers (positions in 1/256 pixel,one `tick` is 1/60 s),so the
+// interpreter,a native program and a page play the same run to the last bit. `siq test src/game.sq` plays it headless.
+pub const FP=256
+pub const TILE=16
+pub const COLS=96
+pub const ROWS=12
+/// The size of the view and of the player's box,in pixels.
+pub const VIEW_W=320
+pub const VIEW_H=192
+pub const PW=10
+pub const PH=14
+pub const EMPTY=0
+pub const SOLID=1
+pub const COIN=2
+pub const SPIKE=3
+pub const EXIT=4
+const ACCEL=28
+const FRICTION=36
+const MAX_RUN=420
+const GRAVITY=64
+const MAX_FALL=1536
+const JUMP=1130
+const JUMP_CUT=384
+const COYOTE=6
+const BUFFER=6
+const START_X=3
+const START_ROW=9
+/// What the player holds in a frame (a key or a pad: `play.controls`).
+pub struct Controls{
+pub left:Bool
+pub right:Bool
+pub jump:Bool
+}
+pub struct Game{
+pub tiles:List[Int]
+/// The top left of the player's box,in 1/256 pixel.
+pub x:Int
+pub y:Int
+pub vx:Int
+pub vy:Int
+pub on_ground:Bool
+pub facing:Int
+pub coyote:Int
+pub buffer:Int
+pub prev_jump:Bool
+/// The camera's left edge,in 1/256 pixel.
+pub cam:Int
+pub coins:Int
+pub deaths:Int
+pub jumps:Int
+pub won:Bool
+pub frame:Int
+/// What happened in the last tick,for sounds: `EV_JUMP`,`EV_COIN`,`EV_DIE`,`EV_WIN`,in order.
+pub events:List[Int]
+}
+pub const EV_JUMP=1
+pub const EV_COIN=2
+pub const EV_DIE=3
+pub const EV_WIN=4
+fn put(mut t:List[Int],col:Int,row:Int,v:Int){
+if col>=0 and col<COLS and row>=0 and row<ROWS{
+t[row*COLS+col]=v
+}
+}
+fn platform(mut t:List[Int],col:Int,row:Int,len:Int){
+for i in 0..len{
+put(mut t,col+i,row,SOLID)
+}
+}
+/// The level: two rows of ground with gaps,walls of one and two tiles,floating platforms,spikes,coins on the way and the flag at the end.
+pub fn level()->List[Int]{
+var t:List[Int]=[]
+for _i in 0..COLS*ROWS{
+t.push(EMPTY)
+}
+for c in 0..COLS{
+put(mut t,c,10,SOLID)
+put(mut t,c,11,SOLID)
+}
+for gap in[20,21,40,41,70,71]{
+put(mut t,gap,10,EMPTY)
+put(mut t,gap,11,EMPTY)
+}
+put(mut t,32,9,SOLID)
+put(mut t,52,9,SOLID)
+put(mut t,52,8,SOLID)
+put(mut t,60,9,SPIKE)
+put(mut t,82,9,SOLID)
+put(mut t,83,9,SOLID)
+put(mut t,83,8,SOLID)
+platform(mut t,24,7,4)
+platform(mut t,64,7,3)
+platform(mut t,86,6,3)
+for c in[10,12,14,36,38,46,48,74,76]{
+put(mut t,c,9,COIN)
+}
+for c in[25,26,65,66]{
+put(mut t,c,6,COIN)
+}
+for c in[88,89]{
+put(mut t,c,5,COIN)
+}
+put(mut t,92,9,EXIT)
+t
+}
+/// The tile a pixel is in (`>> 4` floors,also below zero).
+fn floor_tile(px:Int)->Int{
+px>>4
+}
+impl Game{
+pub fn new()->Game{
+var g=Game{tiles:level(),x:0,y:0,vx:0,vy:0,on_ground:false,facing:1,coyote:0,buffer:0,prev_jump:false,cam:0,coins:0,deaths:0,jumps:0,won:false,frame:0,events:[]}
+g.respawn()
+g.cam=g.cam_target()
+g
+}
+/// The tile at a column and a row: the sides are walls,above is empty and below is the pit.
+pub fn tile(self,col:Int,row:Int)->Int{
+if col<0 or col>=COLS{
+SOLID
+}else if row<0 or row>=ROWS{
+EMPTY
+}else{
+self.tiles[row*COLS+col]
+}
+}
+fn respawn(mut self){
+self.x=START_X*TILE*FP
+self.y=(START_ROW*TILE+TILE-PH)*FP
+self.vx=0
+self.vy=0
+self.on_ground=true
+self.coyote=0
+self.buffer=0
+}
+/// Whether the box at (x,y) (1/256 pixel) is in a solid tile.
+pub fn blocked(self,x:Int,y:Int)->Bool{
+let c0=floor_tile(x>>8)
+let c1=floor_tile((x+PW*FP-1)>>8)
+let r0=floor_tile(y>>8)
+let r1=floor_tile((y+PH*FP-1)>>8)
+var hit=false
+for r in r0..r1+1{
+for c in c0..c1+1{
+if self.tile(c,r)==SOLID{
+hit=true
+}
+}
+}
+hit
+}
+fn move_x(mut self){
+let nx=self.x+self.vx
+if self.blocked(nx,self.y){
+// Up to the wall,a 1/256 pixel at a time.
+let step=if self.vx>0{1}else{-1}
+var x=self.x
+while not self.blocked(x+step,self.y){
+x+=step
+}
+self.x=x
+self.vx=0
+}else{
+self.x=nx
+}
+}
+fn move_y(mut self){
+self.on_ground=false
+let ny=self.y+self.vy
+if self.blocked(self.x,ny){
+let step=if self.vy>0{1}else{-1}
+var y=self.y
+while not self.blocked(self.x,y+step){
+y+=step
+}
+self.y=y
+if self.vy>0{
+self.on_ground=true
+}
+self.vy=0
+}else{
+self.y=ny
+}
+}
+fn cam_target(self)->Int{
+let want=(self.x>>8)+PW/2-VIEW_W/2+self.facing*24
+let hi=COLS*TILE-VIEW_W
+let t=if want<0{0}else if want>hi{hi}else{want}
+t*FP
+}
+/// A tile of a kind the box touches: its column and row,or (-1,-1).
+fn touching(self,kind:Int)->(Int,Int){
+let c0=floor_tile(self.x>>8)
+let c1=floor_tile((self.x+PW*FP-1)>>8)
+let r0=floor_tile(self.y>>8)
+let r1=floor_tile((self.y+PH*FP-1)>>8)
+var found=(-1,-1)
+for r in r0..r1+1{
+for c in c0..c1+1{
+if self.tile(c,r)==kind{
+// Spikes fill the lower half of their tile.
+if kind!=SPIKE or(self.y+PH*FP)>(r*TILE+8)*FP{
+found=(c,r)
+}
+}
+}
+}
+found
+}
+/// One 1/60 s of play.
+pub fn tick(mut self,c:Controls){
+self.events=[]
+if self.won{
+return
+}
+self.frame+=1
+let dir=(if c.right{1}else{0})-(if c.left{1}else{0})
+if dir!=0{
+self.facing=dir
+let a=if self.on_ground{ACCEL}else{ACCEL*3/4}
+// Turning round is quicker than speeding up.
+let turn=if(dir>0 and self.vx<0)or(dir<0 and self.vx>0){2}else{1}
+self.vx+=dir*a*turn
+if self.vx>MAX_RUN{
+self.vx=MAX_RUN
+}else if self.vx<-MAX_RUN{
+self.vx=-MAX_RUN
+}
+}else if self.vx>0{
+self.vx=max(0,self.vx-FRICTION)
+}else if self.vx<0{
+self.vx=min(0,self.vx+FRICTION)
+}
+if c.jump and not self.prev_jump{
+self.buffer=BUFFER
+}else if self.buffer>0{
+self.buffer-=1
+}
+self.prev_jump=c.jump
+if self.on_ground{
+self.coyote=COYOTE
+}else if self.coyote>0{
+self.coyote-=1
+}
+if self.buffer>0 and self.coyote>0{
+self.vy=-JUMP
+self.buffer=0
+self.coyote=0
+self.on_ground=false
+self.jumps+=1
+self.events.push(EV_JUMP)
+}
+// Letting go early cuts the jump short.
+if not c.jump and self.vy<-JUMP_CUT{
+self.vy=-JUMP_CUT
+}
+self.vy=min(self.vy+GRAVITY,MAX_FALL)
+self.move_x()
+self.move_y()
+let coin=self.touching(COIN)
+if coin.0>=0{
+self.tiles[coin.1*COLS+coin.0]=EMPTY
+self.coins+=1
+self.events.push(EV_COIN)
+}
+let spike=self.touching(SPIKE)
+if spike.0>=0 or(self.y>>8)>ROWS*TILE+32{
+self.deaths+=1
+self.events.push(EV_DIE)
+self.respawn()
+self.cam=self.cam_target()
+return
+}
+if self.touching(EXIT).0>=0{
+self.won=true
+self.events.push(EV_WIN)
+}
+let target=self.cam_target()
+self.cam+=(target-self.cam)/8
+}
+/// A line of what matters,for logs.
+pub fn summary(self)->Str{
+"frame {self.frame} x {self.x} y {self.y} vx {self.vx} vy {self.vy} ground {self.on_ground} cam {self.cam} coins {self.coins} deaths {self.deaths} jumps {self.jumps} won {self.won}"
+}
+}
+/// A player who runs right and jumps at walls,spikes and gaps,holding the jump while it rises. It is the test that the level can be
+/// finished,and the script of the headless run.
+pub fn bot(g:Game)->Controls{
+let right=(g.x>>8)+PW
+let feet=floor_tile((g.y>>8)+PH-1)
+var jump=false
+if g.on_ground{
+let near=g.tile(floor_tile(right+20),feet)
+let step=g.tile(floor_tile(right+20),feet-1)
+if near==SOLID or g.tile(floor_tile(right+10),feet)==SPIKE or step==SOLID or g.tile(floor_tile(right+6),feet+1)!=SOLID{
+jump=true
+}
+}else if g.vy<0{
+jump=true
+}
+Controls{left:false,right:true,jump:jump}
+}
+fn idle()->Controls{
+Controls{left:false,right:false,jump:false}
+}
+test"the level has its ground,coins,spikes and one flag"{
+let g=Game.new()
+var counts=[0,0,0,0,0]
+for t in g.tiles{
+counts[t]+=1
+}
+assert g.tiles.len()==COLS*ROWS
+assert counts[COIN]==15 and counts[SPIKE]==1 and counts[EXIT]==1
+assert g.tile(-1,5)==SOLID and g.tile(COLS,5)==SOLID and g.tile(5,-1)==EMPTY and g.tile(5,ROWS)==EMPTY
+}
+test"the player stands on the ground and stays there"{
+var g=Game.new()
+let y=g.y
+for _i in 0..30{
+g.tick(idle())
+}
+assert g.on_ground and g.y==y and g.vy==0 and g.vx==0
+}
+test"running speeds up to a limit,stops with friction and stops at a wall"{
+var g=Game.new()
+for _i in 0..30{
+g.tick(Controls{left:false,right:true,jump:false})
+}
+assert g.vx==420 and g.facing==1
+for _i in 0..20{
+g.tick(idle())
+}
+assert g.vx==0
+var h=Game.new()
+for _i in 0..60{
+h.tick(Controls{left:true,right:false,jump:false})
+}
+// The left wall of the map: the box rests against it and never goes inside.
+assert h.x==0 and h.vx==0
+}
+test"a jump rises about two and a half tiles,a short press less,and it lands"{
+var g=Game.new()
+let y0=g.y
+var top=y0
+for _i in 0..60{
+g.tick(Controls{left:false,right:false,jump:true})
+top=min(top,g.y)
+}
+let high=(y0-top)/FP
+assert high>=36 and high<=40
+assert g.on_ground and g.y==y0
+var s=Game.new()
+var low=s.y
+s.tick(Controls{left:false,right:false,jump:true})
+for _i in 0..60{
+s.tick(idle())
+low=min(low,s.y)
+}
+assert(y0-low)/FP<high-12 and(y0-low)/FP>4
+}
+test"a jump pressed just before landing,and just after leaving an edge,still happens"{
+var g=Game.new()
+g.tick(Controls{left:false,right:false,jump:true})
+g.tick(idle())
+var pressed=false
+var n=0
+while n<100 and not pressed{
+// Press a few ticks before the landing: the buffer holds it.
+if g.vy>0 and g.y+3*g.vy+1>=(START_ROW*TILE+TILE-PH)*FP{
+g.tick(Controls{left:false,right:false,jump:true})
+pressed=true
+}else{
+g.tick(idle())
+}
+n+=1
+}
+for _i in 0..8{
+g.tick(idle())
+}
+assert pressed and g.jumps==2
+// Run off the edge of the first gap and jump 3 ticks later: the coyote time lets it.
+var e=Game.new()
+e.x=19*TILE*FP+6*FP
+e.vx=420
+while e.on_ground{
+e.tick(Controls{left:false,right:true,jump:false})
+}
+for _i in 0..3{
+e.tick(Controls{left:false,right:true,jump:false})
+}
+e.tick(Controls{left:false,right:true,jump:true})
+assert e.jumps==1 and e.vy<0
+}
+test"coins are taken once,spikes send the player back and a pit too"{
+var g=Game.new()
+g.x=10*TILE*FP
+g.tick(idle())
+assert g.coins==1 and g.events==[EV_COIN]
+g.tick(idle())
+assert g.coins==1
+var s=Game.new()
+s.x=60*TILE*FP
+s.y=(9*TILE+2)*FP
+s.tick(idle())
+assert s.deaths==1 and s.events==[EV_DIE]and s.x==START_X*TILE*FP and s.on_ground
+var p=Game.new()
+p.x=20*TILE*FP
+for _i in 0..120{
+p.tick(idle())
+}
+assert p.deaths==1 and p.x==START_X*TILE*FP
+}
+test"the camera follows,looks ahead and stays inside the map"{
+var g=Game.new()
+assert g.cam==0
+for _i in 0..200{
+g.tick(bot(g))
+assert g.cam>=0 and g.cam<=(COLS*TILE-VIEW_W)*FP
+let px=(g.x>>8)-(g.cam>>8)
+assert px>=0 and px<VIEW_W
+}
+assert g.cam>0
+}
+test"the bot finishes the level,never goes through a wall and takes coins on the way"{
+var g=Game.new()
+var n=0
+while not g.won and n<3000{
+g.tick(bot(g))
+n+=1
+assert g.x>=0 and g.x<=(COLS*TILE-PW)*FP
+assert not g.blocked(g.x,g.y)
+}
+assert g.won and g.deaths==0
+assert n>700 and n<1400
+assert g.coins>=8
+// A finished game takes no more input.
+let f=g.frame
+g.tick(bot(g))
+assert g.frame==f and g.events.is_empty()
+}
+@@ examples/platformer/src/headless.sq (as is) fmt --check case.sq
+status 1
+-- standard output
+would reformat case.sq
+-- the file is unchanged
+@@ examples/platformer/src/headless.sq (as is) fmt case.sq
+status 0
+-- standard output
+formatted case.sq
+-- the file
+// The platformer played with no window: the bot of `game.sq` presses the buttons of a scripted pad (`std.input`'s test backend), the game
+// runs 60 steps a second, and the program prints the state and the CRC of the picture every 240 frames (4 seconds) and at the end.
+// The lines are the same on the interpreter and in a native program (`compiler/tests/platformer.rs` holds them in `expected.txt`).
+// With a folder as argument it also writes the frames as PNG files.
+use std.io
+use std.gfx
+use std.fs
+use std.env
+use std.hash
+use std.png
+use std.input
+use pkg.game
+use pkg.play
+fn crc(img:gfx.Image)->Int{
+hash.crc32_bytes(img.to_rgba().to_bytes())
+}
+/// The bot's choice as the buttons of pad 0 on the test backend: d-pad right, A for the jump.
+fn press(mut fake:input.Fake,c:game.Controls,was:game.Controls){
+if c.right!=was.right{
+if c.right{
+fake.press(0,input.RIGHT)
+}else{
+fake.release(0,input.RIGHT)
+}
+}
+if c.jump!=was.jump{
+if c.jump{
+fake.press(0,input.A)
+}else{
+fake.release(0,input.A)
+}
+}
+}
+pub fn main()!io!fs!env{
+let out=env.args()
+var g=game.Game.new()
+var pads=input.pads()
+var fake=input.fake()
+fake.plug(0)
+fake.poll(mut pads)
+var was=game.Controls{left:false,right:false,jump:false}
+var n=0
+var coin_frames:List[Int]=[]
+io.print("start {g.summary()}")
+while not g.won and n<2000{
+let want=game.bot(g)
+press(mut fake,want,was)
+was=want
+fake.poll(mut pads)
+let c=play.controls(pads,false,false,false)
+g.tick(c)
+n+=1
+if g.events.contains(game.EV_COIN){
+coin_frames.push(n)
+}
+if n%240==0{
+let img=play.frame(g)
+io.print("{g.summary()} crc {crc(img)}")
+if out.len()>0{
+let shot=png.Image{width:img.width,height:img.height,rgba:img.to_rgba()}
+fs.write_bytes("{out[0]}/frame{n}.png",png.encode(shot).unwrap()).unwrap()
+}
+}
+}
+io.print("coins taken at frames {coin_frames}")
+let last=play.frame(g)
+io.print("end {g.summary()} crc {crc(last)}")
+// Keys and a pad together: a pad direction adds to the keys (the d-pad's left and right, both held here, cancel; the key keeps its own).
+fake.press(0,input.LEFT)
+fake.poll(mut pads)
+let both=play.controls(pads,false,true,false)
+io.print("keys and pad: left {both.left} right {both.right} jump {both.jump}")
+fake.axis(0,input.LX,0.9)
+fake.release(0,input.LEFT)
+fake.press(0,input.B)
+fake.poll(mut pads)
+let stick=play.controls(pads,false,false,false)
+io.print("stick and B: left {stick.left} right {stick.right} jump {stick.jump}")
+}
+@@ examples/platformer/src/headless.sq (spoiled) fmt --check case.sq
+status 1
+-- standard output
+would reformat case.sq
+-- the file is unchanged
+@@ examples/platformer/src/headless.sq (spoiled) fmt case.sq
+status 0
+-- standard output
+formatted case.sq
+-- the file
+// The platformer played with no window: the bot of `game.sq` presses the buttons of a scripted pad (`std.input`'s test backend),the game
+// runs 60 steps a second,and the program prints the state and the CRC of the picture every 240 frames (4 seconds) and at the end.
+// The lines are the same on the interpreter and in a native program (`compiler/tests/platformer.rs` holds them in `expected.txt`).
+// With a folder as argument it also writes the frames as PNG files.
+use std.io
+use std.gfx
+use std.fs
+use std.env
+use std.hash
+use std.png
+use std.input
+use pkg.game
+use pkg.play
+fn crc(img:gfx.Image)->Int{
+hash.crc32_bytes(img.to_rgba().to_bytes())
+}
+/// The bot's choice as the buttons of pad 0 on the test backend: d-pad right,A for the jump.
+fn press(mut fake:input.Fake,c:game.Controls,was:game.Controls){
+if c.right!=was.right{
+if c.right{
+fake.press(0,input.RIGHT)
+}else{
+fake.release(0,input.RIGHT)
+}
+}
+if c.jump!=was.jump{
+if c.jump{
+fake.press(0,input.A)
+}else{
+fake.release(0,input.A)
+}
+}
+}
+pub fn main()!io!fs!env{
+let out=env.args()
+var g=game.Game.new()
+var pads=input.pads()
+var fake=input.fake()
+fake.plug(0)
+fake.poll(mut pads)
+var was=game.Controls{left:false,right:false,jump:false}
+var n=0
+var coin_frames:List[Int]=[]
+io.print("start {g.summary()}")
+while not g.won and n<2000{
+let want=game.bot(g)
+press(mut fake,want,was)
+was=want
+fake.poll(mut pads)
+let c=play.controls(pads,false,false,false)
+g.tick(c)
+n+=1
+if g.events.contains(game.EV_COIN){
+coin_frames.push(n)
+}
+if n%240==0{
+let img=play.frame(g)
+io.print("{g.summary()} crc {crc(img)}")
+if out.len()>0{
+let shot=png.Image{width:img.width,height:img.height,rgba:img.to_rgba()}
+fs.write_bytes("{out[0]}/frame{n}.png",png.encode(shot).unwrap()).unwrap()
+}
+}
+}
+io.print("coins taken at frames {coin_frames}")
+let last=play.frame(g)
+io.print("end {g.summary()} crc {crc(last)}")
+// Keys and a pad together: a pad direction adds to the keys (the d-pad's left and right,both held here,cancel; the key keeps its own).
+fake.press(0,input.LEFT)
+fake.poll(mut pads)
+let both=play.controls(pads,false,true,false)
+io.print("keys and pad: left {both.left} right {both.right} jump {both.jump}")
+fake.axis(0,input.LX,0.9)
+fake.release(0,input.LEFT)
+fake.press(0,input.B)
+fake.poll(mut pads)
+let stick=play.controls(pads,false,false,false)
+io.print("stick and B: left {stick.left} right {stick.right} jump {stick.jump}")
+}
+@@ examples/platformer/src/play.sq (as is) fmt --check case.sq
+status 1
+-- standard output
+would reformat case.sq
+-- the file is unchanged
+@@ examples/platformer/src/play.sq (as is) fmt case.sq
+status 0
+-- standard output
+formatted case.sq
+-- the file
+// The platformer, the presentation: what a pad or keys leave for a frame, and the drawing of one frame into a `gfx.Canvas` of 320 by 192
+// pixels (the view). Plain Siqod on top of the rules in `game.sq`; a page or a window brings its events and puts the pixels on its surface.
+use std.gfx
+use std.input
+use pkg.game
+/// The stick moves past this much, then it counts as a press of the direction.
+const STICK=0.35
+/// The controls of a frame: the d-pad or the left stick of the first connected pad, A or B to jump, together with what the keys hold.
+pub fn controls(pads:input.Pads,left:Bool,right:Bool,jump:Bool)->game.Controls{
+var c=game.Controls{left:left,right:right,jump:jump}
+let i=pads.first()
+if i>=0{
+let p=pads.pad(i)
+let s=p.left()
+if p.dpad_x()<0 or s.0<-STICK{
+c.left=true
+}
+if p.dpad_x()>0 or s.0>STICK{
+c.right=true
+}
+if p.down(input.A)or p.down(input.B){
+c.jump=true
+}
+}
+c
+}
+fn color(rgb:Int)->gfx.Color{
+gfx.Color.hex(rgb)
+}
+/// One frame of the game: sky, hills that move slower than the ground (parallax), the visible tiles, the player, and a bar of coins.
+pub fn draw(g:game.Game,mut cv:gfx.Canvas){
+cv.clear(color(0x6EC1F0))
+let cam=g.cam>>8
+// Two rows of hills at a third and at two thirds of the camera's speed.
+for layer in 0..2{
+let shift=cam*(layer+1)/3
+let base=(150-layer*18).to[Float]()
+let shade=if layer==0{0x8FD18A}else{0x5FB36A}
+for k in 0..8{
+let x=(k*90-shift%90).to[Float]()-20.0+(layer*30).to[Float]()
+var p=gfx.Path.new()
+p.ellipse(x+45.0,base+30.0,60.0,34.0+(layer*6).to[Float]())
+cv.fill(p,color(shade))
+}
+}
+let c0=cam/game.TILE
+let c1=(cam+game.VIEW_W-1)/game.TILE
+for r in 0..game.ROWS{
+for c in c0..c1+1{
+let x=(c*game.TILE-cam).to[Float]()
+let y=(r*game.TILE).to[Float]()
+let t=g.tile(c,r)
+if t==game.SOLID{
+// Grass on a tile that has air above it, earth below.
+let top=g.tile(c,r-1)!=game.SOLID
+cv.fill_rect(x,y,16.0,16.0,color(0x8A5A35))
+cv.fill_rect(x,y+12.0,16.0,4.0,color(0x6F4528))
+if top{
+cv.fill_rect(x,y,16.0,5.0,color(0x4FAE3E))
+}
+}else if t==game.COIN{
+var p=gfx.Path.new()
+p.circle(x+8.0,y+8.0,5.0)
+cv.fill(p,color(0xFFD23F))
+var q=gfx.Path.new()
+q.circle(x+7.0,y+6.5,1.8)
+cv.fill(q,color(0xFFF2A8))
+}else if t==game.SPIKE{
+var p=gfx.Path.new()
+p.polygon([(x+1.0,y+16.0),(x+4.5,y+8.0),(x+8.0,y+16.0),(x+11.5,y+8.0),(x+15.0,y+16.0)])
+cv.fill(p,color(0xC9CED6))
+}else if t==game.EXIT{
+cv.fill_rect(x+7.0,y-16.0,2.0,32.0,color(0xEEEEEE))
+var p=gfx.Path.new()
+p.polygon([(x+9.0,y-15.0),(x+25.0,y-9.0),(x+9.0,y-3.0)])
+cv.fill(p,color(0xE5484D))
+}
+}
+}
+// The player: a body, a face turned the way it looks, a squash while it rises or falls.
+let px=((g.x>>8)-cam).to[Float]()
+let py=(g.y>>8).to[Float]()
+let stretch=if g.vy<-256{2.0}else if g.vy>512{1.0}else{0.0}
+cv.fill_rect(px,py-stretch,game.PW.to[Float](),game.PH.to[Float]()+stretch,color(0x2B4EAA))
+let eye=if g.facing>0{px+6.0}else{px+2.0}
+cv.fill_rect(eye,py+3.0-stretch,2.0,3.0,color(0xFFFFFF))
+// The bar of coins and of deaths.
+cv.fill_rect(0.0,0.0,320.0,9.0,color(0x1B1F2A).with_alpha(170))
+for i in 0..min(g.coins,30){
+cv.fill_rect((4+i*6).to[Float](),2.0,4.0,5.0,color(0xFFD23F))
+}
+for i in 0..min(g.deaths,20){
+cv.fill_rect((316-i*6).to[Float](),2.0,4.0,5.0,color(0xE5484D))
+}
+}
+/// A new canvas with the frame drawn on it.
+pub fn frame(g:game.Game)->gfx.Image{
+var cv=gfx.Canvas.new(game.VIEW_W,game.VIEW_H)
+draw(g,mut cv)
+cv.image()
+}
+@@ examples/platformer/src/play.sq (spoiled) fmt --check case.sq
+status 1
+-- standard output
+would reformat case.sq
+-- the file is unchanged
+@@ examples/platformer/src/play.sq (spoiled) fmt case.sq
+status 0
+-- standard output
+formatted case.sq
+-- the file
+// The platformer,the presentation: what a pad or keys leave for a frame,and the drawing of one frame into a `gfx.Canvas` of 320 by 192
+// pixels (the view). Plain Siqod on top of the rules in `game.sq`; a page or a window brings its events and puts the pixels on its surface.
+use std.gfx
+use std.input
+use pkg.game
+/// The stick moves past this much,then it counts as a press of the direction.
+const STICK=0.35
+/// The controls of a frame: the d-pad or the left stick of the first connected pad,A or B to jump,together with what the keys hold.
+pub fn controls(pads:input.Pads,left:Bool,right:Bool,jump:Bool)->game.Controls{
+var c=game.Controls{left:left,right:right,jump:jump}
+let i=pads.first()
+if i>=0{
+let p=pads.pad(i)
+let s=p.left()
+if p.dpad_x()<0 or s.0<-STICK{
+c.left=true
+}
+if p.dpad_x()>0 or s.0>STICK{
+c.right=true
+}
+if p.down(input.A)or p.down(input.B){
+c.jump=true
+}
+}
+c
+}
+fn color(rgb:Int)->gfx.Color{
+gfx.Color.hex(rgb)
+}
+/// One frame of the game: sky,hills that move slower than the ground (parallax),the visible tiles,the player,and a bar of coins.
+pub fn draw(g:game.Game,mut cv:gfx.Canvas){
+cv.clear(color(0x6EC1F0))
+let cam=g.cam>>8
+// Two rows of hills at a third and at two thirds of the camera's speed.
+for layer in 0..2{
+let shift=cam*(layer+1)/3
+let base=(150-layer*18).to[Float]()
+let shade=if layer==0{0x8FD18A}else{0x5FB36A}
+for k in 0..8{
+let x=(k*90-shift%90).to[Float]()-20.0+(layer*30).to[Float]()
+var p=gfx.Path.new()
+p.ellipse(x+45.0,base+30.0,60.0,34.0+(layer*6).to[Float]())
+cv.fill(p,color(shade))
+}
+}
+let c0=cam/game.TILE
+let c1=(cam+game.VIEW_W-1)/game.TILE
+for r in 0..game.ROWS{
+for c in c0..c1+1{
+let x=(c*game.TILE-cam).to[Float]()
+let y=(r*game.TILE).to[Float]()
+let t=g.tile(c,r)
+if t==game.SOLID{
+// Grass on a tile that has air above it,earth below.
+let top=g.tile(c,r-1)!=game.SOLID
+cv.fill_rect(x,y,16.0,16.0,color(0x8A5A35))
+cv.fill_rect(x,y+12.0,16.0,4.0,color(0x6F4528))
+if top{
+cv.fill_rect(x,y,16.0,5.0,color(0x4FAE3E))
+}
+}else if t==game.COIN{
+var p=gfx.Path.new()
+p.circle(x+8.0,y+8.0,5.0)
+cv.fill(p,color(0xFFD23F))
+var q=gfx.Path.new()
+q.circle(x+7.0,y+6.5,1.8)
+cv.fill(q,color(0xFFF2A8))
+}else if t==game.SPIKE{
+var p=gfx.Path.new()
+p.polygon([(x+1.0,y+16.0),(x+4.5,y+8.0),(x+8.0,y+16.0),(x+11.5,y+8.0),(x+15.0,y+16.0)])
+cv.fill(p,color(0xC9CED6))
+}else if t==game.EXIT{
+cv.fill_rect(x+7.0,y-16.0,2.0,32.0,color(0xEEEEEE))
+var p=gfx.Path.new()
+p.polygon([(x+9.0,y-15.0),(x+25.0,y-9.0),(x+9.0,y-3.0)])
+cv.fill(p,color(0xE5484D))
+}
+}
+}
+// The player: a body,a face turned the way it looks,a squash while it rises or falls.
+let px=((g.x>>8)-cam).to[Float]()
+let py=(g.y>>8).to[Float]()
+let stretch=if g.vy<-256{2.0}else if g.vy>512{1.0}else{0.0}
+cv.fill_rect(px,py-stretch,game.PW.to[Float](),game.PH.to[Float]()+stretch,color(0x2B4EAA))
+let eye=if g.facing>0{px+6.0}else{px+2.0}
+cv.fill_rect(eye,py+3.0-stretch,2.0,3.0,color(0xFFFFFF))
+// The bar of coins and of deaths.
+cv.fill_rect(0.0,0.0,320.0,9.0,color(0x1B1F2A).with_alpha(170))
+for i in 0..min(g.coins,30){
+cv.fill_rect((4+i*6).to[Float](),2.0,4.0,5.0,color(0xFFD23F))
+}
+for i in 0..min(g.deaths,20){
+cv.fill_rect((316-i*6).to[Float](),2.0,4.0,5.0,color(0xE5484D))
+}
+}
+/// A new canvas with the frame drawn on it.
+pub fn frame(g:game.Game)->gfx.Image{
+var cv=gfx.Canvas.new(game.VIEW_W,game.VIEW_H)
+draw(g,mut cv)
+cv.image()
+}
 @@ examples/shapes.sq (as is) fmt --check case.sq
 status 0
 -- the file is unchanged
