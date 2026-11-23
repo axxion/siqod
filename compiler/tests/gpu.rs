@@ -141,6 +141,25 @@ fn the_scenes_are_the_same_natively_for_every_number_of_threads() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 5.9g2c: every golden scene drawn by the plain rasteriser (`gpu.soft_reference()`, the one `gpu.soft()` had before it was made fast) and by `gpu.soft()`: the
+/// same bytes in every array the scenes read back, with one thread and with eight.
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn the_plain_rasteriser_and_the_fast_one_draw_the_same_bytes() {
+    let dir = package("gpu-plain");
+    let exe = dir.join(if cfg!(windows) { "plain.exe" } else { "plain" });
+    let o = common::siq_in(&dir, &["build", "src/plain_main.sq", "-o", &exe.to_string_lossy(), "--check-leaks"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    let arrays = lines_of("expected_gpu.txt").len();
+    for threads in ["1", "8"] {
+        let ran = common::output_within(Command::new(&exe).env("SIQ_THREADS", threads)).unwrap();
+        assert_eq!((ran.status.code(), String::from_utf8_lossy(&ran.stderr).into_owned()), (Some(0), String::new()), "{threads} threads");
+        let out = common::text(&ran.stdout);
+        assert_eq!(out.trim_end(), format!("plain: {arrays} byte arrays of 31 scenes, 0 differ"), "{threads} threads");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The program that times the forge-like scene (`docs/performance.md`) builds and runs (the milliseconds are not checked: a budget in a test would fail under load).
 #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
 #[test]

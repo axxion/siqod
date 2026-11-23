@@ -69,7 +69,7 @@ A stage is a pure `@shader` function:
 - Lines: the pixels whose centre column (row, if steeper) lies in `[start, end)` of the major axis, the other coordinate floored where the line crosses it (exact in 1/256 pixels); a point is the pixel that contains it; both are clipped like triangles.
 - Mips: `lod` is limited to the sampler's range and the last level; `<= 0` reads level 0 with `mag`, above it `min` on level `floor(lod + 0.5)` (`mip` nearest) or on `floor(lod)` and the next, blended (linear). `sample_grad`: `lod = log2(max(|ddx * size|, |ddy * size|))`, log2 as the exponent plus `t * (1.3465552 - 0.3465552 * t)`, `t` the mantissa minus 1.
 - Stencil: `DepthAttach.with_stencil(depth, 1.0, stencil_tex, 0)` (`Stencil8`), `DepthState.stencil: some(gpu.StencilState)` (a `StencilFace` a side, masks; ops `Keep Zero Replace Invert IncClamp DecClamp IncWrap DecWrap`); with a stencil state the fragment stage runs before the stencil and depth tests. Depth bias adds `bias * r + bias_slope * m` (`r` 1/65535 or 2^-23, `m` the larger depth change over a pixel), limited by `bias_clamp`.
-- Bands: a pass is cut into bands of 16 rows drawn by tasks (`SIQ_THREADS`), so the bytes are the same for 1, 2 or 8 threads. `compiler/tests/gpu/tools/golden_gpu.py` (numpy `float32`) draws the same scenes to the bit.
+- Bands: a pass is cut into bands of 8 rows drawn by tasks (`SIQ_THREADS`), so the bytes are the same for 1, 2 or 8 threads. `compiler/tests/gpu/tools/golden_gpu.py` (numpy `float32`) draws the same scenes to the bit.
 
 ## Error codes
 
