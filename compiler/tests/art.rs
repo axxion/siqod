@@ -988,7 +988,17 @@ fn the_glyph_pictures_are_the_golden_files() {
         std::fs::create_dir_all(&out).unwrap();
         let ran = common::output_within(Command::new(&exe).arg(format!("{}/", out.to_string_lossy())).env("SIQ_THREADS", threads)).unwrap();
         assert_eq!((ran.status.code(), String::from_utf8_lossy(&ran.stderr).into_owned()), (Some(0), String::new()), "{threads} threads");
-        for name in ["glyph_atlas.png", "glyph_edge.png", "glyph_canvas.png", "glyph_plane.png", "glyph_atlas.txt"] {
+        for name in [
+            "glyph_atlas.png",
+            "glyph_edge.png",
+            "glyph_canvas.png",
+            "glyph_plane.png",
+            "glyph_atlas.txt",
+            "glyph_runs_canvas.png",
+            "glyph_runs_plane.png",
+            "glyph_kern_canvas.png",
+            "glyph_dyn_atlas.png",
+        ] {
             let want = std::fs::read(common::root().join("compiler/tests/art/golden").join(name)).unwrap();
             assert!(std::fs::read(out.join(name)).unwrap() == want, "{name} of {threads} threads is not the golden file");
         }
@@ -1011,4 +1021,72 @@ fn the_glyph_goldens_are_what_the_python_mirror_writes() {
     assert_eq!(common::text(&o.stdout).lines().map(String::from).collect::<Vec<_>>(), lines_of("expected_glyph.txt"));
     let o = Command::new(python).arg("-I").arg(tools.join("golden_glyph.py")).arg("check").output().unwrap();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    // the second half (styles, runs, kerning, the dynamic atlas) needs fontTools for the kerning
+    if !Command::new(python).arg("-I").arg("-c").arg("import fontTools").output().is_ok_and(|o| o.status.success()) {
+        eprintln!("skipped: fontTools is not installed (the second half of the mirror)");
+        return;
+    }
+    let o = Command::new(python).arg("-I").arg(tools.join("golden_glyph.py")).arg("more").output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(common::text(&o.stdout).lines().map(String::from).collect::<Vec<_>>(), lines_of("expected_glyph2.txt"));
+}
+
+// ---- `std.glyph`, second half (5.6e2): the dynamic atlas, bold and italic, runs, kerning, baked atlases. `src/glyph2_main.sq` prints the lines of `src/glyph2_lines.sq`: what
+// only the library can say (the baked bytes: `expected_glyph2_atlas.txt`, recorded from the native run) and what the mirror writes (`expected_glyph2.txt`); the properties are in
+// `src/glyph2_props.sq`.
+
+fn assert_glyph2(out: &str, what: &str) {
+    let mut want = lines_of("expected_glyph2_atlas.txt");
+    want.extend(lines_of("expected_glyph2.txt"));
+    assert_eq!(out.lines().collect::<Vec<_>>(), want.iter().map(String::as_str).collect::<Vec<_>>(), "{what}: the text differs from the reference");
+}
+
+#[test]
+fn the_glyph_cache_style_kerning_and_bake_properties_hold() {
+    let dir = package("art-glyph2-props");
+    let o = common::siq_in(&dir, &["test", "src/glyph2_props.sq"]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
+    assert!(o.stdout.contains(" passed, 0 failed"), "{}", o.stdout);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_glyph_second_half_is_the_same_on_the_interpreter() {
+    let dir = package("art-glyph2-interp");
+    let o = common::siq_in(&dir, &["run", "src/glyph2_main.sq"]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""));
+    assert_glyph2(&o.stdout, "interpreter");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn the_glyph_second_half_is_the_same_natively_for_every_number_of_threads() {
+    let dir = package("art-glyph2-native");
+    let exe = dir.join(if cfg!(windows) { "glyph2m.exe" } else { "glyph2m" });
+    let o = common::siq_in(&dir, &["build", "src/glyph2_main.sq", "-o", &exe.to_string_lossy(), "--check-leaks"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    for threads in ["1", "2", "8"] {
+        let ran = common::output_within(Command::new(&exe).env("SIQ_THREADS", threads)).unwrap();
+        assert_eq!((ran.status.code(), String::from_utf8_lossy(&ran.stderr).into_owned()), (Some(0), String::new()), "{threads} threads");
+        assert_glyph2(&common::text(&ran.stdout), &format!("native, {threads} threads"));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_glyph_second_half_is_the_same_on_wasm() {
+    let dir = package("art-glyph2-wasm");
+    let module = dir.join("glyph2m.wasm");
+    let o = common::siq_in(&dir, &["build", "src/glyph2_main.sq", "--target", "wasm", "-o", &module.to_string_lossy(), "--check-leaks"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    match runtime() {
+        None => eprintln!("skipped: no WASI runtime (wasmtime or node)"),
+        Some(cmd) => {
+            let ran = Command::new(&cmd[0]).args(&cmd[1..]).arg(&module).output().unwrap();
+            assert_eq!((ran.status.code(), common::text(&ran.stderr)), (Some(0), String::new()));
+            assert_glyph2(&common::text(&ran.stdout), "wasm");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

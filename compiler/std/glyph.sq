@@ -26,24 +26,46 @@ pub ox:Int
 pub oy:Int
 pub adv:Int
 }
-/// How to build an atlas: the pixel size (per em), the radius of the outline the atlas can draw (0: none) and the code points (empty: `glyph.latin()`).
+/// How to build an atlas: the pixel size (per em), the radius of the outline the atlas can draw (0: none), the code points (empty: `glyph.latin()`; a
+/// dynamic atlas makes them ready at the start, none when empty), the synthetic `bold` and `italic` styles and whether the layout kerns pairs.
 pub struct Opts{
 pub size:Int
 pub outline:Int
 pub chars:List[Int]
+pub bold:Bool
+pub italic:Bool
+pub kerning:Bool
 }
 impl glyph.Opts{
-/// Latin text (with the Turkish letters) at `size` pixels, no outline.
+/// Latin text (with the Turkish letters) at `size` pixels, no outline, upright, no kerning.
 pub fn new(size:Int)->glyph.Opts{
-glyph.Opts{size:size,outline:0,chars:[]}
+glyph.Opts{size:size,outline:0,chars:[],bold:false,italic:false,kerning:false}
 }
 /// The same with an outline of `r` pixels (0 to 8) that `Style.with_outline` can draw.
 pub fn with_outline(self,r:Int)->glyph.Opts{
-glyph.Opts{size:self.size,outline:r,chars:self.chars}
+var o=self
+o.outline=r
+o
 }
 /// The same for the code points `chars`.
 pub fn with_chars(self,chars:List[Int])->glyph.Opts{
-glyph.Opts{size:self.size,outline:self.outline,chars:chars}
+var o=self
+o.chars=chars
+o
+}
+/// The same with a synthetic bold and italic (`std.glyph` smears the coverage to the right and shears it about the baseline: the exact integer rules are
+/// in `siq topic font`); give a real bold or italic font to `build` instead and leave both off.
+pub fn with_style(self,bold:Bool,italic:Bool)->glyph.Opts{
+var o=self
+o.bold=bold
+o.italic=italic
+o
+}
+/// The same with the kerning of the font's pairs (in whole pixels) in the layout.
+pub fn with_kerning(self,on:Bool)->glyph.Opts{
+var o=self
+o.kerning=on
+o
 }
 }
 /// The code points `lo` to `hi` (included).
@@ -116,6 +138,34 @@ out
 fn round_i(v:Float)->Int{
 (v+0.5).floor().to[Int]()
 }
+// `a` divided by `b` (above 0), rounded down: `/` rounds toward 0.
+fn floor_div(a:Int,b:Int)->Int{
+if a>=0{
+a/b
+}else{
+-((-a+b-1)/b)
+}
+}
+// How many pixels the synthetic bold smears each glyph to the right (and widens its advance by).
+fn bold_px(size:Int)->Int{
+(size+11)/12
+}
+// The key of a pair of code points in the kerning table.
+fn pair_key(a:Int,b:Int)->Int{
+a*2097152+b
+}
+// The kerning of `a`, `b` in whole pixels (the font's units rounded half up), 0 for characters that do not exist.
+fn kern_px(font:gfx.Font,a:Int,b:Int,size:Int,upem:Int)->Int{
+match Char.try_from_code(a){
+some(ca)=>{
+match Char.try_from_code(b){
+some(cb)=>glyph.floor_div(2*font.kerning(ca,cb)*size+upem,2*upem)
+none=>0
+}
+}
+none=>0
+}
+}
 // What is cut from one glyph: its code, the coverage plane (with the outline's margin), the offset from the pen and the advance.
 struct Cut{
 code:Int
@@ -124,9 +174,144 @@ ox:Int
 oy:Int
 adv:Int
 }
-/// A glyph atlas: the glyphs (`glyphs`, sorted by code), the planes `fill` (the glyphs) and `edge` (the glyphs grown by `outline`; empty without an
-/// outline) of `w` by `h` pixels with one channel of coverage 0 to 255, and the vertical metrics in pixels: `ascent` and `descent` (positive) of the
-/// font, `line` between two baselines.
+// The coverage `al` (`cw` by `chh`) with each pixel the sum of itself and the `k` pixels to its left (at most 255): the synthetic bold.
+fn smear(al:List[Int],cw:Int,chh:Int,k:Int)->List[Int]{
+var out:List[Int]=[]
+for y in 0..chh{
+for x in 0..cw{
+var s=0
+for i in 0..=k{
+if x-i>=0{
+s+=al[y*cw+x-i]
+}
+}
+out.push(math.min(255,s))
+}
+}
+out
+}
+// The coverage `al` sheared about the row `base` (the baseline): a row whose middle is `d` pixels above it moves `d / 4` pixels to the right, in
+// eighths of a pixel with the two pixels it falls between mixed (the synthetic italic).
+fn shear(al:List[Int],cw:Int,chh:Int,base:Int)->List[Int]{
+var out:List[Int]=[]
+for y in 0..chh{
+let e=2*(base-y)-1
+let i=e>>3
+let f=e-(i<<3)
+for x in 0..cw{
+let a0=if x-i>=0 and x-i<cw{al[y*cw+x-i]}else{0}
+let a1=if x-i-1>=0 and x-i-1<cw{al[y*cw+x-i-1]}else{0}
+out.push(((8-f)*a0+f*a1+4)>>3)
+}
+}
+out
+}
+// The glyph for `code` as `build` cuts it: drawn by the coverage rasterizer at the pixel grid on a cell with margins, made bold and italic when asked,
+// cut to its ink and grown by the outline's margin `r` (the plane is 0 by 0 for a blank glyph).
+fn cut_glyph(font:gfx.Font,code:Int,size:Int,r:Int,asc:Int,desc:Int,bold:Bool,italic:Bool)->glyph.Cut{
+let upem=font.units_per_em()
+let sz=size.to[Float]()
+let m=size/2+r+2
+let ch=Char.from_code(code)
+let bk=if bold{glyph.bold_px(size)}else{0}
+let adv=(font.advance_units(ch)*size+upem/2)/upem+bk
+let cw=adv+2*m
+let chh=asc+desc+2*m
+var cv=gfx.Canvas.new(cw,chh)
+let _w=cv.text(font,sz,m.to[Float](),(m+asc).to[Float](),"{ch}",gfx.Color.rgb(255,255,255))
+let px=cv.pixels()
+var al:List[Int]=[]
+for i in 0..cw*chh{
+al.push((px[i].to[Int]()>>24)&255)
+}
+if bold{
+al=glyph.smear(al,cw,chh,bk)
+}
+if italic{
+al=glyph.shear(al,cw,chh,m+asc)
+}
+var x0=cw
+var x1=-1
+var y0=chh
+var y1=-1
+for y in 0..chh{
+for x in 0..cw{
+if al[y*cw+x]>0{
+x0=math.min(x0,x)
+x1=math.max(x1,x)
+y0=math.min(y0,y)
+y1=math.max(y1,y)
+}
+}
+}
+if x1<0{
+return glyph.Cut{code:code,plane:plane.Plane.new(0,0,1),ox:0,oy:0,adv:adv}
+}
+var g:plane.Plane[U8]=plane.Plane.new(x1-x0+1+2*r,y1-y0+1+2*r,1)
+for y in y0..=y1{
+for x in x0..=x1{
+let a=al[y*cw+x]
+if a>0{
+g.seti(x-x0+r,y-y0+r,0,a)
+}
+}
+}
+glyph.Cut{code:code,plane:g,ox:x0-m-r,oy:y0-(m+asc)-r,adv:adv}
+}
+// The vertical metrics of `font` at `size` pixels: ascent, descent, line.
+fn metrics(font:gfx.Font,size:Int)->(Int,Int,Int){
+let sz=size.to[Float]()
+let asc=glyph.round_i(font.ascent(sz))
+let desc=glyph.round_i(font.descent(sz))
+(asc,desc,math.max(glyph.round_i(font.line_height(sz)),asc+desc))
+}
+/// The shape of a dynamic atlas (`Atlas.dynamic`): `cols` glyph cells in a row, `rows` rows to begin with and at most `max_rows` (rows are added at the bottom
+/// when the atlas is full, so the glyphs keep their places), and `evict`: when there is no room for more rows, the least recently used glyph gives its cell
+/// (else the new glyph stays out).
+pub struct Dyn{
+pub cols:Int
+pub rows:Int
+pub max_rows:Int
+pub evict:Bool
+}
+impl glyph.Dyn{
+/// 16 cells in a row, 2 rows to begin with, at most 16, evicting.
+pub fn new()->glyph.Dyn{
+glyph.Dyn{cols:16,rows:2,max_rows:16,evict:true}
+}
+/// The same with `cols` cells in a row and `rows` rows at the start, growing to `max_rows`.
+pub fn with_grid(self,cols:Int,rows:Int,max_rows:Int)->glyph.Dyn{
+var d=self
+d.cols=cols
+d.rows=rows
+d.max_rows=max_rows
+d
+}
+/// The same with eviction on or off.
+pub fn with_evict(self,evict:Bool)->glyph.Dyn{
+var d=self
+d.evict=evict
+d
+}
+}
+// The cells of a dynamic atlas: `cols` by `rows` of `cw` by `ch` pixels (the last pixel of each is empty), who sits in each (`owner`, -1 for free), when it was last
+// used (`stamp`, from `tick`, which counts every glyph a `prepare` looks at) and the cell of each code.
+struct Grid{
+cols:Int
+cw:Int
+ch:Int
+rows:Int
+max_rows:Int
+evict:Bool
+tick:Int
+owner:List[Int]
+stamp:List[Int]
+slot_of:Map[Int,Int]
+}
+/// A glyph atlas: the glyphs (`glyphs`, sorted by code; in a dynamic atlas in the order they came), the planes `fill` (the glyphs) and `edge` (the glyphs grown by
+/// `outline`; empty without an outline) of `w` by `h` pixels with one channel of coverage 0 to 255, and the vertical metrics in pixels: `ascent` and `descent`
+/// (positive) of the font, `line` between two baselines. `bold` and `italic` say the glyphs are the synthetic styles, `kerned` that the layout kerns pairs,
+/// `generation` counts the changes of a dynamic atlas's planes (what to upload again).
 pub struct Atlas{
 pub size:Int
 pub ascent:Int
@@ -138,8 +323,14 @@ pub h:Int
 pub fill:plane.Plane[U8]
 pub edge:plane.Plane[U8]
 pub glyphs:List[glyph.Glyph]
+pub bold:Bool
+pub italic:Bool
+pub kerned:Bool
+pub generation:Int
 priv index:Map[Int,Int]
-priv fallback:Int
+priv kern:Map[Int,Int]
+priv font:Opt[gfx.Font]
+priv grid:Opt[glyph.Grid]
 }
 /// A glyph of a laid-out text: the rectangle `sx`, `sy`, `sw`, `sh` of the atlas copied, with every pixel `scale` times as large, to `dx`, `dy`
 /// (`w` by `h` pixels) of the surface.
@@ -166,11 +357,8 @@ return err("glyph: the outline {o.outline} is not in 0..=8")
 }
 let r=o.outline
 let size=o.size
-let sz=size.to[Float]()
 let upem=font.units_per_em()
-let asc=glyph.round_i(font.ascent(sz))
-let desc=glyph.round_i(font.descent(sz))
-let line=math.max(glyph.round_i(font.line_height(sz)),asc+desc)
+let(asc,desc,line)=glyph.metrics(font,size)
 var codes=if o.chars.is_empty(){glyph.latin()}else{o.chars}
 codes.push(32)
 var seen:Set[Int]=Set.new()
@@ -189,45 +377,9 @@ set.push(c)
 none=>{}
 }
 }
-let m=size/2+r+2
-let white=gfx.Color.rgb(255,255,255)
 var cuts:List[glyph.Cut]=[]
 for c in set{
-let ch=Char.from_code(c)
-let adv=(font.advance_units(ch)*size+upem/2)/upem
-let cw=adv+2*m
-let chh=asc+desc+2*m
-var cv=gfx.Canvas.new(cw,chh)
-let _w=cv.text(font,sz,m.to[Float](),(m+asc).to[Float](),"{ch}",white)
-let px=cv.pixels()
-var x0=cw
-var x1=-1
-var y0=chh
-var y1=-1
-for y in 0..chh{
-for x in 0..cw{
-if (px[y*cw+x].to[Int]()>>24)&255>0{
-x0=math.min(x0,x)
-x1=math.max(x1,x)
-y0=math.min(y0,y)
-y1=math.max(y1,y)
-}
-}
-}
-if x1<0{
-cuts.push(glyph.Cut{code:c,plane:plane.Plane.new(0,0,1),ox:0,oy:0,adv:adv})
-continue
-}
-var g:plane.Plane[U8]=plane.Plane.new(x1-x0+1+2*r,y1-y0+1+2*r,1)
-for y in y0..=y1{
-for x in x0..=x1{
-let a=(px[y*cw+x].to[Int]()>>24)&255
-if a>0{
-g.seti(x-x0+r,y-y0+r,0,a)
-}
-}
-}
-cuts.push(glyph.Cut{code:c,plane:g,ox:x0-m-r,oy:y0-(m+asc)-r,adv:adv})
+cuts.push(glyph.cut_glyph(font,c,size,r,asc,desc,o.bold,o.italic))
 }
 var sizes:List[(Int,Int)]=[]
 var slot:List[Int]=[]
@@ -250,7 +402,6 @@ edge=plane.Plane.new(lw,lh,1)
 let offs=glyph.disc(r)
 var glyphs:List[glyph.Glyph]=[]
 var index:Map[Int,Int]=Map.new()
-var fallback=-1
 for i in 0..cuts.len(){
 let c=cuts[i]
 var gx=0
@@ -266,12 +417,213 @@ edge.blit(d,0,0,d.w,d.h,gx,gy)
 }
 }
 index.insert(c.code,i)
-if c.code==63{
-fallback=i
-}
 glyphs.push(glyph.Glyph{code:c.code,x:gx,y:gy,w:c.plane.w,h:c.plane.h,ox:c.ox,oy:c.oy,adv:c.adv})
 }
-ok(glyph.Atlas{size:size,ascent:asc,descent:desc,line:line,outline:r,w:lw,h:lh,fill:fill,edge:edge,glyphs:glyphs,index:index,fallback:fallback})
+var kern:Map[Int,Int]=Map.new()
+if o.kerning{
+for a in set{
+for b in set{
+let k=glyph.kern_px(font,a,b,size,upem)
+if k!=0{
+kern.insert(glyph.pair_key(a,b),k)
+}
+}
+}
+}
+ok(glyph.Atlas{size:size,ascent:asc,descent:desc,line:line,outline:r,w:lw,h:lh,fill:fill,edge:edge,glyphs:glyphs,bold:o.bold,italic:o.italic,kerned:o.kerning,generation:0,index:index,kern:kern,font:none,grid:none})
+}
+/// A dynamic atlas: it starts with the glyphs of `o.chars` (and the `?` and the space) and `prepare` adds the glyphs of a text before it is laid out or drawn.
+/// Every glyph has a cell of the same size (about 1.25 times the em wide and the font's height tall, a larger ink is cut at the cell), in the order of the
+/// cells (row after row); when all are used a row is added at the bottom (up to `d.max_rows`: the plane grows, no glyph moves) and then, with `d.evict`, the
+/// least recently used glyph is replaced. The same texts in the same order give the same planes on every target. `err` for a size, outline or grid out of range.
+pub fn dynamic(font:gfx.Font,o:glyph.Opts,d:glyph.Dyn)->Res[glyph.Atlas,Str]{
+if o.size<1 or o.size>256{
+return err("glyph: the size {o.size} is not in 1..=256")
+}
+if o.outline<0 or o.outline>8{
+return err("glyph: the outline {o.outline} is not in 0..=8")
+}
+if d.cols<1 or d.cols>256 or d.rows<1 or d.max_rows<d.rows or d.max_rows>4096{
+return err("glyph: the grid {d.cols} by {d.rows} to {d.max_rows} rows is out of range")
+}
+let size=o.size
+let r=o.outline
+let(asc,desc,line)=glyph.metrics(font,size)
+let bk=if o.bold{glyph.bold_px(size)}else{0}
+let it=if o.italic{size/4+1}else{0}
+let cw=size+size/4+2*r+bk+it+2
+let ch=asc+desc+2*r+(size+7)/8+2
+let w=d.cols*cw
+let h=d.rows*ch
+var owner:List[Int]=[]
+var stamp:List[Int]=[]
+for _i in 0..d.cols*d.rows{
+owner.push(-1)
+stamp.push(0)
+}
+let grid=glyph.Grid{cols:d.cols,cw:cw,ch:ch,rows:d.rows,max_rows:d.max_rows,evict:d.evict,tick:0,owner:owner,stamp:stamp,slot_of:Map.new()}
+var edge:plane.Plane[U8]=plane.Plane.new(0,0,1)
+if r>0{
+edge=plane.Plane.new(w,h,1)
+}
+var a=glyph.Atlas{size:size,ascent:asc,descent:desc,line:line,outline:r,w:w,h:h,fill:plane.Plane.new(w,h,1),edge:edge,glyphs:[],bold:o.bold,italic:o.italic,kerned:o.kerning,generation:0,index:Map.new(),kern:Map.new(),font:some(font),grid:some(grid)}
+let _n=a.prepare_codes([63,32])
+let _m=a.prepare_codes(o.chars)
+ok(a)
+}
+/// The width and height in pixels of one cell of a dynamic atlas (0, 0 for one made by `build`).
+pub fn cell(self)->(Int,Int){
+match self.grid{
+some(g)=>(g.cw,g.ch)
+none=>(0,0)
+}
+}
+/// Makes the glyphs of the text `s` ready in a dynamic atlas (a call on one made by `build` does nothing) and gives how many were drawn anew. Each glyph the text
+/// uses becomes the most recently used one, in the order of its first appearance; a glyph that is missing takes a free cell, else a new row, else (when
+/// evicting) the cell of the least recently used glyph that this text does not use. A text with more different glyphs than the atlas can hold leaves the last ones
+/// out (drawn as `?`). The planes and `generation` change only when a glyph was added. Call it before `quads` or `draw` with the same text.
+pub fn prepare(mut self,s:Str)->Int{
+var codes:List[Int]=[]
+for c in s.chars(){
+codes.push(c.code())
+}
+self.prepare_codes(codes)
+}
+/// `prepare` for the code points `codes`.
+pub fn prepare_codes(mut self,codes:List[Int])->Int{
+var g=match self.grid{
+some(v)=>v
+none=>{
+return 0
+}
+}
+let font=self.font.unwrap()
+let upem=font.units_per_em()
+let r=self.outline
+self.grid=none
+let start=g.tick
+var seen:Set[Int]=Set.new()
+let offs=glyph.disc(r)
+let zero=0.to[U8]()
+var added=0
+var prev=-1
+for code in codes{
+if self.kerned and prev>=32 and code>=32{
+let key=glyph.pair_key(prev,code)
+if not self.kern.contains(key){
+self.kern.insert(key,glyph.kern_px(font,prev,code,self.size,upem))
+}
+}
+prev=if code<32{-1}else{code}
+if code<32 or seen.contains(code){
+continue
+}
+seen.insert(code)
+g.tick+=1
+if self.index.contains(code){
+match g.slot_of.get(code){
+some(s)=>{
+g.stamp[s]=g.tick
+}
+none=>{}
+}
+continue
+}
+var has=code==32
+match Char.try_from_code(code){
+some(ch)=>{
+if font.has(ch){
+has=true
+}
+}
+none=>{}
+}
+if not has{
+continue
+}
+var cut=glyph.cut_glyph(font,code,self.size,r,self.ascent,self.descent,self.bold,self.italic)
+if cut.plane.w==0{
+self.index.insert(code,self.glyphs.len())
+self.glyphs.push(glyph.Glyph{code:code,x:0,y:0,w:0,h:0,ox:0,oy:0,adv:cut.adv})
+added+=1
+continue
+}
+let pw=math.min(cut.plane.w,g.cw-1)
+let ph=math.min(cut.plane.h,g.ch-1)
+if pw<cut.plane.w or ph<cut.plane.h{
+cut.plane=cut.plane.crop(0,0,pw,ph)
+}
+var slot=-1
+for s in 0..g.owner.len(){
+if g.owner[s]<0{
+slot=s
+break
+}
+}
+if slot<0 and g.rows<g.max_rows{
+let rows=math.min(g.max_rows,g.rows*2)
+let old=self.h
+self.h=rows*g.ch
+var nf:plane.Plane[U8]=plane.Plane.new(self.w,self.h,1)
+nf.blit(self.fill,0,0,self.w,old,0,0)
+self.fill=nf
+if r>0{
+var ne:plane.Plane[U8]=plane.Plane.new(self.w,self.h,1)
+ne.blit(self.edge,0,0,self.w,old,0,0)
+self.edge=ne
+}
+slot=g.owner.len()
+for _k in 0..(rows-g.rows)*g.cols{
+g.owner.push(-1)
+g.stamp.push(0)
+}
+g.rows=rows
+}
+if slot<0 and g.evict{
+var best=-1
+for s in 0..g.owner.len(){
+if g.owner[s]!=63 and g.stamp[s]<=start and(best<0 or g.stamp[s]<g.stamp[best]){
+best=s
+}
+}
+if best>=0{
+slot=best
+let gone=g.owner[best]
+let gi=self.index[gone]
+let last=self.glyphs.len()-1
+if gi!=last{
+self.glyphs[gi]=self.glyphs[last]
+self.index.insert(self.glyphs[gi].code,gi)
+}
+let _p=self.glyphs.pop()
+let _q=self.index.remove(gone)
+let _s=g.slot_of.remove(gone)
+}
+}
+if slot<0{
+continue
+}
+let x=(slot%g.cols)*g.cw
+let y=(slot/g.cols)*g.ch
+self.fill.fill_rect(x,y,g.cw,g.ch,zero)
+self.fill.blit(cut.plane,0,0,pw,ph,x,y)
+if r>0{
+self.edge.fill_rect(x,y,g.cw,g.ch,zero)
+let d=glyph.dilate(cut.plane,offs)
+self.edge.blit(d,0,0,d.w,d.h,x,y)
+}
+g.owner[slot]=code
+g.stamp[slot]=g.tick
+g.slot_of.insert(code,slot)
+self.index.insert(code,self.glyphs.len())
+self.glyphs.push(glyph.Glyph{code:code,x:x,y:y,w:pw,h:ph,ox:cut.ox,oy:cut.oy,adv:cut.adv})
+added+=1
+}
+self.grid=some(g)
+if added>0{
+self.generation+=1
+}
+added
 }
 /// The number of glyphs.
 pub fn len(self)->Int{
@@ -285,7 +637,12 @@ self.index.contains(code)
 fn find(self,code:Int)->Int{
 match self.index.get(code){
 some(i)=>i
-none=>self.fallback
+none=>{
+match self.index.get(63){
+some(j)=>j
+none=>-1
+}
+}
 }
 }
 /// The glyph for the character with code `code` (the `?` for one the atlas lacks), or none without a `?`.
@@ -311,16 +668,28 @@ return self.glyphs[self.index[32]].adv
 }
 self.glyphs[i].adv
 }
+/// The kerning in pixels between `a` and the character `b` that follows it (negative: closer); 0 when the atlas does not kern (`Opts.with_kerning`), for a
+/// control character and for a pair the font does not kern (in a dynamic atlas: one that no `prepare` has seen).
+pub fn kern(self,a:Int,b:Int)->Int{
+if not self.kerned or a<32 or b<32{
+return 0
+}
+self.kern.get(glyph.pair_key(a,b)).unwrap_or(0)
+}
 /// The width of the text `s` in pixels at scale 1: its widest line (lines end at `\n`).
 pub fn width(self,s:Str)->Int{
 var best=0
 var cur=0
+var prev=-1
 for c in s.chars(){
-if c.code()==10{
+let code=c.code()
+if code==10{
 best=math.max(best,cur)
 cur=0
+prev=-1
 }else{
-cur+=self.advance(c.code())
+cur+=self.kern(prev,code)+self.advance(code)
+prev=if code<32{-1}else{code}
 }
 }
 math.max(best,cur)
@@ -393,8 +762,10 @@ off=st.width-lw
 }
 var pen=x+off
 let base=top+self.ascent*k
+var prev=-1
 for ch in line.chars(){
 let code=ch.code()
+pen+=self.kern(prev,code)*k
 let i=if code<32{-1}else{self.find(code)}
 if i>=0{
 let g=self.glyphs[i]
@@ -403,19 +774,115 @@ out.push(glyph.Quad{code:g.code,dx:pen+g.ox*k,dy:base+g.oy*k,w:g.w*k,h:g.h*k,sx:
 }
 }
 pen+=self.advance(code)*k
+prev=if code<32{-1}else{code}
 }
 top+=self.line*k
 }
 out
 }
-/// The atlas as text: a line `size ascent descent line outline w h`, then a line `code x y w h ox oy adv` for each glyph.
+/// The atlas as text: a line `size ascent descent line outline w h`, then a line `code x y w h ox oy adv` for each glyph (by code).
 pub fn to_text(self)->Str{
 var out="{self.size} {self.ascent} {self.descent} {self.line} {self.outline} {self.w} {self.h}\n"
-for g in self.glyphs{
+var order:List[(Int,Int)]=[]
+for i in 0..self.glyphs.len(){
+order.push((self.glyphs[i].code,i))
+}
+for o in order.sorted(){
+let g=self.glyphs[o.1]
 out=out+"{g.code} {g.x} {g.y} {g.w} {g.h} {g.ox} {g.oy} {g.adv}\n"
 }
 out
 }
+/// The kerning pairs as text: a line `a b pixels` for each pair (`a` and `b` code points) with a value other than 0, by `a`, then `b` (empty without kerning).
+pub fn kern_text(self)->Str{
+var keys:List[Int]=[]
+for k in self.kern.keys(){
+if self.kern[k]!=0{
+keys.push(k)
+}
+}
+var out=""
+for k in keys.sorted(){
+out=out+"{k/2097152} {k%2097152} {self.kern[k]}\n"
+}
+out
+}
+/// An atlas from the parts `to_text`, `kern_text` and the planes `fill` and `edge` of another (what `std.glyph_bake` stores), with the styles it was built with:
+/// no font is needed to draw. `err` says what is wrong (a missing line, a glyph outside the planes, no space).
+pub fn from_parts(table:Str,kern:Str,bold:Bool,italic:Bool,kerned:Bool,fill:plane.Plane[U8],edge:plane.Plane[U8])->Res[glyph.Atlas,Str]{
+let lines=glyph.split_on(table,10)
+let head=glyph.ints_of(lines[0])
+if head.len()!=7{
+return err("glyph: the first line of the table is `size ascent descent line outline w h`")
+}
+if head[0]<1 or head[0]>256 or head[4]<0 or head[4]>8{
+return err("glyph: the size or the outline of the table is out of range")
+}
+if head[5]!=fill.w or head[6]!=fill.h or fill.n!=1{
+return err("glyph: the fill plane is not {head[5]} by {head[6]} with one channel")
+}
+if head[4]>0 and(edge.w!=fill.w or edge.h!=fill.h or edge.n!=1){
+return err("glyph: the edge plane does not match the fill plane")
+}
+var glyphs:List[glyph.Glyph]=[]
+var index:Map[Int,Int]=Map.new()
+for i in 1..lines.len(){
+if lines[i].is_empty(){
+continue
+}
+let v=glyph.ints_of(lines[i])
+if v.len()!=8{
+return err("glyph: line {i + 1} of the table is `code x y w h ox oy adv`")
+}
+if v[0]<32 or index.contains(v[0]) or v[3]<0 or v[4]<0 or v[1]<0 or v[2]<0 or v[1]+v[3]>fill.w or v[2]+v[4]>fill.h{
+return err("glyph: line {i + 1} of the table is a glyph that does not fit the planes")
+}
+index.insert(v[0],glyphs.len())
+glyphs.push(glyph.Glyph{code:v[0],x:v[1],y:v[2],w:v[3],h:v[4],ox:v[5],oy:v[6],adv:v[7]})
+}
+if not index.contains(32){
+return err("glyph: the table has no space")
+}
+var km:Map[Int,Int]=Map.new()
+for l in glyph.split_on(kern,10){
+if l.is_empty(){
+continue
+}
+let v=glyph.ints_of(l)
+if v.len()!=3{
+return err("glyph: a kerning line is `a b pixels`")
+}
+km.insert(glyph.pair_key(v[0],v[1]),v[2])
+}
+ok(glyph.Atlas{size:head[0],ascent:head[1],descent:head[2],line:head[3],outline:head[4],w:head[5],h:head[6],fill:fill,edge:edge,glyphs:glyphs,bold:bold,italic:italic,kerned:kerned,generation:0,index:index,kern:km,font:none,grid:none})
+}
+}
+// The whole numbers in `s` (digits, a minus sign in front), separated by anything else.
+fn ints_of(s:Str)->List[Int]{
+var out:List[Int]=[]
+var cur=0
+var neg=false
+var inside=false
+for c in s.chars(){
+let k=c.code()
+if k>=48 and k<=57{
+cur=cur*10+(k-48)
+inside=true
+}else if k==45 and not inside{
+neg=true
+}else{
+if inside{
+out.push(if neg{-cur}else{cur})
+}
+cur=0
+neg=false
+inside=false
+}
+}
+if inside{
+out.push(if neg{-cur}else{cur})
+}
+out
 }
 // `s` cut at the character with code `sep` (the pieces between, empty ones too).
 fn split_on(s:Str,sep:Int)->List[Str]{
@@ -567,7 +1034,7 @@ let den=oa*255
 let cs=[color.r,color.g,color.b]
 for c in 0..3{
 let num=cs[c]*sa*255+p.at(x,y,c)*da*(255-sa)
-p.seti(x,y,c,(num+den/2)/den)
+p.seti(x,y,c,math.min(255,(num+den/2)/den))
 }
 p.seti(x,y,3,oa)
 }
@@ -594,4 +1061,467 @@ a.measure(s,st).0
 /// `draw_plane_with` in plain `color`.
 pub fn draw_plane(mut p:plane.Plane[U8],a:glyph.Atlas,x:Int,y:Int,s:Str,color:gfx.Color)->Int{
 glyph.draw_plane_with(mut p,a,x,y,s,glyph.Style.new(color))
+}
+/// The faces of a family of atlases.
+@derive(Eq,Show)
+pub enum Face{
+Regular
+Bold
+Italic
+BoldItalic
+}
+fn face_of(i:Int)->glyph.Face{
+if i==0{
+glyph.Face.Regular
+}else if i==1{
+glyph.Face.Bold
+}else if i==2{
+glyph.Face.Italic
+}else{
+glyph.Face.BoldItalic
+}
+}
+/// A piece of text in one face and, when `tinted`, in its own colour (else the colour of the style).
+pub struct Run{
+pub text:Str
+pub face:glyph.Face
+pub color:gfx.Color
+pub tinted:Bool
+}
+impl glyph.Run{
+/// `text` in the regular face and the colour of the style.
+pub fn new(text:Str)->glyph.Run{
+glyph.Run{text:text,face:glyph.Face.Regular,color:gfx.Color.rgb(255,255,255),tinted:false}
+}
+/// The same bold (bold italic after `italic`).
+pub fn bold(self)->glyph.Run{
+var r=self
+r.face=if r.face==glyph.Face.Italic or r.face==glyph.Face.BoldItalic{glyph.Face.BoldItalic}else{glyph.Face.Bold}
+r
+}
+/// The same italic (bold italic after `bold`).
+pub fn italic(self)->glyph.Run{
+var r=self
+r.face=if r.face==glyph.Face.Bold or r.face==glyph.Face.BoldItalic{glyph.Face.BoldItalic}else{glyph.Face.Italic}
+r
+}
+/// The same in the face `f`.
+pub fn with_face(self,f:glyph.Face)->glyph.Run{
+var r=self
+r.face=f
+r
+}
+/// The same in colour `c`.
+pub fn with_color(self,c:gfx.Color)->glyph.Run{
+var r=self
+r.color=c
+r.tinted=true
+r
+}
+}
+/// A glyph of a laid-out run text: the `quad`, the `face` whose atlas it is cut from, the index of its run and the colour of its fill.
+pub struct RunQuad{
+pub quad:glyph.Quad
+pub face:glyph.Face
+pub run:Int
+pub color:gfx.Color
+}
+// One character of the runs: its code, the face index (of the atlas that has it) and its run.
+struct Item{
+code:Int
+fi:Int
+run:Int
+}
+// The pieces of `items` between the items with code `sep`.
+fn split_items(items:List[glyph.Item],sep:Int)->List[List[glyph.Item]]{
+var out:List[List[glyph.Item]]=[]
+var cur:List[glyph.Item]=[]
+for it in items{
+if it.code==sep{
+out.push(cur)
+cur=[]
+}else{
+cur.push(it)
+}
+}
+out.push(cur)
+out
+}
+// The words of a line (between the spaces) and the space before each word after the first.
+fn words_of(items:List[glyph.Item])->(List[List[glyph.Item]],List[glyph.Item]){
+var words:List[List[glyph.Item]]=[]
+var seps:List[glyph.Item]=[]
+var cur:List[glyph.Item]=[]
+for it in items{
+if it.code==32{
+words.push(cur)
+seps.push(it)
+cur=[]
+}else{
+cur.push(it)
+}
+}
+words.push(cur)
+(words,seps)
+}
+fn cat_items(a:List[glyph.Item],mid:glyph.Item,b:List[glyph.Item])->List[glyph.Item]{
+var out:List[glyph.Item]=[]
+for x in a{
+out.push(x)
+}
+out.push(mid)
+for x in b{
+out.push(x)
+}
+out
+}
+/// Atlases of one size in the faces of a family: text in `Run`s that change face and colour inside a line, wrapped and aligned as one text. A face with no
+/// atlas is drawn with the nearest one (bold italic: bold, else italic, else regular). Kerning is between glyphs of one face.
+pub struct Family{
+pub regular:glyph.Atlas
+pub bold:Opt[glyph.Atlas]
+pub italic:Opt[glyph.Atlas]
+pub bold_italic:Opt[glyph.Atlas]
+}
+impl glyph.Family{
+/// A family of one atlas.
+pub fn new(regular:glyph.Atlas)->glyph.Family{
+glyph.Family{regular:regular,bold:none,italic:none,bold_italic:none}
+}
+/// The same with the atlas `a` for the face `f` (an atlas built from a real bold or italic font, or `Opts.with_style`).
+pub fn with_atlas(self,f:glyph.Face,a:glyph.Atlas)->glyph.Family{
+var fam=self
+if f==glyph.Face.Regular{
+fam.regular=a
+}else if f==glyph.Face.Bold{
+fam.bold=some(a)
+}else if f==glyph.Face.Italic{
+fam.italic=some(a)
+}else{
+fam.bold_italic=some(a)
+}
+fam
+}
+/// The four faces of `font` at `o.size`: the regular one and the synthetic bold, italic and bold italic (`o.bold` and `o.italic` are ignored).
+pub fn build(font:gfx.Font,o:glyph.Opts)->Res[glyph.Family,Str]{
+let reg=glyph.Atlas.build(font,o.with_style(false,false))?
+let b=glyph.Atlas.build(font,o.with_style(true,false))?
+let i=glyph.Atlas.build(font,o.with_style(false,true))?
+let bi=glyph.Atlas.build(font,o.with_style(true,true))?
+ok(glyph.Family{regular:reg,bold:some(b),italic:some(i),bold_italic:some(bi)})
+}
+/// The same as dynamic atlases (`Atlas.dynamic`): call `prepare` with the runs before laying them out.
+pub fn dynamic(font:gfx.Font,o:glyph.Opts,d:glyph.Dyn)->Res[glyph.Family,Str]{
+let reg=glyph.Atlas.dynamic(font,o.with_style(false,false),d)?
+let b=glyph.Atlas.dynamic(font,o.with_style(true,false),d)?
+let i=glyph.Atlas.dynamic(font,o.with_style(false,true),d)?
+let bi=glyph.Atlas.dynamic(font,o.with_style(true,true),d)?
+ok(glyph.Family{regular:reg,bold:some(b),italic:some(i),bold_italic:some(bi)})
+}
+// The index of the face whose atlas draws `f`.
+fn resolve(self,f:glyph.Face)->Int{
+if f==glyph.Face.Bold{
+return if self.bold.is_some(){1}else{0}
+}
+if f==glyph.Face.Italic{
+return if self.italic.is_some(){2}else{0}
+}
+if f==glyph.Face.BoldItalic{
+if self.bold_italic.is_some(){
+return 3
+}
+if self.bold.is_some(){
+return 1
+}
+if self.italic.is_some(){
+return 2
+}
+}
+0
+}
+fn at(self,fi:Int)->glyph.Atlas{
+if fi==1{
+return self.bold.unwrap()
+}
+if fi==2{
+return self.italic.unwrap()
+}
+if fi==3{
+return self.bold_italic.unwrap()
+}
+self.regular
+}
+fn has_face(self,fi:Int)->Bool{
+if fi==1{
+return self.bold.is_some()
+}
+if fi==2{
+return self.italic.is_some()
+}
+if fi==3{
+return self.bold_italic.is_some()
+}
+true
+}
+/// The atlas that draws the face `f`.
+pub fn atlas(self,f:glyph.Face)->glyph.Atlas{
+self.at(self.resolve(f))
+}
+/// The largest ascent of the atlases.
+pub fn ascent(self)->Int{
+var m=self.regular.ascent
+for fi in 1..4{
+if self.has_face(fi){
+m=math.max(m,self.at(fi).ascent)
+}
+}
+m
+}
+/// The largest line height of the atlases.
+pub fn line(self)->Int{
+var m=self.regular.line
+for fi in 1..4{
+if self.has_face(fi){
+m=math.max(m,self.at(fi).line)
+}
+}
+m
+}
+/// Makes the glyphs of the runs ready in the dynamic atlases (`Atlas.prepare` of the text of each face); gives how many were drawn anew.
+pub fn prepare(mut self,runs:List[glyph.Run])->Int{
+var n=0
+for fi in 0..4{
+if not self.has_face(fi){
+continue
+}
+var text=""
+for r in runs{
+if self.resolve(r.face)==fi{
+text=text+r.text
+}
+}
+if text.is_empty(){
+continue
+}
+if fi==0{
+n+=self.regular.prepare(text)
+}else if fi==1{
+var a=self.bold.unwrap()
+n+=a.prepare(text)
+self.bold=some(a)
+}else if fi==2{
+var a=self.italic.unwrap()
+n+=a.prepare(text)
+self.italic=some(a)
+}else{
+var a=self.bold_italic.unwrap()
+n+=a.prepare(text)
+self.bold_italic=some(a)
+}
+}
+n
+}
+// The characters of the runs (a `\r` is dropped).
+fn items(self,runs:List[glyph.Run])->List[glyph.Item]{
+var out:List[glyph.Item]=[]
+for k in 0..runs.len(){
+let fi=self.resolve(runs[k].face)
+for c in runs[k].text.chars(){
+if c.code()!=13{
+out.push(glyph.Item{code:c.code(),fi:fi,run:k})
+}
+}
+}
+out
+}
+// The width of a line of items at scale 1.
+fn item_width(self,items:List[glyph.Item])->Int{
+var w=0
+for k in 0..items.len(){
+let it=items[k]
+let a=self.at(it.fi)
+if k>0 and items[k-1].fi==it.fi{
+w+=a.kern(items[k-1].code,it.code)
+}
+w+=a.advance(it.code)
+}
+w
+}
+fn wrap_items(self,items:List[glyph.Item],width:Int)->List[List[glyph.Item]]{
+var out:List[List[glyph.Item]]=[]
+for para in glyph.split_items(items,10){
+let(words,seps)=glyph.words_of(para)
+var line:List[glyph.Item]=[]
+for k in 0..words.len(){
+let word=words[k]
+let cand=if line.is_empty(){word}else{glyph.cat_items(line,seps[k-1],word)}
+if self.item_width(cand)<=width{
+line=cand
+continue
+}
+if not line.is_empty(){
+out.push(line)
+}
+line=word
+if self.item_width(line)<=width{
+continue
+}
+var cur:List[glyph.Item]=[]
+for it in line{
+var next:List[glyph.Item]=[]
+for x in cur{
+next.push(x)
+}
+next.push(it)
+if self.item_width(next)>width and not cur.is_empty(){
+out.push(cur)
+cur=[it]
+}else{
+cur=next
+}
+}
+line=cur
+}
+out.push(line)
+}
+out
+}
+fn lines_of(self,runs:List[glyph.Run],st:glyph.Style)->List[List[glyph.Item]]{
+let items=self.items(runs)
+if st.width>0{
+self.wrap_items(items,st.width/st.scale)
+}else{
+glyph.split_items(items,10)
+}
+}
+/// The width of the runs in pixels at scale 1: the widest line (lines end at `\n`).
+pub fn width(self,runs:List[glyph.Run])->Int{
+var best=0
+for l in glyph.split_items(self.items(runs),10){
+best=math.max(best,self.item_width(l))
+}
+best
+}
+/// The text of each line of the runs as `st` lays them out (the faces are not shown).
+pub fn lines(self,runs:List[glyph.Run],st:glyph.Style)->List[Str]{
+var out:List[Str]=[]
+for l in self.lines_of(runs,st){
+var s=""
+for it in l{
+s=s+"{Char.from_code(it.code)}"
+}
+out.push(s)
+}
+out
+}
+/// The size `(w, h)` of the runs laid out as `st`: the widest line and the lines' height (the largest line of the faces), at the scale of `st`.
+pub fn measure(self,runs:List[glyph.Run],st:glyph.Style)->(Int,Int){
+let ls=self.lines_of(runs,st)
+var w=0
+for l in ls{
+w=math.max(w,self.item_width(l))
+}
+(w*st.scale,ls.len()*self.line()*st.scale)
+}
+/// Where the glyphs of the runs go, as `Atlas.quads`: the lines sit on the baseline of the largest ascent.
+pub fn quads(self,runs:List[glyph.Run],x:Int,y:Int,st:glyph.Style)->List[glyph.RunQuad]{
+let k=st.scale
+let asc=self.ascent()
+let lh=self.line()
+var out:List[glyph.RunQuad]=[]
+var top=y
+for line in self.lines_of(runs,st){
+let lw=self.item_width(line)*k
+var off=0
+if st.align==glyph.Align.Center{
+off=(st.width-lw)>>1
+}else if st.align==glyph.Align.Right{
+off=st.width-lw
+}
+var pen=x+off
+let base=top+asc*k
+for j in 0..line.len(){
+let it=line[j]
+let a=self.at(it.fi)
+if j>0 and line[j-1].fi==it.fi{
+pen+=a.kern(line[j-1].code,it.code)*k
+}
+let i=if it.code<32{-1}else{a.find(it.code)}
+if i>=0{
+let g=a.glyphs[i]
+if g.w>0{
+let color=if runs[it.run].tinted{runs[it.run].color}else{st.color}
+out.push(glyph.RunQuad{quad:glyph.Quad{code:g.code,dx:pen+g.ox*k,dy:base+g.oy*k,w:g.w*k,h:g.h*k,sx:g.x,sy:g.y,sw:g.w,sh:g.h},face:glyph.face_of(it.fi),run:it.run,color:color})
+}
+}
+pen+=a.advance(it.code)*k
+}
+top+=lh*k
+}
+out
+}
+}
+// One copy of a quad's coverage in a colour: the plane, the shift of the pass and the colour.
+struct Op{
+q:glyph.Quad
+src:plane.Plane[U8]
+dx:Int
+dy:Int
+color:gfx.Color
+}
+// The copies that draw `qs`: all shadows, then all outlines, then all glyphs.
+fn family_ops(fam:glyph.Family,qs:List[glyph.RunQuad],st:glyph.Style)->List[glyph.Op]{
+var out:List[glyph.Op]=[]
+for pass in 0..3{
+if pass==0 and not st.shadow{
+continue
+}
+if pass==1 and not st.outline{
+continue
+}
+for rq in qs{
+let a=fam.atlas(rq.face)
+let edge=st.outline and a.outline>0
+if pass==1 and not edge{
+continue
+}
+if pass==0{
+out.push(glyph.Op{q:rq.quad,src:if edge{a.edge}else{a.fill},dx:st.shadow_dx,dy:st.shadow_dy,color:st.shadow_color})
+}else if pass==1{
+out.push(glyph.Op{q:rq.quad,src:a.edge,dx:0,dy:0,color:st.outline_color})
+}else{
+out.push(glyph.Op{q:rq.quad,src:a.fill,dx:0,dy:0,color:rq.color})
+}
+}
+}
+out
+}
+/// Draws the runs on the canvas `cv` as `draw_with` draws a text (with the top left corner at `x`, `y`), and gives the width of the widest line.
+pub fn draw_runs(mut cv:gfx.Canvas,fam:glyph.Family,x:Int,y:Int,runs:List[glyph.Run],st:glyph.Style)->Int{
+let qs=fam.quads(runs,x,y,st)
+let(bx0,by0,bx1,by1)=cv.clip_box()
+for op in glyph.family_ops(fam,qs,st){
+let rs=glyph.runs(op.src,op.q,st.scale,op.dx,op.dy,bx0,by0,bx1,by1)
+var i=0
+while i<rs.len(){
+cv.blend_span(rs[i],rs[i+1],rs[i+2],rs[i+3],op.color)
+i+=4
+}
+}
+fam.measure(runs,st).0
+}
+/// Draws the runs on the RGBA plane `p` as `draw_plane_with` draws a text.
+pub fn draw_runs_plane(mut p:plane.Plane[U8],fam:glyph.Family,x:Int,y:Int,runs:List[glyph.Run],st:glyph.Style)->Int{
+let qs=fam.quads(runs,x,y,st)
+for op in glyph.family_ops(fam,qs,st){
+let rs=glyph.runs(op.src,op.q,st.scale,op.dx,op.dy,0,0,p.w,p.h)
+var i=0
+while i<rs.len(){
+for k in 0..rs[i+2]{
+glyph.over8(mut p,rs[i+1]+k,rs[i],op.color,rs[i+3])
+}
+i+=4
+}
+}
+fam.measure(runs,st).0
 }

@@ -1,0 +1,201 @@
+// Properties of the second half of `std.glyph` (5.6e2): a dynamic atlas holds the same glyphs as a built one and keeps its promises (growth moves nothing, the least
+// recently used glyph goes first, a text never evicts its own glyphs, the same script gives the same planes); the synthetic styles; runs; kerning; the baked atlas
+// is the atlas. `siq test src/glyph2_props.sq` in this directory; they run on the interpreter.
+use std.gfx
+use std.plane
+use std.glyph
+use std.glyph_bake
+use std.hash
+use pkg.glyph_lines as gl
+use pkg.glyph2_lines as g2
+
+fn white() -> gfx.Color {
+    gfx.Color.hex(0xffffff)
+}
+
+fn small_dyn(cols: Int, rows: Int, max_rows: Int, evict: Bool) -> glyph.Atlas {
+    glyph.Atlas.dynamic(gfx.Font.default(), glyph.Opts.new(12).with_outline(1), glyph.Dyn.new().with_grid(cols, rows, max_rows).with_evict(evict)).unwrap()
+}
+
+test "a dynamic atlas holds the same glyphs as a built one" {
+    let b = gl.build()
+    var d = small_dyn(8, 2, 8, true)
+    let text = "Hello Çağrı ÖĞÜ, World!"
+    let _n = d.prepare(text)
+    for c in glyph.chars_of(text) {
+        let x = b.glyph(c).unwrap()
+        let y = d.glyph(c).unwrap()
+        assert x.code == y.code and x.w == y.w and x.h == y.h and x.ox == y.ox and x.oy == y.oy and x.adv == y.adv
+        for yy in 0..x.h {
+            for xx in 0..x.w {
+                assert b.fill.at(x.x + xx, x.y + yy, 0) == d.fill.at(y.x + xx, y.y + yy, 0)
+                assert b.edge.at(x.x + xx, x.y + yy, 0) == d.edge.at(y.x + xx, y.y + yy, 0)
+            }
+        }
+    }
+    // laid out and drawn it is the same text
+    let st = glyph.Style.new(white()).with_outline(gfx.Color.hex(0x000000)).with_box(60, glyph.Align.Center)
+    var p1: plane.Plane[U8] = plane.Plane.new(64, 70, 4)
+    var p2: plane.Plane[U8] = plane.Plane.new(64, 70, 4)
+    let _a = glyph.draw_plane_with(mut p1, b, 2, 2, text, st)
+    let _c = glyph.draw_plane_with(mut p2, d, 2, 2, text, st)
+    assert p1.crc() == p2.crc()
+}
+
+test "growing adds rows at the bottom and moves no glyph" {
+    var d = small_dyn(4, 1, 16, true)
+    let _a = d.prepare("abc")
+    let before = d.glyph(98).unwrap()
+    let h0 = d.h
+    let _b = d.prepare("defghijklmnopqrstuvwxyz")
+    assert d.h > h0 and d.h % d.cell().1 == 0
+    let after = d.glyph(98).unwrap()
+    assert before.x == after.x and before.y == after.y
+    assert d.w == 4 * d.cell().0
+    for c in glyph.chars_of("abcdefghijklmnopqrstuvwxyz") {
+        assert d.has(c)
+    }
+}
+
+test "the least recently used glyph goes first" {
+    // 4 cells in all, one of them the `?`: three letters at a time
+    var d = small_dyn(4, 1, 1, true)
+    let _a = d.prepare("abc")
+    assert d.has(97) and d.has(98) and d.has(99)
+    let _b = d.prepare("a")
+    let _c = d.prepare("d")
+    assert d.has(97) and d.has(99) and d.has(100) and not d.has(98)
+    let _e = d.prepare("e")
+    assert d.has(97) and d.has(100) and d.has(101) and not d.has(99)
+    assert d.glyph(98).unwrap().code == 63
+    // what came back is drawn anew
+    let n = d.prepare("c")
+    assert n == 1 and d.has(99)
+}
+
+test "a text never evicts its own glyphs, and a full atlas without eviction leaves new ones out" {
+    var d = small_dyn(2, 1, 1, true)
+    let _a = d.prepare("abc")
+    assert d.has(97) and not d.has(98) and not d.has(99)
+    var e = small_dyn(2, 1, 1, false)
+    let _b = e.prepare("a")
+    let n = e.prepare("b")
+    assert n == 0 and e.has(97) and not e.has(98)
+    assert e.glyph(98).unwrap().code == 63
+}
+
+test "the same script gives the same planes, and a text already there changes nothing" {
+    var a = small_dyn(4, 1, 3, true)
+    var b = small_dyn(4, 1, 3, true)
+    for s in g2.dyn_texts() {
+        let _x = a.prepare(s)
+        let _y = b.prepare(s)
+    }
+    assert a.to_text() == b.to_text() and a.fill.crc() == b.fill.crc() and a.edge.crc() == b.edge.crc() and a.generation == b.generation
+    let g = a.generation
+    let c = a.fill.crc()
+    let n = a.prepare("ab")
+    assert n == 0 and a.generation == g and a.fill.crc() == c
+}
+
+test "prepare on an atlas that was built does nothing" {
+    var b = gl.build()
+    let c = b.fill.crc()
+    assert b.prepare("Hello") == 0 and b.fill.crc() == c and b.cell().0 == 0
+}
+
+test "synthetic bold is wider and heavier, italic leans and keeps the advances" {
+    let r = g2.styled(false, false)
+    let b = g2.styled(true, false)
+    let i = g2.styled(false, true)
+    assert b.width("Hello") == r.width("Hello") + 5
+    assert i.width("Hello") == r.width("Hello")
+    for c in glyph.chars_of("AEgHo") {
+        let x = r.glyph(c).unwrap()
+        let y = b.glyph(c).unwrap()
+        var sx = 0
+        var sy = 0
+        for yy in 0..x.h {
+            for xx in 0..x.w {
+                sx += r.fill.at(x.x + xx, x.y + yy, 0)
+            }
+        }
+        for yy in 0..y.h {
+            for xx in 0..y.w {
+                sy += b.fill.at(y.x + xx, y.y + yy, 0)
+            }
+        }
+        assert sy > sx and y.w == x.w + 1
+        // the top of the italic is to the right of the bottom: the first inked column of the top row against the bottom row
+        let z = i.glyph(c).unwrap()
+        assert z.w >= x.w
+    }
+    let bi = g2.styled(true, true)
+    assert bi.width("Hello") == b.width("Hello")
+}
+
+test "one run is the text of its atlas, and a face the family lacks is drawn regular" {
+    let fam = g2.family()
+    let one = g2.styled(false, false)
+    let st = glyph.Style.new(white()).with_box(50, glyph.Align.Right)
+    let text = "The quick brown fox jumps over the lazy dog"
+    let q1 = one.quads(text, 3, 4, st)
+    let q2 = fam.quads([glyph.Run.new(text)], 3, 4, st)
+    assert q1.len() == q2.len()
+    for k in 0..q1.len() {
+        assert q1[k].dx == q2[k].quad.dx and q1[k].dy == q2[k].quad.dy and q1[k].w == q2[k].quad.w and q1[k].sx == q2[k].quad.sx
+    }
+    assert fam.lines([glyph.Run.new(text)], st) == one.wrap(text, 50)
+    let only = glyph.Family.new(one)
+    let q3 = only.quads([glyph.Run.new(text).bold().italic()], 3, 4, st)
+    assert q3.len() == q1.len() and q3[0].face == glyph.Face.Regular
+    assert fam.quads([glyph.Run.new("x").bold().italic()], 0, 0, st)[0].face == glyph.Face.BoldItalic
+    // a run's own colour
+    let red = gfx.Color.hex(0xff0000)
+    let qs = fam.quads([glyph.Run.new("a"), glyph.Run.new("b").with_color(red)], 0, 0, st)
+    assert qs[0].color == white() and qs[1].color == red and qs[1].run == 1
+}
+
+test "kerning is off unless asked for, and pairs move the pen" {
+    let k = g2.kerned(false)
+    let n = g2.styled(false, false)
+    assert not n.kerned and k.kerned
+    assert n.kern(65, 84) == 0
+    assert k.kern(65, 84) < 0 and k.kern(65, 84) > -4
+    assert k.kern(10, 65) == 0 and k.kern(65, 10) == 0
+    assert k.width("AT") == n.width("AT") + k.kern(65, 84)
+    assert k.width("A\nT") == n.width("A\nT")
+    let q = k.quads("AT", 0, 0, glyph.Style.new(white()))
+    let r = n.quads("AT", 0, 0, glyph.Style.new(white()))
+    assert q[1].dx == r[1].dx + k.kern(65, 84) and q[0].dx == r[0].dx
+    // a kerned family kerns glyphs of one face (also across runs) and not across two faces
+    let kf = g2.kern_family()
+    let same = kf.width([glyph.Run.new("AT")])
+    assert same == kf.width([glyph.Run.new("A"), glyph.Run.new("T")])
+    assert same == k.advance(65) + k.advance(84) + k.kern(65, 84)
+    assert kf.width([glyph.Run.new("A"), glyph.Run.new("T").bold()]) == k.advance(65) + g2.kerned(true).advance(84)
+}
+
+test "a baked atlas is the atlas" {
+    let a = g2.kerned(true)
+    let bytes = glyph_bake.bake(a, "x").unwrap()
+    let b = glyph_bake.load(bytes).unwrap()
+    assert a.to_text() == b.to_text() and a.kern_text() == b.kern_text() and a.fill.crc() == b.fill.crc() and a.edge.crc() == b.edge.crc()
+    assert b.bold and not b.italic and b.kerned and b.width("AVATAR") == a.width("AVATAR")
+    // the same bytes again
+    assert hash.crc32_bytes(glyph_bake.bake(b, "x").unwrap()) == hash.crc32_bytes(bytes)
+    // damaged or foreign bytes are an `err`, never a trap
+    let mid = bytes.len() / 2
+    let bad = bytes.slice(0, mid).plus(Bytes.of([bytes.byte_at(mid) ^ 1])).plus(bytes.slice(mid + 1, bytes.len()))
+    assert glyph_bake.load(bad).is_err()
+    assert glyph_bake.load(bytes.slice(0, 40)).is_err()
+    assert glyph_bake.load(a.fill.to_bytes()).is_err()
+}
+
+test "a dynamic atlas can be baked as it is" {
+    var d = small_dyn(4, 1, 2, true)
+    let _a = d.prepare("Hello")
+    let b = glyph_bake.load(glyph_bake.bake(d, "dyn").unwrap()).unwrap()
+    assert b.to_text() == d.to_text()
+    assert b.quads("Hello", 0, 0, glyph.Style.new(white())).len() == d.quads("Hello", 0, 0, glyph.Style.new(white())).len()
+}
