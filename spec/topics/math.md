@@ -1,6 +1,6 @@
 # Topic: math
 
-`std.math` (floats), `std.vec` (vectors, matrices, quaternions) and `std.noise` (`siq topic noise`). Deterministic: only `+ - * /`, `sqrt` and fixed algorithms, never a C library, so every result is the same bits on the interpreter, every native target and `wasm` (a world generated from a seed is the same world everywhere). `Float`, and `F32` (below); `NaN` has no fixed sign or payload.
+`std.math` (floats), `std.vec` (vectors, matrices, quaternions), `std.vec32` (the same over `F32`) and `std.noise` (`siq topic noise`). Deterministic: only `+ - * /`, `sqrt` and fixed algorithms, never a C library, so every result is the same bits on the interpreter, every native target and `wasm` (a world generated from a seed is the same world everywhere). `Float`, and `F32` (below); `NaN` has no fixed sign or payload.
 
 ```siqod run
 print(math.sin(1.0))
@@ -119,3 +119,33 @@ Mat4      from_cols from_list identity translation(v) scaling(v) rotation(axis,a
 
 - `normalize` of a zero or non-finite vector is the zero vector; `inverse()` is `none` when the determinant is 0 or not a number. `Mat4.to_list()` is the layout a GPU uniform buffer wants.
 - A vector is a plain `Float` struct: `Vec3 { x: 1.0, y: 2.0, z: 3.0 }` also works. `Float` operations run in the order written, so `dot` is `(x*x + y*y) + z*z` on every target.
+
+## `std.vec32`
+
+`vec32.Vec2 Vec3 Vec4 Quat Mat3 Mat4` and the scalars `step clamp saturate lerp mix smoothstep smootherstep`: `std.vec` over `F32`, with the same names, operators, methods and algorithms, so code switches by writing `vec32.` for `vec.` and `F32` for `Float` (`use std.vec32` is optional). Every `+ - * /` and `sqrt` rounds to single, and `sin cos tan asin acos atan2` are the `F32` methods, so a result has the same bits on every target and as on a GPU that rounds every operation (it makes no fused multiply-add). 153 operations are checked bit for bit against numpy's `float32` (`compiler/tests/vec32`) on the interpreter, natively with 1, 2 and 8 threads, and on `wasm`.
+
+```siqod run
+let a = vec32.Vec3.new(1.0, 2.0, 3.0)
+let b = vec32.Vec3.new(0.1, 0.2, 0.3)
+print(a + b)
+print(a.dot(b))
+let q = vec32.Quat.from_axis_angle(vec32.Vec3.new(0.0, 0.0, 1.0), 1.5707964)
+print(q.rotate(vec32.Vec3.new(1.0, 0.0, 0.0)).approx_eq(vec32.Vec3.new(0.0, 1.0, 0.0), 0.000001))
+let proj = vec32.Mat4.perspective(1.0, 1.5, 0.1, 100.0)
+print(proj.project_point(vec32.Vec3.new(0.0, 0.0, -1.0)).z)
+print(vec32.Vec3.from_f64(vec.Vec3.new(0.1, 0.2, 0.3)).to_f64())
+```
+
+```output
+vec32.Vec3 { x: 1.1, y: 2.2, z: 3.3 }
+1.4000001
+true
+0.9009009
+vec.Vec3 { x: 0.10000000149011612, y: 0.20000000298023224, z: 0.30000001192092896 }
+```
+
+- Conversions: `v.to_f64()` (exact) and `vec32.Vec3.from_f64(d)` (every component rounded once), on every type; fields and `m` are `F32` and `Array[F32, N]`.
+- Scalar code only. `F32x4` would make `Mat4 * Mat4` 1.6 times faster natively with the same bits (measured), but it is `E0218` on `--target wasm` and a library module cannot choose by target; `Vec4` arithmetic, `transform` and `transform_point` are slower on `F32x4` anyway.
+- A float literal on the left of `*` with a vector is a `Float` (`2.0 * v` is `E0401`): write `v * 2.0`, or `let two: F32 = 2.0` and `two * v`.
+- `floor`, `ceil`, `trunc` and `round` of `F32` (so `Vec.floor`, `fract`) go through a whole number: `floor(-0.0)` is `0.0`, not `-0.0`.
+- `std.gpu` keeps its own `gpu.Vec2/3/4` and row-major `gpu.Mat4` (they are part of its shader interface).

@@ -2,7 +2,9 @@
 components, the matrices and the quaternion are written out. Run from the repository root:
 
     python -I compiler/tests/art/tools/gen_vec.py > compiler/std/vec.sq && siq fmt compiler/std/vec.sq
+    python -I compiler/tests/art/tools/gen_vec.py --f32 > compiler/std/vec32.sq && siq fmt compiler/std/vec32.sq
 """
+import re
 import sys
 
 HEAD = '''// Vectors, matrices and quaternions of `Float` for graphics and games (5.11a), deterministic: only `+ - * /`, `sqrt` and
@@ -295,7 +297,98 @@ MATS = MATS.replace("@MAT3MUL@", ",".join(f"a{r}*b{c * 3}+a{3 + r}*b{c * 3 + 1}+
 MATS = MATS.replace("@MAT4LOADS@", chr(10).join([f"let a{i}=self.m[{i}]" for i in range(16)] + [f"let b{i}=o.m[{i}]" for i in range(16)]))
 MATS = MATS.replace("@MAT4MUL@", ",".join(f"a{r}*b{c * 4}+a{4 + r}*b{c * 4 + 1}+a{8 + r}*b{c * 4 + 2}+a{12 + r}*b{c * 4 + 3}" for c in range(4) for r in range(4)))
 
+# ---- the `F32` forms (5.11a1): `compiler/std/vec32.sq` is the same text over `F32`, written by the same templates.
+HEAD32 = """// Vectors, matrices and quaternions of `F32` for graphics and games (5.11a1, P8 of `docs/gpu-design.md`): the forms of `std.vec` over
+// the single-precision type, with the same names, operators and algorithms, so code switches by changing `vec.` to `vec32.`
+// and `Float` to `F32` (`use std.vec32`). Every `+ - * /` and `sqrt` rounds to single, and `sin cos tan asin acos atan2` are the
+// `F32` methods (the `Float` function rounded to single): the bits are the same on every target and as on a GPU that rounds
+// every operation (no fused multiply-add). Conversions: `to_f64` and `from_f64` (rounds once). Scalar code only: the SIMD types
+// are not available on `--target wasm`, and a library module cannot choose by target. Column-major matrices, right-handed axes (x right, y up, the camera looks down -z), angles in radians, depth 0..1
+// (WebGPU, Metal, Direct3D; the `_gl` forms are -1..1).
+"""
+
+
+def _args(text, i):
+    """The top-level arguments of the call whose `(` is at text[i]: (list of args, index after the `)`)."""
+    depth, j, start, args = 0, i, i + 1, []
+    while True:
+        c = text[j]
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+            if depth == 0:
+                args.append(text[start:j])
+                return args, j + 1
+        elif c == "," and depth == 1:
+            args.append(text[start:j])
+            start = j + 1
+        j += 1
+
+
+def to32(text):
+    """`text` of the `Float` forms as the `F32` forms: the type, the module prefix and `math.f(x, y)` as `x.f(y)`."""
+    text = re.sub(r"\bFloat\b", "F32", text)
+    text = re.sub(r"\bvec\.", "vec32.", text)
+    while True:
+        m = re.search(r"\bmath\.(sin|cos|tan|asin|acos|atan2)\(", text)
+        if not m:
+            break
+        args, end = _args(text, m.end() - 1)
+        recv = args[0] if re.fullmatch(r"[\w.]+", args[0]) else "(" + args[0] + ")"
+        text = text[:m.start()] + f"{recv}.{m.group(1)}({','.join(args[1:])})" + text[end:]
+    return text
+
+
+def conv32():
+    out = ""
+    for t, fs in (("Vec2", "xy"), ("Vec3", "xyz"), ("Vec4", "xyzw"), ("Quat", "xyzw")):
+        w = ",".join(f"{c}:self.{c}.to[Float]()" for c in fs)
+        n = ",".join(f"{c}:v.{c}.to[F32]()" for c in fs)
+        out += f"""impl vec32.{t}{{
+/// The same value as a `vec.{t}` (every component widened: exact).
+pub fn to_f64(self)->vec.{t}{{
+vec.{t}{{{w}}}
+}}
+/// The `vec.{t}` as a `vec32.{t}` (every component rounded once to single).
+pub fn from_f64(v:vec.{t})->vec32.{t}{{
+vec32.{t}{{{n}}}
+}}
+}}
+"""
+    for t, k in (("Mat3", 9), ("Mat4", 16)):
+        w = ",".join(f"self.m[{i}].to[Float]()" for i in range(k))
+        n = ",".join(f"v.m[{i}].to[F32]()" for i in range(k))
+        out += f"""impl vec32.{t}{{
+/// The same value as a `vec.{t}` (every number widened: exact).
+pub fn to_f64(self)->vec.{t}{{
+vec.{t}{{m:[{w}]}}
+}}
+/// The `vec.{t}` as a `vec32.{t}` (every number rounded once to single).
+pub fn from_f64(v:vec.{t})->vec32.{t}{{
+vec32.{t}{{m:[{n}]}}
+}}
+}}
+"""
+    return out
+
+
+def gen32():
+    out = HEAD[HEAD.index("/// 0 below `edge`"):HEAD.index("// The square root")]
+    out += "// The square root, `NaN` for what has none.\nfn root(x:Float)->Float{\nif x>=0.0{x.sqrt()}else{vec.nan()}\n}\n"
+    out += "/// A quiet `NaN`.\npub fn nan()->Float{\nlet z:Float=0.0\nz/z\n}\n"
+    out += "fn fract1(x:Float)->Float{\nx-x.floor()\n}\n"
+    for n in (2, 3, 4):
+        out += gen_vec(n)
+    out += MATS
+    out = to32(out)
+    return HEAD32 + out + conv32()
+
+
 if __name__ == '__main__':
+    if "--f32" in sys.argv:
+        sys.stdout.write(gen32())
+        sys.exit(0)
     out = HEAD
     out += "fn fract1(x:Float)->Float{\nx-x.floor()\n}\n"
     for n in (2, 3, 4):

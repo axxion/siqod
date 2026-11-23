@@ -39,7 +39,7 @@ Taken with the user's recommendations (G1 to G6); the open parts are marked.
 | P5 | `extern "host"` imports with `Buf` views shared with JavaScript | WebGPU in the browser (`device.queue.writeBuffer` from a `Buf`) | 5.6c5e (with 5.5) | Open |
 | P6 | Window surfaces: `HWND`, a Wayland `wl_surface`, a `CAMetalLayer`, an `ANativeWindow`, a canvas | Every swap chain | 5.6h (5.6h1 first) | Open |
 | P7 | `F32` arithmetic that stays `F32` | Shader semantics on `gpu.soft` that match the GPU's single precision; `F32` determinism | 5.9g0a | Done (2026-11-22): `+ - * /` and `sqrt` on `F32` give the single-precision result on every target, tested against numpy |
-| P8 | Fixed-size vector and matrix types usable both in shaders and on the CPU (`Vec2`, `Vec3`, `Vec4`, `Mat4` over `F32`, `I32`, `U32`), on `F32x4` | Shaders, and A1 of `docs/art-design.md` | 5.11a | Part of A1 |
+| P8 | Fixed-size vector and matrix types usable both in shaders and on the CPU (`Vec2`, `Vec3`, `Vec4`, `Mat4` over `F32`, `I32`, `U32`), on `F32x4` | Shaders, and A1 of `docs/art-design.md` | 5.11a, 5.11a1 | Part of A1 |
 
 As of this writing none of 5.6c4d, 5.6c5e, 5.6c5f, 5.6h (its parts 5.6h1 to 5.6h7) or 5.6s4 and 5.6s5 is done; 5.6c5d (structs by value) is.
 
