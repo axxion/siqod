@@ -638,12 +638,12 @@ fn only_the_data_parallel_helpers_use_the_pool_unless_the_program_asks() {
     assert_eq!(run_with(&meet_src(1500, Some(4)), "pool_call_one", Some("1")), "par [false, true]\nplain [false, true]\n");
 }
 
-/// `par_map` over short parts (64 parts of 200 microseconds, called back to back) is faster on 8 threads than on one:
+/// `par_map` over short parts (32 parts of 100 microseconds, called back to back) is faster on 8 threads than on one:
 /// the threads that just finished a call are awake for the next one, and one that slept is woken by the first part and
 /// does not wait for a pause of the scheduler (5.1c2: idle threads that were between their short looks and their sleep
 /// took a millisecond or more, 15 on Windows, so a call of a few milliseconds was often done by one thread alone).
-/// The program times its calls itself and prints the median; the test is loose (8 threads must take at most 0.75 of
-/// the time of one, 0.2 to 0.3 is usual) and does nothing on fewer than 4 processors, or when the machine is so busy that one
+/// The program times its calls itself and prints the median of 21; the test is loose (8 threads must take at most 0.3 of
+/// the time of one, 0.13 is usual and the library of before gave 0.5 to 0.8) and does nothing on fewer than 4 processors, or when the machine is so busy that one
 /// thread takes over twice as long as the parts need (five tries, the first that passes counts).
 #[test]
 fn par_map_of_short_parts_is_faster_on_eight_threads_than_on_one() {
@@ -651,7 +651,7 @@ fn par_map_of_short_parts_is_faster_on_eight_threads_than_on_one() {
     if cores < 4 {
         return;
     }
-    let src = "use std.io\nuse std.time\nuse std.task\n\nfn spin(us: Int) !time {\n    let t0 = time.now()\n    var n = 0\n    while time.now().since(t0).nanos() < us * 1000 {\n        n += 1\n    }\n}\n\npub fn main() !io !time !async {\n    let ids: List[Int] = 0..64\n    let _warm = task.par_map(ids, |x| x + 1)\n    var times: List[Int] = []\n    for _r in 0..15 {\n        let t0 = time.now()\n        let _ys = task.par_map(ids, |i| {\n            spin(200)\n            i\n        })\n        times.push(time.now().since(t0).nanos() / 1000)\n    }\n    io.print(\"{times.sorted()[7]}\")\n}\n";
+    let src = "use std.io\nuse std.time\nuse std.task\n\nfn spin(us: Int) !time {\n    let t0 = time.now()\n    var n = 0\n    while time.now().since(t0).nanos() < us * 1000 {\n        n += 1\n    }\n}\n\npub fn main() !io !time !async {\n    let ids: List[Int] = 0..32\n    let _warm = task.par_map(ids, |x| x + 1)\n    var times: List[Int] = []\n    for _r in 0..21 {\n        let t0 = time.now()\n        let _ys = task.par_map(ids, |i| {\n            spin(100)\n            i\n        })\n        times.push(time.now().since(t0).nanos() / 1000)\n    }\n    io.print(\"{times.sorted()[10]}\")\n}\n";
     let path = exe("par_short_parts", src);
     let median = |threads: &str| -> u64 {
         let out = common::output_within(Command::new(&path).env("SIQ_THREADS", threads)).unwrap();
@@ -662,13 +662,13 @@ fn par_map_of_short_parts_is_faster_on_eight_threads_than_on_one() {
     let mut busy = 0;
     for _try in 0..5 {
         let one = median("1");
-        if one > 2 * 64 * 200 {
+        if one > 2 * 32 * 100 {
             busy += 1;
             continue;
         }
         let eight = median("8");
         seen.push((one, eight));
-        if eight * 4 <= one * 3 {
+        if eight * 10 <= one * 3 {
             let _ = std::fs::remove_dir_all(path.parent().unwrap());
             return;
         }
@@ -678,7 +678,7 @@ fn par_map_of_short_parts_is_faster_on_eight_threads_than_on_one() {
         eprintln!("par_map_of_short_parts_is_faster_on_eight_threads_than_on_one: skipped, the machine is too busy");
         return;
     }
-    panic!("8 threads were not faster than 1 for 64 parts of 200 microseconds (median of 15 calls, one thread and eight, in microseconds: {seen:?})");
+    panic!("8 threads did not take 0.3 of the time of 1 for 32 parts of 100 microseconds (median of 21 calls, one thread and eight, in microseconds: {seen:?})");
 }
 
 /// `par_map`, `par_filter` and `par_reduce` give what the interpreter gives on every number of threads, for lists of
