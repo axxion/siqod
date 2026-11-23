@@ -322,6 +322,9 @@ lin:Buf[F64]
 cb1:Buf[F64]
 cb2:Buf[F64]
 lat:Buf[F64]
+lati:Buf[Int]
+b1:Buf[F64]
+bn:Buf[F64]
 }
 // A 31-bit hash of two integers (the same on every target).
 fn ihash(x:Int,y:Int)->Int{
@@ -342,10 +345,19 @@ cb1[i]=math.cbrt(i.to[Float]()/1024.0)
 cb2[i]=math.cbrt(i.to[Float]()/1024.0*0.01)
 }
 var lat:Buf[F64]=Buf.new(4096)
+var lati:Buf[Int]=Buf.new(4096)
 for i in 0..4096{
-lat[i]=(light.ihash(i&63,i>>6)&1023).to[Float]()*0.0009765625
+lati[i]=light.ihash(i&63,i>>6)&1023
+lat[i]=lati[i].to[Float]()*0.0009765625
 }
-light.Maths{lin:lin,cb1:cb1,cb2:cb2,lat:lat}
+// a byte as 0 to 1, and as -1 to 1 (the octahedral normal's two bytes): the same products the pixel made by multiplying
+var b1:Buf[F64]=Buf.new(256)
+var bn:Buf[F64]=Buf.new(256)
+for i in 0..256{
+b1[i]=i.to[Float]()*0.00392156862745098
+bn[i]=i.to[Float]()*0.00784313725490196-1.0
+}
+light.Maths{lin:lin,cb1:cb1,cb2:cb2,lat:lat,lati:lati,b1:b1,bn:bn}
 }
 // The cube root of a linear light value (0 to 1) from the tables: within 1e-4.
 fn cbrt(m:light.Maths,x:Float)->Float{
@@ -748,8 +760,29 @@ return 0.0
 fn pack(r:Float,g:Float,b:Float)->Int{
 art.byte(r)|(art.byte(g)<<8)|(art.byte(b)<<16)|4278190080
 }
+// Value noise of the lattice in 16.16 fixed point: `kx` and `ky` are the place in cells times 65536 (made positive by a multiple of 64 cells, so that the
+// truncation of the conversion is the floor), the lattice's integers 0 to 1023 are read from `lat`, the result is the noise times 1024 * 65536 (0 to
+// 2^26). The same integers on every target. One conversion of a coordinate to an integer instead of the two and the compare of `vnoise`.
+fn fnoise(lat:Buf[Int],kx:Int,ky:Int)->Int{
+let ix=(kx>>16)&63
+let iy=(ky>>16)&63
+let fx=kx&65535
+let fy=ky&65535
+let jx=(ix+1)&63
+let jy=(iy+1)&63
+let u=(((fx*fx)>>16)*(196608-2*fx))>>16
+let v=(((fy*fy)>>16)*(196608-2*fy))>>16
+let a=lat[iy*64+ix]
+let b=lat[iy*64+jx]
+let c=lat[jy*64+ix]
+let d=lat[jy*64+jx]
+let top=a*65536+(b-a)*u
+let bot=c*65536+(d-c)*u
+top+(((bot-top)*v)>>16)
+}
 // The brush of the gouache look: strokes laid on the surface at the world point `(wx, wy, wz)` of normal `(nx, ny, nz)`, a number about -0.2
-// to 1.2 (the point is flattened along the axis the normal points most along, as `art.brush` does), from the lattice noise.
+// to 1.2 (the point is flattened along the axis the normal points most along, as `art.brush` does), from the lattice noise: two octaves of
+// `fnoise` (cells of 14 by 3.5 and 6 by 1.5 art pixels along the stroke's turned axes, 0.7 and 0.3 of each).
 fn brush(p:light.Prep,wx:Float,wy:Float,wz:Float,nx:Float,ny:Float,nz:Float)->Float{
 let ax=if nx<0.0{-nx}else{nx}
 let ay=if ny<0.0{-ny}else{ny}
@@ -767,7 +800,11 @@ v=wy
 }
 let a=(u*0.84+v*0.54)*p.scale
 let b=(-u*0.54+v*0.84)*p.scale
-let t=light.vnoise(p.m,a/14.0,b/3.5)*0.7+light.vnoise(p.m,a/6.0+3.0,b/1.5+7.0)*0.3
+let o=1073741824.0
+let lat=p.m.lati
+let n1=light.fnoise(lat,(a*4681.142857142857+o).to[Int](),(b*18724.571428571428+o).to[Int]())
+let n2=light.fnoise(lat,(a*10922.666666666666+(o+196608.0)).to[Int](),(b*43690.666666666664+(o+458752.0)).to[Int]())
+let t=(n1*7+n2*3).to[Float]()*1.490116119384765625e-9
 (t-0.5)*2.4+0.5
 }
 // The lit and looked pixel at `(x, y)` of the frame; `act` are the lamps that reach this row.
@@ -784,12 +821,13 @@ let z=(dz-32768).to[Float]()*0.00048828125
 let rb=bd.alb[a4].to[Int]()
 let gb=bd.alb[a4+1].to[Int]()
 let bb=bd.alb[a4+2].to[Int]()
-var ar=rb.to[Float]()*0.00392156862745098
-var ag=gb.to[Float]()*0.00392156862745098
-var ab=bb.to[Float]()*0.00392156862745098
+let b1=p.m.b1
+var ar=b1[rb]
+var ag=b1[gb]
+var ab=b1[bb]
 // the normal: two bytes, octahedral
-var nx=bd.nrm[q*2].to[Float]()*0.00784313725490196-1.0
-var ny=bd.nrm[q*2+1].to[Float]()*0.00784313725490196-1.0
+var nx=p.m.bn[bd.nrm[q*2].to[Int]()]
+var ny=p.m.bn[bd.nrm[q*2+1].to[Int]()]
 var nz=1.0-(if nx<0.0{-nx}else{nx})-(if ny<0.0{-ny}else{ny})
 let ot=if nz<0.0{-nz}else{0.0}
 if nx>=0.0{
@@ -813,9 +851,9 @@ nx=0.0
 ny=1.0
 nz=0.0
 }
-let ao=bd.ao[q].to[Float]()*0.00392156862745098
-let sky=bd.sky[q].to[Float]()*0.00392156862745098
-let em=bd.em[q].to[Float]()*0.00392156862745098
+let ao=b1[bd.ao[q].to[Int]()]
+let sky=b1[bd.sky[q].to[Int]()]
+let em=b1[bd.em[q].to[Int]()]
 let id=bd.id[q].to[Int]()
 let is_ground=p.ground[id].to[Int]()==1
 let fx=x.to[Float]()+0.5
@@ -1221,7 +1259,7 @@ c
 // A copy of the tables and lists of the frame for one band's own use (see `Strip`).
 fn solo(p:light.Prep)->light.Prep{
 var q=p
-q.m=light.Maths{lin:light.copyf(p.m.lin),cb1:light.copyf(p.m.cb1),cb2:light.copyf(p.m.cb2),lat:light.copyf(p.m.lat)}
+q.m=light.Maths{lin:light.copyf(p.m.lin),cb1:light.copyf(p.m.cb1),cb2:light.copyf(p.m.cb2),lat:light.copyf(p.m.lat),lati:light.copyi(p.m.lati),b1:light.copyf(p.m.b1),bn:light.copyf(p.m.bn)}
 var ord:List[Int]=[]
 for i in p.pal.ord{
 ord.push(i)
