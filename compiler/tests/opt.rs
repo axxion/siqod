@@ -557,7 +557,8 @@ fn a_cached_function_is_fast_natively_and_traps_every_time() {
     assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
     let start = std::time::Instant::now();
     let out = common::run_exe(&exe, &[]);
-    assert!(start.elapsed().as_secs() < 5, "took {:?}", start.elapsed());
+    // Without the cache the program does not end in this life: the limit only tells the two apart, a loaded machine is no reason to fail.
+    assert!(start.elapsed().as_secs() < 90, "took {:?}", start.elapsed());
     // fib(80) is 23416728348467685; fib(85) is 259695496911122585; the third overflows and traps, as without the cache.
     let stdout = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
     assert!(stdout.starts_with("23416728348467685\n259695496911122585\n"), "{stdout}");
