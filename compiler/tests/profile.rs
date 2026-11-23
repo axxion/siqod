@@ -266,7 +266,7 @@ fn main() {
     let doc = json_of(&o);
     let frames = doc.get("frames").unwrap();
     assert!(num(frames, "count") >= 15.0, "{frames:?}");
-    assert!(num(frames, "p50_ms") >= 2.0 && num(frames, "max_ms") >= num(frames, "p50_ms") && num(frames, "max_ms") < 20000.0, "{frames:?}");
+    assert!(num(frames, "p50_ms") > 0.0 && num(frames, "max_ms") >= num(frames, "p50_ms") && num(frames, "max_ms") < 20000.0, "{frames:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

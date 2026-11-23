@@ -1155,7 +1155,7 @@ fn tasks_wait_for_many_sockets_at_once() {
 #[test]
 fn sleeps_and_time_limits_on_sockets() {
     let out = same("net-timeouts", include_str!("lib/net_timeouts.sq"));
-    assert_eq!(out, "[0, 250, 500, 750]\ntrue\nTimeout true\nTimeout late slept\n");
+    assert_eq!(out, "[0, 250, 500, 750]\ntrue\ntrue\nTimeout true\nTimeout late slept\n");
 }
 
 /// HTTP keep-alive (R.4b): one connection carries a client's requests, a kept connection the server
