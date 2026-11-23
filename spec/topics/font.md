@@ -35,7 +35,7 @@ cli       siq font bake FONT.ttf|default -o OUT.sqa --size N [--outline R] [--ch
 
 ## A dynamic atlas
 
-Every glyph has a cell of the same size (`1.25 * size + 2 * outline + 2` wide, the font's height tall; an ink larger than its cell is cut at it), in the order of the cells, row after row. When no cell is free a row is added at the bottom (`rows` doubles, up to `max_rows`): the plane grows and no glyph moves. When no row can be added, with `evict` the least recently used glyph gives its cell (a use is `prepare` meeting the glyph, counted per distinct character in order of first appearance, so the order of use is exact and has no ties; the `?` stays); without it the new glyph stays out and is drawn as `?`.
+Every glyph has a cell of the same size (`size + size / 4 + 2 * outline + 2` wide, more for bold and italic, the font's height tall; an ink larger than its cell is cut at it), in the order of the cells, row after row. When no cell is free a row is added at the bottom (`rows` doubles, up to `max_rows`): the plane grows and no glyph moves. When no row can be added, with `evict` the least recently used glyph gives its cell (a use is `prepare` meeting the glyph, counted per distinct character in order of first appearance, so the order of use is exact and has no ties; the `?` stays); without it the new glyph stays out and is drawn as `?`.
 
 - A text never evicts its own glyphs: with more different characters than cells the last ones stay out. Size the atlas for one frame's text.
 - The same texts in the same order give the same planes and table (`to_text` lists by code). A glyph is cut by the same code as `build` cuts it: the bitmaps are equal.
@@ -74,7 +74,7 @@ A text is a list of `Run`s: each a piece of text in a face and, with `with_color
 
 ## Kerning
 
-Off by default, so every layout above stays as it was. With `with_kerning(true)` the atlas keeps the font's pair values (`GPOS` `kern` pairs of the characters in the set, or a `kern` table) rounded to whole pixels (half up), and `width`, `wrap`, `measure`, `quads` add the value of the pair before the second glyph. No pair across a control character, a line end, or two faces of a `Family`; a missing character (drawn as `?`) kerns under its own code. A dynamic atlas learns the pairs of the texts it is `prepare`d with (`kern` of a pair it has not seen is 0). `build` looks up every pair of the set (the square of its size): use a small set for kerning on the interpreter.
+Off by default, so every layout above stays as it was. With `with_kerning(true)` the atlas keeps the font's pair values (`GPOS` `kern` pairs of the characters in the set, or a `kern` table) rounded to whole pixels (half up), and `width`, `wrap`, `measure`, `quads` add the value of the pair before the second glyph. No pair across a control character, a line end, or two faces of a `Family`; a character the atlas lacks (drawn as `?`) has no pairs. A dynamic atlas learns the pairs of the texts it is `prepare`d with (`kern` of a pair it has not seen is 0). `build` looks up every pair of the set (the square of its size): use a small set for kerning on the interpreter.
 
 ## Baked atlases
 
