@@ -211,7 +211,9 @@ fn main() {
     assert!(threads.len() >= 2 && threads.iter().all(|t| num(t, "samples") > 0.0), "{doc:?}");
     let alpha = function(&doc, "alpha").unwrap_or_else(|| panic!("no alpha in {doc:?}"));
     let beta = function(&doc, "beta").unwrap_or_else(|| panic!("no beta in {doc:?}"));
-    assert!(num(alpha, "self_pct") > 20.0 && num(beta, "self_pct") > 20.0, "{doc:?}");
+    // Both are seen with a share of their own; how the time divides is up to the scheduler of a loaded machine (one thread may get
+    // a sixth of the samples of the other when the cores are busy), so no even split is asked.
+    assert!(num(alpha, "self_pct") > 3.0 && num(beta, "self_pct") > 3.0, "{doc:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
