@@ -15,6 +15,15 @@ fn package(tag: &str) -> PathBuf {
     dir
 }
 
+/// The temporary directory the `disk` run of `src/store.sq` is given (it makes `siq-save-store-<crc of the directory>` in it, a name
+/// that is the same for every caller with the same temporary directory): one of the test's own, so that the interpreter's run and the
+/// native one, at the same time, do not remove each other's files.
+fn own_tmp(dir: &Path) -> PathBuf {
+    let t = dir.join("tmp");
+    std::fs::create_dir_all(&t).unwrap();
+    t
+}
+
 fn copy(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for e in std::fs::read_dir(from).unwrap() {
@@ -40,7 +49,7 @@ fn the_saves_are_the_same_on_the_interpreter() {
     assert_eq!((o.status, o.stderr.as_str()), (0, ""));
     assert_lines(&o.stdout, "expected.txt", "interpreter");
     for args in [&["run", "src/store.sq"][..], &["run", "src/store.sq", "--", "disk"][..]] {
-        let o = common::siq_in(&dir, args);
+        let o = common::siq_in_env(&dir, args, "TMPDIR", own_tmp(&dir).as_os_str());
         assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{args:?}");
         assert_lines(&o.stdout, "expected_store.txt", &format!("interpreter {args:?}"));
     }
@@ -72,7 +81,7 @@ fn the_saves_are_the_same_natively_for_every_number_of_threads() {
     let o = common::siq_in(&dir, &["build", "src/store.sq", "-o", &store.to_string_lossy(), "--check-leaks"]);
     assert_eq!(o.status, 0, "{}", o.stderr);
     for args in [&[][..], &["disk"][..]] {
-        let ran = common::run_exe(&store, args);
+        let ran = common::run_exe_env(&store, args, &[("TMPDIR", own_tmp(&dir).as_os_str())]);
         assert_eq!((ran.status.code(), String::from_utf8_lossy(&ran.stderr).into_owned()), (Some(0), String::new()), "{args:?}");
         assert_lines(&common::text(&ran.stdout), "expected_store.txt", &format!("native store {args:?}"));
     }

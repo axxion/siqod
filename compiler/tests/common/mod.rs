@@ -369,9 +369,14 @@ pub fn run_exe_stdin(path: &Path, args: &[&str], input: &[u8]) -> Out {
 /// Run an executable with arguments. Linux refuses to run a file another test's child still holds open for writing
 /// (it inherited the descriptor while this one was written); that passes.
 pub fn run_exe(path: &Path, args: &[&str]) -> Output {
+    run_exe_env(path, args, &[])
+}
+
+/// `run_exe` with environment variables set.
+pub fn run_exe_env(path: &Path, args: &[&str], env: &[(&str, &std::ffi::OsStr)]) -> Output {
     let mut tries = 0;
     loop {
-        match output_within(Command::new(path).args(args)) {
+        match output_within(Command::new(path).args(args).envs(env.iter().copied())) {
             Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 50 => {
                 tries += 1;
                 std::thread::sleep(std::time::Duration::from_millis(20));
