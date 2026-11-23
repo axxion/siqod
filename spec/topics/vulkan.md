@@ -43,7 +43,7 @@ pub fn main() !io !gpu {
 
 ## Against `gpu.soft`
 
-`compiler/tests/vulkan` draws each scene once as data on `gpu.soft` and on the device and compares the images; hardware rasterisation and single-precision arithmetic differ from the software rasteriser by a unit or two of 255, never in coverage (the culling scene has no difference at all). Tolerances (per channel, units of 1/255; depth in units of the format): gradient, perspective, depth, instances 1, blend (ten blend equations) 2, the lit textured cube 2; depth 16-bit 2, 32-bit float 16 units of 2^-24. Bit identity is not expected and not tested. The numbers measured are in the Log of `docs/tasks.md`.
+`compiler/tests/vulkan` draws each scene once as data on `gpu.soft` and on the device and compares the images; hardware rasterisation and single-precision arithmetic differ from the software rasteriser by a unit or two of 255, never in coverage (the culling scene has no difference at all). Tolerances (per channel, units of 1/255; depth in units of the format): 2 for every colour scene (the largest difference measured is 1; 2 for the blend scene with its ten blend equations); depth 16-bit 2, 32-bit float 16 units of 2^-24. Bit identity is not expected and not tested. The numbers measured are in the Log of `docs/tasks.md`.
 
 ## Errors
 
