@@ -27,7 +27,7 @@ print("total: {total}")
 - A block's last expression is its value. `for x in xs`, `for i in 0..n` (`0..=n` inclusive), `while`, `loop`, `break`, `continue`, `return`.
 - Tuples: `(a,b)=(b,a+b)`, `for (i,x) in xs.enumerate()`; `|k,v|` or `|(k,v)|` takes a pair apart. Slices `s[a..b]`.
 - Closures `|x| x+1`; `_` in an argument makes one: `xs.map(_*2)`, `xs.fold(0,_+_)`. `sort_by`, `min_by`, `max_by` take a key `|x| x.age` or a comparator `|a,b| a.age-b.age`. As statements `xs.sort()`, `xs.sort_by(f)`, `xs.reverse()` change `xs`; in an expression (`m.keys().sort()`) they give the copy.
-- `mut p:T` parameters change the caller's `var`: `f(mut x)`. A closure passed as an argument may change an outer `var` (`xs.for_each(|x| n+=x)`); a kept one (stored, spawned) copies it (E0483).
+- `mut p:T` parameters change the caller's `var`: `f(mut x)`. A closure passed as an argument may change an outer `var` (`xs.for_each(|x| n+=x)`); a kept one (stored, spawned) copies it (E0483). A `mut self` receiver and `mut` arguments are read after the other arguments: `m.f(m.g())` sees `g`'s change.
 
 ```siqod
 @derive(Eq,Show)

@@ -396,12 +396,15 @@ fn an_option_that_is_built_and_matched_is_not_allocated() {
 }
 
 #[test]
-fn a_call_inside_an_in_place_update_is_not_inlined() {
-    // `s.items.push(pick(x))` must keep updating `items` in place: a copy of the callee's branches in the
-    // middle would make the field look shared and copy the list on every call.
+fn a_call_inside_an_in_place_update_keeps_it_in_place() {
+    // `s.items.push(pick(x))` must keep updating `items` in place: the receiver is taken after the arguments, so the
+    // callee (inlined or not) is done before `items` is taken and its branches never stand between the take and the put
+    // (they would make the field look shared and copy the list on every call).
     let src = "struct S {\n    items: List[Int]\n}\nfn pick(x: Int) -> Int {\n    if x > 2 { x } else { 0 - x }\n}\nfn add(mut s: S, x: Int) {\n    s.items.push(pick(x))\n}\npub fn main() -> Int {\n    var s = S { items: [] }\n    add(mut s, 5)\n    s.items.len()\n}\n";
     let text = func(&sir(src, opt::ALL), "add");
-    assert!(text.contains("call pick") && text.contains("take_field") && text.contains("put_field"), "{text}");
+    assert!(text.contains("take_field") && text.contains("put_field") && !text.contains(" = field v0.0"), "{text}");
+    let (taken, last_branch) = (text.find("take_field"), text.rfind("branch"));
+    assert!(last_branch.is_none() || taken > last_branch, "{text}");
 }
 
 // ---------------------------------------------------------------------------------------------------

@@ -224,3 +224,25 @@ fn bugs_the_generator_found_stay_fixed() {
     let want = "9223372036854775807\n1\n1152921504606846975\n".to_string();
     assert_eq!(both("u64_shr", src), (want.clone(), want));
 }
+
+/// A call takes a place it changes (the receiver of a `mut self` method, a `mut` argument) after its other arguments are
+/// evaluated, so `m.f(m.g())` and `f(mut m, m.g())` see what `g` did to `m` (it once used a copy made before the
+/// arguments ran and lost their changes, 5.9g2: two SPIR-V instructions got one id): the same output on every backend,
+/// and the output that rule gives.
+#[test]
+fn a_changing_method_takes_its_receiver_after_its_arguments() {
+    let want = include_str!("standalone/mut_receiver_late.out").replace("\r\n", "\n");
+    let dir = common::scratch("mut-receiver-late");
+    std::fs::write(dir.join("p.sq"), include_str!("standalone/mut_receiver_late.sq")).unwrap();
+    let wasm = wasm_runtime();
+    let all = run_all(&dir, &wasm, qemu_aarch64());
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(all.len() >= 4, "{all:?}");
+    assert!(wasm.is_none() || all.iter().any(|r| r.0 == "wasm"), "wasm did not run: {all:?}");
+    for (name, r) in &all {
+        match r {
+            Ok(o) => assert_eq!((o.status, o.stdout.as_str()), (0, want.as_str()), "{name}"),
+            Err(e) => panic!("{name}: {e}"),
+        }
+    }
+}
