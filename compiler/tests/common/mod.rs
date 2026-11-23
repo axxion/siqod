@@ -165,9 +165,9 @@ extern "C" fn sweep_late() {
     }
 }
 
-fn track(dir: &Path) {
+fn track(dir: &Path, whole_run: bool) {
     let t = std::thread::current();
-    if t.name().is_some_and(|n| n != "main") && OWN.try_with(|o| o.borrow_mut().0.push(dir.to_path_buf())).is_ok() {
+    if !whole_run && t.name().is_some_and(|n| n != "main") && OWN.try_with(|o| o.borrow_mut().0.push(dir.to_path_buf())).is_ok() {
         return;
     }
     static HOOK: std::sync::Once = std::sync::Once::new();
@@ -182,12 +182,19 @@ fn track(dir: &Path) {
 /// A new, empty directory in `tmp_base()`, removed when the test that asked for it ends (see `Sweep`).
 pub fn scratch(tag: &str) -> PathBuf {
     let dir = scratch_kept(tag);
-    track(&dir);
+    track(&dir, false);
     dir
 }
 
-/// `scratch` for a directory that outlives the test that made it (one made once for the whole run and shared by its tests):
-/// nothing removes it.
+/// `scratch` for a directory that outlives the test that made it (one made once for the whole run and shared by its tests): it is
+/// removed when the process exits (when it gets to run its exit handlers).
+pub fn scratch_shared(tag: &str) -> PathBuf {
+    let dir = scratch_kept(tag);
+    track(&dir, true);
+    dir
+}
+
+/// A directory like `scratch`'s that nothing removes.
 pub fn scratch_kept(tag: &str) -> PathBuf {
     static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

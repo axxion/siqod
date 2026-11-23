@@ -46,7 +46,7 @@ fn compile_selfhost(compiler: &Path, target: &str, out: &Path) {
 fn stage2(target: &str) -> PathBuf {
     static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     let dir = DIR.get_or_init(|| {
-        let dir = common::scratch_kept("stages");
+        let dir = common::scratch_shared("stages");
         common::parallel(&TARGETS, |t| compile_selfhost(&common::siq(), t, &dir.join(format!("stage2-{t}{}", ext(t)))));
         dir
     });
