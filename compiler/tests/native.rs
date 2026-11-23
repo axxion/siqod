@@ -638,6 +638,75 @@ fn only_the_data_parallel_helpers_use_the_pool_unless_the_program_asks() {
     assert_eq!(run_with(&meet_src(1500, Some(4)), "pool_call_one", Some("1")), "par [false, true]\nplain [false, true]\n");
 }
 
+/// `par_map` over short parts (64 parts of 200 microseconds, called back to back) is faster on 8 threads than on one:
+/// the threads that just finished a call are awake for the next one, and one that slept is woken by the first part and
+/// does not wait for a pause of the scheduler (5.1c2: idle threads that were between their short looks and their sleep
+/// took a millisecond or more, 15 on Windows, so a call of a few milliseconds was often done by one thread alone).
+/// The program times its calls itself and prints the median; the test is loose (8 threads must take at most 0.75 of
+/// the time of one, 0.2 to 0.3 is usual) and does nothing on fewer than 4 processors, or when the machine is so busy that one
+/// thread takes over twice as long as the parts need (five tries, the first that passes counts).
+#[test]
+fn par_map_of_short_parts_is_faster_on_eight_threads_than_on_one() {
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    if cores < 4 {
+        return;
+    }
+    let src = "use std.io\nuse std.time\nuse std.task\n\nfn spin(us: Int) !time {\n    let t0 = time.now()\n    var n = 0\n    while time.now().since(t0).nanos() < us * 1000 {\n        n += 1\n    }\n}\n\npub fn main() !io !time !async {\n    let ids: List[Int] = 0..64\n    let _warm = task.par_map(ids, |x| x + 1)\n    var times: List[Int] = []\n    for _r in 0..15 {\n        let t0 = time.now()\n        let _ys = task.par_map(ids, |i| {\n            spin(200)\n            i\n        })\n        times.push(time.now().since(t0).nanos() / 1000)\n    }\n    io.print(\"{times.sorted()[7]}\")\n}\n";
+    let path = exe("par_short_parts", src);
+    let median = |threads: &str| -> u64 {
+        let out = common::output_within(Command::new(&path).env("SIQ_THREADS", threads)).unwrap();
+        assert_eq!((out.status.code(), String::from_utf8_lossy(&out.stderr).as_ref()), (Some(0), ""), "{threads} threads");
+        String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()
+    };
+    let mut seen = Vec::new();
+    let mut busy = 0;
+    for _try in 0..5 {
+        let one = median("1");
+        if one > 2 * 64 * 200 {
+            busy += 1;
+            continue;
+        }
+        let eight = median("8");
+        seen.push((one, eight));
+        if eight * 4 <= one * 3 {
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+            return;
+        }
+    }
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    if busy == 5 {
+        eprintln!("par_map_of_short_parts_is_faster_on_eight_threads_than_on_one: skipped, the machine is too busy");
+        return;
+    }
+    panic!("8 threads were not faster than 1 for 64 parts of 200 microseconds (median of 15 calls, one thread and eight, in microseconds: {seen:?})");
+}
+
+/// `par_map`, `par_filter` and `par_reduce` give what the interpreter gives on every number of threads, for lists of
+/// no element, one, two, a few, many and for parts that need different times (the parts are taken from a counter by
+/// the tasks of the threads, and the results put in the order of the parts).
+#[test]
+fn the_data_parallel_helpers_agree_with_the_interpreter_on_every_thread_count() {
+    let src = "use std.io\nuse std.task\n\nfn slow(x: Int) -> Int {\n    var a = x\n    for _i in 0..(x % 7) * 40 {\n        a = (a * 31 + 7) % 1000003\n    }\n    a\n}\n\npub fn main() !io !async {\n    for n in [0, 1, 2, 3, 5, 33, 97, 1000, 5000] {\n        let xs: List[Int] = 0..n\n        let ys = task.par_map(xs, |x| slow(x))\n        let ks = task.par_filter(xs, |x| slow(x) % 3 == 0)\n        let s = task.par_reduce(xs, 0, |a, b| a + b)\n        let words = task.par_map(xs, |x| \"w{x}\")\n        io.print(\"{n} {ys.sum()} {ys.len()} {ks.len()} {ks.sum()} {s} {words.len()} {words.join(\",\").len()}\")\n    }\n}\n";
+    let want = common::interp(src).unwrap();
+    let path = exe("par_agree", src);
+    for threads in [None, Some("1"), Some("2"), Some("3"), Some("8")] {
+        for round in 0..3 {
+            let mut c = Command::new(&path);
+            match threads {
+                Some(t) => c.env("SIQ_THREADS", t),
+                None => c.env_remove("SIQ_THREADS"),
+            };
+            let out = common::output_within(&mut c).unwrap();
+            assert_eq!(
+                (out.status.code(), String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), String::from_utf8_lossy(&out.stderr).into_owned()),
+                (Some(0), want.clone(), String::new()),
+                "{threads:?} round {round}"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
 /// The task programs driven by a host loop written in Siqod (`task.run_hosted`, 5.6c6) print what they print under
 /// the scheduler's own loop, natively too and without leaks; the guest tests (timers and channels beside the host's
 /// own work, a thread's `post` waking the loop, cancellation releasing frames) run the same on the interpreter.

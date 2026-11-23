@@ -40,7 +40,7 @@ pub const OS_MACOS=2
 // `lock(rdi: address of the lock of a `Shared`)`: takes it (a lock held while no thread runs is held by a task
 // that waits, which no other task can wake: a trap). `wait(rdi: the wake count the caller read, rsi: nanoseconds at
 // most)`: sleeps until the wake count is no longer that one (`wake` makes it so), the time is up or the system wakes the thread
-// (`WaitOnAddress` on Windows; on the other systems the scheduler polls instead: see `task.sys_can_wait`). `wake()`: counts a wake and wakes
+// (`WaitOnAddress` on Windows, a futex on Linux, `__ulock_wait` on macOS; where the scheduler polls instead, Android and iOS, see `task.sys_can_wait`). `wake()`: counts a wake and wakes
 // the sleepers, if any (nothing before the first thread).
 pub struct Threads{
 pub start:Int
@@ -64,6 +64,12 @@ const SYS_CLONE=56
 const SYS_EXIT=60
 const SYS_SIGALTSTACK=131
 const SYS_FUTEX=202
+// FUTEX_WAIT and FUTEX_WAKE with FUTEX_PRIVATE_FLAG.
+const FUTEX_WAIT_PRIVATE=128
+const FUTEX_WAKE_PRIVATE=129
+// macOS `__ulock_wait` and `__ulock_wake`: UL_COMPARE_AND_WAIT (ULF_WAKE_ALL) with ULF_NO_ERRNO.
+const ULOCK_WAIT=0x1000001
+const ULOCK_WAKE_ALL=0x1000101
 const SYS_SCHED_GETAFFINITY=204
 // CLONE_VM | FS | FILES | SIGHAND | THREAD | SYSVSEM | PARENT_SETTID | CHILD_CLEARTID
 const CLONE_FLAGS=0x350F00
@@ -694,11 +700,11 @@ a.mov_ri(RAX,SYS_SCHED_YIELD)
 a.syscall()
 a.ret()
 }
-// wait(rdi: the wake count read, rsi: nanoseconds at most): see the top of the file. Windows only: elsewhere the scheduler polls
-// (`task.sys_can_wait` is 0) and this is never called.
+// wait(rdi: the wake count read, rsi: nanoseconds at most): see the top of the file. Not called where the scheduler polls
+// (`task.sys_can_wait` is 0: `real_wait` false).
 a.align(16,0xCC)
 a.bind(th.wait)
-if os==OS_WINDOWS and real_wait{
+if real_wait and os==OS_WINDOWS{
 a.alu_ri(x64.ALU_SUB,B64,RSP,56)
 a.store(B32,x64.mem_base(RSP,32),RDI)
 a.mov_rr(B64,RAX,RSI)
@@ -717,12 +723,58 @@ im.libs.insert("WaitOnAddress","api-ms-win-core-synch-l1-2-0")
 a.mov_ri(R8,-1)
 a.lock_xadd(x64.mem_data(runtime.D_WAKE_SLEEP),R8)
 a.alu_ri(x64.ALU_ADD,B64,RSP,56)
+}else if real_wait and os==OS_MACOS{
+// `__ulock_wait(UL_COMPARE_AND_WAIT | ULF_NO_ERRNO, &gen, gen, microseconds)`, the stack on 16 bytes.
+a.push(RBP)
+a.mov_rr(B64,RBP,RSP)
+a.alu_ri(x64.ALU_AND,B64,RSP,-16)
+a.mov_rr(B64,R9,RDI)
+a.shift_ri(x64.SH_SHL,B64,R9,32)
+a.shift_ri(x64.SH_SHR,B64,R9,32)
+a.mov_rr(B64,RAX,RSI)
+a.alu_ri(x64.ALU_ADD,B64,RAX,999)
+a.mov_ri(R11,1000)
+a.cqo()
+a.unary(x64.UN_IDIV,B64,R11)
+a.mov_rr(B64,R8,RAX)
+a.mov_ri(R10,1)
+a.lock_xadd(x64.mem_data(runtime.D_WAKE_SLEEP),R10)
+a.mov_ri(RDI,ULOCK_WAIT)
+a.lea(RSI,x64.mem_data(runtime.D_WAKE_GEN))
+a.mov_rr(B64,RDX,R9)
+a.mov_rr(B64,RCX,R8)
+ccall(mut a,mut im,os,"__ulock_wait")
+a.mov_ri(R10,-1)
+a.lock_xadd(x64.mem_data(runtime.D_WAKE_SLEEP),R10)
+a.mov_rr(B64,RSP,RBP)
+a.pop(RBP)
+}else if real_wait{
+// `futex(&gen, FUTEX_WAIT_PRIVATE, gen, &timespec)`.
+a.mov_rr(B64,R9,RDI)
+a.mov_rr(B64,RAX,RSI)
+a.mov_ri(R11,1000000000)
+a.cqo()
+a.unary(x64.UN_IDIV,B64,R11)
+a.alu_ri(x64.ALU_SUB,B64,RSP,16)
+a.store(B64,x64.mem_base(RSP,0),RAX)
+a.store(B64,x64.mem_base(RSP,8),RDX)
+a.mov_ri(R8,1)
+a.lock_xadd(x64.mem_data(runtime.D_WAKE_SLEEP),R8)
+a.mov_rr(B64,R10,RSP)
+a.mov_rr(B64,RDX,R9)
+a.mov_ri(RSI,FUTEX_WAIT_PRIVATE)
+a.lea(RDI,x64.mem_data(runtime.D_WAKE_GEN))
+a.mov_ri(RAX,SYS_FUTEX)
+a.syscall()
+a.mov_ri(R8,-1)
+a.lock_xadd(x64.mem_data(runtime.D_WAKE_SLEEP),R8)
+a.alu_ri(x64.ALU_ADD,B64,RSP,16)
 }
 a.ret()
 // wake(): see the top of the file.
 a.align(16,0xCC)
 a.bind(th.wake)
-if os==OS_WINDOWS and real_wait{
+if real_wait{
 let out=a.new_label()
 a.alu_mi(x64.ALU_CMP,B64,x64.mem_data(runtime.D_THREADS),0)
 a.jcc(x64.CC_E,out)
@@ -732,11 +784,29 @@ a.mov_ri(R8,0)
 a.lock_xadd(x64.mem_data(runtime.D_WAKE_SLEEP),R8)
 a.test_rr(B64,R8,R8)
 a.jcc(x64.CC_E,out)
+if os==OS_WINDOWS{
 a.alu_ri(x64.ALU_SUB,B64,RSP,40)
 a.lea(RCX,x64.mem_data(runtime.D_WAKE_GEN))
 ccall(mut a,mut im,os,"WakeByAddressAll")
 im.libs.insert("WakeByAddressAll","api-ms-win-core-synch-l1-2-0")
 a.alu_ri(x64.ALU_ADD,B64,RSP,40)
+}else if os==OS_MACOS{
+a.push(RBP)
+a.mov_rr(B64,RBP,RSP)
+a.alu_ri(x64.ALU_AND,B64,RSP,-16)
+a.mov_ri(RDI,ULOCK_WAKE_ALL)
+a.lea(RSI,x64.mem_data(runtime.D_WAKE_GEN))
+a.mov_ri(RDX,0)
+ccall(mut a,mut im,os,"__ulock_wake")
+a.mov_rr(B64,RSP,RBP)
+a.pop(RBP)
+}else{
+a.lea(RDI,x64.mem_data(runtime.D_WAKE_GEN))
+a.mov_ri(RSI,FUTEX_WAKE_PRIVATE)
+a.mov_ri(RDX,0x7fffffff)
+a.mov_ri(RAX,SYS_FUTEX)
+a.syscall()
+}
 a.bind(out)
 }
 a.ret()
