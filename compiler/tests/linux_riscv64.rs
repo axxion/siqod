@@ -184,7 +184,7 @@ fn programs_run_on_linux_riscv64_like_on_the_interpreter() {
         eprintln!("skipped: no RISC-V Linux host and no qemu-riscv64");
         return;
     };
-    let dir = std::env::temp_dir().join(format!("siqod-riscv64-{}", std::process::id()));
+    let dir = common::tmp_base().join(format!("siqod-riscv64-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let x86 = cfg!(all(target_os = "linux", target_arch = "x86_64"));
     let mut compared = 0;
@@ -253,7 +253,7 @@ fn crashes_end_with_a_message_and_a_trace() {
         // 2^45 words: more than the 48-bit address space.
         ("use std.io\npub fn main() !io {\n    let xs: List[Int] = List.with_capacity(1 << 45)\n    io.print(\"{xs.len()}\")\n}\n", "error: out of memory", ""),
     ];
-    let dir = std::env::temp_dir().join(format!("siqod-riscv64-crash-{}", std::process::id()));
+    let dir = common::tmp_base().join(format!("siqod-riscv64-crash-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     for (i, (text, want, frame)) in cases.iter().enumerate() {
         let image = executable(text, "c.sq", "linux-riscv64", false, false).unwrap().unwrap();
@@ -276,6 +276,6 @@ fn c_functions_are_refused_with_e0218() {
     let text = format!("use std.io\n{text}");
     let Some(Err(e)) = executable(&text, "c.sq", "linux-riscv64", false, false) else { panic!("built") };
     assert!(e.iter().any(|m| m.contains("E0218") && m.contains("RISC-V")), "{e:?}");
-    let explained = common::siq_in(&std::env::temp_dir(), &["explain", "E0218"]);
+    let explained = common::siq_in(&common::tmp_base(), &["explain", "E0218"]);
     assert!(explained.stdout.contains("RISC-V"), "{}", explained.stdout);
 }

@@ -53,7 +53,7 @@ fn check_image(image: &[u8]) {
 fn boot(image: &[u8]) -> (i32, String) {
     static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let path: PathBuf = std::env::temp_dir().join(format!("siqod-rv64-boot-{}-{n}.elf", std::process::id()));
+    let path: PathBuf = common::tmp_base().join(format!("siqod-rv64-boot-{}-{n}.elf", std::process::id()));
     std::fs::write(&path, image).unwrap();
     let mut cmd = Command::new(qemu().unwrap());
     cmd.args(["-machine", "virt", "-bios", "none", "-m", "512M", "-display", "none", "-serial", "stdio", "-monitor", "none", "-no-reboot", "-kernel"]).arg(&path);

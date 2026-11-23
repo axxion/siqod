@@ -166,7 +166,7 @@ fn programs_run_on_linux_arm64_like_on_the_interpreter() {
         eprintln!("skipped: no AArch64 Linux host and no qemu-aarch64");
         return;
     };
-    let dir = std::env::temp_dir().join(format!("siqod-arm64-{}", std::process::id()));
+    let dir = common::tmp_base().join(format!("siqod-arm64-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let x86 = cfg!(all(target_os = "linux", target_arch = "x86_64"));
     let mut compared = 0;
@@ -245,7 +245,7 @@ fn crashes_end_with_a_message_and_a_trace() {
         // 2^45 words: more than the 48-bit address space.
         ("use std.io\npub fn main() !io {\n    let xs: List[Int] = List.with_capacity(1 << 45)\n    io.print(\"{xs.len()}\")\n}\n", "error: out of memory", ""),
     ];
-    let dir = std::env::temp_dir().join(format!("siqod-arm64-crash-{}", std::process::id()));
+    let dir = common::tmp_base().join(format!("siqod-arm64-crash-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     for (i, (text, want, frame)) in cases.iter().enumerate() {
         let image = executable(text, "c.sq", "linux-arm64", false, false).unwrap().unwrap();
@@ -282,7 +282,7 @@ fn debug_information_follows_the_image() {
         assert!(names.iter().any(|x| x == n), "{n} in {names:?}");
     }
     if let Some(runner) = runner() {
-        let dir = std::env::temp_dir().join(format!("siqod-arm64-debug-{}", std::process::id()));
+        let dir = common::tmp_base().join(format!("siqod-arm64-debug-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let exe = dir.join("down");
         write_exe(&exe, &image);
@@ -308,7 +308,7 @@ fn c_calls_pass_arguments_like_c() {
         return;
     };
     let cc = if runner.is_empty() { "cc" } else { "aarch64-linux-gnu-gcc" };
-    let dir = std::env::temp_dir().join(format!("siqod-arm64-ffi-{}", std::process::id()));
+    let dir = common::tmp_base().join(format!("siqod-arm64-ffi-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("many.c"),
@@ -353,7 +353,7 @@ fn c_callbacks_on_linux_arm64() {
         eprintln!("skipped: no AArch64 Linux host and no qemu-aarch64 with an AArch64 C library");
         return;
     };
-    let dir = std::env::temp_dir().join(format!("siqod-arm64-callbacks-{}", std::process::id()));
+    let dir = common::tmp_base().join(format!("siqod-arm64-callbacks-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/standalone");
     let build = |name: &str| {
@@ -409,7 +409,7 @@ fn structs_by_value_on_linux_arm64() {
         eprintln!("skipped: no `{cc}`");
         return;
     }
-    let dir = std::env::temp_dir().join(format!("siqod-arm64-abi-{}", std::process::id()));
+    let dir = common::tmp_base().join(format!("siqod-arm64-abi-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ffi_abi");
     let lib = dir.join("libabi.so");
@@ -451,7 +451,7 @@ fn the_siqod_compiler_compiles_itself_on_linux_arm64() {
         return;
     };
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let dir = std::env::temp_dir().join(format!("siqod-arm64-self-{}", std::process::id()));
+    let dir = common::tmp_base().join(format!("siqod-arm64-self-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let reference = dir.join("built");
     let out = Command::new(common::siq()).current_dir(root.join("../selfhost")).args(["build", "--target", "linux-arm64", "-o"]).arg(&reference).output().unwrap();

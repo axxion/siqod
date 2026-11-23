@@ -106,7 +106,7 @@ fn programs_build_for_macos_where_they_build_for_linux() {
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
 fn programs_run_on_macos_like_on_the_interpreter() {
-    let dir = std::env::temp_dir().join(format!("siqod-macos-{}", std::process::id()));
+    let dir = common::tmp_base().join(format!("siqod-macos-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut compared = 0;
     for path in programs() {
@@ -155,7 +155,7 @@ fn crashes_and_exhausted_memory_end_with_a_message() {
         ("use std.io\npub fn main() !io !unsafe {\n    unsafe {\n        let p: Ptr[Int] = Ptr.from_addr(16)\n        io.print(\"{p.read()}\")\n    }\n}\n", "error: invalid memory access"),
         ("use std.io\npub fn main() !io {\n    var s = \"x\"\n    loop {\n        s = s + s\n        if s.len() > 1 << 40 {\n            io.print(s)\n        }\n    }\n}\n", "error: out of memory"),
     ];
-    let dir = std::env::temp_dir().join(format!("siqod-macos-crash-{}", std::process::id()));
+    let dir = common::tmp_base().join(format!("siqod-macos-crash-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     for (i, (text, want)) in cases.iter().enumerate() {
         let image = executable(text, Target::MacOS, false).unwrap().unwrap();
@@ -178,7 +178,7 @@ fn crashes_and_exhausted_memory_end_with_a_message() {
 fn c_calls_use_eight_integer_registers() {
     let text = "use std.io\nextern \"c\" {\n    fn getnameinfo(sa: Ptr[U8], salen: U32, host: Ptr[U8], hostlen: U32, serv: Ptr[U8], servlen: U32, flags: I32) -> I32\n}\nfn name(flags: I32) -> Str !ffi !unsafe {\n    unsafe {\n        let sa: Ptr[U8] = Ptr.alloc(16)\n        sa.write(16)\n        sa.offset(1).write(2)\n        sa.offset(4).write(127)\n        sa.offset(7).write(1)\n        let host: Ptr[U8] = Ptr.alloc(256)\n        let serv: Ptr[U8] = Ptr.alloc(32)\n        let r = getnameinfo(sa, 16, host, 256, serv, 32, flags)\n        let s = \"{r} {Str.from_c(host)}\"\n        sa.free()\n        host.free()\n        serv.free()\n        s\n    }\n}\npub fn main() !io !ffi !unsafe {\n    io.print(name(2))\n    io.print(name(0))\n}\n";
     let image = executable(text, Target::MacOS, false).unwrap().unwrap();
-    let dir = std::env::temp_dir().join(format!("siqod-macos-ffi-{}", std::process::id()));
+    let dir = common::tmp_base().join(format!("siqod-macos-ffi-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let exe = dir.join("gni");
     std::fs::write(&exe, image).unwrap();
@@ -216,7 +216,7 @@ fn debug_information_is_a_segment_of_its_own() {
     assert!(symbols >= 2, "{symbols} symbols");
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
-        let dir = std::env::temp_dir().join(format!("siqod-macos-debug-{}", std::process::id()));
+        let dir = common::tmp_base().join(format!("siqod-macos-debug-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let exe = dir.join("down");
         std::fs::write(&exe, image).unwrap();

@@ -951,7 +951,7 @@ fn a_c_library_calls_siqod_back() {
         eprintln!("skipped: no C compiler");
         return;
     };
-    let dir = std::env::temp_dir().join(format!("siqod-callbacks-probe-{}", std::process::id()));
+    let dir = common::tmp_base().join(format!("siqod-callbacks-probe-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let lib = dir.join("libcbprobe.so");
     let built = Command::new(cc).args(["-shared", "-fPIC", "-O1", "-o"]).arg(&lib).arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/standalone/callbacks_probe.c")).output().unwrap();

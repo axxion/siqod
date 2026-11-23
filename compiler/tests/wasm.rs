@@ -145,7 +145,7 @@ fn modules_run_like_the_interpreter() {
         eprintln!("skipped: no WASI runtime (install wasmtime or set SIQOD_WASMTIME)");
         return;
     };
-    let dir = std::env::temp_dir().join(format!("siqod-wasm-{}", std::process::id()));
+    let dir = common::tmp_base().join(format!("siqod-wasm-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     // The programs are independent (a file each): eight at a time, the failures reported in the order of the programs.
     let results = common::parallel(&corpus(), |path| {
@@ -183,7 +183,7 @@ fn standard_input_in_a_module() {
     };
     let src = include_str!("lib/io_stdin.sq").replace("\r\n", "\n");
     let bytes = module("io_stdin.sq", &src).unwrap().unwrap();
-    let dir = std::env::temp_dir().join(format!("siqod-wasm-stdin-{}", std::process::id()));
+    let dir = common::tmp_base().join(format!("siqod-wasm-stdin-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("io_stdin.wasm");
     std::fs::write(&file, &bytes).unwrap();

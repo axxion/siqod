@@ -122,11 +122,76 @@ fn out_of(o: Output) -> Out {
     Out { status: o.status.code().unwrap_or(-1), stdout: text(&o.stdout), stderr: text(&o.stderr) }
 }
 
-/// A new, empty directory for one test.
+/// The directory the tests make their scratch directories in: `SIQOD_TEST_TMP` when it is set (and not empty), else the system's
+/// temporary directory. It is created when it is missing.
+pub fn tmp_base() -> PathBuf {
+    match std::env::var_os("SIQOD_TEST_TMP").filter(|p| !p.is_empty()) {
+        Some(p) => {
+            let p = PathBuf::from(p);
+            let _ = std::fs::create_dir_all(&p);
+            p
+        }
+        None => std::env::temp_dir(),
+    }
+}
+
+/// The scratch directories made on the thread that runs a test are removed when it ends (its thread-local data is dropped,
+/// also when the test panics); the ones made on any other thread (the main thread, a helper thread) when the process exits.
+struct Sweep(Vec<PathBuf>);
+
+impl Drop for Sweep {
+    fn drop(&mut self) {
+        for d in self.0.drain(..) {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+}
+
+thread_local! {
+    static OWN: std::cell::RefCell<Sweep> = const { std::cell::RefCell::new(Sweep(Vec::new())) };
+}
+
+static LATE: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+unsafe extern "C" {
+    safe fn atexit(f: extern "C" fn()) -> i32;
+}
+
+extern "C" fn sweep_late() {
+    if let Ok(mut v) = LATE.lock() {
+        for d in v.drain(..) {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+}
+
+fn track(dir: &Path) {
+    let t = std::thread::current();
+    if t.name().is_some_and(|n| n != "main") && OWN.try_with(|o| o.borrow_mut().0.push(dir.to_path_buf())).is_ok() {
+        return;
+    }
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| {
+        atexit(sweep_late);
+    });
+    if let Ok(mut v) = LATE.lock() {
+        v.push(dir.to_path_buf());
+    }
+}
+
+/// A new, empty directory in `tmp_base()`, removed when the test that asked for it ends (see `Sweep`).
 pub fn scratch(tag: &str) -> PathBuf {
+    let dir = scratch_kept(tag);
+    track(&dir);
+    dir
+}
+
+/// `scratch` for a directory that outlives the test that made it (one made once for the whole run and shared by its tests):
+/// nothing removes it.
+pub fn scratch_kept(tag: &str) -> PathBuf {
     static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("siqod-{tag}-{}-{n}", std::process::id()));
+    let dir = tmp_base().join(format!("siqod-{tag}-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir

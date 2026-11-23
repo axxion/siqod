@@ -80,7 +80,7 @@ bin/siq test examples/shapes.sq
 bin/siq check --json examples/errors.sq
 ```
 
-The test suite (`cd compiler && cargo test --release`; cargo only runs it) builds the compiler from `selfhost/` with `bin/siq` (or the seed named by `SIQ_SEED`), lets that build itself, and drives the result through its command line (`SIQ=path` names another compiler to test); outputs are compared with the recordings in `compiler/tests/expect`, executables with what the interpreter does, and the compiler with itself (stage 2 = stage 3 for every target).
+The test suite (`cd compiler && cargo test --release`; cargo only runs it) builds the compiler from `selfhost/` with `bin/siq` (or the seed named by `SIQ_SEED`), lets that build itself, and drives the result through its command line (`SIQ=path` names another compiler to test); outputs are compared with the recordings in `compiler/tests/expect`, executables with what the interpreter does, and the compiler with itself (stage 2 = stage 3 for every target). The tests make their scratch directories (`siqod-*`) in the system temporary directory, or in `SIQOD_TEST_TMP` when it is set (created if missing; on a machine with a small or crowded system drive: `SIQOD_TEST_TMP=/big/disk/siqod-tmp cargo test --release`), and each test removes its own when it ends, also when it fails.
 
 ## For agents
 

@@ -130,7 +130,7 @@ fn friction_diagnostics_explain_themselves() {
 
 #[test]
 fn files_and_environment() {
-    let dir = std::env::temp_dir().join(format!("siqod-fs-{}", std::process::id())).display().to_string().replace('\\', "/");
+    let dir = common::tmp_base().join(format!("siqod-fs-{}", std::process::id())).display().to_string().replace('\\', "/");
     let src = format!(
         "use std.io\nuse std.fs\nuse std.env\npub fn main() !io !fs !env !panic {{\n    let d = \"{dir}\"\n    fs.create_dir(\"{{d}}/sub\").unwrap()\n    fs.write_text(\"{{d}}/a.txt\", \"one\").unwrap()\n    fs.append_text(\"{{d}}/a.txt\", \" two\").unwrap()\n    io.print(fs.read_text(\"{{d}}/a.txt\").unwrap())\n    io.print(\"{{fs.exists(\"{{d}}/a.txt\")}} {{fs.list_dir(d).unwrap().len()}}\")\n    for name in fs.list_dir(d).unwrap() {{\n        io.print(name)\n    }}\n    fs.remove(\"{{d}}/a.txt\").unwrap()\n    match fs.read_text(\"{{d}}/a.txt\") {{\n        ok(_) => io.print(\"still there\")\n        err(fs.Err.NotFound(p)) => io.print(\"gone {{p == \"{{d}}/a.txt\"}}\")\n        err(_) => io.print(\"other error\")\n    }}\n    fs.remove(\"{{d}}/sub\").unwrap()\n    fs.remove(d).unwrap()\n    io.print(\"{{fs.exists(d)}} {{env.args()}} {{env.get(\"PATH\").is_some()}} {{env.get(\"SIQOD_UNSET_VARIABLE\").is_none()}}\")\n}}\n"
     );
@@ -237,7 +237,7 @@ pub fn main() !io !panic {
 #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
 #[test]
 fn files_and_environment_natively() {
-    let dir = std::env::temp_dir().join(format!("siqod-native-fs-{}", std::process::id())).display().to_string().replace('\\', "/");
+    let dir = common::tmp_base().join(format!("siqod-native-fs-{}", std::process::id())).display().to_string().replace('\\', "/");
     let src = format!(
         r#"use std.io
 use std.fs
