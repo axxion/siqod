@@ -527,6 +527,10 @@ pub fn run_limited(mut cmd: Command, secs: u64) -> Out {
             break s.code().unwrap_or(-1);
         }
         if start.elapsed() > Duration::from_secs(secs) {
+            // The whole tree: a browser's helper processes would keep the pipes open after the parent was killed.
+            if cfg!(windows) {
+                let _ = Command::new("taskkill").args(["/F", "/T", "/PID", &child.id().to_string()]).output();
+            }
             let _ = child.kill();
             let _ = child.wait();
             break TIMED_OUT;

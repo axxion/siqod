@@ -96,20 +96,34 @@ fn visit(browser: &Path, url: &str, budget: u32) -> String {
 
 /// `visit` with more switches for the browser.
 fn visit_with(browser: &Path, url: &str, budget: u32, extra: &[&str]) -> String {
-    let profile = common::scratch("web-profile");
-    let mut cmd = Command::new(browser);
-    cmd.args(["--headless=new", "--disable-gpu", "--no-sandbox", "--no-first-run", "--no-default-browser-check", "--disable-extensions"])
-        .args(["--disable-background-networking", "--disable-component-update", "--disable-sync", "--mute-audio"])
-        // No keychain: on macOS Chrome may otherwise wait for a person to answer its keychain prompt.
-        .args(["--use-mock-keychain", "--password-store=basic"])
-        .args(extra)
-        .arg(format!("--user-data-dir={}", profile.display()))
-        .arg(format!("--virtual-time-budget={budget}"))
-        .arg("--dump-dom")
-        .arg(url);
-    let out = common::run_limited(cmd, 180);
-    let _ = std::fs::remove_dir_all(&profile);
-    assert_ne!(out.status, common::TIMED_OUT, "{url}: the browser did not finish");
+    // One browser at a time in this process, however many tests run at once: several headless browsers starting together on a loaded
+    // machine lose their pages (a browser that never answers). The lock is held for the run of the browser only (the pages are built
+    // and served meanwhile). A poisoned lock (another test failed while holding it) is still a lock.
+    static ONE_BROWSER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE_BROWSER.lock().unwrap_or_else(|e| e.into_inner());
+    // A browser that does not start (it never answers: no page, killed at the limit) is started once more, with a profile
+    // directory of its own again; what the page then holds is for the assertions of the test, which are never repeated.
+    let mut out = common::Out { status: common::TIMED_OUT, stdout: String::new(), stderr: String::new() };
+    for _attempt in 0..2 {
+        let profile = common::scratch("web-profile");
+        let mut cmd = Command::new(browser);
+        cmd.args(["--headless=new", "--disable-gpu", "--no-sandbox", "--no-first-run", "--no-default-browser-check", "--disable-extensions"])
+            .args(["--disable-background-networking", "--disable-component-update", "--disable-sync", "--mute-audio"])
+            // No keychain: on macOS Chrome may otherwise wait for a person to answer its keychain prompt.
+            .args(["--use-mock-keychain", "--password-store=basic"])
+            .args(extra)
+            .arg(format!("--user-data-dir={}", profile.display()))
+            .arg(format!("--virtual-time-budget={budget}"))
+            .arg("--dump-dom")
+            .arg(url);
+        out = common::run_limited(cmd, 180);
+        let _ = std::fs::remove_dir_all(&profile);
+        // Started: it ended and wrote a document. Not started: killed at the limit, or ended at once with nothing.
+        if out.status != common::TIMED_OUT && out.stdout.contains("</html>") {
+            break;
+        }
+    }
+    assert_ne!(out.status, common::TIMED_OUT, "{url}: the browser did not finish (twice)");
     out.stdout
 }
 
