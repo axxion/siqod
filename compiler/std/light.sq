@@ -5,8 +5,24 @@
 // is the surface's own colour, `art.flat()`), rains on it, and upscales it with nearest neighbours into pixels for `window.put_pixels`.
 // A frame is cut in bands of rows made by tasks (`task.par_map`) and joined in order, so the bytes are the same for any number of threads.
 // Only `+ - * /`, `sqrt`, `floor`, the fixed functions of `std.math` and `std.noise`, and integers: the same bytes on every target.
-/// The rows of a band: the unit of work of a thread.
-const BAND:Int=8
+/// The most rows of a band (the unit of work of a thread, and what a band's own copies cost for the rows it shares with its neighbours).
+const BAND:Int=16
+/// The fewest rows of a band.
+const BAND_MIN:Int=4
+// The rows of a band for a frame of `h` rows: the parts of a parallel map are four to a thread and a part of one band is what the pool schedules
+// evenly, so the bands are cut to be about that many (a band takes 1.3 ms of a frame of 640 by 360 at 12 rows and the last of a thread's bands is the
+// time the others wait for). Only the speed depends on it, never the pixels.
+fn band_rows(h:Int)->Int{
+let want=task.sys_threads()*4
+var r=(h+want-1)/want
+if r<light.BAND_MIN{
+r=light.BAND_MIN
+}
+if r>light.BAND{
+r=light.BAND
+}
+r
+}
 fn clampf(v:Float,lo:Float,hi:Float)->Float{
 if v<lo{lo}else if v>hi{hi}else{v}
 }
@@ -441,6 +457,7 @@ fall:Float
 struct Prep{
 w:Int
 h:Int
+br:Int
 zoom:Int
 scale:Float
 tx:Float
@@ -476,7 +493,8 @@ ab:Float
 hr:Float
 hg:Float
 hb:Float
-lamps:List[light.Lamp]
+lf:Buf[F64]
+nl:Int
 psteps:Int
 fs:Buf[F64]
 fp:Buf[F64]
@@ -494,10 +512,20 @@ exposure:Float
 ground:Buf[U8]
 kind:Int
 paper:Bool
-rgb:List[vec.Vec3]
+rgbf:Buf[F64]
 edge:Int
 m:light.Maths
 pal:light.Pal
+}
+// The palette's colours as three floats each in one buffer (a list of `Vec3` is shared by every band, and reading one of its elements costs an atomic count).
+fn flat_rgb(rgb:List[vec.Vec3])->Buf[F64]{
+var f:Buf[F64]=Buf.new(rgb.len()*3+3)
+for i in 0..rgb.len(){
+f[i*3]=rgb[i].x
+f[i*3+1]=rgb[i].y
+f[i*3+2]=rgb[i].z
+}
+f
 }
 fn prepare(fr:sprite.Frame,cam:art.Camera,sc:light.Scene)->light.Prep{
 var ground:Buf[U8]=Buf.new(256)
@@ -528,12 +556,28 @@ let py=fr.h.to[Float]()*0.5-(d.x*cam.up.x+d.y*cam.up.y+d.z*cam.up.z)*cam.scale
 let k=p.intensity*p.level(sc.time)*ex
 lamps.push(light.Lamp{sx:px,sy:py,wx:p.x,wy:p.y,wz:p.z,cr:p.color.x*k,cg:p.color.y*k,cb:p.color.z*k,rad:p.radius*cam.scale,r2:p.radius*p.radius,fall:p.falloff})
 }
+var lf:Buf[F64]=Buf.new(lamps.len()*11+1)
+for k in 0..lamps.len(){
+let l=lamps[k]
+let o=k*11
+lf[o]=l.sx
+lf[o+1]=l.sy
+lf[o+2]=l.wx
+lf[o+3]=l.wy
+lf[o+4]=l.wz
+lf[o+5]=l.cr
+lf[o+6]=l.cg
+lf[o+7]=l.cb
+lf[o+8]=l.rad
+lf[o+9]=l.r2
+lf[o+10]=l.fall
+}
 let wth=sc.weather
 let ovc=vec.smoothstep(0.45,0.9,wth.cloud)
 let over=1.0-0.85*ovc
 let dayk=vec.smoothstep(0.0,0.3,s.elevation)
 let dark=(1.0-0.3*wth.cloud)*(1.0+0.9*ovc*dayk)
-light.Prep{w:fr.w,h:fr.h,zoom:sc.zoom,scale:cam.scale,tx:cam.target.x,ty:cam.target.y,tz:cam.target.z,rx:cam.right.x,ry:cam.right.y,rz:cam.right.z,ux:cam.up.x,uy:cam.up.y,uz:cam.up.z,vx:cam.toward.x,vy:cam.toward.y,vz:cam.toward.z,sun_on:sun_on,lx:s.dir.x,ly:s.dir.y,lz:s.dir.z,sr:s.color.x*ex*over,sg:s.color.y*ex*over,sb:s.color.z*ex*over,ssx:sx*cam.scale,ssy:-sy*cam.scale,ssz:sz,sdist:sdist,steps:sc.steps,fs:fs,fp:fp,fsi:light.fixtable(fs),fpi:light.fixtable(fp),soft:sc.soft,bias:sc.bias,thick:sc.thick,ar:s.sky.x*ex*dark,ag:s.sky.y*ex*dark,ab:s.sky.z*ex*dark,hr:s.horizon.x,hg:s.horizon.y,hb:s.horizon.z,lamps:lamps,psteps:sc.point_steps,snow:wth.snow,wet:wth.wet,rain:wth.rain,cloud:wth.cloud,fog:wth.fog,wind:wth.wind,time:sc.time,seed:sc.seed,exposure:ex,ground:ground,kind:sc.look.kind,paper:sc.look.paper,rgb:sc.look.palette.rgb,edge:(1.5/cam.scale*2048.0).round().to[Int]()+1,m:sc.mt,pal:sc.pt}
+light.Prep{w:fr.w,h:fr.h,br:light.band_rows(fr.h),zoom:sc.zoom,scale:cam.scale,tx:cam.target.x,ty:cam.target.y,tz:cam.target.z,rx:cam.right.x,ry:cam.right.y,rz:cam.right.z,ux:cam.up.x,uy:cam.up.y,uz:cam.up.z,vx:cam.toward.x,vy:cam.toward.y,vz:cam.toward.z,sun_on:sun_on,lx:s.dir.x,ly:s.dir.y,lz:s.dir.z,sr:s.color.x*ex*over,sg:s.color.y*ex*over,sb:s.color.z*ex*over,ssx:sx*cam.scale,ssy:-sy*cam.scale,ssz:sz,sdist:sdist,steps:sc.steps,fs:fs,fp:fp,fsi:light.fixtable(fs),fpi:light.fixtable(fp),soft:sc.soft,bias:sc.bias,thick:sc.thick,ar:s.sky.x*ex*dark,ag:s.sky.y*ex*dark,ab:s.sky.z*ex*dark,hr:s.horizon.x,hg:s.horizon.y,hb:s.horizon.z,lf:lf,nl:lamps.len(),psteps:sc.point_steps,snow:wth.snow,wet:wth.wet,rain:wth.rain,cloud:wth.cloud,fog:wth.fog,wind:wth.wind,time:sc.time,seed:sc.seed,exposure:ex,ground:ground,kind:sc.look.kind,paper:sc.look.paper,rgbf:light.flat_rgb(sc.look.palette.rgb),edge:(1.5/cam.scale*2048.0).round().to[Int]()+1,m:sc.mt,pal:sc.pt}
 }
 // OKLab (L, a, b) of the sRGB colour of three bytes, from the tables.
 fn oklab(m:light.Maths,r:Int,g:Int,b:Int)->(Float,Float,Float){
@@ -861,12 +905,17 @@ var pr=0.0
 var pg=0.0
 var pb=0.0
 for k in act{
-let l=p.lamps[k]
-let dx=l.wx-wx
-let dy=l.wy-wy
-let dzz=l.wz-wz
+let o=k*11
+let lwx=p.lf[o+2]
+let lwy=p.lf[o+3]
+let lwz=p.lf[o+4]
+let lr2=p.lf[o+9]
+let lfall=p.lf[o+10]
+let dx=lwx-wx
+let dy=lwy-wy
+let dzz=lwz-wz
 let d2=dx*dx+dy*dy+dzz*dzz
-if d2>=l.r2{
+if d2>=lr2{
 continue
 }
 let d=math.sqrt(d2)
@@ -877,17 +926,17 @@ let ndl=(nx*dx+ny*dy+nz*dzz)/d
 if ndl<=0.0{
 continue
 }
-let f=1.0-d2/l.r2
-var att=f*f/(1.0+l.fall*d2)*ndl
+let f=1.0-d2/lr2
+var att=f*f/(1.0+lfall*d2)*ndl
 if p.psteps>0 and att>0.004{
 let sx=(dx*p.rx+dy*p.ry+dzz*p.rz)*p.scale
 let sy=-(dx*p.ux+dy*p.uy+dzz*p.uz)*p.scale
 let sz=dx*p.vx+dy*p.vy+dzz*p.vz
 att=att*light.shadow(bd.dep,w,p.h,x,y,(dz-32768)*32,sx,sy,sz,d,p.fp,p.fpi,p.psteps,light.jit(x+k*17,y),0.1,0.07,1.4)
 }
-pr+=l.cr*att
-pg+=l.cg*att
-pb+=l.cb*att
+pr+=p.lf[o+5]*att
+pg+=p.lf[o+6]*att
+pb+=p.lf[o+7]*att
 }
 ir+=pr
 ig+=pg
@@ -968,7 +1017,9 @@ pick=light.vote(p.m,p.pal,tr,tg,tb,sr,sg,sb,pq.to[Float]()*0.06666666666666667)
 cache[slot]=key
 cache[slot+1]=pick
 }
-var oc=p.rgb[pick]
+var ocr=p.rgbf[pick*3]
+var ocg=p.rgbf[pick*3+1]
+var ocb=p.rgbf[pick*3+2]
 // the outline: a pixel with a much farther neighbour is on a silhouette
 if not is_ground{
 let e=p.edge
@@ -983,12 +1034,15 @@ rim=true
 rim=true
 }
 if rim{
-oc=p.rgb[light.nearest_rgb(p,art.ink(oc))]
+let k=light.nearest_rgb(p,art.ink(light.v3(ocr,ocg,ocb)))
+ocr=p.rgbf[k*3]
+ocg=p.rgbf[k*3+1]
+ocb=p.rgbf[k*3+2]
 }
 }
-oc_r=oc.x
-oc_g=oc.y
-oc_b=oc.z
+oc_r=ocr
+oc_g=ocg
+oc_b=ocb
 }else{
 // gouache: the tone of the light, broken by brush strokes laid in the world, the ramp of the colour, tinted by the light's colour
 let tone=light.clampf(dl/1.35,0.0,1.0)
@@ -1050,10 +1104,10 @@ var rr=light.mix(oc_r,0.78*lv+0.1,0.4*s)
 var rg=light.mix(oc_g,0.84*lv+0.1,0.4*s)
 var rb=light.mix(oc_b,0.96*lv+0.12,0.4*s)
 if p.kind==0{
-let rc=p.rgb[light.nearest_rgb(p,light.v3(rr,rg,rb))]
-rr=rc.x
-rg=rc.y
-rb=rc.z
+let k=light.nearest_rgb(p,light.v3(rr,rg,rb))
+rr=p.rgbf[k*3]
+rg=p.rgbf[k*3+1]
+rb=p.rgbf[k*3+2]
 }
 oc_r=rr
 oc_g=rg
@@ -1098,9 +1152,10 @@ pal.ord[best]
 // The lamps that reach rows `y0` to `y1` of the frame.
 fn lamps_of_band(p:light.Prep,y0:Int,y1:Int)->List[Int]{
 var out:List[Int]=[]
-for k in 0..p.lamps.len(){
-let l=p.lamps[k]
-if l.sy+l.rad>=y0.to[Float]() and l.sy-l.rad<=y1.to[Float](){
+for k in 0..p.nl{
+let sy=p.lf[k*11+1]
+let rad=p.lf[k*11+8]
+if sy+rad>=y0.to[Float]() and sy-rad<=y1.to[Float](){
 out.push(k)
 }
 }
@@ -1172,16 +1227,8 @@ for i in p.pal.ord{
 ord.push(i)
 }
 q.pal=light.Pal{n:p.pal.n,lidx:light.copyi(p.pal.lidx),ord:ord,pl:light.copyf(p.pal.pl),pa:light.copyf(p.pal.pa),pb:light.copyf(p.pal.pb),ph0:light.copyf(p.pal.ph0),ph1:light.copyf(p.pal.ph1)}
-var lamps:List[light.Lamp]=[]
-for l in p.lamps{
-lamps.push(l)
-}
-q.lamps=lamps
-var rgb:List[vec.Vec3]=[]
-for c in p.rgb{
-rgb.push(c)
-}
-q.rgb=rgb
+q.lf=light.copyf(p.lf)
+q.rgbf=light.copyf(p.rgbf)
 q.ground=light.copyu(p.ground)
 q.fs=light.copyf(p.fs)
 q.fp=light.copyf(p.fp)
@@ -1189,12 +1236,12 @@ q.fsi=light.copyi(p.fsi)
 q.fpi=light.copyi(p.fpi)
 q
 }
-// One band: the rows of art pixels `b * BAND` on, lit and given the look, as pixels (the join upscales them by the zoom).
+// One band: the rows of art pixels `b * p.br` on, lit and given the look, as pixels (the join upscales them by the zoom).
 fn band(p0:light.Prep,fr:sprite.Frame,b:Int)->Buf[U32]{
 let p=light.solo(p0)
 let w=p.w
-let y0=b*light.BAND
-let rows=if y0+light.BAND<p.h{light.BAND}else{p.h-y0}
+let y0=b*p.br
+let rows=if y0+p.br<p.h{p.br}else{p.h-y0}
 var out:Buf[U32]=Buf.new(rows*w)
 var cache:Buf[Int]=Buf.new(2048)
 let bd=light.strip(fr,y0,rows)
@@ -1203,9 +1250,9 @@ for ry in 0..rows{
 let y=y0+ry
 var act:List[Int]=[]
 for k in near{
-let l=p.lamps[k]
-let dy=(y.to[Float]()+0.5)-l.sy
-if dy*dy<l.rad*l.rad{
+let dy=(y.to[Float]()+0.5)-p.lf[k*11+1]
+let rad=p.lf[k*11+8]
+if dy*dy<rad*rad{
 act.push(k)
 }
 }
@@ -1255,14 +1302,14 @@ let zw=w*z
 var out:Buf[U32]=Buf.new(zw*p.h*z)
 if z==1{
 for k in 0..order.len(){
-out.copy_from(order[k]*light.BAND*w,parts[k],0,parts[k].len())
+out.copy_from(order[k]*p.br*w,parts[k],0,parts[k].len())
 }
 return out
 }
 var line:Buf[U32]=Buf.new(zw)
 for k in 0..order.len(){
 let part=parts[k]
-let y0=order[k]*light.BAND
+let y0=order[k]*p.br
 for ry in 0..part.len()/w{
 let row=ry*w
 for x in 0..w{
@@ -1284,7 +1331,7 @@ out
 pub fn render(fr0:sprite.Frame,cam:art.Camera,sc:light.Scene)->Buf[U32]!async{
 let fr=light.compact(fr0)
 let p=light.prepare(fr,cam,sc)
-let nb=(fr.h+light.BAND-1)/light.BAND
+let nb=(fr.h+p.br-1)/p.br
 let order=light.spread(nb)
 light.join_spread(p,order,order.par_map(|b|light.band(p,fr,b)))
 }
@@ -1292,7 +1339,7 @@ light.join_spread(p,order,order.par_map(|b|light.band(p,fr,b)))
 pub fn render_serial(fr0:sprite.Frame,cam:art.Camera,sc:light.Scene)->Buf[U32]{
 let fr=light.compact(fr0)
 let p=light.prepare(fr,cam,sc)
-let nb=(fr.h+light.BAND-1)/light.BAND
+let nb=(fr.h+p.br-1)/p.br
 let order=light.indices(nb)
 light.join_spread(p,order,order.map(|b|light.band(p,fr,b)))
 }
