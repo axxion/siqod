@@ -30,7 +30,7 @@ if "--runs" in sys.argv:
 work = tempfile.mkdtemp(prefix="siqod-parallel-")
 print(f"{'workload':10}" + "".join(f" {str(n) + ' thr':>16}" for n in counts))
 failed = False
-for name in sorted(f[:-3] for f in os.listdir(HERE) if f.endswith(".sq")):
+for name in sorted(f[:-3] for f in os.listdir(HERE) if f.endswith(".sq") and f != "short_parts.sq"):  # that one prints times: short_parts.py
     exe = os.path.join(work, name + (".exe" if os.name == "nt" else ""))
     r = subprocess.run([siq, "build", os.path.join(HERE, name + ".sq"), "-o", exe], capture_output=True, text=True)
     if r.returncode:
