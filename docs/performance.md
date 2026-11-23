@@ -846,3 +846,31 @@ Native Windows, the 12-core 24-thread Ryzen 9 5900X **that other sessions kept a
 | 8 | 93 ms |
 
 **The budget is missed**: 93 ms with 8 threads against 50 ms (1.9 times over) on this loaded machine, and 85 ms on one thread (1.7 times). What is known: the passes are parallel (the vertex stage in chunks of 32 instances, the fragment stage in bands of 16 rows; before the vertex stage was made parallel it was a serial 35 ms in each pass and 8 threads gave 150 ms against 200 ms for one), so on an idle machine the 8 threads should take the scene under the budget (the parallel part would need to scale by 1.7 for that), but that is an expectation and was not measured. Why it is slow at all: a stage is a closure that gets a `FragIn` with a list of `Vec4` and gives a list, so each of the 74,000 fragments of the main pass builds a handful of small lists and vectors, and the vertex stage runs 51,000 times in all with a `Vec3` frame built each time; nothing was profiled finer than the two passes. Not tried: binning primitives by band (each band now walks all of a pass's primitives), caching the 32-bit words of storage buffers between draws, and the compiled shaders of 5.9g2, which remove the allocations (the shaders become native code on `gpu.soft` too).
+
+### 5.9g2: what the forge-like scene spends, and what the stages cost
+
+The question of 5.9g2c is whether shaders compiled to flat native code (no `FragIn` with lists of `Vec4`, no `Binds` decoding on every call) take the scene of 5.9g1b to its budget. Before designing the flat calling convention, `siq profile` (a sampling profiler built into `siq`: the program is built with a poll at function entries and loop heads, about 850 samples a second) ran `time_main.sq` 60 times on one thread (`SIQ_THREADS=1`), Windows, the same machine:
+
+| function | self | with callees |
+|---|---|---|
+| `gpu.Binds.mat4` | 11.4% | 24.3% |
+| `gpu.render_band` | 11.3% | 49.6% |
+| `aset[Array[F32, 16]]` (the 16 stores that `mat4` made into a matrix) | 10.8% | 10.8% |
+| `gpu.Binds.find` (the linear search of a binding in a list of tuples) | 9.1% | 9.1% |
+| `F32.floor` | 5.8% | 5.8% |
+| `gpu.cmp_pass`, `Vec4.mul`, `write_px`, `addr`, `unorm_byte`, `quantize`, `interp`, `Binds.vec4`, `Map.find[Int, SV]` (the vertex cache) | 1.9% to 4.0% each | |
+
+Two things follow. The time is mostly the rasteriser's own machinery (the band loop, depth and blend, quantising, interpolating, the vertex cache), not the closures of the shaders; what the stages do cost is the reading of bound buffers. And the profiler is not neutral: the same program took 139 ms a scene profiled and 91 ms built plainly, the polls weighing most on call-heavy code, so the shares of small functions that are called often (`aset`, `find`, `mat4`) are overstated. The profile is a guide to where to look, not a measure of what a change saves.
+
+**What was changed** (`compiler/std/gpu.sq`, bytes of every golden unchanged: `gpu` 11 of 11): the bound resources of a draw are a dense table indexed by binding (`Binds.find` was a search through `(binding, resource)` pairs, copying a pair with reference counts at each step), and `Binds.mat4` builds its `Mat4` from a literal of 16 loads where it filled an `Array` by 16 stores. Measured with the two programs interleaved (`forge_time 15`, the median of 15 scenes of each, three rounds, the least of them; the machine at 15% load):
+
+| threads | before | after |
+|---|---|---|
+| 1 | 87 ms | 82 ms |
+| 8 | 94 ms | 75 ms |
+
+The budget of `docs/gpu-design.md` section 6 (under 50 ms at 320 by 180 on 8 cores) is still missed, 1.5 times over. A second profile after the change has no `mat4` or `aset` left in the top of the list; the largest items are the band loop (11%), `F32.floor` (8.4%), `Binds.find` (5.6%), the vertex cache (5.4%), `cmp_pass` (5.1%), `Vec4.mul` (4.3%).
+
+**A correction to 5.9g1b.** That section expected that on an idle machine 8 threads would bring the scene under the budget. The measurement here, at 15% load, does not show it: before the change 8 threads took 94 ms and one thread 87 ms (no gain from threads), after it 75 against 82. The passes are parallel in their bands, but the vertex stage, the per-band walk of every primitive of the pass (no binning) and the join of the band buffers are not; the expectation stands unmeasured and the scene is not under 50 ms on any thread count measured.
+
+**What this says about compiled shaders.** The share of the stage functions and what they call (the `Binds` reads, the `Vec4` and `Vec3` operations, the allocation of `FragIn` and the lists) was 12% to 35% in the two profiles, with the profiler's bias towards calls in the larger figure. Even if a compiled shader cost nothing, the 87 ms of one thread would still be 57 to 77 ms by that reading, so 5.9g2c cannot expect the budget from shaders alone; it has to carry the flat `frag_px` with it (an `FragIn` that is a record of scalars, one `Binds` read per resource and not per call, binning of primitives by band, the vertex cache as an array), and the measurement has to be repeated with it. This is an attribution from a biased sampler, not a measurement of a compiled path; none exists yet.
