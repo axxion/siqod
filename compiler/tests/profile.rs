@@ -218,22 +218,14 @@ fn main() {
 #[test]
 fn the_frame_times_of_a_frame_loop_come_with_percentiles_and_the_frames_over_budget() {
     // `window.frame_loop` calls `prof.frame` with the microsecond a frame starts at (nothing in a program that is not profiled); a
-    // program without a window can call it itself.
-    let src = r#"use std.time
-
-fn work(ms: Int) {
-    let t = time.now()
-    var s = 0
-    while time.elapsed(t).millis() < ms {
-        s += 1
-    }
-}
-
-fn main() {
-    let start = time.now()
+    // program without a window can call it itself. The profiler keeps only the numbers it is given, so this program hands it
+    // made-up times (no clock, no busy loop: a stalled or loaded machine cannot change what the report says): sixty frames of 8 ms,
+    // every tenth one of 40 ms.
+    let src = r#"fn main() {
+    var t = 1000
     for k in 0..60 {
-        prof.frame(time.elapsed(start).nanos() / 1000)
-        work(if k % 10 == 9 { 40 } else { 8 })
+        prof.frame(t)
+        t += if k % 10 == 9 { 40000 } else { 8000 }
     }
     print("done")
 }
@@ -242,13 +234,39 @@ fn main() {
     assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
     let doc = json_of(&o);
     let frames = doc.get("frames").unwrap();
-    assert!(num(frames, "count") >= 55.0, "{frames:?}");
-    let (p50, p95, max) = (num(frames, "p50_ms"), num(frames, "p95_ms"), num(frames, "max_ms"));
-    assert!(p50 >= 7.0 && p50 < 25.0 && p95 >= 35.0 && max >= p95 && max < 200.0, "{frames:?}");
-    assert_eq!(num(frames, "over_budget"), 5.0, "six of the sixty frames are long ones: {frames:?}");
+    // The frames are the gaps between the sixty starts: fifty-nine of them, five of 40 ms.
+    assert_eq!(num(frames, "count"), 59.0, "{frames:?}");
+    assert_eq!(num(frames, "p50_ms"), 8.0, "{frames:?}");
+    assert_eq!(num(frames, "p95_ms"), 40.0, "{frames:?}");
+    assert_eq!(num(frames, "max_ms"), 40.0, "{frames:?}");
+    assert_eq!(num(frames, "over_budget"), 5.0, "five of the fifty-nine frames are long ones: {frames:?}");
     assert_eq!(num(frames, "budget_ms"), 20.0);
     let o = common::siq_in(&dir, &["profile", "frames.sq"]);
-    assert!(o.stdout.contains("frames: ") && o.stdout.contains("over the 16.70 ms budget"), "{}", o.stdout);
+    assert!(o.stdout.contains("frames: 59, p50 8.00 ms, p95 40.00 ms") && o.stdout.contains("5 over the 16.70 ms budget"), "{}", o.stdout);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_frame_times_of_a_program_are_taken_from_the_clock_it_reads() {
+    // The same with the program's own clock, which is all a real frame loop has: only what no load can break (no frame missing,
+    // none shorter than the pause before it, none longer than a generous limit).
+    let src = r#"use std.time
+
+fn main() {
+    let start = time.now()
+    for _k in 0..20 {
+        prof.frame(time.elapsed(start).nanos() / 1000)
+        time.sleep(time.Duration.from_millis(3))
+    }
+    print("done")
+}
+"#;
+    let (o, dir) = profile("clockframes.sq", src, &["--json"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    let doc = json_of(&o);
+    let frames = doc.get("frames").unwrap();
+    assert!(num(frames, "count") >= 15.0, "{frames:?}");
+    assert!(num(frames, "p50_ms") >= 2.0 && num(frames, "max_ms") >= num(frames, "p50_ms") && num(frames, "max_ms") < 20000.0, "{frames:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
