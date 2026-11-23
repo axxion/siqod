@@ -1,0 +1,841 @@
+// The shader subset (5.9g2, G2 of `docs/gpu-design.md`): a function marked `@shader` is checked against the rules a shader
+// compiler needs (no allocation, no closures, no recursion, no effects, only shader functions and the shader forms of the
+// library), each with a code and a fix. `@shader` marks a helper; `@shader(vertex)`, `@shader(fragment)` and
+// `@shader(compute)` mark an entry point and its signature is checked. Written over the typed tree like `effects.sq`.
+use pkg.ast
+use pkg.diag
+use pkg.resolver
+use pkg.shaderir
+use pkg.spirv
+use pkg.spirvval
+use pkg.stdlink
+use pkg.tyctx
+use pkg.typeck
+use pkg.types
+/// The names of the stages an entry point can have.
+pub fn stages()->List[Str]{
+["vertex","fragment","compute"]
+}
+// The types of `std.gpu` a shader may hold.
+fn gpu_types()->List[Str]{
+["Vec2","Vec3","Vec4","Mat4","VertexIn","VertexOut","FragIn","FragOut","ComputeIn","Store","Binds"]
+}
+// The functions of `std.gpu` a shader may call (the shader forms of the library).
+fn gpu_fns()->List[Str]{
+["v2","v3","v4","saturate","mix","color","colors","discard"]
+}
+// The methods of numbers a shader may call.
+fn scalar_methods()->List[Str]{
+["sqrt","abs","min","max","floor","ceil","trunc","to","len"]
+}
+// The methods that grow or change a list: heap allocation.
+fn growers()->List[Str]{
+["push","pop","insert","remove","clear","extend","truncate","sort","reverse","retain","drain","append"]
+}
+fn short(n:Str)->Str{
+n.split(".").last().unwrap_or("")
+}
+fn key(lo:Int,hi:Int)->Int{
+lo*4294967296+hi
+}
+// The stage an item is marked with: `none` when it is not a shader, `some("")` for a helper.
+fn shader_attr(attrs:List[ast.Attr])->Opt[Str]{
+for a in attrs{
+if a.name.name=="shader"{
+if a.args.is_empty(){
+return some("")
+}
+match a.args[0].kind{
+Ident(n)=>return some(n)
+_=>return some("?")
+}
+}
+}
+none
+}
+struct Edge{
+from:Int
+to:Int
+span:ast.Span
+}
+struct Walker{
+ck:typeck.Ck
+// The function being walked, as an item index (impl members: the index of the impl, offset by a million per position).
+cur:Int
+// Expressions with a type that is not allowed, reported so far (an expression is reported when none of its parts was).
+bad:Int
+calls:List[Edge]
+// The signature had a type that is not allowed: the same type is not reported again inside the body.
+quiet:Bool
+found:List[diag.Diag]
+}
+impl Walker{
+fn err(mut self,code:Str,span:ast.Span,msg:Str){
+self.found.push(diag.error(code,span.lo,span.hi,msg))
+self.bad+=1
+}
+fn adt_ok(self,i:Int,args:List[types.Ty],depth:Int)->Bool{
+let a=self.ck.cx.adts[i]
+match a.item{
+some(it)=>{
+let item=self.ck.cx.items[it]
+let lib=match item.origin{
+some(m)=>m=="gpu"
+none=>false
+}
+if lib{
+return gpu_types().contains(short(a.name))
+}
+if not a.generics.is_empty()or depth>6{
+return false
+}
+match a.kind{
+StructKind(fs)=>{
+for f in fs{
+if not self.ty_ok(f.ty,depth+1){
+return false
+}
+}
+true
+}
+EnumKind(vs)=>{
+for v in vs{
+if not v.fields.is_empty(){
+return false
+}
+}
+true
+}
+}
+}
+none=>false
+}
+}
+fn ty_ok(self,t:types.Ty,depth:Int)->Bool{
+match t{
+TInt(k)=>k==types.IntTy.I32 or k==types.IntTy.U32 or k==types.IntTy.I64
+TFloat(k)=>k==types.FloatTy.F32
+TBool=>true
+TUnit=>true
+TNever=>true
+TTuple(ts)=>{
+for x in ts{
+if not self.ty_ok(x,depth+1){
+return false
+}
+}
+true
+}
+TAdt(i,args)=>self.adt_ok(i,args,depth)
+TBuiltin(b,ts)=>{
+match b{
+List=>self.ty_ok(ts[0],depth+1)
+Array=>self.ty_ok(ts[0],depth+1)
+Range=>self.ty_ok(ts[0],depth+1)
+_=>false
+}
+}
+TConst(_)=>true
+TVar(_)=>true
+TError=>true
+_=>false
+}
+}
+fn ty_name(self,t:types.Ty)->Str{
+match t{
+TInt(k)=>types.int_name(k)
+TFloat(k)=>if k==types.FloatTy.F32{"F32"}else{"Float"}
+TBool=>"Bool"
+TChar=>"Char"
+TStr=>"Str"
+TBytes=>"Bytes"
+TUnit=>"()"
+TAdt(i,_)=>self.ck.cx.adts[i].name
+TBuiltin(b,_)=>types.builtin_name(b)
+TFn(_,_,_)=>"a function"
+TDyn(n)=>"dyn {n}"
+TParam(n)=>n
+TTuple(_)=>"a tuple"
+_=>"this type"
+}
+}
+// The report for a type that is not allowed, at `span`.
+fn bad_type(mut self,t:types.Ty,span:ast.Span,what:Str,fix:Opt[ast.Span]){
+match t{
+TFn(_,_,_)=>{
+var d=diag.error("E0493",span.lo,span.hi,"{what} is a function value; a shader has no closures or function values")
+d.note("call the shader function (`@shader fn`) directly, or write the operation inline")
+self.found.push(d)
+}
+TFloat(_)=>{
+var d=diag.error("E0491",span.lo,span.hi,"{what} is a `Float` (64 bits); a shader computes in `F32`")
+d.note("write `F32`, and a literal needs no suffix (`0.5`), or convert with `.to[F32]()`")
+match fix{
+some(f)=>d.fix(f.lo,f.hi,"F32")
+none=>{}
+}
+self.found.push(d)
+}
+_=>{
+var d=diag.error("E0491",span.lo,span.hi,"{what} has the type `{self.ty_name(t)}`, which a shader cannot hold")
+d.note("allowed: `F32`, `Int` (`I32`, `U32`), `Bool`, tuples, `Array` and `List` of those, `gpu.Vec2/3/4`, `gpu.Mat4`, structs of those and enums without payloads (not `Str`, `Opt`, `Res`, `Map`, `Float`)")
+self.found.push(d)
+}
+}
+self.bad+=1
+}
+fn etype(self,e:ast.Expr)->Opt[types.Ty]{
+self.ck.expr_types.get(key(e.span.lo,e.span.hi))
+}
+// The item a name refers to, when it is a function written as `f` or `module.f`.
+fn target_item(self,callee:ast.Expr)->Opt[Int]{
+match callee.kind{
+Ident(_)=>{
+match self.ck.uses.get(callee.span.lo){
+some(Item(i))=>some(i)
+_=>none
+}
+}
+Field{base,name}=>{
+match base.kind{
+Ident(_)=>{
+match self.ck.uses.get(base.span.lo){
+some(Import(_))=>{
+match self.ck.uses.get(name.span.lo){
+some(Item(i))=>some(i)
+_=>none
+}
+}
+_=>none
+}
+}
+_=>none
+}
+}
+_=>none
+}
+}
+fn block(mut self,b:ast.Block){
+for s in b.stmts{
+match s.kind{
+Let{init,..}=>self.expr(init)
+Var{init,..}=>self.expr(init)
+Assign{place,value,..}=>{
+self.expr(place)
+self.expr(value)
+}
+Defer(e)=>{
+self.err("E0496",s.span,"`defer` is not allowed in a shader")
+self.expr(e)
+}
+Assert{cond,..}=>{
+self.err("E0496",s.span,"`assert` can stop the program, which a shader cannot do")
+self.expr(cond)
+}
+ExprStmt(e)=>self.expr(e)
+}
+}
+}
+fn exprs(mut self,es:List[ast.Expr]){
+for x in es{
+self.expr(x)
+}
+}
+fn opt_expr(mut self,e:Opt[ast.Expr]){
+match e{
+some(x)=>self.expr(x)
+none=>{}
+}
+}
+fn expr(mut self,e:ast.Expr){
+let before=self.bad
+match e.kind{
+Closure{..}=>{
+self.err("E0493",e.span,"a shader has no closures")
+return
+}
+Call{callee,args}=>{
+self.call(e,callee,args)
+}
+Ident(_)=>{
+// A function used as a value.
+match self.ck.uses.get(e.span.lo){
+some(Item(i))=>{
+match self.ck.cx.items[i].kind{
+Fn(_)=>self.err("E0493",e.span,"a function is used as a value here; a shader calls functions and does not pass them")
+_=>{}
+}
+}
+_=>{}
+}
+}
+Try(x)=>{
+self.err("E0496",e.span,"`?` returns early with an error; a shader has no `Res` or `Opt`")
+self.expr(x)
+}
+Unsafe(b)=>{
+self.err("E0496",e.span,"`unsafe` is not allowed in a shader")
+self.block(b)
+}
+With{value,body,..}=>{
+self.err("E0496",e.span,"`with` handles effects; a shader has none")
+self.expr(value)
+self.block(body)
+}
+Comptime(inner)=>{
+self.err("E0496",e.span,"`comptime` is not allowed in a shader")
+self.expr(inner)
+}
+Loop(b)=>{
+var d=diag.error("E0497",e.span.lo,e.span.hi,"`loop` has no bound; a shader loops with `for i in a..b` or `while cond`")
+d.note("a shader must end: use a range, or a `while` whose condition becomes false")
+self.found.push(d)
+self.bad+=1
+self.block(b)
+}
+For{iter,body,..}=>{
+match iter.kind{
+Range{lo,hi,..}=>{
+self.opt_expr(lo)
+self.opt_expr(hi)
+}
+_=>{
+var d=diag.error("E0497",iter.span.lo,iter.span.hi,"a shader loops over a range of numbers, not over a collection")
+d.note("write `for i in 0..n` and index with `i`")
+self.found.push(d)
+self.bad+=1
+self.expr(iter)
+}
+}
+self.block(body)
+}
+While{cond,body}=>{
+self.expr(cond)
+self.block(body)
+}
+StrLit(parts)=>{
+self.err("E0491",e.span,"text is not allowed in a shader (`Str`)")
+for p in parts{
+match p{
+PartExpr(x)=>self.expr(x)
+PartText(_)=>{}
+}
+}
+}
+CharLit(_)=>self.err("E0491",e.span,"`Char` is not allowed in a shader")
+TupleLit(es)=>self.exprs(es)
+ListLit(es)=>self.exprs(es)
+StructLit{fields,..}=>{
+for f in fields{
+self.opt_expr(f.value)
+}
+}
+Unary{expr,..}=>self.expr(expr)
+Field{base,..}=>self.expr(base)
+TupleField{base,..}=>self.expr(base)
+Binary{lhs,rhs,..}=>{
+self.expr(lhs)
+self.expr(rhs)
+}
+Range{lo,hi,..}=>{
+self.opt_expr(lo)
+self.opt_expr(hi)
+}
+Index{base,args}=>{
+self.expr(base)
+self.exprs(args)
+}
+If{cond,then,else_}=>{
+self.expr(cond)
+self.block(then)
+self.opt_expr(else_)
+}
+Match{scrutinee,arms}=>{
+self.expr(scrutinee)
+for a in arms{
+self.opt_expr(a.guard)
+self.expr(a.body)
+}
+}
+BlockExpr(b)=>self.block(b)
+Return(v)=>self.opt_expr(v)
+Break(v)=>self.opt_expr(v)
+_=>{}
+}
+// The type of this expression, when nothing inside it was reported.
+if self.bad==before and not self.quiet{
+match self.etype(e){
+some(t)=>{
+if not self.ty_ok(t,0){
+self.bad_type(t,e.span,"this value",none)
+}
+}
+none=>{}
+}
+}
+}
+fn not_shader(mut self,span:ast.Span,name:Str){
+var d=diag.error("E0495",span.lo,span.hi,"`{name}` is not a shader function, so a shader cannot call it")
+d.note("mark it `@shader` (it must follow the same rules), or write what it does here; the library's shader forms are `gpu.v2` `v3` `v4` `saturate` `mix` `color` `colors` `discard`, the methods of `gpu.Vec2/3/4`, `gpu.Mat4`, `gpu.Binds`, `gpu.FragIn` and `sqrt`, `abs`, `min`, `max`, `floor`, `ceil`, `trunc`, `to` of numbers")
+self.found.push(d)
+self.bad+=1
+}
+fn call(mut self,e:ast.Expr,callee0:ast.Expr,args:List[ast.Arg]){
+// `x.to[F32]()`: the explicit type arguments are an index on the method.
+var callee=callee0
+match callee0.kind{
+Index{base,..}=>{
+match base.kind{
+Field{..}=>callee=base
+_=>{}
+}
+}
+_=>{}
+}
+// A function: `f(..)` or `module.f(..)`.
+match self.target_item(callee){
+some(i)=>{
+let item=self.ck.cx.items[i]
+match item.kind{
+Fn(f)=>{
+if shader_attr(item.attrs).is_some(){
+self.calls.push(Edge{from:self.cur,to:i,span:e.span})
+}else{
+let lib=match item.origin{
+some(m)=>m=="gpu"
+none=>false
+}
+if not(lib and gpu_fns().contains(short(f.name.name))){
+self.not_shader(e.span,f.name.name)
+}
+}
+}
+_=>{}
+}
+for a in args{
+self.expr(a.expr)
+}
+return
+}
+none=>{}
+}
+match callee.kind{
+Ident(n)=>{
+// A built-in: `panic`, `todo` and the like stop the program.
+match self.ck.uses.get(callee.span.lo){
+some(Builtin)=>{
+if n=="panic"or n=="todo"or n=="unreachable"{
+self.err("E0496",e.span,"`{n}` stops the program, which a shader cannot do")
+}else if n!="some"and n!="none"and n!="ok"and n!="err"{
+self.not_shader(e.span,n)
+}else{
+self.err("E0491",e.span,"`Opt` and `Res` are not allowed in a shader")
+}
+}
+_=>{}
+}
+for a in args{
+self.expr(a.expr)
+}
+return
+}
+Field{base,name}=>{
+self.method(e,callee,base,name,args)
+return
+}
+_=>{}
+}
+self.expr(callee)
+for a in args{
+self.expr(a.expr)
+}
+}
+// A method call `base.name(args)`, or an associated function `gpu.Mat4.translate(..)`.
+fn method(mut self,e:ast.Expr,callee:ast.Expr,base:ast.Expr,name:ast.Ident,args:List[ast.Arg]){
+var handled=false
+match self.ck.method_targets.get(key(callee.span.lo,callee.span.hi)){
+some(t)=>{
+handled=true
+match t.origin{
+OImpl(k)=>{
+let im=self.ck.cx.impls[k]
+let item=self.ck.cx.items[im.item]
+let origin=match item.origin{
+some(m)=>m
+none=>""
+}
+if origin=="gpu"{
+var shape=true
+match im.target{
+TAdt(i,_)=>shape=gpu_types().contains(short(self.ck.cx.adts[i].name))
+_=>{}
+}
+if not shape{
+self.not_shader(e.span,name.name)
+}
+match im.target{
+TAdt(i,_)=>{
+if short(self.ck.cx.adts[i].name)=="Binds"{
+self.literal_binds(name.name,args)
+}
+}
+_=>{}
+}
+}else if stdlink.modules_known().contains(origin){
+self.scalar_or_list(e,base,name)
+}else{
+var marked=false
+match item.kind{
+Impl(d)=>{
+for it in d.items{
+match it.kind{
+Fn(f)=>{
+if f.name.name==name.name and shader_attr(it.attrs).is_some(){
+marked=true
+}
+}
+_=>{}
+}
+}
+}
+_=>{}
+}
+if not marked{
+self.not_shader(e.span,name.name)
+}
+}
+}
+OTrait(_)=>{
+self.scalar_or_list(e,base,name)
+}
+}
+}
+none=>{}
+}
+if not handled{
+// Associated functions and the methods of numbers and lists carry no target.
+let t=self.etype(base)
+match t{
+some(_)=>self.scalar_or_list(e,base,name)
+none=>self.static_call(e,callee,name)
+}
+}
+self.expr(base)
+for a in args{
+self.expr(a.expr)
+}
+}
+// The group, binding, texture and sampler a `Binds` call names are literals: a descriptor is picked by the pipeline's layout, not by a value.
+fn literal_binds(mut self,name:Str,args:List[ast.Arg]){
+var n=0
+if["sample","sample_level","sample_grad","sample_compare"].contains(name){
+n=3
+}else if["f32","vec4","mat4","u32","dimensions","load"].contains(name){
+n=2
+}
+for k in 0..n{
+if k<args.len(){
+match args[k].expr.kind{
+IntLit(_)=>{}
+_=>{
+let what=if k==0{"group"}else if k==1{"binding"}else{"sampler"}
+var d=diag.error("E0500",args[k].expr.span.lo,args[k].expr.span.hi,"the {what} of `{name}` is a value; a shader names a resource with an integer literal")
+d.note("a descriptor is bound by the pipeline's layout, so the shader cannot pick one at run time: write the call once for each binding (`if c \{ b.sample(0, 1, 2, uv) \} else \{ b.sample(0, 1, 3, uv) \}`)")
+self.found.push(d)
+self.bad+=1
+}
+}
+}
+}
+}
+fn static_call(mut self,e:ast.Expr,callee:ast.Expr,name:ast.Ident){
+// `gpu.Mat4.translate(..)`: the type is the one before the name.
+match callee.kind{
+Field{base,..}=>{
+match base.kind{
+Field{name:ty,..}=>{
+if not(gpu_types().contains(ty.name)){
+self.not_shader(e.span,name.name)
+}
+}
+_=>self.not_shader(e.span,name.name)
+}
+}
+_=>self.not_shader(e.span,name.name)
+}
+}
+fn scalar_or_list(mut self,e:ast.Expr,base:ast.Expr,name:ast.Ident){
+if growers().contains(name.name){
+var d=diag.error("E0492",e.span.lo,e.span.hi,"`{name.name}` grows or changes a list, which allocates; a shader has no heap")
+d.note("use a list literal of a fixed length, or an `Array[T, N]`, and write elements by index")
+self.found.push(d)
+self.bad+=1
+return
+}
+if not scalar_methods().contains(name.name){
+self.not_shader(e.span,name.name)
+}
+}
+}
+// The check of the signature of one function: no generics, no effects, no `mut` or `own`, the types, and the entry point's shape.
+fn signature(w:Walker,f:ast.FnDecl,stage:Str,found:List[diag.Diag])->(List[diag.Diag],Bool){
+var out=found
+var mw=w
+mw.found=out
+if not stages().contains(stage)and stage!=""{
+var d=diag.error("E0490",f.name.span.lo,f.name.span.hi,"`@shader({stage})`: unknown stage")
+d.note("the stages are `vertex`, `fragment` and `compute`; `@shader` alone marks a helper")
+mw.found.push(d)
+}
+if not f.generics.is_empty(){
+mw.err("E0490",f.name.span,"a shader function has no generic parameters (it is compiled for one set of types)")
+}
+for ef in f.effects{
+var d=diag.error("E0496",ef.span.lo,ef.span.hi,"a shader function has no effects (`!{ef.name}`): it is pure")
+d.note("remove the effect list")
+mw.found.push(d)
+}
+for p in f.params{
+if p.mode!=ast.ParamMode.Borrow{
+mw.err("E0490",p.span,"a shader parameter is passed by value: no `mut` or `own`")
+}
+}
+match mw.ck.cx.fns.get(f.name.name){
+some(sig)=>{
+var k=0
+for p in sig.params{
+if f.generics.is_empty()and not mw.ty_ok(p.ty,0){
+var span=f.name.span
+var fix:Opt[ast.Span]=none
+if k<f.params.len(){
+span=f.params[k].span
+match f.params[k].ty{
+some(at)=>{
+span=at.span
+fix=some(at.span)
+}
+none=>{}
+}
+}
+mw.bad_type(p.ty,span,"this parameter",fix)
+mw.quiet=true
+}
+k+=1
+}
+if f.generics.is_empty()and not mw.ty_ok(sig.ret,0){
+match f.ret{
+some(rt)=>{
+mw.bad_type(sig.ret,rt.span,"the result",some(rt.span))
+mw.quiet=true
+}
+none=>{}
+}
+}
+if stage!=""and stages().contains(stage){
+mw.entry_shape(f,sig,stage)
+}
+}
+none=>{}
+}
+(mw.found,mw.quiet or not f.generics.is_empty())
+}
+impl Walker{
+fn type_is(self,t:types.Ty,name:Str)->Bool{
+match t{
+TAdt(i,_)=>{
+let a=self.ck.cx.adts[i]
+match a.item{
+some(it)=>{
+match self.ck.cx.items[it].origin{
+some(m)=>m=="gpu"and short(a.name)==name
+none=>false
+}
+}
+none=>false
+}
+}
+_=>false
+}
+}
+fn entry_shape(mut self,f:ast.FnDecl,sig:tyctx.FnSig,stage:Str){
+let input=if stage=="vertex"{"VertexIn"}else if stage=="fragment"{"FragIn"}else{"ComputeIn"}
+var ok=sig.params.len()==2 and self.type_is(sig.params[0].ty,input)and self.type_is(sig.params[1].ty,"Binds")
+if ok{
+if stage=="compute"{
+match sig.ret{
+TBuiltin(_,ts)=>ok=ts.len()==1 and self.type_is(ts[0],"Store")
+_=>ok=false
+}
+}else{
+ok=self.type_is(sig.ret,if stage=="vertex"{"VertexOut"}else{"FragOut"})
+}
+}
+if not ok{
+let want=if stage=="compute"{"fn(gpu.ComputeIn, gpu.Binds) -> List[gpu.Store]"}else if stage=="vertex"{"fn(gpu.VertexIn, gpu.Binds) -> gpu.VertexOut"}else{"fn(gpu.FragIn, gpu.Binds) -> gpu.FragOut"}
+var d=diag.error("E0498",f.name.span.lo,f.name.span.hi,"a {stage} shader has the signature `{want}`")
+d.note("the first parameter carries the stage's inputs, the second the bound resources")
+self.found.push(d)
+}
+}
+}
+// One function: signature, then body.
+fn func(w:Walker,f:ast.FnDecl,stage:Str,at:Int,found:List[diag.Diag])->(List[diag.Diag],List[Edge]){
+var mw=w
+let sg=signature(w,f,stage,found)
+mw.found=sg.0
+mw.quiet=sg.1
+mw.cur=at
+mw.calls=[]
+match f.body{
+some(b)=>mw.block(b)
+none=>{}
+}
+(mw.found,mw.calls)
+}
+/// The shader diagnostics of a program: for every `@shader` function (`nuser` items) the checks above, and recursion among shader functions.
+pub fn check(ck:typeck.Ck,nuser:Int)->List[diag.Diag]{
+var found:List[diag.Diag]=[]
+let w=Walker{ck:ck,cur:0,bad:0,calls:[],quiet:false,found:[]}
+var calls:List[Edge]=[]
+for i in 0..nuser{
+let item=ck.cx.items[i]
+match shader_attr(item.attrs){
+some(stage)=>{
+match item.kind{
+Fn(f)=>{
+let r=func(w,f,stage,i,found)
+found=r.0
+for c in r.1{
+calls.push(c)
+}
+}
+Impl(_)=>{
+var d=diag.error("E0490",item.span.lo,item.span.hi,"`@shader` marks functions, not an `impl`; put it on each method")
+found.push(d)
+}
+_=>{
+var a=item.attrs[0]
+for x in item.attrs{
+if x.name.name=="shader"{
+a=x
+}
+}
+var d=diag.error("E0490",a.span.lo,a.span.hi,"`@shader` marks a function; a struct or enum used by a shader needs no mark")
+d.fix(a.span.lo,a.span.hi,"")
+found.push(d)
+}
+}
+}
+none=>{
+match item.kind{
+Impl(im)=>{
+for it in im.items{
+match it.kind{
+Fn(f)=>{
+match shader_attr(it.attrs){
+some(stage)=>{
+let r=func(w,f,stage,i,found)
+found=r.0
+for c in r.1{
+calls.push(c)
+}
+}
+none=>{}
+}
+}
+_=>{}
+}
+}
+}
+_=>{}
+}
+}
+}
+}
+// Recursion: a call of a shader function that reaches the caller again.
+for c in calls{
+if reaches(calls,c.to,c.from,[]){
+let name=match ck.cx.items[c.to].kind{
+Fn(f)=>f.name.name
+_=>"?"
+}
+var d=diag.error("E0494",c.span.lo,c.span.hi,"the call of `{name}` is recursive: a shader's calls are inlined, so they must end")
+d.note("write the repetition as a `for` or `while` loop")
+found.push(d)
+}
+}
+found
+}
+// Whether a chain of calls leads from function `a` to function `goal`.
+fn reaches(calls:List[Edge],a:Int,goal:Int,seen:List[Int])->Bool{
+if a==goal{
+return true
+}
+if seen.contains(a)or seen.len()>200{
+return false
+}
+var next=seen
+next.push(a)
+for c in calls{
+if c.from==a and reaches(calls,c.to,goal,next){
+return true
+}
+}
+false
+}
+/// A compiled entry point: its name, stage, the SPIR-V words and what the structural validator found (empty when it is sound).
+pub struct Built{
+pub name:Str
+pub stage:Str
+pub words:List[Int]
+pub problems:List[Str]
+}
+// The workgroup size written after the stage of a compute shader: `@shader(compute, 8, 1, 1)`; 1, 1, 1 without.
+fn workgroup(attrs:List[ast.Attr])->List[Int]{
+for a in attrs{
+if a.name.name=="shader"and a.args.len()==4{
+var out:List[Int]=[]
+for k in 1..4{
+match a.args[k].kind{
+IntLit(t)=>out.push(t.parse_int().unwrap_or(1))
+_=>out.push(1)
+}
+}
+return out
+}
+}
+[1,1,1]
+}
+/// Lowers every entry point (`@shader(vertex)`, `fragment`, `compute`) of the checked program to the shader IR and to SPIR-V, and validates the module.
+/// The diagnostics are `E0499` for what the lowering does not do yet.
+pub fn compile(ck:typeck.Ck,nuser:Int,limit:Int)->(List[Built],List[diag.Diag]){
+var built:List[Built]=[]
+var found:List[diag.Diag]=[]
+for i in 0..nuser{
+let item=ck.cx.items[i]
+match item.kind{
+Fn(f)=>{
+match shader_attr(item.attrs){
+some(stage)=>{
+if stages().contains(stage){
+let r=shaderir.lower_entry(ck,f,stage,workgroup(item.attrs),f.name.name,limit)
+for d in r.1{
+found.push(d)
+}
+match r.0{
+some(p)=>{
+let ws=spirv.emit(p)
+built.push(Built{name:f.name.name,stage:stage,words:ws,problems:spirvval.validate(ws)})
+}
+none=>{}
+}
+}
+}
+none=>{}
+}
+}
+_=>{}
+}
+}
+(built,found)
+}

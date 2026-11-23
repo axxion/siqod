@@ -1,0 +1,648 @@
+// A structural validator for the SPIR-V modules that `spirv.sq` writes (5.9g2b): the oracle `spirv-val` is not shipped and was not available where
+// this was written, so this checks what a Vulkan driver's validator checks first, for the instructions the writer uses: the header, the order of the
+// sections, every id defined once and before its use (the forward references the specification allows aside), operand and result types, capabilities,
+// entry points and their interface, decorations of every input, output and resource, and the structure of blocks (a terminator ends each, a merge
+// instruction precedes each conditional branch, a phi has the blocks that branch to its own). It is not `spirv-val`: it does not check dominance,
+// the full rules of storage classes or layouts, and an instruction it does not know is a finding.
+struct Ins{
+op:Int
+ws:List[Int]
+}
+// The operands of an instruction as the writer's tables describe them.
+struct Parsed{
+ty:Int
+res:Int
+ids:List[Int]
+lits:List[Int]
+}
+struct V{
+ins:List[Ins]
+defs:Map[Int,Int]
+tyof:Map[Int,Int]
+tdef:Map[Int,Ins]
+vclass:Map[Int,Int]
+deco:List[(Int,Int)]
+errs:List[Str]
+}
+fn layout(op:Int)->Str{
+match op{
+17=>"l"
+11=>"RS"
+12=>"TRil*"
+14=>"ll"
+15=>"liS*"
+16=>"il+"
+5=>"iS"
+19=>"R"
+20=>"R"
+21=>"Rll"
+22=>"Rl"
+23=>"Ril"
+25=>"Rillllll"
+26=>"R"
+27=>"Ri"
+29=>"Ri"
+30=>"R*"
+32=>"Rli"
+33=>"Ri*"
+41=>"TR"
+42=>"TR"
+43=>"TRl"
+54=>"TRli"
+56=>""
+59=>"TRl"
+61=>"TRi"
+62=>"ii"
+65=>"TRi*"
+71=>"il+"
+72=>"ill+"
+80=>"TR*"
+81=>"TRi+"
+86=>"TRii"
+87=>"TRiiO"
+88=>"TRiiO"
+89=>"TRiiiO"
+90=>"TRiiiO"
+95=>"TRiiO"
+103=>"TRii"
+110=>"TRi"
+111=>"TRi"
+124=>"TRi"
+126=>"TRi"
+127=>"TRi"
+168=>"TRi"
+207=>"TRi"
+208=>"TRi"
+245=>"TR*"
+247=>"il"
+248=>"R"
+249=>"i"
+250=>"iii"
+252=>""
+253=>""
+_=>if(op>=128 and op<=138)or(op>=164 and op<=167)or(op>=170 and op<=190){"TRii"}else{"?"}
+}
+}
+fn is_type_op(op:Int)->Bool{
+op>=19 and op<=33
+}
+fn is_const_op(op:Int)->Bool{
+op>=41 and op<=44
+}
+// The string of a literal string operand starting at `at`: how many words it takes.
+fn str_len(ws:List[Int],at:Int)->Int{
+var n=0
+var i=at
+while i<ws.len(){
+n+=1
+let w=ws[i]
+if(w&255)==0 or((w>>8)&255)==0 or((w>>16)&255)==0 or((w>>24)&255)==0{
+return n
+}
+i+=1
+}
+n
+}
+fn parse(op:Int,ws:List[Int])->Opt[Parsed]{
+let lay=layout(op)
+if lay=="?"{
+return none
+}
+var p=Parsed{ty:0,res:0,ids:[],lits:[]}
+var at=0
+var k=0
+while k<lay.byte_len(){
+let c=lay.byte_at(k)
+k+=1
+// T R i l S * + O: result type, result id, id, literal, string, rest ids, rest literals, image operands.
+if c==84{
+if at>=ws.len(){return none}
+p.ty=ws[at]
+at+=1
+}else if c==82{
+if at>=ws.len(){return none}
+p.res=ws[at]
+at+=1
+}else if c==105{
+if at>=ws.len(){return none}
+p.ids.push(ws[at])
+at+=1
+}else if c==108{
+if at>=ws.len(){return none}
+p.lits.push(ws[at])
+at+=1
+}else if c==83{
+at+=str_len(ws,at)
+}else if c==42{
+while at<ws.len(){
+p.ids.push(ws[at])
+at+=1
+}
+}else if c==43{
+while at<ws.len(){
+p.lits.push(ws[at])
+at+=1
+}
+}else if c==79{
+if at<ws.len(){
+let mask=ws[at]
+p.lits.push(mask)
+at+=1
+var need=0
+if(mask&2)!=0{
+need+=1
+}
+if(mask&4)!=0{
+need+=2
+}
+for _ in 0..need{
+if at>=ws.len(){return none}
+p.ids.push(ws[at])
+at+=1
+}
+}
+}
+}
+if at!=ws.len(){
+return none
+}
+some(p)
+}
+impl V{
+fn err(mut self,msg:Str){
+if self.errs.len()<40{
+self.errs.push(msg)
+}
+}
+fn is_float(self,t:Int)->Bool{
+match self.tdef.get(t){
+some(d)=>{
+if d.op==22{
+return true
+}
+if d.op==23 and d.ws.len()>=2{
+return self.is_float(d.ws[1])
+}
+false
+}
+none=>false
+}
+}
+fn is_int(self,t:Int)->Bool{
+match self.tdef.get(t){
+some(d)=>{
+if d.op==21{
+return true
+}
+if d.op==23 and d.ws.len()>=2{
+return self.is_int(d.ws[1])
+}
+false
+}
+none=>false
+}
+}
+fn is_bool(self,t:Int)->Bool{
+match self.tdef.get(t){
+some(d)=>{
+if d.op==20{
+return true
+}
+if d.op==23 and d.ws.len()>=2{
+return self.is_bool(d.ws[1])
+}
+false
+}
+none=>false
+}
+}
+fn type_of(self,id:Int)->Int{
+self.tyof.get(id).unwrap_or(-1)
+}
+fn has(self,id:Int,d:Int)->Bool{
+self.deco.contains((id,d))
+}
+}
+/// The findings for a module given as words; empty when it is sound as far as this checks.
+pub fn validate(ws:List[Int])->List[Str]{
+var v=V{ins:[],defs:Map.new(),tyof:Map.new(),tdef:Map.new(),vclass:Map.new(),deco:[],errs:[]}
+if ws.len()<5{
+return["the module is shorter than its header"]
+}
+if ws[0]!=119734787{
+return["the magic number is not 0x07230203"]
+}
+if ws[1]>66304 or ws[1]<65536{
+v.err("the version {ws[1]} is not one of 1.0 to 1.3")
+}
+let bound=ws[3]
+if bound<=1{
+v.err("the bound {bound} leaves no ids")
+}
+var at=5
+while at<ws.len(){
+let wc=ws[at]>>16
+let op=ws[at]&65535
+if wc==0 or at+wc>ws.len(){
+v.err("an instruction at word {at} is cut or has no length")
+return v.errs
+}
+var rest:List[Int]=[]
+for j in 1..wc{
+rest.push(ws[at+j])
+}
+v.ins.push(Ins{op:op,ws:rest})
+at+=wc
+}
+var caps:List[Int]=[]
+var imports:List[Int]=[]
+var rank=0
+var in_fn=false
+var fn_start=0
+var labels:List[Int]=[]
+var targets:List[Int]=[]
+var preds:Map[Int,List[Int]]=Map.new()
+var phis:List[(Int,Int,Int)]=[]
+var open=false
+var cur=0
+var block_start=false
+var merge_next=false
+var entries:List[Ins]=[]
+var modes:List[Ins]=[]
+var globals:List[Int]=[]
+var fns=0
+var ended=0
+// Pass 1: the declarations that may be used before they are defined (decorations) and the structure.
+for x in v.ins{
+if x.op==71 and x.ws.len()>=2{
+v.deco.push((x.ws[0],x.ws[1]))
+}
+if x.op==72 and x.ws.len()>=3{
+v.deco.push((x.ws[0],1000+x.ws[2]))
+}
+}
+for t in 0..v.ins.len(){
+let x=v.ins[t]
+let op=x.op
+let pr=match parse(op,x.ws){
+some(p)=>p
+none=>{
+v.err("instruction {t} (opcode {op}) is not one this validator knows, or has the wrong number of operands")
+continue
+}
+}
+// Sections.
+var r=0
+if op==17{
+r=1
+}else if op==11{
+r=3
+}else if op==14{
+r=4
+}else if op==15{
+r=5
+}else if op==16{
+r=6
+}else if op==5{
+r=7
+}else if op==71 or op==72{
+r=8
+}else if(is_type_op(op)or is_const_op(op)or op==59)and not in_fn{
+r=9
+}else{
+r=10
+}
+if r<rank{
+v.err("instruction {t} (opcode {op}) is in the wrong section of the module")
+}
+rank=r
+// Uses: defined before, except the forward references the specification allows.
+let forward=op==15 or op==16 or op==71 or op==72 or op==245 or op==247 or op==249 or op==250 or op==5
+if not forward{
+for id in pr.ids{
+if not v.defs.contains(id){
+v.err("instruction {t} (opcode {op}) uses id {id} before it is defined")
+}
+}
+}
+if pr.ty!=0 and not v.defs.contains(pr.ty){
+v.err("instruction {t} (opcode {op}) has the result type {pr.ty}, which is not defined")
+}
+// Results.
+if pr.res!=0{
+if pr.res>=bound{
+v.err("id {pr.res} is not below the bound {bound}")
+}
+if v.defs.contains(pr.res){
+v.err("id {pr.res} is defined twice")
+}
+let _d=v.defs.insert(pr.res,op)
+if pr.ty!=0{
+let _t=v.tyof.insert(pr.res,pr.ty)
+}
+if is_type_op(op){
+let _t=v.tdef.insert(pr.res,Ins{op:op,ws:x.ws})
+}
+}
+if op==17{
+caps.push(pr.lits[0])
+}else if op==11{
+imports.push(pr.res)
+}else if op==15{
+entries.push(x)
+}else if op==16{
+modes.push(x)
+}else if op==59{
+let class=pr.lits[0]
+let _c=v.vclass.insert(pr.res,class)
+if not in_fn{
+globals.push(pr.res)
+}
+if class==12 or class==0{
+if not v.has(pr.res,34)or not v.has(pr.res,33){
+v.err("the resource variable {pr.res} lacks DescriptorSet or Binding")
+}
+}
+if class==1 or class==3{
+if not v.has(pr.res,30)and not v.has(pr.res,11){
+v.err("the input or output variable {pr.res} has neither Location nor BuiltIn")
+}
+}
+if class==12{
+match v.tdef.get(pr.ty){
+some(pt)=>{
+if pt.op==32 and pt.ws.len()>=3{
+if not v.has(pt.ws[2],2){
+v.err("the buffer variable {pr.res} points at a struct without Block")
+}
+}
+}
+none=>{}
+}
+}
+}
+// Types of operands.
+if op>=128 and op<=138{
+let isf=op==129 or op==131 or op==133 or op==136
+if(isf and not v.is_float(pr.ty))or(not isf and not v.is_int(pr.ty)){
+v.err("arithmetic instruction {t} (opcode {op}) has a result type of the wrong kind")
+}
+for id in pr.ids{
+if v.type_of(id)!=pr.ty{
+v.err("operand {id} of instruction {t} (opcode {op}) is not of its result type")
+}
+}
+}else if op==126 or op==127{
+if v.type_of(pr.ids[0])!=pr.ty{
+v.err("the negation {t} has an operand that is not of its result type")
+}
+}else if(op>=170 and op<=190)or(op>=164 and op<=167){
+if not v.is_bool(pr.ty){
+v.err("the comparison {t} does not give a Bool")
+}
+if v.type_of(pr.ids[0])!=v.type_of(pr.ids[1]){
+v.err("the operands of the comparison {t} differ in type")
+}
+}else if op==168{
+if not v.is_bool(pr.ty)or not v.is_bool(v.type_of(pr.ids[0])){
+v.err("the logical not {t} is not on Bool")
+}
+}else if op==61{
+let pt=v.type_of(pr.ids[0])
+match v.tdef.get(pt){
+some(d)=>{
+if d.op!=32 or d.ws[2]!=pr.ty{
+v.err("the load {t} gives a type other than its pointer's")
+}
+}
+none=>v.err("the load {t} is not from a pointer")
+}
+}else if op==62{
+let pt=v.type_of(pr.ids[0])
+match v.tdef.get(pt){
+some(d)=>{
+if d.op!=32 or d.ws[2]!=v.type_of(pr.ids[1]){
+v.err("the store {t} writes a type other than its pointer's")
+}
+}
+none=>v.err("the store {t} is not to a pointer")
+}
+}else if op==65{
+match v.tdef.get(pr.ty){
+some(d)=>{
+if d.op!=32{
+v.err("the access chain {t} does not give a pointer")
+}
+}
+none=>v.err("the access chain {t} does not give a pointer")
+}
+}else if op==81{
+let ct=v.type_of(pr.ids[0])
+match v.tdef.get(ct){
+some(d)=>{
+if d.op!=23 or d.ws[1]!=pr.ty or pr.lits[0]>=d.ws[2]{
+v.err("the extract {t} takes a component that is not there")
+}
+}
+none=>v.err("the extract {t} is not from a vector")
+}
+}else if op==80{
+match v.tdef.get(pr.ty){
+some(d)=>{
+if d.op!=23 or d.ws[2]!=pr.ids.len(){
+v.err("the construct {t} has the wrong number of components")
+}else{
+for id in pr.ids{
+if v.type_of(id)!=d.ws[1]{
+v.err("a component of the construct {t} has the wrong type")
+}
+}
+}
+}
+none=>v.err("the construct {t} does not give a vector")
+}
+}else if op==110{
+if not v.is_int(pr.ty)or not v.is_float(v.type_of(pr.ids[0])){
+v.err("the conversion {t} is not float to integer")
+}
+}else if op==111{
+if not v.is_float(pr.ty)or not v.is_int(v.type_of(pr.ids[0])){
+v.err("the conversion {t} is not integer to float")
+}
+}else if op==12{
+if not imports.contains(pr.ids[0]){
+v.err("the extended instruction {t} uses a set that was not imported")
+}
+}else if op==103 and not caps.contains(50){
+v.err("OpImageQuerySizeLod needs the ImageQuery capability")
+}else if op>=87 and op<=90{
+match v.tdef.get(v.type_of(pr.ids[0])){
+some(d)=>{
+if d.op!=27{
+v.err("the sample {t} is not of a sampled image")
+}
+}
+none=>v.err("the sample {t} is not of a sampled image")
+}
+}
+// Functions and blocks.
+if op==54{
+in_fn=true
+fns+=1
+fn_start=t
+labels=[]
+targets=[]
+preds=Map.new()
+phis=[]
+open=false
+cur=0
+match v.tdef.get(pr.ty){
+some(d)=>{
+if d.op!=19{
+v.err("the entry function does not return void")
+}
+}
+none=>v.err("the function's result type is not defined")
+}
+}else if op==248{
+if open{
+v.err("block {pr.res} starts before the one before it ends")
+}
+labels.push(pr.res)
+cur=pr.res
+open=true
+block_start=true
+merge_next=false
+}else if op==56{
+if open{
+v.err("the function ends inside a block")
+}
+ended+=1
+in_fn=false
+for tg in targets{
+if not labels.contains(tg){
+v.err("a branch goes to {tg}, which is no label of the function")
+}
+}
+for ph in phis{
+let ps=preds.get(ph.0).unwrap_or([])
+if not ps.contains(ph.1){
+v.err("a phi of block {ph.0} names the parent {ph.1}, which does not branch to it")
+}
+}
+}else if in_fn{
+if not open{
+v.err("instruction {t} (opcode {op}) is outside a block")
+}
+if op==245{
+if not block_start{
+v.err("a phi is not at the start of its block")
+}
+var j=0
+while j+1<pr.ids.len(){
+phis.push((cur,pr.ids[j+1],pr.ids[j]))
+j+=2
+}
+}else{
+block_start=false
+}
+if merge_next and op!=250{
+v.err("the merge instruction is not followed by a conditional branch")
+}
+merge_next=false
+if op==247{
+merge_next=true
+}else if op==249{
+targets.push(pr.ids[0])
+var ps=preds.get(pr.ids[0]).unwrap_or([])
+ps.push(cur)
+let _p=preds.insert(pr.ids[0],ps)
+open=false
+}else if op==250{
+if v.ins[t-1].op!=247{
+v.err("a conditional branch has no merge instruction before it")
+}
+for q in 1..3{
+targets.push(pr.ids[q])
+var ps=preds.get(pr.ids[q]).unwrap_or([])
+ps.push(cur)
+let _p=preds.insert(pr.ids[q],ps)
+}
+open=false
+}else if op==252 or op==253{
+open=false
+}
+}
+}
+// Entry points.
+if not caps.contains(1){
+v.err("the Shader capability is not declared")
+}
+if entries.is_empty(){
+v.err("there is no entry point")
+}
+if fns==0 or ended!=fns{
+v.err("a function is not closed")
+}
+for e in entries{
+let model=e.ws[0]
+let f=e.ws[1]
+if v.defs.get(f).unwrap_or(0)!=54{
+v.err("the entry point names {f}, which is not a function")
+}
+let nl=str_len(e.ws,2)
+var iface:List[Int]=[]
+var j=2+nl
+while j<e.ws.len(){
+iface.push(e.ws[j])
+j+=1
+}
+for i in iface{
+let c=v.vclass.get(i).unwrap_or(-1)
+if c!=1 and c!=3{
+v.err("the interface of the entry point lists {i}, which is no input or output variable")
+}
+}
+for g in globals{
+let c=v.vclass.get(g).unwrap_or(-1)
+if(c==1 or c==3)and not iface.contains(g){
+v.err("the variable {g} is an input or output that the entry point does not list")
+}
+}
+var has_origin=false
+var has_size=false
+for m in modes{
+if m.ws[0]==f{
+if m.ws[1]==7{
+has_origin=true
+}
+if m.ws[1]==17{
+has_size=true
+}
+}
+}
+if model==4 and not has_origin{
+v.err("a fragment shader needs the execution mode OriginUpperLeft")
+}
+if model==5 and not has_size{
+v.err("a compute shader needs the execution mode LocalSize")
+}
+if model!=0 and model!=4 and model!=5{
+v.err("the execution model {model} is not vertex, fragment or compute")
+}
+}
+v.errs
+}
+/// The words of a module given as bytes (little-endian); `none` when the length is not a multiple of 4.
+pub fn words_of(bytes:List[Int])->Opt[List[Int]]{
+if bytes.len()%4!=0{
+return none
+}
+var out:List[Int]=[]
+var i=0
+while i<bytes.len(){
+out.push(bytes[i]|(bytes[i+1]<<8)|(bytes[i+2]<<16)|(bytes[i+3]<<24))
+i+=4
+}
+some(out)
+}

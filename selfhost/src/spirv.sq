@@ -1,0 +1,776 @@
+// SPIR-V 1.3 written as bytes (5.9g2b, G2 of `docs/gpu-design.md`): the shader IR of `shaderir.sq` as a Vulkan shader module, by pure Siqod, with no
+// foreign compiler. One module per entry point: capability `Shader`, logical addressing, GLSL450 memory; a vertex shader writes `Position` and one `vec4`
+// output per varying, a fragment shader one `vec4` output per colour target, a compute shader writes storage buffers. Every buffer of `gpu.Binds` is a
+// read-only (written, for a compute shader's stores) `StorageBuffer` of floats at its set and binding, and a texture and a sampler are separate
+// `UniformConstant` variables, as WebGPU has them. Float arithmetic is decorated `NoContraction` so that a driver may not fuse a multiply and an add.
+use pkg.shaderir
+const OP_NAME=5
+const OP_EXTINSTIMPORT=11
+const OP_EXTINST=12
+const OP_MEMMODEL=14
+const OP_ENTRY=15
+const OP_EXECMODE=16
+const OP_CAP=17
+const OP_TVOID=19
+const OP_TBOOL=20
+const OP_TINT=21
+const OP_TFLOAT=22
+const OP_TVECTOR=23
+const OP_TIMAGE=25
+const OP_TSAMPLER=26
+const OP_TSAMPLEDIMAGE=27
+const OP_TRUNTIMEARRAY=29
+const OP_TSTRUCT=30
+const OP_TPOINTER=32
+const OP_TFUNCTION=33
+const OP_CTRUE=41
+const OP_CFALSE=42
+const OP_CONSTANT=43
+const OP_FUNCTION=54
+const OP_FUNCTIONEND=56
+const OP_VARIABLE=59
+const OP_LOAD=61
+const OP_STORE=62
+const OP_ACCESSCHAIN=65
+const OP_DECORATE=71
+const OP_MEMBERDECORATE=72
+const OP_COMPCONSTRUCT=80
+const OP_COMPEXTRACT=81
+const OP_SAMPLEDIMAGE=86
+const OP_SAMPLEIMPLICIT=87
+const OP_SAMPLEEXPLICIT=88
+const OP_SAMPLEDREFIMPLICIT=89
+const OP_SAMPLEDREFEXPLICIT=90
+const OP_IMAGEFETCH=95
+const OP_IMAGEQUERYSIZELOD=103
+const OP_FTOS=110
+const OP_STOF=111
+const OP_BITCAST=124
+const OP_SNEG=126
+const OP_FNEG=127
+const OP_IADD=128
+const OP_FADD=129
+const OP_ISUB=130
+const OP_FSUB=131
+const OP_IMUL=132
+const OP_FMUL=133
+const OP_SDIV=135
+const OP_FDIV=136
+const OP_SREM=138
+const OP_LOGEQ=164
+const OP_LOGNE=165
+const OP_LOGOR=166
+const OP_LOGAND=167
+const OP_LOGNOT=168
+const OP_IEQ=170
+const OP_INE=171
+const OP_SGT=173
+const OP_SGE=175
+const OP_SLT=177
+const OP_SLE=179
+const OP_FOEQ=180
+const OP_FUNE=183
+const OP_FOLT=184
+const OP_FOGT=186
+const OP_FOLE=188
+const OP_FOGE=190
+const OP_DPDX=207
+const OP_DPDY=208
+const OP_PHI=245
+const OP_SELMERGE=247
+const OP_LABEL=248
+const OP_BRANCH=249
+const OP_BRANCHCOND=250
+const OP_KILL=252
+const OP_RETURN=253
+struct Em{
+words:List[Int]
+caps:List[Int]
+decor:List[Int]
+types:List[Int]
+body:List[Int]
+next:Int
+tys:Map[Str,Int]
+consts:Map[Str,Int]
+// Variables by a key: the id.
+vars:Map[Str,Int]
+interface:List[Int]
+// The ids of the values of the IR.
+vid:List[Int]
+glsl:Int
+stage:Str
+cur:Int
+// Block ids of the `if`s open: (merge label, then end label).
+open:List[(Int,Int,Int)]
+lt:Int
+le:Int
+}
+fn inst(mut out:List[Int],op:Int,ws:List[Int]){
+out.push(((ws.len()+1)*65536)+op)
+for w in ws{
+out.push(w)
+}
+}
+fn str_words(s:Str)->List[Int]{
+var bytes:List[Int]=[]
+for c in s.chars(){
+bytes.push(c.code())
+}
+bytes.push(0)
+while bytes.len()%4!=0{
+bytes.push(0)
+}
+var out:List[Int]=[]
+var i=0
+while i<bytes.len(){
+out.push(bytes[i]|(bytes[i+1]<<8)|(bytes[i+2]<<16)|(bytes[i+3]<<24))
+i+=4
+}
+out
+}
+impl Em{
+fn id(mut self)->Int{
+let n=self.next
+self.next+=1
+n
+}
+fn decorate(mut self,target:Int,deco:Int,args:List[Int]){
+var ws:List[Int]=[target,deco]
+for a in args{
+ws.push(a)
+}
+inst(mut self.decor,OP_DECORATE,ws)
+}
+// A type, made once: `key` names it, `op` and the operands (ids made before) define it.
+fn ty(mut self,key:Str,op:Int,ws:List[Int])->Int{
+match self.tys.get(key){
+some(i)=>return i
+none=>{}
+}
+let i=self.id()
+var all:List[Int]=[i]
+for w in ws{
+all.push(w)
+}
+inst(mut self.types,op,all)
+let _o=self.tys.insert(key,i)
+i
+}
+fn t_void(mut self)->Int{
+self.ty("void",OP_TVOID,[])
+}
+fn t_bool(mut self)->Int{
+self.ty("bool",OP_TBOOL,[])
+}
+fn t_f32(mut self)->Int{
+self.ty("f32",OP_TFLOAT,[32])
+}
+fn t_i32(mut self)->Int{
+self.ty("i32",OP_TINT,[32,1])
+}
+fn t_vec(mut self,comp:Int,ck:Str,n:Int)->Int{
+self.ty("v{n}{ck}",OP_TVECTOR,[comp,n])
+}
+fn t_v4(mut self)->Int{
+let f=self.t_f32()
+self.t_vec(f,"f",4)
+}
+fn t_ptr(mut self,class:Int,pointee:Int,key:Str)->Int{
+self.ty("ptr{class}_{key}",OP_TPOINTER,[class,pointee])
+}
+fn k_of(mut self,k:Int)->Int{
+if k==shaderir.KF{
+return self.t_f32()
+}
+if k==shaderir.KI{
+return self.t_i32()
+}
+if k==shaderir.KB{
+return self.t_bool()
+}
+self.t_v4()
+}
+fn const_key(mut self,key:Str,ty:Int,op:Int,ws:List[Int])->Int{
+match self.consts.get(key){
+some(i)=>return i
+none=>{}
+}
+let i=self.id()
+var all:List[Int]=[ty,i]
+for w in ws{
+all.push(w)
+}
+inst(mut self.types,op,all)
+let _o=self.consts.insert(key,i)
+i
+}
+fn c_f(mut self,x:Float)->Int{
+let bits=shaderir.f32_bits(x)
+let t=self.t_f32()
+self.const_key("f{bits}",t,OP_CONSTANT,[bits])
+}
+fn c_i(mut self,n:Int)->Int{
+let t=self.t_i32()
+self.const_key("i{n}",t,OP_CONSTANT,[n&4294967295])
+}
+fn c_b(mut self,v:Bool)->Int{
+let t=self.t_bool()
+self.const_key("b{v}",t,if v{OP_CTRUE}else{OP_CFALSE},[])
+}
+// A global variable by key.
+fn global(mut self,key:Str,ptr_ty:Int,class:Int)->Int{
+match self.vars.get(key){
+some(i)=>return i
+none=>{}
+}
+let i=self.id()
+inst(mut self.types,OP_VARIABLE,[ptr_ty,i,class])
+let _o=self.vars.insert(key,i)
+i
+}
+fn io_var(mut self,key:Str,pointee:Int,class:Int,loc:Int,builtin:Int,flat:Bool)->Int{
+match self.vars.get(key){
+some(i)=>return i
+none=>{}
+}
+let p=self.t_ptr(class,pointee,"t{pointee}")
+let v=self.global(key,p,class)
+if builtin>=0{
+self.decorate(v,11,[builtin])
+}else{
+self.decorate(v,30,[loc])
+}
+if flat{
+self.decorate(v,14,[])
+}
+self.interface.push(v)
+v
+}
+fn emit(mut self,ws:List[Int],op:Int)->Int{
+let r=self.id()
+var all:List[Int]=[]
+all.push(ws[0])
+all.push(r)
+var t=1
+while t<ws.len(){
+all.push(ws[t])
+t+=1
+}
+inst(mut self.body,op,all)
+r
+}
+fn op_t(mut self,op:Int,ty:Int,args:List[Int])->Int{
+let r=self.id()
+var all:List[Int]=[ty,r]
+for a in args{
+all.push(a)
+}
+inst(mut self.body,op,all)
+r
+}
+fn plain(mut self,op:Int,args:List[Int]){
+inst(mut self.body,op,args)
+}
+fn label(mut self,id:Int){
+inst(mut self.body,OP_LABEL,[id])
+self.cur=id
+}
+fn buffer(mut self,g:Int,b:Int,readonly:Bool)->Int{
+let key="buf{g}_{b}"
+match self.vars.get(key){
+some(i)=>return i
+none=>{}
+}
+let f=self.t_f32()
+let arr=self.ty("rarr_f32",OP_TRUNTIMEARRAY,[f])
+self.decorate_once(arr)
+let st=self.id()
+inst(mut self.types,OP_TSTRUCT,[st,arr])
+self.decorate(st,2,[])
+inst(mut self.decor,OP_MEMBERDECORATE,[st,0,35,0])
+if readonly{
+inst(mut self.decor,OP_MEMBERDECORATE,[st,0,24])
+}
+let p=self.ty("ptr12_s{st}",OP_TPOINTER,[12,st])
+let v=self.global(key,p,12)
+self.decorate(v,34,[g])
+self.decorate(v,33,[b])
+v
+}
+fn decorate_once(mut self,arr:Int){
+if not self.vars.contains("arrdeco{arr}"){
+self.decorate(arr,6,[4])
+let _o=self.vars.insert("arrdeco{arr}",arr)
+}
+}
+fn image_ty(mut self,depth:Bool)->Int{
+let f=self.t_f32()
+self.ty("img{depth}",OP_TIMAGE,[f,1,if depth{1}else{0},0,0,1,0])
+}
+fn texture(mut self,g:Int,t:Int,depth:Bool)->Int{
+let img=self.image_ty(depth)
+let p=self.ty("ptr0_img{depth}",OP_TPOINTER,[0,img])
+let key="tex{g}_{t}"
+let fresh=not self.vars.contains(key)
+let v=self.global(key,p,0)
+if fresh{
+self.decorate(v,34,[g])
+self.decorate(v,33,[t])
+}
+v
+}
+fn sampler(mut self,g:Int,s:Int)->Int{
+let st=self.ty("sampler",OP_TSAMPLER,[])
+let p=self.ty("ptr0_sampler",OP_TPOINTER,[0,st])
+let key="smp{g}_{s}"
+let fresh=not self.vars.contains(key)
+let v=self.global(key,p,0)
+if fresh{
+self.decorate(v,34,[g])
+self.decorate(v,33,[s])
+}
+v
+}
+}
+fn is_float_arith(op:Int)->Bool{
+op==shaderir.FADD or op==shaderir.FSUB or op==shaderir.FMUL or op==shaderir.FDIV or op==shaderir.FNEG
+}
+fn ext_op(op:Int)->Int{
+if op==shaderir.FSQRT{
+return 31
+}
+if op==shaderir.FABS{
+return 4
+}
+if op==shaderir.FMIN{
+return 37
+}
+if op==shaderir.FMAX{
+return 40
+}
+if op==shaderir.FFLOOR{
+return 8
+}
+if op==shaderir.FCEIL{
+return 9
+}
+if op==shaderir.FTRUNC{
+return 3
+}
+0
+}
+fn spv_binop(op:Int)->Int{
+if op==shaderir.FADD{
+return OP_FADD
+}
+if op==shaderir.FSUB{
+return OP_FSUB
+}
+if op==shaderir.FMUL{
+return OP_FMUL
+}
+if op==shaderir.FDIV{
+return OP_FDIV
+}
+if op==shaderir.FLT{
+return OP_FOLT
+}
+if op==shaderir.FLE{
+return OP_FOLE
+}
+if op==shaderir.FGT{
+return OP_FOGT
+}
+if op==shaderir.FGE{
+return OP_FOGE
+}
+if op==shaderir.FEQ{
+return OP_FOEQ
+}
+if op==shaderir.FNE{
+return OP_FUNE
+}
+if op==shaderir.IADD{
+return OP_IADD
+}
+if op==shaderir.ISUB{
+return OP_ISUB
+}
+if op==shaderir.IMUL{
+return OP_IMUL
+}
+if op==shaderir.IDIV{
+return OP_SDIV
+}
+if op==shaderir.IREM{
+return OP_SREM
+}
+if op==shaderir.ILT{
+return OP_SLT
+}
+if op==shaderir.ILE{
+return OP_SLE
+}
+if op==shaderir.IGT{
+return OP_SGT
+}
+if op==shaderir.IGE{
+return OP_SGE
+}
+if op==shaderir.IEQ{
+return OP_IEQ
+}
+if op==shaderir.INE{
+return OP_INE
+}
+if op==shaderir.BAND{
+return OP_LOGAND
+}
+if op==shaderir.BOR{
+return OP_LOGOR
+}
+if op==shaderir.BEQ{
+return OP_LOGEQ
+}
+if op==shaderir.BNE{
+return OP_LOGNE
+}
+0
+}
+// The input variable of a class and its component type.
+fn input_var(mut m:Em,class:Int,loc:Int)->Int{
+let i=m.t_i32()
+let b=m.t_bool()
+let v4=m.t_v4()
+if class==shaderir.IN_VERTEX{
+return m.io_var("in_vertex",i,1,0,42,false)
+}
+if class==shaderir.IN_INSTANCE{
+return m.io_var("in_instance",i,1,0,43,false)
+}
+if class==shaderir.IN_ATTR{
+return m.io_var("in_attr{loc}",v4,1,loc,-1,false)
+}
+if class==shaderir.IN_VARYING{
+return m.io_var("in_vary{loc}",v4,1,loc,-1,false)
+}
+if class==shaderir.IN_COORD{
+return m.io_var("in_coord",v4,1,0,15,false)
+}
+if class==shaderir.IN_FRONT{
+return m.io_var("in_front",b,1,0,17,false)
+}
+let v3=m.t_vec(i,"i",3)
+if class==shaderir.IN_GLOBAL{
+return m.io_var("in_global",v3,1,0,28,false)
+}
+if class==shaderir.IN_LOCAL{
+return m.io_var("in_local",v3,1,0,27,false)
+}
+m.io_var("in_group",v3,1,0,26,false)
+}
+/// The words of the SPIR-V module of one shader entry point.
+pub fn emit(p:shaderir.Prog)->List[Int]{
+var m=Em{words:[],caps:[],decor:[],types:[],body:[],next:1,tys:Map.new(),consts:Map.new(),vars:Map.new(),interface:[],vid:[],glsl:0,stage:p.stage,cur:0,open:[],lt:0,le:0}
+let ins=p.ins
+let n=ins.len()
+// What the module needs: an extended instruction set, the image query capability, which buffers are written.
+var needs_glsl=false
+var needs_query=false
+var written:List[Str]=[]
+for x in ins{
+if ext_op(x.op)>0{
+needs_glsl=true
+}
+if x.op==shaderir.DIMS{
+needs_query=true
+}
+if x.op==shaderir.STORE{
+written.push("{x.i}_{x.j}")
+}
+}
+if needs_glsl{
+m.glsl=m.id()
+}
+let void=m.t_void()
+let fnty=m.ty("fn",OP_TFUNCTION,[void])
+let main=m.id()
+var entry_label=m.id()
+let f32t=m.t_f32()
+let i32t=m.t_i32()
+let boolt=m.t_bool()
+let v4=m.t_v4()
+m.label(entry_label)
+// The inputs, loaded once at the top: (class, location) -> loaded vector, and each component used.
+var loaded:Map[Str,Int]=Map.new()
+for x in ins{
+if x.op==shaderir.INPUT{
+let key="{x.i}_{x.a}"
+if not loaded.contains(key){
+let v=input_var(mut m,x.i,x.a)
+var pointee=v4
+if x.i==shaderir.IN_VERTEX or x.i==shaderir.IN_INSTANCE{
+pointee=i32t
+}else if x.i==shaderir.IN_FRONT{
+pointee=boolt
+}else if x.i==shaderir.IN_GLOBAL or x.i==shaderir.IN_LOCAL or x.i==shaderir.IN_GROUP{
+pointee=m.t_vec(i32t,"i",3)
+}
+let l=m.op_t(OP_LOAD,pointee,[v])
+let _o=loaded.insert(key,l)
+}
+}
+}
+var comps:Map[Str,Int]=Map.new()
+for x in ins{
+if x.op==shaderir.INPUT{
+let key="{x.i}_{x.a}_{x.b}"
+if not comps.contains(key){
+let src=loaded.get("{x.i}_{x.a}").unwrap_or(0)
+var id=src
+if x.i!=shaderir.IN_VERTEX and x.i!=shaderir.IN_INSTANCE and x.i!=shaderir.IN_FRONT{
+id=m.op_t(OP_COMPEXTRACT,if x.k==shaderir.KI{i32t}else{f32t},[src,x.b])
+}
+let _o=comps.insert(key,id)
+}
+}
+}
+var vid:List[Int]=[]
+var outs:List[(Int,Int,Int,Int,Int)]=[]
+var killed=false
+for t in 0..n{
+let x=ins[t]
+var r=0
+if x.op==shaderir.CF{
+r=m.c_f(x.f)
+}else if x.op==shaderir.CI{
+r=m.c_i(x.i)
+}else if x.op==shaderir.CB{
+r=m.c_b(x.i==1)
+}else if x.op==shaderir.INPUT{
+r=comps.get("{x.i}_{x.a}_{x.b}").unwrap_or(0)
+}else if x.op==shaderir.FNEG or x.op==shaderir.INEG or x.op==shaderir.BNOT or x.op==shaderir.ITOF or x.op==shaderir.FTOI{
+let a=vid[x.a]
+let o=if x.op==shaderir.FNEG{OP_FNEG}else if x.op==shaderir.INEG{OP_SNEG}else if x.op==shaderir.BNOT{OP_LOGNOT}else if x.op==shaderir.ITOF{OP_STOF}else{OP_FTOS}
+let kt=m.k_of(x.k)
+r=m.op_t(o,kt,[a])
+if x.op==shaderir.FNEG{
+m.decorate(r,42,[])
+}
+}else if ext_op(x.op)>0{
+var args:List[Int]=[m.glsl,ext_op(x.op),vid[x.a]]
+if x.op==shaderir.FMIN or x.op==shaderir.FMAX{
+args.push(vid[x.b])
+}
+r=m.op_t(OP_EXTINST,f32t,args)
+}else if spv_binop(x.op)>0{
+let kt=m.k_of(x.k)
+r=m.op_t(spv_binop(x.op),kt,[vid[x.a],vid[x.b]])
+if is_float_arith(x.op){
+m.decorate(r,42,[])
+}
+}else if x.op==shaderir.BUFF or x.op==shaderir.BUFU{
+let v=m.buffer(x.i,x.j,not written.contains("{x.i}_{x.j}"))
+let ptr=m.t_ptr(12,f32t,"f32")
+let c0=m.c_i(0)
+let ac=m.op_t(OP_ACCESSCHAIN,ptr,[v,c0,vid[x.a]])
+let l=m.op_t(OP_LOAD,f32t,[ac])
+if x.op==shaderir.BUFU{
+r=m.op_t(OP_BITCAST,i32t,[l])
+}else{
+r=l
+}
+}else if x.op==shaderir.STORE{
+let v=m.buffer(x.i,x.j,false)
+let ptr=m.t_ptr(12,f32t,"f32")
+let c4=m.c_i(4)
+let base=m.op_t(OP_IMUL,i32t,[vid[x.a],c4])
+for c in 0..4{
+let cc=m.c_i(c)
+let at=m.op_t(OP_IADD,i32t,[base,cc])
+let c0=m.c_i(0)
+let ac=m.op_t(OP_ACCESSCHAIN,ptr,[v,c0,at])
+m.plain(OP_STORE,[ac,vid[x.args[c]]])
+}
+}else if x.op==shaderir.SAMPLE{
+r=sample(mut m,x,vid)
+}else if x.op==shaderir.COMP{
+r=m.op_t(OP_COMPEXTRACT,f32t,[vid[x.a],x.i])
+}else if x.op==shaderir.DIMS{
+let img=m.texture(x.a,x.b,false)
+let it=m.image_ty(false)
+let l=m.op_t(OP_LOAD,it,[img])
+let v2=m.t_vec(i32t,"i",2)
+let c0=m.c_i(0)
+let q=m.op_t(OP_IMAGEQUERYSIZELOD,v2,[l,c0])
+r=m.op_t(OP_COMPEXTRACT,i32t,[q,x.i])
+}else if x.op==shaderir.DPDX or x.op==shaderir.DPDY{
+r=m.op_t(if x.op==shaderir.DPDX{OP_DPDX}else{OP_DPDY},f32t,[vid[x.a]])
+}else if x.op==shaderir.IF{
+let then_l=m.id()
+let else_l=m.id()
+let merge_l=m.id()
+m.plain(OP_SELMERGE,[merge_l,0])
+m.plain(OP_BRANCHCOND,[vid[x.a],then_l,else_l])
+m.open.push((merge_l,else_l,0))
+m.label(then_l)
+}else if x.op==shaderir.ELSE{
+let top=m.open[m.open.len()-1]
+m.open[m.open.len()-1]=(top.0,top.1,m.cur)
+m.plain(OP_BRANCH,[top.0])
+m.label(top.1)
+}else if x.op==shaderir.ENDIF{
+let top=m.open[m.open.len()-1]
+let _p=m.open.pop()
+m.lt=top.2
+m.le=m.cur
+m.plain(OP_BRANCH,[top.0])
+m.label(top.0)
+}else if x.op==shaderir.PHI{
+let kt=m.k_of(x.k)
+r=m.op_t(OP_PHI,kt,[vid[x.a],m.lt,vid[x.b],m.le])
+}else if x.op==shaderir.OUT{
+outs.push((x.i,x.a,x.b,vid[x.c],0))
+}else if x.op==shaderir.KILL{
+killed=true
+}
+vid.push(r)
+}
+// The outputs: a vector per (class, location), the missing components 0.
+var done:List[Str]=[]
+for o in outs{
+let key="{o.0}_{o.1}"
+if done.contains(key){
+continue
+}
+done.push(key)
+var parts:List[Int]=[]
+for c in 0..4{
+var v=m.c_f(0.0)
+for q in outs{
+if q.0==o.0 and q.1==o.1 and q.2==c{
+v=q.3
+}
+}
+parts.push(v)
+}
+let vec=m.op_t(OP_COMPCONSTRUCT,v4,parts)
+var target=0
+if o.0==0{
+target=m.io_var("out_pos",v4,3,0,0,false)
+}else if o.0==1{
+target=m.io_var("out_vary{o.1}",v4,3,o.1,-1,false)
+}else{
+target=m.io_var("out_color{o.1}",v4,3,o.1,-1,false)
+}
+m.plain(OP_STORE,[target,vec])
+}
+if killed{
+m.plain(OP_KILL,[])
+}else{
+m.plain(OP_RETURN,[])
+}
+// The module.
+var w:List[Int]=[]
+inst(mut w,OP_CAP,[1])
+if needs_query{
+inst(mut w,OP_CAP,[50])
+}
+if needs_glsl{
+var ws:List[Int]=[m.glsl]
+for x in str_words("GLSL.std.450"){
+ws.push(x)
+}
+inst(mut w,OP_EXTINSTIMPORT,ws)
+}
+inst(mut w,OP_MEMMODEL,[0,1])
+let model=if p.stage=="vertex"{0}else if p.stage=="fragment"{4}else{5}
+var ew:List[Int]=[model,main]
+for x in str_words("main"){
+ew.push(x)
+}
+for v in m.interface{
+ew.push(v)
+}
+inst(mut w,OP_ENTRY,ew)
+if p.stage=="fragment"{
+inst(mut w,OP_EXECMODE,[main,7])
+}
+if p.stage=="compute"{
+let wg=if p.wg.len()==3{p.wg}else{[1,1,1]}
+inst(mut w,OP_EXECMODE,[main,17,wg[0],wg[1],wg[2]])
+}
+for x in m.decor{
+w.push(x)
+}
+for x in m.types{
+w.push(x)
+}
+inst(mut w,OP_FUNCTION,[void,main,0,fnty])
+for x in m.body{
+w.push(x)
+}
+inst(mut w,OP_FUNCTIONEND,[])
+var out:List[Int]=[119734787,66304,0,m.next,0]
+for x in w{
+out.push(x)
+}
+out
+}
+// The sampling of a texture: the image and the sampler are loaded and combined.
+fn sample(mut m:Em,x:shaderir.Ins,vid:List[Int])->Int{
+let f32t=m.t_f32()
+let i32t=m.t_i32()
+let v4=m.t_v4()
+let mode=x.i
+let depth=mode==3
+let img=m.texture(x.a,x.b,depth)
+let it=m.image_ty(depth)
+let li=m.op_t(OP_LOAD,it,[img])
+if mode==4{
+let v2=m.t_vec(i32t,"i",2)
+let coord=m.op_t(OP_COMPCONSTRUCT,v2,[vid[x.args[0]],vid[x.args[1]]])
+let c0=m.c_i(0)
+return m.op_t(OP_IMAGEFETCH,v4,[li,coord,2,c0])
+}
+let smp=m.sampler(x.a,x.c)
+let st=m.ty("sampler",OP_TSAMPLER,[])
+let ls=m.op_t(OP_LOAD,st,[smp])
+let sit=m.ty("sampled_img{depth}",OP_TSAMPLEDIMAGE,[it])
+let si=m.op_t(OP_SAMPLEDIMAGE,sit,[li,ls])
+let v2=m.t_vec(f32t,"f",2)
+let coord=m.op_t(OP_COMPCONSTRUCT,v2,[vid[x.args[0]],vid[x.args[1]]])
+let frag=m.stage=="fragment"
+if mode==0{
+if frag{
+return m.op_t(OP_SAMPLEIMPLICIT,v4,[si,coord])
+}
+let z=m.c_f(0.0)
+return m.op_t(OP_SAMPLEEXPLICIT,v4,[si,coord,2,z])
+}
+if mode==1{
+return m.op_t(OP_SAMPLEEXPLICIT,v4,[si,coord,2,vid[x.args[2]]])
+}
+if mode==2{
+let dx=m.op_t(OP_COMPCONSTRUCT,v2,[vid[x.args[2]],vid[x.args[3]]])
+let dy=m.op_t(OP_COMPCONSTRUCT,v2,[vid[x.args[4]],vid[x.args[5]]])
+return m.op_t(OP_SAMPLEEXPLICIT,v4,[si,coord,4,dx,dy])
+}
+// A comparison: the reference depth.
+if frag{
+return m.op_t(OP_SAMPLEDREFIMPLICIT,f32t,[si,coord,vid[x.args[2]]])
+}
+let z=m.c_f(0.0)
+m.op_t(OP_SAMPLEDREFEXPLICIT,f32t,[si,coord,vid[x.args[2]],2,z])
+}
+/// The module as bytes (little-endian words).
+pub fn bytes_of(ws:List[Int])->List[Int]{
+var out:List[Int]=[]
+for w in ws{
+out.push(w&255)
+out.push((w>>8)&255)
+out.push((w>>16)&255)
+out.push((w>>24)&255)
+}
+out
+}

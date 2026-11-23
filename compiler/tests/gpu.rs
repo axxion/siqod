@@ -200,3 +200,191 @@ fn the_scenes_are_the_same_on_wasm() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---- the shader compiler (5.9g2b): SPIR-V 1.3 written by `siq shader` ----
+
+fn words_of(b: &[u8]) -> Vec<u32> {
+    b.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+}
+
+fn bytes_of(w: &[u32]) -> Vec<u8> {
+    w.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+/// The start of every instruction of a module: (word index, opcode, word count).
+fn instructions(w: &[u32]) -> Vec<(usize, u32, usize)> {
+    let mut out = vec![];
+    let mut at = 5;
+    while at < w.len() {
+        let n = (w[at] >> 16) as usize;
+        out.push((at, w[at] & 0xffff, n));
+        at += n.max(1);
+    }
+    out
+}
+
+/// `siq shader --validate` on a module: its status and its findings.
+fn validate(dir: &Path, name: &str, bytes: &[u8]) -> (i32, String) {
+    let file = dir.join(name);
+    std::fs::write(&file, bytes).unwrap();
+    let o = common::siq_in(dir, &["shader", "--validate", name]);
+    (o.status, format!("{}{}", o.stdout, o.stderr))
+}
+
+/// Every `@shader(vertex)`, `@shader(fragment)` and `@shader(compute)` function of the corpus (all 31 golden scenes) is lowered to the shader IR and written
+/// as a SPIR-V 1.3 module, byte for byte the golden under `tests/gpu/spirv` (`SIQ_BLESS=1` writes them); each is accepted by the structural validator of
+/// `selfhost/src/spirvval.sq`, which stands for `spirv-val` where that is not installed (it was not on the development machines).
+#[test]
+fn the_corpus_shaders_are_spirv_modules_equal_to_their_goldens_and_valid() {
+    let dir = package("gpu-spirv");
+    let out = dir.join("spv");
+    let o = common::siq_in(&dir, &["shader", "-o", out.to_str().unwrap()]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
+    let gold = common::root().join("compiler/tests/gpu/spirv");
+    let bless = std::env::var_os("SIQ_BLESS").is_some_and(|v| !v.is_empty());
+    let mut made: Vec<String> = std::fs::read_dir(&out).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    made.sort();
+    assert!(made.len() >= 28, "only {} shaders: {made:?}", made.len());
+    // The lines the command prints name the same modules.
+    assert_eq!(o.stdout.lines().count(), made.len(), "{}", o.stdout);
+    if bless {
+        let _ = std::fs::remove_dir_all(&gold);
+        std::fs::create_dir_all(&gold).unwrap();
+        for n in &made {
+            std::fs::copy(out.join(n), gold.join(n)).unwrap();
+        }
+    }
+    let mut have: Vec<String> = std::fs::read_dir(&gold).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    have.sort();
+    assert_eq!(have, made, "the goldens of tests/gpu/spirv are not the corpus's shaders; run `SIQ_BLESS=1 cargo test --release --test gpu`");
+    for n in &made {
+        let got = std::fs::read(out.join(n)).unwrap();
+        assert!(got == std::fs::read(gold.join(n)).unwrap(), "{n} is not its golden; run `SIQ_BLESS=1 cargo test --release --test gpu`");
+        let w = words_of(&got);
+        assert_eq!((w[0], w[1]), (0x0723_0203, 0x0001_0300), "{n}: magic and version 1.3");
+        let (status, text) = validate(&dir, n, &got);
+        assert_eq!(status, 0, "{n}: {text}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The validator is no rubber stamp: damaged copies of valid modules are refused, each for its own reason.
+#[test]
+fn the_validator_refuses_damaged_modules() {
+    let dir = common::scratch("gpu-spirv-mutants");
+    std::fs::create_dir_all(&dir).unwrap();
+    let gold = common::root().join("compiler/tests/gpu/spirv");
+    let read = |n: &str| std::fs::read(gold.join(n)).unwrap();
+    let frag = words_of(&read("gpu_tests.scenes3.samp_fs.spv"));
+    let facing = words_of(&read("gpu_tests.scenes.facing_fs.spv"));
+    let compute = words_of(&read("gpu_tests.scenes7.grid_cs.spv"));
+    let (s, _) = validate(&dir, "ok.spv", &bytes_of(&frag));
+    assert_eq!(s, 0);
+    let refuse = |name: &str, w: &[u32], want: &str| {
+        let (status, text) = validate(&dir, name, &bytes_of(w));
+        assert!(status != 0 && text.contains(want), "{name}: expected `{want}`, got status {status}: {text}");
+    };
+    // The header.
+    let mut m = frag.clone();
+    m[0] = 0x0723_0204;
+    refuse("magic.spv", &m, "magic number");
+    let mut m = frag.clone();
+    m[3] = 6;
+    refuse("bound.spv", &m, "not below the bound");
+    let mut m = frag.clone();
+    m.truncate(m.len() - 3);
+    refuse("cut.spv", &m, "cut");
+    let (status, text) = validate(&dir, "odd.spv", &bytes_of(&frag)[..frag.len() * 4 - 1]);
+    assert!(status != 0 && text.contains("multiple of 4"), "{text}");
+    // Capabilities and entry points.
+    let ins = instructions(&frag);
+    let cap = ins.iter().find(|i| i.1 == 17).unwrap();
+    let mut m = frag.clone();
+    m.drain(cap.0..cap.0 + cap.2);
+    refuse("nocap.spv", &m, "Shader capability");
+    let ep = ins.iter().find(|i| i.1 == 15).unwrap();
+    let mut m = frag.clone();
+    m[ep.0 + 2] = 1;
+    refuse("entry.spv", &m, "not a function");
+    let em = ins.iter().find(|i| i.1 == 16).unwrap();
+    let mut m = frag.clone();
+    m.drain(em.0..em.0 + em.2);
+    refuse("origin.spv", &m, "OriginUpperLeft");
+    let cm = instructions(&compute);
+    let em = cm.iter().find(|i| i.1 == 16).unwrap();
+    let mut m = compute.clone();
+    m.drain(em.0..em.0 + em.2);
+    refuse("localsize.spv", &m, "LocalSize");
+    // Decorations: an output that is neither at a location nor a built-in; a buffer with no binding.
+    let dec = ins.iter().find(|i| i.1 == 71 && frag[i.0 + 2] == 30).unwrap();
+    let mut m = frag.clone();
+    m[dec.0 + 2] = 31;
+    refuse("location.spv", &m, "neither Location nor BuiltIn");
+    let dec = cm.iter().find(|i| i.1 == 71 && compute[i.0 + 2] == 33).unwrap();
+    let mut m = compute.clone();
+    m.drain(dec.0..dec.0 + dec.2);
+    refuse("binding.spv", &m, "DescriptorSet or Binding");
+    // The body: an id used before its definition (the first two instructions after the label swapped), a type that does not fit, a conditional branch
+    // with no merge instruction, an unknown instruction.
+    let f = instructions(&frag);
+    let label = f.iter().position(|i| i.1 == 248).unwrap();
+    let (a, b) = (f[label + 1], f[label + 2]);
+    let mut m = frag[..a.0].to_vec();
+    m.extend_from_slice(&frag[b.0..b.0 + b.2]);
+    m.extend_from_slice(&frag[a.0..a.0 + a.2]);
+    m.extend_from_slice(&frag[b.0 + b.2..]);
+    refuse("order.spv", &m, "before it is defined");
+    let fi = instructions(&facing);
+    let mg = fi.iter().find(|i| i.1 == 247).unwrap();
+    let mut m = facing.clone();
+    m.drain(mg.0..mg.0 + mg.2);
+    refuse("merge.spv", &m, "merge");
+    let arith = words_of(&read("gpu_tests.scenes3.shadow_fs.spv"));
+    let ai = instructions(&arith);
+    let fmul = ai.iter().find(|i| i.1 == 133).unwrap();
+    let mut m = arith.clone();
+    m[fmul.0 + 1] = arith[ai.iter().find(|i| i.1 == 20).unwrap().0 + 1];
+    refuse("type.spv", &m, "wrong kind");
+    let mut m = frag.clone();
+    let ret = ins.iter().find(|i| i.1 == 253).unwrap();
+    m[ret.0] = (1 << 16) | 9999;
+    refuse("unknown.spv", &m, "not one this validator knows");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What the compiler does not lower yet is an `E0499`, and a resource named by a value is `E0500` (the checker): never a crash and never a module.
+#[test]
+fn what_is_not_lowered_is_a_diagnostic_and_not_a_crash() {
+    let dir = common::scratch("gpu-spirv-diag");
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = "@shader(fragment)
+fn loops(f: gpu.FragIn, b: gpu.Binds) -> gpu.FragOut {
+    var s: F32 = 0.0
+    for i in 0..4 {
+        s = s + f.v[0].x
+    }
+    gpu.color(gpu.v4(s, s, s, 1.0))
+}
+
+fn main() {
+}
+";
+    std::fs::write(dir.join("loops.sq"), src).unwrap();
+    let o = common::siq_in(&dir, &["shader", "loops.sq", "-o", "out"]);
+    let text = format!("{}{}", o.stdout, o.stderr);
+    assert!(o.status == 1 && text.contains("E0499") && text.contains("`for`") && !dir.join("out").exists(), "{text}");
+    let src = "@shader(fragment)
+fn picks(f: gpu.FragIn, b: gpu.Binds) -> gpu.FragOut {
+    let k = if f.front_facing { 1 } else { 2 }
+    gpu.color(b.sample(0, 0, k, f.v[0].xy()))
+}
+
+fn main() {
+}
+";
+    std::fs::write(dir.join("picks.sq"), src).unwrap();
+    let o = common::siq_in(&dir, &["shader", "picks.sq"]);
+    let text = format!("{}{}", o.stdout, o.stderr);
+    assert!(o.status == 1 && text.contains("E0500"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

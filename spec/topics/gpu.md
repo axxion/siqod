@@ -1,6 +1,6 @@
 # Topic: gpu
 
-`std.gpu` (G1 of `docs/gpu-design.md`, task 5.9g1): WebGPU's model (device, queue, buffers, textures, samplers, bind groups, render and compute pipelines as data, encoders, passes, timestamps, readback) over two software devices: `gpu.null()` (validates, records, draws nothing) and `gpu.soft()` (a deterministic CPU rasteriser in pure Siqod: the same bytes on every target and for any number of threads). Shaders are not compiled yet (5.9g2): a pipeline takes its stages as Siqod functions or closures that `gpu.soft` calls per vertex and fragment, all in `F32`. Creating and submitting GPU work is the effect `!gpu`, and nothing else (the soft device's wait for the tasks of its bands is part of it).
+`std.gpu` (G1 of `docs/gpu-design.md`, task 5.9g1): WebGPU's model (device, queue, buffers, textures, samplers, bind groups, render and compute pipelines as data, encoders, passes, timestamps, readback) over two software devices: `gpu.null()` (validates, records, draws nothing) and `gpu.soft()` (a deterministic CPU rasteriser in pure Siqod: the same bytes on every target and for any number of threads). Shaders are not compiled yet (5.9g2b): a pipeline takes its stages as Siqod functions (mark them `@shader`: `siq topic shader`) that `gpu.soft` calls per vertex and fragment, all in `F32`. Creating and submitting GPU work is the effect `!gpu`, and nothing else (the soft device's wait for the tasks of its bands is part of it).
 
 ```siqod run
 fn vs(v: gpu.VertexIn, b: gpu.Binds) -> gpu.VertexOut {
@@ -50,14 +50,14 @@ print("{red} of 64 pixels are red")
 
 `gpu.RenderPipelineDesc { label, vertex, fragment: Opt, buffers, varyings, topology, cull, front, targets, depth, layouts, derivs }`; topologies are `TriangleList TriangleStrip LineList LineStrip PointList`. A `VertexLayout { stride, step, attrs }` feeds locations (`Float32`, `Float32x2/x3/x4`, `Unorm8x4`, `Uint32`, `Sint32`; per vertex or instance). A `ColorTarget` has a format, an optional `gpu.BlendState` (`alpha()`, `additive()`, `premultiplied()`, or your own) and a write mask. `layouts`: bind group layouts (`gpu.LayoutEntry { binding, kind }`). Depth-only: `fragment: none`, no targets. `depth` is `gpu.DepthState.test(format, write, compare)` or a literal with `stencil`, `bias`, `bias_slope`, `bias_clamp`.
 
-## The shader subset (what 5.9g2 will compile)
+## The stage interface (the subset: `siq topic shader`)
 
-A stage is a pure function (no effects, no mutable captures):
+A stage is a pure `@shader` function:
 
 - **Vertex** `fn(gpu.VertexIn, gpu.Binds) -> gpu.VertexOut`: `VertexIn { vertex_index, instance_index, attrs }` (`attrs[l]` is location `l`, missing components 0, 0, 0, 1); `VertexOut { pos, v }` (clip space, z in 0 to w; `v` the varyings).
 - **Fragment** `fn(gpu.FragIn, gpu.Binds) -> gpu.FragOut`: `FragIn { frag_coord, front_facing, v, dx, dy }`; results `gpu.color(c)`, `gpu.colors([..])`, `gpu.discard()`.
 - **Compute** `fn(gpu.ComputeIn, gpu.Binds) -> List[gpu.Store]`: a `Store` writes four words of a storage buffer after the dispatch.
-- **Values**: `F32`, `Int`, `Bool`, `gpu.Vec2/3/4` (`+ - *`, `dot`, `cross`, `normalize`, `mix`), `gpu.Mat4` (row-major, `m * v`, `translate scale rotate_x rotate_y perspective ortho`; cosine and sine are passed), lists of a literal length; `let var if match for while return`. Not allowed: growing heap data, `Str`, `Map`, recursion, effects.
+- **Values**: `F32`, `Int`, `Bool`, `gpu.Vec2/3/4` (`+ - *`, `dot`, `cross`, `normalize`, `mix`), `gpu.Mat4` (row-major, `m * v`, `translate scale rotate_x rotate_y perspective ortho`; cosine and sine are passed), lists of a literal length.
 - **Binds** `b`: `f32 vec4 mat4 u32` read uniform and storage buffers (0 outside), `sample`, `sample_compare`, `load`, `dimensions` read textures; `sample_level(g, t, s, uv, lod)` and `sample_grad(g, t, s, uv, ddx, ddy)` pick mip levels (`SamplerDesc` has `mip`, `lod_min`, `lod_max`; `sample` is level 0).
 - **Derivatives**: with `derivs: true`, `f.dpdx(k)`, `f.dpdy(k)` are the change of varying `k` to the next pixel (zero otherwise). **Not done**: multisampling, workgroup memory (a compute stage returns its stores).
 
