@@ -3098,7 +3098,7 @@ vis:List[Int]
 slot:List[Int]
 nslots:Int
 per_inst:Bool
-abase:List[List[gpu.Vec4]]
+abase:List[F32]
 }
 fn fetch_attrs(cx:gpu.VCtx,vi:Int,instance:Int)->List[gpu.Vec4]{
 var attrs:List[gpu.Vec4]=List.with_capacity(cx.nloc)
@@ -3113,6 +3113,28 @@ attrs[a.loc]=gpu.fetch(s.raw,base+a.offset,a.fmt)
 }
 }
 attrs
+}
+// The attributes of slot `sl` of the vertex cache, a new list of new vectors from the numbers fetched for the draw (nothing the threads share is counted).
+fn attrs_of(cx:gpu.VCtx,sl:Int)->List[gpu.Vec4]{
+var attrs:List[gpu.Vec4]=List.with_capacity(cx.nloc)
+let b=sl*cx.nloc*4
+for l in 0..cx.nloc{
+attrs.push(gpu.Vec4{x:cx.abase[b+l*4],y:cx.abase[b+l*4+1],z:cx.abase[b+l*4+2],w:cx.abase[b+l*4+3]})
+}
+attrs
+}
+// A copy of the context for one task: the sources are copied (a count on the object that every thread reads is an atomic operation on one cache line), the
+// tables of numbers and the bytes of the buffers are shared (reading them takes no count).
+fn solo_ctx(cx:gpu.VCtx)->gpu.VCtx{
+var srcs:List[gpu.VSrc]=[]
+for s in cx.srcs{
+var attrs:List[gpu.VertexAttr]=[]
+for a in s.attrs{
+attrs.push(gpu.VertexAttr{loc:a.loc,offset:a.offset,fmt:a.fmt})
+}
+srcs.push(gpu.VSrc{stride:s.stride,step:s.step,attrs:attrs,raw:s.raw,offset:s.offset})
+}
+gpu.VCtx{srcs:srcs,nloc:cx.nloc,vis:cx.vis,slot:cx.slot,nslots:cx.nslots,per_inst:cx.per_inst,abase:cx.abase}
 }
 fn vctx(d:gpu.DrawRec,srcs:List[gpu.VSrc],nloc:Int)->gpu.VCtx{
 var vis:List[Int]=List.with_capacity(d.count)
@@ -3138,11 +3160,16 @@ if s.step!=gpu.Step.PerVertex{
 per_inst=true
 }
 }
-var abase:List[List[gpu.Vec4]]=[]
+var abase:List[F32]=[]
 let cx0=gpu.VCtx{srcs:srcs,nloc:nloc,vis:vis,slot:slot,nslots:first_k.len(),per_inst:per_inst,abase:abase}
 if not per_inst{
 for k in first_k{
-abase.push(gpu.fetch_attrs(cx0,vis[k],0))
+for v in gpu.fetch_attrs(cx0,vis[k],0){
+abase.push(v.x)
+abase.push(v.y)
+abase.push(v.z)
+abase.push(v.w)
+}
 }
 }
 gpu.VCtx{srcs:srcs,nloc:nloc,vis:vis,slot:slot,nslots:first_k.len(),per_inst:per_inst,abase:abase}
@@ -3155,7 +3182,7 @@ some(sv)=>return sv
 none=>{}
 }
 let vi=cx.vis[k]
-let attrs=if cx.per_inst{gpu.fetch_attrs(cx,vi,instance)}else{cx.abase[sl]}
+let attrs=if cx.per_inst{gpu.fetch_attrs(cx,vi,instance)}else{gpu.attrs_of(cx,sl)}
 let vo=vf(gpu.VertexIn{vertex_index:vi,instance_index:instance,attrs:attrs},binds)
 var vs=vo.v
 while vs.len()<nvary{
@@ -3298,7 +3325,8 @@ fill[b]+=1
 (idx,start)
 }
 // The primitives (as a `Chunk`) and the number of vertex stage runs of the instances `i0` to `i1 - 1` of a draw.
-fn prep_range(d:gpu.DrawRec,cx:gpu.VCtx,binds:gpu.Binds,w:Int,h:Int,i0:Int,i1:Int)->(gpu.Chunk,Int){
+fn prep_range(d:gpu.DrawRec,cx0:gpu.VCtx,binds:gpu.Binds,w:Int,h:Int,i0:Int,i1:Int)->(gpu.Chunk,Int){
+let cx=gpu.solo_ctx(cx0)
 let desc=d.pipeline.desc
 let vf=desc.vertex
 let nvary=desc.varyings
@@ -3407,8 +3435,13 @@ let bins=gpu.bin_chunk(pi,n,h)
 /// The instances of a draw are prepared in chunks of this many, as tasks; the chunks are kept in order, so the primitives and the counts do not depend on the
 /// number of threads.
 pub const PREP_CHUNK:Int=32
-// The primitives and the number of vertex stage runs of a draw.
-fn prepare(d:gpu.DrawRec,w:Int,h:Int)->(gpu.PDraw,Int){
+// What the chunks of one draw share: the draw, its bound resources and what its vertex stage reads.
+struct DPrep{
+d:gpu.DrawRec
+binds:gpu.Binds
+cx:gpu.VCtx
+}
+fn prep_ctx(d:gpu.DrawRec)->gpu.DPrep{
 let desc=d.pipeline.desc
 let binds=gpu.binds_of(d.groups)
 var srcs:List[gpu.VSrc]=[]
@@ -3425,20 +3458,45 @@ nloc=a.loc+1
 }
 }
 }
-var starts:List[Int]=[]
+gpu.DPrep{d:d,binds:binds,cx:gpu.vctx(d,srcs,nloc)}
+}
+// The primitives of every draw of a pass and the number of vertex stage runs: the chunks of all the draws are prepared together, in one parallel map (a
+// wait for the tasks of the threads for each draw cost more than the work of a small draw).
+fn prepare_all(ds:List[gpu.DrawRec],w:Int,h:Int)->(List[gpu.PDraw],Int){
+var dps:List[gpu.DPrep]=[]
+for d in ds{
+dps.push(gpu.prep_ctx(d))
+}
+var items:List[(Int,Int)]=[]
+for i in 0..ds.len(){
 var k=0
-while k<d.instances{
-starts.push(k)
+while k<ds[i].instances{
+items.push((i,k))
 k+=gpu.PREP_CHUNK
 }
-let cx=gpu.vctx(d,srcs,nloc)
-let parts=task.par_map(starts,|s|gpu.prep_range(d,cx,binds,w,h,s,if s+gpu.PREP_CHUNK<d.instances{s+gpu.PREP_CHUNK}else{d.instances}))
-var chunks:List[gpu.Chunk]=[]
-var runs=0
-for pt in parts{
-chunks.push(pt.0)
-runs+=pt.1
 }
+let parts=task.par_map(items,|it|{
+let dp=dps[it.0]
+let n=dp.d.instances
+gpu.prep_range(dp.d,dp.cx,dp.binds,w,h,it.1,if it.1+gpu.PREP_CHUNK<n{it.1+gpu.PREP_CHUNK}else{n})
+})
+var out:List[gpu.PDraw]=[]
+var runs=0
+var at=0
+for i in 0..ds.len(){
+var chunks:List[gpu.Chunk]=[]
+while at<items.len()and items[at].0==i{
+chunks.push(parts[at].0)
+runs+=parts[at].1
+at+=1
+}
+out.push(gpu.pdraw(ds[i],dps[i].binds,chunks))
+}
+(out,runs)
+}
+// The draw with its primitives, and what the fragment path reads of its pipeline.
+fn pdraw(d:gpu.DrawRec,binds:gpu.Binds,chunks:List[gpu.Chunk])->gpu.PDraw{
+let desc=d.pipeline.desc
 let none_frag:Opt[|gpu.FragIn,gpu.Binds|->gpu.FragOut]=desc.fragment
 let f:|gpu.FragIn,gpu.Binds|->gpu.FragOut=match none_frag{
 some(g)=>g
@@ -3470,8 +3528,7 @@ if desc.targets.len()==1{
 let tg=desc.targets[0]
 fast=tg.format==gpu.Format.Rgba8 and tg.blend.is_none()and tg.mask==15
 }
-let pd=gpu.PDraw{fragment:none_frag,binds:binds,targets:desc.targets,depth:desc.depth,chunks:chunks,cc:d.blend_const,nvary:desc.varyings,zmin:d.viewport.min_depth,zmax:d.viewport.max_depth,derivs:desc.derivs,sref:d.stencil_ref,has_frag:none_frag.is_some(),f:f,has_depth:has_depth,dcmp:dcmp,dwrite:dwrite,biased:biased,bias:bias,bias_slope:bias_slope,bias_clamp:bias_clamp,st:st,early:has_depth and st.is_none(),fast:fast}
-(pd,runs)
+gpu.PDraw{fragment:none_frag,binds:binds,targets:desc.targets,depth:desc.depth,chunks:chunks,cc:d.blend_const,nvary:desc.varyings,zmin:d.viewport.min_depth,zmax:d.viewport.max_depth,derivs:desc.derivs,sref:d.stencil_ref,has_frag:none_frag.is_some(),f:f,has_depth:has_depth,dcmp:dcmp,dwrite:dwrite,biased:biased,bias:bias,bias_slope:bias_slope,bias_clamp:bias_clamp,st:st,early:has_depth and st.is_none(),fast:fast}
 }
 // The varyings and `1 / w` of a primitive (the row of `ch` whose varyings start at `vb`) for the weights `l0`, `l1`, `l2` (perspective-correct).
 fn interp_f(ch:gpu.Chunk,vb:Int,n:Int,iw0:F32,iw1:F32,iw2:F32,l0:F32,l1:F32,l2:F32)->(List[gpu.Vec4],F32){
@@ -3662,7 +3719,7 @@ if i<pc.ncol{
 let n=pc.nch[i]
 var b:Buf[F32]=Buf.new(rows*w*n)
 match pc.init[i]{
-some(orig)=>b.copy_from(0,orig,y0*w*n,rows*w*n)
+some(orig)=>b.copy_from(0,orig,y0*w*n,y1*w*n)
 none=>{
 let cv=pc.clear[i]
 for k in 0..rows*w{
@@ -3685,14 +3742,14 @@ var b3=bufs[3]
 var db:Buf[F32]=Buf.new(if pc.has_depth{rows*w}else{0})
 if pc.has_depth{
 match pc.dinit{
-some(orig)=>db.copy_from(0,orig,y0*w,rows*w)
+some(orig)=>db.copy_from(0,orig,y0*w,y1*w)
 none=>db.fill(pc.dclear)
 }
 }
 var sb:Buf[F32]=Buf.new(if pc.has_stencil{rows*w}else{0})
 if pc.has_stencil{
 match pc.sinit{
-some(orig)=>sb.copy_from(0,orig,y0*w,rows*w)
+some(orig)=>sb.copy_from(0,orig,y0*w,y1*w)
 none=>sb.fill(pc.sclear.to[F32]())
 }
 }
@@ -4077,7 +4134,7 @@ if i<pc.ncol{
 let n=pc.nch[i]
 var b:Buf[F32]=Buf.new(rows*w*n)
 match pc.init[i]{
-some(orig)=>b.copy_from(0,orig,y0*w*n,rows*w*n)
+some(orig)=>b.copy_from(0,orig,y0*w*n,y1*w*n)
 none=>{
 let cv=pc.clear[i]
 for k in 0..rows*w{
@@ -4100,14 +4157,14 @@ var b3=bufs[3]
 var db:Buf[F32]=Buf.new(if pc.has_depth{rows*w}else{0})
 if pc.has_depth{
 match pc.dinit{
-some(orig)=>db.copy_from(0,orig,y0*w,rows*w)
+some(orig)=>db.copy_from(0,orig,y0*w,y1*w)
 none=>db.fill(pc.dclear)
 }
 }
 var sb:Buf[F32]=Buf.new(if pc.has_stencil{rows*w}else{0})
 if pc.has_stencil{
 match pc.sinit{
-some(orig)=>sb.copy_from(0,orig,y0*w,rows*w)
+some(orig)=>sb.copy_from(0,orig,y0*w,y1*w)
 none=>sb.fill(pc.sclear.to[F32]())
 }
 }
@@ -4181,16 +4238,16 @@ let h=p.height
 var draws:List[gpu.PDraw]=[]
 var rdraws:List[gpu.RDraw]=[]
 var verts=0
-for d in p.draws{
 if dev.plain{
+for d in p.draws{
 let r=gpu.ref_prepare(d,w,h)
 rdraws.push(r.0)
 verts+=r.1
-}else{
-let r=gpu.prepare(d,w,h)
-draws.push(r.0)
-verts+=r.1
 }
+}else{
+let r=gpu.prepare_all(p.draws,w,h)
+draws=r.0
+verts=r.1
 }
 var fmts:List[gpu.Format]=[]
 var nch:List[Int]=[]
