@@ -1090,3 +1090,55 @@ fn the_glyph_second_half_is_the_same_on_wasm() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `siq font bake` writes a baked atlas that a program reads back (from a file, or embedded with `comptime embed`) equal to the atlas built from the same font, size,
+/// characters and style; a bad command line is status 2 with a message.
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn siq_font_bake_writes_the_atlas_a_program_loads() {
+    let dir = common::scratch("art-glyph-bake-cli");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    let o = common::siq_in(&dir, &["font", "bake", "default", "-o", "src/baked.sqa", "--size", "12", "--outline", "1", "--chars", "Hello AVATAR Güç", "--bold", "--kerning"]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
+    assert!(o.stdout.starts_with("baked 12 glyphs at 12 pixels") && o.stdout.contains("into src/baked.sqa"), "{}", o.stdout);
+    let program = r#"use std.io
+use std.env
+use std.fs
+use std.gfx
+use std.glyph
+use std.glyph_bake
+use std.glyph_fs
+
+pub fn main() !io !env !fs {
+    let args = env.args()
+    let a = if args.len() > 0 { glyph_fs.read(args[0]).unwrap() } else { glyph_bake.load(comptime embed("baked.sqa")).unwrap() }
+    let o = glyph.Opts.new(12).with_outline(1).with_chars(glyph.chars_of("Hello AVATAR Güç")).with_style(true, false).with_kerning(true)
+    let b = glyph.Atlas.build(gfx.Font.default(), o).unwrap()
+    io.print("{a.to_text() == b.to_text()} {a.kern_text() == b.kern_text()} {a.fill.crc() == b.fill.crc()} {a.edge.crc() == b.edge.crc()} {a.len()} {a.kerned} {a.bold} {a.width("AVATAR") == b.width("AVATAR")}")
+}
+"#;
+    std::fs::write(dir.join("src/bake_check.sq"), program).unwrap();
+    let want = "true true true true 12 true true true
+";
+    let from_file = common::siq_in(&dir, &["run", "src/bake_check.sq", "--", "src/baked.sqa"]);
+    assert_eq!((from_file.status, from_file.stderr.as_str(), from_file.stdout.as_str()), (0, "", want));
+    let embedded = common::siq_in(&dir, &["run", "src/bake_check.sq"]);
+    assert_eq!((embedded.status, embedded.stderr.as_str(), embedded.stdout.as_str()), (0, "", want));
+    // the same command twice is the same file
+    let first = std::fs::read(dir.join("src/baked.sqa")).unwrap();
+    let again = common::siq_in(&dir, &["font", "bake", "default", "-o", "src/baked.sqa", "--size", "12", "--outline", "1", "--chars", "Hello AVATAR Güç", "--bold", "--kerning"]);
+    assert_eq!(again.status, 0);
+    assert!(std::fs::read(dir.join("src/baked.sqa")).unwrap() == first, "baking twice gave different bytes");
+    // a font file, a range, a bad size and a missing font
+    let font = common::root().join("compiler/fonts/NotoSans-Regular-subset.ttf");
+    let b = common::siq_in(&dir, &["font", "bake", &font.to_string_lossy(), "-o", "src/other.sqa", "--size", "10", "--range", "0x41-0x5a"]);
+    assert_eq!((b.status, b.stderr.as_str()), (0, ""), "{}", b.stdout);
+    assert!(b.stdout.starts_with("baked 27 glyphs at 10 pixels"), "{}", b.stdout);
+    let bad = common::siq_in(&dir, &["font", "bake", "default", "-o", "src/x.sqa", "--size", "0"]);
+    assert_eq!(bad.status, 2, "{}{}", bad.stdout, bad.stderr);
+    assert!(bad.stderr.contains("usage: siq font bake"), "{}", bad.stderr);
+    let missing = common::siq_in(&dir, &["font", "bake", "no_such.ttf", "-o", "src/x.sqa", "--size", "12"]);
+    assert_eq!(missing.status, 2, "{}{}", missing.stdout, missing.stderr);
+    assert!(missing.stderr.contains("cannot read `no_such.ttf`"), "{}", missing.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
