@@ -638,13 +638,36 @@ fn only_the_data_parallel_helpers_use_the_pool_unless_the_program_asks() {
     assert_eq!(run_with(&meet_src(1500, Some(4)), "pool_call_one", Some("1")), "par [false, true]\nplain [false, true]\n");
 }
 
+/// Whether eight threads that each do the same fixed work take about as long as one thread doing it, as on a machine with eight free
+/// processors: the work of other processes, or of the other tests of this binary, makes them wait for each other, and then a test
+/// of how long threads take says nothing.
+fn eight_processors_are_free() -> bool {
+    fn work() -> u64 {
+        let mut x: u64 = 1;
+        for i in 0..2_000_000u64 {
+            x = std::hint::black_box(x.wrapping_mul(6364136223846793005).wrapping_add(i));
+        }
+        x
+    }
+    let t = std::time::Instant::now();
+    std::hint::black_box(work());
+    let one = t.elapsed();
+    let t = std::time::Instant::now();
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            s.spawn(|| std::hint::black_box(work()));
+        }
+    });
+    t.elapsed() < one * 2 + std::time::Duration::from_millis(2)
+}
+
 /// `par_map` over short parts (32 parts of 100 microseconds, called back to back) is faster on 8 threads than on one:
 /// the threads that just finished a call are awake for the next one, and one that slept is woken by the first part and
 /// does not wait for a pause of the scheduler (5.1c2: idle threads that were between their short looks and their sleep
 /// took a millisecond or more, 15 on Windows, so a call of a few milliseconds was often done by one thread alone).
 /// The program times its calls itself and prints the median of 21; the test is loose (8 threads must take at most 0.3 of
-/// the time of one, 0.13 is usual and the library of before gave 0.5 to 0.8) and does nothing on fewer than 4 processors, or when the machine is so busy that one
-/// thread takes over twice as long as the parts need (three tries, the first that passes counts).
+/// the time of one, 0.13 is usual and the library of before gave 0.5 to 0.8) and does nothing on fewer than 4 processors, or when the machine is so busy that eight threads
+/// do not run beside each other (`eight_processors_are_free`, asked before and after: three tries, the first that passes counts).
 #[test]
 fn par_map_of_short_parts_is_faster_on_eight_threads_than_on_one() {
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
@@ -663,17 +686,21 @@ fn par_map_of_short_parts_is_faster_on_eight_threads_than_on_one() {
     let mut seen = Vec::new();
     let mut busy = 0;
     for _try in 0..3 {
-        let one = median("1");
-        if one > 2 * 32 * 100 {
+        if !eight_processors_are_free() {
             busy += 1;
             continue;
         }
+        let one = median("1");
         let eight = median("8");
-        seen.push((one, eight));
         if eight * 10 <= one * 3 {
             let _ = std::fs::remove_dir_all(path.parent().unwrap());
             return;
         }
+        if !eight_processors_are_free() || one > 2 * 32 * 100 {
+            busy += 1;
+            continue;
+        }
+        seen.push((one, eight));
     }
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
     if busy == 3 {
