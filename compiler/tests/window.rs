@@ -159,6 +159,15 @@ fn breakout_plays_in_a_window() {
     play("breakout", "breakout_drive.sq", &["ok title", "ok serve", "ok mouse", "ok arrow", "ok launch", "ok brick", "ok paused", "ok resumed", "picture true", "done"]);
 }
 
+#[test]
+fn the_platformer_plays_in_a_window() {
+    if !desktop() {
+        eprintln!("skipped: no desktop session here (std.window has Windows, macOS and Linux (X11) backends so far; on a Mac run tests/window/mac_verify.sh in Terminal)");
+        return;
+    }
+    play("platformer", "platformer_drive.sq", &["ok picture", "ok run", "ok jump", "ok stop", "done"]);
+}
+
 /// The window's calls into the system are linked for a program that names the module, not for a page that mentions "the window.".
 #[test]
 fn the_module_is_linked_when_named_and_not_for_prose() {

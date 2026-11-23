@@ -628,6 +628,47 @@ fn the_breakout_example_plays_in_a_browser() {
     let _ = std::fs::remove_dir_all(&pkg);
 }
 
+/// `examples/platformer`, the third game for the page (5.9c): the rules pass their own tests, and in the browser the level starts, the right
+/// arrow runs (the canvas keeps the state in `data-state`), a press of Space that is let go at once still jumps, and the program is still running.
+#[test]
+fn the_platformer_example_plays_in_a_browser() {
+    let Some(browser) = browser() else {
+        eprintln!("skipped: no Chromium-family browser (SIQOD_BROWSER=path)");
+        return;
+    };
+    let pkg = common::scratch("web-platformer-pkg");
+    copy(&common::root().join("examples/platformer"), &pkg);
+    let rules = common::siq_in(&pkg, &["test", "src/game.sq"]);
+    assert_eq!(rules.status, 0, "{}{}", rules.stdout, rules.stderr);
+    assert!(rules.stdout.contains(" passed, 0 failed"), "{}", rules.stdout);
+    let site = common::scratch("web-platformer");
+    let built = build_page(&pkg, ".", &site, "platformer", &[]);
+    assert_eq!(built.status, 0, "{}", built.stderr);
+    let script = "const cv = $('game');\n\
+        const state = () => cv.getAttribute('data-state') || '';\n\
+        const num = (name) => { const m = state().match(new RegExp(name + ' (-?\\\\d+)')); return m ? Number(m[1]) : -1; };\n\
+        const until = async (f) => { for (let i = 0; i < 800; i++) { if (f()) return true; await fetch('tick?' + i); } return false; };\n\
+        const key = (type, k) => window.dispatchEvent(new KeyboardEvent(type, { key: k, cancelable: true }));\n\
+        const log = [];\n\
+        log.push('start=' + await until(() => num('frame') >= 0));\n\
+        const x0 = num('x');\n\
+        key('keydown', 'ArrowRight');\n\
+        log.push('run=' + await until(() => num('x') > x0 + 3000));\n\
+        log.push('ground=' + await until(() => state().includes('ground true')));\n\
+        key('keydown', ' ');\n\
+        key('keyup', ' ');\n\
+        log.push('jump=' + await until(() => num('jumps') >= 1));\n\
+        key('keyup', 'ArrowRight');\n\
+        log.push(siq.status);\n\
+        $('result').textContent = log.join(';');";
+    std::fs::write(site.join("drive.html"), drive("platformer", script)).unwrap();
+    let port = serve(site.clone());
+    let dom = visit(&browser, &format!("http://127.0.0.1:{port}/drive.html"), 60000);
+    assert_eq!(text_of(&dom, "pre", "result").as_deref(), Some("start=true;run=true;ground=true;jump=true;exited"), "{dom}");
+    let _ = std::fs::remove_dir_all(&site);
+    let _ = std::fs::remove_dir_all(&pkg);
+}
+
 /// Sound in a page (5.9a, `tests/web/audio.sq`, `std.audio_web`): the page makes its `AudioContext` at the first key, runs an
 /// AudioWorklet that asks the module for blocks, and the module's mixer answers: the context's clock advances, blocks are pulled
 /// and they hold sound, and nothing is reported as an error. (The test's keys are not a person's gestures: the browser is let to

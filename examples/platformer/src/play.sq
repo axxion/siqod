@@ -104,3 +104,202 @@ pub fn frame(g: game.Game) -> gfx.Image {
     draw(g, mut cv)
     cv.image()
 }
+
+// ---- The page and the window: keys, the clock, the text, the best time -------------------------------------------------------------------
+
+/// The key that keeps the best time in a page's local storage (a window keeps it with `std.save`).
+pub const BEST_KEY = "siqod-platformer-best"
+
+/// What `on_key_down` tells the program that called it about the key.
+pub const KEY_IGNORED = 0
+pub const KEY_USED = 1
+pub const KEY_MUTE = 2
+pub const KEY_FULLSCREEN = 3
+
+/// The seconds of one step of the rules.
+const STEP = 1.0 / 60.0
+
+/// What the keys hold, and what was pressed since the frame before: a jump (`tap`, so a press that is let go within a frame is not lost)
+/// and a restart.
+pub struct Keys {
+    left: Bool
+    right: Bool
+    jump: Bool
+    tap: Bool
+    restart: Bool
+}
+
+pub fn new_keys() -> Shared[Keys] {
+    Shared.new(Keys { left: false, right: false, jump: false, tap: false, restart: false })
+}
+
+fn set_key(keys: Shared[Keys], k: Str, down: Bool) -> Bool {
+    if k == "arrowleft" or k == "a" {
+        keys.update(|v| {
+            var w = v
+            w.left = down
+            w
+        })
+        return true
+    }
+    if k == "arrowright" or k == "d" {
+        keys.update(|v| {
+            var w = v
+            w.right = down
+            w
+        })
+        return true
+    }
+    if k == " " or k == "arrowup" or k == "w" or k == "z" {
+        keys.update(|v| {
+            var w = v
+            w.jump = down
+            if down {
+                w.tap = true
+            }
+            w
+        })
+        return true
+    }
+    false
+}
+
+/// A key goes down (`key` as the page or window names it: `"ArrowLeft"`, `" "`, `"a"`). Answers `KEY_USED` when the game took it (a page
+/// then keeps it from scrolling), `KEY_MUTE` or `KEY_FULLSCREEN` for the keys the program itself acts on.
+pub fn on_key_down(keys: Shared[Keys], key: Str, repeat: Bool) -> Int {
+    let k = key.lower()
+    if set_key(keys, k, true) {
+        return KEY_USED
+    }
+    if k == "enter" or k == "r" {
+        keys.update(|v| {
+            var w = v
+            w.restart = true
+            w
+        })
+        return KEY_USED
+    }
+    if k == "m" and not repeat {
+        return KEY_MUTE
+    }
+    if k == "f" and not repeat {
+        return KEY_FULLSCREEN
+    }
+    KEY_IGNORED
+}
+
+pub fn on_key_up(keys: Shared[Keys], key: Str) {
+    let _used = set_key(keys, key.lower(), false)
+}
+
+/// The page or window loses the focus: nothing is held any more.
+pub fn on_blur(keys: Shared[Keys]) {
+    keys.update(|v| Keys { left: false, right: false, jump: false, tap: false, restart: v.restart })
+}
+
+/// The keys as a frame's controls (with the pads' if `pads` has any), and whether a restart was asked since the last call.
+pub fn take(keys: Shared[Keys], pads: input.Pads) -> (game.Controls, Bool) {
+    let k = keys.modify(|v| {
+        var w = v
+        w.tap = false
+        w.restart = false
+        (w, v)
+    })
+    (controls(pads, k.left, k.right, k.jump or k.tap), k.restart)
+}
+
+/// A time in steps as seconds with a tenth: `723` is `12.0 s`.
+pub fn clock(steps: Int) -> Str {
+    let tenths = steps * 10 / 60
+    "{tenths / 10}.{tenths % 10} s"
+}
+
+fn centered(mut cv: gfx.Canvas, font: gfx.Font, s: Str, y: Float, size: Float, c: gfx.Color) {
+    let w = font.measure(s, size)
+    let _w = cv.text_top(font, size, (game.VIEW_W.to[Float]() - w) / 2.0, y, s, c)
+}
+
+/// The words over the picture: the time and the best time at the top, a hint at the start, the result at the flag.
+pub fn draw_hud(mut cv: gfx.Canvas, font: gfx.Font, g: game.Game, best: Int) {
+    let ink = gfx.Color.rgb(255, 255, 255)
+    let dim = gfx.Color.rgb(205, 214, 230)
+    let line = if best > 0 { "{clock(g.frame)}   best {clock(best)}" } else { clock(g.frame) }
+    centered(mut cv, font, line, -1.0, 9.0, ink)
+    if g.frame < 150 and not g.won {
+        centered(mut cv, font, "Arrows or A and D run, Space jumps", 60.0, 11.0, ink)
+        centered(mut cv, font, "Coins, spikes, the flag at the end", 76.0, 9.0, dim)
+    }
+    if g.won {
+        cv.fill_rect(0.0, 0.0, game.VIEW_W.to[Float](), game.VIEW_H.to[Float](), gfx.Color.rgba(10, 12, 20, 170))
+        centered(mut cv, font, "Level clear", 46.0, 26.0, gfx.Color.rgb(255, 210, 63))
+        centered(mut cv, font, "Time {clock(g.frame)}", 86.0, 14.0, ink)
+        centered(mut cv, font, "Best {clock(best)}", 106.0, 14.0, ink)
+        centered(mut cv, font, "Coins {g.coins}   Deaths {g.deaths}", 130.0, 11.0, dim)
+        centered(mut cv, font, "Enter or R plays again", 156.0, 11.0, dim)
+    }
+}
+
+/// What a frame made happen, for the program that plays sounds and keeps the best time.
+pub struct Events {
+    /// `game.EV_*` of the steps of the frame, in order.
+    pub sfx: List[Int]
+    /// The new best time in steps when this frame made one, else -1.
+    pub best: Int
+}
+
+pub struct App {
+    pub game: game.Game
+    pub cv: gfx.Canvas
+    pub font: gfx.Font
+    /// The best time in steps, 0 for none yet.
+    pub best: Int
+    left: Float
+    /// A jump was asked in a frame that was too short for a step of the rules: the next frame still has it.
+    carry: Bool
+}
+
+impl App {
+    pub fn new(best: Int) -> App {
+        App { game: game.Game.new(), cv: gfx.Canvas.new(game.VIEW_W, game.VIEW_H), font: gfx.Font.default(), best: best, left: 0.0, carry: false }
+    }
+
+    /// One frame of `dt` seconds: a restart if one was asked at the flag, the rules in steps of 1/60 s (the time that is left over waits for
+    /// the next frame; a display faster than 60 a second has frames with no step, and a press of the jump that falls in one is kept for the
+    /// next), then the picture and its words on `cv`.
+    pub fn advance(mut self, c: game.Controls, restart: Bool, dt: Float) -> Events {
+        var sfx: List[Int] = []
+        var made = -1
+        if restart and self.game.won {
+            self.game = game.Game.new()
+            self.left = 0.0
+        }
+        var held = c
+        if self.carry {
+            held.jump = true
+        }
+        self.carry = false
+        self.left += min(dt, 0.1)
+        if self.left < STEP and held.jump {
+            self.carry = true
+        }
+        while self.left >= STEP {
+            self.left -= STEP
+            self.game.tick(held)
+            for e in self.game.events {
+                sfx.push(e)
+                if e == game.EV_WIN and (self.best == 0 or self.game.frame < self.best) {
+                    self.best = self.game.frame
+                    made = self.best
+                }
+            }
+        }
+        draw(self.game, mut self.cv)
+        draw_hud(mut self.cv, self.font, self.game, self.best)
+        Events { sfx: sfx, best: made }
+    }
+
+    /// The state in words, for tests and for tools that read the page (the canvas has no text of its own).
+    pub fn state_text(self) -> Str {
+        "{self.game.summary()} best {self.best}"
+    }
+}

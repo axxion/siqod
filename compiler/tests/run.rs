@@ -85,3 +85,22 @@ fn example_tests_pass() {
     let results = common::tests(&src);
     assert!(!results.is_empty() && results.iter().all(|r| r.ok), "{:?}", results.iter().map(|r| (&r.name, &r.error)).collect::<Vec<_>>());
 }
+
+/// The words after the file are the program's arguments on the interpreter as they are in a native program, with or without `--`.
+#[test]
+fn run_passes_the_words_after_the_file_as_arguments() {
+    let src = "use std.io\nuse std.env\npub fn main() !io !env {\n    io.print(\"{env.args()}\")\n}\n";
+    let dir = common::program("args.sq", src);
+    for (args, want) in [
+        (vec!["run", "args.sq", "one"], "[\"one\"]\n"),
+        (vec!["run", "args.sq", "one", "two"], "[\"one\", \"two\"]\n"),
+        (vec!["run", "args.sq", "--", "one"], "[\"one\"]\n"),
+        (vec!["run", "args.sq", "one", "--", "two"], "[\"one\", \"two\"]\n"),
+        (vec!["run", "--no-opt", "args.sq", "one"], "[\"one\"]\n"),
+        (vec!["run", "args.sq"], "[]\n"),
+    ] {
+        let o = common::siq_in(&dir, &args);
+        assert_eq!((o.status, o.stdout.as_str()), (0, want), "{args:?}: {}", o.stderr);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

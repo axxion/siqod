@@ -73,7 +73,7 @@ fn the_headless_run_gives_the_recorded_lines_natively_and_writes_png_frames() {
 fn the_platformer_checks_as_a_package() {
     let dir = common::scratch("platformer-check");
     copy(&common::root().join("examples/platformer"), &dir);
-    for file in ["src/game.sq", "src/play.sq", "src/headless.sq"] {
+    for file in ["src/game.sq", "src/play.sq", "src/sfx.sq", "src/headless.sq", "src/main.sq", "src/win_app.sq", "src/win_main.sq"] {
         let o = common::siq_in(&dir, &["check", file]);
         assert_eq!(o.status, 0, "{file}: {}{}", o.stdout, o.stderr);
     }
