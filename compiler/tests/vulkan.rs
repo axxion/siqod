@@ -1,6 +1,7 @@
 //! `std.vulkan` (5.9g3, G3 of `docs/gpu-design.md`): the first Vulkan device. The package `tests/vulkan` is built and run natively. A machine without a Vulkan loader or
 //! device (Linux without Mesa's drivers, a Mac) prints `skip: REASON` and the test passes with a note: these tests never fail for want of Vulkan. Where a device exists the
-//! program checks what the specification guarantees of every device and submits an empty command buffer to its queue.
+//! program checks what the specification guarantees of every device, submits an empty command buffer to its queue, and draws the scenes of `tests/vulkan/src/compare.sq` on `gpu.soft`
+//! and on the device with the SPIR-V that `siq shader` writes for the same functions, comparing the images against a tolerance stated for each scene.
 #![cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
 
 mod common;
@@ -34,7 +35,11 @@ fn a_vulkan_device_opens_and_its_queue_works_or_the_machine_has_none() {
     let exe = dir.join(if cfg!(windows) { "vk.exe" } else { "vk" });
     let o = common::siq_in(&dir, &["build", "src/main.sq", "-o", &exe.to_string_lossy(), "--check-leaks"]);
     assert_eq!(o.status, 0, "{}", o.stderr);
-    let ran = common::run_exe(&exe, &[]);
+    // The shaders of the package as SPIR-V modules, the same ones the corpus goldens are made of.
+    let spv = dir.join("spv");
+    let o = common::siq_in(&dir, &["shader", "-o", &spv.to_string_lossy()]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
+    let ran = common::run_exe(&exe, &[&spv.to_string_lossy()]);
     let out = common::text(&ran.stdout);
     let err = String::from_utf8_lossy(&ran.stderr).into_owned();
     assert_eq!((ran.status.code(), err.as_str()), (Some(0), ""), "{out}");
@@ -42,8 +47,8 @@ fn a_vulkan_device_opens_and_its_queue_works_or_the_machine_has_none() {
         eprintln!("skipped: no usable Vulkan here ({})", why.trim());
     } else {
         assert!(out.starts_with("device: "), "{out}");
-        assert!(out.ends_with("queue ok\nclosed\n"), "{out}");
-        eprintln!("ran on {}", out.lines().next().unwrap());
+        assert!(out.contains("queue ok\n") && out.ends_with("compare ok\nclosed\n"), "{out}");
+        eprintln!("ran on {}\n{}", out.lines().next().unwrap(), out.lines().filter(|l| l.contains("channels differ")).collect::<Vec<_>>().join("\n"));
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
