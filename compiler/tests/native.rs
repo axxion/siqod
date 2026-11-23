@@ -665,9 +665,10 @@ fn eight_processors_are_free() -> bool {
 /// the threads that just finished a call are awake for the next one, and one that slept is woken by the first part and
 /// does not wait for a pause of the scheduler (5.1c2: idle threads that were between their short looks and their sleep
 /// took a millisecond or more, 15 on Windows, so a call of a few milliseconds was often done by one thread alone).
-/// The program times its calls itself and prints the median of 21; the test is loose (8 threads must take at most 0.3 of
-/// the time of one, 0.13 is usual and the library of before gave 0.5 to 0.8) and does nothing on fewer than 4 processors, or when the machine is so busy that eight threads
-/// do not run beside each other (`eight_processors_are_free`, asked before and after: three tries, the first that passes counts).
+/// The program times its calls itself and prints the median of 21; the test is loose (8 threads must take at most 0.4 of
+/// the time of one, 0.13 is usual and the library of before gave 0.5 to 0.8, in a quiet run) and does nothing on fewer than 4 processors, or when the machine is so busy that eight threads
+/// do not run beside each other (`eight_processors_are_free`, asked before and after: six tries, the first that passes counts; the other tests of the binary run beside it, so a try can be
+/// slowed by them: on a Mac of 8 cores one of three tries gave 0.36).
 #[test]
 fn par_map_of_short_parts_is_faster_on_eight_threads_than_on_one() {
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
@@ -685,14 +686,15 @@ fn par_map_of_short_parts_is_faster_on_eight_threads_than_on_one() {
     };
     let mut seen = Vec::new();
     let mut busy = 0;
-    for _try in 0..3 {
+    for _try in 0..6 {
+        std::thread::sleep(std::time::Duration::from_millis(200));
         if !eight_processors_are_free() {
             busy += 1;
             continue;
         }
         let one = median("1");
         let eight = median("8");
-        if eight * 10 <= one * 3 {
+        if eight * 5 <= one * 2 {
             let _ = std::fs::remove_dir_all(path.parent().unwrap());
             return;
         }
@@ -703,11 +705,11 @@ fn par_map_of_short_parts_is_faster_on_eight_threads_than_on_one() {
         seen.push((one, eight));
     }
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
-    if busy == 3 {
+    if busy == 6 {
         eprintln!("par_map_of_short_parts_is_faster_on_eight_threads_than_on_one: skipped, the machine is too busy");
         return;
     }
-    panic!("8 threads did not take 0.3 of the time of 1 for 32 parts of 100 microseconds (median of 21 calls, one thread and eight, in microseconds: {seen:?})");
+    panic!("8 threads did not take 0.4 of the time of 1 for 32 parts of 100 microseconds (median of 21 calls, one thread and eight, in microseconds: {seen:?})");
 }
 
 /// `par_map`, `par_filter` and `par_reduce` give what the interpreter gives on every number of threads, for lists of
