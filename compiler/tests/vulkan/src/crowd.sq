@@ -1,0 +1,120 @@
+// The crowd of the corpus (`tests/gpu/src/scenes4.sq`): 64 cubes in one instanced draw, whose matrices, normal matrices and tints are in three storage buffers read by the vertex stage through
+// `instance_index` (the way the character crowd of `docs/gpu-design.md` reads its bone matrices), with a sampled texture and a depth test, 96 by 96. Drawn on `gpu.soft` and on Vulkan from the
+// SPIR-V of the same shader functions; the geometry and the texture are the lit cube's (`cube.sq`).
+use std.fs
+use std.vulkan
+use pkg.cube
+
+@shader(vertex)
+fn crowd_vs(v:gpu.VertexIn,b:gpu.Binds)->gpu.VertexOut{
+let p=v.attrs[0]
+let n=v.attrs[1]
+let i=v.instance_index
+gpu.VertexOut{pos:b.mat4(0,0,i).mul_vec(gpu.v4(p.x,p.y,p.z,1.0)),v:[v.attrs[2],b.mat4(0,1,i).mul_vec(gpu.v4(n.x,n.y,n.z,0.0)),b.vec4(0,2,i)]}
+}
+@shader(fragment)
+fn crowd_fs(f:gpu.FragIn,b:gpu.Binds)->gpu.FragOut{
+let tex=b.sample(0,3,4,f.v[0].xy())
+let n=f.v[1].xyz().normalize()
+let k=0.25+0.75*gpu.saturate(n.dot(gpu.v3(0.3,0.8,0.5).normalize()))
+let t=f.v[2]
+gpu.color(gpu.v4(tex.x*k*t.x,tex.y*k*t.y,tex.z*k*t.z,1.0))
+}
+fn layout()->List[gpu.LayoutEntry]{
+[gpu.LayoutEntry{binding:0,kind:gpu.BindKind.Storage},gpu.LayoutEntry{binding:1,kind:gpu.BindKind.Storage},gpu.LayoutEntry{binding:2,kind:gpu.BindKind.Storage},gpu.LayoutEntry{binding:3,kind:gpu.BindKind.Texture},gpu.LayoutEntry{binding:4,kind:gpu.BindKind.Sampler}]
+}
+fn bilinear_clamp()->gpu.SamplerDesc{
+gpu.SamplerDesc{address_u:gpu.Address.Clamp,address_v:gpu.Address.Clamp,mag:gpu.Filter.Linear,min:gpu.Filter.Linear,mip:gpu.Filter.Nearest,lod_min:0.0,lod_max:32.0,compare:none,label:""}
+}
+/// The matrices (model-view-projection), the model matrices and the tints of the 64 cubes: an 8 by 8 grid, four heading angles.
+fn instance_data()->List[Bytes]{
+let proj=gpu.Mat4.perspective(2.4142137,1.0,0.5,10.0)
+let vp=proj.mul_mat(gpu.Mat4.translate(0.0,0.0,-9.0).mul_mat(gpu.Mat4.rotate_x(0.9659258,-0.25881904)))
+let headings=[(1.0,0.0),(0.8660254,0.5),(0.5,0.8660254),(0.0,1.0)]
+var mvps:List[F32]=[]
+var models:List[F32]=[]
+var tints:List[F32]=[]
+for i in 0..64{
+let gx=(i%8).to[F32]()-3.5
+let gy=(i/8).to[F32]()-3.5
+let h=headings[i%4]
+let model=gpu.Mat4.translate(gx*0.9,gy*0.9,0.0).mul_mat(gpu.Mat4.rotate_y(h.0,h.1).mul_mat(gpu.Mat4.scale(0.35,0.35,0.35)))
+for w in vp.mul_mat(model).to_list(){
+mvps.push(w)
+}
+for w in model.to_list(){
+models.push(w)
+}
+tints.push(0.6+0.4*((i*5)%7).to[F32]()/6.0)
+tints.push(0.6+0.4*((i*3)%5).to[F32]()/4.0)
+tints.push(0.6+0.4*((i*2)%3).to[F32]()/2.0)
+tints.push(1.0)
+}
+[gpu.f32s(mvps),gpu.f32s(models),gpu.f32s(tints)]
+}
+/// The picture `gpu.soft` draws (colour, 96 by 96).
+pub fn run_soft()->Bytes!gpu{
+let dev=gpu.soft().unwrap()
+let q=dev.queue()
+let tex=dev.create_texture(8,8,gpu.Format.Rgba8,gpu.TARGET|gpu.SAMPLE|gpu.COPY_SRC|gpu.COPY_DST,"tex").unwrap()
+q.write_texture(tex,cube.checker_bytes()).unwrap()
+let samp=dev.create_sampler(crowd.bilinear_clamp()).unwrap()
+let data=crowd.instance_data()
+let a=dev.create_buffer_with(gpu.STORAGE,data[0],"mvps").unwrap()
+let b=dev.create_buffer_with(gpu.STORAGE,data[1],"models").unwrap()
+let c=dev.create_buffer_with(gpu.STORAGE,data[2],"tints").unwrap()
+let lay=crowd.layout()
+let bg=dev.create_bind_group(lay,[gpu.BindEntry{binding:0,res:gpu.Resource.Storage(a)},gpu.BindEntry{binding:1,res:gpu.Resource.Storage(b)},gpu.BindEntry{binding:2,res:gpu.Resource.Storage(c)},gpu.BindEntry{binding:3,res:gpu.Resource.Sampled(tex)},gpu.BindEntry{binding:4,res:gpu.Resource.Samp(samp)}]).unwrap()
+let vb=dev.create_buffer_with(gpu.VERTEX|gpu.COPY_DST,gpu.f32s(cube.cube_vertices()),"vb").unwrap()
+let ib=dev.create_buffer_with(gpu.INDEX,gpu.u16s(cube.cube_indices()),"ib").unwrap()
+let pl=dev.create_render_pipeline(gpu.RenderPipelineDesc{label:"crowd",vertex:crowd.crowd_vs,fragment:some(crowd.crowd_fs),buffers:[cube.cube_layout()],varyings:3,topology:gpu.Topology.TriangleList,cull:gpu.Cull.Back,front:gpu.FrontFace.Ccw,targets:[gpu.ColorTarget.replace(gpu.Format.Rgba8)],depth:some(cube.depth_state()),layouts:[lay],derivs:false}).unwrap()
+let t=dev.create_texture(96,96,gpu.Format.Rgba8,gpu.TARGET|gpu.SAMPLE|gpu.COPY_SRC|gpu.COPY_DST,"rt").unwrap()
+let dt=dev.create_texture(96,96,gpu.Format.Depth32F,gpu.TARGET|gpu.SAMPLE|gpu.COPY_SRC|gpu.COPY_DST,"dt").unwrap()
+var e=dev.encoder()
+var p=e.begin_pass(gpu.PassDesc{label:"crowd",colors:[gpu.ColorAttach.clear(t,cube.clear_color())],depth:some(gpu.DepthAttach.clear(dt,1.0))})
+p.set_pipeline(pl)
+p.set_vertex_buffer(0,vb,0)
+p.set_index_buffer(ib,gpu.IndexFormat.U16,0)
+p.set_bind_group(0,bg)
+p.draw_indexed(36,64,0,0,0)
+e.end_pass(own p)
+q.submit([e.finish().unwrap()]).unwrap()
+q.read_texture(t).unwrap()
+}
+/// The same picture drawn by the Vulkan device `d` (the SPIR-V of `crowd_vs` and `crowd_fs` is in `dir`).
+pub fn run_vulkan(d:vulkan.Device,dir:Str)->Res[Bytes,gpu.Err]!gpu!fs{
+let vs=fs.read_bytes("{dir}/vulkan_tests.crowd.crowd_vs.spv").unwrap()
+let fsb=fs.read_bytes("{dir}/vulkan_tests.crowd.crowd_fs.spv").unwrap()
+let tex=d.create_image(8,8,gpu.Format.Rgba8)?
+d.write_image(tex,cube.checker_bytes())?
+let samp=d.create_sampler(crowd.bilinear_clamp())?
+let data=crowd.instance_data()
+let a=d.upload(data[0],gpu.STORAGE)?
+let b=d.upload(data[1],gpu.STORAGE)?
+let c=d.upload(data[2],gpu.STORAGE)?
+let lay=crowd.layout()
+let bg=d.create_bind_group(lay,[vulkan.Bound.Buf(a),vulkan.Bound.Buf(b),vulkan.Bound.Buf(c),vulkan.Bound.Tex(tex),vulkan.Bound.Smp(samp)])?
+let vb=d.upload(gpu.f32s(cube.cube_vertices()),gpu.VERTEX)?
+let ib=d.upload(gpu.u16s(cube.cube_indices()),gpu.INDEX)?
+let pl=d.create_pipeline(vulkan.PipelineDesc{vertex:vs,fragment:some(fsb),buffers:[cube.cube_layout()],topology:gpu.Topology.TriangleList,cull:gpu.Cull.Back,front:gpu.FrontFace.Ccw,targets:[gpu.ColorTarget.replace(gpu.Format.Rgba8)],depth:some(cube.depth_state()),layouts:[lay]})?
+let t=d.create_image(96,96,gpu.Format.Rgba8)?
+let dt=d.create_image(96,96,gpu.Format.Depth32F)?
+let draw=vulkan.Draw{pipeline:pl,vertex:[vb],index:some(ib),index32:false,count:36,instances:64,first:0,base_vertex:0,first_instance:0,blend_constant:gpu.v4(0.0,0.0,0.0,0.0),groups:[bg]}
+let rendered=d.render([vulkan.ColorAtt{target:t,clear:some(cube.clear_color())}],some(vulkan.DepthAtt{target:dt,clear:some(1.0)}),[draw])
+let out:Res[Bytes,gpu.Err]=match rendered{
+ok(_)=>d.read_image(t)
+err(e)=>err(e)
+}
+d.destroy_image(t)
+d.destroy_image(dt)
+d.destroy_pipeline(pl)
+d.destroy_buffer(ib)
+d.destroy_buffer(vb)
+d.destroy_bind_group(bg)
+d.destroy_buffer(c)
+d.destroy_buffer(b)
+d.destroy_buffer(a)
+d.destroy_sampler(samp)
+d.destroy_image(tex)
+out
+}
