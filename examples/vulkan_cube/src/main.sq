@@ -1,0 +1,211 @@
+// A lit, textured cube spinning in a window, drawn by Vulkan (`std.vulkan`, 5.9g3b): the window is `std.window`, the device is opened for it (`vulkan.open_window`), the cube is drawn into
+// an image of ours and `present` blits that picture onto the swap chain and shows it. The swap chain follows a resize of the window.
+//
+//     siq shader -o spv
+//     siq build src/main.sq -o cube
+//     cube spv                   a window until it is closed
+//     cube spv --auto 40         40 frames, one resize in the middle, the pictures checked against gpu.soft, then it exits
+//
+// Without a Vulkan loader, a device that can present, or a desktop, the program prints `skip: REASON` and exits with 0.
+use std.io
+use std.fs
+use std.window
+use std.vulkan
+use pkg.cube
+
+struct Frame{
+n:Int
+shown:Int
+failed:Int
+colour:vulkan.Image
+depth:vulkan.Image
+width:Int
+height:Int
+last:Int
+}
+// The size of the pictures in the automatic run, small so that `gpu.soft` can draw the same ones.
+const AUTO_W:Int=192
+const AUTO_H:Int=144
+/// The number of channels that differ between two pictures and the largest difference.
+fn diff(a:Bytes,b:Bytes)->(Int,Int){
+var count=0
+var worst=0
+for i in 0..a.len(){
+let d=(a.byte_at(i)-b.byte_at(i)).abs()
+if d>0{
+count+=1
+}
+if d>worst{
+worst=d
+}
+}
+(count,worst)
+}
+fn checksum(a:Bytes)->Int{
+var h=7
+for i in 0..a.len(){
+h=(h*31+a.byte_at(i))%1000000007
+}
+h
+}
+pub fn main()!io!gpu!fs!ui!env{
+let dir=if arg(0)!=""{arg(0)}else{"spv"}
+let auto=if arg(1)=="--auto"{arg(2).parse_int().unwrap_or(40)}else{0}
+match window.open("Siqod: Vulkan cube",480,320){
+err(e)=>{
+io.print("skip: no window: {e}")
+return
+}
+ok(_)=>{}
+}
+match vulkan.open_window(window.native_handle()){
+err(e)=>{
+io.print("skip: {e.text()}")
+window.close()
+return
+}
+ok(d)=>cube_in_window(d,dir,auto)
+}
+}
+fn cube_in_window(d:vulkan.Device,dir:Str,auto:Int)!io!gpu!fs!ui{
+io.print("device: {d.describe()}")
+let size=window.client_size()
+let sc=match d.create_swapchain(size.0,size.1,true){
+ok(s)=>s
+err(e)=>{
+io.print("FAILED: {e.text()}")
+d.close()
+window.close()
+panic("swapchain")
+}
+}
+io.print("swapchain: {sc.size().0}x{sc.size().1}, {sc.image_count()} images, format {sc.format_code()}")
+let scene=match cube.make_scene(d,dir){
+ok(s)=>s
+err(e)=>{
+io.print("FAILED: {e.text()}")
+d.destroy_swapchain(sc)
+d.close()
+window.close()
+panic("scene")
+}
+}
+let w0=if auto>0{AUTO_W}else{size.0}
+let h0=if auto>0{AUTO_H}else{size.1}
+let c0=d.create_image(w0,h0,gpu.Format.Rgba8).unwrap()
+let z0=d.create_image(w0,h0,gpu.Format.Depth32F).unwrap()
+let st=Shared.new(Frame{n:0,shown:0,failed:0,colour:c0,depth:z0,width:w0,height:h0,last:0})
+let code=window.frame_loop(|_dt|{
+var f=st.get()
+// The pictures follow the window in the interactive run (after the device is idle: the last picture may still be read by the blit).
+let now=window.client_size()
+if auto==0 and now.0>0 and now.1>0 and (now.0!=f.width or now.1!=f.height){
+let _w=d.wait_idle()
+d.destroy_image(f.colour)
+d.destroy_image(f.depth)
+f=Frame{n:f.n,shown:f.shown,failed:f.failed,colour:d.create_image(now.0,now.1,gpu.Format.Rgba8).unwrap(),depth:d.create_image(now.0,now.1,gpu.Format.Depth32F).unwrap(),width:now.0,height:now.1,last:f.last}
+}
+// The automatic run resizes the window once, in the middle.
+if auto>0 and f.n==auto/2{
+window.set_client_size(400,300)
+}
+let angle=f.n.to[F32]()*0.0872665
+let words=cube.frame_words(angle,f.width.to[F32]()/f.height.to[F32]())
+var failed=f.failed
+var shown=f.shown
+var last=f.last
+match cube.draw_frame(d,scene,words,f.colour,f.depth){
+err(e)=>{
+io.print("FAILED draw: {e.text()}")
+failed+=1
+}
+ok(_)=>{
+if auto>0 and (f.n==0 or f.n==auto/2 or f.n==auto-1){
+let got=d.read_image(f.colour).unwrap()
+let want=cube.soft_frame(words,f.width,f.height)
+let r=diff(want,got)
+io.print("frame {f.n}: {f.width}x{f.height} against gpu.soft: {r.0} of {want.len()} channels differ, largest {r.1}")
+if r.1>2{
+failed+=1
+}
+let sum=checksum(got)
+if f.n>0 and sum==last{
+io.print("FAILED: frame {f.n} is the same picture as the one before it")
+failed+=1
+}
+last=sum
+}
+match d.present(sc,f.colour){
+ok(true)=>shown+=1
+ok(false)=>{}
+err(e)=>{
+io.print("FAILED present: {e.text()}")
+failed+=1
+}
+}
+}
+}
+st.set(Frame{n:f.n+1,shown:shown,failed:failed,colour:f.colour,depth:f.depth,width:f.width,height:f.height,last:last})
+if auto>0 and f.n+1>=auto{
+let sz=window.client_size()
+let ss=sc.size()
+io.print("frames {auto}: shown {sc.presented()}, swap chain rebuilt {sc.recreated()} times, window {sz.0}x{sz.1}, swap chain {ss.0}x{ss.1}")
+if ss.0!=sz.0 or ss.1!=sz.1 or sc.recreated()<1{
+io.print("FAILED: the swap chain did not follow the resize")
+failed+=1
+}
+if sc.presented()!=shown or shown<auto-2{
+io.print("FAILED: {shown} frames shown of {auto}")
+failed+=1
+}
+// What the compositor shows of the window (`PrintWindow`): the background at the corners and the cube in the middle, where the system gives a picture at all.
+let cap=window.capture_system()
+if cap.len()>=sz.0*sz.1 and sz.0>8 and sz.1>8{
+let corner=cap[sz.0*3+3]
+let cr=(corner&255).to[Int]()
+let cg=((corner>>8)&255).to[Int]()
+let cb=((corner>>16)&255).to[Int]()
+var bright=0
+for i in 0..sz.0*sz.1{
+let p=cap[i]
+if (p&255)+((p>>8)&255)+((p>>16)&255)>200{
+bright+=1
+}
+}
+io.print("screen: corner {cr},{cg},{cb}, {bright} bright pixels of {sz.0*sz.1}")
+let c=cube.clear_color()
+let want_r=(c.x*255.0+0.5).to[Int]()
+let want_g=(c.y*255.0+0.5).to[Int]()
+let want_b=(c.z*255.0+0.5).to[Int]()
+if (cr-want_r).abs()>3 or (cg-want_g).abs()>3 or (cb-want_b).abs()>3 or bright*20<sz.0*sz.1{
+io.print("FAILED: the window does not show the picture")
+failed+=1
+}
+}else{
+io.print("screen: the system gave no picture of the window")
+}
+if failed>0{
+io.print("FAILED: {failed} problems")
+}else{
+io.print("window ok")
+}
+let _w=d.wait_idle()
+d.destroy_image(f.colour)
+d.destroy_image(f.depth)
+cube.destroy_scene(d,scene)
+d.destroy_swapchain(sc)
+d.close()
+window.close()
+}
+})
+if auto==0{
+let f=st.get()
+let _w=d.wait_idle()
+d.destroy_image(f.colour)
+d.destroy_image(f.depth)
+cube.destroy_scene(d,scene)
+d.destroy_swapchain(sc)
+d.close()
+}
+io.print("closed {code}")
+}

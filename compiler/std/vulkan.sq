@@ -695,6 +695,7 @@ dev:Ptr[U8]
 queue:Ptr[U8]
 pool:U64
 gdpa:Ptr[U8]
+surface:U64
 cache:Shared[Map[Str,Ptr[U8]]]
 blocks:Shared[List[vulkan.Block]]
 }
@@ -719,7 +720,8 @@ match r{
 -10=>"VK_ERROR_TOO_MANY_OBJECTS"
 -11=>"VK_ERROR_FORMAT_NOT_SUPPORTED"
 -1000000000=>"VK_ERROR_SURFACE_LOST_KHR"
--1000001003=>"VK_ERROR_OUT_OF_DATE_KHR"
+-1000001004=>"VK_ERROR_OUT_OF_DATE_KHR"
+1000001003=>"VK_SUBOPTIMAL_KHR"
 _=>"VkResult {r}"
 }
 }
@@ -776,15 +778,22 @@ if Int.os_windows(){
 "libvulkan.so.1"
 }
 }
+/// Starts the threads of the runtime before a Vulkan driver is loaded: the runtime keeps the data of each thread in a thread-local-storage slot it reads straight from the first 64 of the
+/// thread environment block, and a loaded Vulkan driver (NVIDIA's, with the loader) may take those, after which no thread can start (`cannot start a thread`, in `gpu.soft` or `task.par_map`).
+/// The runtime allocates its index with the first thread it starts, so one is started here (a no-op for the later calls).
+fn warm_threads()!gpu{
+let _r=task.par_map([1,2],|x|x+1)
+}
 /// Opens the best Vulkan device of the machine. `err` (never a crash) when there is no loader (`VK001`), no instance or no usable physical device (`VK002`, `VK004`),
 /// or the driver refuses a call (`VK020`).
 pub fn open()->Res[vulkan.Device,gpu.Err]!gpu{
 unsafe{
+vulkan.warm_threads()
 let lib=match ffi.open(vulkan.loader_name()){
 ok(l)=>l
 err(e)=>return err(vulkan.fail("VK001","no Vulkan loader: {e}"))
 }
-let r=vulkan.open_in(lib)
+let r=vulkan.open_in(lib,0)
 match r{
 ok(_)=>{}
 err(_)=>lib.close()
@@ -792,7 +801,7 @@ err(_)=>lib.close()
 r
 }
 }
-fn open_in(lib:ffi.Lib)->Res[vulkan.Device,gpu.Err]!gpu{
+fn open_in(lib:ffi.Lib,hwnd:Int)->Res[vulkan.Device,gpu.Err]!gpu{
 unsafe{
 let gipa=match lib.symbol("vkGetInstanceProcAddr"){
 some(p)=>p
@@ -803,7 +812,13 @@ let nul:Ptr[U8]=Ptr.null()
 let app:Ptr[vulkan.AppInfo]=Ptr.alloc(1)
 app.write(vulkan.AppInfo{stype:0,next:nul,app_name:nul,app_version:0,engine_name:nul,engine_version:0,api_version:4198400})
 let ici:Ptr[vulkan.InstanceInfo]=Ptr.alloc(1)
-ici.write(vulkan.InstanceInfo{stype:1,next:nul,flags:0,app:Ptr.from_addr(app.addr()),layer_count:0,layers:nul,ext_count:0,exts:nul})
+// A window to present in needs the surface extensions of the instance: `VK_KHR_surface` and the one of the system.
+let ext_names:Ptr[Ptr[U8]]=Ptr.alloc(2)
+let ext_a=if hwnd!=0{"VK_KHR_surface".to_c()}else{nul}
+let ext_b=if hwnd!=0{"VK_KHR_win32_surface".to_c()}else{nul}
+ext_names.write(ext_a)
+ext_names.offset(1).write(ext_b)
+ici.write(vulkan.InstanceInfo{stype:1,next:nul,flags:0,app:Ptr.from_addr(app.addr()),layer_count:0,layers:nul,ext_count:if hwnd!=0{2}else{0},exts:Ptr.from_addr(ext_names.addr())})
 let inst_out:Ptr[Ptr[U8]]=Ptr.alloc(1)
 let create=vulkan.proc(gipa,nul,"vkCreateInstance")
 let create_fn=match create{
@@ -820,11 +835,38 @@ let inst=inst_out.read()
 app.free()
 ici.free()
 inst_out.free()
+if hwnd!=0{
+ext_a.free()
+ext_b.free()
+}
+ext_names.free()
 if rc!=0{
+if rc==-7{
+return err(vulkan.fail("VK060","the Vulkan instance has no surface extension (VK_KHR_surface, VK_KHR_win32_surface): this driver cannot present to a window"))
+}
 return err(vulkan.fail("VK002","vkCreateInstance gave {vulkan.result_name(rc.to[Int]())}"))
 }
-let made=vulkan.open_device(lib,gipa,inst)
+var surface:U64=0
+if hwnd!=0{
+match vulkan.make_surface(gipa,inst,hwnd){
+ok(sf)=>surface=sf
+err(e)=>{
+match vulkan.proc(gipa,inst,"vkDestroyInstance"){
+ok(p)=>vkc_destroy_instance(p,inst,nul)
+err(_)=>{}
+}
+return err(e)
+}
+}
+}
+let made=vulkan.open_device(lib,gipa,inst,surface)
 if made.is_err(){
+if surface!=0{
+match vulkan.proc(gipa,inst,"vkDestroySurfaceKHR"){
+ok(p)=>vkc_destroy_surface(p,inst,surface,nul)
+err(_)=>{}
+}
+}
 match vulkan.proc(gipa,inst,"vkDestroyInstance"){
 ok(p)=>vkc_destroy_instance(p,inst,nul)
 err(_)=>{}
@@ -842,7 +884,7 @@ match kind{
 _=>0
 }
 }
-fn open_device(lib:ffi.Lib,gipa:Ptr[U8],inst:Ptr[U8])->Res[vulkan.Device,gpu.Err]!gpu{
+fn open_device(lib:ffi.Lib,gipa:Ptr[U8],inst:Ptr[U8],surface:U64)->Res[vulkan.Device,gpu.Err]!gpu{
 unsafe{
 let nul:Ptr[U8]=Ptr.null()
 let enum_pd=vulkan.proc(gipa,inst,"vkEnumeratePhysicalDevices")?
@@ -850,6 +892,8 @@ let props_fn=vulkan.proc(gipa,inst,"vkGetPhysicalDeviceProperties")?
 let qfp_fn=vulkan.proc(gipa,inst,"vkGetPhysicalDeviceQueueFamilyProperties")?
 let mem_fn=vulkan.proc(gipa,inst,"vkGetPhysicalDeviceMemoryProperties")?
 let create_dev=vulkan.proc(gipa,inst,"vkCreateDevice")?
+let support_fn=if surface!=0{vulkan.proc(gipa,inst,"vkGetPhysicalDeviceSurfaceSupportKHR")?}else{nul}
+let dext_fn=if surface!=0{vulkan.proc(gipa,inst,"vkEnumerateDeviceExtensionProperties")?}else{nul}
 let gdpa=vulkan.proc(gipa,inst,"vkGetDeviceProcAddr")?
 let destroy_inst=vulkan.proc(gipa,inst,"vkDestroyInstance")?
 let n:Ptr[U32]=Ptr.alloc(1)
@@ -883,9 +927,11 @@ let rank=vulkan.device_rank(props.u32(16).to[Int]())
 qn.write(64)
 vkc_queue_families(qfp_fn,pd,qn,qs.ptr())
 var family=-1
+// To present, the device must have the swapchain extension.
+let can_swap=surface==0 or vulkan.has_device_ext(dext_fn,pd,"VK_KHR_swapchain")
 for k in 0..qn.read().to[Int](){
-// graphics and compute (bits 1 and 2) and transfer (4, or implied)
-if family<0 and (qs.u32(24*k).to[Int]()&3)==3{
+// graphics and compute (bits 1 and 2) and transfer (4, or implied); to present, the family must support the surface as well
+if family<0 and can_swap and (qs.u32(24*k).to[Int]()&3)==3 and (surface==0 or vulkan.supports_surface(support_fn,pd,k,surface)){
 family=k
 }
 }
@@ -900,6 +946,9 @@ if best<0{
 props.free()
 qs.free()
 pds.free()
+if surface!=0{
+return err(vulkan.fail("VK061","no Vulkan physical device can present to this window (a queue family that does graphics, compute and presentation, and the swapchain extension)"))
+}
 return err(vulkan.fail("VK004","no Vulkan physical device has a queue that does graphics and compute"))
 }
 let pd=pds.offset(best).read()
@@ -933,7 +982,10 @@ prio.write(1.0)
 let qi:Ptr[vulkan.QueueInfo]=Ptr.alloc(1)
 qi.write(vulkan.QueueInfo{stype:2,next:nul,flags:0,family:best_family.to[U32](),count:1,priorities:Ptr.from_addr(prio.addr())})
 let di:Ptr[vulkan.DeviceInfo]=Ptr.alloc(1)
-di.write(vulkan.DeviceInfo{stype:3,next:nul,flags:0,queue_count:1,queues:Ptr.from_addr(qi.addr()),layer_count:0,layers:nul,ext_count:0,exts:nul,features:nul})
+let swap_name=if surface!=0{"VK_KHR_swapchain".to_c()}else{nul}
+let dev_exts:Ptr[Ptr[U8]]=Ptr.alloc(1)
+dev_exts.write(swap_name)
+di.write(vulkan.DeviceInfo{stype:3,next:nul,flags:0,queue_count:1,queues:Ptr.from_addr(qi.addr()),layer_count:0,layers:nul,ext_count:if surface!=0{1}else{0},exts:Ptr.from_addr(dev_exts.addr()),features:nul})
 let dev_out:Ptr[Ptr[U8]]=Ptr.alloc(1)
 let rd=vkc_create_device(create_dev,pd,Ptr.from_addr(di.addr()),nul,dev_out)
 let dev=dev_out.read()
@@ -941,6 +993,10 @@ prio.free()
 qi.free()
 di.free()
 dev_out.free()
+if surface!=0{
+swap_name.free()
+}
+dev_exts.free()
 if rd!=0{
 props.free()
 qs.free()
@@ -972,7 +1028,7 @@ let rp=vkc_create_pool(f.create_pool,dev,Ptr.from_addr(pi.addr()),nul,pool_out)
 let pool=pool_out.read()
 pi.free()
 pool_out.free()
-let d=vulkan.Device{name:name,kind:kind,api_version:api,driver_version:props.u32(4).to[Int](),vendor_id:props.u32(8).to[Int](),device_id:props.u32(12).to[Int](),queue_family:best_family,timestamp_bits:tsbits,timestamp_period:props.f32(lim+424),max_image_2d:props.u32(lim+4).to[Int](),max_color_attachments:props.u32(lim+392).to[Int](),min_uniform_align:props.u64(lim+320).to[Int](),min_storage_align:props.u64(lim+328).to[Int](),buffer_image_granularity:props.u64(lim+48).to[Int](),max_memory_allocations:props.u32(lim+36).to[Int](),memory_flags:mflags,memory_heap:mheap,heap_sizes:hsizes,lib:lib,fns:f,inst:inst,pd:pd,dev:dev,queue:queue,pool:pool,gdpa:gdpa,cache:Shared.new(Map.new()),blocks:Shared.new([])}
+let d=vulkan.Device{name:name,kind:kind,api_version:api,driver_version:props.u32(4).to[Int](),vendor_id:props.u32(8).to[Int](),device_id:props.u32(12).to[Int](),queue_family:best_family,timestamp_bits:tsbits,timestamp_period:props.f32(lim+424),max_image_2d:props.u32(lim+4).to[Int](),max_color_attachments:props.u32(lim+392).to[Int](),min_uniform_align:props.u64(lim+320).to[Int](),min_storage_align:props.u64(lim+328).to[Int](),buffer_image_granularity:props.u64(lim+48).to[Int](),max_memory_allocations:props.u32(lim+36).to[Int](),memory_flags:mflags,memory_heap:mheap,heap_sizes:hsizes,lib:lib,fns:f,inst:inst,pd:pd,dev:dev,queue:queue,pool:pool,gdpa:gdpa,surface:surface,cache:Shared.new(Map.new()),blocks:Shared.new([])}
 props.free()
 qs.free()
 mem.free()
@@ -2118,6 +2174,12 @@ self.blocks.set([])
 err(_)=>{}
 }
 vkc_destroy_device(self.fns.destroy_device,self.dev,nul)
+if self.surface!=0{
+match vulkan.proc(self.fns.gipa,self.inst,"vkDestroySurfaceKHR"){
+ok(p)=>vkc_destroy_surface(p,self.inst,self.surface,nul)
+err(_)=>{}
+}
+}
 vkc_destroy_instance(self.fns.destroy_instance,self.inst,nul)
 self.lib.close()
 ok(())
@@ -2306,6 +2368,621 @@ if res.is_ok(){
 img.layout.set(5)
 }
 res
+}
+}
+}
+// Stage 2 (5.9g3b): presenting to a window. `vulkan.open_window(hwnd)` makes the instance with `VK_KHR_surface` and `VK_KHR_win32_surface`, a `VkSurfaceKHR` of the window, and a device
+// (one that has the `VK_KHR_swapchain` extension and a queue family for graphics, compute and presentation). A `vulkan.Swapchain` shows a finished image: `d.present(sc, image)` blits the
+// picture of a pass (`TRANSFER_SRC_OPTIMAL`, where `render` leaves it) to the next image of the swap chain, which takes a format, a size and an order of channels of its own, and presents it.
+extern "c" {
+@fnptr
+fn vkc_module(f:Ptr[U8],name:Ptr[U8])->Ptr[U8]
+@fnptr
+fn vkc_create_surface(f:Ptr[U8],inst:Ptr[U8],ci:Ptr[U8],alloc:Ptr[U8],out:Ptr[U64])->I32
+@fnptr
+fn vkc_destroy_surface(f:Ptr[U8],inst:Ptr[U8],surface:U64,alloc:Ptr[U8])
+@fnptr
+fn vkc_dev_exts(f:Ptr[U8],pd:Ptr[U8],layer:Ptr[U8],count:Ptr[U32],out:Ptr[U8])->I32
+@fnptr
+fn vkc_surface_support(f:Ptr[U8],pd:Ptr[U8],family:U32,surface:U64,out:Ptr[U32])->I32
+@fnptr
+fn vkc_surface_caps(f:Ptr[U8],pd:Ptr[U8],surface:U64,out:Ptr[U8])->I32
+@fnptr
+fn vkc_surface_list(f:Ptr[U8],pd:Ptr[U8],surface:U64,count:Ptr[U32],out:Ptr[U8])->I32
+@fnptr
+fn vkc_swap_images(f:Ptr[U8],dev:Ptr[U8],sc:U64,count:Ptr[U32],out:Ptr[U64])->I32
+@fnptr
+fn vkc_acquire(f:Ptr[U8],dev:Ptr[U8],sc:U64,timeout:U64,sem:U64,fence:U64,out:Ptr[U32])->I32
+@fnptr
+fn vkc_present(f:Ptr[U8],queue:Ptr[U8],info:Ptr[U8])->I32
+@fnptr
+fn vkc_reset_fences(f:Ptr[U8],dev:Ptr[U8],count:U32,fences:Ptr[U64])->I32
+@fnptr
+fn vkc_cmd_blit(f:Ptr[U8],cmd:Ptr[U8],src:U64,src_layout:U32,dst:U64,dst_layout:U32,count:U32,regions:Ptr[U8],filter:U32)
+}
+/// What a swap chain is at the moment: its handle, size and format, the images the driver made, and the synchronisation of two frames in flight (an acquire semaphore, a fence and a
+/// command buffer for each frame, a semaphore for each image that tells the presentation engine the blit is done).
+pub struct SwapState{
+handle:U64
+width:Int
+height:Int
+format:Int
+images:List[U64]
+acquire:List[U64]
+done:List[U64]
+fences:List[U64]
+cmds:List[U64]
+frame:Int
+presented:Int
+recreated:Int
+}
+/// A swap chain of a window's surface. It is rebuilt by `present` when the window's size changes or the driver says it is out of date.
+pub struct Swapchain{
+/// Whether the presentation waits for the vertical blank (`FIFO`, always there); without it the swap chain uses `IMMEDIATE` or `MAILBOX` where the driver has them.
+pub vsync:Bool
+st:Shared[vulkan.SwapState]
+}
+impl vulkan.Swapchain{
+/// The size of the swap chain's images, which is the window's client size when it was made or last rebuilt.
+pub fn size(self)->(Int,Int){
+let s=self.st.get()
+(s.width,s.height)
+}
+/// The number of images the driver made.
+pub fn image_count(self)->Int{
+self.st.get().images.len()
+}
+/// The `VkFormat` of the images (44 is `B8G8R8A8_UNORM`, 37 `R8G8B8A8_UNORM`).
+pub fn format_code(self)->Int{
+self.st.get().format
+}
+/// Frames shown so far.
+pub fn presented(self)->Int{
+self.st.get().presented
+}
+/// How many times the swap chain was rebuilt (a resize, or `VK_ERROR_OUT_OF_DATE_KHR`).
+pub fn recreated(self)->Int{
+self.st.get().recreated
+}
+}
+fn clamp_int(x:Int,lo:Int,hi:Int)->Int{
+if x<lo{
+lo
+}else if x>hi{
+hi
+}else{
+x
+}
+}
+/// The state with its command buffers, frame count and shown count replaced.
+fn swap_with(st:vulkan.SwapState,cmds:List[U64],frame:Int,presented:Int)->vulkan.SwapState{
+vulkan.SwapState{handle:st.handle,width:st.width,height:st.height,format:st.format,images:st.images,acquire:st.acquire,done:st.done,fences:st.fences,cmds:cmds,frame:frame,presented:presented,recreated:st.recreated}
+}
+fn no_surface_system()->Bool{
+if Int.os_windows(){
+false
+}else{
+true
+}
+}
+/// A `VkSurfaceKHR` for the window `hwnd` (Windows: `vkCreateWin32SurfaceKHR` with the module of the program as instance).
+fn make_surface(gipa:Ptr[U8],inst:Ptr[U8],hwnd:Int)->Res[U64,gpu.Err]!gpu{
+unsafe{
+if vulkan.no_surface_system(){
+return err(vulkan.fail("VK060","presenting to a window is written for Windows so far (VK_KHR_win32_surface)"))
+}
+let nul:Ptr[U8]=Ptr.null()
+let create=vulkan.proc(gipa,inst,"vkCreateWin32SurfaceKHR")?
+var module:Ptr[U8]=Ptr.null()
+match ffi.open("kernel32"){
+ok(k)=>{
+match k.symbol("GetModuleHandleW"){
+some(p)=>module=vkc_module(p,nul)
+none=>{}
+}
+k.close()
+}
+err(_)=>{}
+}
+let ci=ffi.Image.new(40)
+ci.set_u32(0,1000009000)
+ci.set_u64(24,module.addr().to[U64]())
+ci.set_u64(32,hwnd.to[U64]())
+let out:Ptr[U64]=Ptr.alloc(1)
+out.write(0)
+let r=vkc_create_surface(create,inst,ci.ptr(),nul,out)
+let sf=out.read()
+out.free()
+ci.free()
+if r!=0{
+return err(vulkan.fail("VK062","vkCreateWin32SurfaceKHR gave {vulkan.result_name(r.to[Int]())}"))
+}
+ok(sf)
+}
+}
+/// Whether the physical device lists the device extension `name`.
+fn has_device_ext(f:Ptr[U8],pd:Ptr[U8],name:Str)->Bool!gpu{
+unsafe{
+let nul:Ptr[U8]=Ptr.null()
+let n:Ptr[U32]=Ptr.alloc(1)
+n.write(0)
+let r0=vkc_dev_exts(f,pd,nul,n,nul)
+let count=n.read().to[Int]()
+if r0!=0 or count==0{
+n.free()
+return false
+}
+let img=ffi.Image.new(260*count)
+n.write(count.to[U32]())
+let r1=vkc_dev_exts(f,pd,nul,n,img.ptr())
+var found=false
+if r1==0 or r1==5{
+for i in 0..n.read().to[Int](){
+if vulkan.name_of(img,260*i,256)==name{
+found=true
+}
+}
+}
+img.free()
+n.free()
+found
+}
+}
+fn supports_surface(f:Ptr[U8],pd:Ptr[U8],family:Int,surface:U64)->Bool!gpu{
+unsafe{
+let out:Ptr[U32]=Ptr.alloc(1)
+out.write(0)
+let r=vkc_surface_support(f,pd,family.to[U32](),surface,out)
+let yes=r==0 and out.read()!=0
+out.free()
+yes
+}
+}
+/// Opens the best Vulkan device that can present to the window `hwnd` (`window.native_handle()` of `std.window`): the instance has the surface extensions, the device the swapchain
+/// extension and a queue family for graphics, compute and presentation. `err` where there is no loader (`VK001`), no presentation extension (`VK060`), no device that can present (`VK061`)
+/// or no surface (`VK062`); Windows only so far. Destroy the swap chain, then close the device.
+pub fn open_window(hwnd:Int)->Res[vulkan.Device,gpu.Err]!gpu{
+unsafe{
+if vulkan.no_surface_system(){
+return err(vulkan.fail("VK060","presenting to a window is written for Windows so far (VK_KHR_win32_surface)"))
+}
+if hwnd==0{
+return err(vulkan.fail("VK062","no window to present to (the handle is 0)"))
+}
+vulkan.warm_threads()
+let lib=match ffi.open(vulkan.loader_name()){
+ok(l)=>l
+err(e)=>return err(vulkan.fail("VK001","no Vulkan loader: {e}"))
+}
+let r=vulkan.open_in(lib,hwnd)
+match r{
+ok(_)=>{}
+err(_)=>lib.close()
+}
+r
+}
+}
+impl vulkan.Device{
+fn fi(self,name:Str)->Res[Ptr[U8],gpu.Err]!gpu{
+vulkan.proc(self.fns.gipa,self.inst,name)
+}
+fn make_semaphore(self)->Res[U64,gpu.Err]!gpu{
+unsafe{
+let ci=ffi.Image.new(24)
+ci.set_u32(0,9)
+let out:Ptr[U64]=Ptr.alloc(1)
+out.write(0)
+let r=vkc_create(self.f("vkCreateSemaphore")?,self.dev,ci.ptr(),Ptr.null(),out)
+let h=out.read()
+out.free()
+ci.free()
+vulkan.check(r,"vkCreateSemaphore")?
+ok(h)
+}
+}
+fn make_fence(self,signaled:Bool)->Res[U64,gpu.Err]!gpu{
+unsafe{
+let ci=ffi.Image.new(24)
+ci.set_u32(0,8)
+ci.set_u32(16,if signaled{1}else{0})
+let out:Ptr[U64]=Ptr.alloc(1)
+out.write(0)
+let r=vkc_create_fence(self.fns.create_fence,self.dev,ci.ptr(),Ptr.null(),out)
+let h=out.read()
+out.free()
+ci.free()
+vulkan.check(r,"vkCreateFence")?
+ok(h)
+}
+}
+/// Destroys the synchronisation objects, the command buffers and (when `handle` is not 0) the swap chain.
+fn drop_swap(self,handle:U64,acquire:List[U64],done:List[U64],fences:List[U64],cmds:List[U64])!gpu{
+unsafe{
+let nul:Ptr[U8]=Ptr.null()
+for c in cmds{
+if c!=0{
+let p:Ptr[U8]=Ptr.from_addr(c)
+self.free_command(p)
+}
+}
+for fe in fences{
+vkc_destroy_fence(self.fns.destroy_fence,self.dev,fe,nul)
+}
+match self.f("vkDestroySemaphore"){
+ok(p)=>{
+for s in acquire{
+vkc_destroy(p,self.dev,s,nul)
+}
+for s in done{
+vkc_destroy(p,self.dev,s,nul)
+}
+}
+err(_)=>{}
+}
+if handle!=0{
+match self.f("vkDestroySwapchainKHR"){
+ok(p)=>vkc_destroy(p,self.dev,handle,nul)
+err(_)=>{}
+}
+}
+}
+}
+/// A swap chain for the surface at the window's size (`want_w` by `want_h` where the driver leaves the size to us), replacing `old` (0 for none), with the synchronisation of two frames.
+fn build_swap(self,want_w:Int,want_h:Int,vsync:Bool,old:U64,frame:Int,presented:Int,recreated:Int)->Res[vulkan.SwapState,gpu.Err]!gpu{
+unsafe{
+let nul:Ptr[U8]=Ptr.null()
+let caps=ffi.Image.new(64)
+let rc=vkc_surface_caps(self.fi("vkGetPhysicalDeviceSurfaceCapabilitiesKHR")?,self.pd,self.surface,caps.ptr())
+if rc!=0{
+caps.free()
+return err(vulkan.fail("VK020","vkGetPhysicalDeviceSurfaceCapabilitiesKHR gave {vulkan.result_name(rc.to[Int]())}"))
+}
+var w=caps.u32(8).to[Int]()
+var h=caps.u32(12).to[Int]()
+if w==4294967295{
+w=vulkan.clamp_int(want_w,caps.u32(16).to[Int](),caps.u32(24).to[Int]())
+h=vulkan.clamp_int(want_h,caps.u32(20).to[Int](),caps.u32(28).to[Int]())
+}
+let min_count=caps.u32(0).to[Int]()
+let max_count=caps.u32(4).to[Int]()
+let usage_ok=caps.u32(48).to[Int]()
+let alpha_ok=caps.u32(44).to[Int]()
+let transform=caps.u32(40)
+caps.free()
+if w==0 or h==0{
+return err(vulkan.fail("VK063","the window has no area to present to ({w}x{h}: minimised?)"))
+}
+if (usage_ok&2)==0{
+return err(vulkan.fail("VK064","the surface's images cannot be the target of a copy (no TRANSFER_DST usage)"))
+}
+var count=min_count+1
+if max_count>0 and count>max_count{
+count=max_count
+}
+// The format: a UNORM one with the channels in the order the window likes (blue first on Windows), else any.
+let cnt:Ptr[U32]=Ptr.alloc(1)
+cnt.write(0)
+let ff=self.fi("vkGetPhysicalDeviceSurfaceFormatsKHR")?
+let r0=vkc_surface_list(ff,self.pd,self.surface,cnt,nul)
+let nf=cnt.read().to[Int]()
+if r0!=0 or nf==0{
+cnt.free()
+return err(vulkan.fail("VK020","vkGetPhysicalDeviceSurfaceFormatsKHR gave {vulkan.result_name(r0.to[Int]())} and {nf} formats"))
+}
+let fm=ffi.Image.new(8*nf)
+let r1=vkc_surface_list(ff,self.pd,self.surface,cnt,fm.ptr())
+var pick=0
+var pick_rank=0
+for i in 0..cnt.read().to[Int](){
+let code=fm.u32(8*i).to[Int]()
+let rank=if code==44{3}else if code==37{2}else{1}
+if rank>pick_rank{
+pick=i
+pick_rank=rank
+}
+}
+let format=fm.u32(8*pick)
+let space=fm.u32(8*pick+4)
+fm.free()
+// The presentation mode: FIFO waits for the blank and is always there.
+cnt.write(0)
+let pf=self.fi("vkGetPhysicalDeviceSurfacePresentModesKHR")?
+let r2=vkc_surface_list(pf,self.pd,self.surface,cnt,nul)
+let nm=cnt.read().to[Int]()
+var mode=2
+if r2==0 and nm>0 and not vsync{
+let ml=ffi.Image.new(4*nm)
+let r3=vkc_surface_list(pf,self.pd,self.surface,cnt,ml.ptr())
+var immediate=false
+var mailbox=false
+for i in 0..cnt.read().to[Int](){
+let m=ml.u32(4*i).to[Int]()
+if m==0{
+immediate=true
+}
+if m==1{
+mailbox=true
+}
+}
+ml.free()
+if immediate{
+mode=0
+}else if mailbox{
+mode=1
+}
+}
+cnt.free()
+let ci=ffi.Image.new(104)
+ci.set_u32(0,1000001000)
+ci.set_u64(24,self.surface)
+ci.set_u32(32,count.to[U32]())
+ci.set_u32(36,format)
+ci.set_u32(40,space)
+ci.set_u32(44,w.to[U32]())
+ci.set_u32(48,h.to[U32]())
+ci.set_u32(52,1)
+// COLOR_ATTACHMENT (16), TRANSFER_DST (2) for the blit, TRANSFER_SRC (1) where offered (reading the shown picture back).
+ci.set_u32(56,(16|2|(usage_ok&1)).to[U32]())
+ci.set_u32(80,transform)
+let alpha=if (alpha_ok&1)!=0{1}else if (alpha_ok&2)!=0{2}else if (alpha_ok&4)!=0{4}else{8}
+ci.set_u32(84,alpha.to[U32]())
+ci.set_u32(88,mode.to[U32]())
+ci.set_u32(92,1)
+ci.set_u64(96,old)
+let out:Ptr[U64]=Ptr.alloc(1)
+out.write(0)
+let rs=vkc_create(self.f("vkCreateSwapchainKHR")?,self.dev,ci.ptr(),nul,out)
+let handle=out.read()
+out.free()
+ci.free()
+if rs!=0{
+return err(vulkan.fail("VK065","vkCreateSwapchainKHR {w}x{h} gave {vulkan.result_name(rs.to[Int]())}"))
+}
+let n:Ptr[U32]=Ptr.alloc(1)
+n.write(0)
+let gi=self.f("vkGetSwapchainImagesKHR")?
+let ri=vkc_swap_images(gi,self.dev,handle,n,Ptr.from_addr(nul.addr()))
+let nimg=n.read().to[Int]()
+if ri!=0 or nimg==0{
+n.free()
+self.drop_swap(handle,[],[],[],[])
+return err(vulkan.fail("VK065","vkGetSwapchainImagesKHR gave {vulkan.result_name(ri.to[Int]())} and {nimg} images"))
+}
+let imgs:Ptr[U64]=Ptr.alloc(nimg)
+let rj=vkc_swap_images(gi,self.dev,handle,n,imgs)
+var images:List[U64]=[]
+for i in 0..n.read().to[Int](){
+images.push(imgs.offset(i).read())
+}
+n.free()
+imgs.free()
+var acq:List[U64]=[]
+var done:List[U64]=[]
+var fences:List[U64]=[]
+var cmds:List[U64]=[]
+var failure:Opt[gpu.Err]=none
+for i in 0..2{
+if failure.is_none(){
+match self.make_semaphore(){
+ok(s)=>acq.push(s)
+err(e)=>failure=some(e)
+}
+match self.make_fence(true){
+ok(fe)=>fences.push(fe)
+err(e)=>failure=some(e)
+}
+cmds.push(0)
+}
+}
+for i in 0..images.len(){
+if failure.is_none(){
+match self.make_semaphore(){
+ok(s)=>done.push(s)
+err(e)=>failure=some(e)
+}
+}
+}
+match failure{
+some(e)=>{
+self.drop_swap(handle,acq,done,fences,[])
+return err(e)
+}
+none=>{}
+}
+ok(vulkan.SwapState{handle:handle,width:w,height:h,format:format.to[Int](),images:images,acquire:acq,done:done,fences:fences,cmds:cmds,frame:frame,presented:presented,recreated:recreated})
+}
+}
+/// A swap chain for the window's surface, `width` by `height` where the driver leaves the size to us (on Windows the size is the window's client area). `vsync` false asks for a
+/// presentation that does not wait for the blank, where the driver has one.
+pub fn create_swapchain(self,width:Int,height:Int,vsync:Bool)->Res[vulkan.Swapchain,gpu.Err]!gpu{
+if self.surface==0{
+return err(vulkan.fail("VK060","this device was not opened for a window (vulkan.open_window)"))
+}
+let st=self.build_swap(width,height,vsync,0,0,0,0)?
+ok(vulkan.Swapchain{vsync:vsync,st:Shared.new(st)})
+}
+/// Waits until the queue has finished everything submitted (a picture still being presented or blitted may be using an image about to be destroyed).
+pub fn wait_idle(self)->Res[Unit,gpu.Err]!gpu{
+unsafe{
+vulkan.check(vkc_wait_idle(self.fns.wait_idle,self.dev),"vkDeviceWaitIdle")
+}
+}
+/// Destroys the swap chain (the queue is idle first). Do it before `close`.
+pub fn destroy_swapchain(self,sc:vulkan.Swapchain)!gpu{
+unsafe{
+let _r=vkc_wait_idle(self.fns.wait_idle,self.dev)
+let st=sc.st.get()
+self.drop_swap(st.handle,st.acquire,st.done,st.fences,st.cmds)
+}
+}
+/// Builds a new swap chain over the old one and destroys the old one (after the queue is idle: nothing is in flight).
+fn rebuild_swap(self,st:vulkan.SwapState,want_w:Int,want_h:Int,vsync:Bool)->Res[vulkan.SwapState,gpu.Err]!gpu{
+unsafe{
+let _r=vkc_wait_idle(self.fns.wait_idle,self.dev)
+let fresh=self.build_swap(want_w,want_h,vsync,st.handle,0,st.presented,st.recreated+1)?
+self.drop_swap(st.handle,st.acquire,st.done,st.fences,st.cmds)
+ok(fresh)
+}
+}
+fn put_barrier(self,s:ffi.Image,at:Int,src_access:Int,dst_access:Int,old:Int,new:Int,image:U64)!gpu{
+unsafe{
+s.set_u32(at,45)
+s.set_u32(at+16,src_access.to[U32]())
+s.set_u32(at+20,dst_access.to[U32]())
+s.set_u32(at+24,old.to[U32]())
+s.set_u32(at+28,new.to[U32]())
+s.set_u32(at+32,4294967295)
+s.set_u32(at+36,4294967295)
+s.set_u64(at+40,image)
+s.set_u32(at+48,1)
+s.set_u32(at+56,1)
+s.set_u32(at+64,1)
+}
+}
+/// Shows `img`, a picture drawn by `render` (or any image in `TRANSFER_SRC_OPTIMAL`), in the window: waits for the frame two presentations back, acquires an image of the swap chain,
+/// blits `img` onto it (stretched, bilinear, when the sizes differ), presents it, and returns at once (the frame's fence is waited for at the next use of its slot). `ok(true)` when a
+/// frame went to the presentation engine, `ok(false)` when none did: the window has no area (minimised), or the swap chain was out of date and has been rebuilt for the next call.
+/// A window whose size changed is noticed before the acquire, so that the swap chain follows a resize without a failed frame.
+pub fn present(self,sc:vulkan.Swapchain,img:vulkan.Image)->Res[Bool,gpu.Err]!gpu{
+unsafe{
+if img.layout.get()!=6{
+return err(vulkan.fail("VK041","the image has not been drawn to: there is nothing to present"))
+}
+let s=ffi.Image.new(512)
+let r=self.present_with(sc,img,s)
+s.free()
+r
+}
+}
+fn present_with(self,sc:vulkan.Swapchain,img:vulkan.Image,s:ffi.Image)->Res[Bool,gpu.Err]!gpu{
+unsafe{
+let nul:Ptr[U8]=Ptr.null()
+var st=sc.st.get()
+// The window's size now: a change is a rebuild, and no area (minimised) is no frame.
+let caps=ffi.Image.new(64)
+let rc=vkc_surface_caps(self.fi("vkGetPhysicalDeviceSurfaceCapabilitiesKHR")?,self.pd,self.surface,caps.ptr())
+let cw=caps.u32(8).to[Int]()
+let ch=caps.u32(12).to[Int]()
+caps.free()
+if rc==-1000001004{
+st=self.rebuild_swap(st,st.width,st.height,sc.vsync)?
+sc.st.set(st)
+return ok(false)
+}
+vulkan.check(rc,"vkGetPhysicalDeviceSurfaceCapabilitiesKHR")?
+if cw!=4294967295{
+if cw==0 or ch==0{
+return ok(false)
+}
+if cw!=st.width or ch!=st.height{
+st=self.rebuild_swap(st,cw,ch,sc.vsync)?
+sc.st.set(st)
+}
+}
+let slot=st.frame%2
+// The frame that used this slot must be over before its semaphore, fence and command buffer are used again.
+s.set_u64(192,st.fences[slot])
+let fence_at=Ptr.from_addr(vulkan.at_byte(s.ptr(),192).addr())
+vulkan.check(vkc_wait_fences(self.fns.wait_fences,self.dev,1,fence_at,1,10000000000),"vkWaitForFences")?
+if st.cmds[slot]!=0{
+let old:Ptr[U8]=Ptr.from_addr(st.cmds[slot])
+self.free_command(old)
+var cs=st.cmds
+cs[slot]=0
+st=vulkan.swap_with(st,cs,st.frame,st.presented)
+sc.st.set(st)
+}
+let ra=vkc_acquire(self.f("vkAcquireNextImageKHR")?,self.dev,st.handle,10000000000,st.acquire[slot],0,Ptr.from_addr(vulkan.at_byte(s.ptr(),184).addr()))
+if ra==-1000001004{
+st=self.rebuild_swap(st,st.width,st.height,sc.vsync)?
+sc.st.set(st)
+return ok(false)
+}
+if ra!=0 and ra!=1000001003{
+vulkan.check(ra,"vkAcquireNextImageKHR")?
+return ok(false)
+}
+let idx=s.u32(184).to[Int]()
+let dst=st.images[idx]
+let cmd=self.begin_commands()?
+// The image of the swap chain: undefined (its old contents do not matter) to the target of the blit once the acquire semaphore has fired (the wait is at the TRANSFER stage), and what
+// the pass wrote before is visible to the blit.
+s.set_u32(288,46)
+s.set_u32(304,65536)
+s.set_u32(308,6144)
+self.put_barrier(s,320,0,4096,0,7,dst)
+vkc_cmd_barrier(self.f("vkCmdPipelineBarrier")?,cmd,65536,4096,0,1,Ptr.from_addr(vulkan.at_byte(s.ptr(),288).addr()),0,nul,1,Ptr.from_addr(vulkan.at_byte(s.ptr(),320).addr()))
+// The blit (a VkImageBlit at 200): colour, level 0, layer 0, the whole picture onto the whole image.
+s.set_u32(200,1)
+s.set_u32(212,1)
+s.set_u32(228,img.width.to[U32]())
+s.set_u32(232,img.height.to[U32]())
+s.set_u32(236,1)
+s.set_u32(240,1)
+s.set_u32(252,1)
+s.set_u32(268,st.width.to[U32]())
+s.set_u32(272,st.height.to[U32]())
+s.set_u32(276,1)
+let filter=if img.width==st.width and img.height==st.height{0}else{1}
+vkc_cmd_blit(self.f("vkCmdBlitImage")?,cmd,img.handle,6,dst,7,1,Ptr.from_addr(vulkan.at_byte(s.ptr(),200).addr()),filter)
+self.put_barrier(s,320,4096,0,7,1000001002,dst)
+vkc_cmd_barrier(self.f("vkCmdPipelineBarrier")?,cmd,4096,8192,0,0,nul,0,nul,1,Ptr.from_addr(vulkan.at_byte(s.ptr(),320).addr()))
+let re=vkc_end_cmd(self.fns.end_cmd,cmd)
+if re!=0{
+self.free_command(cmd)
+vulkan.check(re,"vkEndCommandBuffer")?
+return ok(false)
+}
+// Submit: wait for the acquire at TRANSFER, signal the semaphore of this image and the frame's fence.
+s.set_u64(80,st.acquire[slot])
+s.set_u32(88,4096)
+s.set_u64(96,cmd.addr().to[U64]())
+s.set_u64(104,st.done[idx])
+s.set_u32(0,4)
+s.set_u32(16,1)
+s.set_u64(24,vulkan.at_byte(s.ptr(),80).addr().to[U64]())
+s.set_u64(32,vulkan.at_byte(s.ptr(),88).addr().to[U64]())
+s.set_u32(40,1)
+s.set_u64(48,vulkan.at_byte(s.ptr(),96).addr().to[U64]())
+s.set_u32(56,1)
+s.set_u64(64,vulkan.at_byte(s.ptr(),104).addr().to[U64]())
+vulkan.check(vkc_reset_fences(self.f("vkResetFences")?,self.dev,1,fence_at),"vkResetFences")?
+let rq=vkc_submit(self.fns.submit,self.queue,1,s.ptr(),st.fences[slot])
+if rq!=0{
+self.free_command(cmd)
+vulkan.check(rq,"vkQueueSubmit")?
+return ok(false)
+}
+// Present: wait for the blit, show image `idx`.
+s.set_u64(176,st.handle)
+s.set_u32(112,1000001001)
+s.set_u32(128,1)
+s.set_u64(136,vulkan.at_byte(s.ptr(),104).addr().to[U64]())
+s.set_u32(144,1)
+s.set_u64(152,vulkan.at_byte(s.ptr(),176).addr().to[U64]())
+s.set_u64(160,vulkan.at_byte(s.ptr(),184).addr().to[U64]())
+let rp=vkc_present(self.f("vkQueuePresentKHR")?,self.queue,vulkan.at_byte(s.ptr(),112))
+var cs=st.cmds
+cs[slot]=cmd.addr()
+var shown=true
+var stale=ra==1000001003
+if rp==-1000001004{
+shown=false
+stale=true
+}else if rp==1000001003{
+stale=true
+}else if rp!=0{
+st=vulkan.swap_with(st,cs,st.frame+1,st.presented)
+sc.st.set(st)
+vulkan.check(rp,"vkQueuePresentKHR")?
+return ok(false)
+}
+st=vulkan.swap_with(st,cs,st.frame+1,st.presented+if shown{1}else{0})
+if stale{
+st=self.rebuild_swap(st,st.width,st.height,sc.vsync)?
+}
+sc.st.set(st)
+ok(shown)
 }
 }
 }
