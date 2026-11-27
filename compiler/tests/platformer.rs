@@ -68,12 +68,36 @@ fn the_headless_run_gives_the_recorded_lines_natively_and_writes_png_frames() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The art of `sprites.sq` (the hero's rig and the tiles, baked by `std.art`, drawn with `std.sprite`): a native program bakes it (the interpreter would take
+/// minutes) and prints the CRCs of the baked planes and of the frames, the same on every run; the plain headless run above keeps its own CRCs, the art
+/// changes only the drawing.
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn the_art_bakes_and_draws_the_recorded_frames_natively() {
+    let dir = common::scratch("platformer-art");
+    copy(&common::root().join("examples/platformer"), &dir);
+    let exe = dir.join(if cfg!(windows) { "art.exe" } else { "art" });
+    let o = common::siq_in(&dir, &["build", "src/art_headless.sq", "-o", &exe.to_string_lossy(), "--check-leaks"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    let want = std::fs::read_to_string(common::root().join("examples/platformer/expected_art.txt")).unwrap().replace("\r\n", "\n");
+    let out = dir.join("frames");
+    std::fs::create_dir_all(&out).unwrap();
+    let ran = common::run_exe(&exe, &[]);
+    assert_eq!((ran.status.code(), common::text(&ran.stderr)), (Some(0), String::new()));
+    assert_eq!(common::text(&ran.stdout), want);
+    let ran = common::run_exe(&exe, &[&out.to_string_lossy()]);
+    assert_eq!((ran.status.code(), common::text(&ran.stderr)), (Some(0), String::new()));
+    assert_eq!(common::text(&ran.stdout), want);
+    assert_eq!(std::fs::read_dir(&out).unwrap().count(), 3);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Each file of the package checks (the rules and the drawing are plain Siqod, with no page or window in them).
 #[test]
 fn the_platformer_checks_as_a_package() {
     let dir = common::scratch("platformer-check");
     copy(&common::root().join("examples/platformer"), &dir);
-    for file in ["src/game.sq", "src/play.sq", "src/sfx.sq", "src/headless.sq", "src/main.sq", "src/win_app.sq", "src/win_main.sq"] {
+    for file in ["src/game.sq", "src/play.sq", "src/sfx.sq", "src/headless.sq", "src/art_headless.sq", "src/hero.sq", "src/sprites.sq", "src/main.sq", "src/win_app.sq", "src/win_main.sq"] {
         let o = common::siq_in(&dir, &["check", file]);
         assert_eq!(o.status, 0, "{file}: {}{}", o.stdout, o.stderr);
     }
