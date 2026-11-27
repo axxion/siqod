@@ -507,8 +507,12 @@ function siqWorkerSource() {
             web_event_pos: (axis) => {
                 if (!event) return 0;
                 const t = event.clientX === undefined && event.changedTouches && event.changedTouches.length ? event.changedTouches[0] : event;
-                const p = place(event.currentTarget, t.clientX || 0, t.clientY || 0);
-                return Math.round(p[axis] * 1000);
+                if (axis < 2) return Math.round(place(event.currentTarget, t.clientX || 0, t.clientY || 0)[axis] * 1000);
+                // Axes 2 and 3: CSS pixels from the corner of the element (the window's for `window` and `document`), 4 and 5: device pixels.
+                const g = event.currentTarget;
+                const r = g && g.getBoundingClientRect ? g.getBoundingClientRect() : { left: 0, top: 0 };
+                const css = [(t.clientX || 0) - r.left, (t.clientY || 0) - r.top][axis & 1];
+                return Math.round(css * (axis < 4 ? 1 : devicePixelRatio) * 1000);
             },
             // The touches of the event (kind 0: all that touch the screen, 1: those that changed), kept for `web_touch_field`;
             // the number of them.
@@ -523,7 +527,88 @@ function siqWorkerSource() {
                 return touchList.length;
             },
             web_touch_field: (i, f) => (touchList[i] ? touchList[i][f] : 0),
-            web_event_str: (k) => text(event && event[str(k)] !== undefined ? String(event[str(k)]) : ""),
+            web_event_str: (k) => {
+                const name = str(k);
+                if (name === "clipboardText") return text(event && event.clipboardData ? event.clipboardData.getData("text/plain") : "");
+                return text(event && event[name] !== undefined && event[name] !== null ? String(event[name]) : "");
+            },
+            // The size of an element (`std.web` `on_resize`, `follow_client_size`): a ResizeObserver whose entries are events of their own with the CSS size
+            // (`width`, `height`) and the device pixels (`deviceWidth`, `deviceHeight`: the box the page measured, else the CSS size times the ratio); a canvas
+            // that follows gets those pixels first.
+            web_observe_resize: (n, follow, id) => {
+                const el = e(n);
+                if (typeof ResizeObserver === "undefined") return;
+                const ro = new ResizeObserver((entries) => {
+                    const en = entries[entries.length - 1];
+                    const cb = en.contentBoxSize && (en.contentBoxSize[0] || en.contentBoxSize);
+                    const w = cb && cb.inlineSize !== undefined ? cb.inlineSize : en.contentRect.width;
+                    const h = cb && cb.blockSize !== undefined ? cb.blockSize : en.contentRect.height;
+                    const db = en.devicePixelContentBoxSize && en.devicePixelContentBoxSize[0];
+                    const dw = db ? db.inlineSize : Math.round(w * devicePixelRatio);
+                    const dh = db ? db.blockSize : Math.round(h * devicePixelRatio);
+                    if (follow && el.tagName === "CANVAS") {
+                        if (el.width !== dw) el.width = dw;
+                        if (el.height !== dh) el.height = dh;
+                    }
+                    event = { type: "resize", currentTarget: el, width: w, height: h, deviceWidth: dw, deviceHeight: dh, devicePixelRatio };
+                    call(id);
+                    event = null;
+                });
+                try {
+                    ro.observe(el, { box: "device-pixel-content-box" });
+                } catch (x) {
+                    ro.observe(el);
+                }
+            },
+            // Media queries: whether one matches, and a handler for its changes (the query "scale" is the device pixel ratio, which has no query of its own: it is
+            // watched with the `resolution` of the moment, again after each change).
+            web_media: (q) => (window.matchMedia && matchMedia(str(q)).matches ? 1 : 0),
+            web_media_on: (q, id) => {
+                if (!window.matchMedia) return;
+                const query = str(q);
+                const fire = (matches) => {
+                    event = { type: "change", matches, devicePixelRatio };
+                    call(id);
+                    event = null;
+                };
+                if (query === "scale") {
+                    const arm = () => {
+                        const m = matchMedia("(resolution: " + devicePixelRatio + "dppx)");
+                        const h = () => {
+                            m.removeEventListener("change", h);
+                            fire(true);
+                            arm();
+                        };
+                        m.addEventListener("change", h);
+                    };
+                    arm();
+                } else {
+                    matchMedia(query).addEventListener("change", (ev) => fire(ev.matches));
+                }
+            },
+            // The clipboard (op 0 writes `t`, 1 reads): the answer is an event with `ok` and `text`. A browser may never answer (a permission nobody is shown).
+            web_clipboard: (op, t, id) => {
+                const done = (ok, got) => {
+                    event = { type: "clipboard", ok: ok ? 1 : 0, text: got || "" };
+                    call(id);
+                    event = null;
+                };
+                let p;
+                try {
+                    const c = navigator.clipboard;
+                    p = c ? (op === 0 ? c.writeText(str(t)).then(() => "") : c.readText()) : Promise.reject(new Error("no clipboard"));
+                } catch (x) {
+                    p = Promise.reject(x);
+                }
+                p.then((got) => done(true, got), () => done(false, ""));
+            },
+            // In a `copy` or `cut` event: what the clipboard gets.
+            web_event_set_clipboard: (t) => {
+                if (event && event.clipboardData) {
+                    event.clipboardData.setData("text/plain", str(t));
+                    event.preventDefault();
+                }
+            },
             web_event_prevent: () => void (event && event.preventDefault()),
             web_timeout: (ms, id) => timer(setTimeout, ms, id),
             web_interval: (ms, id) => timer(setInterval, ms, id),

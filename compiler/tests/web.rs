@@ -320,6 +320,11 @@ fn drive_with(name: &str, pre: &str, script: &str) -> String {
     )
 }
 
+/// `drive_with` for a program that does not end by itself (its tasks wait for what the script does): the script starts at once.
+fn drive_raw(name: &str, pre: &str, script: &str) -> String {
+    drive_with(name, pre, script).replace("for (let i = 0; siq.status === 'running' && i < 4000; i++) await fetch('tick?' + i);\n", "")
+}
+
 #[test]
 fn the_counter_example_counts_clicks_and_timer_ticks() {
     let Some(browser) = browser() else {
@@ -862,6 +867,171 @@ fn sound_runs_in_a_browser_and_blocks_are_pulled() {
         let want = format!("ready=true;state=running;mode={mode};played=true;pulls=true;peak=true;time=true;errors=0;exited");
         assert_eq!(text_of(&dom, "pre", "result").as_deref(), Some(want.as_str()), "{dom}");
     }
+    let _ = std::fs::remove_dir_all(&site);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The `until` helper of the scripts below: waits (in the page's own time, which passes while the server answers) for `f`, at most 600 answers.
+const UNTIL: &str = "const until = async (f) => { for (let i = 0; i < 600; i++) { if (f()) return true; await fetch('tick?' + i); } return false; };\n";
+
+/// Pointers, wheel, keys, composition and the clipboard events (5.5e, `tests/web/pointer.sq`): a pen, a touch, the three places of a pointer on a canvas that
+/// is shown smaller than its pixels on a display of twice the density, a wheel in lines, modifiers, the text of an input method, a paste, a copy, and the
+/// refusals of pointer lock and fullscreen that a page that was not clicked by a person gets (the answers are real: the events `pointerlockerror` and
+/// `fullscreenerror` of the browser).
+#[test]
+fn pointers_wheel_keys_composition_and_clipboard_events_carry_their_fields() {
+    let Some(browser) = browser() else {
+        eprintln!("skipped: no Chromium-family browser (SIQOD_BROWSER=path)");
+        return;
+    };
+    let site = common::scratch("web-pointer");
+    let dir = common::program("pointer.sq", &example("pointer.sq"));
+    let built = build_page(&dir, "pointer.sq", &site, "pointer", &[]);
+    assert_eq!(built.status, 0, "{}", built.stderr);
+    let script = format!(
+        "{UNTIL}const cv = $('cv');
+        await until(() => $('log').textContent.includes('ready'));
+        const r = cv.getBoundingClientRect();
+        const at = (x, y) => ({{ clientX: r.left + x, clientY: r.top + y }});
+        cv.dispatchEvent(new PointerEvent('pointerdown', {{ ...at(100, 50), pointerType: 'pen', pointerId: 9, isPrimary: true, button: 0, buttons: 1, pressure: 0.5, bubbles: true }}));
+        cv.dispatchEvent(new PointerEvent('pointermove', {{ ...at(101, 51), pointerType: 'touch', pointerId: 10, movementX: 3, movementY: -2, bubbles: true }}));
+        cv.dispatchEvent(new WheelEvent('wheel', {{ deltaX: 0, deltaY: 3, deltaMode: 1, cancelable: true }}));
+        window.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'ArrowUp', code: 'ArrowUp', ctrlKey: true, altKey: true, metaKey: true }}));
+        window.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'Process', code: 'KeyA', isComposing: true, shiftKey: true }}));
+        document.dispatchEvent(new CompositionEvent('compositionend', {{ data: 'kana', bubbles: true }}));
+        const dt = new DataTransfer(); dt.setData('text/plain', 'pasted text');
+        document.dispatchEvent(new ClipboardEvent('paste', {{ clipboardData: dt, bubbles: true }}));
+        const cp = new DataTransfer();
+        const ce = new ClipboardEvent('copy', {{ clipboardData: cp, bubbles: true, cancelable: true }});
+        document.dispatchEvent(ce);
+        cv.dispatchEvent(new MouseEvent('click', {{ bubbles: true }}));
+        const refused = await until(() => $('log').textContent.includes('lock refused') && $('log').textContent.includes('fullscreen refused'));
+        $('result').textContent = $('log').textContent + 'copied ' + cp.getData('text/plain') + ' prevented ' + ce.defaultPrevented + ' refused ' + refused + ' ratio ' + devicePixelRatio + ' ' + siq.status;"
+    );
+    std::fs::write(site.join("drive.html"), drive("pointer", &script)).unwrap();
+    let port = serve(site.clone());
+    // A display of twice the density: the CSS pixels of the canvas (200 by 100) are 400 by 200 device pixels, its own pixels are 600 by 300.
+    let dom = visit_with(&browser, &format!("http://127.0.0.1:{port}/drive.html"), 30000, &["--force-device-scale-factor=2"]);
+    let log = text_of(&dom, "pre", "result").unwrap_or_default();
+    let want = [
+        "down pen/2 id 9 primary true button 0 buttons 1 pressure 0.50",
+        "at canvas 300.0,150.0 css 100.0,50.0 device 200.0,100.0",
+        "move touch 3.0,-2.0 3.0,-2.0",
+        "wheel 0.0,3.0 mode 1",
+        "key ArrowUp ArrowUp repeat false ctrl true alt true meta true shift false composing false",
+        "key Process KeyA repeat false ctrl false alt false meta false shift true composing true",
+        "composed kana",
+        "paste pasted text",
+        "copy\n",
+        "lock refused",
+        "fullscreen refused",
+        "copied from the page prevented true refused true ratio 2 exited",
+    ];
+    for line in want {
+        assert!(log.contains(line), "missing {line:?} in\n{log}\n{dom}");
+    }
+    let _ = std::fs::remove_dir_all(&site);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A canvas that holds one pixel for each device pixel (5.5e, `tests/web/resize.sq`, `follow_client_size`): the page's `ResizeObserver` is the real one, the
+/// display has twice the density (`--force-device-scale-factor`), the canvas is made larger by the page, and its pixels follow. The color scheme, the
+/// change of the device pixel ratio and the clipboard are scripted (`matchMedia` and `navigator.clipboard` replaced before the host starts): a headless
+/// browser follows the system's color scheme, never changes its density by itself, and leaves a clipboard question unanswered.
+#[test]
+fn a_canvas_follows_its_size_in_device_pixels_and_the_page_reports_its_scheme_and_clipboard() {
+    let Some(browser) = browser() else {
+        eprintln!("skipped: no Chromium-family browser (SIQOD_BROWSER=path)");
+        return;
+    };
+    let site = common::scratch("web-resize");
+    let dir = common::program("resize.sq", &example("resize.sq"));
+    let built = build_page(&dir, "resize.sq", &site, "resize", &[]);
+    assert_eq!(built.status, 0, "{}", built.stderr);
+    let pre = "window.__mq = {}; const real = window.matchMedia.bind(window);
+        window.matchMedia = (q) => { if (q.includes('prefers-color-scheme') || q.includes('resolution')) { return window.__mq[q] || (window.__mq[q] = { matches: false, media: q, ls: [], addEventListener(t, h) { this.ls.push(h); }, removeEventListener(t, h) { this.ls = this.ls.filter((x) => x !== h); } }); } return real(q); };
+        window.__flip = (q, v) => { const m = window.__mq[q]; m.matches = v; for (const h of m.ls.slice()) h({ matches: v }); };
+        let clip = ''; Object.defineProperty(navigator, 'clipboard', { value: { writeText: async (t) => { clip = t; }, readText: async () => clip }, configurable: true });";
+    let script = format!(
+        "{UNTIL}const cv = $('cv');
+        const has = (s) => $('log').textContent.includes(s);
+        const r1 = await until(() => has('resize css 200.0x100.0 device 400x200 ratio 2.0'));
+        const size1 = cv.width + 'x' + cv.height;
+        cv.style.width = '300px';
+        const r2 = await until(() => has('resize css 300.0x100.0 device 600x200 ratio 2.0'));
+        const size2 = cv.width + 'x' + cv.height;
+        const b = cv.getBoundingClientRect();
+        cv.dispatchEvent(new PointerEvent('pointerdown', {{ clientX: b.left + 50, clientY: b.top + 25, bubbles: true }}));
+        window.__flip('(prefers-color-scheme: dark)', true);
+        Object.defineProperty(window, 'devicePixelRatio', {{ value: 1.5, configurable: true }});
+        window.__flip('(resolution: 2dppx)', false);
+        cv.dispatchEvent(new MouseEvent('click', {{ bubbles: true }}));
+        const clip = await until(() => has('read true hello'));
+        document.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'v', bubbles: true }}));
+        const key = await until(() => has('key read true 5'));
+        $('result').textContent = $('log').textContent + [r1, size1, r2, size2, clip, key, siq.status].join(' ');"
+    );
+    std::fs::write(site.join("drive.html"), drive_with("resize", pre, &script)).unwrap();
+    let port = serve(site.clone());
+    let dom = visit_with(&browser, &format!("http://127.0.0.1:{port}/drive.html"), 60000, &["--force-device-scale-factor=2"]);
+    let log = text_of(&dom, "pre", "result").unwrap_or_default();
+    let want = [
+        "scheme now light reduced ",
+        "resize css 200.0x100.0 device 400x200 ratio 2.0",
+        "resize css 300.0x100.0 device 600x200 ratio 2.0",
+        // The place in the canvas follows the pixels of the picture: 50 CSS pixels are 100 device pixels and, the canvas being 1:1, 100 of its own.
+        "pointer device 100.0,50.0 canvas 100.0,50.0",
+        "scheme dark",
+        "scale 1.50 matches true",
+        "wrote true",
+        "read true hello",
+        "key read true 5",
+        "true 400x200 true 600x200 true true exited",
+    ];
+    for line in want {
+        assert!(log.contains(line), "missing {line:?} in\n{log}\n{dom}");
+    }
+    let _ = std::fs::remove_dir_all(&site);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Tasks that wait for the page (5.5d1, `tests/web/frames.sq`, `std.web_task`): a task waits for five frames the test pumps, another for two `fetch` answers
+/// and a timer of the page, a click is answered meanwhile, and the handler slots the waits used are given back.
+#[test]
+fn tasks_wait_for_frames_and_answers_of_the_page() {
+    let Some(browser) = browser() else {
+        eprintln!("skipped: no Chromium-family browser (SIQOD_BROWSER=path)");
+        return;
+    };
+    let site = common::scratch("web-frames");
+    let dir = common::program("frames.sq", &example("frames.sq"));
+    let built = build_page(&dir, "frames.sq", &site, "frames", &[]);
+    assert_eq!(built.status, 0, "{}", built.stderr);
+    std::fs::write(site.join("hello.txt"), "hello page").unwrap();
+    let queue = "const q = []; let now = 1000; window.requestAnimationFrame = (f) => { q.push(f); return q.length; }; window.cancelAnimationFrame = () => {}; window.pending = () => q.length; window.pumpFrame = (ms) => { now += ms; for (const f of q.splice(0)) f(now); };";
+    let script = format!(
+        "{UNTIL}const has = (s) => $('log') && $('log').textContent.includes(s);
+        await until(() => $('inc'));
+        for (let i = 0; i < 5; i++) {{
+            const got = await until(() => window.pending() > 0);
+            if (!got) break;
+            window.pumpFrame(16);
+            if (i === 1) $('inc').click();
+        }}
+        const done = await until(() => has('done '));
+        $('result').textContent = $('log').textContent + done + ' ' + siq.status;"
+    );
+    std::fs::write(site.join("drive.html"), drive_raw("frames", queue, &script)).unwrap();
+    let port = serve(site.clone());
+    let dom = visit(&browser, &format!("http://127.0.0.1:{port}/drive.html"), 60000);
+    let log = text_of(&dom, "pre", "result").unwrap_or_default();
+    for line in ["frame 1 at 1.016", "frame 2 at 1.032", "frame 3 at 1.048", "frame 4 at 1.064", "frame 5 at 1.080", "click 1", "fetch 200 hello page", "missing 404", "waited", "done 7 clicks 1 slots 2 next "] {
+        assert!(log.contains(line), "missing {line:?} in\n{log}\n{dom}");
+    }
+    // Five frames, two answers and a timer used slots one after another: the number the next handler gets is small, not nine.
+    let next: i64 = log.split("next ").nth(1).and_then(|s| s.split_whitespace().next()).and_then(|s| s.parse().ok()).unwrap_or(99);
+    assert!((0..=3).contains(&next), "the next handler is number {next}\n{log}");
+    assert!(log.contains("true exited") || log.trim_end().ends_with("exited"), "{log}");
     let _ = std::fs::remove_dir_all(&site);
     let _ = std::fs::remove_dir_all(&dir);
 }

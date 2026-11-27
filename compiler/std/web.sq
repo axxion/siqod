@@ -2,8 +2,9 @@
 // the DOM (create, query, text, attributes, properties, styles, events), timers and animation frames, `fetch`, local
 // storage, the console, the location and history, and a canvas that `std.gfx` pictures are put on (`putImageData`), so the
 // CPU renderer shows in a page. For games: events on elements, the window and the document with the keys, buttons, places (in the
-// pixels of a canvas), touches and wheel turns of the current event, a frame loop that gets the seconds since the last frame, pointer
-// lock, fullscreen and the device pixel ratio. It is `--target wasm` only: the functions below call the page (`extern "host"`: imports of
+// pixels of a canvas, CSS pixels and device pixels, with the pointer's kind and pressure), touches and wheel turns of the current event, a frame loop that gets the seconds since the last frame, pointer
+// lock, fullscreen, the device pixel ratio with a canvas that follows its size in device pixels (`follow_client_size`), the color scheme and other media queries, and the clipboard.
+// A task that waits for a frame or an answer is in `std.web_task`. It is `--target wasm` only: the functions below call the page (`extern "host"`: imports of
 // the module's `env`, which the JavaScript host `NAME.js` that `siq` writes beside the module provides), and the page calls the
 // program back through the exported function `event` (`@export(host)`). Nothing here runs in the interpreter or in a native
 // program.
@@ -63,6 +64,11 @@ fn web_replace_state(url:Str)
 fn web_set_title(title:Str)
 fn web_canvas_new(width:Int,height:Int)->Int
 fn web_canvas_put(el:Int,pixels:Buf[U32],width:Int,height:Int,x:Int,y:Int)
+fn web_observe_resize(el:Int,follow:Int,handler:Int)
+fn web_media(query:Str)->Int
+fn web_media_on(query:Str,handler:Int)
+fn web_clipboard(op:Int,text:Str,handler:Int)
+fn web_event_set_clipboard(text:Str)
 }
 // The word the handlers live in (0: none yet), and values moved into such a word and back.
 @intrinsic
@@ -73,37 +79,75 @@ fn sys_set_fake(w:Int)
 fn sys_box[T](value:T)->Int
 @intrinsic
 fn sys_unbox[T](w:Int)->T
-// The registered handlers, taken out of their word (put back with `put`).
-fn handlers()->List[||->()!web!audio]{
+// The registered handlers, which of them run once (a timer, a frame, an answer: their number is free again after the call) and the
+// free numbers, kept in the word of the fake and taken out of it while they change.
+struct Reg{
+hs:List[||->()!web!audio]
+once:List[Bool]
+free:List[Int]
+}
+fn reg()->web.Reg{
 let w=web.sys_fake()
 web.sys_set_fake(0)
 if w==0{
-let empty:List[||->()!web!audio]=[]
-return empty
+let a:List[||->()!web!audio]=[]
+let b:List[Bool]=[]
+let c:List[Int]=[]
+return web.Reg{hs:a,once:b,free:c}
 }
 web.sys_unbox(w)
 }
-fn put(hs:List[||->()!web!audio]){
-web.sys_set_fake(web.sys_box(hs))
+fn put(r:web.Reg){
+web.sys_set_fake(web.sys_box(r))
+}
+fn slot(f:||->()!web!audio,once:Bool)->Int{
+var r=web.reg()
+var id=0
+match r.free.pop(){
+some(n)=>{
+id=n
+r.hs[id]=f
+r.once[id]=once
+}
+none=>{
+r.hs.push(f)
+r.once.push(once)
+id=r.hs.len()-1
+}
+}
+web.put(r)
+id
 }
 // A handler's number for the page to call back with.
 fn register(f:||->()!web!audio)->Int{
-var hs=web.handlers()
-hs.push(f)
-let id=hs.len()-1
-web.put(hs)
-id
+web.slot(f,false)
+}
+// The number of a handler that runs once: it is given up when the page has called it.
+fn register_once(f:||->()!web!audio)->Int{
+web.slot(f,true)
 }
 /// The number the page calls `f` back with (its export `event`): for libraries that own a callback of the page, as `std.audio_web` does.
 pub fn handler(f:||->()!web!audio)->Int{
 web.register(f)
 }
+/// The number of handler slots the program holds (those of one-shot timers, frames and answers are given back when they ran).
+pub fn handler_slots()->Int{
+let r=web.reg()
+let n=r.hs.len()-r.free.len()
+web.put(r)
+n
+}
 /// The page calls this when a handler's event fires, a timer ends or an answer arrives (the module exports it as `event`).
 @export(host)
 pub fn event(id:Int)!web!audio{
-let hs=web.handlers()
-let f=hs[id]
-web.put(hs)
+var r=web.reg()
+let f=r.hs[id]
+if r.once[id]{
+r.hs[id]=||{}
+r.once[id]=false
+r.free.push(id)
+}
+web.put(r)
 f()
 }
 // The text the page last gave (`n` bytes; the page's functions return its length, or -1 for none).
@@ -203,7 +247,7 @@ web_event_prevent()
 }
 /// Runs `handler` once after `ms` milliseconds; the number cancels it (`clear_timer`).
 pub fn set_timeout(ms:Int,handler:||->()!web!audio)->Int!web{
-web_timeout(ms,web.register(handler))
+web_timeout(ms,web.register_once(handler))
 }
 /// Runs `handler` every `ms` milliseconds until it is cancelled.
 pub fn set_interval(ms:Int,handler:||->()!web!audio)->Int!web{
@@ -211,7 +255,7 @@ web_interval(ms,web.register(handler))
 }
 /// Runs `handler` before the next frame is drawn (`requestAnimationFrame`).
 pub fn request_frame(handler:||->()!web!audio)->Int!web{
-web_frame(web.register(handler))
+web_frame(web.register_once(handler))
 }
 pub fn clear_timer(timer:Int)!web{
 web_clear_timer(timer)
@@ -231,7 +275,7 @@ web.send("GET",url,"",done)
 }
 /// A request with the `method` (`"POST"`) and `body`.
 pub fn send[e](method:Str,url:Str,body:Str,done:|web.Response|->()!web!e)!web!e{
-let id=web.register(||{
+let id=web.register_once(||{
 done(web.Response{status:web_response_status(),body:web.result(web_response_body())})
 })
 web_fetch(url,method,body,id)
@@ -310,6 +354,49 @@ web_event_pos(0).to[Float]()/1000.0
 pub fn event_y()->Float!web{
 web_event_pos(1).to[Float]()/1000.0
 }
+/// The place of the event in CSS pixels from the corner of the element the handler was set on (for a canvas too, whatever its own size is), `event_x` for the others.
+pub fn event_css_x()->Float!web{
+web_event_pos(2).to[Float]()/1000.0
+}
+/// The vertical place in CSS pixels, as `event_css_x`.
+pub fn event_css_y()->Float!web{
+web_event_pos(3).to[Float]()/1000.0
+}
+/// The place of the event in device pixels from the corner of the element (CSS pixels times `device_pixel_ratio()`): on a canvas that follows its client size (`follow_client_size`) the pixel of the picture.
+pub fn event_device_x()->Float!web{
+web_event_pos(4).to[Float]()/1000.0
+}
+/// The vertical place in device pixels, as `event_device_x`.
+pub fn event_device_y()->Float!web{
+web_event_pos(5).to[Float]()/1000.0
+}
+/// What kind of pointer a pointer event comes from: `"mouse"`, `"touch"` or `"pen"` (empty for other events).
+pub fn event_pointer_type()->Str!web{
+web.event_str("pointerType")
+}
+/// The same as a number, as `std.window` has it: 0 mouse, 1 touch, 2 pen.
+pub fn event_pointer_kind()->Int!web{
+let t=web.event_str("pointerType")
+if t=="touch"{
+1
+}else if t=="pen"{
+2
+}else{
+0
+}
+}
+/// How hard the pointer presses, 0.0 to 1.0 (0.5 for a mouse button held, 0.0 for none; a pen and a touch screen report their own).
+pub fn event_pressure()->Float!web{
+web.event_float("pressure")
+}
+/// The buttons held now as a mask (1 main, 2 secondary, 4 middle), as `event_button` is the one that changed.
+pub fn event_buttons()->Int!web{
+web_event_int("buttons")
+}
+/// The text of an `input`, `compositionupdate` or `compositionend` event (what an input method has typed), empty for others.
+pub fn event_text()->Str!web{
+web.event_str("data")
+}
 /// How far the wheel turned in the current wheel event: `(across, down)` (`down` is positive for scrolling down).
 pub fn event_wheel()->(Float,Float)!web{
 (web.event_float("deltaX"),web.event_float("deltaY"))
@@ -349,12 +436,22 @@ pub repeat:Bool
 pub button:Int
 pub buttons:Int
 pub pointer_id:Int
+pub pointer_type:Str
+pub pressure:Float
+pub primary:Bool
 pub x:Float
 pub y:Float
+pub css_x:Float
+pub css_y:Float
+pub device_x:Float
+pub device_y:Float
 pub dx:Float
 pub dy:Float
 pub wheel_x:Float
 pub wheel_y:Float
+pub wheel_mode:Int
+pub text:Str
+pub composing:Bool
 pub ctrl:Bool
 pub shift:Bool
 pub alt:Bool
@@ -363,7 +460,7 @@ pub touches:List[web.Touch]
 }
 /// A copy of the current event (outside a handler: empty and zero).
 pub fn current_event()->web.Event!web{
-web.Event{kind:web.event_str("type"),key:web.event_str("key"),code:web.event_str("code"),repeat:web.event_repeat(),button:web.event_button(),buttons:web_event_int("buttons"),pointer_id:web.event_pointer_id(),x:web.event_x(),y:web.event_y(),dx:web.event_float("movementX"),dy:web.event_float("movementY"),wheel_x:web.event_float("deltaX"),wheel_y:web.event_float("deltaY"),ctrl:web_event_int("ctrlKey")!=0,shift:web_event_int("shiftKey")!=0,alt:web_event_int("altKey")!=0,meta:web_event_int("metaKey")!=0,touches:web.event_touches()}
+web.Event{kind:web.event_str("type"),key:web.event_str("key"),code:web.event_str("code"),repeat:web.event_repeat(),button:web.event_button(),buttons:web_event_int("buttons"),pointer_id:web.event_pointer_id(),pointer_type:web.event_pointer_type(),pressure:web.event_pressure(),primary:web_event_int("isPrimary")!=0,x:web.event_x(),y:web.event_y(),css_x:web.event_css_x(),css_y:web.event_css_y(),device_x:web.event_device_x(),device_y:web.event_device_y(),dx:web.event_float("movementX"),dy:web.event_float("movementY"),wheel_x:web.event_float("deltaX"),wheel_y:web.event_float("deltaY"),wheel_mode:web_event_int("deltaMode"),text:web.event_str("data"),composing:web_event_int("isComposing")!=0,ctrl:web_event_int("ctrlKey")!=0,shift:web_event_int("shiftKey")!=0,alt:web_event_int("altKey")!=0,meta:web_event_int("metaKey")!=0,touches:web.event_touches()}
 }
 /// Calls `f` once for every frame, as `request_frame` does but without asking again each time, with the seconds since the
 /// frame before (0.0 the first time, at most 0.25 after a pause of the page). The number stops it (`clear_timer`). A program keeps its
@@ -430,4 +527,83 @@ pub fn screen_size()->(Int,Int)!web{
 /// `width` CSS pixels wide is sharp.
 pub fn device_pixel_ratio()->Float!web{
 web_window_info(2).to[Float]()/1000.0
+}
+/// The size of a canvas or any element at a handler of `on_resize` or `follow_client_size`: `(width, height)` in CSS pixels (they may have a fraction).
+pub fn event_size()->(Float,Float)!web{
+(web.event_float("width"),web.event_float("height"))
+}
+/// The size in device pixels of the element at that event (what a canvas needs to be shown 1:1: what the page measured, which a zoomed page and a
+/// display that is not a whole multiple make differ from `width * device_pixel_ratio()`).
+pub fn event_device_size()->(Int,Int)!web{
+(web_event_int("deviceWidth"),web_event_int("deviceHeight"))
+}
+/// The scale of the page's device pixels to its CSS pixels, as `std.window.scale_factor`.
+pub fn scale_factor()->Float!web{
+web.device_pixel_ratio()
+}
+impl web.Element{
+/// Runs `handler` whenever the size of the element changes (also once at the start, as `ResizeObserver` does): read it with `event_size()` and `event_device_size()`.
+pub fn on_resize(self,handler:||->()!web!audio)!web{
+web_observe_resize(self.id,0,web.register(handler))
+}
+/// Makes a canvas hold one pixel for every device pixel it covers, like `std.window`'s `follow_client_size(true)`: at each change of its size
+/// (and at the start) its `width` and `height` are set to the device pixels of the box the page gives it, then `handler` runs (draw the picture
+/// of `event_device_size()` there and put it with `put_pixels`). Give the canvas its size with CSS (`width: 100%`, `style="width: 640px"`):
+/// a canvas that has none is as large as its pixels, so more pixels would make it larger again.
+pub fn follow_client_size(self,handler:||->()!web!audio)!web{
+web_observe_resize(self.id,1,web.register(handler))
+}
+}
+/// Whether the page matches a media query (`"(prefers-color-scheme: dark)"`, `"(prefers-reduced-motion: reduce)"`, `"(max-width: 600px)"`).
+pub fn media_matches(query:Str)->Bool!web{
+web_media(query)!=0
+}
+/// Runs `handler` whenever whether the query matches changes; `event_matches()` is the new answer. The query `"scale"` is for the device pixel ratio: the handler runs when
+/// it changes (the window moves to another display, the page is zoomed) and `scale_factor()` is the new value.
+pub fn on_media(query:Str,handler:||->()!web!audio)!web{
+web_media_on(query,web.register(handler))
+}
+/// Whether the media change that the handler is for now matches.
+pub fn event_matches()->Bool!web{
+web_event_int("matches")!=0
+}
+/// The color scheme the person has chosen for the system or the browser: `"dark"` or `"light"`.
+pub fn color_scheme()->Str!web{
+if web.media_matches("(prefers-color-scheme: dark)"){
+"dark"
+}else{
+"light"
+}
+}
+/// Runs `handler` when the color scheme changes; read it with `color_scheme()`.
+pub fn on_color_scheme(handler:||->()!web!audio)!web{
+web.on_media("(prefers-color-scheme: dark)",handler)
+}
+/// The result of a clipboard request: the text (`""` when there is none) and whether the page allowed it.
+pub struct Clip{
+pub ok:Bool
+pub text:Str
+}
+/// Puts `text` on the clipboard and runs `done` with the answer (`ok` is false when the page refuses: it needs a click or a key being handled, and a
+/// secure page, `https` or `localhost`). A browser may leave the question unanswered (a prompt for permission nobody sees): `done` is then not run.
+pub fn clipboard_write[e](text:Str,done:|web.Clip|->()!web!e)!web!e{
+let id=web.register_once(||{
+done(web.Clip{ok:web_event_int("ok")!=0,text:web.event_str("text")})
+})
+web_clipboard(0,text,id)
+}
+/// Reads the text on the clipboard (the page asks the person for permission the first time): `done` gets `ok` and the text.
+pub fn clipboard_read[e](done:|web.Clip|->()!web!e)!web!e{
+let id=web.register_once(||{
+done(web.Clip{ok:web_event_int("ok")!=0,text:web.event_str("text")})
+})
+web_clipboard(1,"",id)
+}
+/// The text a `paste` event brings (`web.document_on("paste", || ...)`; a page gets it without asking), empty for other events.
+pub fn event_clipboard_text()->Str!web{
+web.event_str("clipboardText")
+}
+/// In a `copy` or `cut` event: the text the clipboard receives instead of the selection (the page's own default is stopped).
+pub fn set_clipboard_data(text:Str)!web{
+web_event_set_clipboard(text)
 }
