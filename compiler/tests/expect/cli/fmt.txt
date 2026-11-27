@@ -1434,6 +1434,10 @@ formatted case.sq
 // the old colours stay. `--palette FILE` names another file, `--palette none` turns the watching off.
 //
 // The title shows the hour, the milliseconds the frame took to light (`std.light`, on all cores), to compose (`std.sprite`) and in all, and the keys.
+//
+// The frame loop (5.11i): the rules (walking, the clock of the weather) run in steps of 1/60 s from a `time.Stepper`, whatever the display's rate; the frame time the window measured
+// (`window.frame_cpu_us` and `window.frame_us`, kept by `time.FrameStats`) is on screen when T is pressed (`--hud`: from the start) and in the last line the program prints.
+// With `--auto` the steps are fed 1/60 s each frame, so the state at the end (where the villager is, the CRC of the last picture before the readout) is the same on every run and machine.
 use std.window
 use std.fs
 use std.asset_fs
@@ -1441,6 +1445,7 @@ use std.io
 use std.gfx
 use std.glyph
 use std.time
+use std.hash
 use std.vec
 use std.math
 use std.art
@@ -1534,9 +1539,8 @@ if held.len()==0{
 // many frames made (a test of what the window costs while it waits), and `auto` walks the villager along a script
 // in place of the keys and runs through the hours and the weather (a test does both), `visible` false keeps the window hidden. Gives what the run took,
 // as a line, or `none` when no window could be made.
-pub fn run(visible:Bool,frames:Int,auto:Bool,gouache:Bool,pause_after:Int,verify:Bool,palette_path:Str,edit_test:Bool)->Opt[Str]!ui!time!async!fs!io{
-let cfg=village.flat_of(village.pixel_cfg())
-let zoom=3
+pub fn run(visible:Bool,frames:Int,auto:Bool,gouache:Bool,pause_after:Int,verify:Bool,palette_path:Str,edit_test:Bool,zoom:Int,fine:Bool,hud_on:Bool)->Opt[Str]!ui!time!async!fs!io{
+let cfg=village.flat_of(if fine{village.gouache_cfg()}else{village.pixel_cfg()})
 let opened=window.open_with("Siqod village: baking",cfg.w*zoom,cfg.h*zoom,visible)
 match opened{
 err(_)=>return none
@@ -1563,6 +1567,12 @@ var note=""
 // The clock in the corner: a glyph atlas of the digits, built once (`std.glyph`), drawn on the lit pixels before they are shown.
 let hud=glyph.Atlas.build(gfx.Font.default(),glyph.Opts.new(24).with_outline(2).with_chars(glyph.chars_of("0123456789: "))).unwrap()
 let hud_style=glyph.Style.new(gfx.Color.rgb(255,244,214)).with_outline(gfx.Color.rgba(20,16,12,255)).with_shadow(2,2,gfx.Color.rgba(0,0,0,90))
+let small=glyph.Atlas.build(gfx.Font.default(),glyph.Opts.new(14).with_outline(1).with_chars(glyph.chars_of("0123456789:.,() abcdefghijklmnopqrstuvwxyz"))).unwrap()
+let small_style=glyph.Style.new(gfx.Color.rgb(214,255,220)).with_outline(gfx.Color.rgba(10,16,12,255))
+let show_hud:Shared[Bool]=Shared.new(hud_on)
+var fstats=time.frame_stats(if frames>0{frames}else{240})
+var stp=time.stepper(60.0)
+var final_crc=0
 let pixel_scene=village.light_base(cfg).with_zoom(zoom)
 let gouache_scene=pixel_scene.with_look(art.gouache())
 let fire=village.fire()
@@ -1590,6 +1600,8 @@ sky.update(|s|Sky{hour:s.hour,rain:not s.rain,snow:s.snow,forge:s.forge,gouache:
 sky.update(|s|Sky{hour:s.hour,rain:s.rain,snow:not s.snow,forge:s.forge,gouache:s.gouache})
 }else if c=="KeyL"{
 sky.update(|s|Sky{hour:s.hour,rain:s.rain,snow:s.snow,forge:not s.forge,gouache:s.gouache})
+}else if c=="KeyT"{
+show_hud.update(|h|not h)
 }else if c=="KeyP"{
 paused.update(|p|not p)
 }else if c=="KeyG"{
@@ -1637,6 +1649,10 @@ return
 }
 made+=1
 let t0=time.now()
+// what the window measured of the frame before: its work, and its time from start to start
+if window.frame_us()>0{
+fstats=fstats.push(window.frame_cpu_us(),window.frame_us())
+}
 // hot reload: the test edits the anvil's colour in the file once; the watcher sees any change of the file
 if edit_test and made==10{
 let edited=palette.parse(fs.read_text(palette_path).unwrap_or("")).unwrap_or(palette.defaults())
@@ -1677,17 +1693,21 @@ let st=sky.get()
 let ax=(if k.right{1.0}else{0.0})-(if k.left{1.0}else{0.0})
 let az=(if k.down{1.0}else{0.0})-(if k.up{1.0}else{0.0})
 moving=ax!=0.0 or az!=0.0
+// the rules in steps of 1/60 s (a script feeds exactly one step a frame)
+stp=stp.advance(if auto{stp.step}else{dt})
+for _ in 0..stp.due{
 if moving{
 let len=math.sqrt(ax*ax+az*az)
-let s=settle(x+ax/len*3.0*dt,z+az/len*3.0*dt)
+let s=settle(x+ax/len*3.0*stp.step,z+az/len*3.0*stp.step)
 x=s.0
 z=s.1
 dir=sprite.heading(ax,az,8)
-clock+=dt
+clock+=stp.step
 }else{
 clock=0.0
 }
-seconds+=dt
+seconds+=stp.step
+}
 let actors=[
 village.Actor{x:x,z:z,dir:dir,clip:if moving{"walk"}else{"idle"},t:clock,clothes:0},
 village.Actor{x:2.4,z:3.2,dir:5,clip:"idle",t:0.0,clothes:1},
@@ -1704,6 +1724,13 @@ let px=light.render(f,v.cam,sc)
 let l=ms_of(t1)
 var shot=gfx.Canvas.on(gfx.Image{width:cfg.w*zoom,height:cfg.h*zoom,px:px})
 let _clock=glyph.draw_with(mut shot,hud,12,8,clock_of(st.hour),hud_style)
+if frames>0 and n+1>=frames{
+// the picture before the readout (whose numbers are the machine's): the same on every run of a script
+final_crc=hash.crc32_bytes(gfx.Image{width:cfg.w*zoom,height:cfg.h*zoom,px:shot.pixels()}.to_rgba().to_bytes())
+}
+if show_hud.get()and fstats.held()>0{
+let _readout=glyph.draw_with(mut shot,small,12,40,fstats.line(),small_style)
+}
 window.put_pixels(shot.pixels(),cfg.w*zoom,cfg.h*zoom,0,0)
 let all=ms_of(t0)
 n+=1
@@ -1728,7 +1755,7 @@ return some("no frames")
 }
 let nf=n.to[Float]()
 let reloaded=if reloads.is_empty(){""}else{"; palette reloaded {rebaked} building(s): {reloads.join(", ")}"}
-some("{n} frames, {round2(light_ms / nf)} ms to light, {round2(compose_ms / nf)} ms to compose and {round2(frame_ms / nf)} ms to compose, light and show on average, worst {round2(worst)} ms; the villager ended at {round2(x)}, {round2(z)}{shown}{reloaded}{note}")
+some("{n} frames, {round2(light_ms / nf)} ms to light, {round2(compose_ms / nf)} ms to compose and {round2(frame_ms / nf)} ms to compose, light and show on average, worst {round2(worst)} ms; the villager ended at {round2(x)}, {round2(z)}{shown}{reloaded}{note}\nstate: {n} frames, {cfg.w * zoom} x {cfg.h * zoom}, villager {round2(x)} {round2(z)} dir {dir}, {round2(seconds)} s, crc {final_crc}\nframe time ({fstats.held()} frames): {fstats.line()}; cpu mean {round2(fstats.cpu_mean())} ms, frame mean {round2(fstats.total_mean())} ms, worst cpu {round2(fstats.cpu_worst())} ms")
 }
 @@ examples/art/village_win/src/win_app.sq (spoiled) fmt --check case.sq
 status 1
@@ -1756,6 +1783,10 @@ formatted case.sq
 // the old colours stay. `--palette FILE` names another file,`--palette none` turns the watching off.
 //
 // The title shows the hour,the milliseconds the frame took to light (`std.light`,on all cores),to compose (`std.sprite`) and in all,and the keys.
+//
+// The frame loop (5.11i): the rules (walking,the clock of the weather) run in steps of 1/60 s from a `time.Stepper`,whatever the display's rate; the frame time the window measured
+// (`window.frame_cpu_us` and `window.frame_us`,kept by `time.FrameStats`) is on screen when T is pressed (`--hud`: from the start) and in the last line the program prints.
+// With `--auto` the steps are fed 1/60 s each frame,so the state at the end (where the villager is,the CRC of the last picture before the readout) is the same on every run and machine.
 use std.window
 use std.fs
 use std.asset_fs
@@ -1763,6 +1794,7 @@ use std.io
 use std.gfx
 use std.glyph
 use std.time
+use std.hash
 use std.vec
 use std.math
 use std.art
@@ -1856,9 +1888,8 @@ if held.len()==0{
 // many frames made (a test of what the window costs while it waits),and `auto` walks the villager along a script
 // in place of the keys and runs through the hours and the weather (a test does both),`visible` false keeps the window hidden. Gives what the run took,
 // as a line,or `none` when no window could be made.
-pub fn run(visible:Bool,frames:Int,auto:Bool,gouache:Bool,pause_after:Int,verify:Bool,palette_path:Str,edit_test:Bool)->Opt[Str]!ui!time!async!fs!io{
-let cfg=village.flat_of(village.pixel_cfg())
-let zoom=3
+pub fn run(visible:Bool,frames:Int,auto:Bool,gouache:Bool,pause_after:Int,verify:Bool,palette_path:Str,edit_test:Bool,zoom:Int,fine:Bool,hud_on:Bool)->Opt[Str]!ui!time!async!fs!io{
+let cfg=village.flat_of(if fine{village.gouache_cfg()}else{village.pixel_cfg()})
 let opened=window.open_with("Siqod village: baking",cfg.w*zoom,cfg.h*zoom,visible)
 match opened{
 err(_)=>return none
@@ -1885,6 +1916,12 @@ var note=""
 // The clock in the corner: a glyph atlas of the digits,built once (`std.glyph`),drawn on the lit pixels before they are shown.
 let hud=glyph.Atlas.build(gfx.Font.default(),glyph.Opts.new(24).with_outline(2).with_chars(glyph.chars_of("0123456789: "))).unwrap()
 let hud_style=glyph.Style.new(gfx.Color.rgb(255,244,214)).with_outline(gfx.Color.rgba(20,16,12,255)).with_shadow(2,2,gfx.Color.rgba(0,0,0,90))
+let small=glyph.Atlas.build(gfx.Font.default(),glyph.Opts.new(14).with_outline(1).with_chars(glyph.chars_of("0123456789:.,() abcdefghijklmnopqrstuvwxyz"))).unwrap()
+let small_style=glyph.Style.new(gfx.Color.rgb(214,255,220)).with_outline(gfx.Color.rgba(10,16,12,255))
+let show_hud:Shared[Bool]=Shared.new(hud_on)
+var fstats=time.frame_stats(if frames>0{frames}else{240})
+var stp=time.stepper(60.0)
+var final_crc=0
 let pixel_scene=village.light_base(cfg).with_zoom(zoom)
 let gouache_scene=pixel_scene.with_look(art.gouache())
 let fire=village.fire()
@@ -1912,6 +1949,8 @@ sky.update(|s|Sky{hour:s.hour,rain:not s.rain,snow:s.snow,forge:s.forge,gouache:
 sky.update(|s|Sky{hour:s.hour,rain:s.rain,snow:not s.snow,forge:s.forge,gouache:s.gouache})
 }else if c=="KeyL"{
 sky.update(|s|Sky{hour:s.hour,rain:s.rain,snow:s.snow,forge:not s.forge,gouache:s.gouache})
+}else if c=="KeyT"{
+show_hud.update(|h|not h)
 }else if c=="KeyP"{
 paused.update(|p|not p)
 }else if c=="KeyG"{
@@ -1959,6 +1998,10 @@ return
 }
 made+=1
 let t0=time.now()
+// what the window measured of the frame before: its work,and its time from start to start
+if window.frame_us()>0{
+fstats=fstats.push(window.frame_cpu_us(),window.frame_us())
+}
 // hot reload: the test edits the anvil's colour in the file once; the watcher sees any change of the file
 if edit_test and made==10{
 let edited=palette.parse(fs.read_text(palette_path).unwrap_or("")).unwrap_or(palette.defaults())
@@ -1999,17 +2042,21 @@ let st=sky.get()
 let ax=(if k.right{1.0}else{0.0})-(if k.left{1.0}else{0.0})
 let az=(if k.down{1.0}else{0.0})-(if k.up{1.0}else{0.0})
 moving=ax!=0.0 or az!=0.0
+// the rules in steps of 1/60 s (a script feeds exactly one step a frame)
+stp=stp.advance(if auto{stp.step}else{dt})
+for _ in 0..stp.due{
 if moving{
 let len=math.sqrt(ax*ax+az*az)
-let s=settle(x+ax/len*3.0*dt,z+az/len*3.0*dt)
+let s=settle(x+ax/len*3.0*stp.step,z+az/len*3.0*stp.step)
 x=s.0
 z=s.1
 dir=sprite.heading(ax,az,8)
-clock+=dt
+clock+=stp.step
 }else{
 clock=0.0
 }
-seconds+=dt
+seconds+=stp.step
+}
 let actors=[
 village.Actor{x:x,z:z,dir:dir,clip:if moving{"walk"}else{"idle"},t:clock,clothes:0},
 village.Actor{x:2.4,z:3.2,dir:5,clip:"idle",t:0.0,clothes:1},
@@ -2026,6 +2073,13 @@ let px=light.render(f,v.cam,sc)
 let l=ms_of(t1)
 var shot=gfx.Canvas.on(gfx.Image{width:cfg.w*zoom,height:cfg.h*zoom,px:px})
 let _clock=glyph.draw_with(mut shot,hud,12,8,clock_of(st.hour),hud_style)
+if frames>0 and n+1>=frames{
+// the picture before the readout (whose numbers are the machine's): the same on every run of a script
+final_crc=hash.crc32_bytes(gfx.Image{width:cfg.w*zoom,height:cfg.h*zoom,px:shot.pixels()}.to_rgba().to_bytes())
+}
+if show_hud.get()and fstats.held()>0{
+let _readout=glyph.draw_with(mut shot,small,12,40,fstats.line(),small_style)
+}
 window.put_pixels(shot.pixels(),cfg.w*zoom,cfg.h*zoom,0,0)
 let all=ms_of(t0)
 n+=1
@@ -2050,7 +2104,7 @@ return some("no frames")
 }
 let nf=n.to[Float]()
 let reloaded=if reloads.is_empty(){""}else{"; palette reloaded {rebaked} building(s): {reloads.join(",")}"}
-some("{n} frames,{round2(light_ms / nf)} ms to light,{round2(compose_ms / nf)} ms to compose and {round2(frame_ms / nf)} ms to compose,light and show on average,worst {round2(worst)} ms; the villager ended at {round2(x)},{round2(z)}{shown}{reloaded}{note}")
+some("{n} frames,{round2(light_ms / nf)} ms to light,{round2(compose_ms / nf)} ms to compose and {round2(frame_ms / nf)} ms to compose,light and show on average,worst {round2(worst)} ms; the villager ended at {round2(x)},{round2(z)}{shown}{reloaded}{note}\nstate: {n} frames,{cfg.w * zoom} x {cfg.h * zoom},villager {round2(x)} {round2(z)} dir {dir},{round2(seconds)} s,crc {final_crc}\nframe time ({fstats.held()} frames): {fstats.line()}; cpu mean {round2(fstats.cpu_mean())} ms,frame mean {round2(fstats.total_mean())} ms,worst cpu {round2(fstats.cpu_worst())} ms")
 }
 @@ examples/art/village_win/src/win_main.sq (as is) fmt --check case.sq
 status 1
@@ -2065,6 +2119,8 @@ formatted case.sq
 // The window program: see `win_app.sq`. `siq build src/win_main.sq -o village.exe`, then `village.exe` (`--gouache` for the gouache look).
 // `--palette FILE` is the file of the colours of the buildings (default `palette.txt`, watched while the window runs; `none`: no file, no watching);
 // `--edit-palette` makes the program rewrite that file at frame 10 (the anvil's colour) and say what the watcher did: a test of the hot reload.
+// The size of the window: the art frame (320 x 180, or 640 x 360 with `--fine`, which bakes the village finer) times `--zoom N` (3 by default; 2 and 4 give 640 x 360 and 1280 x 720 for the pixel look,
+// 1 and 2 for `--fine`); `--hud` shows the frame times on the picture from the start (T toggles it), and the last line printed has them (5.11i).
 // For a test: `--hidden` keeps the window out of sight, `--frames N` closes it after N frames, `--auto` walks the villager by a script, `--verify` compares the system's picture of the window with what was put on it at the end, `--pause-after N`
 // stops making frames after N (the window waits, as when P is pressed).
 use std.io
@@ -2088,7 +2144,13 @@ if a[i]=="--palette"and i+1<a.len(){
 palette_path=a[i+1]
 }
 }
-match win_app.run(not a.contains("--hidden"),frames,a.contains("--auto"),a.contains("--gouache"),pause_after,a.contains("--verify"),palette_path,a.contains("--edit-palette")){
+var zoom=3
+for i in 0..a.len(){
+if a[i]=="--zoom"and i+1<a.len(){
+zoom=a[i+1].parse_int().unwrap_or(3)
+}
+}
+match win_app.run(not a.contains("--hidden"),frames,a.contains("--auto"),a.contains("--gouache"),pause_after,a.contains("--verify"),palette_path,a.contains("--edit-palette"),zoom,a.contains("--fine"),a.contains("--hud")){
 some(line)=>io.print(line)
 none=>io.print("no window: this needs a desktop (Windows, macOS, or Linux with X11)")
 }
@@ -2106,6 +2168,8 @@ formatted case.sq
 // The window program: see `win_app.sq`. `siq build src/win_main.sq -o village.exe`,then `village.exe` (`--gouache` for the gouache look).
 // `--palette FILE` is the file of the colours of the buildings (default `palette.txt`,watched while the window runs; `none`: no file,no watching);
 // `--edit-palette` makes the program rewrite that file at frame 10 (the anvil's colour) and say what the watcher did: a test of the hot reload.
+// The size of the window: the art frame (320 x 180,or 640 x 360 with `--fine`,which bakes the village finer) times `--zoom N` (3 by default; 2 and 4 give 640 x 360 and 1280 x 720 for the pixel look,
+// 1 and 2 for `--fine`); `--hud` shows the frame times on the picture from the start (T toggles it),and the last line printed has them (5.11i).
 // For a test: `--hidden` keeps the window out of sight,`--frames N` closes it after N frames,`--auto` walks the villager by a script,`--verify` compares the system's picture of the window with what was put on it at the end,`--pause-after N`
 // stops making frames after N (the window waits,as when P is pressed).
 use std.io
@@ -2129,7 +2193,13 @@ if a[i]=="--palette"and i+1<a.len(){
 palette_path=a[i+1]
 }
 }
-match win_app.run(not a.contains("--hidden"),frames,a.contains("--auto"),a.contains("--gouache"),pause_after,a.contains("--verify"),palette_path,a.contains("--edit-palette")){
+var zoom=3
+for i in 0..a.len(){
+if a[i]=="--zoom"and i+1<a.len(){
+zoom=a[i+1].parse_int().unwrap_or(3)
+}
+}
+match win_app.run(not a.contains("--hidden"),frames,a.contains("--auto"),a.contains("--gouache"),pause_after,a.contains("--verify"),palette_path,a.contains("--edit-palette"),zoom,a.contains("--fine"),a.contains("--hud")){
 some(line)=>io.print(line)
 none=>io.print("no window: this needs a desktop (Windows,macOS,or Linux with X11)")
 }

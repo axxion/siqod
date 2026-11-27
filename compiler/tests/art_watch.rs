@@ -230,7 +230,7 @@ fn the_window_demo_bakes_only_the_building_whose_colour_changed() {
         let ran = common::output_within(Command::new(&win).current_dir(&dir).args(["--hidden", "--auto", "--frames", "40", "--edit-palette"])).unwrap();
         let text = common::text(&ran.stdout);
         assert_eq!(ran.status.code(), Some(0), "{text}{}", String::from_utf8_lossy(&ran.stderr));
-        assert!(text.starts_with("no window") || text.trim_end().ends_with("; palette reloaded 1 building(s): anvil"), "{text}");
+        assert!(text.starts_with("no window") || text.lines().next().unwrap_or("").ends_with("; palette reloaded 1 building(s): anvil"), "{text}");
         if !text.starts_with("no window") {
             let saved = std::fs::read_to_string(dir.join("palette.txt")).unwrap();
             assert!(saved.contains("18 0.8 0.2 0.2\n"), "{saved}");
