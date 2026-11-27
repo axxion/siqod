@@ -399,6 +399,19 @@ fn threads_share_values_with_atomic_counts() {
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 
+/// Windows: threads start whatever the DLLs of the process hold of the thread-local slots. A driver (Vulkan's loader and NVIDIA's) takes the first slots, and the
+/// runtime's index then falls into the expansion slots of the TEB (64 and up): it was refused (`cannot start a thread`). The program takes 70 slots first.
+#[test]
+fn threads_start_when_other_code_holds_the_first_thread_local_slots() {
+    if !cfg!(windows) {
+        return;
+    }
+    let src = "use std.io\nuse std.task\n\n@link(\"kernel32\")\nextern \"c\" {\n@symbol(\"TlsAlloc\")\nfn tls_alloc()->I32\n}\n\npub fn main() !io !unsafe {\n    var taken = 0\n    unsafe {\n        for _i in 0..70 {\n            let _r = tls_alloc()\n            taken += 1\n        }\n    }\n    let squares = task.par_map([1, 2, 3, 4, 5, 6, 7, 8], |n| n * n)\n    var made: List[Int] = []\n    for k in 0..6 {\n        made.push(task.sys_thread(own |_t| squares.map(|n| \"{n}!{k}\".len()).sum()))\n    }\n    var total = 0\n    for h in made {\n        let n: Int = task.sys_thread_join(h)\n        total += n\n    }\n    io.print(\"{taken} {squares.sum()} {total}\")\n}\n";
+    let (code, out, err) = run("threads_tls_high", src);
+    assert_eq!((code, err.as_str()), (0, ""));
+    assert_eq!(out.replace("\r\n", "\n"), "70 204 174\n");
+}
+
 /// `Shared` and `Atomic` under contention: 16 threads add to one atomic word and update one locked list and
 /// number; no update is lost (a race in the lock or the count shows as a wrong total, a leak or a crash).
 #[test]

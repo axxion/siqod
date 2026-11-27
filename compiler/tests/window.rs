@@ -67,8 +67,15 @@ fn package(tag: &str, main: &str) -> std::path::PathBuf {
 
 /// Builds `file` of `dir` natively and runs it; the output, or `None` (and a note) when the program found no desktop.
 fn build_and_run(dir: &Path, file: &str) -> Option<String> {
+    build_and_run_with(dir, file, &[])
+}
+
+/// As `build_and_run`, with more options for `siq build`.
+fn build_and_run_with(dir: &Path, file: &str, flags: &[&str]) -> Option<String> {
     let exe = dir.join(if cfg!(windows) { "window_test.exe" } else { "window_test" });
-    let built = common::siq_in(dir, &["build", file, "-o", exe.to_str().unwrap()]);
+    let mut args = vec!["build", file, "-o", exe.to_str().unwrap()];
+    args.extend_from_slice(flags);
+    let built = common::siq_in(dir, &args);
     assert_eq!(built.status, 0, "{}", built.stderr);
     let mut cmd = std::process::Command::new(&exe);
     cmd.current_dir(dir);
@@ -113,6 +120,21 @@ fn a_window_shows_its_surface_and_answers_events() {
     std::fs::write(dir.join("src/post.sq"), post_file()).unwrap();
     let Some(out) = build_and_run(&dir, "src/main.sq") else { return };
     assert_eq!(out, window_file(expected));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A window opened, run for some frames and closed leaves no object alive: the program is built with `--check-leaks` (it exits with 102 and `memory leaked`
+/// otherwise). Found with a bare window and an empty loop: the block of state was never freed, and `open` made the scheduler of tasks (`sys_pin_main`) that
+/// nothing ended.
+#[test]
+fn a_window_that_was_closed_leaves_nothing_alive() {
+    if !desktop() {
+        eprintln!("skipped: no desktop session here (std.window has Windows, macOS and Linux (X11) backends so far; on a Mac run tests/window/mac_verify.sh in Terminal)");
+        return;
+    }
+    let dir = package("window-leaks", &window_file("leaks.sq"));
+    let Some(out) = build_and_run_with(&dir, "src/main.sq", &["--check-leaks"]) else { return };
+    assert_eq!(out, "frames 3 status 0 open false\n");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
