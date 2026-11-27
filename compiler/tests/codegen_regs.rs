@@ -68,3 +68,25 @@ fn float_code_has_no_comparison_values_and_no_register_movsd() {
     assert_eq!(compare_into_value(&three), compare_into_value(&one), "a comparison that decides a branch is made into a value");
     assert_eq!(movsd_register_copies(&three), movsd_register_copies(&one), "a float copy between registers is a `movsd`");
 }
+
+/// `mov rax, imm64` (`48 B8`) followed at once by `movq xmm, rax` (`66 [REX] 0F 6E` with `rax`): a float constant made in the code.
+fn constants_made_in_code(b: &[u8]) -> usize {
+    (0..b.len().saturating_sub(15))
+        .filter(|&j| {
+            let q = &b[j + 10..];
+            b[j] == 0x48 && b[j + 1] == 0xb8 && q[0] == 0x66 && (0x48..=0x4f).contains(&q[1]) && (q[1] & 1) == 0 && q[2] == 0x0f && q[3] == 0x6e && (q[4] & 0xc7) == 0xc0
+        })
+        .count()
+}
+
+/// A float constant is a load from the 8 bytes at the end of the code (and zero is an `xorps`), not a `mov` of 64 bits and a `movq`.
+#[test]
+fn float_constants_are_loaded_not_built() {
+    let image = |k: usize| match common::build_target_with(&format!("regc{k}"), &program(k), "linux", &[]) {
+        Some(Ok(b)) => b,
+        other => panic!("the program does not build: {other:?}"),
+    };
+    let (one, three) = (image(1), image(3));
+    assert!(three.len() > one.len());
+    assert_eq!(constants_made_in_code(&three), constants_made_in_code(&one), "a float constant is built with `mov` and `movq`");
+}

@@ -394,6 +394,33 @@ fn small_callees_are_inlined_into_big_functions() {
     assert!(text.contains("call heavy"), "a big callee is not copied into a big function");
 }
 
+/// A function of straight-line float arithmetic is inlined up to 40 instructions anywhere (`art.byte` has 25, `vec.smoothstep` 27: over
+/// the 12 of any other callee outside a loop); the same shape in integers, a float function with a loop and a float function of 60
+/// instructions stay calls.
+#[test]
+fn float_arithmetic_leaves_are_inlined_up_to_forty_instructions() {
+    let body = |n: usize, lit: &str| {
+        let mut s = String::from("    var v = x\n");
+        for i in 0..n {
+            s += &format!("    v = v * {}{lit} + y\n", i + 2);
+        }
+        s + "    v\n"
+    };
+    let mut src = format!("fn fsmall(x: Float, y: Float) -> Float {{\n{}}}\n", body(7, ".5"));
+    src += &format!("fn isame(x: Int, y: Int) -> Int {{\n{}}}\n", body(7, ""));
+    src += &format!("fn fbig(x: Float, y: Float) -> Float {{\n{}}}\n", body(20, ".5"));
+    src += "fn floop(x: Float, y: Float) -> Float {\n    var v = x\n    var n = 0\n    while n < 3 {\n        v = v * 1.5 + y\n        n += 1\n    }\n    v\n}\n";
+    src += "pub fn main() -> Float {\n    var k = 1\n    k += 1\n    let f = k.to[Float]()\n    var a = fsmall(f, 2.5) + fsmall(f, 3.5)\n    a += isame(k, 2).to[Float]() + isame(k, 3).to[Float]()\n    a += fbig(f, 2.5) + fbig(f, 3.5)\n    a + floop(f, 1.5) + floop(f, 2.5)\n}\n";
+    let plain = func(&sir(&src, opt::ALL & !opt::INLINE & !opt::PURE), "main");
+    assert!(plain.contains("call fsmall"), "{plain}");
+    let text = func(&sir(&src, opt::ALL & !opt::PURE), "main");
+    assert!(!text.contains("call fsmall"), "a float leaf of 25 instructions is a call: {text}");
+    assert!(text.contains("call isame"), "an integer function of that size is inlined");
+    assert!(text.contains("call fbig"), "a float function of 60 instructions is inlined");
+    assert!(text.contains("call floop"), "a float function with a loop is inlined");
+    assert_eq!(interpret(&src, opt::ALL), interpret(&src, 0));
+}
+
 #[test]
 fn a_trap_in_an_inlined_callee_is_the_same_trap() {
     let src = "fn half(x: Int) -> Int {\n    10 / x\n}\nfn twice(x: Int) -> Int {\n    half(x) + half(x + 1)\n}\npub fn main() -> Int {\n    var k = 0\n    k -= 1\n    twice(k)\n}\n";
