@@ -38,6 +38,7 @@ words:Bytes
 w:Int
 h:Int
 cpu:Int
+gpu:Int
 }
 struct State{
 n:Int
@@ -51,6 +52,7 @@ phase:Int
 done:Int
 ends:List[Int]
 cpus:List[Int]
+gpus:List[Int]
 run:Run
 colour:vulkan.Image
 }
@@ -116,15 +118,17 @@ ok(Run{depth:z,dw:w,dh:h})
 fn swap_frame(d:vulkan.Device,sc:vulkan.Swapchain,job:Job,angle:F32,cap:Bool,run:Run,t0:time.Instant)->Res[Drawn,gpu.Err]!gpu!time{
 let begun=d.begin_frame(sc)?
 match begun{
-none=>ok(Drawn{run:run,shown:false,drawn:false,picture:Bytes.of([]),words:Bytes.of([]),w:0,h:0,cpu:0})
+none=>ok(Drawn{run:run,shown:false,drawn:false,picture:Bytes.of([]),words:Bytes.of([]),w:0,h:0,cpu:0,gpu:-1})
 some(fr)=>{
 let a=time.now().since(t0).nanos()
+// The time the pass of the frame before in this slot took on the GPU (its fence was waited for in `begin_frame`).
+let gpu=d.gpu_time_ns(sc,fr.slot)?.unwrap_or(-1)
 let run2=fit_depth(d,run,fr.width,fr.height)?
 let words=job.words(angle,fr.width.to[F32]()/fr.height.to[F32]())
 d.write_host(job.ubs[fr.slot],0,words)?
 let sh=d.end_frame(sc,fr,cube.clear_color(),some(run2.depth),[job.draw(fr.slot,true)],cap)?
 let b=time.now().since(t0).nanos()
-ok(Drawn{run:run2,shown:sh.shown,drawn:true,picture:sh.picture,words:words,w:fr.width,h:fr.height,cpu:b-a})
+ok(Drawn{run:run2,shown:sh.shown,drawn:true,picture:sh.picture,words:words,w:fr.width,h:fr.height,cpu:b-a,gpu:gpu})
 }
 }
 }
@@ -186,11 +190,17 @@ jobs.push(Job{name:"64 cubes",ubs:c.mvps,words:|a:F32,r:F32|crowd.mvp_bytes(a,r)
 err(e)=>io.print("FAILED: {e.text()}")
 }
 }
+if bench>0{
+match d.enable_timing(sc){
+ok(_)=>{}
+err(e)=>io.print("no GPU timestamps: {e.text()}")
+}
+}
 let t0=time.now()
 let z0=d.create_image(1,1,gpu.Format.Depth32F).unwrap()
 let off=d.create_image(if bench>0{1920}else{1},if bench>0{1080}else{1},gpu.Format.Rgba8).unwrap()
 let st=Shared.new(State{n:0,shown:0,failed:0,last:0,run:Run{depth:z0,dw:1,dh:1}})
-let bn=Shared.new(Bench{phase:0,done:0,ends:[],cpus:[],run:Run{depth:z0,dw:1,dh:1},colour:off})
+let bn=Shared.new(Bench{phase:0,done:0,ends:[],cpus:[],gpus:[],run:Run{depth:z0,dw:1,dh:1},colour:off})
 let code=window.frame_loop(|_dt|{
 if bench>0{
 run_bench(d,sc,jobs,bench,bn,t0)
@@ -318,12 +328,25 @@ window.close()
 }
 /// The frame times of one scene: the milliseconds from the end of the frame before to the end of the frame (the measured frames after the warm-up; the first of a batch counts from the start of the batch), their mean and spread, and the time the program spent in a frame (the acquire to
 /// the return of `end_frame`).
-fn report(name:Str,ends:List[Int],cpus:List[Int])!io{
+fn report(name:Str,ends:List[Int],cpus:List[Int],gpus:List[Int])!io{
 var gaps:List[Int]=[]
 var cpu_total=0
+var gpu_times:List[Int]=[]
 for i in WARM..ends.len(){
 gaps.push(ends[i]/1000)
 cpu_total+=cpus[i]/1000
+if gpus[i]>=0{
+gpu_times.push(gpus[i]/1000)
+}
+}
+var gpu_text=""
+if gpu_times.len()>0{
+var gt=0
+for g in gpu_times{
+gt+=g
+}
+let gs=gpu_times.sorted()
+gpu_text="; the pass on the GPU (timestamps) {ms3(gt/gpu_times.len())} ms on average, median {ms3(gs[gs.len()/2])}, slowest {ms3(gs[gs.len()-1])}"
 }
 let n=gaps.len()
 if n==0{
@@ -336,7 +359,7 @@ for g in gaps{
 total+=g
 }
 let mean=total/n
-io.print("{name}: {n} frames, mean {ms3(mean)} ms ({1000000/(if mean>0{mean}else{1})} frames a second), median {ms3(sorted[n/2])}, 95th percentile {ms3(sorted[n*95/100])}, fastest {ms3(sorted[0])}, slowest {ms3(sorted[n-1])}; in the frame call {ms3(cpu_total/n)} ms on average")
+io.print("{name}: {n} frames, mean {ms3(mean)} ms ({1000000/(if mean>0{mean}else{1})} frames a second), median {ms3(sorted[n/2])}, 95th percentile {ms3(sorted[n*95/100])}, fastest {ms3(sorted[0])}, slowest {ms3(sorted[n-1])}; in the frame call {ms3(cpu_total/n)} ms on average{gpu_text}")
 }
 /// Draws `BATCH` frames of the scene of the current phase (phases 0 and 1: the cube and the 64 cubes into the swap chain; 2 and 3: into a picture of our own, 1920 by 1080, the program
 /// waiting for each), and prints the figures when the phase has had its frames.
@@ -351,20 +374,22 @@ let angle=b.done.to[F32]()*0.0872665
 if swap{
 match swap_frame(d,sc,job,angle,false,b.run,t0){
 ok(r)=>{
-b=Bench{phase:b.phase,done:b.done,ends:b.ends,cpus:b.cpus,run:r.run,colour:b.colour}
+b=Bench{phase:b.phase,done:b.done,ends:b.ends,cpus:b.cpus,gpus:b.gpus,run:r.run,colour:b.colour}
 if r.drawn{
 var ends=b.ends
 var cpus=b.cpus
+var gpus=b.gpus
 let now=time.now().since(t0).nanos()
 ends.push(now-prev)
 prev=now
 cpus.push(r.cpu)
-b=Bench{phase:b.phase,done:b.done+1,ends:ends,cpus:cpus,run:b.run,colour:b.colour}
+gpus.push(r.gpu)
+b=Bench{phase:b.phase,done:b.done+1,ends:ends,cpus:cpus,gpus:gpus,run:b.run,colour:b.colour}
 }
 }
 err(e)=>{
 io.print("FAILED: {e.text()}")
-b=Bench{phase:2*jobs.len(),done:0,ends:[],cpus:[],run:b.run,colour:b.colour}
+b=Bench{phase:2*jobs.len(),done:0,ends:[],cpus:[],gpus:[],run:b.run,colour:b.colour}
 }
 }
 }else{
@@ -375,15 +400,15 @@ prev=time.now().since(t0).nanos()
 }
 err(e)=>{
 io.print("FAILED: {e.text()}")
-b=Bench{phase:2*jobs.len(),done:0,ends:[],cpus:[],run:b.run,colour:b.colour}
+b=Bench{phase:2*jobs.len(),done:0,ends:[],cpus:[],gpus:[],run:b.run,colour:b.colour}
 }
 }
 }
 }
 }
 if b.phase<2*jobs.len() and b.done>=frames+WARM{
-report("{job.name} {if swap{"into the swap chain"}else{"into a picture of our own, waited for"}} ({sc.size().0}x{sc.size().1})",b.ends,b.cpus)
-b=Bench{phase:b.phase+1,done:0,ends:[],cpus:[],run:b.run,colour:b.colour}
+report("{job.name} {if swap{"into the swap chain"}else{"into a picture of our own, waited for"}} ({sc.size().0}x{sc.size().1})",b.ends,b.cpus,b.gpus)
+b=Bench{phase:b.phase+1,done:0,ends:[],cpus:[],gpus:[],run:b.run,colour:b.colour}
 }
 bn.set(b)
 }
@@ -397,7 +422,9 @@ d.render([vulkan.ColorAtt{target:b.colour,clear:some(cube.clear_color())}],some(
 let e=time.now().since(t0).nanos()
 var ends=b.ends
 var cpus=b.cpus
+var gpus=b.gpus
 ends.push(e-prev)
 cpus.push(e-a)
-ok(Bench{phase:b.phase,done:b.done+1,ends:ends,cpus:cpus,run:run,colour:b.colour})
+gpus.push(-1)
+ok(Bench{phase:b.phase,done:b.done+1,ends:ends,cpus:cpus,gpus:gpus,run:run,colour:b.colour})
 }

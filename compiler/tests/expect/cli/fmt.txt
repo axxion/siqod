@@ -8378,6 +8378,278 @@ status 0
 @@ examples/users.sq (spoiled) fmt case.sq
 status 0
 -- the file is unchanged
+@@ examples/vulkan_cube/src/crowd.sq (as is) fmt --check case.sq
+status 1
+-- standard output
+would reformat case.sq
+-- the file is unchanged
+@@ examples/vulkan_cube/src/crowd.sq (as is) fmt case.sq
+status 0
+-- standard output
+formatted case.sq
+-- the file
+// The crowd of the corpus (`tests/gpu/src/scenes4.sq`, `compiler/tests/vulkan/src/crowd.sq`) for the frame times of `main.sq --bench`: 64 cubes in one instanced draw, their model-view-projection
+// matrices, normal matrices and tints in three storage buffers read through `instance_index`, a sampled texture and a depth test. The camera turns round the crowd, so the matrices are
+// written every frame (into the buffer of the frame's slot).
+use std.fs
+use std.vulkan
+use pkg.cube
+@shader(vertex)
+fn crowd_vs(v:gpu.VertexIn,b:gpu.Binds)->gpu.VertexOut{
+let p=v.attrs[0]
+let n=v.attrs[1]
+let i=v.instance_index
+gpu.VertexOut{pos:b.mat4(0,0,i).mul_vec(gpu.v4(p.x,p.y,p.z,1.0)),v:[v.attrs[2],b.mat4(0,1,i).mul_vec(gpu.v4(n.x,n.y,n.z,0.0)),b.vec4(0,2,i)]}
+}
+@shader(fragment)
+fn crowd_fs(f:gpu.FragIn,b:gpu.Binds)->gpu.FragOut{
+let tex=b.sample(0,3,4,f.v[0].xy())
+let n=f.v[1].xyz().normalize()
+let k=0.25+0.75*gpu.saturate(n.dot(gpu.v3(0.3,0.8,0.5).normalize()))
+let t=f.v[2]
+gpu.color(gpu.v4(tex.x*k*t.x,tex.y*k*t.y,tex.z*k*t.z,1.0))
+}
+fn layout()->List[gpu.LayoutEntry]{
+[gpu.LayoutEntry{binding:0,kind:gpu.BindKind.Storage},gpu.LayoutEntry{binding:1,kind:gpu.BindKind.Storage},gpu.LayoutEntry{binding:2,kind:gpu.BindKind.Storage},gpu.LayoutEntry{binding:3,kind:gpu.BindKind.Texture},gpu.LayoutEntry{binding:4,kind:gpu.BindKind.Sampler}]
+}
+fn model(i:Int)->gpu.Mat4{
+let headings=[(1.0,0.0),(0.8660254,0.5),(0.5,0.8660254),(0.0,1.0)]
+let gx=(i%8).to[F32]()-3.5
+let gy=(i/8).to[F32]()-3.5
+let h=headings[i%4]
+gpu.Mat4.translate(gx*0.9,gy*0.9,0.0).mul_mat(gpu.Mat4.rotate_y(h.0,h.1).mul_mat(gpu.Mat4.scale(0.35,0.35,0.35)))
+}
+/// The model-view-projection matrices of the 64 cubes with the camera swaying by 0.6 sin(`angle`) radians round the crowd, for a picture of `aspect`.
+pub fn mvp_bytes(angle:F32,aspect:F32)->Bytes{
+let proj=gpu.Mat4.perspective(2.4142137,aspect,0.5,10.0)
+let sway=0.6*angle.sin()
+let vp=proj.mul_mat(gpu.Mat4.translate(0.0,0.0,-9.0).mul_mat(gpu.Mat4.rotate_x(0.9659258,-0.25881904).mul_mat(gpu.Mat4.rotate_y(sway.cos(),sway.sin()))))
+var mvps:List[F32]=[]
+for i in 0..64{
+for w in vp.mul_mat(crowd.model(i)).to_list(){
+mvps.push(w)
+}
+}
+gpu.f32s(mvps)
+}
+/// What the crowd needs on a device: the pipelines, the buffers (the matrices of each frame slot), the texture and a bind group for each slot.
+pub struct Crowd{
+pub pipeline:vulkan.Pipeline
+pub swap_pipeline:Opt[vulkan.Pipeline]
+pub vb:vulkan.Buffer
+pub ib:vulkan.Buffer
+pub mvps:List[vulkan.Buffer]
+pub models:vulkan.Buffer
+pub tints:vulkan.Buffer
+pub tex:vulkan.Image
+pub samp:vulkan.Sampler
+pub groups:List[vulkan.BindGroup]
+}
+pub fn make(d:vulkan.Device,dir:Str,sc:Opt[vulkan.Swapchain])->Res[crowd.Crowd,gpu.Err]!gpu!fs{
+let vs=match fs.read_bytes("{dir}/vulkan_cube.crowd.crowd_vs.spv"){
+ok(b)=>b
+err(e)=>return err(gpu.Err{code:"APP001",msg:"cannot read the vertex shader in `{dir}` (run `siq shader -o {dir}`): {e}"})
+}
+let fsb=match fs.read_bytes("{dir}/vulkan_cube.crowd.crowd_fs.spv"){
+ok(b)=>b
+err(e)=>return err(gpu.Err{code:"APP001",msg:"cannot read the fragment shader in `{dir}`: {e}"})
+}
+let tex=d.create_image(8,8,gpu.Format.Rgba8)?
+d.write_image(tex,cube.checker_bytes())?
+let samp=d.create_sampler(gpu.SamplerDesc{address_u:gpu.Address.Clamp,address_v:gpu.Address.Clamp,mag:gpu.Filter.Linear,min:gpu.Filter.Linear,mip:gpu.Filter.Nearest,lod_min:0.0,lod_max:32.0,compare:none,label:""})?
+var models:List[F32]=[]
+var tints:List[F32]=[]
+for i in 0..64{
+for w in crowd.model(i).to_list(){
+models.push(w)
+}
+tints.push(0.6+0.4*((i*5)%7).to[F32]()/6.0)
+tints.push(0.6+0.4*((i*3)%5).to[F32]()/4.0)
+tints.push(0.6+0.4*((i*2)%3).to[F32]()/2.0)
+tints.push(1.0)
+}
+let mb=d.upload(gpu.f32s(models),gpu.STORAGE)?
+let tb=d.upload(gpu.f32s(tints),gpu.STORAGE)?
+let lay=crowd.layout()
+var mvps:List[vulkan.Buffer]=[]
+var groups:List[vulkan.BindGroup]=[]
+for _i in 0..2{
+let a=d.create_buffer(64*64,gpu.STORAGE,true)?
+d.write_host(a,0,crowd.mvp_bytes(0.0,1.0))?
+mvps.push(a)
+groups.push(d.create_bind_group(lay,[vulkan.Bound.Buf(a),vulkan.Bound.Buf(mb),vulkan.Bound.Buf(tb),vulkan.Bound.Tex(tex),vulkan.Bound.Smp(samp)])?)
+}
+let vb=d.upload(gpu.f32s(cube.cube_vertices()),gpu.VERTEX)?
+let ib=d.upload(gpu.u16s(cube.cube_indices()),gpu.INDEX)?
+let desc=vulkan.PipelineDesc{vertex:vs,fragment:some(fsb),buffers:[cube.cube_layout()],topology:gpu.Topology.TriangleList,cull:gpu.Cull.Back,front:gpu.FrontFace.Ccw,targets:[gpu.ColorTarget.replace(gpu.Format.Rgba8)],depth:some(cube.depth_state()),layouts:[lay]}
+let pipeline=d.create_pipeline(desc)?
+var swap_pipeline:Opt[vulkan.Pipeline]=none
+match sc{
+some(c)=>swap_pipeline=some(d.create_pipeline_for(desc,c)?)
+none=>{}
+}
+ok(crowd.Crowd{pipeline:pipeline,swap_pipeline:swap_pipeline,vb:vb,ib:ib,mvps:mvps,models:mb,tints:tb,tex:tex,samp:samp,groups:groups})
+}
+pub fn destroy(d:vulkan.Device,c:crowd.Crowd)!gpu{
+d.destroy_pipeline(c.pipeline)
+match c.swap_pipeline{
+some(p)=>d.destroy_pipeline(p)
+none=>{}
+}
+d.destroy_buffer(c.ib)
+d.destroy_buffer(c.vb)
+for g in c.groups{
+d.destroy_bind_group(g)
+}
+for m in c.mvps{
+d.destroy_buffer(m)
+}
+d.destroy_buffer(c.models)
+d.destroy_buffer(c.tints)
+d.destroy_sampler(c.samp)
+d.destroy_image(c.tex)
+}
+/// The instanced draw of the 64 cubes for the frame slot `slot`, into the swap chain (`swap`) or a picture of our own.
+pub fn draw_of(c:crowd.Crowd,slot:Int,swap:Bool)->vulkan.Draw{
+let pl=if swap{c.swap_pipeline.unwrap()}else{c.pipeline}
+vulkan.Draw{pipeline:pl,vertex:[c.vb],index:some(c.ib),index32:false,count:36,instances:64,first:0,base_vertex:0,first_instance:0,blend_constant:gpu.v4(0.0,0.0,0.0,0.0),groups:[c.groups[slot]],scissor:none}
+}
+@@ examples/vulkan_cube/src/crowd.sq (spoiled) fmt --check case.sq
+status 1
+-- standard output
+would reformat case.sq
+-- the file is unchanged
+@@ examples/vulkan_cube/src/crowd.sq (spoiled) fmt case.sq
+status 0
+-- standard output
+formatted case.sq
+-- the file
+// The crowd of the corpus (`tests/gpu/src/scenes4.sq`,`compiler/tests/vulkan/src/crowd.sq`) for the frame times of `main.sq --bench`: 64 cubes in one instanced draw,their model-view-projection
+// matrices,normal matrices and tints in three storage buffers read through `instance_index`,a sampled texture and a depth test. The camera turns round the crowd,so the matrices are
+// written every frame (into the buffer of the frame's slot).
+use std.fs
+use std.vulkan
+use pkg.cube
+@shader(vertex)
+fn crowd_vs(v:gpu.VertexIn,b:gpu.Binds)->gpu.VertexOut{
+let p=v.attrs[0]
+let n=v.attrs[1]
+let i=v.instance_index
+gpu.VertexOut{pos:b.mat4(0,0,i).mul_vec(gpu.v4(p.x,p.y,p.z,1.0)),v:[v.attrs[2],b.mat4(0,1,i).mul_vec(gpu.v4(n.x,n.y,n.z,0.0)),b.vec4(0,2,i)]}
+}
+@shader(fragment)
+fn crowd_fs(f:gpu.FragIn,b:gpu.Binds)->gpu.FragOut{
+let tex=b.sample(0,3,4,f.v[0].xy())
+let n=f.v[1].xyz().normalize()
+let k=0.25+0.75*gpu.saturate(n.dot(gpu.v3(0.3,0.8,0.5).normalize()))
+let t=f.v[2]
+gpu.color(gpu.v4(tex.x*k*t.x,tex.y*k*t.y,tex.z*k*t.z,1.0))
+}
+fn layout()->List[gpu.LayoutEntry]{
+[gpu.LayoutEntry{binding:0,kind:gpu.BindKind.Storage},gpu.LayoutEntry{binding:1,kind:gpu.BindKind.Storage},gpu.LayoutEntry{binding:2,kind:gpu.BindKind.Storage},gpu.LayoutEntry{binding:3,kind:gpu.BindKind.Texture},gpu.LayoutEntry{binding:4,kind:gpu.BindKind.Sampler}]
+}
+fn model(i:Int)->gpu.Mat4{
+let headings=[(1.0,0.0),(0.8660254,0.5),(0.5,0.8660254),(0.0,1.0)]
+let gx=(i%8).to[F32]()-3.5
+let gy=(i/8).to[F32]()-3.5
+let h=headings[i%4]
+gpu.Mat4.translate(gx*0.9,gy*0.9,0.0).mul_mat(gpu.Mat4.rotate_y(h.0,h.1).mul_mat(gpu.Mat4.scale(0.35,0.35,0.35)))
+}
+/// The model-view-projection matrices of the 64 cubes with the camera swaying by 0.6 sin(`angle`) radians round the crowd,for a picture of `aspect`.
+pub fn mvp_bytes(angle:F32,aspect:F32)->Bytes{
+let proj=gpu.Mat4.perspective(2.4142137,aspect,0.5,10.0)
+let sway=0.6*angle.sin()
+let vp=proj.mul_mat(gpu.Mat4.translate(0.0,0.0,-9.0).mul_mat(gpu.Mat4.rotate_x(0.9659258,-0.25881904).mul_mat(gpu.Mat4.rotate_y(sway.cos(),sway.sin()))))
+var mvps:List[F32]=[]
+for i in 0..64{
+for w in vp.mul_mat(crowd.model(i)).to_list(){
+mvps.push(w)
+}
+}
+gpu.f32s(mvps)
+}
+/// What the crowd needs on a device: the pipelines,the buffers (the matrices of each frame slot),the texture and a bind group for each slot.
+pub struct Crowd{
+pub pipeline:vulkan.Pipeline
+pub swap_pipeline:Opt[vulkan.Pipeline]
+pub vb:vulkan.Buffer
+pub ib:vulkan.Buffer
+pub mvps:List[vulkan.Buffer]
+pub models:vulkan.Buffer
+pub tints:vulkan.Buffer
+pub tex:vulkan.Image
+pub samp:vulkan.Sampler
+pub groups:List[vulkan.BindGroup]
+}
+pub fn make(d:vulkan.Device,dir:Str,sc:Opt[vulkan.Swapchain])->Res[crowd.Crowd,gpu.Err]!gpu!fs{
+let vs=match fs.read_bytes("{dir}/vulkan_cube.crowd.crowd_vs.spv"){
+ok(b)=>b
+err(e)=>return err(gpu.Err{code:"APP001",msg:"cannot read the vertex shader in `{dir}` (run `siq shader -o {dir}`): {e}"})
+}
+let fsb=match fs.read_bytes("{dir}/vulkan_cube.crowd.crowd_fs.spv"){
+ok(b)=>b
+err(e)=>return err(gpu.Err{code:"APP001",msg:"cannot read the fragment shader in `{dir}`: {e}"})
+}
+let tex=d.create_image(8,8,gpu.Format.Rgba8)?
+d.write_image(tex,cube.checker_bytes())?
+let samp=d.create_sampler(gpu.SamplerDesc{address_u:gpu.Address.Clamp,address_v:gpu.Address.Clamp,mag:gpu.Filter.Linear,min:gpu.Filter.Linear,mip:gpu.Filter.Nearest,lod_min:0.0,lod_max:32.0,compare:none,label:""})?
+var models:List[F32]=[]
+var tints:List[F32]=[]
+for i in 0..64{
+for w in crowd.model(i).to_list(){
+models.push(w)
+}
+tints.push(0.6+0.4*((i*5)%7).to[F32]()/6.0)
+tints.push(0.6+0.4*((i*3)%5).to[F32]()/4.0)
+tints.push(0.6+0.4*((i*2)%3).to[F32]()/2.0)
+tints.push(1.0)
+}
+let mb=d.upload(gpu.f32s(models),gpu.STORAGE)?
+let tb=d.upload(gpu.f32s(tints),gpu.STORAGE)?
+let lay=crowd.layout()
+var mvps:List[vulkan.Buffer]=[]
+var groups:List[vulkan.BindGroup]=[]
+for _i in 0..2{
+let a=d.create_buffer(64*64,gpu.STORAGE,true)?
+d.write_host(a,0,crowd.mvp_bytes(0.0,1.0))?
+mvps.push(a)
+groups.push(d.create_bind_group(lay,[vulkan.Bound.Buf(a),vulkan.Bound.Buf(mb),vulkan.Bound.Buf(tb),vulkan.Bound.Tex(tex),vulkan.Bound.Smp(samp)])?)
+}
+let vb=d.upload(gpu.f32s(cube.cube_vertices()),gpu.VERTEX)?
+let ib=d.upload(gpu.u16s(cube.cube_indices()),gpu.INDEX)?
+let desc=vulkan.PipelineDesc{vertex:vs,fragment:some(fsb),buffers:[cube.cube_layout()],topology:gpu.Topology.TriangleList,cull:gpu.Cull.Back,front:gpu.FrontFace.Ccw,targets:[gpu.ColorTarget.replace(gpu.Format.Rgba8)],depth:some(cube.depth_state()),layouts:[lay]}
+let pipeline=d.create_pipeline(desc)?
+var swap_pipeline:Opt[vulkan.Pipeline]=none
+match sc{
+some(c)=>swap_pipeline=some(d.create_pipeline_for(desc,c)?)
+none=>{}
+}
+ok(crowd.Crowd{pipeline:pipeline,swap_pipeline:swap_pipeline,vb:vb,ib:ib,mvps:mvps,models:mb,tints:tb,tex:tex,samp:samp,groups:groups})
+}
+pub fn destroy(d:vulkan.Device,c:crowd.Crowd)!gpu{
+d.destroy_pipeline(c.pipeline)
+match c.swap_pipeline{
+some(p)=>d.destroy_pipeline(p)
+none=>{}
+}
+d.destroy_buffer(c.ib)
+d.destroy_buffer(c.vb)
+for g in c.groups{
+d.destroy_bind_group(g)
+}
+for m in c.mvps{
+d.destroy_buffer(m)
+}
+d.destroy_buffer(c.models)
+d.destroy_buffer(c.tints)
+d.destroy_sampler(c.samp)
+d.destroy_image(c.tex)
+}
+/// The instanced draw of the 64 cubes for the frame slot `slot`,into the swap chain (`swap`) or a picture of our own.
+pub fn draw_of(c:crowd.Crowd,slot:Int,swap:Bool)->vulkan.Draw{
+let pl=if swap{c.swap_pipeline.unwrap()}else{c.pipeline}
+vulkan.Draw{pipeline:pl,vertex:[c.vb],index:some(c.ib),index32:false,count:36,instances:64,first:0,base_vertex:0,first_instance:0,blend_constant:gpu.v4(0.0,0.0,0.0,0.0),groups:[c.groups[slot]],scissor:none}
+}
 @@ examples/vulkan_cube/src/cube.sq (as is) fmt --check case.sq
 status 0
 -- the file is unchanged
@@ -8400,37 +8672,74 @@ status 0
 -- standard output
 formatted case.sq
 -- the file
-// A lit, textured cube spinning in a window, drawn by Vulkan (`std.vulkan`, 5.9g3b): the window is `std.window`, the device is opened for it (`vulkan.open_window`), the cube is drawn into
-// an image of ours and `present` blits that picture onto the swap chain and shows it. The swap chain follows a resize of the window.
+// A lit, textured cube spinning in a window, drawn by Vulkan (`std.vulkan`, 5.9g3b): the window is `std.window`, the device is opened for it (`vulkan.open_window`), and each frame is drawn
+// straight into an image of the swap chain (`begin_frame`, `end_frame`; two frames are in flight, each with its own uniform buffer). The swap chain follows a resize of the window.
 //
 //     siq shader -o spv
 //     siq build src/main.sq -o cube
 //     cube spv                   a window until it is closed
 //     cube spv --auto 40         40 frames, one resize in the middle, the pictures checked against gpu.soft, then it exits
+//     cube spv --bench 300       frame times at 1920 by 1080 (a spinning cube, then 64 cubes), 300 frames each, then it exits
 //
 // Without a Vulkan loader, a device that can present, or a desktop, the program prints `skip: REASON` and exits with 0.
 use std.io
 use std.fs
 use std.window
 use std.vulkan
+use std.time
 use pkg.cube
-struct Frame{
+use pkg.crowd
+/// The depth image the frames use (it follows the size of the swap chain).
+struct Run{
+depth:vulkan.Image
+dw:Int
+dh:Int
+}
+/// What a scene is for the loop: the uniform buffers of the two frame slots, the words of a frame (the angle and the aspect), and the draw for a slot (into the swap chain or a picture of our own).
+struct Job{
+name:Str
+ubs:List[vulkan.Buffer]
+words:|F32,F32|->Bytes
+draw:|Int,Bool|->vulkan.Draw
+}
+struct Drawn{
+run:Run
+shown:Bool
+drawn:Bool
+picture:Bytes
+words:Bytes
+w:Int
+h:Int
+cpu:Int
+gpu:Int
+}
+struct State{
 n:Int
 shown:Int
 failed:Int
-colour:vulkan.Image
-depth:vulkan.Image
-width:Int
-height:Int
 last:Int
+run:Run
 }
-// The size of the pictures in the automatic run, small so that `gpu.soft` can draw the same ones.
-const AUTO_W:Int=192
-const AUTO_H:Int=144
+struct Bench{
+phase:Int
+done:Int
+ends:List[Int]
+cpus:List[Int]
+gpus:List[Int]
+run:Run
+colour:vulkan.Image
+}
+// The frames drawn before the measured ones (the driver and the clocks settle), and the frames drawn each time the window's loop calls (the loop waits for the display after each call, so the
+// window keeps answering its messages while the frames themselves are not paced).
+const WARM:Int=60
+const BATCH:Int=20
 /// The number of channels that differ between two pictures and the largest difference.
 fn diff(a:Bytes,b:Bytes)->(Int,Int){
 var count=0
 var worst=0
+if a.len()!=b.len(){
+return(a.len(),1000000)
+}
 for i in 0..a.len(){
 let d=(a.byte_at(i)-b.byte_at(i)).abs()
 if d>0{
@@ -8449,15 +8758,66 @@ h=(h*31+a.byte_at(i))%1000000007
 }
 h
 }
-pub fn main()!io!gpu!fs!ui!env{
+/// A picture with its red and blue channels exchanged (the swap chain's `B8G8R8A8` order to the RGBA of `gpu.soft`).
+fn swap_rb(a:Bytes)->Bytes{
+var out:List[Int]=[]
+var i=0
+while i+3<a.len(){
+out.push(a.byte_at(i+2))
+out.push(a.byte_at(i+1))
+out.push(a.byte_at(i))
+out.push(a.byte_at(i+3))
+i+=4
+}
+Bytes.of(out)
+}
+/// Milliseconds with three decimals from microseconds.
+fn ms3(us:Int)->Str{
+let frac=us%1000
+let pad=if frac<10{"00"}else if frac<100{"0"}else{""}
+"{us/1000}.{pad}{frac}"
+}
+fn fit_depth(d:vulkan.Device,run:Run,w:Int,h:Int)->Res[Run,gpu.Err]!gpu{
+if run.dw==w and run.dh==h{
+return ok(run)
+}
+d.wait_idle()?
+d.destroy_image(run.depth)
+let z=d.create_image(w,h,gpu.Format.Depth32F)?
+ok(Run{depth:z,dw:w,dh:h})
+}
+/// One frame of a job drawn straight into the swap chain: the words of the frame go to the buffer of the frame's slot (free, as `begin_frame` waited for the frame that used it), then `end_frame`
+/// draws and presents. `cpu` is the time from the acquire to the return of `end_frame`, in nanoseconds.
+fn swap_frame(d:vulkan.Device,sc:vulkan.Swapchain,job:Job,angle:F32,cap:Bool,run:Run,t0:time.Instant)->Res[Drawn,gpu.Err]!gpu!time{
+let begun=d.begin_frame(sc)?
+match begun{
+none=>ok(Drawn{run:run,shown:false,drawn:false,picture:Bytes.of([]),words:Bytes.of([]),w:0,h:0,cpu:0,gpu:-1})
+some(fr)=>{
+let a=time.now().since(t0).nanos()
+// The time the pass of the frame before in this slot took on the GPU (its fence was waited for in `begin_frame`).
+let gpu=d.gpu_time_ns(sc,fr.slot)?.unwrap_or(-1)
+let run2=fit_depth(d,run,fr.width,fr.height)?
+let words=job.words(angle,fr.width.to[F32]()/fr.height.to[F32]())
+d.write_host(job.ubs[fr.slot],0,words)?
+let sh=d.end_frame(sc,fr,cube.clear_color(),some(run2.depth),[job.draw(fr.slot,true)],cap)?
+let b=time.now().since(t0).nanos()
+ok(Drawn{run:run2,shown:sh.shown,drawn:true,picture:sh.picture,words:words,w:fr.width,h:fr.height,cpu:b-a,gpu:gpu})
+}
+}
+}
+pub fn main()!io!gpu!fs!ui!env!time{
 let dir=if arg(0)!=""{arg(0)}else{"spv"}
 let auto=if arg(1)=="--auto"{arg(2).parse_int().unwrap_or(40)}else{0}
-match window.open("Siqod: Vulkan cube",480,320){
+let bench=if arg(1)=="--bench"{arg(2).parse_int().unwrap_or(300)}else{0}
+match window.open("Siqod: Vulkan cube",if auto>0{64}else{480},if auto>0{48}else{320}){
 err(e)=>{
 io.print("skip: no window: {e}")
 return
 }
 ok(_)=>{}
+}
+if bench>0{
+window.set_client_size(1920,1080)
 }
 match vulkan.open_window(window.native_handle()){
 err(e)=>{
@@ -8465,13 +8825,13 @@ io.print("skip: {e.text()}")
 window.close()
 return
 }
-ok(d)=>cube_in_window(d,dir,auto)
+ok(d)=>cube_in_window(d,dir,auto,bench)
 }
 }
-fn cube_in_window(d:vulkan.Device,dir:Str,auto:Int)!io!gpu!fs!ui{
+fn cube_in_window(d:vulkan.Device,dir:Str,auto:Int,bench:Int)!io!gpu!fs!ui!time{
 io.print("device: {d.describe()}")
 let size=window.client_size()
-let sc=match d.create_swapchain(size.0,size.1,true){
+let sc=match d.create_swapchain(size.0,size.1,bench==0){
 ok(s)=>s
 err(e)=>{
 io.print("FAILED: {e.text()}")
@@ -8481,7 +8841,7 @@ panic("swapchain")
 }
 }
 io.print("swapchain: {sc.size().0}x{sc.size().1}, {sc.image_count()} images, format {sc.format_code()}")
-let scene=match cube.make_scene(d,dir){
+let scene=match cube.make_scene(d,dir,some(sc)){
 ok(s)=>s
 err(e)=>{
 io.print("FAILED: {e.text()}")
@@ -8491,63 +8851,105 @@ window.close()
 panic("scene")
 }
 }
-let w0=if auto>0{AUTO_W}else{size.0}
-let h0=if auto>0{AUTO_H}else{size.1}
-let c0=d.create_image(w0,h0,gpu.Format.Rgba8).unwrap()
-let z0=d.create_image(w0,h0,gpu.Format.Depth32F).unwrap()
-let st=Shared.new(Frame{n:0,shown:0,failed:0,colour:c0,depth:z0,width:w0,height:h0,last:0})
-let code=window.frame_loop(|_dt|{
-var f=st.get()
-// The pictures follow the window in the interactive run (after the device is idle: the last picture may still be read by the blit).
-let now=window.client_size()
-if auto==0 and now.0>0 and now.1>0 and(now.0!=f.width or now.1!=f.height){
-let _w=d.wait_idle()
-d.destroy_image(f.colour)
-d.destroy_image(f.depth)
-f=Frame{n:f.n,shown:f.shown,failed:f.failed,colour:d.create_image(now.0,now.1,gpu.Format.Rgba8).unwrap(),depth:d.create_image(now.0,now.1,gpu.Format.Depth32F).unwrap(),width:now.0,height:now.1,last:f.last}
+let cube_job=Job{name:"cube",ubs:scene.ubs,words:|a:F32,r:F32|cube.frame_words(a,r),draw:|slot:Int,swap:Bool|cube.draw_of(scene,slot,swap)}
+var jobs:List[Job]=[cube_job]
+var crowd_made:Opt[crowd.Crowd]=none
+if bench>0{
+match crowd.make(d,dir,some(sc)){
+ok(c)=>{
+crowd_made=some(c)
+jobs.push(Job{name:"64 cubes",ubs:c.mvps,words:|a:F32,r:F32|crowd.mvp_bytes(a,r),draw:|slot:Int,swap:Bool|crowd.draw_of(c,slot,swap)})
 }
+err(e)=>io.print("FAILED: {e.text()}")
+}
+}
+if bench>0{
+match d.enable_timing(sc){
+ok(_)=>{}
+err(e)=>io.print("no GPU timestamps: {e.text()}")
+}
+}
+let t0=time.now()
+let z0=d.create_image(1,1,gpu.Format.Depth32F).unwrap()
+let off=d.create_image(if bench>0{1920}else{1},if bench>0{1080}else{1},gpu.Format.Rgba8).unwrap()
+let st=Shared.new(State{n:0,shown:0,failed:0,last:0,run:Run{depth:z0,dw:1,dh:1}})
+let bn=Shared.new(Bench{phase:0,done:0,ends:[],cpus:[],gpus:[],run:Run{depth:z0,dw:1,dh:1},colour:off})
+let code=window.frame_loop(|_dt|{
+if bench>0{
+run_bench(d,sc,jobs,bench,bn,t0)
+if bn.get().phase>=2*jobs.len(){
+let _w=d.wait_idle()
+d.destroy_image(bn.get().run.depth)
+d.destroy_image(off)
+cube.destroy_scene(d,scene)
+match crowd_made{
+some(c)=>crowd.destroy(d,c)
+none=>{}
+}
+d.destroy_swapchain(sc)
+d.close()
+window.close()
+}
+}else{
+let s=st.get()
 // The automatic run resizes the window once, in the middle.
-if auto>0 and f.n==auto/2{
+if auto>0 and s.n==auto/2{
 window.set_client_size(400,300)
 }
-let angle=f.n.to[F32]()*0.0872665
-let words=cube.frame_words(angle,f.width.to[F32]()/f.height.to[F32]())
-var failed=f.failed
-var shown=f.shown
-var last=f.last
-match cube.draw_frame(d,scene,words,f.colour,f.depth){
+let angle=s.n.to[F32]()*0.0872665
+let cap=auto>0 and(s.n==0 or s.n==auto/2 or s.n==auto-1)
+var failed=s.failed
+var shown=s.shown
+var last=s.last
+var run=s.run
+match swap_frame(d,sc,cube_job,angle,cap,run,t0){
 err(e)=>{
 io.print("FAILED draw: {e.text()}")
 failed+=1
 }
-ok(_)=>{
-if auto>0 and(f.n==0 or f.n==auto/2 or f.n==auto-1){
-let got=d.read_image(f.colour).unwrap()
-let want=cube.soft_frame(words,f.width,f.height)
-let r=diff(want,got)
-io.print("frame {f.n}: {f.width}x{f.height} against gpu.soft: {r.0} of {want.len()} channels differ, largest {r.1}")
-if r.1>2{
+ok(r)=>{
+run=r.run
+if r.shown{
+shown+=1
+}
+if cap and r.drawn{
+let got=if sc.format_code()==44{swap_rb(r.picture)}else{r.picture}
+let want=cube.soft_frame(r.words,r.w,r.h)
+let c=diff(want,got)
+io.print("frame {s.n}: {r.w}x{r.h} against gpu.soft: {c.0} of {want.len()} channels differ, largest {c.1}")
+if c.1>2{
 failed+=1
 }
 let sum=checksum(got)
-if f.n>0 and sum==last{
-io.print("FAILED: frame {f.n} is the same picture as the one before it")
+if s.n>0 and sum==last{
+io.print("FAILED: frame {s.n} is the same picture as the one before it")
 failed+=1
 }
 last=sum
 }
-match d.present(sc,f.colour){
-ok(true)=>shown+=1
-ok(false)=>{}
-err(e)=>{
-io.print("FAILED present: {e.text()}")
-failed+=1
 }
 }
+st.set(State{n:s.n+1,shown:shown,failed:failed,last:last,run:run})
+if auto>0 and s.n+1>=auto{
+finish_auto(d,sc,scene,st,auto)
 }
 }
-st.set(Frame{n:f.n+1,shown:shown,failed:failed,colour:f.colour,depth:f.depth,width:f.width,height:f.height,last:last})
-if auto>0 and f.n+1>=auto{
+})
+if auto==0 and bench==0{
+let s=st.get()
+let _w=d.wait_idle()
+d.destroy_image(s.run.depth)
+d.destroy_image(off)
+cube.destroy_scene(d,scene)
+d.destroy_swapchain(sc)
+d.close()
+}
+io.print("closed {code}")
+}
+/// The checks at the end of the automatic run, then the cleanup and the end of the window's loop.
+fn finish_auto(d:vulkan.Device,sc:vulkan.Swapchain,scene:cube.Scene,st:Shared[State],auto:Int)!io!gpu!ui{
+var failed=st.get().failed
+let shown=st.get().shown
 let sz=window.client_size()
 let ss=sc.size()
 io.print("frames {auto}: shown {sc.presented()}, swap chain rebuilt {sc.recreated()} times, window {sz.0}x{sz.1}, swap chain {ss.0}x{ss.1}")
@@ -8591,24 +8993,113 @@ io.print("FAILED: {failed} problems")
 io.print("window ok")
 }
 let _w=d.wait_idle()
-d.destroy_image(f.colour)
-d.destroy_image(f.depth)
+d.destroy_image(st.get().run.depth)
 cube.destroy_scene(d,scene)
 d.destroy_swapchain(sc)
 d.close()
 window.close()
 }
-})
-if auto==0{
-let f=st.get()
-let _w=d.wait_idle()
-d.destroy_image(f.colour)
-d.destroy_image(f.depth)
-cube.destroy_scene(d,scene)
-d.destroy_swapchain(sc)
-d.close()
+/// The frame times of one scene: the milliseconds from the end of the frame before to the end of the frame (the measured frames after the warm-up; the first of a batch counts from the start of the batch), their mean and spread, and the time the program spent in a frame (the acquire to
+/// the return of `end_frame`).
+fn report(name:Str,ends:List[Int],cpus:List[Int],gpus:List[Int])!io{
+var gaps:List[Int]=[]
+var cpu_total=0
+var gpu_times:List[Int]=[]
+for i in WARM..ends.len(){
+gaps.push(ends[i]/1000)
+cpu_total+=cpus[i]/1000
+if gpus[i]>=0{
+gpu_times.push(gpus[i]/1000)
 }
-io.print("closed {code}")
+}
+var gpu_text=""
+if gpu_times.len()>0{
+var gt=0
+for g in gpu_times{
+gt+=g
+}
+let gs=gpu_times.sorted()
+gpu_text="; the pass on the GPU (timestamps) {ms3(gt/gpu_times.len())} ms on average, median {ms3(gs[gs.len()/2])}, slowest {ms3(gs[gs.len()-1])}"
+}
+let n=gaps.len()
+if n==0{
+io.print("{name}: no frames")
+return
+}
+let sorted=gaps.sorted()
+var total=0
+for g in gaps{
+total+=g
+}
+let mean=total/n
+io.print("{name}: {n} frames, mean {ms3(mean)} ms ({1000000/(if mean>0{mean}else{1})} frames a second), median {ms3(sorted[n/2])}, 95th percentile {ms3(sorted[n*95/100])}, fastest {ms3(sorted[0])}, slowest {ms3(sorted[n-1])}; in the frame call {ms3(cpu_total/n)} ms on average{gpu_text}")
+}
+/// Draws `BATCH` frames of the scene of the current phase (phases 0 and 1: the cube and the 64 cubes into the swap chain; 2 and 3: into a picture of our own, 1920 by 1080, the program
+/// waiting for each), and prints the figures when the phase has had its frames.
+fn run_bench(d:vulkan.Device,sc:vulkan.Swapchain,jobs:List[Job],frames:Int,bn:Shared[Bench],t0:time.Instant)!io!gpu!time{
+var b=bn.get()
+var prev=time.now().since(t0).nanos()
+let swap=b.phase<jobs.len()
+let job=jobs[b.phase%jobs.len()]
+for _k in 0..BATCH{
+if b.phase<2*jobs.len()and b.done<frames+WARM{
+let angle=b.done.to[F32]()*0.0872665
+if swap{
+match swap_frame(d,sc,job,angle,false,b.run,t0){
+ok(r)=>{
+b=Bench{phase:b.phase,done:b.done,ends:b.ends,cpus:b.cpus,gpus:b.gpus,run:r.run,colour:b.colour}
+if r.drawn{
+var ends=b.ends
+var cpus=b.cpus
+var gpus=b.gpus
+let now=time.now().since(t0).nanos()
+ends.push(now-prev)
+prev=now
+cpus.push(r.cpu)
+gpus.push(r.gpu)
+b=Bench{phase:b.phase,done:b.done+1,ends:ends,cpus:cpus,gpus:gpus,run:b.run,colour:b.colour}
+}
+}
+err(e)=>{
+io.print("FAILED: {e.text()}")
+b=Bench{phase:2*jobs.len(),done:0,ends:[],cpus:[],gpus:[],run:b.run,colour:b.colour}
+}
+}
+}else{
+match offscreen_frame(d,job,angle,b,t0,prev){
+ok(nb)=>{
+b=nb
+prev=time.now().since(t0).nanos()
+}
+err(e)=>{
+io.print("FAILED: {e.text()}")
+b=Bench{phase:2*jobs.len(),done:0,ends:[],cpus:[],gpus:[],run:b.run,colour:b.colour}
+}
+}
+}
+}
+}
+if b.phase<2*jobs.len()and b.done>=frames+WARM{
+report("{job.name} {if swap{"into the swap chain"}else{"into a picture of our own, waited for"}} ({sc.size().0}x{sc.size().1})",b.ends,b.cpus,b.gpus)
+b=Bench{phase:b.phase+1,done:0,ends:[],cpus:[],gpus:[],run:b.run,colour:b.colour}
+}
+bn.set(b)
+}
+/// One frame of a job drawn into the picture of our own (`render` submits and waits for its fence).
+fn offscreen_frame(d:vulkan.Device,job:Job,angle:F32,b:Bench,t0:time.Instant,prev:Int)->Res[Bench,gpu.Err]!gpu!time{
+let run=fit_depth(d,b.run,b.colour.width,b.colour.height)?
+let a=time.now().since(t0).nanos()
+let words=job.words(angle,b.colour.width.to[F32]()/b.colour.height.to[F32]())
+d.write_host(job.ubs[0],0,words)?
+d.render([vulkan.ColorAtt{target:b.colour,clear:some(cube.clear_color())}],some(vulkan.DepthAtt{target:run.depth,clear:some(1.0)}),[job.draw(0,false)])?
+let e=time.now().since(t0).nanos()
+var ends=b.ends
+var cpus=b.cpus
+var gpus=b.gpus
+ends.push(e-prev)
+cpus.push(e-a)
+gpus.push(-1)
+ok(Bench{phase:b.phase,done:b.done+1,ends:ends,cpus:cpus,gpus:gpus,run:run,colour:b.colour})
 }
 @@ examples/vulkan_cube/src/main.sq (spoiled) fmt --check case.sq
 status 1
@@ -8620,37 +9111,74 @@ status 0
 -- standard output
 formatted case.sq
 -- the file
-// A lit,textured cube spinning in a window,drawn by Vulkan (`std.vulkan`,5.9g3b): the window is `std.window`,the device is opened for it (`vulkan.open_window`),the cube is drawn into
-// an image of ours and `present` blits that picture onto the swap chain and shows it. The swap chain follows a resize of the window.
+// A lit,textured cube spinning in a window,drawn by Vulkan (`std.vulkan`,5.9g3b): the window is `std.window`,the device is opened for it (`vulkan.open_window`),and each frame is drawn
+// straight into an image of the swap chain (`begin_frame`,`end_frame`; two frames are in flight,each with its own uniform buffer). The swap chain follows a resize of the window.
 //
 //     siq shader -o spv
 //     siq build src/main.sq -o cube
 //     cube spv                   a window until it is closed
 //     cube spv --auto 40         40 frames,one resize in the middle,the pictures checked against gpu.soft,then it exits
+//     cube spv --bench 300       frame times at 1920 by 1080 (a spinning cube,then 64 cubes),300 frames each,then it exits
 //
 // Without a Vulkan loader,a device that can present,or a desktop,the program prints `skip: REASON` and exits with 0.
 use std.io
 use std.fs
 use std.window
 use std.vulkan
+use std.time
 use pkg.cube
-struct Frame{
+use pkg.crowd
+/// The depth image the frames use (it follows the size of the swap chain).
+struct Run{
+depth:vulkan.Image
+dw:Int
+dh:Int
+}
+/// What a scene is for the loop: the uniform buffers of the two frame slots,the words of a frame (the angle and the aspect),and the draw for a slot (into the swap chain or a picture of our own).
+struct Job{
+name:Str
+ubs:List[vulkan.Buffer]
+words:|F32,F32|->Bytes
+draw:|Int,Bool|->vulkan.Draw
+}
+struct Drawn{
+run:Run
+shown:Bool
+drawn:Bool
+picture:Bytes
+words:Bytes
+w:Int
+h:Int
+cpu:Int
+gpu:Int
+}
+struct State{
 n:Int
 shown:Int
 failed:Int
-colour:vulkan.Image
-depth:vulkan.Image
-width:Int
-height:Int
 last:Int
+run:Run
 }
-// The size of the pictures in the automatic run,small so that `gpu.soft` can draw the same ones.
-const AUTO_W:Int=192
-const AUTO_H:Int=144
+struct Bench{
+phase:Int
+done:Int
+ends:List[Int]
+cpus:List[Int]
+gpus:List[Int]
+run:Run
+colour:vulkan.Image
+}
+// The frames drawn before the measured ones (the driver and the clocks settle),and the frames drawn each time the window's loop calls (the loop waits for the display after each call,so the
+// window keeps answering its messages while the frames themselves are not paced).
+const WARM:Int=60
+const BATCH:Int=20
 /// The number of channels that differ between two pictures and the largest difference.
 fn diff(a:Bytes,b:Bytes)->(Int,Int){
 var count=0
 var worst=0
+if a.len()!=b.len(){
+return(a.len(),1000000)
+}
 for i in 0..a.len(){
 let d=(a.byte_at(i)-b.byte_at(i)).abs()
 if d>0{
@@ -8669,15 +9197,66 @@ h=(h*31+a.byte_at(i))%1000000007
 }
 h
 }
-pub fn main()!io!gpu!fs!ui!env{
+/// A picture with its red and blue channels exchanged (the swap chain's `B8G8R8A8` order to the RGBA of `gpu.soft`).
+fn swap_rb(a:Bytes)->Bytes{
+var out:List[Int]=[]
+var i=0
+while i+3<a.len(){
+out.push(a.byte_at(i+2))
+out.push(a.byte_at(i+1))
+out.push(a.byte_at(i))
+out.push(a.byte_at(i+3))
+i+=4
+}
+Bytes.of(out)
+}
+/// Milliseconds with three decimals from microseconds.
+fn ms3(us:Int)->Str{
+let frac=us%1000
+let pad=if frac<10{"00"}else if frac<100{"0"}else{""}
+"{us/1000}.{pad}{frac}"
+}
+fn fit_depth(d:vulkan.Device,run:Run,w:Int,h:Int)->Res[Run,gpu.Err]!gpu{
+if run.dw==w and run.dh==h{
+return ok(run)
+}
+d.wait_idle()?
+d.destroy_image(run.depth)
+let z=d.create_image(w,h,gpu.Format.Depth32F)?
+ok(Run{depth:z,dw:w,dh:h})
+}
+/// One frame of a job drawn straight into the swap chain: the words of the frame go to the buffer of the frame's slot (free,as `begin_frame` waited for the frame that used it),then `end_frame`
+/// draws and presents. `cpu` is the time from the acquire to the return of `end_frame`,in nanoseconds.
+fn swap_frame(d:vulkan.Device,sc:vulkan.Swapchain,job:Job,angle:F32,cap:Bool,run:Run,t0:time.Instant)->Res[Drawn,gpu.Err]!gpu!time{
+let begun=d.begin_frame(sc)?
+match begun{
+none=>ok(Drawn{run:run,shown:false,drawn:false,picture:Bytes.of([]),words:Bytes.of([]),w:0,h:0,cpu:0,gpu:-1})
+some(fr)=>{
+let a=time.now().since(t0).nanos()
+// The time the pass of the frame before in this slot took on the GPU (its fence was waited for in `begin_frame`).
+let gpu=d.gpu_time_ns(sc,fr.slot)?.unwrap_or(-1)
+let run2=fit_depth(d,run,fr.width,fr.height)?
+let words=job.words(angle,fr.width.to[F32]()/fr.height.to[F32]())
+d.write_host(job.ubs[fr.slot],0,words)?
+let sh=d.end_frame(sc,fr,cube.clear_color(),some(run2.depth),[job.draw(fr.slot,true)],cap)?
+let b=time.now().since(t0).nanos()
+ok(Drawn{run:run2,shown:sh.shown,drawn:true,picture:sh.picture,words:words,w:fr.width,h:fr.height,cpu:b-a,gpu:gpu})
+}
+}
+}
+pub fn main()!io!gpu!fs!ui!env!time{
 let dir=if arg(0)!=""{arg(0)}else{"spv"}
 let auto=if arg(1)=="--auto"{arg(2).parse_int().unwrap_or(40)}else{0}
-match window.open("Siqod: Vulkan cube",480,320){
+let bench=if arg(1)=="--bench"{arg(2).parse_int().unwrap_or(300)}else{0}
+match window.open("Siqod: Vulkan cube",if auto>0{64}else{480},if auto>0{48}else{320}){
 err(e)=>{
 io.print("skip: no window: {e}")
 return
 }
 ok(_)=>{}
+}
+if bench>0{
+window.set_client_size(1920,1080)
 }
 match vulkan.open_window(window.native_handle()){
 err(e)=>{
@@ -8685,13 +9264,13 @@ io.print("skip: {e.text()}")
 window.close()
 return
 }
-ok(d)=>cube_in_window(d,dir,auto)
+ok(d)=>cube_in_window(d,dir,auto,bench)
 }
 }
-fn cube_in_window(d:vulkan.Device,dir:Str,auto:Int)!io!gpu!fs!ui{
+fn cube_in_window(d:vulkan.Device,dir:Str,auto:Int,bench:Int)!io!gpu!fs!ui!time{
 io.print("device: {d.describe()}")
 let size=window.client_size()
-let sc=match d.create_swapchain(size.0,size.1,true){
+let sc=match d.create_swapchain(size.0,size.1,bench==0){
 ok(s)=>s
 err(e)=>{
 io.print("FAILED: {e.text()}")
@@ -8701,7 +9280,7 @@ panic("swapchain")
 }
 }
 io.print("swapchain: {sc.size().0}x{sc.size().1},{sc.image_count()} images,format {sc.format_code()}")
-let scene=match cube.make_scene(d,dir){
+let scene=match cube.make_scene(d,dir,some(sc)){
 ok(s)=>s
 err(e)=>{
 io.print("FAILED: {e.text()}")
@@ -8711,63 +9290,105 @@ window.close()
 panic("scene")
 }
 }
-let w0=if auto>0{AUTO_W}else{size.0}
-let h0=if auto>0{AUTO_H}else{size.1}
-let c0=d.create_image(w0,h0,gpu.Format.Rgba8).unwrap()
-let z0=d.create_image(w0,h0,gpu.Format.Depth32F).unwrap()
-let st=Shared.new(Frame{n:0,shown:0,failed:0,colour:c0,depth:z0,width:w0,height:h0,last:0})
-let code=window.frame_loop(|_dt|{
-var f=st.get()
-// The pictures follow the window in the interactive run (after the device is idle: the last picture may still be read by the blit).
-let now=window.client_size()
-if auto==0 and now.0>0 and now.1>0 and(now.0!=f.width or now.1!=f.height){
-let _w=d.wait_idle()
-d.destroy_image(f.colour)
-d.destroy_image(f.depth)
-f=Frame{n:f.n,shown:f.shown,failed:f.failed,colour:d.create_image(now.0,now.1,gpu.Format.Rgba8).unwrap(),depth:d.create_image(now.0,now.1,gpu.Format.Depth32F).unwrap(),width:now.0,height:now.1,last:f.last}
+let cube_job=Job{name:"cube",ubs:scene.ubs,words:|a:F32,r:F32|cube.frame_words(a,r),draw:|slot:Int,swap:Bool|cube.draw_of(scene,slot,swap)}
+var jobs:List[Job]=[cube_job]
+var crowd_made:Opt[crowd.Crowd]=none
+if bench>0{
+match crowd.make(d,dir,some(sc)){
+ok(c)=>{
+crowd_made=some(c)
+jobs.push(Job{name:"64 cubes",ubs:c.mvps,words:|a:F32,r:F32|crowd.mvp_bytes(a,r),draw:|slot:Int,swap:Bool|crowd.draw_of(c,slot,swap)})
 }
+err(e)=>io.print("FAILED: {e.text()}")
+}
+}
+if bench>0{
+match d.enable_timing(sc){
+ok(_)=>{}
+err(e)=>io.print("no GPU timestamps: {e.text()}")
+}
+}
+let t0=time.now()
+let z0=d.create_image(1,1,gpu.Format.Depth32F).unwrap()
+let off=d.create_image(if bench>0{1920}else{1},if bench>0{1080}else{1},gpu.Format.Rgba8).unwrap()
+let st=Shared.new(State{n:0,shown:0,failed:0,last:0,run:Run{depth:z0,dw:1,dh:1}})
+let bn=Shared.new(Bench{phase:0,done:0,ends:[],cpus:[],gpus:[],run:Run{depth:z0,dw:1,dh:1},colour:off})
+let code=window.frame_loop(|_dt|{
+if bench>0{
+run_bench(d,sc,jobs,bench,bn,t0)
+if bn.get().phase>=2*jobs.len(){
+let _w=d.wait_idle()
+d.destroy_image(bn.get().run.depth)
+d.destroy_image(off)
+cube.destroy_scene(d,scene)
+match crowd_made{
+some(c)=>crowd.destroy(d,c)
+none=>{}
+}
+d.destroy_swapchain(sc)
+d.close()
+window.close()
+}
+}else{
+let s=st.get()
 // The automatic run resizes the window once,in the middle.
-if auto>0 and f.n==auto/2{
+if auto>0 and s.n==auto/2{
 window.set_client_size(400,300)
 }
-let angle=f.n.to[F32]()*0.0872665
-let words=cube.frame_words(angle,f.width.to[F32]()/f.height.to[F32]())
-var failed=f.failed
-var shown=f.shown
-var last=f.last
-match cube.draw_frame(d,scene,words,f.colour,f.depth){
+let angle=s.n.to[F32]()*0.0872665
+let cap=auto>0 and(s.n==0 or s.n==auto/2 or s.n==auto-1)
+var failed=s.failed
+var shown=s.shown
+var last=s.last
+var run=s.run
+match swap_frame(d,sc,cube_job,angle,cap,run,t0){
 err(e)=>{
 io.print("FAILED draw: {e.text()}")
 failed+=1
 }
-ok(_)=>{
-if auto>0 and(f.n==0 or f.n==auto/2 or f.n==auto-1){
-let got=d.read_image(f.colour).unwrap()
-let want=cube.soft_frame(words,f.width,f.height)
-let r=diff(want,got)
-io.print("frame {f.n}: {f.width}x{f.height} against gpu.soft: {r.0} of {want.len()} channels differ,largest {r.1}")
-if r.1>2{
+ok(r)=>{
+run=r.run
+if r.shown{
+shown+=1
+}
+if cap and r.drawn{
+let got=if sc.format_code()==44{swap_rb(r.picture)}else{r.picture}
+let want=cube.soft_frame(r.words,r.w,r.h)
+let c=diff(want,got)
+io.print("frame {s.n}: {r.w}x{r.h} against gpu.soft: {c.0} of {want.len()} channels differ,largest {c.1}")
+if c.1>2{
 failed+=1
 }
 let sum=checksum(got)
-if f.n>0 and sum==last{
-io.print("FAILED: frame {f.n} is the same picture as the one before it")
+if s.n>0 and sum==last{
+io.print("FAILED: frame {s.n} is the same picture as the one before it")
 failed+=1
 }
 last=sum
 }
-match d.present(sc,f.colour){
-ok(true)=>shown+=1
-ok(false)=>{}
-err(e)=>{
-io.print("FAILED present: {e.text()}")
-failed+=1
 }
 }
+st.set(State{n:s.n+1,shown:shown,failed:failed,last:last,run:run})
+if auto>0 and s.n+1>=auto{
+finish_auto(d,sc,scene,st,auto)
 }
 }
-st.set(Frame{n:f.n+1,shown:shown,failed:failed,colour:f.colour,depth:f.depth,width:f.width,height:f.height,last:last})
-if auto>0 and f.n+1>=auto{
+})
+if auto==0 and bench==0{
+let s=st.get()
+let _w=d.wait_idle()
+d.destroy_image(s.run.depth)
+d.destroy_image(off)
+cube.destroy_scene(d,scene)
+d.destroy_swapchain(sc)
+d.close()
+}
+io.print("closed {code}")
+}
+/// The checks at the end of the automatic run,then the cleanup and the end of the window's loop.
+fn finish_auto(d:vulkan.Device,sc:vulkan.Swapchain,scene:cube.Scene,st:Shared[State],auto:Int)!io!gpu!ui{
+var failed=st.get().failed
+let shown=st.get().shown
 let sz=window.client_size()
 let ss=sc.size()
 io.print("frames {auto}: shown {sc.presented()},swap chain rebuilt {sc.recreated()} times,window {sz.0}x{sz.1},swap chain {ss.0}x{ss.1}")
@@ -8811,24 +9432,113 @@ io.print("FAILED: {failed} problems")
 io.print("window ok")
 }
 let _w=d.wait_idle()
-d.destroy_image(f.colour)
-d.destroy_image(f.depth)
+d.destroy_image(st.get().run.depth)
 cube.destroy_scene(d,scene)
 d.destroy_swapchain(sc)
 d.close()
 window.close()
 }
-})
-if auto==0{
-let f=st.get()
-let _w=d.wait_idle()
-d.destroy_image(f.colour)
-d.destroy_image(f.depth)
-cube.destroy_scene(d,scene)
-d.destroy_swapchain(sc)
-d.close()
+/// The frame times of one scene: the milliseconds from the end of the frame before to the end of the frame (the measured frames after the warm-up; the first of a batch counts from the start of the batch),their mean and spread,and the time the program spent in a frame (the acquire to
+/// the return of `end_frame`).
+fn report(name:Str,ends:List[Int],cpus:List[Int],gpus:List[Int])!io{
+var gaps:List[Int]=[]
+var cpu_total=0
+var gpu_times:List[Int]=[]
+for i in WARM..ends.len(){
+gaps.push(ends[i]/1000)
+cpu_total+=cpus[i]/1000
+if gpus[i]>=0{
+gpu_times.push(gpus[i]/1000)
 }
-io.print("closed {code}")
+}
+var gpu_text=""
+if gpu_times.len()>0{
+var gt=0
+for g in gpu_times{
+gt+=g
+}
+let gs=gpu_times.sorted()
+gpu_text="; the pass on the GPU (timestamps) {ms3(gt/gpu_times.len())} ms on average,median {ms3(gs[gs.len()/2])},slowest {ms3(gs[gs.len()-1])}"
+}
+let n=gaps.len()
+if n==0{
+io.print("{name}: no frames")
+return
+}
+let sorted=gaps.sorted()
+var total=0
+for g in gaps{
+total+=g
+}
+let mean=total/n
+io.print("{name}: {n} frames,mean {ms3(mean)} ms ({1000000/(if mean>0{mean}else{1})} frames a second),median {ms3(sorted[n/2])},95th percentile {ms3(sorted[n*95/100])},fastest {ms3(sorted[0])},slowest {ms3(sorted[n-1])}; in the frame call {ms3(cpu_total/n)} ms on average{gpu_text}")
+}
+/// Draws `BATCH` frames of the scene of the current phase (phases 0 and 1: the cube and the 64 cubes into the swap chain; 2 and 3: into a picture of our own,1920 by 1080,the program
+/// waiting for each),and prints the figures when the phase has had its frames.
+fn run_bench(d:vulkan.Device,sc:vulkan.Swapchain,jobs:List[Job],frames:Int,bn:Shared[Bench],t0:time.Instant)!io!gpu!time{
+var b=bn.get()
+var prev=time.now().since(t0).nanos()
+let swap=b.phase<jobs.len()
+let job=jobs[b.phase%jobs.len()]
+for _k in 0..BATCH{
+if b.phase<2*jobs.len()and b.done<frames+WARM{
+let angle=b.done.to[F32]()*0.0872665
+if swap{
+match swap_frame(d,sc,job,angle,false,b.run,t0){
+ok(r)=>{
+b=Bench{phase:b.phase,done:b.done,ends:b.ends,cpus:b.cpus,gpus:b.gpus,run:r.run,colour:b.colour}
+if r.drawn{
+var ends=b.ends
+var cpus=b.cpus
+var gpus=b.gpus
+let now=time.now().since(t0).nanos()
+ends.push(now-prev)
+prev=now
+cpus.push(r.cpu)
+gpus.push(r.gpu)
+b=Bench{phase:b.phase,done:b.done+1,ends:ends,cpus:cpus,gpus:gpus,run:b.run,colour:b.colour}
+}
+}
+err(e)=>{
+io.print("FAILED: {e.text()}")
+b=Bench{phase:2*jobs.len(),done:0,ends:[],cpus:[],gpus:[],run:b.run,colour:b.colour}
+}
+}
+}else{
+match offscreen_frame(d,job,angle,b,t0,prev){
+ok(nb)=>{
+b=nb
+prev=time.now().since(t0).nanos()
+}
+err(e)=>{
+io.print("FAILED: {e.text()}")
+b=Bench{phase:2*jobs.len(),done:0,ends:[],cpus:[],gpus:[],run:b.run,colour:b.colour}
+}
+}
+}
+}
+}
+if b.phase<2*jobs.len()and b.done>=frames+WARM{
+report("{job.name} {if swap{"into the swap chain"}else{"into a picture of our own,waited for"}} ({sc.size().0}x{sc.size().1})",b.ends,b.cpus,b.gpus)
+b=Bench{phase:b.phase+1,done:0,ends:[],cpus:[],gpus:[],run:b.run,colour:b.colour}
+}
+bn.set(b)
+}
+/// One frame of a job drawn into the picture of our own (`render` submits and waits for its fence).
+fn offscreen_frame(d:vulkan.Device,job:Job,angle:F32,b:Bench,t0:time.Instant,prev:Int)->Res[Bench,gpu.Err]!gpu!time{
+let run=fit_depth(d,b.run,b.colour.width,b.colour.height)?
+let a=time.now().since(t0).nanos()
+let words=job.words(angle,b.colour.width.to[F32]()/b.colour.height.to[F32]())
+d.write_host(job.ubs[0],0,words)?
+d.render([vulkan.ColorAtt{target:b.colour,clear:some(cube.clear_color())}],some(vulkan.DepthAtt{target:run.depth,clear:some(1.0)}),[job.draw(0,false)])?
+let e=time.now().since(t0).nanos()
+var ends=b.ends
+var cpus=b.cpus
+var gpus=b.gpus
+ends.push(e-prev)
+cpus.push(e-a)
+gpus.push(-1)
+ok(Bench{phase:b.phase,done:b.done+1,ends:ends,cpus:cpus,gpus:gpus,run:run,colour:b.colour})
 }
 @@ compiler/tests/diag/attrs_broken.sq (as is) fmt --check case.sq
 status 1

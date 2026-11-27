@@ -2553,6 +2553,12 @@ fn vkc_present(f:Ptr[U8],queue:Ptr[U8],info:Ptr[U8])->I32
 fn vkc_reset_fences(f:Ptr[U8],dev:Ptr[U8],count:U32,fences:Ptr[U64])->I32
 @fnptr
 fn vkc_cmd_blit(f:Ptr[U8],cmd:Ptr[U8],src:U64,src_layout:U32,dst:U64,dst_layout:U32,count:U32,regions:Ptr[U8],filter:U32)
+@fnptr
+fn vkc_cmd_reset_queries(f:Ptr[U8],cmd:Ptr[U8],pool:U64,first:U32,count:U32)
+@fnptr
+fn vkc_cmd_timestamp(f:Ptr[U8],cmd:Ptr[U8],stage:U32,pool:U64,query:U32)
+@fnptr
+fn vkc_query_results(f:Ptr[U8],dev:Ptr[U8],pool:U64,first:U32,count:U32,size:U64,data:Ptr[U8],stride:U64,flags:U32)->I32
 }
 /// What a swap chain is at the moment: its handle, size and format, the images the driver made, and the synchronisation of two frames in flight (an acquire semaphore, a fence and a
 /// command buffer for each frame, a semaphore for each image that tells the presentation engine the blit is done).
@@ -2608,6 +2614,9 @@ pub struct Swapchain{
 pub vsync:Bool
 st:Shared[vulkan.SwapState]
 dr:Shared[vulkan.SwapDraw]
+/// The query pool of the GPU timestamps (`d.enable_timing`), 0 for none, and the frame slots (bit 0 and 1) whose queries a frame has written.
+tm:Shared[U64]
+tw:Shared[Int]
 }
 impl vulkan.Swapchain{
 /// The size of the swap chain's images, which is the window's client size when it was made or last rebuilt.
@@ -2985,7 +2994,7 @@ if self.surface==0{
 return err(vulkan.fail("VK060","this device was not opened for a window (vulkan.open_window)"))
 }
 let st=self.build_swap(width,height,vsync,0,0,0,0)?
-ok(vulkan.Swapchain{vsync:vsync,st:Shared.new(st),dr:Shared.new(vulkan.SwapDraw{handle:0,views:[],pass:0,pass_depth:0,fbs:[],fb_depth:0})})
+ok(vulkan.Swapchain{vsync:vsync,st:Shared.new(st),dr:Shared.new(vulkan.SwapDraw{handle:0,views:[],pass:0,pass_depth:0,fbs:[],fb_depth:0}),tm:Shared.new(0),tw:Shared.new(0)})
 }
 /// Waits until the queue has finished everything submitted (a picture still being presented or blitted may be using an image about to be destroyed).
 pub fn wait_idle(self)->Res[Unit,gpu.Err]!gpu{
@@ -3000,7 +3009,60 @@ let _r=vkc_wait_idle(self.fns.wait_idle,self.dev)
 let st=sc.st.get()
 self.drop_draw(sc.dr.get())
 sc.dr.set(vulkan.SwapDraw{handle:0,views:[],pass:0,pass_depth:0,fbs:[],fb_depth:0})
+if sc.tm.get()!=0{
+self.destroy_handle("vkDestroyQueryPool",sc.tm.get())
+sc.tm.set(0)
+}
 self.drop_swap(st.handle,st.acquire,st.done,st.fences,st.cmds)
+}
+}
+/// Makes the swap chain's frames take GPU timestamps: from then on `end_frame` writes the time at the start and at the end of its pass (two queries for each frame slot), and
+/// `d.gpu_time_ns(sc, slot)` reads what the frame of that slot before took. `VK068` where the queue has no timestamps.
+pub fn enable_timing(self,sc:vulkan.Swapchain)->Res[Unit,gpu.Err]!gpu{
+unsafe{
+if self.timestamp_bits==0{
+return err(vulkan.fail("VK068","the queue family has no timestamps"))
+}
+if sc.tm.get()!=0{
+return ok(())
+}
+let nul:Ptr[U8]=Ptr.null()
+let ci=ffi.Image.new(32)
+ci.set_u32(0,11)
+ci.set_u32(20,2)
+ci.set_u32(24,4)
+let out:Ptr[U64]=Ptr.alloc(1)
+out.write(0)
+let r=vkc_create(self.f("vkCreateQueryPool")?,self.dev,ci.ptr(),nul,out)
+let pool=out.read()
+out.free()
+ci.free()
+vulkan.check(r,"vkCreateQueryPool")?
+sc.tm.set(pool)
+ok(())
+}
+}
+/// The time the pass of the frame that last used `slot` took on the GPU, in nanoseconds (`timestamp_period` is applied); `none` when timing is not enabled or the frame is not finished
+/// (call it after `begin_frame` returned that slot: the frame before is over then). The first timestamp is written at the top of the pipe, which the acquire semaphore does not hold back, so the
+/// time can include a wait for the image.
+pub fn gpu_time_ns(self,sc:vulkan.Swapchain,slot:Int)->Res[Opt[Int],gpu.Err]!gpu{
+unsafe{
+let pool=sc.tm.get()
+if pool==0 or (sc.tw.get()&(1<<slot))==0{
+return ok(none)
+}
+let data=ffi.Image.new(16)
+let r=vkc_query_results(self.f("vkGetQueryPoolResults")?,self.dev,pool,(2*slot).to[U32](),2,16,data.ptr(),8,1)
+let t0=data.u64(0)
+let t1=data.u64(8)
+data.free()
+if r==1{
+return ok(none)
+}
+vulkan.check(r,"vkGetQueryPoolResults")?
+let mask=if self.timestamp_bits>=64{-1}else{(1<<self.timestamp_bits)-1}
+let ticks=(t1.to[Int]()-t0.to[Int]())&mask
+ok(some((ticks.to[Float]()*self.timestamp_period.to[Float]()).to[Int]()))
 }
 }
 /// Destroys the framebuffers, the render pass and the views of a swap chain's drawing state (the queue is idle).
@@ -3355,12 +3417,21 @@ cv.set_f32(16,1.0)
 let sampled=vulkan.Device.sampled_images(draws)
 let cmd=self.begin_commands()?
 self.to_sampled(cmd,sampled)?
+let tpool=sc.tm.get()
+if tpool!=0{
+vkc_cmd_reset_queries(self.f("vkCmdResetQueryPool")?,cmd,tpool,(2*frame.slot).to[U32](),2)
+vkc_cmd_timestamp(self.f("vkCmdWriteTimestamp")?,cmd,1,tpool,(2*frame.slot).to[U32]())
+sc.tw.set(sc.tw.get()|(1<<frame.slot))
+}
 let bi:Ptr[vulkan.PassBegin]=Ptr.alloc(1)
 bi.write(vulkan.PassBegin{stype:43,next:nul,pass:dr.pass,framebuffer:dr.fbs[frame.index],x:0,y:0,w:st.width.to[U32](),h:st.height.to[U32](),clear_count:total.to[U32](),clears:cv.ptr()})
 vkc_cmd_begin_pass(self.f("vkCmdBeginRenderPass")?,cmd,Ptr.from_addr(bi.addr()),0)
 bi.free()
 let res=self.record_draws(cmd,st.width,st.height,draws)
 vkc_cmd_end_pass(self.f("vkCmdEndRenderPass")?,cmd)
+if tpool!=0{
+vkc_cmd_timestamp(self.f("vkCmdWriteTimestamp")?,cmd,8192,tpool,(2*frame.slot+1).to[U32]())
+}
 cv.free()
 match res{
 err(e)=>{
