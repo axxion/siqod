@@ -1,0 +1,336 @@
+// The page for tests (5.5e4, `std.web_fake`): what the fake does with the functions of `std.web`, one thing at a time. `siq test basics.sq`.
+use std.web
+use std.web_task
+
+fn add(parent: web.Element, tag: Str, id: Str) -> web.Element !web {
+    let e = web.create(tag)
+    e.set_attr("id", id)
+    parent.append(e)
+    e
+}
+
+test "the page starts as the one siq builds, and the tree answers selectors and markup" {
+    let pg = web.fake()
+    with web = pg {
+        assert pg.exists("#app") and pg.exists("main#app") and pg.exists("body > main") and pg.exists("p#siq-status")
+        assert not pg.exists("#nothing")
+        let list = add(web.body(), "ul", "list")
+        for i in 0..3 {
+            let li = web.create("li")
+            li.set_attr("class", "item k{i}")
+            li.set_text("n{i}")
+            list.append(li)
+        }
+        assert pg.count("li") == 3 and pg.count("ul > li.item") == 3 and pg.count("body li") == 3 and pg.count("li.k1, li.k2") == 2
+        assert pg.count("[id=list]") == 1 and pg.count("li[class]") == 3
+        assert pg.text("li.k2") == "n2" and pg.text("#list") == "n0n1n2"
+        // An element not yet in the page is found only by its handle; moving and removing change the tree.
+        let loose = web.create("div")
+        loose.set_attr("id", "loose")
+        assert not pg.exists("#loose")
+        list.append(loose)
+        assert pg.exists("ul #loose")
+        loose.remove()
+        assert not pg.exists("#loose")
+        list.clear()
+        assert pg.count("li") == 0
+        list.set_style("color", "red")
+        list.set_style("--accent", "#fff")
+        assert pg.style("#list", "color") == "red"
+        assert pg.attr("#list", "style").unwrap() == "color: red; --accent: #fff;"
+        assert web.query("#list").unwrap().attr("style").is_some() and web.query("#list").unwrap().attr("nothing").is_none()
+        assert pg.dump().contains("<ul id=\"list\" style=\"color: red; --accent: #fff;\"></ul>")
+        web.set_title("a page")
+        assert pg.title() == "a page" and pg.dump().contains("<title>a page</title>")
+        let input = add(web.body(), "input", "box")
+        input.set_prop("value", "typed")
+        assert input.get_prop("value") == "typed" and input.get_prop("checked") == "false" and input.get_prop("tagName") == "INPUT"
+        assert pg.prop("#box", "value") == "typed"
+        // The text of an element: the text it was set to, then its children's.
+        let outer = add(web.body(), "div", "outer")
+        outer.set_text("a")
+        let _inner = add(outer, "span", "inner")
+        web.query("#inner").unwrap().set_text("b")
+        assert outer.text() == "ab"
+        outer.set_text("c")
+        assert not pg.exists("#inner") and outer.text() == "c"
+    }
+}
+
+test "timers run in the order of their times on a clock only the test moves" {
+    let pg = web.fake()
+    with web = pg {
+        let log: Shared[List[Str]] = Shared.new([])
+        let say = |s: Str| log.update(|v| {
+            var w = v
+            w.push(s)
+            w
+        })
+        let _a = web.set_timeout(30, || say("30"))
+        let _b = web.set_timeout(10, || say("10"))
+        let cancelled = web.set_timeout(20, || say("never"))
+        web.clear_timer(cancelled)
+        let ticks = web.set_interval(25, || say("tick"))
+        let _c = web.set_timeout(0, || say("0"))
+        assert pg.now() == 0 and web.now() == 0 and log.get().is_empty()
+        pg.advance(0)
+        assert log.get() == ["0"]
+        pg.advance(29)
+        assert log.get() == ["0", "10", "tick"] and web.now() == 29
+        pg.advance(1)
+        assert log.get() == ["0", "10", "tick", "30"]
+        pg.advance(50)
+        assert log.get() == ["0", "10", "tick", "30", "tick", "tick"]
+        web.clear_timer(ticks)
+        pg.advance(1000)
+        assert log.get().len() == 6 and pg.pending() == 0 and pg.now() == 1080
+    }
+}
+
+test "frames come at the display's rate, a frame loop gets the seconds between them, and one-shot handlers give their slots back" {
+    let pg = web.fake()
+    with web = pg {
+        let seen: Shared[List[Str]] = Shared.new([])
+        let _f = web.request_frame(|| seen.update(|v| {
+            var w = v
+            w.push("once {web.frame_time().fixed(1)}")
+            w
+        }))
+        let n: Shared[Int] = Shared.new(0)
+        let loop_id: Shared[Int] = Shared.new(0)
+        let id = web.frame_loop(|dt| {
+            n.update(|v| v + 1)
+            seen.update(|v| {
+                var w = v
+                w.push("loop {dt.fixed(4)} {web.frame_time().fixed(1)}")
+                w
+            })
+            if n.get() == 3 {
+                web.clear_timer(loop_id.get())
+            }
+        })
+        loop_id.set(id)
+        assert web.handler_slots() == 2
+        pg.frames(5)
+        assert seen.get() == ["once 16.7", "loop 0.0000 16.7", "loop 0.0167 33.3", "loop 0.0167 50.0"]
+        assert web.handler_slots() == 1 and pg.pending() == 0
+        // The frames a second can be changed.
+        pg.set_frame_rate(30)
+        let _g = web.request_frame(|| seen.update(|v| {
+            var w = v
+            w.push("slow {web.frame_time().fixed(1)}")
+            w
+        }))
+        pg.frame()
+        assert seen.get().last().unwrap() == "slow 100.0"
+    }
+}
+
+test "events go up from the element to the document and the window, in the order of the listeners, and a handler can stop the default" {
+    let pg = web.fake()
+    with web = pg {
+        let log: Shared[List[Str]] = Shared.new([])
+        let say = |s: Str| log.update(|v| {
+            var w = v
+            w.push(s)
+            w
+        })
+        let outer = add(web.body(), "div", "outer")
+        let inner = add(outer, "button", "inner")
+        inner.on("click", || say("inner {web.event_str("type")}"))
+        outer.on("click", || say("outer"))
+        web.body().on("click", || say("body"))
+        web.document_on("click", || say("document"))
+        web.window_on("click", || {
+            say("window")
+            web.prevent_default()
+        })
+        inner.on("blur", || say("blur"))
+        web.window_on("blur", || say("window blur"))
+        let default_kept = pg.dispatch("#inner", web_fake.event("click"))
+        assert log.get() == ["inner click", "outer", "body", "document", "window"] and not default_kept
+        // A click of a person is the whole sequence; the keys go to the element in focus, else the body.
+        let types: Shared[List[Str]] = Shared.new([])
+        for kind in ["pointerdown", "mousedown", "pointerup", "mouseup", "click"] {
+            web.window_on(kind, || types.update(|v| {
+                var w = v
+                w.push(web.event_str("type"))
+                w
+            }))
+        }
+        let _c = pg.click("#inner")
+        assert types.get() == ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]
+        let keys: Shared[List[Str]] = Shared.new([])
+        web.window_on("keydown", || keys.update(|v| {
+            var w = v
+            w.push("{web.event_key()}/{web.event_code()}/{web.event_int("ctrlKey")}")
+            w
+        }))
+        inner.on("keydown", || keys.update(|v| {
+            var w = v
+            w.push("inner")
+            w
+        }))
+        let _k1 = pg.key_down("a")
+        inner.focus()
+        let _k2 = pg.key_down("5")
+        let _k3 = pg.key_down(" ")
+        assert keys.get() == ["a/KeyA/0", "inner", "5/Digit5/0", "inner", " /Space/0"]
+        // Events that do not bubble stay at their element; a listener on an element that is not in the page hears nothing.
+        log.set([])
+        let _b = pg.dispatch("#inner", web_fake.event("blur"))
+        assert log.get() == ["blur", "window blur"]
+        // Outside a handler an event has nothing.
+        assert web.event_int("clientX") == 0 and web.event_key() == "" and web.event_x() == 0.0
+    }
+}
+
+test "fetch answers as scripted, after its latency, and an unanswered address fails as the network does" {
+    let pg = web.fake()
+    with web = pg {
+        pg.answer("/api/*", 200, "any")
+        pg.answer("/api/one", 201, "one")
+        pg.answer_with("/echo", |method, body| web.Response { status: 200, body: "{method}:{body}" })
+        let log: Shared[List[Str]] = Shared.new([])
+        let say = |s: Str| log.update(|v| {
+            var w = v
+            w.push(s)
+            w
+        })
+        web.fetch("/api/one", |r| say("{r.status} {r.body}"))
+        web.fetch("/api/two", |r| say("{r.status} {r.body}"))
+        web.send("POST", "/echo", "hello", |r| say("{r.status} {r.body}"))
+        web.fetch("/nowhere", |r| say("{r.status} {r.body}"))
+        assert log.get().is_empty() and web.handler_slots() == 4
+        pg.settle()
+        assert log.get() == ["201 one", "200 any", "200 POST:hello", "0 no answer scripted for GET /nowhere"] and web.handler_slots() == 0
+        assert pg.requests() == ["GET /api/one", "GET /api/two", "POST /echo hello", "GET /nowhere"]
+        pg.set_latency(50)
+        web.fetch("/api/one", |r| say("late {r.status}"))
+        pg.advance(49)
+        assert log.get().len() == 4
+        pg.advance(1)
+        assert log.get().last().unwrap() == "late 201"
+    }
+}
+
+test "storage, the address and the history behave as a page's" {
+    let pg = web.fake()
+    with web = pg {
+        pg.set_location("http://localhost/app/page.html?x=1")
+        pg.set_storage("kept", "yes")
+        assert web.storage_get("kept") == some("yes") and web.storage_get("absent").is_none()
+        web.storage_set("a", "1")
+        web.storage_remove("kept")
+        assert pg.storage("a") == some("1") and pg.storage("kept").is_none()
+        assert web.location() == "http://localhost/app/page.html?x=1"
+        web.push_state("?level=3")
+        assert web.location() == "http://localhost/app/page.html?level=3"
+        web.push_state("/other")
+        assert web.location() == "http://localhost/other"
+        web.replace_state("sub/file.html")
+        assert web.location() == "http://localhost/sub/file.html"
+        assert pg.history() == ["http://localhost/app/page.html?x=1", "http://localhost/app/page.html?level=3", "http://localhost/sub/file.html"]
+        web.log("hello")
+        web.error("bad")
+        assert pg.console() == ["log: hello", "error: bad"]
+    }
+}
+
+test "a canvas keeps the pixels put on it, clipped, and follows its size when it is asked to" {
+    let pg = web.fake()
+    with web = pg {
+        let cv = web.canvas(4, 3)
+        cv.set_attr("id", "cv")
+        web.body().append(cv)
+        assert pg.canvas_size("#cv") == (4, 3) and pg.canvas("#cv").unwrap().len() == 12 and pg.canvas("#none").is_none()
+        var block: Buf[U32] = Buf.new(6)
+        for i in 0..6 {
+            block[i] = (i + 1).to[U32]()
+        }
+        // 3 by 2 at (-1, 1): the first column falls off the left edge.
+        cv.put_pixels(block, 3, 2, -1, 1)
+        let px = pg.canvas("#cv").unwrap()
+        assert px.to_list().map(|p| p.to[Int]()) == [0, 0, 0, 0, 2, 3, 0, 0, 5, 6, 0, 0]
+        assert pg.canvas_puts("#cv") == 1
+        // A picture that is the canvas replaces it, and the canvas that follows its box takes the device pixels first.
+        pg.set_scale(2.0)
+        cv.set_style("width", "10px")
+        cv.set_style("height", "5px")
+        cv.follow_client_size(|| {
+            let (dw, dh) = web.event_device_size()
+            let (w, h) = web.event_size()
+            web.log("{w.fixed(0)}x{h.fixed(0)} {dw}x{dh}")
+        })
+        pg.settle()
+        assert pg.canvas_size("#cv") == (20, 10) and pg.console() == ["log: 10x5 20x10"]
+        pg.resize_element("#cv", 12.0, 5.0)
+        assert pg.canvas_size("#cv") == (24, 10) and pg.console().len() == 2
+    }
+}
+
+test "the clipboard, media queries, the window and fullscreen answer the way a page's do" {
+    let pg = web.fake()
+    with web = pg {
+        let log: Shared[List[Str]] = Shared.new([])
+        let say = |s: Str| log.update(|v| {
+            var w = v
+            w.push(s)
+            w
+        })
+        assert web.color_scheme() == "light" and not web.media_matches("(max-width: 600px)")
+        web.on_color_scheme(|| say("scheme {web.color_scheme()}"))
+        pg.set_color_scheme("dark")
+        pg.set_color_scheme("dark")
+        pg.set_media("(max-width: 600px)", true)
+        assert log.get() == ["scheme dark"] and web.media_matches("(max-width: 600px)")
+        web.window_on("resize", || say("resize {web.window_size().0}"))
+        pg.resize_window(800, 600)
+        assert web.window_size() == (800, 600) and log.get().last().unwrap() == "resize 800" and web.screen_size() == (1920, 1080)
+        web.clipboard_write("copied", |c| say("write {c.ok}"))
+        web.clipboard_read(|c| say("read {c.ok} {c.text}"))
+        assert pg.clipboard() == "copied" and log.get().len() == 2
+        pg.settle()
+        assert log.get()[2..4] == ["write true", "read true copied"]
+        pg.allow_clipboard(false)
+        web.clipboard_read(|c| say("denied {c.ok} {c.text.len()}"))
+        pg.settle()
+        assert log.get().last().unwrap() == "denied false 0"
+        // Fullscreen and the pointer lock are granted to a person's gesture only.
+        let b = add(web.body(), "button", "go")
+        b.on("click", || b.request_fullscreen())
+        web.document_on("fullscreenchange", || say("fs {web.is_fullscreen()}"))
+        web.document_on("fullscreenerror", || say("fs refused"))
+        let _s = pg.dispatch("#go", web_fake.event("click"))
+        assert not web.is_fullscreen() and log.get().last().unwrap() == "fs refused"
+        let _t = pg.click("#go")
+        assert web.is_fullscreen() and pg.fullscreen() and log.get().last().unwrap() == "fs true"
+        web.exit_fullscreen()
+        pg.settle()
+        assert not web.is_fullscreen() and log.get().last().unwrap() == "fs false"
+        // Paste and copy bring and take the clipboard's text.
+        web.document_on("paste", || say("paste {web.event_clipboard_text()}"))
+        web.document_on("copy", || web.set_clipboard_data("mine"))
+        let _p = pg.paste("pasted")
+        assert log.get().last().unwrap() == "paste pasted" and pg.copy() == some("mine") and pg.clipboard() == "mine"
+    }
+}
+
+test "tasks wait for the page's frames, timers and answers, and the page's time passes only for them" {
+    let pg = web.fake()
+    with web = pg {
+        pg.answer("/hello", 200, "hi")
+        web_task.run_fake(pg, || {
+            let t = web_task.next_frame()
+            assert t > 0.016 and t < 0.017
+            web_task.wait(100)
+            assert pg.now() >= 116
+            let r = web_task.fetch("/hello")
+            assert r.status == 200 and r.body == "hi"
+            let c = web_task.clipboard_write("x")
+            assert c.ok
+            assert web_task.clipboard_read().text == "x"
+        })
+        assert pg.pending() == 0 and web.handler_slots() == 0
+    }
+}

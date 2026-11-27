@@ -1,6 +1,6 @@
 # Topic: web (the browser)
 
-`std.web` (effect `!web`; `[caps] allow = ["web"]`; `siq build game.sq --target wasm --web` writes `game.wasm`, `game.js`, `game.html`): the page from Siqod, for pages and games. Nothing of it runs in the interpreter or in a native program (`extern "host"` imports of the host `game.js`); a handler is a closure the page calls back, one at a time, each to its end, and `main` may end while they live. Closures capture by value: state shared by handlers is a `Shared[Int]`. A game is the same code as in `std.window` (`siq topic window`): `frame_loop(|dt|)`, `fixed_step(hz, update, draw)`, the same event accessors. Tests: `web.rs` drives the page in a headless Chromium-family browser (skipped without one).
+`std.web` (effect `!web`; `[caps] allow = ["web"]`; `siq build game.sq --target wasm --web` writes `game.wasm`, `game.js`, `game.html`): the page from Siqod, for pages and games. The functions are `extern "host"` imports of the host `game.js`: the interpreter runs them only on a fake page (below), and one reached with none fails; a handler is a closure the page calls back, one at a time, each to its end, and `main` may end while they live. Closures capture by value: state shared by handlers is a `Shared[Int]`. A game is the same code as in `std.window` (`siq topic window`): `frame_loop(|dt|)`, `fixed_step(hz, update, draw)`, the same event accessors. Tests: `web.rs` drives the page in a headless Chromium-family browser (skipped without one), `web_fake.rs` on the fake page.
 
 ```
 dom       web.body() query(sel) -> Opt[Element] create(tag)   el.append(child) remove() clear() set_text(s) text() set_attr(k, v) attr(k) -> Opt[Str] set_prop(k, v) get_prop(k) set_style(k, v) focus()
@@ -54,7 +54,27 @@ fn load(out: web.Element) -> Int !web !async {
 }
 ```
 
+## Tests without a browser
+
+`with web = web.fake() { }` (`siq api std.web_fake`) puts a page in memory in place of the browser, on the interpreter: `std.web`, `web_task`, `input_web` and `audio_web` work on it, deterministically, and the test moves its clock and sends its events.
+
+```
+let page = web.fake()
+with web = page {
+    main()                            // the page's program registers its handlers
+    page.key_down("ArrowRight")       // events go up from the element to the document and the window
+    page.click("#go")  page.pointer("pointerdown", "#game", 10.0, 5.0)  page.dispatch(sel, web_fake.event("wheel").num("deltaY", 3.0))
+    page.advance(1000)  page.frame()  page.frames(60)   // time passes only here: timers, frames, fetch answers run in order
+    page.answer("/scores", 200, "[]")   // scripted fetch; also set_media(q, b) set_scale(r) resize_window(w, h) set_pad(..) set_storage(k, v)
+    print(page.text("#score"))  page.attr(sel, k)  page.dump()  page.storage(k)  page.console()
+    let px = page.canvas("#game").unwrap()   // the Buf[U32] put there: gfx.Image { width: w, height: h, px: px }.to_rgba()
+}
+web_task.run_fake(page, || { ... })   // tasks that wait: the page's time passes while they wait
+```
+
+No layout (a canvas has its pixels' size, other elements 0 by 0, the `px` size their style gives, or `resize_element`), no HTML parsing. `dispatch` events are a script's, no gesture of a person: fullscreen and pointer lock are refused for them as in a browser; `click`, `key_down`, `pointer` and `touch` are gestures. The CPU renderer on the interpreter is slow (a 640 by 480 frame takes seconds).
+
 ## Notes
 
 - One-shot handlers (`set_timeout`, `request_frame`, `fetch`, clipboard) give their slot back when they ran (`web.handler_slots()` counts the live ones); a timer cleared before it ran keeps its slot.
-- Not there yet: `with web = web.fake() { }` (a fake page for the interpreter), `std.http` over `fetch`, a debugging-protocol driver. `time.sleep` blocks the page; wait with `web_task.wait`.
+- Not there yet: the fake page natively (`siq build` refuses a program that reaches the page's functions), `std.http` over `fetch`, a debugging-protocol driver. `time.sleep` blocks the page; wait with `web_task.wait`.

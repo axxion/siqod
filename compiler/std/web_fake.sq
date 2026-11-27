@@ -1,0 +1,1724 @@
+// A page in memory for tests (5.5e4): `with web = web.fake() { ... }` makes every function of `std.web`, `std.web_task`, `std.input_web` and
+// `std.audio_web` work on it, on the interpreter, with no browser. The page has what the real functions need and a test moves: an element tree
+// (the skeleton of the page `siq build --web` writes: `#app`, `#siq-out`, `#siq-status`), a clock that only the test advances (`advance`, `frame`,
+// timers, intervals, frames and `fetch` answers run in the order of their times, deterministically and at once), events the test sends
+// (`key_down`, `click`, `pointer`, `wheel`, `touch`, `dispatch`, `paste`: they bubble from the element to the document and the window, and run the
+// program's own handlers through the same path as the real page does), answers to `fetch` it scripts (`answer`), the pixels of every canvas
+// (`canvas` gives a `gfx.Image` to take the CRC of), storage, history, the clipboard, media queries, the size of the window and of elements, pads and
+// the sound's pulls. A handler runs to its end, one at a time, as on the page; the test's own calls run handlers too, so they carry the effects
+// `!web !audio` and belong inside the block.
+//
+//     let page = web.fake()
+//     with web = page {
+//         main()                      // the page's program: registers its handlers
+//         page.key_down("ArrowRight")
+//         page.advance(1000)          // a second of the page's time
+//         print(page.text("#score"))
+//     }
+//
+// The page is one object (a copy is another handle to it): it can be read after the block (`dump()`, `canvas`), and each page goes with one block.
+// A task that waits for the page (`std.web_task`) runs with `web_task.run_fake(page, || ...)`, which lets the page's time pass while every task waits.
+// What a fake does not have: layout (an element has the size the test gives it, a canvas its own pixels), HTML parsing (`innerHTML` is only a
+// property), and the order of text nodes among elements (an element's own text comes first).
+const LOG:Int=0
+const ERROR:Int=1
+const BODY:Int=2
+const QUERY:Int=3
+const CREATE:Int=4
+const SET_TEXT:Int=5
+const TEXT:Int=6
+const SET_ATTR:Int=7
+const ATTR:Int=8
+const SET_PROP:Int=9
+const PROP:Int=10
+const SET_STYLE:Int=11
+const APPEND:Int=12
+const REMOVE:Int=13
+const CLEAR:Int=14
+const FOCUS:Int=15
+const ON:Int=16
+const ON_TARGET:Int=17
+const EVENT_MILLI:Int=18
+const EVENT_POS:Int=19
+const EVENT_TOUCHES:Int=20
+const TOUCH_FIELD:Int=21
+const FRAME_LOOP:Int=22
+const FRAME_INFO:Int=23
+const EL_CALL:Int=24
+const DOC_CALL:Int=25
+const DOC_STATE:Int=26
+const WINDOW_INFO:Int=27
+const EVENT_INT:Int=28
+const EVENT_STR:Int=29
+const EVENT_PREVENT:Int=30
+const TIMEOUT:Int=31
+const INTERVAL:Int=32
+const FRAME:Int=33
+const CLEAR_TIMER:Int=34
+const NOW:Int=35
+const FETCH:Int=36
+const RESPONSE_STATUS:Int=37
+const RESPONSE_BODY:Int=38
+const STORAGE_GET:Int=39
+const STORAGE_SET:Int=40
+const STORAGE_REMOVE:Int=41
+const LOCATION:Int=42
+const PUSH_STATE:Int=43
+const REPLACE_STATE:Int=44
+const SET_TITLE:Int=45
+const CANVAS_NEW:Int=46
+const OBSERVE_RESIZE:Int=47
+const MEDIA:Int=48
+const MEDIA_ON:Int=49
+const CLIPBOARD:Int=50
+const EVENT_SET_CLIPBOARD:Int=51
+const PAD_SLOT:Int=60
+const PAD_VALUE:Int=61
+const PAD_VIBRATE:Int=62
+const AUDIO_ATTACH:Int=70
+const AUDIO_STATE:Int=71
+const AUDIO_WANT:Int=72
+const AUDIO_PUSH:Int=73
+const AUDIO_PEAK:Int=74
+// The kinds of the things that wait for a time.
+const T_TIMEOUT:Int=0
+const T_INTERVAL:Int=1
+const T_FRAME:Int=2
+const T_LOOP:Int=3
+const T_SOON:Int=4
+const T_RESIZE:Int=5
+struct Node{
+tag:Str
+parent:Int
+kids:List[Int]
+attrs:List[(Str,Str)]
+props:List[(Str,Str)]
+styles:List[(Str,Str)]
+text:Str
+w:Int
+h:Int
+px:Buf[U32]
+puts:Int
+cw:Float
+ch:Float
+}
+struct Lis{
+target:Int
+kind:Str
+handler:Int
+}
+struct Obs{
+el:Int
+follow:Bool
+handler:Int
+}
+struct Timer{
+id:Int
+due:Int
+seq:Int
+kind:Int
+handler:Int
+every:Int
+last:Int
+ev:Opt[web_fake.Ev]
+status:Int
+body:Str
+obs:Int
+}
+struct Route{
+url:Str
+f:|Str,Str|->web.Response
+}
+struct Pad{
+connected:Bool
+buttons:Int
+lx:Int
+ly:Int
+rx:Int
+ry:Int
+lt:Int
+rt:Int
+}
+/// An event the test sends to the page: its kind (`"keydown"`) and the fields a handler reads with `web.event_int`, `event_float`, `event_str` and the
+/// accessors (`"clientX"`, `"key"`, `"deltaY"`, `"pointerType"`).
+pub struct Ev{
+kind:Str
+nums:Map[Str,Float]
+strs:Map[Str,Str]
+touches:List[(Int,Float,Float)]
+changed:List[(Int,Float,Float)]
+target:Int
+prevented:Bool
+clip_in:Str
+has_clip:Bool
+clip_out:Opt[Str]
+}
+/// An event of `kind` with no fields (a flag or a number a handler asks for and the event does not have is 0, a text is empty, as for a real event).
+pub fn event(kind:Str)->web_fake.Ev{
+web_fake.Ev{kind:kind,nums:Map.new(),strs:Map.new(),touches:[],changed:[],target:0,prevented:false,clip_in:"",has_clip:false,clip_out:none}
+}
+impl web_fake.Ev{
+/// The event with the number field `name` (a flag is 0.0 or 1.0).
+pub fn num(self,name:Str,value:Float)->web_fake.Ev{
+var e=self
+e.nums[name]=value
+e
+}
+/// The event with the text field `name`.
+pub fn text(self,name:Str,value:Str)->web_fake.Ev{
+var e=self
+e.strs[name]=value
+e
+}
+/// The event with a finger on the screen (`touches`: all that touch).
+pub fn touch(self,id:Int,x:Float,y:Float)->web_fake.Ev{
+var e=self
+e.touches.push((id,x,y))
+e
+}
+/// The event with a finger that this touch event is about (`changedTouches`).
+pub fn changed(self,id:Int,x:Float,y:Float)->web_fake.Ev{
+var e=self
+e.changed.push((id,x,y))
+e
+}
+}
+fn new_node(tag:Str)->web_fake.Node{
+web_fake.Node{tag:tag,parent:0,kids:[],attrs:[],props:[],styles:[],text:"",w:0,h:0,px:Buf.new(0),puts:0,cw:0.0,ch:0.0}
+}
+fn pair_get(xs:List[(Str,Str)],k:Str)->Opt[Str]{
+for p in xs{
+if p.0==k{
+return some(p.1)
+}
+}
+none
+}
+fn pair_put(xs:List[(Str,Str)],k:Str,v:Str)->List[(Str,Str)]{
+var out:List[(Str,Str)]=[]
+var done=false
+for p in xs{
+if p.0==k{
+out.push((k,v))
+done=true
+}else{
+out.push(p)
+}
+}
+if not done{
+out.push((k,v))
+}
+out
+}
+fn pair_del(xs:List[(Str,Str)],k:Str)->List[(Str,Str)]{
+var out:List[(Str,Str)]=[]
+for p in xs{
+if p.0!=k{
+out.push(p)
+}
+}
+out
+}
+// The way JavaScript rounds (halves up).
+fn rnd(x:Float)->Int{
+(x+0.5).floor().to[Int]()
+}
+fn txt(s:Str)->(Int,Str){
+(s.byte_len(),s)
+}
+fn is_ident(c:Char)->Bool{
+c.is_alpha()or c.is_digit()or c=="-"or c=="_"
+}
+// A compound selector: the tag, the id, the classes and the attributes (name, value, whether a value is wanted).
+struct Cmp{
+tag:Str
+id:Str
+classes:List[Str]
+attrs:List[(Str,Str,Bool)]
+}
+fn parse_cmp(s:Str)->web_fake.Cmp{
+let cs=s.chars()
+var tag=""
+var id=""
+var classes:List[Str]=[]
+var attrs:List[(Str,Str,Bool)]=[]
+var i=0
+while i<cs.len(){
+let c=cs[i]
+if c=="#"or c=="."{
+var j=i+1
+var name=""
+while j<cs.len()and web_fake.is_ident(cs[j]){
+name=name+"{cs[j]}"
+j+=1
+}
+if c=="#"{
+id=name
+}else{
+classes.push(name)
+}
+i=if j==i+1{i+1}else{j}
+}else if c=="["{
+var j=i+1
+var body=""
+while j<cs.len()and cs[j]!="]"{
+body=body+"{cs[j]}"
+j+=1
+}
+i=j+1
+let at=body.find("=")
+match at{
+some(k)=>{
+let name=body.byte_slice(0,k)
+var value=body.byte_slice(k+1,body.byte_len())
+value=value.replace("\"","").replace("'","")
+attrs.push((name.trim(),value,true))
+}
+none=>attrs.push((body.trim(),"",false))
+}
+}else if c=="*"{
+i+=1
+}else if web_fake.is_ident(c){
+var j=i
+var name=""
+while j<cs.len()and web_fake.is_ident(cs[j]){
+name=name+"{cs[j]}"
+j+=1
+}
+tag=name.lower()
+i=j
+}else{
+i+=1
+}
+}
+web_fake.Cmp{tag:tag,id:id,classes:classes,attrs:attrs}
+}
+// A selector as alternatives of chains: each link is the combinator before it (0 any ancestor, 1 the parent) and the compound.
+fn parse_selector(sel:Str)->List[List[(Int,web_fake.Cmp)]]{
+var alts:List[List[(Int,web_fake.Cmp)]]=[]
+for part in sel.split(","){
+var chain:List[(Int,web_fake.Cmp)]=[]
+var comb=0
+for tok in part.replace(">"," > ").split(""){
+if tok==">"{
+comb=1
+}else if tok!=""{
+chain.push((comb,web_fake.parse_cmp(tok)))
+comb=0
+}
+}
+if not chain.is_empty(){
+alts.push(chain)
+}
+}
+alts
+}
+struct State{
+els:List[web_fake.Node]
+lis:List[web_fake.Lis]
+obs:List[web_fake.Obs]
+mlis:List[(Str,Int)]
+timers:List[web_fake.Timer]
+seq:Int
+next_timer:Int
+clock:Int
+frame_us:Int
+frame_now:Int
+frame_dt:Int
+cur:Opt[web_fake.Ev]
+touch_list:List[(Int,Int,Int)]
+resp_status:Int
+resp_body:Str
+storage:Map[Str,Str]
+href:Str
+hist:List[Str]
+logs:List[Str]
+active:Int
+full:Int
+lock:Int
+activation:Bool
+win_w:Int
+win_h:Int
+scr_w:Int
+scr_h:Int
+dpr:Int
+media:Map[Str,Bool]
+clip:Str
+clip_ok:Bool
+routes:List[web_fake.Route]
+requests:List[(Str,Str,Str)]
+latency:Int
+pads:List[web_fake.Pad]
+vibes:List[(Int,Int,Int)]
+audio_unlocked:Bool
+audio_handler:Int
+audio_want:Int
+audio_frames:Int
+audio_peak:Int
+limit:Int
+}
+fn new_state()->web_fake.State{
+var els:List[web_fake.Node]=[web_fake.new_node("")]
+// html 1, head 2, title 3, body 4, main#app 5, pre#siq-out 6, p#siq-status 7
+for tag in["html","head","title","body","main","pre","p"]{
+els.push(web_fake.new_node(tag))
+}
+els[1].kids=[2,4]
+els[2].parent=1
+els[2].kids=[3]
+els[3].parent=2
+els[4].parent=1
+els[4].kids=[5,6,7]
+for k in[5,6,7]{
+els[k].parent=4
+}
+els[5].attrs=[("id","app")]
+els[6].attrs=[("id","siq-out")]
+els[7].attrs=[("id","siq-status")]
+els[7].text="running"
+var pads:List[web_fake.Pad]=[]
+for _k in 0..4{
+pads.push(web_fake.Pad{connected:false,buttons:0,lx:0,ly:0,rx:0,ry:0,lt:0,rt:0})
+}
+web_fake.State{els:els,lis:[],obs:[],mlis:[],timers:[],seq:0,next_timer:1,clock:0,frame_us:16667,frame_now:0,frame_dt:0,cur:none,touch_list:[],resp_status:0,resp_body:"",storage:Map.new(),href:"http://localhost/index.html",hist:["http://localhost/index.html"],logs:[],active:0,full:0,lock:0,activation:false,win_w:1024,win_h:768,scr_w:1920,scr_h:1080,dpr:1000,media:Map.new(),clip:"",clip_ok:true,routes:[],requests:[],latency:0,pads:pads,vibes:[],audio_unlocked:false,audio_handler:-1,audio_want:0,audio_frames:0,audio_peak:0,limit:3600000000}
+}
+impl web_fake.State{
+fn ok(self,id:Int)->Bool{
+id>0 and id<self.els.len()
+}
+fn next_seq(mut self)->Int{
+self.seq+=1
+self.seq
+}
+// The text of an element: its own text, then that of its children.
+fn text_of(self,id:Int)->Str{
+var out=self.els[id].text
+for k in self.els[id].kids{
+out=out+self.text_of(k)
+}
+out
+}
+fn detach(mut self,id:Int){
+let p=self.els[id].parent
+if p>0{
+var ks:List[Int]=[]
+for k in self.els[p].kids{
+if k!=id{
+ks.push(k)
+}
+}
+self.els[p].kids=ks
+}
+self.els[id].parent=0
+}
+fn detach_all(mut self,id:Int){
+for k in self.els[id].kids{
+self.els[k].parent=0
+}
+self.els[id].kids=[]
+}
+fn in_doc(self,id:Int)->Bool{
+var p=id
+while p>0{
+if p==1{
+return true
+}
+p=self.els[p].parent
+}
+false
+}
+fn has_class(self,id:Int,name:Str)->Bool{
+match web_fake.pair_get(self.els[id].attrs,"class"){
+some(c)=>c.split("").contains(name)
+none=>false
+}
+}
+fn matches_cmp(self,id:Int,c:web_fake.Cmp)->Bool{
+let n=self.els[id]
+if c.tag!=""and n.tag!=c.tag{
+return false
+}
+if c.id!=""and web_fake.pair_get(n.attrs,"id").unwrap_or("")!=c.id{
+return false
+}
+for k in c.classes{
+if not self.has_class(id,k){
+return false
+}
+}
+for a in c.attrs{
+match self.attr_of(id,a.0){
+some(v)=>{
+if a.2 and v!=a.1{
+return false
+}
+}
+none=>{
+return false
+}
+}
+}
+true
+}
+fn matches_chain(self,id:Int,chain:List[(Int,web_fake.Cmp)],k:Int)->Bool{
+if not self.matches_cmp(id,chain[k].1){
+return false
+}
+if k==0{
+return true
+}
+var p=self.els[id].parent
+if chain[k].0==1{
+return p>0 and self.matches_chain(p,chain,k-1)
+}
+while p>0{
+if self.matches_chain(p,chain,k-1){
+return true
+}
+p=self.els[p].parent
+}
+false
+}
+fn walk(self,id:Int,alts:List[List[(Int,web_fake.Cmp)]],mut out:List[Int]){
+for chain in alts{
+if self.matches_chain(id,chain,chain.len()-1){
+out.push(id)
+break
+}
+}
+for k in self.els[id].kids{
+self.walk(k,alts,mut out)
+}
+}
+// The elements of the page that match the selector, in document order.
+fn find_all(self,sel:Str)->List[Int]{
+var out:List[Int]=[]
+self.walk(1,web_fake.parse_selector(sel),mut out)
+out
+}
+fn attr_of(self,id:Int,name:Str)->Opt[Str]{
+if name=="style"{
+if self.els[id].styles.is_empty(){
+return web_fake.pair_get(self.els[id].attrs,"style")
+}
+var out=""
+for p in self.els[id].styles{
+out=out+"{p.0}: {p.1};"
+if out!=""{
+out=out+" "
+}
+}
+return some(out.trim())
+}
+web_fake.pair_get(self.els[id].attrs,name)
+}
+fn prop_of(self,id:Int,name:Str)->Str{
+let n=self.els[id]
+match web_fake.pair_get(n.props,name){
+some(v)=>{
+return v
+}
+none=>{}
+}
+if name=="id"{
+return web_fake.pair_get(n.attrs,"id").unwrap_or("")
+}
+if name=="className"{
+return web_fake.pair_get(n.attrs,"class").unwrap_or("")
+}
+if name=="textContent"or name=="innerText"{
+return self.text_of(id)
+}
+if name=="tagName"{
+return n.tag.upper()
+}
+if name=="width"and n.tag=="canvas"{
+return"{n.w}"
+}
+if name=="height"and n.tag=="canvas"{
+return"{n.h}"
+}
+if name=="value"or name=="innerHTML"or name=="title"or name=="href"or name=="src"or name=="name"or name=="type"{
+return""
+}
+if name=="checked"or name=="disabled"or name=="hidden"or name=="selected"{
+return"false"
+}
+"undefined"
+}
+fn set_prop(mut self,id:Int,name:Str,value:Str){
+if name=="id"{
+self.els[id].attrs=web_fake.pair_put(self.els[id].attrs,"id",value)
+}else if name=="className"{
+self.els[id].attrs=web_fake.pair_put(self.els[id].attrs,"class",value)
+}else if name=="textContent"or name=="innerText"{
+self.set_text(id,value)
+}else if name=="width"and self.els[id].tag=="canvas"{
+let h=self.els[id].h
+self.resize_canvas(id,value.int_or(0),h)
+}else if name=="height"and self.els[id].tag=="canvas"{
+let w=self.els[id].w
+self.resize_canvas(id,w,value.int_or(0))
+}else{
+self.els[id].props=web_fake.pair_put(self.els[id].props,name,value)
+}
+}
+fn set_text(mut self,id:Int,value:Str){
+self.detach_all(id)
+self.els[id].text=value
+}
+// A canvas whose size changes loses its pixels, as a real one does.
+fn resize_canvas(mut self,id:Int,w:Int,h:Int){
+let old=self.els[id]
+if old.w==w and old.h==h{
+return
+}
+let same=old.cw==old.w.to[Float]()and old.ch==old.h.to[Float]()
+self.els[id].w=w
+self.els[id].h=h
+self.els[id].px=Buf.new(if w*h>0{w*h}else{0})
+if same{
+self.els[id].cw=w.to[Float]()
+self.els[id].ch=h.to[Float]()
+}
+}
+fn new_el(mut self,tag:Str)->Int{
+self.els.push(web_fake.new_node(tag.lower()))
+self.els.len()-1
+}
+fn new_timer(mut self,kind:Int,due:Int,handler:Int,every:Int)->Int{
+let id=self.next_timer
+self.next_timer+=1
+let s=self.next_seq()
+self.timers.push(web_fake.Timer{id:id,due:due,seq:s,kind:kind,handler:handler,every:every,last:-1,ev:none,status:0,body:"",obs:-1})
+id
+}
+// Something that happens as soon as the page runs again (the answer of a promise): after what is already due.
+fn soon(mut self,handler:Int,ev:web_fake.Ev,delay:Int){
+let due=self.clock+delay
+let _id=self.new_timer(web_fake.T_SOON,due,handler,0)
+self.timers[self.timers.len()-1].ev=some(ev)
+}
+// An event of the document (and the window above it) that the page sends by itself: each listener runs as soon as the page runs again.
+fn notify(mut self,kind:Str){
+for l in self.lis{
+if(l.target==-2 or l.target==-1)and l.kind==kind{
+self.soon(l.handler,web_fake.event(kind),0)
+}
+}
+}
+// The next moment the display draws (strictly after now).
+fn next_vsync(self)->Int{
+(self.clock/self.frame_us+1)*self.frame_us
+}
+fn place(self,target:Int,x:Float,y:Float)->(Float,Float){
+if target<=0 or target>=self.els.len(){
+return(x,y)
+}
+let n=self.els[target]
+let sx=if n.tag=="canvas"and n.w>0 and n.cw>0.0{n.w.to[Float]()/n.cw}else{1.0}
+let sy=if n.tag=="canvas"and n.h>0 and n.ch>0.0{n.h.to[Float]()/n.ch}else{1.0}
+(x*sx,y*sy)
+}
+fn ev_num(self,name:Str)->Float{
+match self.cur{
+some(e)=>e.nums.get(name).unwrap_or(0.0)
+none=>0.0
+}
+}
+fn pos(self,axis:Int)->Int{
+match self.cur{
+some(e)=>{
+var x=e.nums.get("clientX").unwrap_or(0.0)
+var y=e.nums.get("clientY").unwrap_or(0.0)
+if not e.nums.contains("clientX")and not e.changed.is_empty(){
+x=e.changed[0].1
+y=e.changed[0].2
+}
+if axis<2{
+let p=self.place(e.target,x,y)
+return web_fake.rnd((if axis==0{p.0}else{p.1})*1000.0)
+}
+let css=if axis%2==0{x}else{y}
+let k=if axis<4{1.0}else{self.dpr.to[Float]()/1000.0}
+web_fake.rnd(css*k*1000.0)
+}
+none=>0
+}
+}
+fn touches(mut self,kind:Int)->Int{
+self.touch_list=[]
+match self.cur{
+some(e)=>{
+let list=if kind==0{e.touches}else{e.changed}
+for t in list{
+let p=self.place(e.target,t.1,t.2)
+self.touch_list.push((t.0,web_fake.rnd(p.0*1000.0),web_fake.rnd(p.1*1000.0)))
+}
+}
+none=>{}
+}
+self.touch_list.len()
+}
+fn device_size(self,id:Int)->(Int,Int){
+let k=self.dpr.to[Float]()/1000.0
+(web_fake.rnd(self.els[id].cw*k),web_fake.rnd(self.els[id].ch*k))
+}
+// The event of a resize observer of the element, and the canvas that follows its size taking the device pixels first.
+fn resize_event(mut self,o:Int)->web_fake.Ev{
+let ob=self.obs[o]
+let d=self.device_size(ob.el)
+if ob.follow and self.els[ob.el].tag=="canvas"{
+let keep=self.els[ob.el].cw
+let keep2=self.els[ob.el].ch
+self.resize_canvas(ob.el,d.0,d.1)
+self.els[ob.el].cw=keep
+self.els[ob.el].ch=keep2
+}
+var e=web_fake.event("resize")
+e.target=ob.el
+e.nums["width"]=self.els[ob.el].cw
+e.nums["height"]=self.els[ob.el].ch
+e.nums["deviceWidth"]=d.0.to[Float]()
+e.nums["deviceHeight"]=d.1.to[Float]()
+e.nums["devicePixelRatio"]=self.dpr.to[Float]()/1000.0
+e
+}
+fn watch(mut self,o:Int){
+let now=self.clock
+let h=self.obs[o].handler
+let _id=self.new_timer(web_fake.T_RESIZE,now,h,0)
+self.timers[self.timers.len()-1].obs=o
+}
+// Resolves an address the way `history.pushState` does against the page's own.
+fn resolve(self,u:Str)->Str{
+if u.starts_with("http://")or u.starts_with("https://"){
+return u
+}
+let base=self.href.split("#")[0]
+let at=base.find("://").unwrap_or(0)+3
+let rest=base.byte_slice(at,base.byte_len())
+let slash=rest.find("/").unwrap_or(rest.byte_len())
+let origin=base.byte_slice(0,at+slash)
+let path=rest.byte_slice(slash,rest.byte_len()).split("?")[0]
+if u.starts_with("/"){
+return origin+u
+}
+if u.starts_with("?"){
+return origin+path+u
+}
+if u.starts_with("#"){
+return base+u
+}
+var last=0
+for k in 0..path.byte_len(){
+if path.byte_slice(k,k+1)=="/"{
+last=k
+}
+}
+let dir=path.byte_slice(0,last+1)
+origin+dir+u
+}
+fn route(self,method:Str,url:Str,body:Str)->web.Response{
+var i=self.routes.len()
+while i>0{
+i-=1
+let r=self.routes[i]
+let hit=if r.url.ends_with("*"){url.starts_with(r.url.byte_slice(0,r.url.byte_len()-1))}else{r.url==url}
+if hit{
+let f=r.f
+return f(method,body)
+}
+}
+web.Response{status:0,body:"no answer scripted for {method} {url}"}
+}
+fn exec(mut self,op:Int,i:List[Int],s:List[Str])->(Int,Str){
+if op==web_fake.LOG{
+self.logs.push("log: {s[0]}")
+}else if op==web_fake.ERROR{
+self.logs.push("error: {s[0]}")
+}else if op==web_fake.BODY{
+return(4,"")
+}else if op==web_fake.QUERY{
+let found=self.find_all(s[0])
+return(if found.is_empty(){0}else{found[0]},"")
+}else if op==web_fake.CREATE{
+return(self.new_el(s[0]),"")
+}else if op==web_fake.SET_TEXT{
+if self.ok(i[0]){
+self.set_text(i[0],s[0])
+}
+}else if op==web_fake.TEXT{
+return web_fake.txt(self.text_of(i[0]))
+}else if op==web_fake.SET_ATTR{
+let name=s[0].lower()
+if name=="style"{
+self.els[i[0]].styles=[]
+}
+self.els[i[0]].attrs=web_fake.pair_put(self.els[i[0]].attrs,name,s[1])
+}else if op==web_fake.ATTR{
+match self.attr_of(i[0],s[0].lower()){
+some(v)=>{
+return web_fake.txt(v)
+}
+none=>{
+return(-1,"")
+}
+}
+}else if op==web_fake.SET_PROP{
+self.set_prop(i[0],s[0],s[1])
+}else if op==web_fake.PROP{
+return web_fake.txt(self.prop_of(i[0],s[0]))
+}else if op==web_fake.SET_STYLE{
+self.els[i[0]].styles=web_fake.pair_put(self.els[i[0]].styles,s[0],s[1])
+if(s[0]=="width"or s[0]=="height")and s[1].ends_with("px"){
+match s[1].byte_slice(0,s[1].byte_len()-2).parse_float(){
+some(px)=>{
+if s[0]=="width"{
+self.els[i[0]].cw=px
+}else{
+self.els[i[0]].ch=px
+}
+for o in 0..self.obs.len(){
+if self.obs[o].el==i[0]{
+self.watch(o)
+}
+}
+}
+none=>{}
+}
+}
+}else if op==web_fake.APPEND{
+if i[0]!=i[1]{
+self.detach(i[1])
+self.els[i[1]].parent=i[0]
+self.els[i[0]].kids.push(i[1])
+}
+}else if op==web_fake.REMOVE{
+self.detach(i[0])
+}else if op==web_fake.CLEAR{
+self.detach_all(i[0])
+self.els[i[0]].text=""
+}else if op==web_fake.FOCUS{
+self.active=i[0]
+}else if op==web_fake.ON{
+self.lis.push(web_fake.Lis{target:i[0],kind:s[0],handler:i[1]})
+}else if op==web_fake.ON_TARGET{
+self.lis.push(web_fake.Lis{target:-i[0],kind:s[0],handler:i[1]})
+}else if op==web_fake.EVENT_MILLI{
+return(web_fake.rnd(self.ev_num(s[0])*1000.0),"")
+}else if op==web_fake.EVENT_POS{
+return(self.pos(i[0]),"")
+}else if op==web_fake.EVENT_TOUCHES{
+return(self.touches(i[0]),"")
+}else if op==web_fake.TOUCH_FIELD{
+if i[0]<self.touch_list.len(){
+let t=self.touch_list[i[0]]
+return(if i[1]==0{t.0}else if i[1]==1{t.1}else{t.2},"")
+}
+}else if op==web_fake.FRAME_LOOP{
+let at=self.next_vsync()
+let every=self.frame_us
+let t=self.new_timer(web_fake.T_LOOP,at,i[0],every)
+return(t,"")
+}else if op==web_fake.FRAME_INFO{
+return(if i[0]==0{self.frame_now}else{self.frame_dt},"")
+}else if op==web_fake.EL_CALL{
+let name=s[0]
+if name=="requestFullscreen"and self.ok(i[0]){
+if self.activation{
+self.full=i[0]
+self.notify("fullscreenchange")
+}else{
+self.notify("fullscreenerror")
+}
+return(1,"")
+}
+if name=="requestPointerLock"and self.ok(i[0]){
+if self.activation{
+self.lock=i[0]
+self.notify("pointerlockchange")
+}else{
+self.notify("pointerlockerror")
+}
+return(1,"")
+}
+if name=="setPointerCapture"and self.ok(i[0]){
+return(1,"")
+}
+return(0,"")
+}else if op==web_fake.DOC_CALL{
+if s[0]=="exitFullscreen"{
+if self.full!=0{
+self.full=0
+self.notify("fullscreenchange")
+}
+return(1,"")
+}
+if s[0]=="exitPointerLock"{
+if self.lock!=0{
+self.lock=0
+self.notify("pointerlockchange")
+}
+return(1,"")
+}
+return(0,"")
+}else if op==web_fake.DOC_STATE{
+return(if i[0]==0{if self.full!=0{1}else{0}}else{if self.lock!=0{1}else{0}},"")
+}else if op==web_fake.WINDOW_INFO{
+return(if i[0]==0{self.win_w}else if i[0]==1{self.win_h}else if i[0]==2{self.dpr}else if i[0]==3{self.scr_w}else{self.scr_h},"")
+}else if op==web_fake.EVENT_INT{
+return(self.ev_num(s[0]).to[Int](),"")
+}else if op==web_fake.EVENT_STR{
+match self.cur{
+some(e)=>{
+if s[0]=="type"{
+return web_fake.txt(e.kind)
+}
+if s[0]=="clipboardText"{
+return web_fake.txt(e.clip_in)
+}
+return web_fake.txt(e.strs.get(s[0]).unwrap_or(""))
+}
+none=>{}
+}
+}else if op==web_fake.EVENT_PREVENT{
+match self.cur{
+some(e)=>{
+var c=e
+c.prevented=true
+self.cur=some(c)
+}
+none=>{}
+}
+}else if op==web_fake.TIMEOUT{
+let ms=if i[0]<0{0}else{i[0]}
+let due=self.clock+ms*1000
+return(self.new_timer(web_fake.T_TIMEOUT,due,i[1],0),"")
+}else if op==web_fake.INTERVAL{
+let ms=if i[0]<1{1}else{i[0]}
+let due=self.clock+ms*1000
+return(self.new_timer(web_fake.T_INTERVAL,due,i[1],ms*1000),"")
+}else if op==web_fake.FRAME{
+let at=self.next_vsync()
+return(self.new_timer(web_fake.T_FRAME,at,i[0],0),"")
+}else if op==web_fake.CLEAR_TIMER{
+var keep:List[web_fake.Timer]=[]
+for t in self.timers{
+if t.id!=i[0]{
+keep.push(t)
+}
+}
+self.timers=keep
+}else if op==web_fake.NOW{
+return((self.clock+500)/1000,"")
+}else if op==web_fake.FETCH{
+self.requests.push((s[1],s[0],s[2]))
+let r=self.route(s[1],s[0],s[2])
+var e=web_fake.event("fetch")
+e.nums["status"]=r.status.to[Float]()
+e.strs["body"]=r.body
+let delay=self.latency*1000
+self.soon(i[0],e,delay)
+}else if op==web_fake.RESPONSE_STATUS{
+return(self.resp_status,"")
+}else if op==web_fake.RESPONSE_BODY{
+return web_fake.txt(self.resp_body)
+}else if op==web_fake.STORAGE_GET{
+match self.storage.get(s[0]){
+some(v)=>{
+return web_fake.txt(v)
+}
+none=>{
+return(-1,"")
+}
+}
+}else if op==web_fake.STORAGE_SET{
+self.storage[s[0]]=s[1]
+}else if op==web_fake.STORAGE_REMOVE{
+let _gone=self.storage.remove(s[0])
+}else if op==web_fake.LOCATION{
+return web_fake.txt(self.href)
+}else if op==web_fake.PUSH_STATE{
+self.href=self.resolve(s[0])
+self.hist.push(self.href)
+}else if op==web_fake.REPLACE_STATE{
+self.href=self.resolve(s[0])
+self.hist[self.hist.len()-1]=self.href
+}else if op==web_fake.SET_TITLE{
+self.els[3].text=s[0]
+}else if op==web_fake.CANVAS_NEW{
+let id=self.new_el("canvas")
+let w=if i[0]<0{0}else{i[0]}
+let h=if i[1]<0{0}else{i[1]}
+self.els[id].w=w
+self.els[id].h=h
+self.els[id].px=Buf.new(w*h)
+self.els[id].cw=w.to[Float]()
+self.els[id].ch=h.to[Float]()
+return(id,"")
+}else if op==web_fake.OBSERVE_RESIZE{
+self.obs.push(web_fake.Obs{el:i[0],follow:i[1]!=0,handler:i[2]})
+self.watch(self.obs.len()-1)
+}else if op==web_fake.MEDIA{
+return(if self.media.get(s[0]).unwrap_or(false){1}else{0},"")
+}else if op==web_fake.MEDIA_ON{
+self.mlis.push((s[0],i[0]))
+}else if op==web_fake.CLIPBOARD{
+var e=web_fake.event("clipboard")
+e.nums["ok"]=if self.clip_ok{1.0}else{0.0}
+if self.clip_ok and i[0]==0{
+self.clip=s[0]
+}
+e.strs["text"]=if self.clip_ok and i[0]!=0{self.clip}else{""}
+self.soon(i[1],e,0)
+}else if op==web_fake.EVENT_SET_CLIPBOARD{
+match self.cur{
+some(e)=>{
+if e.has_clip{
+var c=e
+c.clip_out=some(s[0])
+c.prevented=true
+self.cur=some(c)
+}
+}
+none=>{}
+}
+}else if op==web_fake.PAD_SLOT{
+return(if self.pads[i[0]].connected{1}else{0},"")
+}else if op==web_fake.PAD_VALUE{
+let p=self.pads[i[0]]
+return(if i[1]==0{p.buttons}else if i[1]==1{p.lx}else if i[1]==2{p.ly}else if i[1]==3{p.rx}else if i[1]==4{p.ry}else if i[1]==5{p.lt}else{p.rt},"")
+}else if op==web_fake.PAD_VIBRATE{
+self.vibes.push((i[0],i[1],i[2]))
+}else if op==web_fake.AUDIO_ATTACH{
+self.audio_handler=i[0]
+return(1,"")
+}else if op==web_fake.AUDIO_STATE{
+return(if self.audio_unlocked{1}else{0},"")
+}else if op==web_fake.AUDIO_WANT{
+return(self.audio_want,"")
+}else if op==web_fake.AUDIO_PUSH{
+self.audio_frames+=i[0]
+}else if op==web_fake.AUDIO_PEAK{
+if i[0]>self.audio_peak{
+self.audio_peak=i[0]
+}
+}
+(0,"")
+}
+// Puts the pixels of a `put_pixels` on the canvas, clipped to it.
+fn draw(mut self,id:Int,pixels:Buf[U32],w:Int,h:Int,x:Int,y:Int){
+if not self.ok(id)or self.els[id].tag!="canvas"{
+return
+}
+let cw=self.els[id].w
+let ch=self.els[id].h
+self.els[id].puts+=1
+if x==0 and y==0 and w==cw and h==ch{
+self.els[id].px=pixels
+return
+}
+var px=self.els[id].px
+for row in 0..h{
+let ty=y+row
+if ty>=0 and ty<ch{
+let lo=if x<0{-x}else{0}
+let hi=if x+w>cw{cw-x}else{w}
+if hi>lo{
+px.copy_from(ty*cw+x+lo,pixels,row*w+lo,row*w+hi)
+}
+}
+}
+self.els[id].px=px
+}
+// The earliest thing waiting for a time up to `limit` (the clock moves to it) and what to run for it: the handler, with the event that handler sees
+// ready. `none` when nothing is due.
+fn take_due(mut self,limit:Int)->Opt[Int]{
+var best=-1
+for k in 0..self.timers.len(){
+let t=self.timers[k]
+if t.due<=limit{
+if best<0 or t.due<self.timers[best].due or(t.due==self.timers[best].due and t.seq<self.timers[best].seq){
+best=k
+}
+}
+}
+if best<0{
+return none
+}
+let t=self.timers[best]
+if t.due>self.clock{
+self.clock=t.due
+}
+if t.kind==web_fake.T_TIMEOUT{
+self.timers.remove(best)
+}else if t.kind==web_fake.T_INTERVAL{
+self.timers[best].due=t.due+t.every
+self.timers[best].seq=self.next_seq()
+}else if t.kind==web_fake.T_FRAME{
+self.timers.remove(best)
+self.frame_now=t.due
+}else if t.kind==web_fake.T_LOOP{
+self.frame_dt=if t.last<0{0}else{t.due-t.last}
+self.frame_now=t.due
+self.timers[best].last=t.due
+self.timers[best].due=t.due+t.every
+self.timers[best].seq=self.next_seq()
+}else if t.kind==web_fake.T_SOON{
+self.timers.remove(best)
+match t.ev{
+some(e)=>{
+if e.kind=="fetch"{
+self.resp_status=e.nums.get("status").unwrap_or(0.0).to[Int]()
+self.resp_body=e.strs.get("body").unwrap_or("")
+}else{
+self.cur=t.ev
+}
+}
+none=>{}
+}
+}else{
+self.timers.remove(best)
+self.cur=some(self.resize_event(t.obs))
+}
+some(t.handler)
+}
+fn next_due(self)->Opt[Int]{
+var best=-1
+for t in self.timers{
+if best<0 or t.due<best{
+best=t.due
+}
+}
+if best<0{none}else{some(best)}
+}
+// The handlers to run for an event at `target` (an element, -2 the document, -1 the window): (the place, the handler), element by element up to the
+// root when the event bubbles, then the document and the window.
+fn path(self,target:Int,kind:Str,bubbles:Bool)->List[(Int,Int)]{
+var places:List[Int]=[]
+if target>0{
+if bubbles{
+var p=target
+while p>0{
+places.push(p)
+p=self.els[p].parent
+}
+places.push(-2)
+places.push(-1)
+}else{
+places.push(target)
+}
+}else if target==-2{
+places.push(-2)
+if bubbles{
+places.push(-1)
+}
+}else{
+places.push(-1)
+}
+var out:List[(Int,Int)]=[]
+for at in places{
+for l in self.lis{
+if l.target==at and l.kind==kind{
+out.push((at,l.handler))
+}
+}
+}
+out
+}
+}
+fn escape(s:Str,quote:Bool)->Str{
+var out=s.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;")
+if quote{
+out=out.replace("\"","&quot;")
+}
+out
+}
+impl web_fake.State{
+// The element as markup (what `--dump-dom` shows of a page).
+fn html(self,id:Int)->Str{
+let n=self.els[id]
+var open="<{n.tag}"
+var attrs=n.attrs
+if n.tag=="canvas"{
+if web_fake.pair_get(attrs,"width").is_none(){
+attrs=web_fake.pair_put(attrs,"width","{n.w}")
+}
+if web_fake.pair_get(attrs,"height").is_none(){
+attrs=web_fake.pair_put(attrs,"height","{n.h}")
+}
+}
+if not n.styles.is_empty(){
+attrs=web_fake.pair_put(attrs,"style",self.attr_of(id,"style").unwrap_or(""))
+}
+for a in attrs{
+open=open+" {a.0}=\"{web_fake.escape(a.1,true)}\""
+}
+open=open+">"
+if["br","hr","img","input","meta","link"].contains(n.tag){
+return open
+}
+var out=open+web_fake.escape(n.text,false)
+for k in n.kids{
+out=out+self.html(k)
+}
+out+"</{n.tag}>"
+}
+}
+// Whether an event of this kind counts as the person's gesture, which pages need to ask for fullscreen and the pointer lock.
+fn activating(kind:Str)->Bool{
+["keydown","mousedown","pointerdown","pointerup","mouseup","touchend","click"].contains(kind)
+}
+// The code of a key as the page names the physical key: `a` is `KeyA`, `5` is `Digit5`, the space is `Space`, the others are their own names.
+fn code_of(key:Str)->Str{
+if key==" "{
+return"Space"
+}
+if key.len()==1{
+let c=key.chars()[0]
+if c.is_alpha(){
+return"Key{key.upper()}"
+}
+if c.is_digit(){
+return"Digit{key}"
+}
+}
+key
+}
+fn key_event(kind:Str,key:Str)->web_fake.Ev{
+web_fake.event(kind).text("key",key).text("code",web_fake.code_of(key))
+}
+// A pointer event of a mouse at the place `x`, `y` (client coordinates) of the page, with the buttons held.
+fn pointer_event(kind:Str,x:Float,y:Float,buttons:Int)->web_fake.Ev{
+web_fake.event(kind).num("clientX",x).num("clientY",y).num("pointerId",1.0).num("isPrimary",1.0).num("button",0.0).num("buttons",buttons.to[Float]()).num("pressure",if buttons!=0{0.5}else{0.0}).text("pointerType","mouse")
+}
+/// A page for tests (see the top of this file): a handle to it, copies are other handles to the same page.
+pub struct Page{
+st:Shared[web_fake.State]
+}
+/// A new page: the skeleton of the one `siq build --web` writes, nothing registered, the clock at 0, 60 frames a second.
+pub fn page()->web_fake.Page{
+web_fake.Page{st:Shared.new(web_fake.new_state())}
+}
+impl web_fake.Page{
+/// What `web.install` puts in the place of the browser (`with web = page { }` does it).
+pub fn host(self)->web.Host{
+let st=self.st
+web.Host{call:|op,i,s|st.modify(|v|{
+var p=v
+let r=p.exec(op,i,s)
+(p,r)
+}),draw:|el,px,w,h,x,y|st.update(|v|{
+var p=v
+p.draw(el,px,w,h,x,y)
+p
+})}
+}
+// Runs the earliest thing that is due by `limit` microseconds, if there is one.
+fn run_one(self,limit:Int)->Bool!web!audio{
+let h=self.st.modify(|v|{
+var p=v
+let r=p.take_due(limit)
+(p,r)
+})
+match h{
+some(id)=>{
+web.event(id)
+self.st.update(|v|{
+var p=v
+p.cur=none
+p
+})
+true
+}
+none=>false
+}
+}
+fn run_until(self,target:Int)!web!audio{
+loop{
+if not self.run_one(target){
+break
+}
+}
+self.st.update(|v|{
+var p=v
+if p.clock<target{
+p.clock=target
+}
+p
+})
+}
+/// Lets `ms` milliseconds of the page's time pass: every timer, interval, frame and answer that comes due runs, in the order of their times.
+pub fn advance(self,ms:Int)!web!audio{
+self.run_until(self.st.read(|p|p.clock)+ms*1000)
+}
+/// Runs what is due now (the answers of promises, the events the page sends itself) without letting time pass.
+pub fn settle(self)!web!audio{
+self.advance(0)
+}
+/// Lets the time pass up to the next frame the display draws (`requestAnimationFrame` callbacks and `frame_loop` run there).
+pub fn frame(self)!web!audio{
+self.run_until(self.st.read(|p|p.next_vsync()))
+}
+/// `n` frames.
+pub fn frames(self,n:Int)!web!audio{
+for _k in 0..n{
+self.frame()
+}
+}
+/// Runs the next thing that waits for a time (the clock moves to it); false when nothing waits. For a loop that drives tasks (`web_task.run_fake`).
+pub fn step(self)->Bool!web!audio{
+match self.st.read(|p|p.next_due()){
+some(t)=>{
+if t>self.st.read(|p|p.limit){
+panic("the page's time passed its limit: something waits for what never comes (`set_time_limit`)")
+}
+self.run_one(t)
+}
+none=>false
+}
+}
+/// The page's clock in milliseconds (`web.now()`).
+pub fn now(self)->Int{
+(self.st.read(|p|p.clock)+500)/1000
+}
+/// How long `step` may let the page's time pass in all, in milliseconds (an hour at first).
+pub fn set_time_limit(self,ms:Int){
+self.st.update(|v|{
+var p=v
+p.limit=ms*1000
+p
+})
+}
+/// The frames the display draws a second (60 at first).
+pub fn set_frame_rate(self,hz:Int){
+self.st.update(|v|{
+var p=v
+p.frame_us=1000000/hz
+p
+})
+}
+/// How long an answer to `fetch` takes, in milliseconds (0 at first: it comes when the page next runs).
+pub fn set_latency(self,ms:Int){
+self.st.update(|v|{
+var p=v
+p.latency=ms
+p
+})
+}
+/// The number of things that wait for a time (timers, intervals, frames, answers).
+pub fn pending(self)->Int{
+self.st.read(|p|p.timers.len())
+}
+// Sends `ev` to `target` and lets what became due run; the event as the last handler left it.
+fn fire(self,target:Int,ev:web_fake.Ev,bubbles:Bool,trusted:Bool)->web_fake.Ev!web!audio{
+let path=self.st.read(|p|p.path(target,ev.kind,bubbles))
+let gesture=trusted and web_fake.activating(ev.kind)
+self.st.update(|v|{
+var p=v
+p.activation=gesture
+if p.audio_handler>=0 and(gesture or trusted and ev.kind=="keyup"){
+p.audio_unlocked=true
+}
+p
+})
+var e=ev
+for h in path{
+e.target=h.0
+self.st.update(|v|{
+var p=v
+p.cur=some(e)
+p
+})
+web.event(h.1)
+match self.st.read(|p|p.cur){
+some(x)=>{
+e=x
+}
+none=>{}
+}
+}
+self.st.update(|v|{
+var p=v
+p.cur=none
+p.activation=false
+p
+})
+self.settle()
+e
+}
+fn target_of(self,sel:Str)->Int{
+let found=self.st.read(|p|p.find_all(sel))
+if found.is_empty(){
+panic("no element matches `{sel}` on the page")
+}
+found[0]
+}
+/// Sends `ev` to the first element that matches the selector; it goes up through its parents to the document and the window (like a real event: `false` when a
+/// handler stopped the page's own action with `web.prevent_default()`).
+pub fn dispatch(self,sel:Str,ev:web_fake.Ev)->Bool!web!audio{
+let e=self.fire(self.target_of(sel),ev,true,false)
+not e.prevented
+}
+/// Sends `ev` to the window.
+pub fn dispatch_window(self,ev:web_fake.Ev)->Bool!web!audio{
+let e=self.fire(-1,ev,true,false)
+not e.prevented
+}
+/// Sends `ev` to the document (and then the window).
+pub fn dispatch_document(self,ev:web_fake.Ev)->Bool!web!audio{
+let e=self.fire(-2,ev,true,false)
+not e.prevented
+}
+// Where a key goes: the element in focus, else the body.
+fn key_target(self)->Int{
+self.st.read(|p|if p.active>0 and p.in_doc(p.active){p.active}else{4})
+}
+/// A key goes down (`keydown` at the element in focus, else the body; `key` is what the page names it: `"a"`, `"Enter"`, `"ArrowLeft"`, `" "`). `false` when prevented.
+pub fn key_down(self,key:Str)->Bool!web!audio{
+let e=self.fire(self.key_target(),web_fake.key_event("keydown",key),true,true)
+not e.prevented
+}
+/// A key goes up.
+pub fn key_up(self,key:Str)->Bool!web!audio{
+let e=self.fire(self.key_target(),web_fake.key_event("keyup",key),true,true)
+not e.prevented
+}
+/// A key is pressed and let go.
+pub fn key(self,key:Str)->Bool!web!audio{
+let a=self.key_down(key)
+let b=self.key_up(key)
+a and b
+}
+/// A mouse or pointer event (`"pointermove"`, `"pointerdown"`, `"pointerup"`, `"mousemove"`) at `x`, `y` of the page, on the element that matches the selector; `pointerdown` and
+/// `mousedown` hold the main button. For a touch or a pen, or other fields, build the event (`web_fake.event`) and `dispatch` it.
+pub fn pointer(self,kind:Str,sel:Str,x:Float,y:Float)->Bool!web!audio{
+let held=if kind.ends_with("down"){1}else{0}
+let e=self.fire(self.target_of(sel),web_fake.pointer_event(kind,x,y,held),true,true)
+not e.prevented
+}
+/// A click on the element: pointerdown, mousedown, pointerup, mouseup, click, as a person's click sends them (at the corner of the element).
+pub fn click(self,sel:Str)->Bool!web!audio{
+let t=self.target_of(sel)
+let _a=self.fire(t,web_fake.pointer_event("pointerdown",0.0,0.0,1),true,true)
+let _b=self.fire(t,web_fake.pointer_event("mousedown",0.0,0.0,1),true,true)
+let _c=self.fire(t,web_fake.pointer_event("pointerup",0.0,0.0,0),true,true)
+let _d=self.fire(t,web_fake.pointer_event("mouseup",0.0,0.0,0),true,true)
+let e=self.fire(t,web_fake.pointer_event("click",0.0,0.0,0),true,true)
+not e.prevented
+}
+/// A turn of the wheel over the element (`dy` is positive for scrolling down).
+pub fn wheel(self,sel:Str,dx:Float,dy:Float)->Bool!web!audio{
+self.dispatch(sel,web_fake.event("wheel").num("deltaX",dx).num("deltaY",dy).num("deltaMode",0.0))
+}
+/// A finger touches (`touchstart`), moves (`touchmove`) or leaves (`touchend`) the element, at `x`, `y` of the page; the touch is the only one on the screen (`touchend` leaves none).
+pub fn touch(self,kind:Str,sel:Str,id:Int,x:Float,y:Float)->Bool!web!audio{
+var e=web_fake.event(kind).changed(id,x,y)
+if kind!="touchend"and kind!="touchcancel"{
+e=e.touch(id,x,y)
+}
+let r=self.fire(self.target_of(sel),e,true,true)
+not r.prevented
+}
+/// Types `value` into the input that matches the selector (its `value` property) and sends the `input` event.
+pub fn input(self,sel:Str,value:Str)->Bool!web!audio{
+let t=self.target_of(sel)
+self.st.update(|v|{
+var p=v
+p.set_prop(t,"value",value)
+p
+})
+let e=self.fire(t,web_fake.event("input").text("data",value),true,true)
+not e.prevented
+}
+/// Pastes `text` (a `paste` event at the document that brings it, as `web.event_clipboard_text()` reads it).
+pub fn paste(self,text:Str)->Bool!web!audio{
+var ev=web_fake.event("paste")
+ev.clip_in=text
+ev.has_clip=true
+let e=self.fire(-2,ev,true,true)
+not e.prevented
+}
+/// Copies: a `copy` event at the document; the text a handler gave with `web.set_clipboard_data` goes to the clipboard and is returned (none when no handler did).
+pub fn copy(self)->Opt[Str]!web!audio{
+var ev=web_fake.event("copy")
+ev.has_clip=true
+let e=self.fire(-2,ev,true,true)
+match e.clip_out{
+some(t)=>{
+self.set_clipboard(t)
+some(t)
+}
+none=>none
+}
+}
+// Lets every element that is watched for its size (a ResizeObserver) report it again.
+fn rewatch(self,only:Int)!web!audio{
+self.st.update(|v|{
+var p=v
+for o in 0..p.obs.len(){
+if only==0 or p.obs[o].el==only{
+p.watch(o)
+}
+}
+p
+})
+self.settle()
+}
+/// The size of the window's page area in CSS pixels: the `resize` event of the window runs.
+pub fn resize_window(self,w:Int,h:Int)!web!audio{
+self.st.update(|v|{
+var p=v
+p.win_w=w
+p.win_h=h
+p
+})
+let _r=self.fire(-1,web_fake.event("resize"),false,false)
+}
+/// The size an element has in CSS pixels (a fake has no layout: a canvas has its pixels' size, other elements 0 by 0, until its style gives `width` and `height` in `px` or this says): the observers of its size report it.
+pub fn resize_element(self,sel:Str,w:Float,h:Float)!web!audio{
+let t=self.target_of(sel)
+self.st.update(|v|{
+var p=v
+p.els[t].cw=w
+p.els[t].ch=h
+p
+})
+self.rewatch(t)
+}
+/// The device pixels to a CSS pixel (1.0 at first): the handlers of `on_media("scale")` run, and the observers report the sizes in the new pixels.
+pub fn set_scale(self,ratio:Float)!web!audio{
+let r=web_fake.rnd(ratio*1000.0)
+self.st.update(|v|{
+var p=v
+p.dpr=r
+for m in p.mlis{
+if m.0=="scale"{
+let e=web_fake.event("change").num("matches",1.0).num("devicePixelRatio",ratio)
+p.soon(m.1,e,0)
+}
+}
+p
+})
+self.rewatch(0)
+}
+/// Whether a media query matches (`"(prefers-color-scheme: dark)"`; none does at first): the handlers of `on_media` for that query run when it changes.
+pub fn set_media(self,query:Str,matches:Bool)!web!audio{
+self.st.update(|v|{
+var p=v
+let was=p.media.get(query).unwrap_or(false)
+p.media[query]=matches
+if was!=matches{
+for m in p.mlis{
+if m.0==query{
+let e=web_fake.event("change").num("matches",if matches{1.0}else{0.0}).num("devicePixelRatio",p.dpr.to[Float]()/1000.0)
+p.soon(m.1,e,0)
+}
+}
+}
+p
+})
+self.settle()
+}
+/// The color scheme (`"dark"` or `"light"`), as `web.color_scheme()` reports it.
+pub fn set_color_scheme(self,scheme:Str)!web!audio{
+self.set_media("(prefers-color-scheme: dark)",scheme=="dark")
+}
+/// The text on the clipboard.
+pub fn clipboard(self)->Str{
+self.st.read(|p|p.clip)
+}
+pub fn set_clipboard(self,text:Str){
+self.st.update(|v|{
+var p=v
+p.clip=text
+p
+})
+}
+/// Whether the page lets `clipboard_read` and `clipboard_write` through (it does at first; a real one refuses a page that no click or key started).
+pub fn allow_clipboard(self,allowed:Bool){
+self.st.update(|v|{
+var p=v
+p.clip_ok=allowed
+p
+})
+}
+/// Scripts the answer to `fetch` for `url` (a trailing `*` stands for any ending): the last answer scripted that matches is the one given. A url with no answer fails as a
+/// network error does (status 0 and the reason in the body).
+pub fn answer(self,url:Str,status:Int,body:Str){
+self.answer_with(url,|_m,_b|web.Response{status:status,body:body})
+}
+/// An answer that is made of the request: `f(method, body)`.
+pub fn answer_with(self,url:Str,f:|Str,Str|->web.Response){
+self.st.update(|v|{
+var p=v
+p.routes.push(web_fake.Route{url:url,f:f})
+p
+})
+}
+/// The requests the page made: `"GET url"` or `"POST url body"`.
+pub fn requests(self)->List[Str]{
+var out:List[Str]=[]
+for r in self.st.read(|p|p.requests){
+out.push(if r.0=="GET"{"GET {r.1}"}else{"{r.0} {r.1} {r.2}"})
+}
+out
+}
+/// What the page wrote to the console: `"log: text"` and `"error: text"`.
+pub fn console(self)->List[Str]{
+self.st.read(|p|p.logs)
+}
+/// The page as markup, as `--dump-dom` shows it (compact, no white space between elements).
+pub fn dump(self)->Str{
+self.st.read(|p|p.html(1))
+}
+/// Whether an element matches the selector (`#id`, `.class`, `tag`, `[attr]`, `[attr=value]`, compounds, ` ` and `>`, commas).
+pub fn exists(self,sel:Str)->Bool{
+not self.st.read(|p|p.find_all(sel)).is_empty()
+}
+/// How many elements of the page match.
+pub fn count(self,sel:Str)->Int{
+self.st.read(|p|p.find_all(sel)).len()
+}
+/// The text of the first element that matches (`""` when none does).
+pub fn text(self,sel:Str)->Str{
+self.st.read(|p|{
+let f=p.find_all(sel)
+if f.is_empty(){""}else{p.text_of(f[0])}
+})
+}
+/// An attribute of the first element that matches.
+pub fn attr(self,sel:Str,name:Str)->Opt[Str]{
+self.st.read(|p|{
+let f=p.find_all(sel)
+if f.is_empty(){none}else{p.attr_of(f[0],name.lower())}
+})
+}
+/// A property (as `get_prop`) of the first element that matches.
+pub fn prop(self,sel:Str,name:Str)->Str{
+self.st.read(|p|{
+let f=p.find_all(sel)
+if f.is_empty(){""}else{p.prop_of(f[0],name)}
+})
+}
+/// A CSS property of the first element that matches (`""` when it was never set).
+pub fn style(self,sel:Str,name:Str)->Str{
+self.st.read(|p|{
+let f=p.find_all(sel)
+if f.is_empty(){""}else{web_fake.pair_get(p.els[f[0]].styles,name).unwrap_or("")}
+})
+}
+/// The pixels on the first canvas that matches (`none` for no canvas): what `put_pixels` put there, `std.gfx`'s own pixels, so that `gfx.Image{width:w,height:h,px:px}` is the picture
+/// (`image.to_rgba()` is what a browser reads back, and `hash.crc32_bytes` of that is the CRC the golden pictures have).
+pub fn canvas(self,sel:Str)->Opt[Buf[U32]]{
+self.st.read(|p|{
+let f=p.find_all(sel)
+if f.is_empty()or p.els[f[0]].tag!="canvas"{
+none
+}else{
+some(p.els[f[0]].px)
+}
+})
+}
+/// The size of the first canvas that matches in its own pixels, `(0, 0)` for none.
+pub fn canvas_size(self,sel:Str)->(Int,Int){
+self.st.read(|p|{
+let f=p.find_all(sel)
+if f.is_empty()or p.els[f[0]].tag!="canvas"{
+(0,0)
+}else{
+(p.els[f[0]].w,p.els[f[0]].h)
+}
+})
+}
+/// How many times `put_pixels` drew on the first canvas that matches.
+pub fn canvas_puts(self,sel:Str)->Int{
+self.st.read(|p|{
+let f=p.find_all(sel)
+if f.is_empty(){0}else{p.els[f[0]].puts}
+})
+}
+/// The local storage: what the page keeps (`storage(key)`) and what a test puts there before the page starts.
+pub fn storage(self,key:Str)->Opt[Str]{
+self.st.read(|p|p.storage.get(key))
+}
+pub fn set_storage(self,key:Str,value:Str){
+self.st.update(|v|{
+var p=v
+p.storage[key]=value
+p
+})
+}
+/// The title of the page (`web.set_title`).
+pub fn title(self)->Str{
+self.st.read(|p|p.els[3].text)
+}
+/// The address of the page (`http://localhost/index.html` at first).
+pub fn location(self)->Str{
+self.st.read(|p|p.href)
+}
+/// Sets the address the page starts at (`"http://localhost/index.html?level=3"`), before the program runs.
+pub fn set_location(self,url:Str){
+self.st.update(|v|{
+var p=v
+p.href=url
+p.hist=[url]
+p
+})
+}
+/// The addresses of the history, the first one the start (`push_state` adds one, `replace_state` changes the last).
+pub fn history(self)->List[Str]{
+self.st.read(|p|p.hist)
+}
+/// Whether an element is in fullscreen.
+pub fn fullscreen(self)->Bool{
+self.st.read(|p|p.full!=0)
+}
+/// A pad of the page (`std.input_web`): slot `i` (0 to 3), whether it is connected, the buttons as a mask in `std.input`'s order and the sticks (y down) and triggers.
+pub fn set_pad(self,i:Int,connected:Bool,buttons:Int,lx:Float,ly:Float,rx:Float,ry:Float,lt:Float,rt:Float){
+self.st.update(|v|{
+var p=v
+p.pads[i]=web_fake.Pad{connected:connected,buttons:buttons,lx:web_fake.rnd(lx*1000.0),ly:web_fake.rnd(ly*1000.0),rx:web_fake.rnd(rx*1000.0),ry:web_fake.rnd(ry*1000.0),lt:web_fake.rnd(lt*1000.0),rt:web_fake.rnd(rt*1000.0)}
+p
+})
+}
+/// The rumbles the program asked of pads: `(slot, low, high)`.
+pub fn rumbles(self)->List[(Int,Float,Float)]{
+var out:List[(Int,Float,Float)]=[]
+for r in self.st.read(|p|p.vibes){
+out.push((r.0,r.1.to[Float]()/1000.0,r.2.to[Float]()/1000.0))
+}
+out
+}
+/// Whether the sound may play (a key, click or touch of the person came: `key_down`, `click` and the like unlock it, as the real page's first gesture does).
+pub fn audio_ready(self)->Bool{
+self.st.read(|p|p.audio_unlocked)
+}
+pub fn unlock_audio(self){
+self.st.update(|v|{
+var p=v
+p.audio_unlocked=true
+p
+})
+}
+/// The sound asks the program for `frames` frames of sound (the page's worklet does it all the time): the frames the program handed back.
+pub fn pull_audio(self,frames:Int)->Int!web!audio{
+let id=self.st.modify(|v|{
+var p=v
+p.audio_want=frames
+p.audio_frames=0
+let h=p.audio_handler
+(p,h)
+})
+if id<0{
+return 0
+}
+web.event(id)
+self.st.read(|p|p.audio_frames)
+}
+/// The loudest sample the program handed to the sound so far, 0.0 to 1.0.
+pub fn audio_peak(self)->Float{
+self.st.read(|p|p.audio_peak).to[Float]()/32768.0
+}
+}
