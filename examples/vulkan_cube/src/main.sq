@@ -6,6 +6,7 @@
 //     cube spv                   a window until it is closed
 //     cube spv --auto 40         40 frames, one resize in the middle, the pictures checked against gpu.soft, then it exits
 //     cube spv --bench 300       frame times at 1920 by 1080 (a spinning cube, then 64 cubes), 300 frames each, then it exits
+//     cube spv --forge 300 [W H SM [apart]]   frame times of the forge-like scene (`src/forge.sq`: 5,992 surfels, 64 bobbing characters, a shadow map of SM by SM; default 1920 by 1080 and 128)
 //
 // Without a Vulkan loader, a device that can present, or a desktop, the program prints `skip: REASON` and exits with 0.
 use std.io
@@ -15,6 +16,7 @@ use std.vulkan
 use std.time
 use pkg.cube
 use pkg.crowd
+use pkg.forge
 
 /// The depth image the frames use (it follows the size of the swap chain).
 struct Run{
@@ -136,6 +138,11 @@ pub fn main()!io!gpu!fs!ui!env!time{
 let dir=if arg(0)!=""{arg(0)}else{"spv"}
 let auto=if arg(1)=="--auto"{arg(2).parse_int().unwrap_or(40)}else{0}
 let bench=if arg(1)=="--bench"{arg(2).parse_int().unwrap_or(300)}else{0}
+let forge_n=if arg(1)=="--forge"{arg(2).parse_int().unwrap_or(300)}else{0}
+let fw=if arg(3)!=""{arg(3).parse_int().unwrap_or(1920)}else{1920}
+let fh=if arg(4)!=""{arg(4).parse_int().unwrap_or(1080)}else{1080}
+let fsm=if arg(5)!=""{arg(5).parse_int().unwrap_or(128)}else{128}
+let fapart=arg(6)=="apart"
 match window.open("Siqod: Vulkan cube",if auto>0{64}else{480},if auto>0{48}else{320}){
 err(e)=>{
 io.print("skip: no window: {e}")
@@ -146,13 +153,22 @@ ok(_)=>{}
 if bench>0{
 window.set_client_size(1920,1080)
 }
+if forge_n>0{
+window.set_client_size(fw,fh)
+}
 match vulkan.open_window(window.native_handle()){
 err(e)=>{
 io.print("skip: {e.text()}")
 window.close()
 return
 }
-ok(d)=>cube_in_window(d,dir,auto,bench)
+ok(d)=>{
+if forge_n>0{
+forge_in_window(d,dir,forge_n,fsm,fapart)
+}else{
+cube_in_window(d,dir,auto,bench)
+}
+}
 }
 }
 fn cube_in_window(d:vulkan.Device,dir:Str,auto:Int,bench:Int)!io!gpu!fs!ui!time{
@@ -427,4 +443,150 @@ ends.push(e-prev)
 cpus.push(e-a)
 gpus.push(-1)
 ok(Bench{phase:b.phase,done:b.done+1,ends:ends,cpus:cpus,gpus:gpus,run:run,colour:b.colour})
+}
+// ---- the forge-like scene ----
+struct FDrawn{
+picture:Bytes
+w:Int
+h:Int
+run:Run
+drawn:Bool
+cpu:Int
+shadow:Int
+gpu:Int
+}
+struct FBench{
+done:Int
+ends:List[Int]
+cpus:List[Int]
+shadows:List[Int]
+gpus:List[Int]
+run:Run
+}
+/// One frame of the forge scene into the swap chain: the 64 characters bob (their matrices are made in Siqod and written to the buffer of the frame's slot), the shadow pass (`render`: it
+/// submits and waits for its fence), then the lit pass straight into the swap chain (`end_frame`). `cpu` is the time from the acquire to the return of `end_frame`, `shadow` the call of the
+/// shadow pass, both in nanoseconds; `gpu` the lit pass on the GPU (timestamps) of the frame that used this slot before.
+fn forge_frame(d:vulkan.Device,sc:vulkan.Swapchain,f:forge.Forge,run:Run,secs:F32,cap:Bool,t0:time.Instant)->Res[FDrawn,gpu.Err]!gpu!time{
+let begun=d.begin_frame(sc)?
+match begun{
+none=>ok(FDrawn{picture:Bytes.of([]),w:0,h:0,run:run,drawn:false,cpu:0,shadow:0,gpu:-1})
+some(fr)=>{
+let a=time.now().since(t0).nanos()
+let g=d.gpu_time_ns(sc,fr.slot)?.unwrap_or(-1)
+let run2=fit_depth(d,run,fr.width,fr.height)?
+d.write_host(f.models[fr.slot],0,gpu.f32s(forge.characters(secs).0))?
+let s0=time.now().since(t0).nanos()
+forge.shadow_pass(d,f,fr.slot)?
+let s1=time.now().since(t0).nanos()
+let sh=d.end_frame(sc,fr,forge.clear(),some(run2.depth),forge.main_draws(f,fr.slot),cap)?
+let b=time.now().since(t0).nanos()
+ok(FDrawn{picture:sh.picture,w:fr.width,h:fr.height,run:run2,drawn:sh.shown,cpu:b-a,shadow:s1-s0,gpu:g})
+}
+}
+}
+fn forge_in_window(d:vulkan.Device,dir:Str,frames:Int,sm:Int,apart:Bool)!io!gpu!fs!ui!time{
+io.print("device: {d.describe()}")
+let size=window.client_size()
+let sc=match d.create_swapchain(size.0,size.1,false){
+ok(s)=>s
+err(e)=>{
+io.print("FAILED: {e.text()}")
+d.close()
+window.close()
+panic("swapchain")
+}
+}
+io.print("swapchain: {sc.size().0}x{sc.size().1}, {sc.image_count()} images, format {sc.format_code()}")
+let f=match forge.make(d,dir,"vulkan_cube",sm,2,apart,some(sc)){
+ok(s)=>s
+err(e)=>{
+io.print("FAILED: {e.text()}")
+d.destroy_swapchain(sc)
+d.close()
+window.close()
+panic("forge")
+}
+}
+match d.enable_timing(sc){
+ok(_)=>{}
+err(e)=>io.print("no GPU timestamps: {e.text()}")
+}
+io.print("forge: {f.nsurf} surfels, 64 characters, shadow map {sm}x{sm}")
+let t0=time.now()
+let z0=d.create_image(1,1,gpu.Format.Depth32F).unwrap()
+let bn=Shared.new(FBench{done:0,ends:[],cpus:[],shadows:[],gpus:[],run:Run{depth:z0,dw:1,dh:1}})
+let code=window.frame_loop(|_dt|{
+var b=bn.get()
+var prev=time.now().since(t0).nanos()
+for _k in 0..BATCH{
+if b.done<frames+WARM{
+match forge_frame(d,sc,f,b.run,forge_secs(b.done),false,t0){
+ok(r)=>{
+b=FBench{done:b.done,ends:b.ends,cpus:b.cpus,shadows:b.shadows,gpus:b.gpus,run:r.run}
+if r.drawn{
+var ends=b.ends
+var cpus=b.cpus
+var shadows=b.shadows
+var gpus=b.gpus
+let now=time.now().since(t0).nanos()
+ends.push(now-prev)
+prev=now
+cpus.push(r.cpu)
+shadows.push(r.shadow)
+gpus.push(r.gpu)
+b=FBench{done:b.done+1,ends:ends,cpus:cpus,shadows:shadows,gpus:gpus,run:b.run}
+}
+}
+err(e)=>{
+io.print("FAILED: {e.text()}")
+b=FBench{done:frames+WARM,ends:[],cpus:[],shadows:[],gpus:[],run:b.run}
+}
+}
+}
+}
+bn.set(b)
+if b.done>=frames+WARM{
+report("forge {sc.size().0}x{sc.size().1}, shadow map {sm}x{sm}, into the swap chain",b.ends,b.cpus,b.gpus)
+var sh_total=0
+var n=0
+for i in WARM..b.shadows.len(){
+sh_total+=b.shadows[i]/1000
+n+=1
+}
+if n>0{
+io.print("  the shadow pass call (submit and wait for its fence) {ms3(sh_total/n)} ms on average")
+}
+// One more frame, captured from the swap chain and compared with the picture `gpu.soft` draws of the same scene (the same matrices): pixels over 2/255.
+var shot=b.run
+var shot_done=false
+for _try in 0..3{
+if not shot_done{
+match forge_frame(d,sc,f,shot,forge_secs(b.done),true,t0){
+ok(r)=>{
+shot=r.run
+if r.picture.len()>0{
+let want=forge.run_soft(r.w,r.h,sm,apart,forge_secs(b.done))[0]
+let got=if sc.format_code()==44{swap_rb(r.picture)}else{r.picture}
+let px=forge.pixel_stats(want,got)
+io.print("  the captured frame against gpu.soft: {px.0} of {want.len()/4} pixels over 2/255, {px.1} over 8, {px.2} over 32, largest {px.3} (the ground quads in one plane tie in the depth test unless `apart`: `compiler/tests/vulkan`)")
+shot_done=true
+}
+}
+err(e)=>io.print("FAILED: {e.text()}")
+}
+}
+}
+let _w=d.wait_idle()
+d.destroy_image(b.run.depth)
+forge.destroy(d,f)
+d.destroy_swapchain(sc)
+d.close()
+window.close()
+}
+})
+io.print("closed {code}")
+}
+/// The time in seconds the characters of frame `n` are at.
+fn forge_secs(n:Int)->F32{
+n.to[F32]()*0.05+0.1
 }

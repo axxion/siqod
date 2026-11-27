@@ -549,12 +549,16 @@ def frag_px(ctx, d, pr, px, py, l0, l1, l2):
         vary, s = interp(pr, pl['varyings'], l0, l1, l2)
         dxs, dys = [], []
         if pl.get('derivs') and pr['kind'] == 0:
-            rx = interp(pr, pl['varyings'], l0 + pr['gx'][0], l1 + pr['gx'][1], l2 + pr['gx'][2])
-            ry = interp(pr, pl['varyings'], l0 + pr['gy'][0], l1 + pr['gy'][1], l2 + pr['gy'][2])
+            # The other pixel of the 2 x 2 quad: to the right from an even column, to the left from an odd one (below or above likewise);
+            # the difference is multiplied by the sign, so that it reads "next pixel minus this one" along +x and +y.
+            sx = F(-1.0) if (px & 1) == 1 else F(1.0)
+            sy = F(-1.0) if (py & 1) == 1 else F(1.0)
+            rx = interp(pr, pl['varyings'], l0 + sx * pr['gx'][0], l1 + sx * pr['gx'][1], l2 + sx * pr['gx'][2])
+            ry = interp(pr, pl['varyings'], l0 + sy * pr['gy'][0], l1 + sy * pr['gy'][1], l2 + sy * pr['gy'][2])
             zero = (F(0),) * 4
             for k in range(pl['varyings']):
-                dxs.append(vsub(rx[0][k], vary[k]) if rx[1] > F(0) else zero)
-                dys.append(vsub(ry[0][k], vary[k]) if ry[1] > F(0) else zero)
+                dxs.append(vmul(vsub(rx[0][k], vary[k]), sx) if rx[1] > F(0) else zero)
+                dys.append(vmul(vsub(ry[0][k], vary[k]), sy) if ry[1] > F(0) else zero)
         fin = {'frag_coord': (F(px) + F(0.5), F(py) + F(0.5), z, s), 'front_facing': pr['front'], 'v': vary, 'dx': dxs, 'dy': dys}
         discard, outs = frag(fin, d.binds)
         ran = 1

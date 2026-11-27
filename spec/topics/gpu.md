@@ -59,7 +59,7 @@ A stage is a pure `@shader` function:
 - **Compute** `fn(gpu.ComputeIn, gpu.Binds) -> List[gpu.Store]`: a `Store` writes four words of a storage buffer after the dispatch.
 - **Values**: `F32`, `Int`, `Bool`, `gpu.Vec2/3/4` (`+ - *`, `dot`, `cross`, `normalize`, `mix`), `gpu.Mat4` (row-major, `m * v`, `translate scale rotate_x rotate_y perspective ortho`; cosine and sine are passed), lists of a literal length.
 - **Binds** `b`: `f32 vec4 mat4 u32` read uniform and storage buffers (0 outside), `sample`, `sample_compare`, `load`, `dimensions` read textures; `sample_level(g, t, s, uv, lod)` and `sample_grad(g, t, s, uv, ddx, ddy)` pick mip levels (`SamplerDesc` has `mip`, `lod_min`, `lod_max`; `sample` is level 0).
-- **Derivatives**: with `derivs: true`, `f.dpdx(k)`, `f.dpdy(k)` are the change of varying `k` to the next pixel (zero otherwise). **Not done**: multisampling, workgroup memory (a compute stage returns its stores).
+- **Derivatives**: with `derivs: true`, `f.dpdx(k)`, `f.dpdy(k)` are the change of varying `k` inside the pixel's 2 by 2 block (to the next pixel, in an odd column or row from the previous one; zero otherwise). **Not done**: multisampling, workgroup memory (a compute stage returns its stores).
 
 ## What gpu.soft computes
 

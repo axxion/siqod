@@ -1,0 +1,502 @@
+// The forge-like scene of the corpus (`tests/gpu/src/scenes7.sq`, `docs/gpu-design.md` section 4) on `gpu.soft` and on Vulkan from the SPIR-V of the same shader functions (5.9g3, exit): a ground
+// and twelve signed-distance objects baked to 5,992 surfels (quads drawn as strips from a storage buffer, no vertex buffer), 64 instanced characters (cubes whose model matrices and tints are
+// storage buffers read through `instance_index`), a depth-only pass into a shadow map from one directional light, and the lit picture compared against it with a 2 by 2 filter. The scene is
+// the corpus's at 320 by 180 and a shadow map of 128 by 128; `make` takes other sizes (the camera has the aspect 16:9 at any of them) and as many frame slots as frames in flight.
+use std.fs
+use std.vulkan
+use pkg.cube
+
+fn len2(x:F32,y:F32)->F32{
+(x*x+y*y).sqrt()
+}
+fn len3(x:F32,y:F32,z:F32)->F32{
+((x*x+y*y)+z*z).sqrt()
+}
+fn fmax(a:F32,b:F32)->F32{
+if a>b{a}else{b}
+}
+fn fmin(a:F32,b:F32)->F32{
+if a<b{a}else{b}
+}
+@shader
+fn fabs(x:F32)->F32{
+if x<0.0{-x}else{x}
+}
+// A signed-distance object: its kind (0 sphere, 1 box, 2 torus about y, 3 capsule about y), centre, three parameters and colour.
+struct Obj{
+kind:Int
+cx:F32
+cy:F32
+cz:F32
+a:F32
+b:F32
+c:F32
+r:F32
+g:F32
+bl:F32
+}
+fn obj(kind:Int,cx:F32,cy:F32,cz:F32,a:F32,b:F32,c:F32,r:F32,g:F32,bl:F32)->forge.Obj{
+forge.Obj{kind:kind,cx:cx,cy:cy,cz:cz,a:a,b:b,c:c,r:r,g:g,bl:bl}
+}
+fn objects()->List[forge.Obj]{
+[
+forge.obj(0,-5.2,0.9,-1.0,0.9,0.0,0.0,0.85,0.35,0.30),
+forge.obj(1,-3.4,0.7,-2.2,0.7,0.7,0.7,0.30,0.55,0.85),
+forge.obj(2,-1.6,0.5,-0.6,0.7,0.3,0.0,0.90,0.80,0.30),
+forge.obj(3,0.0,0.9,-2.4,0.5,0.4,0.0,0.35,0.80,0.45),
+forge.obj(0,1.6,0.6,-0.7,0.6,0.0,0.0,0.80,0.50,0.85),
+forge.obj(1,3.2,0.5,-2.0,0.5,0.5,0.9,0.85,0.65,0.40),
+forge.obj(2,5.0,0.45,-0.8,0.6,0.25,0.0,0.40,0.75,0.80),
+forge.obj(3,-4.4,0.8,1.2,0.4,0.4,0.0,0.75,0.75,0.40),
+forge.obj(0,-2.2,0.45,1.6,0.45,0.0,0.0,0.55,0.60,0.90),
+forge.obj(1,-0.2,0.4,1.4,0.6,0.4,0.4,0.90,0.45,0.55),
+forge.obj(3,2.0,0.7,1.5,0.3,0.4,0.0,0.45,0.85,0.60),
+forge.obj(0,4.0,1.0,1.4,1.0,0.0,0.0,0.85,0.85,0.85)
+]
+}
+fn sdf(o:forge.Obj,px:F32,py:F32,pz:F32)->F32{
+if o.kind==0{
+forge.len3(px-o.cx,py-o.cy,pz-o.cz)-o.a
+}else if o.kind==1{
+let qx=forge.fabs(px-o.cx)-o.a
+let qy=forge.fabs(py-o.cy)-o.b
+let qz=forge.fabs(pz-o.cz)-o.c
+let outer=forge.len3(forge.fmax(qx,0.0),forge.fmax(qy,0.0),forge.fmax(qz,0.0))
+let inner=forge.fmin(forge.fmax(forge.fmax(qx,qy),qz),0.0)
+outer+inner
+}else if o.kind==2{
+let qx=forge.len2(px-o.cx,pz-o.cz)-o.a
+let qy=py-o.cy
+forge.len2(qx,qy)-o.b
+}else{
+let dy=py-o.cy
+let cl=if dy<-o.a{-o.a}else if dy>o.a{o.a}else{dy}
+forge.len3(px-o.cx,dy-cl,pz-o.cz)-o.b
+}
+}
+// The surfels of an object: the points of a 10 by 10 by 10 grid over its box that lie within 0.6 cells of its surface, moved onto the surface along the
+// gradient of the distance. Each is twelve floats: centre and size, normal, colour.
+fn bake(o:forge.Obj)->List[F32]{
+var ex=o.a
+var ey=o.a
+var ez=o.a
+if o.kind==1{
+ey=o.b
+ez=o.c
+}else if o.kind==2{
+ex=o.a+o.b
+ey=o.b
+ez=o.a+o.b
+}else if o.kind==3{
+ex=o.b
+ey=o.a+o.b
+ez=o.b
+}
+ex=ex+0.15
+ey=ey+0.15
+ez=ez+0.15
+let cmax=(2.0*forge.fmax(forge.fmax(ex,ey),ez))/10.0
+var out:List[F32]=[]
+for i in 0..10{
+let px=o.cx+(((i.to[F32]()+0.5)*2.0)/10.0-1.0)*ex
+for j in 0..10{
+let py=o.cy+(((j.to[F32]()+0.5)*2.0)/10.0-1.0)*ey
+for k in 0..10{
+let pz=o.cz+(((k.to[F32]()+0.5)*2.0)/10.0-1.0)*ez
+let d=forge.sdf(o,px,py,pz)
+if forge.fabs(d)<0.6*cmax{
+let e:F32=0.01
+let gx=forge.sdf(o,px+e,py,pz)-forge.sdf(o,px-e,py,pz)
+let gy=forge.sdf(o,px,py+e,pz)-forge.sdf(o,px,py-e,pz)
+let gz=forge.sdf(o,px,py,pz+e)-forge.sdf(o,px,py,pz-e)
+let kk=1.0/forge.len3(gx,gy,gz)
+let nx=gx*kk
+let ny=gy*kk
+let nz=gz*kk
+for v in[px-d*nx,py-d*ny,pz-d*nz,0.65*cmax,nx,ny,nz,0.0,o.r,o.g,o.bl,1.0]{
+out.push(v)
+}
+}
+}
+}
+}
+out
+}
+/// All the surfels: a ground of 40 by 28 (in two shades of a checker) and the twelve objects. The quads of the ground overlap their neighbours in one plane, so which of two wins the depth test is
+/// decided by rounding in the interpolated depth (different on `gpu.soft` and on hardware); with `apart` the quads of four neighbours stand 0 to 3 mm above the plane and there is no tie.
+pub fn surfels(apart:Bool)->List[F32]{
+var out:List[F32]=[]
+for i in 0..40{
+for j in 0..28{
+let x=-7.0+0.35*(i.to[F32]()+0.5)
+let z=-5.0+0.4*(j.to[F32]()+0.5)
+let s:F32=if((i/4)+(j/4))%2==0{1.0}else{0.8}
+let y:F32=if apart{0.001*((i%2)+2*(j%2)).to[F32]()}else{0.0}
+for v in[x,y,z,0.3,0.0,1.0,0.0,0.0,0.55*s,0.52*s,0.45*s,1.0]{
+out.push(v)
+}
+}
+}
+for o in forge.objects(){
+for v in forge.bake(o){
+out.push(v)
+}
+}
+out
+}
+@shader
+fn corner(v:gpu.VertexIn,b:gpu.Binds)->gpu.Vec3{
+let i=v.instance_index
+let d0=b.vec4(0,0,3*i)
+let d1=b.vec4(0,0,3*i+1)
+let n=d1.xyz()
+let up=if forge.fabs(n.y)<0.9{gpu.v3(0.0,1.0,0.0)}else{gpu.v3(1.0,0.0,0.0)}
+let t=up.cross(n).normalize()
+let bb=n.cross(t)
+let sx=((v.vertex_index%2)*2-1).to[F32]()
+let sy=((v.vertex_index/2)*2-1).to[F32]()
+d0.xyz()+(t*sx+bb*sy)*d0.w
+}
+@shader(vertex)
+fn surfel_shadow_vs(v:gpu.VertexIn,b:gpu.Binds)->gpu.VertexOut{
+let w=forge.corner(v,b)
+gpu.VertexOut{pos:b.mat4(0,3,1).mul_vec(w.extend(1.0)),v:[]}
+}
+@shader
+fn shade_vs(w:gpu.Vec3,n:gpu.Vec4,c:gpu.Vec4,b:gpu.Binds)->gpu.VertexOut{
+let lp=b.mat4(0,3,1).mul_vec(w.extend(1.0))
+gpu.VertexOut{pos:b.mat4(0,3,0).mul_vec(w.extend(1.0)),v:[n,c,gpu.v4(lp.x*0.5+0.5,0.5-lp.y*0.5,lp.z,0.0)]}
+}
+@shader(vertex)
+fn surfel_vs(v:gpu.VertexIn,b:gpu.Binds)->gpu.VertexOut{
+let w=forge.corner(v,b)
+let i=v.instance_index
+forge.shade_vs(w,b.vec4(0,0,3*i+1),b.vec4(0,0,3*i+2),b)
+}
+@shader
+fn char_world(v:gpu.VertexIn,b:gpu.Binds)->gpu.Vec4{
+let p=v.attrs[0]
+b.mat4(0,0,v.instance_index).mul_vec(gpu.v4(p.x,p.y,p.z,1.0))
+}
+@shader(vertex)
+fn char_shadow_vs(v:gpu.VertexIn,b:gpu.Binds)->gpu.VertexOut{
+gpu.VertexOut{pos:b.mat4(0,3,1).mul_vec(forge.char_world(v,b)),v:[]}
+}
+@shader(vertex)
+fn char_vs(v:gpu.VertexIn,b:gpu.Binds)->gpu.VertexOut{
+let n=v.attrs[1]
+let w=forge.char_world(v,b)
+forge.shade_vs(w.xyz(),b.mat4(0,0,v.instance_index).mul_vec(gpu.v4(n.x,n.y,n.z,0.0)),b.vec4(0,4,v.instance_index),b)
+}
+@shader(fragment)
+fn main_fs(f:gpu.FragIn,b:gpu.Binds)->gpu.FragOut{
+let n=f.v[0].xyz().normalize()
+let l=b.vec4(0,3,8).xyz()
+let ndl=gpu.saturate(n.dot(l))
+let sc=f.v[2]
+let sh=b.sample_compare(0,1,2,sc.xy(),sc.z-0.004)
+let k=0.25+0.15*n.y+0.75*ndl*sh
+let c=f.v[1]
+gpu.color(gpu.v4(c.x*k,c.y*k,c.z*k,1.0))
+}
+fn shadow_layout()->List[gpu.LayoutEntry]{
+[gpu.LayoutEntry{binding:0,kind:gpu.BindKind.Storage},gpu.LayoutEntry{binding:3,kind:gpu.BindKind.Uniform}]
+}
+fn main_layout()->List[gpu.LayoutEntry]{
+[gpu.LayoutEntry{binding:0,kind:gpu.BindKind.Storage},gpu.LayoutEntry{binding:1,kind:gpu.BindKind.DepthTexture},gpu.LayoutEntry{binding:2,kind:gpu.BindKind.Comparison},gpu.LayoutEntry{binding:3,kind:gpu.BindKind.Uniform}]
+}
+fn char_layout()->List[gpu.LayoutEntry]{
+[gpu.LayoutEntry{binding:0,kind:gpu.BindKind.Storage},gpu.LayoutEntry{binding:1,kind:gpu.BindKind.DepthTexture},gpu.LayoutEntry{binding:2,kind:gpu.BindKind.Comparison},gpu.LayoutEntry{binding:3,kind:gpu.BindKind.Uniform},gpu.LayoutEntry{binding:4,kind:gpu.BindKind.Storage}]
+}
+// The model matrices (16 floats each) and tints (4) of the 64 characters: a grid of 16 by 4 standing on the ground, four headings. At `t` of 0 they stand as the corpus has them; at another
+// `t` (seconds) each bobs by up to 6 cm, which is what a frame loop rewrites every frame.
+pub fn characters(t:F32)->(List[F32],List[F32]){
+var models:List[F32]=[]
+var tints:List[F32]=[]
+let headings=[(1.0,0.0),(0.8660254,0.5),(0.5,0.8660254),(0.0,1.0)]
+for i in 0..64{
+let gx=-6.0+0.8*(i%16).to[F32]()
+let gz=2.6+0.9*(i/16).to[F32]()
+let h=headings[i%4]
+let bob=if t==0.0{0.0}else{0.06*(t+i.to[F32]()*0.7).sin()}
+let model=gpu.Mat4.translate(gx,0.36+bob,gz).mul_mat(gpu.Mat4.rotate_y(h.0,h.1).mul_mat(gpu.Mat4.scale(0.22,0.45,0.22)))
+for w in model.to_list(){
+models.push(w)
+}
+tints.push(0.6+0.4*((i*5)%7).to[F32]()/6.0)
+tints.push(0.6+0.4*((i*3)%5).to[F32]()/4.0)
+tints.push(0.6+0.4*((i*2)%3).to[F32]()/2.0)
+tints.push(1.0)
+}
+(models,tints)
+}
+/// The matrices of the scene: the camera (a perspective view at 30 degrees above the ground) and the light (an orthographic view along the light's direction,
+/// 20 by 20 units), as 32 floats, then the direction to the light.
+pub fn uniforms()->List[F32]{
+let proj=gpu.Mat4.perspective(2.4142137,320.0/180.0,0.5,60.0)
+let view=gpu.Mat4.translate(0.0,-0.5,-13.0).mul_mat(gpu.Mat4.rotate_x(0.8660254,0.5))
+let cam=proj.mul_mat(view)
+let l=gpu.v3(0.5,0.8,0.33).normalize()
+let right=gpu.v3(0.0,1.0,0.0).cross(l).normalize()
+let up=l.cross(right)
+let lv=gpu.Mat4.from_rows([right.x,right.y,right.z,0.0,up.x,up.y,up.z,0.0,l.x,l.y,l.z,0.0,0.0,0.0,0.0,1.0])
+let lo=gpu.Mat4.from_rows([0.1,0.0,0.0,0.0,0.0,0.1,0.0,0.0,0.0,0.0,-0.05,0.5,0.0,0.0,0.0,1.0])
+let lvp=lo.mul_mat(lv)
+var out=cam.to_list()
+for w in lvp.to_list(){
+out.push(w)
+}
+out.push(l.x)
+out.push(l.y)
+out.push(l.z)
+out.push(0.0)
+out
+}
+
+// ---- the pictures ----
+/// The pictures `gpu.soft` draws of the scene at `w` by `h` with a shadow map of `sm` by `sm`: the colour and the shadow map (depth, 32-bit floats).
+pub fn run_soft(w:Int,h:Int,sm:Int,apart:Bool,secs:F32)->List[Bytes]!gpu{
+let dev=gpu.soft().unwrap()
+let q=dev.queue()
+let t=dev.create_texture(w,h,gpu.Format.Rgba8,gpu.TARGET|gpu.SAMPLE|gpu.COPY_SRC|gpu.COPY_DST,"rt").unwrap()
+let dt=dev.create_texture(w,h,gpu.Format.Depth32F,gpu.TARGET|gpu.SAMPLE|gpu.COPY_SRC|gpu.COPY_DST,"dt").unwrap()
+let smt=dev.create_texture(sm,sm,gpu.Format.Depth32F,gpu.TARGET|gpu.SAMPLE|gpu.COPY_SRC,"shadow map").unwrap()
+let sf=forge.surfels(apart)
+let nsurf=sf.len()/12
+let surf=dev.create_buffer_with(gpu.STORAGE,gpu.f32s(sf),"surfels").unwrap()
+let ch=forge.characters(secs)
+let models=dev.create_buffer_with(gpu.STORAGE,gpu.f32s(ch.0),"models").unwrap()
+let tints=dev.create_buffer_with(gpu.STORAGE,gpu.f32s(ch.1),"tints").unwrap()
+let un=dev.create_buffer_with(gpu.UNIFORM,gpu.f32s(forge.uniforms()),"uniforms").unwrap()
+let samp=dev.create_sampler(gpu.SamplerDesc.comparison(gpu.Compare.LessEqual,true)).unwrap()
+let sl=forge.shadow_layout()
+let ml=forge.main_layout()
+let cl=forge.char_layout()
+let bg_ss=dev.create_bind_group(sl,[gpu.BindEntry{binding:0,res:gpu.Resource.Storage(surf)},gpu.BindEntry{binding:3,res:gpu.Resource.Uniform(un)}]).unwrap()
+let bg_cs=dev.create_bind_group(sl,[gpu.BindEntry{binding:0,res:gpu.Resource.Storage(models)},gpu.BindEntry{binding:3,res:gpu.Resource.Uniform(un)}]).unwrap()
+let bg_sm=dev.create_bind_group(ml,[gpu.BindEntry{binding:0,res:gpu.Resource.Storage(surf)},gpu.BindEntry{binding:1,res:gpu.Resource.Depth(smt)},gpu.BindEntry{binding:2,res:gpu.Resource.Samp(samp)},gpu.BindEntry{binding:3,res:gpu.Resource.Uniform(un)}]).unwrap()
+let bg_cm=dev.create_bind_group(cl,[gpu.BindEntry{binding:0,res:gpu.Resource.Storage(models)},gpu.BindEntry{binding:1,res:gpu.Resource.Depth(smt)},gpu.BindEntry{binding:2,res:gpu.Resource.Samp(samp)},gpu.BindEntry{binding:3,res:gpu.Resource.Uniform(un)},gpu.BindEntry{binding:4,res:gpu.Resource.Storage(tints)}]).unwrap()
+let ds=some(gpu.DepthState.test(gpu.Format.Depth32F,true,gpu.Compare.Less))
+let tg=[gpu.ColorTarget.replace(gpu.Format.Rgba8)]
+let vb=dev.create_buffer_with(gpu.VERTEX|gpu.COPY_DST,gpu.f32s(cube.cube_vertices()),"cube vertices").unwrap()
+let ib=dev.create_buffer_with(gpu.INDEX,gpu.u16s(cube.cube_indices()),"cube indices").unwrap()
+let p_ss=forge.soft_pipe(dev,forge.surfel_shadow_vs,none,[],0,gpu.Topology.TriangleStrip,gpu.Cull.Off,[],ds,[sl])
+let p_cs=forge.soft_pipe(dev,forge.char_shadow_vs,none,[cube.cube_layout()],0,gpu.Topology.TriangleList,gpu.Cull.Off,[],ds,[sl])
+let p_sm=forge.soft_pipe(dev,forge.surfel_vs,some(forge.main_fs),[],3,gpu.Topology.TriangleStrip,gpu.Cull.Off,tg,ds,[ml])
+let p_cm=forge.soft_pipe(dev,forge.char_vs,some(forge.main_fs),[cube.cube_layout()],3,gpu.Topology.TriangleList,gpu.Cull.Back,tg,ds,[cl])
+var e=dev.encoder()
+var s=e.begin_pass(gpu.PassDesc{label:"shadow",colors:[],depth:some(gpu.DepthAttach.clear(smt,1.0))})
+s.set_pipeline(p_ss)
+s.set_bind_group(0,bg_ss)
+s.draw(4,nsurf,0,0)
+s.set_pipeline(p_cs)
+s.set_bind_group(0,bg_cs)
+s.set_vertex_buffer(0,vb,0)
+s.set_index_buffer(ib,gpu.IndexFormat.U16,0)
+s.draw_indexed(36,64,0,0,0)
+e.end_pass(own s)
+var p=e.begin_pass(gpu.PassDesc{label:"forge",colors:[gpu.ColorAttach.clear(t,forge.clear())],depth:some(gpu.DepthAttach.clear(dt,1.0))})
+p.set_pipeline(p_sm)
+p.set_bind_group(0,bg_sm)
+p.draw(4,nsurf,0,0)
+p.set_pipeline(p_cm)
+p.set_bind_group(0,bg_cm)
+p.set_vertex_buffer(0,vb,0)
+p.set_index_buffer(ib,gpu.IndexFormat.U16,0)
+p.draw_indexed(36,64,0,0,0)
+e.end_pass(own p)
+q.submit([e.finish().unwrap()]).unwrap()
+[q.read_texture(t).unwrap(),q.read_texture(smt).unwrap()]
+}
+fn soft_pipe(dev:gpu.Device,vs:|gpu.VertexIn,gpu.Binds|->gpu.VertexOut,fs:Opt[|gpu.FragIn,gpu.Binds|->gpu.FragOut],bufs:List[gpu.VertexLayout],nvary:Int,topo:gpu.Topology,cull:gpu.Cull,targets:List[gpu.ColorTarget],depth:Opt[gpu.DepthState],layouts:List[List[gpu.LayoutEntry]])->gpu.RenderPipeline!gpu{
+dev.create_render_pipeline(gpu.RenderPipelineDesc{label:"forge",vertex:vs,fragment:fs,buffers:bufs,varyings:nvary,topology:topo,cull:cull,front:gpu.FrontFace.Ccw,targets:targets,depth:depth,layouts:layouts,derivs:false}).unwrap()
+}
+pub fn clear()->gpu.Vec4{
+gpu.v4(0.45,0.6,0.8,1.0)
+}
+
+/// What the scene needs on a Vulkan device: the buffers, the shadow map and bind groups of each frame slot (a frame in flight reads its own matrices and shadow map: `slot`), the
+/// pipelines (the lit ones into a picture of our own or into the swap chain), and the geometry of the characters.
+pub struct Forge{
+pub nsurf:Int
+pub slots:Int
+pub surf:vulkan.Buffer
+pub models:List[vulkan.Buffer]
+pub tints:vulkan.Buffer
+pub un:vulkan.Buffer
+pub vb:vulkan.Buffer
+pub ib:vulkan.Buffer
+pub samp:vulkan.Sampler
+pub maps:List[vulkan.Image]
+pub bg_ss:vulkan.BindGroup
+pub bg_cs:List[vulkan.BindGroup]
+pub bg_sm:List[vulkan.BindGroup]
+pub bg_cm:List[vulkan.BindGroup]
+pub p_ss:vulkan.Pipeline
+pub p_cs:vulkan.Pipeline
+pub p_sm:vulkan.Pipeline
+pub p_cm:vulkan.Pipeline
+}
+fn spv(dir:Str,pkg:Str,name:Str)->Res[Bytes,gpu.Err]!fs{
+match fs.read_bytes("{dir}/{pkg}.forge.{name}.spv"){
+ok(b)=>ok(b)
+err(e)=>err(gpu.Err{code:"APP001",msg:"cannot read the shader `{name}` in `{dir}` (run `siq shader -o {dir}`): {e}"})
+}
+}
+fn pdesc(vs:Bytes,fs:Opt[Bytes],bufs:List[gpu.VertexLayout],topo:gpu.Topology,cull:gpu.Cull,targets:List[gpu.ColorTarget],layouts:List[List[gpu.LayoutEntry]])->vulkan.PipelineDesc{
+vulkan.PipelineDesc{vertex:vs,fragment:fs,buffers:bufs,topology:topo,cull:cull,front:gpu.FrontFace.Ccw,targets:targets,depth:some(gpu.DepthState.test(gpu.Format.Depth32F,true,gpu.Compare.Less)),layouts:layouts}
+}
+/// Makes the scene from the SPIR-V in `dir` (the output of `siq shader -o dir`; `pkg` is the package the shader functions are in): `slots` sets of the per-frame resources, a shadow map of `sm` by `sm`;
+/// with `sc` the lit pipelines draw into the images of the swap chain, else into pictures of our own.
+pub fn make(d:vulkan.Device,dir:Str,pkg:Str,sm:Int,slots:Int,apart:Bool,sc:Opt[vulkan.Swapchain])->Res[forge.Forge,gpu.Err]!gpu!fs{
+let sf=forge.surfels(apart)
+let surf=d.upload(gpu.f32s(sf),gpu.STORAGE)?
+let ch=forge.characters(0.0)
+let tints=d.upload(gpu.f32s(ch.1),gpu.STORAGE)?
+let un=d.upload(gpu.f32s(forge.uniforms()),gpu.STORAGE)?
+let vb=d.upload(gpu.f32s(cube.cube_vertices()),gpu.VERTEX)?
+let ib=d.upload(gpu.u16s(cube.cube_indices()),gpu.INDEX)?
+let samp=d.create_sampler(gpu.SamplerDesc.comparison(gpu.Compare.LessEqual,true))?
+let sl=forge.shadow_layout()
+let ml=forge.main_layout()
+let cl=forge.char_layout()
+let bg_ss=d.create_bind_group(sl,[vulkan.Bound.Buf(surf),vulkan.Bound.Buf(un)])?
+var models:List[vulkan.Buffer]=[]
+var maps:List[vulkan.Image]=[]
+var bg_cs:List[vulkan.BindGroup]=[]
+var bg_sm:List[vulkan.BindGroup]=[]
+var bg_cm:List[vulkan.BindGroup]=[]
+for _i in 0..slots{
+let m=d.create_buffer(64*64,gpu.STORAGE,true)?
+d.write_host(m,0,gpu.f32s(ch.0))?
+let map=d.create_image(sm,sm,gpu.Format.Depth32F)?
+models.push(m)
+maps.push(map)
+bg_cs.push(d.create_bind_group(sl,[vulkan.Bound.Buf(m),vulkan.Bound.Buf(un)])?)
+bg_sm.push(d.create_bind_group(ml,[vulkan.Bound.Buf(surf),vulkan.Bound.Tex(map),vulkan.Bound.Smp(samp),vulkan.Bound.Buf(un)])?)
+bg_cm.push(d.create_bind_group(cl,[vulkan.Bound.Buf(m),vulkan.Bound.Tex(map),vulkan.Bound.Smp(samp),vulkan.Bound.Buf(un),vulkan.Bound.Buf(tints)])?)
+}
+let tg=[gpu.ColorTarget.replace(gpu.Format.Rgba8)]
+let p_ss=d.create_pipeline(forge.pdesc(forge.spv(dir,pkg,"surfel_shadow_vs")?,none,[],gpu.Topology.TriangleStrip,gpu.Cull.Off,[],[sl]))?
+let p_cs=d.create_pipeline(forge.pdesc(forge.spv(dir,pkg,"char_shadow_vs")?,none,[cube.cube_layout()],gpu.Topology.TriangleList,gpu.Cull.Off,[],[sl]))?
+let fsb=forge.spv(dir,pkg,"main_fs")?
+let d_sm=forge.pdesc(forge.spv(dir,pkg,"surfel_vs")?,some(fsb),[],gpu.Topology.TriangleStrip,gpu.Cull.Off,tg,[ml])
+let d_cm=forge.pdesc(forge.spv(dir,pkg,"char_vs")?,some(fsb),[cube.cube_layout()],gpu.Topology.TriangleList,gpu.Cull.Back,tg,[cl])
+var p_sm=d.create_pipeline(d_sm)?
+var p_cm=d.create_pipeline(d_cm)?
+match sc{
+some(c)=>{
+d.destroy_pipeline(p_sm)
+d.destroy_pipeline(p_cm)
+p_sm=d.create_pipeline_for(d_sm,c)?
+p_cm=d.create_pipeline_for(d_cm,c)?
+}
+none=>{}
+}
+ok(forge.Forge{nsurf:sf.len()/12,slots:slots,surf:surf,models:models,tints:tints,un:un,vb:vb,ib:ib,samp:samp,maps:maps,bg_ss:bg_ss,bg_cs:bg_cs,bg_sm:bg_sm,bg_cm:bg_cm,p_ss:p_ss,p_cs:p_cs,p_sm:p_sm,p_cm:p_cm})
+}
+pub fn destroy(d:vulkan.Device,f:forge.Forge)!gpu{
+d.destroy_pipeline(f.p_ss)
+d.destroy_pipeline(f.p_cs)
+d.destroy_pipeline(f.p_sm)
+d.destroy_pipeline(f.p_cm)
+for g in f.bg_cm{
+d.destroy_bind_group(g)
+}
+for g in f.bg_sm{
+d.destroy_bind_group(g)
+}
+for g in f.bg_cs{
+d.destroy_bind_group(g)
+}
+d.destroy_bind_group(f.bg_ss)
+for m in f.maps{
+d.destroy_image(m)
+}
+for m in f.models{
+d.destroy_buffer(m)
+}
+d.destroy_sampler(f.samp)
+d.destroy_buffer(f.ib)
+d.destroy_buffer(f.vb)
+d.destroy_buffer(f.un)
+d.destroy_buffer(f.tints)
+d.destroy_buffer(f.surf)
+}
+fn plain(p:vulkan.Pipeline,vertex:List[vulkan.Buffer],index:Opt[vulkan.Buffer],count:Int,instances:Int,g:vulkan.BindGroup)->vulkan.Draw{
+vulkan.Draw{pipeline:p,vertex:vertex,index:index,index32:false,count:count,instances:instances,first:0,base_vertex:0,first_instance:0,blend_constant:gpu.v4(0.0,0.0,0.0,0.0),groups:[g],scissor:none}
+}
+/// The draws of the shadow pass for a frame slot: the surfels (a strip of four vertices each, one instance each), then the 64 characters.
+pub fn shadow_draws(f:forge.Forge,slot:Int)->List[vulkan.Draw]{
+[forge.plain(f.p_ss,[],none,4,f.nsurf,f.bg_ss),forge.plain(f.p_cs,[f.vb],some(f.ib),36,64,f.bg_cs[slot])]
+}
+/// The draws of the lit pass for a frame slot.
+pub fn main_draws(f:forge.Forge,slot:Int)->List[vulkan.Draw]{
+[forge.plain(f.p_sm,[],none,4,f.nsurf,f.bg_sm[slot]),forge.plain(f.p_cm,[f.vb],some(f.ib),36,64,f.bg_cm[slot])]
+}
+/// The shadow pass of a slot: the shadow map is cleared and drawn (the pass submits and waits for its fence).
+pub fn shadow_pass(d:vulkan.Device,f:forge.Forge,slot:Int)->Res[Unit,gpu.Err]!gpu{
+d.render([],some(vulkan.DepthAtt{target:f.maps[slot],clear:some(1.0)}),forge.shadow_draws(f,slot))
+}
+/// The picture of the scene drawn by the Vulkan device `d` at `w` by `h` with a shadow map of `sm` by `sm`: the colour and the shadow map, as `run_soft` gives them.
+pub fn run_vulkan(d:vulkan.Device,dir:Str,pkg:Str,w:Int,h:Int,sm:Int,apart:Bool)->Res[List[Bytes],gpu.Err]!gpu!fs{
+let f=forge.make(d,dir,pkg,sm,1,apart,none)?
+let t=d.create_image(w,h,gpu.Format.Rgba8)?
+let dt=d.create_image(w,h,gpu.Format.Depth32F)?
+let r=forge.draw_both(d,f,t,dt)
+var out:Res[List[Bytes],gpu.Err]=err(gpu.Err{code:"APP002",msg:"not drawn"})
+match r{
+ok(_)=>{
+match d.read_image(t){
+ok(colour)=>{
+match d.read_image(f.maps[0]){
+ok(map)=>out=ok([colour,map])
+err(e)=>out=err(e)
+}
+}
+err(e)=>out=err(e)
+}
+}
+err(e)=>out=err(e)
+}
+d.destroy_image(dt)
+d.destroy_image(t)
+forge.destroy(d,f)
+out
+}
+fn draw_both(d:vulkan.Device,f:forge.Forge,t:vulkan.Image,dt:vulkan.Image)->Res[Unit,gpu.Err]!gpu{
+forge.shadow_pass(d,f,0)?
+d.render([vulkan.ColorAtt{target:t,clear:some(forge.clear())}],some(vulkan.DepthAtt{target:dt,clear:some(1.0)}),forge.main_draws(f,0))
+}
+/// The pixels (RGBA, 4 bytes each) of two pictures whose largest channel difference is above 2, above 8 and above 32 (of 255), and the largest difference of all.
+pub fn pixel_stats(a:Bytes,b:Bytes)->(Int,Int,Int,Int){
+var over2=0
+var over8=0
+var over32=0
+var worst=0
+if a.len()!=b.len(){
+return (a.len()+b.len(),a.len()+b.len(),a.len()+b.len(),1000000)
+}
+for i in 0..a.len()/4{
+var m=0
+for c in 0..4{
+let q=abs(a.byte_at(4*i+c)-b.byte_at(4*i+c))
+if q>m{
+m=q
+}
+}
+if m>2{
+over2+=1
+}
+if m>8{
+over8+=1
+}
+if m>32{
+over32+=1
+}
+if m>worst{
+worst=m
+}
+}
+(over2,over8,over32,worst)
+}
