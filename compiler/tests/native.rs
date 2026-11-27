@@ -412,11 +412,12 @@ fn threads_start_when_other_code_holds_the_first_thread_local_slots() {
     assert_eq!(out.replace("\r\n", "\n"), "70 204 174\n");
 }
 
-/// 5.2d: the parts of `par_map` read, on all threads at once, the values of `Shared` cells that nobody read before (`Shared.get` of a fresh cell, as the plain rasteriser
-/// of `std.gpu` reads an index buffer inside its parts): the value is counted as shared while the lock is held. `Shared.read` and `modify` once gave the result its mark
-/// after the lock was let go, and a thread that took the lock in that moment counted the same object with a plain `inc`: a lost count, a block freed twice, `invalid memory
-/// access` once in a full run under load (the window is a few instructions: this run finds it only by luck; found with a delay of 100 microseconds put there by hand,
-/// 2 runs of 10 failed before the change and none of 18 after). The order in `core.sq` is what the second half of the test holds on to.
+/// 5.1b3: the parts of `par_map` read, on all threads at once, the values of `Shared` cells that nobody read before (`Shared.get` of a fresh cell, as the plain rasteriser
+/// of `std.gpu` reads an index buffer inside its parts). `Shared.read` and `modify` once gave the result its mark after the lock was let go: the first reader marked the
+/// value and then everything in it shared (a walk), and a thread that took the lock in that time counted what the walk had not reached with a plain `inc`: a lost count,
+/// a block freed twice, `invalid memory access` once in a full run under load. The program's cells hold lists of 3000 strings (the walk is long) and its parts read the
+/// last elements: with the library of before, 8 runs of 8 (and 6 of 6 on 2 and on 24 threads) ended in `invalid memory access`, with this one none of 20. The order in
+/// `core.sq` (the result shared before the lock goes) is also checked on the text, as a backstop.
 #[test]
 fn the_parts_of_par_map_read_fresh_shared_cells_with_counts_that_hold() {
     let core = std::fs::read_to_string(common::root().join("compiler/std/core.sq")).unwrap();
@@ -430,7 +431,7 @@ fn the_parts_of_par_map_read_fresh_shared_cells_with_counts_that_hold() {
     let path = exe("shared_parts", src);
     let started = std::time::Instant::now();
     'all: for threads in ["2", "8", "24"] {
-        for round in 0..4 {
+        for round in 0..3 {
             // A machine too busy to run this in a minute or so is not a test of anything: the rounds that ran count.
             if started.elapsed() > std::time::Duration::from_secs(90) {
                 eprintln!("the_parts_of_par_map_read_fresh_shared_cells_with_counts_that_hold: stopped early, the machine is too busy");
