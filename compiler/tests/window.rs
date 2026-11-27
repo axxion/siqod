@@ -123,6 +123,29 @@ fn a_window_shows_its_surface_and_answers_events() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// What a game needs of the Windows desktop (`window/native.sq`): the clipboard (a text of two lines with an accent and an emoji, the old text put back; a clipboard that
+/// holds something that is not text is left alone), a surface that follows the client area's device pixels and is read back 1:1 at the display's scale and after a
+/// `WM_DPICHANGED` to 150%, and in fullscreen, the cursor held in the window (`ClipCursor`, moves as deltas), and fingers by `WM_POINTER*` messages. Windows only.
+#[test]
+fn a_window_gives_a_game_the_desktop() {
+    if !cfg!(windows) {
+        eprintln!("skipped: the clipboard, the cursor lock and the pointer messages are Windows-only so far");
+        return;
+    }
+    let dir = package("window-native", &window_file("native.sq"));
+    let Some(out) = build_and_run(&dir, "src/main.sq") else { return };
+    let want = window_file("native_expected.txt");
+    if out.starts_with("clipboard skipped") {
+        // The person's clipboard holds an image or files: not overwritten.
+        eprintln!("note: the clipboard holds something that is not text, so its part was skipped");
+        let skip = |t: &str| t.lines().filter(|l| !l.starts_with("clipboard")).collect::<Vec<_>>().join("\n");
+        assert_eq!(skip(&out), skip(&want));
+    } else {
+        assert_eq!(out, want);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A window opened, run for some frames and closed leaves no object alive: the program is built with `--check-leaks` (it exits with 102 and `memory leaked`
 /// otherwise). Found with a bare window and an empty loop: the block of state was never freed, and `open` made the scheduler of tasks (`sys_pin_main`) that
 /// nothing ended.

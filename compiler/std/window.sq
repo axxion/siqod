@@ -15,7 +15,9 @@
 // fit its client area, in the middle with black bars, with nearest-neighbour sampling, and every place an event holds (`event_x`,
 // `event_y`) is in surface pixels, as a canvas gives them in a page. The picture is a `Buf[U32]` of `gfx.Image` pixels
 // (bytes red, green, blue, alpha; `put_pixels(canvas.pixels(), w, h, 0, 0)`). The process is per-monitor DPI aware (v2): the
-// client area of a new window is `width` by `height` times `device_pixel_ratio()` device pixels.
+// client area of a new window is `width` by `height` times `device_pixel_ratio()` device pixels (`scale_factor()`); `follow_client_size(true)` makes the surface
+// those device pixels instead, so nothing is stretched at 300%. Windows also has the clipboard (`clipboard_text`), the pointer lock (`request_pointer_lock`) and
+// touch and pen as pointer events (`event_pointer_type`, `event_pressure`).
 //
 // Events (`on`): `keydown`, `keyup` (`event_key`, `event_code`, `event_repeat`), `input` (text typed, `event_text`), `pointermove`,
 // `pointerdown`, `pointerup` (`event_x`, `event_y`, `event_button`, `event_buttons`), `wheel` (`event_wheel`), `resize`,
@@ -108,6 +110,30 @@ fn w32_post(hwnd:Ptr[U8],msg:U32,wparam:U64,lparam:I64)->I32
 fn w32_is_window(hwnd:Ptr[U8])->I32
 @symbol("SetForegroundWindow")
 fn w32_foreground(hwnd:Ptr[U8])->I32
+@symbol("OpenClipboard")
+fn w32_open_clipboard(hwnd:Ptr[U8])->I32
+@symbol("CloseClipboard")
+fn w32_close_clipboard()->I32
+@symbol("EmptyClipboard")
+fn w32_empty_clipboard()->I32
+@symbol("GetClipboardData")
+fn w32_get_clipboard(format:U32)->Ptr[U8]
+@symbol("SetClipboardData")
+fn w32_set_clipboard(format:U32,data:Ptr[U8])->Ptr[U8]
+@symbol("ClipCursor")
+fn w32_clip_cursor(rect:Ptr[I32])->I32
+@symbol("GetClipCursor")
+fn w32_get_clip_cursor(rect:Ptr[I32])->I32
+@symbol("SetCursorPos")
+fn w32_set_cursor_pos(x:I32,y:I32)->I32
+@symbol("ClientToScreen")
+fn w32_client_to_screen(hwnd:Ptr[U8],point:Ptr[I32])->I32
+@symbol("GetPointerType")
+fn w32_pointer_type(id:U32,kind:Ptr[U32])->I32
+@symbol("GetPointerInfo")
+fn w32_pointer_info(id:U32,info:Ptr[U8])->I32
+@symbol("GetPointerPenInfo")
+fn w32_pointer_pen_info(id:U32,info:Ptr[U8])->I32
 }
 @link("gdi32")
 extern "c" {
@@ -145,6 +171,16 @@ fn w32_frequency(out:Ptr[Int])->I32
 fn w32_sleep(ms:U32)
 @symbol("GetModuleHandleW")
 fn w32_module(name:Ptr[U16])->Ptr[U8]
+@symbol("GlobalAlloc")
+fn w32_global_alloc(flags:U32,bytes:U64)->Ptr[U8]
+@symbol("GlobalLock")
+fn w32_global_lock(block:Ptr[U8])->Ptr[U8]
+@symbol("GlobalUnlock")
+fn w32_global_unlock(block:Ptr[U8])->I32
+@symbol("GlobalSize")
+fn w32_global_size(block:Ptr[U8])->U64
+@symbol("GlobalFree")
+fn w32_global_free(block:Ptr[U8])->Ptr[U8]
 }
 @link("winmm")
 extern "c" {
@@ -220,6 +256,12 @@ const E_D:Int=36
 const E_MODS:Int=37
 const E_BUTTONS:Int=38
 const E_REPEAT:Int=39
+// The pointer lock (1 while the cursor is held in the window), the cursor's visibility before it, the extra word of the current pointer event (`type + 8 * pressure
+// in thousandths`, type 0 mouse 1 touch 2 pen), and whether the surface follows the client area (`follow_client_size`).
+const S_LOCKED:Int=40
+const S_LOCK_HID:Int=41
+const E_EXTRA:Int=42
+const S_FOLLOW:Int=43
 // The last finished frame's work and interval, in microseconds (`frame_cpu_us`, `frame_us`).
 const S_FRAME_CPU:Int=106
 const S_FRAME_DT:Int=107
@@ -408,16 +450,22 @@ window.get(window.S_FRAME_DT)
 }
 // Puts an event in the queue (the window procedure's one job); two moves in a row are one.
 fn push(kind:Int,a:Int,b:Int,c:Int,d:Int,mods:Int,buttons:Int){
+window.push_with(kind,a,b,c,d,mods,buttons,0)
+}
+// As `push`, with the extra word of a pointer event (`d` is then the pointer's id); moves of one pointer are one, unless the cursor is locked (each carries
+// its own movement).
+fn push_with(kind:Int,a:Int,b:Int,c:Int,d:Int,mods:Int,buttons:Int,extra:Int){
 let head=window.get(window.S_HEAD)
 let tail=window.get(window.S_TAIL)
-if kind==window.K_MOVE and tail>head{
+if kind==window.K_MOVE and tail>head and window.get(window.S_LOCKED)==0{
 let last=window.Q_BASE+window.Q_RECORD*((tail-1)%window.Q_CAPACITY)
-if window.get(last)==window.K_MOVE{
+if window.get(last)==window.K_MOVE and window.get(last+4)==d{
 window.set(last+1,a)
 window.set(last+2,b)
 window.set(last+3,c)
 window.set(last+5,mods)
 window.set(last+6,buttons)
+window.set(last+7,extra)
 return
 }
 }
@@ -432,6 +480,7 @@ window.set(at+3,c)
 window.set(at+4,d)
 window.set(at+5,mods)
 window.set(at+6,buttons)
+window.set(at+7,extra)
 window.set(window.S_TAIL,tail+1)
 }
 // The modifier keys held now: 1 control, 2 shift, 4 alt, 8 meta.
@@ -526,6 +575,15 @@ w32_def_proc(hwnd,msg,wparam,lparam)
 let m=msg.to[Int]()
 let wp=wparam.to[Int]()
 let lp=lparam.to[Int]()
+if (m==3 or m==5) and window.get(window.S_LOCKED)!=0{
+window.apply_clip(hwnd)
+}
+if m>=581 and m<=583{
+let handled=window.pointer_message(hwnd,m,wp,lp)
+if handled{
+return 0
+}
+}
 if m==16{
 window.push(window.K_CLOSE,0,0,0,0,0,0)
 return 0
@@ -594,6 +652,15 @@ return 0
 }
 }
 if m==512{
+if window.get(window.S_LOCKED)!=0{
+let x=window.signed16(lp)
+let y=window.signed16(lp>>16)
+if x!=window.get(window.S_CLIENT_W)/2 or y!=window.get(window.S_CLIENT_H)/2{
+window.push(window.K_MOVE,0,x,y,0,window.modifiers(),window.buttons_of(wp))
+window.recenter(hwnd)
+}
+return 0
+}
 window.push(window.K_MOVE,0,window.signed16(lp),window.signed16(lp>>16),0,window.modifiers(),window.buttons_of(wp))
 return 0
 }
@@ -643,6 +710,7 @@ unsafe{
 window.set(window.S_CAPTURE,0)
 let _r=w32_release_capture()
 }
+window.win_exit_pointer_lock()
 window.push(window.K_BLUR,0,0,0,0,0,0)
 return 0
 }
@@ -1028,6 +1096,280 @@ unsafe{
 let _c=w32_set_capture(window.hwnd())
 }
 }
+}
+/// The text on the system's clipboard (`""` when it holds none, or no window is open: the clipboard belongs to the window). Lines end in `"\n"`. Windows so far (`CF_UNICODETEXT`); the
+/// other systems answer `""`.
+pub fn clipboard_text()->Str!ui{
+if Int.os_windows(){
+return window.win_clipboard_text()
+}
+""
+}
+/// Puts `text` on the clipboard in place of what was there (lines are converted to the system's own ending); whether it worked (the clipboard is busy for a while when another
+/// program holds it open; it is tried for a tenth of a second). Windows so far.
+pub fn set_clipboard_text(text:Str)->Bool!ui{
+if Int.os_windows(){
+return window.win_set_clipboard_text(text)
+}
+false
+}
+fn open_clipboard()->Bool{
+unsafe{
+for _i in 0..20{
+if w32_open_clipboard(window.hwnd())!=0{
+return true
+}
+w32_sleep(5)
+}
+}
+false
+}
+fn win_clipboard_text()->Str!ui{
+if not window.is_open() or window.get(window.S_HWND)==0{
+return ""
+}
+if not window.open_clipboard(){
+return ""
+}
+var text=""
+unsafe{
+let block=w32_get_clipboard(13)
+if not block.is_null(){
+let size=w32_global_size(block).to[Int]()/2
+let at=w32_global_lock(block)
+if not at.is_null(){
+let units:Ptr[U16]=Ptr.from_addr(at.addr())
+var n=0
+while n<size and units.offset(n).read()!=0{
+n+=1
+}
+var copy:Buf[U16]=Buf.new(n)
+for i in 0..n{
+copy[i]=units.offset(i).read()
+}
+text=Str.from_utf16(copy)
+let _u=w32_global_unlock(block)
+}
+}
+let _c=w32_close_clipboard()
+}
+text.replace("\r\n","\n")
+}
+fn win_set_clipboard_text(text:Str)->Bool!ui{
+if not window.is_open() or window.get(window.S_HWND)==0{
+return false
+}
+let crlf=text.replace("\r\n","\n").replace("\n","\r\n")
+var done=false
+unsafe{
+let wide=window.wide(crlf)
+var n=0
+while wide.offset(n).read()!=0{
+n+=1
+}
+let block=w32_global_alloc(2,((n+1)*2).to[U64]())
+if not block.is_null(){
+let at=w32_global_lock(block)
+if not at.is_null(){
+let dst:Ptr[U16]=Ptr.from_addr(at.addr())
+for i in 0..n+1{
+dst.offset(i).write(wide.offset(i).read())
+}
+let _u=w32_global_unlock(block)
+if window.open_clipboard(){
+let _e=w32_empty_clipboard()
+let put=w32_set_clipboard(13,block)
+done=not put.is_null()
+let _c=w32_close_clipboard()
+}
+}
+if not done{
+let _f=w32_global_free(block)
+}
+}
+wide.free()
+}
+done
+}
+// The client area as a rectangle of the screen, for `ClipCursor`.
+fn apply_clip(hwnd:Ptr[U8]){
+unsafe{
+let r:Ptr[I32]=Ptr.alloc(4)
+let p:Ptr[I32]=Ptr.alloc(4)
+let _c=w32_client_rect(hwnd,r)
+p.write(r.read())
+p.offset(1).write(r.offset(1).read())
+p.offset(2).write(r.offset(2).read())
+p.offset(3).write(r.offset(3).read())
+let _a=w32_client_to_screen(hwnd,p)
+let _b=w32_client_to_screen(hwnd,p.offset(2))
+let _k=w32_clip_cursor(p)
+r.free()
+p.free()
+}
+}
+// The cursor back to the middle of the client area (the lock measures every move from there).
+fn recenter(hwnd:Ptr[U8]){
+unsafe{
+let p:Ptr[I32]=Ptr.alloc(2)
+p.write((window.get(window.S_CLIENT_W)/2).to[I32]())
+p.offset(1).write((window.get(window.S_CLIENT_H)/2).to[I32]())
+let _a=w32_client_to_screen(hwnd,p)
+let _s=w32_set_cursor_pos(p.read(),p.offset(1).read())
+p.free()
+}
+}
+/// Holds the cursor in the window and hides it, for a game that steers by how far the mouse moved: `event_movement()` of a `pointermove` is then the move since the last
+/// event (the system keeps the cursor in the middle of the client area). It is let go by `exit_pointer_lock`, when the window loses the focus and when the window is closed.
+/// Windows so far (`ClipCursor`); as `web`'s `request_pointer_lock`.
+pub fn request_pointer_lock()!ui{
+if Int.os_windows(){
+window.win_request_pointer_lock()
+}
+}
+/// Gives the cursor back.
+pub fn exit_pointer_lock()!ui{
+if Int.os_windows(){
+window.win_exit_pointer_lock()
+}
+}
+/// Whether the cursor is locked in the window.
+pub fn pointer_locked()->Bool!ui{
+window.is_open() and window.get(window.S_LOCKED)!=0
+}
+fn win_request_pointer_lock()!ui{
+if not window.is_open() or window.get(window.S_HWND)==0 or window.get(window.S_LOCKED)!=0{
+return
+}
+let h=window.hwnd()
+window.set(window.S_LOCK_HID,window.get(window.S_CURSOR_HIDDEN))
+window.set(window.S_CURSOR_HIDDEN,1)
+window.set(window.S_LOCKED,1)
+unsafe{
+let _c=w32_set_cursor(Ptr.null())
+}
+window.apply_clip(h)
+window.recenter(h)
+window.set(window.S_LAST_X,window.get(window.S_CLIENT_W)/2)
+window.set(window.S_LAST_Y,window.get(window.S_CLIENT_H)/2)
+}
+fn win_exit_pointer_lock(){
+if not window.is_open() or window.get(window.S_LOCKED)==0{
+return
+}
+window.set(window.S_LOCKED,0)
+window.set(window.S_CURSOR_HIDDEN,window.get(window.S_LOCK_HID))
+unsafe{
+let _k=w32_clip_cursor(Ptr.null())
+}
+}
+/// As `device_pixel_ratio`, the name the platforms use (3.0 at 300%): device pixels over the pixels of 96 per inch.
+pub fn scale_factor()->Float!ui{
+window.device_pixel_ratio()
+}
+/// Makes the surface `width` by `height` pixels (black, nothing drawn on it yet), so a program can draw at the client area's own size and show it 1:1 (Windows so far; `client_size()`
+/// is in device pixels). See `follow_client_size`.
+pub fn set_surface_size(width:Int,height:Int)!ui{
+if Int.os_windows(){
+window.win_set_surface_size(width,height)
+}
+}
+fn win_set_surface_size(width:Int,height:Int){
+if not window.is_open() or window.get(window.S_HWND)==0 or width<=0 or height<=0{
+return
+}
+if width==window.get(window.S_SURF_W) and height==window.get(window.S_SURF_H){
+return
+}
+window.drop_surface()
+window.make_surface(width,height)
+window.paint_now()
+}
+/// While `on`, the surface is the size of the client area in device pixels, so what is drawn is shown 1:1 at any scale (300% included) and the system never stretches it: the surface is
+/// made that size now, and again before the handlers of each `resize` and `dpichange` run (so a `resize` handler reads `surface_size()` and draws at the new size; the picture is
+/// black until the next `put_pixels`). The places of events are then device pixels too. Windows so far.
+pub fn follow_client_size(on:Bool)!ui{
+if Int.os_windows(){
+if window.is_open(){
+window.set(window.S_FOLLOW,if on{1}else{0})
+if on{
+window.fit_surface_to_client()
+}
+}
+}
+}
+fn fit_surface_to_client(){
+if Int.os_windows(){
+window.win_set_surface_size(window.get(window.S_CLIENT_W),window.get(window.S_CLIENT_H))
+}
+}
+// A `WM_POINTER*` message of a finger or a pen becomes a pointer event with the pointer's id, type and pressure; the mouse's is left to the system, which turns it into the
+// mouse messages the rest of this module reads. A pointer the system no longer knows (its last message, delivered late) or does not tell more of is a finger, read from the
+// message itself (its flags and place). Whether the message was taken.
+fn pointer_message(hwnd:Ptr[U8],m:Int,wp:Int,lp:Int)->Bool{
+unsafe{
+let id=window.lo16(wp)
+let kind:Ptr[U32]=Ptr.alloc(1)
+kind.write(0)
+let known=w32_pointer_type(id.to[U32](),kind)
+var t=if known==0{2}else{kind.read().to[Int]()}
+kind.free()
+if t!=2 and t!=3{
+return false
+}
+// The place is the message's own (screen pixels); the state is the system's when it still has the pointer, else the message's flags.
+var contact=(wp>>16)&4!=0
+var barrel=(wp>>16)&16!=0
+var pressure=0
+if known!=0{
+let info:Ptr[U8]=Ptr.alloc(256)
+let fields:Ptr[U32]=Ptr.from_addr(info.addr())
+for i in 0..64{
+fields.offset(i).write(0)
+}
+if w32_pointer_info(id.to[U32](),info)!=0{
+let flags=fields.offset(3).read().to[Int]()
+contact=flags&4!=0
+barrel=flags&32!=0
+if t==3 and contact{
+let pen:Ptr[U8]=Ptr.alloc(256)
+let pf:Ptr[U32]=Ptr.from_addr(pen.addr())
+for i in 0..64{
+pf.offset(i).write(0)
+}
+if w32_pointer_pen_info(id.to[U32](),pen)!=0 and pf.offset(25).read().to[Int]()&1!=0{
+pressure=pf.offset(26).read().to[Int]()*1000/1024
+}
+pen.free()
+}
+}
+info.free()
+}
+if contact and pressure==0{
+pressure=500
+}
+let place:Ptr[I32]=Ptr.alloc(2)
+place.write(window.signed16(lp).to[I32]())
+place.offset(1).write(window.signed16(lp>>16).to[I32]())
+let _p=w32_to_client(hwnd,place)
+let x=place.read().to[Int]()
+let y=place.offset(1).read().to[Int]()
+place.free()
+var buttons=if contact{1}else{0}
+if t==3 and barrel{
+buttons=buttons|2
+}
+let extra=(t-1)+8*pressure
+let who=id+2
+if m==582{
+window.push_with(window.K_DOWN,0,x,y,who,window.modifiers(),buttons,extra)
+}else if m==583{
+window.push_with(window.K_UP,0,x,y,who,window.modifiers(),0,extra%8)
+}else{
+window.push_with(window.K_MOVE,0,x,y,who,window.modifiers(),buttons,extra)
+}
+}
+true
 }
 // Copies the pixels into the surface (red and blue swapped: the system wants blue, green, red) and shows it.
 /// Draws the pixels of a `gfx.Image` (`image.px`, `width` by `height`) with their top left corner at `x`, `y` of the surface and shows
@@ -1415,9 +1757,36 @@ window.get(window.E_A)
 0
 }
 }
-/// The pointer of a pointer event: the mouse is 1.
+/// The pointer of a pointer event: the mouse is 1, a finger or a pen has the id the system gave it (a number above 1 on Windows).
 pub fn event_pointer_id()->Int!ui{
+let k=window.get(window.E_KIND)
+let d=window.get(window.E_D)
+if (k==window.K_MOVE or k==window.K_DOWN or k==window.K_UP) and d!=0{
+d
+}else{
 1
+}
+}
+/// What made the pointer event: `"mouse"`, `"touch"` or `"pen"` (touch and pen on Windows 8 and later through `WM_POINTER`; the other systems give the mouse only so far).
+pub fn event_pointer_type()->Str!ui{
+let t=window.get(window.E_EXTRA)%8
+if t==1{
+"touch"
+}else if t==2{
+"pen"
+}else{
+"mouse"
+}
+}
+/// The pressure of a pointer event, 0.0 to 1.0: a pen's own, 0.5 for a finger or a mouse button held, 0.0 for a pointer not in contact (a pen in the air).
+pub fn event_pressure()->Float!ui{
+if window.get(window.E_EXTRA)>=8{
+(window.get(window.E_EXTRA)/8).to[Float]()/1000.0
+}else if window.get(window.E_BUTTONS)!=0{
+0.5
+}else{
+0.0
+}
 }
 /// The horizontal place of a pointer or wheel event on the surface, in surface pixels (a window is one surface, as a canvas is one).
 pub fn event_x()->Float!ui{
@@ -1508,7 +1877,7 @@ let key=k==window.K_KEYDOWN or k==window.K_KEYUP
 let (mx,my)=window.event_movement()
 let (wx,wy)=window.event_wheel()
 let mods=window.get(window.E_MODS)
-window.Event{kind:window.kind_name(k),key:if key{window.event_key()}else{window.event_text()},code:if key{window.event_code()}else{""},repeat:window.event_repeat(),button:window.event_button(),buttons:window.event_buttons(),pointer_id:1,x:window.event_x(),y:window.event_y(),dx:mx,dy:my,wheel_x:wx,wheel_y:wy,ctrl:mods&1!=0,shift:mods&2!=0,alt:mods&4!=0,meta:mods&8!=0,touches:[]}
+window.Event{kind:window.kind_name(k),key:if key{window.event_key()}else{window.event_text()},code:if key{window.event_code()}else{""},repeat:window.event_repeat(),button:window.event_button(),buttons:window.event_buttons(),pointer_id:window.event_pointer_id(),x:window.event_x(),y:window.event_y(),dx:mx,dy:my,wheel_x:wx,wheel_y:wy,ctrl:mods&1!=0,shift:mods&2!=0,alt:mods&4!=0,meta:mods&8!=0,touches:[]}
 }
 // Runs the handlers of the queued events, in order.
 fn drain(){
@@ -1527,17 +1896,26 @@ window.set(window.E_C,window.get(at+3))
 window.set(window.E_D,window.get(at+4))
 window.set(window.E_MODS,window.get(at+5))
 window.set(window.E_BUTTONS,window.get(at+6))
+window.set(window.E_EXTRA,window.get(at+7))
 window.set(window.E_REPEAT,if kind==window.K_KEYDOWN{window.get(at+3)}else{0})
 window.set(window.S_HEAD,head+1)
 if kind==window.K_CLOSE{
 window.set(window.S_CLOSED,1)
 }
+if (kind==window.K_RESIZE or kind==window.K_DPI) and window.get(window.S_FOLLOW)!=0{
+window.fit_surface_to_client()
+}
 for f in window.handlers_for(window.kind_name(kind)){
 f()
 }
 if kind==window.K_MOVE or kind==window.K_DOWN or kind==window.K_UP{
+if window.get(window.S_LOCKED)!=0{
+window.set(window.S_LAST_X,window.get(window.S_CLIENT_W)/2)
+window.set(window.S_LAST_Y,window.get(window.S_CLIENT_H)/2)
+}else{
 window.set(window.S_LAST_X,window.get(window.E_B))
 window.set(window.S_LAST_Y,window.get(window.E_C))
+}
 }
 }
 window.set(window.E_KIND,0)
@@ -1615,6 +1993,7 @@ p.free()
 }
 }
 fn win_teardown(){
+window.win_exit_pointer_lock()
 unsafe{
 let h=window.hwnd()
 if not h.is_null(){

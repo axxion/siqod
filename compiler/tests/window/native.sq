@@ -1,0 +1,281 @@
+// `std.window` on Windows, what a game needs of the desktop (5.6h1): the clipboard, a surface that is the client area's own size at any scale (the display's
+// scale factor, a `WM_DPICHANGED` as a monitor with another one would send, fullscreen), and the cursor held in the window for a mouse look. A hidden
+// window as in `surface.sq`, messages posted or sent to it; one line per fact, compared with `native_expected.txt` by `tests/window.rs`. A machine with no desktop
+// prints `skipped: ...` and nothing else. The clipboard is the person's too: the test puts its text there and puts the old text back (and does not touch a clipboard
+// that holds something that is not text).
+use std.window
+use std.io
+
+@link("user32")
+extern "c" {
+    fn PostMessageW(hwnd: Ptr[U8], msg: U32, wparam: U64, lparam: I64) -> I32
+    fn SendMessageW(hwnd: Ptr[U8], msg: U32, wparam: U64, lparam: I64) -> I64
+    fn GetClientRect(hwnd: Ptr[U8], rect: Ptr[I32]) -> I32
+    fn ClientToScreen(hwnd: Ptr[U8], point: Ptr[I32]) -> I32
+    fn GetClipCursor(rect: Ptr[I32]) -> I32
+    fn GetSystemMetrics(index: I32) -> I32
+    fn OpenClipboard(hwnd: Ptr[U8]) -> I32
+    fn CloseClipboard() -> I32
+    fn CountClipboardFormats() -> I32
+    fn IsClipboardFormatAvailable(format: U32) -> I32
+}
+
+fn handle() -> Ptr[U8] !ui {
+    Ptr.from_addr(window.native_handle().to[U64]())
+}
+
+fn post(msg: Int, wparam: Int, lparam: Int) !ui !unsafe !ffi {
+    let h = handle()
+    unsafe {
+        let _p = PostMessageW(h, msg.to[U32](), wparam.to[U64](), lparam.to[I64]())
+    }
+}
+
+// A message the window takes at once (the system does not let `WM_POINTER*` be posted).
+fn send(msg: Int, wparam: Int, lparam: Int) !ui !unsafe !ffi {
+    let h = handle()
+    unsafe {
+        let _p = SendMessageW(h, msg.to[U32](), wparam.to[U64](), lparam.to[I64]())
+    }
+}
+
+fn xy(x: Int, y: Int) -> Int {
+    x + y * 65536
+}
+
+// A screen place as a message carries it: two 16-bit numbers.
+fn spot(x: Int, y: Int) -> Int {
+    (x & 65535) + (y & 65535) * 65536
+}
+
+fn flag(b: Bool) -> Str {
+    if b { "yes" } else { "no" }
+}
+
+fn add(log: Shared[List[Str]], line: Str) {
+    log.update(|v| {
+        var w = v
+        w.push(line)
+        w
+    })
+}
+
+// The client area in the screen's own pixels: (left, top, right, bottom).
+fn client_on_screen() -> (Int, Int, Int, Int) !ui !unsafe !ffi {
+    let h = handle()
+    unsafe {
+        let r: Ptr[I32] = Ptr.alloc(4)
+        let _c = GetClientRect(h, r)
+        let p: Ptr[I32] = Ptr.alloc(4)
+        p.write(r.read())
+        p.offset(1).write(r.offset(1).read())
+        p.offset(2).write(r.offset(2).read())
+        p.offset(3).write(r.offset(3).read())
+        let _a = ClientToScreen(h, p)
+        let _b = ClientToScreen(h, p.offset(2))
+        let out = (p.read().to[Int](), p.offset(1).read().to[Int](), p.offset(2).read().to[Int](), p.offset(3).read().to[Int]())
+        r.free()
+        p.free()
+        out
+    }
+}
+
+// What the system lets the cursor roam in: (left, top, right, bottom).
+fn clip_rect() -> (Int, Int, Int, Int) !unsafe !ffi {
+    unsafe {
+        let r: Ptr[I32] = Ptr.alloc(4)
+        let _g = GetClipCursor(r)
+        let out = (r.read().to[Int](), r.offset(1).read().to[Int](), r.offset(2).read().to[Int](), r.offset(3).read().to[Int]())
+        r.free()
+        out
+    }
+}
+
+fn client_rect() -> (Int, Int) !ui !unsafe !ffi {
+    let h = handle()
+    unsafe {
+        let r: Ptr[I32] = Ptr.alloc(4)
+        let _c = GetClientRect(h, r)
+        let out = (r.offset(2).read().to[Int](), r.offset(3).read().to[Int]())
+        r.free()
+        out
+    }
+}
+
+// A picture of `w` by `h` pixels that tells every pixel from its neighbours (alpha opaque).
+fn picture(w: Int, h: Int, seed: Int) -> Buf[U32] {
+    var px: Buf[U32] = Buf.new(w * h)
+    for y in 0..h {
+        for x in 0..w {
+            let r = (x * 7 + seed) % 256
+            let g = (y * 5 + seed * 3) % 256
+            let b = (x * 3 + y * 11) % 256
+            px[y * w + x] = (r + g * 256 + b * 65536 + 4278190080).to[U32]()
+        }
+    }
+    px
+}
+
+// Whether the clipboard is empty or holds text (what the test may overwrite and put back).
+fn clipboard_is_ours_to_use() -> Bool !unsafe !ffi {
+    unsafe {
+        var opened = false
+        for _i in 0..20 {
+            if not opened and OpenClipboard(Ptr.null()) != 0 {
+                opened = true
+            }
+        }
+        if not opened {
+            return false
+        }
+        let n = CountClipboardFormats()
+        let text = IsClipboardFormatAvailable(13)
+        let _c = CloseClipboard()
+        n <= 0 or text != 0
+    }
+}
+
+pub fn main() !ui !io !unsafe !ffi {
+    let opened = window.open_with("Native test", 320, 240, false)
+    match opened {
+        err(e) => {
+            io.print("skipped: {e}")
+            return
+        }
+        ok(_) => {}
+    }
+    // The clipboard: text of two lines with an accent and an emoji goes in and comes out, an empty text too; the old text is put back.
+    if clipboard_is_ours_to_use() {
+        let before = window.clipboard_text()
+        let put = window.set_clipboard_text("héllo wörld\nsecond line 😀")
+        let got = window.clipboard_text()
+        io.print("clipboard set {flag(put)} text back {flag(got == "héllo wörld\nsecond line 😀")}")
+        let _e = window.set_clipboard_text("")
+        io.print("clipboard empty text {flag(window.clipboard_text() == "")}")
+        let _r = window.set_clipboard_text(before)
+        io.print("clipboard restored {flag(window.clipboard_text() == before)}")
+    } else {
+        io.print("clipboard skipped: it holds something that is not text")
+    }
+    let log: Shared[List[Str]] = Shared.new([])
+    let dpi_seen: Shared[Int] = Shared.new(0)
+    let resize_seen: Shared[Int] = Shared.new(0)
+    let moves: Shared[List[Str]] = Shared.new([])
+    window.on("dpichange", || dpi_seen.update(|v| v + 1))
+    window.on("resize", || resize_seen.update(|v| v + 1))
+    window.on("pointermove", || {
+        let (dx, dy) = window.event_movement()
+        if window.event_pointer_type() == "mouse" {
+            moves.update(|v| {
+                var w = v
+                w.push("{dx.to[Int]()},{dy.to[Int]()}")
+                w
+            })
+        }
+    })
+    // Fingers and a pen: what each pointer event says of its pointer.
+    let touches: Shared[List[Str]] = Shared.new([])
+    let touch = |what: Str| {
+        if window.event_pointer_type() != "mouse" {
+            touches.update(|v| {
+                var w = v
+                w.push("{what} id {window.event_pointer_id()} {window.event_pointer_type()} pressure {(window.event_pressure() * 1000.0).to[Int]()} buttons {window.event_buttons()} at {window.event_x().to[Int]()},{window.event_y().to[Int]()}")
+                w
+            })
+        }
+    }
+    window.on("pointerdown", || touch("down"))
+    window.on("pointermove", || touch("move"))
+    window.on("pointerup", || touch("up"))
+    let frames: Shared[Int] = Shared.new(0)
+    let ratio = window.scale_factor()
+    let _loop = window.frame_loop(|_dt| {
+        let n = frames.modify(|v| (v + 1, v + 1))
+        let (cw, ch) = window.client_size()
+        let (sw, sh) = window.surface_size()
+        if n == 1 {
+            add(log, "scale factor sane {flag(ratio >= 1.0 and ratio <= 8.0 and ratio == window.device_pixel_ratio())}")
+            add(log, "client is the surface times the scale {flag(cw == (320.0 * ratio).to[Int]() and ch == (240.0 * ratio).to[Int]())}")
+            window.follow_client_size(true)
+            let (nw, nh) = window.surface_size()
+            add(log, "surface follows the client {flag(nw == cw and nh == ch)}")
+            window.put_pixels(picture(nw, nh, 1), nw, nh, 0, 0)
+        } else if n == 2 {
+            let shot = window.capture()
+            add(log, "capture is 1:1 at the scale {flag(shot.len() == cw * ch and shot == picture(cw, ch, 1))}")
+            // A monitor of 150% takes the window: the system sends the new scale and the rectangle it suggests (a client area of 600 by 450 there).
+            unsafe {
+                let r: Ptr[I32] = Ptr.alloc(4)
+                r.write(40)
+                r.offset(1).write(40)
+                r.offset(2).write(40 + 600 + 16)
+                r.offset(3).write(40 + 450 + 39)
+                let _s = SendMessageW(handle(), 736, 144 + 144 * 65536, r.addr().to[I64]())
+                r.free()
+            }
+        } else if n == 3 {
+            let (rw, rh) = client_rect()
+            add(log, "dpichange seen {flag(dpi_seen.get() == 1)} scale {window.scale_factor()}")
+            add(log, "client follows the rectangle {flag(cw == rw and ch == rh and cw > 0)}")
+            add(log, "surface follows the client {flag(sw == cw and sh == ch)}")
+            window.put_pixels(picture(sw, sh, 2), sw, sh, 0, 0)
+            // Two fingers by the messages the system sends (`WM_POINTERDOWN`, `UPDATE`, `UP`: the pointer's id and flags in the word, the screen place in the long; sent, as the system does not let them be posted).
+            let (l, t, _r, _b) = client_on_screen()
+            send(582, 5 + 8199 * 65536, spot(l + 50, t + 40))
+            send(582, 6 + 7 * 65536, spot(l + 150, t + 60))
+            send(581, 5 + 8198 * 65536, spot(l + 60, t + 45))
+            send(583, 6 + 2 * 65536, spot(l + 150, t + 60))
+            send(583, 5 + 8194 * 65536, spot(l + 60, t + 45))
+        } else if n == 4 {
+            let shot = window.capture()
+            add(log, "capture is 1:1 after the change {flag(shot.len() == cw * ch and shot == picture(cw, ch, 2))}")
+            // The cursor is held: the clip is the client area, the moves are deltas from its middle, in surface pixels, and none is lost.
+            window.request_pointer_lock()
+            let (l, t, r, b) = client_on_screen()
+            let (kl, kt, kr, kb) = clip_rect()
+            add(log, "locked {flag(window.pointer_locked())} clip is the client area {flag(l == kl and t == kt and r == kr and b == kb)}")
+            post(512, 0, xy(cw / 2 + 7, ch / 2 - 3))
+            post(512, 0, xy(cw / 2 + 2, ch / 2 + 2))
+            post(512, 0, xy(cw / 2, ch / 2))
+        } else if n == 5 {
+            add(log, "moves {moves.get()}")
+            post(8, 0, 0)
+        } else if n == 6 {
+            let (kl, kt, kr, kb) = clip_rect()
+            unsafe {
+                add(log, "focus lost lets go {flag(not window.pointer_locked())} clip is the screen {flag(kr - kl >= GetSystemMetrics(0).to[Int]() and kb - kt >= GetSystemMetrics(1).to[Int]())}")
+            }
+            window.request_pointer_lock()
+            window.exit_pointer_lock()
+            let (kl2, kt2, kr2, kb2) = clip_rect()
+            add(log, "exit lets go {flag(not window.pointer_locked() and kr2 - kl2 > cw and kb2 - kt2 > ch)}")
+            window.request_fullscreen()
+        } else if n == 8 {
+            unsafe {
+                let screen_w = GetSystemMetrics(0).to[Int]()
+                let screen_h = GetSystemMetrics(1).to[Int]()
+                add(log, "fullscreen {flag(window.is_fullscreen())} covers the screen {flag(cw == screen_w and ch == screen_h)} surface follows {flag(sw == cw and sh == ch)}")
+            }
+            window.put_pixels(picture(sw, sh, 3), sw, sh, 0, 0)
+        } else if n == 9 {
+            let shot = window.capture()
+            add(log, "fullscreen capture is 1:1 {flag(shot.len() == cw * ch and shot == picture(cw, ch, 3))}")
+            window.exit_fullscreen()
+        } else if n == 11 {
+            add(log, "windowed again {flag(not window.is_fullscreen())} surface follows {flag(sw == cw and sh == ch and cw < 3000)}")
+            window.request_pointer_lock()
+            post(16, 0, 0)
+        }
+    })
+    for l in log.get() {
+        io.print(l)
+    }
+    for l in touches.get() {
+        io.print(l)
+    }
+    let (kl, _kt, kr, _kb) = clip_rect()
+    unsafe {
+        io.print("closed {flag(not window.is_window_open())} the cursor is free {flag(not window.pointer_locked() and kr - kl >= GetSystemMetrics(0).to[Int]())}")
+    }
+    io.print("resizes seen {flag(resize_seen.get() >= 3)}")
+}
