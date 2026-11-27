@@ -1,0 +1,122 @@
+// The parts of `par_map` read values that every part shares, as `gpu.soft` does: lists and records of the draw, a closure kept in a record, and byte buffers kept in
+// `Shared` cells, whose first read comes from the parts themselves (a fresh cell holds a plain count: the first `get` makes the value shared, 5.2d). Every round gives
+// what the same work on one thread gives. `siq build --check-leaks`, then `SIQ_THREADS=n prog [ROUNDS [PARTS [BUFFERS]]]`; the last line is `stress: R rounds, 0 bad`.
+use std.io
+use std.env
+use std.task
+struct Attr{
+loc:Int
+off:Int
+name:Str
+}
+struct Src{
+stride:Int
+attrs:List[Attr]
+raw:Shared[Buf[U8]]
+}
+struct Desc{
+label:Str
+vertex:|Int,List[Int]|->(Int,List[Int])
+}
+struct Pipe{
+desc:Desc
+tags:List[Str]
+}
+struct Draw{
+pipe:Pipe
+srcs:List[Src]
+n:Int
+}
+struct Out{
+k:Int
+v:List[Int]
+}
+fn shade(d:Draw,cache:mut Map[Int,Out],k:Int)->Out{
+match cache.get(k){
+some(o)=>return o
+none=>{}
+}
+var attrs:List[Int]=[]
+for s in d.srcs{
+let raw=s.raw.get()
+for a in s.attrs{
+attrs.push(raw[(k*s.stride+a.off)%raw.len()].to[Int]()+a.loc)
+}
+}
+let desc=d.pipe.desc
+let r=(desc.vertex)(k,attrs)
+let o=Out{k:r.0,v:r.1}
+let _o=cache.insert(k,o)
+o
+}
+fn prep(d:Draw,i0:Int,i1:Int)->(List[Out],Int){
+var outs:List[Out]=[]
+var runs=0
+for inst in i0..i1{
+var cache:Map[Int,Out]=Map.new()
+for k in 0..d.n{
+let a=shade(d,mut cache,(k*7+inst)%d.n)
+let b=shade(d,mut cache,k)
+outs.push(Out{k:a.k+b.k,v:a.v})
+runs+=1
+}
+}
+(outs,runs)
+}
+fn make(seed:Int,nsrc:Int,n:Int)->Draw{
+var srcs:List[Src]=[]
+for s in 0..nsrc{
+var raw:Buf[U8]=Buf.new(256)
+for j in 0..256{
+raw[j]=((j*(s+3)+seed)%251).to[U8]()
+}
+var attrs:List[Attr]=[]
+for a in 0..3{
+attrs.push(Attr{loc:a,off:a*4,name:"a{a}-{s}"})
+}
+srcs.push(Src{stride:12,attrs:attrs,raw:Shared.new(raw)})
+}
+let bias=seed%5
+let pipe=Pipe{desc:Desc{label:"p{seed}",vertex:|k,at|{
+var v:List[Int]=[]
+for x in at{
+v.push(x+bias)
+}
+(k+bias,v)
+}},tags:["x{seed}","y"]}
+Draw{pipe:pipe,srcs:srcs,n:n}
+}
+fn total(parts:List[(List[Out],Int)])->Int{
+var sum=0
+for p in parts{
+sum+=p.1
+for o in p.0{
+sum+=o.k+o.v.sum()
+}
+}
+sum
+}
+pub fn main()!io!env!async{
+let args=env.args()
+let rounds=if args.is_empty(){200}else{args[0].parse_int().unwrap_or(200)}
+let chunks=if args.len()<2{24}else{args[1].parse_int().unwrap_or(24)}
+let nsrc=if args.len()<3{16}else{args[2].parse_int().unwrap_or(16)}
+var bad=0
+for r in 0..rounds{
+let per=1+r%3
+var starts:List[Int]=[]
+for c in 0..chunks{
+starts.push(c*per)
+}
+// The expected sum from a draw of its own, read on this thread only (a draw read here first would have its cells shared before the parts run).
+let alone=make(r,nsrc,5+r%7)
+let want=total(starts.map(|s|prep(alone,s,s+per)))
+let d=make(r,nsrc,5+r%7)
+let got=total(task.par_map(starts,|s|prep(d,s,s+per)))
+if got!=want{
+bad+=1
+io.print("round {r}: {got} != {want}")
+}
+}
+io.print("stress: {rounds} rounds, {bad} bad")
+}

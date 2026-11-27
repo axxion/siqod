@@ -412,6 +412,38 @@ fn threads_start_when_other_code_holds_the_first_thread_local_slots() {
     assert_eq!(out.replace("\r\n", "\n"), "70 204 174\n");
 }
 
+/// 5.2d: the parts of `par_map` read, on all threads at once, the values of `Shared` cells that nobody read before (`Shared.get` of a fresh cell, as the plain rasteriser
+/// of `std.gpu` reads an index buffer inside its parts): the value is counted as shared while the lock is held. `Shared.read` and `modify` once gave the result its mark
+/// after the lock was let go, and a thread that took the lock in that moment counted the same object with a plain `inc`: a lost count, a block freed twice, `invalid memory
+/// access` once in a full run under load (the window is a few instructions: this run finds it only by luck; found with a delay of 100 microseconds put there by hand,
+/// 2 runs of 10 failed before the change and none of 18 after). The order in `core.sq` is what the second half of the test holds on to.
+#[test]
+fn the_parts_of_par_map_read_fresh_shared_cells_with_counts_that_hold() {
+    let core = std::fs::read_to_string(common::root().join("compiler/std/core.sq")).unwrap();
+    for (func, next) in [("pub fn read[U,e]", "pub fn update[e]"), ("pub fn modify[U,e]", "/// A copy of the value.")] {
+        let from = core.find(func).unwrap_or_else(|| panic!("{func} is not in core.sq"));
+        let body = &core[from..from + core[from..].find(next).unwrap()];
+        let (out, put) = (body.find("sys_out").unwrap(), body.find("sys_put").unwrap());
+        assert!(out < put, "{func}: the result is shared (sys_out) before the lock is let go (sys_put)");
+    }
+    let src = include_str!("threads/shared_parts.sq");
+    let path = exe("shared_parts", src);
+    let started = std::time::Instant::now();
+    'all: for threads in ["2", "8", "24"] {
+        for round in 0..4 {
+            // A machine too busy to run this in a minute or so is not a test of anything: the rounds that ran count.
+            if started.elapsed() > std::time::Duration::from_secs(90) {
+                eprintln!("the_parts_of_par_map_read_fresh_shared_cells_with_counts_that_hold: stopped early, the machine is too busy");
+                break 'all;
+            }
+            let out = common::output_within(Command::new(&path).args(["150", "24", "16"]).env("SIQ_THREADS", threads)).unwrap();
+            assert_eq!((out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned()), (Some(0), String::new()), "{threads} threads, run {round}");
+            assert_eq!(common::text(&out.stdout).trim_end(), "stress: 150 rounds, 0 bad", "{threads} threads, run {round}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
 /// `Shared` and `Atomic` under contention: 16 threads add to one atomic word and update one locked list and
 /// number; no update is lost (a race in the lock or the count shows as a wrong total, a leak or a crash).
 #[test]
