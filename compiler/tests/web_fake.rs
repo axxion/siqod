@@ -6,7 +6,10 @@
 //!   - the page programs of the browser tests (`tests/web/*.sq`) driven with the same events, with the lines the browser tests expect: the counter, `services`, pointers,
 //!     the resizing canvas, input, frames and tasks, pads and sound;
 //!   - the golden scenes of `gfx` on canvases: the CRC-32 of the pixels the page holds is the golden picture's, as in the browser;
-//!   - the snake example (`examples/snake`) driven by scripted keys and a pad, a short sequence (each frame of the CPU renderer takes about two seconds on the interpreter).
+//!   - the snake example (`examples/snake`) driven by scripted keys and a pad, a short sequence (each frame of the CPU renderer takes about two seconds on the interpreter);
+//!   - all of it again NATIVELY (5.5e4a): every driver above is also built with `siq build` into an executable and must print what the interpreter printed (the page's own functions fail when
+//!     reached natively, as on the interpreter, and the fake's word has a place of its own in the data area), and the browser tests' whole sequences of the games (the snake, the breakout and
+//!     the platformer with keys, a touch pointer and a pad: `tests/web_fake/*_full.sq`) run on the fake natively, where a frame of the CPU renderer takes milliseconds.
 
 mod common;
 
@@ -64,8 +67,37 @@ fn drive(driver: &str, page: Option<(&str, &str)>) -> String {
     let out = common::siq_in(&dir, &["run", "src/main.sq"]);
     assert_eq!(out.status, 0, "{driver}: {}{}", out.stdout, out.stderr);
     assert!(!out.stderr.contains("warning"), "{driver}: {}", out.stderr);
+    // The executable prints what the interpreter printed.
+    let built = native(&dir, &[]);
+    let got = out.stdout.replace("\r\n", "\n");
+    assert_eq!(built, got, "{driver}: native differs from the interpreter");
     let _ = std::fs::remove_dir_all(&dir);
-    out.stdout.replace("\r\n", "\n")
+    got
+}
+
+/// The package in `dir` (its `src/main.sq` is the driver) built into an executable of this host and run with `args`: its standard output. The same program the interpreter runs,
+/// as a native one: the page's functions fail when reached, and the fake's state has a word of the data area of its own.
+fn native(dir: &Path, args: &[&str]) -> String {
+    let exe = dir.join(if cfg!(windows) { "fake_page.exe" } else { "fake_page" });
+    let built = common::siq_in(dir, &["build", "src/main.sq", "-o", exe.to_str().unwrap()]);
+    assert_eq!(built.status, 0, "native build: {}{}", built.stdout, built.stderr);
+    let o = common::run_exe(&exe, args);
+    let (out, err) = (common::text(&o.stdout), common::text(&o.stderr));
+    assert!(o.status.success(), "native run: {out}{err}");
+    out
+}
+
+/// A package of the example `example` whose `src/main.sq` is the driver `tests/web_fake/DRIVER.sq` and whose page program is `src/page.sq` (the example's own `src/main.sq`).
+fn game_package(example: &str, driver: &str) -> std::path::PathBuf {
+    let pkg = common::scratch(&format!("web-fake-{driver}"));
+    copy(&common::root().join("examples").join(example), &pkg, &[]);
+    std::fs::copy(pkg.join("src/main.sq"), pkg.join("src/page.sq")).unwrap();
+    std::fs::write(pkg.join("src/main.sq"), read(&format!("compiler/tests/web_fake/{driver}.sq"))).unwrap();
+    let manifest = std::fs::read_to_string(pkg.join("siq.toml")).unwrap();
+    if !manifest.contains("\"io\"") {
+        std::fs::write(pkg.join("siq.toml"), manifest.replace("allow = [", "allow = [\"io\", ")).unwrap();
+    }
+    pkg
 }
 
 fn assert_lines(got: &str, want: &[&str]) {
@@ -82,6 +114,30 @@ fn each_function_of_the_page_works_on_the_page_for_tests() {
     let out = common::siq_in(&dir, &["test", "basics.sq"]);
     assert_eq!(out.status, 0, "{}{}", out.stdout, out.stderr);
     assert!(out.stdout.contains("9 passed, 0 failed"), "{}", out.stdout);
+    // The same nine tests as functions of an executable (a `test` block becomes a function, `main` runs them in order and says each is done).
+    let src = read("compiler/tests/web_fake/basics.sq");
+    let mut prog = String::new();
+    let mut n = 0;
+    for line in src.lines() {
+        if line.starts_with("test \"") && line.ends_with(" {") {
+            n += 1;
+            prog.push_str(&format!("fn t{n}() !web !audio !async {{\n"));
+        } else {
+            prog.push_str(line);
+            prog.push('\n');
+        }
+    }
+    prog.push_str("fn main() !io !web !audio !async {\n");
+    for k in 1..=n {
+        prog.push_str(&format!("    t{k}()\n    print(\"t{k} done\")\n"));
+    }
+    prog.push_str("}\n");
+    assert_eq!(n, 9);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("siq.toml"), MANIFEST).unwrap();
+    std::fs::write(dir.join("src/main.sq"), prog).unwrap();
+    let want: String = (1..=9).map(|k| format!("t{k} done\n")).collect();
+    assert_eq!(native(&dir, &[]), want);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -236,24 +292,91 @@ fn gfx_scenes_on_canvases_are_the_golden_pictures_on_the_page_for_tests() {
     let got: Vec<&str> = out.stdout.lines().collect();
     assert_eq!(got[0].trim(), format!("{} scenes", picked.len()));
     assert_eq!(&got[1..], &want[..], "{}", out.stdout);
+    // The executable draws the same pictures (all the scenes of `canvas.sq`, as the driver asks for them by name).
+    let built = native(&pkg, &picked);
+    assert_eq!(built.replace("\r\n", "\n"), out.stdout.replace("\r\n", "\n"), "native scenes differ from the interpreter's");
     let _ = std::fs::remove_dir_all(&pkg);
 }
 
-/// `examples/snake` (the page program of the browser test `the_snake_example_draws_and_answers_keys`), driven with scripted keys and a pad.
+/// `examples/snake` (the page program of the browser test `the_snake_example_draws_and_answers_keys`), driven with scripted keys and a pad: the interpreter and the executable
+/// print the same lines.
 #[test]
 fn the_snake_example_answers_scripted_keys_and_a_pad_on_the_page_for_tests() {
-    let pkg = common::scratch("web-fake-snake");
-    copy(&common::root().join("examples/snake"), &pkg, &[]);
-    // The page program is `src/main.sq`; the driver takes its place and uses the page's program as a module.
-    std::fs::copy(pkg.join("src/main.sq"), pkg.join("src/page.sq")).unwrap();
-    std::fs::write(pkg.join("src/main.sq"), read("compiler/tests/web_fake/snake.sq")).unwrap();
-    let manifest = std::fs::read_to_string(pkg.join("siq.toml")).unwrap().replace("allow = [\"web\", \"audio\", \"ui\"]", "allow = [\"io\", \"web\", \"audio\", \"ui\"]");
-    std::fs::write(pkg.join("siq.toml"), manifest).unwrap();
+    let pkg = game_package("snake", "snake");
     let out = common::siq_in(&pkg, &["run", "src/main.sq"]);
     assert_eq!(out.status, 0, "{}{}", out.stdout, out.stderr);
+    let want = "title true head false puts 1\nstart head true sound true\npaused head false\nresumed head true\npad start paused head false\ntitle Siqod Snake best none status hidden none\n";
+    assert_eq!(out.stdout.replace("\r\n", "\n"), want);
+    assert_eq!(native(&pkg, &[]), want, "native differs from the interpreter");
+    let _ = std::fs::remove_dir_all(&pkg);
+}
+
+/// The whole sequences of the browser tests of the three games on the fake page, natively (5.5e4a): the CPU renderer draws a 640 by 480 frame in milliseconds in an executable and in
+/// seconds on the interpreter (the platformer's first frames take 90 seconds there), so these run natively only. The lines are those the browser tests expect (`web.rs`), and the CRC-32 of a
+/// picture the page holds is the renderer's, the same on Windows and Linux.
+#[test]
+fn the_snake_plays_its_whole_browser_sequence_on_the_page_for_tests_natively() {
+    let pkg = game_package("snake", "snake_full");
+    let out = native(&pkg, &[]);
     assert_eq!(
-        out.stdout.replace("\r\n", "\n"),
-        "title true head false puts 1\nstart head true sound true\npaused head false\nresumed head true\npad start paused head false\ntitle Siqod Snake best none status hidden none\n"
+        out,
+        "title crc 840757506\ntitle=true;start=true;right=true;down=true;paused=true\ntitle=true;start=true;down=true;paused=true\n",
     );
+    let _ = std::fs::remove_dir_all(&pkg);
+}
+
+#[test]
+fn the_breakout_plays_its_whole_browser_sequence_on_the_page_for_tests_natively() {
+    let pkg = game_package("breakout", "breakout_full");
+    // The rules pass their own tests, as in the browser test.
+    let rules = common::siq_in(&pkg, &["test", "src/game.sq"]);
+    assert_eq!(rules.status, 0, "{}{}", rules.stdout, rules.stderr);
+    let out = native(&pkg, &[]);
+    assert_eq!(
+        out,
+        "title crc 2787516970\ntitle=true;serve=true;touch=true;right=true;play=true;score=true;paused=true;resumed=true\nfinal Play score 10 lives 3 level 1 bricks 49 paddle 262 ball 161,184\ntitle=true;serve=true;right=true;play=true;paused=true\n",
+    );
+    let _ = std::fs::remove_dir_all(&pkg);
+}
+
+#[test]
+fn the_platformer_plays_its_whole_browser_sequence_on_the_page_for_tests_natively() {
+    let pkg = game_package("platformer", "platformer_full");
+    let rules = common::siq_in(&pkg, &["test", "src/game.sq"]);
+    assert_eq!(rules.status, 0, "{}{}", rules.stdout, rules.stderr);
+    let out = native(&pkg, &[]);
+    assert_eq!(
+        out,
+        "first crc 3710812920\nstart=true;run=true;ground=true;jump=true\nfinal frame 16 x 16068 y 36310 vx 420 vy -1066 ground false cam 0 coins 0 deaths 0 jumps 1 won false best 0\nstart=true;run=true;ground=true;jump=true;landed=true;back=true\n",
+    );
+    let _ = std::fs::remove_dir_all(&pkg);
+}
+
+/// A program that makes a page for tests may call the page's functions where none is installed: they fail when reached, on the executable as on the interpreter (a program that never
+/// makes one is still refused at build time: `page_functions_are_for_wasm_only` of `web.rs`).
+#[test]
+fn a_page_function_called_without_a_page_for_tests_fails_when_reached_natively() {
+    let pkg = common::scratch("web-fake-reached");
+    std::fs::create_dir_all(pkg.join("src")).unwrap();
+    std::fs::write(pkg.join("siq.toml"), MANIFEST).unwrap();
+    let src = "use std.web\n\npub fn main() !web !io {\n    let pg = web.fake()\n    with web = pg {\n        web.log(\"inside\")\n        print(\"logged {pg.console().len()}\")\n    }\n    web.log(\"outside\")\n}\n";
+    std::fs::write(pkg.join("src/main.sq"), src).unwrap();
+    let interp = common::siq_in(&pkg, &["run", "src/main.sq"]);
+    assert_eq!(interp.status, 101, "{}{}", interp.stdout, interp.stderr);
+    assert!(interp.stdout.starts_with("logged 1\n") && interp.stderr.contains("`web_log`") && interp.stderr.contains("extern \"host\""), "{}{}", interp.stdout, interp.stderr);
+    let exe = pkg.join(if cfg!(windows) { "reached.exe" } else { "reached" });
+    let built = common::siq_in(&pkg, &["build", "src/main.sq", "-o", exe.to_str().unwrap()]);
+    assert_eq!(built.status, 0, "{}{}", built.stdout, built.stderr);
+    let o = common::run_exe(&exe, &[]);
+    let (out, err) = (common::text(&o.stdout), common::text(&o.stderr));
+    assert_eq!(o.status.code(), Some(101), "{out}{err}");
+    assert!(out.starts_with("logged 1\n"), "{out}{err}");
+    assert!(err.contains("the function of the page `web_log`") && err.contains("runs only on `--target wasm`"), "{out}{err}");
+    // The unused page function is no reason to refuse a program that never makes a page for tests.
+    let plain = "use std.web\n\nfn main() !web {\n    web.log(\"hi\")\n}\n";
+    std::fs::write(pkg.join("src/plain.sq"), plain).unwrap();
+    let refused = common::siq_in(&pkg, &["build", "src/plain.sq", "-o", exe.to_str().unwrap()]);
+    assert_ne!(refused.status, 0);
+    assert!(refused.stderr.contains("exists only on `--target wasm`"), "{}", refused.stderr);
     let _ = std::fs::remove_dir_all(&pkg);
 }

@@ -56,7 +56,7 @@ fn load(out: web.Element) -> Int !web !async {
 
 ## Tests without a browser
 
-`with web = web.fake() { }` (`siq api std.web_fake`) puts a page in memory in place of the browser, on the interpreter: `std.web`, `web_task`, `input_web` and `audio_web` work on it, deterministically, and the test moves its clock and sends its events.
+`with web = web.fake() { }` (`siq api std.web_fake`) puts a page in memory in place of the browser, on the interpreter and in an executable (`siq run`, `siq build`): `std.web`, `web_task`, `input_web` and `audio_web` work on it, deterministically, and the test moves its clock and sends its events.
 
 ```
 let page = web.fake()
@@ -72,9 +72,9 @@ with web = page {
 web_task.run_fake(page, || { ... })   // tasks that wait: the page's time passes while they wait
 ```
 
-No layout (a canvas has its pixels' size, other elements 0 by 0, the `px` size their style gives, or `resize_element`), no HTML parsing. `dispatch` events are a script's, no gesture of a person: fullscreen and pointer lock are refused for them as in a browser; `click`, `key_down`, `pointer` and `touch` are gestures. The CPU renderer on the interpreter is slow (a 640 by 480 frame takes seconds).
+No layout (a canvas has its pixels' size, other elements 0 by 0, the `px` size their style gives, or `resize_element`), no HTML parsing. `dispatch` events are a script's, no gesture of a person: fullscreen and pointer lock are refused for them as in a browser; `click`, `key_down`, `pointer` and `touch` are gestures. The CPU renderer on the interpreter is slow (a 640 by 480 frame takes seconds): test a game's whole play natively (`siq build`, milliseconds a frame). Natively a page function that is reached with no fake installed traps (`runs only on --target wasm`); a program that never makes a fake is still refused at build time.
 
 ## Notes
 
 - One-shot handlers (`set_timeout`, `request_frame`, `fetch`, clipboard) give their slot back when they ran (`web.handler_slots()` counts the live ones); a timer cleared before it ran keeps its slot.
-- Not there yet: the fake page natively (`siq build` refuses a program that reaches the page's functions), `std.http` over `fetch`, a debugging-protocol driver. `time.sleep` blocks the page; wait with `web_task.wait`.
+- Not there yet: `std.http` over `fetch`, a debugging-protocol driver. `time.sleep` blocks the page; wait with `web_task.wait`.
