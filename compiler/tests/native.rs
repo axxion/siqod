@@ -852,6 +852,14 @@ fn text_and_number_formatting() {
     assert_eq!(out, include_str!("lib/text_numbers.out").replace("\r\n", "\n"));
 }
 
+/// `time.FrameStats` (5.11i): the mean, median, 95th percentile and worst of scripted frame times, the ring of the last `cap`, the clamps, and the
+/// stepper that feeds the rules; the same lines on the interpreter and natively (`frame_stats.out`).
+#[test]
+fn frame_statistics_of_scripted_frames() {
+    let out = same("frame-stats", include_str!("lib/frame_stats.sq"));
+    assert_eq!(out, include_str!("lib/frame_stats.out").replace("\r\n", "\n"));
+}
+
 /// `OrdMap` (insertion order, `m[k]=v`, `m[k]+=d`, removals) and `m[k] += [x]` on a `Map` of lists of structs without `Default`.
 #[test]
 fn ordered_maps_and_list_defaults() {

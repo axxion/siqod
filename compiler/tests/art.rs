@@ -786,10 +786,26 @@ fn the_village_window_demo_checks_and_runs_hidden() {
         let exe = dir.join("village.exe");
         let o = common::siq_in(&dir, &["build", "src/win_main.sq", "-o", &exe.to_string_lossy()]);
         assert_eq!(o.status, 0, "{}", o.stderr);
-        let ran = common::output_within(Command::new(&exe).args(["--hidden", "--auto", "--frames", "40"])).unwrap();
-        let text = common::text(&ran.stdout);
-        assert_eq!(ran.status.code(), Some(0), "{text}{}", String::from_utf8_lossy(&ran.stderr));
+        let run = |extra: &[&str]| {
+            let ran = common::output_within(Command::new(&exe).args(["--hidden", "--auto", "--frames", "40", "--palette", "none"]).args(extra)).unwrap();
+            let text = common::text(&ran.stdout);
+            assert_eq!(ran.status.code(), Some(0), "{text}{}", String::from_utf8_lossy(&ran.stderr));
+            text
+        };
+        let text = run(&[]);
         assert!(text.starts_with("40 frames, ") || text.starts_with("no window"), "{text}");
+        if text.starts_with("40 frames, ") {
+            // 5.11i: the frame time the window measured is read by the program, and a script (steps of 1/60 s) ends in the same state every time
+            let state = |t: &str| t.lines().find(|l| l.starts_with("state: ")).unwrap_or("").to_string();
+            let times = text.lines().find(|l| l.starts_with("frame time (")).unwrap_or("");
+            assert!(state(&text).starts_with("state: 40 frames, 960 x 540, villager ") && state(&text).contains(", crc "), "{text}");
+            assert!(times.starts_with("frame time (39 frames): cpu ") && times.contains(" ms (p95 ") && times.contains(" fps"), "{text}");
+            let again = run(&["--hud", "--zoom", "2"]);
+            assert!(state(&again).starts_with("state: 40 frames, 640 x 360, "), "{again}");
+            // the same script at the same size (with the readout on, which is drawn after the CRC is taken) ends in the same state
+            let third = run(&["--hud"]);
+            assert_eq!(state(&text), state(&third), "{text}\n{third}");
+        }
     }
     // On Linux the window is on a private X server, shown (the server holds a window's picture only while it is mapped), and the picture the
     // server keeps is read back and compared with the one put on it.
