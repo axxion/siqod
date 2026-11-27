@@ -175,6 +175,50 @@ fn art_shot_watch_runs_again_when_a_file_changes() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `siq art bench --watch` (5.11k2): the stage program is built and timed, timed again (no build) when a `--watch-file` file changes, built and timed again when its source changes,
+/// and a file saved with the same bytes runs nothing; `--max-runs 3` ends it with status 0 and no executable left. The wait itself (its clock and its look) is tested with a fake
+/// clock and a memory file system in `selfhost/src/arttool.sq` (`siq test` in `selfhost`).
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn art_bench_watch_times_again_when_a_file_changes() {
+    let dir = common::scratch("art-bench-watch");
+    std::fs::create_dir_all(dir.join("bench/art")).unwrap();
+    std::fs::copy(common::root().join("bench/art/stages.sq"), dir.join("bench/art/stages.sq")).unwrap();
+    std::fs::write(dir.join("note.txt"), "one").unwrap();
+    let log = dir.join("watch.log");
+    let child = Command::new(common::siq())
+        .current_dir(&dir)
+        .args(["art", "bench", "bench/art/stages.sq", "--filter", "field", "--millis", "20", "--watch", "--interval", "100", "--max-runs", "3", "--watch-file", "note.txt"])
+        .stdout(std::fs::File::create(&log).unwrap())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut child = KillOnDrop(child);
+    let t = wait_for(&mut child, &log, "watch: run 1: status 0");
+    assert!(t.starts_with("field: 4096 distances: ") && t.contains(" ns/op (min "), "{t}");
+    // a data file: timed again with no build
+    std::fs::write(dir.join("note.txt"), "two").unwrap();
+    let t = wait_for(&mut child, &log, "watch: run 2: status 0");
+    assert!(t.contains("watch: changed note.txt\n"), "{t}");
+    assert_eq!(t.matches("field: 4096 distances: ").count(), 2, "{t}");
+    // the same bytes again are no change
+    std::fs::write(dir.join("note.txt"), "two").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    assert!(!common::text(&std::fs::read(&log).unwrap()).contains("run 3"), "a file saved with the same bytes ran the program");
+    // the source: built and timed again
+    let src = dir.join("bench/art/stages.sq");
+    let mut text = std::fs::read(&src).unwrap();
+    text.extend(b"// a change of the source\n");
+    std::fs::write(&src, &text).unwrap();
+    let t = wait_for(&mut child, &log, "watch: run 3: status 0");
+    assert!(t.contains("watch: changed bench/art/stages.sq\n"), "{t}");
+    let status = child.0.wait().unwrap();
+    assert_eq!(status.code(), Some(0), "{t}");
+    assert_eq!(t.matches("field: 4096 distances: ").count(), 3, "{t}");
+    assert!(!exe_in(&dir.join("target"), "siq-art-bench").exists(), "the executable is left behind");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
 #[test]
 fn art_shot_watch_refuses_what_it_cannot_do() {
@@ -192,6 +236,13 @@ fn art_shot_watch_refuses_what_it_cannot_do() {
     let d = common::siq_in(&dir, &["art", "shot", "src/shot_scene.sq", "--materials", "m.txt"]);
     assert_eq!(d.status, 2);
     assert!(!dir.join("target").exists(), "nothing is built for a bad command");
+    // the refusals of bench are made after its `target` directory is (nothing is built)
+    let f = common::siq_in(&dir, &["art", "bench", "src/shot_scene.sq", "--for", "3"]);
+    assert_eq!(f.status, 2, "{}{}", f.stdout, f.stderr);
+    assert!(f.stderr.contains("`--watch-file`, `--max-runs` and `--for` are for `--watch`"), "{}", f.stderr);
+    let g = common::siq_in(&dir, &["art", "bench", "src/shot_scene.sq", "--watch", "--interval", "5"]);
+    assert_eq!(g.status, 2);
+    assert!(g.stderr.contains("`--interval` is a number of milliseconds (10 or more), not `5`"), "{}", g.stderr);
     // a bad materials file is named by the program
     std::fs::write(dir.join("bad.txt"), "3 0.2\n").unwrap();
     let e = common::siq_in(&dir, &["art", "shot", "src/shot_scene.sq", "--", "--materials", "bad.txt"]);

@@ -73,6 +73,8 @@ siq art bench [FILE.sq] [--filter NAME]... [--list] [--json] [--save NAME] [--co
 
 Builds the program natively and runs it with those options. The program times its stages with `std.bench`'s `Config` (`var cfg = bench.config()`, `cfg.run("stage", |n| { for _ in 0..n { ... } })`, `cfg.finish()`), so that its set-up, a baked scene, is made once and not timed; the report, the baselines and `--compare` are those of `siq bench` (`siq topic bench`). `bench/art/stages.sq` times the field, the surfels, the light bake, the raster, both looks, the sprite compositor and the light pass; the numbers are in `docs/performance.md`.
 
+With `--watch [--interval MS] [--max-runs N] [--for SECONDS] [--watch-file FILE]...` (the options and the loop of `siq art shot --watch`, `siq topic hotreload`) it times the stages again when a file changes: a change to the program's source builds it first, a change to a `--watch-file` file only runs it, a file saved with the same bytes runs nothing; each run prints its report and `watch: run N: status S`, and `--save`/`--compare` work as in one run. It ends after `--max-runs` runs or `--for` seconds and removes the executable.
+
 ## the cache
 
 ```
