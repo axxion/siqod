@@ -3,13 +3,14 @@
 // shows is `connected` (the event `input.CONNECTED` arrives at the poll that sees it, `input.DISCONNECTED` at the one that does not), its buttons,
 // sticks and triggers are the standard layout (`gamepad.mapping == "standard"`: A B X Y, bumpers, triggers 0 to 1, back, start, stick clicks, the
 // d-pad and the guide button), the dead zones are `std.input`'s. A browser shows a pad to a page only after a button of it was pressed, and a pad
-// whose mapping is not "standard" is left out (the mapping tables of other layouts are 5.9b3). Rumble (`pads.rumble(i, low, high)`) goes to
+// whose mapping is not "standard" is left out by `poll`; `poll_mapped` reads such pads through the mapping lines of `std.input_map` (a table you bring
+// for the pad's vendor and product, or the player's own remapping), see `Mapped`. Rumble (`pads.rumble(i, low, high)`) goes to
 // `vibrationActuator` where the browser has one. Call it once a frame, in the frame closure of `web.frame_loop`. It is `--target wasm --web` only,
 // like `std.web`; a package that uses it lists `web` in `[caps]`.
 //
 //     var pads = input.pads()
 //     web.frame_loop(|dt| { input_web.poll(mut pads); ... })
-extern "host" {
+extern"host"{
 fn pad_slot(i:Int)->Int
 fn pad_value(i:Int,field:Int)->Int
 fn pad_vibrate(i:Int,low:Int,high:Int)
@@ -39,10 +40,150 @@ v.to[Float]()/1000.0
 }
 // Pad `i` as the page shows it now: `pad_value` 0 is the buttons in the order of `input`'s numbers, 1 to 4 the sticks (y down), 5 and 6 the triggers.
 fn read(i:Int)->input.Raw!web{
-if input_web.slot(i)==0{
+if input_web.slot(i)!=1{
 return input.gone()
 }
 input.Raw{connected:true,buttons:input_web.value(i,0),lx:input_web.thousandths(input_web.value(i,1)),ly:input_web.thousandths(input_web.value(i,2)),rx:input_web.thousandths(input_web.value(i,3)),ry:input_web.thousandths(input_web.value(i,4)),lt:input_web.thousandths(input_web.value(i,5)),rt:input_web.thousandths(input_web.value(i,6))}
+}
+// The controls of pad `i` as the page shows them, for a mapping: its buttons (0.0 to 1.0), its axes (-1.0 to 1.0) and its vendor and product.
+fn read_dev(i:Int)->(input_map.Dev,Int,Int)!web{
+let nb=input_web.value(i,10)
+let na=input_web.value(i,11)
+var d=input_map.dev(nb,na,0)
+for b in 0..nb{
+d.buttons[b]=input_web.thousandths(input_web.value(i,100+b))
+}
+for a in 0..na{
+d.axes[a]=input_web.thousandths(input_web.value(i,200+a))
+}
+(d,input_web.value(i,12),input_web.value(i,13))
+}
+/// Pads of other layouts (`gamepad.mapping` is not "standard"): what to read them through. The mapping lines are those of SDL's database format
+/// (`std.input_map`): `add_database` takes lines for the pads of your players (`guid,name,a:b0,...`, in the browser's numbers of buttons and axes, not
+/// SDL's), the guid being `input_map.web_guid(vendor, product)` (a line's version and bus are not looked at); `add_mappings` gives back what `mappings()`
+/// kept; `rebind` changes one output of a pad (`dev(slot)` before and after the player pressed a control, `input_map.detect`). A pad with no mapping is
+/// left out, as `poll` does.
+pub struct Mapped{
+db:input_map.Db
+maps:List[Opt[input_map.Map]]
+ids:List[Str]
+devs:List[Opt[input_map.Dev]]
+}
+/// A `Mapped` with no mappings.
+pub fn mapped()->input_web.Mapped{
+var maps:List[Opt[input_map.Map]]=[]
+var devs:List[Opt[input_map.Dev]]=[]
+var ids:List[Str]=[]
+for _i in 0..input.MAX_PADS{
+maps.push(none)
+devs.push(none)
+ids.push("")
+}
+input_web.Mapped{db:input_map.empty_db(),maps:maps,ids:ids,devs:devs}
+}
+impl input_web.Mapped{
+/// Adds mapping lines (SDL's format; every platform's lines count). Returns how many it took.
+pub fn add_database(mut self,text:Str)->Int{
+let n=self.db.add_text(text,"")
+self.forget()
+n
+}
+/// Gives back what `mappings` kept. Returns how many mappings it held.
+pub fn add_mappings(mut self,text:Str)->Int{
+let n=self.db.add_user_text(text)
+self.forget()
+n
+}
+/// The user's mappings as text, to keep (`std.web` storage, `std.save`).
+pub fn mappings(self)->Str{
+self.db.user_text()
+}
+// The pads are looked up again at the next poll.
+fn forget(mut self){
+for i in 0..self.maps.len(){
+self.maps[i]=none
+self.ids[i]=""
+}
+}
+/// The state of the controls of the pad in `slot` as of the last poll (for `input_map.detect`), or `none`.
+pub fn dev(self,slot:Int)->Opt[input_map.Dev]{
+if slot<0 or slot>=self.devs.len(){
+return none
+}
+self.devs[slot]
+}
+/// Remaps `output` of the pad in `slot` to `bind`; it stays with the pad's vendor and product (`mappings()`).
+pub fn rebind(mut self,slot:Int,output:Int,bind:input_map.Bind){
+if slot<0 or slot>=self.maps.len(){
+return
+}
+match self.maps[slot]{
+some(m)=>{
+var n=m
+n.set(output,bind)
+self.maps[slot]=some(n)
+self.db.set_user(n)
+}
+none=>{}
+}
+}
+}
+// The mapping of the pad in `slot` with `nb` buttons and `na` axes and the guid `guid`, looked for again only when the pad changed.
+fn lookup(mut m:input_web.Mapped,slot:Int,guid:Str,nb:Int,na:Int)->Opt[input_map.Map]{
+let id="{guid}/{nb}/{na}"
+match m.maps[slot]{
+some(found)=>{
+if m.ids[slot]==id{
+return some(found)
+}
+}
+none=>{}
+}
+match m.db.find(guid,input_map.counts(nb,na,0)){
+some(r)=>{
+var k=r.0
+k.guid=guid
+m.maps[slot]=some(k)
+m.ids[slot]=id
+some(k)
+}
+none=>{
+m.maps[slot]=none
+none
+}
+}
+}
+/// `poll`, and the pads of other layouts through `m`'s mappings.
+pub fn poll_mapped(mut pads:input.Pads,mut m:input_web.Mapped)!web{
+pads.begin()
+for i in 0..input.MAX_PADS{
+let kind=input_web.slot(i)
+var raw=input.gone()
+m.devs[i]=none
+if kind==1{
+raw=input_web.read(i)
+}else if kind==2{
+let r=input_web.read_dev(i)
+m.devs[i]=some(r.0)
+let guid=input_map.web_guid(r.1,r.2)
+match input_web.lookup(mut m,i,guid,r.0.buttons.len(),r.0.axes.len()){
+some(map)=>{
+raw=map.apply(r.0)
+}
+none=>{}
+}
+}else{
+m.maps[i]=none
+m.ids[i]=""
+}
+pads.feed(i,raw)
+if pads.pad(i).connected{
+match pads.take_rumble(i){
+some(r)=>input_web.vibrate(i,(r.0*1000.0).round().to[Int](),(r.1*1000.0).round().to[Int]())
+none=>{}
+}
+}
+}
 }
 /// One poll of the page's pads into `pads`: the state of each, the dead zones, the events (a plug, a button), and the rumble that was asked for.
 pub fn poll(mut pads:input.Pads)!web{

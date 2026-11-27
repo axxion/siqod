@@ -405,7 +405,7 @@ function siqWorkerSource() {
             }
         };
         // The game controllers (`std.input_web`): `pad_slot` takes the snapshot of slot `i` of `navigator.getGamepads()` (1 for a connected pad of the standard
-        // mapping, else 0), `pad_value` reads it: 0 the buttons as a mask in `std.input`'s order, 1 to 4 the sticks (y down), 5 and 6 the triggers, in thousandths.
+        // mapping, 2 for a connected pad of another layout, else 0), `pad_value` reads it: 0 the buttons as a mask in `std.input`'s order, 1 to 4 the sticks (y down), 5 and 6 the triggers, in thousandths.
         const padSnap = [];
         const PAD_BIT = [0, 1, 2, 3, 4, 5, -1, -1, 6, 7, 9, 10, 11, 12, 13, 14, 8];
         const thousandths = (v) => Math.round(Math.max(-1, Math.min(1, v || 0)) * 1000);
@@ -429,12 +429,26 @@ function siqWorkerSource() {
                 } catch (x) {
                     g = null;
                 }
-                padSnap[i] = g && g.connected && g.mapping === "standard" ? g : null;
-                return padSnap[i] ? 1 : 0;
+                padSnap[i] = g && g.connected ? g : null;
+                return padSnap[i] ? (g.mapping === "standard" ? 1 : 2) : 0;
             },
             pad_value: (i, k) => {
                 const g = padSnap[i];
                 if (!g) return 0;
+                // A pad of another layout: the numbers of its controls (10 buttons, 11 axes), its vendor and product (12, 13) and each control by its own index
+                // (100 and up a button, 200 and up an axis), for the mapping tables of `std.input_map`.
+                if (k >= 10) {
+                    if (k === 10) return g.buttons.length;
+                    if (k === 11) return g.axes.length;
+                    if (k === 12 || k === 13) {
+                        const id = String(g.id || "");
+                        const m = /vendor:\s*([0-9a-f]{4}).*product:\s*([0-9a-f]{4})/i.exec(id) || /^([0-9a-f]{4})-([0-9a-f]{4})/i.exec(id);
+                        return m ? parseInt(m[k === 12 ? 1 : 2], 16) : 0;
+                    }
+                    if (k >= 200) return thousandths(g.axes[k - 200]);
+                    const b = g.buttons[k - 100];
+                    return b ? thousandths(b.pressed && !(b.value > 0) ? 1 : b.value) : 0;
+                }
                 if (k === 0) {
                     let m = 0;
                     for (let b = 0; b < PAD_BIT.length && b < g.buttons.length; b++) if (PAD_BIT[b] >= 0 && (g.buttons[b].pressed || g.buttons[b].value > 0.5)) m |= 1 << PAD_BIT[b];

@@ -810,6 +810,47 @@ fn the_gamepad_api_feeds_the_pads_of_a_page() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Pads of another layout (5.9b3, `input_web.poll_mapped`, `tests/web/pad_mapped.sq`): the scripted pad's `mapping` is empty and its id names a vendor and a product in
+/// the form Chromium uses; a mapping line for them says which button is A, B and Start, which axes are the stick and the trigger. A second pad whose id no line names is left out.
+#[test]
+fn the_gamepad_api_reads_pads_of_other_layouts() {
+    let Some(browser) = browser() else {
+        eprintln!("skipped: no Chromium-family browser (SIQOD_BROWSER=path)");
+        return;
+    };
+    let site = common::scratch("web-pad-mapped");
+    let dir = common::program("pad_mapped.sq", &example("pad_mapped.sq"));
+    let built = build_page(&dir, "pad_mapped.sq", &site, "pad_mapped", &[]);
+    assert_eq!(built.status, 0, "{}", built.stderr);
+    let script = format!("{PAD_SCRIPT_HEAD}\n\
+        log.push('ready=' + await until(() => lines().includes('ready')));\n\
+        log.push('none=' + await until(() => dp().startsWith('connected 0 ')));\n\
+        const other = {{ mapping: '', id: 'Scripted Pad (Vendor: 054c Product: 09cc)', buttons: Array.from({{ length: 13 }}, () => ({{ pressed: false, value: 0 }})), axes: [0, 0, 0, -1] }};\n\
+        const g0 = mk(other);\n\
+        window.__pads[0] = g0;\n\
+        log.push('plug=' + await until(() => lines().includes('event pad 0 kind 1 button -1')));\n\
+        press(g0, 1, 1); press(g0, 9, 1); press(g0, 12, 1);\n\
+        g0.axes = [1, 0, 0, 1];\n\
+        log.push('state=' + await until(() => dp() === 'connected 1 a true b false start true up true lx 100 ly 0 lt 100'));\n\
+        window.__pads[1] = mk(Object.assign({{}}, other, {{ index: 1, id: 'Another Pad (Vendor: 1234 Product: 5678)' }}));\n\
+        for (let i = 0; i < 12; i++) await fetch('tick?' + i);\n\
+        log.push('unmapped_left_out=' + dp().startsWith('connected 1 '));\n\
+        press(g0, 1, 0);\n\
+        log.push('release=' + await until(() => lines().includes('event pad 0 kind 4 button 0')));\n\
+        window.__pads[0] = null;\n\
+        log.push('unplug=' + await until(() => lines().includes('event pad 0 kind 2 button -1') && dp().startsWith('connected 0 ')));\n\
+        log.push('errors=' + window.__errs.length + (window.__errs.length ? ' ' + window.__errs.join('|') : ''));\n\
+        log.push(siq.status);\n\
+        $('result').textContent = log.join(';');");
+    std::fs::write(site.join("drive.html"), drive_with("pad_mapped", &format!("{PAD_PRE}{TIMER_FRAMES}"), &script)).unwrap();
+    let port = serve(site.clone());
+    let dom = visit(&browser, &format!("http://127.0.0.1:{port}/drive.html"), 60000);
+    let want = "ready=true;none=true;plug=true;state=true;unmapped_left_out=true;release=true;unplug=true;errors=0;exited";
+    assert_eq!(text_of(&dom, "pre", "result").as_deref(), Some(want), "{dom}");
+    let _ = std::fs::remove_dir_all(&site);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// What a page of the pad tests runs before the host: the scripted `navigator.getGamepads` (its pads are `window.__pads`), the motors' log and the errors.
 const PAD_PRE: &str = "window.__errs = []; const oe = console.error; console.error = (...a) => { window.__errs.push(a.join(' ')); oe.apply(console, a); }; window.addEventListener('error', (e) => window.__errs.push(String(e.message)));\n\
     window.__rumble = []; window.__pads = [null, null, null, null];\n\

@@ -33,6 +33,58 @@ fn scripted_pads_give_the_same_lines_natively() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `std.input_map` (5.9b3): SDL's mapping lines, the decoder of `input_event` records (synthetic byte sequences), the choice of a
+/// mapping for a node, remapping and its text. `input/map_expected.txt` holds the lines, the same on the interpreter and natively.
+#[test]
+fn mapping_tables_and_the_evdev_decoder_give_the_same_lines_on_the_interpreter() {
+    let want = program("map_expected.txt");
+    let dir = common::program("map.sq", &program("map.sq"));
+    let o = common::siq_in(&dir, &["run", "map.sq"]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
+    assert_eq!(o.stdout, want);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn mapping_tables_and_the_evdev_decoder_give_the_same_lines_natively() {
+    let want = program("map_expected.txt");
+    let dir = common::program("map.sq", &program("map.sq"));
+    let exe = dir.join(if cfg!(windows) { "map.exe" } else { "map" });
+    let o = common::siq_in(&dir, &["build", "map.sq", "-o", &exe.to_string_lossy(), "--check-leaks"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    let ran = common::run_exe(&exe, &[]);
+    assert_eq!((ran.status.code(), common::text(&ran.stderr)), (Some(0), String::new()));
+    assert_eq!(common::text(&ran.stdout), want);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Pads of the browser that have no standard mapping (`input_web.poll_mapped`), on the page for tests: the same lines on the interpreter and natively.
+/// The browser's own run of them is `the_gamepad_api_reads_pads_of_other_layouts` in `web.rs`.
+#[test]
+fn pads_of_other_layouts_in_a_page_for_tests_on_the_interpreter() {
+    let want = program("web_pads_expected.txt");
+    let dir = common::program("web_pads.sq", &program("web_pads.sq"));
+    let o = common::siq_in(&dir, &["run", "web_pads.sq"]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
+    assert_eq!(o.stdout, want);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn pads_of_other_layouts_in_a_page_for_tests_natively() {
+    let want = program("web_pads_expected.txt");
+    let dir = common::program("web_pads.sq", &program("web_pads.sq"));
+    let exe = dir.join(if cfg!(windows) { "web_pads.exe" } else { "web_pads" });
+    let o = common::siq_in(&dir, &["build", "web_pads.sq", "-o", &exe.to_string_lossy(), "--check-leaks"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    let ran = common::run_exe(&exe, &[]);
+    assert_eq!((ran.status.code(), common::text(&ran.stderr)), (Some(0), String::new()));
+    assert_eq!(common::text(&ran.stdout), want);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(windows)]
 #[test]
 fn xinput_polls_with_or_without_a_pad() {

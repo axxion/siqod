@@ -1,0 +1,542 @@
+// Game controllers on Linux (5.9b3): `std.input`'s model over the evdev nodes of the kernel (`/dev/input/event*`), through the C library, under the
+// effect `!ui` like `std.input_win`. `input_evdev.open()` looks at the nodes that are there and watches `/dev/input` with inotify, so a pad that is
+// plugged in later is found at the poll that follows (the event `input.CONNECTED`) and one that is pulled out at the poll that finds its node gone
+// (`input.DISCONNECTED`); `input_evdev.poll(mut ev, mut pads)` once a frame reads what the nodes sent (non-blocking), runs it through the mapping of
+// `std.input_map` (the user's, SDL's database lines you added, the built-in ones for the popular pads, else the kernel's gamepad codes) and feeds
+// `Pads`. A node is a pad if it has an X and a Y axis and a button of the joystick range; the first four are the slots 0 to 3. Rumble
+// (`pads.rumble(i, low, high)`) goes to the node's `FF_RUMBLE` effect (`EVIOCSFF`) at the next poll. The nodes are usually readable by the
+// group `input` or by the user the session logged in as (`uaccess`); one that cannot be opened is skipped, and tried again when the system
+// changes its permissions. Linux only (a Linux build; `check` works everywhere). A package that uses it lists `ui` in `[caps]`.
+//
+//     var pads = input.pads()
+//     var ev = input_evdev.open()
+//     window.frame_loop(|dt| { input_evdev.poll(mut ev, mut pads); ... })
+//
+// Remapping: `ev.dev(slot)` is the state of a pad's controls; `input_map.detect(before, after)` tells which control the player moved, and
+// `ev.rebind(slot, output, bind)` makes it the output (`input.JUMP`-style: a button of `std.input` or `input_map.OUT_LX` ...); `ev.mappings()`
+// is the text of the user's mappings, kept by `save_mappings` (`std.save`) and given back with `load_mappings` or `ev.add_mappings`.
+@link("c")
+extern"c"{
+@symbol("open")
+fn ev_open(path:Ptr[U8],flags:I32,...)->I32
+@symbol("close")
+fn ev_close(fd:I32)->I32
+@symbol("read")
+fn ev_read(fd:I32,buf:Ptr[U8],n:U64)->I64
+@symbol("write")
+fn ev_write(fd:I32,buf:Ptr[U8],n:U64)->I64
+@symbol("ioctl")
+fn ev_ioctl(fd:I32,req:U64,...)->I32
+@symbol("inotify_init1")
+fn ev_in_init(flags:I32)->I32
+@symbol("inotify_add_watch")
+fn ev_in_watch(fd:I32,path:Ptr[U8],mask:U32)->I32
+@symbol("__errno_location")
+fn ev_errno()->Ptr[I32]
+}
+// The requests of linux/input.h: EVIOCGID, EVIOCGNAME(256), EVIOCGBIT(EV_KEY, 96), EVIOCGBIT(EV_ABS, 8), EVIOCGBIT(EV_FF, 16), EVIOCGKEY(96),
+// EVIOCGABS(0) (the others add the axis), EVIOCSFF (a `struct ff_effect` of 48 bytes).
+const GET_ID:Int=0x80084502
+const GET_NAME:Int=0x81004506
+const GET_KEYS:Int=0x80604521
+const GET_ABS_BITS:Int=0x80084523
+const GET_FF_BITS:Int=0x80104535
+const GET_KEY_STATE:Int=0x80604518
+const GET_ABS:Int=0x80184540
+const SEND_FF:Int=0x40304580
+const O_NONBLOCK_CLOEXEC:Int=0x80800
+const EAGAIN:Int=11
+const EINTR:Int=4
+const IN_WATCH:Int=0x184
+const IN_NONBLOCK_CLOEXEC:Int=0x80800
+/// One pad the program has open: its node, what the node says of itself and its state.
+pub struct Node{
+pub path:Str
+fd:Int
+pub ev:input_map.EvDev
+ff_id:Int
+}
+/// The Linux backend: up to four open nodes, the watch of `/dev/input`, the mappings.
+pub struct Evdev{
+slots:List[Opt[input_evdev.Node]]
+watch:Int
+db:input_map.Db
+polls:Int
+}
+fn errno()->Int!ui{
+unsafe{
+ev_errno().read().to[Int]()
+}
+}
+// A request on a node with a buffer of `n` bytes in front of it: the buffer's bytes, or none when the node refuses.
+fn query(fd:Int,req:Int,n:Int)->Opt[List[Int]]!ui{
+unsafe{
+let p:Ptr[U8]=Ptr.alloc(n+1)
+for i in 0..n+1{
+p.offset(i).write(0.to[U8]())
+}
+let rc=ev_ioctl(fd.to[I32](),req.to[U64](),p)
+var out:List[Int]=[]
+if rc>=0{
+for i in 0..n{
+out.push(p.offset(i).read().to[Int]())
+}
+}
+p.free()
+if rc<0{
+return none
+}
+some(out)
+}
+}
+fn le32(b:List[Int],at:Int)->Int{
+var v=b[at]+b[at+1]*256+b[at+2]*65536+b[at+3]*16777216
+if v>=2147483648{
+v-=4294967296
+}
+v
+}
+fn bit(b:List[Int],i:Int)->Bool{
+i/8<b.len()and((b[i/8]>>(i%8))&1)==1
+}
+// What the node at `fd` says of itself, or none when it is not a pad.
+fn caps_of(fd:Int)->Opt[input_map.Caps]!ui{
+let id=input_evdev.query(fd,input_evdev.GET_ID,8)?
+let name_bytes=input_evdev.query(fd,input_evdev.GET_NAME,256)?
+var name=""
+var chars:List[Int]=[]
+for c in name_bytes{
+if c==0{
+break
+}
+chars.push(c)
+}
+name=Bytes.of(chars).text().unwrap_or("")
+let key_bits=input_evdev.query(fd,input_evdev.GET_KEYS,96)?
+var keys:List[Int]=[]
+for c in 0..768{
+if input_evdev.bit(key_bits,c){
+keys.push(c)
+}
+}
+let abs_bits=input_evdev.query(fd,input_evdev.GET_ABS_BITS,8)?
+var abs:List[input_map.AbsInfo]=[]
+for c in 0..64{
+if input_evdev.bit(abs_bits,c){
+match input_evdev.query(fd,input_evdev.GET_ABS+c,24){
+some(a)=>{
+abs.push(input_map.AbsInfo{code:c,min:input_evdev.le32(a,4),max:input_evdev.le32(a,8),value:input_evdev.le32(a,0)})
+}
+none=>{}
+}
+}
+}
+var rumble=false
+match input_evdev.query(fd,input_evdev.GET_FF_BITS,16){
+some(f)=>{
+rumble=input_evdev.bit(f,input_map.FF_RUMBLE)
+}
+none=>{}
+}
+some(input_map.Caps{name:name,bus:id[0]+id[1]*256,vendor:id[2]+id[3]*256,product:id[4]+id[5]*256,version:id[6]+id[7]*256,keys:keys,abs:abs,rumble:rumble})
+}
+// The keys that are down now, into the state of the node.
+fn read_keys(mut ev:input_map.EvDev,fd:Int)!ui{
+match input_evdev.query(fd,input_evdev.GET_KEY_STATE,96){
+some(bits)=>{
+for c in ev.caps.keys{
+ev.feed(1,c,if input_evdev.bit(bits,c){1}else{0})
+}
+}
+none=>{}
+}
+}
+// The axes as they are now (after the kernel dropped events).
+fn read_axes(mut ev:input_map.EvDev,fd:Int)!ui{
+for a in ev.caps.abs{
+match input_evdev.query(fd,input_evdev.GET_ABS+a.code,24){
+some(v)=>{
+ev.feed(3,a.code,input_evdev.le32(v,0))
+}
+none=>{}
+}
+}
+}
+/// A backend with nothing open yet, with the built-in mappings of `std.input_map`.
+pub fn new()->input_evdev.Evdev{
+var slots:List[Opt[input_evdev.Node]]=[]
+for _i in 0..input.MAX_PADS{
+slots.push(none)
+}
+input_evdev.Evdev{slots:slots,watch:-1,db:input_map.db(),polls:0}
+}
+/// A backend that looks at the nodes that are there and watches `/dev/input` for the ones that come.
+pub fn open()->input_evdev.Evdev!ui{
+var ev=input_evdev.new()
+input_evdev.start(mut ev)
+ev
+}
+// Starts the watch and looks at the nodes that are there.
+fn start(mut ev:input_evdev.Evdev)!ui{
+if Int.os_linux(){
+input_evdev.watch_start(mut ev)
+input_evdev.scan(mut ev)
+}
+}
+fn watch_start(mut ev:input_evdev.Evdev)!ui{
+unsafe{
+let path="/dev/input".to_c()
+let fd=ev_in_init(input_evdev.IN_NONBLOCK_CLOEXEC.to[I32]())
+if fd>=0{
+let wd=ev_in_watch(fd,path,input_evdev.IN_WATCH.to[U32]())
+if wd>=0{
+ev.watch=fd.to[Int]()
+}else{
+let _c=ev_close(fd)
+}
+}
+path.free()
+}
+}
+/// Looks at every node `event0` to `event255` (what `open` does at the start, and `poll` every two seconds when the watch is not there).
+pub fn scan(mut ev:input_evdev.Evdev)!ui{
+if Int.os_linux(){
+for n in 0..256{
+input_evdev.attach(mut ev,"/dev/input/event{n}")
+}
+}
+}
+impl input_evdev.Evdev{
+fn has_path(self,path:Str)->Bool{
+for s in self.slots{
+match s{
+some(n)=>{
+if n.path==path{
+return true
+}
+}
+none=>{}
+}
+}
+false
+}
+}
+// Opens the node `path` if it is a pad that is not open yet and there is a free slot.
+fn attach(mut ev:input_evdev.Evdev,path:Str)!ui{
+if ev.has_path(path){
+return
+}
+var slot=-1
+for i in 0..ev.slots.len(){
+if slot<0 and ev.slots[i].is_none(){
+slot=i
+}
+}
+if slot<0{
+return
+}
+unsafe{
+let c=path.to_c()
+var fd=ev_open(c,(input_evdev.O_NONBLOCK_CLOEXEC|2).to[I32]()).to[Int]()
+if fd<0{
+fd=ev_open(c,input_evdev.O_NONBLOCK_CLOEXEC.to[I32]()).to[Int]()
+}
+c.free()
+if fd<0{
+return
+}
+let caps=match input_evdev.caps_of(fd){
+some(k)=>k
+none=>{
+let _c=ev_close(fd.to[I32]())
+return
+}
+}
+if not caps.is_pad(){
+let _c=ev_close(fd.to[I32]())
+return
+}
+match ev.db.pick(caps){
+some(p)=>{
+var node=input_map.evdev(caps,p.0,p.1)
+input_evdev.read_keys(mut node,fd)
+ev.slots[slot]=some(input_evdev.Node{path:path,fd:fd,ev:node,ff_id:-1})
+}
+none=>{
+let _c=ev_close(fd.to[I32]())
+}
+}
+}
+}
+// The names the watch reports, as nodes to look at.
+fn changes(mut ev:input_evdev.Evdev)!ui{
+if ev.watch<0{
+if ev.polls%120==0{
+input_evdev.watch_start(mut ev)
+input_evdev.scan(mut ev)
+}
+return
+}
+unsafe{
+let buf:Ptr[U8]=Ptr.alloc(4096)
+var again=true
+while again{
+let n=ev_read(ev.watch.to[I32](),buf,4096.to[U64]()).to[Int]()
+if n<=0{
+again=false
+}else{
+var at=0
+while at+16<=n{
+let len=buf.offset(at+12).read().to[Int]()+buf.offset(at+13).read().to[Int]()*256
+let mask=buf.offset(at+4).read().to[Int]()+buf.offset(at+5).read().to[Int]()*256
+var chars:List[Int]=[]
+for i in 0..len{
+let c=buf.offset(at+16+i).read().to[Int]()
+if c==0{
+break
+}
+chars.push(c)
+}
+let name=Bytes.of(chars).text().unwrap_or("")
+if name.starts_with("event")and(mask&388)!=0{
+input_evdev.attach(mut ev,"/dev/input/{name}")
+}
+at+=16+len
+}
+}
+}
+buf.free()
+}
+}
+// Reads what a node has sent. False when the node is gone.
+fn drain(mut node:input_evdev.Node)->Bool!ui{
+var alive=true
+unsafe{
+let buf:Ptr[U8]=Ptr.alloc(1536)
+var again=true
+while again{
+let n=ev_read(node.fd.to[I32](),buf,1536.to[U64]()).to[Int]()
+if n>0{
+var bytes:List[Int]=[]
+for i in 0..n{
+bytes.push(buf.offset(i).read().to[Int]())
+}
+let _k=node.ev.feed_bytes(Bytes.of(bytes))
+}else{
+again=false
+if n<0{
+let e=input_evdev.errno()
+if e!=input_evdev.EAGAIN and e!=input_evdev.EINTR{
+alive=false
+}
+}
+}
+}
+buf.free()
+}
+if alive and node.ev.needs_resync(){
+node.ev.reset()
+input_evdev.read_keys(mut node.ev,node.fd)
+input_evdev.read_axes(mut node.ev,node.fd)
+node.ev.resynced()
+}
+alive
+}
+// Sets the motors of the node: uploads the effect (the kernel gives its id the first time) and starts or stops it.
+fn vibrate(mut node:input_evdev.Node,low:Float,high:Float)!ui{
+if not node.ev.caps.rumble{
+return
+}
+unsafe{
+let eff=input_map.ff_rumble(node.ff_id,low,high)
+let p:Ptr[U8]=Ptr.alloc(48)
+for i in 0..48{
+p.offset(i).write(eff[i].to[U8]())
+}
+let rc=ev_ioctl(node.fd.to[I32](),input_evdev.SEND_FF.to[U64](),p)
+if rc>=0{
+var id=p.offset(2).read().to[Int]()+p.offset(3).read().to[Int]()*256
+if id>=32768{
+id-=65536
+}
+node.ff_id=id
+let play=input_map.ff_play(id,low>0.0 or high>0.0)
+let w:Ptr[U8]=Ptr.alloc(24)
+for i in 0..24{
+w.offset(i).write(play[i].to[U8]())
+}
+let _n=ev_write(node.fd.to[I32](),w,24.to[U64]())
+w.free()
+}
+p.free()
+}
+}
+fn shut(node:input_evdev.Node)!ui{
+unsafe{
+let _c=ev_close(node.fd.to[I32]())
+}
+}
+/// One poll of the pads: the nodes that came or went, what each sent, the dead zones, the events (a plug, a button) and the rumble that was asked for.
+pub fn poll(mut ev:input_evdev.Evdev,mut pads:input.Pads)!ui{
+if Int.os_linux(){
+input_evdev.poll_linux(mut ev,mut pads)
+}
+}
+fn poll_linux(mut ev:input_evdev.Evdev,mut pads:input.Pads)!ui{
+ev.polls+=1
+input_evdev.changes(mut ev)
+pads.begin()
+for i in 0..input.MAX_PADS{
+let cur=ev.slots[i]
+match cur{
+none=>{
+pads.feed(i,input.gone())
+}
+some(n)=>{
+var node=n
+if input_evdev.drain(mut node){
+pads.feed(i,node.ev.raw())
+match pads.take_rumble(i){
+some(r)=>input_evdev.vibrate(mut node,r.0,r.1)
+none=>{}
+}
+ev.slots[i]=some(node)
+}else{
+input_evdev.shut(node)
+ev.slots[i]=none
+pads.feed(i,input.gone())
+}
+}
+}
+}
+}
+fn shut_fd(fd:Int)!ui{
+unsafe{
+let _c=ev_close(fd.to[I32]())
+}
+}
+/// Closes every node and the watch.
+pub fn close(mut ev:input_evdev.Evdev)!ui{
+if Int.os_linux(){
+for i in 0..ev.slots.len(){
+match ev.slots[i]{
+some(n)=>{
+input_evdev.shut(n)
+}
+none=>{}
+}
+ev.slots[i]=none
+}
+if ev.watch>=0{
+input_evdev.shut_fd(ev.watch)
+ev.watch=-1
+}
+}
+}
+impl input_evdev.Evdev{
+/// Whether `/dev/input` is watched (a pad that is plugged in is found at the next poll); otherwise the nodes are looked at again every two seconds, and the watch started when the directory appears.
+pub fn watching(self)->Bool{
+self.watch>=0
+}
+/// The state of the controls of the pad in `slot` (for `input_map.detect`), or `none` when there is no pad there.
+pub fn dev(self,slot:Int)->Opt[input_map.Dev]{
+if slot<0 or slot>=self.slots.len(){
+return none
+}
+match self.slots[slot]{
+some(n)=>some(n.ev.dev)
+none=>none
+}
+}
+/// What the pad in `slot` says of itself and where its mapping came from: "name (guid) mapping from user|db|generic", or an empty text.
+pub fn describe(self,slot:Int)->Str{
+if slot<0 or slot>=self.slots.len(){
+return""
+}
+match self.slots[slot]{
+some(n)=>"{n.ev.caps.name} ({n.ev.caps.guid()}) mapping from {n.ev.source}"
+none=>""
+}
+}
+/// The mapping the pad in `slot` is read through (in the node's numbers).
+pub fn mapping(self,slot:Int)->Opt[input_map.Map]{
+if slot<0 or slot>=self.slots.len(){
+return none
+}
+match self.slots[slot]{
+some(n)=>some(n.ev.map)
+none=>none
+}
+}
+/// Remaps `output` of the pad in `slot` to the control `bind` (a result of `input_map.detect`, or `input_map.button(i)` ...): the change stays with the guid of the pad, so
+/// another pad of the same model has it too, and is in `mappings()`.
+pub fn rebind(mut self,slot:Int,output:Int,bind:input_map.Bind){
+if slot<0 or slot>=self.slots.len(){
+return
+}
+match self.slots[slot]{
+some(n)=>{
+var node=n
+node.ev.rebind(output,bind)
+node.ev.source="user"
+var m=node.ev.map
+m.guid=node.ev.caps.guid()
+m.name=node.ev.caps.name
+m.platform="Linux"
+self.db.set_user(m)
+self.slots[slot]=some(node)
+}
+none=>{}
+}
+}
+/// The user's mappings as text, for `save_mappings` or a file of the game's own.
+pub fn mappings(self)->Str{
+self.db.user_text()
+}
+/// Gives back what `mappings` wrote: it applies at once to the pads that are plugged in (their state stays) and to those that come. Returns how many mappings it held.
+pub fn add_mappings(mut self,text:Str)->Int{
+let n=self.db.add_user_text(text)
+self.repick()
+n
+}
+/// Adds the lines of SDL's `gamecontrollerdb.txt` (or any lines of that format) for Linux to the database; like `add_mappings` it applies to the pads that are plugged in. Returns how many it took.
+pub fn add_database(mut self,text:Str)->Int{
+let n=self.db.add_text(text,"Linux")
+self.repick()
+n
+}
+// The mapping of every open pad again, after the database changed.
+fn repick(mut self){
+for i in 0..self.slots.len(){
+match self.slots[i]{
+some(n)=>{
+var node=n
+match self.db.pick(node.ev.caps){
+some(p)=>{
+node.ev.map=p.0
+node.ev.source=p.1
+self.slots[i]=some(node)
+}
+none=>{}
+}
+}
+none=>{}
+}
+}
+}
+}
+/// Keeps the user's mappings in the slot `pad_mappings` of `store` (`std.save`).
+pub fn save_mappings(store:save.Store,ev:input_evdev.Evdev)->Res[(),save.Err]!fs{
+store.save("pad_mappings",ev.mappings().to_bytes())
+}
+/// Reads the slot `pad_mappings` of `store` into `ev` (a store with no such slot is no mappings: 0). Returns how many mappings it held.
+pub fn load_mappings(store:save.Store,mut ev:input_evdev.Evdev)->Res[Int,save.Err]!fs{
+if not store.exists("pad_mappings"){
+return ok(0)
+}
+let loaded=store.load("pad_mappings")?
+match loaded.payload.text(){
+some(t)=>ok(ev.add_mappings(t))
+none=>ok(0)
+}
+}

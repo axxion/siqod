@@ -1,0 +1,407 @@
+// `std.input_evdev` (5.9b3) against the kernel: a virtual Xbox 360 pad made through `/dev/uinput` (the same ioctls a driver's own device goes
+// through: the node is a real `/dev/input/eventN`), found by the backend, read through its mapping, and removed. Prints `skipped: ...` where
+// `/dev/uinput` is not there or not writable. The backend is opened first, so a node that appears later is the hot-plug path (inotify where
+// `/dev/input` exists, the periodic scan where the first node makes it). The last part is rumble: a second virtual pad with force feedback, whose
+// driver is a child process of the test (an upload of an effect waits for the owner of the uinput node), which logs what the kernel asks of it.
+// Linux only; run with `siq build`.
+use std.io
+use std.input
+use std.input_map
+use std.input_evdev
+use std.time
+use std.fs
+
+@link("c")
+extern "c" {
+@symbol("open")
+fn u_open(path: Ptr[U8], flags: I32, ...) -> I32
+@symbol("close")
+fn u_close(fd: I32) -> I32
+@symbol("write")
+fn u_write(fd: I32, buf: Ptr[U8], n: U64) -> I64
+@symbol("read")
+fn u_read(fd: I32, buf: Ptr[U8], n: U64) -> I64
+@symbol("ioctl")
+fn u_ioctl(fd: I32, req: U64, ...) -> I32
+@symbol("fork")
+fn u_fork() -> I32
+@symbol("kill")
+fn u_kill(pid: I32, sig: I32) -> I32
+@symbol("waitpid")
+fn u_wait(pid: I32, status: Ptr[U8], options: I32) -> I32
+@symbol("getpid")
+fn u_getpid() -> I32
+}
+
+// Appends a line to the child's log.
+fn log_line(path: Str, text: Str) !ffi !unsafe {
+    unsafe {
+        let c = path.to_c()
+        let fd = u_open(c, 1089, 420).to[Int]()
+        c.free()
+        if fd >= 0 {
+            let line = "{text}\n".to_bytes()
+            let p: Ptr[U8] = Ptr.alloc(line.len() + 1)
+            for i in 0..line.len() {
+                p.offset(i).write(line[i].to[U8]())
+            }
+            let _n = u_write(fd.to[I32](), p, line.len().to[U64]())
+            p.free()
+            let _c = u_close(fd.to[I32]())
+        }
+    }
+}
+
+// The driver of a virtual pad with force feedback: answers the kernel's uploads and erases of effects and logs them and the records that play them.
+fn serve(fd: Int, path: Str) !ffi !unsafe {
+    unsafe {
+        let buf: Ptr[U8] = Ptr.alloc(24)
+        let up: Ptr[U8] = Ptr.alloc(112)
+        var going = true
+        while going {
+            let n = u_read(fd.to[I32](), buf, 24.to[U64]()).to[Int]()
+            if n != 24 {
+                going = false
+            } else {
+                let t = buf.offset(16).read().to[Int]() + buf.offset(17).read().to[Int]() * 256
+                let c = buf.offset(18).read().to[Int]() + buf.offset(19).read().to[Int]() * 256
+                let v = buf.offset(20).read().to[Int]() + buf.offset(21).read().to[Int]() * 256
+                if t == 257 and c == 1 {
+                    for i in 0..112 {
+                        up.offset(i).write(0.to[U8]())
+                    }
+                    up.offset(0).write((v & 255).to[U8]())
+                    up.offset(1).write(((v >> 8) & 255).to[U8]())
+                    let _a = u_ioctl(fd.to[I32](), 3228063176.to[U64](), up)
+                    let kind = up.offset(8).read().to[Int]() + up.offset(9).read().to[Int]() * 256
+                    let strong = up.offset(24).read().to[Int]() + up.offset(25).read().to[Int]() * 256
+                    let weak = up.offset(26).read().to[Int]() + up.offset(27).read().to[Int]() * 256
+                    log_line(path, "upload type {kind} strong {strong} weak {weak}")
+                    let _b = u_ioctl(fd.to[I32](), 1080579529.to[U64](), up)
+                } else if t == 257 and c == 2 {
+                    for i in 0..112 {
+                        up.offset(i).write(0.to[U8]())
+                    }
+                    up.offset(0).write((v & 255).to[U8]())
+                    up.offset(1).write(((v >> 8) & 255).to[U8]())
+                    let _a = u_ioctl(fd.to[I32](), 3222033866.to[U64](), up)
+                    log_line(path, "erase")
+                    let _b = u_ioctl(fd.to[I32](), 1074550219.to[U64](), up)
+                } else if t == 21 {
+                    log_line(path, "play id {c} value {v}")
+                }
+            }
+        }
+    }
+}
+
+// Calls of the C library the program makes itself, all in one effect list.
+fn put(fd: Int, bytes: Bytes) !ffi !unsafe {
+    unsafe {
+        let p: Ptr[U8] = Ptr.alloc(bytes.len() + 1)
+        for i in 0..bytes.len() {
+            p.offset(i).write(bytes[i].to[U8]())
+        }
+        let _n = u_write(fd.to[I32](), p, bytes.len().to[U64]())
+        p.free()
+    }
+}
+
+fn ctl(fd: Int, req: Int, arg: Int) !ffi !unsafe {
+    unsafe {
+        let _r = u_ioctl(fd.to[I32](), req.to[U64](), arg.to[I32]())
+    }
+}
+
+fn setup(fd: Int, req: Int, bytes: List[Int]) !ffi !unsafe {
+    unsafe {
+        let p: Ptr[U8] = Ptr.alloc(bytes.len() + 1)
+        for i in 0..bytes.len() {
+            p.offset(i).write(bytes[i].to[U8]())
+        }
+        let _r = u_ioctl(fd.to[I32](), req.to[U64](), p)
+        p.free()
+    }
+}
+
+fn le(v: Int) -> List[Int] {
+    [v & 255, (v >> 8) & 255, (v >> 16) & 255, (v >> 24) & 255]
+}
+
+// `struct uinput_setup`: the id (bus, vendor, product, version), the name (80 bytes), the number of effects.
+fn id_and_name(name: Str, ff: Int) -> List[Int] {
+    var b: List[Int] = [3, 0, 94, 4, 142, 2, 20, 1]
+    let raw = name.to_bytes().to_list()
+    for i in 0..80 {
+        b.push(if i < raw.len() { raw[i] } else { 0 })
+    }
+    for v in le(ff) {
+        b.push(v)
+    }
+    b
+}
+
+// `struct uinput_abs_setup`: the axis code, then value, minimum, maximum, fuzz, flat, resolution.
+fn abs_setup(code: Int, lo: Int, hi: Int) -> List[Int] {
+    var b: List[Int] = [code & 255, (code >> 8) & 255, 0, 0]
+    for v in [0, lo, hi, 0, 0, 0] {
+        for x in le(if v < 0 { v + 4294967296 } else { v }) {
+            b.push(x)
+        }
+    }
+    b
+}
+
+fn make_pad(fd: Int) !ffi !unsafe {
+    ctl(fd, 0x40045564, 1)
+    ctl(fd, 0x40045564, 3)
+    for k in [304, 305, 307, 308, 310, 311, 314, 315, 316, 317, 318] {
+        ctl(fd, 0x40045565, k)
+    }
+    for a in [0, 1, 2, 3, 4, 5, 16, 17] {
+        ctl(fd, 0x40045567, a)
+    }
+    setup(fd, 0x405c5503, id_and_name("Test Xbox 360 pad", 0))
+    for a in [0, 1, 3, 4] {
+        setup(fd, 0x401c5504, abs_setup(a, -32768, 32767))
+    }
+    for a in [2, 5] {
+        setup(fd, 0x401c5504, abs_setup(a, 0, 255))
+    }
+    for a in [16, 17] {
+        setup(fd, 0x401c5504, abs_setup(a, -1, 1))
+    }
+    ctl(fd, 0x5501, 0)
+}
+
+fn send(fd: Int, items: List[(Int, Int, Int)]) !ffi !unsafe {
+    var parts: List[Bytes] = []
+    for e in items {
+        parts.push(input_map.event_bytes(e.0, e.1, e.2))
+    }
+    parts.push(input_map.event_bytes(0, 0, 0))
+    put(fd, Bytes.join_all(parts))
+}
+
+fn milli(v: Float) -> Int {
+    (v * 1000.0).round().to[Int]()
+}
+
+// Polls (up to about three seconds) until `done` says so; the events of every poll are collected in `log`.
+fn until(mut ev: input_evdev.Evdev, mut pads: input.Pads, mut log: List[Str], done: |input.Pads| -> Bool) -> Bool !ui !time {
+    for _n in 0..300 {
+        input_evdev.poll(mut ev, mut pads)
+        for e in pads.events() {
+            let what = if e.kind == input.CONNECTED {
+                "connected"
+            } else if e.kind == input.DISCONNECTED {
+                "disconnected"
+            } else if e.kind == input.PRESSED {
+                "pressed {input.button_name(e.button)}"
+            } else {
+                "released {input.button_name(e.button)}"
+            }
+            log.push("{e.pad} {what}")
+        }
+        if done(pads) {
+            return true
+        }
+        time.sleep(time.Duration.from_millis(10))
+    }
+    false
+}
+
+// Opens `/dev/uinput` and makes the virtual pad: the descriptor, or -1.
+fn create() -> Int !ffi !unsafe {
+    var fd = -1
+    unsafe {
+        let path = "/dev/uinput".to_c()
+        fd = u_open(path, 2049).to[Int]()
+        path.free()
+    }
+    if fd >= 0 {
+        make_pad(fd)
+    }
+    fd
+}
+
+fn destroy(fd: Int) !ffi !unsafe {
+    ctl(fd, 0x5502, 0)
+    unsafe {
+        let _c = u_close(fd.to[I32]())
+    }
+}
+
+// A pad with force feedback (rumble effects, 16 at most) whose node is read and answered by the owner of the descriptor: opened for reading too, and blocking.
+fn create_ff() -> Int !ffi !unsafe {
+    var fd = -1
+    unsafe {
+        let path = "/dev/uinput".to_c()
+        fd = u_open(path, 2).to[Int]()
+        path.free()
+    }
+    if fd >= 0 {
+        ctl(fd, 0x40045564, 1)
+        ctl(fd, 0x40045564, 3)
+        ctl(fd, 0x40045564, 21)
+        for k in [304, 305] {
+            ctl(fd, 0x40045565, k)
+        }
+        for a in [0, 1] {
+            ctl(fd, 0x40045567, a)
+        }
+        ctl(fd, 0x4004556b, 80)
+        setup(fd, 0x405c5503, id_and_name("Test FF pad", 16))
+        for a in [0, 1] {
+            setup(fd, 0x401c5504, abs_setup(a, -32768, 32767))
+        }
+        ctl(fd, 0x5501, 0)
+    }
+    fd
+}
+
+// A node that is no pad (a one-key keyboard), so that `/dev/input` is there before the pad is: the backend can watch the directory.
+fn keeper() -> Int !ffi !unsafe {
+    var fd = -1
+    unsafe {
+        let path = "/dev/uinput".to_c()
+        fd = u_open(path, 2049).to[Int]()
+        path.free()
+    }
+    if fd >= 0 {
+        ctl(fd, 0x40045564, 1)
+        ctl(fd, 0x40045565, 30)
+        setup(fd, 0x405c5503, id_and_name("Test keeper", 0))
+        ctl(fd, 0x5501, 0)
+    }
+    fd
+}
+
+pub fn main() !io !ui !time !fs !ffi !unsafe {
+    var pads = input.pads()
+    let hold = keeper()
+    if hold < 0 {
+        io.print("skipped: /dev/uinput cannot be opened")
+        return
+    }
+    // The kernel makes the node (and `/dev/input` with it) a moment after the ioctl.
+    for _n in 0..300 {
+        if fs.exists("/dev/input/event0") or fs.exists("/dev/input") {
+            break
+        }
+        time.sleep(time.Duration.from_millis(10))
+    }
+    time.sleep(time.Duration.from_millis(50))
+    var ev = input_evdev.open()
+    var log: List[Str] = []
+    input_evdev.poll(mut ev, mut pads)
+    if pads.connected() > 0 {
+        io.print("skipped: a pad is already plugged in")
+        input_evdev.close(mut ev)
+        destroy(hold)
+        return
+    }
+    io.print("watching /dev/input: {ev.watching()}, pads at the start: {pads.connected()}")
+    // `/dev/uinput` makes the node of the pad.
+    let fd = create()
+    let found = until(mut ev, mut pads, mut log, |p| p.connected() == 1)
+    io.print("hot-plug: found {found}, events {log.join(", ")}")
+    let d = ev.describe(0)
+    io.print("pad: {d.split(" (")[0]}, guid {d.split("(")[1].split(")")[0]}, {d.split("mapping from ")[1]}")
+    log = []
+
+    // Presses and axes through the mapping of the database.
+    send(fd, [(1, 304, 1), (3, 0, 32767), (3, 1, -32768), (3, 2, 255), (3, 16, 1)])
+    let got = until(mut ev, mut pads, mut log, |p| p.pad(0).down(input.A) and p.pad(0).down(input.RIGHT))
+    let p = pads.pad(0)
+    io.print("A down {p.down(input.A)}, pressed {p.pressed(input.A)}, Right {p.down(input.RIGHT)}, found {got}")
+    io.print("left stick ({milli(p.left().0)}, {milli(p.left().1)}), LT {milli(p.lt)}, RT {milli(p.rt)}, events {log.join(", ")}")
+    log = []
+    send(fd, [(1, 304, 0), (3, 0, 0), (3, 2, 0), (3, 16, 0), (1, 316, 1), (1, 310, 1)])
+    let _g = until(mut ev, mut pads, mut log, |p| p.pad(0).down(input.GUIDE) and not p.pad(0).down(input.A))
+    let q = pads.pad(0)
+    io.print("A released {q.released(input.A)}, Guide {q.down(input.GUIDE)}, LB {q.down(input.LB)}, left x {milli(q.left().0)}, LT {milli(q.lt)}, Right {q.down(input.RIGHT)}")
+    send(fd, [(1, 316, 0), (1, 310, 0)])
+    let _f = until(mut ev, mut pads, mut log, |p| not p.pad(0).down(input.GUIDE))
+
+    // Remapping: the Y button of the pad (key 0x134) becomes the A button.
+    let before = ev.dev(0).unwrap()
+    send(fd, [(1, 308, 1)])
+    let _h = until(mut ev, mut pads, mut log, |p| p.pad(0).down(input.Y))
+    let moved = input_map.detect(before, ev.dev(0).unwrap()).unwrap()
+    io.print("detected {moved.text()}")
+    ev.rebind(0, input.A, moved)
+    io.print("user mappings: {ev.mappings().lines().len()}, now {ev.describe(0).split("mapping from ")[1]}")
+    let _i = until(mut ev, mut pads, mut log, |p| p.pad(0).down(input.A))
+    io.print("Y gives A: {pads.pad(0).down(input.A)}")
+    let saved = ev.mappings()
+    input_evdev.close(mut ev)
+    destroy(fd)
+
+    // A second backend that has the user's mappings before the pad is there.
+    var ev2 = input_evdev.open()
+    var pads2 = input.pads()
+    var log2: List[Str] = []
+    io.print("second backend, no pad: connected {pads2.connected()}")
+    io.print("mappings added: {ev2.add_mappings(saved)}")
+    let fd2 = create()
+    let again = until(mut ev2, mut pads2, mut log2, |p| p.connected() == 1)
+    io.print("found again: {again}, {ev2.describe(0).split("mapping from ")[1]}")
+    send(fd2, [(1, 308, 1)])
+    let _j = until(mut ev2, mut pads2, mut log2, |p| p.pad(0).down(input.A))
+    io.print("Y gives A at once: {pads2.pad(0).down(input.A)}")
+    log2 = []
+    destroy(fd2)
+    let gone = until(mut ev2, mut pads2, mut log2, |p| p.connected() == 0)
+    io.print("unplugged: {gone}, events {log2.join(", ")}")
+    input_evdev.close(mut ev2)
+
+    // Rumble: a pad with force feedback whose driver is a child process.
+    let ffd = create_ff()
+    let tag = "/tmp/siq-input-evdev-{pid()}.log"
+    let child = spawn()
+    if child == 0 {
+        serve(ffd, tag)
+        return
+    }
+    var ev3 = input_evdev.open()
+    var pads3 = input.pads()
+    var log3: List[Str] = []
+    let seen = until(mut ev3, mut pads3, mut log3, |p| p.connected() == 1)
+    io.print("a pad with force feedback: {seen}")
+    pads3.rumble(0, 1.0, 0.5)
+    input_evdev.poll(mut ev3, mut pads3)
+    pads3.rumble(0, 0.0, 0.0)
+    input_evdev.poll(mut ev3, mut pads3)
+    time.sleep(time.Duration.from_millis(100))
+    input_evdev.close(mut ev3)
+    time.sleep(time.Duration.from_millis(100))
+    reap(child)
+    match fs.read_text(tag) {
+        ok(text) => io.print("the driver saw:\n{text.trim()}")
+        err(_e) => io.print("the driver saw nothing")
+    }
+    let _r = fs.remove(tag)
+    destroy(ffd)
+    destroy(hold)
+}
+
+fn pid() -> Int !ffi !unsafe {
+    unsafe {
+        u_getpid().to[Int]()
+    }
+}
+
+fn spawn() -> Int !ffi !unsafe {
+    unsafe {
+        u_fork().to[Int]()
+    }
+}
+
+// Ends the child and waits for it.
+fn reap(child: Int) !ffi !unsafe {
+    unsafe {
+        let _k = u_kill(child.to[I32](), 9)
+        let _w = u_wait(child.to[I32](), Ptr.null(), 0)
+    }
+}
