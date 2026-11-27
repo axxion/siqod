@@ -1,5 +1,5 @@
-//! `std.vulkan` presenting to a window (5.9g3b): `examples/vulkan_cube` is built, its SPIR-V written by `siq shader`, and it runs a window of its own for 40 frames: the swap chain of the
-//! window, a lit cube spinning, a resize of the window in the middle (the swap chain is rebuilt and has the new size), the pictures drawn on the device compared with `gpu.soft` at 2/255,
+//! `std.vulkan` presenting to a window (5.9g3b): `examples/vulkan_cube` is built, its SPIR-V written by `siq shader`, and it runs a window of its own for 40 frames, drawn straight into the swap chain: the swap chain of the
+//! window, a lit cube spinning (drawn straight into its images, no blit; the frames are read back from the swap chain), a resize of the window in the middle (the swap chain is rebuilt and has the new size), the pictures drawn on the device compared with `gpu.soft` at 2/255,
 //! and the compositor's picture of the window (`PrintWindow`) checked for the background at the corners and the cube in the middle. A machine without a Vulkan loader, a device that can
 //! present, or a desktop (a Linux or macOS machine, a service session, CI) prints `skip: REASON` and the test passes with a note: it never fails for want of Vulkan or a window.
 #![cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
