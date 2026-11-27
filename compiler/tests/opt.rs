@@ -366,6 +366,34 @@ fn the_inline_attribute_inlines_bigger_functions() {
     assert!(!text.contains("call clamp"), "{text}");
 }
 
+/// A function over the size limit of inlining (1,500 instructions) still has the small helpers it calls put into it (the per-pixel
+/// function of `std.light` is such a function, and its calls kept every float across them on the stack); a callee that is not small
+/// is still a call there.
+#[test]
+fn small_callees_are_inlined_into_big_functions() {
+    let mut src = String::from("fn lerp(a: Float, b: Float, t: Float) -> Float {\n    a + (b - a) * t\n}\nfn clampf(v: Float, lo: Float, hi: Float) -> Float {\n    if v < lo { lo } else if v > hi { hi } else { v }\n}\n");
+    // A callee of about sixty instructions.
+    src += "fn heavy(x: Float) -> Float {\n    var s = x\n";
+    for i in 0..12 {
+        src += &format!("    if s > {i}.5 {{\n        s = s * 0.5 + {i}.25\n    }} else {{\n        s = s * 1.5 - {i}.75\n    }}\n");
+    }
+    src += "    s\n}\nfn pixel(x: Float, y: Float) -> Float {\n    var v = x\n";
+    for i in 0..300 {
+        src += &format!("    v = v * 1.0{i:03} + 0.25 * (y - v) + {i}.5\n");
+        if i % 100 == 0 {
+            src += "    v = lerp(v, y, 0.5)\n    v = clampf(v, 0.0, 255.0)\n    v = heavy(v)\n";
+        }
+    }
+    src += "    v\n}\npub fn main() -> Float {\n    pixel(1.5, 2.5) + pixel(0.5, 0.25)\n}\n";
+    let size = |text: &str| text.lines().count();
+    let plain = func(&sir(&src, opt::ALL & !opt::INLINE & !opt::PURE), "pixel");
+    assert!(size(&plain) > 1500, "the caller is {} lines, too small for the rule", size(&plain));
+    assert!(plain.contains("call lerp") && plain.contains("call clampf") && plain.contains("call heavy"));
+    let text = func(&sir(&src, opt::ALL & !opt::PURE), "pixel");
+    assert!(!text.contains("call lerp") && !text.contains("call clampf"), "{text}");
+    assert!(text.contains("call heavy"), "a big callee is not copied into a big function");
+}
+
 #[test]
 fn a_trap_in_an_inlined_callee_is_the_same_trap() {
     let src = "fn half(x: Int) -> Int {\n    10 / x\n}\nfn twice(x: Int) -> Int {\n    half(x) + half(x + 1)\n}\npub fn main() -> Int {\n    var k = 0\n    k -= 1\n    twice(k)\n}\n";

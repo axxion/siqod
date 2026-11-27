@@ -1039,6 +1039,55 @@ A microbenchmark of a loop that reads `p.m.a[i]` through two struct fields again
 
 **The bound.** 4 ms for the script mix needs, at the scaling measured for it (13.8, 11.8 and 7.6 times on 24, 12 and 8 threads), about 55 ms of one thread's work a frame on 24 threads where it is 85 to 95 (40% less), 47 ms on 12 threads and 30 ms on 8. Spread over a dozen stages of which the largest is a seventh of the frame, with the per-pixel code at about 390 ns, that is not within what source-level changes to `std.light` gave in five attempts, and the changes that would give it are in the compiler (registers for floats across calls, inlining into large functions, unchecked indices where a loop proves the bound, vector instructions for `F64` with integers), or are changes to the picture that need a Python mirror of `std.light`, which does not exist (the goldens of 5.11h are recorded from the library itself). **A8's 4 ms is therefore missed at 640 x 360 (`--fine`): 6.5 ms for the script mix on 24 threads, 9.8 ms in the window, 11.8 and 19 ms on 8 threads; it is met by the pixel look at 320 x 180 shown at 640 x 360 (2.5 ms).**
 
+### 5.11h and 5.11i, what the compiler made of the light pass, and what was changed in it (2026-11-27)
+
+The round before this one inferred, without a disassembler, that the 390 ns a pixel of `light.pixel` were the compiler's. **The disassembly confirms it, and shows that the biggest cost was one the inference did not name.** The x86-64 code of a Linux build with `-g` (symbols; `siq build X.sq --target linux -g`, then `objdump -d` in WSL `Ubuntu`: the Windows machine has no disassembler, and the code is the same one the Windows target emits apart from the calling convention) was read for `light.pixel` and for `bench/perf/lightlike.sq`, a program that has the shape of the pixel function (30 stages of `jit`, `smooth`, `mix`, `clampf` and a `pack` over a function of about 1,600 instructions, `Buf` reads at computed indices, floats live across the calls).
+
+**What the code was** (static counts of `light.pixel` in `village_frame`, instructions in the function, before / after the changes below):
+
+| | before | after |
+|---|---|---|
+| instructions | 4,481 | 3,914 |
+| `call` | 76 | 44 |
+| `movsd` between xmm registers | 1,337 | 0 |
+| stores and loads of floats at `[rbp-x]` | 508 | 407 |
+| `setcc` (a comparison made into a value) | 43 | 10 |
+
+- **Nothing inlined into a function over 1,500 instructions** (`opt.sq`, `BIG`): 12 `mix` and 11 `clampf` stayed calls. Confirmed.
+- **A float that lives across a call is on the stack** (`allocate`: every xmm register is caller-saved): about 400 `movsd [rbp-x]` remain in `light.pixel` after the changes, each one a store or a reload. Confirmed; not changed (below).
+- **Every `Buf` index is checked** (`cmp [buf+8], idx` and `jae`, and a `jo` after every integer `+` and `*`): confirmed, not changed.
+- **Every float operation went through xmm0 and xmm1**: `fbin` loaded both operands into xmm0 and xmm1, operated, and stored xmm0, so `d = x * y` was `movsd xmm0,x; movsd xmm1,y; mulsd xmm0,xmm1; movsd d,xmm0`, a constant was `mov rax,imm; movq xmm0,rax; movsd d,xmm0`, a conversion `cvtsi2sd` into xmm0 and a copy, and every `movsd` between registers merges into the destination's old value, so each copy waited for the last write of its register. The pixel function is a few thousand of these.
+- **A float comparison was made into a value and then tested**: `ucomisd; seta; movzx; mov; test; jne`, where the integer comparisons already branched on the flags.
+- A field load was `mov rcx,obj; mov rax,[rcx+off]; mov d,rax` and a widening integer conversion `mov rax,x; mov d,rax`.
+
+**What was changed** (`selfhost/src/codegen.sq` for x86-64 only; AArch64 and RISC-V keep their code, they have other registers and flags; `selfhost/src/opt.sq` for every target):
+
+1. `d = x op y` for `+ - * /` is computed in the result's register: `movaps d,x; op d,y` (`op d,y` alone when `d` is `x`'s), through xmm0 only when `d` is `y`'s register and not `x`'s (the order of the operands is kept: for two NaNs the result is the first operand's, so a commutative swap would change bits). `fload`, `fstore` and the register moves use `movaps` (the whole register) and a constant, `cvtsi2sd`, `sqrt` and the float-to-float conversions write the result's register.
+2. `<`, `<=`, `>`, `>=` of floats that decide the branch at the end of their block branch on the flags of `ucomisd` (`a`, `ae` after `b > a`, `b >= a` turned around: an unordered result is false in each of them, so NaN takes the else edge as before); `==` and `!=` need two flags and stay values.
+3. `x = field s.i` that takes no reference loads straight from the object's register into the result's, a widening integer conversion that cannot fail (`U8` to `Int`, `I32` to `Int`) is a move into the result's register.
+4. **A function over 1,500 instructions takes the small helpers it calls** (`BIG_CALLEE` in `opt.sq`: a callee over 40 instructions still stays a call there, `@inline` as before; the eligibility rule of the other functions, 12 instructions or 40 in a loop, is the same; the growth cap of one and a half times and 40 instructions is unchanged). The reasoning of the old limit, that such functions are straight-line code that runs once, does not hold for the per-pixel function of a renderer, and the compile time did not move (the bootstrap of the compiler: 105 s before, 91 s after; the optimizer still converges: the second run changes nothing, `the_optimizer_converges`).
+
+**Measured**, the build before and the build after back to back, same machine (12-core 24-thread Ryzen 9 5900X), minimum over several processes, quiet except for bursts of other sessions' work. `lighthash` gives the same hash for every lit cell, the window's CRC of the last picture is the same, `float_regs.sq` prints the same on the interpreter and natively.
+
+| | before | after |
+|---|---|---|
+| `bench/perf/lightlike.sq`, ns a pixel (640 x 360, one thread) | 810 | 470 (-42%) |
+| 640 x 360 gouache, noon, one thread / 24 threads, ms | 53.2 / 4.9 | 37.6 / 3.5 |
+| dusk with the forge | 57.8 / 5.2 | 41.0 / 3.7 |
+| rain with the forge | 92.0 / 7.9 | 58.3 / 5.5 |
+| dusk, eight lamps | 69.7 / 6.2 | 50.1 / 4.6 |
+| 320 x 180 pixel look, noon / dusk / rain, one thread | 12.7 / 16.6 / 26.2 | 9.4 / 11.9 / 17.7 |
+| 320 x 180 gouache, noon / dusk / rain, one thread | 13.5 / 14.8 / 23.5 | 9.6 / 10.5 / 14.9 |
+| `village_win --fine --auto --hidden --frames 600` (zoom 3), ms to light, 24 threads, three runs each | 9.89, 9.76, 9.78 | 7.92, 7.80, 7.83 |
+
+The cells are those of `village_frame lightbench 8` (the script mix of 5.11h was a scratch tool and was not rebuilt: the mean of the four 640 x 360 cells is 68 ms on one thread before and 47 ms after, 6.0 and 4.4 ms on 24 threads). Of the codegen changes alone (before the inlining), `lightlike` went from 1,047 to 730 ns a pixel at 40 stages; the inlining then took it to 641.
+
+**Where this leaves A8's 4 ms at 640 x 360 (`--fine`):** the noon cell is 3.5 ms on 24 threads (met), dusk with the forge 3.7 (met), rain 5.5 and eight lamps 4.6 (not met), and the window's light pass 7.8 ms (it has the rain, the fire and the looks of the script, and the compose and the upscale). Still above 4 ms for the heaviest cells and the window.
+
+**Left in the compiler** (each a place where the disassembly shows cost; none was touched, they are bigger or riskier): floats live across the calls that remain are stored and reloaded (407 accesses at `[rbp-x]` in `light.pixel`; the allocator is a linear scan with one interval for a value, and a float that crosses any call is on the stack for its whole life, even when the call is on a rare path; a split interval or a callee-saved xmm convention for Siqod's own functions would fix it, and the Windows and System V conventions for foreign calls need care); `Buf` indices are checked and every integer `+` and `*` has a `jo` (the checks the optimizer can prove away in loops do not cover straight-line code in a function of this size); `art.byte` (25 instructions) and `vec.smoothstep` (27) are over the 12-instruction limit of the callees that are inlined outside loops, so they stay calls (`@inline` on them was measured before this round as -1.5 to -5.7%; not retried); constants are made with `mov rax,imm64; movq xmm,rax` at every use (a constant pool addressed from the instruction pointer would be one load); a float used as the second operand of an operation is loaded into xmm1 first when it is on the stack (`op xmm, [mem]` would do); `a == b` and `a != b` of floats make a value.
+
+**Tests**: `compiler/tests/codegen_regs.rs` (the answers of `lib/float_regs.sq`, NaN and values live across calls included, the same on the interpreter and natively; and a count in the image of a Linux build of a program and of the same with two more copies of its functions: no added `ucomisd` followed by a `setcc`, no added register-to-register `movsd`; with the compiler before, the first count was 8 higher and the second many) and `opt.rs` `small_callees_are_inlined_into_big_functions` (a caller over 1,500 instructions loses its calls of `lerp` and `clampf` and keeps its call of a 60-instruction callee). `bench/perf/lightlike.sq` is the benchmark.
+
 ### 5.9g3: frame times on Vulkan
 
 `examples/vulkan_cube` draws a lit, textured cube (36 indices, one draw) and 64 of them in one instanced draw (matrices, normal matrices and tints in storage buffers read through `instance_index`, a texture, a depth buffer; the camera sways, so the 64 matrices are written every frame) straight into the swap chain (`begin_frame`, `end_frame`, two frames in flight, a buffer for each slot) and into a picture of its own (`render`, which submits and waits for the fence). `cube spv --bench 1000` opens a window, sets its client size to 1920 by 1080 (the program prints the size of the swap chain: 1920x1080, 3 images, `B8G8R8A8_UNORM`), makes the swap chain `IMMEDIATE` (no wait for the blank), and for each scene and target draws 60 frames to warm up and then 1000 timed ones, in batches of 20 (the window's loop waits for the display between batches, so the window keeps answering; the first frame of a batch counts from the start of the batch, not from that wait). The figure is the time from the end of one frame call to the end of the next, so with two frames in flight it is the cost of a frame in a steady stream (the larger of what the CPU and the GPU need), not the latency of one. Machine: NVIDIA GeForce GTX 1050 Ti, driver 581.57 (Vulkan 1.4), Windows 11, the display at 300%. Two runs, milliseconds (first run / second run); the last column is the GPU time of the pass from timestamps (`d.enable_timing`, `d.gpu_time_ns`: the top of the pipe at the start of the pass to the bottom at its end, a clear of colour and depth and the draws, for the frame that used the slot before, so it can include a wait for the swap chain image; the 2 ms or so of the slowest frames of the last two rows are the system's, not the card's):

@@ -1,0 +1,405 @@
+// A float-heavy per-pixel function shaped like `std.light`'s `pixel`: many calls of small helpers (mix, clampf,
+// smoothstep, ihash, jit, pack), `Buf` reads at a computed index, floats that live across the calls, and a body
+// over the optimizer's size limit for inlining. `siq build bench/perf/lightlike.sq`, then run it.
+use std.io
+use std.time
+
+const W = 640
+const H = 360
+const ROUNDS = 12
+
+fn clampf(v: Float, lo: Float, hi: Float) -> Float {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+fn mix(a: Float, b: Float, t: Float) -> Float {
+    a + (b - a) * t
+}
+
+fn smooth(e0: Float, e1: Float, x: Float) -> Float {
+    let t = clampf((x - e0) / (e1 - e0), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn ihash(x: Int, y: Int) -> Int {
+    let h = (x * 374761393 + y * 668265263) & 2147483647
+    let g = ((h ^ (h >> 13)) * 1274126177) & 2147483647
+    g ^ (g >> 16)
+}
+
+fn jit(x: Int, y: Int) -> Float {
+    (ihash(x, y) & 1023).to[Float]() * 0.0009765625
+}
+
+fn byte(x: Float) -> Int {
+    let v = x * 255.0 + 0.5
+    if v <= 0.0 { 0 } else if v >= 256.0 { 255 } else { v.to[Int]() }
+}
+
+fn pack(r: Float, g: Float, b: Float) -> Int {
+    byte(r) | (byte(g) << 8) | (byte(b) << 16) | 4278190080
+}
+
+struct Planes {
+    alb: Buf[U8]
+    dep: Buf[U16]
+    pal: Buf[F64]
+    w: Int
+}
+
+// The shading of one pixel: reads, then stages that mix, hash and smoothstep with other constants, so that the
+// function is as long as `pixel` is.
+fn pixel(p: Planes, x: Int, y: Int, k: Float) -> Int {
+    let q = y * p.w + x
+    let a4 = q * 4
+    let dz = p.dep[q].to[Int]()
+    var r = p.pal[p.alb[a4].to[Int]()]
+    var g = p.pal[p.alb[a4 + 1].to[Int]()]
+    var b = p.pal[p.alb[a4 + 2].to[Int]()]
+    let z = (dz - 32768).to[Float]() * 0.00048828125
+    let fx = x.to[Float]() + 0.5
+    let fy = y.to[Float]() + 0.5
+    let u = (fx - 320.0) / 2.0
+    let v = (180.0 - fy) / 2.0
+    let wx = 1.5 + 0.7 * u + 0.1 * v + 0.3 * z
+    let wy = 0.5 + 0.1 * u + 0.9 * v + 0.2 * z
+    let wz = 2.5 + 0.3 * u + 0.1 * v + 0.8 * z
+    var ir = 0.0
+    var ig = 0.0
+    var ib = 0.0
+    let n0 = jit(x + 3, y + 7) - 0.5
+    let s0 = smooth(0.1, 0.6, wx * 0.01 + n0)
+    if s0 > 0.001 {
+        r = mix(r, 0.93, s0 * k)
+        g = mix(g, 0.95, s0 * k)
+        b = mix(b, 1.0, s0 * k)
+    }
+    ir += clampf(r * wy, 0.0, 1.0) * 0.1
+    ig += clampf(g * wz, 0.0, 1.0) * 0.1
+    ib += clampf(b * wx, 0.0, 1.0) * 0.1
+    let n1 = jit(x + 5, y + 10) - 0.5
+    let s1 = smooth(0.2, 0.7, wy * 0.02 + n1)
+    if s1 > 0.001 {
+        r = mix(r, 0.93, s1 * k)
+        g = mix(g, 0.95, s1 * k)
+        b = mix(b, 1.0, s1 * k)
+    }
+    ir += clampf(r * wz, 0.0, 1.0) * 0.1
+    ig += clampf(g * wx, 0.0, 1.0) * 0.1
+    ib += clampf(b * wy, 0.0, 1.0) * 0.1
+    let n2 = jit(x + 7, y + 13) - 0.5
+    let s2 = smooth(0.3, 0.8, wz * 0.03 + n2)
+    if s2 > 0.001 {
+        r = mix(r, 0.93, s2 * k)
+        g = mix(g, 0.95, s2 * k)
+        b = mix(b, 1.0, s2 * k)
+    }
+    ir += clampf(r * wx, 0.0, 1.0) * 0.1
+    ig += clampf(g * wy, 0.0, 1.0) * 0.1
+    ib += clampf(b * wz, 0.0, 1.0) * 0.1
+    let n3 = jit(x + 9, y + 16) - 0.5
+    let s3 = smooth(0.4, 0.6, wx * 0.04 + n3)
+    if s3 > 0.001 {
+        r = mix(r, 0.93, s3 * k)
+        g = mix(g, 0.95, s3 * k)
+        b = mix(b, 1.0, s3 * k)
+    }
+    ir += clampf(r * wy, 0.0, 1.0) * 0.1
+    ig += clampf(g * wz, 0.0, 1.0) * 0.1
+    ib += clampf(b * wx, 0.0, 1.0) * 0.1
+    let n4 = jit(x + 11, y + 19) - 0.5
+    let s4 = smooth(0.5, 0.7, wy * 0.01 + n4)
+    if s4 > 0.001 {
+        r = mix(r, 0.93, s4 * k)
+        g = mix(g, 0.95, s4 * k)
+        b = mix(b, 1.0, s4 * k)
+    }
+    ir += clampf(r * wz, 0.0, 1.0) * 0.1
+    ig += clampf(g * wx, 0.0, 1.0) * 0.1
+    ib += clampf(b * wy, 0.0, 1.0) * 0.1
+    let n5 = jit(x + 13, y + 22) - 0.5
+    let s5 = smooth(0.1, 0.8, wz * 0.02 + n5)
+    if s5 > 0.001 {
+        r = mix(r, 0.93, s5 * k)
+        g = mix(g, 0.95, s5 * k)
+        b = mix(b, 1.0, s5 * k)
+    }
+    ir += clampf(r * wx, 0.0, 1.0) * 0.1
+    ig += clampf(g * wy, 0.0, 1.0) * 0.1
+    ib += clampf(b * wz, 0.0, 1.0) * 0.1
+    let n6 = jit(x + 15, y + 25) - 0.5
+    let s6 = smooth(0.2, 0.6, wx * 0.03 + n6)
+    if s6 > 0.001 {
+        r = mix(r, 0.93, s6 * k)
+        g = mix(g, 0.95, s6 * k)
+        b = mix(b, 1.0, s6 * k)
+    }
+    ir += clampf(r * wy, 0.0, 1.0) * 0.1
+    ig += clampf(g * wz, 0.0, 1.0) * 0.1
+    ib += clampf(b * wx, 0.0, 1.0) * 0.1
+    let n7 = jit(x + 17, y + 28) - 0.5
+    let s7 = smooth(0.3, 0.7, wy * 0.04 + n7)
+    if s7 > 0.001 {
+        r = mix(r, 0.93, s7 * k)
+        g = mix(g, 0.95, s7 * k)
+        b = mix(b, 1.0, s7 * k)
+    }
+    ir += clampf(r * wz, 0.0, 1.0) * 0.1
+    ig += clampf(g * wx, 0.0, 1.0) * 0.1
+    ib += clampf(b * wy, 0.0, 1.0) * 0.1
+    let n8 = jit(x + 19, y + 31) - 0.5
+    let s8 = smooth(0.4, 0.8, wz * 0.01 + n8)
+    if s8 > 0.001 {
+        r = mix(r, 0.93, s8 * k)
+        g = mix(g, 0.95, s8 * k)
+        b = mix(b, 1.0, s8 * k)
+    }
+    ir += clampf(r * wx, 0.0, 1.0) * 0.1
+    ig += clampf(g * wy, 0.0, 1.0) * 0.1
+    ib += clampf(b * wz, 0.0, 1.0) * 0.1
+    let n9 = jit(x + 21, y + 34) - 0.5
+    let s9 = smooth(0.5, 0.6, wx * 0.02 + n9)
+    if s9 > 0.001 {
+        r = mix(r, 0.93, s9 * k)
+        g = mix(g, 0.95, s9 * k)
+        b = mix(b, 1.0, s9 * k)
+    }
+    ir += clampf(r * wy, 0.0, 1.0) * 0.1
+    ig += clampf(g * wz, 0.0, 1.0) * 0.1
+    ib += clampf(b * wx, 0.0, 1.0) * 0.1
+    let n10 = jit(x + 23, y + 37) - 0.5
+    let s10 = smooth(0.1, 0.7, wy * 0.03 + n10)
+    if s10 > 0.001 {
+        r = mix(r, 0.93, s10 * k)
+        g = mix(g, 0.95, s10 * k)
+        b = mix(b, 1.0, s10 * k)
+    }
+    ir += clampf(r * wz, 0.0, 1.0) * 0.1
+    ig += clampf(g * wx, 0.0, 1.0) * 0.1
+    ib += clampf(b * wy, 0.0, 1.0) * 0.1
+    let n11 = jit(x + 25, y + 40) - 0.5
+    let s11 = smooth(0.2, 0.8, wz * 0.04 + n11)
+    if s11 > 0.001 {
+        r = mix(r, 0.93, s11 * k)
+        g = mix(g, 0.95, s11 * k)
+        b = mix(b, 1.0, s11 * k)
+    }
+    ir += clampf(r * wx, 0.0, 1.0) * 0.1
+    ig += clampf(g * wy, 0.0, 1.0) * 0.1
+    ib += clampf(b * wz, 0.0, 1.0) * 0.1
+    let n12 = jit(x + 27, y + 43) - 0.5
+    let s12 = smooth(0.3, 0.6, wx * 0.01 + n12)
+    if s12 > 0.001 {
+        r = mix(r, 0.93, s12 * k)
+        g = mix(g, 0.95, s12 * k)
+        b = mix(b, 1.0, s12 * k)
+    }
+    ir += clampf(r * wy, 0.0, 1.0) * 0.1
+    ig += clampf(g * wz, 0.0, 1.0) * 0.1
+    ib += clampf(b * wx, 0.0, 1.0) * 0.1
+    let n13 = jit(x + 29, y + 46) - 0.5
+    let s13 = smooth(0.4, 0.7, wy * 0.02 + n13)
+    if s13 > 0.001 {
+        r = mix(r, 0.93, s13 * k)
+        g = mix(g, 0.95, s13 * k)
+        b = mix(b, 1.0, s13 * k)
+    }
+    ir += clampf(r * wz, 0.0, 1.0) * 0.1
+    ig += clampf(g * wx, 0.0, 1.0) * 0.1
+    ib += clampf(b * wy, 0.0, 1.0) * 0.1
+    let n14 = jit(x + 31, y + 49) - 0.5
+    let s14 = smooth(0.5, 0.8, wz * 0.03 + n14)
+    if s14 > 0.001 {
+        r = mix(r, 0.93, s14 * k)
+        g = mix(g, 0.95, s14 * k)
+        b = mix(b, 1.0, s14 * k)
+    }
+    ir += clampf(r * wx, 0.0, 1.0) * 0.1
+    ig += clampf(g * wy, 0.0, 1.0) * 0.1
+    ib += clampf(b * wz, 0.0, 1.0) * 0.1
+    let n15 = jit(x + 33, y + 52) - 0.5
+    let s15 = smooth(0.1, 0.6, wx * 0.04 + n15)
+    if s15 > 0.001 {
+        r = mix(r, 0.93, s15 * k)
+        g = mix(g, 0.95, s15 * k)
+        b = mix(b, 1.0, s15 * k)
+    }
+    ir += clampf(r * wy, 0.0, 1.0) * 0.1
+    ig += clampf(g * wz, 0.0, 1.0) * 0.1
+    ib += clampf(b * wx, 0.0, 1.0) * 0.1
+    let n16 = jit(x + 35, y + 55) - 0.5
+    let s16 = smooth(0.2, 0.7, wy * 0.01 + n16)
+    if s16 > 0.001 {
+        r = mix(r, 0.93, s16 * k)
+        g = mix(g, 0.95, s16 * k)
+        b = mix(b, 1.0, s16 * k)
+    }
+    ir += clampf(r * wz, 0.0, 1.0) * 0.1
+    ig += clampf(g * wx, 0.0, 1.0) * 0.1
+    ib += clampf(b * wy, 0.0, 1.0) * 0.1
+    let n17 = jit(x + 37, y + 58) - 0.5
+    let s17 = smooth(0.3, 0.8, wz * 0.02 + n17)
+    if s17 > 0.001 {
+        r = mix(r, 0.93, s17 * k)
+        g = mix(g, 0.95, s17 * k)
+        b = mix(b, 1.0, s17 * k)
+    }
+    ir += clampf(r * wx, 0.0, 1.0) * 0.1
+    ig += clampf(g * wy, 0.0, 1.0) * 0.1
+    ib += clampf(b * wz, 0.0, 1.0) * 0.1
+    let n18 = jit(x + 39, y + 61) - 0.5
+    let s18 = smooth(0.4, 0.6, wx * 0.03 + n18)
+    if s18 > 0.001 {
+        r = mix(r, 0.93, s18 * k)
+        g = mix(g, 0.95, s18 * k)
+        b = mix(b, 1.0, s18 * k)
+    }
+    ir += clampf(r * wy, 0.0, 1.0) * 0.1
+    ig += clampf(g * wz, 0.0, 1.0) * 0.1
+    ib += clampf(b * wx, 0.0, 1.0) * 0.1
+    let n19 = jit(x + 41, y + 64) - 0.5
+    let s19 = smooth(0.5, 0.7, wy * 0.04 + n19)
+    if s19 > 0.001 {
+        r = mix(r, 0.93, s19 * k)
+        g = mix(g, 0.95, s19 * k)
+        b = mix(b, 1.0, s19 * k)
+    }
+    ir += clampf(r * wz, 0.0, 1.0) * 0.1
+    ig += clampf(g * wx, 0.0, 1.0) * 0.1
+    ib += clampf(b * wy, 0.0, 1.0) * 0.1
+    let n20 = jit(x + 43, y + 67) - 0.5
+    let s20 = smooth(0.1, 0.8, wz * 0.01 + n20)
+    if s20 > 0.001 {
+        r = mix(r, 0.93, s20 * k)
+        g = mix(g, 0.95, s20 * k)
+        b = mix(b, 1.0, s20 * k)
+    }
+    ir += clampf(r * wx, 0.0, 1.0) * 0.1
+    ig += clampf(g * wy, 0.0, 1.0) * 0.1
+    ib += clampf(b * wz, 0.0, 1.0) * 0.1
+    let n21 = jit(x + 45, y + 70) - 0.5
+    let s21 = smooth(0.2, 0.6, wx * 0.02 + n21)
+    if s21 > 0.001 {
+        r = mix(r, 0.93, s21 * k)
+        g = mix(g, 0.95, s21 * k)
+        b = mix(b, 1.0, s21 * k)
+    }
+    ir += clampf(r * wy, 0.0, 1.0) * 0.1
+    ig += clampf(g * wz, 0.0, 1.0) * 0.1
+    ib += clampf(b * wx, 0.0, 1.0) * 0.1
+    let n22 = jit(x + 47, y + 73) - 0.5
+    let s22 = smooth(0.3, 0.7, wy * 0.03 + n22)
+    if s22 > 0.001 {
+        r = mix(r, 0.93, s22 * k)
+        g = mix(g, 0.95, s22 * k)
+        b = mix(b, 1.0, s22 * k)
+    }
+    ir += clampf(r * wz, 0.0, 1.0) * 0.1
+    ig += clampf(g * wx, 0.0, 1.0) * 0.1
+    ib += clampf(b * wy, 0.0, 1.0) * 0.1
+    let n23 = jit(x + 49, y + 76) - 0.5
+    let s23 = smooth(0.4, 0.8, wz * 0.04 + n23)
+    if s23 > 0.001 {
+        r = mix(r, 0.93, s23 * k)
+        g = mix(g, 0.95, s23 * k)
+        b = mix(b, 1.0, s23 * k)
+    }
+    ir += clampf(r * wx, 0.0, 1.0) * 0.1
+    ig += clampf(g * wy, 0.0, 1.0) * 0.1
+    ib += clampf(b * wz, 0.0, 1.0) * 0.1
+    let n24 = jit(x + 51, y + 79) - 0.5
+    let s24 = smooth(0.5, 0.6, wx * 0.01 + n24)
+    if s24 > 0.001 {
+        r = mix(r, 0.93, s24 * k)
+        g = mix(g, 0.95, s24 * k)
+        b = mix(b, 1.0, s24 * k)
+    }
+    ir += clampf(r * wy, 0.0, 1.0) * 0.1
+    ig += clampf(g * wz, 0.0, 1.0) * 0.1
+    ib += clampf(b * wx, 0.0, 1.0) * 0.1
+    let n25 = jit(x + 53, y + 82) - 0.5
+    let s25 = smooth(0.1, 0.7, wy * 0.02 + n25)
+    if s25 > 0.001 {
+        r = mix(r, 0.93, s25 * k)
+        g = mix(g, 0.95, s25 * k)
+        b = mix(b, 1.0, s25 * k)
+    }
+    ir += clampf(r * wz, 0.0, 1.0) * 0.1
+    ig += clampf(g * wx, 0.0, 1.0) * 0.1
+    ib += clampf(b * wy, 0.0, 1.0) * 0.1
+    let n26 = jit(x + 55, y + 85) - 0.5
+    let s26 = smooth(0.2, 0.8, wz * 0.03 + n26)
+    if s26 > 0.001 {
+        r = mix(r, 0.93, s26 * k)
+        g = mix(g, 0.95, s26 * k)
+        b = mix(b, 1.0, s26 * k)
+    }
+    ir += clampf(r * wx, 0.0, 1.0) * 0.1
+    ig += clampf(g * wy, 0.0, 1.0) * 0.1
+    ib += clampf(b * wz, 0.0, 1.0) * 0.1
+    let n27 = jit(x + 57, y + 88) - 0.5
+    let s27 = smooth(0.3, 0.6, wx * 0.04 + n27)
+    if s27 > 0.001 {
+        r = mix(r, 0.93, s27 * k)
+        g = mix(g, 0.95, s27 * k)
+        b = mix(b, 1.0, s27 * k)
+    }
+    ir += clampf(r * wy, 0.0, 1.0) * 0.1
+    ig += clampf(g * wz, 0.0, 1.0) * 0.1
+    ib += clampf(b * wx, 0.0, 1.0) * 0.1
+    let n28 = jit(x + 59, y + 91) - 0.5
+    let s28 = smooth(0.4, 0.7, wy * 0.01 + n28)
+    if s28 > 0.001 {
+        r = mix(r, 0.93, s28 * k)
+        g = mix(g, 0.95, s28 * k)
+        b = mix(b, 1.0, s28 * k)
+    }
+    ir += clampf(r * wz, 0.0, 1.0) * 0.1
+    ig += clampf(g * wx, 0.0, 1.0) * 0.1
+    ib += clampf(b * wy, 0.0, 1.0) * 0.1
+    let n29 = jit(x + 61, y + 94) - 0.5
+    let s29 = smooth(0.5, 0.8, wz * 0.02 + n29)
+    if s29 > 0.001 {
+        r = mix(r, 0.93, s29 * k)
+        g = mix(g, 0.95, s29 * k)
+        b = mix(b, 1.0, s29 * k)
+    }
+    ir += clampf(r * wx, 0.0, 1.0) * 0.1
+    ig += clampf(g * wy, 0.0, 1.0) * 0.1
+    ib += clampf(b * wz, 0.0, 1.0) * 0.1
+    pack(mix(r, ir, 0.5), mix(g, ig, 0.5), mix(b, ib, 0.5))
+}
+
+pub fn main() !io !time {
+    var alb: Buf[U8] = Buf.new(W * H * 4)
+    var dep: Buf[U16] = Buf.new(W * H)
+    var pal: Buf[F64] = Buf.new(256)
+    for i in 0..256 {
+        pal[i] = i.to[Float]() / 255.0
+    }
+    for i in 0..W * H {
+        dep[i] = (30000 + ihash(i, 3) % 5000).to[U16]()
+        alb[i * 4] = (ihash(i, 5) & 255).to[U8]()
+        alb[i * 4 + 1] = (ihash(i, 6) & 255).to[U8]()
+        alb[i * 4 + 2] = (ihash(i, 7) & 255).to[U8]()
+        alb[i * 4 + 3] = 255
+    }
+    let pl = Planes { alb: alb, dep: dep, pal: pal, w: W }
+    var best = 1000000000000
+    var sum = 0
+    for round in 0..ROUNDS {
+        let t0 = time.now()
+        var acc = 0
+        for y in 0..H {
+            for x in 0..W {
+                acc = (acc * 31 + pixel(pl, x, y, 0.5 + round.to[Float]() * 0.01)) & 1073741823
+            }
+        }
+        let ns = time.now().since(t0).nanos()
+        if ns < best {
+            best = ns
+        }
+        sum = acc
+    }
+    io.print("lightlike {W}x{H}: {best / 1000} us a frame, {best / (W * H)} ns a pixel, check {sum}")
+}

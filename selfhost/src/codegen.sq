@@ -1740,7 +1740,7 @@ Ge=>true
 _=>false
 }
 }
-fn analyze(f:sir.Func,order:List[Int])->Facts{
+fn analyze(f:sir.Func,order:List[Int],fuse_float:Bool)->Facts{
 let nv=f.values.len()
 var has_imm:List[Bool]=[]
 var imm:List[Int]=[]
@@ -1823,7 +1823,13 @@ IBin(op,x,_)=>{
 if is_compare(op){
 match class_of(f.ty(x)).unwrap_or(Class.ClsInt(types.IntTy.I64)){
 ClsInt(_)=>elided.set(c,true)
-ClsFloat=>{}
+ClsFloat=>{
+// x86-64: an ordering comparison of floats branches on the flags of `ucomisd` (unordered is false in
+// every one of them); `==` and `!=` need two flags and are made into a value.
+if fuse_float and op!=sir.SBin.Eq and op!=sir.SBin.Ne{
+elided.set(c,true)
+}
+}
 ClsVec(_)=>{}
 }
 }
@@ -2476,7 +2482,7 @@ fn begin(mut self,f:sir.Func){
 self.f=f
 self.order=f.rpo()
 self.unique=unique_updates(f,self.order)
-let facts=analyze(f,self.order)
+let facts=analyze(f,self.order,not self.a.arm and not self.a.rv)
 self.has_imm=facts.has_imm
 self.imm=facts.imm
 var elided=facts.elided
@@ -2921,11 +2927,20 @@ LocStack(i)=>self.a.store(x64.Size.B64,self.mem(i),r)
 LocXmm(x)=>self.a.movq_xr(x,r)
 }
 }
+// A copy of a scalar float between registers. On x86-64 the whole register is copied (`movaps`): `movsd` keeps the
+// destination's upper half, which makes every copy wait for the last write of the destination.
+fn fmov(mut self,d:Int,s:Int){
+if self.a.arm or self.a.rv{
+self.a.movsd_rr(d,s)
+}else{
+self.a.movaps_rr(d,s)
+}
+}
 fn fload(mut self,x:Int,v:Int){
 match self.loc[v]{
 LocXmm(s)=>{
 if s!=x{
-self.a.movsd_rr(x,s)
+self.fmov(x,s)
 }
 }
 LocStack(i)=>self.a.movsd_load(x,self.mem(i))
@@ -2936,7 +2951,7 @@ fn fstore(mut self,v:Int,x:Int){
 match self.loc[v]{
 LocXmm(d)=>{
 if d!=x{
-self.a.movsd_rr(d,x)
+self.fmov(d,x)
 }
 }
 LocStack(i)=>self.a.movsd_store(self.mem(i),x)
@@ -2969,7 +2984,7 @@ LocXmm(s)=>self.a.movsd_store(self.mem(i),s)
 }
 LocXmm(d)=>{
 match src{
-LocXmm(s)=>self.a.movsd_rr(d,s)
+LocXmm(s)=>self.fmov(d,s)
 LocStack(i)=>self.a.movsd_load(d,self.mem(i))
 LocReg(s)=>self.a.movq_xr(d,s)
 }
@@ -3216,7 +3231,9 @@ cond=test_zero(self.src(x,RAX),eq==1)
 cond=self.compare(op,x,y,int_signed(it))
 }
 }
-ClsFloat=>{}
+ClsFloat=>{
+cond=self.fcompare(op,x,y)
+}
 ClsVec(_)=>{}
 }
 }
@@ -3450,9 +3467,16 @@ self.a.mov_ri(w,0)
 self.store(v,w)
 }
 KFloat(x)=>{
+var w=0
+if not self.a.arm and not self.a.rv{
+let r=self.xmm_of(v)
+if r>=0{
+w=r
+}
+}
 self.a.mov_ri(RAX,x.bits())
-self.a.movq_xr(0,RAX)
-self.fstore(v,0)
+self.a.movq_xr(w,RAX)
+self.fstore(v,w)
 }
 KStr(text)=>{
 let l=self.string_label(text)
@@ -3829,9 +3853,46 @@ self.a.mov_ri(SCRATCH,mask)
 self.a.alu_rr(x64.ALU_AND,x64.Size.B64,r,SCRATCH)
 }
 }
-fn fbin(mut self,v:Int,op:sir.SBin,x:Int,y:Int){
+// The xmm register a float value lives in, or -1.
+fn xmm_of(self,v:Int)->Int{
+match self.loc[v]{
+LocXmm(r)=>r
+_=>-1
+}
+}
+// The flags of the comparison of two floats for a branch (`<`, `<=`, `>`, `>=`): the condition that holds when the
+// comparison is true and fails when an operand is NaN. `a < b` is `b > a` in `ucomisd`'s terms.
+fn fcompare(mut self,op:sir.SBin,x:Int,y:Int)->Int{
+var xr=self.xmm_of(x)
+if xr<0{
 self.fload(0,x)
+xr=0
+}
+var yr=self.xmm_of(y)
+if yr<0{
 self.fload(1,y)
+yr=1
+}
+match op{
+Lt=>{
+self.a.ucomisd(yr,xr)
+x64.CC_A
+}
+Le=>{
+self.a.ucomisd(yr,xr)
+x64.CC_AE
+}
+Gt=>{
+self.a.ucomisd(xr,yr)
+x64.CC_A
+}
+_=>{
+self.a.ucomisd(xr,yr)
+x64.CC_AE
+}
+}
+}
+fn fbin(mut self,v:Int,op:sir.SBin,x:Int,y:Int){
 var arith=-1
 match op{
 Add=>arith=x64.SSE_ADD
@@ -3840,6 +3901,27 @@ Mul=>arith=x64.SSE_MUL
 Div=>arith=x64.SSE_DIV
 _=>{}
 }
+if arith>=0 and not self.a.arm and not self.a.rv{
+// x86-64: compute in the result's own register (`op d, y` after `d = x`), so that an operation in registers is one or
+// two instructions. When the result's register is `y`'s and not `x`'s, `x` must not be copied over it: use xmm0.
+var w=self.xmm_of(v)
+let xr=self.xmm_of(x)
+let yr=self.xmm_of(y)
+if w<0 or(w==yr and w!=xr){
+w=0
+}
+self.fload(w,x)
+var s=yr
+if s<0{
+self.fload(1,y)
+s=1
+}
+self.a.sse_sd(arith,w,s)
+self.fstore(v,w)
+return
+}
+self.fload(0,x)
+self.fload(1,y)
 if arith>=0{
 self.a.sse_sd(arith,0,1)
 self.fstore(v,0)
@@ -4802,6 +4884,21 @@ self.a.store(B64,x64.mem_base(RAX,off),RCX)
 }
 // `v = [obj + off]`, taking a new reference if it is a heap value (and not a borrowed load).
 fn load_field(mut self,v:Int,obj:Int,off:Int){
+if not self.a.arm and not self.a.rv and not self.has_imm[obj]and not(self.is_heap(self.f.ty(v))and not(v<self.f.borrowed_loads.len()and self.f.borrowed_loads[v])){
+// x86-64, no reference to take: straight from the object's register into the result's.
+let base=self.src(obj,RCX)
+match self.loc[v]{
+LocReg(d)=>{
+self.a.load(B64,d,x64.mem_base(base,off))
+return
+}
+LocXmm(r)=>{
+self.a.movsd_load(r,x64.mem_base(base,off))
+return
+}
+LocStack(_)=>{}
+}
+}
 self.load(RCX,obj)
 self.a.load(B64,RAX,x64.mem_base(RCX,off))
 if self.is_heap(self.f.ty(v))and not(v<self.f.borrowed_loads.len()and self.f.borrowed_loads[v]){
@@ -6398,9 +6495,23 @@ self.a.movzx_rr(B8,RAX,RAX)
 self.store(v,RAX)
 }
 "math.sqrt"=>{
+if not self.a.arm and not self.a.rv{
+var s=self.xmm_of(args[0])
+if s<0{
+self.fload(0,args[0])
+s=0
+}
+var w=self.xmm_of(v)
+if w<0{
+w=0
+}
+self.a.sse_sd(x64.SSE_SQRT,w,s)
+self.fstore(v,w)
+}else{
 self.fload(0,args[0])
 self.a.sse_sd(x64.SSE_SQRT,0,0)
 self.fstore(v,0)
+}
 }
 "memo.load"=>{
 self.load(RAX,args[0])
@@ -6720,12 +6831,16 @@ _=>{}
 TFloat(_)=>{
 match self.f.ty(v){
 TFloat(dst)=>{
-self.fload(0,x)
-if dst==types.FloatTy.F32{
-self.a.cvtsd2ss(0,0)
-self.a.cvtss2sd(0,0)
+var w=0
+if not self.a.arm and not self.a.rv and self.xmm_of(v)>=0{
+w=self.xmm_of(v)
 }
-self.fstore(v,0)
+self.fload(w,x)
+if dst==types.FloatTy.F32{
+self.a.cvtsd2ss(w,w)
+self.a.cvtss2sd(w,w)
+}
+self.fstore(v,w)
 }
 TInt(dst)=>self.convert_float_int(v,x,dst)
 _=>{}
@@ -6736,9 +6851,17 @@ _=>{}
 }
 fn convert_int(mut self,v:Int,x:Int,src:types.IntTy,dst:types.IntTy){
 let msg="value does not fit in the target type"
-self.load(RAX,x)
 let sb=types.int_bits(src)
 let db=types.int_bits(dst)
+let lossless=if int_signed(src){int_signed(dst)and db>=sb}else{int_hi_bits(dst)>=sb}
+if lossless and not self.a.arm and not self.a.rv{
+// Every value of the source type is one of the target type: a move into the result's own register.
+let w=self.dest(v)
+self.load(w,x)
+self.store(v,w)
+return
+}
+self.load(RAX,x)
 if int_signed(src){
 if not int_signed(dst){
 self.a.test_rr(B64,RAX,RAX)
@@ -6762,6 +6885,16 @@ self.trap_if(x64.CC_A,msg)
 self.store(v,RAX)
 }
 fn convert_int_float(mut self,v:Int,x:Int,src:types.IntTy,dst:types.FloatTy){
+if src!=types.IntTy.U64 and dst==types.FloatTy.F64 and not self.a.arm and not self.a.rv{
+let r=self.src(x,RAX)
+var w=self.xmm_of(v)
+if w<0{
+w=0
+}
+self.a.cvtsi2sd(w,r)
+self.fstore(v,w)
+return
+}
 self.load(RAX,x)
 if src==types.IntTy.U64{
 // Above 2^63: halve (keeping the low bit for rounding), convert, double.
