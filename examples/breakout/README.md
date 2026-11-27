@@ -29,7 +29,7 @@ The window is AppKit through the Objective-C runtime (the macOS backend of `std.
 On Linux the same entry builds with `--target linux` (or `linux-arm64`; `siq build` on Linux needs no flag) and opens an X11 window (Xorg, XWayland under Wayland and WSLg, `Xvfb`): `./breakout` needs `$DISPLAY`, and answers `no window` without one. The protocol is spoken by `std.window` itself over the display's socket; the executable links the C library for the socket, `poll` and the clock only.
 
 (`siq run` is the interpreter, which has no windows: build the program and run the executable.) The mouse moves the paddle and a click launches the ball;
-the arrows or A and D move it, Space or Enter launch, P or Escape pauses, F toggles fullscreen, M mutes. With a game controller (an Xbox pad or any XInput pad): the d-pad or the left stick moves, A launches, Start starts and pauses, and the pad rumbles when a life is lost. The sounds play through the default audio output; `breakout.exe --mute` plays without sound (and a machine with no audio device is silent by itself). Close the window to quit.
+the arrows or A and D move it, Space or Enter launch, P or Escape pauses, F toggles fullscreen, M mutes. With a game controller (an XInput pad in the window, a pad of the standard mapping in the page): the d-pad or the left stick moves, A launches, Start starts and pauses, and the pad rumbles when a life is lost. The sounds play through the default audio output; `breakout.exe --mute` plays without sound (and a machine with no audio device is silent by itself). Close the window to quit.
 
 ## Play it in a browser
 

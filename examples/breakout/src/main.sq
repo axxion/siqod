@@ -8,17 +8,31 @@
 use std.web
 use std.gfx
 use std.audio_web
+use std.input
+use std.input_web
 use pkg.game
 use pkg.play
 use pkg.sfx
 
+// Every pad shakes (or stops shaking); the browser takes it at the next poll.
+fn rumble(pads: Shared[input.Pads], low: Float, high: Float) {
+    pads.update(|v| {
+        var p = v
+        for i in 0..input.MAX_PADS {
+            p.rumble(i, low, high)
+        }
+        p
+    })
+}
+
 // One frame: what the keys and pointer left, the game, the sparks, the picture on the canvas.
-fn frame(app: Shared[play.App], input: Shared[play.Input], el: web.Element, shown: Shared[Str], au: audio_web.Audio, fx: sfx.Sfx, steps: Int) !web !audio {
-    let c = play.take(input)
+fn frame(app: Shared[play.App], keys: Shared[play.Input], el: web.Element, shown: Shared[Str], lost: Shared[Bool], au: audio_web.Audio, fx: sfx.Sfx, steps: Int) !web !audio {
+    let c = play.take(keys)
     app.update(|v| {
         var a = v
         let ev = a.advance_steps(c, 1.0 / play.RULES_HZ, steps)
         sfx.play_events(fx, ev.sfx, ev.rows, |s| { let _v = au.play(s) })
+        lost.set(ev.sfx.contains(game.SFX_LOSE))
         if ev.best >= 0 {
             web.storage_set(play.BEST_KEY, "{ev.best}")
         }
@@ -59,9 +73,9 @@ pub fn main() !web !audio {
     let au = audio_web.start()
     let fx = sfx.make()
     let muted: Shared[Bool] = Shared.new(false)
-    let input = play.new_input()
+    let keys = play.new_input()
     web.window_on("keydown", || {
-        let act = play.on_key_down(input, web.event_key(), web.event_repeat())
+        let act = play.on_key_down(keys, web.event_key(), web.event_repeat())
         if act == play.KEY_USED {
             web.prevent_default()
         } else if act == play.KEY_MUTE {
@@ -75,22 +89,42 @@ pub fn main() !web !audio {
             }
         }
     })
-    web.window_on("keyup", || play.on_key_up(input, web.event_key()))
-    web.window_on("blur", || play.on_blur(input))
+    web.window_on("keyup", || play.on_key_up(keys, web.event_key()))
+    web.window_on("blur", || play.on_blur(keys))
     // Mouse, pen and finger are pointers: a move steers (x is in the pixels of the field), a press launches.
-    canvas.on("pointermove", || play.on_pointer_move(input, web.event_x()))
+    canvas.on("pointermove", || play.on_pointer_move(keys, web.event_x()))
     canvas.on("pointerdown", || {
         let x = web.event_x()
         canvas.capture_pointer(web.event_pointer_id())
-        play.on_pointer_down(input, x)
+        play.on_pointer_down(keys, x)
     })
     let state: Shared[play.App] = Shared.new(play.App.new(best, 20241118 + web.now()))
     let shown: Shared[Str] = Shared.new("")
     // The rules step at `play.RULES_HZ` whatever the display does (`web.fixed_step`); the picture is drawn once a frame from the
     // state after the steps (not interpolated between the last two: the ball moves under 2 pixels a step at this rate).
     let pending: Shared[Int] = Shared.new(0)
+    // A game controller of the standard mapping (the Gamepad API), polled once a frame: the d-pad or the left stick moves, A launches, Start starts and
+    // pauses, and a pad rumbles for a moment when a life is lost.
+    let pads: Shared[input.Pads] = Shared.new(input.pads())
+    let lost: Shared[Bool] = Shared.new(false)
+    let shake: Shared[Int] = Shared.new(0)
     let _loop = web.fixed_step(play.RULES_HZ, |_step| pending.update(|n| n + 1), |_alpha| {
         let steps = pending.modify(|n| (0, n))
-        frame(state, input, canvas, shown, au, fx, steps)
+        pads.update(|v| {
+            var p = v
+            input_web.poll(mut p)
+            p
+        })
+        play.pad_input(pads.get(), keys, state.get().game.phase)
+        frame(state, keys, canvas, shown, lost, au, fx, steps)
+        if lost.get() {
+            shake.set(20)
+            rumble(pads, 0.8, 0.4)
+        } else if shake.get() > 0 {
+            shake.update(|n| n - 1)
+            if shake.get() == 0 {
+                rumble(pads, 0.0, 0.0)
+            }
+        }
     })
 }

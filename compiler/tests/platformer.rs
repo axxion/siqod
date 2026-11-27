@@ -92,12 +92,43 @@ fn the_art_bakes_and_draws_the_recorded_frames_natively() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The level lit by `std.light` (`src/light_headless.sq`: a dusk, a flickering light on each torch in view, a small gold one on each coin, the frame's planes
+/// lit on all cores): the CRCs of the lit frames are the recorded ones, the same on every run and with one thread as with many (the bands of a frame are
+/// joined in order), and the lit frames are not the plain art frames. Native only: the interpreter would take minutes to bake the hero.
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn the_lit_level_gives_the_recorded_frames_natively_on_any_number_of_threads() {
+    let dir = common::scratch("platformer-lit");
+    copy(&common::root().join("examples/platformer"), &dir);
+    let exe = dir.join(if cfg!(windows) { "lit.exe" } else { "lit" });
+    let o = common::siq_in(&dir, &["build", "src/light_headless.sq", "-o", &exe.to_string_lossy(), "--check-leaks"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    let want = std::fs::read_to_string(common::root().join("examples/platformer/expected_light.txt")).unwrap().replace("\r\n", "\n");
+    let plain = std::fs::read_to_string(common::root().join("examples/platformer/expected_art.txt")).unwrap().replace("\r\n", "\n");
+    let crcs = |t: &str| t.lines().filter_map(|l| l.rsplit_once(" crc ").map(|p| p.1.to_string())).collect::<Vec<_>>();
+    assert_eq!(crcs(&want).len(), 4);
+    assert!(crcs(&want).iter().all(|c| !crcs(&plain).contains(c)), "the lit frames are the plain art frames");
+    let ran = common::run_exe(&exe, &[]);
+    assert_eq!((ran.status.code(), common::text(&ran.stderr)), (Some(0), String::new()));
+    assert_eq!(common::text(&ran.stdout), want);
+    let mut one = std::process::Command::new(&exe);
+    one.env("SIQ_THREADS", "1");
+    let one = one.output().unwrap();
+    assert_eq!(common::text(&one.stdout), want, "one thread");
+    let out = dir.join("frames");
+    std::fs::create_dir_all(&out).unwrap();
+    let ran = common::run_exe(&exe, &[&out.to_string_lossy()]);
+    assert_eq!((ran.status.code(), common::text(&ran.stderr)), (Some(0), String::new()));
+    assert_eq!(std::fs::read_dir(&out).unwrap().count(), 3);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Each file of the package checks (the rules and the drawing are plain Siqod, with no page or window in them).
 #[test]
 fn the_platformer_checks_as_a_package() {
     let dir = common::scratch("platformer-check");
     copy(&common::root().join("examples/platformer"), &dir);
-    for file in ["src/game.sq", "src/play.sq", "src/sfx.sq", "src/headless.sq", "src/art_headless.sq", "src/hero.sq", "src/sprites.sq", "src/main.sq", "src/win_app.sq", "src/win_main.sq"] {
+    for file in ["src/game.sq", "src/play.sq", "src/sfx.sq", "src/headless.sq", "src/art_headless.sq", "src/light_headless.sq", "src/hero.sq", "src/sprites.sq", "src/main.sq", "src/win_app.sq", "src/win_main.sq"] {
         let o = common::siq_in(&dir, &["check", file]);
         assert_eq!(o.status, 0, "{file}: {}{}", o.stdout, o.stderr);
     }

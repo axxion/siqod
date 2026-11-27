@@ -28,7 +28,7 @@ The window is AppKit through the Objective-C runtime (the macOS backend of `std.
 On Linux the same entry builds with `--target linux` (or `linux-arm64`; `siq build` on Linux needs no flag) and opens an X11 window (Xorg, XWayland under Wayland and WSLg, `Xvfb`): `./snake` needs `$DISPLAY`, and answers `no window` without one. The protocol is spoken by `std.window` itself over the display's socket; the executable links the C library for the socket, `poll` and the clock only.
 
 (`siq run` is the interpreter, which has no windows: build the program and run the executable.) Arrows or WASD steer, Space, Enter or a click starts,
-P pauses, F toggles fullscreen, Escape closes. With a game controller (an Xbox pad or any XInput pad): the d-pad or the left stick steers, A starts, Start starts and pauses. The sounds play through the default audio output; `snake.exe --mute` plays without sound (and a machine with no audio device is silent by itself). The window scales its 640 by 480 picture to fit and follows the monitor's DPI.
+P pauses, F toggles fullscreen, Escape closes. With a game controller (an XInput pad in the window, a pad of the standard mapping in the page): the d-pad or the left stick steers, A starts, Start starts and pauses. The sounds play through the default audio output; `snake.exe --mute` plays without sound (and a machine with no audio device is silent by itself). The window scales its 640 by 480 picture to fit and follows the monitor's DPI.
 
 ## Play it in a browser
 

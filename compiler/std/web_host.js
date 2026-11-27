@@ -404,6 +404,11 @@ function siqWorkerSource() {
                 stats.error = String(x);
             }
         };
+        // The game controllers (`std.input_web`): `pad_slot` takes the snapshot of slot `i` of `navigator.getGamepads()` (1 for a connected pad of the standard
+        // mapping, else 0), `pad_value` reads it: 0 the buttons as a mask in `std.input`'s order, 1 to 4 the sticks (y down), 5 and 6 the triggers, in thousandths.
+        const padSnap = [];
+        const PAD_BIT = [0, 1, 2, 3, 4, 5, -1, -1, 6, 7, 9, 10, 11, 12, 13, 14, 8];
+        const thousandths = (v) => Math.round(Math.max(-1, Math.min(1, v || 0)) * 1000);
         const e = (n) => els[n];
         return {
             // Starts listening for the first gesture; 1 when the page has WebAudio, else 0.
@@ -415,6 +420,38 @@ function siqWorkerSource() {
                     for (const t of AUDIO_EVENTS) window.addEventListener(t, soundUnlock, { capture: true, passive: true });
                 }
                 return 1;
+            },
+            pad_slot: (i) => {
+                let g = null;
+                try {
+                    const list = navigator.getGamepads ? navigator.getGamepads() : [];
+                    g = list && list[i];
+                } catch (x) {
+                    g = null;
+                }
+                padSnap[i] = g && g.connected && g.mapping === "standard" ? g : null;
+                return padSnap[i] ? 1 : 0;
+            },
+            pad_value: (i, k) => {
+                const g = padSnap[i];
+                if (!g) return 0;
+                if (k === 0) {
+                    let m = 0;
+                    for (let b = 0; b < PAD_BIT.length && b < g.buttons.length; b++) if (PAD_BIT[b] >= 0 && (g.buttons[b].pressed || g.buttons[b].value > 0.5)) m |= 1 << PAD_BIT[b];
+                    return m;
+                }
+                if (k <= 4) return thousandths(g.axes[k - 1]);
+                const t = g.buttons[k === 5 ? 6 : 7];
+                return t ? thousandths(t.value) : 0;
+            },
+            pad_vibrate: (i, low, high) => {
+                const g = padSnap[i];
+                const a = g && g.vibrationActuator;
+                if (!a) return;
+                try {
+                    const r = low > 0 || high > 0 ? a.playEffect("dual-rumble", { startDelay: 0, duration: 5000, weakMagnitude: low / 1000, strongMagnitude: high / 1000 }) : a.reset();
+                    if (r && r.catch) r.catch(() => {});
+                } catch (x) {}
             },
             audio_state: () => (sound.unlocked ? 1 : 0),
             audio_want: () => sound.want,

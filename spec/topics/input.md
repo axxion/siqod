@@ -1,6 +1,6 @@
 # Topic: input (game controllers)
 
-`std.input`: gamepads in one model on every system, pure Siqod (the same on the interpreter and natively). A pad has the standard layout (A B X Y, shoulders, two triggers 0.0 to 1.0, two sticks -1.0 to 1.0, d-pad, back and start, stick clicks), a dead zone, hot-plug events and rumble; up to four pads by number. A backend reads the system's pads once a frame and hands them to a `Pads`; the game asks the `Pads`. Windows reads XInput (`std.input_win`, `!ui`); `input.fake()` is the backend for tests; the browser's Gamepad API and the other systems are planned (5.9b2 and later).
+`std.input`: gamepads in one model on every system, pure Siqod (the same on the interpreter and natively). A pad has the standard layout (A B X Y, shoulders, two triggers 0.0 to 1.0, two sticks -1.0 to 1.0, d-pad, back and start, stick clicks), a dead zone, hot-plug events and rumble; up to four pads by number. A backend reads the system's pads once a frame and hands them to a `Pads`; the game asks the `Pads`. Windows reads XInput (`std.input_win`, `!ui`); `input.fake()` is the backend for tests; the browser reads the Gamepad API (`std.input_web`, `!web`); the other systems are planned (5.9b3).
 
 ```siqod run
 var pads = input.pads()
@@ -37,6 +37,7 @@ events    e.pad  e.kind = input.CONNECTED | DISCONNECTED | PRESSED | RELEASED   
 zones     pads.set_dead_zone(zone, radial)  pads.set_trigger_zone(zone)   input.dead_zone(x, y, zone, radial) -> (x, y)   default radial 0.2, triggers 0.05
 rumble    pads.rumble(i, low, high) (0.0 to 1.0; applied at the next poll where the pad has motors)
 windows   use std.input_win   input_win.poll(mut pads) !ui    once a frame, in the frame closure of window.frame_loop
+browser   use std.input_web   input_web.poll(mut pads) !web   once a frame, in the frame closure of web.frame_loop; standard-mapping pads only
 tests     fake = input.fake()   fake.plug(i) unplug(i) press(i, b) release(i, b) axis(i, input.LX|LY|RX|RY|LT|RT, v)   fake.poll(mut pads)   fake.rumbled(i)
 backend   pads.begin()  pads.feed(i, input.Raw{connected, buttons (bit b), lx, ly, rx, ry, lt, rt})  pads.take_rumble(i)  pads.due(i)
 ```

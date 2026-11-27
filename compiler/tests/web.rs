@@ -575,6 +575,30 @@ fn the_snake_example_draws_and_answers_keys() {
     let port = serve(site.clone());
     let dom = visit(&browser, &format!("http://127.0.0.1:{port}/drive.html"), 30000);
     assert_eq!(text_of(&dom, "pre", "result").as_deref(), Some("title=true;start=true;right=true;down=true;paused=true;exited"), "{dom}");
+    // The same game with a pad (5.9b2): A starts, the d-pad turns, Start pauses.
+    let pad = "const ctx = $('game').getContext('2d');
+        const head = () => { const d = ctx.getImageData(0, 0, 640, 480).data; for (let i = 0; i < d.length; i += 4) if (d[i] == 190 && d[i + 1] == 255 && d[i + 2] == 120) { const p = i / 4; return [Math.floor((p % 640) / 20), Math.floor(p / 640 / 20)]; } return null; };
+        const lit = () => { const d = ctx.getImageData(0, 0, 640, 480).data; let n = 0; for (let i = 0; i < d.length; i += 4) if (d[i] > 100) n++; return n; };
+        const until = async (f) => { for (let i = 0; i < 600; i++) { if (f()) return true; await fetch('tick?' + i); } return false; };
+        const mk = window.__mk;
+        const press = (g, i, v) => { g.buttons[i] = { pressed: v > 0.5, value: v }; };
+        const log = [];
+        const g0 = mk();
+        window.__pads[0] = g0;
+        log.push('title=' + await until(() => lit() > 1000));
+        press(g0, 0, 1);
+        log.push('start=' + await until(() => head() && head()[0] > 17 && head()[1] == 12));
+        press(g0, 0, 0);
+        press(g0, 13, 1);
+        log.push('down=' + await until(() => head() && head()[1] > 12));
+        press(g0, 13, 0);
+        press(g0, 9, 1);
+        log.push('paused=' + await until(() => head() === null));
+        log.push(siq.status);
+        $('result').textContent = log.join(';');";
+    std::fs::write(site.join("drive_pad.html"), drive_with("snake", &format!("{PAD_PRE}{TIMER_FRAMES}"), pad)).unwrap();
+    let dom = visit(&browser, &format!("http://127.0.0.1:{port}/drive_pad.html"), 30000);
+    assert_eq!(text_of(&dom, "pre", "result").as_deref(), Some("title=true;start=true;down=true;paused=true;exited"), "{dom}");
     let _ = std::fs::remove_dir_all(&site);
     let _ = std::fs::remove_dir_all(&pkg);
 }
@@ -624,6 +648,36 @@ fn the_breakout_example_plays_in_a_browser() {
     let port = serve(site.clone());
     let dom = visit(&browser, &format!("http://127.0.0.1:{port}/drive.html"), 60000);
     assert_eq!(text_of(&dom, "pre", "result").as_deref(), Some("title=true;serve=true;touch=true;right=true;play=true;score=true;paused=true;resumed=true;exited"), "{dom}");
+    // The same game with a pad (5.9b2): A serves and launches, the d-pad moves the paddle, Start pauses.
+    let pad = "const cv = $('game');
+        const state = () => cv.getAttribute('data-state') || '';
+        const num = (name) => { const m = state().match(new RegExp(name + ' (-?\\\\d+)')); return m ? Number(m[1]) : -1; };
+        const until = async (f) => { for (let i = 0; i < 800; i++) { if (f()) return true; await fetch('tick?' + i); } return false; };
+        const mk = window.__mk;
+        const press = (g, i, v) => { g.buttons[i] = { pressed: v > 0.5, value: v }; };
+        const log = [];
+        const g0 = mk();
+        window.__pads[0] = g0;
+        log.push('title=' + await until(() => state().startsWith('Title')));
+        press(g0, 0, 1);
+        log.push('serve=' + await until(() => state().startsWith('Serve')));
+        press(g0, 0, 0);
+        await fetch('tick?r1'); await fetch('tick?r2'); await fetch('tick?r3');
+        press(g0, 15, 1);
+        log.push('right=' + await until(() => num('paddle') > 260));
+        press(g0, 15, 0);
+        await fetch('tick?r4'); await fetch('tick?r5'); await fetch('tick?r6');
+        press(g0, 0, 1);
+        log.push('play=' + await until(() => state().startsWith('Play')));
+        press(g0, 0, 0);
+        await fetch('tick?r7'); await fetch('tick?r8'); await fetch('tick?r9');
+        press(g0, 9, 1);
+        log.push('paused=' + await until(() => state().startsWith('Paused')));
+        log.push(siq.status);
+        $('result').textContent = log.join(';');";
+    std::fs::write(site.join("drive_pad.html"), drive_with("breakout", &format!("{PAD_PRE}{TIMER_FRAMES}"), pad)).unwrap();
+    let dom = visit(&browser, &format!("http://127.0.0.1:{port}/drive_pad.html"), 60000);
+    assert_eq!(text_of(&dom, "pre", "result").as_deref(), Some("title=true;serve=true;right=true;play=true;paused=true;exited"), "{dom}");
     let _ = std::fs::remove_dir_all(&site);
     let _ = std::fs::remove_dir_all(&pkg);
 }
@@ -665,9 +719,109 @@ fn the_platformer_example_plays_in_a_browser() {
     let port = serve(site.clone());
     let dom = visit(&browser, &format!("http://127.0.0.1:{port}/drive.html"), 60000);
     assert_eq!(text_of(&dom, "pre", "result").as_deref(), Some("start=true;run=true;ground=true;jump=true;exited"), "{dom}");
+    // The same level with a pad (5.9b2): the d-pad runs, A jumps, the left stick runs back.
+    let pad = "const cv = $('game');
+        const state = () => cv.getAttribute('data-state') || '';
+        const num = (name) => { const m = state().match(new RegExp(name + ' (-?\\\\d+)')); return m ? Number(m[1]) : -1; };
+        const until = async (f) => { for (let i = 0; i < 800; i++) { if (f()) return true; await fetch('tick?' + i); } return false; };
+        const mk = window.__mk;
+        const press = (g, i, v) => { g.buttons[i] = { pressed: v > 0.5, value: v }; };
+        const log = [];
+        const g0 = mk();
+        window.__pads[0] = g0;
+        log.push('start=' + await until(() => num('frame') >= 0));
+        const x0 = num('x');
+        press(g0, 15, 1);
+        log.push('run=' + await until(() => num('x') > x0 + 3000));
+        press(g0, 15, 0);
+        log.push('ground=' + await until(() => state().includes('ground true')));
+        press(g0, 0, 1);
+        log.push('jump=' + await until(() => num('jumps') >= 1));
+        press(g0, 0, 0);
+        log.push('landed=' + await until(() => state().includes('ground true')));
+        const x1 = num('x');
+        g0.axes = [-1, 0, 0, 0];
+        log.push('back=' + await until(() => num('x') < x1 - 1500));
+        log.push(siq.status);
+        $('result').textContent = log.join(';');";
+    std::fs::write(site.join("drive_pad.html"), drive_with("platformer", &format!("{PAD_PRE}{TIMER_FRAMES}"), pad)).unwrap();
+    let dom = visit(&browser, &format!("http://127.0.0.1:{port}/drive_pad.html"), 60000);
+    assert_eq!(text_of(&dom, "pre", "result").as_deref(), Some("start=true;run=true;ground=true;jump=true;landed=true;back=true;exited"), "{dom}");
     let _ = std::fs::remove_dir_all(&site);
     let _ = std::fs::remove_dir_all(&pkg);
 }
+
+/// The pad of a page (5.9b2, `tests/web/pad.sq`, `std.input_web`): `navigator.getGamepads` is replaced by a scripted one (no pad is at hand), and the
+/// program's model of the pads follows it: a plug and an unplug are events, the buttons come in `std.input`'s numbers (A, the d-pad, back and guide),
+/// the sticks and triggers are the standard layout's (the dead zone leaves 1.0 as 1.0), a pad whose mapping is not "standard" is left out, a second slot
+/// is a second pad, and a rumble that the program asks for reaches the pad's `vibrationActuator`. The page's own games are played with the pad below.
+#[test]
+fn the_gamepad_api_feeds_the_pads_of_a_page() {
+    let Some(browser) = browser() else {
+        eprintln!("skipped: no Chromium-family browser (SIQOD_BROWSER=path)");
+        return;
+    };
+    let site = common::scratch("web-pad");
+    let dir = common::program("pad.sq", &example("pad.sq"));
+    let built = build_page(&dir, "pad.sq", &site, "pad", &[]);
+    assert_eq!(built.status, 0, "{}", built.stderr);
+    let script = format!("{PAD_SCRIPT_HEAD}\n\
+        log.push('ready=' + await until(() => lines().includes('ready')));\n\
+        log.push('none=' + await until(() => dp().startsWith('connected 0 ')));\n\
+        const g0 = mk();\n\
+        window.__pads[0] = g0;\n\
+        log.push('plug=' + await until(() => lines().includes('event pad 0 kind 1 button -1')));\n\
+        press(g0, 0, 1); press(g0, 15, 1); press(g0, 16, 1); press(g0, 6, 1); press(g0, 8, 1);\n\
+        g0.axes = [1, 0, -1, 0];\n\
+        log.push('state=' + await until(() => dp() === 'connected 1 a true right true guide true back true lx 100 ly 0 rx -100 lt 100 rt 0'));\n\
+        log.push('buttons=' + ['kind 3 button 0', 'kind 3 button 14', 'kind 3 button 8', 'kind 3 button 6'].every((e) => lines().includes('event pad 0 ' + e)));\n\
+        press(g0, 0, 0);\n\
+        log.push('release=' + await until(() => lines().includes('event pad 0 kind 4 button 0')));\n\
+        window.__pads[1] = mk({{ index: 1, mapping: '' }});\n\
+        for (let i = 0; i < 12; i++) await fetch('tick?' + i);\n\
+        log.push('other=' + dp().startsWith('connected 1 '));\n\
+        window.__pads[1] = mk({{ index: 1 }});\n\
+        log.push('second=' + await until(() => lines().includes('event pad 1 kind 1 button -1') && dp().startsWith('connected 2 ')));\n\
+        window.__pads[1] = null;\n\
+        log.push('second_gone=' + await until(() => lines().includes('event pad 1 kind 2 button -1') && dp().startsWith('connected 1 ')));\n\
+        press(g0, 2, 1);\n\
+        log.push('rumble=' + await until(() => window.__rumble.length === 1));\n\
+        press(g0, 1, 1);\n\
+        log.push('stop=' + await until(() => window.__rumble.length === 2));\n\
+        log.push('motors=' + window.__rumble.join(','));\n\
+        g0.connected = false;\n\
+        log.push('unplug=' + await until(() => lines().includes('event pad 0 kind 2 button -1') && dp().startsWith('connected 0 ')));\n\
+        g0.connected = true;\n\
+        log.push('replug=' + await until(() => lines().split('event pad 0 kind 1 button -1').length === 3));\n\
+        log.push('errors=' + window.__errs.length + (window.__errs.length ? ' ' + window.__errs.join('|') : ''));\n\
+        log.push(siq.status);\n\
+        $('result').textContent = log.join(';');");
+    std::fs::write(site.join("drive.html"), drive_with("pad", &format!("{PAD_PRE}{TIMER_FRAMES}"), &script)).unwrap();
+    let port = serve(site.clone());
+    let dom = visit(&browser, &format!("http://127.0.0.1:{port}/drive.html"), 60000);
+    let want = "ready=true;none=true;plug=true;state=true;buttons=true;release=true;other=true;second=true;second_gone=true;rumble=true;stop=true;motors=dual-rumble:0.5:0.25,reset;unplug=true;replug=true;errors=0;exited";
+    assert_eq!(text_of(&dom, "pre", "result").as_deref(), Some(want), "{dom}");
+    let _ = std::fs::remove_dir_all(&site);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What a page of the pad tests runs before the host: the scripted `navigator.getGamepads` (its pads are `window.__pads`), the motors' log and the errors.
+const PAD_PRE: &str = "window.__errs = []; const oe = console.error; console.error = (...a) => { window.__errs.push(a.join(' ')); oe.apply(console, a); }; window.addEventListener('error', (e) => window.__errs.push(String(e.message)));\n\
+    window.__rumble = []; window.__pads = [null, null, null, null];\n\
+    navigator.getGamepads = () => window.__pads;\n\
+    window.__mk = (over) => Object.assign({ index: 0, connected: true, mapping: 'standard', id: 'scripted pad', timestamp: 0, buttons: Array.from({ length: 17 }, () => ({ pressed: false, value: 0 })), axes: [0, 0, 0, 0], vibrationActuator: { playEffect: (type, p) => { window.__rumble.push(type + ':' + p.weakMagnitude + ':' + p.strongMagnitude); return Promise.resolve('complete'); }, reset: () => { window.__rumble.push('reset'); return Promise.resolve('complete'); } } }, over || {});";
+
+/// Frames on a timer of 16 ms: the page's own time passes only while the server answers, and the browser's frames then come far apart; a test that
+/// counts on a frame for each step of its script asks for these.
+const TIMER_FRAMES: &str = "window.requestAnimationFrame = (cb) => setTimeout(() => cb(performance.now()), 16);";
+
+/// The helpers of the scripts that drive the scripted pads.
+const PAD_SCRIPT_HEAD: &str = "const until = async (f) => { for (let i = 0; i < 150; i++) { if (f()) return true; await fetch('tick?' + i); } return false; };\n\
+    const mk = window.__mk;\n\
+    const press = (g, i, v) => { g.buttons[i] = { pressed: v > 0.5, value: v }; };\n\
+    const lines = () => $('log').textContent;\n\
+    const dp = () => $('log').getAttribute('data-pad') || '';\n\
+    const log = []; const push0 = log.push.bind(log); log.push = (x) => { push0(x); $('result').textContent = log.join(';') + ' ...'; };";
 
 /// Sound in a page (5.9a, `tests/web/audio.sq`, `std.audio_web`): the page makes its `AudioContext` at the first key, runs an
 /// AudioWorklet that asks the module for blocks, and the module's mixer answers: the context's clock advances, blocks are pulled
