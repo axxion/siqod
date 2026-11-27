@@ -1657,7 +1657,7 @@ err(_)=>{}
 }
 /// A render pass of the given colour formats and an optional depth format; `clear` decides the load operation of each attachment (colours first, then depth), whose contents are kept
 /// (`store`), and the final layout is `TRANSFER_SRC_OPTIMAL`. `initial` is the layout each attachment is in on entry (0 when it is cleared). One subpass; the dependencies are the conservative ones (everything before, everything after).
-fn make_pass(self,formats:List[Int],depth:Int,clear:List[Bool],initial:List[Int])->Res[U64,gpu.Err]!gpu{
+fn make_pass(self,formats:List[Int],depth:Int,clear:List[Bool],initial:List[Int],swap:Bool)->Res[U64,gpu.Err]!gpu{
 unsafe{
 let nul:Ptr[U8]=Ptr.null()
 let ncol=formats.len()
@@ -1668,15 +1668,22 @@ for i in 0..total{
 let is_depth=i>=ncol
 let fmt=if is_depth{depth}else{formats[i]}
 let cl=clear[i]
-atts.offset(i).write(vulkan.AttachDesc{flags:0,format:fmt.to[U32](),samples:1,load:if cl{1}else{0},store:0,stencil_load:2,stencil_store:1,initial:if cl{0}else{initial[i].to[U32]()},fin:6})
+atts.offset(i).write(vulkan.AttachDesc{flags:0,format:fmt.to[U32](),samples:1,load:if cl{1}else{0},store:if swap and is_depth{1}else{0},stencil_load:2,stencil_store:1,initial:if cl{0}else{initial[i].to[U32]()},fin:if swap{if is_depth{3}else{1000001002}}else{6}})
 refs.offset(i).write(vulkan.AttachRef{attachment:i.to[U32](),layout:if is_depth{3}else{2}})
 }
 let sub:Ptr[vulkan.SubpassDesc]=Ptr.alloc(1)
 sub.write(vulkan.SubpassDesc{flags:0,point:0,input_count:0,inputs:nul,color_count:ncol.to[U32](),colors:Ptr.from_addr(refs.addr()),resolve:nul,depth:if depth!=0{Ptr.from_addr(refs.offset(ncol).addr())}else{nul},preserve_count:0,preserve:nul})
 // ALL_COMMANDS (65536) and every memory access (32768 and 65536) on both sides: conservative, never wrong.
 let deps:Ptr[vulkan.SubpassDep]=Ptr.alloc(2)
+if swap{
+// A frame drawn into the swap chain: the acquire semaphore is waited for at COLOR_ATTACHMENT_OUTPUT (1024), so the first dependency starts there (with the fragment tests of the frame before, which
+// used the depth image), and the last makes the colour writes (256) and the depth writes (1024) available to the presentation, which needs nothing more (the semaphore of the submit carries it).
+deps.write(vulkan.SubpassDep{src:4294967295,dst:0,src_stage:1792,dst_stage:1792,src_access:1280,dst_access:1920,flags:0})
+deps.offset(1).write(vulkan.SubpassDep{src:0,dst:4294967295,src_stage:1792,dst_stage:8192,src_access:1280,dst_access:0,flags:0})
+}else{
 deps.write(vulkan.SubpassDep{src:4294967295,dst:0,src_stage:65536,dst_stage:65536,src_access:98304,dst_access:98304,flags:0})
 deps.offset(1).write(vulkan.SubpassDep{src:0,dst:4294967295,src_stage:65536,dst_stage:65536,src_access:98304,dst_access:98304,flags:0})
+}
 let pi:Ptr[vulkan.PassInfo]=Ptr.alloc(1)
 pi.write(vulkan.PassInfo{stype:38,next:nul,flags:0,att_count:total.to[U32](),atts:Ptr.from_addr(atts.addr()),sub_count:1,subs:Ptr.from_addr(sub.addr()),dep_count:2,deps:Ptr.from_addr(deps.addr())})
 let out:Ptr[U64]=Ptr.alloc(1)
@@ -1697,13 +1704,24 @@ ok(h)
 }
 /// A graphics pipeline from SPIR-V: its shaders, a pipeline layout without descriptors, a render pass of its target formats, viewport, scissor and blend constants dynamic.
 pub fn create_pipeline(self,desc:vulkan.PipelineDesc)->Res[vulkan.Pipeline,gpu.Err]!gpu{
+self.make_pipeline(desc,0)
+}
+/// A pipeline that draws into the images of the swap chain `sc` (`begin_frame`, `end_frame`): the same description, with the first colour target (whose format must be `Rgba8`) in the swap
+/// chain's own format, which is the render pass the pipeline is compatible with (`B8G8R8A8_UNORM` on most Windows drivers). The shader's colour is written to the right channels either way.
+pub fn create_pipeline_for(self,desc:vulkan.PipelineDesc,sc:vulkan.Swapchain)->Res[vulkan.Pipeline,gpu.Err]!gpu{
+if desc.targets.len()!=1 or desc.targets[0].format!=gpu.Format.Rgba8{
+return err(vulkan.fail("VK066","a pipeline for a swap chain has one colour target of format Rgba8"))
+}
+self.make_pipeline(desc,sc.format_code())
+}
+fn make_pipeline(self,desc:vulkan.PipelineDesc,first_format:Int)->Res[vulkan.Pipeline,gpu.Err]!gpu{
 unsafe{
 let nul:Ptr[U8]=Ptr.null()
 var formats:List[Int]=[]
 var clears:List[Bool]=[]
 var inits:List[Int]=[]
 for t in desc.targets{
-formats.push(vulkan.vk_format(t.format))
+formats.push(if first_format!=0 and formats.len()==0{first_format}else{vulkan.vk_format(t.format)})
 clears.push(true)
 inits.push(0)
 }
@@ -1730,7 +1748,7 @@ return err(e)
 }
 none=>{}
 }
-let pass=match self.make_pass(formats,dfmt,clears,inits){
+let pass=match self.make_pass(formats,dfmt,clears,inits,false){
 ok(h)=>h
 err(e)=>{
 self.destroy_handle("vkDestroyShaderModule",vs)
@@ -1921,22 +1939,7 @@ return err(vulkan.fail("VK057","the attachments of a pass are single-level image
 none=>{}
 }
 // The images the draws sample (the shadow map a pass drew before): they must be in `SHADER_READ_ONLY_OPTIMAL` when the pass starts.
-var sampled:List[vulkan.Image]=[]
-for d in draws{
-for g in d.groups{
-for im in g.images{
-var seen=false
-for o in sampled{
-if o.handle==im.handle{
-seen=true
-}
-}
-if not seen{
-sampled.push(im)
-}
-}
-}
-}
+let sampled=vulkan.Device.sampled_images(draws)
 var formats:List[Int]=[]
 var clears:List[Bool]=[]
 var inits:List[Int]=[]
@@ -1957,7 +1960,7 @@ views.push(d.target.view)
 }
 none=>{}
 }
-let pass=self.make_pass(formats,dfmt,clears,inits)?
+let pass=self.make_pass(formats,dfmt,clears,inits,false)?
 let total=views.len()
 let vs:Ptr[U64]=Ptr.alloc(total)
 for i in 0..total{
@@ -2021,6 +2024,45 @@ fn record_pass(self,pass:U64,fb:U64,w:Int,h:Int,total:Int,cv:ffi.Image,draws:Lis
 unsafe{
 let nul:Ptr[U8]=Ptr.null()
 let cmd=self.begin_commands()?
+self.to_sampled(cmd,sampled)?
+let bi:Ptr[vulkan.PassBegin]=Ptr.alloc(1)
+bi.write(vulkan.PassBegin{stype:43,next:nul,pass:pass,framebuffer:fb,x:0,y:0,w:w.to[U32](),h:h.to[U32](),clear_count:total.to[U32](),clears:cv.ptr()})
+vkc_cmd_begin_pass(self.f("vkCmdBeginRenderPass")?,cmd,Ptr.from_addr(bi.addr()),0)
+bi.free()
+let res=self.record_draws(cmd,w,h,draws)
+vkc_cmd_end_pass(self.f("vkCmdEndRenderPass")?,cmd)
+if res.is_err(){
+let _e=vkc_end_cmd(self.fns.end_cmd,cmd)
+self.free_command(cmd)
+return res
+}
+self.finish_commands(cmd)
+}
+}
+/// The images the draws sample, each once.
+fn sampled_images(draws:List[vulkan.Draw])->List[vulkan.Image]{
+var sampled:List[vulkan.Image]=[]
+for d in draws{
+for g in d.groups{
+for im in g.images{
+var seen=false
+for o in sampled{
+if o.handle==im.handle{
+seen=true
+}
+}
+if not seen{
+sampled.push(im)
+}
+}
+}
+}
+sampled
+}
+/// Barriers in `cmd` that move the `sampled` images to `SHADER_READ_ONLY_OPTIMAL` (where they are not yet).
+fn to_sampled(self,cmd:Ptr[U8],sampled:List[vulkan.Image])->Res[Unit,gpu.Err]!gpu{
+unsafe{
+let nul:Ptr[U8]=Ptr.null()
 for im in sampled{
 if im.layout.get()!=5{
 let bar:Ptr[vulkan.ImgBarrier]=Ptr.alloc(1)
@@ -2029,10 +2071,12 @@ vkc_cmd_barrier(self.f("vkCmdPipelineBarrier")?,cmd,65536,65536,0,0,nul,0,nul,1,
 bar.free()
 }
 }
-let bi:Ptr[vulkan.PassBegin]=Ptr.alloc(1)
-bi.write(vulkan.PassBegin{stype:43,next:nul,pass:pass,framebuffer:fb,x:0,y:0,w:w.to[U32](),h:h.to[U32](),clear_count:total.to[U32](),clears:cv.ptr()})
-vkc_cmd_begin_pass(self.f("vkCmdBeginRenderPass")?,cmd,Ptr.from_addr(bi.addr()),0)
-bi.free()
+ok(())
+}
+}
+/// The draws of a pass in the command buffer `cmd` inside a render pass of `w` by `h`: pipeline, groups, viewport (negative height), scissor, blend constants, buffers and the draw.
+fn record_draws(self,cmd:Ptr[U8],w:Int,h:Int,draws:List[vulkan.Draw])->Res[Unit,gpu.Err]!gpu{
+unsafe{
 let vp:Ptr[vulkan.Viewport4]=Ptr.alloc(1)
 vp.write(vulkan.Viewport4{x:0.0,y:h.to[Float]().to[F32](),w:w.to[Float]().to[F32](),h:-(h.to[Float]().to[F32]()),min_depth:0.0,max_depth:1.0})
 let sc:Ptr[vulkan.Rect]=Ptr.alloc(1)
@@ -2083,18 +2127,12 @@ vkc_cmd_draw_indexed(self.f("vkCmdDrawIndexed")?,cmd,d.count.to[U32](),d.instanc
 none=>vkc_cmd_draw(self.f("vkCmdDraw")?,cmd,d.count.to[U32](),d.instances.to[U32](),d.first.to[U32](),d.first_instance.to[U32]())
 }
 }
-vkc_cmd_end_pass(self.f("vkCmdEndRenderPass")?,cmd)
 vp.free()
 sc.free()
 bc.free()
 hs.free()
 offs.free()
-if res.is_err(){
-let _e=vkc_end_cmd(self.fns.end_cmd,cmd)
-self.free_command(cmd)
-return res
-}
-self.finish_commands(cmd)
+res
 }
 }
 /// The texels of an image as bytes, rows from the top, as `gpu`'s `read_texture` gives them: copied after the last pass into a host-visible buffer, the host waits for the fence.
@@ -2518,6 +2556,28 @@ fn vkc_cmd_blit(f:Ptr[U8],cmd:Ptr[U8],src:U64,src_layout:U32,dst:U64,dst_layout:
 }
 /// What a swap chain is at the moment: its handle, size and format, the images the driver made, and the synchronisation of two frames in flight (an acquire semaphore, a fence and a
 /// command buffer for each frame, a semaphore for each image that tells the presentation engine the blit is done).
+/// A frame of the swap chain begun by `begin_frame`.
+pub struct Frame{
+/// The frame slot, 0 or 1: the frame that used the slot before is over, so what only this slot's frames read (a uniform buffer for each slot) may be written now.
+pub slot:Int
+pub index:Int
+/// The size of the images of the swap chain for this frame (the window's client size when it was built).
+pub width:Int
+pub height:Int
+acq:vulkan.Acquired
+}
+/// What `end_frame` did: whether a frame went to the presentation engine, and (when asked for) the picture as the swap chain's images hold it, rows from the top, four bytes a texel in the
+/// order of `sc.format_code()` (44: blue first), or no bytes.
+pub struct Shown{
+pub shown:Bool
+pub picture:Bytes
+}
+/// An acquired image of the swap chain: the frame slot (0 or 1), the image's index, and whether the driver called the swap chain suboptimal.
+pub struct Acquired{
+slot:Int
+idx:Int
+stale:Bool
+}
 pub struct SwapState{
 handle:U64
 width:Int
@@ -2533,10 +2593,21 @@ presented:Int
 recreated:Int
 }
 /// A swap chain of a window's surface. It is rebuilt by `present` when the window's size changes or the driver says it is out of date.
+/// What drawing straight into the swap chain needs besides its images, made by the first `end_frame` after the swap chain was (re)built: a view of each image, the render pass, and a framebuffer for each
+/// image (with the depth view they were made for).
+pub struct SwapDraw{
+handle:U64
+views:List[U64]
+pass:U64
+pass_depth:Int
+fbs:List[U64]
+fb_depth:U64
+}
 pub struct Swapchain{
 /// Whether the presentation waits for the vertical blank (`FIFO`, always there); without it the swap chain uses `IMMEDIATE` or `MAILBOX` where the driver has them.
 pub vsync:Bool
 st:Shared[vulkan.SwapState]
+dr:Shared[vulkan.SwapDraw]
 }
 impl vulkan.Swapchain{
 /// The size of the swap chain's images, which is the window's client size when it was made or last rebuilt.
@@ -2914,7 +2985,7 @@ if self.surface==0{
 return err(vulkan.fail("VK060","this device was not opened for a window (vulkan.open_window)"))
 }
 let st=self.build_swap(width,height,vsync,0,0,0,0)?
-ok(vulkan.Swapchain{vsync:vsync,st:Shared.new(st)})
+ok(vulkan.Swapchain{vsync:vsync,st:Shared.new(st),dr:Shared.new(vulkan.SwapDraw{handle:0,views:[],pass:0,pass_depth:0,fbs:[],fb_depth:0})})
 }
 /// Waits until the queue has finished everything submitted (a picture still being presented or blitted may be using an image about to be destroyed).
 pub fn wait_idle(self)->Res[Unit,gpu.Err]!gpu{
@@ -2927,11 +2998,25 @@ pub fn destroy_swapchain(self,sc:vulkan.Swapchain)!gpu{
 unsafe{
 let _r=vkc_wait_idle(self.fns.wait_idle,self.dev)
 let st=sc.st.get()
+self.drop_draw(sc.dr.get())
+sc.dr.set(vulkan.SwapDraw{handle:0,views:[],pass:0,pass_depth:0,fbs:[],fb_depth:0})
 self.drop_swap(st.handle,st.acquire,st.done,st.fences,st.cmds)
 }
 }
+/// Destroys the framebuffers, the render pass and the views of a swap chain's drawing state (the queue is idle).
+fn drop_draw(self,d:vulkan.SwapDraw)!gpu{
+for f in d.fbs{
+self.destroy_handle("vkDestroyFramebuffer",f)
+}
+if d.pass!=0{
+self.destroy_handle("vkDestroyRenderPass",d.pass)
+}
+for v in d.views{
+self.destroy_handle("vkDestroyImageView",v)
+}
+}
 /// Builds a new swap chain over the old one and destroys the old one (after the queue is idle: nothing is in flight).
-fn rebuild_swap(self,st:vulkan.SwapState,want_w:Int,want_h:Int,vsync:Bool)->Res[vulkan.SwapState,gpu.Err]!gpu{
+fn rebuild_swap(self,sc:vulkan.Swapchain,st:vulkan.SwapState,want_w:Int,want_h:Int,vsync:Bool)->Res[vulkan.SwapState,gpu.Err]!gpu{
 unsafe{
 let _r=vkc_wait_idle(self.fns.wait_idle,self.dev)
 let fresh=match self.build_swap(want_w,want_h,vsync,st.handle,0,st.presented,st.recreated+1){
@@ -2944,6 +3029,8 @@ return ok(st)
 return err(e)
 }
 }
+self.drop_draw(sc.dr.get())
+sc.dr.set(vulkan.SwapDraw{handle:0,views:[],pass:0,pass_depth:0,fbs:[],fb_depth:0})
 self.drop_swap(st.handle,st.acquire,st.done,st.fences,st.cmds)
 ok(fresh)
 }
@@ -2978,7 +3065,9 @@ s.free()
 r
 }
 }
-fn present_with(self,sc:vulkan.Swapchain,img:vulkan.Image,s:ffi.Image)->Res[Bool,gpu.Err]!gpu{
+/// The first half of showing a frame: waits for the frame two back, rebuilds the swap chain when the window's size changed, acquires an image. `none`: no frame this time (no area, or the swap chain was
+/// out of date and has been rebuilt).
+fn acquire_frame(self,sc:vulkan.Swapchain,s:ffi.Image)->Res[Opt[vulkan.Acquired],gpu.Err]!gpu{
 unsafe{
 let nul:Ptr[U8]=Ptr.null()
 var st=sc.st.get()
@@ -2989,17 +3078,17 @@ let cw=caps.u32(8).to[Int]()
 let ch=caps.u32(12).to[Int]()
 caps.free()
 if rc==-1000001004{
-st=self.rebuild_swap(st,st.width,st.height,sc.vsync)?
+st=self.rebuild_swap(sc,st,st.width,st.height,sc.vsync)?
 sc.st.set(st)
-return ok(false)
+return ok(none)
 }
 vulkan.check(rc,"vkGetPhysicalDeviceSurfaceCapabilitiesKHR")?
 if cw!=4294967295{
 if cw==0 or ch==0{
-return ok(false)
+return ok(none)
 }
 if cw!=st.width or ch!=st.height{
-st=self.rebuild_swap(st,cw,ch,sc.vsync)?
+st=self.rebuild_swap(sc,st,cw,ch,sc.vsync)?
 sc.st.set(st)
 }
 }
@@ -3018,15 +3107,30 @@ sc.st.set(st)
 }
 let ra=vkc_acquire(self.f("vkAcquireNextImageKHR")?,self.dev,st.handle,10000000000,st.acquire[slot],0,Ptr.from_addr(vulkan.at_byte(s.ptr(),184).addr()))
 if ra==-1000001004{
-st=self.rebuild_swap(st,st.width,st.height,sc.vsync)?
+st=self.rebuild_swap(sc,st,st.width,st.height,sc.vsync)?
 sc.st.set(st)
-return ok(false)
+return ok(none)
 }
 if ra!=0 and ra!=1000001003{
 vulkan.check(ra,"vkAcquireNextImageKHR")?
-return ok(false)
+return ok(none)
 }
-let idx=s.u32(184).to[Int]()
+ok(some(vulkan.Acquired{slot:slot,idx:s.u32(184).to[Int](),stale:ra==1000001003}))
+}
+}
+fn present_with(self,sc:vulkan.Swapchain,img:vulkan.Image,s:ffi.Image)->Res[Bool,gpu.Err]!gpu{
+let got=self.acquire_frame(sc,s)?
+match got{
+some(acq)=>self.blit_frame(sc,img,s,acq)
+none=>ok(false)
+}
+}
+fn blit_frame(self,sc:vulkan.Swapchain,img:vulkan.Image,s:ffi.Image,acq:vulkan.Acquired)->Res[Bool,gpu.Err]!gpu{
+unsafe{
+let nul:Ptr[U8]=Ptr.null()
+let idx=acq.idx
+let slot=acq.slot
+let st=sc.st.get()
 let dst=st.images[idx]
 let cmd=self.begin_commands()?
 // The image of the swap chain: undefined (its old contents do not matter) to the target of the blit once the acquire semaphore has fired (the wait is at the TRANSFER stage), and what
@@ -3057,9 +3161,23 @@ self.free_command(cmd)
 vulkan.check(re,"vkEndCommandBuffer")?
 return ok(false)
 }
-// Submit: wait for the acquire at TRANSFER, signal the semaphore of this image and the frame's fence.
+self.submit_frame(sc,s,acq,cmd,4096)
+}
+}
+/// The second half: submits `cmd` (waiting for the acquire at `wait_stage`, signalling the semaphore of the image and the frame's fence) and presents the image.
+fn submit_frame(self,sc:vulkan.Swapchain,s:ffi.Image,acq:vulkan.Acquired,cmd:Ptr[U8],wait_stage:Int)->Res[Bool,gpu.Err]!gpu{
+unsafe{
+let nul:Ptr[U8]=Ptr.null()
+var st=sc.st.get()
+let slot=acq.slot
+let idx=acq.idx
+let ra_stale=acq.stale
+s.set_u32(184,idx.to[U32]())
+s.set_u64(192,st.fences[slot])
+let fence_at=Ptr.from_addr(vulkan.at_byte(s.ptr(),192).addr())
+// Submit: wait for the acquire at `wait_stage`, signal the semaphore of this image and the frame's fence.
 s.set_u64(80,st.acquire[slot])
-s.set_u32(88,4096)
+s.set_u32(88,wait_stage.to[U32]())
 s.set_u64(96,cmd.addr().to[U64]())
 s.set_u64(104,st.done[idx])
 s.set_u32(0,4)
@@ -3089,7 +3207,7 @@ let rp=vkc_present(self.f("vkQueuePresentKHR")?,self.queue,vulkan.at_byte(s.ptr(
 var cs=st.cmds
 cs[slot]=cmd.addr()
 var shown=true
-var stale=ra==1000001003
+var stale=ra_stale
 if rp==-1000001004{
 shown=false
 stale=true
@@ -3103,10 +3221,203 @@ return ok(false)
 }
 st=vulkan.swap_with(st,cs,st.frame+1,st.presented+if shown{1}else{0})
 if stale{
-st=self.rebuild_swap(st,st.width,st.height,sc.vsync)?
+st=self.rebuild_swap(sc,st,st.width,st.height,sc.vsync)?
 }
 sc.st.set(st)
 ok(shown)
+}
+}
+/// Starts a frame to draw straight into the swap chain: waits for the frame two back (so its slot's buffers are free), rebuilds the swap chain when the window changed size, acquires an image.
+/// `none`: no frame this time (the window has no area, or the swap chain was out of date and has been rebuilt: call again). After `some(frame)` write what the frame reads, then `end_frame`.
+pub fn begin_frame(self,sc:vulkan.Swapchain)->Res[Opt[vulkan.Frame],gpu.Err]!gpu{
+let s=ffi.Image.new(512)
+let r=self.acquire_frame(sc,s)
+s.free()
+let got=r?
+match got{
+some(a)=>{
+let st=sc.st.get()
+ok(some(vulkan.Frame{slot:a.slot,index:a.idx,width:st.width,height:st.height,acq:a}))
+}
+none=>ok(none)
+}
+}
+/// The views, render pass and framebuffers `end_frame` draws with, made when missing: after a rebuild of the swap chain, or for another depth image.
+fn ensure_draw(self,sc:vulkan.Swapchain,st:vulkan.SwapState,depth:Opt[vulkan.Image])->Res[vulkan.SwapDraw,gpu.Err]!gpu{
+unsafe{
+let nul:Ptr[U8]=Ptr.null()
+var dr=sc.dr.get()
+if dr.handle!=st.handle{
+self.drop_draw(dr)
+dr=vulkan.SwapDraw{handle:st.handle,views:[],pass:0,pass_depth:0,fbs:[],fb_depth:0}
+for im in st.images{
+let vi:Ptr[vulkan.ViewInfo]=Ptr.alloc(1)
+vi.write(vulkan.ViewInfo{stype:15,next:nul,flags:0,image:im,kind:1,format:st.format.to[U32](),swz_r:0,swz_g:0,swz_b:0,swz_a:0,aspect:1,base_mip:0,mips:1,base_layer:0,layers:1})
+let out:Ptr[U64]=Ptr.alloc(1)
+out.write(0)
+let r=vkc_create(self.f("vkCreateImageView")?,self.dev,Ptr.from_addr(vi.addr()),nul,out)
+let v=out.read()
+vi.free()
+out.free()
+if r!=0{
+sc.dr.set(dr)
+return err(vulkan.fail("VK035","vkCreateImageView of a swap chain image gave {vulkan.result_name(r.to[Int]())}"))
+}
+dr=vulkan.SwapDraw{handle:dr.handle,views:vulkan.Device.pushed(dr.views,v),pass:0,pass_depth:0,fbs:[],fb_depth:0}
+}
+}
+var dfmt=0
+var dview:U64=0
+match depth{
+some(d)=>{
+dfmt=vulkan.vk_format(d.format)
+dview=d.view
+}
+none=>{}
+}
+if dr.pass==0 or dr.pass_depth!=dfmt{
+let _w=vkc_wait_idle(self.fns.wait_idle,self.dev)
+for f in dr.fbs{
+self.destroy_handle("vkDestroyFramebuffer",f)
+}
+if dr.pass!=0{
+self.destroy_handle("vkDestroyRenderPass",dr.pass)
+}
+let clears=if dfmt!=0{[true,true]}else{[true]}
+let inits=if dfmt!=0{[0,0]}else{[0]}
+let pass=self.make_pass([st.format],dfmt,clears,inits,true)?
+dr=vulkan.SwapDraw{handle:dr.handle,views:dr.views,pass:pass,pass_depth:dfmt,fbs:[],fb_depth:0}
+}
+if dr.fbs.len()==0 or dr.fb_depth!=dview{
+let _w=vkc_wait_idle(self.fns.wait_idle,self.dev)
+for f in dr.fbs{
+self.destroy_handle("vkDestroyFramebuffer",f)
+}
+var fbs:List[U64]=[]
+for v in dr.views{
+let vs:Ptr[U64]=Ptr.alloc(2)
+vs.write(v)
+vs.offset(1).write(dview)
+let fi:Ptr[vulkan.FramebufferInfo]=Ptr.alloc(1)
+fi.write(vulkan.FramebufferInfo{stype:37,next:nul,flags:0,pass:dr.pass,att_count:if dfmt!=0{2}else{1},atts:Ptr.from_addr(vs.addr()),w:st.width.to[U32](),h:st.height.to[U32](),layers:1})
+let out:Ptr[U64]=Ptr.alloc(1)
+out.write(0)
+let r=vkc_create(self.f("vkCreateFramebuffer")?,self.dev,Ptr.from_addr(fi.addr()),nul,out)
+let fb=out.read()
+fi.free()
+out.free()
+vs.free()
+if r!=0{
+dr=vulkan.SwapDraw{handle:dr.handle,views:dr.views,pass:dr.pass,pass_depth:dr.pass_depth,fbs:fbs,fb_depth:0}
+sc.dr.set(dr)
+return err(vulkan.fail("VK037","vkCreateFramebuffer gave {vulkan.result_name(r.to[Int]())}"))
+}
+fbs.push(fb)
+}
+dr=vulkan.SwapDraw{handle:dr.handle,views:dr.views,pass:dr.pass,pass_depth:dr.pass_depth,fbs:fbs,fb_depth:dview}
+}
+sc.dr.set(dr)
+ok(dr)
+}
+}
+fn pushed(xs:List[U64],x:U64)->List[U64]{
+var out=xs
+out.push(x)
+out
+}
+/// Draws `draws` straight into the image `frame` acquired (cleared to `clear`, and to a depth of 1 where `depth` is given: a `Depth32F` or `Depth16` image of the swap chain's size, which the
+/// caller makes and replaces when `sc.size()` changes) and presents it, without the copy `present` makes: the pipelines are made with `create_pipeline_for`. The submit waits for the acquire
+/// where the colour is written; the frame is asynchronous, so with two in flight each slot needs its own buffers (`frame.slot`). `capture` waits for the frame and returns the picture. `ok` with
+/// `shown` false when the swap chain was out of date or the window has no area: nothing is shown and the next `begin_frame` goes on.
+pub fn end_frame(self,sc:vulkan.Swapchain,frame:vulkan.Frame,clear:gpu.Vec4,depth:Opt[vulkan.Image],draws:List[vulkan.Draw],capture:Bool)->Res[vulkan.Shown,gpu.Err]!gpu{
+unsafe{
+let nul:Ptr[U8]=Ptr.null()
+let st=sc.st.get()
+if frame.index>=st.images.len() or frame.width!=st.width or frame.height!=st.height{
+return err(vulkan.fail("VK067","the frame belongs to a swap chain that has been rebuilt"))
+}
+match depth{
+some(d)=>{
+if d.width!=st.width or d.height!=st.height or d.levels>1{
+return err(vulkan.fail("VK067","the depth image is {d.width}x{d.height}, the swap chain {st.width}x{st.height}"))
+}
+}
+none=>{}
+}
+let dr=self.ensure_draw(sc,st,depth)?
+let total=if depth.is_some(){2}else{1}
+let cv=ffi.Image.new(32)
+cv.set_f32(0,clear.x)
+cv.set_f32(4,clear.y)
+cv.set_f32(8,clear.z)
+cv.set_f32(12,clear.w)
+cv.set_f32(16,1.0)
+let sampled=vulkan.Device.sampled_images(draws)
+let cmd=self.begin_commands()?
+self.to_sampled(cmd,sampled)?
+let bi:Ptr[vulkan.PassBegin]=Ptr.alloc(1)
+bi.write(vulkan.PassBegin{stype:43,next:nul,pass:dr.pass,framebuffer:dr.fbs[frame.index],x:0,y:0,w:st.width.to[U32](),h:st.height.to[U32](),clear_count:total.to[U32](),clears:cv.ptr()})
+vkc_cmd_begin_pass(self.f("vkCmdBeginRenderPass")?,cmd,Ptr.from_addr(bi.addr()),0)
+bi.free()
+let res=self.record_draws(cmd,st.width,st.height,draws)
+vkc_cmd_end_pass(self.f("vkCmdEndRenderPass")?,cmd)
+cv.free()
+match res{
+err(e)=>{
+let _e=vkc_end_cmd(self.fns.end_cmd,cmd)
+self.free_command(cmd)
+return err(e)
+}
+ok(_)=>{}
+}
+var staging:Opt[vulkan.Buffer]=none
+if capture{
+let size=st.width*st.height*4
+let stg=self.create_buffer(size,gpu.COPY_DST,true)?
+staging=some(stg)
+let bar:Ptr[vulkan.ImgBarrier]=Ptr.alloc(1)
+bar.write(vulkan.ImgBarrier{stype:45,next:nul,src_access:98304,dst_access:98304,old:1000001002,new:6,src_qf:4294967295,dst_qf:4294967295,image:st.images[frame.index],aspect:1,base_mip:0,mips:1,base_layer:0,layers:1})
+vkc_cmd_barrier(self.f("vkCmdPipelineBarrier")?,cmd,65536,65536,0,0,nul,0,nul,1,Ptr.from_addr(bar.addr()))
+let rg:Ptr[vulkan.ImgCopy]=Ptr.alloc(1)
+rg.write(vulkan.ImgCopy{buffer_offset:0,row_length:0,image_height:0,aspect:1,mip:0,base_layer:0,layers:1,x:0,y:0,z:0,w:st.width.to[U32](),h:st.height.to[U32](),d:1})
+vkc_cmd_copy_image_to_buffer(self.f("vkCmdCopyImageToBuffer")?,cmd,st.images[frame.index],6,stg.handle,1,Ptr.from_addr(rg.addr()))
+rg.free()
+bar.write(vulkan.ImgBarrier{stype:45,next:nul,src_access:98304,dst_access:98304,old:6,new:1000001002,src_qf:4294967295,dst_qf:4294967295,image:st.images[frame.index],aspect:1,base_mip:0,mips:1,base_layer:0,layers:1})
+vkc_cmd_barrier(self.f("vkCmdPipelineBarrier")?,cmd,65536,65536,0,0,nul,0,nul,1,Ptr.from_addr(bar.addr()))
+bar.free()
+}
+let re=vkc_end_cmd(self.fns.end_cmd,cmd)
+if re!=0{
+self.free_command(cmd)
+vulkan.check(re,"vkEndCommandBuffer")?
+}
+let s=ffi.Image.new(512)
+let shown=self.submit_frame(sc,s,frame.acq,cmd,1024)
+s.free()
+for im in sampled{
+im.layout.set(5)
+}
+match depth{
+some(d)=>d.layout.set(3)
+none=>{}
+}
+var picture:List[Int]=[]
+match staging{
+some(stg)=>{
+// The picture is in the buffer once the queue is idle.
+let _w=vkc_wait_idle(self.fns.wait_idle,self.dev)
+if shown.is_ok(){
+let size=st.width*st.height*4
+for i in 0..size{
+picture.push(stg.mem.mapped.offset(i).read().to[Int]())
+}
+}
+self.destroy_buffer(stg)
+}
+none=>{}
+}
+let ok_shown=shown?
+ok(vulkan.Shown{shown:ok_shown,picture:Bytes.of(picture)})
 }
 }
 }

@@ -1,0 +1,127 @@
+// The crowd of the corpus (`tests/gpu/src/scenes4.sq`, `compiler/tests/vulkan/src/crowd.sq`) for the frame times of `main.sq --bench`: 64 cubes in one instanced draw, their model-view-projection
+// matrices, normal matrices and tints in three storage buffers read through `instance_index`, a sampled texture and a depth test. The camera turns round the crowd, so the matrices are
+// written every frame (into the buffer of the frame's slot).
+use std.fs
+use std.vulkan
+use pkg.cube
+
+@shader(vertex)
+fn crowd_vs(v:gpu.VertexIn,b:gpu.Binds)->gpu.VertexOut{
+let p=v.attrs[0]
+let n=v.attrs[1]
+let i=v.instance_index
+gpu.VertexOut{pos:b.mat4(0,0,i).mul_vec(gpu.v4(p.x,p.y,p.z,1.0)),v:[v.attrs[2],b.mat4(0,1,i).mul_vec(gpu.v4(n.x,n.y,n.z,0.0)),b.vec4(0,2,i)]}
+}
+@shader(fragment)
+fn crowd_fs(f:gpu.FragIn,b:gpu.Binds)->gpu.FragOut{
+let tex=b.sample(0,3,4,f.v[0].xy())
+let n=f.v[1].xyz().normalize()
+let k=0.25+0.75*gpu.saturate(n.dot(gpu.v3(0.3,0.8,0.5).normalize()))
+let t=f.v[2]
+gpu.color(gpu.v4(tex.x*k*t.x,tex.y*k*t.y,tex.z*k*t.z,1.0))
+}
+fn layout()->List[gpu.LayoutEntry]{
+[gpu.LayoutEntry{binding:0,kind:gpu.BindKind.Storage},gpu.LayoutEntry{binding:1,kind:gpu.BindKind.Storage},gpu.LayoutEntry{binding:2,kind:gpu.BindKind.Storage},gpu.LayoutEntry{binding:3,kind:gpu.BindKind.Texture},gpu.LayoutEntry{binding:4,kind:gpu.BindKind.Sampler}]
+}
+fn model(i:Int)->gpu.Mat4{
+let headings=[(1.0,0.0),(0.8660254,0.5),(0.5,0.8660254),(0.0,1.0)]
+let gx=(i%8).to[F32]()-3.5
+let gy=(i/8).to[F32]()-3.5
+let h=headings[i%4]
+gpu.Mat4.translate(gx*0.9,gy*0.9,0.0).mul_mat(gpu.Mat4.rotate_y(h.0,h.1).mul_mat(gpu.Mat4.scale(0.35,0.35,0.35)))
+}
+/// The model-view-projection matrices of the 64 cubes with the camera swaying by 0.6 sin(`angle`) radians round the crowd, for a picture of `aspect`.
+pub fn mvp_bytes(angle:F32,aspect:F32)->Bytes{
+let proj=gpu.Mat4.perspective(2.4142137,aspect,0.5,10.0)
+let sway=0.6*angle.sin()
+let vp=proj.mul_mat(gpu.Mat4.translate(0.0,0.0,-9.0).mul_mat(gpu.Mat4.rotate_x(0.9659258,-0.25881904).mul_mat(gpu.Mat4.rotate_y(sway.cos(),sway.sin()))))
+var mvps:List[F32]=[]
+for i in 0..64{
+for w in vp.mul_mat(crowd.model(i)).to_list(){
+mvps.push(w)
+}
+}
+gpu.f32s(mvps)
+}
+/// What the crowd needs on a device: the pipelines, the buffers (the matrices of each frame slot), the texture and a bind group for each slot.
+pub struct Crowd{
+pub pipeline:vulkan.Pipeline
+pub swap_pipeline:Opt[vulkan.Pipeline]
+pub vb:vulkan.Buffer
+pub ib:vulkan.Buffer
+pub mvps:List[vulkan.Buffer]
+pub models:vulkan.Buffer
+pub tints:vulkan.Buffer
+pub tex:vulkan.Image
+pub samp:vulkan.Sampler
+pub groups:List[vulkan.BindGroup]
+}
+pub fn make(d:vulkan.Device,dir:Str,sc:Opt[vulkan.Swapchain])->Res[crowd.Crowd,gpu.Err]!gpu!fs{
+let vs=match fs.read_bytes("{dir}/vulkan_cube.crowd.crowd_vs.spv"){
+ok(b)=>b
+err(e)=>return err(gpu.Err{code:"APP001",msg:"cannot read the vertex shader in `{dir}` (run `siq shader -o {dir}`): {e}"})
+}
+let fsb=match fs.read_bytes("{dir}/vulkan_cube.crowd.crowd_fs.spv"){
+ok(b)=>b
+err(e)=>return err(gpu.Err{code:"APP001",msg:"cannot read the fragment shader in `{dir}`: {e}"})
+}
+let tex=d.create_image(8,8,gpu.Format.Rgba8)?
+d.write_image(tex,cube.checker_bytes())?
+let samp=d.create_sampler(gpu.SamplerDesc{address_u:gpu.Address.Clamp,address_v:gpu.Address.Clamp,mag:gpu.Filter.Linear,min:gpu.Filter.Linear,mip:gpu.Filter.Nearest,lod_min:0.0,lod_max:32.0,compare:none,label:""})?
+var models:List[F32]=[]
+var tints:List[F32]=[]
+for i in 0..64{
+for w in crowd.model(i).to_list(){
+models.push(w)
+}
+tints.push(0.6+0.4*((i*5)%7).to[F32]()/6.0)
+tints.push(0.6+0.4*((i*3)%5).to[F32]()/4.0)
+tints.push(0.6+0.4*((i*2)%3).to[F32]()/2.0)
+tints.push(1.0)
+}
+let mb=d.upload(gpu.f32s(models),gpu.STORAGE)?
+let tb=d.upload(gpu.f32s(tints),gpu.STORAGE)?
+let lay=crowd.layout()
+var mvps:List[vulkan.Buffer]=[]
+var groups:List[vulkan.BindGroup]=[]
+for _i in 0..2{
+let a=d.create_buffer(64*64,gpu.STORAGE,true)?
+d.write_host(a,0,crowd.mvp_bytes(0.0,1.0))?
+mvps.push(a)
+groups.push(d.create_bind_group(lay,[vulkan.Bound.Buf(a),vulkan.Bound.Buf(mb),vulkan.Bound.Buf(tb),vulkan.Bound.Tex(tex),vulkan.Bound.Smp(samp)])?)
+}
+let vb=d.upload(gpu.f32s(cube.cube_vertices()),gpu.VERTEX)?
+let ib=d.upload(gpu.u16s(cube.cube_indices()),gpu.INDEX)?
+let desc=vulkan.PipelineDesc{vertex:vs,fragment:some(fsb),buffers:[cube.cube_layout()],topology:gpu.Topology.TriangleList,cull:gpu.Cull.Back,front:gpu.FrontFace.Ccw,targets:[gpu.ColorTarget.replace(gpu.Format.Rgba8)],depth:some(cube.depth_state()),layouts:[lay]}
+let pipeline=d.create_pipeline(desc)?
+var swap_pipeline:Opt[vulkan.Pipeline]=none
+match sc{
+some(c)=>swap_pipeline=some(d.create_pipeline_for(desc,c)?)
+none=>{}
+}
+ok(crowd.Crowd{pipeline:pipeline,swap_pipeline:swap_pipeline,vb:vb,ib:ib,mvps:mvps,models:mb,tints:tb,tex:tex,samp:samp,groups:groups})
+}
+pub fn destroy(d:vulkan.Device,c:crowd.Crowd)!gpu{
+d.destroy_pipeline(c.pipeline)
+match c.swap_pipeline{
+some(p)=>d.destroy_pipeline(p)
+none=>{}
+}
+d.destroy_buffer(c.ib)
+d.destroy_buffer(c.vb)
+for g in c.groups{
+d.destroy_bind_group(g)
+}
+for m in c.mvps{
+d.destroy_buffer(m)
+}
+d.destroy_buffer(c.models)
+d.destroy_buffer(c.tints)
+d.destroy_sampler(c.samp)
+d.destroy_image(c.tex)
+}
+/// The instanced draw of the 64 cubes for the frame slot `slot`, into the swap chain (`swap`) or a picture of our own.
+pub fn draw_of(c:crowd.Crowd,slot:Int,swap:Bool)->vulkan.Draw{
+let pl=if swap{c.swap_pipeline.unwrap()}else{c.pipeline}
+vulkan.Draw{pipeline:pl,vertex:[c.vb],index:some(c.ib),index32:false,count:36,instances:64,first:0,base_vertex:0,first_instance:0,blend_constant:gpu.v4(0.0,0.0,0.0,0.0),groups:[c.groups[slot]],scissor:none}
+}

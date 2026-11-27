@@ -7,7 +7,7 @@ use std.vulkan
 fn faces()->List[List[Int]]{
 [[1,0,0,0,0,-1,0,1,0],[-1,0,0,0,0,1,0,1,0],[0,1,0,1,0,0,0,0,-1],[0,-1,0,1,0,0,0,0,1],[0,0,1,1,0,0,0,1,0],[0,0,-1,-1,0,0,0,1,0]]
 }
-fn cube_vertices()->List[F32]{
+pub fn cube_vertices()->List[F32]{
 var out:List[F32]=[]
 for f in cube.faces(){
 for k in 0..4{
@@ -25,7 +25,7 @@ out.push((1-sv).to[F32]()*0.5)
 }
 out
 }
-fn cube_indices()->List[Int]{
+pub fn cube_indices()->List[Int]{
 var out:List[Int]=[]
 for f in 0..6{
 let b=f*4
@@ -35,7 +35,7 @@ out.push(b+i)
 }
 out
 }
-fn checker_bytes()->Bytes{
+pub fn checker_bytes()->Bytes{
 var raw:List[Int]=[]
 for y in 0..8{
 for x in 0..8{
@@ -70,7 +70,7 @@ let k=0.25+0.75*gpu.saturate(n.dot(l))
 let tint=b.vec4(0,0,9)
 gpu.color(gpu.v4(tex.x*k*tint.x,tex.y*k*tint.y,tex.z*k*tint.z,1.0))
 }
-fn cube_layout()->gpu.VertexLayout{
+pub fn cube_layout()->gpu.VertexLayout{
 gpu.VertexLayout{stride:32,step:gpu.Step.PerVertex,attrs:[gpu.VertexAttr{loc:0,offset:0,fmt:gpu.VFormat.Float32x3},gpu.VertexAttr{loc:1,offset:12,fmt:gpu.VFormat.Float32x3},gpu.VertexAttr{loc:2,offset:24,fmt:gpu.VFormat.Float32x2}]}
 }
 fn sampler_desc()->gpu.SamplerDesc{
@@ -79,7 +79,7 @@ gpu.SamplerDesc{address_u:gpu.Address.Repeat,address_v:gpu.Address.Repeat,mag:gp
 fn layout()->List[gpu.LayoutEntry]{
 [gpu.LayoutEntry{binding:0,kind:gpu.BindKind.Uniform},gpu.LayoutEntry{binding:1,kind:gpu.BindKind.Texture},gpu.LayoutEntry{binding:2,kind:gpu.BindKind.Sampler}]
 }
-fn depth_state()->gpu.DepthState{
+pub fn depth_state()->gpu.DepthState{
 gpu.DepthState.test(gpu.Format.Depth32F,true,gpu.Compare.Less)
 }
 /// The uniform words of the frame with the cube turned by `angle` radians (the model-view-projection matrix, the model matrix, the light direction and the tint) for a picture of `aspect`.
@@ -134,18 +134,20 @@ e.end_pass(own p)
 q.submit([e.finish().unwrap()]).unwrap()
 q.read_texture(t).unwrap()
 }
-/// What the cube needs on a Vulkan device: the pipeline, the buffers, the texture and the bind group.
+/// What the cube needs on a Vulkan device: the pipelines (one for pictures of our own, one for the swap chain), the buffers, the texture and the bind groups. Frames in flight read their own
+/// uniform buffer (`ubs[frame.slot]`), the picture of our own the first.
 pub struct Scene{
 pub pipeline:vulkan.Pipeline
+pub swap_pipeline:Opt[vulkan.Pipeline]
 pub vb:vulkan.Buffer
 pub ib:vulkan.Buffer
-pub ub:vulkan.Buffer
+pub ubs:List[vulkan.Buffer]
 pub tex:vulkan.Image
 pub samp:vulkan.Sampler
-pub group:vulkan.BindGroup
+pub groups:List[vulkan.BindGroup]
 }
-/// Makes the scene from the SPIR-V in `dir` (the output of `siq shader -o dir`).
-pub fn make_scene(d:vulkan.Device,dir:Str)->Res[cube.Scene,gpu.Err]!gpu!fs{
+/// Makes the scene from the SPIR-V in `dir` (the output of `siq shader -o dir`); with a swap chain also the pipeline that draws into its images.
+pub fn make_scene(d:vulkan.Device,dir:Str,sc:Opt[vulkan.Swapchain])->Res[cube.Scene,gpu.Err]!gpu!fs{
 let vs=match fs.read_bytes("{dir}/vulkan_cube.cube.cube_vs.spv"){
 ok(b)=>b
 err(e)=>return err(gpu.Err{code:"APP001",msg:"cannot read the vertex shader in `{dir}` (run `siq shader -o {dir}`): {e}"})
@@ -157,26 +159,49 @@ err(e)=>return err(gpu.Err{code:"APP001",msg:"cannot read the fragment shader in
 let tex=d.create_image(8,8,gpu.Format.Rgba8)?
 d.write_image(tex,cube.checker_bytes())?
 let samp=d.create_sampler(cube.sampler_desc())?
-let ub=d.create_buffer(160,gpu.UNIFORM|gpu.STORAGE,true)?
 let lay=cube.layout()
-let group=d.create_bind_group(lay,[vulkan.Bound.Buf(ub),vulkan.Bound.Tex(tex),vulkan.Bound.Smp(samp)])?
+var ubs:List[vulkan.Buffer]=[]
+var groups:List[vulkan.BindGroup]=[]
+for _i in 0..2{
+let ub=d.create_buffer(160,gpu.UNIFORM|gpu.STORAGE,true)?
+ubs.push(ub)
+groups.push(d.create_bind_group(lay,[vulkan.Bound.Buf(ub),vulkan.Bound.Tex(tex),vulkan.Bound.Smp(samp)])?)
+}
 let vb=d.upload(gpu.f32s(cube.cube_vertices()),gpu.VERTEX)?
 let ib=d.upload(gpu.u16s(cube.cube_indices()),gpu.INDEX)?
-let pipeline=d.create_pipeline(vulkan.PipelineDesc{vertex:vs,fragment:some(fsb),buffers:[cube.cube_layout()],topology:gpu.Topology.TriangleList,cull:gpu.Cull.Back,front:gpu.FrontFace.Ccw,targets:[gpu.ColorTarget.replace(gpu.Format.Rgba8)],depth:some(cube.depth_state()),layouts:[lay]})?
-ok(cube.Scene{pipeline:pipeline,vb:vb,ib:ib,ub:ub,tex:tex,samp:samp,group:group})
+let desc=vulkan.PipelineDesc{vertex:vs,fragment:some(fsb),buffers:[cube.cube_layout()],topology:gpu.Topology.TriangleList,cull:gpu.Cull.Back,front:gpu.FrontFace.Ccw,targets:[gpu.ColorTarget.replace(gpu.Format.Rgba8)],depth:some(cube.depth_state()),layouts:[lay]}
+let pipeline=d.create_pipeline(desc)?
+var swap_pipeline:Opt[vulkan.Pipeline]=none
+match sc{
+some(c)=>swap_pipeline=some(d.create_pipeline_for(desc,c)?)
+none=>{}
+}
+ok(cube.Scene{pipeline:pipeline,swap_pipeline:swap_pipeline,vb:vb,ib:ib,ubs:ubs,tex:tex,samp:samp,groups:groups})
 }
 pub fn destroy_scene(d:vulkan.Device,s:cube.Scene)!gpu{
 d.destroy_pipeline(s.pipeline)
+match s.swap_pipeline{
+some(p)=>d.destroy_pipeline(p)
+none=>{}
+}
 d.destroy_buffer(s.ib)
 d.destroy_buffer(s.vb)
-d.destroy_bind_group(s.group)
-d.destroy_buffer(s.ub)
+for g in s.groups{
+d.destroy_bind_group(g)
+}
+for u in s.ubs{
+d.destroy_buffer(u)
+}
 d.destroy_sampler(s.samp)
 d.destroy_image(s.tex)
 }
-/// Draws one frame into `colour` (cleared, with `depth`) from the uniform words.
+/// The draw of the cube for the frame slot `slot` (its uniform buffer must hold the frame's words): into the swap chain with `end_frame`, or, with `swap` false, into a picture of our own.
+pub fn draw_of(s:cube.Scene,slot:Int,swap:Bool)->vulkan.Draw{
+let pl=if swap{s.swap_pipeline.unwrap()}else{s.pipeline}
+vulkan.Draw{pipeline:pl,vertex:[s.vb],index:some(s.ib),index32:false,count:36,instances:1,first:0,base_vertex:0,first_instance:0,blend_constant:gpu.v4(0.0,0.0,0.0,0.0),groups:[s.groups[slot]],scissor:none}
+}
+/// Draws one frame into `colour` (cleared, with `depth`) from the uniform words, and waits for it.
 pub fn draw_frame(d:vulkan.Device,s:cube.Scene,words:Bytes,colour:vulkan.Image,depth:vulkan.Image)->Res[Unit,gpu.Err]!gpu{
-d.write_host(s.ub,0,words)?
-let draw=vulkan.Draw{pipeline:s.pipeline,vertex:[s.vb],index:some(s.ib),index32:false,count:36,instances:1,first:0,base_vertex:0,first_instance:0,blend_constant:gpu.v4(0.0,0.0,0.0,0.0),groups:[s.group],scissor:none}
-d.render([vulkan.ColorAtt{target:colour,clear:some(cube.clear_color())}],some(vulkan.DepthAtt{target:depth,clear:some(1.0)}),[draw])
+d.write_host(s.ubs[0],0,words)?
+d.render([vulkan.ColorAtt{target:colour,clear:some(cube.clear_color())}],some(vulkan.DepthAtt{target:depth,clear:some(1.0)}),[cube.draw_of(s,0,false)])
 }
