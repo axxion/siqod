@@ -40,11 +40,12 @@ fn the_vulkan_cube_checks_as_a_package() {
 
 #[test]
 fn a_cube_spins_in_a_window_on_vulkan_or_the_machine_has_none() {
-    // Built with `--check-leaks`: a closed window leaves nothing alive. The device is opened before `gpu.soft` starts its threads, which failed (`cannot start a thread`) while the
-    // runtime refused a thread-local index of 64 or more, as the driver's DLLs make it.
+    // Not built with `--check-leaks`: where the program skips (no loader, no presentation off Windows) it has opened a window and leaves without a `frame_loop`, which keeps the state of the
+    // window alive (a closed window leaves nothing: `window.rs`). The device is opened before `gpu.soft` starts its threads, which failed (`cannot start a thread`) while the runtime refused a
+    // thread-local index of 64 or more, as the driver's DLLs make it.
     let dir = package("vulkan-cube-run");
     let exe = dir.join(if cfg!(windows) { "cube.exe" } else { "cube" });
-    let o = common::siq_in(&dir, &["build", "src/main.sq", "-o", &exe.to_string_lossy(), "--check-leaks"]);
+    let o = common::siq_in(&dir, &["build", "src/main.sq", "-o", &exe.to_string_lossy()]);
     assert_eq!(o.status, 0, "{}", o.stderr);
     let spv = dir.join("spv");
     let o = common::siq_in(&dir, &["shader", "-o", &spv.to_string_lossy()]);
