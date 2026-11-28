@@ -772,6 +772,29 @@ fn the_lit_village_sheets_are_the_golden_pngs() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `light.render_cached` (the state kept between frames, 5.11h) lights the village in seven set-ups, still and with the villager walking and the time going
+/// on, from one cache each, and every frame is the pixels of `light.render`: `village_frame cachecheck` prints `0 pixels differ` for all 14 cells, on one
+/// thread and on eight, and the build leaks nothing. (The properties of `src/light_props.sq` run random edits on the interpreter.)
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn the_cached_light_is_the_light_of_render() {
+    let dir = common::scratch("art-village-cache");
+    copy(&common::root().join("examples/art/village_frame"), &dir);
+    let exe = dir.join(if cfg!(windows) { "villagec.exe" } else { "villagec" });
+    let o = common::siq_in(&dir, &["build", "src/village_frame.sq", "-o", &exe.to_string_lossy(), "--check-leaks"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    for threads in ["1", "8"] {
+        let ran = common::output_within(Command::new(&exe).arg("cachecheck").arg("0").env("SIQ_THREADS", threads)).unwrap();
+        assert_eq!((ran.status.code(), String::from_utf8_lossy(&ran.stderr).into_owned()), (Some(0), String::new()), "{threads} threads");
+        let text = common::text(&ran.stdout);
+        assert_eq!(text.lines().count(), 14, "{threads} threads: {text}");
+        for line in text.lines() {
+            assert!(line.contains(": 0 pixels differ"), "{threads} threads: {line}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The window demo `examples/art/village_win` checks everywhere and, on Windows, builds and runs in a hidden window for 40 frames on a scripted walk:
 /// it prints the frame times, or says that no desktop is there.
 #[test]
