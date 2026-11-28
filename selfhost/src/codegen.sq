@@ -103,10 +103,47 @@ LocStack(Int)
 enum Cold{
 // A trap with a message and source position (one per message and line).
 CoTrap(Str,Int)
+// A trap that names values (a template of `runtime.emit_trap_fmt`, the position, where the values are): one
+// per template, line and operands.
+CoTrapV(Str,Int,List[TArg])
 CoCall(Int,List[Int],List[RtArg],Int,Int)
 // One more reference to an object with a negative count (the register holding it, the jump back): an
 // atomic increment when the object is shared between threads, nothing when it is immortal.
 CoDup(Int,Int)
+}
+// Where a value a trap names is when the out-of-line code runs (the registers are those of the jump).
+enum TArg{
+TaReg(Int)
+// A register plus a constant.
+TaRegAdd(Int,Int)
+// The word at a register plus an offset.
+TaMem(Int,Int)
+TaImm(Int)
+}
+fn targs_key(vals:List[TArg])->Str{
+var k=""
+for v in vals{
+let part=match v{
+TaReg(r)=>"r{r};"
+TaRegAdd(r,d)=>"a{r},{d};"
+TaMem(r,d)=>"m{r},{d};"
+TaImm(c)=>"i{c};"
+}
+k=k+part
+}
+k
+}
+// What a trap says of an integer operation that does not fit `t`.
+fn overflow_text(t:types.IntTy)->Str{
+"integer overflow: does not fit in {types.int_name(t)}"
+}
+// The integer type of the lanes of a vector.
+fn lane_int(l:types.Lane)->types.IntTy{
+match l{
+Byte=>types.IntTy.U8
+Word=>types.IntTy.I32
+_=>types.IntTy.I64
+}
 }
 // A source operand of a two-address instruction.
 enum Opd{
@@ -2438,6 +2475,13 @@ x64.Size.B32
 }
 }
 impl Gen{
+// The integer type of `v` (`Int` for anything else).
+fn int_of(self,v:Int)->types.IntTy{
+match self.class(v){
+ClsInt(t)=>t
+_=>types.IntTy.I64
+}
+}
 fn class(self,v:Int)->Class{
 class_of(self.f.ty(v)).unwrap_or(Class.ClsInt(types.IntTy.I64))
 }
@@ -2878,6 +2922,10 @@ CoTrap(msg,at)=>{
 self.locate(at)
 self.trap(msg)
 }
+CoTrapV(tpl,at,vals)=>{
+self.locate(at)
+self.trap_vals(tpl,vals)
+}
 CoCall(target,args,extra,result,back)=>{
 self.call_rt_then(target,args,extra)
 if result>=0{
@@ -3162,6 +3210,7 @@ if l<0 and m==msg and self.position(at)==here{
 l=k.0
 }
 }
+CoTrapV(_,_,_)=>{}
 CoCall(_,_,_,_,_)=>{}
 CoDup(_,_)=>{}
 }
@@ -3171,6 +3220,68 @@ l=self.a.new_label()
 self.cold.push((l,Cold.CoTrap(msg,self.at)))
 }
 l
+}
+// The out-of-line trap of the template `tpl` with the values `vals` at the current position.
+fn trap_vals_label(mut self,tpl:Str,vals:List[TArg])->Int{
+let cur=self.at
+let here=self.position(cur)
+let key=targs_key(vals)
+var l=-1
+for k in self.cold{
+match k.1{
+CoTrapV(m,at,vs)=>{
+if l<0 and m==tpl and self.position(at)==here and targs_key(vs)==key{
+l=k.0
+}
+}
+_=>{}
+}
+}
+if l<0{
+l=self.a.new_label()
+self.cold.push((l,Cold.CoTrapV(tpl,self.at,vals)))
+}
+l
+}
+fn trap_vals_if(mut self,c:Int,tpl:Str,vals:List[TArg]){
+let l=self.trap_vals_label(tpl,vals)
+self.a.jcc(c,l)
+}
+// The trap itself: the values go through the stack into rsi, rdx and rcx (they may be in any of them), the
+// template into rdi.
+fn trap_vals(mut self,tpl:Str,vals:List[TArg]){
+self.traps.push((self.a.pos(),tpl))
+if not self.use_rt{
+self.a.ud2()
+return
+}
+for v in vals{
+match v{
+TaReg(r)=>self.a.push(r)
+TaRegAdd(r,d)=>{
+self.a.lea(SCRATCH,x64.mem_base(r,d))
+self.a.push(SCRATCH)
+}
+TaMem(r,d)=>{
+self.a.load(B64,SCRATCH,x64.mem_base(r,d))
+self.a.push(SCRATCH)
+}
+TaImm(c)=>{
+self.a.mov_ri(SCRATCH,c)
+self.a.push(SCRATCH)
+}
+}
+}
+let into=[RSI,RDX,RCX]
+var k=vals.len()
+while k>0{
+k-=1
+self.a.pop(into[k])
+}
+let l=self.string_label(tpl)
+self.a.lea(RDI,x64.Mem.MLabel(l))
+self.a.call(self.h.trap_fmt)
+self.site(0)
 }
 // Trap unless the 64-bit value in `r` is a canonical `t`.
 fn check_range(mut self,r:Int,t:types.IntTy){
@@ -3185,7 +3296,7 @@ self.a.movsx_rr(size,SCRATCH,r)
 self.a.movzx_rr(size,SCRATCH,r)
 }
 self.a.alu_rr(x64.ALU_CMP,x64.Size.B64,SCRATCH,r)
-self.trap_if(x64.CC_NE,"integer overflow")
+self.trap_if(x64.CC_NE,overflow_text(t))
 }
 // -------------------------------------------------------- instructions
 fn block(mut self,b:Int,next:Int){
@@ -3530,7 +3641,7 @@ let w=self.dest(v)
 self.into(w,x)
 self.a.unary(x64.UN_NEG,x64.Size.B64,w)
 if types.int_bits(t)==64{
-self.trap_if(x64.CC_O,"integer overflow")
+self.trap_if(x64.CC_O,overflow_text(t))
 }else{
 self.check_range(w,t)
 }
@@ -3670,9 +3781,9 @@ self.store(v,w)
 fn add_check(mut self,w:Int,wide:Bool,signed:Bool,t:types.IntTy){
 if wide{
 if signed{
-self.trap_if(x64.CC_O,"integer overflow")
+self.trap_if(x64.CC_O,overflow_text(t))
 }else{
-self.trap_if(x64.CC_B,"integer overflow")
+self.trap_if(x64.CC_B,overflow_text(t))
 }
 }else{
 self.check_range(w,t)
@@ -3685,7 +3796,7 @@ if wide and not signed{
 self.into(RAX,a)
 self.into(RCX,b)
 self.a.unary(x64.UN_MUL,x64.Size.B64,RCX)
-self.trap_if(x64.CC_O,"integer overflow")
+self.trap_if(x64.CC_O,overflow_text(t))
 self.store(v,RAX)
 }else{
 var x=a
@@ -3714,7 +3825,7 @@ self.a.mul_rr(x64.Size.B64,w,yr)
 }
 }
 if flags{
-self.trap_if(x64.CC_O,"integer overflow")
+self.trap_if(x64.CC_O,overflow_text(t))
 }else if not wide{
 self.check_range(w,t)
 }
@@ -3747,7 +3858,7 @@ self.a.alu_ri(x64.ALU_CMP,x64.Size.B64,RCX,-1)
 self.a.jcc(x64.CC_NE,good)
 self.a.mov_ri(SCRATCH,MIN_INT)
 self.a.alu_rr(x64.ALU_CMP,x64.Size.B64,RAX,SCRATCH)
-self.trap_if(x64.CC_E,"integer overflow")
+self.trap_if(x64.CC_E,overflow_text(t))
 self.a.bind(good)
 }
 self.a.cqo()
@@ -3781,7 +3892,7 @@ self.a.shift_ri(sh,x64.Size.B64,w,self.imm[y])
 }else{
 self.into(RCX,y)
 self.a.alu_ri(x64.ALU_CMP,x64.Size.B64,RCX,bits)
-self.trap_if(x64.CC_AE,"shift amount out of range")
+self.trap_vals_if(x64.CC_AE,"shift by {if signed{"%1"}else{"%a"}} is out of range for a {bits}-bit integer",[TArg.TaReg(RCX)])
 self.a.shift_cl(sh,x64.Size.B64,w)
 }
 if left and not wide{
@@ -5532,10 +5643,10 @@ let i=self.src(args[1],RAX)
 let scale=if lane==types.Lane.Byte{1}else{8}
 let off=if lane==types.Lane.Byte{16}else{24}
 self.a.alu_rm(x64.ALU_CMP,B64,i,x64.mem_base(l,8))
-self.trap_if(x64.CC_AE,"index out of bounds")
+self.trap_vals_if(x64.CC_AE,"index %1 out of bounds for length %2",[TArg.TaReg(i),TArg.TaMem(l,8)])
 self.a.lea(RDX,x64.mem_base(i,types.lane_count(lane)))
 self.a.alu_rm(x64.ALU_CMP,B64,RDX,x64.mem_base(l,8))
-self.trap_if(x64.CC_A,"index out of bounds")
+self.trap_vals_if(x64.CC_A,"index %1 out of bounds for length %2",[TArg.TaRegAdd(RDX,-1),TArg.TaMem(l,8)])
 self.a.movdqu_load(0,x64.mem_indexed(l,i,scale,off))
 }else if op=="load_buf"{
 // The 16 bytes of the elements from the index on: all inside the buffer.
@@ -5543,10 +5654,10 @@ let size=buf_size(self.f.ty(args[0])).unwrap_or(1)
 let l=self.src(args[0],RCX)
 let i=self.src(args[1],RAX)
 self.a.alu_rm(x64.ALU_CMP,B64,i,x64.mem_base(l,8))
-self.trap_if(x64.CC_AE,"index out of bounds")
+self.trap_vals_if(x64.CC_AE,"index %1 out of bounds for length %2",[TArg.TaReg(i),TArg.TaMem(l,8)])
 self.a.lea(RDX,x64.mem_base(i,16/size))
 self.a.alu_rm(x64.ALU_CMP,B64,RDX,x64.mem_base(l,8))
-self.trap_if(x64.CC_A,"index out of bounds")
+self.trap_vals_if(x64.CC_A,"index %1 out of bounds for length %2",[TArg.TaRegAdd(RDX,-1),TArg.TaMem(l,8)])
 self.a.movdqu_load(0,x64.mem_indexed(l,i,size,16))
 }else if(op=="add"or op=="sub")and not fl{
 // Lanes that overflow trap, as integers do everywhere.
@@ -5582,7 +5693,7 @@ self.a.vop(x64.Vop.VAnd,p,13,14)
 self.a.vmask(p,RAX,13,14)
 self.a.test_rr(B64,RAX,RAX)
 }
-self.trap_if(x64.CC_NE,"integer overflow")
+self.trap_if(x64.CC_NE,overflow_text(lane_int(lane)))
 }else if["add","sub","mul","div","wrap_add","wrap_sub","and","or","xor","min","max"].contains(op){
 self.vload(0,args[0])
 self.vload(1,args[1])
@@ -5690,7 +5801,7 @@ at=x64.mem_base(b,disp+self.imm[args[1]]*w)
 }else{
 let i=self.src(args[1],RCX)
 self.a.alu_ri(x64.ALU_CMP,B64,i,n)
-self.trap_if(x64.CC_AE,"index out of bounds")
+self.trap_vals_if(x64.CC_AE,"index %1 out of bounds for length %2",[TArg.TaReg(i),TArg.TaImm(n)])
 at=x64.mem_indexed(b,i,w,disp)
 }
 let size=if lane==types.Lane.Byte{B8}else if w==4{B32}else{B64}
@@ -5849,7 +5960,7 @@ self.a.bind(tail)
 self.a.alu_rm(x64.ALU_CMP,B64,RDX,x64.mem_base(RSI,8))
 self.a.jcc(x64.CC_GE,done)
 self.a.alu_rm(x64.ALU_ADD,B64,RAX,x64.mem_indexed(RSI,RDX,8,24))
-self.trap_if(x64.CC_O,"integer overflow")
+self.trap_if(x64.CC_O,overflow_text(self.int_of(v)))
 self.a.alu_ri(x64.ALU_ADD,B64,RDX,1)
 self.a.jmp(tail)
 self.a.bind(done)
@@ -6088,10 +6199,10 @@ self.a.bind(back)
 self.a.mov_rr(B64,RCX,RAX)
 let ir=self.src(args[1],RAX)
 self.a.alu_rm(x64.ALU_CMP,B64,ir,x64.mem_base(RCX,8))
-self.trap_if(x64.CC_AE,"index out of bounds")
+self.trap_vals_if(x64.CC_AE,"index %1 out of bounds for length %2",[TArg.TaReg(ir),TArg.TaMem(RCX,8)])
 self.a.lea(RDX,x64.mem_base(ir,16/size))
 self.a.alu_rm(x64.ALU_CMP,B64,RDX,x64.mem_base(RCX,8))
-self.trap_if(x64.CC_A,"index out of bounds")
+self.trap_vals_if(x64.CC_A,"index %1 out of bounds for length %2",[TArg.TaRegAdd(RDX,-1),TArg.TaMem(RCX,8)])
 self.vload(0,args[2])
 self.a.movdqu_store(x64.mem_indexed(RCX,ir,size,16),0)
 self.store(v,RCX)
@@ -6388,7 +6499,7 @@ self.a.cvtss2sd(0,0)
 }
 }else{
 self.a.alu_rm(x64.ALU_ADD,B64,RAX,x64.mem_indexed(RCX,RDX,8,24))
-self.trap_if(x64.CC_O,"integer overflow")
+self.trap_if(x64.CC_O,overflow_text(self.int_of(v)))
 }
 self.a.alu_ri(x64.ALU_ADD,B64,RDX,1)
 self.a.jmp(top)
@@ -6441,7 +6552,7 @@ self.store(v,RAX)
 self.load(RCX,args[0])
 self.load(RAX,args[1])
 self.a.alu_rm(x64.ALU_CMP,B64,RAX,x64.mem_base(RCX,8))
-self.trap_if(x64.CC_AE,"index out of bounds")
+self.trap_vals_if(x64.CC_AE,"index %1 out of bounds for length %2",[TArg.TaReg(RAX),TArg.TaMem(RCX,8)])
 self.a.load(B8,RAX,x64.mem_indexed(RCX,RAX,1,16))
 self.store(v,RAX)
 }
@@ -6654,7 +6765,7 @@ let lr=self.src(args[0],RCX)
 let ir=self.src(args[1],RAX)
 if check{
 self.a.alu_rm(x64.ALU_CMP,B64,ir,x64.mem_base(lr,8))
-self.trap_if(x64.CC_AE,"index out of bounds")
+self.trap_vals_if(x64.CC_AE,"index %1 out of bounds for length %2",[TArg.TaReg(ir),TArg.TaMem(lr,8)])
 }
 // An element of a buffer: read at its size.
 match types.buf_elem(self.f.ty(args[0])){
@@ -6888,7 +6999,8 @@ _=>{}
 }
 }
 fn convert_int(mut self,v:Int,x:Int,src:types.IntTy,dst:types.IntTy){
-let msg="value does not fit in the target type"
+let msg="{if int_signed(src){"%1"}else{"%a"}} does not fit in {types.int_name(dst)}"
+let vals=[TArg.TaReg(RAX)]
 let sb=types.int_bits(src)
 let db=types.int_bits(dst)
 let lossless=if int_signed(src){int_signed(dst)and db>=sb}else{int_hi_bits(dst)>=sb}
@@ -6903,22 +7015,22 @@ self.load(RAX,x)
 if int_signed(src){
 if not int_signed(dst){
 self.a.test_rr(B64,RAX,RAX)
-self.trap_if(x64.CC_S,msg)
+self.trap_vals_if(x64.CC_S,msg,vals)
 }else if db<sb{
 self.a.mov_ri(SCRATCH,int_lo(dst))
 self.a.alu_rr(x64.ALU_CMP,B64,RAX,SCRATCH)
-self.trap_if(x64.CC_L,msg)
+self.trap_vals_if(x64.CC_L,msg,vals)
 }
 if db<64 and(db<sb or not int_signed(dst)){
 self.a.mov_ri(SCRATCH,int_hi(dst))
 self.a.alu_rr(x64.ALU_CMP,B64,RAX,SCRATCH)
-self.trap_if(x64.CC_G,msg)
+self.trap_vals_if(x64.CC_G,msg,vals)
 }
 }else if int_hi_bits(dst)<sb{
 // Unsigned source: only the upper bound can fail.
 self.a.mov_ri(SCRATCH,int_hi(dst))
 self.a.alu_rr(x64.ALU_CMP,B64,RAX,SCRATCH)
-self.trap_if(x64.CC_A,msg)
+self.trap_vals_if(x64.CC_A,msg,vals)
 }
 self.store(v,RAX)
 }
@@ -6966,7 +7078,7 @@ self.a.movq_xr(FSCRATCH,SCRATCH)
 self.a.ucomisd(0,FSCRATCH)
 }
 fn convert_float_int(mut self,v:Int,x:Int,dst:types.IntTy){
-let msg="value does not fit in the target type"
+let msg="a float does not fit in {types.int_name(dst)}"
 self.fload(0,x)
 // Fits after truncation: lo - 1 < x < hi + 1 (NaN fails the first test).
 if types.int_bits(dst)==64 and int_signed(dst){
@@ -8753,11 +8865,11 @@ return err(["error[E0218]: a RISC-V program is a static image with no C library:
 if is_freestanding(target)and g.uses_callbacks{
 return err(["a `freestanding` program has no C library to call it back: `Ptr.of` is for programs with an operating system"])
 }
-let oob=runtime.str_label(mut g.a,mut g.st,"index out of bounds")
-runtime.emit_helpers(mut g.a,g.rt,g.h,oob,target!=TARGET_WINDOWS and not is_freestanding(target))
+let tt=runtime.trap_text(mut g.a,mut g.st)
+runtime.emit_helpers(mut g.a,g.rt,g.h,tt,target!=TARGET_WINDOWS and not is_freestanding(target))
 if g.uses_buf{
 let neg=runtime.str_label(mut g.a,mut g.st,"bad buffer length")
-runtime.emit_buf_helpers(mut g.a,g.rt,g.h,oob,neg)
+runtime.emit_buf_helpers(mut g.a,g.rt,g.h,tt,neg)
 }
 let windows=target==TARGET_WINDOWS
 if g.uses_sys{

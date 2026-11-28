@@ -1069,7 +1069,7 @@ h1.join()-h2.join()
 "#;
 
 /// The ways a program may end in a trap, as helper function and the call that traps.
-const TRAPS: [(&str, &str, &str); 8] = [
+const TRAPS: [(&str, &str, &str); 35] = [
     ("oob", "fn oob(i:Int)->Int{
 let xs=[1,2,3]
 xs[i]
@@ -1103,6 +1103,138 @@ assert a==2
 pow(2,a)
 }
 ", "pw(-1)"),
+    // 6.3b2: one program per kind of trap that names values or a type; every backend must say the same words.
+    ("oob-neg", "fn oobn(i:Int)->Int{
+let xs=[1,2,3]
+xs[i]
+}
+", "oobn(-4)"),
+    ("set", "fn st(i:Int)->Int{
+var xs=[1,2,3]
+xs[i]=9
+xs[0]
+}
+", "st(bnd(5))"),
+    ("insert", "fn ins(i:Int)->Int{
+var xs=[1,2,3]
+xs.insert(i,9)
+xs[0]
+}
+", "ins(bnd(6))"),
+    ("remove", "fn rem(i:Int)->Int{
+var xs=[1,2,3]
+xs.remove(i)
+}
+", "rem(bnd(3))"),
+    ("list-slice", "fn lsl(n:Int)->Int{
+let xs=[1,2,3]
+xs[1..n].len()
+}
+", "lsl(bnd(8))"),
+    ("list-slice-back", "fn lsb(a:Int,b:Int)->Int{
+let xs=[1,2,3]
+xs[a..b].len()
+}
+", "lsb(2,bnd(1))"),
+    ("str-slice-wide", "fn ssw(n:Int)->Str{
+let s=\"é日本\"
+s[1..n]
+}
+", "ssw(bnd(9))"),
+    ("bytes-slice", "fn bsl(n:Int)->Int{
+let b=\"abc\".to_bytes()
+b.slice(0,n).len()
+}
+", "bsl(bnd(9))"),
+    ("byte-at", "fn bat(n:Int)->Int{
+\"abc\".byte_at(n)
+}
+", "bat(bnd(5))"),
+    ("buf-get", "fn bg(n:Int)->Int{
+let b:Buf[U32]=Buf.new(4)
+b[n].to[Int]()
+}
+", "bg(bnd(4))"),
+    ("buf-set", "fn bs(n:Int)->Int{
+var b:Buf[U16]=Buf.new(4)
+b[n]=1
+b[0].to[Int]()
+}
+", "bs(bnd(-1))"),
+    ("buf-copy", "fn bc(n:Int)->Int{
+var b:Buf[U8]=Buf.new(4)
+let c:Buf[U8]=Buf.new(8)
+b.copy_from(n,c,0,3)
+b[0].to[Int]()
+}
+", "bc(bnd(2))"),
+    ("shl", "fn shl(a:Int,b:Int)->Int{
+a<<b
+}
+", "shl(1,bnd(70))"),
+    ("shr-neg", "fn shn(a:Int,b:Int)->Int{
+a>>b
+}
+", "shn(1,bnd(-1))"),
+    ("shl-i32", "fn shi(a:Int,b:Int)->Int{
+let x:I32=a.to[I32]()
+let y:I32=b.to[I32]()
+(x<<y).to[Int]()
+}
+", "shi(1,bnd(40))"),
+    ("overflow-i32", "fn oi(a:Int)->Int{
+let x:I32=a.to[I32]()
+(x+x).to[Int]()
+}
+", "oi(2000000000)"),
+    ("overflow-mul", "fn om(a:Int)->Int{
+a*a
+}
+", "om(5000000000)"),
+    ("overflow-u8", "fn ou(a:Int)->Int{
+let x:U8=a.to[U8]()
+(x-x-1).to[Int]()
+}
+", "ou(bnd(1))"),
+    ("overflow-neg", "fn on(a:Int)->Int{
+-a
+}
+", "on(-9223372036854775807-1)"),
+    ("overflow-u64", "fn o6(a:Int)->Int{
+let x:U64=a.to[U64]()
+(x*x).to[Int]()
+}
+", "o6(4294967296)"),
+    ("convert-i32", "fn ci(a:Int)->I32{
+a.to[I32]()
+}
+", "ci(3000000000)"),
+    ("convert-neg", "fn cn(a:Int)->U64{
+a.to[U64]()
+}
+", "cn(bnd(-1))"),
+    ("convert-u64", "fn cu(a:Int)->Int{
+let x:U64=a.to[U64]()*4
+x.to[Int]()
+}
+", "cu(3000000000000000000)"),
+    ("convert-float", "fn cf(a:Float)->Int{
+a.to[Int]()
+}
+", "cf(1000000000000000000000000000000.0)"),
+    ("unwrap-err", "fn une(r:Res[Int,Str])->Int{
+r.unwrap()
+}
+", "une(err(\"bad\"))"),
+    ("assert-msg", "fn asm(a:Int)->Int{
+assert a==2,\"not two\"
+a
+}
+", "asm(bnd(1))"),
+    ("panic", "fn pan(a:Int)->Int{
+panic(\"went wrong at {a}\")
+}
+", "pan(bnd(3))"),
 ];
 
 pub fn generate(seed: u64) -> Program {
@@ -1174,4 +1306,9 @@ print({c})");
     out.push_str("}
 ");
     Program { source: out, expect }
+}
+
+/// One program per kind of trap (the table above): `(kind, source)`; each prints a line, then traps.
+pub fn trap_programs() -> Vec<(&'static str, String)> {
+    TRAPS.iter().map(|(kind, helper, call)| (*kind, format!("fn bnd(x:Int)->Int{{\nx%1000003\n}}\n{helper}fn main(){{\nprint(\"before the trap\")\nprint({call})\n}}\n"))).collect()
 }

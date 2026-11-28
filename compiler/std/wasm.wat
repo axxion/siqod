@@ -109,6 +109,59 @@
   local.get $msg i64.const 101 call $trap_code
 )
 
+;; A trap that names values: `tpl` (a string) copied to a new string with `%1` `%2` `%3` replaced by the values
+;; as signed numbers and `%a` `%b` `%c` as unsigned ones (the native runtime's `trap_fmt`, the interpreter's words).
+(func $trap_fmt (param $tpl i64) (param $a i64) (param $b i64) (param $c i64)
+  (local $t i32) (local $n i32) (local $i i32) (local $ch i32) (local $k i32) (local $o i32) (local $p i32)
+  (local $neg i32) (local $u i32) (local $x i64) (local $out i64)
+  local.get $tpl i32.wrap_i64 local.set $t
+  local.get $t i64.load offset=8 i32.wrap_i64 local.set $n
+  local.get $n i64.extend_i32_u i64.const 96 i64.add call $alloc_obj local.set $out
+  local.get $out i32.wrap_i64 i32.const 16 i32.add local.set $o
+  block $done
+    loop $top
+      local.get $i local.get $n i32.ge_u br_if $done
+      local.get $t local.get $i i32.add i32.load8_u offset=16 local.set $ch
+      local.get $i i32.const 1 i32.add local.set $i
+      local.get $ch i32.const 37 i32.eq
+      local.get $i local.get $n i32.lt_u
+      i32.and
+      if
+        local.get $t local.get $i i32.add i32.load8_u offset=16 local.set $k
+        local.get $i i32.const 1 i32.add local.set $i
+        local.get $k i32.const 97 i32.ge_u local.set $u
+        local.get $k i32.const 97 i32.const 49 local.get $u select i32.sub local.set $k
+        local.get $b local.get $a local.get $k i32.const 1 i32.eq select local.set $x
+        local.get $c local.get $x local.get $k i32.const 2 i32.eq select local.set $x
+        local.get $u i32.eqz local.get $x i64.const 0 i64.lt_s i32.and local.tee $neg
+        if
+          i64.const 0 local.get $x i64.sub local.set $x
+        end
+        i32.const 232 local.set $p
+        loop $digit
+          local.get $p i32.const 1 i32.sub local.tee $p
+          local.get $x i64.const 10 i64.rem_u i64.const 48 i64.add i64.store8
+          local.get $x i64.const 10 i64.div_u local.tee $x
+          i64.const 0 i64.ne br_if $digit
+        end
+        local.get $neg
+        if
+          local.get $p i32.const 1 i32.sub local.tee $p
+          i32.const 45 i32.store8
+        end
+        local.get $o local.get $p i32.const 232 local.get $p i32.sub call $copy
+        local.get $o i32.const 232 local.get $p i32.sub i32.add local.set $o
+      else
+        local.get $o local.get $ch i32.store8
+        local.get $o i32.const 1 i32.add local.set $o
+      end
+      br $top
+    end
+  end
+  local.get $out i32.wrap_i64 local.get $o local.get $out i32.wrap_i64 i32.const 16 i32.add i32.sub i64.extend_i32_u i64.store offset=8
+  local.get $out call $trap
+)
+
 ;; `bytes` (a multiple of 64 KiB) more memory: the address of the first new byte.
 (func $grow (param $bytes i32) (result i32)
   (local $old i32)
@@ -450,7 +503,7 @@
 (func $byte_at (param $s i64) (param $i i64) (result i64)
   local.get $i local.get $s i32.wrap_i64 i64.load offset=8 i64.ge_u
   if
-    str "index out of bounds" call $trap
+    str "index %1 out of bounds for length %2" local.get $i local.get $s i32.wrap_i64 i64.load offset=8 i64.const 0 call $trap_fmt
   end
   local.get $s i32.wrap_i64 local.get $i i32.wrap_i64 i32.add i64.load8_u offset=16
 )
@@ -479,7 +532,7 @@
     local.get $hi local.get $lo i64.sub i32.wrap_i64
     call $new_str return
   end
-  str "index out of bounds" call $trap
+  str "byte range %1..%2 is not within a text of %3 bytes at character boundaries" local.get $lo local.get $hi local.get $len call $trap_fmt
   unreachable
 )
 
@@ -489,7 +542,7 @@
   local.get $hi local.get $s i32.wrap_i64 local.tee $a i64.load offset=8 i64.gt_u
   i32.or
   if
-    str "index out of bounds" call $trap
+    str "slice %1..%2 out of bounds for length %3" local.get $lo local.get $hi local.get $a i64.load offset=8 call $trap_fmt
   end
   local.get $a i32.const 16 i32.add local.get $lo i32.wrap_i64 i32.add
   local.get $hi local.get $lo i64.sub i32.wrap_i64
@@ -551,7 +604,7 @@
   (local $a i32) (local $k i32) (local $at i32)
   local.get $i local.get $b i32.wrap_i64 local.tee $a i64.load offset=8 i64.ge_u
   if
-    str "index out of bounds" call $trap
+    str "index %1 out of bounds for length %2" local.get $i local.get $a i64.load offset=8 i64.const 0 call $trap_fmt
   end
   local.get $kind i32.wrap_i64 local.set $k
   local.get $a local.get $i i32.wrap_i64 local.get $k i32.const 15 i32.and i32.mul i32.add local.set $at
@@ -587,7 +640,7 @@
   (local $a i32) (local $k i32) (local $at i32)
   local.get $i local.get $b i32.wrap_i64 i64.load offset=8 i64.ge_u
   if
-    str "index out of bounds" call $trap
+    str "index %1 out of bounds for length %2" local.get $i local.get $b i32.wrap_i64 i64.load offset=8 i64.const 0 call $trap_fmt
   end
   local.get $b local.get $size call $buf_unique local.tee $b i32.wrap_i64 local.set $a
   local.get $size i32.wrap_i64 local.set $k
@@ -619,14 +672,16 @@
   local.get $lo local.get $hi i64.gt_u
   local.get $hi local.get $s i64.load offset=8 i64.gt_u
   i32.or
-  local.get $at local.get $a i64.load offset=8 i64.gt_u
-  i32.or
   if
-    str "index out of bounds" call $trap
+    str "slice %1..%2 out of bounds for length %3" local.get $lo local.get $hi local.get $s i64.load offset=8 call $trap_fmt
+  end
+  local.get $at local.get $a i64.load offset=8 i64.gt_u
+  if
+    str "slice %1..%2 out of bounds for length %3" local.get $at local.get $at local.get $hi local.get $lo i64.sub i64.add local.get $a i64.load offset=8 call $trap_fmt
   end
   local.get $hi local.get $lo i64.sub local.get $a i64.load offset=8 local.get $at i64.sub i64.gt_u
   if
-    str "index out of bounds" call $trap
+    str "slice %1..%2 out of bounds for length %3" local.get $at local.get $at local.get $hi local.get $lo i64.sub i64.add local.get $a i64.load offset=8 call $trap_fmt
   end
   local.get $b local.get $size call $buf_unique local.tee $b i32.wrap_i64 local.set $a
   local.get $hi local.get $lo i64.sub local.get $size i64.mul i32.wrap_i64 local.set $n
@@ -689,6 +744,24 @@
   local.get $s
 )
 
+;; The number of code points of the string `s`.
+(func $count_chars (param $s i64) (result i64)
+  (local $a i32) (local $len i32) (local $k i32) (local $n i64)
+  local.get $s i32.wrap_i64 local.tee $a i32.load offset=8 local.set $len
+  block $done
+    loop $top
+      local.get $k local.get $len i32.ge_u br_if $done
+      local.get $a local.get $k call $continuation i32.eqz
+      if
+        local.get $n i64.const 1 i64.add local.set $n
+      end
+      local.get $k i32.const 1 i32.add local.set $k
+      br $top
+    end
+  end
+  local.get $n
+)
+
 ;; Code points lo..hi.
 (func $str_slice (param $s i64) (param $lo i64) (param $hi i64) (result i64)
   (local $a i32) (local $len i32) (local $cur i32) (local $seen i64) (local $start i32)
@@ -726,7 +799,7 @@
     local.get $cur local.get $start i32.sub
     call $new_str return
   end
-  str "index out of bounds" call $trap
+  str "slice %1..%2 out of bounds for length %3" local.get $lo local.get $hi local.get $s call $count_chars call $trap_fmt
   unreachable
 )
 
@@ -740,7 +813,7 @@
   local.get $hi local.get $a i64.load offset=8 i64.gt_u
   i32.or
   if
-    str "index out of bounds" call $trap
+    str "slice %1..%2 out of bounds for length %3" local.get $lo local.get $hi local.get $a i64.load offset=8 call $trap_fmt
   end
   local.get $hi local.get $lo i64.sub i32.wrap_i64 local.set $n
   local.get $n i64.extend_i32_u i64.const 3 i64.shl i64.const 24 i64.add call $alloc_obj local.tee $r
@@ -883,7 +956,7 @@
   (local $a i32) (local $k i32) (local $at i32)
   local.get $i local.get $l i32.wrap_i64 i64.load offset=8 i64.gt_u
   if
-    str "index out of bounds" call $trap
+    str "index %1 out of bounds for length %2" local.get $i local.get $l i32.wrap_i64 i64.load offset=8 i64.const 0 call $trap_fmt
   end
   local.get $l local.get $heap i64.const 1 call $unique local.tee $l
   i32.wrap_i64 local.tee $a i32.load offset=8 local.set $k
@@ -912,7 +985,7 @@
   (local $a i32) (local $k i32) (local $n i32) (local $e i64)
   local.get $i local.get $l i32.wrap_i64 i64.load offset=8 i64.ge_u
   if
-    str "index out of bounds" call $trap
+    str "index %1 out of bounds for length %2" local.get $i local.get $l i32.wrap_i64 i64.load offset=8 i64.const 0 call $trap_fmt
   end
   local.get $l local.get $heap i64.const 0 call $unique local.tee $l
   i32.wrap_i64 local.tee $a local.get $i i32.wrap_i64 local.tee $k i32.const 3 i32.shl i32.add i64.load offset=24 local.set $e
@@ -936,7 +1009,7 @@
   (local $a i32)
   local.get $i local.get $l i32.wrap_i64 local.tee $a i64.load offset=8 i64.ge_u
   if
-    str "index out of bounds" call $trap
+    str "index %1 out of bounds for length %2" local.get $i local.get $a i64.load offset=8 i64.const 0 call $trap_fmt
   end
   local.get $a i64.load i64.const 1 i64.ne
   if
@@ -1001,7 +1074,7 @@
       local.get $s local.get $a i64.load offset=24 local.tee $x i64.add local.set $r
       local.get $s local.get $r i64.xor local.get $x local.get $r i64.xor i64.and i64.const 0 i64.lt_s
       if
-        str "integer overflow" call $trap
+        str "integer overflow: does not fit in Int" call $trap
       end
       local.get $r local.set $s
       local.get $a i32.const 8 i32.add local.set $a
@@ -1026,7 +1099,7 @@
       local.get $s local.get $a i64.load offset=24 local.tee $x i64.add local.set $r
       local.get $s local.get $r i64.xor local.get $x local.get $r i64.xor i64.and i64.const 0 i64.lt_s
       if
-        str "integer overflow" call $trap
+        str "integer overflow: does not fit in Int" call $trap
       end
       local.get $r local.set $s
       local.get $a i32.const 8 i32.add local.set $a
@@ -1080,7 +1153,7 @@
   if
     local.get $y i64.const -9223372036854775808 i64.eq
     if
-      str "integer overflow" call $trap
+      str "integer overflow: does not fit in Int" call $trap
     end
     local.get $r return
   end
@@ -1090,7 +1163,7 @@
   end
   local.get $r local.get $x i64.div_s local.get $y i64.ne
   if
-    str "integer overflow" call $trap
+    str "integer overflow: does not fit in Int" call $trap
   end
   local.get $r
 )
@@ -1104,7 +1177,7 @@
   end
   local.get $r local.get $x i64.div_u local.get $y i64.ne
   if
-    str "integer overflow" call $trap
+    str "integer overflow: does not fit in U64" call $trap
   end
   local.get $r
 )

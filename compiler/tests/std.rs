@@ -230,7 +230,7 @@ pub fn main() !io !panic {
 }
 ");
     assert_eq!(out.status.code(), Some(101));
-    assert_eq!(String::from_utf8_lossy(&out.stderr).lines().next(), Some("error: index out of bounds"));
+    assert_eq!(String::from_utf8_lossy(&out.stderr).lines().next(), Some("error: index 5 out of bounds for length 2"));
 }
 
 /// File and environment operations give the same results natively and on the interpreter.
@@ -560,7 +560,7 @@ fn crashes_end_with_an_error_message_and_exit_code_101() {
     // Ordinary traps still say what happened.
     let out = native("let xs=[1,2,3]\nprint(xs[args().len()+5])\n");
     assert_eq!(out.status.code(), Some(101));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("index out of bounds"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("index 5 out of bounds for length 3"));
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]

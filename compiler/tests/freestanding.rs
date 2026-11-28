@@ -97,7 +97,7 @@ fn freestanding_limits_and_failures() {
     assert_eq!(status, 101);
     // The numbers of the closures count those of the library before them (they change when the library's do).
     let named = out.lines().nth(2).unwrap_or("");
-    assert!(out.starts_with("spawned\nerror: index out of bounds\n  in main.closure") && named.starts_with("  in main.closure") && named.ends_with(" at t.sq:5") && named.matches(".closure").count() == 2, "{out}");
+    assert!(out.starts_with("spawned\nerror: index 3 out of bounds for length 0\n  in main.closure") && named.starts_with("  in main.closure") && named.ends_with(" at t.sq:5") && named.matches(".closure").count() == 2, "{out}");
     let (status, out) = boot(&build(include_str!("cli/run/task_deadlock.sq"), false));
     assert_eq!((status, out.as_str()), (101, "waiting\nerror: deadlock: every task is waiting\n  in task.Channel.recv[Int]\n  in main at t.sq:4\n"));
     // `io.write` has no newline and `proc.exit` ends the entry with its status; standard input is refused.

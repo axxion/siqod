@@ -595,7 +595,7 @@ fn apps_log_what_programs_print() {
                 }
             } else if status == "exit 101" {
                 assert_eq!(out, ["before"]);
-                assert_eq!(err.first().map(String::as_str), Some("error: index out of bounds"), "{abi} {name}: {err:?}");
+                assert_eq!(err.first().map(String::as_str), Some("error: index 5 out of bounds for length 2"), "{abi} {name}: {err:?}");
                 assert!(err.len() > 1 && err[1..].iter().all(|l| l.starts_with("  in ")), "{abi} {name}: {err:?}");
             } else {
                 assert_eq!(err.first().map(String::as_str), Some("error: memory leaked: objects are still alive at exit"), "{abi} {name}: {err:?}");

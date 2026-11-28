@@ -83,7 +83,7 @@ fn traps_report_and_exit_101() {
     assert_eq!(code, 101);
     assert_eq!(out, "");
     // The call trace names each function with the line; `add` is inlined into `main` and keeps its frame.
-    assert_eq!(err.trim().replace("\r\n", "\n"), trap_text("error: integer overflow", &["add at overflow.sq:2", "main at overflow.sq:5"]));
+    assert_eq!(err.trim().replace("\r\n", "\n"), trap_text("error: integer overflow: does not fit in U8", &["add at overflow.sq:2", "main at overflow.sq:5"]));
     let (code, _, err) = run("assert", "pub fn main() !panic {\n    assert 1 + 1 == 3, \"math is broken\"\n}\n");
     assert_eq!((code, err.trim().replace("\r\n", "\n").as_str()), (101, trap_text("error: assertion failed: math is broken
   expression: 1 + 1 == 3
@@ -101,7 +101,7 @@ fn traps_print_a_call_trace_with_lines() {
     let src = "fn down(n: Int, xs: List[Int]) -> Int {\n    if n == 0 {\n        return xs[5]\n    }\n    down(n - 1, xs) + 1\n}\npub fn main() {\n    let _x = down(2, [1])\n}\n";
     let (code, _, err) = run("deep", src);
     assert_eq!(code, 101);
-    assert_eq!(err.trim().replace("\r\n", "\n"), trap_text("error: index out of bounds", &["down at deep.sq:3", "down at deep.sq:5", "down at deep.sq:5", "main at deep.sq:8"]));
+    assert_eq!(err.trim().replace("\r\n", "\n"), trap_text("error: index 5 out of bounds for length 1", &["down at deep.sq:3", "down at deep.sq:5", "down at deep.sq:5", "main at deep.sq:8"]));
 }
 
 /// A crash caught by the handler prints the trace from the faulting function (without a line: the
@@ -479,7 +479,7 @@ fn thread_count_and_traps_on_threads() {
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
     let (code, _, err) = run("threads_trap", "use std.task\nfn pick(xs: List[Int], i: Int) -> Int {\n    xs[i]\n}\npub fn main() {\n    let xs = [1, 2]\n    let h = task.sys_thread(own |_t| pick(xs, 5))\n    let _r: Int = task.sys_thread_join(h)\n}\n");
     assert_eq!(code, 101, "{err}");
-    assert!(err.replace("\r\n", "\n").starts_with("error: index out of bounds\n  in pick at threads_trap.sq:3\n"), "{err}");
+    assert!(err.replace("\r\n", "\n").starts_with("error: index 5 out of bounds for length 2\n  in pick at threads_trap.sq:3\n"), "{err}");
 }
 
 /// Native tasks run in the interpreter's order, with the same output and no leaks.
@@ -971,18 +971,18 @@ fn arithmetic_with_constants_and_fused_branches() {
 #[test]
 fn arithmetic_traps_keep_their_messages() {
     let cases: [(&str, &str, &str); 12] = [
-        ("add64", "fn f(a: Int) -> Int {\n    a + 1\n}\npub fn main() {\n    let _x = f(9223372036854775807)\n}\n", "integer overflow"),
-        ("addu64", "fn f(a: U64) -> U64 {\n    a + 1\n}\npub fn main() {\n    let _x = f(18446744073709551615)\n}\n", "integer overflow"),
-        ("sub8", "fn f(a: I8) -> I8 {\n    a - 100\n}\npub fn main() {\n    let _x = f(-100)\n}\n", "integer overflow"),
-        ("mulconst", "fn f(a: Int) -> Int {\n    3 * a\n}\npub fn main() {\n    let _x = f(4611686018427387904)\n}\n", "integer overflow"),
-        ("mul32", "fn f(a: I32, b: I32) -> I32 {\n    a * b\n}\npub fn main() {\n    let _x = f(65536, 65536)\n}\n", "integer overflow"),
-        ("neg", "fn f(a: Int) -> Int {\n    -a\n}\npub fn main() {\n    let _x = f(-9223372036854775807 - 1)\n}\n", "integer overflow"),
+        ("add64", "fn f(a: Int) -> Int {\n    a + 1\n}\npub fn main() {\n    let _x = f(9223372036854775807)\n}\n", "integer overflow: does not fit in Int"),
+        ("addu64", "fn f(a: U64) -> U64 {\n    a + 1\n}\npub fn main() {\n    let _x = f(18446744073709551615)\n}\n", "integer overflow: does not fit in U64"),
+        ("sub8", "fn f(a: I8) -> I8 {\n    a - 100\n}\npub fn main() {\n    let _x = f(-100)\n}\n", "integer overflow: does not fit in I8"),
+        ("mulconst", "fn f(a: Int) -> Int {\n    3 * a\n}\npub fn main() {\n    let _x = f(4611686018427387904)\n}\n", "integer overflow: does not fit in Int"),
+        ("mul32", "fn f(a: I32, b: I32) -> I32 {\n    a * b\n}\npub fn main() {\n    let _x = f(65536, 65536)\n}\n", "integer overflow: does not fit in I32"),
+        ("neg", "fn f(a: Int) -> Int {\n    -a\n}\npub fn main() {\n    let _x = f(-9223372036854775807 - 1)\n}\n", "integer overflow: does not fit in Int"),
         ("divzero", "fn f(a: Int, b: Int) -> Int {\n    a / b\n}\npub fn main() {\n    let _x = f(1, 0)\n}\n", "division by zero"),
         ("remzero", "fn f(a: Int) -> Int {\n    a % 0\n}\npub fn main() {\n    let _x = f(1)\n}\n", "division by zero"),
-        ("divmin", "fn f(a: Int, b: Int) -> Int {\n    a / b\n}\npub fn main() {\n    let _x = f(-9223372036854775807 - 1, -1)\n}\n", "integer overflow"),
-        ("shift", "fn f(a: Int, b: Int) -> Int {\n    a << b\n}\npub fn main() {\n    let _x = f(1, 64)\n}\n", "shift amount out of range"),
-        ("shiftconst", "fn f(a: Int) -> Int {\n    a >> 70\n}\npub fn main() {\n    let _x = f(1)\n}\n", "shift amount out of range"),
-        ("index", "fn f(xs: List[Int], i: Int) -> Int {\n    xs[i]\n}\npub fn main() {\n    let _x = f([1, 2], 2)\n}\n", "index out of bounds"),
+        ("divmin", "fn f(a: Int, b: Int) -> Int {\n    a / b\n}\npub fn main() {\n    let _x = f(-9223372036854775807 - 1, -1)\n}\n", "integer overflow: does not fit in Int"),
+        ("shift", "fn f(a: Int, b: Int) -> Int {\n    a << b\n}\npub fn main() {\n    let _x = f(1, 64)\n}\n", "shift by 64 is out of range for a 64-bit integer"),
+        ("shiftconst", "fn f(a: Int) -> Int {\n    a >> 70\n}\npub fn main() {\n    let _x = f(1)\n}\n", "shift by 70 is out of range for a 64-bit integer"),
+        ("index", "fn f(xs: List[Int], i: Int) -> Int {\n    xs[i]\n}\npub fn main() {\n    let _x = f([1, 2], 2)\n}\n", "index 2 out of bounds for length 2"),
     ];
     for (name, src, msg) in cases {
         let (code, out, err) = run(name, src);
@@ -1004,9 +1004,9 @@ fn inline_list_and_reference_count_paths() {
 #[test]
 fn inline_set_out_of_range_traps() {
     let (code, _, err) = run("set-oob", "fn f(xs: List[Int], i: Int) -> List[Int] {\n    var ys = xs\n    ys.set(i, 1)\n    ys\n}\npub fn main() {\n    let _x = f([1, 2, 3], 3)\n}\n");
-    assert_eq!((code, err.trim()), (101, "error: index out of bounds"));
+    assert_eq!((code, err.trim()), (101, "error: index 3 out of bounds for length 3"));
     let (code, _, err) = run("set-neg", "fn f(xs: List[Int], i: Int) -> List[Int] {\n    var ys = xs\n    ys.set(i, 1)\n    ys\n}\npub fn main() {\n    let _x = f([1, 2, 3], -1)\n}\n");
-    assert_eq!((code, err.trim()), (101, "error: index out of bounds"));
+    assert_eq!((code, err.trim()), (101, "error: index -1 out of bounds for length 3"));
 }
 
 #[test]
@@ -1171,24 +1171,24 @@ fn windows_window_procedure_and_com_vtable() {
 #[test]
 fn packed_buffers_trap_out_of_bounds() {
     let cases: [(&str, &str, &str); 12] = [
-        ("get", "let b: Buf[U16] = Buf.new(4)\n    let _x = b[at(4)]", "index out of bounds"),
-        ("get-neg", "let b: Buf[U16] = Buf.new(4)\n    let _x = b[at(-1)]", "index out of bounds"),
-        ("set", "var b: Buf[U32] = Buf.new(4)\n    b[at(4)] = 1", "index out of bounds"),
-        ("set-neg", "var b: Buf[F32] = Buf.new(4)\n    b[at(-1)] = 1.5", "index out of bounds"),
-        ("set-shared", "var b: Buf[U8] = Buf.new(4)\n    let c = b\n    b[at(4)] = 1\n    let _x = c[0]", "index out of bounds"),
-        ("set-float-shared", "var b: Buf[Float] = Buf.new(4)\n    let c = b\n    b[at(9)] = 1.5\n    let _x = c[0]", "index out of bounds"),
+        ("get", "let b: Buf[U16] = Buf.new(4)\n    let _x = b[at(4)]", "index 4 out of bounds for length 4"),
+        ("get-neg", "let b: Buf[U16] = Buf.new(4)\n    let _x = b[at(-1)]", "index -1 out of bounds for length 4"),
+        ("set", "var b: Buf[U32] = Buf.new(4)\n    b[at(4)] = 1", "index 4 out of bounds for length 4"),
+        ("set-neg", "var b: Buf[F32] = Buf.new(4)\n    b[at(-1)] = 1.5", "index -1 out of bounds for length 4"),
+        ("set-shared", "var b: Buf[U8] = Buf.new(4)\n    let c = b\n    b[at(4)] = 1\n    let _x = c[0]", "index 4 out of bounds for length 4"),
+        ("set-float-shared", "var b: Buf[Float] = Buf.new(4)\n    let c = b\n    b[at(9)] = 1.5\n    let _x = c[0]", "index 9 out of bounds for length 4"),
         ("new", "let b: Buf[U8] = Buf.new(at(-1))\n    let _x = b.len()", "bad buffer length"),
-        ("slice", "let b: Buf[I32] = Buf.new(4)\n    let _x = b[at(2)..5]", "index out of bounds"),
-        ("slice-back", "let b: Buf[I32] = Buf.new(4)\n    let _x = b[at(3)..2]", "index out of bounds"),
-        ("copy-src", "var b: Buf[U8] = Buf.new(4)\n    let c: Buf[U8] = Buf.new(2)\n    b.copy_from(0, c, 1, at(3))", "index out of bounds"),
-        ("copy-dst", "var b: Buf[U8] = Buf.new(4)\n    let c: Buf[U8] = Buf.new(8)\n    b.copy_from(at(2), c, 0, 3)", "index out of bounds"),
-        ("store16", "var b: Buf[U32] = Buf.new(7)\n    b.store16(at(4), U8x16.splat(1))", "index out of bounds"),
+        ("slice", "let b: Buf[I32] = Buf.new(4)\n    let _x = b[at(2)..5]", "slice 2..5 out of bounds for length 4"),
+        ("slice-back", "let b: Buf[I32] = Buf.new(4)\n    let _x = b[at(3)..2]", "slice 3..2 out of bounds for length 4"),
+        ("copy-src", "var b: Buf[U8] = Buf.new(4)\n    let c: Buf[U8] = Buf.new(2)\n    b.copy_from(0, c, 1, at(3))", "slice 1..3 out of bounds for length 2"),
+        ("copy-dst", "var b: Buf[U8] = Buf.new(4)\n    let c: Buf[U8] = Buf.new(8)\n    b.copy_from(at(2), c, 0, 3)", "slice 2..5 out of bounds for length 4"),
+        ("store16", "var b: Buf[U32] = Buf.new(7)\n    b.store16(at(4), U8x16.splat(1))", "index 7 out of bounds for length 7"),
     ];
     for (name, body, msg) in cases {
         let src = format!("fn at(i: Int) -> Int {{\n    i\n}}\npub fn main() {{\n    {body}\n}}\n");
         let src: &'static str = Box::leak(src.into_boxed_str());
         let trap = common::interp(src).expect_err(name);
-        assert!(trap.contains(msg) || (msg == "index out of bounds" && trap.contains("out of bounds")), "{name}: the interpreter said {trap}");
+        assert_eq!(trap, msg, "{name}: the interpreter said {trap}");
         let (code, _, err) = run(name, src);
         assert_eq!((code, err.lines().next().unwrap_or("")), (101, format!("error: {msg}").as_str()), "{name}");
     }

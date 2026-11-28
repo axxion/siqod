@@ -167,7 +167,7 @@ fn main() {
     let (o, dir) = profile("trap.sq", src, &["--json"]);
     // The program's status; the profile of what it did before.
     assert_eq!(o.status, 101, "{}{}", o.stdout, o.stderr);
-    assert!(o.stderr.contains("index out of bounds") && o.stderr.contains("the program ended with status 101"), "{}", o.stderr);
+    assert!(o.stderr.contains("out of bounds for length") && o.stderr.contains("the program ended with status 101"), "{}", o.stderr);
     let doc = json_of(&o);
     let busy = function(&doc, "busy").unwrap_or_else(|| panic!("no busy in {doc:?}"));
     assert!(num(busy, "self_pct") > 80.0 && num(&doc, "samples") >= 20.0, "{doc:?}");

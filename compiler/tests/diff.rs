@@ -39,7 +39,8 @@ fn qemu_aarch64() -> bool {
     cfg!(target_os = "linux") && Command::new("qemu-aarch64").arg("--version").output().is_ok_and(|o| o.status.success())
 }
 
-/// What a run came to: the output, the status, and the message of a trap.
+/// What a run came to: the output (standard output only), the status, and the message of a trap (read from standard
+/// error, so a trap that went to the wrong stream is an empty message here and a difference).
 #[derive(PartialEq, Debug, Clone)]
 struct Outcome {
     stdout: String,
@@ -47,10 +48,10 @@ struct Outcome {
     trap: String,
 }
 
-/// Does a backend's outcome agree with the interpreter's? Output and status always; the words of a trap only between
-/// the interpreters (the native code and wasm name a trap in fewer words, see `docs/tasks.md` 6.3b).
-fn agree(name: &str, got: &Outcome, reference: &Outcome) -> bool {
-    got.stdout == reference.stdout && got.status == reference.status && (!name.starts_with("interpreter") || got.trap == reference.trap)
+/// Does a backend's outcome agree with the interpreter's? Output, status and the words of a trap, the values in
+/// them included (`index 5 out of bounds for length 3`, 6.3b2), on every backend.
+fn agree(_name: &str, got: &Outcome, reference: &Outcome) -> bool {
+    got == reference
 }
 
 fn outcome(o: &Out) -> Outcome {
@@ -182,6 +183,79 @@ fn random_programs_agree_on_every_backend() {
     let first = env_num("SIQ_DIFF_SEED", 1);
     let findings = check_seeds(first, count);
     assert!(findings.is_empty(), "{} of {count} programs differ between backends:\n{}", findings.len(), findings.join("\n"));
+}
+
+/// The words every backend says for each kind of trap (6.3b2): the interpreter, native code (with and without the
+/// optimizer), wasm and AArch64 where they run. A new kind in `progen` needs its words here.
+const TRAP_WORDS: [(&str, &str); 35] = [
+    ("oob", "index 7 out of bounds for length 3"),
+    ("divz", "division by zero"),
+    ("unwrap", "called `unwrap` on `none`"),
+    ("overflow", "integer overflow: does not fit in Int"),
+    ("narrow", "300 does not fit in U8"),
+    ("slice", "slice 0..9 out of bounds for length 3"),
+    ("assert", "assertion failed: a == 2"),
+    ("pow", "requires #1 of `pow` failed"),
+    ("oob-neg", "index -4 out of bounds for length 3"),
+    ("set", "index 5 out of bounds for length 3"),
+    ("insert", "index 6 out of bounds for length 3"),
+    ("remove", "index 3 out of bounds for length 3"),
+    ("list-slice", "slice 1..8 out of bounds for length 3"),
+    ("list-slice-back", "slice 2..1 out of bounds for length 3"),
+    ("str-slice-wide", "slice 1..9 out of bounds for length 3"),
+    ("bytes-slice", "slice 0..9 out of bounds for length 3"),
+    ("byte-at", "index 5 out of bounds for length 3"),
+    ("buf-get", "index 4 out of bounds for length 4"),
+    ("buf-set", "index -1 out of bounds for length 4"),
+    ("buf-copy", "slice 2..5 out of bounds for length 4"),
+    ("shl", "shift by 70 is out of range for a 64-bit integer"),
+    ("shr-neg", "shift by -1 is out of range for a 64-bit integer"),
+    ("shl-i32", "shift by 40 is out of range for a 32-bit integer"),
+    ("overflow-i32", "integer overflow: does not fit in I32"),
+    ("overflow-mul", "integer overflow: does not fit in Int"),
+    ("overflow-u8", "integer overflow: does not fit in U8"),
+    ("overflow-neg", "integer overflow: does not fit in Int"),
+    ("overflow-u64", "integer overflow: does not fit in U64"),
+    ("convert-i32", "3000000000 does not fit in I32"),
+    ("convert-neg", "-1 does not fit in U64"),
+    ("convert-u64", "12000000000000000000 does not fit in Int"),
+    ("convert-float", "a float does not fit in Int"),
+    ("unwrap-err", "called `unwrap` on an error"),
+    ("assert-msg", "assertion failed: not two"),
+    ("panic", "went wrong at 3"),
+];
+
+#[test]
+fn every_kind_of_trap_says_the_same_words_on_every_backend() {
+    let programs = progen::trap_programs();
+    assert_eq!(programs.len(), TRAP_WORDS.len(), "a kind of trap without its words (or the other way round)");
+    let wasm = wasm_runtime();
+    let arm = qemu_aarch64();
+    let kinds: Vec<(&str, String)> = programs;
+    let findings: Vec<String> = parallel(&kinds, |(kind, source)| {
+        let want = TRAP_WORDS.iter().find(|(k, _)| k == kind).map(|(_, w)| *w).unwrap_or_else(|| panic!("no words for {kind}"));
+        let dir = common::scratch(&format!("trapkind-{kind}"));
+        std::fs::write(dir.join("p.sq"), source).unwrap();
+        let all = run_all(&dir, &wasm, arm);
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut problems = vec![];
+        for (name, r) in &all {
+            match r {
+                Err(e) => problems.push(format!("{kind}: {name}: {e}")),
+                Ok(o) => {
+                    let got = Outcome { stdout: o.stdout.replace("\r\n", "\n"), ..o.clone() };
+                    if (got.status, got.stdout.as_str(), got.trap.as_str()) != (101, "before the trap\n", want) {
+                        problems.push(format!("{kind}: {name}: status {}, output {:?}, trap {:?}; wanted 101, the line before the trap and {want:?}", got.status, got.stdout, got.trap));
+                    }
+                }
+            }
+        }
+        problems
+    })
+    .into_iter()
+    .flatten()
+    .collect();
+    assert!(findings.is_empty(), "{}", findings.join("\n"));
 }
 
 #[test]

@@ -132,11 +132,11 @@ fn programs_run_on_macos_like_on_the_interpreter() {
         match trap {
             None => assert_eq!(native.status.code(), Some(0), "{name}: {}", String::from_utf8_lossy(&native.stderr)),
             Some(msg) => {
-                // The interpreter words some messages with the values (`index 7 out of bounds for length 3`).
+                // The same words as the interpreter's, values included (`index 7 out of bounds for length 3`).
                 assert_eq!(native.status.code(), Some(101), "{name}: exit status");
                 // The message, then the call trace (`  in NAME at FILE:LINE`).
                 let err = String::from_utf8_lossy(&native.stderr).trim_end().to_string();
-                assert!(err.starts_with("error: ") && err.lines().skip(1).all(|l| l.starts_with("  in ")), "{name}: trap `{err}`, interpreter `{msg}`");
+                assert!(err.lines().next() == Some(format!("error: {msg}").as_str()) && err.lines().skip(1).all(|l| l.starts_with("  in ")), "{name}: trap `{err}`, interpreter `{msg}`");
             }
         }
         compared += 1;

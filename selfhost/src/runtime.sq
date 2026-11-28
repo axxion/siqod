@@ -211,9 +211,22 @@ pub buf_set_f64:Int
 // (rdi: buffer, rsi: at, rdx: source, rcx: lo, r8: hi, r9: element size) -> the buffer (made unique) with
 // source[lo..hi] copied to at; traps when out of bounds
 pub buf_copy:Int
+// The words of a trap with values: (rdi: a template string, rsi, rdx, rcx: values) never returns. `%1` `%2` `%3`
+// in the template stand for the values as signed numbers, `%a` `%b` `%c` as unsigned ones. It allocates and
+// formats the message out of line, then ends in `trap`; the code that reaches it has nothing to do for it.
+pub trap_fmt:Int
+}
+// The templates of the traps that name their values; the same words as the interpreter's (`interp.sq`).
+pub struct TrapText{
+pub index:Int
+pub slice:Int
+pub bytes:Int
+}
+pub fn trap_text(mut a:x64.Asm,mut st:Strings)->TrapText{
+TrapText{index:str_label(mut a,mut st,"index %1 out of bounds for length %2"),slice:str_label(mut a,mut st,"slice %1..%2 out of bounds for length %3"),bytes:str_label(mut a,mut st,"byte range %1..%2 is not within a text of %3 bytes at character boundaries")}
 }
 pub fn new_helpers(mut a:x64.Asm)->Helpers{
-Helpers{show_int:a.new_label(),show_char:a.new_label(),str_eq:a.new_label(),concat:a.new_label(),list_push:a.new_label(),unique:a.new_label(),insert:a.new_label(),remove:a.new_label(),set:a.new_label(),str_cmp:a.new_label(),zalloc:a.new_label(),to_c:a.new_label(),from_c:a.new_label(),byte_slice:a.new_label(),str_slice:a.new_label(),list_slice:a.new_label(),list_eq:a.new_label(),bytes_slice:a.new_label(),bytes_of:a.new_label(),buf_new:a.new_label(),buf_unique:a.new_label(),buf_set:a.new_label(),buf_set_f32:a.new_label(),buf_set_f64:a.new_label(),buf_copy:a.new_label()}
+Helpers{show_int:a.new_label(),show_char:a.new_label(),str_eq:a.new_label(),concat:a.new_label(),list_push:a.new_label(),unique:a.new_label(),insert:a.new_label(),remove:a.new_label(),set:a.new_label(),str_cmp:a.new_label(),zalloc:a.new_label(),to_c:a.new_label(),from_c:a.new_label(),byte_slice:a.new_label(),str_slice:a.new_label(),list_slice:a.new_label(),list_eq:a.new_label(),bytes_slice:a.new_label(),bytes_of:a.new_label(),buf_new:a.new_label(),buf_unique:a.new_label(),buf_set:a.new_label(),buf_set_f32:a.new_label(),buf_set_f64:a.new_label(),buf_copy:a.new_label(),trap_fmt:a.new_label()}
 }
 // Static string objects, laid out like heap strings: `[rc = -1 | len | bytes]`.
 pub struct Strings{
@@ -279,9 +292,114 @@ a.load(B8,R8,m)
 a.alu_ri(x64.ALU_AND,B64,R8,0xC0)
 a.alu_ri(x64.ALU_CMP,B64,R8,0x80)
 }
-fn trap_oob(mut a:x64.Asm,rt:Runtime,oob:Int){
-a.lea(RDI,x64.Mem.MLabel(oob))
-a.call(rt.trap)
+// The trap of `tpl` with the values already in rsi, rdx and rcx.
+fn trap_with(mut a:x64.Asm,h:Helpers,tpl:Int){
+a.lea(RDI,x64.Mem.MLabel(tpl))
+a.call(h.trap_fmt)
+}
+// A range `lo..hi` (rsi, rdx) out of the bounds of the object in rdi: its length at +8.
+fn trap_slice(mut a:x64.Asm,h:Helpers,tpl:Int){
+a.load(B64,RCX,x64.mem_base(RDI,8))
+trap_with(mut a,h,tpl)
+}
+// trap_fmt (see `Helpers.trap_fmt`): the template's bytes copied to a new string, `%1`... replaced by the values.
+fn emit_trap_fmt(mut a:x64.Asm,rt:Runtime,at:Int){
+a.align(16,0xCC)
+a.bind(at)
+// Frame: [rsp] [rsp+8] [rsp+16] the values, [rsp+24] the template, [rsp+32 .. 64) digits, [rsp+64] the string.
+a.alu_ri(x64.ALU_SUB,B64,RSP,88)
+a.store(B64,x64.mem_base(RSP,0),RSI)
+a.store(B64,x64.mem_base(RSP,8),RDX)
+a.store(B64,x64.mem_base(RSP,16),RCX)
+a.store(B64,x64.mem_base(RSP,24),RDI)
+a.load(B64,RDI,x64.mem_base(RDI,8))
+a.alu_ri(x64.ALU_ADD,B64,RDI,96)
+a.call(rt.alloc)
+a.store_imm(B64,x64.mem_base(RAX,0),1)
+a.store(B64,x64.mem_base(RSP,64),RAX)
+a.load(B64,R8,x64.mem_base(RSP,24))
+a.load(B64,R9,x64.mem_base(R8,8))
+a.alu_ri(x64.ALU_ADD,B64,R8,16)
+a.lea(R10,x64.mem_base(RAX,16))
+let top=a.new_label()
+let done=a.new_label()
+let plain=a.new_label()
+let sel=a.new_label()
+let unsigned=a.new_label()
+let digit=a.new_label()
+let copy=a.new_label()
+let copied=a.new_label()
+let positive=a.new_label()
+a.bind(top)
+a.test_rr(B64,R9,R9)
+a.jcc(x64.CC_E,done)
+a.load(B8,RCX,x64.mem_base(R8,0))
+a.alu_ri(x64.ALU_ADD,B64,R8,1)
+a.alu_ri(x64.ALU_SUB,B64,R9,1)
+a.alu_ri(x64.ALU_CMP,B64,RCX,37)
+a.jcc(x64.CC_NE,plain)
+a.test_rr(B64,R9,R9)
+a.jcc(x64.CC_E,plain)
+// `%` and a selector: 1 2 3 are signed values 0 to 2, a b c unsigned ones.
+a.load(B8,RCX,x64.mem_base(R8,0))
+a.alu_ri(x64.ALU_ADD,B64,R8,1)
+a.alu_ri(x64.ALU_SUB,B64,R9,1)
+a.mov_ri(RSI,0)
+a.mov_ri(R11,0)
+a.alu_ri(x64.ALU_CMP,B64,RCX,97)
+a.jcc(x64.CC_B,sel)
+a.mov_ri(R11,1)
+a.alu_ri(x64.ALU_SUB,B64,RCX,48)
+a.bind(sel)
+a.alu_ri(x64.ALU_SUB,B64,RCX,49)
+a.load(B64,RAX,x64.mem_indexed(RSP,RCX,8,0))
+a.test_rr(B64,R11,R11)
+a.jcc(x64.CC_NE,unsigned)
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_NS,unsigned)
+a.mov_ri(RSI,1)
+// i64::MIN negates to itself, which is the right magnitude when divided unsigned.
+a.unary(x64.UN_NEG,B64,RAX)
+a.bind(unsigned)
+a.lea(R11,x64.mem_base(RSP,64))
+a.mov_ri(RCX,10)
+a.bind(digit)
+a.mov_ri(RDX,0)
+a.unary(x64.UN_DIV,B64,RCX)
+a.alu_ri(x64.ALU_ADD,B64,RDX,48)
+a.alu_ri(x64.ALU_SUB,B64,R11,1)
+a.store(B8,x64.mem_base(R11,0),RDX)
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_NE,digit)
+a.test_rr(B64,RSI,RSI)
+a.jcc(x64.CC_E,positive)
+a.alu_ri(x64.ALU_SUB,B64,R11,1)
+a.mov_ri(RDX,45)
+a.store(B8,x64.mem_base(R11,0),RDX)
+a.bind(positive)
+a.lea(RDI,x64.mem_base(RSP,64))
+a.bind(copy)
+a.alu_rr(x64.ALU_CMP,B64,R11,RDI)
+a.jcc(x64.CC_AE,copied)
+a.load(B8,RDX,x64.mem_base(R11,0))
+a.store(B8,x64.mem_base(R10,0),RDX)
+a.alu_ri(x64.ALU_ADD,B64,R10,1)
+a.alu_ri(x64.ALU_ADD,B64,R11,1)
+a.jmp(copy)
+a.bind(copied)
+a.jmp(top)
+a.bind(plain)
+a.store(B8,x64.mem_base(R10,0),RCX)
+a.alu_ri(x64.ALU_ADD,B64,R10,1)
+a.jmp(top)
+a.bind(done)
+a.load(B64,RDI,x64.mem_base(RSP,64))
+a.mov_rr(B64,RDX,R10)
+a.alu_rr(x64.ALU_SUB,B64,RDX,RDI)
+a.alu_ri(x64.ALU_SUB,B64,RDX,16)
+a.store(B64,x64.mem_base(RDI,8),RDX)
+a.alu_ri(x64.ALU_ADD,B64,RSP,88)
+a.jmp(rt.trap)
 }
 // Lead byte: (cp >> shift) | tag.
 fn show_lead(mut a:x64.Asm,shift:Int,tag:Int){
@@ -422,21 +540,22 @@ a.bind(done)
 // Emit the helpers. Each is entered with rsp 8 mod 16 and keeps its calls aligned.
 // `oob` is the out-of-bounds message.
 // Emit the shared helpers; `remap`: lists grow with `mremap` (Linux and macOS).
-pub fn emit_helpers(mut a:x64.Asm,rt:Runtime,h:Helpers,oob:Int,remap:Bool){
+pub fn emit_helpers(mut a:x64.Asm,rt:Runtime,h:Helpers,tt:TrapText,remap:Bool){
+emit_trap_fmt(mut a,rt,h.trap_fmt)
 emit_show_int(mut a,rt,h.show_int)
 emit_show_char(mut a,rt,h.show_char)
 emit_str_eq(mut a,h.str_eq)
 emit_concat(mut a,rt,h.concat)
 emit_list_push(mut a,rt,h.list_push,remap)
-emit_list_helpers(mut a,rt,h,oob)
+emit_list_helpers(mut a,rt,h,tt)
 emit_c_helpers(mut a,rt,h)
-emit_slices(mut a,rt,h,oob)
+emit_slices(mut a,rt,h,tt)
 emit_list_eq(mut a,h)
 emit_cold_dups(mut a)
 }
 // The helpers of `Buf[T]`: `[count | len | elements]`, the elements packed at their size and the memory rounded
 // up to whole words (so copies go a word at a time). `oob` and `neg` are the trap messages.
-pub fn emit_buf_helpers(mut a:x64.Asm,rt:Runtime,h:Helpers,oob:Int,neg:Int){
+pub fn emit_buf_helpers(mut a:x64.Asm,rt:Runtime,h:Helpers,tt:TrapText,neg:Int){
 a.align(16,0xCC)
 a.bind(h.buf_new)
 {
@@ -539,7 +658,7 @@ a.alu_ri(x64.ALU_SUB,B64,RSP,40)
 a.store(B64,x64.mem_base(RSP,8),RSI)
 a.store(B64,x64.mem_base(RSP,16),RDX)
 a.store(B64,x64.mem_base(RSP,24),RCX)
-bounds(mut a,rt,oob,RDI,RSI,false)
+bounds(mut a,h,tt,RDI,RSI,false)
 a.mov_rr(B64,RSI,RCX)
 a.call(h.buf_unique)
 a.load(B64,RDX,x64.mem_base(RSP,8))
@@ -570,6 +689,7 @@ a.bind(h.buf_copy)
 {
 // Frame: [rsp] the buffer, [rsp+8] at, [rsp+16] source, [rsp+24] lo, [rsp+32] hi, [rsp+40] size.
 let bad=a.new_label()
+let bad_src=a.new_label()
 let back=a.new_label()
 let words=a.new_label()
 let tail=a.new_label()
@@ -583,9 +703,9 @@ a.store(B64,x64.mem_base(RSP,32),R8)
 a.store(B64,x64.mem_base(RSP,40),R9)
 // 0 <= lo <= hi <= source.len, 0 <= at, hi - lo <= len - at (unsigned comparisons catch negative values).
 a.alu_rr(x64.ALU_CMP,B64,RCX,R8)
-a.jcc(x64.CC_A,bad)
+a.jcc(x64.CC_A,bad_src)
 a.alu_rm(x64.ALU_CMP,B64,R8,x64.mem_base(RDX,8))
-a.jcc(x64.CC_A,bad)
+a.jcc(x64.CC_A,bad_src)
 a.load(B64,RAX,x64.mem_base(RDI,8))
 a.alu_rr(x64.ALU_CMP,B64,RSI,RAX)
 a.jcc(x64.CC_A,bad)
@@ -638,8 +758,19 @@ a.bind(done)
 a.load(B64,RAX,x64.mem_base(RSP,0))
 a.alu_ri(x64.ALU_ADD,B64,RSP,56)
 a.ret()
+// The destination: `at..at + (hi - lo)` is not inside it (rsi: at, rdi: the buffer).
 a.bind(bad)
-trap_oob(mut a,rt,oob)
+a.mov_rr(B64,RDX,R8)
+a.alu_rr(x64.ALU_SUB,B64,RDX,RCX)
+a.alu_rr(x64.ALU_ADD,B64,RDX,RSI)
+trap_slice(mut a,h,tt.slice)
+// The source: `lo..hi` is not inside it (rdx: the source).
+a.bind(bad_src)
+a.load(B64,RAX,x64.mem_base(RDX,8))
+a.mov_rr(B64,RSI,RCX)
+a.mov_rr(B64,RDX,R8)
+a.mov_rr(B64,RCX,RAX)
+trap_with(mut a,h,tt.slice)
 }
 }
 // Element-wise equality: words compared directly, or strings with `str_eq`.
@@ -719,7 +850,7 @@ a.jmp(top)
 a.bind(done)
 }
 // Substrings and sublists. Entered with rsp 8 mod 16.
-fn emit_slices(mut a:x64.Asm,rt:Runtime,h:Helpers,oob:Int){
+fn emit_slices(mut a:x64.Asm,rt:Runtime,h:Helpers,tt:TrapText){
 // byte_slice: 0 <= lo <= hi <= len, both on character boundaries.
 a.align(16,0xCC)
 a.bind(h.byte_slice)
@@ -746,7 +877,7 @@ a.lea(RSI,x64.mem_indexed(RDI,RSI,1,16))
 new_str_from(mut a,rt)
 a.ret()
 a.bind(bad)
-trap_oob(mut a,rt,oob)
+trap_slice(mut a,h,tt.bytes)
 }
 // bytes_slice: 0 <= lo <= hi <= len (unsigned comparisons catch negative bounds).
 a.align(16,0xCC)
@@ -762,7 +893,7 @@ a.lea(RSI,x64.mem_indexed(RDI,RSI,1,16))
 new_str_from(mut a,rt)
 a.ret()
 a.bind(bad)
-trap_oob(mut a,rt,oob)
+trap_slice(mut a,h,tt.slice)
 }
 // bytes_of: a new object of the list's length, each byte the low 8 bits of an element.
 a.align(16,0xCC)
@@ -839,7 +970,25 @@ a.lea(RSI,x64.mem_indexed(RDI,R11,1,16))
 new_str_from(mut a,rt)
 a.jmp(done)
 a.bind(bad1)
-trap_oob(mut a,rt,oob)
+// The length in code points, as the message says it.
+{
+let count=a.new_label()
+let counted=a.new_label()
+let step=a.new_label()
+a.mov_ri(RCX,0)
+a.mov_ri(R9,0)
+a.bind(count)
+a.alu_rm(x64.ALU_CMP,B64,R9,x64.mem_base(RDI,8))
+a.jcc(x64.CC_AE,counted)
+utf8_cont(mut a,x64.mem_indexed(RDI,R9,1,16))
+a.jcc(x64.CC_E,step)
+a.alu_ri(x64.ALU_ADD,B64,RCX,1)
+a.bind(step)
+a.alu_ri(x64.ALU_ADD,B64,R9,1)
+a.jmp(count)
+a.bind(counted)
+}
+trap_with(mut a,h,tt.slice)
 a.bind(done)
 a.ret()
 }
@@ -890,7 +1039,7 @@ a.pop(R12)
 a.pop(RBX)
 a.ret()
 a.bind(bad2)
-trap_oob(mut a,rt,oob)
+trap_slice(mut a,h,tt.slice)
 }
 }
 // Raw memory and C strings.
@@ -1277,12 +1426,13 @@ a.alu_ri(x64.ALU_ADD,B64,RSP,56)
 a.ret()
 }
 // Trap unless `index < len` (`<=` when `inclusive`).
-fn bounds(mut a:x64.Asm,rt:Runtime,oob:Int,list:Int,index:Int,inclusive:Bool){
+fn bounds(mut a:x64.Asm,h:Helpers,tt:TrapText,list:Int,index:Int,inclusive:Bool){
 a.alu_rm(x64.ALU_CMP,B64,index,x64.mem_base(list,8))
 let okl=a.new_label()
 a.jcc(if inclusive{x64.CC_BE}else{x64.CC_B},okl)
-a.lea(RDI,x64.Mem.MLabel(oob))
-a.call(rt.trap)
+a.load(B64,RDX,x64.mem_base(list,8))
+a.mov_rr(B64,RSI,index)
+trap_with(mut a,h,tt.index)
 a.bind(okl)
 }
 // rax = the tuple `(first, list)`, both read from the frame.
@@ -1296,7 +1446,7 @@ a.load(B64,RCX,list)
 a.store(B64,x64.mem_base(RAX,16),RCX)
 }
 // Insert, remove and set on lists, and string ordering.
-fn emit_list_helpers(mut a:x64.Asm,rt:Runtime,h:Helpers,oob:Int){
+fn emit_list_helpers(mut a:x64.Asm,rt:Runtime,h:Helpers,tt:TrapText){
 // unique: copy-on-write with spare capacity.
 a.align(16,0xCC)
 a.bind(h.unique)
@@ -1382,7 +1532,7 @@ a.store(B64,x64.mem_base(RSP,8),RSI)
 a.store(B64,x64.mem_base(RSP,16),RDX)
 a.store(B64,x64.mem_base(RSP,24),RCX)
 a.store_imm(B64,x64.mem_base(RSP,32),0)
-bounds(mut a,rt,oob,RDI,RSI,true)
+bounds(mut a,h,tt,RDI,RSI,true)
 a.load(B64,RSI,x64.mem_base(RSP,24))
 a.mov_ri(RDX,1)
 a.call(h.unique)
@@ -1422,7 +1572,7 @@ a.bind(h.remove)
 // Frame: [rsp] list, [rsp+8] index, [rsp+16] removed element.
 a.alu_ri(x64.ALU_SUB,B64,RSP,24)
 a.store(B64,x64.mem_base(RSP,8),RSI)
-bounds(mut a,rt,oob,RDI,RSI,false)
+bounds(mut a,h,tt,RDI,RSI,false)
 a.mov_rr(B64,RSI,RDX)
 a.mov_ri(RDX,0)
 a.call(h.unique)
@@ -1457,7 +1607,7 @@ a.store(B64,x64.mem_base(RSP,8),RSI)
 a.store(B64,x64.mem_base(RSP,16),RDX)
 a.store(B64,x64.mem_base(RSP,24),RCX)
 a.store(B64,x64.mem_base(RSP,32),R8)
-bounds(mut a,rt,oob,RDI,RSI,false)
+bounds(mut a,h,tt,RDI,RSI,false)
 a.load(B64,RSI,x64.mem_base(RSP,24))
 a.mov_ri(RDX,0)
 a.call(h.unique)

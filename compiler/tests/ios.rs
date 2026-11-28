@@ -461,9 +461,9 @@ fn apps_print_to_their_console_and_the_log() {
             }
             101 => {
                 assert_eq!(out, "before\n");
-                assert!(err.starts_with("error: index out of bounds\n  in "), "{name}: {err}");
+                assert!(err.starts_with("error: index 5 out of bounds for length 2\n  in "), "{name}: {err}");
                 assert_eq!(lines.first().copied(), Some("before"));
-                assert_eq!(lines.get(1).copied(), Some("error: index out of bounds"));
+                assert_eq!(lines.get(1).copied(), Some("error: index 5 out of bounds for length 2"));
                 assert!(lines.len() > 2 && lines[2..].iter().all(|l| l.starts_with("  in ")), "{name}: {lines:?}");
             }
             _ => {
@@ -639,7 +639,7 @@ fn apps_run_on_a_device() {
                 assert!(all.lines().any(|l| l == line), "{name}: `{line}` in\n{all}");
             }
         } else {
-            for line in ["before", "error: index out of bounds", "  in pick", "  in main"] {
+            for line in ["before", "error: index 5 out of bounds for length 2", "  in pick", "  in main"] {
                 assert!(all.lines().any(|l| l.starts_with(line)), "{name}: `{line}` in\n{all}");
             }
         }
