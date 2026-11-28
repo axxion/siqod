@@ -520,6 +520,8 @@ fn tasks_run_on_several_threads() {
     }
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
     on_threads("threads_net", include_str!("lib/net_echo.sq"), "true\necho:hello\necho:wörld\n40005\n3\n127.0.0.1\n10.1.2.3\n");
+    // UDP between tasks (C36): the same lines on every thread count.
+    on_threads("threads_udp", include_str!("lib/udp_tasks.sq"), &include_str!("lib/udp_tasks.out").replace("\r\n", "\n"));
     on_threads("threads_net_wait", include_str!("lib/net_wait.sq"), "12 re:0,re:1,re:2,re:3,re:4,re:5,re:6,re:7,re:8,re:9,re:10,re:11 499500\n");
     // The timed socket waits (`net_timeouts.sq`) compare a client's limit with a server's delay in wall-clock time: they run in
     // `sleeps_and_time_limits_on_sockets` on one thread; a stalled machine must not fail this test.

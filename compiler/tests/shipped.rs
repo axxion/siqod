@@ -305,20 +305,23 @@ fn check_reports_unknown_names_in_tests_of_every_kind_of_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The native executable only (a program that needs sockets of the system: the interpreter has none yet, and the wasm module none ever).
+/// The interpreter and the native executable (a program that needs sockets of the system: the wasm module has none, E0218). Where the
+/// system gives no sockets the program prints a line with `: skipped` and the test passes without comparing.
 #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
-fn on_native(name: &str, src: &str, want: &str) {
+fn on_sockets(name: &str, src: &str, want: &str) {
     let src = lf(src);
+    let interp = common::interp_named(&format!("{name}.sq"), &src, &[], &[]).unwrap_or_else(|e| panic!("{name}: the interpreter trapped: {e}"));
     let exe = common::build_exe(name, &src, &["--check-leaks"]).unwrap_or_else(|e| panic!("{name}: {e}"));
     let out = common::run_exe(&exe, &[]);
     let _ = std::fs::remove_dir_all(exe.parent().unwrap());
     assert_eq!((out.status.code(), String::from_utf8_lossy(&out.stderr).as_ref()), (Some(0), ""), "{name}: native");
     let got = lf(&String::from_utf8_lossy(&out.stdout));
-    if got.contains(": skipped") {
+    if got.contains(": skipped") || lf(&interp).contains(": skipped") {
         eprintln!("{name}: skipped: no sockets here ({})", got.trim());
         return;
     }
     assert_eq!(got, lf(want), "{name}: native");
+    assert_eq!(lf(&interp), lf(want), "{name}: interpreter");
 }
 
 /// 5.12e: `std.netplay` over the simulated network, 10,000 messages at 10% loss and 100 ms of jitter, fragments of 100 KB, spoofed and
@@ -328,18 +331,38 @@ fn netplay_over_the_simulator_is_the_same_on_every_target() {
     on_all("netplay_sim", include_str!("shipped/netplay_sim.sq"), include_str!("shipped/netplay_sim.out"));
 }
 
-/// 5.12e: public UDP: echo, timeouts, many datagrams, addresses, broadcast and multicast where the system lets them through, under tasks.
+/// 5.12e: public UDP: echo, timeouts, many datagrams, addresses, broadcast and multicast where the system lets them through, under tasks;
+/// C36: the same lines on the interpreter.
 #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
 #[test]
 fn udp_sockets_on_the_loopback_interface() {
-    on_native("udp_loopback", include_str!("shipped/udp_loopback.sq"), include_str!("shipped/udp_loopback.out"));
+    on_sockets("udp_loopback", include_str!("shipped/udp_loopback.sq"), include_str!("shipped/udp_loopback.out"));
 }
 
-/// 5.12e: the same netplay exchange over real UDP sockets, plain and encrypted.
+/// 5.12e: the same netplay exchange over real UDP sockets, plain and encrypted; C36: on the interpreter too (`netplay.udp`).
 #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
 #[test]
 fn netplay_over_real_udp_on_the_loopback_interface() {
-    on_native("netplay_udp", include_str!("shipped/netplay_udp.sq"), include_str!("shipped/netplay_udp.out"));
+    on_sockets("netplay_udp", include_str!("shipped/netplay_udp.sq"), include_str!("shipped/netplay_udp.out"));
+}
+
+/// C36: two tasks of one program exchange datagrams (waiting in the scheduler, a limit on the size, errors as values, IPv6 where there
+/// is a loopback): the same lines on the interpreter and natively.
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn udp_between_tasks_on_the_interpreter_and_natively() {
+    on_sockets("udp_tasks", include_str!("lib/udp_tasks.sq"), include_str!("lib/udp_tasks.out"));
+}
+
+/// C36: `siq test` runs tests that bind UDP sockets, send datagrams between two peers and between tasks, and see failures as `err`.
+#[test]
+fn siq_test_runs_udp_peers() {
+    let dir = common::scratch("shipped-udp-tests");
+    write_file(&dir, "udp_tests.sq", &lf(include_str!("shipped/udp_tests.sq")));
+    let o = common::siq_in(&dir, &["test", "udp_tests.sq"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    assert!(untimed(&o.stdout).trim_end().ends_with("3 passed, 0 failed"), "{}", o.stdout);
 }
 
 /// 5.12e: sockets are not on `--target wasm` (E0218), also for UDP; a program that only simulates builds.
