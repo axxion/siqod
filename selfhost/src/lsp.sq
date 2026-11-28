@@ -25,24 +25,42 @@ fn fflush(stream:Ptr[U8])->I32
 const VERSION="0.0.1"
 // ---------------------------------------------------------------- positions
 /// Line and UTF-16 column (both from 0) of a byte offset.
-fn position(text:Str,offset:Int)->(Int,Int){
-let end=if offset<text.byte_len(){offset}else{text.byte_len()}
-var line=0
-var start=0
-for i in 0..end{
-if text.byte_at(i)==10{
-line+=1
-start=i+1
+fn position(ix:Lines,offset:Int)->(Int,Int){
+let end=if offset<ix.src.byte_len(){offset}else{ix.src.byte_len()}
+// The last line that starts at or before `end`, by bisection.
+var lo=0
+var hi=ix.starts.len()-1
+while lo<hi{
+let mid=(lo+hi+1)/2
+if ix.starts[mid]<=end{
+lo=mid
+}else{
+hi=mid-1
 }
 }
 var units=0
-for i in start..end{
-let b=text.byte_at(i)
+for i in ix.starts[lo]..end{
+let b=ix.src.byte_at(i)
 if b<128 or b>=192{
 units+=if b>=240{2}else{1}
 }
 }
-(line,units)
+(lo,units)
+}
+/// A text with the offset where each of its lines starts, made once for an answer (a diagnostic or a symbol is placed by a
+/// search in it, not by a count from the start of the text).
+struct Lines{
+src:Str
+starts:List[Int]
+}
+fn lines_of(src:Str)->Lines{
+var starts=[0]
+for i in 0..src.byte_len(){
+if src.byte_at(i)==10{
+starts.push(i+1)
+}
+}
+Lines{src:src,starts:starts}
 }
 /// Byte offset of a line and UTF-16 column, clamped to the line.
 fn offset_of(text:Str,line:Int,col:Int)->Int{
@@ -75,7 +93,7 @@ i+=n
 }
 end
 }
-fn range_json(text:Str,lo:Int,hi:Int)->Str{
+fn range_json(text:Lines,lo:Int,hi:Int)->Str{
 let a=position(text,lo)
 let b=position(text,hi)
 "\{\"start\":\{\"line\":{a.0},\"character\":{a.1}\},\"end\":\{\"line\":{b.0},\"character\":{b.1}\}\}"
@@ -83,18 +101,18 @@ let b=position(text,hi)
 fn error_response(id:Str,code:Int,message:Str)->Str{
 "\{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":\{\"code\":{code},\"message\":{diag.json_str(message)}\}\}"
 }
-fn edit_json(text:Str,f:diag.Fix)->Str{
+fn edit_json(text:Lines,f:diag.Fix)->Str{
 "\{\"range\":{range_json(text, f.lo, f.hi)},\"newText\":{diag.json_str(f.text)}\}"
 }
 /// A diagnostic in LSP form; its machine-applicable fix travels in `data`.
-fn diagnostic_json(text:Str,d:diag.Diag)->Str{
+fn diagnostic_json(text:Lines,d:diag.Diag)->Str{
 var message=d.msg
 for n in d.notes{
 message="{message}\n{n}"
 }
 let severity=if d.warning{2}else{1}
 let top=if d.hi>d.lo+1{d.hi}else{d.lo+1}
-let shown=if top<text.byte_len(){top}else{text.byte_len()}
+let shown=if top<text.src.byte_len(){top}else{text.src.byte_len()}
 let edits=d.fixes.map(|f|edit_json(text,f))
 "\{\"range\":{range_json(text, d.lo, shown)},\"severity\":{severity},\"code\":{diag.json_str(d.code)},\"source\":\"siq\",\"message\":{diag.json_str(message)},\"data\":\{\"safe\":{d.safe_fix()},\"edits\":[{edits.join(",")}]\}\}"
 }
@@ -148,7 +166,8 @@ if checked.1{
 let _old=self.good.insert(uri,text)
 }
 let sorted=diag.sorted(checked.0)
-let items=sorted.map(|d|diagnostic_json(text,d))
+let index=lines_of(text)
+let items=sorted.map(|d|diagnostic_json(index,d))
 "\{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":\{\"uri\":{diag.json_str(uri)},\"diagnostics\":[{items.join(",")}]\}\}"
 }
 /// The open document a request names: its uri and text.
@@ -190,7 +209,7 @@ some(x)=>x
 none=>return"null"
 }
 match tools.type_at(p,at){
-some(found)=>"\{\"contents\":\{\"kind\":\"markdown\",\"value\":{diag.json_str("```siqod\n{found.0}\n```")}\},\"range\":{range_json(doc.1, found.1, found.2)}\}"
+some(found)=>"\{\"contents\":\{\"kind\":\"markdown\",\"value\":{diag.json_str("```siqod\n{found.0}\n```")}\},\"range\":{range_json(lines_of(doc.1), found.1, found.2)}\}"
 none=>"null"
 }
 }
@@ -208,7 +227,7 @@ some(x)=>x
 none=>return"null"
 }
 match tools.definition(p,doc.1,at){
-some(s)=>"\{\"uri\":{diag.json_str(doc.0)},\"range\":{range_json(doc.1, s.lo, s.hi)}\}"
+some(s)=>"\{\"uri\":{diag.json_str(doc.0)},\"range\":{range_json(lines_of(doc.1), s.lo, s.hi)}\}"
 none=>"null"
 }
 }
@@ -221,7 +240,8 @@ let p=match self.project(doc.0,doc.1){
 some(x)=>x
 none=>return"[]"
 }
-"[{tools.symbols(p).map(|s|symbol_json(doc.1,s)).join(",")}]"
+let index=lines_of(doc.1)
+"[{tools.symbols(p).map(|s|symbol_json(index,s)).join(",")}]"
 }
 /// Quick fixes for the diagnostics that touch the requested range.
 fn code_actions(self,params:json.Value)->Str!fs{
@@ -240,11 +260,12 @@ some(x)=>x
 none=>return"[]"
 }
 var actions:List[Str]=[]
+let index=lines_of(text)
 for d in check(text,self.stddir).0{
 if d.fixes.is_empty()or d.lo>hi or d.hi<lo{
 continue
 }
-let edits=d.fixes.map(|f|edit_json(text,f))
+let edits=d.fixes.map(|f|edit_json(index,f))
 var title="{d.code}: apply the suggested fix"
 if d.fixes.len()==1{
 let w=d.fixes[0].text
@@ -252,7 +273,7 @@ if not w.is_empty()and w.byte_len()<=40 and not w.contains("\n"){
 title="{d.code}: change to `{w}`"
 }
 }
-actions.push("\{\"title\":{diag.json_str(title)},\"kind\":\"quickfix\",\"isPreferred\":{d.safe_fix()},\"diagnostics\":[{diagnostic_json(text, d)}],\"edit\":\{\"changes\":\{{diag.json_str(doc.0)}:[{edits.join(",")}]\}\}\}")
+actions.push("\{\"title\":{diag.json_str(title)},\"kind\":\"quickfix\",\"isPreferred\":{d.safe_fix()},\"diagnostics\":[{diagnostic_json(index, d)}],\"edit\":\{\"changes\":\{{diag.json_str(doc.0)}:[{edits.join(",")}]\}\}\}")
 }
 "[{actions.join(",")}]"
 }
@@ -361,7 +382,7 @@ none=>return"null"
 match fmt.format(doc.1){
 some(formatted)=>{
 if formatted!=doc.1{
-"[\{\"range\":{range_json(doc.1, 0, doc.1.byte_len())},\"newText\":{diag.json_str(formatted)}\}]"
+"[\{\"range\":{range_json(lines_of(doc.1), 0, doc.1.byte_len())},\"newText\":{diag.json_str(formatted)}\}]"
 }else{
 "[]"
 }
@@ -463,11 +484,15 @@ match(int_at(params,["range",key,"line"]),int_at(params,["range",key,"character"
 _=>none
 }
 }
-fn symbol_json(text:Str,s:tools.Symbol)->Str{
+fn symbol_json(text:Lines,s:tools.Symbol)->Str{
 let children=s.children.map(|c|symbol_json(text,c))
 "\{\"name\":{diag.json_str(s.name)},\"kind\":{s.kind},\"range\":{range_json(text, s.range.lo, s.range.hi)},\"selectionRange\":{range_json(text, s.selection.lo, s.selection.hi)},\"children\":[{children.join(",")}]\}"
 }
 // ---------------------------------------------------------------- the transport
+/// The longest header line kept, and the longest message answered: a longer message is read and dropped, with an error
+/// answer (the body is kept as a list of bytes and then as text, so the limit is also one of memory).
+const MAX_LINE:Int=65536
+const MAX_BODY:Int=16777216
 // One line of the headers, without its line break; `none` at the end of input.
 fn read_line()->Opt[Str]!unsafe!ffi{
 var bytes:List[Int]=[]
@@ -483,7 +508,10 @@ break
 if c==10{
 break
 }
+// What is beyond the limit is read and dropped (a header line is never that long).
+if bytes.len()<MAX_LINE{
 bytes.push(c.to[Int]())
+}
 }
 }
 while not bytes.is_empty()and bytes[bytes.len()-1]==13{
@@ -493,10 +521,16 @@ some(text_of(bytes))
 }
 /// The text of UTF-8 bytes (invalid ones become U+FFFD).
 pub fn text_of(bytes:List[Int])->Str{
+// Characters are joined in blocks, so that a long text does not hold a string for each of them at once.
 var parts:List[Str]=[]
+var block:List[Str]=[]
 var i=0
 let n=bytes.len()
 while i<n{
+if block.len()>=4096{
+parts.push(Str.join_all(block))
+block=[]
+}
 let b=bytes[i]
 var len=1
 var code=b
@@ -511,7 +545,7 @@ len=2
 code=b&31
 }
 if i+len>n{
-parts.push("{Char.from_code_unchecked(65533)}")
+block.push("{Char.from_code_unchecked(65533)}")
 break
 }
 for k in 1..len{
@@ -520,9 +554,10 @@ code=(code<<6)|(bytes[i+k]&63)
 if code>1114111 or(code>=55296 and code<=57343){
 code=65533
 }
-parts.push("{Char.from_code_unchecked(code)}")
+block.push("{Char.from_code_unchecked(code)}")
 i+=len
 }
+parts.push(Str.join_all(block))
 Str.join_all(parts)
 }
 /// Write text to standard output, byte by byte.
@@ -564,6 +599,24 @@ length=line.byte_slice(15,line.byte_len()).trim().int_or(-1)
 }
 }
 if length<0{
+continue
+}
+if length>MAX_BODY{
+// Read and dropped, so that the next message is found where it starts.
+unsafe{
+for _i in 0..length{
+if getchar()<0{
+proc.quit(if server.shutdown{0}else{1})
+return
+}
+}
+}
+let refusal=error_response("null",-32600,"message too large")
+write_text("Content-Length: {refusal.byte_len()}{if windows { "\n\n" } else { "\r\n\r\n" }}{refusal}")
+unsafe{
+let nothing:Ptr[U8]=Ptr.null()
+let _f=fflush(nothing)
+}
 continue
 }
 var body:List[Int]=[]

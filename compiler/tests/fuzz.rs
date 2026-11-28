@@ -3,6 +3,15 @@
 //! no input may crash the program that reads it, trap, or hang, and the inverses of the parsers must hold (what
 //! `json.print` writes parses back, what `compress.gzip` writes is read back, what `fmt` writes is stable).
 //!
+//! 6.3c3 adds: the typed decode of `std.json` (`json_typed`), the readers of HTTP requests and responses and a server's
+//! loop over a connection (`http_req`, `http_resp`, `http_serve`: the driver makes a pair of connected sockets on the
+//! loopback, writes the input on one and gives the other to the reader, through hooks appended to a copy of `http.sq`), the
+//! records and handshake messages of TLS (`tls`: two sans-IO sessions with fixed secrets, the input replacing what one
+//! sends, sealed with the real keys where the protocol encrypts it; hooks appended to a copy of `tls.sq`), an X.509 chain
+//! damaged one element at a time (`chain`, with the structure-aware mutator of `fuzz/der.rs`), a PEM key given to
+//! `tls.identity` (`pemkey`), and, in `fuzz/process.rs`, the language server's input (framing and JSON-RPC bodies, over
+//! mutated programs too) and the manifest and lock readers, which are reached through the `siq` command.
+//!
 //! The compiler is fed files in batches (`check` of many files in one process; a batch that fails is run again file by
 //! file to name the culprit); the library parsers are run by one program, `fuzz/lib.sq`, built natively once and given a
 //! directory of inputs. Findings are kept in `compiler/target/fuzz-failures/`; a case worth keeping goes into
@@ -15,7 +24,11 @@
 #![allow(dead_code)]
 
 mod common;
+#[path = "fuzz/der.rs"]
+mod der;
 mod progen;
+#[path = "fuzz/process.rs"]
+mod process;
 
 use common::{Out, TIMED_OUT, parallel, run_limited, scratch, siq};
 use progen::Rng;
@@ -419,6 +432,98 @@ fn pem_seeds() -> Vec<Vec<u8>> {
     out
 }
 
+/// The test authority of `slow/tls_loopback.sq`: the chain (leaf and intermediate), the leaf's key and the root, as PEM.
+fn authority() -> (String, String, String) {
+    let src = std::fs::read_to_string(tests_dir().join("slow/tls_loopback.sq")).unwrap();
+    let get = |name: &str| -> String {
+        let head = format!("fn {name}()->Str{{\n\"");
+        let from = src.find(&head).unwrap_or_else(|| panic!("no `{name}` in tls_loopback.sq")) + head.len();
+        let to = from + src[from..].find("\"\n}").unwrap();
+        src[from..to].replace("\\n", "\n")
+    };
+    (get("chain"), get("key"), get("root"))
+}
+
+/// A bundle for the `chain` kind: the chain's two certificates and then the root, one of them damaged (at element `node`
+/// of the tree with damage `op` when given, else at random).
+fn chain_bundle(rng: &mut Rng, ders: &[Vec<u8>], which: usize, node: Option<(usize, usize)>) -> Vec<u8> {
+    let mut parts: Vec<Vec<u8>> = ders.to_vec();
+    let mut tree = der::parse(&parts[which]).expect("a certificate of the test authority is DER");
+    match node {
+        Some((i, op)) => der::damage(&mut tree, i, op, rng),
+        None => {
+            for _ in 0..1 + rng.below(3) {
+                let i = rng.below(der::count(&tree) as u64) as usize;
+                der::damage(&mut tree, i, rng.below(12) as usize, rng);
+            }
+        }
+    }
+    parts[which] = der::encode(&tree);
+    // now and then the order or the number of certificates is wrong too
+    if node.is_none() && rng.chance(1, 6) {
+        match rng.below(4) {
+            0 => parts.swap(0, 1),
+            1 => {
+                parts.remove(0);
+            }
+            2 => parts.push(parts[0].clone()),
+            _ => parts.reverse(),
+        }
+    }
+    parts.iter().map(|d| der::pem("CERTIFICATE", d)).collect::<String>().into_bytes()
+}
+
+/// The inputs of the kinds that are not made by `mutate` alone: certificates damaged field by field, keys in PEM.
+fn structured_inputs(kind: &str, rng: &mut Rng, iters: usize) -> Vec<Vec<u8>> {
+    let (chain, key, root) = authority();
+    let mut ders = der::pem_blocks(&chain, "CERTIFICATE");
+    ders.extend(der::pem_blocks(&root, "CERTIFICATE"));
+    let mut out = vec![];
+    if kind == "chain" {
+        // the unharmed bundle, then a systematic walk (every element of every certificate, every damage, spread over the
+        // run by a stride), then random damages
+        out.push(chain_bundle(rng, &ders, 0, Some((0, 10))));
+        let nodes: Vec<usize> = ders.iter().map(|d| der::count(&der::parse(d).unwrap())).collect();
+        let space: usize = nodes.iter().sum::<usize>() * 12;
+        for i in 0..iters {
+            let mut at = (i * 7919) % space;
+            let mut which = 0;
+            while at >= nodes[which] * 12 {
+                at -= nodes[which] * 12;
+                which += 1;
+            }
+            out.push(chain_bundle(rng, &ders, which, Some((at / 12, at % 12))));
+        }
+        for _ in 0..iters {
+            let which = rng.below(ders.len() as u64) as usize;
+            out.push(chain_bundle(rng, &ders, which, None));
+        }
+    } else {
+        let key_der = der::pem_blocks(&key, "PRIVATE KEY").remove(0);
+        out.push(key.clone().into_bytes());
+        for i in 0..iters {
+            let tree_nodes = der::count(&der::parse(&key_der).unwrap());
+            let mut tree = der::parse(&key_der).unwrap();
+            if i % 2 == 0 {
+                der::damage(&mut tree, (i / 2) % tree_nodes, (i / 2 / tree_nodes) % 12 + (i / 7), rng);
+            } else {
+                for _ in 0..1 + rng.below(3) {
+                    let at = rng.below(tree_nodes as u64) as usize;
+                    der::damage(&mut tree, at, rng.below(12) as usize, rng);
+                }
+            }
+            let label = if rng.chance(1, 2) { "PRIVATE KEY" } else { "EC PRIVATE KEY" };
+            out.push(der::pem(label, &der::encode(&tree)).into_bytes());
+        }
+    }
+    out
+}
+
+const HTTP_DICT: &[&str] = &[
+    "\r\n", "\r\n\r\n", "\n", "HTTP/1.1", "HTTP/1.0", "HTTP/2", " 200 OK", " 100 Continue", " 101 ", " 204 ", " 304 ", "Content-Length: ", "Content-Length: 99999999999999", "Content-Length: -1", "Content-Length: 0", "Content-Length: 1, 2", "Transfer-Encoding: chunked",
+    "Transfer-Encoding: ", "Expect: 100-continue", "Connection: close", ":", ";ext=1", "0\r\n\r\n", "FFFFFFFFFFFF\r\n", "7fffffffffffffff\r\n", "-1\r\n", "g\r\n", "\r\n0\r\n", "GET ", "POST ", "HEAD ", " HTTP/1.1\r\n", "?", "%", "\0", "é",
+];
+
 /// Starting points per kind.
 fn kinds(seed_dir: &Path) -> Vec<Kind> {
     let from_gen = |prefixes: &[&str]| -> Vec<Vec<u8>> {
@@ -437,7 +542,7 @@ fn kinds(seed_dir: &Path) -> Vec<Kind> {
         Kind {
             name: "json",
             seeds: text_seeds(&["{\"a\":[1,2.5,{\"b\":null}],\"c\":\"x\\u00e9\\n\",\"d\":true}", "[1e5,-0.5,\"\\ud83d\\ude00\"]", "\"text\"", "123", "{}", "[[[[[]]]]]", "{\"k\":{\"k\":{\"k\":1}}}"]),
-            dict: &["{", "}", "[", "]", "\"", "\\", ",", ":", "null", "true", "false", "1e999", "-0", "\\u0000", "\\ud800", "\\udc00", "0.", "-", "e+", ".5"],
+            dict: &["{", "}", "[", "]", "\"", "\\", ",", ":", "null", "true", "false", "1e999", "-0", "\\u0000", "\\ud800", "\\udc00", "0.", "-", "e+", ".5", "é", "€", "日本"],
         },
         Kind {
             name: "url",
@@ -473,6 +578,64 @@ fn kinds(seed_dir: &Path) -> Vec<Kind> {
             dict: &["-", ":", "T", "Z", "+", " ", "9999", "0000", "13", "32", "99", "h", "m", "s", "d", "w", "ms", "-1", "0"],
         },
         Kind { name: "cert", seeds: pem, dict: &["-----BEGIN CERTIFICATE-----", "-----END CERTIFICATE-----", "\n", "=", "A", "MII", "/", "+"] },
+        // 6.3c3: the typed decode of `std.json`, the readers of HTTP (on a loopback connection), the records of TLS, a
+        // chain damaged field by field and a key in PEM given to `tls.identity`.
+        Kind {
+            name: "json_typed",
+            seeds: text_seeds(&[
+                "{\"n\":-3,\"a_i8\":-128,\"a_u16\":65535,\"a_u32\":4294967295,\"a_u64\":9223372036854775807,\"x\":1.5,\"y\":-0.25,\"yes\":true,\"s\":\"t\\u00e9\",\"ch\":\"c\",\"xs\":[1,2,3],\"m\":{\"a\":1,\"b\":2},\"om\":{\"k\":\"v\"},\"o\":null,\"t\":[7,\"seven\"],\"inner\":{\"a\":1,\"b\":2,\"c\":0.5,\"kids\":[{\"a\":0,\"b\":0,\"c\":0,\"kids\":[]}]},\"shapes\":[\"Dot\",{\"Circle\":2.5},{\"Rect\":{\"w\":1,\"h\":2}},{\"Pair\":[1,\"x\"]},{\"Nest\":[\"Dot\"]}],\"set\":[3,1,2],\"nothing\":null,\"pm\":[[1,\"one\"],[2,\"two\"]]}",
+                "[\"Dot\",{\"Circle\":1},{\"Rect\":{\"w\":1,\"h\":2}},{\"Pair\":[1,\"x\"]},{\"Nest\":[{\"Nest\":[]}]}]",
+                "{\"a\":1,\"b\":18446744073709551615,\"c\":1e3,\"kids\":[]}",
+                "[1,\"a\",true]",
+                "[[1,2],[3]]",
+                "{\"x\":{\"n\":1}}",
+                "18446744073709551616",
+                "9223372036854775808.0",
+                "-9223372036854775809",
+                "1.8446744073709552e19",
+                "null",
+                "\"c\"",
+            ]),
+            dict: &[
+                "18446744073709551615", "18446744073709551616", "9223372036854775807", "9223372036854775808", "-9223372036854775808", "-9223372036854775809", "1.8446744073709552e19", "9.223372036854775808e18", "4294967296", "-129", "256", "65536", "1e30", "-1e30", "1e999",
+                "0.5", "-0", "null", "\"Dot\"", "{\"Nest\":", "{\"Rect\":", "{\"Pair\":", "[]", "{}", ",", ":", "\"kids\"", "\"shapes\"", "\"t\":", "\"pm\":", "\"set\":",
+            ],
+        },
+        Kind {
+            name: "http_req",
+            seeds: text_seeds(&[
+                "GET /a/b?x=1&y=2 HTTP/1.1\r\nHost: example.com\r\nUser-Agent: t\r\nAccept: */*\r\n\r\n",
+                "POST /submit HTTP/1.1\r\nHost: h\r\nContent-Type: text/plain\r\nContent-Length: 11\r\n\r\nhello world",
+                "POST /c HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\nTrailer: x\r\n\r\n",
+                "PUT /e HTTP/1.1\r\nHost: h\r\nExpect: 100-continue\r\nContent-Length: 3\r\n\r\nabc",
+                "GET / HTTP/1.0\n\n",
+                "GET /a%20b?q=%zz HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n",
+            ]),
+            dict: HTTP_DICT,
+        },
+        Kind {
+            name: "http_resp",
+            seeds: text_seeds(&[
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello",
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+                "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n",
+                "HTTP/1.0 200 OK\r\nConnection: close\r\n\r\nbody until the end",
+                "HTTP/1.1 301 Moved\r\nLocation: /x\r\nContent-Length: 0\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n3;a=b\r\nabc\r\nA\r\n0123456789\r\n0\r\nX: y\r\n\r\n",
+            ]),
+            dict: HTTP_DICT,
+        },
+        Kind {
+            name: "http_serve",
+            seeds: text_seeds(&[
+                "GET /a HTTP/1.1\r\nHost: h\r\n\r\nGET /b HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n",
+                "POST /a HTTP/1.1\r\nContent-Length: 2\r\n\r\nhiPOST /b HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n\r\nGET /c HTTP/1.1\r\n\r\n",
+            ]),
+            dict: HTTP_DICT,
+        },
+        Kind { name: "tls", seeds: from_gen(&["tls_"]), dict: &[] },
+        Kind { name: "chain", seeds: vec![], dict: &[] },
+        Kind { name: "pemkey", seeds: vec![], dict: &[] },
     ]
 }
 
@@ -485,7 +648,12 @@ fn build_driver() -> PathBuf {
     for f in files_in(&Path::new(env!("CARGO_MANIFEST_DIR")).join("std")) {
         let name = f.file_name().unwrap().to_string_lossy().to_string();
         if name == "tls.sq" {
-            let t = std::fs::read_to_string(&f).unwrap().replace("\nfn parse_cert(", "\npub fn parse_cert(").replace("\nfn verify_chain(", "\npub fn verify_chain(");
+            let mut t = std::fs::read_to_string(&f).unwrap().replace("\nfn parse_cert(", "\npub fn parse_cert(").replace("\nfn verify_chain(", "\npub fn verify_chain(");
+            t.push_str(&std::fs::read_to_string(tests_dir().join("fuzz/hooks_tls.sq")).unwrap());
+            std::fs::write(std_copy.join(&name), t).unwrap();
+        } else if name == "http.sq" {
+            let mut t = std::fs::read_to_string(&f).unwrap();
+            t.push_str(&std::fs::read_to_string(tests_dir().join("fuzz/hooks_http.sq")).unwrap());
             std::fs::write(std_copy.join(&name), t).unwrap();
         } else {
             std::fs::copy(&f, std_copy.join(&name)).unwrap();
@@ -498,21 +666,31 @@ fn build_driver() -> PathBuf {
     exe
 }
 
-/// Run the driver on the files of `inputs`; the names of the files it could not survive, and the properties that failed.
-fn run_driver(exe: &Path, kind: &str, dir: &Path, names: &[String]) -> Vec<(String, String)> {
+/// The inputs of one kind packed into one file: repeated `name length (4 bytes, little endian), name, data length, data`
+/// (making thousands of small files is slow on some disks).
+fn pack(inputs: &[(String, Vec<u8>)]) -> Vec<u8> {
+    let mut out = vec![];
+    for (name, data) in inputs {
+        out.extend((name.len() as u32).to_le_bytes());
+        out.extend(name.as_bytes());
+        out.extend((data.len() as u32).to_le_bytes());
+        out.extend(data);
+    }
+    out
+}
+
+/// Run the driver on `inputs`; the names of the inputs it could not survive, and the properties that failed.
+fn run_driver(exe: &Path, kind: &str, auth: &Path, inputs: &[(String, Vec<u8>)]) -> Vec<(String, String)> {
     let mut findings = vec![];
-    let mut remaining: Vec<String> = names.to_vec();
+    let mut remaining: Vec<(String, Vec<u8>)> = inputs.to_vec();
     remaining.sort();
+    let work = scratch("fuzzrun");
     for _round in 0..30 {
-        // a directory of the files still to run
-        let work = scratch("fuzzrun");
-        for n in &remaining {
-            std::fs::copy(dir.join(n), work.join(n)).unwrap();
-        }
+        let file = work.join(format!("{kind}.pack"));
+        std::fs::write(&file, pack(&remaining)).unwrap();
         let mut cmd = Command::new(exe);
-        cmd.arg(kind).arg(&work);
+        cmd.arg(kind).arg(&file).arg(auth);
         let o = run_limited(cmd, 180);
-        let _ = std::fs::remove_dir_all(&work);
         let mut printed = std::collections::BTreeSet::new();
         for l in o.stdout.lines() {
             if let Some((name, rest)) = l.split_once(' ') {
@@ -525,14 +703,14 @@ fn run_driver(exe: &Path, kind: &str, dir: &Path, names: &[String]) -> Vec<(Stri
         if o.status == 0 {
             break;
         }
-        // The first file in name order that printed nothing is the one that was running.
-        let culprit = remaining.iter().find(|n| !printed.contains(*n)).cloned();
+        // The first input in name order that printed nothing is the one that was running.
+        let culprit = remaining.iter().find(|(n, _)| !printed.contains(n)).map(|(n, _)| n.clone());
         match culprit {
             Some(c) => {
                 findings.push((c.clone(), if o.status == TIMED_OUT { "hung".to_string() } else { format!("ended with status {}: {}", o.status, o.stderr.lines().rev().find(|l| l.starts_with("error")).unwrap_or("")) }));
-                remaining.retain(|n| n != &c);
+                remaining.retain(|(n, _)| n != &c);
                 // what ran before it is done
-                remaining.retain(|n| !printed.contains(n));
+                remaining.retain(|(n, _)| !printed.contains(n));
             }
             None => {
                 findings.push(("(all)".to_string(), format!("ended with status {} after printing every file", o.status)));
@@ -540,6 +718,7 @@ fn run_driver(exe: &Path, kind: &str, dir: &Path, names: &[String]) -> Vec<(Stri
             }
         }
     }
+    let _ = std::fs::remove_dir_all(&work);
     findings
 }
 
@@ -549,40 +728,49 @@ fn the_library_parsers_survive_mutated_inputs() {
     let seed = env_num("SIQ_FUZZ_SEED", 1);
     let exe = build_driver();
     let seed_dir = scratch("fuzzgen");
-    let o = Command::new(&exe).arg("gen").arg(&seed_dir).output().unwrap();
+    // the test authority, for the TLS kinds
+    let auth = scratch("fuzzauth");
+    let (chain, key, root) = authority();
+    std::fs::write(auth.join("chain.pem"), chain).unwrap();
+    std::fs::write(auth.join("key.pem"), key).unwrap();
+    std::fs::write(auth.join("root.pem"), root).unwrap();
+    let o = Command::new(&exe).arg("gen").arg(&seed_dir).arg(&auth).output().unwrap();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let mut all = vec![];
     for k in kinds(&seed_dir) {
-        assert!(!k.seeds.is_empty(), "no seeds for {}", k.name);
+        let structured = k.name == "chain" || k.name == "pemkey";
+        assert!(structured || !k.seeds.is_empty(), "no seeds for {}", k.name);
         let mut rng = Rng::new(seed ^ (k.name.len() as u64 * 7919) ^ ((k.name.as_bytes()[0] as u64) << 8));
-        let dir = scratch(&format!("fuzzin-{}", k.name));
-        let mut names = vec![];
+        let mut inputs: Vec<(String, Vec<u8>)> = vec![];
         // the corpus of earlier findings, and the seeds themselves
         for (i, f) in files_in(&tests_dir().join("fuzz/corpus").join(k.name)).into_iter().enumerate() {
-            let n = format!("a{i:04}");
-            std::fs::copy(&f, dir.join(&n)).unwrap();
-            names.push(n);
+            inputs.push((format!("a{i:04}"), std::fs::read(&f).unwrap()));
         }
         for (i, s) in k.seeds.iter().enumerate() {
-            let n = format!("b{i:04}");
-            std::fs::write(dir.join(&n), s).unwrap();
-            names.push(n);
+            inputs.push((format!("b{i:04}"), s.clone()));
         }
-        for i in 0..iters {
-            let s = rng.pick(&k.seeds).clone();
-            let bytes = mutate(&mut rng, &s, &k.seeds, k.dict);
-            let n = format!("c{i:04}");
-            std::fs::write(dir.join(&n), bytes).unwrap();
-            names.push(n);
+        if structured {
+            // the unharmed input first, then the damaged ones (`structured_inputs`)
+            for (i, bytes) in structured_inputs(k.name, &mut rng, iters).into_iter().enumerate() {
+                inputs.push((format!("c{i:04}"), bytes));
+            }
+        } else {
+            for i in 0..iters {
+                let s = rng.pick(&k.seeds).clone();
+                inputs.push((format!("c{i:04}"), mutate(&mut rng, &s, &k.seeds, k.dict)));
+            }
         }
-        all.push((k.name, dir, names));
+        all.push((k.name, inputs));
     }
-    let results = parallel(&all, |(name, dir, names)| (*name, dir.clone(), run_driver(&exe, name, dir, names)));
+    let results = parallel(&all, |(name, inputs)| (*name, run_driver(&exe, name, &auth, inputs)));
     let mut findings = vec![];
-    for (name, dir, fs) in results {
+    for (name, fs) in results {
+        let inputs = &all.iter().find(|(n, _)| *n == name).unwrap().1;
         for (file, why) in fs {
             let keep = failures_dir(name).join(&file);
-            let _ = std::fs::copy(dir.join(&file), &keep);
+            if let Some((_, bytes)) = inputs.iter().find(|(n, _)| *n == file) {
+                let _ = std::fs::write(&keep, bytes);
+            }
             findings.push(format!("{name}: {file} {why} (kept as {})", keep.display()));
         }
     }

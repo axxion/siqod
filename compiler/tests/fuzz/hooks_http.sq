@@ -1,0 +1,94 @@
+
+// Hooks of the fuzz driver (6.3c3). The harness (`compiler/tests/fuzz.rs`) appends this to a copy of `std/http.sq`, so
+// that it sees the private readers of requests and responses; the library itself is not changed.
+//
+// The readers take their bytes from a connection: the loopback driver makes a pair of connected sockets in this
+// process, writes the input on one, closes it, and hands the other (which reads the input and then the end of the
+// stream) to the reader. Inputs are cut at 32 KiB so that the write never waits for a reader.
+fn fuzz_reader(data:Bytes)->Res[http.Reader,Str]!net{
+let l=match net.listen("127.0.0.1",0){
+ok(l)=>l.with_timeout(10000)
+err(_)=>return err("cannot listen")
+}
+let port=l.port()
+let sender=match net.connect("127.0.0.1",port){
+ok(c)=>c
+err(_)=>{
+l.close()
+return err("cannot connect")
+}
+}
+let n=if data.len()>32768{32768}else{data.len()}
+match sender.write_bytes(data[0..n]){
+ok(_)=>{}
+err(_)=>{
+sender.close()
+l.close()
+return err("cannot write")
+}
+}
+sender.close()
+let server=match l.accept(){
+ok(c)=>c.with_timeout(10000)
+err(_)=>{
+l.close()
+return err("cannot accept")
+}
+}
+l.close()
+ok(http.Reader{c:http.Stream{c:server,t:none},buf:Bytes.of([]),pos:0})
+}
+fn fuzz_head(headers:List[(Str,Str)],body:Bytes)->Str{
+"{headers.len()} {body.len()} {http.text_of(body).len()}"
+}
+/// What the reader of requests makes of `data`.
+pub fn fuzz_request(data:Bytes)->Str!net{
+var r=match http.fuzz_reader(data){
+ok(r)=>r
+err(why)=>return "BAD {why}"
+}
+let line=match http.request(mut r){
+ok((req,version))=>"ok {req.method.len()} {req.path.len()} {req.query.len()} {version} {http.fuzz_head(req.headers,req.body)}"
+err(http.Err.Bad(why))=>"err {why.len()}"
+err(_)=>"err net"
+}
+r.c.close()
+line
+}
+/// What the reader of responses makes of `data`.
+pub fn fuzz_response(data:Bytes,head_only:Bool)->Str!net{
+var r=match http.fuzz_reader(data){
+ok(r)=>r
+err(why)=>return "BAD {why}"
+}
+let line=match http.response(mut r,head_only){
+ok((resp,again))=>"ok {resp.status} {again} {http.fuzz_head(resp.headers,resp.body)}"
+err(http.Err.Bad(why))=>"err {why.len()}"
+err(_)=>"err net"
+}
+r.c.close()
+line
+}
+/// What a server makes of `data` as a connection's requests: it reads them and answers each, as `serve` does.
+pub fn fuzz_serve(data:Bytes)->Str!net{
+var r=match http.fuzz_reader(data){
+ok(r)=>r
+err(why)=>return "BAD {why}"
+}
+var n=0
+loop{
+match r.more(){
+ok(true)=>{}
+_=>break
+}
+match http.answer(mut r,|q|http.reply(200,"{q.method} {q.path}"),true){
+ok(true)=>n+=1
+_=>break
+}
+if n>100000{
+break
+}
+}
+r.c.close()
+"ok {n}"
+}

@@ -1,0 +1,274 @@
+
+// Hooks of the fuzz driver (6.3c3). The harness (`compiler/tests/fuzz.rs`) appends this to a copy of `std/tls.sq`, so
+// that it sees the private parts of the protocol; the library itself is not changed.
+//
+// The sessions are sans-IO: two of them with fixed secrets (a client that checks `localhost` against a root, and a
+// server with the test authority's chain) are driven by hand here, and the bytes one sends are replaced by the mutated
+// input. The input's first byte names how it is used: its low four bits the mode, its high four bits the size of the
+// pieces the bytes are fed in (mode 1: `high+1` bytes at a time).
+//   0 raw bytes to a new client        1 the same, in pieces            2 raw bytes to a new server
+//   3 the server's flight (plain handshake messages) sealed with its handshake key, to a client after its ServerHello
+//   4 a ClientHello message in a plain record, to a new server
+//   5 a ServerHello message in a plain record, to a new client
+//   6 the client's Finished (plain messages) sealed with its handshake key, to a server after the ClientHello
+//   7 handshake messages sealed with the application keys, to each side of a finished handshake
+//   8 the first byte is a record type, the rest its content, sealed with the application keys, to each side
+fn fuzz_pair(chain:Str,key:Str,root:Str)->Res[(tls.Session,tls.Session),Str]{
+let id=match tls.identity(chain,key){
+ok(i)=>i
+err(_)=>return err("the test identity")
+}
+let roots=tls.pem(root,"CERTIFICATE")
+let c=tls.start_client("localhost",[],Bytes.of([7]*64),Bytes.of([9]*32),roots,true,"20260601000000")
+let s=tls.start_server(id,Bytes.of([5]*64))
+ok((c,s))
+}
+// `data` as the records of `kind` sealed with `secret` (the sequence numbers start at 0).
+fn fuzz_seal(alg:crypto.Hash,cipher:crypto.Cipher,secret:Bytes,kind:Int,data:Bytes)->Bytes{
+var t=tls.blank_session(false,0,Bytes.of([0]*64))
+t.alg=alg
+t.cipher=cipher
+t.set_write(secret)
+t.send(kind,data)
+Bytes.join_all(t.out)
+}
+// The content of the sealed record `rec` (number `seq`), without its type; empty when it does not open.
+fn fuzz_open(alg:crypto.Hash,cipher:crypto.Cipher,secret:Bytes,rec:Bytes,seq:Int)->Bytes{
+var t=tls.blank_session(false,0,Bytes.of([0]*64))
+t.alg=alg
+t.cipher=cipher
+t.set_read(secret)
+match t.read_key.open(tls.nonce(t.read_iv,seq),rec[0..5],rec[5..rec.len()]){
+some(p)=>{
+var end=p.len()
+while end>0 and p[end-1]==0{
+end-=1
+}
+if end==0{Bytes.of([])}else{p[0..end-1]}
+}
+none=>Bytes.of([])
+}
+}
+fn fuzz_wrap(kind:Int,body:Bytes)->Bytes{
+Bytes.join_all([Bytes.of([kind,3,1]),tls.u16(body.len()),body])
+}
+fn fuzz_pieces(mut x:tls.Session,data:Bytes,size:Int)->Res[(),tls.Err]{
+if size<=0{
+x.feed(data)
+return x.process()
+}
+var at=0
+while at<data.len(){
+let to=if at+size>data.len(){data.len()}else{at+size}
+x.feed(data[at..to])
+at=to
+x.process()?
+}
+ok(())
+}
+fn fuzz_line(c:tls.Session,s:tls.Session,res:Res[(),tls.Err])->Str{
+let how=match res{
+ok(_)=>"ok"
+err(tls.Err.Bad(why))=>"bad {why}"
+err(tls.Err.Alert(n))=>"alert {n}"
+err(tls.Err.Cert(why))=>"cert {why}"
+err(_)=>"net"
+}
+"{how} c={c.state}/{c.closed}/{c.app.len()}/{c.out.len()} s={s.state}/{s.closed}/{s.app.len()}/{s.out.len()}"
+}
+/// What the sessions make of `data` (see above).
+pub fn fuzz_session(data:Bytes,chain:Str,key:Str,root:Str)->Str{
+if data.is_empty(){
+return "empty"
+}
+let mode=data[0]%16
+let piece=data[0]/16+1
+let body=data[1..data.len()]
+let pair=match tls.fuzz_pair(chain,key,root){
+ok(p)=>p
+err(why)=>return "BAD {why}"
+}
+var c=pair.0
+var s=pair.1
+let hello=c.out[0]
+c.out.clear()
+if mode==0{
+let r=tls.fuzz_pieces(mut c,body,0)
+return tls.fuzz_line(c,s,r)
+}
+if mode==1{
+let r=tls.fuzz_pieces(mut c,body,piece)
+return tls.fuzz_line(c,s,r)
+}
+if mode==2{
+let r=tls.fuzz_pieces(mut s,body,0)
+return tls.fuzz_line(c,s,r)
+}
+if mode==4{
+let r=tls.fuzz_pieces(mut s,tls.fuzz_wrap(22,body),0)
+return tls.fuzz_line(c,s,r)
+}
+if mode==5{
+let r=tls.fuzz_pieces(mut c,tls.fuzz_wrap(22,body),0)
+return tls.fuzz_line(c,s,r)
+}
+// the honest ClientHello and ServerHello
+s.feed(hello)
+if s.process().is_err(){
+return "BAD the honest ClientHello"
+}
+let sflight=s.out
+s.out=[]
+c.feed(sflight[0])
+if c.process().is_err(){
+return "BAD the honest ServerHello"
+}
+if mode==3{
+let sealed=tls.fuzz_seal(c.alg,c.cipher,c.s_secret,22,body)
+let r=tls.fuzz_pieces(mut c,sealed,0)
+return tls.fuzz_line(c,s,r)
+}
+if mode==6{
+let sealed=tls.fuzz_seal(c.alg,c.cipher,c.c_secret,22,body)
+let r=tls.fuzz_pieces(mut s,sealed,0)
+return tls.fuzz_line(c,s,r)
+}
+// the honest end of the handshake
+var rest:List[Bytes]=[]
+for k in 1..sflight.len(){
+rest.push(sflight[k])
+}
+c.feed(Bytes.join_all(rest))
+if c.process().is_err() or c.state!=tls.CONNECTED{
+return "BAD the honest flight"
+}
+s.feed(Bytes.join_all(c.out))
+c.out=[]
+if s.process().is_err() or s.state!=tls.CONNECTED{
+return "BAD the honest Finished"
+}
+s.out=[]
+let c_ap=c.c_secret
+let s_ap=c.s_secret
+var kind=22
+var content=body
+if mode==8{
+if body.is_empty(){
+return "empty"
+}
+kind=body[0]
+content=body[1..body.len()]
+}
+let to_client=tls.fuzz_seal(c.alg,c.cipher,s_ap,kind,content)
+let to_server=tls.fuzz_seal(c.alg,c.cipher,c_ap,kind,content)
+let a=tls.fuzz_pieces(mut c,to_client,0)
+let b=tls.fuzz_pieces(mut s,to_server,0)
+"{tls.fuzz_line(c,s,a)} | {tls.fuzz_line(c,s,b)}"
+}
+/// The files the harness mutates: (name, bytes), from an honest handshake.
+pub fn fuzz_seeds(chain:Str,key:Str,root:Str)->List[(Str,Bytes)]{
+var out:List[(Str,Bytes)]=[]
+let pair=tls.fuzz_pair(chain,key,root).unwrap()
+var c=pair.0
+var s=pair.1
+let hello=c.out[0]
+c.out.clear()
+s.feed(hello)
+let _a=s.process()
+let sflight=s.out
+s.out=[]
+c.feed(sflight[0])
+let _b=c.process()
+let alg=c.alg
+let cipher=c.cipher
+let c_hs=c.c_secret
+let s_hs=c.s_secret
+// the server's flight in plain messages
+var plain=Bytes.of([])
+var number=0
+for k in 1..sflight.len(){
+if sflight[k][0]==23{
+plain=plain.plus(tls.fuzz_open(alg,cipher,s_hs,sflight[k],number))
+number+=1
+}
+}
+var rest:List[Bytes]=[]
+for k in 1..sflight.len(){
+rest.push(sflight[k])
+}
+c.feed(Bytes.join_all(rest))
+let _c=c.process()
+let client_out=c.out
+c.out=[]
+var fin=Bytes.of([])
+var seq=0
+for rec in client_out{
+if rec[0]==23{
+fin=fin.plus(tls.fuzz_open(alg,cipher,c_hs,rec,seq))
+seq+=1
+}
+}
+s.feed(Bytes.join_all(client_out))
+let _d=s.process()
+let tag=|mode:Int,body:Bytes|Bytes.of([mode]).plus(body)
+out.push(("tls_raw_client",tag(0,Bytes.join_all(sflight))))
+out.push(("tls_pieces_client",tag(1+16*7,Bytes.join_all(sflight))))
+out.push(("tls_raw_server",tag(2,hello.plus(Bytes.join_all(client_out)))))
+out.push(("tls_flight",tag(3,plain)))
+out.push(("tls_client_hello",tag(4,hello[5..hello.len()])))
+out.push(("tls_server_hello",tag(5,sflight[0][5..sflight[0].len()])))
+out.push(("tls_client_finished",tag(6,fin)))
+out.push(("tls_key_update",tag(7,tls.message(24,Bytes.of([1])))))
+out.push(("tls_key_update_quiet",tag(7,tls.message(24,Bytes.of([0])))))
+out.push(("tls_ticket",tag(7,tls.message(4,Bytes.of([0]*40)))))
+// key shares of every wrong length in a ClientHello (for the server) and in a ServerHello (for the client), a
+// HelloRetryRequest, and a ServerHello that names a suite and group of its own
+for n in [0,1,5,31,33,64,65,100]{
+let share=Bytes.of([3]*n)
+c.group=0x1d
+out.push(("tls_hello_share_{n}",tag(4,tls.client_hello(c,share,Bytes.of([])))))
+c.group=0x17
+out.push(("tls_hello_p256_share_{n}",tag(4,tls.client_hello(c,share,Bytes.of([])))))
+for group in [0x1d,0x17]{
+let sh=tls.message(2,Bytes.join_all([tls.unhex("0303"),Bytes.of([8]*32),tls.vec8(c.session),tls.u16(0x1303),Bytes.of([0]),tls.vec16(tls.ext(51,tls.u16(group).plus(tls.vec16(share))).plus(tls.ext(43,tls.unhex("0304"))))]))
+out.push(("tls_server_share_{group}_{n}",tag(5,sh)))
+}
+}
+let retry=tls.unhex("cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c")
+let hrr=tls.message(2,Bytes.join_all([tls.unhex("0303"),retry,tls.vec8(c.session),tls.u16(0x1301),Bytes.of([0]),tls.vec16(tls.ext(51,tls.u16(0x17)).plus(tls.ext(43,tls.unhex("0304"))).plus(tls.ext(44,Bytes.of([1,2,3]))))]))
+out.push(("tls_retry",tag(5,hrr)))
+out.push(("tls_data",tag(8,Bytes.of([23]).plus("hello".to_bytes()))))
+out.push(("tls_alert",tag(8,Bytes.of([21,1,0]))))
+out
+}
+/// What the chain check makes of `data`: PEM certificates, the last of them the root, the others the chain (leaf first).
+pub fn fuzz_chain(text:Str)->Str{
+let found=tls.pem(text,"CERTIFICATE")
+if found.len()<2{
+return "few {found.len()}"
+}
+var chain:List[Bytes]=[]
+for k in 0..found.len()-1{
+chain.push(found[k])
+}
+let roots=[found[found.len()-1]]
+var out=""
+var times=["20260601000000","19990101000000","29990101000000"]
+for now in times{
+for host in ["localhost","127.0.0.1","a.test.siqod",""]{
+match tls.verify_chain(chain,roots,host,now){
+ok(_)=>out="{out}+"
+err(why)=>out="{out}-"
+}
+}
+}
+// the pieces the check reads, one by one
+for der in found{
+match tls.parse_cert(der){
+ok(c)=>out="{out} {c.cn.len()}/{c.dns.len()}/{c.ips.len()}/{c.eku.len()}/{c.path_len}/{c.usage}"
+err(_)=>out="{out} x"
+}
+let _s=tls.subject_of(der)
+}
+out
+}

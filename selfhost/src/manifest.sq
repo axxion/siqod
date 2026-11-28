@@ -130,9 +130,12 @@ let n=if b<128{1}else if b<224{2}else if b<240{3}else{4}
 let end=if pos+n>s.byte_len(){s.byte_len()}else{pos+n}
 s.byte_slice(pos,end)
 }
+/// Arrays and inline tables inside one another deeper than this are refused (the reader recurses on the depth).
+const MAX_DEPTH:Int=64
 struct Reader{
 s:Str
 pos:Int
+depth:Int
 }
 impl Reader{
 fn peek(self)->Int{
@@ -165,13 +168,20 @@ if c==34{
 let s=self.string()?
 return ok(Val.VStr(s))
 }
+if c==91 or c==123{
+if self.depth>=MAX_DEPTH{
+return err("arrays and tables nested more than {MAX_DEPTH} levels deep")
+}
+}
 if c==91{
 self.pos+=1
+self.depth+=1
 var items:List[Val]=[]
 loop{
 self.space()
 if self.peek()==93{
 self.pos+=1
+self.depth-=1
 return ok(Val.VArray(items))
 }
 items.push(self.value()?)
@@ -186,11 +196,14 @@ return err("expected `,` or `]` in the array")
 }
 if c==123{
 self.pos+=1
+self.depth+=1
 var members:List[(Str,Val)]=[]
+var names:Set[Str]=Set.new()
 loop{
 self.space()
 if self.peek()==125{
 self.pos+=1
+self.depth-=1
 return ok(Val.VTable(members))
 }
 let start=self.pos
@@ -206,7 +219,7 @@ if self.peek()!=61{
 return err("expected `=` after `{key}`")
 }
 self.pos+=1
-if has_key(members,key){
+if not names.insert(key){
 return err("`{key}` is set twice")
 }
 members.push((key,self.value()?))
@@ -271,8 +284,13 @@ parts.push(c)
 }
 /// Parse TOML into one table whose members are the top-level keys and tables.
 pub fn parse_toml(text:Str)->Res[Val,Str]{
+// The top-level keys, then the tables as they end (a header or the end of the text): the one being read keeps its
+// members and their names apart. Names are looked up in sets: a scan for each of thousands of keys is quadratic.
 var root:List[(Str,Val)]=[]
+var root_names:Set[Str]=Set.new()
 var current:Opt[Str]=none
+var members:List[(Str,Val)]=[]
+var member_names:Set[Str]=Set.new()
 var n=0
 for raw_line in text.split("\n"){
 n+=1
@@ -290,10 +308,16 @@ let name=header.byte_slice(0,header.byte_len()-1).trim()
 if not is_key(name){
 return err("line {n}: `[{name}]` is not a table name")
 }
-if has_key(root,name){
+if root_names.contains(name){
 return err("line {n}: table `[{name}]` appears twice")
 }
-root.push((name,Val.VTable([])))
+match current{
+some(t)=>root.push((t,Val.VTable(members)))
+none=>{}
+}
+members=[]
+member_names=Set.new()
+let _new=root_names.insert(name)
 current=some(name)
 continue
 }
@@ -311,36 +335,29 @@ let rest=line.byte_slice(at+1,line.byte_len()).trim()
 if eq<0 or not is_key(key){
 return err("line {n}: `{key}` is not a key")
 }
-var reader=Reader{s:rest,pos:0}
+var reader=Reader{s:rest,pos:0,depth:0}
 let value=match reader.whole(){
 ok(v)=>v
 err(e)=>return err("line {n}: {e}")
 }
 match current{
-some(t)=>{
-for i in 0..root.len(){
-if root[i].0==t{
-match root[i].1{
-VTable(ms)=>{
-if has_key(ms,key){
+some(_)=>{
+if not member_names.insert(key){
 return err("line {n}: `{key}` is set twice")
 }
-var more=ms
-more.push((key,value))
-root.set(i,(t,Val.VTable(more)))
-}
-_=>{}
-}
-}
-}
+members.push((key,value))
 }
 none=>{
-if has_key(root,key){
+if not root_names.insert(key){
 return err("line {n}: `{key}` is set twice")
 }
 root.push((key,value))
 }
 }
+}
+match current{
+some(t)=>root.push((t,Val.VTable(members)))
+none=>{}
 }
 ok(Val.VTable(root))
 }
@@ -694,14 +711,19 @@ known=i
 }
 }
 var grants:List[Str]=[]
+// A package already reached with all of these grants has had its own dependencies walked with them: walking it again
+// finds nothing new, and a diamond of dependencies (each level on both of the next) would be walked once per path.
+var walk=true
 if known>=0{
 if normal(out[known].package.root)!=normal(package.root){
 return err("two different packages are named `{dep.name}`: `{out[known].package.root}` and `{package.root}`")
 }
 var caps=out[known].caps
+walk=false
 for c in dep.caps{
 if not caps.contains(c){
 caps.push(c)
+walk=true
 }
 }
 out.set(known,Resolved{package:out[known].package,caps:caps})
@@ -710,9 +732,11 @@ grants=caps
 out.push(Resolved{package:package,caps:dep.caps})
 grants=dep.caps
 }
+if walk{
 stack.push(dep.name)
 collect_deps(package,some(grants),mut stack,mut out)?
 let _gone=stack.pop()
+}
 }
 ok(())
 }
