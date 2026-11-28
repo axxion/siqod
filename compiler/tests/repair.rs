@@ -189,3 +189,16 @@ fn mut_parameters_and_call_sites() {
     let (text, said) = fixed(dropped, false);
     assert!(text.contains("fn bump(mut n:Int)") && text.contains("bump(mut x)"), "{text}\n{said}");
 }
+
+/// C35: an enum variant written where a type goes (`Shape.Circle`, `json.Value.Null`) is E0202 with the guessed fix to the
+/// enum: only `fix --all` applies it.
+#[test]
+fn a_variant_in_a_type_position_becomes_its_enum() {
+    let src = "use std.json\n\nenum Shape {\n    Circle(Float)\n}\n\nfn area(s: Shape.Circle) -> Int {\n    0\n}\n\nfn null(v: json.Value.Null) -> Int {\n    0\n}\n\nfn main() {}\n";
+    let (text, _) = fixed(src, false);
+    assert_eq!(text, src, "a guess was applied by the safe fix");
+    let (text, said) = fixed(src, true);
+    assert!(text.contains("fn area(s:Shape)") && text.contains("fn null(v:json.Value)"), "{text}\n{said}");
+    let codes = common::codes(&text);
+    assert!(codes.iter().all(|c| !c.starts_with("E")), "{codes:?}");
+}

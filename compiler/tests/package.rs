@@ -169,6 +169,37 @@ fn module_mistakes_are_reported_in_the_right_file() {
     let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
 }
 
+/// C35: a type path that names no type is reported in every file of a package, also in a module nothing imports, and the
+/// commands that compile or run stop on it as `check` does: a name of another module that is a function or a constant, a
+/// path of three names, a type path through a module that has no such type, and an unknown module.
+#[test]
+fn type_paths_that_name_no_type_are_errors_in_every_command() {
+    let main = "use pkg.cells\n\nfn a(_c: cells.Cell) -> Int {\n    1\n}\n\nfn b(_c: cells.make) -> Int {\n    1\n}\n\nfn c(_c: cells.Nope) -> Int {\n    1\n}\n\nfn d(_c: cells.Cell.Inner) -> Int {\n    1\n}\n\nfn e(_c: nomod.Cell) -> Int {\n    1\n}\n\nfn f(_c: cells.LIMIT) -> Int {\n    1\n}\n\npub fn main() {}\n";
+    let cells = "pub struct Cell {\n    pub x: Int\n}\n\npub const LIMIT: Int = 3\n\npub fn make() -> Cell {\n    Cell { x: 1 }\n}\n";
+    let orphan = "use pkg.cells\n\npub fn q(_c: cells.Missing, _d: cells.make) -> Int {\n    1\n}\n";
+    let pkg = package("typepaths", &[("src/main.sq", main), ("src/cells.sq", cells), ("src/orphan.sq", orphan)]);
+    let out = siq(&pkg, &["check", "--brief"]);
+    let said = text(&out.stderr);
+    for (at, code, msg) in [
+        ("main.sq:7:10", "E0202", "`cells.make` is a function, not a type"),
+        ("main.sq:11:16", "E0209", "has no item `Nope`"),
+        ("main.sq:15:10", "E0202", "`cells.Cell.Inner` is not a type path"),
+        ("main.sq:19:10", "E0200", "unknown name `nomod`"),
+        ("main.sq:23:10", "E0202", "`cells.LIMIT` is a constant, not a type"),
+        ("orphan.sq:3:20", "E0209", "has no item `Missing`"),
+        ("orphan.sq:3:33", "E0202", "`cells.make` is a function, not a type"),
+    ] {
+        assert!(said.lines().any(|l| l.contains(at) && l.contains(code) && l.contains(msg)), "{at} {code}: {said}");
+    }
+    assert!(!said.contains("main.sq:3:"), "a type of the module is fine: {said}");
+    for cmd in [vec!["build"], vec!["run"], vec!["test"]] {
+        let out = siq(&pkg, &cmd);
+        assert!(!out.status.success(), "{cmd:?} accepted it: {}", text(&out.stdout));
+        assert!(text(&out.stderr).contains("E0202"), "{cmd:?}: {}", text(&out.stderr));
+    }
+    let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
+}
+
 /// A field marked `priv` is private to the module of its struct (E0216): reading, setting and
 /// building from another module are refused, the module itself and the other fields are fine.
 #[test]

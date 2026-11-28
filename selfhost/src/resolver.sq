@@ -328,6 +328,10 @@ in_std:Bool
 known_modules:List[Str]
 item_vis:List[ast.Vis]
 item_origin:List[Opt[Str]]
+// What each item is when it is no type (`a function`, `a constant`; "" for a struct, enum, trait or alias), and the
+// variants of an enum: the type paths `module.f` and `Enum.Variant` are E0202.
+item_what:List[Str]
+item_variants:List[List[Str]]
 current_origin:Opt[Str]
 }
 fn from_std(item:ast.Item)->Bool{
@@ -801,21 +805,126 @@ none=>self.error_suggest("E0202",span,"unknown type `{name}`",name,cands)
 }
 }
 fn ty(mut self,t:ast.Type){
+self.ty_in(t,false)
+}
+// What a name of an item is when it is not a type, for the message of E0202 ("" for a type, a trait, an alias).
+fn not_a_type(self,j:Int,const_ok:Bool)->Str{
+let what=self.item_what[j]
+if what.is_empty()or(const_ok and what=="a constant"){
+return ""
+}
+what
+}
+fn not_type_error(mut self,lo:Int,hi:Int,shown:Str,what:Str){
+var d=diag.error("E0202",lo,hi,"`{shown}` is {what}, not a type")
+d.note("a type is a built-in, a `struct`, `enum`, `type` or `trait` of this module, a generic parameter, or `module.Type` of an imported module")
+self.findings.push(d)
+}
+// A path of two or more names in a type position names a type of a module (`module.Type`): the resolver checked that
+// the first name is known, this checks that what it names is a module and what it finds in it is a type (E0202).
+fn type_path_kind(mut self,path:List[ast.Ident],const_ok:Bool){
+let lo=path[0].span.lo
+let hi=path[path.len()-1].span.hi
+let shown=path.map(|p|plain_name(p.name)).join(".")
+let first=plain_name(path[0].name)
+let def=match self.uses.get(lo){
+some(d)=>d
+none=>return
+}
+if path.len()>=3{
+var d=diag.error("E0202",lo,hi,"`{shown}` is not a type path: a type is written `module.Type`")
+d.note("a path of more than two names names no type; import the module and write `module.Type`")
+// `module.Enum.Variant`: a variant is not a type, the enum is.
+if path.len()==3{
+match def{
+Import(i)=>{
+match self.std_imports.get(i){
+some(m)=>{
+match self.items.get("{m}.{path[1].name}"){
+some(Item(j))=>{
+if self.item_variants[j].contains(path[2].name){
+d.guess_fix(lo,hi,"{first}.{path[1].name}")
+}
+}
+_=>{}
+}
+}
+none=>{}
+}
+}
+_=>{}
+}
+}
+self.findings.push(d)
+return
+}
+match def{
+Import(i)=>{
+match self.std_imports.get(i){
+some(m)=>{
+match self.items.get("{m}.{path[1].name}"){
+some(Item(j))=>{
+let what=self.not_a_type(j,const_ok)
+if not what.is_empty(){
+self.not_type_error(lo,hi,shown,what)
+}
+}
+_=>{}
+}
+}
+none=>{}
+}
+}
+Item(j)=>{
+// `Enum.Variant`: a variant is not a type, the enum is.
+if self.item_variants[j].contains(path[1].name){
+var d=diag.error("E0202",lo,hi,"`{shown}` is a variant, not a type")
+d.note("write the enum `{first}` as the type")
+d.guess_fix(lo,hi,first)
+self.findings.push(d)
+}else if self.item_what[j].is_empty(){
+var d=diag.error("E0202",lo,hi,"`{shown}` is not a type: `{first}` is a type, not a module")
+d.note("a type is written `module.Type`; the types a type holds (its fields, its variants) are not types of their own")
+self.findings.push(d)
+}else{
+self.error("E0202",path[0].span,"`{first}` is {self.item_what[j]}, not a module")
+}
+}
+Local(_)=>self.error("E0202",path[0].span,"`{first}` is a variable, not a module")
+Generic=>self.error("E0202",path[0].span,"`{first}` is a type parameter, not a module")
+Builtin=>self.error("E0202",path[0].span,"`{first}` is a built-in, not a module")
+}
+}
+fn ty_in(mut self,t:ast.Type,const_ok:Bool){
 match t.kind{
 Path{path,args}=>{
 if path.len()==1{
 self.lookup_type_name(path[0].name,path[0].span)
+// A name that is an item but no type: a function, a constant (a constant is allowed as a generic argument).
+if not self.is_generic(path[0].name)and not builtin_types().contains(path[0].name){
+match self.items.get(path[0].name){
+some(Item(j))=>{
+let what=self.not_a_type(j,const_ok)
+if not what.is_empty(){
+self.not_type_error(path[0].span.lo,path[0].span.hi,plain_name(path[0].name),what)
+}
+}
+some(Import(_))=>self.not_type_error(path[0].span.lo,path[0].span.hi,plain_name(path[0].name),"a module")
+_=>{}
+}
+}
 }else{
 // `module.Type`: the module must be imported.
 self.value_name(path[0].name,path[0].span)
 if path.len()==2{
 let base=ast.expr(ast.ExprKind.Ident(path[0].name),path[0].span.lo,path[0].span.hi)
-self.module_member(base,path[1])
+self.module_member(base,path[1],true)
 }
+self.type_path_kind(path,const_ok)
 }
 for a in args{
 match a{
-TypeArgType(x)=>self.ty(x)
+TypeArgType(x)=>self.ty_in(x,true)
 TypeArgConst(e)=>self.expr(e)
 }
 }
@@ -1282,7 +1391,7 @@ self.expr(a)
 }
 Field{base,name}=>{
 self.expr(base)
-self.module_member(base,name)
+self.module_member(base,name,false)
 }
 TupleField{base,..}=>self.expr(base)
 Try(inner)=>self.expr(inner)
@@ -1401,7 +1510,7 @@ self.block(body)
 }
 }
 // `module.item` for an imported library module.
-fn module_member(mut self,base:ast.Expr,name:ast.Ident){
+fn module_member(mut self,base:ast.Expr,name:ast.Ident,types_only:Bool){
 match base.kind{
 Ident(_)=>{}
 _=>return
@@ -1439,7 +1548,17 @@ let prefix="{module}."
 var members:List[Str]=[]
 for k in self.items.keys(){
 if k.starts_with(prefix){
+// In a type position only the types of the module are candidates.
+var wanted=true
+if types_only{
+match self.items.get(k){
+some(Item(j))=>wanted=self.item_what[j].is_empty()
+_=>{}
+}
+}
+if wanted{
 members.push(k.byte_slice(prefix.byte_len(),k.byte_len()))
+}
 }
 }
 let shown=if self.known_modules.contains(module)and not module.contains("."){"std.{module}"}else{module}
@@ -1459,6 +1578,20 @@ self.error_suggest("E0209",name.span,"module `{shown}` has no item `{name.name}`
 /// part that is the file itself, in the line format of `siq resolve`.
 /// Resolve the first `nuser` items of the program; the library is trusted, and its names are what
 /// the file's items are bound to.
+fn item_what_of(i:ast.Item)->Str{
+match i.kind{
+Fn(_)=>"a function"
+Extern(_)=>"a function"
+Const(_)=>"a constant"
+_=>""
+}
+}
+fn item_variants_of(i:ast.Item)->List[Str]{
+match i.kind{
+Enum(e)=>e.variants.map(|v|v.name.name)
+_=>[]
+}
+}
 pub fn resolve_items(items:List[ast.Item],nuser:Int,src:Str)->Resolver{
 var r=Resolver{
 findings:[],
@@ -1490,6 +1623,8 @@ none=>""
 }),
 item_vis:items.map(|i|i.vis),
 item_origin:items.map(|i|i.origin),
+item_what:items.map(|i|item_what_of(i)),
+item_variants:items.map(|i|item_variants_of(i)),
 current_origin:none,
 }
 r.collect(items)

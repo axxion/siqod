@@ -126,6 +126,24 @@ fn diagnostics_hover_formatting_and_shutdown() {
     assert!(c.child.wait().unwrap().success());
 }
 
+/// C35: a name in a type position that is no type (a function, a variant, a path of three names) is E0202 in the
+/// editor too, at the path, with the guessed fix of a variant to its enum.
+#[test]
+fn names_that_are_no_type_are_reported_in_the_editor() {
+    let mut c = Client::start();
+    c.request("initialize", "{\"capabilities\":{}}");
+    c.notify("initialized", "{}");
+    let src = "enum Shape {\n    Circle(Float)\n}\nfn helper() -> Int {\n    1\n}\nfn a(_x: helper) -> Int {\n    1\n}\nfn b(_x: Shape.Circle) -> Int {\n    1\n}\nfn d(_x: math.sub.Nope) -> Int {\n    1\n}\npub fn main() {}\n";
+    let n = c.open("file:///t.sq", src);
+    let ds = diagnostics(&n);
+    let line = |d: &Value| d.get("range").unwrap().get("start").unwrap().get("line").and_then(Value::as_i64).unwrap();
+    let codes: Vec<(&str, i64)> = ds.iter().map(|d| (d.get("code").and_then(Value::as_str).unwrap(), line(d))).collect();
+    assert!(codes.contains(&("E0202", 6)) && codes.contains(&("E0202", 9)) && codes.contains(&("E0202", 12)), "{codes:?}");
+    let variant = ds.iter().find(|d| d.get("code").and_then(Value::as_str) == Some("E0202") && line(d) == 9).unwrap();
+    assert_eq!(variant.get("data").unwrap().get("edits").unwrap().as_array().unwrap()[0].get("newText").and_then(Value::as_str), Some("Shape"));
+    finish(c);
+}
+
 #[test]
 fn syntax_errors_and_non_ascii_positions() {
     let mut c = Client::start();
