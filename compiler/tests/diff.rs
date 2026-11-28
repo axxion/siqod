@@ -289,7 +289,10 @@ fn a_text_index_is_a_character_on_every_backend() {
 /// the module itself, with its own message and status 134, so this runs on the `node` host of the tests only.
 #[test]
 fn a_runaway_recursion_on_wasm_ends_with_the_words_of_the_runtime() {
-    if !Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success()) {
+    // The host needs a `node` whose `wasi` has `getImportObject` (20 and later; older ones cannot run it at all).
+    let probe = "process.exit(typeof require('node:wasi').WASI.prototype.getImportObject === 'function' ? 0 : 1)";
+    if !Command::new("node").args(["--no-warnings", "-e", probe]).output().is_ok_and(|o| o.status.success()) {
+        eprintln!("skipped: no `node` with `wasi.getImportObject`");
         return;
     }
     let src = "fn f(n:Int)->Int{\nif n==0{\nreturn 0\n}\n1+f(n+1)\n}\nfn main(){\nprint(\"before\")\nprint(f(1))\n}\n";
