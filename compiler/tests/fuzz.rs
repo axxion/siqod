@@ -482,7 +482,7 @@ fn structured_inputs(kind: &str, rng: &mut Rng, iters: usize) -> Vec<Vec<u8>> {
     if kind == "chain" {
         // the unharmed bundle, then a systematic walk (every element of every certificate, every damage, spread over the
         // run by a stride), then random damages
-        out.push(chain_bundle(rng, &ders, 0, Some((0, 10))));
+        out.push(ders.iter().map(|d| der::pem("CERTIFICATE", d)).collect::<String>().into_bytes());
         let nodes: Vec<usize> = ders.iter().map(|d| der::count(&der::parse(d).unwrap())).collect();
         let space: usize = nodes.iter().sum::<usize>() * 12;
         for i in 0..iters {
@@ -722,6 +722,57 @@ fn run_driver(exe: &Path, kind: &str, auth: &Path, inputs: &[(String, Vec<u8>)])
     findings
 }
 
+/// What the driver prints for each of `inputs` (in order, one line each).
+fn driver_lines(exe: &Path, kind: &str, auth: &Path, inputs: &[(String, Vec<u8>)]) -> Vec<(String, String)> {
+    let work = scratch("fuzzcanary");
+    let file = work.join(format!("{kind}.pack"));
+    std::fs::write(&file, pack(inputs)).unwrap();
+    let mut cmd = Command::new(exe);
+    cmd.arg(kind).arg(&file).arg(auth);
+    let o = run_limited(cmd, 180);
+    let _ = std::fs::remove_dir_all(&work);
+    assert_eq!(o.status, 0, "{kind}: the driver ended with status {}: {}{}", o.status, o.stdout, o.stderr);
+    o.stdout.lines().filter_map(|l| l.split_once(' ')).map(|(n, r)| (n.to_string(), r.to_string())).collect()
+}
+
+/// The unharmed inputs get where they should: a run in which every input is refused at the first byte (a wrong test
+/// authority, a seed that is not read) would pass the fuzzing and prove nothing.
+fn canaries(exe: &Path, auth: &Path, seed_dir: &Path) {
+    let line_of = |lines: &[(String, String)], name: &str| lines.iter().find(|(n, _)| n == name).unwrap_or_else(|| panic!("no line for {name}")).1.clone();
+    // TLS: the honest handshake, its pieces and its data
+    let tls: Vec<(String, Vec<u8>)> = files_in(seed_dir).into_iter().filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("tls_")).map(|p| (p.file_name().unwrap().to_string_lossy().to_string(), std::fs::read(&p).unwrap())).collect();
+    let lines = driver_lines(exe, "tls", auth, &tls);
+    for (name, want) in [
+        ("tls_raw_client", "ok c=5/"),
+        ("tls_pieces_client", "ok c=5/"),
+        ("tls_raw_server", "s=5/"),
+        ("tls_flight", "ok c=5/"),
+        ("tls_client_finished", "ok c=1/false/0/0 s=5/"),
+        ("tls_data", "c=5/false/1/0 s=5/false/1/0 | ok c=5/false/1/0 s=5/false/1/0"),
+        ("tls_key_update", "ok c=5/false/0/1 s=5/false/0/1 | ok c=5/false/0/1 s=5/false/0/1"),
+    ] {
+        let got = line_of(&lines, name);
+        assert!(got.contains(want), "{name}: {got:?} does not contain {want:?}");
+    }
+    // the chain of the test authority is trusted for `localhost` on the three dates it is checked at: now, before, after
+    let (chain, _key, root) = authority();
+    let clean = format!("{chain}{root}").into_bytes();
+    let lines = driver_lines(exe, "chain", auth, &[("clean".to_string(), clean)]);
+    assert!(line_of(&lines, "clean").starts_with("+++"), "the chain of the test authority: {:?}", line_of(&lines, "clean"));
+    // HTTP and JSON
+    let http = |kind: &str, text: &str| line_of(&driver_lines(exe, kind, auth, &[("x".to_string(), text.as_bytes().to_vec())]), "x");
+    let got = http("http_req", "POST /a/b?x=1 HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhello");
+    assert!(got.starts_with("ok 4 4 3 HTTP/1.1 2 5 5"), "{got:?}");
+    let got = http("http_resp", "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello");
+    assert!(got.starts_with("ok 200 true 1 5 5"), "{got:?}");
+    let got = http("http_serve", "GET /a HTTP/1.1\r\nHost: h\r\n\r\nGET /b HTTP/1.1\r\nHost: h\r\n\r\n");
+    // (the second answer is written to a peer that has closed: whether that is already an error depends on the system)
+    assert!(matches!(got.as_str(), "ok 1" | "ok 2"), "{got:?}");
+    let doc = kinds(seed_dir).into_iter().find(|k| k.name == "json_typed").unwrap().seeds.remove(0);
+    let got = driver_lines(exe, "json_typed", auth, &[("x".to_string(), doc)]).remove(0).1;
+    assert!(!got.starts_with("- "), "the document of the typed decode is refused: {got:?}");
+}
+
 #[test]
 fn the_library_parsers_survive_mutated_inputs() {
     let iters = env_num("SIQ_FUZZ_ITERS", 120) as usize;
@@ -736,6 +787,7 @@ fn the_library_parsers_survive_mutated_inputs() {
     std::fs::write(auth.join("root.pem"), root).unwrap();
     let o = Command::new(&exe).arg("gen").arg(&seed_dir).arg(&auth).output().unwrap();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    canaries(&exe, &auth, &seed_dir);
     let mut all = vec![];
     for k in kinds(&seed_dir) {
         let structured = k.name == "chain" || k.name == "pemkey";
