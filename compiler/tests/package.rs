@@ -174,8 +174,8 @@ fn module_mistakes_are_reported_in_the_right_file() {
 /// path of three names, a type path through a module that has no such type, and an unknown module.
 #[test]
 fn type_paths_that_name_no_type_are_errors_in_every_command() {
-    let main = "use pkg.cells\n\nfn a(_c: cells.Cell) -> Int {\n    1\n}\n\nfn b(_c: cells.make) -> Int {\n    1\n}\n\nfn c(_c: cells.Nope) -> Int {\n    1\n}\n\nfn d(_c: cells.Cell.Inner) -> Int {\n    1\n}\n\nfn e(_c: nomod.Cell) -> Int {\n    1\n}\n\nfn f(_c: cells.LIMIT) -> Int {\n    1\n}\n\npub fn main() {}\n";
-    let cells = "pub struct Cell {\n    pub x: Int\n}\n\npub const LIMIT: Int = 3\n\npub fn make() -> Cell {\n    Cell { x: 1 }\n}\n";
+    let main = "use pkg.cells\n\nfn a(_c: cells.Cell) -> Int {\n    1\n}\n\nfn b(_c: cells.make) -> Int {\n    1\n}\n\nfn c(_c: cells.Nope) -> Int {\n    1\n}\n\nfn d(_c: cells.Cell.Inner) -> Int {\n    1\n}\n\nfn e(_c: nomod.Cell) -> Int {\n    1\n}\n\nfn f(_c: cells.LIMIT) -> Int {\n    1\n}\n\nfn g(_c: cells.Area) -> Int {\n    1\n}\n\nfn h(_c: List[cells.LIMIT]) -> Int {\n    1\n}\n\npub fn main() {}\n";
+    let cells = "pub struct Cell {\n    pub x: Int\n}\n\npub trait Area {\n    fn area(self) -> Int\n}\n\npub const LIMIT: Int = 3\n\npub fn make() -> Cell {\n    Cell { x: 1 }\n}\n";
     let orphan = "use pkg.cells\n\npub fn q(_c: cells.Missing, _d: cells.make) -> Int {\n    1\n}\n";
     let pkg = package("typepaths", &[("src/main.sq", main), ("src/cells.sq", cells), ("src/orphan.sq", orphan)]);
     let out = siq(&pkg, &["check", "--brief"]);
@@ -186,6 +186,8 @@ fn type_paths_that_name_no_type_are_errors_in_every_command() {
         ("main.sq:15:10", "E0202", "`cells.Cell.Inner` is not a type path"),
         ("main.sq:19:10", "E0200", "unknown name `nomod`"),
         ("main.sq:23:10", "E0202", "`cells.LIMIT` is a constant, not a type"),
+        ("main.sq:27:10", "E0301", "trait `cells.Area` used as a type | fix cells.Area=>dyn cells.Area"),
+        ("main.sq:31:15", "E0202", "`cells.LIMIT` is a constant, not a type"),
         ("orphan.sq:3:20", "E0209", "has no item `Missing`"),
         ("orphan.sq:3:33", "E0202", "`cells.make` is a function, not a type"),
     ] {
