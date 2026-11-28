@@ -481,6 +481,100 @@ fn main() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The checker (`siq check`) accepts loops (a count that is a value, `while`, `break`, `continue`), `match` on numbers, enums and pairs with guards, an early
+/// `return`, a list indexed by a value and written through it, and `discard`; what stays out keeps its code: `loop` and `for` over a collection are `E0497`, a
+/// recursion is `E0494`. (The recorded diagnostics of `tests/diag/shader_rules.sq` do not hold these, so that file and its recordings stay as they were.)
+#[test]
+fn the_checker_accepts_the_forms_that_are_lowered_and_names_what_stays_out() {
+    let dir = common::scratch("gpu-check-forms");
+    std::fs::create_dir_all(&dir).unwrap();
+    let ok = "enum Kind {
+    Soft
+    Hard
+}
+
+@shader
+fn ok_kind(i: Int) -> Kind {
+    match i {
+        0 => Kind.Soft
+        _ => Kind.Hard
+    }
+}
+
+@shader
+fn ok_forms(n: Int, k: Int) -> F32 {
+    var acc = [0.0, 0.0, 0.0]
+    for i in 0..n {
+        if i == k {
+            continue
+        }
+        var j = 0
+        while j < 3 {
+            if j > i {
+                break
+            }
+            acc[j] = acc[j] + 1.0
+            j += 1
+        }
+    }
+    if n > 100 {
+        return 0.0
+    }
+    match (ok_kind(k), n) {
+        (Kind.Soft, 0) => acc[k % 3]
+        (Kind.Hard, m) if m > 2 => acc[0] + acc[2]
+        _ => acc[1]
+    }
+}
+
+@shader(fragment)
+fn ok_fs(f: gpu.FragIn, b: gpu.Binds) -> gpu.FragOut {
+    let v = ok_forms(f.frag_coord.x.to[Int](), 1)
+    if v < 0.5 {
+        return gpu.discard()
+    }
+    gpu.color(gpu.v4(v, v, v, 1.0))
+}
+
+fn main() {
+}
+";
+    std::fs::write(dir.join("ok.sq"), ok).unwrap();
+    let o = common::siq_in(&dir, &["check", "ok.sq"]);
+    assert_eq!((o.status, o.stderr.trim()), (0, "ok"), "{}", o.stdout);
+    let o = common::siq_in(&dir, &["shader", "ok.sq", "-o", "out"]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
+    let bad = "@shader
+fn spins(x: F32) -> F32 {
+    var s = x
+    loop {
+        s = s * 0.5
+        if s < 0.01 {
+            break
+        }
+    }
+    s
+}
+
+@shader
+fn forever(n: Int) -> Int {
+    if n <= 0 {
+        0
+    } else {
+        forever(n - 1) + 1
+    }
+}
+
+fn main() {
+}
+";
+    std::fs::write(dir.join("bad.sq"), bad).unwrap();
+    let o = common::siq_in(&dir, &["check", "bad.sq"]);
+    let text = format!("{}{}", o.stdout, o.stderr);
+    assert!(o.status != 0 && text.contains("E0497") && text.contains("E0494"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// What the compiler does not lower is an `E0499`, and a resource named by a value is `E0500` (the checker): never a crash and never a module.
 #[test]
 fn what_is_not_lowered_is_a_diagnostic_and_not_a_crash() {
