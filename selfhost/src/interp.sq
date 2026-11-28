@@ -851,7 +851,7 @@ pub max_depth:Int
 /// Remaining instruction budget (guards `comptime` against runaway loops).
 pub fuel:Int
 mem:List[MemBlock]
-pub kills:Map[Int,Kills]
+pub kills:List[Opt[Kills]]
 // The words of the memo tables of `opt` (`memo.load`, `memo.store`), by address; absent is zero.
 memo:Map[Int,Int]
 // Whether library operations with effects trap (`comptime` code is pure), or go to `host`.
@@ -876,11 +876,11 @@ locked:List[Bool]
 fakes:List[Int]
 }
 pub fn new_interp(funcs:List[sir.Func],cx:tyctx.Cx)->Interp{
-Interp{funcs:funcs,cx:cx,depth:0,max_depth:MAX_DEPTH,fuel:MAX_INT_FUEL,mem:[],kills:Map.new(),memo:Map.new(),pure:true,host:|n,a|err("`{n}` is not available"),frames:[],global:0,cancel_flag:0,boxes:[],free_boxes:[],failures:[],cells:[],locked:[],fakes:[0,0,0,0,0,0]}
+Interp{funcs:funcs,cx:cx,depth:0,max_depth:MAX_DEPTH,fuel:MAX_INT_FUEL,mem:[],kills:no_kills(funcs.len()),memo:Map.new(),pure:true,host:|n,a|err("`{n}` is not available"),frames:[],global:0,cancel_flag:0,boxes:[],free_boxes:[],failures:[],cells:[],locked:[],fakes:[0,0,0,0,0,0]}
 }
 /// An interpreter for running a program: effects go to `host`.
 pub fn new_runner(funcs:List[sir.Func],cx:tyctx.Cx,host:|Str,List[Rv]|->Res[Rv,Str])->Interp{
-Interp{funcs:funcs,cx:cx,depth:0,max_depth:MAX_DEPTH,fuel:MAX_INT_FUEL,mem:[],kills:Map.new(),memo:Map.new(),pure:false,host:host,frames:[],global:0,cancel_flag:0,boxes:[],free_boxes:[],failures:[],cells:[],locked:[],fakes:[0,0,0,0,0,0]}
+Interp{funcs:funcs,cx:cx,depth:0,max_depth:MAX_DEPTH,fuel:MAX_INT_FUEL,mem:[],kills:no_kills(funcs.len()),memo:Map.new(),pure:false,host:host,frames:[],global:0,cancel_flag:0,boxes:[],free_boxes:[],failures:[],cells:[],locked:[],fakes:[0,0,0,0,0,0]}
 }
 const MAX_INT_FUEL=9223372036854775807
 fn pure_blocked(head:Str)->Bool{
@@ -1108,6 +1108,36 @@ id==0
 pub struct Kills{
 insts:List[Int]
 terms:List[Int]
+// Per value: what `builtin` needs of an `IBuiltin` (the others hold `NO_SITE`).
+sites:List[BSite]
+// Per value, the shortcut `run` takes for it (0: none, the general code runs; see `fast_kind`), its operands, the range of the
+// integer type of a first operand (`lo`, `hi`), the width of that type and the value of a constant.
+kind:List[Int]
+oa:List[Int]
+ob:List[Int]
+oc:List[Int]
+lo:List[Int]
+hi:List[Int]
+bits:List[Int]
+consts:List[Rv]
+lists:List[List[Int]]
+its:List[types.IntTy]
+// A frame of the function before anything ran: `RUnit` for every value.
+blank:List[Rv]
+}
+// An `IBuiltin` as the interpreter calls it: whether none of the checks `builtin` makes of the name apply (`plain`), the name
+// after `canonical`, and the types of the arguments. All of it depends on the instruction alone, so it is made once.
+struct BSite{
+plain:Bool
+name:Str
+tys:List[types.Ty]
+}
+fn no_kills(n:Int)->List[Opt[Kills]]{
+var out:List[Opt[Kills]]=List.with_capacity(n)
+for _i in 0..n{
+out.push(none)
+}
+out
 }
 const WORD=60
 fn zeros(n:Int)->List[Int]{
@@ -1251,7 +1281,445 @@ DParam(_,_)=>bit_clear(mut live,v)
 k-=1
 }
 }
-Kills{insts:insts,terms:terms}
+let sites=sites_of(f)
+let pl=fast_plan(f,sites)
+Kills{insts:insts,terms:terms,sites:sites,kind:pl.kind,oa:pl.oa,ob:pl.ob,oc:pl.oc,lo:pl.lo,hi:pl.hi,bits:pl.bits,consts:pl.consts,lists:pl.lists,its:pl.its,blank:blank_frame(f.values.len())}
+}
+/// Whether `builtin` goes straight to the table of names for `raw_name`: none of the checks it makes first apply.
+fn plain_name(raw_name:Str)->Bool{
+if raw_name.starts_with("Ptr.of:")or pure_blocked(raw_name.split(".")[0]){
+return false
+}
+if raw_name.starts_with("Shared.")or raw_name.starts_with("Atomic.")or raw_name.starts_with("sys.fake")or raw_name.starts_with("sys.set_fake")or raw_name=="U8x16.load_buf"{
+return false
+}
+let name=canonical(raw_name)
+match types.lane_by_name(name.split(".")[0]){
+some(_)=>return false
+none=>{}
+}
+not name.starts_with("memo.table.")
+}
+/// What `run` keeps of each `IBuiltin` of `f`, by value.
+fn sites_of(f:sir.Func)->List[BSite]{
+var out:List[BSite]=List.with_capacity(f.values.len())
+for v in 0..f.values.len(){
+var site=BSite{plain:false,name:"",tys:[]}
+match f.values[v].def{
+DInst(inst)=>{
+match inst{
+IBuiltin(name,xs)=>{
+var tys:List[types.Ty]=List.with_capacity(xs.len())
+for x in xs{
+tys.push(f.values[x].ty)
+}
+site=BSite{plain:plain_name(name),name:canonical(name),tys:tys}
+}
+_=>{}
+}
+}
+DParam(_,_)=>{}
+}
+out.push(site)
+}
+out
+}
+fn blank_frame(n:Int)->List[Rv]{
+var out:List[Rv]=List.with_capacity(n)
+for _i in 0..n{
+out.push(Rv.RUnit)
+}
+out
+}
+struct Fast{
+kind:List[Int]
+oa:List[Int]
+ob:List[Int]
+oc:List[Int]
+lo:List[Int]
+hi:List[Int]
+bits:List[Int]
+consts:List[Rv]
+lists:List[List[Int]]
+its:List[types.IntTy]
+}
+// The kinds of shortcut (`Kills.kind`): 1 a constant, 2 `dup`, 3 `drop`, 4 `index`, 5 `len`, 6 `List.set`, 7 `Buf.set`, 8 `List.push`, 9 an
+// integer conversion (`to`), 10 a conversion to `Float`, 11 a field or tuple element, 12 a variant's tag, 22 to 24 `wrap_add`, `wrap_sub` and `wrap_mul`, 25 `Float.bits`, 26 `Float.from_bits`, 27 `math.sqrt`, 28 `take_field`, 29 `set_field` and `put_field`, 30 a variant's field, 13 `Str.byte_len`, 14 `Str.byte_at`, 15 a unary operator, 16 a tuple or struct, 17 a variant, 32 and above an `IBin` (32 plus the
+// operator's number, `bin_code`).
+fn bin_code(op:sir.SBin)->Int{
+match op{
+Add=>0
+Sub=>1
+Mul=>2
+Div=>3
+Rem=>4
+And=>5
+Or=>6
+Xor=>7
+Shl=>8
+Shr=>9
+Eq=>10
+Ne=>11
+Lt=>12
+Le=>13
+Gt=>14
+Ge=>15
+}
+}
+fn int_lo(it:types.IntTy)->Int{
+match it{
+I8=>-128
+I16=>-32768
+I32=>-2147483648
+I64=>wide.MIN_INT
+_=>0
+}
+}
+fn int_hi(it:types.IntTy)->Int{
+match it{
+I8=>127
+U8=>255
+I16=>32767
+U16=>65535
+I32=>2147483647
+U32=>4294967295
+_=>wide.MAX_INT
+}
+}
+fn fast_plan(f:sir.Func,sites:List[BSite])->Fast{
+let n=f.values.len()
+var its:List[types.IntTy]=List.with_capacity(n)
+for _i in 0..n{
+its.push(types.IntTy.I64)
+}
+var pl=Fast{kind:zeros(n),oa:zeros(n),ob:zeros(n),oc:zeros(n),lo:zeros(n),hi:zeros(n),bits:zeros(n),consts:[],lists:[],its:its}
+for v in 0..n{
+var c=Rv.RUnit
+var ls:List[Int]=[]
+match f.values[v].def{
+DInst(inst)=>{
+match inst{
+IConst(k)=>{
+pl.kind.set(v,1)
+match k{
+KInt(i)=>{
+if i<0 and f.values[v].ty==types.Ty.TInt(types.IntTy.U64){
+c=Rv.RBig(i)
+}else{
+c=Rv.RInt(i)
+}
+}
+KFloat(x)=>c=Rv.RFloat(x)
+KBool(b)=>c=Rv.RBool(b)
+KChar(c1)=>c=Rv.RChar(c1)
+KStr(s)=>c=Rv.RStr(s)
+KUnit=>c=Rv.RUnit
+}
+}
+IDup(_)=>pl.kind.set(v,2)
+IDrop(x)=>{
+pl.kind.set(v,3)
+pl.oa.set(v,x)
+}
+IBin(op,a,b)=>{
+pl.kind.set(v,32+bin_code(op))
+pl.oa.set(v,a)
+pl.ob.set(v,b)
+let it=int_ty_of(f.values[a].ty).unwrap_or(types.IntTy.I64)
+pl.lo.set(v,int_lo(it))
+pl.hi.set(v,int_hi(it))
+pl.bits.set(v,types.int_bits(it))
+}
+ITupleGet(x,i)=>{
+pl.kind.set(v,11)
+pl.oa.set(v,x)
+pl.ob.set(v,i)
+}
+IField(x,i)=>{
+pl.kind.set(v,11)
+pl.oa.set(v,x)
+pl.ob.set(v,i)
+}
+ITag(x)=>{
+pl.kind.set(v,12)
+pl.oa.set(v,x)
+}
+ITakeField(x,i)=>{
+pl.kind.set(v,28)
+pl.oa.set(v,x)
+pl.ob.set(v,i)
+}
+ISetField(x,i,y)=>{
+pl.kind.set(v,29)
+pl.oa.set(v,x)
+pl.ob.set(v,i)
+pl.oc.set(v,y)
+}
+IPutField(x,i,y)=>{
+pl.kind.set(v,29)
+pl.oa.set(v,x)
+pl.ob.set(v,i)
+pl.oc.set(v,y)
+}
+IVariantField(x,_,i)=>{
+pl.kind.set(v,30)
+pl.oa.set(v,x)
+pl.ob.set(v,i)
+}
+ITakeVariantField(x,_,i)=>{
+pl.kind.set(v,30)
+pl.oa.set(v,x)
+pl.ob.set(v,i)
+}
+IUn(op,x)=>{
+pl.kind.set(v,15)
+pl.oa.set(v,x)
+pl.ob.set(v,match op{
+Neg=>0
+Not=>1
+BitNot=>2
+})
+let it=int_ty_of(f.values[v].ty).unwrap_or(types.IntTy.I64)
+pl.lo.set(v,int_lo(it))
+pl.hi.set(v,int_hi(it))
+}
+ITuple(xs)=>{
+pl.kind.set(v,16)
+ls=xs
+}
+IStruct(_,xs)=>{
+pl.kind.set(v,16)
+ls=xs
+}
+IVariant(_,i,xs)=>{
+pl.kind.set(v,17)
+pl.ob.set(v,i)
+ls=xs
+}
+IBuiltin(_,xs)=>{
+let site=sites[v]
+if site.plain{
+let ret=f.values[v].ty
+var kd=0
+let nm=site.name
+if(nm=="index"or nm=="index_unchecked")and xs.len()==2{
+kd=4
+}else if nm=="len"and xs.len()==1{
+kd=5
+}else if nm=="List.set"and xs.len()==3{
+kd=6
+}else if nm=="Buf.set"and xs.len()==3 and types.buf_elem(ret)!=some(types.Ty.TFloat(types.FloatTy.F32)){
+kd=7
+}else if nm=="List.push"and xs.len()==2{
+kd=8
+}else if nm=="Bytes.byte_at"and xs.len()==2{
+kd=4
+}else if(nm.ends_with(".wrap_add")or nm.ends_with(".wrap_sub")or nm.ends_with(".wrap_mul"))and xs.len()==2{
+kd=if nm.ends_with("add"){22}else if nm.ends_with("sub"){23}else{24}
+pl.its.set(v,int_ty_of(ret).unwrap_or(types.IntTy.I64))
+}else if nm=="Float.bits"and xs.len()==1{
+kd=25
+}else if nm=="Float.from_bits"and xs.len()==1{
+kd=26
+}else if nm=="math.sqrt"and xs.len()==1{
+kd=27
+}else if nm=="Str.byte_len"and xs.len()==1{
+kd=13
+}else if nm=="Str.byte_at"and xs.len()==2{
+kd=14
+}else if nm.ends_with(".to")and xs.len()==1{
+match ret{
+TInt(it)=>{
+kd=9
+pl.lo.set(v,int_lo(it))
+pl.hi.set(v,int_hi(it))
+}
+TFloat(fl)=>{
+if fl==types.FloatTy.F64{
+kd=10
+}
+}
+_=>{}
+}
+}
+if kd!=0{
+pl.kind.set(v,kd)
+pl.oa.set(v,xs[0])
+if xs.len()>1{
+pl.ob.set(v,xs[1])
+}
+if xs.len()>2{
+pl.oc.set(v,xs[2])
+}
+}
+}
+}
+_=>{}
+}
+}
+DParam(_,_)=>{}
+}
+pl.consts.push(c)
+pl.lists.push(ls)
+}
+pl
+}
+/// The result of an operator on two values when both are `RInt` (of a type with the range `kl.lo[v]` to `kl.hi[v]`, `kl.bits[v]` wide) or both
+/// `RFloat`, as `bin_op` computes it; `RUnit` (no operator has that result) when the general code has to decide: other values, a result
+/// out of range, an error.
+fn fast_bin(op:Int,x:Rv,y:Rv,kl:Kills,v:Int)->Rv{
+match x{
+RInt(a)=>{
+match y{
+RInt(b)=>{
+if op>=10{
+if op==12{
+return Rv.RBool(a<b)
+}else if op==10{
+return Rv.RBool(a==b)
+}else if op==13{
+return Rv.RBool(a<=b)
+}else if op==14{
+return Rv.RBool(a>b)
+}else if op==15{
+return Rv.RBool(a>=b)
+}else{
+return Rv.RBool(a!=b)
+}
+}
+if op==0{
+if half(a)and half(b){
+let r=a+b
+if r>=kl.lo[v]and r<=kl.hi[v]{
+return Rv.RInt(r)
+}
+}
+}else if op==1{
+if half(a)and half(b){
+let r=a-b
+if r>=kl.lo[v]and r<=kl.hi[v]{
+return Rv.RInt(r)
+}
+}
+}else if op==2{
+if small(a)and small(b){
+let r=a*b
+if r>=kl.lo[v]and r<=kl.hi[v]{
+return Rv.RInt(r)
+}
+}
+}else if op==5{
+let r=a&b
+if r>=0 or kl.lo[v]<0{
+return Rv.RInt(r)
+}
+}else if op==9{
+if b>=0 and b<kl.bits[v]{
+return Rv.RInt(a>>b)
+}
+}else if op==3{
+if b>0{
+let r=a/b
+if r>=kl.lo[v]and r<=kl.hi[v]{
+return Rv.RInt(r)
+}
+}
+}else if op==4{
+if b>0{
+let r=a%b
+if r>=kl.lo[v]and r<=kl.hi[v]{
+return Rv.RInt(r)
+}
+}
+}else if op==6{
+let r=a|b
+if r>=0 or kl.lo[v]<0{
+return Rv.RInt(r)
+}
+}else if op==7{
+let r=a^b
+if r>=0 or kl.lo[v]<0{
+return Rv.RInt(r)
+}
+}else if op==8{
+if kl.bits[v]==64 and kl.lo[v]<0 and b>=0 and b<64{
+return Rv.RInt(a<<b)
+}
+}
+}
+_=>{}
+}
+}
+RFloat(a)=>{
+match y{
+RFloat(b)=>{
+if op==0{
+return Rv.RFloat(a+b)
+}else if op==2{
+return Rv.RFloat(a*b)
+}else if op==1{
+return Rv.RFloat(a-b)
+}else if op==12{
+return Rv.RBool(a<b)
+}else if op==14{
+return Rv.RBool(a>b)
+}else if op==3{
+return Rv.RFloat(a/b)
+}else if op==13{
+return Rv.RBool(a<=b)
+}else if op==15{
+return Rv.RBool(a>=b)
+}else if op==10{
+return Rv.RBool(a==b)
+}else if op==11{
+return Rv.RBool(a!=b)
+}else if op==4{
+return Rv.RFloat(a%b)
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+Rv.RUnit
+}
+/// `And`, `Or`, `Xor` (5 to 7), `Shl` and `Shr` (8, 9) of a `U64` on bit patterns, where `fast_bin` has no answer because an operand is
+/// `RBig` (a value above the largest `Int`) or the result is: as `int_op` computes it; `RUnit` when the general code has to decide.
+fn fast_wide(op:Int,x:Rv,y:Rv)->Rv{
+if op<=7{
+if is_int(x)and is_int(y){
+let a=int_pattern(x)
+let b=int_pattern(y)
+if op==5{
+return mk_unsigned(a&b)
+}else if op==6{
+return mk_unsigned(a|b)
+}
+return mk_unsigned(a^b)
+}
+return Rv.RUnit
+}
+match y{
+RInt(b)=>{
+if b>=0 and b<64{
+if op==8{
+return mk_unsigned(int_pattern(x)<<b)
+}
+match x{
+RBig(p)=>{
+if b==0{
+return x
+}
+return Rv.RInt((p>>b)&((1<<(64-b)).wrap_sub(1)))
+}
+_=>{}
+}
+}
+}
+_=>{}
+}
+Rv.RUnit
 }
 /// The values `xs` read from `vals`; those in `mask` are moved out instead of copied.
 fn gather(mut vals:List[Rv],xs:List[Int],mask:Int,offset:Int)->List[Rv]{
@@ -1266,6 +1734,46 @@ out.push(vals[x])
 }
 }
 out
+}
+/// The value `x` of `vals` as `gather` takes the argument `pos`: moved out when it is in `mask`.
+fn pick(mut vals:List[Rv],x:Int,mask:Int,pos:Int)->Rv{
+let v=vals[x]
+if pos<32 and((mask>>pos)&1)==1{
+vals.set(x,Rv.RUnit)
+}
+v
+}
+/// What a jump passes goes to the parameters of its target, all read before any is written. As the target takes as many as it is given (the
+/// verifier checks it), up to three are moved one by one; the rest through a list as `gather` makes it.
+fn transfer(mut vals:List[Rv],params:List[Int],xs:List[Int],mask:Int,offset:Int){
+let n=xs.len()
+if n!=params.len()or n>3{
+let incoming=gather(mut vals,xs,mask,offset)
+for k in 0..params.len(){
+if k<incoming.len(){
+vals.set(params[k],incoming[k])
+}
+}
+return
+}
+if n==0{
+return
+}
+let v0=pick(mut vals,xs[0],mask,offset)
+if n==1{
+vals.set(params[0],v0)
+return
+}
+let v1=pick(mut vals,xs[1],mask,offset+1)
+if n==2{
+vals.set(params[0],v0)
+vals.set(params[1],v1)
+return
+}
+let v2=pick(mut vals,xs[2],mask,offset+2)
+vals.set(params[0],v0)
+vals.set(params[1],v1)
+vals.set(params[2],v2)
 }
 fn take_one(mut vals:List[Rv],x:Int,kill:Bool)->Rv{
 let v=vals[x]
@@ -1305,36 +1813,326 @@ ok(_)=>{}
 r
 }
 fn kills_of(mut self,fid:Int)->Kills{
-match self.kills.get(fid){
+match self.kills[fid]{
 some(k)=>return k
 none=>{}
 }
 let k=dead_args(self.funcs[fid])
-let _old=self.kills.insert(fid,k)
+self.kills.set(fid,some(k))
 k
 }
 fn run(mut self,fid:Int,own args:List[Rv])->Res[Rv,Str]{
 let f=self.funcs[fid]
 let kl=self.kills_of(fid)
-var vals:List[Rv]=List.with_capacity(f.values.len())
-for _i in 0..f.values.len(){
-vals.push(Rv.RUnit)
-}
+var vals:List[Rv]=kl.blank
 var block=0
 var incoming=args
+let no_args:List[Rv]=[]
 loop{
 let b=f.blocks[block]
+if incoming.len()>0{
 for k in 0..b.params.len(){
 if k<incoming.len(){
 vals.set(b.params[k],incoming[k])
 incoming.set(k,Rv.RUnit)
 }
 }
+incoming=no_args
+}
 for v in b.insts{
 if self.fuel==0{
 return err("evaluation budget exhausted")
 }
 self.fuel-=1
+let kd=kl.kind[v]
+if kd!=0{
+if kd==1{
+vals.set(v,kl.consts[v])
+continue
+}
+if kd>=32{
+let fr=fast_bin(kd-32,vals[kl.oa[v]],vals[kl.ob[v]],kl,v)
+match fr{
+RUnit=>{
+if kd>=37 and kd<=41 and kl.bits[v]==64 and kl.lo[v]==0{
+let wr=fast_wide(kd-32,vals[kl.oa[v]],vals[kl.ob[v]])
+match wr{
+RUnit=>{}
+_=>{
+vals.set(v,wr)
+continue
+}
+}
+}
+}
+_=>{
+vals.set(v,fr)
+continue
+}
+}
+}else if kd==2{
+continue
+}else if kd==3{
+if(kl.insts[v]&1)==1{
+vals.set(kl.oa[v],Rv.RUnit)
+}
+continue
+}else if kd==4{
+match vals[kl.oa[v]]{
+RList(xs)=>{
+match vals[kl.ob[v]]{
+RInt(i)=>{
+if i>=0 and i<xs.len(){
+let r=xs[i]
+if(kl.insts[v]&1)==1{
+vals.set(kl.oa[v],Rv.RUnit)
+}
+vals.set(v,r)
+continue
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+}else if kd==5{
+match vals[kl.oa[v]]{
+RList(xs)=>{
+let n=xs.len()
+if(kl.insts[v]&1)==1{
+vals.set(kl.oa[v],Rv.RUnit)
+}
+vals.set(v,Rv.RInt(n))
+continue
+}
+_=>{}
+}
+}else if kd==6 or kd==7{
+// `List.set` and `Buf.set`: the list is taken out of its slot first when this is its last use, so that it is updated in place.
+match vals[kl.ob[v]]{
+RInt(i)=>{
+let at=kl.oa[v]
+let recv=take_one(mut vals,at,(kl.insts[v]&1)==1)
+match recv{
+RList(xs)=>{
+if i>=0 and i<xs.len(){
+let nv=take_one(mut vals,kl.oc[v],(kl.insts[v]&4)==4)
+var ys=xs
+ys.set(i,nv)
+vals.set(v,Rv.RList(ys))
+continue
+}
+vals.set(at,Rv.RList(xs))
+}
+other=>vals.set(at,other)
+}
+}
+_=>{}
+}
+}else if kd==8{
+let at=kl.oa[v]
+let recv=take_one(mut vals,at,(kl.insts[v]&1)==1)
+match recv{
+RList(xs)=>{
+let nv=take_one(mut vals,kl.ob[v],(kl.insts[v]&2)==2)
+var ys=xs
+ys.push(nv)
+vals.set(v,Rv.RList(ys))
+continue
+}
+other=>vals.set(at,other)
+}
+}else if kd==9{
+let a0=vals[kl.oa[v]]
+match a0{
+RInt(x)=>{
+if x>=kl.lo[v]and x<=kl.hi[v]{
+if(kl.insts[v]&1)==1{
+vals.set(kl.oa[v],Rv.RUnit)
+}
+vals.set(v,a0)
+continue
+}
+}
+_=>{}
+}
+}else if kd==10{
+let a0=vals[kl.oa[v]]
+match a0{
+RInt(x)=>{
+if(kl.insts[v]&1)==1{
+vals.set(kl.oa[v],Rv.RUnit)
+}
+vals.set(v,Rv.RFloat(x.to[Float]()))
+continue
+}
+RFloat(_)=>{
+if(kl.insts[v]&1)==1{
+vals.set(kl.oa[v],Rv.RUnit)
+}
+vals.set(v,a0)
+continue
+}
+_=>{}
+}
+}else if kd==11{
+match vals[kl.oa[v]]{
+RAgg(xs)=>{
+let r=xs[kl.ob[v]]
+if(kl.insts[v]&1)==1{
+vals.set(kl.oa[v],Rv.RUnit)
+}
+vals.set(v,r)
+continue
+}
+_=>{}
+}
+}else if kd==12{
+match vals[kl.oa[v]]{
+RVariant(t,_)=>{
+vals.set(v,Rv.RInt(t))
+continue
+}
+_=>{}
+}
+}else if kd==15{
+match vals[kl.oa[v]]{
+RBool(t)=>{
+if kl.ob[v]==1{
+vals.set(v,Rv.RBool(not t))
+continue
+}
+}
+RFloat(t)=>{
+if kl.ob[v]==0{
+vals.set(v,Rv.RFloat(-t))
+continue
+}
+}
+RInt(t)=>{
+if kl.ob[v]==0 and t!=wide.MIN_INT{
+let r=-t
+if r>=kl.lo[v]and r<=kl.hi[v]{
+vals.set(v,Rv.RInt(r))
+continue
+}
+}
+}
+_=>{}
+}
+}else if kd==16 or kd==17{
+let xs=kl.lists[v]
+var parts:List[Rv]=List.with_capacity(xs.len())
+for x in xs{
+parts.push(vals[x])
+}
+if kd==16{
+vals.set(v,Rv.RAgg(parts))
+}else{
+vals.set(v,Rv.RVariant(kl.ob[v],parts))
+}
+continue
+}else if kd>=22 and kd<=24{
+let x=int_pattern(vals[kl.oa[v]])
+let y=int_pattern(vals[kl.ob[v]])
+let r=if kd==22{wide.wadd(x,y)}else if kd==23{wide.wsub(x,y)}else{wide.mul128(x,y).1}
+vals.set(v,wrap_to(r,kl.its[v]))
+continue
+}else if kd==25{
+match vals[kl.oa[v]]{
+RFloat(t)=>{
+vals.set(v,Rv.RInt(t.bits()))
+continue
+}
+_=>{}
+}
+}else if kd==26{
+vals.set(v,Rv.RFloat(Float.from_bits(int_pattern(vals[kl.oa[v]]))))
+continue
+}else if kd==27{
+match vals[kl.oa[v]]{
+RFloat(t)=>{
+vals.set(v,Rv.RFloat(math.sqrt(t)))
+continue
+}
+_=>{}
+}
+}else if kd==30{
+match vals[kl.oa[v]]{
+RVariant(_,xs)=>{
+let r=xs[kl.ob[v]]
+vals.set(v,r)
+continue
+}
+_=>{}
+}
+}else if kd==28{
+// `take_field`: the struct gives the field up and keeps its place, as the general code below does.
+let at=kl.oa[v]
+let agg=take_one(mut vals,at,true)
+match agg{
+RAgg(xs)=>{
+var ys=xs
+let field=ys[kl.ob[v]]
+ys.set(kl.ob[v],Rv.RUnit)
+vals.set(at,Rv.RAgg(ys))
+vals.set(v,field)
+continue
+}
+other=>vals.set(at,other)
+}
+}else if kd==29{
+let at=kl.oa[v]
+var shaped=false
+match vals[at]{
+RAgg(_)=>shaped=true
+_=>{}
+}
+if shaped{
+let agg=take_one(mut vals,at,(kl.insts[v]&1)==1)
+let val=take_one(mut vals,kl.oc[v],(kl.insts[v]&2)==2)
+match agg{
+RAgg(xs)=>{
+var ys=xs
+ys.set(kl.ob[v],val)
+vals.set(v,Rv.RAgg(ys))
+continue
+}
+_=>{}
+}
+}
+}else if kd==13{
+match vals[kl.oa[v]]{
+RStr(t)=>{
+if(kl.insts[v]&1)==1{
+vals.set(kl.oa[v],Rv.RUnit)
+}
+vals.set(v,Rv.RInt(t.byte_len()))
+continue
+}
+_=>{}
+}
+}else if kd==14{
+match vals[kl.oa[v]]{
+RStr(t)=>{
+match vals[kl.ob[v]]{
+RInt(i)=>{
+if i>=0 and i<t.byte_len(){
+if(kl.insts[v]&1)==1{
+vals.set(kl.oa[v],Rv.RUnit)
+}
+vals.set(v,Rv.RInt(t.byte_at(i)))
+continue
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
+}
 match f.values[v].def{
 DInst(inst)=>{
 let mask=kl.insts[v]
@@ -1349,11 +2147,12 @@ self.call_closure(vals[c],own av)?
 }
 IBuiltin(name,xs)=>{
 var av=gather(mut vals,xs,mask,0)
-var tys:List[types.Ty]=List.with_capacity(xs.len())
-for x in xs{
-tys.push(f.values[x].ty)
+let site=kl.sites[v]
+if site.plain{
+self.builtin_named(site.name,own av,site.tys,f.values[v].ty)?
+}else{
+self.builtin(name,own av,site.tys,f.values[v].ty)?
 }
-self.builtin(name,own av,tys,f.values[v].ty)?
 }
 ITupleGet(x,i)=>{
 let agg=take_one(mut vals,x,(mask&1)==1)
@@ -1419,17 +2218,17 @@ none=>return err("block without a terminator")
 let tmask=kl.terms[block]
 match term{
 TJump(t,a)=>{
-incoming=gather(mut vals,a,tmask,0)
+transfer(mut vals,f.blocks[t].params,a,tmask,0)
 block=t
 }
 TBranch(c,t,ta,e,ea)=>{
 match vals[c]{
 RBool(cond)=>{
 if cond{
-incoming=gather(mut vals,ta,tmask,1)
+transfer(mut vals,f.blocks[t].params,ta,tmask,1)
 block=t
 }else{
-incoming=gather(mut vals,ea,tmask,1+ta.len())
+transfer(mut vals,f.blocks[e].params,ea,tmask,1+ta.len())
 block=e
 }
 }
@@ -1917,7 +2716,6 @@ _=>err("this type has no default value")
 }
 /// `x.to[T]()`: integers must fit; floats truncate toward zero and must fit.
 fn convert(self,v:Rv,to:types.Ty)->Res[Rv,Str]{
-let shown=self.cx.show(to)
 match to{
 TFloat(fl)=>{
 var x=0.0
@@ -1930,7 +2728,7 @@ F64=>x=i.to[Float]()
 }
 RBig(p)=>x=big_to_float(p)
 RFloat(y)=>x=y
-_=>return err("cannot convert to {shown}")
+_=>return err("cannot convert to {self.cx.show(to)}")
 }
 match fl{
 F32=>ok(Rv.RFloat(x.to[F32]().to[Float]()))
@@ -1943,33 +2741,33 @@ RInt(_)=>{
 if wide.mag_fits(mag_of_rv(v),it){
 ok(v)
 }else{
-err("{num_text(v)} does not fit in {shown}")
+err("{num_text(v)} does not fit in {self.cx.show(to)}")
 }
 }
 RBig(_)=>{
 if wide.mag_fits(mag_of_rv(v),it){
 ok(v)
 }else{
-err("{num_text(v)} does not fit in {shown}")
+err("{num_text(v)} does not fit in {self.cx.show(to)}")
 }
 }
 RFloat(x)=>{
 if x-x!=0.0{
-return err("{float_display(x)} does not fit in {shown}")
+return err("{float_display(x)} does not fit in {self.cx.show(to)}")
 }
 let t=trunc_float(x)
 if t<int_lo_float(it)or t>int_hi_float(it){
-return err("{float_display(x)} does not fit in {shown}")
+return err("{float_display(x)} does not fit in {self.cx.show(to)}")
 }
 match integral_to_rv(t){
 some(r)=>ok(r)
-none=>err("{float_display(x)} does not fit in {shown}")
+none=>err("{float_display(x)} does not fit in {self.cx.show(to)}")
 }
 }
-_=>err("cannot convert to {shown}")
+_=>err("cannot convert to {self.cx.show(to)}")
 }
 }
-_=>err("cannot convert to {shown}")
+_=>err("cannot convert to {self.cx.show(to)}")
 }
 }
 // ------------------------------------------------------------ raw memory
@@ -2224,6 +3022,11 @@ none=>{}
 if name.starts_with("memo.table."){
 return ok(Rv.RInt((name.split(".")[2].int()+1)*4294967296))
 }
+self.builtin_named(name,own a,tys,ret)
+}
+/// A library operation by its name (after `canonical`), once `builtin` has seen that no special case of the name applies.
+fn builtin_named(mut self,name:Str,own given:List[Rv],tys:List[types.Ty],ret:types.Ty)->Res[Rv,Str]{
+var a=given
 match name{
 "memo.load"=>ok(Rv.RInt(self.memo.get_or(int_arg(a[0])?,0)))
 "memo.store"=>{
