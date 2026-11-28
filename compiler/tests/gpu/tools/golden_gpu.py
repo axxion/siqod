@@ -2047,6 +2047,35 @@ def classify(v):
     return -1
 
 
+def last_index(n):
+    k = 0
+    for i in range(n):
+        k = i
+    return k
+
+
+def nearest(x):
+    best, bd = 0, 1000
+    for i in range(5):
+        d = (x * 3 + i * 7) % 11
+        if d < bd:
+            bd = d
+            best = i
+    return best
+
+
+def nearest_else(x):
+    best, bd = 0, 1000
+    for i in range(5):
+        d = (x * 3 + i * 7) % 11
+        if d >= bd:
+            pass
+        else:
+            bd = d
+            best = i
+    return best
+
+
 def bump(k):
     pts = [[F(1.0), F(2.0)], [F(3.0), F(4.0)], [F(5.0), F(6.0)]]
     pts[k % 3][0] = pts[(k + 1) % 3][1] * F(0.5)
@@ -2063,7 +2092,8 @@ def forms_fs(f, b):
     a = first_square_over(x * x + y) % 7
     n = nested(x, y)
     c = classify((x + y) % 6)
-    return False, [(F(a) / F(6.0), F(n % 16) / F(15.0), F(c + 1) / F(101.0), bump(x + y) / F(16.0))]
+    m = c + 1 + last_index((x + y) % 7) + nearest(x + y) + 2 * nearest_else(x * y)
+    return False, [(F(a) / F(6.0), F(n % 16) / F(15.0), F(m) / F(128.0), bump(x + y) / F(16.0))]
 
 
 def scene_sh_forms():

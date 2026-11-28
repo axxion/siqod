@@ -438,6 +438,49 @@ fn the_validator_refuses_damaged_loops() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Loops (and `break`) in a vertex stage and in a compute stage lower to modules that the structural validator accepts (the scenes' loops are in fragment stages).
+#[test]
+fn loops_in_vertex_and_compute_stages_are_modules() {
+    let dir = common::scratch("gpu-spirv-vc");
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = "@shader(vertex)
+fn vs(v: gpu.VertexIn, b: gpu.Binds) -> gpu.VertexOut {
+    var y: F32 = 0.0
+    for i in 0..4 {
+        y = y + b.f32(0, 0, i)
+    }
+    gpu.VertexOut { pos: gpu.v4(v.attrs[0].x, y, 0.0, 1.0), v: [v.attrs[1]] }
+}
+
+@shader(compute, 8, 1, 1)
+fn cs(inv: gpu.ComputeIn, b: gpu.Binds) -> List[gpu.Store] {
+    let i = inv.global_id.0
+    var s: F32 = 0.0
+    var k = 0
+    while k <= i {
+        if k > 5 {
+            break
+        }
+        s = s + b.f32(0, 0, k)
+        k += 1
+    }
+    [gpu.Store { group: 0, binding: 1, index: i, value: gpu.v4(s, 0.0, 0.0, 1.0) }]
+}
+
+fn main() {
+}
+";
+    std::fs::write(dir.join("vc.sq"), src).unwrap();
+    let o = common::siq_in(&dir, &["shader", "vc.sq", "-o", "out"]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
+    assert!(o.stdout.contains("vs vertex") && o.stdout.contains("cs compute"), "{}", o.stdout);
+    for n in ["vs.spv", "cs.spv"] {
+        let (status, text) = validate(&dir, n, &std::fs::read(dir.join("out").join(n)).unwrap());
+        assert_eq!(status, 0, "{n}: {text}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// What the compiler does not lower is an `E0499`, and a resource named by a value is `E0500` (the checker): never a crash and never a module.
 #[test]
 fn what_is_not_lowered_is_a_diagnostic_and_not_a_crash() {

@@ -228,7 +228,3 @@ def val_ptr(mod, val, ptr, frag_coord, buffers, varyings, mem):
             return tuple(F(c) for c in varyings[loc])
         raise AssertionError('an input that this interpreter does not provide: %r' % ptr)
     raise AssertionError('a load from %r' % ptr)
-
-
-def kind_of(mod):
-    return mod
