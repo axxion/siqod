@@ -29,9 +29,11 @@ self_modes:Map[Int,ast.ParamMode]
 // Moved locals and where they were moved.
 moved:Map[Int,ast.Span]
 // Locals declared outside each closure being checked, innermost last.
-closure_outer:List[List[Int]]
-// Locals declared so far (to compute closure boundaries).
-declared:List[Int]
+closure_outer:List[Int]
+// Locals declared so far (to compute closure boundaries), each with the number of locals declared before it; a
+// closure remembers how many there were when it began (`ndeclared`), so that "declared outside it" is a lookup.
+declared:Map[Int,Int]
+ndeclared:Int
 self_mutable:Bool
 reported:List[Int]
 // Parameters taken by borrow or `mut`: they belong to the caller and cannot be moved.
@@ -40,7 +42,7 @@ found:List[diag.Diag]
 cx:tyctx.Cx
 // The locals outside each closure that runs on another task (`spawn`, `task.sys_thread`, `task.par_map`, ...),
 // outermost first: what it captures of them crosses (`E0466`); and whether the next closure is one.
-crossing:List[List[Int]]
+crossing:List[Int]
 next_crossing:Bool
 unsent:List[Int]
 }
@@ -141,12 +143,23 @@ some(Local(l))=>some(l)
 _=>none
 }
 }
+fn add_declared(mut self,l:Int){
+if not self.declared.contains(l){
+let _p=self.declared.insert(l,self.ndeclared)
+self.ndeclared+=1
+}
+}
+// Whether `l` was declared before the moment when `n` locals had been (the start of a closure).
+fn declared_before(self,l:Int,n:Int)->Bool{
+match self.declared.get(l){
+some(t)=>t<n
+none=>false
+}
+}
 fn declare(mut self,span:ast.Span){
 match self.local(span.lo){
 some(l)=>{
-if not self.declared.contains(l){
-self.declared.push(l)
-}
+self.add_declared(l)
 let _p=self.moved.remove(l)
 }
 none=>{}
@@ -351,7 +364,7 @@ let l=match self.local(arg.span.lo){
 some(x)=>x
 none=>return
 }
-if not self.closure_outer.is_empty()and self.closure_outer[self.closure_outer.len()-1].contains(l){
+if not self.closure_outer.is_empty()and self.declared_before(l,self.closure_outer[self.closure_outer.len()-1]){
 self.found.push(diag.fixed("E0454",arg.span.lo,arg.span.hi,"`{n}` is captured by this closure and cannot be moved out of it",arg.span.hi,arg.span.hi,".clone()"))
 return
 }
@@ -448,7 +461,7 @@ let vector=match self.etypes.get(typeck.key(e.span.lo,e.span.hi)){
 some(t)=>types.vector_lane(t).is_some()
 none=>false
 }
-if not self.crossing.is_empty()and self.crossing[0].contains(l)and not self.unsent.contains(l){
+if not self.crossing.is_empty()and self.declared_before(l,self.crossing[0])and not self.unsent.contains(l){
 match self.etypes.get(typeck.key(e.span.lo,e.span.hi)){
 some(t)=>{
 if not is_send(self.cx,t,0,[]){
@@ -461,7 +474,7 @@ self.found.push(d)
 none=>{}
 }
 }
-if not self.closure_outer.is_empty()and self.closure_outer[self.closure_outer.len()-1].contains(l)and vector{
+if not self.closure_outer.is_empty()and self.declared_before(l,self.closure_outer[self.closure_outer.len()-1])and vector{
 var d=diag.error("E0456",e.span.lo,e.span.hi,"`{n}` is a SIMD vector and cannot be captured by a closure")
 d.note("vectors live in registers: pass it to the closure as an argument, or capture its lanes (`v.to_list()`)")
 self.found.push(d)
@@ -525,7 +538,7 @@ self.expr(value)
 self.block(body)
 }
 Closure{params,body,..}=>{
-let outer=self.declared
+let outer=self.ndeclared
 let crossing=self.next_crossing
 self.next_crossing=false
 for p in params{
@@ -784,7 +797,8 @@ none=>return
 self.moved=Map.new()
 self.self_mutable=false
 self.borrowed=[]
-self.declared=[]
+self.declared=Map.new()
+self.ndeclared=0
 for p in f.params{
 match p.ty{
 none=>{
@@ -802,7 +816,7 @@ none=>{}
 }
 }
 match self.local(p.name.span.lo){
-some(l)=>self.declared.push(l)
+some(l)=>self.add_declared(l)
 none=>{}
 }
 }
@@ -811,7 +825,7 @@ self.block(b)
 }
 /// The findings of ownership checking over the first `nuser` items of the program.
 pub fn check(ck:typeck.Ck,nuser:Int)->List[diag.Diag]{
-var c=Checker{uses:ck.uses,rlocals:ck.rlocals,etypes:ck.expr_types,self_modes:ck.self_modes,moved:Map.new(),closure_outer:[],declared:[],self_mutable:false,reported:[],borrowed:[],found:[],cx:ck.cx,crossing:[],next_crossing:false,unsent:[]}
+var c=Checker{uses:ck.uses,rlocals:ck.rlocals,etypes:ck.expr_types,self_modes:ck.self_modes,moved:Map.new(),closure_outer:[],declared:Map.new(),ndeclared:0,self_mutable:false,reported:[],borrowed:[],found:[],cx:ck.cx,crossing:[],next_crossing:false,unsent:[]}
 for i in 0..nuser{
 match ck.cx.items[i].kind{
 Fn(f)=>c.func(f)

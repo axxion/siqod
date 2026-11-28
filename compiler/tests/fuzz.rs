@@ -9,7 +9,8 @@
 //! `compiler/tests/fuzz/corpus/KIND/` and is replayed on every run, first.
 //!
 //! `SIQ_FUZZ_ITERS=N` is how many mutated inputs each kind gets (default 120), `SIQ_FUZZ_SEED=S` the seed (default 1).
-//! `SIQ_FUZZ_BIG=1` adds the stress inputs of 20,000 levels (6.3c1 is fixed: E0114; 6.3c2, the time, is not).
+//! `SIQ_FUZZ_BIG=1` adds the stress inputs of 20,000 levels (6.3c1 is fixed: E0114; 6.3c2, the time, is too: `quadratic.rs` keeps
+//! the bounds, and `fmt` is run on every stress input).
 //! Everything is bounded: a process that runs longer than its limit is killed and reported as a hang.
 #![allow(dead_code)]
 
@@ -170,6 +171,13 @@ fn stress_inputs() -> Vec<(String, Vec<u8>)> {
         v.push((format!("tuple{n}"), format!("fn main(){{\nlet x=({})\n}}\n", rep("1,", n)).into_bytes()));
         v.push((format!("fns{n}"), rep("fn f(){\n}\n", n).into_bytes()));
         v.push((format!("match{n}"), format!("fn main(){{\nmatch 1{{\n{}}}\n}}\n", rep("1=>1\n", n)).into_bytes()));
+        // Long inputs of a program's own kind: distinct arms, a long list, a long block (6.3c2: all linear now).
+        let arms: String = (0..n).map(|i| format!("{i}=>{i}\n")).collect();
+        v.push((format!("arms{n}"), format!("fn f(a:Int)->Int{{\nmatch a{{\n{arms}_=>0\n}}\n}}\n").into_bytes()));
+        let items: Vec<String> = (0..n).map(|i| i.to_string()).collect();
+        v.push((format!("list{n}"), format!("fn main(){{\nlet x=[{}]\n}}\n", items.join(",")).into_bytes()));
+        let lets: String = (0..n).map(|i| format!("let a{i}={i}\n")).collect();
+        v.push((format!("lets{n}"), format!("fn main(){{\n{lets}}}\n").into_bytes()));
     }
     v.push(("empty".into(), vec![]));
     v.push(("nul".into(), vec![0, 0, 0]));
@@ -223,12 +231,6 @@ fn codes_of(stdout: &str) -> Vec<(String, String)> {
     v
 }
 
-/// Whether `fmt` is run on an input: not on the stress inputs that are large (their label ends in the size).
-fn fmt_ok(label: &str) -> bool {
-    let digits: String = label.chars().rev().take_while(|c| c.is_ascii_digit()).collect::<Vec<_>>().into_iter().rev().collect();
-    label != "deep_generic" && (label.starts_with("mut") || label.starts_with("corpus") || digits.parse::<usize>().map_or(true, |n| n <= 400))
-}
-
 /// Feed files to `siq check` and `siq fmt`; the findings.
 fn fuzz_compiler(inputs: &[(String, Vec<u8>)]) -> Vec<String> {
     let dir = scratch("fuzzc");
@@ -277,8 +279,7 @@ fn fuzz_compiler(inputs: &[(String, Vec<u8>)]) -> Vec<String> {
         }
     }
     // fmt in place on the copies, then once more with --check: formatting is stable and keeps the program's meaning.
-    // `fmt` takes time quadratic in the size of what it formats (6.3c2), so the large stress inputs are left out.
-    let fmt_names: Vec<String> = names.iter().filter(|n| fmt_ok(&label(n))).cloned().collect();
+    let fmt_names: Vec<String> = names.clone();
     let fmt_batches: Vec<&[String]> = fmt_names.chunks(20).collect();
     let results = parallel(&fmt_batches, |batch| {
         let paths: Vec<PathBuf> = batch.iter().map(|n| dir2.join(n)).collect();

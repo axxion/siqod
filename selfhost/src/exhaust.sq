@@ -363,38 +363,24 @@ return rows.is_empty()
 }
 match v[0]{
 POr(alts)=>self.useful_or(alts,rows,v,tys)
-PCtor(c,args)=>{
-let sub=self.arg_tys(tys[0],c)
-let arity=args.len()
-let m=specialize_rows(rows,c,arity)
-var ntys:List[types.Ty]=[]
-if sub.len()==arity{
-ntys=sub
-}else{
-for _i in 0..arity{
-ntys.push(types.Ty.TError)
-}
-}
-for t in tail_tys(tys){
-ntys.push(t)
-}
-self.useful(m,append(args,tail(v)),ntys)
-}
+PCtor(c,args)=>self.useful_ctor(specialize_rows(rows,c,args.len()),c,args,v,tys)
 PWild=>{
 let hs=heads(rows)
 match self.all_ctors(tys[0]){
 some(all)=>{
+let have=head_keys(hs)
 var complete=true
 for c in all{
-if not hs.any(|h|covers(h,c)){
+if not have.contains(key(c)){
 complete=false
 }
 }
 if complete{
+let ix=index_for(rows,all.len())
 for c in all{
 let sub=self.arg_tys(tys[0],c)
 let arity=sub.len()
-let m=specialize_rows(rows,c,arity)
+let m=specialize_in(rows,ix,c,arity)
 var ntys=sub
 for t in tail_tys(tys){
 ntys.push(t)
@@ -410,6 +396,42 @@ none=>{}
 }
 self.useful(default_rows(rows),tail(v),tail_tys(tys))
 }
+}
+}
+// `useful` for a pattern that starts with the constructor `c`, once the rows are specialized by it (`m`).
+fn useful_ctor(mut self,m:List[List[P]],c:Ctor,args:List[P],v:List[P],tys:List[types.Ty])->Bool{
+let sub=self.arg_tys(tys[0],c)
+let arity=args.len()
+var ntys:List[types.Ty]=[]
+if sub.len()==arity{
+ntys=sub
+}else{
+for _i in 0..arity{
+ntys.push(types.Ty.TError)
+}
+}
+for t in tail_tys(tys){
+ntys.push(t)
+}
+self.useful(m,append(args,tail(v)),ntys)
+}
+// `useful` against rows that are kept in an index (`Rows`): only the rows that can match the first constructor
+// are looked at, so that the arms of a long `match` are not each compared with all of the ones before.
+pub fn useful_in(mut self,rows:Rows,v:List[P],tys:List[types.Ty])->Bool{
+match v[0]{
+POr(alts)=>{
+for a in alts{
+if self.useful_in(rows,cons(a,v),tys){
+return true
+}
+}
+false
+}
+PCtor(c,args)=>{
+let m=specialize_in(rows.all,rows,c,args.len())
+self.useful_ctor(m,c,args,v,tys)
+}
+PWild=>self.useful(rows.all,v,tys)
 }
 }
 // Does the matrix miss some value of the type?
@@ -474,23 +496,171 @@ out.push(r)
 }
 out
 }
-fn heads_go(p:P,out:List[Ctor])->List[Ctor]{
-var acc=out
+fn heads_go(p:P,mut out:List[Ctor]){
 match p{
-PCtor(c,_)=>acc.push(c)
+PCtor(c,_)=>out.push(c)
 POr(alts)=>{
 for a in alts{
-acc=heads_go(a,acc)
+heads_go(a,mut out)
 }
 }
 PWild=>{}
 }
-acc
 }
 fn heads(rows:List[List[P]])->List[Ctor]{
 var out:List[Ctor]=[]
 for r in rows{
-out=heads_go(r[0],out)
+heads_go(r[0],mut out)
+}
+out
+}
+// What names a constructor that a row covers only by being that constructor: "" for a range, which covers others.
+fn key(c:Ctor)->Str{
+match c{
+CVariant(i)=>"v{i}"
+CSingle=>"s"
+CBool(b)=>if b{"b1"}else{"b0"}
+CInt(x)=>"i{x}"
+CStr(s)=>"t{s}"
+CFloat(x)=>"f{x}"
+CRange(_,_)=>""
+}
+}
+fn head_keys(hs:List[Ctor])->Map[Str,Bool]{
+var have:Map[Str,Bool]=Map.new()
+for h in hs{
+let _p=have.insert(key(h),true)
+}
+have
+}
+// The rows of a matrix by the constructor their first column starts with: `keyed` maps a constructor (see `key`) to
+// the positions of the rows that start with it, `loose` holds the positions of the others (`_`, ranges, alternatives).
+// Specializing by a constructor looks at those two lists only; rows that start with another constructor cover nothing of it.
+pub struct Rows{
+pub all:List[List[P]]
+keyed:Map[Str,List[Int]]
+loose:List[Int]
+}
+pub fn rows_new()->Rows{
+Rows{all:[],keyed:Map.new(),loose:[]}
+}
+impl Rows{
+pub fn add(mut self,row:List[P]){
+let at=self.all.len()
+match row[0]{
+PCtor(c,args)=>{
+let k=key(c)
+if k==""{
+self.loose.push(at)
+}else{
+match self.keyed.get(k){
+some(l)=>{
+// Another row of one column that starts with the same constructor and holds nothing else covers it: a
+// row like it, again, changes nothing about what is matched.
+if row.len()==1 and args.is_empty(){
+return
+}
+var l2=l
+l2.push(at)
+let _p=self.keyed.insert(k,l2)
+}
+none=>{
+let _p=self.keyed.insert(k,[at])
+}
+}
+}
+}
+POr(alts)=>{
+// Alternatives that are all constructors of the plain kind: the row is looked at under each of them.
+var ks:List[Str]=[]
+var named:Map[Str,Bool]=Map.new()
+var plain=true
+for a in alts{
+match a{
+PCtor(c,_)=>{
+let k=key(c)
+if k==""{
+plain=false
+}else if not named.contains(k){
+let _n=named.insert(k,true)
+ks.push(k)
+}
+}
+_=>plain=false
+}
+}
+if plain and not ks.is_empty(){
+for k in ks{
+let mine=self.keyed.get(k).unwrap_or([])
+var l2=mine
+l2.push(at)
+let _p=self.keyed.insert(k,l2)
+}
+}else{
+self.loose.push(at)
+}
+}
+_=>self.loose.push(at)
+}
+self.all.push(row)
+}
+/// The positions of the rows that can cover `c`, in order.
+fn candidates(self,c:Ctor)->List[Int]{
+var out:List[Int]=[]
+let k=key(c)
+if k==""{
+for i in 0..self.all.len(){
+out.push(i)
+}
+return out
+}
+var mine:List[Int]=[]
+match self.keyed.get(k){
+some(l)=>mine=l
+none=>{}
+}
+var i=0
+var j=0
+while i<mine.len()and j<self.loose.len(){
+if mine[i]<self.loose[j]{
+out.push(mine[i])
+i+=1
+}else{
+out.push(self.loose[j])
+j+=1
+}
+}
+while i<mine.len(){
+out.push(mine[i])
+i+=1
+}
+while j<self.loose.len(){
+out.push(self.loose[j])
+j+=1
+}
+out
+}
+}
+// An index of `rows` when specializing them by `n` constructors is worth building one for.
+fn index_for(rows:List[List[P]],n:Int)->Rows{
+var ix=rows_new()
+if rows.len()>8 and n>1{
+for r in rows{
+ix.add(r)
+}
+}
+ix
+}
+// `specialize_rows` with an index of the rows (an empty one: look at every row).
+fn specialize_in(rows:List[List[P]],ix:Rows,c:Ctor,arity:Int)->List[List[P]]{
+if ix.all.is_empty(){
+return specialize_rows(rows,c,arity)
+}
+var out:List[List[P]]=[]
+for i in ix.candidates(c){
+for r in specialize_go(ix.all[i],c,arity){
+out.push(r)
+}
 }
 out
 }
@@ -581,8 +751,9 @@ var complete=false
 match all{
 some(cs)=>{
 complete=true
+let have=head_keys(hs)
 for c in cs{
-if not hs.any(|h|covers(h,c)){
+if not have.contains(key(c)){
 complete=false
 if first_missing.is_none(){
 first_missing=some(c)
@@ -590,10 +761,11 @@ first_missing=some(c)
 }
 }
 if complete{
+let ix=index_for(rows,cs.len())
 for c in cs{
 let sub=self.arg_tys(tys[0],c)
 let arity=sub.len()
-let m=specialize_rows(rows,c,arity)
+let m=specialize_in(rows,ix,c,arity)
 var ntys=sub
 for t in tail_tys(tys){
 ntys.push(t)
