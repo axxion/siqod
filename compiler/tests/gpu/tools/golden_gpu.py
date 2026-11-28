@@ -539,7 +539,8 @@ def frag_px(ctx, d, pr, px, py, l0, l1, l2):
         if ctx.dfmt == 'Depth16':
             zq = quantize('Depth16', zq)
     dbuf, sbuf = ctx.dbuf, ctx.sbuf
-    if has_depth and st is None:
+    fdepth = bool(pl.get('frag_depth'))
+    if has_depth and st is None and not fdepth:
         if not cmp_pass(dcmp, zq, dbuf[py, px, 0]):
             return 0
     colors = []
@@ -560,11 +561,24 @@ def frag_px(ctx, d, pr, px, py, l0, l1, l2):
                 dxs.append(vmul(vsub(rx[0][k], vary[k]), sx) if rx[1] > F(0) else zero)
                 dys.append(vmul(vsub(ry[0][k], vary[k]), sy) if ry[1] > F(0) else zero)
         fin = {'frag_coord': (F(px) + F(0.5), F(py) + F(0.5), z, s), 'front_facing': pr['front'], 'v': vary, 'dx': dxs, 'dy': dys}
-        discard, outs = frag(fin, d.binds)
+        res = frag(fin, d.binds)
+        discard, outs = res[0], res[1]
         ran = 1
         if discard:
             return 1
         colors = outs
+        if fdepth and len(res) == 3:
+            # `frag_depth`: the depth the stage wrote replaces the interpolated one (no bias), clamped to the viewport's range, rounded as the format holds it.
+            zq = res[2]
+            if zq < d.viewport[4]:
+                zq = d.viewport[4]
+            if zq > d.viewport[5]:
+                zq = d.viewport[5]
+            if ctx.dfmt == 'Depth16':
+                zq = quantize('Depth16', zq)
+    if st is None and fdepth and has_depth:
+        if not cmp_pass(dcmp, zq, dbuf[py, px, 0]):
+            return ran
     if st is not None:
         face = st[0] if pr['front'] else st[1]
         rmask, wmask = st[2], st[3]
@@ -686,9 +700,9 @@ def layout(stride, step, attrs):
     return {'stride': stride, 'step': step, 'attrs': attrs}
 
 
-def pipeline(vs, fs, buffers, varyings, topology='TriangleList', cull='Off', front='Ccw', targets=None, depth=None, derivs=False):
+def pipeline(vs, fs, buffers, varyings, topology='TriangleList', cull='Off', front='Ccw', targets=None, depth=None, derivs=False, frag_depth=False):
     return {'vs': vs, 'fs': fs, 'buffers': buffers, 'varyings': varyings, 'topology': topology, 'cull': cull, 'front': front,
-            'targets': targets if targets is not None else [], 'depth': depth, 'derivs': derivs}
+            'targets': targets if targets is not None else [], 'depth': depth, 'derivs': derivs, 'frag_depth': frag_depth}
 
 
 def replace_target():
@@ -916,6 +930,9 @@ class Binds:
         mag, mn = sd.get('mag', flt), sd.get('min', flt)
         linear = (mag == 'Linear') if l <= F(0) else (mn == 'Linear')
         mip = sd.get('mip', 'Nearest')
+        if tex.fmt in ('R32F', 'Rg32F', 'Rgba32F'):
+            # Not filterable (WebGPU's `unfilterable-float`): the nearest texel of the nearest level.
+            linear, mip = False, 'Nearest'
 
         def at(k):
             d = tex.level(k)
@@ -1387,7 +1404,8 @@ def new_scenes():
             scene_stencil_mask(), scene_stencil_ops(), scene_stencil_outline(), scene_depth_bias(), scene_depth_compare(), scene_lines(), scene_lines_depth(),
             scene_points(), scene_viewport_range(), scene_clipping(),
             scene_compute_buffer(), scene_compute_draw(), scene_forge(),
-            scene_sh_lights(), scene_sh_blur(), scene_sh_match(), scene_sh_discard(), scene_sh_forms()]
+            scene_sh_lights(), scene_sh_blur(), scene_sh_match(), scene_sh_discard(), scene_sh_forms(),
+            scene_fd_sprites(), scene_fd_clamped(), scene_hdr_accum()]
 
 
 # ---------------------------------------------------------------- stencil, depth bias, comparisons, topologies, viewport, clipping (5.9g1b)
@@ -2100,6 +2118,113 @@ def scene_sh_forms():
     return full_pass('sh_forms', 32, 32, forms_fs, Binds({}))
 
 
+# ---------------------------------------------------------------- frag_depth and float render targets (5.12j and 5.12k, game ids C19 and C20)
+def ball_fs(f, b):
+    dx = f['frag_coord'][0] - b.f32(0, 0, 0)
+    dy = f['frag_coord'][1] - b.f32(0, 0, 1)
+    r = b.f32(0, 0, 2)
+    q = F(1.0) - (dx * dx + dy * dy) / (r * r)
+    if q <= F(0.0):
+        return True, []
+    h = np.sqrt(q)
+    k = F(0.25) + F(0.75) * h
+    return False, [(b.f32(0, 0, 5) * k, b.f32(0, 0, 6) * k, b.f32(0, 0, 7) * k, F(1.0))], b.f32(0, 0, 3) - h * b.f32(0, 0, 4)
+
+
+def ramp_fs(f, b):
+    return False, [(F(0.5), F(0.5), F(0.5), F(1.0))], f['frag_coord'][0] / F(16.0) * F(1.5) - F(0.25)
+
+
+# Centre, radius, depth of the centre, relief and colour of the sprites.
+BALLS = [(16.0, 18.0, 13.0, 0.55, 0.3, (1.0, 0.3, 0.2)), (30.0, 24.0, 13.0, 0.45, 0.3, (0.2, 1.0, 0.3)), (22.0, 34.0, 10.0, 0.6, 0.4, (0.3, 0.4, 1.0))]
+
+
+def ball_binds(sp, dz=0.0):
+    return Binds({0: {0: ('buf', np.array([F(sp[0]), F(sp[1]), F(sp[2]), F(sp[3]) - F(dz) if dz else F(sp[3]), F(sp[4]), F(sp[5][0]), F(sp[5][1]), F(sp[5][2])], dtype=np.float32))}})
+
+
+def scene_fd_sprites():
+    t, dt, st = Tex(48, 48, 'Rgba8'), Tex(48, 48, 'Depth32F'), Tex(48, 48, 'Stencil8')
+    wall_pl = pipeline(pass_vs, pass_fs, [POS_COLOR], 1, targets=[replace_target()], depth=(True, 'Less'))
+    ball_pl = pipeline(pass_vs, ball_fs, [POS_COLOR], 1, targets=[replace_target()], depth=(True, 'Less'), frag_depth=True)
+    face = sface('Always', 'Keep', 'Replace', 'IncClamp')
+    mark_pl = pipeline(pass_vs, ball_fs, [POS_COLOR], 1, targets=[{'blend': None, 'mask': 0}], depth=(False, 'Less', both(face)), frag_depth=True)
+    wall = (pc8(-1.0, -1.0, 0.2, 1.0, 0.3, 0.3, 0.35, 1.0) + pc8(1.0, -1.0, 0.9, 1.0, 0.8, 0.8, 0.7, 1.0) + pc8(-1.0, 1.0, 0.2, 1.0, 0.3, 0.3, 0.35, 1.0) +
+            pc8(-1.0, 1.0, 0.2, 1.0, 0.3, 0.3, 0.35, 1.0) + pc8(1.0, -1.0, 0.9, 1.0, 0.8, 0.8, 0.7, 1.0) + pc8(1.0, 1.0, 0.9, 1.0, 0.8, 0.8, 0.7, 1.0))
+    draws = [Draw(wall_pl, {0: (f32s(wall), 0)}, count=6, target_wh=(48, 48), sref=3)]
+    for sp in BALLS:
+        draws.append(Draw(ball_pl, {0: (splat_quad(sp[0], sp[1], sp[2], sp[3]), 0)}, binds=ball_binds(sp), count=6, target_wh=(48, 48), sref=3))
+    for sp in BALLS:
+        draws.append(Draw(mark_pl, {0: (splat_quad(sp[0], sp[1], sp[2], F(sp[3]) - F(0.06)), 0)}, binds=ball_binds(sp, 0.06), count=6, target_wh=(48, 48), sref=3))
+    run([(t, 'Clear', c4(0.05, 0.05, 0.1, 1.0), True)], (dt, 'Clear', F(1.0), True, st, 0), draws)
+    return 'fd_sprites', [to_bytes('Rgba8', t.d), to_bytes('Depth32F', dt.d), to_bytes('Stencil8', st.d)]
+
+
+def scene_fd_clamped():
+    outs = []
+    for i, fmt in enumerate(['Depth32F', 'Depth16', 'Depth32F']):
+        t, dt = Tex(16, 4, 'Rgba8'), Tex(16, 4, fmt)
+        pl = pipeline(pass_vs, ramp_fs, [POS_COLOR], 1, targets=[replace_target()], depth=(True, 'Always'), frag_depth=True)
+        vp = (F(0), F(0), F(16), F(4), F(0.25), F(0.75)) if i == 2 else None
+        run([(t, 'Clear', c4(0, 0, 0, 1), True)], (dt, 'Clear', F(1.0), True),
+            [Draw(pl, {0: (flat(F(-1), F(-1), F(1), F(1), v4(0, 0, 0, 0)), 0)}, count=6, target_wh=(16, 4), viewport=vp)])
+        outs.append(to_bytes(fmt, dt.d))
+    return 'fd_clamped', outs
+
+
+def dist_fs(f, b):
+    dx = f['frag_coord'][0] - F(8.0)
+    dy = f['frag_coord'][1] - F(8.0)
+    return False, [((dx * dx + dy * dy) * F(123.456) + F(0.0009765625), F(0.0), F(0.0), F(1.0))]
+
+
+def accum_fs(f, b):
+    x, y = int(f['frag_coord'][0]), int(f['frag_coord'][1])
+    prev = b.load(0, 1, x, y)
+    dx = f['frag_coord'][0] - b.f32(0, 0, 0)
+    dy = f['frag_coord'][1] - b.f32(0, 0, 1)
+    d2 = dx * dx + dy * dy
+    occ = b.sample(0, 2, 3, ((F(x) + F(0.75)) / F(16.0), (F(y) + F(0.75)) / F(16.0)))[0]
+    e = b.f32(0, 0, 2) / (F(1.0) + d2 / b.f32(0, 0, 3))
+    k = e / (F(1.0) + occ * F(0.001))
+    return False, [(prev[0] + k * b.f32(0, 0, 4), prev[1] + k * b.f32(0, 0, 5), prev[2] + k * b.f32(0, 0, 6), prev[3] + F(1.0))]
+
+
+def at_least_zero(x):
+    return x if x > F(0.0) else F(0.0)
+
+
+def tone_fs(f, b):
+    x, y = int(f['frag_coord'][0]), int(f['frag_coord'][1])
+    c = b.sample(0, 1, 3, ((F(x) + F(0.75)) / F(16.0), (F(y) + F(0.75)) / F(16.0)))
+    r, g, bl = at_least_zero(c[0]), at_least_zero(c[1]), at_least_zero(c[2])
+    return False, [(r / (F(1.0) + r), g / (F(1.0) + g), bl / (F(1.0) + bl), F(1.0))]
+
+
+HDR_LIGHTS = [[4.0, 4.0, 300.0, 9.0, 1.0, 0.9, 0.7], [11.0, 5.0, 800.5, 4.0, 0.2, 0.4, 1.0], [8.0, 12.0, 5000.0, 2.0, 1.0, 1.0, 1.0], [2.0, 13.0, -20000.0, 6.0, 1.0, 0.5, 0.5]]
+
+
+def scene_hdr_accum():
+    acc = [Tex(16, 16, 'Rgba32F'), Tex(16, 16, 'Rgba32F')]
+    dist, out = Tex(16, 16, 'R32F'), Tex(16, 16, 'Rgba8')
+    samp = ('samp', {'u': 'Clamp', 'v': 'Clamp', 'filter': 'Linear', 'compare': None})
+    vb = flat(F(-1), F(-1), F(1), F(1), v4(0, 0, 0, 0))
+
+    def pl(fs, fmt):
+        return pipeline(pass_vs, fs, [POS_COLOR], 1, targets=[replace_target()])
+
+    def draw(fs, binds):
+        return [Draw(pl(fs, None), {0: (vb, 0)}, binds=binds, count=6, target_wh=(16, 16))]
+    run([(acc[0], 'Clear', v4(0, 0, 0, 0), True)], None, [])
+    run([(dist, 'Clear', v4(0, 0, 0, 0), True)], None, draw(dist_fs, Binds({})))
+    for k in range(4):
+        src, dst = acc[k % 2], acc[(k + 1) % 2]
+        buf = np.array([F(x) for x in HDR_LIGHTS[k]], dtype=np.float32)
+        run([(dst, 'Clear', v4(0, 0, 0, 0), True)], None, draw(accum_fs, Binds({0: {0: ('buf', buf), 1: ('tex', src), 2: ('tex', dist), 3: samp}})))
+    run([(out, 'Clear', c4(0, 0, 0, 1), True)], None, draw(tone_fs, Binds({0: {0: ('buf', np.array([F(0.0)], dtype=np.float32)), 1: ('tex', acc[0]), 2: ('tex', dist), 3: samp}})))
+    return 'hdr_accum', [to_bytes('Rgba32F', acc[0].d), to_bytes('R32F', dist.d), to_bytes('Rgba8', out.d)]
+
+
 # ---------------------------------------------------------------- the compiled shaders against the mirror's (5.9g2d)
 def spv_cases():
     """(module name, the mirror's fragment function, the binds it reads, width, height) for every fragment shader the compiler lowers with loops, `match`,
@@ -2108,6 +2233,9 @@ def spv_cases():
              ('gpu_tests.scenes8.match_fs', match_fs, Binds({}), 32, 32), ('gpu_tests.scenes8.forms_fs', forms_fs, Binds({}), 32, 32)]
     for sp in SPLATS:
         cases.append(('gpu_tests.scenes8.splat_fs', splat_fs, splat_binds(sp), 48, 48))
+    for sp in BALLS:
+        cases.append(('gpu_tests.scenes9.ball_fs', ball_fs, ball_binds(sp), 48, 48))
+    cases.append(('gpu_tests.scenes9.ramp_fs', ramp_fs, Binds({}), 16, 4))
     return cases
 
 
@@ -2126,13 +2254,19 @@ def spv_check(dirpath):
         for y in range(h):
             for x in range(w):
                 fc = (F(x) + F(0.5), F(y) + F(0.5), F(0.0), F(1.0))
-                want_discard, want = fs({'frag_coord': fc, 'front_facing': True, 'v': [], 'dx': [], 'dy': []}, binds)
+                res = fs({'frag_coord': fc, 'front_facing': True, 'v': [], 'dx': [], 'dy': []}, binds)
+                want_discard, want = res[0], res[1]
                 got_killed, got = m.run(fc, bufs)
                 if want_discard:
                     killed += 1
                     same = got_killed
                 else:
                     same = (not got_killed) and tuple(got.get(0, ())) == tuple(F(c) for c in want[0])
+                    if len(res) == 3:
+                        # `frag_depth`: the module writes FragDepth, and the same float.
+                        same = same and 'depth' in got and got['depth'] == F(res[2])
+                    else:
+                        same = same and 'depth' not in got
                 if not same:
                     diff += 1
         bad += diff

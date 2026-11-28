@@ -88,7 +88,8 @@ class Module:
         return d[11][0] if 11 in d else None
 
     def run(self, frag_coord, buffers, varyings=None, limit=2000000):
-        """One invocation: `buffers` maps (set, binding) to a float32 array. Returns (killed, {location: tuple of four float32})."""
+        """One invocation: `buffers` maps (set, binding) to a float32 array. Returns (killed, {location: tuple of four float32}); the key 'depth' holds
+        the float32 a module wrote to BuiltIn FragDepth."""
         val = dict(self.consts)
         mem = {}  # variable id -> value, for Private/Output
         outs = {}
@@ -126,6 +127,10 @@ class Module:
                     tgt = w[0]
                     if tgt in val and isinstance(val[tgt], tuple) and val[tgt][:1] == ('buf',):
                         raise AssertionError('a store to a buffer')
+                    if self.builtin(tgt) == 22:
+                        # BuiltIn FragDepth: one float.
+                        outs['depth'] = F(val[w[1]])
+                        continue
                     loc = self.location(tgt)
                     outs[loc] = tuple(F(c) for c in val[w[1]])
                 elif name == 'AccessChain':

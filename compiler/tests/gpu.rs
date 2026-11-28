@@ -155,7 +155,7 @@ fn the_plain_rasteriser_and_the_fast_one_draw_the_same_bytes() {
         let ran = common::output_within(Command::new(&exe).env("SIQ_THREADS", threads)).unwrap();
         assert_eq!((ran.status.code(), String::from_utf8_lossy(&ran.stderr).into_owned()), (Some(0), String::new()), "{threads} threads");
         let out = common::text(&ran.stdout);
-        assert_eq!(out.trim_end(), format!("plain: {arrays} byte arrays of 36 scenes, 0 differ"), "{threads} threads");
+        assert_eq!(out.trim_end(), format!("plain: {arrays} byte arrays of 39 scenes, 0 differ"), "{threads} threads");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -250,7 +250,7 @@ fn validate(dir: &Path, name: &str, bytes: &[u8]) -> (i32, String) {
     (o.status, format!("{}{}", o.stdout, o.stderr))
 }
 
-/// Every `@shader(vertex)`, `@shader(fragment)` and `@shader(compute)` function of the corpus (all 36 golden scenes) is lowered to the shader IR and written
+/// Every `@shader(vertex)`, `@shader(fragment)` and `@shader(compute)` function of the corpus (all 39 golden scenes) is lowered to the shader IR and written
 /// as a SPIR-V 1.3 module, byte for byte the golden under `tests/gpu/spirv` (`SIQ_BLESS=1` writes them); each is accepted by the structural validator of
 /// `selfhost/src/spirvval.sq`, which stands for `spirv-val` where that is not installed (it was not on the development machines).
 #[test]
@@ -386,11 +386,129 @@ fn the_compiled_shaders_compute_what_the_software_device_computes() {
     let o = Command::new(python).arg("-I").arg(tools.join("golden_gpu.py")).arg("spv").arg(common::root().join("compiler/tests/gpu/spirv")).output().unwrap();
     let text = common::text(&o.stdout);
     assert!(o.status.success(), "{text}{}", String::from_utf8_lossy(&o.stderr));
-    assert_eq!(text.lines().count(), 7, "{text}");
+    assert_eq!(text.lines().count(), 11, "{text}");
     for l in text.lines() {
         assert!(l.ends_with(" 0 differ"), "{l}");
     }
     assert!(text.contains("1748 discarded") && text.contains("lights_fs") && text.contains("forms_fs"), "{text}");
+    // 5.12j: the sphere impostors write FragDepth, and the same depth as the mirror's shader, bit for bit.
+    assert!(text.contains("scenes9.ball_fs 48x48: 2304 pixels, 1764 discarded") && text.contains("scenes9.ramp_fs 16x4: 64 pixels, 0 discarded"), "{text}");
+}
+
+/// 5.12j: a fragment stage that writes the depth (`gpu.color_depth`) is a module with a `BuiltIn FragDepth` output and the execution mode `DepthReplacing`,
+/// and one that does not write it has neither; the validator holds the two together and refuses a module that has one without the other.
+#[test]
+fn a_module_that_writes_the_depth_has_frag_depth_and_depth_replacing_and_the_validator_holds_them_together() {
+    let dir = common::scratch("gpu-spirv-fragdepth");
+    std::fs::create_dir_all(&dir).unwrap();
+    let gold = common::root().join("compiler/tests/gpu/spirv");
+    let read = |n: &str| words_of(&std::fs::read(gold.join(n)).unwrap());
+    let ball = read("gpu_tests.scenes9.ball_fs.spv");
+    let plain = read("gpu_tests.scenes9.tone_fs.spv");
+    let modes = |w: &[u32]| instructions(w).iter().filter(|i| i.1 == 16).map(|i| w[i.0 + 2]).collect::<Vec<_>>();
+    let frag_depth = |w: &[u32]| instructions(w).iter().any(|i| i.1 == 71 && w[i.0 + 2] == 11 && w[i.0 + 3] == 22);
+    assert_eq!((modes(&ball), frag_depth(&ball)), (vec![7, 12], true));
+    assert_eq!((modes(&plain), frag_depth(&plain)), (vec![7], false));
+    let refuse = |name: &str, w: &[u32], want: &str| {
+        let (status, text) = validate(&dir, name, &bytes_of(w));
+        assert!(status != 0 && text.contains(want), "{name}: expected `{want}`, got status {status}: {text}");
+    };
+    // FragDepth without DepthReplacing.
+    let mut m = ball.clone();
+    let em = instructions(&ball).into_iter().find(|i| i.1 == 16 && ball[i.0 + 2] == 12).unwrap();
+    m.drain(em.0..em.0 + em.2);
+    refuse("norepl.spv", &m, "needs the execution mode DepthReplacing");
+    // DepthReplacing without FragDepth.
+    let mut m = plain.clone();
+    let first = instructions(&plain).into_iter().find(|i| i.1 == 16).unwrap();
+    let at = first.0 + first.2;
+    m.splice(at..at, [(3u32 << 16) | 16, plain[first.0 + 1], 12]);
+    refuse("nodepth.spv", &m, "DepthReplacing without a FragDepth output");
+    // FragDepth that is not an output (its storage class changed from Output (3) to Input (1)).
+    let mut m = ball.clone();
+    let var = instructions(&ball).into_iter().find(|i| i.1 == 71 && ball[i.0 + 2] == 11 && ball[i.0 + 3] == 22).unwrap();
+    let id = ball[var.0 + 1];
+    let ptr = instructions(&ball).into_iter().find(|i| i.1 == 59 && ball[i.0 + 2] == id).unwrap();
+    m[ptr.0 + 3] = 1;
+    refuse("notout.spv", &m, "not an output variable");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 5.12j: `gpu.color_depth` and `gpu.colors_depth` are fragment forms (`E0501` in a vertex or compute stage), the checker accepts a depth written after a `discard`
+/// and with loops and `match`, and a stage that gives a depth on some paths only is not lowered (there is no module, and the message says what to do).
+#[test]
+fn the_depth_of_a_fragment_is_a_fragment_form_written_on_every_path_or_on_none() {
+    let dir = common::scratch("gpu-fragdepth-check");
+    std::fs::create_dir_all(&dir).unwrap();
+    let vertex = "@shader(vertex)
+fn vs(v: gpu.VertexIn, b: gpu.Binds) -> gpu.VertexOut {
+    let _o = gpu.color_depth(v.attrs[0], 0.5)
+    gpu.VertexOut { pos: v.attrs[0], v: [] }
+}
+
+fn main() {
+}
+";
+    std::fs::write(dir.join("vs.sq"), vertex).unwrap();
+    let o = common::siq_in(&dir, &["check", "vs.sq"]);
+    let text = format!("{}{}", o.stdout, o.stderr);
+    assert!(o.status != 0 && text.contains("E0501") && text.contains("vertex shader"), "{text}");
+    let ok = "@shader
+fn height(x: F32, y: F32) -> F32 {
+    var h = 0.0
+    for _i in 0..4 {
+        h = h + x * 0.25
+    }
+    match (y > 0.5, i_of(x)) {
+        (true, 0) => h
+        _ => h + y
+    }
+}
+
+@shader
+fn i_of(x: F32) -> Int {
+    if x > 1.0 {
+        1
+    } else {
+        0
+    }
+}
+
+@shader(fragment)
+fn ok_fs(f: gpu.FragIn, b: gpu.Binds) -> gpu.FragOut {
+    if f.frag_coord.x < 2.0 {
+        return gpu.discard()
+    }
+    gpu.colors_depth([gpu.v4(1.0, 0.0, 0.0, 1.0), gpu.v4(0.0, 1.0, 0.0, 1.0)], height(f.frag_coord.x, f.frag_coord.y) * 0.01)
+}
+
+fn main() {
+}
+";
+    std::fs::write(dir.join("ok.sq"), ok).unwrap();
+    let o = common::siq_in(&dir, &["check", "ok.sq"]);
+    assert_eq!((o.status, o.stderr.trim()), (0, "ok"), "{}", o.stdout);
+    let o = common::siq_in(&dir, &["shader", "ok.sq", "-o", "out"]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
+    let w = words_of(&std::fs::read(dir.join("out/ok_fs.spv")).unwrap());
+    assert!(instructions(&w).iter().any(|i| i.1 == 16 && w[i.0 + 2] == 12), "DepthReplacing");
+    let some = "@shader(fragment)
+fn some_fs(f: gpu.FragIn, b: gpu.Binds) -> gpu.FragOut {
+    if f.frag_coord.x < 8.0 {
+        gpu.color_depth(gpu.v4(1.0, 0.0, 0.0, 1.0), 0.5)
+    } else {
+        gpu.color(gpu.v4(0.0, 0.0, 1.0, 1.0))
+    }
+}
+
+fn main() {
+}
+";
+    std::fs::write(dir.join("some.sq"), some).unwrap();
+    let o = common::siq_in(&dir, &["shader", "some.sq", "-o", "out2"]);
+    let text = format!("{}{}", o.stdout, o.stderr);
+    assert!(o.status == 1 && text.contains("a depth on every path or on none") && !dir.join("out2").exists(), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The validator knows loops: damaged copies of a module with a loop (the light accumulation of `scenes8.sq`, a loop inside a loop) are refused, each for its reason.

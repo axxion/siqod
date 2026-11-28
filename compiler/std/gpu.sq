@@ -465,6 +465,10 @@ Depth32F=>4
 Stencil8=>1
 }
 }
+// Whether a format is one of the 32-bit float colour formats (not blendable, not filterable).
+fn is_f32_fmt(f:gpu.Format)->Bool{
+f==gpu.Format.R32F or f==gpu.Format.Rg32F or f==gpu.Format.Rgba32F
+}
 // Whether a format can be blended (the 32-bit float formats cannot, as in WebGPU) and used as a colour target (depth formats cannot).
 fn blendable(f:gpu.Format)->Bool{
 not gpu.is_depth(f)and f!=gpu.Format.R32F and f!=gpu.Format.Rg32F and f!=gpu.Format.Rgba32F
@@ -835,22 +839,34 @@ pub fn dpdy(self,k:Int)->gpu.Vec4{
 if k>=0 and k<self.dy.len(){self.dy[k]}else{gpu.Vec4{x:0.0,y:0.0,z:0.0,w:0.0}}
 }
 }
-/// What a fragment stage gives: one colour per colour target (a pipeline of one target gives one), or `discard`.
+/// What a fragment stage gives: one colour per colour target (a pipeline of one target gives one), or `discard`; `depth` is empty, or holds the one depth the
+/// fragment gets in place of the interpolated one (`color_depth`; the pipeline says so with `frag_depth: true`).
 pub struct FragOut{
 pub colors:List[gpu.Vec4]
 pub discard:Bool
+pub depth:List[F32]
 }
 /// The output of a fragment stage that writes one colour target.
 pub fn color(c:gpu.Vec4)->gpu.FragOut{
-gpu.FragOut{colors:[c],discard:false}
+gpu.FragOut{colors:[c],discard:false,depth:[]}
 }
 /// The output of a fragment stage that writes several colour targets.
 pub fn colors(cs:List[gpu.Vec4])->gpu.FragOut{
-gpu.FragOut{colors:cs,discard:false}
+gpu.FragOut{colors:cs,discard:false,depth:[]}
+}
+/// The output of a fragment stage that writes one colour target and the depth of the fragment (`frag_depth`): `d` replaces the interpolated depth for the depth
+/// test and the depth write, after it is clamped to the viewport's depth range. The pipeline needs `frag_depth: true` and a depth state, and every fragment that
+/// is not discarded must give a depth.
+pub fn color_depth(c:gpu.Vec4,d:F32)->gpu.FragOut{
+gpu.FragOut{colors:[c],discard:false,depth:[d]}
+}
+/// `color_depth` for several colour targets.
+pub fn colors_depth(cs:List[gpu.Vec4],d:F32)->gpu.FragOut{
+gpu.FragOut{colors:cs,discard:false,depth:[d]}
 }
 /// The output of a fragment stage that leaves the pixel as it is.
 pub fn discard()->gpu.FragOut{
-gpu.FragOut{colors:[],discard:true}
+gpu.FragOut{colors:[],discard:true,depth:[]}
 }
 /// What a compute stage gets: its place in the dispatch (`global_id`, x y z) and in its workgroup.
 pub struct ComputeIn{
@@ -973,7 +989,8 @@ gpu.DepthState{format:f,write:write,compare:cmp,stencil:none,bias:0,bias_slope:0
 }
 /// A pipeline as data. `vertex` and `fragment` are the shader stages (pure closures: no effects, nothing captured that changes), `fragment` is `none` for a
 /// depth-only pass; `varyings` is the number of `Vec4` the vertex stage hands the fragment stage; `layouts` are the bind group layouts by group index;
-/// `derivs` asks for the derivatives of the varyings (`FragIn.dx`, `dy`), which cost two more interpolations per fragment.
+/// `derivs` asks for the derivatives of the varyings (`FragIn.dx`, `dy`), which cost two more interpolations per fragment; `frag_depth` says that the fragment
+/// stage gives a depth (`gpu.color_depth`) in place of the interpolated one: it needs a fragment stage and a depth state, and the depth test then runs after the stage.
 pub struct RenderPipelineDesc{
 pub label:Str
 pub vertex:|gpu.VertexIn,gpu.Binds|->gpu.VertexOut
@@ -987,6 +1004,7 @@ pub targets:List[gpu.ColorTarget]
 pub depth:Opt[gpu.DepthState]
 pub layouts:List[List[gpu.LayoutEntry]]
 pub derivs:Bool
+pub frag_depth:Bool
 }
 pub struct RenderPipeline{
 pub id:Int
@@ -1181,6 +1199,14 @@ return err(gpu.fail("GPU031","pipeline `{lb}`: no colour target and no depth sta
 }
 if d.targets.len()>self.limits.max_color_targets{
 return err(gpu.fail("GPU032","pipeline `{lb}`: {d.targets.len()} colour targets, at most {self.limits.max_color_targets}"))
+}
+if d.frag_depth{
+if d.fragment.is_none(){
+return err(gpu.fail("GPU044","pipeline `{lb}`: `frag_depth: true` needs a fragment stage; give `fragment: some(..)` or set `frag_depth: false`"))
+}
+if d.depth.is_none(){
+return err(gpu.fail("GPU044","pipeline `{lb}`: `frag_depth: true` needs a depth state; give `depth: some(gpu.DepthState.test(..))` (the pass binds a depth attachment of that format)"))
+}
 }
 for t in d.targets{
 if gpu.is_depth(t.format){
@@ -2405,10 +2431,12 @@ l=top
 if not(l>0.0){
 l=0.0
 }
-let linear=if l<=0.0{s.mag==gpu.Filter.Linear}else{s.min==gpu.Filter.Linear}
+// The 32-bit float formats are not filterable (WebGPU's `unfilterable-float`): they are read at the nearest texel, from the nearest level, whatever the sampler says.
+let hard=gpu.is_f32_fmt(f)
+let linear=not hard and(if l<=0.0{s.mag==gpu.Filter.Linear}else{s.min==gpu.Filter.Linear})
 if maxl==0{
 gpu.sample_one(d,w,h,nch,s,uv,linear)
-}else if s.mip==gpu.Filter.Nearest{
+}else if s.mip==gpu.Filter.Nearest or hard{
 var k=gpu.ftoi((l+0.5).floor())
 if k>maxl{
 k=maxl
@@ -2980,6 +3008,7 @@ zmin:F32
 zmax:F32
 derivs:Bool
 sref:Int
+fdepth:Bool
 // What the fragment path reads for every fragment, taken out of the pipeline once: the fragment stage (a discard when there is none), the depth state and
 // the one colour target that is written as 8-bit channels with no blend; `chunks` are the primitives, a chunk for each `PREP_CHUNK` instances, in order.
 has_frag:Bool
@@ -3530,7 +3559,7 @@ if desc.targets.len()==1{
 let tg=desc.targets[0]
 fast=tg.format==gpu.Format.Rgba8 and tg.blend.is_none()and tg.mask==15
 }
-gpu.PDraw{fragment:none_frag,binds:binds,targets:desc.targets,depth:desc.depth,chunks:chunks,cc:d.blend_const,nvary:desc.varyings,zmin:d.viewport.min_depth,zmax:d.viewport.max_depth,derivs:desc.derivs,sref:d.stencil_ref,has_frag:none_frag.is_some(),f:f,has_depth:has_depth,dcmp:dcmp,dwrite:dwrite,biased:biased,bias:bias,bias_slope:bias_slope,bias_clamp:bias_clamp,st:st,early:has_depth and st.is_none(),fast:fast}
+gpu.PDraw{fragment:none_frag,binds:binds,targets:desc.targets,depth:desc.depth,chunks:chunks,cc:d.blend_const,nvary:desc.varyings,zmin:d.viewport.min_depth,zmax:d.viewport.max_depth,derivs:desc.derivs,sref:d.stencil_ref,fdepth:desc.frag_depth,has_frag:none_frag.is_some(),f:f,has_depth:has_depth,dcmp:dcmp,dwrite:dwrite,biased:biased,bias:bias,bias_slope:bias_slope,bias_clamp:bias_clamp,st:st,early:has_depth and st.is_none()and not desc.frag_depth,fast:fast}
 }
 // The varyings and `1 / w` of a primitive (the row of `ch` whose varyings start at `vb`) for the weights `l0`, `l1`, `l2` (perspective-correct).
 fn interp_f(ch:gpu.Chunk,vb:Int,n:Int,iw0:F32,iw1:F32,iw2:F32,l0:F32,l1:F32,l2:F32)->(List[gpu.Vec4],F32){
@@ -3581,6 +3610,20 @@ if v<1.0{v}else{1.0}
 // with the weights `l0`, `l1`, `l2` (the barycentric weights of a triangle, `1 - t` and `t` along a line, 1 0 0 for a point): the depth (with the bias), the
 // early depth test (when there is no stencil), the fragment stage `f` with `binds`, the stencil test and operations, the depth test, the depth write and
 // the colour writes. Gives 1 when the fragment stage ran.
+// The depth a fragment stage wrote (`frag_depth`): clamped to the viewport's depth range, then rounded as the depth format holds it.
+fn frag_z(d:F32,zmin:F32,zmax:F32,dfmt:gpu.Format)->F32{
+var z=d
+if z<zmin{
+z=zmin
+}
+if z>zmax{
+z=zmax
+}
+if dfmt==gpu.Format.Depth16{
+z=gpu.quantize(dfmt,z)
+}
+z
+}
 fn frag_px(pc:gpu.PassCtx,pd:gpu.PDraw,f:|gpu.FragIn,gpu.Binds|->gpu.FragOut,binds:gpu.Binds,ch:gpu.Chunk,p:Int,q:Int,px:Int,py:Int,y0:Int,l0:F32,l1:F32,l2:F32,b0:mut Buf[F32],b1:mut Buf[F32],b2:mut Buf[F32],b3:mut Buf[F32],db:mut Buf[F32],sb:mut Buf[F32])->Int{
 let w=pc.w
 let r=py-y0
@@ -3667,6 +3710,9 @@ if fo.discard{
 return 1
 }
 colors=fo.colors
+if pd.fdepth and fo.depth.len()==1{
+zq=gpu.frag_z(fo.depth[0],pd.zmin,pd.zmax,pc.dfmt)
+}
 }
 match pd.st{
 some(s2)=>{
@@ -3683,7 +3729,13 @@ return ran
 }
 sb[at]=gpu.stencil_apply(face.pass,sv,rf,s2.write_mask)
 }
-none=>{}
+none=>{
+if pd.fdepth and pd.has_depth{
+if not gpu.cmp_pass(pd.dcmp,zq,db[at]){
+return ran
+}
+}
+}
 }
 if pd.has_depth and pd.dwrite{
 db[at]=zq
@@ -3862,6 +3914,7 @@ zmin:F32
 zmax:F32
 derivs:Bool
 sref:Int
+fdepth:Bool
 }
 // The vertex stage of vertex `k` of a draw (cached by vertex index within an instance).
 fn ref_shade(d:gpu.DrawRec,srcs:List[gpu.VSrc],nloc:Int,binds:gpu.Binds,instance:Int,k:Int,cache:mut Map[Int,gpu.SV])->gpu.SV{
@@ -4009,7 +4062,7 @@ prims.push(pr)
 runs+=pt.1
 }
 let none_frag:Opt[|gpu.FragIn,gpu.Binds|->gpu.FragOut]=desc.fragment
-let pd=gpu.RDraw{fragment:none_frag,binds:binds,targets:desc.targets,depth:desc.depth,prims:prims,cc:d.blend_const,nvary:desc.varyings,zmin:d.viewport.min_depth,zmax:d.viewport.max_depth,derivs:desc.derivs,sref:d.stencil_ref}
+let pd=gpu.RDraw{fragment:none_frag,binds:binds,targets:desc.targets,depth:desc.depth,prims:prims,cc:d.blend_const,nvary:desc.varyings,zmin:d.viewport.min_depth,zmax:d.viewport.max_depth,derivs:desc.derivs,sref:d.stencil_ref,fdepth:desc.frag_depth}
 (pd,runs)
 }
 // The interpolated varyings of a primitive for weights `l0`, `l1`, `l2` (perspective-correct) and the interpolated `1 / w`.
@@ -4068,7 +4121,7 @@ zq=gpu.quantize(pc.dfmt,zq)
 }
 none=>{}
 }
-if has_depth and st.is_none(){
+if has_depth and st.is_none()and not pd.fdepth{
 if not gpu.cmp_pass(dcmp,zq,db[at]){
 return 0
 }
@@ -4095,6 +4148,9 @@ if fo.discard{
 return 1
 }
 colors=fo.colors
+if pd.fdepth and fo.depth.len()==1{
+zq=gpu.frag_z(fo.depth[0],pd.zmin,pd.zmax,pc.dfmt)
+}
 }
 match st{
 some(s2)=>{
@@ -4111,7 +4167,13 @@ return ran
 }
 sb[at]=gpu.stencil_apply(face.pass,sv,rf,s2.write_mask)
 }
-none=>{}
+none=>{
+if pd.fdepth and has_depth{
+if not gpu.cmp_pass(dcmp,zq,db[at]){
+return ran
+}
+}
+}
 }
 if has_depth and dwrite{
 db[at]=zq
