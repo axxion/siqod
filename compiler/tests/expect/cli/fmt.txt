@@ -434,7 +434,7 @@ formatted case.sq
 //     siq run src/village_frame.sq asset FILE   bakes the walker, writes it to a .sqa container, reads the sets back lazily and checks that
 //                                               the frame composed from the container is the frame composed from the bake
 //     siq run src/village_frame.sq bench        milliseconds per frame for 400 sprites (build it with `siq build`; the compositor is one core)
-//     village lightbench [REPS [LOOK [CELL [ZOOM [checker|par|into|gap]]]]]   milliseconds per lit frame, on one thread and on all cores (`SIQ_THREADS=n`); LOOK 0 pixel, 1 gouache at
+//     village lightbench [REPS [LOOK [CELL [ZOOM [MODE [START]]]]]]   milliseconds per lit frame, on one thread and on all cores (`SIQ_THREADS=n`); MODE checker|par|into|gap, or still|moving|cold (`light.render_cached`: the same frame, the villager walking from START metres of her round, the cache emptied each frame); LOOK 0 pixel, 1 gouache at
 //                                               320 x 180, 2 gouache at 640 x 360; CELL 0 noon, 1 dusk, 3 rain, 6 eight lamps; ZOOM 3 is the window's
 //     village lighthash [checker] | zoomhash | lightdump DIR [checker]   hashes of every lit cell (at zoom 1 and 3), and the cells as PNGs: to compare two versions of `std.light`
 //
@@ -609,16 +609,17 @@ io.print("written to {dir_arg(1)}")
 }
 // Milliseconds per lit frame: the village at 320 by 180 in the pixel look and in gouache and at 640 by 360 in gouache, the noon, dusk, rain and eight-lamp
 // variants, on one thread and on all cores (set `SIQ_THREADS=n` to measure n): the best of 30 runs. Build it with `siq build`.
-fn run_lightbench(reps:Int,only:Int,cell:Int,zoom:Int,mode:Str)!io!time!async{
+fn run_lightbench(reps:Int,only:Int,cell:Int,zoom:Int,mode:Str,start:Float)!io!time!async{
 let chk=mode=="checker"
-let serial=mode!="par"and mode!="into"and mode!="gap"
+let cm=mode=="still"or mode=="moving"or mode=="cold"
+let serial=mode!="par"and mode!="into"and mode!="gap"and not cm
 for g in 0..3{
 if only>=0 and g!=only{
 continue
 }
 let cfg=village.flat_of(if g==2{village.gouache_cfg()}else{village.pixel_cfg()})
 var v=village.build(cfg)
-let f=v.frame(village.scene_at(13.0))
+var f=v.frame(village.scene_at(start))
 let base=if g==0{village.light_base(cfg).with_look(art.pixel(art.palette_default()))}else{village.light_base(cfg).with_look(art.gouache())}
 var vs=village.variants(base)
 // dusk with the forge and seven torches more: eight lamps
@@ -635,7 +636,12 @@ let sc=vs[k].1.with_zoom(zoom).with_checker(chk)
 var one=1.0e12
 var all=1.0e12
 var kept:Buf[U32]=Buf.new(light.size(f,sc).0*light.size(f,sc).1)
-for _r in 0..reps{
+var cache=light.Cache.new()
+var times:List[Float]=[]
+for r in 0..reps{
+if mode=="moving"{
+f=v.frame(village.scene_at(start+0.05*r.to[Float]()))
+}
 let t0=time.now()
 if serial{
 let a=light.render_serial(f,v.cam,sc)
@@ -646,6 +652,21 @@ one=t1
 if a.len()!=kept.len(){
 io.print("size mismatch")
 }
+}
+if cm{
+// a still camera and sprites that rest ("still"), the villager walking ("moving", the frame composed before the clock starts), and the cache emptied every frame ("cold"): the time goes on by a sixtieth of a second a frame, as the flicker, the clouds and the rain do in a game
+let st=sc.at_time(sc.time+r.to[Float]()/60.0)
+if mode=="cold"{
+cache.clear()
+}
+let tc=time.now()
+light.render_cached(mut cache,mut kept,f,v.cam,st)
+let t4=time.elapsed(tc).nanos().to[Float]()/1000000.0
+times.push(t4)
+if t4<all{
+all=t4
+}
+continue
 }
 if mode=="gap"{
 // a frame loop waits for the display between frames: the pool's threads have gone to sleep
@@ -664,6 +685,17 @@ let t3=time.elapsed(t2).nanos().to[Float]()/1000000.0
 if t3<all{
 all=t3
 }
+}
+if cm{
+// the cache's frames after the first (the first lights everything): the least, the median and the worst
+var ts=times
+if ts.len()>1{
+ts=ts.drop(1)
+}
+let sorted=ts.sorted()
+let st=cache.stats()
+io.print("{cfg.w}x{cfg.h}{if zoom>1{" zoom {zoom}"}else{""}} {if g==0{"pixel"}else{"gouache"}} look, {vs[k].0}, {mode}: least {(sorted[0]*100.0).round()/100.0} median {(sorted[sorted.len()/2]*100.0).round()/100.0} worst {(sorted[sorted.len()-1]*100.0).round()/100.0} ms (bands kept {st.0}, in part {st.1}, lit again {st.2})")
+continue
 }
 io.print("{cfg.w}x{cfg.h}{if zoom>1{" zoom {zoom}"}else{""}} {if g==0{"pixel"}else{"gouache"}} look{if chk{" (checker)"}else{""}}, {vs[k].0}: {if serial{"{(one*100.0).round()/100.0} ms on one thread, "}else{""}}{(all*100.0).round()/100.0} ms on {if serial{"all cores"}else{"the threads of SIQ_THREADS"}}")
 }
@@ -724,6 +756,43 @@ same=false
 io.print("{cfg.w*3}x{cfg.h*3} zoom 3 {vs[k].0}: {h} {if same{"ok"}else{"THREAD MISMATCH"}}")
 }
 }
+// `cachecheck [LOOK]`: `light.render_cached` lights frames of the village (still, the villager walking, the hour and the weather changing) from one cache, and every
+// one must be the pixels `light.render` makes of it; prints each cell's mismatches and how the bands were kept.
+fn run_cachecheck(g:Int)!io!async{
+let cfg=village.flat_of(if g==2{village.gouache_cfg()}else{village.pixel_cfg()})
+var v=village.build(cfg)
+let base=if g==0{village.light_base(cfg).with_look(art.pixel(art.palette_default()))}else{village.light_base(cfg).with_look(art.gouache())}
+var vs=village.variants(base)
+var eight=vs[1].1
+for t in[(-8.0,-4.0),(-5.0,4.0),(0.0,-3.0),(3.0,5.0),(8.0,4.0),(9.0,-5.0),(-2.0,0.5)]{
+eight=eight.add(light.Point.torch(t.0,1.2,t.1))
+}
+vs.push(("dusk, 8 lamps",eight))
+for k in 0..vs.len(){
+for m in 0..2{
+var cache=light.Cache.new()
+var bad=0
+var f=v.frame(village.scene_at(13.0))
+var kept:Buf[U32]=Buf.new(light.size(f,vs[k].1).0*light.size(f,vs[k].1).1)
+var st=(0,0,0)
+for r in 0..8{
+if m==1{
+f=v.frame(village.scene_at(13.0+0.05*r.to[Float]()))
+}
+let sc=vs[k].1.at_time(vs[k].1.time+r.to[Float]()/60.0)
+light.render_cached(mut cache,mut kept,f,v.cam,sc)
+let want=light.render(f,v.cam,sc)
+for i in 0..kept.len(){
+if kept[i]!=want[i]{
+bad+=1
+}
+}
+st=cache.stats()
+}
+io.print("{cfg.w}x{cfg.h} {vs[k].0} {if m==0{"still"}else{"moving"}}: {bad} pixels differ (last frame: bands kept {st.0}, in part {st.1}, lit again {st.2})")
+}
+}
+}
 pub fn main()!io!fs!env!time!async{
 let a=env.args()
 if a.len()>0 and a[0]=="light"{
@@ -735,7 +804,9 @@ run_zoomhash()
 }else if a.len()>0 and a[0]=="lighthash"{
 run_lighthash("",a.len()>1 and a[1]=="checker")
 }else if a.len()>0 and a[0]=="lightbench"{
-run_lightbench(if a.len()>1{a[1].parse_int().unwrap()}else{30},if a.len()>2{a[2].parse_int().unwrap()}else{-1},if a.len()>3{a[3].parse_int().unwrap()}else{-1},if a.len()>4{a[4].parse_int().unwrap()}else{1},if a.len()>5{a[5]}else{""})
+run_lightbench(if a.len()>1{a[1].parse_int().unwrap()}else{30},if a.len()>2{a[2].parse_int().unwrap()}else{-1},if a.len()>3{a[3].parse_int().unwrap()}else{-1},if a.len()>4{a[4].parse_int().unwrap()}else{1},if a.len()>5{a[5]}else{""},if a.len()>6{a[6].parse_float().unwrap()}else{13.0})
+}else if a.len()>0 and a[0]=="cachecheck"{
+run_cachecheck(if a.len()>1{a[1].parse_int().unwrap()}else{0})
 }else if a.len()>0 and a[0]=="depth"{
 run_depth()
 }else if a.len()>1 and a[0]=="asset"{
@@ -766,7 +837,7 @@ formatted case.sq
 //     siq run src/village_frame.sq asset FILE   bakes the walker,writes it to a .sqa container,reads the sets back lazily and checks that
 //                                               the frame composed from the container is the frame composed from the bake
 //     siq run src/village_frame.sq bench        milliseconds per frame for 400 sprites (build it with `siq build`; the compositor is one core)
-//     village lightbench [REPS [LOOK [CELL [ZOOM [checker|par|into|gap]]]]]   milliseconds per lit frame,on one thread and on all cores (`SIQ_THREADS=n`); LOOK 0 pixel,1 gouache at
+//     village lightbench [REPS [LOOK [CELL [ZOOM [MODE [START]]]]]]   milliseconds per lit frame,on one thread and on all cores (`SIQ_THREADS=n`); MODE checker|par|into|gap,or still|moving|cold (`light.render_cached`: the same frame,the villager walking from START metres of her round,the cache emptied each frame); LOOK 0 pixel,1 gouache at
 //                                               320 x 180,2 gouache at 640 x 360; CELL 0 noon,1 dusk,3 rain,6 eight lamps; ZOOM 3 is the window's
 //     village lighthash [checker] | zoomhash | lightdump DIR [checker]   hashes of every lit cell (at zoom 1 and 3),and the cells as PNGs: to compare two versions of `std.light`
 //
@@ -941,16 +1012,17 @@ io.print("written to {dir_arg(1)}")
 }
 // Milliseconds per lit frame: the village at 320 by 180 in the pixel look and in gouache and at 640 by 360 in gouache,the noon,dusk,rain and eight-lamp
 // variants,on one thread and on all cores (set `SIQ_THREADS=n` to measure n): the best of 30 runs. Build it with `siq build`.
-fn run_lightbench(reps:Int,only:Int,cell:Int,zoom:Int,mode:Str)!io!time!async{
+fn run_lightbench(reps:Int,only:Int,cell:Int,zoom:Int,mode:Str,start:Float)!io!time!async{
 let chk=mode=="checker"
-let serial=mode!="par"and mode!="into"and mode!="gap"
+let cm=mode=="still"or mode=="moving"or mode=="cold"
+let serial=mode!="par"and mode!="into"and mode!="gap"and not cm
 for g in 0..3{
 if only>=0 and g!=only{
 continue
 }
 let cfg=village.flat_of(if g==2{village.gouache_cfg()}else{village.pixel_cfg()})
 var v=village.build(cfg)
-let f=v.frame(village.scene_at(13.0))
+var f=v.frame(village.scene_at(start))
 let base=if g==0{village.light_base(cfg).with_look(art.pixel(art.palette_default()))}else{village.light_base(cfg).with_look(art.gouache())}
 var vs=village.variants(base)
 // dusk with the forge and seven torches more: eight lamps
@@ -967,7 +1039,12 @@ let sc=vs[k].1.with_zoom(zoom).with_checker(chk)
 var one=1.0e12
 var all=1.0e12
 var kept:Buf[U32]=Buf.new(light.size(f,sc).0*light.size(f,sc).1)
-for _r in 0..reps{
+var cache=light.Cache.new()
+var times:List[Float]=[]
+for r in 0..reps{
+if mode=="moving"{
+f=v.frame(village.scene_at(start+0.05*r.to[Float]()))
+}
 let t0=time.now()
 if serial{
 let a=light.render_serial(f,v.cam,sc)
@@ -978,6 +1055,21 @@ one=t1
 if a.len()!=kept.len(){
 io.print("size mismatch")
 }
+}
+if cm{
+// a still camera and sprites that rest ("still"),the villager walking ("moving",the frame composed before the clock starts),and the cache emptied every frame ("cold"): the time goes on by a sixtieth of a second a frame,as the flicker,the clouds and the rain do in a game
+let st=sc.at_time(sc.time+r.to[Float]()/60.0)
+if mode=="cold"{
+cache.clear()
+}
+let tc=time.now()
+light.render_cached(mut cache,mut kept,f,v.cam,st)
+let t4=time.elapsed(tc).nanos().to[Float]()/1000000.0
+times.push(t4)
+if t4<all{
+all=t4
+}
+continue
 }
 if mode=="gap"{
 // a frame loop waits for the display between frames: the pool's threads have gone to sleep
@@ -996,6 +1088,17 @@ let t3=time.elapsed(t2).nanos().to[Float]()/1000000.0
 if t3<all{
 all=t3
 }
+}
+if cm{
+// the cache's frames after the first (the first lights everything): the least,the median and the worst
+var ts=times
+if ts.len()>1{
+ts=ts.drop(1)
+}
+let sorted=ts.sorted()
+let st=cache.stats()
+io.print("{cfg.w}x{cfg.h}{if zoom>1{" zoom {zoom}"}else{""}} {if g==0{"pixel"}else{"gouache"}} look,{vs[k].0},{mode}: least {(sorted[0]*100.0).round()/100.0} median {(sorted[sorted.len()/2]*100.0).round()/100.0} worst {(sorted[sorted.len()-1]*100.0).round()/100.0} ms (bands kept {st.0},in part {st.1},lit again {st.2})")
+continue
 }
 io.print("{cfg.w}x{cfg.h}{if zoom>1{" zoom {zoom}"}else{""}} {if g==0{"pixel"}else{"gouache"}} look{if chk{" (checker)"}else{""}},{vs[k].0}: {if serial{"{(one*100.0).round()/100.0} ms on one thread,"}else{""}}{(all*100.0).round()/100.0} ms on {if serial{"all cores"}else{"the threads of SIQ_THREADS"}}")
 }
@@ -1056,6 +1159,43 @@ same=false
 io.print("{cfg.w*3}x{cfg.h*3} zoom 3 {vs[k].0}: {h} {if same{"ok"}else{"THREAD MISMATCH"}}")
 }
 }
+// `cachecheck [LOOK]`: `light.render_cached` lights frames of the village (still,the villager walking,the hour and the weather changing) from one cache,and every
+// one must be the pixels `light.render` makes of it; prints each cell's mismatches and how the bands were kept.
+fn run_cachecheck(g:Int)!io!async{
+let cfg=village.flat_of(if g==2{village.gouache_cfg()}else{village.pixel_cfg()})
+var v=village.build(cfg)
+let base=if g==0{village.light_base(cfg).with_look(art.pixel(art.palette_default()))}else{village.light_base(cfg).with_look(art.gouache())}
+var vs=village.variants(base)
+var eight=vs[1].1
+for t in[(-8.0,-4.0),(-5.0,4.0),(0.0,-3.0),(3.0,5.0),(8.0,4.0),(9.0,-5.0),(-2.0,0.5)]{
+eight=eight.add(light.Point.torch(t.0,1.2,t.1))
+}
+vs.push(("dusk,8 lamps",eight))
+for k in 0..vs.len(){
+for m in 0..2{
+var cache=light.Cache.new()
+var bad=0
+var f=v.frame(village.scene_at(13.0))
+var kept:Buf[U32]=Buf.new(light.size(f,vs[k].1).0*light.size(f,vs[k].1).1)
+var st=(0,0,0)
+for r in 0..8{
+if m==1{
+f=v.frame(village.scene_at(13.0+0.05*r.to[Float]()))
+}
+let sc=vs[k].1.at_time(vs[k].1.time+r.to[Float]()/60.0)
+light.render_cached(mut cache,mut kept,f,v.cam,sc)
+let want=light.render(f,v.cam,sc)
+for i in 0..kept.len(){
+if kept[i]!=want[i]{
+bad+=1
+}
+}
+st=cache.stats()
+}
+io.print("{cfg.w}x{cfg.h} {vs[k].0} {if m==0{"still"}else{"moving"}}: {bad} pixels differ (last frame: bands kept {st.0},in part {st.1},lit again {st.2})")
+}
+}
+}
 pub fn main()!io!fs!env!time!async{
 let a=env.args()
 if a.len()>0 and a[0]=="light"{
@@ -1067,7 +1207,9 @@ run_zoomhash()
 }else if a.len()>0 and a[0]=="lighthash"{
 run_lighthash("",a.len()>1 and a[1]=="checker")
 }else if a.len()>0 and a[0]=="lightbench"{
-run_lightbench(if a.len()>1{a[1].parse_int().unwrap()}else{30},if a.len()>2{a[2].parse_int().unwrap()}else{-1},if a.len()>3{a[3].parse_int().unwrap()}else{-1},if a.len()>4{a[4].parse_int().unwrap()}else{1},if a.len()>5{a[5]}else{""})
+run_lightbench(if a.len()>1{a[1].parse_int().unwrap()}else{30},if a.len()>2{a[2].parse_int().unwrap()}else{-1},if a.len()>3{a[3].parse_int().unwrap()}else{-1},if a.len()>4{a[4].parse_int().unwrap()}else{1},if a.len()>5{a[5]}else{""},if a.len()>6{a[6].parse_float().unwrap()}else{13.0})
+}else if a.len()>0 and a[0]=="cachecheck"{
+run_cachecheck(if a.len()>1{a[1].parse_int().unwrap()}else{0})
 }else if a.len()>0 and a[0]=="depth"{
 run_depth()
 }else if a.len()>1 and a[0]=="asset"{
