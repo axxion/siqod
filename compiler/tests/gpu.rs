@@ -155,7 +155,7 @@ fn the_plain_rasteriser_and_the_fast_one_draw_the_same_bytes() {
         let ran = common::output_within(Command::new(&exe).env("SIQ_THREADS", threads)).unwrap();
         assert_eq!((ran.status.code(), String::from_utf8_lossy(&ran.stderr).into_owned()), (Some(0), String::new()), "{threads} threads");
         let out = common::text(&ran.stdout);
-        assert_eq!(out.trim_end(), format!("plain: {arrays} byte arrays of 31 scenes, 0 differ"), "{threads} threads");
+        assert_eq!(out.trim_end(), format!("plain: {arrays} byte arrays of 36 scenes, 0 differ"), "{threads} threads");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -250,7 +250,7 @@ fn validate(dir: &Path, name: &str, bytes: &[u8]) -> (i32, String) {
     (o.status, format!("{}{}", o.stdout, o.stderr))
 }
 
-/// Every `@shader(vertex)`, `@shader(fragment)` and `@shader(compute)` function of the corpus (all 31 golden scenes) is lowered to the shader IR and written
+/// Every `@shader(vertex)`, `@shader(fragment)` and `@shader(compute)` function of the corpus (all 36 golden scenes) is lowered to the shader IR and written
 /// as a SPIR-V 1.3 module, byte for byte the golden under `tests/gpu/spirv` (`SIQ_BLESS=1` writes them); each is accepted by the structural validator of
 /// `selfhost/src/spirvval.sq`, which stands for `spirv-val` where that is not installed (it was not on the development machines).
 #[test]
@@ -263,7 +263,7 @@ fn the_corpus_shaders_are_spirv_modules_equal_to_their_goldens_and_valid() {
     let bless = std::env::var_os("SIQ_BLESS").is_some_and(|v| !v.is_empty());
     let mut made: Vec<String> = std::fs::read_dir(&out).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
     made.sort();
-    assert!(made.len() >= 28, "only {} shaders: {made:?}", made.len());
+    assert!(made.len() >= 33, "only {} shaders: {made:?}", made.len());
     // The lines the command prints name the same modules.
     assert_eq!(o.stdout.lines().count(), made.len(), "{}", o.stdout);
     if bless {
@@ -371,27 +371,91 @@ fn the_validator_refuses_damaged_modules() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// What the compiler does not lower yet is an `E0499`, and a resource named by a value is `E0500` (the checker): never a crash and never a module.
+/// 5.9g2d: the SPIR-V modules of the shaders with loops, `match`, early `return`, dynamic indexes and `discard` are run, pixel by pixel, by `tools/spv_run.py` (a
+/// second reading of the module, in Python with numpy `float32`: nothing of the compiler) and give exactly what the Python mirror's shader gives, the same
+/// discard decisions and the same colours (the mirror's shaders are the ones that draw the golden scenes, equal to `gpu.soft`'s). Where Python with numpy is
+/// not installed the test is skipped. This is not `spirv-val` (the oracle of 5.9g2d is still open).
+#[test]
+fn the_compiled_shaders_compute_what_the_software_device_computes() {
+    let tools = common::root().join("compiler/tests/gpu/tools");
+    let python = ["python", "python3"].iter().find(|p| Command::new(p).arg("-c").arg("import numpy").output().is_ok_and(|o| o.status.success()));
+    let Some(python) = python else {
+        eprintln!("skipped: no Python with numpy");
+        return;
+    };
+    let o = Command::new(python).arg("-I").arg(tools.join("golden_gpu.py")).arg("spv").arg(common::root().join("compiler/tests/gpu/spirv")).output().unwrap();
+    let text = common::text(&o.stdout);
+    assert!(o.status.success(), "{text}{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(text.lines().count(), 7, "{text}");
+    for l in text.lines() {
+        assert!(l.ends_with(" 0 differ"), "{l}");
+    }
+    assert!(text.contains("1748 discarded") && text.contains("lights_fs") && text.contains("forms_fs"), "{text}");
+}
+
+/// The validator knows loops: damaged copies of a module with a loop (the light accumulation of `scenes8.sq`, a loop inside a loop) are refused, each for its reason.
+#[test]
+fn the_validator_refuses_damaged_loops() {
+    let dir = common::scratch("gpu-spirv-loops");
+    std::fs::create_dir_all(&dir).unwrap();
+    let gold = common::root().join("compiler/tests/gpu/spirv");
+    let m = words_of(&std::fs::read(gold.join("gpu_tests.scenes8.lights_fs.spv")).unwrap());
+    let (s, text) = validate(&dir, "loops.spv", &bytes_of(&m));
+    assert_eq!(s, 0, "{text}");
+    let refuse = |name: &str, w: &[u32], want: &str| {
+        let (status, text) = validate(&dir, name, &bytes_of(w));
+        assert!(status != 0 && text.contains(want), "{name}: expected `{want}`, got status {status}: {text}");
+    };
+    let ins = instructions(&m);
+    let lm: Vec<_> = ins.iter().filter(|i| i.1 == 246).collect();
+    assert!(lm.len() >= 2, "the module has {} loops", lm.len());
+    // The loop merge removed: the branch back to the header goes to a block that is no loop header.
+    let mut w = m.clone();
+    w.drain(lm[0].0..lm[0].0 + lm[0].2);
+    refuse("nomerge.spv", &w, "not a loop header");
+    // A merge target that is no block, a continue target that is no block.
+    let mut w = m.clone();
+    w[lm[0].0 + 1] = 9999;
+    refuse("badmerge.spv", &w, "no label of the function");
+    let mut w = m.clone();
+    w[lm[0].0 + 2] = 9999;
+    refuse("badcont.spv", &w, "no label of the function");
+    // The continue target and the merge target swapped: the blocks are not in the order header, continue, merge.
+    let mut w = m.clone();
+    w.swap(lm[0].0 + 1, lm[0].0 + 2);
+    refuse("order.spv", &w, "in that order");
+    // A phi that takes a value that is never defined.
+    let phi = ins.iter().find(|i| i.1 == 245 && i.2 == 7).expect("a loop phi");
+    let mut w = m.clone();
+    w[phi.0 + 5] = 99_990;
+    refuse("phi.spv", &w, "never defined");
+    // The back edge removed: the branch that ends the continue block goes to the merge block instead of the header.
+    let header = ins.iter().filter(|i| i.1 == 248 && i.0 < lm[0].0).last().map(|i| m[i.0 + 1]).unwrap();
+    let back = ins.iter().find(|i| i.1 == 249 && i.0 > lm[0].0 && m[i.0 + 1] == header).expect("a back edge");
+    let mut w = m.clone();
+    w[back.0 + 1] = m[lm[0].0 + 1];
+    refuse("noback.spv", &w, "does not branch back");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What the compiler does not lower is an `E0499`, and a resource named by a value is `E0500` (the checker): never a crash and never a module.
 #[test]
 fn what_is_not_lowered_is_a_diagnostic_and_not_a_crash() {
     let dir = common::scratch("gpu-spirv-diag");
     std::fs::create_dir_all(&dir).unwrap();
     let src = "@shader(fragment)
-fn loops(f: gpu.FragIn, b: gpu.Binds) -> gpu.FragOut {
-    var s: F32 = 0.0
-    for i in 0..4 {
-        s = s + f.v[0].x
-    }
-    gpu.color(gpu.v4(s, s, s, 1.0))
+fn varies(f: gpu.FragIn, b: gpu.Binds) -> gpu.FragOut {
+    let k = f.frag_coord.x.to[Int]()
+    gpu.color(f.v[k])
 }
 
 fn main() {
 }
 ";
-    std::fs::write(dir.join("loops.sq"), src).unwrap();
-    let o = common::siq_in(&dir, &["shader", "loops.sq", "-o", "out"]);
+    std::fs::write(dir.join("varies.sq"), src).unwrap();
+    let o = common::siq_in(&dir, &["shader", "varies.sq", "-o", "out"]);
     let text = format!("{}{}", o.stdout, o.stderr);
-    assert!(o.status == 1 && text.contains("E0499") && text.contains("`for`") && !dir.join("out").exists(), "{text}");
+    assert!(o.status == 1 && text.contains("E0499") && text.contains("not a constant") && !dir.join("out").exists(), "{text}");
     let src = "@shader(fragment)
 fn picks(f: gpu.FragIn, b: gpu.Binds) -> gpu.FragOut {
     let k = if f.front_facing { 1 } else { 2 }

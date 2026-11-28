@@ -70,6 +70,17 @@ pub const DPDY=53
 pub const OUT=54
 pub const STORE=55
 pub const KILL=56
+// Select by a condition (`a` ? `b` : `c`), and the loop: `LOOP`, the carried values (`LPHI`: `a` the value on entry, `b` the value of the back edge, made
+// later), `LHEAD`, the condition code, `LCOND a` (go on while `a`), the body, `LNEXT`, the code that closes an iteration, `LEND`. `KILLIF a`: a fragment is
+// discarded when `a`, decided at run time.
+pub const SEL=57
+pub const LOOP=58
+pub const LPHI=59
+pub const LHEAD=60
+pub const LCOND=61
+pub const LNEXT=62
+pub const LEND=63
+pub const KILLIF=64
 // The classes of an input: where a value comes from.
 pub const IN_VERTEX=0
 pub const IN_INSTANCE=1
@@ -107,6 +118,14 @@ Agg(List[Sh])
 Rec(Int,List[Sh])
 // What the stage hands over: 10 `VertexIn`, 11 `FragIn`, 12 `ComputeIn`, 13 `Binds`; 1 the attributes, 2 the varyings.
 Special(Int)
+// A value that no path gives (the result of a `return` or a `break`): it meets any other value in a phi, as a zero of its shape.
+Undef
+}
+// A step into a place that is assigned: a field, a tuple field, an element (the leaf that holds the index).
+enum Step{
+SField(Str)
+STup(Int)
+SIdx(Int)
 }
 struct Lw{
 ck:typeck.Ck
@@ -125,6 +144,12 @@ limit:Int
 // The outermost user call being inlined, and the functions inlined at the moment.
 site:ast.Span
 names:List[Str]
+// Fresh keys of the environment for what is not a local (the flags of a `return`, a `break` and a `continue`; they count down from -1).
+nkey:Int
+// The key of the flag of an early `return` in the function being lowered (its value is at the key after), 0 when it has none.
+rkey:Int
+// The loops open: the keys of the `break` flag and the `continue` flag (0 when the loop has none).
+loops:List[(Int,Int)]
 }
 fn zero()->Sh{
 Sh.Agg([])
@@ -226,7 +251,7 @@ at=self.site
 inside=" (inside `{self.names.join(" > ")}`)"
 }
 var d=diag.error("E0499",at.lo,at.hi,"the shader compiler does not lower {what} yet{inside}")
-d.note("the subset allows it (`siq topic shader`); lowering it is left for 5.9g2d, and a shader that needs it runs as a function on `gpu.soft`")
+d.note("the subset allows it, but this form is not lowered (`siq topic shader` lists what is); a shader that needs it runs as a function on `gpu.soft`")
 self.found.push(d)
 }
 self.failed=true
@@ -292,7 +317,60 @@ return p.i==q.i
 }
 false
 }
+// A zero of the shape of a value (what a path that gave none meets in a phi).
+fn zero_like(mut self,s:Sh)->Sh{
+match s{
+Leaf(v)=>{
+let k=self.ins[v].k
+if k==KF{
+Sh.Leaf(self.cf(0.0))
+}else if k==KB{
+Sh.Leaf(self.cb(false))
+}else{
+Sh.Leaf(self.ci(0))
+}
+}
+Agg(xs)=>{
+var out:List[Sh]=[]
+for x in xs{
+out.push(self.zero_like(x))
+}
+Sh.Agg(out)
+}
+Rec(i,xs)=>{
+var out:List[Sh]=[]
+for x in xs{
+out.push(self.zero_like(x))
+}
+Sh.Rec(i,out)
+}
+_=>s
+}
+}
+fn is_empty_agg(self,s:Sh)->Bool{
+match s{
+Agg(xs)=>xs.is_empty()
+_=>false
+}
+}
+fn is_undef(self,s:Sh)->Bool{
+match s{
+Undef=>true
+_=>false
+}
+}
 fn merge(mut self,a:Sh,b:Sh,span:ast.Span)->Sh{
+if self.is_undef(a){
+if self.is_undef(b){
+return a
+}
+let z=self.zero_like(b)
+return self.merge(z,b,span)
+}
+if self.is_undef(b){
+let z=self.zero_like(a)
+return self.merge(a,z,span)
+}
 match a{
 Leaf(x)=>{
 match b{
@@ -334,8 +412,132 @@ _=>{}
 }
 }
 Special(_)=>return a
+_=>{}
 }
 self.fail(span,"an `if` whose two sides give values of different shapes (lists of different lengths)")
+}
+// `c ? a : b` value by value (a select).
+fn pick(mut self,c:Int,a:Sh,b:Sh,span:ast.Span)->Sh{
+if self.is_undef(a){
+if self.is_undef(b){
+return a
+}
+let z=self.zero_like(b)
+return self.pick(c,z,b,span)
+}
+if self.is_undef(b){
+let z=self.zero_like(a)
+return self.pick(c,a,z,span)
+}
+match a{
+Leaf(x)=>{
+match b{
+Leaf(y)=>{
+if x==y or self.same_const(x,y){
+return a
+}
+return Sh.Leaf(self.put(SEL,self.ins[x].k,c,x,y,0,0,0.0,[]))
+}
+_=>{}
+}
+}
+Agg(xs)=>{
+match b{
+Agg(ys)=>{
+if xs.len()==ys.len(){
+var out:List[Sh]=[]
+for t in 0..xs.len(){
+out.push(self.pick(c,xs[t],ys[t],span))
+}
+return Sh.Agg(out)
+}
+}
+_=>{}
+}
+}
+Rec(i,xs)=>{
+match b{
+Rec(_,ys)=>{
+if xs.len()==ys.len(){
+var out:List[Sh]=[]
+for t in 0..xs.len(){
+out.push(self.pick(c,xs[t],ys[t],span))
+}
+return Sh.Rec(i,out)
+}
+}
+_=>{}
+}
+}
+Special(_)=>return a
+_=>{}
+}
+self.fail(span,"a choice between values of different shapes (lists of different lengths)")
+}
+// The same value, leaf for leaf.
+fn same_sh(self,a:Sh,b:Sh)->Bool{
+match a{
+Leaf(x)=>{
+match b{
+Leaf(y)=>x==y or self.same_const(x,y)
+_=>false
+}
+}
+Agg(xs)=>{
+match b{
+Agg(ys)=>{
+if xs.len()!=ys.len(){
+return false
+}
+for t in 0..xs.len(){
+if not self.same_sh(xs[t],ys[t]){
+return false
+}
+}
+true
+}
+_=>false
+}
+}
+Rec(_,xs)=>{
+match b{
+Rec(_,ys)=>{
+if xs.len()!=ys.len(){
+return false
+}
+for t in 0..xs.len(){
+if not self.same_sh(xs[t],ys[t]){
+return false
+}
+}
+true
+}
+_=>false
+}
+}
+Special(n)=>{
+match b{
+Special(m)=>n==m
+_=>false
+}
+}
+Undef=>self.is_undef(b)
+}
+}
+fn fresh(mut self)->Int{
+self.nkey-=1
+self.nkey
+}
+// The variables that two sides of a branch left different meet in a phi (`before` is the environment at the branch).
+fn merge_envs(mut self,before:Map[Int,Sh],env_t:Map[Int,Sh],env_e:Map[Int,Sh],span:ast.Span)->Map[Int,Sh]{
+var merged=before
+for id in before.keys(){
+let x=env_t.get(id).unwrap_or(zero())
+let y=env_e.get(id).unwrap_or(zero())
+let m=self.merge(x,y,span)
+let _o=merged.insert(id,m)
+}
+merged
 }
 fn lower_if(mut self,cond:ast.Expr,then:ast.Block,else_:Opt[ast.Expr],span:ast.Span)->Sh{
 let cs=self.expr(cond)
@@ -353,22 +555,158 @@ none=>{}
 }
 let env_e=self.env
 let _n=self.put(ENDIF,KN,0,0,0,0,0,0.0,[])
-// The variables that the two sides left different meet in a phi.
-var merged=before
-for id in before.keys(){
-let x=env_t.get(id).unwrap_or(zero())
-let y=env_e.get(id).unwrap_or(zero())
-let m=self.merge(x,y,span)
-let _o=merged.insert(id,m)
-}
-self.env=merged
+self.env=self.merge_envs(before,env_t,env_e,span)
 self.merge(t,e,span)
+}
+// ---- what leaves a block early: `return`, `break`, `continue` ----
+// The bits of what an expression can do: 1 `return`, 2 `break`, 4 `continue` (those of a loop inside it belong to that loop).
+fn mask_opt(self,e:Opt[ast.Expr])->Int{
+match e{
+some(x)=>self.mask_e(x)
+none=>0
+}
+}
+fn mask_list(self,es:List[ast.Expr])->Int{
+var m=0
+for x in es{
+m=m|self.mask_e(x)
+}
+m
+}
+fn mask_blk(self,b:ast.Block)->Int{
+var m=0
+for s in b.stmts{
+m=m|self.mask_stmt(s)
+}
+m
+}
+fn mask_stmt(self,s:ast.Stmt)->Int{
+match s.kind{
+Let{init,..}=>self.mask_e(init)
+Var{init,..}=>self.mask_e(init)
+Assign{place,value,..}=>self.mask_e(place)|self.mask_e(value)
+Defer(e)=>self.mask_e(e)
+Assert{cond,..}=>self.mask_e(cond)
+ExprStmt(e)=>self.mask_e(e)
+}
+}
+fn mask_e(self,e:ast.Expr)->Int{
+match e.kind{
+Return(v)=>1|self.mask_opt(v)
+Break(v)=>2|self.mask_opt(v)
+Continue=>4
+For{iter,body,..}=>self.mask_e(iter)|(self.mask_blk(body)&1)
+While{cond,body}=>self.mask_e(cond)|(self.mask_blk(body)&1)
+Loop(b)=>self.mask_blk(b)&1
+If{cond,then,else_}=>self.mask_e(cond)|self.mask_blk(then)|self.mask_opt(else_)
+Match{scrutinee,arms}=>{
+var m=self.mask_e(scrutinee)
+for a in arms{
+m=m|self.mask_opt(a.guard)|self.mask_e(a.body)
+}
+m
+}
+BlockExpr(b)=>self.mask_blk(b)
+Call{callee,args}=>{
+var m=self.mask_e(callee)
+for a in args{
+m=m|self.mask_e(a.expr)
+}
+m
+}
+Unary{expr,..}=>self.mask_e(expr)
+Binary{lhs,rhs,..}=>self.mask_e(lhs)|self.mask_e(rhs)
+Field{base,..}=>self.mask_e(base)
+TupleField{base,..}=>self.mask_e(base)
+Index{base,args}=>self.mask_e(base)|self.mask_list(args)
+TupleLit(es)=>self.mask_list(es)
+ListLit(es)=>self.mask_list(es)
+StructLit{fields,..}=>{
+var m=0
+for f in fields{
+m=m|self.mask_opt(f.value)
+}
+m
+}
+Range{lo,hi,..}=>self.mask_opt(lo)|self.mask_opt(hi)
+_=>0
+}
+}
+// Whether a function body leaves before its end: a `return` anywhere but as the last statement of the body.
+fn early_return(self,b:ast.Block)->Bool{
+var at=0
+for s in b.stmts{
+at+=1
+if at==b.stmts.len(){
+match s.kind{
+ExprStmt(e)=>{
+match e.kind{
+Return(v)=>{
+let m=self.mask_opt(v)
+return(m&1)!=0
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
+if(self.mask_stmt(s)&1)!=0{
+return true
+}
+}
+false
+}
+// The value that is true while the code after a statement that may have left (`m`: its bits) still runs; `none` when nothing can have left it.
+fn alive(mut self,m:Int)->Opt[Int]{
+var gone=-1
+var flags:List[Int]=[]
+if(m&1)!=0 and self.rkey!=0{
+flags.push(self.rkey)
+}
+if self.loops.len()>0{
+let top=self.loops[self.loops.len()-1]
+if(m&2)!=0 and top.0!=0{
+flags.push(top.0)
+}
+if(m&4)!=0 and top.1!=0{
+flags.push(top.1)
+}
+}
+for k in flags{
+match self.env.get(k){
+some(Leaf(v))=>{
+if self.ins[v].op==CB and self.ins[v].i==0{
+continue
+}
+if self.ins[v].op==CB and self.ins[v].i==1{
+return some(self.cb(false))
+}
+if gone<0{
+gone=v
+}else{
+gone=self.op2(BOR,KB,gone,v)
+}
+}
+_=>{}
+}
+}
+if gone<0{
+return none
+}
+some(self.op1(BNOT,KB,gone))
 }
 // ---- blocks ----
 fn block(mut self,b:ast.Block)->Sh{
+self.block_x(b,0,false)
+}
+// The statements of a block from the `from`th. `top`: the block is the body of a function, where a `return` that ends it is its value. A statement
+// that may have left early (a `return`, a `break` or a `continue` inside it) guards what follows: the rest of the block runs in an `if`.
+fn block_x(mut self,b:ast.Block,from:Int,top:Bool)->Sh{
 var last=zero()
-var at=0
-for s in b.stmts{
+var at=from
+while at<b.stmts.len(){
+let s=b.stmts[at]
 at+=1
 let tail=at==b.stmts.len()
 match s.kind{
@@ -390,9 +728,13 @@ ExprStmt(e)=>{
 if tail{
 match e.kind{
 Return(v)=>{
+if top{
 match v{
 some(x)=>last=self.expr(x)
 none=>last=zero()
+}
+}else{
+last=self.expr(e)
 }
 }
 _=>last=self.expr(e)
@@ -404,6 +746,29 @@ last=zero()
 }
 Defer(_)=>last=self.fail(s.span,"`defer`")
 Assert{..}=>last=self.fail(s.span,"`assert`")
+}
+if not tail{
+let m=self.mask_stmt(s)
+if m!=0{
+match self.alive(m){
+some(a)=>{
+if self.ins[a].op==CB and self.ins[a].i==0{
+// It left for sure: the rest is never reached.
+return Sh.Undef
+}
+let _i=self.put(IF,KN,a,0,0,0,0,0.0,[])
+let before=self.env
+let t=self.block_x(b,at,top)
+let env_t=self.env
+self.env=before
+let _e=self.put(ELSE,KN,0,0,0,0,0,0.0,[])
+let _n=self.put(ENDIF,KN,0,0,0,0,0,0.0,[])
+self.env=self.merge_envs(before,env_t,before,s.span)
+return self.merge(t,Sh.Undef,s.span)
+}
+none=>{}
+}
+}
 }
 }
 last
@@ -427,22 +792,8 @@ let _x=self.fail(p.span,"this pattern")
 }
 }
 }
-fn assign(mut self,op:ast.AssignOp,place:ast.Expr,value:ast.Expr,span:ast.Span){
-match place.kind{
-Ident(_)=>{
-match self.ck.uses.get(place.span.lo){
-some(Local(id))=>{
-var v=self.expr(value)
-let is_set=match op{
-Set=>true
-Add=>false
-Sub=>false
-Mul=>false
-Div=>false
-Rem=>false
-}
-if not is_set{
-let old=self.env.get(id).unwrap_or(zero())
+// What a compound assignment computes: `old op value`.
+fn compound(mut self,op:ast.AssignOp,old:Sh,v:Sh,place:ast.Expr,value:ast.Expr,span:ast.Span)->Sh{
 let bop=match op{
 Add=>ast.BinOp.Add
 Sub=>ast.BinOp.Sub
@@ -451,7 +802,148 @@ Div=>ast.BinOp.Div
 Rem=>ast.BinOp.Rem
 Set=>ast.BinOp.Add
 }
-v=self.arith(bop,old,v,place,value,span)
+self.arith(bop,old,v,place,value,span)
+}
+fn is_set(self,op:ast.AssignOp)->Bool{
+match op{
+Set=>true
+Add=>false
+Sub=>false
+Mul=>false
+Div=>false
+Rem=>false
+}
+}
+// The local at the root of a place (`a`, `a.x`, `a[i].x`) and the steps from it; the index values are made on the way.
+fn place_root(mut self,place:ast.Expr)->Opt[(Int,List[Step])]{
+match place.kind{
+Ident(_)=>{
+match self.ck.uses.get(place.span.lo){
+some(Local(id))=>some((id,[]))
+_=>none
+}
+}
+Field{base,name}=>{
+match self.place_root(base){
+some(r)=>{
+var st=r.1
+st.push(Step.SField(name.name))
+some((r.0,st))
+}
+none=>none
+}
+}
+TupleField{base,index}=>{
+match self.place_root(base){
+some(r)=>{
+var st=r.1
+st.push(Step.STup(index))
+some((r.0,st))
+}
+none=>none
+}
+}
+Index{base,args}=>{
+if args.len()!=1{
+return none
+}
+match self.place_root(base){
+some(r)=>{
+let ix=self.expr(args[0])
+match ix{
+Leaf(v)=>{
+var st=r.1
+st.push(Step.SIdx(v))
+some((r.0,st))
+}
+_=>none
+}
+}
+none=>none
+}
+}
+_=>none
+}
+}
+// The value `s` with what lies at `steps[k..]` replaced by `v`; a dynamic index changes the element it names (none, when out of range).
+fn update(mut self,s:Sh,steps:List[Step],k:Int,v:Sh,span:ast.Span)->Sh{
+if k==steps.len(){
+return v
+}
+match steps[k]{
+SField(name)=>{
+match s{
+Rec(i,xs)=>{
+match self.ck.cx.adts[i].kind{
+StructKind(fs)=>{
+for t in 0..fs.len(){
+if fs[t].name==name and t<xs.len(){
+var out=xs
+out[t]=self.update(xs[t],steps,k+1,v,span)
+return Sh.Rec(i,out)
+}
+}
+self.fail(span,"an assignment to this field")
+}
+_=>self.fail(span,"an assignment to a field of an enum")
+}
+}
+_=>self.fail(span,"an assignment to a field of this value")
+}
+}
+STup(n)=>{
+match s{
+Agg(xs)=>{
+if n<xs.len(){
+var out=xs
+out[n]=self.update(xs[n],steps,k+1,v,span)
+Sh.Agg(out)
+}else{
+self.fail(span,"an assignment to a tuple field that is not there")
+}
+}
+_=>self.fail(span,"an assignment to a tuple field of this value")
+}
+}
+SIdx(ix)=>{
+match s{
+Agg(xs)=>{
+match self.const_int(Sh.Leaf(ix)){
+some(n)=>{
+if n>=0 and n<xs.len(){
+var out=xs
+out[n]=self.update(xs[n],steps,k+1,v,span)
+Sh.Agg(out)
+}else{
+self.fail(span,"an assignment to an element outside a list of a literal length")
+}
+}
+none=>{
+var out:List[Sh]=[]
+for t in 0..xs.len(){
+let tc=self.ci(t)
+let c=self.op2(IEQ,KB,ix,tc)
+let nt=self.update(xs[t],steps,k+1,v,span)
+out.push(self.pick(c,nt,xs[t],span))
+}
+Sh.Agg(out)
+}
+}
+}
+_=>self.fail(span,"an assignment to an element of this value")
+}
+}
+}
+}
+fn assign(mut self,op:ast.AssignOp,place:ast.Expr,value:ast.Expr,span:ast.Span){
+match place.kind{
+Ident(_)=>{
+match self.ck.uses.get(place.span.lo){
+some(Local(id))=>{
+var v=self.expr(value)
+if not self.is_set(op){
+let old=self.env.get(id).unwrap_or(zero())
+v=self.compound(op,old,v,place,value,span)
 }
 let _o=self.env.insert(id,v)
 }
@@ -461,9 +953,555 @@ let _x=self.fail(span,"an assignment to something that is not a local")
 }
 }
 _=>{
-let _x=self.fail(span,"an assignment to a field or an element")
+match self.place_root(place){
+some(r)=>{
+var v=self.expr(value)
+if not self.is_set(op){
+let old=self.expr(place)
+v=self.compound(op,old,v,place,value,span)
+}
+let cur=self.env.get(r.0).unwrap_or(zero())
+let nv=self.update(cur,r.1,0,v,span)
+let _o=self.env.insert(r.0,nv)
+}
+none=>{
+let _x=self.fail(span,"an assignment to something that is not a field or an element of a local")
 }
 }
+}
+}
+}
+// ---- `return`, `break`, `continue` ----
+fn lower_return(mut self,v:Opt[ast.Expr],span:ast.Span)->Sh{
+if self.rkey==0{
+return self.fail(span,"a `return` here")
+}
+var val=zero()
+match v{
+some(x)=>val=self.expr(x)
+none=>{}
+}
+let _a=self.env.insert(self.rkey-1,val)
+let t=Sh.Leaf(self.cb(true))
+let _b=self.env.insert(self.rkey,t)
+Sh.Undef
+}
+fn lower_exit(mut self,which:Int,span:ast.Span)->Sh{
+if self.loops.is_empty(){
+return self.fail(span,"a `break` or `continue` outside a loop")
+}
+let top=self.loops[self.loops.len()-1]
+let key=if which==0{top.0}else{top.1}
+if key==0{
+return self.fail(span,"a `break` or `continue` here")
+}
+let t=Sh.Leaf(self.cb(true))
+let _b=self.env.insert(key,t)
+Sh.Undef
+}
+// The body of a function as a value: a `return` that is not the last statement is a flag and a value of the frame, and the result is the value if the flag is set.
+fn run_body(mut self,b:ast.Block,span:ast.Span)->Sh{
+let saved_r=self.rkey
+let saved_l=self.loops
+self.loops=[]
+self.rkey=0
+if self.early_return(b){
+self.rkey=self.fresh()
+let _x=self.fresh()
+let f=Sh.Leaf(self.cb(false))
+let _a=self.env.insert(self.rkey,f)
+let _b=self.env.insert(self.rkey-1,Sh.Undef)
+}
+let v=self.block_x(b,0,true)
+var out=v
+if self.rkey!=0{
+let fl=self.env.get(self.rkey).unwrap_or(zero())
+let rv=self.env.get(self.rkey-1).unwrap_or(zero())
+match fl{
+Leaf(f)=>{
+if self.ins[f].op==CB{
+out=if self.ins[f].i==1{rv}else{v}
+}else{
+let _i=self.put(IF,KN,f,0,0,0,0,0.0,[])
+let _e=self.put(ELSE,KN,0,0,0,0,0,0.0,[])
+let _n=self.put(ENDIF,KN,0,0,0,0,0,0.0,[])
+out=self.merge(rv,v,span)
+}
+}
+_=>{}
+}
+}
+self.rkey=saved_r
+self.loops=saved_l
+out
+}
+// ---- loops ----
+// What a value looks like without its leaves: a leaf is the negative of its kind, less one.
+fn shape_of(self,s:Sh)->Sh{
+match s{
+Leaf(v)=>Sh.Leaf(-1-self.ins[v].k)
+Agg(xs)=>Sh.Agg(xs.map(|x|self.shape_of(x)))
+Rec(i,xs)=>Sh.Rec(i,xs.map(|x|self.shape_of(x)))
+_=>s
+}
+}
+fn inst_shape(mut self,s:Sh)->Sh{
+match s{
+Leaf(n)=>{
+let k=-1-n
+if k==KF{
+Sh.Leaf(self.cf(0.0))
+}else if k==KB{
+Sh.Leaf(self.cb(false))
+}else{
+Sh.Leaf(self.ci(0))
+}
+}
+Agg(xs)=>{
+var out:List[Sh]=[]
+for x in xs{
+out.push(self.inst_shape(x))
+}
+Sh.Agg(out)
+}
+Rec(i,xs)=>{
+var out:List[Sh]=[]
+for x in xs{
+out.push(self.inst_shape(x))
+}
+Sh.Rec(i,out)
+}
+_=>s
+}
+}
+// The value as the header of a loop holds it: a phi for each leaf.
+fn phi_of(mut self,s:Sh)->Sh{
+match s{
+Leaf(v)=>Sh.Leaf(self.put(LPHI,self.ins[v].k,v,0,0,0,0,0.0,[]))
+Agg(xs)=>{
+var out:List[Sh]=[]
+for x in xs{
+out.push(self.phi_of(x))
+}
+Sh.Agg(out)
+}
+Rec(i,xs)=>{
+var out:List[Sh]=[]
+for x in xs{
+out.push(self.phi_of(x))
+}
+Sh.Rec(i,out)
+}
+_=>s
+}
+}
+fn patch_back(mut self,at:Int,back:Int){
+let x=self.ins[at]
+self.ins[at]=Ins{op:x.op,k:x.k,a:x.a,b:back,c:x.c,i:x.i,j:x.j,f:x.f,args:x.args}
+}
+fn lower_for(mut self,pat:ast.Pat,iter:ast.Expr,body:ast.Block,span:ast.Span)->Sh{
+match iter.kind{
+Range{lo,hi,inclusive}=>{
+match lo{
+some(l)=>{
+match hi{
+some(h)=>{
+let lv=self.expr(l)
+let hv=self.expr(h)
+let a=self.leaf(lv,l.span)
+let b=self.leaf(hv,h.span)
+var key=self.fresh()
+match pat.kind{
+Bind(id)=>{
+let k=self.local_at(id.span.lo)
+if k>=0{
+key=k
+}
+}
+Wild=>{}
+_=>{
+return self.fail(pat.span,"this pattern after `for`")
+}
+}
+let _o=self.env.insert(key,Sh.Leaf(a))
+self.lower_loop(none,body,some(b),inclusive,key,span)
+}
+none=>self.fail(iter.span,"a range without an end")
+}
+}
+none=>self.fail(iter.span,"a range without a start")
+}
+}
+_=>self.fail(iter.span,"a loop over something that is not a range")
+}
+}
+// A loop: `while cond` when `cond` is given, else `for i in a..b` (`hi` is `b`, `ikey` the key of `i` in the environment). The body is lowered twice: once
+// to find which variables it changes (those become the phis of the header, which is what the code after the loop sees) and once for real.
+fn lower_loop(mut self,cond:Opt[ast.Expr],body:ast.Block,hi:Opt[Int],incl:Bool,ikey:Int,span:ast.Span)->Sh{
+let m=self.mask_blk(body)
+var brk=0
+var cont=0
+if(m&2)!=0{
+brk=self.fresh()
+}
+if(m&4)!=0{
+cont=self.fresh()
+}
+let before=self.env
+// The first lowering, undone afterwards.
+let f0=Sh.Leaf(self.cb(false))
+let n0=self.ins.len()
+let memo0=self.memo
+if brk!=0{
+let _o=self.env.insert(brk,f0)
+}
+if cont!=0{
+let _o=self.env.insert(cont,f0)
+}
+self.loops.push((brk,cont))
+let _v=self.block(body)
+let _p=self.loops.pop()
+if hi.is_some(){
+let cur=self.env.get(ikey).unwrap_or(zero())
+match cur{
+Leaf(x)=>{
+let one=self.ci(1)
+let nx=self.op2(IADD,KI,x,one)
+let _o=self.env.insert(ikey,Sh.Leaf(nx))
+}
+_=>{}
+}
+}
+let after=self.env
+var carried:List[Int]=[]
+var shapes:List[Sh]=[]
+for id in before.keys(){
+let x=before.get(id).unwrap_or(zero())
+let y=after.get(id).unwrap_or(zero())
+if not self.same_sh(x,y){
+carried.push(id)
+shapes.push(self.shape_of(y))
+}
+}
+while self.ins.len()>n0{
+let _q=self.ins.pop()
+}
+self.memo=memo0
+self.env=before
+// The header: a phi for each variable that changes (and for the flag of a `break`).
+var order:List[Int]=[]
+var phis:List[Sh]=[]
+var inits:List[Sh]=[]
+for q in 0..carried.len(){
+let x=before.get(carried[q]).unwrap_or(zero())
+if self.is_undef(x){
+inits.push(self.inst_shape(shapes[q]))
+}else{
+inits.push(x)
+}
+order.push(carried[q])
+}
+if brk!=0{
+inits.push(Sh.Leaf(self.cb(false)))
+order.push(brk)
+}
+let _l=self.put(LOOP,KN,0,0,0,0,0,0.0,[])
+for q in 0..order.len(){
+let ph=self.phi_of(inits[q])
+phis.push(ph)
+let _o=self.env.insert(order[q],ph)
+}
+let _h=self.put(LHEAD,KN,0,0,0,0,0,0.0,[])
+var c=0
+match cond{
+some(ce)=>{
+let cv=self.expr(ce)
+c=self.leaf(cv,ce.span)
+}
+none=>{
+let iv=self.leaf(self.env.get(ikey).unwrap_or(zero()),span)
+let h=hi.unwrap_or(0)
+c=self.op2(if incl{ILE}else{ILT},KB,iv,h)
+}
+}
+if brk!=0{
+let bf=self.leaf(self.env.get(brk).unwrap_or(zero()),span)
+let nb=self.op1(BNOT,KB,bf)
+c=self.op2(BAND,KB,c,nb)
+}
+if(m&1)!=0 and self.rkey!=0{
+let rf=self.leaf(self.env.get(self.rkey).unwrap_or(zero()),span)
+let nr=self.op1(BNOT,KB,rf)
+c=self.op2(BAND,KB,c,nr)
+}
+let _c=self.put(LCOND,KN,c,0,0,0,0,0.0,[])
+if cont!=0{
+let _o=self.env.insert(cont,f0)
+}
+self.loops.push((brk,cont))
+let _v2=self.block(body)
+let _p2=self.loops.pop()
+let _nx=self.put(LNEXT,KN,0,0,0,0,0,0.0,[])
+if hi.is_some(){
+let cur=self.env.get(ikey).unwrap_or(zero())
+match cur{
+Leaf(x)=>{
+let one=self.ci(1)
+let nx=self.op2(IADD,KI,x,one)
+let _o=self.env.insert(ikey,Sh.Leaf(nx))
+}
+_=>{}
+}
+}
+for q in 0..order.len(){
+let back=self.env.get(order[q]).unwrap_or(zero())
+let pl=leaves(phis[q])
+let bl=leaves(back)
+if pl.len()!=bl.len(){
+let _x=self.fail(span,"a loop that changes the shape of a variable (the length of a list)")
+}else{
+for j in 0..pl.len(){
+self.patch_back(pl[j],bl[j])
+}
+}
+}
+let _e=self.put(LEND,KN,0,0,0,0,0,0.0,[])
+self.env=before
+for q in 0..order.len(){
+let _o=self.env.insert(order[q],phis[q])
+}
+zero()
+}
+// ---- `match` ----
+fn variant_cond(mut self,name:Str,s:Sh,ty:Opt[types.Ty],span:ast.Span)->Opt[Int]{
+match ty{
+some(TAdt(i,_))=>{
+match self.ck.cx.adts[i].kind{
+EnumKind(vs)=>{
+for t in 0..vs.len(){
+if vs[t].name==name and vs[t].fields.is_empty(){
+let v=self.leaf(s,span)
+let c=self.ci(t)
+return some(self.op2(IEQ,KB,v,c))
+}
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+let _x=self.fail(span,"this pattern (a name that is not a binding or a variant without fields)")
+none
+}
+fn and_cond(mut self,a:Opt[Int],b:Opt[Int])->Opt[Int]{
+match a{
+some(x)=>{
+match b{
+some(y)=>some(self.op2(BAND,KB,x,y))
+none=>a
+}
+}
+none=>b
+}
+}
+fn elem_ty(self,ty:Opt[types.Ty],t:Int)->Opt[types.Ty]{
+match ty{
+some(TTuple(ts))=>{
+if t<ts.len(){
+some(ts[t])
+}else{
+none
+}
+}
+_=>none
+}
+}
+// The condition under which a pattern matches `s` (`none`: always), binding what it names.
+fn pat_cond(mut self,p:ast.Pat,s:Sh,ty:Opt[types.Ty])->Opt[Int]{
+match p.kind{
+Wild=>none
+Bind(id)=>{
+if self.lmap.contains(id.span.lo){
+self.bind(id.span.lo,s)
+none
+}else{
+self.variant_cond(id.name,s,ty,p.span)
+}
+}
+Lit(x)=>{
+let v=self.expr(x)
+let a=self.leaf(s,p.span)
+let b=self.leaf(v,p.span)
+let k=self.kind_of(a)
+let o=if k==KF{FEQ}else if k==KB{BEQ}else{IEQ}
+some(self.op2(o,KB,a,b))
+}
+Range{lo,hi,inclusive}=>{
+let a=self.leaf(s,p.span)
+let lv=self.expr(lo)
+let hv=self.expr(hi)
+let l=self.leaf(lv,p.span)
+let h=self.leaf(hv,p.span)
+let fl=self.kind_of(a)==KF
+let c1=self.op2(if fl{FGE}else{IGE},KB,a,l)
+let c2=self.op2(if inclusive{if fl{FLE}else{ILE}}else{if fl{FLT}else{ILT}},KB,a,h)
+some(self.op2(BAND,KB,c1,c2))
+}
+Tuple(ps)=>{
+match s{
+Agg(xs)=>{
+if xs.len()!=ps.len(){
+let _x=self.fail(p.span,"a pattern that takes apart a value of another shape")
+return none
+}
+var c:Opt[Int]=none
+for t in 0..ps.len(){
+let ct=self.pat_cond(ps[t],xs[t],self.elem_ty(ty,t))
+c=self.and_cond(c,ct)
+}
+c
+}
+_=>{
+let _x=self.fail(p.span,"a tuple pattern on something that is not a tuple")
+none
+}
+}
+}
+Path(ids)=>self.variant_cond(ids[ids.len()-1].name,s,ty,p.span)
+Variant{path,args}=>{
+if not args.is_empty(){
+let _x=self.fail(p.span,"a variant with fields")
+return none
+}
+self.variant_cond(path[path.len()-1].name,s,ty,p.span)
+}
+Or(ps)=>{
+var any:Opt[Int]=none
+var always=false
+for q in ps{
+match self.pat_cond(q,s,ty){
+some(x)=>{
+match any{
+some(y)=>any=some(self.op2(BOR,KB,y,x))
+none=>any=some(x)
+}
+}
+none=>always=true
+}
+}
+if always{
+none
+}else{
+any
+}
+}
+_=>{
+let _x=self.fail(p.span,"this pattern")
+none
+}
+}
+}
+fn lower_match(mut self,e:ast.Expr,scrut:ast.Expr,arms:List[ast.Arm])->Sh{
+let s=self.expr(scrut)
+let ty=self.ety(scrut)
+self.arms(s,ty,arms,0,e.span)
+}
+// The arms from the `k`th as an `if` chain; the last arm of a match with no guard on it needs no test (the match is exhaustive).
+fn arms(mut self,s:Sh,ty:Opt[types.Ty],arms:List[ast.Arm],k:Int,span:ast.Span)->Sh{
+if k>=arms.len(){
+return Sh.Undef
+}
+let a=arms[k]
+var c=self.pat_cond(a.pat,s,ty)
+match a.guard{
+some(g)=>{
+let gv=self.expr(g)
+let gl=self.leaf(gv,g.span)
+match c{
+some(x)=>c=some(self.op2(BAND,KB,x,gl))
+none=>c=some(gl)
+}
+}
+none=>{
+if k+1==arms.len(){
+c=none
+}
+}
+}
+match c{
+none=>self.expr(a.body)
+some(cv)=>{
+let _i=self.put(IF,KN,cv,0,0,0,0,0.0,[])
+let before=self.env
+let t=self.expr(a.body)
+let env_t=self.env
+self.env=before
+let _e=self.put(ELSE,KN,0,0,0,0,0,0.0,[])
+let e=self.arms(s,ty,arms,k+1,span)
+let env_e=self.env
+let _n=self.put(ENDIF,KN,0,0,0,0,0,0.0,[])
+self.env=self.merge_envs(before,env_t,env_e,span)
+self.merge(t,e,span)
+}
+}
+}
+// The value of a variant without fields written `Enum.Variant`, or the bare `Variant` where the type says which enum it is.
+fn enum_value(mut self,e:ast.Expr,vname:Str)->Opt[Sh]{
+match self.ety(e){
+some(TAdt(i,_))=>{
+match self.ck.cx.adts[i].kind{
+EnumKind(vs)=>{
+for t in 0..vs.len(){
+if vs[t].name==vname and vs[t].fields.is_empty(){
+return some(Sh.Leaf(self.ci(t)))
+}
+}
+none
+}
+_=>none
+}
+}
+_=>none
+}
+}
+// A path that names a type, as in `Mode.Lit`: a name that is no local, or `module.Type`.
+fn type_path(self,base:ast.Expr)->Bool{
+match base.kind{
+Ident(_)=>{
+match self.ck.uses.get(base.span.lo){
+some(Local(_))=>false
+_=>true
+}
+}
+Field{base:b2,..}=>{
+match b2.kind{
+Ident(_)=>{
+match self.ck.uses.get(b2.span.lo){
+some(Import(_))=>true
+_=>false
+}
+}
+_=>false
+}
+}
+_=>false
+}
+}
+// `xs[i]` for a list of a literal length: the element that `i` names, as a chain of selects; out of range, the last element.
+fn dyn_index(mut self,xs:List[Sh],ix:Int,span:ast.Span)->Sh{
+if xs.is_empty(){
+return self.fail(span,"an index into an empty list")
+}
+var r=xs[xs.len()-1]
+var k=xs.len()-2
+while k>=0{
+let kc=self.ci(k)
+let c=self.op2(IEQ,KB,ix,kc)
+r=self.pick(c,xs[k],r,span)
+k-=1
+}
+r
 }
 // ---- expressions ----
 fn expr(mut self,e:ast.Expr)->Sh{
@@ -475,7 +1513,16 @@ Unit=>zero()
 Ident(_)=>{
 match self.ck.uses.get(e.span.lo){
 some(Local(id))=>self.env.get(id).unwrap_or(zero())
-_=>self.fail(e.span,"a constant or a name that is not a local")
+_=>{
+let n=match e.kind{
+Ident(x)=>x
+_=>""
+}
+match self.enum_value(e,n){
+some(v)=>v
+none=>self.fail(e.span,"a constant or a name that is not a local")
+}
+}
 }
 }
 SelfValue=>self.selfv
@@ -514,6 +1561,12 @@ let r=self.expr(rhs)
 self.arith(op,l,r,lhs,rhs,e.span)
 }
 Field{base,name}=>{
+if self.type_path(base){
+match self.enum_value(e,name.name){
+some(v)=>return v
+none=>{}
+}
+}
 let b=self.expr(base)
 self.field(b,base,name.name,e.span)
 }
@@ -524,16 +1577,25 @@ Agg(xs)=>if index<xs.len(){xs[index]}else{self.fail(e.span,"a tuple field")}
 Rec(_,_)=>self.fail(e.span,"a tuple field of a struct")
 Special(_)=>self.fail(e.span,"a tuple field of a stage input")
 Leaf(_)=>self.fail(e.span,"a tuple field of a scalar")
+Undef=>self.fail(e.span,"a tuple field of a value that is not there")
 }
 }
 Index{base,args}=>self.index(e,base,args)
 If{cond,then,else_}=>self.lower_if(cond,then,else_,e.span)
 BlockExpr(b)=>self.block(b)
 Call{callee,args}=>self.call(e,callee,args)
-Match{..}=>self.fail(e.span,"`match`")
-For{..}=>self.fail(e.span,"`for`")
-While{..}=>self.fail(e.span,"`while`")
-Return(_)=>self.fail(e.span,"`return` before the end of a function")
+Match{scrutinee,arms}=>self.lower_match(e,scrutinee,arms)
+For{pat,iter,body}=>self.lower_for(pat,iter,body,e.span)
+While{cond,body}=>self.lower_loop(some(cond),body,none,false,0,e.span)
+Return(v)=>self.lower_return(v,e.span)
+Break(v)=>{
+if v.is_some(){
+self.fail(e.span,"`break` with a value")
+}else{
+self.lower_exit(0,e.span)
+}
+}
+Continue=>self.lower_exit(1,e.span)
 Range{..}=>self.fail(e.span,"a range")
 _=>self.fail(e.span,"this expression")
 }
@@ -559,6 +1621,10 @@ match v{
 some(x)=>out.push(x)
 none=>out.push(self.fail(e.span,"a struct literal without every field"))
 }
+}
+// A discarded fragment has no colours: they are no value, so they meet the colours of any other result.
+if a.name=="gpu.FragOut" and out.len()==2 and self.is_empty_agg(out[0]){
+out[0]=Sh.Undef
 }
 Sh.Rec(i,out)
 }
@@ -617,6 +1683,7 @@ _=>self.fail(span,"a field of an enum")
 }
 Agg(_)=>self.fail(span,"a field of a tuple or a list")
 Leaf(_)=>self.fail(span,"a field of a scalar")
+Undef=>self.fail(span,"a field of a value that is not there")
 }
 }
 fn index(mut self,e:ast.Expr,base:ast.Expr,args:List[ast.Expr])->Sh{
@@ -628,7 +1695,15 @@ let ix=self.expr(args[0])
 let n=match self.const_int(ix){
 some(v)=>v
 none=>{
+match b{
+Agg(xs)=>{
+let iv=self.leaf(ix,e.span)
+return self.dyn_index(xs,iv,e.span)
+}
+_=>{
 return self.fail(e.span,"an index that is not a constant")
+}
+}
 }
 }
 match b{
@@ -803,6 +1878,7 @@ fn inline(mut self,f:ast.FnDecl,recv:Opt[Sh],args:List[Sh],span:ast.Span)->Sh{
 if self.depth>48{
 return self.fail(span,"calls nested more than 48 deep")
 }
+let saved_env=self.env
 match f.body{
 some(b)=>{
 // A method's `self` may stand first in the parameters.
@@ -825,10 +1901,11 @@ self.site=span
 }
 self.names.push(f.name.name)
 self.depth+=1
-let v=self.block(b)
+let v=self.run_body(b,span)
 self.depth-=1
 let _p=self.names.pop()
 self.selfv=saved
+self.env=saved_env
 v
 }
 none=>self.fail(span,"a function without a body")
@@ -1145,6 +2222,7 @@ out.push(v)
 out
 }
 Special(_)=>[]
+Undef=>[]
 }
 }
 /// Lowers the entry point `f` (an item of the checked program) of the given stage to IR; the diagnostics are `E0499` for what is not lowered yet.
@@ -1163,7 +2241,7 @@ if ck.cx.adts[ai].name=="gpu.Mat4"{
 ma=ai
 }
 }
-var w=Lw{ck:ck,ins:[],env:Map.new(),lmap:lmap,selfv:zero(),a_vec4:va,a_mat4:ma,memo:Map.new(),found:[],depth:0,failed:false,limit:limit,site:f.name.span,names:[]}
+var w=Lw{ck:ck,ins:[],env:Map.new(),lmap:lmap,selfv:zero(),a_vec4:va,a_mat4:ma,memo:Map.new(),found:[],depth:0,failed:false,limit:limit,site:f.name.span,names:[],nkey:-1,rkey:0,loops:[]}
 match ck.cx.fns.get(f.name.name){
 some(sig)=>{
 var k=0
@@ -1179,7 +2257,7 @@ none=>{}
 }
 var res=zero()
 match f.body{
-some(b)=>res=plain(w.block(b))
+some(b)=>res=plain(w.run_body(b,f.name.span))
 none=>{}
 }
 if stage=="vertex"{
@@ -1231,7 +2309,7 @@ if w.ins[d[0]].i==1{
 let _k=w.put(KILL,KN,0,0,0,0,0,0.0,[])
 }
 }else{
-let _x=w.fail(f.name.span,"a `discard` decided at run time (it must be the whole result)")
+let _k=w.put(KILLIF,KN,d[0],0,0,0,0,0.0,[])
 }
 }
 }

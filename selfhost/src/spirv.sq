@@ -74,15 +74,28 @@ const OP_FOLT=184
 const OP_FOGT=186
 const OP_FOLE=188
 const OP_FOGE=190
+const OP_SELECT=169
 const OP_DPDX=207
 const OP_DPDY=208
 const OP_PHI=245
+const OP_LOOPMERGE=246
 const OP_SELMERGE=247
 const OP_LABEL=248
 const OP_BRANCH=249
 const OP_BRANCHCOND=250
 const OP_KILL=252
 const OP_RETURN=253
+// A loop being written: its header, check, body, continue and merge blocks, the block it was entered from and the phis whose back-edge value is still to come
+// (where the word stands in the body, and the IR instruction that holds the value).
+struct Loop{
+header:Int
+check:Int
+body:Int
+cont:Int
+merge:Int
+pre:Int
+phis:List[(Int,Int)]
+}
 struct Em{
 words:List[Int]
 caps:List[Int]
@@ -104,6 +117,7 @@ cur:Int
 open:List[(Int,Int,Int)]
 lt:Int
 le:Int
+loops:List[Loop]
 }
 fn inst(mut out:List[Int],op:Int,ws:List[Int]){
 out.push(((ws.len()+1)*65536)+op)
@@ -471,7 +485,7 @@ m.io_var("in_group",v3,1,0,26,false)
 }
 /// The words of the SPIR-V module of one shader entry point.
 pub fn emit(p:shaderir.Prog)->List[Int]{
-var m=Em{words:[],caps:[],decor:[],types:[],body:[],next:1,tys:Map.new(),consts:Map.new(),vars:Map.new(),interface:[],vid:[],glsl:0,stage:p.stage,cur:0,open:[],lt:0,le:0}
+var m=Em{words:[],caps:[],decor:[],types:[],body:[],next:1,tys:Map.new(),consts:Map.new(),vars:Map.new(),interface:[],vid:[],glsl:0,stage:p.stage,cur:0,open:[],lt:0,le:0,loops:[]}
 let ins=p.ins
 let n=ins.len()
 // What the module needs: an extended instruction set, the image query capability, which buffers are written.
@@ -538,6 +552,7 @@ let _o=comps.insert(key,id)
 var vid:List[Int]=[]
 var outs:List[(Int,Int,Int,Int,Int)]=[]
 var killed=false
+var kill_if=0
 for t in 0..n{
 let x=ins[t]
 var r=0
@@ -633,6 +648,50 @@ r=m.op_t(OP_PHI,kt,[vid[x.a],m.lt,vid[x.b],m.le])
 outs.push((x.i,x.a,x.b,vid[x.c],0))
 }else if x.op==shaderir.KILL{
 killed=true
+}else if x.op==shaderir.KILLIF{
+kill_if=vid[x.a]
+}else if x.op==shaderir.SEL{
+let kt=m.k_of(x.k)
+r=m.op_t(OP_SELECT,kt,[vid[x.a],vid[x.b],vid[x.c]])
+}else if x.op==shaderir.LOOP{
+let header=m.id()
+let check=m.id()
+let body_l=m.id()
+let cont=m.id()
+let merge=m.id()
+m.plain(OP_BRANCH,[header])
+m.loops.push(Loop{header:header,check:check,body:body_l,cont:cont,merge:merge,pre:m.cur,phis:[]})
+m.label(header)
+}else if x.op==shaderir.LPHI{
+let kt=m.k_of(x.k)
+let top=m.loops[m.loops.len()-1]
+r=m.id()
+let at=m.body.len()
+inst(mut m.body,OP_PHI,[kt,r,vid[x.a],top.pre,0,top.cont])
+var ph=top.phis
+ph.push((at+5,t))
+m.loops[m.loops.len()-1]=Loop{header:top.header,check:top.check,body:top.body,cont:top.cont,merge:top.merge,pre:top.pre,phis:ph}
+}else if x.op==shaderir.LHEAD{
+let top=m.loops[m.loops.len()-1]
+m.plain(OP_LOOPMERGE,[top.merge,top.cont,0])
+m.plain(OP_BRANCH,[top.check])
+m.label(top.check)
+}else if x.op==shaderir.LCOND{
+let top=m.loops[m.loops.len()-1]
+m.plain(OP_BRANCHCOND,[vid[x.a],top.body,top.merge])
+m.label(top.body)
+}else if x.op==shaderir.LNEXT{
+let top=m.loops[m.loops.len()-1]
+m.plain(OP_BRANCH,[top.cont])
+m.label(top.cont)
+}else if x.op==shaderir.LEND{
+let top=m.loops[m.loops.len()-1]
+let _q=m.loops.pop()
+for ph in top.phis{
+m.body[ph.0]=vid[ins[ph.1].b]
+}
+m.plain(OP_BRANCH,[top.header])
+m.label(top.merge)
 }
 vid.push(r)
 }
@@ -667,6 +726,16 @@ m.plain(OP_STORE,[target,vec])
 }
 if killed{
 m.plain(OP_KILL,[])
+}else if kill_if!=0{
+// A fragment discarded at run time: a branch to a block that ends in the kill.
+let kb=m.id()
+let mb=m.id()
+m.plain(OP_SELMERGE,[mb,0])
+m.plain(OP_BRANCHCOND,[kill_if,kb,mb])
+m.label(kb)
+m.plain(OP_KILL,[])
+m.label(mb)
+m.plain(OP_RETURN,[])
 }else{
 m.plain(OP_RETURN,[])
 }

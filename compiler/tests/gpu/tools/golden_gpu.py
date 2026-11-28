@@ -1386,7 +1386,8 @@ def new_scenes():
     return [scene_mip_chain(), scene_mip_explicit(), scene_mip_trilinear(), scene_deriv(), scene_mip_formats(),
             scene_stencil_mask(), scene_stencil_ops(), scene_stencil_outline(), scene_depth_bias(), scene_depth_compare(), scene_lines(), scene_lines_depth(),
             scene_points(), scene_viewport_range(), scene_clipping(),
-            scene_compute_buffer(), scene_compute_draw(), scene_forge()]
+            scene_compute_buffer(), scene_compute_draw(), scene_forge(),
+            scene_sh_lights(), scene_sh_blur(), scene_sh_match(), scene_sh_discard(), scene_sh_forms()]
 
 
 # ---------------------------------------------------------------- stencil, depth bias, comparisons, topologies, viewport, clipping (5.9g1b)
@@ -1867,6 +1868,248 @@ def scene_forge():
     return 'forge', [to_bytes('Rgba8', t.d), to_bytes('Depth32F', sm.d)]
 
 
+# ---------------------------------------------------------------- shader forms lowered last (5.9g2d): loops, match, return, dynamic indexes, discard
+def falloff(d2, r):
+    t = F(1.0) - d2 / (r * r)
+    if t <= F(0.0):
+        return F(0.0)
+    return t * t
+
+
+def lights_fs(f, b):
+    n = int(b.f32(0, 0, 0))
+    px, py = f['frag_coord'][0], f['frag_coord'][1]
+    acc = [F(0.0), F(0.0), F(0.0)]
+    for i in range(n):
+        o = 1 + i * 6
+        dx = px - b.f32(0, 0, o)
+        dy = py - b.f32(0, 0, o + 1)
+        w = falloff(dx * dx + dy * dy, b.f32(0, 0, o + 2))
+        for c in range(3):
+            acc[c] = acc[c] + w * b.f32(0, 0, o + 3 + c)
+        if acc[0] >= F(1.0) and acc[1] >= F(1.0) and acc[2] >= F(1.0):
+            break
+    return False, [(saturate(acc[0]), saturate(acc[1]), saturate(acc[2]), F(1.0))]
+
+
+LIGHTS = [5.0, 8.0, 8.0, 14.0, 1.0, 0.2, 0.1, 24.0, 10.0, 12.0, 0.1, 0.9, 0.3, 16.0, 24.0, 16.0, 0.2, 0.3, 1.0, 28.0, 28.0, 9.0, 1.0, 1.0, 0.2, 4.0, 26.0, 10.0, 0.9, 0.1, 0.9]
+
+
+def blur_fs(f, b):
+    x, y = int(f['frag_coord'][0]), int(f['frag_coord'][1])
+    s, cnt = F(0.0), F(0.0)
+    for dy in range(-1, 2):
+        for dx in range(-1, 2):
+            sx, sy = x + dx, y + dy
+            if sx < 0 or sx >= 16 or sy < 0 or sy >= 16:
+                continue
+            s = s + b.f32(0, 0, sy * 16 + sx)
+            cnt = cnt + F(1.0)
+    v = s / cnt
+    return False, [(v, v * F(0.5) + F(0.25), F(1.0) - v, F(1.0))]
+
+
+def blur_field():
+    return [F(float((i * 5) % 11)) / F(10.0) for i in range(256)]
+
+
+def material(i):
+    if i == 0:
+        return 'Stone'
+    if i == 1 or i == 2:
+        return 'Metal'
+    if 3 <= i <= 5:
+        return 'Glass'
+    return 'Wood'
+
+
+def tint(m, k):
+    if m == 'Glass' and k == 0:
+        return (F(0.2), F(0.6), F(0.9))
+    if m == 'Metal' and k == 1:
+        return (F(0.8), F(0.8), F(0.7))
+    if m == 'Metal':
+        return (F(0.55), F(0.55), F(0.6))
+    if m == 'Stone':
+        return (F(0.45), F(0.4), F(0.35))
+    if m == 'Glass':
+        return (F(0.1), F(0.3), F(0.5))
+    w = F(0.3) + F(0.1) * F(k)
+    return (w, w * F(0.6), F(0.1))
+
+
+def match_fs(f, b):
+    x, y = int(f['frag_coord'][0]), int(f['frag_coord'][1])
+    i = (x // 8 + 4 * (y // 8)) % 7
+    t = tint(material(i), (x // 2) % 2)
+    pal = [F(0.0), F(0.35), F(0.7), F(1.0)]
+    g = F(0.5) + F(0.5) * pal[(x + y) % 4]
+    return False, [(t[0] * g, t[1] * g, t[2] * g, F(1.0))]
+
+
+def splat_fs(f, b):
+    dx = f['frag_coord'][0] - b.f32(0, 0, 0)
+    dy = f['frag_coord'][1] - b.f32(0, 0, 1)
+    r = b.f32(0, 0, 2)
+    a = F(1.0) - (dx * dx + dy * dy) / (r * r)
+    if a < F(0.3):
+        return True, []
+    return False, [(b.f32(0, 0, 3) * a, b.f32(0, 0, 4) * a, b.f32(0, 0, 5) * a, F(1.0))]
+
+
+SPLATS = [(18.0, 20.0, 16.0, 0.7, (1.0, 0.3, 0.2)), (30.0, 22.0, 14.0, 0.5, (0.2, 1.0, 0.3)), (24.0, 32.0, 12.0, 0.3, (0.3, 0.4, 1.0))]
+
+
+def splat_quad(cx, cy, r, z):
+    cx, cy, r, z = F(cx), F(cy), F(r), F(z)
+    x0 = cx / F(24.0) - F(1.0) - r / F(24.0)
+    x1 = cx / F(24.0) - F(1.0) + r / F(24.0)
+    y0 = F(1.0) - cy / F(24.0) - r / F(24.0)
+    y1 = F(1.0) - cy / F(24.0) + r / F(24.0)
+    out = []
+    for x, y in ((x0, y0), (x1, y0), (x0, y1), (x0, y1), (x1, y0), (x1, y1)):
+        out += [x, y, z, F(1.0), F(0.0), F(0.0), F(0.0), F(0.0)]
+    return f32s(out)
+
+
+def splat_binds(sp):
+    return Binds({0: {0: ('buf', np.array([F(sp[0]), F(sp[1]), F(sp[2]), F(sp[4][0]), F(sp[4][1]), F(sp[4][2])], dtype=np.float32))}})
+
+
+def full_pass(name, w, h, fs, binds):
+    t = Tex(w, h, 'Rgba8')
+    pl = pipeline(pass_vs, fs, [POS_COLOR], 1, targets=[replace_target()])
+    run([(t, 'Clear', c4(0, 0, 0, 1), True)], None, [Draw(pl, {0: (flat(F(-1), F(-1), F(1), F(1), v4(0, 0, 0, 0)), 0)}, binds=binds, count=6, target_wh=(w, h))])
+    return name, [to_bytes('Rgba8', t.d)]
+
+
+def lights_binds():
+    return Binds({0: {0: ('buf', np.array([F(x) for x in LIGHTS], dtype=np.float32))}})
+
+
+def blur_binds():
+    return Binds({0: {0: ('buf', np.array(blur_field(), dtype=np.float32))}})
+
+
+def scene_sh_lights():
+    return full_pass('sh_lights', 32, 32, lights_fs, lights_binds())
+
+
+def scene_sh_blur():
+    return full_pass('sh_blur', 16, 16, blur_fs, blur_binds())
+
+
+def scene_sh_match():
+    return full_pass('sh_match', 32, 32, match_fs, Binds({}))
+
+
+def scene_sh_discard():
+    t, dt, st = Tex(48, 48, 'Rgba8'), Tex(48, 48, 'Depth32F'), Tex(48, 48, 'Stencil8')
+    draw_pl = pipeline(pass_vs, splat_fs, [POS_COLOR], 1, targets=[replace_target()], depth=(True, 'Less'))
+    never = sface('Never', 'Replace', 'Keep', 'Keep')
+    mark_pl = pipeline(pass_vs, splat_fs, [POS_COLOR], 1, targets=[{'blend': None, 'mask': 0}], depth=(False, 'Always', both(never)))
+    draws = []
+    for pl in (draw_pl, mark_pl):
+        for sp in SPLATS:
+            draws.append(Draw(pl, {0: (splat_quad(sp[0], sp[1], sp[2], sp[3]), 0)}, binds=splat_binds(sp), count=6, target_wh=(48, 48), sref=9))
+    run([(t, 'Clear', c4(0.05, 0.05, 0.1, 1.0), True)], (dt, 'Clear', F(1.0), True, st, 0), draws)
+    return 'sh_discard', [to_bytes('Rgba8', t.d), to_bytes('Depth32F', dt.d), to_bytes('Stencil8', st.d)]
+
+
+def first_square_over(n):
+    for k in range(1, 64):
+        if k * k > n:
+            return k
+    return 0
+
+
+def nested(x, y):
+    total = 0
+    for i in range(6):
+        if i == x % 3:
+            continue
+        j = 0
+        while j < 6:
+            if j > y % 5:
+                break
+            total += i * j + 1
+            j += 1
+    return total
+
+
+def classify(v):
+    for i in range(4):
+        d = v - i
+        if d == 0:
+            return 100 + i
+        if d == 1 or d == 2:
+            continue
+    return -1
+
+
+def bump(k):
+    pts = [[F(1.0), F(2.0)], [F(3.0), F(4.0)], [F(5.0), F(6.0)]]
+    pts[k % 3][0] = pts[(k + 1) % 3][1] * F(0.5)
+    pts[2][1] = pts[2][1] + F(1.0)
+    s = F(0.0)
+    for i in range(0, k % 3 + 1):
+        s = s + pts[i][0]
+    p = pts[(k + 2) % 3]
+    return (p[0] + p[1]) + s
+
+
+def forms_fs(f, b):
+    x, y = int(f['frag_coord'][0]), int(f['frag_coord'][1])
+    a = first_square_over(x * x + y) % 7
+    n = nested(x, y)
+    c = classify((x + y) % 6)
+    return False, [(F(a) / F(6.0), F(n % 16) / F(15.0), F(c + 1) / F(101.0), bump(x + y) / F(16.0))]
+
+
+def scene_sh_forms():
+    return full_pass('sh_forms', 32, 32, forms_fs, Binds({}))
+
+
+# ---------------------------------------------------------------- the compiled shaders against the mirror's (5.9g2d)
+def spv_cases():
+    """(module name, the mirror's fragment function, the binds it reads, width, height) for every fragment shader the compiler lowers with loops, `match`,
+    early `return`, dynamic indexes or `discard`."""
+    cases = [('gpu_tests.scenes8.lights_fs', lights_fs, lights_binds(), 32, 32), ('gpu_tests.scenes8.blur_fs', blur_fs, blur_binds(), 16, 16),
+             ('gpu_tests.scenes8.match_fs', match_fs, Binds({}), 32, 32), ('gpu_tests.scenes8.forms_fs', forms_fs, Binds({}), 32, 32)]
+    for sp in SPLATS:
+        cases.append(('gpu_tests.scenes8.splat_fs', splat_fs, splat_binds(sp), 48, 48))
+    return cases
+
+
+def spv_check(dirpath):
+    """Runs every case's SPIR-V module (`DIRPATH/NAME.spv`, written by `siq shader`) at the centre of every pixel with `spv_run.py` and compares it with the
+    mirror's function: the same discard decision and the same colour, bit for bit. Prints one line per case; returns the number of pixels that differ."""
+    import importlib.util, os
+    spec = importlib.util.spec_from_file_location('spv_run', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'spv_run.py'))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    bad = 0
+    for name, fs, binds, w, h in spv_cases():
+        m = mod.Module(open(os.path.join(dirpath, name + '.spv'), 'rb').read())
+        bufs = {(g, b): e[1] for g, d in binds.g.items() for b, e in d.items() if e[0] == 'buf'}
+        diff = killed = 0
+        for y in range(h):
+            for x in range(w):
+                fc = (F(x) + F(0.5), F(y) + F(0.5), F(0.0), F(1.0))
+                want_discard, want = fs({'frag_coord': fc, 'front_facing': True, 'v': [], 'dx': [], 'dy': []}, binds)
+                got_killed, got = m.run(fc, bufs)
+                if want_discard:
+                    killed += 1
+                    same = got_killed
+                else:
+                    same = (not got_killed) and tuple(got.get(0, ())) == tuple(F(c) for c in want[0])
+                if not same:
+                    diff += 1
+        bad += diff
+        print('spv %s %dx%d: %d pixels, %d discarded, %d differ' % (name, w, h, w * h, killed, diff))
+    return bad
+
+
 def all_scenes():
     return [scene_gradient(), scene_perspective(), scene_depth('Depth32F'), scene_depth('Depth16'), scene_culling(), scene_instances(),
             scene_blend('Rgba8'), scene_blend('Rgba16F'), scene_sampling(), scene_formats(), scene_shadow(), scene_cube(), scene_crowd()] + new_scenes()
@@ -1943,6 +2186,8 @@ def main():
         for name, (w, h, rgba) in sheets(all_scenes()).items():
             open(os.path.join(args[1], name + '.png'), 'wb').write(png_bytes(w, h, rgba))
         return
+    if args[:1] == ['spv']:
+        sys.exit(1 if spv_check(args[1]) else 0)
     if args[:1] == ['verify']:
         import os
         bad = 0
