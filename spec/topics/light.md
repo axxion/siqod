@@ -61,6 +61,7 @@ weather   light.Weather.clear() | .raining(k) | .snowing(k)   .with_cloud(k)   .
           rain: streaks (slanting, falling), wet ground with puddles that mirror the sky, an overcast sky; snow: white where the normal faces up and the sky is open, ragged edge,
           sparkle in the sun; cloud: shadows that drift with the wind (the sun dims as it grows); fog: toward the horizon colour, more with distance up the screen
 render    light.render(frame, cam, scene) -> Buf[U32] !async (all cores)   light.render_serial(...) (one thread, the same pixels)   light.size(frame, scene) -> (w * zoom, h * zoom)
+          light.render_into(mut buf, frame, cam, scene) !async: the same pixels into a buffer you keep from frame to frame (a new 1920 x 1080 one costs 1.4 ms of zeroed pages a frame)
           light.to_plane(px, w, h) -> plane.Plane[U8] (RGBA)   light.to_image(px, w, h) -> png.Image   light.pick(scene, target, base, pull) -> palette index (the vote of art.pick from tables)
 ```
 
