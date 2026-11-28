@@ -1,6 +1,6 @@
 # Topic: text
 
-`Str` is immutable UTF-8. Slices `s[a..b]` count characters and panic when out of bounds. Floats print shortest (`0.1`, `1.0`, `1e16`).
+`Str` is immutable UTF-8. Slices `s[a..b]` count characters and panic when out of bounds; `s[i]` is the character `i` (a `Char`, `s.chars()[i]`: the text is walked, so a loop over a long text should use `for c in s`). Floats print shortest (`0.1`, `1.0`, `1e16`).
 
 ```siqod run
 let s="Hello, World"

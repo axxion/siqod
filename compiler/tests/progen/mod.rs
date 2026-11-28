@@ -1069,7 +1069,7 @@ h1.join()-h2.join()
 "#;
 
 /// The ways a program may end in a trap, as helper function and the call that traps.
-const TRAPS: [(&str, &str, &str); 35] = [
+const TRAPS: [(&str, &str, &str); 41] = [
     ("oob", "fn oob(i:Int)->Int{
 let xs=[1,2,3]
 xs[i]
@@ -1235,6 +1235,37 @@ a
 panic(\"went wrong at {a}\")
 }
 ", "pan(bnd(3))"),
+    ("array-oob", "fn aoo(i:Int)->Int{
+let a:Array[Int,3]=[1,2,3]
+a[i]
+}
+", "aoo(bnd(7))"),
+    ("array-oob-neg", "fn aon(i:Int)->Int{
+let a:Array[Int,3]=[1,2,3]
+a[i]
+}
+", "aon(bnd(0)-4)"),
+    ("array-set", "fn aso(i:Int)->Int{
+var a:Array[Int,3]=[1,2,3]
+a[i]=9
+a[0]
+}
+", "aso(bnd(5))"),
+    ("str-index", "fn six(i:Int)->Char{
+let s=\"h\\u{e9}y\"
+s[i]
+}
+", "six(bnd(9))"),
+    ("str-index-neg", "fn sxn(i:Int)->Char{
+let s=\"h\\u{e9}y\"
+s[i]
+}
+", "sxn(bnd(0)-1)"),
+    ("assert-interp", "fn asi(a:Int)->Int{
+assert a==2,\"not two but {a}\"
+a
+}
+", "asi(bnd(1))"),
 ];
 
 pub fn generate(seed: u64) -> Program {

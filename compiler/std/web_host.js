@@ -14,8 +14,9 @@
 // blocks the page (`docs/design.md` §11).
 //
 // The page states (`window.siq`, and `data-siq-status` on the document): `running`, then `exited` (`code`) or
-// `trapped` (the runtime's own traps end with status 101; `trap` has what the engine reported when the module
-// itself failed, status 134). `window.siq.done` is a promise of the end of `main`.
+// `trapped` (the runtime's own traps end with status 101, and so does a runaway recursion, with the runtime's words
+// `stack overflow: recursion too deep` as `trap`; `trap` has what the engine reported when the module itself failed
+// in another way, status 134). `window.siq.done` is a promise of the end of `main`.
 function siqCore() {
     class Exit {
         constructor(code) {
@@ -142,7 +143,12 @@ function siqCore() {
     }
     function failure(e) {
         if (e instanceof Exit) return { code: e.code };
-        const text = e instanceof RangeError ? "stack overflow" : String((e && e.message) || e);
+        // A runaway recursion ends the module as it ends native code: the words of the runtime's own trap and
+        // status 101 (V8 and WebKit throw a `RangeError`, Firefox an `InternalError`); costs nothing per call.
+        const text = String((e && e.message) || e);
+        if (e && /call stack size|too much recursion/i.test(text) && (e instanceof RangeError || e.name === "InternalError")) {
+            return { code: 101, trap: "stack overflow: recursion too deep" };
+        }
         return { code: 134, trap: text };
     }
     return { Exit, start, failure, wasi };

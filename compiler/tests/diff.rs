@@ -187,7 +187,7 @@ fn random_programs_agree_on_every_backend() {
 
 /// The words every backend says for each kind of trap (6.3b2): the interpreter, native code (with and without the
 /// optimizer), wasm and AArch64 where they run. A new kind in `progen` needs its words here.
-const TRAP_WORDS: [(&str, &str); 35] = [
+const TRAP_WORDS: [(&str, &str); 41] = [
     ("oob", "index 7 out of bounds for length 3"),
     ("divz", "division by zero"),
     ("unwrap", "called `unwrap` on `none`"),
@@ -223,6 +223,12 @@ const TRAP_WORDS: [(&str, &str); 35] = [
     ("unwrap-err", "called `unwrap` on an error"),
     ("assert-msg", "assertion failed: not two"),
     ("panic", "went wrong at 3"),
+    ("array-oob", "index 7 out of bounds for length 3"),
+    ("array-oob-neg", "index -4 out of bounds for length 3"),
+    ("array-set", "index 5 out of bounds for length 3"),
+    ("str-index", "index 9 out of bounds for length 3"),
+    ("str-index-neg", "index -1 out of bounds for length 3"),
+    ("assert-interp", "assertion failed: not two but 1"),
 ];
 
 #[test]
@@ -256,6 +262,47 @@ fn every_kind_of_trap_says_the_same_words_on_every_backend() {
     .flatten()
     .collect();
     assert!(findings.is_empty(), "{}", findings.join("\n"));
+}
+
+/// `s[i]` of a text is the character `i` (code points, as `s[a..b]` counts them) on every backend (6.3b2a: natively it
+/// was `E0481`), and a message with an interpolation of `assert` is printed like a literal one.
+#[test]
+fn a_text_index_is_a_character_on_every_backend() {
+    let src = "fn main(){\nlet s=\"h\\u{e9}llo w\\u{f6}rld\"\nvar i=0\nwhile i<s.chars().len(){\nprint(\"{i} {s[i]} {s[i].code()}\")\ni+=3\n}\nlet t=\"\\u{1F600}x\"\nprint(\"{t[0]}{t[1]}\")\nprint(s[s.chars().len()-1])\n}\n";
+    let want = "0 h 104\n3 l 108\n6 w 119\n9 l 108\n\u{1F600}x\nd\n";
+    let dir = common::scratch("text-index");
+    std::fs::write(dir.join("p.sq"), src).unwrap();
+    let wasm = wasm_runtime();
+    let all = run_all(&dir, &wasm, qemu_aarch64());
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(all.len() >= 4, "{all:?}");
+    for (name, r) in &all {
+        match r {
+            Ok(o) => assert_eq!((o.status, o.stdout.replace("\r\n", "\n").as_str()), (0, want), "{name}"),
+            Err(e) => panic!("{name}: {e}"),
+        }
+    }
+}
+
+/// A runaway recursion on wasm ends as native code ends it (6.3b2a): the words of the runtime's trap and status 101,
+/// by the host of the module (a stack overflow is the engine's: the module counts nothing per call). `wasmtime` ends
+/// the module itself, with its own message and status 134, so this runs on the `node` host of the tests only.
+#[test]
+fn a_runaway_recursion_on_wasm_ends_with_the_words_of_the_runtime() {
+    if !Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        return;
+    }
+    let src = "fn f(n:Int)->Int{\nif n==0{\nreturn 0\n}\n1+f(n+1)\n}\nfn main(){\nprint(\"before\")\nprint(f(1))\n}\n";
+    let dir = common::scratch("wasm-overflow");
+    std::fs::write(dir.join("p.sq"), src).unwrap();
+    let b = siq_in(&dir, &["build", "p.sq", "--target", "wasm", "-o", "p.wasm"]);
+    assert_eq!(b.status, 0, "{}{}", b.stdout, b.stderr);
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/wasm_node.mjs");
+    let mut cmd = Command::new("node");
+    cmd.arg("--no-warnings").arg(&script).arg(dir.join("p.wasm")).current_dir(&dir);
+    let o = outcome(&run_limited(cmd, 120));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!((o.status, o.stdout.replace("\r\n", "\n").as_str(), o.trap.as_str()), (101, "before\n", "stack overflow: recursion too deep"));
 }
 
 #[test]
