@@ -1181,3 +1181,84 @@ pub fn main() !io !env !fs {
     assert!(missing.stderr.contains("cannot read `no_such.ttf`"), "{}", missing.stderr);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---- `glyph.Text` and the Turkish text (5.12v, game id C12). `src/text_main.sq` prints the lines of `src/text_lines.sq` (the Turkish letters in the atlas, the case rules of
+// `std.i18n`, `glyph.compose`, a `glyph.Text` of runs in three boxes: sizes, lines, carets, selections, hit tests, and the fingerprints of two scenes), recorded from the native
+// run in `expected_text.txt`; the same on the interpreter, natively for every number of threads and on `wasm`. The properties are in `src/text_props.sq`, the pictures
+// (`src/text_png.sq`) are `golden/text_*`.
+
+fn assert_text(out: &str, what: &str) {
+    assert_eq!(out.lines().collect::<Vec<_>>(), lines_of("expected_text.txt").iter().map(String::as_str).collect::<Vec<_>>(), "{what}: the text differs from the reference");
+}
+
+#[test]
+fn the_text_properties_hold() {
+    let dir = package("art-text-props");
+    let o = common::siq_in(&dir, &["test", "src/text_props.sq"]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
+    assert!(o.stdout.contains(" passed, 0 failed"), "{}", o.stdout);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_text_value_is_the_same_on_the_interpreter() {
+    let dir = package("art-text-interp");
+    let o = common::siq_in(&dir, &["run", "src/text_main.sq"]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""));
+    assert_text(&o.stdout, "interpreter");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn the_text_value_is_the_same_natively_for_every_number_of_threads() {
+    let dir = package("art-text-native");
+    let exe = dir.join(if cfg!(windows) { "textm.exe" } else { "textm" });
+    let o = common::siq_in(&dir, &["build", "src/text_main.sq", "-o", &exe.to_string_lossy(), "--check-leaks"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    for threads in ["1", "2", "8"] {
+        let ran = common::output_within(Command::new(&exe).env("SIQ_THREADS", threads)).unwrap();
+        assert_eq!((ran.status.code(), String::from_utf8_lossy(&ran.stderr).into_owned()), (Some(0), String::new()), "{threads} threads");
+        assert_text(&common::text(&ran.stdout), &format!("native, {threads} threads"));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_text_value_is_the_same_on_wasm() {
+    let dir = package("art-text-wasm");
+    let module = dir.join("textm.wasm");
+    let o = common::siq_in(&dir, &["build", "src/text_main.sq", "--target", "wasm", "-o", &module.to_string_lossy(), "--check-leaks"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    match runtime() {
+        None => eprintln!("skipped: no WASI runtime (wasmtime or node)"),
+        Some(cmd) => {
+            let ran = Command::new(&cmd[0]).args(&cmd[1..]).arg(&module).output().unwrap();
+            assert_eq!((ran.status.code(), common::text(&ran.stderr)), (Some(0), String::new()));
+            assert_text(&common::text(&ran.stdout), "wasm");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The two scenes (a Turkish menu on a canvas and a centred text on a plane) are the golden PNGs `tests/art/golden/text_*` byte for byte, whatever the number of threads.
+/// `siq run src/text_png.sq -- DIR/` in `tests/art` writes them; an update is a decision, reviewed as an image.
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn the_text_pictures_are_the_golden_files() {
+    let dir = package("art-text-png");
+    let exe = dir.join(if cfg!(windows) { "textp.exe" } else { "textp" });
+    let o = common::siq_in(&dir, &["build", "src/text_png.sq", "-o", &exe.to_string_lossy(), "--check-leaks"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    for threads in ["1", "8"] {
+        let out = dir.join(format!("out-{threads}"));
+        std::fs::create_dir_all(&out).unwrap();
+        let ran = common::output_within(Command::new(&exe).arg(format!("{}/", out.to_string_lossy())).env("SIQ_THREADS", threads)).unwrap();
+        assert_eq!((ran.status.code(), String::from_utf8_lossy(&ran.stderr).into_owned()), (Some(0), String::new()), "{threads} threads");
+        for name in ["text_canvas.png", "text_plane.png"] {
+            let want = std::fs::read(common::root().join("compiler/tests/art/golden").join(name)).unwrap();
+            assert!(std::fs::read(out.join(name)).unwrap() == want, "{name} of {threads} threads is not the golden file");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
