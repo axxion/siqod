@@ -308,3 +308,250 @@ test "the checker option lights the even squares as the plain frame and copies o
         assert lf.same(chk, light.render_serial(f, c, base.with_checker(true)))
     }
 }
+
+// ---- `render_cached` (5.11h, the state kept between frames): the pixels of `render` after any edit, whatever the cache holds
+
+// What a random walk of edits has made of the scene: the base scene and the lamps (the scene's own list is rebuilt from them).
+struct Walk {
+    sc: light.Scene
+    lamps: List[light.Point]
+    scale: Float
+}
+
+fn rebuild(w: Walk) -> light.Scene {
+    var s = w.sc.clear_points()
+    for p in w.lamps {
+        s = s.add(p)
+    }
+    s
+}
+
+fn below(mut rng: noise.Mulberry32, n: Int) -> Int {
+    rng.next_u32() % n
+}
+
+// A change of the frame in a patch of a few pixels: nearer or farther depth, nothing drawn, another colour, another normal, another ao, sky, emissive or id.
+fn patch(mut f: sprite.Frame, mut rng: noise.Mulberry32) {
+    let w = f.w
+    let h = f.h
+    let x0 = below(mut rng, w)
+    let y0 = below(mut rng, h)
+    let x1 = x0 + 1 + below(mut rng, 9)
+    let y1 = y0 + 1 + below(mut rng, 11)
+    let kind = below(mut rng, 7)
+    let k = below(mut rng, 256)
+    let d = 150 + below(mut rng, 2500)
+    for y in y0..(if y1 < h { y1 } else { h }) {
+        for x in x0..(if x1 < w { x1 } else { w }) {
+            let q = y * w + x
+            if kind == 0 {
+                let v = f.depth.px[q].to[Int]() + d
+                f.depth.px[q] = (if v > 65535 { 65535 } else { v }).to[U16]()
+            } else if kind == 1 {
+                let v = f.depth.px[q].to[Int]() - d
+                f.depth.px[q] = (if v < 1 { 1 } else { v }).to[U16]()
+            } else if kind == 2 {
+                f.albedo.px[q * 4 + 3] = 0.to[U8]()
+            } else if kind == 3 {
+                f.albedo.px[q * 4] = k.to[U8]()
+                f.albedo.px[q * 4 + 1] = ((k * 7) % 256).to[U8]()
+            } else if kind == 4 {
+                f.normal.px[q * 2] = k.to[U8]()
+                f.normal.px[q * 2 + 1] = ((k * 5) % 256).to[U8]()
+            } else if kind == 5 {
+                f.ao.px[q] = k.to[U8]()
+                f.sky.px[q] = ((k * 3) % 256).to[U8]()
+                f.emissive.px[q] = (if k % 3 == 0 { k } else { 0 }).to[U8]()
+            } else {
+                f.id.px[q] = (if k % 2 == 0 { 9 } else { 3 }).to[U8]()
+            }
+        }
+    }
+}
+
+fn weathers() -> List[light.Weather] {
+    [light.Weather.clear(), light.Weather.raining(0.8), light.Weather.snowing(0.9), light.Weather.clear().with_cloud(0.7), light.Weather.clear().with_wet(0.6).with_fog(0.4), light.Weather.raining(0.5).with_cloud(0.0)]
+}
+
+// One random edit of the scene.
+fn tweak(w: Walk, mut rng: noise.Mulberry32) -> Walk {
+    var n = w
+    let k = below(mut rng, 11)
+    if k < 3 {
+        n.sc = w.sc.at_time(w.sc.time + 0.0166667 * (1.0 + below(mut rng, 4).to[Float]()))
+    } else if k == 3 {
+        n.sc = w.sc.at_hour([9.0, 12.0, 17.5, 23.0][below(mut rng, 4)])
+    } else if k == 4 {
+        n.sc = w.sc.with_weather(weathers()[below(mut rng, 6)])
+    } else if k == 5 {
+        if n.lamps.len() < 4 {
+            var ls = n.lamps
+            ls.push(light.Point.fire(-3.0 + below(mut rng, 60).to[Float]() * 0.1, 1.0, -2.0 + below(mut rng, 40).to[Float]() * 0.1))
+            n.lamps = ls
+        } else {
+            n.lamps = []
+        }
+    } else if k == 6 {
+        if n.lamps.len() > 0 {
+            let i = below(mut rng, n.lamps.len())
+            var ls = n.lamps
+            ls[i] = ls[i].with_color(vec.Vec3.new(0.4 + below(mut rng, 6).to[Float]() * 0.1, 0.5, 0.3))
+            n.lamps = ls
+        }
+    } else if k == 7 {
+        if n.lamps.len() > 0 {
+            let i = below(mut rng, n.lamps.len())
+            var ls = n.lamps
+            ls[i] = light.Point.torch(-3.0 + below(mut rng, 60).to[Float]() * 0.1, 1.2, -2.0 + below(mut rng, 40).to[Float]() * 0.1)
+            n.lamps = ls
+        }
+    } else if k == 8 {
+        n.sc = w.sc.with_look([art.flat(), art.pixel(art.palette_default()), art.gouache()][below(mut rng, 3)])
+    } else if k == 9 {
+        n.sc = w.sc.with_checker(below(mut rng, 2) == 1).with_zoom(1 + below(mut rng, 2))
+    } else {
+        n.scale = if below(mut rng, 2) == 0 { 8.0 } else { 9.0 }
+    }
+    n.sc = rebuild(n)
+    n
+}
+
+fn render_walk(seed: Int, steps: Int, w0: Int, h0: Int) {
+    var rng = noise.Mulberry32.new(seed)
+    var walk = Walk { sc: light.Scene.new(12.0).with_look(art.gouache()).with_ground([9]), lamps: [], scale: 8.0 }
+    walk.sc = rebuild(walk)
+    var c = lf.cam(w0, h0, walk.scale)
+    var f = lf.ground(c)
+    lf.wall(mut f, c, -2.0, 2.0, 2.5, 0.0)
+    var cache = light.Cache.new()
+    var out: Buf[U32] = Buf.new(w0 * h0)
+    var kept = 0
+    for step in 0..steps {
+        // most steps change one thing, a few two, a few none
+        let what = below(mut rng, 8)
+        if what < 3 {
+            walk = tweak(walk, mut rng)
+        } else if what < 5 {
+            f = f.copy()
+            patch(mut f, mut rng)
+        } else if what < 7 {
+            walk = tweak(walk, mut rng)
+            f = f.copy()
+            patch(mut f, mut rng)
+        }
+        if step % 17 == 16 {
+            cache.clear()
+        }
+        c = lf.cam(w0, h0, walk.scale)
+        let sz = light.size(f, walk.sc)
+        if out.len() != sz.0 * sz.1 {
+            out = Buf.new(sz.0 * sz.1)
+        }
+        light.render_cached(mut cache, mut out, f, c, walk.sc)
+        let want = light.render_serial(f, c, walk.sc)
+        if not lf.same(out, want) {
+            var bad = 0
+            var first = -1
+            for i in 0..out.len() {
+                if out[i] != want[i] {
+                    bad += 1
+                    if first < 0 {
+                        first = i
+                    }
+                }
+            }
+            print("seed {seed} step {step} what {what}: {bad} pixels differ, first at {first % (w0 * walk.sc.zoom)},{first / (w0 * walk.sc.zoom)}; zoom {walk.sc.zoom} lamps {walk.lamps.len()} checker {walk.sc.checker} look {walk.sc.look.kind} stats {cache.stats()}")
+        }
+        assert lf.same(out, want)
+        let st = cache.stats()
+        kept += st.0 + st.1
+    }
+    // the walk had frames that were kept in whole or in part (it is not a test of a cache that never hits)
+    assert kept > 0
+}
+
+test "render_cached makes the pixels of render after any edit of the frame or the scene, from any cache" {
+    render_walk(11, 36, 48, 32)
+    render_walk(5, 36, 40, 24)
+}
+
+test "render_cached keeps what did not change, and lights again what a far patch of depth shades" {
+    let c = lf.cam(48, 32, 8.0)
+    var f = lf.ground(c)
+    lf.wall(mut f, c, -2.0, 2.0, 2.0, 0.0)
+    let fire = light.Point.fire(1.0, 1.0, 1.0)
+    for sc in [raw().at_hour(9.0), raw().at_hour(9.0).add(fire), raw().with_look(art.gouache()).at_hour(17.0).add(fire).with_weather(light.Weather.raining(0.7))] {
+        var cache = light.Cache.new()
+        var out: Buf[U32] = Buf.new(48 * 32)
+        light.render_cached(mut cache, mut out, f, c, sc)
+        assert lf.same(out, light.render_serial(f, c, sc))
+        // the same frame again (the same planes, as they are in the cache, and then a copy): the same pixels, and all that can be kept is
+        light.render_cached(mut cache, mut out, f, c, sc)
+        light.render_cached(mut cache, mut out, f.copy(), c, sc)
+        assert lf.same(out, light.render_serial(f, c, sc))
+        // a patch of depth in the first rows (a tall pole at the top of the frame), nowhere near most of the pixels it shades
+        var g = f.copy()
+        for y in 0..3 {
+            for x in 30..34 {
+                g.depth.px[y * 48 + x] = 60000.to[U16]()
+            }
+        }
+        light.render_cached(mut cache, mut out, g, c, sc)
+        assert lf.same(out, light.render_serial(g, c, sc))
+        let st = cache.stats()
+        // some bands are the last frame's, or lit with their static part kept
+        assert st.0 + st.1 > 0
+        light.render_cached(mut cache, mut out, f, c, sc)
+        assert lf.same(out, light.render_serial(f, c, sc))
+    }
+}
+
+// A function that runs a closure written as its argument, as `window.frame_loop` does.
+fn repeat(n: Int, f: |Int| -> () !async) !async {
+    for i in 0..n {
+        f(i)
+    }
+}
+
+test "render_cached works in a frame loop: the cache in a var that the closure changes, or in a Shared of a closure that is kept" {
+    let c = lf.cam(48, 32, 8.0)
+    var f = lf.ground(c)
+    lf.wall(mut f, c, -2.0, 2.0, 2.0, 0.0)
+    let sc = raw().with_look(art.gouache()).at_hour(17.0).add(light.Point.fire(1.0, 1.0, 1.0))
+    // 1. a closure written as the argument (the frame loop's own): `mut` of the variables outside it
+    var cache = light.Cache.new()
+    var out: Buf[U32] = Buf.new(48 * 32)
+    var frames = 0
+    repeat(3, |i| {
+        light.render_cached(mut cache, mut out, f, c, sc.at_time(i.to[Float]() / 60.0))
+        frames += 1
+    })
+    assert frames == 3
+    assert lf.same(out, light.render_serial(f, c, sc.at_time(2.0 / 60.0)))
+    let st = cache.stats()
+    assert st.0 + st.1 + st.2 > 0
+    // 2. a closure that is kept: the cache and the buffer in `Shared`s, taken out for the frame and put back
+    let held: Shared[light.Cache] = Shared.new(light.Cache.new())
+    let kept: Shared[Buf[U32]] = Shared.new(Buf.new(48 * 32))
+    let frame = |t: Float| {
+        var cc = held.modify(|v| (light.Cache.new(), v))
+        var o = kept.modify(|v| (Buf.new(0), v))
+        light.render_cached(mut cc, mut o, f, c, sc.at_time(t))
+        held.set(cc)
+        kept.set(o)
+    }
+    frame(0.0)
+    frame(0.0166667)
+    frame(0.0333333)
+    assert lf.same(kept.get(), light.render_serial(f, c, sc.at_time(0.0333333)))
+    assert held.get().stats().0 + held.get().stats().1 + held.get().stats().2 > 0
+}
+
+test "render_cached takes a buffer of the size of the frame" {
+    let c = lf.cam(16, 8, 8.0)
+    let f = sprite.Frame.new(16, 8)
+    var cache = light.Cache.new()
+    var out: Buf[U32] = Buf.new(16 * 8)
+    light.render_cached(mut cache, mut out, f, c, raw().at_hour(12.0))
+    assert lf.same(out, light.render_serial(f, c, raw().at_hour(12.0)))
+}

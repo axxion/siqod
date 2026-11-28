@@ -828,7 +828,7 @@ let q=ly*w+x
 let a4=q*4
 let dz=bd.dep[qd].to[Int]()
 if bd.alb[a4+3].to[Int]()==0 or dz==0{
-return light.pack(p.hr*0.55*p.exposure,p.hg*0.55*p.exposure,p.hb*0.55*p.exposure)
+return light.empty_px(p)
 }
 let z=(dz-32768).to[Float]()*0.00048828125
 let rb=bd.alb[a4].to[Int]()
@@ -1148,6 +1148,16 @@ oc_b=c_b
 }
 // rain streaks on top, in the light of the sky
 if p.rain>0.0{
+return light.rained(p,x,y,oc_r,oc_g,oc_b)
+}
+light.pack(oc_r,oc_g,oc_b)
+}
+// The pixel of nothing drawn: the horizon's colour.
+fn empty_px(p:light.Prep)->Int{
+light.pack(p.hr*0.55*p.exposure,p.hg*0.55*p.exposure,p.hb*0.55*p.exposure)
+}
+// The packed pixel of the lit colour `(oc_r, oc_g, oc_b)` at `(x, y)` with the rain's streak over it (the colour itself where there is none).
+fn rained(p:light.Prep,x:Int,y:Int,oc_r:Float,oc_g:Float,oc_b:Float)->Int{
 let s=light.streak(p,x,y)
 if s>0.0{
 let lv=light.clampf(light.luma(p.ar,p.ag,p.ab)*2.2+0.15,0.0,1.0)
@@ -1160,10 +1170,7 @@ rr=p.rgbf[k*3]
 rg=p.rgbf[k*3+1]
 rb=p.rgbf[k*3+2]
 }
-oc_r=rr
-oc_g=rg
-oc_b=rb
-}
+return light.pack(rr,rg,rb)
 }
 light.pack(oc_r,oc_g,oc_b)
 }
@@ -1202,10 +1209,13 @@ pal.ord[best]
 }
 // The lamps that reach rows `y0` to `y1` of the frame.
 fn lamps_of_band(p:light.Prep,y0:Int,y1:Int)->List[Int]{
+light.lamps_in(p.lf,p.nl,y0,y1)
+}
+fn lamps_in(lf:Buf[F64],nl:Int,y0:Int,y1:Int)->List[Int]{
 var out:List[Int]=[]
-for k in 0..p.nl{
-let sy=p.lf[k*11+1]
-let rad=p.lf[k*11+8]
+for k in 0..nl{
+let sy=lf[k*11+1]
+let rad=lf[k*11+8]
 if sy+rad>=y0.to[Float]() and sy-rad<=y1.to[Float](){
 out.push(k)
 }
@@ -1358,6 +1368,1153 @@ out[row+x]=light.pixel(p,bd,x,y,ry+bd.skip,act,mut cache).to[U32]()
 }
 }
 out
+}
+// ---- state kept between frames (`Cache`, `render_cached`)
+// A pixel is lit in two parts that this file keeps apart: the **static** part, what does not depend on the time, on the colours of the sun, the sky and the lamps
+// (the world place and the normal, the sun's shadow and each lamp's, snow and puddles, the ambient factor, the brush of the gouache and the edge rules): about
+// 40% of the work, and the part of a frame that stays when the camera, the sun and the lamps' places stay; and the **dynamic** part, the colours of the lights, the
+// clouds, the flicker, the sparkle of snow and the rain, and the look. `pix_s` and `pix_d` do the work of `pixel` in two halves: the same expressions in the same
+// order, so the same bytes (the test of `light_props.sq` compares them on random edits); `pixel` itself, which `render` uses, is not touched.
+/// The state `render_cached` keeps from one frame to the next (`Cache.new()`; a program keeps one in a `var`, also inside the closure of a frame loop). It holds
+/// the planes the last frame was lit from (the frame's own buffers, shared and never written), what of the scene its pixels depended on, and for each band its
+/// pixels and its static part.
+pub struct Cache{
+priv ok:Bool
+priv w:Int
+priv h:Int
+priv br:Int
+priv alb:Buf[U8]
+priv nrm:Buf[U8]
+priv dep:Buf[U16]
+priv ao:Buf[U8]
+priv sky:Buf[U8]
+priv em:Buf[U8]
+priv id:Buf[U8]
+priv sig:Buf[F64]
+priv ssig:Buf[F64]
+priv psig:Buf[F64]
+priv lf:Buf[F64]
+priv nl:Int
+priv bands:List[light.Held]
+priv whole:Int
+priv part:Int
+priv fresh:Int
+}
+// One band as the last frame made it: the pixels (the art's size), the static part (`stride` floats for each pixel, see `slots_of`) and the palette vote's cache.
+// `how` is 0 for a band kept whole, 1 for one lit again with its static part kept (in the columns that did not change), 2 for one lit again whole.
+struct Held{
+out:Buf[U32]
+sb:Buf[F64]
+pc:Buf[Int]
+how:Int
+}
+// The planes of a frame, to compare two of them.
+struct Planes{
+alb:Buf[U8]
+nrm:Buf[U8]
+dep:Buf[U16]
+ao:Buf[U8]
+sky:Buf[U8]
+em:Buf[U8]
+id:Buf[U8]
+}
+// What a frame lets its bands know about the last one.
+struct Plan{
+w:Int
+h:Int
+br:Int
+nl:Int
+oldnl:Int
+shape:Bool
+same:Bool
+s_same:Bool
+pal_ok:Bool
+sun_use:Bool
+lamp_use:Bool
+sk0:Int
+lf:Buf[F64]
+oldlf:Buf[F64]
+dirty:Buf[Int]
+fdx:Float
+fdy:Float
+}
+impl light.Cache{
+/// An empty cache: the first frame lights everything.
+pub fn new()->light.Cache{
+light.Cache{ok:false,w:0,h:0,br:0,alb:Buf.new(0),nrm:Buf.new(0),dep:Buf.new(0),ao:Buf.new(0),sky:Buf.new(0),em:Buf.new(0),id:Buf.new(0),sig:Buf.new(0),ssig:Buf.new(0),psig:Buf.new(0),lf:Buf.new(0),nl:0,bands:[],whole:0,part:0,fresh:0}
+}
+/// Forgets everything: the next frame lights everything (the pixels are the same, only the time it takes is).
+pub fn clear(mut self){
+self.ok=false
+self.bands=[]
+self.alb=Buf.new(0)
+self.nrm=Buf.new(0)
+self.dep=Buf.new(0)
+self.ao=Buf.new(0)
+self.sky=Buf.new(0)
+self.em=Buf.new(0)
+self.id=Buf.new(0)
+}
+/// How the bands of the last frame were made: `(kept whole, lit again with the static part kept, lit again whole)`.
+pub fn stats(self)->(Int,Int,Int){
+(self.whole,self.part,self.fresh)
+}
+}
+fn sqrtf(x:Float)->Float{
+math.sqrt(x)
+}
+fn imin(a:Int,b:Int)->Int{
+if a<b{a}else{b}
+}
+fn imax(a:Int,b:Int)->Int{
+if a>b{a}else{b}
+}
+// The scalars the pixels depend on, but the lamps (the frame's `lf`): a difference in any lights the dynamic part of the whole frame again. The time is in only
+// as far as it matters: the clouds' drift, the snow's sparkle (three times a second) and the rain's streaks.
+fn sig_of(p:light.Prep)->Buf[F64]{
+let tk1=if p.cloud>0.0{p.wind*p.time}else{0.0}
+let tk2=if p.snow>0.5{(p.time*3.0).floor()}else{0.0}
+let tk3=if p.rain>0.0{p.time}else{0.0}
+let head=[p.w.to[Float](),p.h.to[Float](),p.br.to[Float](),p.scale,p.tx,p.ty,p.tz,p.rx,p.ry,p.rz,p.ux,p.uy,p.uz,p.vx,p.vy,p.vz,if p.sun_on{1.0}else{0.0},p.lx,p.ly,p.lz,p.sr,p.sg,p.sb,p.ssx,p.ssy,p.ssz,p.sdist,p.steps.to[Float](),p.soft,p.bias,p.thick,p.ar,p.ag,p.ab,p.hr,p.hg,p.hb,p.psteps.to[Float](),p.snow,p.wet,p.rain,p.cloud,p.fog,p.wind,p.seed.to[Float](),p.exposure,p.kind.to[Float](),if p.paper{1.0}else{0.0},p.edge.to[Float](),if p.checker{1.0}else{0.0},tk1,tk2,tk3,p.pal.n.to[Float](),p.nl.to[Float]()]
+var out:Buf[F64]=Buf.new(head.len()+256)
+for i in 0..head.len(){
+out[i]=head[i]
+}
+let g=head.len()
+for i in 0..256{
+out[g+i]=p.ground[i].to[Int]().to[Float]()
+}
+out
+}
+// What the static part depends on (besides the planes and the lamps' places): the camera, the sun's direction and shadow, snow and puddles, the look's kind.
+fn ssig_of(p:light.Prep)->Buf[F64]{
+let head=[p.w.to[Float](),p.h.to[Float](),p.br.to[Float](),p.scale,p.tx,p.ty,p.tz,p.rx,p.ry,p.rz,p.ux,p.uy,p.uz,p.vx,p.vy,p.vz,if p.sun_on{1.0}else{0.0},p.lx,p.ly,p.lz,p.ssx,p.ssy,p.ssz,p.sdist,p.steps.to[Float](),p.soft,p.bias,p.thick,p.psteps.to[Float](),p.snow,p.wet,p.seed.to[Float](),p.kind.to[Float](),p.edge.to[Float](),p.nl.to[Float](),if p.checker{1.0}else{0.0}]
+var o:Buf[F64]=Buf.new(head.len()+256)
+for i in 0..head.len(){
+o[i]=head[i]
+}
+for i in 0..256{
+o[head.len()+i]=p.ground[i].to[Int]().to[Float]()
+}
+o
+}
+// The palette: the vote's cache is valid while it is the same.
+fn psig_of(p:light.Prep)->Buf[F64]{
+var out:Buf[F64]=Buf.new(1+p.rgbf.len()+p.pal.n*3)
+out[0]=p.pal.n.to[Float]()
+out.copy_from(1,p.rgbf,0,p.rgbf.len())
+let c=1+p.rgbf.len()
+for i in 0..p.pal.n{
+out[c+i*3]=p.pal.pl[i]
+out[c+i*3+1]=p.pal.pa[i]
+out[c+i*3+2]=p.pal.pb[i]
+}
+out
+}
+// Whether the place, radius and falloff of lamp `k` (what its shadow and its reach depend on) are the same in two lists of lamps.
+fn lamp_same(a:Buf[F64],b:Buf[F64],k:Int)->Bool{
+let o=k*11
+for i in [0,1,2,3,4,8,9,10]{
+if a[o+i]!=b[o+i]{
+return false
+}
+}
+true
+}
+// Whether lamp `k` is the same lamp, colour and all.
+fn lamp_equal(a:Buf[F64],b:Buf[F64],k:Int)->Bool{
+let o=k*11
+for i in 0..11{
+if a[o+i]!=b[o+i]{
+return false
+}
+}
+true
+}
+// The first element, and the last, of the `n` from `lo` where two buffers differ (the unit is a block of 16 elements, 8 for the depth plane), or -1.
+fn first_diff8(a:Buf[U8],b:Buf[U8],lo:Int,n:Int)->Int{
+var i=0
+while i+16<=n{
+if U8x16.load_buf(a,lo+i).cmp_ne(U8x16.load_buf(b,lo+i)).mask()!=0{
+return i
+}
+i+=16
+}
+while i<n{
+if a[lo+i]!=b[lo+i]{
+return i
+}
+i+=1
+}
+-1
+}
+fn last_diff8(a:Buf[U8],b:Buf[U8],lo:Int,n:Int)->Int{
+let full=n-n%16
+var i=n-1
+while i>=full{
+if a[lo+i]!=b[lo+i]{
+return i
+}
+i-=1
+}
+var k=full-16
+while k>=0{
+if U8x16.load_buf(a,lo+k).cmp_ne(U8x16.load_buf(b,lo+k)).mask()!=0{
+return k+15
+}
+k-=16
+}
+-1
+}
+fn first_diff16(a:Buf[U16],b:Buf[U16],lo:Int,n:Int)->Int{
+var i=0
+while i+8<=n{
+if U8x16.load_buf(a,lo+i).cmp_ne(U8x16.load_buf(b,lo+i)).mask()!=0{
+return i
+}
+i+=8
+}
+while i<n{
+if a[lo+i]!=b[lo+i]{
+return i
+}
+i+=1
+}
+-1
+}
+fn last_diff16(a:Buf[U16],b:Buf[U16],lo:Int,n:Int)->Int{
+let full=n-n%8
+var i=n-1
+while i>=full{
+if a[lo+i]!=b[lo+i]{
+return i
+}
+i-=1
+}
+var k=full-8
+while k>=0{
+if U8x16.load_buf(a,lo+k).cmp_ne(U8x16.load_buf(b,lo+k)).mask()!=0{
+return k+7
+}
+k-=8
+}
+-1
+}
+// Widens `(out[o], out[o+1])`, the columns where a row differs, by the elements `f` to `l` of a plane that has `bpp` of them to a pixel.
+fn widen(mut out:Buf[Int],o:Int,f:Int,l:Int,bpp:Int){
+if f>=0{
+let c0=f/bpp
+let c1=l/bpp
+if c0<out[o]{
+out[o]=c0
+}
+if c1>out[o+1]{
+out[o+1]=c1
+}
+}
+}
+// For the rows `r0` to `r1` of two frames, four integers a row: the first and last column where the planes but the depth differ (`w` and -1 where they do
+// not) and the same for the depth plane. Blocks are compared, so the columns are wider than the change by up to a block.
+fn diff_rows(a:light.Planes,b:light.Planes,w:Int,r0:Int,r1:Int)->Buf[Int]{
+let a1=a.alb
+let a2=a.nrm
+let a3=a.ao
+let a4=a.sky
+let a5=a.em
+let a6=a.id
+let a7=a.dep
+let b1=b.alb
+let b2=b.nrm
+let b3=b.ao
+let b4=b.sky
+let b5=b.em
+let b6=b.id
+let b7=b.dep
+var out:Buf[Int]=Buf.new((r1-r0)*4)
+for r in r0..r1{
+let o=(r-r0)*4
+out[o]=w
+out[o+1]=-1
+out[o+2]=w
+out[o+3]=-1
+light.widen(mut out,o,light.first_diff8(a1,b1,r*w*4,w*4),light.last_diff8(a1,b1,r*w*4,w*4),4)
+light.widen(mut out,o,light.first_diff8(a2,b2,r*w*2,w*2),light.last_diff8(a2,b2,r*w*2,w*2),2)
+light.widen(mut out,o,light.first_diff8(a3,b3,r*w,w),light.last_diff8(a3,b3,r*w,w),1)
+light.widen(mut out,o,light.first_diff8(a4,b4,r*w,w),light.last_diff8(a4,b4,r*w,w),1)
+light.widen(mut out,o,light.first_diff8(a5,b5,r*w,w),light.last_diff8(a5,b5,r*w,w),1)
+light.widen(mut out,o,light.first_diff8(a6,b6,r*w,w),light.last_diff8(a6,b6,r*w,w),1)
+light.widen(mut out,o+2,light.first_diff16(a7,b7,r*w,w),light.last_diff16(a7,b7,r*w,w),1)
+}
+out
+}
+fn planes_of(fr:sprite.Frame)->light.Planes{
+light.Planes{alb:fr.albedo.px,nrm:fr.normal.px,dep:fr.depth.px,ao:fr.ao.px,sky:fr.sky.px,em:fr.emissive.px,id:fr.id.px}
+}
+// The first column where the rows `ra` to `rb` (exclusive, clipped to the frame of `h` rows) of the dirty table `d` (see `diff_rows`) differ, at slot `j` (0 the
+// planes, 2 the depth), and the last (`w` and -1 for none).
+fn dlo(d:Buf[Int],ra:Int,rb:Int,h:Int,j:Int,w:Int)->Int{
+var lo=w
+for r in light.imax(ra,0)..light.imin(rb,h){
+if d[r*4+j]<lo{
+lo=d[r*4+j]
+}
+}
+lo
+}
+fn dhi(d:Buf[Int],ra:Int,rb:Int,h:Int,j:Int)->Int{
+var hi=-1
+for r in light.imax(ra,0)..light.imin(rb,h){
+if d[r*4+j+1]>hi{
+hi=d[r*4+j+1]
+}
+}
+hi
+}
+// A span `(lo, hi)` of columns (empty when `lo > hi`) widened by `m` on each side.
+fn wlo(lo:Int,hi:Int,m:Int)->Int{
+if lo<=hi{lo-m}else{lo}
+}
+fn whi(lo:Int,hi:Int,m:Int)->Int{
+if lo<=hi{hi+m}else{hi}
+}
+// Widens the span `(res[0], res[1])` of columns (empty: `w` and -1) by the receivers of the rows `ya` to `yb` whose sun ray `(vx, vy)` pixels long crosses a
+// changed depth (the table `d`, four integers a row, the depth plane's columns in the third and fourth): a pixel `P` finds the depth at `P + t * V` for `t`
+// in 0 to 1.2 (the march's steps and its jitter), to a pixel's error, so a changed `Q` is found from the `P` that are `Q - t * V`: for each changed row the
+// `t` of the first and of the last receiver row give the span of `t`, and the columns follow.
+fn sun_span(d:Buf[Int],ya:Int,yb:Int,h:Int,vx:Float,vy:Float,mut res:Buf[Int]){
+let avy=if vy<0.0{-vy}else{vy}
+let r0=light.imax(ya+(if vy<0.0{vy*1.2}else{0.0}).floor().to[Int]()-3,0)
+let r1=light.imin(yb+(if vy>0.0{vy*1.2}else{0.0}).ceil().to[Int]()+3,h)
+var lo=res[0]
+var hi=res[1]
+let pa=ya.to[Float]()+0.5
+let pb=(yb-1).to[Float]()+0.5
+for r in r0..r1{
+let a=d[r*4+2]
+let b=d[r*4+3]
+if a>b{
+continue
+}
+let qy=r.to[Float]()+0.5
+var xmin=0.0
+var xmax=0.0
+var ok=true
+if avy<1.0{
+if qy<pa-1.2*avy-2.0 or qy>pb+1.2*avy+2.0{
+ok=false
+}else{
+xmin=a.to[Float]()-(if vx>0.0{vx*1.2}else{0.0})
+xmax=(b+1).to[Float]()-(if vx<0.0{vx*1.2}else{0.0})
+}
+}else{
+let t0=(qy-pa-1.0)/vy
+let t1=(qy-pa+1.0)/vy
+let t2=(qy-pb-1.0)/vy
+let t3=(qy-pb+1.0)/vy
+var tl=t0
+var th=t0
+for t in [t1,t2,t3]{
+if t<tl{
+tl=t
+}
+if t>th{
+th=t
+}
+}
+if tl<0.0{
+tl=0.0
+}
+if th>1.2{
+th=1.2
+}
+if tl>th{
+ok=false
+}else{
+let p1=tl*vx
+let p2=th*vx
+xmin=a.to[Float]()-(if p1>p2{p1}else{p2})
+xmax=(b+1).to[Float]()-(if p1<p2{p1}else{p2})
+}
+}
+if ok{
+lo=light.imin(lo,xmin.floor().to[Int]()-2)
+hi=light.imax(hi,xmax.ceil().to[Int]()+2)
+}
+}
+res[0]=lo
+res[1]=hi
+}
+// The same for the lamp at `(lx, ly)` on the screen, reaching `rad` pixels: a pixel `P` of its reach marches along `P + t * (L - P)`, `t` in 0 to 1.2, so a
+// changed `Q` is found from the `P` on the line from `L` through `Q`, beyond `Q` (`P = L + k * (Q - L)`, `k` from 1) or, for the last fifth of the march, on the
+// other side of `L` (`k` to -5 and beyond), within the radius; with an error of a pixel in `Q`. Where `Q` is within two pixels of the lamp's row, a receiver
+// within a few rows of the lamp's (or any, if `Q` is at the lamp) may find it, in any column of the lamp's reach.
+fn lamp_span(d:Buf[Int],ya:Int,yb:Int,h:Int,lx:Float,ly:Float,rad:Float,mut res:Buf[Int]){
+var lo=res[0]
+var hi=res[1]
+let cmin=(lx-rad).floor().to[Int]()-3
+let cmax=(lx+rad).ceil().to[Int]()+3
+let reach=(rad*1.3).ceil().to[Int]()+3
+let rr0=light.imax(light.imax(ya-reach,(ly-rad*1.3).floor().to[Int]()-3),0)
+let rr1=light.imin(light.imin(yb+reach,(ly+rad*1.3).ceil().to[Int]()+3),h)
+let ea=ya.to[Float]()+0.5-ly
+let eb=(yb-1).to[Float]()+0.5-ly
+for r in rr0..rr1{
+let a=d[r*4+2]
+let b=d[r*4+3]
+if a>b{
+continue
+}
+let dy=r.to[Float]()+0.5-ly
+if dy>-2.5 and dy<2.5{
+// the line from the lamp through `Q` is nearly along the row: a receiver finds `Q` only within a few rows of the lamp's, unless `Q` is near the lamp
+let qa2=a.to[Float]()-lx
+let qb2=(b+1).to[Float]()-lx
+let dm=if qa2<=0.0 and qb2>=0.0{0.0}else if qa2>0.0{qa2}else{-qb2}
+let emin=if ea<=0.0 and eb>=0.0{0.0}else if ea>0.0{ea}else{-eb}
+let adz=if dy<0.0{-dy}else{dy}
+if dm<1.0 or emin<=(adz+1.0)*rad/dm+2.0{
+lo=light.imin(lo,cmin)
+hi=light.imax(hi,cmax)
+}
+continue
+}
+let k0=ea/(dy-1.0)
+let k1=ea/(dy+1.0)
+let k2=eb/(dy-1.0)
+let k3=eb/(dy+1.0)
+var klo=k0
+var khi=k0
+for k in [k1,k2,k3]{
+if k<klo{
+klo=k
+}
+if k>khi{
+khi=k
+}
+}
+let qa=a.to[Float]()-1.0-lx
+let qb=(b+1).to[Float]()+1.0-lx
+// a receiver is within the radius of the lamp: `|k|` times the distance from the lamp to `Q` is at most that
+let qa2=a.to[Float]()-lx
+let qb2=(b+1).to[Float]()-lx
+let dm=if qa2<=0.0 and qb2>=0.0{0.0}else if qa2>0.0{qa2}else{-qb2}
+let ady=(if dy<0.0{-dy}else{dy})-1.0
+let kcap=rad*1.1/light.sqrtf(dm*dm+ady*ady)
+// beyond the changed pixel (k from 1), and on the other side of the lamp (k to -5)
+for part in 0..2{
+var kl=klo
+var kh=khi
+if part==0{
+if kl<1.0{
+kl=1.0
+}
+if kh>kcap{
+kh=kcap
+}
+}else{
+if kh>-5.0{
+kh=-5.0
+}
+if kl<0.0-kcap{
+kl=0.0-kcap
+}
+}
+if kl>kh{
+continue
+}
+let x1=lx+kl*qa
+let x2=lx+kl*qb
+let x3=lx+kh*qa
+let x4=lx+kh*qb
+var xmin=x1
+var xmax=x1
+for x in [x2,x3,x4]{
+if x<xmin{
+xmin=x
+}
+if x>xmax{
+xmax=x
+}
+}
+lo=light.imin(lo,light.imax(xmin.floor().to[Int]()-3,cmin))
+hi=light.imax(hi,light.imin(xmax.ceil().to[Int]()+3,cmax))
+}
+}
+res[0]=lo
+res[1]=hi
+}
+// The slots of a static part (floats for each pixel, as `slots_of` lays them out in `s`): amb 0 and edge 1 always, then the sun's `ndl * shadow`, the gouache's
+// brush, the snow, the puddle, the wet gloss's mirror term and highlight, and a slot for each of `nn` lamps near the band. `s[0]` to `s[5]`: the sun, the brush,
+// the snow, the puddle, the mirror term, the highlight (-1 where there is none), `s[6]` the first lamp's slot, `s[7 + k]` the slot of lamp `k` (-1 for none),
+// `s[23]` the stride.
+fn slots_of(p:light.Prep,near:List[Int])->Buf[Int]{
+var s:Buf[Int]=Buf.new(24)
+for i in 0..24{
+s[i]=-1
+}
+var o=2
+if p.sun_on{
+s[0]=o
+o+=1
+}
+if p.kind!=0 and p.kind!=2{
+s[1]=o
+o+=1
+}
+if p.snow>0.0 or p.wet>0.0{
+s[2]=o
+o+=1
+}
+if p.wet>0.0{
+s[3]=o
+s[4]=o+1
+o+=2
+if p.sun_on{
+s[5]=o
+o+=1
+}
+}
+s[6]=o
+for j in 0..near.len(){
+s[7+near[j]]=o+j
+}
+s[23]=o+near.len()
+s
+}
+// The static part of the pixel at `(x, y)`: `pixel` up to the lights' colours, written to `sb` from `si` on (`sb[si]` is -1 for a pixel of nothing). Every
+// expression is the one `pixel` has.
+fn pix_s(p:light.Prep,bd:light.Strip,x:Int,y:Int,ly:Int,act:List[Int],s:Buf[Int],mut sb:Buf[F64],si:Int){
+let w=p.w
+let qd=y*w+x
+let q=ly*w+x
+let a4=q*4
+let dz=bd.dep[qd].to[Int]()
+if bd.alb[a4+3].to[Int]()==0 or dz==0{
+sb[si]=-1.0
+return
+}
+let z=(dz-32768).to[Float]()*0.00048828125
+let b1=p.m.b1
+// the normal: two bytes, octahedral
+var nx=p.m.bn[bd.nrm[q*2].to[Int]()]
+var ny=p.m.bn[bd.nrm[q*2+1].to[Int]()]
+var nz=1.0-(if nx<0.0{-nx}else{nx})-(if ny<0.0{-ny}else{ny})
+let ot=if nz<0.0{-nz}else{0.0}
+if nx>=0.0{
+nx-=ot
+}else{
+nx+=ot
+}
+if ny>=0.0{
+ny-=ot
+}else{
+ny+=ot
+}
+let nl=math.sqrt(nx*nx+ny*ny+nz*nz)
+if nl>1.0e-12{
+let il=1.0/nl
+nx*=il
+ny*=il
+nz*=il
+}else{
+nx=0.0
+ny=1.0
+nz=0.0
+}
+let ao=b1[bd.ao[q].to[Int]()]
+let sky=b1[bd.sky[q].to[Int]()]
+let id=bd.id[q].to[Int]()
+let is_ground=p.ground[id].to[Int]()==1
+let fx=x.to[Float]()+0.5
+let fy=y.to[Float]()+0.5
+let u=(fx-p.w.to[Float]()*0.5)/p.scale
+let v=(p.h.to[Float]()*0.5-fy)/p.scale
+let wx=p.tx+p.rx*u+p.ux*v+p.vx*z
+let wy=p.ty+p.ry*u+p.uy*v+p.vy*z
+let wz=p.tz+p.rz*u+p.uz*v+p.vz*z
+var snow=0.0
+if p.snow>0.0{
+let rag=((light.ihash(x,y+p.seed*131)&1023).to[Float]()*0.0009765625-0.5)*0.3
+snow=p.snow*vec.smoothstep(0.5,0.8,ny+rag*0.5)*vec.smoothstep(0.35,0.75,sky+rag)
+}
+var puddle=0.0
+var gloss=0.0
+if p.wet>0.0{
+gloss=p.wet*(1.0-snow)
+if ny>0.9 and is_ground{
+let sd=p.seed.to[Float]()*1.3
+let m=light.vnoise(p.m,wx*0.8+sd,wz*0.8)*0.7+light.vnoise(p.m,wx*2.1+3.0,wz*2.1+sd)*0.3
+puddle=p.wet*vec.smoothstep(0.74-0.12*p.wet,0.82-0.12*p.wet,m)*(1.0-snow)
+}
+}
+if s[2]>=0{
+sb[si+s[2]]=snow
+}
+if s[3]>=0{
+sb[si+s[3]]=puddle
+let nv=nx*p.vx+ny*p.vy+nz*p.vz
+sb[si+s[4]]=0.7*puddle+0.12*gloss*(1.0-nv*0.5)
+}
+// the sun's share: the cosine and the shadow (the cloud's shadow is the dynamic part's)
+var sun_k=0.0
+if p.sun_on{
+let ndl=nx*p.lx+ny*p.ly+nz*p.lz
+if ndl>0.0{
+sun_k=ndl
+if p.steps>0{
+sun_k=sun_k*light.shadow(bd.dep,w,p.h,x,y,(dz-32768)*32,p.ssx*p.sdist,p.ssy*p.sdist,p.ssz*p.sdist,p.sdist,p.fs,p.fsi,p.steps,light.jit(x,y),p.soft,p.bias,p.thick)
+}
+}
+sb[si+s[0]]=sun_k
+if s[5]>=0{
+// the highlight on wet things: the half vector of the sun and the camera
+var hx=p.lx+p.vx
+var hy=p.ly+p.vy
+var hz=p.lz+p.vz
+let hl=math.sqrt(hx*hx+hy*hy+hz*hz)
+hx=hx/hl
+hy=hy/hl
+hz=hz/hl
+var c=nx*hx+ny*hy+nz*hz
+if c<0.0{
+c=0.0
+}
+c=c*c
+c=c*c
+c=c*c
+c=c*c
+c=c*c
+sb[si+s[5]]=c
+}
+}
+sb[si]=(0.3+0.7*sky)*ao*(0.65+0.35*(ny*0.5+0.5))
+// the points: each lamp's share of the light (-1 where the lamp does not reach the pixel)
+for k in act{
+let o=k*11
+let lwx=p.lf[o+2]
+let lwy=p.lf[o+3]
+let lwz=p.lf[o+4]
+let lr2=p.lf[o+9]
+let lfall=p.lf[o+10]
+let dx=lwx-wx
+let dy=lwy-wy
+let dzz=lwz-wz
+let d2=dx*dx+dy*dy+dzz*dzz
+let sl=si+s[7+k]
+if d2>=lr2{
+sb[sl]=-1.0
+continue
+}
+let d=math.sqrt(d2)
+if d<0.001{
+sb[sl]=-1.0
+continue
+}
+let ndl=(nx*dx+ny*dy+nz*dzz)/d
+if ndl<=0.0{
+sb[sl]=-1.0
+continue
+}
+let f=1.0-d2/lr2
+var att=f*f/(1.0+lfall*d2)*ndl
+if p.psteps>0 and att>0.004{
+let sx=(dx*p.rx+dy*p.ry+dzz*p.rz)*p.scale
+let sy=-(dx*p.ux+dy*p.uy+dzz*p.uz)*p.scale
+let sz=dx*p.vx+dy*p.vy+dzz*p.vz
+att=att*light.shadow(bd.dep,w,p.h,x,y,(dz-32768)*32,sx,sy,sz,d,p.fp,p.fpi,p.psteps,light.jit(x+k*17,y),0.1,0.07,1.4)
+}
+sb[sl]=att
+}
+// the look's static part: the brush strokes and the edge rules
+var edge=0.0
+if p.kind==0{
+if not is_ground{
+let e=p.edge
+if y>0 and dz>bd.dep[qd-w].to[Int]()+e{
+edge=1.0
+}else if y+1<p.h and dz>bd.dep[qd+w].to[Int]()+e{
+edge=1.0
+}else if x>0 and dz>bd.dep[qd-1].to[Int]()+e{
+edge=1.0
+}else if x+1<w and dz>bd.dep[qd+1].to[Int]()+e{
+edge=1.0
+}
+}
+}else if p.kind!=2{
+if s[1]>=0{
+sb[si+s[1]]=light.brush(p,wx,wy,wz,nx,ny,nz)
+}
+if not is_ground{
+let e1=p.edge
+let zu=if y>0{bd.dep[qd-w].to[Int]()}else{0}
+let zd=if y+1<p.h{bd.dep[qd+w].to[Int]()}else{0}
+let zl=if x>0{bd.dep[qd-1].to[Int]()}else{0}
+let zr=if x+1<w{bd.dep[qd+1].to[Int]()}else{0}
+let gu=y>0 and p.ground[bd.id[q-w].to[Int]()].to[Int]()==1
+let gd=y+1<p.h and p.ground[bd.id[q+w].to[Int]()].to[Int]()==1
+let gl=x>0 and p.ground[bd.id[q-1].to[Int]()].to[Int]()==1
+let gr=x+1<w and p.ground[bd.id[q+1].to[Int]()].to[Int]()==1
+if gu or gd or gl or gr{
+edge=1.0
+}else if dz>zu+e1 or dz>zl+e1{
+edge=2.0
+}else if zr>dz+e1 or zd>dz+e1{
+edge=3.0
+}
+}
+}
+sb[si+1]=edge
+}
+// The dynamic part of the pixel at `(x, y)`, from the static part `sb` holds at `si`: `pixel` from the lights' colours on (the same expressions).
+fn pix_d(p:light.Prep,bd:light.Strip,x:Int,y:Int,ly:Int,act:List[Int],s:Buf[Int],sb:Buf[F64],si:Int,mut cache:Buf[Int])->Int{
+let w=p.w
+let qd=y*w+x
+let q=ly*w+x
+let a4=q*4
+let amb=sb[si]
+if amb<0.0{
+return light.empty_px(p)
+}
+let dz=bd.dep[qd].to[Int]()
+let z=(dz-32768).to[Float]()*0.00048828125
+let b1=p.m.b1
+var ar=b1[bd.alb[a4].to[Int]()]
+var ag=b1[bd.alb[a4+1].to[Int]()]
+var ab=b1[bd.alb[a4+2].to[Int]()]
+let em=b1[bd.em[q].to[Int]()]
+let is_ground=p.ground[bd.id[q].to[Int]()].to[Int]()==1
+// snow settles on what faces up under an open sky, with a ragged edge
+var snow=0.0
+if p.snow>0.0{
+snow=sb[si+s[2]]
+if snow>0.0{
+ar=light.mix(ar,0.93,snow)
+ag=light.mix(ag,0.95,snow)
+ab=light.mix(ab,1.0,snow)
+}
+}
+// wet ground and puddles
+var puddle=0.0
+var gloss=0.0
+if p.wet>0.0{
+gloss=p.wet*(1.0-snow)
+let k=1.0-0.35*gloss
+ar=ar*k
+ag=ag*k
+ab=ab*k
+puddle=sb[si+s[3]]
+if puddle>0.0{
+ar=ar*(1.0-0.45*puddle)
+ag=ag*(1.0-0.45*puddle)
+ab=ab*(1.0-0.45*puddle)
+}
+}
+// the sun, its shadow and the cloud's
+var ir=0.0
+var ig=0.0
+var ib=0.0
+var spec=0.0
+var sun_k=0.0
+if p.sun_on{
+sun_k=sb[si+s[0]]
+if sun_k>0.0{
+if p.cloud>0.0{
+let fx=x.to[Float]()+0.5
+let fy=y.to[Float]()+0.5
+let u=(fx-p.w.to[Float]()*0.5)/p.scale
+let v=(p.h.to[Float]()*0.5-fy)/p.scale
+let wx=p.tx+p.rx*u+p.ux*v+p.vx*z
+let wz=p.tz+p.rz*u+p.uz*v+p.vz*z
+sun_k=sun_k*(1.0-0.55*light.cloud_cover(p,wx,wz))
+}
+ir=p.sr*sun_k
+ig=p.sg*sun_k
+ib=p.sb*sun_k
+if gloss>0.0 and sun_k>0.0{
+spec=gloss*sb[si+s[5]]*sun_k*(0.6+puddle)
+}
+}
+}
+// the sky in the shade
+ir+=p.ar*amb
+ig+=p.ag*amb
+ib+=p.ab*amb
+// the points
+var pr=0.0
+var pg=0.0
+var pb=0.0
+for k in act{
+let att=sb[si+s[7+k]]
+if att<0.0{
+continue
+}
+let o=k*11
+pr+=p.lf[o+5]*att
+pg+=p.lf[o+6]*att
+pb+=p.lf[o+7]*att
+}
+ir+=pr
+ig+=pg
+ib+=pb
+// the colour lit
+var cr=ar*ir
+var cg=ag*ig
+var cb=ab*ib
+if em>0.0{
+cr=cr*(1.0-em)+ar*em*1.3
+cg=cg*(1.0-em)+ag*em*1.3
+cb=cb*(1.0-em)+ab*em*1.3
+}
+// gloss: the sky mirrored in puddles and a sheen on wet ground, the sun's highlight
+if gloss>0.0{
+let mir=sb[si+s[4]]
+cr=light.mix(cr,(p.ar+p.hr*p.exposure)*0.6,mir)+p.sr*spec
+cg=light.mix(cg,(p.ag+p.hg*p.exposure)*0.6,mir)+p.sg*spec
+cb=light.mix(cb,(p.ab+p.hb*p.exposure)*0.6,mir)+p.sb*spec
+}
+// sparkle of snow in the sun
+if snow>0.5 and sun_k>0.0 and p.sun_on{
+if (light.ihash(x*3+(p.time*3.0).floor().to[Int](),y*5+9)&1023)>1008{
+cr+=0.5*p.sr
+cg+=0.5*p.sg
+cb+=0.5*p.sb
+}
+}
+// fog toward the colour of the horizon, more with distance up the screen
+if p.fog>0.0{
+let f=p.fog*(0.3+0.7*light.clampf((6.0-z)/12.0,0.0,1.0))
+cr=light.mix(cr,p.hr*p.exposure,f)
+cg=light.mix(cg,p.hg*p.exposure,f)
+cb=light.mix(cb,p.hb*p.exposure,f)
+}
+// the look
+let dl=light.luma(ir,ig,ib)
+var oc_r=0.0
+var oc_g=0.0
+var oc_b=0.0
+if p.kind==2{
+oc_r=cr
+oc_g=cg
+oc_b=cb
+}else if p.kind==0{
+let plu=light.luma(pr,pg,pb)
+var pull=em+(if dl>0.0{plu/dl}else{0.0})
+if pull>1.0{
+pull=1.0
+}
+var free=1.0-vec.smoothstep(0.08,0.4,dl)
+if dl>0.0001{
+let dr=ir/dl-1.0
+let db=ib/dl-1.0
+let dev=(if dr<0.0{-dr}else{dr})+(if db<0.0{-db}else{db})
+free=light.clampf(free+dev*1.6,0.0,1.0)
+}
+if free>pull{
+pull=free
+}
+let pq=(pull*15.0+0.5).floor().to[Int]()
+let tr=art.byte(cr)
+let tg=art.byte(cg)
+let tb=art.byte(cb)
+let sr=art.byte(ar)
+let sg=art.byte(ag)
+let sb2=art.byte(ab)
+let key=(((((tr*256+tg)*256+tb)*256+sr)*256+sg)*256+sb2)*16+pq+1
+let slot=((tr*31+tg*17+tb*7+sr*5+sg*3+sb2+pq*11)&1023)*2
+var pick=0
+if cache[slot]==key{
+pick=cache[slot+1]
+}else{
+pick=light.vote(p.m,p.pal,tr,tg,tb,sr,sg,sb2,pq.to[Float]()*0.06666666666666667)
+cache[slot]=key
+cache[slot+1]=pick
+}
+var ocr=p.rgbf[pick*3]
+var ocg=p.rgbf[pick*3+1]
+var ocb=p.rgbf[pick*3+2]
+if sb[si+1]>0.0{
+let k=light.nearest_rgb(p,art.ink(light.v3(ocr,ocg,ocb)))
+ocr=p.rgbf[k*3]
+ocg=p.rgbf[k*3+1]
+ocb=p.rgbf[k*3+2]
+}
+oc_r=ocr
+oc_g=ocg
+oc_b=ocb
+}else{
+// gouache: the tone of the light, broken by brush strokes laid in the world, the ramp of the colour, tinted by the light's colour
+let tone=light.clampf(dl/1.35,0.0,1.0)
+let br=sb[si+s[1]]
+let band=light.clampf((tone*4.4+0.2+(br-0.5)*0.55).floor(),0.0,4.0).to[Int]()
+let lum=if dl>0.0001{dl}else{0.0001}
+let tr=light.clampf(ir/lum,0.55,1.8)
+let tg=light.clampf(ig/lum,0.55,1.8)
+let tb=light.clampf(ib/lum,0.55,1.8)
+let exposure=0.2+0.8*vec.smoothstep(0.0,0.6,dl)
+let g_r=light.ramp_part(light.clampf(ar,0.0,1.0),band,0.17,1.0)*(1.0+0.7*(tr-1.0))*exposure
+let g_g=light.ramp_part(light.clampf(ag,0.0,1.0),band,0.15,0.88)*(1.0+0.7*(tg-1.0))*exposure
+let g_b=light.ramp_part(light.clampf(ab,0.0,1.0),band,0.34,0.68)*(1.0+0.7*(tb-1.0))*exposure
+var c_r=g_r*(1.0-em)+ar*em*1.3
+var c_g=g_g*(1.0-em)+ag*em*1.3
+var c_b=g_b*(1.0-em)+ab*em*1.3
+if not is_ground{
+let ed=sb[si+1]
+if ed==1.0{
+c_r=c_r*0.7
+c_g=c_g*0.68
+c_b=c_b*0.78
+}else if ed==2.0{
+c_r=c_r+(1.0-c_r)*0.26
+c_g=c_g+(0.88-c_g)*0.26
+c_b=c_b+(0.68-c_b)*0.2
+}else if ed==3.0{
+c_r=c_r*0.76
+c_g=c_g*0.74
+c_b=c_b*0.84
+}
+}
+if p.paper{
+let lu=light.luma(c_r,c_g,c_b)
+let nz2=((light.ihash(x,y+977)&1023).to[Float]()*0.0009765625-0.5)*10.0/255.0
+let spark=if (light.ihash(x*7+3,y*7+3)&1023)>1020{1.04}else{1.0}
+c_r=(c_r+(lu-c_r)*0.1+nz2*1.4*lu)*spark
+c_g=(c_g+(lu-c_g)*0.1+nz2*1.4*lu)*spark
+c_b=(c_b+(lu-c_b)*0.1+nz2*1.4*lu)*spark
+}
+oc_r=c_r
+oc_g=c_g
+oc_b=c_b
+}
+// rain streaks on top, in the light of the sky
+if p.rain>0.0{
+return light.rained(p,x,y,oc_r,oc_g,oc_b)
+}
+light.pack(oc_r,oc_g,oc_b)
+}
+// One band, lit again where something it depends on changed and kept where not. The dynamic part of a pixel is made again for the whole band when the
+// scene's scalars are not the last one's (`sig_of`: the colour of the sun or the sky, the weather, the drift of the clouds, ...) or a lamp that reaches the band
+// is not (the colour too: a flicker); else only for the columns `g0` to `g1`. The static part is kept (and made again only for those columns) while the camera,
+// the sun's direction and shadow, the snow and puddles and the lamps' places are the last one's (it is made when the band has been the same for two frames, and a band
+// that is not the same twice is lit as `band` does, so that a scene that changes every frame costs what it did): the columns whose planes (a pixel reads the pixels beside it
+// and in the rows above and below) or whose depth along the rays of the sun's shadow and of the lamps' changed are the ones that move. A band all of whose
+// columns are kept is the last frame's own. Every pixel is the one `pixel` makes; the same for any number of threads.
+fn band_c(p0:light.Prep,fr:sprite.Frame,b:Int,pl:light.Plan,olds:List[light.Held])->light.Held{
+let w=pl.w
+let y0=b*pl.br
+let rows=if y0+pl.br<pl.h{pl.br}else{pl.h-y0}
+let n=rows*w
+var old=light.Held{out:Buf.new(0),sb:Buf.new(0),pc:Buf.new(0),how:2}
+if pl.shape and olds.len()>b{
+old=olds[b]
+}
+let have=old.out.len()==n and pl.nl==pl.oldnl
+let near=light.lamps_in(pl.lf,pl.nl,y0,y0+rows)
+let sk=pl.sk0+near.len()
+var nearo:List[Int]=[]
+if have{
+nearo=light.lamps_in(pl.oldlf,pl.oldnl,y0,y0+rows)
+}
+var changed=not(have and pl.same)
+var stable=have and pl.s_same
+if have{
+for k in near{
+if not light.lamp_equal(pl.lf,pl.oldlf,k){
+changed=true
+}
+if not light.lamp_same(pl.lf,pl.oldlf,k){
+stable=false
+}
+}
+for k in nearo{
+if not light.lamp_equal(pl.lf,pl.oldlf,k){
+changed=true
+}
+if not light.lamp_same(pl.lf,pl.oldlf,k){
+stable=false
+}
+}
+}
+// a band whose static part changed since the last frame is lit as `band` does (nothing is stored: it would only be made again), and a band that stayed
+// the same has its static part made, once, and kept from then on
+if not stable{
+return light.Held{out:light.band(p0,fr,b),sb:Buf.new(0),pc:Buf.new(0),how:2}
+}
+let geom=old.sb.len()==sk*n
+var g0=0
+var g1=w-1
+if have{
+let d=pl.dirty
+let h=pl.h
+let ya=y0
+let yb=y0+rows
+let alo=light.dlo(d,ya,yb,h,0,w)
+let ahi=light.dhi(d,ya,yb,h,0)
+// the planes: this pixel's own and its neighbours' (the outline and the edge rules read one pixel on each side, the rows above and below)
+let blo=light.dlo(d,ya-1,yb+1,h,0,w)
+let bhi=light.dhi(d,ya-1,yb+1,h,0)
+let clo=light.dlo(d,ya-1,yb+1,h,2,w)
+let chi=light.dhi(d,ya-1,yb+1,h,2)
+var lo=light.imin(light.wlo(blo,bhi,1),light.wlo(clo,chi,1))
+var hi=light.imax(light.whi(blo,bhi,1),light.whi(clo,chi,1))
+// the sun's shadow: the pixels whose ray crosses a changed depth
+var res:Buf[Int]=Buf.new(2)
+res[0]=lo
+res[1]=hi
+if pl.sun_use{
+light.sun_span(d,ya,yb,h,pl.fdx,pl.fdy,mut res)
+}
+// the lamps': the pixels from which a lamp's ray crosses one
+if pl.lamp_use{
+for k in near{
+light.lamp_span(d,ya,yb,h,pl.lf[k*11],pl.lf[k*11+1],pl.lf[k*11+8],mut res)
+}
+}
+lo=res[0]
+hi=res[1]
+lo=light.imin(lo,alo)
+hi=light.imax(hi,ahi)
+// (the checker look's odd squares copy the pixel to their left: one more column)
+if p0.checker and hi>=lo{
+hi+=1
+}
+g0=light.imax(lo,0)
+g1=light.imin(hi,w-1)
+}
+if have and not changed and geom and g0>g1{
+return light.Held{out:old.out,sb:old.sb,pc:old.pc,how:0}
+}
+// the columns whose static part is made again, and those whose dynamic part is
+let all=changed or not geom or not have
+let s0=if geom{g0}else{0}
+let s1=if geom{g1+1}else{w}
+let o0=if all{0}else{g0}
+let o1=if all{w}else{g1+1}
+let p=light.solo(p0)
+let slots=light.slots_of(p,near)
+var sb:Buf[F64]=Buf.new(0)
+if geom{
+sb=old.sb
+}else{
+sb=Buf.new(sk*n)
+}
+var pc:Buf[Int]=Buf.new(0)
+if have and pl.pal_ok and old.pc.len()==2048{
+pc=old.pc
+}else{
+pc=Buf.new(2048)
+}
+var out:Buf[U32]=Buf.new(0)
+if have and not all{
+out=old.out
+}else{
+out=Buf.new(n)
+}
+let bd=light.strip(fr,y0,rows)
+for ry in 0..rows{
+let y=y0+ry
+var act:List[Int]=[]
+for k in near{
+let dy=(y.to[Float]()+0.5)-p.lf[k*11+1]
+let rad=p.lf[k*11+8]
+if dy*dy<rad*rad{
+act.push(k)
+}
+}
+let row=ry*w
+let e=p.edge
+for x in o0..o1{
+if p.checker and (x+y)&1==1 and x>0{
+let qd=y*w+x
+let q=(ry+bd.skip)*w+x
+let dz=bd.dep[qd].to[Int]()
+let dl=bd.dep[qd-1].to[Int]()
+let a4=q*4
+if dz!=0 and bd.id[q]==bd.id[q-1] and light.near(bd.nrm[q*2],bd.nrm[q*2-2],2) and light.near(bd.nrm[q*2+1],bd.nrm[q*2-1],2) and light.near(bd.alb[a4],bd.alb[a4-4],10) and light.near(bd.alb[a4+1],bd.alb[a4-3],10) and light.near(bd.alb[a4+2],bd.alb[a4-2],10) and bd.alb[a4+3]==bd.alb[a4-1] and dz<=dl+e and dl<=dz+e and light.flat_at(bd.dep,qd,dz,e,x+1<w,y>0,y+1<p.h,w){
+out[row+x]=out[row+x-1]
+continue
+}
+}
+let si=(row+x)*sk
+if x>=s0 and x<s1{
+light.pix_s(p,bd,x,y,ry+bd.skip,act,slots,mut sb,si)
+}
+out[row+x]=light.pix_d(p,bd,x,y,ry+bd.skip,act,slots,sb,si,mut pc).to[U32]()
+}
+}
+light.Held{out:out,sb:sb,pc:pc,how:if geom{1}else{2}}
+}
+/// `render_into` lit from the last frame: the pixels of `render_into` for the same arguments, made again only where something they depend on changed since the
+/// frame `cache` holds (`Cache`, `siq topic light`). The first call, a change of the frame's size or of the number of lamps and `Cache.clear` make it all.
+/// The planes of `fr` are compared with the last frame's, which the cache holds without copying them: a frame that is changed in place copies the plane it
+/// changes once, as for any other owner, so give it the frame the compositor made for this frame (new each time) or a copy.
+pub fn render_cached(mut cache:light.Cache,mut out:Buf[U32],fr0:sprite.Frame,cam:art.Camera,sc:light.Scene)!async{
+let fr=light.compact(fr0)
+let p=light.prepare(fr,cam,sc)
+if out.len()!=p.w*p.zoom*p.h*p.zoom{
+panic("light.render_cached: the buffer holds {out.len()} pixels, the frame needs {p.w*p.zoom*p.h*p.zoom}")
+}
+let nb=(fr.h+p.br-1)/p.br
+let order=light.spread(nb)
+let sig=light.sig_of(p)
+let ssig=light.ssig_of(p)
+let psig=light.psig_of(p)
+let shape=cache.ok and cache.w==p.w and cache.h==p.h and cache.br==p.br and cache.bands.len()==nb
+let pn=light.planes_of(fr)
+var dirty:Buf[Int]=Buf.new(0)
+if shape{
+let po=light.Planes{alb:cache.alb,nrm:cache.nrm,dep:cache.dep,ao:cache.ao,sky:cache.sky,em:cache.em,id:cache.id}
+let w=p.w
+let br=p.br
+let h=p.h
+let parts=light.indices(nb).par_map(|c|light.diff_rows(po,pn,w,c*br,light.imin((c+1)*br,h)))
+dirty=Buf.new(h*4)
+for c in 0..nb{
+dirty.copy_from(c*br*4,parts[c],0,parts[c].len())
+}
+}
+let dx=p.ssx*p.sdist
+let dy=p.ssy*p.sdist
+let sk0=light.slots_of(p,[])[23]
+let pl=light.Plan{w:p.w,h:p.h,br:p.br,nl:p.nl,oldnl:cache.nl,shape:shape,same:shape and cache.sig==sig,s_same:shape and cache.ssig==ssig,pal_ok:shape and cache.psig==psig,sun_use:p.sun_on and p.steps>0,lamp_use:p.psteps>0,sk0:sk0,lf:p.lf,oldlf:cache.lf,dirty:dirty,fdx:dx,fdy:dy}
+let olds=if shape{cache.bands}else{[]}
+let held=order.par_map(|b|light.band_c(p,fr,b,pl,olds))
+var by=held
+var parts:List[Buf[U32]]=[]
+var whole=0
+var part=0
+var fresh=0
+for k in 0..held.len(){
+by[order[k]]=held[k]
+parts.push(held[k].out)
+if held[k].how==0{
+whole+=1
+}else if held[k].how==1{
+part+=1
+}else{
+fresh+=1
+}
+}
+cache.ok=true
+cache.w=p.w
+cache.h=p.h
+cache.br=p.br
+cache.alb=pn.alb
+cache.nrm=pn.nrm
+cache.dep=pn.dep
+cache.ao=pn.ao
+cache.sky=pn.sky
+cache.em=pn.em
+cache.id=pn.id
+cache.sig=sig
+cache.ssig=ssig
+cache.psig=psig
+cache.lf=p.lf
+cache.nl=p.nl
+cache.bands=by
+cache.whole=whole
+cache.part=part
+cache.fresh=fresh
+light.join_into(p,order,parts,mut out)
 }
 // The frame with every plane compact (rows follow each other), which the bands copy from; a frame made by `Frame.new` or `copy` is, and is not copied.
 fn compact(fr:sprite.Frame)->sprite.Frame{
