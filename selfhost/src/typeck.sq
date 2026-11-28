@@ -691,14 +691,8 @@ let es=self.show(expected)
 let fsh=self.show(found)
 var d=diag.error("E0400",e.span.lo,e.span.hi,"mismatched types: expected `{es}`, found `{fsh}`")
 let exp=self.shallow(expected)
-let exp_float=match exp{
-TFloat(_)=>true
-_=>false
-}
-let exp_int=match exp{
-TInt(_)=>true
-_=>false
-}
+let exp_float=self.float_like(exp)
+let exp_int=self.int_like(exp)
 let lit_int=match e.kind{
 IntLit(_)=>true
 _=>false
@@ -707,14 +701,17 @@ if lit_int and exp_float{
 d.fix(e.span.hi,e.span.hi,".0")
 d.note("integer literals do not convert to floats implicitly")
 }else if exp_float or exp_int{
-let numeric=match self.shallow(found){
-TInt(_)=>true
-TFloat(_)=>true
-_=>false
-}
+let numeric=self.int_like(self.shallow(found))or self.float_like(self.shallow(found))
 if numeric{
-d.note("numeric types never convert implicitly; use `.to[{es}]()`")
+// The type that is wanted, or the default of the literal kind when only that is known (`{integer}`).
+let to=if es.starts_with("\{"){if exp_float{"Float"}else{"Int"}}else{es}
+d.note("numeric types never convert implicitly; use `.to[{to}]()`")
+self.convert_patch(mut d,e,exp_float,to)
+}else if self.text_number(expected,found){
+self.text_number_patch(mut d,e,expected,found)
 }
+}else if self.text_number(expected,found){
+self.text_number_patch(mut d,e,expected,found)
 }else if self.underscore_params(e)>=2{
 let n=self.underscore_params(e)
 d.note("each `_` in a call argument is a new parameter, so this closure takes {n}; to use one value more than once name it: `xs.map(|x| x * x)`")
@@ -739,7 +736,105 @@ d.note(if es=="Char"{"a character is written 'x', a text \"x\""}else{"a text is 
 none=>{}
 }
 }
+// The same value reported inside this expression (`r` in `r * 2.0`) gets no guess of its own: the patch of the whole expression stands.
+// (It was reported a moment ago: the last few findings are looked at, so many errors do not cost time in each other.)
+let total=self.cx.findings.len()
+for k in(if total>16{total-16}else{0})..total{
+let f=self.cx.findings[k]
+if f.code=="E0400"and f.guess and f.lo>=e.span.lo and f.hi<=e.span.hi and(f.lo!=e.span.lo or f.hi!=e.span.hi){
+var g=f
+g.fixes=[]
+g.guess=false
+self.cx.findings.set(k,g)
+}
+}
 self.cx.findings.push(d)
+}
+}
+// An integer where a float is wanted, or a float where an integer is wanted (6.2d3). A float literal that holds a whole number is the
+// integer (a safe patch); any other value is converted with `.to[T]()`, a guess: the conversion cuts the fraction.
+fn convert_patch(self,mut d:diag.Diag,e:ast.Expr,exp_float:Bool,to:Str){
+match e.kind{
+FloatLit(v)=>{
+if not exp_float and v==v.floor()and v.abs()<1000000000000.0{
+d.fix(e.span.lo,e.span.hi,"{v.to[Int]()}")
+return
+}
+}
+IntLit(_)=>return
+_=>{}
+}
+let plain=match e.kind{
+Binary{..}=>false
+Unary{..}=>false
+Range{..}=>false
+Closure{..}=>false
+If{..}=>false
+Match{..}=>false
+Return(_)=>false
+Break(_)=>false
+_=>true
+}
+if plain{
+d.guess_fix(e.span.hi,e.span.hi,".to[{to}]()")
+}else{
+d.guess_fix(e.span.lo,e.span.lo,"(")
+d.fix(e.span.hi,e.span.hi,").to[{to}]()")
+}
+}
+// Whether `t` is an integer type, or a variable that only an integer literal has bound so far.
+fn int_like(self,t:types.Ty)->Bool{
+match t{
+TInt(_)=>true
+TVar(v)=>self.kinds[v]==1 or self.kinds[v]==3
+_=>false
+}
+}
+fn float_like(self,t:types.Ty)->Bool{
+match t{
+TFloat(_)=>true
+TVar(v)=>self.kinds[v]==2
+_=>false
+}
+}
+// A number where a text is wanted, or a text where an integer is wanted.
+fn text_number(self,expected:types.Ty,found:types.Ty)->Bool{
+let e=self.shallow(expected)
+let f=self.shallow(found)
+match e{
+TStr=>{
+match f{
+TInt(_)=>true
+TFloat(_)=>true
+TBool=>true
+_=>false
+}
+}
+TInt(_)=>{
+match f{
+TStr=>true
+_=>false
+}
+}
+_=>false
+}
+}
+fn text_number_patch(self,mut d:diag.Diag,e:ast.Expr,expected:types.Ty,found:types.Ty){
+match self.shallow(expected){
+TStr=>{
+d.note("a number is not text: `\"\{x}\"` writes it as text")
+d.guess_fix(e.span.lo,e.span.lo,"\"\{")
+d.fix(e.span.hi,e.span.hi,"\}\"")
+}
+_=>{
+d.note("a text is not a number: `s.int()` reads one (`s.parse_int()` gives an `Opt` for text that may not be a number)")
+match e.kind{
+StrLit(_)=>{}
+Binary{..}=>{}
+Unary{..}=>{}
+_=>d.guess_fix(e.span.hi,e.span.hi,".int()")
+}
+}
 }
 }
 fn mismatch(mut self,span:ast.Span,expected:types.Ty,found:types.Ty){
@@ -2622,6 +2717,40 @@ self.cx.findings.push(d)
 none=>self.oblige(lt,tr,e.span)
 }
 }
+// The E0425 that `x.to_string()` just reported gets the patch `"{x}"`: certain for a number, a flag, a character or a text, a guess for other types.
+fn to_string_patch(mut self,e:ast.Expr,base:ast.Expr,name:ast.Ident){
+// The finding is the one made a moment ago by checking the callee.
+var k=self.cx.findings.len()-1
+var back=0
+while k>=0 and back<4 and self.cx.findings[k].lo!=name.span.lo{
+k-=1
+back+=1
+}
+if k<0 or back>=4 or self.cx.findings[k].code!="E0425"{
+return
+}
+var d=self.cx.findings[k]
+let plain=match self.expr_types.get(key(base.span.lo,base.span.hi)){
+some(t)=>{
+let st=self.shallow(t)
+match st{
+TBool=>true
+TChar=>true
+TStr=>true
+_=>self.int_like(st)or self.float_like(st)or(match st{
+TInt(_)=>true
+TFloat(_)=>true
+_=>false
+})
+}
+}
+none=>false
+}
+d.fixes=[diag.Fix{lo:base.span.lo,hi:base.span.lo,text:"\"\{"},diag.Fix{lo:base.span.hi,hi:e.span.hi,text:"\}\""}]
+d.guess=not plain
+d.notes.push("`to_string` is written as interpolation: `\"\{x}\"`")
+self.cx.findings.set(k,d)
+}
 fn call(mut self,e:ast.Expr,callee:ast.Expr,args:List[ast.Arg])->types.Ty{
 match callee.kind{
 Ident(n)=>{
@@ -2662,6 +2791,15 @@ let ct0=self.check_expr(callee,none)
 self.call_want=none
 self.call_bytes=false
 self.call_cmp=none
+// `x.to_string()` is the text `"{x}"` writes (6.2d4): the patch puts the quotes around the receiver, and the call goes.
+match callee.kind{
+Field{base,name}=>{
+if name.name=="to_string"and args.is_empty(){
+self.to_string_patch(e,base,name)
+}
+}
+_=>{}
+}
 // `x.to_str()` is the text `"{x}"` writes: an `Opt` or `Res` is as wrong there as in text (E0482).
 match callee.kind{
 Field{base,name}=>{

@@ -87,3 +87,105 @@ fn the_repair_loop_script_measures_deterministically() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A dropped `)` goes back where the line ends when that is the only place after which the program compiles (6.2d1): a safe
+/// patch. The parser alone gave up at the next line and the old patch put the `)` at the end of the file.
+#[test]
+fn a_dropped_paren_goes_back_where_the_program_compiles() {
+    let src = "let xs=[1,2,3]\nprint(xs.map(|x|x+1).sum()\nprint(xs.len())\n";
+    let (text, said) = fixed(src, false);
+    assert!(text.contains("print(xs.map(|x|x+1).sum())"), "{text}\n{said}");
+    assert_eq!(common::interp(&text).unwrap(), "9\n3\n");
+    // In the middle of the line: `get(1.unwrap_or(0))` is `get(1).unwrap_or(0)` (the end of the line would parse, and not compile).
+    let mid = "let xs=[10,20]\nprint(xs.get(1.unwrap_or(0))\n";
+    let (text, said) = fixed(mid, false);
+    assert_eq!(common::interp(&text).unwrap(), "20\n", "{text}\n{said}");
+}
+
+/// A dropped `}` goes where the indentation ends the block, or on the blank line that stands where it was (6.2d1): safe patches.
+#[test]
+fn a_dropped_brace_goes_where_the_layout_ends_the_block() {
+    let indented = "fn pick(a: Int, b: Int) -> Int {\n    var r = b\n    if a > b {\n        r = a\n    r + 1\n}\nprint(pick(3, 1))\n";
+    let (text, said) = fixed(indented, false);
+    assert_eq!(common::interp(&text).unwrap(), "4\n", "{text}\n{said}");
+    let blank = "fn sign(n:Int)->Int{\nif n>0{\n1\n}else{\nif n<0{\n-1\n\n}else{\n0\n}\n}\n}\nprint(sign(-3))\nprint(sign(3))\nprint(sign(0))\n";
+    let (text, said) = fixed(blank, false);
+    assert_eq!(common::interp(&text).unwrap(), "-1\n1\n0\n", "{text}\n{said}");
+}
+
+/// A `}` that closes nothing is deleted when the program then parses (the other way to read it is a dropped `{`).
+#[test]
+fn a_stray_close_brace_is_deleted() {
+    let src = "print(1)\n}\nprint(2)\n";
+    let (text, said) = fixed(src, false);
+    assert_eq!(common::interp(&text).unwrap(), "1\n2\n", "{text}\n{said}");
+}
+
+/// A dropped `{` goes at the end of the line the parser expected it on.
+#[test]
+fn a_dropped_open_brace_goes_at_the_end_of_the_line() {
+    let src = "let n=3\nif n>2\nprint(\"big\")\n}\nprint(\"done\")\n";
+    let (text, said) = fixed(src, false);
+    assert!(text.contains("if n>2{"), "{text}\n{said}");
+    assert_eq!(common::interp(&text).unwrap(), "big\ndone\n");
+}
+
+/// An unknown name is read as `print` or as the function that takes this many arguments, as guesses (6.2d2).
+#[test]
+fn unknown_names_use_the_prelude_and_the_arity() {
+    let src = "fn perimeter(w:Int,h:Int)->Int{\n2*(w+h)\n}\nprnt(perim(2,3))\n";
+    let (text, _) = fixed(src, false);
+    assert!(text.contains("prnt(perim("), "a safe fix changed a guess:\n{text}");
+    let (text, said) = fixed(src, true);
+    assert!(text.contains("print(perimeter(2,3))"), "{text}\n{said}");
+    assert_eq!(common::interp(&text).unwrap(), "10\n");
+}
+
+/// A float where an integer is wanted, an integer where a float is wanted and a number where a text is wanted get the conversion
+/// the note names (6.2d3): `fix --all` only, except a float literal that holds a whole number, which is the integer.
+#[test]
+fn numbers_and_texts_are_converted_by_guess() {
+    let src = "fn count(n:Int)->Int{\nn+1\n}\nfn half(x:Float)->Float{\nx/2.0\n}\nfn label(s:Str)->Str{\ns\n}\nfn run(r:Float,n:Int,s:Str){\nprint(count(3.0))\nprint(count(r*2.0))\nprint(half(n+1))\nprint(label(n))\nprint(count(s))\n}\nrun(2.5,4,\"12\")\n";
+    let (text, _) = fixed(src, false);
+    assert!(text.contains("count(3)") && text.contains("count(r*2.0)"), "{text}");
+    let (text, said) = fixed(src, true);
+    assert!(text.contains("count((r*2.0).to[Int]())") && text.contains("half((n+1).to[Float]())"), "{text}\n{said}");
+    assert!(text.contains("label(\"{n}\")") && text.contains("count(s.int())"), "{text}\n{said}");
+    assert_eq!(common::interp(&text).unwrap(), "4\n6\n2.5\n4\n13\n");
+}
+
+/// `x.to_string()` is `"{x}"` (6.2d4): safe for a number, a flag, a character and a text; the call is replaced, not the expression.
+#[test]
+fn to_string_is_interpolation() {
+    let src = "let n=42\nlet xs=[1,2]\nprint(n.to_string()+\"!\")\nprint(xs.len().to_string())\n";
+    let (text, said) = fixed(src, false);
+    assert!(text.contains("\"{n}\"+\"!\"") && text.contains("\"{xs.len()}\""), "{text}\n{said}");
+    assert_eq!(common::interp(&text).unwrap(), "42!\n2\n");
+}
+
+/// A method whose return type differs from the trait's gets the trait's, and a char literal with several characters is a text.
+#[test]
+fn trait_return_types_and_char_literals() {
+    let src = "trait Shape{\nfn area(self)->Int\n}\nstruct Sq{\nside:Int\n}\nimpl Shape for Sq{\nfn area(self)->Str{\nself.side*self.side\n}\n}\nprint(Sq{side:3}.area())\n";
+    let (text, _) = fixed(src, false);
+    assert!(text.contains("->Str"), "a safe fix changed a guess:\n{text}");
+    let (text, said) = fixed(src, true);
+    assert_eq!(common::interp(&text).unwrap(), "9\n", "{text}\n{said}");
+    let chars = "let s='ab'\nprint(s)\n";
+    let (text, said) = fixed(chars, false);
+    assert!(text.contains("\"ab\""), "{text}\n{said}");
+    assert_eq!(common::interp(&text).unwrap(), "ab\n");
+}
+
+/// A parameter that the body changes becomes `mut`, and the calls that pass it say so (and the other way round: a `mut` argument for a
+/// parameter that is not `mut` is `mut` in the parameter when the body changes it).
+#[test]
+fn mut_parameters_and_call_sites() {
+    let src = "fn bump(n:Int){\nn+=1\nprint(n)\n}\nvar x=1\nbump(x)\nprint(x)\n";
+    let (text, said) = fixed(src, false);
+    assert!(text.contains("fn bump(mut n:Int)") && text.contains("bump(mut x)"), "{text}\n{said}");
+    assert_eq!(common::interp(&text).unwrap(), "2\n2\n");
+    let dropped = "fn bump(n:Int){\nn+=1\nprint(n)\n}\nvar x=1\nbump(mut x)\nprint(x)\n";
+    let (text, said) = fixed(dropped, false);
+    assert!(text.contains("fn bump(mut n:Int)") && text.contains("bump(mut x)"), "{text}\n{said}");
+}

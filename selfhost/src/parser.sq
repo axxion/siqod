@@ -4,6 +4,7 @@
 use pkg.ast
 use pkg.diag
 use pkg.astdump
+use pkg.delim
 use pkg.lexer
 use pkg.tree
 pub struct Parser{
@@ -171,6 +172,18 @@ if self.at(k){
 ok(self.bump())
 }else{
 let found=self.describe()
+if k=="LBrace"{
+// What precedes: the block belongs to the `if`, `for`, `fn` ... on the line before, whose line ends with that token.
+var b=self.pos-1
+while b>0 and self.toks[b].kind=="Newline"{
+b-=1
+}
+if self.pos>0{
+let before=self.src.byte_slice(self.toks[b].lo,self.toks[b].hi)
+self.error_here("E0100","expected `\{` after `{before}`, found {found}")
+return err("")
+}
+}
 self.error_here("E0100","expected `{lexer.kind_text(k)}`, found {found}")
 err("")
 }
@@ -1968,7 +1981,164 @@ diags.push(d)
 }
 var p=Parser{toks:lexed.toks,pos:0,no_struct:false,src:src,diags:diags,holes:[],hole_live:[],bare:[],embeds:embeds,depth:0,deep_said:false}
 let m=p.module()
-(m,p.diags)
+var all=p.diags
+if all.len()>prior.len()and hi-lo<=REPAIR_MAX{
+let found=find_patches(src,lo,hi,lexed.toks,all,prior.len())
+if not found.patches.is_empty(){
+all=with_patch(all,found.patches[0],found.safe)
+}
+}
+(m,all)
+}
+// Files longer than this are not searched for the place of a dropped delimiter (each place tried is a parse of the file).
+const REPAIR_MAX=100000
+// How many places are tried for one dropped delimiter (fewer in a long file: the cost is the places times the length).
+const REPAIR_TRIES=60
+fn tries_for(len:Int)->Int{
+if len>20000{12}else{REPAIR_TRIES}
+}
+/// A way to put a dropped delimiter back: insert `text` at `at`, as the fix of the diagnostic number `index`.
+pub struct Patch{
+pub index:Int
+pub at:Int
+pub text:Str
+// The bytes at `at` that `text` replaces.
+pub del:Int
+}
+/// The patches after which the text parses, likeliest first, and whether the first of them is certain: the only one that works
+/// (all places were tried), or the one the layout names (the indentation, a blank line) with no other place named that works.
+pub struct Found{
+pub patches:List[Patch]
+pub safe:Bool
+}
+/// `diags` with the patch as the fix of its diagnostic.
+pub fn with_patch(diags:List[diag.Diag],p:Patch,safe:Bool)->List[diag.Diag]{
+var out=diags
+var d=out[p.index]
+d.fixes=[diag.Fix{lo:p.at,hi:p.at+p.del,text:p.text}]
+d.guess=not safe
+out.set(p.index,d)
+out
+}
+// Whether the text parses without an error, as a program that is read whole (`comptime embed` files count as read).
+fn parses_clean(src:Str,lo:Int,hi:Int)->Bool{
+let lexed=lexer.lex_range(src,lo,hi)
+for d in lexed.diags{
+if not d.warning{
+return false
+}
+}
+var found:List[(Int,Str)]=[]
+for e in embed_paths(src,lo,hi){
+found.push((e.0,""))
+}
+var p=Parser{toks:lexed.toks,pos:0,no_struct:false,src:src,diags:[],holes:[],hole_live:[],bare:[],embeds:found,depth:0,deep_said:false}
+let _m=p.module()
+for d in p.diags{
+if not d.warning{
+return false
+}
+}
+true
+}
+/// The patches for the syntax errors of `src` (the diagnostics are the ones a parse of it gave), for a tool that ranks them by more
+/// than the syntax (`front.refine`).
+pub fn repair_patches(src:Str,diags:List[diag.Diag])->Found{
+if src.byte_len()>REPAIR_MAX{
+return Found{patches:[],safe:false}
+}
+find_patches(src,0,src.byte_len(),lexer.lex_range(src,0,src.byte_len()).toks,diags,0)
+}
+// Put each place `delim` lists to the test: the patches after which the file parses.
+fn clean_ones(src:Str,lo:Int,hi:Int,target:Int,cands:List[delim.Cand])->Found{
+var out:List[Patch]=[]
+var seen:List[Str]=[]
+var sure=0
+var first_sure=false
+var tries=0
+let limit=tries_for(hi-lo)
+for c in cands{
+if tries>=limit{
+break
+}
+tries+=1
+// The end of the text is the last resort, not one more place.
+if c.rank>=9 and not out.is_empty(){
+continue
+}
+let patched="{src.byte_slice(0, c.at)}{c.text}{src.byte_slice(c.at + c.del, src.byte_len())}"
+// Two places that give the same text are one patch (a `)` before or after a `)`).
+if seen.contains(patched){
+continue
+}
+seen.push(patched)
+if parses_clean(patched,lo,hi+c.text.byte_len()-c.del){
+if out.is_empty()and c.sure{
+first_sure=true
+}
+if c.sure{
+sure+=1
+}
+out.push(Patch{index:target,at:c.at,text:c.text,del:c.del})
+}
+}
+let alone=out.len()==1 and cands.len()<=limit
+Found{patches:out,safe:alone or(first_sure and sure==1)}
+}
+// The patches that put a dropped delimiter back, found by trying the places `delim` lists and keeping those after which the file parses.
+fn find_patches(src:Str,lo:Int,hi:Int,toks:List[lexer.Token],diags:List[diag.Diag],first:Int)->Found{
+// A group that stays open: the innermost one first (its closer goes before the closers of the groups around it).
+var target=-1
+var open_at=-1
+var i=first
+while i<diags.len(){
+let d=diags[i]
+if d.code=="E0005"and d.msg.starts_with("unclosed delimiter")and d.lo>open_at{
+open_at=d.lo
+target=i
+}
+i+=1
+}
+if target>=0{
+let c=src.byte_at(open_at)
+let close=if c==40{")"}else if c==91{"]"}else{"\}"}
+let r=clean_ones(src,lo,hi,target,delim.closers(src,lo,hi,toks,open_at,close))
+if not r.patches.is_empty(){
+return r
+}
+}
+// A `{` that is missing: the parser expected it, or a `}` has none.
+var cands:List[delim.Cand]=[]
+// The fix goes with the diagnostic the parser gave (the lexer's `unmatched` comes first in the list and is the later in the text).
+var expected_at=-1
+var unmatched_at=-1
+i=first
+while i<diags.len(){
+let d=diags[i]
+if not d.warning{
+if d.code=="E0105"or(d.code=="E0100"and d.msg.starts_with("expected `\{`")){
+if expected_at<0{
+expected_at=i
+}
+for c in delim.opener(toks,d.lo){
+cands.push(c)
+}
+}else if d.code=="E0005"and d.msg.starts_with("unmatched `\}`"){
+if unmatched_at<0{
+unmatched_at=i
+}
+for c in delim.openers_before(src,lo,hi,toks,d.lo){
+cands.push(c)
+}
+}
+}
+i+=1
+}
+target=if expected_at>=0{expected_at}else{unmatched_at}
+if target<0{
+return Found{patches:[],safe:false}
+}
+clean_ones(src,lo,hi,target,delim.sorted_cands(cands))
 }
 fn parsed(src:Str,lo:Int,hi:Int)->Res[ast.Module,Str]{
 let r=parse_with(src,lo,hi,[])

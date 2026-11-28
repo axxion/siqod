@@ -615,7 +615,7 @@ Tools and agents talk to the compiler directly.
 | Command | Purpose |
 |---|---|
 | `siq check --json` | Every diagnostic with a stable code, exact span and a machine-applicable patch. |
-| `siq fix` | Apply the safe patches; `--all` also applies guesses (closest names, `todo()` placeholders). |
+| `siq fix` | Apply the safe patches; `--all` also applies guesses (closest names, `todo()` placeholders, a number converted with `.to[T]()`, `"{x}"` for a number where a text is wanted, a dropped delimiter put where the file still parses and the layout or the checks after it do not object). A patch is safe when it is the only one that works (the only place after which the file parses, or the only one after which the program compiles) or the layout names it (the indentation ends the block there, a blank line stands where a line was). |
 | `siq explain E0430` | Explanation of a diagnostic code. |
 | `siq ctx <symbol>` | The minimum context needed to use a symbol: signatures, types, docs, no bodies. |
 | `siq query type <file:line:col>` | Type of an expression. |

@@ -1,0 +1,250 @@
+// Where a dropped delimiter goes back (6.2d1). The lexer knows that a `(`, `[` or `{` stays open and the parser knows where it
+// gave up, which is seldom where the delimiter was dropped. This module lists the places a `)`, `]`, `}` or `{` may be put back,
+// the likeliest first: the end of the line that opened the group, the line where the indentation ends the block, a blank line
+// (the layout has none, so a blank line is where a line was), the line before the next item. The parser tries them one by one
+// and keeps those after which the file parses.
+use pkg.lexer
+/// One place to try: put `text` at byte `at`. Lower `rank` is likelier; `key` orders equal ranks; `sure` is set when the layout
+/// itself says it (the indentation ends the block there, or a blank line stands where a line of the layout would be).
+pub struct Cand{
+pub at:Int
+pub text:Str
+pub rank:Int
+pub key:Int
+pub sure:Bool
+// How many bytes at `at` the text replaces (0: an insertion).
+pub del:Int
+}
+fn cand(at:Int,text:Str,rank:Int,key:Int,sure:Bool)->Cand{
+Cand{at:at,text:text,rank:rank,key:key,sure:sure,del:0}
+}
+fn line_end(src:Str,hi:Int,p:Int)->Int{
+var i=p
+while i<hi and src.byte_at(i)!=10{
+i+=1
+}
+i
+}
+fn line_start(src:Str,lo:Int,p:Int)->Int{
+var i=p
+while i>lo and src.byte_at(i-1)!=10{
+i-=1
+}
+i
+}
+// The number of spaces and tabs the line that starts at `p` begins with.
+fn indent(src:Str,hi:Int,p:Int)->Int{
+var i=p
+while i<hi and(src.byte_at(i)==32 or src.byte_at(i)==9){
+i+=1
+}
+i-p
+}
+fn blank(src:Str,a:Int,b:Int)->Bool{
+var i=a
+while i<b{
+let c=src.byte_at(i)
+if c!=32 and c!=9 and c!=13{
+return false
+}
+i+=1
+}
+true
+}
+fn item_start(line:Str)->Bool{
+for k in["fn ","pub ","struct ","enum ","impl ","impl[","trait ","test ","prop ","const ","type ","use ","extern ","comptime ","///"]{
+if line.starts_with(k){
+return true
+}
+}
+false
+}
+pub fn sorted_cands(cands:List[Cand])->List[Cand]{
+sorted(cands)
+}
+fn sorted(cands:List[Cand])->List[Cand]{
+// Stable by rank, then key (a key is a byte offset, or its negation: far below the factor), the same place once.
+let ordered=cands.sort_by(|c|c.rank*1000000000+c.key+100000000)
+var out:List[Cand]=[]
+for c in ordered{
+if out.len()<400 and out.any(|o|o.at==c.at and o.text==c.text){
+continue
+}
+out.push(c)
+}
+out
+}
+// The places after the tokens of the group: the end of the opener's line is the likeliest, the other ends of that line next, then
+// those of later lines.
+fn after_tokens(src:Str,hi:Int,toks:List[lexer.Token],open_at:Int,close:Str,mut out:List[Cand]){
+let first_end=line_end(src,hi,open_at)
+var i=0
+while i<toks.len(){
+let t=toks[i]
+if t.lo>=open_at and t.hi>t.lo and t.kind!="Newline"and t.kind!="Eof"and t.kind!="Doc"{
+let le=line_end(src,hi,t.hi)
+var last=true
+if i+1<toks.len(){
+let n=toks[i+1]
+last=n.kind=="Newline"or n.kind=="Eof"or n.lo>=le
+}
+if close=="\}"{
+let r=if t.lo<first_end{6}else if last{7}else{8}
+out.push(cand(t.hi,close,r,if r==6{0-t.hi}else{t.hi},false))
+// `if c{1else{2}`: the block before an `else` ends there.
+if t.kind=="Else"and i>0 and toks[i-1].kind!="RBrace"{
+out.push(cand(t.lo,close,1,t.lo,false))
+}
+}else if t.lo<first_end{
+if last{
+out.push(cand(t.hi,close,0,0,false))
+}else{
+out.push(cand(t.hi,close,1,0-t.hi,false))
+}
+}else{
+let r=if last{2}else{3}
+out.push(cand(t.hi,close,r,t.hi,false))
+}
+}
+i+=1
+}
+}
+// The places for a `}` by the lines after the opener's. With indentation (the line after the opener is indented more) the block
+// ends before the first line that is not indented more; without it a blank line is where a line was.
+fn after_lines(src:Str,lo:Int,hi:Int,open_at:Int,mut out:List[Cand]){
+let first_end=line_end(src,hi,open_at)
+let ind=indent(src,hi,line_start(src,lo,open_at))
+var nested=false
+var p=first_end+1
+while p<hi{
+let e=line_end(src,hi,p)
+if not blank(src,p,e){
+nested=indent(src,hi,p)>ind
+break
+}
+p=e+1
+}
+p=first_end+1
+while p<hi{
+let e=line_end(src,hi,p)
+let line=src.byte_slice(p,e)
+let here=indent(src,hi,p)
+let text=line.trim()
+if blank(src,p,e){
+out.push(cand(p,"\}",if nested{2}else{0},p,not nested))
+}else if text.starts_with("else"){
+out.push(cand(p+here,"\}",1,p,false))
+}else if item_start(line){
+out.push(cand(p,"\}\n",3,p,false))
+}else if text.starts_with("\}")or text.starts_with(")")or text.starts_with("]"){
+out.push(cand(p+here,"\}\n",4,p,false))
+}else{
+out.push(cand(p,"\}\n",5,p,false))
+}
+p=e+1
+}
+}
+// The first block that the indentation closes and no `}` does: a line that ends with `{` and has its body indented more, followed
+// by a line at the indentation of the block's own line that is not a `}`. The `}` goes before that line.
+fn by_indent(src:Str,lo:Int,hi:Int,mut out:List[Cand]){
+var stack:List[Int]=[]
+var pending=-1
+var p=lo
+while p<hi{
+let e=line_end(src,hi,p)
+let line=src.byte_slice(p,e)
+let text=line.trim()
+if text.is_empty()or text.starts_with("//"){
+p=e+1
+continue
+}
+let here=indent(src,hi,p)
+if pending>=0{
+let top=stack.len()-1
+stack.set(top,if here>pending{pending}else{0-1})
+pending=-1
+}
+if text.starts_with("\}"){
+if not stack.is_empty(){
+let _gone=stack.pop()
+}
+}else if not stack.is_empty()and stack[stack.len()-1]>=0 and here<=stack[stack.len()-1]{
+let top=stack[stack.len()-1]
+if text.starts_with("else"){
+out.push(cand(p+here,"\}",0,p,true))
+}else{
+let pad=" "*top
+out.push(cand(p,"{pad}\}\n",0,p,true))
+}
+return
+}
+if text.ends_with("\{"){
+stack.push(here)
+pending=here
+}
+p=e+1
+}
+// A block the indentation never closes: its `}` ends the text.
+if pending<0 and not stack.is_empty()and stack[stack.len()-1]>=0{
+let pad=" "*stack[stack.len()-1]
+let nl=if hi>lo and src.byte_at(hi-1)==10{""}else{"\n"}
+out.push(cand(hi,"{nl}{pad}\}",0,hi,true))
+}
+}
+/// The places where `close` (`)`, `]` or `}`) may end the group opened at `open_at`, likeliest first.
+pub fn closers(src:Str,lo:Int,hi:Int,toks:List[lexer.Token],open_at:Int,close:Str)->List[Cand]{
+var out:List[Cand]=[]
+after_tokens(src,hi,toks,open_at,close,mut out)
+if close=="\}"{
+by_indent(src,lo,hi,mut out)
+after_lines(src,lo,hi,open_at,mut out)
+}
+// The old place: the end of the text.
+let tail=if hi>lo and src.byte_at(hi-1)==10{close}else{"\n{close}"}
+out.push(cand(hi,tail,9,0,false))
+sorted(out)
+}
+/// The place where a missing `{` goes: after the last token before `at` (the end of the line that should have ended with it).
+pub fn opener(toks:List[lexer.Token],at:Int)->List[Cand]{
+var out:List[Cand]=[]
+var i=toks.len()-1
+while i>=0 and toks[i].lo>=at{
+i-=1
+}
+while i>=0 and(toks[i].kind=="Newline"or toks[i].kind=="Doc"){
+i-=1
+}
+if i>=0{
+out.push(cand(toks[i].hi,"\{",0,0,true))
+}
+out
+}
+/// The places for a `{` that a `}` at `at` has none for: after the tokens before it on its line, the nearest first, then the ends of
+/// the lines before (a block opens at the end of a line).
+pub fn openers_before(src:Str,lo:Int,hi:Int,toks:List[lexer.Token],at:Int)->List[Cand]{
+var out:List[Cand]=[]
+// Or the `}` is one too many: it goes.
+out.push(Cand{at:at,text:"",rank:1,key:0,sure:false,del:1})
+let from=line_start(src,lo,at)
+var i=0
+while i<toks.len(){
+let t=toks[i]
+if t.hi<=at and t.hi>t.lo and t.kind!="Newline"and t.kind!="Doc"and t.kind!="Eof"{
+if t.lo>=from{
+out.push(cand(t.hi,"\{",2,0-t.hi,false))
+}else{
+let le=line_end(src,hi,t.hi)
+var last=true
+if i+1<toks.len(){
+let n=toks[i+1]
+last=n.kind=="Newline"or n.kind=="Eof"or n.lo>=le
+}
+if last{
+out.push(cand(t.hi,"\{",3,0-t.hi,false))
+}
+}
+}
+i+=1
+}
+out
+}
