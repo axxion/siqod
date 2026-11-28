@@ -1145,26 +1145,27 @@ The interpreter (`selfhost/src/interp.sq`) is a program of the compiler: every S
 
 | program | what | SIR instructions | before | after | speedup | instructions a second before / after |
 |---|---|---|---|---|---|---|
-| `gfx_fill` | `std.gfx` canvas 320x240: fills, circles, a rounded rectangle, an image draw | 6.6 M | 0.78 s | 0.29 s | 2.7x | 9.3 M / 29 M |
-| `buf_pixels` | `Buf[U32]` fill, blit and blend, 3 rounds of 65 536 pixels | 14.0 M | 1.55 s | 0.30 s | 5.2x | 9.4 M / 59 M |
-| `float_pixel` | a per-pixel function of small float helpers (`lightlike`'s shape), 192x128 | 13.4 M | 1.22 s | 0.46 s | 2.6x | 11.7 M / 34 M |
-| `list_int` | `List[Int]` push, reads, a sieve, a prefix sum, 200 000 elements | 14.3 M | 1.57 s | 0.37 s | 4.2x | 9.5 M / 46 M |
-| `calls` | `fib(30)` (with a list argument, so that `memo` does not fold it), `ack(2, 300)`, a tree walk | 20.1 M | 1.84 s | 0.88 s | 2.1x | 11.3 M / 25 M |
-| `str_build` | `Str` appends, `show`, `join`, `byte_at`, `byte_slice` | 3.9 M | 0.69 s | 0.27 s | 2.5x | 6.3 M / 19 M |
+| `gfx_fill` | `std.gfx` canvas 320x240: fills, circles, a rounded rectangle, an image draw | 6.6 M | 0.78 s | 0.29 s | 2.7x | 9.3 M / 30 M |
+| `buf_pixels` | `Buf[U32]` fill, blit and blend, 3 rounds of 65 536 pixels | 14.0 M | 1.55 s | 0.31 s | 5.0x | 9.4 M / 57 M |
+| `float_pixel` | a per-pixel function of small float helpers (`lightlike`'s shape), 192x128 | 13.4 M | 1.22 s | 0.45 s | 2.7x | 11.7 M / 35 M |
+| `list_int` | `List[Int]` push, reads, a sieve, a prefix sum, 200 000 elements | 14.3 M | 1.57 s | 0.39 s | 4.0x | 9.5 M / 44 M |
+| `calls` | `fib(30)` (with a list argument, so that `memo` does not fold it), `ack(2, 300)`, a tree walk | 20.1 M | 1.84 s | 0.84 s | 2.2x | 11.3 M / 26 M |
+| `str_build` | `Str` appends, `show`, `join`, `byte_at`, `byte_slice` | 3.9 M | 0.69 s | 0.25 s | 2.7x | 6.3 M / 21 M |
 
-Native, the same programs take 5 to 9 ms (`str_build` 0.17 s: its strings are still big blocks for the allocator); the interpreter was 145 to 290 times slower on the first five and is 42 to 98 times now. Two real workloads (the output of every one is byte-identical to before: the recorded lines, the PNG):
+Native, the same programs take 5 to 9 ms (`str_build` 0.17 s: its strings are still big blocks for the allocator); the interpreter was 145 to 290 times slower on the first five and is 43 to 91 times now. Two real workloads (the output of every one is byte-identical to before: the recorded lines, the PNG):
 
 | workload | before | after | speedup |
 |---|---|---|---|
-| `siq run src/headless.sq` in `examples/platformer` (the test `the_headless_run_gives_the_recorded_lines_on_the_interpreter`) | 7.6 s | 1.25 s | 6.0x |
-| `siq run src/art_main.sq` in `compiler/tests/art` (the Python mirrors of `std.art` on the interpreter) | 18.3 s | 6.1 s | 3.0x |
-| `siq run src/walk_sheet.sq strike DIR` in `examples/art/walk_sheet`: 64 frames of 40x72 baked from a skinned rig (`strike_pixel.png`) | 170 s | 63 s | 2.7x |
+| `siq run src/headless.sq` in `examples/platformer` (the test `the_headless_run_gives_the_recorded_lines_on_the_interpreter`) | 7.6 s | 1.45 s | 5.2x |
+| `siq run src/art_main.sq` in `compiler/tests/art` (the Python mirrors of `std.art` on the interpreter) | 18.3 s | 5.8 s | 3.2x |
+| `siq run src/walk_sheet.sq strike DIR` in `examples/art/walk_sheet`: 64 frames of 40x72 baked from a skinned rig (`strike_pixel.png`) | 170 s | 56 s | 3.1x |
 
 **Where the time went (the profiler, `siq profile src/main.sq run PROGRAM`: the compiler profiles itself running the program).** Before: 45% of `buf_pixels` and 35 to 40% of the others was the name of the builtin, not the work: every `IBuiltin` ran `raw_name.split(".")` twice (`pure_blocked`, the vector lanes), six `starts_with`, `canonical`, then a `match` over some 60 strings in order, and `X.to` (every `to[Int]()`, `to[Float]()`) is the default arm at the end, after all of them; `convert` built the type's text (`cx.show`) before it looked at the value. Another 35% was the arithmetic: `bin_op` to `int_op` to `int_add` to `fit_small` to `types.int_bits` and `is_signed`, three `Res` values and a handful of calls for one `add`. The rest: `Map.find` for the dead-argument table at every call, a list of `RUnit` pushed one by one for every frame, a list made for every jump's arguments, and the `Str.find_byte` of the lexer.
 
 **What was changed** (all in the interpreter, and one line of the lexer; the compiler's own code uses nothing new):
 
 - One *plan* for each function, made the first time it is called (next to the table of dead arguments that was there): for every value a small code, its operands, the range of its integer type and, for a constant, its value. `run` looks at the code first and does the common instructions in a few lines, without the `Res`: constants (the value is made once), integer and float operators (the same results, checked against the range of the type of the first operand; anything unusual (a result out of range, an operand `RBig`, a shift out of range, a division by zero or by a negative number) goes to the code that was there, which makes the error), `index`, `len`, `List.set`, `Buf.set`, `List.push`, `Str.byte_len`, `Str.byte_at`, `Bytes.byte_at`, the integer and `Float` conversions `to`, `wrap_add`, `wrap_sub`, `wrap_mul`, `Float.bits`, `Float.from_bits`, `math.sqrt`, tuples, structs and variants, a field, the tag of a variant, `take_field`, `put_field`, `set_field`, `dup`, `drop`, unary operators, and `U64` bit operations with values above the largest `Int`. A shortcut that takes a value out of its slot (the last use of a list that `Buf.set` is going to change in place) looks first whether it can finish, and puts the value back when it cannot, so the general code sees what it saw before and uniqueness (the copy on write) is the same.
+- The shortcuts are in a function of their own (`fast_step`), not in `run`: the compiler gives every value of a function a slot of its frame, the frame of `run` stays on the stack for every interpreted call, and with the shortcuts in it `trap_deep.sq` (10 000 calls deep) overflowed the compiler's own stack before the interpreter's limit; the test `run_prints_what_was_recorded_on_hand_written_programs` found it. Only the constants stay in `run`.
 - Every `IBuiltin` keeps its name after `canonical`, whether none of the special cases of the name applies (`plain`), and the types of its arguments, so that the other builtins skip the prefix checks and the lists.
 - The plan table is a list by function, not a `Map`; a frame starts as a copy of a blank frame; the arguments of a jump of up to three values go to the parameters of the target without a list.
 - `convert` builds the name of the type only when it reports an error.
