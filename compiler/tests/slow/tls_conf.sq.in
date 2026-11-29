@@ -1,0 +1,404 @@
+
+// Conformance checks of the protocol of `std.tls` in the style of tlsfuzzer (6.4): malformed and misplaced records and
+// handshake messages, answered with the alert RFC 8446 names. `compiler/tests/cli.rs` appends this file to a copy of
+// `std/tls.sq` (so the tests see the private `Session`) and runs `siq test std.tls` on it. The client side starts from
+// the ClientHello of RFC 8448 section 3 and the server's answers are made here, so nothing is signed; the server side
+// is given hellos that are refused before anything is signed.
+// The ClientHello and the ServerHello of RFC 8448 section 3.
+fn conf_client_hello()->Bytes{
+tls.unhex("010000c00303cb34ecb1e78163ba1c38c6dacb196a6dffa21a8d9912ec18a2ef6283024dece7000006130113031302010000910000000b0009000006736572766572ff01000100000a00140012001d0017001800190100010101020103010400230000003300260024001d002099381de560e4bd43d23d8e435a7dbafeb3c06e51c13cae4d5413691e529aaf2c002b0003020304000d0020001e040305030603020308040805080604010501060102010402050206020202002d00020101001c00024001")
+}
+fn conf_client()->tls.Session{
+var s=tls.blank_session(false,0,Bytes.of([0]*32).plus(tls.unhex("49af42ba7f7994852d713ef2784bcbcaa7911de26adc5642cb634540e7ea5005")))
+s.group=0x1d
+s.begin_client(tls.conf_client_hello())
+s.out.clear()
+s
+}
+fn conf_random()->Str{
+"a6af06a4121860dc5e6e60249cd34c95930c8ac5cb1434dac155772ed3e26928"
+}
+fn conf_key_share()->Str{
+"00330024001d0020c9828876112095fe66762bdbf7c672e156d6cc253b833df1dd69b1b04e751f0f"
+}
+fn conf_versions()->Str{
+"002b00020304"
+}
+// A ServerHello record from hex text for each field (`exts` is the extensions without their length).
+fn conf_shello(version:Str,random:Str,session:Str,suite:Str,comp:Str,exts:Str,tail:Str)->Bytes{
+let body=tls.unhex(version+random+session+suite+comp).plus(tls.vec16(tls.unhex(exts))).plus(tls.unhex(tail))
+tls.unhex("160303").plus(tls.vec16(tls.message(2,body)))
+}
+fn conf_good_hello()->Bytes{
+tls.conf_shello("0303",tls.conf_random(),"00","1301","00",tls.conf_key_share()+tls.conf_versions(),"")
+}
+// The alert the session queued last (the plain record's, or the sealed record's after the keys are set), -1 for none.
+fn conf_alert(t:tls.Session)->Int{
+if t.out.is_empty(){
+return -1
+}
+let rec=t.out[t.out.len()-1]
+if t.writing{
+match t.write_key.open(tls.nonce(t.write_iv,t.write_seq-1),rec[0..5],rec[5..rec.len()]){
+some(p)=>if p[p.len()-1]==21{p[1]}else{-2}
+none=>-3
+}
+}else if rec[0]==21{
+rec[6]
+}else{
+-2
+}
+}
+// What came of `data` for `t` as text: the alert queued and the reason, or `ok`, `closed`, `peer alert N`.
+fn conf_outcome(t:tls.Session,data:Bytes)->Str{
+var s=t
+s.feed(data)
+match s.process(){
+ok(_)=>if s.closed{"closed"}else{"ok {s.state}"}
+err(tls.Err.Bad(why))=>"{tls.conf_alert(s)} {why}"
+err(tls.Err.Alert(n))=>"peer alert {n}"
+err(tls.Err.Cert(why))=>"cert {tls.conf_alert(s)} {why}"
+err(_)=>"net"
+}
+}
+// A session after the honest ServerHello, and the server's handshake traffic secret.
+fn conf_after_hello()->tls.Session{
+var s=tls.conf_client()
+s.feed(tls.conf_good_hello())
+assert s.process().is_ok()
+assert s.state==1 and s.reading and s.writing
+s
+}
+// `kind` and `data` sealed as one record with the server's handshake key, as record number `seq`.
+fn conf_seal(t:tls.Session,secret:Bytes,seq:Int,kind:Int,data:Bytes)->Bytes{
+var w=tls.blank_session(true,0,Bytes.of([0]*64))
+w.alg=t.alg
+w.cipher=t.cipher
+w.set_write(secret)
+// one record whatever the size of `data` (`send` would cut it at 2^14 bytes)
+let inner=data.plus(Bytes.of([kind]))
+let head=Bytes.join_all([tls.unhex("170303"),tls.u16(inner.len()+16)])
+head.plus(w.write_key.seal(tls.nonce(w.write_iv,seq),head,inner))
+}
+// `s` written `n` times.
+fn conf_rep(s:Str,n:Int)->Str{
+var out=""
+for _i in 0..n{
+out=out+s
+}
+out
+}
+// EncryptedExtensions: with the extension list `exts`.
+fn conf_ee(exts:Bytes)->Bytes{
+tls.message(8,tls.vec16(exts))
+}
+test"RFC 8448's ServerHello made from its parts is the honest one, and the client's state moves on"{
+let s=tls.conf_after_hello()
+assert s.s_secret.len()==32
+}
+test"a ServerHello with another legacy version, a compression method, trailing bytes or a cut extension block is a decode error"{
+let s=tls.conf_client()
+assert tls.conf_outcome(s,tls.conf_shello("0302",tls.conf_random(),"00","1301","00",tls.conf_key_share()+tls.conf_versions(),""))=="50 ServerHello"
+assert tls.conf_outcome(s,tls.conf_shello("0303",tls.conf_random(),"00","1301","01",tls.conf_key_share()+tls.conf_versions(),""))=="50 ServerHello"
+assert tls.conf_outcome(s,tls.conf_shello("0303",tls.conf_random(),"00","1301","00",tls.conf_key_share()+tls.conf_versions(),"00"))=="50 ServerHello"
+// the length of the extension block says 64 and only 46 bytes follow
+assert tls.conf_outcome(s,tls.unhex("160303005a020000560303"+tls.conf_random()+"00130100"+"0040"+tls.conf_key_share()+tls.conf_versions()))=="50 ServerHello"
+assert tls.conf_outcome(s,tls.conf_shello("0303",tls.conf_random(),"00","1301","00","0033002400",""))=="50 ServerHello"
+}
+test"a ServerHello with a session id the client did not send, an unknown suite or no TLS 1.3 is refused with the alert of the rule"{
+let s=tls.conf_client()
+assert tls.conf_outcome(s,tls.conf_shello("0303",tls.conf_random(),"0101","1301","00",tls.conf_key_share()+tls.conf_versions(),""))=="47 a session id that is not the client's"
+assert tls.conf_outcome(s,tls.conf_shello("0303",tls.conf_random(),"00","1304","00",tls.conf_key_share()+tls.conf_versions(),""))=="47 cipher suite 4868"
+assert tls.conf_outcome(s,tls.conf_shello("0303",tls.conf_random(),"00","c02f","00",tls.conf_key_share()+tls.conf_versions(),""))=="47 cipher suite 49199"
+assert tls.conf_outcome(s,tls.conf_shello("0303",tls.conf_random(),"00","1301","00",tls.conf_key_share(),""))=="70 a server without TLS 1.3"
+assert tls.conf_outcome(s,tls.conf_shello("0303",tls.conf_random(),"00","1301","00",tls.conf_key_share()+"002b00020303",""))=="70 a server without TLS 1.3"
+}
+test"a ServerHello without a key share, with a group nobody offered or with an extension nobody asked for is refused"{
+let s=tls.conf_client()
+assert tls.conf_outcome(s,tls.conf_shello("0303",tls.conf_random(),"00","1301","00",tls.conf_versions(),""))=="109 no key_share"
+assert tls.conf_outcome(s,tls.conf_shello("0303",tls.conf_random(),"00","1301","00","003300060018000200ff"+tls.conf_versions(),""))=="47 a key share of group 24"
+assert tls.conf_outcome(s,tls.conf_shello("0303",tls.conf_random(),"00","1301","00","003300060017000200ff"+tls.conf_versions(),""))=="47 a key share of group 23"
+// an empty server_name, or ALPN, that the ClientHello did not offer here
+assert tls.conf_outcome(s,tls.conf_shello("0303",tls.conf_random(),"00","1301","00",tls.conf_key_share()+tls.conf_versions()+"00000000",""))=="110 an extension that the ClientHello did not offer"
+assert tls.conf_outcome(s,tls.conf_shello("0303",tls.conf_random(),"00","1301","00",tls.conf_key_share()+tls.conf_versions()+"002c00020000",""))=="110 an extension that the ClientHello did not offer"
+}
+test"a ServerHello with the same extension twice is a decode error"{
+let s=tls.conf_client()
+assert tls.conf_outcome(s,tls.conf_shello("0303",tls.conf_random(),"00","1301","00",tls.conf_key_share()+tls.conf_versions()+tls.conf_versions(),""))=="50 ServerHello"
+assert tls.conf_outcome(s,tls.conf_shello("0303",tls.conf_random(),"00","1301","00",tls.conf_key_share()+tls.conf_key_share()+tls.conf_versions(),""))=="50 ServerHello"
+}
+test"a server share of X25519 that is not 32 bytes or gives the all-zero secret is refused"{
+let s=tls.conf_client()
+assert tls.conf_outcome(s,tls.conf_shello("0303",tls.conf_random(),"00","1301","00","00330023001d001f"+"c9828876112095fe66762bdbf7c672e156d6cc253b833df1dd69b1b04e751f"+tls.conf_versions(),""))=="47 an X25519 share"
+// u = 0 and u = 1 are of low order: the shared secret is zero
+assert tls.conf_outcome(s,tls.conf_shello("0303",tls.conf_random(),"00","1301","00","00330024001d0020"+tls.conf_rep("00",32)+tls.conf_versions(),""))=="47 an X25519 share"
+assert tls.conf_outcome(s,tls.conf_shello("0303",tls.conf_random(),"00","1301","00","00330024001d0020"+"01"+tls.conf_rep("00",31)+tls.conf_versions(),""))=="47 an X25519 share"
+// a key share list that ends inside the share
+assert tls.conf_outcome(s,tls.conf_shello("0303",tls.conf_random(),"00","1301","00","00330004001d00ff"+tls.conf_versions(),""))=="47 a key share of group 29"
+}
+test"a HelloRetryRequest for the group that was offered, or a second one, is refused"{
+let hrr_random="cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c"
+let s=tls.conf_client()
+// asks for X25519, which the client sent
+assert tls.conf_outcome(s,tls.conf_shello("0303",hrr_random,"00","1301","00","00330002001d"+tls.conf_versions(),""))=="47 a HelloRetryRequest for group 29"
+// asks for P-256 (once is fine)
+var t=tls.conf_client()
+t.feed(tls.conf_shello("0303",hrr_random,"00","1301","00","003300020017"+tls.conf_versions(),""))
+assert t.process().is_ok() and t.retried and t.out.len()==1
+t.out.clear()
+// and again
+assert tls.conf_outcome(t,tls.conf_shello("0303",hrr_random,"00","1301","00","003300020017"+tls.conf_versions(),""))=="47 a HelloRetryRequest for group 23"
+}
+test"records the TLS 1.3 specification forbids are refused with their alert (client)"{
+let s=tls.conf_client()
+// a record type that is none, a version that is not 3.x, a record over 2^14 + 256, application data at the start
+assert tls.conf_outcome(s,tls.unhex("180303000100"))=="10 bytes that are not a TLS record"
+assert tls.conf_outcome(s,tls.unhex("160203000100"))=="10 bytes that are not a TLS record"
+assert tls.conf_outcome(s,tls.unhex("1603034101"))=="22 a record of 16641 bytes"
+assert tls.conf_outcome(s,tls.unhex("1703030001ff"))=="10 application data before the handshake"
+// a handshake record with no bytes in it, and a message that says 65537 bytes
+assert tls.conf_outcome(s,tls.unhex("1603030000"))=="10 an empty handshake record"
+assert tls.conf_outcome(s,tls.unhex("160303000402010001"))=="50 a handshake message of 65537 bytes"
+// a change cipher spec with a body other than 01
+assert tls.conf_outcome(s,tls.unhex("140303000102"))=="10 a record of type 20"
+// a message the client does not get in this state (a Finished before the ServerHello)
+assert tls.conf_outcome(s,tls.unhex("160303000414000000"))=="10 handshake message 20 in state 0"
+}
+test"a ClientHello where the ServerHello belongs, and the ServerHello again, are out of order"{
+let s=tls.conf_client()
+assert tls.conf_outcome(s,tls.unhex("160303"+"0004"+"01000000"))=="10 handshake message 1 in state 0"
+var t=tls.conf_after_hello()
+// a second ServerHello while EncryptedExtensions is due (sealed with the handshake key)
+let sealed=tls.conf_seal(t,t.s_secret,0,22,tls.unhex("020000560303"+tls.conf_random()+"00130100002e"+tls.conf_key_share()+tls.conf_versions()))
+assert tls.conf_outcome(t,sealed)=="10 handshake message 2 in state 1"
+}
+test"sealed records of the wrong kind, with no content or too long are refused with the alert of the rule"{
+let t=tls.conf_after_hello()
+let secret=t.s_secret
+// a record that is not application data after the keys are set
+assert tls.conf_outcome(t,tls.unhex("160303000100"))=="10 a record of type 22 after the keys were set"
+// a change cipher spec of the compatibility mode is skipped until the handshake is done
+assert tls.conf_outcome(t,tls.unhex("140303000101"))=="ok 1"
+// all zero inside: no content type
+let w=tls.conf_seal(t,secret,0,0,Bytes.of([]))
+assert tls.conf_outcome(t,w)=="10 a record with no content type"
+// a type of its own that is none (inner type 25)
+assert tls.conf_outcome(t,tls.conf_seal(t,secret,0,25,Bytes.of([1])))=="10 a record of type 25"
+// an alert of one byte, an alert of three
+assert tls.conf_outcome(t,tls.conf_seal(t,secret,0,21,Bytes.of([2])))=="50 an alert of 1 bytes"
+assert tls.conf_outcome(t,tls.conf_seal(t,secret,0,21,Bytes.of([2,40,0])))=="50 an alert of 3 bytes"
+// a fatal alert of the server
+assert tls.conf_outcome(t,tls.conf_seal(t,secret,0,21,Bytes.of([2,40])))=="peer alert 40"
+// an empty handshake record
+assert tls.conf_outcome(t,tls.conf_seal(t,secret,0,22,Bytes.of([])))=="10 an empty handshake record"
+// a record whose plaintext is over 2^14 bytes
+assert tls.conf_outcome(t,tls.conf_seal(t,secret,0,22,Bytes.of([7]*16385)))=="22 a record of 16385 bytes"
+// application data before the handshake is done
+assert tls.conf_outcome(t,tls.conf_seal(t,secret,0,23,Bytes.of([7])))=="10 application data before the handshake"
+// a record with a sequence number that is not the next one does not open
+assert tls.conf_outcome(t,tls.conf_seal(t,secret,1,22,tls.conf_ee(Bytes.of([]))))=="20 a record that does not decrypt"
+}
+test"EncryptedExtensions with a repeated extension, an ALPN not offered or garbage is refused (client)"{
+let t=tls.conf_after_hello()
+let secret=t.s_secret
+let dup=tls.ext(0,Bytes.of([]))
+assert tls.conf_outcome(t,tls.conf_seal(t,secret,0,22,tls.conf_ee(dup.plus(dup))))=="50 EncryptedExtensions"
+let alpn=tls.ext(16,tls.vec16(tls.vec8("h2".to_bytes())))
+assert tls.conf_outcome(t,tls.conf_seal(t,secret,0,22,tls.conf_ee(alpn)))=="47 an application protocol not offered"
+// a length that runs over the end
+assert tls.conf_outcome(t,tls.conf_seal(t,secret,0,22,tls.message(8,tls.unhex("0004000a00ff"))))=="50 EncryptedExtensions"
+// the honest one, then a Finished before Certificate and CertificateVerify
+var u=tls.conf_after_hello()
+let both=tls.conf_ee(Bytes.of([])).plus(tls.message(20,Bytes.of([0]*32)))
+assert tls.conf_outcome(u,tls.conf_seal(u,secret,0,22,both))=="10 handshake message 20 in state 2"
+}
+test"a Certificate with no certificates, or a CertificateVerify before it, is refused"{
+let t=tls.conf_after_hello()
+let secret=t.s_secret
+let ee=tls.conf_ee(Bytes.of([]))
+// Certificate with an empty list
+let empty=tls.message(11,Bytes.of([0,0,0,0]))
+assert tls.conf_outcome(t,tls.conf_seal(t,secret,0,22,ee.plus(empty)))=="50 Certificate"
+// Certificate that is cut short
+assert tls.conf_outcome(t,tls.conf_seal(t,secret,0,22,ee.plus(tls.message(11,Bytes.of([0,0,0,9,1])))))=="50 Certificate"
+// CertificateVerify straight after EncryptedExtensions
+assert tls.conf_outcome(t,tls.conf_seal(t,secret,0,22,ee.plus(tls.message(15,tls.unhex("04030000")))))=="10 handshake message 15 in state 2"
+}
+test"a ServerHello fed a byte at a time and a message split across two sealed records are put together"{
+var s=tls.conf_client()
+let hello=tls.conf_good_hello()
+// the ServerHello a byte at a time
+for i in 0..hello.len(){
+s.feed(hello[i..i+1])
+assert s.process().is_ok()
+}
+assert s.state==1
+// the same message in records of one byte of the message each: not needed for plain records, so the sealed flight:
+// EncryptedExtensions alone, in two records (message cut at 3 bytes)
+let ee=tls.conf_ee(Bytes.of([]))
+s.feed(tls.conf_seal(s,s.s_secret,0,22,ee[0..3]))
+assert s.process().is_ok() and s.state==1
+s.feed(tls.conf_seal(s,s.s_secret,1,22,ee[3..ee.len()]))
+assert s.process().is_ok() and s.state==2
+// a record that is not complete yet waits
+s.feed(tls.unhex("170303"))
+assert s.process().is_ok() and s.state==2
+}
+test"after the handshake: key updates, tickets, a change cipher spec and unknown messages"{
+// The client of the RFC 8448 trace, connected (see the first test of this module), then records sealed with the
+// server's application key
+var s=tls.blank_session(false,0,Bytes.of([0]*32).plus(tls.unhex("49af42ba7f7994852d713ef2784bcbcaa7911de26adc5642cb634540e7ea5005")))
+s.group=0x1d
+s.begin_client(tls.conf_client_hello())
+s.out.clear()
+s.feed(tls.unhex("160303005a020000560303a6af06a4121860dc5e6e60249cd34c95930c8ac5cb1434dac155772ed3e2692800130100002e00330024001d0020c9828876112095fe66762bdbf7c672e156d6cc253b833df1dd69b1b04e751f0f002b00020304"))
+s.feed(tls.unhex("17030302a2d1ff334a56f5bff6594a07cc87b580233f500f45e489e7f33af35edf7869fcf40aa40aa2b8ea73f848a7ca07612ef9f945cb960b4068905123ea78b111b429ba9191cd05d2a389280f526134aadc7fc78c4b729df828b5ecf7b13bd9aefb0e57f271585b8ea9bb355c7c79020716cfb9b1183ef3ab20e37d57a6b9d7477609aee6e122a4cf51427325250c7d0e509289444c9b3a648f1d71035d2ed65b0e3cdd0cbae8bf2d0b227812cbb360987255cc744110c453baa4fcd610928d809810e4b7ed1a8fd991f06aa6248204797e36a6a73b70a2559c09ead686945ba246ab66e5edd8044b4c6de3fcf2a89441ac66272fd8fb330ef8190579b3684596c960bd596eea520a56a8d650f563aad27409960dca63d3e688611ea5e22f4415cf9538d51a200c27034272968a264ed6540c84838d89f72c24461aad6d26f59ecaba9acbbb317b66d902f4f292a36ac1b639c637ce343117b659622245317b49eeda0c6258f100d7d961ffb138647e92ea330faeea6dfa31c7a84dc3bd7e1b7a6c7178af36879018e3f252107f243d243dc7339d5684c8b0378bf30244da8c87c843f5e56eb4c5e8280a2b48052cf93b16499a66db7cca71e4599426f7d461e66f99882bd89fc50800becca62d6c74116dbd2972fda1fa80f85df881edbe5a37668936b335583b599186dc5c6918a396fa48a181d6b6fa4f9d62d513afbb992f2b992f67f8afe67f76913fa388cb5630c8ca01e0c65d11c66a1e2ac4c85977b7c7a6999bbf10dc35ae69f5515614636c0b9b68c19ed2e31c0b3b66763038ebba42f3b38edc0399f3a9f23faa63978c317fc9fa66a73f60f0504de93b5b845e275592c12335ee340bbc4fddd502784016e4b3be7ef04dda49f4b440a30cb5d2af939828fd4ae3794e44f94df5a631ede42c1719bfdabf0253fe5175be898e750edc53370d2b"))
+assert s.process().is_ok()
+assert s.state==tls.CONNECTED
+s.out.clear()
+let app=s.s_secret
+// a session ticket is taken and ignored
+assert tls.conf_outcome(s,tls.conf_seal(s,app,0,22,tls.message(4,Bytes.of([0]*20))))=="ok 5"
+// a KeyUpdate that does not ask for one: the read key moves on, nothing is sent
+var u=s
+u.feed(tls.conf_seal(u,app,0,22,tls.message(24,Bytes.of([0]))))
+assert u.process().is_ok() and u.out.is_empty() and u.read_seq==0
+// a KeyUpdate that asks for one is answered with one under the old write key
+var v=s
+v.feed(tls.conf_seal(v,app,0,22,tls.message(24,Bytes.of([1]))))
+assert v.process().is_ok() and v.out.len()==1
+// a KeyUpdate with a value other than 0 or 1, or with a body of another size
+assert tls.conf_outcome(s,tls.conf_seal(s,app,0,22,tls.message(24,Bytes.of([2]))))=="50 KeyUpdate"
+assert tls.conf_outcome(s,tls.conf_seal(s,app,0,22,tls.message(24,Bytes.of([0,0]))))=="50 KeyUpdate"
+// handshake messages that do not belong after the handshake: a second server flight, a ClientHello
+assert tls.conf_outcome(s,tls.conf_seal(s,app,0,22,tls.conf_ee(Bytes.of([]))))=="10 handshake message 8 in state 5"
+assert tls.conf_outcome(s,tls.conf_seal(s,app,0,22,tls.message(1,Bytes.of([0]*4))))=="10 handshake message 1 in state 5"
+// a plain change cipher spec is not allowed once the keys are set; plain handshake and plain application data neither
+assert tls.conf_outcome(s,tls.unhex("140303000101"))=="10 a record of type 20 after the keys were set"
+// close_notify closes without an error; a fatal alert is an error; data after the alert is a refused connection
+assert tls.conf_outcome(s,tls.conf_seal(s,app,0,21,Bytes.of([1,0])))=="closed"
+assert tls.conf_outcome(s,tls.conf_seal(s,app,0,21,Bytes.of([2,80])))=="peer alert 80"
+// application data in the same record as nothing is dropped, in a record of its own it is kept
+var w=s
+w.feed(tls.conf_seal(w,app,0,23,Bytes.of([5,6,7])))
+assert w.process().is_ok() and w.app==[Bytes.of([5,6,7])]
+// a session that failed answers every later call with an error
+var x=s
+x.feed(tls.conf_seal(x,app,0,22,tls.message(24,Bytes.of([9]))))
+assert x.process().is_err()
+assert x.process()==err(tls.Err.Bad("the connection failed before"))
+}
+// ClientHello records for the server: `exts` are the extensions (each a whole extension), `suites` and `comp` are hex.
+fn conf_hello(suites:Str,comp:Str,session:Bytes,exts:List[Bytes],tail:Bytes)->Bytes{
+let body=Bytes.join_all([tls.unhex("0303"),Bytes.of([0x42]*32),tls.vec8(session),tls.vec16(tls.unhex(suites)),tls.vec8(tls.unhex(comp)),tls.vec16(Bytes.join_all(exts)),tail])
+tls.unhex("160301").plus(tls.vec16(tls.message(1,body)))
+}
+fn conf_sv()->Bytes{
+tls.ext(43,tls.vec8(tls.unhex("0304")))
+}
+fn conf_sa(list:Str)->Bytes{
+tls.ext(13,tls.vec16(tls.unhex(list)))
+}
+fn conf_ks(group:Int,key:Bytes)->Bytes{
+tls.ext(51,tls.vec16(tls.u16(group).plus(tls.vec16(key))))
+}
+fn conf_x()->Bytes{
+tls.conf_ks(0x1d,Bytes.of([9]+[0]*31))
+}
+fn conf_server()->tls.Session{
+tls.start_server(tls.Identity{chain:[],key:Bytes.of([1]*32),alpn:["h2"]},Bytes.of([5]*64))
+}
+test"a ClientHello that does not follow the rules is refused by the server with the alert of the rule"{
+let s=tls.conf_server()
+let sv=tls.conf_sv()
+let sa=tls.conf_sa("0403")
+let x=tls.conf_x()
+let nob=Bytes.of([])
+// compression: [0,1], [1], and none
+assert tls.conf_outcome(s,tls.conf_hello("1301","0001",nob,[sv,sa,x],nob))=="47 a ClientHello with a session id over 32 bytes or compression"
+assert tls.conf_outcome(s,tls.conf_hello("1301","01",nob,[sv,sa,x],nob))=="47 a ClientHello with a session id over 32 bytes or compression"
+assert tls.conf_outcome(s,tls.conf_hello("1301","",nob,[sv,sa,x],nob))=="47 a ClientHello with a session id over 32 bytes or compression"
+// a session id of 33 bytes
+assert tls.conf_outcome(s,tls.conf_hello("1301","00",Bytes.of([1]*33),[sv,sa,x],nob))=="47 a ClientHello with a session id over 32 bytes or compression"
+// bytes after the extensions, and a repeated extension
+assert tls.conf_outcome(s,tls.conf_hello("1301","00",nob,[sv,sa,x],Bytes.of([0])))=="50 ClientHello"
+assert tls.conf_outcome(s,tls.conf_hello("1301","00",nob,[sv,sa,x,sa],nob))=="50 ClientHello"
+assert tls.conf_outcome(s,tls.conf_hello("1301","00",nob,[sv,sv,sa,x],nob))=="50 ClientHello"
+// an extension that runs over the end, and a cut suite list
+assert tls.conf_outcome(s,tls.conf_hello("1301","00",nob,[sv,sa,tls.unhex("0033000a00")],nob))=="50 ClientHello"
+// no supported_versions, or one without TLS 1.3
+assert tls.conf_outcome(s,tls.conf_hello("1301","00",nob,[sa,x],nob))=="70 a client without TLS 1.3"
+assert tls.conf_outcome(s,tls.conf_hello("1301","00",nob,[tls.ext(43,tls.vec8(tls.unhex("0303"))),sa,x],nob))=="70 a client without TLS 1.3"
+// a suite of TLS 1.2 only
+assert tls.conf_outcome(s,tls.conf_hello("c02f","00",nob,[sv,sa,x],nob))=="40 no cipher suite in common"
+assert tls.conf_outcome(s,tls.conf_hello("","00",nob,[sv,sa,x],nob))=="40 no cipher suite in common"
+// signature_algorithms missing, without ecdsa_secp256r1_sha256, or with its two bytes spread over two entries
+assert tls.conf_outcome(s,tls.conf_hello("1301","00",nob,[sv,x],nob))=="109 a ClientHello without signature_algorithms"
+assert tls.conf_outcome(s,tls.conf_hello("1301","00",nob,[sv,tls.conf_sa("0804"),x],nob))=="40 a client without ecdsa_secp256r1_sha256"
+assert tls.conf_outcome(s,tls.conf_hello("1301","00",nob,[sv,tls.conf_sa("08040301"),x],nob))=="40 a client without ecdsa_secp256r1_sha256"
+// key_share missing, only a group the server has not, a cut list
+assert tls.conf_outcome(s,tls.conf_hello("1301","00",nob,[sv,sa],nob))=="109 a ClientHello without key_share"
+assert tls.conf_outcome(s,tls.conf_hello("1301","00",nob,[sv,sa,tls.conf_ks(0x18,Bytes.of([4]*97))],nob))=="40 no key share for X25519 or P-256"
+assert tls.conf_outcome(s,tls.conf_hello("1301","00",nob,[sv,sa,tls.ext(51,tls.unhex("0004001d00ff"))],nob))=="50 the key_share of a ClientHello"
+}
+test"a ClientHello with a bad key share is refused before anything is signed"{
+let s=tls.conf_server()
+let sv=tls.conf_sv()
+let sa=tls.conf_sa("0403")
+let nob=Bytes.of([])
+// X25519 of 31 bytes, and of the point zero, which is of low order
+assert tls.conf_outcome(s,tls.conf_hello("1301","00",nob,[sv,sa,tls.conf_ks(0x1d,Bytes.of([9]*31))],nob))=="47 an X25519 share"
+assert tls.conf_outcome(s,tls.conf_hello("1301","00",nob,[sv,sa,tls.conf_ks(0x1d,Bytes.of([0]*32))],nob))=="47 an X25519 share"
+// P-256: a point that is not on the curve, and one that is not even a point
+assert tls.conf_outcome(s,tls.conf_hello("1301","00",nob,[sv,sa,tls.conf_ks(0x17,Bytes.of([4]+[1]*64))],nob))=="47 a P-256 share"
+assert tls.conf_outcome(s,tls.conf_hello("1301","00",nob,[sv,sa,tls.conf_ks(0x17,Bytes.of([2]+[1]*32))],nob))=="47 a P-256 share"
+}
+test"ALPN: no protocol in common is refused, and a ClientHello in many records or many pieces is put together first"{
+let s=tls.conf_server()
+let sv=tls.conf_sv()
+let sa=tls.conf_sa("0403")
+let nob=Bytes.of([])
+let alpn=tls.ext(16,tls.vec16(tls.vec8("http/1.1".to_bytes())))
+let rec=tls.conf_hello("1301","00",nob,[sv,sa,tls.conf_x(),alpn],nob)
+assert tls.conf_outcome(s,rec)=="120 no application protocol in common"
+// the same hello cut into handshake records of 7 bytes
+let msg=rec[5..rec.len()]
+var split:List[Bytes]=[]
+var at=0
+while at<msg.len(){
+let to=(at+7).min(msg.len())
+split.push(tls.unhex("160301").plus(tls.vec16(msg[at..to])))
+at=to
+}
+assert tls.conf_outcome(s,Bytes.join_all(split))=="120 no application protocol in common"
+// and fed a byte at a time
+var t=tls.conf_server()
+var i=0
+var last=""
+while i<rec.len(){
+t.feed(rec[i..i+1])
+match t.process(){
+ok(_)=>{}
+err(tls.Err.Bad(why))=>{
+last="{tls.conf_alert(t)} {why}"
+}
+err(_)=>{}
+}
+i+=1
+}
+assert last=="120 no application protocol in common"
+}
+test"records the server does not accept before a ClientHello"{
+let s=tls.conf_server()
+assert tls.conf_outcome(s,tls.unhex("170303000101"))=="10 application data before the handshake"
+assert tls.conf_outcome(s,tls.unhex("160303000414000000"))=="10 handshake message 20 in state 10"
+assert tls.conf_outcome(s,tls.unhex("180303000100"))=="10 bytes that are not a TLS record"
+assert tls.conf_outcome(s,tls.unhex("1603034101"))=="22 a record of 16641 bytes"
+assert tls.conf_outcome(s,tls.unhex("1603010000"))=="10 an empty handshake record"
+// the change cipher spec of a middlebox-compatible client is skipped, anywhere before the keys
+assert tls.conf_outcome(s,tls.unhex("140303000101"))=="ok 10"
+// a fatal alert, a warning that is not a close, a close_notify, a cut alert
+assert tls.conf_outcome(s,tls.unhex("1503030002022a"))=="peer alert 42"
+assert tls.conf_outcome(s,tls.unhex("15030300020100"))=="closed"
+assert tls.conf_outcome(s,tls.unhex("150303000101"))=="50 an alert of 1 bytes"
+}

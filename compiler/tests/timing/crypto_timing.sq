@@ -1,0 +1,250 @@
+// A timing test of the secret-dependent code of `std.crypto` (6.4), after dudect: two classes of secret input (a fixed
+// pattern against random ones), measured in an interleaved random order, the slowest tenth of each class dropped, and
+// Welch's t statistic of the two means. A function whose time follows its secret shows a statistic far from 0; the
+// limit here is 10 (dudect's own is 4.5 for a stricter machine), the test is repeated up to five times because a loaded
+// computer makes the odd run look bad, and a deliberately leaky comparison must be detected or the test proves nothing.
+// This finds the time of a computation depending on the secret (branches, early exits, variable-time instructions); it
+// cannot see which cache line a table lookup touches (the lookups with secret indexes are gone from AES and GHASH, by
+// construction: see the comment at the head of `std/crypto.sq`), and no run proves the absence of a leak.
+use std.crypto
+use std.time
+struct Rng{
+s:Int
+}
+impl Rng{
+fn next(mut self)->Int{
+self.s=self.s.wrap_mul(6364136223846793005).wrap_add(1442695040888963407)
+(self.s>>20)&0xffffffffff
+}
+fn bytes(mut self,n:Int)->Bytes{
+var out:List[Int]=List.with_capacity(n)
+for _i in 0..n{
+out.push(self.next()&255)
+}
+Bytes.of(out)
+}
+}
+// The mean of the fastest nine tenths, and the sum of squares about it, as Floats.
+fn crop(x:List[Int])->List[Int]{
+let s=x.sorted()
+s[0..s.len()*9/10]
+}
+fn mean(x:List[Int])->Float{
+var sum=0
+for v in x{
+sum+=v
+}
+sum.to[Float]()/x.len().to[Float]()
+}
+fn variance(x:List[Int],m:Float)->Float{
+var v=0.0
+for a in x{
+let d=a.to[Float]()-m
+v+=d*d
+}
+v/(x.len()-1).to[Float]()
+}
+// |t| of the two samples.
+fn welch(a:List[Int],b:List[Int])->Float{
+let ca=crop(a)
+let cb=crop(b)
+let ma=mean(ca)
+let mb=mean(cb)
+let va=variance(ca,ma)
+let vb=variance(cb,mb)
+let t=(ma-mb)/(va/ca.len().to[Float]()+vb/cb.len().to[Float]()+1e-9).sqrt()
+if t<0.0{
+-t
+}else{
+t
+}
+}
+// One round: `n` inputs of each class, `make(class, random)` builds one, `run(input)` is timed (a batch of calls).
+fn measure(n:Int,seed:Int,make:|Int,Int|->Bytes,run:|Bytes|->Int)->Float{
+var r=Rng{s:seed}
+var inputs:List[Bytes]=[]
+var classes:List[Int]=[]
+for _i in 0..2*n{
+let c=r.next()&1
+classes.push(c)
+inputs.push(make(c,r.next()))
+}
+var a:List[Int]=[]
+var b:List[Int]=[]
+var sink=0
+for i in 0..2*n{
+let t0=time.now()
+sink+=run(inputs[i])
+let d=time.now().since(t0).nanos()
+if classes[i]==0{
+a.push(d)
+}else{
+b.push(d)
+}
+}
+if sink==1234567891234{
+print("")
+}
+welch(a,b)
+}
+// Whether the case passes (`|t| < 10` in one of five tries) or, for the control, shows a leak (`|t| > 10` in all).
+fn passes(n:Int,make:|Int,Int|->Bytes,run:|Bytes|->Int)->Bool{
+for attempt in 0..5{
+if measure(n,12345+attempt,make,run)<10.0{
+return true
+}
+}
+false
+}
+fn fixed_or_random(c:Int,r:Int,n:Int,fixed:Int)->Bytes{
+if c==0{
+Bytes.of([fixed]*n)
+}else{
+var g=Rng{s:r}
+g.bytes(n)
+}
+}
+fn leaky_equal(a:Bytes,b:Bytes)->Bool{
+for i in 0..a.len(){
+if a[i]!=b[i]{
+return false
+}
+}
+true
+}
+fn report(name:Str,ok:Bool){
+print("{name}: {if ok{"no leak seen"}else{"LEAK"}}")
+}
+fn main(){
+let nonce=Bytes.of([7]*12)
+let aad=Bytes.of([1,2,3])
+let a128=crypto.aead(crypto.Cipher.Aes128Gcm,Bytes.of([0x11]*16))
+let a256=crypto.aead(crypto.Cipher.Aes256Gcm,Bytes.of([0x22]*32))
+let cha=crypto.aead(crypto.Cipher.ChaCha20Poly1305,Bytes.of([0x33]*32))
+let zero_block=Bytes.of([0]*16)
+// AES: the key (the key schedule and the encryption), 16 and 32 bytes
+report("aes-128 key",passes(300,|c,r|fixed_or_random(c,r,16,0),|k|{
+var s=0
+for _i in 0..4{
+s+=crypto.aes_encrypt(k,zero_block)[0]
+}
+s
+}))
+report("aes-256 key",passes(300,|c,r|fixed_or_random(c,r,32,255),|k|{
+var s=0
+for _i in 0..4{
+s+=crypto.aes_encrypt(k,zero_block)[0]
+}
+s
+}))
+// the data: GCM encryption of 160 bytes, a block cipher and GHASH, with a fixed key
+report("aes-128-gcm data",passes(300,|c,r|fixed_or_random(c,r,160,0),|p|{
+var s=0
+for _i in 0..2{
+s+=a128.seal(nonce,aad,p)[0]
+}
+s
+}))
+report("aes-256-gcm data",passes(300,|c,r|fixed_or_random(c,r,160,255),|p|{
+var s=0
+for _i in 0..2{
+s+=a256.seal(nonce,aad,p)[0]
+}
+s
+}))
+// GCM opening of a message whose tag is wrong in the first byte against one wrong in the last (the tag comparison: a
+// message that opens runs the decryption too, which the attacker sees anyway, so both classes are refused)
+let sealed=a128.seal(nonce,aad,Bytes.of([5]*64))
+report("aes-128-gcm tag check",passes(300,|c,r|{
+var l=sealed.to_list()
+let at=if c==0{l.len()-16}else{l.len()-1}
+l[at]=l[at]^(1<<(r%8))
+Bytes.of(l)
+},|s|{
+var n=0
+for _i in 0..4{
+if a128.open(nonce,aad,s).is_some(){
+n+=1
+}
+}
+n
+}))
+report("chacha20-poly1305 data",passes(300,|c,r|fixed_or_random(c,r,160,0),|p|{
+var s=0
+for _i in 0..4{
+s+=cha.seal(nonce,aad,p)[0]
+}
+s
+}))
+// X25519: the scalar
+report("x25519 scalar",passes(120,|c,r|fixed_or_random(c,r,32,0),|k|crypto.x25519(k,Bytes.of([9]+[0]*31))[0]))
+report("x25519 scalar of ones",passes(120,|c,r|fixed_or_random(c,r,32,255),|k|crypto.x25519(k,Bytes.of([9]+[0]*31))[0]))
+// P-256: the private key of an ECDH and of a signature, the secret nonce inside the signature included
+let peer=crypto.ecdsa_public(crypto.Curve.P256,Bytes.of([0]*31+[7]))
+report("p256 ecdh key",passes(100,|c,r|{
+if c==0{
+Bytes.of([0]*31+[1])
+}else{
+var g=Rng{s:r}
+let mut_key=g.bytes(32)
+var l=mut_key.to_list()
+l[0]=l[0]&0x7f
+Bytes.of(l)
+}
+},|k|{
+match crypto.ecdh(crypto.Curve.P256,k,peer){
+some(z)=>z[0]
+none=>0
+}
+}))
+let digest=crypto.sha256(Bytes.of([1,2,3]))
+report("p256 ecdsa sign key",passes(100,|c,r|{
+if c==0{
+Bytes.of([0]*31+[1])
+}else{
+var g=Rng{s:r}
+var l=g.bytes(32).to_list()
+l[0]=l[0]&0x7f
+Bytes.of(l)
+}
+},|k|crypto.ecdsa_sign(crypto.Curve.P256,crypto.Hash.Sha256,k,digest)[8]))
+// the comparison of MACs and tags: equal against different at the first byte
+report("crypto.equal",passes(400,|c,r|{
+let a=Bytes.of([r&255]*600)
+if c==0{
+a.plus(a)
+}else{
+var l=a.to_list()
+l[0]=l[0]^1
+Bytes.of(l).plus(a)
+}
+},|ab|{
+var n=0
+for _i in 0..20{
+if crypto.equal(ab[0..600],ab[600..1200]){
+n+=1
+}
+}
+n
+}))
+// the control: a comparison that stops at the first difference must be seen
+let control=passes(400,|c,r|{
+let a=Bytes.of([r&255]*600)
+if c==0{
+a.plus(a)
+}else{
+var l=a.to_list()
+l[0]=l[0]^1
+Bytes.of(l).plus(a)
+}
+},|ab|{
+var n=0
+for _i in 0..20{
+if leaky_equal(ab[0..600],ab[600..1200]){
+n+=1
+}
+}
+n
+})
+print("control, an early exit: {if control{"NOT DETECTED"}else{"detected"}}")
+}

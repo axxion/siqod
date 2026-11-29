@@ -1445,6 +1445,29 @@ fn crypto_primitives_match_their_test_vectors() {
     assert_eq!(out.replace("\r\n", "\n"), include_str!("slow/crypto.out").replace("\r\n", "\n"));
 }
 
+/// `std.crypto` at the edges (6.4), in the categories of the Wycheproof vectors: hashes and HMAC at the edges of
+/// blocks, HKDF to 255 digests, ChaCha20, Poly1305's reduction, AEAD at every length with every bit flipped, AES, X25519
+/// with low-order and non-canonical points, ECDSA with malformed DER, out-of-range r and s and bad keys, ECDH with
+/// invalid points, RSA PKCS #1 and PSS with damaged padding (2049-bit moduli, a forged e = 3 signature). The vectors are
+/// made by `slow/crypto_edge_gen.py` from OpenSSL and small references, not taken from the Wycheproof files.
+#[test]
+fn crypto_edge_cases_match_independent_implementations() {
+    let (code, out, err) = run("crypto-edge", include_str!("slow/crypto_edge.sq"));
+    assert_eq!((code, err.as_str()), (0, ""), "native run failed");
+    assert_eq!(out.replace("\r\n", "\n"), include_str!("slow/crypto_edge.out").replace("\r\n", "\n"));
+}
+
+/// A timing test of the secret-dependent code of `std.crypto` (6.4, after dudect): AES keys and data, GCM's tag check,
+/// ChaCha20-Poly1305, X25519 and P-256 scalars and `crypto.equal`, a fixed secret against random ones in an interleaved
+/// order, Welch's t after dropping the slowest tenth, up to five tries each; a comparison that stops at the first
+/// difference must be detected, or the test shows nothing. It cannot see which cache line a lookup touches.
+#[test]
+fn crypto_timing_does_not_follow_the_secret() {
+    let (code, out, err) = run("crypto-timing", include_str!("timing/crypto_timing.sq"));
+    assert_eq!((code, err.as_str()), (0, ""), "native run failed");
+    assert_eq!(out.replace("\r\n", "\n"), include_str!("timing/crypto_timing.out").replace("\r\n", "\n"));
+}
+
 /// The system interface of TLS: random bytes, the wall clock and the root store, natively and on
 /// the interpreter.
 #[test]

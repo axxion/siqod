@@ -1,8 +1,11 @@
 // Cryptography for TLS, in Siqod: SHA-256, SHA-384 and SHA-512, HMAC and HKDF, X25519,
 // ChaCha20-Poly1305 and AES-GCM, and the verification of ECDSA (P-256, P-384) and RSA
 // (PKCS #1 v1.5, PSS) signatures; ECDSA signing with nonces derived from the key and the message
-// (RFC 6979). Secret data is handled in constant time (no branches or indexes on it) except by
-// AES, whose tables are indexed by secret bytes.
+// (RFC 6979). Secret data is handled in constant time (no branches or indexes on it): AES works on bit
+// planes with the S-box as a circuit and GHASH multiplies with 64-bit products, neither reads a table at
+// an index that depends on the key or the data. Written here and not audited by anyone else; the checks
+// are in `compiler/tests/slow` (test vectors from independent implementations, malformed inputs, a
+// timing test).
 /// A hash function.
 @derive(Eq,Show)
 pub enum Hash{
@@ -448,20 +451,19 @@ Aes256Gcm=>32
 pub struct Aead{
 priv alg:crypto.Cipher
 priv key:Bytes
-// AES: the round keys, the tables (4 x 256 words, then the S-box) and the GHASH table.
+// AES: the round keys as bit planes and the values `gmul` uses of the hash key.
 priv rk:List[Int]
-priv te:List[Int]
 priv gh:List[Int]
 }
 /// The cipher `alg` with `key` (of `alg.key_size()` bytes).
 pub fn aead(alg:crypto.Cipher,key:Bytes)->crypto.Aead{
 if alg==crypto.Cipher.ChaCha20Poly1305{
-return crypto.Aead{alg:alg,key:key,rk:[],te:[],gh:[]}
+return crypto.Aead{alg:alg,key:key,rk:[],gh:[]}
 }
-let te=crypto.aes_tables()
-let rk=crypto.aes_expand(key,te)
-let zero=crypto.aes_block(rk,te,0,0,0,0)
-crypto.Aead{alg:alg,key:key,rk:rk,te:te,gh:crypto.ghash_table(zero)}
+let rk=crypto.aes_keys(key)
+let z=crypto.aes_ct4(rk,[0]*64)
+let zb=Bytes.of(z[0..16])
+crypto.Aead{alg:alg,key:key,rk:rk,gh:crypto.ghash_key(crypto.be64(zb,0),crypto.be64(zb,8))}
 }
 impl crypto.Aead{
 /// `plain` encrypted, then the 16-byte tag over it and `aad`.
@@ -773,43 +775,234 @@ fn be32(b:Bytes,at:Int)->Int{
 fn be64(b:Bytes,at:Int)->Int{
 (b[at]<<56)|(b[at+1]<<48)|(b[at+2]<<40)|(b[at+3]<<32)|(b[at+4]<<24)|(b[at+5]<<16)|(b[at+6]<<8)|b[at+7]
 }
-// AES: the four encryption tables, then the S-box (1024 to 1279).
-fn aes_tables()->List[Int]{
-// The S-box from inverses in GF(2^8), walking the powers of the generator 3 and of its inverse.
-var sbox=[0]*256
-var p=1
-var q=1
-loop{
-p=(p^(p<<1)^(if(p&128)!=0{0x1b}else{0}))&255
-q=q^(q<<1)
-q=q^(q<<2)
-q=q^(q<<4)
-q=q&255
-if(q&128)!=0{
-q=q^0x09
+// AES without tables or branches on data: the state is eight bit planes (plane j holds bit j of every
+// byte of up to four blocks, 16 bits to a block, byte i of a block at bit i of its lane), the S-box is the
+// circuit of Boyar and Peralta (113 gates, checked against the table on all 256 inputs), and no memory is
+// indexed and no branch taken by a key or data byte, so the time does not depend on them.
+fn sbox_planes(p:List[Int])->List[Int]{
+let u0=p[7]
+let u1=p[6]
+let u2=p[5]
+let u3=p[4]
+let u4=p[3]
+let u5=p[2]
+let u6=p[1]
+let u7=p[0]
+let t1=u0^u3
+let t2=u0^u5
+let t3=u0^u6
+let t4=u3^u5
+let t5=u4^u6
+let t6=t1^t5
+let t7=u1^u2
+let t8=u7^t6
+let t9=u7^t7
+let t10=t6^t7
+let t11=u1^u5
+let t12=u2^u5
+let t13=t3^t4
+let t14=t6^t11
+let t15=t5^t11
+let t16=t5^t12
+let t17=t9^t16
+let t18=u3^u7
+let t19=t7^t18
+let t20=t1^t19
+let t21=u6^u7
+let t22=t7^t21
+let t23=t2^t22
+let t24=t2^t10
+let t25=t20^t17
+let t26=t3^t16
+let t27=t1^t12
+let m1=t13&t6
+let m2=t23&t8
+let m3=t14^m1
+let m4=t19&u7
+let m5=m4^m1
+let m6=t3&t16
+let m7=t22&t9
+let m8=t26^m6
+let m9=t20&t17
+let m10=m9^m6
+let m11=t1&t15
+let m12=t4&t27
+let m13=m12^m11
+let m14=t2&t10
+let m15=m14^m11
+let m16=m3^m2
+let m17=m5^t24
+let m18=m8^m7
+let m19=m10^m15
+let m20=m16^m13
+let m21=m17^m15
+let m22=m18^m13
+let m23=m19^t25
+let m24=m22^m23
+let m25=m22&m20
+let m26=m21^m25
+let m27=m20^m21
+let m28=m23^m25
+let m29=m28&m27
+let m30=m26&m24
+let m31=m20&m23
+let m32=m27&m31
+let m33=m27^m25
+let m34=m21&m22
+let m35=m24&m34
+let m36=m24^m25
+let m37=m21^m29
+let m38=m32^m33
+let m39=m23^m30
+let m40=m35^m36
+let m41=m38^m40
+let m42=m37^m39
+let m43=m37^m38
+let m44=m39^m40
+let m45=m42^m41
+let m46=m44&t6
+let m47=m40&t8
+let m48=m39&u7
+let m49=m43&t16
+let m50=m38&t9
+let m51=m37&t17
+let m52=m42&t15
+let m53=m45&t27
+let m54=m41&t10
+let m55=m44&t13
+let m56=m40&t23
+let m57=m39&t19
+let m58=m43&t3
+let m59=m38&t22
+let m60=m37&t20
+let m61=m42&t1
+let m62=m45&t4
+let m63=m41&t2
+let l0=m61^m62
+let l1=m50^m56
+let l2=m46^m48
+let l3=m47^m55
+let l4=m54^m58
+let l5=m49^m61
+let l6=m62^l5
+let l7=m46^l3
+let l8=m51^m59
+let l9=m52^m53
+let l10=m53^l4
+let l11=m60^l2
+let l12=m48^m51
+let l13=m50^l0
+let l14=m52^m61
+let l15=m55^l1
+let l16=m56^l0
+let l17=m57^l1
+let l18=m58^l8
+let l19=m63^l4
+let l20=l0^l1
+let l21=l1^l7
+let l22=l3^l12
+let l23=l18^l2
+let l24=l15^l9
+let l25=l6^l10
+let l26=l7^l9
+let l27=l8^l10
+let l28=l11^l14
+let l29=l11^l17
+let s0=l6^l24
+let s1=~(l16^l26)
+let s2=~(l19^l28)
+let s3=l6^l21
+let s4=l20^l22
+let s5=l25^l29
+let s6=~(l13^l27)
+let s7=~(l6^l23)
+[s7,s6,s5,s4,s3,s2,s1,s0]
 }
-let x=q^((q<<1)|(q>>7))^((q<<2)|(q>>6))^((q<<3)|(q>>5))^((q<<4)|(q>>4))
-sbox[p]=(x^0x63)&255
-if p==1{
-break
+// ShiftRows: byte i = 4 column + row, so row r turns right by 4 r bits inside each 16-bit lane.
+fn shift_rows(p:List[Int])->List[Int]{
+var out:List[Int]=List.with_capacity(8)
+for x in p{
+let a=x&0x1111111111111111
+let b=x&0x2222222222222222
+let c=x&0x4444444444444444
+let d=x&~0x7777777777777777
+out.push(a|((b>>4)&0x0fff0fff0fff0fff)|((b<<12)&~0x0fff0fff0fff0fff)|((c>>8)&0x00ff00ff00ff00ff)|((c<<8)&~0x00ff00ff00ff00ff)|((d>>12)&0x000f000f000f000f)|((d<<4)&~0x000f000f000f000f))
+}
+out
+}
+// MixColumns: `2 a + 3 a1 + a2 + a3` as `2 (a + a1) + a1 + a2 + a3`, where `ak` is the column turned by k rows.
+fn mix_columns(p:List[Int])->List[Int]{
+var r1:List[Int]=List.with_capacity(8)
+var r2:List[Int]=List.with_capacity(8)
+var r3:List[Int]=List.with_capacity(8)
+for x in p{
+r1.push(((x>>1)&0x7777777777777777)|((x<<3)&~0x7777777777777777))
+r2.push(((x>>2)&0x3333333333333333)|((x<<2)&~0x3333333333333333))
+r3.push(((x>>3)&0x1111111111111111)|((x<<1)&~0x1111111111111111))
+}
+var t:List[Int]=List.with_capacity(8)
+for j in 0..8{
+t.push(p[j]^r1[j])
+}
+let xt=[t[7],t[0]^t[7],t[1],t[2]^t[7],t[3]^t[7],t[4],t[5],t[6]]
+var out:List[Int]=List.with_capacity(8)
+for j in 0..8{
+out.push(xt[j]^r1[j]^r2[j]^r3[j])
+}
+out
+}
+// The 64 bytes `b` (four blocks) as eight planes, and back.
+fn to_planes(b:List[Int])->List[Int]{
+var p0=0
+var p1=0
+var p2=0
+var p3=0
+var p4=0
+var p5=0
+var p6=0
+var p7=0
+for k in 0..64{
+let v=b[k]
+p0=p0|((v&1)<<k)
+p1=p1|(((v>>1)&1)<<k)
+p2=p2|(((v>>2)&1)<<k)
+p3=p3|(((v>>3)&1)<<k)
+p4=p4|(((v>>4)&1)<<k)
+p5=p5|(((v>>5)&1)<<k)
+p6=p6|(((v>>6)&1)<<k)
+p7=p7|(((v>>7)&1)<<k)
+}
+[p0,p1,p2,p3,p4,p5,p6,p7]
+}
+fn from_planes(p:List[Int])->List[Int]{
+var out:List[Int]=List.with_capacity(64)
+for k in 0..64{
+out.push(((p[0]>>k)&1)|(((p[1]>>k)&1)<<1)|(((p[2]>>k)&1)<<2)|(((p[3]>>k)&1)<<3)|(((p[4]>>k)&1)<<4)|(((p[5]>>k)&1)<<5)|(((p[6]>>k)&1)<<6)|(((p[7]>>k)&1)<<7))
+}
+out
+}
+// The S-box of the four bytes of `t`.
+fn sub_word(t:Int)->Int{
+var p=[0]*8
+for k in 0..4{
+let v=(t>>(24-8*k))&255
+for j in 0..8{
+p[j]=p[j]|(((v>>j)&1)<<k)
 }
 }
-sbox[0]=0x63
-var te=[0]*1280
-for i in 0..256{
-let s=sbox[i]
-let s2=((s<<1)^(if(s&128)!=0{0x11b}else{0}))&255
-let w=(s2<<24)|(s<<16)|(s<<8)|(s2^s)
-te[i]=w
-te[256+i]=((w>>8)|(w<<24))&crypto.M32
-te[512+i]=((w>>16)|(w<<16))&crypto.M32
-te[768+i]=((w>>24)|(w<<8))&crypto.M32
-te[1024+i]=s
+let s=crypto.sbox_planes(p)
+var out=0
+for k in 0..4{
+var v=0
+for j in 0..8{
+v=v|(((s[j]>>k)&1)<<j)
 }
-te
+out=out|(v<<(24-8*k))
 }
-// The round keys of a 16- or 32-byte AES key.
-fn aes_expand(key:Bytes,te:List[Int])->List[Int]{
+out
+}
+// The round keys of a 16-, 24- or 32-byte AES key, as planes: eight words for each round key, the same in all four lanes.
+fn aes_keys(key:Bytes)->List[Int]{
 let nk=key.len()/4
 let total=4*(nk+7)
 var w:List[Int]=List.with_capacity(total)
@@ -821,75 +1014,76 @@ for i in nk..total{
 var t=w[i-1]
 if i%nk==0{
 t=((t<<8)|(t>>24))&crypto.M32
-t=crypto.sub_word(t,te)^(rcon<<24)
+t=crypto.sub_word(t)^(rcon<<24)
 rcon=((rcon<<1)^(if(rcon&128)!=0{0x11b}else{0}))&255
 }else if nk>6 and i%nk==4{
-t=crypto.sub_word(t,te)
+t=crypto.sub_word(t)
 }
 w.push(w[i-nk]^t)
 }
-w
+var rk:List[Int]=List.with_capacity(2*total)
+for r in 0..total/4{
+var four:List[Int]=List.with_capacity(64)
+for _c in 0..4{
+for c in 0..4{
+for b in 0..4{
+four.push((w[4*r+c]>>(24-8*b))&255)
 }
-fn sub_word(t:Int,te:List[Int])->Int{
-(te[1024+(t>>24)]<<24)|(te[1024+((t>>16)&255)]<<16)|(te[1024+((t>>8)&255)]<<8)|te[1024+(t&255)]
 }
-// The AES encryption of the block of the big-endian words `a`, `b`, `c`, `d`, as four words.
-fn aes_block(rk:List[Int],te:List[Int],a:Int,b:Int,c:Int,d:Int)->(Int,Int,Int,Int){
-var s0=a^rk[0]
-var s1=b^rk[1]
-var s2=c^rk[2]
-var s3=d^rk[3]
-let rounds=rk.len()/4-1
+}
+rk=rk+crypto.to_planes(four)
+}
+rk
+}
+// The AES encryption of the 64 bytes `input`, four blocks, with the round keys `rk`.
+fn aes_ct4(rk:List[Int],input:List[Int])->List[Int]{
+let rounds=rk.len()/8-1
+var s=crypto.to_planes(input)
+for j in 0..8{
+s[j]=s[j]^rk[j]
+}
 for r in 1..rounds{
-let k=4*r
-let t0=te[s0>>24]^te[256+((s1>>16)&255)]^te[512+((s2>>8)&255)]^te[768+(s3&255)]^rk[k]
-let t1=te[s1>>24]^te[256+((s2>>16)&255)]^te[512+((s3>>8)&255)]^te[768+(s0&255)]^rk[k+1]
-let t2=te[s2>>24]^te[256+((s3>>16)&255)]^te[512+((s0>>8)&255)]^te[768+(s1&255)]^rk[k+2]
-let t3=te[s3>>24]^te[256+((s0>>16)&255)]^te[512+((s1>>8)&255)]^te[768+(s2&255)]^rk[k+3]
-s0=t0
-s1=t1
-s2=t2
-s3=t3
+s=crypto.mix_columns(crypto.shift_rows(crypto.sbox_planes(s)))
+for j in 0..8{
+s[j]=s[j]^rk[8*r+j]
 }
-let k=4*rounds
-let o0=((te[1024+(s0>>24)]<<24)|(te[1024+((s1>>16)&255)]<<16)|(te[1024+((s2>>8)&255)]<<8)|te[1024+(s3&255)])^rk[k]
-let o1=((te[1024+(s1>>24)]<<24)|(te[1024+((s2>>16)&255)]<<16)|(te[1024+((s3>>8)&255)]<<8)|te[1024+(s0&255)])^rk[k+1]
-let o2=((te[1024+(s2>>24)]<<24)|(te[1024+((s3>>16)&255)]<<16)|(te[1024+((s0>>8)&255)]<<8)|te[1024+(s1&255)])^rk[k+2]
-let o3=((te[1024+(s3>>24)]<<24)|(te[1024+((s0>>16)&255)]<<16)|(te[1024+((s1>>8)&255)]<<8)|te[1024+(s2&255)])^rk[k+3]
-(o0,o1,o2,o3)
 }
-/// AES (FIPS 197) of one 16-byte block with a 16- or 32-byte key.
+s=crypto.shift_rows(crypto.sbox_planes(s))
+for j in 0..8{
+s[j]=s[j]^rk[8*rounds+j]
+}
+crypto.from_planes(s)
+}
+/// AES (FIPS 197) of one 16-byte block with a 16-, 24- or 32-byte key.
 pub fn aes_encrypt(key:Bytes,block:Bytes)->Bytes{
-let te=crypto.aes_tables()
-let rk=crypto.aes_expand(key,te)
-let(a,b,c,d)=crypto.aes_block(rk,te,crypto.be32(block,0),crypto.be32(block,4),crypto.be32(block,8),crypto.be32(block,12))
-var out:List[Int]=List.with_capacity(16)
-for w in[a,b,c,d]{
-out.push(w>>24)
-out.push((w>>16)&255)
-out.push((w>>8)&255)
-out.push(w&255)
+let rk=crypto.aes_keys(key)
+let out=crypto.aes_ct4(rk,block.to_list()+[0]*48)
+Bytes.of(out[0..16])
 }
-Bytes.of(out)
-}
-// GCM counter mode from the counter block after J0 (the 12-byte nonce, then 2).
+// GCM counter mode from the counter block after J0 (the 12-byte nonce, then 2), four blocks at a time.
 fn gcm_ctr(k:crypto.Aead,nonce:Bytes,data:Bytes)->Bytes{
-let n0=crypto.be32(nonce,0)
-let n1=crypto.be32(nonce,4)
-let n2=crypto.be32(nonce,8)
+let nb=nonce.to_list()
 let n=data.len()
 var out:List[Int]=List.with_capacity(n)
 var base=0
 var ctr=2
 while base<n{
-let(a,b,c,d)=crypto.aes_block(k.rk,k.te,n0,n1,n2,ctr&crypto.M32)
-let ks=[a,b,c,d]
-let end=(n-base).min(16)
-for i in 0..end{
-out.push(data[base+i]^((ks[i>>2]>>(24-8*(i&3)))&255))
+var input:List[Int]=List.with_capacity(64)
+for b in 0..4{
+let c=(ctr+b)&crypto.M32
+input=input+nb
+input.push(c>>24)
+input.push((c>>16)&255)
+input.push((c>>8)&255)
+input.push(c&255)
 }
-base+=16
-ctr+=1
+let ks=crypto.aes_ct4(k.rk,input)
+let end=(n-base).min(64)
+for i in 0..end{
+out.push(data[base+i]^ks[i])
+}
+base+=64
+ctr+=4
 }
 Bytes.of(out)
 }
@@ -897,21 +1091,28 @@ Bytes.of(out)
 fn gcm_tag(k:crypto.Aead,nonce:Bytes,aad:Bytes,ct:Bytes)->Bytes{
 let(ah,al)=crypto.ghash(k.gh,0,0,aad)
 let(ch,cl)=crypto.ghash(k.gh,ah,al,ct)
-let(h,l)=crypto.gmult(k.gh,ch^(aad.len()*8),cl^(ct.len()*8))
-let(a,b,c,d)=crypto.aes_block(k.rk,k.te,crypto.be32(nonce,0),crypto.be32(nonce,4),crypto.be32(nonce,8),1)
-let th=h^((a<<32)|b)
-let tl=l^((c<<32)|d)
+let(h,l)=crypto.gmul(k.gh,ch^(aad.len()*8),cl^(ct.len()*8))
+let j0=crypto.aes_ct4(k.rk,nonce.to_list()+[0,0,0,1]+[0]*48)
+let g=crypto.be_bytes(h,l)
 var out:List[Int]=List.with_capacity(16)
-for j in 0..8{
-out.push((th>>(56-8*j))&255)
-}
-for j in 0..8{
-out.push((tl>>(56-8*j))&255)
+for i in 0..16{
+out.push(g[i]^j0[i])
 }
 Bytes.of(out)
 }
+// A 128-bit value as 16 big-endian bytes.
+fn be_bytes(h:Int,l:Int)->List[Int]{
+var out:List[Int]=List.with_capacity(16)
+for j in 0..8{
+out.push((h>>(56-8*j))&255)
+}
+for j in 0..8{
+out.push((l>>(56-8*j))&255)
+}
+out
+}
 // GHASH of `data` (zero-padded to whole blocks) continuing from `x`.
-fn ghash(t:List[Int],h0:Int,l0:Int,data:Bytes)->(Int,Int){
+fn ghash(gh:List[Int],h0:Int,l0:Int,data:Bytes)->(Int,Int){
 var xh=h0
 var xl=l0
 let n=data.len()
@@ -925,62 +1126,84 @@ let b=Bytes.of(data[at..n].to_list()+[0]*(16-(n-at)))
 xh=xh^crypto.be64(b,0)
 xl=xl^crypto.be64(b,8)
 }
-let(h,l)=crypto.gmult(t,xh,xl)
+let(h,l)=crypto.gmul(gh,xh,xl)
 xh=h
 xl=l
 at+=16
 }
 (xh,xl)
 }
-// The 4-bit multiplication table of the hash key (the encrypted zero block): 16 entries of two
-// 64-bit halves, as OpenSSL's gcm_init_4bit makes it.
-fn ghash_table(zero:(Int,Int,Int,Int))->List[Int]{
-let(a,b,c,d)=zero
-var t=[0]*32
-var vh=(a<<32)|b
-var vl=(c<<32)|d
-for i in[8,4,2,1]{
-t[2*i]=vh
-t[2*i+1]=vl
-let red=(0xe1<<56)&(0-(vl&1))
-vl=(vh<<63)|((vl>>1)&0x7fffffffffffffff)
-vh=((vh>>1)&0x7fffffffffffffff)^red
+// The values of the hash key H (the encrypted zero block, as two 64-bit halves) that `gmul` uses: both halves, their
+// bit reversals and the sums of each.
+fn ghash_key(h1:Int,h0:Int)->List[Int]{
+let h1r=crypto.rev64(h1)
+let h0r=crypto.rev64(h0)
+[h1,h0,h1r,h0r,h0^h1,h0r^h1r]
 }
-for i in[3,5,6,7,9,10,11,12,13,14,15]{
-let hi=if i>8{8}else if i>4{4}else{2}
-t[2*i]=t[2*hi]^t[2*(i-hi)]
-t[2*i+1]=t[2*hi+1]^t[2*(i-hi)+1]
+// `x` with its 64 bits in the opposite order.
+fn rev64(x:Int)->Int{
+var v=((x&0x5555555555555555)<<1)|((x>>1)&0x5555555555555555)
+v=((v&0x3333333333333333)<<2)|((v>>2)&0x3333333333333333)
+v=((v&0x0f0f0f0f0f0f0f0f)<<4)|((v>>4)&0x0f0f0f0f0f0f0f0f)
+v=((v&0x00ff00ff00ff00ff)<<8)|((v>>8)&0x00ff00ff00ff00ff)
+v=((v&0x0000ffff0000ffff)<<16)|((v>>16)&0x0000ffff0000ffff)
+(v<<32)|((v>>32)&0xffffffff)
 }
-t
+// The carry-less product of `x` and `y` modulo 2^64: the bits are split into four sets one in four apart, so that
+// an integer product never carries from one bit of a set into the next (BearSSL's `bmul64`).
+fn bmul64(x:Int,y:Int)->Int{
+let m0=0x1111111111111111
+let m1=0x2222222222222222
+let m2=0x4444444444444444
+let m3=~0x7777777777777777
+let x0=x&m0
+let x1=x&m1
+let x2=x&m2
+let x3=x&m3
+let y0=y&m0
+let y1=y&m1
+let y2=y&m2
+let y3=y&m3
+let z0=x0.wrap_mul(y0)^x1.wrap_mul(y3)^x2.wrap_mul(y2)^x3.wrap_mul(y1)
+let z1=x0.wrap_mul(y1)^x1.wrap_mul(y0)^x2.wrap_mul(y3)^x3.wrap_mul(y2)
+let z2=x0.wrap_mul(y2)^x1.wrap_mul(y1)^x2.wrap_mul(y0)^x3.wrap_mul(y3)
+let z3=x0.wrap_mul(y3)^x1.wrap_mul(y2)^x2.wrap_mul(y1)^x3.wrap_mul(y0)
+(z0&m0)|(z1&m1)|(z2&m2)|(z3&m3)
 }
-// `x` times the hash key in GF(2^128) (gcm_gmult_4bit).
-fn gmult(t:List[Int],xh:Int,xl:Int)->(Int,Int){
-let rem=[0,0x1c20<<48,0x3840<<48,0x2460<<48,0x7080<<48,0x6ca0<<48,0x48c0<<48,0x54e0<<48,0xe100<<48,0xfd20<<48,0xd940<<48,0xc560<<48,0x9180<<48,0x8da0<<48,0xa9c0<<48,0xb5e0<<48]
-var nlo=xl&15
-var nhi=(xl>>4)&15
-var zh=t[2*nlo]
-var zl=t[2*nlo+1]
-var cnt=15
-loop{
-var r=zl&15
-zl=(zh<<60)|((zl>>4)&0xfffffffffffffff)
-zh=((zh>>4)&0xfffffffffffffff)^rem[r]
-zh=zh^t[2*nhi]
-zl=zl^t[2*nhi+1]
-cnt-=1
-if cnt<0{
-break
-}
-let byte=if cnt>=8{(xl>>(8*(15-cnt)))&255}else{(xh>>(8*(7-cnt)))&255}
-nlo=byte&15
-nhi=byte>>4
-r=zl&15
-zl=(zh<<60)|((zl>>4)&0xfffffffffffffff)
-zh=((zh>>4)&0xfffffffffffffff)^rem[r]
-zh=zh^t[2*nlo]
-zl=zl^t[2*nlo+1]
-}
-(zh,zl)
+// `y` (as high and low halves) times the hash key in GF(2^128): three carry-less products of 64 bits for the low
+// halves, three for the bit-reversed halves (which give the high halves of the 128-bit products), then the reduction
+// by x^128 + x^7 + x^2 + x + 1 (BearSSL's ghash_ctmul64). No table, no branch.
+fn gmul(gh:List[Int],yh:Int,yl:Int)->(Int,Int){
+let y1=yh
+let y0=yl
+let y0r=crypto.rev64(y0)
+let y1r=crypto.rev64(y1)
+let y2=y0^y1
+let y2r=y0r^y1r
+let z0=crypto.bmul64(y0,gh[1])
+let z1=crypto.bmul64(y1,gh[0])
+var z2=crypto.bmul64(y2,gh[4])
+let z0h=crypto.bmul64(y0r,gh[3])
+let z1h=crypto.bmul64(y1r,gh[2])
+var z2h=crypto.bmul64(y2r,gh[5])
+z2=z2^z0^z1
+z2h=z2h^z0h^z1h
+let a=(crypto.rev64(z0h)>>1)&0x7fffffffffffffff
+let b=(crypto.rev64(z1h)>>1)&0x7fffffffffffffff
+let c=(crypto.rev64(z2h)>>1)&0x7fffffffffffffff
+var v0=z0
+var v1=a^z2
+var v2=z1^c
+var v3=b
+v3=(v3<<1)|((v2>>63)&1)
+v2=(v2<<1)|((v1>>63)&1)
+v1=(v1<<1)|((v0>>63)&1)
+v0=v0<<1
+v2=v2^v0^((v0>>1)&0x7fffffffffffffff)^((v0>>2)&0x3fffffffffffffff)^((v0>>7)&0x01ffffffffffffff)
+v1=v1^(v0<<63)^(v0<<62)^(v0<<57)
+v3=v3^v1^((v1>>1)&0x7fffffffffffffff)^((v1>>2)&0x3fffffffffffffff)^((v1>>7)&0x01ffffffffffffff)
+v2=v2^(v1<<63)^(v1<<62)^(v1<<57)
+(v3,v2)
 }
 // ------------------------------------------------------------------ Big numbers
 // Natural numbers as little-endian limbs of 30 bits, a fixed number of them per modulus.
@@ -1054,16 +1277,13 @@ d=d|x
 }
 d==0
 }
-// Whether `a < b`, for public values.
+// Whether `a < b` (the same number of limbs), in constant time: the borrow of `a - b`.
 fn nat_less(a:List[Int],b:List[Int])->Bool{
-var i=a.len()
-while i>0{
-i-=1
-if a[i]!=b[i]{
-return a[i]<b[i]
+var c=0
+for i in 0..a.len(){
+c=(a[i]-b[i]+c)>>30
 }
-}
-false
+c!=0
 }
 // The numbers of bits of `a`.
 fn nat_bits(a:List[Int])->Int{
@@ -1352,6 +1572,10 @@ return none
 }
 var at=2
 if sig[1]==129{
+// DER writes the long form only for lengths of 128 and more.
+if sig[2]<128{
+return none
+}
 at=3
 }else if sig[1]>127{
 return none
@@ -1376,6 +1600,10 @@ return none
 }
 var from=at+2
 if n>1 and b[from]==0{
+// A leading zero is there only to keep the number positive.
+if(b[from+1]&128)==0{
+return none
+}
 from+=1
 }
 some((b[from..at+2+n],at+2+n))
@@ -1584,4 +1812,66 @@ have+=d.len()
 c+=1
 }
 Bytes.join_all(parts)[0..len]
+}
+// Tests of the library (`siq test std.crypto`).
+test"the S-box circuit is FIPS 197's table on all 256 bytes"{
+let table=crypto.unhex("637c777bf26b6fc53001672bfed7ab76ca82c97dfa5947f0add4a2af9ca472c0b7fd9326363ff7cc34a5e5f171d8311504c723c31896059a071280e2eb27b27509832c1a1b6e5aa0523bd6b329e32f8453d100ed20fcb15b6acbbe394a4c58cfd0efaafb434d338545f9027f503c9fa851a3408f929d38f5bcb6da2110fff3d2cd0c13ec5f974417c4a77e3d645d197360814fdc222a908846eeb814de5e0bdbe0323a0a4906245cc2d3ac629195e479e7c8376d8dd54ea96c56f4ea657aae08ba78252e1ca6b4c6e8dd741f4bbd8b8a703eb5664803f60e613557b986c11d9ee1f8981169d98e949b1e87e9ce5528df8ca1890dbfe6426841992d0fb054bb16")
+for base in[0,64,128,192]{
+var p=[0]*8
+for k in 0..64{
+for j in 0..8{
+p[j]=p[j]|((((base+k)>>j)&1)<<k)
+}
+}
+let s=crypto.sbox_planes(p)
+for k in 0..64{
+var v=0
+for j in 0..8{
+v=v|(((s[j]>>k)&1)<<j)
+}
+assert v==table[base+k]
+}
+}
+}
+test"the carry-less product of 64 bits and the GHASH multiplication equal the bit by bit definition"{
+var a=0x243f6a8885a308d3
+var b=0x13198a2e03707344
+for _i in 0..40{
+// x * y in GF(2) by shifts
+var z=0
+for k in 0..64{
+if((b>>k)&1)==1{
+z=z^(a<<k)
+}
+}
+assert crypto.bmul64(a,b)==z
+a=a.wrap_mul(6364136223846793005).wrap_add(1442695040888963407)
+b=b.wrap_mul(6364136223846793005).wrap_add(88172645463325252)
+}
+// GHASH: Y * H by the definition of NIST SP 800-38D 6.3 (bit 0 is the most significant), 128 steps
+var h1=0x66e94bd4ef8a2c3b
+var h0=0x884cfa59ca342b2e
+var y1=0x0388dace60b6a392
+var y0=0xf328c2b971b2fe78
+for _i in 0..20{
+var zh=0
+var zl=0
+var vh=h1
+var vl=h0
+for k in 0..128{
+let bit=if k<64{(y1>>(63-k))&1}else{(y0>>(127-k))&1}
+let mask=0-bit
+zh=zh^(vh&mask)
+zl=zl^(vl&mask)
+let lsb=vl&1
+vl=(vh<<63)|((vl>>1)&0x7fffffffffffffff)
+vh=((vh>>1)&0x7fffffffffffffff)^((0xe1<<56)&(0-lsb))
+}
+let(rh,rl)=crypto.gmul(crypto.ghash_key(h1,h0),y1,y0)
+assert rh==zh and rl==zl
+y1=y1.wrap_mul(6364136223846793005).wrap_add(1442695040888963407)
+y0=y0.wrap_mul(6364136223846793005).wrap_add(88172645463325252)
+h1=h1^y0
+h0=h0^(y1<<3)
+}
 }

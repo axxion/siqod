@@ -4,7 +4,9 @@
 // store, else the certificate file of the system) and the host name. The protocol is a `Session`
 // that takes the bytes received and gives the bytes to send, so it is tested without a network;
 // `Conn` runs one over a connection. No session resumption, 0-RTT data, client certificates or
-// TLS 1.2.
+// TLS 1.2, and no HelloRetryRequest from the server. Written here and not audited by anyone else:
+// the checks are `siq test std.tls` (RFC 8448's trace and the alerts of malformed input), the
+// loopback tests and the fuzzers in `compiler/tests`.
 /// Why a TLS connection failed.
 @derive(Eq,Show)
 pub enum Err{
@@ -1134,6 +1136,10 @@ return self.bad(10,"application data before the handshake")
 }
 match inner_kind{
 22=>{
+// RFC 8446 5.1: no empty fragments of handshake messages.
+if data.is_empty(){
+return self.bad(10,"an empty handshake record")
+}
 self.hsbuf=self.hsbuf.plus(data)
 self.messages()?
 }
@@ -1365,6 +1371,12 @@ if tls.find_ext(exts,43)!=some(tls.unhex("0304")){
 return self.bad(70,"a server without TLS 1.3")
 }
 let retry=random==tls.unhex("cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c")
+// Only what the client asked for (RFC 8446 4.2): the version and the key share, and a cookie in a retry.
+for(k,_b)in exts{
+if k!=43 and k!=51 and not(retry and k==44){
+return self.bad(110,"an extension that the ClientHello did not offer")
+}
+}
 if self.suite==0{
 if not self.choose_suite(suite){
 return self.bad(47,"cipher suite {suite}")
@@ -1468,13 +1480,16 @@ let _version=r.int(2)
 let _random=r.take(32)
 let session=r.vec(1)
 let suites=r.vec(2)
-let _compression=r.vec(1)
+let compression=r.vec(1)
 let exts=match tls.extensions(r.vec(2)){
 some(x)=>x
 none=>return self.bad(50,"ClientHello")
 }
-if not r.ok{
+if not r.ok or r.left()!=0{
 return self.bad(50,"ClientHello")
+}
+if session.len()>32 or compression!=Bytes.of([0]){
+return self.bad(47,"a ClientHello with a session id over 32 bytes or compression")
 }
 let versions=tls.find_ext(exts,43).unwrap_or(Bytes.of([]))
 var vr=tls.reader(versions)
@@ -1503,12 +1518,26 @@ k+=2
 if suite==0 or not self.choose_suite(suite){
 return self.bad(40,"no cipher suite in common")
 }
-let algs=tls.find_ext(exts,13).unwrap_or(Bytes.of([]))
-if algs.find(tls.unhex("0403"),0).is_none(){
+let algs=match tls.find_ext(exts,13){
+some(a)=>a
+none=>return self.bad(109,"a ClientHello without signature_algorithms")
+}
+var ar=tls.reader(tls.reader(algs).vec(2))
+var has_ecdsa=false
+while ar.left()>0 and ar.ok{
+if ar.int(2)==0x0403{
+has_ecdsa=true
+}
+}
+if not ar.ok or not has_ecdsa{
 return self.bad(40,"a client without ecdsa_secp256r1_sha256")
 }
 // An X25519 share, else a P-256 one.
-var sr=tls.reader(tls.reader(tls.find_ext(exts,51).unwrap_or(Bytes.of([0,0]))).vec(2))
+let shares=match tls.find_ext(exts,51){
+some(s)=>s
+none=>return self.bad(109,"a ClientHello without key_share")
+}
+var sr=tls.reader(tls.reader(shares).vec(2))
 var group=0
 var theirs=Bytes.of([])
 while sr.left()>0 and sr.ok{
@@ -1518,6 +1547,9 @@ if g==0x1d and group!=0x1d or g==0x17 and group==0{
 group=g
 theirs=kx
 }
+}
+if not sr.ok{
+return self.bad(50,"the key_share of a ClientHello")
 }
 let(shared,mine)=if group==0x1d{
 if theirs.len()!=32{

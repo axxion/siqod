@@ -219,6 +219,31 @@ fn tests_of_library_modules_run() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `test std.crypto std.tls` (6.4): the S-box circuit against FIPS 197's table and GHASH against its definition, then
+/// the protocol of `std.tls` against the RFC 8448 trace and the conformance checks of `slow/tls_conf.sq.in` (malformed and
+/// misplaced records and messages, the alert each must get), which join a copy of `std/tls.sq` so that they reach the
+/// private `Session`.
+#[test]
+fn crypto_and_tls_tests_of_the_library_run() {
+    let dir = scratch("test-tls-conf");
+    let o = siq(&dir, &["test", "std.crypto"]);
+    assert!(o.status == 0 && o.stdout.contains("2 passed, 0 failed"), "{}{}", o.stdout, o.stderr);
+    let copy = dir.join("std");
+    std::fs::create_dir_all(&copy).unwrap();
+    for e in std::fs::read_dir(std_dir()).unwrap() {
+        let p = e.unwrap().path();
+        if p.is_file() {
+            std::fs::copy(&p, copy.join(p.file_name().unwrap())).unwrap();
+        }
+    }
+    let mut tls = std::fs::read_to_string(copy.join("tls.sq")).unwrap();
+    tls.push_str(&std::fs::read_to_string(manifest().join("tests/slow/tls_conf.sq.in")).unwrap());
+    std::fs::write(copy.join("tls.sq"), tls).unwrap();
+    let o = siq(&dir, &["test", "std.tls", "--std", &copy.to_string_lossy()]);
+    assert!(o.status == 0 && o.stdout.contains("20 passed, 0 failed"), "{}{}", o.stdout, o.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn test_prints_what_was_recorded() {
     let mut rec = Recording::open("cli/test");
