@@ -1,0 +1,787 @@
+// Whole numbers of any size: `bigint.Big`, a sign and the digits of a magnitude in base 2^30 (little-endian limbs
+// of an `Int` each, so a product of two limbs and the carries fit 63 bits). Addition, subtraction and comparison
+// are linear, multiplication is schoolbook below 40 limbs and Karatsuba above, division is Knuth's algorithm D,
+// text in any base from 2 to 36 is converted a chunk of digits at a time. Pure and deterministic: the same value on
+// the interpreter, every native target and `wasm`. `std.decimal` is built on it.
+const MASK:Int=0x3fffffff
+const BASE:Int=0x40000000
+const KARATSUBA:Int=40
+/// A whole number of any size. The zero has no sign; `==`, `<`, `+`, `-`, `*`, `/`, `%` and `-x` work on it.
+@derive(Eq,Hash)
+pub struct Big{
+priv isneg:Bool
+priv mag:List[Int]
+}
+// ------------------------------------------------------------------ Magnitudes (no sign, no high zero limbs)
+fn mag_trim(a:List[Int])->List[Int]{
+var n=a.len()
+while n>0 and a[n-1]==0{
+n-=1
+}
+if n==a.len(){a}else{a[0..n]}
+}
+fn mag_cmp(a:List[Int],b:List[Int])->Int{
+if a.len()!=b.len(){
+let r=if a.len()<b.len(){-1}else{1}
+return r
+}
+var i=a.len()
+while i>0{
+i-=1
+if a[i]!=b[i]{
+let r=if a[i]<b[i]{-1}else{1}
+return r
+}
+}
+0
+}
+fn mag_of(n:Int)->List[Int]{
+var out:List[Int]=[]
+var x=n
+while x>0{
+out.push(x&bigint.MASK)
+x=x>>30
+}
+out
+}
+fn mag_add(a:List[Int],b:List[Int])->List[Int]{
+let(x,y)=if a.len()>=b.len(){(a,b)}else{(b,a)}
+var out:List[Int]=List.with_capacity(x.len()+1)
+var c=0
+for i in 0..x.len(){
+var s=x[i]+c
+if i<y.len(){
+s+=y[i]
+}
+out.push(s&bigint.MASK)
+c=s>>30
+}
+if c>0{
+out.push(c)
+}
+out
+}
+// `a - b`, for `a >= b`.
+fn mag_sub(a:List[Int],b:List[Int])->List[Int]{
+var out:List[Int]=List.with_capacity(a.len())
+var c=0
+for i in 0..a.len(){
+var d=a[i]-c
+if i<b.len(){
+d-=b[i]
+}
+if d<0{
+d+=bigint.BASE
+c=1
+}else{
+c=0
+}
+out.push(d)
+}
+bigint.mag_trim(out)
+}
+// `a * m + add`, for `m` and `add` below 2^30.
+fn mag_mul_small(a:List[Int],m:Int,add:Int)->List[Int]{
+var out:List[Int]=List.with_capacity(a.len()+1)
+var c=add
+for x in a{
+let t=x*m+c
+out.push(t&bigint.MASK)
+c=t>>30
+}
+if c>0{
+out.push(c)
+}
+bigint.mag_trim(out)
+}
+// The quotient and the remainder of `a / d`, for `d` from 1 to 2^30 - 1.
+fn mag_divmod_small(a:List[Int],d:Int)->(List[Int],Int){
+var q=[0]*a.len()
+var r=0
+var i=a.len()
+while i>0{
+i-=1
+let t=r*bigint.BASE+a[i]
+q[i]=t/d
+r=t%d
+}
+(bigint.mag_trim(q),r)
+}
+fn mag_school(a:List[Int],b:List[Int])->List[Int]{
+let n=b.len()
+var out=[0]*(a.len()+n)
+for i in 0..a.len(){
+let ai=a[i]
+if ai!=0{
+var c=0
+for j in 0..n{
+let t=ai*b[j]+out[i+j]+c
+out[i+j]=t&bigint.MASK
+c=t>>30
+}
+out[i+n]=c
+}
+}
+bigint.mag_trim(out)
+}
+// `a` times 2^(30 n).
+fn mag_limbs(a:List[Int],n:Int)->List[Int]{
+if a.is_empty()or n==0{
+return a
+}
+([0]*n)+a
+}
+fn mag_mul(a:List[Int],b:List[Int])->List[Int]{
+if a.is_empty()or b.is_empty(){
+return[]
+}
+let(x,y)=if a.len()>=b.len(){(a,b)}else{(b,a)}
+if y.len()<bigint.KARATSUBA{
+return bigint.mag_school(x,y)
+}
+let h=(x.len()+1)/2
+let x0=bigint.mag_trim(x[0..h])
+let x1=x[h..x.len()]
+if y.len()<=h{
+return bigint.mag_add(bigint.mag_mul(x0,y),bigint.mag_limbs(bigint.mag_mul(x1,y),h))
+}
+let y0=bigint.mag_trim(y[0..h])
+let y1=y[h..y.len()]
+let z0=bigint.mag_mul(x0,y0)
+let z2=bigint.mag_mul(x1,y1)
+let z1=bigint.mag_sub(bigint.mag_sub(bigint.mag_mul(bigint.mag_add(x0,x1),bigint.mag_add(y0,y1)),z0),z2)
+bigint.mag_add(bigint.mag_add(z0,bigint.mag_limbs(z1,h)),bigint.mag_limbs(z2,2*h))
+}
+// The number of bits of the limb `x` (0 for 0).
+fn limb_bits(x:Int)->Int{
+var v=x
+var n=0
+while v>0{
+v=v>>1
+n+=1
+}
+n
+}
+fn mag_bits(a:List[Int])->Int{
+if a.is_empty(){
+return 0
+}
+30*(a.len()-1)+bigint.limb_bits(a[a.len()-1])
+}
+fn mag_shl(a:List[Int],n:Int)->List[Int]{
+if a.is_empty(){
+return a
+}
+let bits=n%30
+var out:List[Int]=[0]*(n/30)
+if bits==0{
+for x in a{
+out.push(x)
+}
+}else{
+var c=0
+for x in a{
+let t=(x<<bits)+c
+out.push(t&bigint.MASK)
+c=t>>30
+}
+if c>0{
+out.push(c)
+}
+}
+out
+}
+// `a` shifted right by `n` bits, the low bits dropped.
+fn mag_shr(a:List[Int],n:Int)->List[Int]{
+let limbs=n/30
+let bits=n%30
+if limbs>=a.len(){
+return[]
+}
+var out:List[Int]=List.with_capacity(a.len()-limbs)
+for i in limbs..a.len(){
+let lo=a[i]>>bits
+let hi=if i+1<a.len(){(a[i+1]<<(30-bits))&bigint.MASK}else{0}
+out.push(lo|hi)
+}
+bigint.mag_trim(out)
+}
+// Knuth's algorithm D: the quotient and the remainder of `a / b`, `b` not zero.
+fn mag_divmod(a:List[Int],b:List[Int])->(List[Int],List[Int]){
+if bigint.mag_cmp(a,b)<0{
+return([],a)
+}
+if b.len()==1{
+let(q,r)=bigint.mag_divmod_small(a,b[0])
+return(q,if r==0{[]}else{[r]})
+}
+let n=b.len()
+let s=30-bigint.limb_bits(b[n-1])
+let v=bigint.mag_shl(b,s)
+var u=bigint.mag_shl(a,s)
+while u.len()<a.len()+1{
+u.push(0)
+}
+let m=a.len()-n
+var q=[0]*(m+1)
+let vt=v[n-1]
+let vs=v[n-2]
+for jj in 0..=m{
+let j=m-jj
+let num=u[j+n]*bigint.BASE+u[j+n-1]
+var qhat=num/vt
+var rhat=num%vt
+while qhat>=bigint.BASE or qhat*vs>rhat*bigint.BASE+u[j+n-2]{
+qhat-=1
+rhat+=vt
+if rhat>=bigint.BASE{
+break
+}
+}
+var borrow=0
+var carry=0
+for i in 0..n{
+let p=qhat*v[i]+carry
+carry=p>>30
+var t=u[i+j]-(p&bigint.MASK)-borrow
+if t<0{
+t+=bigint.BASE
+borrow=1
+}else{
+borrow=0
+}
+u[i+j]=t
+}
+var t=u[j+n]-carry-borrow
+if t<0{
+t+=bigint.BASE
+borrow=1
+}else{
+borrow=0
+}
+u[j+n]=t
+if borrow!=0{
+qhat-=1
+var c=0
+for i in 0..n{
+let x=u[i+j]+v[i]+c
+u[i+j]=x&bigint.MASK
+c=x>>30
+}
+u[j+n]=(u[j+n]+c)&bigint.MASK
+}
+q[j]=qhat
+}
+(bigint.mag_trim(q),bigint.mag_shr(bigint.mag_trim(u[0..n]),s))
+}
+// The digits of `a` in `base`, most significant first, one chunk of digits per division.
+fn mag_text(a:List[Int],base:Int)->Str{
+if a.is_empty(){
+return"0"
+}
+var k=1
+var d=base
+while d*base<bigint.BASE{
+d*=base
+k+=1
+}
+var parts:List[Str]=[]
+var cur=a
+while not cur.is_empty(){
+let(q,r)=bigint.mag_divmod_small(cur,d)
+parts.push(if q.is_empty(){r.radix(base)}else{r.radix(base).zfill(k)})
+cur=q
+}
+parts.reverse()
+parts.join("")
+}
+// The value of the digit byte `c` in a base up to 36, or -1.
+fn digit_value(c:Int)->Int{
+if c>=48 and c<=57{
+c-48
+}else if c>=97 and c<=122{
+c-87
+}else if c>=65 and c<=90{
+c-55
+}else{
+-1
+}
+}
+// Two's complement of `x` in `n` limbs (`n` is more than the limbs of the magnitude).
+fn twos(x:bigint.Big,n:Int)->List[Int]{
+var out=if x.isneg{bigint.mag_sub(x.mag,[1])}else{x.mag}
+while out.len()<n{
+out.push(0)
+}
+if x.isneg{
+for i in 0..n{
+out[i]=out[i]^bigint.MASK
+}
+}
+out
+}
+// The number whose two's complement in these limbs is `v` (the top bit of the top limb is the sign).
+fn from_twos(v:List[Int])->bigint.Big{
+if(v[v.len()-1]>>29)==1{
+var m:List[Int]=[]
+for x in v{
+m.push(x^bigint.MASK)
+}
+bigint.make(true,bigint.mag_add(bigint.mag_trim(m),[1]))
+}else{
+bigint.make(false,bigint.mag_trim(v))
+}
+}
+// `a` and `b` combined bit by bit (kind 0: and, 1: or, 2: xor) as if they had endless sign bits.
+fn bitop(a:bigint.Big,b:bigint.Big,kind:Int)->bigint.Big{
+let n=(if a.mag.len()>b.mag.len(){a.mag.len()}else{b.mag.len()})+1
+let x=bigint.twos(a,n)
+let y=bigint.twos(b,n)
+var out=[0]*n
+for i in 0..n{
+out[i]=if kind==0{x[i]&y[i]}else if kind==1{x[i]|y[i]}else{x[i]^y[i]}
+}
+bigint.from_twos(out)
+}
+// A number from a sign and a normalized magnitude.
+fn make(neg:Bool,mag:List[Int])->bigint.Big{
+bigint.Big{isneg:neg and not mag.is_empty(),mag:mag}
+}
+// ------------------------------------------------------------------ Constructors
+/// The number 0.
+pub fn zero()->bigint.Big{
+bigint.Big{isneg:false,mag:[]}
+}
+/// The number 1.
+pub fn one()->bigint.Big{
+bigint.Big{isneg:false,mag:[1]}
+}
+/// The number `n`.
+pub fn of(n:Int)->bigint.Big{
+if n>=0{
+bigint.make(false,bigint.mag_of(n))
+}else{
+// -(n + 1) cannot overflow, and one more gives the magnitude of the smallest `Int` too.
+bigint.make(true,bigint.mag_add(bigint.mag_of(-(n+1)),[1]))
+}
+}
+impl From[Int]for bigint.Big{
+fn from(value:Int)->bigint.Big{
+bigint.of(value)
+}
+}
+/// The number whose big-endian bytes (no sign) are `b`; no bytes is 0.
+pub fn from_bytes(b:Bytes)->bigint.Big{
+var out:List[Int]=[]
+var acc=0
+var bits=0
+var i=b.len()
+while i>0{
+i-=1
+acc=acc|(b[i]<<bits)
+bits+=8
+if bits>=30{
+out.push(acc&bigint.MASK)
+acc=acc>>30
+bits-=30
+}
+}
+if acc>0{
+out.push(acc)
+}
+bigint.make(false,bigint.mag_trim(out))
+}
+/// `s` read in `base` (2 to 36): an optional `+` or `-`, then one or more digits (letters of either case), nothing else.
+pub fn parse_radix(s:Str,base:Int)->Opt[bigint.Big]
+requires base>=2 and base<=36
+{
+let n=s.byte_len()
+var i=0
+var neg=false
+if n>0 and(s.byte_at(0)==45 or s.byte_at(0)==43){
+neg=s.byte_at(0)==45
+i=1
+}
+if i>=n{
+return none
+}
+var k=1
+var d=base
+while d*base<bigint.BASE{
+d*=base
+k+=1
+}
+var mag:List[Int]=[]
+var chunk=0
+var count=0
+while i<n{
+let v=bigint.digit_value(s.byte_at(i))
+if v<0 or v>=base{
+return none
+}
+chunk=chunk*base+v
+count+=1
+if count==k{
+mag=bigint.mag_mul_small(mag,d,chunk)
+chunk=0
+count=0
+}
+i+=1
+}
+if count>0{
+mag=bigint.mag_mul_small(mag,base**count,chunk)
+}
+some(bigint.make(neg,mag))
+}
+/// `s` read in base 10: an optional sign and digits, nothing else (no spaces, no `_`).
+pub fn parse(s:Str)->Opt[bigint.Big]{
+bigint.parse_radix(s,10)
+}
+/// `s` read in base 16: an optional sign, an optional `0x`, and hexadecimal digits.
+pub fn parse_hex(s:Str)->Opt[bigint.Big]{
+var sign=""
+var rest=s
+if rest.starts_with("-")or rest.starts_with("+"){
+sign=rest[0..1]
+rest=rest[1..rest.len()]
+}
+if rest.starts_with("0x")or rest.starts_with("0X"){
+rest=rest[2..rest.len()]
+}
+bigint.parse_radix(sign+rest,16)
+}
+// ------------------------------------------------------------------ Methods
+impl bigint.Big{
+/// -1, 0 or 1.
+pub fn sign(self)->Int{
+if self.mag.is_empty(){0}else if self.isneg{-1}else{1}
+}
+/// Whether the number is 0.
+pub fn is_zero(self)->Bool{
+self.mag.is_empty()
+}
+/// Whether the number is below 0.
+pub fn is_neg(self)->Bool{
+self.isneg
+}
+/// Whether the number is divisible by 2 (0 is even).
+pub fn is_even(self)->Bool{
+self.mag.is_empty()or(self.mag[0]&1)==0
+}
+/// The absolute value.
+pub fn abs(self)->bigint.Big{
+bigint.Big{isneg:false,mag:self.mag}
+}
+/// The number of bits of the absolute value (0 for 0).
+pub fn bits(self)->Int{
+bigint.mag_bits(self.mag)
+}
+/// The number of zero bits below the lowest 1 of the absolute value (0 for 0).
+pub fn trailing_zeros(self)->Int{
+var i=0
+while i<self.mag.len()and self.mag[i]==0{
+i+=1
+}
+if i==self.mag.len(){
+return 0
+}
+var x=self.mag[i]
+var n=0
+while(x&1)==0{
+x=x>>1
+n+=1
+}
+30*i+n
+}
+/// The number of 1 bits of the absolute value.
+pub fn count_ones(self)->Int{
+var n=0
+for limb in self.mag{
+var x=limb
+while x>0{
+n+=x&1
+x=x>>1
+}
+}
+n
+}
+/// Bit `i` of the two's complement form (a negative number has endless 1 bits above).
+pub fn bit(self,i:Int)->Bool
+requires i>=0
+{
+not self.shr(i).is_even()
+}
+/// `self` times 2^n, `n >= 0`.
+pub fn shl(self,n:Int)->bigint.Big
+requires n>=0
+{
+bigint.make(self.isneg,bigint.mag_shl(self.mag,n))
+}
+/// `self` divided by 2^n, `n >= 0`, rounded down (toward minus infinity, as a shift of an `Int` does).
+pub fn shr(self,n:Int)->bigint.Big
+requires n>=0
+{
+if not self.isneg{
+return bigint.make(false,bigint.mag_shr(self.mag,n))
+}
+let down=bigint.mag_shr(bigint.mag_sub(self.mag,[1]),n)
+bigint.make(true,bigint.mag_add(down,[1]))
+}
+/// Bitwise and, as if both numbers had endless sign bits.
+pub fn bit_and(self,other:bigint.Big)->bigint.Big{
+bigint.bitop(self,other,0)
+}
+/// Bitwise or.
+pub fn bit_or(self,other:bigint.Big)->bigint.Big{
+bigint.bitop(self,other,1)
+}
+/// Bitwise exclusive or.
+pub fn bit_xor(self,other:bigint.Big)->bigint.Big{
+bigint.bitop(self,other,2)
+}
+/// Bitwise not: `-self - 1`.
+pub fn bit_not(self)->bigint.Big{
+bigint.make(not self.isneg,if self.isneg{bigint.mag_sub(self.mag,[1])}else{bigint.mag_add(self.mag,[1])})
+}
+/// The quotient (rounded toward zero, as `/` of `Int`s) and the remainder (the sign of `self`, as `%`) together.
+pub fn divmod(self,d:bigint.Big)->(bigint.Big,bigint.Big)
+requires not d.is_zero()
+{
+let(q,r)=bigint.mag_divmod(self.mag,d.mag)
+(bigint.make(self.isneg!=d.isneg,q),bigint.make(self.isneg,r))
+}
+/// The quotient rounded toward minus infinity and the remainder, which has the sign of `d` (or is 0).
+pub fn divmod_floor(self,d:bigint.Big)->(bigint.Big,bigint.Big)
+requires not d.is_zero()
+{
+let(q,r)=self.divmod(d)
+if not r.is_zero()and r.isneg!=d.isneg{
+(q-bigint.one(),r+d)
+}else{
+(q,r)
+}
+}
+/// `self` modulo `m` rounded down: from 0 up to `m` (below 0 down to `m` for a negative `m`).
+pub fn mod_floor(self,m:bigint.Big)->bigint.Big
+requires not m.is_zero()
+{
+let(_q,r)=self.divmod_floor(m)
+r
+}
+/// `self` to the power `e`, `e >= 0`.
+pub fn pow(self,e:Int)->bigint.Big
+requires e>=0
+{
+var result=bigint.one()
+var base=self
+var k=e
+while k>0{
+if(k&1)==1{
+result=result*base
+}
+k=k>>1
+if k>0{
+base=base*base
+}
+}
+result
+}
+/// `self` to the power `e`, modulo `m`: from 0 up to `m - 1`; `e >= 0` and `m > 0`.
+pub fn modpow(self,e:bigint.Big,m:bigint.Big)->bigint.Big
+requires not e.isneg and m.sign()>0
+{
+let base=self.mod_floor(m)
+var result=bigint.one().mod_floor(m)
+var i=e.bits()
+while i>0{
+i-=1
+result=(result*result).mod_floor(m)
+if((e.mag[i/30]>>(i%30))&1)==1{
+result=(result*base).mod_floor(m)
+}
+}
+result
+}
+/// The greatest common divisor, never negative (`gcd(0, 0)` is 0).
+pub fn gcd(self,other:bigint.Big)->bigint.Big{
+var a=self.mag
+var b=other.mag
+while not b.is_empty(){
+let(_q,r)=bigint.mag_divmod(a,b)
+a=b
+b=r
+}
+bigint.make(false,a)
+}
+/// The least common multiple, never negative (0 when either is 0).
+pub fn lcm(self,other:bigint.Big)->bigint.Big{
+if self.is_zero()or other.is_zero(){
+return bigint.zero()
+}
+let(q,_r)=self.abs().divmod(self.gcd(other))
+q*other.abs()
+}
+/// The inverse of `self` modulo `m` (from 1 up to `m - 1`), or `none` when they share a factor; `m >= 2`.
+pub fn modinv(self,m:bigint.Big)->Opt[bigint.Big]
+requires m.sign()>0 and m.bits()>=2
+{
+var r0=m
+var r1=self.mod_floor(m)
+var t0=bigint.zero()
+var t1=bigint.one()
+while not r1.is_zero(){
+let(q,r)=r0.divmod(r1)
+r0=r1
+r1=r
+let t2=t0-q*t1
+t0=t1
+t1=t2
+}
+if r0==bigint.one(){
+some(t0.mod_floor(m))
+}else{
+none
+}
+}
+/// The integer square root: the largest `r` with `r * r <= self`; `self >= 0`.
+pub fn isqrt(self)->bigint.Big
+requires not self.isneg
+{
+if self.is_zero(){
+return self
+}
+var x=bigint.one().shl((self.bits()+1)/2)
+while true{
+let(q,_r)=self.divmod(x)
+let y=(x+q).shr(1)
+if y>=x{
+return x
+}
+x=y
+}
+x
+}
+/// The value as an `Int`, or `none` when it does not fit in 64 bits.
+pub fn to_int(self)->Opt[Int]{
+let n=self.bits()
+if n>64{
+return none
+}
+if n==64{
+// Only -2^63 has 64 bits and fits.
+return if self.isneg and self.mag==[0,0,8]{some(-9223372036854775807-1)}else{none}
+}
+var v=0
+var i=self.mag.len()
+while i>0{
+i-=1
+v=(v<<30)|self.mag[i]
+}
+some(if self.isneg{-v}else{v})
+}
+/// The digits in `base` (2 to 36), lower case, with a `-` for a negative number.
+pub fn radix(self,base:Int)->Str
+requires base>=2 and base<=36
+{
+let t=bigint.mag_text(self.mag,base)
+if self.isneg{"-{t}"}else{t}
+}
+/// The digits in base 16, lower case, with a `-` for a negative number and no `0x`.
+pub fn hex(self)->Str{
+self.radix(16)
+}
+/// The absolute value as big-endian bytes, as short as it can be (none for 0).
+pub fn to_bytes(self)->Bytes{
+var out:List[Int]=[]
+var acc=0
+var bits=0
+for x in self.mag{
+acc=acc|(x<<bits)
+bits+=30
+while bits>=8{
+out.push(acc&255)
+acc=acc>>8
+bits-=8
+}
+}
+while acc>0{
+out.push(acc&255)
+acc=acc>>8
+}
+while not out.is_empty()and out[out.len()-1]==0{
+out.pop()
+}
+out.reverse()
+Bytes.of(out)
+}
+}
+impl Show for bigint.Big{
+fn show(self)->Str{
+self.radix(10)
+}
+}
+impl Ord for bigint.Big{
+fn cmp(self,other:bigint.Big)->Order{
+let c=if self.isneg!=other.isneg{
+if self.isneg{-1}else{1}
+}else{
+let m=bigint.mag_cmp(self.mag,other.mag)
+if self.isneg{-m}else{m}
+}
+if c<0{
+Order.Less
+}else if c>0{
+Order.Greater
+}else{
+Order.Equal
+}
+}
+}
+impl Add for bigint.Big{
+fn add(self,other:bigint.Big)->bigint.Big{
+if self.isneg==other.isneg{
+return bigint.make(self.isneg,bigint.mag_add(self.mag,other.mag))
+}
+let c=bigint.mag_cmp(self.mag,other.mag)
+if c==0{
+bigint.zero()
+}else if c>0{
+bigint.make(self.isneg,bigint.mag_sub(self.mag,other.mag))
+}else{
+bigint.make(other.isneg,bigint.mag_sub(other.mag,self.mag))
+}
+}
+}
+impl Sub for bigint.Big{
+fn sub(self,other:bigint.Big)->bigint.Big{
+self+bigint.make(not other.isneg,other.mag)
+}
+}
+impl Mul for bigint.Big{
+fn mul(self,other:bigint.Big)->bigint.Big{
+bigint.make(self.isneg!=other.isneg,bigint.mag_mul(self.mag,other.mag))
+}
+}
+impl Div for bigint.Big{
+fn div(self,other:bigint.Big)->bigint.Big{
+if other.is_zero(){
+panic("bigint: division by zero")
+}
+let(q,_r)=self.divmod(other)
+q
+}
+}
+impl Rem for bigint.Big{
+fn rem(self,other:bigint.Big)->bigint.Big{
+if other.is_zero(){
+panic("bigint: division by zero")
+}
+let(_q,r)=self.divmod(other)
+r
+}
+}
+impl Neg for bigint.Big{
+fn neg(self)->bigint.Big{
+bigint.make(not self.isneg,self.mag)
+}
+}

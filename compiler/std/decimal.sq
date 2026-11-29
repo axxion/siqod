@@ -1,0 +1,269 @@
+// Exact decimal numbers: `decimal.Dec` is a `bigint.Big` times a power of ten, `unscaled * 10^-scale`, so 0.1 and
+// 0.2 add to exactly 0.3 and a price keeps the cents it has. Addition, subtraction and multiplication are exact (the
+// scale grows); a quotient or a smaller scale needs a `decimal.Round` mode, because the digits that do not fit have to
+// go somewhere. Pure and deterministic on every target.
+/// How the digits that do not fit are dropped when a number is divided or given a smaller scale. The names are
+/// those of Python's `decimal` and of Java's `BigDecimal`.
+@derive(Eq,Show)
+pub enum Round{
+/// Toward zero (truncate).
+Down
+/// Away from zero.
+Up
+/// Toward minus infinity.
+Floor
+/// Toward plus infinity.
+Ceiling
+/// To the nearest, a tie away from zero (what schools teach).
+HalfUp
+/// To the nearest, a tie toward zero.
+HalfDown
+/// To the nearest, a tie to the even last digit (banker's rounding).
+HalfEven
+}
+/// A decimal number: `unscaled / 10^scale` with `scale >= 0`. `1.10` and `1.1` are equal (`==`, `<`) but keep the
+/// scale they were made with, which is how many digits `show` writes after the point.
+pub struct Dec{
+priv num:bigint.Big
+priv sc:Int
+}
+// 10^n.
+fn pow10(n:Int)->bigint.Big{
+bigint.of(10).pow(n)
+}
+// `n / d` rounded to a whole number by `mode`, `d` not zero.
+fn round_div(n:bigint.Big,d:bigint.Big,mode:decimal.Round)->bigint.Big{
+let(q,r)=n.divmod(d)
+if r.is_zero(){
+return q
+}
+let neg=n.is_neg()!=d.is_neg()
+let twice=r.abs().shl(1).cmp(d.abs())
+let up=match mode{
+Down=>false
+Up=>true
+Floor=>neg
+Ceiling=>not neg
+HalfUp=>twice!=Order.Less
+HalfDown=>twice==Order.Greater
+HalfEven=>twice==Order.Greater or(twice==Order.Equal and not q.is_even())
+}
+if up{
+if neg{q-bigint.one()}else{q+bigint.one()}
+}else{
+q
+}
+}
+/// `unscaled * 10^-scale`: `from_parts(bigint.of(12345), 2)` is 123.45.
+pub fn from_parts(unscaled:bigint.Big,scale:Int)->decimal.Dec
+requires scale>=0
+{
+decimal.Dec{num:unscaled,sc:scale}
+}
+/// The whole number `n`, with scale 0.
+pub fn of(n:Int)->decimal.Dec{
+decimal.Dec{num:bigint.of(n),sc:0}
+}
+/// `n * 10^-scale` for an `Int`: `from_int(250, 2)` is 2.50.
+pub fn from_int(n:Int,scale:Int)->decimal.Dec
+requires scale>=0
+{
+decimal.Dec{num:bigint.of(n),sc:scale}
+}
+/// A number in text: an optional sign, digits with an optional point (`12`, `-1.50`, `.5`, `5.`), and an optional exponent of up
+/// to six digits (`1.5e3`, `25E-2`). The scale is the digits after the point less the exponent, at least 0 (`1e3` is 1000 with
+/// scale 0, `2.50` has scale 2). Nothing else is accepted (no spaces, no `_`, no `inf`).
+pub fn parse(s:Str)->Opt[decimal.Dec]{
+let n=s.byte_len()
+var i=0
+var neg=false
+if n>0 and(s.byte_at(0)==45 or s.byte_at(0)==43){
+neg=s.byte_at(0)==45
+i=1
+}
+let start=i
+var frac=0
+var seen=0
+var dot=false
+while i<n{
+let c=s.byte_at(i)
+if c>=48 and c<=57{
+seen+=1
+if dot{
+frac+=1
+}
+}else if c==46 and not dot{
+dot=true
+}else{
+break
+}
+i+=1
+}
+if seen==0{
+return none
+}
+let body=s[start..i].replace(".","")
+var exp=0
+if i<n{
+if s.byte_at(i)!=101 and s.byte_at(i)!=69{
+return none
+}
+i+=1
+var eneg=false
+if i<n and(s.byte_at(i)==45 or s.byte_at(i)==43){
+eneg=s.byte_at(i)==45
+i+=1
+}
+if i>=n or n-i>6{
+return none
+}
+while i<n{
+let c=s.byte_at(i)
+if c<48 or c>57{
+return none
+}
+exp=exp*10+c-48
+i+=1
+}
+if eneg{
+exp=-exp
+}
+}
+var num=bigint.parse(body)?
+if neg{
+num=-num
+}
+var scale=frac-exp
+if scale<0{
+num=num*decimal.pow10(-scale)
+scale=0
+}
+some(decimal.Dec{num:num,sc:scale})
+}
+impl decimal.Dec{
+/// The digits after the point that `show` writes.
+pub fn scale(self)->Int{
+self.sc
+}
+/// The number times 10^scale, a whole number: for 123.45 it is 12345.
+pub fn unscaled(self)->bigint.Big{
+self.num
+}
+/// -1, 0 or 1.
+pub fn sign(self)->Int{
+self.num.sign()
+}
+/// Whether the number is 0 (at any scale).
+pub fn is_zero(self)->Bool{
+self.num.is_zero()
+}
+/// Whether the number is below 0.
+pub fn is_neg(self)->Bool{
+self.num.is_neg()
+}
+/// The absolute value, with the same scale.
+pub fn abs(self)->decimal.Dec{
+decimal.Dec{num:self.num.abs(),sc:self.sc}
+}
+/// The same number with `scale` digits after the point: more digits are zeros, fewer are dropped by `mode`.
+pub fn round(self,scale:Int,mode:decimal.Round)->decimal.Dec
+requires scale>=0
+{
+if scale>=self.sc{
+decimal.Dec{num:self.num*decimal.pow10(scale-self.sc),sc:scale}
+}else{
+decimal.Dec{num:decimal.round_div(self.num,decimal.pow10(self.sc-scale),mode),sc:scale}
+}
+}
+/// The same number without the zeros at the end of its fraction (scale 0 at the least).
+pub fn trim(self)->decimal.Dec{
+var num=self.num
+var sc=self.sc
+let ten=bigint.of(10)
+while sc>0{
+let(q,r)=num.divmod(ten)
+if not r.is_zero(){
+break
+}
+num=q
+sc-=1
+}
+decimal.Dec{num:num,sc:sc}
+}
+/// `self / d` with `scale` digits after the point, rounded by `mode`; `d` is not zero.
+pub fn div(self,d:decimal.Dec,scale:Int,mode:decimal.Round)->decimal.Dec
+requires scale>=0 and not d.is_zero()
+{
+let n=self.num*decimal.pow10(d.sc+scale)
+let m=d.num*decimal.pow10(self.sc)
+decimal.Dec{num:decimal.round_div(n,m,mode),sc:scale}
+}
+/// `self` to the power `e`, `e >= 0`, exactly (the scale is `e` times as large).
+pub fn pow(self,e:Int)->decimal.Dec
+requires e>=0
+{
+decimal.Dec{num:self.num.pow(e),sc:self.sc*e}
+}
+/// The whole number nearest by `mode`.
+pub fn to_big(self,mode:decimal.Round)->bigint.Big{
+self.round(0,mode).num
+}
+/// The nearest `Float`.
+pub fn to_float(self)->Float{
+self.show().parse_float().unwrap()
+}
+}
+impl Show for decimal.Dec{
+fn show(self)->Str{
+let t=self.num.abs().show()
+let sign=if self.num.is_neg(){"-"}else{""}
+if self.sc==0{
+return"{sign}{t}"
+}
+let padded=if t.len()<=self.sc{"0".repeat(self.sc+1-t.len())+t}else{t}
+let cut=padded.len()-self.sc
+"{sign}{padded[0..cut]}.{padded[cut..padded.len()]}"
+}
+}
+// The two numbers' unscaled values at the larger of the scales.
+fn align(a:decimal.Dec,b:decimal.Dec)->(bigint.Big,bigint.Big,Int){
+if a.sc>=b.sc{
+(a.num,b.num*decimal.pow10(a.sc-b.sc),a.sc)
+}else{
+(a.num*decimal.pow10(b.sc-a.sc),b.num,b.sc)
+}
+}
+impl Eq for decimal.Dec{
+fn eq(self,other:decimal.Dec)->Bool{
+let(x,y,_s)=decimal.align(self,other)
+x==y
+}
+}
+impl Ord for decimal.Dec{
+fn cmp(self,other:decimal.Dec)->Order{
+let(x,y,_s)=decimal.align(self,other)
+x.cmp(y)
+}
+}
+impl Add for decimal.Dec{
+fn add(self,other:decimal.Dec)->decimal.Dec{
+let(x,y,s)=decimal.align(self,other)
+decimal.Dec{num:x+y,sc:s}
+}
+}
+impl Sub for decimal.Dec{
+fn sub(self,other:decimal.Dec)->decimal.Dec{
+let(x,y,s)=decimal.align(self,other)
+decimal.Dec{num:x-y,sc:s}
+}
+}
+impl Mul for decimal.Dec{
+fn mul(self,other:decimal.Dec)->decimal.Dec{
+decimal.Dec{num:self.num*other.num,sc:self.sc+other.sc}
+}
+}
+impl Neg for decimal.Dec{
+fn neg(self)->decimal.Dec{
+decimal.Dec{num:-self.num,sc:self.sc}
+}
+}
