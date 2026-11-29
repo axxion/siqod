@@ -53,9 +53,43 @@ asset_fs.digest_file(path) !fs            the SHA-256 of a file, for a part of a
 siq art shot [FILE.sq|DIR] ... --watch [--interval MS] [--max-runs N] [--for SECONDS] [--watch-file FILE]... [-- ARGS...]
 ```
 
-`--watch` builds and runs the program as `shot` does, then looks every `--interval` milliseconds (default 300; `time.sleep` in between) at the `.sq` files under `src` of its package, its `siq.toml` and every `--watch-file`, and runs again when the **content** of one changed (a file saved with the same bytes is no change; new files count):
+`--watch` builds and runs the program, then looks every `--interval` ms (default 300) at the `.sq` files under `src` of its package, its `siq.toml` and every `--watch-file`, and runs again when the **content** of one changed (the same bytes saved again: no change). A source change builds first (a failed build is printed and the watch goes on); a `--watch-file` change only runs the program, and a key with `asset_fs.digest_file(path)` in its parts bakes that object again (`examples/art/shot_scene --materials FILE`). `--max-runs N` and `--for SECONDS` end it with the status of the last run (a test bounds the loop so); the executable is removed. `siq topic arttools` has the rest.
 
-- a change to the **program's source** builds it first (a build that fails prints its errors and the watch goes on: save a fix and it tries again), then runs it. The salt of the cache is of the source, so that run bakes what that source makes again, and the PNG is rewritten;
-- a change to a **`--watch-file`** (a palette, a table of materials the program reads: the program gets its name after `--`) only runs the executable again. When the program puts `asset_fs.digest_file(path)` (or `asset_fs.digest` of the text) among the parts of its key, the object is baked again and every other object keeps its container. `examples/art/shot_scene` does this with `--materials FILE` (lines `ID RED GREEN BLUE`, ids 1 to 9): `siq art shot src/shot_scene.sq --object anvil --out anvil.png --watch --watch-file mats.txt -- --materials mats.txt`;
-- `--max-runs N` ends the watch after N runs (builds that failed count) and `--for SECONDS` after that long, each with the status of the last run (a test bounds the loop with them; with neither it runs until you stop it, and a Ctrl-C leaves `target/siq-art-shot` behind, which the next command overwrites). The executable is removed when the watch ends. `--watch-file`, `--max-runs` and `--for` without `--watch` are an error.
-- The tool is built by an older pinned library that has no `fs.metadata`, so its own looks hash every file each time (a package's sources are some hundreds of kilobytes); the library's `Watcher` looks at size and time first.
+## A game that changes while it runs (C14)
+
+Two things change under a running game, and each has its own way. **Files** (a texture, a table, a string file, a colour) are read again under the same name, with no restart. **Code** builds again and the new program takes the old one's state.
+
+```siqod run
+pub fn main() !io !fs {
+    with fs = fs.memory() {
+        fs.write_text("color.txt", "40 80 160").unwrap()
+        var live = asset_fs.Live.new(100).with_deep(true).add("color", "color.txt")
+        live.load()
+        print("v{live.version("color")}: {live.text("color").unwrap()}")
+        print("start: {live.poll(0)}")
+        fs.write_text("color.txt", "200 100 50").unwrap()
+        print("early: {live.poll(50)}")
+        print("later: {live.poll(100)} v{live.version("color")}: {live.text("color").unwrap()}")
+    }
+}
+```
+
+```output
+v1: 40 80 160
+start: []
+early: []
+later: ["color"] v2: 200 100 50
+```
+
+```
+asset_fs.Live.new(every_ms).add(name, path).with_deep(b)    live.load() !fs     (once, before the first poll)
+live.poll(now_ms) / live.poll_secs(dt) -> [name] !fs        the names whose file changed, read again; each one's version is one more
+live.bytes(name) / live.text(name) -> Opt                   the content now (none: the file is not there); live.version(name) -> Int
+asset_fs.Reload.open() !fs      r.restore[T]() -> Opt[T]    r.poll_secs(dt) -> Bool      r.keep(state)     r.hand_over(state) !proc
+```
+
+- **Files.** `Live` is a `Watcher` that keeps the bytes. The **name is the handle**: it is the same before and after a reload, so a sprite table or a menu that holds `"hero"` is not told. The game decodes again when `version(name)` is not the one it decoded (`png.decode`, a parser; a bad file keeps the old value and names the fault in the title). It is polled every frame with `dt`, and idle it costs one `fs.metadata` a file every `every_ms`. A save, a log or anything the game writes itself is not watched: it is the game's.
+- **Code.** `siq run [FILE|DIR] --watch [--interval MS] [--max-runs N] [--for SECONDS] [--std DIR] [-- ARGS...]` builds the program **natively** (a window is native: the interpreter has none and cannot call C), runs it, and when it ends with the status **75** builds again and runs it again; 0 ends the loop (the player closed the game), a crash waits for the next change. A build that fails is printed and the tool waits for the next save; the old process had ended, so Windows holds no lock on the executable. The program writes the status with `asset_fs.Reload`: at its start `let back: Opt[State] = reload.restore()`, in the loop `if reload.poll_secs(dt) { reload.hand_over(state) }` (`keep` and end with 75). The tool puts a marker in `target/siq-reload` of the **working directory** (run both from the package directory); without it `Reload` is inactive: `poll` is false, `restore` is `none`, so the same program runs as it is.
+- **The state must be a plain value:** `@derive(Json)` structs, lists, enums, text, numbers, `Opt`, `Map` of text. A window, a texture or a handle is made again after the restart (the files come from `Live`). When the new code adds a field the old JSON has not, `restore` is `none` and the game starts fresh: give the field the type `Opt`, or read `json.Value` and migrate by field name (`save.Store.with_json_migration` is the same idea for a save).
+- **What does not happen:** no code is swapped inside a running native process (the build is one fixed executable; swapping it needs a shared library with exports and relocations, which the Windows and Linux linkers do not write: `docs/tasks.md` 5.12w), so the window closes and opens again (a build and a start: about a second here for this example) and anything in flight (a connection, a sound) restarts. An edit in the middle of a frame is taken at the next 250 ms look.
+- **`examples/hotreload`**: `src/app.sq` (the state, `color.txt` and `sprite.png` as `Live` files), `src/main.sq` (no window: the test), `src/win_main.sq` (the window; `siq build src/win_main.sq -o hotreload.exe`, edit the files while it runs, or `siq run src/win_main.sq --watch` to change the code too). `siq run --watch -- --frames 40 --edit-self --edit-color` rewrites a colour file and its own source and prints that it went on from frame 6.

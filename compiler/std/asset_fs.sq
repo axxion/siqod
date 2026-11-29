@@ -378,3 +378,264 @@ assert asset_fs.digest_file("x")==ok(asset_fs.digest("abc".to_bytes()))
 assert asset_fs.digest_file("y").is_err()
 }
 }
+// ---- live assets and a hand-over of the state (5.12w, C14)
+/// Files that are read into memory and read again when they change, under names that stay: a window program asks `bytes("hero")` or `text("strings")` and `version("hero")`,
+/// and decodes again (`png.decode`, a parser) when the version is not the one it decoded. The name is the handle: it is the same before and after a reload, so nothing
+/// that holds it needs to be told. It is a `Watcher` with the bytes kept (the same cost when idle: one `fs.metadata` per file at each look; a file is read only when its content
+/// changed), no thread, and the clock is the caller's, so a test passes numbers and `fs.memory()`.
+///
+///     var live = asset_fs.Live.new(250).add("hero", "hero.png").add("strings", "strings.txt")
+///     live.load()
+///     // every frame:  for name in live.poll(now_ms) { decode_again(name, live.bytes(name).unwrap()) }
+pub struct Live{
+priv w:asset_fs.Watcher
+priv names:List[Str]
+priv paths:List[Str]
+priv data:Map[Str,Bytes]
+priv vers:Map[Str,Int]
+priv ms:Float
+}
+impl asset_fs.Live{
+/// No assets yet; they are looked at every `every_ms` milliseconds of the caller's clock (0: at every poll).
+pub fn new(every_ms:Int)->asset_fs.Live{
+asset_fs.Live{w:asset_fs.Watcher.new(every_ms),names:[],paths:[],data:Map.new(),vers:Map.new(),ms:0.0}
+}
+/// This set, also holding the file `path` under `name` (a name is added once).
+pub fn add(self,name:Str,path:Str)->asset_fs.Live{
+var l=self
+if not l.names.contains(name){
+l.names.push(name)
+l.paths.push(path)
+l.w=l.w.watch(name,path)
+}
+l
+}
+/// This set comparing the content of every file at every look (`true`: for a file system with coarse times and for `fs.memory()`).
+pub fn with_deep(self,deep:Bool)->asset_fs.Live{
+var l=self
+l.w=l.w.with_deep(deep)
+l
+}
+/// Reads every file (version 1; a file that is not there has no bytes yet) and takes the state changes are measured against. Call it once, before the first poll.
+pub fn load(mut self)!fs{
+self.w.prime()
+for i in 0..self.names.len(){
+self.fetch(i)
+self.vers[self.names[i]]=1
+}
+}
+fn fetch(mut self,i:Int)!fs{
+match fs.read_bytes(self.paths[i]){
+ok(b)=>self.data[self.names[i]]=b
+err(_)=>{
+let _gone=self.data.remove(self.names[i])
+}
+}
+}
+/// The names whose file changed since the last look (sorted, each once; `[]` before the interval has passed): each is read again and its `version` is one more. A file that
+/// went away has no bytes any more (and a new version); one that comes back has them again.
+pub fn poll(mut self,now_ms:Int)->List[Str]!fs{
+let changed=self.w.poll(now_ms)
+for n in changed{
+for i in 0..self.names.len(){
+if self.names[i]==n{
+self.fetch(i)
+self.vers[n]=self.version(n)+1
+}
+}
+}
+changed
+}
+/// `poll` with the seconds a frame took (`window.frame_loop` gives them): the seconds are added up in milliseconds of this set's own clock.
+pub fn poll_secs(mut self,dt:Float)->List[Str]!fs{
+self.ms=self.ms+dt*1000.0
+self.poll(self.ms.round().to[Int]())
+}
+/// The bytes the file has now, `none` when it is not there.
+pub fn bytes(self,name:Str)->Opt[Bytes]{
+self.data.get(name)
+}
+/// The file as text, `none` when it is not there or is not text.
+pub fn text(self,name:Str)->Opt[Str]{
+match self.data.get(name){
+some(b)=>b.text()
+none=>none
+}
+}
+/// How many times the content was loaded: 1 after `load`, one more for each reload; 0 for a name that is not in the set.
+pub fn version(self,name:Str)->Int{
+match self.vers.get(name){
+some(v)=>v
+none=>0
+}
+}
+}
+/// The hand-over of a program's state to its next run, for code that changes while the game is being made (`siq run --watch`, `siq topic hotreload`). The tool builds the program
+/// again when a source file changes; the program, which looks at its own sources through this (`poll`), saves its state (`keep`, JSON of any type with a JSON form) and ends with the status
+/// `asset_fs.Reload.reload_status()`; the tool builds, starts it again, and the program takes the state back (`restore`). Outside the tool (no marker file) everything here is
+/// inactive: `poll` is `false`, `keep` writes nothing and `restore` is `none`, so the same program runs as it is. The state is a plain value (structs, lists, enums, text, numbers), not a window or a
+/// handle: those are made again. A field the new code added is not in the old JSON, so the state then starts fresh (`restore` is `none`): give a new field the type `Opt`, or read the old state
+/// as a `json.Value` and migrate it by field name.
+pub struct Reload{
+pub active:Bool
+priv dir:Str
+priv w:asset_fs.Watcher
+priv ms:Float
+}
+impl asset_fs.Reload{
+/// The status a program ends with to ask for its next run: 75.
+pub fn reload_status()->Int{
+75
+}
+/// The hand-over in `target/siq-reload` of the working directory: active when the tool put its `watch` file there.
+pub fn open()->asset_fs.Reload!fs{
+asset_fs.Reload.open_in("target/siq-reload")
+}
+/// The hand-over in the directory `dir`. Its `watch` file has a line `PATH` or `PATH<TAB>.ext` for each source to look at (a directory: its files with the extension), every 250 ms.
+pub fn open_in(dir:Str)->asset_fs.Reload!fs{
+var w=asset_fs.Watcher.new(250)
+match fs.read_text("{dir}/watch"){
+ok(t)=>{
+for line in t.split("\n"){
+let parts=line.trim_end().split("\t")
+if not parts[0].is_empty(){
+w=w.watch_dir("source",parts[0],if parts.len()>1{parts[1]}else{""})
+}
+}
+w.prime()
+asset_fs.Reload{active:true,dir:dir,w:w,ms:0.0}
+}
+err(_)=>asset_fs.Reload{active:false,dir:dir,w:w,ms:0.0}
+}
+}
+/// `true` when a source file changed (a look every 250 ms of the clock the calls make up: `dt_ms` is the time since the call before); then `keep` the state and end.
+pub fn poll(mut self,dt_ms:Int)->Bool!fs{
+self.poll_secs(dt_ms.to[Float]()/1000.0)
+}
+/// `poll` with the seconds a frame took, as `window.frame_loop` gives them.
+pub fn poll_secs(mut self,dt:Float)->Bool!fs{
+if not self.active{
+return false
+}
+self.ms=self.ms+dt*1000.0
+not self.w.poll(self.ms.round().to[Int]()).is_empty()
+}
+/// Saves the state for the next run (atomically); nothing when inactive.
+pub fn keep[T:Json](self,state:T)->Res[(),Str]!fs{
+if not self.active{
+return ok(())
+}
+let _d=fs.create_dir(self.dir)
+match fs.write_text_atomic("{self.dir}/state.json",json.encode(state)){
+ok(_)=>ok(())
+err(e)=>err("cannot keep the state: {e}")
+}
+}
+/// The state the run before kept; `none` when inactive, at the first run, or when the file does not read as a `T` (the program starts fresh then).
+pub fn restore[T:Json](self)->Opt[T]!fs{
+if not self.active{
+return none
+}
+match fs.read_text("{self.dir}/state.json"){
+ok(t)=>match json.decode[T](t){
+ok(v)=>some(v)
+err(_)=>none
+}
+err(_)=>none
+}
+}
+/// `keep` and end the program with `reload_status()` (the end is at once: nothing after the call runs, as `proc.exit`).
+pub fn hand_over[T:Json](self,state:T)!fs!proc{
+let _k=self.keep(state)
+proc.exit(asset_fs.Reload.reload_status())
+}
+}
+test"live assets are read again under the same name when the file changes"{
+with fs=fs.memory(){
+let _a=fs.write_bytes("hero.png","png one".to_bytes())
+let _b=fs.write_bytes("strings.txt","hello".to_bytes())
+var live=asset_fs.Live.new(100).with_deep(true).add("hero","hero.png").add("strings","strings.txt").add("late","late.txt")
+live.load()
+assert live.text("strings")==some("hello")
+assert live.bytes("hero")==some("png one".to_bytes())
+assert live.bytes("late").is_none()
+assert live.version("hero")==1
+assert live.version("nothing")==0
+assert live.poll(0)==[]
+let _c=fs.write_bytes("strings.txt","merhaba".to_bytes())
+assert live.poll(50)==[]
+assert live.text("strings")==some("hello")
+assert live.poll(100)==["strings"]
+assert live.text("strings")==some("merhaba")
+assert live.version("strings")==2
+assert live.version("hero")==1
+// the same bytes saved again: no new version; a file that goes, and one that was not there
+let _d=fs.write_bytes("strings.txt","merhaba".to_bytes())
+assert live.poll(200)==[]
+assert live.version("strings")==2
+let _e=fs.remove("hero.png")
+let _f=fs.write_bytes("late.txt","now".to_bytes())
+assert live.poll(300)==["hero","late"]
+assert live.bytes("hero").is_none()
+assert live.text("late")==some("now")
+assert live.version("hero")==2
+assert live.version("late")==2
+let _g=fs.write_bytes("hero.png","png two".to_bytes())
+assert live.poll(400)==["hero"]
+assert live.bytes("hero")==some("png two".to_bytes())
+assert live.version("hero")==3
+}
+}
+test"live assets are polled with the seconds of a frame"{
+with fs=fs.memory(){
+let _a=fs.write_bytes("a.txt","1".to_bytes())
+var live=asset_fs.Live.new(500).with_deep(true).add("a","a.txt")
+live.load()
+let _b=fs.write_bytes("a.txt","2".to_bytes())
+assert live.poll_secs(0.0)==["a"]
+let _c=fs.write_bytes("a.txt","3".to_bytes())
+assert live.poll_secs(0.25)==[]
+assert live.poll_secs(0.25)==["a"]
+assert live.text("a")==some("3")
+}
+}
+@derive(Json,Eq,Show)
+struct Hero{
+name:Str
+hp:Int
+pos:List[Int]
+}
+test"a program keeps its state for the next run and takes it back"{
+with fs=fs.memory(){
+// no marker: inactive, nothing is written and nothing is restored
+var off=asset_fs.Reload.open_in("target/siq-reload")
+assert not off.active
+assert off.poll(1000)==false
+assert off.keep(asset_fs.Hero{name:"a",hp:1,pos:[]}).is_ok()
+assert not fs.exists("target/siq-reload/state.json")
+let none_back:Opt[asset_fs.Hero]=off.restore()
+assert none_back.is_none()
+// the tool's marker: the sources to look at
+let _a=fs.write_text("target/siq-reload/watch","src\t.sq\nsiq.toml\n")
+let _b=fs.write_bytes("src/main.sq","one".to_bytes())
+let _c=fs.write_bytes("siq.toml","t".to_bytes())
+var r=asset_fs.Reload.open_in("target/siq-reload")
+assert r.active
+let first:Opt[asset_fs.Hero]=r.restore()
+assert first.is_none()
+assert r.poll(100)==false
+let h=asset_fs.Hero{name:"Ergenekon",hp:7,pos:[3,-4]}
+assert r.keep(h).is_ok()
+let again:Opt[asset_fs.Hero]=r.restore()
+assert again==some(h)
+// a state that is not a asset_fs.Hero starts fresh
+let _d=fs.write_text("target/siq-reload/state.json","[1,2")
+let bad:Opt[asset_fs.Hero]=r.restore()
+assert bad.is_none()
+// a source change is seen at the look after 250 ms
+let _e=fs.write_bytes("src/main.sq","two, longer".to_bytes())
+assert r.poll(100)==false
+assert r.poll(200)==true
+assert asset_fs.Reload.reload_status()==75
+}
+}

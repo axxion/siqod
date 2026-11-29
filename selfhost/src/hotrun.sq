@@ -1,0 +1,188 @@
+// `siq run --watch` (5.12w, C14): the dev loop of a program that keeps running while its code changes. The program is built natively (a window is a native program: the interpreter has no
+// window and cannot call C) and run; it looks at its own sources through `asset_fs.Reload` (the marker file this tool writes in `target/siq-reload` of the working directory says which),
+// and when one changes it keeps its state (JSON) in the same directory and ends with the status 75. The tool then builds again (the old process has ended, so Windows has not locked the
+// executable; a build that fails is printed and the tool waits for the next change), starts the program again, and the program takes its state back. Any other status ends the
+// loop with that status (0: the player closed the game), except a crash (not 0, not 75) which waits for the next change. Nothing is killed, nothing busy-waits.
+use std.fs
+use std.io
+use std.time
+use pkg.arttool
+use pkg.benchcli
+use pkg.build
+use pkg.codegen
+use pkg.package
+use pkg.proc
+use pkg.runner
+fn dir()->Str{
+"target/siq-reload"
+}
+fn bad(message:Str)!io!unsafe!ffi{
+io.eprint("error: {message}")
+proc.quit(2)
+}
+/// The text of the marker file `watch`: a line for each source to look at, `PATH` or `PATH<TAB>.ext` (the sources of a package: `src` with `.sq`, and its `siq.toml`; a single
+/// file: the file).
+pub fn watch_text(main_path:Str,base:Str,is_package:Bool)->Str{
+if is_package{
+"{base}/src\t.sq\n{base}/siq.toml\n"
+}else{
+"{main_path}\n"
+}
+}
+/// What the tool does after a run that ended with `status`: `stop` (the status is the tool's), `rebuild` (the program asked for it: 75) or `wait` (it crashed: wait for a change).
+pub fn after(status:Int)->Str{
+if status==0{
+"stop"
+}else if status==75{
+"rebuild"
+}else{
+"wait"
+}
+}
+/// Whether the arguments of `siq run` ask for the watch: `--watch` before any `--` (after it the word is the program's).
+pub fn wants(args:List[Str])->Bool{
+for a in args{
+if a=="--"{
+return false
+}
+if a=="--watch"{
+return true
+}
+}
+false
+}
+/// `run [FILE|DIR] --watch [--interval MS] [--max-runs N] [--for SECONDS] [--std DIR] [-- ARGS...]`.
+pub fn cli(args:List[Str])!fs!env!io!unsafe!ffi!net!time{
+var path=""
+var std_given=""
+var interval=300
+var max_runs=0
+var for_seconds=0
+var rest:List[Str]=[]
+var k=1
+while k<args.len(){
+let a=args[k]
+if a=="--"{
+for x in args[k+1..args.len()]{
+rest.push(x)
+}
+k=args.len()
+}else if a=="--watch"{
+k+=1
+}else if a=="--std"{
+if k+1>=args.len(){
+bad("`--std` needs a directory")
+}
+std_given=args[k+1]
+k+=2
+}else if a=="--interval"or a=="--max-runs"or a=="--for"{
+if k+1>=args.len(){
+bad("`{a}` needs a value")
+}
+let n=args[k+1].parse_int().unwrap_or(-1)
+if n<0 or (a=="--interval"and n<10){
+bad("`{a}` is a number of {if a=="--interval"{"milliseconds (10 or more)"}else if a=="--for"{"seconds"}else{"runs"}}, not `{args[k+1]}`")
+}
+if a=="--interval"{
+interval=n
+}else if a=="--max-runs"{
+max_runs=n
+}else{
+for_seconds=n
+}
+k+=2
+}else if a.starts_with("-"){
+bad("unknown option `{a}`; see `siq help`")
+}else if path==""{
+path=a.replace("\\","/")
+k+=1
+}else{
+rest.push(a)
+k+=1
+}
+}
+let main_path=match runner.input_of(path){
+ok(p)=>p
+err(e)=>{
+bad(e)
+return
+}
+}
+let base=benchcli.base_of(main_path)
+let is_package=package.root_of(main_path).is_some()
+let windows=build.host_target()==codegen.TARGET_WINDOWS
+let _d=fs.create_dir("target")
+let _e=fs.create_dir(dir())
+let _s=fs.remove("{dir()}/state.json")
+let _w=fs.write_text("{dir()}/watch",watch_text(main_path,base,is_package))
+let started=time.now()
+var seen=arttool.stamps(main_path,[])
+var runs=0
+var status=0
+var exe=""
+var rebuild=true
+var stop=false
+while not stop{
+runs+=1
+var ran=false
+if rebuild{
+let fresh=arttool.build_exe(main_path,base,std_given,"siq-run-watch")
+if fresh==""{
+status=1
+io.print("watch: run {runs}: the build failed; fix the source and save it")
+}else{
+exe=fresh
+rebuild=false
+ran=true
+}
+}else{
+ran=true
+}
+if ran{
+status=arttool.run_exe(exe,rest,windows)
+io.print("watch: run {runs}: status {status}")
+}
+var next=if ran{after(status)}else{"wait"}
+if next=="stop"{
+stop=true
+}else if max_runs>0 and runs>=max_runs{
+stop=true
+}else if next=="rebuild"{
+seen=arttool.stamps(main_path,[])
+rebuild=true
+io.print("watch: the code changed; building again")
+}else{
+let w=arttool.wait_change(seen,||arttool.stamps(main_path,[]),|ms|time.sleep(time.Duration.from_millis(ms)),||time.elapsed(started).nanos()/1000000,interval,for_seconds*1000)
+if w.timed_out{
+io.print("watch: stopped after {for_seconds} seconds")
+stop=true
+}else{
+seen=w.now
+rebuild=arttool.needs_build(w.changed)
+io.print("watch: changed {w.changed.map(|c|c.byte_slice(2,c.byte_len())).join(", ")}")
+}
+}
+}
+let _w1=fs.remove("{dir()}/watch")
+let _w2=fs.remove("{dir()}/state.json")
+if exe!=""{
+arttool.remove_exe(base,"siq-run-watch",windows)
+}
+proc.quit(status)
+}
+test"a package is watched by its sources, a single file by itself"{
+assert watch_text("pkg/src/main.sq","pkg",true)=="pkg/src\t.sq\npkg/siq.toml\n"
+assert watch_text("game.sq",".",false)=="game.sq\n"
+}
+test"the tool ends with the status of a program that ends, builds again for 75, and waits after a crash"{
+assert after(0)=="stop"
+assert after(75)=="rebuild"
+assert after(1)=="wait"
+assert after(101)=="wait"
+}
+test"--watch is the tools before the programs own arguments"{
+assert wants(["run","--watch"])
+assert wants(["run","game.sq","--interval","50","--watch"])
+assert not wants(["run","game.sq","--","--watch"])
+assert not wants(["run","game.sq"])
+}
