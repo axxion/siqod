@@ -194,7 +194,8 @@ out
 // ---- cels
 /// One drawable picture: the planes of a baked sprite (all `w` by `h`, compact) with its pivot (where its origin falls, in pixels from its
 /// top left: `px`, `py` rounded, `pivot_x`, `pivot_y` as baked), `dbase` (the depth of the origin in the depth units), the direction of its
-/// camera (`dir` of `dirs`, which says where its normals are mirrored by `flip`), the anchors of its frame and, per row, the first solid
+/// camera (`dir` of `dirs`, which says where its normals are mirrored by `flip`; a cel baked at a free yaw by `art.bake_yaw` has `dirs` 0
+/// and its `yaw` in degrees, which `flip` uses then; such a cel is for the run time, the container keeps `dir` and `dirs`), the anchors of its frame and, per row, the first solid
 /// column (`lo`) and the end of the last (`hi`) so that empty edges are never looked at.
 pub struct Cel{
 pub w:Int
@@ -206,6 +207,7 @@ pub pivot_y:Float
 pub dbase:Int
 pub dir:Int
 pub dirs:Int
+pub yaw:Float
 pub albedo:plane.Plane[U8]
 pub normal:plane.Plane[U8]
 pub depth:plane.Plane[U16]
@@ -243,7 +245,7 @@ hi[y]=b.to[U16]()
 impl sprite.Cel{
 /// A cel with no pixels: it draws nothing (a frame of a set that is not loaded yet).
 pub fn empty()->sprite.Cel{
-sprite.Cel{w:0,h:0,px:0,py:0,pivot_x:0.0,pivot_y:0.0,dbase:0,dir:0,dirs:1,albedo:plane.Plane.new(0,0,4),normal:plane.Plane.new(0,0,2),depth:plane.Plane.new(0,0,1),ao:plane.Plane.new(0,0,1),sky:plane.Plane.new(0,0,1),emissive:plane.Plane.new(0,0,1),id:plane.Plane.new(0,0,1),coverage:plane.Plane.new(0,0,1),lo:Buf.new(0),hi:Buf.new(0),anchors:[]}
+sprite.Cel{w:0,h:0,px:0,py:0,pivot_x:0.0,pivot_y:0.0,dbase:0,dir:0,dirs:1,yaw:0.0,albedo:plane.Plane.new(0,0,4),normal:plane.Plane.new(0,0,2),depth:plane.Plane.new(0,0,1),ao:plane.Plane.new(0,0,1),sky:plane.Plane.new(0,0,1),emissive:plane.Plane.new(0,0,1),id:plane.Plane.new(0,0,1),coverage:plane.Plane.new(0,0,1),lo:Buf.new(0),hi:Buf.new(0),anchors:[]}
 }
 /// A cel of the planes of one picture: they must all be `w` by `h`. A pixel holds the object where its depth is not 0 and its albedo's
 /// alpha is not 0 (the depth of any other pixel is made 0). The pivot is the origin's place in pixels (from the top left, kept to 1/256 as a
@@ -262,13 +264,17 @@ dep.px[k]=0.to[U16]()
 let sp=sprite.spans(dep)
 let qx=sprite.quant(pivot_x)
 let qy=sprite.quant(pivot_y)
-sprite.Cel{w:w,h:h,px:sprite.round_i(qx),py:sprite.round_i(qy),pivot_x:qx,pivot_y:qy,dbase:dbase,dir:dir,dirs:dirs,albedo:alb,normal:normal.compact(),depth:dep,ao:ao.compact(),sky:sky.compact(),emissive:emissive.compact(),id:id.compact(),coverage:coverage.compact(),lo:sp.0,hi:sp.1,anchors:anchors}
+sprite.Cel{w:w,h:h,px:sprite.round_i(qx),py:sprite.round_i(qy),pivot_x:qx,pivot_y:qy,dbase:dbase,dir:dir,dirs:dirs,yaw:if dirs>0{360.0*dir.to[Float]()/dirs.to[Float]()}else{0.0},albedo:alb,normal:normal.compact(),depth:dep,ao:ao.compact(),sky:sky.compact(),emissive:emissive.compact(),id:id.compact(),coverage:coverage.compact(),lo:sp.0,hi:sp.1,anchors:anchors}
 }
 /// The cel of a baked sprite: its pivot is where its camera puts the origin, its `dbase` the origin's depth.
 pub fn from_art(sp:art.Sprite)->sprite.Cel{
 let pv=art.pivot(sp)
 let z=sp.cam.project(vec.Vec3.new(0.0,0.0,0.0)).2
-sprite.Cel.make(sp.albedo,sp.normal,sp.depth,sp.ao,sp.sky,sp.emissive,sp.id,sp.coverage,pv.0,pv.1,sprite.round_i(z*2048.0),sp.cam.dir,sp.cam.dirs,[])
+var c=sprite.Cel.make(sp.albedo,sp.normal,sp.depth,sp.ao,sp.sky,sp.emissive,sp.id,sp.coverage,pv.0,pv.1,sprite.round_i(z*2048.0),sp.cam.dir,sp.cam.dirs,[])
+if sp.cam.dirs==0{
+c.yaw=sp.cam.yaw
+}
+c
 }
 /// How many pixels hold the object.
 pub fn solid_count(self)->Int{
@@ -296,14 +302,112 @@ return some((x-self.px+sprite.round_i(a.x),y-self.py+sprite.round_i(a.y)))
 }
 none
 }
+/// The cel moved right by `qx / 4` and down by `qy / 4` of a pixel (`qx` and `qy` from 0 to 3), resampled onto the pixel grid with the
+/// planes kept apart, in integers only (so the same bytes on every target). A new pixel looks at the up to four pixels the move spreads
+/// it over (weights in sixteenths: `(4 - qx) * (4 - qy)` for the pixel itself, and so on; texels that are no pixel of the object count for
+/// nothing). It holds the object when at least half of the weight is on pixels of the object, which keeps the silhouette hard (a new
+/// pixel is never half there). Depth, normal, material id and coverage are never mixed (a blended normal is no normal, a blended depth
+/// puts the pixel between two surfaces): they are those of the texel with the most weight (the nearer, then the first of the pixel, its
+/// left, its upper and its upper left, on a tie). The albedo, the ambient occlusion, the sky and the emissive are those of that texel too
+/// unless `smooth`: then each is the average over the texels of the object, weighted (a plain average of the bytes, rounded half up,
+/// of premultiplied values, so a colour never takes in the nothing outside the object); a palette look is not smooth. The cel has a
+/// pixel more in a direction it moved; the pivot moves with it. `shifted(0, 0, _)` is the cel itself.
+pub fn shifted(self,qx:Int,qy:Int,smooth:Bool)->sprite.Cel
+requires qx>=0 and qx<sprite.SUB and qy>=0 and qy<sprite.SUB
+{
+if (qx==0 and qy==0) or self.w==0{
+return self
+}
+let s=sprite.SUB
+let w=self.w
+let h=self.h
+let nw=w+(if qx>0{1}else{0})
+let nh=h+(if qy>0{1}else{0})
+var alb:plane.Plane[U8]=plane.Plane.new(nw,nh,4)
+var nrm:plane.Plane[U8]=plane.Plane.new(nw,nh,2)
+var dep:plane.Plane[U16]=plane.Plane.new(nw,nh,1)
+var ao:plane.Plane[U8]=plane.Plane.new(nw,nh,1)
+var sky:plane.Plane[U8]=plane.Plane.new(nw,nh,1)
+var em:plane.Plane[U8]=plane.Plane.new(nw,nh,1)
+var id:plane.Plane[U8]=plane.Plane.new(nw,nh,1)
+var cov:plane.Plane[U8]=plane.Plane.new(nw,nh,1)
+for j in 0..nh{
+for i in 0..nw{
+var total=0
+var best=-1
+var bw=0
+var bd=0
+var sr=0
+var sg=0
+var sb=0
+var sa=0
+var ss=0
+var se=0
+for t in 0..4{
+let sx=i-(t&1)
+let sy=j-(t>>1)
+let wt=(if t&1==0{s-qx}else{qx})*(if t>>1==0{s-qy}else{qy})
+if wt==0 or sx<0 or sx>=w or sy<0 or sy>=h{
+continue
+}
+let k=sy*w+sx
+let d=self.depth.px[k].to[Int]()
+if d==0{
+continue
+}
+total+=wt
+sr+=wt*self.albedo.px[k*4].to[Int]()
+sg+=wt*self.albedo.px[k*4+1].to[Int]()
+sb+=wt*self.albedo.px[k*4+2].to[Int]()
+sa+=wt*self.ao.px[k].to[Int]()
+ss+=wt*self.sky.px[k].to[Int]()
+se+=wt*self.emissive.px[k].to[Int]()
+if wt>bw or(wt==bw and d>bd){
+best=k
+bw=wt
+bd=d
+}
+}
+if best<0 or total*2<s*s{
+continue
+}
+let q=j*nw+i
+dep.px[q]=self.depth.px[best]
+nrm.px[q*2]=self.normal.px[best*2]
+nrm.px[q*2+1]=self.normal.px[best*2+1]
+id.px[q]=self.id.px[best]
+cov.px[q]=self.coverage.px[best]
+alb.px[q*4+3]=self.albedo.px[best*4+3]
+if smooth{
+alb.px[q*4]=((sr*2+total)/(total*2)).to[U8]()
+alb.px[q*4+1]=((sg*2+total)/(total*2)).to[U8]()
+alb.px[q*4+2]=((sb*2+total)/(total*2)).to[U8]()
+ao.px[q]=((sa*2+total)/(total*2)).to[U8]()
+sky.px[q]=((ss*2+total)/(total*2)).to[U8]()
+em.px[q]=((se*2+total)/(total*2)).to[U8]()
+}else{
+alb.px[q*4]=self.albedo.px[best*4]
+alb.px[q*4+1]=self.albedo.px[best*4+1]
+alb.px[q*4+2]=self.albedo.px[best*4+2]
+ao.px[q]=self.ao.px[best]
+sky.px[q]=self.sky.px[best]
+em.px[q]=self.emissive.px[best]
+}
+}
+}
+let sp=sprite.spans(dep)
+let fx=qx.to[Float]()/s.to[Float]()
+let fy=qy.to[Float]()/s.to[Float]()
+sprite.Cel{w:nw,h:nh,px:self.px,py:self.py,pivot_x:self.pivot_x+fx,pivot_y:self.pivot_y+fy,dbase:self.dbase,dir:self.dir,dirs:self.dirs,yaw:self.yaw,albedo:alb,normal:nrm,depth:dep,ao:ao,sky:sky,emissive:em,id:id,coverage:cov,lo:sp.0,hi:sp.1,anchors:self.anchors.map(|a|asset.Anchor{name:a.name,x:a.x+fx,y:a.y+fy})}
+}
 /// The cel mirrored left to right about its pivot (pixel `i` becomes `w - 1 - i`, the pivot `w - px`); the normals are reflected across the
 /// plane of the camera's right axis (a world normal stays a world normal of the mirrored object). Flipping twice gives the planes back,
 /// but for the normals of a diagonal direction, which come back within the error of the octahedral code (under a degree).
 pub fn flip(self)->sprite.Cel{
 let w=self.w
 var nrm=self.normal.flip_x()
-if self.dirs>0 and w>0{
-let a=math.TAU*self.dir.to[Float]()/self.dirs.to[Float]()
+if w>0{
+let a=if self.dirs>0{math.TAU*self.dir.to[Float]()/self.dirs.to[Float]()}else{math.TAU*(self.yaw/360.0)}
 let rx=math.cos(a)
 let rz=-math.sin(a)
 for k in 0..w*self.h{
@@ -318,7 +422,7 @@ nrm.px[q*2+1]=m.1.to[U8]()
 }
 }
 let sp=sprite.spans(self.depth.flip_x())
-sprite.Cel{w:w,h:self.h,px:w-self.px,py:self.py,pivot_x:w.to[Float]()-self.pivot_x,pivot_y:self.pivot_y,dbase:self.dbase,dir:self.dir,dirs:self.dirs,albedo:self.albedo.flip_x(),normal:nrm,depth:self.depth.flip_x(),ao:self.ao.flip_x(),sky:self.sky.flip_x(),emissive:self.emissive.flip_x(),id:self.id.flip_x(),coverage:self.coverage.flip_x(),lo:sp.0,hi:sp.1,anchors:self.anchors.map(|a|asset.Anchor{name:a.name,x:self.w.to[Float]()-a.x,y:a.y})}
+sprite.Cel{w:w,h:self.h,px:w-self.px,py:self.py,pivot_x:w.to[Float]()-self.pivot_x,pivot_y:self.pivot_y,dbase:self.dbase,dir:self.dir,dirs:self.dirs,yaw:self.yaw,albedo:self.albedo.flip_x(),normal:nrm,depth:self.depth.flip_x(),ao:self.ao.flip_x(),sky:self.sky.flip_x(),emissive:self.emissive.flip_x(),id:self.id.flip_x(),coverage:self.coverage.flip_x(),lo:sp.0,hi:sp.1,anchors:self.anchors.map(|a|asset.Anchor{name:a.name,x:self.w.to[Float]()-a.x,y:a.y})}
 }
 }
 // ---- colour lookup
@@ -480,6 +584,30 @@ sprite.blit(mut frame,cel,x,y,sprite.units(depth),sprite.Lut.identity())
 pub fn draw_lut(mut frame:sprite.Frame,cel:sprite.Cel,x:Int,y:Int,depth:Float,lut:sprite.Lut)->Int{
 sprite.blit(mut frame,cel,x,y,sprite.units(depth),lut)
 }
+/// How many steps a pixel is cut into by the sub-pixel placement (`draw_at`, `Cel.shifted`): a place is kept to a quarter of a pixel.
+pub const SUB:Int=4
+// A place in pixels as a whole pixel and a step of `SUB` (0 to `SUB - 1`) to its right: the place rounded to the nearest step (half a step
+// up), a place that is no number is 0 and one far outside any frame is held at +-10^8.
+fn split_place(v:Float)->(Int,Int){
+let c=if v!=v{0.0}else if v>1.0e8{1.0e8}else if v<-1.0e8{-1.0e8}else{v}
+let t=sprite.round_i(c*sprite.SUB.to[Float]())
+let i=if t>=0{t/sprite.SUB}else{-((-t+sprite.SUB-1)/sprite.SUB)}
+(i,t-i*sprite.SUB)
+}
+/// `draw` at a place that is not a whole pixel: the pivot (the rounded pivot, `px` and `py`, as `draw` puts it) lands on `(x, y)` in pixels,
+/// kept to a quarter of a pixel (rounded to the nearest, a half up), by drawing `cel.shifted(..)`: see `Cel.shifted` for how the planes are
+/// resampled (`smooth`: the colours too are averaged; the depth, normals, ids and the silhouette never are). At a whole `x` and `y` it is
+/// `draw`, byte for byte. A frame position is `cam.project(point)`, which is a place in pixels (`place` rounds it). The resampling costs
+/// one pass over the cel's pixels: keep the shifted cels of a looping animation if there are many.
+pub fn draw_at(mut frame:sprite.Frame,cel:sprite.Cel,x:Float,y:Float,depth:Float,smooth:Bool)->Int{
+sprite.draw_at_lut(mut frame,cel,x,y,depth,smooth,sprite.Lut.identity())
+}
+/// `draw_at`, the albedo recoloured through `lut`.
+pub fn draw_at_lut(mut frame:sprite.Frame,cel:sprite.Cel,x:Float,y:Float,depth:Float,smooth:Bool,lut:sprite.Lut)->Int{
+let a=sprite.split_place(x)
+let b=sprite.split_place(y)
+sprite.blit(mut frame,cel.shifted(a.1,b.1,smooth),a.0,b.0,sprite.units(depth),lut)
+}
 /// The pixel `x`, `y` of a frame and the depth in metres of a world point `(wx, wy, wz)` seen by the camera `cam` (the pivot lands on the
 /// pixel nearest the projected point).
 pub fn place(cam:art.Camera,wx:Float,wy:Float,wz:Float)->(Int,Int,Float){
@@ -498,6 +626,13 @@ pub lut:sprite.Lut
 impl sprite.Item{
 pub fn new(cel:sprite.Cel,x:Int,y:Int,depth:Float)->sprite.Item{
 sprite.Item{cel:cel,x:x,y:y,depth:depth,lut:sprite.Lut.identity()}
+}
+/// The item for a cel at a place in pixels that is not whole (as `draw_at`: the cel is shifted now, the item is the shifted cel at the
+/// pixel below and left of the place, so `draw_many` draws it like any other).
+pub fn at(cel:sprite.Cel,x:Float,y:Float,depth:Float,smooth:Bool)->sprite.Item{
+let a=sprite.split_place(x)
+let b=sprite.split_place(y)
+sprite.Item{cel:cel.shifted(a.1,b.1,smooth),x:a.0,y:b.0,depth:depth,lut:sprite.Lut.identity()}
 }
 pub fn with_lut(self,lut:sprite.Lut)->sprite.Item{
 sprite.Item{cel:self.cel,x:self.x,y:self.y,depth:self.depth,lut:lut}
@@ -631,6 +766,11 @@ self.flips[s]
 pub fn cel_at(mut self,c:Int,t:Float,d:Int,flip:Bool)->sprite.Cel{
 let f=self.clips[c].step(t)
 self.cel(c,f,d,flip)
+}
+/// The cel of step `f` of clip `c` for a view from `yaw` degrees (`sprite.view_dir`: the nearest of the set's directions, so the picture
+/// is the one of that direction, off by at most `180 / dirs` degrees), mirrored if `flip`.
+pub fn cel_yaw(mut self,c:Int,f:Int,yaw:Float,flip:Bool)->sprite.Cel{
+self.cel(c,f,sprite.view_dir(yaw,self.dirs),flip)
 }
 /// Reads every cel of clip `c` on all cores (the same cels as reading them one by one).
 pub fn preload(mut self,c:Int)->Res[(),Str]!async{
@@ -877,4 +1017,35 @@ pub fn heading(dx:Float,dz:Float,dirs:Int)->Int{
 let a=math.atan2(dx,dz)
 let k=sprite.round_i(-a/(math.TAU/dirs.to[Float]()))
 ((k%dirs)+dirs)%dirs
+}
+/// The yaw in degrees (0 to 360, clockwise seen from above) of direction `dir` of `dirs`: the yaw of `art.camera(pitch, dir, dirs, scale)`.
+pub fn dir_yaw(dir:Int,dirs:Int)->Float
+requires dirs>0
+{
+art.norm_yaw(360.0*dir.to[Float]()/dirs.to[Float]())
+}
+/// The direction (0 to `dirs - 1`) of a set that is nearest to a view from `yaw` degrees (any number: `art.norm_yaw` takes the whole turns
+/// off, so `-45` is `315`). A yaw exactly halfway between two directions takes the later one (clockwise: 22.5 degrees of 8 directions is
+/// direction 1, 337.5 is direction 0). The choice is made in floating point with the fixed operations of `std.math`, so it is the same on every
+/// target; the picture it selects is off by `sprite.yaw_error(yaw, dirs)` degrees, at most `180 / dirs` (a set with no blend: the view jumps
+/// by `360 / dirs` degrees where the choice changes, and nowhere else).
+pub fn view_dir(yaw:Float,dirs:Int)->Int
+requires dirs>0
+{
+let t=art.norm_yaw(yaw)*dirs.to[Float]()/360.0
+(t+0.5).floor().to[Int]()%dirs
+}
+/// How far in degrees (0 to `180 / dirs`) the direction `view_dir(yaw, dirs)` is from the yaw.
+pub fn yaw_error(yaw:Float,dirs:Int)->Float
+requires dirs>0
+{
+let d=art.norm_yaw(yaw)-sprite.dir_yaw(sprite.view_dir(yaw,dirs),dirs)
+let a=if d<0.0{-d}else{d}
+if a>180.0{360.0-a}else{a}
+}
+/// The yaw of the view of a figure from a camera at `cam_yaw` degrees when the figure faces `facing` degrees (0 is toward +z, growing toward
+/// +x, `atan2(dx, dz)` of its heading in degrees): what `view_dir` and `SpriteSet.cel_yaw` take for a figure turned freely in the world.
+/// `view_dir(view_yaw(0, degrees(atan2(dx, dz))), dirs)` is `heading(dx, dz, dirs)`.
+pub fn view_yaw(cam_yaw:Float,facing:Float)->Float{
+art.norm_yaw(cam_yaw-facing)
 }
