@@ -492,10 +492,12 @@ pub fn open()->asset_fs.Reload!fs{
 asset_fs.Reload.open_in("target/siq-reload")
 }
 /// The hand-over in the directory `dir`. Its `watch` file has a line `PATH` or `PATH<TAB>.ext` for each source to look at (a directory: its files with the extension), every 250 ms.
+/// The file is **taken**: it is removed when it has been read (the tool writes it again before each run), so a program started later with no tool, after a Ctrl-C left it, is inactive.
 pub fn open_in(dir:Str)->asset_fs.Reload!fs{
 var w=asset_fs.Watcher.new(250)
 match fs.read_text("{dir}/watch"){
 ok(t)=>{
+let _taken=fs.remove("{dir}/watch")
 for line in t.split("\n"){
 let parts=line.trim_end().split("\t")
 if not parts[0].is_empty(){
@@ -508,17 +510,17 @@ asset_fs.Reload{active:true,dir:dir,w:w,ms:0.0}
 err(_)=>asset_fs.Reload{active:false,dir:dir,w:w,ms:0.0}
 }
 }
-/// `true` when a source file changed (a look every 250 ms of the clock the calls make up: `dt_ms` is the time since the call before); then `keep` the state and end.
-pub fn poll(mut self,dt_ms:Int)->Bool!fs{
-self.poll_secs(dt_ms.to[Float]()/1000.0)
-}
-/// `poll` with the seconds a frame took, as `window.frame_loop` gives them.
-pub fn poll_secs(mut self,dt:Float)->Bool!fs{
+/// `true` when a source file changed: a look every 250 ms of `now_ms`, the caller's clock in milliseconds (as `Watcher.poll` and `Live.poll`); then `keep` the state and end.
+pub fn poll(mut self,now_ms:Int)->Bool!fs{
 if not self.active{
 return false
 }
+not self.w.poll(now_ms).is_empty()
+}
+/// `poll` with the seconds a frame took, as `window.frame_loop` gives them (added up on the clock of this value, in milliseconds).
+pub fn poll_secs(mut self,dt:Float)->Bool!fs{
 self.ms=self.ms+dt*1000.0
-not self.w.poll(self.ms.round().to[Int]()).is_empty()
+self.poll(self.ms.round().to[Int]())
 }
 /// Saves the state for the next run (atomically); nothing when inactive.
 pub fn keep[T:Json](self,state:T)->Res[(),Str]!fs{
@@ -531,15 +533,19 @@ ok(_)=>ok(())
 err(e)=>err("cannot keep the state: {e}")
 }
 }
-/// The state the run before kept; `none` when inactive, at the first run, or when the file does not read as a `T` (the program starts fresh then).
+/// The state the run before kept, taken: the file is removed when it has been read, so the state goes on once. `none` when inactive, at the first run, or when the file does not read as a `T` (the program starts fresh then).
 pub fn restore[T:Json](self)->Opt[T]!fs{
 if not self.active{
 return none
 }
-match fs.read_text("{self.dir}/state.json"){
-ok(t)=>match json.decode[T](t){
+let file="{self.dir}/state.json"
+match fs.read_text(file){
+ok(t)=>{
+let _taken=fs.remove(file)
+match json.decode[T](t){
 ok(v)=>some(v)
 err(_)=>none
+}
 }
 err(_)=>none
 }
@@ -599,6 +605,7 @@ assert live.poll_secs(0.25)==["a"]
 assert live.text("a")==some("3")
 }
 }
+@test_only
 @derive(Json,Eq,Show)
 struct Hero{
 name:Str
@@ -623,19 +630,29 @@ var r=asset_fs.Reload.open_in("target/siq-reload")
 assert r.active
 let first:Opt[asset_fs.Hero]=r.restore()
 assert first.is_none()
-assert r.poll(100)==false
+assert r.poll(0)==false
 let h=asset_fs.Hero{name:"Ergenekon",hp:7,pos:[3,-4]}
 assert r.keep(h).is_ok()
 let again:Opt[asset_fs.Hero]=r.restore()
 assert again==some(h)
+// the state is taken: it goes on once; the marker was taken when it was read, so a second program with no tool is inactive
+let twice:Opt[asset_fs.Hero]=r.restore()
+assert twice.is_none()
+assert not fs.exists("target/siq-reload/state.json")
+assert not fs.exists("target/siq-reload/watch")
+let later=asset_fs.Reload.open_in("target/siq-reload")
+assert not later.active
 // a state that is not a asset_fs.Hero starts fresh
 let _d=fs.write_text("target/siq-reload/state.json","[1,2")
 let bad:Opt[asset_fs.Hero]=r.restore()
 assert bad.is_none()
-// a source change is seen at the look after 250 ms
+// a source change is seen at the look 250 ms of the clock after the one before
 let _e=fs.write_bytes("src/main.sq","two, longer".to_bytes())
 assert r.poll(100)==false
-assert r.poll(200)==true
+assert r.poll(250)==true
+var by_frames=r
+assert by_frames.poll_secs(0.1)==false
+assert by_frames.poll_secs(0.1)==false
 assert asset_fs.Reload.reload_status()==75
 }
 }

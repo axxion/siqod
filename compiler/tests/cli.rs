@@ -400,10 +400,10 @@ fn api_ctx_and_query_answer_what_was_recorded() {
         rec.check(&args.join(" "), &shown_in(&o, &dir));
         o
     };
-    // The 48 files are independent: `api` of each (in a directory of its own) in parallel, then the questions drawn from the one
+    // The 51 files are independent: `api` of each (in a directory of its own) in parallel, then the questions drawn from the one
     // generator in the order of the files (as when they were asked one by one, so the recording is the same), asked in parallel, and
     // the answers compared in that order.
-    let files: Vec<&PathBuf> = files.iter().take(48).collect();
+    let files: Vec<&PathBuf> = files.iter().take(51).collect();
     let prepared = common::parallel(&files, |f| {
         let name = name_of(f);
         let text = std::fs::read_to_string(f).unwrap().replace("\r\n", "\n");
