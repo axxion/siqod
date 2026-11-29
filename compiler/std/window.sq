@@ -265,7 +265,7 @@ const S_FOLLOW:Int=43
 // The last finished frame's work and interval, in microseconds (`frame_cpu_us`, `frame_us`).
 const S_FRAME_CPU:Int=106
 const S_FRAME_DT:Int=107
-const Q_BASE:Int=112
+const Q_BASE:Int=144
 const Q_RECORD:Int=8
 const Q_CAPACITY:Int=1024
 // The kinds of events in the queue.
@@ -1097,19 +1097,33 @@ let _c=w32_set_capture(window.hwnd())
 }
 }
 }
-/// The text on the system's clipboard (`""` when it holds none, or no window is open: the clipboard belongs to the window). Lines end in `"\n"`. Windows so far (`CF_UNICODETEXT`); the
-/// other systems answer `""`.
+/// The text on the system's clipboard (`""` when it holds none, or no window is open: the clipboard belongs to the window). Lines end in `"\n"`. Windows (`CF_UNICODETEXT`) and Linux
+/// (the X11 `CLIPBOARD` selection, read from its owner as UTF8_STRING, else STRING, in pieces when the owner sends INCR; the owner has a second to answer); macOS answers `""` so far.
 pub fn clipboard_text()->Str!ui{
 if Int.os_windows(){
 return window.win_clipboard_text()
 }
+if Int.os_linux(){
+return window.x_selection_text(window.get(window.S_XA_CLIP))
+}
+""
+}
+/// The text selected with the mouse in another program (X11's `PRIMARY` selection, what a middle click pastes): Linux only, `""` elsewhere and when nothing is selected. Read only.
+pub fn primary_text()->Str!ui{
+if Int.os_linux(){
+return window.x_selection_text(1)
+}
 ""
 }
 /// Puts `text` on the clipboard in place of what was there (lines are converted to the system's own ending); whether it worked (the clipboard is busy for a while when another
-/// program holds it open; it is tried for a tenth of a second). Windows so far.
+/// program holds it open; it is tried for a tenth of a second). Windows and Linux: on X11 the window becomes the owner of `CLIPBOARD` and answers other programs' requests while it pumps events
+/// (`frame_loop` does; text longer than a request goes out in pieces), and the text is gone when the window closes or another program copies (there is no clipboard manager to keep it).
 pub fn set_clipboard_text(text:Str)->Bool!ui{
 if Int.os_windows(){
 return window.win_set_clipboard_text(text)
+}
+if Int.os_linux(){
+return window.x_set_clipboard(text)
 }
 false
 }
@@ -1878,6 +1892,47 @@ let (mx,my)=window.event_movement()
 let (wx,wy)=window.event_wheel()
 let mods=window.get(window.E_MODS)
 window.Event{kind:window.kind_name(k),key:if key{window.event_key()}else{window.event_text()},code:if key{window.event_code()}else{""},repeat:window.event_repeat(),button:window.event_button(),buttons:window.event_buttons(),pointer_id:window.event_pointer_id(),x:window.event_x(),y:window.event_y(),dx:mx,dy:my,wheel_x:wx,wheel_y:wy,ctrl:mods&1!=0,shift:mods&2!=0,alt:mods&4!=0,meta:mods&8!=0,touches:[]}
+}
+// The current pointer event as `std.input` tells it (the time is the window's, in seconds: the moment the frame took the event, so two events of a frame have the same one).
+fn ptr_event(kind:Int)->input.PtrEvent!ui{
+let ty=window.event_pointer_type()
+let pt=if ty=="touch"{input.TOUCH}else if ty=="pen"{input.PEN}else{input.MOUSE}
+var e=input.ptr_event(kind,window.event_pointer_id(),pt,window.event_x(),window.event_y(),window.now().to[Float]()/1000.0)
+e.button=window.event_button()
+e.pressure=window.event_pressure()
+if kind==input.P_MOVE and pt==input.MOUSE and window.pointer_locked(){
+let (dx,dy)=window.event_movement()
+e.relative=true
+e.dx=dx
+e.dy=dy
+}
+e
+}
+/// Makes the window feed `ptr` (`input.pointers()`) with its mouse, touch and pen events (`pointermove`, `pointerdown`, `pointerup`, `wheel`) and let everything go when the
+/// window loses the focus (`reset`), so a game reads `ptr.mouse_pos()`, `ptr.mouse_pressed(input.BTN_MAIN)`, `ptr.touches()` once a frame instead of keeping its own handlers. Call it
+/// once after `open`; call `ptr.end_frame()` at the end of each frame. Places are surface pixels; a locked pointer (`request_pointer_lock`) gives `mouse_delta()` the moves
+/// and the place stands still. Touch and pen are Windows' (`WM_POINTER`); the other systems give the mouse. This system tells nothing when the mouse leaves the window, so
+/// `mouse_inside()` goes false only on a lost focus.
+pub fn attach_pointers(ptr:input.Pointers)!ui{
+window.on("pointermove",||{
+ptr.feed(window.ptr_event(input.P_MOVE))
+})
+window.on("pointerdown",||{
+ptr.feed(window.ptr_event(input.P_DOWN))
+})
+window.on("pointerup",||{
+ptr.feed(window.ptr_event(input.P_UP))
+})
+window.on("wheel",||{
+let (across,down)=window.event_wheel()
+var e=window.ptr_event(input.P_WHEEL)
+e.wx=across
+e.wy=down
+ptr.feed(e)
+})
+window.on("blur",||{
+ptr.reset(window.now().to[Float]()/1000.0)
+})
 }
 // Runs the handlers of the queued events, in order.
 fn drain(){
@@ -3182,6 +3237,21 @@ const S_XMAPPED:Int=97
 const S_XGONE:Int=98
 const S_XSEEN_W:Int=99
 const S_XSEEN_H:Int=100
+const S_XA_CLIP:Int=116
+const S_XA_TARGETS:Int=117
+const S_XA_INCR:Int=118
+const S_XA_SELPROP:Int=119
+const S_XCLIP_PTR:Int=120
+const S_XCLIP_LEN:Int=121
+const S_XCLIP_OWN:Int=122
+const S_XSEL_STATE:Int=123
+const S_XSEL_PROP:Int=124
+const S_XSEL_NEW:Int=125
+const S_XSEND_ACTIVE:Int=126
+const S_XSEND_WIN:Int=127
+const S_XSEND_PROP:Int=128
+const S_XSEND_TARGET:Int=129
+const S_XSEND_POS:Int=130
 // ---- bytes in memory ----
 fn xptr(slot:Int)->Ptr[U8]{
 window.handle_of(window.get(slot))
@@ -3731,18 +3801,27 @@ window.set(window.S_XREPEAT,0)
 window.set(window.S_XBTN,0)
 window.set(window.S_XMAPPED,0)
 window.set(window.S_XCURSOR,0)
+window.set(window.S_XCLIP_PTR,0)
+window.set(window.S_XCLIP_OWN,0)
+window.set(window.S_XSEND_ACTIVE,0)
+window.set(window.S_XSEL_STATE,0)
+window.set(window.S_XSEL_NEW,0)
 window.set(window.S_XKEYSTALE,0)
 match window.x_connect(){
 err(e)=>return err(e)
 ok(_)=>{}
 }
-let atoms=window.x_intern(["WM_PROTOCOLS","WM_DELETE_WINDOW","_NET_WM_NAME","UTF8_STRING","_NET_WM_STATE","_NET_WM_STATE_FULLSCREEN"])
+let atoms=window.x_intern(["WM_PROTOCOLS","WM_DELETE_WINDOW","_NET_WM_NAME","UTF8_STRING","_NET_WM_STATE","_NET_WM_STATE_FULLSCREEN","CLIPBOARD","TARGETS","INCR","SIQ_SELECTION"])
 window.set(window.S_XA_PROTO,atoms[0])
 window.set(window.S_XA_DELETE,atoms[1])
 window.set(window.S_XA_NAME,atoms[2])
 window.set(window.S_XA_UTF8,atoms[3])
 window.set(window.S_XA_STATE,atoms[4])
 window.set(window.S_XA_FULL,atoms[5])
+window.set(window.S_XA_CLIP,atoms[6])
+window.set(window.S_XA_TARGETS,atoms[7])
+window.set(window.S_XA_INCR,atoms[8])
+window.set(window.S_XA_SELPROP,atoms[9])
 window.x_load_keymap()
 window.set(window.S_DPI,96)
 window.set(window.S_SYSTEM_DPI,96)
@@ -3760,7 +3839,7 @@ window.xp16(p,22,1)
 window.xp32(p,24,window.get(window.S_XVISUAL))
 window.xp32(p,28,2|2048)
 window.xp32(p,32,0)
-window.xp32(p,36,1|2|4|8|64|32768|131072|2097152)
+window.xp32(p,36,1|2|4|8|64|32768|131072|2097152|4194304)
 window.xsend(p,40)
 window.set(window.S_HWND,win)
 let gc=window.x_new_id()
@@ -4284,9 +4363,360 @@ _=>4
 }
 window.push(if down{window.K_DOWN}else{window.K_UP},button,x,y,0,mods,held)
 }
+// ---- selections: the clipboard (ICCCM): the window owns CLIPBOARD after `set_clipboard_text` and answers the requests of other clients as events come in (so a program must go on pumping:
+// `frame_loop` does); a text longer than one request holds goes out in pieces (INCR), and one is received the same way. PRIMARY is read only.
+// The bytes of the text this window offers (NUL-terminated, in malloc'd memory) and its length.
+fn x_clip_free(){
+unsafe{
+let old=window.xptr(window.S_XCLIP_PTR)
+if not old.is_null(){
+old.free()
+}
+}
+window.set(window.S_XCLIP_PTR,0)
+window.set(window.S_XCLIP_LEN,0)
+window.set(window.S_XCLIP_OWN,0)
+window.set(window.S_XSEND_ACTIVE,0)
+}
+// The most bytes a ChangeProperty of ours may carry.
+fn x_clip_chunk()->Int{
+let m=window.get(window.S_XMAXREQ)-64
+if m>262144{
+262144
+}else if m<1024{
+1024
+}else{
+m
+}
+}
+// A property of `win` set to `n` bytes of `src` from `at`, of type `ty`, format 8.
+fn x_prop_bytes(win:Int,prop:Int,ty:Int,src:Ptr[U8],at:Int,n:Int){
+let units=6+(n+3)/4
+let p=window.xreq(18,0,units)
+window.xp32(p,4,win)
+window.xp32(p,8,prop)
+window.xp32(p,12,ty)
+window.xp8(p,16,8)
+window.xp32(p,20,n)
+if n>0{
+unsafe{
+let _c=xw_memcpy(p.offset(24),src.offset(at),n.to[U64]())
+}
+}
+window.xsend(p,units*4)
+}
+// The answer to a request for a selection: `prop` is the property that holds it, 0 for a refusal.
+fn x_sel_notify(req:Int,sel:Int,target:Int,prop:Int,time:Int){
+let p=window.xreq(25,0,11)
+window.xp32(p,4,req)
+window.xp8(p,12,31)
+window.xp32(p,16,time)
+window.xp32(p,20,req)
+window.xp32(p,24,sel)
+window.xp32(p,28,target)
+window.xp32(p,32,prop)
+window.xsend(p,44)
+}
+// A client asked for the clipboard: serve a list of targets, the text, or the first piece of a long one.
+fn x_serve(p:Ptr[U8]){
+let time=window.xg32(p,4)
+let req=window.xg32(p,12)
+let sel=window.xg32(p,16)
+let target=window.xg32(p,20)
+var prop=window.xg32(p,24)
+var out=0
+if sel==window.get(window.S_XA_CLIP) and window.get(window.S_XCLIP_OWN)!=0{
+if prop==0{
+prop=target
+}
+let len=window.get(window.S_XCLIP_LEN)
+let utf8=window.get(window.S_XA_UTF8)
+if target==window.get(window.S_XA_TARGETS){
+let a=window.xreq(18,0,9)
+window.xp32(a,4,req)
+window.xp32(a,8,prop)
+window.xp32(a,12,4)
+window.xp8(a,16,32)
+window.xp32(a,20,3)
+window.xp32(a,24,window.get(window.S_XA_TARGETS))
+window.xp32(a,28,utf8)
+window.xp32(a,32,31)
+window.xsend(a,36)
+out=prop
+}else if target==utf8 or target==31{
+unsafe{
+let src=window.xptr(window.S_XCLIP_PTR)
+var ascii=true
+if target==31{
+for i in 0..len{
+if src.offset(i).read()>=128{
+ascii=false
+break
+}
+}
+}
+if ascii{
+if len<=window.x_clip_chunk(){
+window.x_prop_bytes(req,prop,target,src,0,len)
+out=prop
+}else if window.get(window.S_XSEND_ACTIVE)==0{
+// Too long for one request: tell the client (INCR) and send the pieces as it takes them.
+let m=window.xreq(2,0,4)
+window.xp32(m,4,req)
+window.xp32(m,8,2048)
+window.xp32(m,12,4194304)
+window.xsend(m,16)
+let a=window.xreq(18,0,7)
+window.xp32(a,4,req)
+window.xp32(a,8,prop)
+window.xp32(a,12,window.get(window.S_XA_INCR))
+window.xp8(a,16,32)
+window.xp32(a,20,1)
+window.xp32(a,24,len)
+window.xsend(a,28)
+window.set(window.S_XSEND_WIN,req)
+window.set(window.S_XSEND_PROP,prop)
+window.set(window.S_XSEND_TARGET,target)
+window.set(window.S_XSEND_POS,0)
+window.set(window.S_XSEND_ACTIVE,1)
+out=prop
+}
+}
+}
+}
+}
+window.x_sel_notify(req,sel,target,out,time)
+}
+// The client took the last piece (it deleted the property): the next one, or the end.
+fn x_incr_next(){
+let len=window.get(window.S_XCLIP_LEN)
+let at=window.get(window.S_XSEND_POS)
+let left=len-at
+let n=if left>window.x_clip_chunk(){window.x_clip_chunk()}else{left}
+let win=window.get(window.S_XSEND_WIN)
+window.x_prop_bytes(win,window.get(window.S_XSEND_PROP),window.get(window.S_XSEND_TARGET),window.xptr(window.S_XCLIP_PTR),at,n)
+if n<=0{
+window.set(window.S_XSEND_ACTIVE,0)
+let m=window.xreq(2,0,4)
+window.xp32(m,4,win)
+window.xp32(m,8,2048)
+window.xp32(m,12,0)
+window.xsend(m,16)
+}else{
+window.set(window.S_XSEND_POS,at+n)
+}
+}
+// What the display says about selections and the properties they travel in.
+fn x_sel_event(p:Ptr[U8],t:Int){
+if t==30{
+window.x_serve(p)
+}else if t==29{
+if window.xg32(p,12)==window.get(window.S_XA_CLIP){
+window.x_clip_free()
+}
+}else if t==31{
+window.set(window.S_XSEL_PROP,window.xg32(p,20))
+window.set(window.S_XSEL_STATE,2)
+}else if t==28{
+let win=window.xg32(p,4)
+let atom=window.xg32(p,8)
+let state=window.xg8(p,16)
+if win==window.get(window.S_HWND) and atom==window.get(window.S_XA_SELPROP) and state==0{
+window.set(window.S_XSEL_NEW,window.get(window.S_XSEL_NEW)+1)
+}else if state==1 and window.get(window.S_XSEND_ACTIVE)!=0 and win==window.get(window.S_XSEND_WIN) and atom==window.get(window.S_XSEND_PROP){
+window.x_incr_next()
+}
+}
+}
+// Waits up to `ms` milliseconds for the display to say something that sets `slot` to at least `want`.
+fn x_wait_slot(slot:Int,want:Int,ms:Int)->Bool{
+let until=window.now_us()+ms*1000
+loop{
+if window.get(slot)>=want{
+return true
+}
+if window.get(window.S_XDEAD)!=0 or window.now_us()>=until{
+return false
+}
+let _m=window.xin_more(10)
+window.x_pump()
+}
+false
+}
+// Reads the property `prop` of the window and deletes it, a piece of it at a time as the display allows; the bytes are put in `out`, the type of the property is the result (0 for none).
+fn x_prop_read(prop:Int,mut out:List[Buf[U8]])->Int{
+var offset=0
+var ty=0
+loop{
+let p=window.xreq(20,1,6)
+window.xp32(p,4,window.get(window.S_HWND))
+window.xp32(p,8,prop)
+window.xp32(p,12,0)
+window.xp32(p,16,offset)
+window.xp32(p,20,262144)
+window.xsend(p,24)
+let total=window.x_reply()
+if total==0{
+return 0
+}
+let r=window.xin_ptr()
+ty=window.xg32(r,8)
+let after=window.xg32(r,12)
+let format=window.xg8(r,1)
+let n=window.xg32(r,16)*format/8
+if ty!=0 and n>0{
+var b:Buf[U8]=Buf.new(n)
+unsafe{
+for i in 0..n{
+b[i]=r.offset(32+i).read()
+}
+}
+out.push(b)
+offset+=(n+3)/4
+}
+window.xin_eat(total)
+if after==0 or ty==0{
+break
+}
+}
+ty
+}
+fn x_pieces_len(pieces:List[Buf[U8]])->Int{
+var n=0
+for b in pieces{
+n+=b.len()
+}
+n
+}
+fn x_join(pieces:List[Buf[U8]])->Str{
+let n=window.x_pieces_len(pieces)
+if n==0{
+return ""
+}
+unsafe{
+let m:Ptr[U8]=Ptr.alloc(n+1)
+var at=0
+for b in pieces{
+for i in 0..b.len(){
+m.offset(at+i).write(b[i])
+}
+at+=b.len()
+}
+m.offset(n).write(0)
+let s=Str.from_c(m)
+m.free()
+s
+}
+}
+// The text of a selection (`sel` is an atom: PRIMARY is 1): our own for a clipboard this window owns, else what its owner converts it to, UTF8_STRING first and STRING second; "" when there
+// is none, the owner does not answer within a second, or it refuses.
+fn x_selection_text(sel:Int)->Str{
+if window.get(window.S_XFD)==0 or window.get(window.S_XDEAD)!=0 or window.get(window.S_HWND)==0{
+return ""
+}
+if sel==window.get(window.S_XA_CLIP) and window.get(window.S_XCLIP_OWN)!=0{
+unsafe{
+return Str.from_c(window.xptr(window.S_XCLIP_PTR))
+}
+}
+let g=window.xreq(23,0,2)
+window.xp32(g,4,sel)
+window.xsend(g,8)
+let total=window.x_reply()
+if total==0{
+return ""
+}
+let owner=window.xg32(window.xin_ptr(),8)
+window.xin_eat(total)
+if owner==0{
+return ""
+}
+var which=0
+while which<2{
+let target=if which==0{window.get(window.S_XA_UTF8)}else{31}
+which+=1
+let d=window.xreq(19,0,3)
+window.xp32(d,4,window.get(window.S_HWND))
+window.xp32(d,8,window.get(window.S_XA_SELPROP))
+window.xsend(d,12)
+window.set(window.S_XSEL_STATE,0)
+window.set(window.S_XSEL_PROP,0)
+let c=window.xreq(24,0,6)
+window.xp32(c,4,window.get(window.S_HWND))
+window.xp32(c,8,sel)
+window.xp32(c,12,target)
+window.xp32(c,16,window.get(window.S_XA_SELPROP))
+window.xp32(c,20,0)
+window.xsend(c,24)
+if not window.x_wait_slot(window.S_XSEL_STATE,2,1000) or window.get(window.S_XSEL_PROP)==0{
+continue
+}
+window.set(window.S_XSEL_NEW,0)
+var pieces:List[Buf[U8]]=[]
+let ty=window.x_prop_read(window.get(window.S_XA_SELPROP),mut pieces)
+if ty==window.get(window.S_XA_INCR){
+pieces=[]
+loop{
+if not window.x_wait_slot(window.S_XSEL_NEW,1,1000){
+return ""
+}
+window.set(window.S_XSEL_NEW,window.get(window.S_XSEL_NEW)-1)
+var chunk:List[Buf[U8]]=[]
+let _t=window.x_prop_read(window.get(window.S_XA_SELPROP),mut chunk)
+if window.x_pieces_len(chunk)==0{
+break
+}
+for b in chunk{
+pieces.push(b)
+}
+}
+return window.x_join(pieces)
+}
+if ty!=0{
+return window.x_join(pieces)
+}
+}
+""
+}
+// Makes this window the owner of CLIPBOARD with `text`; whether the display agrees.
+fn x_set_clipboard(text:Str)->Bool{
+if window.get(window.S_XFD)==0 or window.get(window.S_XDEAD)!=0 or window.get(window.S_HWND)==0{
+return false
+}
+window.x_clip_free()
+unsafe{
+window.set(window.S_XCLIP_PTR,window.as_int(text.to_c().addr()))
+}
+window.set(window.S_XCLIP_LEN,text.byte_len())
+window.set(window.S_XCLIP_OWN,1)
+let s=window.xreq(22,0,4)
+window.xp32(s,4,window.get(window.S_HWND))
+window.xp32(s,8,window.get(window.S_XA_CLIP))
+window.xp32(s,12,0)
+window.xsend(s,16)
+let g=window.xreq(23,0,2)
+window.xp32(g,4,window.get(window.S_XA_CLIP))
+window.xsend(g,8)
+let total=window.x_reply()
+if total==0{
+window.x_clip_free()
+return false
+}
+let owner=window.xg32(window.xin_ptr(),8)
+window.xin_eat(total)
+if owner!=window.get(window.S_HWND){
+window.x_clip_free()
+return false
+}
+true
+}
 // One event of 32 bytes.
 fn x_event(p:Ptr[U8]){
 let t=window.xg8(p,0)&127
+if t>=28 and t<=31{
+window.x_sel_event(p,t)
+return
+}
 if t==2 or t==3{
 window.x_key(p,t==2)
 return
@@ -4413,6 +4843,7 @@ let _s=xw_usleep(left.to[U32]())
 }
 }
 fn x_teardown(){
+window.x_clip_free()
 if window.get(window.S_XFD)!=0 and window.get(window.S_XDEAD)==0{
 let p=window.xreq(4,0,2)
 window.xp32(p,4,window.get(window.S_HWND))

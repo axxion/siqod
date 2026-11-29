@@ -39,7 +39,7 @@ events    window.on("keydown"|"keyup"|"input"|"pointermove"|"pointerdown"|"point
 read      in a handler: event_key() ("a", " ", "Enter", "ArrowLeft") event_code() ("KeyA", "Space", "ArrowLeft") event_repeat() event_text() ("input")
           event_x() event_y() (surface pixels) event_button() (0 main 1 middle 2 secondary) event_buttons() event_wheel() -> (across, down) event_movement() current_event() event_pointer_id() event_pointer_type() ("mouse" "touch" "pen") event_pressure()
 window    set_fullscreen(b) toggle_fullscreen() is_fullscreen() set_cursor_visible(b) client_size() surface_size() window_size() device_pixel_ratio() = scale_factor() now() frame_time()
-          follow_client_size(b) set_surface_size(w, h) request_pointer_lock() exit_pointer_lock() pointer_locked() clipboard_text() set_clipboard_text(s) -> Bool (Windows)
+          follow_client_size(b) set_surface_size(w, h) request_pointer_lock() exit_pointer_lock() pointer_locked() clipboard_text() set_clipboard_text(s) -> Bool (Windows, X11 with INCR) primary_text() (X11) attach_pointers(ptr) (`topic input`)
 tests     window.capture() -> Buf[U32] reads the client area back (capture_system(): what the system holds, `PrintWindow` or the X server's `GetImage`); native_handle() -> Int is the HWND (the NSWindow on a Mac, the X window id on Linux), so a test can PostMessageW keys and clicks (call the view's keyDown:/mouseDown: with synthetic NSEvents; on Linux send events to the window with `SendEvent` on the socket native_display() -> Int)
 ```
 

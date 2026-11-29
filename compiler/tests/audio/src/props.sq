@@ -323,3 +323,96 @@ test "the synthesizer: lengths, envelopes, slides, noise" {
     let sine = audio.tone(441.0, 0.1).samples()
     assert peak(sine, 0, 4410) >= 16000 and peak(sine, 0, 4410) <= 16384
 }
+
+fn near(a: Float, b: Float) -> Bool {
+    let d = a - b
+    (if d < 0.0 { -d } else { d }) < 0.000001
+}
+
+test "positional audio: side, distance and equal power" {
+    let l = audio.listener2(0.0, 0.0)
+    // Straight ahead: both ears alike; to the right: only the right ear; to the left: only the left.
+    let ahead = audio.hear(l, audio.emitter2(0.0, 5.0))
+    assert near(ahead.left, ahead.right) and near(ahead.distance, 5.0) and near(ahead.pitch, 1.0)
+    let right = audio.hear(l, audio.emitter2(7.0, 0.0))
+    assert near(right.left, 0.0) and right.right > 0.0
+    let left = audio.hear(l, audio.emitter2(-7.0, 0.0))
+    assert near(left.right, 0.0) and near(left.left, right.right)
+    // Equal power: left^2 + right^2 is the gain squared (Inverse, ref 1: 1 / d at distance d > 1).
+    let h = audio.hear(l, audio.emitter2(3.0, 4.0))
+    assert near(h.left * h.left + h.right * h.right, 0.04)
+    // Louder when nearer, to the floor of max_dist; nothing between the listener and ref_dist.
+    let g1 = audio.hear(l, audio.emitter2(0.0, 2.0))
+    let g2 = audio.hear(l, audio.emitter2(0.0, 20.0))
+    let g3 = audio.hear(l, audio.emitter2(0.0, 5000.0))
+    let g4 = audio.hear(l, audio.emitter2(0.0, 20000.0))
+    assert g1.left > g2.left and g2.left > g3.left and near(g3.left, g4.left)
+    let inside = audio.hear(l, audio.emitter2(0.0, 0.5))
+    assert near(inside.left * inside.left + inside.right * inside.right, 1.0)
+    // On the listener: no side, full volume, no NaN.
+    let on = audio.hear(l, audio.emitter2(0.0, 0.0))
+    assert near(on.left, on.right) and near(on.left * on.left + on.right * on.right, 1.0)
+    // The fall models.
+    let flat = audio.emitter2(0.0, 50.0).with_falloff(audio.Falloff.Flat, 1.0, 10.0)
+    assert near(audio.hear(l, flat).left, 0.70710678118)
+    let lin = audio.emitter2(0.0, 6.0).with_falloff(audio.Falloff.Linear, 2.0, 10.0)
+    assert near(audio.hear(l, lin).left, 0.5 * 0.70710678118)
+    let gone = audio.emitter2(0.0, 99.0).with_falloff(audio.Falloff.Linear, 2.0, 10.0)
+    assert near(audio.hear(l, gone).left, 0.0)
+    let sq = audio.emitter2(0.0, 3.0).with_falloff(audio.Falloff.Squared, 1.0, 100.0)
+    assert near(audio.hear(l, sq).left, 0.70710678118 / 9.0)
+}
+
+test "positional audio: the listener turns and the Doppler shift" {
+    // Turned so that its right ear points up (+y): a source at +y is on its right.
+    let up = audio.listener2(0.0, 0.0).facing_right(0.0, 3.0, 0.0)
+    let h = audio.hear(up, audio.emitter2(0.0, 6.0))
+    assert near(h.left, 0.0) and h.right > 0.0
+    // right = forward x up: looking down -z with y up, the right is +x.
+    let (rx, ry, rz) = audio.cross(0.0, 0.0, -1.0, 0.0, 1.0, 0.0)
+    assert near(rx, 1.0) and near(ry, 0.0) and near(rz, 0.0)
+    // Off by default; a source coming at us is higher, one going away lower; the shift is kept in range.
+    let l = audio.listener2(0.0, 0.0)
+    assert near(audio.hear(l, audio.emitter2(10.0, 0.0).moving(-30.0, 0.0, 0.0)).pitch, 1.0)
+    let d = l.moving(0.0, 0.0, 0.0, 1.0)
+    let come = audio.hear(d, audio.emitter2(10.0, 0.0).moving(-30.0, 0.0, 0.0)).pitch
+    let away = audio.hear(d, audio.emitter2(10.0, 0.0).moving(30.0, 0.0, 0.0)).pitch
+    assert near(come, 343.0 / 313.0) and near(away, 343.0 / 373.0)
+    let fast = audio.hear(d, audio.emitter2(10.0, 0.0).moving(-100000.0, 0.0, 0.0)).pitch
+    assert fast <= 4.0 and fast >= 0.25
+    // Moving toward the source raises the pitch too.
+    let toward = audio.hear(l.moving(20.0, 0.0, 0.0, 1.0), audio.emitter2(10.0, 0.0)).pitch
+    assert near(toward, 363.0 / 343.0)
+}
+
+test "mix_positional is the mixer's play_at, and a pure function of its arguments" {
+    let snd = audio.tone(300.0, 0.05)
+    let l = audio.listener2(1.0, 1.0)
+    let at = audio.emitter2(9.0, -2.0)
+    let direct = audio.mix_positional([audio.source(snd, at)], l, 300, 8000)
+    let again = audio.mix_positional([audio.source(snd, at)], l, 300, 8000)
+    assert direct == again and direct.len() == 600
+    let m = audio.Mixer.new(8000)
+    m.set_listener(l)
+    let _v = m.play_at(snd, 1.0, false, at)
+    assert m.render(300) == direct
+    // The source is on the right: the left ear is quieter; two sources add; a start in the sound; no sources, silence.
+    var lp = 0
+    var rp = 0
+    for i in 0..300 {
+        lp += direct[2 * i].to[Int]() * direct[2 * i].to[Int]() / 1000
+        rp += direct[2 * i + 1].to[Int]() * direct[2 * i + 1].to[Int]() / 1000
+    }
+    assert rp > 2 * lp
+    let both = audio.mix_positional([audio.source(snd, at), audio.source(snd, at.at(-9.0, -2.0, 0.0))], l, 300, 8000)
+    assert peak(both, 0, 600) > 0 and both != direct
+    let skip = audio.Source { sound: snd, at: at, start: 100.0, volume: 1.0, looped: false }
+    let late = audio.mix_positional([skip], l, 300, 8000)
+    assert peak(late, 0, 600) > 0 and late != direct
+    assert peak(audio.mix_positional([], l, 50, 8000), 0, 100) == 0
+    assert audio.mix_positional([], l, 0, 8000).len() == 0
+    // A pitch above 1 plays the sound faster: it ends sooner.
+    let fastl = audio.listener2(0.0, 0.0).moving(0.0, 0.0, 0.0, 1.0)
+    let quick = audio.mix_positional([audio.source(audio.tone(300.0, 0.05), audio.emitter2(10.0, 0.0).moving(-200.0, 0.0, 0.0))], fastl, 400, 8000)
+    assert peak(quick, 600, 800) == 0
+}

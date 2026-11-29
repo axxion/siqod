@@ -85,6 +85,59 @@ fn pads_of_other_layouts_in_a_page_for_tests_natively() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `input_web.attach_pointers` (5.12l, 5.12m) on the page for tests: the browser's pointer events of a canvas (mouse, two fingers with ids, a pen, the wheel in lines and pixels,
+/// a cancel, enter and leave) become the polled state of `std.input`, the same lines on the interpreter and natively.
+#[test]
+fn a_page_feeds_the_polled_pointer_state_on_the_interpreter() {
+    let want = program("web_pointers_expected.txt");
+    let dir = common::program("web_pointers.sq", &program("web_pointers.sq"));
+    let o = common::siq_in(&dir, &["run", "web_pointers.sq"]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
+    assert_eq!(o.stdout, want);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn a_page_feeds_the_polled_pointer_state_natively() {
+    let want = program("web_pointers_expected.txt");
+    let dir = common::program("web_pointers.sq", &program("web_pointers.sq"));
+    let exe = dir.join(if cfg!(windows) { "web_pointers.exe" } else { "web_pointers" });
+    let o = common::siq_in(&dir, &["build", "web_pointers.sq", "-o", &exe.to_string_lossy(), "--check-leaks"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    let ran = common::run_exe(&exe, &[]);
+    assert_eq!((ran.status.code(), common::text(&ran.stderr)), (Some(0), String::new()));
+    assert_eq!(common::text(&ran.stdout), want);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The polled mouse, touch and pen state (5.12l, 5.12m): `input/pointers.sq` replays scripted events in frames and prints what the program
+/// reads (clicks, drags, double clicks, the wheel, a locked pointer, taps, a pinch with a pan, a cancel, a finger standing for the mouse, a pen,
+/// a recording as text): the same lines on the interpreter and natively, no window and no device.
+#[test]
+fn scripted_pointers_give_the_same_lines_on_the_interpreter() {
+    let want = program("pointers_expected.txt");
+    let dir = common::program("pointers.sq", &program("pointers.sq"));
+    let o = common::siq_in(&dir, &["run", "pointers.sq"]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
+    assert_eq!(o.stdout, want);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn scripted_pointers_give_the_same_lines_natively() {
+    let want = program("pointers_expected.txt");
+    let dir = common::program("pointers.sq", &program("pointers.sq"));
+    let exe = dir.join(if cfg!(windows) { "pointers.exe" } else { "pointers" });
+    let o = common::siq_in(&dir, &["build", "pointers.sq", "-o", &exe.to_string_lossy(), "--check-leaks"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    let ran = common::run_exe(&exe, &[]);
+    assert_eq!((ran.status.code(), common::text(&ran.stderr)), (Some(0), String::new()));
+    assert_eq!(common::text(&ran.stdout), want);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(windows)]
 #[test]
 fn xinput_polls_with_or_without_a_pad() {

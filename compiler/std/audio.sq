@@ -368,12 +368,236 @@ looped:Bool
 // A voice that pulls its samples (`Mixer.play_pull`): the source and whether it has ended; `snd` is then the window of frames not yet used.
 pull:Opt[|Int|->Buf[I16]]
 ended:Bool
+// Where it is in the world (`Mixer.play_at`): pan, volume and pitch then come from the listener, each block.
+sp:Opt[audio.Emitter]
 }
 struct State{
 rate:Int
 master:Float
 voices:List[audio.Slot]
 next:Int
+listener:audio.Listener
+}
+/// How a sound gets quieter with distance. With `ref_dist` the distance up to which it is at full volume, `max_dist` the one beyond which
+/// it gets no quieter, and `factor` how fast (1.0 is the usual).
+@derive(Eq,Show)
+pub enum Falloff{
+/// Distance changes nothing (music, a voice-over: only the side is heard).
+Flat
+/// `ref / (ref + factor * (d - ref))`: the natural fall of a sound in the open.
+Inverse
+/// `ref / (ref + factor * (d - ref))` squared: a short reach.
+Squared
+/// Straight down to silence at `max_dist` (`1 - factor * (d - ref) / (max - ref)`).
+Linear
+}
+/// A thing that makes a sound, somewhere: its place, its speed (for the Doppler shift) and how its volume falls with distance. One unit of
+/// distance is whatever the game uses (a tile, a metre); the speed is in those units a second.
+@derive(Eq,Show)
+pub struct Emitter{
+pub x:Float
+pub y:Float
+pub z:Float
+pub vx:Float
+pub vy:Float
+pub vz:Float
+pub falloff:audio.Falloff
+pub ref_dist:Float
+pub max_dist:Float
+pub factor:Float
+}
+/// An emitter at `(x, y, z)` that does not move, with the `Inverse` fall, full volume up to 1 unit, no change beyond 1000 units.
+pub fn emitter(x:Float,y:Float,z:Float)->audio.Emitter{
+audio.Emitter{x:x,y:y,z:z,vx:0.0,vy:0.0,vz:0.0,falloff:audio.Falloff.Inverse,ref_dist:1.0,max_dist:1000.0,factor:1.0}
+}
+/// An emitter in a plane (`z` is 0).
+pub fn emitter2(x:Float,y:Float)->audio.Emitter{
+audio.emitter(x,y,0.0)
+}
+impl audio.Emitter{
+/// The same emitter with the fall `falloff` that is at full volume up to `ref_dist` and gets no quieter beyond `max_dist`.
+pub fn with_falloff(self,falloff:audio.Falloff,ref_dist:Float,max_dist:Float)->audio.Emitter{
+var e=self
+e.falloff=falloff
+e.ref_dist=ref_dist
+e.max_dist=max_dist
+e
+}
+/// The same emitter moving at `(vx, vy, vz)` units a second.
+pub fn moving(self,vx:Float,vy:Float,vz:Float)->audio.Emitter{
+var e=self
+e.vx=vx
+e.vy=vy
+e.vz=vz
+e
+}
+/// The same emitter somewhere else (the speed is kept).
+pub fn at(self,x:Float,y:Float,z:Float)->audio.Emitter{
+var e=self
+e.x=x
+e.y=y
+e.z=z
+e
+}
+}
+/// Who hears: a place, the direction of its right ear (`(rx, ry, rz)`, any length but not zero), its speed and the Doppler strength. Every
+/// angle is worked out with sums and products and one square root, never with `sin`, so the mix is the same bytes on every target.
+@derive(Eq,Show)
+pub struct Listener{
+pub x:Float
+pub y:Float
+pub z:Float
+pub rx:Float
+pub ry:Float
+pub rz:Float
+pub vx:Float
+pub vy:Float
+pub vz:Float
+/// 0.0 for no Doppler shift (the default), 1.0 for the real one, more for a game that wants it louder.
+pub doppler:Float
+/// The speed of sound, in distance units a second (343.0 for metres).
+pub speed:Float
+}
+/// A listener at `(x, y, z)` whose right is `+x` (a screen: x to the right; a view down `-z` with y up), standing still, no Doppler.
+pub fn listener(x:Float,y:Float,z:Float)->audio.Listener{
+audio.Listener{x:x,y:y,z:z,rx:1.0,ry:0.0,rz:0.0,vx:0.0,vy:0.0,vz:0.0,doppler:0.0,speed:343.0}
+}
+/// A listener in a plane (`z` is 0).
+pub fn listener2(x:Float,y:Float)->audio.Listener{
+audio.listener(x,y,0.0)
+}
+impl audio.Listener{
+/// The same listener elsewhere (turning and speed are kept).
+pub fn at(self,x:Float,y:Float,z:Float)->audio.Listener{
+var l=self
+l.x=x
+l.y=y
+l.z=z
+l
+}
+/// The same listener whose right ear points along `(rx, ry, rz)`. From a forward vector `f` and an up vector `u`, `right = f x u`
+/// (`audio.cross`).
+pub fn facing_right(self,rx:Float,ry:Float,rz:Float)->audio.Listener{
+var l=self
+l.rx=rx
+l.ry=ry
+l.rz=rz
+l
+}
+/// The same listener moving at `(vx, vy, vz)` with the Doppler strength `doppler` (0.0 is off).
+pub fn moving(self,vx:Float,vy:Float,vz:Float,doppler:Float)->audio.Listener{
+var l=self
+l.vx=vx
+l.vy=vy
+l.vz=vz
+l.doppler=doppler
+l
+}
+}
+/// The cross product `a x b`: `audio.cross(forward, up)` is the right of someone who looks along `forward` with `up` over the head.
+pub fn cross(ax:Float,ay:Float,az:Float,bx:Float,by:Float,bz:Float)->(Float,Float,Float){
+(ay*bz-az*by,az*bx-ax*bz,ax*by-ay*bx)
+}
+/// What one emitter gives one listener: the gain of each ear (the distance fall and the side, equal power), the pitch factor of the Doppler
+/// shift (1.0 for none) and the distance.
+@derive(Eq,Show)
+pub struct Heard{
+pub left:Float
+pub right:Float
+pub pitch:Float
+pub distance:Float
+}
+/// What `listener` hears of `emitter`, a pure function of the two. The side is `dot(to the emitter, right) / distance`, so there is no jump
+/// when the emitter passes through the listener (inside `ref_dist` the side is eased toward the middle). A sound behind sounds as one in front
+/// (two ears do not tell it). The Doppler shift is the one of OpenAL: `(c - D vl) / (c - D vs)` along the line between them, kept between a quarter and 4.
+pub fn hear(listener:audio.Listener,emitter:audio.Emitter)->audio.Heard{
+let dx=emitter.x-listener.x
+let dy=emitter.y-listener.y
+let dz=emitter.z-listener.z
+let d=math.sqrt(dx*dx+dy*dy+dz*dz)
+let rd=if emitter.ref_dist>0.000001{emitter.ref_dist}else{0.000001}
+let md=if emitter.max_dist>rd{emitter.max_dist}else{rd}
+let dc=if d<rd{rd}else if d>md{md}else{d}
+var gain=1.0
+match emitter.falloff{
+Flat=>{}
+Inverse=>{
+gain=rd/(rd+emitter.factor*(dc-rd))
+}
+Squared=>{
+let q=rd/(rd+emitter.factor*(dc-rd))
+gain=q*q
+}
+Linear=>{
+gain=if md>rd{1.0-emitter.factor*(dc-rd)/(md-rd)}else{1.0}
+}
+}
+if gain<0.0{
+gain=0.0
+}
+let rl=math.sqrt(listener.rx*listener.rx+listener.ry*listener.ry+listener.rz*listener.rz)
+var p=0.0
+if d>0.000000001 and rl>0.000000001{
+p=(dx*listener.rx+dy*listener.ry+dz*listener.rz)/(d*rl)
+if d<rd{
+p=p*d/rd
+}
+}
+p=audio.clamp_pan(p)
+var pitch=1.0
+if listener.doppler>0.0 and d>0.000000001 and listener.speed>0.0{
+// The unit vector from the emitter to the listener.
+let ux=-dx/d
+let uy=-dy/d
+let uz=-dz/d
+let c=listener.speed
+let cap=c/listener.doppler
+var vl=ux*listener.vx+uy*listener.vy+uz*listener.vz
+var vs=ux*emitter.vx+uy*emitter.vy+uz*emitter.vz
+if vl>cap{
+vl=cap
+}
+if vs>cap{
+vs=cap
+}
+let top=c-listener.doppler*vl
+let bottom=c-listener.doppler*vs
+pitch=if bottom>0.000001{top/bottom}else{4.0}
+if pitch<0.25{
+pitch=0.25
+}
+if pitch>4.0{
+pitch=4.0
+}
+}
+audio.Heard{left:math.sqrt((1.0-p)*0.5)*gain,right:math.sqrt((1.0+p)*0.5)*gain,pitch:pitch,distance:d}
+}
+/// A sound in the world for `mix_positional`: where it is, how far into it we are (`start`, in frames of the sound), its volume.
+pub struct Source{
+pub sound:audio.Sound
+pub at:audio.Emitter
+pub start:Float
+pub volume:Float
+pub looped:Bool
+}
+/// A source that starts at its first frame at full volume, once.
+pub fn source(sound:audio.Sound,at:audio.Emitter)->audio.Source{
+audio.Source{sound:sound,at:at,start:0.0,volume:1.0,looped:false}
+}
+/// The mix of `sources` as `listener` hears them: `frames` stereo frames at `rate`, `2 * frames` interleaved 16-bit samples, left first. No effect, no
+/// state, no device: the same arguments give the same bytes on the interpreter, natively and on wasm (the golden tests of `std.audio` pin it), and a
+/// backend only has to play the result. (`Mixer.play_at` is the same thing kept over time.) The gains are those of the first frame and hold for the
+/// whole block, as `Voice.set_pan` does; a game cuts its mix into blocks of a frame's worth and moves its sources between them.
+pub fn mix_positional(sources:List[audio.Source],listener:audio.Listener,frames:Int,rate:Int)->Buf[I16]{
+let r=if rate<1{1}else{rate}
+var voices:List[audio.Slot]=[]
+var id=1
+for s in sources{
+voices.push(audio.Slot{id:id,snd:s.sound,pos:if s.start<0.0{0.0}else{s.start},vol:if s.volume<0.0{0.0}else{s.volume},pan:0.0,looped:s.looped,pull:none,ended:false,sp:some(s.at)})
+id+=1
+}
+var st=audio.State{rate:r,master:1.0,voices:voices,next:id,listener:listener}
+audio.mix(mut st,frames)
 }
 /// Plays sounds: `play` starts a voice, `render` gives the next block of the mix. A copy of a `Mixer` is another handle to the
 /// same mixer. At most 32 voices play at once (a new one takes the place of the oldest).
@@ -390,7 +614,7 @@ impl audio.Mixer{
 /// A mixer with no voices that gives stereo frames at `rate` samples a second, master volume 1.0.
 pub fn new(rate:Int)->audio.Mixer{
 let r=if rate<1{1}else{rate}
-audio.Mixer{rate:r,st:Shared.new(audio.State{rate:r,master:1.0,voices:[],next:1})}
+audio.Mixer{rate:r,st:Shared.new(audio.State{rate:r,master:1.0,voices:[],next:1,listener:audio.listener(0.0,0.0,0.0)})}
 }
 /// Starts `sound` at full volume in the middle.
 pub fn play(self,sound:audio.Sound)->audio.Voice{
@@ -410,7 +634,7 @@ var voices=t.voices
 if voices.len()>=audio.MAX_VOICES{
 voices=voices.drop(1)
 }
-voices.push(audio.Slot{id:id,snd:sound,pos:0.0,vol:if volume<0.0{0.0}else{volume},pan:audio.clamp_pan(pan),looped:looped,pull:none,ended:false})
+voices.push(audio.Slot{id:id,snd:sound,pos:0.0,vol:if volume<0.0{0.0}else{volume},pan:audio.clamp_pan(pan),looped:looped,pull:none,ended:false,sp:none})
 t.voices=voices
 (t,id)
 })
@@ -429,11 +653,40 @@ var voices=t.voices
 if voices.len()>=audio.MAX_VOICES{
 voices=voices.drop(1)
 }
-voices.push(audio.Slot{id:id,snd:snd,pos:0.0,vol:if volume<0.0{0.0}else{volume},pan:audio.clamp_pan(pan),looped:false,pull:some(pull),ended:false})
+voices.push(audio.Slot{id:id,snd:snd,pos:0.0,vol:if volume<0.0{0.0}else{volume},pan:audio.clamp_pan(pan),looped:false,pull:some(pull),ended:false,sp:none})
 t.voices=voices
 (t,id)
 })
 audio.Voice{id:id,st:self.st}
+}
+/// Starts `sound` in the world at `at`, at `volume`: its pan, volume fall and Doppler pitch are worked out from the mixer's listener (`set_listener`)
+/// at each `render`, so move it with `Voice.set_emitter` between blocks.
+pub fn play_at(self,sound:audio.Sound,volume:Float,looped:Bool,at:audio.Emitter)->audio.Voice{
+let id=self.st.modify(|s|{
+var t=s
+let id=t.next
+t.next+=1
+var voices=t.voices
+if voices.len()>=audio.MAX_VOICES{
+voices=voices.drop(1)
+}
+voices.push(audio.Slot{id:id,snd:sound,pos:0.0,vol:if volume<0.0{0.0}else{volume},pan:0.0,looped:looped,pull:none,ended:false,sp:some(at)})
+t.voices=voices
+(t,id)
+})
+audio.Voice{id:id,st:self.st}
+}
+/// Where and how the mixer's listener is (the voices started with `play_at` are heard from there).
+pub fn set_listener(self,listener:audio.Listener){
+self.st.update(|s|{
+var t=s
+t.listener=listener
+t
+})
+}
+/// The mixer's listener.
+pub fn listener(self)->audio.Listener{
+self.st.read(|s|s.listener)
 }
 /// A sine tone of `freq` Hz for `secs` seconds, played now.
 pub fn tone(self,freq:Float,secs:Float)->audio.Voice{
@@ -495,6 +748,23 @@ for i in 0..voices.len(){
 if voices[i].id==id{
 var v=voices[i]
 v.vol=if volume<0.0{0.0}else{volume}
+voices[i]=v
+}
+}
+t.voices=voices
+t
+})
+}
+/// Moves a voice started with `Mixer.play_at` (nothing happens to another voice).
+pub fn set_emitter(self,at:audio.Emitter){
+let id=self.id
+self.st.update(|s|{
+var t=s
+var voices=t.voices
+for i in 0..voices.len(){
+if voices[i].id==id and voices[i].sp.is_some(){
+var v=voices[i]
+v.sp=some(at)
 voices[i]=v
 }
 }
@@ -574,9 +844,18 @@ let data=snd.samples()
 let ch=snd.channels
 let count=snd.frames()
 let total=count.to[Float]()
-let step=snd.rate.to[Float]()/out_rate
-let gl=math.sqrt((1.0-v.pan)*0.5)*v.vol
-let gr=math.sqrt((1.0+v.pan)*0.5)*v.vol
+var step=snd.rate.to[Float]()/out_rate
+var gl=math.sqrt((1.0-v.pan)*0.5)*v.vol
+var gr=math.sqrt((1.0+v.pan)*0.5)*v.vol
+match v.sp{
+none=>{}
+some(at)=>{
+let h=audio.hear(s.listener,at)
+gl=h.left*v.vol
+gr=h.right*v.vol
+step=step*h.pitch
+}
+}
 var alive=count>0
 var f=0
 while alive and f<n{

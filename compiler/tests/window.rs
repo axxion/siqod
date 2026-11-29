@@ -60,7 +60,7 @@ fn window_file(name: &str) -> String {
 fn package(tag: &str, main: &str) -> std::path::PathBuf {
     let dir = common::scratch(tag);
     std::fs::create_dir_all(dir.join("src")).unwrap();
-    std::fs::write(dir.join("siq.toml"), format!("[package]\nname = \"{}\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[caps]\nallow = [\"ui\", \"io\", \"ffi\", \"unsafe\", \"time\"]\n", tag.replace('-', "_"))).unwrap();
+    std::fs::write(dir.join("siq.toml"), format!("[package]\nname = \"{}\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[caps]\nallow = [\"ui\", \"io\", \"env\", \"ffi\", \"unsafe\", \"time\"]\n", tag.replace('-', "_"))).unwrap();
     std::fs::write(dir.join("src/main.sq"), main).unwrap();
     dir
 }
@@ -143,6 +143,60 @@ fn a_window_gives_a_game_the_desktop() {
     } else {
         assert_eq!(out, want);
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The X11 clipboard (5.12n, `window/clip_linux.sq`): one program owns `CLIPBOARD` and a second one, another client of the same private `Xvfb`, reads it: a text that fits one
+/// request, then 988,889 bytes that go in pieces (INCR), then the reader takes the clipboard over, reads its own text and an empty one, and nobody owns `PRIMARY`. Both ends are
+/// ours, so this shows that the protocol is kept between two processes, not that every other toolkit reads it (that is the person's check). Linux only.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_x11_clipboard_is_shared_between_two_clients() {
+    use std::io::BufRead;
+    let dir = package("window-clip", &window_file("clip_linux.sq"));
+    let exe = dir.join("clip_linux");
+    let built = common::siq_in(&dir, &["build", "src/main.sq", "-o", exe.to_str().unwrap()]);
+    assert_eq!(built.status, 0, "{}", built.stderr);
+    let Some(server) = common::x_server() else {
+        eprintln!("skipped: no X server here (install Xvfb, or name a display in SIQ_WINDOW_DISPLAY)");
+        return;
+    };
+    for (kind, bytes) in [("small", 30), ("big", 988889)] {
+        let mut owner = std::process::Command::new(&exe);
+        owner.args(["owner", kind]).current_dir(&dir).env("DISPLAY", &server.display).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
+        if server.child.is_some() {
+            owner.env_remove("XAUTHORITY");
+        }
+        let mut owner = owner.spawn().unwrap();
+        let mut first = String::new();
+        std::io::BufReader::new(owner.stdout.take().unwrap()).read_line(&mut first).unwrap();
+        let mut reader = std::process::Command::new(&exe);
+        reader.args(["reader", kind]).current_dir(&dir).env("DISPLAY", &server.display);
+        if server.child.is_some() {
+            reader.env_remove("XAUTHORITY");
+        }
+        let ran = common::output_within(&mut reader).unwrap();
+        let _ = owner.kill();
+        let _ = owner.wait();
+        let out = common::text(&ran.stdout);
+        assert_eq!((ran.status.code(), common::text(&ran.stderr)), (Some(0), String::new()), "{out}");
+        assert_eq!(first, format!("owned yes bytes {bytes}\n"));
+        assert_eq!(out, format!("read {kind} yes bytes {bytes}\nprimary empty yes\ntake over yes\nown text back yes\nempty text yes\n"));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `window.attach_pointers` (5.12l, 5.12m, `window/pointers.sq`): the mouse by posted messages and two fingers by `WM_POINTER*`, read as the polled state of
+/// `std.input` (a press, a release with its delta, the wheel, two touches and their gesture, the taps, a lost focus letting everything go). Windows only.
+#[test]
+fn a_window_feeds_the_polled_pointer_state() {
+    if !cfg!(windows) {
+        eprintln!("skipped: the window's pointer state is tested with Windows messages here (the other systems post other events)");
+        return;
+    }
+    let dir = package("window-pointers", &window_file("pointers.sq"));
+    let Some(out) = build_and_run(&dir, "src/main.sq") else { return };
+    assert_eq!(out, window_file("pointers_expected.txt"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
