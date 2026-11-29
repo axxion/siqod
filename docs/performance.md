@@ -1268,3 +1268,20 @@ The `kinds` set (512 x 512, the best of 9, before / after in ms): the atlas in 8
 **Why no flag that skips the checksums.** The CRC-32 of every chunk (7.7 ms of the 209 for the set) and the Adler-32 of the pixels (14 ms, in the inflate) are 10% of the time together; the default is that a damaged file is an error (`Checksum`), as the PNG specification asks of a reader that reports corrupt files, and a `decode_unchecked` would give a game that reads files it shipped itself 10% for a mode that cannot tell a truncated download from a good one. Not added.
 
 **Tests.** `std.rs` `png_reads_the_suite_and_writes_what_it_reads` (PngSuite: 170 files, native and a sample on the interpreter), `native.rs` `deflate_gzip_and_zlib` (now with overlapping matches of every short distance, the CRC-32 and the Adler-32 against their definitions on 20 KB, and `unzlib_buf` with a size too small, right and too large, native and interpreter) and `png_decode_all_matches_decode` (`compiler/tests/lib/png_all.sq`: RGBA, RGB, gray and palette images, a damaged file, `decode_all` and `decode` the same, native and interpreter, and on `wasm` under node, run by hand and by `wasm.rs`: the vector code is behind `Int.simd_ok()`, so `wasm` takes the byte loops (found by compiling it for `wasm` first: `U8x16` is `E0218` there)), the whole `cargo test` on Windows (666 passed, 0 failed, with the pinned seed; the two recorded outputs `run_repo.txt` and `queries.txt` were re-recorded for the two new programs and the two inference variables more that linking `task` into `std.png` adds) and on Linux (WSL Ubuntu, `cargo test --release`: 669 passed, 0 failed), the bootstrap with the pinned seed (stage 2 = stage 3) and the regenerated `stdsrc.sq` and `topicsrc.sq` (a compiler built from the tree writes the files it was built from).
+
+### 5.12p and 5.12q: `art.bake_batch` and the sub-pixel placement (2026-11-29; game ids C32 and C31)
+
+`bench/art/batch.sq` (`siq build bench/art/batch.sq -o batch.exe`, `SIQ_THREADS=n ./batch.exe [fine]`), native Windows, 64 characters (8 poses of a made-up character, each in 8 yaws, gouache look, one `Surfels` of 1,171 or 4,759 samples a pose), best of three rounds, milliseconds for all 64:
+
+| frame, threads | `art.bake` in a loop | `art.bake_batch` | `art.render` in a loop | `art.render_batch` |
+|---|---|---|---|---|
+| 36 x 66 (32 px/m), 1 | 85 | 91 | 54 | 55 |
+| 36 x 66, 2 | 61 | 58 | 41 | 39 |
+| 36 x 66, 8 | 57 | 33 | 42 | 27 |
+| 52 x 96 (48 px/m, `fine`), 1 | 188 | 201 | 123 | 130 |
+| 52 x 96, 2 | 136 | 120 | 97 | 77 |
+| 52 x 96, 8 | 107 | 61 | 87 | 47 |
+
+One `art.bake` of a small sprite has a handful of bands, so a loop of them uses a few cores for a few hundred microseconds at a time and waits at the end of every stage. The batch is one parallel stage over the projections of all jobs, one over all their bands, one over the gather and one for the look: 1.7 to 1.9 times a loop at 8 threads, 1.1 times at 2, and 5 percent slower at one thread (the extra pass of pairs and parts). It does not scale to 8 times: the stages are short, and a 52 x 96 frame is 1.5 MB of samples that the gather copies once. The bytes of every job are those of `art.bake` (a property test, `compiler/tests/art/src/free_props.sq`, and the hashes of `expected_free.txt` on every target and for 1, 2 and 8 threads). A batch is baked in runs of jobs whose pictures (`w * h * 384` bytes each) stay under 64 MiB, so its memory does not grow with its length; `art.sheet` uses it for the directions of each pose.
+
+`Cel.shifted` (a cel of 36 x 66 moved by a quarter pixel: a pass over its planes, 0.07 ms; 52 x 96: 0.145 ms) makes `sprite.draw_at` of 400 sprites in a frame of 320 x 180 cost 29 ms (60 ms for the larger cel) against 2.3 ms (3.4) for `draw`; `sprite.Shifts.of(cel, smooth)` makes the 16 moved cels once and `Shifts.draw` costs what `draw` does (2.5 ms and 3.6 ms), so keep the shifted cels of anything that is drawn often.

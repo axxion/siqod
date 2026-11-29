@@ -61,9 +61,16 @@ cel       sprite.Cel.from_art(art_sprite)   sprite.Cel.make(albedo, normal, dept
 draw      sprite.draw(mut frame, cel, x, y, depth) -> pixels written   sprite.draw_lut(mut frame, cel, x, y, depth, lut)   sprite.place(cam, wx, wy, wz) -> (x, y, depth)
           a pixel is written where the cel holds the object and is nearer than or as near as the frame: every plane, hard edges, no blending; a later draw wins a tie, so layers stack
           the part outside the frame is cut (clipping), a row of the cel is looked at from its first to its last solid pixel only, runs are copied plane by plane
+subpixel  sprite.draw_at(mut frame, cel, x: Float, y: Float, depth, smooth) -> pixels written (also draw_at_lut, Item.at): the rounded pivot lands on (x, y) kept to a quarter pixel (sprite.SUB = 4); whole x, y = draw, byte for byte
+          c.shifted(qx, qy, smooth) (steps 0 to 3; the cel moved right/down, a pixel more): a new pixel is the object if at least half its weight is on object pixels (the silhouette stays hard); depth, normal, id, coverage are never mixed
+          (those of the heaviest texel, the nearer on a tie); smooth also averages albedo, ao, sky, emissive over object texels only (no fringe; a palette look: keep false). sprite.Shifts.of(cel, smooth).draw(mut frame, x, y, depth): the 16 cels made once
+          cost (36 x 66 cel): shifted 0.07 ms, so draw_at of 400 moved cels 29 ms against 2.3 ms for draw; Shifts.draw 2.5 ms. cam.project(p) gives the float place; art `cam.nudge` re-bakes an exact sub-pixel cel
 lut       sprite.Lut.identity()   l.set(id, r, g, b) (64 is 1.0 up to 255)   l.tint(id, r, g, b)   l.recolour(id, from_rgb, to_rgb)   l.get(id)   (the albedo of material id: min(255, (c * m + 32) / 64); ids are kept)
 batch     sprite.Item.new(cel, x, y, depth).with_lut(lut)   sprite.draw_many(mut frame, items) -> (items drawn, pixels written): culls what misses the frame, nearest first, a stable sort
 clips     sprite.Clip { name, fps, mode, frames, first }   c.step(t) (LOOP, ONCE, PINGPONG)   c.length()   sprite.heading(dx, dz, 8) -> the direction of a sheet for a walk along (dx, dz)
+yaw       sprite.view_dir(yaw, dirs) -> the nearest direction (a half step goes to the later one; any yaw, wrapped: -22.5 and 337.5 are direction 0 of 8)   sprite.yaw_error(yaw, dirs) <= 180 / dirs   sprite.dir_yaw(dir, dirs)
+          sprite.view_yaw(cam_yaw, facing_deg) = the view of a figure facing facing_deg (atan2(dx, dz) in degrees); .cel_yaw(clip, step, yaw, flip): no blend of two directions, the view jumps 360 / dirs where the choice changes
+          for the exact view bake at that yaw (`art.bake_yaw`, `siq topic art`): sprite.Cel.from_art makes a cel of dirs 0 and its yaw, flip uses it (runtime only: a container keeps dir and dirs)
 sets      sprite.SpriteSet.new(dirs)   .add_sheet(name, fps, mode, art_sheet)   .add_clip(name, fps, mode, cels)   .clip(name) -> Int   .cel(clip, step, dir, flip)   .cel_at(clip, t, dir, flip)
           a set read from a container: sprite.from_asset(asset, object, dirs, lazy) -> Res (frames grouped by Frame.clip, ordered by step and direction; lazy reads a cel when first used)
           .preload(clip) !async   .evict(clip) -> Int   .resident()   (a mirror is made once and kept)
