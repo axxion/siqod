@@ -1417,6 +1417,16 @@ fn deflate_gzip_and_zlib() {
     assert_eq!(out, include_str!("lib/compress.out").replace("\r\n", "\n"));
 }
 
+/// `png.decode_all` (C21): the images of a list decoded on the threads of the program are what `decode` gives each, in
+/// order, with the interpreter and native code agreeing.
+#[test]
+fn png_decode_all_matches_decode() {
+    let out = same("png-all", include_str!("lib/png_all.sq"));
+    assert_eq!(out, include_str!("lib/png_all.out").replace("
+", "
+"));
+}
+
 /// `std.template` (R.4b): values, loops, conditions, escaping, lines of block tags left out, and
 /// errors with their places.
 #[test]

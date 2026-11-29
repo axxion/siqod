@@ -1,0 +1,336 @@
+// The PNG set of bench/png (C21): synthetic, deterministic images that look like game art, about 20 MB of
+// decoded RGBA in all, written with the filters, depths, colour types and interlacing a game's files use.
+//
+//     siq build bench/png/gen.sq -o gen.exe && gen.exe OUTDIR
+//
+// `OUTDIR/main/*.png`: five images of 1024 x 1024 (4 MB of RGBA each, 21 MB together):
+//   atlas_rgba8     sprite atlas, RGBA 8-bit, each row the best of the five filters
+//   texture_rgb8    smooth texture with grain, RGB 8-bit, best filter per row
+//   atlas_rgba16    the atlas as RGBA 16-bit (the low bytes noisy), best filter per row
+//   atlas_pal8      palette 8-bit (colour 0 clear), the filters cycle None, Sub, Up, Average, Paeth by row
+//   atlas_adam7     the atlas as RGBA 8-bit, interlaced (Adam7), best filter per pass row
+// `OUTDIR/kinds/*.png`: one image of 512 x 512 of the other kinds (gray 8/16/1, gray+alpha, RGB 16, palette 4, Adam7 RGB).
+// Every image is built from integers only, so the files are the same on every machine.
+use std.png
+use std.compress
+use std.hash
+use std.fs
+
+fn noise(x:Int,y:Int,s:Int)->Int{
+var v=x*374761393+y*668265263+s*1274126177
+v=(v^(v>>13)).wrap_mul(1274126177)
+(v^(v>>16))&2147483647
+}
+
+fn clamp(v:Int)->Int{
+if v<0{0}else if v>255{255}else{v}
+}
+
+// The atlas: tiles of 64 x 64 with discs, rounded cards, dithered patches and striped sprites.
+fn atlas(x:Int,y:Int)->(Int,Int,Int,Int){
+let th=noise(x/64,y/64,1)
+let lx=x%64-32
+let ly=y%64-32
+let r0=64+(th>>3)%160
+let g0=64+(th>>11)%160
+let b0=64+(th>>19)%160
+let kind=th%4
+if kind==0{
+let d2=lx*lx+ly*ly
+if d2>900{
+return (0,0,0,0)
+}
+let light=255-d2*150/900+(lx+ly)/2
+let a=if d2>784{255-(d2-784)*255/116}else{255}
+let rim=if d2>700{3}else{4}
+return (clamp(r0*light/255*rim/4),clamp(g0*light/255*rim/4),clamp(b0*light/255*rim/4),a)
+}
+if kind==1{
+if lx<-28 or lx>27 or ly<-28 or ly>27{
+return (0,0,0,0)
+}
+let edge=lx<-26 or lx>25 or ly<-26 or ly>25
+if edge{
+return (r0/3,g0/3,b0/3,255)
+}
+let t=(ly+32)*4
+return (clamp(r0+t/2-40),clamp(g0+t/3-30),clamp(b0-t/4+20),255)
+}
+if kind==2{
+let on=((lx>>2)+(ly>>2))&1
+let n=noise(x,y,2)%9-4
+let base=if on==1{r0}else{r0/2}
+return (clamp(base+n),clamp(if on==1{g0}else{g0/2}+n),clamp(if on==1{b0}else{b0/2}+n),255)
+}
+let band=(lx+ly+64)%16
+if band<4{
+return (clamp(r0+lx),clamp(g0+ly),clamp(b0),255)
+}
+(0,0,0,0)
+}
+
+// The texture: smooth bands with a little grain, opaque.
+fn texture(x:Int,y:Int)->(Int,Int,Int,Int){
+let t1=(x+y/2)%512
+let t2=(y*2+512-x/3)%512
+let t3=(x/2+y/2)%256
+let tri1=if t1<256{t1}else{511-t1}
+let tri2=if t2<256{t2}else{511-t2}
+let tri3=if t3<128{t3*2}else{511-t3*2}
+let n=noise(x,y,3)%7-3
+let crack=if noise(x/16,y/16,4)%23==0 and (x+y)%16<2{40}else{0}
+(clamp(tri1/2+tri3/4+n-crack+30),clamp(tri2/2+n-crack+20),clamp(tri3/2+tri1/4+n-crack+10),255)
+}
+
+// Painted art has grain: a little independent noise on each colour channel of an opaque or half clear pixel.
+fn pixel(which:Int,x:Int,y:Int)->(Int,Int,Int,Int){
+if which==2{
+// Noise with a gradient under it: little for the filters or the matches to find.
+let n=noise(x,y,7)
+return (clamp(x/4+(n&63)),clamp(y/4+((n>>6)&63)),clamp((x+y)/8+((n>>12)&63)),255)
+}
+let(r,g,b,a)=if which==1{texture(x,y)}else{atlas(x,y)}
+if a==0{
+return (r,g,b,a)
+}
+let amp=if which==1{17}else{7}
+let h=noise(x,y,9)
+(clamp(r+h%amp-amp/2),clamp(g+(h>>8)%amp-amp/2),clamp(b+(h>>16)%amp-amp/2),a)
+}
+
+// The bytes of one pixel of a colour type and depth, packed into `row` (for depths under 8 the samples of a
+// row share bytes, so `k` is the pixel's place in the row).
+fn put_pixel(mut row:Buf[U8],ctype:Int,depth:Int,k:Int,x:Int,y:Int,p:(Int,Int,Int,Int)){
+let(r,g,b,a)=p
+let gray=(r*3+g*5+b*2)/10
+// A 16-bit sample is the 8-bit one with a low byte that follows it, plus a little noise.
+let lo=|c:Int,s:Int|(c*7+noise(x,y,s)%11)&255
+if ctype==6{
+if depth==8{
+row[k*4]=r.to[U8]()
+row[k*4+1]=g.to[U8]()
+row[k*4+2]=b.to[U8]()
+row[k*4+3]=a.to[U8]()
+}else{
+let vals=[r,g,b,a]
+for c in 0..4{
+row[k*8+c*2]=vals[c].to[U8]()
+row[k*8+c*2+1]=lo(vals[c],c).to[U8]()
+}
+}
+}else if ctype==2{
+let vals=[r,g,b]
+if depth==8{
+for c in 0..3{
+row[k*3+c]=vals[c].to[U8]()
+}
+}else{
+for c in 0..3{
+row[k*6+c*2]=vals[c].to[U8]()
+row[k*6+c*2+1]=lo(vals[c],c).to[U8]()
+}
+}
+}else if ctype==0{
+if depth==8{
+row[k]=gray.to[U8]()
+}else if depth==16{
+row[2*k]=gray.to[U8]()
+row[2*k+1]=lo(gray,5).to[U8]()
+}else{
+let v=gray>>(8-depth)
+let bit=k*depth
+let sh=8-depth-bit%8
+row[bit/8]=((row[bit/8].to[Int]())|(v<<sh)).to[U8]()
+}
+}else if ctype==4{
+if depth==8{
+row[k*2]=gray.to[U8]()
+row[k*2+1]=a.to[U8]()
+}else{
+row[k*4]=gray.to[U8]()
+row[k*4+1]=lo(gray,5).to[U8]()
+row[k*4+2]=a.to[U8]()
+row[k*4+3]=lo(a,6).to[U8]()
+}
+}else{
+// Palette: colour 0 is clear, the others a ramp of the grey level.
+let levels=1<<depth
+var idx=if a<128{0}else{1+gray*(levels-2)/255}
+if idx>=levels{
+idx=levels-1
+}
+if depth==8{
+row[k]=idx.to[U8]()
+}else{
+let bit=k*depth
+let sh=8-depth-bit%8
+row[bit/8]=((row[bit/8].to[Int]())|(idx<<sh)).to[U8]()
+}
+}
+}
+
+fn paeth(a:Int,b:Int,c:Int)->Int{
+let p=a+b-c
+let pa=(p-a).abs()
+let pb=(p-b).abs()
+let pc=(p-c).abs()
+if pa<=pb and pa<=pc{a}else if pb<=pc{b}else{c}
+}
+
+// The row `cur` (below `prev`) filtered with type `ft`, its bytes written into `out` from `at`.
+fn filtered(mut out:Buf[U8],at:Int,ft:Int,cur:Buf[U8],prev:Buf[U8],unit:Int){
+out[at]=ft.to[U8]()
+let n=cur.len()
+for i in 0..n{
+let x=cur[i].to[Int]()
+let a=if i>=unit{cur[i-unit].to[Int]()}else{0}
+let b=prev[i].to[Int]()
+let c=if i>=unit{prev[i-unit].to[Int]()}else{0}
+let pred=match ft{
+0=>0
+1=>a
+2=>b
+3=>(a+b)/2
+_=>paeth(a,b,c)
+}
+out[at+1+i]=((x-pred)&255).to[U8]()
+}
+}
+
+fn cost(row:Buf[U8],at:Int,n:Int)->Int{
+var s=0
+for i in 0..n{
+let v=row[at+1+i].to[Int]()
+s+=if v<128{v}else{256-v}
+}
+s
+}
+
+// The PNG of `which` (0 atlas, 1 texture) at w x h in the colour type and depth, interlaced or not; `mode` -1 picks the
+// best filter of each row, 0 to 4 forces one, 5 cycles through all five by row.
+fn make(which:Int,w:Int,h:Int,ctype:Int,depth:Int,lace:Int,mode:Int,idat:Int)->Bytes{
+let chans=match ctype{
+0=>1
+2=>3
+3=>1
+4=>2
+_=>4
+}
+let bits=chans*depth
+let unit=if bits<8{1}else{bits/8}
+var x0s=[0]
+var y0s=[0]
+var dxs=[1]
+var dys=[1]
+if lace==1{
+x0s=[0,4,0,2,0,1,0]
+y0s=[0,0,4,0,2,0,1]
+dxs=[8,8,4,4,2,2,1]
+dys=[8,8,8,4,4,2,2]
+}
+var parts:List[Bytes]=[]
+var used=[0,0,0,0,0]
+for p in 0..x0s.len(){
+let pw=(w-x0s[p]+dxs[p]-1)/dxs[p]
+let ph=(h-y0s[p]+dys[p]-1)/dys[p]
+if pw<=0 or ph<=0{
+continue
+}
+let rowlen=(pw*bits+7)/8
+var prev:Buf[U8]=Buf.new(rowlen)
+var raw:Buf[U8]=Buf.new(ph*(1+rowlen))
+var trial:Buf[U8]=Buf.new(1+rowlen)
+for r in 0..ph{
+var cur:Buf[U8]=Buf.new(rowlen)
+let y=y0s[p]+r*dys[p]
+for k in 0..pw{
+let x=x0s[p]+k*dxs[p]
+put_pixel(mut cur,ctype,depth,k,x,y,pixel(which,x,y))
+}
+var best=0
+if mode>=0 and mode<5{
+best=mode
+}else if mode==5{
+best=r%5
+}else{
+var best_cost=-1
+for ft in 0..5{
+filtered(mut trial,0,ft,cur,prev,unit)
+let c=cost(trial,0,rowlen)
+if best_cost<0 or c<best_cost{
+best_cost=c
+best=ft
+}
+}
+}
+filtered(mut raw,r*(1+rowlen),best,cur,prev,unit)
+used[best]+=1
+prev=cur
+}
+parts.push(raw.to_bytes())
+}
+let packed=compress.zlib(Bytes.join_all(parts))
+var chunks=[Bytes.of([137,80,78,71,13,10,26,10]),chunk("IHDR",Bytes.join_all([be(w),be(h),Bytes.of([depth,ctype,0,0,lace])]))]
+if ctype==3{
+let levels=1<<depth
+var plte:List[Int]=[]
+for i in 0..levels{
+let v=if levels>1{i*255/(levels-1)}else{0}
+plte.push(v/2+(i*37)%64)
+plte.push(v)
+plte.push(255-v/2)
+}
+chunks.push(chunk("PLTE",Bytes.of(plte)))
+chunks.push(chunk("tRNS",Bytes.of([0])))
+}
+if idat>0{
+var at=0
+while at<packed.len(){
+let to=packed.len().min(at+idat)
+chunks.push(chunk("IDAT",packed[at..to]))
+at=to
+}
+}else{
+chunks.push(chunk("IDAT",packed))
+}
+chunks.push(chunk("IEND",Bytes.of([])))
+print("  filters none/sub/up/avg/paeth: {used}")
+Bytes.join_all(chunks)
+}
+
+fn be(n:Int)->Bytes{
+Bytes.of([(n>>24)&255,(n>>16)&255,(n>>8)&255,n&255])
+}
+
+fn chunk(tag:Str,body:Bytes)->Bytes{
+let named=tag.to_bytes().plus(body)
+Bytes.join_all([be(body.len()),named,be(hash.crc32_bytes(named))])
+}
+
+fn save(dir:Str,name:Str,data:Bytes)!fs{
+print("{name}: {data.len()} bytes")
+match fs.write_bytes("{dir}/{name}.png",data){
+ok(_)=>{}
+err(e)=>print("write failed: {e}")
+}
+}
+
+pub fn main()!fs!env!stdio{
+let out=arg(0)
+let _=fs.create_dir("{out}/main")
+let _=fs.create_dir("{out}/kinds")
+save("{out}/main","atlas_rgba8",make(0,1024,1024,6,8,0,-1,0))
+save("{out}/main","texture_rgb8",make(1,1024,1024,2,8,0,-1,0))
+save("{out}/main","atlas_rgba16",make(0,1024,1024,6,16,0,-1,0))
+save("{out}/main","atlas_pal8",make(0,1024,1024,3,8,0,5,0))
+save("{out}/main","atlas_adam7",make(0,1024,1024,6,8,1,-1,0))
+save("{out}/kinds","atlas_rgba8_idat8k",make(0,1024,1024,6,8,0,-1,8192))
+save("{out}/kinds","noise_rgba8",make(2,512,512,6,8,0,-1,0))
+save("{out}/kinds","gray8",make(1,512,512,0,8,0,-1,0))
+save("{out}/kinds","gray16",make(1,512,512,0,16,0,-1,0))
+save("{out}/kinds","gray1",make(0,512,512,0,1,0,-1,0))
+save("{out}/kinds","graya8",make(0,512,512,4,8,0,-1,0))
+save("{out}/kinds","rgb16",make(1,512,512,2,16,0,-1,0))
+save("{out}/kinds","pal4",make(0,512,512,3,4,0,-1,0))
+save("{out}/kinds","rgb8_adam7",make(1,512,512,2,8,1,-1,0))
+}

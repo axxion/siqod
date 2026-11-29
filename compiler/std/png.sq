@@ -56,30 +56,29 @@ d[at]*16777216+d[at+1]*65536+d[at+2]*256+d[at+3]
 fn be(n:Int)->Bytes{
 Bytes.of([(n>>24)&255,(n>>16)&255,(n>>8)&255,n&255])
 }
-// The Paeth predictor: of left, above and upper left, the one nearest to left + above - upper left.
-fn paeth(a:Int,b:Int,c:Int)->Int{
-let p=a+b-c
-let pa=if p>a{p-a}else{a-p}
-let pb=if p>b{p-b}else{b-p}
-let pc=if p>c{p-c}else{c-p}
-if pa<=pb and pa<=pc{a}else if pb<=pc{b}else{c}
-}
-// The `k`-th sample of a row of samples of `depth` bits each.
-fn sample(row:Buf[U8],depth:Int,k:Int)->Int{
+// The `k`-th sample of the row at `b` in `raw`, of samples of `depth` bits each.
+fn sample(raw:Buf[U8],b:Int,depth:Int,k:Int)->Int{
 if depth==8{
-return row[k].to[Int]()
+return raw[b+k].to[Int]()
 }
 if depth==16{
-return row[2*k].to[Int]()*256+row[2*k+1].to[Int]()
+return raw[b+2*k].to[Int]()*256+raw[b+2*k+1].to[Int]()
 }
 let bit=k*depth
-(row[bit/8].to[Int]()>>(8-depth-bit%8))&((1<<depth)-1)
+(raw[b+bit/8].to[Int]()>>(8-depth-bit%8))&((1<<depth)-1)
 }
 // A sample of `depth` bits as a byte.
 fn byte_of(v:Int,depth:Int)->Int{
 if depth==8{v}else if depth==16{v>>8}else{v*255/((1<<depth)-1)}
 }
-/// The image of PNG data.
+/// The images of several PNGs, each decoded as `decode` does, on the threads of the program (`SIQ_THREADS`, `siq topic tasks`): the answers
+/// are in the order of `files`, whatever the thread count. A game that reads all its sprite sheets and textures at the start can give them
+/// all at once.
+pub fn decode_all(files:List[Bytes])->List[Res[png.Image,png.Err]]!async{
+task.par_map(files,|data|png.decode(data))
+}
+/// The image of PNG data. About 100 MB of RGBA pixels a second on one thread for the usual files (the inflating of the pixels is half the time, the
+/// unfiltering a third); every chunk's CRC-32 and the Adler-32 of the pixels are checked.
 pub fn decode(data:Bytes)->Res[png.Image,png.Err]{
 let n=data.len()
 if n<8{
@@ -178,12 +177,6 @@ return err(png.Err.Bad("no `IDAT` chunk"))
 if kind==3 and palette.is_empty(){
 return err(png.Err.Bad("no palette"))
 }
-let raw=match compress.unzlib(Bytes.join_all(parts)){
-ok(bytes)=>bytes
-err(compress.Err.Truncated)=>return err(png.Err.Truncated)
-err(compress.Err.Checksum(_))=>return err(png.Err.Checksum("IDAT"))
-err(compress.Err.Bad(why))=>return err(png.Err.Bad(why))
-}
 let chans=match kind{
 0=>1
 2=>3
@@ -212,10 +205,45 @@ if cw>0 and ch>0{
 need+=ch*(1+(cw*bits+7)/8)
 }
 }
-if raw.len()<need{
+let packed=if parts.len()==1{parts[0]}else{Bytes.join_all(parts)}
+// The size the stream is expected to have, for the buffer (a stream cannot be more than 1032 times its size: a false header does not
+// ask for gigabytes).
+let(raw,raw_len)=match compress.unzlib_buf(packed,need.min(packed.len()*1032+1024)){
+ok(got)=>got
+err(compress.Err.Truncated)=>return err(png.Err.Truncated)
+err(compress.Err.Checksum(_))=>return err(png.Err.Checksum("IDAT"))
+err(compress.Err.Bad(why))=>return err(png.Err.Bad(why))
+}
+if raw_len<need{
 return err(png.Err.Truncated)
 }
+// How a row is turned into RGBA pixels: 1 to 9 by the colour type and depth (the common ones, in `row_fast`), 0 the general way.
+let mode=if kind==6{
+if depth==8{1}else{2}
+}else if kind==2 and alphas.len()<6{
+if depth==8{3}else{4}
+}else if kind==3 and depth==8{
+5
+}else if kind==0 and alphas.len()<2{
+if depth==8{6}else if depth==16{7}else{0}
+}else if kind==4{
+if depth==8{8}else{9}
+}else{
+0
+}
+// The palette as RGBA, four bytes a colour (the general way reads the lists).
+var pal:Buf[U8]=Buf.new(if mode==5{1024}else{0})
+if mode==5{
+for ci in 0..palette.len()/3{
+pal[ci*4]=palette[ci*3].to[U8]()
+pal[ci*4+1]=palette[ci*3+1].to[U8]()
+pal[ci*4+2]=palette[ci*3+2].to[U8]()
+pal[ci*4+3]=(if ci<alphas.len(){alphas[ci]}else{255}).to[U8]()
+}
+}
+let ncol=palette.len()/3
 var out:Buf[U8]=Buf.new(width*height*4)
+var raw=raw
 var pos=0
 for p in 0..x0s.len(){
 let pw=(width-x0s[p]+dxs[p]-1)/dxs[p]
@@ -224,36 +252,302 @@ if pw<=0 or ph<=0{
 continue
 }
 let rowlen=(pw*bits+7)/8
-var cur:Buf[U8]=Buf.new(rowlen)
-var prev:Buf[U8]=Buf.new(rowlen)
 for r in 0..ph{
-let ft=raw[pos]
+let ft=raw[pos].to[Int]()
 if ft>4{
 return err(png.Err.Bad("filter type {ft}"))
 }
-for i in 0..rowlen{
-let x=raw[pos+1+i]
-let a=if i>=unit{cur[i-unit].to[Int]()}else{0}
-let b=prev[i].to[Int]()
-let c=if i>=unit{prev[i-unit].to[Int]()}else{0}
-let v=match ft{
-0=>x
-1=>x+a
-2=>x+b
-3=>x+(a+b)/2
-_=>x+png.paeth(a,b,c)
+// The row is unfiltered where it is, over the row above it (already unfiltered).
+png.unfilter(mut raw,pos+1,pos-rowlen,rowlen,unit,ft,r>0)
+let dst=((y0s[p]+r*dys[p])*width+x0s[p])*4
+let bad=if mode==0{
+png.row_slow(raw,pos+1,kind,depth,pw,mut out,dst,dxs[p]*4,palette,alphas)
+}else{
+png.row_fast(mode,raw,pos+1,pw,mut out,dst,dxs[p]*4,pal,ncol)
 }
-cur[i]=(v&255).to[U8]()
+if bad>=0{
+return err(png.Err.Bad("colour {bad} of a palette of {palette.len()/3}"))
 }
 pos+=1+rowlen
-let line=(y0s[p]+r*dys[p])*width
+}
+}
+ok(png.Image{width:width,height:height,rgba:out})
+}
+// The Paeth predictor: of left, above and upper left, the one nearest to left + above - upper left, from the three differences (`b - c`, `a - c`, `a + b - 2c`: the distances of `a + b - c` to `a`, `b`, `c`).
+fn paeth(a:Int,b:Int,c:Int)->Int{
+let d=b-c
+// Over a level run (above equal to upper left) the predictor is the byte to the left, under a vertical edge (left equal to upper left) the one above.
+if d==0{
+return a
+}
+let e=a-c
+if e==0{
+return b
+}
+let pa=if d<0{-d}else{d}
+let pb=if e<0{-e}else{e}
+let f=d+e
+let pc=if f<0{-f}else{f}
+if pa<=pb and pa<=pc{a}else if pb<=pc{b}else{c}
+}
+// The row of `n` bytes at `b` in `raw` as it was filtered with type `ft` becomes the row it filtered; `pb` is the row above it
+// (`above`: there is one; else it is all zeros) and `unit` the bytes of a pixel (1 for less than 8 bits).
+fn unfilter(mut raw:Buf[U8],b:Int,pb:Int,n:Int,unit:Int,ft:Int,above:Bool){
+if ft==0{
+return
+}
+if ft==2{
+if not above{
+return
+}
+var i=0
+if Int.simd_ok(){
+while i+16<=n{
+raw.store16(b+i,U8x16.load_buf(raw,b+i).wrap_add(U8x16.load_buf(raw,pb+i)))
+i+=16
+}
+}
+while i<n{
+raw[b+i]=((raw[b+i].to[Int]()+raw[pb+i].to[Int]())&255).to[U8]()
+i+=1
+}
+return
+}
+// With nothing above, the average is half the byte to the left and the Paeth predictor is the byte to the left.
+if ft==1 or not above{
+if unit==4{
+var a0=0
+var a1=0
+var a2=0
+var a3=0
+var i=0
+let half=ft==3
+while i+4<=n{
+a0=(raw[b+i].to[Int]()+(if half{a0>>1}else{a0}))&255
+a1=(raw[b+i+1].to[Int]()+(if half{a1>>1}else{a1}))&255
+a2=(raw[b+i+2].to[Int]()+(if half{a2>>1}else{a2}))&255
+a3=(raw[b+i+3].to[Int]()+(if half{a3>>1}else{a3}))&255
+raw[b+i]=a0.to[U8]()
+raw[b+i+1]=a1.to[U8]()
+raw[b+i+2]=a2.to[U8]()
+raw[b+i+3]=a3.to[U8]()
+i+=4
+}
+return
+}
+if ft==3{
+for i in unit..n{
+raw[b+i]=((raw[b+i].to[Int]()+(raw[b+i-unit].to[Int]()>>1))&255).to[U8]()
+}
+return
+}
+if unit==3{
+var a0=0
+var a1=0
+var a2=0
+var i=0
+while i+3<=n{
+a0=(a0+raw[b+i].to[Int]())&255
+a1=(a1+raw[b+i+1].to[Int]())&255
+a2=(a2+raw[b+i+2].to[Int]())&255
+raw[b+i]=a0.to[U8]()
+raw[b+i+1]=a1.to[U8]()
+raw[b+i+2]=a2.to[U8]()
+i+=3
+}
+return
+}
+for i in unit..n{
+raw[b+i]=((raw[b+i].to[Int]()+raw[b+i-unit].to[Int]())&255).to[U8]()
+}
+return
+}
+if ft==3{
+// Average: the bytes left and above, halved.
+for i in 0..unit{
+raw[b+i]=((raw[b+i].to[Int]()+(raw[pb+i].to[Int]()>>1))&255).to[U8]()
+}
+if unit==4{
+var a0=raw[b].to[Int]()
+var a1=raw[b+1].to[Int]()
+var a2=raw[b+2].to[Int]()
+var a3=raw[b+3].to[Int]()
+var i=4
+while i+4<=n{
+a0=(raw[b+i].to[Int]()+((a0+raw[pb+i].to[Int]())>>1))&255
+a1=(raw[b+i+1].to[Int]()+((a1+raw[pb+i+1].to[Int]())>>1))&255
+a2=(raw[b+i+2].to[Int]()+((a2+raw[pb+i+2].to[Int]())>>1))&255
+a3=(raw[b+i+3].to[Int]()+((a3+raw[pb+i+3].to[Int]())>>1))&255
+raw[b+i]=a0.to[U8]()
+raw[b+i+1]=a1.to[U8]()
+raw[b+i+2]=a2.to[U8]()
+raw[b+i+3]=a3.to[U8]()
+i+=4
+}
+return
+}
+for i in unit..n{
+raw[b+i]=((raw[b+i].to[Int]()+((raw[b+i-unit].to[Int]()+raw[pb+i].to[Int]())>>1))&255).to[U8]()
+}
+return
+}
+// Paeth (with a row above): the first pixel has nothing to its left, so its predictor is the byte above.
+for i in 0..unit{
+raw[b+i]=((raw[b+i].to[Int]()+raw[pb+i].to[Int]())&255).to[U8]()
+}
+if unit==4{
+var a0=raw[b].to[Int]()
+var a1=raw[b+1].to[Int]()
+var a2=raw[b+2].to[Int]()
+var a3=raw[b+3].to[Int]()
+var c0=raw[pb].to[Int]()
+var c1=raw[pb+1].to[Int]()
+var c2=raw[pb+2].to[Int]()
+var c3=raw[pb+3].to[Int]()
+var i=4
+while i+4<=n{
+let u0=raw[pb+i].to[Int]()
+let u1=raw[pb+i+1].to[Int]()
+let u2=raw[pb+i+2].to[Int]()
+let u3=raw[pb+i+3].to[Int]()
+a0=(raw[b+i].to[Int]()+png.paeth(a0,u0,c0))&255
+a1=(raw[b+i+1].to[Int]()+png.paeth(a1,u1,c1))&255
+a2=(raw[b+i+2].to[Int]()+png.paeth(a2,u2,c2))&255
+a3=(raw[b+i+3].to[Int]()+png.paeth(a3,u3,c3))&255
+c0=u0
+c1=u1
+c2=u2
+c3=u3
+raw[b+i]=a0.to[U8]()
+raw[b+i+1]=a1.to[U8]()
+raw[b+i+2]=a2.to[U8]()
+raw[b+i+3]=a3.to[U8]()
+i+=4
+}
+return
+}
+for i in unit..n{
+let up=raw[pb+i].to[Int]()
+raw[b+i]=((raw[b+i].to[Int]()+png.paeth(raw[b+i-unit].to[Int](),up,raw[pb+i-unit].to[Int]()))&255).to[U8]()
+}
+}
+// The `count` pixels of the row at `b` in `raw` as RGBA in `out` from `o` on, `step` bytes apart: for the colour types and depths
+// that `mode` numbers (see `decode`). Answers -1, or the index of a palette colour that the palette does not have.
+fn row_fast(mode:Int,raw:Buf[U8],b:Int,count:Int,mut out:Buf[U8],o:Int,step:Int,pal:Buf[U8],ncol:Int)->Int{
+if mode==1{
+if step==4{
+out.copy_from(o,raw,b,b+count*4)
+return -1
+}
+var q=o
+var s=b
+for _k in 0..count{
+out[q]=raw[s]
+out[q+1]=raw[s+1]
+out[q+2]=raw[s+2]
+out[q+3]=raw[s+3]
+q+=step
+s+=4
+}
+}else if mode==2{
+var q=o
+var s=b
+for _k in 0..count{
+out[q]=raw[s]
+out[q+1]=raw[s+2]
+out[q+2]=raw[s+4]
+out[q+3]=raw[s+6]
+q+=step
+s+=8
+}
+}else if mode==3{
+var q=o
+var s=b
+for _k in 0..count{
+out[q]=raw[s]
+out[q+1]=raw[s+1]
+out[q+2]=raw[s+2]
+out[q+3]=255
+q+=step
+s+=3
+}
+}else if mode==4{
+var q=o
+var s=b
+for _k in 0..count{
+out[q]=raw[s]
+out[q+1]=raw[s+2]
+out[q+2]=raw[s+4]
+out[q+3]=255
+q+=step
+s+=6
+}
+}else if mode==5{
+var q=o
+for k in 0..count{
+let ix=raw[b+k].to[Int]()
+if ix>=ncol{
+return ix
+}
+out[q]=pal[ix*4]
+out[q+1]=pal[ix*4+1]
+out[q+2]=pal[ix*4+2]
+out[q+3]=pal[ix*4+3]
+q+=step
+}
+}else if mode==6{
+var q=o
+for k in 0..count{
+let g=raw[b+k]
+out[q]=g
+out[q+1]=g
+out[q+2]=g
+out[q+3]=255
+q+=step
+}
+}else if mode==7{
+var q=o
+for k in 0..count{
+let g=raw[b+2*k]
+out[q]=g
+out[q+1]=g
+out[q+2]=g
+out[q+3]=255
+q+=step
+}
+}else if mode==8{
+var q=o
+for k in 0..count{
+let g=raw[b+2*k]
+out[q]=g
+out[q+1]=g
+out[q+2]=g
+out[q+3]=raw[b+2*k+1]
+q+=step
+}
+}else{
+var q=o
+for k in 0..count{
+let g=raw[b+4*k]
+out[q]=g
+out[q+1]=g
+out[q+2]=g
+out[q+3]=raw[b+4*k+2]
+q+=step
+}
+}
+-1
+}
+// The general way of `row_fast`: any colour type and depth (a row of `pw` pixels at `b`), tRNS colours of grays and RGB included.
+fn row_slow(raw:Buf[U8],b:Int,kind:Int,depth:Int,pw:Int,mut out:Buf[U8],o:Int,step:Int,palette:List[Int],alphas:List[Int])->Int{
+var q=o
 for k in 0..pw{
 var red=0
 var green=0
 var blue=0
 var alpha=255
 if kind==0{
-let g=png.sample(cur,depth,k)
+let g=png.sample(raw,b,depth,k)
 red=png.byte_of(g,depth)
 green=red
 blue=red
@@ -261,9 +555,9 @@ if alphas.len()>=2 and g==alphas[0]*256+alphas[1]{
 alpha=0
 }
 }else if kind==2{
-let sr=png.sample(cur,depth,3*k)
-let sg=png.sample(cur,depth,3*k+1)
-let sb=png.sample(cur,depth,3*k+2)
+let sr=png.sample(raw,b,depth,3*k)
+let sg=png.sample(raw,b,depth,3*k+1)
+let sb=png.sample(raw,b,depth,3*k+2)
 red=png.byte_of(sr,depth)
 green=png.byte_of(sg,depth)
 blue=png.byte_of(sb,depth)
@@ -271,9 +565,9 @@ if alphas.len()>=6 and sr==alphas[0]*256+alphas[1]and sg==alphas[2]*256+alphas[3
 alpha=0
 }
 }else if kind==3{
-let ix=png.sample(cur,depth,k)
+let ix=png.sample(raw,b,depth,k)
 if ix*3+2>=palette.len(){
-return err(png.Err.Bad("colour {ix} of a palette of {palette.len()/3}"))
+return ix
 }
 red=palette[ix*3]
 green=palette[ix*3+1]
@@ -282,26 +576,23 @@ if ix<alphas.len(){
 alpha=alphas[ix]
 }
 }else if kind==4{
-red=png.byte_of(png.sample(cur,depth,2*k),depth)
+red=png.byte_of(png.sample(raw,b,depth,2*k),depth)
 green=red
 blue=red
-alpha=png.byte_of(png.sample(cur,depth,2*k+1),depth)
+alpha=png.byte_of(png.sample(raw,b,depth,2*k+1),depth)
 }else{
-red=png.byte_of(png.sample(cur,depth,4*k),depth)
-green=png.byte_of(png.sample(cur,depth,4*k+1),depth)
-blue=png.byte_of(png.sample(cur,depth,4*k+2),depth)
-alpha=png.byte_of(png.sample(cur,depth,4*k+3),depth)
+red=png.byte_of(png.sample(raw,b,depth,4*k),depth)
+green=png.byte_of(png.sample(raw,b,depth,4*k+1),depth)
+blue=png.byte_of(png.sample(raw,b,depth,4*k+2),depth)
+alpha=png.byte_of(png.sample(raw,b,depth,4*k+3),depth)
 }
-let o=(line+x0s[p]+k*dxs[p])*4
-out[o]=red.to[U8]()
-out[o+1]=green.to[U8]()
-out[o+2]=blue.to[U8]()
-out[o+3]=alpha.to[U8]()
+out[q]=red.to[U8]()
+out[q+1]=green.to[U8]()
+out[q+2]=blue.to[U8]()
+out[q+3]=alpha.to[U8]()
+q+=step
 }
-prev.copy_from(0,cur,0,rowlen)
-}
-}
-ok(png.Image{width:width,height:height,rgba:out})
+-1
 }
 fn chunk(tag:Str,body:Bytes)->Bytes{
 let named=tag.to_bytes().plus(body)
