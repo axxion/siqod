@@ -11,7 +11,38 @@
 //! The same text must give the same output and status on the interpreter, natively and on wasm: that is what
 //! `diff.rs` checks.
 
+use std::collections::BTreeSet;
 use std::fmt::Write;
+
+/// Every construct a generated program may use, as the generator names it when it makes one (`Gen::mark`): the
+/// measure of what the differential test (`diff.rs`) compares. A construct that no seed of the coverage test makes, or
+/// a name that is not here, fails `diff.rs`; a new kind of statement or expression adds its name.
+pub const FEATURES: &[&str] = &[
+    // types
+    "int", "int-wide", "float", "bool", "str", "list", "opt", "tuple", "record", "enum", "closure", "map", "set", "res", "array",
+    // statements and control flow
+    "for-range", "range-incl", "for-list", "while", "loop", "break", "continue", "early-return", "assign-cond", "str-chars-loop", "defer",
+    "mut-param", "tuple-let", "tuple-for", "tuple-assign", "map-counter", "field-update", "trap",
+    // patterns
+    "match-enum", "match-opt", "match-int-lit", "match-str-lit", "match-guard", "res-match",
+    // items
+    "generic-enum", "trait-impl-struct", "or-pattern", "method", "method-mut-self", "generic-fn", "generic-bound", "generic-struct", "trait-default", "const", "comptime", "comptime-reflect",
+    "derive-json",
+    // closures and expressions
+    "closure-capture", "closure-block", "underscore-closure", "if-expr", "power-op", "char", "radix", "float-fixed", "lines",
+    // collections
+    "map-get", "map-len", "map-keys", "map-eq", "map-show", "set-insert", "set-str", "set-tuple", "set-len", "set-contains", "set-eq",
+    "set-to-list", "set-show", "array-index", "array-assign", "array-eq", "array-show", "ordmap", "bytes", "buf", "buf-fill",
+    // Opt and Res
+    "res-combinators", "res-show", "question-res", "question-opt", "question-convert", "opt-combinators",
+    // tasks
+    "task-scope", "spawn", "shared", "shared-modify", "atomic", "channel", "channel-bounded", "select", "par-methods",
+    // library
+    "json", "json-value", "regex", "simd-i32x4", "simd-i64x2", "simd-f64x2", "simd-f32x4", "simd-u8x16",
+];
+
+/// What the generator does not make, and why: the item that counts it (`docs/tasks.md` 6.3b4).
+pub const NOT_GENERATED: &[(&str, &str)] = &[("dyn", "no value can be made: a concrete type does not convert to `dyn Trait` and nothing dispatches on it (6.3b4a)")];
 
 pub struct Rng(u64);
 
@@ -96,8 +127,14 @@ pub enum Ty {
     Sum(usize),
     Wide(Width),
     Clo,
-    /// `Map[Int, Int]`: has no `Show`, so it lives in function bodies only.
+    /// `Map[Int, Int]` (6.3b4: it has had `Show` since 5.12b, so it is a type like the others).
     Map,
+    /// `Set[Int]`.
+    Set,
+    /// `Res[Int, Str]`.
+    Res,
+    /// `Array[Int, 3]`.
+    Arr,
 }
 
 impl Ty {
@@ -116,7 +153,10 @@ impl Ty {
             Ty::Sum(i) => g.sums[*i].name.clone(),
             Ty::Wide(w) => w.name().into(),
             Ty::Clo => "|Int| -> Int".into(),
-            Ty::Map => "Map[Int, Int]".into(),
+            Ty::Map => "Map[Int,Int]".into(),
+            Ty::Set => "Set[Int]".into(),
+            Ty::Res => "Res[Int,Str]".into(),
+            Ty::Arr => "Array[Int,3]".into(),
         }
     }
 }
@@ -167,6 +207,12 @@ pub struct Gen {
     cur_ret: Option<Ty>,
     /// Expressions made so far: a runaway recursion is a bug of the generator and ends in a panic, not a stack overflow.
     nodes: usize,
+    /// What the program uses (`FEATURES`), filled where the text is made.
+    feats: BTreeSet<&'static str>,
+    /// Top-level `const`s of `comptime` values (all `Int`).
+    consts: Vec<String>,
+    /// SIMD vectors are refused by `--target wasm` (E0218), so only some programs use them.
+    simd: bool,
 }
 
 const WORDS: [&str; 10] = ["a", "ab", "xyz", "Hello", "  pad ", "é日本", "q,r,s", "one two", "", "ZzZ"];
@@ -182,6 +228,8 @@ pub enum Expect {
 pub struct Program {
     pub source: String,
     pub expect: Expect,
+    /// The constructs of `FEATURES` the program uses.
+    pub features: BTreeSet<&'static str>,
 }
 
 const PRELUDE: &str = r#"fn bnd(x:Int)->Int{
@@ -221,6 +269,9 @@ b
 }
 trait Scale{
 fn scale(self,k:Int)->Self
+fn twice_k(self,k:Int)->Self{
+self.scale(k).scale(k)
+}
 }
 impl Scale for Int{
 fn scale(self,k:Int)->Int{
@@ -240,11 +291,97 @@ self.repeat(abs(k)%3)
 fn twice[T:Scale](x:T,k:Int)->T{
 x.scale(k).scale(2)
 }
+@derive(Eq,Show)
+struct Box[T]{
+v:T
+}
+@derive(Eq,Show)
+enum Tree[T]{
+Leaf
+Node(T,Int)
+}
+fn ct(n:Int)->Int{
+var a=1
+var i=0
+while i<n{
+a=bnd(a*3+i)
+i+=1
+}
+a
+}
+fn arr3(a:Int,b:Int,c:Int)->Array[Int,3]{
+let r:Array[Int,3]=[a,b,c]
+r
+}
+fn addto(mut xs:List[Int],v:Int){
+xs.push(v)
+}
+fn bumpn(mut n:Int,k:Int){
+n=bnd(n+k)
+}
+fn setof(xs:List[Int])->Set[Int]{
+var s:Set[Int]=Set.new()
+for x in xs{
+s.insert(x)
+}
+s
+}
+fn mapof(xs:List[Int])->Map[Int,Int]{
+var m:Map[Int,Int]=Map.new()
+for x in xs{
+m[abs(x)%5]+=x
+}
+m
+}
+fn byat(b:Bytes,i:Int)->Int{
+if b.len()==0{
+0
+}else{
+b[abs(i)%b.len()]
+}
+}
+fn rx(p:Str)->regex.Regex{
+regex.compile(p).unwrap()
+}
+fn jp(t:Str)->Str{
+match json.parse(t){
+ok(v)=>json.print(v)
+err(e)=>e.show()
+}
+}
+fn rok(n:Int)->Res[Int,Str]{
+ok(n)
+}
+fn rerr(m:Str)->Res[Int,Str]{
+err(m)
+}
+fn rpos(v:Int)->Res[Int,Str]{
+if v>=0{
+ok(v)
+}else{
+err("neg {v}")
+}
+}
+fn rparse(s:Str)->Res[Int,Str]{
+let n=s.parse_int().ok_or("bad {s}")?
+ok(n)
+}
+fn rdiv(a:Int,b:Int)->Res[Int,Str]{
+if b==0{
+return err("div0")
+}
+ok(a/b)
+}
+fn rsum(a:Str,b:Str)->Res[Int,Str]{
+let x=rparse(a)?
+let y=rparse(b)?
+ok(bnd(x+y))
+}
 "#;
 
 impl Gen {
     pub fn new(seed: u64) -> Gen {
-        Gen { rng: Rng::new(seed), counter: 0, recs: vec![], sums: vec![], fns: vec![], cur_ret: None, nodes: 0 }
+        Gen { rng: Rng::new(seed), counter: 0, recs: vec![], sums: vec![], fns: vec![], cur_ret: None, nodes: 0, feats: BTreeSet::new(), consts: vec![], simd: false }
     }
 
     fn fresh(&mut self, base: &str) -> String {
@@ -256,6 +393,11 @@ impl Gen {
         self.rng.chance(num, den)
     }
 
+    /// Records that the program uses the construct `f` (it must be in `FEATURES`).
+    fn mark(&mut self, f: &'static str) {
+        self.feats.insert(f);
+    }
+
     // ------------------------------------------------------------------ types
     fn field_ty(&mut self) -> Ty {
         self.rng.pick(&[Ty::Int, Ty::Int, Ty::Float, Ty::Str, Ty::Bool, Ty::Ints, Ty::OptInt]).clone()
@@ -264,6 +406,7 @@ impl Gen {
     fn any_ty(&mut self) -> Ty {
         let mut pool = vec![Ty::Int, Ty::Int, Ty::Float, Ty::Bool, Ty::Str, Ty::Ints, Ty::Strs, Ty::Floats, Ty::OptInt, Ty::Pair, Ty::Clo];
         pool.push(Ty::Wide(*self.rng.pick(&WIDTHS)));
+        pool.extend([Ty::Map, Ty::Set, Ty::Res, Ty::Arr]);
         for i in 0..self.recs.len() {
             pool.push(Ty::Rec(i));
         }
@@ -318,14 +461,40 @@ impl Gen {
             self.sums.push(SumDef { name, variants });
         }
         for r in &self.recs {
-            let _ = writeln!(out, "@derive(Eq,Show)\nstruct {}{{", r.name);
+            let _ = writeln!(out, "@derive(Eq,Show,Json,Clone)\nstruct {}{{", r.name);
             for (n, t) in &r.fields {
                 let _ = writeln!(out, "{n}:{}", t.text(self));
             }
             let _ = writeln!(out, "}}");
+            // methods: one reads every field, one changes the first (`mut self`), one lists them at compile time
+            let mut terms = vec![];
+            for (n, t) in &r.fields {
+                terms.push(match t {
+                    Ty::Int => format!("self.{n}"),
+                    Ty::Float => format!("clampf(self.{n}).to[Int]()"),
+                    Ty::Bool => format!("(if self.{n}{{1}}else{{0}})"),
+                    Ty::Str | Ty::Ints => format!("self.{n}.len()"),
+                    _ => format!("self.{n}.unwrap_or(0)"),
+                });
+            }
+            let (n0, t0) = &r.fields[0];
+            let change = match t0 {
+                Ty::Int => format!("self.{n0}=bnd(self.{n0}+k)"),
+                Ty::Float => format!("self.{n0}=clampf(self.{n0}+k.to[Float]())"),
+                Ty::Bool => format!("self.{n0}=not self.{n0}"),
+                Ty::Str => format!("self.{n0}=self.{n0}+\"{{k}}\""),
+                Ty::Ints => format!("self.{n0}.push(k)"),
+                _ => format!("self.{n0}=some(k)"),
+            };
+            let _ = writeln!(
+                out,
+                "impl {0}{{\nfn mscore(self)->Int{{\nbnd({1})\n}}\nfn bump(mut self,k:Int){{\n{change}\n}}\nfn desc(self)->Str{{\nvar s=\"\"\ncomptime for f in type_info[{0}].fields{{\ns+=\"{{f.name}}={{f.get(self)}};\"\n}}\ns\n}}\n}}",
+                r.name,
+                terms.join("+")
+            );
         }
         for s in &self.sums {
-            let _ = writeln!(out, "@derive(Eq,Show)\nenum {}{{", s.name);
+            let _ = writeln!(out, "@derive(Eq,Show,Json,Clone)\nenum {}{{", s.name);
             for (v, fs) in &s.variants {
                 if fs.is_empty() {
                     let _ = writeln!(out, "{v}");
@@ -370,6 +539,23 @@ impl Gen {
     }
 
     fn expr(&mut self, t: &Ty, d: u32, sc: &Scope) -> String {
+        // (`Map`, `Set`, `Res` and `Arr` mark themselves.)
+        if let Some(f) = match t {
+            Ty::Int => Some("int"),
+            Ty::Float => Some("float"),
+            Ty::Bool => Some("bool"),
+            Ty::Str => Some("str"),
+            Ty::Ints | Ty::Strs | Ty::Floats => Some("list"),
+            Ty::OptInt => Some("opt"),
+            Ty::Pair => Some("tuple"),
+            Ty::Rec(_) => Some("record"),
+            Ty::Sum(_) => Some("enum"),
+            Ty::Wide(_) => Some("int-wide"),
+            Ty::Clo => Some("closure"),
+            Ty::Map | Ty::Set | Ty::Res | Ty::Arr => None,
+        } {
+            self.mark(f);
+        }
         match t {
             Ty::Int => self.int_expr(d, sc),
             Ty::Float => self.float_expr(d, sc),
@@ -384,7 +570,10 @@ impl Gen {
             Ty::Sum(i) => self.sum_expr(*i, d, sc),
             Ty::Wide(w) => self.wide_expr(*w, d, sc),
             Ty::Clo => self.clo_expr(d, sc),
-            Ty::Map => "Map.new()".to_string(),
+            Ty::Map => self.map_expr(d, sc),
+            Ty::Set => self.set_expr(d, sc),
+            Ty::Res => self.res_expr(d, sc),
+            Ty::Arr => self.arr_expr(d, sc),
         }
     }
 
@@ -410,7 +599,13 @@ impl Gen {
             let c = self.bool_expr(d - 1, sc);
             let a = self.expr(t, d - 1, sc);
             let b = self.expr(t, d - 1, sc);
-            return Some(if self.chance(1, 2) { format!("(if {c}{{{a}}}else{{{b}}})") } else { format!("pick({c},{a},{b})") });
+            return Some(if self.chance(1, 2) {
+                self.mark("if-expr");
+                format!("(if {c}{{{a}}}else{{{b}}})")
+            } else {
+                self.mark("generic-fn");
+                format!("pick({c},{a},{b})")
+            });
         }
         None
     }
@@ -424,7 +619,7 @@ impl Gen {
         }
         let a = || ();
         let _ = a;
-        match self.rng.below(24) {
+        match self.rng.below(34) {
             0 | 1 => self.lit_int(),
             2 | 3 => {
                 let (x, y) = (self.int_expr(d - 1, sc), self.int_expr(d - 1, sc));
@@ -495,7 +690,11 @@ impl Gen {
                 format!("({c})({})", self.int_expr(d - 1, sc))
             }
             22 => self.field_access(&Ty::Int, d, sc).unwrap_or_else(|| self.lit_int()),
-            _ => format!("twice({},{})", self.int_expr(d - 1, sc), self.int_expr(d - 1, sc)),
+            23 => {
+                self.mark("generic-bound");
+                format!("twice({},{})", self.int_expr(d - 1, sc), self.int_expr(d - 1, sc))
+            }
+            _ => self.extra_int(d, sc),
         }
     }
 
@@ -520,6 +719,9 @@ impl Gen {
         }
         if d == 0 {
             return self.lit_float();
+        }
+        if self.simd && self.chance(1, 8) {
+            return self.simd_float(d - 1, sc);
         }
         match self.rng.below(12) {
             0 | 1 => self.lit_float(),
@@ -547,7 +749,7 @@ impl Gen {
         if d == 0 {
             return if self.chance(1, 2) { "true".into() } else { "false".into() };
         }
-        match self.rng.below(14) {
+        match self.rng.below(18) {
             0 => if self.chance(1, 2) { "true".into() } else { "false".into() },
             1..=3 => {
                 let op = *self.rng.pick(&["<", "<=", ">", ">=", "==", "!="]);
@@ -575,6 +777,7 @@ impl Gen {
                 format!("{}.{f}(|{x}|{})", self.ints_expr(d - 1, sc), self.pred_body(&x, d - 1, sc))
             }
             12 => format!("{}.is_some()", self.opt_expr(d - 1, sc)),
+            14..=17 => self.extra_bool(d, sc),
             _ => {
                 if let Some(Ty::Rec(i)) = sc.vars.iter().map(|v| v.ty.clone()).find(|t| matches!(t, Ty::Rec(_))) {
                     let a = self.rec_expr(i, d - 1, sc);
@@ -612,7 +815,7 @@ impl Gen {
         if d == 0 {
             return self.lit_str();
         }
-        match self.rng.below(18) {
+        match self.rng.below(26) {
             0 | 1 => self.lit_str(),
             2 | 3 => format!("({}+{})", self.str_expr(d - 1, sc), self.str_expr(d - 1, sc)),
             4 => {
@@ -646,7 +849,8 @@ impl Gen {
                 let i = self.int_expr(d - 1, sc);
                 format!("\"{{Char.try_from_code(65+abs({i})%26).unwrap_or('?')}}\"")
             }
-            _ => self.field_access(&Ty::Str, d, sc).unwrap_or_else(|| self.lit_str()),
+            17 => self.field_access(&Ty::Str, d, sc).unwrap_or_else(|| self.lit_str()),
+            _ => self.extra_str(d, sc),
         }
     }
 
@@ -659,7 +863,7 @@ impl Gen {
             let xs: Vec<String> = (0..n).map(|_| self.lit_int()).collect();
             return format!("[{}]", xs.join(","));
         }
-        match self.rng.below(20) {
+        match self.rng.below(28) {
             0 | 1 => {
                 let n = self.rng.range(1, 5);
                 let xs: Vec<String> = (0..n).map(|_| self.int_expr(d - 1, sc)).collect();
@@ -689,7 +893,8 @@ impl Gen {
             16 => format!("{}.flat_map(|x|[x,bnd(x+1)])", self.ints_expr(d - 1, sc)),
             17 => format!("{}.chars().map(|c|c.code())", self.str_expr(d - 1, sc)),
             18 => format!("{}.sort_by(|x|bnd(0-x))", self.ints_expr(d - 1, sc)),
-            _ => self.field_access(&Ty::Ints, d, sc).unwrap_or_else(|| "[1,2,3]".to_string()),
+            19 => self.field_access(&Ty::Ints, d, sc).unwrap_or_else(|| "[1,2,3]".to_string()),
+            _ => self.extra_ints(d, sc),
         }
     }
 
@@ -764,6 +969,11 @@ impl Gen {
     fn rec_expr(&mut self, i: usize, d: u32, sc: &Scope) -> String {
         if let Some(e) = self.common(&Ty::Rec(i), d, sc) {
             return e;
+        }
+        if d > 0 && self.chance(1, 6) {
+            self.mark("trait-impl-struct");
+            self.mark("generic-bound");
+            return format!("twice({},{})", self.rec_expr(i, d - 1, sc), self.int_expr(d - 1, sc));
         }
         let fields = self.recs[i].fields.clone();
         let parts: Vec<String> = fields.iter().map(|(n, t)| format!("{n}:{}", self.expr(t, d.saturating_sub(1), sc))).collect();
@@ -858,7 +1068,15 @@ impl Gen {
     }
 
     fn stmt(&mut self, sc: &mut Scope, d: u32, out: &mut String) {
-        match self.rng.below(16) {
+        let mut k = self.rng.below(36);
+        if sc.can_return && matches!(self.current_ret(), Ty::Res | Ty::OptInt) && self.chance(1, 5) {
+            // a function that returns a `Res` or an `Opt` often uses `?`
+            k = 16 + 1;
+        }
+        if k >= 16 {
+            return self.stmt_new(k - 16, sc, d, out);
+        }
+        match k {
             0..=3 => {
                 let t = self.value_ty();
                 let n = self.fresh("v");
@@ -868,6 +1086,7 @@ impl Gen {
             }
             4 | 5 => {
                 // an accumulator over a counted loop
+                self.mark("for-range");
                 let t = self.rng.pick(&[Ty::Int, Ty::Str, Ty::Ints, Ty::Float]).clone();
                 let n = self.fresh("a");
                 let init = self.expr(&t, d.min(2), sc);
@@ -887,6 +1106,7 @@ impl Gen {
             }
             6 => {
                 // a while loop with a counter, with an early exit
+                self.mark("while");
                 let n = self.fresh("w");
                 let c = self.fresh("c");
                 let k = self.rng.range(1, 6);
@@ -896,10 +1116,12 @@ impl Gen {
                 let e = self.int_expr(d.min(2), &inner);
                 let _ = writeln!(out, "{n}=bnd({n}+{e})");
                 if self.chance(1, 3) {
+                    self.mark("break");
                     let cond = self.bool_expr(1, &inner);
                     let _ = writeln!(out, "if {cond}{{\nbreak\n}}");
                 }
                 if self.chance(1, 4) {
+                    self.mark("continue");
                     let cond = self.bool_expr(1, &inner);
                     let _ = writeln!(out, "{c}+=1\nif {cond}{{\ncontinue\n}}\n{n}={n}+1");
                 } else {
@@ -910,6 +1132,7 @@ impl Gen {
             }
             7 => {
                 // assignment under a condition
+                self.mark("assign-cond");
                 let vs: Vec<Var> = sc.vars.iter().filter(|v| v.mutable && matches!(v.ty, Ty::Int | Ty::Str | Ty::Float)).cloned().collect();
                 if let Some(v) = vs.get(self.rng.below(vs.len().max(1) as u64) as usize) {
                     let c = self.bool_expr(d.min(2), sc);
@@ -920,6 +1143,7 @@ impl Gen {
             }
             8 => {
                 // a map used as a counter table
+                self.mark("map-counter");
                 let m = self.fresh("m");
                 let _ = writeln!(out, "var {m}:Map[Int,Int]=Map.new()");
                 let i = self.fresh("i");
@@ -941,6 +1165,7 @@ impl Gen {
             }
             9 => {
                 // update a field of a record variable
+                self.mark("field-update");
                 let recs: Vec<Var> = sc.vars.iter().filter(|v| v.mutable && matches!(v.ty, Ty::Rec(_))).cloned().collect();
                 if recs.is_empty() {
                     let i = self.rng.below(self.recs.len() as u64) as usize;
@@ -961,6 +1186,7 @@ impl Gen {
                 if self.sums.is_empty() {
                     return;
                 }
+                self.mark("match-enum");
                 let i = self.rng.below(self.sums.len() as u64) as usize;
                 let t = self.rng.pick(&[Ty::Int, Ty::Str, Ty::Float]).clone();
                 let n = self.fresh("v");
@@ -974,7 +1200,7 @@ impl Gen {
                     let pat = if fs.is_empty() {
                         format!("{sname}.{v}")
                     } else if fs[0].0.is_some() {
-                        let binds: Vec<(String, Ty)> = fs.iter().map(|(gn, ft)| (self.fresh("p"), ft.clone())).collect();
+                        let binds: Vec<(String, Ty)> = fs.iter().map(|(_, ft)| (self.fresh("p"), ft.clone())).collect();
                         let parts: Vec<String> = fs.iter().zip(&binds).map(|((gn, _), (b, _))| format!("{}:{b}", gn.as_ref().unwrap())).collect();
                         for (b, ft) in binds {
                             inner.vars.push(Var { name: b, ty: ft, mutable: false });
@@ -996,6 +1222,7 @@ impl Gen {
             }
             11 => {
                 // a closure value that captures, called later through expressions
+                self.mark("closure-capture");
                 let n = self.fresh("k");
                 let x = self.fresh("x");
                 let body = self.int_body(&x, d, sc);
@@ -1005,6 +1232,7 @@ impl Gen {
             12 => {
                 // an early return
                 if sc.can_return {
+                    self.mark("early-return");
                     let ret = self.current_ret();
                     let c = self.bool_expr(d.min(2), sc);
                     let e = self.expr(&ret, d.min(2), sc);
@@ -1013,6 +1241,7 @@ impl Gen {
             }
             13 => {
                 // a for loop over a list with a conditional push
+                self.mark("for-list");
                 let n = self.fresh("l");
                 let x = self.fresh("x");
                 let src = self.ints_expr(d.min(2), sc);
@@ -1026,6 +1255,7 @@ impl Gen {
             }
             14 => {
                 // a match on an option
+                self.mark("match-opt");
                 let n = self.fresh("v");
                 let o = self.opt_expr(d.min(2), sc);
                 let q = self.fresh("q");
@@ -1039,6 +1269,7 @@ impl Gen {
             }
             _ => {
                 // a string building loop over characters
+                self.mark("str-chars-loop");
                 let n = self.fresh("s");
                 let c = self.fresh("c");
                 let src = self.str_expr(d.min(2), sc);
@@ -1050,6 +1281,881 @@ impl Gen {
 
     fn current_ret(&self) -> Ty {
         self.cur_ret.clone().unwrap_or(Ty::Int)
+    }
+}
+
+/// The constructs of 6.3b4 (the types of `docs/design.md` §2 that have no syntax of their own, `Set`, `Res` with `?`,
+/// `Shared`/`Atomic`, channels and `select`, `comptime`, SIMD, `Buf`, `std.json` and `std.regex`) and the control and
+/// pattern forms of `spec/core.md` that nothing used before: the parts of the generator that make them.
+impl Gen {
+    // ------------------------------------------------------------------ the new types
+    fn set_expr(&mut self, d: u32, sc: &Scope) -> String {
+        if let Some(e) = self.common(&Ty::Set, d, sc) {
+            return e;
+        }
+        self.mark("set");
+        if d == 0 {
+            return format!("setof({})", if self.chance(1, 3) { "[]".to_string() } else { "[3,1,3]".to_string() });
+        }
+        match self.rng.below(3) {
+            0 => format!("setof({})", self.ints_expr(d - 1, sc)),
+            1 => {
+                let x = self.fresh("x");
+                format!("setof({}.map(|{x}|abs({x})%9))", self.ints_expr(d - 1, sc))
+            }
+            _ => format!("setof({}+{})", self.ints_expr(d - 1, sc), self.ints_expr(d - 1, sc)),
+        }
+    }
+
+    fn map_expr(&mut self, d: u32, sc: &Scope) -> String {
+        if let Some(e) = self.common(&Ty::Map, d, sc) {
+            return e;
+        }
+        self.mark("map");
+        if d == 0 {
+            return "mapof([4,9,4])".to_string();
+        }
+        format!("mapof({})", self.ints_expr(d - 1, sc))
+    }
+
+    fn arr_expr(&mut self, d: u32, sc: &Scope) -> String {
+        if let Some(e) = self.common(&Ty::Arr, d, sc) {
+            return e;
+        }
+        self.mark("array");
+        let (a, b, c) = if d == 0 { (self.lit_int(), self.lit_int(), self.lit_int()) } else { (self.int_expr(d - 1, sc), self.int_expr(d - 1, sc), self.int_expr(d - 1, sc)) };
+        format!("arr3({a},{b},{c})")
+    }
+
+    fn res_expr(&mut self, d: u32, sc: &Scope) -> String {
+        if let Some(e) = self.common(&Ty::Res, d, sc) {
+            return e;
+        }
+        self.mark("res");
+        if d == 0 {
+            return if self.chance(1, 2) { format!("rok({})", self.lit_int()) } else { format!("rerr({})", self.lit_str()) };
+        }
+        match self.rng.below(10) {
+            0 | 1 => format!("rok({})", self.int_expr(d - 1, sc)),
+            2 => format!("rerr({})", self.str_expr(d - 1, sc)),
+            3 => format!("rparse({})", self.str_expr(d - 1, sc)),
+            4 => format!("rdiv({},{})", self.int_expr(d - 1, sc), self.int_expr(d - 1, sc)),
+            5 => format!("rsum({},{})", self.str_expr(d - 1, sc), self.str_expr(d - 1, sc)),
+            6 => {
+                let x = self.fresh("x");
+                self.mark("res-combinators");
+                format!("{}.map(|{x}|bnd({x}+{}))", self.res_expr(d - 1, sc), self.lit_int())
+            }
+            7 => {
+                let x = self.fresh("x");
+                self.mark("res-combinators");
+                format!("{}.map_err(|{x}|{x}+\"!\")", self.res_expr(d - 1, sc))
+            }
+            8 => {
+                let x = self.fresh("x");
+                self.mark("res-combinators");
+                format!("{}.and_then(|{x}|rpos({x}-{}))", self.res_expr(d - 1, sc), self.lit_int())
+            }
+            _ => {
+                self.mark("res-combinators");
+                format!("{}.ok_or(\"none\")", self.opt_expr(d - 1, sc))
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ expressions of the new kinds
+    /// An `Int` made by one of the new constructs.
+    fn extra_int(&mut self, d: u32, sc: &Scope) -> String {
+        if self.simd && self.chance(1, 4) {
+            return self.simd_int(d - 1, sc);
+        }
+        match self.rng.below(24) {
+            0 => {
+                self.mark("set-len");
+                format!("{}.len()", self.set_expr(d - 1, sc))
+            }
+            1 => {
+                self.mark("map-len");
+                format!("{}.len()", self.map_expr(d - 1, sc))
+            }
+            2 => {
+                self.mark("map-get");
+                format!("{}.get(abs({})%5).unwrap_or(-1)", self.map_expr(d - 1, sc), self.int_expr(d - 1, sc))
+            }
+            3 | 4 => {
+                self.mark("array-index");
+                format!("{}[abs({})%3]", self.arr_expr(d - 1, sc), self.int_expr(d - 1, sc))
+            }
+            5 => format!("{}.unwrap_or({})", self.res_expr(d - 1, sc), self.int_expr(d - 1, sc)),
+            6 => {
+                self.mark("bytes");
+                format!("byat({}.to_bytes(),{})", self.str_expr(d - 1, sc), self.int_expr(d - 1, sc))
+            }
+            7 => {
+                self.mark("comptime");
+                format!("(comptime ct({}))", self.rng.range(0, 30))
+            }
+            8 => {
+                if self.consts.is_empty() {
+                    return self.lit_int();
+                }
+                self.mark("const");
+                let i = self.rng.below(self.consts.len() as u64) as usize;
+                self.consts[i].clone()
+            }
+            9 => {
+                if self.simd {
+                    return self.simd_int(d - 1, sc);
+                }
+                self.regex_int(d - 1, sc)
+            }
+            10 | 11 => self.regex_int(d - 1, sc),
+            12 => {
+                self.mark("json");
+                let t = self.str_expr(d - 1, sc);
+                format!("jp({t}).len()")
+            }
+            13 => {
+                let recs: Vec<(String, usize)> = sc.vars.iter().filter_map(|v| if let Ty::Rec(i) = v.ty { Some((v.name.clone(), i)) } else { None }).collect();
+                if recs.is_empty() {
+                    return self.lit_int();
+                }
+                self.mark("method");
+                let (n, _) = recs[self.rng.below(recs.len() as u64) as usize].clone();
+                format!("{n}.mscore()")
+            }
+            14 => {
+                self.mark("underscore-closure");
+                format!("{}.map(_*2).fold(0,_+_)", self.ints_expr(d - 1, sc))
+            }
+            15 => {
+                self.mark("char");
+                format!("Char.from_code(65+abs({})%26).code()", self.int_expr(d - 1, sc))
+            }
+            16 => {
+                self.mark("power-op");
+                format!("((abs({})%100)**2)", self.int_expr(d - 1, sc))
+            }
+            17 => {
+                self.mark("generic-struct");
+                format!("Box{{v:{}}}.v", self.int_expr(d - 1, sc))
+            }
+            18 => {
+                self.mark("trait-default");
+                format!("{}.twice_k({})", self.int_expr(d - 1, sc), self.int_expr(d - 1, sc))
+            }
+            19 => {
+                self.mark("par-methods");
+                match self.rng.below(3) {
+                    0 => format!("{}.par_map(_*3).sum()", self.ints_expr(d - 1, sc)),
+                    1 => format!("{}.par_filter(_>2).len()", self.ints_expr(d - 1, sc)),
+                    _ => format!("{}.par_reduce(0,_+_)", self.ints_expr(d - 1, sc)),
+                }
+            }
+            20 => {
+                self.mark("lines");
+                format!("{}.lines().len()", self.str_expr(d - 1, sc))
+            }
+            21 => {
+                self.mark("array-index");
+                let a = self.arr_expr(d - 1, sc);
+                format!("{a}.to_list().sum()")
+            }
+            22 => {
+                self.mark("opt-combinators");
+                format!("{}.map_or(-1,|q|bnd(q*2))", self.opt_expr(d - 1, sc))
+            }
+            _ => {
+                self.mark("opt-combinators");
+                format!("{}.and_then(|q|if q>0{{some(q-1)}}else{{no()}}).unwrap_or(0)", self.opt_expr(d - 1, sc))
+            }
+        }
+    }
+
+    fn extra_bool(&mut self, d: u32, sc: &Scope) -> String {
+        match self.rng.below(10) {
+            0 => {
+                self.mark("set-contains");
+                format!("{}.contains(abs({})%9)", self.set_expr(d - 1, sc), self.int_expr(d - 1, sc))
+            }
+            1 => {
+                self.mark("set-eq");
+                format!("({}=={})", self.set_expr(d - 1, sc), self.set_expr(d - 1, sc))
+            }
+            2 => {
+                self.mark("map-eq");
+                format!("({}=={})", self.map_expr(d - 1, sc), self.map_expr(d - 1, sc))
+            }
+            3 => {
+                self.mark("array-eq");
+                format!("({}=={})", self.arr_expr(d - 1, sc), self.arr_expr(d - 1, sc))
+            }
+            4 => {
+                let f = if self.chance(1, 2) { "is_ok" } else { "is_err" };
+                format!("{}.{f}()", self.res_expr(d - 1, sc))
+            }
+            5 | 6 => {
+                self.mark("regex");
+                format!("{}.matches({})", self.rx_pat(), self.str_expr(d - 1, sc))
+            }
+            7 => {
+                self.mark("json");
+                let t = self.str_expr(d - 1, sc);
+                format!("json.parse({t}).is_ok()")
+            }
+            8 => {
+                self.mark("char");
+                format!("Char.from_code(60+abs({})%60).is_upper()", self.int_expr(d - 1, sc))
+            }
+            _ => {
+                self.mark("opt-combinators");
+                format!("{}.is_some_and(|q|q>{})", self.opt_expr(d - 1, sc), self.lit_int())
+            }
+        }
+    }
+
+    fn extra_str(&mut self, d: u32, sc: &Scope) -> String {
+        match self.rng.below(14) {
+            0 => {
+                self.mark("res-show");
+                format!("{}.show()", self.res_expr(d - 1, sc))
+            }
+            1 => {
+                self.mark("set-show");
+                format!("\"{{{}.to_list()}}\"", self.set_expr(d - 1, sc))
+            }
+            2 => {
+                self.mark("regex");
+                format!("{}.replace({},\"<$0>\")", self.rx_pat(), self.str_expr(d - 1, sc))
+            }
+            3 => {
+                self.mark("regex");
+                format!("{}.split({}).join(\"|\")", self.rx_pat(), self.str_expr(d - 1, sc))
+            }
+            4 => {
+                self.mark("regex");
+                format!("{}.find({}).map(|m|m.text).unwrap_or(\"-\")", self.rx_pat(), self.str_expr(d - 1, sc))
+            }
+            5 | 6 => {
+                self.mark("json");
+                if self.chance(1, 3) {
+                    format!("jp({})", self.str_expr(d - 1, sc))
+                } else {
+                    format!("jp({})", self.json_text())
+                }
+            }
+            7 => {
+                self.mark("float-fixed");
+                format!("{}.fixed(abs({})%4)", self.float_expr(d - 1, sc), self.int_expr(d - 1, sc))
+            }
+            8 => {
+                self.mark("radix");
+                let f = if self.chance(1, 2) { "bin()".to_string() } else { format!("radix(2+abs({})%35)", self.int_expr(d - 1, sc)) };
+                format!("abs({}).{f}", self.int_expr(d - 1, sc))
+            }
+            9 => {
+                self.mark("char");
+                "'z'.to_str()".to_string()
+            }
+            10 => {
+                let recs: Vec<String> = sc.vars.iter().filter(|v| matches!(v.ty, Ty::Rec(_))).map(|v| v.name.clone()).collect();
+                if recs.is_empty() {
+                    return self.lit_str();
+                }
+                self.mark("comptime-reflect");
+                format!("{}.desc()", recs[self.rng.below(recs.len() as u64) as usize])
+            }
+            11 => {
+                self.mark("map-show");
+                format!("\"{{{}.keys()}}\"", self.map_expr(d - 1, sc))
+            }
+            12 => {
+                self.mark("array-show");
+                format!("\"{{{}.to_list()}}\"", self.arr_expr(d - 1, sc))
+            }
+            _ => {
+                self.mark("opt-combinators");
+                format!("{}.map(|q|\"v{{q}}\").unwrap_or_default()", self.opt_expr(d - 1, sc))
+            }
+        }
+    }
+
+    fn extra_ints(&mut self, d: u32, sc: &Scope) -> String {
+        match self.rng.below(8) {
+            0 => {
+                self.mark("set-to-list");
+                format!("{}.to_list()", self.set_expr(d - 1, sc))
+            }
+            1 => {
+                self.mark("map-keys");
+                format!("{}.keys()", self.map_expr(d - 1, sc))
+            }
+            2 => {
+                self.mark("map-keys");
+                format!("{}.values()", self.map_expr(d - 1, sc))
+            }
+            3 => {
+                self.mark("array-index");
+                format!("{}.to_list()", self.arr_expr(d - 1, sc))
+            }
+            4 => {
+                self.mark("range-incl");
+                format!("(0..=abs({})%6)", self.int_expr(d - 1, sc))
+            }
+            5 => {
+                self.mark("underscore-closure");
+                format!("{}.map(_*2)", self.ints_expr(d - 1, sc))
+            }
+            6 => {
+                self.mark("underscore-closure");
+                format!("{}.filter(_>1)", self.ints_expr(d - 1, sc))
+            }
+            _ => {
+                self.mark("regex");
+                format!("{}.find_all({}).map(|m|m.start)", self.rx_pat(), self.str_expr(d - 1, sc))
+            }
+        }
+    }
+
+    /// A regular expression of the pool, as the text of a call that makes it.
+    fn rx_pat(&mut self) -> String {
+        const POOL: [&str; 16] = [
+            r#""[a-c]+""#, r#""(a+)(b*)""#, r#""^a""#, r#""a$""#, r#""\\w+""#, r#""\\d+""#, r#""[^,]+""#, r#""x?y+""#, r#""(ab|xy)+""#, r#"".""#,
+            r#""é.""#, r#""[é日]""#, r#""\\s*,\\s*""#, r#""o\{1,2}""#, r#""(?:ab)*c""#, r#""\\bone\\b""#,
+        ];
+        let p = *self.rng.pick(&POOL);
+        format!("rx({p})")
+    }
+
+    /// The text of a JSON value, or of something that is not one, as a Siqod string literal.
+    fn json_text(&mut self) -> String {
+        const POOL: [&str; 14] = [
+            r#""[1, 2.5, \"x\", null, true]""#,
+            r#""\{\"a\": [1, \{\"b\": null}], \"c\": \"d\\u00e9\"}""#,
+            r#""  [ ]  ""#,
+            r#""[1e3, -0.0, 123456789012345678901, 0.1, 1E-2]""#,
+            r#""\"\\ud83d\\ude00 é日本\"""#,
+            r#""[1,""#,
+            r#""\{\"a\" 1}""#,
+            r#""tru""#,
+            r#""\"abc""#,
+            r#""01""#,
+            r#""1e""#,
+            r#""[[[[[[1]]]]]]""#,
+            r#""\{\"k\": 18446744073709551616, \"m\": -9223372036854775808}""#,
+            r#""[1,2,]""#,
+        ];
+        self.rng.pick(&POOL).to_string()
+    }
+
+    fn regex_int(&mut self, d: u32, sc: &Scope) -> String {
+        self.mark("regex");
+        match self.rng.below(3) {
+            0 => format!("{}.find_all({}).len()", self.rx_pat(), self.str_expr(d, sc)),
+            1 => format!("{}.find({}).map(|m|m.start*100+m.end).unwrap_or(-1)", self.rx_pat(), self.str_expr(d, sc)),
+            _ => format!("{}.split({}).len()", self.rx_pat(), self.str_expr(d, sc)),
+        }
+    }
+
+    /// An `Int` with no calls in it: a SIMD vector that is alive while a function that may wait (`par_sum`, a task) runs
+    /// cannot be kept by the state machine of the caller, and natively that is refused (`E0481`, 6.3b4b), so the lanes of
+    /// a vector are made of literals, variables and arithmetic only.
+    fn pure_int(&mut self, d: u32, sc: &Scope) -> String {
+        let vs: Vec<String> = sc.of(&Ty::Int).iter().map(|v| v.name.clone()).collect();
+        match self.rng.below(if d == 0 { 2 } else { 5 }) {
+            0 => self.lit_int(),
+            1 if !vs.is_empty() => vs[self.rng.below(vs.len() as u64) as usize].clone(),
+            1 => self.lit_int(),
+            2 => format!("bnd({}+{})", self.pure_int(d - 1, sc), self.pure_int(d - 1, sc)),
+            3 => format!("bnd({}*{})", self.pure_int(d - 1, sc), self.pure_int(d - 1, sc)),
+            _ => format!("abs({})", self.pure_int(d - 1, sc)),
+        }
+    }
+
+    fn pure_float(&mut self, d: u32, sc: &Scope) -> String {
+        let vs: Vec<String> = sc.of(&Ty::Float).iter().map(|v| v.name.clone()).collect();
+        match self.rng.below(if d == 0 { 2 } else { 4 }) {
+            0 => self.lit_float(),
+            1 if !vs.is_empty() => vs[self.rng.below(vs.len() as u64) as usize].clone(),
+            1 => self.lit_float(),
+            2 => format!("clampf({}+{})", self.pure_float(d - 1, sc), self.pure_float(d - 1, sc)),
+            _ => format!("clampf({}*{})", self.pure_float(d - 1, sc), self.pure_float(d - 1, sc)),
+        }
+    }
+
+    /// An `Int` computed on SIMD vectors (never held in a variable: a vector lives in a register, E0456).
+    fn simd_int(&mut self, d: u32, sc: &Scope) -> String {
+        let lane = |g: &mut Gen| format!("({})%1000", g.pure_int(d.min(2), sc));
+        let lane32 = |g: &mut Gen| format!("(({})%1000).to[I32]()", g.pure_int(d.min(2), sc));
+        match self.rng.below(7) {
+            0 => {
+                self.mark("simd-i32x4");
+                let v: Vec<String> = (0..4).map(|_| lane32(self)).collect();
+                format!("(I32x4.of({})+I32x4.splat({})).sum()", v.join(","), lane32(self))
+            }
+            1 => {
+                self.mark("simd-i32x4");
+                let v: Vec<String> = (0..4).map(|_| lane32(self)).collect();
+                format!("I32x4.of({}).cmp_gt(I32x4.splat({})).mask()", v.join(","), lane32(self))
+            }
+            2 => {
+                self.mark("simd-i32x4");
+                let (a, b): (Vec<String>, Vec<String>) = ((0..4).map(|_| lane32(self)).collect(), (0..4).map(|_| lane32(self)).collect());
+                format!("I32x4.of({}).cmp_lt(I32x4.splat({})).select(I32x4.of({}),I32x4.splat(7)).sum()", a.join(","), lane32(self), b.join(","))
+            }
+            3 => {
+                self.mark("simd-i64x2");
+                format!("(I64x2.of({},{})+I64x2.splat({})).max_lane()", lane(self), lane(self), lane(self))
+            }
+            4 => {
+                self.mark("simd-u8x16");
+                let w = *self.rng.pick(&["0123456789abcdef", "Hello, World!!!!", "zzzzzzzzzzzzzzzz", "q,r,s one two 123"]);
+                let w = &w[..16];
+                format!("U8x16.load(\"{w}\".to_bytes(),0)[abs({})%16].to[Int]()", self.pure_int(d.min(2), sc))
+            }
+            5 => {
+                self.mark("simd-u8x16");
+                let w = *self.rng.pick(&["0123456789abcdef", "Hello, World!!!!", "zzzzzzzzzzzzzzzz"]);
+                format!("U8x16.load(\"{w}\".to_bytes(),0).cmp_gt(U8x16.splat((abs({})%256).to[U8]())).mask()", self.pure_int(d.min(2), sc))
+            }
+            _ => {
+                self.mark("simd-i32x4");
+                let v: Vec<String> = (0..4).map(|_| lane32(self)).collect();
+                format!("I32x4.of({}).min_lane().to[Int]()", v.join(","))
+            }
+        }
+    }
+
+    /// A `Float` made on SIMD vectors, `Float`s only when SIMD is on.
+    fn simd_float(&mut self, d: u32, sc: &Scope) -> String {
+        match self.rng.below(2) {
+            0 => {
+                self.mark("simd-f64x2");
+                format!("clampf((F64x2.of({},{})*F64x2.splat({})).sum())", self.pure_float(d.min(2), sc), self.pure_float(d.min(2), sc), self.pure_float(d.min(2), sc))
+            }
+            _ => {
+                self.mark("simd-f32x4");
+                format!("(F32x4.splat(clampf({}).to[F32]())+F32x4.splat(clampf({}).to[F32]())).sum().to[Float]()", self.pure_float(d.min(2), sc), self.pure_float(d.min(2), sc))
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ statements of the new kinds
+    fn stmt_new(&mut self, k: u64, sc: &mut Scope, d: u32, out: &mut String) {
+        let d2 = d.min(2);
+        match k {
+            0 => {
+                // sets of several element types
+                let s = self.fresh("st");
+                match self.rng.below(3) {
+                    0 => {
+                        self.mark("set-insert");
+                        let (x, e) = (self.fresh("x"), self.ints_expr(d2, sc));
+                        let _ = writeln!(out, "var {s}:Set[Int]=Set.new()\nfor {x} in {e}{{\n{s}.insert(abs({x})%11)\n}}");
+                        let r = self.fresh("v");
+                        let probe = self.int_expr(1, sc);
+                        let _ = writeln!(out, "let {r}=bnd({s}.len()*100+{s}.to_list().sum()+(if {s}.remove(abs({probe})%11){{1}}else{{0}})+{s}.len())");
+                        sc.vars.push(Var { name: r, ty: Ty::Int, mutable: false });
+                    }
+                    1 => {
+                        self.mark("set-str");
+                        let (x, e) = (self.fresh("x"), self.strs_expr(d2, sc));
+                        let _ = writeln!(out, "var {s}:Set[Str]=Set.new()\nfor {x} in {e}{{\n{s}.insert({x})\n}}");
+                        let r = self.fresh("v");
+                        let _ = writeln!(out, "let {r}={s}.to_list().join(\"+\")");
+                        sc.vars.push(Var { name: r, ty: Ty::Str, mutable: false });
+                    }
+                    _ => {
+                        self.mark("set-tuple");
+                        let (x, e) = (self.fresh("x"), self.ints_expr(d2, sc));
+                        let _ = writeln!(out, "var {s}:Set[(Int,Int)]=Set.new()\nfor {x} in {e}{{\n{s}.insert((abs({x})%3,abs({x})%2))\n}}");
+                        let r = self.fresh("v");
+                        let probe = self.int_expr(1, sc);
+                        let _ = writeln!(out, "let {r}={s}.len()+(if {s}.contains((abs({probe})%3,1)){{10}}else{{0}})");
+                        sc.vars.push(Var { name: r, ty: Ty::Int, mutable: false });
+                    }
+                }
+            }
+            1 => {
+                // `?` on a Res or an Opt returns early; a match on a Res otherwise
+                let ret = self.current_ret();
+                let n = self.fresh("v");
+                if sc.can_return && ret == Ty::Res {
+                    self.mark("question-res");
+                    if self.chance(1, 2) && !self.recs.is_empty() {
+                        self.mark("json");
+                        self.mark("question-convert");
+                        let i = self.rng.below(self.recs.len() as u64) as usize;
+                        let r = self.rec_expr(i, d2, sc);
+                        let rn = self.fresh("r");
+                        let _ = writeln!(out, "let {rn}:{}={r}\nlet {n}=json.decode[{}](json.encode({rn}))?.mscore()", self.recs[i].name, self.recs[i].name);
+                    } else {
+                        let e = self.res_expr(d2, sc);
+                        let _ = writeln!(out, "let {n}={e}?");
+                    }
+                    sc.vars.push(Var { name: n, ty: Ty::Int, mutable: false });
+                } else if sc.can_return && ret == Ty::OptInt {
+                    self.mark("question-opt");
+                    let e = self.opt_expr(d2, sc);
+                    let _ = writeln!(out, "let {n}={e}?");
+                    sc.vars.push(Var { name: n, ty: Ty::Int, mutable: false });
+                } else {
+                    self.mark("res-match");
+                    let e = self.res_expr(d2, sc);
+                    let (q, m) = (self.fresh("q"), self.fresh("m"));
+                    let mut inner = sc.clone();
+                    inner.can_return = false;
+                    inner.vars.push(Var { name: q.clone(), ty: Ty::Int, mutable: false });
+                    let a = self.int_expr(d2, &inner);
+                    let _ = writeln!(out, "let {n}=match {e}{{\nok({q})=>{a}\nerr({m})=>{m}.len()\n}}");
+                    sc.vars.push(Var { name: n, ty: Ty::Int, mutable: false });
+                }
+            }
+            2 => {
+                // tuple patterns: a destructuring let, a for over `enumerate`, a swap
+                match self.rng.below(3) {
+                    0 => {
+                        self.mark("tuple-let");
+                        let (a, b) = (self.fresh("a"), self.fresh("b"));
+                        let p = self.pair_expr(d2, sc);
+                        let _ = writeln!(out, "let ({a},{b})={p}");
+                        sc.vars.push(Var { name: a, ty: Ty::Int, mutable: false });
+                        sc.vars.push(Var { name: b, ty: Ty::Str, mutable: false });
+                    }
+                    1 => {
+                        self.mark("tuple-for");
+                        let (acc, i, x) = (self.fresh("a"), self.fresh("i"), self.fresh("x"));
+                        let src = self.ints_expr(d2, sc);
+                        let _ = writeln!(out, "var {acc}=0\nfor ({i},{x}) in {src}.enumerate(){{\n{acc}=bnd({acc}*7+{i}*{x}+{i})\n}}");
+                        sc.vars.push(Var { name: acc, ty: Ty::Int, mutable: true });
+                    }
+                    _ => {
+                        self.mark("tuple-assign");
+                        let (a, b) = (self.fresh("a"), self.fresh("b"));
+                        let (x, y) = (self.int_expr(d2, sc), self.int_expr(d2, sc));
+                        let _ = writeln!(out, "var {a}={x}\nvar {b}={y}\n({a},{b})=({b},bnd({a}+1))");
+                        sc.vars.push(Var { name: a, ty: Ty::Int, mutable: true });
+                        sc.vars.push(Var { name: b, ty: Ty::Int, mutable: true });
+                    }
+                }
+            }
+            3 => {
+                // `loop` with `break`, and an inclusive range
+                let (n, c) = (self.fresh("w"), self.fresh("c"));
+                let k = self.rng.range(1, 6);
+                if self.chance(1, 2) {
+                    self.mark("loop");
+                    let mut inner = sc.clone();
+                    inner.vars.push(Var { name: c.clone(), ty: Ty::Int, mutable: false });
+                    let e = self.int_expr(d2, &inner);
+                    let _ = writeln!(out, "var {n}=0\nvar {c}=0\nloop{{\n{c}+=1\n{n}=bnd({n}*3+{e})\nif {c}>={k}{{\nbreak\n}}\n}}");
+                } else {
+                    self.mark("range-incl");
+                    let mut inner = sc.clone();
+                    inner.vars.push(Var { name: c.clone(), ty: Ty::Int, mutable: false });
+                    let e = self.int_expr(d2, &inner);
+                    let _ = writeln!(out, "var {n}=0\nfor {c} in 0..={k}{{\n{n}=bnd({n}+{e})\n}}");
+                }
+                sc.vars.push(Var { name: n, ty: Ty::Int, mutable: true });
+            }
+            4 => {
+                // a `mut` parameter changes the caller's variable
+                self.mark("mut-param");
+                let n = self.fresh("l");
+                let e = self.ints_expr(d2, sc);
+                let v = self.int_expr(d2, sc);
+                let m = self.fresh("m");
+                let k = self.int_expr(d2, sc);
+                let _ = writeln!(out, "var {n}={e}\naddto(mut {n},{v})\nvar {m}={k}\nbumpn(mut {m},{})", self.lit_int());
+                sc.vars.push(Var { name: n, ty: Ty::Ints, mutable: true });
+                sc.vars.push(Var { name: m, ty: Ty::Int, mutable: true });
+            }
+            5 => {
+                // patterns of literals, alternatives, a guard and a wildcard
+                let n = self.fresh("v");
+                let t = self.rng.pick(&[Ty::Int, Ty::Str]).clone();
+                if self.chance(1, 2) {
+                    self.mark("match-int-lit");
+                    self.mark("or-pattern");
+                    let scrut = self.int_expr(d2, sc);
+                    let x = self.fresh("x");
+                    let (a, b, e) = (self.expr(&t, d2, sc), self.expr(&t, d2, sc), self.expr(&t, d2, sc));
+                    let mut inner = sc.clone();
+                    inner.vars.push(Var { name: x.clone(), ty: Ty::Int, mutable: false });
+                    let c = self.expr(&t, d2, &inner);
+                    let _ = writeln!(out, "let {n}=match abs({scrut})%6{{\n0=>{a}\n1|2=>{b}\n{x} if {x}>4=>{c}\n_=>{e}\n}}");
+                } else {
+                    self.mark("match-str-lit");
+                    self.mark("or-pattern");
+                    let scrut = self.str_expr(d2, sc);
+                    let (a, b, e) = (self.expr(&t, d2, sc), self.expr(&t, d2, sc), self.expr(&t, d2, sc));
+                    let _ = writeln!(out, "let {n}=match {scrut}{{\n\"a\"=>{a}\n\"ab\"|\"xyz\"=>{b}\n_=>{e}\n}}");
+                }
+                self.mark("match-guard");
+                sc.vars.push(Var { name: n, ty: t, mutable: false });
+            }
+            6 => {
+                // a guard on an option's payload
+                self.mark("match-guard");
+                let n = self.fresh("v");
+                let o = self.opt_expr(d2, sc);
+                let q = self.fresh("q");
+                let mut inner = sc.clone();
+                inner.can_return = false;
+                inner.vars.push(Var { name: q.clone(), ty: Ty::Int, mutable: false });
+                let (a, b, c) = (self.int_expr(d2, &inner), self.int_expr(d2, &inner), self.int_expr(d2, sc));
+                let k = self.lit_int();
+                let _ = writeln!(out, "let {n}=match {o}{{\nsome({q}) if {q}>{k}=>{a}\nsome({q})=>{b}\nnone=>{c}\n}}");
+                sc.vars.push(Var { name: n, ty: Ty::Int, mutable: false });
+            }
+            7 => {
+                // a `Buf` of packed numbers
+                let b = self.fresh("bf");
+                let i = self.fresh("i");
+                let n = self.rng.range(1, 6);
+                let mut inner = sc.clone();
+                inner.vars.push(Var { name: i.clone(), ty: Ty::Int, mutable: false });
+                let (ety, conv, back, rty) = match self.rng.below(4) {
+                    0 => ("U8", "(abs({e})%256).to[U8]()", "{x}.to[Int]()", Ty::Int),
+                    1 => ("U16", "(abs({e})%65536).to[U16]()", "{x}.to[Int]()", Ty::Int),
+                    2 => ("U32", "(abs({e})%1000003).to[U32]()", "{x}.to[Int]()", Ty::Int),
+                    _ => ("F32", "clampf({e}.to[Float]()/7.0).to[F32]()", "{x}.to[Float]()", Ty::Float),
+                };
+                self.mark("buf");
+                let e = self.int_expr(d2, &inner);
+                let set = conv.replace("{e}", &e);
+                let _ = writeln!(out, "var {b}:Buf[{ety}]=Buf.new({n})");
+                if self.chance(1, 3) {
+                    self.mark("buf-fill");
+                    let _ = writeln!(out, "{b}.fill({})", conv.replace("{e}", &self.lit_int().to_string()));
+                }
+                let r = self.fresh("v");
+                let _ = writeln!(out, "for {i} in 0..{n}{{\n{b}[{i}]={set}\n}}");
+                if rty == Ty::Int {
+                    let _ = writeln!(out, "var {r}=0\nfor {i} in 0..{n}{{\n{r}=bnd({r}*5+{})\n}}", back.replace("{x}", &format!("{b}[{i}]")));
+                } else {
+                    let _ = writeln!(out, "var {r}=0.0\nfor {i} in 0..{n}{{\n{r}=clampf({r}+{})\n}}", back.replace("{x}", &format!("{b}[{i}]")));
+                }
+                sc.vars.push(Var { name: r, ty: rty, mutable: true });
+            }
+            8 => {
+                // Shared and Atomic across spawned tasks
+                self.mark("shared");
+                self.mark("atomic");
+                self.mark("task-scope");
+                let (sh, at, r, v) = (self.fresh("sh"), self.fresh("at"), self.fresh("r"), self.fresh("v"));
+                let (i, h, s) = (self.fresh("i"), self.fresh("h"), self.fresh("s"));
+                let init = self.int_expr(d2, sc);
+                let n = self.rng.range(1, 4);
+                let (c1, c2) = (self.rng.range(1, 9), self.rng.range(1, 9));
+                let upd = match self.rng.below(2) {
+                    0 => format!("{sh}.update(|x|bnd(x*3+{i}+{c1}))"),
+                    _ => {
+                        self.mark("shared-modify");
+                        format!("let _t={sh}.modify(|x|(bnd(x+{c1}),x))")
+                    }
+                };
+                let at_op = match self.rng.below(3) {
+                    0 => format!("{at}.add({i}+{c2})"),
+                    1 => format!("{at}.store({i}*{c2})"),
+                    _ => format!("let _o={at}.swap({i}+{c2})"),
+                };
+                let _ = writeln!(
+                    out,
+                    "let {sh}=Shared.new({init})\nlet {at}=Atomic.new(0)\nlet {r}=task.scope(|{s}|{{\nlet {h}=(0..{n}).map(|{i}|{s}.spawn(||{{\n{upd}\n{at_op}\nbnd({i}*{c1})\n}}))\n{h}.map(|q|q.join()).sum()\n}})\nlet {v}=bnd({sh}.get()+{at}.load()+{r})"
+                );
+                sc.vars.push(Var { name: v, ty: Ty::Int, mutable: false });
+            }
+            9 => {
+                // a channel: a producer task and the consumer loop
+                self.mark("channel");
+                self.mark("task-scope");
+                let (ch, s, acc, x, i, v) = (self.fresh("ch"), self.fresh("s"), self.fresh("acc"), self.fresh("x"), self.fresh("i"), self.fresh("v"));
+                let (sd, seed) = (self.fresh("sd"), self.int_expr(d2, sc));
+                let _ = writeln!(out, "let {sd}={seed}");
+                let seed = sd;
+                let n = self.rng.range(0, 5);
+                let c = self.rng.range(1, 9);
+                let make = if self.chance(1, 2) {
+                    self.mark("channel-bounded");
+                    format!("task.channel_bounded({})", self.rng.range(1, 3))
+                } else {
+                    "task.channel()".to_string()
+                };
+                let _ = writeln!(
+                    out,
+                    "let {ch}:task.Channel[Int]={make}\nlet {v}=task.scope(|{s}|{{\n{s}.spawn(||{{\nfor {i} in 0..{n}{{\n{ch}.send(bnd({i}*{c}+{seed}))\n}}\n{ch}.close()\n}})\nvar {acc}=0\nloop{{\nmatch {ch}.recv(){{\nsome({x})=>{acc}=bnd({acc}*3+{x})\nnone=>break\n}}\n}}\n{acc}\n}})"
+                );
+                sc.vars.push(Var { name: v, ty: Ty::Int, mutable: false });
+            }
+            10 => {
+                // `select` over two channels
+                self.mark("select");
+                self.mark("channel");
+                self.mark("task-scope");
+                let (a, b, s, sum, v, i) = (self.fresh("ca"), self.fresh("cb"), self.fresh("s"), self.fresh("sum"), self.fresh("v"), self.fresh("i"));
+                let (sd, seed) = (self.fresh("sd"), self.int_expr(d2, sc));
+                let _ = writeln!(out, "let {sd}={seed}");
+                let seed = sd;
+                let (na, nb) = (self.rng.range(0, 3), self.rng.range(0, 3));
+                let _ = writeln!(
+                    out,
+                    "let {a}:task.Channel[Int]=task.channel()\nlet {b}:task.Channel[Int]=task.channel()\nlet {v}=task.scope(|{s}|{{\n{s}.spawn(||{{\nfor {i} in 0..{na}{{\n{a}.send(bnd({seed}+{i}))\n}}\n{a}.close()\n}})\n{s}.spawn(||{{\nfor {i} in 0..{nb}{{\n{b}.send(bnd({seed}*{i}+7))\n}}\n{b}.close()\n}})\nvar {sum}=0\nloop{{\nmatch task.select([{a},{b}]){{\nsome((p,x))=>{sum}=bnd({sum}*3+x+p)\nnone=>break\n}}\n}}\n{sum}\n}})"
+                );
+                sc.vars.push(Var { name: v, ty: Ty::Int, mutable: false });
+            }
+            11 => {
+                // `std.json`: a record or an enum through `encode` and `decode`, and a value built by hand
+                self.mark("json");
+                match self.rng.below(3) {
+                    0 if !self.recs.is_empty() => {
+                        self.mark("derive-json");
+                        let i = self.rng.below(self.recs.len() as u64) as usize;
+                        let name = self.recs[i].name.clone();
+                        let r = self.rec_expr(i, d2, sc);
+                        let (rn, t, ok, shape) = (self.fresh("r"), self.fresh("t"), self.fresh("v"), self.fresh("v"));
+                        let _ = writeln!(
+                            out,
+                            "let {rn}={r}\nlet {t}=json.encode({rn})\nlet {ok}=json.decode[{name}]({t}).unwrap()=={rn}\nlet {shape}=match json.decode[{name}]({t}.replace(\"1\",\"x\")){{\nok(_)=>\"ok\"\nerr(e)=>e.show()\n}}"
+                        );
+                        sc.vars.push(Var { name: t, ty: Ty::Str, mutable: false });
+                        sc.vars.push(Var { name: ok, ty: Ty::Bool, mutable: false });
+                        sc.vars.push(Var { name: shape, ty: Ty::Str, mutable: false });
+                    }
+                    1 if !self.sums.is_empty() => {
+                        self.mark("derive-json");
+                        let i = self.rng.below(self.sums.len() as u64) as usize;
+                        let name = self.sums[i].name.clone();
+                        let e = self.sum_expr(i, d2, sc);
+                        let (en, t, ok) = (self.fresh("e"), self.fresh("t"), self.fresh("v"));
+                        let _ = writeln!(out, "let {en}={e}\nlet {t}=json.encode({en})\nlet {ok}=json.decode[{name}]({t}).unwrap()=={en}");
+                        sc.vars.push(Var { name: t, ty: Ty::Str, mutable: false });
+                        sc.vars.push(Var { name: ok, ty: Ty::Bool, mutable: false });
+                    }
+                    _ => {
+                        self.mark("json-value");
+                        let (xs, ss, f, t, same) = (self.ints_expr(d2, sc), self.strs_expr(d2, sc), self.float_expr(d2, sc), self.fresh("t"), self.fresh("v"));
+                        let val = self.fresh("jv");
+                        let _ = writeln!(
+                            out,
+                            "let {val}=json.Value.Items([json.Value.Items({xs}.map(|x|json.Value.Integer(x))),json.Value.Items({ss}.map(|x|json.Value.Text(x))),json.Value.Number({f}),json.Value.Null,json.Value.Fields([(\"k\",json.Value.Boolean(true)),(\"é\\n\",json.Value.Text(\"\\\"\\\\\"))])])\nlet {t}=json.print({val})\nlet {same}=json.parse({t}).unwrap()=={val}"
+                        );
+                        sc.vars.push(Var { name: t, ty: Ty::Str, mutable: false });
+                        sc.vars.push(Var { name: same, ty: Ty::Bool, mutable: false });
+                    }
+                }
+            }
+            12 => {
+                // Bytes
+                self.mark("bytes");
+                let (b, v, w) = (self.fresh("by"), self.fresh("v"), self.fresh("v"));
+                let s = self.str_expr(d2, sc);
+                let (i, j) = (self.int_expr(d2, sc), self.int_expr(d2, sc));
+                let _ = writeln!(
+                    out,
+                    "let {b}={s}.to_bytes()\nlet {v}=bnd({b}.len()*31+byat({b},{i})+{b}[0..abs({j})%({b}.len()+1)].len())\nlet {w}={b}[abs({i})%({b}.len()+1)..{b}.len()].text().unwrap_or(\"-\")"
+                );
+                sc.vars.push(Var { name: v, ty: Ty::Int, mutable: false });
+                sc.vars.push(Var { name: w, ty: Ty::Str, mutable: false });
+            }
+            13 => {
+                // methods of a record: one that reads, one that changes `self`
+                if self.recs.is_empty() {
+                    return;
+                }
+                self.mark("method");
+                let mut vs: Vec<Var> = sc.vars.iter().filter(|v| v.mutable && matches!(v.ty, Ty::Rec(_))).cloned().collect();
+                if vs.is_empty() {
+                    let i = self.rng.below(self.recs.len() as u64) as usize;
+                    let n = self.fresh("r");
+                    let e = self.rec_expr(i, d2, sc);
+                    let _ = writeln!(out, "var {n}={e}");
+                    let v = Var { name: n, ty: Ty::Rec(i), mutable: true };
+                    sc.vars.push(v.clone());
+                    vs.push(v);
+                }
+                let v = vs[self.rng.below(vs.len() as u64) as usize].clone();
+                self.mark("method-mut-self");
+                // (the argument is a `let` of its own: a value lent as `mut` cannot be read in the same call, E0452)
+                let (kn, k) = (self.fresh("k"), self.int_expr(d2, sc));
+                let _ = writeln!(out, "let {kn}={k}
+{}.bump({kn})", v.name);
+                let r = self.fresh("v");
+                let _ = writeln!(out, "let {r}={}.mscore()", v.name);
+                sc.vars.push(Var { name: r, ty: Ty::Int, mutable: false });
+                self.mark("comptime-reflect");
+                let r = self.fresh("v");
+                let _ = writeln!(out, "let {r}={}.desc()", v.name);
+                sc.vars.push(Var { name: r, ty: Ty::Str, mutable: false });
+            }
+            14 => {
+                // a generic struct holding any of a few types
+                self.mark("generic-struct");
+                let t = self.rng.pick(&[Ty::Int, Ty::Str, Ty::Ints, Ty::Float, Ty::Pair]).clone();
+                let (b, v) = (self.fresh("bx"), self.fresh("v"));
+                let e = self.expr(&t, d2, sc);
+                let _ = writeln!(out, "let {b}=Box{{v:{e}}}\nlet {v}={b}.v");
+                sc.vars.push(Var { name: v, ty: t, mutable: false });
+            }
+            15 => {
+                // a fixed array: indexed assignment, `for` over it
+                self.mark("array");
+                self.mark("array-assign");
+                let (a, acc, x) = (self.fresh("ar"), self.fresh("a"), self.fresh("x"));
+                let e = self.arr_expr(d2, sc);
+                let (i, v) = (self.int_expr(d2, sc), self.int_expr(d2, sc));
+                let _ = writeln!(out, "var {a}={e}\n{a}[abs({i})%3]={v}\nvar {acc}=0\nfor {x} in {a}{{\n{acc}=bnd({acc}*3+{x})\n}}");
+                sc.vars.push(Var { name: a, ty: Ty::Arr, mutable: true });
+                sc.vars.push(Var { name: acc, ty: Ty::Int, mutable: true });
+            }
+            16 => {
+                // an `OrdMap` keeps the order of insertion
+                self.mark("ordmap");
+                let (m, w, k) = (self.fresh("om"), self.fresh("w"), self.fresh("k"));
+                let src = self.strs_expr(d2, sc);
+                let _ = writeln!(out, "var {m}:OrdMap[Str,Int]=OrdMap.new()\nfor {w} in {src}{{\n{m}[{w}]+=1\n}}");
+                let (ks, vs) = (self.fresh("v"), self.fresh("v"));
+                let _ = writeln!(out, "let {ks}={m}.keys()\nlet {vs}={m}.values()\nlet {k}={m}.len()");
+                sc.vars.push(Var { name: ks, ty: Ty::Strs, mutable: false });
+                sc.vars.push(Var { name: vs, ty: Ty::Ints, mutable: false });
+                sc.vars.push(Var { name: k, ty: Ty::Int, mutable: false });
+            }
+            17 => {
+                // `defer` runs when the function ends, whichever way
+                self.mark("defer");
+                let n = self.fresh("d");
+                let _ = writeln!(out, "defer print(\"{n}\")");
+            }
+            18 => {
+                // a generic enum
+                self.mark("generic-enum");
+                let (t, n, v) = (self.fresh("t"), self.fresh("v"), self.fresh("q"));
+                let ints = self.chance(1, 2);
+                let (ty, pay) = if ints { ("Int", self.int_expr(d2, sc)) } else { ("Str", self.str_expr(d2, sc)) };
+                let node = format!("Tree.Node({pay},{})", self.int_expr(d2, sc));
+                let init = if self.chance(1, 4) { "Tree.Leaf".to_string() } else { node };
+                let (p, q) = (self.fresh("p"), self.fresh("k"));
+                let used = if ints { format!("bnd({p}*{q})") } else { format!("{p}.len()+{q}") };
+                let _ = v;
+                let _ = writeln!(out, "let {t}:Tree[{ty}]={init}
+let {n}=match {t}{{
+Leaf=>0
+Node({p},{q})=>{used}
+}}");
+                sc.vars.push(Var { name: n, ty: Ty::Int, mutable: false });
+            }
+            _ => {
+                // a closure that captures and is called through another, with a block body
+                self.mark("closure-block");
+                let (n, x, y) = (self.fresh("k"), self.fresh("x"), self.fresh("y"));
+                let mut inner = sc.clone();
+                inner.can_return = false;
+                inner.vars.push(Var { name: x.clone(), ty: Ty::Int, mutable: false });
+                let e = self.int_expr(d2, &inner);
+                let _ = writeln!(out, "let {n}=|{x}|{{\nlet {y}={e}\nbnd({y}*2+{x})\n}}");
+                sc.vars.push(Var { name: n, ty: Ty::Clo, mutable: false });
+            }
+        }
     }
 }
 
@@ -1272,10 +2378,27 @@ pub fn generate(seed: u64) -> Program {
     let mut g = Gen::new(seed);
     let mut out = String::from("use std.task
 ");
+    g.simd = g.chance(1, 6);
     g.gen_types(&mut out);
     out.push_str(PRELUDE);
+    for r in &g.recs {
+        let _ = writeln!(out, "impl Scale for {0}{{
+fn scale(self,k:Int)->{0}{{
+var r=self
+r.bump(k)
+r
+}}
+}}", r.name);
+    }
+    for i in 0..g.rng.range(0, 2) {
+        let name = format!("C{i}");
+        let _ = writeln!(out, "const {name}=comptime ct({})", g.rng.range(1, 40));
+        g.consts.push(name);
+    }
     let with_tasks = g.chance(1, 2);
     if with_tasks {
+        g.mark("task-scope");
+        g.mark("spawn");
         out.push_str(TASKS);
         g.fns.push(FnDef { name: "par_sum".into(), params: vec![Ty::Ints], ret: Ty::Int });
         g.fns.push(FnDef { name: "par_pair".into(), params: vec![Ty::Int, Ty::Int], ret: Ty::Int });
@@ -1322,7 +2445,7 @@ pub fn generate(seed: u64) -> Program {
         let call = format!("{}({})", f.name, args.join(","));
         if f.ret == Ty::Clo {
             let _ = writeln!(out, "print({call}({}))", g.lit_int());
-        } else if f.ret == Ty::OptInt {
+        } else if f.ret == Ty::OptInt || f.ret == Ty::Res {
             let _ = writeln!(out, "print({call}.show())");
         } else {
             let _ = writeln!(out, "print({call})");
@@ -1333,10 +2456,11 @@ pub fn generate(seed: u64) -> Program {
         let _ = writeln!(out, "print(\"before the trap\")
 print({c})");
         expect = Expect::Traps(k);
+        g.mark("trap");
     }
     out.push_str("}
 ");
-    Program { source: out, expect }
+    Program { source: out, expect, features: g.feats }
 }
 
 /// One program per kind of trap (the table above): `(kind, source)`; each prints a line, then traps.

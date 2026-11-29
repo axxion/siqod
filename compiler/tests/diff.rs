@@ -11,7 +11,8 @@ mod common;
 mod progen;
 
 use common::{Out, parallel, run_exe, run_limited, siq_in, text, trap_message};
-use progen::{Expect, generate};
+use progen::{Expect, FEATURES, NOT_GENERATED, generate};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -122,17 +123,21 @@ fn failures_dir() -> PathBuf {
 
 /// The programs of seeds `first..first+count` on every backend; the findings, one text per failing seed.
 fn check_seeds(first: u64, count: u64) -> Vec<String> {
-    let seeds: Vec<u64> = (first..first + count).collect();
+    check_list(&(first..first + count).collect::<Vec<u64>>())
+}
+
+/// The programs of these seeds on every backend.
+fn check_list(seeds: &[u64]) -> Vec<String> {
     let wasm = wasm_runtime();
     let arm = qemu_aarch64();
-    let results = parallel(&seeds, |&seed| {
+    let results = parallel(seeds, |&seed| {
         if std::env::var_os("SIQ_DIFF_TRACE").is_some() {
             eprintln!("generating seed {seed}");
         }
         let prog = match std::panic::catch_unwind(|| generate(seed)) {
             Ok(p) => p,
             Err(_) => {
-                let prog = progen::Program { source: String::new(), expect: Expect::Finishes };
+                let prog = progen::Program { source: String::new(), expect: Expect::Finishes, features: Default::default() };
                 return (seed, prog, vec![format!("the generator panicked for seed {seed}")]);
             }
         };
@@ -183,6 +188,63 @@ fn random_programs_agree_on_every_backend() {
     let first = env_num("SIQ_DIFF_SEED", 1);
     let findings = check_seeds(first, count);
     assert!(findings.is_empty(), "{} of {count} programs differ between backends:\n{}", findings.len(), findings.join("\n"));
+}
+
+/// The seeds the coverage tests look at (the programs of seeds `1..=COVERAGE_SEEDS`), and how many programs must make a
+/// construct for it to count as covered (a probability that drops, by a change of a table of the generator, shows here).
+const COVERAGE_SEEDS: u64 = 120;
+const MIN_PROGRAMS: usize = 3;
+
+/// For each construct of `FEATURES`, the seeds of `1..=COVERAGE_SEEDS` whose program makes it, and a few seeds that
+/// together make all of them (greedily: the program with the most constructs not yet covered first).
+fn coverage() -> &'static (BTreeMap<&'static str, Vec<u64>>, Vec<u64>) {
+    static C: std::sync::OnceLock<(BTreeMap<&'static str, Vec<u64>>, Vec<u64>)> = std::sync::OnceLock::new();
+    C.get_or_init(|| {
+        let seeds: Vec<u64> = (1..=COVERAGE_SEEDS).collect();
+        let programs: Vec<(u64, BTreeSet<&'static str>)> = parallel(&seeds, |&seed| (seed, generate(seed).features));
+        let mut by_feature: BTreeMap<&'static str, Vec<u64>> = BTreeMap::new();
+        for (seed, feats) in &programs {
+            for f in feats {
+                by_feature.entry(*f).or_default().push(*seed);
+            }
+        }
+        let mut left: BTreeSet<&'static str> = by_feature.keys().copied().collect();
+        let mut cover = vec![];
+        while !left.is_empty() {
+            let best = programs.iter().max_by_key(|(seed, feats)| (feats.iter().filter(|f| left.contains(*f)).count(), std::cmp::Reverse(*seed))).unwrap();
+            cover.push(best.0);
+            for f in &best.1 {
+                left.remove(f);
+            }
+        }
+        (by_feature, cover)
+    })
+}
+
+/// The generator makes every construct of `FEATURES` (6.3b4), in at least `MIN_PROGRAMS` of the first
+/// `COVERAGE_SEEDS` programs, and nothing that is not in the list: a construct added to the generator without its
+/// name, or one whose probability fell to nothing, fails here. What it does not make is `NOT_GENERATED`, with the reason.
+#[test]
+fn the_generator_makes_every_construct_of_the_language_it_lists() {
+    let (by_feature, _) = coverage();
+    let unknown: Vec<&&str> = by_feature.keys().filter(|f| !FEATURES.contains(f)).collect();
+    assert!(unknown.is_empty(), "the generator makes constructs that FEATURES does not list: {unknown:?}");
+    let rare: Vec<String> = FEATURES.iter().filter(|f| by_feature.get(*f).map_or(0, |v| v.len()) < MIN_PROGRAMS).map(|f| format!("{f} ({} programs)", by_feature.get(f).map_or(0, |v| v.len()))).collect();
+    assert!(rare.is_empty(), "constructs the generator makes in fewer than {MIN_PROGRAMS} of {COVERAGE_SEEDS} programs: {rare:?}");
+    let unique: BTreeSet<&&str> = FEATURES.iter().collect();
+    assert_eq!(unique.len(), FEATURES.len(), "a name twice in FEATURES");
+    assert!(NOT_GENERATED.iter().all(|(f, why)| !FEATURES.contains(f) && !why.is_empty()));
+}
+
+/// A few programs that make every construct together run on every backend (the interpreter, native code with and
+/// without the optimizer, wasm and AArch64 where they run): the constructs of 6.3b4 are compared in the normal run, not
+/// only in a long one.
+#[test]
+fn programs_with_every_construct_agree_on_every_backend() {
+    let (_, cover) = coverage();
+    assert!(cover.len() <= 40, "{} programs to cover the constructs", cover.len());
+    let findings = check_list(cover);
+    assert!(findings.is_empty(), "{} of {} programs differ between backends:\n{}", findings.len(), cover.len(), findings.join("\n"));
 }
 
 /// The words every backend says for each kind of trap (6.3b2): the interpreter, native code (with and without the
