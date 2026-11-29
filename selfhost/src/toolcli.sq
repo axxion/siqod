@@ -2,6 +2,7 @@
 use std.io
 use std.fs
 use pkg.build
+use pkg.cliout
 use pkg.diag
 use pkg.fmt
 use pkg.front
@@ -10,14 +11,6 @@ use pkg.runner
 use pkg.stdlink
 use pkg.tools
 use pkg.srcread
-// The text without its last line break: `print` adds one, where `siq` prints the text as it is.
-fn emit(text:Str){
-if text.ends_with("\n"){
-print(text.byte_slice(0,text.byte_len()-1))
-}else{
-print(text)
-}
-}
 // The arguments after the command that are not options (`--std DIR` and flags are dropped).
 fn positional(args:List[Str])->List[Str]{
 var out:List[Str]=[]
@@ -59,57 +52,46 @@ err(_)=>{}
 err(_)=>{}
 }
 }
-/// The project at `path`, or the failure printed and the process ended.
-fn project(path:Str,args:List[Str])->Opt[tools.Project]!fs!io!unsafe!ffi{
+/// The project at `path`, or the answer of the command that could not load it.
+fn project(path:Str,args:List[Str])->Res[tools.Project,cliout.Out]!fs!net{
 match tools.load_project(front.main_file(path),build.std_dir(std_of(args))){
-ok(p)=>some(p)
+ok(p)=>ok(p)
 err(f)=>{
 if f.message!=""{
-io.eprint(build.error_text(f.message))
-proc.quit(2)
+err(cliout.Out{status:2,out:"",errs:cliout.line(build.error_text(f.message))})
 }else{
-io.eprint(diag.render_human(f.diags,f.source).trim())
-proc.quit(1)
+err(cliout.Out{status:1,out:"",errs:cliout.line(diag.render_human(f.diags,f.source).trim())})
 }
-none
 }
 }
 }
 /// `fix [--all] [--dry-run] [FILE...]`: apply the safe patches (`--all`: the guesses too) to each file, or to the
 /// sources of the package around the working directory.
-pub fn fix_cli(args:List[Str])!fs!io!unsafe!ffi{
+pub fn fix_run(args:List[Str])->cliout.Out!fs{
 let all=args.contains("--all")
 let dry=args.contains("--dry-run")
 var paths=positional(args)
 if paths.is_empty(){
 match runner.find_package(){
 some(root)=>walk("{root}/src",mut paths)
-none=>{
-io.eprint("error: no input files, and no `siq.toml` in this directory or above")
-proc.quit(2)
-}
+none=>return cliout.failure(2,"no input files, and no `siq.toml` in this directory or above")
 }
 }
 var status=0
+var out=""
+var errs=""
 for path in paths{
 let text=match srcread.text(path){
 ok(t)=>t
-err(_)=>{
-io.eprint("error: cannot read `{path}`")
-proc.quit(2)
-return
-}
+err(_)=>return cliout.Out{status:2,out:out,errs:"{errs}{cliout.line("error: cannot read `{path}`")}"}
 }
 let r=tools.fix(text,all,build.std_dir(std_of(args)))
 if dry{
-emit(r.text)
+out="{out}{cliout.as_it_is(r.text)}"
 }else if r.applied>0{
 match fs.write_text(path,r.text){
 ok(_)=>{}
-err(_)=>{
-io.eprint("error: cannot write `{path}`")
-proc.quit(2)
-}
+err(_)=>return cliout.Out{status:2,out:out,errs:"{errs}{cliout.line("error: cannot write `{path}`")}"}
 }
 }
 var errors=0
@@ -118,14 +100,16 @@ if not d.warning{
 errors+=1
 }
 }
-io.eprint("{path}: {r.applied} fix{if r.applied==1 { "" } else { "es" }} applied, {errors} error{if errors==1 { "" } else { "s" }} left")
+errs="{errs}{cliout.line("{path}: {r.applied} fix{if r.applied==1 { "" } else { "es" }} applied, {errors} error{if errors==1 { "" } else { "s" }} left")}"
 if errors>0{
 status=1
 }
 }
-if status!=0{
-proc.quit(status)
+cliout.Out{status:status,out:out,errs:errs}
 }
+/// `fix`, printed.
+pub fn fix_cli(args:List[Str])!fs!io!unsafe!ffi{
+cliout.show(fix_run(args))
 }
 /// `fmt [--check] [FILE...]`: format each file in place (`--check`: only name the files that would change),
 /// or the sources of the package around the working directory. Status 1 when a file does not parse or, with
@@ -180,71 +164,67 @@ proc.quit(status)
 }
 }
 /// `ctx FILE SYMBOL`: the signatures and documentation needed to use SYMBOL.
-pub fn ctx_cli(args:List[Str])!fs!io!unsafe!ffi{
+pub fn ctx_run(args:List[Str])->cliout.Out!fs!net{
 let a=positional(args)
 if a.len()!=2{
-io.eprint("usage: siq ctx <file.sq> <symbol>")
-proc.quit(2)
-return
+return cliout.Out{status:2,out:"",errs:cliout.line("usage: siq ctx <file.sq> <symbol>")}
 }
 let p=match project(a[0],args){
-some(x)=>x
-none=>return
+ok(x)=>x
+err(o)=>return o
 }
 match tools.ctx(p,a[1]){
-ok(text)=>emit(text)
-err(e)=>{
-io.eprint("error: {e}")
-proc.quit(1)
+ok(text)=>cliout.Out{status:0,out:cliout.as_it_is(text),errs:""}
+err(e)=>cliout.failure(1,e)
 }
 }
+/// `ctx`, printed.
+pub fn ctx_cli(args:List[Str])!fs!io!net!unsafe!ffi{
+cliout.show(ctx_run(args))
 }
 /// `api FILE | std.MODULE`: the public API without bodies.
-pub fn api_cli(args:List[Str])!fs!io!unsafe!ffi{
+pub fn api_run(args:List[Str])->cliout.Out!fs!net{
 let a=positional(args)
 if a.len()!=1{
-io.eprint("usage: siq api <file.sq | std.module>")
-proc.quit(2)
-return
+return cliout.Out{status:2,out:"",errs:cliout.line("usage: siq api <file.sq | std.module>")}
 }
 let target=a[0]
 if target.starts_with("std."){
 let m=target.byte_slice(4,target.byte_len())
 if not stdlink.modules_known().contains(m){
-io.eprint("error: no module `std.{m}`; modules: {stdlink.modules_known().join(", ")}")
-proc.quit(1)
-return
+return cliout.failure(1,"no module `std.{m}`; modules: {stdlink.modules_known().join(", ")}")
 }
-match tools.load_module(m,build.std_dir(std_of(args))){
-ok(p)=>emit(tools.api(p,some(m)))
-err(f)=>io.eprint(build.error_text(f.message))
+return match tools.load_module(m,build.std_dir(std_of(args))){
+ok(p)=>cliout.Out{status:0,out:cliout.as_it_is(tools.api(p,some(m))),errs:""}
+err(f)=>cliout.Out{status:0,out:"",errs:cliout.line(build.error_text(f.message))}
 }
-return
 }
 let p=match project(target,args){
-some(x)=>x
-none=>return
+ok(x)=>x
+err(o)=>return o
 }
-emit(tools.api(p,none))
+cliout.Out{status:0,out:cliout.as_it_is(tools.api(p,none)),errs:""}
+}
+/// `api`, printed.
+pub fn api_cli(args:List[Str])!fs!io!net!unsafe!ffi{
+cliout.show(api_run(args))
 }
 /// `query type FILE:LINE:COL` and `query callers FILE FUNCTION`.
-pub fn query_cli(args:List[Str])!fs!io!unsafe!ffi{
+pub fn query_run(args:List[Str])->cliout.Out!fs!net{
 let a=positional(args)
 if a.len()==2 and a[0]=="type"{
 let parts=a[1].split(":")
 if parts.len()<3{
-io.eprint("usage: siq query type <file.sq:line:col>")
-proc.quit(2)
-return
+return cliout.Out{status:2,out:"",errs:cliout.line("usage: siq query type <file.sq:line:col>")}
 }
 let col_text=parts[parts.len()-1]
 let line_text=parts[parts.len()-2]
 let path=a[1].byte_slice(0,a[1].byte_len()-col_text.byte_len()-line_text.byte_len()-2)
-match(line_text.parse_int(),col_text.parse_int()){
+return match(line_text.parse_int(),col_text.parse_int()){
 (some(line),some(col))=>{
 let p=match project(path,args){
-some(x)=>x
-none=>return
+ok(x)=>x
+err(o)=>return o
 }
 let found=match tools.offset(p.source.text,line,col){
 some(pos)=>tools.type_at(p,pos)
@@ -253,37 +233,33 @@ none=>none
 match found{
 some(t)=>{
 let shown=p.text.byte_slice(t.1,t.2).split("\n")[0]
-print("{t.0}\n  `{shown}`")
+cliout.Out{status:0,out:cliout.line("{t.0}\n  `{shown}`"),errs:""}
 }
-none=>{
-io.eprint("error: no expression at {line}:{col}")
-proc.quit(1)
+none=>cliout.failure(1,"no expression at {line}:{col}")
 }
 }
+_=>cliout.failure(2,"line and column must be numbers")
 }
-_=>{
-io.eprint("error: line and column must be numbers")
-proc.quit(2)
-}
-}
-return
 }
 if a.len()==3 and a[0]=="callers"{
 let p=match project(a[1],args){
-some(x)=>x
-none=>return
+ok(x)=>x
+err(o)=>return o
 }
 let uses=tools.callers(p,a[2])
 var src=p.source
+var out=""
 for u in uses{
 let at=src.locate(u.0)
-print("{at.0.replace("\\","/")}:{at.1}:{at.2}: {src.line_text_at(u.0).trim()}")
+let place=at.0.replace("\\","/")
+let shown=src.line_text_at(u.0).trim()
+out="{out}{place}:{at.1}:{at.2}: {shown}\n"
 }
-if uses.is_empty(){
-io.eprint("no uses of `{a[2]}`")
+return cliout.Out{status:0,out:out,errs:if uses.is_empty(){cliout.line("no uses of `{a[2]}`")}else{""}}
 }
-return
+cliout.Out{status:2,out:"",errs:cliout.line("usage: siq query type <file.sq:line:col> | siq query callers <file.sq> <fn>")}
 }
-io.eprint("usage: siq query type <file.sq:line:col> | siq query callers <file.sq> <fn>")
-proc.quit(2)
+/// `query`, printed.
+pub fn query_cli(args:List[Str])!fs!io!net!unsafe!ffi{
+cliout.show(query_run(args))
 }

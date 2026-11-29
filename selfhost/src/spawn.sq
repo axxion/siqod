@@ -1,0 +1,103 @@
+// A child process with a time limit, which the C library's `system` cannot give (it waits for the end, and a child
+// that loops runs for ever). The command still goes through `system`, but inside a small watcher that can end the
+// whole group of processes the command started:
+//
+// - on Linux and macOS a shell script: the command runs as a background job, a second job sleeps for the limit and
+//   then ends the command and every process below it (found with `ps`, a stopped parent first);
+// - on Windows a PowerShell script: it starts the command (as a batch file, so no quoting of the command line is
+//   needed), waits for it at most the limit and ends the process tree with `taskkill /T /F`.
+//
+// Why not the system's own calls (`fork`, a job object)? An `extern "c"` function is an import of the executable:
+// the functions of one system do not exist on the other, so a program that names both does not start, and the
+// pinned seed has no `Int.os_windows()` to leave one set out. The shell and PowerShell exist where their branch runs.
+use std.env
+use std.fs
+/// How a child ended: its exit status (as `system` reports it) and whether the time ran out (then it was killed).
+pub struct Exit{
+pub status:Int
+pub timed_out:Bool
+}
+// `system` is declared once for the package (`build.sq`).
+fn windows()->Bool!env{
+env.get("OS").unwrap_or("")=="Windows_NT"
+}
+fn quoted(s:Str)->Str!env{
+if windows(){
+"\"{s.replace("\"","\\\"")}\""
+}else{
+"\"{s.replace("\\","\\\\").replace("\"","\\\"").replace("$","\\$").replace("`","\\`")}\""
+}
+}
+// What `system` returns as an exit status: on Windows the status itself, elsewhere the wait status (the status in
+// the second byte, the signal in the first).
+fn status_of(raw:Int)->Int!env{
+if windows()or raw<0{
+raw
+}else if raw%256==0{
+raw/256
+}else{
+128+raw%128
+}
+}
+// The script of the Windows watcher: the batch file, the limit in seconds and the file that says the time ran out.
+const WATCH_PS1="param([string]$Bat,[int]$Secs,[string]$Mark)\n$psi=New-Object System.Diagnostics.ProcessStartInfo\n$psi.FileName=$env:ComSpec\n$psi.Arguments='/d /s /c \"\"'+$Bat+'\"\"'\n$psi.UseShellExecute=$false\n$psi.CreateNoWindow=$true\n$p=[System.Diagnostics.Process]::Start($psi)\nif($p.WaitForExit($Secs*1000))\{exit $p.ExitCode}\n& taskkill.exe /T /F /PID $p.Id | Out-Null\n$null=$p.WaitForExit(10000)\nSet-Content -Path $Mark -Value 'timeout'\nexit 124\n"
+fn powershell()->Str!env{
+"{env.get("SystemRoot").unwrap_or("C:\\Windows").replace("\\","/")}/System32/WindowsPowerShell/v1.0/powershell.exe"
+}
+fn call(line:Str)->Int!unsafe!ffi!env{
+unsafe{
+let text=line.to_c()
+let raw=system(text)
+text.free()
+status_of(raw.to[Int]())
+}
+}
+/// Run `command` (a line for the system's shell, redirections and all) and wait at most `secs` seconds (no limit
+/// when 0 or less); after the limit the command and what it started are killed. `dir` is a directory that is
+/// the caller's own, where the watcher keeps its files (`n` makes their names unique among the calls).
+pub fn run(dir:Str,n:Int,command:Str,secs:Int)->Exit!fs!env!unsafe!ffi{
+let mark="{dir}/{n}-timeout"
+if windows(){
+if secs<=0 or not fs.exists(powershell()){
+return Exit{status:call("\"{command}\""),timed_out:false}
+}
+let bat="{dir}/{n}-run.cmd".replace("/","\\")
+let ps1="{dir}/watch.ps1".replace("/","\\")
+match fs.write_text(bat,"@echo off\r\n{command}\r\nexit /b %errorlevel%\r\n"){
+ok(_)=>{}
+err(_)=>return Exit{status:127,timed_out:false}
+}
+if not fs.exists(ps1){
+let _w=fs.write_text(ps1,WATCH_PS1)
+}
+let line="\"{powershell().replace("/","\\")}\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File {quoted(ps1)} {quoted(bat)} {secs} {quoted(mark.replace("/","\\"))} < NUL"
+let status=call("\"{line}\"")
+let timed_out=status==124 and fs.exists(mark)
+let _a=fs.remove(bat)
+let _b=fs.remove(mark)
+return Exit{status:status,timed_out:timed_out}
+}
+if secs<=0{
+return Exit{status:call(command),timed_out:false}
+}
+// The command is a background job of the script, the watcher another; whichever ends first ends the other. The
+// watcher ends the command with everything it started by walking the tree of processes (`ps`), a stopped parent first so
+// that it starts nothing more. (Not by a process group: `set -m` needs the terminal the shell may not have, or is
+// not in front of, and hangs there.)
+let script="{dir}/{n}-run.sh"
+let lines=["descend() (","for c in $(ps -A -o pid= -o ppid= | while read a b; do if [ \"$b\" = \"$1\" ]; then echo $a; fi; done); do","descend $c","done","echo $1",")","tree() (","kill -STOP $1 2>/dev/null","for p in $(descend $1); do kill -KILL $p 2>/dev/null; done","for p in $(descend $1); do kill -KILL $p 2>/dev/null; done",")","( {command} ) &","pid=$!","( sleep {secs}; : > {quoted(mark)}; tree $pid ) >/dev/null 2>&1 </dev/null &","dog=$!","wait $pid","st=$?","tree $dog >/dev/null 2>&1","exit $st"]
+match fs.write_text(script,lines.join("\n")+"\n"){
+ok(_)=>{}
+err(_)=>return Exit{status:127,timed_out:false}
+}
+// The shell's own notice of a killed job (`Killed`) goes nowhere.
+let status=call("sh {quoted(script)} 2>/dev/null")
+let timed_out=status==137 and fs.exists(mark)
+let _a=fs.remove(script)
+let _b=fs.remove(mark)
+Exit{status:status,timed_out:timed_out}
+}
+/// Remove what `run` leaves in `dir` for the next call (the Windows watcher's script).
+pub fn finish(dir:Str)!fs{
+let _gone=fs.remove("{dir}/watch.ps1")
+}

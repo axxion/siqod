@@ -40,6 +40,7 @@ every command, program and executable; the Rust compiler is now frozen in `boots
 | `src/tester.sq`, `src/props.sq` | Done: `selfhost test`, the `test` and `prop` runners (generation and shrinking as `prop.rs`). |
 | `src/tools.sq`, `src/toolcli.sq`, `src/explain.sq`, `src/codes.sq`, `src/scaffold.sq` | Done: `fix`, `ctx`, `api`, `query`, `explain`, `new`. |
 | `src/lsp.sq` | Done: `selfhost lsp`, the language server (the editor queries are in `tools.sq`). |
+| `src/mcp.sq`, `src/cliout.sq`, `src/spawn.sq` | Done (6.2c): `siq mcp`, the Model Context Protocol server over standard input and output or Streamable HTTP. `check`, `fix`, `ctx`, `api`, `query`, `explain` and `topic` are answered in its own process by the `run` functions of their modules (`cliout.sq` carries a command's status and streams, the command line prints it); `run` and `test` are children that `spawn.sq` ends, with everything they started, at `timeout_secs`; resources (topic sheets, corpus) and the prompt `start-task`. No Rust counterpart. |
 | `src/manifest.sq`, `src/lockfile.sq`, `src/sha256.sq`, `src/release.sq` | Done: the manifest reader, dependency resolution, `siq.lock` (SHA-256), `lock`, `semver`; dependency capabilities (`E0214`) and import cycles (`E0213`) are reported by `package.sq`. |
 | `src/main.sq`, `src/toolcli.sq`, `src/stdgen.sq`, `src/stdsrc.sq` | Done: the command line of `siq` (R.2a): every command and option of `bootstrap/rust/src/main.rs`, with the standard library inside the executable. |
 

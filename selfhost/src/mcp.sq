@@ -1,29 +1,45 @@
 // `siq mcp`: the compiler as a tool for agents, a Model Context Protocol server over standard input and output
 // (JSON-RPC 2.0, one message per line). Tools: check, fix, ctx, api, query, explain, topic, run, test, fmt, build.
 //
-// Each tool runs the `siq` command of the same name in a child process (the executable is `--exe PATH`, else
-// `SIQ_EXE`, else `siq` from the path) with its output in temporary files, so what an agent reads is exactly what
-// the command line prints, and a program that traps cannot end the server. Output is sized for a context window:
-// at most `max_chars` characters (default 8,000) from line `offset`, and when there is more the text says so and
-// names the `offset` that continues.
+// `check`, `fix`, `ctx`, `api`, `query`, `explain` and `topic` are answered in this process by the functions the command
+// line itself uses (`run` of their modules), so what an agent reads is exactly what the command prints and it
+// arrives in milliseconds. `run`, `test`, `fmt` and `build` run the `siq` command of the same name in a child process
+// (the executable is `--exe PATH`, else `SIQ_EXE`, else `siq` from the path) with its output in temporary files, so
+// that a program that traps cannot end the server; `run` and `test` are stopped, with everything they started, after
+// `timeout_secs` (`spawn.sq`). Output is sized for a context window: at most `max_chars` characters (default 8,000)
+// from line `offset`, and when there is more the text says so and names the `offset` that continues.
+//
+// Besides tools: the topic sheets and the corpus of verified programs as resources, the prompt `start-task`, and,
+// with `--http PORT`, the Streamable HTTP transport instead of standard input and output.
 //
 // Versions: the handshake of 2024-11-05 to 2025-11-25 (`initialize`, `notifications/initialized`) and the
 // per-request form of 2026-07-28 (`server/discover`, `_meta` with the protocol version on every request).
 use std.env
 use std.fs
+use std.http
 use std.json
 use std.net
 use std.io
 use std.time
+use pkg.check
+use pkg.cliout
+use pkg.explain
 use pkg.lsp
 use pkg.proc
+use pkg.spawn
+use pkg.toolcli
+use pkg.topics
+use pkg.topicsrc
 const VERSION="0.0.1"
 /// The protocol versions the server speaks, newest first.
 pub fn versions()->List[Str]{
 ["2026-07-28","2025-11-25","2025-06-18","2025-03-26","2024-11-05"]
 }
 const DEFAULT_CHARS=8000
-const INSTRUCTIONS="Siqod compiler tools. Start with `topic` (the language core in about 1,300 tokens), write the program, run `check` (one line per finding with its fix) and `fix`, then `run` and `test`. `explain` takes a diagnostic code; `api` and `ctx` show a library module or a symbol without bodies. Long output is cut: pass the `offset` the text names to continue."
+// The time a `run` or `test` may take before it is killed, unless `timeout_secs` says otherwise, and the most it may ask.
+const DEFAULT_SECS=120
+const MAX_SECS=3600
+const INSTRUCTIONS="Siqod compiler tools. Start with `topic` (the language core in about 1,300 tokens; the prompt `start-task` puts it in front of your task), write the program, run `check` (one line per finding with its fix) and `fix`, then `run` and `test`. `explain` takes a diagnostic code; `api` and `ctx` show a library module or a symbol without bodies. The topic sheets (and the corpus of verified programs, when the server finds it) are also resources: `siq://topic/NAME`. Long output is cut: pass the `offset` the text names to continue."
 // ---------------------------------------------------------------- JSON helpers
 fn text(x:Str)->json.Value{
 json.Value.Text(x)
@@ -97,8 +113,8 @@ tool("api","The public API of a `.sq` file or package, or of a library module (`
 tool("query","`kind` `type`: the type of the expression at `position` (`file.sq:line:col`). `kind` `callers`: where the function `function` (or `Type.method`) of `path` is used.",[("kind","string","type or callers"),("position","string","file.sq:line:col, for `type`"),("path","string","The file, for `callers`"),("function","string","The function, for `callers`")],["kind"]),
 tool("explain","Explain a diagnostic code such as E0430; without a code, list them all.",[("code","string","A code such as E0430")],[]),
 tool("topic","The specification in layers: no name gives the core of the language (read it first), `list` the topic sheets, `full` the whole reference, or a sheet name (collections, text, errors, testing, tasks, net, ffi, simd, targets, packages, ui).",[("name","string","core (default), list, full or a sheet")],[]),
-tool("run","Run `main` of a program on the interpreter and return its output (standard output, then standard error, then the exit status when not 0). The program runs to its end: do not run one that waits for input or serves forever.",where_props()+[("args","strings","Arguments for `args()`")],[]),
-tool("test","Run the `test` and `prop` blocks of a program or package and return the results.",where_props(),[]),
+tool("run","Run `main` of a program on the interpreter and return its output (standard output, then standard error, then the exit status when not 0). Standard input is empty. A program that runs longer than `timeout_secs` (default 120) is killed with everything it started, and the answer says so.",where_props()+[("args","strings","Arguments for `args()`"),("timeout_secs","integer","Most seconds the program may run (1 to 3600, default 120)")],[]),
+tool("test","Run the `test` and `prop` blocks of a program or package and return the results. Tests that run longer than `timeout_secs` (default 120) are killed, and the answer says so.",where_props()+[("timeout_secs","integer","Most seconds the tests may run (1 to 3600, default 120)")],[]),
 tool("fmt","Format a program in the compact layout. With `path` the file is rewritten (`check`: only report); with `source` the formatted program is returned.",where_props()+[("check","boolean","Only report files that would change")],[]),
 tool("build","Compile a program or package to an executable (or an app) and return the compiler's report.",[("path","string","A `.sq` file or package"),("target","string","windows, linux, linux-arm64, linux-riscv64, macos, ios-sim, ios-arm64, android, android-arm64, android-x64, freestanding, freestanding-riscv64 or wasm"),("output","string","Where to write the result")],["path"])
 ]
@@ -131,6 +147,8 @@ none=>{}
 struct Cx{
 exe:Str
 base:Str
+// The directory of the corpus of verified programs, or empty when there is none to offer.
+corpus:Str
 n:Int
 }
 /// What a child process did: its exit status and what it wrote to standard output and standard error.
@@ -138,6 +156,8 @@ struct Ran{
 status:Int
 out:Str
 errs:Str
+// The seconds the child was allowed when it ran out of them and was killed, else 0.
+cut:Int
 }
 // A file name in the server's own directory, unique to this call (`n`).
 fn temp_name(base:Str,n:Int,what:Str)->Str{
@@ -158,8 +178,9 @@ ok(_)=>dir
 err(_)=>temp_dir()
 }
 }
-// Run `exe ARGS` (in `dir` when given) with its two streams in files; the files are read and removed.
-fn spawn(c:Cx,args:List[Str],dir:Str)->Ran!fs!env!time!unsafe!ffi{
+// Run `exe ARGS` (in `dir` when given) with its two streams in files, waiting at most `secs` seconds (0: for ever);
+// the files are read and removed.
+fn launch(c:Cx,args:List[Str],dir:Str,secs:Int)->Ran!fs!env!unsafe!ffi{
 let out_file=temp_name(c.base,c.n,"out")
 let err_file=temp_name(c.base,c.n,"err")
 var parts=[quoted(c.exe)]
@@ -170,21 +191,46 @@ var command="{parts.join(" ")} < {if windows() { "NUL" } else { "/dev/null" }} >
 if not dir.is_empty(){
 command="cd {if windows() { "/d " } else { "" }}{quoted(dir)} && {command}"
 }
-if windows(){
-command="\"{command}\""
-}
-var status=0
-unsafe{
-let text_c=command.to_c()
-let raw=system(text_c)
-text_c.free()
-status=if windows(){raw.to[Int]()}else if raw>=256{raw.to[Int]()/256}else{raw.to[Int]()}
-}
+let ended=spawn.run(c.base,c.n,command,secs)
 let out=fs.read_text(out_file).unwrap_or("")
 let errors=fs.read_text(err_file).unwrap_or("")
 let _a=fs.remove(out_file)
 let _b=fs.remove(err_file)
-Ran{status:status,out:out.replace("\r\n","\n"),errs:errors.replace("\r\n","\n")}
+Ran{status:ended.status,out:out.replace("\r\n","\n"),errs:errors.replace("\r\n","\n"),cut:if ended.timed_out{secs}else{0}}
+}
+// The tools that need no child process: the command's own function answers in this process, with the text the command
+// prints. A program given as text lives in `dir` as `main.sq`; its diagnostics name `main.sq`, as a child that
+// runs in `dir` would show them, so the directory is taken off the front of every name.
+fn inproc(args:List[Str],dir:Str)->Ran!fs!net{
+let name=args[0]
+let o=if name=="check"{
+check.run(args)
+}else if name=="fix"{
+toolcli.fix_run(args)
+}else if name=="ctx"{
+toolcli.ctx_run(args)
+}else if name=="api"{
+toolcli.api_run(args)
+}else if name=="query"{
+toolcli.query_run(args)
+}else if name=="explain"{
+explain.run(args)
+}else{
+topics.run(args)
+}
+if dir.is_empty(){
+Ran{status:o.status,out:o.out,errs:o.errs,cut:0}
+}else{
+Ran{status:o.status,out:o.out.replace("{dir}/",""),errs:o.errs.replace("{dir}/",""),cut:0}
+}
+}
+// The name of the file `main.sq` of a program given as text (`dir` is empty for a path).
+fn at(dir:Str,file:Str)->Str{
+if dir.is_empty(){
+file
+}else{
+"{dir}/{file}"
+}
 }
 // ---------------------------------------------------------------- output sized for a context window
 /// At most `max` characters from line `offset`, cut at a line end, with the offset that continues.
@@ -242,13 +288,26 @@ if a.is_empty()or a.ends_with("\n"){
 /// The report of a command: its output and, when it failed, the status.
 fn report(r:Ran)->Str{
 var s=joined(r.out,r.errs)
-if r.status!=0{
+if r.cut>0{
+s=joined(s,"[timed out after {r.cut} s: the program and everything it started were killed; the output above is what it had written]")
+}else if r.status!=0{
 s=joined(s,"[exit status {r.status}]")
 }
 if s.is_empty(){
 "(no output)"
 }else{
 s
+}
+}
+// The seconds a `run` or `test` may take: `timeout_secs`, between 1 and the most, else the default.
+fn limit(a:json.Value)->Int{
+let asked=int_at(a,"timeout_secs").unwrap_or(DEFAULT_SECS)
+if asked<1{
+1
+}else if asked>MAX_SECS{
+MAX_SECS
+}else{
+asked
 }
 }
 // A test line without its time (`ok    f.sq "t" (90 us)` is `ok    f.sq "t"`, `(100 cases, 231 us)` is `(100 cases)`): the
@@ -269,11 +328,11 @@ head
 }
 fn test_report(r:Ran)->Str{
 let lines=r.out.split("\n").map(|l|without_time(l))
-report(Ran{status:r.status,out:lines.join("\n"),errs:r.errs})
+report(Ran{status:r.status,out:lines.join("\n"),errs:r.errs,cut:r.cut})
 }
 // A program given as text lives in a directory of its own as `main.sq`, so diagnostics name `main.sq`; `work` gets
 // the directory to run in (empty for a path) and the file.
-fn with_source[e](c:Cx,a:json.Value,work:|Str,Str|->Answer!e)->Answer!e!fs!env!time{
+fn with_source[e](c:Cx,a:json.Value,work:|Str,Str|->Answer!e)->Answer!e!fs!env{
 match str_at(a,"source"){
 some(src)=>{
 let dir=temp_name(c.base,c.n,"src")
@@ -297,7 +356,7 @@ none=>bad("give `path` (a file or package) or `source` (program text)")
 }
 }
 }
-fn call(c:Cx,name:Str,a:json.Value)->Answer!fs!env!time!unsafe!ffi{
+fn call(c:Cx,name:Str,a:json.Value)->Answer!fs!env!net!unsafe!ffi{
 if name=="check"{
 let format=str_at(a,"format").unwrap_or("brief")
 let flag=if format=="json"{"--json"}else if format=="human"{""}else{"--brief"}
@@ -306,8 +365,8 @@ var args=["check"]
 if not flag.is_empty(){
 args.push(flag)
 }
-args.push(file)
-good(report(spawn(c,args,dir)))
+args.push(at(dir,file))
+good(report(inproc(args,dir)))
 })
 }else if name=="fix"{
 let all=bool_at(a,"all").unwrap_or(false)
@@ -320,8 +379,8 @@ args.push("--all")
 if not inplace{
 args.push("--dry-run")
 }
-args.push(file)
-let r=spawn(c,args,dir)
+args.push(at(dir,file))
+let r=inproc(args,dir)
 if inplace{
 good(report(r))
 }else{
@@ -331,24 +390,24 @@ good(joined(r.out,r.errs))
 })
 }else if name=="ctx"{
 match(str_at(a,"path"),str_at(a,"symbol")){
-(some(p),some(s))=>good(report(spawn(c,["ctx",p,s],"")))
+(some(p),some(s))=>good(report(inproc(["ctx",p,s],"")))
 _=>bad("`ctx` needs `path` and `symbol`")
 }
 }else if name=="api"{
 match str_at(a,"target"){
-some(t)=>good(report(spawn(c,["api",t],"")))
+some(t)=>good(report(inproc(["api",t],"")))
 none=>bad("`api` needs `target` (a path or `std.NAME`)")
 }
 }else if name=="query"{
 let kind=str_at(a,"kind").unwrap_or("")
 if kind=="type"{
 match str_at(a,"position"){
-some(p)=>good(report(spawn(c,["query","type",p],"")))
+some(p)=>good(report(inproc(["query","type",p],"")))
 none=>bad("`query` of kind `type` needs `position` (`file.sq:line:col`)")
 }
 }else if kind=="callers"{
 match(str_at(a,"path"),str_at(a,"function")){
-(some(p),some(f))=>good(report(spawn(c,["query","callers",p,f],"")))
+(some(p),some(f))=>good(report(inproc(["query","callers",p,f],"")))
 _=>bad("`query` of kind `callers` needs `path` and `function`")
 }
 }else{
@@ -359,13 +418,13 @@ let args=match str_at(a,"code"){
 some(code)=>["explain",code]
 none=>["explain"]
 }
-good(report(spawn(c,args,"")))
+good(report(inproc(args,"")))
 }else if name=="topic"{
 let args=match str_at(a,"name"){
 some(t)=>["topic",t]
 none=>["topic"]
 }
-good(report(spawn(c,args,"")))
+good(report(inproc(args,"")))
 }else if name=="run"{
 var extra:List[Str]=[]
 match a.get("args"){
@@ -384,10 +443,10 @@ for x in extra{
 args.push(x)
 }
 }
-good(report(spawn(c,args,dir)))
+good(report(launch(c,args,dir,limit(a))))
 })
 }else if name=="test"{
-with_source(c,a,|dir,file|good(test_report(spawn(c,["test",file],dir))))
+with_source(c,a,|dir,file|good(test_report(launch(c,["test",file],dir,limit(a)))))
 }else if name=="fmt"{
 let check=bool_at(a,"check").unwrap_or(false)
 let given=str_at(a,"source").is_some()
@@ -397,7 +456,7 @@ if check{
 args.push("--check")
 }
 args.push(file)
-let r=spawn(c,args,dir)
+let r=launch(c,args,dir,0)
 if given and not check and r.status==0{
 good(fs.read_text("{dir}/{file}").unwrap_or(report(r)))
 }else{
@@ -422,13 +481,141 @@ args.push(o)
 }
 none=>{}
 }
-good(report(spawn(c,args,"")))
+good(report(launch(c,args,"",0)))
 }
 none=>bad("`build` needs `path`")
 }
 }else{
 bad("unknown tool `{name}`")
 }
+}
+// ---------------------------------------------------------------- resources and prompts
+// The topic sheets are resources `siq://topic/NAME` (the text `topic NAME` returns); the corpus of verified programs,
+// when the server finds it (`--corpus DIR`, `SIQ_CORPUS`, or `corpus` at the working directory), `siq://corpus/PATH`.
+fn resource(uri:Str,name:Str,title:Str,description:Str,mime:Str)->json.Value{
+obj([("uri",text(uri)),("name",text(name)),("title",text(title)),("description",text(description)),("mimeType",text(mime))])
+}
+// The first `//! task:` line of a corpus program: what it does.
+fn task_of(file:Str)->Str!fs{
+match fs.read_text(file){
+ok(t)=>{
+for l in t.split("\n"){
+if l.starts_with("//! task:"){
+return l.replace("//! task:","").trim()
+}
+}
+""
+}
+err(_)=>""
+}
+}
+// The programs of the corpus (`DIR/KIND/NAME.sq`), as `KIND/NAME.sq`, in order.
+fn corpus_files(dir:Str)->List[Str]!fs{
+var out:List[Str]=[]
+if dir.is_empty(){
+return out
+}
+match fs.list_dir(dir){
+ok(names)=>{
+for n in names.sorted(){
+if n.ends_with(".sq"){
+out.push(n)
+}else{
+match fs.list_dir("{dir}/{n}"){
+ok(inner)=>{
+for m in inner.sorted(){
+if m.ends_with(".sq"){
+out.push("{n}/{m}")
+}
+}
+}
+err(_)=>{}
+}
+}
+}
+}
+err(_)=>{}
+}
+out
+}
+fn resource_list(c:Cx)->json.Value!fs{
+var items:List[json.Value]=[]
+for n in topicsrc.names(){
+items.push(resource("siq://topic/{n}",n,topics.title_of(n),"The topic `{n}` of the specification (`siq topic {n}`)","text/markdown"))
+}
+if not c.corpus.is_empty(){
+if fs.exists("{c.corpus}/INDEX.md"){
+items.push(resource("siq://corpus/INDEX.md","corpus index","Corpus of verified programs","The index of the corpus: one line per program","text/markdown"))
+}
+for f in corpus_files(c.corpus){
+items.push(resource("siq://corpus/{f}",f,f,task_of("{c.corpus}/{f}"),"text/plain"))
+}
+}
+json.Value.Items(items)
+}
+fn template(uri:Str,name:Str,description:Str)->json.Value{
+obj([("uriTemplate",text(uri)),("name",text(name)),("description",text(description))])
+}
+fn template_list()->json.Value{
+json.Value.Items([template("siq://topic/\{name}","topic","A topic sheet of the specification: core, full or a name `resources/list` shows"),template("siq://corpus/\{path}","corpus","A verified program of the corpus, as `KIND/NAME.sq` (when the server has the corpus)")])
+}
+// Whether `rel` names a file below the corpus directory and nothing else.
+fn safe_path(rel:Str)->Bool{
+if rel.is_empty()or rel.starts_with("/")or rel.contains("..")or rel.contains("\\")or rel.contains(":")or rel.contains("//"){
+return false
+}
+rel=="INDEX.md"or rel.ends_with(".sq")
+}
+/// The text and type of the resource `uri`, or nothing when there is none.
+fn read_resource(c:Cx,uri:Str)->Opt[(Str,Str)]!fs{
+match uri.strip_prefix("siq://topic/"){
+some(name)=>{
+return match topicsrc.text(name){
+some(t)=>some((t,"text/markdown"))
+none=>none
+}
+}
+none=>{}
+}
+match uri.strip_prefix("siq://corpus/"){
+some(rel)=>{
+if c.corpus.is_empty()or not safe_path(rel){
+return none
+}
+return match fs.read_text("{c.corpus}/{rel}"){
+ok(t)=>some((t,if rel.ends_with(".md"){"text/markdown"}else{"text/plain"}))
+err(_)=>none
+}
+}
+none=>{}
+}
+none
+}
+fn argument(name:Str,description:Str,required:Bool)->json.Value{
+obj([("name",text(name)),("description",text(description)),("required",json.Value.Boolean(required))])
+}
+fn prompt_list()->json.Value{
+json.Value.Items([obj([("name",text("start-task")),("title",text("Start a Siqod task")),("description",text("The language core, then the task: what to read, write and check, and which tools to call.")),("arguments",json.Value.Items([argument("task","What the program must do",true),argument("topics","Topic sheets to add after the core, separated by commas (for example `net,text`; see `topic` `list`)",false)]))])])
+}
+/// The messages of the prompt `start-task`: the core of the language (and the sheets asked for) in front of the task.
+fn start_task(arguments:json.Value)->Res[json.Value,Str]{
+let task=match str_at(arguments,"task"){
+some(t)=>if t.trim().is_empty(){return err("Missing required argument: task")}else{t}
+none=>return err("Missing required argument: task")
+}
+var body=topicsrc.text("core").unwrap_or("")
+for name in str_at(arguments,"topics").unwrap_or("").split(","){
+let n=name.trim()
+if n.is_empty(){
+continue
+}
+match topicsrc.text(n){
+some(t)=>body="{body}\n\n---\n\n{t}"
+none=>return err("Unknown topic: {n}")
+}
+}
+let text_of_prompt="{body}\n\n---\n\nTask: {task}\n\nWrite the program in Siqod. Check it with the `check` tool (one line per finding, each with its fix) and apply `fix`; run it with `run` and its tests with `test`. Look up a library module with `api` and a diagnostic with `explain`."
+ok(obj([("description",text("Start a Siqod task with the language core")),("messages",json.Value.Items([obj([("role",text("user")),("content",obj([("type",text("text")),("text",text(text_of_prompt))]))])]))]))
 }
 // ---------------------------------------------------------------- protocol
 fn error_reply(id:json.Value,code:Int,message:Str,data:Opt[json.Value])->Str{
@@ -450,13 +637,14 @@ fn server_info()->json.Value{
 obj([("name",text("siq")),("title",text("Siqod compiler")),("version",text(VERSION))])
 }
 fn capabilities()->json.Value{
-obj([("tools",obj([("listChanged",json.Value.Boolean(false))]))])
+let no=json.Value.Boolean(false)
+obj([("tools",obj([("listChanged",no)])),("resources",obj([("subscribe",no),("listChanged",no)])),("prompts",obj([("listChanged",no)]))])
 }
 fn version_list()->json.Value{
 json.Value.Items(versions().map(|x|text(x)))
 }
 /// One incoming message: the reply to write, if any.
-fn handle(c:Cx,line:Str)->Opt[Str]!fs!env!time!unsafe!ffi{
+fn handle(c:Cx,line:Str)->Opt[Str]!fs!env!net!unsafe!ffi{
 let v=match json.parse(line){
 ok(x)=>x
 err(_)=>return some(error_reply(json.Value.Null,-32700,"parse error",none))
@@ -520,7 +708,125 @@ let offset=int_at(a,"offset").unwrap_or(0)
 let shown=if answer.failed{answer.body}else{clip(answer.body,offset,if max<200{200}else{max})}
 return some(result_reply(reply_to,[("content",json.Value.Items([obj([("type",text("text")),("text",text(shown))])])),("isError",json.Value.Boolean(answer.failed))],modern))
 }
+if m=="resources/list"{
+return some(result_reply(reply_to,[("resources",resource_list(c))],modern))
+}
+if m=="resources/templates/list"{
+return some(result_reply(reply_to,[("resourceTemplates",template_list())],modern))
+}
+if m=="resources/read"{
+let uri=match str_at(params,"uri"){
+some(u)=>u
+none=>return some(error_reply(reply_to,-32602,"missing uri",none))
+}
+return match read_resource(c,uri){
+some(found)=>some(result_reply(reply_to,[("contents",json.Value.Items([obj([("uri",text(uri)),("mimeType",text(found.1)),("text",text(found.0))])]))],modern))
+none=>some(error_reply(reply_to,-32002,"Resource not found",some(obj([("uri",text(uri))]))))
+}
+}
+if m=="prompts/list"{
+return some(result_reply(reply_to,[("prompts",prompt_list())],modern))
+}
+if m=="prompts/get"{
+let name=str_at(params,"name").unwrap_or("")
+if name!="start-task"{
+return some(error_reply(reply_to,-32602,"Unknown prompt: {name}",none))
+}
+return match start_task(params.get("arguments").unwrap_or(obj([]))){
+ok(r)=>some(result_reply(reply_to,[("description",r.get("description").unwrap_or(text(""))),("messages",r.get("messages").unwrap_or(json.Value.Items([])))],modern))
+err(why)=>some(error_reply(reply_to,-32602,why,none))
+}
+}
 some(error_reply(reply_to,-32601,"Method not found: {m}",none))
+}
+// ---------------------------------------------------------------- Streamable HTTP
+// `siq mcp --http PORT [--host HOST]`: the transport of the specification over HTTP, at `/mcp`: each POST carries one
+// JSON-RPC message (or a batch) and is answered with `application/json`, a notification or a response with 202 and no
+// body; GET (the server's own stream, which this server has nothing to send on) and the other methods get 405. It
+// listens on 127.0.0.1 unless told otherwise, and a request whose `Origin` is not this machine's is refused (a page
+// open in a browser must not be able to drive a local compiler). One connection at a time, one request each.
+fn header_of(req:http.Request,name:Str)->Opt[Str]{
+for h in req.headers{
+if h.0.lower()==name{
+return some(h.1)
+}
+}
+none
+}
+// Whether the `Origin` header names this machine (`http://localhost:3000`, `http://127.0.0.1`, `http://[::1]:8080`).
+fn local_origin(origin:Str)->Bool{
+let parts=origin.split("://")
+let after=if parts.len()>1{parts[1]}else{origin}
+let host_port=after.split("/")[0]
+let host=if host_port.starts_with("["){"{host_port.split("]")[0]}]"}else{host_port.split(":")[0]}
+host=="localhost"or host=="127.0.0.1"or host=="[::1]"
+}
+fn no_body(status:Int,headers:List[(Str,Str)])->http.Response{
+http.Response{status:status,headers:headers,body:"".to_bytes()}
+}
+fn answer_http(c:Cx,req:http.Request)->http.Response!fs!env!net!unsafe!ffi{
+match header_of(req,"origin"){
+some(o)=>{
+if not local_origin(o){
+return http.reply(403,"forbidden: the Origin is not this machine")
+}
+}
+none=>{}
+}
+if req.path!="/mcp"{
+return http.reply(404,"not found: the endpoint is /mcp")
+}
+if req.method!="POST"{
+return no_body(405,[("Allow","POST")])
+}
+let body=req.text()
+var batch=false
+var replies:List[Str]=[]
+match json.parse(body){
+ok(v)=>{
+match v.as_items(){
+some(items)=>{
+batch=true
+for item in items{
+match handle(c,json.print(item)){
+some(r)=>replies.push(r)
+none=>{}
+}
+}
+}
+none=>{}
+}
+}
+err(_)=>{}
+}
+if not batch{
+match handle(c,body){
+some(r)=>replies.push(r)
+none=>{}
+}
+}
+if replies.is_empty(){
+return no_body(202,[])
+}
+let text_out=if batch{"[{replies.join(",")}]"}else{replies[0]}
+http.reply_bytes(200,"application/json",text_out.to_bytes())
+}
+fn serve_http(exe:Str,corpus:Str,base:Str,host:Str,port:Int)!fs!env!io!net!unsafe!ffi{
+let server=match http.listen(host,port){
+ok(sv)=>sv
+err(_)=>{
+io.eprint("error: cannot listen on {host}:{port}")
+proc.quit(1)
+return
+}
+}
+io.eprint("siq mcp: Streamable HTTP at http://{host}:{server.port()}/mcp")
+var n=0
+loop{
+n+=1
+let c=Cx{exe:exe,base:base,corpus:corpus,n:n}
+let _served=server.next(|req|answer_http(c,req))
+}
 }
 // One line of input, without its line break; `none` at the end of the input.
 fn read_message()->Opt[Str]!unsafe!ffi{
@@ -545,20 +851,43 @@ let _gone=bytes.pop()
 }
 some(lsp.text_of(bytes))
 }
-/// `mcp [--exe PATH]`: serve until the end of the input.
+/// `mcp [--exe PATH] [--corpus DIR] [--http PORT [--host HOST]]`: serve until the end of the input (standard input and
+/// output), or over HTTP.
 pub fn cli(args:List[Str])!fs!env!io!time!net!unsafe!ffi{
 var exe=env.get("SIQ_EXE").unwrap_or("siq")
+var corpus=env.get("SIQ_CORPUS").unwrap_or("")
+var http_port=-1
+var host="127.0.0.1"
 for k in 0..args.len(){
+if args[k]=="--http"and k+1<args.len(){
+http_port=args[k+1].parse_int().unwrap_or(-1)
+}
+if args[k]=="--host"and k+1<args.len(){
+host=args[k+1]
+}
 if args[k]=="--exe"and k+1<args.len(){
 exe=args[k+1]
 }
+if args[k]=="--corpus"and k+1<args.len(){
+corpus=args[k+1]
 }
+}
+// The corpus of a checkout of the repository, when the server runs at its root.
+if corpus.is_empty()and fs.exists("corpus/INDEX.md"){
+corpus="corpus"
+}
+corpus=corpus.replace("\\","/")
 let base=make_base()
+if http_port>=0{
+serve_http(exe,corpus,base,host,http_port)
+return
+}
 var n=0
 loop{
 let line=match read_message(){
 some(l)=>l
 none=>{
+spawn.finish(base)
 let _gone=fs.remove(base)
 proc.quit(0)
 return
@@ -568,7 +897,7 @@ if line.trim().is_empty(){
 continue
 }
 n+=1
-match handle(Cx{exe:exe,base:base,n:n},line){
+match handle(Cx{exe:exe,base:base,corpus:corpus,n:n},line){
 some(reply)=>lsp.write_text("{reply}\n")
 none=>{}
 }

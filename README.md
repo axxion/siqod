@@ -96,7 +96,7 @@ For Claude Code, put this in `.mcp.json` at the root of a project (or run `claud
 }
 ```
 
-`siq` must be on the path of the client; otherwise give its full path as `command`, or pass `"args": ["mcp", "--exe", "/full/path/siq"]` (the server starts `siq` as a child for each call; `SIQ_EXE` names it too). `run` and `test` execute the program given: a program that never ends keeps the call waiting.
+`siq` must be on the path of the client; otherwise give its full path as `command`, or pass `"args": ["mcp", "--exe", "/full/path/siq"]` (`SIQ_EXE` names it too). `check`, `fix`, `ctx`, `api`, `query`, `explain` and `topic` are answered by the server itself, in milliseconds; `run`, `test`, `fmt` and `build` start `siq` as a child. `run` and `test` execute the program given and stop it, with everything it started, after `timeout_secs` (default 120, at most 3600). The topic sheets are resources (`siq://topic/NAME`; the corpus too, `siq://corpus/PATH`, when the server runs at the root of the repository or is given `--corpus DIR`) and the prompt `start-task` puts the core in front of a task. Clients that speak HTTP can use `siq mcp --http PORT` (Streamable HTTP at `http://127.0.0.1:PORT/mcp`; `--host` changes the address, requests from other origins are refused).
 
 ## Documentation
 

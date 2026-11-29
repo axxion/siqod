@@ -1,47 +1,95 @@
 //! `siq mcp`, the Model Context Protocol server (6.2c): a conversation over standard input and output, recorded in
 //! `tests/expect/mcp/conversation.txt` and replayed (every reply is compared with the recording, as the language
-//! server's conversations are), and the answers that depend on files or on the length of the specification,
-//! checked by what they say.
+//! server's conversations are), and the answers that depend on files, on the length of the specification, on
+//! time or on the transport, checked by what they say.
 //!
-//! The protocol is JSON-RPC 2.0, one message per line (the stdio transport of the Model Context Protocol). The
-//! server speaks the handshake of 2024-11-05 to 2025-11-25 and the per-request form of 2026-07-28.
+//! The protocol is JSON-RPC 2.0, one message per line (the stdio transport of the Model Context Protocol), or one
+//! message per POST (the Streamable HTTP transport). The server speaks the handshake of 2024-11-05 to 2025-11-25
+//! and the per-request form of 2026-07-28.
+//!
+//! No test of this file can hang: every reply is waited for through a reader thread with a limit, and a client
+//! that is dropped ends the server with everything it started.
 mod common;
 
 use common::json;
 use common::record::Recording;
-use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
+use std::time::{Duration, Instant};
+
+/// Ends a process and what it started (a server that is dropped must not leave a spinning program behind).
+fn kill_tree(pid: u32) {
+    if cfg!(windows) {
+        let _ = Command::new("taskkill").args(["/F", "/T", "/PID", &pid.to_string()]).output();
+    } else {
+        let _ = Command::new("pkill").args(["-KILL", "-P", &pid.to_string()]).output();
+    }
+}
 
 struct Client {
     child: Child,
-    stdin: ChildStdin,
-    out: BufReader<ChildStdout>,
+    stdin: Option<ChildStdin>,
+    lines: Receiver<String>,
     rec: Option<Recording>,
     next_id: i64,
+    /// The server's temporary directory (`TEMP`): empty again when the server has ended.
+    temp: PathBuf,
 }
 
 impl Client {
     fn start(recording: Option<&str>) -> Client {
+        Client::start_with(recording, &[], None)
+    }
+
+    /// `siq mcp --exe EXE ARGS`, `EXE` being the compiler under test unless `exe` says another.
+    fn start_with(recording: Option<&str>, extra: &[&str], exe: Option<&str>) -> Client {
         // Windows' canonical paths (`\?\C:\...`) are not for the command shell the server starts its children with.
-        let exe = std::path::PathBuf::from(common::siq().to_string_lossy().trim_start_matches("\\\\?\\").to_string());
-        let mut child = Command::new(&exe).arg("mcp").arg("--exe").arg(&exe).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
-        let stdin = child.stdin.take().unwrap();
-        let out = BufReader::new(child.stdout.take().unwrap());
-        Client { child, stdin, out, rec: recording.map(Recording::open), next_id: 1 }
+        let own = std::path::PathBuf::from(common::siq().to_string_lossy().trim_start_matches("\\\\?\\").to_string());
+        let temp = common::scratch("mcp-temp");
+        let mut cmd = Command::new(&own);
+        cmd.current_dir(common::scratch("mcp-cwd"));
+        cmd.arg("mcp").arg("--exe").arg(exe.map(PathBuf::from).unwrap_or(own.clone())).args(extra);
+        cmd.env("TEMP", &temp).env("TMP", &temp).env("TMPDIR", &temp).env_remove("SIQ_CORPUS");
+        let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let stdin = child.stdin.take();
+        let out = child.stdout.take().unwrap();
+        let (tx, lines) = channel();
+        std::thread::spawn(move || {
+            let mut out = BufReader::new(out);
+            loop {
+                let mut bytes = vec![];
+                match out.read_until(10, &mut bytes) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if tx.send(String::from_utf8_lossy(&bytes).trim_end().to_string()).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        Client { child, stdin, lines, rec: recording.map(Recording::open), next_id: 1, temp }
     }
 
     fn send(&mut self, body: &str) {
-        writeln!(self.stdin, "{body}").unwrap();
-        self.stdin.flush().unwrap();
+        let stdin = self.stdin.as_mut().unwrap();
+        writeln!(stdin, "{body}").unwrap();
+        stdin.flush().unwrap();
     }
 
-    /// The next reply line (`None` at the end of the output).
-    fn read(&mut self) -> Option<String> {
-        let mut bytes = vec![];
-        if self.out.read_until(10, &mut bytes).unwrap() == 0 {
-            return None;
+    /// The next reply line: `None` at the end of the output, a panic when the server is silent for `secs` seconds.
+    fn read_within(&mut self, secs: u64) -> Option<String> {
+        match self.lines.recv_timeout(Duration::from_secs(secs)) {
+            Ok(l) => Some(l),
+            Err(RecvTimeoutError::Disconnected) => None,
+            Err(RecvTimeoutError::Timeout) => panic!("the server did not answer in {secs} s"),
         }
-        Some(String::from_utf8_lossy(&bytes).trim_end().to_string())
+    }
+
+    fn read(&mut self) -> Option<String> {
+        self.read_within(300)
     }
 
     /// Send a request and return its reply; a recorded reply is compared.
@@ -65,22 +113,48 @@ impl Client {
         self.send(&format!("{{\"jsonrpc\":\"2.0\",\"method\":\"{method}\"}}"));
     }
 
+    /// The `result` of a request (a panic when it is an error).
+    fn result(&mut self, method: &str, params: &str) -> json::Value {
+        let r = self.request(method, params);
+        let v = json::parse(&r).unwrap_or_else(|| panic!("not JSON: {r}"));
+        v.get("result").cloned().unwrap_or_else(|| panic!("no result: {r}"))
+    }
+
+    /// The error code and message of a request that failed.
+    fn error(&mut self, method: &str, params: &str) -> (i64, String) {
+        let r = self.request(method, params);
+        let v = json::parse(&r).unwrap_or_else(|| panic!("not JSON: {r}"));
+        let e = v.get("error").unwrap_or_else(|| panic!("no error: {r}"));
+        (e.get("code").and_then(|c| c.as_i64()).unwrap(), e.get("message").and_then(|m| m.as_str()).unwrap().to_string())
+    }
+
     /// `tools/call`: the text of the answer, and whether the call itself was refused.
     fn tool(&mut self, name: &str, args: &str) -> (String, bool) {
-        let r = self.request("tools/call", &format!("{{\"name\":\"{name}\",\"arguments\":{args}}}"));
-        let v = json::parse(&r).unwrap_or_else(|| panic!("not JSON: {r}"));
-        let res = v.get("result").unwrap_or_else(|| panic!("no result: {r}"));
+        let res = self.result("tools/call", &format!("{{\"name\":\"{name}\",\"arguments\":{args}}}"));
         let text = res.get("content").and_then(|c| c.as_array()).and_then(|c| c.first()).and_then(|c| c.get("text")).and_then(|t| t.as_str()).unwrap().to_string();
         let failed = matches!(res.get("isError"), Some(json::Value::Bool(true)));
         (text, failed)
     }
 
+    /// End the input, wait for the server to end with status 0, and check that it left nothing in its temporary directory.
     fn finish(mut self) {
-        drop(self.stdin);
+        drop(self.stdin.take());
         let status = self.child.wait().unwrap();
         assert!(status.success(), "the server ends with status 0 at the end of its input");
-        if let Some(rec) = self.rec {
+        let left: Vec<_> = std::fs::read_dir(&self.temp).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert!(left.is_empty(), "the server left {left:?} in its temporary directory");
+        if let Some(rec) = self.rec.take() {
             rec.finish();
+        }
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        if let Ok(None) = self.child.try_wait() {
+            kill_tree(self.child.id());
+            let _ = self.child.kill();
+            let _ = self.child.wait();
         }
     }
 }
@@ -92,7 +166,7 @@ const FIXABLE: &str = "fn f()->Opt[Int]{\n5\n}\nprint(f().unwrap())";
 fn the_mcp_server_answers_what_was_recorded() {
     let mut c = Client::start(Some("mcp/conversation"));
     let init = c.request("initialize", "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1\"}}");
-    assert!(init.contains("\"protocolVersion\":\"2025-06-18\"") && init.contains("\"tools\":{"), "{init}");
+    assert!(init.contains("\"protocolVersion\":\"2025-06-18\"") && init.contains("\"tools\":{") && init.contains("\"resources\":{") && init.contains("\"prompts\":{"), "{init}");
     c.notify("notifications/initialized");
     c.request("ping", "{}");
     let list = c.request("tools/list", "{}");
@@ -135,6 +209,16 @@ fn the_mcp_server_answers_what_was_recorded() {
     assert!(r.contains("\"resultType\":\"complete\"") && r.contains("E0430"), "{r}");
     let old = c.request("tools/list", "{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"1900-01-01\"}}");
     assert!(old.contains("\"code\":-32022") && old.contains("\"supported\":[\"2026-07-28\""), "{old}");
+    // prompts and the shape of resources (6.2c3); the resources themselves are checked below against the command line
+    let prompts = c.request("prompts/list", "{}");
+    assert!(prompts.contains("\"name\":\"start-task\"") && prompts.contains("\"required\":true"), "{prompts}");
+    c.request("prompts/get", "{\"name\":\"start-task\",\"arguments\":{}}");
+    c.request("prompts/get", "{\"name\":\"nope\"}");
+    let templates = c.request("resources/templates/list", "{}");
+    assert!(templates.contains("siq://topic/{name}") && templates.contains("siq://corpus/{path}"), "{templates}");
+    c.request("resources/read", "{\"uri\":\"siq://topic/nope\"}");
+    c.request("resources/read", "{\"uri\":\"siq://elsewhere/x\"}");
+    c.request("resources/read", "{}");
     c.finish();
 }
 
@@ -255,4 +339,346 @@ fn servers_started_together_never_share_files() {
     .filter(|w| !w.is_empty())
     .collect();
     assert!(bad.is_empty(), "{bad:?}");
+}
+
+/// A program that loops, or tests that loop, end at `timeout_secs` (6.2c1): the answer says so and keeps what was
+/// written, the program and everything it started are gone (it was appending to a file; the file stops growing), the
+/// next call is answered, and the server leaves nothing behind.
+#[test]
+fn run_and_test_stop_at_the_time_limit() {
+    let dir = common::scratch("mcp-limit");
+    let trail = dir.join("trail.txt").to_string_lossy().replace('\\', "/");
+    let spin = format!("use std.fs\nprint(\"before\")\nwhile true{{\nlet _a=fs.append_text(\"{trail}\",\"x\")\n}}");
+    let spin_test = format!("use std.fs\ntest\"spin\"{{\nwhile true{{\nlet _a=fs.append_text(\"{trail}\",\"x\")\n}}\n}}");
+    let mut c = Client::start(None);
+    for (tool, source, args) in [("run", &spin, "\"timeout_secs\":2"), ("test", &spin_test, "\"timeout_secs\":2"), ("run", &spin, "\"timeout_secs\":0")] {
+        let _ = std::fs::remove_file(&trail);
+        let began = Instant::now();
+        c.send(&format!("{{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":\"tools/call\",\"params\":{{\"name\":\"{tool}\",\"arguments\":{{\"source\":{},{args}}}}}}}", c.next_id, json::str(source)));
+        c.next_id += 1;
+        let reply = c.read_within(60).unwrap();
+        let took = began.elapsed();
+        let v = json::parse(&reply).unwrap();
+        let res = v.get("result").unwrap_or_else(|| panic!("{reply}"));
+        let text = res.get("content").unwrap().as_array().unwrap()[0].get("text").unwrap().as_str().unwrap().to_string();
+        let secs = if args.ends_with('0') { 1 } else { 2 };
+        assert!(text.contains(&format!("[timed out after {secs} s")), "{tool} {args}: {text}");
+        assert!(!matches!(res.get("isError"), Some(json::Value::Bool(true))), "{text}");
+        assert!(took >= Duration::from_secs(1) && took < Duration::from_secs(30), "{tool} {args} took {took:?}");
+        if tool == "run" {
+            assert!(text.starts_with("before\n"), "what was written before the end is kept: {text}");
+        }
+        // Gone: the file does not grow any more.
+        let before = std::fs::metadata(&trail).map(|m| m.len()).unwrap_or(0);
+        assert!(before > 0, "the program ran and appended");
+        std::thread::sleep(Duration::from_millis(1500));
+        let after = std::fs::metadata(&trail).map(|m| m.len()).unwrap_or(0);
+        assert_eq!(before, after, "the program ran on after it was killed ({tool} {args})");
+        // The server goes on.
+        let (text, failed) = c.tool("run", &format!("{{\"source\":{}}}", json::str("print(7)")));
+        assert!(!failed && text == "7\n", "{text}");
+    }
+    // A program that ends in time is not touched, and a longer limit is allowed.
+    let (text, _) = c.tool("run", &format!("{{\"source\":{},\"timeout_secs\":30}}", json::str("print(8)")));
+    assert_eq!(text, "8\n");
+    c.finish();
+}
+
+/// What the command line prints for `siq ARGS` run in `dir`, put together as the server puts a command's answer
+/// together: standard output, then standard error, then `[exit status N]` when it is not 0.
+fn command_line(dir: &Path, args: &[&str]) -> String {
+    let o = common::siq_in(dir, args);
+    let (out, err) = (o.stdout, o.stderr);
+    let mut s = if out.is_empty() || out.ends_with('\n') { format!("{out}{err}") } else { format!("{out}\n{err}") };
+    if o.status != 0 {
+        s = if s.is_empty() || s.ends_with('\n') { format!("{s}[exit status {}]", o.status) } else { format!("{s}\n[exit status {}]", o.status) };
+    }
+    if s.is_empty() {
+        "(no output)".to_string()
+    } else {
+        s
+    }
+}
+
+/// `check`, `fix`, `ctx`, `api`, `query`, `explain` and `topic` are answered by the server itself (6.2c2): it is
+/// started with a compiler that does not exist, they still answer, and what they say is what the command line
+/// prints, byte for byte, for good input and for bad.
+#[test]
+fn the_tools_that_need_no_child_answer_as_the_command_line_does() {
+    let dir = common::scratch("mcp-inproc");
+    let shapes = dir.join("shapes.sq");
+    std::fs::write(&shapes, "/// Twice.\npub fn twice(x:Int)->Int{\nx*2\n}\npub fn use_it()->Int{\ntwice(3)\n}\ntest\"twice\"{\nassert twice(2)==4\n}\n").unwrap();
+    let p = shapes.to_string_lossy().replace('\\', "/");
+    let missing = dir.join("missing.sq").to_string_lossy().replace('\\', "/");
+    let mut c = Client::start_with(None, &[], Some("there-is-no-siq-here"));
+    // A program given as text: the diagnostics name `main.sq`, as the command does in the program's directory.
+    for (name, source) in [("broken", BROKEN), ("fixable", FIXABLE), ("fine", "print(1)\n"), ("two", "fn f()->Int{\n\"a\"\n}\nfn g()->Str{\n1\n}\nprint(f())")] {
+        let work = dir.join(name);
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("main.sq"), source).unwrap();
+        for (format, flag) in [("brief", Some("--brief")), ("json", Some("--json")), ("human", None)] {
+            let (text, failed) = c.tool("check", &format!("{{\"source\":{},\"format\":\"{format}\"}}", json::str(source)));
+            let mut args = vec!["check"];
+            args.extend(flag);
+            args.push("main.sq");
+            assert!(!failed);
+            assert_eq!(text, command_line(&work, &args), "check {name} {format}");
+        }
+        for (all, extra) in [(false, None), (true, Some("--all"))] {
+            let (text, _) = c.tool("fix", &format!("{{\"source\":{},\"all\":{all}}}", json::str(source)));
+            let mut args = vec!["fix"];
+            args.extend(extra);
+            args.extend(["--dry-run", "main.sq"]);
+            let want = command_line(&work, &args);
+            // The server leaves out the exit status of a dry run, which is the one of the remaining errors.
+            assert_eq!(text.trim_end(), want.split("\n[exit status").next().unwrap().trim_end(), "fix {name} all={all}");
+        }
+    }
+    // Paths and the rest.
+    let (at61, at99) = (format!("{p}:6:1"), format!("{p}:99:1"));
+    let cases: Vec<(&str, String, Vec<&str>)> = vec![
+        ("check", format!("{{\"path\":{}}}", json::str(&p)), vec!["check", "--brief", &p]),
+        ("check", format!("{{\"path\":{}}}", json::str(&missing)), vec!["check", "--brief", &missing]),
+        ("check", format!("{{\"path\":{},\"format\":\"json\"}}", json::str(&p)), vec!["check", "--json", &p]),
+        ("ctx", format!("{{\"path\":{},\"symbol\":\"twice\"}}", json::str(&p)), vec!["ctx", &p, "twice"]),
+        ("ctx", format!("{{\"path\":{},\"symbol\":\"nothere\"}}", json::str(&p)), vec!["ctx", &p, "nothere"]),
+        ("ctx", format!("{{\"path\":{},\"symbol\":\"x\"}}", json::str(&missing)), vec!["ctx", &missing, "x"]),
+        ("api", format!("{{\"target\":{}}}", json::str(&p)), vec!["api", &p]),
+        ("api", "{\"target\":\"std.math\"}".to_string(), vec!["api", "std.math"]),
+        ("api", "{\"target\":\"std.nope\"}".to_string(), vec!["api", "std.nope"]),
+        ("api", format!("{{\"target\":{}}}", json::str(&missing)), vec!["api", &missing]),
+        ("query", format!("{{\"kind\":\"callers\",\"path\":{},\"function\":\"twice\"}}", json::str(&p)), vec!["query", "callers", &p, "twice"]),
+        ("query", format!("{{\"kind\":\"callers\",\"path\":{},\"function\":\"nobody\"}}", json::str(&p)), vec!["query", "callers", &p, "nobody"]),
+        ("query", format!("{{\"kind\":\"type\",\"position\":{}}}", json::str(&at61)), vec!["query", "type", &at61]),
+        ("query", format!("{{\"kind\":\"type\",\"position\":{}}}", json::str(&at99)), vec!["query", "type", &at99]),
+        ("explain", "{\"code\":\"E0430\"}".to_string(), vec!["explain", "E0430"]),
+        ("explain", "{\"code\":\"e0430\"}".to_string(), vec!["explain", "e0430"]),
+        ("explain", "{\"code\":\"E9999\"}".to_string(), vec!["explain", "E9999"]),
+        ("explain", "{}".to_string(), vec!["explain"]),
+        ("topic", "{}".to_string(), vec!["topic"]),
+        ("topic", "{\"name\":\"list\"}".to_string(), vec!["topic", "list"]),
+        ("topic", "{\"name\":\"tasks\"}".to_string(), vec!["topic", "tasks"]),
+        ("topic", "{\"name\":\"nope\"}".to_string(), vec!["topic", "nope"]),
+    ];
+    for (tool, args, cli) in &cases {
+        let (text, failed) = c.tool(tool, args);
+        assert!(!failed, "{tool} {args}: {text}");
+        // The report is cut at 8,000 characters (`api std.math` is longer): then the start is what is compared.
+        let want = command_line(&dir, cli);
+        if want.len() <= 7000 {
+            assert_eq!(text, want, "{tool} {args}");
+        } else {
+            assert!(text.starts_with(&want[..2000]), "{tool} {args}");
+        }
+    }
+    // `fix` by path writes the file, like the command.
+    let broken = dir.join("broken.sq");
+    std::fs::write(&broken, FIXABLE).unwrap();
+    let bp = broken.to_string_lossy().replace('\\', "/");
+    let (text, _) = c.tool("fix", &format!("{{\"path\":{}}}", json::str(&bp)));
+    assert_eq!(text, format!("{bp}: 1 fix applied, 0 errors left\n"));
+    assert!(std::fs::read_to_string(&broken).unwrap().contains("some(5)"));
+    // The tools that start the compiler still do, and say plainly that they could not.
+    let (text, failed) = c.tool("run", &format!("{{\"source\":{}}}", json::str("print(1)")));
+    assert!(!failed && text.contains("[exit status"), "a run with no compiler to start: {text}");
+    c.finish();
+}
+
+/// The topic sheets are resources (6.2c3): every sheet is listed with its title and reads as `siq topic NAME` prints it;
+/// the corpus is listed when the server is given it, and reads as the file; what is not a resource is an error.
+#[test]
+fn resources_are_the_topic_sheets_and_the_corpus() {
+    let dir = common::scratch("mcp-res");
+    let listing = common::siq_in(&dir, &["topic", "list"]).stdout;
+    let sheets: Vec<(&str, &str)> = listing.lines().map(|l| l.split_once(": ").unwrap()).collect();
+    assert!(sheets.len() > 20 && sheets[0].0 == "core", "{sheets:?}");
+
+    // Without the corpus: the sheets, and nothing else.
+    let mut c = Client::start(None);
+    let r = c.result("resources/list", "{}");
+    let items = r.get("resources").unwrap().as_array().unwrap();
+    assert_eq!(items.len(), sheets.len(), "only the sheets are listed when there is no corpus");
+    for (item, (name, title)) in items.iter().zip(&sheets) {
+        assert_eq!(item.get("uri").unwrap().as_str(), Some(format!("siq://topic/{name}").as_str()));
+        assert_eq!(item.get("title").unwrap().as_str(), Some(*title));
+        assert_eq!(item.get("mimeType").unwrap().as_str(), Some("text/markdown"));
+    }
+    for (name, _) in &sheets {
+        let r = c.result("resources/read", &format!("{{\"uri\":\"siq://topic/{name}\"}}"));
+        let got = r.get("contents").unwrap().as_array().unwrap()[0].get("text").unwrap().as_str().unwrap().to_string();
+        let want = common::siq_in(&dir, &["topic", name]).stdout;
+        assert_eq!(got, want, "the resource of the sheet {name}");
+    }
+    // Not found, and nothing of the corpus without it.
+    for uri in ["siq://topic/nope", "siq://topic/", "siq://corpus/INDEX.md", "siq://corpus/tasks/001-sum.sq", "file:///etc/passwd", "siq://elsewhere/core"] {
+        let (code, message) = c.error("resources/read", &format!("{{\"uri\":\"{uri}\"}}"));
+        assert_eq!((code, message.as_str()), (-32002, "Resource not found"), "{uri}");
+    }
+    let (code, _) = c.error("resources/read", "{}");
+    assert_eq!(code, -32602);
+    // In the form of 2026-07-28 the answer says it is complete.
+    let meta = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"}";
+    let again = c.request("resources/list", &format!("{{{meta}}}"));
+    assert!(again.contains("\"resultType\":\"complete\"") && again.contains("siq://topic/core"), "{again}");
+    c.finish();
+
+    // With the corpus.
+    let corpus = common::root().join("corpus");
+    let mut c = Client::start_with(None, &["--corpus", corpus.to_str().unwrap()], None);
+    let r = c.result("resources/list", "{}");
+    let items = r.get("resources").unwrap().as_array().unwrap();
+    let uris: Vec<&str> = items.iter().map(|i| i.get("uri").unwrap().as_str().unwrap()).collect();
+    let mut programs = 0;
+    for kind in ["tasks", "examples", "library"] {
+        for e in std::fs::read_dir(corpus.join(kind)).unwrap() {
+            let name = e.unwrap().file_name().to_string_lossy().to_string();
+            if name.ends_with(".sq") {
+                programs += 1;
+                assert!(uris.contains(&format!("siq://corpus/{kind}/{name}").as_str()), "{kind}/{name} is not listed");
+            }
+        }
+    }
+    assert!(programs > 100 && uris.len() == sheets.len() + 1 + programs, "{} resources for {programs} programs", uris.len());
+    assert!(uris.contains(&"siq://corpus/INDEX.md"));
+    let sum = items.iter().find(|i| i.get("uri").unwrap().as_str() == Some("siq://corpus/tasks/001-sum.sq")).unwrap();
+    assert_eq!(sum.get("description").unwrap().as_str(), Some("Print the sum of the integer arguments (0 when there are none)."));
+    for rel in ["INDEX.md", "tasks/001-sum.sq"] {
+        let r = c.result("resources/read", &format!("{{\"uri\":\"siq://corpus/{rel}\"}}"));
+        let got = r.get("contents").unwrap().as_array().unwrap()[0].get("text").unwrap().as_str().unwrap().to_string();
+        assert_eq!(got.replace("\r\n", "\n"), std::fs::read_to_string(corpus.join(rel)).unwrap().replace("\r\n", "\n"), "{rel}");
+    }
+    // Only files of the corpus: no way out of the directory, no other kinds of file, no other names.
+    for rel in ["../Cargo.toml", "tasks/../../compiler/Cargo.toml", "tasks/..%2f..%2fx.sq", "/etc/passwd", "tasks\\001-sum.sq", "C:/Windows/win.ini", "tasks//001-sum.sq", "tasks/001-sum.txt", "tasks/nope.sq", "", "..", "tasks"] {
+        let (code, _) = c.error("resources/read", &format!("{{\"uri\":{}}}", json::str(&format!("siq://corpus/{rel}"))));
+        assert_eq!(code, -32002, "{rel}");
+    }
+    c.finish();
+}
+
+/// The prompt `start-task` (6.2c3) puts the core, and the sheets asked for, in front of the task.
+#[test]
+fn the_prompt_starts_a_task_with_the_core() {
+    let dir = common::scratch("mcp-prompt");
+    let core = common::siq_in(&dir, &["topic"]).stdout;
+    let net = common::siq_in(&dir, &["topic", "net"]).stdout;
+    let mut c = Client::start(None);
+    let list = c.result("prompts/list", "{}");
+    let prompts = list.get("prompts").unwrap().as_array().unwrap();
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(prompts[0].get("name").unwrap().as_str(), Some("start-task"));
+    let args: Vec<(String, bool)> = prompts[0].get("arguments").unwrap().as_array().unwrap().iter().map(|a| (a.get("name").unwrap().as_str().unwrap().to_string(), matches!(a.get("required"), Some(json::Value::Bool(true))))).collect();
+    assert_eq!(args, [("task".to_string(), true), ("topics".to_string(), false)]);
+    let got = c.result("prompts/get", "{\"name\":\"start-task\",\"arguments\":{\"task\":\"Sum the arguments.\"}}");
+    let msgs = got.get("messages").unwrap().as_array().unwrap();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0].get("role").unwrap().as_str(), Some("user"));
+    let text = msgs[0].get("content").unwrap().get("text").unwrap().as_str().unwrap();
+    assert!(text.starts_with(&core) && text.contains("Task: Sum the arguments.") && !text.contains(&net), "the core, then the task");
+    let got = c.result("prompts/get", "{\"name\":\"start-task\",\"arguments\":{\"task\":\"Serve.\",\"topics\":\"net, text\"}}");
+    let text = got.get("messages").unwrap().as_array().unwrap()[0].get("content").unwrap().get("text").unwrap().as_str().unwrap().to_string();
+    let text_sheet = common::siq_in(&dir, &["topic", "text"]).stdout;
+    let (a, b, t) = (text.find(&net).unwrap(), text.find(&text_sheet).unwrap(), text.find("Task: Serve.").unwrap());
+    assert!(text.starts_with(&core) && a < b && b < t, "the core, the sheets in the order asked, then the task");
+    for (args, code) in [("{\"name\":\"start-task\"}", -32602), ("{\"name\":\"start-task\",\"arguments\":{\"task\":\"  \"}}", -32602), ("{\"name\":\"start-task\",\"arguments\":{\"task\":\"x\",\"topics\":\"nope\"}}", -32602), ("{\"name\":\"other\"}", -32602)] {
+        let (got, _) = c.error("prompts/get", args);
+        assert_eq!(got, code, "{args}");
+    }
+    c.finish();
+}
+
+/// A request over HTTP: the status, the `Content-Type` and the body of the answer.
+fn http(port: u16, method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> (u16, Option<String>, String, Vec<(String, String)>) {
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(120))).unwrap();
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\n", body.len());
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    req.push_str(body);
+    s.write_all(req.as_bytes()).unwrap();
+    let mut raw = vec![];
+    let _ = s.read_to_end(&mut raw);
+    let text = String::from_utf8_lossy(&raw).to_string();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let mut lines = head.lines();
+    let status: u16 = lines.next().unwrap().split(' ').nth(1).unwrap().parse().unwrap();
+    let hs: Vec<(String, String)> = lines.filter_map(|l| l.split_once(": ")).map(|(k, v)| (k.to_lowercase(), v.to_string())).collect();
+    let kind = hs.iter().find(|(k, _)| k == "content-type").map(|(_, v)| v.clone());
+    (status, kind, body.to_string(), hs)
+}
+
+/// The Streamable HTTP transport (6.2c3): POST at `/mcp`, `application/json` answers, 202 for a notification, 405
+/// for GET, 404 elsewhere, 403 for a page from another origin, on 127.0.0.1.
+#[test]
+fn the_server_speaks_streamable_http() {
+    let own = std::path::PathBuf::from(common::siq().to_string_lossy().trim_start_matches("\\\\?\\").to_string());
+    let temp = common::scratch("mcp-http");
+    let mut child = Command::new(&own).arg("mcp").arg("--exe").arg(&own).args(["--http", "0"]).env("TEMP", &temp).env("TMP", &temp).env("TMPDIR", &temp).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
+    struct Guard(Child);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            kill_tree(self.0.id());
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let err = child.stderr.take().unwrap();
+    let guard = Guard(child);
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let mut err = BufReader::new(err);
+        let mut line = String::new();
+        let _ = err.read_line(&mut line);
+        let _ = tx.send(line);
+    });
+    let line = rx.recv_timeout(Duration::from_secs(120)).expect("the server says where it listens");
+    let port: u16 = line.split("127.0.0.1:").nth(1).and_then(|r| r.split('/').next()).and_then(|p| p.parse().ok()).unwrap_or_else(|| panic!("no port in {line:?}"));
+    assert!(line.contains("http://127.0.0.1:") && line.trim_end().ends_with("/mcp"), "{line}");
+    let init = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}";
+    let (status, kind, body, _) = http(port, "POST", "/mcp", &[("Content-Type", "application/json")], init);
+    assert_eq!((status, kind.as_deref()), (200, Some("application/json")), "{body}");
+    let v = json::parse(&body).unwrap();
+    assert_eq!(v.get("result").unwrap().get("protocolVersion").unwrap().as_str(), Some("2025-11-25"));
+    // A notification is accepted and has no body.
+    let (status, _, body, _) = http(port, "POST", "/mcp", &[("Content-Type", "application/json")], "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}");
+    assert_eq!((status, body.as_str()), (202, ""));
+    // A tool, served by the process itself and by a child.
+    let call = |id: u32, name: &str, args: &str| format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"tools/call\",\"params\":{{\"name\":\"{name}\",\"arguments\":{args}}}}}");
+    let (status, _, body, _) = http(port, "POST", "/mcp", &[], &call(2, "check", &format!("{{\"source\":{}}}", json::str(BROKEN))));
+    assert!(status == 200 && body.contains("main.sq:2:1 E0400"), "{status} {body}");
+    let (status, _, body, _) = http(port, "POST", "/mcp", &[], &call(3, "run", &format!("{{\"source\":{}}}", json::str("print(41+1)"))));
+    assert!(status == 200 && body.contains("42"), "{status} {body}");
+    // A batch gets an array, a batch of notifications nothing.
+    let batch = "[{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"},{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"ping\"}]";
+    let (status, _, body, _) = http(port, "POST", "/mcp", &[], batch);
+    let v = json::parse(&body).unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(v.as_array().unwrap().len(), 2, "{body}");
+    let (status, _, _, _) = http(port, "POST", "/mcp", &[], "[{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}]");
+    assert_eq!(status, 202);
+    // The form of 2026-07-28 over HTTP is the same message.
+    let (status, _, body, _) = http(port, "POST", "/mcp", &[], "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"server/discover\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"}}}");
+    assert!(status == 200 && body.contains("\"resultType\":\"complete\""), "{body}");
+    // A message that is not JSON is a JSON-RPC error.
+    let (status, _, body, _) = http(port, "POST", "/mcp", &[], "{not json");
+    assert!(status == 200 && body.contains("-32700"), "{status} {body}");
+    // GET (a stream of the server's own) and the other methods: 405 with what is allowed; other paths: 404.
+    for method in ["GET", "DELETE", "PUT"] {
+        let (status, _, _, hs) = http(port, method, "/mcp", &[], "");
+        assert_eq!(status, 405, "{method}");
+        assert!(hs.iter().any(|(k, v)| k == "allow" && v == "POST"), "{method}: {hs:?}");
+    }
+    let (status, _, _, _) = http(port, "POST", "/", &[], init);
+    assert_eq!(status, 404);
+    // A page from another origin cannot drive the server; one from this machine can.
+    for origin in ["http://evil.example", "https://localhost.evil.example", "http://127.0.0.1.evil.example:8080", "null"] {
+        let (status, _, _, _) = http(port, "POST", "/mcp", &[("Origin", origin)], init);
+        assert_eq!(status, 403, "{origin}");
+    }
+    for origin in ["http://localhost:5173", "http://127.0.0.1", "http://[::1]:3000", "https://localhost"] {
+        let (status, _, _, _) = http(port, "POST", "/mcp", &[("Origin", origin)], init);
+        assert_eq!(status, 200, "{origin}");
+    }
+    drop(guard);
 }
