@@ -1,0 +1,94 @@
+# Topic: tz
+
+`std.tz`: time zones (`use std.tz`; `std.date` has UTC only). An instant has one offset from UTC in a zone; a wall-clock reading has one instant, two (the clocks went back) or none (they went forward). `tz` keeps the rules in a table in the library (IANA names, daylight saving time as the IANA database writes it), reads no file and no clock, and gives the same answers on the interpreter, every native target and `wasm`. Instants are Unix seconds (`Stamp`: milliseconds), offsets are seconds east of UTC.
+
+```siqod run
+use std.tz
+
+fn main() {
+    let ny = tz.zone("America/New_York").unwrap()
+    print(ny.offset_at(1710053999))
+    print(ny.offset_at(1710054000))
+    print(ny.abbrev_at(1710054000))
+    print(ny.at(1710054000000).iso())
+    for t in ny.transitions(date.of(2024, 1, 1).unix(), date.of(2025, 1, 1).unix()) {
+        print("{t.at} {t.before} -> {t.offset} {t.abbrev}")
+    }
+    let gap = date.parse("2024-03-10T02:30:00").unwrap()
+    print(ny.lookup(gap))
+    print(ny.resolve(gap, tz.Policy.Earlier).unwrap().iso())
+    print(ny.resolve(gap, tz.Policy.Later).unwrap().iso())
+    print(ny.resolve(gap, tz.Policy.Strict).is_err())
+    let twice = date.parse("2024-11-03T01:30:00").unwrap()
+    print(ny.resolve(twice, tz.Policy.Earlier).unwrap().iso())
+    print(ny.resolve(twice, tz.Policy.Later).unwrap().iso())
+    print(ny.resolve(twice, tz.Policy.Strict).is_err())
+    let noon = ny.resolve(date.parse("2024-03-09T12:00:00").unwrap(), tz.Policy.Strict).unwrap()
+    let next = ny.plus_days(noon, 1, tz.Policy.Strict).unwrap()
+    print("{next.iso()} {(next.millis - noon.millis) / 3600000} hours later")
+    let s = tz.parse("2024-03-10T07:30:00.5Z").unwrap()
+    print(s.with_offset(19800).iso())
+    print(tz.zone("Asia/Kathmandu").unwrap().at(s.millis).iso())
+    print(tz.zone("+05:30").unwrap().at(s.millis).iso())
+    print(tz.zone("Mars/Base").is_err())
+}
+```
+
+```output
+-18000
+-14400
+EDT
+2024-03-10T03:00:00-04:00
+1710054000 -18000 -> -14400 EDT
+1730613600 -14400 -> -18000 EST
+Gap(1710052200, 1710055800)
+2024-03-10T01:30:00-05:00
+2024-03-10T03:30:00-04:00
+true
+2024-11-03T01:30:00-04:00
+2024-11-03T01:30:00-05:00
+true
+2024-03-10T12:00:00-04:00 23 hours later
+2024-03-10T13:00:00.500+05:30
+2024-03-10T13:15:00.500+05:45
+2024-03-10T13:00:00.500+05:30
+true
+```
+
+## Zones
+
+```
+tz.zone(name) -> Res[Zone, Str]   an IANA name (tz.names(), 107), an old name (tz.aliases(): US/Eastern, Asia/Calcutta), UTC, Z, GMT,
+                                  Etc/UTC, Etc/GMT+5 (five hours WEST, the database's way), or an offset: "+05:30", "-0300"
+tz.utc()   tz.fixed(offset_secs) -> Zone   one offset for ever (|offset| < 24 h)       tz.names()  tz.aliases()
+z.name()  z.is_fixed()  z.exact_since() -> Int   the instant from which the table is right (a Jan 1; see below)
+z.offset_at(t)  z.abbrev_at(t)  z.is_dst_at(t)  z.date_at(t) -> date.Date   (the wall clock)    z.at(millis) -> Stamp
+z.transitions(from, to) -> List[Transition]   changes in (from, to]; Transition{at, before, offset, abbrev, dst}
+z.next_transition(t)  z.prev_transition(t) -> Opt[Transition]   within four years
+tz.offset_text(secs) "+05:30"      tz.parse_offset(text) -> Res[Int, Str]   Z, +05:30, -0300, +05
+```
+
+## A wall-clock reading
+
+```
+z.lookup(date.Date) -> Local     One(t)  Twice(first, second)  Gap(earlier, later)     (z.lookup_secs(local_secs))
+z.resolve(date.Date, policy) -> Res[Stamp, Str]     Policy: Earlier | Later | Strict
+```
+
+Twice: `Earlier` is the first instant, `Later` the second. A gap has no instant: the reading is tried with the offset before the change and with the one after it, which are two instants; `Earlier` takes the earlier (02:30 in the gap 02:00 to 03:00 becomes the instant that shows 01:30), `Later` the later (it shows 03:30, the usual way to move a reading forward). `Strict` is an `Err` that says which.
+
+`z.plus_days(stamp, n, policy)` and `z.plus_months(stamp, n, policy)` add to the wall clock and resolve the result, so a day across a change is 23 or 25 hours. The `date.Date` of a reading has no zone; it is the wall clock itself.
+
+## RFC 3339
+
+```
+Stamp{millis, offset}   s.iso() "2024-03-10T03:30:00-04:00" (".mmm" when not 0, "Z" for offset 0)   s.local() s.utc() -> date.Date   s.unix()  s.with_offset(o)
+tz.parse(text) -> Res[Stamp, Str]   date, T or t or a space, hh:mm:ss, optional fraction (kept to milliseconds), Z or +hh:mm; a leap second :60 reads as :59
+z.parse(text, policy) -> Res[Stamp, Str]   with an offset or Z it is that instant, without one the reading is resolved in z
+```
+
+## What is in the table
+
+107 zones and 19 old names, from every inhabited continent. Each zone line says the year from which the table matches the IANA database (`exact_since`, 1967 for the United States, 1977 to 1997 for Europe, 1970 for zones that never changed, later for zones that have changed a lot); before it the first era's rules are used as they are, and the answers can be wrong (local mean time is not there). To the end of 2037 the instants of every change, the offsets, the abbreviations (`EST`, `CEST`, `+03`) and the daylight saving flag are the same as Python's `zoneinfo` gives (`compiler/tests/tz`: every change of every zone is compared, and 300 random instants, 136 wall-clock readings and the text forms). Zones of Brazil before 2020, Chile, Morocco, Iran before 2023, Paraguay, Greenland and Lebanon are not in the table (their rules depend on the calendar, Ramadan or a yearly decree), nor are the history before 1967 and the offsets of places that are not on a whole minute.
+
+Rules that are announced later are not here until the library is updated: `std.tz` has no way to read the system's database. For a time that must not depend on a table, store the instant and the offset (`Stamp`), not the zone alone.
