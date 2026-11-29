@@ -290,6 +290,23 @@ def rs_of(sig):
 
 HNAME = {1: hashes.SHA1, 224: hashes.SHA224, 256: hashes.SHA256, 384: hashes.SHA384, 512: hashes.SHA512}
 
+HLIB = {1: "sha1", 224: "sha224", 256: "sha256", 384: "sha384", 512: "sha512"}
+
+def det_sign(cv, d, digest):
+    """An ECDSA signature with a nonce from the generator's own random stream (OpenSSL's are random, and the files
+    must not change from one run to the next); every signature is checked with OpenSSL where it is used."""
+    n = cv.n
+    e = int.from_bytes(digest, "big")
+    extra = len(digest) * 8 - n.bit_length()
+    if extra > 0:
+        e >>= extra
+    while True:
+        k = rnd.randrange(1, n)
+        r = cv.mul(k, cv.g)[0] % n
+        s = pow(k, -1, n) * (e + r * d) % n
+        if r and s:
+            return der_sig(r, s)
+
 def ecdsa_line(cv, pub, digest, sig, ok, label):
     add("ecdsa", cv.name, H(pub), H(digest), H(sig), 1 if ok else 0, label)
 
@@ -308,10 +325,8 @@ for name in ("P256", "P384"):
         pub = cv.enc(Q)
         for hbits in (1, 224, 256, 384, 512):
             msg = rb(20)
-            sig = sk.sign(msg, ec.ECDSA(HNAME[hbits]()))
-            dg = hashes.Hash(HNAME[hbits]())
-            dg.update(msg)
-            digest = dg.finalize()
+            digest = hashlib.new(HLIB[hbits], msg).digest()
+            sig = det_sign(cv, d, digest)
             sk.public_key().verify(sig, msg, ec.ECDSA(HNAME[hbits]()))
             ecdsa_line(cv, pub, digest, sig, True, f"{name} d={'edge' if d in (1,2,n-1) else 'random'} sha{hbits} valid")
     # keep one key and digest for the mutations
@@ -322,7 +337,8 @@ for name in ("P256", "P384"):
     hb = 256 if name == "P256" else 384
     msg = rb(32)
     digest = hashlib.new(f"sha{hb}", msg).digest()
-    sig = sk.sign(msg, ec.ECDSA(HNAME[hb]()))
+    sig = det_sign(cv, d, digest)
+    sk.public_key().verify(sig, msg, ec.ECDSA(HNAME[hb]()))
     r, s = rs_of(sig)
     ecdsa_line(cv, pub, digest, sig, True, f"{name} valid")
     ecdsa_line(cv, pub, digest, der_sig(r, n - s), True, f"{name} s replaced by n-s (also valid)")
@@ -373,10 +389,10 @@ for name in ("P256", "P384"):
     # a signature whose r or s has leading zero bytes: valid, short integers
     for _ in range(100000):
         dd = rnd.randrange(1, n)
-        sk2 = cv.key(dd)
-        sg = sk2.sign(msg, ec.ECDSA(HNAME[hb]()))
+        sg = det_sign(cv, dd, digest)
         rr, ss = rs_of(sg)
         if rr.bit_length() <= 8 * size - 8 or ss.bit_length() <= 8 * size - 8:
+            cv.key(dd).public_key().verify(sg, msg, ec.ECDSA(HNAME[hb]()))
             ecdsa_line(cv, cv.enc(cv.mul(dd, cv.g)), digest, sg, True, f"{name} short integers")
             break
     # public keys that are not valid
@@ -511,12 +527,7 @@ def pkcs1_em(a, h, k, ffs=None, sep=b"\0", info=None):
     return b"\x00\x01" + b"\xff" * ffs + sep + t
 
 for kid, bits in [("r1024", 1024), ("r2048", 2048), ("r2049", 2049), ("r2056", 2056)]:
-    if bits == 2048:
-        pk = rsa.generate_private_key(65537, 2048)
-        nums = pk.private_numbers()
-        n, e, d = nums.public_numbers.n, 65537, nums.d
-    else:
-        n, e, d = gen_rsa(bits)
+    n, e, d = gen_rsa(bits)
     add_key(kid, n, e)
     k = (n.bit_length() + 7) // 8
     pub = rsa.RSAPublicNumbers(e, n).public_key()
