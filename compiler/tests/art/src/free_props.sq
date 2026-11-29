@@ -1,0 +1,689 @@
+// Properties of the art needs C30 to C33 (5.12o to 5.12r): free yaw (`art.camera_yaw`, `art.bake_yaw`, `sprite.view_dir`), places between pixels
+// (`Cel.shifted`, `sprite.draw_at`, `Camera.nudge`), batches (`art.render_batch`, `art.bake_batch`) and the options of the gouache brush
+// (`art.Brush`; the baker's and the light pass's strokes). `siq test src/free_props.sq` in this directory.
+use std.math
+use std.vec
+use std.noise
+use std.sdf
+use std.surf
+use std.art
+use std.plane
+use std.sprite
+use std.light
+use pkg.gen
+use pkg.figure
+use pkg.art_lines
+use pkg.free_lines as fl
+use pkg.sprite_gen as sg
+use pkg.light_frames as lf
+
+fn near(a: Float, b: Float, e: Float) -> Bool {
+    let d = a - b
+    (if d < 0.0 { -d } else { d }) <= e
+}
+
+fn rnd(mut r: noise.Mulberry32, n: Int) -> Int {
+    r.next_u32() % n
+}
+
+fn uf(mut r: gen.Split) -> Float {
+    (r.next() >> 11).to[Float]() / 9007199254740992.0
+}
+
+fn nan() -> Float {
+    math.sqrt(-1.0)
+}
+
+fn inf() -> Float {
+    let big = 1.0e300
+    big * big
+}
+
+fn same_vec(a: vec.Vec3, b: vec.Vec3) -> Bool {
+    a.x == b.x and a.y == b.y and a.z == b.z
+}
+
+fn same_cam(a: art.Camera, b: art.Camera) -> Bool {
+    same_vec(a.right, b.right) and same_vec(a.up, b.up) and same_vec(a.toward, b.toward)
+}
+
+fn sig(s: art.Sprite) -> U64 {
+    art_lines.hash_sprite(gen.H0, s)
+}
+
+fn same_sprite(a: art.Sprite, b: art.Sprite) -> Bool {
+    a.w == b.w and a.h == b.h and sig(a) == sig(b)
+}
+
+// ---- C30: free yaw
+
+test "the camera at the yaw of a direction has the numbers of that direction's camera (a power of two of directions), at any turn" {
+    for dirs in [1, 2, 4, 8, 16, 32, 64] {
+        for k in 0..dirs {
+            let a = art.camera(50.0, k, dirs, 24.0)
+            let y = 360.0 * k.to[Float]() / dirs.to[Float]()
+            assert same_cam(a, art.camera_yaw(50.0, y, 24.0))
+            assert same_cam(a, art.camera_yaw(50.0, y + 360.0, 24.0))
+            assert same_cam(a, art.camera_yaw(50.0, y - 720.0, 24.0))
+            assert a.yaw == y
+        }
+    }
+    assert same_cam(art.camera(35.0, 7, 8, 9.0), art.camera_yaw(35.0, -45.0, 9.0))
+}
+
+test "a yaw is brought into 0 to 360, a turn changes nothing, and what is no number is 0" {
+    var r = noise.Mulberry32.new(4)
+    for _ in 0..400 {
+        let y = (rnd(mut r, 20001) - 10000).to[Float]() * 0.125
+        let n = art.norm_yaw(y)
+        assert n >= 0.0 and n < 360.0
+        assert art.norm_yaw(y + 360.0) == n and art.norm_yaw(y - 360.0) == n
+        assert art.norm_yaw(n) == n
+    }
+    assert art.norm_yaw(360.0) == 0.0 and art.norm_yaw(-360.0) == 0.0 and art.norm_yaw(-1.0e-17) == 0.0
+    assert art.norm_yaw(nan()) == 0.0 and art.norm_yaw(inf()) == 0.0 and art.norm_yaw(-inf()) == 0.0
+    assert art.norm_yaw(-45.0) == 315.0 and art.norm_yaw(720.5) == 0.5
+}
+
+test "the camera of any yaw is an orthonormal frame, its projection inverts, and it keeps what with_yaw is told to keep" {
+    var r = noise.Mulberry32.new(5)
+    for _ in 0..60 {
+        let y = rnd(mut r, 7200).to[Float]() * 0.1 - 100.0
+        let c = art.camera_yaw(20.0 + rnd(mut r, 60).to[Float](), y, 10.0)
+        assert c.dirs == 0 and c.yaw == art.norm_yaw(y)
+        assert near(c.right.dot(c.right), 1.0, 1e-12) and near(c.up.dot(c.up), 1.0, 1e-12) and near(c.toward.dot(c.toward), 1.0, 1e-12)
+        assert near(c.right.dot(c.up), 0.0, 1e-12) and near(c.right.dot(c.toward), 0.0, 1e-12) and near(c.up.dot(c.toward), 0.0, 1e-12)
+        let d = c.look_at(1.0, 2.0, 3.0).size(40, 30)
+        let p = vec.Vec3.new(0.7, -0.4, 2.2)
+        let q = d.project(p)
+        let b = d.unproject(q.0, q.1, q.2)
+        assert near(b.x, p.x, 1e-9) and near(b.y, p.y, 1e-9) and near(b.z, p.z, 1e-9)
+        let e = d.with_yaw(y + 10.0)
+        assert e.w == 40 and e.h == 30 and e.target.x == 1.0 and e.pitch == d.pitch and e.scale == d.scale and e.yaw == art.norm_yaw(y + 10.0)
+    }
+}
+
+test "a camera of any yaw turns the world by its yaw as a camera of directions does" {
+    // the point `p` seen by the camera at yaw `y` is where the point turned about the target's vertical axis by -y is seen at yaw 0
+    let c0 = art.camera_yaw(50.0, 0.0, 12.0).look_at(0.3, 0.4, 0.1).size(64, 64)
+    for y in [10.0, 33.3, 90.0, 123.4, 200.0, 359.0] {
+        let a = -math.radians(y)
+        let ck = c0.with_yaw(y)
+        let p = vec.Vec3.new(1.1, 0.8, -0.6)
+        let d = vec.Vec3.new(p.x - 0.3, p.y - 0.4, p.z - 0.1)
+        let q = vec.Vec3.new(0.3 + d.x * math.cos(a) + d.z * math.sin(a), p.y, 0.1 - d.x * math.sin(a) + d.z * math.cos(a))
+        let a1 = ck.project(p)
+        let a0 = c0.project(q)
+        assert near(a1.0, a0.0, 1e-9) and near(a1.1, a0.1, 1e-9) and near(a1.2, a0.2, 1e-9)
+    }
+}
+
+test "bake_yaw at the yaw of a direction is the sprite of the direction, a turn later is the same sprite, one thread is all of them" {
+    let s = fl.small_surfels()
+    let mats = figure.materials()
+    let c = fl.small_camera()
+    for look in [art.pixel(art.palette_default()), art.gouache(), art.flat()] {
+        for k in 0..8 {
+            let dc = art.camera(50.0, k, 8, 14.0).look_at(c.target.x, c.target.y, c.target.z).size(c.w, c.h)
+            let want = art.bake(dc, s, mats, look)
+            let y = 45.0 * k.to[Float]()
+            assert same_sprite(want, art.bake_yaw(c, s, mats, look, y))
+            assert same_sprite(want, art.bake_yaw(c, s, mats, look, y + 360.0))
+            assert same_sprite(want, art.bake_yaw_serial(c, s, mats, look, y - 720.0))
+        }
+    }
+    // other yaws are other pictures, and the same yaw is the same picture
+    let look = art.pixel(art.palette_default())
+    let a = art.bake_yaw(c, s, mats, look, 20.0)
+    assert same_sprite(a, art.bake_yaw_serial(c, s, mats, look, 20.0))
+    assert not same_sprite(a, art.bake_yaw(c, s, mats, look, 0.0))
+    assert not same_sprite(a, art.bake_yaw(c, s, mats, look, 40.0))
+}
+
+test "fit_yaw holds the object from every yaw with the margin to spare" {
+    let b = figure.person(figure.poses()[1]).bounds()
+    let c0 = art.camera_yaw(50.0, 0.0, 14.0)
+    let fit = art.fit_yaw(c0, b, 2)
+    assert fit.w == art.fit(c0, b, 2).w and fit.h == art.fit(c0, b, 2).h
+    let sc = surf.Scene.new().add(figure.person(figure.poses()[1]))
+    let s1 = sc.surfels(0.08, 1).bake(sc)
+    for y in [0.0, 37.0, 90.0, 143.0, 180.0, 251.0, 300.0] {
+        let sp = art.bake_yaw(fit, s1, figure.materials(), art.pixel(art.palette_default()), y)
+        var lo_x = sp.w
+        var hi_x = -1
+        var lo_y = sp.h
+        var hi_y = -1
+        for py in 0..sp.h {
+            for px in 0..sp.w {
+                if sp.solid(px, py) {
+                    lo_x = if px < lo_x { px } else { lo_x }
+                    hi_x = if px > hi_x { px } else { hi_x }
+                    lo_y = if py < lo_y { py } else { lo_y }
+                    hi_y = if py > hi_y { py } else { hi_y }
+                }
+            }
+        }
+        assert hi_x >= 0 and lo_x >= 1 and lo_y >= 1 and hi_x <= sp.w - 2 and hi_y <= sp.h - 2
+    }
+}
+
+test "view_dir is the nearest direction, a half step goes to the later one, a turn changes nothing, and the error is at most half a step" {
+    var r = noise.Mulberry32.new(6)
+    for dirs in 1..17 {
+        let step = 360.0 / dirs.to[Float]()
+        for k in 0..dirs {
+            assert sprite.view_dir(sprite.dir_yaw(k, dirs), dirs) == k
+            assert sprite.yaw_error(sprite.dir_yaw(k, dirs), dirs) == 0.0
+        }
+        for _ in 0..200 {
+            let y = (rnd(mut r, 100000) - 50000).to[Float]() * 0.01
+            let v = sprite.view_dir(y, dirs)
+            assert v >= 0 and v < dirs
+            assert sprite.view_dir(y + 360.0, dirs) == v and sprite.view_dir(y - 720.0, dirs) == v
+            let e = sprite.yaw_error(y, dirs)
+            assert e >= 0.0 and e <= step * 0.5 + 1.0e-9
+            // no direction is nearer
+            for k in 0..dirs {
+                var d = art.norm_yaw(y) - sprite.dir_yaw(k, dirs)
+                d = if d < 0.0 { -d } else { d }
+                d = if d > 180.0 { 360.0 - d } else { d }
+                assert d >= e - 1.0e-9
+            }
+        }
+    }
+    // the half steps of 8 and 16 directions, exact
+    for dirs in [2, 4, 8, 16] {
+        let step = 360.0 / dirs.to[Float]()
+        for k in 0..dirs {
+            let half = step * (k.to[Float]() + 0.5)
+            assert sprite.view_dir(half, dirs) == (k + 1) % dirs
+            assert sprite.view_dir(half - 1.0e-9, dirs) == k
+        }
+    }
+    assert sprite.view_dir(-22.5, 8) == 0 and sprite.view_dir(337.5, 8) == 0 and sprite.view_dir(-22.6, 8) == 7
+}
+
+test "view_dir of the view of a heading is heading" {
+    var r = noise.Mulberry32.new(7)
+    var checked = 0
+    for dirs in [4, 8, 16] {
+        for _ in 0..300 {
+            let dx = (rnd(mut r, 2001) - 1000).to[Float]() * 0.001
+            let dz = (rnd(mut r, 2001) - 1000).to[Float]() * 0.001
+            if dx * dx + dz * dz < 0.01 {
+                continue
+            }
+            let deg = math.atan2(dx, dz) * 360.0 / math.TAU
+            let y = sprite.view_yaw(0.0, deg)
+            // a heading at a half step is the tie of two roundings: only the ones off it
+            if sprite.yaw_error(y, dirs) < 360.0 / dirs.to[Float]() * 0.5 - 1.0e-6 {
+                assert sprite.view_dir(y, dirs) == sprite.heading(dx, dz, dirs)
+                checked += 1
+            }
+        }
+    }
+    assert checked > 500
+    // a camera turned by `c` sees a figure facing `f` as a camera at 0 sees one facing `f - c`
+    assert sprite.view_yaw(30.0, 10.0) == 20.0 and sprite.view_yaw(10.0, 30.0) == 340.0
+}
+
+test "cel_yaw is the cel of the nearest direction, flipped or not" {
+    var set = sprite.SpriteSet.new(8)
+    var cels: List[sprite.Cel] = []
+    for k in 0..8 {
+        cels.push(sg.cel(10 + k, 12, 20000 + 100 * k, 24000, 6, 40 * k, k, 30 + k))
+    }
+    set.add_clip("turn", 4.0, sprite.LOOP, cels)
+    for y in [0.0, 10.0, 22.5, 22.4, 44.9, 45.0, 100.0, 180.0, 337.5, 359.0, -10.0, 400.0] {
+        let d = sprite.view_dir(y, 8)
+        let a = set.cel_yaw(0, 0, y, false)
+        assert a.dir == d and a.w == 10 + d
+        let b = set.cel_yaw(0, 0, y, true)
+        assert b.w == a.w and b.albedo.px == a.flip().albedo.px
+    }
+}
+
+test "a cel baked at a free yaw flips as the cel of the same direction does" {
+    let s = fl.small_surfels()
+    let mats = figure.materials()
+    let c = fl.small_camera()
+    let look = art.pixel(art.palette_default())
+    for k in 0..8 {
+        let free = sprite.Cel.from_art(art.bake_yaw(c, s, mats, look, 45.0 * k.to[Float]()))
+        let dc = art.camera(50.0, k, 8, 14.0).look_at(c.target.x, c.target.y, c.target.z).size(c.w, c.h)
+        let disc = sprite.Cel.from_art(art.bake(dc, s, mats, look))
+        assert free.dirs == 0 and disc.dirs == 8 and free.yaw == 45.0 * k.to[Float]()
+        assert free.normal.px == disc.normal.px and free.albedo.px == disc.albedo.px
+        assert free.flip().normal.px == disc.flip().normal.px
+        assert free.flip().albedo.px == disc.flip().albedo.px
+    }
+}
+
+// ---- C31: places between pixels
+
+// The cel moved by a quarter-pixel step, written pixel by pixel: the weights of the texels (sixteenths), the dominant texel by a sort.
+fn expected(c: sprite.Cel, qx: Int, qy: Int, smooth: Bool) -> sprite.Cel {
+    let w = c.w + (if qx > 0 { 1 } else { 0 })
+    let h = c.h + (if qy > 0 { 1 } else { 0 })
+    var alb: plane.Plane[U8] = plane.Plane.new(w, h, 4)
+    var nrm: plane.Plane[U8] = plane.Plane.new(w, h, 2)
+    var dep: plane.Plane[U16] = plane.Plane.new(w, h, 1)
+    var ao: plane.Plane[U8] = plane.Plane.new(w, h, 1)
+    var sky: plane.Plane[U8] = plane.Plane.new(w, h, 1)
+    var em: plane.Plane[U8] = plane.Plane.new(w, h, 1)
+    var id: plane.Plane[U8] = plane.Plane.new(w, h, 1)
+    var cov: plane.Plane[U8] = plane.Plane.new(w, h, 1)
+    for j in 0..h {
+        for i in 0..w {
+            // (key to sort by, weight, texel x, texel y): the key is the weight, then the depth, then the order, as one number
+            var cand: List[(Int, Int, Int, Int)] = []
+            var total = 0
+            for t in 0..4 {
+                let sx = i - t % 2
+                let sy = j - t / 2
+                let wt = (if t % 2 == 0 { 4 - qx } else { qx }) * (if t / 2 == 0 { 4 - qy } else { qy })
+                if wt > 0 and sx >= 0 and sy >= 0 and sx < c.w and sy < c.h and c.depth.at(sx, sy, 0) != 0 {
+                    cand.push((wt * 100000000 + c.depth.at(sx, sy, 0) * 10 + (3 - t), wt, sx, sy))
+                    total += wt
+                }
+            }
+            if cand.is_empty() or total * 2 < 16 {
+                continue
+            }
+            let sorted = cand.sort_by(|e| -e.0)
+            let b = sorted[0]
+            dep.seti(i, j, 0, c.depth.at(b.2, b.3, 0))
+            nrm.seti(i, j, 0, c.normal.at(b.2, b.3, 0))
+            nrm.seti(i, j, 1, c.normal.at(b.2, b.3, 1))
+            id.seti(i, j, 0, c.id.at(b.2, b.3, 0))
+            cov.seti(i, j, 0, c.coverage.at(b.2, b.3, 0))
+            alb.seti(i, j, 3, c.albedo.at(b.2, b.3, 3))
+            for ch in 0..3 {
+                var sum = 0
+                for e in cand {
+                    sum += e.1 * c.albedo.at(e.2, e.3, ch)
+                }
+                alb.seti(i, j, ch, if smooth { (2 * sum + total) / (2 * total) } else { c.albedo.at(b.2, b.3, ch) })
+            }
+            var s1 = 0
+            var s2 = 0
+            var s3 = 0
+            for e in cand {
+                s1 += e.1 * c.ao.at(e.2, e.3, 0)
+                s2 += e.1 * c.sky.at(e.2, e.3, 0)
+                s3 += e.1 * c.emissive.at(e.2, e.3, 0)
+            }
+            ao.seti(i, j, 0, if smooth { (2 * s1 + total) / (2 * total) } else { c.ao.at(b.2, b.3, 0) })
+            sky.seti(i, j, 0, if smooth { (2 * s2 + total) / (2 * total) } else { c.sky.at(b.2, b.3, 0) })
+            em.seti(i, j, 0, if smooth { (2 * s3 + total) / (2 * total) } else { c.emissive.at(b.2, b.3, 0) })
+        }
+    }
+    sprite.Cel.make(alb, nrm, dep, ao, sky, em, id, cov, c.pivot_x + qx.to[Float]() * 0.25, c.pivot_y + qy.to[Float]() * 0.25, c.dbase, c.dir, c.dirs, [])
+}
+
+fn same_planes(a: sprite.Cel, b: sprite.Cel) -> Bool {
+    a.w == b.w and a.h == b.h and a.albedo.px == b.albedo.px and a.normal.px == b.normal.px and a.depth.px == b.depth.px and a.ao.px == b.ao.px and a.sky.px == b.sky.px and a.emissive.px == b.emissive.px and a.id.px == b.id.px and a.coverage.px == b.coverage.px
+}
+
+test "a cel moved by a step is what the per-pixel reference says, in both ways, and a step of 0 is the cel" {
+    var seed = 40
+    for dims in [(14, 12), (9, 17), (1, 1), (2, 3), (20, 5)] {
+        let c = sg.cel(dims.0, dims.1, 20000, 23000, 6, 100, 2, seed)
+        seed += 1
+        assert same_planes(c.shifted(0, 0, true), c) and same_planes(c.shifted(0, 0, false), c)
+        for qy in 0..4 {
+            for qx in 0..4 {
+                for smooth in [false, true] {
+                    let got = c.shifted(qx, qy, smooth)
+                    let want = expected(c, qx, qy, smooth)
+                    assert same_planes(got, want)
+                    assert got.px == c.px and got.py == c.py and got.dbase == c.dbase and got.dir == c.dir
+                    assert got.pivot_x == c.pivot_x + qx.to[Float]() * 0.25 and got.pivot_y == c.pivot_y + qy.to[Float]() * 0.25
+                    // the spans of the cel are the spans of its depth plane
+                    for y in 0..got.h {
+                        var a = got.w
+                        var b = 0
+                        for x in 0..got.w {
+                            if got.depth.at(x, y, 0) != 0 {
+                                a = if x < a { x } else { a }
+                                b = x + 1
+                            }
+                        }
+                        assert got.lo[y].to[Int]() == (if b == 0 { 0 } else { a }) and got.hi[y].to[Int]() == b
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "depth, normals, ids and coverage are never mixed: each pixel's are those of one pixel of the cel" {
+    let c = sg.cel(16, 14, 20000, 26000, 6, 0, 1, 77)
+    for qy in 0..4 {
+        for qx in 0..4 {
+            let m = c.shifted(qx, qy, true)
+            for y in 0..m.h {
+                for x in 0..m.w {
+                    if m.depth.at(x, y, 0) == 0 {
+                        continue
+                    }
+                    var found = false
+                    for t in 0..4 {
+                        let sx = x - t % 2
+                        let sy = y - t / 2
+                        if sx >= 0 and sy >= 0 and sx < c.w and sy < c.h and c.depth.at(sx, sy, 0) == m.depth.at(x, y, 0) and c.normal.at(sx, sy, 0) == m.normal.at(x, y, 0) and c.normal.at(sx, sy, 1) == m.normal.at(x, y, 1) and c.id.at(sx, sy, 0) == m.id.at(x, y, 0) and c.coverage.at(sx, sy, 0) == m.coverage.at(x, y, 0) {
+                            found = true
+                        }
+                    }
+                    assert found
+                }
+            }
+        }
+    }
+}
+
+test "a colour never takes in the nothing outside the object, and a smooth colour lies between the colours it is made of" {
+    // white on black-transparent: any pixel of the moved cel is white
+    var alb: plane.Plane[U8] = plane.Plane.new(8, 6, 4)
+    var nrm: plane.Plane[U8] = plane.Plane.new(8, 6, 2)
+    var dep: plane.Plane[U16] = plane.Plane.new(8, 6, 1)
+    var ao: plane.Plane[U8] = plane.Plane.new(8, 6, 1)
+    var one: plane.Plane[U8] = plane.Plane.new(8, 6, 1)
+    for y in 1..5 {
+        for x in 1..7 {
+            let q = y * 8 + x
+            alb.px[q * 4] = 255.to[U8]()
+            alb.px[q * 4 + 1] = 250.to[U8]()
+            alb.px[q * 4 + 2] = 240.to[U8]()
+            alb.px[q * 4 + 3] = 255.to[U8]()
+            dep.px[q] = 30000.to[U16]()
+            ao.px[q] = 200.to[U8]()
+            one.px[q] = 255.to[U8]()
+        }
+    }
+    let c = sprite.Cel.make(alb, nrm, dep, ao, ao, ao, one, one, 4.0, 5.0, 0, 0, 8, [])
+    for qy in 0..4 {
+        for qx in 0..4 {
+            let m = c.shifted(qx, qy, true)
+            assert m.solid_count() > 0
+            for y in 0..m.h {
+                for x in 0..m.w {
+                    if m.depth.at(x, y, 0) != 0 {
+                        assert m.albedo.at(x, y, 0) == 255 and m.albedo.at(x, y, 1) == 250 and m.albedo.at(x, y, 2) == 240 and m.albedo.at(x, y, 3) == 255
+                        assert m.ao.at(x, y, 0) == 200 and m.sky.at(x, y, 0) == 200 and m.emissive.at(x, y, 0) == 200
+                    } else {
+                        assert m.albedo.at(x, y, 3) == 0
+                    }
+                }
+            }
+        }
+    }
+    // a gradient: every channel of a smooth pixel is within the range of the cel's
+    let g = sg.cel(18, 14, 20000, 22000, 6, 0, 0, 91)
+    for qx in 1..4 {
+        let m = g.shifted(qx, 2, true)
+        for y in 0..m.h {
+            for x in 0..m.w {
+                if m.depth.at(x, y, 0) != 0 {
+                    for ch in 0..3 {
+                        assert m.albedo.at(x, y, ch) >= 20 and m.albedo.at(x, y, ch) < 220
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "draw_at at a whole place is draw, at a step is draw of the moved cel, and the places that are no places are held" {
+    let c = sg.cel(14, 12, 20000, 22000, 6, 0, 0, 5)
+    var r = noise.Mulberry32.new(8)
+    for _ in 0..60 {
+        let x = rnd(mut r, 60) - 10
+        let y = rnd(mut r, 50) - 10
+        let d = rnd(mut r, 20).to[Float]() * 0.1
+        var a = sprite.Frame.new(48, 40)
+        var b = sprite.Frame.new(48, 40)
+        let n = sprite.draw(mut a, c, x, y, d)
+        for smooth in [false, true] {
+            b = sprite.Frame.new(48, 40)
+            assert sprite.draw_at(mut b, c, x.to[Float](), y.to[Float](), d, smooth) == n
+            assert b.same(a)
+        }
+        let qx = rnd(mut r, 4)
+        let qy = rnd(mut r, 4)
+        var e = sprite.Frame.new(48, 40)
+        var f = sprite.Frame.new(48, 40)
+        let n1 = sprite.draw(mut e, c.shifted(qx, qy, true), x, y, d)
+        let n2 = sprite.draw_at(mut f, c, x.to[Float]() + qx.to[Float]() * 0.25, y.to[Float]() + qy.to[Float]() * 0.25, d, true)
+        assert n1 == n2 and e.same(f)
+        // a place that is not on a step goes to the nearest step, a half step up
+        var g = sprite.Frame.new(48, 40)
+        sprite.draw_at(mut g, c, x.to[Float]() + qx.to[Float]() * 0.25 + 0.1, y.to[Float]() + qy.to[Float]() * 0.25 - 0.1, d, true)
+        assert g.same(e)
+    }
+    // negative places, a place that is no number, a place far outside
+    var a = sprite.Frame.new(30, 30)
+    var b = sprite.Frame.new(30, 30)
+    sprite.draw_at(mut a, c, -0.3, -0.3, 0.0, true)
+    sprite.draw(mut b, c.shifted(3, 3, true), -1, -1, 0.0)
+    assert a.same(b)
+    var nanf = sprite.Frame.new(30, 30)
+    var zero = sprite.Frame.new(30, 30)
+    sprite.draw_at(mut nanf, c, nan(), nan(), 0.0, false)
+    sprite.draw(mut zero, c, 0, 0, 0.0)
+    assert nanf.same(zero)
+    var far = sprite.Frame.new(30, 30)
+    assert sprite.draw_at(mut far, c, inf(), -inf(), 0.0, true) == 0
+    // the moved cels made once draw the same pixels as the pass at every call
+    for smooth in [false, true] {
+        let sh = sprite.Shifts.of(c, smooth)
+        assert sh.cels.len() == 16 and same_planes(sh.cels[0], c) and same_planes(sh.cels[6], c.shifted(2, 1, smooth))
+        for _ in 0..30 {
+            let x = (rnd(mut r, 600) - 100).to[Float]() * 0.1
+            let y = (rnd(mut r, 500) - 100).to[Float]() * 0.1
+            var a2 = sprite.Frame.new(48, 40)
+            var b2 = sprite.Frame.new(48, 40)
+            assert sh.draw(mut a2, x, y, 0.05) == sprite.draw_at(mut b2, c, x, y, 0.05, smooth)
+            assert a2.same(b2)
+        }
+    }
+    // items
+    var p = sprite.Frame.new(48, 40)
+    var q = sprite.Frame.new(48, 40)
+    let items = [sprite.Item.at(c, 10.25, 12.5, 0.0, true), sprite.Item.at(c, 20.75, 14.0, 0.1, false)]
+    sprite.draw_many(mut p, items)
+    sprite.draw_at(mut q, c, 20.75, 14.0, 0.1, false)
+    sprite.draw_at(mut q, c, 10.25, 12.5, 0.0, true)
+    assert p.same(q)
+}
+
+test "a camera nudged moves the picture by the pixels and the baked pivot with it" {
+    let s = fl.small_surfels()
+    let mats = figure.materials()
+    let look = art.pixel(art.palette_default())
+    let base = fl.small_camera().with_yaw(30.0)
+    assert same_cam(base.nudge(0.0, 0.0), base) and base.nudge(0.0, 0.0).target.x == base.target.x
+    let p0 = art.pivot(art.bake(base, s, mats, look))
+    for d in [(0.25, 0.0), (0.0, 0.5), (0.75, 0.25), (-1.0, 2.5)] {
+        let q = art.pivot(art.bake(base.nudge(d.0, d.1), s, mats, look))
+        assert near(q.0 - p0.0, d.0, 1.0e-9) and near(q.1 - p0.1, d.1, 1.0e-9)
+    }
+}
+
+// ---- C32: batches
+
+fn job_list(s: surf.Surfels, c: art.Camera, n: Int) -> List[art.Job] {
+    var jobs: List[art.Job] = []
+    for k in 0..n {
+        let cam = if k % 3 == 0 { c.with_yaw(17.0 * k.to[Float]()) } else if k % 3 == 1 { c.with_yaw(17.0 * k.to[Float]()).size(c.w + k, c.h - k) } else { art.camera(50.0, k % 8, 8, 14.0).look_at(c.target.x, c.target.y, c.target.z).size(c.w, c.h) }
+        jobs.push(art.job(cam, s))
+    }
+    jobs
+}
+
+test "render_batch is render of each job in order, on all cores and on one, for an empty batch and a batch of one" {
+    let s = fl.small_surfels()
+    let mats = figure.materials()
+    let c = fl.small_camera()
+    for n in [0, 1, 2, 7] {
+        let jobs = job_list(s, c, n)
+        let a = art.render_batch(jobs, mats)
+        let b = art.render_batch_serial(jobs, mats)
+        assert a.len() == n and b.len() == n
+        for k in 0..n {
+            let one = art.render(jobs[k].cam, jobs[k].s, mats)
+            assert a[k].w == one.w and a[k].h == one.h and a[k].data == one.data and b[k].data == one.data
+            assert a[k].cam.yaw == jobs[k].cam.yaw
+        }
+    }
+}
+
+test "bake_batch is bake of each job in order in every look, and the surfels may differ from job to job" {
+    let s = fl.small_surfels()
+    let sc = surf.Scene.new().add(figure.person(figure.poses()[1]))
+    let s2 = sc.surfels(0.1, 3).bake(sc)
+    let mats = figure.materials()
+    let c = fl.small_camera()
+    var jobs = job_list(s, c, 5)
+    jobs.push(art.job(c.with_yaw(77.0), s2))
+    jobs.push(art.job(c.with_yaw(120.0), s2))
+    for look in [art.pixel(art.palette_default()), art.gouache(), art.gouache().with_brush(art.Brush.new().with_angle(80.0).with_size(9.0, 2.0)), art.flat()] {
+        let a = art.bake_batch(jobs, mats, look)
+        let b = art.bake_batch_serial(jobs, mats, look)
+        assert a.len() == jobs.len()
+        for k in 0..jobs.len() {
+            let one = art.bake(jobs[k].cam, jobs[k].s, mats, look)
+            assert same_sprite(a[k], one) and same_sprite(b[k], one)
+        }
+    }
+    assert art.bake_batch([], mats, art.gouache()).is_empty()
+}
+
+// ---- C33: the options of the gouache brush
+
+test "the default brush is the brush the look had: its numbers, and the old formula bit for bit" {
+    let d = art.Brush.new()
+    assert d.length == 14.0 and d.width == 3.5 and d.fine_length == 6.0 and d.fine_width == 1.5
+    assert d.dir_x == 0.84 and d.dir_y == 0.54 and d.body == 7 and d.fine == 3 and d.gain == 2.4 and d.strength == 0.55 and d.edges
+    for k in [art.gouache(), art.pixel(art.palette_default()), art.flat()] {
+        assert k.brush.length == 14.0 and k.brush.strength == 0.55 and k.brush.edges
+    }
+    var r = gen.Split.new(61)
+    for _ in 0..300 {
+        let w = vec.Vec3.new(uf(mut r) * 20.0 - 10.0, uf(mut r) * 20.0 - 10.0, uf(mut r) * 20.0 - 10.0)
+        let n = vec.Vec3.new(uf(mut r) - 0.5, uf(mut r) - 0.5, uf(mut r) - 0.5).normalize()
+        let scale = 4.0 + uf(mut r) * 40.0
+        let seed = 1 + (r.next() >> 40).to[Int]() % 9
+        // the formula as it was before the brush had options
+        let ax = if n.x < 0.0 { -n.x } else { n.x }
+        let ay = if n.y < 0.0 { -n.y } else { n.y }
+        let az = if n.z < 0.0 { -n.z } else { n.z }
+        var u = w.x
+        var v = w.z
+        if not (ay >= ax and ay >= az) {
+            if ax >= az {
+                u = w.z
+                v = w.y
+            } else {
+                u = w.x
+                v = w.y
+            }
+        }
+        let a = (u * 0.84 + v * 0.54) * scale
+        let b = (-u * 0.54 + v * 0.84) * scale
+        let t = noise.value2(a / 14.0, b / 3.5, seed) * 0.7 + noise.value2(a / 6.0 + 3.0, b / 1.5 + 7.0, seed + 1) * 0.3
+        let old = (t - 0.5) * 2.4 + 0.5
+        assert art.brush(w, n, scale, seed) == old and art.brush_with(d, w, n, scale, seed) == old
+    }
+    // the cell factors of the light pass are the numbers it had written out
+    assert 65536.0 / 14.0 == 4681.142857142857 and 65536.0 / 3.5 == 18724.571428571428 and 65536.0 / 6.0 == 10922.666666666666 and 65536.0 / 1.5 == 43690.666666666664
+    assert 7.0 / 10.0 == 0.7 and 3.0 / 10.0 == 0.3
+}
+
+test "the brush's options change the strokes: size, direction, octaves, contrast; and 0 strength or other looks do not see them" {
+    let s = fl.small_surfels()
+    let mats = figure.materials()
+    let c = fl.small_camera().with_yaw(30.0)
+    let base = art.bake(c, s, mats, art.gouache())
+    assert same_sprite(base, art.bake(c, s, mats, art.gouache().with_brush(art.Brush.new())))
+    var k = 0
+    for b in fl.brushes() {
+        let sp = art.bake(c, s, mats, art.gouache().with_brush(b))
+        // the shape of the sprite is the picture's, not the brush's
+        assert sp.depth.px == base.depth.px and sp.id.px == base.id.px and sp.normal.px == base.normal.px
+        if k > 0 and k != 7 {
+            assert not same_sprite(sp, base)
+        }
+        k += 1
+    }
+    // no strokes (strength 0): the shape of the strokes does not matter
+    let flat0 = art.bake(c, s, mats, art.gouache().with_brush(art.Brush.new().with_contrast(2.4, 0.0)))
+    let flat1 = art.bake(c, s, mats, art.gouache().with_brush(art.Brush.new().with_size(30.0, 9.0).with_angle(10.0).with_weights(3, 3).with_contrast(1.0, 0.0)))
+    assert same_sprite(flat0, flat1)
+    // the other looks do not read the brush
+    let wild = art.Brush.new().with_size(30.0, 9.0).with_contrast(1.0, 0.9).with_edges(false)
+    assert same_sprite(art.bake(c, s, mats, art.pixel(art.palette_default())), art.bake(c, s, mats, art.pixel(art.palette_default()).with_brush(wild)))
+    assert same_sprite(art.bake(c, s, mats, art.flat()), art.bake(c, s, mats, art.flat().with_brush(wild)))
+    // edges off: no seam is drawn on the silhouette, so no silhouette pixel is darker than with the edges on
+    let off = art.bake(c, s, mats, art.gouache().with_brush(art.Brush.new().with_edges(false)))
+    var darker = 0
+    var brighter = 0
+    for y in 0..base.h {
+        for x in 0..base.w {
+            if base.solid(x, y) {
+                let lb = base.albedo.at(x, y, 0) + base.albedo.at(x, y, 1) + base.albedo.at(x, y, 2)
+                let lo = off.albedo.at(x, y, 0) + off.albedo.at(x, y, 1) + off.albedo.at(x, y, 2)
+                if lo > lb { brighter += 1 }
+                if lo < lb { darker += 1 }
+            }
+        }
+    }
+    assert brighter > 0 and brighter > darker
+}
+
+test "the light pass lays the options too: they change the lit frame, no strokes make the shape irrelevant, other looks ignore them" {
+    let lc = lf.cam(64, 48, 8.0)
+    var fr = lf.ground(lc)
+    lf.wall(mut fr, lc, -2.0, 2.0, 3.0, 0.0)
+    let base = light.Scene.new(12.0).with_ground([9])
+    let plain = light.render_serial(fr, lc, base.with_look(art.gouache()))
+    assert lf.same(plain, light.render_serial(fr, lc, base.with_look(art.gouache().with_brush(art.Brush.new()))))
+    var k = 0
+    for b in fl.brushes() {
+        let px = light.render_serial(fr, lc, base.with_look(art.gouache().with_brush(b)))
+        assert lf.same(px, light.render(fr, lc, base.with_look(art.gouache().with_brush(b))))
+        if k > 0 and k != 7 {
+            assert not lf.same(px, plain)
+        }
+        k += 1
+    }
+    let no0 = light.render_serial(fr, lc, base.with_look(art.gouache().with_brush(art.Brush.new().with_contrast(2.4, 0.0))))
+    let no1 = light.render_serial(fr, lc, base.with_look(art.gouache().with_brush(art.Brush.new().with_size(30.0, 9.0).with_angle(10.0).with_weights(3, 3).with_contrast(1.0, 0.0))))
+    assert lf.same(no0, no1)
+    let wild = art.Brush.new().with_size(30.0, 9.0).with_contrast(1.0, 0.9).with_edges(false)
+    let pix = base.with_look(art.pixel(art.palette_default()))
+    assert lf.same(light.render_serial(fr, lc, pix), light.render_serial(fr, lc, base.with_look(art.pixel(art.palette_default()).with_brush(wild))))
+}
+
+fn changes(px: Buf[U32], w: Int, h: Int) -> Int {
+    var n = 0
+    for y in 10..h - 10 {
+        for x in 20..w - 20 {
+            if px[y * w + x] != px[y * w + x - 1] {
+                n += 1
+            }
+        }
+    }
+    n
+}
+
+test "the size of the strokes is what the eye sees: finer strokes change the tone of a flat wall more often than coarse ones" {
+    let lc = lf.cam(64, 48, 8.0)
+    var fr = lf.ground(lc)
+    lf.wall(mut fr, lc, -3.0, 3.0, 3.0, 0.0)
+    let base = light.Scene.new(15.0).with_ground([9]).with_look(art.gouache())
+    let fine = light.render_serial(fr, lc, base.with_look(art.gouache().with_brush(art.Brush.new().with_size(3.0, 1.0).with_fine_size(1.5, 0.5).with_contrast(2.4, 1.2))))
+    let coarse = light.render_serial(fr, lc, base.with_look(art.gouache().with_brush(art.Brush.new().with_size(40.0, 12.0).with_fine_size(18.0, 6.0).with_contrast(2.4, 1.2))))
+    // the number of changes along the rows of the wall: finer strokes change more often
+    assert changes(fine, 64, 48) > changes(coarse, 64, 48)
+}

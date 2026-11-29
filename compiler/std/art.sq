@@ -746,21 +746,25 @@ out.push((i,b))
 }
 out
 }
-// The pictures from the pieces of `parts` (the bands of the jobs one after another).
-fn batch_gather(jobs:List[art.Job],cuts:List[Int],parts:List[Buf[F64]])->List[art.Hi]{
-var out:List[art.Hi]=[]
+// Where the bands of each job start in the list of all the bands (`cuts` bands for each job), and the end.
+fn batch_starts(cuts:List[Int])->List[Int]{
+var out:List[Int]=[0]
 var at=0
-for i in 0..jobs.len(){
-var mine:List[Buf[F64]]=[]
-for b in 0..cuts[i]{
-mine.push(parts[at+b])
-}
-at+=cuts[i]
-let w=jobs[i].cam.w*art.SS
-let h=jobs[i].cam.h*art.SS
-out.push(art.Hi{cam:jobs[i].cam,w:w,h:h,data:art.gather(mine,w*h*12)})
+for c in cuts{
+at+=c
+out.push(at)
 }
 out
+}
+// The picture of job `i` from its bands.
+fn hi_of(jobs:List[art.Job],starts:List[Int],parts:List[Buf[F64]],i:Int)->art.Hi{
+var mine:List[Buf[F64]]=[]
+for b in starts[i]..starts[i+1]{
+mine.push(parts[b])
+}
+let w=jobs[i].cam.w*art.SS
+let h=jobs[i].cam.h*art.SS
+art.Hi{cam:jobs[i].cam,w:w,h:h,data:art.gather(mine,w*h*12)}
 }
 /// The pictures of many jobs (`art.job(cam, surfels)`: a camera and the surfels it looks at each, the cameras may differ in direction, yaw,
 /// frame and everything else) in one call, `render` for each one in the order of `jobs`, with the materials `mats` shared: the projection
@@ -774,7 +778,8 @@ cuts.push(art.bands_of(d.h))
 }
 let pairs=art.batch_pairs(cuts)
 let parts=pairs.par_map(|p|art.band_discs(discs[p.0],p.1))
-art.batch_gather(jobs,cuts,parts)
+let starts=art.batch_starts(cuts)
+art.indices(jobs.len()).par_map(|i|art.hi_of(jobs,starts,parts,i))
 }
 /// `render_batch` on one thread, the same bytes.
 pub fn render_batch_serial(jobs:List[art.Job],mats:art.Materials)->List[art.Hi]{
@@ -785,7 +790,8 @@ cuts.push(art.bands_of(d.h))
 }
 let pairs=art.batch_pairs(cuts)
 let parts=pairs.map(|p|art.band_discs(discs[p.0],p.1))
-art.batch_gather(jobs,cuts,parts)
+let starts=art.batch_starts(cuts)
+art.indices(jobs.len()).map(|i|art.hi_of(jobs,starts,parts,i))
 }
 // ---- triangles: the mesh
 struct Tris{
@@ -1067,6 +1073,93 @@ q+=1
 art.Sprite{cam:cam,w:w,h:h,albedo:alb,normal:nrm,depth:dep,ao:ao,sky:sky,emissive:em,id:id,coverage:cov}
 }
 // ---- the looks
+/// The brush of the gouache look: the strokes that break the edges of its tones, laid on the object in world space (so a sprite from
+/// another direction keeps them), and its edge rules. `art.Brush.new()` is the brush the look has always had; `Look.with_brush` gives a
+/// look another. `std.light` reads the same options (a `light.Scene` takes them from its `look`), and the baker and the light pass lay the
+/// same strokes. Two octaves of lattice noise along the stroke's axes: the strokes are `length` by `width` art pixels, a finer octave
+/// `fine_length` by `fine_width` laid over them.
+pub struct Brush{
+// The size of a stroke in art pixels along and across its direction (14 by 3.5), at least 0.5.
+pub length:Float
+pub width:Float
+// The size of the finer octave (6 by 1.5), at least 0.5.
+pub fine_length:Float
+pub fine_width:Float
+// The direction of the strokes on the surface: the axis of `length` is `(dir_x, dir_y)` in the plane the surface is flattened to
+// (0.84, 0.54, about 33 degrees; the numbers need not be a unit vector, their length stretches the strokes' scale a little).
+pub dir_x:Float
+pub dir_y:Float
+// The weights of the two octaves in tenths (7 and 3: their sum, 10, is the full contrast). The finer the octave weighs the more the strokes
+// are broken up; 10 and 0 are smooth long strokes, 0 and 10 only the fine ones.
+pub body:Int
+pub fine:Int
+// How much the strokes are stretched around the middle of the noise (2.4), `strength` how far they move the band edges of the tone
+// (0.55 of a tone at full stroke; 0 is no strokes, the tones' edges are those of the light alone).
+pub gain:Float
+pub strength:Float
+// Whether the edge rules are on (the dark seam on a silhouette and against the ground, the warm edge of what is nearer and the cool one
+// of what is behind); off leaves the plain ramp.
+pub edges:Bool
+}
+impl art.Brush{
+/// The brush of today's gouache: strokes 14 by 3.5 pixels at 33 degrees with a finer octave of 6 by 1.5, weights 7 and 3 tenths, gain
+/// 2.4, strength 0.55, edge rules on.
+pub fn new()->art.Brush{
+art.Brush{length:14.0,width:3.5,fine_length:6.0,fine_width:1.5,dir_x:0.84,dir_y:0.54,body:7,fine:3,gain:2.4,strength:0.55,edges:true}
+}
+/// The same brush with strokes `length` by `width` pixels; the fine octave keeps its size.
+pub fn with_size(self,length:Float,width:Float)->art.Brush
+requires length>=0.5 and width>=0.5
+{
+var b=self
+b.length=length
+b.width=width
+b
+}
+/// The same brush with a fine octave of `length` by `width` pixels.
+pub fn with_fine_size(self,length:Float,width:Float)->art.Brush
+requires length>=0.5 and width>=0.5
+{
+var b=self
+b.fine_length=length
+b.fine_width=width
+b
+}
+/// The same brush with strokes along `(x, y)` in the surface's plane.
+pub fn with_direction(self,x:Float,y:Float)->art.Brush{
+var b=self
+b.dir_x=x
+b.dir_y=y
+b
+}
+/// The same brush with strokes at `degrees` (the direction `(cos, sin)` of the angle, turning from the first surface axis toward the second).
+pub fn with_angle(self,degrees:Float)->art.Brush{
+let a=math.radians(degrees)
+self.with_direction(math.cos(a),math.sin(a))
+}
+/// The same brush with octave weights `body` and `fine` in tenths (not below 0).
+pub fn with_weights(self,body:Int,fine:Int)->art.Brush
+requires body>=0 and fine>=0
+{
+var b=self
+b.body=body
+b.fine=fine
+b
+}
+/// The same brush with the noise stretched by `gain` and the band edges moved by `strength` of a tone.
+pub fn with_contrast(self,gain:Float,strength:Float)->art.Brush{
+var b=self
+b.gain=gain
+b.strength=strength
+b
+}
+/// The same brush with the edge rules on or off.
+pub fn with_edges(self,on:Bool)->art.Brush{
+var b=self
+b.edges=on
+b
+}
+}
 /// A look: what turns the picture's samples into art pixels. Make one with `art.pixel(palette)` or `art.gouache()`.
 pub struct Look{
 pub kind:Int
@@ -1074,24 +1167,25 @@ pub palette:art.Palette
 pub light:art.Light
 pub paper:Bool
 pub seed:Int
+pub brush:art.Brush
 }
 /// Pixel art: for each art pixel, each solid sample of the 2x2 block picks a palette colour by `pick`, the colour most samples
 /// agree on wins (the first on a tie), and a pixel on the silhouette takes the palette colour nearest a darker shade of its own.
 /// A pixel with fewer than 2 solid samples is empty.
 pub fn pixel(palette:art.Palette)->art.Look{
-art.Look{kind:0,palette:palette,light:art.light(),paper:false,seed:1}
+art.Look{kind:0,palette:palette,light:art.light(),paper:false,seed:1,brush:art.Brush.new()}
 }
 /// Gouache: a five-tone ramp per material (shadows lean violet, light leans warm), the tone chosen by the light with its edges
 /// broken by brush strokes laid in world space, a dark seam on the silhouette and where a thing meets the ground, a warm
 /// edge where a surface is nearer than the one up or to the left of it and a cool one where it is behind; `with_paper` adds
 /// the chalky finish.
 pub fn gouache()->art.Look{
-art.Look{kind:1,palette:art.palette_default(),light:art.light(),paper:true,seed:1}
+art.Look{kind:1,palette:art.palette_default(),light:art.light(),paper:true,seed:1,brush:art.Brush.new()}
 }
 /// No look: the albedo plane holds the surface's own colour, no light baked and no palette, for `std.light` (A8) to light and to give the look
 /// at run time. Coverage, depth, normals and the other planes are those of the other looks.
 pub fn flat()->art.Look{
-art.Look{kind:2,palette:art.palette_default(),light:art.light(),paper:false,seed:1}
+art.Look{kind:2,palette:art.palette_default(),light:art.light(),paper:false,seed:1,brush:art.Brush.new()}
 }
 impl art.Look{
 /// The same look lit by `l`.
@@ -1104,6 +1198,13 @@ k
 pub fn with_paper(self,on:Bool)->art.Look{
 var k=self
 k.paper=on
+k
+}
+/// The same look with another brush (the gouache's strokes and edge rules, see `art.Brush`; the other looks ignore it). The default is
+/// `art.Brush.new()`, which gives the picture the look had before the brush had options.
+pub fn with_brush(self,b:art.Brush)->art.Look{
+var k=self
+k.brush=b
 k
 }
 /// The same look with another seed for the brush strokes and the paper.
@@ -1192,8 +1293,12 @@ art.lerp3(art.v3(c.x*1.12,c.y*1.12,c.z*1.12),art.WARM,0.24)
 }
 /// The brush: a number about -0.2 to 1.2 that varies in strokes (long and thin, slanted) laid on a surface at world point `w`
 /// with normal `n`: the point is flattened along the axis the normal points most along, so a stroke stays where it is when the
-/// camera turns. `scale` (art pixels per metre) sets the size of a stroke to about 14 by 3.5 pixels.
+/// camera turns. `scale` (art pixels per metre) sets the size of a stroke to about 14 by 3.5 pixels. The brush of `art.Brush.new()`.
 pub fn brush(w:vec.Vec3,n:vec.Vec3,scale:Float,seed:Int)->Float{
+art.brush_with(art.Brush.new(),w,n,scale,seed)
+}
+/// `brush` with the strokes of `b` (`art.Brush`: their size, direction, weights and contrast; `edges` and `strength` are the look's).
+pub fn brush_with(k:art.Brush,w:vec.Vec3,n:vec.Vec3,scale:Float,seed:Int)->Float{
 let ax=art.ab(n.x)
 let ay=art.ab(n.y)
 let az=art.ab(n.z)
@@ -1208,10 +1313,10 @@ u=w.x
 v=w.y
 }
 }
-let a=(u*0.84+v*0.54)*scale
-let b=(-u*0.54+v*0.84)*scale
-let t=noise.value2(a/14.0,b/3.5,seed)*0.7+noise.value2(a/6.0+3.0,b/1.5+7.0,seed+1)*0.3
-(t-0.5)*2.4+0.5
+let a=(u*k.dir_x+v*k.dir_y)*scale
+let b=(-u*k.dir_y+v*k.dir_x)*scale
+let t=noise.value2(a/k.length,b/k.width,seed)*(k.body.to[Float]()/10.0)+noise.value2(a/k.fine_length+3.0,b/k.fine_width+7.0,seed+1)*(k.fine.to[Float]()/10.0)
+(t-0.5)*k.gain+0.5
 }
 fn flat_band(hi:art.Hi,b:Int)->Buf[U8]{
 let w=hi.cam.w
@@ -1260,7 +1365,7 @@ let n=art.frag_n(hi,o)
 let base=art.frag_rgb(hi,o)
 let p=hi.cam.unproject((x*art.SS+k%art.SS).to[Float]()/2.0+0.25,(y*art.SS+k/art.SS).to[Float]()/2.0+0.25,hi.data[o])
 let l=art.tone_light(look.light,n,hi.data[o+7],hi.data[o+8])
-let band=art.cl(((l*4.4+0.2+(art.brush(p,n,hi.cam.scale,look.seed)-0.5)*0.55)).floor(),0.0,4.0).to[Int]()
+let band=art.cl(((l*4.4+0.2+(art.brush_with(look.brush,p,n,hi.cam.scale,look.seed)-0.5)*look.brush.strength)).floor(),0.0,4.0).to[Int]()
 let g=art.ramp(base,band)
 let e=hi.data[o+9]
 let c=art.v3(g.x*(1.0-e)+base.x*e*1.3,g.y*(1.0-e)+base.y*e*1.3,g.z*(1.0-e)+base.z*e*1.3)
@@ -1272,7 +1377,7 @@ rep=o
 }
 let inv=1.0/me.0.to[Float]()
 var c=art.v3(sum.x*inv,sum.y*inv,sum.z*inv)
-if not me.2{
+if look.brush.edges and not me.2{
 let u=art.cell(hi,x,y-1)
 let d=art.cell(hi,x,y+1)
 let l=art.cell(hi,x-1,y)
@@ -1338,19 +1443,13 @@ art.pixel_band(hi,look,b)
 art.gouache_band(hi,look,b)
 }
 }
-fn batch_sprites(his:List[art.Hi],parts:List[Buf[U8]])->List[art.Sprite]{
-var out:List[art.Sprite]=[]
-var at=0
-for hi in his{
-let nb=(hi.cam.h+art.ART_BAND-1)/art.ART_BAND
+// The sprite of picture `i` from its bands (`starts` as `batch_starts` of the cuts of the pictures).
+fn sprite_of(his:List[art.Hi],starts:List[Int],parts:List[Buf[U8]],i:Int)->art.Sprite{
 var mine:List[Buf[U8]]=[]
-for b in 0..nb{
-mine.push(parts[at+b])
+for b in starts[i]..starts[i+1]{
+mine.push(parts[b])
 }
-at+=nb
-out.push(art.unpack(hi.cam,mine))
-}
-out
+art.unpack(his[i].cam,mine)
 }
 fn look_cuts(his:List[art.Hi])->List[Int]{
 var cuts:List[Int]=[]
@@ -1361,19 +1460,57 @@ cuts
 }
 /// The sprites of many jobs in one call: `bake` of each in the order of `jobs`, in the same `look` and with the same `mats`, the pictures
 /// (`render_batch`) and then the look over the bands of all of them together, on all cores. The bytes are those of `bake` of each job,
-/// whatever the number of threads and the size of the batch (a batch of one is `bake`).
+/// whatever the number of threads and the size of the batch (a batch of one is `bake`). The pictures of a job take `w * h * 384` bytes
+/// until its look is made (twice the art resolution): a batch is baked in runs of jobs whose pictures together stay under 64 MiB (one
+/// job at least), so the memory of a batch does not grow with its length.
 pub fn bake_batch(jobs:List[art.Job],mats:art.Materials,look:art.Look)->List[art.Sprite]!async{
-let his=art.render_batch(jobs,mats)
-let pairs=art.batch_pairs(art.look_cuts(his))
+var out:List[art.Sprite]=[]
+for run in art.batch_runs(jobs){
+let his=art.render_batch(run,mats)
+let cuts=art.look_cuts(his)
+let pairs=art.batch_pairs(cuts)
 let parts=pairs.par_map(|p|art.look_band(his[p.0],look,p.1))
-art.batch_sprites(his,parts)
+let starts=art.batch_starts(cuts)
+for sp in art.indices(his.len()).par_map(|i|art.sprite_of(his,starts,parts,i)){
+out.push(sp)
+}
+}
+out
 }
 /// `bake_batch` on one thread, the same bytes.
 pub fn bake_batch_serial(jobs:List[art.Job],mats:art.Materials,look:art.Look)->List[art.Sprite]{
-let his=art.render_batch_serial(jobs,mats)
-let pairs=art.batch_pairs(art.look_cuts(his))
+var out:List[art.Sprite]=[]
+for run in art.batch_runs(jobs){
+let his=art.render_batch_serial(run,mats)
+let cuts=art.look_cuts(his)
+let pairs=art.batch_pairs(cuts)
 let parts=pairs.map(|p|art.look_band(his[p.0],look,p.1))
-art.batch_sprites(his,parts)
+let starts=art.batch_starts(cuts)
+for sp in art.indices(his.len()).map(|i|art.sprite_of(his,starts,parts,i)){
+out.push(sp)
+}
+}
+out
+}
+// The jobs of a batch cut into runs of consecutive jobs whose pictures (`w * h * 384` bytes each) are at most 64 MiB together, a job alone if it is bigger.
+fn batch_runs(jobs:List[art.Job])->List[List[art.Job]]{
+var runs:List[List[art.Job]]=[]
+var cur:List[art.Job]=[]
+var bytes=0
+for j in jobs{
+let b=j.cam.w*art.SS*j.cam.h*art.SS*art.FRAG*8
+if not cur.is_empty() and bytes+b>67108864{
+runs.push(cur)
+cur=[]
+bytes=0
+}
+cur.push(j)
+bytes+=b
+}
+if not cur.is_empty(){
+runs.push(cur)
+}
+runs
 }
 /// The sprite of baked surfels seen from any yaw (degrees, see `camera_yaw`): `bake` with `cam.with_yaw(yaw)`. This is the exact view, a
 /// re-bake, not a blend of two directions: the same yaw gives the same bytes on every target and for any number of threads, `yaw` and
@@ -1419,8 +1556,12 @@ var frames:List[art.Sprite]=[]
 for o in objs{
 let sc=surf.Scene.new().add(o)
 let s=sc.surfels(cell,1).bake(sc)
+var jobs:List[art.Job]=[]
 for d in 0..cam.dirs{
-frames.push(art.bake(fc.facing(d),s,mats,look))
+jobs.push(art.job(fc.facing(d),s))
+}
+for sp in art.bake_batch(jobs,mats,look){
+frames.push(sp)
 }
 }
 art.Sheet{dirs:cam.dirs,poses:poses.len(),w:fc.w,h:fc.h,frames:frames}

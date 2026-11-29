@@ -1262,3 +1262,85 @@ fn the_text_pictures_are_the_golden_files() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---- the art needs C30 to C33 (5.12o to 5.12r): free yaw, places between pixels, batches and the options of the gouache brush. `src/free_main.sq` prints the
+// lines of `src/free_lines.sq` (`expected_free.txt`, recorded from the native run and held equal on the interpreter, on `wasm` and for every number of threads);
+// `src/free_png.sq` writes the pictures `golden/free_*.png`; the properties are `src/free_props.sq` (and the brush options in the cache's random walk of
+// `src/light_props.sq`).
+
+fn assert_free(out: &str, what: &str) {
+    let want = lines_of("expected_free.txt");
+    assert_eq!(out.lines().collect::<Vec<_>>(), want.iter().map(String::as_str).collect::<Vec<_>>(), "{what}: the free-yaw, sub-pixel, batch and brush lines differ from the reference");
+}
+
+#[test]
+fn the_free_properties_hold() {
+    let dir = package("art-free-props");
+    let o = common::siq_in(&dir, &["test", "src/free_props.sq", "--jobs", "4"]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
+    assert!(o.stdout.contains(" passed, 0 failed"), "{}", o.stdout);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_free_lines_are_the_same_on_the_interpreter() {
+    let dir = package("art-free-interp");
+    let o = common::siq_in(&dir, &["run", "src/free_main.sq"]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""));
+    assert_free(&o.stdout, "interpreter");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn the_free_lines_are_the_same_natively_for_every_number_of_threads() {
+    let dir = package("art-free-native");
+    let exe = dir.join(if cfg!(windows) { "freem.exe" } else { "freem" });
+    let o = common::siq_in(&dir, &["build", "src/free_main.sq", "-o", &exe.to_string_lossy(), "--check-leaks"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    for threads in ["1", "2", "8"] {
+        let ran = common::output_within(Command::new(&exe).env("SIQ_THREADS", threads)).unwrap();
+        assert_eq!((ran.status.code(), String::from_utf8_lossy(&ran.stderr).into_owned()), (Some(0), String::new()), "{threads} threads");
+        assert_free(&common::text(&ran.stdout), &format!("native, {threads} threads"));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_free_lines_are_the_same_on_wasm() {
+    let dir = package("art-free-wasm");
+    let module = dir.join("freem.wasm");
+    let o = common::siq_in(&dir, &["build", "src/free_main.sq", "--target", "wasm", "-o", &module.to_string_lossy(), "--check-leaks"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    match runtime() {
+        None => eprintln!("skipped: no WASI runtime (wasmtime or node)"),
+        Some(cmd) => {
+            let ran = Command::new(&cmd[0]).args(&cmd[1..]).arg(&module).output().unwrap();
+            assert_eq!((ran.status.code(), common::text(&ran.stderr)), (Some(0), String::new()));
+            assert_free(&common::text(&ran.stdout), "wasm");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The figure at twelve yaws in both looks, in gouache with ten brushes, and a cel drawn between pixels are the golden PNGs `tests/art/golden/free_*.png` byte for byte,
+/// whatever the number of threads. `siq run src/free_png.sq -- DIR/` in `tests/art` writes them; an update is a decision, reviewed as an image.
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn the_free_pictures_are_the_golden_files() {
+    let dir = package("art-free-png");
+    let exe = dir.join(if cfg!(windows) { "freep.exe" } else { "freep" });
+    let o = common::siq_in(&dir, &["build", "src/free_png.sq", "-o", &exe.to_string_lossy(), "--check-leaks"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    for threads in ["1", "2", "8"] {
+        let out = dir.join(format!("out-{threads}"));
+        std::fs::create_dir_all(&out).unwrap();
+        let ran = common::output_within(Command::new(&exe).arg(format!("{}/", out.to_string_lossy())).env("SIQ_THREADS", threads)).unwrap();
+        assert_eq!((ran.status.code(), String::from_utf8_lossy(&ran.stderr).into_owned()), (Some(0), String::new()), "{threads} threads");
+        for name in ["free_yaw_pixel.png", "free_yaw_gouache.png", "free_brush.png", "free_sub.png"] {
+            let want = std::fs::read(common::root().join("compiler/tests/art/golden").join(name)).unwrap();
+            assert!(std::fs::read(out.join(name)).unwrap() == want, "{name} of {threads} threads is not the golden file");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
