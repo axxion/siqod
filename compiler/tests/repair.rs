@@ -202,3 +202,34 @@ fn a_variant_in_a_type_position_becomes_its_enum() {
     let codes = common::codes(&text);
     assert!(codes.iter().all(|c| !c.starts_with("E")), "{codes:?}");
 }
+
+/// A declared return type that the body contradicts (6.2d7): when every return site finds the same other type and the program with that
+/// declaration has fewer errors, `fix --all` (never `fix`) writes the type the body returns; a body that disagrees with its callers
+/// gets no such patch.
+#[test]
+fn a_declared_return_type_that_the_body_contradicts() {
+    let src = "fn shout(w:Str)->Int{\nif w.is_empty(){\nreturn w\n}\nw.upper()+\"!\"\n}\nprint(shout(\"hi\"))\n";
+    let (text, _) = fixed(src, false);
+    assert!(text.contains("->Int"), "a safe fix changed a guess:\n{text}");
+    let (text, said) = fixed(src, true);
+    assert!(text.contains("fn shout(w:Str)->Str{") && !text.contains(".int()"), "{text}\n{said}");
+    assert_eq!(common::interp(&text).unwrap(), "HI!\n");
+    let callers = "fn size(w:Str)->Int{\nw.upper()\n}\nprint(size(\"ab\")+1)\n";
+    let d = common::check_json(callers);
+    assert!(d.iter().all(|d| !format!("{d:?}").contains("the body returns")), "{d:?}");
+}
+
+/// `True`, `False` and `None` are `true`, `false` and `none`, and `=` where an `if` condition ends is `==`, a guess.
+#[test]
+fn literals_of_other_languages_and_assignment_in_a_condition() {
+    let src = "var ok=True\nif ok{\nprint(\"yes\")\n}\n";
+    let (text, said) = fixed(src, false);
+    assert!(text.contains("var ok=true"), "{text}\n{said}");
+    assert_eq!(common::interp(&text).unwrap(), "yes\n");
+    let cond = "let n=3\nif n=3{\nprint(\"three\")\n}\n";
+    let (text, _) = fixed(cond, false);
+    assert!(text.contains("if n=3{"), "a safe fix changed a guess:\n{text}");
+    let (text, said) = fixed(cond, true);
+    assert!(text.contains("if n==3{"), "{text}\n{said}");
+    assert_eq!(common::interp(&text).unwrap(), "three\n");
+}

@@ -80,6 +80,117 @@ return diags
 }
 parser.with_patch(diags,found.patches[best],(best==0 and found.safe)or(zero==1 and best_n==0))
 }
+/// The declared return type that the body contradicts (6.2d7). A function whose `E0400` findings, all inside its body, expect the declared
+/// return type and all find the same other type (`fn f()->Int` that returns text) is as likely to have the wrong declaration as the
+/// wrong body: the patch `->Str` (a guess) is offered only when the program, checked again with it, has no errors left, and the body says it twice or a caller
+/// contradicts the declaration (one site and callers that do not mind is a coin toss). The findings of the return sites lose their own conversions (`.int()`), which would make the body say what
+/// the declaration said. At most 6 functions are tried (each is a check of the program), in files up to 100,000 bytes.
+pub fn refine_returns(text:Str,items:List[ast.Item],found:List[diag.Diag],stddir:Str)->List[diag.Diag]!fs{
+if text.byte_len()>100000 or not found.any(|d|d.code=="E0400"and not d.warning){
+return found
+}
+var fns:List[ast.FnDecl]=[]
+for it in items{
+match it.kind{
+Fn(f)=>{
+fns.push(f)
+}
+Impl(im)=>{
+for sub in im.items{
+match sub.kind{
+Fn(f)=>{
+fns.push(f)
+}
+_=>{}
+}
+}
+}
+_=>{}
+}
+}
+let before=found.filter(|d|not d.warning).len()
+var out=found
+var tried=0
+for f in fns{
+if tried>=6{
+break
+}
+let rt=match f.ret{
+some(t)=>t
+none=>continue
+}
+let body=match f.body{
+some(b)=>b
+none=>continue
+}
+let want=text.byte_slice(rt.span.lo,rt.span.hi).replace(" ","")
+var at:List[Int]=[]
+var ty=""
+var agree=true
+for k in 0..out.len(){
+let d=out[k]
+if d.warning or d.code!="E0400"or d.lo<body.span.lo or d.hi>body.span.hi{
+continue
+}
+let parts=d.msg.split("`")
+if parts.len()!=5 or parts[0]!="mismatched types: expected "or parts[1]!=want{
+continue
+}
+let got=if parts[3]=="\{integer}"{"Int"}else if parts[3]=="\{float}"{"Float"}else{parts[3]}
+if at.is_empty(){
+ty=got
+}else if got!=ty{
+agree=false
+}
+at.push(k)
+}
+let numbers=["Int","Float","I8","I16","I32","I64","U8","U16","U32","U64","F32","F64","Usize"]
+// A number for a number, or a value where an `Opt` or `Res` is wanted, has its own patch (the conversion, the wrapper): those are the likelier repair.
+if numbers.contains(want)and numbers.contains(ty)or want.starts_with("Opt[")or want.starts_with("Res["){
+continue
+}
+if at.is_empty()or not agree or ty=="()"or ty=="_"or ty==want or ty.contains("\{")or ty.contains("_]"){
+continue
+}
+tried+=1
+let patched="{text.byte_slice(0, rt.span.lo)}{ty}{text.byte_slice(rt.span.hi, text.byte_len())}"
+let parsed=parser.parse_text(patched,0,patched.byte_len(),[])
+if diag.has_syntax_errors(parsed.1){
+continue
+}
+var left=1000000
+match lower.check_items(parsed.0.items,patched,stddir,parsed.1){
+ok(c)=>left=c.found.filter(|d|not d.warning).len()
+err(_)=>{}
+}
+if left>0{
+continue
+}
+// One return site and callers that do not mind is a coin toss between the declaration and the body (`fn f(a:Int)->Str{a}` read by
+// `print`): the patch needs a second site that finds the type, or an error at a caller that the patch removes.
+var sites:List[Int]=[]
+for k in at{
+if not sites.contains(out[k].lo){
+sites.push(out[k].lo)
+}
+}
+let outside=found.filter(|d|not d.warning and(d.lo<body.span.lo or d.hi>body.span.hi)).len()
+if sites.len()<2 and outside==0{
+continue
+}
+for k in at{
+var d=out[k]
+d.fixes=[]
+d.guess=false
+out.set(k,d)
+}
+var first=out[at[0]]
+first.guess_fix(rt.span.lo,rt.span.hi,ty)
+first.note("the body returns `{ty}`, not `{want}`: the declared return type is the likelier mistake (`siq fix --all` writes `{ty}`, and the program then checks)")
+out.set(at[0],first)
+}
+out
+}
 /// The diagnostics of the program that starts at `path` (the checks only: no lowering, no `comptime`), with the
 /// text they refer to.
 pub fn check_at(path:Str,stddir:Str,all:Bool)->Res[(List[diag.Diag],diag.Source),Str]!fs!net{
@@ -120,7 +231,7 @@ for d in package.bad_imports(parsed.0.items){
 found.push(d)
 }
 let c=lower.check_items(parsed.0.items,text,stddir,found)?
-ok((diag.sorted(c.found),source))
+ok((diag.sorted(refine_returns(text,parsed.0.items,c.found,stddir)),source))
 }
 }
 }
@@ -205,7 +316,7 @@ imports.push(d)
 }
 match lower.program_items_diag(parsed.0.items,text,source.parts,stddir,with_rc,with_comptime,passes,imports){
 ok(r)=>ok((r.0,r.1,source))
-err(ds)=>err(Failure{message:"",diags:ds,source:source})
+err(ds)=>err(Failure{message:"",diags:if lib{ds}else{refine_returns(text,parsed.0.items,ds,stddir)},source:source})
 }
 }
 }
