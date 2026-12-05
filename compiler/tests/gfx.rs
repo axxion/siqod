@@ -102,6 +102,9 @@ fn the_text_tests_hold() {
 #[test]
 fn the_bundled_font_is_the_font_file() {
     let ttf = std::fs::read(common::root().join("compiler/fonts/NotoSans-Regular-subset.ttf")).unwrap();
+    // The package of the text tests embeds its own copy (`comptime embed` reads inside its package, 7.3).
+    let copy = std::fs::read(common::root().join("compiler/tests/gfx/assets/NotoSans-Regular-subset.ttf")).unwrap();
+    assert!(copy == ttf, "compiler/tests/gfx/assets/NotoSans-Regular-subset.ttf is not compiler/fonts/NotoSans-Regular-subset.ttf");
     let text = std::fs::read_to_string(common::root().join("compiler/std/gfx_font.sq")).unwrap();
     let quoted = text.split('"').nth(1).unwrap();
     let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

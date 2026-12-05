@@ -539,6 +539,65 @@ fn embedded_files_belong_to_their_package() {
     let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
 }
 
+/// `comptime embed` reads the files of its own package alone (7.3, E0467): a dependency with `caps = []` cannot put a file
+/// of the machine that builds it into the program, by `..`, by an absolute path or by a drive, and what it may embed from
+/// inside its package (`../assets/..` from `src/`) is part of what the lock pins.
+#[test]
+fn embed_stays_inside_its_package() {
+    let app = "use std.io\nuse greet\n\npub fn main() !io {\n    io.print(\"{greet.leak()}\")\n}\n";
+    let lib = |path: &str| format!("pub fn leak() -> Int {{\n    let b = comptime embed(\"{path}\")\n    b.len()\n}}\n");
+    let pkg = with_dep("embed-out", "greet = { path = \"../libs/greet\" }", app, &lib("../../secret/key.txt"), GREET_EXTRA);
+    let libs = pkg.parent().unwrap().join("libs");
+    std::fs::create_dir_all(libs.join("secret")).unwrap();
+    std::fs::write(libs.join("secret/key.txt"), "0123456789").unwrap();
+    let both = |out: &Output| format!("{}{}", text(&out.stdout), text(&out.stderr));
+    // The probe: the file beside the dependency is outside it. It is refused, before and after `siq lock`.
+    assert!(siq(&pkg, &["lock"]).status.success());
+    let out = siq(&pkg, &["run"]);
+    assert!(!out.status.success(), "{}", both(&out));
+    assert!(both(&out).contains("error[E0467]"), "{}", both(&out));
+    assert!(both(&out).contains("`../../secret/key.txt` leaves the package directory"), "{}", both(&out));
+    assert!(!text(&out.stdout).contains("10"), "the file was read: {}", both(&out));
+    for (path, why) in [
+        ("/etc/hosts", "is an absolute path"),
+        ("\\\\\\\\host\\\\share\\\\x", "is an absolute path"),
+        ("C:/Windows/win.ini", "is an absolute path (a drive)"),
+        ("c:key.txt", "is an absolute path (a drive)"),
+        ("../k.txt:stream", "a `:`"),
+        ("...", "which Windows reads as another name"),
+        ("src/../../../x", "leaves the package directory"),
+    ] {
+        std::fs::write(libs.join("greet/src/lib.sq"), lib(path)).unwrap();
+        assert!(siq(&pkg, &["lock"]).status.success());
+        let out = siq(&pkg, &["run"]);
+        assert!(!out.status.success(), "{path}: {}", both(&out));
+        assert!(both(&out).contains("error[E0467]") && both(&out).contains(why), "{path}: {}", both(&out));
+    }
+    // A file of the package outside `src` is fine, `..` and all, and the lock pins its bytes.
+    std::fs::write(libs.join("greet/src/lib.sq"), lib("../assets/a.bin")).unwrap();
+    std::fs::create_dir_all(libs.join("greet/assets")).unwrap();
+    std::fs::write(libs.join("greet/assets/a.bin"), [1u8, 2, 3]).unwrap();
+    assert!(siq(&pkg, &["lock"]).status.success());
+    let out = siq(&pkg, &["run"]);
+    assert_eq!(text(&out.stdout), "3\n", "{}", both(&out));
+    std::fs::write(libs.join("greet/assets/a.bin"), [1u8, 2, 3, 4]).unwrap();
+    let out = siq(&pkg, &["run"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(both(&out).contains("dependency `greet` differs from siq.lock"), "{}", both(&out));
+    assert!(siq(&pkg, &["lock"]).status.success());
+    assert_eq!(text(&siq(&pkg, &["run"]).stdout), "4\n");
+    // The root package is held to the same: its own directory, not the one above.
+    std::fs::write(pkg.join("note.txt"), "12345").unwrap();
+    std::fs::write(pkg.parent().unwrap().join("outside.txt"), "1").unwrap();
+    let root = |path: &str| format!("use std.io\n\npub fn main() !io {{\n    let b = comptime embed(\"{path}\")\n    io.print(\"{{b.len()}}\")\n}}\n");
+    std::fs::write(pkg.join("src/main.sq"), root("../note.txt")).unwrap();
+    assert_eq!(text(&siq(&pkg, &["run"]).stdout), "5\n");
+    std::fs::write(pkg.join("src/main.sq"), root("../../outside.txt")).unwrap();
+    let out = siq(&pkg, &["run"]);
+    assert!(!out.status.success() && both(&out).contains("error[E0467]"), "{}", both(&out));
+    let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
+}
+
 #[test]
 fn the_lock_pins_dependencies_by_content() {
     let pkg = with_dep("lock", "greet = { path = \"../libs/greet\" }", GREET_APP, GREET_LIB, GREET_EXTRA);
