@@ -1,0 +1,70 @@
+# Topic: dyn (dynamic dispatch: `dyn Trait`)
+
+One value type for values of different types that share a trait: `List[dyn Shape]`, a registry of plugins, the components of an entity. Use a generic `[T: Shape]` when one call site has one type (static dispatch, no cost); use `dyn Shape` when a collection, a field or a result holds several.
+
+```siqod
+trait Shape: Show {
+    fn area(self) -> Float
+    fn scale(mut self, k: Float)
+    fn label(self) -> Str { "shape" }
+}
+struct Circle { r: Float }
+struct Rect { w: Float, h: Float }
+impl Show for Circle { fn show(self) -> Str { "circle {self.r}" } }
+impl Show for Rect { fn show(self) -> Str { "rect {self.w}x{self.h}" } }
+impl Shape for Circle {
+    fn area(self) -> Float { 3.0 * self.r * self.r }
+    fn scale(mut self, k: Float) { self.r = self.r * k }
+}
+impl Shape for Rect {
+    fn area(self) -> Float { self.w * self.h }
+    fn scale(mut self, k: Float) {
+        self.w = self.w * k
+        self.h = self.h * k
+    }
+    fn label(self) -> Str { "rect" }
+}
+
+fn main() {
+    var shapes: List[dyn Shape] = [Circle { r: 1.0 }.to[dyn Shape](), Rect { w: 2.0, h: 3.0 }.to[dyn Shape]()]
+    shapes[0].scale(2.0)
+    for s in shapes {
+        print("{s}: {s.label()} {s.area()}")
+    }
+}
+```
+
+## Making one
+
+- `x.to[dyn Shape]()` is the only way: written where the value is made, never implied. `let s: dyn Shape = Circle { r: 1.0 }` and `f(Circle { r: 1.0 })` for a `dyn Shape` parameter are `E0400`; the fix inserts `.to[dyn Shape]()` and `siq fix --all` applies it (also after the `E0301` fix that turns a trait written as a type, `s: Shape`, into `s: dyn Shape`).
+- `x` must implement the trait (`E0506`) and be `Send` (`E0509`: a generic `[T: Shape]` needs `[T: Shape + Send]` to be converted). A `dyn Child` converts to `dyn Base` when `trait Child: Base` (`E0507` otherwise); a `dyn` of the same trait stays as it is.
+- Another module's trait: `x.to[dyn shapes.Shape]()`, `List[dyn shapes.Shape]`.
+
+## What it is
+
+- A value, like every value: copying `let b = a` copies the reference, `b.scale(2.0)` never changes `a`. Nothing to free, no lifetimes, no `Box`, no `&`.
+- It implements the trait and its supertraits: call the methods, pass it to `[T: Shape]` generics, use `{s}` in text when `Shape: Show`. Default methods run, and the type's own override wins. It is `Send` (a task may return it, a channel may carry it, a `Shared` may hold it) and `Clone`.
+- Effects are the trait's: `fn put(self, s: Str) !io` makes `x.put(..)` perform `!io` in the caller. A method that waits (`!async`) waits like any other.
+- `mut self` changes the value it is called on (`shapes[i].scale(2.0)`, a `var`, a field, a `mut` parameter); `own self` takes it.
+- It is not `Eq`, `Ord`, `Hash`, `Json` or `Default`: `a == b`, `a < b` and a derive that needs them are `E0428` (two values of different types have nothing to compare, and nothing says which type to decode). Give the trait a method for it (`fn same_as(self, other: dyn Shape) -> Bool`, `fn id(self) -> Int`, `fn to_json(self) -> Str`). Library collections treat it like a struct without an impl of its own: `Set[dyn Shape]`, `Map[dyn Shape, V]`, `contains` and `sort` compare by the type first (the order the program first made each type a `dyn`; do not rely on it) and then by value.
+
+## Rules for the trait
+
+The trait of a `dyn` must be one whose methods can be called without knowing the type. Every `dyn Trait` written is checked; the error names the method.
+
+| Code | A method or the trait ... | Way out |
+|---|---|---|
+| `E0502` | has generic parameters (`trait Get[A]`, `fn map[U](self, f: ...)`, an effect variable) | make them concrete; a generic function `[T: Get[Int]]` for static dispatch |
+| `E0503` | has a function without `self` (`fn new() -> Int`) | take `self`, or move it to another trait |
+| `E0504` | mentions `Self` besides the receiver (`other: Self`, `-> Self`) | take `dyn Trait` or a plain type there |
+| `E0505` | has a supertrait other than `Show` and `Send` (`Eq`, `Ord`, `Hash`, `Clone`, `Default`, `Json`, operators, `Iter`, `Index`, `From`) | a method that does the job |
+
+A trait with a supertrait that is a user trait is fine when that one follows the rules too.
+
+## How it works (for the cost)
+
+The program is compiled whole with every generic instantiated, so the types that are made a `dyn Shape` are known at the end: `dyn Shape` is the enum with one variant per type, and each method is a function that switches on the variant and calls that type's method. There is no vtable and no pointer to follow, so it behaves the same on the interpreter, natively on every target, on wasm, at compile time (`comptime`) and on 1 or 8 threads, and `--check-leaks` sees nothing special. A call costs a switch: about 6 ns against 1 ns for an inlined static call and 11 ns for a closure (`bench/perf/dyn_calls.sq`). The code grows by one function per method of each trait used as `dyn`, with one arm per type; a trait that nothing converts costs nothing.
+
+## Not yet
+
+Generic traits (`dyn Iter[Int]`), two traits in one `dyn` (write `trait Both: A + B`), and `Eq`/`Ord`/`Hash`/`Json` of a `dyn` are errors with a way out, not crashes; `docs/tasks.md` 6.3b4a lists them.
