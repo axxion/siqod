@@ -54,7 +54,7 @@ Both are AI-written. Every claim below was treated as a hypothesis and checked a
 | Third applicability level: patches with placeholders | R1 | 7.10 (new) |
 | `Deque`, `Heap`, CBOR, zstd | R2 | 7.11 (new, joins 6.6) |
 | Benchmark method: fresh problems, repair@k with `siq fix`, accuracy per token, runtime efficiency, several model families | R1 | 7.12 (new; runs with the deferred 6.1b/6.1c/6.1d1/6.2a1) |
-| `dyn Trait` (static dispatch by default, explicit dynamic dispatch) | R2; `design.md` §traits promises it | 6.3b4a (queued) |
+| `dyn Trait` (static dispatch by default, explicit dynamic dispatch) | R2; `design.md` §traits promises it | 6.3b4a (done 2026-12-05, `siq topic dyn`) |
 | Proved contracts, `@nopanic` | R1, R2 | 6.5 |
 | Editions, `siq migrate` | R2 | 6.7 |
 | Release backend: better register allocation, inlining with loops, e-graph style rewrites | R1 | P.12, P.6d and the Performance section (not duplicated) |
