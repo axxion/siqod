@@ -26,7 +26,7 @@ pub const FEATURES: &[&str] = &[
     // patterns
     "match-enum", "match-opt", "match-int-lit", "match-str-lit", "match-guard", "res-match",
     // items
-    "generic-enum", "trait-impl-struct", "or-pattern", "method", "method-mut-self", "generic-fn", "generic-bound", "generic-struct", "trait-default", "const", "comptime", "comptime-reflect",
+    "generic-enum", "trait-impl-struct", "or-pattern", "method", "method-mut-self", "generic-fn", "generic-bound", "generic-struct", "trait-default", "dyn", "const", "comptime", "comptime-reflect",
     "derive-json",
     // closures and expressions
     "closure-capture", "closure-block", "underscore-closure", "if-expr", "power-op", "char", "radix", "float-fixed", "lines",
@@ -42,7 +42,7 @@ pub const FEATURES: &[&str] = &[
 ];
 
 /// What the generator does not make, and why: the item that counts it (`docs/tasks.md` 6.3b4).
-pub const NOT_GENERATED: &[(&str, &str)] = &[("dyn", "no value can be made: a concrete type does not convert to `dyn Trait` and nothing dispatches on it (6.3b4a)")];
+pub const NOT_GENERATED: &[(&str, &str)] = &[];
 
 pub struct Rng(u64);
 
@@ -290,6 +290,58 @@ self.repeat(abs(k)%3)
 }
 fn twice[T:Scale](x:T,k:Int)->T{
 x.scale(k).scale(2)
+}
+trait Wt{
+fn wt(self,k:Int)->Int
+fn bump(mut self,k:Int)
+fn twice_wt(self,k:Int)->Int{
+bnd(self.wt(k)*2)
+}
+}
+struct WA{
+v:Int
+}
+struct WB{
+v:Int
+w:Str
+}
+impl Wt for WA{
+fn wt(self,k:Int)->Int{
+bnd(self.v+k)
+}
+fn bump(mut self,k:Int){
+self.v=bnd(self.v+k)
+}
+}
+impl Wt for WB{
+fn wt(self,k:Int)->Int{
+bnd(self.v*2+self.w.len()+k)
+}
+fn bump(mut self,k:Int){
+self.v=bnd(self.v-k)
+self.w=self.w.repeat(abs(k)%3)
+}
+fn twice_wt(self,k:Int)->Int{
+bnd(self.v+k)
+}
+}
+fn dyn_mix(xs:List[Int],k:Int)->Int{
+var ws:List[dyn Wt]=[]
+for x in xs{
+if x%2==0{
+ws.push(WA{v:x}.to[dyn Wt]())
+}else{
+ws.push(WB{v:x,w:"ab"}.to[dyn Wt]())
+}
+}
+var t=0
+var i=0
+while i<ws.len(){
+ws[i].bump(k)
+t=bnd(t+ws[i].wt(k)+ws[i].twice_wt(1))
+i+=1
+}
+t
 }
 @derive(Eq,Show)
 struct Box[T]{
@@ -1369,7 +1421,7 @@ impl Gen {
         if self.simd && self.chance(1, 4) {
             return self.simd_int(d - 1, sc);
         }
-        match self.rng.below(24) {
+        match self.rng.below(25) {
             0 => {
                 self.mark("set-len");
                 format!("{}.len()", self.set_expr(d - 1, sc))
@@ -1464,6 +1516,10 @@ impl Gen {
             22 => {
                 self.mark("opt-combinators");
                 format!("{}.map_or(-1,|q|bnd(q*2))", self.opt_expr(d - 1, sc))
+            }
+            23 => {
+                self.mark("dyn");
+                format!("dyn_mix({},{})", self.ints_expr(d - 1, sc), self.int_expr(d - 1, sc))
             }
             _ => {
                 self.mark("opt-combinators");
