@@ -1,6 +1,6 @@
 # Topic: math
 
-`std.math` (floats), `std.vec` (vectors, matrices, quaternions), `std.vec32` (the same over `F32`) and `std.noise` (`siq topic noise`). Deterministic: only `+ - * /`, `sqrt` and fixed algorithms, never a C library, so every result is the same bits on the interpreter, every native target and `wasm` (a world generated from a seed is the same world everywhere). `Float`, and `F32` (below); `NaN` has no fixed sign or payload.
+`std.math` (floats), `std.vec` (vectors, matrices, quaternions), `std.vec32` (the same over `F32`) and `std.noise` (`siq topic noise`). Deterministic: only `+ - * /`, `sqrt` and fixed algorithms, never a C library, so every result is the same bits on the interpreter, every native target and `wasm` (a world generated from a seed is the same world everywhere). `Float`, and `F32` (below); a `NaN` reads as one pattern (`bits()` is `0x7FF8000000000000`, `F32` `0x7FC00000`). `<` and `==` are IEEE (a `NaN` is unordered); `sort`, `min`, `max`, `cmp` and the keys of `Map`/`Set` use totalOrder: `-inf < -0.0 < 0.0 < inf < NaN`, a `NaN` equal to a `NaN`.
 
 ```siqod run
 print(math.sin(1.0))

@@ -881,7 +881,7 @@ fn hash_maps_and_sets() {
     let out = same("hash-maps", include_str!("lib/hash_maps.sq"));
     assert_eq!(
         out,
-        "0 0 0 0 0\n337 2000 6 w0 true\n77 1509 true\n20 true false true 19\n5 2 2 1 true\n12 true false\n40 true true true\n12 5 3 12\n200 2 1\n300 100 true 897 1 true 6\n301 7 34 100 102 301 100 102\n300 299 200 1 300 250 299 true false 299\n100 true 399 121 11 121\n3 3 2 1\n334 v999 true 3 v6 v9\n0 true 0\n"
+        "0 0 0 0 0\n337 2000 6 w0 true\n77 1509 true\n20 true false true 19\n5 2 2 1 true\n12 true false\n41 true true true\n12 5 3 12\n200 2 1\n300 100 true 897 1 true 6\n301 7 34 100 102 301 100 102\n300 299 200 1 300 250 299 true false 299\n100 true 399 121 11 121\n3 3 2 1\n334 v999 true 3 v6 v9\n0 true 0\n"
     );
 }
 
