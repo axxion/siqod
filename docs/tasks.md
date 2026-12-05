@@ -530,6 +530,26 @@ The vision is a claim to be measured, not asserted (audit of 2026-11-15): that m
   - [x] 6.8c Trust: `fs.read_text` on a file that is not UTF-8 is `Err(Other(path, "not valid UTF-8"))` (6.3c4), `net` reads and `env` give Latin-1 text, an expression whose type nothing decides is E0489 (6.3b1), nesting and chains beyond a limit are E0114 (6.3c1)
   - [x] 6.8d `Str.split`, `find`, `contains`, `replace` and `Bytes.find` build for `--target wasm` (6.3b3): the loop of bytes is compiled there, SIMD everywhere else
 
+## Phase 7: full capacity (from the 2026-12-05 audit, `docs/capacity-audit.md`)
+
+- [ ] 7.1 Canonical NaN on every target: every float operation that yields a NaN gives the one pattern `0x7FF8000000000000` (and `0x7FC00000` for `F32`) on the interpreter, x86-64, arm64, riscv64 and wasm. Found by a probe: `(0.0/0.0).bits()` is `-2251799813685248` on x86-64 and `9221120237041090560` on linux-arm64. Cost measured on the float benches before and after
+- [ ] 7.2 A total order for floats: `sort`, `min`, `max`, `binary_search` and keys of `OrdMap`/`Set` of `Float`/`F32` follow IEEE 754 totalOrder (`-NaN < -inf < ... < -0.0 < 0.0 < ... < inf < NaN`). Found by a probe: `[3.0, NaN, -0.0, 0.0, -1.0].sort()` gives `[3.0, NaN, -1.0, -0.0, 0.0]`
+- [ ] 7.3 `comptime embed` stays inside its package: a path that leaves the package directory (`..`, absolute, a link) is an error, and every embedded file is hashed into `siq.lock`. Found by a probe: a dependency with `caps = []` embedded `../../secret/key.txt`
+- [ ] 7.4 `!proc` grants name the executables a dependency may start (`caps = [{ proc = ["git"] }]`); a start of another program fails
+- [ ] 7.5 `fuzz` blocks and `siq fuzz`: edge-coverage instrumentation in the compiler, input shrinking, a corpus kept beside the tests, failures as regression tests; deterministic with a seed (`design.md` tests `[open]`)
+- [ ] 7.6 `std.slotmap`: a generational arena (`SlotMap[T]`, `SecondaryMap[T]`, handles with index and generation, ABA-safe, O(1) insert/get/remove) for graphs, scene trees and ECS
+- [ ] 7.7 Bounded freeing for real-time code: measure the pause of dropping a large tree in a frame or audio callback first; if it matters, a deferred-drop queue drained a bounded amount per allocation or per frame
+- [ ] 7.8 Deterministic simulation (`siq test --sim`): one seed drives `fs`, `net`, `time`, `rand` and the scheduler, with injected faults (lost and reordered packets, partitions, disk errors, clock skew); a failing seed replays exactly
+- [ ] 7.9 Negative effect bounds outside `freestanding`: a function, closure type or block can require no allocation and no panic (frame loops, audio callbacks, interrupt handlers), checked at compile time; ties to 4.1f/4.1g
+- [ ] 7.10 A third applicability level for fixes: a patch with named placeholders (`"safe": false`, `"holes": [...]`) for the model to fill, between a safe patch and none
+- [ ] 7.11 Collections and formats for 6.6: `Deque`, `Heap` (priority queue), CBOR, zstd decode
+- [ ] 7.12 Benchmark method for the model runs (with 6.1b/6.1c/6.1d1/6.2a1): fresh problems, pass@1 and repair@k with `siq fix`, accuracy per prompt+answer token, runtime of the produced code, several model families
+- [ ] 7.13 SBOM and an audit report of dependencies, licences and granted capabilities (`siq audit`), with R.5
+- [ ] 7.14 Horizon: correctly rounded `std.math` (accuracy; identity across targets already holds with the fixed algorithms)
+- [ ] 7.15 Horizon: wider SIMD (AVX2, NEON, SVE, RVV) and runtime selection of the fastest kernel
+- [ ] 7.16 Horizon: `F16`, `BF16`, quantised integers, tensor views and matrix-multiply kernels
+- [ ] 7.17 Horizon: content-addressed definitions and `siq refactor` (one patch across a package for a changed signature)
+
 ## Log
 
 - **1.2** Lexer with newline-sensitive statement ends, string interpolation, error recovery; recursive-descent parser covering the full syntax. Common mistakes (`&&`, `;`, chained comparisons) carry fixes.
