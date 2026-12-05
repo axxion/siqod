@@ -400,17 +400,16 @@ fn command_line(dir: &Path, args: &[&str]) -> String {
     }
 }
 
-/// `check`, `fix`, `ctx`, `api`, `query`, `explain` and `topic` are answered by the server itself (6.2c2): it is
-/// started with a compiler that does not exist, they still answer, and what they say is what the command line
-/// prints, byte for byte, for good input and for bad.
+/// `check`, `fix`, `ctx`, `api`, `query`, `explain` and `topic` say what the command line prints, byte for byte, for good
+/// input and for bad (6.2c2; since 6.2c4 the ones that read a program run in a child, the others in the server).
 #[test]
-fn the_tools_that_need_no_child_answer_as_the_command_line_does() {
+fn the_tools_answer_as_the_command_line_does() {
     let dir = common::scratch("mcp-inproc");
     let shapes = dir.join("shapes.sq");
     std::fs::write(&shapes, "/// Twice.\npub fn twice(x:Int)->Int{\nx*2\n}\npub fn use_it()->Int{\ntwice(3)\n}\ntest\"twice\"{\nassert twice(2)==4\n}\n").unwrap();
     let p = shapes.to_string_lossy().replace('\\', "/");
     let missing = dir.join("missing.sq").to_string_lossy().replace('\\', "/");
-    let mut c = Client::start_with(None, &[], Some("there-is-no-siq-here"));
+    let mut c = Client::start(None);
     // A program given as text: the diagnostics name `main.sq`, as the command does in the program's directory.
     for (name, source) in [("broken", BROKEN), ("fixable", FIXABLE), ("fine", "print(1)\n"), ("two", "fn f()->Int{\n\"a\"\n}\nfn g()->Str{\n1\n}\nprint(f())")] {
         let work = dir.join(name);
@@ -478,9 +477,79 @@ fn the_tools_that_need_no_child_answer_as_the_command_line_does() {
     let (text, _) = c.tool("fix", &format!("{{\"path\":{}}}", json::str(&bp)));
     assert_eq!(text, format!("{bp}: 1 fix applied, 0 errors left\n"));
     assert!(std::fs::read_to_string(&broken).unwrap().contains("some(5)"));
-    // The tools that start the compiler still do, and say plainly that they could not.
-    let (text, failed) = c.tool("run", &format!("{{\"source\":{}}}", json::str("print(1)")));
-    assert!(!failed && text.contains("[exit status"), "a run with no compiler to start: {text}");
+    c.finish();
+}
+
+/// What needs no program needs no child (6.2c4): `topic`, `explain` and `api std.NAME` are answered by the server itself,
+/// also when the compiler it would start does not exist; the tools that start it say plainly that they could not.
+#[test]
+fn topic_explain_and_the_library_api_need_no_compiler_to_start() {
+    let dir = common::scratch("mcp-noexe");
+    let mut c = Client::start_with(None, &[], Some("there-is-no-siq-here"));
+    for (tool, args, cli) in [("topic", "{}", vec!["topic"]), ("topic", "{\"name\":\"net\"}", vec!["topic", "net"]), ("explain", "{\"code\":\"E0430\"}", vec!["explain", "E0430"]), ("api", "{\"target\":\"std.json\"}", vec!["api", "std.json"]), ("api", "{\"target\":\"std.nope\"}", vec!["api", "std.nope"])] {
+        let (text, failed) = c.tool(tool, args);
+        assert!(!failed, "{tool} {args}: {text}");
+        let want = command_line(&dir, &cli);
+        if want.len() <= 7000 {
+            assert_eq!(text, want, "{tool} {args}");
+        } else {
+            assert!(text.starts_with(&want[..2000]), "{tool} {args}");
+        }
+    }
+    let (text, _) = c.tool("run", &format!("{{\"source\":{}}}", json::str("print(1)")));
+    assert!(text.contains("[exit status") || text.contains("not recognized") || text.contains("not found"), "a run with no compiler to start: {text}");
+    let (text, _) = c.tool("check", &format!("{{\"source\":{}}}", json::str("print(1)")));
+    assert!(!text.trim().eq("ok"), "a check with no compiler to start must not say ok: {text}");
+    // The server is still there.
+    let (text, failed) = c.tool("explain", "{\"code\":\"E0430\"}");
+    assert!(!failed && text.contains("E0430"), "{text}");
+    c.finish();
+}
+
+/// A compiler that traps on its input (6.2c4) must not end the server: the language cannot catch a trap (a panic ends the
+/// process, also in a task), so the tools that read a program run the compiler in a child, and a child that stopped is
+/// answered as an error that says so. The compiler here is a program that does what a trapping one does: it stops
+/// with the status of a panic, whatever it is asked.
+#[test]
+fn a_compiler_that_traps_is_an_error_and_the_server_goes_on() {
+    let dir = common::scratch("mcp-trap");
+    std::fs::write(dir.join("trap.sq"), "fn pick(xs:List[Int],i:Int)->Int{\nxs[i]\n}\nfn main(){\nprint(\"about to trap\")\nprint(pick([1,2,3],args().len()+10))\n}\n").unwrap();
+    let exe = dir.join(if cfg!(windows) { "trap.exe" } else { "trap" });
+    let o = common::siq_in(&dir, &["build", "trap.sq", "-o", &exe.to_string_lossy()]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    let exe_s = exe.to_string_lossy().replace('\\', "/");
+    let shapes = dir.join("shapes.sq");
+    std::fs::write(&shapes, "pub fn twice(x:Int)->Int{\nx*2\n}\n").unwrap();
+    let p = shapes.to_string_lossy().replace('\\', "/");
+    let mut c = Client::start_with(None, &[], Some(&exe_s));
+    let calls: Vec<(&str, String)> = vec![
+        ("check", format!("{{\"source\":{}}}", json::str("print(1)"))),
+        ("check", format!("{{\"path\":{},\"format\":\"json\"}}", json::str(&p))),
+        ("fix", format!("{{\"source\":{}}}", json::str(FIXABLE))),
+        ("fix", format!("{{\"path\":{},\"all\":true}}", json::str(&p))),
+        ("ctx", format!("{{\"path\":{},\"symbol\":\"twice\"}}", json::str(&p))),
+        ("api", format!("{{\"target\":{}}}", json::str(&p))),
+        ("query", format!("{{\"kind\":\"callers\",\"path\":{},\"function\":\"twice\"}}", json::str(&p))),
+        ("query", format!("{{\"kind\":\"type\",\"position\":{}}}", json::str(&format!("{p}:2:1")))),
+    ];
+    // Twice round: the server that survived a trap survives the next one.
+    for round in 0..2 {
+        for (tool, args) in &calls {
+            let (text, failed) = c.tool(tool, args);
+            assert!(failed, "round {round}: {tool} {args} must be an error: {text}");
+            assert!(text.contains("the compiler stopped with status") && text.contains("the server is still running"), "{tool} {args}: {text}");
+            assert!(text.contains("about to trap"), "what the child wrote is kept: {text}");
+        }
+        // What needs no program is answered meanwhile.
+        let (text, failed) = c.tool("topic", "{}");
+        assert!(!failed && text.starts_with("# Siqod core"), "{text}");
+        let (text, failed) = c.tool("api", "{\"target\":\"std.math\"}");
+        assert!(!failed && text.contains("clamp"), "{text}");
+        let (text, failed) = c.tool("explain", "{\"code\":\"E0430\"}");
+        assert!(!failed && text.contains("E0430"), "{text}");
+    }
+    // The child's files are gone (`finish` demands an empty temporary directory), and the file `fix` was asked to change is as it was.
+    assert_eq!(std::fs::read_to_string(&shapes).unwrap(), "pub fn twice(x:Int)->Int{\nx*2\n}\n");
     c.finish();
 }
 
@@ -680,5 +749,72 @@ fn the_server_speaks_streamable_http() {
         let (status, _, _, _) = http(port, "POST", "/mcp", &[("Origin", origin)], init);
         assert_eq!(status, 200, "{origin}");
     }
+
+    // A connection that sends nothing (6.2c4) holds nobody else: before, `next` waited on it for ever. Two of them, one
+    // that began a request and one that did not, are open while others are served. (A call that starts a child holds the
+    // server's one thread until the child ends, so a ping that arrives meanwhile is answered after it, not before.)
+    let idle = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let mut half = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    half.write_all(b"POST /mcp HTTP/1.1\r\nHost: x\r\nContent-Length: 500\r\n\r\n{\"jsonrpc\"").unwrap();
+    let began = Instant::now();
+    for k in 0..3 {
+        let (status, _, body, _) = http(port, "POST", "/mcp", &[], &format!("{{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":\"ping\"}}", 100 + k));
+        assert!(status == 200 && body.contains("\"result\""), "{status} {body}");
+    }
+    assert!(began.elapsed() < Duration::from_secs(20), "served in {:?} with two silent connections open", began.elapsed());
+    let slow = format!("{{\"source\":{}}}", json::str("use std.time\ntime.sleep(time.Duration.from_millis(2000))\nprint(5)"));
+    let slow_call = call(40, "run", &slow);
+    let runner = std::thread::spawn(move || http(port, "POST", "/mcp", &[], &slow_call));
+    std::thread::sleep(Duration::from_millis(300));
+    let (status, _, body, _) = http(port, "POST", "/mcp", &[], "{\"jsonrpc\":\"2.0\",\"id\":41,\"method\":\"ping\"}");
+    assert!(status == 200 && body.contains("\"result\""), "{status} {body}");
+    let (status, _, body, _) = runner.join().unwrap();
+    assert!(status == 200 && body.contains("5"), "{status} {body}");
+    // Calls at the same time keep their files apart: each gets the answer of its own program.
+    let ids: Vec<usize> = (0..6).collect();
+    let wrong: Vec<String> = common::parallel(&ids, |i| {
+        let mut bad = String::new();
+        for k in 0..3 {
+            let want = i * 100 + k;
+            let (status, _, body, _) = http(port, "POST", "/mcp", &[], &call(200 + want as u32, "run", &format!("{{\"source\":{}}}", json::str(&format!("print({want})")))));
+            if status != 200 || !body.contains(&format!("\"text\":\"{want}\\n\"")) {
+                bad = format!("client {i} call {k}: wanted {want}, got {status} {body}");
+                break;
+            }
+        }
+        bad
+    })
+    .into_iter()
+    .filter(|w| !w.is_empty())
+    .collect();
+    assert!(wrong.is_empty(), "{wrong:?}");
+
+    // Keep-alive: one connection carries several requests (the answers are read by their length).
+    let mut kept = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    kept.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+    for id in 50..53 {
+        let body = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"ping\"}}");
+        kept.write_all(format!("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).unwrap();
+        let (status, answer) = read_response(&mut kept);
+        assert!(status == 200 && answer.contains(&format!("\"id\":{id}")), "request {id} on the kept connection: {status} {answer}");
+    }
+    drop((idle, half, kept));
     drop(guard);
+}
+
+/// One response from a connection that stays open: the status and the body, read by `Content-Length`.
+fn read_response(s: &mut std::net::TcpStream) -> (u16, String) {
+    let mut raw = vec![];
+    let mut byte = [0u8; 1];
+    while !raw.ends_with(b"\r\n\r\n") {
+        let n = s.read(&mut byte).expect("the connection stays open and answers");
+        assert!(n == 1, "the server closed the connection: {}", String::from_utf8_lossy(&raw));
+        raw.push(byte[0]);
+    }
+    let head = String::from_utf8_lossy(&raw).to_string();
+    let status: u16 = head.split(' ').nth(1).unwrap().parse().unwrap();
+    let len: usize = head.lines().filter_map(|l| l.split_once(": ")).find(|(k, _)| k.eq_ignore_ascii_case("content-length")).map(|(_, v)| v.trim().parse().unwrap()).unwrap_or(0);
+    let mut body = vec![0u8; len];
+    s.read_exact(&mut body).unwrap();
+    (status, String::from_utf8_lossy(&body).to_string())
 }

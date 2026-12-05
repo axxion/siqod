@@ -1,13 +1,17 @@
 // `siq mcp`: the compiler as a tool for agents, a Model Context Protocol server over standard input and output
 // (JSON-RPC 2.0, one message per line). Tools: check, fix, ctx, api, query, explain, topic, run, test, fmt, build.
 //
-// `check`, `fix`, `ctx`, `api`, `query`, `explain` and `topic` are answered in this process by the functions the command
-// line itself uses (`run` of their modules), so what an agent reads is exactly what the command prints and it
-// arrives in milliseconds. `run`, `test`, `fmt` and `build` run the `siq` command of the same name in a child process
-// (the executable is `--exe PATH`, else `SIQ_EXE`, else `siq` from the path) with its output in temporary files, so
-// that a program that traps cannot end the server; `run` and `test` are stopped, with everything they started, after
-// `timeout_secs` (`spawn.sq`). Output is sized for a context window: at most `max_chars` characters (default 8,000)
-// from line `offset`, and when there is more the text says so and names the `offset` that continues.
+// `topic`, `explain` and `api std.NAME` are answered in this process by the functions the command line itself uses
+// (`run` of their modules): their input is a name the server knows, never a program, so what an agent reads is exactly
+// what the command prints and it arrives in under a millisecond. Every other tool runs the `siq` command of the same
+// name in a child process (the executable is `--exe PATH`, else `SIQ_EXE`, else `siq` from the path) with its output in
+// temporary files: `check`, `fix`, `ctx`, `query` and `api PATH` read a program an agent wrote, and the language has no
+// way to catch a trap (a panic, a stack that ran out), so a compiler that trapped in this process would end the
+// server. A child that trapped is answered as an error ("stopped with status N") and the server goes on. Giving up
+// `check` in process costs nothing: a call takes the same time either way (6.2c4). `run` and `test` are stopped, with
+// everything they started, after `timeout_secs` (`spawn.sq`). Output is sized for a context window: at most
+// `max_chars` characters (default 8,000) from line `offset`, and when there is more the text says so and names the
+// `offset` that continues.
 //
 // Besides tools: the topic sheets and the corpus of verified programs as resources, the prompt `start-task`, and,
 // with `--http PORT`, the Streamable HTTP transport instead of standard input and output.
@@ -21,8 +25,6 @@ use std.json
 use std.net
 use std.io
 use std.time
-use pkg.check
-use pkg.cliout
 use pkg.explain
 use pkg.lsp
 use pkg.proc
@@ -198,38 +200,36 @@ let _a=fs.remove(out_file)
 let _b=fs.remove(err_file)
 Ran{status:ended.status,out:out.replace("\r\n","\n"),errs:errors.replace("\r\n","\n"),cut:if ended.timed_out{secs}else{0}}
 }
-// The tools that need no child process: the command's own function answers in this process, with the text the command
-// prints. A program given as text lives in `dir` as `main.sq`; its diagnostics name `main.sq`, as a child that
-// runs in `dir` would show them, so the directory is taken off the front of every name.
-fn inproc(args:List[Str],dir:Str)->Ran!fs!net{
+// The tools answered in this process: `topic`, `explain` and `api` of a library module (`std.NAME`). Their input is a
+// name the server knows and the library it holds, never a program an agent wrote, so nothing here traps on hostile input.
+fn in_process(args:List[Str])->Bool{
 let name=args[0]
-let o=if name=="check"{
-check.run(args)
-}else if name=="fix"{
-toolcli.fix_run(args)
-}else if name=="ctx"{
-toolcli.ctx_run(args)
+name=="topic"or name=="explain"or(name=="api"and args.len()>1 and args[1].starts_with("std."))
+}
+// The command's own function answers, with the text the command prints.
+fn inproc(args:List[Str])->Ran!fs!net{
+let name=args[0]
+let o=if name=="explain"{
+explain.run(args)
 }else if name=="api"{
 toolcli.api_run(args)
-}else if name=="query"{
-toolcli.query_run(args)
-}else if name=="explain"{
-explain.run(args)
 }else{
 topics.run(args)
 }
-if dir.is_empty(){
 Ran{status:o.status,out:o.out,errs:o.errs,cut:0}
-}else{
-Ran{status:o.status,out:o.out.replace("{dir}/",""),errs:o.errs.replace("{dir}/",""),cut:0}
 }
+// Whether a command ended in a way the command line never does: 0 (clean), 1 (findings) and 2 (wrong use) are its
+// answers; anything else (101 after a trap, the code of a stack that ran out, 127 for a missing executable) is a stop.
+fn stopped(r:Ran)->Bool{
+r.status<0 or r.status>2
 }
-// The name of the file `main.sq` of a program given as text (`dir` is empty for a path).
-fn at(dir:Str,file:Str)->Str{
-if dir.is_empty(){
-file
+// A command that needs no child runs here, any other in one (in `dir` when given: a program given as text lives there
+// as `main.sq`, so its diagnostics name `main.sq`).
+fn front(c:Cx,args:List[Str],dir:Str)->Ran!fs!env!net!unsafe!ffi{
+if in_process(args){
+inproc(args)
 }else{
-"{dir}/{file}"
+launch(c,args,dir,0)
 }
 }
 // ---------------------------------------------------------------- output sized for a context window
@@ -299,6 +299,18 @@ if s.is_empty(){
 s
 }
 }
+// The answer of a front-end command: `body` when it ended as the command line does, else an error that says it stopped
+// (what it wrote before is kept) and that the server is still there.
+fn front_answer(r:Ran,body:Str)->Answer{
+if stopped(r){
+bad(joined(joined(r.out,r.errs),"[the compiler stopped with status {r.status} on this input (a trap, which a finding never is): it ended in a child process and the server is still running]"))
+}else{
+good(body)
+}
+}
+fn shown_by(r:Ran)->Answer{
+front_answer(r,report(r))
+}
 // The seconds a `run` or `test` may take: `timeout_secs`, between 1 and the most, else the default.
 fn limit(a:json.Value)->Int{
 let asked=int_at(a,"timeout_secs").unwrap_or(DEFAULT_SECS)
@@ -365,8 +377,9 @@ var args=["check"]
 if not flag.is_empty(){
 args.push(flag)
 }
-args.push(at(dir,file))
-good(report(inproc(args,dir)))
+args.push(file)
+let r=front(c,args,dir)
+front_answer(r,report(r))
 })
 }else if name=="fix"{
 let all=bool_at(a,"all").unwrap_or(false)
@@ -379,35 +392,35 @@ args.push("--all")
 if not inplace{
 args.push("--dry-run")
 }
-args.push(at(dir,file))
-let r=inproc(args,dir)
+args.push(file)
+let r=front(c,args,dir)
 if inplace{
-good(report(r))
+front_answer(r,report(r))
 }else{
 // The fixed program on standard output, the summary on standard error.
-good(joined(r.out,r.errs))
+front_answer(r,joined(r.out,r.errs))
 }
 })
 }else if name=="ctx"{
 match(str_at(a,"path"),str_at(a,"symbol")){
-(some(p),some(s))=>good(report(inproc(["ctx",p,s],"")))
+(some(p),some(s))=>shown_by(front(c,["ctx",p,s],""))
 _=>bad("`ctx` needs `path` and `symbol`")
 }
 }else if name=="api"{
 match str_at(a,"target"){
-some(t)=>good(report(inproc(["api",t],"")))
+some(t)=>shown_by(front(c,["api",t],""))
 none=>bad("`api` needs `target` (a path or `std.NAME`)")
 }
 }else if name=="query"{
 let kind=str_at(a,"kind").unwrap_or("")
 if kind=="type"{
 match str_at(a,"position"){
-some(p)=>good(report(inproc(["query","type",p],"")))
+some(p)=>shown_by(front(c,["query","type",p],""))
 none=>bad("`query` of kind `type` needs `position` (`file.sq:line:col`)")
 }
 }else if kind=="callers"{
 match(str_at(a,"path"),str_at(a,"function")){
-(some(p),some(f))=>good(report(inproc(["query","callers",p,f],"")))
+(some(p),some(f))=>shown_by(front(c,["query","callers",p,f],""))
 _=>bad("`query` of kind `callers` needs `path` and `function`")
 }
 }else{
@@ -418,13 +431,13 @@ let args=match str_at(a,"code"){
 some(code)=>["explain",code]
 none=>["explain"]
 }
-good(report(inproc(args,"")))
+shown_by(front(c,args,""))
 }else if name=="topic"{
 let args=match str_at(a,"name"){
 some(t)=>["topic",t]
 none=>["topic"]
 }
-good(report(inproc(args,"")))
+shown_by(front(c,args,""))
 }else if name=="run"{
 var extra:List[Str]=[]
 match a.get("args"){
@@ -744,7 +757,8 @@ some(error_reply(reply_to,-32601,"Method not found: {m}",none))
 // JSON-RPC message (or a batch) and is answered with `application/json`, a notification or a response with 202 and no
 // body; GET (the server's own stream, which this server has nothing to send on) and the other methods get 405. It
 // listens on 127.0.0.1 unless told otherwise, and a request whose `Origin` is not this machine's is refused (a page
-// open in a browser must not be able to drive a local compiler). One connection at a time, one request each.
+// open in a browser must not be able to drive a local compiler). Connections are kept open between requests, each is
+// served by a task of its own, and one that is silent for 30 s is closed (`std.http`'s `serve`).
 fn header_of(req:http.Request,name:Str)->Opt[Str]{
 for h in req.headers{
 if h.0.lower()==name{
@@ -811,7 +825,7 @@ return no_body(202,[])
 let text_out=if batch{"[{replies.join(",")}]"}else{replies[0]}
 http.reply_bytes(200,"application/json",text_out.to_bytes())
 }
-fn serve_http(exe:Str,corpus:Str,base:Str,host:Str,port:Int)!fs!env!io!net!unsafe!ffi{
+fn serve_http(exe:Str,corpus:Str,base:Str,host:Str,port:Int)!fs!env!io!net!unsafe!ffi!async{
 let server=match http.listen(host,port){
 ok(sv)=>sv
 err(_)=>{
@@ -821,12 +835,13 @@ return
 }
 }
 io.eprint("siq mcp: Streamable HTTP at http://{host}:{server.port()}/mcp")
-var n=0
-loop{
-n+=1
-let c=Cx{exe:exe,base:base,corpus:corpus,n:n}
-let _served=server.next(|req|answer_http(c,req))
-}
+// A task for each connection (kept open between requests; one that stays silent for 30 s is closed, so a client that
+// sends nothing holds nobody else), and a call number that is unique across them. The tasks share one thread: waiting
+// for a client lets the others on, but a call that starts a child (`run`, `test`, and since 6.2c4 `check`) holds the
+// thread until the child ends. (A pool of threads would let two calls run together on Windows, but the thread that
+// waits for sockets also takes tasks, so on Linux a call that blocks it still holds up the rest: not worth the unevenness.)
+let calls:Atomic[Int]=Atomic.new(0)
+let _stopped=server.serve(|req|answer_http(Cx{exe:exe,base:base,corpus:corpus,n:calls.add(1)+1},req))
 }
 // One line of input, without its line break; `none` at the end of the input.
 fn read_message()->Opt[Str]!unsafe!ffi{
@@ -853,7 +868,7 @@ some(lsp.text_of(bytes))
 }
 /// `mcp [--exe PATH] [--corpus DIR] [--http PORT [--host HOST]]`: serve until the end of the input (standard input and
 /// output), or over HTTP.
-pub fn cli(args:List[Str])!fs!env!io!time!net!unsafe!ffi{
+pub fn cli(args:List[Str])!fs!env!io!time!net!unsafe!ffi!async{
 var exe=env.get("SIQ_EXE").unwrap_or("siq")
 var corpus=env.get("SIQ_CORPUS").unwrap_or("")
 var http_port=-1
@@ -887,7 +902,6 @@ loop{
 let line=match read_message(){
 some(l)=>l
 none=>{
-spawn.finish(base)
 let _gone=fs.remove(base)
 proc.quit(0)
 return
