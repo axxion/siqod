@@ -31,12 +31,13 @@ fn copy(from: &Path, to: &Path) {
 
 /// Whether this host has a backend of `std.window` to run (the examples and the library build for the others from any host).
 ///
-/// On macOS the windows are hidden, and a program started over ssh makes them when someone is logged in at the Mac (checked on macOS 27: the session
-/// of the console user is reachable from ssh); with no logged-in user the program says `skipped: no window server session` itself (`CGSessionCopyCurrentDictionary`)
-/// and the test passes with a note. `SIQ_WINDOW_TESTS=0` skips the tests that make windows (a Mac whose AppKit aborts without a session).
+/// On macOS the tests that make windows are opt-in: set `SIQ_WINDOW_TESTS=1`. The windows are hidden (nothing is shown, no focus is taken), but a window belongs to the
+/// logged-in desktop session of a person's Mac. They work from a Terminal window and over ssh while someone is logged in at the Mac (checked on macOS 27); with no
+/// session the program says `skipped: no window server session` itself (`CGSessionCopyCurrentDictionary`) and the test passes with a note. The clipboard test (a private
+/// pasteboard) and the pad test (software controllers) need no window and always run.
 fn desktop() -> bool {
     if cfg!(target_os = "macos") {
-        return std::env::var("SIQ_WINDOW_TESTS").map_or(true, |v| v != "0");
+        return std::env::var("SIQ_WINDOW_TESTS").is_ok_and(|v| v == "1");
     }
     cfg!(windows) || cfg!(target_os = "linux")
 }
@@ -132,7 +133,7 @@ fn the_macos_pointer_enters_leaves_and_shows_a_cursor() {
         return;
     }
     if !desktop() {
-        eprintln!("skipped: no desktop session here (SIQ_WINDOW_TESTS=0)");
+        eprintln!("skipped: windows on the Mac are opt-in (SIQ_WINDOW_TESTS=1)");
         return;
     }
     let dir = package("window-pointer-mac", &window_file("pointer_mac.sq"));
