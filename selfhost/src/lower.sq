@@ -135,6 +135,21 @@ pub parts:List[diag.Part]
 // The operands of the comparison an `assert` is lowering (the comparison starts at `cap_at`).
 cap_at:Int
 cap:List[Int]
+// `dyn Trait` (6.3b4a): for each trait, the types that were made one (in the order they were met: the variants of
+// its enum), the enum's index among the types, the dispatch functions and where each is (`name|owner|method`).
+pub dyn_types:Map[Str,List[types.Ty]]
+pub dyn_adt:Map[Str,Int]
+pub dyn_fns:List[DynFn]
+pub dyn_fn_at:Map[Str,Int]
+}
+// A dispatch function of a `dyn Trait`: one method of `owner` (the trait that declares it, `dyn_tr` or a supertrait),
+// a switch over the types the `dyn` was made of; `done` is how many there were when its body was written.
+pub struct DynFn{
+pub fid:Int
+pub dyn_tr:Str
+pub owner:Str
+pub name:Str
+pub done:Int
 }
 pub fn ty_key(t:types.Ty)->Str{
 match t{
@@ -245,7 +260,7 @@ Fs{f:f,cur:0,subst:subst,ret_ty:ret_ty,self_ty:none,fn_name:"",defs:Map.new(),va
 }
 pub fn new_lw(ck:typeck.Ck)->Lw{
 let unit=types.Ty.TUnit
-Lw{ck:ck,contracts:true,funcs:[],main:none,exports:[],marks:[],instances:Map.new(),inst_keys:Map.new(),queue:[],consts:Map.new(),closures:0,eq_fns:Map.new(),hash_fns:Map.new(),cmp_fns:Map.new(),comptimes:[],tests:[],fs:new_fs(sir.new_func("",[],unit,[]),Map.new(),unit),unsupported:false,no_simd:false,os_windows:false,os_macos:false,os_linux:false,src:"",parts:[],cap_at:-1,cap:[]}
+Lw{ck:ck,contracts:true,funcs:[],main:none,exports:[],marks:[],instances:Map.new(),inst_keys:Map.new(),queue:[],consts:Map.new(),closures:0,eq_fns:Map.new(),hash_fns:Map.new(),cmp_fns:Map.new(),comptimes:[],tests:[],fs:new_fs(sir.new_func("",[],unit,[]),Map.new(),unit),unsupported:false,no_simd:false,os_windows:false,os_macos:false,os_linux:false,src:"",parts:[],cap_at:-1,cap:[],dyn_types:Map.new(),dyn_adt:Map.new(),dyn_fns:[],dyn_fn_at:Map.new()}
 }
 // Expressions nested in `e`, pre-order (`ast.walk`).
 fn walk(e:ast.Expr,acc:List[ast.Expr])->List[ast.Expr]{
@@ -1558,6 +1573,13 @@ self.emit(sir.Inst.IBuiltin("concat",vals),t)
 }
 // `v.show()`: a user impl if there is one, otherwise the built-in rendering.
 fn show(mut self,v:Int,vt:types.Ty,str_ty:types.Ty)->Int{
+match vt{
+TDyn(dt)=>{
+let f=self.dyn_dispatch(dt,"Show","show")
+return self.emit(sir.Inst.ICall(f,[v]),str_ty)
+}
+_=>{}
+}
 match self.find_impl(vt,"Show","show"){
 some(fi)=>{
 let fid=self.request(FnRef.FImpl(fi.0,"show"),fi.1)
@@ -3565,6 +3587,24 @@ none=>{}
 r
 }
 fn call_inner(mut self,e:ast.Expr,callee:ast.Expr,args:List[ast.Arg],t:types.Ty)->Int{
+// `x.to[dyn Trait]()`: the value in the enum of the `dyn` (6.3b4a).
+match self.ck.dyn_wraps.get(typeck.key(callee.span.lo,callee.span.hi)){
+some(tr)=>{
+match callee.kind{
+Index{base:inner,..}=>{
+match inner.kind{
+Field{base:recv,..}=>{
+let v=self.expr(recv)
+return self.dyn_wrap_value(v,tr)
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
+none=>{}
+}
 // A bare variant with a payload the expected type made a variant (`Num(3)`).
 match callee.kind{
 Ident(_)=>{
@@ -4153,6 +4193,16 @@ none=>fid=some(self.request(FnRef.FImpl(i,name),map))
 }
 }
 OTrait(tr)=>{
+var on_dyn=false
+match self_ty{
+TDyn(dt)=>{
+// A method of a `dyn Trait` is the switch over the types it was made of (6.3b4a).
+fid=some(self.dyn_dispatch(dt,tr,name))
+on_dyn=true
+}
+_=>{}
+}
+if not on_dyn{
 match self.find_impl(self_ty,tr,name){
 some(fi)=>fid=some(self.request(FnRef.FImpl(fi.0,name),fi.1))
 none=>{
@@ -4163,6 +4213,7 @@ let _p=map.insert("Self",self_ty)
 fid=some(self.request(FnRef.FTraitDefault(owner,name),map))
 }
 none=>{}
+}
 }
 }
 }
@@ -4384,6 +4435,253 @@ EnumKind(_)=>{}
 _=>{}
 }
 self.emit(sir.Inst.IBuiltin("field:{name.name}",[bv]),t)
+}
+}
+// ------------------------------------------------------------ dyn Trait (6.3b4a)
+// A `dyn Trait` is a closed enum over the types that were made one (`x.to[dyn Trait]()`): the program is whole and every
+// generic is instantiated, so the set is known when lowering ends. A value is the variant that holds the value of its
+// type, a method call is a switch on the tag that calls the method of each type (a function of its own, `dyn_bodies`),
+// and copying, dropping, sending and `mut self` are those of an enum, on every back end.
+impl Lw{
+// The enum of `dyn tr` among the types (made empty here, with its variants when everything is lowered).
+fn dyn_adt_id(mut self,tr:Str)->Int{
+match self.dyn_adt.get(tr){
+some(i)=>return i
+none=>{}
+}
+let id=self.ck.cx.adts.len()
+self.ck.cx.adts.push(types.AdtDef{name:"dyn {resolver.plain_name(tr)}",generics:[],kind:types.AdtKind.EnumKind([]),item:none,public:true,c_layout:none})
+let _p=self.dyn_adt.insert(tr,id)
+id
+}
+// The variant of `dyn tr` that holds a value of type `t`.
+fn dyn_variant(mut self,tr:Str,t:types.Ty)->Int{
+let ts=self.dyn_types.get(tr).unwrap_or([])
+let k=ty_key(t)
+for i in 0..ts.len(){
+if ty_key(ts[i])==k{
+return i
+}
+}
+var more=ts
+more.push(t)
+let _p=self.dyn_types.insert(tr,more)
+more.len()-1
+}
+// The value `v` as a `dyn tr`.
+fn dyn_wrap_value(mut self,v:Int,tr:Str)->Int{
+let t=self.vty(v)
+match t{
+TDyn(_)=>return v
+_=>{}
+}
+let k=self.dyn_variant(tr,t)
+let adt=self.dyn_adt_id(tr)
+self.emit(sir.Inst.IVariant(adt,k,[v]),types.Ty.TDyn(tr))
+}
+// The function that calls method `name` of `owner` on a `dyn dt`.
+fn dyn_dispatch(mut self,dt:Str,owner:Str,name:Str)->Int{
+let key="{dt}|{owner}|{name}"
+match self.dyn_fn_at.get(key){
+some(i)=>return self.dyn_fns[i].fid
+none=>{}
+}
+let fid=self.reserve("dyn {resolver.plain_name(dt)}.{name}")
+let _p=self.dyn_fn_at.insert(key,self.dyn_fns.len())
+self.dyn_fns.push(DynFn{fid:fid,dyn_tr:dt,owner:owner,name:name,done:-1})
+fid
+}
+// The function of a type that a method of a trait stands for: its impl's, else the trait's default body.
+fn dyn_arm_fn(mut self,t:types.Ty,owner:Str,name:Str)->Opt[Int]{
+match self.find_impl(t,owner,name){
+some(fi)=>return some(self.request(FnRef.FImpl(fi.0,name),fi.1))
+none=>{}
+}
+match self.default_body(t,owner,name){
+some(o)=>{
+var map:Map[Str,types.Ty]=Map.new()
+let _p=map.insert("Self",t)
+return some(self.request(FnRef.FTraitDefault(o,name),map))
+}
+none=>{}
+}
+none
+}
+// Write the dispatch functions whose types changed; whether any was written.
+fn dyn_bodies(mut self)->Bool{
+var changed=false
+var i=0
+while i<self.dyn_fns.len(){
+let d=self.dyn_fns[i]
+let n=self.dyn_types.get(d.dyn_tr).unwrap_or([]).len()
+if d.done!=n{
+self.dyn_body(d,n)
+var nd=d
+nd.done=n
+self.dyn_fns.set(i,nd)
+changed=true
+}
+i+=1
+}
+changed
+}
+fn dyn_body(mut self,d:DynFn,n:Int){
+let int=types.Ty.TInt(types.IntTy.I64)
+let dty=types.Ty.TDyn(d.dyn_tr)
+let types_of=self.dyn_types.get(d.dyn_tr).unwrap_or([])
+let adt=self.dyn_adt_id(d.dyn_tr)
+let def=match self.ck.cx.traits.get(d.owner){
+some(x)=>x
+none=>return
+}
+var sig:Opt[tyctx.FnSig]=none
+for m in def.methods{
+if m.sig.name==d.name and sig.is_none(){
+sig=some(m.sig)
+}
+}
+let sg=match sig{
+some(x)=>x
+none=>return
+}
+var params:List[types.Ty]=[dty]
+var muts:List[Int]=[]
+var modes:List[ast.ParamMode]=[]
+modes.push(sg.self_mode.unwrap_or(ast.ParamMode.Borrow))
+if sg.self_mode==some(ast.ParamMode.Mut){
+muts.push(0)
+}
+for p in sg.params{
+if p.mode==ast.ParamMode.Mut{
+muts.push(params.len())
+}
+params.push(p.ty)
+modes.push(p.mode)
+}
+let ret=sg.ret
+let name="dyn {resolver.plain_name(d.dyn_tr)}.{d.name}"
+var func=sir.new_func(name,params,ret,muts)
+func.borrowed=modes.map(|m|m==ast.ParamMode.Borrow)
+let saved=self.fs
+self.fs=new_fs(func,Map.new(),ret)
+self.fs.fn_name=name
+let ps=self.fs.f.blocks[0].params
+let tag=self.emit(sir.Inst.ITag(ps[0]),int)
+var arms:List[(Int,Int)]=[]
+for k in 0..n{
+arms.push((k,self.new_block()))
+}
+let dead=self.new_block()
+self.term(sir.Term.TSwitch(tag,arms,dead))
+for arm in arms{
+self.seal(arm.1)
+self.switch_to(arm.1)
+let k=arm.0
+let ct=types_of[k]
+let payload=self.emit(sir.Inst.IVariantField(ps[0],k,0),ct)
+var args:List[Int]=[payload]
+for j in 1..ps.len(){
+args.push(ps[j])
+}
+let target=self.dyn_arm_fn(ct,d.owner,d.name)
+var result:Int=0
+match target{
+some(f)=>{
+if muts.is_empty(){
+result=self.emit(sir.Inst.ICall(f,args),ret)
+self.term(sir.Term.TReturn(result))
+}else{
+var rtys:List[types.Ty]=[ret]
+for mi in muts{
+rtys.push(if mi==0{ct}else{params[mi]})
+}
+let r=self.emit(sir.Inst.ICall(f,args),types.Ty.TTuple(rtys))
+var outs:List[Int]=[self.emit(sir.Inst.ITupleGet(r,0),ret)]
+var otys:List[types.Ty]=[ret]
+for q in 0..muts.len(){
+let nv=self.emit(sir.Inst.ITupleGet(r,q+1),rtys[q+1])
+if muts[q]==0{
+outs.push(self.emit(sir.Inst.IVariant(adt,k,[nv]),dty))
+otys.push(dty)
+}else{
+outs.push(nv)
+otys.push(params[muts[q]])
+}
+}
+let tup=self.emit(sir.Inst.ITuple(outs),types.Ty.TTuple(otys))
+self.term(sir.Term.TReturn(tup))
+}
+}
+none=>{
+if d.owner=="Show"and d.name=="show"{
+let sv=self.show(payload,ct,ret)
+self.term(sir.Term.TReturn(sv))
+}else{
+self.term(sir.Term.TUnreachable)
+}
+}
+}
+}
+self.seal(dead)
+self.switch_to(dead)
+self.term(sir.Term.TUnreachable)
+let f=self.finish_fn()
+self.fs=saved
+self.funcs.set(d.fid,f)
+}
+// When everything is lowered: the enums get their variants (a field each, the type that was made a `dyn`) and every
+// `dyn Trait` in a type of a function or a field becomes its enum.
+fn dyn_finish(mut self){
+for r in self.ck.cx.dyn_refs{
+let _a=self.dyn_adt_id(r.2)
+}
+if self.dyn_adt.is_empty(){
+return
+}
+var ids:Map[Str,Int]=Map.new()
+for tr in self.dyn_adt.keys(){
+let id=self.dyn_adt.get(tr).unwrap_or(0)
+let _p=ids.insert(tr,id)
+var vs:List[types.VariantDef]=[]
+for t in self.dyn_types.get(tr).unwrap_or([]){
+vs.push(types.VariantDef{name:self.ck.cx.show(t),fields:[types.FieldDef{name:"",ty:t,public:true}],named:false})
+}
+var def=self.ck.cx.adts[id]
+def.kind=types.AdtKind.EnumKind(vs)
+self.ck.cx.adts.set(id,def)
+}
+for i in 0..self.ck.cx.adts.len(){
+var def=self.ck.cx.adts[i]
+match def.kind{
+StructKind(fs)=>{
+def.kind=types.AdtKind.StructKind(fs.map(|f|types.FieldDef{name:f.name,ty:dyn_map_ty(ids,f.ty),public:f.public}))
+}
+EnumKind(vs)=>{
+def.kind=types.AdtKind.EnumKind(vs.map(|v|types.VariantDef{name:v.name,fields:v.fields.map(|f|types.FieldDef{name:f.name,ty:dyn_map_ty(ids,f.ty),public:f.public}),named:v.named}))
+}
+}
+self.ck.cx.adts.set(i,def)
+}
+for i in 0..self.funcs.len(){
+var f=self.funcs[i]
+f.params=f.params.map(|t|dyn_map_ty(ids,t))
+f.ret=dyn_map_ty(ids,f.ret)
+for k in 0..f.values.len(){
+f.values[k].ty=dyn_map_ty(ids,f.values[k].ty)
+}
+self.funcs.set(i,f)
+}
+}
+}
+// `t` with each `dyn Trait` replaced by the enum of the trait.
+fn dyn_map_ty(ids:Map[Str,Int],t:types.Ty)->types.Ty{
+match t{
+TDyn(n)=>types.Ty.TAdt(ids.get(n).unwrap_or(0),[])
+TTuple(ts)=>types.Ty.TTuple(ts.map(|x|dyn_map_ty(ids,x)))
+TAdt(a,args)=>types.Ty.TAdt(a,args.map(|x|dyn_map_ty(ids,x)))
+TBuiltin(b,args)=>types.Ty.TBuiltin(b,args.map(|x|dyn_map_ty(ids,x)))
+TFn(ps,r,ef)=>types.Ty.TFn(ps.map(|x|dyn_map_ty(ids,x)),dyn_map_ty(ids,r),ef)
+_=>t
 }
 }
 fn starts_lower(s:Str)->Bool{
@@ -5183,12 +5481,18 @@ Test(t)=>self.lower_test(t,self.ck.cx.items[i].span.lo)
 _=>{}
 }
 }
+var again=true
+while again{
 while not self.queue.is_empty(){
 match self.queue.pop(){
 some(q)=>self.lower_instance(q.0,q.1)
 none=>{}
 }
 }
+// The dispatch functions of the `dyn` types, once the types they switch over are known (a body may make more).
+again=self.dyn_bodies()
+}
+self.dyn_finish()
 for h in self.marks{
 var hf=self.funcs[h.0]
 hf.marks.push((h.1,h.2))

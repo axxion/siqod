@@ -144,6 +144,9 @@ pub byref:Map[Int,List[Int]]
 pub scoped_changes:List[Int]
 // Whether the program has an operator impl whose right operand or result is not the type itself (`impl Mul[Float] for Vec3`).
 pub mixed_ops:Bool
+// `x.to[dyn Trait]()`: the trait, by the key of the callee (6.3b4a). `dyn_used`: the program mentions a `dyn` type.
+pub dyn_wraps:Map[Int,Str]
+pub dyn_used:Bool
 }
 // One operator impl of a type: what it takes on the right, what it gives, and whether it is the form of the type with itself.
 struct OpImpl{
@@ -212,11 +215,30 @@ _=>""
 fn starts_upper(s:Str)->Bool{
 s.byte_len()>0 and s.byte_at(0)>=65 and s.byte_at(0)<=90
 }
+// An argument the parser read from `dyn Trait` (an index of the name `dyn`).
+fn is_dyn_arg(e:ast.Expr)->Bool{
+match e.kind{
+Index{base,..}=>{
+match base.kind{
+Ident(n)=>n=="dyn"
+_=>false
+}
+}
+_=>false
+}
+}
 // Turn an expression used as a type argument (`decode[User]`) into a type.
 fn expr_as_type(e:ast.Expr)->Opt[ast.Type]{
 match e.kind{
 Ident(n)=>some(ast.ty(ast.TypeKind.Path{path:[ast.ident(n,e.span.lo,e.span.hi)],args:[]},e.span.lo,e.span.hi))
 Index{base,args}=>{
+// `dyn Trait` written as a generic argument (the parser makes it an index of the name `dyn`).
+if is_dyn_arg(e)and args.len()==1{
+match expr_as_type(args[0]){
+some(t)=>return some(ast.ty(ast.TypeKind.Dyn(t),e.span.lo,e.span.hi))
+none=>return none
+}
+}
 let n=match base.kind{
 Ident(x)=>x
 _=>return none
@@ -290,6 +312,20 @@ Unsafe(b)=>contains_break(b)
 _=>false
 }
 }
+// Whether the type mentions `Self` (a trait method that does is not callable on a `dyn`).
+fn mentions_self(t:types.Ty)->Bool{
+match t{
+TParam(n)=>n=="Self"
+TTuple(ts)=>ts.any(|x|mentions_self(x))
+TAdt(_,args)=>args.any(|x|mentions_self(x))
+TBuiltin(_,args)=>args.any(|x|mentions_self(x))
+TFn(ps,r,_)=>ps.any(|x|mentions_self(x))or mentions_self(r)
+_=>false
+}
+}
+fn plain_of(tr:Str)->Str{
+resolver.plain_name(tr)
+}
 /// An operator impl that takes another type on the right or gives another type (`impl Mul[Float] for Vec3`).
 pub fn mixed_impl(im:tyctx.ImplDef)->Bool{
 match im.trait_{
@@ -321,7 +357,7 @@ var locals:List[Opt[types.Ty]]=[]
 for _l in r.locals{
 locals.push(none)
 }
-Ck{cx:cx,uses:r.uses,rlocals:r.locals,vars:[],kinds:[],locals:locals,expr_types:Map.new(),recorded:[],fcx:[],method_modes:Map.new(),self_modes:Map.new(),method_targets:Map.new(),prop_calls:Map.new(),split_locals:[],promoted:[],try_convs:Map.new(),local_types:[],method_generics:[],pending:[],callee:none,closures:Map.new(),fn_decls:fn_decls,struct_decls:struct_decls,const_decls:const_decls,bail:false,private_seen:[],char_lits:Map.new(),opaque:[],checked:[],origin:none,bare:r.bare,bare_ok:Map.new(),never_vars:[],call_want:none,call_bytes:false,call_cmp:none,discard_call:-1,unused_inits:Map.new(),json_seen:[],cap_changes:[],closure_calls:[],byref:Map.new(),scoped_changes:[],mixed_ops:cx.impls.any(|im|mixed_impl(im)),resolve_errors:r.findings.any(|f|not f.warning)}
+Ck{cx:cx,uses:r.uses,rlocals:r.locals,vars:[],kinds:[],locals:locals,expr_types:Map.new(),recorded:[],fcx:[],method_modes:Map.new(),self_modes:Map.new(),method_targets:Map.new(),prop_calls:Map.new(),split_locals:[],promoted:[],try_convs:Map.new(),local_types:[],method_generics:[],pending:[],callee:none,closures:Map.new(),fn_decls:fn_decls,struct_decls:struct_decls,const_decls:const_decls,bail:false,private_seen:[],char_lits:Map.new(),opaque:[],checked:[],origin:none,bare:r.bare,bare_ok:Map.new(),never_vars:[],call_want:none,call_bytes:false,call_cmp:none,discard_call:-1,unused_inits:Map.new(),json_seen:[],cap_changes:[],closure_calls:[],byref:Map.new(),scoped_changes:[],mixed_ops:cx.impls.any(|im|mixed_impl(im)),dyn_wraps:Map.new(),dyn_used:false,resolve_errors:r.findings.any(|f|not f.warning)}
 }
 // Whether a value of the type holds a mutable shared cell (`Shared`, `Atomic`, `Ref`, `Arena`, `Pool`) in it.
 fn holds_cell(cx:tyctx.Cx,t:types.Ty,depth:Int)->Bool{
@@ -697,7 +733,19 @@ let lit_int=match e.kind{
 IntLit(_)=>true
 _=>false
 }
-if lit_int and exp_float{
+// A value of a type that implements the trait of a `dyn Trait` that is wanted: `dyn` never converts implicitly (6.3b4a).
+var dyn_want=""
+match exp{
+TDyn(tr)=>{
+if self.implements(found,tr)==some(true){
+dyn_want=tr
+}
+}
+_=>{}
+}
+if dyn_want!=""{
+self.dyn_patch(mut d,e,es)
+}else if lit_int and exp_float{
 d.fix(e.span.hi,e.span.hi,".0")
 d.note("integer literals do not convert to floats implicitly")
 }else if exp_float or exp_int{
@@ -750,6 +798,27 @@ self.cx.findings.set(k,g)
 }
 self.cx.findings.push(d)
 }
+}
+// A value that implements the trait of the `dyn Trait` wanted: the explicit conversion wraps it (the fix is exact, not a guess).
+fn dyn_patch(self,mut d:diag.Diag,e:ast.Expr,to:Str){
+let plain=match e.kind{
+Binary{..}=>false
+Unary{..}=>false
+Range{..}=>false
+Closure{..}=>false
+If{..}=>false
+Match{..}=>false
+Return(_)=>false
+Break(_)=>false
+_=>true
+}
+if plain{
+d.fix(e.span.hi,e.span.hi,".to[{to}]()")
+}else{
+d.fix(e.span.lo,e.span.lo,"(")
+d.fix(e.span.hi,e.span.hi,").to[{to}]()")
+}
+d.note("a value becomes a `{to}` only where it is written: `value.to[{to}]()` (design 3.6)")
 }
 // An integer where a float is wanted, or a float where an integer is wanted (6.2d3). A float literal that holds a whole number is the
 // integer (a safe patch); any other value is converted with `.to[T]()`, a guess: the conversion cuts the fraction.
@@ -3079,6 +3148,15 @@ _=>{}
 if builds{o}else{types.Ty.TUnit}
 }
 fn index(mut self,e:ast.Expr,base:ast.Expr,args:List[ast.Expr])->types.Ty{
+// `x.to[dyn Trait]()`: the value as a `dyn Trait` (6.3b4a).
+match base.kind{
+Field{base:recv,name}=>{
+if name.name=="to"and args.len()==1 and is_dyn_arg(args[0]){
+return self.dyn_wrap(e,recv,args[0])
+}
+}
+_=>{}
+}
 // `type_info[T]`: what the compiler knows about `T` (see `reflect_for`).
 match base.kind{
 Ident(n)=>{
@@ -3256,6 +3334,41 @@ none=>{}
 }
 }
 pair.1
+}
+// `recv.to[dyn Trait]()`: the value of a type that implements `Trait`, kept with its type in a `dyn Trait`.
+fn dyn_wrap(mut self,e:ast.Expr,recv:ast.Expr,arg:ast.Expr)->types.Ty{
+let want=self.args_as_types([arg],e.span)[0]
+let rt=self.check_expr(recv,none)
+let t=self.shallow(rt)
+match want{
+TDyn(tr)=>{
+var ok=true
+match t{
+TDyn(have)=>{
+// The same `dyn` stays as it is; a `dyn` of a sub-trait is not made a `dyn` of its super-trait yet.
+if have!=tr{
+ok=false
+self.err("E0507",e.span.lo,e.span.hi,"`{self.show(t)}` cannot be converted to `{self.show(want)}`: a `dyn` of one trait is not turned into a `dyn` of another")
+}
+}
+_=>{
+if self.implements(t,tr)==some(false){
+ok=false
+self.err("E0506",e.span.lo,e.span.hi,"`{self.show(t)}` does not implement `{tr}`, so it cannot be a `dyn {tr}`")
+}else if self.implements(t,"Send")==some(false){
+ok=false
+self.err("E0509",e.span.lo,e.span.hi,"the value of `{self.show(t)}` holds a pointer or a reference, so it cannot be a `dyn {tr}` (a `dyn` may be sent to a task)")
+}
+}
+}
+if ok{
+let _p=self.dyn_wraps.insert(key(e.span.lo,e.span.hi),tr)
+}
+}
+_=>{}
+}
+self.dyn_used=true
+self.record(e,types.Ty.TFn([],want,[]))
 }
 fn index_trait(mut self,bt:types.Ty)->Opt[(types.Ty,types.Ty)]{
 match self.trait_args_of(bt,"Index"){
@@ -4150,6 +4263,52 @@ if self.fcx.is_empty(){
 return[]
 }
 self.fcx[self.cur()].bounds.get(param).unwrap_or([])
+}
+// Why `dyn tr` cannot be made, as (code, message, note), or `none` when it can (the rules of design 3.6: every method
+// takes `self`, has no generic parameter and does not mention `Self` elsewhere; the trait is not generic; its
+// supertraits are such traits or `Show` and `Send`).
+fn dyn_unsafe(self,tr:Str)->Opt[(Str,Str,Str)]{
+self.dyn_unsafe_in(tr,tr,[])
+}
+fn dyn_unsafe_in(self,tr:Str,root:Str,seen:List[Str])->Opt[(Str,Str,Str)]{
+if seen.contains(tr){
+return none
+}
+let def=match self.cx.traits.get(tr){
+some(d)=>d
+none=>return none
+}
+let plain=plain_of(tr)
+if def.item.is_none(){
+if tr=="Show"or tr=="Send"{
+return none
+}
+return some(("E0505","`dyn {plain_of(root)}` needs `{plain}`, a standard trait that cannot be used on a `dyn` yet","only `Show` and `Send` can be supertraits of a trait used as `dyn` (`Eq`, `Ord`, `Hash`, `Clone`, `Default` and `Json` compare, build or copy the type itself, which a `dyn` does not know; give the trait a method that does what you need)"))
+}
+if not def.generics.is_empty(){
+return some(("E0502","`dyn {plain_of(root)}`: the trait `{plain}` has generic parameters","a trait with parameters (`trait T[A]`) cannot be used as `dyn` yet; use a generic function `[X: {plain}[...]]` for static dispatch, or a trait without parameters"))
+}
+for m in def.methods{
+let sig=m.sig
+if sig.self_mode.is_none(){
+return some(("E0503","`dyn {plain_of(root)}`: `{plain}.{sig.name}` has no `self`","a function without `self` cannot be called on a `dyn` (nothing says which type's it is); take `self`, or move it to another trait"))
+}
+if not sig.generics.is_empty()or not sig.effect_params.is_empty(){
+return some(("E0502","`dyn {plain_of(root)}`: `{plain}.{sig.name}` is generic","a generic method (a type or effect parameter) has one body per argument, so it cannot be one entry of a `dyn`; make its parameters concrete, or call it on the concrete type"))
+}
+if mentions_self(sig.ret)or sig.params.any(|p|mentions_self(p.ty)){
+return some(("E0504","`dyn {plain_of(root)}`: `{plain}.{sig.name}` mentions `Self` besides its receiver","`Self` in a parameter or the result (`other: Self`, `-> Self`) is the concrete type, which a `dyn` has hidden; use the trait (`dyn {plain}`) or a plain type there"))
+}
+}
+var next=seen
+next.push(tr)
+for st in def.supertraits{
+match self.dyn_unsafe_in(st,root,next){
+some(r)=>return some(r)
+none=>{}
+}
+}
+none
 }
 pub fn trait_implies(self,have:Str,want:Str)->Bool{
 if have==want{
@@ -5759,6 +5918,25 @@ self.pop_fcx()
 }
 // Check the first `nuser` items of the program: the file itself, not the library.
 pub fn run(mut self,nuser:Int){
+self.run_items(nuser)
+// Each `dyn Trait` written must be one that can be made (6.3b4a).
+var said:List[Int]=[]
+for r in self.cx.dyn_refs{
+if said.contains(r.0){
+continue
+}
+said.push(r.0)
+match self.dyn_unsafe(r.2){
+some(w)=>{
+var d=diag.error(w.0,r.0,r.1,w.1)
+d.note(w.2)
+self.cx.findings.push(d)
+}
+none=>{}
+}
+}
+}
+fn run_items(mut self,nuser:Int){
 // Constants first, so functions see their (possibly inferred) types.
 for i in 0..nuser{
 let item=self.cx.items[i]
