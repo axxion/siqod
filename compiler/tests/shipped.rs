@@ -324,6 +324,17 @@ fn on_sockets(name: &str, src: &str, want: &str) {
     assert_eq!(lf(&interp), lf(want), "{name}: interpreter");
 }
 
+/// The native executable only (a program that calls C: the interpreter stops at the call, the wasm module has no raw memory).
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+fn on_native(name: &str, src: &str, want: &str) {
+    let src = lf(src);
+    let exe = common::build_exe(name, &src, &["--check-leaks"]).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let out = common::run_exe(&exe, &[]);
+    let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+    assert_eq!((out.status.code(), String::from_utf8_lossy(&out.stderr).as_ref()), (Some(0), ""), "{name}: native");
+    assert_eq!(lf(&String::from_utf8_lossy(&out.stdout)), lf(want), "{name}: native");
+}
+
 /// 5.12e: `std.netplay` over the simulated network, 10,000 messages at 10% loss and 100 ms of jitter, fragments of 100 KB, spoofed and
 /// damaged datagrams, timeouts, encryption, tokens, bad networks: the same lines on the interpreter, natively and in wasm.
 #[test]
