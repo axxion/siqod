@@ -1,0 +1,671 @@
+// `siq fuzz`: coverage-guided fuzzing of the `fuzz "name" (data: Bytes) { ... }` blocks of a program (7.5), and the replay of
+// what it saved, which `siq test` runs. The input is a list of bytes; the block's parameters are made from it (`props.fuzz_args`).
+// Coverage is counted by the interpreter (`Interp.cover_on`): one counter per hashed edge `previous block -> block` across calls,
+// in buckets of how often (AFL's); an input that reaches a new edge or a new bucket joins the corpus and is mutated further. A
+// crash is a trap (a `panic`, a failed `assert`, an index out of range, an overflow) or a run that spends more than `FUEL`
+// instructions (a hang). Everything is deterministic from the seed: the same seed, the same corpus on disk and the same program
+// give the same inputs in the same order (`--time` only decides where the run stops).
+use std.fs
+use std.time
+use pkg.interp
+use pkg.lower
+use pkg.props
+use pkg.sir
+use pkg.types
+/// The interpreter instructions one input may run before it counts as a hang.
+pub const FUEL=4000000
+/// The longest input the mutators make.
+pub const MAX_LEN=512
+const M32=4294967295
+const MAP=65536
+pub struct Opts{
+pub runs:Int
+pub time:Int
+pub seed:Int
+pub blind:Bool
+pub dict:Bool
+pub save:Bool
+pub max_len:Int
+pub fuel:Int
+}
+pub fn defaults()->Opts{
+Opts{runs:0,time:0,seed:1,blind:false,dict:true,save:true,max_len:MAX_LEN,fuel:FUEL}
+}
+// ---------------------------------------------------------------- random numbers
+struct Rng{
+s:Int
+}
+impl Rng{
+fn next(mut self)->Int{
+var x=self.s
+x=x^((x<<13)&M32)
+x=x^(x>>17)
+x=x^((x<<5)&M32)
+self.s=x
+x
+}
+fn below(mut self,n:Int)->Int{
+if n<=1{
+return 0
+}
+self.next()%n
+}
+}
+fn rng_of(seed:Int,worker:Int)->Rng{
+var s=(((seed&M32)*2654435761)+worker*40503+12345)&M32
+if s==0{
+s=88172645
+}
+var r=Rng{s:s}
+for _i in 0..8{
+let _x=r.next()
+}
+r
+}
+// ---------------------------------------------------------------- names and files
+/// The name of a fuzz block as a directory name: letters, digits, `_` and `-` stay, anything else is `_`.
+pub fn safe_name(name:Str)->Str{
+var out=""
+for c in name.chars(){
+let k=c.code()
+if(k>=48 and k<=57)or(k>=65 and k<=90)or(k>=97 and k<=122)or k==45 or k==95{
+out="{out}{c}"
+}else{
+out="{out}_"
+}
+}
+if out.is_empty(){
+"fuzz"
+}else{
+out
+}
+}
+fn dir_name(path:Str)->Str{
+let cut=path.replace("\\","/").split("/")
+if cut.len()<=1{
+"."
+}else{
+cut.take(cut.len()-1).join("/")
+}
+}
+/// The directory that keeps the inputs of the block `name` written in `file`: `testdata/fuzz/NAME` beside the file.
+pub fn corpus_dir(file:Str,name:Str)->Str{
+"{dir_name(file)}/testdata/fuzz/{safe_name(name)}"
+}
+const HEX="0123456789abcdef"
+fn hex8(x:Int)->Str{
+var out=""
+for k in 0..8{
+let d=(x>>(28-4*k))&15
+out="{out}{HEX.byte_slice(d,d+1)}"
+}
+out
+}
+/// A name for an input: two FNV-1a hashes of its bytes.
+pub fn digest(data:List[Int])->Str{
+var h1=2166136261
+var h2=5381
+for b in data{
+h1=((h1^b)*16777619)&M32
+h2=((h2*33)+b+1)&M32
+}
+"{hex8(h1)}{hex8(h2)}"
+}
+fn to_bytes(data:List[Int])->Bytes{
+Bytes.of(data)
+}
+fn from_bytes(b:Bytes)->List[Int]{
+var out:List[Int]=List.with_capacity(b.len())
+for i in 0..b.len(){
+out.push(b.byte_at(i))
+}
+out
+}
+/// The files of a corpus directory (sorted by name; none when it is not there): the saved crashes and the corpus.
+pub fn files_of(dir:Str)->List[Str]!fs{
+match fs.list_dir(dir){
+ok(names)=>{
+var out:List[Str]=[]
+for n in names{
+if not n.starts_with("."){
+out.push(n)
+}
+}
+out.sort()
+out
+}
+err(_)=>[]
+}
+}
+/// The saved inputs beside `file`, as `block/name` lines: what makes a file with `fuzz` blocks different from what it was.
+pub fn corpus_listing(file:Str)->Str!fs{
+let root="{dir_name(file)}/testdata/fuzz"
+var lines:List[Str]=[]
+for b in files_of(root){
+for n in files_of("{root}/{b}"){
+lines.push("{b}/{n}")
+}
+}
+lines.join("\n")
+}
+fn read_input(dir:Str,name:Str)->Opt[List[Int]]!fs{
+match fs.read_bytes("{dir}/{name}"){
+ok(b)=>some(from_bytes(b))
+err(_)=>none
+}
+}
+pub fn save_input(dir:Str,prefix:Str,data:List[Int])->Str!fs{
+let _d=fs.create_dir(dir)
+let name="{prefix}{digest(data)}"
+let _w=fs.write_bytes("{dir}/{name}",to_bytes(data))
+name
+}
+// ---------------------------------------------------------------- running one input
+/// The trap an input ends in, or `none`.
+fn exec(mut it:interp.Interp,fid:Int,tys:List[types.Ty],data:List[Int],fuel:Int)->Opt[Str]{
+it.reset()
+it.cover_clear()
+// The budget is for this input only: the interpreter goes on to run the other tests of the program.
+let saved=it.fuel
+it.fuel=fuel
+let out=match props.fuzz_args(it.cx,tys,data){
+err(m)=>some("cannot make the input: {m}")
+ok(args)=>{
+var a=args
+match it.call(fid,own a){
+ok(_)=>none
+err(m)=>some(m)
+}
+}
+}
+it.fuel=saved
+out
+}
+/// What makes two crashes the same: the first line of the message without its digits (a length or an index changes as the
+/// input shrinks), and every hang the same.
+fn signature(m:Str)->Str{
+if m.starts_with("evaluation budget exhausted"){
+return"hang"
+}
+let first=m.split("\n")[0]
+var out=""
+for c in first.chars(){
+let k=c.code()
+if k<48 or k>57{
+out="{out}{c}"
+}
+}
+out
+}
+fn is_hang(m:Str)->Bool{
+m.starts_with("evaluation budget exhausted")
+}
+fn bucket(c:Int)->Int{
+if c<=2{
+c
+}else if c==3{
+4
+}else if c<8{
+8
+}else if c<16{
+16
+}else if c<32{
+32
+}else if c<128{
+64
+}else{
+128
+}
+}
+// The new (edge, bucket) pairs of the last run against `seen`, which learns them; `edges` counts the edges seen for the first time.
+fn novelty(it:interp.Interp,mut seen:List[Int],mut edges:Int)->Int{
+var fresh=0
+for i in it.cov_hit{
+let b=bucket(it.cov[i])
+let was=seen[i]
+if(was&b)==0{
+if was==0{
+edges+=1
+}
+seen.set(i,was|b)
+fresh+=1
+}
+}
+fresh
+}
+// ---------------------------------------------------------------- the dictionary
+fn compares(op:sir.SBin)->Bool{
+op==sir.SBin.Eq or op==sir.SBin.Ne or op==sir.SBin.Lt or op==sir.SBin.Le or op==sir.SBin.Gt or op==sir.SBin.Ge
+}
+fn int_of(f:sir.Func,v:Int)->Opt[Int]{
+match f.values[v].def{
+DInst(IConst(KInt(n)))=>some(n)
+_=>none
+}
+}
+fn add_token(mut dict:List[List[Int]],t:List[Int]){
+if t.is_empty()or dict.len()>=256 or dict.contains(t){
+return
+}
+dict.push(t)
+}
+fn le_bytes(n:Int,w:Int,big:Bool)->List[Int]{
+var out:List[Int]=[]
+for k in 0..w{
+out.push((n>>(8*k))&255)
+}
+if big{
+var r:List[Int]=[]
+var k=out.len()
+while k>0{
+k-=1
+r.push(out[k])
+}
+return r
+}
+out
+}
+/// The constants the code under test compares against: the integers that are operands of a comparison (as a byte, and as two or
+/// four bytes in both orders) and the text constants, in the functions the block can reach (called, or made a closure of).
+fn dictionary(funcs:List[sir.Func],root:Int)->List[List[Int]]{
+var seen:List[Bool]=[]
+for _i in 0..funcs.len(){
+seen.push(false)
+}
+var todo=[root]
+seen.set(root,true)
+var dict:List[List[Int]]=[]
+var at=0
+while at<todo.len(){
+let f=funcs[todo[at]]
+at+=1
+for v in 0..f.values.len(){
+match f.values[v].def{
+DInst(inst)=>{
+match inst{
+ICall(c,_)=>{
+if not seen[c]{
+seen.set(c,true)
+todo.push(c)
+}
+}
+IClosure(c,_)=>{
+if not seen[c]{
+seen.set(c,true)
+todo.push(c)
+}
+}
+IBin(op,a,b)=>{
+if compares(op){
+let ks=[int_of(f,a),int_of(f,b)]
+for k in ks{
+match k{
+some(n)=>{
+if n>=0 and n<256{
+add_token(mut dict,[n])
+}else if n>=256 and n<65536{
+add_token(mut dict,le_bytes(n,2,false))
+add_token(mut dict,le_bytes(n,2,true))
+}else if n>=65536 and n<4294967296{
+add_token(mut dict,le_bytes(n,4,false))
+add_token(mut dict,le_bytes(n,4,true))
+}
+}
+none=>{}
+}
+}
+}
+}
+IConst(KStr(s))=>{
+if s.byte_len()>0 and s.byte_len()<=16{
+add_token(mut dict,from_bytes(s.to_bytes()))
+}
+}
+_=>{}
+}
+}
+DParam(_,_)=>{}
+}
+}
+}
+dict
+}
+// ---------------------------------------------------------------- mutation
+const INTERESTING=[0,1,2,3,4,8,10,13,16,32,45,48,57,64,65,90,97,100,122,127,128,129,254,255]
+const WIDE=[0,1,255,256,1000,4096,32767,32768,65535,65536,2147483647,2147483648,4294967295]
+fn cut(xs:List[Int],lo:Int,hi:Int)->List[Int]{
+var out:List[Int]=[]
+var i=lo
+while i<hi and i<xs.len(){
+out.push(xs[i])
+i+=1
+}
+out
+}
+fn put(mut d:List[Int],at:Int,xs:List[Int],max_len:Int){
+var k=0
+while k<xs.len()and d.len()<max_len{
+d.insert(at+k,xs[k])
+k+=1
+}
+}
+fn overwrite(mut d:List[Int],at:Int,xs:List[Int]){
+for k in 0..xs.len(){
+if at+k<d.len(){
+d.set(at+k,xs[k])
+}
+}
+}
+/// One mutation of `d`: a flipped bit, a byte set, added to, or replaced by an interesting one, a byte or a range inserted, deleted
+/// or repeated, a piece of another corpus entry, a token of the dictionary, a two or four byte number.
+fn mutate_once(mut r:Rng,mut d:List[Int],corpus:List[List[Int]],dict:List[List[Int]],max_len:Int){
+var op=r.below(13)
+if d.is_empty()and op<4{
+op=4
+}
+if op==0{
+let p=r.below(d.len())
+d.set(p,d[p]^(1<<r.below(8)))
+}else if op==1{
+d.set(r.below(d.len()),r.below(256))
+}else if op==2{
+d.set(r.below(d.len()),INTERESTING[r.below(INTERESTING.len())])
+}else if op==3{
+let p=r.below(d.len())
+let delta=1+r.below(35)
+d.set(p,(d[p]+(if r.below(2)==0{delta}else{256-delta}))&255)
+}else if op==4{
+if d.len()<max_len{
+d.insert(r.below(d.len()+1),r.below(256))
+}
+}else if op==5{
+if not d.is_empty(){
+let p=r.below(d.len())
+var n=1+r.below(4)
+while n>0 and p<d.len(){
+let _gone=d.remove(p)
+n-=1
+}
+}
+}else if op==6{
+if not d.is_empty(){
+let p=r.below(d.len())
+let piece=cut(d,p,p+1+r.below(8))
+put(mut d,r.below(d.len()+1),piece,max_len)
+}
+}else if op==7{
+let other=corpus[r.below(corpus.len())]
+if not other.is_empty(){
+let p=r.below(other.len())
+let piece=cut(other,p,p+1+r.below(16))
+if r.below(2)==0{
+put(mut d,r.below(d.len()+1),piece,max_len)
+}else if not d.is_empty(){
+overwrite(mut d,r.below(d.len()),piece)
+}
+}
+}else if op==8{
+if not dict.is_empty(){
+put(mut d,r.below(d.len()+1),dict[r.below(dict.len())],max_len)
+}else if d.len()<max_len{
+d.insert(r.below(d.len()+1),r.below(256))
+}
+}else if op==9{
+if not dict.is_empty()and not d.is_empty(){
+overwrite(mut d,r.below(d.len()),dict[r.below(dict.len())])
+}else if not d.is_empty(){
+d.set(r.below(d.len()),r.below(256))
+}
+}else if op==10{
+if not d.is_empty(){
+let w=if r.below(2)==0{2}else{4}
+overwrite(mut d,r.below(d.len()),le_bytes(WIDE[r.below(WIDE.len())],w,r.below(2)==0))
+}
+}else if op==11{
+// Up to sixteen random bytes: how an input grows to the length of a typed block's words.
+var n=1+r.below(16)
+let at=r.below(d.len()+1)
+while n>0 and d.len()<max_len{
+d.insert(at,r.below(256))
+n-=1
+}
+}else{
+// A run of one byte.
+if d.len()<max_len{
+let b=r.below(256)
+for _k in 0..1+r.below(4){
+if d.len()<max_len{
+d.insert(r.below(d.len()+1),b)
+}
+}
+}
+}
+}
+fn mutate(mut r:Rng,base:List[Int],corpus:List[List[Int]],dict:List[List[Int]],max_len:Int)->List[Int]{
+var d=base
+let n=1+r.below(4)
+for _k in 0..n{
+mutate_once(mut r,mut d,corpus,dict,max_len)
+}
+if d.len()>max_len{
+d=d.take(max_len)
+}
+d
+}
+// ---------------------------------------------------------------- minimizing
+/// A shorter input that ends in the same crash: pieces taken out (halves, quarters, ... single bytes), then each byte tried as
+/// zero. At most `LIMIT` runs.
+fn minimize(mut it:interp.Interp,fid:Int,tys:List[types.Ty],data:List[Int],sig:Str,fuel:Int)->List[Int]{
+let limit=4000
+var tries=0
+var cur=data
+var pass=0
+while pass<2{
+pass+=1
+var n=cur.len()/2
+if n<1{
+n=1
+}
+while n>=1 and not cur.is_empty(){
+var i=0
+while i<cur.len()and tries<limit{
+var cand:List[Int]=[]
+for k in 0..cur.len(){
+if k<i or k>=i+n{
+cand.push(cur[k])
+}
+}
+tries+=1
+match exec(mut it,fid,tys,cand,fuel){
+some(m)=>{
+if signature(m)==sig{
+cur=cand
+}else{
+i+=n
+}
+}
+none=>i+=n
+}
+}
+if n==1{
+break
+}
+n=n/2
+}
+for i in 0..cur.len(){
+if cur[i]!=0 and tries<limit{
+var cand=cur
+cand.set(i,0)
+tries+=1
+match exec(mut it,fid,tys,cand,fuel){
+some(m)=>{
+if signature(m)==sig{
+cur=cand
+}
+}
+none=>{}
+}
+}
+}
+}
+cur
+}
+// ---------------------------------------------------------------- the engine
+pub struct Report{
+pub name:Str
+pub execs:Int
+pub edges:Int
+pub corpus:Int
+pub fresh:List[List[Int]]
+pub crash:Opt[Str]
+pub crash_input:List[Int]
+pub crash_from:Int
+pub crash_at:Int
+pub micros:Int
+}
+fn hex_of(data:List[Int])->Str{
+var parts:List[Str]=[]
+for b in data{
+parts.push("{HEX.byte_slice(b>>4,(b>>4)+1)}{HEX.byte_slice(b&15,(b&15)+1)}")
+}
+parts.join(" ")
+}
+/// The input as it is shown: hex bytes, and the text when it is printable.
+pub fn show_input(data:List[Int])->Str{
+if data.is_empty(){
+return"(empty)"
+}
+var text=true
+for b in data{
+if b<32 or b>126{
+text=false
+}
+}
+if text and data.len()<=64{
+"{hex_of(data)}  \"{interp.utf8_text(data).unwrap_or("")}\""
+}else if data.len()>32{
+"{hex_of(data.take(32))} ... ({data.len()} bytes)"
+}else{
+hex_of(data)
+}
+}
+/// Fuzzes the block `t` on `it` with the inputs of `dir` as the first corpus; `runs` inputs at most (0: no limit), `o.time`
+/// seconds at most (0: no limit). Stops at the first crash and minimizes it.
+pub fn fuzz_block(mut it:interp.Interp,t:lower.TestInfo,dir:Str,o:Opts,worker:Int,runs:Int)->Report!fs!time{
+let fid=t.fid
+let tys=it.funcs[fid].params
+let start=time.now()
+it.cover_on()
+var seen:List[Int]=List.with_capacity(MAP)
+for _i in 0..MAP{
+seen.push(0)
+}
+var edges=0
+var corpus:List[List[Int]]=[]
+var fresh:List[List[Int]]=[]
+let dict=if o.dict{dictionary(it.funcs,fid)}else{[]}
+var r=rng_of(o.seed,worker)
+var execs=0
+var crash:Opt[Str]=none
+var crash_input:List[Int]=[]
+var crash_at=0
+// The corpus on disk (not the crashes, which `siq test` replays): each input is run once, and kept.
+var seeds:List[List[Int]]=[]
+for n in files_of(dir){
+if not n.starts_with("crash-"){
+match read_input(dir,n){
+some(d)=>seeds.push(d)
+none=>{}
+}
+}
+}
+if seeds.is_empty(){
+seeds.push([])
+}
+for s in seeds{
+execs+=1
+match exec(mut it,fid,tys,s,o.fuel){
+some(m)=>{
+crash=some(m)
+crash_input=s
+crash_at=execs
+break
+}
+none=>{
+let _n=novelty(it,mut seen,mut edges)
+corpus.push(s)
+}
+}
+}
+var stop=crash.is_some()
+while not stop{
+if runs>0 and execs>=runs{
+break
+}
+if o.time>0 and execs%32==0 and time.elapsed(start).nanos()>=o.time*1000000000{
+break
+}
+let base=corpus[r.below(corpus.len())]
+let cand=mutate(mut r,base,corpus,dict,o.max_len)
+execs+=1
+match exec(mut it,fid,tys,cand,o.fuel){
+some(m)=>{
+crash=some(m)
+crash_input=cand
+crash_at=execs
+stop=true
+}
+none=>{
+if not o.blind{
+if novelty(it,mut seen,mut edges)>0{
+corpus.push(cand)
+fresh.push(cand)
+}
+}
+}
+}
+}
+var from=0
+match crash{
+some(m)=>{
+from=crash_input.len()
+crash_input=minimize(mut it,fid,tys,crash_input,signature(m),o.fuel)
+// The message of the minimal input.
+match exec(mut it,fid,tys,crash_input,o.fuel){
+some(m2)=>crash=some(m2)
+none=>{}
+}
+}
+none=>{}
+}
+Report{name:t.name,execs:execs,edges:edges,corpus:corpus.len(),fresh:fresh,crash:crash,crash_input:crash_input,crash_from:from,crash_at:crash_at,micros:time.elapsed(start).nanos()/1000}
+}
+// ---------------------------------------------------------------- replay for `siq test`
+/// The result of replaying a block's saved inputs: how many ran (the empty input and each file), and the first failure.
+pub struct Replayed{
+pub inputs:Int
+pub failure:Opt[Str]
+}
+/// Runs the empty input and every file of `dir` through the block `t`: the corpus and the saved crashes.
+pub fn replay(mut it:interp.Interp,t:lower.TestInfo,dir:Str)->Replayed!fs{
+let fid=t.fid
+let tys=it.funcs[fid].params
+var n=1
+match exec(mut it,fid,tys,[],FUEL){
+some(m)=>return Replayed{inputs:1,failure:some("the empty input: {m}")}
+none=>{}
+}
+for name in files_of(dir){
+match read_input(dir,name){
+some(d)=>{
+n+=1
+match exec(mut it,fid,tys,d,FUEL){
+some(m)=>return Replayed{inputs:n,failure:some("input {name} ({d.len()} bytes: {show_input(d)}): {m}")}
+none=>{}
+}
+}
+none=>{}
+}
+}
+Replayed{inputs:n,failure:none}
+}

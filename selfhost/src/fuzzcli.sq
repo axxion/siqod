@@ -1,0 +1,268 @@
+// `siq fuzz`: the command line of the fuzzer (`fuzzer.sq` has the engine).
+use std.env
+use std.fs
+use std.io
+use std.task
+use std.time
+use pkg.build
+use pkg.codegen
+use pkg.diag
+use pkg.front
+use pkg.fuzzer
+use pkg.host
+use pkg.interp
+use pkg.lower
+use pkg.proc
+use pkg.runner
+use pkg.tester
+fn bad(message:Str)!io!unsafe!ffi{
+io.eprint("error: {message}")
+proc.quit(2)
+}
+fn number(flag:Str,text:Str)->Int!io!unsafe!ffi{
+match text.parse_int(){
+some(n)=>n
+none=>{
+bad("`{flag}` needs a number, found `{text}`")
+0
+}
+}
+}
+// What a worker needs: how to build the program (each worker builds its own, as the test runner's do), which blocks, and the
+// directory of each.
+struct Job{
+main:Str
+stddir:Str
+passes:Int
+whole:Bool
+opts:fuzzer.Opts
+ids:List[Int]
+dirs:List[Str]
+jobs:Int
+gate:Shared[Int]
+one_at_a_time:Bool
+}
+// The inputs worker `w` of `jobs` runs of a total of `runs`.
+fn share(runs:Int,jobs:Int,w:Int)->Int{
+if runs==0{
+return 0
+}
+let each=runs/jobs+(if w<runs%jobs{1}else{0})
+if each<1{
+1
+}else{
+each
+}
+}
+fn targets(mut it:interp.Interp,p:lower.Lowered,j:Job,w:Int)->List[fuzzer.Report]!fs!time{
+var out:List[fuzzer.Report]=[]
+for k in 0..j.ids.len(){
+out.push(fuzzer.fuzz_block(mut it,p.5[j.ids[k]],j.dirs[k],j.opts,w,share(j.opts.runs,j.jobs,w)))
+}
+out
+}
+fn work(j:Job,w:Int)->List[fuzzer.Report]!io!fs!env!time!net!unsafe!ffi{
+let built=if j.one_at_a_time{
+j.gate.read(|_n|front.program_diag_in(j.main,build.std_dir(j.stddir),true,true,j.passes,j.whole))
+}else{
+front.program_diag_in(j.main,build.std_dir(j.stddir),true,true,j.passes,j.whole)
+}
+match built{
+ok(checked)=>{
+let p=checked.0
+var it=interp.new_runner(p.0,p.1,host.make([],false))
+targets(mut it,p,j,w)
+}
+err(_)=>[]
+}
+}
+// The reports of the workers for one block put together: the inputs add up, the edges are the most any worker saw, the
+// crash is the first worker's that found one.
+fn merge(rs:List[fuzzer.Report])->fuzzer.Report{
+var out=rs[0]
+for k in 1..rs.len(){
+let r=rs[k]
+out.execs+=r.execs
+if r.edges>out.edges{
+out.edges=r.edges
+}
+if r.corpus>out.corpus{
+out.corpus=r.corpus
+}
+for f in r.fresh{
+out.fresh.push(f)
+}
+if out.crash.is_none()and r.crash.is_some(){
+out.crash=r.crash
+out.crash_input=r.crash_input
+out.crash_from=r.crash_from
+out.crash_at=r.crash_at
+}
+if r.micros>out.micros{
+out.micros=r.micros
+}
+}
+out
+}
+fn first_line(m:Str)->Str{
+m.split("\n")[0]
+}
+/// `fuzz [FILE|DIR] [NAME] [--time S] [--runs N] [--seed N] [--jobs N] [--blind] [--no-dict] [--no-save] [--max-len N] [--fuel N]
+/// [--no-opt|--opt=LIST] [--std DIR]`: fuzz the `fuzz` blocks of the program (those whose name has NAME in it, or matches the glob).
+/// A crash is minimized and saved in `testdata/fuzz/NAME/crash-HASH` beside the file, the inputs that reached new code next to
+/// it; `siq test` replays them. Without `--time` and `--runs`: 10000 inputs a block. Status 1 when one crashes.
+pub fn cli(args0:List[Str])!fs!env!io!unsafe!ffi!time!net!async{
+var o=fuzzer.defaults()
+var filters:List[Str]=[]
+var jobs=1
+var rest:List[Str]=[args0[0]]
+var k=1
+while k<args0.len(){
+let a=args0[k]
+let more=k+1<args0.len()
+if a=="--time"or a=="--runs"or a=="--seed"or a=="--jobs"or a=="-j"or a=="--max-len"or a=="--fuel"or a=="--filter"{
+if not more{
+bad("`{a}` needs a value")
+}
+let v=args0[k+1]
+k+=1
+if a=="--time"{
+o.time=number(a,v)
+}else if a=="--runs"{
+o.runs=number(a,v)
+}else if a=="--seed"{
+o.seed=number(a,v)
+}else if a=="--jobs"or a=="-j"{
+jobs=number(a,v)
+if jobs<1{
+bad("`--jobs` needs at least 1")
+}
+}else if a=="--max-len"{
+o.max_len=number(a,v)
+}else if a=="--fuel"{
+o.fuel=number(a,v)
+}else{
+filters.push(v)
+}
+}else if a=="--blind"{
+o.blind=true
+}else if a=="--no-dict"{
+o.dict=false
+}else if a=="--no-save"{
+o.save=false
+}else if a=="--std"{
+rest.push(a)
+if more{
+rest.push(args0[k+1])
+}
+k+=1
+}else if a.starts_with("-"){
+rest.push(a)
+}else if a.ends_with(".sq")or fs.exists(a){
+rest.push(a)
+}else{
+filters.push(a)
+}
+k+=1
+}
+if o.time==0 and o.runs==0{
+o.runs=10000
+}
+let po=runner.parse_opts(rest)
+let main_path=match runner.input_of(po.path){
+ok(p)=>p
+err(e)=>{
+bad(e)
+""
+}
+}
+let whole=po.paths.is_empty()or fs.exists("{po.path}/siq.toml")
+let built=front.program_diag_in(main_path,build.std_dir(po.stddir),true,true,po.passes,whole)
+let checked=match built{
+ok(r)=>r
+err(f)=>{
+if f.message!=""{
+io.eprint(build.error_text(f.message))
+}else{
+io.eprint(diag.render_human(f.diags,f.source).trim())
+}
+proc.quit(2)
+return
+}
+}
+let p=checked.0
+var places=checked.2
+var ids:List[Int]=[]
+var dirs:List[Str]=[]
+for ti in 0..p.5.len(){
+let t=p.5[ti]
+if t.is_fuzz and tester.wanted(t.name,filters){
+ids.push(ti)
+dirs.push(fuzzer.corpus_dir(places.locate(t.pos).0,t.name))
+}
+}
+if ids.is_empty(){
+bad("no `fuzz` block{if filters.is_empty() { "" } else { " matches" }} in `{main_path}`")
+}
+let job=Job{main:main_path,stddir:po.stddir,passes:po.passes,whole:whole,opts:o,ids:ids,dirs:dirs,jobs:jobs,gate:Shared.new(0),one_at_a_time:build.host_target()==codegen.TARGET_MACOS}
+var per:List[List[fuzzer.Report]]=[]
+if jobs==1{
+var it=interp.new_runner(p.0,p.1,host.make([],false))
+per.push(targets(mut it,p,job,0))
+}else{
+task.pool(jobs)
+per=task.scope(|s|{
+var handles:List[task.Handle[List[fuzzer.Report]]]=[]
+for w in 0..jobs{
+handles.push(s.spawn(||work(job,w)))
+}
+handles.map(|h|h.join())
+})
+}
+var crashed=false
+for b in 0..ids.len(){
+var parts:List[fuzzer.Report]=[]
+for w in per{
+if b<w.len(){
+parts.push(w[b])
+}
+}
+if parts.is_empty(){
+bad("a worker could not build the program")
+}
+let r=merge(parts)
+let dir=dirs[b]
+var saved=0
+if o.save{
+var names:List[Str]=[]
+for f in r.fresh{
+let n=fuzzer.digest(f)
+if not names.contains(n){
+names.push(n)
+let _s=fuzzer.save_input(dir,"",f)
+saved+=1
+}
+}
+}
+let ms=r.micros/1000
+let rate=if r.micros>0{r.execs*1000000/r.micros}else{0}
+let extra="{ms} ms, {rate} execs/s"
+match r.crash{
+none=>print("fuzz \"{r.name}\": {r.execs} execs, {r.edges} edges, corpus {r.corpus} (+{saved} saved), no crash ({extra})")
+some(m)=>{
+crashed=true
+print("fuzz \"{r.name}\": CRASH at exec {r.crash_at} of {r.execs} ({extra})")
+print("  {first_line(m)}")
+for line in m.split("\n").drop(1){
+print("  {line}")
+}
+print("  input: {fuzzer.show_input(r.crash_input)} ({r.crash_input.len()} bytes, from {r.crash_from})")
+if o.save{
+let name=fuzzer.save_input(dir,"crash-",r.crash_input)
+print("  saved: {dir}/{name} (`siq test` replays it)")
+}
+}
+}
+}
+proc.quit(if crashed{1}else{0})
+}

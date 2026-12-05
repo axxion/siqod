@@ -13,14 +13,14 @@ print(a)
 
 Top-level statements are the body of `main` (then no `fn main`); items may come before or after.
 
-- A file is a module. `main` is the entry point; it needs no `pub` and no effect list. `siq run file.sq -- args`, `siq build file.sq` (`--target wasm`, ...: `siq topic targets`).
+- A file is a module. `main` is the entry point; it needs no `pub` or effect list. `siq run file.sq -- args`, `siq build file.sq` (`--target wasm`, ...: `siq topic targets`).
 - Always in scope: `print(value)` (any `Show` value), `args()`, `arg(i)` (`""` when absent), `min(a,b)`, `max(a,b)`, `abs(n)`, `gcd(a,b)`, `pow(n,e)`; a local may take these names. Library modules need no `use` (`fs.read_text(p)`); `use std.<module>` also imports one (`module.name`). Packages: `siq topic packages`.
 - No semicolons: a newline ends a statement; a line continues when it ends with an operator, `,`, `=`, `->` or `=>`, or the next starts with `.`. Braces delimit blocks. Write every block compact (`siq fmt` makes it): no indentation, no blank lines, a space only where two tokens would merge (`a+b==c`, `if x{`, `}else{`).
 
 ## Names
 
 Types, traits and variants are `PascalCase`; functions, values, fields and modules `snake_case`; constants `SCREAMING_CASE`.
-Shadowing is allowed (a new `let x` hides the old one in its block). Unused bindings warn; prefix with `_`.
+Shadowing: a new `let x` hides the old one in its block. Unused bindings warn; prefix with `_`.
 
 ## Values and types
 
@@ -44,7 +44,7 @@ Shadowing is allowed (a new `let x` hides the old one in its block). Unused bind
 - `a + b` joins two `Str` or two lists, `s * n` and `n * xs` repeat, `a ** n` is the power (`Int ** Int`, `Float ** Int` or `Float`; `-2 ** 2` is `-4`; an `Int` exponent below 0 panics).
 - Strings interpolate: `"total: {a + b}"`; `\{` is a literal brace (`"a\{2,5}"`). Strings inside braces need no escaping: `"{xs.join(", ")}"`. Escapes `\n \r \t \0 \\ \" \'`; `"\\n"` is a backslash and an `n`.
 - `let` binds (a new `let` shadows); `var` can be reassigned (`=`, `+=`, `-=`, `*=`, `/=`, `%=`). A `let` its function changes becomes a `var`.
-- Tuple assignment changes several places at once, the right side first: `(a, b) = (b, a + b)`, `(xs[i], xs[j]) = (xs[j], xs[i])`.
+- Tuple assignment changes several places at once, right side first: `(a, b) = (b, a + b)`, `(xs[i], xs[j]) = (xs[j], xs[i])`.
 - `var xs = []`, `Map.new()`, `Set.new()` take their types from later use.
 
 ## Control flow
@@ -245,8 +245,8 @@ assert r*r<=n and(r+1)*(r+1)>n
 }
 ```
 
-- `requires` / `ensures` / `invariant` (pure) are checked at compile time for constant inputs and at run time otherwise.
-- `test "name" { }` and `prop "name" (x: T) { }` run with `siq test file.sq` (`--filter NAME`, `--list`: `siq topic testing`); props get 100 shrunk inputs. `siq bench`, `siq profile`: `siq topic profile`.
+- `requires` / `ensures` / `invariant` (pure) are checked at compile time for constant inputs, else at run time.
+- `siq test file.sq` runs `test "name" { }`, `prop "name" (x: T) { }` (100 shrunk inputs) and `fuzz "name" (d: Bytes) { }` (`siq fuzz`) (`--filter NAME`, `--list`: `siq topic testing`). `siq bench`, `siq profile`: `siq topic profile`.
 
 ## Standard library
 

@@ -7,6 +7,7 @@ use pkg.build
 use pkg.changed
 use pkg.codegen
 use pkg.diag
+use pkg.fuzzer
 use pkg.front
 use pkg.host
 use pkg.interp
@@ -45,7 +46,7 @@ some(m)=>"FAIL  {r.file} \"{r.name}\": {m}"
 }
 // Whether `name` is one the filters ask for: none given asks for all; a filter with `*` or `?` is a glob over the whole
 // name, any other a part of it.
-fn wanted(name:Str,filters:List[Str])->Bool{
+pub fn wanted(name:Str,filters:List[Str])->Bool{
 if filters.is_empty(){
 return true
 }
@@ -89,8 +90,13 @@ j+=1
 j==p.len()
 }
 // Runs one test or property of the program on `it`.
-fn run_one(mut it:interp.Interp,file:Str,t:lower.TestInfo)->Ran!time{
+fn run_one(mut it:interp.Interp,file:Str,t:lower.TestInfo,dir:Str)->Ran!time!fs{
 let start=time.now()
+if t.is_fuzz{
+// A `fuzz` block runs its saved inputs: the empty one and the files of its directory.
+let r=fuzzer.replay(mut it,t,dir)
+return Ran{file:file,name:t.name,failure:r.failure,micros:time.elapsed(start).nanos()/1000,cases:r.inputs}
+}
 if t.is_prop{
 let r=props.run(mut it,t.name,t.fid,t.params)
 return Ran{file:file,name:t.name,failure:r.failure,micros:time.elapsed(start).nanos()/1000,cases:r.cases}
@@ -113,6 +119,7 @@ stddir:Str
 passes:Int
 whole:Bool
 ids:List[Int]
+dirs:List[Str]
 file:Str
 next:Atomic[Int]
 gate:Shared[Int]
@@ -139,7 +146,7 @@ let k=j.next.add(1)
 if k>=j.ids.len(){
 break
 }
-out.push((k,run_one(mut it,j.file,p.5[j.ids[k]])))
+out.push((k,run_one(mut it,j.file,p.5[j.ids[k]],j.dirs[k])))
 }
 }
 err(_)=>{}
@@ -148,16 +155,16 @@ out
 }
 // Runs the tests `ids` of the program `p` (indices of `p.5`) on `jobs` workers; the results come back in the order of `ids`,
 // whatever the order they finished in.
-fn run_all(p:lower.Lowered,ids:List[Int],main_path:Str,stddir:Str,passes:Int,whole:Bool,jobs:Int)->List[Ran]!io!fs!env!time!net!unsafe!ffi!async{
+fn run_all(p:lower.Lowered,ids:List[Int],dirs:List[Str],main_path:Str,stddir:Str,passes:Int,whole:Bool,jobs:Int)->List[Ran]!io!fs!env!time!net!unsafe!ffi!async{
 if jobs<=1 or ids.len()<2{
 var it=interp.new_runner(p.0,p.1,host.make([],false))
 var out:List[Ran]=[]
 for id in ids{
-out.push(run_one(mut it,main_path,p.5[id]))
+out.push(run_one(mut it,main_path,p.5[id],dirs[out.len()]))
 }
 return out
 }
-let job=Job{main:main_path,stddir:stddir,passes:passes,whole:whole,ids:ids,file:main_path,next:Atomic.new(0),gate:Shared.new(0),one_at_a_time:build.host_target()==codegen.TARGET_MACOS}
+let job=Job{main:main_path,stddir:stddir,passes:passes,whole:whole,ids:ids,dirs:dirs,file:main_path,next:Atomic.new(0),gate:Shared.new(0),one_at_a_time:build.host_target()==codegen.TARGET_MACOS}
 let n=if jobs<ids.len(){jobs}else{ids.len()}
 task.pool(n)
 let parts=task.scope(|s|{
@@ -327,7 +334,7 @@ if listing{
 for t in p.5{
 if wanted(t.name,filters){
 let at=places.locate(t.pos)
-let kind=if t.is_prop{"prop"}else if t.is_bench{"bench"}else{"test"}
+let kind=if t.is_prop{"prop"}else if t.is_bench{"bench"}else if t.is_fuzz{"fuzz"}else{"test"}
 if o.json{
 listed.push("\{\"file\":{diag.json_str(at.0)},\"line\":{at.1},\"col\":{at.2},\"kind\":\"{kind}\",\"name\":{diag.json_str(t.name)}\}")
 }else{
@@ -340,6 +347,8 @@ continue
 // Tests first, then properties, each in the order of the program; with `--changed` not those of a file that is as the
 // last green run had it.
 var ids:List[Int]=[]
+// The directory of the saved inputs of each (`fuzz` blocks only).
+var dirs:List[Str]=[]
 // The files with tests in the program: of a single file, only these (and the file itself) are known to have passed.
 var seen:List[Str]=[changed.key(main_path,root)]
 var files:List[Str]=[]
@@ -358,10 +367,11 @@ skipped+=1
 continue
 }
 ids.push(ti)
+dirs.push(if t.is_fuzz{fuzzer.corpus_dir(places.locate(t.pos).0,t.name)}else{""})
 files.push(file)
 }
 }
-let ran=run_all(p,ids,main_path,o.stddir,o.passes,whole[mi],jobs)
+let ran=run_all(p,ids,dirs,main_path,o.stddir,o.passes,whole[mi],jobs)
 var broken:List[Str]=[]
 for k in 0..ran.len(){
 let r=ran[k]

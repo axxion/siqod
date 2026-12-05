@@ -75,9 +75,27 @@ h
 struct Gen{
 cx:tyctx.Cx
 state:Int
+// A `fuzz` block's input: the words come from these bytes (read little-endian, zeros after the end) instead of the generator.
+feeding:Bool
+fed:List[Int]
+fed_at:Int
 }
 impl Gen{
 fn next(mut self)->Int{
+if self.feeding{
+var w=[0,0]
+for half in 0..2{
+var x=0
+for k in 0..4{
+let at=self.fed_at+half*4+k
+let b=if at<self.fed.len(){self.fed[at]}else{0}
+x=x|(b<<(8*k))
+}
+w.set(half,x)
+}
+self.fed_at+=8
+return join(w[1],w[0])
+}
 self.state=add64(self.state,GOLDEN)
 var z=self.state
 z=mul64(z^lsr(z,30),MIX1)
@@ -565,6 +583,68 @@ pub struct Outcome{
 pub failure:Opt[Str]
 pub cases:Int
 }
+/// The arguments of a `fuzz` block from its input `data` (bytes, 0 to 255): a `Bytes` parameter is the rest of the input (a
+/// length byte first when more parameters follow), a `Str` the same as text (UTF-8 when it is valid, else one character a
+/// byte), every other type is generated from the next bytes as a `prop` generates it, empty input being the smallest value.
+pub fn fuzz_args(cx:tyctx.Cx,tys:List[types.Ty],data:List[Int])->Res[List[interp.Rv],Str]{
+var g=Gen{cx:cx,state:0,feeding:true,fed:data,fed_at:0}
+var out:List[interp.Rv]=[]
+var at=0
+for i in 0..tys.len(){
+let t=tys[i]
+let var_len=match t{
+TBytes=>true
+TStr=>true
+_=>false
+}
+if not var_len{
+g.fed_at=at
+out.push(g.value(t,16)?)
+at=g.fed_at
+continue
+}
+var want=-1
+if i+1<tys.len(){
+want=if at<data.len(){data[at]}else{0}
+at+=1
+}
+var n=data.len()-at
+if want>=0 and want<n{
+n=want
+}
+if n<0{
+n=0
+}
+var part:List[Int]=[]
+for k in 0..n{
+part.push(data[at+k])
+}
+at+=n
+g.fed_at=at
+match t{
+TBytes=>{
+var items:List[interp.Rv]=[]
+for b in part{
+items.push(interp.Rv.RInt(b))
+}
+out.push(interp.Rv.RList(items))
+}
+_=>{
+match interp.utf8_text(part){
+some(s)=>out.push(interp.Rv.RStr(s))
+none=>{
+var cs:List[Str]=[]
+for b in part{
+cs.push("{Char.from_code_unchecked(b)}")
+}
+out.push(interp.Rv.RStr(Str.join_all(cs)))
+}
+}
+}
+}
+}
+ok(out)
+}
 /// The message of the trap `fid` ends in when run with `args` on a fresh interpreter (no memory, no tables,
 /// but what `it` learned about the functions).
 fn trap_of(mut it:interp.Interp,fid:Int,args:List[interp.Rv])->Opt[Str]{
@@ -579,7 +659,7 @@ err(m)=>some(m)
 /// shrink the input and report it. `template` is an interpreter to copy for each call.
 pub fn run(mut template:interp.Interp,name:Str,fid:Int,params:List[Str])->Outcome{
 let tys=template.funcs[fid].params
-var g=Gen{cx:template.cx,state:seed(name)}
+var g=Gen{cx:template.cx,state:seed(name),feeding:false,fed:[],fed_at:0}
 for case in 0..CASES{
 var args:List[interp.Rv]=[]
 for t in tys{

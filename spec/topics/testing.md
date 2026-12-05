@@ -1,6 +1,6 @@
 # Topic: testing and contracts
 
-`siq test file.sq` runs `test` and `prop` blocks; `siq test` in a package runs them all. Tests sit next to the code and see its private items.
+`siq test file.sq` runs `test`, `prop` and `fuzz` blocks; `siq test` in a package runs them all. Tests sit next to the code and see its private items.
 
 ```siqod run
 fn isqrt(n:Int)->Int
@@ -44,4 +44,31 @@ print(isqrt(99))
 - A failing `assert` says what was compared and where: `assert a == [1, 3]` prints `assertion failed: a == [1, 3]`, then `left: [1, 2]`, `right: [1, 3]` and `at file.sq:12:5`; the same for `!=`, `<`, `<=`, `>`, `>=` (the operands are shown as the program writes values: text and characters quoted); `m.is_some()`, `is_none`, `is_ok`, `is_err`, `is_empty` on a name or field show `value:`; any other condition shows the expression and the place. `assert cond, "why"` puts the text first (`assertion failed: why`, then `expression: cond` and the rest). The same message is the trap of a program on the interpreter, natively and in wasm.
 - `siq test --json` reports each test as data; `siq test std.net` runs a library module's tests.
 - Code blocks in `///` comments run as tests.
-- A `test` or `prop` is a keyword only before a string at the start of an item.
+- A `test`, `prop`, `bench` or `fuzz` is a keyword only before a string at the start of an item.
+
+## Fuzzing: `fuzz` blocks and `siq fuzz`
+
+```siqod run
+fn parse(data:Bytes)->Int{
+if data.len()>=3 and data.byte_at(0)==70 and data.byte_at(1)==85 and data.byte_at(2)==90{
+panic("bad magic")
+}
+data.len()
+}
+fuzz"parse never traps"(data:Bytes){
+let _n=parse(data)
+}
+print(parse("FU".to_bytes()))
+```
+
+```output
+2
+```
+
+- `fuzz "name" (data: Bytes) { ... }` is fuzzed by `siq fuzz`, not run by `siq run`. The parameters are the input: `Bytes` is the input (the rest of it when more parameters follow, a length byte first), `Str` the same as text (UTF-8 when valid, else a character per byte), any other type is made from the next bytes as a `prop` makes it (`n: Int, flag: Bool, name: Str`; the empty input is the smallest value). A trap (`panic`, `assert`, index, overflow, contract) or a run of over 4,000,000 instructions (`--fuel N`) is a crash; a block may return any way it likes. Check results inside it: `assert decode(encode(x)) == x`.
+- `siq fuzz [FILE|DIR] [NAME] [--time S] [--runs N] [--seed N] [--jobs N] [--blind] [--no-dict] [--no-save] [--max-len N] [--fuel N]` fuzzes the blocks whose name has NAME (or matches the glob), 10,000 inputs each unless `--time` or `--runs`; status 1 on a crash. It prints `fuzz "name": 1533 execs, 4 edges, corpus 6 (+6 saved), no crash (4 ms, ...)` or `CRASH at exec N`, the trap and the input as hex and text.
+- Coverage: the interpreter counts the edges between blocks (hashed, with how often, as AFL does); an input that reaches a new edge or count joins the corpus and is mutated further, together with the constants the code compares against (a dictionary taken from the comparisons and text in the functions the block reaches). On a three-byte magic (six seeds): found in 745 to 3,400 inputs, 3,500 to 22,000 with `--no-dict`, 38,000 to over 300,000 with `--blind` (no feedback; 2 seeds miss), never in 300,000 with both off.
+- Deterministic: the same seed, program and corpus give the same inputs and report; `--jobs N` splits the inputs over N workers (own seed and interpreter each). `--seed` defaults to 1.
+- A crash is cut down (pieces removed, bytes zeroed, the same trap) and saved as `testdata/fuzz/NAME/crash-HASH` beside the file; inputs that reached new code are saved there too (`--no-save` keeps nothing) and start the next run. Put a file there to seed a block (a valid PNG for a decoder).
+- `siq test` runs each `fuzz` block on the empty input and every file of its directory, so a saved crash fails until the bug is fixed and stays as a regression test. `siq test --list` says `fuzz`.
+- `examples/fuzz/parsers.sq` fuzzes `std.json`, `csv`, `png`, `url`, `regex`, `tz`, `base64`, `date` and `template` (and found a trap in `tz.parse` on non-ASCII text, saved as `testdata/fuzz/tz/crash-*`). Not built: native counting (the interpreter is the engine), leak crashes, `siq test --coverage`.

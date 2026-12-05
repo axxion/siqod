@@ -763,7 +763,7 @@ out.push(s.byte_at(i))
 out
 }
 /// The text of UTF-8 `bytes`, or `none` when they are not valid.
-fn utf8_text(bytes:List[Int])->Opt[Str]{
+pub fn utf8_text(bytes:List[Int])->Opt[Str]{
 var chars:List[Str]=[]
 var i=0
 let n=bytes.len()
@@ -840,13 +840,20 @@ cells:List[Rv]
 locked:List[Bool]
 // The words of what replaces the effects of `fs`, `net` and `time` (`sys.fake0` to `sys.fake2`).
 fakes:List[Int]
+// Edge coverage for `siq fuzz` (`cov_on`): one counter (0 to 255) per hashed edge `previous block -> block`, across calls, the
+// indices of the counters that left zero, and the hash of the last block.
+pub cov_on:Bool
+pub cov:List[Int]
+pub cov_hit:List[Int]
+cov_prev:Int
 }
+pub const COV_SIZE=65536
 pub fn new_interp(funcs:List[sir.Func],cx:tyctx.Cx)->Interp{
-Interp{funcs:funcs,cx:cx,depth:0,max_depth:MAX_DEPTH,fuel:MAX_INT_FUEL,mem:[],kills:no_kills(funcs.len()),memo:Map.new(),pure:true,host:|n,a|err("`{n}` is not available"),frames:[],global:0,cancel_flag:0,boxes:[],free_boxes:[],failures:[],cells:[],locked:[],fakes:[0,0,0,0,0,0]}
+Interp{funcs:funcs,cx:cx,depth:0,max_depth:MAX_DEPTH,fuel:MAX_INT_FUEL,mem:[],kills:no_kills(funcs.len()),memo:Map.new(),pure:true,host:|n,a|err("`{n}` is not available"),frames:[],global:0,cancel_flag:0,boxes:[],free_boxes:[],failures:[],cells:[],locked:[],fakes:[0,0,0,0,0,0],cov_on:false,cov:[],cov_hit:[],cov_prev:0}
 }
 /// An interpreter for running a program: effects go to `host`.
 pub fn new_runner(funcs:List[sir.Func],cx:tyctx.Cx,host:|Str,List[Rv]|->Res[Rv,Str])->Interp{
-Interp{funcs:funcs,cx:cx,depth:0,max_depth:MAX_DEPTH,fuel:MAX_INT_FUEL,mem:[],kills:no_kills(funcs.len()),memo:Map.new(),pure:false,host:host,frames:[],global:0,cancel_flag:0,boxes:[],free_boxes:[],failures:[],cells:[],locked:[],fakes:[0,0,0,0,0,0]}
+Interp{funcs:funcs,cx:cx,depth:0,max_depth:MAX_DEPTH,fuel:MAX_INT_FUEL,mem:[],kills:no_kills(funcs.len()),memo:Map.new(),pure:false,host:host,frames:[],global:0,cancel_flag:0,boxes:[],free_boxes:[],failures:[],cells:[],locked:[],fakes:[0,0,0,0,0,0],cov_on:false,cov:[],cov_hit:[],cov_prev:0}
 }
 const MAX_INT_FUEL=9223372036854775807
 fn pure_blocked(head:Str)->Bool{
@@ -2047,6 +2054,34 @@ self.boxes=[]
 self.free_boxes=[]
 self.failures=[]
 }
+/// Counts the edges of the runs that follow (`cov`), from a clean map.
+pub fn cover_on(mut self){
+self.cov_on=true
+self.cov=zeros(COV_SIZE)
+self.cov_hit=[]
+self.cov_prev=0
+}
+/// Clears the counters the last run touched.
+pub fn cover_clear(mut self){
+for i in self.cov_hit{
+self.cov.set(i,0)
+}
+self.cov_hit=[]
+self.cov_prev=0
+}
+fn cover(mut self,fid:Int,block:Int){
+let h=fid*2654435761+block*40503
+let cur=(h^(h>>16))&65535
+let i=(cur^self.cov_prev)&65535
+let c=self.cov[i]
+if c==0{
+self.cov_hit.push(i)
+}
+if c<255{
+self.cov.set(i,c+1)
+}
+self.cov_prev=cur>>1
+}
 pub fn call(mut self,fid:Int,own args:List[Rv])->Res[Rv,Str]{
 if self.depth>=self.max_depth{
 return err("stack overflow: recursion too deep")
@@ -2080,7 +2115,15 @@ var vals:List[Rv]=kl.blank
 var block=0
 var incoming=args
 let no_args:List[Rv]=[]
+if self.cov_on{
+self.cover(fid,0)
+}
 loop{
+// A block counts too, so that a loop with nothing in it (`while true{}`) still runs out of budget.
+if self.fuel==0{
+return err("evaluation budget exhausted")
+}
+self.fuel-=1
 let b=f.blocks[block]
 if incoming.len()>0{
 for k in 0..b.params.len(){
@@ -2191,6 +2234,9 @@ match term{
 TJump(t,a)=>{
 transfer(mut vals,f.blocks[t].params,a,tmask,0)
 block=t
+if self.cov_on{
+self.cover(fid,block)
+}
 }
 TBranch(c,t,ta,e,ea)=>{
 match vals[c]{
@@ -2201,6 +2247,9 @@ block=t
 }else{
 transfer(mut vals,f.blocks[e].params,ea,tmask,1+ta.len())
 block=e
+}
+if self.cov_on{
+self.cover(fid,block)
 }
 }
 _=>return err("branch on a non-boolean")
@@ -2215,6 +2264,9 @@ if c.0==k{
 block=c.1
 break
 }
+}
+if self.cov_on{
+self.cover(fid,block)
 }
 }
 _=>return err("switch on a non-integer")

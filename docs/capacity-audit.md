@@ -47,7 +47,7 @@ Both are AI-written. Every claim below was treated as a hypothesis and checked a
 | Total order for floats in `sort`, `min`, `max`, keys | R1 | **7.2 (new)** |
 | `embed` confined to the package; embedded files in `siq.lock` | probe | **7.3 (new)** |
 | `!proc` grants limited to named executables | R1 | 7.4 (new) |
-| `fuzz` blocks and `siq fuzz` with edge coverage | R1, R2; `design.md` §tests `[open]` | 7.5 (new) |
+| `fuzz` blocks and `siq fuzz` with edge coverage | R1, R2; `design.md` §10 | 7.5 (done: edge counters in the interpreter; native counters open) |
 | Generational arena (`SlotMap` + secondary maps) for graphs and ECS | R1 | 7.6 (new) |
 | Bounded, incremental freeing for real-time code (no cascade pauses) | R1 | 7.7 (new, measure first) |
 | Deterministic simulation: one seed over `fs`, `net`, `time`, `rand` and the scheduler, with fault injection | R2 | 7.8 (new) |
