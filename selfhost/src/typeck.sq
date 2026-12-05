@@ -1011,6 +1011,12 @@ self.oblige(map.get(g.name).unwrap_or(types.Ty.TError),b,span)
 }
 }
 let ret=params.pop().unwrap_or(types.Ty.TError)
+// A parameter the function changes (`mut`) is one of the function type (7.18).
+for i in 0..params.len(){
+if i<sig.params.len()and sig.params[i].mode==ast.ParamMode.Mut{
+params.set(i,types.mut_arg(params[i]))
+}
+}
 types.Ty.TFn(params,ret,concrete_effects(sig))
 }
 fn fresh_adt(mut self,id:Int)->(types.Ty,Map[Str,types.Ty]){
@@ -2947,7 +2953,11 @@ self.err("E0404",e.span.lo,e.span.hi,"`{fname}` takes at least {params.len()} ar
 let fname=src_text(callee)
 self.err("E0404",e.span.lo,e.span.hi,"`{fname}` takes {params.len()} argument{if params.len()==1{""}else{"s"}}, but {args.len()} were given")
 }
-let modes=self.param_modes(callee)
+var modes=self.param_modes(callee)
+if modes.is_none(){
+// A closure or function value: its type says which parameters are lent for change (7.18).
+modes=some(params.map(|p|if types.is_mut_arg(p){ast.ParamMode.Mut}else{ast.ParamMode.Borrow}))
+}
 if args.any(|a|match a.expr.kind{
 Closure{..}=>true
 _=>false
@@ -2958,7 +2968,7 @@ for i in 0..args.len(){
 let a=args[i]
 var pt:Opt[types.Ty]=none
 if i<params.len(){
-pt=some(params[i])
+pt=some(types.unmut(params[i]))
 }
 let at0=self.check_expr(a.expr,pt)
 if a.mode==ast.ParamMode.Mut{
@@ -2981,6 +2991,7 @@ self.cx.findings.push(diag.fixed("E0405",at.lo,at.hi,"parameter {i + 1} takes `{
 none=>{}
 }
 }
+self.check_closure_exclusive(callee,args,params)
 ret
 }
 TVar(_)=>{
@@ -4520,6 +4531,7 @@ Atomic=>some(["Clone","Send"].contains(tr))
 Buf=>some(["Eq","Show","Clone","Send"].contains(tr))
 Arena=>some(false)
 Pool=>some(false)
+MutArg=>some(false)
 }
 }
 TFn(_,_,_)=>some(["Clone","Send"].contains(tr))
@@ -4811,6 +4823,85 @@ self.rlocals.set(l,resolver.Local{name:r.name,lo:r.lo,mutable:true,used:r.used,k
 self.promoted.push(l)
 true
 }
+// The local a place starts at (`m`, `m.items[i]`), if it is one.
+fn root_local(self,x:ast.Expr)->Opt[Int]{
+var root=x
+loop{
+match root.kind{
+Field{base:b,..}=>root=b
+TupleField{base:b,..}=>root=b
+Index{base:b,..}=>root=b
+_=>break
+}
+}
+match root.kind{
+Ident(_)=>{
+match self.uses.get(root.span.lo){
+some(Local(l))=>some(l)
+_=>none
+}
+}
+_=>none
+}
+}
+// Exclusivity of a closure with `mut` parameters (7.18, E0510): the receiver (`mut self`) and the `mut` arguments of the call are lent for
+// the whole call, so a closure literal handed to a `|mut T| -> R` parameter must not name them.
+fn check_closure_exclusive(mut self,callee:ast.Expr,args:List[ast.Arg],params:List[types.Ty]){
+var lent:List[Int]=[]
+match callee.kind{
+Field{base,..}=>{
+match self.self_modes.get(key(callee.span.lo,callee.span.hi)){
+some(m)=>{
+if m==ast.ParamMode.Mut{
+match self.root_local(base){
+some(l)=>lent.push(l)
+none=>{}
+}
+}
+}
+none=>{}
+}
+}
+_=>{}
+}
+for a in args{
+if a.mode==ast.ParamMode.Mut{
+match self.root_local(a.expr){
+some(l)=>lent.push(l)
+none=>{}
+}
+}
+}
+if lent.is_empty(){
+return
+}
+for i in 0..args.len(){
+if i>=params.len(){
+break
+}
+let has_mut=match self.shallow(params[i]){
+TFn(ps,_,_)=>ps.any(|p|types.is_mut_arg(p))
+_=>false
+}
+if not has_mut{
+continue
+}
+match args[i].expr.kind{
+Closure{..}=>{
+for l in lent{
+if self.mentions_local(args[i].expr,l){
+let nm=self.rlocals[l].name
+let sp=args[i].expr.span
+var d=diag.error("E0510",sp.lo,sp.hi,"this closure names `{nm}`, which the call lends for change while the closure runs")
+d.note("the call changes `{nm}` (a `mut self` receiver or a `mut` argument), and the closure's `mut` parameter is a part of it: read what you need first (`let n = {nm}.len()`) and use `n` in the closure")
+self.cx.findings.push(d)
+}
+}
+}
+_=>{}
+}
+}
+}
 // A `mut` argument changes the variable it names: a `let` of this function becomes a `var` (6.1l), and a closure that
 // passes an outer variable on as `mut` changes it from outside (the cell rules of 6.1k).
 fn note_mut_arg(mut self,x:ast.Expr){
@@ -4930,18 +5021,45 @@ var ptys:List[types.Ty]=[]
 for i in 0..params.len(){
 let p=params[i]
 var t=types.Ty.TError
+// `|mut T|` in the expected type: the literal must say `mut` too, and the other way round (7.18).
+var wants_mut=false
+var wrap=p.mode==ast.ParamMode.Mut
+match exp_params[i]{
+some(ep0)=>{
+let ep=self.shallow(ep0)
+wants_mut=types.is_mut_arg(ep)
+wrap=wants_mut
+if split.is_none(){
+let at=p.name.span
+if wants_mut and p.mode!=ast.ParamMode.Mut{
+// Taken as `mut` from here on, so the body is not reported again for changing it.
+match self.local_id(p.name.span.lo){
+some(l)=>{
+let r=self.rlocals[l]
+self.rlocals.set(l,resolver.Local{name:r.name,lo:r.lo,mutable:true,used:r.used,kw:r.kw,param:r.param})
+}
+none=>{}
+}
+self.cx.findings.push(diag.fixed("E0405",at.lo,at.hi,"parameter {i + 1} of this closure is lent for change (`mut`); the closure must say so",at.lo,at.lo,"mut "))
+}else if not wants_mut and p.mode==ast.ParamMode.Mut{
+self.cx.findings.push(diag.fixed("E0405",at.lo-4,at.hi,"parameter {i + 1} of this closure is passed by borrow; remove `mut`",at.lo-4,at.lo,""))
+}
+}
+}
+none=>{}
+}
 match p.ty{
 some(ann)=>{
 let at=self.lower(ann)
 match exp_params[i]{
-some(ep)=>self.mismatch(p.name.span,ep,at)
+some(ep)=>self.mismatch(p.name.span,types.unmut(ep),at)
 none=>{}
 }
 t=at
 }
 none=>{
 match exp_params[i]{
-some(ep)=>t=ep
+some(ep)=>t=types.unmut(ep)
 none=>t=self.fresh()
 }
 }
@@ -4953,7 +5071,11 @@ some(l)=>self.split_locals.push(l)
 none=>{}
 }
 }
+if wrap{
+ptys.push(types.mut_arg(t))
+}else{
 ptys.push(t)
+}
 }
 var rt=types.Ty.TError
 match ret{

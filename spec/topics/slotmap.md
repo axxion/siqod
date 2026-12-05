@@ -35,11 +35,11 @@ some(30) none 1
 ```
 SlotMap: new() with_capacity(n) with_generation_limit(n)
   insert(v)->Key  insert_with(|key| v)->Key  (the value knows its own key)
-  get(k)->Opt[T]  get_or(k, d)  contains(k)  set(k, v)->Bool  replace(k, v)->Opt[T]  update(k, |v| w)->Bool
+  get(k)->Opt[T]  get_or(k, d)  contains(k)  set(k, v)->Bool  replace(k, v)->Opt[T]  update(k, |v| w)->Bool  edit(k, |mut v| r)->Opt[R]
   remove(k)->Opt[T]  clear()  retain(|k, v| keep)
   keys()  values()  entries()->List[(Key, T)]  for_each(|k, v| ..)    (all in slot order)
   len() is_empty() slots() retired() is_valid()
-SecondaryMap: new() insert(k, v)->Opt[T] get get_or contains update remove clear retain keys values entries for_each len is_empty
+SecondaryMap: new() insert(k, v)->Opt[T] get get_or contains update edit remove clear retain keys values entries for_each len is_empty
   prune(owner)  (drops the entries of keys that are no longer in the owner)  is_valid()
 ```
 
@@ -62,15 +62,18 @@ Iteration is by slot index, the same on every run and target (the interpreter, n
 
 A slot's generation goes up by one at each insert and each remove: odd while the slot holds a value, even while it is empty, and a key always has an odd one. It is stored as an `Int` with the limit `MAX_GENERATION` (2^32 - 1, about two billion values per slot). A slot whose next generation would pass the limit is retired: it holds nothing, is never used again (so no old key can match a new value), `retired()` counts it and `slots()` still counts it. `with_generation_limit(n)` sets a lower limit (tests, small keys); an even `n` counts as the odd number below it.
 
-## Big values and `update`
+## Big values and `edit`
 
-A closure's parameter is a borrow, so `m.update(k, |v| ...)` hands `f` a shared copy: fine for numbers, small structs and handles, and a list or `Str` inside is copied when `f` changes it. To change a large value in place take it out with a placeholder and put it back; the map holds no second reference then, so nothing is copied (200,000 elements, 20,000 changes: 1 ms; with `update` 6.5 s):
+A closure's parameter is a borrow, so `m.update(k, |v| ...)` hands `f` a shared copy: fine for numbers, small structs and handles, and a list or `Str` inside is copied when `f` changes it. To change a value in place use `edit`: its closure takes the value as `mut` (`|mut v| ...`), the map holds no second reference to it while `f` runs, so nothing is copied (200,000 elements, 20,000 changes: 1 ms; with `update` 6.5 s). It gives `some(result)`, or `none` (`f` is not called) for a stale key; `SecondaryMap` has it too:
 
 ```
-var body = world.bodies.replace(k, Body.empty()).unwrap()
-body.tags.push(1)
-let _ok = world.bodies.set(k, body)
+let n = world.bodies.edit(k, |mut b| {
+    b.tags.push(1)
+    b.tags.len()
+})
 ```
+
+The closure may not name the map (`E0510`: `m.edit(k, |mut v| m.len())`): the map is lent for the call, so read what you need first (`let n = m.len()`). Taking the value out with `replace` and putting it back with `set` does the same by hand.
 
 A `SlotMap` in a field of a struct passed as `mut w: World` is changed in place the same way (no copy per call).
 

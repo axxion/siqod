@@ -1,6 +1,6 @@
 # Siqod reference for code generation
 
-Each `siqod` block compiles. A compiler error's fix is usually exact. `siq topic` prints the core, `siq topic NAME` a sheet, `siq topic full` this document.
+Each `siqod` block compiles. An error's fix is usually exact. `siq topic` prints the core, `siq topic NAME` a sheet, `siq topic full` this document.
 
 ## Program
 
@@ -11,11 +11,11 @@ print(a)
 }
 ```
 
-Top-level statements are the body of `main` (then no `fn main`); items may come before or after them.
+Top-level statements are the body of `main` (then no `fn main`); items may come before or after.
 
 - A file is a module. `main` is the entry point; it needs no `pub` and no effect list. `siq run file.sq -- args`, `siq build file.sq` (`--target wasm`, ...: `siq topic targets`).
 - Always in scope: `print(value)` (any `Show` value), `args()`, `arg(i)` (`""` when absent), `min(a,b)`, `max(a,b)`, `abs(n)`, `gcd(a,b)`, `pow(n,e)`; a local may take these names. Library modules need no `use` (`fs.read_text(p)`); `use std.<module>` also imports one (`module.name`). Packages: `siq topic packages`.
-- No semicolons: a newline ends a statement; a line continues when it ends with an operator, `,`, `=`, `->` or `=>`, or the next starts with `.`. Braces delimit blocks. Write the compact layout of every block (`siq fmt` makes it): no indentation, no blank lines, a space only where two tokens would merge (`a+b==c`, `if x{`, `}else{`).
+- No semicolons: a newline ends a statement; a line continues when it ends with an operator, `,`, `=`, `->` or `=>`, or the next starts with `.`. Braces delimit blocks. Write every block compact (`siq fmt` makes it): no indentation, no blank lines, a space only where two tokens would merge (`a+b==c`, `if x{`, `}else{`).
 
 ## Names
 
@@ -43,7 +43,7 @@ Shadowing is allowed (a new `let x` hides the old one in its block). Unused bind
 - No implicit conversions: `x.to[Float]()` (floats truncate; a value that does not fit panics). Integer literals never become floats (`2.0`, not `2`). Overflow, division by zero and out-of-bounds indexing panic; `a.wrap_add(b)`, `wrap_sub`, `wrap_mul` wrap instead.
 - `a + b` joins two `Str` or two lists, `s * n` and `n * xs` repeat, `a ** n` is the power (`Int ** Int`, `Float ** Int` or `Float`; `-2 ** 2` is `-4`; an `Int` exponent below 0 panics).
 - Strings interpolate: `"total: {a + b}"`; `\{` is a literal brace (`"a\{2,5}"`). Strings inside braces need no escaping: `"{xs.join(", ")}"`. Escapes `\n \r \t \0 \\ \" \'`; `"\\n"` is a backslash and an `n`.
-- `let` binds (a new `let` of a name shadows); `var` can be reassigned (`=`, `+=`, `-=`, `*=`, `/=`, `%=`). A `let` that its own function changes is made a `var`; a parameter needs `mut`.
+- `let` binds; `var` can be reassigned (`=`, `+=`, `-=`, `*=`, `/=`, `%=`). A `let` that its own function changes is made a `var`.
 - Tuple assignment changes several places at once, the right side first: `(a, b) = (b, a + b)`, `(xs[i], xs[j]) = (xs[j], xs[i])`.
 - `var xs = []`, `Map.new()`, `Set.new()` take their types from later use.
 
@@ -93,7 +93,7 @@ twice(inc,c)+add(1,2)
 ```
 
 - Parameters are read-only by default. `mut p: T` lets the function change the caller's variable; the call says `f(mut x)` and `x` must be a `var`. `own p: T` takes ownership: `f(own x)`.
-- Closures: `|x| x + 1`, `|a, b| { ... }`, `|| 0`. Their type is written `|Int| -> Int`.
+- Closures: `|x| x + 1`, `|a, b| { ... }`, `|| 0`. Their type is written `|Int| -> Int`; `|mut v| v.push(1)`, type `|mut T| -> R`, changes its argument in place (`s.lock`, `m.edit`).
 - `_` inside a call argument makes the argument a closure: `xs.map(_ * 2)`, `xs.filter(_ > 3)`, `xs.sort_by(_.len())`, `xs.fold(0, _ + _)` (each `_` is the next parameter). Elsewhere `_` is an error (E0113); in patterns it ignores a value.
 - A closure may take a tuple apart: `pairs.map(|(i, x)| i * x)`, or `|i, x|` where one pair is given (`m.entries().map(|k, v| ..)`).
 - A method with no parameters and no effects that only reads its receiver may be written without `()` (`s.len`, `c.code`), unless a function is expected.

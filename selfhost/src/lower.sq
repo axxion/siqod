@@ -1715,7 +1715,7 @@ match fn_ty{
 TFn(params,ret,_)=>{
 let n=if sig.params.len()<params.len(){sig.params.len()}else{params.len()}
 for i in 0..n{
-map=match_ty(sig.params[i].ty,params[i],map)
+map=match_ty(sig.params[i].ty,types.unmut(params[i]),map)
 }
 map=match_ty(sig.ret,ret,map)
 }
@@ -3397,9 +3397,16 @@ captures=captures.sorted().unique()
 let uses_self=mentions_self(body)
 var ptys:List[types.Ty]=[]
 var ret=types.Ty.TError
+var mut_at:List[Int]=[]
 match t{
 TFn(p,r,_)=>{
-ptys=p
+// `|mut v|`: the parameter is owned and given back with the result (the convention of a `mut` parameter of a function).
+for i in 0..p.len(){
+if types.is_mut_arg(p[i]){
+mut_at.push(i)
+}
+}
+ptys=types.unmut_all(p)
 ret=r
 }
 _=>return self.unit()
@@ -3462,9 +3469,13 @@ var all=cap_tys
 for p in ptys{
 all.push(p)
 }
-var func=sir.new_func(name,all,ret,[])
-// Closures borrow their captures (owned by the closure object) and their arguments.
+let first_param=cap_tys.len()
+var func=sir.new_func(name,all,ret,mut_at.map(|i|first_param+i))
+// Closures borrow their captures (owned by the closure object) and their arguments, except the `mut` ones.
 func.borrowed=all.map(|_x|true)
+for i in mut_at{
+func.borrowed.set(first_param+i,false)
+}
 let saved=self.fs
 self.fs=new_fs(func,saved.subst,ret)
 self.fs.self_ty=saved.self_ty
@@ -3527,6 +3538,14 @@ none=>{}
 k+=1
 }
 }
+var mvars:List[Int]=[]
+for i in mut_at{
+match self.local_of(params[i].name.span.lo){
+some(l)=>mvars.push(var_local(l))
+none=>{}
+}
+}
+self.fs.mut_vars=mvars
 var v=self.expr(body)
 // A closure that gives `()` drops what its body gives.
 if ret==types.Ty.TUnit and not self.is_unit(self.vty(v)){
@@ -3746,7 +3765,24 @@ _=>{}
 }
 let f=self.expr(callee)
 let ab=self.args(args)
-self.emit(sir.Inst.ICallIndirect(f,ab.0),t)
+self.finish_indirect(f,ab.0,ab.1,t)
+}
+// A call of a closure value: with `mut` arguments it gives `(result, mut values...)` and the places take the values back (7.18).
+fn finish_indirect(mut self,f:Int,vals:List[Int],wb:List[ast.Expr],ret:types.Ty)->Int{
+if wb.is_empty(){
+return self.emit(sir.Inst.ICallIndirect(f,vals),ret)
+}
+var tys:List[types.Ty]=[ret]
+for p in wb{
+tys.push(self.ty_of(p))
+}
+let r=self.emit(sir.Inst.ICallIndirect(f,vals),types.Ty.TTuple(tys))
+let out=self.emit(sir.Inst.ITupleGet(r,0),ret)
+for k in 0..wb.len(){
+let nv=self.emit(sir.Inst.ITupleGet(r,k+1),tys[k+1])
+self.assign(wb[k],nv)
+}
+out
 }
 fn field_call(mut self,callee:ast.Expr,base:ast.Expr,name:ast.Ident,args:List[ast.Arg],t:types.Ty)->Int{
 // Function of an imported standard-library module.
@@ -3817,7 +3853,7 @@ for i in 0..sfs.len(){
 if sfs[i].name==name.name{
 let fv=self.emit(sir.Inst.IField(recv,i),self.ty_of(callee))
 let fab=self.args(args)
-return self.emit(sir.Inst.ICallIndirect(fv,fab.0),t)
+return self.finish_indirect(fv,fab.0,fab.1,t)
 }
 }
 }
@@ -4178,7 +4214,7 @@ match fn_ty{
 TFn(params,ret,_)=>{
 let n=if s.params.len()<params.len(){s.params.len()}else{params.len()}
 for k in 0..n{
-map=match_ty(s.params[k].ty,params[k],map)
+map=match_ty(s.params[k].ty,types.unmut(params[k]),map)
 }
 map=match_ty(s.ret,ret,map)
 }

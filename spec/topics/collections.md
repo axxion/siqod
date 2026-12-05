@@ -50,6 +50,6 @@ Set: `Set.new()` `len()` `contains(x)` `insert(x)->Bool` `remove(x)->Bool` `to_l
 
 `Array[T, N]`: exactly `N` values, a value that copies (a struct field too; `N` is a literal). `let a: Array[Float, 3] = [1.0, 2.0, 3.0]`, `let z: Array[Float, 16] = Array.fill(0.0)` (the length comes from the type), `a[i]` and `a[i] = x` (a constant index outside `0..N` is `E0487`, a variable one traps), `a.len()` `a.get(i)->Opt` `a.to_list()` `Array.from_list(xs)`, `for x in a`, `==` `<` `Show` `Default` `Hash`. In an `@layout(c)` struct it is the C array `T a[N]`.
 
-`Shared[T]` and `Atomic[T]` hold one value across tasks (see `siq topic tasks`).
+`Shared[T]` and `Atomic[T]` hold one value across tasks (see `siq topic tasks`). To change a map's value in place, with no copy of a list or `Str` in it: `m.edit(k, default, |mut v| v.push(x))` (`Map` and `OrdMap`; the closure may not name `m`, E0510).
 
 Reflection: `type_info[T].variants` gives `v.name`, `v.get(x)` and `v.make(fields)`.
