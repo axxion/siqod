@@ -331,6 +331,21 @@ fn netplay_over_the_simulator_is_the_same_on_every_target() {
     on_all("netplay_sim", include_str!("shipped/netplay_sim.sq"), include_str!("shipped/netplay_sim.out"));
 }
 
+/// 5.12f: a fake Steam in memory under `std.netplay`: sessions that wait for a pump, three channels, a lossy Steam, 100 KB, encryption, a refused session and
+/// determinism, the same lines on the interpreter, natively and in wasm.
+#[test]
+fn netplay_over_a_fake_steam_is_the_same_on_every_target() {
+    on_all("steam_fake", include_str!("shipped/steam_fake.sq"), include_str!("shipped/steam_fake.out"));
+}
+
+/// 5.12f: the real backend without Steam: a library that is not there, and a library that is there without the Steam functions, are `Err` values
+/// (never a trap, never a failed start), and the messages say what to do.
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn a_missing_steam_library_is_an_error_value() {
+    on_native("steam_missing", include_str!("shipped/steam_missing.sq"), include_str!("shipped/steam_missing.out"));
+}
+
 /// 5.12e: public UDP: echo, timeouts, many datagrams, addresses, broadcast and multicast where the system lets them through, under tasks;
 /// C36: the same lines on the interpreter.
 #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]

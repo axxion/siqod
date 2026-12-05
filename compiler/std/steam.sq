@@ -1,0 +1,583 @@
+// steam: `std.steam` (5.12f, game id C4), Steam's peer-to-peer messages as a `std.netplay` transport, with no compile-time dependency on the Steamworks SDK.
+// Two layers. The pure one is here: `Backend` (what a transport needs from Steam's networking: send to a SteamID on a channel, receive, accept a session, a clock),
+// `Net[B]` (a `netplay.Transport` over any backend, so `netplay.connect` and `netplay.listen` run over Steam as over UDP), the address of a peer (`steam.addr`),
+// and `Fake`, a backend in memory with a virtual clock (the tests of a game need no Steam). The real backend, `Api`, is the other half of this module: it opens
+// `steam_api64.dll`, `libsteam_api.so` or `libsteam_api.dylib` at run time with `ffi.open` and calls the flat C interface through `@fnptr`, so a machine without
+// the library or without a running Steam client gets a `steam.Err` and never a failed start. Native only (the interpreter cannot call C: `Fake` runs everywhere).
+// The effect is `!net` (the module stands for it, `effects.owned_effect`). Nothing of the SDK is copied here: the struct offsets and function names are those
+// the public documentation and GameNetworkingSockets' headers give (`siq topic steam`).
+//
+//     match steam.open() {
+//         ok(api) => { var t = steam.net(api, 0)   // netplay's datagrams on Steam channel 0
+//                      let c = netplay.connect(t, steam.addr(host_id, 0), netplay.config()) ... }
+//         err(e) => print(e.text())
+//     }
+use std.ffi
+use std.net
+use std.netplay
+use std.task
+/// Why Steam is not there.
+@derive(Eq,Show)
+pub enum Err{
+/// The library could not be loaded (the reason the system gave).
+NoLibrary(Str)
+/// The library loaded but lacks a function this module calls: another version of the SDK (the name).
+MissingSymbol(Str)
+/// The library loaded and Steam refused to start: no Steam client running, no app id, no license (the text Steam gave).
+NoSteam(Str)
+}
+impl steam.Err{
+/// One line for the player or the log.
+pub fn text(self)->Str{
+match self{
+NoLibrary(why)=>"the Steam library is not there: {why}"
+MissingSymbol(name)=>"the Steam library has no `{name}`: another version of the SDK than this module knows"
+NoSteam(why)=>"Steam did not start: {why}"
+}
+}
+}
+/// What the Steam transport needs from Steam's networking messages. Ids are 64-bit SteamIDs; channels are small numbers both sides agree on.
+pub trait Backend{
+/// The SteamID of this player.
+fn local_id(self)->Int!net
+/// Runs Steam's callbacks (a session request from a peer is accepted here) and lets the system deliver what arrived.
+fn pump(mut self)!net
+/// Sends one message to a peer on a channel, unreliably (netplay does its own acknowledgements): whether Steam took it.
+fn send(mut self,to:Int,channel:Int,data:Bytes)->Bool!net
+/// The next message that arrived on a channel and who sent it, or `none`.
+fn receive(mut self,channel:Int)->Opt[(Bytes,Int)]!net
+/// The clock in milliseconds: only differences mean something.
+fn now_ms(self)->Int!net
+/// `n` random bytes.
+fn random(mut self,n:Int)->Bytes!net
+}
+/// The address `netplay` sees for a peer: the host is `steam#` and the SteamID, the port the Steam channel. The same text is never an IP address, so nothing sends it to a socket.
+pub fn addr(id:Int,channel:Int)->net.Addr{
+net.Addr{host:"steam#{id}",port:channel}
+}
+/// The SteamID of an address made by `steam.addr` (or handed out by the transport), `none` for any other address.
+pub fn id_of(a:net.Addr)->Opt[Int]{
+if not a.host.starts_with("steam#"){
+return none
+}
+let rest=a.host[6..a.host.len()]
+if rest==""or rest.len()>18 or not rest.chars().all(_.is_digit()){
+return none
+}
+some(rest.int())
+}
+/// `netplay`'s datagrams over Steam's networking messages: one channel for the whole connection (both sides use the same number). Build it with `steam.net`.
+pub struct Net[B]{
+priv be:B
+priv channel:Int
+priv sent:Int
+priv failed:Int
+}
+/// A transport over `be` on Steam channel `channel` (0 to 63 is safe on every SDK).
+pub fn net[B:Backend](be:B,channel:Int)->steam.Net[B]{
+steam.Net{be:be,channel:channel,sent:0,failed:0}
+}
+impl[B:Backend]steam.Net[B]{
+/// This player's address (SteamID and channel).
+pub fn local_addr(self)->net.Addr!net{
+steam.addr(self.be.local_id(),self.channel)
+}
+/// The backend (to take callbacks, to shut Steam down).
+pub fn backend(self)->B{
+self.be
+}
+/// Messages handed to Steam, and those it refused.
+pub fn counts(self)->(Int,Int){
+(self.sent,self.failed)
+}
+}
+impl[B:Backend]Transport for steam.Net[B]{
+@performs(net)
+fn send_to(mut self,to:net.Addr,data:Bytes)!net{
+match steam.id_of(to){
+some(id)=>{
+if self.be.send(id,self.channel,data){
+self.sent+=1
+}else{
+self.failed+=1
+}
+}
+none=>{
+self.failed+=1
+}
+}
+}
+@performs(net)
+fn recv_from(mut self)->Opt[(Bytes,net.Addr)]!net{
+var got=self.be.receive(self.channel)
+if got.is_none(){
+// Nothing waits: run the callbacks (a first message from a peer is held until its session is accepted), then look once more.
+self.be.pump()
+got=self.be.receive(self.channel)
+}
+match got{
+some((data,from))=>some((data,steam.addr(from,self.channel)))
+none=>none
+}
+}
+@performs(net)
+fn now(self)->Int!net{
+self.be.now_ms()
+}
+@performs(net)
+fn random(mut self,n:Int)->Bytes!net{
+self.be.random(n)
+}
+}
+// ------------------------------------------------------------------ the fake Steam
+struct FakeMsg{
+from:Int
+ch:Int
+data:Bytes
+}
+struct HubState{
+now:Int
+latency:Int
+drop_every:Int
+rng:Int
+sent:Int
+dropped:Int
+delivered:Int
+inbox:Map[Int,List[steam.FakeMsg]]
+held:Map[Int,List[steam.FakeMsg]]
+asked:Map[Int,List[Int]]
+open:Map[Str,Bool]
+refusing:Map[Int,Bool]
+}
+/// A Steam in memory: players (`hub.user(id)`) that exchange messages as Steam's networking messages do, deterministically. A message to a player who has not accepted the
+/// sender yet is held and a session request is queued; the receiver's `pump` accepts it (or refuses it, `refuse`), as Steam's callback does, so a program that never
+/// pumps never receives. Copies are handles to the same Steam.
+pub struct FakeHub{
+priv st:Shared[steam.HubState]
+}
+/// A fresh fake Steam: no delay, nothing lost.
+pub fn fake()->steam.FakeHub{
+steam.FakeHub{st:Shared.new(steam.HubState{now:0,latency:0,drop_every:0,rng:88172645463325252,sent:0,dropped:0,delivered:0,inbox:Map.new(),held:Map.new(),asked:Map.new(),open:Map.new(),refusing:Map.new()})}
+}
+impl steam.FakeHub{
+/// A player of this fake Steam.
+pub fn user(self,id:Int)->steam.Fake{
+steam.Fake{hub:self,me:id}
+}
+/// The virtual clock in milliseconds.
+pub fn now(self)->Int{
+self.st.read(|s|s.now)
+}
+/// Moves the clock forward.
+pub fn advance(self,ms:Int){
+self.st.update(|s|{
+var t=s
+t.now+=ms
+t
+})
+}
+/// A fixed time every message takes (milliseconds, 0: none).
+pub fn set_latency(self,ms:Int){
+self.st.update(|s|{
+var t=s
+t.latency=ms
+t
+})
+}
+/// Every `n`th message is lost (0: none): netplay's own acknowledgements must make up for it.
+pub fn set_drop_every(self,n:Int){
+self.st.update(|s|{
+var t=s
+t.drop_every=n
+t
+})
+}
+/// Makes player `id` refuse every session request (or accept them again).
+pub fn refuse(self,id:Int,on:Bool){
+self.st.update(|s|{
+var t=s
+t.refusing.insert(id,on)
+t
+})
+}
+/// Messages sent, lost (by `set_drop_every` or a refused session) and delivered to a receiver.
+pub fn counts(self)->(Int,Int,Int){
+self.st.read(|s|(s.sent,s.dropped,s.delivered))
+}
+/// The sessions that were accepted, as `receiver:sender` pairs in text, sorted.
+pub fn sessions(self)->List[Str]{
+self.st.read(|s|s.open.keys().sorted())
+}
+}
+/// A player of a fake Steam (a `steam.Backend`).
+pub struct Fake{
+priv hub:steam.FakeHub
+priv me:Int
+}
+impl Backend for steam.Fake{
+@performs(net)
+fn local_id(self)->Int!net{
+self.me
+}
+@performs(net)
+fn pump(mut self)!net{
+let me=self.me
+self.hub.st.update(|s|{
+var t=s
+let asked=t.asked.get(me).unwrap_or([])
+t.asked.insert(me,[])
+for peer in asked{
+let held=t.held.get(me).unwrap_or([])
+var keep:List[steam.FakeMsg]=[]
+var inbox=t.inbox.get(me).unwrap_or([])
+let refusing=t.refusing.get(me).unwrap_or(false)
+for m in held{
+if m.from!=peer{
+keep.push(m)
+}else if refusing{
+t.dropped+=1
+}else{
+inbox.push(m)
+}
+}
+t.held.insert(me,keep)
+t.inbox.insert(me,inbox)
+if not refusing{
+t.open.insert("{me}:{peer}",true)
+}
+}
+t
+})
+}
+@performs(net)
+fn send(mut self,to:Int,channel:Int,data:Bytes)->Bool!net{
+let me=self.me
+self.hub.st.modify(|s|{
+var t=s
+t.sent+=1
+if t.drop_every>0 and t.sent%t.drop_every==0{
+t.dropped+=1
+return(t,true)
+}
+let m=steam.FakeMsg{from:me,ch:channel,data:data}
+if t.open.get("{to}:{me}").unwrap_or(false){
+var q=t.inbox.get(to).unwrap_or([])
+q.push(m)
+t.inbox.insert(to,q)
+}else{
+var q=t.held.get(to).unwrap_or([])
+q.push(m)
+t.held.insert(to,q)
+var asked=t.asked.get(to).unwrap_or([])
+if not asked.contains(me){
+asked.push(me)
+}
+t.asked.insert(to,asked)
+}
+(t,true)
+})
+}
+@performs(net)
+fn receive(mut self,channel:Int)->Opt[(Bytes,Int)]!net{
+let me=self.me
+self.hub.st.modify(|s|{
+var t=s
+let q=t.inbox.get(me).unwrap_or([])
+var i=0
+while i<q.len(){
+if q[i].ch==channel{
+let m=q[i]
+var rest:List[steam.FakeMsg]=[]
+for j in 0..q.len(){
+if j!=i{
+rest.push(q[j])
+}
+}
+t.inbox.insert(me,rest)
+t.delivered+=1
+return(t,some((m.data,m.from)))
+}
+i+=1
+}
+(t,none)
+})
+}
+@performs(net)
+fn now_ms(self)->Int!net{
+self.hub.now()
+}
+@performs(net)
+fn random(mut self,n:Int)->Bytes!net{
+self.hub.st.modify(|s|{
+var t=s
+var o:List[Int]=[]
+for _k in 0..n{
+t.rng=t.rng.wrap_mul(6364136223846793005).wrap_add(1442695040888963407)
+o.push((t.rng>>33)&255)
+}
+(t,Bytes.of(o))
+})
+}
+}
+// ------------------------------------------------------------------ the real Steam
+// The flat C interface of the Steamworks SDK (`steam_api_flat.h`), by address: every function of the library is a pointer from `Lib.symbol`. `f` is the address.
+extern "c" {
+@fnptr
+fn st_init_flat(f:Ptr[U8],err:Ptr[U8])->I32
+@fnptr
+fn st_init_old(f:Ptr[U8])->U8
+@fnptr
+fn st_void0(f:Ptr[U8])
+@fnptr
+fn st_ptr0(f:Ptr[U8])->Ptr[U8]
+@fnptr
+fn st_int0(f:Ptr[U8])->I32
+@fnptr
+fn st_void_pipe(f:Ptr[U8],pipe:I32)
+@fnptr
+fn st_next_cb(f:Ptr[U8],pipe:I32,msg:Ptr[U8])->U8
+@fnptr
+fn st_u64_of(f:Ptr[U8],iface:Ptr[U8])->U64
+@fnptr
+fn st_send(f:Ptr[U8],iface:Ptr[U8],ident:Ptr[U8],data:Ptr[U8],size:U32,flags:I32,channel:I32)->I32
+@fnptr
+fn st_recv(f:Ptr[U8],iface:Ptr[U8],channel:I32,out:Ptr[Ptr[U8]],max:I32)->I32
+@fnptr
+fn st_accept(f:Ptr[U8],iface:Ptr[U8],ident:Ptr[U8])->U8
+@fnptr
+fn st_release(f:Ptr[U8],msg:Ptr[U8])
+}
+/// The library's file name on this system.
+pub fn library_name()->Str{
+if Int.os_windows(){
+"steam_api64.dll"
+}else if Int.os_macos(){
+"libsteam_api.dylib"
+}else{
+"libsteam_api.so"
+}
+}
+// Callback numbers: `k_iSteamNetworkingMessagesCallbacks` (1250) plus one is the session request.
+const CB_SESSION_REQUEST:Int=1251
+// `k_nSteamNetworkingSend_UnreliableNoNagle` (1) and `k_nSteamNetworkingSend_AutoRestartBrokenSession` (32).
+const SEND_FLAGS:Int=33
+// `k_EResultOK`.
+const RESULT_OK:Int=1
+// `k_ESteamNetworkingIdentityType_SteamID`.
+const IDENTITY_STEAMID:Int=16
+/// Steam through the library's flat interface. Open it with `steam.open()`; it is a `steam.Backend`, so `steam.net(api, channel)` is a transport for `netplay`.
+/// It dispatches Steam's callbacks itself (`SteamAPI_ManualDispatch_*`), so do not call `SteamAPI_RunCallbacks` from elsewhere: the callbacks that are not about
+/// sessions wait in `take_callbacks` for the program.
+pub struct Api{
+pub lib:ffi.Lib
+priv msgs:Ptr[U8]
+priv me:Int
+priv pipe:Int
+priv f_send:Ptr[U8]
+priv f_recv:Ptr[U8]
+priv f_accept:Ptr[U8]
+priv f_release:Ptr[U8]
+priv f_frame:Ptr[U8]
+priv f_next:Ptr[U8]
+priv f_free:Ptr[U8]
+priv f_shutdown:Ptr[U8]
+priv ident:ffi.Image
+priv cb:ffi.Image
+priv waiting:Shared[List[(Int,Bytes)]]
+}
+fn need(lib:ffi.Lib,name:Str)->Res[Ptr[U8],steam.Err]!net{
+unsafe{
+match lib.symbol(name){
+some(p)=>ok(p)
+none=>err(steam.Err.MissingSymbol(name))
+}
+}
+}
+// The first of the accessors the library has (an SDK names them with the version of the interface).
+fn first_of(lib:ffi.Lib,names:List[Str])->Res[Ptr[U8],steam.Err]!net{
+unsafe{
+for n in names{
+match lib.symbol(n){
+some(p)=>{
+let obj=st_ptr0(p)
+if obj.is_null(){
+return err(steam.Err.NoSteam("`{n}` gave no interface"))
+}
+return ok(obj)
+}
+none=>{}
+}
+}
+err(steam.Err.MissingSymbol(names[0]))
+}
+}
+/// Opens the Steam library of the system and starts Steam's API: `err` when the library, a function or the Steam client is not there.
+pub fn open()->Res[steam.Api,steam.Err]!net{
+steam.open_library(steam.library_name())
+}
+/// `open` with a library name or path of your own.
+pub fn open_library(name:Str)->Res[steam.Api,steam.Err]!net{
+unsafe{
+let lib=match ffi.open(name){
+ok(l)=>l
+err(e)=>return err(steam.Err.NoLibrary(e))
+}
+let r=steam.start(lib)
+match r{
+ok(_)=>{}
+err(_)=>lib.close()
+}
+r
+}
+}
+fn start(lib:ffi.Lib)->Res[steam.Api,steam.Err]!net{
+unsafe{
+// SDK 1.59 and later: `SteamAPI_InitFlat` with a 1024-byte error text; before: `SteamAPI_Init` gave a Bool.
+match lib.symbol("SteamAPI_InitFlat"){
+some(f)=>{
+let text=ffi.Image.new(1024)
+let rc=st_init_flat(f,text.ptr())
+if rc.to[Int]()!=0{
+let why=Str.from_c(text.ptr())
+text.free()
+return err(steam.Err.NoSteam(if why==""{"SteamAPI_InitFlat gave {rc}"}else{why}))
+}
+text.free()
+}
+none=>{
+let f=steam.need(lib,"SteamAPI_Init")?
+if st_init_old(f).to[Int]()==0{
+return err(steam.Err.NoSteam("SteamAPI_Init failed: is Steam running, and is the app id known (steam_appid.txt)?"))
+}
+}
+}
+let manual=steam.need(lib,"SteamAPI_ManualDispatch_Init")?
+st_void0(manual)
+let get_pipe=steam.need(lib,"SteamAPI_GetHSteamPipe")?
+let pipe=st_int0(get_pipe).to[Int]()
+let f_frame=steam.need(lib,"SteamAPI_ManualDispatch_RunFrame")?
+let f_next=steam.need(lib,"SteamAPI_ManualDispatch_GetNextCallback")?
+let f_free=steam.need(lib,"SteamAPI_ManualDispatch_FreeLastCallback")?
+let f_shutdown=steam.need(lib,"SteamAPI_Shutdown")?
+let user=steam.first_of(lib,["SteamAPI_SteamUser_v023","SteamAPI_SteamUser_v022","SteamAPI_SteamUser_v021","SteamAPI_SteamUser_v020"])?
+let get_id=steam.need(lib,"SteamAPI_ISteamUser_GetSteamID")?
+let msgs=steam.first_of(lib,["SteamAPI_SteamNetworkingMessages_SteamAPI_v002"])?
+let f_send=steam.need(lib,"SteamAPI_ISteamNetworkingMessages_SendMessageToUser")?
+let f_recv=steam.need(lib,"SteamAPI_ISteamNetworkingMessages_ReceiveMessagesOnChannel")?
+let f_accept=steam.need(lib,"SteamAPI_ISteamNetworkingMessages_AcceptSessionWithUser")?
+let f_release=steam.need(lib,"SteamAPI_SteamNetworkingMessage_t_Release")?
+let me=st_u64_of(get_id,user).to[Int]()
+ok(steam.Api{lib:lib,msgs:msgs,me:me,pipe:pipe,f_send:f_send,f_recv:f_recv,f_accept:f_accept,f_release:f_release,f_frame:f_frame,f_next:f_next,f_free:f_free,f_shutdown:f_shutdown,ident:ffi.Image.new(136),cb:ffi.Image.new(24),waiting:Shared.new([])})
+}
+}
+impl steam.Api{
+/// The callbacks Steam delivered that are not this module's (id and parameter bytes), oldest first; the list is emptied. At most 256 are kept.
+pub fn take_callbacks(self)->List[(Int,Bytes)]{
+self.waiting.modify(|w|{
+([],w)
+})
+}
+/// Ends Steam's API and unloads the library; the `Api` and every transport over it must not be used afterwards.
+pub fn shutdown(self)!net{
+unsafe{
+st_void0(self.f_shutdown)
+self.ident.free()
+self.cb.free()
+self.lib.close()
+}
+}
+// The identity of `id` in the scratch image: type, size (8), the SteamID64.
+fn set_ident(self,id:Int)!net{
+unsafe{
+self.ident.set_i32(0,steam.IDENTITY_STEAMID.to[I32]())
+self.ident.set_i32(4,8)
+self.ident.set_u64(8,id.to[U64]())
+}
+}
+}
+impl Backend for steam.Api{
+@performs(net)
+fn local_id(self)->Int!net{
+self.me
+}
+@performs(net)
+fn pump(mut self)!net{
+unsafe{
+st_void_pipe(self.f_frame,self.pipe.to[I32]())
+while st_next_cb(self.f_next,self.pipe.to[I32](),self.cb.ptr()).to[Int]()!=0{
+let id=self.cb.i32(4).to[Int]()
+let param:Ptr[U8]=Ptr.from_addr(self.cb.u64(8))
+let size=self.cb.i32(16).to[Int]()
+if id==steam.CB_SESSION_REQUEST and size>=16{
+// `SteamNetworkingMessagesSessionRequest_t` is a `SteamNetworkingIdentity`: type and size, then the SteamID64 at 8.
+let q:Ptr[U64]=Ptr.from_addr(param.offset(8).addr())
+self.set_ident(q.read().to[Int]())
+let _ok=st_accept(self.f_accept,self.msgs,self.ident.ptr())
+}else{
+var raw:List[Int]=[]
+for i in 0..size{
+raw.push(param.offset(i).read().to[Int]())
+}
+let item=(id,Bytes.of(raw))
+self.waiting.update(|w|{
+var l=w
+if l.len()>=256{
+l=l.drop(1)
+}
+l.push(item)
+l
+})
+}
+st_void_pipe(self.f_free,self.pipe.to[I32]())
+}
+}
+}
+@performs(net)
+fn send(mut self,to:Int,channel:Int,data:Bytes)->Bool!net{
+unsafe{
+self.set_ident(to)
+let n=data.len()
+let buf:Ptr[U8]=Ptr.alloc(if n>0{n}else{1})
+for i in 0..n{
+buf.offset(i).write(data[i].to[U8]())
+}
+let rc=st_send(self.f_send,self.msgs,self.ident.ptr(),buf,n.to[U32](),steam.SEND_FLAGS.to[I32](),channel.to[I32]())
+buf.free()
+rc.to[Int]()==steam.RESULT_OK
+}
+}
+@performs(net)
+fn receive(mut self,channel:Int)->Opt[(Bytes,Int)]!net{
+unsafe{
+let out:Ptr[Ptr[U8]]=Ptr.alloc(1)
+out.write(Ptr.null())
+let got=st_recv(self.f_recv,self.msgs,channel.to[I32](),out,1).to[Int]()
+let msg=out.read()
+out.free()
+if got<=0 or msg.is_null(){
+return none
+}
+// `SteamNetworkingMessage_t`: m_pData at 0, m_cbSize at 8, m_identityPeer at 16 (its SteamID64 at 24).
+let pdata:Ptr[Ptr[U8]]=Ptr.from_addr(msg.addr())
+let data=pdata.read()
+let sz:Ptr[I32]=Ptr.from_addr(msg.offset(8).addr())
+let size=sz.read().to[Int]()
+let sid:Ptr[U64]=Ptr.from_addr(msg.offset(24).addr())
+let from=sid.read().to[Int]()
+var raw:List[Int]=[]
+for i in 0..size{
+raw.push(data.offset(i).read().to[Int]())
+}
+st_release(self.f_release,msg)
+some((Bytes.of(raw),from))
+}
+}
+@performs(net)
+fn now_ms(self)->Int!net{
+task.sys_now()/1000000
+}
+@performs(net)
+fn random(mut self,n:Int)->Bytes!net{
+net.sys_random(n)
+}
+}
