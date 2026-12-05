@@ -241,6 +241,7 @@ const SYS_MKDIR=83
 const SYS_RMDIR=84
 const SYS_UNLINK=87
 const SYS_STAT=4
+const SYS_READLINK=89
 const SYS_RENAME=82
 const SYS_FSYNC=74
 const SYS_GETDENTS64=217
@@ -542,7 +543,9 @@ a.call(s.status)
 a.bind(done)
 leave(mut a,0)
 }
-// stat: the size (st_size at 48) or the modification time (st_mtime at 88, its nanoseconds at 96) in milliseconds.
+// stat: the size (st_size at 48) or the modification time (st_mtime at 88, its nanoseconds at 96) in milliseconds, or
+// (2) whether the path itself is a symbolic link: `readlink` of one byte answers with a length for a link and EINVAL for
+// anything else (it does not follow the last name, and `stat` would).
 start(mut a,s.stat)
 if true{
 let frame=144
@@ -550,14 +553,37 @@ enter(mut a,frame)
 let failed=a.new_label()
 let size=a.new_label()
 let done=a.new_label()
+let plain=a.new_label()
+let have=a.new_label()
+let ordinary=a.new_label()
+let linked=a.new_label()
 a.mov_rr(B64,R14,RSI)
 a.call(s.to_os)
 a.mov_rr(B64,RBX,RAX)
 a.mov_rr(B64,RDI,RBX)
 a.mov_rr(B64,RSI,RSP)
+a.alu_ri(x64.ALU_CMP,B64,R14,2)
+a.jcc(x64.CC_NE,plain)
+a.mov_ri(RDX,1)
+syscall(mut a,SYS_READLINK)
+a.jmp(have)
+a.bind(plain)
 syscall(mut a,SYS_STAT)
+a.bind(have)
 a.mov_rr(B64,R12,RAX)
 free(mut a,rt,RBX)
+a.alu_ri(x64.ALU_CMP,B64,R14,2)
+a.jcc(x64.CC_NE,ordinary)
+a.test_rr(B64,R12,R12)
+a.jcc(x64.CC_NS,linked)
+a.alu_ri(x64.ALU_CMP,B64,R12,-22)
+a.jcc(x64.CC_NE,failed)
+a.mov_ri(RAX,0)
+a.jmp(done)
+a.bind(linked)
+a.mov_ri(RAX,1)
+a.jmp(done)
+a.bind(ordinary)
 a.test_rr(B64,R12,R12)
 a.jcc(x64.CC_S,failed)
 a.test_rr(B64,R14,R14)
@@ -1278,15 +1304,48 @@ a.mov_rr(B64,RAX,R14)
 leave(mut a,WIN_FRAME)
 }
 // stat: GetFileAttributesExW into the 36 bytes at rsp+32: the write time (a FILETIME at 20, 100 ns since 1601)
-// in milliseconds since 1970, or the size (high word at 28, low at 32).
+// in milliseconds since 1970, or the size (high word at 28, low at 32), or (2) whether the path itself is a symbolic
+// link or a junction: FindFirstFileW of the path does not follow it and gives the attributes (at 0) and, for a
+// reparse point, its tag (`dwReserved0`, at 36) in a WIN32_FIND_DATAW (592 bytes) above the call frame. Other reparse
+// points (a cloud file, a deduplicated one) are files and not links.
 start(mut a,s.stat)
 if true{
-enter(mut a,WIN_FRAME)
+enter(mut a,WIN_FRAME+608)
 let failed=a.new_label()
 let size=a.new_label()
 let done=a.new_label()
+let ordinary=a.new_label()
+let linked=a.new_label()
+let not_linked=a.new_label()
 a.mov_rr(B64,R14,RSI)
 wide_path(mut a,s,false)
+a.alu_ri(x64.ALU_CMP,B64,R14,2)
+a.jcc(x64.CC_NE,ordinary)
+a.mov_rr(B64,RCX,R12)
+a.lea(RDX,x64.mem_base(RSP,WIN_FRAME))
+win(mut a,"FindFirstFileW")
+a.mov_rr(B64,R13,RAX)
+a.alu_ri(x64.ALU_CMP,B64,R13,INVALID)
+a.jcc(x64.CC_E,failed)
+a.mov_rr(B64,RCX,R13)
+win(mut a,"FindClose")
+a.load(B32,RAX,x64.mem_base(RSP,WIN_FRAME))
+a.alu_ri(x64.ALU_AND,B64,RAX,0x400)
+a.jcc(x64.CC_E,not_linked)
+a.load(B32,RAX,x64.mem_base(RSP,WIN_FRAME+36))
+a.mov_ri(RCX,0xA000000C)
+a.alu_rr(x64.ALU_CMP,B64,RAX,RCX)
+a.jcc(x64.CC_E,linked)
+a.mov_ri(RCX,0xA0000003)
+a.alu_rr(x64.ALU_CMP,B64,RAX,RCX)
+a.jcc(x64.CC_E,linked)
+a.bind(not_linked)
+a.mov_ri(R13,0)
+a.jmp(done)
+a.bind(linked)
+a.mov_ri(R13,1)
+a.jmp(done)
+a.bind(ordinary)
 a.mov_rr(B64,RCX,R12)
 a.mov_ri(RDX,0)
 a.lea(R8,x64.mem_base(RSP,32))
@@ -1318,7 +1377,7 @@ a.mov_rr(B64,R13,RAX)
 a.bind(done)
 free(mut a,rt,R12)
 a.mov_rr(B64,RAX,R13)
-leave(mut a,WIN_FRAME)
+leave(mut a,WIN_FRAME+608)
 }
 // create_dir: every prefix ending at a separator, then the whole path.
 start(mut a,s.create_dir)

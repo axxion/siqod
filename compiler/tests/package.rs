@@ -845,3 +845,81 @@ fn main() {
     assert!(out.status.success(), "{}", text(&out.stderr));
     let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
 }
+
+/// Makes a link at `at` to `target` (a directory when `dir`): a symbolic link, a junction on Windows for a directory (no privilege
+/// needed); `false` when the system refuses (a symbolic link to a file on Windows needs one).
+fn make_link(target: &Path, at: &Path, dir: bool) -> bool {
+    #[cfg(unix)]
+    {
+        let _ = dir;
+        std::os::unix::fs::symlink(target, at).is_ok()
+    }
+    #[cfg(windows)]
+    {
+        if dir {
+            let back = |p: &Path| p.to_string_lossy().replace('/', "\\");
+            Command::new("cmd").args(["/C", "mklink", "/J", &back(at), &back(target)]).output().unwrap().status.success()
+        } else {
+            std::os::windows::fs::symlink_file(target, at).is_ok()
+        }
+    }
+}
+
+/// 7.3a: no name below the package directory on the way to an embedded file may be a link (a link that points outside is the
+/// hole; one that points inside is refused too, so that a build reads the same files where git makes no links), and the file read is
+/// the one the folded path names (`jn/../x` is the package's `x`, not the link target's parent's).
+///
+/// Ignored until the next seed: it needs `manifest.embed_target` to call `fs.is_link`, which the pinned seed's library lacks (7.3b).
+/// Run it with `SIQ` naming a compiler built from `selfhost/` with that change: `cargo test --test package -- --ignored embed_refuses`.
+#[test]
+#[ignore = "7.3b: needs the seed whose library has fs.is_link"]
+fn embed_refuses_a_link_in_the_package() {
+    let dir = scratch("embed-link");
+    assert!(siq(&dir, &["new", "demo"]).status.success());
+    let pkg = dir.join("demo");
+    let secret = dir.join("secret");
+    std::fs::create_dir_all(&secret).unwrap();
+    std::fs::write(secret.join("key.txt"), "0123456789").unwrap();
+    std::fs::create_dir_all(pkg.join("assets")).unwrap();
+    std::fs::write(pkg.join("assets/a.bin"), [1u8, 2, 3]).unwrap();
+    // `dir/assets/a.bin` is what `src/jn/../assets/a.bin` is where the system resolves `..` after a link.
+    std::fs::create_dir_all(dir.join("assets")).unwrap();
+    std::fs::write(dir.join("assets/a.bin"), [1u8, 2, 3, 4, 5, 6, 7]).unwrap();
+    let mut links: Vec<PathBuf> = vec![];
+    let mut cases: Vec<&str> = vec![];
+    let jn = pkg.join("src/jn");
+    assert!(make_link(&secret, &jn, true), "a link to a directory");
+    links.push(jn);
+    cases.push("jn/key.txt");
+    let inner = pkg.join("src/inner");
+    assert!(make_link(&pkg.join("assets"), &inner, true), "a link to a directory");
+    links.push(inner);
+    cases.push("inner/a.bin");
+    let fl = pkg.join("src/fl.txt");
+    if make_link(&secret.join("key.txt"), &fl, false) {
+        links.push(fl);
+        cases.push("fl.txt");
+    } else {
+        eprintln!("skipped: a symbolic link to a file needs a privilege on Windows");
+    }
+    let root = |path: &str| format!("use std.io\n\npub fn main() !io {{\n    let b = comptime embed(\"{path}\")\n    io.print(\"{{b.len()}}\")\n}}\n");
+    let both = |out: &Output| format!("{}{}", text(&out.stdout), text(&out.stderr));
+    for path in &cases {
+        std::fs::write(pkg.join("src/main.sq"), root(path)).unwrap();
+        let out = siq(&pkg, &["run"]);
+        assert!(!out.status.success(), "{path}: {}", both(&out));
+        assert!(both(&out).contains("error[E0467]") && both(&out).contains("goes through the link"), "{path}: {}", both(&out));
+    }
+    std::fs::write(pkg.join("src/main.sq"), root("jn/../assets/a.bin")).unwrap();
+    let out = siq(&pkg, &["run"]);
+    assert!(!out.status.success() || text(&out.stdout) == "3\n", "{}", both(&out));
+    // Without a link on the way a file is read as before.
+    std::fs::write(pkg.join("src/main.sq"), root("../assets/a.bin")).unwrap();
+    assert_eq!(text(&siq(&pkg, &["run"]).stdout), "3\n");
+    for l in &links {
+        if std::fs::remove_file(l).is_err() {
+            let _ = std::fs::remove_dir(l);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
