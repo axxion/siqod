@@ -1,0 +1,514 @@
+// slotmap (7.6): a generational arena. `SlotMap[T]` keeps values in slots and hands out a `Key` (the slot's index and the
+// generation the slot had when the value went in); a key is good while its value is in, and goes stale when the value is
+// removed, even if a later value reuses the slot (the ABA problem). Insert, get, set, update, remove and contains are O(1);
+// iteration is by slot index, so it is the same on every target and run. `SecondaryMap[T]` keeps more values for the keys of
+// one `SlotMap` (components of an entity, the data of a graph node). A stale key finds nothing (`none`, `false`) and never traps.
+// A slot's generation counts up by one at each insert and each remove (odd while the slot is full, even while it is empty); a
+// slot whose next generation would pass the limit is retired and never used again (so a key can never come back to life).
+/// The largest generation a key can have by default (2^32 - 1: a slot is used about two billion times before it is retired).
+pub const MAX_GENERATION:Int=4294967295
+/// A handle to a value in a `SlotMap`: the slot (`index`) and the generation of the slot (`generation`, odd, at least 1) when the value
+/// went in. Keys compare by index and then generation; `Show` is `3v1` (slot 3, generation 1).
+@derive(Eq,Ord,Hash,Clone,Json)
+pub struct Key{
+pub index:Int
+pub generation:Int
+}
+impl Show for slotmap.Key{
+fn show(self)->Str{
+"{self.index}v{self.generation}"
+}
+}
+/// A generational arena of values of type `T` (a value is copied in and out, as with any collection).
+/// `==` compares the whole state (slots, generations and which slot is reused next), and so does `Hash`; `Show` lists the keys and values
+/// in slot order. `Json` writes and reads that state, so a saved map gives back the same keys; reading does not check the text (a map
+/// read from a file that may have been edited is tested with `is_valid`).
+@derive(Eq,Hash,Clone,Json)
+pub struct SlotMap[T]{
+priv gens:List[Int]
+priv vals:List[Opt[T]]
+priv free:List[Int]
+priv live:Int
+priv limit:Int
+priv dead:Int
+}
+impl[T]slotmap.SlotMap[T]{
+/// An empty map.
+pub fn new()->slotmap.SlotMap[T]{
+slotmap.SlotMap{gens:[],vals:[],free:[],live:0,limit:slotmap.MAX_GENERATION,dead:0}
+}
+/// An empty map with room for `n` slots.
+pub fn with_capacity(n:Int)->slotmap.SlotMap[T]{
+slotmap.SlotMap{gens:List.with_capacity(n),vals:List.with_capacity(n),free:[],live:0,limit:slotmap.MAX_GENERATION,dead:0}
+}
+/// An empty map whose keys have generations up to `limit` (at least 1; an even `limit` counts as the odd number below it): a slot is
+/// retired after `(limit + 1) / 2` values. For tests of the retiring of slots and for small keys.
+pub fn with_generation_limit(limit:Int)->slotmap.SlotMap[T]{
+let l=if limit<1{1}else if limit%2==0{limit-1}else{limit}
+slotmap.SlotMap{gens:[],vals:[],free:[],live:0,limit:l,dead:0}
+}
+/// The number of values in the map.
+pub fn len(self)->Int{
+self.live
+}
+pub fn is_empty(self)->Bool{
+self.live==0
+}
+/// The number of slots made so far (full, empty and retired).
+pub fn slots(self)->Int{
+self.gens.len()
+}
+/// The number of slots that are retired (their generation reached the limit): they hold nothing and are never used again.
+pub fn retired(self)->Int{
+self.dead
+}
+/// Whether the state is one that `insert`, `remove` and the rest can make (what a map read from `Json` must be before it is used): the
+/// lists agree in length, a slot is full exactly when its generation is odd, the empty slots are the free list and the retired ones.
+pub fn is_valid(self)->Bool{
+let n=self.gens.len()
+if self.vals.len()!=n or self.limit<1 or self.limit%2==0 or self.dead<0{
+return false
+}
+var full=0
+var empty=0
+for i in 0..n{
+let g=self.gens[i]
+if g<1 or g>self.limit+1{
+return false
+}
+match self.vals[i]{
+some(_)=>{
+if g%2==0{
+return false
+}
+full+=1
+}
+none=>{
+if g%2==1{
+return false
+}
+empty+=1
+}
+}
+}
+if full!=self.live or self.free.len()+self.dead!=empty{
+return false
+}
+var seen:Set[Int]=Set.new()
+for i in self.free{
+if i<0 or i>=n or self.gens[i]%2==1 or self.gens[i]+1>self.limit or not seen.insert(i){
+return false
+}
+}
+true
+}
+/// Whether `key` is the key of a value in the map. A made-up key (a negative or large index, an even or zero generation, a key of
+/// another map that does not match) is not.
+pub fn contains(self,key:slotmap.Key)->Bool{
+key.index>=0 and key.index<self.gens.len()and key.generation%2==1 and self.gens[key.index]==key.generation
+}
+/// Puts `value` in a slot (the slot that was emptied last, else a new one) and returns its key.
+pub fn insert(mut self,value:T)->slotmap.Key{
+self.live+=1
+if self.free.is_empty(){
+self.gens.push(1)
+self.vals.push(some(value))
+return slotmap.Key{index:self.gens.len()-1,generation:1}
+}
+let i=self.free.remove(self.free.len()-1)
+let g=self.gens[i]+1
+self.gens.set(i,g)
+self.vals.set(i,some(value))
+slotmap.Key{index:i,generation:g}
+}
+/// Like `insert`, but `make` is given the key the value will have (a node that knows its own key).
+pub fn insert_with[e](mut self,make:|slotmap.Key|->T!e)->slotmap.Key!e{
+let key=self.reserve()
+let value=make(key)
+self.vals.set(key.index,some(value))
+key
+}
+// A slot made full with nothing in it yet (`insert_with` fills it at once).
+fn reserve(mut self)->slotmap.Key{
+self.live+=1
+if self.free.is_empty(){
+self.gens.push(1)
+self.vals.push(none)
+return slotmap.Key{index:self.gens.len()-1,generation:1}
+}
+let i=self.free.remove(self.free.len()-1)
+let g=self.gens[i]+1
+self.gens.set(i,g)
+slotmap.Key{index:i,generation:g}
+}
+/// The value of `key`, or `none` when the key is stale or was never a key of this map.
+pub fn get(self,key:slotmap.Key)->Opt[T]{
+if self.contains(key){
+self.vals[key.index]
+}else{
+none
+}
+}
+/// The value of `key`, or `fallback` when the key is stale.
+pub fn get_or(self,key:slotmap.Key,fallback:T)->T{
+self.get(key).unwrap_or(fallback)
+}
+/// Replaces the value of `key`; false (and nothing changes) when the key is stale.
+pub fn set(mut self,key:slotmap.Key,value:T)->Bool{
+if not self.contains(key){
+return false
+}
+self.vals.set(key.index,some(value))
+true
+}
+/// Puts `value` in the slot of `key` and returns the value that was there; `none` (and nothing changes) when the key is stale. To change
+/// a large value (a struct with a list in it) without copying it, take it out with a placeholder, change it, and `set` it back:
+/// `var b=m.replace(k,Body.empty()).unwrap()`, `b.tags.push(1)`, `m.set(k,b)`.
+pub fn replace(mut self,key:slotmap.Key,value:T)->Opt[T]{
+if not self.contains(key){
+return none
+}
+let old=self.vals[key.index]
+self.vals.set(key.index,some(value))
+old
+}
+/// Replaces the value of `key` by `f` of it; false (`f` is not called) when the key is stale. `f` is given a copy (a list inside is
+/// shared until `f` changes it, which copies it): for a large value use `replace`.
+pub fn update[e](mut self,key:slotmap.Key,f:|T|->T!e)->Bool!e{
+if not self.contains(key){
+return false
+}
+match self.vals[key.index]{
+some(v)=>{
+self.vals.set(key.index,some(f(v)))
+true
+}
+none=>false
+}
+}
+/// Takes the value of `key` out and makes the key stale; `none` when it already is. The slot is used again by the next `insert`
+/// (with a new generation) unless its generation has reached the limit: then it is retired.
+pub fn remove(mut self,key:slotmap.Key)->Opt[T]{
+if not self.contains(key){
+return none
+}
+let v=self.vals[key.index]
+self.vals.set(key.index,none)
+self.free_slot(key.index)
+v
+}
+// Makes slot `i` (full) empty: the generation goes up, the slot waits for its next value or is retired.
+fn free_slot(mut self,i:Int){
+let g=self.gens[i]+1
+self.gens.set(i,g)
+self.live-=1
+if g+1<=self.limit{
+self.free.push(i)
+}else{
+self.dead+=1
+}
+}
+/// Removes every value; every key given out so far stays stale (the generations are not reset). The slots are used again from the lowest
+/// index up.
+pub fn clear(mut self){
+for i in 0..self.gens.len(){
+let g=self.gens[i]
+if g%2==1{
+self.vals.set(i,none)
+self.gens.set(i,g+1)
+if g+2>self.limit{
+self.dead+=1
+}
+}
+}
+self.live=0
+self.free=[]
+var i=self.gens.len()-1
+while i>=0{
+if self.gens[i]%2==0 and self.gens[i]+1<=self.limit{
+self.free.push(i)
+}
+i-=1
+}
+}
+/// Keeps the values for which `keep(key, value)` is true, asking in slot order and removing the others (which empties their slots in that
+/// order: the slot freed last is used first).
+pub fn retain[e](mut self,keep:|slotmap.Key,T|->Bool!e)!e{
+var i=0
+while i<self.gens.len(){
+if self.gens[i]%2==1{
+let key=slotmap.Key{index:i,generation:self.gens[i]}
+match self.vals[i]{
+some(v)=>{
+if not keep(key,v){
+self.vals.set(i,none)
+self.free_slot(i)
+}
+}
+none=>{}
+}
+}
+i+=1
+}
+}
+/// The keys, in slot order.
+pub fn keys(self)->List[slotmap.Key]{
+var out:List[slotmap.Key]=List.with_capacity(self.live)
+for i in 0..self.gens.len(){
+if self.gens[i]%2==1{
+out.push(slotmap.Key{index:i,generation:self.gens[i]})
+}
+}
+out
+}
+/// The values, in slot order.
+pub fn values(self)->List[T]{
+var out:List[T]=List.with_capacity(self.live)
+for i in 0..self.gens.len(){
+if self.gens[i]%2==1{
+match self.vals[i]{
+some(v)=>out.push(v)
+none=>{}
+}
+}
+}
+out
+}
+/// The keys and values, in slot order.
+pub fn entries(self)->List[(slotmap.Key,T)]{
+var out:List[(slotmap.Key,T)]=List.with_capacity(self.live)
+for i in 0..self.gens.len(){
+if self.gens[i]%2==1{
+match self.vals[i]{
+some(v)=>out.push((slotmap.Key{index:i,generation:self.gens[i]},v))
+none=>{}
+}
+}
+}
+out
+}
+/// Calls `f(key, value)` for every value, in slot order.
+pub fn for_each[e](self,f:|slotmap.Key,T|->()!e)!e{
+for i in 0..self.gens.len(){
+if self.gens[i]%2==1{
+match self.vals[i]{
+some(v)=>f(slotmap.Key{index:i,generation:self.gens[i]},v)
+none=>{}
+}
+}
+}
+}
+}
+impl[T:Show]Show for slotmap.SlotMap[T]{
+fn show(self)->Str{
+Str.of_entries(self.entries())
+}
+}
+/// Values for the keys of one `SlotMap` (the components of an entity, the data of a graph node), kept by slot index. An entry is good
+/// while the key it was stored under is the key of the slot in the entry (generation included): a key that went stale in the owner finds
+/// nothing, and the entry is replaced when its slot is used again. `prune` drops the entries of keys that went stale. Only keys of one
+/// owner belong here: a made-up key with a huge index makes the map as long as its index. `==`, `Hash` and `Json` as for `SlotMap`
+/// (`is_valid` too).
+@derive(Eq,Hash,Clone,Json)
+pub struct SecondaryMap[T]{
+priv gens:List[Int]
+priv vals:List[Opt[T]]
+priv live:Int
+}
+impl[T]slotmap.SecondaryMap[T]{
+pub fn new()->slotmap.SecondaryMap[T]{
+slotmap.SecondaryMap{gens:[],vals:[],live:0}
+}
+/// The number of entries.
+pub fn len(self)->Int{
+self.live
+}
+/// Whether the state is one that `insert`, `remove` and the rest can make (see `SlotMap.is_valid`).
+pub fn is_valid(self)->Bool{
+let n=self.gens.len()
+if self.vals.len()!=n{
+return false
+}
+var full=0
+for i in 0..n{
+let g=self.gens[i]
+if g<0 or(g>0 and g%2==0){
+return false
+}
+match self.vals[i]{
+some(_)=>{
+if g==0{
+return false
+}
+full+=1
+}
+none=>{
+if g!=0{
+return false
+}
+}
+}
+}
+full==self.live
+}
+pub fn is_empty(self)->Bool{
+self.live==0
+}
+/// Whether there is an entry for `key` (this very key: not for an older or newer key of the same slot).
+pub fn contains(self,key:slotmap.Key)->Bool{
+key.index>=0 and key.index<self.gens.len()and key.generation%2==1 and self.gens[key.index]==key.generation
+}
+/// Sets the entry of `key` and returns the one it replaces (`none` when there was none, also when the old entry was of an older key of
+/// the slot). A key that is older than the entry its slot has, or whose generation is even (no key of a `SlotMap` has one), stores
+/// nothing and gives `none`.
+pub fn insert(mut self,key:slotmap.Key,value:T)->Opt[T]{
+if key.index<0 or key.generation<1 or key.generation%2==0{
+return none
+}
+if key.index<self.gens.len()and key.generation<self.gens[key.index]{
+return none
+}
+while self.gens.len()<=key.index{
+self.gens.push(0)
+self.vals.push(none)
+}
+let old=if self.gens[key.index]==key.generation{self.vals[key.index]}else{none}
+if self.gens[key.index]==0{
+self.live+=1
+}
+self.gens.set(key.index,key.generation)
+self.vals.set(key.index,some(value))
+old
+}
+/// The entry of `key`, or `none`.
+pub fn get(self,key:slotmap.Key)->Opt[T]{
+if self.contains(key){
+self.vals[key.index]
+}else{
+none
+}
+}
+/// The entry of `key`, or `fallback`.
+pub fn get_or(self,key:slotmap.Key,fallback:T)->T{
+self.get(key).unwrap_or(fallback)
+}
+/// Replaces the entry of `key` by `f` of it; false (`f` is not called) when there is none. For a large value take it out with `insert`
+/// (it returns the entry it replaces), change it and `insert` it back.
+pub fn update[e](mut self,key:slotmap.Key,f:|T|->T!e)->Bool!e{
+if not self.contains(key){
+return false
+}
+match self.vals[key.index]{
+some(v)=>{
+self.vals.set(key.index,some(f(v)))
+true
+}
+none=>false
+}
+}
+/// Takes the entry of `key` out; `none` when there is none.
+pub fn remove(mut self,key:slotmap.Key)->Opt[T]{
+if not self.contains(key){
+return none
+}
+let v=self.vals[key.index]
+self.vals.set(key.index,none)
+self.gens.set(key.index,0)
+self.live-=1
+v
+}
+/// Removes every entry.
+pub fn clear(mut self){
+self.gens=[]
+self.vals=[]
+self.live=0
+}
+/// Keeps the entries for which `keep(key, value)` is true, asking in slot order.
+pub fn retain[e](mut self,keep:|slotmap.Key,T|->Bool!e)!e{
+for i in 0..self.gens.len(){
+if self.gens[i]>0{
+let key=slotmap.Key{index:i,generation:self.gens[i]}
+match self.vals[i]{
+some(v)=>{
+if not keep(key,v){
+self.vals.set(i,none)
+self.gens.set(i,0)
+self.live-=1
+}
+}
+none=>{}
+}
+}
+}
+}
+/// Removes the entries whose key is no longer a key of `owner` (the memory of removed values is kept until then) and the empty slots
+/// at the end.
+pub fn prune[U](mut self,owner:slotmap.SlotMap[U]){
+for i in 0..self.gens.len(){
+if self.gens[i]>0{
+let key=slotmap.Key{index:i,generation:self.gens[i]}
+if not owner.contains(key){
+self.vals.set(i,none)
+self.gens.set(i,0)
+self.live-=1
+}
+}
+}
+while not self.gens.is_empty()and self.gens[self.gens.len()-1]==0{
+let _g=self.gens.pop()
+let _v=self.vals.pop()
+}
+}
+/// The keys that have an entry, in slot order.
+pub fn keys(self)->List[slotmap.Key]{
+var out:List[slotmap.Key]=[]
+for i in 0..self.gens.len(){
+if self.gens[i]>0{
+out.push(slotmap.Key{index:i,generation:self.gens[i]})
+}
+}
+out
+}
+/// The entries' values, in slot order.
+pub fn values(self)->List[T]{
+var out:List[T]=[]
+for i in 0..self.gens.len(){
+if self.gens[i]>0{
+match self.vals[i]{
+some(v)=>out.push(v)
+none=>{}
+}
+}
+}
+out
+}
+/// The keys and values, in slot order.
+pub fn entries(self)->List[(slotmap.Key,T)]{
+var out:List[(slotmap.Key,T)]=[]
+for i in 0..self.gens.len(){
+if self.gens[i]>0{
+match self.vals[i]{
+some(v)=>out.push((slotmap.Key{index:i,generation:self.gens[i]},v))
+none=>{}
+}
+}
+}
+out
+}
+/// Calls `f(key, value)` for every entry, in slot order.
+pub fn for_each[e](self,f:|slotmap.Key,T|->()!e)!e{
+for i in 0..self.gens.len(){
+if self.gens[i]>0{
+match self.vals[i]{
+some(v)=>f(slotmap.Key{index:i,generation:self.gens[i]},v)
+none=>{}
+}
+}
+}
+}
+}
+impl[T:Show]Show for slotmap.SecondaryMap[T]{
+fn show(self)->Str{
+Str.of_entries(self.entries())
+}
+}

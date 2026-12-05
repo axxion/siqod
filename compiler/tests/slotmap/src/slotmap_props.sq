@@ -1,0 +1,503 @@
+// What `std.slotmap` promises (`siq test src/slotmap_props.sq`): the hand-written cases (a key goes stale when its value goes, also when a later value
+// takes the slot; made-up keys find nothing; a slot is retired at the generation limit; `clear`, `retain`, `insert_with`, `replace`), and
+// random runs against a reference model that has no slots at all: a list with one entry for every key ever given out and its value
+// (`none` once removed). Every key ever given out must stay different from every later one (no ABA) and find exactly what the model says.
+use std.slotmap
+use std.json
+// Every key ever given out, and what each finds now.
+struct Model{
+keys:List[slotmap.Key]
+vals:List[Opt[Int]]
+}
+fn live_of(m:Model)->Int{
+var n=0
+for v in m.vals{
+if v.is_some(){
+n+=1
+}
+}
+n
+}
+// The live keys of the model with their values, in slot order (a slot holds at most one live key).
+fn live_entries(m:Model)->List[(slotmap.Key,Int)]{
+var out:List[(slotmap.Key,Int)]=[]
+for i in 0..m.keys.len(){
+match m.vals[i]{
+some(v)=>out.push((m.keys[i],v))
+none=>{}
+}
+}
+out.sort_by(|e|e.0.index)
+out
+}
+// The size of a number the generator made (the smallest `Int` has no `abs`).
+fn mag(n:Int)->Int{
+if n<0{
+-(n+1)
+}else{
+n
+}
+}
+fn agrees(sm:slotmap.SlotMap[Int],m:Model)->Bool{
+if sm.len()!=live_of(m)or not sm.is_valid()or sm.is_empty()!=(live_of(m)==0){
+return false
+}
+for i in 0..m.keys.len(){
+let k=m.keys[i]
+if sm.get(k)!=m.vals[i]or sm.contains(k)!=m.vals[i].is_some(){
+return false
+}
+// A key of the same slot with the next generation, or the generation before it, is not a key of the map.
+if sm.contains(slotmap.Key{index:k.index,generation:k.generation+1})or sm.contains(slotmap.Key{index:k.index,generation:k.generation-1}){
+return false
+}
+}
+let want=live_entries(m)
+let got=sm.entries()
+if got.len()!=want.len(){
+return false
+}
+for i in 0..want.len(){
+if got[i].0!=want[i].0 or got[i].1!=want[i].1{
+return false
+}
+}
+sm.keys()==want.map(|e|e.0)and sm.values()==want.map(|e|e.1)
+}
+// One step of a run: `n` picks the call, `n / 8` the key (of every key ever given out, stale ones too) and the value.
+fn step(mut sm:slotmap.SlotMap[Int],mut m:Model,n:Int,tick:Int)->Bool{
+let op=mag(n)%8
+let pick=if m.keys.is_empty(){0}else{(mag(n)/8)%m.keys.len()}
+if op<=2 or m.keys.is_empty(){
+let k=sm.insert(tick)
+// No key is ever given out twice, not after its value went and not after `clear`.
+if m.keys.contains(k){
+return false
+}
+m.keys.push(k)
+m.vals.push(some(tick))
+return true
+}
+let k=m.keys[pick]
+if op==3{
+if sm.remove(k)!=m.vals[pick]{
+return false
+}
+m.vals.set(pick,none)
+}else if op==4{
+if sm.set(k,tick)!=m.vals[pick].is_some(){
+return false
+}
+if m.vals[pick].is_some(){
+m.vals.set(pick,some(tick))
+}
+}else if op==5{
+if sm.replace(k,tick)!=m.vals[pick]{
+return false
+}
+if m.vals[pick].is_some(){
+m.vals.set(pick,some(tick))
+}
+}else if op==6{
+if sm.update(k,|v|v+1000)!=m.vals[pick].is_some(){
+return false
+}
+match m.vals[pick]{
+some(v)=>m.vals.set(pick,some(v+1000))
+none=>{}
+}
+}else if mag(n)%97==7{
+sm.clear()
+for i in 0..m.vals.len(){
+m.vals.set(i,none)
+}
+}else{
+sm.retain(|_k,v|v%3!=0)
+for i in 0..m.vals.len(){
+match m.vals[i]{
+some(v)=>{
+if v%3==0{
+m.vals.set(i,none)
+}
+}
+none=>{}
+}
+}
+}
+true
+}
+prop"a slot map behaves as the list of every key and its value"(ops:List[Int]){
+var sm:slotmap.SlotMap[Int]=slotmap.SlotMap.new()
+var m=Model{keys:[],vals:[]}
+for i in 0..ops.len(){
+assert step(mut sm,mut m,ops[i],i)
+assert agrees(sm,m)
+}
+}
+prop"the same with generations that run out after two values per slot"(ops:List[Int]){
+var sm:slotmap.SlotMap[Int]=slotmap.SlotMap.with_generation_limit(3)
+var m=Model{keys:[],vals:[]}
+for i in 0..ops.len(){
+assert step(mut sm,mut m,ops[i],i)
+assert agrees(sm,m)
+}
+// Every slot is full, free or retired, and a retired one is never used again.
+assert sm.slots()>=sm.len()+sm.retired()
+}
+prop"a map read from its Json text is the same map and its keys still work"(ops:List[Int]){
+var sm:slotmap.SlotMap[Int]=slotmap.SlotMap.with_generation_limit(5)
+var m=Model{keys:[],vals:[]}
+for i in 0..ops.len(){
+assert step(mut sm,mut m,ops[i],i)
+}
+let back:slotmap.SlotMap[Int]=json.decode(json.encode(sm)).unwrap()
+assert back==sm
+assert back.hash()==sm.hash()
+assert back.is_valid()
+assert agrees(back,m)
+var more=back
+let k=more.insert(-1)
+var again=sm
+assert again.insert(-1)==k
+}
+// A secondary map and the model of its entries: at most one per slot, and a key older than the entry of its slot is refused.
+prop"a secondary map keeps one entry per slot for the newest key stored"(ops:List[Int]){
+var sm:slotmap.SlotMap[Int]=slotmap.SlotMap.new()
+var sec:slotmap.SecondaryMap[Int]=slotmap.SecondaryMap.new()
+var keys:List[slotmap.Key]=[]
+var entries:List[(slotmap.Key,Int)]=[]
+for i in 0..ops.len(){
+let n=mag(ops[i])
+let op=n%5
+if op==0 or keys.is_empty(){
+keys.push(sm.insert(i))
+}else{
+let k=keys[(n/5)%keys.len()]
+if op==1{
+// Store under any key given out, stale or not.
+var old:Opt[Int]=none
+var at=-1
+for j in 0..entries.len(){
+if entries[j].0.index==k.index{
+at=j
+}
+}
+var refused=false
+if at>=0{
+if entries[at].0==k{
+old=some(entries[at].1)
+}
+if k.generation<entries[at].0.generation{
+refused=true
+}
+}
+assert sec.insert(k,i)==if refused{none}else{old}
+if not refused{
+if at>=0{
+entries.set(at,(k,i))
+}else{
+entries.push((k,i))
+}
+}
+}else if op==2{
+let _gone=sm.remove(k)
+}else if op==3{
+var at=-1
+for j in 0..entries.len(){
+if entries[j].0==k{
+at=j
+}
+}
+if at>=0{
+assert sec.remove(k)==some(entries[at].1)
+let _e=entries.remove(at)
+}else{
+assert sec.remove(k)==none
+}
+}else{
+sec.prune(sm)
+entries=entries.filter(|e|sm.contains(e.0))
+}
+}
+}
+assert sec.len()==entries.len()
+assert sec.is_valid()
+for e in entries{
+assert sec.get(e.0)==some(e.1)
+}
+for k in keys{
+var want:Opt[Int]=none
+for e in entries{
+if e.0==k{
+want=some(e.1)
+}
+}
+assert sec.get(k)==want
+assert sec.contains(k)==want.is_some()
+}
+assert sec.entries().len()==entries.len()
+}
+test"a key goes stale when its value is removed, and stays stale when the slot is used again"{
+var m:slotmap.SlotMap[Str]=slotmap.SlotMap.new()
+let a=m.insert("a")
+let b=m.insert("b")
+assert a==slotmap.Key{index:0,generation:1}
+assert b==slotmap.Key{index:1,generation:1}
+assert m.remove(a)==some("a")
+assert m.remove(a)==none
+assert m.get(a)==none
+assert not m.contains(a)
+let c=m.insert("c")
+assert c==slotmap.Key{index:0,generation:3}
+assert c!=a
+assert m.get(a)==none
+assert m.get(c)==some("c")
+assert not m.set(a,"x")
+assert m.replace(a,"x")==none
+assert not m.update(a,|s|s+"!")
+assert m.get(c)==some("c")
+assert m.remove(a)==none
+assert m.len()==2
+assert m.show()=="\{0v3: \"c\", 1v1: \"b\"}"
+}
+test"keys that were never given out find nothing"{
+var m:slotmap.SlotMap[Int]=slotmap.SlotMap.new()
+let a=m.insert(7)
+let _b=m.insert(8)
+assert m.remove(a)==some(7)
+// Even generations (an empty slot), zero, negative, an index past the end, a key of another map.
+for k in[slotmap.Key{index:0,generation:2},slotmap.Key{index:0,generation:0},slotmap.Key{index:0,generation:-1},slotmap.Key{index:-1,generation:1},slotmap.Key{index:2,generation:1},slotmap.Key{index:1000000000000,generation:1},slotmap.Key{index:1,generation:4294967295}]{
+assert not m.contains(k)
+assert m.get(k)==none
+assert m.remove(k)==none
+assert m.replace(k,1)==none
+assert not m.set(k,1)
+}
+assert m.len()==1
+assert m.is_valid()
+var other:slotmap.SlotMap[Int]=slotmap.SlotMap.new()
+let _x=other.insert(1)
+let y=other.insert(2)
+assert y==slotmap.Key{index:1,generation:1}
+// The same key in a map that has that slot full is that map's key: keys belong to the map by index and generation only.
+assert m.get(y)==some(8)
+}
+test"a slot is retired when its next generation would pass the limit"{
+var m:slotmap.SlotMap[Int]=slotmap.SlotMap.with_generation_limit(3)
+let a=m.insert(1)
+assert a.generation==1
+assert m.remove(a)==some(1)
+assert m.retired()==0
+let b=m.insert(2)
+assert b==slotmap.Key{index:0,generation:3}
+assert m.remove(b)==some(2)
+assert m.retired()==1
+assert m.slots()==1
+let c=m.insert(3)
+assert c==slotmap.Key{index:1,generation:1}
+assert m.slots()==2
+assert m.get(a)==none
+assert m.get(b)==none
+assert m.is_valid()
+// An even limit counts as the odd number below it, and a limit under 1 as 1.
+var one:slotmap.SlotMap[Int]=slotmap.SlotMap.with_generation_limit(0)
+let k=one.insert(1)
+assert one.remove(k)==some(1)
+assert one.retired()==1
+let k2=one.insert(2)
+assert k2.index==1
+assert one.get(k)==none
+var four:slotmap.SlotMap[Int]=slotmap.SlotMap.with_generation_limit(4)
+let f1=four.insert(1)
+let _r1=four.remove(f1)
+let f2=four.insert(2)
+let _r2=four.remove(f2)
+assert four.retired()==1
+}
+test"the slot emptied last is used first"{
+var m:slotmap.SlotMap[Int]=slotmap.SlotMap.new()
+let a=m.insert(0)
+let b=m.insert(1)
+let c=m.insert(2)
+let _r1=m.remove(a)
+let _r2=m.remove(c)
+assert m.insert(10).index==2
+assert m.insert(11).index==0
+assert m.insert(12).index==3
+assert m.get(b)==some(1)
+}
+test"clear keeps the old keys stale and reuses the slots from the lowest index"{
+var m:slotmap.SlotMap[Int]=slotmap.SlotMap.new()
+let a=m.insert(0)
+let b=m.insert(1)
+let c=m.insert(2)
+let _r=m.remove(b)
+m.clear()
+assert m.is_empty()
+assert m.len()==0
+assert m.slots()==3
+assert m.get(a)==none and m.get(c)==none
+assert m.insert(5)==slotmap.Key{index:0,generation:3}
+assert m.insert(6)==slotmap.Key{index:1,generation:3}
+assert m.insert(7)==slotmap.Key{index:2,generation:3}
+assert m.is_valid()
+}
+test"retain asks in slot order and the iteration is by slot"{
+var m:slotmap.SlotMap[Int]=slotmap.SlotMap.new()
+for i in 0..8{
+let _k=m.insert(i)
+}
+var asked:List[Int]=[]
+m.retain(|k,v|{
+asked.push(k.index)
+v%2==0
+})
+assert asked==[0,1,2,3,4,5,6,7]
+assert m.values()==[0,2,4,6]
+assert m.keys().map(|k|k.index)==[0,2,4,6]
+var seen:List[Int]=[]
+m.for_each(|k,v|seen.push(k.index*100+v))
+assert seen==[0,202,404,606]
+assert m.entries().map(|e|e.1)==[0,2,4,6]
+let n=m.insert(99)
+assert n.index==7
+assert m.keys().map(|k|k.index)==[0,2,4,6,7]
+}
+struct Node{
+id:slotmap.Key
+parent:Opt[slotmap.Key]
+}
+test"insert_with gives the value its own key"{
+var m:slotmap.SlotMap[Node]=slotmap.SlotMap.new()
+let root=m.insert_with(|k|Node{id:k,parent:none})
+let child=m.insert_with(|k|Node{id:k,parent:some(root)})
+assert m.get(root).unwrap().id==root
+assert m.get(child).unwrap().id==child
+assert m.get(child).unwrap().parent==some(root)
+assert m.len()==2
+assert m.is_valid()
+}
+test"update and replace change one value and leave the others"{
+var m:slotmap.SlotMap[List[Int]]=slotmap.SlotMap.new()
+let a=m.insert([1])
+let b=m.insert([2])
+assert m.update(a,|xs|xs+[10])
+var taken=m.replace(b,[]).unwrap()
+taken.push(20)
+assert m.set(b,taken)
+assert m.get(a)==some([1,10])
+assert m.get(b)==some([2,20])
+assert m.get_or(a,[])==[1,10]
+let _r=m.remove(a)
+assert m.get_or(a,[7])==[7]
+}
+test"keys compare, hash and print"{
+let a=slotmap.Key{index:3,generation:1}
+let b=slotmap.Key{index:3,generation:3}
+let c=slotmap.Key{index:4,generation:1}
+assert a<b and b<c
+assert a==slotmap.Key{index:3,generation:1}
+assert a.hash()==slotmap.Key{index:3,generation:1}.hash()
+assert a.hash()!=b.hash()
+assert a.show()=="3v1"
+assert json.encode(b)=="\{\"index\":3,\"generation\":3}"
+assert json.decode[slotmap.Key]("\{\"index\":4,\"generation\":1}").unwrap()==c
+var set:Set[slotmap.Key]=Set.new()
+let _i=set.insert(c)
+let _j=set.insert(a)
+assert set.to_list()==[a,c]
+var by:Map[slotmap.Key,Str]=Map.new()
+by[b]="b"
+assert by.get(b)==some("b")
+assert by.get(a)==none
+}
+test"a secondary map follows its owner's keys"{
+var m:slotmap.SlotMap[Str]=slotmap.SlotMap.new()
+var hp:slotmap.SecondaryMap[Int]=slotmap.SecondaryMap.new()
+let a=m.insert("a")
+let b=m.insert("b")
+assert hp.insert(a,10)==none
+assert hp.insert(b,20)==none
+assert hp.insert(a,11)==some(10)
+assert hp.len()==2
+let _r=m.remove(a)
+let c=m.insert("c")
+// `a` and `c` share a slot: the entry belongs to `a`, so `c` finds nothing until it has an entry of its own.
+assert hp.get(a)==some(11)
+assert hp.get(c)==none
+assert not hp.contains(c)
+assert hp.insert(a,5)==some(11)
+assert hp.insert(c,30)==none
+assert hp.get(a)==none
+assert hp.get(c)==some(30)
+assert hp.len()==2
+// A key older than the entry of its slot stores nothing.
+assert hp.insert(a,99)==none
+assert hp.get(c)==some(30)
+let _r2=m.remove(b)
+hp.prune(m)
+assert hp.len()==1
+assert hp.keys()==[c]
+assert hp.entries()==[(c,30)]
+assert hp.update(c,|v|v+1)
+assert not hp.update(b,|v|v+1)
+assert hp.get_or(b,-1)==-1
+assert hp.remove(c)==some(31)
+assert hp.is_empty()
+assert hp.is_valid()
+assert not hp.contains(slotmap.Key{index:0,generation:0})
+assert hp.insert(slotmap.Key{index:0,generation:2},1)==none
+assert hp.insert(slotmap.Key{index:-1,generation:1},1)==none
+assert hp.is_empty()
+}
+test"a secondary map retains and clears"{
+var m:slotmap.SlotMap[Int]=slotmap.SlotMap.new()
+var sec:slotmap.SecondaryMap[Int]=slotmap.SecondaryMap.new()
+for i in 0..6{
+let k=m.insert(i)
+let _o=sec.insert(k,i*i)
+}
+sec.retain(|_k,v|v%2==0)
+assert sec.values()==[0,4,16]
+var total=0
+sec.for_each(|k,v|total+=k.index*1000+v)
+assert total==6020
+sec.clear()
+assert sec.is_empty()
+assert sec.entries().len()==0
+}
+test"the maps print in slot order and compare by their whole state"{
+var a:slotmap.SlotMap[Int]=slotmap.SlotMap.new()
+var b:slotmap.SlotMap[Int]=slotmap.SlotMap.new()
+let k=a.insert(1)
+let _k2=b.insert(1)
+assert a==b
+let _x=a.remove(k)
+let _y=a.insert(1)
+// Same entries, but the slot's generation differs: the next keys differ, so the maps are not equal.
+assert a!=b
+assert a.show()=="\{0v3: 1}"
+var s:slotmap.SecondaryMap[Str]=slotmap.SecondaryMap.new()
+let _o=s.insert(k,"x")
+assert s.show()=="\{0v1: \"x\"}"
+}
+test"a state that no call makes is not valid"{
+var m:slotmap.SlotMap[Int]=slotmap.SlotMap.new()
+let a=m.insert(1)
+let _b=m.insert(2)
+let _r=m.remove(a)
+let text=json.encode(m)
+let good:slotmap.SlotMap[Int]=json.decode(text).unwrap()
+assert good.is_valid()
+// Lists of different lengths, an odd generation over an empty slot, a free index out of range, a count that is wrong.
+for bad in[text.replace("\"vals\":[null","\"vals\":[null,null"),text.replace("\"gens\":[2","\"gens\":[3"),text.replace("\"free\":[0]","\"free\":[5]"),text.replace("\"live\":1","\"live\":2")]{
+assert bad!=text
+let read:Res[slotmap.SlotMap[Int],json.Err]=json.decode(bad)
+match read{
+ok(back)=>{
+assert not back.is_valid()
+}
+err(_)=>{}
+}
+}
+}
