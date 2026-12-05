@@ -151,6 +151,42 @@ fn xinput_polls_with_or_without_a_pad() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `std.input_mac` (5.12n, macOS): GameController.framework through the Objective-C runtime. `input/mac_pads.sq` makes software controllers
+/// (`+[GCController controllerWithExtendedGamepad]`), drives their buttons, d-pad, sticks and triggers and polls them through the code that reads a real pad (no pad
+/// and no window server needed, so it runs over ssh too); `input/mac_pads_expected.txt` holds the lines. macOS only; the real pads are the user's check.
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_software_pads_are_read_through_game_controller() {
+    let want = program("mac_pads_expected.txt");
+    let dir = common::program("mac_pads.sq", &program("mac_pads.sq"));
+    let exe = dir.join("mac_pads");
+    let o = common::siq_in(&dir, &["build", "mac_pads.sq", "-o", &exe.to_string_lossy(), "--check-leaks"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    let ran = common::run_exe(&exe, &[]);
+    assert_eq!((ran.status.code(), common::text(&ran.stderr)), (Some(0), String::new()));
+    assert_eq!(common::text(&ran.stdout), want);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// On every host: the macOS backend checks, builds for the Mac (only that build names GameController and the Objective-C runtime), and a program built for another
+/// system polls it as a backend with no pads without touching the library.
+#[test]
+fn the_macos_pad_backend_builds_for_the_mac_only() {
+    let dir = common::program("mac_pads_build.sq", &program("mac_pads.sq"));
+    let c = common::siq_in(&dir, &["check", "mac_pads_build.sq"]);
+    assert_eq!(c.status, 0, "{}{}", c.stdout, c.stderr);
+    let contains = |bytes: &[u8], needle: &str| bytes.windows(needle.len()).any(|w| w == needle.as_bytes());
+    for (target, mac) in [("macos", true), ("windows", false), ("linux", false)] {
+        let out = dir.join(format!("mac_pads_build_{target}"));
+        let o = common::siq_in(&dir, &["build", "mac_pads_build.sq", "--target", target, "-o", &out.to_string_lossy()]);
+        assert_eq!(o.status, 0, "{target}: {}", o.stderr);
+        let bytes = std::fs::read(&out).unwrap();
+        assert_eq!(contains(&bytes, "GameController.framework/GameController"), mac, "{target}: the framework path");
+        assert_eq!(contains(&bytes, "objc_msgSend"), mac, "{target}: the Objective-C runtime");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The module is linked for `input.pads(` or `use std.input`, not for a variable that happens to be called `input`.
 #[test]
 fn a_variable_called_input_does_not_link_the_module() {

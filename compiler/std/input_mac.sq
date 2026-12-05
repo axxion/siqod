@@ -1,0 +1,341 @@
+// Game controllers on macOS (5.12n, 5.9b3b): `std.input`'s model over GameController.framework (`GCController`, `GCExtendedGamepad`: Xbox, PlayStation and
+// Switch Pro pads, MFi pads, and whatever the system presents as one), through the Objective-C runtime like the window, under the effect `!ui`. Nothing is linked
+// by name: the framework is loaded when `open()` runs, so a program that never polls pays nothing. `Mac.poll(mut pads)` reads the controllers the system lists
+// (`+[GCController controllers]`, the first four are the slots 0 to 3; a controller without an extended profile, as the Siri Remote, is skipped), once a frame (in
+// the frame closure of `window.frame_loop`, whose event loop also delivers the system's connect and disconnect notifications; a program with no window gets the run
+// loop turned once per poll). A pad plugged in is found at the next poll (the event `input.CONNECTED`), one pulled out too. The system gives a game's input to the
+// frontmost application only, so a pad does nothing while the window is not the key window (`monitor_background(true)` lets a program read it from the back). The
+// rest of the model (dead zones, edges, events) is `input.Pads`'s. The Guide button is `buttonHome` where the system reports it (the system often keeps it for
+// itself). Rumble is not wired (CoreHaptics is the way: `pads.rumble` is accepted and ignored). macOS only; `check` works everywhere. A package that uses it lists
+// `ui` in `[caps]`.
+//
+//     var pads = input.pads()
+//     var mac = input_mac.open()
+//     window.frame_loop(|dt| { mac.poll(mut pads); ... })
+//
+// Software controllers (`mac.software_pad()`, `+[GCController controllerWithExtendedGamepad]`) are pads that the program drives itself, as `input.fake()` does for
+// tests, but through the system's own objects: the same code reads them, and they take slots after the real ones. That is how a test runs without a pad in hand.
+@link("objc")
+extern "c" {
+@symbol("objc_getClass")
+fn gc_class(name:Ptr[U8])->Ptr[U8]
+@symbol("sel_registerName")
+fn gc_sel(name:Ptr[U8])->Ptr[U8]
+@symbol("objc_autoreleasePoolPush")
+fn gc_pool_push()->Ptr[U8]
+@symbol("objc_autoreleasePoolPop")
+fn gc_pool_pop(pool:Ptr[U8])
+@symbol("objc_msgSend")
+fn gc_m_p(r:Ptr[U8],s:Ptr[U8])->Ptr[U8]
+@symbol("objc_msgSend")
+fn gc_m_p_p(r:Ptr[U8],s:Ptr[U8],a:Ptr[U8])->Ptr[U8]
+@symbol("objc_msgSend")
+fn gc_m_p_u(r:Ptr[U8],s:Ptr[U8],a:U64)->Ptr[U8]
+@symbol("objc_msgSend")
+fn gc_m_u(r:Ptr[U8],s:Ptr[U8])->U64
+@symbol("objc_msgSend")
+fn gc_m_f(r:Ptr[U8],s:Ptr[U8])->F32
+@symbol("objc_msgSend")
+fn gc_m_v_u(r:Ptr[U8],s:Ptr[U8],a:U64)
+@symbol("objc_msgSend")
+fn gc_m_v_f(r:Ptr[U8],s:Ptr[U8],a:F32)
+@symbol("objc_msgSend")
+fn gc_m_v_ff(r:Ptr[U8],s:Ptr[U8],a:F32,b:F32)
+}
+extern "c" {
+@symbol("dlopen")
+fn gc_dlopen(path:Ptr[U8],flags:I32)->Ptr[U8]
+}
+@link("CoreFoundation.framework")
+extern "c" {
+@symbol("CFRunLoopRunInMode")
+fn gc_run_loop(mode:Ptr[U8],seconds:F64,once:U8)->I32
+}
+/// The macOS backend: the controllers the program made itself (retained until the program ends), and how often it polled.
+pub struct Mac{
+soft:List[Int]
+polls:Int
+loaded:Bool
+}
+/// A backend that is not open yet (polling it finds nothing); `open()` is the one that loads the framework.
+pub fn new()->input_mac.Mac{
+input_mac.Mac{soft:[],polls:0,loaded:false}
+}
+/// Opens the backend (loads GameController.framework). On a system without it, or off macOS, polling finds no pads.
+pub fn open()->input_mac.Mac!ui{
+input_mac.load()
+input_mac.Mac{soft:[],polls:0,loaded:true}
+}
+fn load()!ui{
+if Int.os_macos(){
+unsafe{
+let c="/System/Library/Frameworks/GameController.framework/GameController".to_c()
+let _h=gc_dlopen(c,1)
+c.free()
+}
+}
+}
+fn sel(name:Str)->Ptr[U8]{
+unsafe{
+let c=name.to_c()
+let s=gc_sel(c)
+c.free()
+s
+}
+}
+fn cls(name:Str)->Ptr[U8]{
+unsafe{
+let c=name.to_c()
+let s=gc_class(c)
+c.free()
+s
+}
+}
+// An `NSString` (autoreleased: in the pool of the poll).
+fn nsstr(text:Str)->Ptr[U8]{
+unsafe{
+let c=text.to_c()
+let r=gc_m_p_p(input_mac.cls("NSString"),input_mac.sel("stringWithUTF8String:"),c)
+c.free()
+r
+}
+}
+fn handle(addr:Int)->Ptr[U8]{
+unsafe{
+Ptr.from_addr(addr.to[U64]())
+}
+}
+// A message with no argument that answers an object.
+fn get(r:Ptr[U8],name:Str)->Ptr[U8]{
+unsafe{
+gc_m_p(r,input_mac.sel(name))
+}
+}
+// A message that answers a `float`.
+fn value(r:Ptr[U8],name:Str)->Float{
+unsafe{
+gc_m_f(r,input_mac.sel(name)).to[Float]()
+}
+}
+// A `BOOL` is the low byte of the register (a message to nil answers 0: a missing button is not pressed).
+fn pressed(button:Ptr[U8])->Bool{
+unsafe{
+(gc_m_u(button,input_mac.sel("isPressed")).to[Int]()&255)!=0
+}
+}
+// Whether the extended profile `eg` has button `name` pressed, as the bit of `std.input`'s button `b`.
+fn bit(eg:Ptr[U8],name:Str,b:Int)->Int{
+if input_mac.pressed(input_mac.get(eg,name)){
+1<<b
+}else{
+0
+}
+}
+fn dir_bit(pad:Ptr[U8],name:Str,b:Int)->Int{
+if input_mac.pressed(input_mac.get(pad,name)){
+1<<b
+}else{
+0
+}
+}
+fn axis_value(stick:Ptr[U8],name:Str)->Float{
+let f=input_mac.value(input_mac.get(stick,name),"value")
+if f>1.0{
+1.0
+}else if f<-1.0{
+-1.0
+}else{
+f
+}
+}
+/// What controller `ctl` (a `GCController`) reports through its extended profile: the buttons in `std.input`'s numbers, the sticks with y pointing down, the
+/// triggers 0.0 to 1.0. A controller with no extended profile is not connected here.
+fn read(ctl:Ptr[U8])->input.Raw{
+let eg=input_mac.get(ctl,"extendedGamepad")
+if eg.is_null(){
+return input.gone()
+}
+var m=0
+m=m|input_mac.bit(eg,"buttonA",input.A)
+m=m|input_mac.bit(eg,"buttonB",input.B)
+m=m|input_mac.bit(eg,"buttonX",input.X)
+m=m|input_mac.bit(eg,"buttonY",input.Y)
+m=m|input_mac.bit(eg,"leftShoulder",input.LB)
+m=m|input_mac.bit(eg,"rightShoulder",input.RB)
+m=m|input_mac.bit(eg,"buttonOptions",input.BACK)
+m=m|input_mac.bit(eg,"buttonMenu",input.START)
+m=m|input_mac.bit(eg,"buttonHome",input.GUIDE)
+m=m|input_mac.bit(eg,"leftThumbstickButton",input.LS)
+m=m|input_mac.bit(eg,"rightThumbstickButton",input.RS)
+let dpad=input_mac.get(eg,"dpad")
+m=m|input_mac.dir_bit(dpad,"up",input.UP)
+m=m|input_mac.dir_bit(dpad,"down",input.DOWN)
+m=m|input_mac.dir_bit(dpad,"left",input.LEFT)
+m=m|input_mac.dir_bit(dpad,"right",input.RIGHT)
+let ls=input_mac.get(eg,"leftThumbstick")
+let rs=input_mac.get(eg,"rightThumbstick")
+let lt=input_mac.value(input_mac.get(eg,"leftTrigger"),"value")
+let rt=input_mac.value(input_mac.get(eg,"rightTrigger"),"value")
+input.Raw{connected:true,buttons:m,lx:input_mac.axis_value(ls,"xAxis"),ly:-input_mac.axis_value(ls,"yAxis"),rx:input_mac.axis_value(rs,"xAxis"),ry:-input_mac.axis_value(rs,"yAxis"),lt:if lt<0.0{0.0}else if lt>1.0{1.0}else{lt},rt:if rt<0.0{0.0}else if rt>1.0{1.0}else{rt}}
+}
+// The controllers of a poll: the system's list, then the program's own, up to the four slots.
+fn list(soft:List[Int])->List[Int]!ui{
+var out:List[Int]=[]
+unsafe{
+let all=input_mac.get(input_mac.cls("GCController"),"controllers")
+if not all.is_null(){
+let n=gc_m_u(all,input_mac.sel("count")).to[Int]()
+let at=input_mac.sel("objectAtIndex:")
+for i in 0..n{
+if out.len()<input.MAX_PADS{
+out.push(gc_m_p_u(all,at,i.to[U64]()).addr().to[Int]())
+}
+}
+}
+}
+for s in soft{
+if out.len()<input.MAX_PADS{
+out.push(s)
+}
+}
+out
+}
+fn poll_system(mut pads:input.Pads,soft:List[Int])!ui{
+unsafe{
+let pool=gc_pool_push()
+// The system tells of a connected pad on the main run loop: turn it once (a window's own loop does it too).
+let _r=gc_run_loop(input_mac.nsstr("kCFRunLoopDefaultMode"),0.0,1)
+gc_pool_pop(pool)
+}
+unsafe{
+let pool=gc_pool_push()
+let ctls=input_mac.list(soft)
+pads.begin()
+for i in 0..input.MAX_PADS{
+if i<ctls.len(){
+pads.feed(i,input_mac.read(input_mac.handle(ctls[i])))
+}else{
+pads.feed(i,input.gone())
+}
+}
+gc_pool_pop(pool)
+}
+}
+impl input_mac.Mac{
+/// One poll of the four pads into `pads`: the state of each (`input.gone()` for an empty slot), the dead zones, the events. Off macOS it does nothing (the pads another backend polled stay).
+pub fn poll(mut self,mut pads:input.Pads)!ui{
+self.polls+=1
+if Int.os_macos(){
+input_mac.poll_system(mut pads,self.soft)
+}
+}
+/// Whether the system lists any controller at all now (without reading them): what a program that wants to say "plug in a pad" asks.
+pub fn system_pads(self)->Int!ui{
+var n=0
+if Int.os_macos(){
+unsafe{
+let pool=gc_pool_push()
+let all=input_mac.get(input_mac.cls("GCController"),"controllers")
+if not all.is_null(){
+n=gc_m_u(all,input_mac.sel("count")).to[Int]()
+}
+gc_pool_pop(pool)
+}
+}
+n
+}
+/// Makes a controller of the program's own with an extended gamepad profile (`controllerWithExtendedGamepad`, macOS 10.15 and later): it takes a slot after the
+/// system's pads, reads like one, and is driven by `soft_button`, `soft_axis` and `soft_stick`. Its number (0 for the first one made); -1 where it cannot be made.
+pub fn software_pad(mut self)->Int!ui{
+var id=-1
+if Int.os_macos(){
+unsafe{
+let ctl=input_mac.get(input_mac.cls("GCController"),"controllerWithExtendedGamepad")
+if not ctl.is_null(){
+let kept=gc_m_p(ctl,input_mac.sel("retain"))
+self.soft.push(kept.addr().to[Int]())
+id=self.soft.len()-1
+}
+}
+}
+id
+}
+/// Sets button `b` (`input.A` ...) of software pad `id` to `v` (0.0 to 1.0).
+pub fn soft_button(self,id:Int,b:Int,v:Float)!ui{
+if id<0 or id>=self.soft.len(){
+return
+}
+if Int.os_macos(){
+unsafe{
+let eg=input_mac.get(input_mac.handle(self.soft[id]),"extendedGamepad")
+let name=match b{
+0=>"buttonA"
+1=>"buttonB"
+2=>"buttonX"
+3=>"buttonY"
+4=>"leftShoulder"
+5=>"rightShoulder"
+6=>"buttonOptions"
+7=>"buttonMenu"
+8=>"buttonHome"
+9=>"leftThumbstickButton"
+10=>"rightThumbstickButton"
+_=>""
+}
+if name!=""{
+gc_m_v_f(input_mac.get(eg,name),input_mac.sel("setValue:"),v.to[F32]())
+return
+}
+// The d-pad is one element with two axes: a direction sets its axis to `v` in its sign, and letting go sets it to 0 only if that direction is the one held.
+let dpad=input_mac.get(eg,"dpad")
+var x=input_mac.value(input_mac.get(dpad,"xAxis"),"value")
+var y=input_mac.value(input_mac.get(dpad,"yAxis"),"value")
+let sign=if b==input.UP or b==input.RIGHT{1.0}else{-1.0}
+let horizontal=b==input.LEFT or b==input.RIGHT
+let cur=if horizontal{x}else{y}
+let next=if v>0.0{sign*v}else if cur*sign>0.0{0.0}else{cur}
+if horizontal{
+x=next
+}else{
+y=next
+}
+gc_m_v_ff(dpad,input_mac.sel("setValueForXAxis:yAxis:"),x.to[F32](),y.to[F32]())
+}
+}
+}
+/// Sets a stick of software pad `id` (`which` 0 left, 1 right) to `x` and `y` (-1.0 to 1.0, y pointing down as `std.input` has it).
+pub fn soft_stick(self,id:Int,which:Int,x:Float,y:Float)!ui{
+if id<0 or id>=self.soft.len(){
+return
+}
+if Int.os_macos(){
+unsafe{
+let eg=input_mac.get(input_mac.handle(self.soft[id]),"extendedGamepad")
+let st=input_mac.get(eg,if which==0{"leftThumbstick"}else{"rightThumbstick"})
+gc_m_v_ff(st,input_mac.sel("setValueForXAxis:yAxis:"),x.to[F32](),(-y).to[F32]())
+}
+}
+}
+/// Sets a trigger of software pad `id` (`which` `input.LT` or `input.RT`) to `v` (0.0 to 1.0).
+pub fn soft_trigger(self,id:Int,which:Int,v:Float)!ui{
+if id<0 or id>=self.soft.len(){
+return
+}
+if Int.os_macos(){
+unsafe{
+let eg=input_mac.get(input_mac.handle(self.soft[id]),"extendedGamepad")
+gc_m_v_f(input_mac.get(eg,if which==input.LT{"leftTrigger"}else{"rightTrigger"}),input_mac.sel("setValue:"),v.to[F32]())
+}
+}
+}
+}
+/// Whether a pad is read while the program's window is not the key window (`+[GCController setShouldMonitorBackgroundEvents:]`, macOS 11.3 and later; the
+/// default is that only the frontmost application gets input). Does nothing off macOS.
+pub fn monitor_background(on:Bool)!ui{
+if Int.os_macos(){
+input_mac.load()
+unsafe{
+gc_m_v_u(input_mac.cls("GCController"),input_mac.sel("setShouldMonitorBackgroundEvents:"),if on{1}else{0})
+}
+}
+}

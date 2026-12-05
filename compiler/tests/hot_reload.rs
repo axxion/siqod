@@ -118,7 +118,8 @@ fn run_watch_checks_its_options() {
 #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
 #[test]
 fn the_window_demo_reloads_its_files() {
-    if !cfg!(windows) {
+    // Windows, and the Mac when someone is logged in (the window is hidden; with no session the program says `no window`).
+    if !cfg!(windows) && !(cfg!(target_os = "macos") && std::env::var("SIQ_WINDOW_TESTS").map_or(true, |v| v != "0")) {
         return;
     }
     let dir = demo("hotreload-window");

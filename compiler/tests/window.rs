@@ -31,12 +31,12 @@ fn copy(from: &Path, to: &Path) {
 
 /// Whether this host has a backend of `std.window` to run (the examples and the library build for the others from any host).
 ///
-/// On macOS a program started over ssh has no window server session (a window cannot be made there, and AppKit may abort instead of
-/// answering), so the tests that make windows skip with a note when `SSH_CONNECTION` is set, unless `SIQ_WINDOW_TESTS=1`; run them from a
-/// Terminal window in the logged-in session (`tests/window/mac_verify.sh`).
+/// On macOS the windows are hidden, and a program started over ssh makes them when someone is logged in at the Mac (checked on macOS 27: the session
+/// of the console user is reachable from ssh); with no logged-in user the program says `skipped: no window server session` itself (`CGSessionCopyCurrentDictionary`)
+/// and the test passes with a note. `SIQ_WINDOW_TESTS=0` skips the tests that make windows (a Mac whose AppKit aborts without a session).
 fn desktop() -> bool {
     if cfg!(target_os = "macos") {
-        return std::env::var_os("SIQ_WINDOW_TESTS").is_some() || std::env::var_os("SSH_CONNECTION").is_none();
+        return std::env::var("SIQ_WINDOW_TESTS").map_or(true, |v| v != "0");
     }
     cfg!(windows) || cfg!(target_os = "linux")
 }
@@ -123,6 +123,25 @@ fn a_window_shows_its_surface_and_answers_events() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The macOS pointer (5.12l, `window/pointer_mac.sq`), in a hidden window: enter and leave (a tracking area; the events are given to the view as the system gives them) read as the polled
+/// state of `std.input`, the pointer not locked and of the mouse's type, and the cursor's shapes (`window.set_cursor`; the system's current cursor is the one asked for). macOS only.
+#[test]
+fn the_macos_pointer_enters_leaves_and_shows_a_cursor() {
+    if !cfg!(target_os = "macos") {
+        eprintln!("skipped: the macOS pointer events are macOS-only");
+        return;
+    }
+    if !desktop() {
+        eprintln!("skipped: no desktop session here (SIQ_WINDOW_TESTS=0)");
+        return;
+    }
+    let dir = package("window-pointer-mac", &window_file("pointer_mac.sq"));
+    std::fs::write(dir.join("src/post.sq"), post_file()).unwrap();
+    let Some(out) = build_and_run(&dir, "src/main.sq") else { return };
+    assert_eq!(out, window_file("pointer_mac_expected.txt"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// What a game needs of the Windows desktop (`window/native.sq`): the clipboard (a text of two lines with an accent and an emoji, the old text put back; a clipboard that
 /// holds something that is not text is left alone), a surface that follows the client area's device pixels and is read back 1:1 at the display's scale and after a
 /// `WM_DPICHANGED` to 150%, and in fullscreen, the cursor held in the window (`ClipCursor`, moves as deltas), and fingers by `WM_POINTER*` messages. Windows only.
@@ -183,6 +202,34 @@ fn the_x11_clipboard_is_shared_between_two_clients() {
         assert_eq!(first, format!("owned yes bytes {bytes}\n"));
         assert_eq!(out, format!("read {kind} yes bytes {bytes}\nprimary empty yes\ntake over yes\nown text back yes\nempty text yes\n"));
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The macOS clipboard (5.12n, `window/clip_mac.sq`): `NSPasteboard` through the Objective-C runtime, tried on a private named pasteboard (`window.pasteboard_text(name)`) so that the
+/// person's clipboard is never read or changed (the general pasteboard runs the same code with the empty name). It needs no window, so it runs over ssh too: one process sets and reads
+/// texts (two lines with an accent and an emoji, 988,889 bytes, an empty text, `"\r\n"` ends), then one process puts a text and ends and a second reads it (the text outlives its owner:
+/// the pasteboard server keeps it). macOS only.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_macos_pasteboard_keeps_text_between_processes() {
+    let dir = package("window-clip-mac", &window_file("clip_mac.sq"));
+    let exe = dir.join("clip_mac");
+    let built = common::siq_in(&dir, &["build", "src/main.sq", "-o", exe.to_str().unwrap()]);
+    assert_eq!(built.status, 0, "{}", built.stderr);
+    let name = format!("siqod.test.clip.{}", std::process::id());
+    let run = |mode: &str| {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args([mode, &name]).current_dir(&dir);
+        let ran = common::output_within(&mut cmd).unwrap();
+        let out = common::text(&ran.stdout);
+        assert_eq!((ran.status.code(), common::text(&ran.stderr)), (Some(0), String::new()), "{out}");
+        out
+    };
+    assert_eq!(run("roundtrip"), window_file("clip_mac_expected.txt"));
+    assert_eq!(run("put"), "put yes\n");
+    assert_eq!(run("get"), "get yes\n");
+    // The roundtrip dropped its pasteboard, so a second one starts from an empty one again.
+    assert_eq!(run("roundtrip"), window_file("clip_mac_expected.txt"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

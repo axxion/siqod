@@ -262,6 +262,8 @@ const S_LOCKED:Int=40
 const S_LOCK_HID:Int=41
 const E_EXTRA:Int=42
 const S_FOLLOW:Int=43
+// The cursor's shape (`set_cursor`): the cursor handle on Windows, the shape's number on macOS (0: the arrow).
+const S_SHAPE:Int=55
 // The last finished frame's work and interval, in microseconds (`frame_cpu_us`, `frame_us`).
 const S_FRAME_CPU:Int=106
 const S_FRAME_DT:Int=107
@@ -281,6 +283,8 @@ const K_CLOSE:Int=9
 const K_FOCUS:Int=10
 const K_BLUR:Int=11
 const K_DPI:Int=12
+const K_ENTER:Int=13
+const K_LEAVE:Int=14
 // Addresses and handles are 64-bit words; the system sign-extends some (GDI handles), so they cross to `Int` bit for bit.
 fn as_int(u:U64)->Int{
 if u<9223372036854775808{
@@ -717,7 +721,7 @@ return 0
 if m==32{
 if window.lo16(lp)==1{
 unsafe{
-let _c=w32_set_cursor(if window.get(window.S_CURSOR_HIDDEN)!=0{Ptr.null()}else{window.handle_of(window.get(window.S_ARROW))})
+let _c=w32_set_cursor(if window.get(window.S_CURSOR_HIDDEN)!=0{Ptr.null()}else if window.get(window.S_SHAPE)!=0{window.handle_of(window.get(window.S_SHAPE))}else{window.handle_of(window.get(window.S_ARROW))})
 }
 return 1
 }
@@ -847,6 +851,7 @@ return err("the system gave no window (no desktop to make one on?)")
 }
 window.set(window.S_HWND,window.as_int(h.addr()))
 window.set(window.S_ARROW,window.as_int(w32_load_cursor(Ptr.null(),Ptr.from_addr(32512)).addr()))
+window.set(window.S_SHAPE,0)
 let f:Ptr[Int]=window.st().offset(window.S_SCRATCH)
 let _q=w32_frequency(f)
 window.set(window.S_FREQ,f.read())
@@ -1078,6 +1083,67 @@ if Int.os_linux(){
 window.x_set_cursor_visible(visible)
 }
 }
+/// Sets the shape of the pointer over the window, by the names the page's CSS `cursor` has: `"default"`, `"text"`, `"pointer"` (a hand), `"crosshair"`, `"ew-resize"`, `"ns-resize"`,
+/// `"grab"`, `"grabbing"`, `"not-allowed"`, `"move"`. Whether the system has it (`false` for another name, and on X11, whose cursors are not made yet). It stays until the next call or
+/// a new window; a hidden pointer (`set_cursor_visible(false)`) stays hidden. Windows (`LoadCursorW`) and macOS (`NSCursor`, a cursor rect over the view).
+pub fn set_cursor(name:Str)->Bool!ui{
+if Int.os_windows(){
+return window.win_set_cursor(name)
+}
+if Int.os_macos(){
+return window.mac_set_cursor(name)
+}
+false
+}
+// The shape numbers of the names: 0 default, 1 text, 2 pointer, 3 crosshair, 4 ew-resize, 5 ns-resize, 6 grab, 7 grabbing, 8 not-allowed, 9 move; -1 for a name that is not known.
+fn cursor_number(name:Str)->Int{
+match name{
+"default"=>0
+"arrow"=>0
+"text"=>1
+"pointer"=>2
+"crosshair"=>3
+"ew-resize"=>4
+"col-resize"=>4
+"ns-resize"=>5
+"row-resize"=>5
+"grab"=>6
+"grabbing"=>7
+"not-allowed"=>8
+"move"=>9
+_=>-1
+}
+}
+fn win_set_cursor(name:Str)->Bool!ui{
+let n=window.cursor_number(name)
+if n<0 or not window.is_open(){
+return false
+}
+// IDC_ARROW, IDC_IBEAM, IDC_HAND, IDC_CROSS, IDC_SIZEWE, IDC_SIZENS, IDC_HAND, IDC_SIZEALL (a closed hand has no system cursor: the move one), IDC_NO, IDC_SIZEALL.
+let id=match n{
+0=>32512
+1=>32513
+2=>32649
+3=>32515
+4=>32644
+5=>32645
+6=>32649
+7=>32646
+8=>32648
+_=>32646
+}
+unsafe{
+let h=w32_load_cursor(Ptr.null(),Ptr.from_addr(id.to[U64]()))
+if h.is_null(){
+return false
+}
+window.set(window.S_SHAPE,window.as_int(h.addr()))
+if window.get(window.S_CURSOR_HIDDEN)==0{
+let _c=w32_set_cursor(h)
+}
+}
+true
+}
 fn win_set_cursor_visible(visible:Bool)!ui{
 window.set(window.S_CURSOR_HIDDEN,if visible{0}else{1})
 }
@@ -1098,13 +1164,16 @@ let _c=w32_set_capture(window.hwnd())
 }
 }
 /// The text on the system's clipboard (`""` when it holds none, or no window is open: the clipboard belongs to the window). Lines end in `"\n"`. Windows (`CF_UNICODETEXT`) and Linux
-/// (the X11 `CLIPBOARD` selection, read from its owner as UTF8_STRING, else STRING, in pieces when the owner sends INCR; the owner has a second to answer); macOS answers `""` so far.
+/// (the X11 `CLIPBOARD` selection, read from its owner as UTF8_STRING, else STRING, in pieces when the owner sends INCR; the owner has a second to answer) and macOS (`NSPasteboard`'s general pasteboard, `public.utf8-plain-text`; it needs no window, and a Mac keeps the text after the program ends).
 pub fn clipboard_text()->Str!ui{
 if Int.os_windows(){
 return window.win_clipboard_text()
 }
 if Int.os_linux(){
 return window.x_selection_text(window.get(window.S_XA_CLIP))
+}
+if Int.os_macos(){
+return window.mac_pb_text("")
 }
 ""
 }
@@ -1116,7 +1185,7 @@ return window.x_selection_text(1)
 ""
 }
 /// Puts `text` on the clipboard in place of what was there (lines are converted to the system's own ending); whether it worked (the clipboard is busy for a while when another
-/// program holds it open; it is tried for a tenth of a second). Windows and Linux: on X11 the window becomes the owner of `CLIPBOARD` and answers other programs' requests while it pumps events
+/// program holds it open; it is tried for a tenth of a second). Windows, macOS and Linux: on X11 the window becomes the owner of `CLIPBOARD` and answers other programs' requests while it pumps events
 /// (`frame_loop` does; text longer than a request goes out in pieces), and the text is gone when the window closes or another program copies (there is no clipboard manager to keep it).
 pub fn set_clipboard_text(text:Str)->Bool!ui{
 if Int.os_windows(){
@@ -1125,7 +1194,31 @@ return window.win_set_clipboard_text(text)
 if Int.os_linux(){
 return window.x_set_clipboard(text)
 }
+if Int.os_macos(){
+return window.mac_pb_set("",text)
+}
 false
+}
+/// The text on the macOS pasteboard called `name` (`""` for the general one, the clipboard; another name is a private pasteboard that the programs using that name share, made when first named,
+/// which `clipboard_text` and `set_clipboard_text` never touch: what a test or a program's own copy and paste between its processes uses). `""` when it holds none, and on every other system.
+pub fn pasteboard_text(name:Str)->Str!ui{
+if Int.os_macos(){
+return window.mac_pb_text(name)
+}
+""
+}
+/// Puts `text` on the macOS pasteboard called `name` (see `pasteboard_text`); whether it worked (always `false` off macOS). The text stays when the program ends.
+pub fn set_pasteboard_text(name:Str,text:Str)->Bool!ui{
+if Int.os_macos(){
+return window.mac_pb_set(name,text)
+}
+false
+}
+/// Deletes the private macOS pasteboard called `name` for every program (nothing for `""`, the clipboard, and off macOS).
+pub fn drop_pasteboard(name:Str)!ui{
+if Int.os_macos(){
+window.mac_pb_drop(name)
+}
 }
 fn open_clipboard()->Bool{
 unsafe{
@@ -1881,6 +1974,8 @@ match k{
 10=>"focus"
 11=>"blur"
 12=>"dpichange"
+13=>"pointerenter"
+14=>"pointerleave"
 _=>""
 }
 }
@@ -1911,8 +2006,8 @@ e
 /// Makes the window feed `ptr` (`input.pointers()`) with its mouse, touch and pen events (`pointermove`, `pointerdown`, `pointerup`, `wheel`) and let everything go when the
 /// window loses the focus (`reset`), so a game reads `ptr.mouse_pos()`, `ptr.mouse_pressed(input.BTN_MAIN)`, `ptr.touches()` once a frame instead of keeping its own handlers. Call it
 /// once after `open`; call `ptr.end_frame()` at the end of each frame. Places are surface pixels; a locked pointer (`request_pointer_lock`) gives `mouse_delta()` the moves
-/// and the place stands still. Touch and pen are Windows' (`WM_POINTER`); the other systems give the mouse. This system tells nothing when the mouse leaves the window, so
-/// `mouse_inside()` goes false only on a lost focus.
+/// and the place stands still. Touch and pen are Windows' (`WM_POINTER`); the other systems give the mouse. macOS tells when the mouse enters and leaves the window (`pointerenter`,
+/// `pointerleave`); Windows and X11 do not, so there `mouse_inside()` goes false only on a lost focus.
 pub fn attach_pointers(ptr:input.Pointers)!ui{
 window.on("pointermove",||{
 ptr.feed(window.ptr_event(input.P_MOVE))
@@ -1929,6 +2024,12 @@ var e=window.ptr_event(input.P_WHEEL)
 e.wx=across
 e.wy=down
 ptr.feed(e)
+})
+window.on("pointerenter",||{
+ptr.feed(window.ptr_event(input.P_ENTER))
+})
+window.on("pointerleave",||{
+ptr.feed(window.ptr_event(input.P_LEAVE))
 })
 window.on("blur",||{
 ptr.reset(window.now().to[Float]()/1000.0)
@@ -2193,7 +2294,13 @@ fn wm_m_p_p(r:Ptr[U8],s:Ptr[U8],a:Ptr[U8])->Ptr[U8]
 @symbol("objc_msgSend")
 fn wm_m_p_ppp(r:Ptr[U8],s:Ptr[U8],a:Ptr[U8],b:Ptr[U8],c:Ptr[U8])->Ptr[U8]
 @symbol("objc_msgSend")
+fn wm_m_p_pp(r:Ptr[U8],s:Ptr[U8],a:Ptr[U8],b:Ptr[U8])->Ptr[U8]
+@symbol("objc_msgSend")
 fn wm_m_p_f(r:Ptr[U8],s:Ptr[U8],a:F64)->Ptr[U8]
+@symbol("objc_msgSend")
+fn wm_m_p_tracking(r:Ptr[U8],s:Ptr[U8],a:window.NsRect,opts:U64,owner:Ptr[U8],info:Ptr[U8])->Ptr[U8]
+@symbol("objc_msgSend")
+fn wm_m_v_rect_p(r:Ptr[U8],s:Ptr[U8],a:window.NsRect,b:Ptr[U8])
 @symbol("objc_msgSend")
 fn wm_m_p_rect(r:Ptr[U8],s:Ptr[U8],a:window.NsRect)->Ptr[U8]
 @symbol("objc_msgSend")
@@ -2254,15 +2361,19 @@ extern "c" {
 @symbol("clock_gettime_nsec_np")
 fn wm_mac_clock(which:U32)->U64
 }
+extern "c" {
+@symbol("dlopen")
+fn wm_dlopen(path:Ptr[U8],flags:I32)->Ptr[U8]
+}
 // More slots of the state block, for the macOS backend (the Windows ones above are not used there but `S_HWND` (the `NSWindow`), `S_BITS`
 // (the surface's memory) and the client size and ratio are).
-const S_APP:Int=40
-const S_VIEW:Int=41
-const S_LAYER:Int=42
-const S_CTX:Int=43
-const S_SPACE:Int=44
-const S_MODE:Int=45
-const S_HELD:Int=46
+const S_APP:Int=48
+const S_VIEW:Int=49
+const S_LAYER:Int=50
+const S_CTX:Int=51
+const S_SPACE:Int=52
+const S_MODE:Int=53
+const S_HELD:Int=54
 // A selector, a class and a string by name (the C strings are made and freed here: the runtime copies what it keeps).
 fn mac_sel(name:Str)->Ptr[U8]{
 unsafe{
@@ -2425,6 +2536,10 @@ let dy=wm_m_f(event,window.mac_sel("scrollingDeltaY"))
 window.push(window.K_WHEEL,window.mac_round(-dx*k),x,y,window.mac_round(-dy*k),mods,held)
 return
 }
+if t==8 or t==9{
+window.push(if t==8{window.K_ENTER}else{window.K_LEAVE},0,x,y,0,mods,held)
+return
+}
 let down=t==1 or t==3 or t==25
 let up=t==2 or t==4 or t==26
 if down or up{
@@ -2525,6 +2640,19 @@ fn mac_im_mouse(this:Ptr[U8],cmd:Ptr[U8],event:Ptr[U8])->I64!ui{
 window.mac_on_mouse(event)
 0
 }
+// The view's cursor rect: the whole view shows the cursor `set_cursor` chose (the system calls this when the rects are invalid: `invalidateCursorRectsForView:`).
+@export(c)
+fn mac_im_cursor_rects(this:Ptr[U8],cmd:Ptr[U8])->I64!ui{
+unsafe{
+let pool=wm_oc_pool_push()
+let cursor=window.mac_cursor_object(window.get(window.S_SHAPE))
+if not cursor.is_null(){
+wm_m_v_rect_p(this,window.mac_sel("addCursorRect:cursor:"),wm_m_rect(this,window.mac_sel("bounds")),cursor)
+}
+wm_oc_pool_pop(pool)
+}
+0
+}
 @export(c)
 fn mac_im_key(this:Ptr[U8],cmd:Ptr[U8],event:Ptr[U8])->I64!ui{
 window.mac_on_key(event)
@@ -2619,13 +2747,14 @@ if cls.is_null(){
 return cls
 }
 let mouse:Ptr[U8]=Ptr.of(window.mac_im_mouse)
-for sel in ["mouseDown:","mouseUp:","mouseMoved:","mouseDragged:","rightMouseDown:","rightMouseUp:","rightMouseDragged:","otherMouseDown:","otherMouseUp:","otherMouseDragged:","scrollWheel:"]{
+for sel in ["mouseEntered:","mouseExited:","mouseDown:","mouseUp:","mouseMoved:","mouseDragged:","rightMouseDown:","rightMouseUp:","rightMouseDragged:","otherMouseDown:","otherMouseUp:","otherMouseDragged:","scrollWheel:"]{
 window.mac_method(cls,sel,mouse,"v@:@")
 }
 let key:Ptr[U8]=Ptr.of(window.mac_im_key)
 for sel in ["keyDown:","keyUp:","flagsChanged:"]{
 window.mac_method(cls,sel,key,"v@:@")
 }
+window.mac_method(cls,"resetCursorRects",Ptr.of(window.mac_im_cursor_rects),"v@:")
 window.mac_method(cls,"acceptsFirstResponder",Ptr.of(window.mac_im_yes),"c@:")
 window.mac_method(cls,"acceptsFirstMouse:",Ptr.of(window.mac_im_yes_arg),"c@:@")
 window.mac_method(cls,"windowShouldClose:",Ptr.of(window.mac_im_should_close),"c@:@")
@@ -2661,6 +2790,7 @@ window.set(window.S_HEAD,0)
 window.set(window.S_TAIL,0)
 window.set(window.S_FULL,0)
 window.set(window.S_HELD,0)
+window.set(window.S_SHAPE,0)
 unsafe{
 if wm_cg_session().is_null(){
 return err("no window server session (a window needs the logged-in desktop: run the program from Terminal on the Mac, not over ssh)")
@@ -2705,6 +2835,9 @@ wm_m_v_p(view,window.mac_sel("setLayer:"),layer)
 wm_m_v_i(view,window.mac_sel("setWantsLayer:"),1)
 wm_m_v_p(win,window.mac_sel("setContentView:"),view)
 wm_m_v_p(win,window.mac_sel("setDelegate:"),view)
+// Enter and exit events for the view (`NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect`: the area follows the view's size).
+let tracking=wm_m_p_tracking(wm_m_p(window.mac_cls("NSTrackingArea"),window.mac_sel("alloc")),window.mac_sel("initWithRect:options:owner:userInfo:"),rect,641,view,Ptr.null())
+wm_m_v_p(view,window.mac_sel("addTrackingArea:"),tracking)
 wm_m_v_i(win,window.mac_sel("setAcceptsMouseMovedEvents:"),1)
 wm_m_v_i(win,window.mac_sel("setReleasedWhenClosed:"),0)
 wm_m_v_p(win,window.mac_sel("setTitle:"),window.mac_str(title))
@@ -2800,6 +2933,49 @@ wm_m_v_p(window.mac_get(window.S_HWND),window.mac_sel("toggleFullScreen:"),Ptr.n
 }
 window.set(window.S_FULL,if on{1}else{0})
 }
+// The `NSCursor` of a shape number (see `cursor_number`).
+fn mac_cursor_object(n:Int)->Ptr[U8]{
+unsafe{
+let name=match n{
+0=>"arrowCursor"
+1=>"IBeamCursor"
+2=>"pointingHandCursor"
+3=>"crosshairCursor"
+4=>"resizeLeftRightCursor"
+5=>"resizeUpDownCursor"
+6=>"openHandCursor"
+7=>"closedHandCursor"
+8=>"operationNotAllowedCursor"
+9=>"openHandCursor"
+_=>""
+}
+if name==""{
+return Ptr.null()
+}
+wm_m_p(window.mac_cls("NSCursor"),window.mac_sel(name))
+}
+}
+// Chooses the shape: the view's cursor rect shows it from now on (the rects are made again), and the cursor is set at once, so that the system's current cursor is it too.
+fn mac_set_cursor(name:Str)->Bool{
+let n=window.cursor_number(name)
+if n<0 or not window.is_open() or window.get(window.S_HWND)==0{
+return false
+}
+window.set(window.S_SHAPE,n)
+unsafe{
+let pool=wm_oc_pool_push()
+let win=window.mac_get(window.S_HWND)
+wm_m_v_p(win,window.mac_sel("invalidateCursorRectsForView:"),window.mac_get(window.S_VIEW))
+if window.get(window.S_CURSOR_HIDDEN)==0{
+let c=window.mac_cursor_object(n)
+if not c.is_null(){
+wm_m_v(c,window.mac_sel("set"))
+}
+}
+wm_oc_pool_pop(pool)
+}
+true
+}
 fn mac_set_cursor_visible(visible:Bool){
 let hidden=window.get(window.S_CURSOR_HIDDEN)!=0
 if visible==(not hidden){
@@ -2812,6 +2988,68 @@ return
 unsafe{
 wm_m_v(window.mac_cls("NSCursor"),window.mac_sel(if visible{"unhide"}else{"hide"}))
 }
+}
+// A pasteboard: the general one for `""`, else the one of that name (`pasteboardWithName:`, made on first use, private to the programs that use the name).
+fn mac_pb(name:Str)->Ptr[U8]{
+unsafe{
+// A program that never opened a window has not loaded AppKit (a framework is linked for the calls that name its symbols, and `NSPasteboard` is reached by name): load it.
+let c="/System/Library/Frameworks/AppKit.framework/AppKit".to_c()
+let _h=wm_dlopen(c,1)
+c.free()
+if name==""{
+return wm_m_p(window.mac_cls("NSPasteboard"),window.mac_sel("generalPasteboard"))
+}
+wm_m_p_p(window.mac_cls("NSPasteboard"),window.mac_sel("pasteboardWithName:"),window.mac_str(name))
+}
+}
+// The text on a pasteboard (`public.utf8-plain-text`), `"\n"` for line ends; `""` when it holds none. `NSPasteboard` needs no window and no event loop; the pool
+// frees what the messages return.
+fn mac_pb_text(name:Str)->Str{
+let pool=window.mac_pool_push()
+var out=""
+unsafe{
+let pb=window.mac_pb(name)
+if not pb.is_null(){
+let s=wm_m_p_p(pb,window.mac_sel("stringForType:"),window.mac_str("public.utf8-plain-text"))
+if not s.is_null(){
+let c=wm_m_p(s,window.mac_sel("UTF8String"))
+if not c.is_null(){
+out=Str.from_c(c)
+}
+}
+}
+}
+window.mac_pool_pop(pool)
+out.replace("\r\n","\n")
+}
+// Puts `text` on a pasteboard in place of what it holds (`clearContents`, then `setString:forType:`, whose `BOOL` is the low byte of the register).
+fn mac_pb_set(name:Str,text:Str)->Bool{
+let pool=window.mac_pool_push()
+var ok=false
+unsafe{
+let pb=window.mac_pb(name)
+if not pb.is_null(){
+let _n=wm_m_u(pb,window.mac_sel("clearContents"))
+let r=wm_m_p_pp(pb,window.mac_sel("setString:forType:"),window.mac_str(text),window.mac_str("public.utf8-plain-text"))
+ok=(window.as_int(r.addr())&255)!=0
+}
+}
+window.mac_pool_pop(pool)
+ok
+}
+// Deletes a named pasteboard system-wide (`releaseGlobally`); the general one is never touched.
+fn mac_pb_drop(name:Str){
+if name==""{
+return
+}
+let pool=window.mac_pool_push()
+unsafe{
+let pb=window.mac_pb(name)
+if not pb.is_null(){
+wm_m_v(pb,window.mac_sel("releaseGlobally"))
+}
+}
+window.mac_pool_pop(pool)
 }
 // A mouse button held keeps the pointer for the view by itself (a drag goes on after the pointer left the window).
 fn mac_capture_pointer(id:Int){

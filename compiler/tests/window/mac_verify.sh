@@ -1,7 +1,7 @@
 #!/bin/sh
-# Runs the macOS window tests of `std.window` (5.6h4) in the logged-in desktop session. Over ssh there is no window server session, so
-# `cargo test --test window` skips the tests that make a window (`skipped: no window server session`); run this from a Terminal window
-# on the Mac instead:
+# Runs the macOS window tests of `std.window` (5.6h4) with their output shown. They make hidden windows, which works from a Terminal window and, with someone
+# logged in at the Mac, over ssh too (checked on macOS 27); with no session the programs print `skipped: no window server session` and the tests pass with a note
+# (`SIQ_WINDOW_TESTS=0` skips them). The clipboard (`NSPasteboard`, on a private pasteboard) and the pads (software `GCController`s) need no window at all.
 #
 #     sh compiler/tests/window/mac_verify.sh [SEED]
 #
