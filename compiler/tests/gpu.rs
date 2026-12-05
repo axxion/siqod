@@ -284,6 +284,7 @@ fn the_corpus_shaders_are_spirv_modules_equal_to_their_goldens_and_valid() {
         let (status, text) = validate(&dir, n, &got);
         assert_eq!(status, 0, "{n}: {text}");
     }
+    common::spirv_val_dir(&out);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -368,7 +369,58 @@ fn the_validator_refuses_damaged_modules() {
     let ret = ins.iter().find(|i| i.1 == 253).unwrap();
     m[ret.0] = (1 << 16) | 9999;
     refuse("unknown.spv", &m, "not one this validator knows");
+    // 5.9g2d2, found by mutating the modules and asking `spirv-val` (it refuses all of these): literals that name something with a value the specification
+    // does not give (widths, signedness, storage classes, decorations), a phi whose value is not of its type, a derivative of something that is not a float.
+    let damage = |w: &[u32], op: u32, at: usize, to: u32| {
+        let mut m = w.to_vec();
+        let i = instructions(w).into_iter().find(|i| i.1 == op).unwrap();
+        m[i.0 + at] = to;
+        m
+    };
+    refuse("width.spv", &damage(&frag, 21, 2, 24), "invalid width");
+    refuse("signed.spv", &damage(&frag, 21, 3, 2), "invalid signedness");
+    refuse("fwidth.spv", &damage(&frag, 22, 2, 8), "invalid width");
+    refuse("class.spv", &damage(&frag, 32, 2, 13), "not a storage class");
+    let dec = ins.iter().find(|i| i.1 == 71 && frag[i.0 + 2] == 30).unwrap();
+    let mut m = frag.clone();
+    m[dec.0 + 2] = 12;
+    refuse("decoration.spv", &m, "not a decoration");
+    let mut m = frag.clone();
+    m[dec.0 + 2] = 48;
+    refuse("decoration2.spv", &m, "not a decoration");
+    let forms = words_of(&read("gpu_tests.scenes8.forms_fs.spv"));
+    let fi = instructions(&forms);
+    let phi = fi.iter().find(|i| i.1 == 245).unwrap();
+    let boolean = forms[fi.iter().find(|i| i.1 == 20).unwrap().0 + 1];
+    let int = forms[fi.iter().find(|i| i.1 == 21).unwrap().0 + 1];
+    let to = if forms[phi.0 + 1] == boolean { int } else { boolean };
+    refuse("phi.spv", &damage(&forms, 245, 1, to), "not of the phi's result type");
+    let deriv = words_of(&read("gpu_tests.scenes5.deriv_fs.spv"));
+    let int = deriv[instructions(&deriv).iter().find(|i| i.1 == 21).unwrap().0 + 1];
+    refuse("deriv.spv", &damage(&deriv, 207, 1, int), "is not on a float value");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 5.9g2d2, the oracle: Khronos' `spirv-val` accepts every module of the corpus (all 38 goldens, SPIR-V 1.3 under Vulkan 1.1's rules, and under the plain 1.3
+/// rules). The tool is not part of the compiler: where it is not installed (Windows, macOS; Linux: `apt install spirv-tools`) the test says so and passes. The
+/// Linux run is part of the documented check (`docs/tasks.md`, 5.9g2d2).
+#[test]
+fn spirv_val_accepts_every_golden_module_where_it_is_installed() {
+    let tool = std::env::var("SPIRV_VAL").unwrap_or_else(|_| "spirv-val".to_string());
+    if !Command::new(&tool).arg("--version").output().is_ok_and(|o| o.status.success()) {
+        eprintln!("skipped: no spirv-val here (apt install spirv-tools)");
+        return;
+    }
+    let gold = common::root().join("compiler/tests/gpu/spirv");
+    let mut names: Vec<String> = std::fs::read_dir(&gold).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    assert!(names.len() >= 38, "{names:?}");
+    for n in &names {
+        for env in ["vulkan1.1", "spv1.3"] {
+            let o = Command::new(&tool).arg("--target-env").arg(env).arg(gold.join(n)).output().unwrap();
+            assert!(o.status.success(), "spirv-val ({env}) refuses {n}: {}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        }
+    }
 }
 
 /// 5.9g2d: the SPIR-V modules of the shaders with loops, `match`, early `return`, dynamic indexes and `discard` are run, pixel by pixel, by `tools/spv_run.py` (a
@@ -490,6 +542,7 @@ fn main() {
     assert_eq!((o.status, o.stderr.trim()), (0, "ok"), "{}", o.stdout);
     let o = common::siq_in(&dir, &["shader", "ok.sq", "-o", "out"]);
     assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
+    common::spirv_val_dir(&dir.join("out"));
     let w = words_of(&std::fs::read(dir.join("out/ok_fs.spv")).unwrap());
     assert!(instructions(&w).iter().any(|i| i.1 == 16 && w[i.0 + 2] == 12), "DepthReplacing");
     let some = "@shader(fragment)
@@ -591,6 +644,7 @@ fn main() {
     std::fs::write(dir.join("vc.sq"), src).unwrap();
     let o = common::siq_in(&dir, &["shader", "vc.sq", "-o", "out"]);
     assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
+    common::spirv_val_dir(&dir.join("out"));
     assert!(o.stdout.contains("vs vertex") && o.stdout.contains("cs compute"), "{}", o.stdout);
     for n in ["vs.spv", "cs.spv"] {
         let (status, text) = validate(&dir, n, &std::fs::read(dir.join("out").join(n)).unwrap());
@@ -662,6 +716,7 @@ fn main() {
     assert_eq!((o.status, o.stderr.trim()), (0, "ok"), "{}", o.stdout);
     let o = common::siq_in(&dir, &["shader", "ok.sq", "-o", "out"]);
     assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
+    common::spirv_val_dir(&dir.join("out"));
     let bad = "@shader
 fn spins(x: F32) -> F32 {
     var s = x

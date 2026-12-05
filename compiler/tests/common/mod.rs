@@ -179,6 +179,26 @@ fn track(dir: &Path, whole_run: bool) {
     }
 }
 
+/// 5.9g2d2, the oracle: Khronos' `spirv-val` (`SPIRV_VAL` names the program; it is `spirv-val` otherwise) over every `.spv` file in `dir`, each under Vulkan 1.1's rules (SPIR-V 1.3);
+/// a refusal fails the test. Returns how many modules it accepted: 0 where the tool is not installed (Windows and macOS; Linux: `apt install spirv-tools`), so a test says nothing
+/// about the modules there and the Linux run is the documented check.
+pub fn spirv_val_dir(dir: &Path) -> usize {
+    let tool = std::env::var("SPIRV_VAL").unwrap_or_else(|_| "spirv-val".to_string());
+    if !Command::new(&tool).arg("--version").output().is_ok_and(|o| o.status.success()) {
+        return 0;
+    }
+    let mut n = 0;
+    for e in std::fs::read_dir(dir).unwrap() {
+        let p = e.unwrap().path();
+        if p.extension().is_some_and(|x| x == "spv") {
+            let o = Command::new(&tool).args(["--target-env", "vulkan1.1"]).arg(&p).output().unwrap();
+            assert!(o.status.success(), "spirv-val refuses {}: {}{}", p.display(), String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+            n += 1;
+        }
+    }
+    n
+}
+
 /// A new, empty directory in `tmp_base()`, removed when the test that asked for it ends (see `Sweep`).
 pub fn scratch(tag: &str) -> PathBuf {
     let dir = scratch_kept(tag);

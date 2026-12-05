@@ -22,7 +22,7 @@ pub fn main() !io !gpu {
 ## The device
 
 - `vulkan.open() -> Res[vulkan.Device, gpu.Err]`: loads the loader, makes an instance (API 1.1 at least), picks the best physical device with a graphics and compute queue (discrete, integrated, virtual, then CPU drivers such as lavapipe), makes a logical device with one queue and a command pool. No extension or layer is enabled. `vulkan.loader_found()` is the cheap test before it.
-- `vulkan.Device` fields: `name kind api_version driver_version vendor_id device_id queue_family timestamp_bits timestamp_period max_image_2d max_color_attachments min_uniform_align min_storage_align buffer_image_granularity memory_flags memory_heap heap_sizes` (`kind`: 0 other, 1 integrated, 2 discrete, 3 virtual, 4 CPU; `memory_flags[t]`: 1 device local, 2 visible, 4 coherent, 8 cached). `d.describe()`, `d.driver_text()`, `d.find_memory(bits, want)`, `d.self_test()` (an empty submission), `d.close()` (once).
+- `vulkan.Device` fields: `name kind api_version driver_version vendor_id device_id queue_family timestamp_bits timestamp_period max_image_2d max_color_attachments min_uniform_align min_storage_align buffer_image_granularity memory_flags memory_heap heap_sizes independent_blend` (`kind`: 0 other, 1 integrated, 2 discrete, 3 virtual, 4 CPU; `memory_flags[t]`: 1 device local, 2 visible, 4 coherent, 8 cached). `d.describe()`, `d.driver_text()`, `d.find_memory(bits, want)`, `d.self_test()` (an empty submission), `d.close()`.
 
 ## Memory, buffers, images
 
@@ -51,7 +51,7 @@ pub fn main() !io !gpu {
 
 ## Errors
 
-`Res[_, gpu.Err]`, never a crash: `VK001` no loader, `VK002` instance or device listing, `VK003` a missing function, `VK004` no suitable device, `VK005` older than Vulkan 1.1, `VK006` `vkCreateDevice`, `VK007` the command pool, `VK020` a call gave a `VkResult` other than success (named), `VK030` to `VK038` memory, images, a shader module, render pass, framebuffer, pipeline layout, pipeline, `VK039` a pass without colour or depth, `VK040` more than 16 vertex buffers, `VK041` an image never drawn to, `VK042` no such level, `VK056` a bad level count, `VK057` a bad attachment, `VK066` a swap pipeline that is not one `Rgba8` target, `VK067` a frame or depth image of another size, `VK050` to `VK054` descriptors, samplers, `write_image` and `write_host` misuse, `VK060` to `VK065` presentation: none here, no device that can, the surface, a window without area, images that cannot be a copy target, the swap chain.
+`Res[_, gpu.Err]`, never a crash: `VK001` no loader, `VK002` instance or device listing, `VK003` a missing function, `VK004` no suitable device, `VK005` older than Vulkan 1.1, `VK006` `vkCreateDevice`, `VK007` the command pool, `VK020` a call gave a `VkResult` other than success (named), `VK030` to `VK038` memory, images, a shader module, render pass, framebuffer, pipeline layout, pipeline, `VK039` a pass without colour or depth, `VK040` more than 16 vertex buffers, `VK041` an image never drawn to, `VK042` no such level, `VK056` a bad level count, `VK057` a bad attachment, `VK066` a swap pipeline that is not one `Rgba8` target, `VK067` a frame or depth image of another size, `VK069` targets unequal in blend or mask, no `independent_blend`, `VK050` to `VK054` descriptors, samplers, `write_image` and `write_host` misuse, `VK060` to `VK065` presentation: none here, no device that can, the surface, a window without area, images that cannot be a copy target, the swap chain.
 
 ## Open, and testing
 

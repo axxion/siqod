@@ -39,7 +39,13 @@ fn a_vulkan_device_opens_and_its_queue_works_or_the_machine_has_none() {
     let spv = dir.join("spv");
     let o = common::siq_in(&dir, &["shader", "-o", &spv.to_string_lossy()]);
     assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
-    let ran = common::run_exe(&exe, &[&spv.to_string_lossy()]);
+    // Where Khronos' validation layer is installed as a package (Linux: `vulkan-validationlayers`) it is switched on, and no message of it may appear. (With the Vulkan SDK on Windows
+    // the person sets `VK_INSTANCE_LAYERS` themselves, which is respected, and the same assertion holds.)
+    let layer = ["/usr/share/vulkan/explicit_layer.d", "/etc/vulkan/explicit_layer.d"].iter().any(|d| Path::new(d).join("VkLayer_khronos_validation.json").exists());
+    let env: Vec<(&str, &std::ffi::OsStr)> = if layer && std::env::var_os("VK_INSTANCE_LAYERS").is_none() { vec![("VK_INSTANCE_LAYERS", "VK_LAYER_KHRONOS_validation".as_ref())] } else { vec![] };
+    // The modules of this package (the scenes' shaders, the cube, the crowd and the forge-like scene) are also given to Khronos' `spirv-val` where it is installed.
+    common::spirv_val_dir(&spv);
+    let ran = common::run_exe_env(&exe, &[&spv.to_string_lossy()], &env);
     let out = common::text(&ran.stdout);
     let err = String::from_utf8_lossy(&ran.stderr).into_owned();
     assert_eq!((ran.status.code(), err.as_str()), (Some(0), ""), "{out}");
@@ -47,6 +53,7 @@ fn a_vulkan_device_opens_and_its_queue_works_or_the_machine_has_none() {
         eprintln!("skipped: no usable Vulkan here ({})", why.trim());
     } else {
         assert!(out.starts_with("device: "), "{out}");
+        assert!(!out.contains("VUID-") && !out.contains("Validation Error") && !out.contains("Validation Warning"), "the validation layer says: {out}");
         assert!(out.contains("queue ok\n") && out.ends_with("compare ok\nclosed\n"), "{out}");
         // The scenes with textures, shadows and mip levels (`scenes2.sq`) ran too, each with its figures.
         for name in ["sampling:", "formats:", "shadow:", "mip_chain:", "mip_explicit:", "mip_trilinear:", "mip_affine:", "deriv:", "mip_formats:"] {

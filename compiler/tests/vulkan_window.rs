@@ -50,6 +50,8 @@ fn a_cube_spins_in_a_window_on_vulkan_or_the_machine_has_none() {
     let spv = dir.join("spv");
     let o = common::siq_in(&dir, &["shader", "-o", &spv.to_string_lossy()]);
     assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
+    // The modules of the example `examples/vulkan_cube` (a copy of the package) are Khronos' `spirv-val`'s to accept too, where it is installed.
+    common::spirv_val_dir(&spv);
     let ran = common::run_exe(&exe, &[&spv.to_string_lossy(), "--auto", "40"]);
     let out = common::text(&ran.stdout);
     let err = String::from_utf8_lossy(&ran.stderr).into_owned();
