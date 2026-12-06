@@ -102,10 +102,185 @@ break
 }
 1.0-occ
 }
+// A colour part 0 to 1 as a byte, rounded and clamped (`art.byte`).
+@shader
+fn byte_i(v:F32)->Int{
+let t=v*255.0+0.5
+if t<=0.0{0}else if t>=256.0{255}else{t.floor().to[Int]()}
+}
+@shader
+fn fmax(a:F32,b:F32)->F32{
+if a>b{a}else{b}
+}
+@shader
+fn fmin(a:F32,b:F32)->F32{
+if a<b{a}else{b}
+}
+@shader
+fn fabs(a:F32)->F32{
+if a<0.0{-a}else{a}
+}
+@shader
+fn luma(r:F32,g:F32,b:F32)->F32{
+0.3*r+0.59*g+0.11*b
+}
+// The cube root of a linear light value (0 to 1) from the tables of texture 8 (rows 1 and 2), as `light.cbrt` does.
+@shader
+fn cbrt_t(b:gpu.Binds,x:F32)->F32{
+if x<=0.0{
+return 0.0
+}
+if x<0.01{
+let k=x*102400.0
+let i=k.floor().to[Int]()
+let f=k-i.to[F32]()
+let a=b.load(0,8,i,2).x
+let c=b.load(0,8,i+1,2).x
+return a+(c-a)*f
+}
+let y=if x>1.0{1.0}else{x}
+let k=y*1024.0
+let i=k.floor().to[Int]()
+let f=k-i.to[F32]()
+let a=b.load(0,8,i,1).x
+let c=b.load(0,8,i+1,1).x
+a+(c-a)*f
+}
+// OKLab (L, a, b) of the sRGB colour of three bytes (`light.oklab`).
+@shader
+fn oklab(b:gpu.Binds,r:Int,g:Int,bl:Int)->gpu.Vec3{
+let lr=b.load(0,8,r,0).x
+let lg=b.load(0,8,g,0).x
+let lb=b.load(0,8,bl,0).x
+let l=lightgpu.cbrt_t(b,0.4122214708*lr+0.5363325363*lg+0.0514459929*lb)
+let m=lightgpu.cbrt_t(b,0.2119034982*lr+0.6806995451*lg+0.1073969566*lb)
+let s=lightgpu.cbrt_t(b,0.0883024619*lr+0.2817188376*lg+0.6299787005*lb)
+gpu.v3(0.2104542553*l+0.793617785*m-0.0040720468*s,1.9779984951*l-2.428592205*m+0.4505937099*s,0.0259040371*l+0.7827717662*m-0.808675766*s)
+}
+// The palette colour the pixel look picks for the lit colour of bytes (tr, tg, tb) on a surface of bytes (sr, sg, sb) and a lamp's `pull` (`light.vote`: the nearest colour in OKLab,
+// lightness counting 1.4 times, with the penalty for leaving the surface's hue). Texture 9 holds the palette in the order of lightness: texel i of row 0 (L, a, b, hue x), of row 1 (hue y, red, green, blue).
+// `light.vote` stops its search where lightness alone is farther than the best; this one tries every colour, the same result but for an exact tie.
+@shader
+fn vote(b:gpu.Binds,n:Int,tr:Int,tg:Int,tb:Int,sr:Int,sg:Int,sb:Int,pull:F32)->gpu.Vec3{
+let t=lightgpu.oklab(b,tr,tg,tb)
+let bl=lightgpu.oklab(b,sr,sg,sb)
+let hn=(bl.y*bl.y+bl.z*bl.z).sqrt()+0.035
+let hb0=bl.y/hn
+let hb1=bl.z/hn
+let sat=lightgpu.smooth(0.025,0.07,hn-0.035)
+let lit=lightgpu.smooth(0.06,0.3,t.x)
+let pen=0.12*(1.0-pull)*sat*lit
+let gray=8.0*(1.0-sat)
+var best=0
+var bd=1000000000.0
+for i in 0..n{
+let r0=b.load(0,9,i,0)
+let r1=b.load(0,9,i,1)
+let ex=t.x-r0.x
+let ey=t.y-r0.y
+let ez=t.z-r0.z
+let d0=r0.w-hb0
+let d1=r1.x-hb1
+let d=1.4*ex*ex+ey*ey+ez*ez+pen*(d0*d0+d1*d1)+gray*(r0.y*r0.y+r0.z*r0.z)
+if d<bd{
+bd=d
+best=i
+}
+}
+let c=b.load(0,9,best,1)
+gpu.v3(c.y,c.z,c.w)
+}
+// The palette colour nearest to the colour (r, g, b) by plain OKLab distance (`light.nearest_rgb`: the rim and the rain on the pixel look).
+@shader
+fn nearest(b:gpu.Binds,n:Int,r:F32,g:F32,bl:F32)->gpu.Vec3{
+let t=lightgpu.oklab(b,lightgpu.byte_i(r),lightgpu.byte_i(g),lightgpu.byte_i(bl))
+var best=0
+var bd=1000000000.0
+for i in 0..n{
+let r0=b.load(0,9,i,0)
+let ex=t.x-r0.x
+let ey=t.y-r0.y
+let ez=t.z-r0.z
+let d=ex*ex+ey*ey+ez*ez
+if d<bd{
+bd=d
+best=i
+}
+}
+let c=b.load(0,9,best,1)
+gpu.v3(c.y,c.z,c.w)
+}
+// One colour part of the five-tone ramp of `art.ramp` (`light.ramp_part`).
+@shader
+fn ramp_part(c:F32,i:Int,cool:F32,warm:F32)->F32{
+if i<=0{
+let a=c*0.4
+a+(cool-a)*0.36
+}else if i==1{
+let a=c*0.62
+a+(cool-a)*0.22
+}else if i==2{
+let a=c*0.86
+a+(cool-a)*0.04
+}else if i==3{
+c
+}else{
+let a=c*1.12
+a+(warm-a)*0.24
+}
+}
+// Whether the texel (x, y) is of an id that is ground.
+@shader
+fn ground_at(b:gpu.Binds,x:Int,y:Int)->Bool{
+let id=lightgpu.byte_of(b.load(0,4,x,y).w).to[Int]()
+b.f32(0,0,192+id)>0.5
+}
 @shader
 pub fn shade(f:gpu.FragIn,b:gpu.Binds)->gpu.FragOut{
-let x=f.frag_coord.x.floor().to[Int]()
-let y=f.frag_coord.y.floor().to[Int]()
+let p15=b.vec4(0,0,15)
+let zoom=p15.x
+let x=(f.frag_coord.x/zoom).floor().to[Int]()
+let y=(f.frag_coord.y/zoom).floor().to[Int]()
+if p15.y>0.5 and x>0 and (x+y)%2==1{
+// the checker: a pixel that continues the surface of its left neighbour takes that pixel's colour
+let p0=b.vec4(0,0,0)
+let wi=p0.x.to[Int]()
+let hi=p0.y.to[Int]()
+let e=b.vec4(0,0,114).w
+let dz=lightgpu.depth_at(b,x,y)
+let dl=lightgpu.depth_at(b,x-1,y)
+let a0=b.load(0,1,x,y)
+let a1=b.load(0,1,x-1,y)
+let n0=b.load(0,2,x,y)
+let n1=b.load(0,2,x-1,y)
+let id0=b.load(0,4,x,y).w
+let id1=b.load(0,4,x-1,y).w
+let mx=2.0/255.0+0.0001
+let mc=10.0/255.0+0.0001
+var same=dz>0.5 and id0==id1 and lightgpu.fabs(n0.x-n1.x)<=mx and lightgpu.fabs(n0.y-n1.y)<=mx
+same=same and lightgpu.fabs(a0.x-a1.x)<=mc and lightgpu.fabs(a0.y-a1.y)<=mc and lightgpu.fabs(a0.z-a1.z)<=mc and a0.w==a1.w
+same=same and dz<=dl+e and dl<=dz+e
+if same and x+1<wi{
+let d=lightgpu.depth_at(b,x+1,y)
+same=d<=dz+e and dz<=d+e
+}
+if same and y>0{
+let d=lightgpu.depth_at(b,x,y-1)
+same=d<=dz+e and dz<=d+e
+}
+if same and y+1<hi{
+let d=lightgpu.depth_at(b,x,y+1)
+same=d<=dz+e and dz<=d+e
+}
+if same{
+return lightgpu.lit_px(b,x-1,y)
+}
+}
+lightgpu.lit_px(b,x,y)
+}
+// The lit and looked pixel of the art pixel (x, y).
+@shader
+fn lit_px(b:gpu.Binds,x:Int,y:Int)->gpu.FragOut{
 let p0=b.vec4(0,0,0)
 let ex=p0.w
 let hor=b.vec4(0,0,8)
@@ -152,8 +327,8 @@ let tw=b.vec4(0,0,4)
 let wx0=b.vec4(0,0,12)
 let wd=b.vec4(0,0,13)
 // the world place of the pixel
-let u=(f.frag_coord.x-p0.x*0.5)/p0.z
-let v=(p0.y*0.5-f.frag_coord.y)/p0.z
+let u=(x.to[F32]()+0.5-p0.x*0.5)/p0.z
+let v=(p0.y*0.5-(y.to[F32]()+0.5))/p0.z
 let wx=tg.x+rt.x*u+up.x*v+tw.x*z
 let wy=tg.y+rt.y*u+up.y*v+tw.y*z
 let wz=tg.z+rt.z*u+up.z*v+tw.z*z
@@ -243,6 +418,9 @@ ir=ir+am.x*amb
 ig=ig+am.y*amb
 ib=ib+am.z*amb
 // the points
+var pr=0.0
+var pg=0.0
+var pb=0.0
 let nlamps=rt.w.to[Int]()
 let psteps=b.vec4(0,0,11).x.to[Int]()
 for k in 0..nlamps{
@@ -267,13 +445,16 @@ let jx=x+k*17
 let jt=b.load(0,6,jx,y).x
 att=att*lightgpu.march(b,x,y,wi,hi,z,sx,sy,sz,d,psteps,jt,0.1,0.07,1.4)
 }
-ir=ir+lb.x*att
-ig=ig+lb.y*att
-ib=ib+lb.z*att
+pr=pr+lb.x*att
+pg=pg+lb.y*att
+pb=pb+lb.z*att
 }
 }
 }
 }
+ir=ir+pr
+ig=ig+pg
+ib=ib+pb
 // the colour lit
 var cr=ar*ir
 var cg=ag*ig
@@ -291,8 +472,8 @@ cr=lightgpu.mixf(cr,(am.x+hor.x*ex)*0.6,mir)+sc.x*spec
 cg=lightgpu.mixf(cg,(am.y+hor.y*ex)*0.6,mir)+sc.y*spec
 cb=lightgpu.mixf(cb,(am.z+hor.z*ex)*0.6,mir)+sc.z*spec
 }
-// sparkle of snow in the sun
-if snow>0.5 and sun_k>0.0 and tg.w>0.5 and nz4.z>0.5{
+// sparkle of snow in the sun: the draw of this pixel at this third of a second, from the plane of texture 6 (alpha)
+if snow>0.5 and sun_k>0.0 and tg.w>0.5 and nz4.w>0.5{
 cr=cr+0.5*sc.x
 cg=cg+0.5*sc.y
 cb=cb+0.5*sc.z
@@ -305,9 +486,138 @@ cr=lightgpu.mixf(cr,hor.x*ex,fk)
 cg=lightgpu.mixf(cg,hor.y*ex,fk)
 cb=lightgpu.mixf(cb,hor.z*ex,fk)
 }
-lightgpu.rain(b,x,y,cr,cg,cb)
+// the look
+let p15=b.vec4(0,0,15)
+let kind=p15.z.to[Int]()
+let pn=b.vec4(0,0,115).x.to[Int]()
+let ed=b.vec4(0,0,114)
+var oc_r=cr
+var oc_g=cg
+var oc_b=cb
+let dl=lightgpu.luma(ir,ig,ib)
+if kind==0{
+// pixel art: the palette colour the vote picks, and the ink of the palette on a silhouette
+let plu=lightgpu.luma(pr,pg,pb)
+var pull=em+(if dl>0.0{plu/dl}else{0.0})
+if pull>1.0{
+pull=1.0
 }
-// The rain streaks over the colour (r, g, b): the pixel's streak from the table of its column (`light.streak`), in the light of the sky.
+var free=1.0-lightgpu.smooth(0.08,0.4,dl)
+if dl>0.0001{
+let dr=ir/dl-1.0
+let db=ib/dl-1.0
+let dev=lightgpu.fabs(dr)+lightgpu.fabs(db)
+free=lightgpu.clampf(free+dev*1.6,0.0,1.0)
+}
+if free>pull{
+pull=free
+}
+let pq=(pull*15.0+0.5).floor()
+var pc=lightgpu.vote(b,pn,lightgpu.byte_i(cr),lightgpu.byte_i(cg),lightgpu.byte_i(cb),lightgpu.byte_i(ar),lightgpu.byte_i(ag),lightgpu.byte_i(ab),pq*0.06666666666666667)
+if not is_ground{
+var rim=false
+if y>0 and dzf>lightgpu.depth_at(b,x,y-1)+ed.w{
+rim=true
+}else if y+1<hi and dzf>lightgpu.depth_at(b,x,y+1)+ed.w{
+rim=true
+}else if x>0 and dzf>lightgpu.depth_at(b,x-1,y)+ed.w{
+rim=true
+}else if x+1<wi and dzf>lightgpu.depth_at(b,x+1,y)+ed.w{
+rim=true
+}
+if rim{
+// `art.ink`: the body darkened by 0.6, lifted to a floor, mixed 70/30 with the body
+let tr=pc.x*0.6
+let tg2=pc.y*0.6
+let tb=pc.z*0.6
+let kk=lightgpu.fmax(1.0,0.1/lightgpu.fmax(lightgpu.luma(tr,tg2,tb),0.001))
+let ir2=pc.x+(lightgpu.fmin(1.0,tr*kk)-pc.x)*0.7
+let ig2=pc.y+(lightgpu.fmin(1.0,tg2*kk)-pc.y)*0.7
+let ib2=pc.z+(lightgpu.fmin(1.0,tb*kk)-pc.z)*0.7
+pc=lightgpu.nearest(b,pn,ir2,ig2,ib2)
+}
+}
+oc_r=pc.x
+oc_g=pc.y
+oc_b=pc.z
+}else if kind==1{
+// gouache: the tone of the light, broken by brush strokes laid in the world, the ramp of the colour, tinted by the light's colour
+let tone=lightgpu.clampf(dl/1.35,0.0,1.0)
+let ax=lightgpu.fabs(nx)
+let ay=lightgpu.fabs(ny)
+let az=lightgpu.fabs(nz)
+var bu=wx
+var bv=wz
+if not(ay>=ax and ay>=az){
+if ax>=az{
+bu=wz
+bv=wy
+}else{
+bu=wx
+bv=wy
+}
+}
+let k1=b.vec4(0,0,112)
+let k2=b.vec4(0,0,113)
+let ba=(bu*k2.x+bv*k2.y)*p0.z
+let bb=(-bu*k2.y+bv*k2.x)*p0.z
+let n1=lightgpu.vnoise(b,ba*k1.x,bb*k1.y)
+let n2=lightgpu.vnoise(b,ba*k1.z+3.0,bb*k1.w+7.0)
+let bt=(n1*k2.z+n2*k2.w)*0.1
+let br=(bt-0.5)*ed.x+0.5
+let band=lightgpu.clampf((tone*4.4+0.2+(br-0.5)*ed.y).floor(),0.0,4.0).to[Int]()
+let lum=if dl>0.0001{dl}else{0.0001}
+let tr=lightgpu.clampf(ir/lum,0.55,1.8)
+let tg2=lightgpu.clampf(ig/lum,0.55,1.8)
+let tb=lightgpu.clampf(ib/lum,0.55,1.8)
+let expo=0.2+0.8*lightgpu.smooth(0.0,0.6,dl)
+let g_r=lightgpu.ramp_part(lightgpu.clampf(ar,0.0,1.0),band,0.17,1.0)*(1.0+0.7*(tr-1.0))*expo
+let g_g=lightgpu.ramp_part(lightgpu.clampf(ag,0.0,1.0),band,0.15,0.88)*(1.0+0.7*(tg2-1.0))*expo
+let g_b=lightgpu.ramp_part(lightgpu.clampf(ab,0.0,1.0),band,0.34,0.68)*(1.0+0.7*(tb-1.0))*expo
+var c_r=g_r*(1.0-em)+ar*em*1.3
+var c_g=g_g*(1.0-em)+ag*em*1.3
+var c_b=g_b*(1.0-em)+ab*em*1.3
+if ed.z>0.5 and not is_ground{
+let zu=if y>0{lightgpu.depth_at(b,x,y-1)}else{0.0}
+let zd=if y+1<hi{lightgpu.depth_at(b,x,y+1)}else{0.0}
+let zl=if x>0{lightgpu.depth_at(b,x-1,y)}else{0.0}
+let zr=if x+1<wi{lightgpu.depth_at(b,x+1,y)}else{0.0}
+let gu=y>0 and lightgpu.ground_at(b,x,if y>0{y-1}else{y})
+let gd=y+1<hi and lightgpu.ground_at(b,x,if y+1<hi{y+1}else{y})
+let gl=x>0 and lightgpu.ground_at(b,if x>0{x-1}else{x},y)
+let gr=x+1<wi and lightgpu.ground_at(b,if x+1<wi{x+1}else{x},y)
+if gu or gd or gl or gr{
+c_r=c_r*0.7
+c_g=c_g*0.68
+c_b=c_b*0.78
+}else if dzf>zu+ed.w or dzf>zl+ed.w{
+c_r=c_r+(1.0-c_r)*0.26
+c_g=c_g+(0.88-c_g)*0.26
+c_b=c_b+(0.68-c_b)*0.2
+}else if zr>dzf+ed.w or zd>dzf+ed.w{
+c_r=c_r*0.76
+c_g=c_g*0.74
+c_b=c_b*0.84
+}
+}
+if p15.w>0.5{
+// the paper: a chalky finish, noise and the odd glint, from the plane of texture 6 (blue: (k + 1) / 1024 of the pixel's noise draw k, negative where it glints)
+let lu=lightgpu.luma(c_r,c_g,c_b)
+let pv=nz4.z
+let kn=lightgpu.fabs(pv)*1024.0-1.0
+let nz2=(kn*0.0009765625-0.5)*10.0/255.0
+let spark=if pv<0.0{1.04}else{1.0}
+c_r=(c_r+(lu-c_r)*0.1+nz2*1.4*lu)*spark
+c_g=(c_g+(lu-c_g)*0.1+nz2*1.4*lu)*spark
+c_b=(c_b+(lu-c_b)*0.1+nz2*1.4*lu)*spark
+}
+oc_r=c_r
+oc_g=c_g
+oc_b=c_b
+}
+lightgpu.rain(b,x,y,oc_r,oc_g,oc_b)
+}
+// The rain streaks over the colour (r, g, b): the pixel's streak from the table of its column (`light.streak`), in the light of the sky (the pixel look puts the result on its palette again).
 @shader
 fn rain(b:gpu.Binds,x:Int,y:Int,r:F32,g:F32,bl:F32)->gpu.FragOut{
 let wx0=b.vec4(0,0,12)
@@ -326,7 +636,14 @@ yy=yy-t.z
 if yy<t.w{
 let s=1.0-yy/t.w*0.7
 let lv=b.vec4(0,0,14).x
-return gpu.color(gpu.v4(lightgpu.mixf(r,0.78*lv+0.1,0.4*s),lightgpu.mixf(g,0.84*lv+0.1,0.4*s),lightgpu.mixf(bl,0.96*lv+0.12,0.4*s),1.0))
+let rr=lightgpu.mixf(r,0.78*lv+0.1,0.4*s)
+let rg=lightgpu.mixf(g,0.84*lv+0.1,0.4*s)
+let rb=lightgpu.mixf(bl,0.96*lv+0.12,0.4*s)
+if b.vec4(0,0,15).z<0.5{
+let c=lightgpu.nearest(b,b.vec4(0,0,115).x.to[Int](),rr,rg,rb)
+return gpu.color(gpu.v4(c.x,c.y,c.z,1.0))
+}
+return gpu.color(gpu.v4(rr,rg,rb,1.0))
 }
 }
 }
@@ -344,7 +661,7 @@ o[slot*4+2]=c
 o[slot*4+3]=d
 }
 fn slots()->Int{
-112
+116
 }
 /// The numbers the shader reads for `sc` seen by `cam` (the formulas of `light.prepare`): `lightgpu.slots()` vec4 as floats.
 pub fn params(w:Int,h:Int,cam:art.Camera,sc:light.Scene)->List[F32]{
@@ -403,6 +720,13 @@ lightgpu.put(mut o,13,lightgpu.fl(wth.wind),lightgpu.fl(sc.time),sc.seed.to[F32]
 let lum=0.3*s.sky.x*ex*dark+0.59*s.sky.y*ex*dark+0.11*s.sky.z*ex*dark
 let lv=if lum*2.2+0.15>1.0{1.0}else{lum*2.2+0.15}
 lightgpu.put(mut o,14,lightgpu.fl(lv),0.0,0.0,0.0)
+let br=sc.look.brush
+let edge=(1.5/cam.scale*2048.0).round()+1.0
+lightgpu.put(mut o,15,sc.zoom.to[F32](),if sc.checker{1.0}else{0.0},sc.look.kind.to[F32](),if sc.look.paper{1.0}else{0.0})
+lightgpu.put(mut o,112,lightgpu.fl(1.0/br.length),lightgpu.fl(1.0/br.width),lightgpu.fl(1.0/br.fine_length),lightgpu.fl(1.0/br.fine_width))
+lightgpu.put(mut o,113,lightgpu.fl(br.dir_x),lightgpu.fl(br.dir_y),br.body.to[F32](),br.fine.to[F32]())
+lightgpu.put(mut o,114,lightgpu.fl(br.gain),lightgpu.fl(br.strength),if br.edges{1.0}else{0.0},lightgpu.fl(edge))
+lightgpu.put(mut o,115,sc.look.palette.rgb.len().to[F32](),0.0,0.0,0.0)
 for id in sc.ground{
 o[(48*4)+(id&255)]=1.0
 }
@@ -416,7 +740,7 @@ let h=(x*374761393+y*668265263)&2147483647
 let g=((h^(h>>13))*1274126177)&2147483647
 g^(g>>16)
 }
-// The half float of `k / 1024` for `k` from 0 to 1023 (exact), as its 16 bits.
+// The half float of `k / 1024` for `k` from 0 to 2047 (exact), as its 16 bits.
 fn half_k(k:Int)->Int{
 if k<=0{
 return 0
@@ -431,23 +755,28 @@ m+=1
 pub fn noise_width(w:Int)->Int{
 w+272
 }
-/// The noise planes (`Rgba16F`, `noise_width(w)` by `h`): red the jitter of the shadow march (`light.jit`), green the ragged edge of snow, blue 1 where the snow sparkles at
-/// the time `time` (a new plane every third of a second), as `light.pixel` hashes them for `seed`.
-pub fn noise_planes(w:Int,h:Int,seed:Int,time:Float)->Bytes{
+fn put_half(mut out:Buf[U8],o:Int,h:Int){
+out[o]=(h&255).to[U8]()
+out[o+1]=(h>>8).to[U8]()
+}
+/// The noise planes (`Rgba16F`, `noise_width(w)` by `h`): red the jitter of the shadow march (`light.jit`), green the ragged edge of snow for `seed`, blue the paper's draw
+/// (k + 1) / 1024 of `ihash(x, y + 977)` (negative where `ihash(x * 7 + 3, y * 7 + 3)` glints; only when `paper`), alpha 1 where the snow sparkles at the time `time` (a new plane every third of a second).
+pub fn noise_planes(w:Int,h:Int,seed:Int,time:Float,paper:Bool)->Bytes{
 let nw=lightgpu.noise_width(w)
 let step=(time*3.0).floor().to[Int]()
 var out:Buf[U8]=Buf.new(nw*h*8)
 for y in 0..h{
 for x in 0..nw{
 let o=(y*nw+x)*8
-let j=lightgpu.half_k(lightgpu.ihash(x,y)&1023)
-let r=lightgpu.half_k(lightgpu.ihash(x,y+seed*131)&1023)
-out[o]=(j&255).to[U8]()
-out[o+1]=(j>>8).to[U8]()
-out[o+2]=(r&255).to[U8]()
-out[o+3]=(r>>8).to[U8]()
+lightgpu.put_half(mut out,o,lightgpu.half_k(lightgpu.ihash(x,y)&1023))
+lightgpu.put_half(mut out,o+2,lightgpu.half_k(lightgpu.ihash(x,y+seed*131)&1023))
+if paper and x<w{
+let k=lightgpu.half_k((lightgpu.ihash(x,y+977)&1023)+1)
+let g=(lightgpu.ihash(x*7+3,y*7+3)&1023)>1020
+lightgpu.put_half(mut out,o+4,if g{k|32768}else{k})
+}
 if (lightgpu.ihash(x*3+step,y*5+9)&1023)>1008{
-out[o+5]=60.to[U8]()
+out[o+7]=60.to[U8]()
 }
 }
 }
@@ -458,6 +787,49 @@ pub fn lattice()->Bytes{
 var v:List[F32]=[]
 for i in 0..4096{
 v.push((lightgpu.ihash(i&63,i>>6)&1023).to[F32]()*0.0009765625)
+}
+gpu.f32s(v)
+}
+/// The tables of the pixel look (`light.maths`): 1026 floats in three rows, the linear light of a byte (256), and the cube roots of `i / 1024` and of `i / 1024 * 0.01`.
+pub fn tables()->Bytes{
+var v:List[F32]=[]
+for i in 0..1026{
+let c=i.to[Float]()/255.0
+v.push(if i>=256{0.0}else if c<=0.04045{(c/12.92).to[F32]()}else{math.powf((c+0.055)/1.055,2.4).to[F32]()})
+}
+for i in 0..1026{
+v.push(math.cbrt(i.to[Float]()/1024.0).to[F32]())
+}
+for i in 0..1026{
+v.push(math.cbrt(i.to[Float]()/1024.0*0.01).to[F32]())
+}
+gpu.f32s(v)
+}
+/// The palette of a look for the vote (`light.pal_of`), 1024 texels by two rows of four floats, in the order of lightness: (L, a, b, hue x) and (hue y, red, green, blue).
+pub fn palette_texels(pal:art.Palette)->Bytes{
+let n=pal.rgb.len()
+var keyed:List[Int]=[]
+for i in 0..n{
+keyed.push((pal.lab[i].x*1000000.0).round().to[Int]()*1024+i)
+}
+keyed.sort()
+var v:List[F32]=[]
+for _i in 0..8192{
+v.push(0.0)
+}
+for k in 0..n{
+let i=keyed[k]&1023
+let l=pal.lab[i]
+let hn=math.sqrt(l.y*l.y+l.z*l.z)+0.035
+let c=pal.rgb[i]
+v[k*4]=lightgpu.fl(l.x)
+v[k*4+1]=lightgpu.fl(l.y)
+v[k*4+2]=lightgpu.fl(l.z)
+v[k*4+3]=lightgpu.fl(l.y/hn)
+v[4096+k*4]=lightgpu.fl(l.z/hn)
+v[4096+k*4+1]=lightgpu.fl(c.x)
+v[4096+k*4+2]=lightgpu.fl(c.y)
+v[4096+k*4+3]=lightgpu.fl(c.z)
 }
 gpu.f32s(v)
 }
@@ -513,7 +885,7 @@ lightgpu.Planes{albedo:fr.albedo.px.to_bytes(),normal:fr.normal.px.to_bytes(),de
 // ---- the devices: one set of methods over `gpu.soft` and `std.vulkan` ----
 fn layout()->List[gpu.LayoutEntry]{
 var es:List[gpu.LayoutEntry]=[gpu.LayoutEntry{binding:0,kind:gpu.BindKind.Storage}]
-for i in 1..8{
+for i in 1..10{
 es.push(gpu.LayoutEntry{binding:i,kind:gpu.BindKind.Texture})
 }
 es
@@ -527,8 +899,9 @@ mat:gpu.Texture
 lat:gpu.Texture
 noi:gpu.Texture
 rai:gpu.Texture
+tab:gpu.Texture
+pal:gpu.Texture
 ub:gpu.Buffer
-out:gpu.Texture
 grp:gpu.BindGroup
 pipe:gpu.RenderPipeline
 }
@@ -541,18 +914,24 @@ mat:vulkan.Image
 lat:vulkan.Image
 noi:vulkan.Image
 rai:vulkan.Image
+tab:vulkan.Image
+pal:vulkan.Image
 ub:vulkan.Buffer
-out:vulkan.Image
 grp:vulkan.BindGroup
 pipe:vulkan.Pipeline
 }
 /// The lighting of a frame of `w` by `h` on one device: `upload` the planes, `render` with a camera and a scene, `read` the pixels (or, on Vulkan, `image` to present).
-/// It keeps the key of the noise planes it holds (the seed, and when it snows the third of a second of the sparkle) and writes them again when it changes; the rain's table is written every frame it rains.
+/// The output is `w * zoom` by `h * zoom` (the scene's `zoom`, one art pixel to a square of pixels). It keeps the noise the scene needs and writes a plane again only when its key
+/// changes (the size: the shadow's jitter, once; the seed: the ragged edge of snow; the paper: once; the sparkle of snow: one column of a ring every third of a second); the rain's table is
+/// written every frame it rains and the palette every frame of the pixel look (32 KB).
 pub struct Lit{
 pub w:Int
 pub h:Int
+pub zoom:Int
 soft:Opt[lightgpu.SoftSide]
 vk:Opt[lightgpu.VkSide]
+sout:Opt[gpu.Texture]
+vout:Opt[vulkan.Image]
 nkey:Int
 }
 fn rain_w(w:Int,h:Int)->Int{
@@ -569,9 +948,11 @@ let mat=dev.create_texture(w,h,gpu.Format.Rgba8,tex,"mat")?
 let lat=dev.create_texture(64,64,gpu.Format.R32F,tex,"lattice")?
 let noi=dev.create_texture(lightgpu.noise_width(w),h,gpu.Format.Rgba16F,tex,"noise")?
 let rai=dev.create_texture(lightgpu.rain_w(w,h),1,gpu.Format.Rgba32F,tex,"rain")?
+let tab=dev.create_texture(1026,3,gpu.Format.R32F,tex,"tables")?
+let pal=dev.create_texture(1024,2,gpu.Format.Rgba32F,tex,"palette")?
 let ub=dev.create_buffer(lightgpu.slots()*16,gpu.STORAGE|gpu.COPY_DST,"scene")?
 let out=dev.create_texture(w,h,gpu.Format.Rgba8,gpu.TARGET|gpu.COPY_SRC|gpu.COPY_DST|gpu.SAMPLE,"lit")?
-let ts=[alb,nrm,dep,mat,lat,noi,rai]
+let ts=[alb,nrm,dep,mat,lat,noi,rai,tab,pal]
 var es:List[gpu.BindEntry]=[gpu.BindEntry{binding:0,res:gpu.Resource.Storage(ub)}]
 for(i,t)in ts.enumerate(){
 es.push(gpu.BindEntry{binding:i+1,res:gpu.Resource.Sampled(t)})
@@ -579,7 +960,8 @@ es.push(gpu.BindEntry{binding:i+1,res:gpu.Resource.Sampled(t)})
 let grp=dev.create_bind_group(lightgpu.layout(),es)?
 let pipe=dev.create_render_pipeline(gpu.RenderPipelineDesc{label:"light",vertex:lightgpu.fullscreen,fragment:some(lightgpu.shade),buffers:[],varyings:0,topology:gpu.Topology.TriangleList,cull:gpu.Cull.Off,front:gpu.FrontFace.Ccw,targets:[gpu.ColorTarget.replace(gpu.Format.Rgba8)],depth:none,layouts:[lightgpu.layout()],derivs:false,frag_depth:false})?
 dev.queue().write_texture(lat,lightgpu.lattice())?
-ok(lightgpu.Lit{w:w,h:h,soft:some(lightgpu.SoftSide{dev:dev,alb:alb,nrm:nrm,dep:dep,mat:mat,lat:lat,noi:noi,rai:rai,ub:ub,out:out,grp:grp,pipe:pipe}),vk:none,nkey:-1})
+dev.queue().write_texture(tab,lightgpu.tables())?
+ok(lightgpu.Lit{w:w,h:h,zoom:1,soft:some(lightgpu.SoftSide{dev:dev,alb:alb,nrm:nrm,dep:dep,mat:mat,lat:lat,noi:noi,rai:rai,tab:tab,pal:pal,ub:ub,grp:grp,pipe:pipe}),vk:none,sout:some(out),vout:none,nkey:-1})
 }
 /// A `Lit` on a Vulkan device; `vert` and `frag` are the SPIR-V of the two one-line entry points a program writes (`@shader(vertex) fn vs(v, b) -> gpu.VertexOut { lightgpu.fullscreen(v, b) }`
 /// and `@shader(fragment) fn fs(f, b) -> gpu.FragOut { lightgpu.shade(f, b) }`; `siq shader -o DIR`).
@@ -591,12 +973,15 @@ let mat=d.create_image(w,h,gpu.Format.Rgba8)?
 let lat=d.create_image(64,64,gpu.Format.R32F)?
 let noi=d.create_image(lightgpu.noise_width(w),h,gpu.Format.Rgba16F)?
 let rai=d.create_image(lightgpu.rain_w(w,h),1,gpu.Format.Rgba32F)?
+let tab=d.create_image(1026,3,gpu.Format.R32F)?
+let pal=d.create_image(1024,2,gpu.Format.Rgba32F)?
 let out=d.create_image(w,h,gpu.Format.Rgba8)?
 let ub=d.create_buffer(lightgpu.slots()*16,gpu.STORAGE|gpu.COPY_DST,true)?
-let grp=d.create_bind_group(lightgpu.layout(),[vulkan.Bound.Buf(ub),vulkan.Bound.Tex(alb),vulkan.Bound.Tex(nrm),vulkan.Bound.Tex(dep),vulkan.Bound.Tex(mat),vulkan.Bound.Tex(lat),vulkan.Bound.Tex(noi),vulkan.Bound.Tex(rai)])?
+let grp=d.create_bind_group(lightgpu.layout(),[vulkan.Bound.Buf(ub),vulkan.Bound.Tex(alb),vulkan.Bound.Tex(nrm),vulkan.Bound.Tex(dep),vulkan.Bound.Tex(mat),vulkan.Bound.Tex(lat),vulkan.Bound.Tex(noi),vulkan.Bound.Tex(rai),vulkan.Bound.Tex(tab),vulkan.Bound.Tex(pal)])?
 let pipe=d.create_pipeline(vulkan.PipelineDesc{vertex:vert,fragment:some(frag),buffers:[],topology:gpu.Topology.TriangleList,cull:gpu.Cull.Off,front:gpu.FrontFace.Ccw,targets:[gpu.ColorTarget.replace(gpu.Format.Rgba8)],depth:none,layouts:[lightgpu.layout()]})?
 d.write_image(lat,lightgpu.lattice())?
-ok(lightgpu.Lit{w:w,h:h,soft:none,vk:some(lightgpu.VkSide{d:d,alb:alb,nrm:nrm,dep:dep,mat:mat,lat:lat,noi:noi,rai:rai,ub:ub,out:out,grp:grp,pipe:pipe}),nkey:-1})
+d.write_image(tab,lightgpu.tables())?
+ok(lightgpu.Lit{w:w,h:h,zoom:1,soft:none,vk:some(lightgpu.VkSide{d:d,alb:alb,nrm:nrm,dep:dep,mat:mat,lat:lat,noi:noi,rai:rai,tab:tab,pal:pal,ub:ub,grp:grp,pipe:pipe}),sout:none,vout:some(out),nkey:-1})
 }
 impl lightgpu.Lit{
 /// Gives the device the planes of a frame (once per frame of the G-buffer; the lights change without it).
@@ -622,47 +1007,82 @@ none=>{}
 }
 ok(())
 }
-// Writes the noise planes and the rain's table when the scene needs others than the device holds.
-fn tables(mut self,sc:light.Scene)->Res[Unit,gpu.Err]!gpu{
-let nkey=sc.seed*100000+(if sc.weather.snow>0.0{(sc.time*3.0).floor().to[Int]()}else{0})
-if nkey!=self.nkey{
-let bytes=lightgpu.noise_planes(self.w,self.h,sc.seed,sc.time)
+// Writes bytes into the texture or image of a plane, on whichever device the `Lit` has.
+fn write_plane(self,which:Int,bytes:Bytes)->Res[Unit,gpu.Err]!gpu{
 match self.soft{
-some(s)=>s.dev.queue().write_texture(s.noi,bytes)?
+some(s)=>{
+let t=if which==0{s.noi}else if which==1{s.rai}else{s.pal}
+s.dev.queue().write_texture(t,bytes)?
+}
 none=>{}
 }
 match self.vk{
-some(v)=>v.d.write_image(v.noi,bytes)?
+some(v)=>{
+let t=if which==0{v.noi}else if which==1{v.rai}else{v.pal}
+v.d.write_image(t,bytes)?
+}
 none=>{}
 }
+ok(())
+}
+// Gives the output the size of the scene's zoom.
+fn set_zoom(mut self,z:Int)->Res[Unit,gpu.Err]!gpu{
+if z==self.zoom{
+return ok(())
+}
+match self.soft{
+some(s)=>{
+let t=s.dev.create_texture(self.w*z,self.h*z,gpu.Format.Rgba8,gpu.TARGET|gpu.COPY_SRC|gpu.COPY_DST|gpu.SAMPLE,"lit")?
+self.sout=some(t)
+}
+none=>{}
+}
+match self.vk{
+some(v)=>{
+match self.vout{
+some(old)=>v.d.destroy_image(old)
+none=>{}
+}
+self.vout=some(v.d.create_image(self.w*z,self.h*z,gpu.Format.Rgba8)?)
+}
+none=>{}
+}
+self.zoom=z
+ok(())
+}
+// Writes the planes of noise, the palette and the rain's table that the scene needs and the device does not hold.
+fn tables(mut self,sc:light.Scene)->Res[Unit,gpu.Err]!gpu{
+let paper=sc.look.kind==1 and sc.look.paper
+let nkey=sc.seed*100000+(if sc.weather.snow>0.0{(sc.time*3.0).floor().to[Int]()}else{0})*2+(if paper{1}else{0})
+if nkey!=self.nkey{
+self.write_plane(0,lightgpu.noise_planes(self.w,self.h,sc.seed,sc.time,paper))?
 self.nkey=nkey
 }
 if sc.weather.rain>0.0{
-let bytes=lightgpu.rain_table(self.w,self.h,sc.seed,sc.time,sc.weather.rain)
-match self.soft{
-some(s)=>s.dev.queue().write_texture(s.rai,bytes)?
-none=>{}
+self.write_plane(1,lightgpu.rain_table(self.w,self.h,sc.seed,sc.time,sc.weather.rain))?
 }
-match self.vk{
-some(v)=>v.d.write_image(v.rai,bytes)?
-none=>{}
-}
+if sc.look.kind==0{
+self.write_plane(2,lightgpu.palette_texels(sc.look.palette))?
 }
 ok(())
 }
 /// Lights the uploaded planes with the camera and the scene (the same arguments as `light.render`).
 pub fn render(mut self,cam:art.Camera,sc:light.Scene)->Res[Unit,gpu.Err]!gpu{
+self.set_zoom(sc.zoom)?
 self.tables(sc)?
 let bytes=gpu.f32s(lightgpu.params(self.w,self.h,cam,sc))
+let ow=self.w*self.zoom
+let oh=self.h*self.zoom
 match self.soft{
 some(s)=>{
 let q=s.dev.queue()
 q.write_buffer(s.ub,0,bytes)?
 var e=s.dev.encoder()
-var pass=e.begin_pass(gpu.PassDesc{label:"light",colors:[gpu.ColorAttach.clear(s.out,gpu.v4(0.0,0.0,0.0,1.0))],depth:none})
+let out=self.sout.unwrap()
+var pass=e.begin_pass(gpu.PassDesc{label:"light",colors:[gpu.ColorAttach.clear(out,gpu.v4(0.0,0.0,0.0,1.0))],depth:none})
 pass.set_pipeline(s.pipe)
 pass.set_bind_group(0,s.grp)
-pass.set_scissor(0,0,self.w,self.h)
+pass.set_scissor(0,0,ow,oh)
 pass.draw(3,1,0,0)
 e.end_pass(own pass)
 q.submit([e.finish()?])?
@@ -673,36 +1093,33 @@ match self.vk{
 some(v)=>{
 v.d.write_host(v.ub,0,bytes)?
 let dr=vulkan.Draw{pipeline:v.pipe,vertex:[],index:none,index32:false,count:3,instances:1,first:0,base_vertex:0,first_instance:0,blend_constant:gpu.v4(0.0,0.0,0.0,0.0),groups:[v.grp],scissor:none}
-v.d.render([vulkan.ColorAtt{target:v.out,clear:some(gpu.v4(0.0,0.0,0.0,1.0))}],none,[dr])?
+v.d.render([vulkan.ColorAtt{target:self.vout.unwrap(),clear:some(gpu.v4(0.0,0.0,0.0,1.0))}],none,[dr])?
 }
 none=>{}
 }
 ok(())
 }
-/// The lit frame, `w * h * 4` bytes (red first, rows from the top).
+/// The lit frame, `w * zoom * h * zoom * 4` bytes (red first, rows from the top).
 pub fn read(self)->Res[Bytes,gpu.Err]!gpu{
 match self.soft{
-some(s)=>return s.dev.queue().read_texture(s.out)
+some(s)=>return s.dev.queue().read_texture(self.sout.unwrap())
 none=>{}
 }
 match self.vk{
-some(v)=>return v.d.read_image(v.out)
+some(v)=>return v.d.read_image(self.vout.unwrap())
 none=>{}
 }
 err(gpu.Err{code:"LGP001",msg:"no device"})
 }
 /// The image the lit frame is in, on Vulkan (for `d.present`).
 pub fn image(self)->Opt[vulkan.Image]{
-match self.vk{
-some(v)=>some(v.out)
-none=>none
-}
+self.vout
 }
 /// Shows the lit frame in the window of a swap chain (`d.present`: a blit, bilinear when the sizes differ, so a frame of twice the window's size is supersampled); `ok(false)`:
 /// no picture went out (minimised, or the swap chain was rebuilt for the next call). Without a Vulkan device it gives `ok(false)`.
 pub fn present(self,sc:vulkan.Swapchain)->Res[Bool,gpu.Err]!gpu{
 match self.vk{
-some(v)=>v.d.present(sc,v.out)
+some(v)=>v.d.present(sc,self.vout.unwrap())
 none=>ok(false)
 }
 }
@@ -713,7 +1130,12 @@ some(v)=>{
 v.d.destroy_pipeline(v.pipe)
 v.d.destroy_bind_group(v.grp)
 v.d.destroy_buffer(v.ub)
-v.d.destroy_image(v.out)
+match self.vout{
+some(o)=>v.d.destroy_image(o)
+none=>{}
+}
+v.d.destroy_image(v.pal)
+v.d.destroy_image(v.tab)
 v.d.destroy_image(v.rai)
 v.d.destroy_image(v.noi)
 v.d.destroy_image(v.lat)

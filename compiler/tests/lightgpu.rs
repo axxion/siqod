@@ -1,6 +1,6 @@
-//! `std.lightgpu` (5.11h1, the GPU counterpart of `std.light`): the package `tests/lightgpu` is built and run natively. A hand-made G-buffer (a ground and walls) is lit nine ways (noon, shadows, morning, dusk
-//! with a fire and fog, night with two lamps, cloud, rain, snow, wet ground) by the CPU path (`light.render_serial`, the look `art.flat()`), by the shader as closures on `gpu.soft` (every channel within 3 of
-//! 255, on every target: both are deterministic) and, where a Vulkan device exists, by the same shader as SPIR-V (`siq shader`) on it, compared with `gpu.soft` (within 2 but for 0.2% of the channels), and
+//! `std.lightgpu` (5.11h1, the GPU counterpart of `std.light`): the package `tests/lightgpu` is built and run natively. A hand-made G-buffer (a ground and walls) is lit 32 ways (noon, shadows, morning, dusk
+//! with a fire and fog, night with two lamps, cloud, rain, snow, wet ground in the look `art.flat()`; the pixel look and gouache in the same weathers; `zoom`, `checker`; the snow at other thirds of a second and seeds) by the CPU path (`light.render_serial`), by the shader as closures on `gpu.soft` (every channel within 3 of
+//! 255 but for 0.1% of the channels of the pixel and gouache looks, on every target: both are deterministic) and, where a Vulkan device exists, by the same shader as SPIR-V (`siq shader`) on it, compared with `gpu.soft` (within 2 but for 0.2% of the channels), and
 //! the time of a frame of 1280 by 720 is printed. A machine without a Vulkan loader or device prints `skip: REASON` for that half and the test passes with a note.
 #![cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
 
@@ -55,7 +55,10 @@ fn the_light_shader_agrees_on_the_cpu_path_gpu_soft_and_a_vulkan_device() {
     let out = common::text(&ran.stdout);
     let err = String::from_utf8_lossy(&ran.stderr).into_owned();
     assert_eq!((ran.status.code(), err.as_str()), (Some(0), ""), "{out}");
-    for scene in ["noon plain", "noon shadows", "morning shadows", "dusk fire fog", "night 2 lamps", "cloud", "rain", "snow", "wet"] {
+    for scene in [
+        "noon plain", "noon shadows", "morning shadows", "dusk fire fog", "night 2 lamps", "cloud", "rain", "snow", "wet", "pixel noon", "pixel dusk fire fog", "pixel rain", "gouache noon", "gouache night 2 lamps",
+        "gouache snow", "zoom 3 flat", "zoom 2 pixel", "checker flat", "checker gouache zoom 2", "snow t 1.05", "snow t 30", "snow seed 11",
+    ] {
         assert!(out.lines().any(|l| l.starts_with(&format!("soft vs cpu {scene}:"))), "{scene} missing: {out}");
     }
     assert!(out.contains("soft ok\n"), "{out}");
