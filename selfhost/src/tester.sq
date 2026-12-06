@@ -18,6 +18,7 @@ use pkg.package
 use pkg.proc
 use pkg.props
 use pkg.runner
+use pkg.simhost
 use pkg.sir
 use pkg.tyctx
 // A test that ran: its file, name, the message when it failed, how long it took in microseconds and, for a
@@ -28,19 +29,22 @@ name:Str
 failure:Opt[Str]
 micros:Int
 cases:Int
+// `--sim`: how many seeds the test ran with (-1: not simulated) and the seed it failed with (-1: none).
+sim:Int
+seed:Int
 }
 fn json_line(r:Ran)->Str{
 let error=match r.failure{
 some(m)=>diag.json_str(m)
 none=>"null"
 }
-let cases=if r.cases>=0{",\"cases\":{r.cases}"}else{""}
+let cases=if r.cases>=0{",\"cases\":{r.cases}"}else if r.sim>=0{",\"sim\":{r.sim}{if r.seed>=0{",\"seed\":{r.seed}"}else{""}}"}else{""}
 "\{\"file\":{diag.json_str(r.file)},\"test\":{diag.json_str(r.name)},\"ok\":{r.failure.is_none()},\"micros\":{r.micros}{cases},\"error\":{error}\}"
 }
 fn text_line(r:Ran)->Str{
 match r.failure{
 none=>{
-let cases=if r.cases>=0{"{r.cases} cases, "}else{""}
+let cases=if r.cases>=0{"{r.cases} cases, "}else if r.sim>=0{"{r.sim} seeds, "}else{""}
 "ok    {r.file} \"{r.name}\" ({cases}{r.micros} us)"
 }
 some(m)=>"FAIL  {r.file} \"{r.name}\": {m}"
@@ -97,11 +101,11 @@ let start=time.now()
 if t.is_fuzz{
 // A `fuzz` block runs its saved inputs: the empty one and the files of its directory.
 let r=fuzzer.replay(mut it,t,dir)
-return Ran{file:file,name:t.name,failure:r.failure,micros:time.elapsed(start).nanos()/1000,cases:r.inputs}
+return Ran{file:file,name:t.name,failure:r.failure,micros:time.elapsed(start).nanos()/1000,cases:r.inputs,sim:-1,seed:-1}
 }
 if t.is_prop{
 let r=props.run(mut it,t.name,t.fid,t.params)
-return Ran{file:file,name:t.name,failure:r.failure,micros:time.elapsed(start).nanos()/1000,cases:r.cases}
+return Ran{file:file,name:t.name,failure:r.failure,micros:time.elapsed(start).nanos()/1000,cases:r.cases,sim:-1,seed:-1}
 }
 it.reset()
 var failure:Opt[Str]=none
@@ -109,7 +113,7 @@ match it.call(t.fid,own[]){
 ok(_)=>{}
 err(m)=>failure=some(m)
 }
-Ran{file:file,name:t.name,failure:failure,micros:time.elapsed(start).nanos()/1000,cases:-1}
+Ran{file:file,name:t.name,failure:failure,micros:time.elapsed(start).nanos()/1000,cases:-1,sim:-1,seed:-1}
 }
 // What a worker needs to run its share of the tests: how to build the program (each worker builds its own, so that no two
 // threads count references to the same values: on a program shared between threads every read costs an atomic add, which
@@ -186,7 +190,7 @@ var out:List[Ran]=[]
 for k in 0..ids.len(){
 match by.get(k){
 some(r)=>out.push(r)
-none=>out.push(Ran{file:main_path,name:p.5[ids[k]].name,failure:some("the test did not run: a worker could not build the program"),micros:0,cases:-1})
+none=>out.push(Ran{file:main_path,name:p.5[ids[k]].name,failure:some("the test did not run: a worker could not build the program"),micros:0,cases:-1,sim:-1,seed:-1})
 }
 }
 out
@@ -216,6 +220,41 @@ out.push(run_one(mut it,main_path,p.5[id],dirs[out.len()]))
 }
 (out,coverage.collect(it,p.5,src))
 }
+// `--sim`: a test block runs once for each seed, the world of `simhost.make` around it; the first seed that fails ends the test, and the
+// message says how to run that seed again. Properties and fuzz blocks run once as before.
+fn run_sim_one(mut it:interp.Interp,file:Str,t:lower.TestInfo,dir:Str,base:host.Host,seeds:List[Int])->Ran!time!fs{
+it.host=base
+if t.is_fuzz or t.is_prop{
+return run_one(mut it,file,t,dir)
+}
+var micros=0
+var n=0
+for s in seeds{
+it.host=simhost.make(base,s)
+let r=run_one(mut it,file,t,dir)
+n+=1
+micros+=r.micros
+match r.failure{
+some(m)=>{
+it.host=base
+return Ran{file:file,name:t.name,failure:some("{m}\n  simulated with seed {s}: run it again with `siq test --sim --seed {s}`"),micros:micros,cases:-1,sim:n,seed:s}
+}
+none=>{}
+}
+}
+it.host=base
+Ran{file:file,name:t.name,failure:none,micros:micros,cases:-1,sim:n,seed:-1}
+}
+// `run_all` on one thread under the simulation of `seeds`.
+fn run_simulated(p:lower.Lowered,ids:List[Int],dirs:List[Str],main_path:Str,seeds:List[Int])->List[Ran]!io!fs!env!time!net!unsafe!ffi{
+let base=host.make([],false)
+var it=interp.new_runner(p.0,p.1,base)
+var out:List[Ran]=[]
+for id in ids{
+out.push(run_sim_one(mut it,main_path,p.5[id],dirs[out.len()],base,seeds))
+}
+out
+}
 /// `test [FILE...] [--filter NAME]... [--list] [--json] [--jobs N] [--changed] [--no-opt|--opt=LIST] [--std DIR]`: run the tests
 /// of each file (of the package around the working directory when none is named). `--filter` keeps the tests whose name has
 /// the text (or matches the glob with `*` and `?`); several filters keep what any of them keeps. `--list` prints the tests
@@ -229,6 +268,9 @@ var only_changed=false
 var jobs=1
 var with_cov=false
 var cov_min=-1
+var with_sim=false
+var sim_seed=-1
+var sim_runs=100
 var args:List[Str]=[]
 var k0=0
 while k0<args0.len(){
@@ -288,6 +330,34 @@ io.eprint("error: --coverage-min needs a number, found `{text}`")
 proc.quit(2)
 }
 }
+}else if a=="--sim"{
+with_sim=true
+}else if a=="--seed"or a.starts_with("--seed=")or a=="--sim-runs"or a.starts_with("--sim-runs="){
+let is_seed=a.starts_with("--seed")
+var text=""
+if a.contains("="){
+text=a.byte_slice(a.byte_len()-a.split("=")[1].byte_len(),a.byte_len())
+}else if k0+1<args0.len(){
+text=args0[k0+1]
+k0+=1
+}
+match text.parse_int(){
+some(n)=>{
+if n<0 or(not is_seed and n<1){
+io.eprint("error: {if is_seed{"--seed needs a number from 0"}else{"--sim-runs needs a number of at least 1"}}")
+proc.quit(2)
+}
+if is_seed{
+sim_seed=n
+}else{
+sim_runs=n
+}
+}
+none=>{
+io.eprint("error: {if is_seed{"--seed"}else{"--sim-runs"}} needs a number, found `{text}`")
+proc.quit(2)
+}
+}
 }else if a=="--changed"{
 only_changed=true
 }else if a=="--list"{
@@ -306,6 +376,25 @@ proc.quit(2)
 // The optimizer moves and drops code: the lines are counted on the program as written, on one thread (one set of counters).
 o.passes=opt.COVER
 jobs=1
+}
+if with_sim{
+if only_changed or with_cov{
+io.eprint("error: --sim cannot be used with --changed or --coverage")
+proc.quit(2)
+}
+// The interpreter's scheduler and clocks are one set of state: one thread.
+jobs=1
+}else if sim_seed>=0{
+io.eprint("error: --seed needs --sim")
+proc.quit(2)
+}
+var sim_seeds:List[Int]=[]
+if sim_seed>=0{
+sim_seeds.push(sim_seed)
+}else{
+for s in 1..sim_runs+1{
+sim_seeds.push(s)
+}
 }
 var covered:List[coverage.FileCov]=[]
 var mains:List[Str]=[]
@@ -445,6 +534,8 @@ mine.push(f)
 }
 }
 covered=coverage.merge(covered,mine)
+}else if with_sim{
+ran=run_simulated(p,ids,dirs,main_path,sim_seeds)
 }else{
 ran=run_all(p,ids,dirs,main_path,o.stddir,o.passes,whole[mi],jobs)
 }

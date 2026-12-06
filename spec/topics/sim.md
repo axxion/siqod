@@ -1,0 +1,65 @@
+# Topic: deterministic simulation (`siq test --sim`)
+
+`siq test --sim` runs each `test` block many times in a world that one number, the seed, decides: which task runs next, how long a wait takes, what the clock says, which write fails, which packet is lost. A failing run prints its seed, and `--seed N` runs it again bit for bit. It finds the bug that shows once in a thousand real runs (a race, a retry that is missing, an order nobody thought of) in one run of the test suite, and gives it back as a seed.
+
+```siqod run
+use std.sim
+use std.task
+fn main(){
+print(sim.active())
+print(sim.pick(10))
+print(sim.chance(2))
+}
+```
+
+```output
+false
+0
+false
+```
+
+Outside `--sim` the program is not simulated: `sim.active()` is false, `sim.pick(n)` is 0 and `sim.chance(n)` is false, so code may ask without a flag of its own.
+
+## What the seed decides
+
+- **The scheduler.** Whenever more than one task may run (`task.scope`, `spawn`, channels, `select`, `par_map`), the next one is picked by the seed, not the first in line. Every point where a task waits (`yield_now`, `sleep`, `recv`, `send`, `join`, a lock held by a waiting task) is a point where the order can change.
+- **The clock.** `time.now`, `time.unix_millis`, `time.sleep`, `task.sleep` and the timers of the scheduler read one virtual clock that moves only when the program sleeps or every task waits for a time. A run takes no time (a test that sleeps ten seconds is over at once), and `time.elapsed` says what the program waited, to the nanosecond, the same each run. The wall clock starts at 2023-11-14. `with time = time.fixed(ms)` still replaces it inside its block.
+- **Latency.** `task.sleep(ms)` lasts `ms` plus a number the seed picks from `0` to `ms / 2` (a timer that fires late, a slow answer), so two tasks that sleep about the same time meet in either order.
+- **Randomness.** `net.sys_random` (the bytes behind keys, salts and `netplay`'s tokens) comes from the seed.
+- **The file system.** In `with fs = fs.memory() { }`: one write in eight fails and writes nothing (`fs.Err.Other(path, "simulated disk error")`, `append_text` too), one in sixteen is torn (a prefix of the data is stored and the write fails with `"simulated torn write"`), one read in sixteen is short (the first bytes of the file, no error).
+- **The network.** In `with net = net.fake(routes) { }`: one `connect` in sixteen is `Timeout`, one in sixteen `Refused`; a reply is lost (nothing to read), cut short or delivered twice, one in twelve each.
+- **Your own faults.** `sim.chance(n)` (true about once in `n`) and `sim.pick(n)` (a number below `n`) draw from the same stream, so a handler of your own, a fake of a service, fails and varies by seed too.
+
+The real file system, real sockets and the real `env` are not simulated: put them behind `fs.memory()` and `net.fake` in the test, as without `--sim`.
+
+## Using it
+
+```
+siq test --sim                 # each test with seeds 1 to 100
+siq test --sim --sim-runs 1000 # seeds 1 to 1000
+siq test --sim --seed 20       # exactly seed 20 (what a failure prints)
+siq test --sim --filter claim  # as usual, only some tests
+```
+
+A test passes when it passes with every seed (`ok  f.sq "name" (100 seeds, 27010 us)`); the first seed that fails ends it:
+
+```
+FAIL  race.sq "one worker gets the job (look, then write)": assertion failed: race(claim).len() == 1
+  left: 2
+  right: 1
+  at race.sq:71:1
+  simulated with seed 20: run it again with `siq test --sim --seed 20`
+```
+
+`--json` adds `"sim": N` (seeds run) and `"seed": S` (the failing one). Put the seed in the test as a regression when the bug is fixed: `siq test --sim --seed 20` in the build script, or the shape of the failure as a plain test. A run under a seed starts from nothing (clock at zero, the generator from the seed, a new scheduler): the same seed gives the same run with any other test, `--filter` or order; it does not depend on the machine.
+
+The example `examples/sim/race.sq`: two workers claim a job (look, wait for the store, write); `siq test` passes, `siq test --sim` finds the seed on which both write, and the version that checks and writes in one step passes every seed. A file written and read back without a retry fails on a seed too.
+
+## Rules
+
+- Only `test` blocks are simulated. `prop` and `fuzz` blocks run once as before (they have their own seeds).
+- `--sim` runs on the interpreter, on one thread (`--jobs` is ignored), and does not go with `--changed` or `--coverage`. Programs built natively or for wasm are never simulated: `sim.active()` is false there.
+- A test must not depend on what the seed leaves open: an assertion of the exact order of tasks that nothing orders is a bug the simulation will find, as is a retry loop that gives up after one try.
+- Not simulated yet: tasks on threads (`SIQ_THREADS`, `task.pool`), `std.http` over real sockets, `proc`, `env`, TCP listeners between tasks (`net.fake` has none), partitions and clock skew between nodes; `siq test --sim` natively.
+
+See also: `siq topic testing` (`test`, `prop`, `with fs = ...`), `siq topic tasks` (tasks, channels, `select`), `siq topic net`.
