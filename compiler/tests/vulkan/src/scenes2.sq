@@ -397,8 +397,94 @@ let g=scenes2.GroupS{layout:lay,ents:[scenes2.Ent.Tex(1),scenes2.Ent.Samp(s),sce
 let pl=scenes2.pipe(scenes2.pass_vs,scenes2.formats_fs,"pass_vs","formats_fs",[lay],scenes2.rgba8(),false)
 scenes2.SceneS{name:"mip_formats",bufs:[scenes2.full_quad(),gpu.f32s([0.5,1.5,2.5,1.0])],texs:[scenes2.tex(32,32,gpu.Format.Rgba8,1,none),scenes2.tex(8,8,gpu.Format.Rg16F,4,some(scenes2.half_bytes(vals)))],pipes:[pl],groups:[g],passes:[scenes2.colour_pass([0],gpu.v4(0.0,0.0,0.0,1.0),[scenes2.draw(0,0,some(0),6,none)])],reads:[scenes2.read(0,0,0,2)]}
 }
+/// 32-bit float textures with filtering samplers (5.9g2d2): a 4 by 4 `R32F` texture read through a bilinear sampler (clamp, then mirror) and a 2 by 2 `Rgba32F` one through a trilinear sampler (repeat), magnified
+/// over uv from -0.25 to 1.25. A 32-bit float texture is not filterable, so `gpu.soft` reads the nearest texel whatever the sampler says; `std.vulkan` gives the group a nearest twin of each filtering sampler, so the
+/// device draws the same blocks (a linear read would blend them, and the format may not be filterable on a device at all).
+pub fn float_nearest()->scenes2.SceneS{
+var r:List[F32]=[]
+for i in 0..16{
+r.push(((i*7)%16).to[F32]()/16.0)
+}
+var q:List[F32]=[]
+for i in 0..4{
+q.push(((i*5+1)%8).to[F32]()/8.0)
+q.push(((i*3)%8).to[F32]()/8.0)
+q.push(((i*7+2)%8).to[F32]()/8.0)
+q.push(1.0)
+}
+let li=gpu.Filter.Linear
+let bil=scenes2.msampler(gpu.Address.Clamp,li,li,gpu.Filter.Nearest)
+let mir=scenes2.msampler(gpu.Address.Mirror,li,li,gpu.Filter.Nearest)
+let tri=scenes2.msampler(gpu.Address.Repeat,li,li,li)
+let lay=[scenes2.tex_layout()]
+var bufs:List[Bytes]=[]
+var groups:List[scenes2.GroupS]=[]
+var draws:List[scenes2.DrawS]=[]
+let cells=[(0,bil),(1,tri),(0,mir)]
+for(i,c)in cells.enumerate(){
+let x0=-1.0+0.6667*i.to[F32]()
+bufs.push(scenes2.quad(x0,-1.0,x0+0.6667,1.0,gpu.v4(-0.25,1.25,0.0,0.0),gpu.v4(1.25,1.25,0.0,0.0),gpu.v4(-0.25,-0.25,0.0,0.0),gpu.v4(1.25,-0.25,0.0,0.0)))
+groups.push(scenes2.GroupS{layout:scenes2.tex_layout(),ents:[scenes2.Ent.Tex(c.0),scenes2.Ent.Samp(c.1)]})
+draws.push(scenes2.draw(0,i,some(i),6,none))
+}
+scenes2.SceneS{name:"float_nearest",bufs:bufs,texs:[scenes2.tex(4,4,gpu.Format.R32F,1,some(gpu.f32s(r))),scenes2.tex(2,2,gpu.Format.Rgba32F,1,some(gpu.f32s(q))),scenes2.tex(48,24,gpu.Format.Rgba8,1,none)],pipes:[scenes2.pipe(scenes2.pass_vs,scenes2.samp_fs,"pass_vs","samp_fs",lay,scenes2.rgba8(),false)],groups:groups,passes:[scenes2.colour_pass([2],gpu.v4(0.0,0.0,0.0,1.0),draws)],reads:[scenes2.read(2,0,0,2)]}
+}
+/// What `create_bind_group` does with 32-bit float textures and filtering samplers, on the device: a float texture with a linear sampler is a group (the twin is made and destroyed with it), a float
+/// texture with a texture of another kind and a linear sampler is `VK055`, and two textures of another kind with a linear sampler are as before. The failures, as texts.
+pub fn float_group_checks(d:vulkan.Device)->List[Str]!gpu{
+var bad:List[Str]=[]
+let f32img=d.create_image(4,4,gpu.Format.R32F).unwrap()
+let rgba=d.create_image(4,4,gpu.Format.Rgba8).unwrap()
+let lin=d.create_sampler(gpu.SamplerDesc.trilinear()).unwrap()
+let near=d.create_sampler(gpu.SamplerDesc.nearest()).unwrap()
+let one=[gpu.LayoutEntry{binding:0,kind:gpu.BindKind.Texture},gpu.LayoutEntry{binding:1,kind:gpu.BindKind.Sampler}]
+let two=[gpu.LayoutEntry{binding:0,kind:gpu.BindKind.Texture},gpu.LayoutEntry{binding:1,kind:gpu.BindKind.Texture},gpu.LayoutEntry{binding:2,kind:gpu.BindKind.Sampler}]
+match d.create_bind_group(one,[vulkan.Bound.Tex(f32img),vulkan.Bound.Smp(lin)]){
+ok(g)=>{
+if g.twins.len()!=1{
+bad.push("a float texture with a linear sampler made {g.twins.len()} twins, not 1")
+}
+d.destroy_bind_group(g)
+}
+err(e)=>bad.push("a float texture with a linear sampler was refused: {e.text()}")
+}
+match d.create_bind_group(one,[vulkan.Bound.Tex(f32img),vulkan.Bound.Smp(near)]){
+ok(g)=>{
+if g.twins.len()!=0{
+bad.push("a float texture with a nearest sampler made a twin")
+}
+d.destroy_bind_group(g)
+}
+err(e)=>bad.push("a float texture with a nearest sampler was refused: {e.text()}")
+}
+match d.create_bind_group(two,[vulkan.Bound.Tex(f32img),vulkan.Bound.Tex(rgba),vulkan.Bound.Smp(lin)]){
+ok(g)=>{
+bad.push("a float texture, a texture of another kind and a linear sampler in one group was accepted")
+d.destroy_bind_group(g)
+}
+err(e)=>{
+if e.code!="VK055"{
+bad.push("the mixed group gave {e.code}, not VK055")
+}
+}
+}
+match d.create_bind_group(two,[vulkan.Bound.Tex(rgba),vulkan.Bound.Tex(rgba),vulkan.Bound.Smp(lin)]){
+ok(g)=>{
+if g.twins.len()!=0{
+bad.push("a group without a float texture made a twin")
+}
+d.destroy_bind_group(g)
+}
+err(e)=>bad.push("a group of two plain textures and a linear sampler was refused: {e.text()}")
+}
+d.destroy_sampler(lin)
+d.destroy_sampler(near)
+d.destroy_image(f32img)
+d.destroy_image(rgba)
+bad
+}
 pub fn all()->List[scenes2.SceneS]{
-[scenes2.sampling(),scenes2.formats(),scenes2.shadow(),scenes2.mip_chain(),scenes2.mip_explicit(),scenes2.mip_trilinear(),scenes2.mip_affine(),scenes2.deriv(),scenes2.mip_formats()]
+[scenes2.sampling(),scenes2.formats(),scenes2.shadow(),scenes2.mip_chain(),scenes2.mip_explicit(),scenes2.mip_trilinear(),scenes2.mip_affine(),scenes2.deriv(),scenes2.mip_formats(),scenes2.float_nearest()]
 }
 
 // ---- the software device ----

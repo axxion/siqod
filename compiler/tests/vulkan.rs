@@ -57,6 +57,9 @@ fn a_vulkan_device_opens_and_its_queue_works_or_the_machine_has_none() {
         assert!(out.contains("queue ok\n") && out.ends_with("compare ok\nclosed\n"), "{out}");
         // 5.9g2d2: the pipeline flag `frag_depth` against the fragment module (`GPU044`), checked before any device is opened (a module that writes the depth under `false`, one that does not under `true`).
         assert!(out.lines().any(|l| l == "depth flag ok"), "depth flag missing: {out}");
+        // 5.9g2d2: a 32-bit float texture is not filterable: its bind group gets a nearest twin of a filtering sampler (`float group ok`: the twin made, none for a nearest sampler, `VK055` for a group that mixes
+        // a float texture with a texture of another kind and a linear sampler), and the scene `float_nearest` draws the same blocks as `gpu.soft` through linear samplers.
+        assert!(out.lines().any(|l| l == "float group ok"), "float group missing: {out}");
         // The typed interface (5.9g2d2: `@location` structs, a uniform block and a storage block) ran on both devices.
         for name in ["typed n=0 32x32:", "typed n=1 32x32:"] {
             assert!(out.lines().any(|l| l.starts_with(name) && l.contains("2 of 2 probe pixels drawn")), "{name} missing: {out}");
@@ -69,7 +72,7 @@ fn a_vulkan_device_opens_and_its_queue_works_or_the_machine_has_none() {
         }
         assert!(out.lines().any(|l| l.starts_with("fill 16 floats: 0 of 64 bytes differ from gpu.soft")), "fill missing: {out}");
         // The scenes with textures, shadows and mip levels (`scenes2.sq`) ran too, each with its figures.
-        for name in ["sampling:", "formats:", "shadow:", "mip_chain:", "mip_explicit:", "mip_trilinear:", "mip_affine:", "deriv:", "mip_formats:"] {
+        for name in ["sampling:", "float_nearest:", "formats:", "shadow:", "mip_chain:", "mip_explicit:", "mip_trilinear:", "mip_affine:", "deriv:", "mip_formats:"] {
             assert!(out.lines().any(|l| l.starts_with(name)), "{name} missing: {out}");
         }
         eprintln!("ran on {}\n{}", out.lines().next().unwrap(), out.lines().filter(|l| l.contains("differ")).collect::<Vec<_>>().join("\n"));

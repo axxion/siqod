@@ -1287,6 +1287,7 @@ vulkan.Draw{pipeline:p,vertex:vertex,index:none,index32:false,count:count,instan
 /// A sampler (`gpu.SamplerDesc`: filters, addressing, the level range).
 pub struct Sampler{
 handle:U64
+desc:gpu.SamplerDesc
 }
 /// What a bind group entry holds.
 pub enum Bound{
@@ -1300,6 +1301,8 @@ handle:U64
 pool:U64
 layout:U64
 images:List[vulkan.Image]
+// The nearest samplers the group made for its filtering ones when it holds a 32-bit float texture (`create_bind_group`); destroyed with it.
+twins:List[U64]
 }
 /// Whether the SPIR-V module `spv` writes the fragment depth: it decorates a variable `BuiltIn FragDepth` (`siq shader` writes that, with `DepthReplacing`, for a stage that returns `gpu.color_depth`).
 pub fn module_writes_frag_depth(spv:Bytes)->Bool{
@@ -2594,11 +2597,62 @@ return err(vulkan.fail("VK050","vkCreateDescriptorSetLayout gave {vulkan.result_
 ok(h)
 }
 }
-/// A bind group: a set of the layout `entries` with the resources `res` (one for each entry, in order, of the kind the entry says).
+/// A bind group: a set of the layout `entries` with the resources `res` (one for each entry, in order, of the kind the entry says). A 32-bit float texture (`R32F`, `Rg32F`, `Rgba32F`) is not filterable
+/// (`gpu.soft` reads it at the nearest texel of the nearest level whatever the sampler says, and a device may not offer linear filtering of the format): a group that holds one reads it through a nearest
+/// twin of each of its filtering samplers (made here, destroyed with the group); the pairing of a texture and a sampler is only in the shader, so a group that holds a 32-bit float texture, a texture of
+/// another kind and a filtering sampler is refused (`VK055`: put them in separate groups).
 pub fn create_bind_group(self,entries:List[gpu.LayoutEntry],res:List[vulkan.Bound])->Res[vulkan.BindGroup,gpu.Err]!gpu{
 unsafe{
 if entries.len()!=res.len(){
 return err(vulkan.fail("VK051","a bind group of {entries.len()} entries was given {res.len()} resources"))
+}
+var has32=false
+var other=false
+for r in res{
+match r{
+Tex(t)=>{
+if t.format==gpu.Format.R32F or t.format==gpu.Format.Rg32F or t.format==gpu.Format.Rgba32F{
+has32=true
+}else{
+other=true
+}
+}
+_=>{}
+}
+}
+var shandle:List[U64]=[]
+var twins:List[U64]=[]
+for r in res{
+match r{
+Smp(sm)=>{
+let d0=sm.desc
+let filtering=d0.compare.is_none()and(d0.mag==gpu.Filter.Linear or d0.min==gpu.Filter.Linear or d0.mip==gpu.Filter.Linear)
+if has32 and filtering{
+if other{
+for t in twins{
+self.destroy_handle("vkDestroySampler",t)
+}
+return err(vulkan.fail("VK055","a bind group holds a 32-bit float texture, a texture of another kind and a filtering sampler: a 32-bit float texture is read at the nearest texel (it is not filterable), and which texture the sampler serves is only in the shader; put the float texture in a group of its own"))
+}
+let nd=gpu.SamplerDesc{address_u:d0.address_u,address_v:d0.address_v,mag:gpu.Filter.Nearest,min:gpu.Filter.Nearest,mip:gpu.Filter.Nearest,lod_min:d0.lod_min,lod_max:d0.lod_max,compare:d0.compare,label:d0.label}
+match self.create_sampler(nd){
+ok(tw)=>{
+twins.push(tw.handle)
+shandle.push(tw.handle)
+}
+err(e)=>{
+for t in twins{
+self.destroy_handle("vkDestroySampler",t)
+}
+return err(e)
+}
+}
+}else{
+shandle.push(sm.handle)
+}
+}
+_=>shandle.push(0)
+}
 }
 let nul:Ptr[U8]=Ptr.null()
 let layout=self.make_set_layout(entries)?
@@ -2650,8 +2704,8 @@ sampled.push(t)
 imgs.offset(i).write(vulkan.DescImage{sampler:0,view:t.view,layout:5})
 writes.offset(i).write(vulkan.SetWrite{stype:35,next:nul,set:set,binding:e.binding.to[U32](),element:0,count:1,kind:kind,images:Ptr.from_addr(imgs.offset(i).addr()),buffers:nul,texel_views:nul})
 }
-Smp(s)=>{
-imgs.offset(i).write(vulkan.DescImage{sampler:s.handle,view:0,layout:0})
+Smp(_)=>{
+imgs.offset(i).write(vulkan.DescImage{sampler:shandle[i],view:0,layout:0})
 writes.offset(i).write(vulkan.SetWrite{stype:35,next:nul,set:set,binding:e.binding.to[U32](),element:0,count:1,kind:kind,images:Ptr.from_addr(imgs.offset(i).addr()),buffers:nul,texel_views:nul})
 }
 }
@@ -2660,10 +2714,13 @@ vkc_update_sets(self.f("vkUpdateDescriptorSets")?,self.dev,entries.len().to[U32]
 writes.free()
 bufs.free()
 imgs.free()
-ok(vulkan.BindGroup{handle:set,pool:pool,layout:layout,images:sampled})
+ok(vulkan.BindGroup{handle:set,pool:pool,layout:layout,images:sampled,twins:twins})
 }
 }
 pub fn destroy_bind_group(self,g:vulkan.BindGroup)!gpu{
+for t in g.twins{
+self.destroy_handle("vkDestroySampler",t)
+}
 self.destroy_handle("vkDestroyDescriptorPool",g.pool)
 self.destroy_handle("vkDestroyDescriptorSetLayout",g.layout)
 }
@@ -2695,7 +2752,7 @@ out.free()
 if r!=0{
 return err(vulkan.fail("VK052","vkCreateSampler gave {vulkan.result_name(r.to[Int]())}"))
 }
-ok(vulkan.Sampler{handle:h})
+ok(vulkan.Sampler{handle:h,desc:d})
 }
 }
 pub fn destroy_sampler(self,s:vulkan.Sampler)!gpu{
