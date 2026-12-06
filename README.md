@@ -1,6 +1,6 @@
 # Siqod
 
-Siqod is an AI-first systems language: a language meant to be written by code generators and read by people, with a compiler that doubles as a tool for the generator. It compiles ahead of time with its own backend and linker, and `siq` is one self-contained binary with no external toolchain (no C compiler, no LLVM, no system linker).
+Siqod is an AI-first systems language: a language meant to be written and read by code generators (AI models), not by people, with a compiler that doubles as a tool for the generator. It compiles ahead of time with its own backend and linker, and `siq` is one self-contained binary with no external toolchain (no C compiler, no LLVM, no system linker).
 
 ## Design in brief
 
