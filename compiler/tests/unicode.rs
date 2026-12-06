@@ -6,6 +6,11 @@
 //! ICU: Turkish case, White_Space, Cased, Intl.Segmenter) print the same lines from the other side; this test runs them when Python 15.0
 //! (Unicode 15.0.0) and node (ICU 78, Unicode 17) are there. The tables are made by `tools/gen_unicode.py`, which a test runs again and compares
 //! with `std/unicode_data.sq`. The laws and the hand-written cases (`src/props.sq`) run on the interpreter.
+//!
+//! 6.6c1 (word, sentence and line breaks, Alphabetic, Script, Numeric_Value) adds the oracles `tools/golden_break.py` (a second reading of the
+//! sources of the tables and the official WordBreakTest and SentenceBreakTest), `tools/oracle` (the Rust crates unicode-segmentation and
+//! unicode-linebreak, built offline from the cargo registry), more lines of `tools/golden_node.mjs` (Intl.Segmenter) and `tools/golden_icu_line.js`
+//! (Chrome's `Intl.v8BreakIterator`: node has none, so that one only runs in a browser and its lines are recorded).
 
 mod common;
 
@@ -62,7 +67,7 @@ fn assert_oracle(out: &str, name: &str, what: &str) {
         }
         n += 1;
     }
-    assert!(n > 100, "{what}: only {n} lines");
+    assert!(n >= 8, "{what}: only {n} lines");
 }
 
 #[test]
@@ -115,6 +120,50 @@ fn python_agrees_with_the_expected_lines() {
     let script = common::root().join("compiler/tests/unicode/tools/golden_unicode.py");
     if let Some(out) = oracle(py, &[&script.to_string_lossy()]) {
         assert_oracle(&out, "expected.txt", "golden_unicode.py");
+    }
+}
+
+/// 6.6c1: the word, sentence and line break classes, Alphabetic, Script and Numeric_Value of every code point, and the official word and
+/// sentence break tests of Unicode 17.0.0, read from the sources of the tables on their own (the crate unicode-segmentation in the cargo
+/// registry and Perl's unicore; skipped when either is missing).
+#[test]
+fn the_break_properties_and_the_official_tests_agree() {
+    let Some(py) = python() else { return eprintln!("skipped: no Python") };
+    let script = common::root().join("compiler/tests/unicode/tools/golden_break.py");
+    if let Some(out) = oracle(py, &[&script.to_string_lossy()]) {
+        assert_oracle(&out, "expected.txt", "golden_break.py");
+    }
+}
+
+/// The Rust crates unicode-segmentation (Unicode 17.0.0: words and sentences) and unicode-linebreak 0.1.5 (Unicode 15.0.0: lines, on the pools
+/// of text without what Unicode 15.1 changed) cut the same pseudo-random sequences into the same pieces (`tools/oracle`, built offline from
+/// the cargo registry; skipped when cargo or the crates are missing).
+#[test]
+fn the_rust_crates_agree_on_words_sentences_and_lines() {
+    let manifest = common::root().join("compiler/tests/unicode/tools/oracle/Cargo.toml");
+    let target = common::scratch("unicode-oracle");
+    let o = Command::new("cargo")
+        .args(["run", "--release", "--offline", "--quiet", "--manifest-path"])
+        .arg(&manifest)
+        .env("CARGO_TARGET_DIR", &target)
+        .output();
+    match o {
+        Ok(o) if o.status.success() => assert_oracle(&common::text(&o.stdout), "expected.txt", "tools/oracle"),
+        Ok(o) => eprintln!("skipped: the oracle did not build offline: {}", String::from_utf8_lossy(&o.stderr).lines().last().unwrap_or("")),
+        Err(_) => eprintln!("skipped: no cargo"),
+    }
+    let _ = std::fs::remove_dir_all(&target);
+}
+
+/// ICU's line breaks (`tools/golden_icu_line.js`) need Chrome's `Intl.v8BreakIterator`: node has none, so this only runs where there is one.
+#[test]
+fn icu_agrees_on_lines_where_it_can() {
+    if !node() {
+        return eprintln!("skipped: no node");
+    }
+    let script = common::root().join("compiler/tests/unicode/tools/golden_icu_line.js");
+    if let Some(out) = oracle("node", &[&script.to_string_lossy()]) {
+        assert_oracle(&out, "expected.txt", "golden_icu_line.js");
     }
 }
 

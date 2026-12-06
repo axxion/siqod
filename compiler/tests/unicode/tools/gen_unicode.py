@@ -13,12 +13,17 @@ Sources (no file of the Unicode Character Database is read or downloaded):
   * node's `Intl.Segmenter` (ICU 78.3, Unicode 17.0) through probe_gcb.mjs: Grapheme_Cluster_Break, Extended_Pictographic and
     Indic_Conjunct_Break, since Python has none of them (each code point is classified by what the segmenter does with it next to
     an ordinary letter, a Hangul vowel, a virama and an emoji pair; the code points Unicode 15.0 leaves unassigned are included).
-The script stops with status 77 when one of the two is not the version above.
+  * 6.6c1: the word, sentence and line break classes, Alphabetic, Script and Numeric_Value come from files that are on the machine
+    already (the cargo registry's `unicode-segmentation` 1.13.3, Unicode 17.0.0, and Perl's `unicore`, 16.0.0): see gen_break.py.
+The script stops with status 77 when one of the sources is not the version above or is missing.
 """
 import os
 import subprocess
 import sys
 import unicodedata as ud
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import gen_break
 
 PY_VERSION = "15.0.0"
 NODE_ICU = "78.3 17.0"
@@ -280,6 +285,9 @@ def build():
     add("digits", "Start of each run of ten decimal digits: records of 4 digits.", t, n)
     t, n = width()
     add("width", "Display width 0, 1 or 2: records of 5 digits (start, width).", t, n)
+    bitems, script_names = gen_break.tables(enc)
+    for name, doc, text, count in bitems:
+        add(name, doc, text, count)
 
     out = []
     out.append("// The tables of `std.unicode` (6.6c), written by compiler/tests/unicode/tools/gen_unicode.py: do not edit; run the script.")
@@ -294,6 +302,22 @@ def build():
     out.append('/// The Unicode version of the grapheme tables.')
     out.append('pub fn grapheme_version()->Str{')
     out.append('"%s"' % NODE_ICU.split()[1])
+    out.append('}')
+    out.append('/// The Unicode version of the word, sentence and alphabetic tables.')
+    out.append('pub fn break_version()->Str{')
+    out.append('"%s"' % gen_break.CRATE_VERSION)
+    out.append('}')
+    out.append('/// The Unicode version of the line break, script and numeric value tables.')
+    out.append('pub fn line_version()->Str{')
+    out.append('"%s"' % gen_break.PERL_VERSION)
+    out.append('}')
+    out.append('/// The names of the line break classes, in the order of the values of `lb`.')
+    out.append('pub fn lb_names()->Str{')
+    out.append('"%s"' % " ".join(gen_break.LB_NAMES))
+    out.append('}')
+    out.append('/// The names of the scripts, in the order of the indexes in `script`.')
+    out.append('pub fn script_names()->Str{')
+    out.append('"%s"' % " ".join(script_names))
     out.append('}')
     out.append('/// The two-letter names of the general categories, in the order of the indexes in `cat`.')
     out.append('pub fn cat_names()->Str{')

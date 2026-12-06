@@ -80,3 +80,31 @@ blocks('graph1', (cp) => {
   if ((cp > 205743 && cp < 917504) || cp > 921599) return '-';
   return clusterSizes('a' + S(cp) + 'a') + clusterSizes(S(cp)) + clusterSizes('\u{915}\u{94D}' + S(cp)) + clusterSizes('\u{1F600}' + S(cp) + '\u{200D}\u{1F600}') + clusterSizes(S(cp) + '\u{1161}');
 }, false);
+// 6.6c1: word and sentence breaks. ICU (CLDR) does not join letters over a full stop, a colon and the like, so those code points are left out
+// of the lines (the official tests in golden_break.py and the Rust crate in tools/oracle cover them).
+const wseg = new Intl.Segmenter('en', { granularity: 'word' });
+const sseg = new Intl.Segmenter('en', { granularity: 'sentence' });
+const sizesOf = (sg, s) => {
+  let out = '';
+  for (const g of sg.segment(s)) out += [...g.segment].length + ',';
+  return out;
+};
+const wExc = (cp) => cp === 46 || cp === 58 || cp === 8228 || cp === 65043 || cp === 65106 || cp === 65109 || cp === 65294 || cp === 65306 || cp === 65438 || cp === 65439 ||
+  /^[\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Tai_Le}\p{Script=New_Tai_Lue}\p{Script=Tai_Tham}\p{Script=Tai_Viet}\p{Script=Ahom}]$/u.test(String.fromCodePoint(cp));
+const noData = (cp) => (cp > 205743 && cp < 917504) || cp > 921599;
+blocks('wctx', (cp) => {
+  if (noData(cp) || wExc(cp)) return '';
+  const x = S(cp);
+  const w = (s) => sizesOf(wseg, s);
+  return w('a' + x + 'a') + w(x + '1') + w('1' + x + '1') + w('\u{5d0}' + x + '\u{5d0}') + w('\u{30a2}' + x + '\u{30a2}') + w(x + ' ');
+}, true);
+blocks('sctx', (cp) => {
+  if (noData(cp)) return '';
+  const x = S(cp);
+  const s = (t) => sizesOf(sseg, t);
+  return s('a' + x + ' A') + '/' + s('1' + x + '1') + '/' + s('A' + x + 'B') + '/' + s(x + '\u{22} a') + '/' + s('a. ' + x + 'b');
+}, false);
+const wnpool = pool('61,62,5D0,5D1,E9,31,32,20,2C,27,22,5F,2D,30A2,30A4,301,200D,1F1E6-1F1E9,AD,D,A,B,85,1F600,2019,3B,FF0C,2018,2F,203F,66C,66B,2044,B7,2D0');
+seqs('sword_n', nseq, nseq / 4, (i) => seqOf(wnpool, 17000 + i, 10), (s) => sizesOf(wseg, s));
+const spool = pool('61,62,41,42,31,32,2E,3F,21,20,22,27,29,28,2C,3A,D,A,85,2029,301,AD,5D0,3002,FF0E,2026,AB,BB,2018,2019,203C,E9,C9,2D,3B,55B,2024,A0,3000,1680,5F,2E2E,589,61C,200B');
+seqs('ssent', nseq, nseq / 4, (i) => seqOf(spool, 19000 + i, 12), (s) => sizesOf(sseg, s));
