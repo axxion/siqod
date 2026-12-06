@@ -73,6 +73,7 @@ fn a_vulkan_device_opens_and_its_queue_works_or_the_machine_has_none() {
         assert!(out.lines().any(|l| l.starts_with("fill 16 floats: 0 of 64 bytes differ from gpu.soft")), "fill missing: {out}");
         // 5.9g2d2: `Bool`, arrays and nested structs in a uniform block (std140) and in storage blocks (std430): the 192 bytes of the output equal `gpu.soft`'s, and the stage wrote them.
         assert!(out.lines().any(|l| l.starts_with("blocks Item 2 x 96 bytes: 0 of 192 bytes differ from gpu.soft")), "blocks missing: {out}");
+        assert!(out.lines().any(|l| l.starts_with("rev 2 arrays of 4 floats: 0 of 32 bytes differ from gpu.soft")), "rev missing: {out}");
         // 5.9g2d2: workgroup memory and the barrier: 16 workgroups reduce 1000 integers to the sum the CPU gets (the words equal `gpu.soft`'s, whose invocations are tasks that meet at the barrier), and cells
         // that hold a struct are read after the barrier from the neighbour.
         assert!(out.lines().any(|l| l.starts_with("reduce 1000 numbers by 16 workgroups: 0 of 64 bytes differ from gpu.soft; the sum is 199500, the CPU's 199500")), "reduce missing: {out}");

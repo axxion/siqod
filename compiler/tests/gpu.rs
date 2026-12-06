@@ -564,6 +564,54 @@ fn the_validator_refuses_damaged_blocks() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 5.9g2d2: the checker and the adapter the compiler writes accept exactly the same types in a block: for each `T` below the stage `k` over a `mut gpu.Storage[T]` and a `gpu.Uniform[T]`
+/// is a right entry point and `k_soft` exists (a program that names it checks), and for the types a block cannot hold the checker refuses the stage (`E0498`) and no adapter is written.
+#[test]
+fn the_checker_and_the_adapter_accept_the_same_types_in_a_block() {
+    let dir = package("gpu-adapter-types");
+    let check = |tag: &str, decls: &str, ty: &str| -> (i32, String) {
+        let file = format!("src/{tag}.sq");
+        let text = format!("{decls}
+struct CIn {{
+    @builtin(global_invocation_id) gid: (Int, Int, Int)
+}}
+@shader(compute, 1, 1, 1)
+fn k(i: CIn, @group(0) @binding(0) u: gpu.Uniform[{ty}], @group(0) @binding(1) mut s: gpu.Storage[{ty}]) {{
+}}
+pub fn adapter() -> |gpu.ComputeIn, gpu.Binds| -> List[gpu.Poke] {{
+    k_soft
+}}
+");
+        std::fs::write(dir.join(&file), text).unwrap();
+        let o = common::siq_in(&dir, &["check", &file]);
+        (o.status, format!("{}{}", o.stdout, o.stderr))
+    };
+    let pair = "struct Pair { a: F32, b: F32 }
+";
+    for (tag, decls, ty) in [
+        ("t_bool", "", "Bool"),
+        ("t_vec3s", "", "Array[gpu.Vec3, 2]"),
+        ("t_mats", "", "Array[gpu.Mat4, 2]"),
+        ("t_grid", "", "Array[Array[F32, 2], 3]"),
+        ("t_nested", "struct Outer { p: Pair, f: F32, q: Pair, b: Bool }
+struct Pair { a: F32, b: F32 }
+", "Outer"),
+        ("t_structs", "struct Row { ps: Array[Pair, 3], n: Int, ok: Bool }
+struct Pair { a: gpu.Vec2, b: Int }
+", "Row"),
+        ("t_edge", pair, "Array[Pair, 128]"),
+    ] {
+        let (s, t) = check(tag, decls, ty);
+        assert_eq!((s, t.trim()), (0, "ok"), "{tag}: {t}");
+    }
+    // 256 scalars are the most (`Array[F32, 257]`), a list or a string is no block member, an empty struct is none.
+    for (tag, decls, ty) in [("t_big", "", "Array[F32, 257]"), ("t_list", "struct L { xs: List[F32] }\n", "L"), ("t_empty", "struct E {}\n", "E"), ("t_float", "", "Float")] {
+        let (s, t) = check(tag, decls, ty);
+        assert!(s != 0 && t.contains("E0498"), "{tag}: {t}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 5.9g2d2: the layout rules of std140 and std430 for `Bool`, arrays and nested structs: the module of `tests/gpu/src/blocks.sq` (one `Item` as a uniform block and as two storage
 /// blocks, offsets and strides worked out by hand in that file) is valid as written, and damaged copies are refused by the validator and by Khronos' `spirv-val` where it is installed.
 #[test]
