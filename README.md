@@ -2,18 +2,6 @@
 
 Siqod is an AI-first systems language: a language meant to be written by code generators and read by people, with a compiler that doubles as a tool for the generator. It compiles ahead of time with its own backend and linker, and `siq` is one self-contained binary with no external toolchain (no C compiler, no LLVM, no system linker).
 
-```siqod
-/// Reads a user from disk.
-pub fn load_user(id: Int) -> Res[User, LoadErr] !fs
-    requires id > 0
-{
-    let text = fs.read_text("users/{id}.json")?
-    ok(json.decode[User](text)?)
-}
-```
-
-The signature says what a caller needs: the result can fail with `LoadErr`, the function touches the file system and nothing else, and `id` must be positive.
-
 ## Design in brief
 
 Details and the reason for each rule are in [docs/design.md](docs/design.md).
