@@ -2830,7 +2830,7 @@ a.lea(R9,x64.mem_data(arena))
 a.alu_rr(x64.ALU_ADD,B64,RAX,R9)
 }
 pub fn macos_imports()->List[Str]{
-["read","write","open","close","fstat","mmap","munmap","access","mkdir","rmdir","unlink","nanosleep","clock_gettime","_exit","dup","fdopendir","readdir","closedir","__error","sigaltstack","sigaction","syslog","rename","stat","fsync","readlink"]
+["read","write","open","close","fstat","mmap","munmap","access","mkdir","rmdir","unlink","nanosleep","clock_gettime","_exit","dup","fdopendir","readdir","closedir","__error","sigaltstack","sigaction","syslog","rename","stat","fsync","readlink","sched_yield"]
 }
 pub fn mac(name:Str)->x64.Mem{
 let names=macos_imports()
@@ -3104,7 +3104,7 @@ let int=a.new_label()
 let long=a.new_label()
 let out=a.new_label()
 // Calls that return the result of the C function: (Linux number, function, int result).
-let direct=[(0,"read",false),(1,"write",false),(3,"close",true),(21,"access",true),(83,"mkdir",true),(84,"rmdir",true),(35,"nanosleep",true),(82,"rename",true),(74,"fsync",true),(89,"readlink",false)]
+let direct=[(0,"read",false),(1,"write",false),(3,"close",true),(21,"access",true),(83,"mkdir",true),(84,"rmdir",true),(35,"nanosleep",true),(24,"sched_yield",true),(82,"rename",true),(74,"fsync",true),(89,"readlink",false)]
 var cases:List[(Int,Int)]=[]
 for n in[2,5,9,11,25,87,217,228,231,4]{
 cases.push((n,a.new_label()))
@@ -3341,6 +3341,12 @@ a.alu_ri(x64.ALU_CMP,B64,RAX,-1)
 a.jcc(x64.CC_NE,out)
 a.call_m(mac("__error"))
 a.load_signed(B32,RAX,x64.mem_base(RAX,0))
+// EAGAIN is 35 on macOS, 11 on Linux (where the runtime waits and tries again).
+let not_again=a.new_label()
+a.alu_ri(x64.ALU_CMP,B64,RAX,35)
+a.jcc(x64.CC_NE,not_again)
+a.mov_ri(RAX,11)
+a.bind(not_again)
 a.unary(x64.UN_NEG,B64,RAX)
 a.bind(out)
 a.lea(RSP,x64.mem_base(RBP,-8*saved.len()))
@@ -3647,12 +3653,50 @@ a.mov_ri(RAX,0)
 a.ret()
 a.bind(done)
 }
-fn write_str(mut a:x64.Asm,ptr:Int){a.load(B64,RCX,x64.mem_base(RSP,48))
-a.lea(RDX,x64.mem_base(ptr,16))
-a.load(B64,R8,x64.mem_base(ptr,8))
+// Write every byte of the string object at `ptr` to the handle at [rsp+48] (the caller's frame): `WriteFile` again for what a
+// write left over (a pipe that is full answers with fewer bytes, or none: a `Sleep` of a millisecond, then again); a failure
+// (the reader has gone: ERROR_BROKEN_PIPE, ERROR_NO_DATA) gives up. Keeps the registers `WriteFile` keeps; the cursor and the
+// count left live in 16 bytes of a frame of its own.
+fn write_str(mut a:x64.Asm,ptr:Int){
+let top=a.new_label()
+let wait=a.new_label()
+let done=a.new_label()
+a.alu_ri(x64.ALU_SUB,B64,RSP,64)
+a.load(B64,R10,x64.mem_base(ptr,8))
+a.lea(R11,x64.mem_base(ptr,16))
+a.store(B64,x64.mem_base(RSP,48),R11)
+a.store(B64,x64.mem_base(RSP,56),R10)
+a.bind(top)
+a.load(B64,R8,x64.mem_base(RSP,56))
+a.test_rr(B64,R8,R8)
+a.jcc(x64.CC_LE,done)
+a.mov_ri(R11,1<<30)
+a.alu_rr(x64.ALU_CMP,B64,R8,R11)
+a.cmov(x64.CC_A,B64,R8,R11)
+a.load(B64,RCX,x64.mem_base(RSP,64+48))
+a.load(B64,RDX,x64.mem_base(RSP,48))
 a.lea(R9,x64.mem_base(RSP,40))
+a.store_imm(B64,x64.mem_base(RSP,40),0)
 a.store_imm(B64,x64.mem_base(RSP,32),0)
 a.call_m(x64.Mem.MSym(WRITE_FILE))
+a.test_rr(B32,RAX,RAX)
+a.jcc(x64.CC_E,done)
+a.load(B32,RAX,x64.mem_base(RSP,40))
+a.test_rr(B64,RAX,RAX)
+a.jcc(x64.CC_E,wait)
+a.load(B64,RCX,x64.mem_base(RSP,48))
+a.alu_rr(x64.ALU_ADD,B64,RCX,RAX)
+a.store(B64,x64.mem_base(RSP,48),RCX)
+a.load(B64,RCX,x64.mem_base(RSP,56))
+a.alu_rr(x64.ALU_SUB,B64,RCX,RAX)
+a.store(B64,x64.mem_base(RSP,56),RCX)
+a.jmp(top)
+a.bind(wait)
+a.mov_ri(RCX,1)
+a.call_m(x64.Mem.MSym(import_index("Sleep")))
+a.jmp(top)
+a.bind(done)
+a.alu_ri(x64.ALU_ADD,B64,RSP,64)
 }
 fn std_handle(mut a:x64.Asm,which:Int){
 a.mov_ri(RCX,which)
