@@ -8,6 +8,7 @@
 use std.zstd
 use std.hash
 use pkg.zstd_vectors
+use pkg.zstd_dict_vectors
 fn unhex(s:Str)->Bytes{
 let b=s.to_bytes()
 var xs:List[Int]=List.with_capacity(b.len()/2)
@@ -158,6 +159,108 @@ line+="{hash.xxh64(s).hex()} "
 print("xxh64 {line}")
 print("xxh64 seed {hash.xxh64_bytes("abc".to_bytes(),0).hex()} {hash.xxh64_bytes("abc".to_bytes(),1).hex()}")
 }
+fn dict_of(name:Str)->Bytes{
+for d in zstd_dict_vectors.dicts(){
+if d.0==name{
+return unhex(d.1)
+}
+}
+Bytes.of([])
+}
+// Frames made with a dictionary (by the `zstd` command line of libzstd: a dictionary trained on records of JSON, one with another id, and a raw content
+// dictionary), decoded with `decompress_with` to the length, CRC-32 and SHA-256 libzstd was given.
+fn run_dicts(){
+for f in zstd_dict_vectors.frames(){
+let dict=dict_of(f.1)
+let data=unhex(f.2)
+match zstd.decompress_with(data,1<<30,dict){
+ok(b)=>{
+check(b.len()==f.3,"{f.0}: {b.len()} bytes, want {f.3}")
+let crc=hash.crc32_bytes(b).hex().zfill(8)
+check(crc==f.4,"{f.0}: the CRC-32 is {crc}, not {f.4}")
+let sha=if f.5==""{""}else{hash.sha256_bytes(b).hex()}
+check(sha==f.5,"{f.0}: the SHA-256 differs")
+print("dict {f.0}: {data.len()} bytes make {b.len()} {crc}")
+}
+err(e)=>{
+print("dict {f.0}: {e.show()}")
+panic("a frame libzstd made with a dictionary was refused")
+}
+}
+}
+print("dict ids {zstd.dict_id(dict_of("A"))} {zstd.dict_id(dict_of("B"))} {zstd.dict_id(dict_of("R"))} {zstd.dict_id(Bytes.of([]))}")
+}
+// The same frames with no dictionary, with another one and with the content only; the bound, and every cut of a frame.
+fn run_dict_misuse(){
+var none_line=""
+var wrong_line=""
+for f in zstd_dict_vectors.frames(){
+let data=unhex(f.2)
+let plain=zstd.decompress(data,1<<30)
+check(plain.is_err(),"{f.0}: read with no dictionary")
+none_line+="{res_text(plain)[0..12]} "
+if f.1=="A"{
+let other=zstd.decompress_with(data,1<<30,dict_of("B"))
+check(other.is_err(),"{f.0}: read with the wrong dictionary")
+wrong_line+="{res_text(other)[0..12]} "
+}
+if f.1=="B"{
+let other=zstd.decompress_with(data,1<<30,dict_of("A"))
+check(other.is_err(),"{f.0}: read with the wrong dictionary")
+wrong_line+="{res_text(other)[0..12]} "
+}
+}
+print("no dictionary {none_line}")
+print("wrong dictionary {wrong_line}")
+let a=unhex(zstd_dict_vectors.frames()[0].2)
+print("wrong id {res_text(zstd.decompress_with(a,1<<30,dict_of("B")))}")
+print("raw for an id {res_text(zstd.decompress_with(a,1<<30,dict_of("R")))}")
+print("no id with {res_text(zstd.decompress_with(a,1<<30,Bytes.of([])))}")
+var bounds=""
+var cut_errs=0
+for f in zstd_dict_vectors.frames(){
+if f.3<=20000{
+let data=unhex(f.2)
+let dict=dict_of(f.1)
+check(zstd.decompress_with(data,f.3,dict).is_ok(),"{f.0}: max = length")
+check(zstd.decompress_with(data,f.3-1,dict)==err(zstd.Err.TooLarge(f.3-1)),"{f.0}: max = length - 1")
+bounds+="{f.3} "
+var cuts=(0..40).map(|i|i*data.len()/40)
+cuts.push(data.len()-1)
+cuts.push(data.len()-5)
+for c in cuts{
+check(zstd.decompress_with(data.slice(0,c),1<<30,dict).is_err(),"{f.0}: the prefix of {c} bytes is read")
+cut_errs+=1
+}
+}
+}
+print("dict bounds {bounds}, {cut_errs} cut frames refused")
+}
+// Dictionaries that are not valid, and every cut of a good one: the answer is `ok` or an error and never a trap.
+fn run_bad_dicts(){
+let a=unhex(zstd_dict_vectors.frames()[0].2)
+for h in[("only the magic","37a430ec"),("magic and id","37a430ec01000000"),("magic, id, a table that is not","37a430ec01000000ffffffffffffffffffffffff"),("zeros","37a430ec0100000000000000000000000000000000"),("raw, empty",""),("raw, one byte","41")]{
+let r=zstd.decompress_with(a,1<<30,unhex(h.1))
+check(r.is_err(),"{h.0} is read")
+print("dict {h.0}: {res_text(r)}")
+}
+let adict=dict_of("A")
+var oks=0
+var errs=0
+var digest=""
+var c=0
+while c<adict.len(){
+match zstd.decompress_with(a,1<<30,adict.slice(0,c)){
+ok(_)=>oks+=1
+err(e)=>{
+errs+=1
+digest=hash.sha256(digest+e.show())[0..8]
+}
+}
+c+=7
+}
+print("dict cuts {oks} ok, {errs} errors, digest {digest}")
+}
 fn main(){
 run_vectors()
 run_bounds()
@@ -165,4 +268,7 @@ run_prefixes()
 run_damage()
 run_hostile()
 run_xxh64()
+run_dicts()
+run_dict_misuse()
+run_bad_dicts()
 }

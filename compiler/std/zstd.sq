@@ -378,6 +378,35 @@ return err(zstd.Err.Bad(p,"more than 255 Huffman weights"))
 }
 ok(out)
 }
+// The Huffman table described at `from` of `d` (a byte that says how the weights are written, then the weights) with the section ending at `stop`:
+// the table and the offset after the description. `at` is the offset an error is reported at.
+fn huff_read(d:Bytes,from0:Int,stop:Int,at:Int)->Res[(zstd.Huff,Int),zstd.Err]{
+var from=from0
+if from>=stop{
+return err(zstd.Err.Truncated)
+}
+let hb=d[from]
+var weights:List[Int]=[]
+if hb<128{
+if hb==0 or hb>stop-from-1{
+return err(zstd.Err.Bad(from,"the Huffman weights have {hb} bytes and the literals {stop-from-1}"))
+}
+weights=zstd.huff_weights_fse(d,from+1,from+1+hb)?
+from+=1+hb
+}else{
+let n=hb-127
+let bytes=(n+1)/2
+if bytes>stop-from-1{
+return err(zstd.Err.Truncated)
+}
+for i in 0..n{
+let x=d[from+1+i/2]
+weights.push(if i%2==0{x>>4}else{x&15})
+}
+from+=1+bytes
+}
+ok((zstd.huff_build(weights,at)?,from))
+}
 // `count` symbols from the stream `lo` to `hi` of `data` into `out` from `at` on. The bits are kept in locals: `acc` holds `n` bits (the next one at the
 // bit `n - 1`, what is above is not looked at), a refill loads bytes downward and, past the start of the stream, zeros (`idx` goes below `lo`), so a
 // read never lacks bits: the stream was short exactly when more bits were taken than it had, which is what `n` against the zeros loaded says.
@@ -430,11 +459,22 @@ dbuf:Buf[U8]
 pll:zstd.Fse
 pof:zstd.Fse
 pml:zstd.Fse
+dict:Opt[zstd.Dict]
 out:Buf[U8]
 outlen:Int
 limit:Int
+maxv:Int
 fstart:Int
+fbase:Int
 window:Int
+block_max:Int
+cks:Bool
+fcs:Int
+fp0:Int
+sw:Buf[U8]
+swlen:Int
+swlimit:Int
+swon:Bool
 lits:Buf[U8]
 litlen:Int
 huff:Opt[zstd.Huff]
@@ -544,30 +584,9 @@ return err(zstd.Err.Truncated)
 let stop=p+comp
 var from=p
 if kind==2{
-if from>=stop{
-return err(zstd.Err.Truncated)
-}
-let hb=d[from]
-var weights:List[Int]=[]
-if hb<128{
-if hb==0 or hb>stop-from-1{
-return err(zstd.Err.Bad(from,"the Huffman weights have {hb} bytes and the literals {stop-from-1}"))
-}
-weights=zstd.huff_weights_fse(d,from+1,from+1+hb)?
-from+=1+hb
-}else{
-let n=hb-127
-let bytes=(n+1)/2
-if bytes>stop-from-1{
-return err(zstd.Err.Truncated)
-}
-for i in 0..n{
-let x=d[from+1+i/2]
-weights.push(if i%2==0{x>>4}else{x&15})
-}
-from+=1+bytes
-}
-self.huff=some(zstd.huff_build(weights,p)?)
+let(table,next)=zstd.huff_read(d,from,stop,p)?
+self.huff=some(table)
+from=next
 }
 let h=match self.huff{
 some(h)=>h
@@ -659,7 +678,7 @@ return err(zstd.Err.Bad(p,"bytes after a sequences section with no sequences"))
 }
 let nl=self.litlen
 if nl>max_cap-self.outlen{
-return err(zstd.Err.TooLarge(self.limit))
+return err(zstd.Err.TooLarge(self.maxv))
 }
 self.room(nl)
 self.out.copy_from(self.outlen,self.lits,0,nl)
@@ -730,6 +749,7 @@ var rep2=self.rep2
 let nlits=self.litlen
 let window=self.window
 let fstart=self.fstart
+let fbase=self.fbase
 for i in 0..nseq{
 let le=lt[ls]
 let oe=ot[os]
@@ -846,12 +866,12 @@ if ll>nlits-lp{
 return err(zstd.Err.Bad(p3,"a sequence takes more literals than the block has"))
 }
 if ll+ml>max_cap-ol{
-return err(zstd.Err.TooLarge(self.limit))
+return err(zstd.Err.TooLarge(self.maxv))
 }
 if ll+ml>block_cap-ol{
 return err(zstd.Err.Bad(p3,"a block that makes more bytes than a block may"))
 }
-if off>ol+ll-fstart or off>window{
+if off>ol+ll-fstart or(off>window and off<=ol+ll-fbase){
 return err(zstd.Err.Bad(p3,"a match that starts {off} bytes back, before the start of the data or the window"))
 }
 if ol+ll+ml+16>self.out.len(){
@@ -913,7 +933,7 @@ self.rep2=rep2
 self.outlen=ol
 let rest=self.litlen-lp
 if rest>max_cap-self.outlen{
-return err(zstd.Err.TooLarge(self.limit))
+return err(zstd.Err.TooLarge(self.maxv))
 }
 if rest>block_cap-self.outlen{
 return err(zstd.Err.Bad(p3,"a block that makes more bytes than a block may"))
@@ -923,8 +943,10 @@ self.out.copy_from(self.outlen,self.lits,lp,lp+rest)
 self.outlen+=rest
 ok(())
 }
-// One frame at `p0` (a zstd frame or a skippable frame): the offset after it.
-fn frame(mut self,p0:Int)->Res[Int,zstd.Err]{
+// The header of the frame at `p0` and the state it sets up: the offset of the first block and whether it was a frame (a skippable frame is skipped
+// here, and made nothing). A frame that has a dictionary is made in a buffer of its own that starts with the dictionary's content (so a match can
+// reach back into it), and `close` appends what it made to the output.
+fn open(mut self,p0:Int)->Res[(Int,Bool),zstd.Err]{
 let d=self.data
 let n=d.len()
 var p=p0
@@ -940,7 +962,7 @@ let size=zstd.le(d,p+4,4)
 if size>n-p-8{
 return err(zstd.Err.Truncated)
 }
-return ok(p+8+size)
+return ok((p+8+size,false))
 }
 if magic!=4247762216{
 return err(zstd.Err.Bad(p,"not a zstd frame: the magic number is {magic.hex()}"))
@@ -974,8 +996,17 @@ return err(zstd.Err.Truncated)
 }
 let dict_id=zstd.le(d,p,dsize)
 p+=dsize
+match self.dict{
+some(dd)=>{
+if dict_id!=0 and dict_id!=dd.id{
+return err(zstd.Err.Unsupported("the frame needs the dictionary {dict_id} and the dictionary given is {dd.id}"))
+}
+}
+none=>{
 if dict_id!=0{
 return err(zstd.Err.Unsupported("the frame needs the dictionary {dict_id}"))
+}
+}
 }
 let fsize=if fcs_flag==0{if single==1{1}else{0}}else if fcs_flag==1{2}else if fcs_flag==2{4}else{8}
 if fsize>n-p{
@@ -989,18 +1020,19 @@ fcs+=256
 }
 p+=fsize
 if fcs<0 or fcs>self.limit-self.outlen{
-return err(zstd.Err.TooLarge(self.limit))
+return err(zstd.Err.TooLarge(self.maxv))
 }
 }
 if single==1{
 window=fcs
 }
-let block_max=if window<zstd.MAX_BLOCK{window}else{zstd.MAX_BLOCK}
-self.fstart=self.outlen
+self.block_max=if window<zstd.MAX_BLOCK{window}else{zstd.MAX_BLOCK}
 self.window=window
-if fcs>0{
-self.reserve(fcs)
-}
+self.cks=checksum==1
+self.fcs=fcs
+self.fp0=p0
+self.fstart=self.outlen
+self.fbase=self.outlen
 self.huff=none
 self.ll=none
 self.of=none
@@ -1008,7 +1040,42 @@ self.ml=none
 self.rep0=1
 self.rep1=4
 self.rep2=8
-loop{
+match self.dict{
+some(dd)=>{
+self.huff=dd.huff
+self.ll=dd.ll
+self.of=dd.of
+self.ml=dd.ml
+self.rep0=dd.r0
+self.rep1=dd.r1
+self.rep2=dd.r2
+let dl=dd.content.len()
+if dl>0{
+self.sw=self.out
+self.swlen=self.outlen
+self.swlimit=self.limit
+var w:Buf[U8]=Buf.new(dl+16)
+w.copy_from(0,dd.content,0,dl)
+self.out=w
+self.outlen=dl
+self.limit=self.limit-self.swlen+dl
+self.fstart=0
+self.fbase=dl
+self.swon=true
+}
+}
+none=>{}
+}
+if fcs>0{
+self.reserve(fcs)
+}
+ok((p,true))
+}
+// The block at `p0`: the offset after it and whether it was the last of its frame.
+fn block(mut self,p0:Int)->Res[(Int,Bool),zstd.Err]{
+let d=self.data
+let n=d.len()
+var p=p0
 if 3>n-p{
 return err(zstd.Err.Truncated)
 }
@@ -1018,6 +1085,7 @@ let last=h&1
 let kind=(h>>1)&3
 let size=h>>3
 let room=self.limit-self.outlen
+let block_max=self.block_max
 if kind==0 or kind==2{
 if size>block_max{
 return err(zstd.Err.Bad(p-3,"a block of {size} bytes in a frame whose blocks have {block_max} at most"))
@@ -1028,7 +1096,7 @@ return err(zstd.Err.Truncated)
 }
 if kind==0{
 if size>room{
-return err(zstd.Err.TooLarge(self.limit))
+return err(zstd.Err.TooLarge(self.maxv))
 }
 self.room(size)
 self.out.copy_from(self.outlen,self.dbuf,p,p+size)
@@ -1042,7 +1110,7 @@ if p>=n{
 return err(zstd.Err.Truncated)
 }
 if size>room{
-return err(zstd.Err.TooLarge(self.limit))
+return err(zstd.Err.TooLarge(self.maxv))
 }
 self.room(size)
 let x=d[p].to[U8]()
@@ -1069,42 +1137,139 @@ p=end
 }else{
 return err(zstd.Err.Bad(p-3,"a block of the reserved type"))
 }
-if last==1{
-break
+ok((p,last==1))
 }
-}
-let made=self.outlen-self.fstart
-if checksum==1{
+// After the last block of the frame, at `p0`: the checksum, the content size, and the frame's bytes appended to the output when it was made apart.
+fn close(mut self,p0:Int)->Res[Int,zstd.Err]{
+let d=self.data
+let n=d.len()
+var p=p0
+let made=self.outlen-self.fbase
+if self.cks{
 if 4>n-p{
 return err(zstd.Err.Truncated)
 }
 let stored=zstd.le(d,p,4)
 p+=4
-let got=hash.xxh64_range(self.out.to_bytes(),self.fstart,self.outlen,0)&4294967295
+let got=hash.xxh64_range(self.out.to_bytes(),self.fbase,self.outlen,0)&4294967295
 if got!=stored{
 return err(zstd.Err.Checksum)
 }
 }
-if fcs>=0 and made!=fcs{
-return err(zstd.Err.Bad(p0,"the frame made {made} bytes and its header says {fcs}"))
+if self.fcs>=0 and made!=self.fcs{
+return err(zstd.Err.Bad(self.fp0,"the frame made {made} bytes and its header says {self.fcs}"))
+}
+if self.swon{
+let work=self.out
+self.out=self.sw
+self.sw=Buf.new(0)
+self.outlen=self.swlen
+self.limit=self.swlimit
+self.swon=false
+self.room(made)
+self.out.copy_from(self.outlen,work,self.fbase,self.fbase+made)
+self.outlen+=made
 }
 ok(p)
 }
+// One frame at `p0` (a zstd frame or a skippable frame): the offset after it.
+fn frame(mut self,p0:Int)->Res[Int,zstd.Err]{
+let(first,real)=self.open(p0)?
+if not real{
+return ok(first)
 }
-/// The bytes `data` stands for: every frame of it one after the other (skippable frames made no bytes), at most `max` bytes in all. `TooLarge` when a
-/// frame's header or a block says there would be more; `Unsupported` for a frame that needs a dictionary; `Checksum` when a frame's content
-/// checksum does not match; `Truncated` and `Bad(offset, why)` for data that is not zstd. Empty input is `Truncated`.
-pub fn decompress(data:Bytes,max:Int)->Res[Bytes,zstd.Err]{
+var p=first
+loop{
+let(next,last)=self.block(p)?
+p=next
+if last{
+break
+}
+}
+self.close(p)
+}
+}
+// ------------------------------------------------------------------------------------------- dictionaries
+/// What a dictionary holds: its id (0 for a raw content dictionary), the content that matches may point into, and (a dictionary in the zstd format) the
+/// Huffman table, the three FSE tables and the three repeated offsets that the first block of every frame starts from.
+struct Dict{
+id:Int
+content:Buf[U8]
+huff:Opt[zstd.Huff]
+ll:Opt[zstd.Fse]
+of:Opt[zstd.Fse]
+ml:Opt[zstd.Fse]
+r0:Int
+r1:Int
+r2:Int
+}
+const DICT_MAGIC:Int=3962610743
+// A dictionary in the zstd format (the magic `37 a4 30 ec`, the id, the Huffman table, the offset, match length and literal length tables, three
+// repeated offsets, the content), or else a raw content dictionary (any bytes).
+fn dict_load(dict:Bytes)->Res[zstd.Dict,zstd.Err]{
+let n=dict.len()
+if n<4 or zstd.le(dict,0,4)!=zstd.DICT_MAGIC{
+return ok(zstd.Dict{id:0,content:dict.to_buf(),huff:none,ll:none,of:none,ml:none,r0:1,r1:4,r2:8})
+}
+if n<8{
+return err(zstd.Err.Truncated)
+}
+let id=zstd.le(dict,4,4)
+let(h,p1)=zstd.huff_read(dict,8,n,8)?
+let(oft,p2)=zstd.fse_read(dict,p1,n,31,8,1)?
+let(mlt,p3)=zstd.fse_read(dict,p2,n,52,9,2)?
+let(llt,p4)=zstd.fse_read(dict,p3,n,35,9,0)?
+if 12>n-p4{
+return err(zstd.Err.Truncated)
+}
+let r0=zstd.le(dict,p4,4)
+let r1=zstd.le(dict,p4+4,4)
+let r2=zstd.le(dict,p4+8,4)
+let clen=n-p4-12
+if r0==0 or r1==0 or r2==0 or r0>clen or r1>clen or r2>clen{
+return err(zstd.Err.Bad(p4,"a repeated offset of the dictionary that is 0 or past its content"))
+}
+var content:Buf[U8]=Buf.new(clen)
+content.copy_from(0,dict.to_buf(),p4+12,n)
+ok(zstd.Dict{id:id,content:content,huff:some(h),ll:some(llt),of:some(oft),ml:some(mlt),r0:r0,r1:r1,r2:r2})
+}
+/// The id of a dictionary in the zstd format (the one a frame names), 0 for a raw content dictionary or when the dictionary is cut short in its header.
+pub fn dict_id(dict:Bytes)->Int{
+if dict.len()>=8 and zstd.le(dict,0,4)==zstd.DICT_MAGIC{
+zstd.le(dict,4,4)
+}else{
+0
+}
+}
+fn run(data:Bytes,max:Int,dict:Opt[zstd.Dict])->Res[Bytes,zstd.Err]{
 if data.len()==0{
 return err(zstd.Err.Truncated)
 }
 let pll=zstd.fse_build(zstd.ll_norm(),6,0,0).unwrap()
 let pof=zstd.fse_build(zstd.of_norm(),5,0,1).unwrap()
 let pml=zstd.fse_build(zstd.ml_norm(),6,0,2).unwrap()
-var d=zstd.Dec{data:data,dbuf:data.to_buf(),pll:pll,pof:pof,pml:pml,out:Buf.new(0),outlen:0,limit:if max<0{0}else{max},fstart:0,window:0,lits:Buf.new(0),litlen:0,huff:none,ll:none,of:none,ml:none,rep0:1,rep1:4,rep2:8}
+let lim=if max<0{0}else{max}
+var d=zstd.Dec{data:data,dbuf:data.to_buf(),pll:pll,pof:pof,pml:pml,dict:dict,out:Buf.new(0),outlen:0,limit:lim,maxv:lim,fstart:0,fbase:0,window:0,block_max:0,cks:false,fcs:-1,fp0:0,sw:Buf.new(0),swlen:0,swlimit:0,swon:false,lits:Buf.new(0),litlen:0,huff:none,ll:none,of:none,ml:none,rep0:1,rep1:4,rep2:8}
 var p=0
 while p<data.len(){
 p=d.frame(p)?
 }
 ok(d.out.slice(0,d.outlen).to_bytes())
+}
+/// The bytes `data` stands for: every frame of it one after the other (skippable frames made no bytes), at most `max` bytes in all. `TooLarge` when a
+/// frame's header or a block says there would be more; `Unsupported` for a frame that needs a dictionary; `Checksum` when a frame's content
+/// checksum does not match; `Truncated` and `Bad(offset, why)` for data that is not zstd. Empty input is `Truncated`.
+pub fn decompress(data:Bytes,max:Int)->Res[Bytes,zstd.Err]{
+zstd.run(data,max,none)
+}
+/// `decompress` of frames made with the dictionary `dict`: a dictionary in the zstd format (its tables and repeated offsets start every frame, its content
+/// is what matches may point back into) or raw content (any bytes: the content only). A frame that names another dictionary than the one given
+/// (`dict_id`) is `Unsupported`; a frame with no dictionary id is read with `dict` too (as libzstd does). A dictionary that is not valid is `Bad(offset in
+/// the dictionary, why)` or `Truncated`.
+pub fn decompress_with(data:Bytes,max:Int,dict:Bytes)->Res[Bytes,zstd.Err]{
+if data.len()==0{
+return err(zstd.Err.Truncated)
+}
+let dd=zstd.dict_load(dict)?
+zstd.run(data,max,some(dd))
 }
