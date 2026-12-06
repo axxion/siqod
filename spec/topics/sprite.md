@@ -58,6 +58,7 @@ frame     sprite.Frame.new(w, h) (planes: albedo RGBA, normal 2 bytes octahedral
 cel       sprite.Cel.from_art(art_sprite)   sprite.Cel.make(albedo, normal, depth, ao, sky, emissive, id, coverage, pivot_x, pivot_y, dbase, dir, dirs, anchors)
           c.w c.h c.px c.py (pivot, whole pixels) c.dbase c.dir c.anchors   c.solid_count()   c.visible(x, y, fw, fh) (culling)   c.anchor(name, x, y) -> Opt[(Int, Int)]
           c.flip() mirrors about the pivot (normals reflected across the camera's right axis; flipping twice is the cel again, normals within a degree)
+          c.swayed(light.sway(wind, t, phase, 1.0)) bends a plant, root pinned
 draw      sprite.draw(mut frame, cel, x, y, depth) -> pixels written   sprite.draw_lut(mut frame, cel, x, y, depth, lut)   sprite.place(cam, wx, wy, wz) -> (x, y, depth)
           a pixel is written where the cel holds the object and is nearer than or as near as the frame: every plane, hard edges, no blending; a later draw wins a tie, so layers stack
           the part outside the frame is cut (clipping), a row of the cel is looked at from its first to its last solid pixel only, runs are copied plane by plane
