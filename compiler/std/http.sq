@@ -76,7 +76,7 @@ pub fn send(method:Str,target:Str,headers:List[(Str,Str)],body:Bytes)->Res[http.
 http.once(method,target,headers,body)
 }
 fn once(method:Str,target:Str,headers:List[(Str,Str)],body:Bytes)->Res[http.Response,http.Err]!net{
-var c=http.Client{idle:[],keep:false,timeout:0,tls_options:tls.options()}
+var c=http.Client{idle:[],keep:false,timeout:0,tls_options:tls.options(),h2:http.H2Mode.Auto,h2_options:h2.options(),conns:[]}
 c.send(method,target,headers,body)
 }
 /// A client that keeps a connection open to each server it talks to (HTTP keep-alive), so that
@@ -88,10 +88,15 @@ priv keep:Bool
 pub timeout:Int
 /// How `https` servers are checked (`tls.options()`: against the system's roots, read once).
 pub tls_options:tls.Options
+/// Whether `https` servers that speak HTTP/2 are asked for it (`Auto`, at first), never (`Off`), or always (`Only`; `http` then is HTTP/2 with prior knowledge).
+pub h2:http.H2Mode
+/// The limits and settings of HTTP/2 connections.
+pub h2_options:h2.Options
+priv conns:List[(Str,http.H2Conn)]
 }
 /// A client with no connection open yet.
 pub fn client()->http.Client{
-http.Client{idle:[],keep:true,timeout:0,tls_options:tls.options()}
+http.Client{idle:[],keep:true,timeout:0,tls_options:tls.options(),h2:http.H2Mode.Auto,h2_options:h2.options(),conns:[]}
 }
 impl http.Client{
 /// `GET url`.
@@ -115,6 +120,23 @@ return err(http.Err.Url("only http and https are supported, not {u.scheme}"))
 let host=if u.port==(if secure{443}else{80}){u.authority()}else{"{u.authority()}:{u.port}"}
 // Kept connections are found by scheme and host.
 let key="{u.scheme}://{host}"
+// An HTTP/2 connection kept for this server carries the request.
+if self.h2!=http.H2Mode.Off{
+let k=self.conn_at(key)
+if k>=0{
+var hc=self.conns.remove(k).1
+let got=http.h2_run(mut hc,[http.Call{method:method,url:target,headers:headers,body:body}])
+self.keep_h2(key,hc,got)
+// A connection the server closed meanwhile: the request goes again on a new one, unless it may have taken effect.
+let stale=match got[0]{
+ok(_)=>false
+err(e)=>e==http.Err.Net(net.Err.Reset)
+}
+if not stale or method=="POST"or method=="PATCH"{
+return got[0]
+}
+}
+}
 var head=["{method} {u.target()} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: siqod\r\n"]
 if not self.keep{
 head.push("Connection: close\r\n")
@@ -145,26 +167,13 @@ i=self.idle.len()
 i+=1
 }
 }
-let conn=net.connect_within(u.host,u.port,self.timeout)?.with_timeout(self.timeout)
-var c=http.Stream{c:conn,t:none}
-// A connection of a network for tests (`net.fake`) carries plain text.
-if secure and not conn.faked(){
-if self.tls_options.verify and self.tls_options.roots.is_empty(){
-self.tls_options.roots=tls.system_roots()
-}
-var o=self.tls_options
-if o.alpn.is_empty(){
-o.alpn=["http/1.1"]
-}
-match tls.client(conn,u.host,o){
-ok(t)=>{
-c.t=some(t)
-}
-err(e)=>{
-conn.close()
-return err(http.Err.Tls(e))
-}
-}
+let(conn,is_h2)=self.dial(u,secure)?
+var c=conn
+if is_h2{
+var hc=http.H2Conn{st:c,core:h2.client(self.h2_options)}
+let got=http.h2_run(mut hc,[http.Call{method:method,url:target,headers:headers,body:body}])
+self.keep_h2(key,hc,got)
+return got[0]
 }
 match http.exchange(mut c,message,head_only){
 ok((resp,again))=>{
@@ -176,6 +185,138 @@ c.close()
 err(e)
 }
 }
+}
+// A new connection to the server of `u`: TLS for `https`, and whether the talk on it is HTTP/2 (agreed by ALPN, or prior knowledge on `http` with `Only`).
+fn dial(mut self,u:url.Url,secure:Bool)->Res[(http.Stream,Bool),http.Err]!net{
+let conn=net.connect_within(u.host,u.port,self.timeout)?.with_timeout(self.timeout)
+var c=http.Stream{c:conn,t:none}
+// A connection of a network for tests (`net.fake`) carries plain text.
+if secure and not conn.faked(){
+if self.tls_options.verify and self.tls_options.roots.is_empty(){
+self.tls_options.roots=tls.system_roots()
+}
+var o=self.tls_options
+if o.alpn.is_empty(){
+o.alpn=match self.h2{
+http.H2Mode.Off=>["http/1.1"]
+http.H2Mode.Only=>["h2"]
+http.H2Mode.Auto=>["h2","http/1.1"]
+}
+}
+match tls.client(conn,u.host,o){
+ok(t)=>{
+c.t=some(t)
+if t.protocol()=="h2"{
+return ok((c,true))
+}
+if self.h2==http.H2Mode.Only{
+conn.close()
+return err(http.Err.Bad("the server did not choose h2"))
+}
+}
+err(e)=>{
+conn.close()
+return err(http.Err.Tls(e))
+}
+}
+return ok((c,false))
+}
+ok((c,self.h2==http.H2Mode.Only and not secure))
+}
+fn conn_at(self,key:Str)->Int{
+for i in 0..self.conns.len(){
+if self.conns[i].0==key{
+return i
+}
+}
+-1
+}
+// Keeps an HTTP/2 connection that is still good for later requests.
+fn keep_h2(mut self,key:Str,hc:http.H2Conn,results:List[Res[http.Response,http.Err]]){
+var h=hc
+if self.keep and not h.core.is_dead()and not h.core.peer_gone()and results.all(_.is_ok()){
+self.conns.push((key,h))
+}else{
+h.st.close()
+}
+}
+/// Several requests, answered in the order given. Requests to the same server go on one connection and, when it speaks HTTP/2, are in flight together (a stream each); else one after the other.
+pub fn send_all(mut self,calls:List[http.Call])->List[Res[http.Response,http.Err]]!net{
+var results:List[Res[http.Response,http.Err]]=[]
+var done:List[Bool]=[]
+for _c in calls{
+results.push(err(http.Err.Bad("not sent")))
+done.push(false)
+}
+for first in 0..calls.len(){
+if done[first]{
+continue
+}
+let u=match url.parse(calls[first].url){
+ok(u)=>u
+err(why)=>{
+results[first]=err(http.Err.Url(why))
+done[first]=true
+continue
+}
+}
+let secure=u.scheme=="https"
+let hkey="{u.scheme}://{if u.port==(if secure{443}else{80}){u.authority()}else{"{u.authority()}:{u.port}"}}"
+// The calls for this server.
+var idx:List[Int]=[]
+for j in first..calls.len(){
+if not done[j]{
+match url.parse(calls[j].url){
+ok(v)=>{
+if v.scheme==u.scheme and v.host==u.host and v.port==u.port{
+idx.push(j)
+done[j]=true
+}
+}
+err(_)=>{}
+}
+}
+}
+var group:Opt[http.H2Conn]=none
+if self.h2!=http.H2Mode.Off and(u.scheme=="http"or secure){
+let k=self.conn_at(hkey)
+if k>=0{
+group=some(self.conns.remove(k).1)
+}else{
+match self.dial(u,secure){
+ok((st,true))=>{
+group=some(http.H2Conn{st:st,core:h2.client(self.h2_options)})
+}
+ok((st,false))=>{
+// Not HTTP/2: the connection waits for the requests, one after the other.
+self.idle.push((hkey,st))
+}
+err(e)=>{
+for j in idx{
+results[j]=err(e)
+}
+continue
+}
+}
+}
+match group{
+some(hc)=>{
+var h=hc
+let got=http.h2_run(mut h,idx.map(|j|calls[j]))
+for(n,j)in idx.enumerate(){
+results[j]=got[n]
+}
+self.keep_h2(hkey,h,got)
+continue
+}
+none=>{}
+}
+}
+for j in idx{
+results[j]=self.send(calls[j].method,calls[j].url,calls[j].headers,calls[j].body)
+}
+}
+results
 }
 // Keeps `c` for later requests to `host` when the response allows it, else closes it.
 fn done(mut self,key:Str,c:http.Stream,again:Bool)!net{
@@ -193,6 +334,31 @@ var s=c
 s.close()
 }
 self.idle.clear()
+for(_h,c)in self.conns{
+var s=c
+s.close()
+}
+self.conns.clear()
+}
+/// The protocol of the kept connection to the server of `target` (`"h2"` or `"http/1.1"`), or `""` when none is open.
+pub fn protocol(self,target:Str)->Str{
+match url.parse(target){
+ok(u)=>{
+let secure=u.scheme=="https"
+let host=if u.port==(if secure{443}else{80}){u.authority()}else{"{u.authority()}:{u.port}"}
+let key="{u.scheme}://{host}"
+if self.conn_at(key)>=0{
+return"h2"
+}
+for(k,_c)in self.idle{
+if k==key{
+return"http/1.1"
+}
+}
+""
+}
+err(_)=>""
+}
 }
 }
 // A message: the start line and headers in `head`, then `headers`, the framing of `body` (chunked when
@@ -262,14 +428,16 @@ http.find_header(headers,"Connection").unwrap_or("").lower().contains("close")
 pub struct Server{
 priv l:net.Listener
 priv id:Opt[tls.Identity]
+priv h2on:Bool
+priv h2o:h2.Options
 }
 /// Listens on `host` (`""` for every interface) and `port` (0: any free port).
 pub fn listen(host:Str,port:Int)->Res[http.Server,http.Err]!net{
-ok(http.Server{l:net.listen(host,port)?,id:none})
+ok(http.Server{l:net.listen(host,port)?,id:none,h2on:false,h2o:h2.options()})
 }
 /// `listen` for HTTPS: each connection is TLS with the certificate and key of `id`.
 pub fn listen_tls(host:Str,port:Int,id:tls.Identity)->Res[http.Server,http.Err]!net{
-ok(http.Server{l:net.listen(host,port)?,id:some(id)})
+ok(http.Server{l:net.listen(host,port)?,id:some(id),h2on:false,h2o:h2.options()})
 }
 /// How long a kept connection may stay silent before the server closes it, in milliseconds.
 const IDLE=30000
@@ -280,7 +448,24 @@ self.l.port()
 /// The server, accepting failing with `Net(Timeout)` after `ms` milliseconds without a new
 /// connection (0: no limit): `serve` then returns.
 pub fn with_timeout(self,ms:Int)->http.Server{
-http.Server{l:self.l.with_timeout(ms),id:self.id}
+http.Server{l:self.l.with_timeout(ms),id:self.id,h2on:self.h2on,h2o:self.h2o}
+}
+/// The server speaking HTTP/2 as well: an `https` server (`listen_tls`) offers `h2` by ALPN next to `http/1.1` and serves a connection that chose it with HTTP/2; a plain one serves a connection that starts with the HTTP/2 preface (h2c with prior knowledge) with HTTP/2, any other with HTTP/1.1.
+pub fn h2(self)->http.Server{
+var id=self.id
+match id{
+some(i)=>{
+var j=i
+j.alpn=["h2","http/1.1"]
+id=some(j)
+}
+none=>{}
+}
+http.Server{l:self.l,id:id,h2on:true,h2o:self.h2o}
+}
+/// The server with these limits and settings for its HTTP/2 connections.
+pub fn with_h2_options(self,o:h2.Options)->http.Server{
+http.Server{l:self.l,id:self.id,h2on:self.h2on,h2o:o}
 }
 /// Answers the requests of each connection, in a task per connection, until accepting a
 /// connection fails; then waits for the connections being answered. Connections stay open between
@@ -290,7 +475,7 @@ task.scope(|s|{
 loop{
 match self.l.accept(){
 ok(c)=>{
-s.spawn(||http.answer_all(c,self.id,handler))
+s.spawn(||http.answer_all(c,self.id,self.h2on,self.h2o,handler))
 }
 err(e)=>return http.Err.Net(e)
 }
@@ -308,6 +493,19 @@ return err(e)
 }
 }
 var r=http.Reader{c:st,buf:Bytes.of([]),pos:0}
+if self.h2on{
+let chose=match st.t{
+some(t)=>t.protocol()=="h2"
+none=>match http.sniff_h2(mut r){
+ok(yes)=>yes
+err(_)=>false
+}
+}
+if chose{
+http.h2_serve(r.c,r.buf[r.pos..r.buf.len()],self.h2o,handler,1)
+return ok(())
+}
+}
 let res=http.answer(mut r,handler,false)
 r.c.close()
 match res{
@@ -320,7 +518,7 @@ self.l.close()
 }
 }
 // The requests of one connection, answered until the client closes it or asks to.
-fn answer_all[e](c:net.Conn,id:Opt[tls.Identity],handler:|http.Request|->http.Response!e)!net!e{
+fn answer_all[e](c:net.Conn,id:Opt[tls.Identity],h2on:Bool,h2o:h2.Options,handler:|http.Request|->http.Response!e)!net!e{
 let st=match http.stream_in(c.with_timeout(http.IDLE),id){
 ok(st)=>st
 err(_)=>{
@@ -329,6 +527,19 @@ return
 }
 }
 var r=http.Reader{c:st,buf:Bytes.of([]),pos:0}
+if h2on{
+let chose=match st.t{
+some(t)=>t.protocol()=="h2"
+none=>match http.sniff_h2(mut r){
+ok(yes)=>yes
+err(_)=>false
+}
+}
+if chose{
+http.h2_serve(r.c,r.buf[r.pos..r.buf.len()],h2o,handler,0)
+return
+}
+}
 loop{
 match r.more(){
 ok(true)=>{}
@@ -644,4 +855,417 @@ return err(http.Err.Bad("no line end after a chunk"))
 }
 }
 }
+}
+// ------------------------------------------------------------------ HTTP/2 (RFC 9113, over std.h2)
+/// Whether a client speaks HTTP/2.
+@derive(Eq,Show)
+pub enum H2Mode{
+/// `https` offers `h2` and `http/1.1` and goes on with what the server picks; `http` is HTTP/1.1 (the default).
+Auto
+/// HTTP/1.1 only.
+Off
+/// HTTP/2 only: `https` offers `h2` alone, `http` is HTTP/2 with prior knowledge (h2c); a server that does not speak it is an error.
+Only
+}
+/// A request for `Client.send_all` and `get_all`.
+pub struct Call{
+pub method:Str
+pub url:Str
+pub headers:List[(Str,Str)]
+pub body:Bytes
+}
+/// A `GET` for `send_all`.
+pub fn call_get(target:Str)->http.Call{
+http.Call{method:"GET",url:target,headers:[],body:Bytes.of([])}
+}
+/// `GET` of each URL in turn on one connection per server (HTTP/2 when the server speaks it: all in flight at once), the answers in the order of the URLs.
+pub fn get_all(targets:List[Str])->List[Res[http.Response,http.Err]]!net{
+var c=http.client()
+let got=c.send_all(targets.map(|t|http.call_get(t)))
+c.close()
+got
+}
+/// `GET url` on a connection of its own over HTTP/2 only: `https` offers `h2` alone, `http` is h2c with prior knowledge.
+pub fn get_h2(target:Str)->Res[http.Response,http.Err]!net{
+http.send_h2("GET",target,[],Bytes.of([]))
+}
+/// `POST url` with `body` over HTTP/2 only.
+pub fn post_h2(target:Str,body:Str)->Res[http.Response,http.Err]!net{
+http.send_h2("POST",target,[("Content-Type",http.kind_of(body))],body.to_bytes())
+}
+/// Any request over HTTP/2 only, on a connection of its own.
+pub fn send_h2(method:Str,target:Str,headers:List[(Str,Str)],body:Bytes)->Res[http.Response,http.Err]!net{
+var c=http.Client{idle:[],keep:false,timeout:0,tls_options:tls.options(),h2:http.H2Mode.Only,h2_options:h2.options(),conns:[]}
+let got=c.send(method,target,headers,body)
+c.close()
+got
+}
+// An HTTP/2 connection of a client.
+struct H2Conn{
+st:http.Stream
+core:h2.Core
+}
+impl http.H2Conn{
+// Writes what the state machine has queued.
+fn flush(mut self)->Res[(),http.Err]!net{
+let b=self.core.take()
+if b.is_empty(){
+return ok(())
+}
+self.st.write_bytes(b)
+}
+fn close(mut self)!net{
+self.core.goaway(0,"")
+let _=self.flush()
+self.st.close()
+}
+}
+// Fields that belong to one HTTP/1 connection and may not be sent in HTTP/2.
+fn h1_only(lower:Str)->Bool{
+lower=="connection"or lower=="keep-alive"or lower=="proxy-connection"or lower=="transfer-encoding"or lower=="upgrade"or lower=="host"
+}
+// The fields of a request in HTTP/2: the pseudo-headers, then the headers in lowercase.
+fn h2_fields(method:Str,u:url.Url,headers:List[(Str,Str)],body:Bytes)->List[(Str,Str)]{
+let secure=u.scheme=="https"
+var f=[(":method",method),(":scheme",u.scheme),(":path",u.target()),(":authority",if u.port==(if secure{443}else{80}){u.authority()}else{"{u.authority()}:{u.port}"})]
+var seen_agent=false
+var sized=false
+for(k,v)in headers{
+let l=k.lower()
+if http.h1_only(l){
+continue
+}
+if l=="user-agent"{
+seen_agent=true
+}
+if l=="content-length"{
+sized=true
+}
+f.push((l,v))
+}
+if not seen_agent{
+f.push(("user-agent","siqod"))
+}
+if not sized and(body.len()>0 or method=="POST"or method=="PUT"or method=="PATCH"){
+f.push(("content-length","{body.len()}"))
+}
+f
+}
+// The requests in flight on one connection, answered in the order given: they are opened as the peer's limit on streams allows, and the connection is read until each has an answer.
+fn h2_run(mut hc:http.H2Conn,calls:List[http.Call])->List[Res[http.Response,http.Err]]!net{
+let n=calls.len()
+var results:List[Res[http.Response,http.Err]]=[]
+// 0 waits for a stream, 1 is in flight, 2 is answered.
+var state:List[Int]=[]
+var sid:List[Int]=[]
+var status:List[Int]=[]
+var heads:List[List[(Str,Str)]]=[]
+var bodies:List[List[Bytes]]=[]
+var fields:List[List[(Str,Str)]]=[]
+for i in 0..n{
+results.push(err(http.Err.Bad("no answer")))
+state.push(0)
+sid.push(0)
+status.push(0)
+heads.push([])
+bodies.push([])
+match url.parse(calls[i].url){
+ok(u)=>{
+fields.push(http.h2_fields(calls[i].method,u,calls[i].headers,calls[i].body))
+}
+err(why)=>{
+results[i]=err(http.Err.Url(why))
+state[i]=2
+fields.push([])
+}
+}
+}
+var left=0
+for i in 0..n{
+if state[i]!=2{
+left+=1
+}
+}
+var failure:Opt[http.Err]=none
+while left>0 and failure.is_none(){
+// Streams are opened while the peer lets them.
+for i in 0..n{
+if state[i]==0 and hc.core.can_open(){
+let body=calls[i].body
+match hc.core.open(fields[i],body.is_empty()){
+ok(id)=>{
+sid[i]=id
+state[i]=1
+if not body.is_empty(){
+let _q=hc.core.data(id,body,true)
+}
+}
+err(e)=>{
+results[i]=err(http.Err.Bad("HTTP/2: {e.why}"))
+state[i]=2
+left-=1
+}
+}
+}
+}
+match hc.flush(){
+ok(_)=>{}
+err(e)=>{
+failure=some(e)
+}
+}
+if failure.is_some()or left==0{
+break
+}
+var in_flight=0
+for i in 0..n{
+if state[i]==1{
+in_flight+=1
+}
+}
+if in_flight==0 and(hc.core.peer_gone()or hc.core.is_dead()){
+failure=some(http.Err.Bad("HTTP/2: the server is going away"))
+break
+}
+if in_flight==0 and not hc.core.can_open()and hc.core.open_streams()==0 and hc.core.has_peer_settings(){
+failure=some(http.Err.Bad("HTTP/2: no stream can be opened"))
+break
+}
+let got=match hc.st.read_bytes(){
+ok(b)=>b
+err(e)=>{
+failure=some(e)
+break
+}
+}
+if got.is_empty(){
+failure=some(http.Err.Net(net.Err.Reset))
+break
+}
+match hc.core.feed(got){
+ok(evs)=>{
+for ev in evs{
+match ev{
+h2.Event.Headers(id,fs,end)=>{
+let i=sid.index_of(id).unwrap_or(-1)
+if i>=0 and state[i]==1{
+var st=0
+var plain:List[(Str,Str)]=[]
+for(k,v)in fs{
+if k==":status"{
+st=v.int_or(0)
+}else if not k.starts_with(":"){
+plain.push((k,v))
+}
+}
+if st>=200 and status[i]==0{
+status[i]=st
+heads[i]=plain
+}
+if end and status[i]>0{
+results[i]=ok(http.Response{status:status[i],headers:heads[i],body:Bytes.join_all(bodies[i])})
+state[i]=2
+left-=1
+}
+}
+}
+h2.Event.Data(id,d,end)=>{
+let i=sid.index_of(id).unwrap_or(-1)
+if i>=0 and state[i]==1{
+bodies[i].push(d)
+if end{
+results[i]=ok(http.Response{status:status[i],headers:heads[i],body:Bytes.join_all(bodies[i])})
+state[i]=2
+left-=1
+}
+}
+}
+h2.Event.Reset(id,code)=>{
+let i=sid.index_of(id).unwrap_or(-1)
+if i>=0 and state[i]==1{
+results[i]=err(http.Err.Bad("HTTP/2: the stream was reset ({code})"))
+state[i]=2
+left-=1
+}
+}
+_=>{}
+}
+}
+}
+err(e)=>{
+let _f=hc.flush()
+failure=some(http.Err.Bad("HTTP/2: {e.why}"))
+}
+}
+let _g=hc.flush()
+}
+match failure{
+some(e)=>{
+for i in 0..n{
+if state[i]!=2{
+results[i]=err(e)
+}
+}
+}
+none=>{}
+}
+results
+}
+// A request of an HTTP/2 connection of a server, until it is whole.
+struct H2Req{
+fields:List[(Str,Str)]
+parts:List[Bytes]
+}
+// The request made of the fields and body of a stream.
+fn h2_request(fields:List[(Str,Str)],body:Bytes)->http.Request{
+var method=""
+var target="/"
+var headers:List[(Str,Str)]=[]
+for(k,v)in fields{
+if k==":method"{
+method=v
+}else if k==":path"{
+target=v
+}else if k==":authority"{
+headers.push(("host",v))
+}else if not k.starts_with(":"){
+headers.push((k,v))
+}
+}
+let(path,query)=match target.find("?"){
+some(i)=>(target[0..i],target[i+1..target.len()])
+none=>(target,"")
+}
+http.Request{method:method,path:path,query:query,headers:headers,body:body}
+}
+// Queues the answer for a stream.
+fn h2_reply(mut core:h2.Core,sid:Int,resp:http.Response,head_only:Bool){
+var fields=[(":status","{resp.status}")]
+var sized=false
+for(k,v)in resp.headers{
+let l=k.lower()
+if http.h1_only(l){
+continue
+}
+if l=="content-length"{
+sized=true
+}
+fields.push((l,v))
+}
+let bodiless=resp.status==204 or resp.status==304 or(resp.status>=100 and resp.status<200)
+if not sized and not bodiless{
+fields.push(("content-length","{resp.body.len()}"))
+}
+let send_body=not head_only and not bodiless and resp.body.len()>0
+let _h=core.headers(sid,fields,not send_body)
+if send_body{
+let _d=core.data(sid,resp.body,true)
+}
+}
+// Serves HTTP/2 on a connection until the client is done: the requests come in as the streams complete, each is answered by `handler` at once (a slow handler holds up the other streams of this connection, not other connections). `first` is what was read already; `limit` ends the connection after that many answers (0: none).
+fn h2_serve[e](stream:http.Stream,first:Bytes,o:h2.Options,handler:|http.Request|->http.Response!e,limit:Int)!net!e{
+var st=stream
+var core=h2.server(o)
+var open:Map[Int,http.H2Req]=Map.new()
+var served=0
+var input=first
+loop{
+let out=core.take()
+if not out.is_empty(){
+match st.write_bytes(out){
+ok(_)=>{}
+err(_)=>break
+}
+}
+if core.is_dead(){
+break
+}
+if limit>0 and served>=limit and not core.has_pending(){
+core.goaway(0,"")
+let last=core.take()
+let _w=st.write_bytes(last)
+break
+}
+if input.is_empty(){
+match st.read_bytes(){
+ok(b)=>{
+if b.is_empty(){
+break
+}
+input=b
+}
+err(_)=>break
+}
+}
+let b=input
+input=Bytes.of([])
+match core.feed(b){
+ok(evs)=>{
+for ev in evs{
+match ev{
+h2.Event.Headers(id,fs,end)=>{
+if not core.is_open(id){
+continue
+}
+if end{
+let req=http.h2_request(fs,Bytes.of([]))
+let resp=handler(req)
+http.h2_reply(mut core,id,resp,req.method=="HEAD")
+served+=1
+}else{
+open.insert(id,http.H2Req{fields:fs,parts:[]})
+}
+}
+h2.Event.Data(id,d,end)=>{
+if not core.is_open(id){
+open.remove(id)
+continue
+}
+match open.get(id){
+some(r)=>{
+var q=r
+q.parts.push(d)
+if end{
+open.remove(id)
+let req=http.h2_request(q.fields,Bytes.join_all(q.parts))
+let resp=handler(req)
+http.h2_reply(mut core,id,resp,req.method=="HEAD")
+served+=1
+}else{
+open.insert(id,q)
+}
+}
+none=>{}
+}
+}
+h2.Event.Reset(id,_c)=>{
+open.remove(id)
+}
+_=>{}
+}
+}
+}
+err(_)=>{
+let last=core.take()
+let _w=st.write_bytes(last)
+break
+}
+}
+}
+// The client is told the connection ends (it may have ended already).
+core.goaway(0,"")
+let tail=core.take()
+if not tail.is_empty(){
+let _w=st.write_bytes(tail)
+}
+st.close()
+}
+// Whether a connection that has just been accepted starts with the HTTP/2 preface (`PRI * HTTP/2.0`): waits for the first bytes.
+fn sniff_h2(mut r:http.Reader)->Res[Bool,http.Err]!net{
+while r.buf.len()-r.pos<4{
+if not r.fill()?{
+return ok(false)
+}
+}
+ok(r.buf[r.pos..r.pos+4]=="PRI ".to_bytes())
 }

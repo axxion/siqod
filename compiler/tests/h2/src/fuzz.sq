@@ -1,0 +1,113 @@
+// Fuzzing the frame parser, the HPACK decoder and the cores of std.h2: `siq fuzz src/fuzz.sq` (also `--native`). Hostile bytes may be refused with
+// an error; they may not trap, hang, or make anything take more than its limit.
+use std.h2
+use std.hpack
+fuzz"h2 frames"(data:Bytes){
+let max=4096
+var at=0
+var frames=0
+while at<=data.len()and frames<64{
+match h2.parse_frame(data,at,max){
+ok(some((f,end)))=>{
+assert end>at and end<=data.len()
+assert f.payload.len()<=max
+assert end-at==9+f.payload.len()
+assert h2.encode_frame(f.kind,f.flags,f.stream,f.payload)==data.slice(at,end)or(data.byte_at(at+5)&128)!=0
+at=end
+frames+=1
+}
+_=>break
+}
+}
+}
+fuzz"hpack blocks"(data:Bytes){
+var d=hpack.decoder(512,2000)
+match d.decode_marked(data){
+ok(fs)=>{
+var total=0
+for f in fs{
+total+=f.name.byte_len()+f.value.byte_len()+32
+}
+assert total<=2000 or fs.is_empty()
+assert d.table_size()<=512
+// What was read, written again by an encoder and read again, is the same.
+var e=hpack.encoder(512)
+var d2=hpack.decoder(512,100000)
+let pairs=fs.map(|f|(f.name,f.value))
+match d2.decode(e.encode(pairs)){
+ok(back)=>{
+assert back==pairs
+}
+err(_)=>panic("not expected")
+}
+}
+err(_)=>{}
+}
+// A second block on the same table.
+let _again=d.decode(data)
+assert d.table_size()<=512
+}
+fuzz"huffman strings"(data:Bytes){
+match hpack.huffman_decode(data){
+ok(plain)=>{
+assert hpack.huffman_encode(plain).len()<=data.len()
+assert hpack.huffman_decode(hpack.huffman_encode(plain))==ok(plain)
+}
+err(_)=>{}
+}
+}
+fn small()->h2.Options{
+var o=h2.options()
+o.max_streams=4
+o.max_list=3000
+o.max_body=4000
+o.window=2000
+o.conn_window=5000
+o
+}
+// A core fed the bytes in pieces whose sizes the input chooses, after a good start.
+fn drive(c:h2.Core,data:Bytes){
+var core=c
+let _o=core.take()
+var at=0
+var n=0
+while at<data.len()and n<200{
+let size=1+(data.byte_at(at)%40)
+let end=if at+size>data.len(){data.len()}else{at+size}
+match core.feed(data.slice(at,end)){
+ok(evs)=>{
+for e in evs{
+match e{
+h2.Event.Headers(id,_f,end_stream)=>{
+if not end_stream{
+let _d=core.data(id,Bytes.of([1,2,3]),true)
+}
+let _h=core.headers(id,[(":status","200")],false)
+}
+_=>{}
+}
+}
+}
+err(_)=>{
+assert core.is_dead()
+break
+}
+}
+let out=core.take()
+assert out.len()<200000
+at=end
+n+=1
+}
+}
+fuzz"h2 server core"(data:Bytes){
+var s=h2.server(small())
+let _a=s.feed(h2.preface().plus(h2.encode_frame(4,0,0,Bytes.of([]))))
+drive(s,data)
+}
+fuzz"h2 client core"(data:Bytes){
+var c=h2.client(small())
+let _a=c.feed(h2.encode_frame(4,0,0,Bytes.of([])))
+let _o=c.open([(":method","GET"),(":scheme","http"),(":path","/"),(":authority","a")],false)
+let _p=c.data(1,Bytes.of([1,2,3,4,5,6,7,8,9]),true)
+drive(c,data)
+}

@@ -1,0 +1,490 @@
+// What `std.h2` and `std.hpack` promise (`siq test src/props.sq`): two cores talking (several streams, flow control across windows, trailers, ping,
+// goaway), what each core refuses (every frame the RFC forbids, with the error code it answers), HPACK's limits, and laws that hold for any bytes.
+use std.h2
+use std.hpack
+fn req(path:Str)->List[(Str,Str)]{
+[(":method","GET"),(":scheme","http"),(":path",path),(":authority","a.test")]
+}
+fn post(path:Str,len:Int)->List[(Str,Str)]{
+[(":method","POST"),(":scheme","http"),(":path",path),(":authority","a.test"),("content-length","{len}")]
+}
+fn body(n:Int)->Bytes{
+Bytes.of((0..n).map(|i|(i*7)%251))
+}
+// Both cores write and read until neither has anything to say; the events each saw.
+fn talk(mut c:h2.Core,mut s:h2.Core)->(List[h2.Event],List[h2.Event]){
+var ce:List[h2.Event]=[]
+var se:List[h2.Event]=[]
+for _round in 0..400{
+let a=c.take()
+let b=s.take()
+if a.is_empty()and b.is_empty(){
+break
+}
+if not a.is_empty(){
+match s.feed(a){
+ok(ev)=>se=se+ev
+err(_)=>{}
+}
+}
+if not b.is_empty(){
+match c.feed(b){
+ok(ev)=>ce=ce+ev
+err(_)=>{}
+}
+}
+}
+(ce,se)
+}
+fn data_len(evs:List[h2.Event],sid:Int)->Int{
+var n=0
+for e in evs{
+match e{
+h2.Event.Data(id,d,_end)=>{
+if id==sid{
+n+=d.len()
+}
+}
+_=>{}
+}
+}
+n
+}
+fn ended(evs:List[h2.Event],sid:Int)->Bool{
+for e in evs{
+match e{
+h2.Event.Data(id,_d,end)=>{
+if id==sid and end{
+return true
+}
+}
+h2.Event.Headers(id,_f,end)=>{
+if id==sid and end{
+return true
+}
+}
+_=>{}
+}
+}
+false
+}
+fn resets(evs:List[h2.Event])->List[(Int,Int)]{
+var out:List[(Int,Int)]=[]
+for e in evs{
+match e{
+h2.Event.Reset(id,code)=>out.push((id,code))
+_=>{}
+}
+}
+out
+}
+// A client and a server that have exchanged their settings.
+fn pair(co:h2.Options,so:h2.Options)->(h2.Core,h2.Core){
+var c=h2.client(co)
+var s=h2.server(so)
+let _t=talk(mut c,mut s)
+(c,s)
+}
+fn ready(o:h2.Options)->h2.Core{
+var s=h2.server(o)
+let _o=s.take()
+let _e=s.feed(h2.preface().plus(h2.encode_frame(4,0,0,Bytes.of([]))))
+let _t=s.take()
+s
+}
+// The code of the connection error the bytes make (-1 when there is none).
+fn code_of(s:h2.Core,bytes:Bytes)->Int{
+var c=s
+match c.feed(bytes){
+ok(_)=>-1
+err(e)=>e.code
+}
+}
+// The frames in `out`: (type, flags, stream, payload).
+fn frames(out:Bytes)->List[h2.Frame]{
+var fs:List[h2.Frame]=[]
+var at=0
+loop{
+match h2.parse_frame(out,at,16777215){
+ok(some((f,end)))=>{
+fs.push(f)
+at=end
+}
+_=>break
+}
+}
+fs
+}
+fn block(fields:List[(Str,Str)])->Bytes{
+var e=hpack.encoder(4096)
+e.encode(fields)
+}
+fn headers_frame(sid:Int,fields:List[(Str,Str)],flags:Int)->Bytes{
+h2.encode_frame(1,flags,sid,block(fields))
+}
+fn int32(n:Int)->Bytes{
+Bytes.of([(n>>24)&255,(n>>16)&255,(n>>8)&255,n&255])
+}
+test"a client and a server: three streams at once, with bodies and trailers"{
+let(c0,s0)=pair(h2.options(),h2.options())
+var c=c0
+var s=s0
+let a=c.open(post("/a",300),false).unwrap()
+let b=c.open(req("/b"),true).unwrap()
+let d=c.open(post("/d",5),false).unwrap()
+assert a==1 and b==3 and d==5
+let _x=c.data(a,body(300),true)
+let _y=c.data(d,"hello".to_bytes(),true)
+let(_ce,se)=talk(mut c,mut s)
+assert data_len(se,a)==300 and ended(se,a)
+assert ended(se,b)
+assert data_len(se,d)==5 and ended(se,d)
+assert c.open_streams()==3 and s.open_streams()==3
+let _r=s.headers(a,[(":status","200"),("content-length","4")],false)
+let _r2=s.data(a,"done".to_bytes(),true)
+let _r3=s.headers(b,[(":status","404")],true)
+let _r4=s.headers(d,[(":status","200")],false)
+let _r5=s.headers(d,[("x-trailer","yes")],true)
+let(ce2,_se2)=talk(mut c,mut s)
+assert data_len(ce2,a)==4 and ended(ce2,a)
+assert ended(ce2,b)
+assert ended(ce2,d)
+assert c.open_streams()==0 and s.open_streams()==0
+}
+test"flow control: a body larger than the windows crosses as they are opened"{
+var o=h2.options()
+o.window=1000
+o.conn_window=2500
+let(c0,s0)=pair(h2.options(),o)
+var c=c0
+var s=s0
+let a=c.open(post("/a",20000),false).unwrap()
+let b=c.open(post("/b",15000),false).unwrap()
+let _x=c.data(a,body(20000),true)
+let _y=c.data(b,body(15000),true)
+// The server's window for the client's data is 1000 per stream and 2500 for the connection: the rest waits.
+assert c.has_pending()
+let(_ce,se)=talk(mut c,mut s)
+assert data_len(se,a)==20000 and ended(se,a)
+assert data_len(se,b)==15000 and ended(se,b)
+assert not c.has_pending()
+}
+test"flow control: the other way, and a window the peer shrinks"{
+var o=h2.options()
+o.window=200
+let(c0,s0)=pair(o,h2.options())
+var c=c0
+var s=s0
+let a=c.open(req("/a"),true).unwrap()
+let _t=talk(mut c,mut s)
+let _r=s.headers(a,[(":status","200")],false)
+let _d=s.data(a,body(5000),true)
+let(ce,_se)=talk(mut c,mut s)
+assert data_len(ce,a)==5000 and ended(ce,a)
+}
+test"ping, goaway and a reset stream"{
+let(c0,s0)=pair(h2.options(),h2.options())
+var c=c0
+var s=s0
+c.ping("12345678".to_bytes())
+let(ce,_se)=talk(mut c,mut s)
+assert ce.contains(h2.Event.Pong("12345678".to_bytes()))
+let a=c.open(post("/a",100),false).unwrap()
+let _t=talk(mut c,mut s)
+s.reset(a,h2.CANCEL)
+let(ce2,_se2)=talk(mut c,mut s)
+assert resets(ce2)==[(a,8)]
+assert c.open_streams()==0
+s.goaway(h2.NO_ERROR,"bye")
+let(ce3,_se3)=talk(mut c,mut s)
+assert ce3.contains(h2.Event.GoAway(a,0,"bye"))
+assert c.peer_gone()
+assert not c.can_open()
+}
+test"the streams a peer may open are limited"{
+var o=h2.options()
+o.max_streams=2
+var s=ready(o)
+var out:List[Bytes]=[]
+for i in 0..3{
+out.push(headers_frame(1+2*i,post("/x",10),4))
+}
+match s.feed(Bytes.join_all(out)){
+ok(ev)=>{
+assert ev.len()==2
+}
+err(_)=>panic("not expected")
+}
+let fs=frames(s.take())
+// The third stream is refused with REFUSED_STREAM (7).
+assert fs.any(|f|f.kind==3 and f.stream==5 and f.payload==int32(7))
+}
+test"a client does not open more streams than the server allows"{
+var o=h2.options()
+o.max_streams=2
+let(c0,s0)=pair(h2.options(),o)
+var c=c0
+var s=s0
+assert c.can_open()
+let _a=c.open(req("/a"),false).unwrap()
+let _b=c.open(req("/b"),false).unwrap()
+assert not c.can_open()
+assert c.open(req("/c"),false).is_err()
+let _t=talk(mut c,mut s)
+}
+test"what ends the connection: the preface, the first frame, sizes, stream 0"{
+let o=h2.options()
+var s=h2.server(o)
+assert code_of(s,"GET / HTTP/1.1\r\nHost: x\r\n\r\n".to_bytes())==1
+assert code_of(h2.server(o),h2.preface().plus(h2.encode_frame(6,0,0,Bytes.of([0,0,0,0,0,0,0,0]))))==1
+let r=ready(o)
+assert code_of(r,Bytes.of([0,78,32,0,0,0,0,0,1]))==6
+assert code_of(r,h2.encode_frame(0,0,0,"x".to_bytes()))==1
+assert code_of(r,h2.encode_frame(1,4,0,Bytes.of([])))==1
+assert code_of(r,h2.encode_frame(4,1,0,"x".to_bytes()))==6
+assert code_of(r,h2.encode_frame(4,0,0,Bytes.of([1,2,3,4,5])))==6
+assert code_of(r,h2.encode_frame(4,0,1,Bytes.of([])))==1
+assert code_of(r,h2.encode_frame(6,0,0,Bytes.of([1,2,3,4,5,6,7])))==6
+assert code_of(r,h2.encode_frame(6,0,1,Bytes.of([1,2,3,4,5,6,7,8])))==1
+assert code_of(r,h2.encode_frame(7,0,1,Bytes.of([0,0,0,0,0,0,0,0])))==1
+assert code_of(r,h2.encode_frame(7,0,0,Bytes.of([0,0,0])))==6
+assert code_of(r,h2.encode_frame(3,0,0,Bytes.of([0,0,0,8])))==1
+assert code_of(r,h2.encode_frame(3,0,1,Bytes.of([0,0,0,8])))==1
+assert code_of(r,h2.encode_frame(3,0,1,Bytes.of([0,0,8])))==6
+assert code_of(r,h2.encode_frame(5,4,1,Bytes.of([0,0,0,2])))==1
+assert code_of(r,h2.encode_frame(9,4,1,Bytes.of([])))==1
+assert code_of(r,h2.encode_frame(2,0,0,Bytes.of([0,0,0,0,1])))==1
+}
+test"settings and window updates that are not allowed"{
+let r=ready(h2.options())
+assert code_of(r,h2.encode_frame(4,0,0,Bytes.of([0,2,0,0,0,2])))==1
+assert code_of(r,h2.encode_frame(4,0,0,Bytes.of([0,4,128,0,0,0])))==3
+assert code_of(r,h2.encode_frame(4,0,0,Bytes.of([0,5,0,0,0,100])))==1
+assert code_of(r,h2.encode_frame(4,0,0,Bytes.of([0,5,0,255,255,255])))==-1
+assert code_of(r,h2.encode_frame(4,0,0,Bytes.of([0,99,1,2,3,4])))==-1
+assert code_of(r,h2.encode_frame(8,0,0,int32(0)))==1
+assert code_of(r,h2.encode_frame(8,0,0,int32(2147483647)))==3
+assert code_of(r,h2.encode_frame(8,0,0,int32(100)))==-1
+assert code_of(r,h2.encode_frame(8,0,1,int32(100)))==1
+assert code_of(r,h2.encode_frame(8,0,0,Bytes.of([0,0,1])))==6
+}
+test"header blocks: a frame inside one, one too large, a flood of continuations, a bad block"{
+var small=h2.options()
+small.max_list=100
+let a=ready(small)
+assert code_of(a,h2.encode_frame(1,0,1,body(60)))==-1
+assert code_of(a,h2.encode_frame(1,0,1,body(200)))==11
+let b=ready(h2.options())
+let first=h2.encode_frame(1,0,1,Bytes.of([]))
+assert code_of(b,first.plus(h2.encode_frame(6,0,0,Bytes.of([0,0,0,0,0,0,0,0]))))==1
+assert code_of(b,first.plus(h2.encode_frame(9,0,3,Bytes.of([]))))==1
+var flood:List[Bytes]=[first]
+for _i in 0..1100{
+flood.push(h2.encode_frame(9,0,1,Bytes.of([])))
+}
+assert code_of(ready(h2.options()),Bytes.join_all(flood))==11
+// Index 0, an index past the tables, a size update after a field: COMPRESSION_ERROR.
+assert code_of(b,h2.encode_frame(1,4,1,Bytes.of([128])))==9
+assert code_of(b,h2.encode_frame(1,4,1,Bytes.of([255,255,255,255,127])))==9
+assert code_of(b,h2.encode_frame(1,4,1,Bytes.of([130,32])))==9
+assert code_of(b,h2.encode_frame(1,4,1,Bytes.of([64,129,255])))==9
+}
+test"padding, priority and what a stream may not do"{
+let r=ready(h2.options())
+// A padded HEADERS whose padding is longer than the frame.
+assert code_of(r,h2.encode_frame(1,12,1,Bytes.of([9,130])))==1
+let reqs=headers_frame(1,post("/x",3),4)
+var s=ready(h2.options())
+match s.feed(reqs.plus(h2.encode_frame(0,8,1,Bytes.of([2,97,98,99,0,0])))){
+ok(ev)=>{
+assert ev.len()==2
+}
+err(_)=>panic("not expected")
+}
+// A padded DATA frame with more padding than data is a connection error.
+assert code_of(ready(h2.options()),reqs.plus(h2.encode_frame(0,8,1,Bytes.of([5,1]))))==1
+// PRIORITY is read and ignored; a PRIORITY of the wrong size is a stream error.
+var p=ready(h2.options())
+let _f=p.feed(h2.encode_frame(2,0,3,Bytes.of([0,0,0,0,1])))
+assert p.take().is_empty()
+let _g=p.feed(h2.encode_frame(2,0,3,Bytes.of([0,0,0,1])))
+assert frames(p.take()).any(|f|f.kind==3 and f.payload==int32(6))
+}
+test"stream errors: bad fields, a body too long, a message that says one length and has another"{
+var o=h2.options()
+o.max_body=100
+let reset_of=|bytes:Bytes|->Int{
+var s=ready(o)
+let _e=s.feed(bytes)
+let fs=frames(s.take()).filter(_.kind==3)
+if fs.is_empty(){-1}else{fs[0].payload.byte_at(3)}
+}
+// An uppercase name, a request with no path, a second :method, a pseudo-header after a field, a connection field.
+assert reset_of(headers_frame(1,[(":method","GET"),(":scheme","http"),(":path","/"),("X-Up","1")],5))==1
+assert reset_of(headers_frame(1,[(":method","GET"),(":scheme","http")],5))==1
+assert reset_of(headers_frame(1,[(":method","GET"),(":method","GET"),(":scheme","http"),(":path","/")],5))==1
+assert reset_of(headers_frame(1,[(":method","GET"),(":scheme","http"),("a","b"),(":path","/")],5))==1
+assert reset_of(headers_frame(1,[(":method","GET"),(":scheme","http"),(":path","/"),("connection","close")],5))==1
+assert reset_of(headers_frame(1,[(":method","GET"),(":scheme","http"),(":path","/"),("te","gzip")],5))==1
+assert reset_of(headers_frame(1,[(":method","GET"),(":scheme","http"),(":path","/"),("content-length","x")],5))==1
+assert reset_of(headers_frame(1,[(":method","GET"),(":scheme","http"),(":path","/")],5))==-1
+// A body past the limit (CANCEL 8), a length that is not the body's (PROTOCOL_ERROR 1), data after the end (STREAM_CLOSED 5).
+let open=headers_frame(1,post("/x",150),4)
+assert reset_of(open.plus(h2.encode_frame(0,1,1,body(150))))==8
+let open2=headers_frame(1,post("/x",5),4)
+assert reset_of(open2.plus(h2.encode_frame(0,1,1,body(3))))==1
+assert reset_of(open2.plus(h2.encode_frame(0,1,1,body(5))).plus(h2.encode_frame(0,0,1,body(1))))==5
+let open3=headers_frame(1,[(":method","POST"),(":scheme","http"),(":path","/")],4)
+assert reset_of(open3.plus(h2.encode_frame(0,1,1,body(5))).plus(h2.encode_frame(0,0,1,body(1))))==5
+}
+test"a stream that was ended does not come back: late frames are counted and dropped"{
+var s=ready(h2.options())
+let r=headers_frame(1,req("/"),5)
+match s.feed(r){
+ok(ev)=>{
+assert ev.len()==1
+}
+err(_)=>panic("not expected")
+}
+let _h=s.headers(1,[(":status","200")],true)
+let _t=s.take()
+// DATA on the ended stream: the connection's window is still used, nothing else happens.
+match s.feed(h2.encode_frame(0,0,1,body(10))){
+ok(ev)=>{
+assert ev.is_empty()
+}
+err(_)=>panic("not expected")
+}
+// A stream id below the highest the client opened, that is no longer there, cannot be opened again.
+match s.feed(headers_frame(3,req("/"),5)){
+ok(ev)=>{
+assert ev.len()==1
+}
+err(_)=>panic("not expected")
+}
+match s.feed(headers_frame(1,req("/"),5)){
+ok(ev)=>{
+assert ev.is_empty()
+}
+err(_)=>panic("not expected")
+}
+}
+test"a flood of frames that carry nothing ends the connection"{
+var s=ready(h2.options())
+var pings:List[Bytes]=[]
+let ping=h2.encode_frame(6,0,0,Bytes.of([0,0,0,0,0,0,0,0]))
+for _i in 0..10050{
+pings.push(ping)
+}
+assert code_of(s,Bytes.join_all(pings))==11
+var r=ready(h2.options())
+var rsts:List[Bytes]=[]
+for _i in 0..10050{
+rsts.push(h2.encode_frame(3,0,1,Bytes.of([0,0,0,8])))
+}
+// A reset of a stream that was never opened is already a connection error.
+assert code_of(r,Bytes.join_all(rsts))==1
+}
+test"HPACK: the examples of RFC 7541 C.3 and C.4 and the table sizes"{
+var d=hpack.decoder(4096,65536)
+let got=d.decode(Bytes.of([130,134,132,65,15,119,119,119,46,101,120,97,109,112,108,101,46,99,111,109])).unwrap()
+assert got==[(":method","GET"),(":scheme","http"),(":path","/"),(":authority","www.example.com")]
+assert d.table_size()==57 and d.table_len()==1
+var e=hpack.encoder(4096)
+let bytes=e.encode(got)
+assert bytes==Bytes.of([130,134,132,65,140,241,227,194,229,242,58,107,160,171,144,244,255])
+}
+test"HPACK: what a decoder refuses"{
+let fresh=||hpack.decoder(100,50)
+assert fresh().decode(Bytes.of([128])).is_err()
+assert fresh().decode(Bytes.of([190])).is_err()
+// A size update above the limit, and after a field.
+assert fresh().decode(Bytes.of([63,226,31])).is_err()
+assert fresh().decode(Bytes.of([130,32])).is_err()
+// A string longer than the block, a Huffman string with a zero in its padding, one with the end-of-string code, a field list over the limit.
+assert fresh().decode(Bytes.of([64,5,97])).is_err()
+assert fresh().decode(Bytes.of([64,129,0,1,97])).is_err()
+assert fresh().decode(Bytes.of([64,132,255,255,255,255,1,97])).is_err()
+var d=hpack.decoder(4096,64)
+assert d.decode(Bytes.of([64,2,97,97,3,98,98,98])).is_ok()
+let big=hpack.encoder(4096)
+var e=big
+e.huffman=false
+assert d.decode(e.encode([("name","v".repeat(100))])).is_err()
+// Integers: too many bytes, and a value over 2^40.
+assert hpack.decode_int(Bytes.of([255,255,255,255,255,255,255,255,255,255,127]),0,8).is_err()
+assert hpack.decode_int(Bytes.of([255,128]),0,8).is_err()
+assert hpack.decode_int(Bytes.of([]),0,8).is_err()
+assert hpack.huffman_decode(Bytes.of([255])).is_err()
+assert hpack.huffman_decode(Bytes.of([])).unwrap().is_empty()
+}
+test"HPACK: size updates, eviction, never-indexed literals"{
+var e=hpack.encoder(4096)
+var d=hpack.decoder(4096,65536)
+let one=[("x-a","1"),("x-b","2")]
+let _b1=d.decode(e.encode(one)).unwrap()
+assert e.table_len()==2 and d.table_len()==2
+// The peer lowers its table to 40 bytes: both tables empty, and the next block starts with the size update.
+e.set_limit(40)
+let b2=e.encode(one)
+assert b2.byte_at(0)==63 and b2.byte_at(1)==9
+assert d.decode(b2).unwrap()==one
+assert e.table_size()<=40 and d.table_size()==e.table_size()
+e.set_limit(4096)
+assert d.decode(e.encode(one)).unwrap()==one
+// Authorization is never indexed: it is written with the 0001 prefix and not added to the table.
+var f=hpack.encoder(4096)
+let before=f.table_len()
+let ab=f.encode([("authorization","secret")])
+assert f.table_len()==before
+assert(ab.byte_at(0)&240)==16
+var g=hpack.decoder(4096,65536)
+let marked=g.decode_marked(ab).unwrap()
+assert marked[0].never and marked[0].value=="secret"and g.table_len()==0
+}
+prop"a header list comes back through any encoder"(names:List[Int],values:List[Int],huffman:Bool,index:Bool,table:Int){
+var e=hpack.encoder(table%5000)
+e.huffman=huffman
+e.index=index
+var d=hpack.decoder(table%5000,1000000)
+var fields:List[(Str,Str)]=[]
+for i in 0..names.len(){
+if i<8 and i<values.len(){
+fields.push(("x-{names[i]%7}","v{values[i]%300}"))
+}
+}
+let back=d.decode(e.encode(fields))
+assert back.unwrap()==fields
+assert d.table_size()==e.table_size()
+}
+prop"Huffman and integers come back"(data:List[Int],v:Int,n:Int){
+var bytes:List[Int]=[]
+for x in data{
+bytes.push(x&255)
+}
+let b=Bytes.of(bytes)
+assert hpack.huffman_decode(hpack.huffman_encode(b)).unwrap()==b
+let prefix=1+(n&7)
+let value=v&1099511627775
+let enc=hpack.encode_int(value,prefix,0)
+assert hpack.decode_int(enc,0,prefix).unwrap()==(value,enc.len())
+}
+prop"no bytes make a core trap, and an error leaves it dead with a GOAWAY queued"(data:List[Int],server:Bool){
+var bytes:List[Int]=[]
+for x in data{
+bytes.push(x&255)
+}
+var c=if server{ready(h2.options())}else{h2.client(h2.options())}
+let _o=c.take()
+match c.feed(Bytes.of(bytes)){
+ok(_)=>{
+assert not c.is_dead()
+}
+err(_)=>{
+assert c.is_dead()
+let fs=frames(c.take())
+assert fs.any(|f|f.kind==7)
+assert c.feed(Bytes.of([0])).is_err()
+}
+}
+}

@@ -1,0 +1,1158 @@
+// HTTP/2 (RFC 9113) as a state machine with no socket: frames as plain functions on bytes (`parse_frame`, `encode_frame`) and a
+// `Core` that takes in what the peer sent (`feed`), says what it saw (events) and what to write (`take`), and keeps what HTTP/2 keeps:
+// the settings of both sides, HPACK (`std.hpack`) for each direction, the streams with their states and their flow-control windows
+// (connection and stream), the queue of the data a window does not let go yet, PING, GOAWAY, RST_STREAM and the limits that make
+// hostile input harmless (the size of a frame is checked from its nine-byte head, the header block and the body are bounded, the
+// streams the peer may open are counted, a flood of cheap frames ends the connection). Priority is ignored, push is refused.
+// `std.http` drives a `Core` over a socket (`http.get_h2`, `Server.h2`); it also runs on `wasm`, where there are no sockets.
+/// A connection error (the peer is told with GOAWAY and the connection ends): the HTTP/2 error code and what was wrong.
+@derive(Eq,Show)
+pub struct Err{
+pub code:Int
+pub why:Str
+}
+/// The error codes of RFC 9113 section 7.
+pub const NO_ERROR:Int=0
+pub const PROTOCOL_ERROR:Int=1
+pub const INTERNAL_ERROR:Int=2
+pub const FLOW_CONTROL_ERROR:Int=3
+pub const SETTINGS_TIMEOUT:Int=4
+pub const STREAM_CLOSED:Int=5
+pub const FRAME_SIZE_ERROR:Int=6
+pub const REFUSED_STREAM:Int=7
+pub const CANCEL:Int=8
+pub const COMPRESSION_ERROR:Int=9
+pub const CONNECT_ERROR:Int=10
+pub const ENHANCE_YOUR_CALM:Int=11
+pub const INADEQUATE_SECURITY:Int=12
+pub const HTTP_1_1_REQUIRED:Int=13
+/// A frame as it is on the wire (the payload is what follows the nine bytes of the head).
+@derive(Eq,Show)
+pub struct Frame{
+/// 0 DATA, 1 HEADERS, 2 PRIORITY, 3 RST_STREAM, 4 SETTINGS, 5 PUSH_PROMISE, 6 PING, 7 GOAWAY, 8 WINDOW_UPDATE, 9 CONTINUATION.
+pub kind:Int
+pub flags:Int
+pub stream:Int
+pub payload:Bytes
+}
+/// The name of a frame type (`DATA`, `HEADERS`, ...; `UNKNOWN` for the others).
+pub fn frame_name(kind:Int)->Str{
+match kind{
+0=>"DATA"
+1=>"HEADERS"
+2=>"PRIORITY"
+3=>"RST_STREAM"
+4=>"SETTINGS"
+5=>"PUSH_PROMISE"
+6=>"PING"
+7=>"GOAWAY"
+8=>"WINDOW_UPDATE"
+9=>"CONTINUATION"
+_=>"UNKNOWN"
+}
+}
+/// The bytes of a frame: the length (24 bits), the type, the flags, the stream (31 bits) and the payload.
+pub fn encode_frame(kind:Int,flags:Int,stream:Int,payload:Bytes)->Bytes{
+let n=payload.len()
+Bytes.of([(n>>16)&255,(n>>8)&255,n&255,kind&255,flags&255,(stream>>24)&127,(stream>>16)&255,(stream>>8)&255,stream&255]).plus(payload)
+}
+/// The frame at `at` and the position after it; `none` while the bytes are fewer than the frame needs. A frame longer than `max` is an error as soon as its head is there (FRAME_SIZE_ERROR), the payload is not waited for.
+pub fn parse_frame(data:Bytes,at:Int,max:Int)->Res[Opt[(h2.Frame,Int)],h2.Err]{
+if at<0 or at>data.len(){
+return err(h2.Err{code:h2.INTERNAL_ERROR,why:"a frame position outside the data"})
+}
+if data.len()-at<9{
+return ok(none)
+}
+let n=(data.byte_at(at)<<16)|(data.byte_at(at+1)<<8)|data.byte_at(at+2)
+if n>max{
+return err(h2.Err{code:h2.FRAME_SIZE_ERROR,why:"a frame of {n} bytes, the limit is {max}"})
+}
+if data.len()-at<9+n{
+return ok(none)
+}
+let sid=((data.byte_at(at+5)&127)<<24)|(data.byte_at(at+6)<<16)|(data.byte_at(at+7)<<8)|data.byte_at(at+8)
+ok(some((h2.Frame{kind:data.byte_at(at+3),flags:data.byte_at(at+4),stream:sid,payload:data.slice(at+9,at+9+n)},at+9+n)))
+}
+/// The bytes a client writes first.
+pub fn preface()->Bytes{
+"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_bytes()
+}
+/// What happened on a connection, from `Core.feed`.
+@derive(Eq,Show)
+pub enum Event{
+/// The head of a request or a response (stream, fields, the message ends here), or its trailers (a second one), or an interim response (status 1xx).
+Headers(Int,List[(Str,Str)],Bool)
+/// A piece of a body (stream, bytes, the message ends here).
+Data(Int,Bytes,Bool)
+/// The stream was reset (by the peer, or by a stream error found here) with this error code; the stream is over.
+Reset(Int,Int)
+/// The peer is going away: the last stream it handled, the error code, the text it sent.
+GoAway(Int,Int,Str)
+/// The answer to a ping sent with `ping`.
+Pong(Bytes)
+/// The peer acknowledged the settings this side sent.
+Acked
+}
+/// The limits and settings a `Core` announces to its peer.
+pub struct Options{
+/// Streams the peer may have open at once (SETTINGS_MAX_CONCURRENT_STREAMS); a stream beyond them is refused.
+pub max_streams:Int
+/// The window of each stream for what the peer sends, in bytes (SETTINGS_INITIAL_WINDOW_SIZE).
+pub window:Int
+/// The window of the connection for what the peer sends.
+pub conn_window:Int
+/// The largest frame the peer may send (SETTINGS_MAX_FRAME_SIZE, 16384 to 16777215).
+pub max_frame:Int
+/// The largest header list, by the rule of RFC 9113 (SETTINGS_MAX_HEADER_LIST_SIZE); a bigger block ends the connection.
+pub max_list:Int
+/// The HPACK table the peer's encoder may use (SETTINGS_HEADER_TABLE_SIZE).
+pub table:Int
+/// The largest body of a message, in bytes; a stream with a bigger one is reset.
+pub max_body:Int
+}
+/// The defaults: 100 streams, 65535-byte windows, frames of 16384, a header list of 64 KiB, a table of 4096, bodies of 64 MiB.
+pub fn options()->h2.Options{
+h2.Options{max_streams:100,window:65535,conn_window:65535,max_frame:16384,max_list:65536,table:4096,max_body:67108864}
+}
+struct Set{
+table:Int
+push:Int
+streams:Int
+window:Int
+frame:Int
+list:Int
+}
+struct Stream{
+id:Int
+// We sent END_STREAM (or it is queued), the peer did.
+local_end:Bool
+remote_end:Bool
+send_win:Int
+recv_win:Int
+// Data not yet written, and whether END_STREAM follows it.
+pend:Bytes
+fin:Bool
+// The head (final headers) arrived; trailers arrived.
+headed:Bool
+trailed:Bool
+declared:Int
+got:Int
+// No body is expected (the answer to HEAD, 204, 304).
+bodiless:Bool
+}
+const MAXWIN:Int=2147483647
+/// One side of an HTTP/2 connection: build with `client` or `server`.
+pub struct Core{
+priv server:Bool
+priv buf:Bytes
+priv pos:Int
+priv out:List[Bytes]
+priv need_preface:Bool
+priv got_settings:Bool
+priv local:h2.Set
+priv peer:h2.Set
+priv opts:h2.Options
+priv enc:hpack.Encoder
+priv dec:hpack.Decoder
+priv streams:Map[Int,h2.Stream]
+priv send_win:Int
+priv recv_win:Int
+priv conn_unacked:Int
+priv acked:Bool
+priv next_id:Int
+priv last_in:Int
+priv hdr_sid:Int
+priv hdr_end:Bool
+priv hdr_parts:List[Bytes]
+priv hdr_size:Int
+priv hdr_frames:Int
+priv sent_goaway:Bool
+priv gone:Bool
+priv dead:Bool
+priv fatal:h2.Err
+priv events:List[h2.Event]
+priv cheap:Int
+}
+fn new_core(server:Bool,o:h2.Options)->h2.Core{
+let local=h2.Set{table:o.table,push:0,streams:o.max_streams,window:o.window,frame:o.max_frame,list:o.max_list}
+let peer=h2.Set{table:4096,push:1,streams:2147483647,window:65535,frame:16384,list:2147483647}
+var c=h2.Core{server:server,buf:Bytes.of([]),pos:0,out:[],need_preface:server,got_settings:false,local:local,peer:peer,opts:o,enc:hpack.encoder(4096),dec:hpack.decoder(o.table,o.max_list),streams:Map.new(),send_win:65535,recv_win:65535,conn_unacked:0,acked:false,next_id:if server{2}else{1},last_in:0,hdr_sid:0,hdr_end:false,hdr_parts:[],hdr_size:0,hdr_frames:0,sent_goaway:false,gone:false,dead:false,fatal:h2.Err{code:0,why:""},events:[],cheap:0}
+if not server{
+c.out.push(h2.preface())
+}
+var s:List[Int]=[]
+if o.table!=4096{
+s.push(1)
+s.push(o.table)
+}
+if not server{
+s.push(2)
+s.push(0)
+}
+s.push(3)
+s.push(o.max_streams)
+if o.window!=65535{
+s.push(4)
+s.push(o.window)
+}
+if o.max_frame!=16384{
+s.push(5)
+s.push(o.max_frame)
+}
+s.push(6)
+s.push(o.max_list)
+var p:List[Int]=[]
+var i=0
+while i<s.len(){
+p.push(s[i]>>8)
+p.push(s[i]&255)
+p.push((s[i+1]>>24)&255)
+p.push((s[i+1]>>16)&255)
+p.push((s[i+1]>>8)&255)
+p.push(s[i+1]&255)
+i+=2
+}
+c.out.push(h2.encode_frame(4,0,0,Bytes.of(p)))
+if o.conn_window>65535{
+c.out.push(h2.encode_frame(8,0,0,h2.u32(o.conn_window-65535)))
+c.recv_win=o.conn_window
+}
+c
+}
+fn u32(n:Int)->Bytes{
+Bytes.of([(n>>24)&255,(n>>16)&255,(n>>8)&255,n&255])
+}
+fn read32(b:Bytes,at:Int)->Int{
+(b.byte_at(at)<<24)|(b.byte_at(at+1)<<16)|(b.byte_at(at+2)<<8)|b.byte_at(at+3)
+}
+/// A client: what it writes first (the preface and its settings) waits in `take`.
+pub fn client(o:h2.Options)->h2.Core{
+h2.new_core(false,o)
+}
+/// A server: it writes its settings first, and expects the client's preface.
+pub fn server(o:h2.Options)->h2.Core{
+h2.new_core(true,o)
+}
+const HEAD_LIMIT:Int=1000
+// What is wrong with the fields of a message: `kind` 0 a request, 1 a response, 2 trailers. The content length when there is one (-1: none).
+fn check(fields:List[(Str,Str)],kind:Int)->Res[Int,Str]{
+var pseudo=true
+var method=""
+var seen:List[Str]=[]
+var length=-1
+var te_bad=false
+for(name,value)in fields{
+if name==""{
+return err("an empty field name")
+}
+for b in name.bytes(){
+if b>=65 and b<=90{
+return err("the field name `{name}` has an uppercase letter")
+}
+}
+if name.byte_at(0)==58{
+if not pseudo{
+return err("the pseudo-header `{name}` comes after a regular field")
+}
+if kind==2{
+return err("trailers have a pseudo-header `{name}`")
+}
+if seen.contains(name){
+return err("the pseudo-header `{name}` twice")
+}
+seen.push(name)
+let known=if kind==0{name==":method"or name==":scheme"or name==":path"or name==":authority"}else{name==":status"}
+if not known{
+return err("the pseudo-header `{name}` is not for {if kind==0{"a request"}else{"a response"}}")
+}
+if name==":method"{
+method=value
+}
+}else{
+pseudo=false
+if name=="connection"or name=="proxy-connection"or name=="keep-alive"or name=="transfer-encoding"or name=="upgrade"{
+return err("the connection-specific field `{name}`")
+}
+if name=="te"and value!="trailers"{
+te_bad=true
+}
+if name=="content-length"{
+let t=value.trim()
+if t==""or t.len()>15 or not t.chars().all(_.is_digit()){
+return err("the content-length `{value}`")
+}
+if length>=0 and length!=t.int(){
+return err("two different content-lengths")
+}
+length=t.int()
+}
+}
+}
+if te_bad{
+return err("a te field that is not `trailers`")
+}
+if kind==0{
+if not seen.contains(":method"){
+return err("a request with no :method")
+}
+if method!="CONNECT"and(not seen.contains(":scheme")or not seen.contains(":path"))and true{
+return err("a request with no :scheme or :path")
+}
+for(name,value)in fields{
+if name==":path"and value==""{
+return err("an empty :path")
+}
+}
+}
+if kind==1{
+if not seen.contains(":status"){
+return err("a response with no :status")
+}
+for(name,value)in fields{
+if name==":status"and(value.len()!=3 or not value.chars().all(_.is_digit())){
+return err("the :status `{value}`")
+}
+}
+}
+ok(length)
+}
+// The `:status` of a response head (0 when it has none).
+fn status_of(fields:List[(Str,Str)])->Int{
+for(name,value)in fields{
+if name==":status"and value.len()==3 and value.chars().all(_.is_digit()){
+return value.int()
+}
+}
+0
+}
+// The header list size of RFC 9113: 32 bytes and the lengths of the name and the value, for each field.
+fn list_size(fields:List[(Str,Str)])->Int{
+var n=0
+for(a,b)in fields{
+n+=a.byte_len()+b.byte_len()+32
+}
+n
+}
+impl h2.Core{
+/// The bytes to write to the peer now (empty when there are none): everything queued since the last call.
+pub fn take(mut self)->Bytes{
+let b=Bytes.join_all(self.out)
+self.out=[]
+b
+}
+/// Whether bytes wait to be written.
+pub fn has_output(self)->Bool{
+not self.out.is_empty()
+}
+/// Whether the connection ended with a connection error (`feed` said which) or a GOAWAY was sent.
+pub fn is_dead(self)->Bool{
+self.dead
+}
+/// Whether the peer sent GOAWAY (no new stream may be opened).
+pub fn peer_gone(self)->Bool{
+self.gone
+}
+/// The streams that are open now (counting both directions).
+pub fn open_streams(self)->Int{
+self.streams.len()
+}
+/// How many streams this side opened that are still open.
+pub fn open_out(self)->Int{
+self.count(self.server)
+}
+// The streams open that were started by this side (`mine`) or by the peer.
+fn count(self,server_side:Bool)->Int{
+var n=0
+for id in self.streams.keys(){
+if(id%2==0)==server_side{
+n+=1
+}
+}
+n
+}
+/// Whether a new stream may be opened: the peer allows one more and has not gone away.
+pub fn can_open(self)->Bool{
+not self.dead and not self.gone and not self.sent_goaway and self.next_id<=h2.MAXWIN-2 and self.count(self.server)<self.peer.streams
+}
+/// The streams the peer lets this side have open at once.
+pub fn peer_streams(self)->Int{
+self.peer.streams
+}
+/// The largest frame the peer takes.
+pub fn peer_frame(self)->Int{
+self.peer.frame
+}
+/// Whether the peer's settings arrived.
+pub fn has_peer_settings(self)->Bool{
+self.got_settings
+}
+/// Whether data is queued that the windows do not let go yet.
+pub fn has_pending(self)->Bool{
+for id in self.streams.keys(){
+let s=self.streams[id]
+if s.pend.len()>0 or(s.fin and not s.local_end){
+return true
+}
+}
+false
+}
+/// Whether the stream is open (not ended on both sides, not reset).
+pub fn is_open(self,sid:Int)->Bool{
+self.streams.contains(sid)
+}
+/// The window left for sending on the connection, and on a stream (0 when it is not open).
+pub fn window(self)->Int{
+self.send_win
+}
+pub fn stream_window(self,sid:Int)->Int{
+match self.streams.get(sid){
+some(s)=>s.send_win
+none=>0
+}
+}
+// ---- errors
+// A connection error: GOAWAY with the last stream handled, then nothing more is taken in.
+fn fail(mut self,code:Int,why:Str)->h2.Err{
+let e=h2.Err{code:code,why:why}
+if not self.dead{
+self.dead=true
+self.fatal=e
+if not self.sent_goaway{
+self.sent_goaway=true
+self.out.push(h2.encode_frame(7,0,0,h2.u32(self.last_in).plus(h2.u32(code)).plus(why.to_bytes().slice(0,if why.byte_len()>200{200}else{why.byte_len()}))))
+}
+}
+e
+}
+// A stream error: RST_STREAM, the stream is over, the layer above hears of it.
+fn reset_stream(mut self,sid:Int,code:Int){
+self.out.push(h2.encode_frame(3,0,sid,h2.u32(code)))
+self.streams.remove(sid)
+self.events.push(h2.Event.Reset(sid,code))
+}
+// ---- sending
+/// Opens a stream (a client): its id. `fields` are the pseudo-headers and then the others, lowercase; `end` when there is no body.
+pub fn open(mut self,fields:List[(Str,Str)],end:Bool)->Res[Int,h2.Err]{
+if self.server{
+return err(h2.Err{code:h2.INTERNAL_ERROR,why:"a server does not open streams"})
+}
+if self.dead or self.gone{
+return err(h2.Err{code:h2.REFUSED_STREAM,why:"the connection is closing"})
+}
+if not self.can_open(){
+return err(h2.Err{code:h2.REFUSED_STREAM,why:"the peer allows {self.peer.streams} streams at once"})
+}
+match h2.check(fields,0){
+ok(_)=>{}
+err(why)=>return err(h2.Err{code:h2.PROTOCOL_ERROR,why:why})
+}
+let sid=self.next_id
+self.next_id+=2
+var method=""
+for(n,v)in fields{
+if n==":method"{
+method=v
+}
+}
+self.streams.insert(sid,h2.Stream{id:sid,local_end:end,remote_end:false,send_win:self.peer.window,recv_win:self.recv0(),pend:Bytes.of([]),fin:false,headed:false,trailed:false,declared:-1,got:0,bodiless:method=="HEAD"})
+self.write_block(sid,fields,end)?
+ok(sid)
+}
+// The window of a new stream for what the peer sends: the default until the peer has acknowledged our settings.
+fn recv0(self)->Int{
+if self.acked{self.local.window}else{65535}
+}
+/// Sends the head of a message on a stream: a response (a server), or trailers (`end` is then required) of either side.
+pub fn headers(mut self,sid:Int,fields:List[(Str,Str)],end:Bool)->Res[(),h2.Err]{
+match self.streams.get(sid){
+some(s)=>{
+if s.local_end or s.fin{
+return err(h2.Err{code:h2.STREAM_CLOSED,why:"the stream {sid} has been ended on this side"})
+}
+if end and(s.pend.len()>0){
+return err(h2.Err{code:h2.INTERNAL_ERROR,why:"trailers after data that is queued: send them with `end_data`"})
+}
+if end{
+var t=s
+t.local_end=true
+self.streams.insert(sid,t)
+}
+}
+none=>return err(h2.Err{code:h2.STREAM_CLOSED,why:"no open stream {sid}"})
+}
+self.write_block(sid,fields,end)?
+self.close_if_done(sid)
+ok(())
+}
+// The header block of `fields` as HEADERS and CONTINUATION frames no longer than the peer takes.
+fn write_block(mut self,sid:Int,fields:List[(Str,Str)],end:Bool)->Res[(),h2.Err]{
+if h2.list_size(fields)>self.peer.list{
+return err(h2.Err{code:h2.ENHANCE_YOUR_CALM,why:"the header list is larger than the {self.peer.list} bytes the peer takes"})
+}
+let block=self.enc.encode(fields)
+let max=self.peer.frame
+var at=0
+var first=true
+while first or at<block.len(){
+let to=if block.len()-at>max{at+max}else{block.len()}
+let last=to==block.len()
+var flags=if last{4}else{0}
+if first and end{
+flags=flags|1
+}
+self.out.push(h2.encode_frame(if first{1}else{9},flags,sid,block.slice(at,to)))
+first=false
+at=to
+}
+ok(())
+}
+/// Queues `body` on a stream (and `end`: the message ends after it). It goes out as the windows allow; `take` has it.
+pub fn data(mut self,sid:Int,body:Bytes,end:Bool)->Res[(),h2.Err]{
+match self.streams.get(sid){
+some(s)=>{
+if s.local_end or s.fin{
+return err(h2.Err{code:h2.STREAM_CLOSED,why:"the stream {sid} has been ended on this side"})
+}
+var t=s
+t.pend=if t.pend.is_empty(){body}else{t.pend.plus(body)}
+t.fin=end
+self.streams.insert(sid,t)
+}
+none=>return err(h2.Err{code:h2.STREAM_CLOSED,why:"no open stream {sid}"})
+}
+self.pump()
+ok(())
+}
+/// Resets a stream (RST_STREAM with `code`); nothing is said when it is not open.
+pub fn reset(mut self,sid:Int,code:Int){
+if self.streams.contains(sid){
+self.out.push(h2.encode_frame(3,0,sid,h2.u32(code)))
+self.streams.remove(sid)
+}
+}
+/// A ping the peer answers (`Event.Pong` with the same eight bytes; shorter or longer data is cut or padded with zeros).
+pub fn ping(mut self,data:Bytes){
+var d:List[Int]=[]
+for i in 0..8{
+d.push(if i<data.len(){data.byte_at(i)}else{0})
+}
+self.out.push(h2.encode_frame(6,0,0,Bytes.of(d)))
+}
+/// Says that no stream above the last one handled will be (GOAWAY with `code`); no new stream is taken after it.
+pub fn goaway(mut self,code:Int,debug:Str){
+if not self.sent_goaway{
+self.sent_goaway=true
+self.out.push(h2.encode_frame(7,0,0,h2.u32(self.last_in).plus(h2.u32(code)).plus(debug.to_bytes())))
+}
+}
+// Writes the data the windows let go: a frame at a time, the streams in turn, until nothing more can go.
+fn pump(mut self){
+loop{
+var moved=false
+for sid in self.streams.keys(){
+let s=self.streams[sid]
+if s.local_end or(s.pend.len()==0 and not s.fin){
+continue
+}
+var t=s
+if s.pend.len()==0{
+// Only the end of the message is left.
+self.out.push(h2.encode_frame(0,1,sid,Bytes.of([])))
+t.local_end=true
+t.fin=false
+self.streams.insert(sid,t)
+self.close_if_done(sid)
+moved=true
+continue
+}
+var n=s.pend.len()
+if n>s.send_win{
+n=s.send_win
+}
+if n>self.send_win{
+n=self.send_win
+}
+if n>self.peer.frame{
+n=self.peer.frame
+}
+if n<=0{
+continue
+}
+let last=n==s.pend.len()
+let endit=last and s.fin
+self.out.push(h2.encode_frame(0,if endit{1}else{0},sid,s.pend.slice(0,n)))
+self.send_win-=n
+t.send_win-=n
+t.pend=s.pend.slice(n,s.pend.len())
+if endit{
+t.local_end=true
+t.fin=false
+}
+self.streams.insert(sid,t)
+if endit{
+self.close_if_done(sid)
+}
+moved=true
+}
+if not moved{
+break
+}
+}
+}
+// A stream both sides ended is forgotten.
+fn close_if_done(mut self,sid:Int){
+match self.streams.get(sid){
+some(s)=>{
+if s.local_end and s.remote_end and s.pend.len()==0{
+self.streams.remove(sid)
+}
+}
+none=>{}
+}
+}
+// ---- taking in
+/// Takes in bytes from the peer: the events they make, in order. An error is a connection error (GOAWAY is already queued for `take`, the connection is dead).
+pub fn feed(mut self,data:Bytes)->Res[List[h2.Event],h2.Err]{
+if self.dead{
+return err(self.fatal)
+}
+self.buf=if self.pos>=self.buf.len(){data}else{self.buf.slice(self.pos,self.buf.len()).plus(data)}
+self.pos=0
+if self.need_preface{
+let p=h2.preface()
+let have=if self.buf.len()<p.len(){self.buf.len()}else{p.len()}
+if self.buf.slice(0,have)!=p.slice(0,have){
+return err(self.fail(h2.PROTOCOL_ERROR,"not the HTTP/2 connection preface"))
+}
+if self.buf.len()<p.len(){
+return ok([])
+}
+self.pos=p.len()
+self.need_preface=false
+}
+loop{
+match h2.parse_frame(self.buf,self.pos,self.local.frame){
+ok(some((f,end)))=>{
+self.pos=end
+match self.frame(f){
+ok(_)=>{}
+err(e)=>return err(e)
+}
+if self.dead{
+return err(self.fatal)
+}
+}
+ok(none)=>break
+err(e)=>return err(self.fail(e.code,e.why))
+}
+}
+let ev=self.events
+self.events=[]
+ok(ev)
+}
+fn frame(mut self,f:h2.Frame)->Res[(),h2.Err]{
+if not self.got_settings{
+if f.kind!=4 or(f.flags&1)!=0{
+return err(self.fail(h2.PROTOCOL_ERROR,"the first frame is not SETTINGS"))
+}
+}
+if self.hdr_sid!=0 and(f.kind!=9 or f.stream!=self.hdr_sid){
+return err(self.fail(h2.PROTOCOL_ERROR,"a {h2.frame_name(f.kind)} frame inside a header block"))
+}
+if self.cheap>10000{
+return err(self.fail(h2.ENHANCE_YOUR_CALM,"too many frames that carry nothing"))
+}
+match f.kind{
+0=>self.on_data(f)
+1=>self.on_headers(f)
+2=>{
+self.cheap+=1
+if f.stream==0{
+return err(self.fail(h2.PROTOCOL_ERROR,"PRIORITY on stream 0"))
+}
+if f.payload.len()!=5{
+self.refuse(f.stream,h2.FRAME_SIZE_ERROR)
+}
+ok(())
+}
+3=>self.on_rst(f)
+4=>self.on_settings(f)
+5=>err(self.fail(h2.PROTOCOL_ERROR,"PUSH_PROMISE, and push is not enabled"))
+6=>self.on_ping(f)
+7=>self.on_goaway(f)
+8=>self.on_window(f)
+9=>self.on_continuation(f)
+_=>ok(())
+}
+}
+// Whether a stream id was never used: it is above the highest the peer opened (when the peer opens it) or the next this side would open.
+fn is_idle(self,sid:Int)->Bool{
+let peer_opens=(sid%2==1)==self.server
+if peer_opens{
+sid>self.last_in
+}else{
+sid>=self.next_id
+}
+}
+// A stream error on a stream that may not exist (an RST_STREAM goes out only for streams that are not idle).
+fn refuse(mut self,sid:Int,code:Int){
+self.out.push(h2.encode_frame(3,0,sid,h2.u32(code)))
+if self.streams.contains(sid){
+self.streams.remove(sid)
+self.events.push(h2.Event.Reset(sid,code))
+}
+}
+fn on_rst(mut self,f:h2.Frame)->Res[(),h2.Err]{
+self.cheap+=1
+if f.stream==0{
+return err(self.fail(h2.PROTOCOL_ERROR,"RST_STREAM on stream 0"))
+}
+if f.payload.len()!=4{
+return err(self.fail(h2.FRAME_SIZE_ERROR,"RST_STREAM of {f.payload.len()} bytes"))
+}
+if self.is_idle(f.stream){
+return err(self.fail(h2.PROTOCOL_ERROR,"RST_STREAM on a stream that is idle"))
+}
+if self.streams.contains(f.stream){
+self.streams.remove(f.stream)
+self.events.push(h2.Event.Reset(f.stream,h2.read32(f.payload,0)))
+}
+ok(())
+}
+fn on_ping(mut self,f:h2.Frame)->Res[(),h2.Err]{
+self.cheap+=1
+if f.stream!=0{
+return err(self.fail(h2.PROTOCOL_ERROR,"PING on a stream"))
+}
+if f.payload.len()!=8{
+return err(self.fail(h2.FRAME_SIZE_ERROR,"PING of {f.payload.len()} bytes"))
+}
+if(f.flags&1)!=0{
+self.events.push(h2.Event.Pong(f.payload))
+}else{
+self.out.push(h2.encode_frame(6,1,0,f.payload))
+}
+ok(())
+}
+fn on_goaway(mut self,f:h2.Frame)->Res[(),h2.Err]{
+if f.stream!=0{
+return err(self.fail(h2.PROTOCOL_ERROR,"GOAWAY on a stream"))
+}
+if f.payload.len()<8{
+return err(self.fail(h2.FRAME_SIZE_ERROR,"GOAWAY of {f.payload.len()} bytes"))
+}
+let last=h2.read32(f.payload,0)&2147483647
+let code=h2.read32(f.payload,4)
+let text=f.payload.slice(8,if f.payload.len()>8+256{8+256}else{f.payload.len()}).text().unwrap_or("")
+self.gone=true
+// The streams this side opened above the last one the peer handled were not handled.
+if not self.server{
+for sid in self.streams.keys(){
+if sid>last and sid%2==1{
+self.streams.remove(sid)
+self.events.push(h2.Event.Reset(sid,h2.REFUSED_STREAM))
+}
+}
+}
+self.events.push(h2.Event.GoAway(last,code,text))
+ok(())
+}
+fn on_window(mut self,f:h2.Frame)->Res[(),h2.Err]{
+if f.payload.len()!=4{
+return err(self.fail(h2.FRAME_SIZE_ERROR,"WINDOW_UPDATE of {f.payload.len()} bytes"))
+}
+let inc=h2.read32(f.payload,0)&2147483647
+if f.stream==0{
+if inc==0{
+return err(self.fail(h2.PROTOCOL_ERROR,"a connection window increase of 0"))
+}
+if self.send_win+inc>h2.MAXWIN{
+return err(self.fail(h2.FLOW_CONTROL_ERROR,"the connection window is over 2^31-1"))
+}
+self.send_win+=inc
+self.pump()
+return ok(())
+}
+if self.is_idle(f.stream){
+return err(self.fail(h2.PROTOCOL_ERROR,"WINDOW_UPDATE on a stream that is idle"))
+}
+match self.streams.get(f.stream){
+some(s)=>{
+if inc==0{
+self.refuse(f.stream,h2.PROTOCOL_ERROR)
+}else if s.send_win+inc>h2.MAXWIN{
+self.refuse(f.stream,h2.FLOW_CONTROL_ERROR)
+}else{
+var t=s
+t.send_win+=inc
+self.streams.insert(f.stream,t)
+self.pump()
+}
+}
+none=>{}
+}
+ok(())
+}
+fn on_settings(mut self,f:h2.Frame)->Res[(),h2.Err]{
+self.cheap+=1
+if f.stream!=0{
+return err(self.fail(h2.PROTOCOL_ERROR,"SETTINGS on a stream"))
+}
+if(f.flags&1)!=0{
+if f.payload.len()!=0{
+return err(self.fail(h2.FRAME_SIZE_ERROR,"SETTINGS acknowledgement with a payload"))
+}
+if not self.acked{
+self.acked=true
+// Our window setting counts from now: the streams open had the default.
+let delta=self.local.window-65535
+if delta!=0{
+for sid in self.streams.keys(){
+var t=self.streams[sid]
+t.recv_win+=delta
+self.streams.insert(sid,t)
+}
+}
+}
+self.events.push(h2.Event.Acked)
+return ok(())
+}
+if f.payload.len()%6!=0{
+return err(self.fail(h2.FRAME_SIZE_ERROR,"SETTINGS of {f.payload.len()} bytes"))
+}
+var i=0
+while i<f.payload.len(){
+let id=(f.payload.byte_at(i)<<8)|f.payload.byte_at(i+1)
+let v=h2.read32(f.payload,i+2)
+i+=6
+match id{
+1=>{
+self.peer.table=v
+self.enc.set_limit(v)
+}
+2=>{
+if v>1{
+return err(self.fail(h2.PROTOCOL_ERROR,"ENABLE_PUSH of {v}"))
+}
+self.peer.push=v
+}
+3=>{
+self.peer.streams=v
+}
+4=>{
+if v>h2.MAXWIN{
+return err(self.fail(h2.FLOW_CONTROL_ERROR,"INITIAL_WINDOW_SIZE of {v}"))
+}
+let delta=v-self.peer.window
+self.peer.window=v
+for sid in self.streams.keys(){
+var t=self.streams[sid]
+if t.send_win+delta>h2.MAXWIN{
+return err(self.fail(h2.FLOW_CONTROL_ERROR,"INITIAL_WINDOW_SIZE puts a stream window over 2^31-1"))
+}
+t.send_win+=delta
+self.streams.insert(sid,t)
+}
+}
+5=>{
+if v<16384 or v>16777215{
+return err(self.fail(h2.PROTOCOL_ERROR,"MAX_FRAME_SIZE of {v}"))
+}
+self.peer.frame=v
+}
+6=>{
+self.peer.list=v
+}
+_=>{}
+}
+}
+self.got_settings=true
+self.out.push(h2.encode_frame(4,1,0,Bytes.of([])))
+self.pump()
+ok(())
+}
+// The part of a HEADERS or DATA payload that is not padding or priority: (start, end), or an error.
+fn unpad(self,f:h2.Frame,priority:Bool)->Res[(Int,Int),Str]{
+var start=0
+var stop=f.payload.len()
+if(f.flags&8)!=0{
+if stop<1{
+return err("a padded frame with no pad length")
+}
+let pad=f.payload.byte_at(0)
+start=1
+stop-=pad
+if stop<start{
+return err("padding as long as the frame")
+}
+}
+if priority and(f.flags&32)!=0{
+start+=5
+if stop<start{
+return err("a frame too short for its priority fields")
+}
+}
+ok((start,stop))
+}
+fn on_headers(mut self,f:h2.Frame)->Res[(),h2.Err]{
+if f.stream==0{
+return err(self.fail(h2.PROTOCOL_ERROR,"HEADERS on stream 0"))
+}
+let(a,b)=match self.unpad(f,true){
+ok(r)=>r
+err(why)=>return err(self.fail(h2.PROTOCOL_ERROR,why))
+}
+self.hdr_sid=f.stream
+self.hdr_end=(f.flags&1)!=0
+self.hdr_parts=[f.payload.slice(a,b)]
+self.hdr_size=b-a
+self.hdr_frames=1
+if self.hdr_size>self.opts.max_list{
+return err(self.fail(h2.ENHANCE_YOUR_CALM,"a header block larger than {self.opts.max_list} bytes"))
+}
+if(f.flags&4)!=0{
+return self.block_done()
+}
+ok(())
+}
+fn on_continuation(mut self,f:h2.Frame)->Res[(),h2.Err]{
+if self.hdr_sid==0{
+return err(self.fail(h2.PROTOCOL_ERROR,"CONTINUATION with no header block"))
+}
+self.hdr_parts.push(f.payload)
+self.hdr_size+=f.payload.len()
+self.hdr_frames+=1
+if self.hdr_size>self.opts.max_list or self.hdr_frames>h2.HEAD_LIMIT{
+return err(self.fail(h2.ENHANCE_YOUR_CALM,"a header block larger than {self.opts.max_list} bytes"))
+}
+if(f.flags&4)!=0{
+return self.block_done()
+}
+ok(())
+}
+// The header block is whole: decoded (an error here ends the connection, the tables are out of step), then handed to the stream.
+fn block_done(mut self)->Res[(),h2.Err]{
+let sid=self.hdr_sid
+let end=self.hdr_end
+let block=Bytes.join_all(self.hdr_parts)
+self.hdr_sid=0
+self.hdr_parts=[]
+self.cheap=0
+let fields=match self.dec.decode(block){
+ok(fs)=>fs
+err(e)=>return err(self.fail(h2.COMPRESSION_ERROR,"the header block: {e}"))
+}
+self.message(sid,fields,end)
+}
+// The fields of a block for stream `sid`: a new request, a response, interim headers or trailers.
+fn message(mut self,sid:Int,fields:List[(Str,Str)],end:Bool)->Res[(),h2.Err]{
+match self.streams.get(sid){
+some(s)=>{
+var t=s
+if self.server{
+// A request's second block: trailers.
+if t.trailed or t.remote_end or not end{
+self.refuse(sid,if t.remote_end{h2.STREAM_CLOSED}else{h2.PROTOCOL_ERROR})
+return ok(())
+}
+match h2.check(fields,2){
+ok(_)=>{}
+err(_)=>{
+self.refuse(sid,h2.PROTOCOL_ERROR)
+return ok(())
+}
+}
+t.trailed=true
+t.remote_end=true
+self.streams.insert(sid,t)
+self.events.push(h2.Event.Headers(sid,fields,true))
+self.close_if_done(sid)
+return ok(())
+}
+if t.remote_end{
+self.refuse(sid,h2.STREAM_CLOSED)
+return ok(())
+}
+if not t.headed{
+match h2.check(fields,1){
+ok(len)=>{
+let status=h2.status_of(fields)
+if status>=100 and status<200{
+if end{
+self.refuse(sid,h2.PROTOCOL_ERROR)
+}else{
+self.events.push(h2.Event.Headers(sid,fields,false))
+}
+return ok(())
+}
+t.headed=true
+t.declared=len
+if status==204 or status==304{
+t.bodiless=true
+}
+}
+err(_)=>{
+self.refuse(sid,h2.PROTOCOL_ERROR)
+return ok(())
+}
+}
+}else{
+if t.trailed or not end{
+self.refuse(sid,h2.PROTOCOL_ERROR)
+return ok(())
+}
+match h2.check(fields,2){
+ok(_)=>{}
+err(_)=>{
+self.refuse(sid,h2.PROTOCOL_ERROR)
+return ok(())
+}
+}
+t.trailed=true
+}
+if end{
+t.remote_end=true
+if t.declared>=0 and t.got!=t.declared and not t.bodiless{
+self.refuse(sid,h2.PROTOCOL_ERROR)
+return ok(())
+}
+}
+self.streams.insert(sid,t)
+self.events.push(h2.Event.Headers(sid,fields,end))
+self.close_if_done(sid)
+ok(())
+}
+none=>{
+if self.server{
+if sid%2==0{
+return err(self.fail(h2.PROTOCOL_ERROR,"a stream opened with an even id"))
+}
+if sid<=self.last_in{
+// A stream that was closed (the block is decoded, nothing is done with it).
+return ok(())
+}
+self.last_in=sid
+if self.sent_goaway{
+self.out.push(h2.encode_frame(3,0,sid,h2.u32(h2.REFUSED_STREAM)))
+return ok(())
+}
+if self.count(false)>=self.local.streams{
+self.out.push(h2.encode_frame(3,0,sid,h2.u32(h2.REFUSED_STREAM)))
+return ok(())
+}
+let len=match h2.check(fields,0){
+ok(len)=>len
+err(_)=>{
+self.out.push(h2.encode_frame(3,0,sid,h2.u32(h2.PROTOCOL_ERROR)))
+return ok(())
+}
+}
+var method=""
+for(n,v)in fields{
+if n==":method"{
+method=v
+}
+}
+let st=h2.Stream{id:sid,local_end:false,remote_end:end,send_win:self.peer.window,recv_win:self.recv0(),pend:Bytes.of([]),fin:false,headed:true,trailed:false,declared:len,got:0,bodiless:method=="HEAD"}
+if end and len>0{
+self.out.push(h2.encode_frame(3,0,sid,h2.u32(h2.PROTOCOL_ERROR)))
+return ok(())
+}
+self.streams.insert(sid,st)
+self.events.push(h2.Event.Headers(sid,fields,end))
+return ok(())
+}
+// A client: blocks for a stream that is not open are answers to streams already reset (ignored), or something that was never started.
+if self.is_idle(sid){
+return err(self.fail(h2.PROTOCOL_ERROR,"HEADERS on a stream that was never opened"))
+}
+ok(())
+}
+}
+}
+fn on_data(mut self,f:h2.Frame)->Res[(),h2.Err]{
+if f.stream==0{
+return err(self.fail(h2.PROTOCOL_ERROR,"DATA on stream 0"))
+}
+let n=f.payload.len()
+if n>self.recv_win{
+return err(self.fail(h2.FLOW_CONTROL_ERROR,"DATA past the connection window"))
+}
+self.recv_win-=n
+let(a,b)=match self.unpad(f,false){
+ok(r)=>r
+err(why)=>return err(self.fail(h2.PROTOCOL_ERROR,why))
+}
+if n==0{
+self.cheap+=1
+}else{
+self.cheap=0
+}
+match self.streams.get(f.stream){
+some(s)=>{
+var t=s
+if t.remote_end or not t.headed{
+self.credit_conn(n)
+self.refuse(f.stream,if t.remote_end{h2.STREAM_CLOSED}else{h2.PROTOCOL_ERROR})
+return ok(())
+}
+if n>t.recv_win{
+self.credit_conn(n)
+self.refuse(f.stream,h2.FLOW_CONTROL_ERROR)
+return ok(())
+}
+t.recv_win-=n
+t.got+=b-a
+let end=(f.flags&1)!=0
+if t.got>self.opts.max_body or(t.bodiless and b>a)or(t.declared>=0 and t.got>t.declared){
+self.credit_conn(n)
+self.refuse(f.stream,if t.got>self.opts.max_body{h2.CANCEL}else{h2.PROTOCOL_ERROR})
+return ok(())
+}
+if end{
+t.remote_end=true
+if t.declared>=0 and t.got!=t.declared and not t.bodiless{
+self.credit_conn(n)
+self.refuse(f.stream,h2.PROTOCOL_ERROR)
+return ok(())
+}
+}
+// What the layer above is given is consumed: the windows are given back as they run low.
+var back=0
+if not end and t.recv_win<=self.local.window/2{
+back=self.local.window-t.recv_win
+t.recv_win+=back
+}
+self.streams.insert(f.stream,t)
+if back>0{
+self.out.push(h2.encode_frame(8,0,f.stream,h2.u32(back)))
+}
+self.credit_conn(n)
+self.events.push(h2.Event.Data(f.stream,f.payload.slice(a,b),end))
+self.close_if_done(f.stream)
+ok(())
+}
+none=>{
+if self.is_idle(f.stream){
+return err(self.fail(h2.PROTOCOL_ERROR,"DATA on a stream that is idle"))
+}
+// A stream that was closed (and maybe reset by us): what arrives still used the connection's window.
+self.credit_conn(n)
+ok(())
+}
+}
+}
+// The connection window is given back as it runs low.
+fn credit_conn(mut self,n:Int){
+self.conn_unacked+=n
+if self.recv_win<=self.opts.conn_window/2 or self.conn_unacked>=self.opts.conn_window/2{
+let back=self.opts.conn_window-self.recv_win
+if back>0{
+self.out.push(h2.encode_frame(8,0,0,h2.u32(back)))
+self.recv_win+=back
+}
+self.conn_unacked=0
+}
+}
+}
