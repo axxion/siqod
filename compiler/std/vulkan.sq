@@ -2326,6 +2326,184 @@ pub fn close(self)!gpu{
 let _r=self.destroy_all(true)
 }
 }
+/// A compute pipeline over the SPIR-V of one `@shader(compute, x, y, z)` function (`siq shader`: one module, entry `main`, the workgroup size in the module): the analogue of
+/// `gpu.ComputePipelineDesc`. The bind group layouts are by group index, as for a render pipeline: a `gpu.BindKind.UniformBlock` entry is a uniform buffer, a `Storage` entry a storage buffer.
+pub struct ComputePipeline{
+pub layouts:List[List[gpu.LayoutEntry]]
+handle:U64
+layout:U64
+set_layouts:List[U64]
+module:U64
+}
+/// One dispatch of `compute`: the pipeline, the bind groups by group index, and the number of workgroups.
+pub struct Dispatch{
+pub pipeline:vulkan.ComputePipeline
+pub groups:List[vulkan.BindGroup]
+pub x:Int
+pub y:Int
+pub z:Int
+}
+@layout(c)
+struct ComputeInfo{
+stype:U32
+next:Ptr[U8]
+flags:U32
+stage:vulkan.StageInfo
+layout:U64
+base:U64
+base_index:I32
+}
+extern "c" {
+@fnptr
+fn vkc_cmd_dispatch(f:Ptr[U8],cmd:Ptr[U8],x:U32,y:U32,z:U32)
+}
+impl vulkan.Device{
+/// A compute pipeline from the module `spv` (a `@shader(compute)` function written by `siq shader`) and the layouts of its bind groups.
+pub fn create_compute_pipeline(self,spv:Bytes,layouts:List[List[gpu.LayoutEntry]])->Res[vulkan.ComputePipeline,gpu.Err]!gpu{
+unsafe{
+let nul:Ptr[U8]=Ptr.null()
+let module=self.create_shader(spv)?
+var set_layouts:List[U64]=[]
+for g in layouts{
+match self.make_set_layout(g){
+ok(h)=>set_layouts.push(h)
+err(e)=>{
+for l in set_layouts{
+self.destroy_handle("vkDestroyDescriptorSetLayout",l)
+}
+self.destroy_handle("vkDestroyShaderModule",module)
+return err(e)
+}
+}
+}
+let sls:Ptr[U64]=Ptr.alloc(set_layouts.len()+1)
+for(i,l)in set_layouts.enumerate(){
+sls.offset(i).write(l)
+}
+let li:Ptr[vulkan.LayoutInfo]=Ptr.alloc(1)
+li.write(vulkan.LayoutInfo{stype:30,next:nul,flags:0,set_count:set_layouts.len().to[U32](),sets:Ptr.from_addr(sls.addr()),push_count:0,pushes:nul})
+let lout:Ptr[U64]=Ptr.alloc(1)
+lout.write(0)
+let rl=vkc_create(self.f("vkCreatePipelineLayout")?,self.dev,Ptr.from_addr(li.addr()),nul,lout)
+let layout=lout.read()
+li.free()
+sls.free()
+lout.free()
+if rl!=0{
+for l in set_layouts{
+self.destroy_handle("vkDestroyDescriptorSetLayout",l)
+}
+self.destroy_handle("vkDestroyShaderModule",module)
+return err(vulkan.fail("VK037","vkCreatePipelineLayout gave {vulkan.result_name(rl.to[Int]())}"))
+}
+let name:Ptr[U8]="main".to_c()
+let ci:Ptr[vulkan.ComputeInfo]=Ptr.alloc(1)
+ci.write(vulkan.ComputeInfo{stype:29,next:nul,flags:0,stage:vulkan.StageInfo{stype:18,next:nul,flags:0,stage:32,module:module,name:name,spec:nul},layout:layout,base:0,base_index:-1})
+let out:Ptr[U64]=Ptr.alloc(1)
+out.write(0)
+let r=vkc_create_pipelines(self.f("vkCreateComputePipelines")?,self.dev,0,1,Ptr.from_addr(ci.addr()),nul,out)
+let handle=out.read()
+out.free()
+ci.free()
+name.free()
+if r!=0{
+for l in set_layouts{
+self.destroy_handle("vkDestroyDescriptorSetLayout",l)
+}
+self.destroy_handle("vkDestroyPipelineLayout",layout)
+self.destroy_handle("vkDestroyShaderModule",module)
+return err(vulkan.fail("VK038","vkCreateComputePipelines gave {vulkan.result_name(r.to[Int]())}"))
+}
+ok(vulkan.ComputePipeline{layouts:layouts,handle:handle,layout:layout,set_layouts:set_layouts,module:module})
+}
+}
+pub fn destroy_compute_pipeline(self,p:vulkan.ComputePipeline)!gpu{
+self.destroy_handle("vkDestroyPipeline",p.handle)
+self.destroy_handle("vkDestroyPipelineLayout",p.layout)
+for l in p.set_layouts{
+self.destroy_handle("vkDestroyDescriptorSetLayout",l)
+}
+self.destroy_handle("vkDestroyShaderModule",p.module)
+}
+/// A compute pass: the dispatches in order in one command buffer, submitted and waited for. What the host and the transfer queue wrote before is visible to the first dispatch, and what
+/// a dispatch wrote is visible to the next (a barrier between them, as between two dispatches of a `gpu.ComputePass`); `read_buffer` reads the result.
+pub fn compute(self,ds:List[vulkan.Dispatch])->Res[Unit,gpu.Err]!gpu{
+unsafe{
+let nul:Ptr[U8]=Ptr.null()
+for d in ds{
+if d.x<0 or d.y<0 or d.z<0 or d.x>65535 or d.y>65535 or d.z>65535{
+return err(vulkan.fail("VK070","a dispatch of {d.x}, {d.y}, {d.z} workgroups: each is 0 to 65535"))
+}
+}
+let cmd=self.begin_commands()?
+let mb:Ptr[vulkan.MemBarrier]=Ptr.alloc(1)
+// TRANSFER (4096) and HOST (16384) writes before the first dispatch: COMPUTE_SHADER (2048) reads of uniforms (8), storage (32) and writes (64).
+mb.write(vulkan.MemBarrier{stype:46,next:nul,src:20480,dst:104})
+vkc_cmd_barrier(self.f("vkCmdPipelineBarrier")?,cmd,20480,2048,0,1,Ptr.from_addr(mb.addr()),0,nul,0,nul)
+var first=true
+for d in ds{
+if not first{
+mb.write(vulkan.MemBarrier{stype:46,next:nul,src:64,dst:104})
+vkc_cmd_barrier(self.f("vkCmdPipelineBarrier")?,cmd,2048,2048,0,1,Ptr.from_addr(mb.addr()),0,nul,0,nul)
+}
+first=false
+vkc_cmd_bind_pipeline(self.f("vkCmdBindPipeline")?,cmd,1,d.pipeline.handle)
+if d.groups.len()>0{
+let sets:Ptr[U64]=Ptr.alloc(d.groups.len())
+for(i,g)in d.groups.enumerate(){
+sets.offset(i).write(g.handle)
+}
+vkc_cmd_bind_sets(self.f("vkCmdBindDescriptorSets")?,cmd,1,d.pipeline.layout,0,d.groups.len().to[U32](),sets,0,Ptr.null())
+sets.free()
+}
+vkc_cmd_dispatch(self.f("vkCmdDispatch")?,cmd,d.x.to[U32](),d.y.to[U32](),d.z.to[U32]())
+}
+mb.free()
+self.finish_commands(cmd)
+}
+}
+/// The bytes of a buffer made with `gpu.COPY_SRC` (after `compute`, the storage buffer a stage wrote), copied into a host-visible buffer: the host waits for the fence.
+pub fn read_buffer(self,b:vulkan.Buffer)->Res[Bytes,gpu.Err]!gpu{
+unsafe{
+if (b.usage&gpu.COPY_SRC)==0{
+return err(vulkan.fail("VK071","read_buffer needs a buffer made with `gpu.COPY_SRC`"))
+}
+let nul:Ptr[U8]=Ptr.null()
+let stg=self.create_buffer(b.size,gpu.COPY_DST,true)?
+let cmd=match self.begin_commands(){
+ok(c)=>c
+err(e)=>{
+self.destroy_buffer(stg)
+return err(e)
+}
+}
+// COMPUTE_SHADER (2048) writes (64) before TRANSFER (4096) reads (2048).
+let mb:Ptr[vulkan.MemBarrier]=Ptr.alloc(1)
+mb.write(vulkan.MemBarrier{stype:46,next:nul,src:64,dst:2048})
+vkc_cmd_barrier(self.f("vkCmdPipelineBarrier")?,cmd,2048,4096,0,1,Ptr.from_addr(mb.addr()),0,nul,0,nul)
+let rg:Ptr[vulkan.BufCopy]=Ptr.alloc(1)
+rg.write(vulkan.BufCopy{src:0,dst:0,size:b.size.to[U64]()})
+vkc_cmd_copy_buffer(self.f("vkCmdCopyBuffer")?,cmd,b.handle,stg.handle,1,Ptr.from_addr(rg.addr()))
+rg.free()
+// TRANSFER (4096) writes (4096) before HOST (16384) reads (8192).
+mb.write(vulkan.MemBarrier{stype:46,next:nul,src:4096,dst:8192})
+vkc_cmd_barrier(self.f("vkCmdPipelineBarrier")?,cmd,4096,16384,0,1,Ptr.from_addr(mb.addr()),0,nul,0,nul)
+mb.free()
+let res=self.finish_commands(cmd)
+var out:List[Int]=[]
+if res.is_ok(){
+for i in 0..b.size{
+out.push(stg.mem.mapped.offset(i).read().to[Int]())
+}
+}
+self.destroy_buffer(stg)
+match res{
+ok(_)=>ok(Bytes.of(out))
+err(e)=>err(e)
+}
+}
+}
+}
 impl vulkan.Device{
 fn descriptor_kind(k:gpu.BindKind)->Int{
 match k{
@@ -2338,13 +2516,13 @@ Sampler=>0
 Comparison=>0
 }
 }
-/// A descriptor set layout of the entries (visible to the vertex and the fragment stage).
+/// A descriptor set layout of the entries (visible to the vertex, the fragment and the compute stage: one layout serves a render and a compute pipeline).
 fn make_set_layout(self,entries:List[gpu.LayoutEntry])->Res[U64,gpu.Err]!gpu{
 unsafe{
 let nul:Ptr[U8]=Ptr.null()
 let bs:Ptr[vulkan.SetLayoutBinding]=Ptr.alloc(entries.len()+1)
 for(i,e)in entries.enumerate(){
-bs.offset(i).write(vulkan.SetLayoutBinding{binding:e.binding.to[U32](),kind:vulkan.Device.descriptor_kind(e.kind).to[U32](),count:1,stages:17,samplers:nul})
+bs.offset(i).write(vulkan.SetLayoutBinding{binding:e.binding.to[U32](),kind:vulkan.Device.descriptor_kind(e.kind).to[U32](),count:1,stages:49,samplers:nul})
 }
 let ci:Ptr[vulkan.DescSetInfo]=Ptr.alloc(1)
 ci.write(vulkan.DescSetInfo{stype:32,next:nul,flags:0,count:entries.len().to[U32](),bindings:Ptr.from_addr(bs.addr())})

@@ -59,6 +59,13 @@ fn a_vulkan_device_opens_and_its_queue_works_or_the_machine_has_none() {
         for name in ["typed n=0 32x32:", "typed n=1 32x32:"] {
             assert!(out.lines().any(|l| l.starts_with(name) && l.contains("2 of 2 probe pixels drawn")), "{name} missing: {out}");
         }
+        // 5.9g2d2: a fragment stage that writes its own depth (`frag_depth`: `BuiltIn FragDepth` and `DepthReplacing` under the layer): the depth test uses it, on both devices.
+        assert!(out.lines().any(|l| l.starts_with("frag_depth 40x40") && l.ends_with("left green true, right red true")), "frag_depth missing: {out}");
+        // 5.9g2d2: typed compute stages that write a storage buffer: the words are the ones `gpu.soft` computes from the same function (no tolerance), and the stage did write.
+        for name in ["particles dt=0.5 ", "particles dt=0.25 "] {
+            assert!(out.lines().any(|l| l.starts_with(name) && l.contains(": 0 of 288 bytes differ from gpu.soft")), "{name} missing: {out}");
+        }
+        assert!(out.lines().any(|l| l.starts_with("fill 16 floats: 0 of 64 bytes differ from gpu.soft")), "fill missing: {out}");
         // The scenes with textures, shadows and mip levels (`scenes2.sq`) ran too, each with its figures.
         for name in ["sampling:", "formats:", "shadow:", "mip_chain:", "mip_explicit:", "mip_trilinear:", "mip_affine:", "deriv:", "mip_formats:"] {
             assert!(out.lines().any(|l| l.starts_with(name)), "{name} missing: {out}");
