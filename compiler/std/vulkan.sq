@@ -1242,6 +1242,9 @@ pub targets:List[gpu.ColorTarget]
 pub depth:Opt[gpu.DepthState]
 /// The bind group layouts by group index (as in `gpu.RenderPipelineDesc`): a uniform or storage entry is a storage buffer (`siq shader` declares every buffer of `gpu.Binds` so), a texture a sampled image and a sampler a sampler.
 pub layouts:List[List[gpu.LayoutEntry]]
+/// As `gpu.RenderPipelineDesc.frag_depth`: whether the fragment stage writes its own depth (`gpu.color_depth`, `BuiltIn FragDepth`). Vulkan takes it from the module, so the flag only says what the
+/// caller means: a pipeline whose flag and module disagree is refused with `GPU044` (and `true` needs a fragment stage and a depth state, as on `gpu.soft`).
+pub frag_depth:Bool
 }
 pub struct Pipeline{
 pub desc:vulkan.PipelineDesc
@@ -1297,6 +1300,54 @@ handle:U64
 pool:U64
 layout:U64
 images:List[vulkan.Image]
+}
+/// Whether the SPIR-V module `spv` writes the fragment depth: it decorates a variable `BuiltIn FragDepth` (`siq shader` writes that, with `DepthReplacing`, for a stage that returns `gpu.color_depth`).
+pub fn module_writes_frag_depth(spv:Bytes)->Bool{
+let n=spv.len()/4
+var i=5
+while i<n{
+let w=spv.byte_at(i*4).to[Int]()|(spv.byte_at(i*4+1).to[Int]()<<8)|(spv.byte_at(i*4+2).to[Int]()<<16)|(spv.byte_at(i*4+3).to[Int]()<<24)
+let count=w>>16
+if count==0{
+return false
+}
+// OpDecorate (71): target, decoration, operand; BuiltIn (11) FragDepth (22).
+if (w&65535)==71 and count>=4 and i+3<n{
+let dec=spv.byte_at((i+2)*4).to[Int]()
+let arg=spv.byte_at((i+3)*4).to[Int]()
+if dec==11 and arg==22{
+return true
+}
+}
+i+=count
+}
+false
+}
+/// What `create_pipeline` checks before it calls Vulkan: `frag_depth: true` needs a fragment stage and a depth state (`GPU044`, as `gpu.soft`), and the flag must say what the fragment module does
+/// (`GPU044`): a module that writes `BuiltIn FragDepth` under `frag_depth: false` would have the device use the depth while `gpu.soft` ignores it, and a flag `true` over a module that does not write it would
+/// have `gpu.soft` and the device disagree the other way.
+pub fn check_pipeline_desc(desc:vulkan.PipelineDesc)->Res[Bool,gpu.Err]{
+if desc.frag_depth{
+if desc.fragment.is_none(){
+return err(vulkan.fail("GPU044","pipeline: `frag_depth: true` needs a fragment stage; give `fragment: some(..)` or set `frag_depth: false`"))
+}
+if desc.depth.is_none(){
+return err(vulkan.fail("GPU044","pipeline: `frag_depth: true` needs a depth state; give `depth: some(gpu.DepthState.test(..))`"))
+}
+}
+match desc.fragment{
+some(b)=>{
+let writes=vulkan.module_writes_frag_depth(b)
+if writes and not desc.frag_depth{
+return err(vulkan.fail("GPU044","pipeline: the fragment module writes `BuiltIn FragDepth` (its stage returns `gpu.color_depth`) but `frag_depth` is `false`; set `frag_depth: true` (and give a depth state)"))
+}
+if desc.frag_depth and not writes{
+return err(vulkan.fail("GPU044","pipeline: `frag_depth: true` but the fragment module does not write `BuiltIn FragDepth`; its stage must return `gpu.color_depth(c, d)` or set `frag_depth: false`"))
+}
+}
+none=>{}
+}
+ok(true)
 }
 impl vulkan.Device{
 /// The device-level function `name`, fetched once through `vkGetDeviceProcAddr`.
@@ -1728,6 +1779,10 @@ return err(vulkan.fail("VK066","a pipeline for a swap chain has one colour targe
 self.make_pipeline(desc,sc.format_code())
 }
 fn make_pipeline(self,desc:vulkan.PipelineDesc,first_format:Int)->Res[vulkan.Pipeline,gpu.Err]!gpu{
+match vulkan.check_pipeline_desc(desc){
+err(e)=>return err(e)
+ok(_)=>{}
+}
 unsafe{
 if not self.independent_blend and desc.targets.len()>1{
 for t in desc.targets{

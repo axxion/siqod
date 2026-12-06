@@ -33,7 +33,7 @@ pub fn main() !io !gpu {
 
 ## Pipelines and passes
 
-- `d.create_pipeline(vulkan.PipelineDesc { vertex, fragment, buffers, topology, cull, front, targets, depth, layouts })`: `vertex` and `fragment` are the `.spv` bytes (entry `main`), the rest is `std.gpu`'s. Viewport, scissor and blend constants are dynamic.
+- `d.create_pipeline(vulkan.PipelineDesc { vertex, fragment, buffers, topology, cull, front, targets, depth, layouts, frag_depth })`: `vertex` and `fragment` are the `.spv` bytes (entry `main`), the rest is `std.gpu`'s; `frag_depth` must say what the fragment module does (`GPU044`). Viewport, scissor and blend constants are dynamic.
 - `d.render([vulkan.ColorAtt { target, clear }], depth, [vulkan.Draw])`: one pass; `clear: none` loads. `vulkan.draw(pipeline, vertex_buffers, count)` makes a plain `Draw`; a `Draw` has the index buffer (`index32`), instance and base counts, the blend constant, the bind groups and a `scissor: Opt[(x, y, w, h)]`. A pass may have no colour (a shadow map: depth only; its size is the depth image's). One command buffer, submitted and waited for; barriers are conservative (`ALL_COMMANDS` around each pass).
 
 ## A window
@@ -47,7 +47,7 @@ pub fn main() !io !gpu {
 
 ## Against `gpu.soft`
 
-`compiler/tests/vulkan` draws each scene once as data on `gpu.soft` and on the device and compares the images (gradient, perspective, depth, culling, instances, blending, the lit cube, the crowd, sampling, all colour formats, a shadow map, mip chains, explicit levels, levels from derivatives, the forge-like scene); tolerances: 2 of 255 for colour, 2 half-float steps, 8 steps of 2^-20 for floats, depth 16-bit 2, 32-bit 16 steps of 2^-24. Derivatives (`FragIn.dx`) are taken inside a block of 2 by 2 pixels on both. `mip_trilinear` (levels from `dpdx` on a perspective plane): the trilinear half is checked at 8 (within 6), the level-rounding half is reported (a few pixels round the other way). The forge-like scene (5,992 surfels, 64 instances, a shadow map, 320 by 180) differs in 1% of its pixels because the ground's quads overlap in one plane and tie in the depth test; 1 to 3 mm apart, 3 of 57,600 pixels are over 2 (silhouette and shadow edges). `cube spv --forge 300 [W H SM [apart]]` draws it into the swap chain: 0.5 ms a frame at 1920 by 1080.
+`compiler/tests/vulkan` draws each scene once as data on `gpu.soft` and on the device and compares the images (depth, culling, instances, blending, the lit cube, the crowd, textures, all formats, shadows, mips, `frag_depth`, the forge-like scene); tolerances: 2 of 255 for colour, 2 half-float steps, 8 steps of 2^-20 for floats, depth 16-bit 2, 32-bit 16 steps of 2^-24. Derivatives (`FragIn.dx`) are taken inside a block of 2 by 2 pixels on both. `mip_trilinear` (levels from `dpdx` on a perspective plane): the trilinear half is checked at 8 (within 6), the level-rounding half is reported (a few pixels round the other way). The forge-like scene (5,992 surfels, 64 instances, a shadow map, 320 by 180) differs in 1% of its pixels because the ground's quads overlap in one plane and tie in the depth test; 1 to 3 mm apart, 3 of 57,600 pixels are over 2 (silhouette and shadow edges). `cube spv --forge 300 [W H SM [apart]]` draws it into the swap chain: 0.5 ms a frame at 1920 by 1080.
 
 ## Errors
 
@@ -55,4 +55,4 @@ pub fn main() !io !gpu {
 
 ## Open, and testing
 
-Not yet: presenting on Linux (X11/Wayland surfaces), a pipeline cache on disk, inferred (not conservative) barriers, a `gpu.Device` kind that runs a whole `std.gpu` program, compute pipelines; no validation layer is enabled (not installed here). `cargo test --test vulkan --test vulkan_window` builds the package and the example and runs them: `skip: REASON` without a loader, a device (or, for the window, a desktop). Mesa's `lavapipe` runs them on Linux without a GPU.
+Not yet: presenting on Linux (X11/Wayland surfaces), a pipeline cache on disk, inferred (not conservative) barriers, a `gpu.Device` kind that runs a whole `std.gpu` program, compute pipelines; the module enables no validation layer. `cargo test --test vulkan --test vulkan_window` builds the package and the example and runs them: `skip: REASON` without a loader, a device (or, for the window, a desktop). Mesa's `lavapipe` runs them on Linux without a GPU.

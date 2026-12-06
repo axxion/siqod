@@ -55,6 +55,8 @@ fn a_vulkan_device_opens_and_its_queue_works_or_the_machine_has_none() {
         assert!(out.starts_with("device: "), "{out}");
         assert!(!out.contains("VUID-") && !out.contains("Validation Error") && !out.contains("Validation Warning"), "the validation layer says: {out}");
         assert!(out.contains("queue ok\n") && out.ends_with("compare ok\nclosed\n"), "{out}");
+        // 5.9g2d2: the pipeline flag `frag_depth` against the fragment module (`GPU044`), checked before any device is opened (a module that writes the depth under `false`, one that does not under `true`).
+        assert!(out.lines().any(|l| l == "depth flag ok"), "depth flag missing: {out}");
         // The typed interface (5.9g2d2: `@location` structs, a uniform block and a storage block) ran on both devices.
         for name in ["typed n=0 32x32:", "typed n=1 32x32:"] {
             assert!(out.lines().any(|l| l.starts_with(name) && l.contains("2 of 2 probe pixels drawn")), "{name} missing: {out}");
