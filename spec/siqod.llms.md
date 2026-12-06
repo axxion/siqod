@@ -191,7 +191,7 @@ ok(lines[0])
 
 - Failure is `Res[T, E]` or `Opt[T]`; there are no exceptions.
 - `?` returns early with the error (in a function returning `Res`) or `none` (returning `Opt`); where the error type is `Str`, any error that can be shown becomes its text. `@derive(Json)` is not needed: a type whose parts have a JSON form has one.
-- `x.unwrap()`, `x.expect("why")` panic on failure (`!panic` is inferred); `unwrap_or(d)` does not.
+- `x.unwrap()`, `x.expect("why")` panic on failure; `unwrap_or(d)` does not.
 - An `Opt` or `Res` is not put into text or `print`ed (E0482): write `"{x.unwrap_or(0)}"` or `"{x.show()}"` (`some(3)`). A method of the `T` inside needs `.unwrap()` or `?` first.
 - An unused `Res` is an error: handle it, use `?`, or write `let _ = f()`.
 
@@ -205,14 +205,13 @@ A function lists its effects after its return type: `fn f() -> Int !io !panic`.
 | `!io` | `!stdio` and `!fs !net !env !proc !time !rand` |
 | `!fs` `!env` `!time` | `std.fs`, `std.env`, `std.time` |
 | `!async` | waiting for tasks (`std.task`) |
-| `!panic` | `unwrap`, `expect`, `panic(...)`, `assert` (inferred, never written) |
+| `!panic` | `unwrap`, `expect`, `panic(...)`, `assert` (inferred, never written); `!nopanic`, `!noalloc` forbid it and heap growth: `siq topic bounds` |
 | `!unsafe` | `unsafe { }` blocks, raw pointers |
 | `!ffi` | calls to `extern` functions |
-| `!ui` | `std.ui` |
 
 - `with v{...}` runs the block, then `v.exit()` (trait `Scope`) on any way out.
 - Tests replace effects: `with fs=fs.memory(){...}` (`siq topic testing`).
-- A function with no effects is pure. A `pub` function declares all its effects (`print` is `!stdio`); private functions and `main` have them inferred (a list there is a minimum).
+- A function with no effects is pure. A `pub` function declares all its effects; private functions and `main` have them inferred (a list there is a minimum).
 - Effect variables (lowercase generics) serve pure and effectful callers: `fn apply[e](f: || -> Int !e) -> Int !e`.
 
 ## Contracts and tests
@@ -291,7 +290,7 @@ Use these, not loops: `xs.sum()`, `xs.prod()`, `xs.max_by(_.len())`, `xs.sort_by
 | `std.net` | `connect(host, port)`, `listen(host, port)`, `c.read_line()`, `write_line(s)`, `l.accept()`: `siq topic net`/`netplay` |
 | `std.http` | `get(url)`, `post(url, text)` -> `Res[http.Response, _]` (`status`, `text()`); `http.listen(host, port)?.serve(\|req\| http.reply(200, text))` |
 
-A window with a picture, keys, mouse (`!ui`: Windows, macOS, Linux): `std.window`, `siq topic window`. Sound (`!audio`: `siq topic audio`) and gamepads (`siq topic input`). Also `std.url`, `base64`, `hash`, `csv`, `regex`, `date`, `cli`, `log`, `compress`, `png`, `template`, `crypto`, `tls` (`siq topic text`); `siq api std.x` lists a module.
+A window with a picture, keys, mouse (`!ui`: Windows, macOS, Linux): `std.window`, `std.ui`, `siq topic window`. Sound (`!audio`: `siq topic audio`) and gamepads (`siq topic input`). Also `std.url`, `base64`, `hash`, `csv`, `regex`, `date`, `cli`, `log`, `compress`, `png`, `template`, `crypto`, `tls` (`siq topic text`); `siq api std.x` lists a module.
 
 ## Low level
 

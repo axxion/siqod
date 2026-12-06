@@ -107,3 +107,12 @@ fn freestanding_limits_and_failures() {
     let errs = common::build_target("t.sq", "print(io.read_line().unwrap_or(\"\"))\n", "freestanding", false).unwrap().unwrap_err();
     assert!(errs[0].contains("no standard input"), "{errs:?}");
 }
+
+/// 7.9: the callbacks of `tests/bounds/ok_callbacks.sq` (bounded, so they neither allocate nor stop) print the same console on a
+/// machine without an operating system as on the interpreter.
+#[test]
+fn bounded_callbacks_run_freestanding() {
+    let src = include_str!("bounds/ok_callbacks.sq");
+    let (status, out) = boot(&build(src, true));
+    assert_eq!((status, out), (0, interpret(src)));
+}
