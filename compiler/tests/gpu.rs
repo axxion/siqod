@@ -52,6 +52,12 @@ fn the_typed_shader_interface_draws_what_the_buffers_say_on_the_soft_device() {
     run_tests("src/typed_tests.sq", "gpu-typed");
 }
 
+/// 5.9g2d2: a typed compute stage that writes a storage block (`mut s: gpu.Storage[T]`) computes on `gpu.soft` the words worked out by hand.
+#[test]
+fn a_typed_compute_stage_writes_its_storage_block_on_the_soft_device() {
+    run_tests("src/compute_tests.sq", "gpu-compute");
+}
+
 #[test]
 fn blending_sampling_formats_and_targets_obey_their_rules() {
     run_tests("src/soft3_tests.sq", "gpu-soft3");
@@ -465,6 +471,48 @@ fn the_validator_refuses_damaged_blocks() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 5.9g2d2: stores to a storage block (`mut s: gpu.Storage[T]`): the typed compute module is valid as written (no `NonWritable`), and damaged copies are refused: the
+/// block marked `NonWritable` (as a read-only one is), a store redirected to the uniform block, and a store of a value of another type than its pointer's.
+#[test]
+fn the_validator_refuses_stores_through_read_only_blocks() {
+    let dir = common::scratch("gpu-spirv-stores");
+    std::fs::create_dir_all(&dir).unwrap();
+    let gold = common::root().join("compiler/tests/gpu/spirv");
+    let cs = words_of(&std::fs::read(gold.join("gpu_tests.compute_typed.step.spv")).unwrap());
+    let (s, text) = validate(&dir, "ok.spv", &bytes_of(&cs));
+    assert_eq!(s, 0, "{text}");
+    let ins = instructions(&cs);
+    assert!(ins.iter().any(|i| i.1 == 62), "the module stores");
+    assert!(!ins.iter().any(|i| i.1 == 72 && cs[i.0 + 3] == 24), "a written block has no NonWritable");
+    let refuse = |name: &str, w: &[u32], want: &str| {
+        let (status, text) = validate(&dir, name, &bytes_of(w));
+        assert!(status != 0 && text.contains(want), "{name}: expected `{want}`, got status {status}: {text}");
+    };
+    // The block marked NonWritable (OpMemberDecorate top 0 NonWritable) after the fact: its struct is the one whose only member is the runtime array.
+    let rt = ins.iter().find(|i| i.1 == 29).map(|i| cs[i.0 + 1]).unwrap();
+    let top = ins.iter().find(|i| i.1 == 30 && i.2 == 3 && cs[i.0 + 2] == rt).map(|i| cs[i.0 + 1]).unwrap();
+    let at = ins.iter().find(|i| i.1 == 72).unwrap().0;
+    let mut m = cs.clone();
+    for (k, w) in [(4u32 << 16) | 72, top, 0, 24].iter().enumerate() {
+        m.insert(at + k, *w);
+    }
+    refuse("nonwritable.spv", &m, "NonWritable");
+    // A store whose pointer is a chain into the uniform block: the first chain whose base is the uniform variable.
+    let uvar = ins.iter().find(|i| i.1 == 59 && cs[i.0 + 3] == 2).map(|i| cs[i.0 + 2]).unwrap();
+    let uchain = ins.iter().find(|i| i.1 == 65 && cs[i.0 + 3] == uvar).map(|i| cs[i.0 + 2]).unwrap();
+    let store = ins.iter().find(|i| i.1 == 62).unwrap();
+    let mut m = cs.clone();
+    m[store.0 + 1] = uchain;
+    refuse("uniform_store.spv", &m, "read-only storage class");
+    // A store of an integer where the pointer is to a float: the value replaced by a loaded integer.
+    let int_t = ins.iter().find(|i| i.1 == 21 && cs[i.0 + 2] == 32 && cs[i.0 + 3] == 1).map(|i| cs[i.0 + 1]).unwrap();
+    let an_int = ins.iter().find(|i| i.1 == 61 && cs[i.0 + 1] == int_t).map(|i| cs[i.0 + 2]).unwrap();
+    let mut m = cs.clone();
+    m[store.0 + 2] = an_int;
+    refuse("store_type.spv", &m, "writes a type other than its pointer");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 5.9g2d2: what the checker says of a typed entry point that is not one: a resource without `@group` and `@binding`, a block of a type a block cannot hold, a stage
 /// struct with a field that has no attribute, a vertex output without `@builtin(position)`; and the typed forms that are right pass.
 #[test]
@@ -522,6 +570,36 @@ fn vs(i: VI) -> NoPos {
     let (s, t) = check("noloc", "@shader(vertex)
 fn vs(i: VI, @group(0) @binding(0) u: gpu.Uniform[P]) -> gpu.FragOut {
     gpu.color(i.p)
+}");
+    assert!(s != 0 && t.contains("E0498"), "{t}");
+    // 5.9g2d2, typed compute stages: a `mut` storage block that the stage writes is the right form; `mut` on a uniform block, a result, a write without `mut`, and a
+    // compute input struct with a field of the wrong type or no attribute are refused.
+    let (s, t) = check("cright", "struct CI { @builtin(global_invocation_id) g: (Int, Int, Int), @builtin(workgroup_id) w: (Int, Int, Int) }
+@shader(compute, 4, 1, 1)
+fn cs(i: CI, @group(0) @binding(0) u: gpu.Uniform[P], @group(0) @binding(1) mut s: gpu.Storage[P]) {
+    s.items[i.g.0].k = u.value.k + i.w.0.to[F32]()
+}");
+    assert_eq!((s, t.trim()), (0, "ok"), "{t}");
+    let (s, t) = check("cmutuniform", "struct CI { @builtin(global_invocation_id) g: (Int, Int, Int) }
+@shader(compute)
+fn cs(i: CI, @group(0) @binding(0) mut u: gpu.Uniform[P]) {
+}");
+    assert!(s != 0 && t.contains("E0490"), "{t}");
+    let (s, t) = check("cresult", "struct CI { @builtin(global_invocation_id) g: (Int, Int, Int) }
+@shader(compute)
+fn cs(i: CI, @group(0) @binding(0) s: gpu.Storage[P]) -> F32 {
+    s.items[0].k
+}");
+    assert!(s != 0 && t.contains("E0498"), "{t}");
+    let (s, t) = check("cnomut", "struct CI { @builtin(global_invocation_id) g: (Int, Int, Int) }
+@shader(compute)
+fn cs(i: CI, @group(0) @binding(0) s: gpu.Storage[P]) {
+    s.items[0].k = 1.0
+}");
+    assert!(s != 0 && t.contains("E0408"), "{t}");
+    let (s, t) = check("cbadin", "struct CI { @builtin(global_invocation_id) g: Int }
+@shader(compute)
+fn cs(i: CI, @group(0) @binding(0) mut s: gpu.Storage[P]) {
 }");
     assert!(s != 0 && t.contains("E0498"), "{t}");
     let _ = std::fs::remove_dir_all(&dir);
@@ -905,5 +983,22 @@ fn main() {
     let o = common::siq_in(&dir, &["shader", "picks.sq"]);
     let text = format!("{}{}", o.stdout, o.stderr);
     assert!(o.status == 1 && text.contains("E0500"), "{text}");
+    // A fragment stage that writes a storage buffer (`mut`): checked, but not lowered (5.9g2d2: only a compute stage writes).
+    let src = "struct W { k: F32 }
+struct FI { @location(0) c: gpu.Vec4 }
+struct FO { @location(0) c: gpu.Vec4 }
+@shader(fragment)
+fn writes(f: FI, @group(0) @binding(0) mut s: gpu.Storage[W]) -> FO {
+    s.items[0].k = 1.0
+    FO { c: f.c }
+}
+
+fn main() {
+}
+";
+    std::fs::write(dir.join("writes.sq"), src).unwrap();
+    let o = common::siq_in(&dir, &["shader", "writes.sq"]);
+    let text = format!("{}{}", o.stdout, o.stderr);
+    assert!(o.status == 1 && text.contains("E0499") && text.contains("only a compute stage writes"), "{text}");
     let _ = std::fs::remove_dir_all(&dir);
 }

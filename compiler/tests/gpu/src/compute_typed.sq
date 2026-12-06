@@ -1,0 +1,143 @@
+// A typed compute stage that writes a storage buffer (5.9g2d2): `@builtin(global_invocation_id)` in a struct, a uniform block `gpu.Uniform[T]` and a storage block
+// `mut s: gpu.Storage[T]` that the stage writes (`s.items[k].pos = v`, `s.items[k].n += 1`); a `mut` storage block has no `NonWritable` in its SPIR-V module
+// (`compiler/tests/gpu/spirv/gpu_tests.compute_typed.step.spv`), one that is not `mut` keeps it.
+// `gpu.soft` still takes a stage as `fn(ComputeIn, Binds)`: the adapter `step_soft` reads the buffers from the bound words, calls the very same function with a
+// `mut` copy of the buffer and returns the words that changed (`gpu.diff_items`), so what `gpu.soft` computes is what the module must give on a device
+// (`tests/vulkan/src/particles.sq` compares them on `lavapipe`).
+// The uniform block, in std140: `dt` at byte 0, `count` at 4. One element of the storage buffer, in std430: `pos` at byte 0, `vel` at 8, `n` at 16, the stride 24
+// (the largest alignment is 8): the word 5 of an element is padding, which a write never touches.
+struct Params {
+    dt: F32
+    count: Int
+}
+struct Particle {
+    pos: gpu.Vec2
+    vel: gpu.Vec2
+    n: Int
+}
+struct CIn {
+    @builtin(global_invocation_id) gid: (Int, Int, Int)
+}
+
+/// One step of a particle: it moves by its velocity, counts twice (the second count reads what the first wrote), and then either stops (`pos.x` was above 100)
+/// or sets its velocity from the new position (a read of the buffer after the writes).
+@shader(compute, 8, 1, 1)
+fn step(i: CIn, @group(0) @binding(0) u: gpu.Uniform[Params], @group(0) @binding(1) mut s: gpu.Storage[Particle]) {
+    let k = i.gid.0
+    if k < u.value.count {
+        let p = s.items[k]
+        s.items[k].pos = gpu.v2(p.pos.x + p.vel.x * u.value.dt, p.pos.y + p.vel.y * u.value.dt)
+        s.items[k].n += 1
+        s.items[k].n += 1
+        if p.pos.x > 100.0 {
+            s.items[k].vel = gpu.v2(0.0, 0.0)
+        } else {
+            let q = s.items[k]
+            s.items[k].vel = gpu.v2(q.vel.x - 1.0, q.pos.y)
+        }
+    }
+}
+
+fn read_particle(b: gpu.Binds, i: Int) -> Particle {
+    let w = i * 6
+    Particle { pos: gpu.v2(b.f32(0, 1, w), b.f32(0, 1, w + 1)), vel: gpu.v2(b.f32(0, 1, w + 2), b.f32(0, 1, w + 3)), n: b.i32(0, 1, w + 4) }
+}
+fn particle_words(p: Particle) -> List[Int] {
+    [gpu.f32_bits(p.pos.x), gpu.f32_bits(p.pos.y), gpu.f32_bits(p.vel.x), gpu.f32_bits(p.vel.y), gpu.i32_bits(p.n), -1]
+}
+/// What the stage of `gpu.soft` does: the same words the blocks have.
+pub fn step_soft(inv: gpu.ComputeIn, b: gpu.Binds) -> List[gpu.Poke] {
+    let before = gpu.load_items(b.words(0, 1) / 6, b, read_particle)
+    var s = gpu.Storage { items: before }
+    step(CIn { gid: inv.global_id }, gpu.Uniform { value: Params { dt: b.f32(0, 0, 0), count: b.i32(0, 0, 1) } }, mut s)
+    gpu.diff_items(0, 1, 6, before, s.items, particle_words)
+}
+
+pub fn layout() -> List[gpu.LayoutEntry] {
+    [gpu.LayoutEntry { binding: 0, kind: gpu.BindKind.UniformBlock }, gpu.LayoutEntry { binding: 1, kind: gpu.BindKind.Storage }]
+}
+/// The uniform block (16 bytes): `dt`, `count`.
+pub fn params(dt: F32, count: Int) -> Bytes {
+    gpu.u32s([gpu.f32_bits(dt), count, 0, 0])
+}
+/// Twelve particles of six words (the padding word is a marker that must survive): (x, y, vx, vy, n, marker).
+pub fn particles() -> Bytes {
+    var words: List[Int] = []
+    for i in 0..12 {
+        let x = if i == 3 { 200.0 } else { i.to[F32]() * 2.0 }
+        words.push(gpu.f32_bits(x))
+        words.push(gpu.f32_bits(0.5 * i.to[F32]()))
+        words.push(gpu.f32_bits(4.0))
+        words.push(gpu.f32_bits(-2.0))
+        words.push(gpu.i32_bits(i - 5))
+        words.push(2023406814)
+    }
+    gpu.u32s(words)
+}
+/// The buffer after one dispatch of 2 workgroups (16 invocations) with `count` 10, on `gpu.soft`.
+pub fn run(dt: F32) -> Bytes !gpu {
+    let dev = gpu.soft().unwrap()
+    let q = dev.queue()
+    let ub = dev.create_buffer_with(gpu.UNIFORM | gpu.COPY_DST, params(dt, 10), "params").unwrap()
+    let sb = dev.create_buffer_with(gpu.STORAGE | gpu.COPY_SRC | gpu.COPY_DST, particles(), "particles").unwrap()
+    let lay = layout()
+    let bg = dev.create_bind_group(lay, [gpu.BindEntry { binding: 0, res: gpu.Resource.Uniform(ub) }, gpu.BindEntry { binding: 1, res: gpu.Resource.Storage(sb) }]).unwrap()
+    let pl = dev.create_typed_compute_pipeline(gpu.TypedComputeDesc { label: "step", shader: compute_typed.step_soft, workgroup: (8, 1, 1), layouts: [lay] }).unwrap()
+    var e = dev.encoder()
+    var c = e.begin_compute_pass()
+    c.set_pipeline(pl)
+    c.set_bind_group(0, bg)
+    c.dispatch(2, 1, 1)
+    e.end_compute_pass(own c)
+    q.submit([e.finish().unwrap()]).unwrap()
+    q.read_buffer(sb, 0, 288).unwrap()
+}
+
+/// A loop with a `continue`, a store after the loop and an early `return` that skips it: `k` 1 stops after writing two elements. A buffer of plain `F32`.
+@shader(compute, 4, 1, 1)
+fn fill(i: CIn, @group(0) @binding(0) mut s: gpu.Storage[F32]) {
+    let k = i.gid.0
+    for j in 0..4 {
+        if j == 2 {
+            continue
+        }
+        s.items[k * 4 + j] = k.to[F32]() * 10.0 + j.to[F32]()
+        if k == 1 and j == 1 {
+            return
+        }
+    }
+    s.items[k * 4 + 2] = -1.0
+}
+fn read_float(b: gpu.Binds, i: Int) -> F32 {
+    b.f32(0, 0, i)
+}
+fn float_words(x: F32) -> List[Int] {
+    [gpu.f32_bits(x)]
+}
+pub fn fill_soft(inv: gpu.ComputeIn, b: gpu.Binds) -> List[gpu.Poke] {
+    let before = gpu.load_items(b.words(0, 0), b, read_float)
+    var s = gpu.Storage { items: before }
+    fill(CIn { gid: inv.global_id }, mut s)
+    gpu.diff_items(0, 0, 1, before, s.items, float_words)
+}
+/// The 16 floats of the buffer (all 99 at first) after one workgroup of four invocations.
+pub fn run_fill() -> Bytes !gpu {
+    let dev = gpu.soft().unwrap()
+    let q = dev.queue()
+    var init: List[F32] = []
+    for _ in 0..16 {
+        init.push(99.0)
+    }
+    let sb = dev.create_buffer_with(gpu.STORAGE | gpu.COPY_SRC | gpu.COPY_DST, gpu.f32s(init), "floats").unwrap()
+    let lay = [gpu.LayoutEntry { binding: 0, kind: gpu.BindKind.Storage }]
+    let bg = dev.create_bind_group(lay, [gpu.BindEntry { binding: 0, res: gpu.Resource.Storage(sb) }]).unwrap()
+    let pl = dev.create_typed_compute_pipeline(gpu.TypedComputeDesc { label: "fill", shader: compute_typed.fill_soft, workgroup: (4, 1, 1), layouts: [lay] }).unwrap()
+    var e = dev.encoder()
+    var c = e.begin_compute_pass()
+    c.set_pipeline(pl)
+    c.set_bind_group(0, bg)
+    c.dispatch(1, 1, 1)
+    e.end_compute_pass(own c)
+    q.submit([e.finish().unwrap()]).unwrap()
+    q.read_buffer(sb, 0, 64).unwrap()
+}

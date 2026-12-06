@@ -84,6 +84,8 @@ pub const KILLIF=64
 // A read of a uniform or storage block (`gpu.Uniform[T]`, `gpu.Storage[T]`): group `i`, binding `j`, element `a` (storage only), member `b` of the element
 // and the scalar `c` of that member (the component of a vector, `4 row + column` of a matrix).
 pub const BLOAD=65
+// A write to a storage block, in program order: group `i`, binding `j`, element `a`, member `b`, scalar `c`, the value `args[0]`.
+pub const BSTORE=66
 // The classes of an input: where a value comes from.
 pub const IN_VERTEX=0
 pub const IN_INSTANCE=1
@@ -122,6 +124,8 @@ pub g:Int
 pub b:Int
 pub uniform:Bool
 pub members:List[Int]
+// Whether the shader writes the buffer (a `mut` `gpu.Storage[T]` parameter): the module then leaves out `NonWritable`.
+pub writable:Bool
 }
 // A value of the source program as a tree of scalars.
 enum Sh{
@@ -954,6 +958,40 @@ _=>self.fail(span,"an assignment to an element of this value")
 }
 }
 }
+// The block of a storage parameter that `cur` (the value of the root of a place) is and the steps `items`, `[i]` begin: the place is an element of the buffer.
+fn storage_of(self,cur:Sh,steps:List[Step])->Opt[Int]{
+if steps.len()<2{
+return none
+}
+match steps[0]{
+SField(n)=>{
+if n!="items"{
+return none
+}
+}
+_=>return none
+}
+match steps[1]{
+SIdx(_)=>{}
+_=>return none
+}
+match cur{
+Rec(_,xs)=>{
+if xs.len()==1{
+match xs[0]{
+Special(k)=>{
+if k>=100{
+return some(k-100)
+}
+}
+_=>{}
+}
+}
+}
+_=>{}
+}
+none
+}
 fn assign(mut self,op:ast.AssignOp,place:ast.Expr,value:ast.Expr,span:ast.Span){
 match place.kind{
 Ident(_)=>{
@@ -980,6 +1018,33 @@ let old=self.expr(place)
 v=self.compound(op,old,v,place,value,span)
 }
 let cur=self.env.get(r.0).unwrap_or(zero())
+match self.storage_of(cur,r.1){
+some(blk)=>{
+// `s.items[i]...` of a storage parameter: the changed scalars are written to the buffer, in program order.
+var ix=-1
+match r.1[1]{
+SIdx(x)=>ix=x
+_=>{}
+}
+let before=self.item_at(blk,ix)
+let after=self.update(before,r.1,2,v,span)
+let a=leaves(before)
+let b=leaves(after)
+var n=0
+for m in 0..self.blocks[blk].members.len(){
+let code=self.blocks[blk].members[m]
+let cnt=if code==1 or code==2{1}else if code==3{2}else if code==4{3}else if code==5{4}else{16}
+for c in 0..cnt{
+if n<a.len()and n<b.len()and a[n]!=b[n]{
+let _s=self.put(BSTORE,KN,ix,m,c,self.blocks[blk].g,self.blocks[blk].b,0.0,[b[n]])
+}
+n+=1
+}
+}
+return
+}
+none=>{}
+}
 let nv=self.update(cur,r.1,0,v,span)
 let _o=self.env.insert(r.0,nv)
 }
@@ -2230,6 +2295,9 @@ v=Sh.Leaf(self.input(IN_INSTANCE,0,0,KI))
 v=self.v4(Sh.Agg([Sh.Leaf(self.input(IN_COORD,0,0,KF)),Sh.Leaf(self.input(IN_COORD,0,1,KF)),Sh.Leaf(self.input(IN_COORD,0,2,KF)),Sh.Leaf(self.input(IN_COORD,0,3,KF))]))
 }else if a.0=="builtin:front_facing"{
 v=Sh.Leaf(self.input(IN_FRONT,0,0,KB))
+}else if a.0=="builtin:global_invocation_id"or a.0=="builtin:local_invocation_id"or a.0=="builtin:workgroup_id"{
+let cls=if a.0=="builtin:global_invocation_id"{IN_GLOBAL}else if a.0=="builtin:local_invocation_id"{IN_LOCAL}else{IN_GROUP}
+v=Sh.Agg([Sh.Leaf(self.input(cls,0,0,KI)),Sh.Leaf(self.input(cls,0,1,KI)),Sh.Leaf(self.input(cls,0,2,KI))])
 }
 out.push(v)
 }
@@ -2440,6 +2508,12 @@ some([c])
 }
 }
 // ---- entry points ----
+fn is_unit(t:types.Ty)->Bool{
+match t{
+TUnit=>true
+_=>false
+}
+}
 fn stage_param(name:Str)->Sh{
 let n=short(name)
 if n=="VertexIn"{
@@ -2509,9 +2583,12 @@ let an=ck.cx.adts[i].name
 if an=="gpu.Uniform"or an=="gpu.Storage"{
 let at=bind_attr(f.params[k].attrs)
 let ms=block_layout(ck,targs[0]).unwrap_or([1])
-w.blocks.push(Block{g:at.0,b:at.1,uniform:an=="gpu.Uniform",members:ms})
+w.blocks.push(Block{g:at.0,b:at.1,uniform:an=="gpu.Uniform",members:ms,writable:f.params[k].mode==ast.ParamMode.Mut})
 w.blk_types.push(targs[0])
 let blk=w.blocks.len()-1
+if f.params[k].mode==ast.ParamMode.Mut and stage!="compute"{
+let _x=w.fail(f.params[k].span,"a write to a storage buffer from a {stage} stage (only a compute stage writes: `gpu.soft` shades fragments in parallel bands, so the order of the writes is not defined, and a vertex stage may be run again for a vertex)")
+}
 if an=="gpu.Uniform"{
 let zi=w.ci(0)
 let v=w.block_value(blk,zi,targs[0])
@@ -2642,7 +2719,7 @@ _=>{
 let _x=w.fail(f.name.span,"a result that is not a `FragOut`")
 }
 }
-}else{
+}else if not is_unit(rty){
 // List[Store { group, binding, index, value }]
 match res{
 Agg(stores)=>{

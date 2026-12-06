@@ -894,6 +894,56 @@ pub binding:Int
 pub index:Int
 pub value:gpu.Vec4
 }
+/// One 32-bit word that a typed compute stage writes: the word `word` (a number of words from the start) of the storage buffer at `group` and `binding` becomes `bits`.
+pub struct Poke{
+pub group:Int
+pub binding:Int
+pub word:Int
+pub bits:Int
+}
+/// What a typed compute stage (`fn k(i: CIn, @group(0) @binding(0) mut s: gpu.Storage[T])`) runs as on `gpu.soft`: the stage's adapter reads the buffers from `Binds`, calls
+/// the function and returns the words it changed (`gpu.diff_items`). Every invocation sees the buffers as they were before the dispatch and the writes are applied in the
+/// order of the invocations when it ends: a stage whose invocations write what another reads is a race on a device, and its result here is one of the possible ones.
+pub struct TypedComputeDesc{
+pub label:Str
+pub shader:|gpu.ComputeIn,gpu.Binds|->List[gpu.Poke]
+pub workgroup:(Int,Int,Int)
+pub layouts:List[List[gpu.LayoutEntry]]
+}
+/// The elements `0 .. n` of the storage buffer at `group` and `binding`, `read(b, i)` building element `i` (the adapter of a typed stage: `n` is `b.words(group, binding) / stride`).
+pub fn load_items[T](n:Int,b:gpu.Binds,read:|gpu.Binds,Int|->T)->List[T]{
+var out:List[T]=[]
+for i in 0..n{
+out.push(read(b,i))
+}
+out
+}
+/// The words that differ between `before` and `after` as writes: `words(item)` gives the `stride` words of an element (the bits of each member, `-1` for padding, which is never
+/// written, so padding and tail bytes of the buffer keep their value).
+pub fn diff_items[T](group:Int,binding:Int,stride:Int,before:List[T],after:List[T],words:|T|->List[Int])->List[gpu.Poke]{
+var out:List[gpu.Poke]=[]
+for i in 0..before.len(){
+if i>=after.len(){
+break
+}
+let a=words(before[i])
+let b=words(after[i])
+for k in 0..a.len(){
+if k<b.len()and a[k]!=b[k]and b[k]>=0{
+out.push(gpu.Poke{group:group,binding:binding,word:i*stride+k,bits:b[k]})
+}
+}
+}
+out
+}
+/// The 32 bits of a float, for `diff_items`.
+pub fn f32_bits(x:F32)->Int{
+x.bits()&4294967295
+}
+/// The 32 bits of a (signed) integer, for `diff_items`.
+pub fn i32_bits(x:Int)->Int{
+x&4294967295
+}
 // ---- pipelines ----
 @derive(Eq,Show)
 pub struct VertexAttr{
@@ -1035,6 +1085,8 @@ pub struct ComputePipeline{
 pub id:Int
 pub dev:Int
 pub desc:gpu.ComputePipelineDesc
+// The stage of a typed pipeline (`create_typed_compute_pipeline`); `desc.shader` is empty then.
+pub poke:Opt[|gpu.ComputeIn,gpu.Binds|->List[gpu.Poke]]
 }
 /// A set of timestamp slots; `gpu.soft` counts work (vertices and fragments shaded) instead of time, so that the values are the same on every run.
 pub struct QuerySet{
@@ -1283,7 +1335,15 @@ match self.check_layouts(d.layouts,d.label){
 some(e)=>return err(e)
 none=>{}
 }
-ok(gpu.ComputePipeline{id:self.next_id(),dev:self.id,desc:d})
+ok(gpu.ComputePipeline{id:self.next_id(),dev:self.id,desc:d,poke:none})
+}
+/// A compute pipeline whose stage is typed (`@shader(compute, x, y, z)` with a `@builtin` input struct and `mut gpu.Storage[T]` parameters): its adapter returns the words it writes.
+pub fn create_typed_compute_pipeline(self,d:gpu.TypedComputeDesc)->Res[gpu.ComputePipeline,gpu.Err]!gpu{
+let base=gpu.ComputePipelineDesc{label:d.label,shader:|i,b|[],workgroup:d.workgroup,layouts:d.layouts}
+match self.create_compute_pipeline(base){
+ok(p)=>ok(gpu.ComputePipeline{id:p.id,dev:p.dev,desc:p.desc,poke:some(d.shader)})
+err(e)=>err(e)
+}
 }
 }
 fn vformat_bytes(f:gpu.VFormat)->Int{
@@ -2362,6 +2422,23 @@ let k=self.offs[sl]+i*16
 return gpu.Mat4{m:[self.allw[k],self.allw[k+1],self.allw[k+2],self.allw[k+3],self.allw[k+4],self.allw[k+5],self.allw[k+6],self.allw[k+7],self.allw[k+8],self.allw[k+9],self.allw[k+10],self.allw[k+11],self.allw[k+12],self.allw[k+13],self.allw[k+14],self.allw[k+15]]}
 }
 gpu.Mat4{m:[0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]}
+}
+/// The number of 32-bit words of the buffer at `group` and `binding` (0 where none is bound).
+pub fn words(self,group:Int,binding:Int)->Int{
+let sl=self.slot(group,binding)
+if sl<0{
+return 0
+}
+self.lens[sl]
+}
+/// The 32-bit signed integer at word `i` (0 outside the buffer).
+pub fn i32(self,group:Int,binding:Int,i:Int)->Int{
+let v=self.u32(group,binding,i)
+if v>=2147483648{
+v-4294967296
+}else{
+v
+}
 }
 /// The 32-bit unsigned integer at word `i` (0 outside the buffer).
 pub fn u32(self,group:Int,binding:Int,i:Int)->Int{
@@ -4429,6 +4506,7 @@ for d in ds{
 let binds=gpu.binds_of(d.groups)
 let lw=d.pipeline.desc.workgroup
 var stores:List[gpu.Store]=[]
+var pokes:List[gpu.Poke]=[]
 for wz in 0..d.z{
 for wy in 0..d.y{
 for wx in 0..d.x{
@@ -4436,8 +4514,17 @@ for lz in 0..lw.2{
 for ly in 0..lw.1{
 for lx in 0..lw.0{
 let inv=gpu.ComputeIn{global_id:(wx*lw.0+lx,wy*lw.1+ly,wz*lw.2+lz),local_id:(lx,ly,lz),workgroup_id:(wx,wy,wz)}
+match d.pipeline.poke{
+some(f)=>{
+for q in f(inv,binds){
+pokes.push(q)
+}
+}
+none=>{
 for s in(d.pipeline.desc.shader)(inv,binds){
 stores.push(s)
+}
+}
 }
 }
 }
@@ -4476,6 +4563,35 @@ let bits=comps[j].bits()&4294967295
 for t in 0..4{
 buf[at+j*4+t]=((bits>>(8*t))&255).to[U8]()
 }
+}
+}
+work[key]=buf
+}
+for q in pokes{
+let key=q.group*65536+q.binding
+if not work.contains(key){
+for g in d.groups{
+if g.0==q.group{
+for e in g.1.entries{
+match e.res{
+Storage(b)=>if e.binding==q.binding{
+let _o=handles.insert(key,b)
+let _p=work.insert(key,b.data.get())
+}
+_=>{}
+}
+}
+}
+}
+}
+if not work.contains(key){
+continue
+}
+var buf=work[key]
+let at=q.word*4
+if q.word>=0 and at+4<=buf.len(){
+for t in 0..4{
+buf[at+t]=((q.bits>>(8*t))&255).to[U8]()
 }
 }
 work[key]=buf

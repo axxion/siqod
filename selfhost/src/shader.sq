@@ -607,10 +607,20 @@ var d=diag.error("E0496",ef.span.lo,ef.span.hi,"a shader function has no effects
 d.note("remove the effect list")
 mw.found.push(d)
 }
+var pk=0
 for p in f.params{
-if p.mode!=ast.ParamMode.Borrow{
-mw.err("E0490",p.span,"a shader parameter is passed by value: no `mut` or `own`")
+// `mut` is allowed on a `gpu.Storage[T]` parameter only: it is the buffer a shader writes (`s.items[i] = v`).
+var writes=false
+if p.mode==ast.ParamMode.Mut{
+match mw.ck.cx.fns.get(f.name.name){
+some(sg)=>writes=pk<sg.params.len()and mw.type_is(sg.params[pk].ty,"Storage")
+none=>{}
 }
+}
+if p.mode!=ast.ParamMode.Borrow and not writes{
+mw.err("E0490",p.span,"a shader parameter is passed by value: no `mut` or `own`, except `mut` on a `gpu.Storage[T]` that the shader writes")
+}
+pk+=1
 }
 match mw.ck.cx.fns.get(f.name.name){
 some(sig)=>{
@@ -719,6 +729,20 @@ return false
 if code!=5{
 return false
 }
+}else if(a.0=="builtin:global_invocation_id"or a.0=="builtin:local_invocation_id"or a.0=="builtin:workgroup_id")and stage=="compute"and input{
+match tys[k]{
+TTuple(ts)=>{
+if ts.len()!=3{
+return false
+}
+for x in ts{
+if shaderir.block_member(self.ck,x)!=2{
+return false
+}
+}
+}
+_=>return false
+}
 }else if a.0=="builtin:front_facing"and stage=="fragment"and input{
 match tys[k]{
 TBool=>{}
@@ -729,6 +753,20 @@ return false
 }
 }
 stage!="vertex"or input or pos==1
+}
+// The resources after the first parameter: `gpu.Binds`, or `@group(g) @binding(b)` parameters of `gpu.Uniform[T]` and `gpu.Storage[T]`.
+fn resources_ok(self,f:ast.FnDecl,sig:tyctx.FnSig)->Bool{
+for k in 1..sig.params.len(){
+let t=sig.params[k].ty
+if self.type_is(t,"Binds"){
+continue
+}
+let at=if k<f.params.len(){shaderir.bind_attr(f.params[k].attrs)}else{(-1,-1)}
+if at.0<0 or at.1<0 or not(self.resource_ok(t,"Uniform")or self.resource_ok(t,"Storage")){
+return false
+}
+}
+true
 }
 fn entry_shape(mut self,f:ast.FnDecl,sig:tyctx.FnSig,stage:Str){
 let input=if stage=="vertex"{"VertexIn"}else if stage=="fragment"{"FragIn"}else{"ComputeIn"}
@@ -741,26 +779,26 @@ TBuiltin(_,ts)=>ok=ts.len()==1 and self.type_is(ts[0],"Store")
 _=>ok=false
 }
 }
+if not ok{
+// The typed form: `gpu.ComputeIn` or a struct of `@builtin` fields, then the resources, and no result (what the stage writes it writes through a `mut` `gpu.Storage[T]`).
+ok=sig.params.len()>=1 and(self.type_is(sig.params[0].ty,input)or self.io_struct(sig.params[0].ty,stage,true))and self.resources_ok(f,sig)
+if ok{
+match sig.ret{
+TUnit=>{}
+_=>ok=false
+}
+}
+}
 }else{
 // A stage input (`gpu.VertexIn`, `gpu.FragIn`, or a struct of `@location` and `@builtin` fields), then the resources: `gpu.Binds`, or `@group(g) @binding(b)`
 // parameters of `gpu.Uniform[T]` and `gpu.Storage[T]`; the result `gpu.VertexOut`, `gpu.FragOut` or a struct of `@location` fields.
-ok=sig.params.len()>=1 and(self.type_is(sig.params[0].ty,input)or self.io_struct(sig.params[0].ty,stage,true))
-for k in 1..sig.params.len(){
-let t=sig.params[k].ty
-if self.type_is(t,"Binds"){
-continue
-}
-let at=if k<f.params.len(){shaderir.bind_attr(f.params[k].attrs)}else{(-1,-1)}
-if at.0<0 or at.1<0 or not(self.resource_ok(t,"Uniform")or self.resource_ok(t,"Storage")){
-ok=false
-}
-}
+ok=sig.params.len()>=1 and(self.type_is(sig.params[0].ty,input)or self.io_struct(sig.params[0].ty,stage,true))and self.resources_ok(f,sig)
 if ok{
 ok=self.type_is(sig.ret,if stage=="vertex"{"VertexOut"}else{"FragOut"})or self.io_struct(sig.ret,stage,false)
 }
 }
 if not ok{
-let want=if stage=="compute"{"fn(gpu.ComputeIn, gpu.Binds) -> List[gpu.Store]"}else if stage=="vertex"{"fn(gpu.VertexIn, gpu.Binds) -> gpu.VertexOut"}else{"fn(gpu.FragIn, gpu.Binds) -> gpu.FragOut"}
+let want=if stage=="compute"{"fn(gpu.ComputeIn, gpu.Binds) -> List[gpu.Store]` or `fn(CIn, @group(0) @binding(0) mut s: gpu.Storage[T]) -> ()"}else if stage=="vertex"{"fn(gpu.VertexIn, gpu.Binds) -> gpu.VertexOut"}else{"fn(gpu.FragIn, gpu.Binds) -> gpu.FragOut"}
 var d=diag.error("E0498",f.name.span.lo,f.name.span.hi,"a {stage} shader has the signature `{want}`")
 d.note("the first parameter carries the stage's inputs, the second the bound resources")
 self.found.push(d)
