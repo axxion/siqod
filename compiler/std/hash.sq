@@ -143,6 +143,31 @@ fn xx_merge(h:Int,v:Int)->Int{
 fn xx_u64(d:Bytes,i:Int)->Int{
 d[i]|(d[i+1]<<8)|(d[i+2]<<16)|(d[i+3]<<24)|(d[i+4]<<32)|(d[i+5]<<40)|(d[i+6]<<48)|(d[i+7]<<56)
 }
+// The last bytes `from` to `to` (fewer than 32) of `data` mixed into `h` (which has the length added), and the final mixing of xxHash64.
+fn xx_tail(h0:Int,data:Bytes,from:Int,to:Int)->Int{
+var h=h0
+var i=from
+while i+8<=to{
+h=h^hash.xx_round(0,hash.xx_u64(data,i))
+h=hash.xx_rotl(h,27).wrap_mul(-7046029288634856825).wrap_add(-8796714831421723037)
+i+=8
+}
+if i+4<=to{
+h=h^(data[i]|(data[i+1]<<8)|(data[i+2]<<16)|(data[i+3]<<24)).wrap_mul(-7046029288634856825)
+h=hash.xx_rotl(h,23).wrap_mul(-4417276706812531889).wrap_add(1609587929392839161)
+i+=4
+}
+while i<to{
+h=h^data[i].wrap_mul(2870177450012600261)
+h=hash.xx_rotl(h,11).wrap_mul(-7046029288634856825)
+i+=1
+}
+h=h^((h>>33)&2147483647)
+h=h.wrap_mul(-4417276706812531889)
+h=h^((h>>29)&34359738367)
+h=h.wrap_mul(1609587929392839161)
+h^((h>>32)&4294967295)
+}
 /// The xxHash64 of `data` with `seed`, as an `Int` with the same 64 bits (the checksum of a zstd frame is its low 32 bits).
 pub fn xxh64_bytes(data:Bytes,seed:Int)->Int{
 hash.xxh64_range(data,0,data.len(),seed)
@@ -174,27 +199,76 @@ h=hash.xx_merge(h,v4)
 }else{
 h=seed.wrap_add(2870177450012600261)
 }
-h=h.wrap_add(n)
-while i+8<=n{
-h=h^hash.xx_round(0,hash.xx_u64(data,lo+i))
-h=hash.xx_rotl(h,27).wrap_mul(-7046029288634856825).wrap_add(-8796714831421723037)
-i+=8
+hash.xx_tail(h.wrap_add(n),data,lo+i,lo+n)
 }
-if i+4<=n{
-h=h^(data[lo+i]|(data[lo+i+1]<<8)|(data[lo+i+2]<<16)|(data[lo+i+3]<<24)).wrap_mul(-7046029288634856825)
-h=hash.xx_rotl(h,23).wrap_mul(-4417276706812531889).wrap_add(1609587929392839161)
-i+=4
+/// A running xxHash64 for data that arrives in pieces: `hash.Xxh64.new(seed)`, `update(data, from, to)` for each piece, `digest()` at any time (the
+/// hash of everything given so far, the same as `xxh64_bytes` of it all in one piece).
+pub struct Xxh64{
+priv seed:Int
+priv v1:Int
+priv v2:Int
+priv v3:Int
+priv v4:Int
+priv total:Int
+priv tail:Buf[U8]
+priv tlen:Int
 }
-while i<n{
-h=h^data[lo+i].wrap_mul(2870177450012600261)
-h=hash.xx_rotl(h,11).wrap_mul(-7046029288634856825)
+impl hash.Xxh64{
+pub fn new(seed:Int)->hash.Xxh64{
+hash.Xxh64{seed:seed,v1:seed.wrap_add(-7046029288634856825).wrap_add(-4417276706812531889),v2:seed.wrap_add(-4417276706812531889),v3:seed,v4:seed.wrap_add(7046029288634856825),total:0,tail:Buf.new(32),tlen:0}
+}
+/// Adds the bytes `from` to `to` of `data` (cut to the data).
+pub fn update(mut self,data:Bytes,from:Int,to:Int){
+let lo=if from<0{0}else{from}
+let hi=if to>data.len(){data.len()}else{to}
+if hi<=lo{
+return
+}
+var i=lo
+self.total+=hi-lo
+if self.tlen>0{
+while self.tlen<32 and i<hi{
+self.tail.set(self.tlen,data[i].to[U8]())
+self.tlen+=1
 i+=1
 }
-h=h^((h>>33)&2147483647)
-h=h.wrap_mul(-4417276706812531889)
-h=h^((h>>29)&34359738367)
-h=h.wrap_mul(1609587929392839161)
-h^((h>>32)&4294967295)
+if self.tlen<32{
+return
+}
+let t=self.tail.to_bytes()
+self.v1=hash.xx_round(self.v1,hash.xx_u64(t,0))
+self.v2=hash.xx_round(self.v2,hash.xx_u64(t,8))
+self.v3=hash.xx_round(self.v3,hash.xx_u64(t,16))
+self.v4=hash.xx_round(self.v4,hash.xx_u64(t,24))
+self.tlen=0
+}
+while i+32<=hi{
+self.v1=hash.xx_round(self.v1,hash.xx_u64(data,i))
+self.v2=hash.xx_round(self.v2,hash.xx_u64(data,i+8))
+self.v3=hash.xx_round(self.v3,hash.xx_u64(data,i+16))
+self.v4=hash.xx_round(self.v4,hash.xx_u64(data,i+24))
+i+=32
+}
+while i<hi{
+self.tail.set(self.tlen,data[i].to[U8]())
+self.tlen+=1
+i+=1
+}
+}
+/// The hash of the bytes added so far.
+pub fn digest(self)->Int{
+var h=0
+if self.total>=32{
+h=hash.xx_rotl(self.v1,1).wrap_add(hash.xx_rotl(self.v2,7)).wrap_add(hash.xx_rotl(self.v3,12)).wrap_add(hash.xx_rotl(self.v4,18))
+h=hash.xx_merge(h,self.v1)
+h=hash.xx_merge(h,self.v2)
+h=hash.xx_merge(h,self.v3)
+h=hash.xx_merge(h,self.v4)
+}else{
+h=self.seed.wrap_add(2870177450012600261)
+}
+hash.xx_tail(h.wrap_add(self.total),self.tail.slice(0,self.tlen).to_bytes(),0,self.tlen)
+}
 }
 /// `xxh64_bytes` of the bytes of `s` with seed 0.
 pub fn xxh64(s:Str)->Int{

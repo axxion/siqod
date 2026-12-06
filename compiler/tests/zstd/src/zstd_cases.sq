@@ -9,6 +9,7 @@ use std.zstd
 use std.hash
 use pkg.zstd_vectors
 use pkg.zstd_dict_vectors
+use pkg.zstd_stream_vectors
 fn unhex(s:Str)->Bytes{
 let b=s.to_bytes()
 var xs:List[Int]=List.with_capacity(b.len()/2)
@@ -261,6 +262,122 @@ c+=7
 }
 print("dict cuts {oks} ok, {errs} errors, digest {digest}")
 }
+// The streaming decoder: the same frames fed in pieces of every size give the bytes `decompress` gives (and the same kind of error for the ones that are
+// refused: the offsets inside `Bad` count from what the decoder still holds, so only a single piece must give the very same error).
+// What a decoder makes of `data` fed in pieces of `size` bytes: the output joined, and the error that ended it (or "" when it ended well).
+fn stream_of(data:Bytes,size:Int,max:Int,wlimit:Int,dict:Opt[Bytes])->(Bytes,Str,Int){
+var d=zstd.Decoder.new(max,wlimit)
+match dict{
+some(x)=>d=zstd.Decoder.with_dict(max,wlimit,x).unwrap()
+none=>{}
+}
+var parts:List[Bytes]=[]
+var full=0
+var i=0
+while i<data.len(){
+let e=if i+size<data.len(){i+size}else{data.len()}
+match d.feed(data.slice(i,e)){
+ok(b)=>{
+if b.len()>0{
+full+=1
+}
+parts.push(b)
+}
+err(x)=>{
+return(Bytes.join_all(parts),x.show(),full)
+}
+}
+i=e
+}
+match d.finish(){
+ok(_)=>(Bytes.join_all(parts),"",full)
+err(x)=>(Bytes.join_all(parts),x.show(),full)
+}
+}
+fn run_stream(){
+var cases=0
+var runs=0
+var digest=""
+var all:List[(Str,Str,Int)]=[]
+for v in zstd_vectors.vectors(){
+all.push((v.0,v.1,1<<30))
+}
+for h in zstd_vectors.hostile(){
+all.push(("hostile "+h.0,h.1,1<<20))
+}
+for v in all{
+if v.1.len()<=3000{
+let data=unhex(v.1)
+let one=zstd.decompress(data,v.2)
+var sizes=[100,4096,data.len()+1]
+if data.len()<=300{
+sizes=[1,7,100,4096,data.len()+1]
+}else if data.len()<=1500{
+sizes=[7,100,4096,data.len()+1]
+}
+for sz in sizes{
+let r=stream_of(data,sz,v.2,1<<50,none)
+match one{
+ok(b)=>{
+check(r.1=="","{v.0}: pieces of {sz} end with {r.1}")
+check(r.0==b,"{v.0}: pieces of {sz} make other bytes")
+}
+err(e)=>{
+check(r.1!="","{v.0}: pieces of {sz} are read")
+if sz>data.len(){
+check(r.1==e.show(),"{v.0}: one piece: {r.1} against {e.show()}")
+}
+}
+}
+runs+=1
+digest=hash.sha256(digest+v.0+"{sz} {r.0.len()} {r.1.len()}")[0..8]
+}
+cases+=1
+}
+}
+print("stream {cases} frames, {runs} runs, digest {digest}")
+// dictionary frames
+var dict_runs=0
+for f in zstd_dict_vectors.frames(){
+let data=unhex(f.2)
+for sz in[509,data.len()+1]{
+let r=stream_of(data,sz,1<<30,1<<50,some(dict_of(f.1)))
+check(r.1=="","{f.0}: pieces of {sz} end with {r.1}")
+check(r.0.len()==f.3,"{f.0}: pieces of {sz}: {r.0.len()} bytes")
+check(hash.crc32_bytes(r.0).hex().zfill(8)==f.4,"{f.0}: pieces of {sz}: the CRC-32")
+dict_runs+=1
+}
+}
+print("stream with dictionaries {dict_runs} runs")
+// two long frames with a skippable one between them: windows of 1 KiB and 8 KiB, 517,207 bytes, the window kept small
+let big=zstd_stream_vectors.big()
+let data=unhex(big.0)
+var line=""
+for sz in[1000,4096,70000,data.len()+1]{
+let r=stream_of(data,sz,1<<30,1<<20,none)
+check(r.1=="","big: pieces of {sz} end with {r.1}")
+check(r.0.len()==big.1,"big: pieces of {sz}: {r.0.len()} bytes")
+check(hash.crc32_bytes(r.0).hex().zfill(8)==big.2,"big: pieces of {sz}: the CRC-32")
+line+="{r.2} "
+}
+print("stream big outputs {line}")
+let tight=stream_of(data,4096,1<<30,1000,none)
+let frame2=stream_of(data,4096,1<<30,1024,none)
+let ample=stream_of(data,4096,1<<30,8192,none)
+let capped=stream_of(data,4096,big.1-1,1<<20,none)
+print("stream limits {tight.1} {frame2.1} {ample.1=="" } {capped.1}")
+// a decoder that has failed keeps failing, and `finish` of an empty one and of a cut one
+var d=zstd.Decoder.new(10,1<<20)
+print("stream finish {res_text(d.finish().map(|_|Bytes.of([])))}")
+let f=unhex("28b52ffd2005290000"+"68656c6c6f")
+let one=d.feed(f.slice(0,4))
+let two=d.finish()
+print("stream cut {res_text(one)} {res_text(two.map(|_|Bytes.of([])))}")
+let three=d.feed(f.slice(4,f.len()))
+print("stream rest {res_text(three)} {res_text(d.finish().map(|_|Bytes.of([])))}")
+let bad=d.feed(unhex("00000000"))
+print("stream bad {res_text(bad)} {res_text(d.feed(f))}")
+}
 fn main(){
 run_vectors()
 run_bounds()
@@ -271,4 +388,5 @@ run_xxh64()
 run_dicts()
 run_dict_misuse()
 run_bad_dicts()
+run_stream()
 }

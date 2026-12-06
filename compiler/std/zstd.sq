@@ -475,6 +475,8 @@ sw:Buf[U8]
 swlen:Int
 swlimit:Int
 swon:Bool
+streaming:Bool
+sumv:Int
 lits:Buf[U8]
 litlen:Int
 huff:Opt[zstd.Huff]
@@ -1151,7 +1153,7 @@ return err(zstd.Err.Truncated)
 }
 let stored=zstd.le(d,p,4)
 p+=4
-let got=hash.xxh64_range(self.out.to_bytes(),self.fbase,self.outlen,0)&4294967295
+let got=if self.streaming{self.sumv}else{hash.xxh64_range(self.out.to_bytes(),self.fbase,self.outlen,0)&4294967295}
 if got!=stored{
 return err(zstd.Err.Checksum)
 }
@@ -1159,7 +1161,7 @@ return err(zstd.Err.Checksum)
 if self.fcs>=0 and made!=self.fcs{
 return err(zstd.Err.Bad(self.fp0,"the frame made {made} bytes and its header says {self.fcs}"))
 }
-if self.swon{
+if self.swon and not self.streaming{
 let work=self.out
 self.out=self.sw
 self.sw=Buf.new(0)
@@ -1241,15 +1243,18 @@ zstd.le(dict,4,4)
 0
 }
 }
-fn run(data:Bytes,max:Int,dict:Opt[zstd.Dict])->Res[Bytes,zstd.Err]{
-if data.len()==0{
-return err(zstd.Err.Truncated)
-}
+fn new_dec(data:Bytes,max:Int,dict:Opt[zstd.Dict])->zstd.Dec{
 let pll=zstd.fse_build(zstd.ll_norm(),6,0,0).unwrap()
 let pof=zstd.fse_build(zstd.of_norm(),5,0,1).unwrap()
 let pml=zstd.fse_build(zstd.ml_norm(),6,0,2).unwrap()
 let lim=if max<0{0}else{max}
-var d=zstd.Dec{data:data,dbuf:data.to_buf(),pll:pll,pof:pof,pml:pml,dict:dict,out:Buf.new(0),outlen:0,limit:lim,maxv:lim,fstart:0,fbase:0,window:0,block_max:0,cks:false,fcs:-1,fp0:0,sw:Buf.new(0),swlen:0,swlimit:0,swon:false,lits:Buf.new(0),litlen:0,huff:none,ll:none,of:none,ml:none,rep0:1,rep1:4,rep2:8}
+zstd.Dec{data:data,dbuf:data.to_buf(),pll:pll,pof:pof,pml:pml,dict:dict,out:Buf.new(0),outlen:0,limit:lim,maxv:lim,fstart:0,fbase:0,window:0,block_max:0,cks:false,fcs:-1,fp0:0,sw:Buf.new(0),swlen:0,swlimit:0,swon:false,streaming:false,sumv:0,lits:Buf.new(0),litlen:0,huff:none,ll:none,of:none,ml:none,rep0:1,rep1:4,rep2:8}
+}
+fn run(data:Bytes,max:Int,dict:Opt[zstd.Dict])->Res[Bytes,zstd.Err]{
+if data.len()==0{
+return err(zstd.Err.Truncated)
+}
+var d=zstd.new_dec(data,max,dict)
 var p=0
 while p<data.len(){
 p=d.frame(p)?
@@ -1272,4 +1277,191 @@ return err(zstd.Err.Truncated)
 }
 let dd=zstd.dict_load(dict)?
 zstd.run(data,max,some(dd))
+}
+// ------------------------------------------------------------------------------------------- streaming
+/// A decoder that takes its input in pieces and gives the output as it is made: `feed(chunk)` returns the bytes the blocks completed by `chunk` made, and
+/// `finish()` says whether the input ended where a frame ends. It keeps only the window of the frame being read (about twice a window and a block) and the
+/// bytes of the block it is waiting for, never the whole input or output; `max` bounds the output of all the frames together (`TooLarge(max)` as in
+/// `decompress`) and `window_limit` the window a frame may ask for (`TooLarge(window_limit)`), so the memory is bounded by what the caller allows.
+/// After an error every call gives the same error.
+pub struct Decoder{
+priv dec:zstd.Dec
+priv pending:Bytes
+priv state:Int
+priv skip:Int
+priv emitted:Int
+priv wlimit:Int
+priv frames:Int
+priv hasher:hash.Xxh64
+priv hashed:Int
+priv outq:List[Bytes]
+priv bad:Opt[zstd.Err]
+}
+impl zstd.Decoder{
+/// A decoder for frames made with no dictionary.
+pub fn new(max:Int,window_limit:Int)->zstd.Decoder{
+zstd.Decoder.make(max,window_limit,none)
+}
+/// A decoder for frames made with the dictionary `dict` (see `decompress_with`): `Truncated` or `Bad` when the dictionary is not valid.
+pub fn with_dict(max:Int,window_limit:Int,dict:Bytes)->Res[zstd.Decoder,zstd.Err]{
+let dd=zstd.dict_load(dict)?
+ok(zstd.Decoder.make(max,window_limit,some(dd)))
+}
+fn make(max:Int,window_limit:Int,dict:Opt[zstd.Dict])->zstd.Decoder{
+var dec=zstd.new_dec(Bytes.of([]),max,dict)
+dec.streaming=true
+zstd.Decoder{dec:dec,pending:Bytes.of([]),state:0,skip:0,emitted:0,wlimit:window_limit,frames:0,hasher:hash.Xxh64.new(0),hashed:0,outq:[],bad:none}
+}
+/// The bytes that `chunk` (the next piece of the input) lets the decoder make: every block that is now whole is decoded, what is left waits for the
+/// next piece. A frame whose window is more than `window_limit` is `TooLarge(window_limit)`, the output more than `max` is `TooLarge(max)`, and the
+/// other errors are `decompress`'s (the offsets in `Bad` count from the first byte the decoder still holds, not from the start of the input).
+pub fn feed(mut self,chunk:Bytes)->Res[Bytes,zstd.Err]{
+match self.bad{
+some(e)=>return err(e)
+none=>{}
+}
+match self.step(chunk){
+err(e)=>{
+self.bad=some(e)
+err(e)
+}
+ok(_)=>{
+self.flush()
+let made=Bytes.join_all(self.outq)
+self.outq=[]
+self.trim()
+ok(made)
+}
+}
+}
+/// `ok` when the input so far ends at the end of a frame (and there was a frame); `Truncated` when it stops inside one or never began.
+pub fn finish(self)->Res[(),zstd.Err]{
+match self.bad{
+some(e)=>return err(e)
+none=>{}
+}
+if self.state!=0 or self.pending.len()>0 or self.frames==0{
+return err(zstd.Err.Truncated)
+}
+ok(())
+}
+// What the blocks made since the last call goes to the queue of output.
+fn flush(mut self){
+if self.dec.outlen>self.emitted{
+self.outq.push(self.dec.out.slice(self.emitted,self.dec.outlen).to_bytes())
+}
+self.emitted=self.dec.outlen
+}
+// Gives back the history that no frame can still point into: all of it between frames, all but a window inside one, when that is more than half again.
+fn trim(mut self){
+let have=self.dec.outlen
+let want=if self.state==1 or self.state==2{self.dec.window}else{0}
+let keep=if want<have{want}else{have}
+if self.state!=0 and have<=2*keep+zstd.MAX_BLOCK+65536{
+return
+}
+let cut=have-keep
+if cut<=0{
+return
+}
+var nb:Buf[U8]=Buf.new(keep+zstd.MAX_BLOCK+16)
+nb.copy_from(0,self.dec.out,cut,have)
+self.dec.out=nb
+self.dec.outlen=keep
+self.dec.limit-=cut
+self.dec.fbase-=cut
+self.dec.fstart=if self.dec.fstart>cut{self.dec.fstart-cut}else{0}
+self.emitted-=cut
+self.hashed-=cut
+if self.state==0{
+self.dec.sw=Buf.new(0)
+self.dec.swon=false
+}
+}
+fn step(mut self,chunk:Bytes)->Res[(),zstd.Err]{
+let all=if self.pending.len()==0{chunk}else{Bytes.join_all([self.pending,chunk])}
+self.dec.data=all
+self.dec.dbuf=all.to_buf()
+let n=all.len()
+var p=0
+var go=true
+while go{
+if self.state==3{
+let take=if self.skip<n-p{self.skip}else{n-p}
+p+=take
+self.skip-=take
+if self.skip==0{
+self.state=0
+self.frames+=1
+}else{
+go=false
+}
+}else if self.state==0{
+if p>=n{
+go=false
+}else if n-p>=8 and(zstd.le(all,p,4)&4294967280)==407710288{
+self.skip=zstd.le(all,p+4,4)
+p+=8
+self.state=3
+}else{
+self.flush()
+match self.dec.open(p){
+ok(r)=>{
+if self.dec.window>self.wlimit{
+return err(zstd.Err.TooLarge(self.wlimit))
+}
+p=r.0
+self.state=1
+self.hasher=hash.Xxh64.new(0)
+self.hashed=self.dec.fbase
+self.emitted=self.dec.fbase
+}
+err(e)=>{
+if e==zstd.Err.Truncated{
+go=false
+}else{
+return err(e)
+}
+}
+}
+}
+}else if self.state==1{
+if n-p<3{
+go=false
+}else{
+let h=zstd.le(all,p,3)
+let kind=(h>>1)&3
+let size=h>>3
+let need=if kind==3 or size>self.dec.block_max{3}else if kind==1{4}else{3+size}
+if n-p<need{
+go=false
+}else{
+let r=self.dec.block(p)?
+p=r.0
+if self.dec.cks{
+self.hasher.update(self.dec.out.slice(self.hashed,self.dec.outlen).to_bytes(),0,self.dec.outlen-self.hashed)
+}
+self.hashed=self.dec.outlen
+if r.1{
+self.state=2
+}
+}
+}
+}else{
+let need=if self.dec.cks{4}else{0}
+if n-p<need{
+go=false
+}else{
+if self.dec.cks{
+self.dec.sumv=self.hasher.digest()&4294967295
+}
+p=self.dec.close(p)?
+self.state=0
+self.frames+=1
+}
+}
+}
+self.pending=all.slice(p,n)
+ok(())
+}
 }
