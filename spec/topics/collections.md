@@ -81,3 +81,37 @@ new() with_capacity(n) from_list(xs) len() is_empty() capacity() push_back(x) pu
 get(i)->Opt get_or(i, d) set(i, x)->Bool insert(i, x)->Bool remove(i)->Opt (O(len)) truncate(n) clear() extend(xs) retain(|x| keep) for_each(|x| ..) to_list() contains(x) d[i]
 ```
 `==`, `Hash` and `Show` go by the values front to back (not by where the ring starts); `clone()` copies. A position out of range is `none` or `false`; only `d[i]` traps.
+
+## Heap (`use std.heap`)
+
+`heap.Heap[T]` is a priority queue on a binary heap: `push` and `pop` are O(log n), `peek` O(1), `from_list` O(n). `Heap.new()` pops the greatest value first, `Heap.new_min()` the smallest first, by the `Ord` of `T` (floats in the total order: a NaN last). A key goes first in a tuple (`(priority, seq, item)`; the counter `seq` keeps equal priorities in the order they went in, which a heap does not promise by itself), and `heap.Reverse[T]` turns an order round.
+
+```siqod run
+use std.heap
+
+fn main() {
+    var h: heap.Heap[(Int, Str)] = heap.Heap.new_min()
+    h.push((3, "c"))
+    h.push((1, "a"))
+    h.push((2, "b"))
+    print(h)
+    print("{h.pop().show()} {h.peek().show()} {h.len()}")
+    var r: heap.Heap[heap.Reverse[Int]] = heap.Heap.new()
+    r.extend([heap.Reverse { value: 5 }, heap.Reverse { value: 2 }])
+    print(r.pop().unwrap().value)
+}
+```
+
+```output
+Heap[(1, "a"), (2, "b"), (3, "c")]
+some((1, "a")) some((2, "b")) 2
+2
+```
+
+```
+Heap: new() new_min() with_capacity(n) from_list(xs) from_list_min(xs) len() is_empty() is_min() push(x) extend(xs) peek()->Opt pop()->Opt
+  push_pop(x)->T (push then pop in one step) replace(x)->Opt (pop then push) clear() drain()->List (pop order, empties the heap)
+  into_sorted()->List (ascending, either direction) to_ordered()->List (pop order, the heap stays) to_list() (the list inside) is_valid()
+Reverse: heap.Reverse { value: x }  (Ord reversed)
+```
+`==`, `Hash` and `Show` go by the values and the direction, not the layout; `Show` is `Heap[9, 5, 3]` in pop order. Equal values come out in an unspecified (but fixed) order.
