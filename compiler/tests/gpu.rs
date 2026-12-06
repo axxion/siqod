@@ -513,6 +513,73 @@ fn the_validator_refuses_stores_through_read_only_blocks() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 5.9g2d2 (the classes of Khronos' `spirv-val` that `spirvval.sq` did not have): an id decorated twice with a decoration that is given once, a member decoration naming a
+/// member the struct does not have, `Block` on a type that is no struct, an entry point function with parameters, and a phi whose pairs are not its block's predecessors. Each
+/// damaged copy of a golden is refused by `siq shader --validate`, and by `spirv-val` where it is installed (so each class is one of its own, not an invention of ours).
+#[test]
+fn the_validator_refuses_the_classes_that_spirv_val_refuses() {
+    let dir = common::scratch("gpu-spirv-classes");
+    std::fs::create_dir_all(&dir).unwrap();
+    let gold = common::root().join("compiler/tests/gpu/spirv");
+    let tool = std::env::var("SPIRV_VAL").unwrap_or_else(|_| "spirv-val".to_string());
+    let have_tool = Command::new(&tool).arg("--version").output().is_ok_and(|o| o.status.success());
+    let refuse = |name: &str, w: &[u32], want: &str| {
+        let (status, text) = validate(&dir, name, &bytes_of(w));
+        assert!(status != 0 && text.contains(want), "{name}: expected `{want}`, got status {status}: {text}");
+        if have_tool {
+            let o = Command::new(&tool).arg("--target-env").arg("vulkan1.1").arg(dir.join(name)).output().unwrap();
+            assert!(!o.status.success(), "{name}: spirv-val accepts what the validator refuses");
+        }
+    };
+    let vs = words_of(&std::fs::read(gold.join("gpu_tests.typed.tvs.spv")).unwrap());
+    let (s, text) = validate(&dir, "ok.spv", &bytes_of(&vs));
+    assert_eq!(s, 0, "{text}");
+    let ins = instructions(&vs);
+    // A decoration given twice: the Binding of the first resource, copied.
+    let bind = ins.iter().find(|i| i.1 == 71 && vs[i.0 + 2] == 33).unwrap();
+    let mut m = vs.clone();
+    let copy: Vec<u32> = vs[bind.0..bind.0 + bind.2].to_vec();
+    for (k, w) in copy.iter().enumerate() {
+        m.insert(bind.0 + bind.2 + k, *w);
+    }
+    refuse("twice.spv", &m, "more than once");
+    // The same for a member (an Offset).
+    let off = ins.iter().find(|i| i.1 == 72 && vs[i.0 + 3] == 35).unwrap();
+    let mut m = vs.clone();
+    let copy: Vec<u32> = vs[off.0..off.0 + off.2].to_vec();
+    for (k, w) in copy.iter().enumerate() {
+        m.insert(off.0 + off.2 + k, *w);
+    }
+    refuse("member_twice.spv", &m, "more than once");
+    // A member decoration that names member 99 of a struct that has fewer.
+    let mut m = vs.clone();
+    m[off.0 + 2] = 99;
+    refuse("member99.spv", &m, "which has");
+    // `Block` on a type that is no struct: the target replaced by the id of `float`.
+    let float = ins.iter().find(|i| i.1 == 22).map(|i| vs[i.0 + 1]).unwrap();
+    let block = ins.iter().find(|i| i.1 == 71 && vs[i.0 + 2] == 2).unwrap();
+    let mut m = vs.clone();
+    m[block.0 + 1] = float;
+    refuse("block_float.spv", &m, "not a struct");
+    // An entry point function whose type has a parameter: one id (`float`) added to `OpTypeFunction`.
+    let ft = ins.iter().find(|i| i.1 == 33).unwrap();
+    let mut m = vs.clone();
+    m.insert(ft.0 + ft.2, float);
+    m[ft.0] = (((ft.2 + 1) as u32) << 16) | 33;
+    refuse("entry_param.spv", &m, "parameters");
+    // A phi with one pair too few: the last pair (two words) of the first phi of a module that has loops.
+    let fs = words_of(&std::fs::read(gold.join("gpu_tests.scenes8.blur_fs.spv")).unwrap());
+    let (s, text) = validate(&dir, "ok_blur.spv", &bytes_of(&fs));
+    assert_eq!(s, 0, "{text}");
+    let fi = instructions(&fs);
+    let phi = fi.iter().find(|i| i.1 == 245 && i.2 >= 7).unwrap();
+    let mut m = fs.clone();
+    m.drain(phi.0 + phi.2 - 2..phi.0 + phi.2);
+    m[phi.0] = (((phi.2 - 2) as u32) << 16) | 245;
+    refuse("phi_pairs.spv", &m, "parents");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 5.9g2d2: what the checker says of a typed entry point that is not one: a resource without `@group` and `@binding`, a block of a type a block cannot hold, a stage
 /// struct with a field that has no attribute, a vertex output without `@builtin(position)`; and the typed forms that are right pass.
 #[test]
