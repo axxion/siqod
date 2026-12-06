@@ -27,17 +27,20 @@ fn copy(from: &Path, to: &Path) {
     }
 }
 
-fn expected() -> String {
-    std::fs::read_to_string(common::root().join("compiler/tests/toml/expected.txt")).unwrap().replace("\r\n", "\n")
+/// The program and the lines it must print: TOML 1.0 (`src/main.sq`, `expected.txt`) or TOML 1.1 (`src/main11.sq`, `expected11.txt`, 6.6d1).
+const EDITIONS: [(&str, &str); 2] = [("src/main.sq", "expected.txt"), ("src/main11.sq", "expected11.txt")];
+
+fn expected(file: &str) -> String {
+    std::fs::read_to_string(common::root().join("compiler/tests/toml").join(file)).unwrap().replace("\r\n", "\n")
 }
 
-fn assert_lines(out: &str, what: &str) {
+fn assert_lines(out: &str, what: &str, file: &str) {
     let got = out.replace("\r\n", "\n");
-    let want = expected();
+    let want = expected(file);
     if got != want {
         let first = got.lines().zip(want.lines()).position(|(a, b)| a != b).unwrap_or(got.lines().count().min(want.lines().count()));
         panic!(
-            "{what}: the lines differ from tests/toml/expected.txt, first at line {}:\n got: {}\nwant: {}",
+            "{what}: the lines differ from tests/toml/{file}, first at line {}:\n got: {}\nwant: {}",
             first + 1,
             got.lines().nth(first).unwrap_or("(none)"),
             want.lines().nth(first).unwrap_or("(none)")
@@ -48,9 +51,11 @@ fn assert_lines(out: &str, what: &str) {
 #[test]
 fn the_answers_are_the_same_on_the_interpreter() {
     let dir = package("toml-interp");
-    let o = common::siq_in(&dir, &["run", "src/main.sq"]);
-    assert_eq!((o.status, o.stderr.as_str()), (0, ""));
-    assert_lines(&o.stdout, "interpreter");
+    for (main, file) in EDITIONS {
+        let o = common::siq_in(&dir, &["run", main]);
+        assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{main}");
+        assert_lines(&o.stdout, &format!("interpreter, {main}"), file);
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -65,6 +70,13 @@ fn python_agrees_with_the_expected_lines() {
         }
         let ran = Command::new(cmd).arg(&script).output().unwrap();
         assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr));
+        // TOML 1.1 (`--v11`): status 77 is a `tomllib` that reads 1.0 only, which skips this part.
+        let ran = Command::new(cmd).arg(&script).arg("--v11").output().unwrap();
+        match ran.status.code() {
+            Some(0) => {}
+            Some(77) => eprintln!("skipped TOML 1.1: {}", String::from_utf8_lossy(&ran.stderr).trim()),
+            _ => panic!("{}", String::from_utf8_lossy(&ran.stderr)),
+        }
         return;
     }
     eprintln!("skipped: no Python 3.11 with tomllib");
@@ -84,12 +96,14 @@ fn the_laws_and_the_known_cases_hold() {
 fn the_answers_are_the_same_natively_for_every_number_of_threads() {
     let dir = package("toml-native");
     let exe = dir.join(if cfg!(windows) { "answers.exe" } else { "answers" });
-    let o = common::siq_in(&dir, &["build", "src/main.sq", "-o", &exe.to_string_lossy(), "--check-leaks"]);
-    assert_eq!(o.status, 0, "{}", o.stderr);
-    for threads in ["1", "2", "8"] {
-        let ran = common::output_within(Command::new(&exe).env("SIQ_THREADS", threads)).unwrap();
-        assert_eq!((ran.status.code(), String::from_utf8_lossy(&ran.stderr).into_owned()), (Some(0), String::new()), "{threads} threads");
-        assert_lines(&common::text(&ran.stdout), &format!("native, {threads} threads"));
+    for (main, file) in EDITIONS {
+        let o = common::siq_in(&dir, &["build", main, "-o", &exe.to_string_lossy(), "--check-leaks"]);
+        assert_eq!(o.status, 0, "{}", o.stderr);
+        for threads in ["1", "2", "8"] {
+            let ran = common::output_within(Command::new(&exe).env("SIQ_THREADS", threads)).unwrap();
+            assert_eq!((ran.status.code(), String::from_utf8_lossy(&ran.stderr).into_owned()), (Some(0), String::new()), "{main}, {threads} threads");
+            assert_lines(&common::text(&ran.stdout), &format!("native, {main}, {threads} threads"), file);
+        }
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -114,14 +128,16 @@ fn runtime() -> Option<Vec<String>> {
 fn the_answers_are_the_same_on_wasm() {
     let dir = package("toml-wasm");
     let module = dir.join("answers.wasm");
-    let o = common::siq_in(&dir, &["build", "src/main.sq", "--target", "wasm", "-o", &module.to_string_lossy(), "--check-leaks"]);
-    assert_eq!(o.status, 0, "{}", o.stderr);
-    match runtime() {
-        None => eprintln!("skipped: no WASI runtime (wasmtime or node)"),
-        Some(cmd) => {
-            let ran = Command::new(&cmd[0]).args(&cmd[1..]).arg(&module).output().unwrap();
-            assert_eq!((ran.status.code(), common::text(&ran.stderr)), (Some(0), String::new()));
-            assert_lines(&common::text(&ran.stdout), "wasm");
+    for (main, file) in EDITIONS {
+        let o = common::siq_in(&dir, &["build", main, "--target", "wasm", "-o", &module.to_string_lossy(), "--check-leaks"]);
+        assert_eq!(o.status, 0, "{}", o.stderr);
+        match runtime() {
+            None => eprintln!("skipped: no WASI runtime (wasmtime or node)"),
+            Some(cmd) => {
+                let ran = Command::new(&cmd[0]).args(&cmd[1..]).arg(&module).output().unwrap();
+                assert_eq!((ran.status.code(), common::text(&ran.stderr)), (Some(0), String::new()), "{main}");
+                assert_lines(&common::text(&ran.stdout), &format!("wasm, {main}"), file);
+            }
         }
     }
     let _ = std::fs::remove_dir_all(&dir);

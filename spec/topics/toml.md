@@ -1,6 +1,6 @@
 # Topic: toml
 
-`std.toml`: TOML 1.0, read and written (`use std.toml`). `toml.parse(text)` gives the root table as a `toml.Value` or an `Err` with the line and column; `toml.write(value)` gives text that reads back as the same value. Pure Siqod, the same answers on the interpreter, every native target and `wasm`. Any text, any size, any nesting is answered: a mistake is an `Err`, never a trap.
+`std.toml`: TOML 1.0 and 1.1, read and written (`use std.toml`). `toml.parse(text)` (1.0) gives the root table as a `toml.Value` or an `Err` with the line and column; `toml.write(value)` gives text that reads back as the same value. Pure Siqod, the same answers on the interpreter, every native target and `wasm`. Any text, any size, any nesting is answered: a mistake is an `Err`, never a trap.
 
 ```siqod run
 use std.toml
@@ -63,7 +63,7 @@ toml.Value:  Text(Str)  Integer(Int)  Number(Float)  Boolean(Bool)
 toml.Time{hour, minute, second, nano}
 v.get(key) -> Opt[Value]   v.at(i) -> Opt[Value]   v.as_text() as_int() as_float() (an Integer too) as_bool() as_items() as_table()
 v.kind() -> Str    "string" "integer" "float" "boolean" "offset date-time" "local date-time" "local date" "local time" "array" "table"
-toml.parse(text) -> Res[Value, toml.Err]       toml.Err{line, col, message}   e.text() "line 3, column 1: message"
+toml.parse(text) -> Res[Value, toml.Err]       toml.parse_with(text, toml.Edition.V10 | V11)       toml.Err{line, col, message}   e.text() "line 3, column 1: message"
 toml.write(v) -> Res[Str, Str]                  v must be a Table
 ```
 
@@ -74,12 +74,16 @@ toml.write(v) -> Res[Str, Str]                  v must be a Table
 
 ## What is accepted, what is refused
 
-TOML 1.0 as written: bare and quoted keys, dotted keys with spaces around the dots, basic and literal strings in one line and in three-quote form (the first line feed dropped, a `\` at the end of a line dropping the white space after it, up to two quotes before the closing three), the escapes `\b \t \n \f \r \" \\ \uXXXX \UXXXXXXXX` (a surrogate or a value above U+10FFFF is an `Err`; `\e` and `\x41` are TOML 1.1 and an `Err`), underscores between digits, arrays of any mix with comments and a trailing comma, inline tables on one line without a trailing comma, `[table]` and `[[array of tables]]` headers. The rules of tables are the specification's:
+TOML 1.0 as written: bare and quoted keys, dotted keys with spaces around the dots, basic and literal strings in one line and in three-quote form (the first line feed dropped, a `\` at the end of a line dropping the white space after it, up to two quotes before the closing three), the escapes `\b \t \n \f \r \" \\ \uXXXX \UXXXXXXXX` (a surrogate or a value above U+10FFFF is an `Err`; `\e` and `\x41` are TOML 1.1, below), underscores between digits, arrays of any mix with comments and a trailing comma, inline tables on one line without a trailing comma, `[table]` and `[[array of tables]]` headers. The rules of tables are the specification's:
 
 - a key twice in a table, a table declared twice, a table declared by a dotted key and again by a header (`a.b = 1` then `[a]`, or `[fruit] apple.color = 1` then `[fruit.apple]`), an inline table or a static array added to, a header or key through a value that is not a table, `[[a]]` after `[a]` or after `a = [..]`: all an `Err`;
 - a header may come after the tables below it (`[a.b.c]` then `[a]`), a dotted key may add to a table a header made only on the way, and a header may add sub-tables to a table made by dotted keys (`[a.b.d]` after `a.b.c = 1`).
 - Control characters (U+0000 to U+001F except tab, and U+007F) are refused in strings and comments. Nesting deeper than 200 (arrays, inline tables, and tables reached by long headers or dotted keys) is an `Err`: `a = [[[[...` of any depth, a megabyte of `[` or a million keys cannot exhaust the stack.
 - An `Err` has the line and the column (in characters) of the place the mistake was seen: the character that does not fit, the end of the header or the start of the key that repeats. The text of the message may change; the position is what tools should use.
+
+## TOML 1.1
+
+`toml.parse` reads 1.0 and stays so. `toml.parse_with(text, toml.Edition.V11)` reads what 1.1 added and all of 1.0: the escapes `\xHH` (U+00HH, two hex digits) and `\e` (U+001B) in basic strings and quoted keys; a time or date-time without seconds (`07:32`, `1979-05-27 07:32Z`, read as `:00`; a fraction needs seconds); inline tables over several lines, with comments between the parts and a trailing comma (`{ a = 1,\n # c\n b = 2, }`; a key stays on one line with its `=` and value, `{,}` and `,,` are errors). In `V10` each of them is an `Err`. `toml.write` writes 1.0 text, which both read.
 
 ## Writing
 
@@ -87,4 +91,4 @@ TOML 1.0 as written: bare and quoted keys, dotted keys with spaces around the do
 
 ## Checked
 
-`compiler/tests/toml`: 2,954 documents (the examples of the specification, one document per rule and per kind of mistake, 700 random valid documents, 2,200 mutations of them, hostile shapes) read by `std.toml` and by Python's `tomllib` agree on which are valid and on every value; what `toml.write` makes is read back by `tomllib` as the same value. Differences from `tomllib`, all on purpose: integers beyond 64 bits are refused (`tomllib` has big integers), a leap second is read (`tomllib` refuses it), the year 0000 is read, nesting beyond 200 is refused. The fuzz block `toml` of `examples/fuzz/parsers.sq` (`siq fuzz`) found no crash.
+`compiler/tests/toml`: 2,954 documents (the examples of the specification, one document per rule and per kind of mistake, 700 random valid documents, 2,200 mutations of them, hostile shapes) read by `std.toml` and by Python's `tomllib` agree on which are valid and on every value; what `toml.write` makes is read back by `tomllib` as the same value. Differences from `tomllib`, all on purpose: integers beyond 64 bits are refused (`tomllib` has big integers), a leap second is read (`tomllib` refuses it), the year 0000 is read, nesting beyond 200 is refused. With `V11`, `cases.json` and 424 documents of 1.1 (`cases11.json`) agree with a `tomllib` of Python 3.15 or later (it reads 1.1; on an older one that part is skipped). Not done: integers beyond 64 bits, nanoseconds in date-times. The fuzz block `toml` of `examples/fuzz/parsers.sq` (`siq fuzz`) found no crash.

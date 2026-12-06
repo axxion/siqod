@@ -158,6 +158,8 @@ msg:Str
 struct Parser{
 text:Str
 n:Int
+// TOML 1.1 is read (see `toml.Edition`).
+v11:Bool
 pos:Int
 tabs:List[toml.Tab]
 arrs:List[toml.Arr]
@@ -166,10 +168,26 @@ leaves:List[toml.Value]
 sec:Int
 ids:Int
 }
-/// Reads a TOML document into its root table (`Table`). Any text is answered: a mistake is an `Err` with its line and column.
+/// The version of the language `parse_with` reads. `V10` is TOML 1.0.0. `V11` is TOML 1.1.0: it adds the string escapes
+/// `\xHH` (the code point U+00HH) and `\e` (U+001B), times and date-times without seconds (`07:32`, read as `07:32:00`),
+/// and inline tables that span lines, hold comments and end with a comma. What 1.0 reads, `V11` reads the same.
+pub enum Edition{
+V10
+V11
+}
+/// Reads a TOML 1.0 document into its root table (`Table`). Any text is answered: a mistake is an `Err` with its line and
+/// column. The same as `parse_with(text, toml.Edition.V10)`.
 pub fn parse(text:Str)->Res[toml.Value,toml.Err]{
+toml.parse_with(text,toml.Edition.V10)
+}
+/// Reads a document of the given edition (`toml.Edition.V10` or `toml.Edition.V11`); what only 1.1 allows is an `Err` in 1.0.
+pub fn parse_with(text:Str,edition:toml.Edition)->Res[toml.Value,toml.Err]{
 let src=if text.contains("\r"){text.replace("\r\n","\n")}else{text}
-var p=toml.Parser{text:src,n:src.byte_len(),pos:0,tabs:[],arrs:[],leaves:[],sec:0,ids:0}
+let v11=match edition{
+toml.Edition.V10=>false
+toml.Edition.V11=>true
+}
+var p=toml.Parser{text:src,n:src.byte_len(),v11:v11,pos:0,tabs:[],arrs:[],leaves:[],sec:0,ids:0}
 match p.document(){
 ok(_)=>ok(p.tab_value(0))
 err(f)=>err(toml.place(src,f))
@@ -210,6 +228,9 @@ fn is_bare(b:Int)->Bool{
 impl toml.Parser{
 fn peek(self)->Int{
 if self.pos<self.n{self.text.byte_at(self.pos)}else{-1}
+}
+fn peek_text(self,at:Int)->Int{
+if at<self.n{self.text.byte_at(at)}else{-1}
 }
 fn peek_at(self,k:Int)->Int{
 if self.pos+k<self.n{self.text.byte_at(self.pos+k)}else{-1}
@@ -546,16 +567,23 @@ let t=self.new_tab(3,0,depth)?
 self.ids+=1
 let sec=self.ids
 self.pos+=1
-self.skip_ws()
+self.inline_gap()?
 if self.peek()==125{
 self.pos+=1
 return ok(t*4+1)
 }
 loop{
 self.key_value(t,sec)?
-self.skip_ws()
+self.inline_gap()?
 if self.peek()==44{
 self.pos+=1
+if self.v11{
+self.skip_gap()?
+if self.peek()==125{
+self.pos+=1
+break
+}
+}
 }else if self.peek()==125{
 self.pos+=1
 break
@@ -565,6 +593,14 @@ return err(self.fail("expected `,` or `\}` in the inline table"))
 }
 self.close(t)
 ok(t*4+1)
+}
+// Between the parts of an inline table: white space (TOML 1.1 also line ends and comments).
+fn inline_gap(mut self)->Res[(),toml.Fail]{
+if self.v11{
+return self.skip_gap()
+}
+self.skip_ws()
+ok(())
 }
 // The tables a dotted key made inside an inline table are closed with it.
 fn close(mut self,t:Int){
@@ -655,6 +691,21 @@ return ok("\"")
 }
 if b==92{
 return ok("\\")
+}
+if self.v11 and b==101{
+return ok("\u{1b}")
+}
+if self.v11 and b==120{
+var code=0
+for _ in 0..2{
+let h=toml.hex_digit(self.peek())
+if h<0{
+return err(self.fail_at(at,"a `\\x` escape needs 2 hex digits"))
+}
+code=code*16+h
+self.pos+=1
+}
+return ok("{Char.from_code_unchecked(code)}")
 }
 if b==117 or b==85{
 let count=if b==117{4}else{8}
@@ -774,16 +825,18 @@ v
 fn clock_at(self,at:Int)->Res[(Int,Int,Int,Int,Int),toml.Fail]{
 let h=self.digits_at(at,2)
 let m=self.digits_at(at+3,2)
-let s=self.digits_at(at+6,2)
-if h<0 or m<0 or s<0 or self.text.byte_at(at+2)!=58 or self.text.byte_at(at+5)!=58{
-return err(self.fail_at(at,"expected a time `hh:mm:ss`"))
+// TOML 1.1: the seconds may be left out (a `:` after the minute makes them required).
+let short=self.v11 and h>=0 and m>=0 and self.peek_text(at+2)==58 and self.peek_text(at+5)!=58
+let s=if short{0}else{self.digits_at(at+6,2)}
+if h<0 or m<0 or s<0 or self.peek_text(at+2)!=58 or(not short and self.peek_text(at+5)!=58){
+return err(self.fail_at(at,if self.v11{"expected a time `hh:mm` or `hh:mm:ss`"}else{"expected a time `hh:mm:ss`"}))
 }
 if h>23 or m>59 or s>60{
 return err(self.fail_at(at,"the time is out of range"))
 }
-var end=at+8
+var end=if short{at+5}else{at+8}
 var nano=0
-if end<self.n and self.text.byte_at(end)==46{
+if not short and end<self.n and self.text.byte_at(end)==46{
 end+=1
 if end>=self.n or not toml.is_digit(self.text.byte_at(end)){
 return err(self.fail_at(end,"expected digits after the `.` of the time"))

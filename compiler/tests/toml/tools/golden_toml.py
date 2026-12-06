@@ -11,11 +11,14 @@ the only differences allowed are the ones `std.toml` documents (and counts), eac
   year-0       the year 0000 (`datetime` has none)
   depth        nesting deeper than 200 (`tomllib` stops at Python's recursion limit instead)
   toml-1.1     a document only TOML 1.1 allows (the hex and `e` string escapes, times without seconds, newlines and a trailing comma in inline tables), which a
-               `tomllib` that reads TOML 1.1 (Python 3.15 and later, probed on start) reads and `std.toml` (TOML 1.0; 1.1 is item 6.6d1) refuses; on a
+               `tomllib` that reads TOML 1.1 (Python 3.15 and later, probed on start) reads and `std.toml` as TOML 1.0 (`toml.parse`) refuses; on a
                1.0 `tomllib` it stays a mistake
 
-Usage: `python golden_toml.py [EXPECTED [CASES]]` (defaults beside this file). Status 0 when every case agrees, 1 on a
-mistake, 77 when `tomllib` is missing (Python before 3.11).
+`--v11` checks `expected11.txt` (`toml.parse_with(text, toml.Edition.V11)` on `cases.json` and `cases11.json`) the same way, with no `toml-1.1`
+allowance: the `tomllib` must read TOML 1.1 (Python 3.15 and later), else the check is skipped (status 77).
+
+Usage: `python golden_toml.py [--v11] [EXPECTED [CASES...]]` (defaults beside this file). Status 0 when every case agrees, 1 on a
+mistake, 77 when `tomllib` is missing (Python before 3.11) or, with `--v11`, does not read TOML 1.1.
 """
 import datetime
 import json
@@ -150,10 +153,18 @@ def explain_err_mine(case, msg):
 
 
 def main():
-    expected = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "..", "expected.txt")
-    cases_path = sys.argv[2] if len(sys.argv) > 2 else os.path.join(HERE, "..", "cases.json")
-    with open(cases_path, encoding="ascii") as f:
-        cases = json.load(f)
+    args = sys.argv[1:]
+    v11 = "--v11" in args
+    args = [a for a in args if a != "--v11"]
+    if v11 and not TOML_1_1:
+        sys.stderr.write("skipped: this tomllib reads TOML 1.0, not 1.1 (Python 3.15 and later)\n")
+        sys.exit(77)
+    expected = args[0] if args else os.path.join(HERE, "..", "expected11.txt" if v11 else "expected.txt")
+    case_paths = args[1:] if len(args) > 1 else [os.path.join(HERE, "..", n) for n in (["cases.json", "cases11.json"] if v11 else ["cases.json"])]
+    cases = []
+    for cases_path in case_paths:
+        with open(cases_path, encoding="ascii") as f:
+            cases += json.load(f)
     with open(expected, encoding="utf-8", newline="") as f:
         lines = f.read().split("\n")
     if lines and lines[-1] == "":
@@ -181,7 +192,7 @@ def main():
                 why = explain_err_mine(case, msg)
                 if why is None and depth_of(case) > 150:
                     why = "depth"
-                if why is None and TOML_1_1 and only_in_1_1(case):
+                if why is None and TOML_1_1 and not v11 and only_in_1_1(case):
                     why = "toml-1.1"
                 if why:
                     allowed[why] = allowed.get(why, 0) + 1

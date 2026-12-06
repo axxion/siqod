@@ -135,3 +135,101 @@ fn the_zones_are_the_same_on_wasm() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `tz.local()` (6.6b3): `src/local.sq` prints the zone of the machine and what `tz.local_with` makes of a made-up machine (a database with London and Tokyo,
+/// a `localtime` file that is New York's, a `timezone` file that says London), so the lines do not depend on the zone of this machine; `TZ` is set to each value.
+fn local_root(dir: &Path) -> PathBuf {
+    let root = dir.join("root");
+    let zones = common::root().join("compiler/tests/tzif/zones/slim");
+    for z in ["Europe/London", "Asia/Tokyo"] {
+        let to = root.join("zoneinfo").join(z);
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        std::fs::copy(zones.join(z), &to).unwrap();
+    }
+    std::fs::copy(zones.join("America/New_York"), root.join("localtime")).unwrap();
+    std::fs::write(root.join("timezone"), "Europe/London\n").unwrap();
+    root
+}
+
+const LOCAL_WITH: &str = "TZ name: Europe/London +00:00 GMT +01:00 BST
+TZ colon: Asia/Tokyo +09:00 JST +09:00 JST
+TZ empty: UTC +00:00 UTC +00:00 UTC
+TZ posix: EST5EDT,M3.2.0,M11.1.0 -05:00 EST -04:00 EDT
+TZ offset name: <+0530>-5:30 +05:30 +0530 +05:30 +0530
+TZ table: Europe/Istanbul +03:00 +03 +03:00 +03
+TZ unknown: ERR TZ=`Nowhere/Land` is not a zone
+localtime file: Europe/London -05:00 EST -04:00 EDT
+no localtime, timezone name: Europe/London +00:00 GMT +01:00 BST
+nothing: UTC +00:00 UTC +00:00 UTC
+damaged localtime: ERR not a TZif file: it ends inside the header
+";
+
+/// The output of `command` with `ROOT` and `TZ` (none: unset), as the first line (`local: ...`) and the rest.
+fn local_lines(mut command: Command, root: &Path, tz: Option<&str>) -> (String, String) {
+    command.env("ROOT", root);
+    match tz {
+        Some(v) => command.env("TZ", v),
+        None => command.env_remove("TZ"),
+    };
+    let o = common::output_within(&mut command).unwrap();
+    assert_eq!((o.status.code(), common::text(&o.stderr)), (Some(0), String::new()), "TZ={tz:?}");
+    let out = common::text(&o.stdout);
+    let (first, rest) = out.split_once('\n').unwrap();
+    (first.to_string(), rest.to_string())
+}
+
+fn interpreter(dir: &Path) -> Command {
+    let mut c = Command::new(common::siq());
+    c.current_dir(dir).args(["run", "src/local.sq"]);
+    c
+}
+
+#[test]
+fn the_local_zone_follows_tz_and_the_files_of_the_machine() {
+    let dir = package("tz-local");
+    let root = local_root(&dir);
+    let (first, rest) = local_lines(interpreter(&dir), &root, Some("America/New_York"));
+    assert_eq!(first, "local: America/New_York -05:00 EST -04:00 EDT");
+    assert_eq!(rest, LOCAL_WITH);
+    for (tz, want) in [
+        (":Asia/Tokyo", "local: Asia/Tokyo +09:00 JST +09:00 JST"),
+        ("Europe/Istanbul", "local: Europe/Istanbul +03:00 +03 +03:00 +03"),
+        ("EST5EDT,M3.2.0,M11.1.0", "local: EST5EDT,M3.2.0,M11.1.0 -05:00 EST -04:00 EDT"),
+        ("<+0530>-5:30", "local: <+0530>-5:30 +05:30 +0530 +05:30 +0530"),
+        ("UTC", "local: UTC +00:00 UTC +00:00 UTC"),
+    ] {
+        let (first, rest) = local_lines(interpreter(&dir), &root, Some(tz));
+        assert_eq!(first, want, "TZ={tz}");
+        assert_eq!(rest, LOCAL_WITH, "TZ={tz}");
+    }
+    // An empty `TZ` (UTC), an unknown name (an `Err`) and a path to a TZif file are the Unix way; Windows ignores a `TZ` that names no zone.
+    if cfg!(unix) {
+        let (first, _) = local_lines(interpreter(&dir), &root, Some(""));
+        assert_eq!(first, "local: UTC +00:00 UTC +00:00 UTC");
+        let (first, _) = local_lines(interpreter(&dir), &root, Some("Nowhere/Land"));
+        assert_eq!(first, "local: ERR TZ=`Nowhere/Land` is not a zone");
+        let file = root.join("localtime");
+        let (first, _) = local_lines(interpreter(&dir), &root, Some(file.to_str().unwrap()));
+        assert_eq!(first, format!("local: {} -05:00 EST -04:00 EDT", file.display()));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A native program asks the system: with `TZ` it is the same as the interpreter, without it there is a zone (Windows: the registry's, mapped to an IANA name;
+/// Linux and macOS: `/etc/localtime`; whichever it is, it is not an `Err`).
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn a_native_program_finds_the_local_zone() {
+    let dir = package("tz-local-native");
+    let root = local_root(&dir);
+    let exe = dir.join(if cfg!(windows) { "local.exe" } else { "local" });
+    let o = common::siq_in(&dir, &["build", "src/local.sq", "-o", &exe.to_string_lossy()]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    let (first, rest) = local_lines(Command::new(&exe), &root, Some("Asia/Tokyo"));
+    assert_eq!(first, "local: Asia/Tokyo +09:00 JST +09:00 JST");
+    assert_eq!(rest, LOCAL_WITH);
+    let (first, rest) = local_lines(Command::new(&exe), &root, None);
+    assert!(first.starts_with("local: ") && !first.starts_with("local: ERR"), "{first}");
+    assert_eq!(rest, LOCAL_WITH);
+    let _ = std::fs::remove_dir_all(&dir);
+}
