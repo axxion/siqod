@@ -51,12 +51,12 @@ Both are AI-written. Every claim below was treated as a hypothesis and checked a
 | Generational arena (`SlotMap` + secondary maps) for graphs and ECS | R1 | 7.6 (new) |
 | Bounded, incremental freeing for real-time code (no cascade pauses) | R1 | 7.7 (new, measure first) |
 | Deterministic simulation: one seed over `fs`, `net`, `time`, `rand` and the scheduler, with fault injection | R2 | 7.8 (new) |
-| Negative effect bounds outside `freestanding` (`no alloc`, `no panic` for audio callbacks, frame loops, interrupt handlers) | R1 | 7.9 (new; ties to 4.1f/4.1g) |
+| Negative effect bounds outside `freestanding` (`no alloc`, `no panic` for audio callbacks, frame loops, interrupt handlers) | R1 | 7.9 (done 2026-12-06 for functions, trait methods, function types and closures: `!noalloc`, `!nopanic`; blocks, exact counting of fixed-shape values and `math.sin` open) |
 | Third applicability level: patches with placeholders | R1 | 7.10 (new) |
 | `Deque`, `Heap`, CBOR, zstd | R2 | 7.11 (new, joins 6.6) |
 | Benchmark method: fresh problems, repair@k with `siq fix`, accuracy per token, runtime efficiency, several model families | R1 | 7.12 (new; runs with the deferred 6.1b/6.1c/6.1d1/6.2a1) |
 | `dyn Trait` (static dispatch by default, explicit dynamic dispatch) | R2; `design.md` §traits promises it | 6.3b4a (done 2026-12-05, `siq topic dyn`) |
-| Proved contracts, `@nopanic` | R1, R2 | 6.5 |
+| Proved contracts (`@nopanic` is `!nopanic`, 7.9) | R1, R2 | 6.5 |
 | Editions, `siq migrate` | R2 | 6.7 |
 | Release backend: better register allocation, inlining with loops, e-graph style rewrites | R1 | P.12, P.6d and the Performance section (not duplicated) |
 | Rest of DWARF and PDB | R1, R2 | D.2a, D.3a |

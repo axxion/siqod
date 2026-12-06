@@ -101,6 +101,12 @@ fn bounds_are_not_effects() {
     let src = "pub fn f(x: Int) -> Int !noalloc !nopanic {\n    x.wrap_add(1)\n}\npub fn g(x: Int) -> Int {\n    f(x)\n}\nfn main() !stdio {\n    print(g(1))\n}\n";
     assert_eq!(common::codes(src), Vec::<String>::new());
     assert_eq!(common::interp(src).unwrap().trim(), "2");
+    // The library's methods say the bounds, and a method with no parameters and no effects is still called without `()` (6.1l: `s.len`).
+    assert_eq!(common::interp("fn main() !stdio {
+    let s = \"abc\"
+    print(s.len + 1)
+}
+").unwrap().trim(), "4");
     // A signature cannot ask for what it also allows.
     assert!(has("pub fn f() !panic !nopanic {\n}\nfn main() {}\n", "E0515"));
     assert!(has("pub fn f() !alloc !noalloc {\n}\nfn main() {}\n", "E0515"));
