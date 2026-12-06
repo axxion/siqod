@@ -1,0 +1,634 @@
+// cbor (7.11): CBOR (RFC 8949), the binary form of the JSON data model with bytes, tags and every integer of 64 bits. `cbor.Value` is the
+// model of `std.json`'s `Value` plus `Blob` (a byte string), `Tagged` (a tag number and the item it labels), `Simple` and `Undefined`;
+// `cbor.from_json` and `cbor.to_json` go between the two. `encode` writes the deterministic encoding of RFC 8949 section 4.2.1: the shortest
+// head for every integer and length, definite lengths only, the shortest of half, single and double for a float that keeps its value (a NaN is
+// `f97e00`), and the keys of a map sorted by their encodings, bytewise; it is an error for a map to have the same key twice. `decode` reads any
+// well-formed item (also indefinite lengths and heads that are longer than they need to be) and refuses what is not valid: truncated data, bytes
+// after the item, a text that is not UTF-8, a map with a key twice, a break or reserved byte where it does not belong, nesting deeper than
+// `MAX_DEPTH`. `decode_strict` accepts only what `encode` writes (so `encode(decode_strict(b)) == b`). No input traps: a length is checked against
+// the bytes that are left before anything is made from it (`len > left`, never `at + len > n`), nothing is made with room for a length read from the
+// data, and nesting is counted.
+use std.json
+/// The deepest nesting `encode` and `decode` take (an array, map or tag inside another counts one).
+pub const MAX_DEPTH:Int=256
+/// A CBOR data item. An integer that fits `Int` is `Integer`; one of the other values of 64 bits (2^63 up to 2^64 - 1, and -2^63 - 1 down to
+/// -2^64) is `Wide(negative, n)` where `n` is the 64-bit argument of the head as it is written in the data, read as the bits of an `Int` (so a
+/// `n` below 0 is the number 2^63 + (n + 2^63) and the value is `n`, or `-1 - n` when `negative`). `Number` is a `Float` (written as a half, single or
+/// double). A map keeps its pairs in the order of the data (the encoder sorts them) and a key can be any item.
+@derive(Eq,Show,Clone)
+pub enum Value{
+Null
+Undefined
+Boolean(Bool)
+Integer(Int)
+Wide(Bool,Int)
+Number(Float)
+Blob(Bytes)
+Text(Str)
+Items(List[cbor.Value])
+Pairs(List[(cbor.Value,cbor.Value)])
+Tagged(Int,cbor.Value)
+Simple(Int)
+}
+/// Why CBOR could not be read or written.
+@derive(Eq,Show)
+pub enum Err{
+/// The data ends inside an item.
+Truncated
+/// Not valid CBOR (or, for `decode_strict`, not the deterministic encoding): the byte offset and what is wrong.
+Bad(Int,Str)
+/// A whole item was read and `n` bytes are left.
+Trailing(Int)
+/// Nested deeper than `MAX_DEPTH`, at this offset (0 when writing).
+TooDeep(Int)
+/// A value that cannot be written or converted: what is wrong.
+Unfit(Str)
+}
+// ---------------------------------------------------------------------------------------------------------------- writing
+// The head of an item: the major type and the argument `n` (a number of 64 bits, a negative `Int` being 2^63 and above), in its shortest form.
+fn put_head(mut out:List[Int],major:Int,n:Int){
+let m=major*32
+if n>=0 and n<24{
+out.push(m+n)
+}else if n>=0 and n<256{
+out.push(m+24)
+out.push(n)
+}else if n>=0 and n<65536{
+out.push(m+25)
+out.push(n>>8)
+out.push(n&255)
+}else if n>=0 and n<4294967296{
+out.push(m+26)
+for s in[24,16,8,0]{
+out.push((n>>s)&255)
+}
+}else{
+out.push(m+27)
+for s in[56,48,40,32,24,16,8,0]{
+out.push((n>>s)&255)
+}
+}
+}
+fn put_bytes(mut out:List[Int],b:Bytes){
+for x in b.to_list(){
+out.push(x)
+}
+}
+// The preferred serialization of a float (RFC 8949 4.2.1): the shortest of half, single and double that keeps the value; every NaN is `f97e00`.
+fn put_float(mut out:List[Int],x:Float){
+if x!=x{
+out.push(249)
+out.push(126)
+out.push(0)
+return
+}
+let b=x.bits()
+let sign=(b>>63)&1
+let ex=(b>>52)&2047
+let mant=b&4503599627370495
+if ex==2047 or(ex==0 and mant==0){
+let h=sign*32768+if ex==2047{31744}else{0}
+out.push(249)
+out.push(h>>8)
+out.push(h&255)
+return
+}
+if ex!=0{
+let e=ex-1023
+let full=4503599627370496+mant
+var h=-1
+if e>=-14 and e<=15 and(mant&4398046511103)==0{
+h=sign*32768+(e+15)*1024+(mant>>42)
+}else if e>=-24 and e<=-15{
+let sh=28-e
+if(full&((1<<sh)-1))==0{
+h=sign*32768+(full>>sh)
+}
+}
+if h>=0{
+out.push(249)
+out.push(h>>8)
+out.push(h&255)
+return
+}
+var s=-1
+if e>=-126 and e<=127 and(mant&536870911)==0{
+s=sign*2147483648+(e+127)*8388608+(mant>>29)
+}else if e>=-149 and e<=-127{
+let sh=-97-e
+if(full&((1<<sh)-1))==0{
+s=sign*2147483648+(full>>sh)
+}
+}
+if s>=0{
+out.push(250)
+for k in[24,16,8,0]{
+out.push((s>>k)&255)
+}
+return
+}
+}
+out.push(251)
+for k in[56,48,40,32,24,16,8,0]{
+out.push((b>>k)&255)
+}
+}
+// The bytes of `a` against the bytes of `b`: negative, zero or positive (the order of RFC 8949 4.2.1 for encoded keys).
+fn cmp_bytes(a:List[Int],b:List[Int])->Int{
+let n=a.len().min(b.len())
+for i in 0..n{
+if a[i]!=b[i]{
+return a[i]-b[i]
+}
+}
+a.len()-b.len()
+}
+fn put_value(mut out:List[Int],v:cbor.Value,depth:Int)->Res[(),cbor.Err]{
+if depth>cbor.MAX_DEPTH{
+return err(cbor.Err.TooDeep(0))
+}
+match v{
+Null=>out.push(246)
+Undefined=>out.push(247)
+Boolean(b)=>out.push(if b{245}else{244})
+Integer(n)=>{
+if n>=0{
+cbor.put_head(mut out,0,n)
+}else{
+cbor.put_head(mut out,1,-1-n)
+}
+}
+Wide(neg,n)=>cbor.put_head(mut out,if neg{1}else{0},n)
+Number(x)=>cbor.put_float(mut out,x)
+Blob(b)=>{
+cbor.put_head(mut out,2,b.len())
+cbor.put_bytes(mut out,b)
+}
+Text(s)=>{
+let b=s.to_bytes()
+cbor.put_head(mut out,3,b.len())
+cbor.put_bytes(mut out,b)
+}
+Items(xs)=>{
+cbor.put_head(mut out,4,xs.len())
+for x in xs{
+cbor.put_value(mut out,x,depth+1)?
+}
+}
+Pairs(ps)=>{
+// Every key and value is written on its own, then the pairs go in the order of their keys' encodings.
+var keyed:List[(List[Int],List[Int])]=[]
+for p in ps{
+var k:List[Int]=[]
+cbor.put_value(mut k,p.0,depth+1)?
+var w:List[Int]=[]
+cbor.put_value(mut w,p.1,depth+1)?
+keyed.push((k,w))
+}
+keyed.sort_by(|a,b|cbor.cmp_bytes(a.0,b.0))
+cbor.put_head(mut out,5,keyed.len())
+var i=0
+while i<keyed.len(){
+if i>0 and cbor.cmp_bytes(keyed[i-1].0,keyed[i].0)==0{
+return err(cbor.Err.Unfit("a map has the same key twice"))
+}
+for x in keyed[i].0{
+out.push(x)
+}
+for x in keyed[i].1{
+out.push(x)
+}
+i+=1
+}
+}
+Tagged(t,x)=>{
+if t<0{
+return err(cbor.Err.Unfit("a tag number is not below 0"))
+}
+cbor.put_head(mut out,6,t)
+cbor.put_value(mut out,x,depth+1)?
+}
+Simple(n)=>{
+if n<0 or n>255 or(n>=20 and n<=31){
+return err(cbor.Err.Unfit("simple value {n} is not one that can be written (0 to 19 and 32 to 255)"))
+}
+if n<24{
+out.push(224+n)
+}else{
+out.push(248)
+out.push(n)
+}
+}
+}
+ok(())
+}
+/// The deterministic encoding of `v` (RFC 8949 4.2.1): shortest heads, definite lengths, the shortest float that keeps the value, map keys in the
+/// bytewise order of their encodings. An error (`Unfit`) for a map with a key twice (two keys that encode alike), a tag number or a simple value
+/// that cannot be written, and `TooDeep` for nesting past `MAX_DEPTH`.
+pub fn encode(v:cbor.Value)->Res[Bytes,cbor.Err]{
+var out:List[Int]=[]
+cbor.put_value(mut out,v,0)?
+ok(Bytes.of(out))
+}
+// ---------------------------------------------------------------------------------------------------------------- reading
+struct Reader{
+data:Bytes
+pos:Int
+strict:Bool
+}
+// The float a half-precision number is.
+fn half_to_float(h:Int)->Float{
+let s=(h>>15)&1
+let e=(h>>10)&31
+let m=h&1023
+if e==31{
+if m==0{
+return if s==1{-1.0/0.0}else{1.0/0.0}
+}
+return 0.0/0.0
+}
+if e==0{
+let v=m.to[Float]()/16777216.0
+return if s==1{-v}else{v}
+}
+Float.from_bits((s<<63)|((e-15+1023)<<52)|(m<<42))
+}
+// The float a single-precision number is.
+fn single_to_float(b:Int)->Float{
+let s=(b>>31)&1
+let e=(b>>23)&255
+let m=b&8388607
+if e==255{
+if m==0{
+return if s==1{-1.0/0.0}else{1.0/0.0}
+}
+return 0.0/0.0
+}
+if e==0{
+// m * 2^-149, in two exact steps (2^-75 twice, and then 2^1... : 2^-149 = 2^-75 * 2^-74)
+var v=m.to[Float]()
+for _ in 0..149{
+v=v/2.0
+}
+return if s==1{-v}else{v}
+}
+Float.from_bits((s<<63)|((e-127+1023)<<52)|(m<<29))
+}
+impl cbor.Reader{
+fn left(self)->Int{
+self.data.len()-self.pos
+}
+// The next `k` bytes (1, 2, 4 or 8) as a number of 64 bits.
+fn uint(mut self,k:Int)->Res[Int,cbor.Err]{
+if k>self.left(){
+return err(cbor.Err.Truncated)
+}
+var v=0
+for _ in 0..k{
+v=(v<<8)|self.data[self.pos]
+self.pos+=1
+}
+ok(v)
+}
+// The argument of a head whose additional information is `ai` (0 to 27); in a strict reader the shortest form only.
+fn arg(mut self,ai:Int,at:Int)->Res[Int,cbor.Err]{
+if ai<24{
+return ok(ai)
+}
+let k=if ai==24{1}else if ai==25{2}else if ai==26{4}else{8}
+let v=self.uint(k)?
+if self.strict{
+let big=v<0 or v>=4294967296
+if(ai==24 and v<24)or(ai==25 and v<256)or(ai==26 and v<65536)or(ai==27 and not big){
+return err(cbor.Err.Bad(at,"the argument is not in its shortest form"))
+}
+}
+ok(v)
+}
+// A definite string of `len` bytes, or the error.
+fn take(mut self,len:Int,at:Int)->Res[Bytes,cbor.Err]{
+if len<0 or len>self.left(){
+return err(cbor.Err.Truncated)
+}
+let b=self.data.slice(self.pos,self.pos+len)
+self.pos+=len
+ok(b)
+}
+fn item(mut self,depth:Int)->Res[cbor.Value,cbor.Err]{
+if depth>cbor.MAX_DEPTH{
+return err(cbor.Err.TooDeep(self.pos))
+}
+if self.left()<1{
+return err(cbor.Err.Truncated)
+}
+let at=self.pos
+let first=self.data[at]
+self.pos+=1
+let major=first>>5
+let ai=first&31
+if major==7{
+return self.simple(ai,at)
+}
+if ai>=28 and ai<=30{
+return err(cbor.Err.Bad(at,"additional information {ai} is reserved"))
+}
+if ai==31{
+if major<2{
+return err(cbor.Err.Bad(at,"an integer has no indefinite form"))
+}
+if major==6{
+return err(cbor.Err.Bad(at,"a tag has no indefinite form"))
+}
+if self.strict{
+return err(cbor.Err.Bad(at,"an indefinite length is not deterministic"))
+}
+return self.indefinite(major,at,depth)
+}
+let n=self.arg(ai,at)?
+if major==0{
+return ok(if n>=0{cbor.Value.Integer(n)}else{cbor.Value.Wide(false,n)})
+}
+if major==1{
+return ok(if n>=0{cbor.Value.Integer(-1-n)}else{cbor.Value.Wide(true,n)})
+}
+if major==2{
+return ok(cbor.Value.Blob(self.take(n,at)?))
+}
+if major==3{
+let b=self.take(n,at)?
+return match b.text(){
+some(s)=>ok(cbor.Value.Text(s))
+none=>err(cbor.Err.Bad(at,"a text string is not UTF-8"))
+}
+}
+if major==4{
+var xs:List[cbor.Value]=[]
+var i=0
+while i<n or n<0{
+xs.push(self.item(depth+1)?)
+i+=1
+}
+return ok(cbor.Value.Items(xs))
+}
+if major==5{
+return self.pairs(n,at,depth,false)
+}
+if n<0{
+return err(cbor.Err.Bad(at,"a tag number does not fit"))
+}
+ok(cbor.Value.Tagged(n,self.item(depth+1)?))
+}
+// Major type 7: simple values, floats and the break.
+fn simple(mut self,ai:Int,at:Int)->Res[cbor.Value,cbor.Err]{
+if ai<20{
+return ok(cbor.Value.Simple(ai))
+}
+if ai==20{
+return ok(cbor.Value.Boolean(false))
+}
+if ai==21{
+return ok(cbor.Value.Boolean(true))
+}
+if ai==22{
+return ok(cbor.Value.Null)
+}
+if ai==23{
+return ok(cbor.Value.Undefined)
+}
+if ai==24{
+let v=self.uint(1)?
+if v<32{
+return err(cbor.Err.Bad(at,"simple value {v} is written in one byte"))
+}
+return ok(cbor.Value.Simple(v))
+}
+if ai>=28 and ai<=30{
+return err(cbor.Err.Bad(at,"additional information {ai} is reserved"))
+}
+if ai==31{
+return err(cbor.Err.Bad(at,"a break outside an indefinite item"))
+}
+let k=if ai==25{2}else if ai==26{4}else{8}
+let raw=self.uint(k)?
+let x=if ai==25{cbor.half_to_float(raw)}else if ai==26{cbor.single_to_float(raw)}else{Float.from_bits(raw)}
+if self.strict{
+var want:List[Int]=[]
+cbor.put_float(mut want,x)
+if want!=self.data.slice(at,at+1+k).to_list(){
+return err(cbor.Err.Bad(at,"the float is not in its preferred (shortest) form"))
+}
+}
+ok(cbor.Value.Number(x))
+}
+// A map of `n` pairs (`n < 0`: until the break byte, when `open`).
+fn pairs(mut self,n:Int,at:Int,depth:Int,open:Bool)->Res[cbor.Value,cbor.Err]{
+var ps:List[(cbor.Value,cbor.Value)]=[]
+var keys:List[List[Int]]=[]
+var i=0
+while open or i<n or n<0{
+if open{
+if self.left()<1{
+return err(cbor.Err.Truncated)
+}
+if self.data[self.pos]==255{
+self.pos+=1
+break
+}
+}
+let k0=self.pos
+let k=self.item(depth+1)?
+let k1=self.pos
+let v=self.item(depth+1)?
+var enc:List[Int]=[]
+if self.strict{
+enc=self.data.slice(k0,k1).to_list()
+if i>0 and cbor.cmp_bytes(keys[i-1],enc)>=0{
+return err(cbor.Err.Bad(k0,"the keys of a map are not in the bytewise order of their encodings, each once"))
+}
+}else{
+cbor.put_value(mut enc,k,0)?
+}
+keys.push(enc)
+ps.push((k,v))
+i+=1
+}
+if not self.strict{
+var sorted=keys.sorted_by(|a,b|cbor.cmp_bytes(a,b))
+var j=1
+while j<sorted.len(){
+if cbor.cmp_bytes(sorted[j-1],sorted[j])==0{
+return err(cbor.Err.Bad(at,"a map has the same key twice"))
+}
+j+=1
+}
+}
+ok(cbor.Value.Pairs(ps))
+}
+// The items of an indefinite string, array or map: up to the break byte.
+fn indefinite(mut self,major:Int,at:Int,depth:Int)->Res[cbor.Value,cbor.Err]{
+if major==5{
+return self.pairs(-1,at,depth,true)
+}
+var xs:List[cbor.Value]=[]
+var parts:List[Bytes]=[]
+loop{
+if self.left()<1{
+return err(cbor.Err.Truncated)
+}
+if self.data[self.pos]==255{
+self.pos+=1
+break
+}
+if major==4{
+xs.push(self.item(depth+1)?)
+}else{
+// A chunk of a string is a definite string of the same type.
+let c=self.pos
+let h=self.data[c]
+if(h>>5)!=major or(h&31)==31 or(h&31)>27{
+return err(cbor.Err.Bad(c,"a chunk of an indefinite string is a definite string of the same type"))
+}
+self.pos+=1
+let len=self.arg(h&31,c)?
+let b=self.take(len,c)?
+if major==3 and not b.is_utf8(){
+return err(cbor.Err.Bad(c,"a chunk of a text string is not UTF-8"))
+}
+parts.push(b)
+}
+}
+if major==4{
+return ok(cbor.Value.Items(xs))
+}
+let all=Bytes.join_all(parts)
+if major==2{
+return ok(cbor.Value.Blob(all))
+}
+match all.text(){
+some(s)=>ok(cbor.Value.Text(s))
+none=>err(cbor.Err.Bad(at,"a text string is not UTF-8"))
+}
+}
+}
+/// The item that begins at byte `at` of `data` and the offset after it (the bytes after it are not looked at: for a sequence of items). The
+/// same rules as `decode`.
+pub fn decode_at(data:Bytes,at:Int)->Res[(cbor.Value,Int),cbor.Err]{
+if at<0 or at>data.len(){
+return err(cbor.Err.Bad(at,"the offset is outside the data"))
+}
+var r=cbor.Reader{data:data,pos:at,strict:false}
+let v=r.item(0)?
+ok((v,r.pos))
+}
+/// The one item that `data` is. Any well-formed CBOR is read (also indefinite lengths and heads that could be shorter); a map with a key twice,
+/// a text that is not UTF-8, data that ends early and bytes after the item are errors.
+pub fn decode(data:Bytes)->Res[cbor.Value,cbor.Err]{
+var r=cbor.Reader{data:data,pos:0,strict:false}
+let v=r.item(0)?
+if r.left()!=0{
+return err(cbor.Err.Trailing(r.left()))
+}
+ok(v)
+}
+/// Like `decode`, and only the deterministic encoding of RFC 8949 4.2.1 (what `encode` writes): shortest heads and floats, definite lengths,
+/// keys in order and once. `encode(decode_strict(b)?) == b` for every `b` it accepts.
+pub fn decode_strict(data:Bytes)->Res[cbor.Value,cbor.Err]{
+var r=cbor.Reader{data:data,pos:0,strict:true}
+let v=r.item(0)?
+if r.left()!=0{
+return err(cbor.Err.Trailing(r.left()))
+}
+ok(v)
+}
+// ---------------------------------------------------------------------------------------------------------------- json and text
+/// The CBOR item of a JSON value (an object becomes a map with text keys, in the order written).
+pub fn from_json(v:json.Value)->cbor.Value{
+match v{
+Null=>cbor.Value.Null
+Boolean(b)=>cbor.Value.Boolean(b)
+Integer(n)=>cbor.Value.Integer(n)
+Number(x)=>cbor.Value.Number(x)
+Text(s)=>cbor.Value.Text(s)
+Items(xs)=>cbor.Value.Items(xs.map(|x|cbor.from_json(x)))
+Fields(fs)=>cbor.Value.Pairs(fs.map(|f|(cbor.Value.Text(f.0),cbor.from_json(f.1))))
+}
+}
+/// The JSON value of a CBOR item, when it has one: text keys only, no bytes, tags, simple values, `Undefined` or integers outside `Int`
+/// (an `Unfit` error says which).
+pub fn to_json(v:cbor.Value)->Res[json.Value,cbor.Err]{
+match v{
+Null=>ok(json.Value.Null)
+Boolean(b)=>ok(json.Value.Boolean(b))
+Integer(n)=>ok(json.Value.Integer(n))
+Number(x)=>ok(json.Value.Number(x))
+Text(s)=>ok(json.Value.Text(s))
+Items(xs)=>{
+var out:List[json.Value]=[]
+for x in xs{
+out.push(cbor.to_json(x)?)
+}
+ok(json.Value.Items(out))
+}
+Pairs(ps)=>{
+var out:List[(Str,json.Value)]=[]
+for p in ps{
+match p.0{
+Text(k)=>out.push((k,cbor.to_json(p.1)?))
+_=>return err(cbor.Err.Unfit("a map key that is not text has no JSON form"))
+}
+}
+ok(json.Value.Fields(out))
+}
+Blob(_)=>err(cbor.Err.Unfit("a byte string has no JSON form"))
+Tagged(_,_)=>err(cbor.Err.Unfit("a tagged item has no JSON form"))
+Simple(_)=>err(cbor.Err.Unfit("a simple value has no JSON form"))
+Undefined=>err(cbor.Err.Unfit("undefined has no JSON form"))
+Wide(_,_)=>err(cbor.Err.Unfit("an integer outside Int has no JSON form"))
+}
+}
+// A text as the diagnostic notation writes it: in quotes, with `"` and `\` escaped and control characters as `\u00XX`.
+fn quoted(s:Str)->Str{
+var out="\""
+for c in s.chars(){
+let k=c.code()
+if c=='"'{
+out+="\\\""
+}else if c=='\\'{
+out+="\\\\"
+}else if k<32{
+out+="\\u"+k.hex().zfill(4)
+}else{
+out+=c.to_str()
+}
+}
+out+"\""
+}
+// The decimal text of the 64-bit argument `n` read as an unsigned number (2^63 and above when `n` is below 0), plus `add` (0 or 1).
+fn wide_text(n:Int,add:Int)->Str{
+if n>=0{
+return "{n}"
+}
+// 2^63 + low + add, with every step below 2^63: the last digit is taken apart from the rest.
+let low=n&9223372036854775807
+let q=922337203685477580
+let tail=8+low%10+add
+"{q+low/10+tail/10}{tail%10}"
+}
+/// RFC 8949 section 8 diagnostic notation of an item: `[1, [2, 3]]`, `{"a": 1}`, `h'0102'`, `1(1363896240)`, `simple(16)`, `undefined`, `null`;
+/// a float is written as `Float.show` does it (`1.5`; `NaN`, `Infinity` and `-Infinity` as in the RFC), not as the RFC prints `1.0e+300`.
+pub fn diagnostic(v:cbor.Value)->Str{
+match v{
+Null=>"null"
+Undefined=>"undefined"
+Boolean(b)=>if b{"true"}else{"false"}
+Integer(n)=>"{n}"
+Wide(neg,n)=>if n>=0{if neg{"{-1-n}"}else{"{n}"}}else if neg{"-"+cbor.wide_text(n,1)}else{cbor.wide_text(n,0)}
+Number(x)=>if x!=x{"NaN"}else if x==1.0/0.0{"Infinity"}else if x==-1.0/0.0{"-Infinity"}else{x.show()}
+Blob(b)=>"h'{b.hex()}'"
+Text(s)=>cbor.quoted(s)
+Items(xs)=>"[{xs.map(|x|cbor.diagnostic(x)).join(", ")}]"
+Pairs(ps)=>"\{{ps.map(|p|"{cbor.diagnostic(p.0)}: {cbor.diagnostic(p.1)}").join(", ")}}"
+Tagged(t,x)=>"{t}({cbor.diagnostic(x)})"
+Simple(n)=>"simple({n})"
+}
+}
