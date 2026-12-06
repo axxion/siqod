@@ -1,0 +1,160 @@
+// `std.zstd` (7.11): the lines of `expected.txt`. The frames in `zstd_vectors.sq` were made by libzstd 1.5.7 (Node's `zlib.zstdCompressSync`, an encoder that is
+// not ours) from texts, skewed and random bytes, runs and copies far back, at every level and strategy, with and without checksums, content sizes and
+// windows (raw, RLE and compressed blocks; Huffman literals in one and four streams with direct and FSE-coded weights, and treeless ones; sequences with
+// predefined, RLE, FSE and repeated tables; repeated offsets; two and three byte sequence counts), and a few made by hand; each is decoded and its
+// length and SHA-256 are checked against the input libzstd was given. Then: every prefix of the small frames is an error, some bytes of each are
+// damaged and the answer is `ok` or an error and never a trap, the bound `max` is enforced to the byte, and a list of invalid and hostile frames each
+// gets the error it should. The same lines on the interpreter, natively on 1, 2 and 8 threads, on wasm and on arm64 and riscv64.
+use std.zstd
+use std.hash
+use pkg.zstd_vectors
+fn unhex(s:Str)->Bytes{
+var xs:List[Int]=[]
+var i=0
+while i<s.len(){
+xs.push(s[i..i+2].parse_radix(16).unwrap())
+i+=2
+}
+Bytes.of(xs)
+}
+fn check(ok:Bool,what:Str){
+if not ok{
+print("FAILED: {what}")
+panic("a case of std.zstd failed")
+}
+}
+fn res_text(r:Res[Bytes,zstd.Err])->Str{
+match r{
+ok(b)=>"ok {b.len()}"
+err(e)=>e.show()
+}
+}
+fn run_vectors(){
+for v in zstd_vectors.vectors(){
+let data=unhex(v.1)
+match zstd.decompress(data,1<<30){
+ok(b)=>{
+check(b.len()==v.2,"{v.0}: {b.len()} bytes, want {v.2}")
+let crc=hash.crc32_bytes(b).hex().zfill(8)
+check(crc==v.3,"{v.0}: the CRC-32 is {crc}, not {v.3}")
+let sha=if v.4==""{""}else{hash.sha256_bytes(b).hex()}
+check(sha==v.4,"{v.0}: the SHA-256 differs")
+print("{v.0}: {data.len()} bytes make {b.len()} {crc}")
+}
+err(e)=>{
+print("{v.0}: {e.show()}")
+panic("a frame libzstd made was refused")
+}
+}
+}
+}
+// The frames of libzstd under the bound: exactly the length is enough and one byte less is `TooLarge`, and a frame of any size is `TooLarge` at 0.
+fn run_bounds(){
+var line=""
+for v in zstd_vectors.vectors(){
+if v.1.len()<=3000{
+let data=unhex(v.1)
+let at=zstd.decompress(data,v.2)
+check(at.is_ok(),"{v.0}: max = length")
+if v.2>0{
+let under=zstd.decompress(data,v.2-1)
+check(under==err(zstd.Err.TooLarge(v.2-1)),"{v.0}: max = length - 1: {res_text(under)}")
+line+="{v.2} "
+}
+}
+}
+print("bounds {line}")
+let four=unhex("28b52ffd200421000061626364")
+let one=unhex("28b52ffd2001090000"+"41")
+print("max 0 {res_text(zstd.decompress(four,0))} {res_text(zstd.decompress(four,-5))} {res_text(zstd.decompress(one,0))} {res_text(zstd.decompress(one,1))} {res_text(zstd.decompress(four,3))} {res_text(zstd.decompress(four,4))}")
+print("empty {res_text(zstd.decompress(Bytes.of([]),100))} {res_text(zstd.decompress(unhex("28b52ffd"),100))} {res_text(zstd.decompress(unhex("28b52ffd2000010000"),0))}")
+}
+// Every prefix of a small frame is an error, and some of a larger one.
+fn run_prefixes(){
+var tried=0
+var digest=""
+for v in zstd_vectors.vectors(){
+if v.5 and v.1.len()<=3000{
+let data=unhex(v.1)
+let n=data.len()
+var cuts:List[Int]=[]
+if n<=400{
+cuts=(0..n).map(|i|i)
+}else{
+cuts=(0..30).map(|i|i*n/30)
+cuts.push(n-1)
+cuts.push(n-2)
+cuts.push(n-5)
+}
+for c in cuts{
+let r=zstd.decompress(data.slice(0,c),1<<30)
+check(r.is_err(),"{v.0}: the prefix of {c} bytes is read as {res_text(r)}")
+tried+=1
+}
+digest=hash.sha256(digest+v.0+"{cuts.len()}")[0..8]
+}
+}
+print("prefixes {tried} refused, digest {digest}")
+}
+// A byte of the data changed: the answer is `ok` or an error, never a trap; with a checksum most changes are `Checksum` or an error of the structure.
+fn run_damage(){
+var oks=0
+var errs=0
+var sums=0
+var digest=""
+for v in zstd_vectors.vectors(){
+let data=unhex(v.1)
+let n=data.len()
+if n>0 and n<=1500{
+var at:List[Int]=[]
+if n<=80{
+at=(0..n).map(|i|i)
+}else{
+at=(0..12).map(|i|(i*n/12+i)%n)
+}
+let xs=data.to_list()
+for i in at{
+for x in[xs[i]^1,xs[i]^90,255]{
+var ys=xs
+ys.set(i,x)
+match zstd.decompress(Bytes.of(ys),65536){
+ok(_)=>oks+=1
+err(e)=>{
+errs+=1
+if e==zstd.Err.Checksum{
+sums+=1
+}
+}
+}
+}
+}
+digest=hash.sha256(digest+"{oks} {errs} {sums}")[0..8]
+}
+}
+print("damage {oks} ok, {errs} errors, {sums} checksum errors, digest {digest}")
+}
+fn run_hostile(){
+for h in zstd_vectors.hostile(){
+let r=zstd.decompress(unhex(h.1),1<<20)
+check(r.is_err(),"{h.0} is read")
+print("hostile {h.0}: {res_text(r)}")
+}
+// A bomb: 2^40 bytes said by the header of a frame of 20 bytes; a frame of zeros that says less than it makes is refused by size.
+print("bomb {res_text(zstd.decompress(unhex("28b52ffde00000000000010000010000"),1<<30))}")
+}
+fn run_xxh64(){
+var line=""
+for s in["","a","abc","Nobody inspects the spammish repetition","0123456789abcdef0123456789abcdef0123456789abcdef0123"]{
+line+="{hash.xxh64(s).hex()} "
+}
+print("xxh64 {line}")
+print("xxh64 seed {hash.xxh64_bytes("abc".to_bytes(),0).hex()} {hash.xxh64_bytes("abc".to_bytes(),1).hex()}")
+}
+fn main(){
+run_vectors()
+run_bounds()
+run_prefixes()
+run_damage()
+run_hostile()
+run_xxh64()
+}
