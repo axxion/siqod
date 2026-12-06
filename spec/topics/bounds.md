@@ -54,7 +54,11 @@ fn main() {
 
 ## `!noalloc`: what counts
 
-A list literal, text with `{value}`, `+` on `Str`, a slice, a write into a `List`, a closure that captures a variable, `Buf.new`, `push`, `insert`, anything that builds or grows a collection or text, and a function that gives back more than one value: a result and a `mut` parameter, or two `mut` parameters (they travel in a tuple built at each call; **measured**, one allocation a call, none for one value). Take one `mut` struct that holds the buffers, and keep results in a `Buf`. **What is not counted**: values of a fixed shape (a struct, a tuple, an `Opt`, an `Array`). The compiler keeps those in registers when they do not leave the function after inlining; a struct returned across a call that is not inlined, or an `Opt` from a function in a loop, costs one small block of the allocator. The check is about the heap that grows; for the exact count run `siq bench` (allocs/op) on the call: state in scalars and `Buf`s needs none. Out of memory and stack depth are not counted.
+Two checks, both in `siq check` and every build. The typed tree: a list literal, text with `{value}`, `+` on `Str`, a slice, a write into a `List`, `Buf.new`, `push`, `insert`, anything that builds or grows a collection or text. Then the code the optimizer leaves (7.9b), in the function and in every function it still calls: each object that code builds is `E0511`, with its place. Those objects are a closure made inside (one given in costs nothing), an `Array` made inside, a struct, a tuple, an `Opt` or `Res` with a value in it, a field updated in a struct the caller still holds (the update copies it), and the values a function gives back with `mut` parameters. They cost nothing where the optimizer removes them: the function that makes them is inlined and they do not cross a call or a loop (a small helper that returns a struct, `xs.get(i)` matched in a loop, a tuple in locals); an `Opt` given back, or a struct returned by a helper too large to inline, stays and costs one block of the allocator each time (**measured**: `siq bench`, allocs/op).
+
+Giving values back: one (a result, or one `mut` parameter) is free. A result and a `mut` parameter, or two values in all, go in two registers when both are integers, `Buf`s or structs and every call takes them apart; two `mut` parameters, or a `Float` result with a `mut` parameter, travel in a tuple built at each call. Take one `mut` struct that holds the buffers, and keep results in a `Buf`.
+
+The count is for the native targets (x86-64, AArch64, RISC-V) and the optimizer on, in any build (`siq run`, `siq bench`, `siq test`: what is inlined into a bounded function does not depend on who else calls the callee). `--target wasm` has no register pair and `--no-opt` removes nothing: both allocate more than the check says. Not counted: a struct that another variable of the caller holds when a `mut` parameter is updated (one copy), a generic function nobody instantiates, a closure given in, out of memory and stack depth.
 
 ## `!nopanic`: what counts
 
@@ -74,12 +78,12 @@ A proof holds while the variables in it are not assigned in the function. A libr
 
 | Code | Meaning | Fix |
 |---|---|---|
-| `E0511` | the body allocates | build outside and pass it in; keep state in a `Buf` |
+| `E0511` | the body allocates, or the optimized code builds a closure, struct, tuple or `Opt` | build outside and pass it in; keep state in a `Buf`; one `mut` struct, not two `mut` values |
 | `E0512` | the body can panic | the table above |
 | `E0513` | a callee is not bounded | add the bound to a `pub` callee (a fix is offered), or call something else |
 | `E0514` | a function value without the bound where one is wanted | give its signature or type the bound |
 | `E0515` | a bound and the effect it forbids | remove one |
 
-There is no escape hatch: `unsafe` does not switch the check off. Not covered: recursion depth, a closure body passed somewhere that is not a bounded type, an `extern` call (`E0513`), and a block of its own (put it in a function).
+There is no escape hatch: `unsafe` does not switch the check off. Not covered: recursion depth, a closure body passed somewhere that is not a bounded type, an `extern` call (`E0513`), and a block of its own (put it in a function). A closure written where a bounded type is expected is proved as a function of its own.
 
 On `freestanding` targets (4.1g) every allocation comes from the arena; `!noalloc` is the part of that the compiler can already promise before the build. `!alloc` as a positive effect is still not enforced.

@@ -43,7 +43,7 @@ fn each_way_to_allocate_is_refused() {
         ("a new buffer", "pub fn f() -> Int !noalloc {\n    let b: Buf[Int] = Buf.new(4)\n    b.len()\n}\nfn main() {}\n", "E0513"),
         ("a closure that captures", "pub fn f(n: Int) -> Int !noalloc {\n    let g = |x: Int| x + n\n    0\n}\nfn main() {}\n", "E0511"),
         ("a slice", "pub fn f(b: Buf[Int]) !noalloc {\n    let c = b[1..2]\n}\nfn main() {}\n", "E0511"),
-        ("a `mut` parameter with a result", "pub fn f(mut b: Buf[Int]) -> Int !noalloc {\n    0\n}\nfn main() {}\n", "E0511"),
+        ("a `mut` parameter with a `Float` result", "pub fn f(mut b: Buf[Int]) -> Float !noalloc {\n    0.0\n}\nfn main() {}\n", "E0511"),
         ("two `mut` parameters", "pub fn f(mut a: Buf[Int], mut b: Buf[Int]) !noalloc {\n}\nfn main() {}\n", "E0511"),
         ("a call of an unbounded function", "pub fn g(x: Int) -> Int {\n    x\n}\npub fn f(x: Int) -> Int !noalloc {\n    g(x)\n}\nfn main() {}\n", "E0513"),
     ];

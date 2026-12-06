@@ -5,6 +5,7 @@
 use pkg.ast
 use pkg.benchmode
 use pkg.fuzzmode
+use pkg.codegen
 use pkg.coro
 use pkg.ctfe
 use pkg.diag
@@ -13,6 +14,7 @@ use pkg.bounds
 use pkg.ownership
 use pkg.shader
 use pkg.lexer
+use pkg.noalloc
 use pkg.opt
 use pkg.parser
 use pkg.profmode
@@ -148,6 +150,10 @@ pub os_macos:Bool
 pub os_linux:Bool
 // `siq test --coverage` (`opt.COVER`): also lower the functions and methods of the program's own files that nothing calls.
 pub cover_all:Bool
+// `siq check` of a program with `!noalloc` (`noalloc.sq`): also lower the methods the bound is written on (or the trait's method says) that nothing calls.
+pub prove_all:Bool
+// The closures that must be `!noalloc` (where their bodies start): marked like the functions that say it.
+pub noalloc_closures:List[Int]
 // The text of the program and the files it is made of: where an `assert` failed is told as `file:line:col`.
 pub src:Str
 pub parts:List[diag.Part]
@@ -279,7 +285,7 @@ Fs{f:f,cur:0,subst:subst,ret_ty:ret_ty,self_ty:none,fn_name:"",defs:Map.new(),va
 }
 pub fn new_lw(ck:typeck.Ck)->Lw{
 let unit=types.Ty.TUnit
-Lw{ck:ck,contracts:true,funcs:[],main:none,exports:[],marks:[],instances:Map.new(),inst_keys:Map.new(),queue:[],consts:Map.new(),closures:0,eq_fns:Map.new(),hash_fns:Map.new(),cmp_fns:Map.new(),comptimes:[],tests:[],fs:new_fs(sir.new_func("",[],unit,[]),Map.new(),unit),unsupported:false,no_simd:false,os_windows:false,os_macos:false,os_linux:false,cover_all:false,src:"",parts:[],cap_at:-1,cap:[],dyn_types:Map.new(),dyn_adt:Map.new(),dyn_fns:[],dyn_fn_at:Map.new()}
+Lw{ck:ck,contracts:true,funcs:[],main:none,exports:[],marks:[],instances:Map.new(),inst_keys:Map.new(),queue:[],consts:Map.new(),closures:0,eq_fns:Map.new(),hash_fns:Map.new(),cmp_fns:Map.new(),comptimes:[],tests:[],fs:new_fs(sir.new_func("",[],unit,[]),Map.new(),unit),unsupported:false,no_simd:false,os_windows:false,os_macos:false,os_linux:false,cover_all:false,prove_all:false,noalloc_closures:[],src:"",parts:[],cap_at:-1,cap:[],dyn_types:Map.new(),dyn_adt:Map.new(),dyn_fns:[],dyn_fn_at:Map.new()}
 }
 // Expressions nested in `e`, pre-order (`ast.walk`).
 fn walk(e:ast.Expr,acc:List[ast.Expr])->List[ast.Expr]{
@@ -3878,7 +3884,10 @@ if ret==types.Ty.TUnit and not self.is_unit(self.vty(v)){
 v=self.unit()
 }
 self.ret(v)
-let f=self.finish_fn()
+var f=self.finish_fn()
+if self.noalloc_closures.contains(body.span.lo){
+f.marks.push(("noalloc",body.span.lo))
+}
 self.fs=saved
 self.funcs.set(fid,f)
 let cv=self.emit(sir.Inst.IClosure(fid,cap_vals),t)
@@ -5918,9 +5927,29 @@ self.fs.mut_vars=mut_vars
 self.fs.fn_name=decl.name.name
 self.fs.ens=decl.ens
 self.body(body,bind,decl.reqs)
-let f=self.finish_fn()
+var f=self.finish_fn()
+// A function of the program that says `!noalloc` (7.9b): the optimizer inlines what it calls by rules that do not depend on the rest
+// of the program, and `noalloc.sq` proves the code that is left. The mark carries the place of the name.
+if decl.name.span.lo<self.src.byte_len()and self.declares_noalloc(key,decl){
+f.marks.push(("noalloc",decl.name.span.lo))
+}
 self.fs=saved
 self.funcs.set(id,f)
+}
+// Whether the function says `!noalloc` itself or through the method of the trait it implements.
+fn declares_noalloc(self,key:InstKey,decl:ast.FnDecl)->Bool{
+if decl.effects.any(|x|x.name=="noalloc"){
+return true
+}
+match key.f{
+FImpl(ii,_)=>{
+match self.ck.cx.impls[ii].trait_{
+some(t)=>bounds.trait_bounds(self.ck.cx,t,decl.name.name).contains("noalloc")
+none=>false
+}
+}
+_=>false
+}
 }
 /// Lower the program: every user function, constant and test, and what they request.
 pub fn lower_program(mut self){
@@ -6006,6 +6035,30 @@ for sub in d.items{
 match sub.kind{
 Fn(m)=>{
 if m.body.is_some()and m.generics.all(|g|starts_lower(g.name.name)){
+let _id=self.request(FnRef.FImpl(ii,m.name.name),Map.new())
+}
+}
+_=>{}
+}
+}
+}
+_=>{}
+}
+}
+}
+// `siq check` with `!noalloc`: the methods that carry the bound, called or not.
+if self.prove_all{
+for ii in 0..self.ck.cx.impls.len(){
+let im=self.ck.cx.impls[ii]
+if not im.generics.is_empty()or im.lo>=self.src.byte_len(){
+continue
+}
+match self.ck.cx.items[im.item].kind{
+Impl(d)=>{
+for sub in d.items{
+match sub.kind{
+Fn(m)=>{
+if m.body.is_some()and m.generics.all(|g|starts_lower(g.name.name))and self.declares_noalloc(InstKey{f:FnRef.FImpl(ii,m.name.name),subst:[]},m){
 let _id=self.request(FnRef.FImpl(ii,m.name.name),Map.new())
 }
 }
@@ -6171,6 +6224,8 @@ pub items:List[ast.Item]
 pub found:List[diag.Diag]
 // The text the spans of `items` index: the file's, then the library's.
 pub combined:Str
+// Where the bodies of the closures that must be `!noalloc` start (`bounds.check_all`).
+pub bounded:List[Int]
 }
 /// Run the checks on the program made of `user` items. `prior` are the diagnostics found while parsing. The
 /// error case is a failure to read the library. Errors in the library are reported as `E0217`; after a syntax
@@ -6191,7 +6246,7 @@ var found=prior
 for f in linked.findings{
 found.push(f)
 }
-return ok(Checked{ck:ck,items:items,found:found,combined:linked.text})
+return ok(Checked{ck:ck,items:items,found:found,combined:linked.text,bounded:[]})
 }
 // The findings of the passes, for the file itself; the library's errors as `E0217`.
 var all:List[diag.Diag]=prior
@@ -6214,7 +6269,8 @@ all.push(f)
 for f in effects.check(ck,items.len()){
 all.push(f)
 }
-for f in bounds.check(ck,items.len(),src.contains("noalloc")or src.contains("nopanic"),false){
+let bc=bounds.check_all(ck,items.len(),src.contains("noalloc")or src.contains("nopanic"),false)
+for f in bc.0{
 all.push(f)
 }
 for f in ownership.check(ck,items.len()){
@@ -6222,6 +6278,12 @@ all.push(f)
 }
 for f in shader.check(ck,items.len()){
 all.push(f)
+}
+// `!noalloc` on the code the optimizer leaves (7.9b), once nothing else is wrong.
+if src.contains("noalloc")and not all.any(|f|not f.warning){
+for f in prove_noalloc(ck,src,bc.1){
+all.push(f)
+}
 }
 // An unknown receiver (E0480) is often unknown only because of another error: that one is the report.
 if all.any(|f|f.code=="E0480")and all.any(|f|not f.warning and f.code!="E0480"){
@@ -6242,7 +6304,41 @@ none=>{}
 for f in lib{
 mine.push(f)
 }
-ok(Checked{ck:ck,items:items,found:mine,combined:linked.text})
+ok(Checked{ck:ck,items:items,found:mine,combined:linked.text,bounded:bc.1})
+}
+/// The program lowered and optimized as a build does it (all passes, `comptime` evaluated), and the proof of `noalloc.sq` over the functions that
+/// say `!noalloc`.
+fn prove_noalloc(ck:typeck.Ck,src:Str,bounded:List[Int])->List[diag.Diag]{
+var lw=new_lw(ck)
+lw.src=src
+lw.noalloc_closures=bounded
+lw.prove_all=true
+lw.lower_program()
+var funcs=lw.funcs
+if not funcs.any(|f|f.marks.any(|m|m.0=="noalloc")){
+return []
+}
+match ctfe.evaluate(funcs,lw.ck.cx,lw.comptimes){
+ok(done)=>funcs=done
+err(_)=>return []
+}
+var roots:List[Int]=[]
+match lw.main{
+some(m)=>roots.push(m)
+none=>{}
+}
+for ct in lw.comptimes{
+roots.push(ct.0)
+}
+for x in lw.exports{
+roots.push(x)
+}
+for t in lw.tests{
+roots.push(t.fid)
+}
+funcs=opt.run(funcs,lw.ck.cx,opt.ALL,roots)
+funcs=rc.insert(funcs,lw.ck.cx)
+noalloc.prove(funcs,src,codegen.pair_functions(funcs,lw.main.unwrap_or(-1)))
 }
 /// Check the program made of `user` items and lower it. `prior` are the diagnostics found while parsing.
 /// With reference counts and `comptime` evaluated, functions that wait become state machines (`coro.sq`).
@@ -6345,6 +6441,7 @@ lw.os_windows=passes&opt.OS_WINDOWS!=0
 lw.os_macos=passes&opt.OS_MACOS!=0
 lw.os_linux=passes&opt.OS_LINUX!=0
 lw.cover_all=passes&opt.COVER!=0
+lw.noalloc_closures=c.bounded
 lw.lower_program()
 var funcs=lw.funcs
 let verifying=passes&opt.VERIFY!=0

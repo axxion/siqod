@@ -51,7 +51,7 @@ Both are AI-written. Every claim below was treated as a hypothesis and checked a
 | Generational arena (`SlotMap` + secondary maps) for graphs and ECS | R1 | 7.6 (new) |
 | Bounded, incremental freeing for real-time code (no cascade pauses) | R1 | 7.7 (new, measure first) |
 | Deterministic simulation: one seed over `fs`, `net`, `time`, `rand` and the scheduler, with fault injection | R2 | 7.8 (new) |
-| Negative effect bounds outside `freestanding` (`no alloc`, `no panic` for audio callbacks, frame loops, interrupt handlers) | R1 | 7.9 (done 2026-12-06 for functions, trait methods, function types and closures: `!noalloc`, `!nopanic`; blocks, exact counting of fixed-shape values and `math.sin` open) |
+| Negative effect bounds outside `freestanding` (`no alloc`, `no panic` for audio callbacks, frame loops, interrupt handlers) | R1 | 7.9 (done 2026-12-06 for functions, trait methods, function types and closures: `!noalloc`, `!nopanic`; exact counting of fixed-shape values done by 7.9b; blocks and `math.sin` open) |
 | Third applicability level: patches with placeholders | R1 | 7.10 (new) |
 | `Deque`, `Heap`, CBOR, zstd | R2 | 7.11 (new, joins 6.6) |
 | Benchmark method: fresh problems, repair@k with `siq fix`, accuracy per token, runtime efficiency, several model families | R1 | 7.12 (new; runs with the deferred 6.1b/6.1c/6.1d1/6.2a1) |

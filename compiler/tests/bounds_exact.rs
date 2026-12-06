@@ -1,0 +1,224 @@
+//! 7.9b: `!noalloc` counted exactly, on the code the optimizer leaves (`selfhost/src/noalloc.sq`). Each program has a `kernel` (`/*NA*/` stands
+//! for `!noalloc` where the program says it) and a `bench` block that calls it: the check must accept it or refuse it with `E0511`, and
+//! `siq bench` (native, allocs/op) must agree: an accepted kernel costs nothing beyond what the block makes itself, a refused one costs at
+//! least one allocation a call (measured on the program with the bound left out). A refusal that does not allocate, or an acceptance that
+//! does, is a hole in the proof.
+
+#![cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+
+mod common;
+
+/// (name, program, allocations the bench block makes itself, whether `!noalloc` is accepted)
+fn table() -> Vec<(&'static str, String, f64, bool)> {
+    let setup = "    var a: Buf[Float] = Buf.new(8)\n    var b: Buf[Float] = Buf.new(8)\n";
+    let blk = |body: &str| format!("bench \"k\" {{\n{setup}{body}\n}}\n");
+    let mut t: Vec<(&'static str, String, f64, bool)> = Vec::new();
+    let mut add = |name: &'static str, kernel: &str, body: &str, own: f64, ok: bool| t.push((name, format!("{kernel}{}", blk(body)), 2.0 + own, ok));
+    add(
+        "no result, one mut",
+        "pub fn kernel(mut a: Buf[Float]) /*NA*/ {\n    for i in 0..a.len() {\n        a[i] = 1.0\n    }\n}\n",
+        "    kernel(mut a)\n    bench.black_box(a.len())",
+        0.0,
+        true,
+    );
+    add(
+        "integer result and one mut: a pair in registers",
+        "pub fn kernel(mut a: Buf[Float]) -> Int /*NA*/ {\n    for i in 0..a.len() {\n        a[i] = 1.0\n    }\n    2\n}\n",
+        "    bench.black_box(kernel(mut a))",
+        0.0,
+        true,
+    );
+    add(
+        "float result and one mut: a tuple",
+        "pub fn kernel(mut a: Buf[Float]) -> Float /*NA*/ {\n    for i in 0..a.len() {\n        a[i] = 1.0\n    }\n    2.0\n}\n",
+        "    bench.black_box(kernel(mut a))",
+        0.0,
+        false,
+    );
+    add(
+        "two mut: a tuple of three",
+        "pub fn kernel(mut a: Buf[Float], mut b: Buf[Float]) /*NA*/ {\n    for i in 0..a.len() {\n        a[i] = 1.0\n        b[i] = 2.0\n    }\n}\n",
+        "    kernel(mut a, mut b)\n    bench.black_box(a.len())",
+        0.0,
+        false,
+    );
+    add(
+        "a pair that every call takes apart",
+        "pub fn kernel(mut a: Buf[Float]) -> Int /*NA*/ {\n    for i in 0..a.len() {\n        a[i] = 1.0\n    }\n    2\n}\nfn keep(x: Int) -> Int {\n    x\n}\n",
+        "    bench.black_box(keep(kernel(mut a)))",
+        0.0,
+        true,
+    );
+    add(
+        "an Opt of a number read in a loop",
+        "pub fn kernel(a: Buf[Float]) -> Float /*NA*/ {\n    var t = 0.0\n    for i in 0..a.len() {\n        match a.get(i) {\n            some(v) => { t = t + v }\n            none => {}\n        }\n    }\n    t\n}\n",
+        "    bench.black_box(kernel(a))",
+        0.0,
+        true,
+    );
+    add(
+        "an Opt given back",
+        "pub fn kernel(mut a: Buf[Float]) -> Opt[Float] /*NA*/ {\n    for i in 0..a.len() {\n        a[i] = 1.0\n    }\n    a.get(0)\n}\n",
+        "    bench.black_box(kernel(mut a).is_some())",
+        0.0,
+        false,
+    );
+    add(
+        "a struct given back across a call that is not inlined",
+        "struct P { x: Float, y: Float }\nfn make(a: Buf[Float]) -> P {\n    var s = 0.0\n    for i in 0..a.len() {\n        s = s + a[i]\n    }\n    P { x: s, y: s }\n}\npub fn kernel(a: Buf[Float]) -> Float /*NA*/ {\n    let p = make(a)\n    p.x + p.y\n}\n",
+        "    bench.black_box(kernel(a))",
+        0.0,
+        false,
+    );
+    add(
+        "a struct made by a small callee that is inlined",
+        "struct P { x: Float, y: Float }\nfn make(a: Float) -> P {\n    P { x: a, y: a + 1.0 }\n}\npub fn kernel(a: Buf[Float]) -> Float /*NA*/ {\n    var t = 0.0\n    for i in 0..a.len() {\n        let p = make(a[i])\n        t = t + p.x + p.y\n    }\n    t\n}\n",
+        "    bench.black_box(kernel(a))",
+        0.0,
+        true,
+    );
+    add(
+        "one mut struct that holds the buffers",
+        "struct Io { out: Buf[Float], state: Buf[Float], n: Int }\npub fn kernel(io: mut Io) /*NA*/ {\n    for i in 0..io.out.len() {\n        io.out[i] = 1.0\n    }\n    io.n = io.n.wrap_add(1)\n}\n",
+        "    var io = Io { out: a, state: b, n: 0 }\n    kernel(mut io)\n    bench.black_box(io.n)",
+        1.0,
+        true,
+    );
+    add(
+        "a closure made inside",
+        "fn twice(f: |Int| -> Int /*NA*/, x: Int) -> Int /*NA*/ {\n    f(f(x))\n}\npub fn kernel(x: Int) -> Int /*NA*/ {\n    twice(|v| v.wrap_mul(2), x)\n}\n",
+        "    bench.black_box(kernel(bench.black_box(3)))",
+        0.0,
+        false,
+    );
+    add(
+        "a closure given in",
+        "pub fn kernel(f: |Int| -> Int /*NA*/, x: Int) -> Int /*NA*/ {\n    f(f(x))\n}\n",
+        "    bench.black_box(kernel(|v| v.wrap_mul(2), bench.black_box(3)))",
+        1.0,
+        true,
+    );
+    add(
+        "a tuple kept in a loop",
+        "pub fn kernel(a: Buf[Float]) -> Float /*NA*/ {\n    var t = (0.0, 1.0)\n    for i in 0..a.len() {\n        t = (t.0 + a[i], t.1 * 2.0)\n    }\n    t.0 + t.1\n}\n",
+        "    bench.black_box(kernel(a))",
+        0.0,
+        true,
+    );
+    add(
+        "an Array made inside",
+        "pub fn kernel(x: Int) -> Int /*NA*/ {\n    var arr: Array[Int, 4] = [0, 0, 0, 0]\n    for i in 0..4 {\n        arr[i] = x.wrap_add(i)\n    }\n    arr[3]\n}\n",
+        "    bench.black_box(kernel(bench.black_box(3)))",
+        0.0,
+        false,
+    );
+    add(
+        "an Opt from `checked_div`",
+        "pub fn kernel(a: Buf[Float], y: Int) -> Int /*NA*/ {\n    var t = 0\n    for i in 0..a.len() {\n        t = t.wrap_add(i.checked_div(y).unwrap_or(0))\n    }\n    t\n}\n",
+        "    bench.black_box(kernel(a, bench.black_box(3)))",
+        0.0,
+        true,
+    );
+    add(
+        "a struct kept in a loop",
+        "struct S { x: Int, y: Int }\npub fn kernel(a: Buf[Float]) -> Int /*NA*/ {\n    var s = S { x: 0, y: 1 }\n    for i in 0..a.len() {\n        s = S { x: s.x.wrap_add(i), y: s.y }\n    }\n    s.x.wrap_add(s.y)\n}\n",
+        "    bench.black_box(kernel(a))",
+        0.0,
+        true,
+    );
+    add(
+        "a field updated in a struct the caller still holds",
+        "struct P { x: Float, y: Float }\npub fn kernel(p: P, a: Buf[Float]) -> Float /*NA*/ {\n    var q = p\n    var t = 0.0\n    for i in 0..a.len() {\n        q.x = q.x + a[i]\n        t = t + q.x\n    }\n    t + p.x\n}\n",
+        "    let p = P { x: 1.0, y: 1.0 }\n    bench.black_box(kernel(p, a))",
+        1.0,
+        false,
+    );
+    add(
+        "a `mut` struct handed to a helper that is not inlined, then updated",
+        "struct Io { n: Int, m: Int }\nfn helper(io: mut Io, a: Buf[Float]) -> Int {\n    var t = 0\n    for i in 0..a.len() {\n        t = t.wrap_add(i)\n        io.m = io.m.wrap_add(1)\n    }\n    t\n}\npub fn kernel(io: mut Io, a: Buf[Float]) /*NA*/ {\n    let r = helper(mut io, a)\n    io.n = io.n.wrap_add(r)\n}\n",
+        "    var io = Io { n: 0, m: 0 }\n    kernel(mut io, a)\n    bench.black_box(io.n)",
+        1.0,
+        true,
+    );
+    add(
+        "nothing at all: what the block makes itself is the two buffers",
+        "pub fn kernel(x: Int) -> Int /*NA*/ {\n    x\n}\n",
+        "    bench.black_box(kernel(bench.black_box(3)) + a.len() + b.len())",
+        0.0,
+        true,
+    );
+    add(
+        "a `Buf` written through a second name, so that it is copied",
+        "pub fn kernel(a: Buf[Float]) -> Float /*NA*/ {\n    var q = a\n    for i in 0..q.len() {\n        q[i] = 1.0\n    }\n    a[0]\n}\n",
+        "    bench.black_box(kernel(a))",
+        0.0,
+        false,
+    );
+    add(
+        "an Array taken by `mut` and written in a loop",
+        "pub fn kernel(b: mut Array[Float, 8]) /*NA*/ {\n    for i in 0..8 {\n        b[i] = 1.0\n    }\n}\n",
+        "    var arr: Array[Float, 8] = Array.fill(0.0)\n    kernel(mut arr)\n    bench.black_box(arr[0])",
+        1.0,
+        true,
+    );
+    add(
+        "a method that updates `self` taken by `mut`",
+        "struct Osc { phase: Float, step: Float }\nimpl Osc {\n    fn next(mut self) -> Float {\n        self.phase = self.phase + self.step\n        if self.phase >= 1.0 {\n            self.phase = self.phase - 1.0\n        }\n        self.phase\n    }\n}\npub fn kernel(o: mut Osc, a: Buf[Float]) /*NA*/ {\n    var t = 0.0\n    for _i in 0..a.len() {\n        t = t + o.next()\n    }\n    o.step = t\n}\n",
+        "    var o = Osc { phase: 0.0, step: 0.1 }\n    kernel(mut o, a)\n    bench.black_box(o.phase)",
+        1.0,
+        true,
+    );
+    add(
+        "a struct handed down a recursion",
+        "struct S { x: Int, y: Int }\nfn go(n: Int, s: S) -> S {\n    if n == 0 {\n        s\n    } else {\n        go(n - 1, S { x: s.x + 1, y: s.y })\n    }\n}\npub fn kernel(n: Int) -> Int /*NA*/ {\n    go(n, S { x: 0, y: 1 }).x\n}\n",
+        "    bench.black_box(kernel(bench.black_box(3)))",
+        0.0,
+        false,
+    );
+    t
+}
+
+fn allocs_per_op(name: &str, src: &str) -> Result<f64, String> {
+    let dir = common::program("exact.sq", src);
+    let o = common::siq_in(&dir, &["bench", "exact.sq", "--json", "--millis", "60"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    if o.status != 0 {
+        return Err(format!("{name}: {}{}", o.stdout, o.stderr));
+    }
+    let doc = common::json::parse(o.stdout.trim()).ok_or_else(|| format!("{name}: not JSON: {}", o.stdout))?;
+    match doc.get("benches").and_then(|b| b.as_array()).and_then(|b| b.first()).and_then(|b| b.get("allocs_per_op")) {
+        Some(common::json::Value::Num(x)) => Ok(*x),
+        other => Err(format!("{name}: {other:?}")),
+    }
+}
+
+#[test]
+fn what_the_check_accepts_costs_nothing_and_what_it_refuses_allocates() {
+    let cases = table();
+    let results = common::parallel(&cases, |(name, src, base, ok)| {
+        let said = src.replace("/*NA*/", "!noalloc");
+        let plain = src.replace("/*NA*/", "");
+        // Warnings (an unused buffer) do not count.
+        let codes: Vec<String> = common::codes(&said).into_iter().filter(|c| c.starts_with('E')).collect();
+        if *ok {
+            if !codes.is_empty() {
+                return Err(format!("{name}: an accepted program is refused: {codes:?}"));
+            }
+            let got = allocs_per_op(name, &said)?;
+            if (got - base).abs() > 0.05 {
+                return Err(format!("{name}: accepted, but it costs {got} allocs/op where the block makes {base}"));
+            }
+        } else {
+            if !codes.iter().any(|c| c == "E0511") {
+                return Err(format!("{name}: E0511 expected, got {codes:?}"));
+            }
+            let got = allocs_per_op(name, &plain)?;
+            if got < base + 0.9 {
+                return Err(format!("{name}: refused, but it costs {got} allocs/op where the block makes {base}: the refusal is not exact"));
+            }
+        }
+        Ok(())
+    });
+    let bad: Vec<String> = results.into_iter().filter_map(|r| r.err()).collect();
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
