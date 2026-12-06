@@ -1,0 +1,349 @@
+// `siq fuzz --native`: the program is built with a driver that runs one `fuzz` block over the inputs of a file (`std/fuzzrt.sq` is its
+// runtime) and with the edge counters of the interpreter (`Interp.cover`) in native code. The driver is Siqod text appended to the
+// program's text and parsed there, as `benchmode.sq` does; the counters are a pass over the SIR of the whole program (after the
+// optimizer, reference counting and the coroutine transform, so that the functions and blocks are the ones the interpreter runs):
+// at the start of each block, in each function but the driver's own, one counter is counted in a table of bytes that every backend
+// has (`memo.table`, `memo.load` and `memo.store` of the optimizer), by the same arithmetic: the hash of the function's name and the
+// block, xor the hash of the block before, the count up to 255, and the block's hash shifted right by one kept for the next. The
+// driver reaches the block through intrinsics that are replaced here: the call of the block, the table's address and its words.
+// A loop that runs too long is a trap: a poll on every edge back to the head of a loop counts and checks the fuel.
+use pkg.ast
+use pkg.parser
+use pkg.sir
+use pkg.types
+/// The number and the size of the counter table (`memo.table.ID.BYTES`): 65,536 counters (one byte each), as many for the code that
+/// runs when counting is off, and words for the state (the hash of the block before, which also says whether counting is on), the
+/// loop iterations counted and their limit and the fuel, and a word a chunk of 128 counters that says whether one counted.
+pub const TABLE_ID=9000000
+pub const TABLE_BYTES=139328
+const STATE=131072
+const STEPS=131080
+const LIMIT=131088
+const DIRTY=131104
+const OFF=65536
+/// Whether a block with parameters of these types can be run by the native driver: one to three parameters, each `Bytes` or `Str`.
+pub fn native_ok(tys:List[types.Ty])->Bool{
+if tys.is_empty()or tys.len()>3{
+return false
+}
+for t in tys{
+match t{
+TBytes=>{}
+TStr=>{}
+_=>return false
+}
+}
+true
+}
+// The kinds of the parameters of a block as the text of the program names them: `some(true)` for each `Str`, `some(false)` for each
+// `Bytes`, or `none` when the driver cannot make them.
+fn kinds(t:ast.TestDecl)->Opt[List[Bool]]{
+if t.params.is_empty()or t.params.len()>3{
+return none
+}
+var out:List[Bool]=[]
+for p in t.params{
+match p.ty{
+some(ty)=>{
+match ty.kind{
+Path{path,args}=>{
+if path.len()!=1 or not args.is_empty(){
+return none
+}
+if path[0].name=="Bytes"{
+out.push(false)
+}else if path[0].name=="Str"{
+out.push(true)
+}else{
+return none
+}
+}
+_=>return none
+}
+}
+none=>return none
+}
+}
+some(out)
+}
+/// The items of the program with the driver, the text they index (the program's text and the driver), and the names of the `fuzz`
+/// blocks in the order the driver numbers them.
+pub fn apply(user:List[ast.Item],src:Str)->(List[ast.Item],Str,List[Str]){
+var names:List[Str]=[]
+var gen="\nfn __fuzz_run(__k:Int,__d:Bytes)\{\n"
+var k=0
+for item in user{
+match item.kind{
+Test(t)=>{
+if t.is_fuzz{
+names.push(t.name)
+match kinds(t){
+some(ks)=>{
+gen="{gen}if __k=={k}\{\n"
+var at="0"
+var args=""
+for i in 0..ks.len(){
+let last=i+1==ks.len()
+let part="__d.slice(__c{i}.0,__c{i}.1)"
+let made=if ks[i]{"fuzzrt.text({part})"}else{part}
+gen="{gen}let __c{i}=fuzzrt.cut(__d,{at},{last})\nlet __p{i}={made}\n"
+at="__c{i}.1"
+args="{args},__p{i}"
+}
+gen="{gen}fuzzrt.arm()\nfuzzrt.sys_run{ks.len()}({k}{args})\nfuzzrt.disarm()\n}\n"
+}
+none=>{}
+}
+k+=1
+}
+}
+_=>{}
+}
+}
+gen="{gen}}\nfn entry_main()\{\nvar __run=fuzzrt.start()\n__fuzz_run(__run.block,Bytes.of([]))\nfuzzrt.reset()\nvar __i=0\nwhile __i<__run.count\{\nlet __d=__run.input(__i)\n__run.begin()\n__fuzz_run(__run.block,__d)\n__run.end(__d)\n__i+=1\n}\n__run.finish()\n}\n"
+let all="{src}{gen}"
+let parsed=parser.parse_with(all,src.byte_len(),all.byte_len(),[])
+var out=user
+for item in parsed.0.items{
+out.push(item)
+}
+(out,all,names)
+}
+// ---------------------------------------------------------------- the pass
+fn int_t()->types.Ty{
+types.Ty.TInt(types.IntTy.I64)
+}
+fn num(mut f:sir.Func,b:Int,n:Int)->Int{
+f.push(b,sir.Inst.IConst(sir.Const.KInt(n)),int_t())
+}
+fn bin(mut f:sir.Func,b:Int,op:sir.SBin,x:Int,y:Int)->Int{
+f.push(b,sir.Inst.IBin(op,x,y),int_t())
+}
+fn load(mut f:sir.Func,b:Int,at:Int)->Int{
+f.push(b,sir.Inst.IBuiltin("memo.load",[at]),int_t())
+}
+fn store(mut f:sir.Func,b:Int,at:Int,v:Int){
+let _s=f.push(b,sir.Inst.IBuiltin("memo.store",[at,v]),types.Ty.TUnit)
+}
+/// The hash of block `b` of the function whose name hashes to `id` (the interpreter's `Interp.cover`).
+pub fn block_hash(id:Int,b:Int)->Int{
+let h=id*2654435761+b*40503
+(h^(h>>16))&65535
+}
+// What a block counts: the edge from the block before.
+fn count_edge(mut f:sir.Func,b:Int,id:Int){
+let add=sir.SBin.Add
+let xor=sir.SBin.Xor
+let band=sir.SBin.And
+let t=f.push(b,sir.Inst.IBuiltin("memo.table.{TABLE_ID}.{TABLE_BYTES}",[]),int_t())
+let cur=block_hash(id,b)
+let k_state=num(mut f,b,STATE)
+let sa=bin(mut f,b,add,t,k_state)
+let p=load(mut f,b,sa)
+let k_cur=num(mut f,b,cur)
+let i=bin(mut f,b,xor,p,k_cur)
+let k_word=num(mut f,b,-8)
+// The chunk of 128 counters it is in is marked, so that whoever reads the table need not look at all of it.
+let k4=num(mut f,b,4)
+let chunk=bin(mut f,b,sir.SBin.Shr,i,k4)
+let chunk_at=bin(mut f,b,band,chunk,k_word)
+let k_dirty=num(mut f,b,DIRTY)
+let dirty_base=bin(mut f,b,add,t,k_dirty)
+let dirty_at=bin(mut f,b,add,dirty_base,chunk_at)
+let k_one=num(mut f,b,1)
+store(mut f,b,dirty_at,k_one)
+let wo=bin(mut f,b,band,i,k_word)
+let a=bin(mut f,b,add,t,wo)
+let w=load(mut f,b,a)
+let k7=num(mut f,b,7)
+let lane=bin(mut f,b,band,i,k7)
+let k3=num(mut f,b,3)
+let sh=bin(mut f,b,sir.SBin.Shl,lane,k3)
+let shifted=bin(mut f,b,sir.SBin.Shr,w,sh)
+let k255=num(mut f,b,255)
+let c=bin(mut f,b,band,shifted,k255)
+let k1=num(mut f,b,1)
+let c1=bin(mut f,b,add,c,k1)
+let k8=num(mut f,b,8)
+let full=bin(mut f,b,sir.SBin.Shr,c1,k8)
+let nc=bin(mut f,b,sir.SBin.Sub,c1,full)
+let diff=bin(mut f,b,xor,c,nc)
+let delta=bin(mut f,b,sir.SBin.Shl,diff,sh)
+let w2=bin(mut f,b,xor,w,delta)
+store(mut f,b,a,w2)
+let k_off=num(mut f,b,OFF)
+let keep=bin(mut f,b,band,p,k_off)
+let k_next=num(mut f,b,cur>>1)
+let np=bin(mut f,b,sir.SBin.Or,k_next,keep)
+store(mut f,b,sa,np)
+}
+// The poll of an edge to `target`: one more iteration, and a trap when there are more than the limit.
+fn poll_block(mut f:sir.Func,target:Int,stop:Int,at:Int)->Int{
+let saved=f.pos
+f.pos=at
+let p=f.new_block()
+var ps:List[Int]=[]
+for prm in f.blocks[target].params{
+let ty=f.ty(prm)
+ps.push(f.add_param(p,ty))
+}
+let t=f.push(p,sir.Inst.IBuiltin("memo.table.{TABLE_ID}.{TABLE_BYTES}",[]),int_t())
+let k_steps=num(mut f,p,STEPS)
+let sa=bin(mut f,p,sir.SBin.Add,t,k_steps)
+let old=load(mut f,p,sa)
+let k1=num(mut f,p,1)
+let n=bin(mut f,p,sir.SBin.Add,old,k1)
+store(mut f,p,sa,n)
+let k_limit=num(mut f,p,LIMIT)
+let la=bin(mut f,p,sir.SBin.Add,t,k_limit)
+let lim=load(mut f,p,la)
+let over=f.push(p,sir.Inst.IBin(sir.SBin.Gt,n,lim),types.Ty.TBool)
+f.blocks[p].term=some(sir.Term.TBranch(over,stop,[],target,ps))
+f.pos=saved
+p
+}
+fn retarget(t:sir.Term,from:Int,to:Int)->sir.Term{
+match t{
+TJump(b,args)=>sir.Term.TJump(if b==from{to}else{b},args)
+TBranch(c,a,aa,b,ba)=>sir.Term.TBranch(c,if a==from{to}else{a},aa,if b==from{to}else{b},ba)
+TSwitch(v,cases,d)=>{
+var cs:List[(Int,Int)]=[]
+for k in cases{
+cs.push((k.0,if k.1==from{to}else{k.1}))
+}
+sir.Term.TSwitch(v,cs,if d==from{to}else{d})
+}
+_=>t
+}
+}
+fn instrument(f0:sir.Func)->sir.Func{
+var f=f0
+let id=sir.name_hash(f.name)
+let n=f.blocks.len()
+for b in 0..n{
+let old=f.blocks[b].insts
+f.blocks[b].insts=[]
+count_edge(mut f,b,id)
+for v in old{
+f.blocks[b].insts.push(v)
+}
+}
+// The edges that go back to the head of a loop (to a block that comes no later in the reverse postorder).
+let order=f.rpo()
+var place:Map[Int,Int]=Map.new()
+for k in 0..order.len(){
+place[order[k]]=k
+}
+var stop=-1
+var polls:Map[Int,Int]=Map.new()
+for b in order{
+match f.blocks[b].term{
+some(t)=>{
+var nt=t
+for s in sir.term_successors(t){
+if place.get(s).unwrap_or(-1)<=place.get(b).unwrap_or(0)and place.contains(s){
+var p=polls.get(s).unwrap_or(-1)
+if p<0{
+if stop<0{
+stop=f.new_block()
+f.blocks[stop].term=some(sir.Term.TTrap("evaluation budget exhausted: a loop ran too long",f.pos))
+}
+var at=f.pos
+if not f.blocks[s].insts.is_empty(){
+at=f.values[f.blocks[s].insts[0]].at
+}
+p=poll_block(mut f,s,stop,at)
+polls[s]=p
+}
+nt=retarget(nt,s,p)
+}
+}
+f.blocks[b].term=some(nt)
+}
+none=>{}
+}
+}
+// The loads the reference counting leaves without a reference are told per value: the new ones are none.
+if not f.borrowed_loads.is_empty(){
+while f.borrowed_loads.len()<f.values.len(){
+f.borrowed_loads.push(false)
+}
+}
+f
+}
+// `f` with the driver's intrinsics replaced: the call of block `k` (`fuzz_fids[k]`), the address of the table and its words. A block
+// owns its parameters (as the test runner passes them) while the driver's intrinsic only borrowed what it was given, so each argument
+// gets a reference of its own for the call.
+fn rewrite(f0:sir.Func,fuzz_fids:List[Int],owned:List[List[Bool]])->Res[sir.Func,Str]{
+var f=f0
+for b in 0..f.blocks.len(){
+var insts:List[Int]=[]
+for v in f.blocks[b].insts{
+var made:Opt[sir.Inst]=none
+match f.values[v].def{
+DInst(IBuiltin(name,args))=>{
+if name=="fuzzrt.sys_area"{
+made=some(sir.Inst.IBuiltin("memo.table.{TABLE_ID}.{TABLE_BYTES}",[]))
+}else if name=="fuzzrt.sys_load"{
+made=some(sir.Inst.IBuiltin("memo.load",args))
+}else if name=="fuzzrt.sys_store"{
+made=some(sir.Inst.IBuiltin("memo.store",args))
+}else if name.starts_with("fuzzrt.sys_run"){
+var k=-1
+match f.values[args[0]].def{
+DInst(IConst(KInt(n)))=>k=n
+_=>{}
+}
+if k<0 or k>=fuzz_fids.len(){
+return err("the native fuzzing driver calls block {k} of {fuzz_fids.len()}")
+}
+let rest=args.drop(1)
+let mine=owned[fuzz_fids[k]]
+for a in 0..rest.len(){
+if a<mine.len()and mine[a]{
+let d=f.values.len()
+f.values.push(sir.ValueData{ty:types.Ty.TUnit,def:sir.ValueDef.DInst(sir.Inst.IDup(rest[a])),at:f.values[v].at})
+insts.push(d)
+}
+}
+made=some(sir.Inst.ICall(fuzz_fids[k],rest))
+}
+}
+_=>{}
+}
+match made{
+some(inst)=>f.values.set(v,sir.ValueData{ty:f.values[v].ty,def:sir.ValueDef.DInst(inst),at:f.values[v].at})
+none=>{}
+}
+insts.push(v)
+}
+f.blocks[b].insts=insts
+}
+if not f.borrowed_loads.is_empty(){
+while f.borrowed_loads.len()<f.values.len(){
+f.borrowed_loads.push(false)
+}
+}
+ok(f)
+}
+fn driver_own(name:Str)->Bool{
+name.starts_with("fuzzrt.")or name=="entry_main"or name=="__fuzz_run"
+}
+/// The program with the driver's intrinsics replaced and the counters in every function but the driver's own. `fuzz_fids` are the
+/// functions of the `fuzz` blocks, in the order `apply` numbered them.
+pub fn transform(funcs:List[sir.Func],fuzz_fids:List[Int])->Res[List[sir.Func],Str]{
+var owned:List[List[Bool]]=[]
+for f in funcs{
+owned.push(f.borrowed.map(|b|not b))
+}
+var out:List[sir.Func]=[]
+for f in funcs{
+if f.blocks.is_empty(){
+out.push(f)
+continue
+}
+let g=rewrite(f,fuzz_fids,owned)?
+out.push(if driver_own(g.name){g}else{instrument(g)})
+}
+ok(out)
+}

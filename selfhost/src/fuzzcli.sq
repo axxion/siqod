@@ -9,9 +9,13 @@ use pkg.codegen
 use pkg.diag
 use pkg.front
 use pkg.fuzzer
+use pkg.fuzzmode
+use pkg.fuzznative
 use pkg.host
+use pkg.benchcli
 use pkg.interp
 use pkg.lower
+use pkg.opt
 use pkg.proc
 use pkg.runner
 use pkg.tester
@@ -41,6 +45,12 @@ dirs:List[Str]
 jobs:Int
 gate:Shared[Int]
 one_at_a_time:Bool
+// The native program (`--native`), where a worker keeps its files, the number of each block in the program's driver (-1: the driver
+// cannot make its inputs, it runs on the interpreter), and whether leaks are looked for.
+exe:Str
+work:Str
+kinds:List[Int]
+leaks:Bool
 }
 // The inputs worker `w` of `jobs` runs of a total of `runs`.
 fn share(runs:Int,jobs:Int,w:Int)->Int{
@@ -54,10 +64,20 @@ if each<1{
 each
 }
 }
-fn targets(mut it:interp.Interp,p:lower.Lowered,j:Job,w:Int)->List[fuzzer.Report]!fs!time{
+fn targets(mut it:interp.Interp,p:lower.Lowered,j:Job,w:Int)->List[fuzzer.Report]!fs!time!unsafe!ffi{
 var out:List[fuzzer.Report]=[]
 for k in 0..j.ids.len(){
-out.push(fuzzer.fuzz_block(mut it,p.5[j.ids[k]],j.dirs[k],j.opts,w,share(j.opts.runs,j.jobs,w)))
+var nat:Opt[fuzznative.Native]=none
+if j.exe!=""and j.kinds[k]>=0{
+let dir="{j.work}/w{w}"
+let _d=fs.create_dir(dir)
+nat=some(fuzznative.Native{exe:j.exe,work:dir,block:j.kinds[k],leaks:j.leaks,fuel:j.opts.fuel,windows:build.host_target()==codegen.TARGET_WINDOWS,spawns:0})
+}
+out.push(fuzzer.fuzz_block(mut it,p.5[j.ids[k]],j.dirs[k],j.opts,w,share(j.opts.runs,j.jobs,w),nat))
+match nat{
+some(n)=>fuzznative.clean(n)
+none=>{}
+}
 }
 out
 }
@@ -115,12 +135,15 @@ pub fn cli(args0:List[Str])!fs!env!io!unsafe!ffi!time!net!async{
 var o=fuzzer.defaults()
 var filters:List[Str]=[]
 var jobs=1
+var native=false
+var batch_given=false
+var leaks=false
 var rest:List[Str]=[args0[0]]
 var k=1
 while k<args0.len(){
 let a=args0[k]
 let more=k+1<args0.len()
-if a=="--time"or a=="--runs"or a=="--seed"or a=="--jobs"or a=="-j"or a=="--max-len"or a=="--fuel"or a=="--filter"{
+if a=="--time"or a=="--runs"or a=="--seed"or a=="--jobs"or a=="-j"or a=="--max-len"or a=="--fuel"or a=="--filter"or a=="--batch"{
 if not more{
 bad("`{a}` needs a value")
 }
@@ -141,6 +164,12 @@ bad("`--jobs` needs at least 1")
 o.max_len=number(a,v)
 }else if a=="--fuel"{
 o.fuel=number(a,v)
+}else if a=="--batch"{
+batch_given=true
+o.batch=number(a,v)
+if o.batch<1{
+bad("`--batch` needs at least 1")
+}
 }else{
 filters.push(v)
 }
@@ -150,6 +179,11 @@ o.blind=true
 o.dict=false
 }else if a=="--no-save"{
 o.save=false
+}else if a=="--native"{
+native=true
+}else if a=="--check-leaks"{
+native=true
+leaks=true
 }else if a=="--std"{
 rest.push(a)
 if more{
@@ -177,7 +211,9 @@ bad(e)
 }
 }
 let whole=po.paths.is_empty()or fs.exists("{po.path}/siq.toml")
-let built=front.program_diag_in(main_path,build.std_dir(po.stddir),true,true,po.passes,whole)
+// The program the interpreter runs is the one the native program is made from, so it gets the passes the target gets.
+let passes=if native{build.target_passes(build.host_target(),po.passes)}else{po.passes}
+let built=front.program_diag_in(main_path,build.std_dir(po.stddir),true,true,passes,whole)
 let checked=match built{
 ok(r)=>r
 err(f)=>{
@@ -204,7 +240,55 @@ dirs.push(fuzzer.corpus_dir(places.locate(t.pos).0,t.name))
 if ids.is_empty(){
 bad("no `fuzz` block{if filters.is_empty() { "" } else { " matches" }} in `{main_path}`")
 }
-let job=Job{main:main_path,stddir:po.stddir,passes:po.passes,whole:whole,opts:o,ids:ids,dirs:dirs,jobs:jobs,gate:Shared.new(0),one_at_a_time:build.host_target()==codegen.TARGET_MACOS}
+var exe=""
+var scratch=""
+var kinds:List[Int]=[]
+if native{
+var number=0
+var numbers:Map[Int,Int]=Map.new()
+for ti in 0..p.5.len(){
+if p.5[ti].is_fuzz{
+numbers[ti]=number
+number+=1
+}
+}
+for b in ids{
+kinds.push(if fuzzmode.native_ok(p.0[p.5[b].fid].params){numbers.get(b).unwrap_or(-1)}else{-1})
+}
+if leaks{
+for k in 0..ids.len(){
+if kinds[k]<0{
+bad("`--check-leaks` runs the block `{p.5[ids[k]].name}` natively, which needs one to three parameters of the types `Bytes` and `Str`")
+}
+}
+}
+if not batch_given{
+o.batch=4096
+}
+let base=benchcli.base_of(main_path)
+let target=build.host_target()
+match build.executable_in(main_path,build.std_dir(po.stddir),target,false,false,"",po.passes|opt.FUZZ,whole){
+ok(built)=>{
+if built.1!=""{
+io.eprint(built.1.trim())
+}
+scratch="{base}/target/fuzz"
+let _a=fs.create_dir("{base}/target")
+let _b=fs.create_dir(scratch)
+exe="{scratch}/siq-fuzz{build.exe_extension(target)}"
+if not build.write_bytes(exe,built.0)or not build.make_executable(exe){
+bad("cannot write `{exe}`")
+}
+}
+err(errs)=>{
+for e in errs{
+io.eprint(build.error_text(e))
+}
+proc.quit(2)
+}
+}
+}
+let job=Job{exe:exe,work:scratch,kinds:kinds,leaks:leaks,main:main_path,stddir:po.stddir,passes:passes,whole:whole,opts:o,ids:ids,dirs:dirs,jobs:jobs,gate:Shared.new(0),one_at_a_time:build.host_target()==codegen.TARGET_MACOS}
 var per:List[List[fuzzer.Report]]=[]
 if jobs==1{
 var it=interp.new_runner(p.0,p.1,host.make([],false))

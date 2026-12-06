@@ -1,0 +1,223 @@
+// The native side of `siq fuzz --native` (see `siq topic testing`). The compiler builds the program with an entry that runs one `fuzz`
+// block over the inputs of a file and with an edge counter at the start of every block of every function (`fuzzmode.sq`); this module
+// is what the entry calls. The counters are the interpreter's: one byte per hashed edge `previous block -> block` in a table of
+// 65,536 bytes (a second half of the table takes the counts of the code that runs when the block does not: the driver's own), counted
+// up to 255. After each input the table is read, zeroed, and what it held is written to the results file, with a flag for an input
+// that left objects alive (`--check-leaks`). A trap ends the process: whoever started it runs the inputs again to find which one.
+// Nothing here is for a program to call.
+const COUNTERS=65536
+const STATE=131072
+const STEPS=131080
+const LIMIT=131088
+const FUEL=131096
+const DIRTY=131104
+const CHUNKS=512
+const OFF=65536
+// The table is a `memo.table` and its words are read and written with `memo.load` and `memo.store`, which every backend has.
+@intrinsic
+pub fn sys_area()->Int
+@intrinsic
+pub fn sys_load(at:Int)->Int
+@intrinsic
+pub fn sys_store(at:Int,v:Int)
+@intrinsic
+pub fn sys_live()->Int
+@intrinsic
+pub fn sys_run1[A](k:Int,a:A)
+@intrinsic
+pub fn sys_run2[A,B](k:Int,a:A,b:B)
+@intrinsic
+pub fn sys_run3[A,B,C](k:Int,a:A,b:B,c:C)
+/// The state of a run: the block, the inputs and the results so far.
+pub struct Run{
+pub block:Int
+pub count:Int
+data:Bytes
+starts:List[Int]
+ends:List[Int]
+out:Str
+res:List[Int]
+live:Int
+leaks:Bool
+}
+fn word(b:Bytes,at:Int)->Int{
+b.byte_at(at)|(b.byte_at(at+1)<<8)|(b.byte_at(at+2)<<16)|(b.byte_at(at+3)<<24)
+}
+/// Zeroes the counters (after the input the driver runs once to warm up).
+pub fn reset(){
+let a=fuzzrt.sys_area()
+var w=0
+while w<fuzzrt.COUNTERS{
+fuzzrt.sys_store(a+w,0)
+w+=8
+}
+for c in 0..fuzzrt.CHUNKS{
+fuzzrt.sys_store(a+fuzzrt.DIRTY+8*c,0)
+}
+}
+fn fail(message:Str)!io!proc{
+io.eprint("fuzz driver: {message}")
+proc.exit(2)
+}
+/// Sets the counters off (what runs before and between inputs is counted in the second half of the table), reads the command line
+/// (`--block N --in FILE --out FILE --fuel N [--leaks]`) and the inputs: the file `in` holds the number of inputs, then each as its
+/// length and its bytes (32 bits, little-endian); the file `out` gets, for each input, a flag byte (1: it leaked), the number of
+/// edges it counted (32 bits) and each as its index (16 bits) and count.
+pub fn start()->fuzzrt.Run!env!fs!io!proc{
+// The first thing: the code that runs from here on is not the block's.
+let a=fuzzrt.sys_area()
+fuzzrt.sys_store(a+fuzzrt.LIMIT,4611686018427387904)
+fuzzrt.sys_store(a+fuzzrt.STATE,fuzzrt.OFF)
+let args=env.args()
+var block=0
+var inp=""
+var out=""
+var fuel=4000000
+var leaks=false
+var k=0
+while k<args.len(){
+let x=args[k]
+if x=="--leaks"{
+leaks=true
+}else if k+1<args.len()and(x=="--block"or x=="--in"or x=="--out"or x=="--fuel"){
+let v=args[k+1]
+k+=1
+if x=="--block"{
+block=v.int()
+}else if x=="--in"{
+inp=v
+}else if x=="--out"{
+out=v
+}else{
+fuel=v.int()
+}
+}
+k+=1
+}
+if inp==""or out==""{
+fuzzrt.fail("needs --in FILE and --out FILE")
+}
+let data=match fs.read_bytes(inp){
+ok(b)=>b
+err(_)=>{
+fuzzrt.fail("cannot read {inp}")
+Bytes.of([])
+}
+}
+var starts:List[Int]=[]
+var ends:List[Int]=[]
+let n=if data.len()>=4{fuzzrt.word(data,0)}else{0}
+var at=4
+for _i in 0..n{
+if at+4>data.len(){
+break
+}
+let len=fuzzrt.word(data,at)
+at+=4
+starts.push(at)
+ends.push(at+len)
+at+=len
+}
+fuzzrt.sys_store(a+fuzzrt.FUEL,fuel)
+fuzzrt.reset()
+fuzzrt.Run{block:block,count:starts.len(),data:data,starts:starts,ends:ends,out:out,res:[],live:0,leaks:leaks}
+}
+/// The part of `d` from `at` that a parameter takes: the rest of the input when it is the last, else the number of bytes the next
+/// byte says (or what is left), and the end of the part.
+pub fn cut(d:Bytes,at:Int,last:Bool)->(Int,Int){
+let len=d.len()
+let a=if at>len{len}else{at}
+if last{
+return(a,len)
+}
+if a>=len{
+return(len,len)
+}
+let want=d.byte_at(a)
+let lo=a+1
+let rest=len-lo
+(lo,lo+(if want<rest{want}else{rest}))
+}
+/// The bytes as text: UTF-8 when they are valid, else one character a byte.
+pub fn text(b:Bytes)->Str{
+match b.text(){
+some(s)=>s
+none=>{
+var parts:List[Str]=[]
+for i in 0..b.len(){
+parts.push("{Char.from_code_unchecked(b.byte_at(i))}")
+}
+Str.join_all(parts)
+}
+}
+}
+/// Counting on, for the call of the block that follows, from a clean state.
+pub fn arm(){
+let a=fuzzrt.sys_area()
+fuzzrt.sys_store(a+fuzzrt.STEPS,0)
+fuzzrt.sys_store(a+fuzzrt.LIMIT,fuzzrt.sys_load(a+fuzzrt.FUEL))
+fuzzrt.sys_store(a+fuzzrt.STATE,0)
+}
+/// Counting off.
+pub fn disarm(){
+let a=fuzzrt.sys_area()
+fuzzrt.sys_store(a+fuzzrt.STATE,fuzzrt.OFF)
+fuzzrt.sys_store(a+fuzzrt.LIMIT,4611686018427387904)
+}
+impl fuzzrt.Run{
+/// The input `i`.
+pub fn input(self,i:Int)->Bytes{
+self.data.slice(self.starts[i],self.ends[i])
+}
+/// Before an input: the objects alive now.
+pub fn begin(mut self){
+self.live=fuzzrt.sys_live()
+}
+/// After an input `d`, which is alive until here (the count of live objects `begin` read has it): whether the input left objects alive,
+/// and the edges it counted (zeroed on the way).
+pub fn end(mut self,d:Bytes){
+let live=fuzzrt.sys_live()
+let a=fuzzrt.sys_area()
+let head=self.res.len()
+self.res.push(if self.leaks and live!=self.live{1}else{0})
+for _i in 0..4{
+self.res.push(0)
+}
+var n=0
+for c in 0..fuzzrt.CHUNKS{
+if fuzzrt.sys_load(a+fuzzrt.DIRTY+8*c)==0{
+continue
+}
+fuzzrt.sys_store(a+fuzzrt.DIRTY+8*c,0)
+var w=c*128
+while w<c*128+128{
+let x=fuzzrt.sys_load(a+w)
+if x!=0{
+fuzzrt.sys_store(a+w,0)
+for j in 0..8{
+let k=(x>>(8*j))&255
+if k!=0{
+let idx=w+j
+self.res.push(idx&255)
+self.res.push(idx>>8)
+self.res.push(k)
+n+=1
+}
+}
+}
+w+=8
+}
+}
+for j in 0..4{
+self.res.set(head+1+j,(n>>(8*j))&255)
+}
+let _keep=d.len()
+}
+/// Writes the results.
+pub fn finish(self)!fs!io!proc{
+match fs.write_bytes(self.out,Bytes.of(self.res)){
+ok(_)=>{}
+err(_)=>fuzzrt.fail("cannot write {self.out}")
+}
+}
+}

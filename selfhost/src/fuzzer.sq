@@ -1,12 +1,14 @@
 // `siq fuzz`: coverage-guided fuzzing of the `fuzz "name" (data: Bytes) { ... }` blocks of a program (7.5), and the replay of
 // what it saved, which `siq test` runs. The input is a list of bytes; the block's parameters are made from it (`props.fuzz_args`).
-// Coverage is counted by the interpreter (`Interp.cover_on`): one counter per hashed edge `previous block -> block` across calls,
+// Coverage is counted by the interpreter (`Interp.cover_on`), or by the native program of `--native` (`fuzzmode.sq`, `fuzznative.sq`),
+// with the same arithmetic: one counter per hashed edge `previous block -> block` across calls,
 // in buckets of how often (AFL's); an input that reaches a new edge or a new bucket joins the corpus and is mutated further. A
 // crash is a trap (a `panic`, a failed `assert`, an index out of range, an overflow) or a run that spends more than `FUEL`
 // instructions (a hang). Everything is deterministic from the seed: the same seed, the same corpus on disk and the same program
 // give the same inputs in the same order (`--time` only decides where the run stops).
 use std.fs
 use std.time
+use pkg.fuzznative
 use pkg.interp
 use pkg.lower
 use pkg.props
@@ -27,9 +29,13 @@ pub dict:Bool
 pub save:Bool
 pub max_len:Int
 pub fuel:Int
+// Inputs made from the corpus before they are run, as many as this at most (the first round has 64 and each next twice the last):
+// 1 runs and judges each input before the next is made (the interpreter's way), more is what a native program needs to be worth a
+// process for. The same number gives the same inputs on the interpreter and in a native program.
+pub batch:Int
 }
 pub fn defaults()->Opts{
-Opts{runs:0,time:0,seed:1,blind:false,dict:true,save:true,max_len:MAX_LEN,fuel:FUEL}
+Opts{runs:0,time:0,seed:1,blind:false,dict:true,save:true,max_len:MAX_LEN,fuel:FUEL,batch:1}
 }
 // ---------------------------------------------------------------- random numbers
 struct Rng{
@@ -217,11 +223,13 @@ c
 128
 }
 }
-// The new (edge, bucket) pairs of the last run against `seen`, which learns them; `edges` counts the edges seen for the first time.
-fn novelty(it:interp.Interp,mut seen:List[Int],mut edges:Int)->Int{
+// The new (edge, bucket) pairs of a run (its `hits`, each `index * 256 + count`) against `seen`, which learns them; `edges` counts the
+// edges seen for the first time.
+fn novelty(hits:List[Int],mut seen:List[Int],mut edges:Int)->Int{
 var fresh=0
-for i in it.cov_hit{
-let b=bucket(it.cov[i])
+for h in hits{
+let i=h>>8
+let b=bucket(h&255)
 let was=seen[i]
 if(was&b)==0{
 if was==0{
@@ -232,6 +240,14 @@ fresh+=1
 }
 }
 fresh
+}
+// The edges the interpreter's last run counted.
+fn hits_of(it:interp.Interp)->List[Int]{
+var out:List[Int]=[]
+for i in it.cov_hit{
+out.push(i*256+it.cov[i])
+}
+out
 }
 // ---------------------------------------------------------------- the dictionary
 fn compares(op:sir.SBin)->Bool{
@@ -549,13 +565,156 @@ if text and data.len()<=64{
 hex_of(data)
 }
 }
+// The inputs of the next round: the first has 64, each next twice the last, never more than `batch` (1: one at a time) or what is
+// left of `runs` (0: no limit).
+fn round_len(batch:Int,round:Int,left:Int)->Int{
+var n=1
+if batch>1{
+n=64
+var r=0
+while r<round and n<batch{
+n=n*2
+r+=1
+}
+if n>batch{
+n=batch
+}
+}
+if left>0 and n>left{
+n=left
+}
+n
+}
+// Runs `cands` on the interpreter: the outcomes up to the first that crashes.
+fn run_interp(mut it:interp.Interp,fid:Int,tys:List[types.Ty],cands:List[List[Int]],fuel:Int)->List[fuzznative.Outcome]{
+var outs:List[fuzznative.Outcome]=[]
+for c in cands{
+let m=exec(mut it,fid,tys,c,fuel)
+outs.push(fuzznative.Outcome{crash:m,hits:if m.is_some(){[]}else{hits_of(it)}})
+if m.is_some(){
+break
+}
+}
+outs
+}
+fn leaks_on(nat:Opt[fuzznative.Native])->Bool{
+match nat{
+some(n)=>n.leaks
+none=>false
+}
+}
+// Runs `cands` where the engine runs them: in the native program when there is one, else on the interpreter.
+fn run_round(mut it:interp.Interp,mut nat:Opt[fuzznative.Native],fid:Int,tys:List[types.Ty],cands:List[List[Int]],fuel:Int)->List[fuzznative.Outcome]!fs!unsafe!ffi{
+match nat{
+some(n)=>{
+var m=n
+let outs=fuzznative.run(mut m,cands)
+nat=some(m)
+outs
+}
+none=>run_interp(mut it,fid,tys,cands,fuel)
+}
+}
+// The first of `cands` that ends in the crash `sig` in the native program, or -1. A candidate that crashes some other way is skipped.
+fn first_repro(mut n:fuzznative.Native,cands:List[List[Int]],sig:Str)->Int!fs!unsafe!ffi{
+var from=0
+while from<cands.len(){
+let outs=fuzznative.run(mut n,cands.drop(from))
+if outs.is_empty(){
+return-1
+}
+let last=outs[outs.len()-1]
+match last.crash{
+some(m)=>{
+if signature(m)==sig{
+return from+outs.len()-1
+}
+from+=outs.len()
+}
+none=>return-1
+}
+}
+-1
+}
+/// `minimize` for a crash only the native program has (a leak): the same pieces taken out, then bytes zeroed, tried a round at a
+/// time in the native program. At most `LIMIT` inputs.
+fn minimize_native(mut n:fuzznative.Native,data:List[Int],sig:Str)->List[Int]!fs!unsafe!ffi{
+let limit=3000
+var tries=0
+var cur=data
+var w=cur.len()/2
+if w<1{
+w=1
+}
+while w>=1 and not cur.is_empty()and tries<limit{
+var i=0
+while i<cur.len()and tries<limit{
+var cands:List[List[Int]]=[]
+var k=i
+while k<cur.len(){
+cands.push(without(cur,k,k+w))
+k+=w
+}
+tries+=cands.len()
+let hit=first_repro(mut n,cands,sig)
+if hit<0{
+break
+}
+cur=cands[hit]
+i+=hit*w
+}
+if w==1{
+break
+}
+w=w/2
+}
+var i=0
+while i<cur.len()and tries<limit{
+var cands:List[List[Int]]=[]
+var at:List[Int]=[]
+var k=i
+while k<cur.len(){
+if cur[k]!=0{
+var c=cur
+c.set(k,0)
+cands.push(c)
+at.push(k)
+}
+k+=1
+}
+if cands.is_empty(){
+break
+}
+tries+=cands.len()
+let hit=first_repro(mut n,cands,sig)
+if hit<0{
+break
+}
+cur=cands[hit]
+i=at[hit]+1
+}
+cur
+}
+// `data` without the bytes `lo` up to `hi`.
+fn without(data:List[Int],lo:Int,hi:Int)->List[Int]{
+var out:List[Int]=[]
+for k in 0..data.len(){
+if k<lo or k>=hi{
+out.push(data[k])
+}
+}
+out
+}
 /// Fuzzes the block `t` on `it` with the inputs of `dir` as the first corpus; `runs` inputs at most (0: no limit), `o.time`
-/// seconds at most (0: no limit). Stops at the first crash and minimizes it.
-pub fn fuzz_block(mut it:interp.Interp,t:lower.TestInfo,dir:Str,o:Opts,worker:Int,runs:Int)->Report!fs!time{
+/// seconds at most (0: no limit). Stops at the first crash and minimizes it. With `native` the inputs are run in that program (a
+/// round of inputs a child process), and a crash it finds is run again on the interpreter, which gives the message, the minimal input
+/// and what `siq test` will say; a crash the interpreter does not have (a leak) is minimized in the native program.
+pub fn fuzz_block(mut it:interp.Interp,t:lower.TestInfo,dir:Str,o:Opts,worker:Int,runs:Int,native:Opt[fuzznative.Native])->Report!fs!time!unsafe!ffi{
 let fid=t.fid
 let tys=it.funcs[fid].params
 let start=time.now()
 it.cover_on()
+var nat=native
 var seen:List[Int]=List.with_capacity(MAP)
 for _i in 0..MAP{
 seen.push(0)
@@ -569,10 +728,10 @@ var execs=0
 var crash:Opt[Str]=none
 var crash_input:List[Int]=[]
 var crash_at=0
-// The corpus on disk (not the crashes, which `siq test` replays): each input is run once, and kept.
+// The corpus on disk (the crashes too when leaks are looked for, which `siq test` does not replay): each input is run once, and kept.
 var seeds:List[List[Int]]=[]
 for n in files_of(dir){
-if not n.starts_with("crash-"){
+if not n.starts_with("crash-")or leaks_on(nat){
 match read_input(dir,n){
 some(d)=>seeds.push(d)
 none=>{}
@@ -582,44 +741,55 @@ none=>{}
 if seeds.is_empty(){
 seeds.push([])
 }
-for s in seeds{
+let outs0=run_round(mut it,mut nat,fid,tys,seeds,o.fuel)
+for k in 0..outs0.len(){
 execs+=1
-match exec(mut it,fid,tys,s,o.fuel){
+match outs0[k].crash{
 some(m)=>{
 crash=some(m)
-crash_input=s
+crash_input=seeds[k]
 crash_at=execs
 break
 }
 none=>{
-let _n=novelty(it,mut seen,mut edges)
-corpus.push(s)
+let _n=novelty(outs0[k].hits,mut seen,mut edges)
+corpus.push(seeds[k])
 }
 }
 }
 var stop=crash.is_some()
+var round=0
 while not stop{
 if runs>0 and execs>=runs{
 break
 }
-if o.time>0 and execs%32==0 and time.elapsed(start).nanos()>=o.time*1000000000{
+if o.time>0 and(o.batch>1 or execs%32==0)and time.elapsed(start).nanos()>=o.time*1000000000{
 break
 }
+let want=round_len(o.batch,round,if runs>0{runs-execs}else{0})
+round+=1
+var cands:List[List[Int]]=[]
+for _k in 0..want{
 let base=corpus[r.below(corpus.len())]
-let cand=mutate(mut r,base,corpus,dict,o.max_len)
+cands.push(mutate(mut r,base,corpus,dict,o.max_len))
+}
+let outs=run_round(mut it,mut nat,fid,tys,cands,o.fuel)
+for k in 0..outs.len(){
 execs+=1
-match exec(mut it,fid,tys,cand,o.fuel){
+match outs[k].crash{
 some(m)=>{
 crash=some(m)
-crash_input=cand
+crash_input=cands[k]
 crash_at=execs
 stop=true
+break
 }
 none=>{
 if not o.blind{
-if novelty(it,mut seen,mut edges)>0{
-corpus.push(cand)
-fresh.push(cand)
+if novelty(outs[k].hits,mut seen,mut edges)>0{
+corpus.push(cands[k])
+fresh.push(cands[k])
+}
 }
 }
 }
@@ -629,11 +799,37 @@ var from=0
 match crash{
 some(m)=>{
 from=crash_input.len()
-crash_input=minimize(mut it,fid,tys,crash_input,signature(m),o.fuel)
+// The interpreter gives the message and the minimal input of every crash it has too; the native program, the leaks.
+var found=none
+if nat.is_some(){
+found=exec(mut it,fid,tys,crash_input,o.fuel)
+}
+if nat.is_none()or found.is_some(){
+let sig=signature(match found{
+some(x)=>x
+none=>m
+})
+crash_input=minimize(mut it,fid,tys,crash_input,sig,o.fuel)
 // The message of the minimal input.
 match exec(mut it,fid,tys,crash_input,o.fuel){
 some(m2)=>crash=some(m2)
 none=>{}
+}
+}else{
+match nat{
+some(n)=>{
+var work=n
+crash_input=minimize_native(mut work,crash_input,signature(m))
+let end=fuzznative.run(mut work,[crash_input])
+if not end.is_empty(){
+match end[0].crash{
+some(m2)=>crash=some(m2)
+none=>{}
+}
+}
+}
+none=>{}
+}
 }
 }
 none=>{}
