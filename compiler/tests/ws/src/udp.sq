@@ -1,0 +1,105 @@
+// std.net UDP against Python's `socket` (tools/udp_peer.py): `siq run src/udp.sq PORT` prints what this side sees; the peer
+// prints what it saw. Unconnected and connected sockets, sizes, a stray sender, timeouts, a closed port, errors as values.
+use std.env
+use std.hash
+use std.net
+fn tag(b:Bytes)->Str{
+let h=hash.crc32_bytes(b).hex()
+"{b.len()}/{"0"*(8-h.len())}{h}"
+}
+fn pattern(n:Int)->Bytes{
+var v:List[Int]=[]
+for i in 0..n{
+v.push((i*13+5)&255)
+}
+Bytes.of(v)
+}
+fn what(r:Res[Bytes,net.Err])->Str{
+match r{
+ok(b)=>"got {tag(b)}"
+err(e)=>"error {e}"
+}
+}
+fn fromto(r:Res[(Bytes,net.Addr),net.Err],to:net.Addr)->Str{
+match r{
+ok((b,from))=>"got {tag(b)} from the peer {from==to}"
+err(e)=>"error {e}"
+}
+}
+fn st(r:Res[(),net.Err])->Str{
+match r{
+ok(_)=>"ok"
+err(e)=>"{e}"
+}
+}
+fn bound(r:Res[net.Udp,net.Err])->Str{
+match r{
+ok(_)=>"bound?!"
+err(e)=>"{e}"
+}
+}
+fn main()!io!net!env{
+let port=env.args()[0]
+let to=net.addr("127.0.0.1:{port}").unwrap()
+let s=net.udp_bind("127.0.0.1:0").unwrap().with_timeout(5000)
+print("bound {s.local_addr().host} {s.local_addr().port>0} {s.peer().is_none()}")
+// Unconnected.
+s.send_to(to,"echo:hello".to_bytes()).unwrap()
+print("echo: {fromto(s.recv_from(),to)}")
+s.send_to(to,"echo:".to_bytes()).unwrap()
+print("echo of nothing: {fromto(s.recv_from(),to)}")
+print("nothing waiting: {s.try_recv_from().unwrap().is_none()}")
+s.send_to(to,"empty".to_bytes()).unwrap()
+print("empty datagram: {fromto(s.recv_from(),to)}")
+// Sizes: 2048 is the default limit, bigger datagrams are dropped, the limit can be raised.
+for n in[1,1472,2048]{
+s.send_to(to,"size:{n}".to_bytes()).unwrap()
+print("size {n}: {fromto(s.recv_from(),to)}")
+}
+s.send_to(to,"size:3000".to_bytes()).unwrap()
+s.send_to(to,"echo:after the big one".to_bytes()).unwrap()
+print("size 3000 dropped: {fromto(s.recv_from(),to)}")
+let wide=s.with_max_size(9000)
+wide.send_to(to,"size:8000".to_bytes()).unwrap()
+print("size 8000 with a larger limit: {fromto(wide.recv_from(),to)}")
+let out=Bytes.of([98,105,103,58]).plus(pattern(8000))
+wide.send_to(to,out).unwrap()
+print("sent 8000: {fromto(wide.recv_from(),to)}")
+// Timeouts: a failure is a value, and the socket stays usable.
+print("timeout: {what(s.recv_from_within(100).map(|g|g.0))}")
+print("with_timeout: {what(s.with_timeout(50).recv_from().map(|g|g.0))}")
+// A burst.
+s.send_to(to,"burst:30".to_bytes()).unwrap()
+var n=0
+var order=true
+while n<30{
+let g=s.recv_from().unwrap()
+if g.0.text().unwrap()!="{n}"{
+order=false
+}
+n+=1
+}
+print("burst: {n} in order {order}")
+// Connected: only the peer is heard, whatever is sent from elsewhere.
+let c=s.connect(to)
+print("connected {c.peer()==some(to)} {s.peer().is_none()}")
+c.send("echo:connected".to_bytes()).unwrap()
+print("recv: {what(c.recv())}")
+c.send("stray".to_bytes()).unwrap()
+print("recv past a stray: {what(c.recv())}")
+print("try_recv: {c.try_recv().unwrap().is_none()}")
+print("recv timeout: {what(c.with_timeout(100).recv())}")
+let d=c.disconnect()
+print("disconnected {d.peer().is_none()} {st(d.send("x".to_bytes()))} {what(d.recv())}")
+print("send without connect: {st(s.send("x".to_bytes()))}")
+// Options and errors as values.
+print("broadcast on: {st(s.set_broadcast(true))} off: {st(s.set_broadcast(false))}")
+print("bad address: {bound(net.udp_bind("nowhere"))}")
+print("port in use: {bound(net.udp_bind("127.0.0.1:{port}"))}")
+// The peer closes its port: sending is not an error, nothing comes back (the system's ICMP answer is not a failure).
+s.send_to(to,"close".to_bytes()).unwrap()
+let gone=s.with_timeout(300)
+print("after close, send: {st(gone.send_to(to,"hello?".to_bytes()))}")
+print("after close, recv: {what(gone.recv_from().map(|g|g.0))}")
+s.close()
+}

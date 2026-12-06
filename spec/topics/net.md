@@ -7,7 +7,7 @@ All need `!net` (a `main` needs no effect list). Errors are `Res[_, net.Err]` / 
 - Server: `http.listen(host,port)?.serve(|req| http.reply(200,text))` runs forever; `server.next(handler)` answers one exchange. `req.method`, `path`, `query`, `headers`, `text()`, `body`. `url.query(req.query)` gives `List[(Str,Str)]`. The handler may change `var`s of the function around it (a `Map` store, counters: `store.insert(k,v)`, `hits+=1`): a handler that does not wait runs to its end before the next request is served. It must not wait (no `http.get` or other `!net` call inside: E0485), and a handler kept elsewhere (stored, spawned) copies them (E0483): keep the state in a `Shared` then (`state.modify(|m| ...)`).
 - `std.tls`: `tls.connect(host,port)` gives a `tls.Conn` used like `net.Conn`; `tls.accept(c,identity)` serves. `std.crypto`: `sha256`, `hmac`, `aead`, `x25519`, `ecdsa_verify`. Both are written in Siqod, tested against OpenSSL's answers, malformed inputs and timing, and not audited by anyone else: TLS 1.3 only, no resumption. `std.url`, `std.base64`, `std.hash`, `std.compress` (`gzip`, `gunzip`, `zlib`, `unzlib`, `deflate`, `inflate` on `Bytes`).
 - Tests do not touch the network: `with net=net.fake(routes){...}`.
-- UDP (`net.udp_bind`, `send_to`, `recv_from`) is `siq topic udp`; games over it (channels, acks, encryption, a simulator) are `siq topic netplay`.
+- WebSocket (`std.ws`, client and server, `ws://` and `wss://`) is `siq topic ws`. UDP (`net.udp_bind`, `send_to`, `recv_from`, `connect`) is `siq topic udp`; games over it (channels, acks, encryption, a simulator) are `siq topic netplay`.
 
 ```siqod
 use std.http

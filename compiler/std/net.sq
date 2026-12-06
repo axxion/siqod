@@ -21,7 +21,7 @@ Other(Int)
 Timeout
 /// The text is not an address (`udp_bind`, `join_multicast`).
 BadAddr(Str)
-/// This way of running the program has no such operation (UDP in the interpreter until its next release; wasm refuses it when built).
+/// This way of running the program has no such operation (wasm refuses sockets when built).
 Unsupported
 }
 /// A TCP connection.
@@ -492,6 +492,8 @@ priv limit:Int
 /// The largest datagram `recv_from` hands out; bigger ones are dropped.
 priv size:Int
 priv bound:net.Addr
+/// The only address `send` and `recv` talk to (`connect`).
+priv peer:Opt[net.Addr]
 }
 /// A UDP socket bound to `addr` (`"0.0.0.0:7777"`, `"[::]:7777"`, `":7777"` for every IPv4 interface; port 0: any free
 /// port). Its family is the address's: an IPv4 socket sends to IPv4 addresses. `Err(InUse)` when the port is taken.
@@ -517,7 +519,7 @@ return err(net.failure(fd,text))
 }
 let w=net.sys_port(fd)
 let port=if w<0{a.port}else{((w>>16)&255)*256+((w>>24)&255)}
-ok(net.Udp{fd:fd,limit:0,size:2048,bound:net.Addr{host:a.host,port:port}})
+ok(net.Udp{fd:fd,limit:0,size:2048,bound:net.Addr{host:a.host,port:port},peer:none})
 }
 impl net.Udp{
 /// Where the socket is bound: the address it was given and its port (the one chosen for port 0).
@@ -526,11 +528,61 @@ self.bound
 }
 /// The socket, its `recv_from` and `send_to` failing with `Timeout` after waiting `ms` milliseconds (0: no limit).
 pub fn with_timeout(self,ms:Int)->net.Udp{
-net.Udp{fd:self.fd,limit:ms,size:self.size,bound:self.bound}
+net.Udp{fd:self.fd,limit:ms,size:self.size,bound:self.bound,peer:self.peer}
 }
 /// The socket handing out datagrams of up to `n` bytes (2048 at first; bigger ones are dropped).
 pub fn with_max_size(self,n:Int)->net.Udp{
-net.Udp{fd:self.fd,limit:self.limit,size:n,bound:self.bound}
+net.Udp{fd:self.fd,limit:self.limit,size:n,bound:self.bound,peer:self.peer}
+}
+/// The socket talking to `to` only: `send` and `recv` use it, and `recv` and `try_recv` drop datagrams from any other
+/// address (the filter is the library's, not the system's, so a connected socket behaves the same on every system, and an
+/// ICMP "port unreachable" is no error on any).
+pub fn connect(self,to:net.Addr)->net.Udp{
+net.Udp{fd:self.fd,limit:self.limit,size:self.size,bound:self.bound,peer:some(to)}
+}
+/// The socket taking datagrams from any address again.
+pub fn disconnect(self)->net.Udp{
+net.Udp{fd:self.fd,limit:self.limit,size:self.size,bound:self.bound,peer:none}
+}
+/// The address of `connect`, if there is one.
+pub fn peer(self)->Opt[net.Addr]{
+self.peer
+}
+/// Sends one datagram to the connected address (`Err(BadAddr)` before `connect`).
+pub fn send(self,data:Bytes)->Res[(),net.Err]!net{
+match self.peer{
+some(p)=>self.send_to(p,data)
+none=>err(net.Err.BadAddr("the socket is not connected"))
+}
+}
+/// The next datagram from the connected address, waiting for one (`Timeout` after the time of `with_timeout`); datagrams from
+/// elsewhere are dropped meanwhile.
+pub fn recv(self)->Res[Bytes,net.Err]!net{
+let until=net.deadline(self.limit)
+loop{
+match self.try_recv()?{
+some(data)=>return ok(data)
+none=>{}
+}
+net.wait(self.fd,false,until)?
+}
+}
+/// The next datagram from the connected address, or `none` when none is waiting.
+pub fn try_recv(self)->Res[Opt[Bytes],net.Err]!net{
+let p=match self.peer{
+some(p)=>p
+none=>return err(net.Err.BadAddr("the socket is not connected"))
+}
+loop{
+match self.try_recv_from()?{
+some((data,from))=>{
+if from==p{
+return ok(some(data))
+}
+}
+none=>return ok(none)
+}
+}
 }
 /// Sends one datagram to `to`, waiting while the system's buffer is full.
 pub fn send_to(self,to:net.Addr,data:Bytes)->Res[(),net.Err]!net{

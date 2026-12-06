@@ -1,0 +1,1141 @@
+// WebSocket (RFC 6455) over std.net and std.tls: a client (`ws://` and `wss://` URLs), a server that upgrades the
+// connections it accepts, and the framing as plain functions on bytes (`parse_frame`, `encode_frame`, `assembler`)
+// that never trap and never allocate more than the size limit. No extensions are offered or accepted, so the reserved
+// bits must be 0; the handshake is written here on the connection (`std.http`'s server answers one request and keeps
+// the socket, so it cannot hand it over).
+/// Why a WebSocket operation failed.
+@derive(Eq,Show)
+pub enum Err{
+Net(net.Err)
+Tls(tls.Err)
+/// The URL cannot be used: why.
+Url(Str)
+/// The HTTP exchange that starts the connection failed (the peer's answer, or its request, was wrong): why.
+Handshake(Str)
+/// The peer broke the framing rules (the connection is closed with 1002): what was wrong.
+Protocol(Str)
+/// A message is larger than the size limit (closed with 1009).
+TooBig
+/// A text message, or the reason of a close, is not UTF-8 (closed with 1007).
+BadText
+/// The connection is closed, by the close handshake or by the peer.
+Closed
+}
+/// What `recv` hands out: a whole message (fragments are joined), a control frame, or the end.
+@derive(Eq,Show)
+pub enum Msg{
+Text(Str)
+Binary(Bytes)
+/// A ping; the pong is already sent.
+Ping(Bytes)
+Pong(Bytes)
+/// The peer closed: its status code (1005 when it sent none) and reason. The answer is already sent.
+Close(Int,Str)
+}
+/// A frame as it is on the wire, its payload unmasked.
+@derive(Eq,Show)
+pub struct Frame{
+pub fin:Bool
+/// 0 continuation, 1 text, 2 binary, 8 close, 9 ping, 10 pong.
+pub op:Int
+pub payload:Bytes
+}
+/// What a client offers, what a server accepts, and the limits of both.
+pub struct Options{
+/// Subprotocols: a client offers them, a server picks the first one a client offers that is in this list.
+pub protocols:List[Str]
+/// Extra request headers of a client.
+pub headers:List[(Str,Str)]
+/// The `Origin` a client sends (`""`: none).
+pub origin:Str
+/// The `Origin`s a server accepts (empty: any); a request that names another is answered 403 (one with no `Origin`, a program and not a browser, is accepted).
+pub origins:List[Str]
+/// Milliseconds connecting, or waiting for a read or a write, may take (0: no limit).
+pub timeout:Int
+/// Milliseconds a server waits for the client's HTTP request and a TLS handshake (10000 at first).
+pub handshake_ms:Int
+/// The largest message, and frame, taken in, in bytes (16 MiB at first); a bigger one closes the connection with 1009.
+pub max_size:Int
+/// Messages sent are cut into frames of at most this many bytes (0: one frame).
+pub fragment:Int
+/// How a `wss` server is checked.
+pub tls:tls.Options
+}
+/// The defaults.
+pub fn options()->ws.Options{
+ws.Options{protocols:[],headers:[],origin:"",origins:[],timeout:0,handshake_ms:10000,max_size:16777216,fragment:0,tls:tls.options()}
+}
+const GUID:Str="258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+// ------------------------------------------------------------------ frames
+/// The bytes of a frame: `mask` is the four bytes of a client's masking key (`none` for a server).
+pub fn encode_frame(fin:Bool,op:Int,payload:Bytes,mask:Opt[Bytes])->Bytes{
+let n=payload.len()
+var head:List[Int]=[(if fin{128}else{0})|(op&15)]
+let m=match mask{
+some(k)=>if k.len()==4{128}else{0}
+none=>0
+}
+if n<126{
+head.push(m|n)
+}else if n<65536{
+head.push(m|126)
+head.push(n>>8)
+head.push(n&255)
+}else{
+head.push(m|127)
+for i in 0..8{
+head.push((n>>(56-8*i))&255)
+}
+}
+match mask{
+some(k)=>{
+if k.len()==4{
+head.push(k.byte_at(0))
+head.push(k.byte_at(1))
+head.push(k.byte_at(2))
+head.push(k.byte_at(3))
+return Bytes.of(head).plus(ws.xor_mask(payload,k))
+}
+}
+none=>{}
+}
+Bytes.of(head).plus(payload)
+}
+// The bytes xor the key's four bytes in turn.
+fn xor_mask(data:Bytes,key:Bytes)->Bytes{
+let n=data.len()
+if n==0 or key.len()!=4{
+return data
+}
+let k=[key.byte_at(0),key.byte_at(1),key.byte_at(2),key.byte_at(3)]
+var out:List[Int]=List.with_capacity(n)
+for i in 0..n{
+out.push(data.byte_at(i)^k[i&3])
+}
+Bytes.of(out)
+}
+// What the first bytes of a frame say.
+struct Head{
+fin:Bool
+op:Int
+len:Int
+// The bytes before the payload.
+size:Int
+key:Bytes
+}
+// The head of the frame at `at`: `none` while too few bytes are there to tell. A client's frames must be masked
+// (`want_masked`) and a server's not; the length is checked before the payload is waited for.
+fn header(b:Bytes,at:Int,want_masked:Bool,max:Int)->Res[Opt[ws.Head],ws.Err]{
+if at<0 or at>b.len(){
+return err(ws.Err.Protocol("a frame position outside the data"))
+}
+let avail=b.len()-at
+if avail<2{
+return ok(none)
+}
+let b0=b.byte_at(at)
+let b1=b.byte_at(at+1)
+if(b0>>4)&7!=0{
+return err(ws.Err.Protocol("reserved bits set, and no extension was agreed"))
+}
+let op=b0&15
+if(op>2 and op<8)or op>10{
+return err(ws.Err.Protocol("unknown opcode {op}"))
+}
+let masked=(b1&128)!=0
+if masked!=want_masked{
+return err(ws.Err.Protocol(if want_masked{"a frame from a client is not masked"}else{"a frame from a server is masked"}))
+}
+let l7=b1&127
+let ext=if l7==126{2}else if l7==127{8}else{0}
+if avail<2+ext{
+return ok(none)
+}
+var len=l7
+if ext==2{
+len=b.byte_at(at+2)*256+b.byte_at(at+3)
+if len<126{
+return err(ws.Err.Protocol("a length written in more bytes than it needs"))
+}
+}else if ext==8{
+if b.byte_at(at+2)>=128{
+return err(ws.Err.Protocol("a length with the top bit set"))
+}
+len=0
+for i in 0..8{
+len=len*256+b.byte_at(at+2+i)
+}
+if len<65536{
+return err(ws.Err.Protocol("a length written in more bytes than it needs"))
+}
+}
+let fin=(b0&128)!=0
+if op>=8 and(not fin or len>125){
+return err(ws.Err.Protocol("a control frame that is fragmented or longer than 125 bytes"))
+}
+if len>max{
+return err(ws.Err.TooBig)
+}
+let size=2+ext+(if masked{4}else{0})
+if avail<size{
+return ok(none)
+}
+let key=if masked{b[at+2+ext..at+size]}else{Bytes.of([])}
+ok(some(ws.Head{fin:fin,op:op,len:len,size:size,key:key}))
+}
+/// The frame that starts at `at` in `data` and the position after it, or `none` while the bytes are not all there.
+/// `from_client` says who sent it (a client's frames are masked, a server's are not); a payload over `max` bytes, a
+/// reserved bit, an unknown opcode, an oversized or fragmented control frame and a length that is not the shortest
+/// are errors, found before the payload is waited for.
+pub fn parse_frame(data:Bytes,at:Int,from_client:Bool,max:Int)->Res[Opt[(ws.Frame,Int)],ws.Err]{
+match ws.header(data,at,from_client,max)?{
+some(h)=>{
+let end=at+h.size+h.len
+if data.len()<end{
+return ok(none)
+}
+let body=data[at+h.size..end]
+let payload=if from_client{ws.xor_mask(body,h.key)}else{body}
+ok(some((ws.Frame{fin:h.fin,op:h.op,payload:payload},end)))
+}
+none=>ok(none)
+}
+}
+// Whether `code` may be in a close frame: 1000 to 1003, 1007 to 1014 and 3000 to 4999.
+fn valid_close(code:Int)->Bool{
+(code>=1000 and code<=1003)or(code>=1007 and code<=1014)or(code>=3000 and code<=4999)
+}
+// Where an unfinished (so far valid) UTF-8 sequence at the end of `b` begins, else its length.
+fn utf8_tail(b:Bytes)->Int{
+let n=b.len()
+var back=1
+while back<=3 and back<=n{
+let i=n-back
+let x=b.byte_at(i)
+if x>=128 and x<192{
+back+=1
+continue
+}
+let need=if x>=240 and x<=244{3}else if x>=224 and x<240{2}else if x>=194 and x<224{1}else{0}
+if need>back-1{
+return i
+}
+return n
+}
+n
+}
+// Whether the unfinished sequence of `b` from `cut` can still become a character (its second byte is in the range its
+// first allows), so a text that no continuation can save is refused at once.
+fn tail_ok(b:Bytes,cut:Int)->Bool{
+let n=b.len()
+if cut>=n{
+return true
+}
+let lead=b.byte_at(cut)
+if cut+1<n{
+let x=b.byte_at(cut+1)
+let lo=if lead==224{160}else if lead==240{144}else{128}
+let hi=if lead==237{159}else if lead==244{143}else{191}
+if x<lo or x>hi{
+return false
+}
+}
+true
+}
+/// Joins frames into messages, checking what the standard asks of the sequence: a continuation needs a message to
+/// continue, a new message cannot start in the middle of one, control frames may come between fragments, text is UTF-8
+/// (checked fragment by fragment), a close frame holds a valid code and a UTF-8 reason, the whole stays within `max`.
+pub struct Asm{
+priv kind:Int
+priv parts:List[Bytes]
+// The last frames' payloads, joined into `parts` every 256 frames (a message of a million one-byte frames stays small).
+priv small:List[Bytes]
+priv total:Int
+// The bytes of an unfinished character at the end of the text so far.
+priv carry:Bytes
+priv max:Int
+}
+/// A new assembler for messages of at most `max` bytes.
+pub fn assembler(max:Int)->ws.Asm{
+ws.Asm{kind:0,parts:[],small:[],total:0,carry:Bytes.of([]),max:max}
+}
+impl ws.Asm{
+/// The message `f` completes, if it does; an error leaves the assembler as it was.
+pub fn push(mut self,f:ws.Frame)->Res[Opt[ws.Msg],ws.Err]{
+if f.op>=8{
+return self.control(f)
+}
+if f.op==0{
+if self.kind==0{
+return err(ws.Err.Protocol("a continuation frame with no message to continue"))
+}
+}else{
+if self.kind!=0{
+return err(ws.Err.Protocol("a new message starts in the middle of another"))
+}
+}
+if self.total+f.payload.len()>self.max{
+return err(ws.Err.TooBig)
+}
+let kind=if f.op==0{self.kind}else{f.op}
+var carry=self.carry
+if kind==1{
+let all=carry.plus(f.payload)
+let cut=ws.utf8_tail(all)
+if not all[0..cut].is_utf8()or not ws.tail_ok(all,cut){
+return err(ws.Err.BadText)
+}
+carry=all[cut..all.len()]
+if f.fin and not carry.is_empty(){
+return err(ws.Err.BadText)
+}
+}
+self.kind=kind
+self.carry=carry
+self.total+=f.payload.len()
+self.small.push(f.payload)
+if self.small.len()>=256{
+self.parts.push(Bytes.join_all(self.small))
+self.small=[]
+}
+if not f.fin{
+return ok(none)
+}
+let whole=Bytes.join_all(self.parts+self.small)
+self.kind=0
+self.parts=[]
+self.small=[]
+self.total=0
+self.carry=Bytes.of([])
+if kind==1{
+return match whole.text(){
+some(t)=>ok(some(ws.Msg.Text(t)))
+none=>err(ws.Err.BadText)
+}
+}
+ok(some(ws.Msg.Binary(whole)))
+}
+fn control(self,f:ws.Frame)->Res[Opt[ws.Msg],ws.Err]{
+if f.op==9{
+return ok(some(ws.Msg.Ping(f.payload)))
+}
+if f.op==10{
+return ok(some(ws.Msg.Pong(f.payload)))
+}
+let p=f.payload
+if p.is_empty(){
+return ok(some(ws.Msg.Close(1005,"")))
+}
+if p.len()==1{
+return err(ws.Err.Protocol("a close frame with one byte"))
+}
+let code=p.byte_at(0)*256+p.byte_at(1)
+if not ws.valid_close(code){
+return err(ws.Err.Protocol("the close code {code} may not be sent"))
+}
+match p[2..p.len()].text(){
+some(reason)=>ok(some(ws.Msg.Close(code,reason)))
+none=>err(ws.Err.BadText)
+}
+}
+}
+// ------------------------------------------------------------------ SHA-1 (for the handshake only)
+const M32:Int=4294967295
+fn rotl(x:Int,n:Int)->Int{
+((x<<n)|(x>>(32-n)))&ws.M32
+}
+fn sha1(data:Bytes)->Bytes{
+var h=[1732584193,4023233417,2562383102,271733878,3285377520]
+var msg=data.to_list()
+msg.push(128)
+while msg.len()%64!=56{
+msg.push(0)
+}
+let bits=data.len()*8
+for i in 0..8{
+msg.push((bits>>(56-8*i))&255)
+}
+var block=0
+while block<msg.len(){
+var w:List[Int]=List.with_capacity(80)
+for i in 0..16{
+let at=block+4*i
+w.push((msg[at]<<24)|(msg[at+1]<<16)|(msg[at+2]<<8)|msg[at+3])
+}
+for i in 16..80{
+w.push(ws.rotl(w[i-3]^w[i-8]^w[i-14]^w[i-16],1))
+}
+var a=h[0]
+var b=h[1]
+var c=h[2]
+var d=h[3]
+var e=h[4]
+for i in 0..80{
+let f=if i<20{(b&c)|((b^ws.M32)&d)}else if i<40{b^c^d}else if i<60{(b&c)|(b&d)|(c&d)}else{b^c^d}
+let k=if i<20{1518500249}else if i<40{1859775393}else if i<60{2400959708}else{3395469782}
+let t=(ws.rotl(a,5)+f+e+k+w[i])&ws.M32
+e=d
+d=c
+c=ws.rotl(b,30)
+b=a
+a=t
+}
+h=[(h[0]+a)&ws.M32,(h[1]+b)&ws.M32,(h[2]+c)&ws.M32,(h[3]+d)&ws.M32,(h[4]+e)&ws.M32]
+block+=64
+}
+var out:List[Int]=[]
+for x in h{
+out.push((x>>24)&255)
+out.push((x>>16)&255)
+out.push((x>>8)&255)
+out.push(x&255)
+}
+Bytes.of(out)
+}
+/// The `Sec-WebSocket-Accept` answer to a `Sec-WebSocket-Key`.
+pub fn accept_key(key:Str)->Str{
+base64.encode_bytes(ws.sha1((key+ws.GUID).to_bytes()),false)
+}
+// ------------------------------------------------------------------ HTTP heads
+// The lines of a head: the first line and the headers (names as written).
+fn parse_head(head:Str)->Res[(Str,List[(Str,Str)]),Str]{
+let lines=head.split("\r\n")
+if lines.len()>101{
+return err("more than 100 headers")
+}
+var out:List[(Str,Str)]=[]
+for i in 1..lines.len(){
+let line=lines[i]
+if line.contains("\n")or line.contains("\r"){
+return err("a bare line end in a header")
+}
+let at=match line.find(":"){
+some(x)=>x
+none=>return err("the header `{line}` has no colon")
+}
+let name=line[0..at]
+if name==""or name.contains(" ")or name.contains("\t"){
+return err("the header name `{name}` is not a name")
+}
+out.push((name,line[at+1..line.len()].trim()))
+}
+if lines[0].contains("\n")or lines[0].contains("\r"){
+return err("a bare line end in the first line")
+}
+ok((lines[0],out))
+}
+// The first header called `name`.
+fn find_header(headers:List[(Str,Str)],name:Str)->Opt[Str]{
+let want=name.lower()
+for(k,v)in headers{
+if k.lower()==want{
+return some(v)
+}
+}
+none
+}
+// How many headers are called `name`.
+fn count_header(headers:List[(Str,Str)],name:Str)->Int{
+let want=name.lower()
+var n=0
+for(k,_v)in headers{
+if k.lower()==want{
+n+=1
+}
+}
+n
+}
+// The comma-separated items of every header called `name`, trimmed (and in lower case when `fold`).
+fn items(headers:List[(Str,Str)],name:Str,fold:Bool)->List[Str]{
+let want=name.lower()
+var out:List[Str]=[]
+for(k,v)in headers{
+if k.lower()==want{
+for t in v.split(","){
+let x=t.trim()
+if x!=""{
+out.push(if fold{x.lower()}else{x})
+}
+}
+}
+}
+out
+}
+// Whether `text` is a token of RFC 9110 (a subprotocol, a header name).
+fn is_token(text:Str)->Bool{
+if text==""{
+return false
+}
+for b in text.bytes(){
+let ok=(b>=48 and b<=57)or(b>=65 and b<=90)or(b>=97 and b<=122)or b==33 or(b>=35 and b<=39)or b==42 or b==43 or b==45 or b==46 or b==94 or b==95 or b==96 or b==124 or b==126
+if not ok{
+return false
+}
+}
+true
+}
+fn clean(text:Str)->Bool{
+not text.contains("\r")and not text.contains("\n")
+}
+// ------------------------------------------------------------------ the connection
+/// A WebSocket connection. Its methods change it, so keep it in a `var`. Not for two tasks at once.
+pub struct Conn{
+priv c:net.Conn
+priv t:Opt[tls.Conn]
+priv buf:Bytes
+priv pos:Int
+priv server:Bool
+priv asm:ws.Asm
+priv max:Int
+priv fragment:Int
+priv limit:Int
+priv sent_close:Bool
+priv dead:Bool
+priv sub:Str
+priv target:Str
+priv headers:List[(Str,Str)]
+}
+// A TLS failure of the socket is the socket's failure, as without TLS.
+fn from_tls(e:tls.Err)->ws.Err{
+match e{
+tls.Err.Net(n)=>ws.Err.Net(n)
+_=>ws.Err.Tls(e)
+}
+}
+fn new_conn(c:net.Conn,t:Opt[tls.Conn],server:Bool,o:ws.Options)->ws.Conn{
+ws.Conn{c:c,t:t,buf:Bytes.of([]),pos:0,server:server,asm:ws.assembler(o.max_size),max:o.max_size,fragment:o.fragment,limit:o.timeout,sent_close:false,dead:false,sub:"",target:"",headers:[]}
+}
+impl ws.Conn{
+/// The subprotocol that was agreed (`""`: none).
+pub fn protocol(self)->Str{
+self.sub
+}
+/// On a server's connection: the path and query of the request, and its headers.
+pub fn request_path(self)->Str{
+self.target
+}
+pub fn request_headers(self)->List[(Str,Str)]{
+self.headers
+}
+/// A header of the request (any case of the name), the first one.
+pub fn request_header(self,name:Str)->Opt[Str]{
+ws.find_header(self.headers,name)
+}
+/// Whether the connection is closed (the close handshake ended or `recv` failed).
+pub fn is_closed(self)->Bool{
+self.dead
+}
+/// The connection, its reads and writes failing with `Net(Timeout)` after `ms` milliseconds (0: no limit). A read that
+/// timed out can be tried again: what came is kept.
+pub fn with_timeout(self,ms:Int)->ws.Conn{
+var w=self
+w.set_limit(ms)
+w
+}
+/// The connection taking in messages of at most `n` bytes.
+pub fn with_max_size(self,n:Int)->ws.Conn{
+var w=self
+w.max=n
+w.asm=ws.assembler(n)
+w
+}
+/// The connection cutting what it sends into frames of at most `n` bytes (0: one frame).
+pub fn with_fragment_size(self,n:Int)->ws.Conn{
+var w=self
+w.fragment=n
+w
+}
+fn set_limit(mut self,ms:Int){
+self.limit=ms
+self.c=self.c.with_timeout(ms)
+match self.t{
+some(t)=>{
+self.t=some(t.with_timeout(ms))
+}
+none=>{}
+}
+}
+// ---- raw bytes
+fn read_raw(mut self)->Res[Bytes,ws.Err]!net{
+match self.t{
+some(t)=>{
+var x=t
+let got=x.read_bytes()
+self.t=some(x)
+match got{
+ok(b)=>ok(b)
+err(e)=>err(ws.from_tls(e))
+}
+}
+none=>ok(self.c.read_bytes()?)
+}
+}
+fn write_raw(mut self,data:Bytes)->Res[(),ws.Err]!net{
+match self.t{
+some(t)=>{
+var x=t
+let done=x.write_bytes(data)
+self.t=some(x)
+match done{
+ok(_)=>ok(())
+err(e)=>err(ws.from_tls(e))
+}
+}
+none=>ok(self.c.write_bytes(data)?)
+}
+}
+// At least `min` bytes in the buffer from `pos`: false when the peer closed first. What was read stays in the buffer when
+// reading fails (a timeout).
+fn fill(mut self,min:Int)->Res[Bool,ws.Err]!net{
+let have=self.buf.len()-self.pos
+if have>=min{
+return ok(true)
+}
+var parts=[self.buf[self.pos..self.buf.len()]]
+var got=have
+loop{
+match self.read_raw(){
+ok(more)=>{
+if more.is_empty(){
+self.buf=Bytes.join_all(parts)
+self.pos=0
+return ok(false)
+}
+parts.push(more)
+got+=more.len()
+if got>=min{
+self.buf=Bytes.join_all(parts)
+self.pos=0
+return ok(true)
+}
+}
+err(e)=>{
+self.buf=Bytes.join_all(parts)
+self.pos=0
+return err(e)
+}
+}
+}
+}
+// The HTTP head up to the empty line (not included).
+fn read_head(mut self)->Res[Str,ws.Err]!net{
+let end="\r\n\r\n".to_bytes()
+loop{
+let n=self.buf.len()-self.pos
+match self.buf[self.pos..self.buf.len()].find(end,0){
+some(i)=>{
+if i>16384{
+return err(ws.Err.Handshake("the HTTP head is longer than 16 KiB"))
+}
+let text=self.buf[self.pos..self.pos+i].text()
+self.pos+=i+4
+return match text{
+some(t)=>ok(t)
+none=>err(ws.Err.Handshake("the HTTP head is not UTF-8"))
+}
+}
+none=>{}
+}
+if n>16384{
+return err(ws.Err.Handshake("the HTTP head is longer than 16 KiB"))
+}
+if not self.fill(n+1)?{
+return err(ws.Err.Handshake("the connection closed inside the HTTP head"))
+}
+}
+}
+// ---- frames in
+// The next frame: `none` when the peer closed between frames.
+fn next_frame(mut self)->Res[Opt[ws.Frame],ws.Err]!net{
+loop{
+let h=ws.header(self.buf,self.pos,self.server,self.max)?
+match h{
+some(h)=>{
+if not self.fill(h.size+h.len)?{
+return err(ws.Err.Protocol("the connection ended inside a frame"))
+}
+let from=self.pos+h.size
+let body=self.buf[from..from+h.len]
+self.pos=from+h.len
+return ok(some(ws.Frame{fin:h.fin,op:h.op,payload:if self.server{ws.xor_mask(body,h.key)}else{body}}))
+}
+none=>{
+let n=self.buf.len()-self.pos
+if not self.fill(n+1)?{
+if n==0{
+return ok(none)
+}
+return err(ws.Err.Protocol("the connection ended inside a frame"))
+}
+}
+}
+}
+}
+/// The next message or control frame. A ping is answered before it is returned; a close is answered and the connection
+/// closed (the next call fails with `Closed`). A peer that breaks the rules gets a close frame with 1002, 1007 or 1009 and
+/// the error is returned. Never traps, whatever the peer sends.
+pub fn recv(mut self)->Res[ws.Msg,ws.Err]!net{
+loop{
+if self.dead{
+return err(ws.Err.Closed)
+}
+match self.next_frame(){
+ok(some(f))=>{
+match self.asm.push(f){
+ok(some(m))=>{
+return self.answer(m)
+}
+ok(none)=>{}
+err(e)=>{
+return self.fail(e)
+}
+}
+}
+ok(none)=>{
+self.finish()
+return err(ws.Err.Closed)
+}
+err(e)=>{
+return match e{
+ws.Err.Protocol(_)=>self.fail(e)
+ws.Err.TooBig=>self.fail(e)
+ws.Err.BadText=>self.fail(e)
+ws.Err.Net(net.Err.Reset)=>{
+self.finish()
+err(ws.Err.Closed)
+}
+_=>err(e)
+}
+}
+}
+}
+}
+fn answer(mut self,m:ws.Msg)->Res[ws.Msg,ws.Err]!net{
+match m{
+ws.Msg.Ping(p)=>{
+if not self.sent_close{
+let _w=self.write_frame(true,10,p)
+}
+}
+ws.Msg.Close(code,_why)=>{
+if not self.sent_close{
+let _w=self.write_frame(true,8,if code==1005{Bytes.of([])}else{Bytes.of([code>>8,code&255])})
+self.sent_close=true
+}
+self.finish()
+}
+_=>{}
+}
+ok(m)
+}
+// A broken peer: close with the code its fault asks for.
+fn fail(mut self,e:ws.Err)->Res[ws.Msg,ws.Err]!net{
+let code=match e{
+ws.Err.TooBig=>1009
+ws.Err.BadText=>1007
+_=>1002
+}
+if not self.sent_close{
+let _w=self.write_frame(true,8,Bytes.of([code>>8,code&255]))
+self.sent_close=true
+}
+self.finish()
+err(e)
+}
+// Ends the connection: the write side, what the peer still sends (briefly: closing with unread data resets the connection
+// and the peer may lose our last frame), then the socket.
+fn finish(mut self)!net{
+if self.dead{
+return
+}
+self.dead=true
+match self.t{
+some(t)=>{
+var x=t
+x.close()
+}
+none=>{
+self.c.shutdown()
+let quick=self.c.with_timeout(500)
+var left=64
+while left>0{
+left-=1
+match quick.read_bytes(){
+ok(b)=>{
+if b.is_empty(){
+left=0
+}
+}
+err(_)=>{
+left=0
+}
+}
+}
+self.c.close()
+}
+}
+}
+// ---- frames out
+fn write_frame(mut self,fin:Bool,op:Int,payload:Bytes)->Res[(),ws.Err]!net{
+if self.dead{
+return err(ws.Err.Closed)
+}
+let key=if self.server{none}else{some(net.sys_random(4))}
+self.write_raw(ws.encode_frame(fin,op,payload,key))
+}
+fn write_message(mut self,op:Int,data:Bytes)->Res[(),ws.Err]!net{
+if self.sent_close{
+return err(ws.Err.Closed)
+}
+let n=data.len()
+if self.fragment<=0 or n<=self.fragment{
+return self.write_frame(true,op,data)
+}
+var at=0
+var first=true
+while at<n{
+let end=if at+self.fragment<n{at+self.fragment}else{n}
+self.write_frame(end==n,if first{op}else{0},data[at..end])?
+first=false
+at=end
+}
+ok(())
+}
+/// Sends a text message.
+pub fn send_text(mut self,text:Str)->Res[(),ws.Err]!net{
+self.write_message(1,text.to_bytes())
+}
+/// Sends a binary message.
+pub fn send_binary(mut self,data:Bytes)->Res[(),ws.Err]!net{
+self.write_message(2,data)
+}
+/// Sends one message as these frames (the first carries the type, the rest are continuations); the parts of a text
+/// must join to UTF-8, and may split a character.
+pub fn send_fragments(mut self,binary:Bool,parts:List[Bytes])->Res[(),ws.Err]!net{
+if self.sent_close{
+return err(ws.Err.Closed)
+}
+if parts.is_empty(){
+return self.write_frame(true,if binary{2}else{1},Bytes.of([]))
+}
+for i in 0..parts.len(){
+self.write_frame(i==parts.len()-1,if i==0{if binary{2}else{1}}else{0},parts[i])?
+}
+ok(())
+}
+/// Sends a ping (up to 125 bytes); the peer's pong comes from `recv`.
+pub fn ping(mut self,data:Bytes)->Res[(),ws.Err]!net{
+if data.len()>125{
+return err(ws.Err.Protocol("a ping of more than 125 bytes"))
+}
+if self.sent_close{
+return err(ws.Err.Closed)
+}
+self.write_frame(true,9,data)
+}
+/// Sends an unasked pong (up to 125 bytes).
+pub fn pong(mut self,data:Bytes)->Res[(),ws.Err]!net{
+if data.len()>125{
+return err(ws.Err.Protocol("a pong of more than 125 bytes"))
+}
+if self.sent_close{
+return err(ws.Err.Closed)
+}
+self.write_frame(true,10,data)
+}
+/// Closes with the close handshake: sends `code` (1000 for a normal end; 1005 sends none) and `reason` (up to 123 bytes),
+/// reads until the peer's close arrives (messages that come first are dropped; at most the time limit of the connection,
+/// 5 seconds when there is none) and closes the socket. `Err(Protocol)` when the code or the reason cannot be sent.
+pub fn close(mut self,code:Int,reason:Str)->Res[(),ws.Err]!net{
+if self.dead{
+return ok(())
+}
+if code!=1005 and not ws.valid_close(code){
+return err(ws.Err.Protocol("the close code {code} may not be sent"))
+}
+if reason.byte_len()>123 or(code==1005 and reason!=""){
+return err(ws.Err.Protocol("a close reason of more than 123 bytes, or one with no code"))
+}
+if not self.sent_close{
+let body=if code==1005{Bytes.of([])}else{Bytes.of([code>>8,code&255]).plus(reason.to_bytes())}
+self.write_frame(true,8,body)?
+self.sent_close=true
+}
+if self.limit==0{
+self.set_limit(5000)
+}
+loop{
+match self.recv(){
+ok(ws.Msg.Close(_c,_r))=>break
+ok(_)=>{}
+err(_)=>break
+}
+}
+self.finish()
+ok(())
+}
+/// Closes the socket at once, with no close handshake.
+pub fn abort(mut self)!net{
+self.finish()
+}
+}
+// ------------------------------------------------------------------ client
+/// Connects to a `ws://` or `wss://` URL with the default options.
+pub fn connect(target:Str)->Res[ws.Conn,ws.Err]!net{
+ws.connect_with(target,ws.options())
+}
+/// `connect` with options (subprotocols, headers, origin, limits, how `wss` is checked).
+pub fn connect_with(target:Str,o:ws.Options)->Res[ws.Conn,ws.Err]!net{
+let u=match url.parse(target){
+ok(u)=>u
+err(why)=>return err(ws.Err.Url(why))
+}
+let secure=u.scheme=="wss"
+if u.scheme!="ws"and not secure{
+return err(ws.Err.Url("only ws and wss are supported, not {u.scheme}"))
+}
+for p in o.protocols{
+if not ws.is_token(p){
+return err(ws.Err.Url("the subprotocol `{p}` is not a token"))
+}
+}
+for(k,v)in o.headers{
+if not ws.is_token(k)or not ws.clean(v){
+return err(ws.Err.Url("the header `{k}` cannot be sent"))
+}
+}
+if not ws.clean(o.origin){
+return err(ws.Err.Url("the origin cannot be sent"))
+}
+if u.host==""or not ws.clean(u.host)or not ws.clean(u.target()){
+return err(ws.Err.Url("no host, or a target with a line end"))
+}
+let host=if u.port==(if secure{443}else{80}){u.authority()}else{"{u.authority()}:{u.port}"}
+let conn=net.connect_within(u.host,u.port,o.timeout)?.with_timeout(o.timeout)
+var t:Opt[tls.Conn]=none
+if secure and not conn.faked(){
+var to=o.tls
+if to.alpn.is_empty(){
+to.alpn=["http/1.1"]
+}
+match tls.client(conn,u.host,to){
+ok(x)=>{
+t=some(x)
+}
+err(e)=>{
+conn.close()
+return err(ws.Err.Tls(e))
+}
+}
+}
+var w=ws.new_conn(conn,t,false,o)
+match w.client_handshake(host,u.target(),o){
+ok(_)=>ok(w)
+err(e)=>{
+w.finish()
+err(e)
+}
+}
+}
+impl ws.Conn{
+fn client_handshake(mut self,host:Str,target:Str,o:ws.Options)->Res[(),ws.Err]!net{
+let key=base64.encode_bytes(net.sys_random(16),false)
+var lines=["GET {target} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n"]
+if not o.protocols.is_empty(){
+lines.push("Sec-WebSocket-Protocol: {o.protocols.join(", ")}\r\n")
+}
+if o.origin!=""{
+lines.push("Origin: {o.origin}\r\n")
+}
+for(k,v)in o.headers{
+lines.push("{k}: {v}\r\n")
+}
+lines.push("\r\n")
+self.write_raw(Str.join_all(lines).to_bytes())?
+let head=self.read_head()?
+let(first,headers)=match ws.parse_head(head){
+ok(x)=>x
+err(why)=>return err(ws.Err.Handshake(why))
+}
+let words=first.split(" ")
+if words.len()<2 or words[0]!="HTTP/1.1"{
+return err(ws.Err.Handshake("the answer `{first}` is not HTTP/1.1"))
+}
+if words[1]!="101"{
+return err(ws.Err.Handshake("the server answered `{first}`, not 101"))
+}
+if not ws.items(headers,"Upgrade",true).contains("websocket")or not ws.items(headers,"Connection",true).contains("upgrade"){
+return err(ws.Err.Handshake("the answer does not say Upgrade: websocket"))
+}
+if ws.count_header(headers,"Sec-WebSocket-Accept")!=1 or ws.find_header(headers,"Sec-WebSocket-Accept").unwrap_or("")!=ws.accept_key(key){
+return err(ws.Err.Handshake("Sec-WebSocket-Accept is missing or wrong"))
+}
+if ws.count_header(headers,"Sec-WebSocket-Extensions")>0{
+return err(ws.Err.Handshake("the server chose an extension that was not offered"))
+}
+let sub=ws.find_header(headers,"Sec-WebSocket-Protocol").unwrap_or("")
+if sub!=""and not o.protocols.contains(sub){
+return err(ws.Err.Handshake("the server chose the subprotocol `{sub}`, which was not offered"))
+}
+self.sub=sub
+ok(())
+}
+}
+// ------------------------------------------------------------------ server
+/// Takes the HTTP request on `c` (nothing read from it yet) and, when it asks for a WebSocket, answers it and returns the
+/// connection; else it is answered with an error status, closed, and `Err(Handshake)` says why.
+pub fn accept(c:net.Conn,o:ws.Options)->Res[ws.Conn,ws.Err]!net{
+ws.upgrade(c,none,o)
+}
+/// `accept` on a TLS connection made here with the certificate of `id`.
+pub fn accept_tls(c:net.Conn,id:tls.Identity,o:ws.Options)->Res[ws.Conn,ws.Err]!net{
+ws.upgrade(c,some(id),o)
+}
+fn upgrade(c:net.Conn,id:Opt[tls.Identity],o:ws.Options)->Res[ws.Conn,ws.Err]!net{
+let quick=c.with_timeout(o.handshake_ms)
+var t:Opt[tls.Conn]=none
+match id{
+some(i)=>{
+match tls.accept(quick,i){
+ok(x)=>{
+t=some(x)
+}
+err(e)=>{
+c.close()
+return err(ws.Err.Tls(e))
+}
+}
+}
+none=>{}
+}
+var w=ws.new_conn(quick,t,true,o)
+match w.server_handshake(o){
+ok(_)=>{
+w.set_limit(o.timeout)
+ok(w)
+}
+err(e)=>{
+w.finish()
+err(e)
+}
+}
+}
+impl ws.Conn{
+fn refuse(mut self,status:Str,why:Str,extra:Str)->Res[(),ws.Err]!net{
+let body=why+"\n"
+let _w=self.write_raw("HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {body.byte_len()}\r\nConnection: close\r\n{extra}\r\n{body}".to_bytes())
+err(ws.Err.Handshake(why))
+}
+fn server_handshake(mut self,o:ws.Options)->Res[(),ws.Err]!net{
+let head=match self.read_head(){
+ok(h)=>h
+err(ws.Err.Handshake(why))=>return self.refuse("400 Bad Request",why,"")
+err(e)=>return err(e)
+}
+let(first,headers)=match ws.parse_head(head){
+ok(x)=>x
+err(why)=>return self.refuse("400 Bad Request",why,"")
+}
+let words=first.split(" ")
+if words.len()!=3 or words[2]!="HTTP/1.1"{
+return self.refuse("400 Bad Request","the request line `{first}` is not `GET target HTTP/1.1`","")
+}
+if words[0]!="GET"{
+return self.refuse("405 Method Not Allowed","WebSocket needs GET","Allow: GET\r\n")
+}
+if not ws.items(headers,"Upgrade",true).contains("websocket")or not ws.items(headers,"Connection",true).contains("upgrade"){
+return self.refuse("400 Bad Request","not a WebSocket request: Upgrade: websocket and Connection: Upgrade are needed","")
+}
+if ws.count_header(headers,"Sec-WebSocket-Version")!=1 or ws.find_header(headers,"Sec-WebSocket-Version").unwrap_or("")!="13"{
+return self.refuse("426 Upgrade Required","only WebSocket version 13 is spoken","Sec-WebSocket-Version: 13\r\n")
+}
+let key=ws.find_header(headers,"Sec-WebSocket-Key").unwrap_or("")
+let raw=base64.decode_bytes(key)
+let good=ws.count_header(headers,"Sec-WebSocket-Key")==1 and(match raw{
+ok(b)=>b.len()==16
+err(_)=>false
+})
+if not good{
+return self.refuse("400 Bad Request","Sec-WebSocket-Key is missing or is not 16 bytes in base 64","")
+}
+match ws.find_header(headers,"Origin"){
+some(origin)=>{
+if not o.origins.is_empty()and not o.origins.contains(origin){
+return self.refuse("403 Forbidden","the origin `{origin}` is not accepted","")
+}
+}
+none=>{}
+}
+var pick=""
+for p in ws.items(headers,"Sec-WebSocket-Protocol",false){
+if pick==""and o.protocols.contains(p){
+pick=p
+}
+}
+let answer="HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {ws.accept_key(key)}\r\n{if pick==""{""}else{"Sec-WebSocket-Protocol: {pick}\r\n"}}\r\n"
+self.write_raw(answer.to_bytes())?
+self.sub=pick
+self.target=words[1]
+self.headers=headers
+ok(())
+}
+}
+/// A listening WebSocket server.
+pub struct Server{
+priv l:net.Listener
+priv id:Opt[tls.Identity]
+priv o:ws.Options
+}
+/// Listens on `host` (`""`: every interface) and `port` (0: any free port).
+pub fn listen(host:Str,port:Int)->Res[ws.Server,ws.Err]!net{
+ok(ws.Server{l:net.listen(host,port)?,id:none,o:ws.options()})
+}
+/// `listen` for `wss`: each connection is TLS with the certificate and key of `id`.
+pub fn listen_tls(host:Str,port:Int,id:tls.Identity)->Res[ws.Server,ws.Err]!net{
+ok(ws.Server{l:net.listen(host,port)?,id:some(id),o:ws.options()})
+}
+impl ws.Server{
+pub fn port(self)->Int!net{
+self.l.port()
+}
+/// The server with these options (subprotocols, origins, limits).
+pub fn with_options(self,o:ws.Options)->ws.Server{
+ws.Server{l:self.l,id:self.id,o:o}
+}
+/// Accepting failing with `Net(Timeout)` after `ms` milliseconds without a connection (0: no limit).
+pub fn with_timeout(self,ms:Int)->ws.Server{
+ws.Server{l:self.l.with_timeout(ms),id:self.id,o:self.o}
+}
+/// The next connection, upgraded. A client that does not ask for a WebSocket is answered with an error status and
+/// gives `Err(Handshake)`; call `accept` again. The handshake blocks this call (at most `handshake_ms`): `serve` does it
+/// in a task per connection.
+pub fn accept(self)->Res[ws.Conn,ws.Err]!net{
+let c=self.l.accept()?
+ws.upgrade(c,self.id,self.o)
+}
+/// Runs `handler` for each upgraded connection, in a task of its own, until accepting fails; then waits for the
+/// handlers. The handler closes its connection (`close` or `abort`).
+pub fn serve[e](self,handler:|ws.Conn|->()!e)->ws.Err!net!async!e{
+task.scope(|s|{
+loop{
+match self.l.accept(){
+ok(c)=>{
+s.spawn(||ws.handle(c,self.id,self.o,handler))
+}
+err(x)=>return ws.Err.Net(x)
+}
+}
+})
+}
+pub fn close(self)!net{
+self.l.close()
+}
+}
+fn handle[e](c:net.Conn,id:Opt[tls.Identity],o:ws.Options,handler:|ws.Conn|->()!e)!net!e{
+match ws.upgrade(c,id,o){
+ok(w)=>{
+handler(w)
+}
+err(_)=>{}
+}
+}
