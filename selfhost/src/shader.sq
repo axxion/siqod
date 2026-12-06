@@ -18,7 +18,7 @@ pub fn stages()->List[Str]{
 }
 // The types of `std.gpu` a shader may hold.
 fn gpu_types()->List[Str]{
-["Vec2","Vec3","Vec4","Mat4","VertexIn","VertexOut","FragIn","FragOut","ComputeIn","Store","Binds"]
+["Vec2","Vec3","Vec4","Mat4","VertexIn","VertexOut","FragIn","FragOut","ComputeIn","Store","Binds","Uniform","Storage"]
 }
 // The functions of `std.gpu` a shader may call (the shader forms of the library).
 fn gpu_fns()->List[Str]{
@@ -86,6 +86,11 @@ some(m)=>m=="gpu"
 none=>false
 }
 if lib{
+for x in args{
+if not self.ty_ok(x,depth+1){
+return false
+}
+}
 return gpu_types().contains(short(a.name))
 }
 if not a.generics.is_empty()or depth>6{
@@ -664,17 +669,94 @@ none=>false
 _=>false
 }
 }
+// Whether `t` is the `std.gpu` type `name` with a block layout that a uniform or storage buffer can hold, `gpu.Uniform[T]` or `gpu.Storage[T]`.
+fn resource_ok(self,t:types.Ty,name:Str)->Bool{
+match t{
+TAdt(_,args)=>{
+if not self.type_is(t,name)or args.len()!=1{
+return false
+}
+shaderir.block_layout(self.ck,args[0]).is_some()
+}
+_=>false
+}
+}
+// Whether `t` is a struct whose fields all carry `@location(n)` or a `@builtin` of the stage's input or output, with the types those take.
+fn io_struct(self,t:types.Ty,stage:Str,input:Bool)->Bool{
+let fs=match shaderir.user_fields(self.ck,t){
+some(x)=>x
+none=>return false
+}
+let tys=match shaderir.user_field_types(self.ck,t){
+some(x)=>x
+none=>return false
+}
+if fs.is_empty()or fs.len()!=tys.len(){
+return false
+}
+var pos=0
+for k in 0..fs.len(){
+let a=shaderir.io_attr(fs[k].attrs)
+let code=shaderir.block_member(self.ck,tys[k])
+if a.0=="location"{
+if a.1<0 or code==2 or code<1 or code>5{
+return false
+}
+}else if a.0=="builtin:position"and stage=="vertex"and not input{
+if code!=5{
+return false
+}
+pos+=1
+}else if a.0=="builtin:vertex_index"and stage=="vertex"and input{
+if code!=2{
+return false
+}
+}else if a.0=="builtin:instance_index"and stage=="vertex"and input{
+if code!=2{
+return false
+}
+}else if a.0=="builtin:frag_coord"and stage=="fragment"and input{
+if code!=5{
+return false
+}
+}else if a.0=="builtin:front_facing"and stage=="fragment"and input{
+match tys[k]{
+TBool=>{}
+_=>return false
+}
+}else{
+return false
+}
+}
+stage!="vertex"or input or pos==1
+}
 fn entry_shape(mut self,f:ast.FnDecl,sig:tyctx.FnSig,stage:Str){
 let input=if stage=="vertex"{"VertexIn"}else if stage=="fragment"{"FragIn"}else{"ComputeIn"}
-var ok=sig.params.len()==2 and self.type_is(sig.params[0].ty,input)and self.type_is(sig.params[1].ty,"Binds")
-if ok{
+var ok=false
 if stage=="compute"{
+ok=sig.params.len()==2 and self.type_is(sig.params[0].ty,input)and self.type_is(sig.params[1].ty,"Binds")
+if ok{
 match sig.ret{
 TBuiltin(_,ts)=>ok=ts.len()==1 and self.type_is(ts[0],"Store")
 _=>ok=false
 }
+}
 }else{
-ok=self.type_is(sig.ret,if stage=="vertex"{"VertexOut"}else{"FragOut"})
+// A stage input (`gpu.VertexIn`, `gpu.FragIn`, or a struct of `@location` and `@builtin` fields), then the resources: `gpu.Binds`, or `@group(g) @binding(b)`
+// parameters of `gpu.Uniform[T]` and `gpu.Storage[T]`; the result `gpu.VertexOut`, `gpu.FragOut` or a struct of `@location` fields.
+ok=sig.params.len()>=1 and(self.type_is(sig.params[0].ty,input)or self.io_struct(sig.params[0].ty,stage,true))
+for k in 1..sig.params.len(){
+let t=sig.params[k].ty
+if self.type_is(t,"Binds"){
+continue
+}
+let at=if k<f.params.len(){shaderir.bind_attr(f.params[k].attrs)}else{(-1,-1)}
+if at.0<0 or at.1<0 or not(self.resource_ok(t,"Uniform")or self.resource_ok(t,"Storage")){
+ok=false
+}
+}
+if ok{
+ok=self.type_is(sig.ret,if stage=="vertex"{"VertexOut"}else{"FragOut"})or self.io_struct(sig.ret,stage,false)
 }
 }
 if not ok{

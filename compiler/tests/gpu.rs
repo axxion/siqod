@@ -46,6 +46,12 @@ fn the_soft_device_obeys_its_rules() {
     run_tests("src/soft_tests.sq", "gpu-soft");
 }
 
+/// 5.9g2d2: the typed shaders (`@location` structs, `gpu.Uniform[T]`, `gpu.Storage[T]`) draw on `gpu.soft` the pixels worked out by hand.
+#[test]
+fn the_typed_shader_interface_draws_what_the_buffers_say_on_the_soft_device() {
+    run_tests("src/typed_tests.sq", "gpu-typed");
+}
+
 #[test]
 fn blending_sampling_formats_and_targets_obey_their_rules() {
     run_tests("src/soft3_tests.sq", "gpu-soft3");
@@ -401,7 +407,127 @@ fn the_validator_refuses_damaged_modules() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 5.9g2d2, the oracle: Khronos' `spirv-val` accepts every module of the corpus (all 38 goldens, SPIR-V 1.3 under Vulkan 1.1's rules, and under the plain 1.3
+/// 5.9g2d2: the blocks of `gpu.Uniform[T]` and `gpu.Storage[T]` (std140 and std430 layouts, access chains into structs) are checked by the validator: damaged copies of
+/// the typed vertex module (a uniform block of five members and a storage block of structs) are refused, each for its reason, and the intact module passes.
+#[test]
+fn the_validator_refuses_damaged_blocks() {
+    let dir = common::scratch("gpu-spirv-blocks");
+    std::fs::create_dir_all(&dir).unwrap();
+    let gold = common::root().join("compiler/tests/gpu/spirv");
+    let vs = words_of(&std::fs::read(gold.join("gpu_tests.typed.tvs.spv")).unwrap());
+    let (s, text) = validate(&dir, "ok.spv", &bytes_of(&vs));
+    assert_eq!(s, 0, "{text}");
+    let ins = instructions(&vs);
+    let refuse = |name: &str, w: &[u32], want: &str| {
+        let (status, text) = validate(&dir, name, &bytes_of(w));
+        assert!(status != 0 && text.contains(want), "{name}: expected `{want}`, got status {status}: {text}");
+    };
+    // An Offset removed (OpMemberDecorate struct member 35 offset).
+    let off: Vec<_> = ins.iter().filter(|i| i.1 == 72 && vs[i.0 + 3] == 35).collect();
+    assert!(off.len() >= 7, "{}", off.len());
+    let mut m = vs.clone();
+    m.drain(off[1].0..off[1].0 + off[1].2);
+    refuse("no_offset.spv", &m, "has no Offset");
+    // The `vec2` at byte 24 moved to 20: not 8-aligned.
+    let at24 = off.iter().find(|i| vs[i.0 + 4] == 24).unwrap();
+    let mut m = vs.clone();
+    m[at24.0 + 4] = 20;
+    refuse("misaligned.spv", &m, "does not allow");
+    // An offset that is not above the one before it.
+    let at16 = off.iter().find(|i| vs[i.0 + 4] == 16).unwrap();
+    let mut m = vs.clone();
+    m[at16.0 + 4] = 0;
+    refuse("order.spv", &m, "not above");
+    // The stride of the array (OpDecorate id ArrayStride) removed, once for the matrix rows and once for the runtime array of items.
+    let strides: Vec<_> = ins.iter().filter(|i| i.1 == 71 && vs[i.0 + 2] == 6).collect();
+    assert_eq!(strides.len(), 2);
+    for (k, st) in strides.iter().enumerate() {
+        let mut m = vs.clone();
+        m.drain(st.0..st.0 + st.2);
+        refuse(&format!("stride{k}.spv"), &m, "no ArrayStride");
+    }
+    // The block without its Block decoration is a buffer variable that points at a struct without Block.
+    let blocks: Vec<_> = ins.iter().filter(|i| i.1 == 71 && vs[i.0 + 2] == 2).collect();
+    assert_eq!(blocks.len(), 2);
+    let mut m = vs.clone();
+    m.drain(blocks[1].0..blocks[1].0 + blocks[1].2);
+    refuse("no_block.spv", &m, "without Block");
+    // A uniform block without its binding.
+    let binds: Vec<_> = ins.iter().filter(|i| i.1 == 71 && vs[i.0 + 2] == 33).collect();
+    let mut m = vs.clone();
+    m.drain(binds[0].0..binds[0].0 + binds[0].2);
+    refuse("no_binding.spv", &m, "DescriptorSet or Binding");
+    // An access chain that indexes a struct by something that is not a member constant: the member index replaced by the id of the variable's own pointer type.
+    let chain = ins.iter().find(|i| i.1 == 65 && i.2 == 6).unwrap();
+    let mut m = vs.clone();
+    m[chain.0 + 4] = vs[chain.0 + 1];
+    refuse("chain.spv", &m, "access chain");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 5.9g2d2: what the checker says of a typed entry point that is not one: a resource without `@group` and `@binding`, a block of a type a block cannot hold, a stage
+/// struct with a field that has no attribute, a vertex output without `@builtin(position)`; and the typed forms that are right pass.
+#[test]
+fn the_checker_refuses_malformed_typed_entry_points_and_accepts_the_right_ones() {
+    let dir = package("gpu-typed-diag");
+    let head = "struct P { k: F32, v: gpu.Vec4 }
+struct Bad { ok: Bool }
+struct VI { @location(0) p: gpu.Vec4 }
+struct VO { @builtin(position) pos: gpu.Vec4, @location(0) c: gpu.Vec4 }
+struct FI { @location(0) c: gpu.Vec4 }
+struct FO { @location(0) c: gpu.Vec4 }
+struct Loose { @location(0) c: gpu.Vec4, d: gpu.Vec4 }
+struct NoPos { @location(0) c: gpu.Vec4 }
+";
+    let check = |tag: &str, body: &str| -> (i32, String) {
+        let file = format!("src/{tag}.sq");
+        std::fs::write(dir.join(&file), format!("{head}{body}
+")).unwrap();
+        let o = common::siq_in(&dir, &["check", &file]);
+        (o.status, format!("{}{}", o.stdout, o.stderr))
+    };
+    let (s, t) = check("right", "@shader(vertex)
+fn vs(i: VI, @group(0) @binding(0) u: gpu.Uniform[P], @group(1) @binding(2) s: gpu.Storage[P]) -> VO {
+    VO { pos: i.p + u.value.v + s.items[0].v, c: i.p }
+}
+@shader(fragment)
+fn fs(f: FI, @group(0) @binding(0) u: gpu.Uniform[P]) -> FO {
+    FO { c: f.c * u.value.v }
+}");
+    assert_eq!((s, t.trim()), (0, "ok"), "{t}");
+    let (s, t) = check("nobind", "@shader(fragment)
+fn fs(f: FI, u: gpu.Uniform[P]) -> FO {
+    FO { c: f.c }
+}");
+    assert!(s != 0 && t.contains("E0498"), "{t}");
+    let (s, t) = check("badblock", "@shader(fragment)
+fn fs(f: FI, @group(0) @binding(0) u: gpu.Uniform[Bad]) -> FO {
+    FO { c: f.c }
+}");
+    assert!(s != 0 && t.contains("E0498"), "{t}");
+    let (s, t) = check("intloc", "struct IL { @location(0) n: Int }\n@shader(fragment)\nfn fs(f: IL) -> FO {\n    FO { c: gpu.v4(0.0, 0.0, 0.0, 1.0) }\n}");
+    assert!(s != 0 && t.contains("E0498"), "{t}");
+    let (s, t) = check("typo", "struct TY { @loction(0) c: gpu.Vec4 }\n@shader(fragment)\nfn fs(f: TY) -> FO {\n    FO { c: f.c }\n}");
+    assert!(s != 0 && t.contains("E0207") && t.contains("loction"), "{t}");
+    let (s, t) = check("loose", "@shader(fragment)
+fn fs(f: Loose) -> FO {
+    FO { c: f.c }
+}");
+    assert!(s != 0 && t.contains("E0498"), "{t}");
+    let (s, t) = check("nopos", "@shader(vertex)
+fn vs(i: VI) -> NoPos {
+    NoPos { c: i.p }
+}");
+    assert!(s != 0 && t.contains("E0498"), "{t}");
+    let (s, t) = check("noloc", "@shader(vertex)
+fn vs(i: VI, @group(0) @binding(0) u: gpu.Uniform[P]) -> gpu.FragOut {
+    gpu.color(i.p)
+}");
+    assert!(s != 0 && t.contains("E0498"), "{t}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 5.9g2d2, the oracle: Khronos' `spirv-val` accepts every module of the corpus (all 40 goldens, SPIR-V 1.3 under Vulkan 1.1's rules, and under the plain 1.3
 /// rules). The tool is not part of the compiler: where it is not installed (Windows, macOS; Linux: `apt install spirv-tools`) the test says so and passes. The
 /// Linux run is part of the documented check (`docs/tasks.md`, 5.9g2d2).
 #[test]
@@ -414,7 +540,7 @@ fn spirv_val_accepts_every_golden_module_where_it_is_installed() {
     let gold = common::root().join("compiler/tests/gpu/spirv");
     let mut names: Vec<String> = std::fs::read_dir(&gold).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
     names.sort();
-    assert!(names.len() >= 38, "{names:?}");
+    assert!(names.len() >= 40, "{names:?}");
     for n in &names {
         for env in ["vulkan1.1", "spv1.3"] {
             let o = Command::new(&tool).arg("--target-env").arg(env).arg(gold.join(n)).output().unwrap();

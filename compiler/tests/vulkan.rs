@@ -55,6 +55,10 @@ fn a_vulkan_device_opens_and_its_queue_works_or_the_machine_has_none() {
         assert!(out.starts_with("device: "), "{out}");
         assert!(!out.contains("VUID-") && !out.contains("Validation Error") && !out.contains("Validation Warning"), "the validation layer says: {out}");
         assert!(out.contains("queue ok\n") && out.ends_with("compare ok\nclosed\n"), "{out}");
+        // The typed interface (5.9g2d2: `@location` structs, a uniform block and a storage block) ran on both devices.
+        for name in ["typed n=0 32x32:", "typed n=1 32x32:"] {
+            assert!(out.lines().any(|l| l.starts_with(name) && l.contains("2 of 2 probe pixels drawn")), "{name} missing: {out}");
+        }
         // The scenes with textures, shadows and mip levels (`scenes2.sq`) ran too, each with its figures.
         for name in ["sampling:", "formats:", "shadow:", "mip_chain:", "mip_explicit:", "mip_trilinear:", "mip_affine:", "deriv:", "mip_formats:"] {
             assert!(out.lines().any(|l| l.starts_with(name)), "{name} missing: {out}");

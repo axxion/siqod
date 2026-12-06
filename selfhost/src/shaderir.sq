@@ -81,6 +81,9 @@ pub const LCOND=61
 pub const LNEXT=62
 pub const LEND=63
 pub const KILLIF=64
+// A read of a uniform or storage block (`gpu.Uniform[T]`, `gpu.Storage[T]`): group `i`, binding `j`, element `a` (storage only), member `b` of the element
+// and the scalar `c` of that member (the component of a vector, `4 row + column` of a matrix).
+pub const BLOAD=65
 // The classes of an input: where a value comes from.
 pub const IN_VERTEX=0
 pub const IN_INSTANCE=1
@@ -109,6 +112,16 @@ pub name:Str
 pub stage:Str
 pub wg:List[Int]
 pub ins:List[Ins]
+// The uniform and storage blocks the entry point reads.
+pub blocks:List[Block]
+}
+// A block of the interface: the element (the whole block of a uniform buffer, one item of a storage buffer's array) is a struct whose members are `F32` (1), `Int` (2),
+// `Vec2` (3), `Vec3` (4), `Vec4` (5) or `Mat4` (6), laid out as GLSL's std140 (uniform) and std430 (storage) have them.
+pub struct Block{
+pub g:Int
+pub b:Int
+pub uniform:Bool
+pub members:List[Int]
 }
 // A value of the source program as a tree of scalars.
 enum Sh{
@@ -135,6 +148,9 @@ lmap:Map[Int,Int]
 selfv:Sh
 a_vec4:Int
 a_mat4:Int
+blocks:List[Block]
+// The element type of each storage block, by the index of the block.
+blk_types:List[types.Ty]
 memo:Map[Int,Sh]
 found:List[diag.Diag]
 depth:Int
@@ -1699,6 +1715,15 @@ if args.len()!=1{
 return self.fail(e.span,"this index")
 }
 let ix=self.expr(args[0])
+match b{
+Special(m)=>{
+if m>=100{
+let iv=self.leaf(ix,e.span)
+return self.item_at(m-100,iv)
+}
+}
+_=>{}
+}
 let n=match self.const_int(ix){
 some(v)=>v
 none=>{
@@ -2174,6 +2199,92 @@ fn sampled(mut self,mode:Int,g:Int,tex:Int,smp:Int,args:List[Int])->Sh{
 let s=self.put(SAMPLE,KV,g,tex,smp,mode,0,0.0,args)
 self.v4(Sh.Agg([Sh.Leaf(self.put(COMP,KF,s,0,0,0,0,0.0,[])),Sh.Leaf(self.put(COMP,KF,s,0,0,1,0,0.0,[])),Sh.Leaf(self.put(COMP,KF,s,0,0,2,0,0.0,[])),Sh.Leaf(self.put(COMP,KF,s,0,0,3,0,0.0,[]))]))
 }
+// A struct of `@location` and `@builtin` fields as the stage's input: each field is read from where its attribute says.
+fn io_input(mut self,t:types.Ty,stage:Str)->Sh{
+let fs=user_fields(self.ck,t).unwrap_or([])
+let tys=user_field_types(self.ck,t).unwrap_or([])
+var out:List[Sh]=[]
+for k in 0..fs.len(){
+let a=io_attr(fs[k].attrs)
+let code=block_member(self.ck,tys[k])
+var v=zero()
+if a.0=="location"{
+let cls=if stage=="vertex"{IN_ATTR}else{IN_VARYING}
+let n=if code==1{1}else if code==3{2}else if code==4{3}else{4}
+var cs:List[Sh]=[]
+for c in 0..n{
+cs.push(Sh.Leaf(self.input(cls,a.1,c,KF)))
+}
+if code==1{
+v=cs[0]
+}else if code==5{
+v=self.v4(Sh.Agg(cs))
+}else{
+v=Sh.Rec(self.adt_named(if code==3{"gpu.Vec2"}else{"gpu.Vec3"}),cs)
+}
+}else if a.0=="builtin:vertex_index"{
+v=Sh.Leaf(self.input(IN_VERTEX,0,0,KI))
+}else if a.0=="builtin:instance_index"{
+v=Sh.Leaf(self.input(IN_INSTANCE,0,0,KI))
+}else if a.0=="builtin:frag_coord"{
+v=self.v4(Sh.Agg([Sh.Leaf(self.input(IN_COORD,0,0,KF)),Sh.Leaf(self.input(IN_COORD,0,1,KF)),Sh.Leaf(self.input(IN_COORD,0,2,KF)),Sh.Leaf(self.input(IN_COORD,0,3,KF))]))
+}else if a.0=="builtin:front_facing"{
+v=Sh.Leaf(self.input(IN_FRONT,0,0,KB))
+}
+out.push(v)
+}
+Sh.Rec(user_adt(self.ck,t),out)
+}
+fn adt_named(self,n:Str)->Int{
+for ai in 0..self.ck.cx.adts.len(){
+if self.ck.cx.adts[ai].name==n{
+return ai
+}
+}
+0
+}
+// The scalars of member `m` (of kind `code`) of the block `blk`, read at element `ix`.
+fn member_value(mut self,blk:Int,ix:Int,m:Int,code:Int)->Sh{
+let g=self.blocks[blk].g
+let bd=self.blocks[blk].b
+let n=if code==1 or code==2{1}else if code==3{2}else if code==4{3}else if code==5{4}else{16}
+var out:List[Sh]=[]
+for c in 0..n{
+out.push(Sh.Leaf(self.put(BLOAD,if code==2{KI}else{KF},ix,m,c,g,bd,0.0,[])))
+}
+if code==1 or code==2{
+return out[0]
+}
+if code==6{
+return Sh.Rec(self.a_mat4,[Sh.Agg(out)])
+}
+if code==5{
+return self.v4(Sh.Agg(out))
+}
+Sh.Rec(self.adt_named(if code==3{"gpu.Vec2"}else{"gpu.Vec3"}),out)
+}
+// The value of type `t` that the block `blk` holds at element `ix` (a struct of its members, or the one member).
+fn block_value(mut self,blk:Int,ix:Int,t:types.Ty)->Sh{
+let ms=self.blocks[blk].members
+match t{
+TAdt(i,_)=>{
+if user_adt(self.ck,t)>=0{
+var out:List[Sh]=[]
+for m in 0..ms.len(){
+out.push(self.member_value(blk,ix,m,ms[m]))
+}
+return Sh.Rec(i,out)
+}
+}
+_=>{}
+}
+self.member_value(blk,ix,0,ms[0])
+}
+// `items[i]` of a storage parameter: the block `blk` is `100 + blk` in a `Special`, and its element type is in `blk_types`.
+fn item_at(mut self,blk:Int,ix:Int)->Sh{
+let t=self.blk_types[blk]
+self.block_value(blk,ix,t)
+}
 // `f.dpdx(k)`, `f.dpdy(k)`: the derivative of varying `k`.
 fn deriv(mut self,name:Str,vs:List[Sh],span:ast.Span)->Sh{
 let k=match self.const_int(vs[0]){
@@ -2188,6 +2299,144 @@ let x=self.input(IN_VARYING,k,c,KF)
 out.push(Sh.Leaf(self.op1(if name=="dpdx"{DPDX}else{DPDY},KF,x)))
 }
 self.v4(Sh.Agg(out))
+}
+}
+// ---- the typed interface (5.9g2d2): `@location` structs, `gpu.Uniform[T]` and `gpu.Storage[T]` ----
+/// The `@location(n)` (`("location", n)`) or `@builtin(name)` (`("builtin:name", 0)`) of a field, `("", 0)` without.
+pub fn io_attr(attrs:List[ast.Attr])->(Str,Int){
+for a in attrs{
+if a.args.len()==1{
+if a.name.name=="location"{
+match a.args[0].kind{
+IntLit(s)=>return("location",s.parse_int().unwrap_or(-1))
+_=>{}
+}
+}
+if a.name.name=="builtin"{
+match a.args[0].kind{
+Ident(n)=>return("builtin:{n}",0)
+_=>{}
+}
+}
+}
+}
+("",0)
+}
+/// The group and binding of `@group(g) @binding(b)`, -1 for what is missing.
+pub fn bind_attr(attrs:List[ast.Attr])->(Int,Int){
+var g=-1
+var b=-1
+for a in attrs{
+if a.args.len()==1{
+match a.args[0].kind{
+IntLit(s)=>{
+if a.name.name=="group"{
+g=s.parse_int().unwrap_or(-1)
+}
+if a.name.name=="binding"{
+b=s.parse_int().unwrap_or(-1)
+}
+}
+_=>{}
+}
+}
+}
+(g,b)
+}
+fn user_adt(ck:typeck.Ck,t:types.Ty)->Int{
+match t{
+TAdt(i,args)=>{
+let a=ck.cx.adts[i]
+if not a.generics.is_empty()or not args.is_empty(){
+return-1
+}
+match a.item{
+some(it)=>{
+match ck.cx.items[it].origin{
+some(m)=>if stdlink.modules_known().contains(m){-1}else{i}
+none=>i
+}
+}
+none=>-1
+}
+}
+_=>-1
+}
+}
+/// The fields as written (with their attributes) of a struct of the program (not of the library).
+pub fn user_fields(ck:typeck.Ck,t:types.Ty)->Opt[List[ast.Field]]{
+let i=user_adt(ck,t)
+if i<0{
+return none
+}
+match ck.cx.adts[i].item{
+some(it)=>{
+match ck.cx.items[it].kind{
+Struct(sd)=>some(sd.fields)
+_=>none
+}
+}
+none=>none
+}
+}
+/// The types of those fields.
+pub fn user_field_types(ck:typeck.Ck,t:types.Ty)->Opt[List[types.Ty]]{
+let i=user_adt(ck,t)
+if i<0{
+return none
+}
+match ck.cx.adts[i].kind{
+StructKind(fs)=>some(fs.map(|f|f.ty))
+_=>none
+}
+}
+/// The kind of a member of a block: 1 `F32`, 2 `Int`, 3 `Vec2`, 4 `Vec3`, 5 `Vec4`, 6 `Mat4`; 0 for a type a block cannot hold.
+pub fn block_member(ck:typeck.Ck,t:types.Ty)->Int{
+match t{
+TFloat(k)=>if k==types.FloatTy.F32{1}else{0}
+TInt(_)=>2
+TAdt(i,_)=>{
+let n=ck.cx.adts[i].name
+if n=="gpu.Vec2"{
+3
+}else if n=="gpu.Vec3"{
+4
+}else if n=="gpu.Vec4"{
+5
+}else if n=="gpu.Mat4"{
+6
+}else{
+0
+}
+}
+_=>0
+}
+}
+/// The members of the block of a buffer of `T`: the kinds of the fields of a struct, or the one kind of `T` itself; none when `T` cannot be held.
+pub fn block_layout(ck:typeck.Ck,t:types.Ty)->Opt[List[Int]]{
+match user_field_types(ck,t){
+some(ts)=>{
+if ts.is_empty(){
+return none
+}
+var out:List[Int]=[]
+for x in ts{
+let c=block_member(ck,x)
+if c==0{
+return none
+}
+out.push(c)
+}
+some(out)
+}
+none=>{
+let c=block_member(ck,t)
+if c==0{
+none
+}else{
+some([c])
+}
+}
 }
 }
 // ---- entry points ----
@@ -2248,13 +2497,39 @@ if ck.cx.adts[ai].name=="gpu.Mat4"{
 ma=ai
 }
 }
-var w=Lw{ck:ck,ins:[],env:Map.new(),lmap:lmap,selfv:zero(),a_vec4:va,a_mat4:ma,memo:Map.new(),found:[],depth:0,failed:false,limit:limit,site:f.name.span,names:[],nkey:-1,rkey:0,loops:[],strict:false}
+var w=Lw{ck:ck,ins:[],env:Map.new(),lmap:lmap,selfv:zero(),a_vec4:va,a_mat4:ma,blocks:[],blk_types:[],memo:Map.new(),found:[],depth:0,failed:false,limit:limit,site:f.name.span,names:[],nkey:-1,rkey:0,loops:[],strict:false}
 match ck.cx.fns.get(f.name.name){
 some(sig)=>{
 var k=0
 for p in sig.params{
 match p.ty{
-TAdt(i,_)=>w.bind(f.params[k].name.span.lo,stage_param(ck.cx.adts[i].name))
+TAdt(i,targs)=>{
+let sp=stage_param(ck.cx.adts[i].name)
+let an=ck.cx.adts[i].name
+if an=="gpu.Uniform"or an=="gpu.Storage"{
+let at=bind_attr(f.params[k].attrs)
+let ms=block_layout(ck,targs[0]).unwrap_or([1])
+w.blocks.push(Block{g:at.0,b:at.1,uniform:an=="gpu.Uniform",members:ms})
+w.blk_types.push(targs[0])
+let blk=w.blocks.len()-1
+if an=="gpu.Uniform"{
+let zi=w.ci(0)
+let v=w.block_value(blk,zi,targs[0])
+w.bind(f.params[k].name.span.lo,Sh.Rec(i,[v]))
+}else{
+w.bind(f.params[k].name.span.lo,Sh.Rec(i,[Sh.Special(100+blk)]))
+}
+}else{
+match sp{
+Agg(_)=>{
+if user_adt(ck,p.ty)>=0{
+w.bind(f.params[k].name.span.lo,w.io_input(p.ty,stage))
+}
+}
+_=>w.bind(f.params[k].name.span.lo,sp)
+}
+}
+}
 _=>{}
 }
 k+=1
@@ -2267,7 +2542,38 @@ match f.body{
 some(b)=>res=plain(w.run_body(b,f.name.span))
 none=>{}
 }
-if stage=="vertex"{
+var rty=types.Ty.TUnit
+match ck.cx.fns.get(f.name.name){
+some(sig)=>rty=sig.ret
+none=>{}
+}
+if user_adt(ck,rty)>=0{
+// A struct of `@location` and `@builtin(position)` fields: each field is written where its attribute says.
+let fs=user_fields(ck,rty).unwrap_or([])
+match res{
+Agg(xs)=>{
+for k in 0..fs.len(){
+if k>=xs.len(){
+break
+}
+let a=io_attr(fs[k].attrs)
+let cs=leaves(xs[k])
+if a.0=="builtin:position"{
+for c in 0..cs.len(){
+let _o=w.put(OUT,KN,0,c,cs[c],0,0,0.0,[])
+}
+}else if a.0=="location"{
+for c in 0..cs.len(){
+let _o=w.put(OUT,KN,a.1,c,cs[c],if stage=="vertex"{1}else{2},0,0.0,[])
+}
+}
+}
+}
+_=>{
+let _x=w.fail(f.name.span,"a result that is not the stage's output struct")
+}
+}
+}else if stage=="vertex"{
 // VertexOut { pos, v }
 match res{
 Agg(xs)=>{
@@ -2367,5 +2673,5 @@ let _x=w.fail(f.name.span,"a result that is not a list of `Store`")
 if w.failed{
 return(none,w.found)
 }
-(some(Prog{name:name,stage:stage,wg:wg,ins:w.ins}),w.found)
+(some(Prog{name:name,stage:stage,wg:wg,ins:w.ins,blocks:w.blocks}),w.found)
 }
