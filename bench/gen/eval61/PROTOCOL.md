@@ -149,7 +149,7 @@ every case passed; and the toolchain versions.
 ## Stages and how to launch
 
 ```
-python bench/gen/eval61/plan.py --stage 0 --models sonnet --root D:\t61runs --prepare    # 15 runs: the smoke test
+python bench/gen/eval61/plan.py --stage 0 --models sonnet --root RUNS --prepare    # 15 runs: the smoke test
 ```
 
 prints one JSON line per run with `work` (the agent's working directory) and `prompt` (its whole instruction). For each line:
@@ -158,7 +158,7 @@ for `python check.py` / `python siq.py ...` only); when it stops, read its usage
 
 ```
 python bench/gen/eval61/finish_run.py RUN --in N --out N --total N --cache-read N --turns N --seconds S [--violation TEXT]
-python bench/gen/eval61/score.py D:\t61runs --csv D:\t61runs\scores --matrix
+python bench/gen/eval61/score.py RUNS --csv RUNS\scores --matrix
 ```
 
 `plan.py --status` counts prepared, graded and pending runs; a stage skips what is graded, so stages can be resumed and extended.
@@ -257,11 +257,11 @@ parallel on the large set, and read a failing timing test in the transcript befo
 **Launch** (the orchestrator; one fresh agent per run, as for the small set):
 
 ```
-python bench/gen/eval61/plan.py --set large --stage smoke --models sonnet --root D:\t61large --prepare            # 3 tasks x 5 languages = 15 runs
-python bench/gen/eval61/plan.py --set large --stage full --models sonnet,opus --root D:\t61large --prepare        # 30 x 5 x 2 = 300 runs; graded runs are skipped
-python bench/gen/eval61/plan.py --set large --stage full --models sonnet --root D:\t61large --status
+python bench/gen/eval61/plan.py --set large --stage smoke --models sonnet --root RUNS_LARGE --prepare            # 3 tasks x 5 languages = 15 runs
+python bench/gen/eval61/plan.py --set large --stage full --models sonnet,opus --root RUNS_LARGE --prepare        # 30 x 5 x 2 = 300 runs; graded runs are skipped
+python bench/gen/eval61/plan.py --set large --stage full --models sonnet --root RUNS_LARGE --status
 python bench/gen/eval61/finish_run.py RUN --in N --out N --total N --cache-read N --turns N --seconds S --perf-os win,wsl
-python bench/gen/eval61/score.py D:\t61large --csv D:\t61large\scores --matrix
+python bench/gen/eval61/score.py RUNS_LARGE --csv RUNS_LARGE\scores --matrix
 ```
 
 `--os wsl` on `plan.py` makes the solvers' checks run in WSL. Each printed line gives `work` (the agent's working directory) and `prompt` (the
