@@ -1,0 +1,519 @@
+// The adapters of the typed shader interface (5.9g2d2): for every typed `@shader` function `f` of a module the compiler writes, at the end of the module, a function
+// `f_soft` of the form `gpu.soft` runs (`fn(gpu.VertexIn, gpu.Binds) -> gpu.VertexOut`, `fn(gpu.FragIn, gpu.Binds) -> gpu.FragOut`, `fn(gpu.ComputeIn, gpu.Binds) -> List[gpu.Poke]`),
+// so that one source gives the module for `std.vulkan` (`siq shader`) and the closure for `gpu.soft`. The adapter builds the stage's input struct from the vertex,
+// the fragment or the invocation, reads each `gpu.Uniform[T]` and `gpu.Storage[T]` from the bound words at the offsets of std140 and std430 (the ones `spirv.sq` writes),
+// calls `f` and turns its result struct (or, for a compute stage, the words a `mut` storage block changed) back. The text is made here and appended to the module's text
+// before it is parsed, so every span of the generated functions is a true offset into the program's text. A module that has a function of the name `f_soft` keeps it.
+use pkg.ast
+use pkg.diag
+use pkg.parser
+// One member of a block: the field name (empty when `T` is not a struct), its kind (1 `F32`, 2 `Int`, 3 `Vec2`, 4 `Vec3`, 5 `Vec4`, 6 `Mat4`) and its byte offset.
+struct Mem{
+name:Str
+code:Int
+off:Int
+}
+// The members of a block's `T`, the struct's name as written (empty when `T` is one value) and the stride of its element in bytes (std430).
+struct Lay{
+spath:Str
+mems:List[Mem]
+stride:Int
+}
+fn code_of(n:Str)->Int{
+if n=="F32"{
+return 1
+}
+if n=="Int"{
+return 2
+}
+if n=="Vec2"{
+return 3
+}
+if n=="Vec3"{
+return 4
+}
+if n=="Vec4"{
+return 5
+}
+if n=="Mat4"{
+return 6
+}
+0
+}
+fn msize(c:Int)->Int{
+if c==3{
+return 8
+}
+if c==4{
+return 12
+}
+if c==5{
+return 16
+}
+if c==6{
+return 64
+}
+4
+}
+fn align_of(c:Int)->Int{
+if c==3{
+return 8
+}
+if c>=4{
+return 16
+}
+4
+}
+fn tlast(t:ast.Type)->Str{
+match t.kind{
+Path{path,args}=>if path.is_empty(){""}else{path[path.len()-1].name}
+_=>""
+}
+}
+fn tpath(t:ast.Type)->Str{
+match t.kind{
+Path{path,args}=>path.map(|p|p.name).join(".")
+_=>""
+}
+}
+fn targ(t:ast.Type)->Opt[ast.Type]{
+match t.kind{
+Path{path,args}=>{
+if args.len()==1{
+match args[0]{
+TypeArgType(x)=>return some(x)
+_=>{}
+}
+}
+none
+}
+_=>none
+}
+}
+fn find_struct(items:List[ast.Item],name:Str)->Opt[ast.StructDecl]{
+for it in items{
+match it.kind{
+Struct(sd)=>{
+if sd.name.name==name and sd.generics.is_empty(){
+return some(sd)
+}
+}
+_=>{}
+}
+}
+none
+}
+// The `@location(n)` or `@builtin(name)` of a field: ("location", n), ("builtin:name", 0) or ("", 0).
+fn io_attr(attrs:List[ast.Attr])->(Str,Int){
+for a in attrs{
+if a.args.len()==1{
+if a.name.name=="location"{
+match a.args[0].kind{
+IntLit(s)=>return("location",s.parse_int().unwrap_or(-1))
+_=>{}
+}
+}
+if a.name.name=="builtin"{
+match a.args[0].kind{
+Ident(n)=>return("builtin:{n}",0)
+_=>{}
+}
+}
+}
+}
+("",0)
+}
+fn bind_attr(attrs:List[ast.Attr])->(Int,Int){
+var g=-1
+var b=-1
+for a in attrs{
+if a.args.len()==1{
+match a.args[0].kind{
+IntLit(s)=>{
+if a.name.name=="group"{
+g=s.parse_int().unwrap_or(-1)
+}
+if a.name.name=="binding"{
+b=s.parse_int().unwrap_or(-1)
+}
+}
+_=>{}
+}
+}
+}
+(g,b)
+}
+// The layout of the block of `t`: a struct of the module whose fields are all kinds a block can hold (their members laid out in order), or one such value.
+fn layout(items:List[ast.Item],t:ast.Type)->Opt[Lay]{
+var mems:List[Mem]=[]
+var at=0
+var maxal=4
+var spath=""
+match find_struct(items,tlast(t)){
+some(sd)=>{
+spath=tpath(t)
+if sd.fields.is_empty(){
+return none
+}
+for f in sd.fields{
+let c=code_of(tlast(f.ty))
+if c==0{
+return none
+}
+let al=align_of(c)
+at=(at+al-1)/al*al
+mems.push(Mem{name:f.name.name,code:c,off:at})
+at+=msize(c)
+if al>maxal{
+maxal=al
+}
+}
+}
+none=>{
+let c=code_of(tlast(t))
+if c==0{
+return none
+}
+mems.push(Mem{name:"",code:c,off:0})
+at=msize(c)
+maxal=align_of(c)
+}
+}
+some(Lay{spath:spath,mems:mems,stride:(at+maxal-1)/maxal*maxal})
+}
+fn wd(pre:Str,w:Int)->Str{
+if pre==""{
+"{w}"
+}else{
+"{pre}+{w}"
+}
+}
+fn rd(bv:Str,grp:Int,bnd:Int,pre:Str,w:Int)->Str{
+"{bv}.f32({grp},{bnd},{wd(pre,w)})"
+}
+// The expression that reads the member of kind `code` at word `w` (after the word expression `pre`) of the block at `grp`, `bnd` from the `Binds` named `bv`.
+fn read_member(g:Str,bv:Str,grp:Int,bnd:Int,pre:Str,w:Int,code:Int)->Str{
+if code==1{
+return rd(bv,grp,bnd,pre,w)
+}
+if code==2{
+return "{bv}.i32({grp},{bnd},{wd(pre,w)})"
+}
+if code==3{
+return "{g}.v2({rd(bv,grp,bnd,pre,w)},{rd(bv,grp,bnd,pre,w+1)})"
+}
+if code==4{
+return "{g}.v3({rd(bv,grp,bnd,pre,w)},{rd(bv,grp,bnd,pre,w+1)},{rd(bv,grp,bnd,pre,w+2)})"
+}
+if code==5{
+return "{g}.v4({rd(bv,grp,bnd,pre,w)},{rd(bv,grp,bnd,pre,w+1)},{rd(bv,grp,bnd,pre,w+2)},{rd(bv,grp,bnd,pre,w+3)})"
+}
+var xs:List[Str]=[]
+for k in 0..16{
+xs.push(rd(bv,grp,bnd,pre,w+k))
+}
+"{g}.Mat4\{m:[{xs.join(",")}]}"
+}
+// The element (or the value) of a block read at the word expression `pre`.
+fn read_block(g:Str,bv:Str,grp:Int,bnd:Int,pre:Str,lay:Lay)->Str{
+if lay.spath==""{
+return read_member(g,bv,grp,bnd,pre,0,lay.mems[0].code)
+}
+var parts:List[Str]=[]
+for m in lay.mems{
+parts.push("{m.name}:{read_member(g,bv,grp,bnd,pre,m.off/4,m.code)}")
+}
+"{lay.spath}\{{parts.join(",")}}"
+}
+// The words of an element as bits: `-1` for the padding.
+fn words_of(g:Str,acc:Str,lay:Lay)->Str{
+var ws:List[Str]=[]
+for k in 0..lay.stride/4{
+ws.push("-1")
+}
+for m in lay.mems{
+let a=if m.name==""{acc}else{"{acc}.{m.name}"}
+var bits:List[Str]=[]
+if m.code==1{
+bits.push("{g}.f32_bits({a})")
+}else if m.code==2{
+bits.push("{g}.i32_bits({a})")
+}else if m.code==6{
+for k in 0..16{
+bits.push("{g}.f32_bits({a}.m[{k}])")
+}
+}else{
+let comps=["x","y","z","w"]
+for k in 0..msize(m.code)/4{
+bits.push("{g}.f32_bits({a}.{comps[k]})")
+}
+}
+for k in 0..bits.len(){
+ws[m.off/4+k]=bits[k]
+}
+}
+"[{ws.join(",")}]"
+}
+// A `Vec4` expression made from `acc` of kind `code` (the missing components are 0).
+fn to_v4(g:Str,acc:Str,code:Int)->Str{
+if code==5{
+return acc
+}
+if code==1{
+return "{g}.v4({acc},0.0,0.0,0.0)"
+}
+if code==3{
+return "{g}.v4({acc}.x,{acc}.y,0.0,0.0)"
+}
+"{g}.v4({acc}.x,{acc}.y,{acc}.z,0.0)"
+}
+// The value of kind `code` read from the `Vec4` expression `v4`.
+fn from_v4(g:Str,v4:Str,code:Int)->Str{
+if code==5{
+return v4
+}
+if code==1{
+return "{v4}.x"
+}
+if code==3{
+return "{g}.v2({v4}.x,{v4}.y)"
+}
+"{g}.v3({v4}.x,{v4}.y,{v4}.z)"
+}
+// The first argument of the stage function: the stage's mine input, or a struct built from it.
+fn input_expr(items:List[ast.Item],g:Str,stage:Str,t:ast.Type)->Opt[Str]{
+let mine=if stage=="vertex"{"_sv"}else if stage=="fragment"{"_sf"}else{"_sc"}
+let tn=tlast(t)
+if tn=="VertexIn"or tn=="FragIn"or tn=="ComputeIn"{
+return some(mine)
+}
+let sd=match find_struct(items,tn){
+some(x)=>x
+none=>return none
+}
+var parts:List[Str]=[]
+for f in sd.fields{
+let a=io_attr(f.attrs)
+let code=code_of(tlast(f.ty))
+var e=""
+if a.0=="location"and code!=0 and code!=2 and code!=6{
+let base=if stage=="vertex"{"_sv.attrs[{a.1}]"}else{"_sf.v[{a.1}]"}
+e=from_v4(g,base,code)
+}else if a.0=="builtin:vertex_index"{
+e="_sv.vertex_index"
+}else if a.0=="builtin:instance_index"{
+e="_sv.instance_index"
+}else if a.0=="builtin:frag_coord"{
+e="_sf.frag_coord"
+}else if a.0=="builtin:front_facing"{
+e="_sf.front_facing"
+}else if a.0=="builtin:global_invocation_id"{
+e="_sc.global_id"
+}else if a.0=="builtin:local_invocation_id"{
+e="_sc.local_id"
+}else if a.0=="builtin:workgroup_id"{
+e="_sc.workgroup_id"
+}else{
+return none
+}
+parts.push("{f.name.name}:{e}")
+}
+some("{tpath(t)}\{{parts.join(",")}}")
+}
+// The `Vec4` list of the `@location` fields of the result struct `_so`, by location (a gap is zero); the position field's name in `pos`.
+fn out_list(items:List[ast.Item],g:Str,t:ast.Type)->Opt[(Str,List[Str])]{
+let sd=match find_struct(items,tlast(t)){
+some(x)=>x
+none=>return none
+}
+var pos=""
+var locs:List[Str]=[]
+for f in sd.fields{
+let a=io_attr(f.attrs)
+let code=code_of(tlast(f.ty))
+if a.0=="builtin:position"{
+pos="_so.{f.name.name}"
+}else if a.0=="location"and a.1>=0 and a.1<16 and code!=0 and code!=2 and code!=6{
+while locs.len()<=a.1{
+locs.push("{g}.v4(0.0,0.0,0.0,0.0)")
+}
+locs[a.1]=to_v4(g,"_so.{f.name.name}",code)
+}else{
+return none
+}
+}
+some((pos,locs))
+}
+// The text of `f_soft` for the function `f`, or "" when the function is not a typed stage (or its types are not ones this knows).
+fn adapt(items:List[ast.Item],g:Str,f:ast.FnDecl,stage:Str)->Str{
+if f.params.is_empty()or not f.generics.is_empty(){
+return ""
+}
+if f.params.len()==2 and tlast(unwrap_ty(f.params[1]))=="Binds"{
+return ""
+}
+let t0=unwrap_ty(f.params[0])
+let first=match input_expr(items,g,stage,t0){
+some(x)=>x
+none=>return ""
+}
+var args=[first]
+var pre=""
+var post=""
+var k=0
+for p in f.params{
+k+=1
+if k==1{
+continue
+}
+let t=unwrap_ty(p)
+let tn=tlast(t)
+if tn=="Binds"{
+args.push("_sb")
+continue
+}
+let at=bind_attr(p.attrs)
+let inner=match targ(t){
+some(x)=>x
+none=>return ""
+}
+let lay=match layout(items,inner){
+some(x)=>x
+none=>return ""
+}
+if tn=="Uniform"{
+if p.mode!=ast.ParamMode.Borrow{
+return ""
+}
+args.push("{g}.Uniform\{value:{read_block(g,"_sb",at.0,at.1,"",lay)}}")
+}else if tn=="Storage"{
+let n="_sb.words({at.0},{at.1})/{lay.stride/4}"
+let load="{g}.load_items({n},_sb,|_rb,_i|{read_block(g,"_rb",at.0,at.1,"_i*{lay.stride/4}",lay)})"
+if stage=="compute"{
+pre="{pre}let _b{k}={load}\nvar _s{k}={g}.Storage\{items:_b{k}}\n"
+if p.mode==ast.ParamMode.Mut{
+args.push("mut _s{k}")
+post="{post}for _p in {g}.diff_items({at.0},{at.1},{lay.stride/4},_b{k},_s{k}.items,|_it|{words_of(g,"_it",lay)})\{\n_out.push(_p)\n}\n"
+}else{
+args.push("_s{k}")
+}
+}else{
+if p.mode!=ast.ParamMode.Borrow{
+return ""
+}
+args.push("{g}.Storage\{items:{load}}")
+}
+}else{
+return ""
+}
+}
+let call="{f.name.name}({args.join(",")})"
+let head="pub fn {f.name.name}_soft"
+if stage=="vertex"{
+var res="_so"
+match f.ret{
+some(rt)=>{
+if tlast(rt)!="VertexOut"{
+let o=match out_list(items,g,rt){
+some(x)=>x
+none=>return ""
+}
+if o.0==""{
+return ""
+}
+res="{g}.VertexOut\{pos:{o.0},v:[{o.1.join(",")}]}"
+}
+}
+none=>return ""
+}
+return "{head}(_sv:{g}.VertexIn,_sb:{g}.Binds)->{g}.VertexOut\{\n{pre}let _so={call}\n{res}\n}\n"
+}
+if stage=="fragment"{
+var res="_so"
+match f.ret{
+some(rt)=>{
+if tlast(rt)!="FragOut"{
+let o=match out_list(items,g,rt){
+some(x)=>x
+none=>return ""
+}
+if o.0!=""or o.1.is_empty(){
+return ""
+}
+res=if o.1.len()==1{"{g}.color({o.1[0]})"}else{"{g}.colors([{o.1.join(",")}])"}
+}
+}
+none=>return ""
+}
+return "{head}(_sf:{g}.FragIn,_sb:{g}.Binds)->{g}.FragOut\{\n{pre}let _so={call}\n{res}\n}\n"
+}
+if stage=="compute"{
+if f.ret.is_some(){
+return ""
+}
+return "{head}(_sc:{g}.ComputeIn,_sb:{g}.Binds)->List[{g}.Poke]\{\n{pre}{call}\nvar _out:List[{g}.Poke]=[]\n{post}_out\n}\n"
+}
+""
+}
+fn unwrap_ty(p:ast.Param)->ast.Type{
+match p.ty{
+some(t)=>t
+none=>ast.Type{kind:ast.TypeKind.Unit,span:p.span}
+}
+}
+fn stage_of(attrs:List[ast.Attr])->Str{
+for a in attrs{
+if a.name.name=="shader"and not a.args.is_empty(){
+match a.args[0].kind{
+Ident(n)=>return n
+_=>{}
+}
+}
+}
+""
+}
+/// The text of a module with the `f_soft` of its typed `@shader` functions appended (the text itself when it has none).
+pub fn expand(text:Str)->Str{
+if not text.contains("@shader"){
+return text
+}
+let parsed=parser.parse_with(text,0,text.byte_len(),[])
+if diag.has_syntax_errors(parsed.1){
+return text
+}
+let items=parsed.0.items
+var g="gpu"
+var names:Set[Str]=Set.new()
+for it in items{
+match it.kind{
+Use(u)=>{
+if u.path.len()==2 and u.path[0].name=="std"and u.path[1].name=="gpu"{
+match u.alias{
+some(a)=>g=a.name
+none=>{}
+}
+}
+}
+Fn(f)=>{
+let _new=names.insert(f.name.name)
+}
+_=>{}
+}
+}
+var gen=""
+for it in items{
+match it.kind{
+Fn(f)=>{
+let stage=stage_of(it.attrs)
+if(stage=="vertex"or stage=="fragment"or stage=="compute")and not names.contains("{f.name.name}_soft"){
+gen="{gen}{adapt(items,g,f,stage)}"
+}
+}
+_=>{}
+}
+}
+if gen==""{
+return text
+}
+"{text}\n{gen}"
+}

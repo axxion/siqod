@@ -25,21 +25,6 @@ fn step(i: CIn, @group(0) @binding(0) u: gpu.Uniform[Params], @group(0) @binding
         s.items[k].n += 1
     }
 }
-
-// What `gpu.soft` runs: an adapter that reads the buffers from `Binds`, calls `step` with a `mut` copy and returns the words that changed.
-fn read_particle(b: gpu.Binds, i: Int) -> Particle {
-    let w = i * 6
-    Particle { pos: gpu.v2(b.f32(0, 1, w), b.f32(0, 1, w + 1)), vel: gpu.v2(b.f32(0, 1, w + 2), b.f32(0, 1, w + 3)), n: b.i32(0, 1, w + 4) }
-}
-fn particle_words(p: Particle) -> List[Int] {
-    [gpu.f32_bits(p.pos.x), gpu.f32_bits(p.pos.y), gpu.f32_bits(p.vel.x), gpu.f32_bits(p.vel.y), gpu.i32_bits(p.n), -1]
-}
-pub fn step_soft(inv: gpu.ComputeIn, b: gpu.Binds) -> List[gpu.Poke] {
-    let before = gpu.load_items(b.words(0, 1) / 6, b, read_particle)
-    var s = gpu.Storage { items: before }
-    step(CIn { gid: inv.global_id }, gpu.Uniform { value: Params { dt: b.f32(0, 0, 0), count: b.i32(0, 0, 1) } }, mut s)
-    gpu.diff_items(0, 1, 6, before, s.items, particle_words)
-}
 ```
 
 ## The form
@@ -57,7 +42,9 @@ A device gives no order among the invocations of a dispatch and no visibility of
 
 ## On `gpu.soft`
 
-A pipeline still takes the stage as a closure, so `step` is called from the adapter above (a compiler-made one is open). `gpu.diff_items(group, binding, stride, before, after, words)` turns the changed words into `gpu.Poke`s (a `-1` word is padding, never written); the element has six words (std430: `pos` at 0, `vel` at 8, `n` at 16, the stride rounded up to 24). `dev.create_typed_compute_pipeline(gpu.TypedComputeDesc { label, shader: step_soft, workgroup: (8, 1, 1), layouts })` makes the pipeline; the layout names the blocks `gpu.BindKind.UniformBlock` and `gpu.BindKind.Storage`. Record `set_pipeline`, `set_bind_group` and `dispatch(x, y, z)` in a compute pass as for the older form.
+**The compiler writes the adapter.** For every typed stage `f` of a module (vertex, fragment or compute) it appends `f_soft` to the module, of the form a pipeline takes: `fn(gpu.VertexIn, gpu.Binds) -> gpu.VertexOut`, `fn(gpu.FragIn, gpu.Binds) -> gpu.FragOut`, `fn(gpu.ComputeIn, gpu.Binds) -> List[gpu.Poke]`. It builds the input struct from the vertex, the fragment or the invocation (`@location(n)` from `attrs[n]` or `v[n]`), reads every `gpu.Uniform[T]` and `gpu.Storage[T]` from the bound words at the std140 and std430 offsets the module uses, calls `f`, and returns its result struct as a `VertexOut` (the position and the varyings by location) or a `FragOut` (the colours by location); a compute stage returns the words its `mut` blocks changed (`gpu.diff_items`, a padding word is never written). One source gives both devices: `siq shader` the module for `std.vulkan`, `vertex: f_soft` the closure for `gpu.soft`. The stage's structs and the types of the blocks must be declared in the same module as the stage; a module that has an `f_soft` of its own keeps it (an adapter written by hand, `gpu.load_items`, `gpu.diff_items`, `gpu.f32_bits` and `gpu.i32_bits` still work). A `Storage` is read whole on every call: a large buffer wants a compute stage, not a vertex stage that reads it all.
+
+`dev.create_typed_compute_pipeline(gpu.TypedComputeDesc { label, shader: step_soft, workgroup: (8, 1, 1), layouts })` makes the pipeline of the example above; the layout names the blocks `gpu.BindKind.UniformBlock` and `gpu.BindKind.Storage`. The element has six words (std430: `pos` at 0, `vel` at 8, `n` at 16, the stride rounded up to 24). Record `set_pipeline`, `set_bind_group` and `dispatch(x, y, z)` in a compute pass as for the older form.
 
 ## On `std.vulkan`
 

@@ -1,8 +1,10 @@
 // The typed interface of a shader (5.9g2d2): stage inputs and outputs as structs whose fields carry `@location` and `@builtin`, a uniform buffer
 // `gpu.Uniform[T]` and a read-only storage buffer `gpu.Storage[T]` as parameters that carry `@group` and `@binding`. The SPIR-V of these functions has a `Block`
 // in the `Uniform` class (std140) and a `StorageBuffer` block with a runtime array of structs (std430): `compiler/tests/gpu/spirv/gpu_tests.typed.*.spv`.
-// `gpu.soft` still takes a stage as `fn(VertexIn, Binds)`, so the two adapters below build the typed values from the vertex and the bound buffers and call the very
-// same shader function: what `gpu.soft` draws is what the module must give on a device (`tests/vulkan/src/typed.sq` compares them on `lavapipe`).
+// `gpu.soft` takes a stage as `fn(VertexIn, Binds)`; the compiler writes that adapter for every typed stage (`tvs_soft`, `tfs_soft`: they build the typed values from the
+// vertex and the bound buffers and call the very same shader function), so what `gpu.soft` draws is what the module must give on a device (`tests/vulkan/src/typed.sq`
+// compares them on `lavapipe`). The two adapters written by hand below (`tvs_hand`, `tfs_hand`) are what the compiler's were made from: `draw_hand` draws with them and
+// `typed_tests.sq` holds the picture of the generated ones byte for byte equal to it.
 // The uniform block, in std140: `tint` at byte 0, `scale` at 16, `off` at 24 (a `vec2` is 8-aligned), `tx` at 32 (four `vec4` rows), `n` at 96.
 struct Params {
     tint: gpu.Vec4
@@ -43,18 +45,18 @@ fn tfs(f: FIn, @group(0) @binding(0) u: gpu.Uniform[Params], @group(0) @binding(
     FOut { color: gpu.v4(f.color.x * s.items[0].w, f.color.y, f.color.z, u.value.tint.w) }
 }
 
-// What the stage of `gpu.soft` reads from the bound buffers: the same words the blocks have.
+// The adapters as they were written by hand before the compiler made them.
 fn read_params(b: gpu.Binds) -> Params {
     Params { tint: b.vec4(0, 0, 0), scale: b.f32(0, 0, 4), off: gpu.v2(b.f32(0, 0, 6), b.f32(0, 0, 7)), tx: gpu.Mat4 { m: [b.f32(0, 0, 8), b.f32(0, 0, 9), b.f32(0, 0, 10), b.f32(0, 0, 11), b.f32(0, 0, 12), b.f32(0, 0, 13), b.f32(0, 0, 14), b.f32(0, 0, 15), b.f32(0, 0, 16), b.f32(0, 0, 17), b.f32(0, 0, 18), b.f32(0, 0, 19), b.f32(0, 0, 20), b.f32(0, 0, 21), b.f32(0, 0, 22), b.f32(0, 0, 23)] }, n: b.u32(0, 0, 24) }
 }
 fn read_items(b: gpu.Binds) -> List[Item] {
     [Item { c: b.vec4(0, 1, 0), w: b.f32(0, 1, 4) }, Item { c: b.vec4(0, 1, 2), w: b.f32(0, 1, 12) }]
 }
-pub fn tvs_soft(v: gpu.VertexIn, b: gpu.Binds) -> gpu.VertexOut {
+pub fn tvs_hand(v: gpu.VertexIn, b: gpu.Binds) -> gpu.VertexOut {
     let o = tvs(VIn { pos: gpu.v2(v.attrs[0].x, v.attrs[0].y), vid: v.vertex_index }, gpu.Uniform { value: read_params(b) }, gpu.Storage { items: read_items(b) })
     gpu.VertexOut { pos: o.pos, v: [o.color] }
 }
-pub fn tfs_soft(f: gpu.FragIn, b: gpu.Binds) -> gpu.FragOut {
+pub fn tfs_hand(f: gpu.FragIn, b: gpu.Binds) -> gpu.FragOut {
     let o = tfs(FIn { color: f.v[0] }, gpu.Uniform { value: read_params(b) }, gpu.Storage { items: read_items(b) })
     gpu.color(o.color)
 }
@@ -88,8 +90,15 @@ pub fn join(a: Bytes, b: Bytes) -> Bytes {
     }
     Bytes.of(raw)
 }
-/// The picture (32 by 32, RGBA8) that `gpu.soft` draws with `n` in the uniform block.
+/// The picture (32 by 32, RGBA8) that `gpu.soft` draws with `n` in the uniform block, the stages being the compiler's adapters.
 pub fn draw(n: Int) -> Bytes !gpu {
+    draw_with(n, tvs_soft, tfs_soft)
+}
+/// The same picture with the adapters written by hand.
+pub fn draw_hand(n: Int) -> Bytes !gpu {
+    draw_with(n, tvs_hand, tfs_hand)
+}
+fn draw_with(n: Int, vs: |gpu.VertexIn, gpu.Binds| -> gpu.VertexOut, fs: |gpu.FragIn, gpu.Binds| -> gpu.FragOut) -> Bytes !gpu {
     let dev = gpu.soft().unwrap()
     let q = dev.queue()
     let t = dev.create_texture(32, 32, gpu.Format.Rgba8, gpu.TARGET | gpu.COPY_SRC, "rt").unwrap()
@@ -98,7 +107,7 @@ pub fn draw(n: Int) -> Bytes !gpu {
     let vb = dev.create_buffer_with(gpu.VERTEX, typed.vertices(), "vb").unwrap()
     let lay = typed.layout()
     let bg = dev.create_bind_group(lay, [gpu.BindEntry { binding: 0, res: gpu.Resource.Uniform(ub) }, gpu.BindEntry { binding: 1, res: gpu.Resource.Storage(sb) }]).unwrap()
-    let pl = dev.create_render_pipeline(gpu.RenderPipelineDesc { label: "typed", vertex: typed.tvs_soft, fragment: some(typed.tfs_soft), buffers: [typed.vertex_layout()], varyings: 1, topology: gpu.Topology.TriangleList, cull: gpu.Cull.Off, front: gpu.FrontFace.Ccw, targets: [gpu.ColorTarget.replace(gpu.Format.Rgba8)], depth: none, layouts: [lay], derivs: false, frag_depth: false }).unwrap()
+    let pl = dev.create_render_pipeline(gpu.RenderPipelineDesc { label: "typed", vertex: vs, fragment: some(fs), buffers: [typed.vertex_layout()], varyings: 1, topology: gpu.Topology.TriangleList, cull: gpu.Cull.Off, front: gpu.FrontFace.Ccw, targets: [gpu.ColorTarget.replace(gpu.Format.Rgba8)], depth: none, layouts: [lay], derivs: false, frag_depth: false }).unwrap()
     var e = dev.encoder()
     var p = e.begin_pass(gpu.PassDesc { label: "typed", colors: [gpu.ColorAttach.clear(t, gpu.v4(0.0, 0.0, 0.0, 1.0))], depth: none })
     p.set_pipeline(pl)
