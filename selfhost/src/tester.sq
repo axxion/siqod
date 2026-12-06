@@ -6,12 +6,14 @@ use std.task
 use pkg.build
 use pkg.changed
 use pkg.codegen
+use pkg.coverage
 use pkg.diag
 use pkg.fuzzer
 use pkg.front
 use pkg.host
 use pkg.interp
 use pkg.lower
+use pkg.opt
 use pkg.package
 use pkg.proc
 use pkg.props
@@ -189,6 +191,31 @@ none=>out.push(Ran{file:main_path,name:p.5[ids[k]].name,failure:some("the test d
 }
 out
 }
+// Whether `name`, a file of the program's text, is the package's own: a dependency's files are shown as `DIR/rel`: not a file of the
+// package when it lies elsewhere, and in a directory with its own `siq.toml` when it lies inside.
+fn is_own(root:Opt[Str],main_path:Str,name:Str)->Bool!fs{
+if name==main_path{
+return true
+}
+match root{
+some(r)=>{
+// A dependency inside the package's directory is a directory with a `siq.toml` of its own.
+let seg=name.split("/")[0]
+fs.exists("{r}/{name}")and not fs.exists("{r}/{seg}/siq.toml")
+}
+none=>true
+}
+}
+// `run_all` on one thread with the interpreter counting blocks and branches: the results, and the coverage of the program's files.
+fn run_covered(p:lower.Lowered,ids:List[Int],dirs:List[Str],main_path:Str,src:diag.Source)->(List[Ran],List[coverage.FileCov])!io!fs!env!time!net!unsafe!ffi{
+var it=interp.new_runner(p.0,p.1,host.make([],false))
+it.tally_start()
+var out:List[Ran]=[]
+for id in ids{
+out.push(run_one(mut it,main_path,p.5[id],dirs[out.len()]))
+}
+(out,coverage.collect(it,p.5,src))
+}
 /// `test [FILE...] [--filter NAME]... [--list] [--json] [--jobs N] [--changed] [--no-opt|--opt=LIST] [--std DIR]`: run the tests
 /// of each file (of the package around the working directory when none is named). `--filter` keeps the tests whose name has
 /// the text (or matches the glob with `*` and `?`); several filters keep what any of them keeps. `--list` prints the tests
@@ -200,6 +227,8 @@ var filters:List[Str]=[]
 var listing=false
 var only_changed=false
 var jobs=1
+var with_cov=false
+var cov_min=-1
 var args:List[Str]=[]
 var k0=0
 while k0<args0.len(){
@@ -235,6 +264,30 @@ io.eprint("error: --jobs needs a number, found `{text}`")
 proc.quit(2)
 }
 }
+}else if a=="--coverage"{
+with_cov=true
+}else if a=="--coverage-min"or a.starts_with("--coverage-min="){
+var text=""
+if a.starts_with("--coverage-min="){
+text=a.byte_slice(15,a.byte_len())
+}else if k0+1<args0.len(){
+text=args0[k0+1]
+k0+=1
+}
+match text.parse_int(){
+some(n)=>{
+if n<0 or n>100{
+io.eprint("error: --coverage-min needs a percentage from 0 to 100")
+proc.quit(2)
+}
+cov_min=n
+with_cov=true
+}
+none=>{
+io.eprint("error: --coverage-min needs a number, found `{text}`")
+proc.quit(2)
+}
+}
 }else if a=="--changed"{
 only_changed=true
 }else if a=="--list"{
@@ -244,7 +297,17 @@ args.push(a)
 }
 k0+=1
 }
-let o=runner.parse_opts(args)
+var o=runner.parse_opts(args)
+if with_cov{
+if only_changed{
+io.eprint("error: --coverage cannot be used with --changed: tests that are skipped cover nothing")
+proc.quit(2)
+}
+// The optimizer moves and drops code: the lines are counted on the program as written, on one thread (one set of counters).
+o.passes=opt.COVER
+jobs=1
+}
+var covered:List[coverage.FileCov]=[]
 var mains:List[Str]=[]
 // The packages named, or found around the working directory, run the tests of all their modules.
 var whole:List[Bool]=[]
@@ -371,7 +434,20 @@ dirs.push(if t.is_fuzz{fuzzer.corpus_dir(places.locate(t.pos).0,t.name)}else{""}
 files.push(file)
 }
 }
-let ran=run_all(p,ids,dirs,main_path,o.stddir,o.passes,whole[mi],jobs)
+var ran:List[Ran]=[]
+if with_cov{
+let r=run_covered(p,ids,dirs,main_path,checked.2)
+ran=r.0
+var mine:List[coverage.FileCov]=[]
+for f in r.1{
+if is_own(roots[mi],main_path,f.name){
+mine.push(f)
+}
+}
+covered=coverage.merge(covered,mine)
+}else{
+ran=run_all(p,ids,dirs,main_path,o.stddir,o.passes,whole[mi],jobs)
+}
 var broken:List[Str]=[]
 for k in 0..ran.len(){
 let r=ran[k]
@@ -413,9 +489,18 @@ proc.quit(0)
 let note=if not only_changed{""}else if same_files>0 and skipped==0{", nothing changed since the last green run ({same_files} files)"}else{", {skipped} unchanged"}
 if o.json{
 let extra=if only_changed{",\"skipped\":{skipped}"}else{""}
-print("\{\"passed\":{passed},\"failed\":{failed}{extra},\"tests\":[{json_out.join(",")}]\}")
+let cov=if with_cov{",\"coverage\":{coverage.json(covered)}"}else{""}
+print("\{\"passed\":{passed},\"failed\":{failed}{extra},\"tests\":[{json_out.join(",")}]{cov}\}")
 }else{
 print("\n{passed} passed, {failed} failed{note}")
+if with_cov{
+print(coverage.text(covered))
 }
-proc.quit(if failed>0{1}else{0})
+}
+var low=false
+if cov_min>=0 and coverage.line_tenths(covered)<cov_min*10{
+io.eprint("error: line coverage is below {cov_min}%")
+low=true
+}
+proc.quit(if failed>0 or low{1}else{0})
 }

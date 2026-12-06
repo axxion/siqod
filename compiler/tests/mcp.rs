@@ -190,6 +190,8 @@ fn the_mcp_server_answers_what_was_recorded() {
     assert_eq!(text, "6\n");
     c.tool("run", &format!("{{\"source\":{}}}", json::str("let xs=[1,2]\nprint(xs[5])")));
     c.tool("test", &format!("{{\"source\":{}}}", json::str("fn f(x:Int)->Int{\nx+1\n}\ntest\"adds\"{\nassert f(1)==2\n}\ntest\"fails\"{\nassert f(1)==3\n}")));
+    let (text, _) = c.tool("test", &format!("{{\"source\":{},\"coverage\":true}}", json::str("fn f(x:Int)->Int{\nx+1\n}\nfn g(x:Int)->Int{\nx*2\n}\ntest\"adds\"{\nassert f(1)==2\n}")));
+    assert!(text.contains("main.sq: lines 1/2 (50.0%)") && text.contains("lines not run: 5"), "{text}");
     c.tool("explain", "{\"code\":\"E0400\"}");
     // a call that is wrong is an answer with isError, not a protocol error
     let (text, failed) = c.tool("ctx", "{}");

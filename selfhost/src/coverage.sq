@@ -1,0 +1,351 @@
+// `siq test --coverage`: which lines and which branches of the program's own files the tests ran. The interpreter counts how often
+// each block ran and where each branch and switch went (`Interp.tally_start`); this turns the counts into lines of source: a
+// line is a line of some instruction of the program, and it is covered when a block holding one of them ran.
+use pkg.diag
+use pkg.interp
+use pkg.lower
+use pkg.sir
+/// What the tests did to one file: line -> how often a block with an instruction on it ran (0: never), and line ->
+/// (outcomes of its branches and switches that count, outcomes taken).
+pub struct FileCov{
+pub name:Str
+pub lines:Map[Int,Int]
+pub branches:Map[Int,(Int,Int)]
+}
+// A block that only traps or cannot be reached (a failed bounds check, an `unreachable` default of a `match`, a `panic`) is not an
+// outcome a test is asked to reach.
+fn dead_end(f:sir.Func,b:Int)->Bool{
+match f.blocks[b].term{
+some(t)=>match t{
+TTrap(_,_)=>true
+TUnreachable=>true
+_=>false
+}
+none=>true
+}
+}
+// The position (as `ValueData.at`) of value `v`, in the callee's own code when the optimizer inlined it.
+fn pos_of(f:sir.Func,v:Int)->Int{
+let at=f.values[v].at
+if at>=sir.INLINED{
+f.inlined[at-sir.INLINED].at
+}else{
+at
+}
+}
+// The lowest and highest position of the function's instructions (0, 0 for none).
+fn span(f:sir.Func)->(Int,Int){
+var lo=0
+var hi=0
+for b in f.blocks{
+for v in b.insts{
+let at=pos_of(f,v)
+if at==0{
+continue
+}
+if lo==0 or at<lo{
+lo=at
+}
+if at>hi{
+hi=at
+}
+}
+}
+(lo,hi)
+}
+// Whether byte `pos` of the joined text is in one of the program's files.
+fn mine(src:diag.Source,pos:Int)->Bool{
+for p in src.parts{
+if p.lo<=pos and pos<p.hi{
+return true
+}
+}
+false
+}
+fn file_of(mut files:List[FileCov],name:Str)->Int{
+for k in 0..files.len(){
+if files[k].name==name{
+return k
+}
+}
+files.push(FileCov{name:name,lines:Map.new(),branches:Map.new()})
+files.len()-1
+}
+/// The coverage of the files of the program `src` after the tests ran on `it` (`tally_start` before). `tests` are left out, and
+/// so are the closures inside them: a test is not what is being covered. Only positions inside the files of `src` count: the text of
+/// the library lies beyond them.
+pub fn collect(it:interp.Interp,tests:List[lower.TestInfo],src:diag.Source)->List[FileCov]{
+var skip:List[Bool]=[]
+var spans:List[(Int,Int)]=[]
+for _k in 0..it.funcs.len(){
+skip.push(false)
+}
+for t in tests{
+skip.set(t.fid,true)
+spans.push(span(it.funcs[t.fid]))
+}
+var files:List[FileCov]=[]
+for fid in 0..it.funcs.len(){
+if skip[fid]{
+continue
+}
+let f=it.funcs[fid]
+let sp=span(f)
+if sp.0==0{
+continue
+}
+var inside=false
+for s in spans{
+if s.0<=sp.0 and sp.1<=s.1{
+inside=true
+}
+}
+if inside{
+continue
+}
+let base=it.tally_base[fid]
+for b in 0..f.blocks.len(){
+let hits=it.tally[base+b]
+let blk=f.blocks[b]
+for v in blk.insts{
+let at=pos_of(f,v)
+if at==0{
+continue
+}
+if not mine(src,at-1){
+continue
+}
+let loc=src.locate(at-1)
+let fi=file_of(mut files,loc.0)
+let was=files[fi].lines.get(loc.1).unwrap_or(0-1)
+if hits>was{
+let _o=files[fi].lines.insert(loc.1,hits)
+}
+}
+// Branches: the outcomes of a branch or a switch that a test could reach, and the ones taken.
+var targets:List[Int]=[]
+var cond=0
+var forks=false
+match blk.term{
+some(TBranch(c,t,_,e,_))=>{
+cond=c
+forks=true
+targets=[e,t]
+}
+some(TSwitch(c,cases,d))=>{
+cond=c
+forks=true
+for cs in cases{
+targets.push(cs.1)
+}
+targets.push(d)
+}
+_=>{}
+}
+if not forks{
+continue
+}
+// The line of the branch is that of the marker the lowering put before it (the last value of the block), else that of the
+// condition.
+var at=pos_of(f,cond)
+if not blk.insts.is_empty(){
+let last=pos_of(f,blk.insts[blk.insts.len()-1])
+if last>0{
+at=last
+}
+}
+if at==0{
+continue
+}
+if not mine(src,at-1){
+continue
+}
+let loc=src.locate(at-1)
+if targets.len()<2{
+continue
+}
+var total=0
+var taken=0
+for o in 0..targets.len(){
+if dead_end(f,targets[o]){
+continue
+}
+total+=1
+if it.tally_out.get((base+b)*4096+(if o>4095{4095}else{o})).unwrap_or(0)>0{
+taken+=1
+}
+}
+if total<2{
+continue
+}
+let fi=file_of(mut files,loc.0)
+let was=files[fi].branches.get(loc.1).unwrap_or((0,0))
+let _o=files[fi].branches.insert(loc.1,(was.0+total,was.1+taken))
+}
+}
+files
+}
+/// `a` and `b` in one list: the lines run by either, the branches taken by either.
+pub fn merge(a:List[FileCov],b:List[FileCov])->List[FileCov]{
+var out=a
+for f in b{
+let k=file_of(mut out,f.name)
+for l in f.lines.keys(){
+let n=f.lines.get(l).unwrap_or(0)
+let was=out[k].lines.get(l).unwrap_or(0-1)
+if n>was{
+let _o=out[k].lines.insert(l,n)
+}
+}
+for l in f.branches.keys(){
+let n=f.branches.get(l).unwrap_or((0,0))
+let was=out[k].branches.get(l).unwrap_or((0,0))
+let _o=out[k].branches.insert(l,(if n.0>was.0{n.0}else{was.0},if n.1>was.1{n.1}else{was.1}))
+}
+}
+out
+}
+// Counts of one file: (lines, lines run, branch outcomes, branch outcomes taken).
+fn counts(f:FileCov)->(Int,Int,Int,Int){
+var lines=0
+var run=0
+for l in f.lines.keys(){
+lines+=1
+if f.lines.get(l).unwrap_or(0)>0{
+run+=1
+}
+}
+var outs=0
+var taken=0
+for l in f.branches.keys(){
+let n=f.branches.get(l).unwrap_or((0,0))
+outs+=n.0
+taken+=n.1
+}
+(lines,run,outs,taken)
+}
+// Tenths of a percent (1000 for nothing to cover).
+fn tenths(part:Int,whole:Int)->Int{
+if whole==0{
+1000
+}else{
+part*1000/whole
+}
+}
+fn pct(t:Int)->Str{
+"{t/10}.{t%10}"
+}
+// The lines of `f` with no run, ascending.
+fn missed_lines(f:FileCov)->List[Int]{
+var out:List[Int]=[]
+for l in f.lines.keys(){
+if f.lines.get(l).unwrap_or(0)==0{
+out.push(l)
+}
+}
+out.sorted()
+}
+// The lines with a branch outcome not taken, ascending.
+fn missed_branches(f:FileCov)->List[Int]{
+var out:List[Int]=[]
+for l in f.branches.keys(){
+let n=f.branches.get(l).unwrap_or((0,0))
+if n.1<n.0{
+out.push(l)
+}
+}
+out.sorted()
+}
+// `9, 14-15` for [9, 14, 15].
+fn ranges(ls:List[Int])->Str{
+var parts:List[Str]=[]
+var k=0
+while k<ls.len(){
+var e=k
+while e+1<ls.len()and ls[e+1]==ls[e]+1{
+e+=1
+}
+parts.push(if e>k{"{ls[k]}-{ls[e]}"}else{"{ls[k]}"})
+k=e+1
+}
+parts.join(", ")
+}
+fn sorted_files(files:List[FileCov])->List[FileCov]{
+var names:List[Str]=[]
+for f in files{
+names.push(f.name)
+}
+var out:List[FileCov]=[]
+for n in names.sorted(){
+for f in files{
+if f.name==n{
+out.push(f)
+}
+}
+}
+out
+}
+/// The whole program's line coverage in tenths of a percent (1000 when it has no lines).
+pub fn line_tenths(files:List[FileCov])->Int{
+var lines=0
+var run=0
+for f in files{
+let c=counts(f)
+lines+=c.0
+run+=c.1
+}
+tenths(run,lines)
+}
+/// The report as text: a line for each file, then the total, and under each the lines and branches the tests missed.
+pub fn text(files0:List[FileCov])->Str{
+let files=sorted_files(files0)
+var out:List[Str]=["coverage:"]
+var tl=0
+var tr=0
+var to=0
+var tt=0
+for f in files{
+let c=counts(f)
+tl+=c.0
+tr+=c.1
+to+=c.2
+tt+=c.3
+out.push("  {f.name}: lines {c.1}/{c.0} ({pct(tenths(c.1,c.0))}%), branches {c.3}/{c.2} ({pct(tenths(c.3,c.2))}%)")
+let ml=missed_lines(f)
+if not ml.is_empty(){
+out.push("    lines not run: {ranges(ml)}")
+}
+let mb=missed_branches(f)
+if not mb.is_empty(){
+out.push("    branches not taken at lines: {ranges(mb)}")
+}
+}
+out.push("  total: lines {tr}/{tl} ({pct(tenths(tr,tl))}%), branches {tt}/{to} ({pct(tenths(tt,to))}%)")
+out.join("\n")
+}
+fn ints_json(ls:List[Int])->Str{
+var parts:List[Str]=[]
+for l in ls{
+parts.push("{l}")
+}
+"[{parts.join(",")}]"
+}
+/// The report as JSON: `{"files":[{"file","lines":{"total","covered","percent","missed":[..]},"branches":{..}}],"total":{"lines":{..},"branches":{..}}}`
+/// (`percent` is a number with one decimal; 100.0 when there is nothing to cover).
+pub fn json(files0:List[FileCov])->Str{
+let files=sorted_files(files0)
+var rows:List[Str]=[]
+var tl=0
+var tr=0
+var to=0
+var tt=0
+for f in files{
+let c=counts(f)
+tl+=c.0
+tr+=c.1
+to+=c.2
+tt+=c.3
+rows.push("\{\"file\":{diag.json_str(f.name)},\"lines\":\{\"total\":{c.0},\"covered\":{c.1},\"percent\":{pct(tenths(c.1,c.0))},\"missed\":{ints_json(missed_lines(f))}\},\"branches\":\{\"total\":{c.2},\"covered\":{c.3},\"percent\":{pct(tenths(c.3,c.2))},\"missed\":{ints_json(missed_branches(f))}\}\}")
+}
+"\{\"files\":[{rows.join(",")}],\"total\":\{\"lines\":\{\"total\":{tl},\"covered\":{tr},\"percent\":{pct(tenths(tr,tl))}\},\"branches\":\{\"total\":{to},\"covered\":{tt},\"percent\":{pct(tenths(tt,to))}\}\}\}"
+}

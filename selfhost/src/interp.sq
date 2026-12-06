@@ -849,14 +849,23 @@ cov_prev:Int
 // The number `sir.name_hash` makes of each function's name, which the counters hash with the block (so that a native program of
 // `siq fuzz --native`, whose functions are numbered differently, counts the same edges).
 cov_ids:List[Int]
+// What `cov_on` counts: AFL's edges (`cov_edges`, for `siq fuzz`) and/or how often each block ran and where each branch went
+// (`tally_on`, for `siq test --coverage`): `tally_base[f]` is the index of the first block of function `f` in `tally`, and
+// `tally_out` counts the outcomes of a branch or a switch under the key `(base + block) * 4096 + outcome` (0 and 1 for a
+// branch: the else side and the then side; a switch: the case index, the default last; a switch of more than 4,095 cases counts its last ones together).
+pub cov_edges:Bool
+pub tally_on:Bool
+pub tally_base:List[Int]
+pub tally:List[Int]
+pub tally_out:Map[Int,Int]
 }
 pub const COV_SIZE=65536
 pub fn new_interp(funcs:List[sir.Func],cx:tyctx.Cx)->Interp{
-Interp{funcs:funcs,cx:cx,depth:0,max_depth:MAX_DEPTH,fuel:MAX_INT_FUEL,mem:[],kills:no_kills(funcs.len()),memo:Map.new(),pure:true,host:|n,a|err("`{n}` is not available"),frames:[],global:0,cancel_flag:0,boxes:[],free_boxes:[],failures:[],cells:[],locked:[],fakes:[0,0,0,0,0,0],cov_on:false,cov:[],cov_hit:[],cov_prev:0,cov_ids:[]}
+Interp{funcs:funcs,cx:cx,depth:0,max_depth:MAX_DEPTH,fuel:MAX_INT_FUEL,mem:[],kills:no_kills(funcs.len()),memo:Map.new(),pure:true,host:|n,a|err("`{n}` is not available"),frames:[],global:0,cancel_flag:0,boxes:[],free_boxes:[],failures:[],cells:[],locked:[],fakes:[0,0,0,0,0,0],cov_on:false,cov:[],cov_hit:[],cov_prev:0,cov_ids:[],cov_edges:false,tally_on:false,tally_base:[],tally:[],tally_out:Map.new()}
 }
 /// An interpreter for running a program: effects go to `host`.
 pub fn new_runner(funcs:List[sir.Func],cx:tyctx.Cx,host:|Str,List[Rv]|->Res[Rv,Str])->Interp{
-Interp{funcs:funcs,cx:cx,depth:0,max_depth:MAX_DEPTH,fuel:MAX_INT_FUEL,mem:[],kills:no_kills(funcs.len()),memo:Map.new(),pure:false,host:host,frames:[],global:0,cancel_flag:0,boxes:[],free_boxes:[],failures:[],cells:[],locked:[],fakes:[0,0,0,0,0,0],cov_on:false,cov:[],cov_hit:[],cov_prev:0,cov_ids:[]}
+Interp{funcs:funcs,cx:cx,depth:0,max_depth:MAX_DEPTH,fuel:MAX_INT_FUEL,mem:[],kills:no_kills(funcs.len()),memo:Map.new(),pure:false,host:host,frames:[],global:0,cancel_flag:0,boxes:[],free_boxes:[],failures:[],cells:[],locked:[],fakes:[0,0,0,0,0,0],cov_on:false,cov:[],cov_hit:[],cov_prev:0,cov_ids:[],cov_edges:false,tally_on:false,tally_base:[],tally:[],tally_out:Map.new()}
 }
 const MAX_INT_FUEL=9223372036854775807
 fn pure_blocked(head:Str)->Bool{
@@ -2060,6 +2069,7 @@ self.failures=[]
 /// Counts the edges of the runs that follow (`cov`), from a clean map.
 pub fn cover_on(mut self){
 self.cov_on=true
+self.cov_edges=true
 self.cov=zeros(COV_SIZE)
 self.cov_hit=[]
 self.cov_prev=0
@@ -2073,7 +2083,32 @@ self.cov.set(i,0)
 self.cov_hit=[]
 self.cov_prev=0
 }
+/// Counts how often each block runs and where each branch goes, from zero (`tally`, `tally_out`).
+pub fn tally_start(mut self){
+self.cov_on=true
+self.tally_on=true
+var base:List[Int]=[]
+var n=0
+for f in self.funcs{
+base.push(n)
+n+=f.blocks.len()
+}
+self.tally_base=base
+self.tally=zeros(n)
+self.tally_out=Map.new()
+}
+fn count_out(mut self,fid:Int,block:Int,outcome:Int){
+let key=(self.tally_base[fid]+block)*4096+(if outcome>4095{4095}else{outcome})
+let _old=self.tally_out.insert(key,self.tally_out.get(key).unwrap_or(0)+1)
+}
 fn cover(mut self,fid:Int,block:Int){
+if self.tally_on{
+let k=self.tally_base[fid]+block
+self.tally.set(k,self.tally[k]+1)
+}
+if not self.cov_edges{
+return
+}
 let h=self.cov_ids[fid]*2654435761+block*40503
 let cur=(h^(h>>16))&65535
 let i=(cur^self.cov_prev)&65535
@@ -2245,6 +2280,9 @@ self.cover(fid,block)
 TBranch(c,t,ta,e,ea)=>{
 match vals[c]{
 RBool(cond)=>{
+if self.tally_on{
+self.count_out(fid,block,if cond{1}else{0})
+}
 if cond{
 transfer(mut vals,f.blocks[t].params,ta,tmask,1)
 block=t
@@ -2262,13 +2300,17 @@ _=>return err("branch on a non-boolean")
 TSwitch(v,cases,d)=>{
 match vals[v]{
 RInt(k)=>{
-block=d
-for c in cases{
-if c.0==k{
-block=c.1
+var out=cases.len()
+for ci in 0..cases.len(){
+if cases[ci].0==k{
+out=ci
 break
 }
 }
+if self.tally_on{
+self.count_out(fid,block,out)
+}
+block=if out<cases.len(){cases[out].1}else{d}
 if self.cov_on{
 self.cover(fid,block)
 }
