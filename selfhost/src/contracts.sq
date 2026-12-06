@@ -1,0 +1,2274 @@
+// Contracts proved at compile time (6.5): a small prover for `requires` and `ensures` over integers, with no solver outside the compiler.
+//
+// What it is: a symbolic execution of a function body over linear terms (an `Int` is a sum of variables times constants), with the
+// conditions of `if`s and `assert`s and the function's `requires` as facts, and a refutation by Fourier-Motzkin elimination with integer
+// tightening of the facts together with the negation of the contract. A contract that is refuted that way holds on every path that
+// reaches it: it is `proved`, and the code the compiler writes has no test for it. A contract the facts allow to fail, for integers the
+// prover can name, is `disproved` and comes with those integers. Anything else stays what it is today, a test at run time.
+//
+// Why it is sound: every step either states what the code does exactly or says less (a call, a field or a product the prover cannot
+// follow is a fresh unknown of its type); a body with a loop, a closure, a `match`, `?`, `defer` or anything else that leaves or repeats
+// the straight line is not analysed at all. Integer overflow stops the program, so a fact about a value holds only where the value was
+// made; the contract's own `+ - *` must be shown not to overflow too, else removing its test would turn a panic into a result. The
+// prover's own arithmetic is checked: an overflow in it is "cannot tell". Every size is capped (variables, constraints, cases, paths).
+use pkg.ast
+use pkg.diag
+use pkg.resolver
+use pkg.typeck
+use pkg.types
+/// What the prover found for one contract: `status` is `proved`, `disproved` or `runtime`; `why` is the integers that break it, or what
+/// keeps it at run time.
+pub struct Verdict{
+pub fname:Str
+pub kind:Str
+pub index:Int
+pub lo:Int
+pub hi:Int
+pub status:Str
+pub why:Str
+pub item:Int
+}
+const MAXCON=300
+const MAXCUBE=64
+const MAXPATH=48
+const MAXNODE=60000
+// ------------------------------------------------------------------------------------------------ checked arithmetic
+fn cadd(a:Int,b:Int)->Opt[Int]{
+if b>0 and a>9223372036854775807-b{
+return none
+}
+if b<0 and a<-9223372036854775807-1-b{
+return none
+}
+some(a+b)
+}
+fn cmul(a:Int,b:Int)->Opt[Int]{
+if a==0 or b==0{
+return some(0)
+}
+if a==1{
+return some(b)
+}
+if b==1{
+return some(a)
+}
+if a==-9223372036854775807-1 or b==-9223372036854775807-1{
+return none
+}
+let x=if a<0{-a}else{a}
+let y=if b<0{-b}else{b}
+if x>9223372036854775807/y{
+return none
+}
+some(a*b)
+}
+fn mul_b(a:Int,b:Int,bad:Bool)->(Int,Bool){
+match cmul(a,b){
+some(x)=>(x,bad)
+none=>(0,true)
+}
+}
+fn add_b(a:Int,b:Int,bad:Bool)->(Int,Bool){
+match cadd(a,b){
+some(x)=>(x,bad)
+none=>(0,true)
+}
+}
+// Floor and ceiling of `a / b` for `b > 0`.
+fn fdiv(a:Int,b:Int)->Int{
+let q=a/b
+if a%b!=0 and a<0{
+q-1
+}else{
+q
+}
+}
+fn cdiv(a:Int,b:Int)->Int{
+let q=a/b
+if a%b!=0 and a>0{
+q+1
+}else{
+q
+}
+}
+fn gcd_i(a:Int,b:Int)->Int{
+var x=a
+var y=b
+while y!=0{
+let t=x%y
+x=y
+y=t
+}
+x
+}
+// ------------------------------------------------------------------------------------------------ linear terms
+// `c + sum cs[i] * v[vs[i]]`, the variables in increasing order, no zero coefficient. `bad` says that an overflow happened while it was made.
+struct Lin{
+c:Int
+vs:List[Int]
+cs:List[Int]
+bad:Bool
+}
+fn lconst(c:Int)->Lin{
+Lin{c:c,vs:[],cs:[],bad:false}
+}
+fn lvar(v:Int)->Lin{
+Lin{c:0,vs:[v],cs:[1],bad:false}
+}
+// `ka * a + kb * b`.
+fn lcomb(a:Lin,ka:Int,b:Lin,kb:Int)->Lin{
+var bad=a.bad or b.bad
+var vs:List[Int]=[]
+var cs:List[Int]=[]
+var i=0
+var j=0
+while i<a.vs.len()or j<b.vs.len(){
+var v=0
+var c=0
+if j>=b.vs.len()or(i<a.vs.len()and a.vs[i]<b.vs[j]){
+v=a.vs[i]
+let t=mul_b(a.cs[i],ka,bad)
+c=t.0
+bad=t.1
+i+=1
+}else if i>=a.vs.len()or b.vs[j]<a.vs[i]{
+v=b.vs[j]
+let t=mul_b(b.cs[j],kb,bad)
+c=t.0
+bad=t.1
+j+=1
+}else{
+v=a.vs[i]
+let t1=mul_b(a.cs[i],ka,bad)
+let t2=mul_b(b.cs[j],kb,t1.1)
+let t3=add_b(t1.0,t2.0,t2.1)
+c=t3.0
+bad=t3.1
+i+=1
+j+=1
+}
+if c>1099511627776 or c<-1099511627776{
+bad=true
+}
+if c!=0{
+vs.push(v)
+cs.push(c)
+}
+}
+let t1=mul_b(a.c,ka,bad)
+let t2=mul_b(b.c,kb,t1.1)
+let t3=add_b(t1.0,t2.0,t2.1)
+Lin{c:t3.0,vs:vs,cs:cs,bad:t3.1}
+}
+fn lsub(a:Lin,b:Lin)->Lin{
+lcomb(a,1,b,-1)
+}
+fn ladd(a:Lin,b:Lin)->Lin{
+lcomb(a,1,b,1)
+}
+fn lscale(a:Lin,k:Int)->Lin{
+lcomb(a,k,lconst(0),0)
+}
+fn lcoef(l:Lin,v:Int)->Int{
+for i in 0..l.vs.len(){
+if l.vs[i]==v{
+return l.cs[i]
+}
+}
+0
+}
+fn lkey(l:Lin)->Str{
+var s="{l.c}"
+for i in 0..l.vs.len(){
+s="{s},{l.cs[i]}v{l.vs[i]}"
+}
+s
+}
+// Divide by the gcd of the coefficients: `sum <= -c` becomes `sum / g <= floor(-c / g)`, the tightening that makes the elimination see integers.
+fn norm_le(l:Lin)->Lin{
+if l.vs.is_empty()or l.bad{
+return l
+}
+var g=0
+for c in l.cs{
+g=gcd_i(g,if c<0{-c}else{c})
+}
+if g<=1{
+return l
+}
+Lin{c:cdiv(l.c,g),vs:l.vs,cs:l.cs.map(|x|x/g),bad:false}
+}
+// ------------------------------------------------------------------------------------------------ formulas
+// `FLe(l)` is `l <= 0`, `FEq(l)` is `l == 0`; `FUnk` is a fact the prover could not write down.
+enum F{
+FTrue
+FFalse
+FLe(Lin)
+FEq(Lin)
+FAnd(List[F])
+FOr(List[F])
+FUnk
+}
+fn mk_le(l:Lin)->F{
+if l.bad{
+return F.FUnk
+}
+if l.vs.is_empty(){
+return if l.c<=0{F.FTrue}else{F.FFalse}
+}
+F.FLe(l)
+}
+fn mk_eq(l:Lin)->F{
+if l.bad{
+return F.FUnk
+}
+if l.vs.is_empty(){
+return if l.c==0{F.FTrue}else{F.FFalse}
+}
+F.FEq(l)
+}
+fn fand(a:F,b:F)->F{
+match a{
+FFalse=>{
+return F.FFalse
+}
+FTrue=>{
+return b
+}
+_=>{}
+}
+match b{
+FFalse=>{
+return F.FFalse
+}
+FTrue=>{
+return a
+}
+_=>{}
+}
+F.FAnd([a,b])
+}
+fn forr(a:F,b:F)->F{
+match a{
+FTrue=>{
+return F.FTrue
+}
+FFalse=>{
+return b
+}
+_=>{}
+}
+match b{
+FTrue=>{
+return F.FTrue
+}
+FFalse=>{
+return a
+}
+_=>{}
+}
+F.FOr([a,b])
+}
+fn fneg(f:F)->F{
+match f{
+FTrue=>F.FFalse
+FFalse=>F.FTrue
+FUnk=>F.FUnk
+FLe(l)=>mk_le(lsub(lconst(1),l))
+FEq(l)=>forr(mk_le(ladd(l,lconst(1))),mk_le(lsub(lconst(1),l)))
+FAnd(xs)=>F.FOr(xs.map(|x|fneg(x)))
+FOr(xs)=>F.FAnd(xs.map(|x|fneg(x)))
+}
+}
+fn has_unk(f:F)->Bool{
+match f{
+FUnk=>true
+FAnd(xs)=>xs.any(|x|has_unk(x))
+FOr(xs)=>xs.any(|x|has_unk(x))
+_=>false
+}
+}
+// A conjunction of `l <= 0` and `l == 0`.
+struct Cube{
+les:List[Lin]
+eqs:List[Lin]
+}
+fn cube_and(a:Cube,b:Cube)->Cube{
+var les=a.les
+for l in b.les{
+les.push(l)
+}
+var eqs=a.eqs
+for l in b.eqs{
+eqs.push(l)
+}
+Cube{les:les,eqs:eqs}
+}
+// The cubes whose union is `f`, or `none` when there are more than `MAXCUBE` or a fact is unknown.
+fn dnf(f:F)->Opt[List[Cube]]{
+match f{
+FTrue=>some([Cube{les:[],eqs:[]}])
+FFalse=>some([])
+FUnk=>none
+FLe(l)=>some([Cube{les:[l],eqs:[]}])
+FEq(l)=>some([Cube{les:[],eqs:[l]}])
+FAnd(xs)=>{
+var acc:List[Cube]=[Cube{les:[],eqs:[]}]
+for x in xs{
+let d=match dnf(x){
+some(v)=>v
+none=>return none
+}
+var next:List[Cube]=[]
+for a in acc{
+for b in d{
+next.push(cube_and(a,b))
+}
+}
+if next.len()>MAXCUBE{
+return none
+}
+acc=next
+}
+some(acc)
+}
+FOr(xs)=>{
+var acc:List[Cube]=[]
+for x in xs{
+let d=match dnf(x){
+some(v)=>v
+none=>return none
+}
+for c in d{
+acc.push(c)
+}
+if acc.len()>MAXCUBE{
+return none
+}
+}
+some(acc)
+}
+}
+}
+// ------------------------------------------------------------------------------------------------ values and states
+enum Val{
+VI(Lin)
+VB(F)
+VO
+}
+struct St{
+env:Map[Int,Val]
+hyps:List[F]
+// The statements still to run, the next one last.
+todo:List[ast.Stmt]
+// A loop body run once: the end of its statements is not the end of the function.
+sub:Bool
+}
+fn int_range(k:types.IntTy)->Opt[(Int,Int)]{
+match k{
+I8=>some((-128,127))
+I16=>some((-32768,32767))
+I32=>some((-2147483648,2147483647))
+I64=>some((-9223372036854775807-1,9223372036854775807))
+U8=>some((0,255))
+U16=>some((0,65535))
+U32=>some((0,4294967295))
+U64=>none
+}
+}
+fn range_f(l:Lin,k:types.IntTy)->F{
+match k{
+I64=>{
+// `Int` is `-M - 1 ..= M` for a variable `M` that is at least 2^62 (variable 0): a bound written with its own value would not fit
+// in the prover's arithmetic once one is added to it. A proof for every such `M` is a proof for the real one.
+let low=lcomb(lvar(0),-1,lconst(1),-1)
+return fand(mk_le(lsub(l,lvar(0))),mk_le(lsub(low,l)))
+}
+_=>{}
+}
+match int_range(k){
+some(r)=>fand(mk_le(lsub(l,lconst(r.1))),mk_le(lsub(lconst(r.0),l)))
+none=>F.FUnk
+}
+}
+// What stops the analysis of a whole function: a node that leaves the straight line, repeats it, or hides a way out.
+fn bad_kind(e:ast.Expr)->Bool{
+match e.kind{
+Return(_)=>true
+Try(_)=>true
+Closure{..}=>true
+Match{..}=>true
+For{..}=>true
+While{..}=>true
+Loop(_)=>true
+Break(_)=>true
+Continue=>true
+With{..}=>true
+Unsafe(_)=>true
+Comptime(_)=>true
+BlockExpr(_)=>true
+_=>false
+}
+}
+fn clean(e:ast.Expr)->Bool{
+not ast.walk(e,[]).any(|x|bad_kind(x))
+}
+fn opt_clean(e:Opt[ast.Expr])->Bool{
+match e{
+some(x)=>clean(x)
+none=>true
+}
+}
+// The `if` of a statement or of a `let`: the condition is plain and the branches are blocks the prover follows. `lp` is true inside a
+// loop body, where no `return` is followed (the loop is run once, from an unknown state, and the paths that leave it are not).
+fn if_ok(e:ast.Expr,lp:Bool)->Bool{
+match e.kind{
+If{cond,then,else_}=>{
+if not clean(cond)or not block_ok(then,lp){
+return false
+}
+match else_{
+some(x)=>{
+match x.kind{
+BlockExpr(b)=>block_ok(b,lp)
+If{..}=>if_ok(x,lp)
+_=>false
+}
+}
+none=>true
+}
+}
+_=>false
+}
+}
+fn is_if(e:ast.Expr)->Bool{
+match e.kind{
+If{..}=>true
+_=>false
+}
+}
+// `for i in a..b` and `while cond`, over integers, with a body the prover follows.
+fn loop_ok(x:ast.Expr)->Bool{
+match x.kind{
+For{pat,iter,body}=>{
+match pat.kind{
+Bind(_)=>{}
+_=>return false
+}
+match iter.kind{
+Range{lo,hi,..}=>{
+match lo{
+some(a)=>{
+match hi{
+some(b)=>clean(a)and clean(b)and block_ok(body,true)
+none=>false
+}
+}
+none=>false
+}
+}
+_=>false
+}
+}
+While{cond,body}=>clean(cond)and block_ok(body,true)
+_=>false
+}
+}
+fn block_ok(b:ast.Block,lp:Bool)->Bool{
+if b.stmts.len()>200 or not b.bounds.is_empty(){
+return false
+}
+for s in b.stmts{
+let good=match s.kind{
+Let{init,..}=>if is_if(init){if_ok(init,lp)}else{clean(init)}
+Var{init,..}=>if is_if(init){if_ok(init,lp)}else{clean(init)}
+Assign{place,value,..}=>clean(place)and clean(value)
+Assert{cond,msg}=>clean(cond)and opt_clean(msg)
+Defer(_)=>false
+ExprStmt(x)=>{
+match x.kind{
+Return(v)=>not lp and opt_clean(v)
+If{..}=>if_ok(x,lp)
+For{..}=>loop_ok(x)
+While{..}=>loop_ok(x)
+_=>clean(x)
+}
+}
+}
+if not good{
+return false
+}
+}
+true
+}
+// The locals a block may change: assigned, given with `mut`, or the receiver of a call on a variable.
+fn assigned_stmts(ck:typeck.Ck,b:ast.Block,mut out:List[Int]){
+for s in b.stmts{
+match s.kind{
+Assign{place,..}=>{
+match place.kind{
+Ident(_)=>{
+match ck.uses.get(place.span.lo){
+some(Local(id))=>out.push(id)
+_=>{}
+}
+}
+_=>{}
+}
+}
+Let{init,..}=>assigned_expr(ck,init,mut out)
+Var{init,..}=>assigned_expr(ck,init,mut out)
+ExprStmt(x)=>assigned_expr(ck,x,mut out)
+_=>{}
+}
+}
+}
+fn assigned_expr(ck:typeck.Ck,x:ast.Expr,mut out:List[Int]){
+match x.kind{
+If{then,else_,..}=>{
+assigned_stmts(ck,then,mut out)
+match else_{
+some(y)=>{
+match y.kind{
+BlockExpr(b)=>assigned_stmts(ck,b,mut out)
+_=>assigned_expr(ck,y,mut out)
+}
+}
+none=>{}
+}
+}
+For{body,..}=>assigned_stmts(ck,body,mut out)
+While{body,..}=>assigned_stmts(ck,body,mut out)
+_=>{}
+}
+}
+fn assigned_in(ck:typeck.Ck,b:ast.Block)->List[Int]{
+var out:List[Int]=[]
+assigned_stmts(ck,b,mut out)
+for x in ast.walk_block(b,[]){
+match x.kind{
+Call{callee,args}=>{
+for a in args{
+match a.mode{
+Mut=>{
+match a.expr.kind{
+Ident(_)=>{
+match ck.uses.get(a.expr.span.lo){
+some(Local(id))=>out.push(id)
+_=>{}
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
+match callee.kind{
+Field{base,..}=>{
+match base.kind{
+Ident(_)=>{
+match ck.uses.get(base.span.lo){
+some(Local(id))=>out.push(id)
+_=>{}
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
+out
+}
+// ------------------------------------------------------------------------------------------------ the prover
+struct P{
+ck:typeck.Ck
+local_at:Map[Int,Int]
+vname:List[Str]
+vkind:List[Int]
+vbool:List[Bool]
+atoms:Map[Str,Int]
+lenvars:Map[Int,Int]
+// Facts about the function's inputs that hold on every path: the range of each parameter, a length is not negative.
+base:List[F]
+ens:List[ast.Ensures]
+// Evaluating a contract that is to be proved: anything the prover cannot follow makes the answer "cannot tell".
+goal:Bool
+unsup:Bool
+bail:Str
+paths:Int
+nodes:Int
+model:Str
+// Per `ensures`: 0 proved on the paths so far, 1 not shown, 2 disproved (and the integers).
+est:List[Int]
+ewhy:List[Str]
+// The functions whose `requires` can go when every call proves it: a call site is (where the name is written, the callee, what each
+// `requires` of it did there).
+elig:Map[Int,Bool]
+sites:List[(Int,Int,List[Bool])]
+// Above 0 while the calls inside an expression the prover does not follow are looked at (they may not run: nothing they show is certain).
+quiet:Int
+steps:Int
+}
+// What the analysis of one function leaves: the verdicts of its own contracts, and what its calls showed about the contracts of others.
+struct FnOut{
+vs:List[Verdict]
+sites:List[(Int,Int,List[Bool])]
+}
+impl P{
+fn fresh(mut self,name:Str,kind:Int,is_bool:Bool)->Int{
+self.vname.push(name)
+self.vkind.push(kind)
+self.vbool.push(is_bool)
+self.vname.len()-1
+}
+fn ty_of(self,e:ast.Expr)->Opt[types.Ty]{
+self.ck.expr_types.get(typeck.key(e.span.lo,e.span.hi))
+}
+fn local_of(self,e:ast.Expr)->Int{
+match e.kind{
+Ident(_)=>{
+match self.ck.uses.get(e.span.lo){
+some(Local(id))=>id
+_=>-1
+}
+}
+_=>-1
+}
+}
+fn local_at_lo(self,lo:Int)->Int{
+self.local_at.get(lo).unwrap_or(-1)
+}
+fn int_kind(self,t:Opt[types.Ty])->Opt[types.IntTy]{
+match t{
+some(TInt(k))=>{
+match int_range(k){
+some(_)=>some(k)
+none=>none
+}
+}
+_=>none
+}
+}
+fn is_bool_ty(self,t:Opt[types.Ty])->Bool{
+match t{
+some(TBool)=>true
+_=>false
+}
+}
+// A value the prover cannot follow: a fresh unknown of the expression's type (an integer in its range, a truth value), or nothing for
+// any other type.
+fn opaque(mut self,e:ast.Expr,mut st:St)->(Val,F){
+if self.goal{
+self.unsup=true
+}else if not self.elig.is_empty(){
+// A call in what is not followed still names a function: it must be seen, or its `requires` could not go.
+for sub in ast.walk(e,[]){
+match sub.kind{
+Call{callee,..}=>{
+if not(sub.span.lo==e.span.lo and sub.span.hi==e.span.hi){
+match self.callee_item(callee){
+some(i)=>{
+if self.elig.contains(i){
+var scratch=st
+self.quiet+=1
+let _r=self.eval(sub,mut scratch)
+self.quiet-=1
+}
+}
+none=>{}
+}
+}
+}
+_=>{}
+}
+}
+}
+let t=self.ty_of(e)
+match self.int_kind(t){
+some(k)=>{
+let v=self.fresh("?",2,false)
+return(Val.VI(lvar(v)),range_f(lvar(v),k))
+}
+none=>{}
+}
+if self.is_bool_ty(t){
+let v=self.fresh("?",2,true)
+return(Val.VB(mk_le(lsub(lconst(1),lvar(v)))),fand(mk_le(lsub(lvar(v),lconst(1))),mk_le(lsub(lconst(0),lvar(v)))))
+}
+(Val.VO,F.FTrue)
+}
+// A call may change a local it is given with `mut` or a variable it is the receiver of: that local is a fresh unknown afterwards.
+fn havoc(mut self,id:Int,mut st:St){
+if id<0{
+return
+}
+match st.env.get(id){
+some(VI(_))=>{
+let k=match self.ck.local_types[id]{
+TInt(k)=>k
+_=>types.IntTy.I64
+}
+let v=self.fresh("?",2,false)
+let _p=st.env.insert(id,Val.VI(lvar(v)))
+st.hyps.push(range_f(lvar(v),k))
+}
+some(VB(_))=>{
+let v=self.fresh("?",2,true)
+let _p=st.env.insert(id,Val.VB(mk_le(lsub(lconst(1),lvar(v)))))
+st.hyps.push(fand(mk_le(lsub(lvar(v),lconst(1))),mk_le(lsub(lconst(0),lvar(v)))))
+}
+_=>{}
+}
+}
+fn len_var(mut self,base:ast.Expr)->Opt[Int]{
+let id=self.local_of(base)
+if id<0{
+return none
+}
+match self.lenvars.get(id){
+some(v)=>return some(v)
+none=>{}
+}
+none
+}
+fn product(mut self,a:Lin,b:Lin)->Lin{
+let ka=lkey(a)
+let kb=lkey(b)
+let key=if ka<kb{"{ka}*{kb}"}else{"{kb}*{ka}"}
+match self.atoms.get(key){
+some(v)=>lvar(v)
+none=>{
+let v=self.fresh("?",2,false)
+let _p=self.atoms.insert(key,v)
+lvar(v)
+}
+}
+}
+// The value of `e` and the condition under which evaluating it does not stop the program.
+fn eval(mut self,e:ast.Expr,mut st:St)->(Val,F){
+match e.kind{
+IntLit(s)=>{
+match self.int_kind(self.ty_of(e)){
+some(_)=>{
+match s.parse_int(){
+some(n)=>return(Val.VI(lconst(n)),F.FTrue)
+none=>{}
+}
+}
+none=>{}
+}
+}
+BoolLit(b)=>{
+return(Val.VB(if b{F.FTrue}else{F.FFalse}),F.FTrue)
+}
+Ident(_)=>{
+let id=self.local_of(e)
+if id>=0{
+match st.env.get(id){
+some(v)=>return(v,F.FTrue)
+none=>{}
+}
+}
+}
+Unary{op,expr}=>{
+let r=self.eval(expr,mut st)
+match op{
+Neg=>{
+match r.0{
+VI(l)=>{
+match self.int_kind(self.ty_of(e)){
+some(k)=>{
+let n=lscale(l,-1)
+return(Val.VI(n),fand(r.1,range_f(n,k)))
+}
+none=>{}
+}
+}
+_=>{}
+}
+}
+Not=>{
+match r.0{
+VB(f)=>return(Val.VB(fneg(f)),r.1)
+_=>{}
+}
+}
+_=>{}
+}
+}
+Binary{op,lhs,rhs}=>{
+return self.binary(e,op,lhs,rhs,mut st)
+}
+Call{callee,args}=>{
+if not self.goal{
+match self.callee_item(callee){
+some(i)=>{
+match self.call_site(e,callee,i,args,mut st){
+some(r)=>return r
+none=>{}
+}
+}
+none=>{}
+}
+}
+match callee.kind{
+Field{base,name}=>{
+if name.name=="len"and args.is_empty(){
+match self.len_var(base){
+some(v)=>return(Val.VI(lvar(v)),F.FTrue)
+none=>{}
+}
+}
+// A method on a variable may change it (`mut self`).
+let id=self.local_of(base)
+if id>=0 and self.ck.rlocals[id].mutable{
+self.havoc(id,mut st)
+}
+}
+_=>{}
+}
+for a in args{
+match a.mode{
+Mut=>self.havoc(self.local_of(a.expr),mut st)
+_=>{}
+}
+}
+}
+_=>{}
+}
+self.opaque(e,mut st)
+}
+// The function a call names, when it is one the program defines (a plain name, or `module.name`).
+fn callee_item(self,callee:ast.Expr)->Opt[Int]{
+var at=-1
+match callee.kind{
+Ident(_)=>at=callee.span.lo
+Field{base,name}=>{
+match base.kind{
+Ident(_)=>{
+match self.ck.uses.get(base.span.lo){
+some(Import(_))=>at=name.span.lo
+_=>{}
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+if at<0{
+return none
+}
+match self.ck.uses.get(at){
+some(Item(i))=>{
+match self.ck.cx.items[i].kind{
+Fn(_)=>some(i)
+_=>none
+}
+}
+_=>none
+}
+}
+// A call of a function with contracts: what the callee requires is a goal here (recorded for the callee: its test goes when every call
+// proves it), what it ensures is a fact about the result. `none` leaves the call to the general rule.
+fn call_site(mut self,e:ast.Expr,callee:ast.Expr,i:Int,args:List[ast.Arg],mut st:St)->Opt[(Val,F)]{
+let f=match self.ck.cx.items[i].kind{
+Fn(x)=>x
+_=>return none
+}
+if not f.generics.is_empty()or f.params.len()!=args.len()or(f.reqs.is_empty()and f.ens.is_empty()){
+return none
+}
+var cenv:Map[Int,Val]=Map.new()
+var anymut=false
+var argd=F.FTrue
+for k in 0..args.len(){
+let r=self.eval(args[k].expr,mut st)
+argd=fand(argd,r.1)
+match args[k].mode{
+Mut=>anymut=true
+_=>{}
+}
+let id=self.local_at_lo(f.params[k].name.span.lo)
+if id>=0{
+let _p=cenv.insert(id,r.0)
+}
+}
+st.hyps.push(argd)
+var oks:List[Bool]=[]
+for k in 0..f.reqs.len(){
+self.goal=true
+self.unsup=false
+var c2=St{env:cenv,hyps:[],todo:[],sub:false}
+let r=self.eval(f.reqs[k],mut c2)
+self.goal=false
+var ok=false
+match r.0{
+VB(g)=>{
+if not self.unsup{
+let conj=fand(r.1,g)
+var fs=st.hyps
+fs.push(fneg(conj))
+let sv=self.solve(fs)
+if sv==0{
+ok=true
+}
+if not has_unk(conj){
+st.hyps.push(conj)
+}
+}
+}
+_=>{}
+}
+oks.push(ok)
+}
+if self.elig.contains(i){
+self.sites.push((callee.span.lo,i,oks))
+}
+for a in args{
+match a.mode{
+Mut=>self.havoc(self.local_of(a.expr),mut st)
+_=>{}
+}
+}
+// The result: an unknown of its type with what the callee ensures.
+var res=Val.VO
+let t=self.ty_of(e)
+match self.int_kind(t){
+some(k)=>{
+let v=self.fresh("?",2,false)
+res=Val.VI(lvar(v))
+st.hyps.push(range_f(lvar(v),k))
+}
+none=>{
+if self.is_bool_ty(t){
+let v=self.fresh("?",2,true)
+res=Val.VB(mk_le(lsub(lconst(1),lvar(v))))
+st.hyps.push(fand(mk_le(lsub(lvar(v),lconst(1))),mk_le(lsub(lconst(0),lvar(v)))))
+}
+}
+}
+if not anymut{
+for en in f.ens{
+var c3=St{env:cenv,hyps:[],todo:[],sub:false}
+match en.binding{
+some(b)=>{
+let l=self.local_at_lo(b.span.lo)
+if l>=0{
+let _p=c3.env.insert(l,res)
+}
+}
+none=>{}
+}
+let r=self.eval(en.cond,mut c3)
+match r.0{
+VB(g)=>{
+let conj=fand(r.1,g)
+if not has_unk(conj){
+st.hyps.push(conj)
+}
+}
+_=>{}
+}
+}
+}
+some((res,F.FTrue))
+}
+fn binary(mut self,e:ast.Expr,op:ast.BinOp,lhs:ast.Expr,rhs:ast.Expr,mut st:St)->(Val,F){
+let a=self.eval(lhs,mut st)
+let b=self.eval(rhs,mut st)
+let d=fand(a.1,b.1)
+match op{
+And=>{
+match a.0{
+VB(x)=>{
+match b.0{
+VB(y)=>{
+// The right side is evaluated only where the left one holds.
+return(Val.VB(fand(x,y)),fand(a.1,forr(fneg(x),b.1)))
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
+Or=>{
+match a.0{
+VB(x)=>{
+match b.0{
+VB(y)=>{
+return(Val.VB(forr(x,y)),fand(a.1,forr(x,b.1)))
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
+Lt=>{
+match a.0{
+VI(x)=>{
+match b.0{
+VI(y)=>return(Val.VB(mk_le(ladd(lsub(x,y),lconst(1)))),d)
+_=>{}
+}
+}
+_=>{}
+}
+}
+Le=>{
+match a.0{
+VI(x)=>{
+match b.0{
+VI(y)=>return(Val.VB(mk_le(lsub(x,y))),d)
+_=>{}
+}
+}
+_=>{}
+}
+}
+Gt=>{
+match a.0{
+VI(x)=>{
+match b.0{
+VI(y)=>return(Val.VB(mk_le(ladd(lsub(y,x),lconst(1)))),d)
+_=>{}
+}
+}
+_=>{}
+}
+}
+Ge=>{
+match a.0{
+VI(x)=>{
+match b.0{
+VI(y)=>return(Val.VB(mk_le(lsub(y,x))),d)
+_=>{}
+}
+}
+_=>{}
+}
+}
+Eq=>{
+match a.0{
+VI(x)=>{
+match b.0{
+VI(y)=>return(Val.VB(mk_eq(lsub(x,y))),d)
+_=>{}
+}
+}
+VB(x)=>{
+match b.0{
+VB(y)=>return(Val.VB(forr(fand(x,y),fand(fneg(x),fneg(y)))),d)
+_=>{}
+}
+}
+_=>{}
+}
+}
+Ne=>{
+match a.0{
+VI(x)=>{
+match b.0{
+VI(y)=>return(Val.VB(fneg(mk_eq(lsub(x,y)))),d)
+_=>{}
+}
+}
+VB(x)=>{
+match b.0{
+VB(y)=>return(Val.VB(forr(fand(x,fneg(y)),fand(fneg(x),y))),d)
+_=>{}
+}
+}
+_=>{}
+}
+}
+Add=>{
+return self.arith(e,a,b,1,mut st)
+}
+Sub=>{
+return self.arith(e,a,b,-1,mut st)
+}
+Mul=>{
+return self.arith(e,a,b,0,mut st)
+}
+_=>{}
+}
+self.opaque(e,mut st)
+}
+// `a + b`, `a - b` (`sign` 1, -1) or `a * b` (0): exact, and defined where the result is in the type's range.
+fn arith(mut self,e:ast.Expr,a:(Val,F),b:(Val,F),sign:Int,mut st:St)->(Val,F){
+match self.int_kind(self.ty_of(e)){
+some(k)=>{
+match a.0{
+VI(x)=>{
+match b.0{
+VI(y)=>{
+var r=lconst(0)
+if sign!=0{
+r=lcomb(x,1,y,sign)
+}else if x.vs.is_empty(){
+r=lscale(y,x.c)
+}else if y.vs.is_empty(){
+r=lscale(x,y.c)
+}else{
+r=self.product(x,y)
+}
+return(Val.VI(r),fand(fand(a.1,b.1),range_f(r,k)))
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
+none=>{}
+}
+self.opaque(e,mut st)
+}
+// ------------------------------------------------------------------------------------------------ solving
+// Whether the cube has no integer point: eliminate the equalities that have a unit coefficient, then Fourier-Motzkin on the rest.
+// `false` is "cannot tell".
+fn refute_cube(self,c:Cube)->Bool{
+var les:List[Lin]=[]
+for l in c.les{
+if l.bad{
+return false
+}
+les.push(l)
+}
+var pending=c.eqs
+while not pending.is_empty(){
+let e0=match pending.pop(){
+some(x)=>x
+none=>break
+}
+if e0.bad{
+return false
+}
+if e0.vs.is_empty(){
+if e0.c!=0{
+return true
+}
+continue
+}
+var g=0
+for k in e0.cs{
+g=gcd_i(g,if k<0{-k}else{k})
+}
+if e0.c%g!=0{
+return true
+}
+let e=Lin{c:e0.c/g,vs:e0.vs,cs:e0.cs.map(|x|x/g),bad:false}
+var at=-1
+for i in 0..e.cs.len(){
+if e.cs[i]==1 or e.cs[i]==-1{
+at=i
+}
+}
+if at<0{
+les.push(e)
+les.push(lscale(e,-1))
+continue
+}
+let x=e.vs[at]
+let a=e.cs[at]
+var les2:List[Lin]=[]
+for l in les{
+let k=lcoef(l,x)
+if k==0{
+les2.push(l)
+}else{
+les2.push(lcomb(l,1,e,-k*a))
+}
+}
+les=les2
+var pend2:List[Lin]=[]
+for l in pending{
+let k=lcoef(l,x)
+if k==0{
+pend2.push(l)
+}else{
+pend2.push(lcomb(l,1,e,-k*a))
+}
+}
+pending=pend2
+}
+// Fourier-Motzkin.
+var rounds=0
+while rounds<40{
+rounds+=1
+var live:List[Lin]=[]
+for l in les{
+if l.bad{
+return false
+}
+let n=norm_le(l)
+if n.vs.is_empty(){
+if n.c>0{
+return true
+}
+}else{
+live.push(n)
+}
+}
+les=live
+if les.is_empty(){
+return false
+}
+if les.len()>MAXCON{
+return false
+}
+// The variable with the fewest pairs of bounds.
+var vars:List[Int]=[]
+for l in les{
+for v in l.vs{
+if not vars.contains(v){
+vars.push(v)
+}
+}
+}
+var best=-1
+var best_cost=-1
+for v in vars{
+var np=0
+var nn=0
+for l in les{
+let k=lcoef(l,v)
+if k>0{
+np+=1
+}else if k<0{
+nn+=1
+}
+}
+let cost=np*nn-np-nn
+if best<0 or cost<best_cost{
+best=v
+best_cost=cost
+}
+}
+var next:List[Lin]=[]
+var pos:List[Lin]=[]
+var neg:List[Lin]=[]
+for l in les{
+let k=lcoef(l,best)
+if k>0{
+pos.push(l)
+}else if k<0{
+neg.push(l)
+}else{
+next.push(l)
+}
+}
+for p in pos{
+for n in neg{
+let kp=lcoef(p,best)
+let kn=-lcoef(n,best)
+next.push(lcomb(p,kn,n,kp))
+if next.len()>MAXCON*2{
+return false
+}
+}
+}
+les=next
+}
+false
+}
+// The value of a term under an assignment, or `none` when the arithmetic would overflow.
+fn eval_lin(self,l:Lin,vars:List[Int],vals:List[Int])->Opt[Int]{
+var acc=l.c
+var mk=0
+for i in 0..l.vs.len(){
+if l.vs[i]==0{
+mk=l.cs[i]
+continue
+}
+var x=0
+var found=false
+for j in 0..vars.len(){
+if vars[j]==l.vs[i]{
+x=vals[j]
+found=true
+}
+}
+if not found{
+return none
+}
+let t=match cmul(l.cs[i],x){
+some(p)=>p
+none=>return none
+}
+acc=match cadd(acc,t){
+some(p)=>p
+none=>return none
+}
+}
+// The term of `M` last, `M` being the largest `Int`: when it does not fit the answer is a number of the right sign, which is all a
+// comparison with 0 reads.
+if mk==0{
+return some(acc)
+}
+let mt=match cmul(mk,9223372036854775807){
+some(p)=>p
+none=>return none
+}
+match cadd(acc,mt){
+some(p)=>some(p)
+none=>some(if mt>0{9223372036854775807}else{-9223372036854775807-1})
+}
+}
+// Integers for the variables of the cube that satisfy it, by a search over the constants the cube mentions; the text of those that are
+// inputs of the function. `false` when there are variables the prover does not know the meaning of (products, calls) or no point is found.
+fn find_model(mut self,c:Cube)->Bool{
+var vars:List[Int]=[]
+for l in c.les{
+for v in l.vs{
+if not vars.contains(v){
+vars.push(v)
+}
+}
+}
+for l in c.eqs{
+for v in l.vs{
+if not vars.contains(v){
+vars.push(v)
+}
+}
+}
+if vars.len()>7{
+return false
+}
+for v in vars{
+if self.vkind[v]==2{
+return false
+}
+}
+var base:List[Int]=[0,1,-1,2,-2,3,-3,4,5,-5,7,10,-10,100,-100,1000,-1000]
+var cons:List[Lin]=[]
+var iseq:List[Bool]=[]
+for l in c.les{
+cons.push(l)
+iseq.push(false)
+}
+for l in c.eqs{
+cons.push(l)
+iseq.push(true)
+}
+var cands:List[List[Int]]=[]
+for v in vars{
+var cs:List[Int]=[]
+for b in base{
+cs.push(b)
+}
+for l in cons{
+let k=lcoef(l,v)
+if k!=0{
+for d in[-1,0,1]{
+let nc=if l.c==-9223372036854775807-1{9223372036854775807}else{-l.c}
+let q=match cadd(fdiv(nc,if k<0{-k}else{k}),d){
+some(x)=>x
+none=>0
+}
+if not cs.contains(q){
+cs.push(q)
+}
+if not cs.contains(-q)and q!=-9223372036854775807-1{
+cs.push(-q)
+}
+}
+}
+}
+if self.vbool[v]{
+cs=[0,1]
+}
+if self.vkind[v]==3{
+cs=[9223372036854775807]
+}else{
+cs=cs.filter(|x|x<=1099511627776 and x>=-1099511627776)
+}
+cands.push(cs)
+}
+// The level at which each constraint has all its variables.
+var at:List[Int]=[]
+for l in cons{
+var m=-1
+for v in l.vs{
+for j in 0..vars.len(){
+if vars[j]==v and j>m{
+m=j
+}
+}
+}
+at.push(m)
+}
+var vals:List[Int]=[]
+self.nodes=0
+if not self.dfs(0,vars,cands,cons,iseq,at,mut vals){
+return false
+}
+var parts:List[Str]=[]
+for j in 0..vars.len(){
+if self.vkind[vars[j]]!=0{
+continue
+}
+let name=self.vname[vars[j]]
+if self.vbool[vars[j]]{
+parts.push("{name} = {if vals[j]==1{"true"}else{"false"}}")
+}else{
+parts.push("{name} = {vals[j]}")
+}
+}
+self.model=parts.join(", ")
+true
+}
+fn dfs(mut self,level:Int,vars:List[Int],cands:List[List[Int]],cons:List[Lin],iseq:List[Bool],at:List[Int],mut vals:List[Int])->Bool{
+// The constraints that have all their variables once `level` variables are set.
+for k in 0..cons.len(){
+if at[k]==level-1{
+match self.eval_lin(cons[k],vars,vals){
+some(x)=>{
+if iseq[k]{
+if x!=0{
+return false
+}
+}else if x>0{
+return false
+}
+}
+none=>return false
+}
+}
+}
+if level==vars.len(){
+return true
+}
+for cand in cands[level]{
+self.nodes+=1
+if self.nodes>MAXNODE{
+return false
+}
+vals.push(cand)
+if self.dfs(level+1,vars,cands,cons,iseq,at,mut vals){
+return true
+}
+let _p=vals.pop()
+}
+false
+}
+// The facts `fs` together: 0 no integer solution, 1 a solution of inputs (in `model`), 2 cannot tell.
+fn solve(mut self,fs:List[F])->Int{
+var all:List[F]=[]
+for f in self.base{
+all.push(f)
+}
+for f in fs{
+all.push(f)
+}
+let cubes=match dnf(F.FAnd(all)){
+some(x)=>x
+none=>return 2
+}
+var open:List[Cube]=[]
+for c in cubes{
+if not self.refute_cube(c){
+open.push(c)
+}
+}
+if open.is_empty(){
+return 0
+}
+for c in open{
+if self.find_model(c){
+return 1
+}
+}
+2
+}
+// ------------------------------------------------------------------------------------------------ paths
+// The statements of a block for a branch of a `let x = if ..`: the last expression becomes `let x = <it>`.
+fn value_branch(self,b:ast.Block,pat:ast.Pat,ty:Opt[ast.Type],s:ast.Stmt,var_name:Opt[ast.Ident])->Opt[List[ast.Stmt]]{
+if b.stmts.is_empty(){
+return none
+}
+var out:List[ast.Stmt]=[]
+for i in 0..b.stmts.len()-1{
+out.push(b.stmts[i])
+}
+let last=b.stmts[b.stmts.len()-1]
+match last.kind{
+ExprStmt(x)=>{
+match var_name{
+some(n)=>out.push(ast.Stmt{kind:ast.StmtKind.Var{name:n,ty:ty,init:x},span:s.span})
+none=>out.push(ast.Stmt{kind:ast.StmtKind.Let{pat:pat,ty:ty,init:x},span:s.span})
+}
+some(out)
+}
+_=>none
+}
+}
+fn else_stmts(self,else_:Opt[ast.Expr])->List[ast.Stmt]{
+match else_{
+some(x)=>{
+match x.kind{
+BlockExpr(b)=>b.stmts
+_=>[ast.stmt(ast.StmtKind.ExprStmt(x),x.span.lo,x.span.hi)]
+}
+}
+none=>[]
+}
+}
+// Two states for the two ways an `if` can go: the branch statements run before the rest.
+fn fork(mut self,st:St,cond:ast.Expr,then_:List[ast.Stmt],else_:List[ast.Stmt])->List[St]{
+var s=st
+let r=self.eval(cond,mut s)
+var a=s
+var b=s
+a.hyps.push(r.1)
+b.hyps.push(r.1)
+match r.0{
+VB(f)=>{
+a.hyps.push(f)
+b.hyps.push(fneg(f))
+}
+_=>{}
+}
+var i=then_.len()
+while i>0{
+i-=1
+a.todo.push(then_[i])
+}
+i=else_.len()
+while i>0{
+i-=1
+b.todo.push(else_[i])
+}
+[a,b]
+}
+fn define(mut self,id:Int,init:ast.Expr,mut st:St){
+let r=self.eval(init,mut st)
+st.hyps.push(r.1)
+if id>=0{
+let _p=st.env.insert(id,r.0)
+}
+}
+// The statements of a loop body run once from `s0`, for the calls and the facts inside it; nothing it learns leaves it.
+fn run_sub(mut self,s0:St,stmts:List[ast.Stmt]){
+var st=s0
+st.sub=true
+st.todo=[]
+var i=stmts.len()
+while i>0{
+i-=1
+st.todo.push(stmts[i])
+}
+var work:List[St]=[st]
+self.quiet+=1
+while not work.is_empty()and self.bail==""{
+let cur=match work.pop(){
+some(x)=>x
+none=>break
+}
+for n in self.step(cur){
+work.push(n)
+}
+if work.len()>MAXPATH{
+self.bail="too many paths"
+}
+}
+self.quiet-=1
+}
+// `for i in a..b`: what the body changes is unknown, `i` is in the range, and the loop leaves the rest as it was.
+fn run_for(mut self,pat:ast.Pat,iter:ast.Expr,body:ast.Block,mut st:St){
+var bounds=(Val.VO,Val.VO)
+var incl=false
+var ka:Opt[types.IntTy]=none
+match iter.kind{
+Range{lo,hi,inclusive}=>{
+incl=inclusive
+match lo{
+some(a)=>{
+match hi{
+some(b)=>{
+let ra=self.eval(a,mut st)
+let rb=self.eval(b,mut st)
+st.hyps.push(ra.1)
+st.hyps.push(rb.1)
+bounds=(ra.0,rb.0)
+ka=self.int_kind(self.ty_of(a))
+}
+none=>{}
+}
+}
+none=>{}
+}
+}
+_=>{}
+}
+for id in assigned_in(self.ck,body){
+self.havoc(id,mut st)
+}
+var inner=st
+var id=-1
+match pat.kind{
+Bind(n)=>id=self.local_at_lo(n.span.lo)
+_=>{}
+}
+match bounds.0{
+VI(la)=>{
+match bounds.1{
+VI(lb)=>{
+let v=self.fresh("i",2,false)
+match ka{
+some(k)=>inner.hyps.push(range_f(lvar(v),k))
+none=>{}
+}
+inner.hyps.push(mk_le(lsub(la,lvar(v))))
+let top=if incl{lb}else{lsub(lb,lconst(1))}
+inner.hyps.push(mk_le(lsub(lvar(v),top)))
+if id>=0{
+let _p=inner.env.insert(id,Val.VI(lvar(v)))
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+self.run_sub(inner,body.stmts)
+}
+// `while cond`: what the body changes is unknown, the body runs where `cond` holds, and the loop ends where it does not.
+fn run_while(mut self,cond:ast.Expr,body:ast.Block,mut st:St){
+for id in assigned_in(self.ck,body){
+self.havoc(id,mut st)
+}
+var inner=st
+let r=self.eval(cond,mut inner)
+inner.hyps.push(r.1)
+match r.0{
+VB(f)=>inner.hyps.push(f)
+_=>{}
+}
+self.run_sub(inner,body.stmts)
+let r2=self.eval(cond,mut st)
+st.hyps.push(r2.1)
+match r2.0{
+VB(f)=>st.hyps.push(fneg(f))
+_=>{}
+}
+}
+fn step(mut self,st0:St)->List[St]{
+var st=st0
+self.steps+=1
+if self.steps>4000{
+self.bail="too many steps"
+return []
+}
+if st.todo.is_empty(){
+if not st.sub{
+self.finish(st,Val.VO)
+}
+return []
+}
+let s=match st.todo.pop(){
+some(x)=>x
+none=>return []
+}
+let last=st.todo.is_empty()and not st.sub
+match s.kind{
+Let{pat,ty,init}=>{
+var id=-1
+match pat.kind{
+Bind(n)=>id=self.local_at_lo(n.span.lo)
+Wild=>{}
+_=>{
+self.bail="a pattern in `let`"
+return []
+}
+}
+match init.kind{
+If{cond,then,else_}=>{
+let tb=self.value_branch(then,pat,ty,s,none)
+match else_{
+some(_)=>{
+match tb{
+some(ts)=>{
+// The `else` is a block or another `if`; either way its value is the `let`.
+var es:List[ast.Stmt]=[]
+match else_{
+some(x)=>{
+match x.kind{
+BlockExpr(b)=>{
+match self.value_branch(b,pat,ty,s,none){
+some(v)=>es=v
+none=>{
+self.bail="an `if` without a value"
+return []
+}
+}
+}
+_=>es=[ast.Stmt{kind:ast.StmtKind.Let{pat:pat,ty:ty,init:x},span:s.span}]
+}
+}
+none=>{}
+}
+return self.fork(st,cond,ts,es)
+}
+none=>{
+self.bail="an `if` without a value"
+return []
+}
+}
+}
+none=>{
+self.bail="an `if` without `else` as a value"
+return []
+}
+}
+}
+_=>{}
+}
+self.define(id,init,mut st)
+}
+Var{name,ty,init}=>{
+let id=self.local_at_lo(name.span.lo)
+match init.kind{
+If{cond,then,else_}=>{
+let tb=self.value_branch(then,ast.pat(ast.PatKind.Wild,0,0),ty,s,some(name))
+match else_{
+some(x)=>{
+match tb{
+some(ts)=>{
+var es:List[ast.Stmt]=[]
+match x.kind{
+BlockExpr(b)=>{
+match self.value_branch(b,ast.pat(ast.PatKind.Wild,0,0),ty,s,some(name)){
+some(v)=>es=v
+none=>{
+self.bail="an `if` without a value"
+return []
+}
+}
+}
+_=>es=[ast.Stmt{kind:ast.StmtKind.Var{name:name,ty:ty,init:x},span:s.span}]
+}
+return self.fork(st,cond,ts,es)
+}
+none=>{
+self.bail="an `if` without a value"
+return []
+}
+}
+}
+none=>{
+self.bail="an `if` without `else` as a value"
+return []
+}
+}
+}
+_=>{}
+}
+self.define(id,init,mut st)
+}
+Assign{op,place,value}=>{
+let id=self.local_of(place)
+if id<0{
+// A field, an index: not an integer variable the prover follows (a place it does follow is never one of these).
+return[st]
+}
+match op{
+Set=>self.define(id,value,mut st)
+_=>{
+let a=self.eval(place,mut st)
+let b=self.eval(value,mut st)
+var r=(Val.VO,F.FTrue)
+match op{
+Add=>r=self.arith(place,a,b,1,mut st)
+Sub=>r=self.arith(place,a,b,-1,mut st)
+Mul=>r=self.arith(place,a,b,0,mut st)
+_=>r=self.opaque(place,mut st)
+}
+st.hyps.push(r.1)
+let _p=st.env.insert(id,r.0)
+}
+}
+}
+Assert{cond,msg}=>{
+let r=self.eval(cond,mut st)
+st.hyps.push(r.1)
+match r.0{
+VB(f)=>st.hyps.push(f)
+_=>{}
+}
+}
+ExprStmt(x)=>{
+match x.kind{
+For{pat,iter,body}=>{
+self.run_for(pat,iter,body,mut st)
+return[st]
+}
+While{cond,body}=>{
+self.run_while(cond,body,mut st)
+return[st]
+}
+Return(v)=>{
+var val=Val.VO
+match v{
+some(e)=>{
+let r=self.eval(e,mut st)
+st.hyps.push(r.1)
+val=r.0
+}
+none=>{}
+}
+self.finish(st,val)
+return []
+}
+If{cond,then,else_}=>{
+return self.fork(st,cond,then.stmts,self.else_stmts(else_))
+}
+_=>{
+if last{
+let r=self.eval(x,mut st)
+st.hyps.push(r.1)
+self.finish(st,r.0)
+return []
+}
+// Run for what it may change; the value is dropped.
+let r=self.eval(x,mut st)
+st.hyps.push(r.1)
+}
+}
+}
+Defer(_)=>{
+self.bail="`defer`"
+return []
+}
+}
+[st]
+}
+// A path ends with `v` as the result: prove each `ensures` on it.
+fn finish(mut self,st:St,v:Val){
+self.paths+=1
+if self.paths>MAXPATH{
+self.bail="too many paths"
+return
+}
+var hyps=st.hyps
+for i in 0..self.ens.len(){
+let en=self.ens[i]
+var s2=st
+match en.binding{
+some(b)=>{
+let l=self.local_at_lo(b.span.lo)
+if l>=0{
+let _p=s2.env.insert(l,v)
+}
+}
+none=>{}
+}
+self.goal=true
+self.unsup=false
+let r=self.eval(en.cond,mut s2)
+self.goal=false
+var status=1
+var why=""
+match r.0{
+VB(f)=>{
+if self.unsup{
+why="it uses a value the prover does not follow"
+}
+if not self.unsup{
+let conj=fand(r.1,f)
+var fs=hyps
+fs.push(fneg(conj))
+// What a failed check on this path means is a test that stops the program, so the later checks may assume this one.
+let sv=self.solve(fs)
+if sv==0{
+status=0
+}else if sv==1{
+status=2
+why=self.model
+}
+if not has_unk(conj){
+hyps.push(conj)
+}
+}
+}
+_=>{
+why="it is not a condition the prover follows"
+}
+}
+if status>self.est[i]{
+self.est[i]=status
+self.ewhy[i]=why
+}else if status==1 and why!=""{
+self.ewhy[i]=why
+}
+}
+}
+}
+// ------------------------------------------------------------------------------------------------ driver
+fn analyze_fn(ck:typeck.Ck,local_at:Map[Int,Int],elig:Map[Int,Bool],item:Int,d:ast.FnDecl)->FnOut{
+var out:List[Verdict]=[]
+let body=match d.body{
+some(b)=>b
+none=>return FnOut{vs:out,sites:[]}
+}
+let name=d.name.name
+var p=P{ck:ck,local_at:local_at,vname:[],vkind:[],vbool:[],atoms:Map.new(),lenvars:Map.new(),base:[],ens:d.ens,goal:false,unsup:false,bail:"",paths:0,nodes:0,model:"",est:d.ens.map(|_x|0),ewhy:d.ens.map(|_x|""),elig:elig,sites:[],quiet:0,steps:0}
+var reason=""
+if not d.generics.is_empty(){
+reason="a generic function"
+}else if not block_ok(body,false){
+reason="a body with a loop, `match`, closure, `?` or `defer`"
+}
+var rst:List[Int]=d.reqs.map(|_x|1)
+if reason==""{
+let mv=p.fresh("M",3,false)
+p.base.push(mk_le(lsub(lconst(4611686018427387904),lvar(mv))))
+var env:Map[Int,Val]=Map.new()
+var hyps:List[F]=[]
+for pr in d.params{
+let id=local_at.get(pr.name.span.lo).unwrap_or(-1)
+if id<0 or id>=ck.local_types.len(){
+continue
+}
+match ck.local_types[id]{
+TInt(k)=>{
+match int_range(k){
+some(_)=>{
+let v=p.fresh(pr.name.name,0,false)
+let _q=env.insert(id,Val.VI(lvar(v)))
+p.base.push(range_f(lvar(v),k))
+}
+none=>{}
+}
+}
+TBool=>{
+let v=p.fresh(pr.name.name,0,true)
+let _q=env.insert(id,Val.VB(mk_le(lsub(lconst(1),lvar(v)))))
+p.base.push(fand(mk_le(lsub(lvar(v),lconst(1))),mk_le(lsub(lconst(0),lvar(v)))))
+}
+TStr=>{
+if pr.mode==ast.ParamMode.Borrow and not ck.rlocals[id].mutable{
+let v=p.fresh("{pr.name.name}.len()",0,false)
+let _q=p.lenvars.insert(id,v)
+p.base.push(mk_le(lsub(lconst(0),lvar(v))))
+}
+}
+TBuiltin(b,_)=>{
+if (b==types.BuiltinTy.List or b==types.BuiltinTy.Buf)and pr.mode==ast.ParamMode.Borrow and not ck.rlocals[id].mutable{
+let v=p.fresh("{pr.name.name}.len()",0,false)
+let _q=p.lenvars.insert(id,v)
+p.base.push(mk_le(lsub(lconst(0),lvar(v))))
+}
+}
+_=>{}
+}
+}
+var st=St{env:env,hyps:hyps,todo:[],sub:false}
+// The `requires`, in order: each is a fact for the next, and for the body.
+for i in 0..d.reqs.len(){
+p.goal=true
+p.unsup=false
+var s0=st
+let r=p.eval(d.reqs[i],mut s0)
+p.goal=false
+match r.0{
+VB(f)=>{
+if not p.unsup{
+let conj=fand(r.1,f)
+// A `requires` that holds for every input is a test nobody needs.
+var fs=st.hyps
+fs.push(fneg(conj))
+if p.solve(fs)==0{
+rst[i]=0
+}
+if not has_unk(conj){
+st.hyps.push(conj)
+}
+}
+}
+_=>{}
+}
+}
+var k=body.stmts.len()
+while k>0{
+k-=1
+st.todo.push(body.stmts[k])
+}
+var work:List[St]=[st]
+while not work.is_empty()and p.bail==""{
+let cur=match work.pop(){
+some(x)=>x
+none=>break
+}
+for n in p.step(cur){
+work.push(n)
+}
+if work.len()>MAXPATH{
+p.bail="too many paths"
+}
+}
+if p.bail!=""{
+reason=p.bail
+}
+}
+for i in 0..d.reqs.len(){
+let r=d.reqs[i]
+var status="runtime"
+var why=reason
+if reason=="" and rst[i]==0{
+status="proved"
+why=""
+}else if reason==""{
+why="a caller may pass a value that fails it"
+}
+out.push(Verdict{fname:name,kind:"requires",index:i+1,lo:r.span.lo,hi:r.span.hi,status:status,why:why,item:item})
+}
+for i in 0..d.ens.len(){
+let r=d.ens[i].cond
+var status="runtime"
+var why=reason
+if reason==""{
+if p.est[i]==0{
+status="proved"
+why=""
+}else if p.est[i]==2{
+status="disproved"
+why=p.ewhy[i]
+}else if p.ewhy[i]!=""{
+why=p.ewhy[i]
+}else{
+why="the facts do not decide it"
+}
+}
+out.push(Verdict{fname:name,kind:"ensures",index:i+1,lo:r.span.lo,hi:r.span.hi,status:status,why:why,item:item})
+}
+// What the calls showed counts only for a function that was followed to its end.
+if reason!=""{
+return FnOut{vs:out,sites:[]}
+}
+FnOut{vs:out,sites:p.sites}
+}
+// A function whose `requires` can be dropped once every call proves it: it is called by name from the program's code and nothing else
+// can reach it (no attribute: `@export`, `@interrupt`, ...), and it is not generic.
+fn eligible(it:ast.Item,f:ast.FnDecl)->Bool{
+it.attrs.is_empty()and f.generics.is_empty()and not f.reqs.is_empty()and f.body.is_some()and f.name.name!="main"
+}
+fn spans_use(epos:List[Int],lo:Int,hi:Int)->Bool{
+for p in epos{
+if p>=lo and p<hi{
+return true
+}
+}
+false
+}
+/// Every contract of the program's functions, with what the prover found. `nitems` is the number of items of the program (the library's
+/// included: its contracts are proved too, so that the code the compiler writes for them has no test either).
+pub fn analyze(ck:typeck.Ck,nitems:Int)->List[Verdict]{
+var out:List[Verdict]=[]
+var elig:Map[Int,Bool]=Map.new()
+var any=false
+for i in 0..nitems{
+let item=ck.cx.items[i]
+match item.kind{
+Fn(f)=>{
+if not f.reqs.is_empty()or not f.ens.is_empty(){
+any=true
+}
+if eligible(item,f){
+let _p=elig.insert(i,true)
+}
+}
+Impl(im)=>{
+for it in im.items{
+match it.kind{
+Fn(f)=>{
+if not f.reqs.is_empty()or not f.ens.is_empty(){
+any=true
+}
+}
+_=>{}
+}
+}
+}
+_=>{}
+}
+}
+if not any{
+return out
+}
+var local_at:Map[Int,Int]=Map.new()
+for i in 0..ck.rlocals.len(){
+let _p=local_at.insert(ck.rlocals[i].lo,i)
+}
+// How many times each function that can lose its `requires` is named, and where.
+var uses_n:Map[Int,Int]=Map.new()
+var epos:List[Int]=[]
+for e in ck.uses.entries(){
+match e.1{
+Item(i)=>{
+if elig.contains(i){
+let _p=uses_n.insert(i,uses_n.get(i).unwrap_or(0)+1)
+epos.push(e.0)
+}
+}
+_=>{}
+}
+}
+var site_item:Map[Int,Int]=Map.new()
+var site_ok:Map[Int,List[Bool]]=Map.new()
+var found:List[FnOut]=[]
+for i in 0..nitems{
+let item=ck.cx.items[i]
+match item.kind{
+Fn(f)=>{
+if f.body.is_some()and(not f.reqs.is_empty()or not f.ens.is_empty()or spans_use(epos,item.span.lo,item.span.hi)){
+found.push(analyze_fn(ck,local_at,elig,i,f))
+}
+}
+Impl(im)=>{
+if im.generics.is_empty(){
+for it in im.items{
+match it.kind{
+Fn(f)=>{
+if f.body.is_some()and(not f.reqs.is_empty()or not f.ens.is_empty()or spans_use(epos,it.span.lo,it.span.hi)){
+found.push(analyze_fn(ck,local_at,elig,i,f))
+}
+}
+_=>{}
+}
+}
+}
+}
+_=>{}
+}
+}
+for o in found{
+for v in o.vs{
+out.push(v)
+}
+for s in o.sites{
+let _p=site_item.insert(s.0,s.1)
+match site_ok.get(s.0){
+some(prev)=>{
+var both:List[Bool]=[]
+for k in 0..s.2.len(){
+both.push(s.2[k]and(k<prev.len()and prev[k]))
+}
+let _q=site_ok.insert(s.0,both)
+}
+none=>{
+let _q=site_ok.insert(s.0,s.2)
+}
+}
+}
+}
+// A `requires` goes when every place that names the function is a call that proves it.
+var counted:Map[Int,Int]=Map.new()
+for e in site_item.entries(){
+let _p=counted.insert(e.1,counted.get(e.1).unwrap_or(0)+1)
+}
+for k in 0..out.len(){
+let v=out[k]
+if v.kind!="requires"or v.status=="proved"or not elig.contains(v.item){
+continue
+}
+var why="a call may pass a value that fails it"
+var all=counted.get(v.item).unwrap_or(0)>0 and counted.get(v.item).unwrap_or(0)==uses_n.get(v.item).unwrap_or(-1)
+if not all{
+why="the function is named where the prover cannot see the call (a value, a test, a loop, another contract)"
+}
+if all{
+for e in site_item.entries(){
+if e.1==v.item{
+var noks:List[Bool]=[]
+let oks=site_ok.get(e.0).unwrap_or(noks)
+if v.index-1>=oks.len()or not oks[v.index-1]{
+all=false
+}
+}
+}
+}
+var nv=v
+if all{
+nv.status="proved"
+nv.why=""
+}else{
+nv.why=why
+}
+out[k]=nv
+}
+out
+}
+/// The places (the start of the condition) of the contracts that are proved: the code written for them has no test.
+pub fn proved_set(vs:List[Verdict])->Map[Int,Bool]{
+var m:Map[Int,Bool]=Map.new()
+for v in vs{
+if v.status=="proved"{
+let _p=m.insert(v.lo,true)
+}
+}
+m
+}
+fn is_lib(ck:typeck.Ck,item:Int)->Bool{
+match ck.cx.items[item].origin{
+some(_)=>true
+none=>false
+}
+}
+/// The `contracts` member of `siq check --json`: one object per contract of the file, in source order.
+pub fn json(vs:List[Verdict],src:diag.Source)->Str{
+var parts:List[Str]=[]
+for v in vs{
+let at=src.locate(v.lo)
+let end=src.locate(v.hi)
+var s="\{\"kind\":\"{v.kind}\",\"index\":{v.index},\"fn\":{diag.json_str(v.fname)},\"status\":\"{v.status}\",\"at\":\{\"file\":{diag.json_str(at.0)},\"line\":{at.1},\"col\":{at.2},\"end_line\":{end.1},\"end_col\":{end.2}}"
+if v.status=="disproved"{
+s="{s},\"counterexample\":{diag.json_str(v.why)}"
+}else if v.status=="runtime"{
+s="{s},\"reason\":{diag.json_str(v.why)}"
+}
+parts.push("{s}}")
+}
+"[{parts.join(",")}]"
+}
+/// The listing of `siq check --contracts`: a line for each contract and a count.
+pub fn listing(vs:List[Verdict],src:diag.Source)->Str{
+var out=""
+var n=[0,0,0]
+for v in vs{
+let at=src.locate(v.lo)
+var tail=""
+if v.status=="disproved"{
+tail=" for {v.why}"
+n[1]+=1
+}else if v.status=="runtime"{
+tail=" ({v.why})"
+n[2]+=1
+}else{
+n[0]+=1
+}
+out="{out}{at.0}:{at.1}:{at.2}: {v.status} `{v.kind}` {v.index} of `{v.fname}`{tail}\n"
+}
+"{out}contracts: {n[0]} proved, {n[1]} disproved, {n[2]} left as run-time checks\n"
+}
+/// The errors for the contracts that are disproved, in the program's own files.
+pub fn diagnostics(ck:typeck.Ck,vs:List[Verdict])->List[diag.Diag]{
+var out:List[diag.Diag]=[]
+for v in vs{
+if v.status=="disproved" and not is_lib(ck,v.item){
+var d=diag.error("E0518",v.lo,v.hi,"`{v.kind}` {v.index} of `{v.fname}` fails for {v.why}")
+d.note("the facts at that point (the `requires`, the conditions on the path) allow these values: the contract is wrong, or something is missing from the `requires`")
+out.push(d)
+}
+}
+out
+}

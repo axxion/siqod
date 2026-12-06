@@ -1,0 +1,73 @@
+# Topic: contracts
+
+`requires` and `ensures` on a function, `invariant` on a struct (`siq topic testing` for `test` and `prop`). A contract is a test that runs with the program. The compiler also tries to **prove** each `requires` and `ensures` of a function: a proved contract has no test in the code (nothing to pay, nothing to fail), a contract that is **disproved** is an error with the values that break it, and the rest stay run-time tests exactly as they were. What the program does never changes: only tests that cannot fail are taken out.
+
+```siqod
+fn clamp(x: Int, lo: Int, hi: Int) -> Int
+requires lo <= hi
+ensures |r| r >= lo and r <= hi
+{
+if x < lo {
+return lo
+}
+if x > hi {
+return hi
+}
+x
+}
+fn main() {
+print(clamp(15, 0, 10))
+}
+```
+
+```output
+10
+```
+
+## What the report says
+
+```text
+siq check --contracts [FILE]     one line for each requires and ensures, and a count
+siq check --json                 each file has "contracts": [{kind, index, fn, status, at, counterexample or reason}]
+siq run|build|test --opt=LIST,keep_contracts    keep every test (the proved ones too)
+```
+
+`status` is `proved`, `disproved` or `runtime`; `runtime` has a `reason` (`a body with a loop, match, closure, ? or defer`, `it uses a value the prover does not follow`, `the facts do not decide it`, `the function is named where the prover cannot see the call`). A line of the listing:
+
+```text
+src/main.sq:14:11: disproved `ensures` 1 of `bad` for a = 1, b = 0
+src/main.sq:3:10: proved `requires` 1 of `clamp`
+```
+
+A disproved `ensures` is the error E0518. A call that may break a `requires` is never an error here: the test stays (a call with literal arguments that breaks it is E0435).
+
+## What is proved
+
+The prover follows a function body as straight lines of integer arithmetic and boolean tests, with no solver outside the compiler:
+
+- `Int` and the sized integer types (not `U64`): `+ - *` (a product of two unknowns is one unknown, the same for the same two), `< <= > >= == !=`, `and or not`, `Bool` values, `xs.len()` and `s.len()` of a parameter that is never changed.
+- `let`, `var`, assignment and `+= -= *=`, `if`/`else` as statement, as the tail and as the value of a `let` (the paths are followed one by one, at most 48), `return`, `assert` (a fact from there on).
+- The conditions of the `if`s on the way, the `requires` (each one is a fact for the next) and an earlier `ensures` are facts.
+- `for i in a..b` (and `a..=b`): the body runs once from an unknown state in which `i` is in the range and what the body assigns is unknown; the loop leaves the rest as it was. `while cond`: the same, and `not cond` after it. A `return` inside a loop is not followed (the function is `runtime`).
+- A call of a function with contracts: its `requires` must hold there (a goal) and its `ensures` are facts about the result. When **every** place that names a function with `requires` is a call that proves it, its `requires` test goes (a use as a value, in a `test`, in a loop that is not followed, in another contract, or an attribute such as `@export` keeps it).
+
+A contract is proved when the facts together with its negation have no solution in the integers (Fourier-Motzkin elimination with integer tightening, capped at 300 constraints, 64 cases, 48 paths). **Overflow stops the program**, so a value is known where it was made; the contract's own `+ - *` must be shown not to overflow as well, else removing its test would turn a panic into a result: `ensures |r| r * 2 - x == x` stays a test.
+
+Everything the prover does not know is an unknown of its type: a call without contracts, a field, `/`, `%`, a shift, a `Float`. A function with `match`, a closure, `?`, `defer`, `break`, a nested `return` in a loop, or generic parameters is not followed at all.
+
+## Counterexamples
+
+A contract is disproved only with integers that make the facts true and the contract false, found over the inputs of the function (and lengths); an unknown (a call, a loop variable, a product) in the way makes it `runtime`. The values are those of the function's parameters: `fn bad(a, b)` with `requires a > 0` and `ensures |r| r > a` on `a - b` fails for `a = 1, b = 0`. The error means the contract is wrong for inputs its `requires` allows, whether or not a caller passes them: add what is missing to the `requires`, or fix the code.
+
+## Making it provable
+
+- Say what the caller must give in a `requires`; the callers' `requires` and `if` conditions prove it at the call.
+- Keep the contract linear: `r >= a + b`, not `r >= a * b`; name an intermediate with a `let` (`let s = a + b`, then `ensures |r| r == s`).
+- A loop that must have a proved `ensures` leaves the facts about what it assigns to the code after it: write the contract about the inputs, or compute with `a..b` ranges and `xs.len()`.
+- A function with contracts that tests call directly keeps its `requires` tests (the tests are uses): a `test` that expects the trap relies on that.
+
+`siq check --contracts` on a package lists all of them.
+
+## Soundness, and how it is checked
+
+Every step either says exactly what the code does or says less. `compiler/tests/contracts.rs` runs generated programs twice, as built and with every test kept (`keep_contracts`), on boundary and random inputs: a proved contract that ever fails, or any difference between the two runs, fails the suite; the counterexamples of the disproved ones are run and break the contract.
