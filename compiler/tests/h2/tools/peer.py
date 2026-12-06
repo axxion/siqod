@@ -197,6 +197,34 @@ def main():
     c.send(frame(1, 1, 1, b'\x82\x84') + b''.join(frame(9, 0, 1, b'\x00' * 16384) for _ in range(5)))
     print(f'hostile endless block: goaway {c.goaway_code()}')
     c.close()
+    # The peer goes on sending after the server has refused it: a socket closed with unread input resets the connection, and the peer loses the GOAWAY it was
+    # sent but had not read. The server half-closes and reads what comes for a moment, so the GOAWAY always arrives.
+    for name, first in [('zero window update', frame(8, 0, 0, struct.pack('>I', 0))), ('data on stream 0', frame(0, 0, 0, b'x'))]:
+        c = Conn(port)
+        c.send(PREFACE + settings([]) + first)
+        for _ in range(48):
+            c.send(frame(0, 0, 1, b'x' * 16000))
+            time.sleep(0.005)
+        print(f'flood after {name}: goaway {c.goaway_code()}')
+        c.close()
+    # The same for HTTP/1: a head that is too long is answered with 400 and the connection closed, and the rest of what the client sends is not read as a request.
+    c = Conn(port)
+    c.send(b'GET /hello HTTP/1.1\r\nHost: peer.test\r\nX-Long: ' + b'a' * 20000)
+    for _ in range(48):
+        c.send(b'a' * 16000)
+        time.sleep(0.005)
+    c.s.settimeout(5)
+    line = b''
+    try:
+        while b'\r\n' not in line:
+            more = c.s.recv(4096)
+            if not more:
+                break
+            line += more
+    except OSError:
+        pass
+    print('http/1 refused: ' + line.split(b'\r\n')[0].decode())
+    c.close()
     # More streams than the server allows (100): the 101st is refused with REFUSED_STREAM (7), the others are served.
     c = Conn(port)
     c.start()
