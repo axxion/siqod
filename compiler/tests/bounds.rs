@@ -44,7 +44,7 @@ fn each_way_to_allocate_is_refused() {
         ("a closure that captures", "pub fn f(n: Int) -> Int !noalloc {\n    let g = |x: Int| x + n\n    0\n}\nfn main() {}\n", "E0511"),
         ("a slice", "pub fn f(b: Buf[Int]) !noalloc {\n    let c = b[1..2]\n}\nfn main() {}\n", "E0511"),
         ("a `mut` parameter with a `Float` result", "pub fn f(mut b: Buf[Int]) -> Float !noalloc {\n    0.0\n}\nfn main() {}\n", "E0511"),
-        ("two `mut` parameters", "pub fn f(mut a: Buf[Int], mut b: Buf[Int]) !noalloc {\n}\nfn main() {}\n", "E0511"),
+        ("a result and two `mut` parameters (7.9b3)", "pub fn f(mut a: Buf[Int], mut b: Buf[Int]) -> Int !noalloc {\n    0\n}\nfn main() {}\n", "E0511"),
         ("a call of an unbounded function", "pub fn g(x: Int) -> Int {\n    x\n}\npub fn f(x: Int) -> Int !noalloc {\n    g(x)\n}\nfn main() {}\n", "E0513"),        ("`?` that turns the error into text", "pub fn f(r: Res[Int, Int]) -> Res[Int, Str] !noalloc {\n    let v = r?\n    ok(v)\n}\nfn main() {}\n", "E0511"),
         ("a closure written inside, given to a library function (7.9d: a closure is built where the callee is not inlined, and a bounded function is not)", "pub fn f(o: Opt[Int]) -> Int !noalloc {\n    o.map_or(0, |x| x.wrap_mul(2))\n}\nfn main() {}\n", "E0511"),
     ];

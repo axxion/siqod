@@ -36,9 +36,38 @@ fn table() -> Vec<(&'static str, String, f64, bool)> {
         false,
     );
     add(
-        "two mut: a tuple of three",
+        "two mut and no result: the pair of the two in registers (7.9b2)",
         "pub fn kernel(mut a: Buf[Float], mut b: Buf[Float]) /*NA*/ {\n    for i in 0..a.len() {\n        a[i] = 1.0\n        b[i] = 2.0\n    }\n}\n",
         "    kernel(mut a, mut b)\n    bench.black_box(a.len())",
+        0.0,
+        true,
+    );
+    add(
+        "two mut and no result, called twice (not inlined) and from a helper",
+        "pub fn kernel(mut a: Buf[Float], mut b: Buf[Float]) /*NA*/ {\n    for i in 0..a.len() {\n        a[i] = a[i] + 1.0\n        b[i] = b[i] + 2.0\n    }\n}\npub fn twice(mut a: Buf[Float], mut b: Buf[Float]) /*NA*/ {\n    kernel(mut a, mut b)\n    kernel(mut b, mut a)\n}\n",
+        "    twice(mut a, mut b)\n    bench.black_box(a.len())",
+        0.0,
+        true,
+    );
+    add(
+        "two mut Int parameters and no result",
+        "pub fn kernel(mut x: Int, mut y: Int) /*NA*/ {\n    x = x.wrap_add(y)\n    y = y.wrap_mul(3)\n}\n",
+        "    var x = bench.black_box(1)\n    var y = 2\n    kernel(mut x, mut y)\n    kernel(mut y, mut x)\n    bench.black_box(x + y)",
+        0.0,
+        true,
+    );
+    add(
+        "two mut struct parameters and no result",
+        "struct S { x: Int, y: Int }\npub fn kernel(mut p: S, mut q: S) /*NA*/ {\n    p.x = p.x.wrap_add(q.y)\n    q.y = q.y.wrap_add(1)\n}\n",
+        "    var p = S { x: 1, y: 2 }\n    var q = S { x: 3, y: 4 }\n    kernel(mut p, mut q)\n    bench.black_box(p.x + q.y)",
+        0.0,
+        true,
+    );
+
+    add(
+        "an integer result and two mut: a tuple of three (7.9b3)",
+        "pub fn kernel(mut a: Buf[Float], mut b: Buf[Float]) -> Int /*NA*/ {\n    for i in 0..a.len() {\n        a[i] = 1.0\n        b[i] = 2.0\n    }\n    3\n}\n",
+        "    bench.black_box(kernel(mut a, mut b))",
         0.0,
         false,
     );
