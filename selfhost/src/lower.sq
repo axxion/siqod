@@ -85,6 +85,20 @@ pub reflect_index:Map[Int,Int]
 // The value of each place expression (by its span) that the statement being lowered has loaded as the base of a field: the
 // store back into the place goes through the same value, not through a second load that would look shared.
 pub pcache:Map[Int,Int]
+// The deep places (7.19) taken out of their containers and not yet put back, by the span of the place.
+pub ptake:Map[Int,TakeChain]
+}
+// One step of a taken place: the container as it is with a placeholder in the taken slot, which step it was (0 an
+// element of a list, 1 a field of a struct, 2 a field of a tuple), the index value or field number.
+pub struct TakeLevel{
+pub kind:Int
+pub cont:Int
+pub sel:Int
+pub cty:types.Ty
+}
+pub struct TakeChain{
+pub root:ast.Expr
+pub levels:List[TakeLevel]
 }
 /// A `test` or `prop` block: its name, the function that runs it, whether it is a property and the names of the
 /// parameters a property is given.
@@ -257,7 +271,7 @@ out
 fn new_fs(f:sir.Func,subst:Map[Str,types.Ty],ret_ty:types.Ty)->Fs{
 var sealed:Map[Int,Bool]=Map.new()
 let _p=sealed.insert(0,true)
-Fs{f:f,cur:0,subst:subst,ret_ty:ret_ty,self_ty:none,fn_name:"",defs:Map.new(),var_ty:Map.new(),sealed:sealed,incomplete:Map.new(),preds:[[]],loops:[],defers:[],mut_vars:[],cells:[],pcells:[],ens:[],temps:0,reflect_index:Map.new(),pcache:Map.new()}
+Fs{f:f,cur:0,subst:subst,ret_ty:ret_ty,self_ty:none,fn_name:"",defs:Map.new(),var_ty:Map.new(),sealed:sealed,incomplete:Map.new(),preds:[[]],loops:[],defers:[],mut_vars:[],cells:[],pcells:[],ens:[],temps:0,reflect_index:Map.new(),pcache:Map.new(),ptake:Map.new()}
 }
 pub fn new_lw(ck:typeck.Ck)->Lw{
 let unit=types.Ty.TUnit
@@ -691,6 +705,9 @@ _=>ast.BinOp.Rem
 }
 // The function being lowered, done: values made later (by the optimizer) get no position.
 fn finish_fn(mut self)->sir.Func{
+if not self.fs.ptake.is_empty(){
+panic("internal error: a deep place was taken out of its container and not put back")
+}
 self.fs.f.pos=0
 self.fs.f
 }
@@ -793,6 +810,10 @@ _=>0
 }
 // Store `v` into a place expression (`x`, `self`, `a.b`, `t.0`, `xs[i]`).
 fn assign(mut self,place:ast.Expr,v:Int){
+// A place that `expr_mut` took out of its containers goes back through the containers it was taken from.
+if self.put_take(place,v){
+return
+}
 match place.kind{
 TupleLit(es)=>{
 // `(a, b) = value`: the value is complete before the first target changes.
@@ -857,7 +878,18 @@ _=>{}
 }
 }
 Index{base,args}=>{
-let bv=self.expr(base)
+// The list that is stored into is taken out of the places it is in, so that a row of a grid or a list in a field is
+// changed in place and not copied (7.19).
+var bv=0
+match self.ty_of(base){
+TBuiltin(lb,_)=>{
+match lb{
+List=>bv=self.expr_mut(base,false)
+_=>bv=self.expr(base)
+}
+}
+_=>bv=self.expr(base)
+}
 let bt=self.vty(bv)
 let iv=self.expr(args[0])
 match self.map_value_ty(base){
@@ -897,6 +929,278 @@ nv=self.emit(sir.Inst.IBuiltin("index_set",[bv,iv,v]),bt)
 self.assign(base,nv)
 }
 _=>{}
+}
+}
+// ------------------------------------------------------------ deep places (7.19)
+// A place that goes through the elements of a list (`rows[i]`, `rows[i].tags`, `a[i][j]`, `self.rows[i].tags`) is loaded with a
+// second reference, so what changes it (a `mut` argument, `xs[i].push(x)`, `a[i][j] = v`) sees a shared value and copies it:
+// the cost grows with the size of the element. `expr_mut` takes the place out instead, level by level: the element is loaded,
+// a placeholder (an empty list, a struct of empty parts) goes into its slot so the container lets go of it, and the element
+// is the value's only owner; `assign` puts the changed value back through the containers as they were left. A container
+// that is shared is copied by the placeholder store, as any change of it is, so nothing else sees the placeholder. The
+// indexes are evaluated once. Kinds of place or types that cannot be done like this (maps, arrays, types with no
+// placeholder, an element that is not a collection) are loaded and stored as before.
+// The places of `place` from its root variable to its last step, or none when it cannot be taken: the root is a local or
+// `self`, every step is a field of a struct, a field of a tuple or the index of a list (at least one), every value on the
+// way has a placeholder, and the value itself is a collection when `need_heavy`.
+fn take_nodes(self,place:ast.Expr,need_heavy:Bool)->Opt[List[ast.Expr]]{
+var rev:List[ast.Expr]=[]
+var cur=place
+var lists=0
+var going=true
+while going{
+rev.push(cur)
+match cur.kind{
+Ident(_)=>{
+if self.local_of(cur.span.lo).is_none(){
+return none
+}
+going=false
+}
+SelfValue=>going=false
+Field{base,name}=>{
+if self.ck.prop_calls.contains(typeck.key(cur.span.lo,cur.span.hi))or self.names_item(base){
+return none
+}
+match self.ty_of(base){
+TAdt(id,_)=>{
+match self.ck.cx.adts[id].kind{
+StructKind(sfs)=>{
+if not sfs.any(|f|f.name==name.name){
+return none
+}
+}
+EnumKind(_)=>return none
+}
+}
+_=>return none
+}
+cur=base
+}
+TupleField{base,..}=>{
+match self.ty_of(base){
+TTuple(_)=>{}
+_=>return none
+}
+cur=base
+}
+Index{base,args}=>{
+if args.len()!=1 or self.is_type_info(base){
+return none
+}
+match args[0].kind{
+Range{..}=>return none
+_=>{}
+}
+match self.ty_of(base){
+TBuiltin(b,_)=>{
+match b{
+List=>lists+=1
+_=>return none
+}
+}
+TAdt(_,_)=>{
+// A `Map` or `OrdMap`: the value of a key that is there.
+if self.map_value_ty(base).is_none()or self.find_impl(self.ty_of(base),"Index","index").is_none(){
+return none
+}
+lists+=1
+}
+_=>return none
+}
+cur=base
+}
+_=>return none
+}
+}
+if lists==0{
+return none
+}
+var nodes:List[ast.Expr]=[]
+var k=rev.len()
+while k>0{
+k-=1
+nodes.push(rev[k])
+}
+for i in 1..nodes.len(){
+if not self.has_placeholder(self.ty_of(nodes[i]),0){
+return none
+}
+}
+if need_heavy and not self.is_heavy(self.ty_of(place),0){
+return none
+}
+some(nodes)
+}
+// Whether `default_value` of the type is a plain value built from constants (not the library's `Default`).
+fn has_placeholder(self,t:types.Ty,depth:Int)->Bool{
+if depth>8{
+return false
+}
+match t{
+TInt(_)=>true
+TFloat(_)=>true
+TBool=>true
+TChar=>true
+TStr=>true
+TUnit=>true
+TBytes=>true
+TTuple(ts)=>ts.all(|x|self.has_placeholder(x,depth+1))
+TBuiltin(b,_)=>b==types.BuiltinTy.List
+TAdt(id,args)=>{
+if id==0{
+return true
+}
+let def=self.ck.cx.adts[id]
+match def.kind{
+StructKind(sfs)=>{
+let map=self.adt_map(def,args)
+sfs.all(|f|self.has_placeholder(typeck.subst_map(f.ty,map),depth+1))
+}
+EnumKind(_)=>false
+}
+}
+_=>false
+}
+}
+// Whether copying a value of the type costs more than a few words: it holds a list or a text.
+fn is_heavy(self,t:types.Ty,depth:Int)->Bool{
+if depth>8{
+return false
+}
+match t{
+TStr=>true
+TBytes=>true
+TTuple(ts)=>ts.any(|x|self.is_heavy(x,depth+1))
+TBuiltin(b,_)=>b==types.BuiltinTy.List
+TAdt(id,args)=>{
+let def=self.ck.cx.adts[id]
+match def.kind{
+StructKind(sfs)=>{
+let map=self.adt_map(def,args)
+sfs.any(|f|self.is_heavy(typeck.subst_map(f.ty,map),depth+1))
+}
+EnumKind(_)=>args.any(|x|self.is_heavy(x,depth+1))
+}
+}
+_=>false
+}
+}
+// `place` as a value that is not shared, for a change that is stored back with `assign(place, ..)`: the place itself
+// when it cannot be taken out (`need_heavy`: only a collection is worth it).
+fn expr_mut(mut self,place:ast.Expr,need_heavy:Bool)->Int{
+match self.take_nodes(place,need_heavy){
+none=>self.expr(place)
+some(nodes)=>{
+var cur=self.expr(nodes[0])
+var levels:List[TakeLevel]=[]
+for k in 1..nodes.len(){
+let nd=nodes[k]
+let et=self.ty_of(nd)
+let ct=self.vty(cur)
+match nd.kind{
+Index{base,args}=>{
+let iv=self.expr(args[0])
+if self.map_value_ty(base).is_some(){
+match self.find_impl(ct,"Index","index"){
+some(fi)=>{
+let fid=self.request(FnRef.FImpl(fi.0,"index"),fi.1)
+let e=self.emit(sir.Inst.ICall(fid,[cur,iv]),et)
+let ph=self.default_value(et)
+let r=self.call_inherent(ct,"put",[cur,iv,ph],types.Ty.TTuple([types.Ty.TUnit,ct]))
+let nc=self.emit(sir.Inst.ITupleGet(r,1),ct)
+levels.push(TakeLevel{kind:3,cont:nc,sel:iv,cty:ct})
+cur=e
+}
+none=>{}
+}
+}else{
+let e=self.emit(sir.Inst.IBuiltin("index",[cur,iv]),et)
+let ph=self.default_value(et)
+let nc=self.emit(sir.Inst.IBuiltin("List.set",[cur,iv,ph]),ct)
+levels.push(TakeLevel{kind:0,cont:nc,sel:iv,cty:ct})
+cur=e
+}
+}
+Field{name,..}=>{
+let fi=self.field_index(ct,name.name)
+let e=self.emit(sir.Inst.IField(cur,fi),et)
+let ph=self.default_value(et)
+let nc=self.emit(sir.Inst.ISetField(cur,fi,ph),ct)
+levels.push(TakeLevel{kind:1,cont:nc,sel:fi,cty:ct})
+cur=e
+}
+TupleField{index:ti,..}=>{
+let e=self.emit(sir.Inst.ITupleGet(cur,ti),et)
+let ph=self.default_value(et)
+var parts:List[Int]=[]
+match ct{
+TTuple(ts)=>{
+for j in 0..ts.len(){
+if j==ti{
+parts.push(ph)
+}else{
+parts.push(self.emit(sir.Inst.ITupleGet(cur,j),ts[j]))
+}
+}
+}
+_=>{}
+}
+let nc=self.emit(sir.Inst.ITuple(parts),ct)
+levels.push(TakeLevel{kind:2,cont:nc,sel:ti,cty:ct})
+cur=e
+}
+_=>{}
+}
+}
+// The variable holds the outermost container, with its placeholder, from here to the store back: a second place of the
+// same variable taken for the same call (`f(mut s.a[i], mut s.b[j])`) starts from it.
+self.assign(nodes[0],levels[0].cont)
+let _p=self.fs.ptake.insert(span_key(place),TakeChain{root:nodes[0],levels:levels})
+cur
+}
+}
+}
+// The other half of `expr_mut`: `v` goes back into the place, through the containers from the innermost out.
+fn put_take(mut self,place:ast.Expr,v:Int)->Bool{
+match self.fs.ptake.remove(span_key(place)){
+some(ch)=>{
+var cur=v
+var k=ch.levels.len()
+while k>0{
+k-=1
+let lv=ch.levels[k]
+// The outermost container is the variable as it is now (see `expr_mut`).
+let cont=if k==0{self.expr(ch.root)}else{lv.cont}
+match lv.kind{
+0=>cur=self.emit(sir.Inst.IBuiltin("List.set",[cont,lv.sel,cur]),lv.cty)
+3=>{
+let r=self.call_inherent(lv.cty,"put",[cont,lv.sel,cur],types.Ty.TTuple([types.Ty.TUnit,lv.cty]))
+cur=self.emit(sir.Inst.ITupleGet(r,1),lv.cty)
+}
+1=>cur=self.emit(sir.Inst.ISetField(cont,lv.sel,cur),lv.cty)
+_=>{
+var parts:List[Int]=[]
+match lv.cty{
+TTuple(ts)=>{
+for j in 0..ts.len(){
+if j==lv.sel{
+parts.push(cur)
+}else{
+parts.push(self.emit(sir.Inst.ITupleGet(cont,j),ts[j]))
+}
+}
+}
+_=>{}
+}
+cur=self.emit(sir.Inst.ITuple(parts),lv.cty)
+}
+}
+}
+self.assign(ch.root,cur)
+true
+}
+none=>false
 }
 }
 // ------------------------------------------------------------ patterns
@@ -3565,6 +3869,14 @@ cv
 // ------------------------------------------------------------ calls
 // Argument values and the places that `mut` arguments are written back to.
 fn args(mut self,args:List[ast.Arg])->(List[Int],List[ast.Expr]){
+self.args_with(args,false)
+}
+// `args` for a call that stores the `mut` places back (`finish_call`, `finish_indirect`): a `mut` place deep in a list is taken out
+// of its containers, so the callee changes it in place (7.19).
+fn args_take(mut self,args:List[ast.Arg])->(List[Int],List[ast.Expr]){
+self.args_with(args,true)
+}
+fn args_with(mut self,args:List[ast.Arg],take:Bool)->(List[Int],List[ast.Expr]){
 var vals:List[Int]=[]
 var wb:List[ast.Expr]=[]
 // A `mut` place is read after the other arguments, so that what they change in it is kept (`f(mut m, m.next())`).
@@ -3579,7 +3891,11 @@ vals.push(self.expr(a.expr))
 var k=0
 for a in args{
 if a.mode==ast.ParamMode.Mut{
+if take{
+vals[k]=self.expr_mut(a.expr,true)
+}else{
 vals[k]=self.expr(a.expr)
+}
 }
 k+=1
 }
@@ -3678,7 +3994,7 @@ match self.ck.cx.items[i].kind{
 Fn(_)=>{
 let ft=self.ty_of(callee)
 let fid=self.item_instance(i,callee,ft)
-let ab=self.args(args)
+let ab=self.args_take(args)
 return self.finish_call(fid,ab.0,ab.1,t)
 }
 Extern(blk)=>{
@@ -3730,7 +4046,7 @@ return self.intrinsic_fn(d.name.name,ab.0,t)
 }
 let ft=self.ty_of(callee)
 let fid=self.item_instance(i,callee,ft)
-let ab=self.args(args)
+let ab=self.args_take(args)
 return self.finish_call(fid,ab.0,ab.1,t)
 }
 _=>{}
@@ -3765,7 +4081,7 @@ Field{base,name}=>return self.field_call(callee,base,name,args,t)
 _=>{}
 }
 let f=self.expr(callee)
-let ab=self.args(args)
+let ab=self.args_take(args)
 self.finish_indirect(f,ab.0,ab.1,t)
 }
 // A call of a closure value: with `mut` arguments it gives `(result, mut values...)` and the places take the values back (7.18).
@@ -3809,7 +4125,7 @@ return self.intrinsic_fn(d.name.name,ab.0,t)
 }
 let ft=self.ty_of(callee)
 let fid=self.item_instance(i,callee,ft)
-let ab=self.args(args)
+let ab=self.args_take(args)
 return self.finish_call(fid,ab.0,ab.1,t)
 }
 _=>{}
@@ -3853,7 +4169,7 @@ StructKind(sfs)=>{
 for i in 0..sfs.len(){
 if sfs[i].name==name.name{
 let fv=self.emit(sir.Inst.IField(recv,i),self.ty_of(callee))
-let fab=self.args(args)
+let fab=self.args_take(args)
 return self.finish_indirect(fv,fab.0,fab.1,t)
 }
 }
@@ -4054,7 +4370,11 @@ if late{
 ab=self.args(args)
 }
 if self_mode.is_some(){
+if late{
+vals.push(self.expr_mut(base,true))
+}else{
 vals.push(self.expr(base))
+}
 }
 if not late{
 ab=self.args(args)
@@ -4274,16 +4594,20 @@ var wb:List[ast.Expr]=[]
 let late=self_mode==some(ast.ParamMode.Mut)
 var ab:(List[Int],List[ast.Expr])=([],[])
 if late{
-ab=self.args(args)
+ab=self.args_take(args)
 }
 if self_mode.is_some(){
+if late{
+vals.push(self.expr_mut(base,true))
+}else{
 vals.push(self.expr(base))
+}
 if late{
 wb.push(base)
 }
 }
 if not late{
-ab=self.args(args)
+ab=self.args_take(args)
 }
 for v in ab.0{
 vals.push(v)
