@@ -30,6 +30,8 @@ struct ClosureRoot{
 body:ast.Expr
 bounds:List[Str]
 what:Str
+// What the body belongs to when it is not a closure (a test, a constant, a trait method): for the message of a block in it.
+owner:Str
 }
 // A `noalloc { .. }` or `nopanic { .. }` block (7.9a): the sites and calls found inside it, checked like the body of a bounded function.
 struct BlockFacts{
@@ -91,6 +93,12 @@ BlockExpr(b)=>not b.bounds.is_empty()
 _=>false
 }
 }
+// A body that is not a function's: checked for its bounded blocks, and for nothing else.
+fn push_block_root(mut roots:List[ClosureRoot],body:ast.Expr,owner:Str){
+if ast.walk(body,[]).any(|x|has_bounded_block(x)){
+roots.push(ClosureRoot{body:body,bounds:[],what:"a body",owner:owner})
+}
+}
 fn bound_names()->List[Str]{
 ["noalloc","nopanic"]
 }
@@ -137,6 +145,9 @@ proofs:List[(Int,Int,Int,Int)]
 self_mut:Bool
 // The bounds of the function type this function returns.
 ret_want:List[Str]
+// The effect parameters of this function (`e` of `fn fold[U,e](.., f: |U,T| -> U !e)`): a call of a value whose type lists one is
+// bounded when the caller's argument is (7.9d), which `poly_arg` charges to the caller.
+epar:List[Str]
 }
 impl W{
 fn ty_of(self,e:ast.Expr)->Opt[types.Ty]{
@@ -792,6 +803,7 @@ none=>self.site_panic(span,"a shift by a computed amount panics when it is 64 or
 }
 // The callee of a call, found the way `effects.sq` finds it.
 fn call(mut self,e:ast.Expr,callee0:ast.Expr,args:List[ast.Arg]){
+let calls_before=self.calls.len()
 var sig:Opt[tyctx.FnSig]=none
 var named:Opt[(Str,ast.Expr)]=none
 // `f[T](x)` and `x.to[F32]()`: the type arguments are not part of what is called.
@@ -886,7 +898,7 @@ match t.origin{
 OImpl(i)=>{
 let im=self.cx.impls[i]
 if t.name=="to"and args.is_empty()and self.widening(callee,e){
-self.walk_args(e,callee,args,none)
+self.walk_args(e,callee,args,none,false)
 return
 }
 for m in im.methods{
@@ -966,7 +978,16 @@ if not ctor{
 self.value_call(e,callee)
 }
 }
-self.walk_args(e,callee,args,sig)
+// A function of the library or a private one is inferred from its body, so it is polymorphic over its effect parameters: what it
+// calls through them is the bound of the arguments (7.9d).
+var poly=false
+if self.calls.len()>calls_before{
+match self.recs.get(self.calls[self.calls.len()-1].key){
+some(r)=>poly=r.inferable and r.has_body
+none=>{}
+}
+}
+self.walk_args(e,callee,args,sig,poly)
 }
 // `n.to[Float]()`, `x.to[F32]()`: a conversion that cannot trap (to a float; the other conversions trap when the value does not fit),
 // and `n.clamp(lo, hi).to[I16]()` with literal bounds that fit the target.
@@ -1025,21 +1046,30 @@ _=>false
 // A call of a function value: its type must carry the bounds.
 fn value_call(mut self,e:ast.Expr,callee:ast.Expr){
 match self.ty_of(callee){
-some(TFn(_,_,effs))=>self.sig_call(e.span,"this function value",effs)
+some(TFn(_,_,effs))=>{
+// A value of a type that lists an effect parameter of this function: its bounds are the caller's argument's.
+if not effs.any(|x|self.epar.contains(x)){
+self.sig_call(e.span,"this function value",effs)
+}
+}
 _=>self.site_open(e.span,"the callee is not known")
 }
 }
 // The arguments: a closure written where the parameter's function type has bounds is a root of its own; a function value given there
 // must carry them.
-fn walk_args(mut self,e:ast.Expr,callee:ast.Expr,args:List[ast.Arg],sig:Opt[tyctx.FnSig]){
+fn walk_args(mut self,e:ast.Expr,callee:ast.Expr,args:List[ast.Arg],sig:Opt[tyctx.FnSig],poly:Bool){
 var at=0
 for a in args{
 var want:List[Str]=[]
+var through=false
 match sig{
 some(s)=>{
 if at<s.params.len(){
 match s.params[at].ty{
-TFn(_,_,effs)=>want=bounds_of(effs)
+TFn(_,_,effs)=>{
+want=bounds_of(effs)
+through=poly and effs.any(|x|s.effect_params.contains(x))
+}
 _=>{}
 }
 }
@@ -1058,7 +1088,44 @@ self.reassigned.push(k)
 }
 self.expr(a.expr)
 self.flow(a.expr,want)
+if through{
+self.poly_arg(a.expr)
+}
 at+=1
+}
+}
+// A function value given to a parameter whose type lists an effect parameter of an inferred callee (7.9d): the callee calls it, and
+// calls nothing else through it, so the call runs what the value runs. A closure written there is part of this function (its sites and
+// calls are ours); a function is called here; a value must say its bounds in its type, unless it is itself such a parameter of ours.
+fn poly_arg(mut self,x:ast.Expr){
+match x.kind{
+Closure{body,..}=>{
+self.expr(body)
+return
+}
+Ident(n)=>{
+match self.uses.get(x.span.lo){
+some(Item(i))=>{
+let key=fn_key(i)
+if self.recs.contains(key){
+self.calls.push(CallRef{key:key,name:n,span:x.span})
+}else{
+self.site_open(x.span,"`{n}` is not known")
+}
+return
+}
+_=>{}
+}
+}
+_=>{}
+}
+match self.ty_of(x){
+some(TFn(_,_,effs))=>{
+if not effs.any(|y|self.epar.contains(y)){
+self.sig_call(x.span,"this function value",effs)
+}
+}
+_=>self.site_open(x.span,"this function value is not known")
 }
 }
 // A value that goes where a function type with bounds is wanted (an argument, a field, a variable, a result): a closure written there is
@@ -1069,7 +1136,7 @@ return
 }
 match x.kind{
 Closure{body,..}=>{
-self.roots.push(ClosureRoot{body:body,bounds:want,what:show_fn_type(want)})
+self.roots.push(ClosureRoot{body:body,bounds:want,what:show_fn_type(want),owner:""})
 return
 }
 Ident(n)=>{
@@ -1201,6 +1268,19 @@ if c.0==2{
 self.site_open(e.span,"`?` converts the error through `From`, which is not bounded")
 }else if c.0==3{
 self.site_alloc(e.span,"`?` turns the error into text (a `Str` error takes any error that can be shown), which builds a `Str`")
+// The text of an error type of the program is its own `show`.
+var args:List[types.Ty]=[]
+match self.ty_of(x){
+some(TAdt(_,a))=>args=a
+some(TBuiltin(_,a))=>args=a
+_=>{}
+}
+if args.len()==2{
+match args[1]{
+TAdt(id,a)=>self.operator_of(e.span,types.Ty.TAdt(id,a),"Show","show",true)
+_=>{}
+}
+}
 }
 }
 none=>{}
@@ -1301,7 +1381,7 @@ none=>{}
 }
 // A bounded block inside the closure is checked whatever the closure is wanted for.
 if ast.walk(body,[]).any(|x|has_bounded_block(x)){
-self.roots.push(ClosureRoot{body:body,bounds:[],what:"a closure"})
+self.roots.push(ClosureRoot{body:body,bounds:[],what:"a closure",owner:""})
 }
 }
 Return(v)=>{
@@ -1394,7 +1474,7 @@ _=>{}
 }
 }
 fn new_w(ck:typeck.Ck,recs:Map[Str,Rec])->W{
-W{uses:ck.uses,cx:ck.cx,etypes:ck.expr_types,targets:ck.method_targets,rlocals:ck.rlocals,convs:ck.try_convs,prop_calls:ck.prop_calls,local_types:ck.local_types,recs:recs,alloc:[],panic:[],calls:[],roots:[],argreqs:[],argcalls:[],bmarks:[],pending:[],reassigned:[],proofs:[],self_mut:true,ret_want:[]}
+W{uses:ck.uses,cx:ck.cx,etypes:ck.expr_types,targets:ck.method_targets,rlocals:ck.rlocals,convs:ck.try_convs,prop_calls:ck.prop_calls,local_types:ck.local_types,recs:recs,alloc:[],panic:[],calls:[],roots:[],argreqs:[],argcalls:[],bmarks:[],pending:[],reassigned:[],proofs:[],self_mut:true,ret_want:[],epar:[]}
 }
 fn finish(w:W)->Facts{
 var ps=w.panic
@@ -1449,6 +1529,10 @@ some(x)=>x
 none=>return Facts{alloc:[],panic:[],calls:[],roots:[],blocks:[],argreqs:[],argcalls:[]}
 }
 var w=new_w(self.ck,self.recs)
+// Only a function that is inferred is polymorphic in them: one that declares its bounds must say them on the type of its parameter.
+if r.inferable{
+w.epar=r.decl.generics.filter(|g|g.name.name.byte_len()>0 and g.name.name.byte_at(0)>=97 and g.name.name.byte_at(0)<=122).map(|g|g.name.name)
+}
 for pr in r.decl.params{
 if pr.name.name=="self"and pr.mode!=ast.ParamMode.Mut{
 w.self_mut=false
@@ -1767,6 +1851,31 @@ if not r.declared.is_empty(){
 c.verify(r.name,r.declared,f,"")
 }
 }
+// The blocks in what is not a function with a signature: a `test`, `bench` or `prop`, a constant, a method a trait gives a body.
+for i in 0..nuser{
+let item=ck.cx.items[i]
+if is_lib(item){
+continue
+}
+match item.kind{
+Test(t)=>push_block_root(mut roots,ast.expr(ast.ExprKind.BlockExpr(t.body),t.body.span.lo,t.body.span.hi),"the test `{t.name}`")
+Const(k)=>push_block_root(mut roots,k.value,"the constant `{k.name.name}`")
+Trait(d)=>{
+for it in d.items{
+match it.kind{
+Fn(f)=>{
+match f.body{
+some(b)=>push_block_root(mut roots,ast.expr(ast.ExprKind.BlockExpr(b),b.span.lo,b.span.hi),"the trait method `{f.name.name}`")
+none=>{}
+}
+}
+_=>{}
+}
+}
+}
+_=>{}
+}
+}
 var ri=0
 while ri<roots.len(){
 let x=roots[ri]
@@ -1780,7 +1889,7 @@ roots.push(y)
 c.verify("the closure",x.bounds,f," (written where {x.what} is expected)")
 c.verify_args("the closure",f)
 for bf in f.blocks{
-c.verify("the block of the closure",bf.bounds,bf.facts,"")
+c.verify("the block of {if x.owner==""{"the closure"}else{x.owner}}",bf.bounds,bf.facts,"")
 }
 }
 var closures:List[Int]=[]

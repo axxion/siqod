@@ -169,6 +169,13 @@ fn table() -> Vec<(&'static str, String, f64, bool)> {
         true,
     );
     add(
+        "a function value given in, passed to a library function that calls it (7.9d)",
+        "pub fn kernel(o: Opt[Int], f: |Int| -> Int /*NA*/) -> Int /*NA*/ {\n    o.map_or(0, f)\n}\n",
+        "    bench.black_box(kernel(some(bench.black_box(3)), |v| v.wrap_mul(2)))",
+        2.0,
+        true,
+    );
+    add(
         "a struct handed down a recursion",
         "struct S { x: Int, y: Int }\nfn go(n: Int, s: S) -> S {\n    if n == 0 {\n        s\n    } else {\n        go(n - 1, S { x: s.x + 1, y: s.y })\n    }\n}\npub fn kernel(n: Int) -> Int /*NA*/ {\n    go(n, S { x: 0, y: 1 }).x\n}\n",
         "    bench.black_box(kernel(bench.black_box(3)))",

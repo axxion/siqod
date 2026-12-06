@@ -35,7 +35,7 @@ fn has(src: &str, code: &str) -> bool {
 /// Every way to allocate under `!noalloc`.
 #[test]
 fn each_way_to_allocate_is_refused() {
-    let cases: [(&str, &str, &str); 10] = [
+    let cases: [(&str, &str, &str); 12] = [
         ("a list literal", "pub fn f() -> Int !noalloc {\n    let xs = [1, 2]\n    xs.len()\n}\nfn main() {}\n", "E0511"),
         ("text with a value in it", "pub fn f(n: Int) -> Int !noalloc {\n    let s = \"n={n}\"\n    s.byte_len()\n}\nfn main() {}\n", "E0511"),
         ("`+` on text", "pub fn f(a: Str, b: Str) -> Int !noalloc {\n    let s = a + b\n    s.byte_len()\n}\nfn main() {}\n", "E0511"),
@@ -45,7 +45,8 @@ fn each_way_to_allocate_is_refused() {
         ("a slice", "pub fn f(b: Buf[Int]) !noalloc {\n    let c = b[1..2]\n}\nfn main() {}\n", "E0511"),
         ("a `mut` parameter with a `Float` result", "pub fn f(mut b: Buf[Int]) -> Float !noalloc {\n    0.0\n}\nfn main() {}\n", "E0511"),
         ("two `mut` parameters", "pub fn f(mut a: Buf[Int], mut b: Buf[Int]) !noalloc {\n}\nfn main() {}\n", "E0511"),
-        ("a call of an unbounded function", "pub fn g(x: Int) -> Int {\n    x\n}\npub fn f(x: Int) -> Int !noalloc {\n    g(x)\n}\nfn main() {}\n", "E0513"),
+        ("a call of an unbounded function", "pub fn g(x: Int) -> Int {\n    x\n}\npub fn f(x: Int) -> Int !noalloc {\n    g(x)\n}\nfn main() {}\n", "E0513"),        ("`?` that turns the error into text", "pub fn f(r: Res[Int, Int]) -> Res[Int, Str] !noalloc {\n    let v = r?\n    ok(v)\n}\nfn main() {}\n", "E0511"),
+        ("a closure written inside, given to a library function (7.9d: a closure is built where the callee is not inlined, and a bounded function is not)", "pub fn f(o: Opt[Int]) -> Int !noalloc {\n    o.map_or(0, |x| x.wrap_mul(2))\n}\nfn main() {}\n", "E0511"),
     ];
     for (what, src, code) in cases {
         assert!(has(src, code), "{what}: {code} expected, got {:?}", common::codes(src));
@@ -55,7 +56,7 @@ fn each_way_to_allocate_is_refused() {
 /// Every way to panic under `!nopanic`.
 #[test]
 fn each_way_to_panic_is_refused() {
-    let cases: [(&str, &str, &str); 11] = [
+    let cases: [(&str, &str, &str); 12] = [
         ("an index", "pub fn f(xs: Buf[Int], i: Int) -> Int !nopanic {\n    xs[i]\n}\nfn main() {}\n", "E0512"),
         ("a division", "pub fn f(a: Int, b: Int) -> Int !nopanic {\n    a / b\n}\nfn main() {}\n", "E0512"),
         ("a remainder", "pub fn f(a: Int, b: Int) -> Int !nopanic {\n    a % b\n}\nfn main() {}\n", "E0512"),
@@ -70,6 +71,11 @@ fn each_way_to_panic_is_refused() {
             "an index after a reassignment",
             "pub fn f(mut b: Buf[Int], c: Buf[Int]) -> Int !nopanic {\n    var t = 0\n    for i in 0..b.len() {\n        t = t.wrap_add(b[i])\n    }\n    b = c\n    t\n}\nfn main() {}\n",
             "E0512",
+        ),
+        (
+            "`?` that shows an error with a `Show` of the program",
+            "struct Code {\n    n: Int\n}\nimpl Show for Code {\n    fn show(self) -> Str {\n        \"code {self.n}\"\n    }\n}\npub fn f(r: Res[Int, Code]) -> Res[Int, Str] !nopanic {\n    let v = r?\n    ok(v)\n}\nfn main() {}\n",
+            "E0513",
         ),
     ];
     for (what, src, code) in cases {
@@ -139,7 +145,7 @@ fn the_trusted_base_is_what_was_recorded() {
 fn refusals_are_what_was_recorded() {
     let dir = common::root().join("compiler/tests/bounds");
     let bless = std::env::var_os("SIQ_BLESS").is_some_and(|v| !v.is_empty());
-    for name in ["refuse_basic", "refuse_calls", "refuse_values", "refuse_blocks"] {
+    for name in ["refuse_basic", "refuse_calls", "refuse_values", "refuse_blocks", "refuse_poly"] {
         let src = std::fs::read_to_string(dir.join(format!("{name}.sq"))).unwrap().replace("\r\n", "\n");
         let work = common::program("t.sq", &src);
         let o = common::siq_in(&work, &["check", "--brief", "t.sq"]);
@@ -177,19 +183,25 @@ fn wasm_runtime() -> Option<Vec<String>> {
     None
 }
 
-/// `noalloc { .. }` and `nopanic { .. }` in functions that are not bounded: the program is accepted and prints the same lines on the
+/// `noalloc { .. }` and `nopanic { .. }` in functions that are not bounded, and bounds through effect parameters (7.9d): the program is accepted and prints the same lines on the
 /// interpreter (optimized or not), natively on 1, 2 and 8 threads (leak check, SIR verifier) and on wasm.
 #[test]
 fn blocks_print_the_same_lines_everywhere() {
+    for name in ["ok_blocks", "ok_poly"] {
+        same_lines_everywhere(name);
+    }
+}
+
+fn same_lines_everywhere(name: &str) {
     let dir = common::root().join("compiler/tests/bounds");
-    let src = lf(&std::fs::read_to_string(dir.join("ok_blocks.sq")).unwrap());
-    let want = lf(&std::fs::read_to_string(dir.join("ok_blocks.expected")).unwrap());
+    let src = lf(&std::fs::read_to_string(dir.join(format!("{name}.sq"))).unwrap());
+    let want = lf(&std::fs::read_to_string(dir.join(format!("{name}.expected"))).unwrap());
     assert_eq!(common::codes(&src), Vec::<String>::new(), "the program must check clean");
-    assert_eq!(lf(&common::interp_named("ok_blocks.sq", &src, &[], &[]).unwrap()), want, "interpreter");
-    assert_eq!(lf(&common::interp_named("ok_blocks.sq", &src, &[], &["--no-opt"]).unwrap()), want, "interpreter, optimizer off");
+    assert_eq!(lf(&common::interp_named(&format!("{name}.sq"), &src, &[], &[]).unwrap()), want, "interpreter");
+    assert_eq!(lf(&common::interp_named(&format!("{name}.sq"), &src, &[], &["--no-opt"]).unwrap()), want, "interpreter, optimizer off");
     #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
     for flags in [vec!["--check-leaks", "--verify"], vec!["--no-opt", "--check-leaks"]] {
-        let exe = common::build_exe("ok_blocks", &src, &flags).unwrap_or_else(|e| panic!("{flags:?}: {e}"));
+        let exe = common::build_exe(name, &src, &flags).unwrap_or_else(|e| panic!("{flags:?}: {e}"));
         for threads in ["1", "2", "8"] {
             let out = common::run_exe_env(&exe, &[], &[("SIQ_THREADS", threads.as_ref())]);
             assert_eq!(out.status.code(), Some(0), "{flags:?} threads={threads}: {}", String::from_utf8_lossy(&out.stderr));
@@ -198,9 +210,9 @@ fn blocks_print_the_same_lines_everywhere() {
         let _ = std::fs::remove_dir_all(exe.parent().unwrap());
     }
     if let Some(cmd) = wasm_runtime() {
-        let bytes = common::build_target("ok_blocks.sq", &src, "wasm", true).expect("it has a main").unwrap_or_else(|e| panic!("wasm: {e:?}"));
-        let scratch = common::scratch("bounds-blocks-wasm");
-        let path = scratch.join("ok_blocks.wasm");
+        let bytes = common::build_target(&format!("{name}.sq"), &src, "wasm", true).expect("it has a main").unwrap_or_else(|e| panic!("wasm: {e:?}"));
+        let scratch = common::scratch(&format!("bounds-{name}-wasm"));
+        let path = scratch.join(&format!("{name}.wasm"));
         std::fs::write(&path, &bytes).unwrap();
         let out = std::process::Command::new(&cmd[0]).args(&cmd[1..]).arg(&path).output().unwrap();
         let _ = std::fs::remove_dir_all(&scratch);
