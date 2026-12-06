@@ -1,0 +1,178 @@
+//! `std.sqlite` (6.6f): the package `tests/sqlite` reads the databases in `dbs/` (made by `tools/golden_sqlite.py` with Python's `sqlite3`: page sizes 512 to 4096,
+//! deep trees, overflow pages, 1-byte and 9-byte varints, UTF-16, WITHOUT ROWID, deleted rows and free pages, auto-vacuum, STRICT, generated columns, a WAL-mode
+//! file) and prints what `std.sqlite` reads (header, schema, every row, rowid and key lookups, every index entry, range probes); `expected.txt` holds Python's own
+//! reading of the same files, the same on the interpreter, natively (1, 2 and 8 threads) and on wasm. The big databases (every page size to 65536, a 9000-row table
+//! with long keys, long overflow chains, auto-vacuum, a WAL file that is not empty) are made at test time and compared with Python's reading, on the interpreter and
+//! natively. The laws and the hand-made damaged files (`src/props.sq`) run on the interpreter.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn package(tag: &str) -> PathBuf {
+    let dir = common::scratch(tag);
+    copy(&common::root().join("compiler/tests/sqlite"), &dir);
+    dir
+}
+
+fn copy(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let p = e.unwrap().path();
+        let target = to.join(p.file_name().unwrap());
+        if p.is_dir() {
+            copy(&p, &target);
+        } else {
+            std::fs::copy(&p, &target).unwrap();
+        }
+    }
+}
+
+fn expected() -> String {
+    std::fs::read_to_string(common::root().join("compiler/tests/sqlite/expected.txt")).unwrap().replace("\r\n", "\n")
+}
+
+fn assert_same(got: &str, want: &str, what: &str) {
+    let got = got.replace("\r\n", "\n");
+    if got != want {
+        let first = got.lines().zip(want.lines()).position(|(a, b)| a != b).unwrap_or(got.lines().count().min(want.lines().count()));
+        panic!(
+            "{what}: the lines differ, first at line {}:\n got: {}\nwant: {}",
+            first + 1,
+            got.lines().nth(first).unwrap_or("(none)"),
+            want.lines().nth(first).unwrap_or("(none)")
+        );
+    }
+}
+
+/// A Python 3 with `sqlite3`, if there is one.
+fn python() -> Option<String> {
+    for cmd in ["python3", "python"] {
+        if let Ok(o) = Command::new(cmd).args(["-I", "-c", "import sqlite3"]).output() {
+            if o.status.success() {
+                return Some(cmd.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn golden() -> PathBuf {
+    common::root().join("compiler/tests/sqlite/tools/golden_sqlite.py")
+}
+
+#[test]
+fn the_answers_are_the_same_on_the_interpreter() {
+    let dir = package("sqlite-interp");
+    let o = common::siq_in(&dir, &["run", "src/main.sq"]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""));
+    assert_same(&o.stdout, &expected(), "interpreter");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Python reads the committed databases and says what `expected.txt` says.
+#[test]
+fn python_agrees_with_the_expected_lines() {
+    let Some(py) = python() else {
+        eprintln!("skipped: no Python 3 with sqlite3");
+        return;
+    };
+    let ran = Command::new(&py).arg("-I").arg(golden()).arg("check").output().unwrap();
+    assert!(ran.status.success(), "{}{}", String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr));
+}
+
+/// The big databases, made now by Python, and Python's dump of them.
+fn big_databases() -> Option<(PathBuf, String)> {
+    let py = python()?;
+    let dir = common::scratch("sqlite-big");
+    let ran = Command::new(&py).arg("-I").arg(golden()).arg("big").arg(&dir).output().unwrap();
+    assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr));
+    let dump = Command::new(&py).arg("-I").arg(golden()).arg("dump").arg(&dir).output().unwrap();
+    assert!(dump.status.success(), "{}", String::from_utf8_lossy(&dump.stderr));
+    Some((dir, String::from_utf8(dump.stdout).unwrap().replace("\r\n", "\n")))
+}
+
+/// The big databases are read through `sqlite.open` and compared with Python's dump of them.
+#[test]
+fn the_big_databases_are_read_as_python_reads_them_on_the_interpreter() {
+    let Some((big, want)) = big_databases() else {
+        eprintln!("skipped: no Python 3 with sqlite3");
+        return;
+    };
+    let dir = package("sqlite-big-interp");
+    let o = common::siq_in(&dir, &["run", "src/dirmain.sq", "--", &big.to_string_lossy()]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""));
+    assert_same(&o.stdout, &want, "interpreter, big databases");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&big);
+}
+
+#[test]
+fn the_laws_and_the_damaged_files_hold() {
+    let dir = package("sqlite-props");
+    let o = common::siq_in(&dir, &["test", "src/props.sq", "--jobs", "4"]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
+    assert!(o.stdout.contains(" passed, 0 failed"), "{}", o.stdout);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn the_answers_are_the_same_natively_for_every_number_of_threads() {
+    let dir = package("sqlite-native");
+    let exe = dir.join(if cfg!(windows) { "answers.exe" } else { "answers" });
+    let o = common::siq_in(&dir, &["build", "src/main.sq", "-o", &exe.to_string_lossy(), "--check-leaks"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    let dir_exe = dir.join(if cfg!(windows) { "dirdump.exe" } else { "dirdump" });
+    let o = common::siq_in(&dir, &["build", "src/dirmain.sq", "-o", &dir_exe.to_string_lossy(), "--check-leaks"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    let big = big_databases();
+    for threads in ["1", "2", "8"] {
+        let ran = common::output_within(Command::new(&exe).env("SIQ_THREADS", threads)).unwrap();
+        assert_eq!((ran.status.code(), String::from_utf8_lossy(&ran.stderr).into_owned()), (Some(0), String::new()), "{threads} threads");
+        assert_same(&common::text(&ran.stdout), &expected(), &format!("native, {threads} threads"));
+        if let Some((bigdir, want)) = &big {
+            let ran = common::output_within(Command::new(&dir_exe).env("SIQ_THREADS", threads).arg(bigdir)).unwrap();
+            assert_eq!((ran.status.code(), String::from_utf8_lossy(&ran.stderr).into_owned()), (Some(0), String::new()), "{threads} threads, big");
+            assert_same(&common::text(&ran.stdout), want, &format!("native, {threads} threads, big databases"));
+        }
+    }
+    if let Some((bigdir, _)) = big {
+        let _ = std::fs::remove_dir_all(&bigdir);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The command that runs a `wasm` module (the module's path follows it), if there is one: `SIQOD_WASMTIME`, `wasmtime`, or node's `wasi`.
+fn runtime() -> Option<Vec<String>> {
+    if let Ok(cmd) = std::env::var("SIQOD_WASMTIME") {
+        return Some(cmd.split_whitespace().map(String::from).collect());
+    }
+    let works = |cmd: &str| Command::new(cmd).arg("--version").output().is_ok_and(|o| o.status.success());
+    if works("wasmtime") {
+        return Some(["wasmtime", "-W", "max-wasm-stack=67108864", "--env", "PATH"].map(String::from).to_vec());
+    }
+    if works("node") {
+        let script = common::root().join("compiler/tests/wasm_node.mjs");
+        return Some(vec!["node".into(), "--no-warnings".into(), script.to_string_lossy().into_owned()]);
+    }
+    None
+}
+
+#[test]
+fn the_answers_are_the_same_on_wasm() {
+    let dir = package("sqlite-wasm");
+    let module = dir.join("answers.wasm");
+    let o = common::siq_in(&dir, &["build", "src/main.sq", "--target", "wasm", "-o", &module.to_string_lossy(), "--check-leaks"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    match runtime() {
+        None => eprintln!("skipped: no WASI runtime (wasmtime or node)"),
+        Some(cmd) => {
+            let ran = Command::new(&cmd[0]).args(&cmd[1..]).arg(&module).output().unwrap();
+            assert_eq!((ran.status.code(), common::text(&ran.stderr)), (Some(0), String::new()));
+            assert_same(&common::text(&ran.stdout), &expected(), "wasm");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

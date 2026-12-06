@@ -1,0 +1,1705 @@
+// SQLite 3 database files, read only: the header, the b-trees of tables and indexes, overflow pages, records, `sqlite_schema` and the CREATE text. Pure Siqod.
+/// A value of a column, as SQLite stores it. `Real` of a column with REAL affinity holds what the file holds as an integer too (SQLite reads it as a float).
+@derive(Eq,Show)
+pub enum Value{
+Null
+Int(Int)
+Real(Float)
+Text(Str)
+Blob(Bytes)
+}
+/// Why a database could not be read. `Wal` is a database in write-ahead-log mode whose `-wal` file is not empty: the main file alone is not the database.
+@derive(Eq,Show)
+pub enum Err{
+NotSqlite
+Truncated
+Corrupt(Str)
+Wal
+Unsupported(Str)
+NoTable(Str)
+NoIndex(Str)
+NoColumn(Str)
+BadArgument(Str)
+Io(Str)
+}
+impl sqlite.Err{
+/// A sentence for the error.
+pub fn text(self)->Str{
+match self{
+NotSqlite=>"not an SQLite 3 database (the header says no)"
+Truncated=>"the database file is shorter than its header says"
+Corrupt(s)=>"the database is damaged: {s}"
+Wal=>"the database is in WAL mode and its -wal file is not empty: the main file alone is not the database"
+Unsupported(s)=>"not supported: {s}"
+NoTable(s)=>"no table `{s}`"
+NoIndex(s)=>"no index `{s}`"
+NoColumn(s)=>"no column `{s}`"
+BadArgument(s)=>"bad argument: {s}"
+Io(s)=>"cannot read the file: {s}"
+}
+}
+}
+impl sqlite.Value{
+pub fn is_null(self)->Bool{
+match self{
+Null=>true
+_=>false
+}
+}
+pub fn as_int(self)->Opt[Int]{
+match self{
+Int(n)=>some(n)
+_=>none
+}
+}
+/// A float, or an integer as a float.
+pub fn as_real(self)->Opt[Float]{
+match self{
+Real(x)=>some(x)
+Int(n)=>some(n.to[Float]())
+_=>none
+}
+}
+pub fn as_text(self)->Opt[Str]{
+match self{
+Text(s)=>some(s)
+_=>none
+}
+}
+pub fn as_blob(self)->Opt[Bytes]{
+match self{
+Blob(b)=>some(b)
+_=>none
+}
+}
+/// SQLite's `typeof`: `null`, `integer`, `real`, `text` or `blob`.
+pub fn kind(self)->Str{
+match self{
+Null=>"null"
+Int(_)=>"integer"
+Real(_)=>"real"
+Text(_)=>"text"
+Blob(_)=>"blob"
+}
+}
+}
+/// A column of a table, read from the text of its CREATE statement.
+@derive(Eq,Show)
+pub struct Column{
+pub name:Str
+/// The declared type as written (`VARCHAR(10)`), empty when there is none.
+pub decl_type:Str
+/// `INTEGER`, `TEXT`, `BLOB`, `REAL` or `NUMERIC`: the affinity SQLite derives from the declared type.
+pub affinity:Str
+/// The position in the primary key (1 for the first column), 0 when the column is not in it.
+pub pk:Int
+pub not_null:Bool
+/// 0 for an ordinary column, 2 for a virtual generated column (not stored), 3 for a stored generated column (as `PRAGMA table_xinfo`).
+pub hidden:Int
+/// The collating sequence in upper case, empty for BINARY.
+pub collation:Str
+/// The value of a `DEFAULT` that is a literal; `none` for no default or an expression.
+pub dflt:Opt[sqlite.Value]
+}
+/// A table of `sqlite_schema` with the columns its CREATE text declares.
+@derive(Eq,Show)
+pub struct Table{
+pub name:Str
+/// The root page of its b-tree (0 for a virtual table).
+pub root:Int
+pub sql:Str
+pub columns:List[sqlite.Column]
+pub without_rowid:Bool
+pub is_virtual:Bool
+/// The index of the `INTEGER PRIMARY KEY` column that is the rowid, -1 when there is none.
+pub rowid_column:Int
+/// Whether the CREATE text was understood (when it was not, `columns` is empty and rows are the raw records).
+pub parsed:Bool
+// The columns of the PRIMARY KEY and of each UNIQUE constraint, in the order SQLite makes their automatic indexes.
+uniques:List[List[Str]]
+// Whether each of those constraints has a DESC key (its automatic index is not searched).
+unique_desc:List[Bool]
+// For a table WITHOUT ROWID: the table column of each column of the stored record.
+order:List[Int]
+// Whether the primary key is in plain BINARY ascending order (a search can follow the key).
+pk_plain:Bool
+}
+/// An index of `sqlite_schema`.
+@derive(Eq,Show)
+pub struct Index{
+pub name:Str
+pub table:Str
+pub root:Int
+pub sql:Str
+/// The indexed columns by name, `""` for an expression.
+pub columns:List[Str]
+pub unique:Bool
+/// An index that SQLite made for a UNIQUE or PRIMARY KEY constraint (it has no CREATE text).
+pub auto:Bool
+/// Whether `index_range` can search it: every key is a plain column in BINARY order, ascending, and there is no WHERE.
+pub plain:Bool
+}
+/// A row of `sqlite_schema`.
+@derive(Eq,Show)
+pub struct Entry{
+pub kind:Str
+pub name:Str
+pub table:Str
+pub root:Int
+pub sql:Str
+}
+/// An open database: the bytes of the file and what its header and schema say.
+pub struct Db{
+data:Bytes
+pub page_size:Int
+/// The number of pages (the header's, or the file's when the header's is out of date).
+pub page_count:Int
+pub reserved:Int
+/// `UTF-8`, `UTF-16le` or `UTF-16be`.
+pub encoding:Str
+enc:Int
+pub user_version:Int
+pub application_id:Int
+pub schema_cookie:Int
+pub schema_format:Int
+pub change_counter:Int
+pub freelist_pages:Int
+pub sqlite_version:Int
+/// The header says the database is in WAL mode.
+pub wal_mode:Bool
+pub schema:List[sqlite.Entry]
+pub tables:List[sqlite.Table]
+pub indexes:List[sqlite.Index]
+}
+impl Show for sqlite.Db{
+fn show(self)->Str{
+"sqlite.Db\{pages: {self.page_count}, page_size: {self.page_size}, encoding: {self.encoding}, tables: {self.tables.len()}, indexes: {self.indexes.len()}}"
+}
+}
+// A page of a b-tree: where it is, what kind, how many cells.
+struct Page{
+off:Int
+kind:Int
+ncell:Int
+ptrs:Int
+ptr_end:Int
+end:Int
+right:Int
+}
+// A cell: the child page and key of an interior cell, the rowid and payload of a leaf.
+struct Cell{
+child:Int
+rowid:Int
+payload:Bytes
+}
+// The state of one walk: pages touched (the bound that stops a loop), and what it collected.
+struct Scan{
+pages:Int
+limit:Int
+done:Bool
+rows:List[(Int,List[sqlite.Value])]
+keys:List[List[sqlite.Value]]
+}
+// A token of CREATE text: kind 0 word, 1 quoted name, 2 string, 3 number, 4 punctuation.
+struct Tok{
+kind:Int
+text:Str
+start:Int
+end:Int
+}
+// What the CREATE TABLE text says.
+struct TableDef{
+ok:Bool
+is_virtual:Bool
+without_rowid:Bool
+columns:List[sqlite.Column]
+uniques:List[List[Str]]
+udesc:List[Bool]
+pk_names:List[Str]
+pk_desc:Bool
+}
+// The integer of `size` big-endian bytes at `at`, signed (`size` 1 to 8, the bytes are in the data).
+fn be(data:Bytes,at:Int,size:Int)->Int{
+var v=if data[at]>=128{data[at]-256}else{data[at]}
+for i in 1..size{
+v=v*256+data[at+i]
+}
+v
+}
+fn rd16(data:Bytes,at:Int)->Int{
+data[at]*256+data[at+1]
+}
+fn rd32(data:Bytes,at:Int)->Int{
+data[at]*16777216+data[at+1]*65536+data[at+2]*256+data[at+3]
+}
+// A varint at `at` that does not read from `limit` on: (value, next position), or (0, -1) when it does not fit. Nine bytes make a 64-bit value (the ninth byte has all 8 bits).
+fn varint(data:Bytes,at:Int,limit:Int)->(Int,Int){
+var v=0
+for i in 0..8{
+let p=at+i
+if p>=limit{
+return(0,-1)
+}
+let b=data[p]
+if b<128{
+return(v*128+b,p+1)
+}
+v=v*128+b-128
+}
+let p=at+8
+if p>=limit{
+return(0,-1)
+}
+(v.wrap_mul(256).wrap_add(data[p]),p+1)
+}
+fn imin(a:Int,b:Int)->Int{
+if a<b{a}else{b}
+}
+fn corrupt(why:Str)->sqlite.Err{
+sqlite.Err.Corrupt(why)
+}
+// The text of bytes that are not UTF-8: each bad byte is U+FFFD.
+fn lossy(b:Bytes)->Str{
+let n=b.len()
+var units:List[Int]=[]
+var i=0
+while i<n{
+let c=b[i]
+var need=0
+var cp=0
+if c<128{
+cp=c
+}else if c>=194 and c<=223{
+need=1
+cp=c-192
+}else if c>=224 and c<=239{
+need=2
+cp=c-224
+}else if c>=240 and c<=244{
+need=3
+cp=c-240
+}else{
+need=-1
+}
+var good=need>=0 and i+need<n
+if good{
+for k in 1..need+1{
+if b[i+k]<128 or b[i+k]>=192{
+good=false
+}else{
+cp=cp*64+b[i+k]-128
+}
+}
+}
+if good and need==2 and(cp<2048 or(cp>=55296 and cp<=57343)){
+good=false
+}
+if good and need==3 and(cp<65536 or cp>1114111){
+good=false
+}
+if good{
+i+=need+1
+}else{
+cp=65533
+i+=1
+}
+if cp>=65536{
+units.push(55296+(cp-65536)/1024)
+units.push(56320+(cp-65536)%1024)
+}else{
+units.push(cp)
+}
+}
+var buf:Buf[U16]=Buf.new(units.len())
+for j in 0..units.len(){
+buf.set(j,units[j].to[U16]())
+}
+Str.from_utf16(buf)
+}
+// The text of the bytes `a` to `b` of `data` in the encoding (1 UTF-8, 2 UTF-16le, 3 UTF-16be).
+fn text_of(data:Bytes,a:Int,b:Int,enc:Int)->Str{
+if enc==1{
+let raw=data.slice(a,b)
+return match raw.text(){
+some(s)=>s
+none=>sqlite.lossy(raw)
+}
+}
+let n=(b-a)/2
+var buf:Buf[U16]=Buf.new(n)
+for i in 0..n{
+let lo=data[a+2*i]
+let hi=data[a+2*i+1]
+let u=if enc==2{hi*256+lo}else{lo*256+hi}
+buf.set(i,u.to[U16]())
+}
+Str.from_utf16(buf)
+}
+fn rank(v:sqlite.Value)->Int{
+match v{
+Null=>0
+Int(_)=>1
+Real(_)=>1
+Text(_)=>2
+Blob(_)=>3
+}
+}
+fn cmp_int(a:Int,b:Int)->Int{
+if a<b{-1}else if a>b{1}else{0}
+}
+fn cmp_num(a:Int,x:Float)->Int{
+if x!=x{
+return 1
+}
+if x<-9223372036854775808.0{
+return 1
+}
+if x>=9223372036854775808.0{
+return-1
+}
+let t=x.floor()
+let ti=t.to[Int]()
+if a<ti{
+return-1
+}
+if a>ti{
+return 1
+}
+if x>t{-1}else{0}
+}
+fn cmp_bytes(a:Bytes,b:Bytes)->Int{
+let n=sqlite.imin(a.len(),b.len())
+for i in 0..n{
+if a[i]!=b[i]{
+return sqlite.cmp_int(a[i],b[i])
+}
+}
+sqlite.cmp_int(a.len(),b.len())
+}
+/// SQLite's order of values with the BINARY collation and text in UTF-8: NULL, then numbers (an integer and a real compare as numbers), then text, then blobs.
+pub fn compare(a:sqlite.Value,b:sqlite.Value)->Int{
+let ra=sqlite.rank(a)
+let rb=sqlite.rank(b)
+if ra!=rb{
+return sqlite.cmp_int(ra,rb)
+}
+match a{
+Null=>0
+Int(x)=>match b{
+Int(y)=>sqlite.cmp_int(x,y)
+Real(y)=>sqlite.cmp_num(x,y)
+_=>0
+}
+Real(x)=>match b{
+Int(y)=>-sqlite.cmp_num(y,x)
+Real(y)=>if x<y{-1}else if x>y{1}else{0}
+_=>0
+}
+Text(x)=>match b{
+Text(y)=>sqlite.cmp_bytes(x.to_bytes(),y.to_bytes())
+_=>0
+}
+Blob(x)=>match b{
+Blob(y)=>sqlite.cmp_bytes(x,y)
+_=>0
+}
+}
+}
+// The bytes SQLite compares for a text in a database of this encoding.
+fn enc_bytes(s:Str,enc:Int)->Bytes{
+if enc==1{
+return s.to_bytes()
+}
+let u=s.to_utf16()
+var out:List[Int]=[]
+for i in 0..u.len(){
+let x=u[i].to[Int]()
+if enc==2{
+out.push(x%256)
+out.push(x/256)
+}else{
+out.push(x/256)
+out.push(x%256)
+}
+}
+Bytes.of(out)
+}
+// ---------------------------------------------------------------------------------------------------- CREATE text
+fn is_word_byte(b:Int)->Bool{
+(b>=48 and b<=57)or(b>=65 and b<=90)or(b>=97 and b<=122)or b==95 or b==36 or b>=128
+}
+fn tokens(s:Str)->List[sqlite.Tok]{
+let n=s.byte_len()
+var out:List[sqlite.Tok]=[]
+var i=0
+while i<n{
+let b=s.byte_at(i)
+if b==32 or b==9 or b==10 or b==13 or b==12{
+i+=1
+continue
+}
+if b==45 and i+1<n and s.byte_at(i+1)==45{
+while i<n and s.byte_at(i)!=10{
+i+=1
+}
+continue
+}
+if b==47 and i+1<n and s.byte_at(i+1)==42{
+i+=2
+while i<n and not(s.byte_at(i)==42 and i+1<n and s.byte_at(i+1)==47){
+i+=1
+}
+i+=2
+continue
+}
+if b==34 or b==96 or b==39 or b==91{
+let q=if b==91{93}else{b}
+var j=i+1
+while j<n{
+if s.byte_at(j)==q{
+if q!=93 and j+1<n and s.byte_at(j+1)==q{
+j+=2
+continue
+}
+break
+}
+j+=1
+}
+let stop=sqlite.imin(j,n)
+var text=s.byte_slice(i+1,stop)
+if q==34{
+text=text.replace("\"\"","\"")
+}else if q==96{
+text=text.replace("``","`")
+}else if q==39{
+text=text.replace("''","'")
+}
+out.push(sqlite.Tok{kind:if b==39{2}else{1},text:text,start:i,end:sqlite.imin(j+1,n)})
+i=j+1
+continue
+}
+let digit=b>=48 and b<=57
+if sqlite.is_word_byte(b)or(b==46 and i+1<n and s.byte_at(i+1)>=48 and s.byte_at(i+1)<=57){
+var j=i+1
+while j<n and(sqlite.is_word_byte(s.byte_at(j))or s.byte_at(j)==46 or((s.byte_at(j)==43 or s.byte_at(j)==45)and digit and(s.byte_at(j-1)==101 or s.byte_at(j-1)==69)and not s.byte_slice(i,j).starts_with("0x"))){
+j+=1
+}
+out.push(sqlite.Tok{kind:if digit or b==46{3}else{0},text:s.byte_slice(i,j),start:i,end:j})
+i=j
+continue
+}
+out.push(sqlite.Tok{kind:4,text:s.byte_slice(i,i+1),start:i,end:i+1})
+i+=1
+}
+out
+}
+fn is_punct(t:List[sqlite.Tok],i:Int,p:Str)->Bool{
+i>=0 and i<t.len()and t[i].kind==4 and t[i].text==p
+}
+// Whether token `i` is the word `w` (upper case), written without quotes.
+fn is_word(t:List[sqlite.Tok],i:Int,w:Str)->Bool{
+i>=0 and i<t.len()and t[i].kind==0 and t[i].text.upper()==w
+}
+// The index of the `)` that closes the `(` at `i` (the length of the list when it is not closed).
+fn group_end(t:List[sqlite.Tok],i:Int)->Int{
+var depth=0
+var k=i
+while k<t.len(){
+if sqlite.is_punct(t,k,"("){
+depth+=1
+}else if sqlite.is_punct(t,k,")"){
+depth-=1
+if depth==0{
+return k
+}
+}
+k+=1
+}
+t.len()
+}
+// The ranges [a, b) of the items of the parenthesised list that starts at `open`, split at the commas of its own level.
+fn split_items(t:List[sqlite.Tok],open:Int,close:Int)->List[(Int,Int)]{
+var out:List[(Int,Int)]=[]
+var depth=0
+var a=open+1
+for k in open+1..close{
+if sqlite.is_punct(t,k,"("){
+depth+=1
+}else if sqlite.is_punct(t,k,")"){
+depth-=1
+}else if depth==0 and sqlite.is_punct(t,k,","){
+out.push((a,k))
+a=k+1
+}
+}
+if a<close{
+out.push((a,close))
+}
+out
+}
+fn affinity_of(decl:Str)->Str{
+let u=decl.upper()
+if u.contains("INT"){
+return"INTEGER"
+}
+if u.contains("CHAR")or u.contains("CLOB")or u.contains("TEXT"){
+return"TEXT"
+}
+if u.contains("BLOB")or u==""{
+return"BLOB"
+}
+if u.contains("REAL")or u.contains("FLOA")or u.contains("DOUB"){
+return"REAL"
+}
+"NUMERIC"
+}
+fn is_constraint_word(t:List[sqlite.Tok],i:Int)->Bool{
+if t[i].kind!=0{
+return false
+}
+let w=t[i].text.upper()
+w=="CONSTRAINT"or w=="PRIMARY"or w=="NOT"or w=="NULL"or w=="UNIQUE"or w=="CHECK"or w=="DEFAULT"or w=="COLLATE"or w=="REFERENCES"or w=="GENERATED"or w=="AS"
+}
+// The literal after DEFAULT at `k` (`none` for an expression) and the position after it.
+fn default_value(t:List[sqlite.Tok],k0:Int,b:Int)->(Opt[sqlite.Value],Int){
+var k=k0
+if k>=b{
+return(none,k)
+}
+if sqlite.is_punct(t,k,"("){
+return(none,sqlite.imin(sqlite.group_end(t,k)+1,b))
+}
+var neg=false
+if sqlite.is_punct(t,k,"-")or sqlite.is_punct(t,k,"+"){
+neg=t[k].text=="-"
+k+=1
+}
+if k>=b{
+return(none,k)
+}
+let tk=t[k]
+if tk.kind==3{
+let s=tk.text
+match s.parse_int(){
+some(n)=>{
+return(some(sqlite.Value.Int(if neg{-n}else{n})),k+1)
+}
+none=>{}
+}
+match s.parse_float(){
+some(x)=>{
+return(some(sqlite.Value.Real(if neg{-x}else{x})),k+1)
+}
+none=>{}
+}
+return(none,k+1)
+}
+if tk.kind==2 or tk.kind==1{
+return(some(sqlite.Value.Text(tk.text)),k+1)
+}
+if tk.kind==0{
+let w=tk.text.upper()
+if w=="NULL"{
+return(some(sqlite.Value.Null),k+1)
+}
+if w=="TRUE"{
+return(some(sqlite.Value.Int(1)),k+1)
+}
+if w=="FALSE"{
+return(some(sqlite.Value.Int(0)),k+1)
+}
+}
+(none,k+1)
+}
+// The column names of a parenthesised list such as the one of PRIMARY KEY(a, b DESC); whether any is DESC.
+fn name_list(t:List[sqlite.Tok],open:Int)->(List[Str],Bool){
+let close=sqlite.group_end(t,open)
+var names:List[Str]=[]
+var desc=false
+for(a,b)in sqlite.split_items(t,open,close){
+if a<b and t[a].kind!=4{
+names.push(t[a].text)
+}
+for k in a+1..b{
+if sqlite.is_word(t,k,"DESC"){
+desc=true
+}
+}
+}
+(names,desc)
+}
+fn parse_column(s:Str,t:List[sqlite.Tok],a:Int,b:Int)->(sqlite.Column,Bool,Bool,Bool){
+var k=a+1
+let ts=k
+while k<b and not sqlite.is_constraint_word(t,k){
+if sqlite.is_punct(t,k,"("){
+k=sqlite.imin(sqlite.group_end(t,k)+1,b)
+}else{
+k+=1
+}
+}
+let decl=if k>ts{s.byte_slice(t[ts].start,t[k-1].end)}else{""}
+var pk=false
+var pk_desc=false
+var unique=false
+var not_null=false
+var hidden=0
+var coll=""
+var dflt:Opt[sqlite.Value]=none
+while k<b{
+let w=if t[k].kind==0{t[k].text.upper()}else{""}
+if w=="CONSTRAINT"{
+k+=2
+}else if w=="PRIMARY"{
+pk=true
+k+=2
+if sqlite.is_word(t,k,"ASC")or sqlite.is_word(t,k,"DESC"){
+pk_desc=t[k].text.upper()=="DESC"
+k+=1
+}
+}else if w=="UNIQUE"{
+unique=true
+k+=1
+}else if w=="NOT"and sqlite.is_word(t,k+1,"NULL"){
+not_null=true
+k+=2
+}else if w=="SET"and(sqlite.is_word(t,k+1,"NULL")or sqlite.is_word(t,k+1,"DEFAULT")){
+k+=2
+}else if w=="DEFAULT"{
+let(v,nk)=sqlite.default_value(t,k+1,b)
+dflt=v
+k=nk
+}else if w=="COLLATE"{
+if k+1<b{
+coll=t[k+1].text.upper()
+}
+k+=2
+}else if w=="AS"{
+k+=1
+if sqlite.is_punct(t,k,"("){
+k=sqlite.imin(sqlite.group_end(t,k)+1,b)
+}
+hidden=2
+if sqlite.is_word(t,k,"STORED"){
+hidden=3
+k+=1
+}else if sqlite.is_word(t,k,"VIRTUAL"){
+k+=1
+}
+}else if sqlite.is_punct(t,k,"("){
+k=sqlite.imin(sqlite.group_end(t,k)+1,b)
+}else{
+k+=1
+}
+}
+if coll=="BINARY"{
+coll=""
+}
+let col=sqlite.Column{name:t[a].text,decl_type:decl,affinity:sqlite.affinity_of(decl),pk:if pk{1}else{0},not_null:not_null,hidden:hidden,collation:coll,dflt:dflt}
+(col,pk,pk_desc,unique)
+}
+// What the text of a CREATE TABLE says about the table.
+fn parse_table(s:Str)->sqlite.TableDef{
+let bad=sqlite.TableDef{ok:false,is_virtual:false,without_rowid:false,columns:[],uniques:[],udesc:[],pk_names:[],pk_desc:false}
+let t=sqlite.tokens(s)
+var k=0
+if not sqlite.is_word(t,k,"CREATE"){
+return bad
+}
+k+=1
+if sqlite.is_word(t,k,"TEMP")or sqlite.is_word(t,k,"TEMPORARY"){
+k+=1
+}
+var virt=false
+if sqlite.is_word(t,k,"VIRTUAL"){
+virt=true
+k+=1
+}
+if not sqlite.is_word(t,k,"TABLE"){
+return bad
+}
+k+=1
+if sqlite.is_word(t,k,"IF"){
+k+=3
+}
+k+=1
+if sqlite.is_punct(t,k,"."){
+k+=2
+}
+if virt{
+return sqlite.TableDef{ok:false,is_virtual:true,without_rowid:false,columns:[],uniques:[],udesc:[],pk_names:[],pk_desc:false}
+}
+if not sqlite.is_punct(t,k,"("){
+return bad
+}
+let open=k
+let close=sqlite.group_end(t,open)
+if close>=t.len(){
+return bad
+}
+var cols:List[sqlite.Column]=[]
+var uniques:List[List[Str]]=[]
+var udesc:List[Bool]=[]
+var pk_names:List[Str]=[]
+var pk_desc=false
+for(a,b)in sqlite.split_items(t,open,close){
+if a>=b{
+continue
+}
+var q=a
+if sqlite.is_word(t,q,"CONSTRAINT"){
+q+=2
+}
+if sqlite.is_word(t,q,"PRIMARY")and sqlite.is_punct(t,q+2,"("){
+let(names,desc)=sqlite.name_list(t,q+2)
+pk_names=names
+pk_desc=desc
+uniques.push(names)
+udesc.push(desc)
+continue
+}
+if sqlite.is_word(t,q,"UNIQUE")and sqlite.is_punct(t,q+1,"("){
+let(names,d2)=sqlite.name_list(t,q+1)
+uniques.push(names)
+udesc.push(d2)
+continue
+}
+if sqlite.is_word(t,q,"CHECK")or sqlite.is_word(t,q,"FOREIGN")or sqlite.is_word(t,q,"PRIMARY")or sqlite.is_word(t,q,"UNIQUE"){
+continue
+}
+let(col,pk,desc,unique)=sqlite.parse_column(s,t,a,b)
+cols.push(col)
+if pk{
+pk_names=[col.name]
+pk_desc=desc
+uniques.push([col.name])
+udesc.push(desc)
+}
+if unique{
+uniques.push([col.name])
+udesc.push(false)
+}
+}
+// The options after the closing parenthesis: WITHOUT ROWID, STRICT.
+var wr=false
+for j in close+1..t.len(){
+if sqlite.is_word(t,j,"WITHOUT")and sqlite.is_word(t,j+1,"ROWID"){
+wr=true
+}
+}
+// The position of each column in the primary key.
+var out:List[sqlite.Column]=[]
+for c in cols{
+var pos=0
+for j in 0..pk_names.len(){
+if pk_names[j].lower()==c.name.lower()and pos==0{
+pos=j+1
+}
+}
+out.push(sqlite.Column{name:c.name,decl_type:c.decl_type,affinity:c.affinity,pk:pos,not_null:c.not_null or(wr and pos>0),hidden:c.hidden,collation:c.collation,dflt:c.dflt})
+}
+sqlite.TableDef{ok:true,is_virtual:false,without_rowid:wr,columns:out,uniques:uniques,udesc:udesc,pk_names:pk_names,pk_desc:pk_desc}
+}
+fn column_index(cols:List[sqlite.Column],name:Str)->Int{
+let n=name.lower()
+for i in 0..cols.len(){
+if cols[i].name.lower()==n{
+return i
+}
+}
+-1
+}
+// The table for a row of `sqlite_schema`.
+fn make_table(name:Str,root:Int,sql:Str)->sqlite.Table{
+let d=sqlite.parse_table(sql)
+var rowid_col=-1
+var order:List[Int]=[]
+if d.ok and not d.without_rowid and d.pk_names.len()==1 and not d.pk_desc{
+let i=sqlite.column_index(d.columns,d.pk_names[0])
+if i>=0 and d.columns[i].decl_type.upper()=="INTEGER"{
+rowid_col=i
+}
+}
+var uniques=d.uniques
+var udesc=d.udesc
+if d.ok and d.without_rowid{
+// The record holds the primary key columns first, then the others in order.
+var seen:List[Int]=[]
+for pn in d.pk_names{
+let i=sqlite.column_index(d.columns,pn)
+if i>=0 and not seen.contains(i){
+seen.push(i)
+}
+}
+for i in 0..d.columns.len(){
+if not seen.contains(i){
+seen.push(i)
+}
+}
+order=seen
+}
+if d.ok and rowid_col>=0{
+// An INTEGER PRIMARY KEY makes no automatic index.
+var rest:List[List[Str]]=[]
+var rest_d:List[Bool]=[]
+var dropped=false
+for k in 0..uniques.len(){
+if not dropped and uniques[k].len()==1 and uniques[k]==d.pk_names{
+dropped=true
+}else{
+rest.push(uniques[k])
+rest_d.push(udesc[k])
+}
+}
+uniques=rest
+udesc=rest_d
+}
+if d.ok and d.without_rowid{
+// The primary key of a table WITHOUT ROWID is the table's own tree.
+var rest:List[List[Str]]=[]
+var rest_d:List[Bool]=[]
+var dropped=false
+for k in 0..uniques.len(){
+if not dropped and uniques[k]==d.pk_names{
+dropped=true
+}else{
+rest.push(uniques[k])
+rest_d.push(udesc[k])
+}
+}
+uniques=rest
+udesc=rest_d
+}
+var pk_plain=not d.pk_desc
+for pn in d.pk_names{
+let pi=sqlite.column_index(d.columns,pn)
+if pi>=0 and d.columns[pi].collation!=""{
+pk_plain=false
+}
+}
+sqlite.Table{name:name,root:root,sql:sql,columns:d.columns,without_rowid:d.without_rowid,is_virtual:d.is_virtual,rowid_column:rowid_col,parsed:d.ok,uniques:uniques,unique_desc:udesc,order:order,pk_plain:pk_plain}
+}
+// The index for a row of `sqlite_schema`; `by_name` finds a table by its lower-case name.
+fn make_index(name:Str,table:Str,root:Int,sql:Str,tables:List[sqlite.Table],by_name:Map[Str,Int])->sqlite.Index{
+var tbl:Opt[sqlite.Table]=none
+match by_name.get(table.lower()){
+some(i)=>{
+tbl=some(tables[i])
+}
+none=>{}
+}
+if sql==""{
+// An automatic index: the n-th is for the n-th UNIQUE or PRIMARY KEY constraint of the table.
+var n=0
+let prefix="sqlite_autoindex_{table}_"
+match name.strip_prefix(prefix){
+some(num)=>{
+n=num.parse_int().unwrap_or(0)
+}
+none=>{}
+}
+match tbl{
+some(t)=>{
+if n>=1 and n<=t.uniques.len(){
+let cols=t.uniques[n-1]
+var plain=not t.unique_desc[n-1]
+for c in cols{
+let i=sqlite.column_index(t.columns,c)
+if i<0 or t.columns[i].collation!=""{
+plain=false
+}
+}
+return sqlite.Index{name:name,table:table,root:root,sql:sql,columns:cols,unique:true,auto:true,plain:plain and t.parsed}
+}
+}
+none=>{}
+}
+return sqlite.Index{name:name,table:table,root:root,sql:sql,columns:[],unique:true,auto:true,plain:false}
+}
+let t=sqlite.tokens(sql)
+var k=0
+let bad=sqlite.Index{name:name,table:table,root:root,sql:sql,columns:[],unique:false,auto:false,plain:false}
+if not sqlite.is_word(t,k,"CREATE"){
+return bad
+}
+k+=1
+var unique=false
+if sqlite.is_word(t,k,"UNIQUE"){
+unique=true
+k+=1
+}
+if not sqlite.is_word(t,k,"INDEX"){
+return bad
+}
+k+=1
+if sqlite.is_word(t,k,"IF"){
+k+=3
+}
+k+=1
+if sqlite.is_punct(t,k,"."){
+k+=2
+}
+if not sqlite.is_word(t,k,"ON"){
+return bad
+}
+k+=2
+if sqlite.is_punct(t,k,"."){
+k+=2
+}
+if not sqlite.is_punct(t,k,"("){
+return bad
+}
+let open=k
+let close=sqlite.group_end(t,open)
+if close>=t.len(){
+return bad
+}
+var cols:List[Str]=[]
+var plain=true
+for(a,b)in sqlite.split_items(t,open,close){
+var ok=a<b and t[a].kind!=4
+var coll=""
+var desc=false
+var j=a+1
+while ok and j<b{
+if sqlite.is_word(t,j,"COLLATE")and j+1<b{
+coll=t[j+1].text.upper()
+j+=2
+}else if sqlite.is_word(t,j,"ASC"){
+j+=1
+}else if sqlite.is_word(t,j,"DESC"){
+desc=true
+j+=1
+}else{
+ok=false
+}
+}
+if not ok{
+cols.push("")
+plain=false
+continue
+}
+cols.push(t[a].text)
+if desc{
+plain=false
+}
+if coll==""{
+match tbl{
+some(tb)=>{
+let i=sqlite.column_index(tb.columns,t[a].text)
+if i>=0{
+coll=tb.columns[i].collation
+}
+}
+none=>{}
+}
+}
+if coll!=""and coll!="BINARY"{
+plain=false
+}
+}
+if close+1<t.len(){
+plain=false
+}
+sqlite.Index{name:name,table:table,root:root,sql:sql,columns:cols,unique:unique,auto:false,plain:plain}
+}
+// ---------------------------------------------------------------------------------------------------- the database
+fn new_scan(limit:Int)->sqlite.Scan{
+sqlite.Scan{pages:0,limit:limit,done:false,rows:[],keys:[]}
+}
+fn text_value(v:sqlite.Value)->Str{
+match v{
+Text(s)=>s
+_=>""
+}
+}
+impl sqlite.Db{
+// The offset of page `pno` in the file.
+fn page_off(self,pno:Int)->Res[Int,sqlite.Err]{
+if pno<1 or pno>self.page_count{
+return err(sqlite.corrupt("page {pno} is outside the database"))
+}
+ok((pno-1)*self.page_size)
+}
+// Counts a page of the walk: a page visited more often than there are pages means a loop.
+fn touch(self,mut st:sqlite.Scan)->Res[(),sqlite.Err]{
+st.pages+=1
+if st.pages>st.limit{
+return err(sqlite.corrupt("the b-tree reaches a page twice (a loop)"))
+}
+ok(())
+}
+fn load(self,pno:Int,want_table:Bool)->Res[sqlite.Page,sqlite.Err]{
+let off=self.page_off(pno)?
+let h=off+if pno==1{100}else{0}
+let kind=self.data[h]
+if kind!=2 and kind!=5 and kind!=10 and kind!=13{
+return err(sqlite.corrupt("page {pno} is not a b-tree page"))
+}
+let is_table=kind==5 or kind==13
+if is_table!=want_table{
+return err(sqlite.corrupt("page {pno} is a {if is_table{"table"}else{"index"}} page where a {if want_table{"table"}else{"index"}} page belongs"))
+}
+let interior=kind==2 or kind==5
+let hs=if interior{12}else{8}
+let ncell=sqlite.rd16(self.data,h+3)
+let ptrs=h+hs
+let ptr_end=ptrs-off+2*ncell
+let usable=self.page_size-self.reserved
+if ptr_end>usable{
+return err(sqlite.corrupt("the cell pointers of page {pno} do not fit in the page"))
+}
+let right=if interior{sqlite.rd32(self.data,h+8)}else{0}
+ok(sqlite.Page{off:off,kind:kind,ncell:ncell,ptrs:ptrs,ptr_end:ptr_end,end:off+usable,right:right})
+}
+// Cell `i` of the page; the payload of a record is joined from its overflow pages.
+fn cell(self,pg:sqlite.Page,i:Int,mut st:sqlite.Scan)->Res[sqlite.Cell,sqlite.Err]{
+let usable=self.page_size-self.reserved
+let c=sqlite.rd16(self.data,pg.ptrs+2*i)
+if c<pg.ptr_end or c>usable-4{
+return err(sqlite.corrupt("a cell pointer is outside the page"))
+}
+let at=pg.off+c
+let empty=Bytes.of([])
+if pg.kind==5{
+let(key,np)=sqlite.varint(self.data,at+4,pg.end)
+if np<0{
+return err(sqlite.corrupt("a cell ends outside its page"))
+}
+return ok(sqlite.Cell{child:sqlite.rd32(self.data,at),rowid:key,payload:empty})
+}
+var child=0
+var p=at
+if pg.kind==2{
+child=sqlite.rd32(self.data,at)
+p=at+4
+}
+let(size,p1)=sqlite.varint(self.data,p,pg.end)
+if p1<0 or size<0 or size>self.data.len(){
+return err(sqlite.corrupt("the size of a cell is out of range"))
+}
+var rowid=0
+var pos=p1
+if pg.kind==13{
+let(rid,p2)=sqlite.varint(self.data,p1,pg.end)
+if p2<0{
+return err(sqlite.corrupt("a cell ends outside its page"))
+}
+rowid=rid
+pos=p2
+}
+let u=usable
+let x=if pg.kind==13{u-35}else{(u-12)*64/255-23}
+if size<=x{
+if pos+size>pg.end{
+return err(sqlite.corrupt("a cell ends outside its page"))
+}
+return ok(sqlite.Cell{child:child,rowid:rowid,payload:self.data.slice(pos,pos+size)})
+}
+let m=(u-12)*32/255-23
+let k=m+(size-m)%(u-4)
+let local=if k<=x{k}else{m}
+if pos+local+4>pg.end{
+return err(sqlite.corrupt("a cell ends outside its page"))
+}
+var parts:List[Bytes]=[self.data.slice(pos,pos+local)]
+var remaining=size-local
+var next=sqlite.rd32(self.data,pos+local)
+while remaining>0{
+self.touch(mut st)?
+let po=self.page_off(next)?
+let take=sqlite.imin(remaining,u-4)
+parts.push(self.data.slice(po+4,po+4+take))
+remaining-=take
+next=sqlite.rd32(self.data,po)
+if remaining>0 and next==0{
+return err(sqlite.corrupt("an overflow chain ends before the payload does"))
+}
+}
+ok(sqlite.Cell{child:child,rowid:rowid,payload:Bytes.join_all(parts)})
+}
+// The values of a record.
+fn decode(self,pl:Bytes)->Res[List[sqlite.Value],sqlite.Err]{
+let n=pl.len()
+let(hsize,p0)=sqlite.varint(pl,0,n)
+if p0<0 or hsize<1 or hsize>n{
+return err(sqlite.corrupt("the header of a record is out of range"))
+}
+var types:List[Int]=[]
+var pos=p0
+while pos<hsize{
+let(t,np)=sqlite.varint(pl,pos,hsize)
+if np<0 or t<0{
+return err(sqlite.corrupt("a serial type is out of range"))
+}
+types.push(t)
+pos=np
+}
+var out:List[sqlite.Value]=[]
+var at=hsize
+for t in types{
+var size=0
+if t==0 or t==8 or t==9{
+size=0
+}else if t<=4{
+size=t
+}else if t==5{
+size=6
+}else if t==6 or t==7{
+size=8
+}else if t==10 or t==11{
+return err(sqlite.corrupt("a record uses a reserved serial type"))
+}else{
+size=(t-12)/2
+}
+if size>n-at{
+return err(sqlite.corrupt("a value of a record reaches past its payload"))
+}
+if t==0{
+out.push(sqlite.Value.Null)
+}else if t==8{
+out.push(sqlite.Value.Int(0))
+}else if t==9{
+out.push(sqlite.Value.Int(1))
+}else if t<=6{
+out.push(sqlite.Value.Int(sqlite.be(pl,at,size)))
+}else if t==7{
+out.push(sqlite.Value.Real(Float.from_bits(sqlite.be(pl,at,8))))
+}else if t%2==0{
+out.push(sqlite.Value.Blob(pl.slice(at,at+size)))
+}else{
+out.push(sqlite.Value.Text(sqlite.text_of(pl,at,at+size,self.enc)))
+}
+at+=size
+}
+ok(out)
+}
+// Collects the rows of a table b-tree in order.
+fn walk_table(self,pno:Int,depth:Int,mut st:sqlite.Scan)->Res[(),sqlite.Err]{
+if depth>20{
+return err(sqlite.corrupt("a b-tree is deeper than 20 levels"))
+}
+self.touch(mut st)?
+let pg=self.load(pno,true)?
+if pg.kind==13{
+for i in 0..pg.ncell{
+let c=self.cell(pg,i,mut st)?
+let rec=self.decode(c.payload)?
+st.rows.push((c.rowid,rec))
+}
+}else{
+for i in 0..pg.ncell{
+let c=self.cell(pg,i,mut st)?
+self.walk_table(c.child,depth+1,mut st)?
+}
+self.walk_table(pg.right,depth+1,mut st)?
+}
+ok(())
+}
+fn cmp_val(self,a:sqlite.Value,b:sqlite.Value)->Int{
+if self.enc!=1{
+match a{
+Text(x)=>{
+match b{
+Text(y)=>{
+return sqlite.cmp_bytes(sqlite.enc_bytes(x,self.enc),sqlite.enc_bytes(y,self.enc))
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
+sqlite.compare(a,b)
+}
+// Compares the first values of a record with a key (a key longer than the record is greater if the rest agree).
+fn cmp_prefix(self,rec:List[sqlite.Value],key:List[sqlite.Value])->Int{
+let n=sqlite.imin(rec.len(),key.len())
+for i in 0..n{
+let c=self.cmp_val(rec[i],key[i])
+if c!=0{
+return c
+}
+}
+if rec.len()<key.len(){-1}else{0}
+}
+// Collects the entries of an index b-tree between `lo` and `hi` (compared on their first values; an empty key is no bound), in order.
+fn walk_index(self,pno:Int,depth:Int,lo:List[sqlite.Value],hi:List[sqlite.Value],mut st:sqlite.Scan)->Res[(),sqlite.Err]{
+if depth>20{
+return err(sqlite.corrupt("a b-tree is deeper than 20 levels"))
+}
+self.touch(mut st)?
+let pg=self.load(pno,false)?
+if pg.kind==10{
+for i in 0..pg.ncell{
+let c=self.cell(pg,i,mut st)?
+let rec=self.decode(c.payload)?
+if not hi.is_empty()and self.cmp_prefix(rec,hi)>0{
+st.done=true
+break
+}
+if lo.is_empty()or self.cmp_prefix(rec,lo)>=0{
+st.keys.push(rec)
+}
+}
+}else{
+for i in 0..pg.ncell{
+let c=self.cell(pg,i,mut st)?
+let rec=self.decode(c.payload)?
+if lo.is_empty()or self.cmp_prefix(rec,lo)>=0{
+self.walk_index(c.child,depth+1,lo,hi,mut st)?
+if st.done{
+break
+}
+if not hi.is_empty()and self.cmp_prefix(rec,hi)>0{
+st.done=true
+break
+}
+st.keys.push(rec)
+}
+}
+if not st.done{
+self.walk_index(pg.right,depth+1,lo,hi,mut st)?
+}
+}
+ok(())
+}
+// The record of the row `rowid` of a table b-tree.
+fn find_rowid(self,root:Int,rowid:Int,mut st:sqlite.Scan)->Res[Opt[List[sqlite.Value]],sqlite.Err]{
+var pno=root
+var depth=0
+loop{
+if depth>20{
+return err(sqlite.corrupt("a b-tree is deeper than 20 levels"))
+}
+self.touch(mut st)?
+let pg=self.load(pno,true)?
+if pg.kind==13{
+for i in 0..pg.ncell{
+let c=self.cell(pg,i,mut st)?
+if c.rowid==rowid{
+return ok(some(self.decode(c.payload)?))
+}
+}
+return ok(none)
+}
+var next=pg.right
+for i in 0..pg.ncell{
+let c=self.cell(pg,i,mut st)?
+if rowid<=c.rowid{
+next=c.child
+break
+}
+}
+pno=next
+depth+=1
+}
+}
+fn lookup_table(self,name:Str)->Res[sqlite.Table,sqlite.Err]{
+match self.table(name){
+some(t)=>ok(t)
+none=>err(sqlite.Err.NoTable(name))
+}
+}
+// The columns of a stored record in the order of the table, with the rowid in its column, defaults for what is missing and REAL affinity applied.
+fn shape(self,t:sqlite.Table,rowid:Int,rec:List[sqlite.Value])->Res[List[sqlite.Value],sqlite.Err]{
+if not t.parsed{
+return ok(rec)
+}
+let n=t.columns.len()
+for c in t.columns{
+if c.hidden==2{
+return err(sqlite.Err.Unsupported("table `{t.name}` has a virtual generated column"))
+}
+}
+var row:List[sqlite.Value]=[]
+for i in 0..n{
+row.push(sqlite.Value.Null)
+}
+for j in 0..n{
+let i=if t.without_rowid and j<t.order.len(){t.order[j]}else{j}
+var v=sqlite.Value.Null
+if j<rec.len(){
+v=rec[j]
+}else{
+match t.columns[i].dflt{
+some(d)=>{
+v=d
+}
+none=>{}
+}
+}
+if i==t.rowid_column{
+v=sqlite.Value.Int(rowid)
+}
+if t.columns[i].affinity=="REAL"{
+match v{
+Int(x)=>{
+v=sqlite.Value.Real(x.to[Float]())
+}
+_=>{}
+}
+}
+row[i]=v
+}
+ok(row)
+}
+/// The table `name` (without regard to case); `sqlite_schema` and `sqlite_master` are the table of the schema itself.
+pub fn table(self,name:Str)->Opt[sqlite.Table]{
+let n=name.lower()
+for t in self.tables{
+if t.name.lower()==n{
+return some(t)
+}
+}
+if n=="sqlite_schema"or n=="sqlite_master"{
+var cols:List[sqlite.Column]=[]
+for(cn,ct)in[("type","text"),("name","text"),("tbl_name","text"),("rootpage","int"),("sql","text")]{
+cols.push(sqlite.Column{name:cn,decl_type:ct,affinity:sqlite.affinity_of(ct),pk:0,not_null:false,hidden:0,collation:"",dflt:none})
+}
+return some(sqlite.Table{name:name,root:1,sql:"",columns:cols,without_rowid:false,is_virtual:false,rowid_column:-1,parsed:true,uniques:[],unique_desc:[],order:[],pk_plain:true})
+}
+none
+}
+/// The index `name` (without regard to case).
+pub fn index(self,name:Str)->Opt[sqlite.Index]{
+let n=name.lower()
+for x in self.indexes{
+if x.name.lower()==n{
+return some(x)
+}
+}
+none
+}
+/// Every row of a table as `(rowid, values)`, in the order of the b-tree (by rowid, or by primary key for a table WITHOUT ROWID, whose rowid is 0). The values are in the order of the columns; an `INTEGER PRIMARY KEY` column holds the rowid.
+pub fn scan_with_rowid(self,name:Str)->Res[List[(Int,List[sqlite.Value])],sqlite.Err]{
+let t=self.lookup_table(name)?
+if t.is_virtual or t.root==0{
+return err(sqlite.Err.Unsupported("`{name}` is a virtual table"))
+}
+var st=sqlite.new_scan(self.page_count+1)
+var out:List[(Int,List[sqlite.Value])]=[]
+if t.without_rowid{
+self.walk_index(t.root,0,[],[],mut st)?
+for rec in st.keys{
+out.push((0,self.shape(t,0,rec)?))
+}
+}else{
+self.walk_table(t.root,0,mut st)?
+for(rid,rec)in st.rows{
+out.push((rid,self.shape(t,rid,rec)?))
+}
+}
+ok(out)
+}
+/// Every row of a table as a list of values (see `scan_with_rowid`).
+pub fn scan(self,name:Str)->Res[List[List[sqlite.Value]],sqlite.Err]{
+let rows=self.scan_with_rowid(name)?
+ok(rows.map(|r|r.1))
+}
+/// The row of a table with this rowid, or `none`. A table WITHOUT ROWID has none: use `lookup_key`.
+pub fn lookup(self,name:Str,rowid:Int)->Res[Opt[List[sqlite.Value]],sqlite.Err]{
+let t=self.lookup_table(name)?
+if t.is_virtual or t.root==0{
+return err(sqlite.Err.Unsupported("`{name}` is a virtual table"))
+}
+if t.without_rowid{
+return err(sqlite.Err.Unsupported("`{name}` is WITHOUT ROWID: it has no rowid, use lookup_key"))
+}
+var st=sqlite.new_scan(self.page_count+1)
+match self.find_rowid(t.root,rowid,mut st)?{
+some(rec)=>ok(some(self.shape(t,rowid,rec)?))
+none=>ok(none)
+}
+}
+/// The row of a table WITHOUT ROWID whose primary key is `key` (all its columns, in order), or `none`.
+pub fn lookup_key(self,name:Str,key:List[sqlite.Value])->Res[Opt[List[sqlite.Value]],sqlite.Err]{
+let t=self.lookup_table(name)?
+if not t.without_rowid{
+return err(sqlite.Err.BadArgument("`{name}` is not a table WITHOUT ROWID: use lookup"))
+}
+if key.is_empty(){
+return err(sqlite.Err.BadArgument("an empty key"))
+}
+var st=sqlite.new_scan(self.page_count+1)
+if t.pk_plain{
+self.walk_index(t.root,0,key,key,mut st)?
+}else{
+// A key in DESC or collated order cannot be followed by comparing: read the whole tree.
+self.walk_index(t.root,0,[],[],mut st)?
+var hits:List[List[sqlite.Value]]=[]
+for rec in st.keys{
+if self.cmp_prefix(rec,key)==0{
+hits.push(rec)
+}
+}
+st.keys=hits
+}
+if st.keys.is_empty(){
+return ok(none)
+}
+ok(some(self.shape(t,0,st.keys[0])?))
+}
+/// The entries of an index whose first values are between `lo` and `hi` (both included; `[]` is no bound), in index order. An entry is the record of the index: the key values, then the rowid (for a table WITHOUT ROWID the primary key columns the key does not hold). `[]` and `[]` give all the entries. A search with a bound needs an index of `plain` keys (else `Unsupported`).
+pub fn index_range(self,name:Str,lo:List[sqlite.Value],hi:List[sqlite.Value])->Res[List[List[sqlite.Value]],sqlite.Err]{
+let ix=match self.index(name){
+some(x)=>x
+none=>return err(sqlite.Err.NoIndex(name))
+}
+if ix.root==0{
+return err(sqlite.corrupt("the index `{name}` has no root page"))
+}
+if(not lo.is_empty()or not hi.is_empty())and not ix.plain{
+return err(sqlite.Err.Unsupported("the index `{name}` has an expression, a WHERE, a DESC key or a collation other than BINARY"))
+}
+var st=sqlite.new_scan(self.page_count+1)
+self.walk_index(ix.root,0,lo,hi,mut st)?
+ok(st.keys)
+}
+/// The rows of the table found through `index_range` (the rowid at the end of an entry, or the primary key for a table WITHOUT ROWID), in index order.
+pub fn index_rows(self,name:Str,lo:List[sqlite.Value],hi:List[sqlite.Value])->Res[List[List[sqlite.Value]],sqlite.Err]{
+let ix=match self.index(name){
+some(x)=>x
+none=>return err(sqlite.Err.NoIndex(name))
+}
+let t=self.lookup_table(ix.table)?
+let entries=self.index_range(name,lo,hi)?
+var out:List[List[sqlite.Value]]=[]
+for e in entries{
+if t.without_rowid{
+let want=sqlite.pk_of_entry(t,ix,e)?
+match self.lookup_key(ix.table,want)?{
+some(r)=>out.push(r)
+none=>return err(sqlite.corrupt("an index entry names a row that is not in the table"))
+}
+}else{
+if e.is_empty(){
+return err(sqlite.corrupt("an empty index entry"))
+}
+match e[e.len()-1]{
+Int(rid)=>{
+match self.lookup(ix.table,rid)?{
+some(r)=>out.push(r)
+none=>return err(sqlite.corrupt("an index entry names a row that is not in the table"))
+}
+}
+_=>return err(sqlite.corrupt("an index entry has no rowid"))
+}
+}
+}
+ok(out)
+}
+}
+// The primary key of a row of a table WITHOUT ROWID from an entry of one of its indexes: the key columns, then the primary key columns the key does not hold, in key order.
+fn pk_of_entry(t:sqlite.Table,ix:sqlite.Index,e:List[sqlite.Value])->Res[List[sqlite.Value],sqlite.Err]{
+var keyed:List[Int]=[]
+for c in ix.columns{
+keyed.push(sqlite.column_index(t.columns,c))
+}
+var npk=0
+for c in t.columns{
+if c.pk>npk{
+npk=c.pk
+}
+}
+var out:List[sqlite.Value]=[]
+var extra=keyed.len()
+for pos in 1..npk+1{
+var j=-1
+for q in 0..t.columns.len(){
+if t.columns[q].pk==pos and j<0{
+j=q
+}
+}
+var at=-1
+for q in 0..keyed.len(){
+if keyed[q]==j and at<0{
+at=q
+}
+}
+if at<0{
+at=extra
+extra+=1
+}
+if j<0 or at>=e.len(){
+return err(sqlite.corrupt("an index entry is too short for the key of its table"))
+}
+out.push(e[at])
+}
+ok(out)
+}
+fn cmp_op(op:Str,c:Int)->Res[Bool,sqlite.Err]{
+match op{
+"="=>ok(c==0)
+"=="=>ok(c==0)
+"!="=>ok(c!=0)
+"<>"=>ok(c!=0)
+"<"=>ok(c<0)
+"<="=>ok(c<=0)
+">"=>ok(c>0)
+">="=>ok(c>=0)
+_=>err(sqlite.Err.BadArgument("the operator `{op}` is not one of = == != <> < <= > >="))
+}
+}
+/// The rows of `table` whose column `where_col` compares to `value` with `op` (`=`, `==`, `!=`, `<>`, `<`, `<=`, `>`, `>=`), in the order of `scan`. SQL's rules: a NULL is never compared (`NULL = NULL` is not true); values compare by SQLite's order with no affinity conversion. `where_col` may be `rowid`. An equality on the `INTEGER PRIMARY KEY` or on `rowid` is a lookup in the b-tree, everything else reads the whole table.
+pub fn query(db:sqlite.Db,table:Str,where_col:Str,op:Str,value:sqlite.Value)->Res[List[List[sqlite.Value]],sqlite.Err]{
+sqlite.cmp_op(op,0)?
+let t=db.lookup_table(table)?
+var ci=sqlite.column_index(t.columns,where_col)
+let by_rowid=ci<0 and where_col.lower()=="rowid"and not t.without_rowid
+if ci<0 and not by_rowid{
+return err(sqlite.Err.NoColumn(where_col))
+}
+if value.is_null(){
+return ok([])
+}
+if(by_rowid or(ci>=0 and ci==t.rowid_column))and(op=="="or op=="==")and not t.without_rowid{
+match value{
+Int(r)=>{
+return match db.lookup(table,r)?{
+some(row)=>ok([row])
+none=>ok([])
+}
+}
+_=>{}
+}
+}
+var out:List[List[sqlite.Value]]=[]
+for(rid,row)in db.scan_with_rowid(table)?{
+let v=if by_rowid{sqlite.Value.Int(rid)}else{row[ci]}
+if v.is_null(){
+continue
+}
+if sqlite.cmp_op(op,db.cmp_val(v,value))?{
+out.push(row)
+}
+}
+ok(out)
+}
+// Reads the header and the schema.
+fn open_bytes(data:Bytes)->Res[sqlite.Db,sqlite.Err]{
+let n=data.len()
+let magic="SQLite format 3".to_bytes()
+let empty=sqlite.Db{data:data,page_size:4096,page_count:0,reserved:0,encoding:"UTF-8",enc:1,user_version:0,application_id:0,schema_cookie:0,schema_format:0,change_counter:0,freelist_pages:0,sqlite_version:0,wal_mode:false,schema:[],tables:[],indexes:[]}
+if n==0{
+return ok(empty)
+}
+if n<16{
+return err(sqlite.Err.NotSqlite)
+}
+for i in 0..15{
+if data[i]!=magic[i]{
+return err(sqlite.Err.NotSqlite)
+}
+}
+if data[15]!=0{
+return err(sqlite.Err.NotSqlite)
+}
+if n<100{
+return err(sqlite.Err.Truncated)
+}
+let raw=sqlite.rd16(data,16)
+let ps=if raw==1{65536}else{raw}
+if ps<512 or ps>65536 or ps%2!=0 or(ps&(ps-1))!=0{
+return err(sqlite.corrupt("the page size {ps} is not a power of two from 512 to 65536"))
+}
+if data[18]>2 or data[19]>2{
+return err(sqlite.Err.Unsupported("the file format versions {data[18]}, {data[19]} are newer than this reader"))
+}
+let reserved=data[20]
+if ps-reserved<480{
+return err(sqlite.corrupt("the page has fewer than 480 usable bytes"))
+}
+if data[21]!=64 or data[22]!=32 or data[23]!=32{
+return err(sqlite.corrupt("the payload fractions of the header are not 64, 32, 32"))
+}
+let file_pages=n/ps
+let header_pages=sqlite.rd32(data,28)
+var count=file_pages
+if header_pages>0 and sqlite.rd32(data,24)==sqlite.rd32(data,92){
+if header_pages>file_pages{
+return err(sqlite.Err.Truncated)
+}
+count=header_pages
+}
+if count<1{
+return err(sqlite.Err.Truncated)
+}
+let enc=sqlite.rd32(data,56)
+if enc>3{
+return err(sqlite.corrupt("the text encoding {enc} is not 1, 2 or 3"))
+}
+let format=sqlite.rd32(data,44)
+if format>4{
+return err(sqlite.Err.Unsupported("the schema format {format}"))
+}
+let e=if enc==0{1}else{enc}
+var db=sqlite.Db{data:data,page_size:ps,page_count:count,reserved:reserved,encoding:if e==1{"UTF-8"}else if e==2{"UTF-16le"}else{"UTF-16be"},enc:e,user_version:sqlite.rd32(data,60),application_id:sqlite.rd32(data,68),schema_cookie:sqlite.rd32(data,40),schema_format:format,change_counter:sqlite.rd32(data,24),freelist_pages:sqlite.rd32(data,36),sqlite_version:sqlite.rd32(data,96),wal_mode:data[19]==2,schema:[],tables:[],indexes:[]}
+var st=sqlite.new_scan(count+1)
+db.walk_table(1,0,mut st)?
+var entries:List[sqlite.Entry]=[]
+for(_r,rec)in st.rows{
+if rec.len()<5{
+return err(sqlite.corrupt("a row of sqlite_schema has {rec.len()} columns"))
+}
+var root=0
+match rec[3]{
+Int(x)=>{
+root=x
+}
+Null=>{}
+_=>return err(sqlite.corrupt("the root page of a schema row is not a number"))
+}
+let sql=match rec[4]{
+Text(s)=>s
+_=>""
+}
+entries.push(sqlite.Entry{kind:sqlite.text_value(rec[0]),name:sqlite.text_value(rec[1]),table:sqlite.text_value(rec[2]),root:root,sql:sql})
+}
+var tables:List[sqlite.Table]=[]
+for en in entries{
+if en.kind=="table"{
+tables.push(sqlite.make_table(en.name,en.root,en.sql))
+}
+}
+var by_name:Map[Str,Int]=Map.new()
+for i in 0..tables.len(){
+let key=tables[i].name.lower()
+if not by_name.contains(key){
+by_name.insert(key,i)
+}
+}
+var indexes:List[sqlite.Index]=[]
+for en in entries{
+if en.kind=="index"{
+indexes.push(sqlite.make_index(en.name,en.table,en.root,en.sql,tables,by_name))
+}
+}
+db.schema=entries
+db.tables=tables
+db.indexes=indexes
+ok(db)
+}
+/// The database in these bytes (the contents of a `.db` file). Nothing is copied. A damaged file is an `Err`, never a trap. A database in WAL mode is read as the main file says: the `-wal` file is not known here (`open` looks for it).
+pub fn from_bytes(data:Bytes)->Res[sqlite.Db,sqlite.Err]{
+sqlite.open_bytes(data)
+}
+/// The database in the file at `path`. A database whose `path-wal` file is not empty is `Err(Wal)`: the committed changes are in that file and not merged.
+pub fn open(path:Str)->Res[sqlite.Db,sqlite.Err]!fs{
+let data=match fs.read_bytes(path){
+ok(d)=>d
+err(e)=>return err(sqlite.Err.Io("{e}"))
+}
+let wal="{path}-wal"
+if fs.exists(wal){
+match fs.metadata(wal){
+ok(m)=>{
+if m.size>0{
+return err(sqlite.Err.Wal)
+}
+}
+err(_)=>{}
+}
+}
+sqlite.open_bytes(data)
+}

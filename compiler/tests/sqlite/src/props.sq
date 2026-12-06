@@ -1,0 +1,281 @@
+// The laws of std.sqlite and the cases that need a hand-made file: `siq test src/props.sq`. The dump of main.sq checks every value against
+// Python; these check the API (lookups, searches, queries against a plain filter of the scan), the errors, and damaged files.
+fn tiny_bytes()->Bytes{
+comptime embed("../dbs/tiny.db")
+}
+fn tiny()->sqlite.Db{
+sqlite.from_bytes(tiny_bytes()).unwrap()
+}
+fn basic()->sqlite.Db{
+sqlite.from_bytes(comptime embed("../dbs/basic.db")).unwrap()
+}
+fn int(n:Int)->sqlite.Value{
+sqlite.Value.Int(n)
+}
+fn text(s:Str)->sqlite.Value{
+sqlite.Value.Text(s)
+}
+// The bytes with some bytes replaced: (position, value).
+fn patched(data:Bytes,edits:List[(Int,Int)])->Bytes{
+var xs=data.to_list()
+for(at,v)in edits{
+if at>=0 and at<xs.len(){
+xs[at]=v
+}
+}
+Bytes.of(xs)
+}
+fn be32(at:Int,v:Int)->List[(Int,Int)]{
+[(at,v/16777216%256),(at+1,v/65536%256),(at+2,v/256%256),(at+3,v%256)]
+}
+// Everything a program can ask of a database: nothing here may trap, whatever the file holds. Returns how many answers were `ok`.
+fn touch(data:Bytes)->Int{
+var oks=0
+match sqlite.from_bytes(data){
+ok(db)=>{
+oks+=1
+if db.scan("sqlite_schema").is_ok(){
+oks+=1
+}
+for t in db.tables{
+if db.scan_with_rowid(t.name).is_ok(){
+oks+=1
+}
+let _a=db.lookup(t.name,1)
+let _b=db.lookup(t.name,100)
+let _c=db.lookup_key(t.name,[text("k1"),int(1)])
+let _d=sqlite.query(db,t.name,"rowid","<",int(30))
+}
+for ix in db.indexes{
+if db.index_range(ix.name,[],[]).is_ok(){
+oks+=1
+}
+let _e=db.index_range(ix.name,[int(3)],[text("s09")])
+let _f=db.index_rows(ix.name,[int(-5)],[int(100)])
+}
+}
+err(_)=>{}
+}
+oks
+}
+test"the header of a database"{
+let db=tiny()
+assert db.page_size==512
+assert db.encoding=="UTF-8"
+assert db.page_count*512==tiny_bytes().len()
+assert db.tables.map(|t|t.name)==["t","w"]
+assert db.indexes.map(|x|x.name)==["t_s","t_a"]
+let b=basic()
+assert b.user_version==42
+assert b.application_id==1234
+}
+test"a table has its columns, declared types and rowid column"{
+let db=basic()
+let t=db.table("INTS").unwrap()
+assert t.columns.map(|c|c.name)==["id","v","note"]
+assert t.columns.map(|c|c.decl_type)==["INTEGER","INTEGER","TEXT"]
+assert t.rowid_column==0
+assert t.columns[0].pk==1
+assert not t.without_rowid
+let d=db.table("texts").unwrap()
+assert d.columns[4].decl_type=="DOUBLE  PRECISION"
+assert d.columns[4].affinity=="REAL"
+assert d.columns[3].decl_type=="VARCHAR(10)"
+assert d.columns[3].affinity=="TEXT"
+let o=db.table(".odd name").unwrap()
+assert o.columns.map(|c|c.name)==["col \"q\"","x","y","z"]
+let k=db.table("pkdesc").unwrap()
+assert k.rowid_column==-1
+assert db.table("nothing").is_none()
+assert db.table("sqlite_master").unwrap().columns.len()==5
+}
+test"rows of a table, a lookup by rowid, a search through an index"{
+let db=tiny()
+let rows=db.scan("t").unwrap()
+assert rows.len()==41
+assert rows[0]==[int(1),int(-13),text("s03"),sqlite.Value.Blob(Bytes.of([1]))]
+assert rows[40][0]==int(100)
+assert rows[40][1]==sqlite.Value.Real(1.5)
+assert rows[40][2].as_text().unwrap().len()==1500
+assert rows[40][3].as_blob().unwrap().len()==768
+assert db.lookup("t",7).unwrap()==some(rows[6])
+assert db.lookup("t",100).unwrap()==some(rows[40])
+assert db.lookup("t",50).unwrap()==none
+assert db.lookup("t",-1).unwrap()==none
+let hit=db.index_range("t_a",[int(-13)],[int(-13)]).unwrap()
+assert hit==[[int(-13),int(1)]]
+let by_s=db.index_rows("t_s",[text("s03")],[text("s03")]).unwrap()
+assert by_s.map(|r|r[0])==[int(1),int(18),int(35)]
+let w=db.scan("w").unwrap()
+assert w.len()==40
+assert db.lookup_key("w",[text("k2"),int(7)]).unwrap()==some([text("k2"),int(7)])
+assert db.lookup_key("w",[text("k2"),int(8)]).unwrap()==none
+}
+test"a search with bounds finds what a filter of the whole index finds"{
+let db=tiny()
+for name in["t_a","t_s"]{
+let all=db.index_range(name,[],[]).unwrap()
+for i in 0..all.len(){
+for j in i..all.len(){
+if(i*7+j*3)%11!=0{
+continue
+}
+let lo=[all[i][0]]
+let hi=[all[j][0]]
+let want=all.filter(|e|sqlite.compare(e[0],lo[0])>=0 and sqlite.compare(e[0],hi[0])<=0)
+assert db.index_range(name,lo,hi).unwrap()==want
+}
+}
+}
+}
+test"query agrees with a filter of the scan, for every operator"{
+let db=tiny()
+let rows=db.scan_with_rowid("t").unwrap()
+for op in["=","==","!=","<>","<","<=",">",">="]{
+for probe in[int(-13),int(50),sqlite.Value.Real(1.5),int(7)]{
+let want=rows.filter(|r|{
+let c=sqlite.compare(r.1[1],probe)
+match op{
+"="=>c==0
+"=="=>c==0
+"!="=>c!=0
+"<>"=>c!=0
+"<"=>c<0
+"<="=>c<=0
+">"=>c>0
+_=>c>=0
+}
+}).map(|r|r.1)
+assert sqlite.query(db,"t","a",op,probe).unwrap()==want
+}
+}
+assert sqlite.query(db,"t","id","=",int(7)).unwrap()==[db.lookup("t",7).unwrap().unwrap()]
+assert sqlite.query(db,"t","rowid","=",int(7)).unwrap().len()==1
+assert sqlite.query(db,"t","rowid","=",int(8000)).unwrap().is_empty()
+assert sqlite.query(db,"t","a","=",sqlite.Value.Null).unwrap().is_empty()
+assert sqlite.query(db,"t","a","~",int(1)).is_err()
+assert sqlite.query(db,"t","zzz","=",int(1))==err(sqlite.Err.NoColumn("zzz"))
+assert sqlite.query(db,"zzz","a","=",int(1))==err(sqlite.Err.NoTable("zzz"))
+}
+test"values order as SQLite orders them"{
+let b=sqlite.Value.Blob(Bytes.of([1]))
+assert sqlite.compare(sqlite.Value.Null,int(-5))<0
+assert sqlite.compare(int(1),sqlite.Value.Real(1.5))<0
+assert sqlite.compare(sqlite.Value.Real(0.5),int(1))<0
+assert sqlite.compare(int(2),sqlite.Value.Real(2.0))==0
+assert sqlite.compare(int(9223372036854775807),sqlite.Value.Real(9223372036854775808.0))<0
+assert sqlite.compare(int(-9223372036854775807-1),sqlite.Value.Real(-9223372036854775808.0))==0
+assert sqlite.compare(int(5),text("a"))<0
+assert sqlite.compare(text("a"),b)<0
+assert sqlite.compare(text("a"),text("b"))<0
+assert sqlite.compare(text("é"),text("z"))>0
+assert sqlite.compare(b,sqlite.Value.Blob(Bytes.of([1,0])))<0
+}
+test"what is not a database is an Err"{
+assert sqlite.from_bytes(Bytes.of([1,2,3])).unwrap_err()==sqlite.Err.NotSqlite
+assert sqlite.from_bytes("SQLite format 3".to_bytes()).unwrap_err()==sqlite.Err.NotSqlite
+assert sqlite.from_bytes("SQLite format 3".to_bytes().plus(Bytes.of([0]))).unwrap_err()==sqlite.Err.Truncated
+let t=tiny_bytes()
+assert sqlite.from_bytes(t.slice(0,600)).unwrap_err()==sqlite.Err.Truncated
+assert sqlite.from_bytes(t.slice(0,100)).unwrap_err()==sqlite.Err.Truncated
+assert sqlite.from_bytes(patched(t,[(16,0),(17,3)])).is_err()
+assert sqlite.from_bytes(patched(t,[(21,1)])).is_err()
+assert sqlite.from_bytes(patched(t,[(56+3,9)])).is_err()
+assert sqlite.from_bytes(patched(t,[(18,3)])).is_err()
+let empty=sqlite.from_bytes(Bytes.of([])).unwrap()
+assert empty.tables.is_empty()
+assert empty.scan("t")==err(sqlite.Err.NoTable("t"))
+assert tiny().scan("zzz")==err(sqlite.Err.NoTable("zzz"))
+assert tiny().index_range("zzz",[],[])==err(sqlite.Err.NoIndex("zzz"))
+assert tiny().lookup("w",1).is_err()
+assert tiny().lookup_key("t",[int(1)]).is_err()
+}
+test"a loop of pages, a cell outside its page and a huge size are an Err"{
+let t=tiny_bytes()
+let db=tiny()
+let root=db.table("t").unwrap().root
+let off=(root-1)*512
+// the root of `t` is an interior page: its right child becomes the page itself
+assert t[off]==5
+let loop_bytes=patched(t,be32(off+8,root))
+let looped=sqlite.from_bytes(loop_bytes).unwrap()
+assert looped.scan("t").is_err()
+assert looped.lookup("t",100).is_err()
+// the first cell pointer of the root points past the page
+let wild=sqlite.from_bytes(patched(t,[(off+12,254),(off+13,254)])).unwrap()
+assert wild.scan("t").is_err()
+// the payload size of a leaf cell is 2^62
+let leaf=(db.table("w").unwrap().root-1)*512
+let c=t[leaf+8+2]*256+t[leaf+8+3]
+let huge=sqlite.from_bytes(patched(t,[(leaf+c,129),(leaf+c+1,128),(leaf+c+2,128),(leaf+c+3,128),(leaf+c+4,128),(leaf+c+5,128),(leaf+c+6,128),(leaf+c+7,128),(leaf+c+8,1)])).unwrap()
+let r=huge.scan("w")
+assert r.is_err()
+}
+test"an overflow chain that loops or ends too soon is an Err"{
+let t=tiny_bytes()
+let n=t.len()
+// the long text of row 100 ends its local part with a run of `x` and then the number of the first overflow page
+var at=0
+var run=0
+var found=-1
+while at<n and found<0{
+if t[at]==120{
+run+=1
+}else{
+run=0
+}
+if run==40{
+found=at
+}
+at+=1
+}
+assert found>0
+var e=found
+while t[e]==120{
+e+=1
+}
+let page=found/512+1
+let looped=patched(t,be32(e,page))
+let r=sqlite.from_bytes(looped).unwrap().scan("t")
+assert r.is_err()
+let cut=patched(t,be32(e,0))
+assert sqlite.from_bytes(cut).unwrap().scan("t").is_err()
+assert sqlite.from_bytes(patched(t,be32(e,9999))).unwrap().scan("t").is_err()
+}
+test"a damaged file never traps: every position of the header and a sweep of the rest"{
+let t=tiny_bytes()
+let n=t.len()
+var oks=0
+for at in 0..100{
+for v in[0,255]{
+oks+=touch(patched(t,[(at,v)]))
+}
+}
+var at=100
+while at<n{
+let v=(at*37+11)%256
+oks+=touch(patched(t,[(at,v)]))
+oks+=touch(patched(t,[(at,255)]))
+at+=41
+}
+var cut=0
+while cut<n{
+oks+=touch(t.slice(0,cut))
+cut+=233
+}
+assert oks>0
+}
+test"a database is opened from a file, and a WAL file that is not empty is an Err(Wal)"{
+let data=tiny_bytes()
+let path="wal_probe.db"
+fs.write_bytes(path,data).unwrap()
+let a=sqlite.open(path).unwrap()
+assert a.tables.len()==2
+fs.write_bytes("{path}-wal",Bytes.of([])).unwrap()
+assert sqlite.open(path).is_ok()
+fs.write_bytes("{path}-wal",Bytes.of([1,2,3])).unwrap()
+assert sqlite.open(path).unwrap_err()==sqlite.Err.Wal
+fs.remove("{path}-wal").unwrap()
+fs.remove(path).unwrap()
+assert sqlite.open("no_such_file.db").is_err()
+}

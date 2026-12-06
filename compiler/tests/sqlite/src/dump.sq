@@ -1,0 +1,183 @@
+// The dump of a database as lines, the format tools/golden_sqlite.py prints (see main.sq and dirmain.sq).
+fn hex16(x:Float)->Str{
+let b=x.bits()
+let hi=((b>>32)&4294967295).radix(16).zfill(8)
+let lo=(b&4294967295).radix(16).zfill(8)
+hi+lo
+}
+fn esc(s:Str)->Str{
+var out:List[Str]=[]
+for i in 0..s.byte_len(){
+let c=s.byte_at(i)
+if c>=32 and c<127 and c!=92 and c!=34 and c!=124{
+out.push("{Char.from_code(c)}")
+}else{
+out.push("\\x"+c.radix(16).zfill(2))
+}
+}
+out.join("")
+}
+fn enc(v:sqlite.Value)->Str{
+match v{
+Null=>"N"
+Int(n)=>"I{n}"
+Real(x)=>"R"+hex16(x)
+Text(s)=>"T\""+esc(s)+"\""
+Blob(b)=>"B"+b.hex()
+}
+}
+fn row_text(vals:List[sqlite.Value])->Str{
+vals.map(|v|enc(v)).join("|")
+}
+pub fn variant(e:sqlite.Err)->Str{
+match e{
+NotSqlite=>"NotSqlite"
+Truncated=>"Truncated"
+Corrupt(_)=>"Corrupt"
+Wal=>"Wal"
+Unsupported(_)=>"Unsupported"
+NoTable(_)=>"NoTable"
+NoIndex(_)=>"NoIndex"
+NoColumn(_)=>"NoColumn"
+BadArgument(_)=>"BadArgument"
+Io(_)=>"Io"
+}
+}
+fn flag(b:Bool)->Str{
+if b{"1"}else{"0"}
+}
+fn probe(db:sqlite.Db,out:List[Str],name:Str,label:Str,lo:List[sqlite.Value],hi:List[sqlite.Value])->List[Str]{
+var res=out
+for v in lo+hi{
+if v.is_null(){
+return res
+}
+}
+match db.index_range(name,lo,hi){
+ok(got)=>{
+let first=if got.is_empty(){"-"}else{row_text(got[0])}
+let last=if got.is_empty(){"-"}else{row_text(got[got.len()-1])}
+let los=if lo.is_empty(){"-"}else{row_text(lo)}
+let his=if hi.is_empty(){"-"}else{row_text(hi)}
+res.push("P {enc(sqlite.Value.Text(name))}|{label}|lo={los}|hi={his}|n={got.len()}|first={first}|last={last}")
+}
+err(e)=>res.push("P {enc(sqlite.Value.Text(name))}|{label}|ERR {variant(e)}")
+}
+res
+}
+pub fn dump_db(name:Str,r:Res[sqlite.Db,sqlite.Err])->List[Str]{
+var out:List[Str]=["== {name}"]
+let db=match r{
+ok(d)=>d
+err(e)=>{
+out.push("ERR {variant(e)}")
+return out
+}
+}
+let wal=flag(db.wal_mode)
+out.push("H page_size={db.page_size} pages={db.page_count} encoding={db.encoding} user_version={db.user_version} application_id={db.application_id} schema_cookie={db.schema_cookie} freelist={db.freelist_pages} reserved={db.reserved} wal={wal}")
+match db.scan_with_rowid("sqlite_schema"){
+ok(rows)=>{
+for(rid,row)in rows{
+out.push("S {enc(sqlite.Value.Int(rid))}|{row_text(row)}")
+}
+}
+err(e)=>out.push("S ERR {variant(e)}")
+}
+for t in db.tables{
+if t.is_virtual{
+continue
+}
+let tn=enc(sqlite.Value.Text(t.name))
+out.push("T {tn}|{flag(t.without_rowid)}|{t.columns.len()}")
+var virt=false
+for c in t.columns{
+out.push("C {enc(sqlite.Value.Text(c.name))}|{enc(sqlite.Value.Text(c.decl_type))}|{c.pk}|{flag(c.not_null)}|{c.hidden}")
+if c.hidden==2{
+virt=true
+}
+}
+match db.scan_with_rowid(t.name){
+err(e)=>{
+out.push("E {tn}|{variant(e)}")
+}
+ok(rows)=>{
+for(rid,row)in rows{
+let ids=if t.without_rowid{"-"}else{"{rid}"}
+out.push("R {tn}|{ids}|{row_text(row)}")
+}
+let n=rows.len()
+if n>0 and t.without_rowid{
+var pkcols:List[Int]=[]
+for pos in 1..t.columns.len()+1{
+for j in 0..t.columns.len(){
+if t.columns[j].pk==pos{
+pkcols.push(j)
+}
+}
+}
+var ats:List[Int]=[0,n/2,n-1]
+ats=ats.unique().sorted()
+for at in ats{
+let key=pkcols.map(|j|rows[at].1[j])
+let got=match db.lookup_key(t.name,key){
+ok(some(row))=>row_text(row)
+ok(none)=>"none"
+err(e)=>"ERR {variant(e)}"
+}
+out.push("K {tn}|{row_text(key)}|{got}")
+}
+}else if n>0{
+let ids=rows.map(|r|r.0)
+var probes:List[Int]=[ids[0],ids[n/3],ids[n/2],ids[n-1]]
+if ids[0]>-9223372036854775807-1{
+probes.push(ids[0]-1)
+}
+if ids[n-1]<9223372036854775807{
+probes.push(ids[n-1]+1)
+}
+probes.push(4611686018427387904)
+for rid in probes{
+let got=match db.lookup(t.name,rid){
+ok(some(row))=>row_text(row)
+ok(none)=>"none"
+err(e)=>"ERR {variant(e)}"
+}
+out.push("L {tn}|{rid}|{got}")
+}
+}
+}
+}
+}
+for ix in db.indexes{
+let cols=ix.columns.map(|c|c.lower()).join(",")
+out.push("I {enc(sqlite.Value.Text(ix.name))}|{enc(sqlite.Value.Text(ix.table))}|{cols}|{flag(ix.unique)}|{flag(ix.auto)}|{flag(ix.plain)}")
+if not ix.plain{
+continue
+}
+let nm=enc(sqlite.Value.Text(ix.name))
+match db.index_range(ix.name,[],[]){
+err(e)=>out.push("X {nm}|ERR {variant(e)}")
+ok(ent)=>{
+for e in ent{
+out.push("X {nm}|{row_text(e)}")
+}
+let n=ent.len()
+if n>=4{
+let lo=[ent[n/4][0]]
+let hi=[ent[n/2][0]]
+out=probe(db,out,ix.name,"range",lo,hi)
+let mid=[ent[n/3][0]]
+out=probe(db,out,ix.name,"eq",mid,mid)
+out=probe(db,out,ix.name,"upto",[],hi)
+out=probe(db,out,ix.name,"from",hi,[])
+if ix.columns.len()>=2{
+let two=[ent[n/5][0],ent[n/5][1]]
+out=probe(db,out,ix.name,"eq2",two,two)
+}
+}
+}
+}
+}
+out
+}
