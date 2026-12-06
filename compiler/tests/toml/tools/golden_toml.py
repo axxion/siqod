@@ -10,6 +10,9 @@ the only differences allowed are the ones `std.toml` documents (and counts), eac
   leap-second  a second 60 (accepted, read as 59; `datetime` refuses it)
   year-0       the year 0000 (`datetime` has none)
   depth        nesting deeper than 200 (`tomllib` stops at Python's recursion limit instead)
+  toml-1.1     a document only TOML 1.1 allows (the hex and `e` string escapes, times without seconds, newlines and a trailing comma in inline tables), which a
+               `tomllib` that reads TOML 1.1 (Python 3.15 and later, probed on start) reads and `std.toml` (TOML 1.0; 1.1 is item 6.6d1) refuses; on a
+               1.0 `tomllib` it stays a mistake
 
 Usage: `python golden_toml.py [EXPECTED [CASES]]` (defaults beside this file). Status 0 when every case agrees, 1 on a
 mistake, 77 when `tomllib` is missing (Python before 3.11).
@@ -26,6 +29,29 @@ try:
 except ImportError:
     sys.stderr.write("skipped: no tomllib (Python 3.11 or later)\n")
     sys.exit(77)
+
+
+def reads_toml_1_1():
+    """Whether this `tomllib` reads TOML 1.1: the hex escape x41 is an error in 1.0."""
+    try:
+        tomllib.loads(r'a = "\x41"')
+        return True
+    except tomllib.TOMLDecodeError:
+        return False
+
+
+TOML_1_1 = reads_toml_1_1()
+
+
+def only_in_1_1(case):
+    """Whether the document uses something TOML 1.1 added (a loose test: it only runs against a `tomllib` that reads 1.1)."""
+    return bool(
+        re.search(r"\\[xe]", case)
+        or re.search(r"(?<![0-9:])[0-9]{2}:[0-9]{2}(?![0-9:])", case)
+        or re.search(r"\{[^}\n]*\n", case)
+        or re.search(r",\s*\}", case)
+    )
+
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -155,6 +181,8 @@ def main():
                 why = explain_err_mine(case, msg)
                 if why is None and depth_of(case) > 150:
                     why = "depth"
+                if why is None and TOML_1_1 and only_in_1_1(case):
+                    why = "toml-1.1"
                 if why:
                     allowed[why] = allowed.get(why, 0) + 1
                 else:
