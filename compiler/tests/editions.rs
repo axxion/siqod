@@ -196,3 +196,181 @@ fn migrate_works_from_a_directory_inside_the_package_and_leaves_dependencies_alo
     assert_eq!(text(&out.stdout), text(&first.stdout));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Every file below `dir`, relative, with its bytes: what "nothing was written" is compared against.
+fn snapshot(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    fn walk(base: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
+        entries.sort();
+        for p in entries {
+            if p.is_dir() {
+                walk(base, &p, out);
+            } else {
+                out.push((p.strip_prefix(base).unwrap().to_string_lossy().replace('\\', "/"), std::fs::read(&p).unwrap()));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out);
+    out
+}
+
+#[test]
+fn a_migrate_that_cannot_finish_writes_nothing() {
+    let dir = scratch("migrate-rollback");
+    // The package has places the edition needs patched (two files) and an error that has nothing to do with editions.
+    let manifest = "[package]\nname = \"shop\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[caps]\nallow = [\"io\"]\n";
+    write(&dir, "siq.toml", manifest);
+    write(&dir, "src/main.sq", "use pkg.price\nfn   main(){\nprint(\"a\\d {price.cents()}\")\n}\n");
+    write(&dir, "src/price.sq", "pub fn cents()->Int{\r\nlet x:Int=\"seven\"\r\nx\r\n}\r\n");
+    write(&dir, "src/other.sq", "pub fn root()->Str{\n\"C:\\path\"\n}\n");
+    let before = snapshot(&dir);
+    for args in [&["migrate"][..], &["migrate", "--check"], &["migrate", "--dry-run"], &["migrate", "--to", "2028"]] {
+        let out = siq(&dir, args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {}", text(&out.stderr));
+        let err = text(&out.stderr);
+        // The place that fails is named with its code, nothing says "applied" or "migrated".
+        assert!(err.contains("src/price.sq:2:11: error[E0400]"), "{args:?}: {err}");
+        assert!(err.contains("stays on edition 2027") || err.contains("would stay on edition 2027"), "{args:?}: {err}");
+        assert!(err.contains("1 error in edition 2028") && err.contains("1 of other kinds"), "{args:?}: {err}");
+        assert!(!err.contains("applied") && !err.contains("migrated"), "{args:?}: {err}");
+        // Bytes identical: the manifest, the files with places to patch, the one with the mistake.
+        assert_eq!(snapshot(&dir), before, "{args:?}");
+    }
+    assert!(text(&siq(&dir, &["migrate"]).stderr).contains("the files are as they were"));
+    assert!(text(&siq(&dir, &["migrate", "--check"]).stderr).contains("would stay on edition 2027"));
+    // Mend the mistake: the same command now goes through, and the unrelated file is untouched.
+    write(&dir, "src/price.sq", "pub fn cents()->Int{\r\nlet x:Int=7\r\nx\r\n}\r\n");
+    let fixed = snapshot(&dir);
+    let out = siq(&dir, &["migrate", "--check"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let err = text(&out.stderr);
+    assert!(err.contains("would migrate shop from edition 2027 to 2028: 2 fixes in 2 files") && err.contains("src/other.sq: 1 fix to apply"), "{err}");
+    assert_eq!(snapshot(&dir), fixed);
+    let out = siq(&dir, &["migrate"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("migrated shop from edition 2027 to 2028: 2 fixes in 2 files"), "{}", text(&out.stderr));
+    let after = snapshot(&dir);
+    for (name, bytes) in &after {
+        let was = fixed.iter().find(|f| &f.0 == name).unwrap();
+        match name.as_str() {
+            "src/price.sq" => assert_eq!(&was.1, bytes, "{name}"),
+            _ => assert_ne!(&was.1, bytes, "{name}"),
+        }
+    }
+    assert!(siq(&dir, &["check"]).status.success());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn check_and_dry_run_agree_and_a_dependency_does_not_block() {
+    let dir = scratch("migrate-check");
+    // The dependency has an error of its own: `siq migrate` does not own it, so it is only mentioned.
+    write(&dir, "lib/siq.toml", &manifest("lib", "2027", ""));
+    write(&dir, "lib/src/lib.sq", "pub fn pat() -> Int {\n    \"x\"\n}\n");
+    write(&dir, "app/siq.toml", &manifest("app", "2027", "lib = { path = \"../lib\" }"));
+    write(&dir, "app/src/main.sq", "use lib\n\nfn main() {\n    print(\"b\\w\")\n    print(lib.pat())\n}\n");
+    let app = dir.join("app");
+    let before = snapshot(&dir);
+    let check = siq(&app, &["migrate", "--check"]);
+    let dry = siq(&app, &["migrate", "--dry-run"]);
+    assert_eq!(check.status.code(), dry.status.code());
+    assert_eq!(text(&check.stderr), text(&dry.stderr));
+    assert_eq!(check.status.code(), Some(0), "{}", text(&check.stderr));
+    assert!(text(&check.stderr).contains("note: 1 error in dependencies") && text(&check.stderr).contains("would migrate app from edition 2027 to 2028: 1 fix in 1 file"), "{}", text(&check.stderr));
+    assert_eq!(snapshot(&dir), before);
+    let out = siq(&app, &["migrate"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(std::fs::read_to_string(app.join("siq.toml")).unwrap().contains("2028"));
+    assert!(std::fs::read_to_string(dir.join("lib/src/lib.sq")).unwrap().contains("\"x\""));
+    // There is no workspace: a directory with several packages has no command of its own, each package is migrated by itself.
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn new_can_choose_the_edition() {
+    let dir = scratch("new-edition");
+    // The default is the edition the specification describes.
+    let out = siq(&dir, &["new", "plain"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(text(&out.stdout).contains("created package `plain` in plain (edition 2027)"), "{}", text(&out.stdout));
+    assert!(std::fs::read_to_string(dir.join("plain/siq.toml")).unwrap().contains("edition = \"2027\""));
+    // `--edition 2028` before or after the name, and `--edition=2028`: the manifest says 2028, and it builds and runs.
+    for (k, args) in [vec!["new", "--edition", "2028", "late"], vec!["new", "later", "--edition", "2028"], vec!["new", "--edition=2028", "latest"]].into_iter().enumerate() {
+        let out = siq(&dir, &args);
+        assert!(out.status.success(), "{args:?}: {}", text(&out.stderr));
+        let name = args.iter().find(|a| !a.starts_with("--") && **a != "new" && **a != "2028").unwrap();
+        assert!(text(&out.stdout).contains("(edition 2028)"), "{k}: {}", text(&out.stdout));
+        let pkg = dir.join(name);
+        assert!(std::fs::read_to_string(pkg.join("siq.toml")).unwrap().contains("edition = \"2028\""));
+        let run = siq(&pkg, &["run"]);
+        assert!(run.status.success(), "{}", text(&run.stderr));
+        assert_eq!(text(&run.stdout), "Hello, world!\n");
+        // Nothing to migrate in a package that starts on the last edition, and the build makes a program.
+        assert!(text(&siq(&pkg, &["migrate"]).stderr).contains("is on edition 2028, the last one"));
+        let build = siq(&pkg, &["build"]);
+        assert!(build.status.success(), "{}", text(&build.stderr));
+    }
+    // A 2028 package takes the error the edition makes, a 2027 one the warning.
+    write(&dir, "late/src/main.sq", "fn main() {\n    print(\"a\\d\")\n}\n");
+    assert!(text(&siq(&dir.join("late"), &["check"]).stderr).contains("error[E0221]"));
+    write(&dir, "plain/src/main.sq", "fn main() {\n    print(\"a\\d\")\n}\n");
+    assert!(text(&siq(&dir.join("plain"), &["check"]).stderr).contains("warning[W0010]"));
+    // Mixed editions still coexist: a 2028 package that depends on a 2027 one made by `siq new`.
+    write(&dir, "late/siq.toml", &manifest("late", "2028", "plain = { path = \"../plain\" }"));
+    write(&dir, "plain/src/lib.sq", "pub fn pat() -> Str {\n    \"ok\"\n}\n");
+    write(&dir, "plain/src/main.sq", "fn main() {\n    print(\"a\")\n}\n");
+    write(&dir, "late/src/main.sq", "use plain\n\nfn main() {\n    print(plain.pat())\n}\n");
+    assert!(siq(&dir.join("late"), &["lock"]).status.success());
+    let run = siq(&dir.join("late"), &["run"]);
+    assert!(run.status.success(), "{}", text(&run.stderr));
+    assert_eq!(text(&run.stdout), "ok\n");
+    // An edition this compiler does not know, a missing value, a stray argument: refused, and nothing is created.
+    for (args, want) in [
+        (vec!["new", "--edition", "2029", "bad1"], "unknown edition `2029`; this compiler knows 2027, 2028"),
+        (vec!["new", "--edition=1999", "bad2"], "unknown edition `1999`"),
+        (vec!["new", "--edition", "", "bad3"], "unknown edition ``"),
+        (vec!["new", "bad4", "--edition"], "`--edition` needs a value"),
+        (vec!["new", "--editon", "2028", "bad5"], "unknown option `--editon`"),
+        (vec!["new", "bad6", "extra"], "usage: siq new [--edition EDITION] <name>"),
+        (vec!["new"], "usage: siq new [--edition EDITION] <name>"),
+    ] {
+        let out = siq(&dir, &args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {}", text(&out.stderr));
+        assert!(text(&out.stderr).contains(want), "{args:?}: {}", text(&out.stderr));
+    }
+    for name in ["bad1", "bad2", "bad3", "bad4", "bad5", "bad6", "extra"] {
+        assert!(!dir.join(name).exists(), "{name}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn explain_and_check_json_say_which_edition_gates_a_diagnostic() {
+    let dir = scratch("gate");
+    write(&dir, "siq.toml", &manifest("gate", "2027", ""));
+    write(&dir, "src/main.sq", "fn main() {\n    print(\"a\\d\")\n}\n");
+    // The warning in 2027 names the edition that makes it an error and the command that fixes it.
+    let out = siq(&dir, &["check", "--json"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let json = text(&out.stdout);
+    assert!(json.contains("\"code\":\"W0010\"") && json.contains("\"edition\":{\"error_from\":\"2028\",\"migrate\":\"siq migrate --to 2028\"}"), "{json}");
+    // The error in 2028 says the same.
+    write(&dir, "siq.toml", &manifest("gate", "2028", ""));
+    let json = text(&siq(&dir, &["check", "--json"]).stdout);
+    assert!(json.contains("\"code\":\"E0221\"") && json.contains("\"edition\":{\"error_from\":\"2028\",\"migrate\":\"siq migrate --to 2028\"}"), "{json}");
+    // A diagnostic no edition gates has no such field.
+    write(&dir, "src/main.sq", "fn main() {\n    let x: Int = \"s\"\n}\n");
+    let json = text(&siq(&dir, &["check", "--json"]).stdout);
+    assert!(json.contains("\"code\":\"E0400\"") && !json.contains("\"edition\""), "{json}");
+    // `siq explain` for both codes of the rule.
+    let e = text(&siq(&dir, &["explain", "E0221"]).stdout);
+    assert!(e.contains("error since edition 2028"), "{e}");
+    assert!(e.contains("`siq migrate --to 2028`") && e.contains("`W0010`"), "{e}");
+    let w = text(&siq(&dir, &["explain", "W0010"]).stdout);
+    assert!(w.contains("Edition 2028 makes it an error (`E0221`)") && w.contains("`siq migrate --to 2028`"), "{w}");
+    // The list holds the error code too, once.
+    let all = text(&siq(&dir, &["explain"]).stdout);
+    assert_eq!(all.lines().filter(|l| l.starts_with("E0221  ")).count(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}

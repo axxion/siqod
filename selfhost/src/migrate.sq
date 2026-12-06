@@ -1,12 +1,15 @@
-// `siq migrate` (6.7): rewrite the package around the working directory for a later edition. The patches are those of `siq fix`
-// (the diagnostics that edition makes errors, `editions.rules`), applied to every source file; when none is left
-// that needs a hand, `edition` in `siq.toml` is the new one. Nothing else in the files changes (no reformatting).
+// `siq migrate` (6.7, 6.7b): rewrite the package around the working directory for a later edition. The patches are those of `siq fix`
+// (the diagnostics that edition makes errors, `editions.registry`), computed for every source file in memory; the package as they
+// would leave it is then checked whole under the new edition, and only if that check finds no error in the package's own files are
+// the files and `edition` in `siq.toml` written. Nothing else in the files changes (no reformatting); a migrate that fails writes nothing.
 use std.io
 use std.fs
 use pkg.build
 use pkg.cliout
 use pkg.diag
 use pkg.editions
+use pkg.front
+use pkg.lockfile
 use pkg.manifest
 use pkg.runner
 use pkg.srcread
@@ -48,12 +51,23 @@ none
 fn plural(n:Int,one:Str,many:Str)->Str{
 "{n} {if n==1{one}else{many}}"
 }
-/// `migrate [--to EDITION] [--dry-run] [DIR] [--std DIR]`: the package at DIR (the one around the working directory without it) for
-/// EDITION (the next one without `--to`). The files are rewritten, and the edition changed, only when every place that the edition
-/// forbids was patched; otherwise the patches that apply are written (they read the same in the old edition), the places left are
-/// named, the edition stays and the status is 1. `--dry-run` writes nothing.
-pub fn run(args:List[Str])->cliout.Out!fs{
-let dry=args.contains("--dry-run")
+/// Put the files back as they were: `done` holds (path, original text) of each file written so far.
+fn restore(done:List[(Str,Str)])!fs{
+for d in done{
+match fs.write_text(d.0,d.1){
+ok(_)=>{}
+err(_)=>{}
+}
+}
+}
+/// `migrate [--to EDITION] [--dry-run|--check] [DIR] [--std DIR]`: the package at DIR (the one around the working directory without it)
+/// for EDITION (the next one without `--to`). All or nothing: the patches are computed in memory, the package as they would leave it is
+/// checked whole under EDITION, and only when that check has no error in the package's own files are the files and `edition` written
+/// (a write that fails halfway puts the files back). Otherwise nothing is written, every place that fails is named with its code and
+/// the status is 1. `--dry-run` and `--check` are one option: they do all of that except the writing, and the status is the one the
+/// real run would have.
+pub fn run(args:List[Str])->cliout.Out!fs!net{
+let dry=args.contains("--dry-run")or args.contains("--check")
 var want=""
 var dir=""
 var stddir=""
@@ -71,8 +85,8 @@ stddir=args[k+1]
 }
 k+=1
 }else if a.starts_with("--"){
-if a!="--dry-run"{
-return cliout.failure(2,"unknown option `{a}`; usage: siq migrate [--to EDITION] [--dry-run] [DIR]")
+if a!="--dry-run"and a!="--check"{
+return cliout.failure(2,"unknown option `{a}`; usage: siq migrate [--to EDITION] [--dry-run|--check] [DIR]")
 }
 }else{
 dir=a.replace("\\","/")
@@ -118,57 +132,115 @@ codes.push(r.1)
 }
 }
 let std_dir=build.std_dir(stddir)
-var errs=""
-var changed:List[(Str,Str,Int)]=[]
+let name=pk.manifest.name
+// 1. The patches, in memory: (path, new text, original text, patches) of each file that changes; the texts as the check reads them.
+var changed:List[(Str,Str,Str,Int)]=[]
+var over:List[(Str,Str)]=[]
+var ours:List[Str]=[]
 var applied=0
-var left=0
 for found in manifest.sources(pk){
 let path=if found.starts_with("./"){found.byte_slice(2,found.byte_len())}else{found}
 let text=match srcread.text(found){
 ok(t)=>t
-err(_)=>return cliout.Out{status:2,out:"",errs:"{errs}{cliout.line("error: cannot read `{path}`")}"}
+err(_)=>return cliout.failure(2,"cannot read `{path}`")
+}
+ours.push(path)
+if found.starts_with("{root}/"){
+ours.push(found.byte_slice(root.byte_len()+1,found.byte_len()))
 }
 let r=tools.fix_in(text,false,std_dir,target,codes)
 if r.applied>0{
-changed.push((path,r.text,r.applied))
+changed.push((path,r.text,text,r.applied))
+over.push((found,r.text))
 applied+=r.applied
 }
-let source=diag.source(path,r.text)
-for d in r.remaining{
-if codes.contains(d.code){
-let at=source.locate(d.lo)
-errs="{errs}{cliout.line("{path}:{at.1}:{at.2}: error[{d.code}]: {d.msg}")}"
-left+=1
-}
-}
-}
-for c in changed{
-errs="{errs}{cliout.line("{c.0}: {plural(c.2,"fix","fixes")} {if dry{"to apply"}else{"applied"}}")}"
-if not dry{
-match fs.write_text(c.0,c.1){
-ok(_)=>{}
-err(_)=>return cliout.Out{status:2,out:"",errs:"{errs}{cliout.line("error: cannot write `{c.0}`")}"}
-}
-}
-}
-let name=pk.manifest.name
-if left>0{
-errs="{errs}{cliout.line("{name} stays on edition {from}: {plural(left,"place","places")} in edition {target} need a hand (the patches that apply read the same in both); fix them and run `siq migrate` again")}"
-return cliout.Out{status:1,out:"",errs:errs}
 }
 let file=manifest.join(root,"siq.toml")
 let old=match fs.read_text(file){
 ok(t)=>t
-err(_)=>return cliout.Out{status:2,out:"",errs:"{errs}{cliout.line("error: cannot read `{file}`")}"}
+err(_)=>return cliout.failure(2,"cannot read `{file}`")
 }
 let fresh=match set_edition(old,target){
 some(t)=>t
-none=>return cliout.Out{status:2,out:"",errs:"{errs}{cliout.line("error: `{file}` has no `edition` in [package] to change")}"}
+none=>return cliout.failure(2,"`{file}` has no `edition` in [package] to change")
+}
+// 2. The package as the patches would leave it, checked whole under the new edition (nothing is on disk yet). The check writes
+// `siq.lock` when there is none, as every command that reads dependencies does: a run that writes nothing takes it away again.
+let lock_file=manifest.join(root,lockfile.LOCK)
+let had_lock=fs.exists(lock_file)
+let checked=match front.check_over(front.main_file(root),std_dir,true,over,target){
+ok(c)=>c
+err(e)=>return cliout.failure(2,e)
+}
+var errs=""
+var edition_left=0
+var other=0
+var outside=0
+for d in checked.0{
+if d.warning{
+continue
+}
+let at=checked.1.locate(d.lo)
+var mine=false
+for o in ours{
+if o==at.0 or o=="./{at.0}"{
+mine=true
+}
+}
+if not mine{
+outside+=1
+continue
+}
+errs="{errs}{cliout.line("{at.0}:{at.1}:{at.2}: error[{d.code}]: {d.msg}")}"
+if codes.contains(d.code){
+edition_left+=1
+}else{
+other+=1
+}
+}
+if edition_left+other>0{
+if not had_lock and fs.exists(lock_file){
+let _gone=fs.remove(lock_file)
+}
+let verb=if dry{"would stay"}else{"stays"}
+var why:List[Str]=[]
+if edition_left>0{
+why.push("{edition_left} that the edition forbids and no patch fixes")
+}
+if other>0{
+why.push("{other} of other kinds")
+}
+errs="{errs}{cliout.line("{name} {verb} on edition {from}: {plural(edition_left+other,"error","errors")} in edition {target} ({why.join(", ")}); nothing was written{if dry{""}else{", the files are as they were"}}. Fix them by hand and run `siq migrate` again")}"
+return cliout.Out{status:1,out:"",errs:errs}
+}
+if outside>0{
+errs="{errs}{cliout.line("note: {plural(outside,"error","errors")} in dependencies, which `siq migrate` does not touch (`siq check` shows them)")}"
+}
+if dry and not had_lock and fs.exists(lock_file){
+let _gone=fs.remove(lock_file)
+}
+// 3. Written, all of it or (a write that fails) none of it.
+var done:List[(Str,Str)]=[]
+for c in changed{
+errs="{errs}{cliout.line("{c.0}: {plural(c.3,"fix","fixes")} {if dry{"to apply"}else{"applied"}}")}"
+if not dry{
+match fs.write_text(c.0,c.1){
+ok(_)=>done.push((c.0,c.2))
+err(_)=>{
+done.push((c.0,c.2))
+restore(done)
+return cliout.Out{status:2,out:"",errs:"{errs}{cliout.line("error: cannot write `{c.0}`; the files are as they were")}"}
+}
+}
+}
 }
 if not dry{
 match fs.write_text(file,fresh){
 ok(_)=>{}
-err(_)=>return cliout.Out{status:2,out:"",errs:"{errs}{cliout.line("error: cannot write `{file}`")}"}
+err(_)=>{
+restore(done)
+return cliout.Out{status:2,out:"",errs:"{errs}{cliout.line("error: cannot write `{file}`; the files are as they were")}"}
+}
 }
 }
 let verb=if dry{"would migrate"}else{"migrated"}
@@ -176,6 +248,6 @@ errs="{errs}{cliout.line("{verb} {name} from edition {from} to {target}: {plural
 cliout.Out{status:0,out:"",errs:errs}
 }
 /// `migrate`, printed.
-pub fn cli(args:List[Str])!fs!io!unsafe!ffi{
+pub fn cli(args:List[Str])!fs!io!net!unsafe!ffi{
 cliout.show(run(args))
 }
