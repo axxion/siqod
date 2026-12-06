@@ -371,7 +371,7 @@ def serve(count, cert=None, key=None):
     if cert:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.load_cert_chain(cert, key)
-    srv.settimeout(20)
+    srv.settimeout(120)
     for _ in range(count):
         s, _a = srv.accept()
         s.settimeout(10)

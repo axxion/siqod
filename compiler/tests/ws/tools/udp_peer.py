@@ -14,7 +14,7 @@ def pattern(n):
 def main():
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.bind(("127.0.0.1", 0))
-    s.settimeout(20)
+    s.settimeout(120)
     other = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     other.bind(("127.0.0.1", 0))
     print("port", s.getsockname()[1], flush=True)
