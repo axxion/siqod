@@ -1,0 +1,192 @@
+// `std.lightgpu` against `std.light` (5.11h1): a hand-made G-buffer (a ground and walls) lit by the CPU (`light.render_serial`, the look `art.flat()`), by the
+// shader on `gpu.soft` and, where a Vulkan device exists, by the same shader as SPIR-V on it. The figures printed: the channels beyond a tolerance, the largest
+// difference and the mean of soft against the CPU path and of Vulkan against soft; then the time of a frame of 1280 by 720 on the device. `main SPVDIR` (what
+// `siq shader -o` wrote). Without a Vulkan device the second half prints `skip: REASON`.
+use std.io
+use std.fs
+use std.env
+use std.time
+use std.gpu
+use std.vulkan
+use std.vec
+use std.art
+use std.light
+use std.sprite
+use std.lightgpu
+use pkg.frames
+use pkg.win
+
+@shader(vertex)
+fn light_vs(v:gpu.VertexIn,b:gpu.Binds)->gpu.VertexOut{
+lightgpu.fullscreen(v,b)
+}
+@shader(fragment)
+fn light_fs(f:gpu.FragIn,b:gpu.Binds)->gpu.FragOut{
+lightgpu.shade(f,b)
+}
+/// `(channels over tol, largest difference, mean difference x 1000)` between the packed pixels of the CPU path and the `Rgba8` bytes of a device.
+fn diff_cpu(cpu:Buf[U32],gpub:Bytes,tol:Int)->(Int,Int,Int){
+var over=0
+var big=0
+var sum=0
+for i in 0..cpu.len(){
+let c=cpu[i].to[Int]()
+for k in 0..3{
+let a=(c>>(8*k))&255
+let b=gpub[i*4+k].to[Int]()
+let d=if a>b{a-b}else{b-a}
+if d>tol{
+over+=1
+}
+if d>big{
+big=d
+}
+sum+=d
+}
+}
+(over,big,sum*1000/(cpu.len()*3))
+}
+fn diff_bytes(a:Bytes,b:Bytes,tol:Int)->(Int,Int){
+var over=0
+var big=0
+for i in 0..a.len(){
+let x=a[i].to[Int]()
+let y=b[i].to[Int]()
+let d=if x>y{x-y}else{y-x}
+if d>tol{
+over+=1
+}
+if d>big{
+big=d
+}
+}
+(over,big)
+}
+fn scene_list()->List[(Str,light.Scene)]{
+let base=light.Scene.new(12.0).with_ground([9]).with_look(art.flat())
+var plain=base
+plain.steps=0
+plain.point_steps=0
+let fire=light.Point.fire(3.0,1.0,1.0)
+let torch=light.Point.torch(-3.5,1.2,1.5)
+[("noon plain",plain),("noon shadows",base),("morning shadows",base.at_hour(8.0)),("dusk fire fog",base.at_hour(17.5).add(fire).at_time(0.25).with_weather(light.Weather.clear().with_fog(0.5))),("night 2 lamps",base.at_hour(23.0).add(fire).add(torch).at_time(0.6)),("cloud",base.at_hour(14.0).with_weather(light.Weather.clear().with_cloud(0.7)).at_time(2.0)),("rain",base.with_weather(light.Weather.raining(0.8)).at_time(1.3)),("snow",base.at_hour(10.0).with_weather(light.Weather.snowing(0.9)).at_time(0.7)),("wet",base.at_hour(16.0).with_weather(light.Weather.clear().with_wet(0.9)).add(fire))]
+}
+fn expect(ok:Bool,what:Str)!io{
+if not ok{
+io.print("FAILED: {what}")
+panic("lightgpu check failed: {what}")
+}
+}
+// Frame with some variety in ao, sky openness and emissive.
+fn varied(mut fr:sprite.Frame){
+for y in 0..fr.h{
+for x in 0..fr.w{
+let q=y*fr.w+x
+if (x/16+y/16)%3==0{
+fr.ao.px[q]=(120+x%100).to[U8]()
+fr.sky.px[q]=(100+y%120).to[U8]()
+}
+if x>20 and x<36 and y>40 and y<50{
+fr.emissive.px[q]=180.to[U8]()
+}
+}
+}
+}
+pub fn main()!io!gpu!fs!env!time!ui{
+if arg(1)=="--window"{
+win.run(arg(0),if arg(2)!=""{arg(2).parse_int().unwrap_or(300)}else{300})
+return
+}
+let w=160
+let h=96
+let cam=frames.cam(w,h,12.0)
+var fr=frames.ground(cam)
+frames.wall(mut fr,cam,-2.0,2.0,3.0,0.0)
+frames.wall(mut fr,cam,3.0,5.0,1.5,-1.0)
+varied(mut fr)
+let planes=lightgpu.planes(fr)
+var lit=lightgpu.on_soft(w,h).unwrap()
+lit.upload(planes).unwrap()
+var soft_out:List[Bytes]=[]
+for it in scene_list(){
+let cpu=light.render_serial(fr,cam,it.1)
+lit.render(cam,it.1).unwrap()
+let px=lit.read().unwrap()
+soft_out.push(px)
+let d=diff_cpu(cpu,px,3)
+io.print("soft vs cpu {it.0}: {d.0} channels over 3 of {w*h*3}, largest {d.1}, mean {d.2}/1000")
+// gpu.soft is deterministic and so is the CPU path: the tolerance holds on every target
+expect(d.1<=3,"{it.0}: gpu.soft within 3 of 255 of the CPU path")
+}
+io.print("soft ok")
+if arg(0)!=""{
+run_vulkan(arg(0),w,h,cam,fr,planes,soft_out)
+}
+}
+fn run_vulkan(dir:Str,w:Int,h:Int,cam:art.Camera,fr:sprite.Frame,planes:lightgpu.Planes,soft_out:List[Bytes])!io!gpu!fs!time{
+match vulkan.open(){
+err(e)=>io.print("skip: {e.text()}")
+ok(d)=>{
+io.print("device: {d.describe()}")
+let vsb=fs.read_bytes("{dir}/light_vs.spv").unwrap()
+let fsb=fs.read_bytes("{dir}/light_fs.spv").unwrap()
+var lit=lightgpu.on_vulkan(d,vsb,fsb,w,h).unwrap()
+lit.upload(planes).unwrap()
+let sl=scene_list()
+for(i,it)in sl.enumerate(){
+lit.render(cam,it.1).unwrap()
+let px=lit.read().unwrap()
+let dd=diff_bytes(px,soft_out[i],2)
+io.print("vulkan vs soft {it.0}: {dd.0} channels over 2 of {w*h*4}, largest {dd.1}")
+// a ray that ends on the edge of a texel, or a streak of rain, can fall on the other side on another card: a few channels may differ by more
+expect(dd.0*500<=w*h*4,"{it.0}: the device within 2 of gpu.soft except for 0.2% of the channels")
+}
+lit.destroy()
+// the time of a frame of 1280 by 720
+let bw=1280
+let bh=720
+let bcam=frames.cam(bw,bh,48.0)
+var bf=frames.ground(bcam)
+frames.wall(mut bf,bcam,-2.0,2.0,3.0,0.0)
+var big=lightgpu.on_vulkan(d,vsb,fsb,bw,bh).unwrap()
+big.upload(lightgpu.planes(bf)).unwrap()
+for it in sl{
+big.render(bcam,it.1).unwrap()
+let n=if d.kind==4{2}else{40}
+let t0=time.now()
+for _ in 0..n{
+big.render(bcam,it.1).unwrap()
+}
+let ms=time.elapsed(t0).nanos().to[Float]()/1000000.0/n.to[Float]()
+io.print("1280x720 {it.0}: {ms} ms a frame (render, submit and wait; {n} frames)")
+}
+big.destroy()
+// twice the size on both sides (a frame supersampled 2 by 2, `present` blits it down), on a real card only
+if d.kind!=4{
+let sw=2560
+let sh=1440
+let scam=frames.cam(sw,sh,96.0)
+var sf=frames.ground(scam)
+frames.wall(mut sf,scam,-2.0,2.0,3.0,0.0)
+var huge=lightgpu.on_vulkan(d,vsb,fsb,sw,sh).unwrap()
+huge.upload(lightgpu.planes(sf)).unwrap()
+for it in sl{
+huge.render(scam,it.1).unwrap()
+let n=20
+let t0=time.now()
+for _ in 0..n{
+huge.render(scam,it.1).unwrap()
+}
+let ms=time.elapsed(t0).nanos().to[Float]()/1000000.0/n.to[Float]()
+io.print("2560x1440 {it.0}: {ms} ms a frame (render, submit and wait; {n} frames)")
+}
+huge.destroy()
+let tn=time.now()
+let _noise=lightgpu.noise_planes(sw,sh,7,0.0)
+io.print("2560x1440 noise planes built on the CPU: {time.elapsed(tn).nanos().to[Float]()/1000000.0} ms (written again every third of a second)")
+}
+d.close()
+io.print("lightgpu ok")
+}
+}
+}

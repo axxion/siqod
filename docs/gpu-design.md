@@ -128,6 +128,13 @@ The game's own scenes are an external check (the game's repository runs them aga
 **G8. D3D12** **[open]**, decided by G2's DXIL question.
 - Exit: the scene with WARP in CI and on the development machine.
 
+**G3a. The light on the GPU (5.11h1, `std.lightgpu`, topic `lightgpu`).** The first program that runs one `std.gpu` source on both devices. Decisions:
+- **One source, two devices without a new `gpu.Device` kind.** The `@shader` functions are written once in the library (`lightgpu.fullscreen`, `lightgpu.shade`). `gpu.soft` runs them as closures; `std.vulkan` runs the SPIR-V of two one-line entry points in the program, since `siq shader` lowers only the entry points of the program itself (`shader.compile` is given the number of user items). `lightgpu.Lit` hides the two behind `upload`, `render`, `read`, `present`; a `gpu.Device` kind that holds SPIR-V stays 5.9g3b.
+- **One fragment stage, no compute.** The frame is one full-screen triangle; the G-buffer is read with `load` (no sampler, no filter), the scene's numbers from one storage buffer of 112 vec4. The shadow march is a loop in the stage; compute was not needed (the compute pipeline is not on Vulkan yet).
+- **What a shader cannot have, as tables.** The bit operators are `E0499`, so the integer hash of `std.light` (the jitter of the march, the ragged edge of snow, the sparkle, the rain's columns) is evaluated by the host with the same hash into textures (the noise planes, half floats that hold `k / 1024` exactly) and a table of the rain's columns; the noise lattice is a 64 by 64 `R32F` texture. A pixel then draws the numbers the CPU path draws, and the two paths differ only by `F32` against `Float` and the march's fixed point (1 of 255 on nine scenes).
+- **Packed planes.** Depth is two bytes of an `Rg8` texture (an `R16` unorm is not a format of `std.gpu`), ao, sky openness, emissive and id one `Rgba8`.
+- **Not done** (5.11h2): the palette vote and gouache looks, `zoom`, `checker`, the height plane the game asked for (`sprite.Frame` has none).
+
 **G9. What a game needs on top.**
 - **A light render graph:** passes with declared inputs and outputs (shadow, main pass with several targets, characters, particles, look pass).
 - **Streaming:** asynchronous uploads under `!async`, a residency budget, region loading.

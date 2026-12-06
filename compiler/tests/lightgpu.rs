@@ -1,0 +1,70 @@
+//! `std.lightgpu` (5.11h1, the GPU counterpart of `std.light`): the package `tests/lightgpu` is built and run natively. A hand-made G-buffer (a ground and walls) is lit nine ways (noon, shadows, morning, dusk
+//! with a fire and fog, night with two lamps, cloud, rain, snow, wet ground) by the CPU path (`light.render_serial`, the look `art.flat()`), by the shader as closures on `gpu.soft` (every channel within 3 of
+//! 255, on every target: both are deterministic) and, where a Vulkan device exists, by the same shader as SPIR-V (`siq shader`) on it, compared with `gpu.soft` (within 2 but for 0.2% of the channels), and
+//! the time of a frame of 1280 by 720 is printed. A machine without a Vulkan loader or device prints `skip: REASON` for that half and the test passes with a note.
+#![cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+
+mod common;
+
+use std::path::{Path, PathBuf};
+
+fn package(tag: &str) -> PathBuf {
+    let dir = common::scratch(tag);
+    copy(&common::root().join("compiler/tests/lightgpu"), &dir);
+    dir
+}
+
+fn copy(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let p = e.unwrap().path();
+        let target = to.join(p.file_name().unwrap());
+        if p.is_dir() {
+            copy(&p, &target);
+        } else {
+            std::fs::copy(&p, &target).unwrap();
+        }
+    }
+}
+
+/// The package checks everywhere (`std.vulkan` is native only, but `check` works on every system).
+#[test]
+fn the_lightgpu_package_checks() {
+    let dir = package("lightgpu-check");
+    let o = common::siq_in(&dir, &["check", "src/main.sq"]);
+    assert_eq!(o.status, 0, "{}{}", o.stdout, o.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The shaders are written as SPIR-V and `spirv-val` accepts them where it is installed; the scenes agree on the three devices.
+#[test]
+fn the_light_shader_agrees_on_the_cpu_path_gpu_soft_and_a_vulkan_device() {
+    let dir = package("lightgpu-run");
+    let exe = dir.join(if cfg!(windows) { "lg.exe" } else { "lg" });
+    let o = common::siq_in(&dir, &["build", "src/main.sq", "-o", &exe.to_string_lossy(), "--check-leaks"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    let spv = dir.join("spv");
+    let o = common::siq_in(&dir, &["shader", "-o", &spv.to_string_lossy()]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
+    assert!(spv.join("light_vs.spv").exists() && spv.join("light_fs.spv").exists(), "{}", o.stdout);
+    common::spirv_val_dir(&spv);
+    // Khronos' validation layer, where it is installed as a package, is switched on and may say nothing (as in `vulkan.rs`).
+    let layer = ["/usr/share/vulkan/explicit_layer.d", "/etc/vulkan/explicit_layer.d"].iter().any(|d| Path::new(d).join("VkLayer_khronos_validation.json").exists());
+    let env: Vec<(&str, &std::ffi::OsStr)> = if layer && std::env::var_os("VK_INSTANCE_LAYERS").is_none() { vec![("VK_INSTANCE_LAYERS", "VK_LAYER_KHRONOS_validation".as_ref())] } else { vec![] };
+    let ran = common::run_exe_env(&exe, &[&spv.to_string_lossy()], &env);
+    let out = common::text(&ran.stdout);
+    let err = String::from_utf8_lossy(&ran.stderr).into_owned();
+    assert_eq!((ran.status.code(), err.as_str()), (Some(0), ""), "{out}");
+    for scene in ["noon plain", "noon shadows", "morning shadows", "dusk fire fog", "night 2 lamps", "cloud", "rain", "snow", "wet"] {
+        assert!(out.lines().any(|l| l.starts_with(&format!("soft vs cpu {scene}:"))), "{scene} missing: {out}");
+    }
+    assert!(out.contains("soft ok\n"), "{out}");
+    if out.contains("skip: ") {
+        eprintln!("skipped the device half: {}", out.lines().find(|l| l.starts_with("skip: ")).unwrap());
+    } else {
+        assert!(!out.contains("VUID-") && !out.contains("Validation Error") && !out.contains("Validation Warning"), "the validation layer says: {out}");
+        assert!(out.ends_with("lightgpu ok\n"), "{out}");
+        eprintln!("{}", out.lines().filter(|l| l.starts_with("device: ") || l.starts_with("vulkan vs soft") || l.starts_with("1280x720")).collect::<Vec<_>>().join("\n"));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
