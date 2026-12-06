@@ -46,10 +46,18 @@ fn main() {
 
 `fn f() -> T !noalloc !nopanic` (either, or both; with effects: `!fs !noalloc`), and in a function type: `f: |Int| -> Int !noalloc`. A trait method that says it binds every `impl`; a call through `[T: Trait]` or `dyn Trait` takes the bound the trait's method declares. A closure written where a function type has a bound is checked as a bounded function; a function name or a variable given there must have the bound in its own signature or type (`E0514`): as an argument, a struct field, an annotated `let`, an assignment or a result. A bounded function that also declares the effect it forbids (`!alloc`, `!panic`) is `E0515`.
 
+## A block
+
+`noalloc { .. }`, `nopanic { .. }` and `noalloc nopanic { .. }` bound the code inside the braces in a function that is not bounded itself: a frame loop that also prints, a callback body. The block is checked like a bounded function (a proof outside, `for i in 0..xs.len()`, holds inside) and, for `noalloc`, so is the code the optimizer leaves of it and of what it calls. The code around it is free. `return`, `?`, `break` and `continue` leave it as any block; a `defer` inside is part of it. A function with a block is bounded only if its whole body is. The words are names where no `{` follows.
+
+## Through a function type
+
+A private or library function with an effect parameter (`fn fold[U, e](self, init: U, f: |U, T| -> U !e)`) is as bounded as the function values it is given: `xs.fold(0, |a, x| a.wrap_add(x))` is `!nopanic` when the closure is. Under `!noalloc` a function value given in costs nothing, a closure written there is built unless the callee is inlined (`E0511`). A `pub` function says the bound on the parameter's type.
+
 ## What a bounded function may call
 
 - A private function, a method without `pub`, and every function of the library: **inferred** from the body, through recursion. Nothing to write.
-- A `pub` function, a method of a trait, a function value and a method of the library that has no body (an intrinsic): only if the signature or type says it (`E0513`; a fix adds it). Calling a function value takes the bound of its type. `par_map`, tasks, `with` blocks, a `for` over a `Map` or a type of your own, `?` that converts the error through `From`, `print`, text formatting and every `Str`, `List`, `Map` and `Set` method that builds or grows are not bounded.
+- A `pub` function, a method of a trait, a function value and a method of the library that has no body (an intrinsic): only if the signature or type says it (`E0513`; a fix adds it). Calling a function value takes the bound of its type. `par_map`, tasks, `with` blocks, a `for` over a `Map` or a type of your own, `?` that converts the error through `From` or into text, `print`, text formatting and every `Str`, `List`, `Map` and `Set` method that builds or grows are not bounded.
 - The library says it for the part that serves such code: `Buf` and `Array` (`len`, `get`, `at(i, fallback)`, `put(i, x)`, `fill`), `List.len/get/at`, `Opt` and `Res` (`is_some`, `unwrap_or`), `Char` tests, integer and float arithmetic (`min`, `max`, `clamp`, `abs`, `wrap_add`, `wrap_sub`, `wrap_mul`, `to_int_or`, `sqrt_or`), `math` (`sin`, `exp`, `log`, ...) and the `Float`/`F32` methods that call it. `siq api std.core` lists them (`!noalloc !nopanic` after the signature).
 
 ## `!noalloc`: what counts
@@ -84,6 +92,6 @@ A proof holds while the variables in it are not assigned in the function. A libr
 | `E0514` | a function value without the bound where one is wanted | give its signature or type the bound |
 | `E0515` | a bound and the effect it forbids | remove one |
 
-There is no escape hatch: `unsafe` does not switch the check off. Not covered: recursion depth, a closure body passed somewhere that is not a bounded type, an `extern` call (`E0513`), and a block of its own (put it in a function). A closure written where a bounded type is expected is proved as a function of its own.
+There is no escape hatch: `unsafe` does not switch the check off. Not covered: recursion depth, a closure body passed somewhere that is not a bounded type, an `extern` call (`E0513`). A closure written where a bounded type is expected is proved as a function of its own.
 
 On `freestanding` targets (4.1g) every allocation comes from the arena; `!noalloc` is the part of that the compiler can already promise before the build. `!alloc` as a positive effect is still not enforced.
