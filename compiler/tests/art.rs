@@ -84,7 +84,7 @@ fn the_sdf_properties_hold() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `asset_fs.Cache.fetch_cels` (5.12x): baked sprites kept by the digest of what made them, read back bit for bit and faster than the bake.
+/// `asset_fs.Cache.fetch` with `sprite.pack` and `sprite.unpack` (5.12x): baked sprites kept by the digest of what made them, read back bit for bit and faster than the bake.
 #[test]
 fn the_baked_sprite_cache_holds() {
     let dir = package("art-cache-props");

@@ -756,7 +756,7 @@ The two stages that dominate an object (surfel sampling and the light bake, 42 m
 
 A hit reads the file and checks its SHA-256 and every plane's CRC-32 (the 50 to 80 ms is that, the start of the process and the PNG written; the bake is 17 to 42 times that). The key is the SHA-256 of the format, the salt (the hash of the whole library, so a new compiler invalidates it) and the parts the program names (object, level, look, size and the source of `forge.sq`), so changing one object's parameters bakes that object alone.
 
-**The cache of baked sprites (5.12x).** `asset_fs.Cache.fetch_cels(parts, dirs, || sprites)` keeps the cels of what `art.bake` and `art.bake_batch` give, one container for each call (`examples/art/bake_cache`: three props of the camp, 8 directions each through `art.bake_batch`, native, Windows, this machine under load, 2026-12; the key holds the prop, the level and the digest of the source, the salt is the generator's version):
+**The cache of baked sprites (5.12x).** `asset_fs.Cache.fetch(parts, opts, || sprite.pack(sprites))` and `sprite.unpack(asset, dirs)` keep the cels of what `art.bake` and `art.bake_batch` give, one container for each call (`examples/art/bake_cache`: three props of the camp, 8 directions each through `art.bake_batch`, native, Windows, this machine under load, 2026-12; the key holds the prop, the level and the digest of the source, the salt is the generator's version):
 
 | level (spacing, art pixels per metre) | baked and written | from the cache | files |
 |---|---|---|---|
