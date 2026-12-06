@@ -46,7 +46,7 @@ err(_)=>print("cannot listen")
 
 ## Connections
 
-- `ws.connect(url)`, `ws.connect_with(url, o)` with `o=ws.options()` (fields `protocols`, `headers`, `origin`, `timeout`, `max_size`, `fragment`, `tls`, and for servers `origins`, `handshake_ms`). The handshake is checked: status 101, `Upgrade`, `Connection`, `Sec-WebSocket-Accept`, no extension (none is offered), a subprotocol only from the list offered; otherwise `Err(Handshake(why))`. `wss` goes over `std.tls` (system roots; `o.tls` for others).
+- `ws.connect(url)`, `ws.connect_with(url, o)` with `o=ws.options()` (fields `protocols`, `headers`, `origin`, `timeout`, `max_size`, `fragment`, `tls`, and for servers `origins`, `handshake_ms`). The handshake is checked: status 101, `Upgrade`, `Connection`, `Sec-WebSocket-Accept`, no extension (none is offered), a subprotocol only from the list offered; otherwise `Err(Handshake(why))`. `wss` goes over `std.tls` (system roots; `o.tls` for others), opened by `http.open` like `https`.
 - A `Conn` changes, so keep it in a `var`; it is for one task at a time. `c.protocol()` is the subprotocol agreed (`""`: none).
 - `c.recv() -> Res[Msg, Err]` waits (other tasks run) for a whole message: fragments are joined, text is UTF-8 (checked fragment by fragment), `Msg` is `Text(Str)`, `Binary(Bytes)`, `Ping(Bytes)` (the pong is already sent), `Pong(Bytes)`, `Close(code, reason)` (the answer is already sent and the socket closed; 1005 when the peer gave no code). Later calls give `Err(Closed)`, which is also what a vanished peer (end of stream, reset) gives.
 - `c.send_text(s)`, `send_binary(b)`, `ping(b)`, `pong(b)` (control data up to 125 bytes), `send_fragments(binary, parts)` (a message in the frames you cut, the first carries the type), `with_fragment_size(n)` (everything sent is cut into frames of at most `n` bytes). A client masks every frame with a random key, a server never does.
@@ -57,7 +57,40 @@ err(_)=>print("cannot listen")
 
 - `ws.listen(host, port)` or `ws.listen_tls(host, port, identity)` (`wss`); `.with_options(o)` (subprotocols the server speaks, accepted `Origin`s: a request that names another gets 403, one with no `Origin` is let in; `max_size`; `timeout`; `handshake_ms`, 10 s at first, for the request and the TLS handshake of each client).
 - `srv.accept()` gives an upgraded `Conn`: `c.request_path()` (path and query), `c.request_header(name)`, `c.request_headers()`. A request that is not a WebSocket one is answered with an error status (400, 405, 403, 426 with `Sec-WebSocket-Version: 13`) and gives `Err(Handshake(why))`; call `accept` again. `srv.serve(handler)` runs `handler(conn)` in a task per connection until accepting fails (`with_timeout(ms)`); the handler closes its connection. `srv.port()` (port 0 takes a free one), `srv.close()`.
-- `ws.accept(net_conn, o)` and `ws.accept_tls(net_conn, id, o)` upgrade a connection you accepted yourself. `std.http`'s server cannot hand over its socket, so the handshake is written here; a server of both HTTP and WebSocket on one port is not built.
+- `ws.accept(net_conn, o)` and `ws.accept_tls(net_conn, id, o)` upgrade a connection you accepted yourself.
+
+## HTTP and WebSocket on one port
+
+`ws.serve_http(server, o, routes, on_conn)` serves an `http.Server` (`http.listen`, `http.listen_tls`, with `.h2()` if you like): a request with `Upgrade: websocket` goes to `ws.answer(req, o)` (101, or 400, 405, 426, 403 and the connection closed) and, when granted, `on_conn(conn)` runs in the task of the connection; every other request goes to `routes` as with `serve`. It works over TLS, on a connection that has already served requests, and bytes sent right after the request (a first frame, a pipelined request, a body) are kept. `on_conn` checks `conn.request_path()` and closes. The pieces are `http.Server.serve_upgrade(handler, takeover)` (a handler returning `http.switching(headers)`, status 101, hands its connection to `takeover(req, http.Upgraded)`), `ws.is_upgrade(req)`, `ws.answer(req, o)`, `ws.take(req, up, o)`. HTTP/2 has no `Upgrade`: WebSocket over HTTP/2 (RFC 8441) is not spoken, a client uses HTTP/1.1 for it.
+
+```siqod
+use std.http
+use std.ws
+fn site(port:Int)->http.Err!net!async{
+match http.listen("0.0.0.0",port){
+ok(server)=>ws.serve_http(server,ws.options(),|req|{
+if req.path=="/hello"{
+http.reply(200,"hello")
+}else{
+http.reply(404,"not found")
+}
+},|conn|{
+var c=conn
+if c.request_path()=="/chat"{
+match c.recv(){
+ok(ws.Msg.Text(t))=>{
+let _s=c.send_text("you said: {t}")
+}
+_=>{}
+}
+}
+c.abort()
+})
+err(e)=>e
+}
+}
+```
+
 
 ## What is refused
 

@@ -1,8 +1,9 @@
 // WebSocket (RFC 6455) over std.net and std.tls: a client (`ws://` and `wss://` URLs), a server that upgrades the
 // connections it accepts, and the framing as plain functions on bytes (`parse_frame`, `encode_frame`, `assembler`)
 // that never trap and never allocate more than the size limit. No extensions are offered or accepted, so the reserved
-// bits must be 0; the handshake is written here on the connection (`std.http`'s server answers one request and keeps
-// the socket, so it cannot hand it over).
+// bits must be 0. The HTTP exchange that starts a connection is `std.http`'s: its request and response parser reads the
+// head, its client opens the connection (TLS for `wss`), and its server hands a connection over after a 101 so that one
+// port serves HTTP routes and WebSockets (`ws.serve_http`).
 /// Why a WebSocket operation failed.
 @derive(Eq,Show)
 pub enum Err{
@@ -398,44 +399,7 @@ Bytes.of(out)
 pub fn accept_key(key:Str)->Str{
 base64.encode_bytes(ws.sha1((key+ws.GUID).to_bytes()),false)
 }
-// ------------------------------------------------------------------ HTTP heads
-// The lines of a head: the first line and the headers (names as written).
-fn parse_head(head:Str)->Res[(Str,List[(Str,Str)]),Str]{
-let lines=head.split("\r\n")
-if lines.len()>101{
-return err("more than 100 headers")
-}
-var out:List[(Str,Str)]=[]
-for i in 1..lines.len(){
-let line=lines[i]
-if line.contains("\n")or line.contains("\r"){
-return err("a bare line end in a header")
-}
-let at=match line.find(":"){
-some(x)=>x
-none=>return err("the header `{line}` has no colon")
-}
-let name=line[0..at]
-if name==""or name.contains(" ")or name.contains("\t"){
-return err("the header name `{name}` is not a name")
-}
-out.push((name,line[at+1..line.len()].trim()))
-}
-if lines[0].contains("\n")or lines[0].contains("\r"){
-return err("a bare line end in the first line")
-}
-ok((lines[0],out))
-}
-// The first header called `name`.
-fn find_header(headers:List[(Str,Str)],name:Str)->Opt[Str]{
-let want=name.lower()
-for(k,v)in headers{
-if k.lower()==want{
-return some(v)
-}
-}
-none
-}
+// ------------------------------------------------------------------ HTTP headers
 // How many headers are called `name`.
 fn count_header(headers:List[(Str,Str)],name:Str)->Int{
 let want=name.lower()
@@ -493,8 +457,6 @@ priv fragment:Int
 priv limit:Int
 priv sent_close:Bool
 priv dead:Bool
-// When the HTTP head must have arrived, in `task.sys_now` nanoseconds (0: no limit).
-priv head_by:Int
 priv sub:Str
 priv target:Str
 priv headers:List[(Str,Str)]
@@ -506,8 +468,17 @@ tls.Err.Net(n)=>ws.Err.Net(n)
 _=>ws.Err.Tls(e)
 }
 }
+// What a failed HTTP exchange is for a WebSocket: the socket's or TLS's failure as it is, a peer that did not speak HTTP as a handshake failure.
+fn from_http(e:http.Err)->ws.Err{
+match e{
+http.Err.Net(n)=>ws.Err.Net(n)
+http.Err.Tls(t)=>ws.from_tls(t)
+http.Err.Url(u)=>ws.Err.Url(u)
+http.Err.Bad(why)=>ws.Err.Handshake(why)
+}
+}
 fn new_conn(c:net.Conn,t:Opt[tls.Conn],server:Bool,o:ws.Options)->ws.Conn{
-ws.Conn{c:c,t:t,buf:Bytes.of([]),pos:0,server:server,asm:ws.assembler(o.max_size),max:o.max_size,fragment:o.fragment,limit:o.timeout,sent_close:false,dead:false,head_by:0,sub:"",target:"",headers:[]}
+ws.Conn{c:c,t:t,buf:Bytes.of([]),pos:0,server:server,asm:ws.assembler(o.max_size),max:o.max_size,fragment:o.fragment,limit:o.timeout,sent_close:false,dead:false,sub:"",target:"",headers:[]}
 }
 impl ws.Conn{
 /// The subprotocol that was agreed (`""`: none).
@@ -523,7 +494,7 @@ self.headers
 }
 /// A header of the request (any case of the name), the first one.
 pub fn request_header(self,name:Str)->Opt[Str]{
-ws.find_header(self.headers,name)
+http.find_header(self.headers,name)
 }
 /// Whether the connection is closed (the close handshake ended or `recv` failed).
 pub fn is_closed(self)->Bool{
@@ -618,36 +589,6 @@ self.buf=Bytes.join_all(parts)
 self.pos=0
 return err(e)
 }
-}
-}
-}
-// The HTTP head up to the empty line (not included).
-fn read_head(mut self)->Res[Str,ws.Err]!net{
-let end="\r\n\r\n".to_bytes()
-loop{
-let n=self.buf.len()-self.pos
-match self.buf[self.pos..self.buf.len()].find(end,0){
-some(i)=>{
-if i>16384{
-return err(ws.Err.Handshake("the HTTP head is longer than 16 KiB"))
-}
-let text=self.buf[self.pos..self.pos+i].text()
-self.pos+=i+4
-return match text{
-some(t)=>ok(t)
-none=>err(ws.Err.Handshake("the HTTP head is not UTF-8"))
-}
-}
-none=>{}
-}
-if n>16384{
-return err(ws.Err.Handshake("the HTTP head is longer than 16 KiB"))
-}
-if self.head_by>0 and task.sys_now()>self.head_by{
-return err(ws.Err.Handshake("the HTTP head did not arrive in time"))
-}
-if not self.fill(n+1)?{
-return err(ws.Err.Handshake("the connection closed inside the HTTP head"))
 }
 }
 }
@@ -935,34 +876,25 @@ if u.host==""or not ws.clean(u.host)or not ws.clean(u.target()){
 return err(ws.Err.Url("no host, or a target with a line end"))
 }
 let host=if u.port==(if secure{443}else{80}){u.authority()}else{"{u.authority()}:{u.port}"}
-let conn=net.connect_within(u.host,u.port,o.timeout)?.with_timeout(o.timeout)
-var t:Opt[tls.Conn]=none
-if secure and not conn.faked(){
 var to=o.tls
-if to.alpn.is_empty(){
-to.alpn=["http/1.1"]
+var up=match http.open(u.host,u.port,secure,o.timeout,mut to,["http/1.1"]){
+ok(x)=>x
+err(e)=>return err(ws.from_http(e))
 }
-match tls.client(conn,u.host,to){
-ok(x)=>{
-t=some(x)
-}
+let sub=match ws.client_handshake(mut up,host,u.target(),o){
+ok(x)=>x
 err(e)=>{
-conn.close()
-return err(ws.Err.Tls(e))
+up.close()
+return err(e)
 }
 }
+var w=ws.new_conn(up.conn(),up.tls(),false,o)
+w.buf=up.pending()
+w.sub=sub
+ok(w)
 }
-var w=ws.new_conn(conn,t,false,o)
-match w.client_handshake(host,u.target(),o){
-ok(_)=>ok(w)
-err(e)=>{
-w.finish()
-err(e)
-}
-}
-}
-impl ws.Conn{
-fn client_handshake(mut self,host:Str,target:Str,o:ws.Options)->Res[(),ws.Err]!net{
+// The request that asks for a WebSocket, sent and answered through std.http's connection; the subprotocol that was agreed.
+fn client_handshake(mut up:http.Upgraded,host:Str,target:Str,o:ws.Options)->Res[Str,ws.Err]!net{
 let key=base64.encode_bytes(net.sys_random(16),false)
 var lines=["GET {target} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n"]
 if not o.protocols.is_empty(){
@@ -975,35 +907,35 @@ for(k,v)in o.headers{
 lines.push("{k}: {v}\r\n")
 }
 lines.push("\r\n")
-self.write_raw(Str.join_all(lines).to_bytes())?
-let head=self.read_head()?
-let(first,headers)=match ws.parse_head(head){
-ok(x)=>x
-err(why)=>return err(ws.Err.Handshake(why))
+match up.write_bytes(Str.join_all(lines).to_bytes()){
+ok(_)=>{}
+err(e)=>return err(ws.from_http(e))
 }
-let words=first.split(" ")
-if words.len()<2 or words[0]!="HTTP/1.1"{
-return err(ws.Err.Handshake("the answer `{first}` is not HTTP/1.1"))
+let head=match up.read_head(){
+ok(h)=>h
+err(e)=>return err(ws.from_http(e))
 }
-if words[1]!="101"{
-return err(ws.Err.Handshake("the server answered `{first}`, not 101"))
+if head.version!="HTTP/1.1"{
+return err(ws.Err.Handshake("the answer `{head.line}` is not HTTP/1.1"))
 }
+if head.status!=101{
+return err(ws.Err.Handshake("the server answered `{head.line}`, not 101"))
+}
+let headers=head.headers
 if not ws.items(headers,"Upgrade",true).contains("websocket")or not ws.items(headers,"Connection",true).contains("upgrade"){
 return err(ws.Err.Handshake("the answer does not say Upgrade: websocket"))
 }
-if ws.count_header(headers,"Sec-WebSocket-Accept")!=1 or ws.find_header(headers,"Sec-WebSocket-Accept").unwrap_or("")!=ws.accept_key(key){
+if ws.count_header(headers,"Sec-WebSocket-Accept")!=1 or http.find_header(headers,"Sec-WebSocket-Accept").unwrap_or("")!=ws.accept_key(key){
 return err(ws.Err.Handshake("Sec-WebSocket-Accept is missing or wrong"))
 }
 if ws.count_header(headers,"Sec-WebSocket-Extensions")>0{
 return err(ws.Err.Handshake("the server chose an extension that was not offered"))
 }
-let sub=ws.find_header(headers,"Sec-WebSocket-Protocol").unwrap_or("")
+let sub=http.find_header(headers,"Sec-WebSocket-Protocol").unwrap_or("")
 if sub!=""and not o.protocols.contains(sub){
 return err(ws.Err.Handshake("the server chose the subprotocol `{sub}`, which was not offered"))
 }
-self.sub=sub
-ok(())
-}
+ok(sub)
 }
 // ------------------------------------------------------------------ server
 /// Takes the HTTP request on `c` (nothing read from it yet) and, when it asks for a WebSocket, answers it and returns the
@@ -1017,93 +949,120 @@ ws.upgrade(c,some(id),o)
 }
 fn upgrade(c:net.Conn,id:Opt[tls.Identity],o:ws.Options)->Res[ws.Conn,ws.Err]!net{
 let quick=c.with_timeout(o.handshake_ms)
-var t:Opt[tls.Conn]=none
-match id{
-some(i)=>{
-match tls.accept(quick,i){
-ok(x)=>{
-t=some(x)
-}
-err(e)=>{
-c.close()
-return err(ws.Err.Tls(e))
-}
-}
-}
-none=>{}
-}
-var w=ws.new_conn(quick,t,true,o)
-w.head_by=task.sys_now()+o.handshake_ms*1000000
-match w.server_handshake(o){
-ok(_)=>{
-w.set_limit(o.timeout)
-ok(w)
-}
-err(e)=>{
-w.finish()
-err(e)
-}
-}
-}
-impl ws.Conn{
-fn refuse(mut self,status:Str,why:Str,extra:Str)->Res[(),ws.Err]!net{
-let body=why+"\n"
-let _w=self.write_raw("HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {body.byte_len()}\r\nConnection: close\r\n{extra}\r\n{body}".to_bytes())
-err(ws.Err.Handshake(why))
-}
-fn server_handshake(mut self,o:ws.Options)->Res[(),ws.Err]!net{
-let head=match self.read_head(){
-ok(h)=>h
-err(ws.Err.Handshake(why))=>return self.refuse("400 Bad Request",why,"")
-err(e)=>return err(e)
-}
-let(first,headers)=match ws.parse_head(head){
+let(req,taken)=match http.read_request(quick,id,o.handshake_ms){
 ok(x)=>x
-err(why)=>return self.refuse("400 Bad Request",why,"")
+err(e)=>return err(ws.from_http(e))
 }
-let words=first.split(" ")
-if words.len()!=3 or words[2]!="HTTP/1.1"{
-return self.refuse("400 Bad Request","the request line `{first}` is not `GET target HTTP/1.1`","")
+var up=taken
+match ws.judge(req,up.version(),up.request_line(),o){
+ok(g)=>{
+match up.send(ws.granted(g)){
+ok(_)=>ok(ws.take(req,up,o))
+err(e)=>{
+up.close()
+err(ws.from_http(e))
 }
-if words[0]!="GET"{
-return self.refuse("405 Method Not Allowed","WebSocket needs GET","Allow: GET\r\n")
+}
+}
+err(r)=>{
+let _w=up.send(ws.refusal(r))
+up.close()
+err(ws.Err.Handshake(r.why))
+}
+}
+}
+// What a request for a WebSocket was granted: its key and the subprotocol that is answered.
+struct Grant{
+key:Str
+pick:Str
+}
+// What a request was refused with.
+struct Refusal{
+status:Int
+why:Str
+extra:List[(Str,Str)]
+}
+fn granted(g:ws.Grant)->http.Response{
+http.switching([("Upgrade","websocket"),("Connection","Upgrade"),("Sec-WebSocket-Accept",ws.accept_key(g.key))]+(if g.pick==""{[]}else{[("Sec-WebSocket-Protocol",g.pick)]}))
+}
+fn refusal(r:ws.Refusal)->http.Response{
+http.Response{status:r.status,headers:[("Content-Type","text/plain"),("Connection","close")]+r.extra,body:(r.why+"\n").to_bytes()}
+}
+// The first subprotocol the client offers that the options accept.
+fn pick(req:http.Request,o:ws.Options)->Str{
+for p in ws.items(req.headers,"Sec-WebSocket-Protocol",false){
+if o.protocols.contains(p){
+return p
+}
+}
+""
+}
+// Whether the request is one for a WebSocket and, when it is, whether it is a good one.
+fn judge(req:http.Request,version:Str,line:Str,o:ws.Options)->Res[ws.Grant,ws.Refusal]{
+let headers=req.headers
+if version!="HTTP/1.1"{
+return err(ws.Refusal{status:400,why:"the request line `{line}` is not `GET target HTTP/1.1`",extra:[]})
+}
+if req.method!="GET"{
+return err(ws.Refusal{status:405,why:"WebSocket needs GET",extra:[("Allow","GET")]})
 }
 if not ws.items(headers,"Upgrade",true).contains("websocket")or not ws.items(headers,"Connection",true).contains("upgrade"){
-return self.refuse("400 Bad Request","not a WebSocket request: Upgrade: websocket and Connection: Upgrade are needed","")
+return err(ws.Refusal{status:400,why:"not a WebSocket request: Upgrade: websocket and Connection: Upgrade are needed",extra:[]})
 }
-if ws.count_header(headers,"Sec-WebSocket-Version")!=1 or ws.find_header(headers,"Sec-WebSocket-Version").unwrap_or("")!="13"{
-return self.refuse("426 Upgrade Required","only WebSocket version 13 is spoken","Sec-WebSocket-Version: 13\r\n")
+if ws.count_header(headers,"Sec-WebSocket-Version")!=1 or http.find_header(headers,"Sec-WebSocket-Version").unwrap_or("")!="13"{
+return err(ws.Refusal{status:426,why:"only WebSocket version 13 is spoken",extra:[("Sec-WebSocket-Version","13")]})
 }
-let key=ws.find_header(headers,"Sec-WebSocket-Key").unwrap_or("")
+let key=http.find_header(headers,"Sec-WebSocket-Key").unwrap_or("")
 let raw=base64.decode_bytes(key)
 let good=ws.count_header(headers,"Sec-WebSocket-Key")==1 and(match raw{
 ok(b)=>b.len()==16
 err(_)=>false
 })
 if not good{
-return self.refuse("400 Bad Request","Sec-WebSocket-Key is missing or is not 16 bytes in base 64","")
+return err(ws.Refusal{status:400,why:"Sec-WebSocket-Key is missing or is not 16 bytes in base 64",extra:[]})
 }
-match ws.find_header(headers,"Origin"){
+match http.find_header(headers,"Origin"){
 some(origin)=>{
 if not o.origins.is_empty()and not o.origins.contains(origin){
-return self.refuse("403 Forbidden","the origin `{origin}` is not accepted","")
+return err(ws.Refusal{status:403,why:"the origin `{origin}` is not accepted",extra:[]})
 }
 }
 none=>{}
 }
-var pick=""
-for p in ws.items(headers,"Sec-WebSocket-Protocol",false){
-if pick==""and o.protocols.contains(p){
-pick=p
+ok(ws.Grant{key:key,pick:ws.pick(req,o)})
+}
+/// Whether `req` asks to switch to a WebSocket (it names `Upgrade: websocket`); `answer` then says yes or why not.
+pub fn is_upgrade(req:http.Request)->Bool{
+ws.items(req.headers,"Upgrade",true).contains("websocket")
+}
+/// The response to a request for a WebSocket, to return from a handler of `http.Server.serve_upgrade`: 101 when the request is a good one (the server then sends it and hands the connection over: `take`), else the error status (400, 405, 426, or 403 for an origin that `o.origins` does not name), with the connection closed after it.
+pub fn answer(req:http.Request,o:ws.Options)->http.Response{
+match ws.judge(req,"HTTP/1.1","",o){
+ok(g)=>ws.granted(g)
+err(r)=>ws.refusal(r)
 }
 }
-let answer="HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {ws.accept_key(key)}\r\n{if pick==""{""}else{"Sec-WebSocket-Protocol: {pick}\r\n"}}\r\n"
-self.write_raw(answer.to_bytes())?
-self.sub=pick
-self.target=words[1]
-self.headers=headers
-ok(())
+/// The connection of a request that `answer` said yes to, once the 101 is sent (`http.Server.serve_upgrade` hands over `req` and the connection).
+pub fn take(req:http.Request,up:http.Upgraded,o:ws.Options)->ws.Conn{
+var w=ws.new_conn(up.conn(),up.tls(),true,o)
+w.buf=up.pending()
+w.sub=ws.pick(req,o)
+w.target=if req.query==""{req.path}else{"{req.path}?{req.query}"}
+w.headers=req.headers
+w.set_limit(o.timeout)
+w
 }
+/// Serves HTTP and WebSocket on the port of `server` (`http.listen`, `listen_tls`, with `h2()` if it should): a request that asks for a WebSocket (`is_upgrade`) is answered by `answer` and, when it is granted, `on_conn` runs with the connection in the task of the connection; any other request is answered by `routes`. It works on a connection that has served other requests, on TLS, and bytes the client sent after the request are not lost. `on_conn` looks at `request_path` and `request_header` and closes the connection (`close` or `abort`); a path that is no WebSocket is closed with `close(1008,"")`. Runs until accepting fails, as `http.Server.serve`.
+pub fn serve_http[e](server:http.Server,o:ws.Options,routes:|http.Request|->http.Response!e,on_conn:|ws.Conn|->()!e)->http.Err!net!async!e{
+server.serve_upgrade(|req|{
+if ws.is_upgrade(req){
+ws.answer(req,o)
+}else{
+routes(req)
+}
+},|req,up|{
+on_conn(ws.take(req,up,o))
+})
 }
 /// A listening WebSocket server.
 pub struct Server{

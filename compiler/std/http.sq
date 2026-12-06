@@ -188,40 +188,28 @@ err(e)
 }
 // A new connection to the server of `u`: TLS for `https`, and whether the talk on it is HTTP/2 (agreed by ALPN, or prior knowledge on `http` with `Only`).
 fn dial(mut self,u:url.Url,secure:Bool)->Res[(http.Stream,Bool),http.Err]!net{
-let conn=net.connect_within(u.host,u.port,self.timeout)?.with_timeout(self.timeout)
-var c=http.Stream{c:conn,t:none}
-// A connection of a network for tests (`net.fake`) carries plain text.
-if secure and not conn.faked(){
-if self.tls_options.verify and self.tls_options.roots.is_empty(){
-self.tls_options.roots=tls.system_roots()
-}
-var o=self.tls_options
-if o.alpn.is_empty(){
-o.alpn=match self.h2{
+let alpn=match self.h2{
 http.H2Mode.Off=>["http/1.1"]
 http.H2Mode.Only=>["h2"]
 http.H2Mode.Auto=>["h2","http/1.1"]
 }
-}
-match tls.client(conn,u.host,o){
-ok(t)=>{
-c.t=some(t)
-if t.protocol()=="h2"{
+let up=http.open(u.host,u.port,secure,self.timeout,mut self.tls_options,alpn)?
+let conn=up.conn()
+let t=up.tls()
+let c=http.Stream{c:conn,t:t}
+match t{
+some(x)=>{
+if x.protocol()=="h2"{
 return ok((c,true))
 }
 if self.h2==http.H2Mode.Only{
 conn.close()
 return err(http.Err.Bad("the server did not choose h2"))
 }
+ok((c,false))
 }
-err(e)=>{
-conn.close()
-return err(http.Err.Tls(e))
+none=>ok((c,self.h2==http.H2Mode.Only and not secure))
 }
-}
-return ok((c,false))
-}
-ok((c,self.h2==http.H2Mode.Only and not secure))
 }
 fn conn_at(self,key:Str)->Int{
 for i in 0..self.conns.len(){
@@ -392,7 +380,7 @@ Bytes.join_all([start,"{body.len().hex()}\r\n".to_bytes(),body,"\r\n0\r\n\r\n".t
 // another request.
 fn exchange(mut c:http.Stream,message:Bytes,head_only:Bool)->Res[(http.Response,Bool),http.Err]!net{
 c.write_bytes(message)?
-var r=http.Reader{c:c,buf:Bytes.of([]),pos:0}
+var r=http.reader(c)
 let res=http.response(mut r,head_only)
 c=r.c
 res
@@ -403,23 +391,11 @@ fn response(mut r:http.Reader,head_only:Bool)->Res[(http.Response,Bool),http.Err
 if not r.more()?{
 return err(http.Err.Net(net.Err.Reset))
 }
-// Interim responses (`100 Continue`) come before the response.
-loop{
-let line=r.line()?
-let words=line.split(" ")
-if words.len()<2 or not words[0].starts_with("HTTP/1.")or words[1].len()!=3 or not words[1].chars().all(_.is_digit()){
-return err(http.Err.Bad("status line `{line}`"))
-}
-let status=words[1].int()
-let headers=r.headers()?
-if status>=100 and status<200 and status!=101{
-continue
-}
+let(_line,version,status,headers)=r.status_head()?
 let bodiless=head_only or status==204 or status==304 or(status>=100 and status<200)
 let(body,framed)=if bodiless{(Bytes.of([]),true)}else{r.body(headers,true)?}
-let again=framed and words[0]=="HTTP/1.1"and not http.says_close(headers)
-return ok((http.Response{status:status,headers:headers,body:body},again))
-}
+let again=framed and version=="HTTP/1.1"and not http.says_close(headers)
+ok((http.Response{status:status,headers:headers,body:body},again))
 }
 fn says_close(headers:List[(Str,Str)])->Bool{
 http.find_header(headers,"Connection").unwrap_or("").lower().contains("close")
@@ -471,11 +447,18 @@ http.Server{l:self.l,id:self.id,h2on:self.h2on,h2o:o}
 /// connection fails; then waits for the connections being answered. Connections stay open between
 /// requests unless the client asks otherwise.
 pub fn serve[e](self,handler:|http.Request|->http.Response!e)->http.Err!net!async!e{
+self.serve_upgrade(handler,|_r,u|{
+var x=u
+x.close()
+})
+}
+/// `serve`, where a handler may also hand its connection over: a handler that returns a response with status 101 (`http.switching`) has the response sent as its head (no body) and then `takeover` is called with the request and the connection, in the task of the connection; it must close it (`Upgraded.close`). That is how a WebSocket (`ws.serve_http`) is served on the port of an HTTP server, over TLS as well, after any number of requests on the connection. Bytes the client sent after the request are in `Upgraded.pending`. A 101 on an HTTP/1.0 request is answered with 400, one on an HTTP/2 stream with 500.
+pub fn serve_upgrade[e](self,handler:|http.Request|->http.Response!e,takeover:|http.Request,http.Upgraded|->()!e)->http.Err!net!async!e{
 task.scope(|s|{
 loop{
 match self.l.accept(){
 ok(c)=>{
-s.spawn(||http.answer_all(c,self.id,self.h2on,self.h2o,handler))
+s.spawn(||http.answer_all(c,self.id,self.h2on,self.h2o,handler,takeover))
 }
 err(e)=>return http.Err.Net(e)
 }
@@ -492,7 +475,7 @@ c.close()
 return err(e)
 }
 }
-var r=http.Reader{c:st,buf:Bytes.of([]),pos:0}
+var r=http.reader(st)
 if self.h2on{
 let chose=match st.t{
 some(t)=>t.protocol()=="h2"
@@ -506,8 +489,14 @@ http.h2_serve(r.c,r.buf[r.pos..r.buf.len()],self.h2o,handler,1)
 return ok(())
 }
 }
-let res=http.answer(mut r,handler,false)
-r.c.close()
+let res=http.answer(mut r,handler,|_r,u|{
+var x=u
+x.close()
+},false)
+match res{
+ok(2)=>{}
+_=>r.c.close()
+}
 match res{
 ok(_)=>ok(())
 err(e)=>err(e)
@@ -517,8 +506,129 @@ pub fn close(self)!net{
 self.l.close()
 }
 }
+/// A response that switches protocols (status 101) with these headers: what a handler of `serve_upgrade` returns to take its connection over.
+pub fn switching(headers:List[(Str,Str)])->http.Response{
+http.Response{status:101,headers:headers,body:Bytes.of([])}
+}
+/// A connection that was taken out of HTTP: for a protocol that goes on over it (WebSocket). `serve_upgrade` hands one to its `takeover` closure after sending the 101; `read_request` returns one at once. The task that has it reads and writes it, and closes it.
+pub struct Upgraded{
+priv st:http.Stream
+priv rest:Bytes
+priv version:Str
+priv line:Str
+}
+impl http.Upgraded{
+/// The socket.
+pub fn conn(self)->net.Conn{
+self.st.c
+}
+/// The TLS connection over the socket (`none` on a plain one): read and write it, and not the socket.
+pub fn tls(self)->Opt[tls.Conn]{
+self.st.t
+}
+/// The bytes the client sent after the request that were read already (a first frame, or a pipelined request): they come before anything read from the connection now.
+pub fn pending(self)->Bytes{
+self.rest
+}
+/// The HTTP version of the request (`HTTP/1.1`).
+pub fn version(self)->Str{
+self.version
+}
+/// The request line as it was sent.
+pub fn request_line(self)->Str{
+self.line
+}
+/// Sends a response (head, then the body unless the status has none) as a server would, without closing.
+pub fn send(mut self,resp:http.Response)->Res[(),http.Err]!net{
+let bodiless=resp.status==204 or resp.status==304 or(resp.status>=100 and resp.status<200)
+self.st.write_bytes(http.encode(["HTTP/1.1 {resp.status} {http.reason(resp.status)}\r\n"],resp.headers,if bodiless{Bytes.of([])}else{resp.body},not bodiless,false))
+}
+/// Closes the connection.
+pub fn close(mut self)!net{
+self.st.close()
+}
+}
+/// Reads the first request off an accepted connection (TLS with the certificate of `id` when there is one) and keeps the connection, for a server that answers it itself (`ws.accept`). The head may be 16 KiB, with 100 headers, and has `head_ms` milliseconds to arrive (0: no limit). A head that is not a request is answered with 400 and the connection is closed (every error closes it).
+pub fn read_request(c:net.Conn,id:Opt[tls.Identity],head_ms:Int)->Res[(http.Request,http.Upgraded),http.Err]!net{
+let st=match http.stream_in(c,id){
+ok(st)=>st
+err(e)=>{
+c.close()
+return err(e)
+}
+}
+var r=http.reader(st)
+r.limit=16388
+r.maxh=100
+if head_ms>0{
+r.by=task.sys_now()+head_ms*1000000
+}
+match http.request(mut r){
+ok((req,version,line))=>ok((req,http.Upgraded{st:r.c,rest:r.buf[r.pos..r.buf.len()],version:version,line:line}))
+err(e)=>{
+match e{
+http.Err.Bad(why)=>{
+let body=why+"\n"
+let _w=r.c.write("HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: {body.byte_len()}\r\nConnection: close\r\n\r\n{body}")
+}
+_=>{}
+}
+r.c.close()
+err(e)
+}
+}
+}
+/// The head of a response.
+pub struct Head{
+/// The status line as it was sent.
+pub line:Str
+/// `HTTP/1.1` or another `HTTP/1.x`.
+pub version:Str
+pub status:Int
+pub headers:List[(Str,Str)]
+}
+impl http.Upgraded{
+/// Sends bytes (a request head the caller wrote, as a client does).
+pub fn write_bytes(mut self,data:Bytes)->Res[(),http.Err]!net{
+self.st.write_bytes(data)
+}
+/// Reads the head of the next response: 16 KiB at most, 100 headers; interim responses are skipped. What was read after it is `pending`. For a client that goes on over the connection after a 101 (`ws.connect`).
+pub fn read_head(mut self)->Res[http.Head,http.Err]!net{
+var r=http.reader(self.st)
+r.buf=self.rest
+r.limit=16388
+r.maxh=100
+let got=r.status_head()
+self.st=r.c
+self.rest=r.buf[r.pos..r.buf.len()]
+let(line,version,status,headers)=got?
+ok(http.Head{line:line,version:version,status:status,headers:headers})
+}
+}
+/// A connection to `host:port` for a client that talks over it itself (`ws.connect`): TLS for `secure` (ALPN `alpn` unless `o` names some; `o` gets the system's roots when it checks certificates and names none, so later calls need not read them again). Connecting and reading take `timeout` milliseconds at most (0: no limit). `write_bytes` and `read_head` of the result send a request and read the answer.
+pub fn open(host:Str,port:Int,secure:Bool,timeout:Int,mut o:tls.Options,alpn:List[Str])->Res[http.Upgraded,http.Err]!net{
+let conn=net.connect_within(host,port,timeout)?.with_timeout(timeout)
+// A connection of a network for tests (`net.fake`) carries plain text.
+if secure and not conn.faked(){
+if o.verify and o.roots.is_empty(){
+o.roots=tls.system_roots()
+}
+var x=o
+if x.alpn.is_empty(){
+x.alpn=alpn
+}
+match tls.client(conn,host,x){
+ok(t)=>return ok(http.Upgraded{st:http.Stream{c:conn,t:some(t)},rest:Bytes.of([]),version:"",line:""})
+err(e)=>{
+conn.close()
+return err(http.Err.Tls(e))
+}
+}
+}
+ok(http.Upgraded{st:http.Stream{c:conn,t:none},rest:Bytes.of([]),version:"",line:""})
+}
 // The requests of one connection, answered until the client closes it or asks to.
-fn answer_all[e](c:net.Conn,id:Opt[tls.Identity],h2on:Bool,h2o:h2.Options,handler:|http.Request|->http.Response!e)!net!e{
+fn answer_all[e](c:net.Conn,id:Opt[tls.Identity],h2on:Bool,h2o:h2.Options,handler:|http.Request|->http.Response!e,takeover:|http.Request,http.Upgraded|->()!e)!net!e{
 let st=match http.stream_in(c.with_timeout(http.IDLE),id){
 ok(st)=>st
 err(_)=>{
@@ -526,7 +636,7 @@ c.close()
 return
 }
 }
-var r=http.Reader{c:st,buf:Bytes.of([]),pos:0}
+var r=http.reader(st)
 if h2on{
 let chose=match st.t{
 some(t)=>t.protocol()=="h2"
@@ -545,8 +655,9 @@ match r.more(){
 ok(true)=>{}
 _=>break
 }
-match http.answer(mut r,handler,true){
-ok(true)=>{}
+match http.answer(mut r,handler,takeover,true){
+ok(1)=>{}
+ok(2)=>return
 _=>break
 }
 }
@@ -601,8 +712,9 @@ none=>self.c.close()
 }
 }
 // Reads a request and answers it: whether the connection stays open (only when `keep`).
-fn answer[e](mut r:http.Reader,handler:|http.Request|->http.Response!e,keep:Bool)->Res[Bool,http.Err]!net!e{
-let(req,version)=match http.request(mut r){
+// 0: the connection ends, 1: it stays open for the next request, 2: the handler took it over.
+fn answer[e](mut r:http.Reader,handler:|http.Request|->http.Response!e,takeover:|http.Request,http.Upgraded|->()!e,keep:Bool)->Res[Int,http.Err]!net!e{
+let(req,version,line)=match http.request(mut r){
 ok(got)=>got
 err(e)=>{
 let _=r.c.write("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
@@ -610,6 +722,15 @@ return err(e)
 }
 }
 let resp=handler(req)
+if resp.status==101{
+if version!="HTTP/1.1"{
+let _=r.c.write("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+return ok(0)
+}
+r.c.write_bytes(http.encode(["HTTP/1.1 101 Switching Protocols\r\n"],resp.headers,Bytes.of([]),false,false))?
+takeover(req,http.Upgraded{st:r.c,rest:r.buf[r.pos..r.buf.len()],version:version,line:line})
+return ok(2)
+}
 let open=keep and version=="HTTP/1.1"and not http.says_close(req.headers)and not http.says_close(resp.headers)
 var head=["HTTP/1.1 {resp.status} {http.reason(resp.status)}\r\n"]
 if not open{
@@ -617,10 +738,10 @@ head.push("Connection: close\r\n")
 }
 let bodiless=resp.status==204 or resp.status==304 or(resp.status>=100 and resp.status<200)
 r.c.write_bytes(http.encode(head,resp.headers,resp.body,not bodiless,req.method=="HEAD"))?
-ok(open)
+ok(if open{1}else{0})
 }
-// The next request and its HTTP version.
-fn request(mut r:http.Reader)->Res[(http.Request,Str),http.Err]!net{
+// The next request, its HTTP version and its request line.
+fn request(mut r:http.Reader)->Res[(http.Request,Str,Str),http.Err]!net{
 let line=r.line()?
 let words=line.split(" ")
 if words.len()!=3 or not words[2].starts_with("HTTP/1."){
@@ -636,9 +757,10 @@ let(path,query)=match target.find("?"){
 some(i)=>(target[0..i],target[i+1..target.len()])
 none=>(target,"")
 }
-ok((http.Request{method:words[0],path:path,query:query,headers:headers,body:body},words[2]))
+ok((http.Request{method:words[0],path:path,query:query,headers:headers,body:body},words[2],line))
 }
-fn find_header(headers:List[(Str,Str)],name:Str)->Opt[Str]{
+/// The first header called `name` in a list of headers, in any case.
+pub fn find_header(headers:List[(Str,Str)],name:Str)->Opt[Str]{
 let want=name.lower()
 for(k,v)in headers{
 if k.lower()==want{
@@ -688,6 +810,7 @@ if b[i..i+len].text().is_some(){len}else{0}
 fn reason(status:Int)->Str{
 match status{
 100=>"Continue"
+101=>"Switching Protocols"
 200=>"OK"
 201=>"Created"
 204=>"No Content"
@@ -699,6 +822,7 @@ match status{
 403=>"Forbidden"
 404=>"Not Found"
 405=>"Method Not Allowed"
+426=>"Upgrade Required"
 500=>"Internal Server Error"
 501=>"Not Implemented"
 503=>"Service Unavailable"
@@ -710,6 +834,14 @@ struct Reader{
 c:http.Stream
 buf:Bytes
 pos:Int
+// A limit on the bytes of a head (0: none), on its headers (0: 200), and when it must have arrived (`task.sys_now` nanoseconds, 0: no limit); `used` counts the bytes of the head so far.
+limit:Int
+maxh:Int
+by:Int
+used:Int
+}
+fn reader(c:http.Stream)->http.Reader{
+http.Reader{c:c,buf:Bytes.of([]),pos:0,limit:0,maxh:0,by:0,used:0}
 }
 impl http.Reader{
 // Reads more into the buffer; false at the end of the stream.
@@ -742,6 +874,10 @@ let line=match self.buf[self.pos..end].text(){
 some(t)=>t
 none=>return err(http.Err.Bad("a line that is not UTF-8"))
 }
+self.used+=i+1-self.pos
+if self.limit>0 and self.used>self.limit{
+return err(http.Err.Bad("the HTTP head is longer than 16 KiB"))
+}
 self.pos=i+1
 return ok(line)
 }
@@ -750,10 +886,32 @@ i+=1
 if n-self.pos>65536{
 return err(http.Err.Bad("a line longer than 64 KiB"))
 }
+if self.limit>0 and self.used+n-self.pos>self.limit{
+return err(http.Err.Bad("the HTTP head is longer than 16 KiB"))
+}
+if self.by>0 and task.sys_now()>self.by{
+return err(http.Err.Bad("the HTTP head did not arrive in time"))
+}
 from=n-self.pos
 if not self.fill()?{
-return err(http.Err.Bad("the connection closed in the middle of a line"))
+return err(http.Err.Bad(if self.limit>0{"the connection closed inside the HTTP head"}else{"the connection closed in the middle of a line"}))
 }
+}
+}
+// The status line, its version, its status and the headers of the next response; interim responses (`100 Continue`) come before it and are skipped.
+fn status_head(mut self)->Res[(Str,Str,Int,List[(Str,Str)]),http.Err]!net{
+loop{
+let line=self.line()?
+let words=line.split(" ")
+if words.len()<2 or not words[0].starts_with("HTTP/1.")or words[1].len()!=3 or not words[1].chars().all(_.is_digit()){
+return err(http.Err.Bad("status line `{line}`"))
+}
+let status=words[1].int()
+let headers=self.headers()?
+if status>=100 and status<200 and status!=101{
+continue
+}
+return ok((line,words[0],status,headers))
 }
 }
 fn headers(mut self)->Res[List[(Str,Str)],http.Err]!net{
@@ -761,14 +919,22 @@ var out:List[(Str,Str)]=[]
 loop{
 let line=self.line()?
 if line==""{
+self.used=0
 return ok(out)
 }
 match line.find(":"){
-some(i)=>out.push((line[0..i].trim(),line[i+1..line.len()].trim()))
-none=>return err(http.Err.Bad("header `{line}`"))
+some(i)=>{
+let name=line[0..i]
+if name==""or name.contains(" ")or name.contains("	"){
+return err(http.Err.Bad("the header name `{name}` is not a name"))
 }
-if out.len()>200{
-return err(http.Err.Bad("more than 200 headers"))
+out.push((name,line[i+1..line.len()].trim()))
+}
+none=>return err(http.Err.Bad("the header `{line}` has no colon"))
+}
+let cap=if self.maxh>0{self.maxh}else{200}
+if out.len()>cap{
+return err(http.Err.Bad("more than {cap} headers"))
 }
 }
 }
@@ -1139,7 +1305,9 @@ none=>(target,"")
 http.Request{method:method,path:path,query:query,headers:headers,body:body}
 }
 // Queues the answer for a stream.
-fn h2_reply(mut core:h2.Core,sid:Int,resp:http.Response,head_only:Bool){
+fn h2_reply(mut core:h2.Core,sid:Int,answer:http.Response,head_only:Bool){
+// HTTP/2 has no 101: a handler that switches protocols gets an error here.
+let resp=if answer.status==101{http.reply(500,"HTTP/2 cannot switch protocols")}else{answer}
 var fields=[(":status","{resp.status}")]
 var sized=false
 for(k,v)in resp.headers{

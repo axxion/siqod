@@ -222,6 +222,56 @@ fn server_run(py: &str, dir: &Path, how: &How, tls: bool, node_client: Option<&s
     (common::text(out.as_bytes()), peer_out)
 }
 
+/// The one-port server (`hws`: HTTP routes and WebSocket on one `http.Server`) against `tools/hpeer.py` (or node's `fetch` and `WebSocket`): (what the server printed, what the client printed). The client ends the server with a request for `/quit`.
+fn hws_run(py: &str, dir: &Path, how: &How, tls: bool, node_client: Option<&str>) -> (String, String) {
+    let certs = dir.join("certs");
+    let portfile = dir.join("hws_port.txt");
+    let _ = std::fs::remove_file(&portfile);
+    let mut sargs = vec![portfile.to_string_lossy().into_owned()];
+    if tls {
+        sargs.extend([certs.join("chain.pem").to_string_lossy().into_owned(), certs.join("key.pem").to_string_lossy().into_owned()]);
+    }
+    let mut server = how.command(dir, "hws", &sargs).spawn().unwrap();
+    let end = Instant::now() + Duration::from_secs(60);
+    let port = loop {
+        if let Ok(t) = std::fs::read_to_string(&portfile) {
+            if !t.is_empty() {
+                break t;
+            }
+        }
+        if Instant::now() > end || server.try_wait().unwrap().is_some() {
+            let _ = server.kill();
+            let mut e = String::new();
+            let _ = server.stderr.take().unwrap().read_to_string(&mut e);
+            panic!("the one-port server wrote no port: {e}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let peer = match node_client {
+        Some(node) => {
+            let o = common::output_within(Command::new(node).arg(dir.join("tools/node_hws.mjs")).arg(&port)).unwrap();
+            assert!(o.status.success(), "node: {}", String::from_utf8_lossy(&o.stderr));
+            o
+        }
+        None => {
+            let mut a = vec![dir.join("tools/hpeer.py").to_string_lossy().into_owned(), port.clone()];
+            if tls {
+                a.push(certs.join("root.pem").to_string_lossy().into_owned());
+            }
+            let o = common::output_within(Command::new(py).args(&a)).unwrap();
+            assert!(o.status.success(), "hpeer.py: {}{}", String::from_utf8_lossy(&o.stderr), common::text(&o.stdout));
+            o
+        }
+    };
+    let mut out = String::new();
+    server.stdout.take().unwrap().read_to_string(&mut out).unwrap();
+    let mut err = String::new();
+    server.stderr.take().unwrap().read_to_string(&mut err).unwrap();
+    let status = wait_for(&mut server, 60, "the one-port server");
+    assert_eq!((status.code(), err.as_str()), (Some(0), ""), "the one-port server: {out}");
+    (common::text(out.as_bytes()), common::text(&peer.stdout))
+}
+
 fn udp_run(py: &str, dir: &Path, how: &How) -> (String, String) {
     let peer = start_peer(py, dir, "udp_peer.py", &[]);
     let out = run_program(how.command(dir, "udp", &[peer.port.clone()]), "the UDP program");
@@ -243,6 +293,15 @@ fn check_all(py: &str, dir: &Path, how: &dyn Fn(&str) -> How, label: &str, tls_t
     } else {
         eprintln!("{label}: node's WebSocket skipped: no node 22 here");
     }
+    // HTTP routes and a WebSocket on one server and one port: keep-alive, pipelining, a body before the upgrade, refusals, 12 clients at once.
+    let (s, p) = hws_run(py, dir, &how("hws"), false, None);
+    assert_text(&s, &expected("hws_srv.txt"), &format!("{label}: the one-port server"));
+    assert_text(&p, &expected("hws_peer.txt"), &format!("{label}: the one-port peer"));
+    if let Some(n) = node() {
+        let (s, p) = hws_run(py, dir, &how("hws"), false, Some(n));
+        assert_text(&s, &expected("hws_srv.txt"), &format!("{label}: the one-port server (node)"));
+        assert_text(&p, &expected("hws_node.txt"), &format!("{label}: the one-port node"));
+    }
     let (u, p) = udp_run(py, dir, &how("udp"));
     assert_text(&u, &expected("udp.txt"), &format!("{label}: UDP"));
     assert_text(&p, &expected("peer_udp.txt"), &format!("{label}: the UDP peer"));
@@ -255,6 +314,10 @@ fn check_all(py: &str, dir: &Path, how: &dyn Fn(&str) -> How, label: &str, tls_t
         assert_text(&s, &expected("srv.txt"), &format!("{label}: the server over TLS"));
         let want: String = expected("peer_client.txt").lines().filter(|l| !l.starts_with("peer: frame cut")).map(|l| format!("{l}\n")).collect();
         assert_text(&p, &want, &format!("{label}: the client peer over TLS"));
+        // One port, HTTPS routes and wss: the same lines as without TLS.
+        let (s, p) = hws_run(py, dir, &how("hws"), true, None);
+        assert_text(&s, &expected("hws_srv.txt"), &format!("{label}: the one-port server over TLS"));
+        assert_text(&p, &expected("hws_peer.txt"), &format!("{label}: the one-port peer over TLS"));
     }
 }
 
@@ -362,7 +425,7 @@ fn clients_and_servers_agree_with_the_peers_natively_for_every_number_of_threads
         return;
     };
     let dir = package("ws-peers-native");
-    let exes: Vec<(&str, PathBuf)> = ["cli", "srv", "udp"].iter().map(|n| (*n, build(&dir, n, None))).collect();
+    let exes: Vec<(&str, PathBuf)> = ["cli", "srv", "hws", "udp"].iter().map(|n| (*n, build(&dir, n, None))).collect();
     for threads in ["1", "2", "8"] {
         let how = |n: &str| How::Exe(exes.iter().find(|(m, _)| *m == n).unwrap().1.clone(), None, threads);
         check_all(py, &dir, &how, &format!("native, {threads} threads"), threads == "1");
