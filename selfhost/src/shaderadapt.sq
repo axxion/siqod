@@ -434,7 +434,7 @@ return none
 some((pos,locs))
 }
 // The text of `f_soft` for the function `f`, or "" when the function is not a typed stage (or its types are not ones this knows).
-fn adapt(items:List[ast.Item],g:Str,f:ast.FnDecl,stage:Str)->Str{
+fn adapt(items:List[ast.Item],g:Str,f:ast.FnDecl,stage:Str,wsize:(Int,Int,Int))->Str{
 if f.params.is_empty()or not f.generics.is_empty(){
 return ""
 }
@@ -449,6 +449,8 @@ none=>return ""
 var args=[first]
 var pre=""
 var post=""
+// The workgroup memories of a compute stage: their declarations (made once for each workgroup, outside the invocations).
+var wgdecl=""
 var k=0
 for p in f.params{
 k+=1
@@ -459,6 +461,24 @@ let t=unwrap_ty(p)
 let tn=tlast(t)
 if tn=="Binds"{
 args.push("_sb")
+continue
+}
+if tn=="Workgroup"{
+// `@workgroup(n) tile: gpu.Workgroup[T]`: the memory of the workgroup, shared by its invocations.
+let cells=wg_cells(p.attrs)
+let wt=match targ(t){
+some(x)=>x
+none=>return ""
+}
+if stage!="compute"or cells<1 or p.mode!=ast.ParamMode.Borrow{
+return ""
+}
+match layout(items,wt,false){
+some(_)=>{}
+none=>return ""
+}
+wgdecl="{wgdecl}let _w{k}={g}.workgroup({cells},_sy)\n"
+args.push("_w{k}")
 continue
 }
 let at=bind_attr(p.attrs)
@@ -540,6 +560,11 @@ if stage=="compute"{
 if f.ret.is_some(){
 return ""
 }
+if wgdecl!=""{
+// A stage with workgroup memory runs one workgroup at a time: its invocations are tasks that take turns at each barrier (`gpu.run_workgroup`).
+let n=wsize.0*wsize.1*wsize.2
+return "{head}(_sc:{g}.ComputeIn,_sb:{g}.Binds)->List[{g}.Poke]!gpu\{\nlet _sy={g}.wg_sync({n})\n{wgdecl}{g}.run_workgroup(({wsize.0},{wsize.1},{wsize.2}),_sc,_sy,|_sc|\{\n{pre}{call}\nvar _out:List[{g}.Poke]=[]\n{post}_out\n})\n}\n"
+}
 return "{head}(_sc:{g}.ComputeIn,_sb:{g}.Binds)->List[{g}.Poke]\{\n{pre}{call}\nvar _out:List[{g}.Poke]=[]\n{post}_out\n}\n"
 }
 ""
@@ -549,6 +574,41 @@ match p.ty{
 some(t)=>t
 none=>ast.Type{kind:ast.TypeKind.Unit,span:p.span}
 }
+}
+// The number of cells of `@workgroup(n)`, 0 without it.
+fn wg_cells(attrs:List[ast.Attr])->Int{
+for a in attrs{
+if a.name.name=="workgroup"and a.args.len()==1{
+match a.args[0].kind{
+IntLit(s)=>{
+let n=s.parse_int().unwrap_or(0)
+if n>=1 and n<=4096{
+return n
+}
+return 0
+}
+_=>{}
+}
+}
+}
+0
+}
+// The workgroup size of `@shader(compute, x, y, z)` (1 for what is left out).
+fn wg_size_of(attrs:List[ast.Attr])->(Int,Int,Int){
+var v=[1,1,1]
+for a in attrs{
+if a.name.name=="shader"{
+for q in 1..a.args.len(){
+if q<=3{
+match a.args[q].kind{
+IntLit(s)=>v[q-1]=s.parse_int().unwrap_or(1)
+_=>{}
+}
+}
+}
+}
+}
+(v[0],v[1],v[2])
 }
 fn stage_of(attrs:List[ast.Attr])->Str{
 for a in attrs{
@@ -595,7 +655,7 @@ match it.kind{
 Fn(f)=>{
 let stage=stage_of(it.attrs)
 if(stage=="vertex"or stage=="fragment"or stage=="compute")and not names.contains("{f.name.name}_soft"){
-gen="{gen}{adapt(items,g,f,stage)}"
+gen="{gen}{adapt(items,g,f,stage,wg_size_of(it.attrs))}"
 }
 }
 _=>{}

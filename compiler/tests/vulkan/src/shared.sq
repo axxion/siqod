@@ -1,0 +1,180 @@
+// Workgroup memory and the barrier (5.9g2d2): `@workgroup(n) tile: gpu.Workgroup[T]` is `n` cells every invocation of a workgroup reads and writes (`tile.get(i)`, `tile.set(i, v)`) and
+// `tile.barrier()` makes the invocations wait for each other (SPIR-V: the Workgroup storage class and `OpControlBarrier`). `gpu.soft` runs the invocations of a workgroup as tasks that
+// take turns in a fixed order and meet at each barrier, so its result is what a device gives for a stage without a race, and is the same on every run.
+//
+// `reduce` is the sum of 1000 integers by 16 workgroups of 64: each invocation writes its cell (0 past the end), then half of the cells are added into the other half until one is left,
+// a barrier between the steps (it is in a loop whose count every invocation agrees on), and the first invocation writes the workgroup's sum. The host adds the 16 sums and equals the
+// sum of the 1000 integers on the CPU. `rot` keeps a struct with a vector, an integer and a `Bool` in each cell and reads the neighbour's cell after the barrier.
+// (This is `compiler/tests/gpu/src/shared.sq` with `run_reduce_vulkan` and `run_rot_vulkan` added: `compare.sq` runs both on the two devices.)
+use std.fs
+use std.vulkan
+struct CIn {
+    @builtin(global_invocation_id) gid: (Int, Int, Int)
+    @builtin(local_invocation_id) lid: (Int, Int, Int)
+    @builtin(workgroup_id) wg: (Int, Int, Int)
+}
+struct Cell {
+    v: gpu.Vec2
+    n: Int
+    ok: Bool
+}
+
+@shader(compute, 64, 1, 1)
+fn reduce(i: CIn, @group(0) @binding(0) xs: gpu.Storage[Int], @group(0) @binding(1) mut out: gpu.Storage[Int], @workgroup(64) tile: gpu.Workgroup[Int]) !gpu {
+    let l = i.lid.0
+    let g = i.gid.0
+    var x = 0
+    if g < 1000 {
+        x = xs.items[g]
+    }
+    tile.set(l, x)
+    tile.barrier()
+    var s = 32
+    while s > 0 {
+        if l < s {
+            tile.set(l, tile.get(l) + tile.get(l + s))
+        }
+        tile.barrier()
+        s = s / 2
+    }
+    if l == 0 {
+        out.items[i.wg.0] = tile.get(0)
+    }
+}
+
+@shader(compute, 8, 1, 1)
+fn rot(i: CIn, @group(0) @binding(0) mut out: gpu.Storage[Cell], @workgroup(8) cells: gpu.Workgroup[Cell]) !gpu {
+    let l = i.lid.0
+    cells.set(l, Cell { v: gpu.v2(l.to[F32](), 2.0 * l.to[F32]()), n: l * 10, ok: l % 2 == 0 })
+    cells.barrier()
+    let c = cells.get((l + 1) % 8)
+    out.items[i.gid.0] = Cell { v: gpu.v2(c.v.x + 0.5, c.v.y), n: c.n + l, ok: not c.ok }
+}
+
+/// The 1000 integers: `(i * 7919) % 1000 - 300` (from -300 to 699, not sorted).
+pub fn numbers() -> List[Int] {
+    var xs: List[Int] = []
+    for i in 0..1000 {
+        xs.push((i * 7919) % 1000 - 300)
+    }
+    xs
+}
+/// The sum of `numbers()` on the CPU.
+pub fn cpu_sum() -> Int {
+    var s = 0
+    for x in numbers() {
+        s += x
+    }
+    s
+}
+/// The sum of the elements of `numbers()` that workgroup `w` of 64 covers (the last has 40), on the CPU.
+pub fn cpu_partial(w: Int) -> Int {
+    var s = 0
+    let xs = numbers()
+    for k in 0..64 {
+        if w * 64 + k < 1000 {
+            s += xs[w * 64 + k]
+        }
+    }
+    s
+}
+pub fn reduce_layout() -> List[gpu.LayoutEntry] {
+    [gpu.LayoutEntry { binding: 0, kind: gpu.BindKind.Storage }, gpu.LayoutEntry { binding: 1, kind: gpu.BindKind.Storage }]
+}
+pub fn reduce_input() -> Bytes {
+    var w: List[Int] = []
+    for x in numbers() {
+        w.push(gpu.i32_bits(x))
+    }
+    gpu.u32s(w)
+}
+/// The output buffer before the dispatch: 16 words of 0x11111111.
+pub fn reduce_output() -> Bytes {
+    var w: List[Int] = []
+    for _ in 0..16 {
+        w.push(286331153)
+    }
+    gpu.u32s(w)
+}
+/// The 16 sums (64 bytes) after one dispatch of 16 workgroups, on `gpu.soft`.
+pub fn run_reduce() -> Bytes !gpu {
+    let dev = gpu.soft().unwrap()
+    let q = dev.queue()
+    let xb = dev.create_buffer_with(gpu.STORAGE | gpu.COPY_DST, reduce_input(), "xs").unwrap()
+    let ob = dev.create_buffer_with(gpu.STORAGE | gpu.COPY_SRC | gpu.COPY_DST, reduce_output(), "out").unwrap()
+    let lay = reduce_layout()
+    let bg = dev.create_bind_group(lay, [gpu.BindEntry { binding: 0, res: gpu.Resource.Storage(xb) }, gpu.BindEntry { binding: 1, res: gpu.Resource.Storage(ob) }]).unwrap()
+    let pl = dev.create_workgroup_compute_pipeline(gpu.WorkgroupComputeDesc { label: "reduce", shader: reduce_soft, workgroup: (64, 1, 1), layouts: [lay] }).unwrap()
+    var e = dev.encoder()
+    var c = e.begin_compute_pass()
+    c.set_pipeline(pl)
+    c.set_bind_group(0, bg)
+    c.dispatch(16, 1, 1)
+    e.end_compute_pass(own c)
+    q.submit([e.finish().unwrap()]).unwrap()
+    q.read_buffer(ob, 0, 64).unwrap()
+}
+pub fn rot_layout() -> List[gpu.LayoutEntry] {
+    [gpu.LayoutEntry { binding: 0, kind: gpu.BindKind.Storage }]
+}
+/// The output of `rot` before the dispatch: two workgroups of 8 cells of 16 bytes, every word 0x11111111 except the `Bool` of each cell, which is false (the padding is never written).
+pub fn rot_start() -> Bytes {
+    var w: List[Int] = []
+    for k in 0..64 {
+        w.push(if k % 4 == 3 { 0 } else { 286331153 })
+    }
+    gpu.u32s(w)
+}
+/// The 256 bytes of `rot`'s output after a dispatch of 2 workgroups of 8, on `gpu.soft` (a cell is 4 words: `v.x`, `v.y`, `n`, `ok`; the `Bool` words start false).
+pub fn run_rot() -> Bytes !gpu {
+    let dev = gpu.soft().unwrap()
+    let q = dev.queue()
+    let ob = dev.create_buffer_with(gpu.STORAGE | gpu.COPY_SRC | gpu.COPY_DST, rot_start(), "cells").unwrap()
+    let lay = rot_layout()
+    let bg = dev.create_bind_group(lay, [gpu.BindEntry { binding: 0, res: gpu.Resource.Storage(ob) }]).unwrap()
+    let pl = dev.create_workgroup_compute_pipeline(gpu.WorkgroupComputeDesc { label: "rot", shader: rot_soft, workgroup: (8, 1, 1), layouts: [lay] }).unwrap()
+    var e = dev.encoder()
+    var c = e.begin_compute_pass()
+    c.set_pipeline(pl)
+    c.set_bind_group(0, bg)
+    c.dispatch(2, 1, 1)
+    e.end_compute_pass(own c)
+    q.submit([e.finish().unwrap()]).unwrap()
+    q.read_buffer(ob, 0, 256).unwrap()
+}
+
+fn finish(d: vulkan.Device, pl: vulkan.ComputePipeline, bg: vulkan.BindGroup, x: Int, out_buf: vulkan.Buffer) -> Res[Bytes, gpu.Err] !gpu {
+    var out: Res[Bytes, gpu.Err] = err(gpu.Err { code: "VK099", msg: "not run" })
+    match d.compute([vulkan.Dispatch { pipeline: pl, groups: [bg], x: x, y: 1, z: 1 }]) {
+        ok(_) => out = d.read_buffer(out_buf)
+        err(e) => out = err(e)
+    }
+    d.destroy_compute_pipeline(pl)
+    d.destroy_bind_group(bg)
+    out
+}
+/// The 16 sums after one dispatch of 16 workgroups on the Vulkan device `d`, with the module `reduce` written by `siq shader` in `dir`: workgroup memory in the Workgroup storage class and
+/// `OpControlBarrier` between the steps.
+pub fn run_reduce_vulkan(d: vulkan.Device, dir: Str) -> Res[Bytes, gpu.Err] !gpu !fs {
+    let spv = fs.read_bytes("{dir}/vulkan_tests.shared.reduce.spv").unwrap()
+    let xb = d.upload(reduce_input(), gpu.STORAGE)?
+    let ob = d.upload(reduce_output(), gpu.STORAGE | gpu.COPY_SRC)?
+    let lay = reduce_layout()
+    let bg = d.create_bind_group(lay, [vulkan.Bound.Buf(xb), vulkan.Bound.Buf(ob)])?
+    let pl = d.create_compute_pipeline(spv, [lay])?
+    let out = finish(d, pl, bg, 16, ob)
+    d.destroy_buffer(ob)
+    d.destroy_buffer(xb)
+    out
+}
+/// The 256 bytes of `rot`'s output after a dispatch of 2 workgroups of 8 on the Vulkan device.
+pub fn run_rot_vulkan(d: vulkan.Device, dir: Str) -> Res[Bytes, gpu.Err] !gpu !fs {
+    let spv = fs.read_bytes("{dir}/vulkan_tests.shared.rot.spv").unwrap()
+    let ob = d.upload(rot_start(), gpu.STORAGE | gpu.COPY_SRC)?
+    let lay = rot_layout()
+    let bg = d.create_bind_group(lay, [vulkan.Bound.Buf(ob)])?
+    let pl = d.create_compute_pipeline(spv, [lay])?
+    let out = finish(d, pl, bg, 2, ob)
+    d.destroy_buffer(ob)
+    out
+}

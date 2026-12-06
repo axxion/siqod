@@ -910,6 +910,114 @@ pub shader:|gpu.ComputeIn,gpu.Binds|->List[gpu.Poke]
 pub workgroup:(Int,Int,Int)
 pub layouts:List[List[gpu.LayoutEntry]]
 }
+/// What a compute stage with workgroup memory runs as on `gpu.soft` (`create_workgroup_compute_pipeline`): the adapter `NAME_soft` of the stage takes the first invocation of a workgroup and the
+/// bound words and returns the writes of all its invocations. It waits (`!gpu`: the invocations are tasks that meet at `tile.barrier()`), which is why the closure says so.
+pub struct WorkgroupComputeDesc{
+pub label:Str
+pub shader:|gpu.ComputeIn,gpu.Binds|->List[gpu.Poke]!gpu
+pub workgroup:(Int,Int,Int)
+pub layouts:List[List[gpu.LayoutEntry]]
+}
+/// The meeting point of the invocations of one workgroup on `gpu.soft`: how many there are, how many have arrived at the barrier they wait at, which barrier that is, and how many have ended.
+pub struct WgSync{
+pub n:Int
+arrived:Shared[Int]
+gen:Shared[Int]
+done:Shared[Int]
+}
+/// The meeting point for a workgroup of `n` invocations.
+pub fn wg_sync(n:Int)->gpu.WgSync{
+gpu.WgSync{n:n,arrived:Shared.new(0),gen:Shared.new(0),done:Shared.new(0)}
+}
+/// Memory the invocations of a workgroup share, as a parameter of a compute stage: `@workgroup(64) tile: gpu.Workgroup[Int]` is 64 cells of `Int` (or any type a block holds: `F32`, `Bool`, vectors,
+/// arrays, structs; at most 256 scalars), `tile.set(i, v)` writes the cell `i`, `tile.get(i)` reads it and `tile.barrier()` makes every invocation of the workgroup wait until all have arrived: the
+/// writes before the barrier are seen by every invocation after it. Between two barriers an invocation reads only cells that no other invocation writes (a device gives no order, as for a storage buffer).
+/// A stage that calls `barrier` says `!gpu`. On a device the memory starts undefined; on `gpu.soft` it starts empty and a read of a cell that nothing wrote is the error `GPU101`; a barrier that not
+/// every invocation reaches is `GPU100` (on a device it hangs or does what the driver pleases).
+pub struct Workgroup[T]{
+cells:Shared[List[Opt[T]]]
+sync:gpu.WgSync
+}
+/// The memory of `n` cells of one workgroup, with its meeting point `sync` (the adapter `NAME_soft` makes it).
+pub fn workgroup[T](n:Int,sync:gpu.WgSync)->gpu.Workgroup[T]{
+var cells:List[Opt[T]]=[]
+for _i in 0..n{
+cells.push(none)
+}
+gpu.Workgroup{cells:Shared.new(cells),sync:sync}
+}
+impl[T]gpu.Workgroup[T]{
+/// The cell `i`.
+pub fn get(self,i:Int)->T{
+let n=self.cells.read(|v|v.len())
+if i<0 or i>=n{
+panic("GPU101: workgroup memory read at {i}, which has {n} cells")
+}
+match self.cells.read(|v|v[i]){
+some(x)=>x
+none=>panic("GPU101: workgroup memory read at {i} before any invocation wrote it")
+}
+}
+/// Writes the cell `i`.
+pub fn set(self,i:Int,x:T){
+let n=self.cells.read(|v|v.len())
+if i<0 or i>=n{
+panic("GPU101: workgroup memory written at {i}, which has {n} cells")
+}
+self.cells.update(|v|{
+var u=v
+u[i]=some(x)
+u
+})
+}
+/// Waits until every invocation of the workgroup has called `barrier` (the same number of times).
+pub fn barrier(self)!gpu{
+let sy=self.sync
+let g=sy.gen.get()
+let a=sy.arrived.modify(|v|(v+1,v+1))
+if a==sy.n{
+sy.arrived.set(0)
+sy.gen.set(g+1)
+}else{
+loop{
+if sy.gen.get()!=g{
+break
+}
+if sy.done.get()>0 and sy.gen.get()==g{
+panic("GPU100: a barrier that not every invocation of the workgroup reaches ({a} of {sy.n} arrived, and an invocation has ended)")
+}
+task.yield_now()
+}
+}
+}
+}
+/// Runs the invocations of one workgroup of `size` as tasks that run in a fixed order and take turns at each barrier (lockstep phases between barriers: deterministic), and gives the writes of each in
+/// the order of the invocations. `first` is the workgroup's first invocation (its `global_id` is the workgroup's base); `f` is one invocation (the adapter's body).
+pub fn run_workgroup(size:(Int,Int,Int),first:gpu.ComputeIn,sync:gpu.WgSync,f:|gpu.ComputeIn|->List[gpu.Poke]!gpu)->List[gpu.Poke]!gpu{
+let rs=task.scope(|s|{
+var hs=[]
+for lz in 0..size.2{
+for ly in 0..size.1{
+for lx in 0..size.0{
+let ic=gpu.ComputeIn{global_id:(first.global_id.0+lx,first.global_id.1+ly,first.global_id.2+lz),local_id:(lx,ly,lz),workgroup_id:first.workgroup_id}
+hs.push(s.spawn(||{
+let r=f(ic)
+sync.done.update(|v|v+1)
+r
+}))
+}
+}
+}
+hs.map(|h|h.join())
+})
+var out:List[gpu.Poke]=[]
+for r in rs{
+for q in r{
+out.push(q)
+}
+}
+out
+}
 /// The elements `0 .. n` of the storage buffer at `group` and `binding`, `read(b, i)` building element `i` (the adapter of a typed stage: `n` is `b.words(group, binding) / stride`).
 pub fn load_items[T](n:Int,b:gpu.Binds,read:|gpu.Binds,Int|->T)->List[T]{
 var out:List[T]=[]
@@ -1087,6 +1195,8 @@ pub dev:Int
 pub desc:gpu.ComputePipelineDesc
 // The stage of a typed pipeline (`create_typed_compute_pipeline`); `desc.shader` is empty then.
 pub poke:Opt[|gpu.ComputeIn,gpu.Binds|->List[gpu.Poke]]
+// The stage of a workgroup pipeline (`create_workgroup_compute_pipeline`): called once for each workgroup, not for each invocation.
+pub wg:Opt[|gpu.ComputeIn,gpu.Binds|->List[gpu.Poke]!gpu]
 }
 /// A set of timestamp slots; `gpu.soft` counts work (vertices and fragments shaded) instead of time, so that the values are the same on every run.
 pub struct QuerySet{
@@ -1335,13 +1445,22 @@ match self.check_layouts(d.layouts,d.label){
 some(e)=>return err(e)
 none=>{}
 }
-ok(gpu.ComputePipeline{id:self.next_id(),dev:self.id,desc:d,poke:none})
+ok(gpu.ComputePipeline{id:self.next_id(),dev:self.id,desc:d,poke:none,wg:none})
 }
 /// A compute pipeline whose stage is typed (`@shader(compute, x, y, z)` with a `@builtin` input struct and `mut gpu.Storage[T]` parameters): its adapter returns the words it writes.
 pub fn create_typed_compute_pipeline(self,d:gpu.TypedComputeDesc)->Res[gpu.ComputePipeline,gpu.Err]!gpu{
 let base=gpu.ComputePipelineDesc{label:d.label,shader:|i,b|[],workgroup:d.workgroup,layouts:d.layouts}
 match self.create_compute_pipeline(base){
-ok(p)=>ok(gpu.ComputePipeline{id:p.id,dev:p.dev,desc:p.desc,poke:some(d.shader)})
+ok(p)=>ok(gpu.ComputePipeline{id:p.id,dev:p.dev,desc:p.desc,poke:some(d.shader),wg:none})
+err(e)=>err(e)
+}
+}
+/// A compute pipeline whose stage shares memory in its workgroup (`@workgroup(n) tile: gpu.Workgroup[T]` and `tile.barrier()`): its adapter (`NAME_soft`, written by the compiler) runs the
+/// invocations of one workgroup in lockstep, and the pipeline calls it once for each workgroup (`local_id` is 0 in what it gets; `global_id` and `workgroup_id` are the workgroup's).
+pub fn create_workgroup_compute_pipeline(self,d:gpu.WorkgroupComputeDesc)->Res[gpu.ComputePipeline,gpu.Err]!gpu{
+let base=gpu.ComputePipelineDesc{label:d.label,shader:|i,b|[],workgroup:d.workgroup,layouts:d.layouts}
+match self.create_compute_pipeline(base){
+ok(p)=>ok(gpu.ComputePipeline{id:p.id,dev:p.dev,desc:p.desc,poke:none,wg:some(d.shader)})
 err(e)=>err(e)
 }
 }
@@ -4507,6 +4626,22 @@ let binds=gpu.binds_of(d.groups)
 let lw=d.pipeline.desc.workgroup
 var stores:List[gpu.Store]=[]
 var pokes:List[gpu.Poke]=[]
+match d.pipeline.wg{
+some(f)=>{
+// A workgroup stage: the adapter runs the invocations of one workgroup in lockstep and gives their writes in the order of the invocations.
+for wz in 0..d.z{
+for wy in 0..d.y{
+for wx in 0..d.x{
+let first=gpu.ComputeIn{global_id:(wx*lw.0,wy*lw.1,wz*lw.2),local_id:(0,0,0),workgroup_id:(wx,wy,wz)}
+for q in f(first,binds){
+pokes.push(q)
+}
+}
+}
+}
+}
+none=>{}
+}
 for wz in 0..d.z{
 for wy in 0..d.y{
 for wx in 0..d.x{
@@ -4514,6 +4649,9 @@ for lz in 0..lw.2{
 for ly in 0..lw.1{
 for lx in 0..lw.0{
 let inv=gpu.ComputeIn{global_id:(wx*lw.0+lx,wy*lw.1+ly,wz*lw.2+lz),local_id:(lx,ly,lz),workgroup_id:(wx,wy,wz)}
+match d.pipeline.wg{
+some(_)=>{}
+none=>{
 match d.pipeline.poke{
 some(f)=>{
 for q in f(inv,binds){
@@ -4523,6 +4661,8 @@ pokes.push(q)
 none=>{
 for s in(d.pipeline.desc.shader)(inv,binds){
 stores.push(s)
+}
+}
 }
 }
 }

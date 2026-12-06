@@ -58,6 +58,19 @@ fn a_typed_compute_stage_writes_its_storage_block_on_the_soft_device() {
     run_tests("src/compute_tests.sq", "gpu-compute");
 }
 
+/// 5.9g2d2: `Bool`, arrays and nested structs in uniform and storage blocks, on `gpu.soft`, with the words of the output worked out by hand (`tests/gpu/src/blocks.sq`).
+#[test]
+fn blocks_hold_bools_arrays_and_nested_structs_on_the_soft_device() {
+    run_tests("src/blocks_tests.sq", "gpu-blocks");
+}
+
+/// 5.9g2d2: workgroup memory and the barrier on `gpu.soft`: 16 workgroups of 64 invocations reduce 1000 integers to the sum the CPU gets, and cells of a struct are read after the barrier
+/// (`tests/gpu/src/shared.sq`).
+#[test]
+fn workgroup_memory_and_the_barrier_run_in_lockstep_on_the_soft_device() {
+    run_tests("src/shared_tests.sq", "gpu-shared");
+}
+
 #[test]
 fn blending_sampling_formats_and_targets_obey_their_rules() {
     run_tests("src/soft3_tests.sq", "gpu-soft3");
@@ -413,6 +426,86 @@ fn the_validator_refuses_damaged_modules() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 5.9g2d2: what `gpu.soft` says of workgroup memory that is used wrongly: a barrier that only some invocations of a workgroup reach is `GPU100` (on a device it hangs or does what
+/// the driver pleases: the soft device ends with the reason), and a read of a cell that nothing wrote is `GPU101` (device memory starts undefined). A stage that is right runs and ends with 0.
+#[test]
+fn a_barrier_that_not_every_invocation_reaches_and_a_read_of_unwritten_workgroup_memory_are_errors_on_the_soft_device() {
+    let dir = package("gpu-barrier");
+    let prog = r#"use std.io
+struct CIn {
+    @builtin(local_invocation_id) lid: (Int, Int, Int)
+}
+@shader(compute, 4, 1, 1)
+fn uneven(i: CIn, @group(0) @binding(0) mut out: gpu.Storage[Int], @workgroup(4) t: gpu.Workgroup[Int]) !gpu {
+    let l = i.lid.0
+    t.set(l, l)
+    if l < 2 {
+        t.barrier()
+    }
+    out.items[l] = t.get(l)
+}
+@shader(compute, 4, 1, 1)
+fn unwritten(i: CIn, @group(0) @binding(0) mut out: gpu.Storage[Int], @workgroup(4) t: gpu.Workgroup[Int]) !gpu {
+    let l = i.lid.0
+    if l != 3 {
+        t.set(l, l)
+    }
+    t.barrier()
+    out.items[l] = t.get((l + 1) % 4)
+}
+@shader(compute, 4, 1, 1)
+fn fine(i: CIn, @group(0) @binding(0) mut out: gpu.Storage[Int], @workgroup(4) t: gpu.Workgroup[Int]) !gpu {
+    let l = i.lid.0
+    t.set(l, l * 10)
+    t.barrier()
+    out.items[l] = t.get((l + 1) % 4)
+}
+fn run(which: Str) -> Bytes !gpu {
+    let dev = gpu.soft().unwrap()
+    let q = dev.queue()
+    let ob = dev.create_buffer_with(gpu.STORAGE | gpu.COPY_SRC | gpu.COPY_DST, gpu.u32s([7, 7, 7, 7]), "out").unwrap()
+    let lay = [gpu.LayoutEntry { binding: 0, kind: gpu.BindKind.Storage }]
+    let bg = dev.create_bind_group(lay, [gpu.BindEntry { binding: 0, res: gpu.Resource.Storage(ob) }]).unwrap()
+    let stage = if which == "uneven" { uneven_soft } else if which == "unwritten" { unwritten_soft } else { fine_soft }
+    let pl = dev.create_workgroup_compute_pipeline(gpu.WorkgroupComputeDesc { label: which, shader: stage, workgroup: (4, 1, 1), layouts: [lay] }).unwrap()
+    var e = dev.encoder()
+    var c = e.begin_compute_pass()
+    c.set_pipeline(pl)
+    c.set_bind_group(0, bg)
+    c.dispatch(1, 1, 1)
+    e.end_compute_pass(own c)
+    q.submit([e.finish().unwrap()]).unwrap()
+    q.read_buffer(ob, 0, 16).unwrap()
+}
+pub fn main() !io !gpu {
+    let b = run(arg(0))
+    io.print("{b.byte_at(0)} {b.byte_at(4)} {b.byte_at(8)} {b.byte_at(12)}")
+}
+"#;
+    std::fs::write(dir.join("src/barrier_errors.sq"), prog).unwrap();
+    let run = |which: &str| common::siq_in(&dir, &["run", "src/barrier_errors.sq", "--", which]);
+    let o = run("fine");
+    assert_eq!((o.status, o.stdout.trim()), (0, "10 20 30 0"), "{}{}", o.stdout, o.stderr);
+    // The same program built natively (the tasks are state machines there): the same bytes, and the same two errors.
+    let exe = dir.join(if cfg!(windows) { "be.exe" } else { "be" });
+    let o = common::siq_in(&dir, &["build", "src/barrier_errors.sq", "-o", &exe.to_string_lossy()]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    let native = |which: &str| common::run_exe_env(&exe, &[which], &[]);
+    let ran = native("fine");
+    assert_eq!((ran.status.code(), common::text(&ran.stdout).trim()), (Some(0), "10 20 30 0"));
+    let ran = native("uneven");
+    assert!(ran.status.code() != Some(0) && String::from_utf8_lossy(&ran.stderr).contains("GPU100"), "{}", String::from_utf8_lossy(&ran.stderr));
+    let ran = native("unwritten");
+    assert!(ran.status.code() != Some(0) && String::from_utf8_lossy(&ran.stderr).contains("GPU101"), "{}", String::from_utf8_lossy(&ran.stderr));
+    let o = run("uneven");
+    let text = format!("{}{}", o.stdout, o.stderr);
+    assert!(o.status != 0 && text.contains("GPU100") && text.contains("barrier"), "{text}");
+    let o = run("unwritten");
+    let text = format!("{}{}", o.stdout, o.stderr);
+    assert!(o.status != 0 && text.contains("GPU101") && text.contains("before any invocation wrote it"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 5.9g2d2: the blocks of `gpu.Uniform[T]` and `gpu.Storage[T]` (std140 and std430 layouts, access chains into structs) are checked by the validator: damaged copies of
 /// the typed vertex module (a uniform block of five members and a storage block of structs) are refused, each for its reason, and the intact module passes.
 #[test]
@@ -514,6 +607,47 @@ fn the_validator_knows_the_layout_rules_of_std140_and_std430() {
     let mut m = w.clone();
     m[p.0 + 4] = 104;
     refuse("struct_align.spv", &m, "does not allow");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 5.9g2d2: workgroup memory and the barrier: the module of `tests/gpu/src/shared.sq` (`reduce`: a variable in the Workgroup storage class and `OpControlBarrier` in a loop) is valid as
+/// written, and damaged copies are refused by the validator and by Khronos' `spirv-val` where it is installed: a barrier whose execution scope is not Workgroup or Subgroup, one whose memory
+/// scope is not a constant, and workgroup memory and a barrier in a module that is not a compute shader.
+#[test]
+fn the_validator_knows_workgroup_memory_and_the_barrier() {
+    let dir = common::scratch("gpu-spirv-barrier");
+    std::fs::create_dir_all(&dir).unwrap();
+    let gold = common::root().join("compiler/tests/gpu/spirv");
+    let tool = std::env::var("SPIRV_VAL").unwrap_or_else(|_| "spirv-val".to_string());
+    let have_tool = Command::new(&tool).arg("--version").output().is_ok_and(|o| o.status.success());
+    let refuse = |name: &str, w: &[u32], want: &str| {
+        let (status, text) = validate(&dir, name, &bytes_of(w));
+        assert!(status != 0 && text.contains(want), "{name}: expected `{want}`, got status {status}: {text}");
+        if have_tool {
+            let o = Command::new(&tool).arg("--target-env").arg("vulkan1.1").arg(dir.join(name)).output().unwrap();
+            assert!(!o.status.success(), "{name}: spirv-val accepts what the validator refuses");
+        }
+    };
+    let w = words_of(&std::fs::read(gold.join("gpu_tests.shared.reduce.spv")).unwrap());
+    let (s, text) = validate(&dir, "ok.spv", &bytes_of(&w));
+    assert_eq!(s, 0, "{text}");
+    let ins = instructions(&w);
+    let barriers: Vec<_> = ins.iter().filter(|i| i.1 == 224).collect();
+    assert!(barriers.len() >= 2, "the reduction has a barrier after the first write and one in the loop");
+    // The id of the integer constant 0 (OpConstant: type, id, value).
+    let zero = ins.iter().find(|i| i.1 == 43 && w[i.0 + 3] == 0).map(|i| w[i.0 + 2]).unwrap();
+    let mut m = w.clone();
+    m[barriers[0].0 + 1] = zero;
+    refuse("scope.spv", &m, "execution scope");
+    // The memory scope is the id of the function's entry point instead of a constant.
+    let entry = ins.iter().find(|i| i.1 == 15).unwrap();
+    let mut m = w.clone();
+    m[barriers[0].0 + 2] = w[entry.0 + 2];
+    refuse("memory_scope.spv", &m, "memory scope");
+    // A vertex shader (the execution model of the entry point 5 -> 0) with workgroup memory and a barrier.
+    let mut m = w.clone();
+    m[entry.0 + 1] = 0;
+    refuse("not_compute.spv", &m, "not a compute shader");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -714,6 +848,29 @@ fn cs(i: CI, @group(0) @binding(0) u: gpu.Uniform[P], @group(0) @binding(1) mut 
     s.items[i.g.0].k = u.value.k + i.w.0.to[F32]()
 }");
     assert_eq!((s, t.trim()), (0, "ok"), "{t}");
+    // 5.9g2d2, workgroup memory: `@workgroup(n)` on a `gpu.Workgroup[T]` of a compute stage, with `!gpu` for the barrier, is right; in another stage, with `mut`, with a count of 0 or
+    // above 4096, with a type a block cannot hold or with another effect it is refused, and a misspelled attribute is `E0207`.
+    let wg = "struct CI { @builtin(local_invocation_id) l: (Int, Int, Int) }\n";
+    let (s, t) = check("wgright", &format!("{wg}@shader(compute, 4, 1, 1)
+fn cs(i: CI, @group(0) @binding(0) mut s: gpu.Storage[F32], @workgroup(4) t: gpu.Workgroup[F32]) !gpu {{
+    t.set(i.l.0, 1.0)
+    t.barrier()
+    s.items[i.l.0] = t.get((i.l.0 + 1) % 4)
+}}"));
+    assert_eq!((s, t.trim()), (0, "ok"), "{t}");
+    let (s, t) = check("wgfrag", "@shader(fragment)
+fn fs(f: FI, @workgroup(4) t: gpu.Workgroup[F32]) -> FO {
+    FO { c: f.c }
+}");
+    assert!(s != 0 && t.contains("E0498"), "{t}");
+    for (tag, param) in [("wgmut", "@workgroup(4) mut t: gpu.Workgroup[F32]"), ("wgzero", "@workgroup(0) t: gpu.Workgroup[F32]"), ("wghuge", "@workgroup(5000) t: gpu.Workgroup[F32]"), ("wgbad", "@workgroup(4) t: gpu.Workgroup[List[F32]]"), ("wgnoattr", "t: gpu.Workgroup[F32]")] {
+        let (s, t) = check(tag, &format!("{wg}@shader(compute)\nfn cs(i: CI, {param}) {{\n}}"));
+        assert!(s != 0 && (t.contains("E0498") || t.contains("E0490")), "{tag}: {t}");
+    }
+    let (s, t) = check("wgtypo", &format!("{wg}@shader(compute)\nfn cs(i: CI, @worgroup(4) t: gpu.Workgroup[F32]) {{\n}}"));
+    assert!(s != 0 && t.contains("E0207") && t.contains("worgroup"), "{t}");
+    let (s, t) = check("wgio", &format!("{wg}@shader(compute)\nfn cs(i: CI, @workgroup(4) t: gpu.Workgroup[F32]) !io {{\n}}"));
+    assert!(s != 0 && t.contains("E0496"), "{t}");
     let (s, t) = check("cmutuniform", "struct CI { @builtin(global_invocation_id) g: (Int, Int, Int) }
 @shader(compute)
 fn cs(i: CI, @group(0) @binding(0) mut u: gpu.Uniform[P]) {
