@@ -31,11 +31,25 @@ body:ast.Expr
 bounds:List[Str]
 what:Str
 }
+// A `noalloc { .. }` or `nopanic { .. }` block (7.9a): the sites and calls found inside it, checked like the body of a bounded function.
+struct BlockFacts{
+bounds:List[Str]
+facts:Facts
+}
+// Where the facts of a block start and stop in the lists of the walk: sites, panics, calls and pending proofs.
+struct BlockMark{
+bounds:List[Str]
+alloc:(Int,Int)
+panic:(Int,Int)
+calls:(Int,Int)
+pend:(Int,Int)
+}
 struct Facts{
 alloc:List[Site]
 panic:List[Site]
 calls:List[CallRef]
 roots:List[ClosureRoot]
+blocks:List[BlockFacts]
 // Function values given where a function type with bounds is expected: wrong whoever writes them (the function is bounded or not).
 argreqs:List[Site]
 argcalls:List[(CallRef,Str)]
@@ -71,11 +85,21 @@ U32=>lo>=0 and hi<=4294967295
 U64=>lo>=0
 }
 }
+fn has_bounded_block(e:ast.Expr)->Bool{
+match e.kind{
+BlockExpr(b)=>not b.bounds.is_empty()
+_=>false
+}
+}
 fn bound_names()->List[Str]{
 ["noalloc","nopanic"]
 }
 fn bounds_of(effects:List[Str])->List[Str]{
 effects.filter(|x|manifest.is_bound(x))
+}
+// A function is named in backticks; "the block of `f`" is not a name.
+fn named(n:Str)->Str{
+if n.starts_with("the block"){n}else{"`{n}`"}
 }
 fn fn_key(item:Int)->Str{
 "f{item}"
@@ -103,6 +127,7 @@ calls:List[CallRef]
 roots:List[ClosureRoot]
 argreqs:List[Site]
 argcalls:List[(CallRef,Str)]
+bmarks:List[BlockMark]
 // Index sites that a loop over `0..buf.len()` makes safe unless the buffer is reassigned somewhere in the function: (site, local).
 pending:List[(Site,List[Int])]
 reassigned:List[Int]
@@ -1174,6 +1199,8 @@ match self.convs.get(typeck.key(e.span.lo,e.span.hi)){
 some(c)=>{
 if c.0==2{
 self.site_open(e.span,"`?` converts the error through `From`, which is not bounded")
+}else if c.0==3{
+self.site_alloc(e.span,"`?` turns the error into text (a `Str` error takes any error that can be shown), which builds a `Str`")
 }
 }
 none=>{}
@@ -1247,7 +1274,19 @@ self.expr(cond)
 self.block(body)
 }
 Loop(b)=>self.block(b)
-BlockExpr(b)=>self.block(b)
+BlockExpr(b)=>{
+if b.bounds.is_empty(){
+self.block(b)
+}else{
+// Its sites and calls are part of the function (a function that has one is bounded only if the block is too) and are checked on their own against the block's bounds.
+let a0=self.alloc.len()
+let p0=self.panic.len()
+let c0=self.calls.len()
+let n0=self.pending.len()
+self.block(b)
+self.bmarks.push(BlockMark{bounds:b.bounds,alloc:(a0,self.alloc.len()),panic:(p0,self.panic.len()),calls:(c0,self.calls.len()),pend:(n0,self.pending.len())})
+}
+}
 Unsafe(b)=>self.block(b)
 With{value,body,..}=>{
 self.expr(value)
@@ -1255,10 +1294,14 @@ self.site_open(e.span,"a `with` block runs the `exit` of its value (or replaces 
 self.block(body)
 }
 Comptime(x)=>self.expr(x)
-Closure{..}=>{
+Closure{body,..}=>{
 match self.captures(e){
 some(n)=>self.site_alloc(e.span,"this closure captures `{n}`, so it is built on the heap")
 none=>{}
+}
+// A bounded block inside the closure is checked whatever the closure is wanted for.
+if ast.walk(body,[]).any(|x|has_bounded_block(x)){
+self.roots.push(ClosureRoot{body:body,bounds:[],what:"a closure"})
 }
 }
 Return(v)=>{
@@ -1351,7 +1394,7 @@ _=>{}
 }
 }
 fn new_w(ck:typeck.Ck,recs:Map[Str,Rec])->W{
-W{uses:ck.uses,cx:ck.cx,etypes:ck.expr_types,targets:ck.method_targets,rlocals:ck.rlocals,convs:ck.try_convs,prop_calls:ck.prop_calls,local_types:ck.local_types,recs:recs,alloc:[],panic:[],calls:[],roots:[],argreqs:[],argcalls:[],pending:[],reassigned:[],proofs:[],self_mut:true,ret_want:[]}
+W{uses:ck.uses,cx:ck.cx,etypes:ck.expr_types,targets:ck.method_targets,rlocals:ck.rlocals,convs:ck.try_convs,prop_calls:ck.prop_calls,local_types:ck.local_types,recs:recs,alloc:[],panic:[],calls:[],roots:[],argreqs:[],argcalls:[],bmarks:[],pending:[],reassigned:[],proofs:[],self_mut:true,ret_want:[]}
 }
 fn finish(w:W)->Facts{
 var ps=w.panic
@@ -1360,7 +1403,29 @@ if p.1.any(|id|w.reassigned.contains(id)){
 ps.push(p.0)
 }
 }
-Facts{alloc:w.alloc,panic:ps,calls:w.calls,roots:w.roots,argreqs:w.argreqs,argcalls:w.argcalls}
+var blocks:List[BlockFacts]=[]
+for m in w.bmarks{
+var bp:List[Site]=[]
+for i in m.panic.0..m.panic.1{
+bp.push(w.panic[i])
+}
+for i in m.pend.0..m.pend.1{
+let p=w.pending[i]
+if p.1.any(|id|w.reassigned.contains(id)){
+bp.push(p.0)
+}
+}
+var ba:List[Site]=[]
+for i in m.alloc.0..m.alloc.1{
+ba.push(w.alloc[i])
+}
+var bc:List[CallRef]=[]
+for i in m.calls.0..m.calls.1{
+bc.push(w.calls[i])
+}
+blocks.push(BlockFacts{bounds:m.bounds,facts:Facts{alloc:ba,panic:bp,calls:bc,roots:[],blocks:[],argreqs:[],argcalls:[]}})
+}
+Facts{alloc:w.alloc,panic:ps,calls:w.calls,roots:w.roots,blocks:blocks,argreqs:w.argreqs,argcalls:w.argcalls}
 }
 struct Checker{
 ck:typeck.Ck
@@ -1381,7 +1446,7 @@ none=>{}
 }
 let r=match self.recs.get(key){
 some(x)=>x
-none=>return Facts{alloc:[],panic:[],calls:[],roots:[],argreqs:[],argcalls:[]}
+none=>return Facts{alloc:[],panic:[],calls:[],roots:[],blocks:[],argreqs:[],argcalls:[]}
 }
 var w=new_w(self.ck,self.recs)
 for pr in r.decl.params{
@@ -1510,7 +1575,7 @@ if self.shown.contains(k){
 return
 }
 self.shown.push(k)
-var d=diag.error(site.code,site.span.lo,site.span.hi,"{site.msg}, in `{fname}`{extra}, which is `!{prop}`")
+var d=diag.error(site.code,site.span.lo,site.span.hi,"{site.msg}, in {named(fname)}{extra}, which is `!{prop}`")
 if site.code=="E0511"{
 d.note("`!noalloc` code works on numbers and on the `Buf`s it is given by `mut` (a struct, a tuple or an `Opt` is free only where the optimizer removes it); build the `List`, `Str`, `Array` or closure outside and pass it in")
 }else if site.code=="E0512"{
@@ -1536,7 +1601,7 @@ missing.push(p)
 }
 if not missing.is_empty(){
 let list=missing.map(|m|"`!{m}`").join(" ")
-self.fail_call(c,missing,"`{c.name}` is called here and is not {list}, in `{fname}`{extra}")
+self.fail_call(c,missing,"`{c.name}` is called here and is not {list}, in {named(fname)}{extra}")
 }
 }
 }
@@ -1694,6 +1759,9 @@ for x in f.roots{
 roots.push(x)
 }
 c.verify_args(r.name,f)
+for bf in f.blocks{
+c.verify("the block of `{r.name}`",bf.bounds,bf.facts,"")
+}
 }
 if not r.declared.is_empty(){
 c.verify(r.name,r.declared,f,"")
@@ -1711,6 +1779,9 @@ roots.push(y)
 }
 c.verify("the closure",x.bounds,f," (written where {x.what} is expected)")
 c.verify_args("the closure",f)
+for bf in f.blocks{
+c.verify("the block of the closure",bf.bounds,bf.facts,"")
+}
 }
 var closures:List[Int]=[]
 for x in roots{

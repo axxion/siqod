@@ -139,7 +139,7 @@ fn the_trusted_base_is_what_was_recorded() {
 fn refusals_are_what_was_recorded() {
     let dir = common::root().join("compiler/tests/bounds");
     let bless = std::env::var_os("SIQ_BLESS").is_some_and(|v| !v.is_empty());
-    for name in ["refuse_basic", "refuse_calls", "refuse_values"] {
+    for name in ["refuse_basic", "refuse_calls", "refuse_values", "refuse_blocks"] {
         let src = std::fs::read_to_string(dir.join(format!("{name}.sq"))).unwrap().replace("\r\n", "\n");
         let work = common::program("t.sq", &src);
         let o = common::siq_in(&work, &["check", "--brief", "t.sq"]);
@@ -153,4 +153,83 @@ fn refusals_are_what_was_recorded() {
         let want = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
         assert_eq!(got.trim_end(), want.trim_end(), "{name}");
     }
+}
+
+// ---------------------------------------------------------------- 7.9a: blocks
+
+fn lf(s: &str) -> String {
+    s.replace("\r\n", "\n")
+}
+
+/// The command that runs a wasm module (the module's path follows it), if there is one.
+fn wasm_runtime() -> Option<Vec<String>> {
+    if let Ok(cmd) = std::env::var("SIQOD_WASMTIME") {
+        return Some(cmd.split_whitespace().map(String::from).collect());
+    }
+    let works = |cmd: &str| std::process::Command::new(cmd).arg("--version").output().is_ok_and(|o| o.status.success());
+    if works("wasmtime") {
+        return Some(["wasmtime", "-W", "max-wasm-stack=67108864", "--env", "PATH"].map(String::from).to_vec());
+    }
+    if works("node") {
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/wasm_node.mjs");
+        return Some(vec!["node".into(), "--no-warnings".into(), script.to_string_lossy().into_owned()]);
+    }
+    None
+}
+
+/// `noalloc { .. }` and `nopanic { .. }` in functions that are not bounded: the program is accepted and prints the same lines on the
+/// interpreter (optimized or not), natively on 1, 2 and 8 threads (leak check, SIR verifier) and on wasm.
+#[test]
+fn blocks_print_the_same_lines_everywhere() {
+    let dir = common::root().join("compiler/tests/bounds");
+    let src = lf(&std::fs::read_to_string(dir.join("ok_blocks.sq")).unwrap());
+    let want = lf(&std::fs::read_to_string(dir.join("ok_blocks.expected")).unwrap());
+    assert_eq!(common::codes(&src), Vec::<String>::new(), "the program must check clean");
+    assert_eq!(lf(&common::interp_named("ok_blocks.sq", &src, &[], &[]).unwrap()), want, "interpreter");
+    assert_eq!(lf(&common::interp_named("ok_blocks.sq", &src, &[], &["--no-opt"]).unwrap()), want, "interpreter, optimizer off");
+    #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+    for flags in [vec!["--check-leaks", "--verify"], vec!["--no-opt", "--check-leaks"]] {
+        let exe = common::build_exe("ok_blocks", &src, &flags).unwrap_or_else(|e| panic!("{flags:?}: {e}"));
+        for threads in ["1", "2", "8"] {
+            let out = common::run_exe_env(&exe, &[], &[("SIQ_THREADS", threads.as_ref())]);
+            assert_eq!(out.status.code(), Some(0), "{flags:?} threads={threads}: {}", String::from_utf8_lossy(&out.stderr));
+            assert_eq!(lf(&String::from_utf8_lossy(&out.stdout)), want, "native {flags:?} threads={threads}");
+        }
+        let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+    }
+    if let Some(cmd) = wasm_runtime() {
+        let bytes = common::build_target("ok_blocks.sq", &src, "wasm", true).expect("it has a main").unwrap_or_else(|e| panic!("wasm: {e:?}"));
+        let scratch = common::scratch("bounds-blocks-wasm");
+        let path = scratch.join("ok_blocks.wasm");
+        std::fs::write(&path, &bytes).unwrap();
+        let out = std::process::Command::new(&cmd[0]).args(&cmd[1..]).arg(&path).output().unwrap();
+        let _ = std::fs::remove_dir_all(&scratch);
+        assert_eq!(lf(&String::from_utf8_lossy(&out.stdout)), want, "wasm: {}", String::from_utf8_lossy(&out.stderr));
+    }
+}
+
+/// A block bounds the code inside it and nothing else: the function around it is bounded only when it says so, or, if private, when all
+/// of its body is; the words are names everywhere else.
+#[test]
+fn a_block_bounds_the_region_and_the_words_stay_names() {
+    // A function with a block is not bounded by it: a bounded caller needs the rest of the body to be bounded too.
+    let calls = "fn helper(n: Int) -> Int {\n    noalloc {\n        n.wrap_add(1)\n    }\n    let s = \"n={n}\"\n    s.byte_len()\n}\npub fn f(n: Int) -> Int !noalloc {\n    helper(n)\n}\nfn main() {}\n";
+    assert!(has(calls, "E0513"), "{:?}", common::codes(calls));
+    let clean = "fn helper(n: Int) -> Int {\n    noalloc nopanic {\n        n.wrap_add(1)\n    }\n}\npub fn f(n: Int) -> Int !noalloc !nopanic {\n    helper(n)\n}\nfn main() {}\n";
+    assert_eq!(common::codes(clean), Vec::<String>::new());
+    // The code outside is free, whatever it does.
+    let outside = "fn f(xs: List[Int], i: Int) -> Int {\n    let ys = [i]\n    let a = xs[i] + ys[0]\n    noalloc nopanic {\n        a.wrap_add(1)\n    }\n}\nfn main() {}\n";
+    assert_eq!(common::codes(outside), Vec::<String>::new());
+    // `noalloc` and `nopanic` are names where no `{` follows them, and in a condition.
+    let names = "struct S {\n    noalloc: Int\n    nopanic: Bool\n}\nfn main() {\n    let noalloc = true\n    let nopanic = S { noalloc: 1, nopanic: false }\n    let r = if noalloc {\n        nopanic.noalloc\n    } else {\n        2\n    }\n    match noalloc {\n        true => print(\"{r}\")\n        false => print(\"no\")\n    }\n}\n";
+    assert_eq!(common::codes(names), Vec::<String>::new());
+    assert_eq!(common::interp(names).unwrap().trim(), "1");
+    // The same bound twice is not a block.
+    assert!(!common::codes("fn main() {\n    noalloc noalloc {\n        1\n    }\n}\n").is_empty());
+    // A bounded function that has a block is still checked as a whole, once.
+    let whole = "pub fn f(n: Int) -> Int !noalloc {\n    nopanic {\n        n.wrap_add(1)\n    }\n    let s = \"n={n}\"\n    s.byte_len()\n}\nfn main() {}\n";
+    assert!(has(whole, "E0511"));
+    // A block in a closure is checked whatever the closure is for.
+    let closure = "fn main() {\n    let f = |x: Int| {\n        noalloc {\n            let ys = [x]\n            ys.len()\n        }\n    }\n    print(\"{f(1)}\")\n}\n";
+    assert!(has(closure, "E0511"));
 }

@@ -38,6 +38,9 @@ seen:List[Bool]
 shown:List[(Int,Int)]
 found:List[diag.Diag]
 root:Int
+// A `noalloc { .. }` block (7.9a) is proved instead of the whole function: where its braces are, in the program's text, and whether
+// this root is one (the messages say so).
+region:Bool
 }
 // Blocks that cannot go on: a trap, or a jump to blocks that cannot. What they build is for the message of the panic.
 fn trap_blocks(f:sir.Func)->List[Bool]{
@@ -214,6 +217,23 @@ via=e.callee
 a=e.call
 }
 }
+// The place in the function's own text that an instruction comes from: the call that code was inlined from, however deep, else its own
+// place; -1 when it has none. A `noalloc { .. }` block holds the code whose outermost place is inside it, a callee's inlined or not.
+fn outermost(f:sir.Func,at:Int)->Int{
+var a=at
+loop{
+if a==0{
+return -1
+}
+if a<sir.INLINED{
+return a-1
+}
+a=f.inlined[a-sir.INLINED].call
+}
+}
+fn within(regions:List[(Int,Int)],p:Int)->Bool{
+p>=0 and regions.any(|r|p>=r.0 and p<r.1)
+}
 impl Prover{
 fn info_of(mut self,g:Int)->Info{
 match self.info[g]{
@@ -272,7 +292,8 @@ from=", in `{f.name}`, which {rq} calls"
 if l.1!=""{
 from="{from} (code of `{l.1}`, left in place by the optimizer)"
 }
-var d=diag.error("E0511",pos,self.word(pos),"{what}{from}, in {rq}, which is `!noalloc`")
+let tail=if self.region{"in a `noalloc` block of {rq}"}else{"in {rq}, which is `!noalloc`"}
+var d=diag.error("E0511",pos,self.word(pos),"{what}{from}, {tail}")
 if s.kind==K_COPY{
 d.note("a struct field, a `Buf` or an `Array` is updated in place only when nobody else holds it: take it by `mut` (`fn f(p: mut P)`), so that the caller gives it up, or keep the numbers in locals and build the struct once")
 }else{
@@ -280,6 +301,30 @@ d.note("the compiler keeps a struct, a tuple, an `Opt` and the values a `mut` pa
 d.note("give back one value at most (a result, or one `mut` parameter: several `mut` buffers and the state go in one `mut` struct), keep the data in numbers and `Buf`s, read with `xs.at(i, d)` where `xs.get(i)` is not removed, and call a small helper, which is inlined, not a large one")
 }
 self.found.push(d)
+}
+fn fresh(mut self){
+self.seen=[]
+for _f in self.funcs{
+self.seen.push(false)
+}
+}
+// The code of `g` that comes from inside the blocks (`regions`), and every function that code calls, whole.
+fn visit_regions(mut self,g:Int,regions:List[(Int,Int)]){
+let i=self.info_of(g)
+let f=self.funcs[g]
+for s in i.sites{
+let p=outermost(f,f.values[s.v].at)
+if within(regions,p){
+self.report(g,s,p)
+}
+}
+self.seen.set(g,true)
+for c in i.calls{
+let p=outermost(f,f.values[c.1].at)
+if within(regions,p){
+self.visit(c.0,p)
+}
+}
 }
 // The functions `g` calls, depth first; `outer` is the last place of the program's own text on the way.
 fn visit(mut self,g:Int,outer:Int){
@@ -305,23 +350,28 @@ var info:List[Opt[Info]]=[]
 for _f in funcs{
 info.push(none)
 }
-var p=Prover{funcs:funcs,pairs:pairs,src:src,info:info,seen:[],shown:[],found:[],root:0}
+var p=Prover{funcs:funcs,pairs:pairs,src:src,info:info,seen:[],shown:[],found:[],root:0,region:false}
 for r in 0..funcs.len(){
 var at=-1
+var regions:List[(Int,Int)]=[]
 for m in funcs[r].marks{
 if m.0=="noalloc"{
 at=m.1
+}else if m.0.starts_with("noalloc_block:"){
+regions.push((m.0.byte_slice(14,m.0.byte_len()).int(),m.1))
 }
 }
-if at<0{
-continue
-}
+if at>=0{
 p.root=r
-p.seen=[]
-for _f in funcs{
-p.seen.push(false)
-}
+p.region=false
+p.fresh()
 p.visit(r,at)
+}else if not regions.is_empty(){
+p.root=r
+p.region=true
+p.fresh()
+p.visit_regions(r,regions)
+}
 }
 p.found
 }

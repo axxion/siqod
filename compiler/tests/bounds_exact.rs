@@ -222,3 +222,114 @@ fn what_the_check_accepts_costs_nothing_and_what_it_refuses_allocates() {
     let bad: Vec<String> = results.into_iter().filter_map(|r| r.err()).collect();
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
+
+/// 7.9a: the same measurement for a block, `noalloc { .. }` in a function that is not bounded (`/*NA*/ {` stands for it). What the function
+/// builds outside the block is its own (`own`), and only the code inside the block, and what it calls, is counted.
+fn block_table() -> Vec<(&'static str, String, f64, bool)> {
+    let setup = "    var a: Buf[Float] = Buf.new(8)\n    var b: Buf[Float] = Buf.new(8)\n";
+    let blk = |body: &str| format!("bench \"k\" {{\n{setup}{body}\n}}\n");
+    let mut t: Vec<(&'static str, String, f64, bool)> = Vec::new();
+    let mut add = |name: &'static str, kernel: &str, body: &str, own: f64, ok: bool| t.push((name, format!("{kernel}{}", blk(body)), 2.0 + own, ok));
+    let call = "    bench.black_box(kernel(a))";
+    add(
+        "an Opt of a number read in a loop, a list built outside",
+        "pub fn kernel(a: Buf[Float]) -> Float {\n    let note = [1, 2, 3]\n    var t = 0.0\n    /*NA*/ {\n        for i in 0..a.len() {\n            match a.get(i) {\n                some(v) => { t = t + v }\n                none => {}\n            }\n        }\n    }\n    t + note.len().to[Float]()\n}\n",
+        call,
+        1.0,
+        true,
+    );
+    add(
+        "a tuple in locals",
+        "pub fn kernel(a: Buf[Float]) -> Float {\n    var t = (0.0, 1.0)\n    /*NA*/ {\n        for i in 0..a.len() {\n            t = (t.0 + a[i], t.1 * 2.0)\n        }\n    }\n    t.0 + t.1\n}\n",
+        call,
+        0.0,
+        true,
+    );
+    add(
+        "a struct made by a small callee that is inlined",
+        "struct P { x: Float, y: Float }\nfn make(a: Float) -> P {\n    P { x: a, y: a + 1.0 }\n}\npub fn kernel(a: Buf[Float]) -> Float {\n    var t = 0.0\n    /*NA*/ {\n        for i in 0..a.len() {\n            let p = make(a[i])\n            t = t + p.x + p.y\n        }\n    }\n    t\n}\n",
+        call,
+        0.0,
+        true,
+    );
+    add(
+        "a struct made outside the block by a call that is not inlined",
+        "struct P { x: Float, y: Float }\nfn make(a: Buf[Float]) -> P {\n    var s = 0.0\n    for i in 0..a.len() {\n        s = s + a[i]\n    }\n    P { x: s, y: s }\n}\npub fn kernel(a: Buf[Float]) -> Float {\n    let p = make(a)\n    var t = p.x\n    /*NA*/ {\n        for i in 0..a.len() {\n            t = t + a[i]\n        }\n    }\n    t\n}\n",
+        call,
+        1.0,
+        true,
+    );
+    add(
+        "a struct given back across a call that is not inlined, in the block",
+        "struct P { x: Float, y: Float }\nfn make(a: Buf[Float]) -> P {\n    var s = 0.0\n    for i in 0..a.len() {\n        s = s + a[i]\n    }\n    P { x: s, y: s }\n}\npub fn kernel(a: Buf[Float]) -> Float {\n    var t = 0.0\n    /*NA*/ {\n        let p = make(a)\n        t = p.x + p.y\n    }\n    t\n}\n",
+        call,
+        0.0,
+        false,
+    );
+    add(
+        "the same struct, made by a private function the block calls",
+        "struct P { x: Float, y: Float }\nfn make(a: Buf[Float]) -> P {\n    var s = 0.0\n    for i in 0..a.len() {\n        s = s + a[i]\n    }\n    P { x: s, y: s }\n}\nfn twice(a: Buf[Float]) -> Float {\n    let p = make(a)\n    p.x + p.y\n}\npub fn kernel(a: Buf[Float]) -> Float {\n    var t = 0.0\n    /*NA*/ {\n        for _i in 0..a.len() {\n            t = t + twice(a)\n        }\n    }\n    t\n}\n",
+        call,
+        0.0,
+        false,
+    );
+    add(
+        "an Opt kept across the iterations of a loop in the block",
+        "pub fn kernel(a: Buf[Float]) -> Float {\n    var best: Opt[Float] = none\n    /*NA*/ {\n        for i in 0..a.len() {\n            best = a.get(i)\n        }\n    }\n    best.unwrap_or(0.0)\n}\n",
+        call,
+        0.0,
+        false,
+    );
+    add(
+        "a field updated in a struct the caller still holds, in the block",
+        "struct P { x: Float, y: Float }\npub fn kernel(p: P, a: Buf[Float]) -> Float {\n    var q = p\n    var t = 0.0\n    /*NA*/ {\n        for i in 0..a.len() {\n            q.x = q.x + a[i]\n            t = t + q.x\n        }\n    }\n    t + p.x\n}\n",
+        "    let p = P { x: 1.0, y: 1.0 }\n    bench.black_box(kernel(p, a))",
+        1.0,
+        false,
+    );
+    add(
+        "a closure that captures, in the block",
+        "pub fn kernel(a: Buf[Float]) -> Float {\n    var t = 0.0\n    let k = a.len()\n    /*NA*/ {\n        let f = |x: Float| x + k.to[Float]()\n        t = t + f(1.0)\n    }\n    t\n}\n",
+        call,
+        0.0,
+        false,
+    );
+    add(
+        "the block is in a loop, and what is built between the blocks is free",
+        "pub fn kernel(a: Buf[Float]) -> Float {\n    var t = 0.0\n    for i in 0..4 {\n        let note = \"round {i}\"\n        /*NA*/ {\n            for j in 0..a.len() {\n                t = t + a[j]\n            }\n        }\n        t = t + note.byte_len().to[Float]()\n    }\n    t\n}\n",
+        call,
+        8.0,
+        true,
+    );
+    t
+}
+
+#[test]
+fn a_block_is_counted_like_a_function_and_only_the_block() {
+    let cases = block_table();
+    let results = common::parallel(&cases, |(name, src, base, ok)| {
+        let said = src.replace("/*NA*/ {", "noalloc {");
+        let plain = src.replace("/*NA*/ {", "{");
+        let codes: Vec<String> = common::codes(&said).into_iter().filter(|c| c.starts_with('E')).collect();
+        if *ok {
+            if !codes.is_empty() {
+                return Err(format!("{name}: an accepted program is refused: {codes:?}"));
+            }
+            let got = allocs_per_op(name, &said)?;
+            if (got - base).abs() > 0.05 {
+                return Err(format!("{name}: accepted, but it costs {got} allocs/op where the program makes {base}"));
+            }
+        } else {
+            if !codes.iter().any(|c| c == "E0511") {
+                return Err(format!("{name}: E0511 expected, got {codes:?}"));
+            }
+            let got = allocs_per_op(name, &plain)?;
+            if got < base + 0.9 {
+                return Err(format!("{name}: refused, but it costs {got} allocs/op where the program makes {base}: the refusal is not exact"));
+            }
+        }
+        Ok(())
+    });
+    let bad: Vec<String> = results.into_iter().filter_map(|r| r.err()).collect();
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}

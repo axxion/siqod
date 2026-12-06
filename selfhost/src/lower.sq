@@ -91,6 +91,8 @@ pub reflect_index:Map[Int,Int]
 pub pcache:Map[Int,Int]
 // The deep places (7.19) taken out of their containers and not yet put back, by the span of the place.
 pub ptake:Map[Int,TakeChain]
+// The `noalloc { .. }` blocks (7.9a) written in this function, by the span of their braces; the function gets a mark for each.
+pub nablocks:List[(Int,Int)]
 }
 // One step of a taken place: the container as it is with a placeholder in the taken slot, which step it was (0 an
 // element of a list, 1 a field of a struct, 2 a field of a tuple), the index value or field number.
@@ -281,7 +283,7 @@ out
 fn new_fs(f:sir.Func,subst:Map[Str,types.Ty],ret_ty:types.Ty)->Fs{
 var sealed:Map[Int,Bool]=Map.new()
 let _p=sealed.insert(0,true)
-Fs{f:f,cur:0,subst:subst,ret_ty:ret_ty,self_ty:none,fn_name:"",defs:Map.new(),var_ty:Map.new(),sealed:sealed,incomplete:Map.new(),preds:[[]],loops:[],defers:[],mut_vars:[],cells:[],pcells:[],ens:[],temps:0,reflect_index:Map.new(),pcache:Map.new(),ptake:Map.new()}
+Fs{f:f,cur:0,subst:subst,ret_ty:ret_ty,self_ty:none,fn_name:"",defs:Map.new(),var_ty:Map.new(),sealed:sealed,incomplete:Map.new(),preds:[[]],loops:[],defers:[],mut_vars:[],cells:[],pcells:[],ens:[],temps:0,reflect_index:Map.new(),pcache:Map.new(),ptake:Map.new(),nablocks:[]}
 }
 pub fn new_lw(ck:typeck.Ck)->Lw{
 let unit=types.Ty.TUnit
@@ -696,6 +698,9 @@ self.term(sir.Term.TReturn(out))
 }
 // ------------------------------------------------------------ statements
 fn block(mut self,b:ast.Block)->Int{
+if b.bounds.contains("noalloc")and b.span.lo<self.src.byte_len(){
+self.fs.nablocks.push((b.span.lo,b.span.hi))
+}
 self.fs.defers.push([])
 var last:Opt[Int]=none
 let n=b.stmts.len()
@@ -733,6 +738,10 @@ if not self.fs.ptake.is_empty(){
 panic("internal error: a deep place was taken out of its container and not put back")
 }
 self.fs.f.pos=0
+// What `noalloc.sq` proves of a block: the code of this function that comes from inside its braces, and what that code calls.
+for r in self.fs.nablocks{
+self.fs.f.marks.push(("noalloc_block:{r.0}",r.1))
+}
 self.fs.f
 }
 fn stmt(mut self,s:ast.Stmt)->Opt[Int]{
@@ -5936,6 +5945,16 @@ f.marks.push(("noalloc",decl.name.span.lo))
 self.fs=saved
 self.funcs.set(id,f)
 }
+// Whether the body has a `noalloc { .. }` block.
+fn has_noalloc_block(self,decl:ast.FnDecl)->Bool{
+match decl.body{
+some(b)=>ast.walk_block(b,[]).any(|e|match e.kind{
+BlockExpr(x)=>x.bounds.contains("noalloc")
+_=>false
+})
+none=>false
+}
+}
 // Whether the function says `!noalloc` itself or through the method of the trait it implements.
 fn declares_noalloc(self,key:InstKey,decl:ast.FnDecl)->Bool{
 if decl.effects.any(|x|x.name=="noalloc"){
@@ -6058,7 +6077,7 @@ Impl(d)=>{
 for sub in d.items{
 match sub.kind{
 Fn(m)=>{
-if m.body.is_some()and m.generics.all(|g|starts_lower(g.name.name))and self.declares_noalloc(InstKey{f:FnRef.FImpl(ii,m.name.name),subst:[]},m){
+if m.body.is_some()and m.generics.all(|g|starts_lower(g.name.name))and(self.declares_noalloc(InstKey{f:FnRef.FImpl(ii,m.name.name),subst:[]},m)or self.has_noalloc_block(m)){
 let _id=self.request(FnRef.FImpl(ii,m.name.name),Map.new())
 }
 }
@@ -6315,7 +6334,7 @@ lw.noalloc_closures=bounded
 lw.prove_all=true
 lw.lower_program()
 var funcs=lw.funcs
-if not funcs.any(|f|f.marks.any(|m|m.0=="noalloc")){
+if not funcs.any(|f|f.marks.any(|m|m.0=="noalloc"or m.0.starts_with("noalloc_block:"))){
 return []
 }
 match ctfe.evaluate(funcs,lw.ck.cx,lw.comptimes){
