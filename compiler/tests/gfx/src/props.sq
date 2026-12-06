@@ -910,3 +910,102 @@ test "a layer over an empty clip draws nothing and does not trap" {
     cv.restore()
     assert cv.image().px == gfx.Image.new(12, 12).px
 }
+
+fn gray_row(vals: List[Int]) -> gfx.Image {
+    var im = gfx.Image.new(vals.len(), 1)
+    for i in 0..vals.len() {
+        im.px[i] = gfx.Color.rgb(vals[i], 255 - vals[i], 7).pixel().to[U32]()
+    }
+    im
+}
+
+fn blocks(w: Int, h: Int) -> gfx.Image {
+    var im = gfx.Image.new(w, h)
+    for y in 0..h {
+        for x in 0..w {
+            let v = if (x + y) % 2 == 0 { 255 } else { 0 }
+            im.px[y * w + x] = gfx.Color.rgb(v, v, v).pixel().to[U32]()
+        }
+    }
+    im
+}
+
+test "the box filter averages the rectangle each pixel covers, exactly, with the edges by their part" {
+    // 4 to 2: the mean of pairs, rounded; 3 to 2: pixel 0 is 2/3 of the first and 1/3 of the second, pixel 1 the other way
+    let two = gray_row([0, 255, 100, 101]).box_down(2, 1)
+    assert two.width == 2 and two.height == 1
+    assert two.at(0, 0).r == 128 and two.at(1, 0).r == 101
+    assert two.at(0, 0).g == 128 and two.at(1, 0).b == 7
+    let three = gray_row([0, 90, 180]).box_down(2, 1)
+    assert three.at(0, 0).r == 30 and three.at(1, 0).r == 150
+    // a checker shrunk by its own period is grey everywhere; the same size or larger keeps the image
+    let grey = blocks(8, 8).box_down(4, 4)
+    for i in 0..16 { assert grey.px[i] == gfx.Color.rgb(128, 128, 128).pixel().to[U32]() }
+    assert blocks(8, 8).box_down(8, 8).px == blocks(8, 8).px
+    assert blocks(8, 8).box_down(20, 9).width == 8
+    // premultiplied: one opaque and one clear pixel give half the alpha and the colour of the opaque one
+    var h = gfx.Image.new(2, 1)
+    h.px[0] = gfx.Color.rgba(200, 100, 50, 255).pixel().to[U32]()
+    let half = h.box_down(1, 1)
+    assert (half.px[0].to[Int]() >> 24) == 128
+    assert half.at(0, 0).r >= 198 and half.at(0, 0).r <= 202
+    // a plain image stays plain at any size
+    var flat = gfx.Image.new(37, 23)
+    flat.clear(gfx.Color.rgb(12, 34, 56))
+    let fl = flat.box_down(5, 3)
+    for i in 0..15 { assert fl.px[i] == gfx.Color.rgb(12, 34, 56).pixel().to[U32]() }
+}
+
+test "a diagonal edge shrunk by the box filter is smooth where a point read has only two levels" {
+    // a 64 x 64 black and white split along the diagonal, down to 16 x 16: the edge pixels hold the levels in between with the box and only 0 and 255
+    // when each pixel reads the point at its centre (what `draw_image` does)
+    var im = gfx.Image.new(64, 64)
+    for y in 0..64 {
+        for x in 0..64 {
+            let v = if x * 3 > y * 5 + 7 { 255 } else { 0 }
+            im.px[y * 64 + x] = gfx.Color.rgb(v, v, v).pixel().to[U32]()
+        }
+    }
+    let boxed = im.box_down(16, 16)
+    var levels: List[Int] = []
+    var nearest_levels: List[Int] = []
+    var smooth = 0
+    for y in 0..16 {
+        for x in 0..16 {
+            let b = boxed.at(x, y).r
+            if b > 0 and b < 255 and not levels.contains(b) { levels.push(b) }
+            let n = im.at(x * 4 + 2, y * 4 + 2).r
+            if n > 0 and n < 255 { nearest_levels.push(n) }
+            if b > 0 and b < 255 { smooth += 1 }
+        }
+    }
+    assert nearest_levels.len() == 0
+    assert levels.len() >= 4
+    assert smooth >= 14
+    // the light is kept: the mean of the 16 x 16 is the mean of the 64 x 64 to a rounding
+    var sum_a = 0
+    var sum_b = 0
+    for i in 0..4096 { sum_a += im.px[i].to[Int]() & 255 }
+    for i in 0..256 { sum_b += boxed.px[i].to[Int]() & 255 }
+    assert abs_i(sum_a - sum_b * 16) <= 256 * 8
+}
+
+test "mips halve to one pixel, level_for picks the smallest level that is not smaller, and draw_image_box is the box filter drawn at its own size" {
+    let im = blocks(16, 16)
+    let m = im.mips()
+    assert m.len() == 5 and m[0].width == 16 and m[1].width == 8 and m[4].width == 1 and m[4].height == 1
+    assert im.level_for(16, 16) == 0 and im.level_for(8, 8) == 1 and im.level_for(5, 5) == 1 and im.level_for(4, 4) == 2 and im.level_for(1, 1) == 4
+    assert gray_row([0, 255, 255, 255, 255]).mips().len() == 4
+    let src = checker(16, 12)
+    var c = gfx.Canvas.new(8, 8)
+    c.draw_image_box(src, 0.0, 0.0, 8.0, 6.0, 255)
+    let want = src.box_down(8, 6)
+    for y in 0..8 {
+        for x in 0..8 {
+            assert c.image().pixel(x, y) == (if y < 6 { want.pixel(x, y) } else { 0 })
+        }
+    }
+    var s = gfx.Scene.new(8, 8)
+    s.draw_image_box(src, 0.0, 0.0, 8.0, 6.0, 255)
+    assert s.image().px == c.image().px
+}
