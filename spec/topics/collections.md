@@ -53,3 +53,31 @@ Set: `Set.new()` `len()` `contains(x)` `insert(x)->Bool` `remove(x)->Bool` `to_l
 `Shared[T]` and `Atomic[T]` hold one value across tasks (see `siq topic tasks`). To change a map's value in place, with no copy of a list or `Str` in it: `m.edit(k, default, |mut v| v.push(x))` (`Map` and `OrdMap`; the closure may not name `m`, E0510).
 
 Reflection: `type_info[T].variants` gives `v.name`, `v.get(x)` and `v.make(fields)`.
+
+## Deque (`use std.deque`)
+
+`deque.Deque[T]` is a ring buffer: `push_back`, `push_front`, `pop_back`, `pop_front` are O(1) (amortized), `d.get(i)` and `d[i]` are O(1). A queue is `push_back` + `pop_front`, a stack `push_back` + `pop_back`, a sliding window both.
+
+```siqod run
+use std.deque
+
+fn main() {
+    var d: deque.Deque[Int] = deque.Deque.new()
+    d.push_back(2)
+    d.push_back(3)
+    d.push_front(1)
+    print(d)
+    print("{d.pop_front().show()} {d.pop_back().show()} {d[0]} {d.len()}")
+}
+```
+
+```output
+Deque[1, 2, 3]
+some(1) some(3) 2 1
+```
+
+```
+new() with_capacity(n) from_list(xs) len() is_empty() capacity() push_back(x) push_front(x) pop_back()->Opt pop_front()->Opt front()->Opt back()->Opt
+get(i)->Opt get_or(i, d) set(i, x)->Bool insert(i, x)->Bool remove(i)->Opt (O(len)) truncate(n) clear() extend(xs) retain(|x| keep) for_each(|x| ..) to_list() contains(x) d[i]
+```
+`==`, `Hash` and `Show` go by the values front to back (not by where the ring starts); `clone()` copies. A position out of range is `none` or `false`; only `d[i]` traps.
