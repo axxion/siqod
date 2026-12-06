@@ -242,6 +242,36 @@ fn code_actions_offer_the_fixes() {
     finish(c);
 }
 
+/// 7.10: a patch with `todo()` placeholders carries them as `holes` in the data of the diagnostic, and its action says what to fill.
+#[test]
+fn placeholders_travel_with_the_patch() {
+    let mut c = Client::start();
+    c.request("initialize", "{}");
+    let uri = "file:///h.sq";
+    let n = c.open(uri, "struct P {
+    x: Int
+    y: Int
+}
+pub fn main() {
+    let p = P { x: 1 }
+    print(\"{p.x}\")
+}
+");
+    let ds = diagnostics(&n);
+    assert_eq!(ds.len(), 1, "{ds:?}");
+    let data = ds[0].get("data").unwrap();
+    assert_eq!(data.get("safe"), Some(&Value::Bool(false)));
+    let holes = data.get("holes").unwrap().as_array().unwrap();
+    assert_eq!(holes.len(), 1);
+    assert_eq!(holes[0].get("name").and_then(Value::as_str), Some("y"));
+    assert_eq!(holes[0].get("ty").and_then(Value::as_str), Some("Int"));
+    let r = c.request("textDocument/codeAction", &format!("{{\"textDocument\":{{\"uri\":{}}},\"range\":{{\"start\":{{\"line\":5,\"character\":12}},\"end\":{{\"line\":5,\"character\":12}}}},\"context\":{{\"diagnostics\":[]}}}}", json::str(uri)));
+    let actions = r.get("result").unwrap().as_array().unwrap();
+    assert_eq!(actions[0].get("title").and_then(Value::as_str), Some("E0402: apply the patch, then fill y: Int"));
+    assert_eq!(actions[0].get("isPreferred"), Some(&Value::Bool(false)));
+    finish(c);
+}
+
 #[test]
 fn completion_of_names_and_members() {
     let mut c = Client::start();

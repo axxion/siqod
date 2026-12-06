@@ -650,6 +650,8 @@ Rule: every diagnostic carries at least one concrete fix unless none can exist. 
 }
 ```
 
+Three levels of patch (7.10). A safe patch (`"safe": true`) is applied by `siq fix`. A guess (the closest name) and a patch with placeholders are `"safe": false`, and only `siq fix --all` applies them. A patch with placeholders is for the cases where the shape of the right text is known and the text is not: a missing struct field, a missing match arm, a missing trait method, a missing argument. The patch writes `todo()` (a built-in of type `Never`, so it checks anywhere, and a program that reaches it stops with `todo`) and the diagnostic carries `"holes": [{"name": "y", "ty": "Int", "fix": 0, "at": 5, "len": 6}]`, one entry per `todo()` of the patch in order: what it stands for (a field, a pattern, a method, `argN`), the type a replacement must have (`_`: any), the index of the fix, and the byte offset and length of the `todo()` in the `with` text. A model applies the patch and replaces each placeholder; nothing fills one by default, so a program with a hole open is never silently complete. Human output says `= fill:`, `--brief` ends with `| fill name: ty`, the language server puts `holes` in the `data` of the diagnostic and says in the title of the action what is left to fill (the standard text edit has no tab stops). `todo()` was chosen over a reserved `_hole` name because it needs no new rule in the checker (nothing is weakened) and `siq fix --all` already wrote it.
+
 Diagnostics do not cascade: when a file has syntax errors, semantic passes are skipped; patterns that failed to type-check produce no coverage warnings.
 
 ---

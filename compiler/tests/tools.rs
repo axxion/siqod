@@ -54,6 +54,49 @@ fn json_diagnostics_say_whether_a_fix_is_safe() {
     assert!(json.contains("\"safe\":true") && json.contains("\"safe\":false"), "{json}");
 }
 
+/// 7.10: a patch with `todo()` placeholders names them (`holes`: what each stands for, its type, where it lies in the text of
+/// the fix), is never safe, and a safe patch has no holes.
+#[test]
+fn json_diagnostics_name_the_holes_of_a_patch() {
+    let src = "struct P {
+    x: Int
+    y: Int
+}
+enum K {
+    A
+    B
+}
+fn two(a: Int, b: Str) -> Int {
+    a + b.len()
+}
+fn pick(k: K) -> Int {
+    match k {
+        K.A => 1
+    }
+}
+fn main() {
+    let p = P { x: 1 }
+    let n = two(1)
+    print(\"{p.x} {n} {pick(K.A)}\")
+}
+";
+    let json: Vec<String> = common::check_json(src).iter().map(|d| d.to_json()).collect();
+    let json = json.join(",");
+    assert!(json.contains("\"holes\":[{\"name\":\"y\",\"ty\":\"Int\",\"fix\":0,\"at\":5,\"len\":6}]"), "{json}");
+    assert!(json.contains("\"holes\":[{\"name\":\"arg2\",\"ty\":\"Str\",\"fix\":0,\"at\":2,\"len\":6}]"), "{json}");
+    assert!(json.contains("\"holes\":[{\"name\":\"B\",\"ty\":\"Int\",\"fix\":0,\"at\":"), "{json}");
+    assert!(!json.contains("\"safe\":true,\"holes\""), "{json}");
+    // The program with the placeholders left in it compiles; the placeholders are the only thing `--all` adds.
+    let (all, _, errors) = fix(src, true);
+    assert_eq!(errors, 0, "{all}");
+    assert_eq!(all.matches("todo()").count(), 3, "{all}");
+    // The brief form ends with the names to fill.
+    let dir = project(src);
+    let o = common::siq_in(&dir, &["check", "--brief", "t.sq"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(o.stderr.contains("| fill y: Int"), "{}", o.stderr);
+}
+
 const LIB: &str = "/// A point.\n@derive(Eq)\npub struct P {\n    pub x: Int\n    y: Int\n}\nimpl P {\n    /// The origin.\n    pub fn origin() -> P {\n        P { x: 0, y: 0 }\n    }\n    fn secret(self) -> Int {\n        self.y\n    }\n    pub fn sum(self) -> Int {\n        self.x + self.secret()\n    }\n}\n/// Distance from the origin, squared.\npub fn dist(p: P, scale: Int) -> Int !panic\n    requires scale > 0\n{\n    p.sum() * scale\n}\nfn helper() -> Int {\n    dist(P.origin(), 1) + dist(P.origin(), 2)\n}\n";
 
 /// `siq ARGS` in a directory holding `LIB` as `t.sq`: what it printed, or its error.

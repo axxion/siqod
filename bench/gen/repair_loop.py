@@ -14,6 +14,12 @@ For every failing program the script runs `siq check --json`, then `siq fix` onc
 so the report is per code of the first error: how many programs, how often that diagnostic offers a fix, how often one
 `siq fix` leaves a program that compiles, how often `--all` does, how often the code is gone but others remain, and
 how often the program is no better. Codes whose fix never helps are the ones to give better messages.
+
+`--holes` (7.10) adds two mutation operators that leave a patch with placeholders (a call with its last argument dropped,
+a struct literal with its last field dropped) and a second report on the failing programs whose diagnostics all carry
+`holes`: `siq fix --all` writes the placeholders, a scripted filler gives each hole the default of its type (`0`, `0.0`,
+`false`, `""`; a type it does not know stays `todo()`), and the report counts the programs that compile, that run to the
+same output as the program they were made from, and that still hold a `todo()`. The oracle is the original program's output.
 """
 
 import argparse
@@ -199,6 +205,34 @@ OPERATORS = [
 ]
 
 
+HOLE_OPERATORS = [
+    ("drop_last_arg", regex_op(r"\b([a-z_]\w*\((?:[^()\"]*?))(?:, )?[^(),\"]+\)", r"\1)")),
+    ("drop_last_field", regex_op(r"\b([A-Z]\w*) \{([^{}\"]*?), \w+: [^{},\"]+\}", r"\1 {\2}")),
+]
+DEFAULTS = {"Int": "0", "Float": "0.0", "Bool": "false", "Str": '""'}
+
+
+def fill_defaults(text, holes):
+    """The holes (in the order of the placeholders in `text`) filled by the default of their type, and how many were left."""
+    parts = text.split("todo()")
+    if len(parts) - 1 != len(holes):
+        return None, 0
+    out = parts[0]
+    left = 0
+    for h, rest in zip(holes, parts[1:]):
+        d = DEFAULTS.get(h["ty"])
+        if d is None:
+            d = "todo()"
+            left += 1
+        out += d + rest
+    return out, left
+
+
+def run_text(siq, path):
+    p = subprocess.run([siq, "run", path], capture_output=True, text=True, encoding="utf8", timeout=60)
+    return p.returncode, p.stdout
+
+
 def siq_json(siq, files):
     """`siq check --json` over files: {file: [diagnostic, ...]} (checked in batches)."""
     result = {}
@@ -227,7 +261,8 @@ def siq_fix(siq, files, all_):
         subprocess.run([siq, "fix"] + (["--all"] if all_ else []) + files[k:k + 25], capture_output=True, text=True, encoding="utf8")
 
 
-def make_mutants(programs, seed, out_dir, limit):
+def make_mutants(programs, seed, out_dir, limit, ops=None):
+    ops = ops or OPERATORS
     rng = random.Random(seed)
     files = []
     for d in programs:
@@ -237,7 +272,7 @@ def make_mutants(programs, seed, out_dir, limit):
             with open(os.path.join(d, name), encoding="utf8", newline="") as f:
                 text = f.read().replace("\r\n", "\n")
             body = "\n".join(l for l in text.split("\n") if not l.startswith("//!"))
-            for op_name, op in OPERATORS:
+            for op_name, op in ops:
                 mutant = op(body, rng)
                 if mutant is None or mutant == body:
                     continue
@@ -253,6 +288,59 @@ def make_mutants(programs, seed, out_dir, limit):
     return files
 
 
+def report_holes(siq, work, failing, before, programs):
+    """The scripted filler on the programs whose diagnostics all carry holes (7.10)."""
+    originals = {}
+    for d in programs:
+        for name in os.listdir(d):
+            if name.endswith(".sq"):
+                originals[name[:-3]] = os.path.join(d, name)
+    filled = os.path.join(work, "filled")
+    shutil.rmtree(filled, ignore_errors=True)
+    os.makedirs(filled)
+    n = {"programs": 0, "holes": 0, "first_has_holes": 0, "compiles": 0, "same_output": 0, "still_todo": 0, "unmatched": 0}
+    for f in failing:
+        name = os.path.basename(f)
+        diags = before[name]
+        if diags[0].get("holes"):
+            n["first_has_holes"] += 1
+        if not all(d.get("holes") for d in diags):
+            continue
+        holes = []
+        for d in diags:
+            for h in d["holes"]:
+                holes.append((d["fix"][h["fix"]]["offset"] + h["at"], h))
+        holes = [h for _, h in sorted(holes, key=lambda x: x[0])]
+        n["programs"] += 1
+        n["holes"] += len(holes)
+        path = os.path.join(filled, name)
+        shutil.copy(f, path)
+        siq_fix(siq, [path], True)
+        with open(path, encoding="utf8", newline="") as fh:
+            text = fh.read()
+        text, left = fill_defaults(text, holes)
+        if text is None:
+            n["unmatched"] += 1
+            continue
+        with open(path, "w", encoding="utf8", newline="\n") as fh:
+            fh.write(text)
+        if left:
+            n["still_todo"] += 1
+        if siq_json(siq, [path]).get(name):
+            continue
+        n["compiles"] += 1
+        base = originals.get(name.split(".")[0])
+        if base:
+            try:
+                if run_text(siq, base) == run_text(siq, path):
+                    n["same_output"] += 1
+            except subprocess.TimeoutExpired:
+                pass
+    print(f"\nholes: {n['first_has_holes']} of {len(failing)} failing programs have holes in their first error; "
+          f"{n['programs']} have them in every error ({n['holes']} holes): scripted filler by type compiles {n['compiles']}, "
+          f"runs to the original output {n['same_output']}, {n['still_todo']} keep a todo(), {n['unmatched']} unmatched")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--siq", required=True)
@@ -262,6 +350,7 @@ def main():
     ap.add_argument("--limit", type=int, default=0, help="at most this many programs (a seeded sample)")
     ap.add_argument("--keep", help="keep the working files in this directory")
     ap.add_argument("--json", help="write the report as JSON")
+    ap.add_argument("--holes", action="store_true", help="also mutate into patches with placeholders and report a scripted filler")
     args = ap.parse_args()
     siq = os.path.abspath(args.siq)
     work = args.keep or tempfile.mkdtemp(prefix="siq-repair-")
@@ -278,7 +367,7 @@ def main():
                 shutil.copy(os.path.join(args.failing, name), os.path.join(orig, name))
         candidates = [os.path.join(orig, n) for n in sorted(os.listdir(orig))]
     else:
-        candidates = make_mutants(args.programs, args.seed, orig, args.limit)
+        candidates = make_mutants(args.programs, args.seed, orig, args.limit, OPERATORS + HOLE_OPERATORS if args.holes else None)
     before = siq_json(siq, candidates)
     failing = [f for f in candidates if before.get(os.path.basename(f))]
     # The same programs, fixed once, on copies.
@@ -345,6 +434,8 @@ def main():
     print(f"{'code':<8}{'n':>5}{'has fix':>9}{'fix ok':>8}{'all ok':>8}{'gone':>7}{'fewer':>7}{'same':>6}  no better, for example")
     for r in rows:
         print(f"{r['code']:<8}{r['programs']:>5}{r['first_has_fix']:>9}{r['compiles_after_fix']:>8}{r['compiles_after_fix_all']:>8}{r['code_gone_after_fix']:>7}{r['fewer_errors_after_fix']:>7}{r['no_better_after_fix']:>6}  {' '.join(r['examples_no_better'])}")
+    if args.holes:
+        report_holes(siq, work, failing, before, args.programs)
     if args.json:
         with open(args.json, "w", encoding="utf8") as f:
             json.dump(summary, f, indent=1)

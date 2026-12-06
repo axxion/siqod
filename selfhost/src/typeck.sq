@@ -38,7 +38,7 @@ PDiscarded(types.Ty,ast.Span,types.Ty,Bool)
 // An argument passed through the `...` of a variadic C function.
 PVariadic(types.Ty,ast.Span)
 // A `match`: the scrutinee type and its arms.
-PMatch(types.Ty,List[MArm])
+PMatch(types.Ty,List[MArm],types.Ty)
 // A `let` or `for` pattern, which must match every value.
 PIrrefutable(types.Ty,ast.Pat,Str)
 // A value put into text by `\{x}` or by `print(x)` (the flag): an `Opt` or `Res` there is E0482.
@@ -1195,7 +1195,7 @@ var marms:List[MArm]=[]
 for arm in arms{
 marms.push(MArm{pat:arm.pat,guarded:arm.guard.is_some(),span:arm.span})
 }
-self.pending.push(Pending.PMatch(st,marms))
+self.pending.push(Pending.PMatch(st,marms,types.Ty.TNever))
 self.record(e,if all_never{types.Ty.TNever}else{types.Ty.TUnit})
 }
 BlockExpr(b)=>{
@@ -2176,7 +2176,7 @@ var marms:List[MArm]=[]
 for arm in arms{
 marms.push(MArm{pat:arm.pat,guarded:arm.guard.is_some(),span:arm.span})
 }
-self.pending.push(Pending.PMatch(st,marms))
+self.pending.push(Pending.PMatch(st,marms,result))
 if all_never{types.Ty.TNever}else{result}
 }
 For{pat,iter,body}=>{
@@ -2951,7 +2951,26 @@ let fname=src_text(callee)
 self.err("E0404",e.span.lo,e.span.hi,"`{fname}` takes at least {params.len()} argument{if params.len()==1{""}else{"s"}}, but {args.len()} were given")
 }else if not variadic and params.len()!=args.len(){
 let fname=src_text(callee)
-self.err("E0404",e.span.lo,e.span.hi,"`{fname}` takes {params.len()} argument{if params.len()==1{""}else{"s"}}, but {args.len()} were given")
+var d=diag.error("E0404",e.span.lo,e.span.hi,"`{fname}` takes {params.len()} argument{if params.len()==1{""}else{"s"}}, but {args.len()} were given")
+// Too few arguments: one `todo()` per missing parameter, for the one who knows what they are (7.10).
+var lent=false
+for i in args.len()..params.len(){
+if types.is_mut_arg(params[i]){
+lent=true
+}
+}
+if args.len()<params.len()and not lent{
+var text=""
+var specs:List[(Str,Str)]=[]
+for i in args.len()..params.len(){
+text="{text}{if i>0{", "}else{""}}todo()"
+specs.push(("arg{i + 1}",self.cx.show(types.unmut(params[i]))))
+}
+let at=if args.is_empty(){e.span.hi-1}else{args[args.len()-1].expr.span.hi}
+d.fix(at,at,text)
+d.name_holes(specs)
+}
+self.cx.findings.push(d)
 }
 var modes=self.param_modes(callee)
 if modes.is_none(){
@@ -4142,7 +4161,9 @@ let names=missing.map(|m|"`{m.name}`")
 let insert=missing.map(|m|"{m.name}: todo()")
 let close=e.span.hi-1
 let sep=if fields.is_empty(){" "}else{", "}
-self.cx.findings.push(diag.fixed("E0402",e.span.lo,e.span.hi,"missing field{if missing.len()==1{""}else{"s"}} {names.join(", ")} in `{target.owner}`",close,close,"{sep}{insert.join(", ")} "))
+var d=diag.fixed("E0402",e.span.lo,e.span.hi,"missing field{if missing.len()==1{""}else{"s"}} {names.join(", ")} in `{target.owner}`",close,close,"{sep}{insert.join(", ")} ")
+d.name_holes(missing.map(|m|(m.name,self.cx.show(m.ty))))
+self.cx.findings.push(d)
 }
 match self.struct_decls.get(target.owner){
 some(sd)=>{
@@ -5246,7 +5267,7 @@ var d=diag.error("E0432",span.lo,span.hi,"`?` cannot convert error `{a}` into `{
 d.note("add a variant holding it to `{b}` (e.g. `Wrapped({a})`), or implement `From[{a}] for {b}`")
 self.cx.findings.push(d)
 }
-fn check_match(mut self,ty0:types.Ty,arms:List[MArm]){
+fn check_match(mut self,ty0:types.Ty,arms:List[MArm],rt:types.Ty){
 let ty=self.zonk(ty0)
 if ty==types.Ty.TError{
 return
@@ -5330,6 +5351,9 @@ let names=list.map(|w|"`{w}`")
 var d=diag.error("E0430",lo,hi,"non-exhaustive match on `{shown}`: {names.join(", ")} not covered")
 if close>0{
 d.fix(close,close,insert)
+// A match used as a statement has no type for its arms (7.10).
+let armty=if rt==types.Ty.TNever{"_"}else{self.cx.show(rt)}
+d.name_holes(list.map(|w|(w,armty)))
 }
 if list.contains("_"){
 d.note("this type has unlimited values; add a final `_ => ...` arm")
@@ -5537,7 +5561,7 @@ self.cx.findings.push(d)
 _=>{}
 }
 }
-PMatch(ty0,arms)=>self.check_match(ty0,arms)
+PMatch(ty0,arms,rt)=>self.check_match(ty0,arms,rt)
 PLength(t0,span)=>{
 match self.zonk(t0){
 TBuiltin(b,a)=>{
