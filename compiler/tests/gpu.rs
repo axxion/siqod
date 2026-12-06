@@ -514,7 +514,7 @@ fn the_validator_refuses_stores_through_read_only_blocks() {
 }
 
 /// 5.9g2d2 (the classes of Khronos' `spirv-val` that `spirvval.sq` did not have): an id decorated twice with a decoration that is given once, a member decoration naming a
-/// member the struct does not have, `Block` on a type that is no struct, an entry point function with parameters, and a phi whose pairs are not its block's predecessors. Each
+/// member the struct does not have, `Block` on a type that is no struct, an entry point function with parameters, a phi whose pairs are not its block's predecessors, and a value that does not dominate its use. Each
 /// damaged copy of a golden is refused by `siq shader --validate`, and by `spirv-val` where it is installed (so each class is one of its own, not an invention of ours).
 #[test]
 fn the_validator_refuses_the_classes_that_spirv_val_refuses() {
@@ -577,6 +577,10 @@ fn the_validator_refuses_the_classes_that_spirv_val_refuses() {
     m.drain(phi.0 + phi.2 - 2..phi.0 + phi.2);
     m[phi.0] = (((phi.2 - 2) as u32) << 16) | 245;
     refuse("phi_pairs.spv", &m, "parents");
+    // Dominance: the two values of a loop's phi exchanged, so the value the body makes is used at the end of the block before the loop (it does not dominate it).
+    let mut m = fs.clone();
+    m.swap(phi.0 + 3, phi.0 + 5);
+    refuse("phi_dominance.spv", &m, "does not dominate");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
