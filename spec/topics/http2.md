@@ -17,8 +17,10 @@ err(e)=>"{e}"
 }
 fn serve()->http.Err!net!async{
 // `h2()`: an https server offers `h2` by ALPN (`http/1.1` stays), a plain one takes the preface (h2c).
-let srv=http.listen("127.0.0.1",8080)?.h2()
-srv.serve(|req|http.reply(200,"hi {req.path}"))
+match http.listen("127.0.0.1",8080){
+ok(s)=>s.h2().serve(|req|http.reply(200,"hi {req.path}"))
+err(e)=>e
+}
 }
 ```
 
