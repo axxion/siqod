@@ -84,6 +84,16 @@ fn the_sdf_properties_hold() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `asset_fs.Cache.fetch_cels` (5.12x): baked sprites kept by the digest of what made them, read back bit for bit and faster than the bake.
+#[test]
+fn the_baked_sprite_cache_holds() {
+    let dir = package("art-cache-props");
+    let o = common::siq_in(&dir, &["test", "src/cache_props.sq", "--jobs", "4"]);
+    assert_eq!((o.status, o.stderr.as_str()), (0, ""), "{}", o.stdout);
+    assert!(o.stdout.contains(" passed, 0 failed"), "{}", o.stdout);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
 #[test]
 fn the_numbers_are_the_same_natively() {
@@ -311,6 +321,38 @@ fn the_forge_picture_is_the_golden_png() {
         assert_eq!((ran.status.code(), String::from_utf8_lossy(&ran.stderr).into_owned()), (Some(0), String::new()), "{threads} threads");
         assert!(std::fs::read(&png).unwrap() == want, "the picture of {threads} threads is not the golden PNG");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The demo `examples/art/bake_cache` run twice (native, in a directory of its own): the first run bakes its three props and writes their containers, the
+/// second reads them all, with the same planes, and a file cut short is baked again.
+#[cfg(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), all(target_arch = "aarch64", target_os = "macos")))]
+#[test]
+fn the_bake_cache_demo_bakes_once_and_reads_after() {
+    let dir = common::scratch("art-bake-cache-demo");
+    copy(&common::root().join("examples/art/bake_cache"), &dir);
+    let exe = dir.join(if cfg!(windows) { "bake_cache.exe" } else { "bake_cache" });
+    let o = common::siq_in(&dir, &["build", ".", "-o", &exe.to_string_lossy(), "--check-leaks"]);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    let run = |what: &str| {
+        let ran = common::output_within(Command::new(&exe).arg("0").current_dir(&dir)).unwrap();
+        assert_eq!((ran.status.code(), String::from_utf8_lossy(&ran.stderr).into_owned()), (Some(0), String::new()), "{what}");
+        let text = common::text(&ran.stdout);
+        (text.contains(" 0 of 3 props"), text.contains(" 3 of 3 props"), text.rsplit("planes ").next().unwrap().trim().to_string())
+    };
+    let first = run("first");
+    assert!(first.0 && !first.2.is_empty(), "the first run bakes");
+    let second = run("second");
+    assert!(second.1 && second.2 == first.2, "the second run reads the files and the planes are the same");
+    let cache = dir.join("target/bake-cache");
+    let mut names: Vec<_> = std::fs::read_dir(&cache).unwrap().map(|e| e.unwrap().path()).collect();
+    assert_eq!(names.len(), 3);
+    names.sort();
+    let bytes = std::fs::read(&names[0]).unwrap();
+    std::fs::write(&names[0], &bytes[..bytes.len() / 2]).unwrap();
+    let third = run("third");
+    assert!(!third.0 && !third.1 && third.2 == first.2, "one file cut short is baked again, the other two are read, the planes are the same");
+    assert_eq!(std::fs::read(&names[0]).unwrap(), bytes, "the file is written again, whole");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

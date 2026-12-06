@@ -756,6 +756,15 @@ The two stages that dominate an object (surfel sampling and the light bake, 42 m
 
 A hit reads the file and checks its SHA-256 and every plane's CRC-32 (the 50 to 80 ms is that, the start of the process and the PNG written; the bake is 17 to 42 times that). The key is the SHA-256 of the format, the salt (the hash of the whole library, so a new compiler invalidates it) and the parts the program names (object, level, look, size and the source of `forge.sq`), so changing one object's parameters bakes that object alone.
 
+**The cache of baked sprites (5.12x).** `asset_fs.Cache.fetch_cels(parts, dirs, || sprites)` keeps the cels of what `art.bake` and `art.bake_batch` give, one container for each call (`examples/art/bake_cache`: three props of the camp, 8 directions each through `art.bake_batch`, native, Windows, this machine under load, 2026-12; the key holds the prop, the level and the digest of the source, the salt is the generator's version):
+
+| level (spacing, art pixels per metre) | baked and written | from the cache | files |
+|---|---|---|---|
+| 1 (0.05 m, 12) | 3,653 ms | 23 ms (159 times) | 3 files, 178 KB |
+| 3 (0.02 m, 32) | 6,364 ms | 113 ms (56 times) | 3 files, 941 KB |
+
+The planes (the CRC-32 of the albedo and the depth of every cel) are the same on the run that bakes and on the run that reads. What a hit costs is the SHA-256 of the file and the CRC-32 of every plane (the checks that make a damaged file a miss) and the inflate of the planes; a scene that takes 25 s to bake (the camp) reads back in under a second. The test `compiler/tests/art/src/cache_props.sq` (interpreter) holds the same bits and a read that is 3 or more times faster on a small bake.
+
 ### 6.10d: `siq bench` and `siq profile`
 
 `siq bench` times the `bench "name" { ... }` blocks of a program; `siq profile` samples a whole program. How to read their output is in `spec/topics/bench.md` and `spec/topics/profile.md`; this is what they cost and what they found.
