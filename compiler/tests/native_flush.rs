@@ -11,9 +11,9 @@ mod linux {
     use std::os::fd::{FromRawFd, OwnedFd};
     use std::process::{Command, Stdio};
 
-    extern "C" {
-        fn pipe(fds: *mut i32) -> i32;
-        fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32;
+    unsafe extern "C" {
+        safe fn pipe(fds: *mut i32) -> i32;
+        safe fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32;
     }
 
     const SRC: &str = "fn main(){\nfor i in 0..60000{\nprint(\"line {i} abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnop\")\n}\n}\n";
@@ -23,11 +23,11 @@ mod linux {
         let exe = common::build_exe("flush_native", SRC, &[]).unwrap();
         let want: String = (0..60000).map(|i| format!("line {i} abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnop\n")).collect();
         let mut fds = [0i32; 2];
-        assert_eq!(unsafe { pipe(fds.as_mut_ptr()) }, 0);
+        assert_eq!(pipe(fds.as_mut_ptr()), 0);
         // O_NONBLOCK (04000) on the write end, which the program shares as its standard output.
         let (rd, wr) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-        let flags = unsafe { fcntl(fds[1], 3, 0) };
-        assert_eq!(unsafe { fcntl(fds[1], 4, flags | 0o4000) }, 0);
+        let flags = fcntl(fds[1], 3, 0);
+        assert_eq!(fcntl(fds[1], 4, flags | 0o4000), 0);
         let mut child = Command::new(&exe).stdout(Stdio::from(wr)).stderr(Stdio::piped()).spawn().unwrap();
         let mut out = std::fs::File::from(rd);
         let mut got = Vec::new();

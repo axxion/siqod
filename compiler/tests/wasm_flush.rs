@@ -28,7 +28,12 @@ fn runtime() -> Option<Vec<String>> {
 
 /// The node runner only.
 fn node() -> Option<Vec<String>> {
-    Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success()).then(|| {
+    // `wasi.getImportObject` is node 20's.
+    let new_enough = Command::new("node").arg("--version").output().is_ok_and(|o| {
+        let v = common::text(&o.stdout);
+        o.status.success() && v.trim_start_matches('v').split('.').next().and_then(|m| m.parse::<u32>().ok()).is_some_and(|m| m >= 20)
+    });
+    new_enough.then(|| {
         vec!["node".into(), "--no-warnings".into(), common::root().join("compiler/tests/wasm_node.mjs").to_string_lossy().into_owned()]
     })
 }
