@@ -31,9 +31,24 @@
 (import "wasi_snapshot_preview1" "clock_time_get" (func $clock_time_get (param i32 i64 i32) (result i32)))
 (import "wasi_snapshot_preview1" "poll_oneoff" (func $poll_oneoff (param i32 i32 i32 i32) (result i32)))
 
-;; Write `n` bytes from `p` to the file descriptor `fd`, all of them (a failure gives up).
+;; A short wait before a write or a read is tried again (a spin on the monotonic clock: 0.1 ms; `poll_oneoff` is no help here, node's `wasi` has been seen to
+;; never come back from it).
+(func $backoff
+  (local $end i64)
+  call $monotonic i64.const 100000 i64.add local.set $end
+  block $done
+    loop $spin
+      call $monotonic local.get $end i64.ge_s br_if $done
+      br $spin
+    end
+  end
+)
+
+;; Write `n` bytes from `p` to the file descriptor `fd`, all of them: a short write goes on with the rest, and a pipe that is full
+;; (EAGAIN, errno 6, nothing written: a non-blocking pipe whose reader is slower than the program) is waited for a moment and written again;
+;; any other failure gives up.
 (func $write_bytes (param $fd i32) (param $p i32) (param $n i32)
-  (local $done i32)
+  (local $done i32) (local $err i32)
   block $out
     loop $again
       local.get $n
@@ -41,8 +56,14 @@
       br_if $out
       i32.const 160 local.get $p i32.store
       i32.const 164 local.get $n i32.store
-      local.get $fd i32.const 160 i32.const 1 i32.const 168 call $fd_write
-      br_if $out
+      i32.const 168 i32.const 0 i32.store
+      local.get $fd i32.const 160 i32.const 1 i32.const 168 call $fd_write local.set $err
+      local.get $err
+      if
+        local.get $err i32.const 6 i32.ne br_if $out
+        call $backoff
+        br $again
+      end
       i32.const 168 i32.load local.set $done
       local.get $done i32.eqz br_if $out
       local.get $p local.get $done i32.add local.set $p
@@ -80,16 +101,26 @@
   local.get $code i32.wrap_i64 call $proc_exit
 )
 
-;; `io.sys_read_bytes`: `(count, bytes)` of up to `max` bytes of standard input (0 at the end, and when reading fails).
+;; `io.sys_read_bytes`: `(count, bytes)` of up to `max` bytes of standard input (0 at the end, and when reading fails; a pipe with nothing yet, EAGAIN, is waited for).
 (func $stdin (param $max i64) (result i64)
-  (local $s i64) (local $n i32)
+  (local $s i64) (local $n i32) (local $err i32)
   local.get $max i64.const 16 i64.add call $alloc_obj local.set $s
   i32.const 160 local.get $s i32.wrap_i64 i32.const 16 i32.add i32.store
   i32.const 164 local.get $max i32.wrap_i64 i32.store
   i32.const 168 i32.const 0 i32.store
-  i32.const 0 i32.const 160 i32.const 1 i32.const 168 call $fd_read
-  if
-    i32.const 168 i32.const 0 i32.store
+  block $got
+    loop $retry
+      i32.const 168 i32.const 0 i32.store
+      i32.const 0 i32.const 160 i32.const 1 i32.const 168 call $fd_read local.set $err
+      local.get $err i32.eqz br_if $got
+      local.get $err i32.const 6 i32.ne
+      if
+        i32.const 168 i32.const 0 i32.store
+        br $got
+      end
+      call $backoff
+      br $retry
+    end
   end
   i32.const 168 i32.load local.set $n
   local.get $s i32.wrap_i64 local.get $n i64.extend_i32_u i64.store offset=8

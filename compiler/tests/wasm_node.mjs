@@ -28,14 +28,29 @@ if (isMainThread) {
     const sys = imports.wasi_snapshot_preview1;
     const fdWrite = sys.fd_write;
     const nap = new Int32Array(new SharedArrayBuffer(4));
-    sys.fd_write = (...args) => {
-        for (;;) {
-            const r = fdWrite(...args);
-            if (r !== 6) return r;
-            Atomics.wait(nap, 0, 0, 1);
-        }
-    };
+    // `SIQ_WASM_NO_RETRY=1` leaves the error to the module, as `wasmtime` would, and makes the pipe hard on it, on every host (a pipe of Windows blocks,
+    // one of Unix is full only when the reader is slow): every second write answers EAGAIN with nothing written, and a write that goes through takes
+    // 4096 bytes at most. The test (`wasm_flush.rs`) shows that the runtime of the module waits and writes the rest.
+    let memory;
+    if (process.env.SIQ_WASM_NO_RETRY) {
+        let calls = 0;
+        sys.fd_write = (fd, iovs, n, written) => {
+            if (++calls % 2 === 1) return 6;
+            const v = new DataView(memory.buffer);
+            if (n > 0 && v.getUint32(iovs + 4, true) > 4096) v.setUint32(iovs + 4, 4096, true);
+            return fdWrite(fd, iovs, 1, written);
+        };
+    } else {
+        sys.fd_write = (...args) => {
+            for (;;) {
+                const r = fdWrite(...args);
+                if (r !== 6) return r;
+                Atomics.wait(nap, 0, 0, 1);
+            }
+        };
+    }
     const instance = await WebAssembly.instantiate(module, imports);
+    memory = instance.exports.memory;
     try {
         parentPort.postMessage(wasi.start(instance));
     } catch (e) {
