@@ -83,6 +83,7 @@ priv since:Int
 priv eras:List[tz.Era]
 priv rules:List[tz.Rule]
 priv ends:List[Int]
+priv file:Opt[tz.Tzif]
 }
 fn fdiv(a:Int,b:Int)->Int{
 let q=a/b
@@ -285,6 +286,10 @@ i+=1
 i
 }
 fn state(z:tz.Zone,t:Int)->tz.State{
+match z.file{
+some(f)=>return tz.file_state(f,t)
+none=>{}
+}
 tz.state_at(z,tz.era_at(z,t),t)
 }
 // The instant era `i` ends at: its end as the wall clock of the era (the saving in force then) reads it.
@@ -347,7 +352,7 @@ rules.push(tz.rule_of(rw))
 }
 }
 }
-var z=tz.Zone{name:w[1],since:date.of(w[2].int(),1,1).unix(),eras:eras,rules:rules,ends:[]}
+var z=tz.Zone{name:w[1],since:date.of(w[2].int(),1,1).unix(),eras:eras,rules:rules,ends:[],file:none}
 var ends:List[Int]=[]
 for i in 0..eras.len(){
 if i+1<eras.len(){
@@ -359,7 +364,7 @@ z
 }
 // A zone of one offset for ever.
 fn flat(name:Str,off:Int,abbrev:Str)->tz.Zone{
-tz.Zone{name:name,since:-62135596800,eras:[tz.Era{std:off,rset:"",save:0,fmt:abbrev,end_year:-1,end:tz.Spec{mon:1,mode:0,dow:0,day:1,secs:0,kind:0}}],rules:[],ends:[]}
+tz.Zone{name:name,since:-62135596800,eras:[tz.Era{std:off,rset:"",save:0,fmt:abbrev,end_year:-1,end:tz.Spec{mon:1,mode:0,dow:0,day:1,secs:0,kind:0}}],rules:[],ends:[],file:none}
 }
 fn pad2(n:Int)->Str{
 if n<10{"0{n}"}else{"{n}"}
@@ -443,6 +448,437 @@ some(at)=>ok(tz.build(at))
 none=>err("unknown time zone `{name}` (`tz.names()` lists the zones)")
 }
 }
+// A rule of a POSIX TZ string for a day of the year: `Mm.w.d` (kind 0), `Jn` (1) or `n` (2), and the time of day.
+struct PRule{
+kind:Int
+m:Int
+w:Int
+d:Int
+secs:Int
+}
+// A POSIX TZ string (`EST5EDT,M3.2.0,M11.1.0`): offsets are seconds east of UTC.
+struct Posix{
+std_abbr:Str
+dst_abbr:Str
+std_off:Int
+dst_off:Int
+dst:Bool
+start:tz.PRule
+end:tz.PRule
+}
+// What a TZif file says: the instants the clocks change and the kind of time each begins, the kinds (offset, daylight
+// saving flag, abbreviation), the kind before the first change and the rule for the time after the last.
+struct Tzif{
+times:List[Int]
+kinds:List[Int]
+offs:List[Int]
+dsts:List[Bool]
+abbrs:List[Str]
+before:Int
+rule:Opt[tz.Posix]
+}
+// The integer of `size` (4 or 8) big-endian bytes at `at`, signed.
+fn be(data:Bytes,at:Int,size:Int)->Int{
+var v=if data[at]>=128{data[at]-256}else{data[at]}
+for i in 1..size{
+v=v*256+data[at+i]
+}
+v
+}
+fn be_unsigned(data:Bytes,at:Int)->Int{
+data[at]*16777216+data[at+1]*65536+data[at+2]*256+data[at+3]
+}
+// The six counts of a header at `at`: UT indicators, standard/wall indicators, leap seconds, transitions, kinds, characters.
+fn tzif_counts(data:Bytes,at:Int)->Res[List[Int],Str]{
+if at+44>data.len(){
+return err("not a TZif file: it ends inside the header")
+}
+if data[at]!=84 or data[at+1]!=90 or data[at+2]!=105 or data[at+3]!=102{
+return err("not a TZif file: it does not begin with `TZif`")
+}
+var c:List[Int]=[]
+for i in 0..6{
+c.push(tz.be_unsigned(data,at+20+i*4))
+}
+if c[4]<1 or c[4]>256 or c[5]<1{
+return err("not a TZif file: it has no kinds of time or no abbreviation characters")
+}
+if(c[0]!=0 and c[0]!=c[4])or(c[1]!=0 and c[1]!=c[4]){
+return err("not a TZif file: the indicators do not match the kinds of time")
+}
+ok(c)
+}
+// The bytes of the data after a header whose counts are `c`, for times of `size` bytes.
+fn tzif_len(c:List[Int],size:Int)->Int{
+c[3]*(size+1)+c[4]*6+c[5]+c[2]*(size+4)+c[0]+c[1]
+}
+/// The zone a TZif file (RFC 8536, versions 1 to 4: what `/usr/share/zoneinfo` holds) describes, named `name`. The
+/// answers are the file's: its transitions, and after the last one the rule of its footer (a POSIX TZ string). A file
+/// that is cut short, not in order or out of range is an `Err`, never a trap.
+pub fn from_tzif(name:Str,data:Bytes)->Res[tz.Zone,Str]{
+var c=tz.tzif_counts(data,0)?
+var at=0
+var size=4
+let version=data[4]
+if version>=50{
+at=44+tz.tzif_len(c,4)
+c=tz.tzif_counts(data,at)?
+size=8
+}
+let base=at+44
+let end=base+tz.tzif_len(c,size)
+if end>data.len(){
+return err("the TZif file ends before its data does")
+}
+let timecnt=c[3]
+let typecnt=c[4]
+let charcnt=c[5]
+var times:List[Int]=List.with_capacity(timecnt)
+for i in 0..timecnt{
+let v=tz.be(data,base+i*size,size)
+if i>0 and v<=times[i-1]{
+return err("the transition times of the TZif file are not in order")
+}
+times.push(v)
+}
+var kinds:List[Int]=List.with_capacity(timecnt)
+for i in 0..timecnt{
+let k=data[base+timecnt*size+i]
+if k>=typecnt{
+return err("a transition of the TZif file names a kind of time that is not there")
+}
+kinds.push(k)
+}
+let tt=base+timecnt*(size+1)
+let ch=tt+typecnt*6
+var offs:List[Int]=[]
+var dsts:List[Bool]=[]
+var abbrs:List[Str]=[]
+for j in 0..typecnt{
+let off=tz.be(data,tt+j*6,4)
+if off<=-172800 or off>=172800{
+return err("an offset of the TZif file is out of range")
+}
+let dst=data[tt+j*6+4]
+if dst>1{
+return err("a daylight saving flag of the TZif file is not 0 or 1")
+}
+let ai=data[tt+j*6+5]
+if ai>=charcnt{
+return err("an abbreviation of the TZif file starts outside its characters")
+}
+var stop=ai
+while stop<charcnt and data[ch+stop]!=0{
+stop+=1
+}
+if stop>=charcnt{
+return err("an abbreviation of the TZif file is not closed")
+}
+match data.slice(ch+ai,ch+stop).text(){
+some(s)=>abbrs.push(s)
+none=>return err("an abbreviation of the TZif file is not text")
+}
+offs.push(off)
+dsts.push(dst==1)
+}
+var before=0
+for j in 0..typecnt{
+if not dsts[j]{
+before=j
+break
+}
+}
+var rule:Opt[tz.Posix]=none
+if size==8 and end<data.len()and data[end]==10{
+var stop=end+1
+while stop<data.len()and data[stop]!=10{
+stop+=1
+}
+if stop<data.len()and stop>end+1{
+match data.slice(end+1,stop).text(){
+some(s)=>{
+rule=some(tz.parse_posix(s)?)
+}
+none=>return err("the footer of the TZif file is not text")
+}
+}
+}
+ok(tz.Zone{name:name,since:-62135596800,eras:[],rules:[],ends:[],file:some(tz.Tzif{times:times,kinds:kinds,offs:offs,dsts:dsts,abbrs:abbrs,before:before,rule:rule})})
+}
+fn pz_num(s:Str,mut pos:Int,digits:Int)->Res[Int,Str]{
+var v=0
+var k=0
+while k<digits and pos<s.byte_len()and s.byte_at(pos)>=48 and s.byte_at(pos)<=57{
+v=v*10+s.byte_at(pos)-48
+pos+=1
+k+=1
+}
+if k==0{
+return err("a number is missing in the TZ string `{s}`")
+}
+ok(v)
+}
+fn pz_name(s:Str,mut pos:Int)->Res[Str,Str]{
+let n=s.byte_len()
+if pos<n and s.byte_at(pos)==60{
+let start=pos+1
+var q=start
+while q<n and s.byte_at(q)!=62{
+let b=s.byte_at(q)
+if not((b>=48 and b<=57)or(b>=65 and b<=90)or(b>=97 and b<=122)or b==43 or b==45){
+return err("a bad name in the TZ string `{s}`")
+}
+q+=1
+}
+if q>=n or q==start{
+return err("a bad name in the TZ string `{s}`")
+}
+pos=q+1
+return ok(s.byte_slice(start,q))
+}
+let start=pos
+while pos<n and((s.byte_at(pos)>=65 and s.byte_at(pos)<=90)or(s.byte_at(pos)>=97 and s.byte_at(pos)<=122)){
+pos+=1
+}
+if pos-start<3{
+return err("a name in the TZ string `{s}` has fewer than three letters")
+}
+ok(s.byte_slice(start,pos))
+}
+// `[+-]hh[:mm[:ss]]` in seconds, with the sign (hours up to 167).
+fn pz_secs(s:Str,mut pos:Int)->Res[Int,Str]{
+var sign=1
+if pos<s.byte_len()and(s.byte_at(pos)==43 or s.byte_at(pos)==45){
+if s.byte_at(pos)==45{
+sign=-1
+}
+pos+=1
+}
+let h=tz.pz_num(s,mut pos,3)?
+if h>167{
+return err("an hour in the TZ string `{s}` is out of range")
+}
+var n=h*3600
+for unit in[60,1]{
+if pos<s.byte_len()and s.byte_at(pos)==58{
+pos+=1
+let v=tz.pz_num(s,mut pos,2)?
+if v>59{
+return err("a minute or second in the TZ string `{s}` is out of range")
+}
+n+=v*unit
+}else{
+break
+}
+}
+ok(sign*n)
+}
+fn pz_rule(s:Str,mut pos:Int)->Res[tz.PRule,Str]{
+let n=s.byte_len()
+var r=tz.PRule{kind:0,m:0,w:0,d:0,secs:7200}
+if pos<n and s.byte_at(pos)==77{
+pos+=1
+r.m=tz.pz_num(s,mut pos,2)?
+if pos>=n or s.byte_at(pos)!=46{
+return err("a bad rule in the TZ string `{s}`")
+}
+pos+=1
+r.w=tz.pz_num(s,mut pos,1)?
+if pos>=n or s.byte_at(pos)!=46{
+return err("a bad rule in the TZ string `{s}`")
+}
+pos+=1
+r.d=tz.pz_num(s,mut pos,1)?
+if r.m<1 or r.m>12 or r.w<1 or r.w>5 or r.d>6{
+return err("a rule of the TZ string `{s}` is out of range")
+}
+}else{
+if pos<n and s.byte_at(pos)==74{
+r.kind=1
+pos+=1
+}else{
+r.kind=2
+}
+r.d=tz.pz_num(s,mut pos,3)?
+if(r.kind==1 and(r.d<1 or r.d>365))or r.d>365{
+return err("a rule of the TZ string `{s}` is out of range")
+}
+}
+if pos<n and s.byte_at(pos)==47{
+pos+=1
+r.secs=tz.pz_secs(s,mut pos)?
+}
+ok(r)
+}
+fn parse_posix(s:Str)->Res[tz.Posix,Str]{
+var pos=0
+let std_abbr=tz.pz_name(s,mut pos)?
+let std_off=-tz.pz_secs(s,mut pos)?
+let none_rule=tz.PRule{kind:0,m:1,w:1,d:0,secs:0}
+if pos>=s.byte_len(){
+return ok(tz.Posix{std_abbr:std_abbr,dst_abbr:std_abbr,std_off:std_off,dst_off:std_off,dst:false,start:none_rule,end:none_rule})
+}
+let dst_abbr=tz.pz_name(s,mut pos)?
+var dst_off=std_off+3600
+if pos<s.byte_len()and s.byte_at(pos)!=44{
+dst_off=-tz.pz_secs(s,mut pos)?
+}
+if pos>=s.byte_len()or s.byte_at(pos)!=44{
+return err("the TZ string `{s}` has no rule for the daylight saving time")
+}
+pos+=1
+let start=tz.pz_rule(s,mut pos)?
+if pos>=s.byte_len()or s.byte_at(pos)!=44{
+return err("the TZ string `{s}` has no end rule")
+}
+pos+=1
+let end=tz.pz_rule(s,mut pos)?
+if pos!=s.byte_len(){
+return err("the TZ string `{s}` has text after its rules")
+}
+ok(tz.Posix{std_abbr:std_abbr,dst_abbr:dst_abbr,std_off:std_off,dst_off:dst_off,dst:true,start:start,end:end})
+}
+fn is_leap(y:Int)->Bool{
+y%4==0 and(y%100!=0 or y%400==0)
+}
+// The wall-clock seconds (counted from 1970-01-01T00:00) a rule gives in year `y`.
+fn rule_local(r:tz.PRule,y:Int)->Int{
+let jan1=tz.fdiv(date.of(y,1,1).unix(),86400)
+var day=0
+if r.kind==0{
+let first=tz.fdiv(date.of(y,r.m,1).unix(),86400)
+var d=first+tz.fmod(r.d-tz.fmod(first+4,7),7)+7*(r.w-1)
+if d>=first+date.days_in(y,r.m){
+d-=7
+}
+day=d
+}else if r.kind==1{
+day=jan1+r.d-1+(if tz.is_leap(y)and r.d>=60{1}else{0})
+}else{
+day=jan1+r.d
+}
+day*86400+r.secs
+}
+// The changes of a POSIX rule in years `y0` to `y1`, in order: (instant, whether daylight saving time begins).
+fn posix_events(p:tz.Posix,y0:Int,y1:Int)->List[(Int,Bool)]{
+var out:List[(Int,Bool)]=[]
+if not p.dst{
+return out
+}
+for y in y0..=y1{
+out.push((tz.rule_local(p.start,y)-p.std_off,true))
+out.push((tz.rule_local(p.end,y)-p.dst_off,false))
+}
+out.sort()
+out
+}
+// The state a POSIX rule gives at `t`.
+fn posix_state(p:tz.Posix,t0:Int)->tz.State{
+let t=t0.max(-3000000000000).min(3000000000000)
+if p.dst{
+let y=date.from_unix(t+p.std_off).year
+var dst=false
+for(at,begins)in tz.posix_events(p,y-1,y+1){
+if at<=t{
+dst=begins
+}
+}
+if dst{
+return tz.State{off:p.dst_off,save:p.dst_off-p.std_off,abbrev:p.dst_abbr}
+}
+}
+tz.State{off:p.std_off,save:0,abbrev:p.std_abbr}
+}
+// The kind of time (an index) in force at `t`: the kind of the last change at or before it.
+fn kind_state(f:tz.Tzif,k:Int)->tz.State{
+tz.State{off:f.offs[k],save:if f.dsts[k]{1}else{0},abbrev:f.abbrs[k]}
+}
+fn file_state(f:tz.Tzif,t:Int)->tz.State{
+let n=f.times.len()
+// The number of changes at or before t.
+var lo=0
+var hi=n
+while lo<hi{
+let mid=(lo+hi)/2
+if f.times[mid]<=t{
+lo=mid+1
+}else{
+hi=mid
+}
+}
+if lo>=n{
+match f.rule{
+some(p)=>return tz.posix_state(p,t)
+none=>{}
+}
+return tz.kind_state(f,if n==0{0}else{f.kinds[n-1]})
+}
+if lo==0{
+return tz.kind_state(f,f.before)
+}
+tz.kind_state(f,f.kinds[lo-1])
+}
+// The instants in (from, to] where a file's answers may change: its own changes, then those of its rule after the last.
+fn file_cands(f:tz.Tzif,from:Int,to:Int)->List[Int]{
+var out:List[Int]=[]
+for t in f.times{
+if t>from and t<=to{
+out.push(t)
+}
+}
+match f.rule{
+some(p)=>{
+if p.dst{
+let last=if f.times.len()==0{-3000000000000}else{f.times[f.times.len()-1]}
+let lo=from.max(last).max(-3000000000000).min(3000000000000)
+let hi=to.min(3000000000000).max(-3000000000000)
+if lo<hi{
+for(at,_)in tz.posix_events(p,date.from_unix(lo).year-1,date.from_unix(hi).year+1){
+if at>from and at<=to and at>last{
+out.push(at)
+}
+}
+}
+}
+}
+none=>{}
+}
+out
+}
+/// Reads the zone `name` from the TZif file at `path` (`tz.load("Europe/Paris", "/usr/share/zoneinfo/Europe/Paris")`).
+pub fn load(name:Str,path:Str)->Res[tz.Zone,Str]!fs{
+match fs.read_bytes(path){
+ok(data)=>tz.from_tzif(name,data)
+err(e)=>err("cannot read `{path}`: {e}")
+}
+}
+/// The directories `tz.system` looks in, in order.
+pub fn system_dirs()->List[Str]{
+["/usr/share/zoneinfo","/usr/lib/zoneinfo","/usr/share/lib/zoneinfo","/etc/zoneinfo"]
+}
+/// The zone `name` (`Europe/Paris`) from the first of `tz.system_dirs()` that has it; `Err` where the system has no
+/// database (Windows) or no such zone. Names that leave the directory (`..`, a leading `/`, `\`) are refused.
+pub fn system(name:Str)->Res[tz.Zone,Str]!fs{
+tz.load_dir(tz.system_dirs(),name)
+}
+/// The zone `name` from the first of `dirs` that has a file for it.
+pub fn load_dir(dirs:List[Str],name:Str)->Res[tz.Zone,Str]!fs{
+if name.byte_len()==0 or name.starts_with("/")or name.contains("\\")or name.contains("\0")or name.contains("//"){
+return err("`{name}` is not the name of a zone")
+}
+for part in name.split("/"){
+if part==".."or part=="."or part.byte_len()==0{
+return err("`{name}` is not the name of a zone")
+}
+}
+for dir in dirs{
+let path="{dir}/{name}"
+if fs.exists(path){
+return tz.load(name,path)
+}
+}
+err("no zone `{name}` in {dirs.join(", ")}")
+}
 /// The names of the zones in the table, sorted.
 pub fn names()->List[Str]{
 var out:List[Str]=[]
@@ -478,6 +914,17 @@ self.since
 }
 /// Whether the zone has one offset for ever.
 pub fn is_fixed(self)->Bool{
+match self.file{
+some(f)=>{
+var flat=f.times.len()==0
+match f.rule{
+some(r)=>{flat=flat and not r.dst}
+none=>{}
+}
+return flat
+}
+none=>{}
+}
 self.eras.len()==1 and self.eras[0].rset==""
 }
 /// The offset from UTC, in seconds east, at instant `secs`.
@@ -504,6 +951,11 @@ tz.Stamp{millis:millis,offset:self.offset_at(tz.fdiv(millis,1000))}
 /// abbreviation alone.
 pub fn transitions(self,from:Int,to:Int)->List[tz.Transition]{
 var cands:List[Int]=[]
+match self.file{
+some(f)=>{
+cands=tz.file_cands(f,from,to)
+}
+none=>{
 for e in self.ends{
 if e>from and e<=to{
 cands.push(e)
@@ -516,6 +968,8 @@ if self.eras[i].rset!=""{
 for ev in tz.events(self,i,y0,y1){
 if ev.at>from and ev.at<=to{
 cands.push(ev.at)
+}
+}
 }
 }
 }

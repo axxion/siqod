@@ -1,0 +1,1200 @@
+// TOML 1.0: reading and writing. Tables keep their keys in the order written; dates and times map onto `std.date` and `std.tz`.
+/// A time of day with no date or zone (a TOML local time). `nano` is the fraction of the second in nanoseconds (the digits
+/// beyond nine are dropped); `second` is 60 for a leap second.
+@derive(Eq,Show)
+pub struct Time{
+pub hour:Int
+pub minute:Int
+pub second:Int
+pub nano:Int
+}
+/// A TOML value. An integer is exact to 64 bits; a float keeps `inf`, `nan` and `-0.0`. Date-times are read to the
+/// millisecond (finer digits are dropped): an offset date-time is a `tz.Stamp` (`Z` and `+00:00` read the same), a local
+/// date-time and a local date are a `date.Date` (a local date has the time 00:00:00), a local time a `toml.Time`.
+/// A table keeps its keys in the order written.
+@derive(Eq)
+pub enum Value{
+Text(Str)
+Integer(Int)
+Number(Float)
+Boolean(Bool)
+Stamp(tz.Stamp)
+DateTime(date.Date)
+Day(date.Date)
+Clock(toml.Time)
+Items(List[toml.Value])
+Table(List[(Str,toml.Value)])
+}
+/// Why TOML could not be read: where (line and column of the character, from 1) and what was wrong.
+@derive(Eq,Show)
+pub struct Err{
+pub line:Int
+pub col:Int
+pub message:Str
+}
+impl toml.Err{
+/// `line 3, column 7: message`.
+pub fn text(self)->Str{
+"line {self.line}, column {self.col}: {self.message}"
+}
+}
+impl toml.Value{
+/// The value of `key` in a table.
+pub fn get(self,key:Str)->Opt[toml.Value]{
+match self{
+Table(members)=>{
+for(k,v)in members{
+if k==key{
+return some(v)
+}
+}
+none
+}
+_=>none
+}
+}
+/// The element `index` of an array.
+pub fn at(self,index:Int)->Opt[toml.Value]{
+match self{
+Items(xs)=>xs.get(index)
+_=>none
+}
+}
+pub fn as_text(self)->Opt[Str]{
+match self{
+Text(s)=>some(s)
+_=>none
+}
+}
+pub fn as_int(self)->Opt[Int]{
+match self{
+Integer(n)=>some(n)
+_=>none
+}
+}
+/// A float, or an integer as a float.
+pub fn as_float(self)->Opt[Float]{
+match self{
+Number(x)=>some(x)
+Integer(n)=>some(n.to[Float]())
+_=>none
+}
+}
+pub fn as_bool(self)->Opt[Bool]{
+match self{
+Boolean(b)=>some(b)
+_=>none
+}
+}
+pub fn as_items(self)->Opt[List[toml.Value]]{
+match self{
+Items(xs)=>some(xs)
+_=>none
+}
+}
+pub fn as_table(self)->Opt[List[(Str,toml.Value)]]{
+match self{
+Table(members)=>some(members)
+_=>none
+}
+}
+/// The TOML name of the kind of value: `string`, `integer`, `float`, `boolean`, `offset date-time`, `local date-time`,
+/// `local date`, `local time`, `array`, `table`.
+pub fn kind(self)->Str{
+match self{
+Text(_)=>"string"
+Integer(_)=>"integer"
+Number(_)=>"float"
+Boolean(_)=>"boolean"
+Stamp(_)=>"offset date-time"
+DateTime(_)=>"local date-time"
+Day(_)=>"local date"
+Clock(_)=>"local time"
+Items(_)=>"array"
+Table(_)=>"table"
+}
+}
+}
+impl Show for toml.Value{
+fn show(self)->Str{
+match self{
+Text(s)=>"Text({toml.quote(s)})"
+Integer(n)=>"Integer({n})"
+Number(x)=>"Number({x})"
+Boolean(b)=>"Boolean({b})"
+Stamp(s)=>"Stamp({s.iso()})"
+DateTime(d)=>"DateTime({d.iso()})"
+Day(d)=>"Day({d.iso()})"
+Clock(t)=>"Clock({toml.clock_text(t.hour,t.minute,t.second,t.nano)})"
+Items(xs)=>"Items([{xs.map(|x|x.show()).join(", ")}])"
+Table(m)=>"Table(\{{m.map(|(k,x)|"{toml.quote(k)}: {x.show()}").join(", ")}\})"
+}
+}
+}
+/// Arrays and inline tables nested deeper than this (a table reached by a long header or dotted key counts too) are
+/// refused rather than exhausting the stack.
+const MAX_DEPTH:Int=200
+// What the parser builds: tables and arrays in two lists, and a reference to one of them or to a leaf is a number,
+// `index*4+tag` (tag 0 a leaf in `leaves`, 1 a table, 2 an array).
+struct Tab{
+keys:List[Str]
+refs:List[Int]
+index:Map[Str,Int]
+// 0 made by the path of a header, 1 declared by a header, 2 made by a dotted key, 3 an inline table (closed).
+kind:Int
+// The section (a header or an inline table) whose dotted keys made it, for kind 2.
+sec:Int
+depth:Int
+}
+struct Arr{
+items:List[Int]
+// An array of tables (`[[a]]`), which a later header may add to; any other array is closed.
+aot:Bool
+}
+struct Fail{
+pos:Int
+msg:Str
+}
+struct Parser{
+text:Str
+n:Int
+pos:Int
+tabs:List[toml.Tab]
+arrs:List[toml.Arr]
+leaves:List[toml.Value]
+// The section statements belong to now, and the last number given to a section.
+sec:Int
+ids:Int
+}
+/// Reads a TOML document into its root table (`Table`). Any text is answered: a mistake is an `Err` with its line and column.
+pub fn parse(text:Str)->Res[toml.Value,toml.Err]{
+let src=if text.contains("\r"){text.replace("\r\n","\n")}else{text}
+var p=toml.Parser{text:src,n:src.byte_len(),pos:0,tabs:[],arrs:[],leaves:[],sec:0,ids:0}
+match p.document(){
+ok(_)=>ok(p.tab_value(0))
+err(f)=>err(toml.place(src,f))
+}
+}
+fn place(text:Str,f:toml.Fail)->toml.Err{
+var line=1
+var col=1
+let end=f.pos.min(text.byte_len())
+for i in 0..end{
+let b=text.byte_at(i)
+if b==10{
+line+=1
+col=1
+}else if b<128 or b>=192{
+col+=1
+}
+}
+toml.Err{line:line,col:col,message:f.msg}
+}
+fn is_digit(b:Int)->Bool{
+b>=48 and b<=57
+}
+fn hex_digit(b:Int)->Int{
+if b>=48 and b<=57{
+b-48
+}else if b>=97 and b<=102{
+b-87
+}else if b>=65 and b<=70{
+b-55
+}else{
+-1
+}
+}
+fn is_bare(b:Int)->Bool{
+(b>=97 and b<=122)or(b>=65 and b<=90)or(b>=48 and b<=57)or b==45 or b==95
+}
+impl toml.Parser{
+fn peek(self)->Int{
+if self.pos<self.n{self.text.byte_at(self.pos)}else{-1}
+}
+fn peek_at(self,k:Int)->Int{
+if self.pos+k<self.n{self.text.byte_at(self.pos+k)}else{-1}
+}
+fn fail(self,msg:Str)->toml.Fail{
+toml.Fail{pos:self.pos,msg:msg}
+}
+fn fail_at(self,pos:Int,msg:Str)->toml.Fail{
+toml.Fail{pos:pos,msg:msg}
+}
+fn skip_ws(mut self){
+while self.pos<self.n and(self.text.byte_at(self.pos)==32 or self.text.byte_at(self.pos)==9){
+self.pos+=1
+}
+}
+// A comment, from the `#` up to the line end (which is left); control characters are not allowed in it.
+fn skip_comment(mut self)->Res[(),toml.Fail]{
+while self.pos<self.n{
+let b=self.text.byte_at(self.pos)
+if b==10{
+break
+}
+if(b<32 and b!=9)or b==127{
+return err(self.fail("control character in a comment"))
+}
+self.pos+=1
+}
+ok(())
+}
+// White space, line ends and comments, between the elements of an array.
+fn skip_gap(mut self)->Res[(),toml.Fail]{
+loop{
+let b=self.peek()
+if b==32 or b==9 or b==10{
+self.pos+=1
+}else if b==35{
+self.skip_comment()?
+}else{
+return ok(())
+}
+}
+}
+// What may follow a statement: white space, a comment, then a line end or the end of the text.
+fn end_of_line(mut self)->Res[(),toml.Fail]{
+self.skip_ws()
+if self.peek()==35{
+self.skip_comment()?
+}
+if self.pos>=self.n{
+return ok(())
+}
+if self.peek()==10{
+self.pos+=1
+return ok(())
+}
+err(self.fail("expected a line end after the statement"))
+}
+fn new_tab(mut self,kind:Int,sec:Int,depth:Int)->Res[Int,toml.Fail]{
+if depth>toml.MAX_DEPTH{
+return err(self.fail("nesting deeper than {toml.MAX_DEPTH}"))
+}
+self.tabs.push(toml.Tab{keys:[],refs:[],index:Map.new(),kind:kind,sec:sec,depth:depth})
+ok(self.tabs.len()-1)
+}
+fn leaf(mut self,v:toml.Value)->Int{
+self.leaves.push(v)
+(self.leaves.len()-1)*4
+}
+fn find(self,t:Int,key:Str)->Opt[Int]{
+match self.tabs[t].index.get(key){
+some(j)=>some(self.tabs[t].refs[j])
+none=>none
+}
+}
+fn put(mut self,t:Int,key:Str,r:Int){
+let _=self.tabs[t].index.insert(key,self.tabs[t].keys.len())
+self.tabs[t].keys.push(key)
+self.tabs[t].refs.push(r)
+}
+// The table a header path goes into at `r`: a table, or the last table of an array of tables.
+fn step(mut self,r:Int)->Res[Int,toml.Fail]{
+let idx=r/4
+if r%4==1{
+if self.tabs[idx].kind==3{
+return err(self.fail("an inline table cannot be added to"))
+}
+return ok(idx)
+}
+if r%4==2{
+if not self.arrs[idx].aot{
+return err(self.fail("an array cannot be added to"))
+}
+let last=self.arrs[idx].items[self.arrs[idx].items.len()-1]
+return ok(last/4)
+}
+err(self.fail("the key already has a value"))
+}
+// The table that holds the last key of a header path; tables on the way are made when they are not there.
+fn walk(mut self,keys:List[Str])->Res[Int,toml.Fail]{
+var cur=0
+for i in 0..keys.len()-1{
+match self.find(cur,keys[i]){
+none=>{
+let t=self.new_tab(0,0,self.tabs[cur].depth+1)?
+self.put(cur,keys[i],t*4+1)
+cur=t
+}
+some(r)=>{
+cur=self.step(r)?
+}
+}
+}
+ok(cur)
+}
+fn header(mut self)->Res[Int,toml.Fail]{
+let aot=self.peek_at(1)==91
+let t=self.header_table(aot)?
+self.pos+=if aot{2}else{1}
+self.end_of_line()?
+ok(t)
+}
+// The header `[a.b]` or `[[a.b]]` up to its `]`, which is where its mistakes are placed.
+fn header_table(mut self,aot:Bool)->Res[Int,toml.Fail]{
+self.pos+=if aot{2}else{1}
+let keys=self.key_path()?
+if self.peek()!=93 or(aot and self.peek_at(1)!=93){
+return err(self.fail("expected `]` to close the header"))
+}
+self.ids+=1
+self.sec=self.ids
+let parent=self.walk(keys)?
+let last=keys[keys.len()-1]
+if aot{
+match self.find(parent,last){
+none=>{
+let t=self.new_tab(1,0,self.tabs[parent].depth+1)?
+self.arrs.push(toml.Arr{items:[t*4+1],aot:true})
+self.put(parent,last,(self.arrs.len()-1)*4+2)
+ok(t)
+}
+some(r)=>{
+if r%4==2 and self.arrs[r/4].aot{
+let t=self.new_tab(1,0,self.tabs[parent].depth+1)?
+self.arrs[r/4].items.push(t*4+1)
+ok(t)
+}else{
+err(self.fail("`{last}` is already defined and is not an array of tables"))
+}
+}
+}
+}else{
+match self.find(parent,last){
+none=>{
+let t=self.new_tab(1,0,self.tabs[parent].depth+1)?
+self.put(parent,last,t*4+1)
+ok(t)
+}
+some(r)=>{
+if r%4==1 and self.tabs[r/4].kind==0{
+self.tabs[r/4].kind=1
+ok(r/4)
+}else{
+err(self.fail("the table `{last}` is defined twice"))
+}
+}
+}
+}
+}
+// A key and its value in table `cur`; the dotted keys of section `sec` make tables on the way.
+fn key_value(mut self,cur:Int,sec:Int)->Res[(),toml.Fail]{
+let start=self.pos
+let keys=self.key_path()?
+if self.peek()!=61{
+return err(self.fail("expected `=` after the key"))
+}
+self.pos+=1
+self.skip_ws()
+let r=self.value(self.tabs[cur].depth+1)?
+var t=cur
+for i in 0..keys.len()-1{
+match self.find(t,keys[i]){
+none=>{
+let nt=self.new_tab(2,sec,self.tabs[t].depth+1)?
+self.put(t,keys[i],nt*4+1)
+t=nt
+}
+some(q)=>{
+if q%4!=1{
+return err(self.fail_at(start,"`{keys[i]}` already has a value"))
+}
+let idx=q/4
+let k=self.tabs[idx].kind
+if k==1 or k==3 or(k==2 and self.tabs[idx].sec!=sec){
+return err(self.fail_at(start,"the table `{keys[i]}` is already defined"))
+}
+self.tabs[idx].kind=2
+self.tabs[idx].sec=sec
+t=idx
+}
+}
+}
+let last=keys[keys.len()-1]
+if self.find(t,last).is_some(){
+return err(self.fail_at(start,"the key `{last}` is defined twice"))
+}
+self.put(t,last,r)
+ok(())
+}
+fn document(mut self)->Res[(),toml.Fail]{
+let root=self.new_tab(1,0,0)?
+var cur=root
+loop{
+self.skip_ws()
+if self.pos>=self.n{
+return ok(())
+}
+let b=self.peek()
+if b==10{
+self.pos+=1
+}else if b==35{
+self.skip_comment()?
+}else if b==91{
+cur=self.header()?
+}else{
+let sec=self.sec
+self.key_value(cur,sec)?
+self.end_of_line()?
+}
+}
+}
+// `a.b."c d"`, with white space around the parts.
+fn key_path(mut self)->Res[List[Str],toml.Fail]{
+var keys:List[Str]=[]
+loop{
+self.skip_ws()
+let b=self.peek()
+if b==34{
+keys.push(self.basic_string()?)
+}else if b==39{
+keys.push(self.literal_string()?)
+}else{
+let start=self.pos
+while self.pos<self.n and toml.is_bare(self.text.byte_at(self.pos)){
+self.pos+=1
+}
+if self.pos==start{
+return err(self.fail("expected a key"))
+}
+keys.push(self.text.byte_slice(start,self.pos))
+}
+self.skip_ws()
+if self.peek()==46{
+self.pos+=1
+}else{
+return ok(keys)
+}
+}
+}
+fn value(mut self,depth:Int)->Res[Int,toml.Fail]{
+let b=self.peek()
+if b==34{
+if self.peek_at(1)==34 and self.peek_at(2)==34{
+let s=self.multi_basic()?
+return ok(self.leaf(toml.Value.Text(s)))
+}
+let s=self.basic_string()?
+return ok(self.leaf(toml.Value.Text(s)))
+}
+if b==39{
+if self.peek_at(1)==39 and self.peek_at(2)==39{
+let s=self.multi_literal()?
+return ok(self.leaf(toml.Value.Text(s)))
+}
+let s=self.literal_string()?
+return ok(self.leaf(toml.Value.Text(s)))
+}
+if b==91{
+return self.array(depth)
+}
+if b==123{
+return self.inline(depth)
+}
+if self.word("true"){
+return ok(self.leaf(toml.Value.Boolean(true)))
+}
+if self.word("false"){
+return ok(self.leaf(toml.Value.Boolean(false)))
+}
+if toml.is_digit(b){
+if toml.is_digit(self.peek_at(1))and self.peek_at(2)==58{
+return self.local_time()
+}
+if self.peek_at(4)==45 and toml.is_digit(self.peek_at(1))and toml.is_digit(self.peek_at(2))and toml.is_digit(self.peek_at(3)){
+return self.date_value()
+}
+}
+self.number()
+}
+fn word(mut self,w:Str)->Bool{
+if not self.has_word(self.pos,w){
+return false
+}
+self.pos+=w.byte_len()
+true
+}
+fn array(mut self,depth:Int)->Res[Int,toml.Fail]{
+if depth>toml.MAX_DEPTH{
+return err(self.fail("nesting deeper than {toml.MAX_DEPTH}"))
+}
+self.pos+=1
+var items:List[Int]=[]
+loop{
+self.skip_gap()?
+if self.peek()==93{
+self.pos+=1
+break
+}
+items.push(self.value(depth+1)?)
+self.skip_gap()?
+if self.peek()==44{
+self.pos+=1
+}else if self.peek()==93{
+self.pos+=1
+break
+}else{
+return err(self.fail("expected `,` or `]` in the array"))
+}
+}
+self.arrs.push(toml.Arr{items:items,aot:false})
+ok((self.arrs.len()-1)*4+2)
+}
+fn inline(mut self,depth:Int)->Res[Int,toml.Fail]{
+let t=self.new_tab(3,0,depth)?
+self.ids+=1
+let sec=self.ids
+self.pos+=1
+self.skip_ws()
+if self.peek()==125{
+self.pos+=1
+return ok(t*4+1)
+}
+loop{
+self.key_value(t,sec)?
+self.skip_ws()
+if self.peek()==44{
+self.pos+=1
+}else if self.peek()==125{
+self.pos+=1
+break
+}else{
+return err(self.fail("expected `,` or `\}` in the inline table"))
+}
+}
+self.close(t)
+ok(t*4+1)
+}
+// The tables a dotted key made inside an inline table are closed with it.
+fn close(mut self,t:Int){
+var todo=[t]
+while todo.len()>0{
+let i=todo.pop().unwrap()
+self.tabs[i].kind=3
+for r in self.tabs[i].refs{
+if r%4==1 and self.tabs[r/4].kind==2{
+todo.push(r/4)
+}
+}
+}
+}
+// A basic string on one line, from its opening quote.
+fn basic_string(mut self)->Res[Str,toml.Fail]{
+self.pos+=1
+var parts:List[Str]=[]
+var start=self.pos
+loop{
+if self.pos>=self.n{
+return err(self.fail("the string is not closed"))
+}
+let b=self.text.byte_at(self.pos)
+if b==34{
+parts.push(self.text.byte_slice(start,self.pos))
+self.pos+=1
+return ok(Str.join_all(parts))
+}
+if b==92{
+parts.push(self.text.byte_slice(start,self.pos))
+self.pos+=1
+parts.push(self.escape()?)
+start=self.pos
+}else if b==10{
+return err(self.fail("a string cannot hold a line end (use three quotes)"))
+}else if(b<32 and b!=9)or b==127{
+return err(self.fail("control character in a string"))
+}else{
+self.pos+=1
+}
+}
+}
+fn literal_string(mut self)->Res[Str,toml.Fail]{
+self.pos+=1
+let start=self.pos
+loop{
+if self.pos>=self.n{
+return err(self.fail("the string is not closed"))
+}
+let b=self.text.byte_at(self.pos)
+if b==39{
+let s=self.text.byte_slice(start,self.pos)
+self.pos+=1
+return ok(s)
+}
+if b==10{
+return err(self.fail("a string cannot hold a line end (use three quotes)"))
+}
+if(b<32 and b!=9)or b==127{
+return err(self.fail("control character in a string"))
+}
+self.pos+=1
+}
+}
+// The escape after a backslash (the position is after it).
+fn escape(mut self)->Res[Str,toml.Fail]{
+let b=self.peek()
+let at=self.pos-1
+self.pos+=1
+if b==98{
+return ok("\u{8}")
+}
+if b==116{
+return ok("\t")
+}
+if b==110{
+return ok("\n")
+}
+if b==102{
+return ok("\u{c}")
+}
+if b==114{
+return ok("\r")
+}
+if b==34{
+return ok("\"")
+}
+if b==92{
+return ok("\\")
+}
+if b==117 or b==85{
+let count=if b==117{4}else{8}
+var code=0
+for _ in 0..count{
+let h=toml.hex_digit(self.peek())
+if h<0{
+return err(self.fail_at(at,"a `\\u` escape needs {count} hex digits"))
+}
+code=code*16+h
+self.pos+=1
+}
+return match Char.try_from_code(code){
+some(c)=>ok("{c}")
+none=>err(self.fail_at(at,"U+{code.radix(16)} is not a Unicode scalar value"))
+}
+}
+err(self.fail_at(at,"unknown escape"))
+}
+fn multi_basic(mut self)->Res[Str,toml.Fail]{
+self.pos+=3
+if self.peek()==10{
+self.pos+=1
+}
+var parts:List[Str]=[]
+var start=self.pos
+loop{
+if self.pos>=self.n{
+return err(self.fail("the string is not closed"))
+}
+let b=self.text.byte_at(self.pos)
+if b==34{
+if self.peek_at(1)==34 and self.peek_at(2)==34{
+parts.push(self.text.byte_slice(start,self.pos))
+self.pos+=3
+var extra=0
+while extra<2 and self.peek()==34{
+parts.push("\"")
+self.pos+=1
+extra+=1
+}
+return ok(Str.join_all(parts))
+}
+self.pos+=1
+}else if b==92{
+parts.push(self.text.byte_slice(start,self.pos))
+self.pos+=1
+// A backslash before a line end drops the white space and line ends that follow.
+var j=self.pos
+while j<self.n and(self.text.byte_at(j)==32 or self.text.byte_at(j)==9){
+j+=1
+}
+if j<self.n and self.text.byte_at(j)==10{
+while j<self.n and(self.text.byte_at(j)==32 or self.text.byte_at(j)==9 or self.text.byte_at(j)==10){
+j+=1
+}
+self.pos=j
+}else{
+parts.push(self.escape()?)
+}
+start=self.pos
+}else if(b<32 and b!=9 and b!=10)or b==127{
+return err(self.fail("control character in a string"))
+}else{
+self.pos+=1
+}
+}
+}
+fn multi_literal(mut self)->Res[Str,toml.Fail]{
+self.pos+=3
+if self.peek()==10{
+self.pos+=1
+}
+var parts:List[Str]=[]
+let start=self.pos
+loop{
+if self.pos>=self.n{
+return err(self.fail("the string is not closed"))
+}
+let b=self.text.byte_at(self.pos)
+if b==39{
+if self.peek_at(1)==39 and self.peek_at(2)==39{
+parts.push(self.text.byte_slice(start,self.pos))
+self.pos+=3
+var extra=0
+while extra<2 and self.peek()==39{
+parts.push("'")
+self.pos+=1
+extra+=1
+}
+return ok(Str.join_all(parts))
+}
+self.pos+=1
+}else if(b<32 and b!=9 and b!=10)or b==127{
+return err(self.fail("control character in a string"))
+}else{
+self.pos+=1
+}
+}
+}
+// The number written in `count` decimal digits at `at`, or -1.
+fn digits_at(self,at:Int,count:Int)->Int{
+if at+count>self.n{
+return-1
+}
+var v=0
+for i in at..at+count{
+let b=self.text.byte_at(i)
+if b<48 or b>57{
+return-1
+}
+v=v*10+b-48
+}
+v
+}
+// `hh:mm:ss` and an optional fraction at `at` (the text is checked, not moved): the parts and the end.
+fn clock_at(self,at:Int)->Res[(Int,Int,Int,Int,Int),toml.Fail]{
+let h=self.digits_at(at,2)
+let m=self.digits_at(at+3,2)
+let s=self.digits_at(at+6,2)
+if h<0 or m<0 or s<0 or self.text.byte_at(at+2)!=58 or self.text.byte_at(at+5)!=58{
+return err(self.fail_at(at,"expected a time `hh:mm:ss`"))
+}
+if h>23 or m>59 or s>60{
+return err(self.fail_at(at,"the time is out of range"))
+}
+var end=at+8
+var nano=0
+if end<self.n and self.text.byte_at(end)==46{
+end+=1
+if end>=self.n or not toml.is_digit(self.text.byte_at(end)){
+return err(self.fail_at(end,"expected digits after the `.` of the time"))
+}
+var scale=100000000
+while end<self.n and toml.is_digit(self.text.byte_at(end)){
+nano+=(self.text.byte_at(end)-48)*scale
+scale/=10
+end+=1
+}
+}
+ok((h,m,s,nano,end))
+}
+fn local_time(mut self)->Res[Int,toml.Fail]{
+let(h,m,s,nano,end)=self.clock_at(self.pos)?
+self.pos=end
+ok(self.leaf(toml.Value.Clock(toml.Time{hour:h,minute:m,second:s,nano:nano})))
+}
+fn date_value(mut self)->Res[Int,toml.Fail]{
+let start=self.pos
+let y=self.digits_at(start,4)
+let mo=self.digits_at(start+5,2)
+let d=self.digits_at(start+8,2)
+if y<0 or mo<0 or d<0 or self.peek_at(7)!=45 or mo<1 or mo>12 or d<1 or d>date.days_in(y,mo){
+return err(self.fail("not a date"))
+}
+self.pos=start+10
+let sep=self.peek()
+let has_time=(sep==84 or sep==116 or sep==32)and toml.is_digit(self.peek_at(1))and toml.is_digit(self.peek_at(2))and self.peek_at(3)==58
+if not has_time{
+if sep==84 or sep==116{
+return err(self.fail("expected a time after the `T`"))
+}
+return ok(self.leaf(toml.Value.Day(date.of(y,mo,d))))
+}
+let(h,m,s,nano,end)=self.clock_at(start+11)?
+self.pos=end
+let local=date.Date{year:y,month:mo,day:d,hour:h,minute:m,second:s.min(59),milli:nano/1000000}
+let z=self.peek()
+if z==90 or z==122{
+self.pos+=1
+return ok(self.leaf(toml.Value.Stamp(tz.Stamp{millis:local.millis(),offset:0})))
+}
+if z==43 or z==45{
+let oh=self.digits_at(self.pos+1,2)
+let om=self.digits_at(self.pos+4,2)
+if oh<0 or om<0 or self.peek_at(3)!=58 or oh>23 or om>59{
+return err(self.fail("not an offset `+hh:mm`"))
+}
+let off=(oh*3600+om*60)*(if z==43{1}else{-1})
+self.pos+=6
+return ok(self.leaf(toml.Value.Stamp(tz.Stamp{millis:local.millis()-off*1000,offset:off})))
+}
+ok(self.leaf(toml.Value.DateTime(local)))
+}
+// An integer or a float, or `inf` and `nan`.
+fn number(mut self)->Res[Int,toml.Fail]{
+let start=self.pos
+var p=start
+var b=self.peek()
+if b==48 and(self.peek_at(1)==120 or self.peek_at(1)==111 or self.peek_at(1)==98){
+let radix=if self.peek_at(1)==120{16}else if self.peek_at(1)==111{8}else{2}
+p+=2
+var acc=0
+var count=0
+loop{
+let c=if p<self.n{self.text.byte_at(p)}else{-1}
+var d=toml.hex_digit(c)
+if d>=radix{
+d=-1
+}
+if d>=0{
+if acc>(9223372036854775807-d)/radix{
+return err(self.fail_at(start,"the integer does not fit 64 bits"))
+}
+acc=acc*radix+d
+count+=1
+p+=1
+}else if c==95 and count>0{
+let nx=if p+1<self.n{self.text.byte_at(p+1)}else{-1}
+var e=toml.hex_digit(nx)
+if e>=radix{
+e=-1
+}
+if e<0{
+break
+}
+p+=1
+}else{
+break
+}
+}
+if count==0{
+return err(self.fail_at(start,"expected digits after the prefix"))
+}
+self.pos=p
+return ok(self.leaf(toml.Value.Integer(acc)))
+}
+var neg=false
+if b==43 or b==45{
+neg=b==45
+p+=1
+}
+if self.has_word(p,"inf"){
+self.pos=p+3
+return ok(self.leaf(toml.Value.Number(if neg{-1.0/0.0}else{1.0/0.0})))
+}
+if self.has_word(p,"nan"){
+self.pos=p+3
+let inf=1.0/0.0
+return ok(self.leaf(toml.Value.Number(inf-inf)))
+}
+b=if p<self.n{self.text.byte_at(p)}else{-1}
+if not toml.is_digit(b){
+return err(self.fail("expected a value"))
+}
+if b==48{
+p+=1
+}else{
+p=self.digit_run(p)
+}
+var is_float=false
+if p+1<self.n and self.text.byte_at(p)==46 and toml.is_digit(self.text.byte_at(p+1)){
+is_float=true
+p=self.digit_run(p+1)
+}
+if p<self.n and(self.text.byte_at(p)==101 or self.text.byte_at(p)==69){
+var q=p+1
+if q<self.n and(self.text.byte_at(q)==43 or self.text.byte_at(q)==45){
+q+=1
+}
+if q<self.n and toml.is_digit(self.text.byte_at(q)){
+is_float=true
+p=self.digit_run(q)
+}
+}
+let raw=self.text.byte_slice(start,p).replace("_","")
+self.pos=p
+if is_float{
+return match raw.replace("E","e").parse_float(){
+some(x)=>ok(self.leaf(toml.Value.Number(x)))
+none=>err(self.fail_at(start,"not a number"))
+}
+}
+match raw.parse_int(){
+some(n)=>ok(self.leaf(toml.Value.Integer(n)))
+none=>err(self.fail_at(start,"the integer does not fit 64 bits"))
+}
+}
+fn has_word(self,at:Int,w:Str)->Bool{
+if at+w.byte_len()>self.n{
+return false
+}
+for i in 0..w.byte_len(){
+if self.text.byte_at(at+i)!=w.byte_at(i){
+return false
+}
+}
+true
+}
+// The end of the digits (a single `_` between two digits is part of them) that start at `at`.
+fn digit_run(self,at:Int)->Int{
+var p=at
+loop{
+if p<self.n and toml.is_digit(self.text.byte_at(p)){
+p+=1
+}else if p+1<self.n and self.text.byte_at(p)==95 and toml.is_digit(self.text.byte_at(p+1)){
+p+=2
+}else{
+return p
+}
+}
+}
+fn tab_value(self,t:Int)->toml.Value{
+var members:List[(Str,toml.Value)]=List.with_capacity(self.tabs[t].keys.len())
+for i in 0..self.tabs[t].keys.len(){
+members.push((self.tabs[t].keys[i],self.ref_value(self.tabs[t].refs[i])))
+}
+toml.Value.Table(members)
+}
+fn ref_value(self,r:Int)->toml.Value{
+let idx=r/4
+if r%4==0{
+return self.leaves[idx]
+}
+if r%4==1{
+return self.tab_value(idx)
+}
+var items:List[toml.Value]=List.with_capacity(self.arrs[idx].items.len())
+for x in self.arrs[idx].items{
+items.push(self.ref_value(x))
+}
+toml.Value.Items(items)
+}
+}
+/// TOML text for a table. The scalars of a table come first, then its sub-tables as `[headers]` and the arrays of tables
+/// as `[[headers]]`; other arrays and the tables inside them are written inline. An `Err` says what TOML cannot hold:
+/// a root that is not a table, a key twice in one table, a date or time out of range.
+pub fn write(v:toml.Value)->Res[Str,Str]{
+match v{
+Table(members)=>{
+var out:List[Str]=[]
+toml.write_table(members,[],mut out)?
+ok(Str.join_all(out))
+}
+_=>err("the root of a TOML document is a table, not {v.kind()}")
+}
+}
+fn dup_check(members:List[(Str,toml.Value)])->Res[(),Str]{
+var seen:Set[Str]=Set.new()
+for(k,_)in members{
+if not seen.insert(k){
+return err("the key `{k}` is twice in a table")
+}
+}
+ok(())
+}
+// Whether an array is written as `[[header]]` tables: it has elements and all are tables.
+fn is_aot(xs:List[toml.Value])->Bool{
+if xs.len()==0{
+return false
+}
+for x in xs{
+match x{
+Table(_)=>{}
+_=>return false
+}
+}
+true
+}
+fn write_table(members:List[(Str,toml.Value)],path:List[Str],mut out:List[Str])->Res[(),Str]{
+toml.dup_check(members)?
+for(k,v)in members{
+var sub=false
+match v{
+Table(_)=>{sub=true}
+Items(xs)=>{sub=toml.is_aot(xs)}
+_=>{}
+}
+if not sub{
+out.push(toml.key_text(k))
+out.push(" = ")
+out.push(toml.inline_text(v)?)
+out.push("\n")
+}
+}
+for(k,v)in members{
+let here=path+[k]
+match v{
+Table(m)=>{
+if out.len()>0{
+out.push("\n")
+}
+out.push("[")
+out.push(toml.path_text(here))
+out.push("]\n")
+toml.write_table(m,here,mut out)?
+}
+Items(xs)=>{
+if toml.is_aot(xs){
+for x in xs{
+match x{
+Table(m)=>{
+if out.len()>0{
+out.push("\n")
+}
+out.push("[[")
+out.push(toml.path_text(here))
+out.push("]]\n")
+toml.write_table(m,here,mut out)?
+}
+_=>{}
+}
+}
+}
+}
+_=>{}
+}
+}
+ok(())
+}
+fn path_text(path:List[Str])->Str{
+path.map(|k|toml.key_text(k)).join(".")
+}
+fn key_text(k:Str)->Str{
+if k.byte_len()>0{
+var bare=true
+for i in 0..k.byte_len(){
+if not toml.is_bare(k.byte_at(i)){
+bare=false
+break
+}
+}
+if bare{
+return k
+}
+}
+toml.quote(k)
+}
+fn quote(s:Str)->Str{
+var parts:List[Str]=["\""]
+let n=s.byte_len()
+var start=0
+var i=0
+while i<n{
+let b=s.byte_at(i)
+if b==34 or b==92 or b<32 or b==127{
+parts.push(s.byte_slice(start,i))
+parts.push(toml.escape_of(b))
+start=i+1
+}
+i+=1
+}
+parts.push(s.byte_slice(start,n))
+parts.push("\"")
+Str.join_all(parts)
+}
+fn escape_of(b:Int)->Str{
+if b==34{
+"\\\""
+}else if b==92{
+"\\\\"
+}else if b==10{
+"\\n"
+}else if b==13{
+"\\r"
+}else if b==9{
+"\\t"
+}else if b==8{
+"\\b"
+}else if b==12{
+"\\f"
+}else{
+let hex="0123456789ABCDEF"
+"\\u00{hex[b / 16..b / 16 + 1]}{hex[b % 16..b % 16 + 1]}"
+}
+}
+fn pad(n:Int,width:Int)->Str{
+let s="{n}"
+"0".repeat((width-s.len()).max(0))+s
+}
+fn clock_text(h:Int,m:Int,s:Int,nano:Int)->Str{
+var t="{toml.pad(h,2)}:{toml.pad(m,2)}:{toml.pad(s,2)}"
+if nano>0{
+var f=toml.pad(nano,9)
+while f.ends_with("0"){
+f=f[0..f.len()-1]
+}
+t="{t}.{f}"
+}
+t
+}
+fn date_ok(d:date.Date)->Bool{
+d.year>=0 and d.year<=9999 and d.month>=1 and d.month<=12 and d.day>=1 and d.day<=date.days_in(d.year,d.month)and d.hour>=0 and d.hour<=23 and d.minute>=0 and d.minute<=59 and d.second>=0 and d.second<=59 and d.milli>=0 and d.milli<=999
+}
+fn inline_text(v:toml.Value)->Res[Str,Str]{
+match v{
+Text(s)=>ok(toml.quote(s))
+Integer(n)=>ok("{n}")
+Number(x)=>{
+if x!=x{
+ok("nan")
+}else if x>1.7976931348623157e308{
+ok("inf")
+}else if x<-1.7976931348623157e308{
+ok("-inf")
+}else{
+let t="{x}"
+ok(if t.contains(".")or t.contains("e"){t}else{"{t}.0"})
+}
+}
+Boolean(b)=>ok(if b{"true"}else{"false"})
+Stamp(s)=>{
+if s.offset<=-86400 or s.offset>=86400 or not toml.date_ok(s.local()){
+return err("the offset date-time is out of range")
+}
+ok(s.iso())
+}
+DateTime(d)=>{
+if not toml.date_ok(d){
+return err("the local date-time is out of range")
+}
+let s=d.iso()
+ok(s[0..s.len()-1])
+}
+Day(d)=>{
+if not toml.date_ok(d){
+return err("the local date is out of range")
+}
+ok("{toml.pad(d.year,4)}-{toml.pad(d.month,2)}-{toml.pad(d.day,2)}")
+}
+Clock(t)=>{
+if t.hour<0 or t.hour>23 or t.minute<0 or t.minute>59 or t.second<0 or t.second>60 or t.nano<0 or t.nano>999999999{
+return err("the local time is out of range")
+}
+ok(toml.clock_text(t.hour,t.minute,t.second,t.nano))
+}
+Items(xs)=>{
+var parts:List[Str]=[]
+for x in xs{
+parts.push(toml.inline_text(x)?)
+}
+ok("[{parts.join(", ")}]")
+}
+Table(members)=>{
+toml.dup_check(members)?
+var parts:List[Str]=[]
+for(k,x)in members{
+parts.push("{toml.key_text(k)} = {toml.inline_text(x)?}")
+}
+ok(if parts.len()==0{"\{}"}else{"\{{parts.join(", ")}\}"})
+}
+}
+}

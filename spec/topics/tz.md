@@ -91,4 +91,14 @@ z.parse(text, policy) -> Res[Stamp, Str]   with an offset or Z it is that instan
 
 107 zones and 19 old names, from every inhabited continent. Each zone line says the year from which the table matches the IANA database (`exact_since`, 1967 for the United States, 1977 to 1997 for Europe, 1970 for zones that never changed, later for zones that have changed a lot); before it the first era's rules are used as they are, and the answers can be wrong (local mean time is not there). To the end of 2037 the instants of every change, the offsets, the abbreviations (`EST`, `CEST`, `+03`) and the daylight saving flag are the same as Python's `zoneinfo` gives (`compiler/tests/tz`: every change of every zone is compared, and 300 random instants, 136 wall-clock readings and the text forms). Zones of Brazil before 2020, Chile, Morocco, Iran before 2023, Paraguay, Greenland and Lebanon are not in the table (their rules depend on the calendar, Ramadan or a yearly decree), nor are the history before 1967 and the offsets of places that are not on a whole minute.
 
-Rules that are announced later are not here until the library is updated: `std.tz` has no way to read the system's database. For a time that must not depend on a table, store the instant and the offset (`Stamp`), not the zone alone.
+Rules that are announced later are not here until the library is updated; read the database instead (next section). For a time that must not depend on a table, store the instant and the offset (`Stamp`), not the zone alone.
+
+## TZif files (the system's database)
+
+```
+tz.from_tzif(name, bytes) -> Res[Zone, Str]     a TZif file (RFC 8536, versions 1 to 4)
+tz.load(name, path) -> Res[Zone, Str] !fs        read one file          tz.system(name)  the first of tz.system_dirs() that has it
+tz.load_dir(dirs, name) -> Res[Zone, Str] !fs    /usr/share/zoneinfo, /usr/lib/zoneinfo, /usr/share/lib/zoneinfo, /etc/zoneinfo
+```
+
+The zone has every method above, answering from the file: the kind of time of the last change at or before the instant, the kind before the first change (the first one that is not daylight saving time, as Python's `zoneinfo` does), and after the last change the POSIX rule of the footer (`EST5EDT,M3.2.0,M11.1.0`, also `<+03>-3`, `/-2` and `/24` times, `Jn` and `n` days). Both "slim" files (`zic` default: the footer holds the future) and "fat" files (every change to 2037) are read; `is_dst_at` is the file's flag (so Dublin's winter is daylight saving time, as the database writes it, where the built-in table has the summer). A file that is cut short, has times out of order, an index or count out of range, or a footer it cannot read is an `Err`, never a trap. `tz.system` is an `Err` where the machine has no database (Windows) and for a name with `..`, `\` or a leading `/`; `exact_since()` of a file zone is year 1. After the year 90,000 the footer rule is read as of that year. Left: the zone the machine is set to (`tz.local()`), Windows' registry.
