@@ -79,33 +79,9 @@ powershell -File bootstrap\bootstrap.ps1     # Windows (x86-64): installs bin\si
 
 The seed compiles the compiler (stage 1), which compiles itself (stage 2) and again (stage 3); stage 2 and stage 3 must be the same bytes, and the SHA-256 of each stage is printed. The download uses GitHub's command line (`gh`) when it is installed, else a plain HTTPS request. `SIQ_SEED=path` uses a `siq` you already have as the seed. Without network, or with `SIQ_SEED=rust`, the seed is the frozen Rust compiler in `bootstrap/rust/`, built with cargo (a recent stable Rust toolchain, no other dependencies); it is slower and starts from the old language, but needs no download.
 
-A first program, `hello.sq`:
+Siqod code is meant to be written by a model, not by hand. After installing, connect your coding agent to the compiler (see "For agents" below: `siq mcp`) and describe the program you want; the model writes it and uses the compiler's `check`, `fix`, `test`, `run` and `build` tools to get it right. `siq new NAME` starts a package for it to work in.
 
-```siqod
-use std.io
-
-fn add(a: Int, b: Int) -> Int { a + b }
-
-test "add adds" {
-    assert add(2, 3) == 5
-}
-
-pub fn main() !io {
-    io.print("2 + 3 = {add(2, 3)}")
-}
-```
-
-```
-bin/siq run hello.sq        # interpreter: prints "2 + 3 = 5"
-bin/siq test hello.sq       # runs the test
-bin/siq check --json hello.sq
-bin/siq fmt hello.sq
-bin/siq build hello.sq      # native executable for this host
-bin/siq build hello.sq --target linux     # static ELF
-bin/siq build hello.sq --target wasm
-```
-
-More programs are in [examples/](examples/) (`hello.sq`, `shapes.sq`, `platformer/`, `breakout/`, `snake/`, a web server, a SQLite example, a Vulkan cube, ...) and in `corpus/`.
+Programs written this way are in [examples/](examples/) (`platformer/`, `breakout/`, `snake/`, a web server, a SQLite example, a Vulkan cube, ...) and in `corpus/`.
 
 ## Tests
 
