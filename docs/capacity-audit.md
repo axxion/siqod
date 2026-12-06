@@ -57,7 +57,7 @@ Both are AI-written. Every claim below was treated as a hypothesis and checked a
 | Benchmark method: fresh problems, repair@k with `siq fix`, accuracy per token, runtime efficiency, several model families | R1 | 7.12 (new; runs with the deferred 6.1b/6.1c/6.1d1/6.2a1) |
 | `dyn Trait` (static dispatch by default, explicit dynamic dispatch) | R2; `design.md` §traits promises it | 6.3b4a (done 2026-12-05, `siq topic dyn`) |
 | Proved contracts (`@nopanic` is `!nopanic`, 7.9) | R1, R2 | 6.5 |
-| Editions, `siq migrate` | R2 | 6.7 |
+| Editions, `siq migrate` | R2 | 6.7 (done 2026-12-06, `siq topic packages`) |
 | Release backend: better register allocation, inlining with loops, e-graph style rewrites | R1 | P.12, P.6d and the Performance section (not duplicated) |
 | Rest of DWARF and PDB | R1, R2 | D.2a, D.3a |
 | `freestanding`: explicit allocators, MMIO, bit layouts, interrupt calling convention, stack bounds | R1, R2 | 4.1f, 4.1g, 5.11 |

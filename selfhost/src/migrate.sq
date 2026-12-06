@@ -1,0 +1,181 @@
+// `siq migrate` (6.7): rewrite the package around the working directory for a later edition. The patches are those of `siq fix`
+// (the diagnostics that edition makes errors, `editions.rules`), applied to every source file; when none is left
+// that needs a hand, `edition` in `siq.toml` is the new one. Nothing else in the files changes (no reformatting).
+use std.io
+use std.fs
+use pkg.build
+use pkg.cliout
+use pkg.diag
+use pkg.editions
+use pkg.manifest
+use pkg.runner
+use pkg.srcread
+use pkg.tools
+// The manifest text with the value of `edition` in `[package]` replaced; the rest, comments and line breaks included, as it was.
+fn set_edition(text:Str,ed:Str)->Opt[Str]{
+var out:List[Str]=[]
+var done=false
+var table=""
+for line in text.split("\n"){
+var next=line
+let t=line.trim()
+if t.starts_with("["){
+table=t
+}
+if not done and table=="[package]"and t.starts_with("edition"){
+match line.find("\""){
+some(a)=>{
+let rest=line.byte_slice(a+1,line.byte_len())
+match rest.find("\""){
+some(b)=>{
+next="{line.byte_slice(0,a+1)}{ed}{rest.byte_slice(b,rest.byte_len())}"
+done=true
+}
+none=>{}
+}
+}
+none=>{}
+}
+}
+out.push(next)
+}
+if done{
+some(out.join("\n"))
+}else{
+none
+}
+}
+fn plural(n:Int,one:Str,many:Str)->Str{
+"{n} {if n==1{one}else{many}}"
+}
+/// `migrate [--to EDITION] [--dry-run] [DIR] [--std DIR]`: the package at DIR (the one around the working directory without it) for
+/// EDITION (the next one without `--to`). The files are rewritten, and the edition changed, only when every place that the edition
+/// forbids was patched; otherwise the patches that apply are written (they read the same in the old edition), the places left are
+/// named, the edition stays and the status is 1. `--dry-run` writes nothing.
+pub fn run(args:List[Str])->cliout.Out!fs{
+let dry=args.contains("--dry-run")
+var want=""
+var dir=""
+var stddir=""
+var k=1
+while k<args.len(){
+let a=args[k]
+if a=="--to"or a=="--std"{
+if k+1>=args.len(){
+return cliout.failure(2,"`{a}` needs a value")
+}
+if a=="--to"{
+want=args[k+1]
+}else{
+stddir=args[k+1]
+}
+k+=1
+}else if a.starts_with("--"){
+if a!="--dry-run"{
+return cliout.failure(2,"unknown option `{a}`; usage: siq migrate [--to EDITION] [--dry-run] [DIR]")
+}
+}else{
+dir=a.replace("\\","/")
+}
+k+=1
+}
+var root=dir
+if root.is_empty(){
+match runner.find_package(){
+some(r)=>root=r
+none=>return cliout.failure(2,"no `siq.toml` in this directory or above")
+}
+}
+let pk=match manifest.read_package(root){
+ok(p)=>p
+err(e)=>return cliout.failure(2,e)
+}
+let from=pk.manifest.edition
+let known=manifest.editions().join(", ")
+var target=want
+if target.is_empty(){
+match editions.after(from){
+some(n)=>target=n
+none=>return cliout.Out{status:0,out:"",errs:cliout.line("{pk.manifest.name} is on edition {from}, the last one this compiler knows ({known})")}
+}
+}
+if editions.rank(target)<0{
+return cliout.failure(2,"unknown edition `{target}`; this compiler knows {known}")
+}
+if target==from{
+return cliout.Out{status:0,out:"",errs:cliout.line("{pk.manifest.name} is on edition {from} already")}
+}
+if editions.rank(target)<editions.rank(from){
+return cliout.failure(2,"{pk.manifest.name} is on edition {from}: a package does not go back to edition {target}")
+}
+// The errors of the editions in between: what `siq check` will report in the new edition, where the old one warned.
+var codes:List[Str]=[]
+for e in manifest.editions(){
+if editions.rank(e)>editions.rank(from)and editions.rank(e)<=editions.rank(target){
+for r in editions.rules(e){
+codes.push(r.1)
+}
+}
+}
+let std_dir=build.std_dir(stddir)
+var errs=""
+var changed:List[(Str,Str,Int)]=[]
+var applied=0
+var left=0
+for found in manifest.sources(pk){
+let path=if found.starts_with("./"){found.byte_slice(2,found.byte_len())}else{found}
+let text=match srcread.text(found){
+ok(t)=>t
+err(_)=>return cliout.Out{status:2,out:"",errs:"{errs}{cliout.line("error: cannot read `{path}`")}"}
+}
+let r=tools.fix_in(text,false,std_dir,target,codes)
+if r.applied>0{
+changed.push((path,r.text,r.applied))
+applied+=r.applied
+}
+let source=diag.source(path,r.text)
+for d in r.remaining{
+if codes.contains(d.code){
+let at=source.locate(d.lo)
+errs="{errs}{cliout.line("{path}:{at.1}:{at.2}: error[{d.code}]: {d.msg}")}"
+left+=1
+}
+}
+}
+for c in changed{
+errs="{errs}{cliout.line("{c.0}: {plural(c.2,"fix","fixes")} {if dry{"to apply"}else{"applied"}}")}"
+if not dry{
+match fs.write_text(c.0,c.1){
+ok(_)=>{}
+err(_)=>return cliout.Out{status:2,out:"",errs:"{errs}{cliout.line("error: cannot write `{c.0}`")}"}
+}
+}
+}
+let name=pk.manifest.name
+if left>0{
+errs="{errs}{cliout.line("{name} stays on edition {from}: {plural(left,"place","places")} in edition {target} need a hand (the patches that apply read the same in both); fix them and run `siq migrate` again")}"
+return cliout.Out{status:1,out:"",errs:errs}
+}
+let file=manifest.join(root,"siq.toml")
+let old=match fs.read_text(file){
+ok(t)=>t
+err(_)=>return cliout.Out{status:2,out:"",errs:"{errs}{cliout.line("error: cannot read `{file}`")}"}
+}
+let fresh=match set_edition(old,target){
+some(t)=>t
+none=>return cliout.Out{status:2,out:"",errs:"{errs}{cliout.line("error: `{file}` has no `edition` in [package] to change")}"}
+}
+if not dry{
+match fs.write_text(file,fresh){
+ok(_)=>{}
+err(_)=>return cliout.Out{status:2,out:"",errs:"{errs}{cliout.line("error: cannot write `{file}`")}"}
+}
+}
+let verb=if dry{"would migrate"}else{"migrated"}
+errs="{errs}{cliout.line("{verb} {name} from edition {from} to {target}: {plural(applied,"fix","fixes")} in {plural(changed.len(),"file","files")}")}"
+cliout.Out{status:0,out:"",errs:errs}
+}
+/// `migrate`, printed.
+pub fn cli(args:List[Str])!fs!io!unsafe!ffi{
+cliout.show(run(args))
+}

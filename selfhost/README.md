@@ -41,7 +41,7 @@ every command, program and executable; the Rust compiler is now frozen in `boots
 | `src/tools.sq`, `src/toolcli.sq`, `src/explain.sq`, `src/codes.sq`, `src/scaffold.sq` | Done: `fix`, `ctx`, `api`, `query`, `explain`, `new`. |
 | `src/lsp.sq` | Done: `selfhost lsp`, the language server (the editor queries are in `tools.sq`). |
 | `src/mcp.sq`, `src/cliout.sq`, `src/spawn.sq` | Done (6.2c): `siq mcp`, the Model Context Protocol server over standard input and output or Streamable HTTP. `check`, `fix`, `ctx`, `api`, `query`, `explain` and `topic` are answered in its own process by the `run` functions of their modules (`cliout.sq` carries a command's status and streams, the command line prints it); `run` and `test` are children that `spawn.sq` ends, with everything they started, at `timeout_secs`; resources (topic sheets, corpus) and the prompt `start-task`. No Rust counterpart. |
-| `src/manifest.sq`, `src/lockfile.sq`, `src/sha256.sq`, `src/release.sq` | Done: the manifest reader, dependency resolution, `siq.lock` (SHA-256), `lock`, `semver`; dependency capabilities (`E0214`) and import cycles (`E0213`) are reported by `package.sq`. |
+| `src/manifest.sq`, `src/lockfile.sq`, `src/sha256.sq`, `src/release.sq` | Done: the manifest reader, dependency resolution, `siq.lock` (SHA-256), `lock`, `semver`; dependency capabilities (`E0214`) and import cycles (`E0213`) are reported by `package.sq`. `src/editions.sq`, `src/migrate.sq` (6.7): each package is read by its own edition (a warning an edition makes an error, `editions.rules`), and `siq migrate`. |
 | `src/main.sq`, `src/toolcli.sq`, `src/stdgen.sq`, `src/stdsrc.sq` | Done: the command line of `siq` (R.2a): every command and option of `bootstrap/rust/src/main.rs`, with the standard library inside the executable. |
 
 ## It is `siq`
@@ -58,6 +58,7 @@ The package is named `siq` and builds `target/siq` (`target/siq.exe` on Windows)
 | `siq ctx FILE SYMBOL`, `siq api FILE\|std.MODULE`, `siq query type FILE:LINE:COL`, `siq query callers FILE FN` | signatures, public API, types and uses |
 | `siq explain [CODE]`, `siq new NAME`, `siq version`, `siq help` | diagnostic codes, a new package, the version, the usage |
 | `siq lock [--release]`, `siq semver` | `siq.lock` and the public API check |
+| `siq migrate [--to EDITION] [--dry-run]` | rewrites the package for the next edition with the patches of `fix`, then changes `edition` in `siq.toml` (6.7) |
 | `siq lsp` | the language server on standard input and output |
 | `siq lex\|parse\|resolve\|types\|typeck\|effects\|ownership FILE`, `siq sir FILE [--lowered [--rc]] [--async] [--opt-again] [--verify|--verify-mutants]`, `siq code FILE [--rt]` | the developer dumps (in the Rust compiler's format) |
 
