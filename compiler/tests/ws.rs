@@ -287,20 +287,35 @@ fn the_framing_is_the_same_natively_for_every_number_of_threads() {
 }
 
 /// The framing needs no socket, so it builds for `wasm`; the calls that do are refused with E0218 like `std.net`'s.
+/// The command that runs a `wasm` module (the module's path follows it), if there is one: `SIQOD_WASMTIME`, `wasmtime`, or node's `wasi`.
+fn runtime() -> Option<Vec<String>> {
+    if let Ok(cmd) = std::env::var("SIQOD_WASMTIME") {
+        return Some(cmd.split_whitespace().map(String::from).collect());
+    }
+    let works = |cmd: &str| Command::new(cmd).arg("--version").output().is_ok_and(|o| o.status.success());
+    if works("wasmtime") {
+        return Some(["wasmtime", "-W", "max-wasm-stack=67108864", "--env", "PATH"].map(String::from).to_vec());
+    }
+    if works("node") {
+        let script = common::root().join("compiler/tests/wasm_node.mjs");
+        return Some(vec!["node".into(), "--no-warnings".into(), script.to_string_lossy().into_owned()]);
+    }
+    None
+}
+
 #[test]
 fn the_framing_runs_on_wasm_and_sockets_are_refused_there() {
     let dir = package("ws-wasm");
     let module = dir.join("codec.wasm");
     let o = common::siq_in(&dir, &["build", "src/codec.sq", "--target", "wasm", "-o", &module.to_string_lossy()]);
     assert_eq!(o.status, 0, "{}", o.stderr);
-    let works = |cmd: &str| Command::new(cmd).arg("--version").output().is_ok_and(|o| o.status.success());
-    if works("node") {
-        let script = common::root().join("compiler/tests/wasm_node.mjs");
-        let ran = Command::new("node").arg("--no-warnings").arg(script).arg(&module).output().unwrap();
-        assert_eq!((ran.status.code(), common::text(&ran.stderr)), (Some(0), String::new()));
-        assert_text(&common::text(&ran.stdout), &expected("codec.txt"), "wasm");
-    } else {
-        eprintln!("the wasm module was not run: no node");
+    match runtime() {
+        Some(cmd) => {
+            let ran = Command::new(&cmd[0]).args(&cmd[1..]).arg(&module).output().unwrap();
+            assert_eq!((ran.status.code(), common::text(&ran.stderr)), (Some(0), String::new()));
+            assert_text(&common::text(&ran.stdout), &expected("codec.txt"), "wasm");
+        }
+        None => eprintln!("the wasm module was not run: no WASI runtime (wasmtime or node)"),
     }
     let o = common::siq_in(&dir, &["build", "src/connect.sq", "--target", "wasm", "-o", &module.to_string_lossy()]);
     assert_ne!(o.status, 0);
@@ -369,6 +384,14 @@ fn the_peers_agree_under_qemu_on_arm64_and_riscv64() {
             continue;
         };
         let dir = package(&format!("ws-qemu-{target}"));
+        // The emulator must run a program that connects to a closed port of the loopback and be told so (`Net(Refused)`); where the sandbox
+        // gives no loopback, or no sockets, the answer is another one and the target is skipped.
+        let probe = common::output_within(Command::new(qemu).arg(build(&dir, "connect", Some(target))).env("SIQ_THREADS", "1"));
+        if !probe.as_ref().is_ok_and(|o| o.status.success() && common::text(&o.stdout).trim() == "Net(Refused)") {
+            eprintln!("skipped: {qemu} gives no loopback to the {target} program here ({:?})", probe.map(|o| common::text(&o.stdout)));
+            let _ = std::fs::remove_dir_all(&dir);
+            continue;
+        }
         let how = |n: &str| How::Exe(build(&dir, n, Some(target)), Some(qemu.to_string()), "1");
         let (c, p) = client_run(py, &dir, &how("cli"), false);
         assert_text(&c, &expected("cli.txt"), &format!("{target}: the client"));

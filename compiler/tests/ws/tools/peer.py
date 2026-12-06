@@ -604,6 +604,8 @@ def client(port, root=None):
     ctx = None
     if root:
         ctx = ssl.create_default_context(cafile=root)
+        # Python 3.13 turns on strict X.509 checks that the test certificates (made for the TLS tests) were not made for.
+        ctx.verify_flags &= ~getattr(ssl, "VERIFY_X509_STRICT", 0)
     c_good(port, ctx)
     c_handshake_errors(port, ctx)
     c_frames(port, ctx)

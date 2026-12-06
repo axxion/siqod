@@ -65,6 +65,8 @@ pub tls:tls.Options
 pub fn options()->ws.Options{
 ws.Options{protocols:[],headers:[],origin:"",origins:[],timeout:0,handshake_ms:10000,max_size:16777216,fragment:0,tls:tls.options()}
 }
+// No frame is longer than this (2^56 bytes), whatever `max_size` says: sums of lengths cannot overflow.
+const LIMIT:Int=72057594037927936
 const GUID:Str="258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 // ------------------------------------------------------------------ frames
 /// The bytes of a frame: `mask` is the four bytes of a client's masking key (`none` for a server).
@@ -173,7 +175,7 @@ let fin=(b0&128)!=0
 if op>=8 and(not fin or len>125){
 return err(ws.Err.Protocol("a control frame that is fragmented or longer than 125 bytes"))
 }
-if len>max{
+if len>max or len>ws.LIMIT{
 return err(ws.Err.TooBig)
 }
 let size=2+ext+(if masked{4}else{0})
@@ -491,6 +493,8 @@ priv fragment:Int
 priv limit:Int
 priv sent_close:Bool
 priv dead:Bool
+// When the HTTP head must have arrived, in `task.sys_now` nanoseconds (0: no limit).
+priv head_by:Int
 priv sub:Str
 priv target:Str
 priv headers:List[(Str,Str)]
@@ -503,7 +507,7 @@ _=>ws.Err.Tls(e)
 }
 }
 fn new_conn(c:net.Conn,t:Opt[tls.Conn],server:Bool,o:ws.Options)->ws.Conn{
-ws.Conn{c:c,t:t,buf:Bytes.of([]),pos:0,server:server,asm:ws.assembler(o.max_size),max:o.max_size,fragment:o.fragment,limit:o.timeout,sent_close:false,dead:false,sub:"",target:"",headers:[]}
+ws.Conn{c:c,t:t,buf:Bytes.of([]),pos:0,server:server,asm:ws.assembler(o.max_size),max:o.max_size,fragment:o.fragment,limit:o.timeout,sent_close:false,dead:false,head_by:0,sub:"",target:"",headers:[]}
 }
 impl ws.Conn{
 /// The subprotocol that was agreed (`""`: none).
@@ -638,6 +642,9 @@ none=>{}
 }
 if n>16384{
 return err(ws.Err.Handshake("the HTTP head is longer than 16 KiB"))
+}
+if self.head_by>0 and task.sys_now()>self.head_by{
+return err(ws.Err.Handshake("the HTTP head did not arrive in time"))
 }
 if not self.fill(n+1)?{
 return err(ws.Err.Handshake("the connection closed inside the HTTP head"))
@@ -844,8 +851,8 @@ return err(ws.Err.Closed)
 self.write_frame(true,10,data)
 }
 /// Closes with the close handshake: sends `code` (1000 for a normal end; 1005 sends none) and `reason` (up to 123 bytes),
-/// reads until the peer's close arrives (messages that come first are dropped; at most the time limit of the connection,
-/// 5 seconds when there is none) and closes the socket. `Err(Protocol)` when the code or the reason cannot be sent.
+/// reads until the peer's close arrives (messages that come first are dropped, at most 1,024 of them; each wait is at most the time
+/// limit of the connection, 5 seconds when there is none) and closes the socket. `Err(Protocol)` when the code or the reason cannot be sent.
 pub fn close(mut self,code:Int,reason:Str)->Res[(),ws.Err]!net{
 if self.dead{
 return ok(())
@@ -864,7 +871,9 @@ self.sent_close=true
 if self.limit==0{
 self.set_limit(5000)
 }
-loop{
+var left=1024
+while left>0{
+left-=1
 match self.recv(){
 ok(ws.Msg.Close(_c,_r))=>break
 ok(_)=>{}
@@ -1009,6 +1018,7 @@ return err(ws.Err.Tls(e))
 none=>{}
 }
 var w=ws.new_conn(quick,t,true,o)
+w.head_by=task.sys_now()+o.handshake_ms*1000000
 match w.server_handshake(o){
 ok(_)=>{
 w.set_limit(o.timeout)
