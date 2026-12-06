@@ -1,0 +1,164 @@
+// `Bool`, fixed-size arrays and nested structs in the `T` of `gpu.Uniform[T]` and `gpu.Storage[T]` (5.9g2d2): the same `Item` is a uniform block (std140) and a storage block
+// (std430), so the two layouts differ where the rules differ (an array of `F32` has the stride 16 in std140 and 4 in std430, a nested struct of two floats is padded to 16 in
+// std140 and starts at its own alignment in std430). The byte offsets below are worked out by hand from the rules of the Vulkan specification (15.6.4, "Offset and Stride
+// Assignment"), not from the compiler's layout function, and `blocks_tests.sq` reads and writes the words at them.
+//
+// std430, 24 words (96 bytes): `v` words 0..2, `f` 3, `flag` 4, `w` 5..7, `vs` 8..10 and 12..14 (a `vec3` array has the stride 16), `p` 16 and 17, `tail` 18, `ps` 19..20 and
+// 21..22 (a `Pair` is 8 bytes with the alignment 4), word 23 is the padding at the end (the alignment of the struct is 16 from `v`).
+// std140, 44 words (176 bytes): `v` 0..2, `f` 3, `flag` 4, `w` 8, 12 and 16 (the stride 16), `vs` 20..22 and 24..26, `p` 28 and 29 (the alignment 16, the size 16), `tail` 32,
+// `ps` 36..37 and 40..41 (the stride 16), the rest is padding.
+// (This is `compiler/tests/gpu/src/blocks.sq` with `run_vulkan` added: `compare.sq` runs it on both devices.)
+use std.fs
+use std.vulkan
+struct Pair {
+    a: F32
+    b: F32
+}
+struct Item {
+    v: gpu.Vec3
+    f: F32
+    flag: Bool
+    w: Array[F32, 3]
+    vs: Array[gpu.Vec3, 2]
+    p: Pair
+    tail: F32
+    ps: Array[Pair, 2]
+}
+struct CIn {
+    @builtin(global_invocation_id) gid: (Int, Int, Int)
+}
+
+/// Every kind of member: the output element `k` is made from the uniform block and the element `k` of the input.
+///  - `v`: the sum of the two vectors; `f`: twice the uniform's; `flag`: true when the input's is false and the uniform's is true; `tail`: the sum of the two.
+///  - `w[j]` for a `j` that is a loop variable (a store to an element picked at run time): the uniform's `w[j]` plus the input's `w[2 - j]`.
+///  - `vs[0]` the input's `vs[1]`; `vs[1]` the uniform's `vs[0]`; `p.a` the uniform's `p.b`; `p.b` the input's `p.a`; `ps[1]` the input's `ps[0]` (a whole struct);
+///    `ps[0].b` the uniform's `ps[1].a`; `ps[0].a` stays what the output had.
+@shader(compute, 2, 1, 1)
+fn blk(i: CIn, @group(0) @binding(0) u: gpu.Uniform[Item], @group(0) @binding(1) s: gpu.Storage[Item], @group(0) @binding(2) mut o: gpu.Storage[Item]) {
+    let k = i.gid.0
+    let a = s.items[k]
+    o.items[k].v = u.value.v + a.v
+    o.items[k].f = u.value.f * 2.0
+    o.items[k].flag = not a.flag and u.value.flag
+    for j in 0..3 {
+        o.items[k].w[j] = u.value.w[j] + a.w[2 - j]
+    }
+    o.items[k].vs[0] = a.vs[1]
+    o.items[k].vs[1] = u.value.vs[0]
+    o.items[k].p.a = u.value.p.b
+    o.items[k].p.b = a.p.a
+    o.items[k].tail = u.value.tail + a.tail
+    o.items[k].ps[1] = a.ps[0]
+    o.items[k].ps[0].b = u.value.ps[1].a
+}
+
+pub fn layout() -> List[gpu.LayoutEntry] {
+    [
+        gpu.LayoutEntry { binding: 0, kind: gpu.BindKind.UniformBlock },
+        gpu.LayoutEntry { binding: 1, kind: gpu.BindKind.Storage },
+        gpu.LayoutEntry { binding: 2, kind: gpu.BindKind.Storage },
+    ]
+}
+fn put(words: List[Int], at: Int, xs: List[F32]) -> List[Int] {
+    var out = words
+    for k in 0..xs.len() {
+        out[at + k] = gpu.f32_bits(xs[k])
+    }
+    out
+}
+/// The uniform block (176 bytes, std140): v (1, 2, 3), f 0.5, flag true, w (10, 20, 30), vs ((4, 5, 6), (7, 8, 9)), p (11, 12), tail 100, ps ((13, 14), (15, 16)); the padding is 0xDEADBEEF.
+pub fn uniform_bytes() -> Bytes {
+    var w: List[Int] = []
+    for _ in 0..44 {
+        w.push(3735928559)
+    }
+    w = put(w, 0, [1.0, 2.0, 3.0, 0.5])
+    w[4] = 1
+    w = put(w, 8, [10.0])
+    w = put(w, 12, [20.0])
+    w = put(w, 16, [30.0])
+    w = put(w, 20, [4.0, 5.0, 6.0])
+    w = put(w, 24, [7.0, 8.0, 9.0])
+    w = put(w, 28, [11.0, 12.0])
+    w = put(w, 32, [100.0])
+    w = put(w, 36, [13.0, 14.0])
+    w = put(w, 40, [15.0, 16.0])
+    gpu.u32s(w)
+}
+/// The input buffer (two elements of 96 bytes, std430). Element 0: v (-1, -2, -3), f 9, flag false, w (1, 2, 3), vs ((21, 22, 23), (24, 25, 26)), p (27, 28), tail 29, ps ((30, 31), (32, 33)).
+/// Element 1 is element 0 with every number plus 100 and `flag` true.
+pub fn input_bytes() -> Bytes {
+    var all: List[Int] = []
+    for e in 0..2 {
+        let d = 100.0 * e.to[F32]()
+        var w: List[Int] = []
+        for _ in 0..24 {
+            w.push(3735928559)
+        }
+        w = put(w, 0, [-1.0 + d, -2.0 + d, -3.0 + d, 9.0 + d])
+        w[4] = e
+        w = put(w, 5, [1.0 + d, 2.0 + d, 3.0 + d])
+        w = put(w, 8, [21.0 + d, 22.0 + d, 23.0 + d])
+        w = put(w, 12, [24.0 + d, 25.0 + d, 26.0 + d])
+        w = put(w, 16, [27.0 + d, 28.0 + d, 29.0 + d])
+        w = put(w, 19, [30.0 + d, 31.0 + d, 32.0 + d, 33.0 + d])
+        for x in w {
+            all.push(x)
+        }
+    }
+    gpu.u32s(all)
+}
+/// The output buffer before the dispatch: every word 0x11111111 (so a word the stage does not write stays visibly untouched) except the two `Bool`s, which are false (a `Bool`
+/// in a buffer is 0 or 1).
+pub fn output_bytes() -> Bytes {
+    var w: List[Int] = []
+    for _ in 0..48 {
+        w.push(286331153)
+    }
+    w[4] = 0
+    w[28] = 0
+    gpu.u32s(w)
+}
+/// The output buffer (192 bytes) after one dispatch of one workgroup of two invocations, on `gpu.soft`.
+pub fn run() -> Bytes !gpu {
+    let dev = gpu.soft().unwrap()
+    let q = dev.queue()
+    let ub = dev.create_buffer_with(gpu.UNIFORM | gpu.COPY_DST, uniform_bytes(), "u").unwrap()
+    let sb = dev.create_buffer_with(gpu.STORAGE | gpu.COPY_DST, input_bytes(), "s").unwrap()
+    let ob = dev.create_buffer_with(gpu.STORAGE | gpu.COPY_SRC | gpu.COPY_DST, output_bytes(), "o").unwrap()
+    let lay = layout()
+    let bg = dev.create_bind_group(lay, [gpu.BindEntry { binding: 0, res: gpu.Resource.Uniform(ub) }, gpu.BindEntry { binding: 1, res: gpu.Resource.Storage(sb) }, gpu.BindEntry { binding: 2, res: gpu.Resource.Storage(ob) }]).unwrap()
+    let pl = dev.create_typed_compute_pipeline(gpu.TypedComputeDesc { label: "blk", shader: blk_soft, workgroup: (2, 1, 1), layouts: [lay] }).unwrap()
+    var e = dev.encoder()
+    var c = e.begin_compute_pass()
+    c.set_pipeline(pl)
+    c.set_bind_group(0, bg)
+    c.dispatch(1, 1, 1)
+    e.end_compute_pass(own c)
+    q.submit([e.finish().unwrap()]).unwrap()
+    q.read_buffer(ob, 0, 192).unwrap()
+}
+
+/// The output buffer (192 bytes) after the same dispatch on the Vulkan device `d`, with the module `blk` written by `siq shader` in `dir`: the uniform block is a real uniform
+/// buffer (std140), the other two storage buffers (std430).
+pub fn run_vulkan(d: vulkan.Device, dir: Str) -> Res[Bytes, gpu.Err] !gpu !fs {
+    let spv = fs.read_bytes("{dir}/vulkan_tests.blocks.blk.spv").unwrap()
+    let ub = d.create_buffer(176, gpu.UNIFORM, true)?
+    d.write_host(ub, 0, uniform_bytes())?
+    let sb = d.upload(input_bytes(), gpu.STORAGE)?
+    let ob = d.upload(output_bytes(), gpu.STORAGE | gpu.COPY_SRC)?
+    let lay = layout()
+    let bg = d.create_bind_group(lay, [vulkan.Bound.Buf(ub), vulkan.Bound.Buf(sb), vulkan.Bound.Buf(ob)])?
+    let pl = d.create_compute_pipeline(spv, [lay])?
+    var out: Res[Bytes, gpu.Err] = err(gpu.Err { code: "VK099", msg: "not run" })
+    match d.compute([vulkan.Dispatch { pipeline: pl, groups: [bg], x: 1, y: 1, z: 1 }]) {
+        ok(_) => out = d.read_buffer(ob)
+        err(e) => out = err(e)
+    }
+    d.destroy_compute_pipeline(pl)
+    d.destroy_bind_group(bg)
+    d.destroy_buffer(ob)
+    d.destroy_buffer(sb)
+    d.destroy_buffer(ub)
+    out
+}

@@ -5,19 +5,17 @@
 // calls `f` and turns its result struct (or, for a compute stage, the words a `mut` storage block changed) back. The text is made here and appended to the module's text
 // before it is parsed, so every span of the generated functions is a true offset into the program's text. A module that has a function of the name `f_soft` keeps it.
 use pkg.ast
+use pkg.blocklay
 use pkg.diag
 use pkg.parser
-// One member of a block: the field name (empty when `T` is not a struct), its kind (1 `F32`, 2 `Int`, 3 `Vec2`, 4 `Vec3`, 5 `Vec4`, 6 `Mat4`) and its byte offset.
-struct Mem{
-name:Str
-code:Int
-off:Int
-}
-// The members of a block's `T`, the struct's name as written (empty when `T` is one value) and the stride of its element in bytes (std430).
+// The layout of the block of one `T`: the type as written, the layout tree of `T`, the members of the element struct (the fields of a struct `T`, else `T` alone) and the stride
+// of an element in bytes (std430). `u` says std140 (a uniform block) or std430.
 struct Lay{
-spath:Str
-mems:List[Mem]
+ty:ast.Type
+lt:blocklay.LT
+ms:List[blocklay.LT]
 stride:Int
+u:Bool
 }
 fn code_of(n:Str)->Int{
 if n=="F32"{
@@ -38,31 +36,10 @@ return 5
 if n=="Mat4"{
 return 6
 }
+if n=="Bool"{
+return 7
+}
 0
-}
-fn msize(c:Int)->Int{
-if c==3{
-return 8
-}
-if c==4{
-return 12
-}
-if c==5{
-return 16
-}
-if c==6{
-return 64
-}
-4
-}
-fn align_of(c:Int)->Int{
-if c==3{
-return 8
-}
-if c>=4{
-return 16
-}
-4
 }
 fn tlast(t:ast.Type)->Str{
 match t.kind{
@@ -143,43 +120,94 @@ _=>{}
 }
 (g,b)
 }
-// The layout of the block of `t`: a struct of the module whose fields are all kinds a block can hold (their members laid out in order), or one such value.
-fn layout(items:List[ast.Item],t:ast.Type)->Opt[Lay]{
-var mems:List[Mem]=[]
-var at=0
-var maxal=4
-var spath=""
+// `Array[T, N]` as written: the element type and the length (the language takes an integer literal there, `E0303` otherwise).
+fn arr_of(items:List[ast.Item],t:ast.Type)->Opt[(ast.Type,Int)]{
+match t.kind{
+Path{path,args}=>{
+if path.len()==1 and path[0].name=="Array"and args.len()==2{
+match args[0]{
+TypeArgType(et)=>{
+match args[1]{
+TypeArgConst(e)=>{
+match e.kind{
+IntLit(s)=>return some((et,s.parse_int().unwrap_or(-1)))
+_=>{}
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
+}
+_=>{}
+}
+none
+}
+// The layout tree of the type `t` as written in the module (what `shaderir.block_lt` makes of the type the checker has), none for a type a block cannot hold.
+fn lt_ast(items:List[ast.Item],t:ast.Type,depth:Int)->Opt[blocklay.LT]{
+if depth>6{
+return none
+}
+match arr_of(items,t){
+some(a)=>{
+if a.1<1 or a.1>4096{
+return none
+}
+match lt_ast(items,a.0,depth+1){
+some(e)=>return some(blocklay.LT.Arr(a.1,[e]))
+none=>return none
+}
+}
+none=>{}
+}
 match find_struct(items,tlast(t)){
 some(sd)=>{
-spath=tpath(t)
 if sd.fields.is_empty(){
 return none
 }
+var ms:List[blocklay.LT]=[]
 for f in sd.fields{
-let c=code_of(tlast(f.ty))
-if c==0{
-return none
-}
-let al=align_of(c)
-at=(at+al-1)/al*al
-mems.push(Mem{name:f.name.name,code:c,off:at})
-at+=msize(c)
-if al>maxal{
-maxal=al
+match lt_ast(items,f.ty,depth+1){
+some(m)=>ms.push(m)
+none=>return none
 }
 }
+return some(blocklay.LT.Strct(0,ms))
 }
-none=>{
+none=>{}
+}
 let c=code_of(tlast(t))
 if c==0{
 return none
 }
-mems.push(Mem{name:"",code:c,off:0})
-at=msize(c)
-maxal=align_of(c)
+some(blocklay.LT.Leaf(c))
+}
+// The layout of the block of `t`: a struct of the module or one value, with nested structs and arrays (at most 256 scalars, as the checker has it).
+fn layout(items:List[ast.Item],t:ast.Type,u:Bool)->Opt[Lay]{
+let lt=match lt_ast(items,t,0){
+some(x)=>x
+none=>return none
+}
+var ms=[lt]
+match lt{
+Strct(_,xs)=>{
+match find_struct(items,tlast(t)){
+some(_)=>ms=xs
+none=>{}
 }
 }
-some(Lay{spath:spath,mems:mems,stride:(at+maxal-1)/maxal*maxal})
+_=>{}
+}
+var n=0
+for m in ms{
+n+=blocklay.scalars(m)
+}
+if n>256{
+return none
+}
+some(Lay{ty:t,lt:lt,ms:ms,stride:blocklay.size(blocklay.LT.Strct(0,ms),false),u:u})
 }
 fn wd(pre:Str,w:Int)->Str{
 if pre==""{
@@ -199,6 +227,9 @@ return rd(bv,grp,bnd,pre,w)
 if code==2{
 return "{bv}.i32({grp},{bnd},{wd(pre,w)})"
 }
+if code==7{
+return "({bv}.i32({grp},{bnd},{wd(pre,w)})!=0)"
+}
 if code==3{
 return "{g}.v2({rd(bv,grp,bnd,pre,w)},{rd(bv,grp,bnd,pre,w+1)})"
 }
@@ -214,43 +245,101 @@ xs.push(rd(bv,grp,bnd,pre,w+k))
 }
 "{g}.Mat4\{m:[{xs.join(",")}]}"
 }
-// The element (or the value) of a block read at the word expression `pre`.
-fn read_block(g:Str,bv:Str,grp:Int,bnd:Int,pre:Str,lay:Lay)->Str{
-if lay.spath==""{
-return read_member(g,bv,grp,bnd,pre,0,lay.mems[0].code)
+// The value of type `t`, laid out as `lt`, read at byte `off` (after the word expression `pre`): a struct is built field by field, an array element by element.
+fn read_lt(items:List[ast.Item],g:Str,bv:Str,grp:Int,bnd:Int,pre:Str,off:Int,t:ast.Type,lt:blocklay.LT,u:Bool)->Str{
+match lt{
+Leaf(c)=>read_member(g,bv,grp,bnd,pre,off/4,c)
+Strct(_,ms)=>{
+let sd=match find_struct(items,tlast(t)){
+some(x)=>x
+none=>return ""
 }
+let os=blocklay.offsets(ms,u)
 var parts:List[Str]=[]
-for m in lay.mems{
-parts.push("{m.name}:{read_member(g,bv,grp,bnd,pre,m.off/4,m.code)}")
+for k in 0..ms.len(){
+parts.push("{sd.fields[k].name.name}:{read_lt(items,g,bv,grp,bnd,pre,off+os[k],sd.fields[k].ty,ms[k],u)}")
 }
-"{lay.spath}\{{parts.join(",")}}"
+"{tpath(t)}\{{parts.join(",")}}"
+}
+Arr(n,es)=>{
+let a=match arr_of(items,t){
+some(x)=>x
+none=>return ""
+}
+let st=blocklay.stride(es[0],u)
+var xs:List[Str]=[]
+for j in 0..n{
+xs.push(read_lt(items,g,bv,grp,bnd,pre,off+j*st,a.0,es[0],u))
+}
+"[{xs.join(",")}]"
+}
+}
+}
+// The element (or the value) of a block read at the word expression `pre`.
+fn read_block(items:List[ast.Item],g:Str,bv:Str,grp:Int,bnd:Int,pre:Str,lay:Lay)->Str{
+read_lt(items,g,bv,grp,bnd,pre,0,lay.ty,lay.lt,lay.u)
+}
+// The words of the value `acc` of type `t`, laid out as `lt` at byte `off`, as (word, expression of its bits) pairs.
+fn put_words(items:List[ast.Item],g:Str,acc:Str,t:ast.Type,lt:blocklay.LT,u:Bool,off:Int)->List[(Int,Str)]{
+var out:List[(Int,Str)]=[]
+match lt{
+Leaf(c)=>{
+var bits:List[Str]=[]
+if c==1{
+bits.push("{g}.f32_bits({acc})")
+}else if c==2{
+bits.push("{g}.i32_bits({acc})")
+}else if c==7{
+bits.push("{g}.i32_bits(if {acc} \{1} else \{0})")
+}else if c==6{
+for k in 0..16{
+bits.push("{g}.f32_bits({acc}.m[{k}])")
+}
+}else{
+let comps=["x","y","z","w"]
+for k in 0..blocklay.comps(c){
+bits.push("{g}.f32_bits({acc}.{comps[k]})")
+}
+}
+for k in 0..bits.len(){
+out.push((off/4+k,bits[k]))
+}
+}
+Strct(_,ms)=>{
+let sd=match find_struct(items,tlast(t)){
+some(x)=>x
+none=>return out
+}
+let os=blocklay.offsets(ms,u)
+for k in 0..ms.len(){
+for q in put_words(items,g,"{acc}.{sd.fields[k].name.name}",sd.fields[k].ty,ms[k],u,off+os[k]){
+out.push(q)
+}
+}
+}
+Arr(n,es)=>{
+let a=match arr_of(items,t){
+some(x)=>x
+none=>return out
+}
+let st=blocklay.stride(es[0],u)
+for j in 0..n{
+for q in put_words(items,g,"{acc}[{j}]",a.0,es[0],u,off+j*st){
+out.push(q)
+}
+}
+}
+}
+out
 }
 // The words of an element as bits: `-1` for the padding.
-fn words_of(g:Str,acc:Str,lay:Lay)->Str{
+fn words_of(items:List[ast.Item],g:Str,acc:Str,lay:Lay)->Str{
 var ws:List[Str]=[]
 for k in 0..lay.stride/4{
 ws.push("-1")
 }
-for m in lay.mems{
-let a=if m.name==""{acc}else{"{acc}.{m.name}"}
-var bits:List[Str]=[]
-if m.code==1{
-bits.push("{g}.f32_bits({a})")
-}else if m.code==2{
-bits.push("{g}.i32_bits({a})")
-}else if m.code==6{
-for k in 0..16{
-bits.push("{g}.f32_bits({a}.m[{k}])")
-}
-}else{
-let comps=["x","y","z","w"]
-for k in 0..msize(m.code)/4{
-bits.push("{g}.f32_bits({a}.{comps[k]})")
-}
-}
-for k in 0..bits.len(){
-ws[m.off/4+k]=bits[k]
-}
+for q in put_words(items,g,acc,lay.ty,lay.lt,lay.u,0){
+ws[q.0]=q.1
 }
 "[{ws.join(",")}]"
 }
@@ -377,7 +466,7 @@ let inner=match targ(t){
 some(x)=>x
 none=>return ""
 }
-let lay=match layout(items,inner){
+let lay=match layout(items,inner,tn=="Uniform"){
 some(x)=>x
 none=>return ""
 }
@@ -385,15 +474,15 @@ if tn=="Uniform"{
 if p.mode!=ast.ParamMode.Borrow{
 return ""
 }
-args.push("{g}.Uniform\{value:{read_block(g,"_sb",at.0,at.1,"",lay)}}")
+args.push("{g}.Uniform\{value:{read_block(items,g,"_sb",at.0,at.1,"",lay)}}")
 }else if tn=="Storage"{
 let n="_sb.words({at.0},{at.1})/{lay.stride/4}"
-let load="{g}.load_items({n},_sb,|_rb,_i|{read_block(g,"_rb",at.0,at.1,"_i*{lay.stride/4}",lay)})"
+let load="{g}.load_items({n},_sb,|_rb,_i|{read_block(items,g,"_rb",at.0,at.1,"_i*{lay.stride/4}",lay)})"
 if stage=="compute"{
 pre="{pre}let _b{k}={load}\nvar _s{k}={g}.Storage\{items:_b{k}}\n"
 if p.mode==ast.ParamMode.Mut{
 args.push("mut _s{k}")
-post="{post}for _p in {g}.diff_items({at.0},{at.1},{lay.stride/4},_b{k},_s{k}.items,|_it|{words_of(g,"_it",lay)})\{\n_out.push(_p)\n}\n"
+post="{post}for _p in {g}.diff_items({at.0},{at.1},{lay.stride/4},_b{k},_s{k}.items,|_it|{words_of(items,g,"_it",lay)})\{\n_out.push(_p)\n}\n"
 }else{
 args.push("_s{k}")
 }

@@ -22,6 +22,8 @@ tyof:Map[Int,Int]
 tdef:Map[Int,Ins]
 vclass:Map[Int,Int]
 deco:List[(Int,Int)]
+// The first operand of a decoration that has one: (id, decoration, operand).
+dval:List[(Int,Int,Int)]
 // The decorations of members: (struct, member, decoration).
 mdeco:List[(Int,Int,Int,Int)]
 // The values of the integer constants.
@@ -186,6 +188,9 @@ return none
 }
 some(p)
 }
+fn up(x:Int,a:Int)->Int{
+(x+a-1)/a*a
+}
 impl V{
 fn err(mut self,msg:Str){
 if self.errs.len()<40{
@@ -240,78 +245,106 @@ self.tyof.get(id).unwrap_or(-1)
 fn has(self,id:Int,d:Int)->Bool{
 self.deco.contains((id,d))
 }
-// The alignment a member of this type needs in std140 and std430 alike (scalars 4, a two-vector 8, three- and four-vectors, arrays and structs 16 here).
-fn align_of(self,t:Int)->Int{
-match self.tdef.get(t){
-some(d)=>{
-if d.op==23{
-return if d.ws[2]==2{8}else if d.ws[2]>=3{16}else{4}
-}
-if d.op==28 or d.op==29 or d.op==30{
-return 16
-}
-4
-}
-none=>4
-}
-}
-// The members of the struct `s` (in a block, or reached from one).
-fn check_block(mut self,s:Int,depth:Int){
-if depth>8{
-return
-}
-let st=match self.tdef.get(s){
-some(d)=>d
-none=>return
-}
-if st.op!=30{
-return
-}
-var last=-1
-for k in 0..st.ws.len()-1{
-var off=-1
+// The offset of member `k` of the struct `st` (-1 when it has none).
+fn member_offset(self,st:Int,k:Int)->Int{
 for q in self.mdeco{
-if q.0==s and q.1==k and q.2==35{
-off=q.3
+if q.0==st and q.1==k and q.2==35{
+return q.3
 }
 }
+-1
+}
+fn array_stride(self,t:Int)->Int{
+for q in self.dval{
+if q.0==t and q.1==6{
+return q.2
+}
+}
+-1
+}
+// The size and the alignment of a value of type `t` in a block with the rules of std140 (`u`) or std430, checking the layout of what it holds as it goes: the offsets of the
+// members of a struct (each there, above the end of the one before, a multiple of the alignment of its type), the stride of an array (there, no less than its element's size, a
+// multiple of its alignment, and of 16 in std140), a type that has no layout (`OpTypeBool`, a 16-bit or 64-bit number). The size of a struct is rounded up to its alignment.
+fn lay(mut self,t:Int,u:Bool,depth:Int)->(Int,Int){
+if depth>8{
+return(0,4)
+}
+let d=match self.tdef.get(t){
+some(x)=>x
+none=>return(0,4)
+}
+if d.op==20{
+self.err("the type {t} is a Bool in a block, which has no layout")
+return(4,4)
+}
+if d.op==21 or d.op==22{
+if d.ws[1]!=32{
+self.err("the type {t} is a number of {d.ws[1]} bits in a block, which this validator does not know the layout of")
+}
+return(4,4)
+}
+if d.op==23{
+let c=self.lay(d.ws[1],u,depth+1)
+let n=d.ws[2]
+return(c.0*n,if n==2{c.1*2}else{c.1*4})
+}
+if d.op==28 or d.op==29{
+let e=self.lay(d.ws[1],u,depth+1)
+let st=self.array_stride(t)
+let ea=if u{up(e.1,16)}else{e.1}
+if st<0{
+self.err("the array type {t} in a block has no ArrayStride")
+}else{
+if st<e.0{
+self.err("the array type {t} has an ArrayStride of {st}, less than the {e.0} bytes of its element")
+}
+if st%ea!=0{
+self.err("the array type {t} has an ArrayStride of {st}, which is not a multiple of {ea}")
+}
+}
+var n=0
+if d.op==28{
+n=self.cval.get(d.ws[2]).unwrap_or(0)
+}
+return(if st<0{0}else{n*st},ea)
+}
+if d.op==30{
+var last=-1
+var al=4
+var end=0
+for k in 0..d.ws.len()-1{
+let off=self.member_offset(t,k)
 if off<0{
-self.err("member {k} of the struct {s} in a block has no Offset")
+self.err("member {k} of the struct {t} in a block has no Offset")
 continue
 }
 if off<=last and k>0{
-self.err("member {k} of the struct {s} has an Offset that is not above the one before")
+self.err("member {k} of the struct {t} has an Offset that is not above the one before")
 }
 last=off
-let mt=st.ws[1+k]
-if off%self.align_of(mt)!=0{
-self.err("member {k} of the struct {s} has an Offset that its type does not allow")
+let m=self.lay(d.ws[1+k],u,depth+1)
+if off%m.1!=0{
+self.err("member {k} of the struct {t} has an Offset that its type does not allow")
 }
-var et=mt
-var guard=0
-while guard<4{
-guard+=1
-match self.tdef.get(et){
-some(d)=>{
-if d.op==28 or d.op==29{
-if not self.has(et,6){
-self.err("the array type {et} in a block has no ArrayStride")
+if off<end{
+self.err("member {k} of the struct {t} overlaps the one before it (its Offset {off} is below {end})")
 }
-et=d.ws[1]
-}else{
-break
+end=off+m.0
+if m.1>al{
+al=m.1
 }
 }
-none=>break
+if u{
+al=up(al,16)
 }
+return(up(end,al),al)
 }
-self.check_block(et,depth+1)
-}
+(4,4)
 }
 }
 /// The findings for a module given as words; empty when it is sound as far as this checks.
 pub fn validate(ws:List[Int])->List[Str]{
-var v=V{ins:[],defs:Map.new(),tyof:Map.new(),tdef:Map.new(),vclass:Map.new(),deco:[],mdeco:[],cval:Map.new(),chain:Map.new(),errs:[]}
+var v=V{ins:[],defs:Map.new(),tyof:Map.new(),tdef:Map.new(),vclass:Map.new(),deco:[],dval:[],mdeco:[],cval:Map.new(),chain:Map.new(),errs:[]}
 if ws.len()<5{
 return["the module is shorter than its header"]
 }
@@ -373,6 +406,9 @@ var once:Map[Str,Int]=Map.new()
 for x in v.ins{
 if x.op==71 and x.ws.len()>=2{
 v.deco.push((x.ws[0],x.ws[1]))
+if x.ws.len()>=3{
+v.dval.push((x.ws[0],x.ws[1],x.ws[2]))
+}
 // These decorations are given once to an id (`spirv-val`: "decorated with X multiple times is not allowed").
 if[2,6,11,30,33,34].contains(x.ws[1]){
 let key="d{x.ws[0]}_{x.ws[1]}"
@@ -1004,10 +1040,21 @@ v.err("Block or BufferBlock decorates {x.ws[0]}, which is not a struct type")
 }
 }
 }
-// Blocks: every member of a struct in a block has an Offset that fits its type, in order, and arrays have their stride.
+// Blocks: every member of a struct in a block has an Offset that fits its type, in order, and arrays have their stride, by the rules of std140 for a variable in the
+// `Uniform` class and of std430 for one in `StorageBuffer`.
 for x in v.ins{
-if x.op==30 and x.ws.len()>=1 and v.has(x.ws[0],2){
-v.check_block(x.ws[0],0)
+if x.op==59 and x.ws.len()>=3 and(x.ws[2]==2 or x.ws[2]==12){
+match v.tdef.get(x.ws[0]){
+some(pt)=>{
+if pt.op==32 and pt.ws.len()>=3{
+let st=pt.ws[2]
+if v.has(st,2){
+let _l=v.lay(st,x.ws[2]==2,0)
+}
+}
+}
+none=>{}
+}
 }
 }
 for e in entries{

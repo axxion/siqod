@@ -3,6 +3,7 @@
 // output per varying, a fragment shader one `vec4` output per colour target, a compute shader writes storage buffers. Every buffer of `gpu.Binds` is a
 // read-only (written, for a compute shader's stores) `StorageBuffer` of floats at its set and binding, and a texture and a sampler are separate
 // `UniformConstant` variables, as WebGPU has them. Float arithmetic is decorated `NoContraction` so that a driver may not fuse a multiply and an add.
+use pkg.blocklay
 use pkg.shaderir
 const OP_NAME=5
 const OP_EXTINSTIMPORT=11
@@ -312,70 +313,86 @@ self.decorate(v,34,[g])
 self.decorate(v,33,[b])
 v
 }
-// The variable of a uniform or storage block of the interface (`gpu.Uniform[T]`, `gpu.Storage[T]`): a `Block` struct whose members are those of `T` at the offsets
-// of std140 (uniform; a `Mat4` is four `vec4` rows) or std430 (storage: the struct is the element of a runtime array, the array the one member of the block,
-// not writable).
-fn block_var(mut self,bl:shaderir.Block)->Int{
-let key="blk{bl.g}_{bl.b}"
-match self.vars.get(key){
-some(i)=>return i
-none=>{}
-}
+// The type of a value of a block as `lt` lays it out (`u`: std140, else std430; `deco`: the `Offset` of each struct member and the `ArrayStride` of each array, which a
+// block has and workgroup memory does not): a `Bool` is a 32-bit integer (`OpTypeBool` has no layout), a `Mat4` an array of four `vec4`.
+fn lay_ty(mut self,lt:blocklay.LT,u:Bool,deco:Bool)->Int{
+match lt{
+Leaf(code)=>{
 let f=self.t_f32()
-let i32t=self.t_i32()
+if code==2 or code==7{
+return self.t_i32()
+}
+if code==3{
+return self.t_vec(f,"f",2)
+}
+if code==4{
+return self.t_vec(f,"f",3)
+}
+if code==5{
+return self.t_v4()
+}
+if code==6{
 let v4=self.t_v4()
-var tys:List[Int]=[]
-var offs:List[Int]=[]
-var at=0
-var maxal=4
-for code in bl.members{
-var size=4
-var al=4
-var t=f
-if code==2{
-t=i32t
-}else if code==3{
-t=self.t_vec(f,"f",2)
-size=8
-al=8
-}else if code==4{
-t=self.t_vec(f,"f",3)
-size=12
-al=16
-}else if code==5{
-t=v4
-size=16
-al=16
-}else if code==6{
 let n=self.c_i(4)
-t=self.ty("arr_v4_4",OP_TARRAY,[v4,n])
-if not self.vars.contains("arrdeco{t}"){
+let t=self.ty(if deco{"arr_v4_4"}else{"arr_v4_4_nd"},OP_TARRAY,[v4,n])
+if deco and not self.vars.contains("arrdeco{t}"){
 self.decorate(t,6,[16])
 let _o=self.vars.insert("arrdeco{t}",t)
 }
-size=64
-al=16
+return t
 }
-at=(at+al-1)/al*al
-offs.push(at)
-tys.push(t)
-at+=size
-if al>maxal{
-maxal=al
+f
 }
+Strct(_,ms)=>{
+var tys:List[Int]=[]
+for m in ms{
+tys.push(self.lay_ty(m,u,deco))
 }
+let offs=blocklay.offsets(ms,u)
 let e=self.id()
 var ws:List[Int]=[e]
 for t in tys{
 ws.push(t)
 }
 inst(mut self.types,OP_TSTRUCT,ws)
+if deco{
 for k in 0..offs.len(){
 inst(mut self.decor,OP_MEMBERDECORATE,[e,k,35,offs[k]])
 }
+}
+e
+}
+Arr(n,es)=>{
+let et=self.lay_ty(es[0],u,deco)
+let cn=self.c_i(n)
+let st=blocklay.stride(es[0],u)
+let key=if deco{"arr{et}_{n}_{st}"}else{"arr{et}_{n}"}
+let fresh=not self.tys.contains(key)
+let t=self.ty(key,OP_TARRAY,[et,cn])
+if deco and fresh{
+self.decorate(t,6,[st])
+}
+t
+}
+}
+}
+// The variable of a uniform or storage block of the interface (`gpu.Uniform[T]`, `gpu.Storage[T]`): a `Block` struct whose members are those of `T` at the offsets
+// of std140 (uniform; a `Mat4` is four `vec4` rows) or std430 (storage: the struct is the element of a runtime array, the array the one member of the block,
+// not writable unless the shader writes it).
+fn block_var(mut self,bl:shaderir.Block)->Int{
+let key="blk{bl.g}_{bl.b}"
+match self.vars.get(key){
+some(i)=>return i
+none=>{}
+}
+let _f=self.t_f32()
+let _i32t=self.t_i32()
+let _v4=self.t_v4()
+let es=blocklay.LT.Strct(0,bl.mems)
+let e=self.lay_ty(es,bl.uniform,true)
 var top=e
 if not bl.uniform{
-let stride=(at+maxal-1)/maxal*maxal
+let stride=blocklay.size(es,false)
 let arr=self.id()
 inst(mut self.types,OP_TRUNTIMEARRAY,[arr,e])
 self.decorate(arr,6,[stride])
@@ -428,6 +445,44 @@ self.decorate(v,33,[s])
 }
 v
 }
+}
+// The block a `BLOAD` or `BSTORE` names.
+fn block_of(p:shaderir.Prog,x:shaderir.Ins)->shaderir.Block{
+var bl=p.blocks[0]
+for q in p.blocks{
+if q.g==x.i and q.b==x.j{
+bl=q
+}
+}
+bl
+}
+// The indices of the access chain of a leaf: the variable, the runtime array's member and the element (storage), the path of the leaf (a value that indexes an array in place
+// of the constant: the pairs after the stored value of a `BSTORE`, all of `args` of a `BLOAD`), then the component of a vector or a matrix.
+fn block_chain(mut m:Em,bl:shaderir.Block,v:Int,x:shaderir.Ins,w:blocklay.Where,vid:List[Int])->List[Int]{
+var chain:List[Int]=[v]
+if not bl.uniform{
+chain.push(m.c_i(0))
+chain.push(vid[x.a])
+}
+var dv:Map[Int,Int]=Map.new()
+var q=if x.op==shaderir.BSTORE{1}else{0}
+while q+1<x.args.len(){
+let _o=dv.insert(x.args[q],x.args[q+1])
+q+=2
+}
+for k in 0..w.steps.len(){
+match dv.get(k){
+some(val)=>chain.push(vid[val])
+none=>chain.push(m.c_i(w.steps[k]))
+}
+}
+if w.code==6{
+chain.push(m.c_i(x.c/4))
+chain.push(m.c_i(x.c%4))
+}else if w.code>=3 and w.code<=5{
+chain.push(m.c_i(x.c))
+}
+chain
 }
 fn is_float_arith(op:Int)->Bool{
 op==shaderir.FADD or op==shaderir.FSUB or op==shaderir.FMUL or op==shaderir.FDIV or op==shaderir.FNEG
@@ -679,50 +734,34 @@ r=m.op_t(OP_BITCAST,i32t,[l])
 r=l
 }
 }else if x.op==shaderir.BLOAD{
-var bl=p.blocks[0]
-for q in p.blocks{
-if q.g==x.i and q.b==x.j{
-bl=q
-}
-}
+let bl=block_of(p,x)
 let v=m.block_var(bl)
-let code=bl.members[x.b]
-let pt=if x.k==shaderir.KI{i32t}else{f32t}
-let ptr=m.t_ptr(if bl.uniform{2}else{12},pt,if x.k==shaderir.KI{"i32"}else{"f32"})
-var chain:List[Int]=[v]
-if not bl.uniform{
-chain.push(m.c_i(0))
-chain.push(vid[x.a])
-}
-chain.push(m.c_i(x.b))
-if code==6{
-chain.push(m.c_i(x.c/4))
-chain.push(m.c_i(x.c%4))
-}else if code>=3{
-chain.push(m.c_i(x.c))
-}
-let ac=m.op_t(OP_ACCESSCHAIN,ptr,chain)
+let w=blocklay.find(bl.mems,x.b,bl.uniform)
+let isb=w.code==7
+let pt=if x.k==shaderir.KI or isb{i32t}else{f32t}
+let ptr=m.t_ptr(if bl.uniform{2}else{12},pt,if x.k==shaderir.KI or isb{"i32"}else{"f32"})
+let ac=m.op_t(OP_ACCESSCHAIN,ptr,block_chain(mut m,bl,v,x,w,vid))
 r=m.op_t(OP_LOAD,pt,[ac])
+if isb{
+let z=m.c_i(0)
+let bt=m.t_bool()
+r=m.op_t(OP_INE,bt,[r,z])
+}
 }else if x.op==shaderir.BSTORE{
-var bl=p.blocks[0]
-for q in p.blocks{
-if q.g==x.i and q.b==x.j{
-bl=q
-}
-}
+let bl=block_of(p,x)
 let v=m.block_var(bl)
-let code=bl.members[x.b]
-let pt=if code==2{i32t}else{f32t}
-let ptr=m.t_ptr(12,pt,if code==2{"i32"}else{"f32"})
-var chain:List[Int]=[v,m.c_i(0),vid[x.a],m.c_i(x.b)]
-if code==6{
-chain.push(m.c_i(x.c/4))
-chain.push(m.c_i(x.c%4))
-}else if code>=3{
-chain.push(m.c_i(x.c))
+let w=blocklay.find(bl.mems,x.b,bl.uniform)
+let isi=w.code==2 or w.code==7
+let pt=if isi{i32t}else{f32t}
+let ptr=m.t_ptr(12,pt,if isi{"i32"}else{"f32"})
+let ac=m.op_t(OP_ACCESSCHAIN,ptr,block_chain(mut m,bl,v,x,w,vid))
+var val=vid[x.args[0]]
+if w.code==7{
+let one=m.c_i(1)
+let zero=m.c_i(0)
+val=m.op_t(OP_SELECT,i32t,[val,one,zero])
 }
-let ac=m.op_t(OP_ACCESSCHAIN,ptr,chain)
-m.plain(OP_STORE,[ac,vid[x.args[0]]])
+m.plain(OP_STORE,[ac,val])
 }else if x.op==shaderir.STORE{
 let v=m.buffer(x.i,x.j,false)
 let ptr=m.t_ptr(12,f32t,"f32")

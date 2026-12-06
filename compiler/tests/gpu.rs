@@ -471,6 +471,52 @@ fn the_validator_refuses_damaged_blocks() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 5.9g2d2: the layout rules of std140 and std430 for `Bool`, arrays and nested structs: the module of `tests/gpu/src/blocks.sq` (one `Item` as a uniform block and as two storage
+/// blocks, offsets and strides worked out by hand in that file) is valid as written, and damaged copies are refused by the validator and by Khronos' `spirv-val` where it is installed.
+#[test]
+fn the_validator_knows_the_layout_rules_of_std140_and_std430() {
+    let dir = common::scratch("gpu-spirv-layout");
+    std::fs::create_dir_all(&dir).unwrap();
+    let gold = common::root().join("compiler/tests/gpu/spirv");
+    let tool = std::env::var("SPIRV_VAL").unwrap_or_else(|_| "spirv-val".to_string());
+    let have_tool = Command::new(&tool).arg("--version").output().is_ok_and(|o| o.status.success());
+    let refuse = |name: &str, w: &[u32], want: &str| {
+        let (status, text) = validate(&dir, name, &bytes_of(w));
+        assert!(status != 0 && text.contains(want), "{name}: expected `{want}`, got status {status}: {text}");
+        if have_tool {
+            let o = Command::new(&tool).arg("--target-env").arg("vulkan1.1").arg(dir.join(name)).output().unwrap();
+            assert!(!o.status.success(), "{name}: spirv-val accepts what the validator refuses");
+        }
+    };
+    let w = words_of(&std::fs::read(gold.join("gpu_tests.blocks.blk.spv")).unwrap());
+    let (s, text) = validate(&dir, "ok.spv", &bytes_of(&w));
+    assert_eq!(s, 0, "{text}");
+    let ins = instructions(&w);
+    // The strides, in the order the writer decorates them: the uniform block arrays (`w`, `vs`, `ps`: 16 each), then those of the two storage blocks (`w` 4, `ps` 8, the runtime array of items 96; the second block shares the array of `w`).
+    let strides: Vec<_> = ins.iter().filter(|i| i.1 == 71 && w[i.0 + 2] == 6).map(|i| (i.0, w[i.0 + 3])).collect();
+    assert_eq!(strides.iter().map(|s| s.1).collect::<Vec<_>>(), [16, 16, 16, 4, 8, 96, 8, 96], "the strides of the module");
+    let with_stride = |k: usize, to: u32| {
+        let mut m = w.clone();
+        m[strides[k].0 + 3] = to;
+        m
+    };
+    refuse("std140_stride.spv", &with_stride(0, 4), "multiple of 16");
+    refuse("std140_struct_stride.spv", &with_stride(2, 8), "less than");
+    refuse("std430_small_stride.spv", &with_stride(4, 4), "less than");
+    refuse("runtime_stride.spv", &with_stride(5, 92), "multiple of");
+    // The offsets of the uniform block's struct (the member after `p` is `tail`: `p` at 112 has the alignment 16 and the size 16, so `tail` cannot start below 128).
+    let offs: Vec<_> = ins.iter().filter(|i| i.1 == 72 && w[i.0 + 3] == 35).collect();
+    let tail = offs.iter().find(|i| w[i.0 + 4] == 128).expect("tail at 128");
+    let mut m = w.clone();
+    m[tail.0 + 4] = 124;
+    refuse("overlap.spv", &m, "overlaps");
+    let p = offs.iter().find(|i| w[i.0 + 4] == 112).expect("p at 112");
+    let mut m = w.clone();
+    m[p.0 + 4] = 104;
+    refuse("struct_align.spv", &m, "does not allow");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 5.9g2d2: stores to a storage block (`mut s: gpu.Storage[T]`): the typed compute module is valid as written (no `NonWritable`), and damaged copies are refused: the
 /// block marked `NonWritable` (as a read-only one is), a store redirected to the uniform block, and a store of a value of another type than its pointer's.
 #[test]
@@ -590,7 +636,7 @@ fn the_validator_refuses_the_classes_that_spirv_val_refuses() {
 fn the_checker_refuses_malformed_typed_entry_points_and_accepts_the_right_ones() {
     let dir = package("gpu-typed-diag");
     let head = "struct P { k: F32, v: gpu.Vec4 }
-struct Bad { ok: Bool }
+struct Bad { ok: List[F32] }
 struct VI { @location(0) p: gpu.Vec4 }
 struct VO { @builtin(position) pos: gpu.Vec4, @location(0) c: gpu.Vec4 }
 struct FI { @location(0) c: gpu.Vec4 }
@@ -621,6 +667,23 @@ fn fs(f: FI, u: gpu.Uniform[P]) -> FO {
     assert!(s != 0 && t.contains("E0498"), "{t}");
     let (s, t) = check("badblock", "@shader(fragment)
 fn fs(f: FI, @group(0) @binding(0) u: gpu.Uniform[Bad]) -> FO {
+    FO { c: f.c }
+}");
+    assert!(s != 0 && t.contains("E0498"), "{t}");
+    // 5.9g2d2: a `Bool`, arrays and nested structs are right in a block (the checker and the adapter agree on the type); more than 256 scalars or a field that has no layout are `E0498`.
+    let (s, t) = check("goodblock", "struct Deep { b: Bool, xs: Array[F32, 3], ps: Array[P, 2], q: P }
+@shader(fragment)
+fn fs(f: FI, @group(0) @binding(0) u: gpu.Uniform[Deep], @group(0) @binding(1) s: gpu.Storage[Deep]) -> FO {
+    if u.value.b and s.items[0].b {
+        FO { c: f.c * u.value.xs[1] + s.items[1].ps[0].v }
+    } else {
+        FO { c: u.value.q.v }
+    }
+}");
+    assert_eq!((s, t.trim()), (0, "ok"), "{t}");
+    let (s, t) = check("bigblock", "struct Big { xs: Array[F32, 300] }
+@shader(fragment)
+fn fs(f: FI, @group(0) @binding(0) u: gpu.Uniform[Big]) -> FO {
     FO { c: f.c }
 }");
     assert!(s != 0 && t.contains("E0498"), "{t}");

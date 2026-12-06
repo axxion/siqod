@@ -3,6 +3,7 @@
 // of a struct, a vector, a matrix or a list of literal length are trees of scalars (`Sh`), so no allocation, no struct and no closure is left.
 // `spirv.sq` writes it as SPIR-V.
 use pkg.ast
+use pkg.blocklay
 use pkg.diag
 use pkg.resolver
 use pkg.stdlink
@@ -81,11 +82,15 @@ pub const LCOND=61
 pub const LNEXT=62
 pub const LEND=63
 pub const KILLIF=64
-// A read of a uniform or storage block (`gpu.Uniform[T]`, `gpu.Storage[T]`): group `i`, binding `j`, element `a` (storage only), member `b` of the element
-// and the scalar `c` of that member (the component of a vector, `4 row + column` of a matrix).
+// A read of a uniform or storage block (`gpu.Uniform[T]`, `gpu.Storage[T]`), or of workgroup memory: group `i`, binding `j` (both -1 for workgroup memory, whose block is the
+// one of `Prog.blocks` that is `shared`, picked by `j`), element `a` (storage and workgroup memory: the value of the index), leaf `b` of the element (the leaves of its
+// struct numbered in order, an array element after element: `blocklay.find`) and the scalar `c` of that leaf (the component of a vector, `4 row + column` of a matrix).
+// `args` holds pairs (level, value) for the array steps of the path that a value indexes, the leaf `b` being the one with index 0 at those levels.
 pub const BLOAD=65
-// A write to a storage block, in program order: group `i`, binding `j`, element `a`, member `b`, scalar `c`, the value `args[0]`.
+// A write to a storage block or to workgroup memory, in program order: the fields of `BLOAD`, the value `args[0]`, then the pairs of `args` as `BLOAD` has them.
 pub const BSTORE=66
+// `gpu.barrier()`: every invocation of the workgroup waits here, and the writes to workgroup memory before it are seen by the invocations after it.
+pub const BARRIER=67
 // The classes of an input: where a value comes from.
 pub const IN_VERTEX=0
 pub const IN_INSTANCE=1
@@ -117,13 +122,16 @@ pub ins:List[Ins]
 // The uniform and storage blocks the entry point reads.
 pub blocks:List[Block]
 }
-// A block of the interface: the element (the whole block of a uniform buffer, one item of a storage buffer's array) is a struct whose members are `F32` (1), `Int` (2),
-// `Vec2` (3), `Vec3` (4), `Vec4` (5) or `Mat4` (6), laid out as GLSL's std140 (uniform) and std430 (storage) have them.
+// A block of the interface: the element (the whole block of a uniform buffer, one item of a storage buffer's array, one cell of workgroup memory) is a struct whose members
+// (`blocklay.LT`: `F32`, `Int`, `Bool`, vectors, `Mat4`, arrays and structs) are laid out as GLSL's std140 (uniform) and std430 (storage) have them.
 pub struct Block{
 pub g:Int
 pub b:Int
 pub uniform:Bool
-pub members:List[Int]
+pub mems:List[blocklay.LT]
+// Workgroup memory (`@workgroup(n) tile: gpu.Workgroup[T]`): an array of `count` cells in the Workgroup storage class, no layout, no binding (`g` and `b` are -1).
+pub shared:Bool
+pub count:Int
 // Whether the shader writes the buffer (a `mut` `gpu.Storage[T]` parameter): the module then leaves out `NonWritable`.
 pub writable:Bool
 }
@@ -992,6 +1000,72 @@ _=>{}
 }
 none
 }
+// The steps of a place in a storage element (`steps[2..]`) with each index that a value gives, at an array of the element, made the constant 0, and those indices as
+// pairs (the level of the array in the path of the access chain, the value): the store of what the place changes then goes to the element the value names. An index at
+// an array that is not a block array (a `Mat4`'s `m`) stays: it is the selection the place has always been.
+fn dyn_steps(mut self,blk:Int,steps:List[Step],wrapped:Bool)->(List[Step],List[(Int,Int)]){
+var out:List[Step]=[]
+var pairs:List[(Int,Int)]=[]
+var cur:Opt[blocklay.LT]=none
+let ms=self.blocks[blk].mems
+if wrapped{
+cur=some(ms[0])
+}else{
+cur=some(blocklay.LT.Strct(user_adt(self.ck,self.blk_types[blk]),ms))
+}
+var level=if wrapped{1}else{0}
+for k in 0..steps.len(){
+if k<2{
+out.push(steps[k])
+continue
+}
+var st=steps[k]
+match st{
+SField(name)=>{
+match cur{
+some(Strct(ai,xs))=>{
+match self.ck.cx.adts[ai].kind{
+StructKind(fs)=>{
+var found=false
+for q in 0..fs.len(){
+if fs[q].name==name and q<xs.len(){
+cur=some(xs[q])
+found=true
+}
+}
+if not found{
+cur=none
+}
+}
+_=>cur=none
+}
+level+=1
+}
+_=>cur=none
+}
+}
+SIdx(v)=>{
+match cur{
+some(Arr(_,es))=>{
+match self.const_int(Sh.Leaf(v)){
+some(_)=>{}
+none=>{
+pairs.push((level,v))
+st=Step.SIdx(self.ci(0))
+}
+}
+cur=some(es[0])
+level+=1
+}
+_=>cur=none
+}
+}
+STup(_)=>cur=none
+}
+out.push(st)
+}
+(out,pairs)
+}
 fn assign(mut self,op:ast.AssignOp,place:ast.Expr,value:ast.Expr,span:ast.Span){
 match place.kind{
 Ident(_)=>{
@@ -1026,17 +1100,24 @@ match r.1[1]{
 SIdx(x)=>ix=x
 _=>{}
 }
+let wrapped=user_adt(self.ck,self.blk_types[blk])<0
+let dv=self.dyn_steps(blk,r.1,wrapped)
 let before=self.item_at(blk,ix)
-let after=self.update(before,r.1,2,v,span)
+let after=self.update(before,dv.0,2,v,span)
 let a=leaves(before)
 let b=leaves(after)
+let codes=blocklay.codes(self.blocks[blk].mems)
 var n=0
-for m in 0..self.blocks[blk].members.len(){
-let code=self.blocks[blk].members[m]
-let cnt=if code==1 or code==2{1}else if code==3{2}else if code==4{3}else if code==5{4}else{16}
+for m in 0..codes.len(){
+let cnt=blocklay.comps(codes[m])
 for c in 0..cnt{
 if n<a.len()and n<b.len()and a[n]!=b[n]{
-let _s=self.put(BSTORE,KN,ix,m,c,self.blocks[blk].g,self.blocks[blk].b,0.0,[b[n]])
+var ops=[b[n]]
+for q in dv.1{
+ops.push(q.0)
+ops.push(q.1)
+}
+let _s=self.put(BSTORE,KN,ix,m,c,self.blocks[blk].g,self.blocks[blk].b,0.0,ops)
 }
 n+=1
 }
@@ -2311,11 +2392,14 @@ return ai
 }
 0
 }
-// The scalars of member `m` (of kind `code`) of the block `blk`, read at element `ix`.
+// The scalars of the leaf `m` (of kind `code`) of the block `blk`, read at element `ix`.
 fn member_value(mut self,blk:Int,ix:Int,m:Int,code:Int)->Sh{
-let g=self.blocks[blk].g
-let bd=self.blocks[blk].b
-let n=if code==1 or code==2{1}else if code==3{2}else if code==4{3}else if code==5{4}else{16}
+let g=if self.blocks[blk].shared{-1}else{self.blocks[blk].g}
+let bd=if self.blocks[blk].shared{blk}else{self.blocks[blk].b}
+if code==7{
+return Sh.Leaf(self.put(BLOAD,KB,ix,m,0,g,bd,0.0,[]))
+}
+let n=blocklay.comps(code)
 var out:List[Sh]=[]
 for c in 0..n{
 out.push(Sh.Leaf(self.put(BLOAD,if code==2{KI}else{KF},ix,m,c,g,bd,0.0,[])))
@@ -2331,22 +2415,44 @@ return self.v4(Sh.Agg(out))
 }
 Sh.Rec(self.adt_named(if code==3{"gpu.Vec2"}else{"gpu.Vec3"}),out)
 }
+// The value of type `t` (laid out as `lt`) that the block `blk` holds at element `ix`, from the leaf `k` on; the value and the number of the leaf after it.
+fn block_val(mut self,blk:Int,ix:Int,t:types.Ty,lt:blocklay.LT,k:Int)->(Sh,Int){
+match lt{
+Leaf(code)=>(self.member_value(blk,ix,k,code),k+1)
+Strct(_,ms)=>{
+let tys=user_field_types(self.ck,t).unwrap_or([])
+var out:List[Sh]=[]
+var at=k
+for q in 0..ms.len(){
+let r=self.block_val(blk,ix,tys[q],ms[q],at)
+out.push(r.0)
+at=r.1
+}
+(Sh.Rec(user_adt(self.ck,t),out),at)
+}
+Arr(n,es)=>{
+let et=match types.array_of(t){
+some(a)=>a.0
+none=>t
+}
+var out:List[Sh]=[]
+var at=k
+for _q in 0..n{
+let r=self.block_val(blk,ix,et,es[0],at)
+out.push(r.0)
+at=r.1
+}
+(Sh.Agg(out),at)
+}
+}
+}
 // The value of type `t` that the block `blk` holds at element `ix` (a struct of its members, or the one member).
 fn block_value(mut self,blk:Int,ix:Int,t:types.Ty)->Sh{
-let ms=self.blocks[blk].members
-match t{
-TAdt(i,_)=>{
+let ms=self.blocks[blk].mems
 if user_adt(self.ck,t)>=0{
-var out:List[Sh]=[]
-for m in 0..ms.len(){
-out.push(self.member_value(blk,ix,m,ms[m]))
+return self.block_val(blk,ix,t,blocklay.LT.Strct(user_adt(self.ck,t),ms),0).0
 }
-return Sh.Rec(i,out)
-}
-}
-_=>{}
-}
-self.member_value(blk,ix,0,ms[0])
+self.block_val(blk,ix,t,ms[0],0).0
 }
 // `items[i]` of a storage parameter: the block `blk` is `100 + blk` in a `Special`, and its element type is in `blk_types`.
 fn item_at(mut self,blk:Int,ix:Int)->Sh{
@@ -2480,32 +2586,69 @@ if n=="gpu.Vec2"{
 _=>0
 }
 }
-/// The members of the block of a buffer of `T`: the kinds of the fields of a struct, or the one kind of `T` itself; none when `T` cannot be held.
-pub fn block_layout(ck:typeck.Ck,t:types.Ty)->Opt[List[Int]]{
+/// The layout tree of a value a block can hold: `F32`, `Int`, `Bool`, `Vec2/3/4`, `Mat4`, an `Array[T, N]` (1 to 4096 elements) of those and a struct of those, nested; none for anything else.
+pub fn block_lt(ck:typeck.Ck,t:types.Ty,depth:Int)->Opt[blocklay.LT]{
+if depth>6{
+return none
+}
+match types.array_of(t){
+some(a)=>{
+if a.1<1 or a.1>4096{
+return none
+}
+match block_lt(ck,a.0,depth+1){
+some(e)=>return some(blocklay.LT.Arr(a.1,[e]))
+none=>return none
+}
+}
+none=>{}
+}
 match user_field_types(ck,t){
 some(ts)=>{
 if ts.is_empty(){
 return none
 }
-var out:List[Int]=[]
+var out:List[blocklay.LT]=[]
 for x in ts{
-let c=block_member(ck,x)
+match block_lt(ck,x,depth+1){
+some(m)=>out.push(m)
+none=>return none
+}
+}
+return some(blocklay.LT.Strct(user_adt(ck,t),out))
+}
+none=>{}
+}
+match t{
+TBool=>return some(blocklay.LT.Leaf(7))
+_=>{}
+}
+let c=block_member(ck,t)
 if c==0{
 return none
 }
-out.push(c)
+some(blocklay.LT.Leaf(c))
 }
-some(out)
+/// The members of the block of a buffer of `T`: the layouts of the fields of a struct, or the one layout of `T` itself; none when `T` cannot be held (or has more than 256 scalars).
+pub fn block_layout(ck:typeck.Ck,t:types.Ty)->Opt[List[blocklay.LT]]{
+var ms:List[blocklay.LT]=[]
+match block_lt(ck,t,0){
+some(lt)=>{
+match lt{
+Strct(_,xs)=>ms=xs
+_=>ms=[lt]
 }
-none=>{
-let c=block_member(ck,t)
-if c==0{
-none
-}else{
-some([c])
 }
+none=>return none
 }
+var n=0
+for m in ms{
+n+=blocklay.scalars(m)
 }
+if n>256{
+return none
+}
+some(ms)
 }
 // ---- entry points ----
 fn is_unit(t:types.Ty)->Bool{
@@ -2582,8 +2725,8 @@ let sp=stage_param(ck.cx.adts[i].name)
 let an=ck.cx.adts[i].name
 if an=="gpu.Uniform"or an=="gpu.Storage"{
 let at=bind_attr(f.params[k].attrs)
-let ms=block_layout(ck,targs[0]).unwrap_or([1])
-w.blocks.push(Block{g:at.0,b:at.1,uniform:an=="gpu.Uniform",members:ms,writable:f.params[k].mode==ast.ParamMode.Mut})
+let ms=block_layout(ck,targs[0]).unwrap_or([blocklay.LT.Leaf(1)])
+w.blocks.push(Block{g:at.0,b:at.1,uniform:an=="gpu.Uniform",mems:ms,writable:f.params[k].mode==ast.ParamMode.Mut,shared:false,count:0})
 w.blk_types.push(targs[0])
 let blk=w.blocks.len()-1
 if f.params[k].mode==ast.ParamMode.Mut and stage!="compute"{
