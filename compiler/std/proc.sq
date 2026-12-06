@@ -1,7 +1,268 @@
-// The running program.
+// The running program, and the programs it starts.
 /// Ends the program at once with `code` as its exit status (0 is success; the system keeps the low 8 bits). Nothing
 /// after the call runs, and no value that is still alive is released: the checks of `--check-leaks` happen only
 /// when `main` returns, so to end cleanly (and to have them) return from `main`; a `main` that returns a `Res` ends with
 /// status 1 and `error: ...` on standard error when it returns an `err`.
 @intrinsic
 pub fn exit(code:Int)!proc
+/// Starts the program `program` with the arguments `args`, waits for it to end and answers its exit status (a program
+/// killed by a signal answers 128 plus the signal). It shares the standard input, output and error of this program. No shell
+/// is involved: each argument reaches the program as one argument, whatever it holds. A name with no `/` or `\` is looked up
+/// in `PATH` (on Windows with `.exe` added, never in the working directory); a `.bat`, `.cmd` or `.com` file is refused (it
+/// would run `cmd.exe`); `err` says why a program could not be started. Native code only: a program built for Windows, Linux
+/// or macOS starts programs, the interpreter (`siq run` before a build) and `wasm` answer `err`.
+///
+/// A dependency may call it only with a string literal for `program` that its `[deps]` entry grants
+/// (`caps = [{ proc = ["git"] }]`): `E0219` for another program, `E0220` for a computed name or the function used as a value.
+/// The package that is built (the root) may start any program.
+pub fn run(program:Str,args:List[Str])->Res[Int,Str]!proc{
+let why=proc.refused(program)
+if why!=""{
+return err(why)
+}
+if Int.os_windows(){
+return proc.win_run(program,args)
+}
+if Int.os_linux(){
+return proc.posix_run(program,args)
+}
+if Int.os_macos(){
+return proc.posix_run(program,args)
+}
+err("starting a program needs a native build (`siq build`) for Windows, Linux or macOS")
+}
+@link("kernel32")
+extern"c"{
+@symbol("CreateProcessW")
+fn prw_create_process(app:Ptr[U16],cmd:Ptr[U16],pattr:Ptr[U8],tattr:Ptr[U8],inherit:I32,flags:U32,env:Ptr[U8],cwd:Ptr[U16],si:Ptr[U8],pi:Ptr[U8])->I32
+@symbol("WaitForSingleObject")
+fn prw_wait(h:Ptr[U8],ms:U32)->U32
+@symbol("GetExitCodeProcess")
+fn prw_exit_code(h:Ptr[U8],code:Ptr[U32])->I32
+@symbol("CloseHandle")
+fn prw_close(h:Ptr[U8])->I32
+@symbol("GetStdHandle")
+fn prw_std_handle(which:U32)->Ptr[U8]
+@symbol("GetEnvironmentVariableW")
+fn prw_getenv(name:Ptr[U16],buf:Ptr[U16],size:U32)->U32
+@symbol("SearchPathW")
+fn prw_search(path:Ptr[U16],file:Ptr[U16],ext:Ptr[U16],size:U32,buf:Ptr[U16],part:Ptr[U8])->U32
+}
+@link("c")
+extern"c"{
+@symbol("fork")
+fn prp_fork()->I32
+@symbol("execvp")
+fn prp_execvp(file:Ptr[U8],argv:Ptr[Ptr[U8]])->I32
+@symbol("waitpid")
+fn prp_waitpid(pid:I32,status:Ptr[I32],options:I32)->I32
+@symbol("_exit")
+fn prp_exit(code:I32)
+@symbol("pipe")
+fn prp_pipe(fds:Ptr[I32])->I32
+@symbol("fcntl")
+fn prp_fcntl(fd:I32,cmd:I32,...)->I32
+@symbol("read")
+fn prp_read(fd:I32,buf:Ptr[U8],n:U64)->I64
+@symbol("write")
+fn prp_write(fd:I32,buf:Ptr[U8],n:U64)->I64
+@symbol("close")
+fn prp_close(fd:I32)->I32
+}
+// Why a name is not a program to start, or "".
+fn refused(program:Str)->Str{
+if program==""{
+return"no program is named"
+}
+let low=program.lower()
+if low.ends_with(".bat")or low.ends_with(".cmd")or low.ends_with(".com"){
+return"`{program}` is a batch or command file, which a shell would have to run"
+}
+if program.contains("\0"){
+return"the program name holds a NUL"
+}
+""
+}
+// One argument of a Windows command line, quoted so that the C runtime reads it back as it is: a run of backslashes is
+// doubled before a quote and before the closing quote only.
+fn quote(arg:Str)->Str{
+var plain=arg!=""
+for c in arg.chars(){
+let s=c.to_str()
+if s==" "or s=="\t"or s=="\""or s=="\n"{
+plain=false
+}
+}
+if plain{
+return arg
+}
+let bs="\\"
+var out="\""
+var slashes=0
+for c in arg.chars(){
+let s=c.to_str()
+if s=="\\"{
+slashes+=1
+}else if s=="\""{
+out="{out}{bs.repeat(slashes*2+1)}\""
+slashes=0
+}else{
+out="{out}{bs.repeat(slashes)}{s}"
+slashes=0
+}
+}
+"{out}{bs.repeat(slashes*2)}\""
+}
+fn command_line(program:Str,args:List[Str])->Str{
+var parts=[proc.quote(program)]
+for a in args{
+parts.push(proc.quote(a))
+}
+parts.join(" ")
+}
+fn win_run(program:Str,args:List[Str])->Res[Int,Str]!proc{
+if args.any(|a|a.contains("\0")){
+return err("an argument holds a NUL")
+}
+unsafe{
+let dll=".exe".to_utf16_c()
+let name=program.to_utf16_c()
+let mut_buf:Ptr[U16]=Ptr.alloc(32768)
+var found=0
+if program.contains("/")or program.contains("\\")or program.contains(":"){
+found=prw_search(Ptr.from_addr(0),name,dll,32768,mut_buf,Ptr.from_addr(0)).to[Int]()
+}else{
+// The directories of `PATH` and no other: the search of the system would try the working directory first.
+let var_name="PATH".to_utf16_c()
+let path:Ptr[U16]=Ptr.alloc(32768)
+let n=prw_getenv(var_name,path,32768).to[Int]()
+var_name.free()
+if n>0 and n<32768{
+found=prw_search(path,name,dll,32768,mut_buf,Ptr.from_addr(0)).to[Int]()
+}
+path.free()
+}
+name.free()
+dll.free()
+if found<=0 or found>=32768{
+mut_buf.free()
+return err("cannot start `{program}`: not found")
+}
+let full=Str.from_utf16_c(mut_buf)
+let why=proc.refused(full)
+if why!=""{
+mut_buf.free()
+return err(why)
+}
+let cmd=proc.command_line(program,args).to_utf16_c()
+// STARTUPINFOW (104 bytes): size at 0, flags at 60 (`STARTF_USESTDHANDLES`), the three handles at 80, 88 and 96.
+let si:Ptr[U8]=Ptr.alloc(104)
+let pi:Ptr[U8]=Ptr.alloc(24)
+for i in 0..104{
+si.offset(i).write(0.to[U8]())
+}
+for i in 0..24{
+pi.offset(i).write(0.to[U8]())
+}
+let w32:Ptr[U32]=Ptr.from_addr(si.addr())
+w32.write(104.to[U32]())
+let flags:Ptr[U32]=Ptr.from_addr(si.addr()+60.to[U64]())
+flags.write(256.to[U32]())
+let h_in:Ptr[Ptr[U8]]=Ptr.from_addr(si.addr()+80.to[U64]())
+h_in.write(prw_std_handle(4294967286.to[U32]()))
+let h_out:Ptr[Ptr[U8]]=Ptr.from_addr(si.addr()+88.to[U64]())
+h_out.write(prw_std_handle(4294967285.to[U32]()))
+let h_err:Ptr[Ptr[U8]]=Ptr.from_addr(si.addr()+96.to[U64]())
+h_err.write(prw_std_handle(4294967284.to[U32]()))
+let ok=prw_create_process(mut_buf,cmd,Ptr.from_addr(0),Ptr.from_addr(0),1,0.to[U32](),Ptr.from_addr(0),Ptr.from_addr(0),si,pi)
+cmd.free()
+si.free()
+if ok==0{
+pi.free()
+mut_buf.free()
+return err("cannot start `{program}`")
+}
+let hproc:Ptr[Ptr[U8]]=Ptr.from_addr(pi.addr())
+let hthread:Ptr[Ptr[U8]]=Ptr.from_addr(pi.addr()+8.to[U64]())
+let process=hproc.read()
+let thread=hthread.read()
+let _w=prw_wait(process,4294967295.to[U32]())
+let code:Ptr[U32]=Ptr.alloc(1)
+code.write(1.to[U32]())
+let _g=prw_exit_code(process,code)
+let status=code.read().to[Int]()
+code.free()
+let _c1=prw_close(thread)
+let _c2=prw_close(process)
+pi.free()
+mut_buf.free()
+ok(status)
+}
+}
+fn posix_run(program:Str,args:List[Str])->Res[Int,Str]!proc{
+if args.any(|a|a.contains("\0")){
+return err("an argument holds a NUL")
+}
+unsafe{
+// argv: the program, the arguments, NULL; every string a C copy.
+let argv:Ptr[Ptr[U8]]=Ptr.alloc(args.len()+2)
+let file=program.to_c()
+argv.write(file)
+for i in 0..args.len(){
+argv.offset(i+1).write(args[i].to_c())
+}
+argv.offset(args.len()+1).write(Ptr.from_addr(0))
+// A pipe that closes when the program starts (close-on-exec): what the child writes into it says that `execvp` failed.
+let fds:Ptr[I32]=Ptr.alloc(2)
+var result:Res[Int,Str]=err("cannot start `{program}`")
+if prp_pipe(fds)<0{
+result=err("cannot start `{program}`: no pipe")
+}else{
+let rd=fds.read().to[Int]()
+let wr=fds.offset(1).read().to[Int]()
+let _f1=prp_fcntl(rd.to[I32](),2.to[I32](),1.to[I32]())
+let _f2=prp_fcntl(wr.to[I32](),2.to[I32](),1.to[I32]())
+let pid=prp_fork().to[Int]()
+if pid==0{
+let _x=prp_execvp(file,argv)
+let mark:Ptr[U8]=Ptr.alloc(1)
+mark.write(1.to[U8]())
+let _w=prp_write(wr.to[I32](),mark,1.to[U64]())
+prp_exit(127.to[I32]())
+}
+let _c=prp_close(wr.to[I32]())
+if pid<0{
+result=err("cannot start `{program}`: fork failed")
+}else{
+let seen:Ptr[U8]=Ptr.alloc(1)
+var n=prp_read(rd.to[I32](),seen,1.to[U64]()).to[Int]()
+while n<0{
+n=prp_read(rd.to[I32](),seen,1.to[U64]()).to[Int]()
+}
+seen.free()
+let status:Ptr[I32]=Ptr.alloc(1)
+status.write(0.to[I32]())
+var w=prp_waitpid(pid.to[I32](),status,0.to[I32]()).to[Int]()
+while w<0{
+w=prp_waitpid(pid.to[I32](),status,0.to[I32]()).to[Int]()
+}
+let raw=status.read().to[Int]()
+status.free()
+if n>0{
+result=err("cannot start `{program}`: not found or not executable")
+}else if raw&127==0{
+result=ok((raw>>8)&255)
+}else{
+result=ok(128+(raw&127))
+}
+}
+let _c2=prp_close(rd.to[I32]())
+}
+fds.free()
+for i in 0..args.len()+1{
+argv.offset(i).read().free()
+}
+argv.free()
+result
+}
+}

@@ -434,7 +434,157 @@ granted=p.caps
 }
 cap_walk(item,owner,granted,mut out)
 }
+for d in check_programs(items,root,infos){
+out.push(d)
+}
 out
+}
+/// The programs a dependency may start (7.4): `proc.run(program, args)` in code of a package that is not the root must name
+/// its program as a string literal that the package is granted (`caps = [{ proc = ["git"] }]`, held as `proc:git`): another
+/// name is E0219, a name that is computed and any use of `run` that is not a call (a function value) is E0220. A module is
+/// known by `proc` (the module is reached with or without `use`) and by the name a `use std.proc as x` gives it; `proc.exit`
+/// is the one other thing it may be asked for. What the program does once it runs is the program's own: see `design.md`.
+fn check_programs(items:List[ast.Item],root:Str,infos:List[Pkg])->List[diag.Diag]{
+var out:List[diag.Diag]=[]
+// The names of the module `std.proc` in each module of the dependencies.
+var aliases:Map[Str,List[Str]]=Map.new()
+for item in items{
+let id=match item.origin{
+some(o)=>o
+none=>continue
+}
+match item.kind{
+Use(u)=>{
+if u.path.len()==2 and u.path[0].name=="std"and u.path[1].name=="proc"{
+var names=aliases.get(id).unwrap_or(["proc"])
+match u.alias{
+some(a)=>names.push(a.name)
+none=>{}
+}
+aliases.insert(id,names)
+}
+}
+_=>{}
+}
+}
+for item in items{
+let id=match item.origin{
+some(o)=>o
+none=>continue
+}
+if not id.contains("."){
+continue
+}
+let owner=id.split(".")[0]
+if owner==root{
+continue
+}
+var granted:List[Str]=[]
+for p in infos{
+if p.name==owner{
+granted=p.caps
+}
+}
+let names=aliases.get(id).unwrap_or(["proc"])
+var exprs:List[ast.Expr]=[]
+item_exprs(item,mut exprs)
+var allowed:List[Int]=[]
+for e in exprs{
+match e.kind{
+Call{callee,args}=>{
+match callee.kind{
+ast.ExprKind.Field{base,name}=>{
+match base.kind{
+Ident(n)=>{
+if names.contains(n)and name.name=="run"{
+allowed.push(base.span.lo)
+check_program_arg(owner,granted,args,mut out)
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
+ast.ExprKind.Field{base,name}=>{
+match base.kind{
+Ident(n)=>{
+if names.contains(n)and name.name=="exit"{
+allowed.push(base.span.lo)
+}
+}
+_=>{}
+}
+}
+_=>{}
+}
+}
+for e in exprs{
+match e.kind{
+Ident(n)=>{
+if names.contains(n)and not allowed.contains(e.span.lo){
+let shown=n.split(".")
+let at=shown[shown.len()-1]
+var d=diag.error("E0220",e.span.lo,e.span.hi,"package `{owner}` may only call `{at}.run` directly, with the program as a string literal")
+d.note("a function value or any other use of `{at}` would hide which program starts")
+out.push(d)
+}
+}
+_=>{}
+}
+}
+}
+out
+}
+fn check_program_arg(owner:Str,granted:List[Str],args:List[ast.Arg],mut out:List[diag.Diag]){
+if args.is_empty(){
+return
+}
+match ast.plain_text(args[0].expr){
+some(program)=>{
+if not granted.contains("proc:{program}"){
+var d=diag.error("E0219",args[0].expr.span.lo,args[0].expr.span.hi,"package `{owner}` is not granted the program `{program}`")
+d.note("grant it where the package is declared: `{owner} = \{ path = \"..\", caps = [\{ proc = [\"{program}\"] }] }` in [deps]")
+out.push(d)
+}
+}
+none=>{
+var d=diag.error("E0220",args[0].expr.span.lo,args[0].expr.span.hi,"package `{owner}` must name the program it starts as a string literal")
+d.note("a computed name cannot be checked against the grant; write the program out, one call for each")
+out.push(d)
+}
+}
+}
+/// Every expression an item holds, in order: bodies, contracts, constants, tests.
+fn item_exprs(item:ast.Item,mut out:List[ast.Expr]){
+match item.kind{
+Fn(f)=>{
+for r in f.reqs{
+out=ast.walk(r,out)
+}
+for en in f.ens{
+out=ast.walk(en.cond,out)
+}
+match f.body{
+some(b)=>out=ast.walk_block(b,out)
+none=>{}
+}
+}
+Impl(i)=>{
+for x in i.items{
+item_exprs(x,mut out)
+}
+}
+Trait(t)=>{
+for x in t.items{
+item_exprs(x,mut out)
+}
+}
+Const(c)=>out=ast.walk(c.value,out)
+Test(t)=>out=ast.walk_block(t.body,out)
+_=>{}
+}
 }
 fn cap_walk(item:ast.Item,owner:Str,granted:List[Str],mut out:List[diag.Diag]){
 match item.kind{

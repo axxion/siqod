@@ -923,3 +923,204 @@ fn embed_refuses_a_link_in_the_package() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---- 7.4: `proc = [..]` grants name the programs a dependency may start
+
+/// A program `siqhelper` (built here, so no test depends on a tool the machine may not have): it prints each argument on a line
+/// and ends with status 5. Returns the directory that holds it, for a `PATH`.
+fn helper_dir(name: &str) -> PathBuf {
+    let dir = scratch(name);
+    std::fs::write(dir.join("siqhelper.sq"), "fn main() {\n    for a in args() {\n        print(\"arg:{a}\")\n    }\n    proc.exit(5)\n}\n").unwrap();
+    let exe = dir.join(if cfg!(windows) { "siqhelper.exe" } else { "siqhelper" });
+    let out = siq(&dir, &["build", "siqhelper.sq", "-o", exe.to_str().unwrap()]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    dir
+}
+
+/// Runs `exe` with the directory `dir` first on `PATH`.
+fn run_with_path(exe: &Path, dir: &Path) -> Output {
+    let mut paths = vec![dir.to_path_buf()];
+    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
+    Command::new(exe).env("PATH", std::env::join_paths(paths).unwrap()).output().unwrap()
+}
+
+const PROC_APP: &str = "use greet\n\nfn main() -> Int {\n    match greet.go() {\n        ok(n) => {\n            print(\"status {n}\")\n            0\n        }\n        err(e) => {\n            print(\"failed: {e}\")\n            1\n        }\n    }\n}\n";
+
+#[test]
+fn a_proc_grant_lets_a_dependency_start_the_named_program_only() {
+    let helper = helper_dir("proc-helper");
+    let lib = "use std.proc\n\npub fn go() -> Res[Int, Str] !proc {\n    proc.run(\"siqhelper\", [\"a b\", \"c\\\"d\", \"\", \"e\\\\\", \"-c\"])\n}\n";
+    let pkg = with_dep("proc-ok", "greet = { path = \"../libs/greet\", caps = [{ proc = [\"siqhelper\"] }] }", PROC_APP, lib, "");
+    let out = siq(&pkg, &["build"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let exe = pkg.join("target").join(if cfg!(windows) { "app.exe" } else { "app" });
+    let out = run_with_path(&exe, &helper);
+    assert_eq!(text(&out.stdout), "arg:a b\narg:c\"d\narg:\narg:e\\\narg:-c\nstatus 5\n", "{}", text(&out.stderr));
+    // The program is looked up in PATH and nowhere else: without it the start fails, and the program says why.
+    let out = Command::new(&exe).env("PATH", "").output().unwrap();
+    assert!(text(&out.stdout).starts_with("failed: cannot start `siqhelper`"), "{}", text(&out.stdout));
+    let _ = std::fs::remove_dir_all(&helper);
+    let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
+}
+
+#[test]
+fn a_dependency_cannot_start_another_program_or_a_shell() {
+    let granted = "[{ proc = [\"siqhelper\"] }]";
+    // (what the dependency does, the code it gets, the grant)
+    let cases: [(&str, &str, &str); 14] = [
+        ("proc.run(\"other\", [])", "E0219", granted),
+        ("proc.run(\"sh\", [\"-c\", \"siqhelper\"])", "E0219", granted),
+        ("proc.run(\"cmd\", [\"/c\", \"siqhelper\"])", "E0219", granted),
+        ("proc.run(\"env\", [\"siqhelper\"])", "E0219", granted),
+        ("proc.run(\"/usr/bin/siqhelper\", [])", "E0219", granted),
+        ("proc.run(\"./siqhelper\", [])", "E0219", granted),
+        ("proc.run(\"siqhelper.exe\", [])", "E0219", granted),
+        ("proc.run(\"SIQHELPER\", [])", "E0219", granted),
+        ("proc.run(\"siqhelper\", [])", "E0219", "[\"proc\"]"),
+        ("proc.run(\"siqhelper\", [])", "E0219", "[\"io\"]"),
+        ("let name = \"siqhelper\"\n    proc.run(name, [])", "E0220", granted),
+        ("proc.run(\"siq\" + \"helper\", [])", "E0220", granted),
+        ("let f = proc.run\n    f(\"siqhelper\", [])", "E0220", granted),
+        ("let first = proc.run(\"siqhelper\", [])\n    let other = proc.run(\"zzz\", [])\n    other", "E0219", granted),
+    ];
+    for (k, (body, code, grant)) in cases.iter().enumerate() {
+        let lib = format!("use std.proc\n\npub fn go() -> Res[Int, Str] !proc {{\n    {body}\n}}\n");
+        let pkg = with_dep(&format!("proc-no-{k}"), &format!("greet = {{ path = \"../libs/greet\", caps = {grant} }}"), PROC_APP, &lib, "");
+        let out = siq(&pkg, &["check"]);
+        let err = text(&out.stderr);
+        assert!(!out.status.success() && err.contains(code), "{body} granted {grant}: {err}");
+        // The report points into the dependency.
+        assert!(err.contains("greet/src/lib.sq:"), "{err}");
+        let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
+    }
+    // A module that names `std.proc` another way, a private helper, and `proc` reached without `use`.
+    let others: [(&str, &str); 3] = [
+        ("use std.proc as p\n\npub fn go() -> Res[Int, Str] !proc {\n    p.run(\"sh\", [])\n}\n", "E0219"),
+        ("use std.proc\n\nfn helper(n: Str) -> Res[Int, Str] !proc {\n    proc.run(n, [])\n}\n\npub fn go() -> Res[Int, Str] !proc {\n    helper(\"siqhelper\")\n}\n", "E0220"),
+        ("pub fn go() -> Res[Int, Str] !proc {\n    proc.run(\"sh\", [])\n}\n", "E0219"),
+    ];
+    for (k, (lib, code)) in others.iter().enumerate() {
+        let pkg = with_dep(&format!("proc-other-{k}"), &format!("greet = {{ path = \"../libs/greet\", caps = {granted} }}"), PROC_APP, lib, "");
+        let out = siq(&pkg, &["check"]);
+        let err = text(&out.stderr);
+        assert!(!out.status.success() && err.contains(code), "{lib}: {err}");
+        let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
+    }
+    // In the second module of the package.
+    let lib = "use pkg.extra\n\npub fn go() -> Res[Int, Str] !proc {\n    extra.go()\n}\n";
+    let extra = "use std.proc\n\npub fn go() -> Res[Int, Str] !proc {\n    proc.run(\"sh\", [])\n}\n";
+    let pkg = with_dep("proc-no-extra", &format!("greet = {{ path = \"../libs/greet\", caps = {granted} }}"), PROC_APP, lib, extra);
+    let err = text(&siq(&pkg, &["check"]).stderr);
+    assert!(err.contains("E0219") && err.contains("greet/src/extra.sq:"), "{err}");
+    let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
+    // `proc.exit` is only the effect `proc`: a plain grant of it lets a dependency end the program, and starts nothing.
+    let lib = "use std.proc\n\npub fn go() -> Res[Int, Str] !proc {\n    proc.exit(3)\n    ok(0)\n}\n";
+    let pkg = with_dep("proc-exit", "greet = { path = \"../libs/greet\", caps = [\"proc\"] }", PROC_APP, lib, "");
+    let out = siq(&pkg, &["check"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
+    // `siq explain` knows both codes.
+    for code in ["E0219", "E0220"] {
+        let out = Command::new(common::siq()).args(["explain", code]).output().unwrap();
+        assert!(out.status.success() && text(&out.stdout).contains("proc"), "{code}");
+    }
+}
+
+#[test]
+fn a_proc_grant_is_checked_where_the_manifest_is_read() {
+    let lib = "use std.proc\n\npub fn go() -> Res[Int, Str] !proc {\n    proc.run(\"siqhelper\", [])\n}\n";
+    let bad = [
+        ("[{ proc = [\"/bin/sh\"] }]", "not a program name"),
+        ("[{ proc = [\"a\\\\b\"] }]", "not a program name"),
+        ("[{ proc = [\"C:x\"] }]", "not a program name"),
+        ("[{ proc = [\"..\"] }]", "not a program name"),
+        ("[{ proc = [\"run.bat\"] }]", "not a program name"),
+        ("[{ proc = [\"run.CMD\"] }]", "not a program name"),
+        ("[{ proc = [\"\"] }]", "not a program name"),
+        ("[{ proc = [] }]", "names no program"),
+        ("[{ fs = [\"x\"] }]", "takes no list"),
+        ("[{ proc = \"sh\" }]", "must be an array"),
+        ("[3]", "must hold strings"),
+    ];
+    for (k, (grant, message)) in bad.iter().enumerate() {
+        let pkg = with_dep(&format!("proc-bad-{k}"), &format!("greet = {{ path = \"../libs/greet\", caps = {grant} }}"), PROC_APP, lib, "");
+        let out = siq(&pkg, &["check"]);
+        let err = text(&out.stderr);
+        assert!(!out.status.success() && err.contains(message), "{grant}: {err}");
+        let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
+    }
+    // Several programs, and the same one twice, are fine; the grant implies the effect `proc`.
+    let pkg = with_dep("proc-many", "greet = { path = \"../libs/greet\", caps = [{ proc = [\"siqhelper\", \"tool2\", \"siqhelper\"] }, \"stdio\"] }", PROC_APP, lib, "");
+    let out = siq(&pkg, &["check"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let _ = std::fs::remove_dir_all(pkg.parent().unwrap());
+}
+
+/// A package cannot hand a program it was not granted to its own dependency (`proc` and `io` do not hold programs), and the
+/// programs a middle package grants are part of what `siq lock` pins.
+#[test]
+fn a_package_grants_only_the_programs_it_holds() {
+    let dir = scratch("proc-chain");
+    let write = |rel: &str, body: &str| {
+        let p = dir.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, body).unwrap();
+    };
+    let manifest = |name: &str, deps: &str| format!("[package]\nname = \"{name}\"\nversion = \"1.0.0\"\nedition = \"2027\"\n\n[deps]\n{deps}\n");
+    write("app/siq.toml", &manifest("app", "mid = { path = \"../mid\", caps = [{ proc = [\"siqhelper\"] }] }"));
+    write("app/src/main.sq", "use mid\n\nfn main() -> Int {\n    match mid.go() {\n        ok(n) => n\n        err(e) => {\n            print(e)\n            1\n        }\n    }\n}\n");
+    write("mid/siq.toml", &manifest("mid", "leaf = { path = \"../leaf\", caps = [{ proc = [\"siqhelper\"] }] }"));
+    write("mid/src/lib.sq", "use leaf\n\npub fn go() -> Res[Int, Str] !proc {\n    leaf.go()\n}\n");
+    write("leaf/siq.toml", &manifest("leaf", ""));
+    write("leaf/src/lib.sq", "use std.proc\n\npub fn go() -> Res[Int, Str] !proc {\n    proc.run(\"siqhelper\", [])\n}\n");
+    let pkg = dir.join("app");
+    let out = siq(&pkg, &["lock"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let out = siq(&pkg, &["check"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    // A middle package that grants one more program than it holds: refused.
+    write("mid/siq.toml", &manifest("mid", "leaf = { path = \"../leaf\", caps = [{ proc = [\"siqhelper\", \"other\"] }] }"));
+    let err = text(&siq(&pkg, &["check"]).stderr);
+    assert!(err.contains("`mid` grants `leaf` the capability `proc:other`, which `mid` does not hold itself"), "{err}");
+    // A middle package that holds `proc` and `io` but names no program grants none.
+    write("app/siq.toml", &manifest("app", "mid = { path = \"../mid\", caps = [\"proc\", \"io\"] }"));
+    write("mid/siq.toml", &manifest("mid", "leaf = { path = \"../leaf\", caps = [{ proc = [\"siqhelper\"] }] }"));
+    let err = text(&siq(&pkg, &["check"]).stderr);
+    assert!(err.contains("`mid` grants `leaf` the capability `proc:siqhelper`"), "{err}");
+    // What the middle package grants is part of the lock: a changed grant fails until `siq lock` accepts it.
+    write("app/siq.toml", &manifest("app", "mid = { path = \"../mid\", caps = [{ proc = [\"siqhelper\"] }] }"));
+    write("mid/siq.toml", &manifest("mid", "leaf = { path = \"../leaf\", caps = [{ proc = [\"siqhelper\"] }, \"proc\"] }"));
+    let err = text(&siq(&pkg, &["check"]).stderr);
+    assert!(err.contains("differs from siq.lock"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_root_package_starts_any_program_and_the_interpreter_says_it_cannot() {
+    let helper = helper_dir("proc-root-helper");
+    let dir = scratch("proc-root");
+    assert!(siq(&dir, &["new", "app"]).status.success());
+    let pkg = dir.join("app");
+    let main = "use std.proc\n\nfn main() -> Int {\n    let name = \"siqhelper\"\n    match proc.run(name, [\"x\"]) {\n        ok(n) => {\n            print(\"status {n}\")\n            0\n        }\n        err(e) => {\n            print(\"failed: {e}\")\n            1\n        }\n    }\n}\n";
+    std::fs::write(pkg.join("src/main.sq"), main).unwrap();
+    // No grant is needed in the package that is built, and a computed name is fine there.
+    let out = siq(&pkg, &["build"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let exe = pkg.join("target").join(if cfg!(windows) { "app.exe" } else { "app" });
+    let out = run_with_path(&exe, &helper);
+    assert_eq!(text(&out.stdout), "arg:x\nstatus 5\n", "{}", text(&out.stderr));
+    // A program that is not there, and one that a shell would run, answer `err`.
+    let out = Command::new(&exe).env("PATH", "").output().unwrap();
+    assert!(text(&out.stdout).starts_with("failed: cannot start `siqhelper`"), "{}", text(&out.stdout));
+    let batch = main.replace("let name = \"siqhelper\"", "let name = \"run.bat\"");
+    std::fs::write(pkg.join("src/main.sq"), &batch).unwrap();
+    assert!(siq(&pkg, &["build"]).status.success());
+    let out = run_with_path(&exe, &helper);
+    assert!(text(&out.stdout).starts_with("failed: `run.bat` is a batch or command file"), "{}", text(&out.stdout));
+    // `siq run` runs the program in the interpreter, which starts nothing.
+    std::fs::write(pkg.join("src/main.sq"), &main).unwrap();
+    let out = siq(&pkg, &["run"]);
+    assert!(text(&out.stdout).starts_with("failed: starting a program needs a native build"), "{}{}", text(&out.stdout), text(&out.stderr));
+    let _ = std::fs::remove_dir_all(&helper);
+    let _ = std::fs::remove_dir_all(&dir);
+}
