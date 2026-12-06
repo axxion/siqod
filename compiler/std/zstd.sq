@@ -87,39 +87,32 @@ self.n=0
 self.over=true
 v
 }
-// The next `k` bits (1 to 32) without taking them; the missing ones are zeros.
-fn peek(mut self,k:Int)->Int{
-self.refill()
-if self.n>=k{
-return(self.acc>>(self.n-k))&((1<<k)-1)
-}
-(self.acc<<(k-self.n))&((1<<k)-1)
-}
-fn skip(mut self,k:Int){
-if k>self.n{
-self.over=true
-self.n=0
-self.acc=0
-}else{
-self.n-=k
-self.acc=self.acc&((1<<self.n)-1)
-}
-}
-// Whether every bit was read and none was missing.
-fn done(self)->Bool{
-self.n==0 and self.idx<self.lo and not self.over
-}
 }
 // ------------------------------------------------------------------------------------------- FSE tables
-// A decoding table: for a state, the symbol, the bits to read for the next state and the next state's base.
+// A decoding table: for a state one number (`Buf[Int]`, no allocation per read): the bits to read for the next state (bits 0 to 3), the next state's base
+// (4 to 15), the extra bits of the symbol (16 to 23) and the symbol's value (24 up): the symbol itself for the Huffman weights (`kind` 3), the
+// base of the length or the offset code and its extra bits for the other kinds (`kind` 0 literal lengths, 1 offsets, 2 match lengths).
 struct Fse{
-sym:List[Int]
-nb:List[Int]
-base:List[Int]
+t:Buf[Int]
 al:Int
 }
+fn entry(kind:Int,s:Int,nb:Int,base:Int)->Int{
+var xb=0
+var vb=s
+if kind==0{
+xb=zstd.ll_bits()[s]
+vb=zstd.ll_base()[s]
+}else if kind==1{
+xb=s
+vb=1<<s
+}else if kind==2{
+xb=zstd.ml_bits()[s]
+vb=zstd.ml_base()[s]
+}
+nb|(base<<4)|(xb<<16)|(vb<<24)
+}
 // The table of the counts `norm` (-1 is a probability below 1) with accuracy log `al`.
-fn fse_build(norm:List[Int],al:Int,at:Int)->Res[zstd.Fse,zstd.Err]{
+fn fse_build(norm:List[Int],al:Int,at:Int,kind:Int)->Res[zstd.Fse,zstd.Err]{
 let size=1<<al
 var sym:List[Int]=[0]*size
 var nxt:List[Int]=[0]*norm.len()
@@ -153,21 +146,38 @@ pos=(pos+step)&mask
 if pos!=0{
 return err(zstd.Err.Bad(at,"the counts of a table do not fill it"))
 }
-var nb:List[Int]=[0]*size
-var base:List[Int]=[0]*size
+let llb=zstd.ll_base()
+let llx=zstd.ll_bits()
+let mlb=zstd.ml_base()
+let mlx=zstd.ml_bits()
+var t:Buf[Int]=Buf.new(size)
 for u in 0..size{
 let s=sym[u]
 let x=nxt[s]
 nxt.set(s,x+1)
 let b=al-zstd.highbit(x)
-nb.set(u,b)
-base.set(u,(x<<b)-size)
+let base=(x<<b)-size
+var xb=0
+var vb=s
+if kind==0{
+xb=llx[s]
+vb=llb[s]
+}else if kind==1{
+xb=s
+vb=1<<s
+}else if kind==2{
+xb=mlx[s]
+vb=mlb[s]
 }
-ok(zstd.Fse{sym:sym,nb:nb,base:base,al:al})
+t.set(u,b|(base<<4)|(xb<<16)|(vb<<24))
+}
+ok(zstd.Fse{t:t,al:al})
 }
 // A table with one symbol that costs no bits (the RLE mode).
-fn fse_rle(s:Int)->zstd.Fse{
-zstd.Fse{sym:[s],nb:[0],base:[0],al:0}
+fn fse_rle(s:Int,kind:Int)->zstd.Fse{
+var t:Buf[Int]=Buf.new(1)
+t.set(0,zstd.entry(kind,s,0,0))
+zstd.Fse{t:t,al:0}
 }
 // `k` bits (up to 16) at bit `bp` of the bytes from `p` on, the low bit first; bytes at `end` and after are zeros.
 fn fwd(data:Bytes,p:Int,end:Int,bp:Int,k:Int)->Int{
@@ -182,7 +192,7 @@ v=v|(data[q]<<(8*i))
 (v>>(bp&7))&((1<<k)-1)
 }
 // Reads the description of a table from the bytes `p` to `end`: the table and the offset after the description.
-fn fse_read(data:Bytes,p:Int,end:Int,max_sym:Int,max_al:Int)->Res[(zstd.Fse,Int),zstd.Err]{
+fn fse_read(data:Bytes,p:Int,end:Int,max_sym:Int,max_al:Int,kind:Int)->Res[(zstd.Fse,Int),zstd.Err]{
 if p>=end{
 return err(zstd.Err.Truncated)
 }
@@ -248,7 +258,7 @@ return err(zstd.Err.Bad(p,"the counts of a table do not add up to its size"))
 if(bp+7)/8>end-p{
 return err(zstd.Err.Truncated)
 }
-let t=zstd.fse_build(norm,al,p)?
+let t=zstd.fse_build(norm,al,p,kind)?
 ok((t,p+(bp+7)/8))
 }
 // The predefined distributions of RFC 8878 (3.1.1.3.2.2): literal lengths, offsets and match lengths.
@@ -276,7 +286,7 @@ fn ml_bits()->List[Int]{
 // ------------------------------------------------------------------------------------------- Huffman tables
 // A decoding table of `1 << bits` entries, each `symbol * 256 + code length`.
 struct Huff{
-table:List[Int]
+table:Buf[U16]
 bits:Int
 }
 // The table of the weights of the first symbols; the weight of the next one is what makes the sum a power of two.
@@ -319,12 +329,12 @@ for w in 1..=maxbits{
 start.set(w,at_slot)
 at_slot+=counts[w]<<(w-1)
 }
-var table:List[Int]=[0]*(1<<maxbits)
+var table:Buf[U16]=Buf.new(1<<maxbits)
 for s in 0..all.len(){
 let w=all[s]
 if w>0{
 let width=1<<(w-1)
-let e=s*256+(maxbits+1-w)
+let e=(s*256+(maxbits+1-w)).to[U16]()
 let from=start[w]
 for k in 0..width{
 table.set(from+k,e)
@@ -336,7 +346,7 @@ ok(zstd.Huff{table:table,bits:maxbits})
 }
 // The weights of a table that is described by the FSE-coded bytes `p` to `end`: two states take turns until the stream runs out.
 fn huff_weights_fse(data:Bytes,p:Int,end:Int)->Res[List[Int],zstd.Err]{
-let(t,used)=zstd.fse_read(data,p,end,255,6)?
+let(t,used)=zstd.fse_read(data,p,end,255,6,3)?
 var r=zstd.rev_new(data,used,end,p)?
 var s1=r.bits(t.al)
 var s2=r.bits(t.al)
@@ -345,16 +355,18 @@ if r.over{
 return err(zstd.Err.Bad(p,"the Huffman weights stream is too short"))
 }
 loop{
-out.push(t.sym[s1])
-s1=t.base[s1]+r.bits(t.nb[s1])
+let e1=t.t[s1]
+out.push(e1>>24)
+s1=((e1>>4)&4095)+r.bits(e1&15)
 if r.over{
-out.push(t.sym[s2])
+out.push(t.t[s2]>>24)
 break
 }
-out.push(t.sym[s2])
-s2=t.base[s2]+r.bits(t.nb[s2])
+let e2=t.t[s2]
+out.push(e2>>24)
+s2=((e2>>4)&4095)+r.bits(e2&15)
 if r.over{
-out.push(t.sym[s1])
+out.push(t.t[s1]>>24)
 break
 }
 if out.len()>255{
@@ -366,17 +378,47 @@ return err(zstd.Err.Bad(p,"more than 255 Huffman weights"))
 }
 ok(out)
 }
-// `count` symbols from the stream `lo` to `hi` of `data` into `out` from `at` on.
+// `count` symbols from the stream `lo` to `hi` of `data` into `out` from `at` on. The bits are kept in locals: `acc` holds `n` bits (the next one at the
+// bit `n - 1`, what is above is not looked at), a refill loads bytes downward and, past the start of the stream, zeros (`idx` goes below `lo`), so a
+// read never lacks bits: the stream was short exactly when more bits were taken than it had, which is what `n` against the zeros loaded says.
 fn huff_stream(h:zstd.Huff,data:Bytes,lo:Int,hi:Int,count:Int,mut out:Buf[U8],at:Int)->Res[(),zstd.Err]{
-var r=zstd.rev_new(data,lo,hi,lo)?
+if hi<=lo{
+return err(zstd.Err.Bad(lo,"a bit stream with no bytes"))
+}
+let last=data[hi-1]
+if last==0{
+return err(zstd.Err.Bad(hi-1,"a bit stream whose last byte has no end mark"))
+}
+let k=zstd.highbit(last)
+var acc=last&((1<<k)-1)
+var n=k
+var idx=hi-2
 let table=h.table
 let bits=h.bits
-for i in 0..count{
-let e=table[r.peek(bits)]
-r.skip(e&255)
-out.set(at+i,(e>>8).to[U8]())
+let mask=(1<<bits)-1
+var i=0
+while i<count{
+if n<56{
+acc=acc&((1<<n)-1)
+while n<56{
+acc=(acc<<8)|(if idx>=lo{data[idx]}else{0})
+idx-=1
+n+=8
 }
-if not r.done(){
+}
+// Five symbols of at most 11 bits are in the 56 bits.
+var m=count-i
+if m>5{
+m=5
+}
+for j in 0..m{
+let e=table[(acc>>(n-bits))&mask].to[Int]()
+n-=e&255
+out.set(at+i+j,(e>>8).to[U8]())
+}
+i+=m
+}
+if idx>=lo or n!=8*(lo-1-idx){
 return err(zstd.Err.Bad(lo,"a Huffman stream was not read exactly"))
 }
 ok(())
@@ -384,6 +426,10 @@ ok(())
 // ------------------------------------------------------------------------------------------- frames and blocks
 struct Dec{
 data:Bytes
+dbuf:Buf[U8]
+pll:zstd.Fse
+pof:zstd.Fse
+pml:zstd.Fse
 out:Buf[U8]
 outlen:Int
 limit:Int
@@ -400,17 +446,28 @@ rep1:Int
 rep2:Int
 }
 impl zstd.Dec{
-// Room for `extra` more bytes of output.
+// Room for `extra` more bytes of output and 16 bytes of slack (the copies below store 16 bytes at a time and the bytes past the end are not wanted).
 fn room(mut self,extra:Int){
-if self.outlen+extra>self.out.len(){
+if self.outlen+extra+16>self.out.len(){
 var size=self.out.len()*2
-if size<self.outlen+extra{
-size=self.outlen+extra
+if size<self.outlen+extra+16{
+size=self.outlen+extra+16
 }
 if size<65536{
 size=65536
 }
 var bigger:Buf[U8]=Buf.new(size)
+bigger.copy_from(0,self.out,0,self.outlen)
+self.out=bigger
+}
+}
+// Room for what the header of a frame says it makes, as far as the data could plausibly make it (8 bytes for each byte of data, and 64 KiB): the
+// output is not made as big as a header says (a few bytes can say gigabytes), it is only made big at once when the header is believable, so it
+// is not copied as it doubles. Past that, `room` doubles it.
+fn reserve(mut self,want:Int){
+let w=if want<8*self.data.len()+65536{want}else{8*self.data.len()+65536}
+if self.outlen+w+16>self.out.len(){
+var bigger:Buf[U8]=Buf.new(self.outlen+w+16)
 bigger.copy_from(0,self.out,0,self.outlen)
 self.out=bigger
 }
@@ -447,20 +504,21 @@ if regen>block_max{
 return err(zstd.Err.Bad(p0,"literals of {regen} bytes in a block that holds {block_max} at most"))
 }
 p+=hlen
-var lits:Buf[U8]=Buf.new(regen)
+var lits:Buf[U8]=Buf.new(regen+16)
 if kind==0{
 if regen>end-p{
 return err(zstd.Err.Truncated)
 }
-for i in 0..regen{
-lits.set(i,d[p+i].to[U8]())
-}
+lits.copy_from(0,self.dbuf,p,p+regen)
 p+=regen
 }else{
 if p>=end{
 return err(zstd.Err.Truncated)
 }
-lits.fill(d[p].to[U8]())
+let x=d[p].to[U8]()
+for i in 0..regen{
+lits.set(i,x)
+}
 p+=1
 }
 self.lits=lits
@@ -515,7 +573,7 @@ let h=match self.huff{
 some(h)=>h
 none=>return err(zstd.Err.Bad(p0,"literals that reuse a Huffman table that no block made"))
 }
-var lits:Buf[U8]=Buf.new(regen)
+var lits:Buf[U8]=Buf.new(regen+16)
 if sf==0{
 zstd.huff_stream(h,d,from,stop,regen,mut lits,0)?
 }else{
@@ -544,10 +602,12 @@ self.lits=lits
 self.litlen=regen
 ok(stop)
 }
-// The table of one kind of symbol in the mode `mode` (0 predefined, 1 one symbol, 2 described, 3 as before), and the offset after its description.
-fn table(mut self,mode:Int,p:Int,end:Int,prev:Opt[zstd.Fse],predefined:List[Int],pal:Int,max_sym:Int,max_al:Int)->Res[(zstd.Fse,Int),zstd.Err]{
+// The table of one kind of symbol (`kind` 0 literal lengths, 1 offsets, 2 match lengths) in the mode `mode` (0 predefined, 1 one symbol, 2 described, 3 as
+// before), and the offset after its description.
+fn table(mut self,mode:Int,p:Int,end:Int,prev:Opt[zstd.Fse],kind:Int,max_sym:Int,max_al:Int)->Res[(zstd.Fse,Int),zstd.Err]{
 if mode==0{
-return ok((zstd.fse_build(predefined,pal,p)?,p))
+let t=if kind==0{self.pll}else if kind==1{self.pof}else{self.pml}
+return ok((t,p))
 }
 if mode==1{
 if p>=end{
@@ -557,17 +617,18 @@ let s=self.data[p]
 if s>max_sym{
 return err(zstd.Err.Bad(p,"a symbol of {s} in a table that has {max_sym+1}"))
 }
-return ok((zstd.fse_rle(s),p+1))
+return ok((zstd.fse_rle(s,kind),p+1))
 }
 if mode==2{
-return zstd.fse_read(self.data,p,end,max_sym,max_al)
+return zstd.fse_read(self.data,p,end,max_sym,max_al,kind)
 }
 match prev{
 some(t)=>ok((t,p))
 none=>err(zstd.Err.Bad(p,"a table that repeats the one before it, and there is none"))
 }
 }
-// The sequences section at `p` and what it makes: the literals and matches go to the output.
+// The sequences section at `p` and what it makes: the literals and matches go to the output. The bit stream is read with its state in locals (see
+// `huff_stream`); a sequence is three table entries (the numbers of `Fse`), two refills of the bits and the copies.
 fn sequences(mut self,p0:Int,end:Int,block_cap:Int,max_cap:Int)->Res[(),zstd.Err]{
 let d=self.data
 var p=p0
@@ -601,10 +662,8 @@ if nl>max_cap-self.outlen{
 return err(zstd.Err.TooLarge(self.limit))
 }
 self.room(nl)
-for i in 0..nl{
-self.out.set(self.outlen+i,self.lits[i])
-}
-self.outlen+=self.litlen
+self.out.copy_from(self.outlen,self.lits,0,nl)
+self.outlen+=nl
 return ok(())
 }
 if p>=end{
@@ -618,93 +677,240 @@ return err(zstd.Err.Bad(p-1,"reserved bits of the symbol compression modes are s
 let prev_ll=self.ll
 let prev_of=self.of
 let prev_ml=self.ml
-let(llt,p1)=self.table(modes>>6,p,end,prev_ll,zstd.ll_norm(),6,35,9)?
+let(llt,p1)=self.table(modes>>6,p,end,prev_ll,0,35,9)?
 self.ll=some(llt)
-let(oft,p2)=self.table((modes>>4)&3,p1,end,prev_of,zstd.of_norm(),5,31,8)?
+let(oft,p2)=self.table((modes>>4)&3,p1,end,prev_of,1,31,8)?
 self.of=some(oft)
-let(mlt,p3)=self.table((modes>>2)&3,p2,end,prev_ml,zstd.ml_norm(),6,52,9)?
+let(mlt,p3)=self.table((modes>>2)&3,p2,end,prev_ml,2,52,9)?
 self.ml=some(mlt)
-var r=zstd.rev_new(d,p3,end,p3)?
-let llb=zstd.ll_base()
-let llx=zstd.ll_bits()
-let mlb=zstd.ml_base()
-let mlx=zstd.ml_bits()
-var ls=r.bits(llt.al)
-var os=r.bits(oft.al)
-var ms=r.bits(mlt.al)
-var lp=0
-for i in 0..nseq{
-let llc=llt.sym[ls]
-let ofc=oft.sym[os]
-let mlc=mlt.sym[ms]
-let offv=(1<<ofc)+r.bits(ofc)
-let ml=mlb[mlc]+r.bits(mlx[mlc])
-let ll=llb[llc]+r.bits(llx[llc])
-if i+1<nseq{
-ls=llt.base[ls]+r.bits(llt.nb[ls])
-ms=mlt.base[ms]+r.bits(mlt.nb[ms])
-os=oft.base[os]+r.bits(oft.nb[os])
+// The stream: from the byte before the end mark's byte down to `p3`.
+let lo=p3
+if end<=lo{
+return err(zstd.Err.Bad(p3,"a bit stream with no bytes"))
 }
-if r.over{
+let lastb=d[end-1]
+if lastb==0{
+return err(zstd.Err.Bad(end-1,"a bit stream whose last byte has no end mark"))
+}
+let k0=zstd.highbit(lastb)
+var acc=lastb&((1<<k0)-1)
+var n=k0
+var idx=end-2
+let lt=llt.t
+let ot=oft.t
+let mt=mlt.t
+let lal=llt.al
+let oal=oft.al
+let mal=mlt.al
+if n<32{
+acc=acc&((1<<n)-1)
+if idx-3>=lo{
+acc=(acc<<32)|(d[idx]<<24)|(d[idx-1]<<16)|(d[idx-2]<<8)|d[idx-3]
+idx-=4
+n+=32
+}else{
+while n<32{
+acc=(acc<<8)|(if idx>=lo{d[idx]}else{0})
+idx-=1
+n+=8
+}
+}
+}
+n-=lal
+var ls=(acc>>n)&((1<<lal)-1)
+n-=oal
+var os=(acc>>n)&((1<<oal)-1)
+n-=mal
+var ms=(acc>>n)&((1<<mal)-1)
+var lp=0
+var ol=self.outlen
+var rep0=self.rep0
+var rep1=self.rep1
+var rep2=self.rep2
+let nlits=self.litlen
+let window=self.window
+let fstart=self.fstart
+for i in 0..nseq{
+let le=lt[ls]
+let oe=ot[os]
+let me=mt[ms]
+if n<32{
+acc=acc&((1<<n)-1)
+if idx-3>=lo{
+acc=(acc<<32)|(d[idx]<<24)|(d[idx-1]<<16)|(d[idx-2]<<8)|d[idx-3]
+idx-=4
+n+=32
+}else{
+while n<32{
+acc=(acc<<8)|(if idx>=lo{d[idx]}else{0})
+idx-=1
+n+=8
+}
+}
+}
+let oxb=(oe>>16)&255
+n-=oxb
+let offv=(oe>>24)+((acc>>n)&((1<<oxb)-1))
+if n<32{
+acc=acc&((1<<n)-1)
+if idx-3>=lo{
+acc=(acc<<32)|(d[idx]<<24)|(d[idx-1]<<16)|(d[idx-2]<<8)|d[idx-3]
+idx-=4
+n+=32
+}else{
+while n<32{
+acc=(acc<<8)|(if idx>=lo{d[idx]}else{0})
+idx-=1
+n+=8
+}
+}
+}
+let mxb=(me>>16)&255
+n-=mxb
+let ml=(me>>24)+((acc>>n)&((1<<mxb)-1))
+if n<32{
+acc=acc&((1<<n)-1)
+if idx-3>=lo{
+acc=(acc<<32)|(d[idx]<<24)|(d[idx-1]<<16)|(d[idx-2]<<8)|d[idx-3]
+idx-=4
+n+=32
+}else{
+while n<32{
+acc=(acc<<8)|(if idx>=lo{d[idx]}else{0})
+idx-=1
+n+=8
+}
+}
+}
+let lxb=(le>>16)&255
+n-=lxb
+let ll=(le>>24)+((acc>>n)&((1<<lxb)-1))
+if i+1<nseq{
+if n<32{
+acc=acc&((1<<n)-1)
+if idx-3>=lo{
+acc=(acc<<32)|(d[idx]<<24)|(d[idx-1]<<16)|(d[idx-2]<<8)|d[idx-3]
+idx-=4
+n+=32
+}else{
+while n<32{
+acc=(acc<<8)|(if idx>=lo{d[idx]}else{0})
+idx-=1
+n+=8
+}
+}
+}
+let lb=le&15
+n-=lb
+ls=((le>>4)&4095)+((acc>>n)&((1<<lb)-1))
+let mb=me&15
+n-=mb
+ms=((me>>4)&4095)+((acc>>n)&((1<<mb)-1))
+let ob=oe&15
+n-=ob
+os=((oe>>4)&4095)+((acc>>n)&((1<<ob)-1))
+}
+if idx<lo-1 and n<8*(lo-1-idx){
 return err(zstd.Err.Bad(p3,"the sequences stream ends before the sequences do"))
 }
 var off=0
 if offv>3{
 off=offv-3
-self.rep2=self.rep1
-self.rep1=self.rep0
-self.rep0=off
+rep2=rep1
+rep1=rep0
+rep0=off
 }else{
-let idx=if ll==0{offv+1}else{offv}
-if idx==1{
-off=self.rep0
-}else if idx==2{
-off=self.rep1
-self.rep1=self.rep0
-self.rep0=off
-}else if idx==3{
-off=self.rep2
-self.rep2=self.rep1
-self.rep1=self.rep0
-self.rep0=off
+let ix=if ll==0{offv+1}else{offv}
+if ix==1{
+off=rep0
+}else if ix==2{
+off=rep1
+rep1=rep0
+rep0=off
+}else if ix==3{
+off=rep2
+rep2=rep1
+rep1=rep0
+rep0=off
 }else{
-off=self.rep0-1
+off=rep0-1
 if off<=0{
 return err(zstd.Err.Bad(p3,"a repeated offset that is 0"))
 }
-self.rep2=self.rep1
-self.rep1=self.rep0
-self.rep0=off
+rep2=rep1
+rep1=rep0
+rep0=off
 }
 }
-if ll>self.litlen-lp{
+if ll>nlits-lp{
 return err(zstd.Err.Bad(p3,"a sequence takes more literals than the block has"))
 }
-if ll+ml>max_cap-self.outlen{
+if ll+ml>max_cap-ol{
 return err(zstd.Err.TooLarge(self.limit))
 }
-if ll+ml>block_cap-self.outlen{
+if ll+ml>block_cap-ol{
 return err(zstd.Err.Bad(p3,"a block that makes more bytes than a block may"))
 }
-let at=self.outlen
-if off>at+ll-self.fstart or off>self.window{
+if off>ol+ll-fstart or off>window{
 return err(zstd.Err.Bad(p3,"a match that starts {off} bytes back, before the start of the data or the window"))
 }
+if ol+ll+ml+16>self.out.len(){
+self.outlen=ol
 self.room(ll+ml)
-for k in 0..ll{
-self.out.set(at+k,self.lits[lp+k])
+}
+var q=ol
+if Int.simd_ok(){
+// The literals, 16 bytes at a time (`lits` has 16 bytes of slack past its end, and so has the output).
+var c=0
+while c<ll{
+self.out.store16(q+c,U8x16.load_buf(self.lits,lp+c))
+c+=16
+}
+q+=ll
+let start=q-off
+c=0
+if off==1{
+let v=U8x16.splat(self.out[start])
+while c<ml{
+self.out.store16(q+c,v)
+c+=16
+}
+}else if off>=16 or off>=ml{
+// The 16 bytes read are all written already (or, when the match is shorter than the offset, the ones past its end are not wanted).
+while c<ml{
+self.out.store16(q+c,U8x16.load_buf(self.out,start+c))
+c+=16
+}
+}else{
+// A short offset and a longer match: a pattern of `off` bytes repeated. Each step copies the pattern written so far (`gap`, a multiple of
+// `off`, no more than what is written past `start`), so the steps double.
+var gap=off
+while c<ml{
+self.out.store16(q+c,U8x16.load_buf(self.out,q+c-gap))
+c+=if gap<16{gap}else{16}
+if gap<16 and gap*2<=off+c{
+gap=gap*2
+}
+}
+}
+}else{
+self.out.copy_from(ol,self.lits,lp,lp+ll)
+q+=ll
+for c in 0..ml{
+let x=self.out[q+c-off]
+self.out.set(q+c,x)
+}
 }
 lp+=ll
-var q=at+ll
-for k in 0..ml{
-let c=self.out[q+k-off]
-self.out.set(q+k,c)
+ol=q+ml
 }
-self.outlen=q+ml
-}
-if not r.done(){
+if idx>=lo or n!=8*(lo-1-idx){
 return err(zstd.Err.Bad(p3,"the sequences stream was not read exactly"))
 }
+self.rep0=rep0
+self.rep1=rep1
+self.rep2=rep2
+self.outlen=ol
 let rest=self.litlen-lp
 if rest>max_cap-self.outlen{
 return err(zstd.Err.TooLarge(self.limit))
@@ -713,9 +919,7 @@ if rest>block_cap-self.outlen{
 return err(zstd.Err.Bad(p3,"a block that makes more bytes than a block may"))
 }
 self.room(rest)
-for k in 0..rest{
-self.out.set(self.outlen+k,self.lits[lp+k])
-}
+self.out.copy_from(self.outlen,self.lits,lp,lp+rest)
 self.outlen+=rest
 ok(())
 }
@@ -794,6 +998,9 @@ window=fcs
 let block_max=if window<zstd.MAX_BLOCK{window}else{zstd.MAX_BLOCK}
 self.fstart=self.outlen
 self.window=window
+if fcs>0{
+self.reserve(fcs)
+}
 self.huff=none
 self.ll=none
 self.of=none
@@ -824,9 +1031,7 @@ if size>room{
 return err(zstd.Err.TooLarge(self.limit))
 }
 self.room(size)
-for i in 0..size{
-self.out.set(self.outlen+i,d[p+i].to[U8]())
-}
+self.out.copy_from(self.outlen,self.dbuf,p,p+size)
 self.outlen+=size
 p+=size
 }else if kind==1{
@@ -841,8 +1046,17 @@ return err(zstd.Err.TooLarge(self.limit))
 }
 self.room(size)
 let x=d[p].to[U8]()
+if Int.simd_ok(){
+let v=U8x16.splat(x)
+var c=0
+while c<size{
+self.out.store16(self.outlen+c,v)
+c+=16
+}
+}else{
 for i in 0..size{
 self.out.set(self.outlen+i,x)
+}
 }
 self.outlen+=size
 p+=1
@@ -866,7 +1080,7 @@ return err(zstd.Err.Truncated)
 }
 let stored=zstd.le(d,p,4)
 p+=4
-let got=hash.xxh64_bytes(self.out.slice(self.fstart,self.outlen).to_bytes(),0)&4294967295
+let got=hash.xxh64_range(self.out.to_bytes(),self.fstart,self.outlen,0)&4294967295
 if got!=stored{
 return err(zstd.Err.Checksum)
 }
@@ -884,7 +1098,10 @@ pub fn decompress(data:Bytes,max:Int)->Res[Bytes,zstd.Err]{
 if data.len()==0{
 return err(zstd.Err.Truncated)
 }
-var d=zstd.Dec{data:data,out:Buf.new(0),outlen:0,limit:if max<0{0}else{max},fstart:0,window:0,lits:Buf.new(0),litlen:0,huff:none,ll:none,of:none,ml:none,rep0:1,rep1:4,rep2:8}
+let pll=zstd.fse_build(zstd.ll_norm(),6,0,0).unwrap()
+let pof=zstd.fse_build(zstd.of_norm(),5,0,1).unwrap()
+let pml=zstd.fse_build(zstd.ml_norm(),6,0,2).unwrap()
+var d=zstd.Dec{data:data,dbuf:data.to_buf(),pll:pll,pof:pof,pml:pml,out:Buf.new(0),outlen:0,limit:if max<0{0}else{max},fstart:0,window:0,lits:Buf.new(0),litlen:0,huff:none,ll:none,of:none,ml:none,rep0:1,rep1:4,rep2:8}
 var p=0
 while p<data.len(){
 p=d.frame(p)?
