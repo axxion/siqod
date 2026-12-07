@@ -1015,6 +1015,8 @@ let ret=params.pop().unwrap_or(types.Ty.TError)
 for i in 0..params.len(){
 if i<sig.params.len()and sig.params[i].mode==ast.ParamMode.Mut{
 params.set(i,types.mut_arg(params[i]))
+}else if i<sig.params.len()and sig.params[i].mode==ast.ParamMode.Own{
+params.set(i,types.own_arg(params[i]))
 }
 }
 types.Ty.TFn(params,ret,concrete_effects(sig))
@@ -2210,7 +2212,7 @@ BlockExpr(b)=>self.check_block(b,expected)
 Unsafe(b)=>self.check_block(b,expected)
 Closure{params,ret,body}=>{
 let _c=self.closures.insert(key(e.span.lo,e.span.hi),true)
-self.closure(params,ret,body,expected)
+self.closure(params,ret,body,expected,e.span.lo==e.span.hi)
 }
 Return(v)=>{
 let ret=self.cur_ret()
@@ -2975,7 +2977,7 @@ self.cx.findings.push(d)
 var modes=self.param_modes(callee)
 if modes.is_none(){
 // A closure or function value: its type says which parameters are lent for change (7.18).
-modes=some(params.map(|p|if types.is_mut_arg(p){ast.ParamMode.Mut}else{ast.ParamMode.Borrow}))
+modes=some(params.map(|p|if types.is_mut_arg(p){ast.ParamMode.Mut}else if types.is_own_arg(p){ast.ParamMode.Own}else{ast.ParamMode.Borrow}))
 }
 if args.any(|a|match a.expr.kind{
 Closure{..}=>true
@@ -4553,6 +4555,7 @@ Buf=>some(["Eq","Show","Clone","Send"].contains(tr))
 Arena=>some(false)
 Pool=>some(false)
 MutArg=>some(false)
+OwnArg=>some(false)
 }
 }
 TFn(_,_,_)=>some(["Clone","Send"].contains(tr))
@@ -4901,11 +4904,15 @@ if i>=params.len(){
 break
 }
 let has_mut=match self.shallow(params[i]){
-TFn(ps,_,_)=>ps.any(|p|types.is_mut_arg(p))
+TFn(ps,_,_)=>ps.any(|p|types.is_mut_arg(p)or types.is_own_arg(p))
 _=>false
 }
 if not has_mut{
 continue
+}
+let kw=match self.shallow(params[i]){
+TFn(ps,_,_)=>if ps.any(|p|types.is_mut_arg(p)){"mut"}else{"own"}
+_=>"mut"
 }
 match args[i].expr.kind{
 Closure{..}=>{
@@ -4914,7 +4921,7 @@ if self.mentions_local(args[i].expr,l){
 let nm=self.rlocals[l].name
 let sp=args[i].expr.span
 var d=diag.error("E0510",sp.lo,sp.hi,"this closure names `{nm}`, which the call lends for change while the closure runs")
-d.note("the call changes `{nm}` (a `mut self` receiver or a `mut` argument), and the closure's `mut` parameter is a part of it: read what you need first (`let n = {nm}.len()`) and use `n` in the closure")
+d.note("the call changes `{nm}` (a `mut self` receiver or a `mut` argument), and the closure's `{kw}` parameter is a part of it: read what you need first (`let n = {nm}.len()`) and use `n` in the closure")
 self.cx.findings.push(d)
 }
 }
@@ -4993,7 +5000,7 @@ self.err("E0426",base.span.lo,base.span.hi,"`{method}` changes `self`; this meth
 _=>{}
 }
 }
-fn closure(mut self,params:List[ast.ClosureParam],ret:Opt[ast.Type],body:ast.Expr,expected:Opt[types.Ty])->types.Ty{
+fn closure(mut self,params:List[ast.ClosureParam],ret:Opt[ast.Type],body:ast.Expr,expected:Opt[types.Ty],short:Bool)->types.Ty{
 var exp_params:List[Opt[types.Ty]]=[]
 var exp_ret:Opt[types.Ty]=none
 var effects:List[Str]=[]
@@ -5042,17 +5049,29 @@ var ptys:List[types.Ty]=[]
 for i in 0..params.len(){
 let p=params[i]
 var t=types.Ty.TError
-// `|mut T|` in the expected type: the literal must say `mut` too, and the other way round (7.18).
-var wants_mut=false
-var wrap=p.mode==ast.ParamMode.Mut
+// `|mut T|` or `|own T|` in the expected type: the literal must say so too, and the other way round (7.18). A `_` shorthand
+// has nowhere to write it and takes the mode of the type (7.18a).
+var want=ast.ParamMode.Borrow
+var wrap=p.mode
 match exp_params[i]{
 some(ep0)=>{
 let ep=self.shallow(ep0)
-wants_mut=types.is_mut_arg(ep)
-wrap=wants_mut
-if split.is_none(){
+want=if types.is_mut_arg(ep){ast.ParamMode.Mut}else if types.is_own_arg(ep){ast.ParamMode.Own}else{ast.ParamMode.Borrow}
+wrap=want
+if split.is_none()and want!=p.mode{
 let at=p.name.span
-if wants_mut and p.mode!=ast.ParamMode.Mut{
+if short and p.mode==ast.ParamMode.Borrow{
+if want==ast.ParamMode.Mut{
+match self.local_id(p.name.span.lo){
+some(l)=>{
+let r=self.rlocals[l]
+self.rlocals.set(l,resolver.Local{name:r.name,lo:r.lo,mutable:true,used:r.used,kw:r.kw,param:r.param})
+}
+none=>{}
+}
+}
+}else if p.mode==ast.ParamMode.Borrow{
+if want==ast.ParamMode.Mut{
 // Taken as `mut` from here on, so the body is not reported again for changing it.
 match self.local_id(p.name.span.lo){
 some(l)=>{
@@ -5062,8 +5081,13 @@ self.rlocals.set(l,resolver.Local{name:r.name,lo:r.lo,mutable:true,used:r.used,k
 none=>{}
 }
 self.cx.findings.push(diag.fixed("E0405",at.lo,at.hi,"parameter {i + 1} of this closure is lent for change (`mut`); the closure must say so",at.lo,at.lo,"mut "))
-}else if not wants_mut and p.mode==ast.ParamMode.Mut{
-self.cx.findings.push(diag.fixed("E0405",at.lo-4,at.hi,"parameter {i + 1} of this closure is passed by borrow; remove `mut`",at.lo-4,at.lo,""))
+}else{
+self.cx.findings.push(diag.fixed("E0405",at.lo,at.hi,"parameter {i + 1} of this closure takes ownership (`own`); the closure must say so",at.lo,at.lo,"own "))
+}
+}else if want==ast.ParamMode.Borrow{
+self.cx.findings.push(diag.fixed("E0405",at.lo-4,at.hi,"parameter {i + 1} of this closure is passed by borrow; remove `{kw_text(p.mode).trim()}`",at.lo-4,at.lo,""))
+}else{
+self.cx.findings.push(diag.fixed("E0405",at.lo-4,at.hi,"parameter {i + 1} of this closure takes `{kw_text(want).trim()}`; the closure must say so",at.lo-4,at.lo,kw_text(want)))
 }
 }
 }
@@ -5092,8 +5116,10 @@ some(l)=>self.split_locals.push(l)
 none=>{}
 }
 }
-if wrap{
+if wrap==ast.ParamMode.Mut{
 ptys.push(types.mut_arg(t))
+}else if wrap==ast.ParamMode.Own{
+ptys.push(types.own_arg(t))
 }else{
 ptys.push(t)
 }

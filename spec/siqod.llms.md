@@ -93,10 +93,10 @@ twice(inc,c)+add(1,2)
 ```
 
 - Parameters are read-only. `mut p: T` lets the function change the caller's variable; the call says `f(mut x)` and `x` must be a `var`. `own p: T` takes ownership: `f(own x)`.
-- Closures: `|x| x + 1`, `|a, b| { ... }`, `|| 0`. Their type is written `|Int| -> Int`; `|mut v| v.push(1)`, type `|mut T| -> R`, changes its argument in place (`s.lock`, `m.edit`).
-- `_` inside a call argument makes the argument a closure: `xs.map(_ * 2)`, `xs.filter(_ > 3)`, `xs.sort_by(_.len())`, `xs.fold(0, _ + _)` (each `_` is the next parameter). Elsewhere `_` is an error (E0113); in patterns it ignores a value.
-- A closure may take a tuple apart: `pairs.map(|(i, x)| i * x)`, or `|i, x|` where one pair is given (`m.entries().map(|k, v| ..)`).
-- A method with no parameters and no effects that only reads its receiver may be written without `()` (`s.len`, `c.code`), unless a function is expected.
+- Closures: `|x| x + 1`, `|a, b| { ... }`, `|| 0`. Type `|Int| -> Int`; `|mut v| v.push(1)`, type `|mut T| -> R`, changes its argument in place (`s.lock`, `m.edit`); `|own v|`, `|own T| -> R`, owns it (`f(own x)`).
+- `_` inside a call argument makes the argument a closure: `xs.map(_ * 2)`, `xs.filter(_ > 3)`, `xs.sort_by(_.len())`, `xs.fold(0, _ + _)` (each `_` is the next parameter). Elsewhere `_` is an error (E0113).
+- A closure may take a tuple apart: `pairs.map(|(i, x)| i * x)`, or `|i, x|` for one pair (`m.entries().map(|k, v| ..)`).
+- A method with no parameters and no effects that only reads `self` may be written without `()` (`s.len`, `c.code`), unless a function is expected.
 - A closure given directly as an argument may change an outer `var` while the call runs (`xs.for_each(|x| total += x)`, `task.scope`), unless the var is the receiver or another argument (E0484). A kept closure (stored, returned, `s.spawn`, in a `let`) copies it: E0483 (`Shared`). A `serve` handler may too, unless it waits (E0485).
 
 ## Structs, enums, matching
