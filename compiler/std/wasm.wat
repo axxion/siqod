@@ -17,7 +17,7 @@
 ;;   120 chunk pointer        128 chunk end            136 free large blocks (i32)
 ;;   144 the scheduler's word (`task.sys_global`)      152 the element `list_set` replaced
 ;;   160 iovec  168 count  176, 180 sizes  184 a clock  200-232 digits  256 a poll subscription
-;;   320 its event  352 the number of events  416-439 what replaces the effects of fs, net, time
+;;   320 its event  352 the number of events  416-471 what replaces the effects of fs, net, time, io (word 4), rand (word 6: 464)
 ;; A block is `[size class, or 99 for a large block | next free block, or the size of a large block |
 ;; the object]`; a free large block keeps the next one at +16.
 
@@ -30,6 +30,7 @@
 (import "wasi_snapshot_preview1" "environ_get" (func $environ_get (param i32 i32) (result i32)))
 (import "wasi_snapshot_preview1" "clock_time_get" (func $clock_time_get (param i32 i64 i32) (result i32)))
 (import "wasi_snapshot_preview1" "poll_oneoff" (func $poll_oneoff (param i32 i32 i32 i32) (result i32)))
+(import "wasi_snapshot_preview1" "random_get" (func $random_get (param i32 i32) (result i32)))
 
 ;; A short wait before a write or a read is tried again (a spin on the monotonic clock: 0.1 ms; `poll_oneoff` is no help here, node's `wasi` has been seen to
 ;; never come back from it).
@@ -1311,6 +1312,33 @@
 
 (func $wall (result i64)
   i32.const 0 call $clock
+)
+
+;; `n` bytes from the system's random number generator (`random_get`), as a `Bytes` object; a failure of the system traps.
+(func $random (param $n i64) (result i64)
+  (local $s i64) (local $p i32) (local $left i32) (local $k i32)
+  local.get $n i64.const 0 i64.lt_s
+  if
+    i64.const 0 local.set $n
+  end
+  local.get $n i64.const 16 i64.add call $alloc_obj local.set $s
+  local.get $s i32.wrap_i64 local.get $n i64.store offset=8
+  local.get $s i32.wrap_i64 i32.const 16 i32.add local.set $p
+  local.get $n i32.wrap_i64 local.set $left
+  block $done
+    loop $top
+      local.get $left i32.eqz br_if $done
+      local.get $left i32.const 65536 local.get $left i32.const 65536 i32.lt_u select local.set $k
+      local.get $p local.get $k call $random_get
+      if
+        str "the system's random number generator failed" call $trap
+      end
+      local.get $p local.get $k i32.add local.set $p
+      local.get $left local.get $k i32.sub local.set $left
+      br $top
+    end
+  end
+  local.get $s
 )
 
 ;; Wait `nanos` nanoseconds (a relative clock subscription of `poll_oneoff`).

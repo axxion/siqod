@@ -1,0 +1,160 @@
+// Random numbers that are safe to use for secrets: the bytes come from the operating system's generator
+// (`getrandom` on Linux, `getentropy` on macOS, `BCryptGenRandom` on Windows, `random_get` of WASI and
+// `crypto.getRandomValues` in a page), under the effect `!rand`, so that a package that makes tokens or salts
+// needs no `!net`. A test replaces the source: `with rand = rand.seeded(42) { }` (the same numbers every run);
+// under `siq test --sim` the numbers come from the seed of the simulation.
+/// `n` bytes from the system's random number generator (the kernel's CSPRNG); a test can replace it with `with rand = rand.seeded(seed) { }`.
+/// Panics when `n` is negative.
+pub fn bytes(n:Int)->Bytes!rand{
+if n<0{
+panic("rand.bytes: the length is negative")
+}
+rand.draw(n)
+}
+/// A number `x` with `lo <= x < hi`, every one as likely as any other (words are drawn again when they fall in the part
+/// of the range that would make small numbers likelier). Panics when `lo >= hi`.
+pub fn int(lo:Int,hi:Int)->Int!rand{
+if lo>=hi{
+panic("rand.int: the range is empty")
+}
+let size=hi.wrap_sub(lo)
+if size<=0{
+// 2^63 numbers or more (the difference wrapped): a signed word lands in the range at least every other time.
+while true{
+let x=rand.word()
+if x>=lo and x<hi{
+return x
+}
+}
+}
+// A number below `size` from 63 bits: the top `2^63 mod size` values are not used.
+let rem=(0x7fffffffffffffff%size+1)%size
+let top=0x7fffffffffffffff-rem
+while true{
+let x=rand.word()&0x7fffffffffffffff
+if x<=top{
+return lo+x%size
+}
+}
+0
+}
+/// A number `x` with `0 <= x < n`, as `rand.int(0, n)`. Panics when `n <= 0`.
+pub fn below(n:Int)->Int!rand{
+rand.int(0,n)
+}
+/// A `Float` in `[0, 1)` with 53 random bits.
+pub fn float()->Float!rand{
+((rand.word()>>11)&0x1fffffffffffff).to[Float]()/9007199254740992.0
+}
+/// `n` random bytes as text for a cookie, a session id, a token in a URL: base64 with `-` and `_` and no padding,
+/// `(n * 4 + 2) / 3` characters (16 bytes, 22 characters, are 128 bits). Panics when `n` is negative.
+pub fn token(n:Int)->Str!rand{
+base64.encode_bytes(rand.bytes(n),true)
+}
+/// `n` random bytes as `2 * n` characters of lower case hexadecimal digits.
+pub fn hex(n:Int)->Str!rand{
+rand.bytes(n).hex()
+}
+/// Puts the elements of `xs` in a random order (Fisher and Yates), every order as likely as any other.
+pub fn shuffle[T](mut xs:List[T])!rand{
+var i=xs.len()-1
+while i>0{
+let j=rand.int(0,i+1)
+let a=xs[i]
+let b=xs[j]
+xs[i]=b
+xs[j]=a
+i-=1
+}
+}
+/// An element of `xs` chosen at random (`none` for an empty list).
+pub fn choice[T](xs:List[T])->Opt[T]!rand{
+if xs.len()==0{
+return none
+}
+some(xs[rand.int(0,xs.len())])
+}
+// A word of 64 random bits.
+fn word()->Int!rand{
+let b=rand.draw(8)
+var x=0
+for i in 0..8{
+x=x|(b[i]<<(8*i))
+}
+x
+}
+// Bytes from the source in place: the system's, or the generator of a `with rand = ..` block.
+fn draw(n:Int)->Bytes!rand{
+let w=rand.sys_fake()
+if w==0{
+return rand.sys_random(n)
+}
+var s:rand.Seeded=rand.sys_unbox(w)
+let out=s.bytes(n)
+rand.sys_set_fake(rand.sys_box(s))
+out
+}
+/// A generator of numbers that depend on a seed alone (SplitMix64: fast, the same on every target and run, and
+/// **not secure**: its output tells the next). It is what a test puts in the place of the system's source:
+/// `with rand = rand.seeded(42) { ... }` makes `rand.bytes`, `rand.int`, `rand.token`, `rand.shuffle`, and `crypto.password_hash`
+/// salts inside the block (in everything the block calls) come from it.
+@derive(Eq,Show)
+pub struct Seeded{
+priv state:Int
+}
+/// The generator of a seed.
+pub fn seeded(seed:Int)->rand.Seeded{
+rand.Seeded{state:seed}
+}
+impl rand.Seeded{
+/// The next `n` bytes.
+pub fn bytes(mut self,n:Int)->Bytes{
+var out:List[Int]=List.with_capacity(n)
+var k=0
+while k<n{
+self.state=self.state.wrap_add(-7046029254386353131)
+var z=self.state
+z=(z^((z>>30)&0x3ffffffff)).wrap_mul(-4658895280553007687)
+z=(z^((z>>27)&0x1fffffffff)).wrap_mul(-7723592293110705685)
+z=z^((z>>31)&0x1ffffffff)
+var j=0
+while j<8 and k<n{
+out.push((z>>(8*j))&255)
+j+=1
+k+=1
+}
+}
+Bytes.of(out)
+}
+}
+/// What `with rand = source { }` holds while its block runs: the source that was there before.
+pub struct Installed{
+priv old:Int
+}
+/// Puts `source` in the place of the system's generator until the scope it gives is left (`with rand = source { }` calls this).
+pub fn install(source:rand.Seeded)->rand.Installed{
+let old=rand.sys_fake()
+rand.sys_set_fake(rand.sys_box(source))
+rand.Installed{old:old}
+}
+impl Scope for rand.Installed{
+fn exit(mut self){
+let w=rand.sys_fake()
+rand.sys_set_fake(self.old)
+if w!=0{
+let _gone:rand.Seeded=rand.sys_unbox(w)
+}
+}
+}
+// What replaces the generator (0: nothing), and values moved into such a word and back.
+@intrinsic
+fn sys_fake()->Int
+@intrinsic
+fn sys_set_fake(w:Int)
+@intrinsic
+fn sys_box[T](value:T)->Int
+@intrinsic
+fn sys_unbox[T](w:Int)->T
+// `n` bytes of the system's generator (`net.sys_random` with the effect `!rand`).
+@intrinsic
+fn sys_random(n:Int)->Bytes!rand

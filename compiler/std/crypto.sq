@@ -1,11 +1,17 @@
-// Cryptography for TLS, in Siqod: SHA-256, SHA-384 and SHA-512, HMAC and HKDF, X25519,
-// ChaCha20-Poly1305 and AES-GCM, and the verification of ECDSA (P-256, P-384) and RSA
-// (PKCS #1 v1.5, PSS) signatures; ECDSA signing with nonces derived from the key and the message
-// (RFC 6979). Secret data is handled in constant time (no branches or indexes on it): AES works on bit
-// planes with the S-box as a circuit and GHASH multiplies with 64-bit products, neither reads a table at
-// an index that depends on the key or the data. Written here and not audited by anyone else; the checks
-// are in `compiler/tests/slow` (test vectors from independent implementations, malformed inputs, a
-// timing test).
+// Cryptography for TLS and for passwords, in Siqod: SHA-256, SHA-384 and SHA-512, HMAC and HKDF, BLAKE2b, X25519,
+// ChaCha20-Poly1305 and AES-GCM, and the verification of ECDSA (P-256, P-384) and RSA (PKCS #1 v1.5, PSS) signatures;
+// ECDSA signing with nonces derived from the key and the message (RFC 6979); the key derivation functions PBKDF2,
+// scrypt and Argon2 and password hashes in PHC strings (`password_hash`, `password_verify`).
+//
+// What is constant time. Secret data is handled in constant time (no branch and no memory index depends on a key or a
+// message) in the hashes, HMAC, HKDF, BLAKE2b, PBKDF2, X25519, ChaCha20-Poly1305, AES (bit planes with the S-box as a
+// circuit) and GHASH (64-bit products); `equal`, and so the check of `password_verify`, compares in a time that
+// depends on the lengths only. NOT constant time, by design of the algorithms: scrypt reads its table at an index the
+// data gives (a cache-timing channel); Argon2d does so from the first block on and Argon2id in the second half of the
+// first pass and after it (Argon2i, and Argon2id at its start, address memory by position only); the lengths of the
+// password and of the salt and the cost parameters show in the run time; memory that held secrets is freed, not wiped.
+// Written here and not audited by anyone else; the checks are in `compiler/tests/slow` and `compiler/tests/kdf` (test
+// vectors from independent implementations, malformed inputs, a timing test).
 /// A hash function.
 @derive(Eq,Show)
 pub enum Hash{
@@ -289,6 +295,1052 @@ for i in 0..a.len(){
 d=d|(a[i]^b[i])
 }
 d==0
+}
+// ------------------------------------------------------------------ BLAKE2b (RFC 7693)
+// The message words are little-endian and the state 64-bit, held in `Int`s with the same bits; no byte or index depends on the data.
+fn b2_iv()->List[Int]{
+[7640891576956012808,-4942790177534073029,4354685564936845355,-6534734903238641935,5840696475078001361,-7276294671716946913,2270897969802886507,6620516959819538809]
+}
+fn b2_sigma()->List[Int]{
+[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,14,10,4,8,9,15,13,6,1,12,0,2,11,7,5,3,11,8,12,0,5,2,15,13,10,14,3,6,7,1,9,4,7,9,3,1,13,12,11,14,2,6,5,10,4,0,15,8,9,0,5,7,2,4,10,15,14,1,11,12,6,8,3,13,2,12,6,10,0,11,8,3,4,13,7,5,15,14,1,9,12,5,1,15,14,13,4,10,0,7,6,3,9,2,8,11,13,11,7,14,12,1,3,9,5,0,15,4,8,6,2,10,6,15,14,9,11,3,0,8,12,2,13,7,1,4,10,5,10,2,8,4,7,6,1,5,15,11,9,14,3,12,13,0]
+}
+fn b2_g(mut v:List[Int],a:Int,b:Int,c:Int,d:Int,x:Int,y:Int){
+v[a]=v[a].wrap_add(v[b]).wrap_add(x)
+v[d]=crypto.rotr64(v[d]^v[a],32)
+v[c]=v[c].wrap_add(v[d])
+v[b]=crypto.rotr64(v[b]^v[c],24)
+v[a]=v[a].wrap_add(v[b]).wrap_add(y)
+v[d]=crypto.rotr64(v[d]^v[a],16)
+v[c]=v[c].wrap_add(v[d])
+v[b]=crypto.rotr64(v[b]^v[c],63)
+}
+// The state after the block `m` (16 words); `t` is the number of bytes hashed so far including this block, `last` marks the final block.
+fn b2_compress(h:List[Int],m:List[Int],t:Int,last:Bool,iv:List[Int],sigma:List[Int])->List[Int]{
+var v=[0]*16
+for i in 0..8{
+v[i]=h[i]
+v[i+8]=iv[i]
+}
+v[12]=v[12]^t
+if last{
+v[14]=~v[14]
+}
+for round in 0..12{
+let s=(round%10)*16
+crypto.b2_g(mut v,0,4,8,12,m[sigma[s]],m[sigma[s+1]])
+crypto.b2_g(mut v,1,5,9,13,m[sigma[s+2]],m[sigma[s+3]])
+crypto.b2_g(mut v,2,6,10,14,m[sigma[s+4]],m[sigma[s+5]])
+crypto.b2_g(mut v,3,7,11,15,m[sigma[s+6]],m[sigma[s+7]])
+crypto.b2_g(mut v,0,5,10,15,m[sigma[s+8]],m[sigma[s+9]])
+crypto.b2_g(mut v,1,6,11,12,m[sigma[s+10]],m[sigma[s+11]])
+crypto.b2_g(mut v,2,7,8,13,m[sigma[s+12]],m[sigma[s+13]])
+crypto.b2_g(mut v,3,4,9,14,m[sigma[s+14]],m[sigma[s+15]])
+}
+var out=[0]*8
+for i in 0..8{
+out[i]=h[i]^v[i]^v[i+8]
+}
+out
+}
+/// BLAKE2b (RFC 7693) of `data`: `len` bytes (1 to 64) of digest, keyed with `key` (at most 64 bytes; empty for none). Panics on a length or key out of range.
+pub fn blake2b(data:Bytes,len:Int,key:Bytes)->Bytes{
+if len<1 or len>64 or key.len()>64{
+panic("crypto.blake2b: the digest is 1 to 64 bytes and the key at most 64")
+}
+let iv=crypto.b2_iv()
+let sigma=crypto.b2_sigma()
+var h=iv
+h[0]=h[0]^0x01010000^(key.len()<<8)^len
+var all=data
+if key.len()>0{
+var padded=key.to_list()
+while padded.len()<128{
+padded.push(0)
+}
+all=Bytes.join_all([Bytes.of(padded),data])
+}
+let n=all.len()
+let blocks=if n==0{1}else{(n+127)/128}
+var m=[0]*16
+for blk in 0..blocks{
+let at=blk*128
+for j in 0..16{
+var x=0
+for k in 0..8{
+let p=at+8*j+k
+if p<n{
+x=x|(all[p]<<(8*k))
+}
+}
+m[j]=x
+}
+let t=if at+128<n{at+128}else{n}
+h=crypto.b2_compress(h,m,t,blk==blocks-1,iv,sigma)
+}
+var out:List[Int]=List.with_capacity(64)
+for i in 0..8{
+for j in 0..8{
+out.push((h[i]>>(8*j))&255)
+}
+}
+Bytes.of(out)[0..len]
+}
+// ------------------------------------------------------------------ PBKDF2 (RFC 8018)
+// The SHA-2 compression of one 16-word block (`m`: 32-bit words for SHA-256, 64-bit for SHA-384 and SHA-512) from `state`, with the round constants `k` passed in
+// so that a loop does not build them again; the same rounds as `sha256_blocks` and `sha512_blocks`.
+fn sha256_words(state:List[Int],m:List[Int],k:List[Int])->List[Int]{
+var h=state
+var w=[0]*64
+for i in 0..16{
+w[i]=m[i]
+}
+for i in 16..64{
+let x=w[i-15]
+let y=w[i-2]
+let s0=(((x>>7)|(x<<25))^((x>>18)|(x<<14))^(x>>3))&crypto.M32
+let s1=(((y>>17)|(y<<15))^((y>>19)|(y<<13))^(y>>10))&crypto.M32
+w[i]=(w[i-16]+s0+w[i-7]+s1)&crypto.M32
+}
+var a=h[0]
+var b=h[1]
+var c=h[2]
+var d=h[3]
+var e=h[4]
+var f=h[5]
+var g=h[6]
+var hh=h[7]
+for i in 0..64{
+let s1=(((e>>6)|(e<<26))^((e>>11)|(e<<21))^((e>>25)|(e<<7)))&crypto.M32
+let ch=(e&f)^((e^crypto.M32)&g)
+let t1=hh+s1+ch+k[i]+w[i]
+let s0=(((a>>2)|(a<<30))^((a>>13)|(a<<19))^((a>>22)|(a<<10)))&crypto.M32
+let maj=(a&b)^(a&c)^(b&c)
+hh=g
+g=f
+f=e
+e=(d+t1)&crypto.M32
+d=c
+c=b
+b=a
+a=(t1+s0+maj)&crypto.M32
+}
+h[0]=(h[0]+a)&crypto.M32
+h[1]=(h[1]+b)&crypto.M32
+h[2]=(h[2]+c)&crypto.M32
+h[3]=(h[3]+d)&crypto.M32
+h[4]=(h[4]+e)&crypto.M32
+h[5]=(h[5]+f)&crypto.M32
+h[6]=(h[6]+g)&crypto.M32
+h[7]=(h[7]+hh)&crypto.M32
+h
+}
+fn sha512_words(state:List[Int],m:List[Int],k:List[Int])->List[Int]{
+var h=state
+var w=[0]*80
+for i in 0..16{
+w[i]=m[i]
+}
+for i in 16..80{
+let x=w[i-15]
+let y=w[i-2]
+let s0=crypto.rotr64(x,1)^crypto.rotr64(x,8)^((x>>7)&0x1ffffffffffffff)
+let s1=crypto.rotr64(y,19)^crypto.rotr64(y,61)^((y>>6)&0x3ffffffffffffff)
+w[i]=w[i-16].wrap_add(s0).wrap_add(w[i-7]).wrap_add(s1)
+}
+var a=h[0]
+var b=h[1]
+var c=h[2]
+var d=h[3]
+var e=h[4]
+var f=h[5]
+var g=h[6]
+var hh=h[7]
+for i in 0..80{
+let s1=crypto.rotr64(e,14)^crypto.rotr64(e,18)^crypto.rotr64(e,41)
+let ch=(e&f)^(~e&g)
+let t1=hh.wrap_add(s1).wrap_add(ch).wrap_add(k[i]).wrap_add(w[i])
+let s0=crypto.rotr64(a,28)^crypto.rotr64(a,34)^crypto.rotr64(a,39)
+let maj=(a&b)^(a&c)^(b&c)
+hh=g
+g=f
+f=e
+e=d.wrap_add(t1)
+d=c
+c=b
+b=a
+a=t1.wrap_add(s0.wrap_add(maj))
+}
+h[0]=h[0].wrap_add(a)
+h[1]=h[1].wrap_add(b)
+h[2]=h[2].wrap_add(c)
+h[3]=h[3].wrap_add(d)
+h[4]=h[4].wrap_add(e)
+h[5]=h[5].wrap_add(f)
+h[6]=h[6].wrap_add(g)
+h[7]=h[7].wrap_add(hh)
+h
+}
+// The big-endian words of a digest (32 bits for SHA-256, 64 for SHA-384 and SHA-512).
+fn digest_words(d:Bytes,wide:Bool)->List[Int]{
+var out:List[Int]=[]
+let step=if wide{8}else{4}
+var at=0
+while at+step<=d.len(){
+out.push(if wide{crypto.be64(d,at)}else{crypto.be32(d,at)})
+at+=step
+}
+out
+}
+/// PBKDF2 (RFC 8018) with HMAC over `alg`: `len` bytes derived from `password` and `salt` by `iterations` rounds. The two states of the HMAC after its key blocks are
+/// computed once, so a round costs two compressions. Panics when `iterations` is below 1, `len` is negative or more than `2^32 - 1` digests.
+pub fn pbkdf2(alg:crypto.Hash,password:Bytes,salt:Bytes,iterations:Int,len:Int)->Bytes{
+let hl=alg.size()
+let bs=alg.block()
+if iterations<1 or len<0 or len>4294967295*hl{
+panic("crypto.pbkdf2: the iteration count is at least 1 and the length 0 to 2^32 - 1 digests")
+}
+let wide=bs==128
+var key=if password.len()>bs{crypto.digest(alg,password).to_list()}else{password.to_list()}
+while key.len()<bs{
+key.push(0)
+}
+var ih=crypto.hasher(alg)
+ih.update(Bytes.of(key.map(_^54)))
+var oh=crypto.hasher(alg)
+oh.update(Bytes.of(key.map(_^92)))
+let istate=ih.h
+let ostate=oh.h
+let hw=if wide{hl/8}else{hl/4}
+let k32=crypto.k256()
+let k64=crypto.k512()
+// A block of the second hash: the digest, the padding bit, and the length in bits of the key block and the digest.
+var m=[0]*16
+m[hw]=if wide{-9223372036854775807-1}else{2147483648}
+m[15]=(bs+hl)*8
+var out:List[Int]=List.with_capacity(len+hl)
+var blk=1
+while out.len()<len{
+let index=Bytes.of([(blk>>24)&255,(blk>>16)&255,(blk>>8)&255,blk&255])
+var u=crypto.digest_words(crypto.hmac(alg,password,Bytes.join_all([salt,index])),wide)
+var t=u
+for _i in 1..iterations{
+for k in 0..hw{
+m[k]=u[k]
+}
+let inner=if wide{crypto.sha512_words(istate,m,k64)}else{crypto.sha256_words(istate,m,k32)}
+for k in 0..hw{
+m[k]=inner[k]
+}
+u=if wide{crypto.sha512_words(ostate,m,k64)}else{crypto.sha256_words(ostate,m,k32)}
+for k in 0..hw{
+t[k]=t[k]^u[k]
+}
+}
+for k in 0..hw{
+if wide{
+for j in 0..8{
+out.push((t[k]>>(56-8*j))&255)
+}
+}else{
+for j in 0..4{
+out.push((t[k]>>(24-8*j))&255)
+}
+}
+}
+blk+=1
+}
+Bytes.of(out)[0..len]
+}
+// ------------------------------------------------------------------ scrypt (RFC 7914)
+// Salsa20/8 (RFC 7914 3) of the 16 words of `x`, replacing them (the words are 32 bits held in `Int`s).
+fn salsa8(mut x:List[Int]){
+var z0=x[0]
+var z1=x[1]
+var z2=x[2]
+var z3=x[3]
+var z4=x[4]
+var z5=x[5]
+var z6=x[6]
+var z7=x[7]
+var z8=x[8]
+var z9=x[9]
+var z10=x[10]
+var z11=x[11]
+var z12=x[12]
+var z13=x[13]
+var z14=x[14]
+var z15=x[15]
+var t=0
+for _i in 0..4{
+t=(z0+z12)&crypto.M32
+z4=z4^(((t<<7)|(t>>25))&crypto.M32)
+t=(z4+z0)&crypto.M32
+z8=z8^(((t<<9)|(t>>23))&crypto.M32)
+t=(z8+z4)&crypto.M32
+z12=z12^(((t<<13)|(t>>19))&crypto.M32)
+t=(z12+z8)&crypto.M32
+z0=z0^(((t<<18)|(t>>14))&crypto.M32)
+t=(z5+z1)&crypto.M32
+z9=z9^(((t<<7)|(t>>25))&crypto.M32)
+t=(z9+z5)&crypto.M32
+z13=z13^(((t<<9)|(t>>23))&crypto.M32)
+t=(z13+z9)&crypto.M32
+z1=z1^(((t<<13)|(t>>19))&crypto.M32)
+t=(z1+z13)&crypto.M32
+z5=z5^(((t<<18)|(t>>14))&crypto.M32)
+t=(z10+z6)&crypto.M32
+z14=z14^(((t<<7)|(t>>25))&crypto.M32)
+t=(z14+z10)&crypto.M32
+z2=z2^(((t<<9)|(t>>23))&crypto.M32)
+t=(z2+z14)&crypto.M32
+z6=z6^(((t<<13)|(t>>19))&crypto.M32)
+t=(z6+z2)&crypto.M32
+z10=z10^(((t<<18)|(t>>14))&crypto.M32)
+t=(z15+z11)&crypto.M32
+z3=z3^(((t<<7)|(t>>25))&crypto.M32)
+t=(z3+z15)&crypto.M32
+z7=z7^(((t<<9)|(t>>23))&crypto.M32)
+t=(z7+z3)&crypto.M32
+z11=z11^(((t<<13)|(t>>19))&crypto.M32)
+t=(z11+z7)&crypto.M32
+z15=z15^(((t<<18)|(t>>14))&crypto.M32)
+t=(z0+z3)&crypto.M32
+z1=z1^(((t<<7)|(t>>25))&crypto.M32)
+t=(z1+z0)&crypto.M32
+z2=z2^(((t<<9)|(t>>23))&crypto.M32)
+t=(z2+z1)&crypto.M32
+z3=z3^(((t<<13)|(t>>19))&crypto.M32)
+t=(z3+z2)&crypto.M32
+z0=z0^(((t<<18)|(t>>14))&crypto.M32)
+t=(z5+z4)&crypto.M32
+z6=z6^(((t<<7)|(t>>25))&crypto.M32)
+t=(z6+z5)&crypto.M32
+z7=z7^(((t<<9)|(t>>23))&crypto.M32)
+t=(z7+z6)&crypto.M32
+z4=z4^(((t<<13)|(t>>19))&crypto.M32)
+t=(z4+z7)&crypto.M32
+z5=z5^(((t<<18)|(t>>14))&crypto.M32)
+t=(z10+z9)&crypto.M32
+z11=z11^(((t<<7)|(t>>25))&crypto.M32)
+t=(z11+z10)&crypto.M32
+z8=z8^(((t<<9)|(t>>23))&crypto.M32)
+t=(z8+z11)&crypto.M32
+z9=z9^(((t<<13)|(t>>19))&crypto.M32)
+t=(z9+z8)&crypto.M32
+z10=z10^(((t<<18)|(t>>14))&crypto.M32)
+t=(z15+z14)&crypto.M32
+z12=z12^(((t<<7)|(t>>25))&crypto.M32)
+t=(z12+z15)&crypto.M32
+z13=z13^(((t<<9)|(t>>23))&crypto.M32)
+t=(z13+z12)&crypto.M32
+z14=z14^(((t<<13)|(t>>19))&crypto.M32)
+t=(z14+z13)&crypto.M32
+z15=z15^(((t<<18)|(t>>14))&crypto.M32)
+}
+x[0]=(x[0]+z0)&crypto.M32
+x[1]=(x[1]+z1)&crypto.M32
+x[2]=(x[2]+z2)&crypto.M32
+x[3]=(x[3]+z3)&crypto.M32
+x[4]=(x[4]+z4)&crypto.M32
+x[5]=(x[5]+z5)&crypto.M32
+x[6]=(x[6]+z6)&crypto.M32
+x[7]=(x[7]+z7)&crypto.M32
+x[8]=(x[8]+z8)&crypto.M32
+x[9]=(x[9]+z9)&crypto.M32
+x[10]=(x[10]+z10)&crypto.M32
+x[11]=(x[11]+z11)&crypto.M32
+x[12]=(x[12]+z12)&crypto.M32
+x[13]=(x[13]+z13)&crypto.M32
+x[14]=(x[14]+z14)&crypto.M32
+x[15]=(x[15]+z15)&crypto.M32
+}
+// BlockMix (RFC 7914 4) of the `2 * r` blocks of 16 words in `b`, into `y`; `x` is a scratch block.
+fn scrypt_block_mix(b:List[Int],mut y:List[Int],mut x:List[Int],r:Int){
+let n2=2*r
+for k in 0..16{
+x[k]=b[(n2-1)*16+k]
+}
+for i in 0..n2{
+for k in 0..16{
+x[k]=x[k]^b[i*16+k]
+}
+crypto.salsa8(mut x)
+let at=if i%2==0{i/2*16}else{(r+i/2)*16}
+for k in 0..16{
+y[at+k]=x[k]
+}
+}
+}
+// ROMix (RFC 7914 5) of the block `b` of `32 * r` words with the cost `n` (a power of two). The `n` blocks of the table are kept two words to an `Int`.
+fn scrypt_romix(b:List[Int],n:Int,r:Int)->List[Int]{
+let words=32*r
+let half=16*r
+var x=b
+var y=[0]*words
+var s=[0]*16
+var v=[0]*(n*half)
+for i in 0..n{
+let at=i*half
+for k in 0..half{
+v[at+k]=x[2*k]|(x[2*k+1]<<32)
+}
+crypto.scrypt_block_mix(x,mut y,mut s,r)
+for k in 0..words{
+x[k]=y[k]
+}
+}
+for _i in 0..n{
+let j=x[(2*r-1)*16]&(n-1)
+let at=j*half
+for k in 0..half{
+let w=v[at+k]
+x[2*k]=x[2*k]^(w&crypto.M32)
+x[2*k+1]=x[2*k+1]^((w>>32)&crypto.M32)
+}
+crypto.scrypt_block_mix(x,mut y,mut s,r)
+for k in 0..words{
+x[k]=y[k]
+}
+}
+x
+}
+/// scrypt (RFC 7914): `len` bytes derived from `password` and `salt` with the cost `n` (a power of two, at least 2), the block size `r` and the parallelism `p`; it needs
+/// `128 * n * r` bytes of memory. Panics when a number is out of range (`r * p` is below `2^30`, `n * r` below `2^36`, `len` 0 to `2^32 - 1` times 32).
+pub fn scrypt(password:Bytes,salt:Bytes,n:Int,r:Int,p:Int,len:Int)->Bytes{
+if n<2 or n&(n-1)!=0 or r<1 or p<1 or r>1073741823 or p>1073741823 or r*p>=1073741824 or n>4294967296 or n*r>=68719476736 or len<0 or len>137438953440{
+panic("crypto.scrypt: the cost is a power of two, r and p at least 1 with r * p below 2^30, n * r below 2^36")
+}
+let b=crypto.pbkdf2(crypto.Hash.Sha256,password,salt,1,p*128*r)
+let words=32*r
+var out:List[Int]=List.with_capacity(p*128*r)
+for i in 0..p{
+var blk=[0]*words
+for k in 0..words{
+let at=i*128*r+4*k
+blk[k]=b[at]|(b[at+1]<<8)|(b[at+2]<<16)|(b[at+3]<<24)
+}
+let mixed=crypto.scrypt_romix(blk,n,r)
+for k in 0..words{
+let w=mixed[k]
+out.push(w&255)
+out.push((w>>8)&255)
+out.push((w>>16)&255)
+out.push((w>>24)&255)
+}
+}
+crypto.pbkdf2(crypto.Hash.Sha256,password,Bytes.of(out),1,len)
+}
+// ------------------------------------------------------------------ Argon2 (RFC 9106)
+/// The variant of Argon2: `Argon2d` addresses memory by the data (fast, and a cache-timing side channel), `Argon2i` by the position only, `Argon2id` (the one to use
+/// for passwords) by position in the first half of the first pass and by the data after it.
+@derive(Eq,Show)
+pub enum Argon2Type{
+Argon2d
+Argon2i
+Argon2id
+}
+// The permutation of Argon2 (RFC 9106 3.6, BlaMka rounds) on the 16 words of `z` at b + (k / 2) * s + k % 2: s is 2 for a row of the 8 x 8 matrix of
+// 128-bit registers, 16 for a column of it.
+fn argon2_p(mut z:List[Int],b:Int,s:Int){
+var v0=z[b+0]
+var v1=z[b+1]
+var v2=z[b+1*s+0]
+var v3=z[b+1*s+1]
+var v4=z[b+2*s+0]
+var v5=z[b+2*s+1]
+var v6=z[b+3*s+0]
+var v7=z[b+3*s+1]
+var v8=z[b+4*s+0]
+var v9=z[b+4*s+1]
+var v10=z[b+5*s+0]
+var v11=z[b+5*s+1]
+var v12=z[b+6*s+0]
+var v13=z[b+6*s+1]
+var v14=z[b+7*s+0]
+var v15=z[b+7*s+1]
+v0=(v0.wrap_add(v4)).wrap_add(((v0&0xffffffff).wrap_mul(v4&0xffffffff))<<1)
+v12=(v12^v0)
+v12=((v12>>32)&4294967295)|(v12<<32)
+v8=(v8.wrap_add(v12)).wrap_add(((v8&0xffffffff).wrap_mul(v12&0xffffffff))<<1)
+v4=(v4^v8)
+v4=((v4>>24)&1099511627775)|(v4<<40)
+v0=(v0.wrap_add(v4)).wrap_add(((v0&0xffffffff).wrap_mul(v4&0xffffffff))<<1)
+v12=(v12^v0)
+v12=((v12>>16)&281474976710655)|(v12<<48)
+v8=(v8.wrap_add(v12)).wrap_add(((v8&0xffffffff).wrap_mul(v12&0xffffffff))<<1)
+v4=(v4^v8)
+v4=((v4>>63)&1)|(v4<<1)
+v1=(v1.wrap_add(v5)).wrap_add(((v1&0xffffffff).wrap_mul(v5&0xffffffff))<<1)
+v13=(v13^v1)
+v13=((v13>>32)&4294967295)|(v13<<32)
+v9=(v9.wrap_add(v13)).wrap_add(((v9&0xffffffff).wrap_mul(v13&0xffffffff))<<1)
+v5=(v5^v9)
+v5=((v5>>24)&1099511627775)|(v5<<40)
+v1=(v1.wrap_add(v5)).wrap_add(((v1&0xffffffff).wrap_mul(v5&0xffffffff))<<1)
+v13=(v13^v1)
+v13=((v13>>16)&281474976710655)|(v13<<48)
+v9=(v9.wrap_add(v13)).wrap_add(((v9&0xffffffff).wrap_mul(v13&0xffffffff))<<1)
+v5=(v5^v9)
+v5=((v5>>63)&1)|(v5<<1)
+v2=(v2.wrap_add(v6)).wrap_add(((v2&0xffffffff).wrap_mul(v6&0xffffffff))<<1)
+v14=(v14^v2)
+v14=((v14>>32)&4294967295)|(v14<<32)
+v10=(v10.wrap_add(v14)).wrap_add(((v10&0xffffffff).wrap_mul(v14&0xffffffff))<<1)
+v6=(v6^v10)
+v6=((v6>>24)&1099511627775)|(v6<<40)
+v2=(v2.wrap_add(v6)).wrap_add(((v2&0xffffffff).wrap_mul(v6&0xffffffff))<<1)
+v14=(v14^v2)
+v14=((v14>>16)&281474976710655)|(v14<<48)
+v10=(v10.wrap_add(v14)).wrap_add(((v10&0xffffffff).wrap_mul(v14&0xffffffff))<<1)
+v6=(v6^v10)
+v6=((v6>>63)&1)|(v6<<1)
+v3=(v3.wrap_add(v7)).wrap_add(((v3&0xffffffff).wrap_mul(v7&0xffffffff))<<1)
+v15=(v15^v3)
+v15=((v15>>32)&4294967295)|(v15<<32)
+v11=(v11.wrap_add(v15)).wrap_add(((v11&0xffffffff).wrap_mul(v15&0xffffffff))<<1)
+v7=(v7^v11)
+v7=((v7>>24)&1099511627775)|(v7<<40)
+v3=(v3.wrap_add(v7)).wrap_add(((v3&0xffffffff).wrap_mul(v7&0xffffffff))<<1)
+v15=(v15^v3)
+v15=((v15>>16)&281474976710655)|(v15<<48)
+v11=(v11.wrap_add(v15)).wrap_add(((v11&0xffffffff).wrap_mul(v15&0xffffffff))<<1)
+v7=(v7^v11)
+v7=((v7>>63)&1)|(v7<<1)
+v0=(v0.wrap_add(v5)).wrap_add(((v0&0xffffffff).wrap_mul(v5&0xffffffff))<<1)
+v15=(v15^v0)
+v15=((v15>>32)&4294967295)|(v15<<32)
+v10=(v10.wrap_add(v15)).wrap_add(((v10&0xffffffff).wrap_mul(v15&0xffffffff))<<1)
+v5=(v5^v10)
+v5=((v5>>24)&1099511627775)|(v5<<40)
+v0=(v0.wrap_add(v5)).wrap_add(((v0&0xffffffff).wrap_mul(v5&0xffffffff))<<1)
+v15=(v15^v0)
+v15=((v15>>16)&281474976710655)|(v15<<48)
+v10=(v10.wrap_add(v15)).wrap_add(((v10&0xffffffff).wrap_mul(v15&0xffffffff))<<1)
+v5=(v5^v10)
+v5=((v5>>63)&1)|(v5<<1)
+v1=(v1.wrap_add(v6)).wrap_add(((v1&0xffffffff).wrap_mul(v6&0xffffffff))<<1)
+v12=(v12^v1)
+v12=((v12>>32)&4294967295)|(v12<<32)
+v11=(v11.wrap_add(v12)).wrap_add(((v11&0xffffffff).wrap_mul(v12&0xffffffff))<<1)
+v6=(v6^v11)
+v6=((v6>>24)&1099511627775)|(v6<<40)
+v1=(v1.wrap_add(v6)).wrap_add(((v1&0xffffffff).wrap_mul(v6&0xffffffff))<<1)
+v12=(v12^v1)
+v12=((v12>>16)&281474976710655)|(v12<<48)
+v11=(v11.wrap_add(v12)).wrap_add(((v11&0xffffffff).wrap_mul(v12&0xffffffff))<<1)
+v6=(v6^v11)
+v6=((v6>>63)&1)|(v6<<1)
+v2=(v2.wrap_add(v7)).wrap_add(((v2&0xffffffff).wrap_mul(v7&0xffffffff))<<1)
+v13=(v13^v2)
+v13=((v13>>32)&4294967295)|(v13<<32)
+v8=(v8.wrap_add(v13)).wrap_add(((v8&0xffffffff).wrap_mul(v13&0xffffffff))<<1)
+v7=(v7^v8)
+v7=((v7>>24)&1099511627775)|(v7<<40)
+v2=(v2.wrap_add(v7)).wrap_add(((v2&0xffffffff).wrap_mul(v7&0xffffffff))<<1)
+v13=(v13^v2)
+v13=((v13>>16)&281474976710655)|(v13<<48)
+v8=(v8.wrap_add(v13)).wrap_add(((v8&0xffffffff).wrap_mul(v13&0xffffffff))<<1)
+v7=(v7^v8)
+v7=((v7>>63)&1)|(v7<<1)
+v3=(v3.wrap_add(v4)).wrap_add(((v3&0xffffffff).wrap_mul(v4&0xffffffff))<<1)
+v14=(v14^v3)
+v14=((v14>>32)&4294967295)|(v14<<32)
+v9=(v9.wrap_add(v14)).wrap_add(((v9&0xffffffff).wrap_mul(v14&0xffffffff))<<1)
+v4=(v4^v9)
+v4=((v4>>24)&1099511627775)|(v4<<40)
+v3=(v3.wrap_add(v4)).wrap_add(((v3&0xffffffff).wrap_mul(v4&0xffffffff))<<1)
+v14=(v14^v3)
+v14=((v14>>16)&281474976710655)|(v14<<48)
+v9=(v9.wrap_add(v14)).wrap_add(((v9&0xffffffff).wrap_mul(v14&0xffffffff))<<1)
+v4=(v4^v9)
+v4=((v4>>63)&1)|(v4<<1)
+z[b+0]=v0
+z[b+1]=v1
+z[b+1*s+0]=v2
+z[b+1*s+1]=v3
+z[b+2*s+0]=v4
+z[b+2*s+1]=v5
+z[b+3*s+0]=v6
+z[b+3*s+1]=v7
+z[b+4*s+0]=v8
+z[b+4*s+1]=v9
+z[b+5*s+0]=v10
+z[b+5*s+1]=v11
+z[b+6*s+0]=v12
+z[b+6*s+1]=v13
+z[b+7*s+0]=v14
+z[b+7*s+1]=v15
+}
+// The block `cur` of `mem` (128 words) from the blocks `prev` and `rf`: `G(prev, rf)`, xored into the old content when `with_xor`. `z` and `r` are scratch blocks.
+fn argon2_g(mut mem:List[Int],prev:Int,rf:Int,cur:Int,with_xor:Bool,mut z:List[Int],mut r:List[Int]){
+for k in 0..128{
+let x=mem[prev+k]^mem[rf+k]
+r[k]=x
+z[k]=x
+}
+for i in 0..8{
+crypto.argon2_p(mut z,16*i,2)
+}
+for i in 0..8{
+crypto.argon2_p(mut z,2*i,16)
+}
+if with_xor{
+for k in 0..128{
+mem[cur+k]=mem[cur+k]^z[k]^r[k]
+}
+}else{
+for k in 0..128{
+mem[cur+k]=z[k]^r[k]
+}
+}
+}
+// The 32-bit little-endian bytes of `x`.
+fn le32_bytes(x:Int)->Bytes{
+Bytes.of([x&255,(x>>8)&255,(x>>16)&255,(x>>24)&255])
+}
+// The variable-length hash H' of Argon2 (RFC 9106 3.3): `t` bytes from `input`.
+fn argon2_hprime(input:Bytes,t:Int)->Bytes{
+let none_key=Bytes.of([])
+let first=Bytes.join_all([crypto.le32_bytes(t),input])
+if t<=64{
+return crypto.blake2b(first,t,none_key)
+}
+let r=(t+31)/32-2
+var v=crypto.blake2b(first,64,none_key)
+var parts=[v[0..32]]
+for _i in 1..r{
+v=crypto.blake2b(v,64,none_key)
+parts.push(v[0..32])
+}
+parts.push(crypto.blake2b(v,t-32*r,none_key))
+Bytes.join_all(parts)
+}
+// The 1,024 bytes `b` as 128 little-endian words in `mem` from `at`.
+fn argon2_load(mut mem:List[Int],at:Int,b:Bytes){
+for k in 0..128{
+var x=0
+for j in 0..8{
+x=x|(b[8*k+j]<<(8*j))
+}
+mem[at+k]=x
+}
+}
+// The next block of addresses (RFC 9106 3.4.2): `input[6]` counts up, `addr = G(0, G(0, input))`.
+fn argon2_addresses(mut input:List[Int],mut addr:List[Int],mut z:List[Int],mut r:List[Int],mut scratch:List[Int]){
+input[6]=input[6]+1
+// `scratch` holds the zero block, the input block and the address block one after the other.
+for k in 0..128{
+scratch[k]=0
+scratch[128+k]=input[k]
+}
+crypto.argon2_g(mut scratch,0,128,256,false,mut z,mut r)
+crypto.argon2_g(mut scratch,0,256,256,false,mut z,mut r)
+for k in 0..128{
+addr[k]=scratch[256+k]
+}
+}
+// One segment of one lane of one pass (RFC 9106 3.4).
+fn argon2_segment(mut mem:List[Int],kind:Int,pass:Int,slice:Int,lane:Int,q:Int,seg:Int,lanes:Int,total:Int,passes:Int,mut z:List[Int],mut r:List[Int],mut input:List[Int],mut addr:List[Int],mut scratch:List[Int]){
+let independent=kind==1 or(kind==2 and pass==0 and slice<2)
+if independent{
+for k in 0..128{
+input[k]=0
+}
+input[0]=pass
+input[1]=lane
+input[2]=slice
+input[3]=total
+input[4]=passes
+input[5]=kind
+}
+let start=if pass==0 and slice==0{2}else{0}
+let lane_base=lane*q
+var cur=lane_base+slice*seg+start
+var prev=if cur%q==0{cur+q-1}else{cur-1}
+for i in start..seg{
+if cur%q==1{
+prev=cur-1
+}
+var pseudo=0
+if independent{
+if i==start or i%128==0{
+crypto.argon2_addresses(mut input,mut addr,mut z,mut r,mut scratch)
+}
+pseudo=addr[i%128]
+}else{
+pseudo=mem[prev*128]
+}
+let ref_lane=if pass==0 and slice==0{lane}else{((pseudo>>32)&0xffffffff)%lanes}
+let same=ref_lane==lane
+let area=if pass==0{
+if slice==0{
+i-1
+}else if same{
+slice*seg+i-1
+}else{
+slice*seg+(if i==0{-1}else{0})
+}
+}else if same{
+q-seg+i-1
+}else{
+q-seg+(if i==0{-1}else{0})
+}
+let j1=pseudo&0xffffffff
+let rel=(j1.wrap_mul(j1)>>32)&0xffffffff
+let pos=area-1-(((area.wrap_mul(rel))>>32)&0xffffffff)
+let begin=if pass!=0 and slice!=3{(slice+1)*seg}else{0}
+let abs=(begin+pos)%q
+crypto.argon2_g(mut mem,prev*128,(ref_lane*q+abs)*128,cur*128,pass!=0,mut z,mut r)
+cur+=1
+prev+=1
+}
+}
+/// Argon2 (RFC 9106) of `password` and `salt`: `len` bytes (at least 4) with `memory_kib` KiB of memory (at least `8 * lanes`), `passes` passes (at least 1) and `lanes` lanes
+/// (1 to 2^24 - 1; computed one after the other, the parallelism only changes the result), `secret` and `ad` the optional key and associated data of the specification. Panics when
+/// a number is out of range or the salt has fewer than 8 bytes. The memory is one list of `Int`s, 8 bytes to the word, so `memory_kib` KiB of memory need as many bytes of the program's heap.
+pub fn argon2_keyed(kind:crypto.Argon2Type,password:Bytes,salt:Bytes,secret:Bytes,ad:Bytes,memory_kib:Int,passes:Int,lanes:Int,len:Int)->Bytes{
+if lanes<1 or lanes>16777215 or memory_kib<8*lanes or memory_kib>4294967295 or passes<1 or passes>4294967295 or len<4 or len>4294967295 or salt.len()<8{
+panic("crypto.argon2: lanes 1 to 2^24 - 1, memory at least 8 * lanes KiB, passes at least 1, length at least 4, salt at least 8 bytes")
+}
+let k=match kind{
+Argon2d=>0
+Argon2i=>1
+Argon2id=>2
+}
+let total=4*lanes*(memory_kib/(4*lanes))
+let q=total/lanes
+let seg=q/4
+let h0=crypto.blake2b(Bytes.join_all([crypto.le32_bytes(lanes),crypto.le32_bytes(len),crypto.le32_bytes(memory_kib),crypto.le32_bytes(passes),crypto.le32_bytes(19),crypto.le32_bytes(k),crypto.le32_bytes(password.len()),password,crypto.le32_bytes(salt.len()),salt,crypto.le32_bytes(secret.len()),secret,crypto.le32_bytes(ad.len()),ad]),64,Bytes.of([]))
+var mem=[0]*(total*128)
+for lane in 0..lanes{
+for j in 0..2{
+crypto.argon2_load(mut mem,(lane*q+j)*128,crypto.argon2_hprime(Bytes.join_all([h0,crypto.le32_bytes(j),crypto.le32_bytes(lane)]),1024))
+}
+}
+var z=[0]*128
+var r=[0]*128
+var input=[0]*128
+var addr=[0]*128
+var scratch=[0]*384
+for pass in 0..passes{
+for slice in 0..4{
+for lane in 0..lanes{
+crypto.argon2_segment(mut mem,k,pass,slice,lane,q,seg,lanes,total,passes,mut z,mut r,mut input,mut addr,mut scratch)
+}
+}
+}
+var c=[0]*128
+for lane in 0..lanes{
+let at=(lane*q+q-1)*128
+for j in 0..128{
+c[j]=c[j]^mem[at+j]
+}
+}
+var raw:List[Int]=List.with_capacity(1024)
+for j in 0..128{
+for b in 0..8{
+raw.push((c[j]>>(8*b))&255)
+}
+}
+crypto.argon2_hprime(Bytes.of(raw),len)
+}
+/// Argon2 (RFC 9106) without a secret or associated data: see `argon2_keyed`.
+pub fn argon2(kind:crypto.Argon2Type,password:Bytes,salt:Bytes,memory_kib:Int,passes:Int,lanes:Int,len:Int)->Bytes{
+crypto.argon2_keyed(kind,password,salt,Bytes.of([]),Bytes.of([]),memory_kib,passes,lanes,len)
+}
+// ------------------------------------------------------------------ Password hashes (PHC strings)
+/// What `password_hash` makes: the algorithm and its cost. `Argon2id` is the one to choose (RFC 9106; `memory_kib` of memory, `passes` passes, `lanes` lanes), `Scrypt` makes
+/// the memory `128 * 2^log_n * r` bytes (`p` the parallelism), `Pbkdf2` for systems that must use a hash approved by NIST (`hash` is `Sha256` or `Sha512`).
+@derive(Eq,Show)
+pub enum PasswordParams{
+Argon2id{memory_kib:Int,passes:Int,lanes:Int}
+Scrypt{log_n:Int,r:Int,p:Int}
+Pbkdf2{hash:crypto.Hash,iterations:Int}
+}
+/// Argon2id with 64 MiB, 3 passes and 1 lane: the second recommendation of RFC 9106 (and what OWASP lists for a server) with the lane count of a program that runs
+/// one hash at a time. Raise `memory_kib` when the server can afford it.
+pub fn password_defaults()->crypto.PasswordParams{
+crypto.PasswordParams.Argon2id{memory_kib:65536,passes:3,lanes:1}
+}
+/// The most a hash that someone else wrote may ask for before `password_verify` refuses it: a hash read from a database or a request must not make the server
+/// take a gigabyte and a minute. Memory is in KiB (for scrypt `128 * 2^log_n * r` bytes), `max_lanes` bounds the lanes of Argon2 and `p` of scrypt.
+pub struct PasswordLimits{
+pub max_memory_kib:Int
+pub max_passes:Int
+pub max_lanes:Int
+pub max_iterations:Int
+}
+/// 1 GiB, 10 passes, 16 lanes and 10,000,000 PBKDF2 iterations.
+pub fn password_limits()->crypto.PasswordLimits{
+crypto.PasswordLimits{max_memory_kib:1048576,max_passes:10,max_lanes:16,max_iterations:10000000}
+}
+/// Why a stored hash cannot be checked.
+@derive(Eq,Show)
+pub enum PasswordErr{
+/// Not a PHC string of one of the formats below, or numbers that no run of the function can have.
+Malformed
+/// Another algorithm or version (`$argon2id$v=16$`, `$2b$`, ...).
+Unsupported
+/// The cost is more than the limits allow.
+TooCostly
+}
+// A parsed hash. `kind`: 0 `argon2d`, 1 `argon2i`, 2 `argon2id`, 3 `scrypt`, 4 `pbkdf2-sha256`, 5 `pbkdf2-sha512`; `a`, `b`, `c`: memory in KiB, passes and lanes
+// (Argon2), `log_n`, `r` and `p` (scrypt), the iterations (PBKDF2).
+struct Phc{
+kind:Int
+a:Int
+b:Int
+c:Int
+salt:Bytes
+hash:Bytes
+}
+// A decimal number of 1 to 9 digits with no sign and no leading zero.
+fn phc_num(s:Str)->Opt[Int]{
+let n=s.byte_len()
+if n==0 or n>9 or(n>1 and s.byte_at(0)==48){
+return none
+}
+var x=0
+for i in 0..n{
+let c=s.byte_at(i)
+if c<48 or c>57{
+return none
+}
+x=x*10+(c-48)
+}
+some(x)
+}
+// Base64 with the standard alphabet and no padding, as PHC writes it.
+fn phc_bytes(s:Str)->Opt[Bytes]{
+let n=s.byte_len()
+if n==0 or n%4==1{
+return none
+}
+for i in 0..n{
+let c=s.byte_at(i)
+if not((c>=48 and c<=57)or(c>=65 and c<=90)or(c>=97 and c<=122)or c==43 or c==47){
+return none
+}
+}
+match base64.decode_bytes(s){
+ok(b)=>some(b)
+err(_)=>none
+}
+}
+// The numbers of `k1=v1,k2=v2,...` when the keys are exactly `keys`, in that order.
+fn phc_values(text:Str,keys:List[Str])->Opt[List[Int]]{
+let items=text.split(",")
+if items.len()!=keys.len(){
+return none
+}
+var out:List[Int]=[]
+for i in 0..keys.len(){
+let kv=items[i].split("=")
+if kv.len()!=2 or kv[0]!=keys[i]{
+return none
+}
+match crypto.phc_num(kv[1]){
+some(x)=>out.push(x)
+none=>return none
+}
+}
+some(out)
+}
+// Whether the numbers of `p` are possible for its algorithm (`Malformed`) and within `lim` (`TooCostly`).
+fn phc_check(p:crypto.Phc,lim:crypto.PasswordLimits)->Opt[crypto.PasswordErr]{
+if p.salt.len()<1 or p.salt.len()>256 or p.hash.len()>256 or p.hash.len()<4{
+return some(crypto.PasswordErr.Malformed)
+}
+if p.kind<=2{
+if p.salt.len()<8 or p.b<1 or p.c<1 or p.a<8*p.c{
+return some(crypto.PasswordErr.Malformed)
+}
+if p.a>lim.max_memory_kib or p.b>lim.max_passes or p.c>lim.max_lanes or p.c>16777215 or p.a>4294967295{
+return some(crypto.PasswordErr.TooCostly)
+}
+}else if p.kind==3{
+if p.a<1 or p.b<1 or p.c<1 or p.b*p.c>=1073741824{
+return some(crypto.PasswordErr.Malformed)
+}
+if p.a>31 or p.b>65536 or p.c>lim.max_lanes or(1<<p.a)*p.b>=68719476736 or(1<<p.a)*p.b/8>lim.max_memory_kib{
+return some(crypto.PasswordErr.TooCostly)
+}
+}else{
+if p.a<1{
+return some(crypto.PasswordErr.Malformed)
+}
+if p.a>lim.max_iterations{
+return some(crypto.PasswordErr.TooCostly)
+}
+}
+none
+}
+// `text` as a hash within `lim`.
+fn phc_parse(text:Str,lim:crypto.PasswordLimits)->Res[crypto.Phc,crypto.PasswordErr]{
+if text.byte_len()>1024{
+return err(crypto.PasswordErr.Malformed)
+}
+let parts=text.split("$")
+if parts.len()<2 or parts[0]!=""{
+return err(crypto.PasswordErr.Malformed)
+}
+let id=parts[1]
+if id==""{
+return err(crypto.PasswordErr.Malformed)
+}
+let kind=match id{
+"argon2d"=>0
+"argon2i"=>1
+"argon2id"=>2
+"scrypt"=>3
+"pbkdf2-sha256"=>4
+"pbkdf2-sha512"=>5
+_=>-1
+}
+if kind<0{
+return err(crypto.PasswordErr.Unsupported)
+}
+let argon=kind<=2
+if parts.len()!=(if argon{6}else{5}){
+return err(crypto.PasswordErr.Malformed)
+}
+if argon and parts[2]!="v=19"{
+return err(if parts[2].starts_with("v="){crypto.PasswordErr.Unsupported}else{crypto.PasswordErr.Malformed})
+}
+let pi=if argon{3}else{2}
+var nums:List[Int]=[]
+var want=-1
+if argon{
+match crypto.phc_values(parts[pi],["m","t","p"]){
+some(v)=>nums=v
+none=>return err(crypto.PasswordErr.Malformed)
+}
+}else if kind==3{
+match crypto.phc_values(parts[pi],["ln","r","p"]){
+some(v)=>nums=v
+none=>return err(crypto.PasswordErr.Malformed)
+}
+}else{
+// `i`, and `l` (the length of the hash) when the writer gave it.
+match crypto.phc_values(parts[pi],["i"]){
+some(v)=>nums=[v[0],0,0]
+none=>match crypto.phc_values(parts[pi],["i","l"]){
+some(v)=>{
+nums=[v[0],0,0]
+want=v[1]
+}
+none=>return err(crypto.PasswordErr.Malformed)
+}
+}
+}
+let salt=match crypto.phc_bytes(parts[pi+1]){
+some(b)=>b
+none=>return err(crypto.PasswordErr.Malformed)
+}
+let hash=match crypto.phc_bytes(parts[pi+2]){
+some(b)=>b
+none=>return err(crypto.PasswordErr.Malformed)
+}
+if want>=0 and want!=hash.len(){
+return err(crypto.PasswordErr.Malformed)
+}
+let p=crypto.Phc{kind:kind,a:nums[0],b:nums[1],c:nums[2],salt:salt,hash:hash}
+match crypto.phc_check(p,lim){
+some(e)=>err(e)
+none=>ok(p)
+}
+}
+// The hash of `password` for the settings of `p` (its `hash` gives the length).
+fn phc_derive(password:Bytes,p:crypto.Phc)->Bytes{
+let n=p.hash.len()
+match p.kind{
+0=>crypto.argon2(crypto.Argon2Type.Argon2d,password,p.salt,p.a,p.b,p.c,n)
+1=>crypto.argon2(crypto.Argon2Type.Argon2i,password,p.salt,p.a,p.b,p.c,n)
+2=>crypto.argon2(crypto.Argon2Type.Argon2id,password,p.salt,p.a,p.b,p.c,n)
+3=>crypto.scrypt(password,p.salt,1<<p.a,p.b,p.c,n)
+4=>crypto.pbkdf2(crypto.Hash.Sha256,password,p.salt,p.a,n)
+_=>crypto.pbkdf2(crypto.Hash.Sha512,password,p.salt,p.a,n)
+}
+}
+fn phc_b64(b:Bytes)->Str{
+base64.encode_bytes(b,false).replace("=","")
+}
+// The settings as a `Phc` with no hash yet (the hash has the length `len`).
+fn phc_of(params:crypto.PasswordParams,salt:Bytes)->crypto.Phc{
+match params{
+Argon2id{memory_kib,passes,lanes}=>crypto.Phc{kind:2,a:memory_kib,b:passes,c:lanes,salt:salt,hash:Bytes.of([0]*32)}
+Scrypt{log_n,r,p}=>crypto.Phc{kind:3,a:log_n,b:r,c:p,salt:salt,hash:Bytes.of([0]*32)}
+Pbkdf2{hash,iterations}=>{
+if hash!=crypto.Hash.Sha256 and hash!=crypto.Hash.Sha512{
+panic("crypto.password_hash: Pbkdf2 takes Sha256 or Sha512")
+}
+if hash==crypto.Hash.Sha512{
+crypto.Phc{kind:5,a:iterations,b:0,c:0,salt:salt,hash:Bytes.of([0]*64)}
+}else{
+crypto.Phc{kind:4,a:iterations,b:0,c:0,salt:salt,hash:Bytes.of([0]*32)}
+}
+}
+}
+}
+/// The hash of `password` with `params` and the given `salt` (at least 8 bytes) as a PHC string: `$argon2id$v=19$m=65536,t=3,p=1$salt$hash`, `$scrypt$ln=15,r=8,p=1$salt$hash`
+/// or `$pbkdf2-sha256$i=600000,l=32$salt$hash`, with unpadded base64; 32 bytes of hash (64 for `Pbkdf2` of `Sha512`). Use `password_hash` to take a salt from `std.rand`;
+/// this form is for tests and for moving hashes. The text of `password` is its UTF-8 bytes, which is what other libraries hash. Panics when `params` or the salt are out
+/// of range for the algorithm (`Pbkdf2` allows `Sha256` and `Sha512` only).
+pub fn password_hash_with_salt(password:Str,params:crypto.PasswordParams,salt:Bytes)->Str{
+if salt.len()<8{
+panic("crypto.password_hash: the salt has fewer than 8 bytes")
+}
+var p=crypto.phc_of(params,salt)
+let all=crypto.PasswordLimits{max_memory_kib:4294967295,max_passes:4294967295,max_lanes:16777215,max_iterations:4294967295}
+match crypto.phc_check(p,all){
+some(_)=>panic("crypto.password_hash: the parameters or the salt are out of range")
+none=>{}
+}
+p.hash=crypto.phc_derive(password.to_bytes(),p)
+let tail="${crypto.phc_b64(p.salt)}${crypto.phc_b64(p.hash)}"
+if p.kind<=2{
+let name=if p.kind==0{"argon2d"}else if p.kind==1{"argon2i"}else{"argon2id"}
+return"${name}$v=19$m={p.a},t={p.b},p={p.c}{tail}"
+}
+if p.kind==3{
+return"$scrypt$ln={p.a},r={p.b},p={p.c}{tail}"
+}
+let name=if p.kind==4{"pbkdf2-sha256"}else{"pbkdf2-sha512"}
+"${name}$i={p.a},l={p.hash.len()}{tail}"
+}
+/// The hash of `password` with `params` and a fresh 16-byte salt from `std.rand`, as a PHC string (see `password_hash_with_salt`); under `with rand = rand.seeded(n) { }`
+/// it is the same every time. Compare with `password_verify`; never compare the strings.
+pub fn password_hash(password:Str,params:crypto.PasswordParams)->Str!rand{
+crypto.password_hash_with_salt(password,params,rand.bytes(16))
+}
+/// Whether `password` is the one `phc` was made from: false for a different password, for a text that is not a hash of a supported kind and for a hash that asks for more
+/// than `password_limits()` allows (use `password_check` to tell them apart). The hash of the password is compared with the stored one in a time that does not depend on
+/// where they differ.
+pub fn password_verify(password:Str,phc:Str)->Bool{
+crypto.password_check(password,phc,crypto.password_limits()).unwrap_or(false)
+}
+/// `password_verify` that says why a hash could not be checked, with the limits of your choice: `ok(true)` when the password matches, `ok(false)` when it does not.
+/// Supports `argon2id`, `argon2i`, `argon2d` (version 19), `scrypt` and `pbkdf2-sha256` and `pbkdf2-sha512` as `password_hash` writes them.
+pub fn password_check(password:Str,phc:Str,limits:crypto.PasswordLimits)->Res[Bool,crypto.PasswordErr]{
+let p=crypto.phc_parse(phc,limits)?
+let got=crypto.phc_derive(password.to_bytes(),p)
+ok(crypto.equal(got,p.hash))
+}
+/// Whether the stored hash `phc` should be made again with `params` (after a login that `password_verify` accepted): it is another algorithm or cost, or it is not
+/// a hash this library reads. Hashes with another salt or hash length than `password_hash` writes are not told apart.
+pub fn password_needs_rehash(phc:Str,params:crypto.PasswordParams)->Bool{
+let all=crypto.PasswordLimits{max_memory_kib:4294967295,max_passes:4294967295,max_lanes:16777215,max_iterations:4294967295}
+match crypto.phc_parse(phc,all){
+err(_)=>true
+ok(ph)=>{
+let same=match params{
+Argon2id{memory_kib,passes,lanes}=>ph.kind==2 and ph.a==memory_kib and ph.b==passes and ph.c==lanes
+Scrypt{log_n,r,p}=>ph.kind==3 and ph.a==log_n and ph.b==r and ph.c==p
+Pbkdf2{hash,iterations}=>(ph.kind==4 and hash==crypto.Hash.Sha256 and ph.a==iterations)or(ph.kind==5 and hash==crypto.Hash.Sha512 and ph.a==iterations)
+}
+not same
+}
+}
 }
 // ------------------------------------------------------------------ X25519 (RFC 7748)
 // Field elements modulo 2^255-19 as 16 limbs of 16 bits (as TweetNaCl), signed between carries.

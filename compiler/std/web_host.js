@@ -87,6 +87,11 @@ function siqCore() {
             environ_get() {
                 return 0;
             },
+            random_get(buf, len) {
+                // `crypto.getRandomValues` takes 65536 bytes at most.
+                for (let at = 0; at < len; at += 65536) globalThis.crypto.getRandomValues(new Uint8Array(mem().buffer, buf + at, Math.min(65536, len - at)));
+                return 0;
+            },
             clock_time_get(id, _precision, out_time) {
                 view().setBigUint64(out_time, now(id === 0 ? 0 : 1), true);
                 return 0;
